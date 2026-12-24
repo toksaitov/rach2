@@ -517,9 +517,9 @@ static void shutdown_bounded_row(void)
 }
 
 /**
- * A removed file still open at a shutdown is a change still owed, its
- * inode's free at the last put: the volume is synced, its valid bit left
- * clear.
+ * A removed file still open once a shutdown's time is over is a change still
+ * owed, its inode's free at the last put: the volume is synced, its valid bit
+ * left clear.
  */
 static void shutdown_unlinked_row(void)
 {
@@ -535,10 +535,47 @@ static void shutdown_unlinked_row(void)
     OPS->lock_node(&mnt, mnt.root);
     check(OPS->unlink(&mnt, mnt.root, "one") == 0, "and removed");
     OPS->unlock_node(&mnt, mnt.root);
-    check(OPS->shutdown(&mnt, tick_count() + 50) == -EBUSY && !image_valid(),
+    check(OPS->shutdown(&mnt, 0) == -EBUSY && !image_valid(),
           "a shutdown with a removed file open leaves the valid bit clear");
     OPS->put(&mnt, n);
     node_row_end(1, "the unlinked shutdown volume unmounts clean");
+}
+
+/** The second process makes the last put of the removed file. */
+static void put_second(void)
+{
+    OPS->put(&mnt, row_nodes[0]);
+    row_done = 1;
+}
+
+/**
+ * A removed file whose last hold goes while the shutdown looks, as an unlink's
+ * own does, leaves the volume clean: the shutdown waits for it, and the
+ * inode is freed before the valid bit is written.
+ */
+static void shutdown_last_put_row(void)
+{
+    void *n = 0;
+    int rc;
+
+    if (!node_row_begin("the last put's shutdown volume mounts")) {
+        return;
+    }
+    check(OPS->lookup(&mnt, mnt.root, "one", &n) == 0 && n != 0, "the file is held");
+    if (!n) {
+        return;
+    }
+    OPS->lock_node(&mnt, mnt.root);
+    check(OPS->unlink(&mnt, mnt.root, "one") == 0, "and removed");
+    OPS->unlock_node(&mnt, mnt.root);
+    row_nodes[0] = n;
+    row_done = 0;
+    start_turns(put_second);
+    rc = OPS->shutdown(&mnt, tick_count() + 1000);
+    check(rc == 0 && row_done, "the shutdown waited for the last put");
+    check(image_valid() && e2fsck_clean(wimg), "and the volume on the disk is clean");
+    finish_turns();
+    node_row_end(1, "the last put's shutdown volume unmounts clean");
 }
 
 /** The second process syncs into a flush that fails, which flips the mount. */
@@ -593,6 +630,7 @@ static void node_rows(void)
     shutdown_waits_row();
     shutdown_bounded_row();
     shutdown_unlinked_row();
+    shutdown_last_put_row();
     error_flip_row();
     rw_flags = saved;
 }

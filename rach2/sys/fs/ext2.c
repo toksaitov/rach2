@@ -3215,6 +3215,47 @@ static int ext2_remount(struct vfs_mount *mnt, uint32_t flags, const char *optio
     return rc;
 }
 
+/* How long a shutdown waits for the last put of a removed file, in
+   milliseconds: a call that has just removed the name lets its hold go well
+   within it, and a process that has the file open may never. */
+#define LAST_PUT_MS 100
+
+/** The wait condition of `removed_wait`: no removed inode is left on the
+ * mount `arg` names, or one waits on its list for a caller free to reap it,
+ * or the deadline has come. */
+static int em_removed_by(void *arg)
+{
+    const struct em_deadline *d = arg;
+
+    return !nodes_unlinked(d->em) || ((const volatile struct ext2_mount *)d->em)->reap_count != 0 ||
+           tick_count() >= d->deadline;
+}
+
+/**
+ * Wait until every removed inode of the mount `em`, closed by
+ * `em_close_until`, is freed, but no longer than LAST_PUT_MS or the tick
+ * `deadline`: an unlink is no writer any more while its caller, or a walk that
+ * found the name just before, still holds the inode, and the last writer to
+ * leave is what wakes the shutdown. Each last put wakes the mount's queue, its
+ * node off the table by then (`node_free`). Without a process to sleep it
+ * only looks. The number of an inode that a file still has open, or 0. The
+ * caller holds no file lock.
+ */
+static uint32_t removed_wait(struct ext2_mount *em, uint64_t deadline)
+{
+    struct em_deadline d;
+    uint64_t soon = tick_count() + MS_TO_TICKS(LAST_PUT_MS);
+    uint32_t ino;
+
+    d.em = em;
+    d.deadline = soon < deadline ? soon : deadline;
+    while ((ino = nodes_unlinked(em)) != 0 && current_proc && tick_count() < d.deadline) {
+        em_wait_until(&d, em_removed_by);
+        em_reap(em);
+    }
+    return ino;
+}
+
 /**
  * The `shutdown` of `vfs_ops`, for each writable mount at a power off, the root
  * last (`kernel_shutdown`): admission closed for good and the writers inside
@@ -3226,9 +3267,9 @@ static int ext2_remount(struct vfs_mount *mnt, uint32_t flags, const char *optio
  * inside may hold a node lock, `em->batch`, a group's lock or a buffer, and
  * waits on a disk that may never answer, so a sync could wait for ever. The
  * valid bit stays clear on the medium, where a writable mount put it, and the
- * next mount checks the volume. A removed file still open, whose inode only its
- * last put frees, is -EBUSY too, after a sync: marked valid, the volume would
- * keep that inode for good.
+ * next mount checks the volume. A removed file still open (`removed_wait`),
+ * whose inode only its last put frees, is -EBUSY too, after a sync: marked
+ * valid, the volume would keep that inode for good.
  */
 static int ext2_shutdown(struct vfs_mount *mnt, uint64_t deadline)
 {
@@ -3241,7 +3282,7 @@ static int ext2_shutdown(struct vfs_mount *mnt, uint64_t deadline)
              (int)em->writers);
         return -EBUSY;
     }
-    ino = ext2_writes(em) ? nodes_unlinked(em) : 0;
+    ino = ext2_writes(em) ? removed_wait(em, deadline) : 0;
     if (ino) {
         klog(KLOG_WARN, "ext2", "shutdown: inode %d removed but open; the volume stays unclean",
              (int)ino);
