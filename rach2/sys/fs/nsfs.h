@@ -27,7 +27,7 @@ extern const struct vfs_type vfs_nsfs_type;
  * replaced, or -errno with it released: those of following the link
  * (`procfs_ns_hold`), -ENOMEM, or -EINVAL for a mount namespace no newer
  * than the caller's, whose bind could make a loop of namespaces that hold
- * each other, which Linux refuses too (`mnt_ns_loop`). Under the big lock.
+ * each other, which Linux refuses too (`mnt_ns_loop`). May sleep.
  */
 int nsfs_source(struct vfs_ref *ref);
 

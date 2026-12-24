@@ -723,37 +723,6 @@ static void place_from(const char *root, const char *at, char *out)
     }
 }
 
-/**
- * Change the working directory's path in `fs`, which the caller holds
- * (`proc_fs_hold`) and whose directory lies in the tree moved from the place
- * `was` to `now`, both as the process names them (`place_from`) and in path
- * pages, as a working directory that moves is named by its new path on Linux.
- * `now` is written over, and `cwd` is a third page. A path that would not fit
- * becomes that of the tree. The process may change its directory meanwhile,
- * alone and without the big lock, so the path is made again until it is stored
- * in the record it was read from.
- */
-static void cwd_follow(struct fs_struct *fs, const char *was, char *now, char *cwd)
-{
-    uint32_t from = was[1] == '\0' ? 0 : (uint32_t)k_strlen(was);
-    uint32_t to = now[1] == '\0' ? 0 : (uint32_t)k_strlen(now);
-    struct vfs_dirs_new next = {NULL, NULL, NULL, NULL, NULL};
-    uint32_t since;
-
-    next.path = now;
-    next.since = &since;
-    do {
-        since = fs_dirs_read(fs, cwd, NULL);
-        if (!place_in(cwd, was, from)) {
-            return;
-        }
-        now[to ? to : 1] = '\0';
-        if (cwd[from] != '\0' && to + k_strlen(cwd + from) + 1 <= VFS_PATH_MAX) {
-            k_strncpy(now + to, cwd + from, VFS_PATH_MAX - to);
-        }
-    } while (vfs_dirs_store(fs, &next, NULL) == -EAGAIN);
-}
-
 /** Whether a thread of a lower pid shares the working directory of `p`. The
  * caller holds the list lock. */
 static int cwd_counted(const process_t *p)
@@ -795,60 +764,106 @@ static process_t *cwd_next(const struct vfs_mount *top, uint32_t after)
     return best;
 }
 
+/* What `cwd_follow` moves the working directories by: the tree and the place it
+ * was at, and three path pages. */
+struct tree_moved {
+    struct vfs_mount *top;
+    const char *was;
+    char *text, *from, *to;
+};
+
+/** The path of the root of `p` from the root of the mount table into `out`, a
+ * path page, "/" for one that no chroot gave: 0, or an errno when it cannot be
+ * had. May sleep. */
+static int root_text(const process_t *p, char *out)
+{
+    struct vfs_ref at;
+    int rc = proc_dir_hold(p, 1, &at);
+
+    k_strncpy(out, "/", VFS_PATH_MAX);
+    if (rc == 0 && at.mnt) {
+        rc = vfs_enter_held(at.mnt);
+        if (rc == 0) {
+            rc = vfs_node_path_unlocked(at.mnt, at.node, out, VFS_PATH_MAX);
+            vfs_leave(at.mnt);
+        }
+        vfs_desc_close(at.mnt, at.node, NULL);
+    }
+    return rc;
+}
+
+/**
+ * Change the path of the working directory of `p` in `fs`, its directories,
+ * which the caller holds (`proc_fs_hold`), when the directory lies in the moved
+ * tree, as a working directory that moves is named by its new path on Linux:
+ * the places the tree was at and is at now, as `p` names them (`place_from`),
+ * change places at the front of it. A path that would not fit becomes that of
+ * the tree. The process, or one that moves its directories, may change them
+ * meanwhile, so all is read after the record's count and stored only while that
+ * stands: -EAGAIN when it did not, for the caller to come again, and else what
+ * the store answers, or 0 with nothing to change. May sleep.
+ */
+static int cwd_follow(process_t *p, struct fs_struct *fs, const struct tree_moved *m)
+{
+    struct vfs_dirs_new next = {NULL, NULL, NULL, NULL, NULL};
+    uint32_t since = fs_dirs_read(fs, m->text, NULL), from, to;
+    process_t *still;
+    char *cwd = m->text;
+
+    if (root_text(p, m->text) != 0) {
+        return 0;
+    }
+    still = cwd_next(m->top, p->pid - 1);
+    proc_ref_put(still);
+    if (still != p) {
+        return 0;
+    }
+    place_from(m->text, m->was, m->from);
+    rcu_read_lock();
+    place_from(m->text, rcu_dereference(const char, m->top->covered_path), m->to);
+    rcu_read_unlock();
+    if (fs_dirs_read(fs, cwd, NULL) != since) {
+        return -EAGAIN;
+    }
+    from = m->from[1] == '\0' ? 0 : (uint32_t)k_strlen(m->from);
+    to = m->to[1] == '\0' ? 0 : (uint32_t)k_strlen(m->to);
+    if (!place_in(cwd, m->from, from)) {
+        return 0;
+    }
+    if (cwd[from] != '\0' && to + k_strlen(cwd + from) + 1 <= VFS_PATH_MAX) {
+        k_strncpy(m->to + to, cwd + from, VFS_PATH_MAX - to);
+    }
+    next.path = m->to;
+    next.since = &since;
+    return vfs_dirs_store(fs, &next, NULL);
+}
+
 /** `cwd_follow` for every process with its working directory in the tree
- * `top`, moved from `was`. A process whose root is in the tree too, or
- * whose root's path cannot be had, keeps its path. The root's path may
- * sleep, so each process is looked for again after it, and its directories
- * are held while the path changes, since its end lets go of them without the
- * big lock, which this has for the holds (`proc_dir_hold`) and for the change
- * of a path that threads which share it read under that lock (`fs_cwd`). */
+ * `top`, moved from `was`. A process whose root is in the tree too, or whose
+ * root's path cannot be had, keeps its path. May sleep. */
 static void cwds_follow(struct vfs_mount *top, const char *was)
 {
-    char *root = path_buf_get(), *a = path_buf_get(), *b = path_buf_get();
+    struct tree_moved m;
+    struct fs_struct *fs;
     uint32_t pid = 0;
-    process_t *p, *again;
+    process_t *p;
 
-    while (root && a && b && (p = cwd_next(top, pid)) != NULL) {
-        uint32_t was_pid = p->pid;
-        struct fs_struct *fs;
-        struct vfs_ref at;
-        int rc, big = !bkl_held();
-
-        if (big) {
-            bkl_enter();
+    m.top = top;
+    m.was = was;
+    m.text = path_buf_get();
+    m.from = path_buf_get();
+    m.to = path_buf_get();
+    while (m.text && m.from && m.to && (p = cwd_next(top, pid)) != NULL) {
+        pid = p->pid;
+        fs = proc_fs_hold(p);
+        while (fs && cwd_follow(p, fs, &m) == -EAGAIN) {
         }
-        k_strncpy(root, "/", VFS_PATH_MAX);
-        rc = proc_dir_hold(p, 1, &at);
-        if (rc == 0 && at.mnt) {
-            rc = vfs_enter_held(at.mnt);
-            if (rc == 0) {
-                rc = vfs_node_path(at.mnt, at.node, root, VFS_PATH_MAX);
-                vfs_leave(at.mnt);
-            }
-            vfs_desc_close(at.mnt, at.node, NULL);
-        }
-        again = rc == 0 ? cwd_next(top, pid) : NULL;
-        fs = again == p ? proc_fs_hold(p) : NULL;
-        if (fs) {
-            place_from(root, was, a);
-            rcu_read_lock();
-            place_from(root, rcu_dereference(const char, top->covered_path), b);
-            rcu_read_unlock();
-            cwd_follow(fs, a, b, root);
-            proc_fs_unhold(fs);
-        }
-        if (big) {
-            bkl_exit();
-        }
-        if (again) {
-            proc_ref_put(again);
-        }
+        proc_fs_unhold(fs);
         proc_ref_put(p);
-        pid = was_pid;
     }
-    path_buf_put(b);
-    path_buf_put(a);
-    path_buf_put(root);
+    path_buf_put(m.to);
+    path_buf_put(m.from);
+    path_buf_put(m.text);
 }
 
 /** Have the namespace of id `id` see the tree `top`, gathered, in place of

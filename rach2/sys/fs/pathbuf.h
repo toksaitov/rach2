@@ -50,19 +50,13 @@ void path_buf_set_mount(char *buf, struct vfs_mount *mnt);
  */
 int path_buf_set_dir(char *buf, struct vfs_mount *mnt, void *node, const char *base);
 
-/** `path_buf_set_dir` for the caller's working directory, its pair and its
- * path, with the page marked as one whose start is the working directory,
- * as a name relative to AT_FDCWD is: also when the record has no pair, as
- * after a chdir to the KRFFS root's top, where the page keeps nothing and
- * its joined path is walked, so that a move to a pair is seen
- * (`path_buf_cwd_moved`). Under the big lock, under which they change. */
-int path_buf_set_cwd(char *buf);
-
-/** `path_buf_set_cwd` for a caller without the big lock, with the path the
- * directory had at that moment into the path page `cwd`, both read under the
- * lock of the `fs_struct`: 0; or -1, with nothing kept, for a directory on a
- * type whose holds are counted under the big lock, or with a path alone. */
-int path_buf_take_cwd(char *buf, char *cwd);
+/** `path_buf_set_dir` for the caller's working directory, its pair `at` and its
+ * path `cwd`, which the caller holds (`vfs_cwd_hold`), with the page marked as
+ * one whose start is the working directory, as a name relative to AT_FDCWD is:
+ * also when the record has no pair, as after a chdir to the KRFFS root's top,
+ * where the page keeps nothing and its joined path is walked, so that a move to
+ * a pair is seen (`path_buf_cwd_moved`). The page takes holds of its own. */
+int path_buf_set_cwd(char *buf, const struct vfs_ref *at, const char *cwd);
 
 /** Whether `path` is a page whose start is the working directory and the
  * working directory is no longer that pair, or no pair where the page
@@ -81,8 +75,8 @@ int path_buf_cwd_moved(const char *path);
  * keeps the old directory's path, which is only the name the call reports.
  * Return 0, or -1 when the old or the new working directory is no pair,
  * whose walk is the joined path's: the text then names the old directory,
- * and the call must copy and join its path again, from its start. Under the
- * big lock; may sleep, in the old start's release.
+ * and the call must copy and join its path again, from its start. May sleep,
+ * in the old start's release.
  */
 int path_buf_cwd_retake(const char *path);
 
@@ -114,18 +108,15 @@ int path_buf_start(const char *path, struct vfs_ref *start, const char **rest);
 void path_buf_put(char *buf);
 
 /** The working directory's absolute, canonical path in `fs`, for a caller
- * that holds the big lock and shares `fs`, or holds the lock of `fs`: a store
- * into a record that several threads share takes both (`vfs_dirs_store`). */
+ * that holds the lock of `fs`, under which a store changes it and frees the
+ * old one's text (`vfs_dirs_store`). */
 const char *fs_cwd(const struct fs_struct *fs);
-
-/** `fs_cwd` of the calling thread. */
-const char *proc_cwd(const struct process *p);
 
 struct vfs_ref;
 /**
  * Copy the working directory's path in `fs`, which the caller shares or holds
- * (`proc_fs_hold`), into `path`, a path page, and unless `root` is NULL the
- * pair of its root into `*root`, with no hold and so only to be compared, both
+ * (`proc_fs_hold`), into `path`, a path page or NULL, and unless `root` is NULL
+ * the pair of its root into `*root`, with no hold and so only to be compared,
  * under the lock of `fs`: the count of the record's changes then, for the
  * `since` of a store made from what this read (`struct vfs_dirs_new`).
  */
@@ -156,8 +147,8 @@ int proc_root_name_of(const struct process *p, char *buf, uint32_t cap);
  * `proc_dir_of` with a hold on the node and a count on the mount, taken under
  * the two locks, as Linux's get_task_root and get_task_pwd take a reference
  * to the path (fs/proc/base.c). The caller gives a pair whose mount is not
- * NULL back with `vfs_desc_close`, and holds the big lock, under which the
- * types that do not set `reads_unlocked` count their nodes' holds.
+ * NULL back with `vfs_desc_close`. The big lock is taken where the node's hold
+ * needs it (`vfs_try_hold`), so no spinlock may be held.
  */
 int proc_dir_hold(const struct process *p, int root, struct vfs_ref *out);
 

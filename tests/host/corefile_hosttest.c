@@ -417,23 +417,30 @@ void path_buf_put(char *buf)
 }
 
 /** Every process's working directory is the model type's one directory. */
-const char *proc_cwd(const struct process *p)
-{
-    (void)p;
-    return "/";
-}
-
-/** Copy the working directory of the model's ordinary mount. */
 void proc_cwd_read(const struct process *p, char *out)
 {
-    k_strncpy(out, proc_cwd(p), VFS_PATH_MAX);
+    (void)p;
+    k_strncpy(out, "/", VFS_PATH_MAX);
 }
 
 /** The working directory's start, which no model mount covers. */
-int path_buf_set_cwd(char *buf)
+int path_buf_set_cwd(char *buf, const struct vfs_ref *at, const char *cwd)
 {
-    return path_buf_set_dir(buf, current_proc->fs->cwd_mnt, current_proc->fs->cwd_node,
-                            proc_cwd(current_proc));
+    return path_buf_set_dir(buf, at->mnt, at->node, cwd);
+}
+
+/** The working directory's pair and path, held as vfs.c holds them. */
+void vfs_cwd_hold(char *text, struct vfs_ref *at)
+{
+    at->mnt = current_proc->fs->cwd_mnt;
+    at->node = current_proc->fs->cwd_node;
+    if (at->mnt) {
+        vfs_ref_hold(at);
+        vfs_desc_open(at->mnt);
+    }
+    if (text) {
+        proc_cwd_read(current_proc, text);
+    }
 }
 
 /** The model mount is the root mount. Its type is not KRFFS's, so its nodes
@@ -1020,6 +1027,13 @@ int vfs_file_locked(const struct vfs_mount *mnt)
 void vfs_node_lock(const struct vfs_ref *ref)
 {
     vfs_ns_lock(ref->mnt);
+}
+
+/** `vfs_node_lock` on a model with no served file system: always taken. */
+int vfs_node_lock_killable(const struct vfs_ref *ref)
+{
+    vfs_node_lock(ref);
+    return 0;
 }
 
 /** Give back a take of `vfs_node_lock`. */
