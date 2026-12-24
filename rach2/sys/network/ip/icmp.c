@@ -542,11 +542,11 @@ static int ping_attempts(uint32_t dst_ip, const uint8_t *dst6, int ifindex, uint
 
         if (me.replied) {
             rc = (int)(rtc_ticks_now() - start);
+            ping_release(&me); /* past the hold of the answer that wrote them */
             if (got) {
                 *got = me.reply_len;
                 *got_ttl = me.reply_ttl;
             }
-            ping_release(&me);
 
             return rc;
         }

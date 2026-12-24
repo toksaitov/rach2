@@ -1575,19 +1575,18 @@ void klog_flush(void)
  * way through, would be worse than the wait. The delivery that interrupted it
  * writes it out when its own record is finished.
  *
- * A record made where klog's shared state may not be written is kept for
- * later (`defer_put`); one made where it may comes after those kept before
- * it, which go out first (`klog_flush`), and those kept while it was being
- * written go out after it. Inside a delivery or a console write, those kept
- * before it join the ring and the queue ahead of it, and a record that finds
- * some left over, which the full queue could not take,
- * is kept behind them, so that it does not reach the ring first. A record
- * that finds others queued and no
- * delivery under way, as the panic's first does after it has let the
- * queue go (`klog_deliver_directly`), writes them out first and then goes
- * out itself, since behind a full queue it would be dropped, as Linux's
- * panic writes out every record the consoles have not had
- * (`console_flush_on_panic`, kernel/printk/printk.c:3449-3482).
+ * A record made where klog's shared state may not be written is kept for later
+ * (`defer_put`); one made where it may comes after those kept before it, which
+ * go out first (`klog_flush`), and those kept while it was being written go
+ * out after it. Inside a delivery or a console write, those kept before it
+ * join the ring and the queue ahead of it, and a record that finds some left
+ * over, which the full queue could not take, is kept behind them, so that it
+ * does not reach the ring first. A record that finds others queued and no
+ * delivery under way, as the panic's first does after it has let the queue go
+ * (`klog_deliver_directly`), writes them out first and then goes out itself,
+ * since behind a full queue it would be dropped, as Linux's panic writes out
+ * every record the consoles have not had (`console_flush_on_panic`,
+ * kernel/printk/printk.c:3449-3482).
  */
 static void klog_deliver(int prio, const char *subsystem, const char *format, va_list ap)
 {
