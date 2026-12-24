@@ -98,7 +98,7 @@ A directory descriptor's path is made again at each use: a synthetic directory's
 
 When recording a path, the expansion of object links below `/dev` examines the first component after `/dev`. It extends the search one component beyond `fd` to find a numbered descriptor. The standard input, output and error aliases name their descriptors directly.
 
-The working directory's path is in the `fs_struct` that `CLONE_FS` shares, in its 64 bytes (`CWD_MAX`) when it fits and in the heap, up to 4096 bytes, when it does not (`vfs_dirs_store`).
+The working directory's path is in the `fs_struct` that `CLONE_FS` shares, in its 64 bytes (`CWD_MAX`) when it fits and in the heap, up to 4096 bytes, when it does not (`vfs_dirs_store`). It is the path of the last `chdir`; `getcwd` and `/proc/PID/cwd` show the path the directory has now ([vfs.Readme.md](vfs.Readme.md#roots-and-working-directories)).
 
 An `O_PATH` open of a proc descriptor link keeps the mounted file or synthetic object the source descriptor names. A mounted inode gets a new path description, and a synthetic object shares its held description with access disabled on the new descriptor, so closing the source does not invalidate the path.
 

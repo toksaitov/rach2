@@ -42,6 +42,7 @@
 #include "fs/lock.h"
 #include "fs/pathbuf.h"
 #include "fs/dcache.h"
+#include "fs/dpath.h"
 #include "ipc/pipe.h"
 #include "ipc/mqueue.h"
 #include "io/poll.h"
@@ -11400,7 +11401,7 @@ static int32_t fchdir_again(fd_entry_t *entry)
  * outside the process's root, on a descriptor opened before a chroot or a
  * pivot_root, is entered as on Linux: the working directory keeps its path
  * from the root of the mount table (`cwd_outside`), relative names are
- * resolved from it, and getcwd answers -ENOENT until a chdir.
+ * resolved from it, and getcwd marks its path as unreachable (`cwd_path`).
  */
 long sys_fchdir(isr_params_t *params)
 {
@@ -11674,33 +11675,64 @@ long sys_swapoff(isr_params_t *params)
     return rc;
 }
 
-/** Whether the working directory has lost its name (`vfs_dir_removed`): asked
- * under the record's lock, since a thread that shares the directories
- * (CLONE_FS) may chdir meanwhile and let the directory go. */
-static int cwd_nameless(void)
+/** Put `front` before the path in the page `path`: 0, or -ENAMETOOLONG. */
+static int32_t path_put_front(char *path, const char *front)
 {
-    struct fs_struct *fs = current_proc->fs;
-    uint32_t flags = spin_lock_irqsave(&fs->lock);
-    int gone = fs->cwd_mnt && vfs_dir_removed(fs->cwd_mnt, fs->cwd_node);
+    uint32_t more = (uint32_t)k_strlen(front), len = (uint32_t)k_strlen(path);
 
-    spin_unlock_irqrestore(&fs->lock, flags);
-    return gone;
+    if (more + len + 1 > VFS_PATH_MAX) {
+        return -ENAMETOOLONG;
+    }
+    k_memmove(path + more, path, len + 1);
+    k_memcpy(path, front, more);
+    return 0;
 }
 
 /**
- * getcwd(2): copy the working directory's path from the process's root,
- * with its NUL, into the user's buffer in argument 0, of the size in
- * argument 1; the path's length with its NUL, as Linux's system call
+ * The working directory's present path into the path page `path`, as Linux's
+ * getcwd makes it from the pair it holds (fs/d_path.c in 6.12): from the
+ * process's root, or for a directory outside it "(unreachable)" and the path
+ * `dpath_dir` gives. A directory that has no mount, or whose path cannot be
+ * read, has the path that the last chdir stored. The directory is held
+ * meanwhile, since a thread that shares it (CLONE_FS) may chdir. 0, -ENOENT for
+ * a directory that was removed, or -ENAMETOOLONG. May sleep.
+ */
+static int32_t cwd_path(char *path)
+{
+    char *now = path_buf_get();
+    struct vfs_ref at;
+    int32_t rc;
+
+    vfs_cwd_hold(path, &at);
+    rc = at.mnt && now ? dpath_dir(&at, now) : -ENOENT;
+    if (rc >= 0) {
+        k_memcpy(path, now, k_strlen(now) + 1);
+    } else if (rc != -ENAMETOOLONG) {
+        rc = 0;
+        if (cwd_outside(path)) {
+            k_memmove(path, path + 1, k_strlen(path));
+            rc = DPATH_OUTSIDE;
+        }
+    }
+    if (at.mnt) {
+        rc = vfs_dir_removed(at.mnt, at.node) ? -ENOENT : rc;
+        vfs_desc_close(at.mnt, at.node, NULL);
+    }
+    path_buf_put(now);
+    return rc == DPATH_OUTSIDE ? path_put_front(path, "(unreachable)") : rc;
+}
+
+/**
+ * getcwd(2): copy the working directory's path from the process's root
+ * (`cwd_path`), with its NUL, into the user's buffer in argument 0, of the size
+ * in argument 1; the path's length with its NUL, as Linux's system call
  * returns, or -EFAULT for a NULL or bad buffer, -EINVAL for a size of 0,
- * -ERANGE for a path that does not fit, -ENOENT for a working directory that
- * was removed, or for one outside the root, which no path from the root
- * names, as the C libraries report Linux's "(unreachable)" path, or -ENOMEM
- * when no path page is to be had.
- *
- * The path is copied into a path page before the copy out, which may sleep on a
- * fault, and under its own lock (`proc_cwd_read`), since a thread that shares
- * the working directory (CLONE_FS) may chdir meanwhile, which frees a long
- * path's string.
+ * -ERANGE for a path that does not fit, -ENAMETOOLONG for one longer than a
+ * path may be, -ENOENT for a working directory that was removed, or -ENOMEM
+ * when no path page is to be had. The path of a directory outside the root
+ * begins with "(unreachable)", as Linux's does, which the C libraries answer
+ * with ENOENT. It is made in a path page before the copy out, which may sleep
+ * on a fault.
  */
 long sys_getcwd(isr_params_t *params)
 {
@@ -11723,16 +11755,16 @@ long sys_getcwd(isr_params_t *params)
     if (!cwd) {
         return -ENOMEM;
     }
-    proc_cwd_read(current_proc, cwd);
-    cwd_len = (uint32_t)k_strlen(cwd);
-    if (cwd_outside(cwd) || cwd_nameless()) {
-        rc = -ENOENT;
-    } else if (cwd_len + 1 > size) {
-        rc = -ERANGE;
-    } else if (copy_to_user(buf, cwd, cwd_len + 1) != 0) {
-        rc = -EFAULT;
-    } else {
-        rc = (int32_t)(cwd_len + 1);
+    rc = cwd_path(cwd);
+    if (rc == 0) {
+        cwd_len = (uint32_t)k_strlen(cwd);
+        if (cwd_len + 1 > size) {
+            rc = -ERANGE;
+        } else if (copy_to_user(buf, cwd, cwd_len + 1) != 0) {
+            rc = -EFAULT;
+        } else {
+            rc = (int32_t)(cwd_len + 1);
+        }
     }
     path_buf_put(cwd);
     return rc;

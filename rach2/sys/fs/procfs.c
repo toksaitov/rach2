@@ -50,6 +50,7 @@
 #include "../mm/swapfile.h"
 #include "bcache.h"
 #include "dcache.h"
+#include "dpath.h"
 #include "ext2.h"
 
 #include "../block/loop.h"
@@ -1406,54 +1407,36 @@ static void dir_let_go(const struct vfs_ref *dir)
     }
 }
 
-/** A path from the mount table becomes relative to the reader's root.
- * A path outside that root remains absolute, as the saved exec path did. */
-static void exe_relative(char *path)
+/** The present path of the held file `file`, which keeps no entry, from the
+ * root of the mount table, or of a directory from the reader's root, which
+ * `*seen` then says, into `path` of VFS_PATH_MAX bytes: 0, or the error of
+ * finding it. May sleep. */
+static int node_path_of(const struct open_file *file, const struct vfs_stat *st, char *path,
+                        int *seen)
 {
-    struct vfs_ref root;
-    char *prefix = NULL;
-    uint32_t n;
-    int rc, locked;
+    struct vfs_ref at;
+    int locked, rc;
 
-    if (!current_proc || proc_dir_hold(current_proc, 1, &root) != 0) {
-        return;
+    at.mnt = file->vmnt;
+    at.node = file->vnode;
+    *seen = (st->mode & 0170000u) == 0040000u;
+    if (*seen) {
+        rc = dpath_dir(&at, path);
+        return rc > 0 ? 0 : rc;
     }
-    if (!root.mnt || !(prefix = kmalloc(VFS_PATH_MAX)) || vfs_enter_held(root.mnt) != 0) {
-        dir_let_go(&root);
-        kfree(prefix);
-        return;
-    }
-    locked = path_ns_lock(root.mnt, 0);
-    rc = vfs_node_path(root.mnt, root.node, prefix, VFS_PATH_MAX);
+    locked = path_ns_lock(at.mnt, 0);
+    rc = vfs_node_path(at.mnt, at.node, path, VFS_PATH_MAX);
     if (locked) {
-        vfs_ns_unlock(root.mnt);
+        vfs_ns_unlock(at.mnt);
     }
-    if (rc == -ENOENT && vfs_dir_removed(root.mnt, root.node)) {
-        rc = proc_root_name_of(current_proc, prefix, VFS_PATH_MAX);
-    }
-    vfs_leave(root.mnt);
-    dir_let_go(&root);
-    if (rc == 0) {
-        n = 0;
-        while (prefix[n] && path[n] == prefix[n]) {
-            n++;
-        }
-        if (n > 1 && !prefix[n] && (path[n] == '/' || path[n] == '\0')) {
-            k_memmove(path, path + n, k_strlen(path + n) + 1);
-            if (!path[0]) {
-                path[0] = '/';
-                path[1] = '\0';
-            }
-        }
-    }
-    kfree(prefix);
+    return rc;
 }
 
-/** Reconstruct the executable's present path with its description held.
+/** Reconstruct the executable's present path, or an open file's, from the
+ * reader's root (`dpath_seen`), with its description held.
  * A named file on a file-locked mount uses the rename sequence and waits
  * for changes with the namespace lock free. Other paths use that lock
- * (`path_ns_lock`).
- * The description is released before the reader's root is read.
+ * (`path_ns_lock`), but for a directory's (`dpath_dir`).
  * NULL with `*err` -EIO when the path, the held name's path or the attributes
  * cannot be read, which the reader answers, never a recorded name in its
  * place; `*err` is 0 otherwise. */
@@ -1461,7 +1444,7 @@ static char *exe_file_path(struct open_file *file, int *deleted, int *err)
 {
     struct vfs_stat st;
     char *path = NULL;
-    int rc, lock_mount;
+    int rc, lock_mount, seen = 0;
 
     *deleted = 0;
     *err = 0;
@@ -1469,8 +1452,8 @@ static char *exe_file_path(struct open_file *file, int *deleted, int *err)
         return NULL;
     }
     fd_ofd_ref(file);
-    lock_mount = path_ns_lock(file->vmnt, file->name != NULL);
     if (file->name) {
+        lock_mount = path_ns_lock(file->vmnt, 1);
         *deleted = vfs_name_deleted(file->name);
         path = kmalloc(VFS_PATH_MAX);
         if (path &&
@@ -1481,15 +1464,22 @@ static char *exe_file_path(struct open_file *file, int *deleted, int *err)
             kfree(path);
             path = NULL;
         }
+        if (lock_mount) {
+            vfs_ns_unlock(file->vmnt);
+        }
     } else {
+        lock_mount = path_ns_lock(file->vmnt, 0);
         rc = vfs_getattr(file->vmnt, file->vnode, &st);
+        if (lock_mount) {
+            vfs_ns_unlock(file->vmnt);
+        }
         if (rc == 0) {
             *deleted = st.nlink == 0;
         } else if (rc == -EIO) {
             *err = -EIO;
         }
         if (!*err && !*deleted && (path = kmalloc(VFS_PATH_MAX)) != NULL &&
-            (rc = vfs_node_path(file->vmnt, file->vnode, path, VFS_PATH_MAX)) != 0) {
+            (rc = node_path_of(file, &st, path, &seen)) != 0) {
             if (rc == -EIO) {
                 *err = -EIO;
             }
@@ -1497,13 +1487,10 @@ static char *exe_file_path(struct open_file *file, int *deleted, int *err)
             path = NULL;
         }
     }
-    if (lock_mount) {
-        vfs_ns_unlock(file->vmnt);
+    if (path && !seen) {
+        (void)dpath_seen(file->vmnt, path);
     }
     fd_ofd_unref(file);
-    if (path) {
-        exe_relative(path);
-    }
     return path;
 }
 
@@ -1713,11 +1700,28 @@ static int root_link_text(const struct vfs_ref *root, int named, char *path, cha
     }
     rc = root_path_of(root, named, path, VFS_PATH_MAX, &gone);
     if (rc == 0) {
-        exe_relative(path);
+        (void)dpath_seen(root->mnt, path);
         rc = exe_put(buf, cap, 0, path);
         rc = gone ? exe_put(buf, cap, rc, " (deleted)") : rc;
     }
     return rc;
+}
+
+/** The text of the cwd link of a process whose working directory is `cwd`,
+ * which the caller holds, into `buf` of `cap` bytes, which has the `n` bytes of
+ * the path the process keeps for it: the directory's path from the caller's
+ * root, or the one kept for a directory with no mount or whose path cannot be
+ * had, as a removed one's. `path` has VFS_PATH_MAX bytes. The length. May
+ * sleep. */
+static int cwd_link_text(const struct vfs_ref *cwd, char *path, char *buf, int cap, int n)
+{
+    if (!cwd->mnt) {
+        return n;
+    }
+    if (dpath_dir(cwd, path) >= 0) {
+        n = exe_put(buf, cap, 0, path);
+    }
+    return vfs_dir_removed(cwd->mnt, cwd->node) ? exe_put(buf, cap, n, " (deleted)") : n;
 }
 
 /**
@@ -1734,7 +1738,8 @@ static int readlink_dir_of(const process_t *p, int root, char *buf, int cap)
     if (proc_dir_of(p, root, &dir) != 0) {
         return -ENOENT;
     }
-    if (root && !(path = kmalloc(VFS_PATH_MAX))) {
+    path = kmalloc(VFS_PATH_MAX);
+    if (!path) {
         return -ENOMEM;
     }
     rc = procfs_trace_begin(p, 0);
@@ -1748,8 +1753,8 @@ static int readlink_dir_of(const process_t *p, int root, char *buf, int cap)
     if (rc == 0) {
         if (root) {
             n = root_link_text(&dir, n == 0, path, buf, cap);
-        } else if (n >= 0 && dir.mnt && vfs_dir_removed(dir.mnt, dir.node)) {
-            n = exe_put(buf, cap, n, " (deleted)");
+        } else if (n >= 0) {
+            n = cwd_link_text(&dir, path, buf, cap, n);
         }
         dir_let_go(&dir);
         rc = n;
@@ -4111,16 +4116,43 @@ static void table_path_target(struct procfs_text *t, const char *path)
     kfree(prefix);
 }
 
+/** Append to `t` the path the reader has for the synthetic directory that `e`
+ * holds with its mount (`dpath_dir`): 1, or 0 with nothing appended for one
+ * that holds none or whose path cannot be had. */
+static int synth_held_target(struct procfs_text *t, const fd_entry_t *e)
+{
+    struct vfs_ref at;
+    char *path;
+    int had;
+
+    if (!e->ofd || !e->ofd->synth_mnt || !e->ofd->synth_node) {
+        return 0;
+    }
+    at.mnt = e->ofd->synth_mnt;
+    at.node = e->ofd->synth_node;
+    path = kmalloc(VFS_PATH_MAX);
+    had = path && dpath_dir(&at, path) >= 0;
+    if (had) {
+        ap_str(t, path);
+    }
+    kfree(path);
+    return had;
+}
+
 /**
- * Append to `t` the /proc link target of the synthetic directory `e`: the
- * path from the reader's root by which it was opened, when it was opened by
- * a path, and otherwise the path its kind and owner give.
+ * Append to `t` the /proc link target of the synthetic directory `e`: its
+ * present path, or for one that is gone the path from the reader's root by
+ * which it was opened, when it was opened by a path, and otherwise the path its
+ * kind and owner give.
  */
 static void synth_dir_target(struct procfs_text *t, const fd_entry_t *e)
 {
     struct synth_dir *sd = (struct synth_dir *)e->priv;
     char path[64];
 
+    if (synth_held_target(t, e)) {
+        return;
+    }
     if (e->ofd && fd_opened_whole(e->ofd)) {
         table_path_target(t, fd_opened_whole(e->ofd));
     } else if (sd) {

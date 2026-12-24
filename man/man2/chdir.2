@@ -108,7 +108,7 @@ and absolute symbolic links still going by the root, and
 .Fn getcwd
 fails with
 .Er ENOENT ,
-as Linux's fails for a directory it cannot name from the root.
+as Linux's C libraries fail for a directory no path from the root names.
 A synthetic directory under
 .Pa /dev ,
 .Pa /proc
@@ -134,15 +134,21 @@ on the removed directory, with its path kept.
 Changing the working directory releases the previous reference.
 .Pp
 .Fn getcwd
-copies the stored absolute path, including its terminating null byte,
-to
+copies the absolute path of the working directory, including its
+terminating null byte, to
 .Fa buf .
-The path is the one from the process's root directory, which
+The path is the one the directory has now, after a rename of it, of a
+directory above it or of one above its mount, from the process's root
+directory, which
 .Xr chroot 2
 may have moved.
 .Fa size
 is the buffer capacity in bytes and must include room for that byte.
-A working directory outside the root, and one that has been removed, gives
+A working directory outside the root, one in a mount that
+.Xr umount2 2
+detached with
+.Dv MNT_DETACH ,
+and one that has been removed, give
 .Er ENOENT .
 With a non-null buffer, size zero gives
 .Er EINVAL
@@ -164,6 +170,12 @@ The raw
 .Fn getcwd
 call requires a non-null buffer and returns the length including the
 terminating null byte.
+For a working directory that no path from the root names it succeeds, as
+on Linux, with
+.Ql (unreachable)
+before the path from the top of the tree of mounts the directory is in;
+the C library answers a path that does not begin with a slash with
+.Er ENOENT .
 .Sh RETURN VALUES
 .Fn chdir
 and

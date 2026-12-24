@@ -84,6 +84,7 @@ C_SRC_SHARED = kernel.c \
     sys/fs/name.c \
     sys/fs/walkseq.c \
     sys/fs/dcache.c \
+    sys/fs/dpath.c \
     sys/fs/fat32.c \
     sys/fs/fat32name.c \
     sys/fs/fatcommon.c \

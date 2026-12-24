@@ -54,9 +54,9 @@ outside the root.
 A descriptor of a directory outside the root, opened before the call, is
 made the working directory by
 .Xr fchdir 2 ,
-as on Linux, where
+as on Linux, and
 .Xr getcwd 2
-fails with
+then fails with
 .Er ENOENT ;
 it and the
 .Fn *at

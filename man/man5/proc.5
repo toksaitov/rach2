@@ -2736,9 +2736,8 @@ directory.
 A descriptor that is closed has no link, also while its release waits
 for a call of another thread that is using it.
 .It Pa /proc/PID/cwd , /proc/PID/root
-Symbolic links to the process's working directory, the path
-.Xr getcwd 3
-gives it, and to its root directory,
+Symbolic links to the process's working directory, by the path it has now,
+after a rename above it too, and to its root directory,
 .Pa /
 unless
 .Xr chroot 2
@@ -2749,6 +2748,14 @@ sees it from its own root.
 A process in a container that reads its own root, or another's that
 shares it, reads
 .Pa / .
+A directory outside the reader's root, or in a mount that
+.Xr umount2 2
+detached, reads as its path from the top of the tree of mounts it is in,
+as on Linux, where the
+.Xr getcwd 2
+system call puts
+.Ql (unreachable)
+before that path.
 A directory removed since reads as the path it had with
 .Ql \ (deleted)
 after it, as on Linux.
