@@ -78,7 +78,7 @@ void dcache_init(uint32_t heap_pages);
  * last looked at and one whose put may write to the disk, and keep
  * DCACHE_LEAST. Returns the names given back, with those looked at in
  * `*scanned`. Their memory goes to the heap, whose own shrinker gives the
- * frames back. The caller holds the big lock and no file lock.
+ * frames back. The caller holds no file lock.
  */
 uint32_t dcache_shrink(uint32_t scan, uint32_t *scanned);
 

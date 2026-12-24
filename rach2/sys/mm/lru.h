@@ -35,9 +35,9 @@
  * them, a swap device (`lru_set_anon_reclaim`), as Linux leaves its
  * anonymous lists alone without swap (can_age_anon_pages).
  *
- * The scans run as a shrinker of reclaim (pressure.h), after the caches,
- * under the big lock, and never sleep. How much of a batch each kind gives
- * is Linux's get_scan_count (`lru_file_share`).
+ * The scans run as a shrinker of reclaim (pressure.h), after the caches, on
+ * several processors at once, and never sleep. How much of a batch each kind
+ * gives is Linux's get_scan_count (`lru_file_share`).
  */
 #ifndef _LRU_H_
 #define _LRU_H_
@@ -217,14 +217,11 @@ int lru_refault_recent(uint32_t a, uint32_t b);
  * is written, so the count leaves it out. Each scan of an inactive list notes
  * its cost (`lru_note_cost`): the pages it sent to swap, and the pages it
  * looked at and kept. Returns the frames given back to the allocator and adds
- * the pages looked at to `*scanned`. Under the big lock, from a thread; nothing
- * here sleeps. With `give_way`, which kswapd's pass sets, it lets other threads
- * have the big lock every few pages that reclaim tries, since each page may
- * wait for every processor's flush of its translations, and every 32 pages a
- * scan looks at, and may switch to one (`bkl_mem_break`); the caller then holds
- * no lock but the big lock. Without it, with interrupts on outside an
- * interrupt, a processor that has claimed the big lock has it every 32 pages a
- * scan looks at (`bkl_yield`).
+ * the pages looked at to `*scanned`. From a thread that holds no spinlock;
+ * nothing here sleeps. With `give_way`, which kswapd's pass sets, it may
+ * switch to another thread every few pages that reclaim tries, since each page
+ * may wait for every processor's flush of its translations, and every 32 pages
+ * a scan looks at (`sched_give_way`); the caller then holds no lock.
  */
 uint32_t lru_shrink(uint32_t want, uint32_t file, uint32_t scan, int give_way, uint32_t *scanned);
 
@@ -282,7 +279,7 @@ int lru_anon_reclaimable(void);
  * their sizes and carries what comes to less than a frame on to its next
  * batch, as Linux's scan of each list grows with the list, so that a small
  * source gives frames in proportion over many batches, instead of one a
- * batch or none. Under the big lock, from a thread.
+ * batch or none. Any context.
  */
 uint32_t lru_file_share(size_t caches, int equal, size_t *lists);
 

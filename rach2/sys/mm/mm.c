@@ -397,16 +397,13 @@ static void exe_interp_set(struct mm *mm, struct open_file *ofd)
 }
 
 /** Let go of the files the dead space `mm` ran from, and of a victim's place
- * on the list that the choice of a victim waits for (`mem_oom_freed`), under
- * the big lock, which that list needs. The word goes to its last value in one
- * step, as it goes to a victim's (`oom_kill`), so that a space whose pages are
- * back is never put on the list. */
+ * on the list that the choice of a victim waits for (`mem_oom_freed`). The word
+ * goes to its last value in one step, as it goes to a victim's (`oom_kill`), so
+ * that a space whose pages are back is never put on the list. */
 static void mm_end_files(struct mm *mm)
 {
     if (arch_atomic_xchg(&mm->oom_victim, MM_OOM_ENDED) == MM_OOM_VICTIM) {
-        bkl_enter();
         mem_oom_freed(mm);
-        bkl_exit();
     }
     if (mm->interp_file) {
         struct open_file *ofd = mm->interp_file;

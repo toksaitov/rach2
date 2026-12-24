@@ -17,18 +17,18 @@
 
 /**
  * The penalty of the frames the thread `p` was charged past memory.high
- * (`mem_high_return`), under the big lock, taken here when the entry ran
- * without it (`locked` 0), with interrupts on and the thread marked in a
+ * (`mem_high_return`), without the big lock, which is given back when the entry
+ * took it (`locked`), with interrupts on and the thread marked in a
  * call, as the signal work runs. Interrupts are off again at the return,
- * and the big lock is held: returns 1, the caller's new `locked`.
+ * whose 0 is the caller's new `locked`.
  */
 static int leave_memhigh(process_t *p, int locked)
 {
     uint32_t was_in_call = p->in_syscall;
     uint32_t flags;
 
-    if (!locked) {
-        bkl_enter();
+    if (locked) {
+        bkl_exit();
     }
     p->in_syscall = 1;
     flags = kirq_save();
@@ -36,7 +36,7 @@ static int leave_memhigh(process_t *p, int locked)
     mem_high_return();
     (void)kirq_save();
     p->in_syscall = was_in_call;
-    return 1;
+    return 0;
 }
 
 /**

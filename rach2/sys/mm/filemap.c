@@ -2329,14 +2329,14 @@ static int file_cut_match(const vma_t *r, void *arg, uintptr_t *lo, uintptr_t *h
 /** Take the pages from `first` on of the file `ino` of `mnt` out of its
  * mappings on `maps`, private copies among them, as Linux's
  * truncate_pagecache does for every file (mm/truncate.c:785). No table names
- * these pages, so when there is such a mapping every process is walked, under
- * the big lock. */
+ * these pages, so when there is such a mapping every process is walked
+ * (`paging_zap_where`). The file has its new size, so that a fault reads none
+ * of them again. */
 static void maps_cut(const struct vfs_mount *mnt, uint64_t ino, uint32_t first)
 {
     const struct filemap *m;
     struct file_cut c;
     uint32_t flags;
-    int taken;
 
     c.mnt = vfs_mount_base(mnt);
     c.ino = ino;
@@ -2345,16 +2345,8 @@ static void maps_cut(const struct vfs_mount *mnt, uint64_t ino, uint32_t first)
     for (m = maps; m && !cut_names(&c, m); m = m->next) {
     }
     spin_unlock_irqrestore(&maps_lock, flags);
-    if (!m) {
-        return;
-    }
-    taken = !bkl_held();
-    if (taken) {
-        bkl_enter();
-    }
-    paging_zap_where(file_cut_match, &c);
-    if (taken) {
-        bkl_exit();
+    if (m) {
+        paging_zap_where(file_cut_match, &c);
     }
 }
 
@@ -2602,7 +2594,6 @@ static int shmem_cut_match(const vma_t *r, void *arg, uintptr_t *lo, uintptr_t *
 void filemap_shmem_cut(struct shmem *sh, uint32_t first)
 {
     struct shmem_cut c;
-    int taken = !bkl_held();
 
     if (!sh->disk) {
         paging_cut_spaces(&sh->spaces, first);
@@ -2610,13 +2601,7 @@ void filemap_shmem_cut(struct shmem *sh, uint32_t first)
     }
     c.sh = sh;
     c.first = first;
-    if (taken) {
-        bkl_enter();
-    }
     paging_zap_where(shmem_cut_match, &c);
-    if (taken) {
-        bkl_exit();
-    }
 }
 
 int filemap_holds(const void *node)

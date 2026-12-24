@@ -4587,8 +4587,7 @@ static void _syscall_handler(isr_params_t *params)
  * forms, statfs, and an open with O_TMPFILE walk to their file or directory the
  * same way (`file_walk`), and they and their forms with a descriptor take it
  * for a file whose type changes it, or counts its blocks, under it
- * (`fd_attr_lock`, `mnt_writes_unlocked`, `statfs_of_mount`), and a truncation
- * to unmap the pages of a disk file past its new end (`filemap_shmem_cut`).
+ * (`fd_attr_lock`, `mnt_writes_unlocked`, `statfs_of_mount`).
  * chdir, fchdir and chroot take it for a directory of a type that has its nodes
  * under it, /dev, /proc and /sys among them, and to store a directory that
  * several threads share (`chdir_unlocked`, `dirs_enter`).
