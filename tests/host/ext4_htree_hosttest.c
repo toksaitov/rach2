@@ -48,9 +48,9 @@
  * block where its hash belongs, and the checksums, by a CRC of its own. e2fsck
  * judges the volume.
  *
- * The groups run alone with --NAME-only: hash, made, fill, deep, collide, list,
- * seek, damage, sums, full and memory. The test includes no hosted header, as
- * ext2_hosttest.c does not.
+ * The groups run alone with --NAME-only: hash, made, own, fill, deep, collide,
+ * list, seek, damage, sums, full and memory. The test includes no hosted
+ * header, as ext2_hosttest.c does not.
  */
 #include "../../rach2/sys/fs/ext2_internal.h"
 #include "../../rach2/sys/fs/jbd2.h"
@@ -812,9 +812,11 @@ static void volume_make(int block, int mib, const char *features, const char *tr
     own = names;
 }
 
+static int plain; /* the next mount is one of ext2, without a journal */
+
 /** Mount the volume on the disk for the row `name`, with the model as its
- * journal, and hold `d` and the files. The features that the mount does not
- * know, and its journal, are put aside for it. */
+ * journal unless `plain` is set, and hold `d` and the files. The features that
+ * the mount does not know, and its journal, are put aside for it. */
 static void volume_mount(const char *name)
 {
     uint32_t compat = rd32(disk + SB + 92), ro = rd32(disk + SB + 100), i;
@@ -841,11 +843,13 @@ static void volume_mount(const char *name)
     mnt.flags &= ~VFS_MS_RDONLY;
     bcache_sync(&dev);
     memset(&journal, 0, sizeof(journal));
-    if (bcache_journal(&dev, wrote, 0) != 0) {
-        k_panic("no journal");
+    if (!plain) {
+        if (bcache_journal(&dev, wrote, 0) != 0) {
+            k_panic("no journal");
+        }
+        em->journal = &journal;
+        em->compat = compat;
     }
-    em->journal = &journal;
-    em->compat = compat;
     wr32(disk + SB + 92, compat);
     wr32(disk + SB + 100, ro);
     if (ro & CHECKSUMS) {
@@ -1250,6 +1254,53 @@ static void made_rows(void)
         names_find(rows[r].names + 3000);
         ls_all(1);
         sound("changed");
+        volume_drop();
+    }
+}
+
+/** Directories as this driver leaves them on a volume without a journal, which
+ * then gets one, as `tune2fs -j` does it: every name is found, and changes go
+ * on. One of a single block gets its index when it is full, and one of more
+ * never does. */
+static void own_rows(void)
+{
+    static const struct {
+        const char *name;
+        uint32_t among; /* the names that come and go */
+        int index;
+    } rows[] = {{"own: a block of ext2's", 36, 1}, {"own: blocks of ext2's", 3000, 0}};
+    static uint8_t kept[NAMES];
+    uint32_t r, count, compat;
+
+    filler = 80;
+    for (r = 0; r < sizeof(rows) / sizeof(rows[0]); r++) {
+        volume_make(4096, 32, "dir_index", tree_make(0), 0, 0);
+        compat = rd32(disk + SB + 92);
+        plain = 1;
+        volume_mount(rows[r].name);
+        plain = 0;
+        names_turn(4000, rows[r].among, 8);
+        if (bcache_sync(&dev) != 0) {
+            k_panic("the cache was not written");
+        }
+        dir_judge("as ext2 left it");
+        check((rd32(v_inode(dir_ino) + 4) == 4096) == rows[r].index, "it has %u bytes",
+              rd32(v_inode(dir_ino) + 4));
+        memcpy(kept, there, sizeof(kept));
+        count = have;
+        volume_drop();
+        wr32(disk + SB + 92, compat);
+        volume_mount(rows[r].name);
+        memcpy(there, kept, sizeof(kept));
+        have = count;
+        names_find(rows[r].among);
+        ls_all(7);
+        names_turn(3000, 2000, 10);
+        dir_judge("changed with a journal");
+        check((dir_depth > 0) == rows[r].index, "its index has %u levels", dir_depth);
+        names_find(rows[r].among);
+        ls_all(100);
+        sound("changed with a journal");
         volume_drop();
     }
 }
@@ -1786,8 +1837,7 @@ static void full_rows(void)
 extern long kheap_host_fail_in;
 
 /** An allocation that fails refuses the name and leaves the directory as it
- * was, and the journal goes on. e2fsck is not asked, since the allocator loses
- * a block whose group's descriptor it cannot store. */
+ * was, no block is lost, and the journal goes on. */
 static void memory_rows(void)
 {
     uint32_t k, refused = 0, i;
@@ -1836,6 +1886,7 @@ static void memory_rows(void)
         }
     }
     ls_close();
+    sound("at the end");
     volume_drop();
 }
 
@@ -1846,10 +1897,10 @@ int main(int argc, char **argv)
         const char *name;
         void (*run)(void);
     } groups[] = {
-        {"--hash-only", hash_rows}, {"--made-only", made_rows},       {"--fill-only", fill_rows},
-        {"--deep-only", deep_rows}, {"--collide-only", collide_rows}, {"--list-only", list_rows},
-        {"--seek-only", seek_rows}, {"--damage-only", damage_rows},   {"--sums-only", sums_rows},
-        {"--full-only", full_rows}, {"--memory-only", memory_rows}};
+        {"--hash-only", hash_rows}, {"--made-only", made_rows}, {"--own-only", own_rows},
+        {"--fill-only", fill_rows}, {"--deep-only", deep_rows}, {"--collide-only", collide_rows},
+        {"--list-only", list_rows}, {"--seek-only", seek_rows}, {"--damage-only", damage_rows},
+        {"--sums-only", sums_rows}, {"--full-only", full_rows}, {"--memory-only", memory_rows}};
     unsigned i, ran = 0;
 
     host_command_server();
