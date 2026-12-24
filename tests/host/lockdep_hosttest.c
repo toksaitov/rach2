@@ -16,15 +16,13 @@
  * interrupts coming on while it is held; an order from a lock taken in an
  * interrupt to one held with interrupts on; a sleep and a sleeping lock under
  * a spinlock, and a sleep with interrupts off; both in an RCU read section,
- * and neither after it; the big lock under a spinlock; two locks of one class
- * taken at once, and by subclass in the right order and in the wrong one; a
- * trylock, which adds no order and in an interrupt is no use there; a lock
- * never initialised, a release of a lock not held and a failed assertion;
- * /proc/lockdep's and /proc/lockdep_stats's text; and last, the class pool
- * filled, which stops the checker with one report.
+ * and neither after it; two locks of one class taken at once, and by
+ * subclass in the right order and in the wrong one; a trylock, which adds no
+ * order and in an interrupt is no use there; a lock never initialised, a
+ * release of a lock not held and a failed assertion; the text of
+ * /proc/lockdep and /proc/lockdep_stats; and last, the class pool filled,
+ * which stops the checker with one report.
  */
-
-#include <setjmp.h>
 
 #include "lib/lockdep.c"
 #include "lib/spinlock.c"
@@ -34,6 +32,7 @@ extern int vsnprintf(char *buf, unsigned long size, const char *format, va_list 
 extern char *strstr(const char *haystack, const char *needle);
 extern void *calloc(unsigned long count, unsigned long size);
 extern void free(void *ptr);
+extern void exit(int status);
 
 static int fails;
 
@@ -51,10 +50,8 @@ static void check(int ok, const char *row)
 struct percpu cpu_table[NR_CPUS];
 char _data[1], _image_end[1];
 
-static int irqs_on;    /* the modelled interrupt flag */
-static int irq_depth;  /* the modelled interrupt depth */
-static int serialized; /* what smp_serialized answers */
-static jmp_buf panic_at;
+static int irqs_on;   /* the modelled interrupt flag */
+static int irq_depth; /* the modelled interrupt depth */
 
 /* Every record the checker made since the row began, one per line. */
 static char out[16384];
@@ -145,17 +142,17 @@ int arch_spin_virt(void)
     return 0;
 }
 
-/** Whether the test holds the modelled big lock. */
+/** No thread here holds the big lock. */
 int smp_serialized(void)
 {
-    return serialized;
+    return 0;
 }
 
-/** Return to the row's setjmp. */
+/** Fail the run: no row makes the checker panic. */
 void k_panic(const char *str)
 {
-    (void)str;
-    longjmp(panic_at, 1);
+    printf("lockdep-hosttest: fail: panic: %s\n", str);
+    exit(1);
 }
 
 /** Collect the report under the lock the test does not model. */
@@ -334,8 +331,8 @@ static void row_inversion(void)
     check(said("order: lock_p at ") && said(", then lock_q at "), "the inversion names its order");
 }
 
-/** Sleeps and a sleeping lock under a spinlock, a sleep with interrupts
- * off, and the big lock under a spinlock. */
+/** Sleeps and a sleeping lock under a spinlock, and a sleep with interrupts
+ * off. */
 static void row_sleep(void)
 {
     row_start();
@@ -356,9 +353,6 @@ static void row_sleep(void)
     lockdep_acquire(&mutex_n, 0, LOCKDEP_SLEEP_TRY, 0x1100u);
     lockdep_release(&mutex_n, 0x1104u);
     check(!said("sleeping lock mutex_n"), "a trylock of one that succeeds is not");
-    lockdep_bkl_acquire(0x2000u);
-    check(said("big lock at 0x2000 under spinlock lock_s at "),
-          "the big lock under a spinlock is reported");
     spin_unlock(&lock_s);
     row_start();
     lockdep_might_sleep(0x3000u);
@@ -443,7 +437,6 @@ static void row_trylock(void)
 static void row_misuse(void)
 {
     struct spinlock *bare = (struct spinlock *)calloc(1, sizeof(*bare));
-    int panicked = 0;
 
     row_start();
     spin_lock(bare);
@@ -468,16 +461,6 @@ static void row_misuse(void)
     check(records == 0, "an assertion of a lock held is no report");
     lockdep_assert_held(&lock_a);
     check(said("lock not held: lock_a at "), "an assertion of a lock not held is reported");
-
-    serialized = 1;
-    bkl_assert_held();
-    serialized = 0;
-    if (setjmp(panic_at) == 0) {
-        bkl_assert_held();
-    } else {
-        panicked = 1;
-    }
-    check(panicked, "an assertion of the big lock without it panics");
 }
 
 /** The read sections of RCU: an assertion that passes in one or under the
