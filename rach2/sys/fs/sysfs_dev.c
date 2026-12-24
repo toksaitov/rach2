@@ -22,11 +22,6 @@
 #include "../proc/smp.h"
 #include "../proc/wait_queue.h"
 #include "../rfkill.h"
-#include "../timer.h"
-
-/* How often kueventd compares, in milliseconds, as often as netlink
- * compares the interfaces for its listeners. */
-#define PASS_MS 100
 
 /* The classes of character devices, in the order of `class_names`. */
 #define CLASS_TTY   0
@@ -98,11 +93,11 @@ struct fixed_dev {
 static struct fixed_dev *fixed;
 static int fixed_count, fixed_cap;
 
-/* kueventd's wait, the count of kicks it sleeps until the next of, and
- * whether a pass is under way and whether another was asked for during it,
- * under the big lock. */
+/* kueventd's wait, and whether a kick came since its last pass began, an
+ * atomic exchange on both sides; and whether a pass is under way and whether
+ * another was asked for during it, under the big lock. */
 static wait_queue_t kick_wait;
-static volatile uint32_t kicks;
+static volatile unsigned int kicked;
 static int syncing, again;
 static process_t *thread;
 
@@ -817,45 +812,29 @@ void sysfs_dev_sync(void)
 
 void sysfs_dev_kick(void)
 {
-    kicks++;
+    (void)arch_atomic_xchg(&kicked, 1);
     if (thread) {
         wq_wake_all(&kick_wait);
     }
 }
 
-/* kueventd's sleep: the count of kicks when it began and the tick it ends
- * at. */
-struct kick_arg {
-    uint32_t kicks;
-    uint64_t due;
-};
-
-/** Whether kueventd's sleep, its `struct kick_arg`, is over. */
+/** Whether kueventd's sleep is over. */
 static int kick_due(void *arg)
 {
-    const struct kick_arg *a = (const struct kick_arg *)arg;
-
-    return kicks != a->kicks || tick_count() >= a->due;
+    (void)arg;
+    return kicked != 0;
 }
 
-/** kueventd: a pass, then a sleep of PASS_MS or until a kick. The count of
- * kicks is read before each pass, so a kick during one brings another. */
+/** kueventd: a pass, which takes the big lock, then a sleep until a kick. The
+ * kick is taken back before each pass, so that one during it brings another. */
 static void kueventd_main(void)
 {
-    struct kick_arg a;
-    uint32_t flags;
-
     arch_irq_enable();
     for (;;) {
-        a.kicks = kicks;
+        (void)arch_atomic_xchg(&kicked, 0);
         sysfs_dev_sync();
         sched_service_point();
-        flags = kirq_save();
-        a.due = tick_count() + ((uint64_t)PASS_MS * TICK_HZ + 999u) / 1000u;
-        current_proc->wakeup_tick = a.due;
-        kirq_restore(flags);
-        (void)wq_wait_event_idle(&kick_wait, kick_due, &a);
-        current_proc->wakeup_tick = 0;
+        (void)wq_wait_event_idle(&kick_wait, kick_due, NULL);
     }
 }
 

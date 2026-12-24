@@ -18,6 +18,7 @@
 #include "rtl8139.h"
 #include "rtl8168.h"
 #include "virtio_net.h"
+#include "../../fs/sysfs_dev.h"
 #include "../net.h"
 #include "../netconf.h"
 #include "../netif.h"
@@ -746,6 +747,7 @@ int netdev_rename(struct netdev *nd, const char *name, uint32_t len)
     flags = net_lock();
     k_memcpy(nd->name, want, sizeof(nd->name));
     net_unlock(flags);
+    sysfs_dev_kick();
     return 0;
 }
 
@@ -800,6 +802,7 @@ int netdev_register(struct netdev *nd)
     extra[nextra++] = nd;
     relist();
     net_unlock(flags);
+    sysfs_dev_kick();
     return 0;
 }
 
@@ -827,6 +830,7 @@ done:
     relist();
     netdev_addr_free(nd);
     net_unlock(flags);
+    sysfs_dev_kick();
 }
 
 /* The neighbours `netdev_withdraw` reads, under net_lock. */
@@ -947,6 +951,7 @@ void netdev_ns_gone(const struct netns *ns)
             netdev_name_eth(nd);
         }
         net_unlock(flags);
+        sysfs_dev_kick();
         klog(KLOG_INFO, "net", "%s: back in the first network namespace", nd->name);
     }
     flags = net_lock();

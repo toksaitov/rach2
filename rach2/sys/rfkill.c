@@ -1,6 +1,7 @@
 /* rfkill.c: the radio switches, their events on /dev/rfkill and their
  * attributes under /sys/class/rfkill, as Linux's net/rfkill gives them. */
 #include "rfkill.h"
+#include "fs/sysfs_dev.h"
 #include "io/poll.h"
 #include "lib/kerrno.h"
 #include "lib/kstd.h"
@@ -129,6 +130,7 @@ int rfkill_register(const char *name, unsigned type, int phy, const struct rfkil
     spin_unlock_irqrestore(&rfkill_lock, flags);
     if (queued)
         wq_wake(&rfkill_wq, WQ_DATA);
+    sysfs_dev_kick();
     *out = rf;
     return 0;
 }
@@ -146,6 +148,7 @@ void rfkill_unregister(struct rfkill *rf)
     spin_unlock_irqrestore(&rfkill_lock, flags);
     if (queued)
         wq_wake(&rfkill_wq, WQ_DATA);
+    sysfs_dev_kick();
 }
 
 int rfkill_set_hw_state(struct rfkill *rf, int blocked)
