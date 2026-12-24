@@ -400,15 +400,6 @@ int path_buf_start(const char *path, struct vfs_ref *start, const char **rest)
     return 0;
 }
 
-/** Whether `path` names the directory it starts from, as fs/vfs.c does. */
-int vfs_path_names_start(const char *path)
-{
-    while (*path == '/') {
-        path++;
-    }
-    return *path == '\0';
-}
-
 /** The model has no directory of a process to name. */
 int procfs_readlink_dir(int pid, int root, char *buf, int cap)
 {

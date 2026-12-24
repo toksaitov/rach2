@@ -185,13 +185,6 @@ int walk_seen_places_still(const struct walk_seen *s)
            (!s->own || walk_count_still(s->own, s->own_moves));
 }
 
-/** Whether a path made since `s` began still holds: these tests rename no
- * name beside a walk. */
-int walk_seen_above_still(const struct walk_seen *s)
-{
-    return walk_seen_places_still(s);
-}
-
 /** Whether nothing the walk has read has changed: these tests' walks note
  * no name, which only the name cache could judge. */
 int walk_seen_still(struct walk_seen *s)
