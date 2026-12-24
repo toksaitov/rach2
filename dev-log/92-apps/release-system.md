@@ -582,6 +582,8 @@ No program changes: `rach2-rdp` has a new path with the old one's files, byte fo
 
 In both exports each path comes after those it names.
 
+On 2026-12-24 `run.sh` ran in the UEFI guest, all in memory, and passed, from the seventeenth's system with the sixteenth's as the fallback of the record: `load` in 5 s, `trial` in 29 s, `commit` in 105 s and `back` in 23 s. No power cuts ran beside it, but other guests did. `commit` ended with `volumes`, `e2fsck` found nothing on either volume, and after `back` the slots, the block, the menu, the profile and the record were as before, and `grub.cfg` was the old one byte for byte. The four stops that are timed took 0.7 to 0.9 s, and none waited for a unit. 20,000 opens each of seven paths left no more of the kernel's heap in use than before them.
+
 The 19 power cuts and `try` and `untry` with these values did not run, nor `run.sh` on the LENOVO.
 
 ## The lock's trial
