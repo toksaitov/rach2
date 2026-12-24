@@ -1216,6 +1216,7 @@ uint32_t ext2_pointer_levels(const struct ext2_mount *em, uint32_t index);
 int ext2_punch(struct ext2_mount *em, struct ext2_node *n, uint32_t keep);
 int ext2_map_alloc(struct ext2_mount *em, struct ext2_node *n, uint32_t index, uint32_t *out,
                    int *fresh);
+int ext2_bytes_zero(struct ext2_mount *em, struct ext2_node *n, uint64_t at, uint32_t len);
 int ext2_fallocate(struct vfs_mount *mnt, void *handle, uint32_t mode, uint64_t offset,
                    uint64_t len);
 
@@ -1350,7 +1351,10 @@ int ext2_removal_takes(struct vfs_mount *mnt, void *dir, void *node);
 /* ext2_file.c */
 int ext2_read_data(struct ext2_mount *em, const struct ext2_node *n, uint64_t off, void *dst,
                    uint32_t len, int *unread);
-int ext2_past_limit(const struct ext2_mount *em, const char *op, uint64_t offset);
+uint64_t ext2_size_limit(const struct ext2_mount *em, const struct ext2_node *n);
+int ext2_past_limit(const struct ext2_mount *em, const struct ext2_node *n, const char *op,
+                    uint64_t offset);
+int ext2_cut_finish(struct ext2_mount *em, struct ext2_node *n, int nameless);
 int32_t ext2_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t count,
                    uint64_t offset);
 int ext2_open(struct vfs_mount *mnt, void *node, int flags, void **handle);

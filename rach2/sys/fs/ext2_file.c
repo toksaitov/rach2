@@ -669,19 +669,31 @@ int ext2_setattr(struct vfs_mount *mnt, void *node, int what, const struct vfs_s
     return rc != 0 ? rc : acl;
 }
 
+/** The largest size a file with the map of `n` may have: what the block
+ * pointers reach, or for a tree of extents 2^32 - 1 blocks, and as many as the
+ * 32-bit `i_blocks` counts, as Linux's `ext4_max_size` has it for a volume
+ * without the feature `huge_file`. */
+uint64_t ext2_size_limit(const struct ext2_mount *em, const struct ext2_node *n)
+{
+    if (!ext4_has_tree(em, n)) {
+        return em->file_limit;
+    }
+    return (uint64_t)(0xFFFFFFFFu >> (em->block_shift - 9)) << em->block_shift;
+}
+
 /**
- * Refuse `offset` for the operation `op`, past the largest file this volume
- * can address, with a record of the offset and the limit: the limit is the
- * block pointers' reach or the 32-bit `i_blocks`, whichever is smaller. The
- * seek that put the descriptor there was legal; the write or truncate is
- * not. Returns -EFBIG.
+ * Refuse `offset` for the operation `op` on file `n`, past the largest size it
+ * may have, with a record of the offset and the limit (`ext2_size_limit`). The
+ * seek that put the descriptor there was legal; the write or truncate is not.
+ * Returns -EFBIG.
  */
-int ext2_past_limit(const struct ext2_mount *em, const char *op, uint64_t offset)
+int ext2_past_limit(const struct ext2_mount *em, const struct ext2_node *n, const char *op,
+                    uint64_t offset)
 {
     klog(KLOG_WARN, "ext2",
          "%s: offset %d MiB is past the file limit of %d MiB "
          "for %d-byte blocks",
-         op, (int)(offset >> 20), (int)(em->file_limit >> 20), (int)em->block_size);
+         op, (int)(offset >> 20), (int)(ext2_size_limit(em, n) >> 20), (int)em->block_size);
     return -EFBIG;
 }
 
@@ -694,7 +706,7 @@ int ext2_past_limit(const struct ext2_mount *em, const char *op, uint64_t offset
  * with `nameless`. The caller has `n`'s lock and no handle. 0, also with
  * nothing to end, or the errors of `ext2_orphan_cut`.
  */
-static int cut_finish(struct ext2_mount *em, struct ext2_node *n, int nameless)
+int ext2_cut_finish(struct ext2_mount *em, struct ext2_node *n, int nameless)
 {
     if ((n->nlink == 0 && !nameless) || !ext2_orphan_noted(em, n->ino)) {
         return 0;
@@ -702,9 +714,22 @@ static int cut_finish(struct ext2_mount *em, struct ext2_node *n, int nameless)
     return ext2_orphan_cut(em, n);
 }
 
+/** Whether `n` has blocks past the one its end is in, which `fallocate` gives a
+ * file with a tree whose size it leaves (FALLOC_FL_KEEP_SIZE): 1 or 0. */
+static int cut_spare(struct ext2_mount *em, const struct ext2_node *n)
+{
+    uint64_t keep = (n->size + em->block_size - 1) >> em->block_shift;
+    struct ext2_run run;
+
+    return ext4_has_tree(em, n) && keep < 0xFFFFFFFFu &&
+           ext2_map_find(em, n, (uint32_t)keep, 0xFFFFFFFFu, &run) == 0 &&
+           (!(run.state & EXT2_RUN_HOLE) || run.count != 0xFFFFFFFFu - (uint32_t)keep);
+}
+
 /**
  * `ext2_truncate` on a volume with a journal: file `n` cut or grown to `size`,
- * or its times alone set.
+ * or its times alone set. A cut to the size it has gives back what it has past
+ * its end, as on Linux.
  *
  * The first handle has the new size, and for a cut the file's note as an orphan
  * with it, so that a stop at any later point leaves the rest of the cut to the
@@ -714,7 +739,7 @@ static int cut_finish(struct ext2_mount *em, struct ext2_node *n, int nameless)
  * still name them under the old size, puts it on the disk first all the same;
  * nobody gets the blocks before a later commit. A cut that fails there keeps
  * its new size and its note, and whatever makes the file longer ends it first
- * (`cut_finish`).
+ * (`ext2_cut_finish`).
  *
  * On a strict mount all of it is on the medium at the return. The caller holds
  * `n`'s lock and no handle. 0 or -errno.
@@ -724,16 +749,17 @@ static int truncate_logged(struct ext2_mount *em, struct ext2_node *n, uint64_t 
 {
     uint64_t old = n->size;
     struct ext2_tx tx;
-    int rc = cut_finish(em, n, size > old), err;
+    int rc = ext2_cut_finish(em, n, size > old), err;
+    int cut = size < old || (size == old && cut_spare(em, n));
 
-    if (rc != 0 || (size == old && !stamp_times)) {
+    if (rc != 0 || (size == old && !stamp_times && !cut)) {
         return rc;
     }
     rc = ext2_tx_begin(em, &tx, 2 + EXT2_ORPHAN_ROOM, 0);
     if (rc != 0) {
         return rc;
     }
-    if (size < old) {
+    if (cut) {
         rc = ext2_orphan_add(em, n);
     }
     if (rc == 0) {
@@ -744,7 +770,7 @@ static int truncate_logged(struct ext2_mount *em, struct ext2_node *n, uint64_t 
     ext2_tx_note(em, n, 1);
     ext2_tx_end(&tx);
     rc = rc != 0 ? rc : err;
-    if (rc == 0 && size < old) {
+    if (rc == 0 && cut) {
         rc = ext2_orphan_cut(em, n);
         ext2_em_balance(em);
     }
@@ -790,8 +816,8 @@ int ext2_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int stamp_
     }
     ext2_node_lock(n);
     rc = ext2_assert_writable(mnt, em);
-    if (rc == 0 && size > n->size && size > em->file_limit) {
-        rc = ext2_past_limit(em, "truncate", size);
+    if (rc == 0 && size > n->size && size > ext2_size_limit(em, n)) {
+        rc = ext2_past_limit(em, n, "truncate", size);
     }
     if (rc != 0) {
         ext2_node_unlock(n);
@@ -1206,7 +1232,7 @@ static int32_t write_logged(struct ext2_mount *em, struct ext2_node *n, const ui
     p.em = em;
     p.n = n;
     if (offset + count > n->size) {
-        rc = cut_finish(em, n, 0);
+        rc = ext2_cut_finish(em, n, 0);
     }
     while (rc == 0 && done < count) {
         uint32_t want = EXT2_PIECE - ((uint32_t)(offset + done) & (EXT2_PIECE - 1));
@@ -1251,11 +1277,13 @@ static int32_t write_logged(struct ext2_mount *em, struct ext2_node *n, const ui
 }
 
 /** Whether `*count` bytes may be written to `n` at `offset`, with `*count`
- * clipped at the volume's file limit: 0, also for no bytes; -EISDIR; -EIO for a
- * fenced node; or -EFBIG. */
+ * clipped at the largest size the file may have (`ext2_size_limit`): 0, also
+ * for no bytes; -EISDIR; -EIO for a fenced node; or -EFBIG. */
 static int write_limits(struct ext2_mount *em, const struct ext2_node *n, uint32_t *count,
                         uint64_t offset)
 {
+    uint64_t limit = ext2_size_limit(em, n);
+
     if ((n->mode & S_IFMT_) == S_IFDIR_) {
         return -EISDIR;
     }
@@ -1265,11 +1293,11 @@ static int write_limits(struct ext2_mount *em, const struct ext2_node *n, uint32
     if (n->fenced) {
         return -EIO;
     }
-    if (offset >= em->file_limit) {
-        return ext2_past_limit(em, "write", offset);
+    if (offset >= limit) {
+        return ext2_past_limit(em, n, "write", offset);
     }
-    if (*count > em->file_limit - offset) {
-        *count = (uint32_t)(em->file_limit - offset);
+    if (*count > limit - offset) {
+        *count = (uint32_t)(limit - offset);
     }
     return 0;
 }

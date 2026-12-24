@@ -810,73 +810,6 @@ int ext2_map_alloc(struct ext2_mount *em, struct ext2_node *n, uint32_t index, u
     return 0;
 }
 
-/**
- * The `fallocate` of `vfs_ops`: ext2 keeps no block reserved ahead of its
- * data, so each hole in the range is given a block by a write of zeros, a
- * block the file has is written only past its size, and without
- * FALLOC_FL_KEEP_SIZE the size grows to the range's end; with it the range
- * stops at the size. A punched hole and any other mode are -EOPNOTSUPP, as
- * Linux's ext2 returns for every mode. A growth past the caller's
- * RLIMIT_FSIZE is -EFBIG with SIGXFSZ (`vfs_newsize_ok`), judged once the
- * mode is taken, as ext4_fallocate judges it; with FALLOC_FL_KEEP_SIZE the
- * file does not grow and the limit is not asked. The node's lock is held
- * from that check on, so that the size and the map do not change between
- * the look at a block and its write. 0, -ENODEV for a file that is not
- * regular, -EFBIG, -ENOMEM, or the errors of `ext2_write`.
- */
-int ext2_fallocate(struct vfs_mount *mnt, void *handle, uint32_t mode, uint64_t offset,
-                   uint64_t len)
-{
-    struct ext2_mount *em = ext2_em_of(mnt);
-    struct ext2_node *n = handle;
-    uint64_t at = offset, end = offset + len;
-    uint8_t *zero;
-    int rc = 0;
-
-    if (mode & ~0x01u) {
-        return -EOPNOTSUPP;
-    }
-    if ((n->mode & S_IFMT_) != S_IFREG_) {
-        return -ENODEV;
-    }
-    zero = kzalloc(em->block_size);
-    if (!zero) {
-        return -ENOMEM;
-    }
-    ext2_node_lock(n);
-    if (!(mode & 0x01u)) {
-        rc = vfs_newsize_ok(n->size, end);
-    }
-    if (rc == 0 && end > em->file_limit) {
-        rc = ext2_past_limit(em, "fallocate", offset);
-    }
-    if ((mode & 0x01u) && end > n->size) {
-        end = n->size;
-    }
-    while (at < end && rc == 0) {
-        uint32_t take = em->block_size - ((uint32_t)at & (em->block_size - 1));
-        uint64_t from = at;
-        ext2_blk_t b = 0;
-
-        if (take > end - at) {
-            take = (uint32_t)(end - at);
-        }
-        rc = ext2_block_at(em, n, (uint32_t)(at >> em->block_shift), &b);
-        if (b != 0 && from < n->size) {
-            from = n->size;
-        }
-        if (rc == 0 && from < at + take) {
-            int32_t w = ext2_write(mnt, handle, zero, (uint32_t)(at + take - from), from);
-
-            rc = w < 0 ? (int)w : 0;
-        }
-        at += take;
-    }
-    ext2_node_unlock(n);
-    kfree(zero);
-    return rc;
-}
-
 /* ---- the runs of a file with pointers ---- */
 
 /* The pointers read or written in one step along a run. */
@@ -1124,4 +1057,335 @@ int ext2_unmap(struct ext2_mount *em, struct ext2_node *n, uint32_t from, uint32
         return ext2_punch(em, n, from);
     }
     return ext4_has_tree(em, n) ? ext4_extent_unmap(em, n, from, to) : -EOPNOTSUPP;
+}
+
+/* ---- fallocate ---- */
+
+/* The modes of fallocate(2) that a file with a tree takes, one of them at most
+ * or none, and the flag for a size that stays. */
+#define FALLOC_KEEP_SIZE 0x01u
+#define FALLOC_PUNCH     0x02u
+#define FALLOC_COLLAPSE  0x08u
+#define FALLOC_ZERO      0x10u
+#define FALLOC_INSERT    0x20u
+#define FALLOC_TREE \
+    (FALLOC_KEEP_SIZE | FALLOC_PUNCH | FALLOC_COLLAPSE | FALLOC_ZERO | FALLOC_INSERT)
+
+/** Zero the `len` bytes of `n` from `at` on, which lie in one block, in the
+ * caller's handle, whose commit they go before. A block that reads as zeros
+ * stays as it is. 0 or -errno. */
+int ext2_bytes_zero(struct ext2_mount *em, struct ext2_node *n, uint64_t at, uint32_t len)
+{
+    uint32_t in = (uint32_t)at & (em->block_size - 1);
+    struct ext2_run run;
+    int rc = ext2_map(em, n, (uint32_t)(at >> em->block_shift), 1, EXT2_MAP_FIND, &run);
+
+    if (rc != 0 || (run.state & (EXT2_RUN_HOLE | EXT2_RUN_UNWRITTEN))) {
+        return rc;
+    }
+    rc = ext2_write_owned(em, n->ino, (run.phys << em->block_shift) + in, 0, len,
+                          WRITE_KIND(READ_DATA));
+    return rc == 0 ? ext2_tx_data(em, n, at, len) : rc;
+}
+
+/* A range of the file `n`, which has a tree, under its lock. */
+struct file_range {
+    struct ext2_mount *em;
+    struct ext2_node *n;
+    uint64_t at, end;     /* its bytes */
+    uint32_t first, last; /* the blocks that lie in it whole are [first, last) */
+    uint32_t to;          /* the block after the last it has a byte of */
+    uint64_t grow;        /* the size to come, or 0 for one that stays */
+};
+
+/** Give the blocks [`*from`, `to`) of the range's file, as `how` says
+ * (EXT2_MAP_RESERVE or EXT4_MAP_ZERO), storage that reads as zeros, one run in
+ * a handle, and set `*from` to the first without. Blocks freed since the last
+ * commit are given out after it alone, so the first ENOSPC waits for one. 0;
+ * -EINTR for a killed caller; -EROFS; or -errno. */
+static int range_take(const struct file_range *r, uint32_t *from, uint32_t to, int how)
+{
+    int rc = 0, err, commits = 0;
+
+    while (rc == 0 && *from < to) {
+        struct ext2_run run;
+        struct ext2_tx tx;
+
+        if (r->n->fenced || !ext2_admits(r->em) || ext2_write_killed()) {
+            return r->n->fenced ? -EIO : !ext2_admits(r->em) ? -EROFS : -EINTR;
+        }
+        rc = ext2_tx_begin(r->em, &tx, EXT2_MAP_ROOM + 2, 0);
+        if (rc != 0) {
+            return rc;
+        }
+        rc = ext4_extent_map(r->em, r->n, *from, to - *from, how, &run);
+        if (rc == 0) {
+            *from += run.count;
+        }
+        err = r->n->fenced ? 0 : ext2_inode_store(r->em, r->n);
+        ext2_tx_note(r->em, r->n, 1);
+        ext2_tx_end(&tx);
+        rc = rc != 0 ? rc : err;
+        if (rc == -ENOSPC && commits++ == 0) {
+            rc = ext2_commit_all(r->em);
+        }
+        ext2_em_balance(r->em);
+        sched_service_point();
+    }
+    return rc;
+}
+
+/** Take the blocks that lie whole in the range out of the file. A hole inside
+ * an extent may need a block for the tree, which a commit may give back. 0 or
+ * -errno. */
+static int range_drop(const struct file_range *r)
+{
+    int rc = r->first < r->last ? ext4_extent_unmap(r->em, r->n, r->first, r->last) : 0;
+
+    if (rc == -ENOSPC) {
+        rc = ext2_commit_all(r->em);
+        rc = rc == 0 ? ext4_extent_unmap(r->em, r->n, r->first, r->last) : rc;
+    }
+    return rc;
+}
+
+/** Zero what the range has of blocks that do not lie in it whole, in the
+ * caller's handle. 0 or -errno. */
+static int range_edges(const struct file_range *r)
+{
+    uint64_t first = (uint64_t)r->first << r->em->block_shift;
+    uint64_t last = (uint64_t)r->last << r->em->block_shift;
+    int rc = 0;
+
+    if (first > last) { /* the range lies in one block */
+        return ext2_bytes_zero(r->em, r->n, r->at, (uint32_t)(r->end - r->at));
+    }
+    if (r->at < first) {
+        rc = ext2_bytes_zero(r->em, r->n, r->at, (uint32_t)(first - r->at));
+    }
+    if (rc == 0 && last < r->end) {
+        rc = ext2_bytes_zero(r->em, r->n, last, (uint32_t)(r->end - last));
+    }
+    return rc;
+}
+
+/** End a change of the range that gave `rc` with a handle of its own, the last:
+ * the edges zeroed with `edges`, the size grown to `r->grow` or as far as block
+ * `reached`, 0 for no block had, and the times. 0, `rc` or -errno. */
+static int range_end(const struct file_range *r, uint32_t reached, int edges, int rc)
+{
+    uint64_t size = (uint64_t)reached << r->em->block_shift;
+    struct ext2_tx tx;
+    int err;
+
+    if (r->n->fenced) {
+        return rc;
+    }
+    err = ext2_tx_begin(r->em, &tx, 2, 0);
+    if (err != 0) {
+        return rc != 0 ? rc : err;
+    }
+    rc = rc == 0 && edges ? range_edges(r) : rc;
+    size = size < r->grow ? size : r->grow;
+    if (size > r->n->size) {
+        ext2_node_size_set(r->n, size);
+    }
+    ext2_stamp(r->n, T_MTIME | T_CTIME);
+    err = ext2_inode_store(r->em, r->n);
+    ext2_tx_note(r->em, r->n, 1);
+    ext2_tx_end(&tx);
+    return rc != 0 ? rc : err;
+}
+
+/** `fallocate` with no mode, or with FALLOC_FL_ZERO_RANGE for `zero`: the range
+ * has storage, and with `zero` reads as zeros. The size grows as far as there
+ * was room, as on Linux. 0 or -errno. */
+static int range_fill(const struct file_range *r, int zero)
+{
+    uint32_t begin = (uint32_t)(r->at >> r->em->block_shift), reached = begin, whole = r->first;
+    int rc = 0;
+
+    if (!zero || r->first != begin || r->last != r->to) {
+        rc = range_take(r, &reached, r->to, EXT2_MAP_RESERVE);
+    }
+    if (zero && rc == 0) {
+        rc = range_take(r, &whole, r->last, EXT4_MAP_ZERO);
+        reached = reached > whole ? reached : whole;
+    }
+    return range_end(r, reached > begin ? reached : 0, zero, rc);
+}
+
+/** `fallocate` with FALLOC_FL_PUNCH_HOLE: the range reads as zeros and has no
+ * block that lies in it whole. What the file has past its end stays, but for
+ * the block its end is in. 0 or -errno. */
+static int range_punch(struct file_range *r)
+{
+    uint32_t size_to = (uint32_t)((r->n->size + r->em->block_size - 1) >> r->em->block_shift);
+
+    if (r->at >= r->n->size) {
+        return 0;
+    }
+    if (r->end > r->n->size) {
+        r->last = r->to = size_to;
+        r->end = (uint64_t)size_to << r->em->block_shift;
+    }
+    return range_end(r, 0, 1, range_drop(r));
+}
+
+/** `fallocate` with FALLOC_FL_COLLAPSE_RANGE: what is behind the range takes
+ * its place, and the file ends so much earlier. 0; -EINVAL for a range not of
+ * whole blocks or one that reaches the end; or -errno. */
+static int range_collapse(const struct file_range *r)
+{
+    int rc;
+
+    if ((((uint32_t)r->at | (uint32_t)r->end) & (r->em->block_size - 1)) != 0 ||
+        r->end >= r->n->size) {
+        return -EINVAL;
+    }
+    rc = range_drop(r);
+    return rc != 0 ? rc : ext4_extent_shift(r->em, r->n, r->last, r->last - r->first, 1);
+}
+
+/** `fallocate` with FALLOC_FL_INSERT_RANGE: a hole as long as the range is put
+ * before what the file has at its place. 0; -EINVAL for a range not of whole
+ * blocks or one that begins at the end or past it; -EFBIG; or -errno. */
+static int range_insert(const struct file_range *r)
+{
+    uint64_t by = r->end - r->at;
+    int rc;
+
+    if ((((uint32_t)r->at | (uint32_t)r->end) & (r->em->block_size - 1)) != 0) {
+        return -EINVAL;
+    }
+    if (by > ext2_size_limit(r->em, r->n) - r->n->size) {
+        return -EFBIG;
+    }
+    if (r->at >= r->n->size) {
+        return -EINVAL;
+    }
+    rc = vfs_newsize_ok(r->n->size, r->n->size + by);
+    if (rc == 0) {
+        rc = ext4_extent_shift(r->em, r->n, r->first, r->last - r->first, 0);
+    }
+    if (rc == -ENOSPC) {
+        rc = ext2_commit_all(r->em);
+        rc = rc == 0 ? ext4_extent_shift(r->em, r->n, r->first, r->last - r->first, 0) : rc;
+    }
+    return rc;
+}
+
+/** `ext2_fallocate` of a file with a tree, as Linux's `ext4_fallocate`, under
+ * its lock. 0 or -errno. */
+static int fallocate_tree(struct ext2_mount *em, struct ext2_node *n, uint32_t mode,
+                          uint64_t offset, uint64_t len)
+{
+    uint32_t mask = em->block_size - 1, kind = mode & ~FALLOC_KEEP_SIZE;
+    struct file_range r;
+    int rc;
+
+    r.em = em;
+    r.n = n;
+    r.at = offset;
+    r.end = offset + len;
+    if (n->fenced || r.end > ext2_size_limit(em, n)) {
+        return n->fenced ? -EIO : ext2_past_limit(em, n, "fallocate", offset);
+    }
+    r.first = (uint32_t)((r.at + mask) >> em->block_shift);
+    r.last = (uint32_t)(r.end >> em->block_shift);
+    r.to = (uint32_t)((r.end + mask) >> em->block_shift);
+    r.grow = 0;
+    rc = ext2_assert_writable(em->mnt, em);
+    if (rc == 0 && (kind == 0 || kind == FALLOC_ZERO)) {
+        r.grow = !(mode & FALLOC_KEEP_SIZE) && r.end > n->size ? r.end : 0;
+        rc = r.grow != 0 ? vfs_newsize_ok(n->size, r.end) : 0;
+        rc = rc == 0 ? ext2_cut_finish(em, n, 0) : rc;
+        rc = rc == 0 ? range_fill(&r, kind == FALLOC_ZERO) : rc;
+    } else if (rc == 0) {
+        rc = kind == FALLOC_PUNCH      ? range_punch(&r)
+             : kind == FALLOC_COLLAPSE ? range_collapse(&r)
+                                       : range_insert(&r);
+    }
+    n->data_changes++;
+    if (rc == 0 && ext2_em_strict(em)) {
+        rc = ext2_node_commit(em, n, 0);
+    }
+    return rc;
+}
+
+/**
+ * The `fallocate` of `vfs_ops`. A file with a tree of extents has each mode of
+ * Linux's ext4: blocks ahead of their data, also past the size, a punched hole,
+ * a range zeroed, collapsed or inserted (`fallocate_tree`).
+ *
+ * A file with pointers has no block reserved ahead of its
+ * data, so each hole in the range is given a block by a write of zeros, a
+ * block the file has is written only past its size, and without
+ * FALLOC_FL_KEEP_SIZE the size grows to the range's end; with it the range
+ * stops at the size. A punched hole and any other mode are -EOPNOTSUPP, as
+ * Linux's ext2 returns for every mode. A growth past the caller's
+ * RLIMIT_FSIZE is -EFBIG with SIGXFSZ (`vfs_newsize_ok`), judged once the
+ * mode is taken, as ext4_fallocate judges it; with FALLOC_FL_KEEP_SIZE the
+ * file does not grow and the limit is not asked. The node's lock is held
+ * from that check on, so that the size and the map do not change between
+ * the look at a block and its write. 0, -ENODEV for a file that is not
+ * regular, -EFBIG, -ENOMEM, or the errors of `ext2_write`.
+ */
+int ext2_fallocate(struct vfs_mount *mnt, void *handle, uint32_t mode, uint64_t offset,
+                   uint64_t len)
+{
+    struct ext2_mount *em = ext2_em_of(mnt);
+    struct ext2_node *n = handle;
+    uint64_t at = offset, end = offset + len;
+    uint8_t *zero;
+    int rc = 0;
+
+    if (mode & ~(ext4_has_tree(em, n) ? FALLOC_TREE : FALLOC_KEEP_SIZE)) {
+        return -EOPNOTSUPP;
+    }
+    if ((n->mode & S_IFMT_) != S_IFREG_) {
+        return -ENODEV;
+    }
+    if (ext4_has_tree(em, n)) {
+        ext2_node_lock(n);
+        rc = fallocate_tree(em, n, mode, offset, len);
+        ext2_node_unlock(n);
+        return rc;
+    }
+    zero = kzalloc(em->block_size);
+    if (!zero) {
+        return -ENOMEM;
+    }
+    ext2_node_lock(n);
+    if (!(mode & FALLOC_KEEP_SIZE)) {
+        rc = vfs_newsize_ok(n->size, end);
+    }
+    if (rc == 0 && end > ext2_size_limit(em, n)) {
+        rc = ext2_past_limit(em, n, "fallocate", offset);
+    }
+    if ((mode & FALLOC_KEEP_SIZE) && end > n->size) {
+        end = n->size;
+    }
+    while (at < end && rc == 0) {
+        uint32_t take = em->block_size - ((uint32_t)at & (em->block_size - 1));
+        uint64_t from = at;
+        ext2_blk_t b = 0;
+
+        if (take > end - at) {
+            take = (uint32_t)(end - at);
+        }
+        rc = ext2_block_at(em, n, (uint32_t)(at >> em->block_shift), &b);
+        if (b != 0 && from < n->size) {
+            from = n->size;
+        }
+        if (rc == 0 && from < at + take) {
+            int32_t w = ext2_write(mnt, handle, zero, (uint32_t)(at + take - from), from);
+
+            rc = w < 0 ? (int)w : 0;
+        }
+        at += take;
+    }
+    ext2_node_unlock(n);
+    kfree(zero);
+    return rc;
 }
