@@ -1034,6 +1034,7 @@ static void ask(uint32_t blocks, uint32_t revokes, int want, const char *what)
         return;
     }
     CHECK(tx.em == &em && proc.fs_tx == &tx && tx.handle.tx == J.running, "%s: no handle", what);
+    CHECK(proc.file_locks == 1, "%s: a handle counted %d times", what, proc.file_locks);
     CHECK(tx.handle.blocks == blocks && tx.handle.revokes == revokes, "%s: %u blocks", what,
           (unsigned)tx.handle.blocks);
     CHECK((tx.handle.tx == was.handle.tx) == (want == 0), "%s: another transaction", what);
@@ -1043,6 +1044,7 @@ static void ask(uint32_t blocks, uint32_t revokes, int want, const char *what)
 static void closed_look(const char *what)
 {
     CHECK(!tx.em && !proc.fs_tx && J.running->handles == 0, "%s: a handle left open", what);
+    CHECK(proc.file_locks == 0, "%s: a closed handle is counted", what);
     ext2_tx_end(&tx);
 }
 

@@ -968,12 +968,13 @@ struct process {
     /* The waits for the disk this thread has finished in the block layer,
      * modulo 2^32, which a sleeping lock compares across a hold to tell
      * whether the hold crossed one (fs/sleeplock.h); and the file locks it
-     * holds, a node's and a mount's allocator lock, under which the buffer
-     * cache and the name cache must not enter a file system (fs/vfs.h's
-     * `vfs_ns_held_by_caller`); and the bytes it has written to ext2 files
-     * since it last had to write the cache back (`em_balance`), and the
-     * block device of a write-back it owes once the changes of what a path
-     * names it is inside end, or NULL (fs/walkseq.h, `vfs_seq_end`). */
+     * holds, a node's and a mount's allocator lock, with its open handles on a
+     * journal (fs/ext2_tx.c), under which the buffer cache and the name cache
+     * must not enter a file system (fs/vfs.h's `vfs_ns_held_by_caller`); and
+     * the bytes it has written to ext2 files since it last had to write the
+     * cache back (`em_balance`), and the block device of a write-back it owes
+     * once the changes of what a path names it is inside end, or NULL
+     * (fs/walkseq.h, `vfs_seq_end`). */
     uint32_t disk_waits;
     int file_locks;
     int ns_locks; /* distinct mount namespace locks this thread holds */

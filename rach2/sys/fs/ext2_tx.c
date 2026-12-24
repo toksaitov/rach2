@@ -33,8 +33,11 @@ static struct ext2_tx *tx_need(const struct ext2_mount *em, const char *what)
     return tx;
 }
 
-/** Open the handle of `tx`, which is closed, and make it the thread's. 0 or the
- * answer of `jbd2_start`, with it closed. */
+/** Open the handle of `tx`, which is closed, and make it the thread's. It
+ * counts in `file_locks`, so that a miss inside it writes back for no volume
+ * that stands on this one: such a write opens a handle here and may wait for
+ * the commit that waits for this one. 0 or the answer of `jbd2_start`, with it
+ * closed. */
 static int tx_start(struct ext2_mount *em, struct ext2_tx *tx, uint32_t blocks, uint32_t revokes)
 {
     int rc = jbd2_start(em->journal, &tx->handle, blocks, revokes);
@@ -43,6 +46,7 @@ static int tx_start(struct ext2_mount *em, struct ext2_tx *tx, uint32_t blocks, 
         tx->em = em;
         tx->outer = current_proc->fs_tx;
         current_proc->fs_tx = tx;
+        current_proc->file_locks++;
     }
     return rc;
 }
@@ -55,6 +59,7 @@ static void tx_stop(struct ext2_tx *tx)
     current_proc->fs_tx = tx->outer;
     tx->em = 0;
     jbd2_stop(&tx->handle);
+    current_proc->file_locks--;
 }
 
 /**
@@ -171,7 +176,10 @@ int ext2_tx_room(struct ext2_mount *em, uint32_t blocks, uint32_t revokes)
 
 /** Close `tx`, which `ext2_tx_begin` opened with 0; one that joined another
  * leaves that open. The changes made in it reach the disk together or not at
- * all, at a commit this does not wait for (`ext2_tx_wait`). */
+ * all, at a commit this does not wait for (`ext2_tx_wait`). The last put of a
+ * file inside a handle is left for after it, as under a file lock: the unlock
+ * of the caller's node ends the file, and a caller without a node's lock calls
+ * `ext2_em_reap` and `dcache_drain` itself. */
 void ext2_tx_end(struct ext2_tx *tx)
 {
     if (tx->joined) {
