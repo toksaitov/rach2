@@ -5,7 +5,7 @@
  * host-deps: rach2/sys/block/chain.c rach2/sys/lib/kstring.c
  * host-deps: rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/nodelock_none.c
- * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/bkl_held.c
+ * host-deps: tests/host/compat/spinlock_host.c
  * host-deps: tests/host/compat/devkick_none.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
  *
@@ -370,11 +370,6 @@ void fd_ofd_unref(struct open_file *ofd)
     (void)ofd;
 }
 
-/* The big lock of `compat/bkl_held.c`: a row that sets `bkl_host_free`
- * stands for a caller without it, and `bkl_host_takes` counts the takes. */
-extern int bkl_host_free;
-extern int bkl_host_takes;
-
 /** The mount itself: these rows have no bind mounts. */
 const struct vfs_mount *vfs_mount_base(const struct vfs_mount *m)
 {
@@ -495,13 +490,8 @@ static void relocation_row(void)
     check(loop && loop->read(loop, 0, 1, output) == 0 && memcmp(output, payload, 512) == 0,
           "loop read avoids the reused old extent");
     k_memset(output, 0x55, sizeof(output));
-    check(loop && loop->write(loop, 0, 1, output) == 0, "loop writes the relocated image");
-    bkl_host_free = 1;
-    bkl_host_takes = 0;
-    check(loop && loop->write(loop, 0, 1, output) == 0 && bkl_host_takes == 0 && !bkl_held() &&
-              loops[0].in_flight == 0,
-          "a write from a caller without the big lock takes it for nothing");
-    bkl_host_free = 0;
+    check(loop && loop->write(loop, 0, 1, output) == 0 && loops[0].in_flight == 0,
+          "loop writes the relocated image and ends its transfer");
     check(vfs_read(&mount, reused, output, 512, 0) == 512 && memcmp(output, replacement, 512) == 0,
           "loop write preserves the replacement file");
     check(loop_detach(0) == 0 && !depth && !opened && !refs && !active,

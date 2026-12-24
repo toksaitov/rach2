@@ -17,6 +17,7 @@
 #include "../../lib/kirq.h"
 #include "../../lib/kstd.h"
 #include "../../lib/kstring.h"
+#include "../../lib/spinlock.h"
 #include "../../mm/usercopy.h"
 #include "../../proc/ns.h"
 #include "../../proc/percpu.h"
@@ -56,7 +57,9 @@ static struct msr_dev msr_devs[NR_CPUS];
  * as Linux reads it. */
 static volatile int allow_writes = MSR_WRITES_DEFAULT;
 
-/* The tick of the last warning of a write, 0 before the first. */
+/* The tick of the last warning of a write, 0 before the first, and its lock:
+ * two words on i686, tested and set by any writer. */
+static struct spinlock warn_lock = SPINLOCK_INIT_NAMED("msr_warn_lock");
 static uint64_t warned_at;
 
 /* One access of one processor's register, run there (`msr_on_cpu`). */
@@ -161,6 +164,22 @@ static int32_t msr_read(fd_entry_t *e, char __user *buf, uint32_t count)
     return bytes ? (int32_t)bytes : err;
 }
 
+/** Whether a warning of a write is due, which it is once in 30 seconds
+ * whatever writers ask at once, as Linux's ___ratelimit answers under its
+ * lock. */
+static int msr_warn_due(void)
+{
+    uint32_t flags = spin_lock_irqsave(&warn_lock);
+    uint64_t now = tick_count();
+    int due = !warned_at || tick_msecs(now - warned_at) >= MSR_WARN_SECONDS * 1000u;
+
+    if (due) {
+        warned_at = now ? now : 1;
+    }
+    spin_unlock_irqrestore(&warn_lock, flags);
+    return due;
+}
+
 /**
  * Whether a write of register `index` goes on, Linux's filter_write: 0, or
  * -EPERM while allow_writes is off. While it is default, a warning names
@@ -168,21 +187,15 @@ static int32_t msr_read(fd_entry_t *e, char __user *buf, uint32_t count)
  */
 static int msr_filter_write(uint32_t index)
 {
-    uint64_t now;
+    int allow = allow_writes;
 
-    if (allow_writes == MSR_WRITES_ON) {
-        return 0;
-    }
-    if (allow_writes == MSR_WRITES_OFF) {
+    if (allow == MSR_WRITES_OFF) {
         return -EPERM;
     }
-    now = tick_count();
-    if (warned_at && tick_msecs(now - warned_at) < MSR_WARN_SECONDS * 1000u) {
-        return 0;
+    if (allow == MSR_WRITES_DEFAULT && msr_warn_due()) {
+        klog(KLOG_WARN, "msr", "write: unrecognized MSR 0x%x by %s (pid: %u)", index,
+             current_proc->comm, current_proc->pid);
     }
-    warned_at = now ? now : 1;
-    klog(KLOG_WARN, "msr", "write: unrecognized MSR 0x%x by %s (pid: %u)", index,
-         current_proc->comm, current_proc->pid);
     return 0;
 }
 
@@ -277,9 +290,16 @@ static int64_t msr_llseek(fd_entry_t *e, int64_t offset, int whence)
     return base + offset < 0 ? -EINVAL : base + offset;
 }
 
-static const struct file_ops msr_fops = {
-    msr_read, msr_write, NULL,       msr_ioctl,
-    NULL,     NULL,      msr_llseek, FILE_OPS_UNLOCKED | FILE_OPS_POSITIONED};
+static const struct file_ops msr_fops = {msr_read,
+                                         msr_write,
+                                         NULL,
+                                         msr_ioctl,
+                                         NULL,
+                                         NULL,
+                                         msr_llseek,
+                                         FILE_OPS_POSITIONED | FILE_OPS_UNLOCKED |
+                                             FILE_OPS_READS_UNLOCKED | FILE_OPS_WRITES_UNLOCKED |
+                                             FILE_OPS_ENDS_UNLOCKED | FILE_OPS_OPENS_UNLOCKED};
 
 /** Append `s` to `buf` at `*len`, as far as `cap` bytes leave room. */
 static void msr_emit(char *buf, uint32_t cap, uint32_t *len, const char *s)
@@ -383,7 +403,7 @@ static int msr_dir(int parent, const char *name)
  */
 static int msr_sysfs(struct msr_dev *d)
 {
-    static const struct sysfs_attr dev = {"dev", 0444u | SYSFS_SHOW_FREE, msr_show, NULL};
+    static const struct sysfs_attr dev = {"dev", 0444u, msr_show, NULL};
     int cls = msr_dir(sysfs_anchor(SYSFS_CLASS, 0), "msr");
     int dir = msr_dir(msr_dir(sysfs_anchor(SYSFS_DEVICES, 0), "virtual"), "msr");
     char devno[16];
@@ -415,11 +435,9 @@ static int msr_sysfs(struct msr_dev *d)
  */
 static void msr_module(void)
 {
-    static const struct sysfs_attr initstate = {"initstate", 0444u | SYSFS_SHOW_FREE,
-                                                msr_module_show, NULL};
-    static const struct sysfs_attr allow = {"allow_writes",
-                                            0600u | SYSFS_SHOW_FREE | SYSFS_STORE_FREE,
-                                            msr_module_show, msr_module_store};
+    static const struct sysfs_attr initstate = {"initstate", 0444u, msr_module_show, NULL};
+    static const struct sysfs_attr allow = {"allow_writes", 0600u, msr_module_show,
+                                            msr_module_store};
     int made, dir = sysfs_module_dir("msr", &made), params;
 
     if (dir < 0 || sysfs_add_attr(dir, &initstate, NULL, 0) < 0 ||

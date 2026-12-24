@@ -12,8 +12,7 @@
  * registrations made of it, as Linux's `file->f_lock` over `f_ep`; and a
  * set's `lock`, a spinlock taken with interrupts off, over its ready list
  * and the state of each registration on it, as `ep->lock`. A wake takes
- * the queue's lock and then the set's `lock`. The big lock, where a poll
- * still needs it, comes before all of them.
+ * the queue's lock and then the set's `lock`.
  */
 
 #include "epoll.h"
@@ -26,7 +25,6 @@
 #include "../proc/mutex.h"
 #include "../proc/process.h"
 #include "../proc/sched.h"
-#include "../proc/smp.h"
 #include "../proc/wait_queue.h"
 #include "../mm/kheap.h"
 #include "../mm/usercopy.h"
@@ -99,9 +97,6 @@ struct epitem {
      * the set's `mtx` and `lock`, read by a wake under `lock`. */
     uint32_t events;
     uint32_t data[2];
-    /* Whether a poll of the target needs the big lock
-     * (`file_poll_unlocked`). */
-    int big;
     /* Its record on the target's wait queue, whose wake is `ep_wake`; its
      * `wq` is NULL while it is on none. */
     struct wq_waiter wait;
@@ -134,14 +129,11 @@ struct epoll {
     struct mutex mtx;
     struct epitem *items;
     uint32_t count;
-    /* Over the ready list, `rdbig` and each registration's `rdstate`,
-     * `again` and links, as Linux's `ep->lock`; taken by a wake with
-     * interrupts off. */
+    /* Over the ready list and each registration's `rdstate`, `again` and
+     * links, as Linux's `ep->lock`; taken by a wake with interrupts off. */
     struct spinlock lock;
     struct epitem *rdhead;
     struct epitem *rdtail;
-    /* The registrations on the ready list whose poll needs the big lock. */
-    uint32_t rdbig;
     /* The sleepers of epoll_wait, as Linux's `ep->wq`, and the pollers of
      * the set, poll's and select's records and the registrations of the
      * set in other sets, as `ep->poll_wait`. */
@@ -230,9 +222,6 @@ static void rd_link(struct epoll *ep, struct epitem *it, int at_head)
         ep->rdtail = it;
     }
     it->rdstate = EPI_READY;
-    if (it->big) {
-        ep->rdbig++;
-    }
 }
 
 /** Take `it` off the ready list of `ep`; the set's `lock` is held. */
@@ -250,9 +239,6 @@ static void rd_unlink(struct epoll *ep, struct epitem *it)
     }
     it->rdnext = it->rdprev = NULL;
     it->rdstate = EPI_IDLE;
-    if (it->big) {
-        ep->rdbig--;
-    }
 }
 
 /**
@@ -332,7 +318,7 @@ static int set_poll(struct epoll *ep, int depth);
  * a wait on it would report an event (`set_poll`), looked into at `depth`
  * plus one; any other target is polled through the registration's copy of
  * its descriptor. The queue the poll names goes to `*wq` when `wq` is not
- * NULL. The caller holds the set's `mtx`, and the big lock when `it->big`.
+ * NULL. The caller holds the set's `mtx`.
  */
 static uint32_t item_poll(struct epitem *it, int depth, struct wait_queue **wq)
 {
@@ -379,7 +365,6 @@ static void batch_take(struct epoll *ep, struct ep_batch *b)
         it->again = 0;
     }
     ep->rdhead = ep->rdtail = NULL;
-    ep->rdbig = 0;
     spin_unlock_irqrestore(&ep->lock, irq);
 }
 
@@ -464,14 +449,12 @@ static void batch_end(struct epoll *ep, struct ep_batch *b)
  * event, taking none, as Linux's `__ep_eventpoll_poll` (fs/eventpoll.c:
  * 1176-1212): the registrations on its ready list are polled in turn
  * until one is ready, and each that is not leaves the list. A set deeper
- * than EP_MAX_NESTS gives nothing. A registration whose poll needs the big
- * lock, met without it, counts as ready, since its poll cannot be asked
- * under the set's `mtx`; a wait on the set then asks it. The list is read
- * only under the `mtx`, as Linux reads it (fs/eventpoll.c:1191-1192): a
- * wait on the set holds the `mtx` while its batch has the list, and an
- * outer set that found the list empty meanwhile would drop its
- * registration of this set, which the batch's end, waking only this set's
- * sleepers, would not put back. Sleeps, for the set's `mtx`.
+ * than EP_MAX_NESTS gives nothing. The list is read only under the `mtx`,
+ * as Linux reads it (fs/eventpoll.c:1191-1192): a wait on the set holds the
+ * `mtx` while its batch has the list, and an outer set that found the list
+ * empty meanwhile would drop its registration of this set, which the
+ * batch's end, waking only this set's sleepers, would not put back. Sleeps,
+ * for the set's `mtx`.
  */
 static int set_poll(struct epoll *ep, int depth)
 {
@@ -485,7 +468,7 @@ static int set_poll(struct epoll *ep, int depth)
     mutex_lock_nested(&ep->mtx, (unsigned int)depth);
     batch_take(ep, &b);
     while (!ready && (it = batch_next(&b)) != NULL) {
-        if ((it->big && !bkl_held()) || item_poll(it, depth, NULL)) {
+        if (item_poll(it, depth, NULL)) {
             ready = 1;
             batch_unget(&b, it);
         } else {
@@ -508,75 +491,49 @@ static int set_poll(struct epoll *ep, int depth)
  * turn; an edge-triggered one leaves it until a wake puts it back, and a
  * one-shot one keeps its flags alone until EPOLL_CTL_MOD. A registration
  * whose copy faults goes back to the head of the list, and the call
- * returns the events copied before it, or -EFAULT when none.
- *
- * A registration whose poll needs the big lock is polled under it, taken
- * before the set's `mtx` when the list holds one; one met without it, put
- * there meanwhile, is passed by, and when nothing else was reported the
- * batch is taken again under the big lock. Returns the events copied.
+ * returns the events copied before it, or -EFAULT when none. Returns the
+ * events copied.
  */
 static int32_t send_events(struct epoll *ep, uintptr_t uevents, uint32_t max)
 {
-    int force_big = 0;
+    struct ep_batch b;
+    struct epitem *it;
+    int32_t res = 0;
 
-    for (;;) {
-        struct ep_batch b;
-        struct epitem *it;
-        int32_t res = 0;
-        int big = 0, passed = 0;
+    mutex_lock(&ep->mtx);
+    batch_take(ep, &b);
+    while ((uint32_t)res < max && (it = batch_next(&b)) != NULL) {
+        uint32_t ready = item_poll(it, 0, NULL), user[3];
 
-        if ((force_big || ep->rdbig) && !bkl_held()) {
-            bkl_enter();
-            big = 1;
-        }
-        mutex_lock(&ep->mtx);
-        batch_take(ep, &b);
-        while ((uint32_t)res < max && (it = batch_next(&b)) != NULL) {
-            uint32_t ready, user[3];
-
-            if (it->big && !bkl_held()) {
-                passed = 1;
-                batch_done(&b, it, 1);
-                continue;
-            }
-            ready = item_poll(it, 0, NULL);
-            if (!ready) {
-                batch_done(&b, it, 0);
-                continue;
-            }
-            user[0] = ready;
-            user[1] = it->data[0];
-            user[2] = it->data[1];
-            if (copy_to_user((void __user *)(uevents + (uint32_t)res * EP_EVENT_SIZE), user,
-                             EP_EVENT_SIZE) != 0) {
-                batch_unget(&b, it);
-                if (res == 0) {
-                    res = -EFAULT;
-                }
-                break;
-            }
-            res++;
-            if (it->events & EPOLLONESHOT) {
-                uint32_t irq = spin_lock_irqsave(&ep->lock);
-
-                it->events &= ~EPOLL_EVENTS;
-                spin_unlock_irqrestore(&ep->lock, irq);
-                batch_done(&b, it, 0);
-            } else {
-                batch_done(&b, it, !(it->events & EPOLLET));
-            }
-        }
-        batch_end(ep, &b);
-        mutex_unlock(&ep->mtx);
-        if (big) {
-            bkl_exit();
-        }
-        if (res == 0 && passed && !force_big && !bkl_held()) {
-            force_big = 1;
+        if (!ready) {
+            batch_done(&b, it, 0);
             continue;
         }
-        return res;
+        user[0] = ready;
+        user[1] = it->data[0];
+        user[2] = it->data[1];
+        if (copy_to_user((void __user *)(uevents + (uint32_t)res * EP_EVENT_SIZE), user,
+                         EP_EVENT_SIZE) != 0) {
+            batch_unget(&b, it);
+            if (res == 0) {
+                res = -EFAULT;
+            }
+            break;
+        }
+        res++;
+        if (it->events & EPOLLONESHOT) {
+            uint32_t irq = spin_lock_irqsave(&ep->lock);
+
+            it->events &= ~EPOLL_EVENTS;
+            spin_unlock_irqrestore(&ep->lock, irq);
+            batch_done(&b, it, 0);
+        } else {
+            batch_done(&b, it, !(it->events & EPOLLET));
+        }
     }
+    batch_end(ep, &b);
+    mutex_unlock(&ep->mtx);
+    return res;
 }
 
 /**
@@ -927,7 +884,7 @@ static void ep_wake_all(struct epoll *ep)
 /**
  * Poll `it` and put it on the ready list of `ep` when an event it watches
  * is ready, waking the set's sleepers and pollers. The caller holds the
- * set's `mtx` and, when `it->big`, the big lock.
+ * set's `mtx`.
  */
 static void ep_poll_queue(struct epoll *ep, struct epitem *it)
 {
@@ -955,8 +912,7 @@ static void ep_poll_queue(struct epoll *ep, struct epitem *it)
  * record on the queue the target's poll names, and is polled once more
  * after, so that a change before the record was on the queue is seen
  * there, and put on the ready list when ready. The caller holds the set's
- * `mtx`, `ep_nest_mtx` for a target that is a set, and the big lock when
- * the target's poll needs it.
+ * `mtx`, and `ep_nest_mtx` for a target that is a set.
  */
 static void ep_insert(struct epoll *ep, struct epitem *it, int fd, fd_entry_t *target,
                       const uint32_t *ev)
@@ -971,7 +927,6 @@ static void ep_insert(struct epoll *ep, struct epitem *it, int fd, fd_entry_t *t
     it->events = (ev[0] & ~EPOLLWAKEUP) | EPOLLERR | EPOLLHUP;
     it->data[0] = ev[1];
     it->data[1] = ev[2];
-    it->big = !file_poll_unlocked(target);
     it->wait.proc = NULL;
     it->wait.next = NULL;
     it->wait.func = ep_wake;
@@ -1095,9 +1050,8 @@ static long ctl_check(struct isr_params *params, struct epoll *ep, fd_entry_t *t
 }
 
 /**
- * The change runs without the big lock but where the target's poll needs
- * it, under the set's `mtx`, and `ep_nest_mtx` before it when the
- * descriptor added, changed or removed is a set, as Linux's `do_epoll_ctl`
+ * The change runs under the set's `mtx`, and `ep_nest_mtx` before it when
+ * the descriptor added, changed or removed is a set, as Linux's `do_epoll_ctl`
  * (fs/eventpoll.c:2479-2619). EPOLLEXCLUSIVE is refused with EPOLL_CTL_MOD,
  * on a set, and with an event outside EP_EXCLUSIVE_OK, as Linux refuses
  * them. The registration's record comes from the heap before the locks,
@@ -1113,7 +1067,7 @@ long sys_epoll_ctl(struct isr_params *params)
     fd_entry_t *target = fd_get(current_proc->fds, fd);
     uint32_t ev[3] = {0, 0, 0};
     struct epitem *fresh = NULL;
-    int nested, big;
+    int nested;
     long rc;
 
     rc = ctl_check(params, ep, target, ev);
@@ -1124,10 +1078,6 @@ long sys_epoll_ctl(struct isr_params *params)
         return -ENOMEM;
     }
     nested = is_set(target);
-    big = op != EPOLL_CTL_DEL && !file_poll_unlocked(target) && !bkl_held();
-    if (big) {
-        bkl_enter();
-    }
     if (nested) {
         mutex_lock(&ep_nest_mtx);
     }
@@ -1136,9 +1086,6 @@ long sys_epoll_ctl(struct isr_params *params)
     mutex_unlock(&ep->mtx);
     if (nested) {
         mutex_unlock(&ep_nest_mtx);
-    }
-    if (big) {
-        bkl_exit();
     }
     kfree(fresh);
     return rc;
@@ -1160,8 +1107,7 @@ static int ep_available(void *ctx)
  * (`send_events`), and while there are none the thread sleeps on the
  * set's queue (`poll_wait_queue`) and looks again at each wake, and once
  * more at the deadline. Returns the events copied, 0 at the deadline,
- * -EBADF, -EINVAL, -EFAULT or -EINTR, as `sys_epoll_wait` gives them. It
- * runs without the big lock but where a registration's poll needs it.
+ * -EBADF, -EINVAL, -EFAULT or -EINTR, as `sys_epoll_wait` gives them.
  */
 static int32_t epoll_wait_common(int epfd, uintptr_t uevents, int max, struct poll_deadline *d)
 {

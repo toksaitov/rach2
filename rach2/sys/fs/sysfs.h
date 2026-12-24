@@ -27,25 +27,22 @@
  * entry are ordered by a lock of the driver's.
  *
  * A `show` runs at each open of its file and at each read from offset 0, a
- * `store` at each write, both under the big lock but for a `show` marked
- * SYSFS_SHOW_FREE, as a uevent's always is, or SYSFS_SHOW_OWN, and a `store`
- * marked SYSFS_STORE_FREE or SYSFS_STORE_OWN. Either may sleep, as a driver's
- * that asks its device does, holding a reference to whatever it uses after the
- * sleep, since the entry may be removed meanwhile; a uevent's `show`, which
- * `sysfs_uevent` calls, must not.
+ * `store` at each write, both with no lock held. Either may sleep, as a
+ * driver's that asks its device does; a uevent's `show`, which `sysfs_uevent`
+ * calls, must not. Two writes of one file may run at once.
  *
- * A call marked FREE runs with no lock, and `sysfs_remove` of its entry waits
- * until it has returned, as Linux's kernfs_drain waits for the active
+ * `sysfs_remove` of an entry waits until every call of its `show` and `store`
+ * under way has returned, as Linux's kernfs_drain waits for the active
  * references of an entry. Whoever removes the entry may so free what the
- * call reads once `sysfs_remove` is back, must hold no lock the call takes,
- * and must not be the call itself; and the call reads only what stays while
+ * calls read once `sysfs_remove` is back, must hold no lock such a call takes,
+ * and must not be such a call itself; and a call reads only what stays while
  * the entry is there, and what changes meanwhile under a lock or a word at a
- * time. Two writes of one file may run at once.
+ * time.
  *
- * A call marked OWN runs with no lock either, and a removal does not wait for
- * it: the mark is for a driver that removes the entry inside the very lock the
- * call takes, as psmouse does at a change of protocol. The call takes that lock
- * and then asks whether what its entry was made for is still there, and reads
+ * No removal waits for a call marked SYSFS_SHOW_OWN or SYSFS_STORE_OWN: the
+ * mark is for a driver that removes the entry inside the very lock the call
+ * takes, as psmouse does at a change of protocol. The call takes that lock and
+ * then asks whether what its entry was made for is still there, and reads
  * nothing before that the driver frees.
  */
 
@@ -90,13 +87,11 @@ int sysfs_add_dir(int parent, const char *name);
  * `sysfs_add_dir`; a `parent` that is an error is returned. */
 int sysfs_dir_at(int parent, const char *name);
 
-/* The bits of `mode` in `struct sysfs_attr` above the permission bits: its
- * `show`, or its `store`, needs no big lock, and a removal waits for the call,
- * FREE, or does not, OWN, as said above. */
-#define SYSFS_SHOW_FREE  01000u
-#define SYSFS_STORE_FREE 02000u
-#define SYSFS_SHOW_OWN   04000u
-#define SYSFS_STORE_OWN  010000u
+/* The bits of `mode` in `struct sysfs_attr` above the permission bits: a
+ * removal does not wait for a call of its `show`, or of its `store`, as said
+ * above. */
+#define SYSFS_SHOW_OWN  01000u
+#define SYSFS_STORE_OWN 02000u
 
 /* An attribute file: its name, its permission bits (0444 to read, 0644 or
  * 0200 when `store` takes writes) with the bits above that hold for it, and
@@ -149,9 +144,7 @@ int sysfs_add_link(int parent, const char *name, int target);
 /** Add the file `uevent` below the directory `dir`, mode 0644, read through
  * `show`, whose text is the device's variables, a `KEY=value` on each line,
  * which every uevent of the directory carries; a privileged write of an
- * action sends that uevent (`sysfs_uevent_write`). The `show` is
- * SYSFS_SHOW_FREE's, and takes the big lock itself for what needs it. Its
- * handle, or -errno as
+ * action sends that uevent (`sysfs_uevent_write`). Its handle, or -errno as
  * `sysfs_add_attr`. */
 int sysfs_add_uevent(int dir, sysfs_show_t show, void *obj, int arg);
 
@@ -196,10 +189,10 @@ int32_t sysfs_uevent_parse(const char *buf, uint32_t len, char *action, char *en
 /** The number of the last uevent sent, /sys/kernel/uevent_seqnum. */
 uint32_t sysfs_uevent_seqnum(void);
 
-/** Remove the entry `handle` and every entry below it, and wait for the
- * calls of a SYSFS_SHOW_FREE `show` of theirs under way. A link to a removed
- * directory stays and leads nowhere (ENOENT) until its owner removes it. An
- * anchor, or a handle that is gone, is left alone. */
+/** Remove the entry `handle` and every entry below it, and wait for the calls
+ * of their `show` and `store` under way, but for the marked ones. A link to a
+ * removed directory stays and leads nowhere (ENOENT) until its owner removes
+ * it. An anchor, or a handle that is gone, is left alone. */
 void sysfs_remove(int handle);
 
 /** Free the anchor of `node` and `key` when nothing is below it and no link

@@ -745,9 +745,9 @@ static long uring_register(isr_params_t *params)
 void uring_start(void)
 {
     static const struct syscall_def calls[] = {
-        {"io_uring_setup", 425, 425, uring_setup, NULL, 1},
-        {"io_uring_enter", 426, 426, uring_enter, NULL, 1},
-        {"io_uring_register", 427, 427, uring_register, NULL, 1}};
+        {"io_uring_setup", 425, 425, uring_setup, NULL},
+        {"io_uring_enter", 426, 426, uring_enter, NULL},
+        {"io_uring_register", 427, 427, uring_register, NULL}};
     unsigned int i;
 
     spin_lock_init(&area_lock, "uring_area");

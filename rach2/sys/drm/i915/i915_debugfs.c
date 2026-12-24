@@ -791,8 +791,7 @@ static int32_t error_store(void *obj, int arg, const char *buf, uint32_t len)
     return (int32_t)len;
 }
 
-static const struct sysfs_attr error_attr = {"error", 0600u | SYSFS_SHOW_FREE | SYSFS_STORE_FREE,
-                                             error_show, error_store};
+static const struct sysfs_attr error_attr = {"error", 0600u, error_show, error_store};
 
 /* ------------------------------------------------------------------------
  * The text files

@@ -443,7 +443,7 @@ static void iface_publish(struct usb_entry *u, int k)
     f->dir = h;
     for (a = 0; a < IF_UEVENT && rc >= 0; a++) {
         attr.name = names[a];
-        attr.mode = 0444u | SYSFS_SHOW_FREE;
+        attr.mode = 0444u;
         attr.show = show_iface;
         attr.store = 0;
         rc = sysfs_add_attr(h, &attr, u, k * IF_ATTRS + a);
@@ -544,7 +544,7 @@ static void device_attrs(struct usb_entry *u)
             continue;
         }
         attr.name = names[k];
-        attr.mode = 0444u | SYSFS_SHOW_FREE;
+        attr.mode = 0444u;
         attr.show = show_device;
         attr.store = 0;
         h = sysfs_add_attr(u->anchor, &attr, u, k);

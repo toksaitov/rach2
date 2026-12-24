@@ -6,10 +6,9 @@
  * The class driver reports a stick from the USB stack's step, which only
  * notes it here. The thread `usb-storage` does the rest, since it sleeps for
  * the sectors of the partition table and for the buffer cache's write lock.
- * Registering a disk and reclaiming a stick that has gone touch what a
- * process in a system call may be changing; the counts they read are exact
- * under the big lock, because a system call is not preempted and a sleeping
- * process has recorded what it holds.
+ * Its passes run one at a time, under the mutex `usbdisk_pass`, beside any
+ * system call: a stick that has gone is reclaimed by counts, each read once
+ * what could raise it again has ended.
  *
  * A stick is a disk of the registry, `/dev/diskN`, with `N` the lowest disk
  * number free when it arrives, and its partitions are `/dev/diskNpM`. A
@@ -54,8 +53,8 @@ void usbdisk_left(int slot);
  * `usb-storage` makes the passes. `usb_init` makes one before the first
  * thread runs, and the kernel's own shell while the scheduler is off, where
  * no writer holds a lock to be waited for and a table is read by polling. A
- * pass that finds another under way does nothing. Under the big lock, with
- * interrupts on.
+ * pass that finds another under way does nothing. Called with interrupts on
+ * and no spinlock held.
  *
  * @return how many sticks have gone and are still held, for the caller to
  *         look again.
@@ -68,10 +67,10 @@ void usbdisk_thread_start(void);
 
 /**
  * How many holds are left on the stick of record `n`: the descriptions open
- * on its nodes, and on the whole device and on each view its mounts and
- * what is open on them, its requests in flight or quarantined, and the
- * cache buffers held on it. Zero is a stick that can be reclaimed, and the
- * answer for a free record or one with no disk yet.
+ * on its nodes and the claims on them, and on the whole device and on each
+ * view its mounts and what is open on them, the cache buffers held on it, and
+ * its requests in flight or quarantined. Zero is a stick that can be
+ * reclaimed, and the answer for a free record or one with no disk yet.
  */
 int usbdisk_holds(int n);
 

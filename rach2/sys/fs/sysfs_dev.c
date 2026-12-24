@@ -279,7 +279,7 @@ static void chr_unmake(struct chr_dev *c)
  */
 static void chr_publish(const char *name, uint32_t major, uint32_t minor, int cls)
 {
-    static const struct sysfs_attr dev_attr = {"dev", 0444u | SYSFS_SHOW_FREE, show_chr_dev, NULL};
+    static const struct sysfs_attr dev_attr = {"dev", 0444u, show_chr_dev, NULL};
     char devno[16];
     struct chr_dev *c = NULL;
     int devchar = sysfs_anchor(SYSFS_DEV_CHAR, 0), parent, cdir, i, ok;
@@ -640,7 +640,7 @@ static int fixed_class(int kind)
  */
 static void fixed_make(struct fixed_dev *f, int anchor)
 {
-    static const struct sysfs_attr rtc_dev = {"dev", 0444u | SYSFS_SHOW_FREE, show_rtc_dev, NULL};
+    static const struct sysfs_attr rtc_dev = {"dev", 0444u, show_rtc_dev, NULL};
     int cls = fixed_class(f->kind), want = 0, n;
     char devno[16];
     uint32_t major, minor;

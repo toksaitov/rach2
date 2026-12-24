@@ -124,7 +124,7 @@ void printk_params_start(void)
     int added[PRINTK_NR_PARAMS];
     int made, dir = sysfs_module_params("printk", &made), i, h = 0;
 
-    attr.mode = 0644u | SYSFS_SHOW_FREE | SYSFS_STORE_FREE;
+    attr.mode = 0644u;
     attr.show = param_show;
     attr.store = param_store;
     for (i = 0; dir >= 0 && i < PRINTK_NR_PARAMS; i++) {
