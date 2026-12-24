@@ -343,7 +343,7 @@ struct cgroupns *proc_cgroupns(const process_t *p)
 }
 
 /** The root of the cgroup hierarchy `p` sees, borrowed, or NULL for the
- * hierarchy's own (`cgroup_register_namespace`). The big lock is held. */
+ * hierarchy's own (`cgroup_register_namespace`). `p` is the caller. */
 static struct cgroup *cgroupns_root_of(const struct process *p)
 {
     return proc_cgroupns(p)->root;

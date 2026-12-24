@@ -426,7 +426,7 @@ int work_flush(struct workq *queue)
 
 /** Make the thread of `q` that the caller has counted (`worker_count`): 0, or
  * -ENOMEM with the counts taken back. The record is on the queue's list before
- * the thread runs. Process context, with no lock but the big one. */
+ * the thread runs. Process context, with no lock held. */
 static int worker_make(struct workq *q)
 {
     struct worker *w = kzalloc(sizeof(*w)), **link;
@@ -440,9 +440,7 @@ static int worker_make(struct workq *q)
         w->next = q->workers;
         q->workers = w;
         spin_unlock_irqrestore(&work_lock, flags);
-        bkl_enter();
         p = kthread_create_data(q->name, worker_main, w);
-        bkl_exit();
     }
     if (p) {
         return 0;
