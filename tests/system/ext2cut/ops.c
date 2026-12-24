@@ -614,11 +614,13 @@ static void op_lengthen(void)
 /** Write a file's next generation under a second name and rename it over
  * the first, synced before now and then, as an editor saves. Its hard links
  * keep the old inode, and the first of them stands for the old file from
- * then on. Nothing happens when `k` is -1. */
+ * then on. Nothing happens when `k` is -1. A directory's sync keeps the data
+ * of the files it names on Rach2 and not on Linux, where the file counts as
+ * synced only when it was itself. */
 static void replace(int k)
 {
     char p[192], q[200];
-    int fd, ok, j, heir = -1;
+    int fd, ok, j, heir = -1, kept = word("cut.linux") == NULL;
     long len = length();
 
     if (k < 0)
@@ -633,8 +635,10 @@ static void replace(int k)
         require(close(fd) == 0 && unlink(q) == 0, q);
         return;
     }
-    if (pick(2))
+    if (pick(2)) {
         require(fsync(fd) == 0, q);
+        kept = 1;
+    }
     for (j = 0; j < MAXOBJ; j++) {
         if (obj[j].kind != 'h' || obj[j].target != k)
             continue;
@@ -663,7 +667,8 @@ static void replace(int k)
     obj[k].far = 0;
     if (pick(3) == 0) {
         sync_up(k);
-        note(k);
+        if (kept)
+            note(k);
     }
 }
 
@@ -1375,13 +1380,10 @@ static void fill_to(long long room)
     require(close(fd) == 0, "ballast");
 }
 
-/** Remount the volume with `flags` and the `errors=` policy of the load,
- * and say so. */
-static void remount(unsigned long flags)
+/** Remount the volume with `flags` and its options, and say so. */
+void remount(unsigned long flags)
 {
-    const char *errors = strstr(cmdline, "cut.trap") != NULL ? "errors=remount-ro" : NULL;
-
-    require(mount("/dev/disk0", VOLUME, "ext2", MS_REMOUNT | flags, errors) == 0,
+    require(mount_volume("/dev/disk0", MS_REMOUNT | flags) == 0,
             flags & MS_RDONLY ? "remount read-only" : "remount writable");
     say("ext2cut: remounted %s\n", flags & MS_RDONLY ? "read-only" : "writable");
 }

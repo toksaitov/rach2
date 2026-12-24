@@ -29,6 +29,7 @@
 #include <sys/reboot.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
@@ -103,6 +104,9 @@
 #define GIT_EXPIRE "/proc/sys/vm/dirty_expire_centisecs"
 #define GIT_WAKE   "/proc/sys/vm/dirty_writeback_centisecs"
 
+/* The most disks a Linux guest gives the names Rach2 gives its own. */
+#define LINUX_DISKS 26
+
 char cmdline[4096];
 /* A pipe holding one byte, which a process takes to write a line of the
  * console and, for a change, to read the host's answer to it. */
@@ -153,6 +157,68 @@ long opt(const char *key, long dflt)
     const char *at = word(key);
 
     return at ? strtol(at, NULL, 10) : dflt;
+}
+
+/**
+ * Copy the text of the kernel's argument `key`, such as `cut.fs=`, up to the
+ * next space into `buf` of `room` bytes, or `dflt` when the command line has
+ * none; return `buf`.
+ */
+const char *text(const char *key, const char *dflt, char *buf, size_t room)
+{
+    const char *at = word(key);
+
+    if (at == NULL)
+        snprintf(buf, room, "%s", dflt);
+    else
+        snprintf(buf, room, "%.*s", (int)strcspn(at, " \n"), at);
+    return buf;
+}
+
+/**
+ * Mount `dev`, a disk that holds a volume of the type `cut.fs=` names, ext2
+ * without it, at VOLUME with `flags` and the options of `cut.opts=`, joined
+ * by commas. `cut.trap` adds errors=remount-ro, since its failed read must
+ * stop the mount. Return what mount(2) does.
+ */
+int mount_volume(const char *dev, unsigned long flags)
+{
+    char type[16], more[128], options[160];
+
+    text("cut.opts=", "", more, sizeof(more));
+    snprintf(options, sizeof(options), "%s%s%s", more,
+             more[0] != '\0' && strstr(cmdline, "cut.trap") != NULL ? "," : "",
+             strstr(cmdline, "cut.trap") != NULL ? "errors=remount-ro" : "");
+    return mount(dev, VOLUME, text("cut.fs=", "ext2", type, sizeof(type)), flags,
+                 options[0] != '\0' ? options : NULL);
+}
+
+/**
+ * Make a Linux guest, which `cut.linux` names, look as the loads expect: load
+ * the module of its disks, /virtio_blk.ko, mount the devices and /sys, and
+ * give each disk the name Rach2 gives it, /dev/diskN for /dev/vdX.
+ */
+static void on_linux(void)
+{
+    char from[16], to[32];
+    int i, fd = open("/virtio_blk.ko", O_RDONLY);
+
+    require(fd >= 0 && syscall(SYS_finit_module, fd, "", 0) == 0 && close(fd) == 0,
+            "load the disks' module");
+    require((mkdir("/dev", 0755) == 0 || errno == EEXIST) &&
+                mount("dev", "/dev", "devtmpfs", 0, NULL) == 0,
+            "mount the devices");
+    require((mkdir("/sys", 0555) == 0 || errno == EEXIST) &&
+                mount("sys", "/sys", "sysfs", 0, NULL) == 0,
+            "mount /sys");
+    for (i = 0; i < LINUX_DISKS; i++) {
+        snprintf(from, sizeof(from), "/dev/vd%c", 'a' + i);
+        snprintf(to, sizeof(to), "/dev/disk%d", i);
+        if (access(from, F_OK) != 0)
+            break;
+        require(symlink(from + strlen("/dev/"), to) == 0, to);
+    }
+    require(i > 0, "the guest has no disk");
 }
 
 /**
@@ -619,7 +685,7 @@ static void check_mounts(long disks)
         memset(label, 0, sizeof(label));
         fd = open(dev, O_RDONLY);
         require(fd >= 0 && pread(fd, label, 16, 1024 + 120) == 16 && close(fd) == 0, dev);
-        if (mount(dev, VOLUME, "ext2", 0, NULL) != 0) {
+        if (mount_volume(dev, 0) != 0) {
             dprintf(1, "ext2cut: disk %ld %s: mount fails: %s\n", i, label, strerror(errno));
             continue;
         }
@@ -644,8 +710,7 @@ static void check_mount(void)
 {
     if (word("cut.disks=") != NULL)
         check_mounts(opt("cut.disks=", 1));
-    require(mkdir(VOLUME, 0755) == 0 && mount("/dev/disk0", VOLUME, "ext2", 0, NULL) == 0,
-            "mount the volume");
+    require(mkdir(VOLUME, 0755) == 0 && mount_volume("/dev/disk0", 0) == 0, "mount the volume");
     if (read_only()) {
         dprintf(1, "ext2cut: mounted read-only\n");
     } else {
@@ -1762,6 +1827,8 @@ int main(void)
     require(fd >= 0 && read(fd, cmdline, sizeof(cmdline) - 1) >= 0 && close(fd) == 0,
             "/proc/cmdline");
     require(pipe(token) == 0 && write(token[1], "c", 1) == 1, "the console's token");
+    if (strstr(cmdline, "cut.linux") != NULL)
+        on_linux();
     if (strstr(cmdline, "cut.check") != NULL)
         check_mount();
     /* A line of the kernel would part a line the host waits for: it shows its
@@ -1776,11 +1843,7 @@ int main(void)
         tty.c_lflag &= ~(tcflag_t)ECHO;
         tcsetattr(0, TCSANOW, &tty);
     }
-    /* A trap's failed read stops the mount, which `errors=remount-ro` asks. */
-    require(mkdir(VOLUME, 0755) == 0 &&
-                mount("/dev/disk0", VOLUME, "ext2", 0,
-                      strstr(cmdline, "cut.trap") != NULL ? "errors=remount-ro" : NULL) == 0,
-            "mount the volume");
+    require(mkdir(VOLUME, 0755) == 0 && mount_volume("/dev/disk0", 0) == 0, "mount the volume");
     if (!named_load())
         file_load(n, rounds, every, per);
     sync();

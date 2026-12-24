@@ -444,6 +444,12 @@ class Reader:
     """Reads the names and files of the volume `img`, a bytes-like image, as
     the loads made them, and lists what is wrong with them."""
 
+    # The directories the loads make.
+    DIRECTORIES = re.compile(
+        r"/lost\+found|/keep|/mix|/save|/size|/t\d+(/\d+(/\d+)?)?|/x|" + OPS_DIRS + "|" + MOVES_DIRS +
+        "|" + RUNTIME_DIRS + "|" + COPY_DIRS + "|" + CLOSED_DIRS + "|" + AGAIN_DIRS + "|" +
+        COMMITS.pattern)
+
     def __init__(self, img, vol, group=GROUP, moved=frozenset()):
         self.img = img
         self.vol = vol
@@ -798,9 +804,7 @@ class Reader:
                                    % (p, found[p][0], child))
                 continue
             if kind == 0x4000:
-                if not re.fullmatch(r"/lost\+found|/keep|/mix|/save|/size|/t\d+(/\d+(/\d+)?)?|/x|" +
-                                    OPS_DIRS + "|" + MOVES_DIRS + "|" + RUNTIME_DIRS + "|" + COPY_DIRS + "|" +
-                                    CLOSED_DIRS + "|" + AGAIN_DIRS + "|" + COMMITS.pattern, p):
+                if not self.DIRECTORIES.fullmatch(p):
                     self.faults.append("%s is a directory the load makes nowhere" % p)
                     continue
                 if child in self.seen:
@@ -1631,8 +1635,23 @@ def judge_image(path, img, synced, moved, cut, named=None, flush=-1, group=GROUP
     if why:
         faults.append(why)
     faults += read
+    bad, kept = judge_synced(found, synced, cut, names_at)
+    faults += bad
+    if stored is not None:
+        bad, slots = stored.faults(reader.slots if reader else None, cut)
+        faults += bad
+        kept += slots
+    return faults + judge_saved(found, saved, cut), kept
+
+
+def judge_synced(found, synced, cut, names_at=None):
+    """What is wrong at cut `cut` with the synced files, `synced` as
+    `Run.windows` gives them, of a volume whose files are `found`, as
+    `Reader.walk` gives them; and how many of them the cut had to keep.
+    `names_at` is as for `judge_image`."""
+    faults = []
     kept = 0
-    for kind, names, times, size, crc, need, until in synced:
+    for _, names, times, size, crc, need, until in synced:
         if need <= cut <= until:
             kept += 1
             there = [name for name in names if name in found]
@@ -1647,15 +1666,16 @@ def judge_image(path, img, synced, moved, cut, named=None, flush=-1, group=GROUP
             _, got, _, own = found[there[0]]
             faults.append("%s, synced with %d bytes, holds %d bytes %s"
                           % (there[0], size, got, "of another digest" if own else "not its own"))
-    if stored is not None:
-        bad, slots = stored.faults(reader.slots if reader else None, cut)
-        faults += bad
-        kept += slots
-    for name, need in (saved or {}).items():
-        if need <= cut and not (name in found and found[name][3]):
-            faults.append("%s, saved by a rename over it, %s"
-                          % (name, "holds no generation whole" if name in found else "is not there"))
     return faults, kept
+
+
+def judge_saved(found, saved, cut):
+    """The files of `saves` that are not whole at cut `cut` on a volume whose
+    files are `found`, from the cut on that `saved` gives each."""
+    return ["%s, saved by a rename over it, %s"
+            % (name, "holds no generation whole" if name in found else "is not there")
+            for name, need in (saved or {}).items()
+            if need <= cut and not (name in found and found[name][3])]
 
 
 # The run the processes of the pool judge, which they inherit at the fork.
@@ -1711,12 +1731,13 @@ def kind(fault):
     return head + ("e2fsck: " if _ else "") + text
 
 
-def narrow(run, c, f, kept, first):
+def narrow(run, c, f, kept, first, image_of=Image):
     """Make the failed cut (`c`, `f`, `kept`) smaller: drop each kept write
     that its fault `first` does not need, then put back each dropped write
     in turn to find one that ends the fault. Return the kept writes, the
-    write the fault needed on the disk first or None, and the faults."""
-    image = Image(run, os.path.join(run.work, "narrow.img"))
+    write the fault needed on the disk first or None, and the faults. The
+    cuts are judged by an object `image_of` makes, as `Image` is."""
+    image = image_of(run, os.path.join(run.work, "narrow.img"))
     want = key(first)
     try:
         image.advance(f)

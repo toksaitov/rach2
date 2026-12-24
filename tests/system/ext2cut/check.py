@@ -504,10 +504,18 @@ def boot(work, kernel, words, shape, patient, logged=True, arch="x86_64", trap=N
         device += ["-device", "virtio-blk-pci,drive=git"]
     build, program = ARCHES[arch]
     root = os.path.join(REPO, build, "images/ext2cut-test.krffs")
-    argv = [program, "-accel", accel(), "-cpu", "max", "-m", str(shape["memory"]),
-            "-smp", str(shape["cpus"]), "-nodefaults", "-display", "none", "-no-reboot",
-            "-serial", "stdio", "-monitor", "none", "-kernel", kernel, "-initrd", root,
-            "-append", "console=ttyS0 panic=-1 " + words] + drive + device
+    return talk(work, [program, "-accel", accel(), "-cpu", "max", "-m", str(shape["memory"]),
+                       "-smp", str(shape["cpus"]), "-nodefaults", "-display", "none", "-no-reboot",
+                       "-serial", "stdio", "-monitor", "none", "-kernel", kernel, "-initrd", root,
+                       "-append", "console=ttyS0 panic=-1 " + words] + drive + device, patient)
+
+
+def talk(work, argv, patient):
+    """Run the guest `argv` to its end, answer the lines of its load that wait
+    for the host, and keep its console and its notes in `work`, each note with
+    the size the log had when it was read. Return the guest's lines. Raise
+    Failed when the load does not end with the volume unmounted."""
+    log = os.path.join(work, "log")
     console = open(os.path.join(work, "console"), "ab")
     notes = open(os.path.join(work, "notes"), "a")
     qemu = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -536,15 +544,16 @@ def boot(work, kernel, words, shape, patient, logged=True, arch="x86_64", trap=N
                     notes.write("synced %s %s %s %s %d\n"
                                 % (word[2], inside(word[3]), word[4], word[5], size))
                     notes.flush()
-                elif word[1] in ("held", "ended"):
-                    # What maps.c's load knows on the disk; it does not wait.
+                elif word[1] in ("held", "ended", "did"):
+                    # What a load knows on the disk; it does not wait.
                     size = os.stat(log).st_size
                     notes.write("%s %d\n" % (" ".join(word[1:]), size))
                     notes.flush()
                 elif (word[1] in ("change", "move", "dirmove") and len(word) in (3, 4) or
                       word[1] == "ending" and len(word) == 4 or
                       word[1] == "rmdir" and len(word) == 5 or
-                      word[1] == "mark" and len(word) == 5):
+                      word[1] == "mark" and len(word) == 5 or
+                      word[1] == "step"):
                     size = os.stat(log).st_size
                     notes.write("%s %s %d\n"
                                 % (word[1], " ".join(inside(w) for w in word[2:]), size))
