@@ -500,7 +500,7 @@ static void row_picture(void)
     picture[320 * 200 - 1] = 5;
     fbcon_gfx_begin();
     fbcon_gfx_palette(rgb);
-    fbcon_gfx_frame(picture);
+    fbcon_gfx_lines(picture, 0, 200);
     for (r = 0; r < 4; r++) {
         for (c = 0; c < 4; c++) {
             first = first && pixel_at(69 + c, r) == 0x102030u;
@@ -529,7 +529,7 @@ static void row_picture(void)
     use_rgb(1024, 768, 32);
     fbcon_gfx_begin();
     fbcon_gfx_palette(rgb);
-    fbcon_gfx_frame(picture);
+    fbcon_gfx_lines(picture, 0, 200);
     CHECK(pixel_at(0, 64) == 0x102030u && pixel_at(0, 63) == BLACK &&
               pixel_at(1023, 64 + 639) == 0x102030u && pixel_at(1023, 64 + 640) == BLACK,
           "on a 1024x768 screen the picture is as wide as the screen, 1024x640 from (0, 64)");
@@ -565,7 +565,7 @@ static void row_native(void)
     pixels[2] = 0x10;
     put("more");
     memset(picture, 5, sizeof(picture));
-    fbcon_gfx_frame(picture);
+    fbcon_gfx_lines(picture, 0, 200);
     CHECK(pixel_at(0, 0) == 0x102030u && pixel_at(203, 84) == BLACK &&
               !cell_shows(4, 0, 'm', GREY, BLACK, 0),
           "no cell and no picture is drawn over the program's pixels");
@@ -575,10 +575,10 @@ static void row_native(void)
           "the cells are drawn again once the program gives the screen back");
     fbcon_gfx_begin();
     CHECK(fbcon_native_begin() == fb_mem && pixel_at(1365, 767) == BLACK, "the picture gives way");
-    fbcon_gfx_frame(picture);
+    fbcon_gfx_lines(picture, 0, 200);
     CHECK(pixel_at(203, 84) == BLACK, "and draws nothing after");
     fbcon_gfx_begin();
-    fbcon_gfx_frame(picture);
+    fbcon_gfx_lines(picture, 0, 200);
     CHECK(pixel_at(203, 84) != BLACK, "until it has the screen again");
     fbcon_gfx_end();
 

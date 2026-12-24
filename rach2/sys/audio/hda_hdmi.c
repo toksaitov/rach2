@@ -396,24 +396,19 @@ static int hh_deadline(void *arg)
     return rtc_ticks_now() >= *(const uint64_t *)arg;
 }
 
-/** Wait `ms` milliseconds at least, Linux's msleep: a process sleeps,
- * giving up the big lock, and anything else spins. */
+/** Wait `ms` milliseconds at least, Linux's msleep: a process sleeps, and
+ * anything else spins. */
 static void hh_msleep(uint32_t ms)
 {
 #ifdef RACH2_HOSTTEST
     (void)ms;
 #else
     static wait_queue_t sleepers;
-    static int ready;
     uint64_t due, saved;
 
     if (!current_proc || !sched_is_enabled()) {
         k_udelay(ms * 1000u);
         return;
-    }
-    if (!ready) {
-        wait_queue_init(&sleepers);
-        ready = 1;
     }
     due = rtc_ticks_now() + (ms * (uint32_t)TICK_HZ + 999u) / 1000u + 1u;
     saved = current_proc->wakeup_tick;
@@ -1932,18 +1927,26 @@ static uint32_t hh_lpib(const struct hh_pcm *m)
     return hh_read(hh_sd(m, HDA_SD_LPIB), 32) % (m->n * m->pb);
 }
 
-/** The frames played since the start, from the link position and the
- * clock; it refills nothing, since a wait's condition may read it. */
+/** The frames PCM `m`, which runs, played since its start, from the link
+ * position and the clock. Under hh_slock. */
+static uint32_t hh_position_of(const struct hh_pcm *m)
+{
+    uint32_t lpib = hh_lpib(m);
+
+    return hh_played_at(m, lpib, hh_passed(m, lpib, rtc_ticks_now()));
+}
+
+/** The frames played since the start; it refills nothing, since a wait's
+ * condition may read it. */
 static uint32_t hh_stream_position(audio_stream_t *s)
 {
-    struct hh_pcm *m;
-    uint32_t flags, pos = 0, lpib;
+    const struct hh_pcm *m;
+    uint32_t flags, pos = 0;
 
     flags = spin_lock_irqsave(&hh_slock);
     m = hh_pcm_of(s);
     if (m && m->running) {
-        lpib = hh_lpib(m);
-        pos = hh_played_at(m, lpib, hh_passed(m, lpib, rtc_ticks_now()));
+        pos = hh_position_of(m);
     }
     spin_unlock_irqrestore(&hh_slock, flags);
     return pos;
@@ -1953,15 +1956,15 @@ static uint32_t hh_stream_position(audio_stream_t *s)
  * those played. */
 static uint32_t hh_stream_delay(audio_stream_t *s)
 {
-    struct hh_pcm *m = hh_pcm_of(s);
-    uint32_t pos, taken, flags;
+    const struct hh_pcm *m;
+    uint32_t pos = 0, taken = 0, flags;
 
-    if (!m || !m->running) {
-        return 0;
-    }
-    pos = hh_stream_position(s);
     flags = spin_lock_irqsave(&hh_slock);
-    taken = m->taken;
+    m = hh_pcm_of(s);
+    if (m && m->running) {
+        pos = hh_position_of(m);
+        taken = m->taken;
+    }
     spin_unlock_irqrestore(&hh_slock, flags);
     return (int32_t)(taken - pos) > 0 ? taken - pos : 0;
 }
@@ -2098,8 +2101,9 @@ static audio_driver_t hh_drivers[HH_MAX_PCMS];
 
 /* ---- the PCMs' OSS devices ---- */
 
-static const struct file_ops hh_dsp_ops = {dspdev_read,  dspdev_write, dspdev_poll, dspdev_ioctl,
-                                           dspdev_close, NULL,         NULL,        0};
+static const struct file_ops hh_dsp_ops = {
+    dspdev_read,  dspdev_write, dspdev_poll, dspdev_ioctl,
+    dspdev_close, NULL,         NULL,        FILE_OPS_UNLOCKED | FILE_OPS_OPENS_UNLOCKED};
 
 static int32_t hh_dsp_open(struct devfs_node *node, struct fd_entry *e, int flags);
 

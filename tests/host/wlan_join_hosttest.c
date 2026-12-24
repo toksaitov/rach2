@@ -34,7 +34,7 @@
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: rach2/sys/lib/kstd.c
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/spinlock_host.c
- * host-deps: tests/host/compat/mutex_none.c
+ * host-deps: tests/host/compat/mutex_none.c tests/host/compat/atomic_host.c
  * host-deps: tests/host/compat/bkl_none.c
  *
  * The test includes nl80211.c to reach its family and groups. It stands in

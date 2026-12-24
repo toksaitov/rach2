@@ -114,9 +114,8 @@ struct file_ops {
 /*
  * The `read` operation is called without the big lock, by read, readv and
  * pread64, and `ioctl` with it: a file of /proc or /sys makes its text under
- * the lock of its own record, and takes the big lock itself for a text whose
- * data still needs it (`procfs_text_big`, procfs.c). The description is held
- * across a read that moves its offset, as for every object with an offset.
+ * the lock of its own record. The description is held across a read that moves
+ * its offset, as for every object with an offset.
  */
 #define FILE_OPS_READS_UNLOCKED 32u
 
@@ -128,9 +127,11 @@ struct file_ops {
 #define FILE_OPS_WRITES_UNLOCKED 64u
 
 /*
- * The `open` of a node that a driver registers in /dev with this table
- * (`struct devfs_node`) is called without the big lock: it takes its references
- * under the driver's own locks, and the node's withdrawal waits for it.
+ * The open of a device of /dev with this table is made without the big lock:
+ * the `open` of a node that a driver registers (`struct devfs_node`) takes its
+ * references under the driver's own locks, and the node's withdrawal waits for
+ * it; that of a device of the built-in table (`devfs_open_state`) has locks of
+ * its own or keeps nothing.
  */
 #define FILE_OPS_OPENS_UNLOCKED 128u
 

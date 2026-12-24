@@ -395,8 +395,9 @@ static int32_t handoff_refused(struct drm_i915_private *i915, const char *name, 
  * display's commit to the unplug, so that no master's commit lights a
  * pipe between them, and the GEM lock from the GPU's reset to the unplug,
  * so that no hangcheck resets the GPU or starts a ring again after it. The
- * console leaves the device before both, since its own lock comes first, and
- * the loader's framebuffer when the aperture shows it.
+ * console leaves the device before both, since its own lock comes first; when
+ * the aperture shows the loader's framebuffer it leaves that before, or it
+ * would draw there again, where a master's buffer may be by now.
  * May sleep.
  *
  * @return 0; the commit's error; -EBUSY while a program sleeps with a
@@ -427,10 +428,10 @@ static int32_t handoff_release(struct drm_i915_private *i915)
             pm_off = 1;
         }
         i915_gem_unlock(i915, taken);
-        drm_client_dev_unregister(dev);
         if (boot_screen_in_aperture(i915)) {
             drm_client_boot_screen_gone();
         }
+        drm_client_dev_unregister(dev);
         drm_modeset_lock_nointr(dev);
         locked = 1;
         err = drm_atomic_helper_shutdown(dev);

@@ -43,10 +43,10 @@ struct wsim_station {
  * Take the station layer's calls and make the radios `rach2.wsim=N` asks
  * for, N from 1 to WSIM_MAX_RADIOS, as wsim0 to wsimN-1.
  *
- * Process context under the big lock, without net_lock; may sleep, since
- * registration may. Call once, after the registry can take radios; until
- * then an open of /dev/wsim fails with ENODEV. Returns the number of radios
- * made; a radio that fails to register is logged and left out.
+ * Process context, without net_lock; may sleep, since registration may.
+ * Call once, after the registry can take radios; until then an open of
+ * /dev/wsim fails with ENODEV. Returns the number of radios made; a radio that
+ * fails to register is logged and left out.
  */
 int wsim_attach(const struct wsim_station *station);
 
