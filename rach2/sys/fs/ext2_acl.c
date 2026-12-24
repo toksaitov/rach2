@@ -1,7 +1,7 @@
 /*
  * ext2_acl.c: POSIX ACLs on ext2, as Linux's fs/ext2/acl.c keeps them over
- * the rules of fs/posix_acl.c (posixacl.c): their on-disk form, their place in
- * the attribute block, and the mode they change.
+ * the rules of fs/posix_acl.c (posixacl.c): their on-disk form, their place
+ * among the attributes, and the mode they change.
  */
 
 #include "ext2_internal.h"
@@ -207,7 +207,7 @@ int ext2_check_acl(struct vfs_mount *mnt, void *node, int want, int use_real)
     struct posix_acl a;
     int rc;
 
-    if (!n->file_acl || n->acl_absent)
+    if (n->acl_absent)
         return -EAGAIN;
     if (want & VFS_MAY_NOT_BLOCK)
         return -ECHILD;

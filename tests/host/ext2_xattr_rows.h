@@ -15,36 +15,123 @@ static void xattr_parser_rows(void)
     unsigned char *a = malloc(4096), *b = malloc(4096);
     char value[] = "value";
     struct vfs_xattr arg = {VFS_XATTR_SET, "a", value, 5, 0};
+    struct ext2_xattrs none = {0, 4096, 0}, at = {0, 4096, 0}, second = {0, 4096, 0};
 
     check(a && b, "the parser row has private blocks");
     if (!a || !b)
         goto done;
-    check(ext2_xattr_edit(0, a, 4096, EXT2_XATTR_USER, &arg) == 1 && ext2_xattr_check(a, 4096) == 0,
+    at.b = a;
+    second.b = b;
+    check(ext2_xattr_edit(&none, a, EXT2_XATTR_USER, &arg) == 1 && ext2_xattr_check(&at) == 0,
           "the codec builds a valid one-entry block");
     arg.name = "long";
-    check(ext2_xattr_edit(a, b, 4096, EXT2_XATTR_USER, &arg) == 1 && ext2_xattr_check(b, 4096) == 0,
+    check(ext2_xattr_edit(&at, b, EXT2_XATTR_USER, &arg) == 1 && ext2_xattr_check(&second) == 0,
           "the codec sorts entries by index, length and name");
     b[54] = b[34];
     b[55] = b[35];
-    check(ext2_xattr_check(b, 4096) == -EIO, "overlapping values are refused");
+    check(ext2_xattr_check(&second) == -EIO, "overlapping values are refused");
     a[34] = 0;
     a[35] = 0;
-    check(ext2_xattr_check(a, 4096) == -EIO, "a value over the header is refused");
-    check(ext2_xattr_edit(0, a, 4096, EXT2_XATTR_USER, &arg) == 1,
+    check(ext2_xattr_check(&at) == -EIO, "a value over the header is refused");
+    check(ext2_xattr_edit(&none, a, EXT2_XATTR_USER, &arg) == 1,
           "the next malformed block starts valid");
     a[36] = 1;
-    check(ext2_xattr_check(a, 4096) == -EIO, "external value blocks are refused");
+    check(ext2_xattr_check(&at) == -EIO, "external value blocks are refused");
     a[36] = 0;
     a[40] = 255;
     a[41] = 255;
-    check(ext2_xattr_check(a, 4096) == -EIO, "a value beyond the block is refused");
-    check(ext2_xattr_edit(0, a, 4096, EXT2_XATTR_USER, &arg) == 1,
+    check(ext2_xattr_check(&at) == -EIO, "a value beyond the block is refused");
+    check(ext2_xattr_edit(&none, a, EXT2_XATTR_USER, &arg) == 1,
           "the bad-magic block starts valid");
     a[3] = 0;
-    check(ext2_xattr_check(a, 4096) == -EIO, "bad magic is refused");
+    check(ext2_xattr_check(&at) == -EIO, "bad magic is refused");
 done:
     free(a);
     free(b);
+}
+
+/** The same for the bytes behind an inode's fields, 96 of them on an inode of
+ * 256 bytes: the magic number, then entries from byte 4 on, from which a
+ * value's place counts, and values down from the end. */
+static void xattr_inside_rows(void)
+{
+    unsigned char a[96], b[96], big[96];
+    char value[] = "value";
+    struct vfs_xattr arg = {VFS_XATTR_SET, "a", value, 5, 0};
+    struct ext2_xattrs none = {0, 96, 1}, at = {0, 96, 1}, second = {0, 96, 1};
+    unsigned i;
+    int ok = 1;
+
+    at.b = a;
+    second.b = b;
+    memset(big, 'z', sizeof(big));
+    memset(a, 0xA5, sizeof(a));
+    check(!ext2_xattr_inside(a, 96), "bytes without the magic number are no attributes");
+    check(ext2_xattr_edit(&none, a, EXT2_XATTR_USER, &arg) == 1 && ext2_xattr_check(&at) == 0 &&
+              ext2_xattr_inside(a, 96) && !ext2_xattr_inside(a, 7),
+          "the codec builds one entry inside an inode");
+    check(a[4] == 1 && a[5] == EXT2_XATTR_USER && a[6] == 84 && a[7] == 0 && a[12] == 5 &&
+              a[16] == 0 && memcmp(a + 88, "value\0\0\0", 8) == 0,
+          "its value counts from the first entry and it has no hash");
+    arg.name = "b";
+    check(ext2_xattr_edit(&at, b, EXT2_XATTR_USER, &arg) == 1 && ext2_xattr_check(&second) == 0 &&
+              ext2_xattr_read(&second, EXT2_XATTR_USER, "a", big, 96) == 5 &&
+              ext2_xattr_same(&second, EXT2_XATTR_USER, "b", value, 5) &&
+              !ext2_xattr_same(&second, EXT2_XATTR_USER, "b", value, 4),
+          "a second entry keeps the first");
+    memcpy(a, b, 24);
+    memcpy(a + 24, b + 4, 20);
+    a[5] = EXT2_XATTR_TRUSTED;
+    a[26] = b[26];
+    memcpy(a + 44, b + 44, 52);
+    check(ext2_xattr_check(&at) == 0, "entries inside an inode may stand in any order");
+    a[26] = a[6];
+    check(ext2_xattr_check(&at) == -EIO, "two values over each other are refused inside too");
+    for (i = 0; i < 96; i++) {
+        unsigned char was = b[i], out[96];
+        unsigned v;
+
+        for (v = 0; v < 256; v++) {
+            b[i] = (unsigned char)v;
+            arg.name = "a";
+            if (ext2_xattr_check(&second) == 0) {
+                int n = ext2_xattr_read(&second, EXT2_XATTR_USER, "a", big, 96);
+
+                ok &= n == -ENODATA || (n >= 0 && n <= 88);
+                ok &= ext2_xattr_list(&second, 3, big, 96) <= 96;
+                n = ext2_xattr_edit(&second, out, EXT2_XATTR_USER, &arg);
+                ok &= n == 1 || n == -ENOSPC;
+            } else {
+                ok &= ext2_xattr_read(&second, EXT2_XATTR_USER, "a", big, 96) == -EIO &&
+                      ext2_xattr_list(&second, 3, big, 96) == -EIO &&
+                      ext2_xattr_edit(&second, out, EXT2_XATTR_USER, &arg) == -EIO &&
+                      !ext2_xattr_same(&second, EXT2_XATTR_USER, "a", value, 5);
+            }
+        }
+        b[i] = was;
+    }
+    check(ok, "no value of any one byte leads past the place");
+    memset(big, 'z', sizeof(big));
+    arg.name = "a";
+    arg.value = big;
+    arg.size = 68;
+    check(ext2_xattr_edit(&none, a, EXT2_XATTR_USER, &arg) == 1 && ext2_xattr_check(&at) == 0,
+          "68 bytes and a name of one fill the place");
+    arg.size = 69;
+    check(ext2_xattr_edit(&none, a, EXT2_XATTR_USER, &arg) == -ENOSPC, "69 do not fit");
+    none.bytes = 4;
+    arg.size = 0;
+    check(ext2_xattr_edit(&none, a, EXT2_XATTR_USER, &arg) == -ENOSPC,
+          "four bytes behind the fields hold nothing");
+    arg.op = VFS_XATTR_REMOVE;
+    arg.name = "a";
+    check(ext2_xattr_edit(&second, a, EXT2_XATTR_USER, &arg) == 1 &&
+              ext2_xattr_read(&at, EXT2_XATTR_USER, "a", 0, 0) == -ENODATA,
+          "a removal that leaves an entry goes on");
+    memcpy(b, a, 96);
+    arg.name = "b";
+    check(ext2_xattr_edit(&second, a, EXT2_XATTR_USER, &arg) == 0 && a[0] == 0 && a[3] == 0,
+          "and the last one leaves zeros");
 }
 
 /** Read and split Linux's shared block; preserve its other inode and hashes. */
@@ -304,6 +391,7 @@ static void xattr_rows(void)
     xattr_revision_rows();
     xattr_full_rows();
     xattr_parser_rows();
+    xattr_inside_rows();
     xattr_value_rows();
     xattr_stop_rows();
 }

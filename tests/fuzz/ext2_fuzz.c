@@ -55,15 +55,21 @@ int LLVMFuzzerTestOneInput(const unsigned char *data, unsigned long size)
     {
         unsigned char parsed[4096], replacement[4096], value[4096] = {0};
         struct vfs_xattr arg = {VFS_XATTR_SET, "DOSATTRIB", value, 1, 0};
+        struct ext2_xattrs at = {parsed, sizeof(parsed), 0};
         unsigned long used = size > sizeof(parsed) ? sizeof(parsed) : size;
+        int inside;
 
         __builtin_memset(parsed, 0, sizeof(parsed));
         __builtin_memcpy(parsed, data, used);
-        (void)ext2_xattr_check(parsed, sizeof(parsed));
-        (void)ext2_xattr_read(parsed, sizeof(parsed), EXT2_XATTR_USER, "DOSATTRIB", value,
-                              sizeof(value));
-        (void)ext2_xattr_list(parsed, sizeof(parsed), 1, value, sizeof(value));
-        (void)ext2_xattr_edit(parsed, replacement, sizeof(parsed), EXT2_XATTR_USER, &arg);
+        for (inside = 0; inside < 2; inside++) {
+            at.inside = inside;
+            at.bytes = inside ? 96 : sizeof(parsed);
+            (void)ext2_xattr_check(&at);
+            (void)ext2_xattr_read(&at, EXT2_XATTR_USER, "DOSATTRIB", value, sizeof(value));
+            (void)ext2_xattr_same(&at, EXT2_XATTR_USER, "DOSATTRIB", value, 1);
+            (void)ext2_xattr_list(&at, 3, value, sizeof(value));
+            (void)ext2_xattr_edit(&at, replacement, EXT2_XATTR_USER, &arg);
+        }
     }
     fs_exercise(&vfs_ext2_type);
     return 0;

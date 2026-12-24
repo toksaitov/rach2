@@ -105,6 +105,7 @@
 #define EXT2_INDEX_FL           0x00001000u /* a hashed index lies behind the entries */
 
 #define EXT2_COMPAT_HAS_JOURNAL  0x0004u
+#define EXT2_COMPAT_EXT_ATTR     0x0008u
 #define EXT2_COMPAT_RESIZE_INODE 0x0010u
 #define EXT2_COMPAT_DIR_INDEX    0x0020u
 #define EXT2_COMPAT_ORPHAN_FILE  0x1000u
@@ -145,15 +146,15 @@
 
 /*
  * The fields of a large inode past its first 128 bytes, as offsets from the
- * start of the slot: `i_extra_isize`, which counts the bytes in use after
- * the first 128, then the extra words of the change, modification and
- * access times, and the creation time with its own. An extra word holds the
- * nanoseconds in its high 30 bits and, in its low two, the epoch: bits 32
- * and 33 added to the signed 32-bit seconds, which reach 2446. EXT2_LARGE
- * is the part of the slot that a store without a journal writes, one with a
- * journal the whole of it, EXT2_SLOT the longest slot of a volume this driver
- * mounts, and EXT2_EXTRA_NEW the extra bytes a new inode has, which cover every
- * field.
+ * start of the slot: `i_extra_isize`, which counts the bytes in use after the
+ * first 128, then the extra words of the change, modification and access times,
+ * and the creation time with its own. An extra word holds the nanoseconds in
+ * its high 30 bits and, in its low two, the epoch: bits 32 and 33 added to the
+ * signed 32-bit seconds, which reach 2446. EXT2_LARGE is the part of the slot
+ * that a store without a journal writes, one with a journal the whole of it,
+ * EXT2_SLOT the longest slot of a volume this driver mounts, and EXT2_EXTRA_NEW
+ * the extra bytes a new inode has, which cover every field. The rest of the
+ * slot has attributes.
  */
 #define EXT2_GOOD_OLD     128u
 #define EXT2_EXTRA_ISIZE  128u
@@ -397,14 +398,19 @@ struct ext2_node {
      * `lock` and held across a whole write, truncation or fallocate; no
      * fault and no reader takes it, so it does not count in `file_locks`. */
     struct sleep_lock write_lock;
-    /* The lock of the attribute block, Linux's `xattr_sem`: held by a change
-     * of `file_acl` or of the block it names, inside the node lock, and by a
-     * read of it, which getxattr, listxattr and an ACL's permission check
-     * make without the node lock (`ext2_attr_get`). Counts in
+    /* The lock of the attributes, Linux's `xattr_sem`: held by a change
+     * of `file_acl`, of the block it names or of the attributes inside the
+     * inode, inside the node lock and a handle, and by a read of them, which
+     * getxattr, listxattr and an ACL's permission check make without the node
+     * lock (`ext2_attr_get`). No handle is opened under it. Counts in
      * `file_locks`. */
     struct sleep_lock xattr_lock;
-    /* Set under `xattr_lock` by a read that found no access ACL, cleared by
-     * every change of the attributes: a permission check reads it without
+    /* The slot has attributes behind the fields (`ext2_attrs_inside`). Under
+     * `xattr_lock` once the inode is loaded. */
+    int attrs_inside;
+    /* Set by the load of an inode without attributes, for a new one, and
+     * under `xattr_lock` by a read that found no access ACL; cleared by every
+     * change of the attributes: a permission check reads this one word without
      * the lock and does not look for an ACL while it is set. */
     int acl_absent;
     int queued;                  /* on `em->reap`, which no thread is freeing yet */
@@ -1245,6 +1251,7 @@ void ext2_em_wait_until(struct em_deadline *d, wq_cond_fn cond);
 int ext2_em_close_until(struct ext2_mount *em, uint64_t deadline);
 void ext2_em_open(struct ext2_mount *em);
 void ext2_em_finish_node(struct ext2_mount *em, struct ext2_node *n);
+int ext2_space_again(struct ext2_mount *em, int rc, int *tries);
 
 /*
  * ext2_dir.c. A name's entry is found (`ext2_dir_find`, `ext2_dir_find_room`),
@@ -1410,9 +1417,13 @@ int32_t ext2_writeback_fit(struct ext2_mount *em, struct ext2_node *n, uint64_t 
 int ext2_writeback_room(struct ext2_mount *em, int synchronous);
 int ext2_writeback_init(struct ext2_mount *em);
 
-/* ext2_xattr_ops.c: the attribute block of a node, for the ACLs too */
+/* ext2_xattr_ops.c: the attributes of a node, for the ACLs too */
 
 int ext2_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg);
+
+/** Whether the whole slot `slot` of the inode of `n`, whose `extra_isize` is
+ * loaded, has attributes behind the fields. */
+int ext2_attrs_inside(const struct ext2_mount *em, const struct ext2_node *n, const uint8_t *slot);
 
 /** Read the value of the entry `name` of index `index` of node `n` into
  * `value` of `size` bytes, under its `xattr_lock`, which it takes with or
@@ -1422,8 +1433,8 @@ int ext2_attr_get(struct ext2_mount *em, struct ext2_node *n, int index, const c
                   void *value, uint32_t size);
 /** Set or remove the entry of index `index` that `arg` names, as
  * `ext2_xattr_edit` takes it, under `xattr_lock`. The caller holds `n`'s
- * lock and is admitted (`ext2_em_enter_node`). 0 or -errno; -EIO for a fenced
- * node. */
+ * lock, is admitted (`ext2_em_enter_node`) and on a volume with a journal has a
+ * handle open. 0 or -errno; -EIO for a fenced node. */
 int ext2_attr_set(struct vfs_mount *mnt, struct ext2_node *n, int index,
                   const struct vfs_xattr *arg);
 

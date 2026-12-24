@@ -392,6 +392,7 @@ static int new_make(struct ext2_mount *em, const struct ext2_node *dir, int stor
         EXT2_NODE_SET(n, mode, w->mode);
         ext2_node_nlink_set(n, is_dir ? 2 : 1);
         EXT2_NODE_SET(n, extra_isize, em->new_extra);
+        n->acl_absent = 1;
         ext2_stamp(n, T_ATIME | T_MTIME | T_CTIME);
         if (ext2_extra_has(n, EXT2_CRTIME + 4)) {
             EXT2_NODE_SET(n, crtime,
