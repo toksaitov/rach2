@@ -134,10 +134,10 @@ static int32_t pidfd_write(fd_entry_t *e, const char __user *buf, uint32_t count
  * 6.12's pidfd_poll has it. The pidfd's own queue is woken at each of these
  * changes (`pidfd_notify`).
  *
- * Runs without the big lock: the list lock keeps the thread and its id while
- * they are looked at, as RCU does in Linux's (fs/pidfs.c:252-275 of 6.18). The
- * end of a process is what its parent's wait takes for one, so a program that
- * was told POLLIN and then waits with WNOHANG finds it. */
+ * The list lock keeps the thread and its id while they are looked at, as RCU
+ * does in Linux's (fs/pidfs.c:252-275 of 6.18). The end of a process is what
+ * its parent's wait takes for one, so a program that was told POLLIN and then
+ * waits with WNOHANG finds it. */
 static short pidfd_poll(fd_entry_t *e, short events, struct wait_queue **wq)
 {
     struct pidfd *pf = (struct pidfd *)e->priv;
@@ -159,8 +159,7 @@ static short pidfd_poll(fd_entry_t *e, short events, struct wait_queue **wq)
     return (short)((mask & events) | (mask & POLLHUP));
 }
 
-/** The last close of a pidfd lets go of its thread group, without the big
- * lock. */
+/** The last close of a pidfd lets go of its thread group. */
 static void pidfd_close(fd_entry_t *e)
 {
     pidfd_free((struct pidfd *)e->priv);
@@ -404,8 +403,7 @@ static int32_t ref_named(uint32_t pid, int thread, struct pidfd_ref *ref)
 /** pidfd_open(2) of a pid and the flags PIDFD_NONBLOCK and PIDFD_THREAD: the
  * descriptor, -EINVAL for another flag, a pid that is not above 0, or a
  * thread that leads no process when a process is asked for, -ESRCH for a pid
- * that names nothing, -ENOMEM, or `fd_alloc`'s error. Runs without the big
- * lock. */
+ * that names nothing, -ENOMEM, or `fd_alloc`'s error. */
 long sys_pidfd_open(struct isr_params *params)
 {
     int32_t pid = (int32_t)SC_ARG(params, 0);

@@ -41,7 +41,7 @@
  * page being read held by a reference. It comes after the page-table locks
  * and before the temporary kernel slots, whose `kmap_temp` a hit copies
  * under it, as Linux takes the `i_pages` lock under the page-table lock
- * (mm/filemap.c:89-92), and no caller needs the big lock.
+ * (mm/filemap.c:89-92).
  */
 
 #include "filecache.h"

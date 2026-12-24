@@ -413,10 +413,9 @@ void usb_kick(void)
 }
 
 /**
- * The controllers' interrupt, as a message or on its line, which runs
- * without the big lock (ISR_UNLOCKED): acknowledge each controller's, which
- * leaves its drain to the next pass (`xhci_interrupt_note`), and ask for
- * that pass.
+ * The controllers' interrupt, as a message or on its line: acknowledge each
+ * controller's, which leaves its drain to the next pass
+ * (`xhci_interrupt_note`), and ask for that pass.
  *
  * The acknowledgements come before the pass is asked for, so that the pass
  * also finds each acknowledgement it is for; a pass already under way is
@@ -467,9 +466,6 @@ static void pump_longest(uint32_t *longest, uint32_t us)
  * devices, which hands the completions the drains queued to the core and its
  * class drivers. The caller holds `usb_pass_mutex`, holds no other lock and
  * has interrupts on, and they stay on: a spinlock's hold alone turns them off.
- *
- * A pass never takes the big lock, so a stick, a hub, a camera, a keyboard or a
- * mouse is served, and comes and goes, however long another processor holds it.
  *
  * A pass that took events no interrupt was raised for counts as a fallback:
  * none asked for the pass, no acknowledgement waited for its drains, and none
@@ -583,9 +579,8 @@ static int usb_pass_due(void *arg)
  * the stack is not quiet, since a wait of its clocks may end with no interrupt.
  * As Linux's `hub_event` runs on a work queue, it registers the devices that
  * come and takes leave of those that go, which no interrupt and no program's
- * call does. The thread never takes the big lock. As a kernel thread it takes
- * the switch the tick asked for at the service point after each pass
- * (`sched_service_point`).
+ * call does. As a kernel thread it takes the switch the tick asked for at the
+ * service point after each pass (`sched_service_point`).
  *
  * The tick beside the time to wake at is the wait's own rule: a sleeper with
  * no tick is on no timer list (`proc_wait_set`).

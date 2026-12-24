@@ -5,13 +5,12 @@
  * The causes are read as ath9k's ar9003_hw_get_isr reads them and served
  * as its ath_isr and ath9k_tasklet serve them (Linux v6.16), but in the
  * handler itself: receive and transmit are bounded by their rings, and the
- * causes that need a reset hand it to the worker through recover.c. The
- * handler and the looks take the card's lock and no other: neither holds the
- * big lock.
- * Rach2 routes no INTx line of a PCI card, since it evaluates no _PRT, so
- * a card whose messages cannot be enabled is served by the looks alone, as
- * the RTL8168's is; with messages on, the looks still serve the rings, as
- * the fallback for a message that did not come.
+ * causes that need a reset hand it to the worker through recover.c. The handler
+ * and the looks take the card's lock and no other. Rach2 routes no INTx line of
+ * a PCI card, since it evaluates no _PRT, so a card whose messages cannot be
+ * enabled is served by the looks alone, as the RTL8168's is; with messages on,
+ * the looks still serve the rings, as the fallback for a message that did not
+ * come.
  */
 
 #include "ath9k.h"
@@ -78,7 +77,7 @@ static void intx_off(struct ath9k *ah)
                        (uint16_t)(command | PCI_CMD_INTERRUPT_DIS));
 }
 
-/** The vector's handler, which runs without the big lock (ISR_UNLOCKED). */
+/** The vector's handler. */
 static void ath9k_msi(isr_params_t *params)
 {
     struct ath9k *ah = msi_card;

@@ -545,11 +545,11 @@ static int32_t dev_attr(uintptr_t arg, int get)
 }
 
 /**
- * The ioctls of /dev/kvm, called without the big lock (FILE_OPS_UNLOCKED),
- * as Linux's kvm_dev_ioctl takes none (virt/kvm/kvm_main.c). All but
- * KVM_CREATE_VM are answered from what is fixed once KVM is up: constants,
- * the backend and its capabilities, the host's CPUID and the processor
- * count, and the host's XCR0 that `kvm_xcr0_supported` keeps.
+ * The ioctls of /dev/kvm, called with no lock held, as Linux's kvm_dev_ioctl
+ * takes none (virt/kvm/kvm_main.c). All but KVM_CREATE_VM are answered from
+ * what is fixed once KVM is up: constants, the backend and its capabilities,
+ * the host's CPUID and the processor count, and the host's XCR0 that
+ * `kvm_xcr0_supported` keeps.
  */
 static int32_t dev_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
 {

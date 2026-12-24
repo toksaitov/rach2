@@ -195,9 +195,9 @@ static int32_t sync_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
     return fd;
 }
 
-/* Without the big lock, as Linux's: a sync file does not change once made,
- * and a fence's mark, enabling, deadline, references and wait queue are
- * kept by its own lock and atomics, safe on any processor. */
+/* A sync file does not change once made, and a fence's mark, enabling,
+ * deadline, references and wait queue are kept by its own lock and atomics,
+ * safe on any processor. */
 static const struct file_ops sync_ops = {NULL,       NULL, sync_poll, sync_ioctl,
                                          sync_close, NULL, NULL,      FILE_OPS_UNLOCKED};
 
