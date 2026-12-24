@@ -103,6 +103,13 @@ const struct vfs_mount *vfs_mount_base(const struct vfs_mount *m)
     return m->bind_of ? m->bind_of : m;
 }
 
+/** No model mount is a file system that a program serves. */
+int vfs_served(const struct vfs_mount *mnt)
+{
+    (void)mnt;
+    return 0;
+}
+
 /* Each model inode has a single address. */
 int vfs_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
 {

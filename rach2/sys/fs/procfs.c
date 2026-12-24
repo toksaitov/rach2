@@ -1446,6 +1446,21 @@ static void path_unlock(int taken)
     }
 }
 
+/** Take the namespace lock of `mnt` to read the path of one of its nodes,
+ * or of an open file's record when `named`, unless the path is read without:
+ * a record's on a type that locks each file (`vfs_name_path`), and every one
+ * on a file system that a program serves, since a change that waits for that
+ * program holds the lock. Returns whether it was taken, for the caller's
+ * `vfs_ns_unlock`. */
+static int path_ns_lock(struct vfs_mount *mnt, int named)
+{
+    if ((named && mnt->type->file_locked) || vfs_served(mnt)) {
+        return 0;
+    }
+    vfs_ns_lock(mnt);
+    return 1;
+}
+
 /** Let go of the directory `dir`, held by `proc_dir_hold`, if it is on a
  * mount: under the big lock for a type whose last put needs it
  * (`ends_unlocked`). */
@@ -1473,7 +1488,7 @@ static void exe_relative(char *path)
     struct vfs_ref root;
     char *prefix = NULL;
     uint32_t n;
-    int rc, big;
+    int rc, big, locked;
 
     if (!current_proc || proc_dir_hold(current_proc, 1, &root) != 0) {
         return;
@@ -1484,9 +1499,11 @@ static void exe_relative(char *path)
         return;
     }
     big = path_lock(root.mnt);
-    vfs_ns_lock(root.mnt);
+    locked = path_ns_lock(root.mnt, 0);
     rc = vfs_node_path(root.mnt, root.node, prefix, VFS_PATH_MAX);
-    vfs_ns_unlock(root.mnt);
+    if (locked) {
+        vfs_ns_unlock(root.mnt);
+    }
     if (rc == -ENOENT && vfs_dir_removed(root.mnt, root.node)) {
         rc = proc_root_name_of(current_proc, prefix, VFS_PATH_MAX);
     }
@@ -1511,8 +1528,9 @@ static void exe_relative(char *path)
 
 /** Reconstruct the executable's present path with its description held.
  * A named file on a file-locked mount uses the rename sequence and waits
- * for changes with the namespace lock free. Other paths use that lock, and
- * those of a type whose names need it the big lock (`path_lock`).
+ * for changes with the namespace lock free. Other paths use that lock
+ * (`path_ns_lock`), and those of a type whose names need it the big lock
+ * (`path_lock`).
  * The description is released before the reader's root is read.
  * NULL with `*err` -EIO when a header or a path of the KRFFS root, or the
  * path, the held name's path or the attributes of another type, cannot be
@@ -1532,10 +1550,7 @@ static char *exe_file_path(struct open_file *file, int *deleted, int *err)
     }
     fd_ofd_ref(file);
     big = path_lock(file->vmnt);
-    lock_mount = !file->name || !file->vmnt->type->file_locked;
-    if (lock_mount) {
-        vfs_ns_lock(file->vmnt);
-    }
+    lock_mount = path_ns_lock(file->vmnt, file->name != NULL);
     node = exe_root_node(file);
     if (node) {
         krffs_node_t head;
@@ -1746,15 +1761,17 @@ int procfs_open_ns(int pid, int kind, int flags)
  * says there is one. May sleep. */
 static int root_path_of(const struct vfs_ref *root, int named, char *out, uint32_t cap, int *gone)
 {
-    int rc = vfs_enter_held(root->mnt), big;
+    int rc = vfs_enter_held(root->mnt), big, locked;
 
     if (rc == 0) {
         big = path_lock(root->mnt);
         *gone = vfs_dir_removed(root->mnt, root->node);
         if (!*gone || !named) {
-            vfs_ns_lock(root->mnt);
+            locked = path_ns_lock(root->mnt, 0);
             rc = vfs_node_path(root->mnt, root->node, out, cap);
-            vfs_ns_unlock(root->mnt);
+            if (locked) {
+                vfs_ns_unlock(root->mnt);
+            }
         }
         path_unlock(big);
         vfs_leave(root->mnt);
@@ -1980,7 +1997,7 @@ static int mount_fd_path(const fd_entry_t *fd, const struct vfs_ref *ref, char *
     const struct open_file *file = fd->ofd;
     struct vfs_mount *mnt = ref->mnt;
     const char *name;
-    int deleted, rc;
+    int deleted, locked, rc;
 
     if (ref->node == mnt->root) {
         name = mnt->covered_path;
@@ -1993,11 +2010,9 @@ static int mount_fd_path(const fd_entry_t *fd, const struct vfs_ref *ref, char *
             return 0;
         }
     } else if (file->name) {
-        if (!mnt->type->file_locked) {
-            vfs_ns_lock(mnt);
-        }
+        locked = path_ns_lock(mnt, 1);
         rc = vfs_name_path(file->name, ref->node, path, cap, &deleted);
-        if (!mnt->type->file_locked) {
+        if (locked) {
             vfs_ns_unlock(mnt);
         }
         return rc == 0 && deleted && !source ? -ENOENT : rc;
@@ -10129,6 +10144,10 @@ static int procfs_regen(struct procfs_file *f)
     int key = f->gen_pid;
     int len = procfs_render(&text, &f->vp, f->gen_pid, &key, f->view);
 
+    if (len >= 0 && f->own.kept && procfs_held_pid(&f->own) < 0) {
+        kfree(text.buf); /* it may be of the next process with the number */
+        return -ESRCH;
+    }
     if (len < 0) {
         return len == -ENOENT && procfs_needs_pid(f->vp.kind) ? -ESRCH : len;
     }

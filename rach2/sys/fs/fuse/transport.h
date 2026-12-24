@@ -29,10 +29,12 @@ struct fuse_out {
 };
 
 /** Allocate a connection and remember the caller's user and PID namespaces.
- * The optional transport kick runs under the big lock and may not sleep.
- * It tells the transport to look for queued work after this call returns,
- * and that the connection has ended, after an abort. All connection
- * operations below take place under the big lock. */
+ * The optional transport kick runs under the connection's lock and may not
+ * sleep. It tells the transport to look for queued work after this call
+ * returns, and that the connection has ended, after an abort. The operations
+ * below take the connection's lock themselves (`fuse_conn_enter`), so that a
+ * transport calls them with the big lock or without it, and with no
+ * spinlock. */
 struct fuse_conn *fuse_conn_new(void (*kick)(void *), void *argument);
 
 /** Keep the connection after the current holder lets it go. */
@@ -52,7 +54,8 @@ void fuse_conn_abort(struct fuse_conn *fc);
 struct wait_queue *fuse_conn_queue(struct fuse_conn *fc);
 
 /** Report readable work with 1, an empty queue with 0, or a negative errno
- * when the connection has yet to start or has ended. */
+ * when the connection has yet to start or has ended. Takes no lock, so that
+ * a poll and a wait's condition may ask. */
 int fuse_conn_readable(struct fuse_conn *fc);
 
 /** Take the next request, returning its bytes in *message and the request

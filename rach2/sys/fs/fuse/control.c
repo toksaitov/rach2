@@ -7,6 +7,8 @@
 #include "../sysfs.h"
 #include "../../lib/kerrno.h"
 #include "../../lib/kstring.h"
+#include "../../lib/refcount.h"
+#include "../../lib/spinlock.h"
 #include "../../mm/kheap.h"
 
 #define FUSECTL_MAGIC 0x65735543u
@@ -31,12 +33,18 @@ struct fuse_ctl {
     struct fuse_ctl *next;
     struct fuse_ctl **link;
     struct fuse_conn *fc;
-    uint32_t id, uid, gid, refs;
+    uint32_t id, uid, gid;
+    volatile unsigned int refs;
     char name[12];
     struct fuse_ctl_node nodes[CTL_COUNT];
 };
 
 static struct fuse_ctl_node control_root;
+
+/* The list of the records, newest first, their `next` and `link`, and
+ * `next_id` are under `list_lock`, under which nothing is taken. A record on
+ * the list has a reference for it. */
+static struct spinlock list_lock = SPINLOCK_INIT_NAMED("fuse_connections");
 static struct fuse_ctl *first_ctl;
 static uint32_t next_id = 0x10000u;
 
@@ -64,34 +72,38 @@ int fuse_control_add(struct vfs_mount *mnt, struct fuse_fs *fs)
 {
     struct fuse_ctl *ctl = kzalloc(sizeof(*ctl));
     unsigned int i;
+    uint32_t flags;
 
     if (!ctl) {
         return -ENOMEM;
     }
-    if (next_id > 0xfffffu) {
-        kfree(ctl);
-        return -ENOSPC;
-    }
-    ctl->id = next_id++;
-    if (!mnt->source_dev) {
-        mnt->source_dev = (ctl->id & 0xffu) | ((ctl->id & ~0xffu) << 12);
-    }
-    text_number(ctl->name, ctl->id, 0);
     ctl->refs = 1;
     ctl->fc = fs->conn;
-    fuse_conn_get(ctl->fc);
     ctl->uid = fs->uid;
     ctl->gid = fs->gid;
     for (i = 0; i < CTL_COUNT; i++) {
         ctl->nodes[i].ctl = ctl;
         ctl->nodes[i].kind = i;
     }
+    flags = spin_lock_irqsave(&list_lock);
+    if (next_id > 0xfffffu) {
+        spin_unlock_irqrestore(&list_lock, flags);
+        kfree(ctl);
+        return -ENOSPC;
+    }
+    ctl->id = next_id++;
+    text_number(ctl->name, ctl->id, 0);
+    fuse_conn_get(ctl->fc);
     ctl->next = first_ctl;
     ctl->link = &first_ctl;
     if (first_ctl) {
         first_ctl->link = &ctl->next;
     }
     first_ctl = ctl;
+    spin_unlock_irqrestore(&list_lock, flags);
+    if (!mnt->source_dev) {
+        mnt->source_dev = (ctl->id & 0xffu) | ((ctl->id & ~0xffu) << 12);
+    }
     fs->ctl = ctl;
     return 0;
 }
@@ -99,7 +111,7 @@ int fuse_control_add(struct vfs_mount *mnt, struct fuse_fs *fs)
 /** Drop a control directory or an open file's reference. */
 static void control_put(struct fuse_ctl *ctl)
 {
-    if (ctl && --ctl->refs == 0) {
+    if (ctl && ref_put(&ctl->refs)) {
         fuse_conn_put(ctl->fc);
         kfree(ctl);
     }
@@ -107,12 +119,16 @@ static void control_put(struct fuse_ctl *ctl)
 
 void fuse_control_remove(struct fuse_ctl *ctl)
 {
+    uint32_t flags;
+
     if (ctl) {
+        flags = spin_lock_irqsave(&list_lock);
         *ctl->link = ctl->next;
         if (ctl->next) {
             ctl->next->link = ctl->link;
         }
         ctl->link = NULL;
+        spin_unlock_irqrestore(&list_lock, flags);
         control_put(ctl);
     }
 }
@@ -124,7 +140,7 @@ static void ctl_hold(struct vfs_mount *mnt, void *node)
 
     (void)mnt;
     if (n->ctl) {
-        n->ctl->refs++;
+        ref_get(&n->ctl->refs);
     }
 }
 
@@ -153,6 +169,7 @@ static int ctl_lookup(struct vfs_mount *mnt, void *dir, const char *name, void *
     struct fuse_ctl_node *d = dir ? dir : &control_root;
     struct fuse_ctl *ctl = d->ctl;
     unsigned int i;
+    uint32_t flags;
 
     if (d->kind != CTL_DIR) {
         return -ENOTDIR;
@@ -172,13 +189,15 @@ static int ctl_lookup(struct vfs_mount *mnt, void *dir, const char *name, void *
             }
         }
     } else {
-        for (ctl = first_ctl; ctl; ctl = ctl->next) {
-            if (name_equal(name, ctl->name)) {
-                *out = &ctl->nodes[CTL_DIR];
-                ctl_hold(mnt, *out);
-                return 0;
-            }
+        flags = spin_lock_irqsave(&list_lock);
+        for (ctl = first_ctl; ctl && !name_equal(name, ctl->name); ctl = ctl->next) {
         }
+        if (ctl) {
+            *out = &ctl->nodes[CTL_DIR];
+            ctl_hold(mnt, *out);
+        }
+        spin_unlock_irqrestore(&list_lock, flags);
+        return ctl ? 0 : -ENOENT;
     }
     return -ENOENT;
 }
@@ -222,7 +241,8 @@ static int ctl_readdir(struct vfs_mount *mnt, void *handle, uint32_t *cursor,
 {
     const struct fuse_ctl_node *n = handle;
     const struct fuse_ctl *ctl;
-    uint32_t i;
+    uint32_t i, flags;
+    int rc = 0;
 
     (void)mnt;
     if (n->kind != CTL_DIR) {
@@ -240,13 +260,15 @@ static int ctl_readdir(struct vfs_mount *mnt, void *handle, uint32_t *cursor,
         (*cursor)++;
         return ctl_dirent(ent, controls[i].name, &n->ctl->nodes[i]);
     }
-    for (ctl = first_ctl; ctl; ctl = ctl->next) {
-        if (*cursor == 2 || ctl->id < *cursor) {
-            *cursor = ctl->id;
-            return ctl_dirent(ent, ctl->name, &ctl->nodes[CTL_DIR]);
-        }
+    flags = spin_lock_irqsave(&list_lock);
+    for (ctl = first_ctl; ctl && *cursor != 2 && ctl->id >= *cursor; ctl = ctl->next) {
     }
-    return 0;
+    if (ctl) {
+        *cursor = ctl->id;
+        rc = ctl_dirent(ent, ctl->name, &ctl->nodes[CTL_DIR]);
+    }
+    spin_unlock_irqrestore(&list_lock, flags);
+    return rc;
 }
 
 /** Read the live request count or the chosen queue limit with an offset. */

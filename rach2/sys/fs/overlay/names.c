@@ -626,8 +626,8 @@ static int remove_entry(struct vfs_mount *mnt, void *parent, const char *name, i
         rc = ovl_copy_up(mnt, dir, &upper);
     }
     if (!rc) {
-        ovl_upper_hold(fs, n, &victim);
         down_write(&fs->tree);
+        ovl_upper_hold(fs, n, &victim); /* an open may have copied it up until now */
         rc = remove_name(fs, dir, name, n, directory);
         if (!rc) {
             ovl_forget(n);
@@ -700,11 +700,13 @@ static int link_file(struct vfs_mount *mnt, void *parent, const char *name, void
     return rc;
 }
 
-/** Check a replacement, returning 1 when both names name the same inode. */
-static int rename_target(struct vfs_mount *mnt, const struct vfs_stat *src, struct ovl_node *old)
+/** Check that `node`, with the attributes `src`, may replace `old`: 0, 1 when
+ * both names are of one inode, or a negative errno. */
+static int rename_target(struct vfs_mount *mnt, const struct ovl_node *node,
+                         const struct vfs_stat *src, struct ovl_node *old)
 {
     struct vfs_stat dst;
-    int rc = mnt->type->ops->getattr(mnt, old, &dst);
+    int rc = old == node ? 1 : mnt->type->ops->getattr(mnt, old, &dst);
     int directory = (src->mode & OVL_TYPE) == OVL_DIR;
 
     if (rc) {
@@ -791,8 +793,8 @@ static int move_node(struct vfs_mount *mnt, const struct ovl_rename *r)
         return rc;
     }
     ovl_upper_hold(fs, r->node->parent, &from);
-    ovl_upper_hold(fs, r->old, &old);
     down_write(&fs->tree);
+    ovl_upper_hold(fs, r->old, &old);
     rc = move_upper(fs, r);
     if (!rc) {
         if (r->old) {
@@ -817,8 +819,8 @@ static int clear_target(struct ovl_fs *fs, const struct ovl_rename *r)
     int rc;
 
     ovl_upper_hold(fs, r->node, &node);
-    ovl_upper_hold(fs, r->old, &old);
     down_write(&fs->tree);
+    ovl_upper_hold(fs, r->old, &old);
     rc = lower_present(fs, r->to, r->name);
     if (rc > 0) {
         rc = set_opaque(fs, r->node->real[0]);
@@ -858,7 +860,7 @@ static int rename_check(struct vfs_mount *mnt, struct ovl_node *from, const char
     rc = ovl_lookup(mnt, r->to, newname, &found);
     if (!rc) {
         r->old = found;
-        rc = rename_target(mnt, &src, r->old);
+        rc = rename_target(mnt, r->node, &src, r->old);
     } else if (rc == -ENOENT) {
         rc = 0;
     }

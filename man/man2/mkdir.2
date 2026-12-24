@@ -98,24 +98,23 @@ A slash after the final name is allowed, and names the directory; a
 symbolic link so named is not followed and is refused as a
 non-directory.
 .Pp
-A directory in use is not removed:
+KRFFS, the boot root and a mounted volume alike, does not remove a
+directory in use:
 .Fn rmdir
 returns
 .Er EBUSY .
-On KRFFS, the boot root and a mounted volume alike, a directory is in
-use while a descriptor refers to it, an
+A directory is in use while a descriptor refers to it, an
 .Dv O_PATH
 one or one in flight on a socket included, or while it is a process's
 working directory, and the refusal comes before the check for
 emptiness: KRFFS keeps no node for such a holder, and a freed directory's
 place would go to the next node made while the holder still refers to it.
-FAT32 and exFAT refuse a directory a descriptor or a working
-directory refers to, after the check for emptiness.
-ext2 and tmpfs remove such a directory, as Linux does, and leave its
-descriptors and working directories on an empty directory with a link
-count of 0 that takes no new entry and lists as
+ext2, tmpfs, FAT32 and exFAT remove such a directory, as Linux does, and
+leave its descriptors and working directories on an empty directory with
+a link count of 0, which takes no new entry and lists as
 .Er ENOENT ;
-ext2 frees its inode when the last of them lets go.
+ext2 frees its inode, and FAT32 and exFAT its clusters, when the last of
+them lets go.
 POSIX permits either answer.
 .Pp
 Relative paths are resolved from the current working directory.
@@ -213,8 +212,8 @@ that is not open.
 Path resolution entered a mount being mounted or unmounted, or
 .Fn rmdir
 selected the root, a mount point, on KRFFS a process's root directory or
-the root of a bind mount, or on KRFFS, FAT32 or exFAT a directory in use:
-one a descriptor refers to, or a process's working directory.
+the root of a bind mount, or on KRFFS a directory in use: one a
+descriptor refers to, or a process's working directory.
 .It Bq Er EEXIST
 The name passed to
 .Fn mkdir

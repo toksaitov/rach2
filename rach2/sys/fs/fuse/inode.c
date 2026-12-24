@@ -4,6 +4,8 @@
 
 #include "../../lib/kerrno.h"
 #include "../../lib/kstring.h"
+#include "../../lib/rcu.h"
+#include "../../lib/refcount.h"
 #include "../../mm/kheap.h"
 #include "../../proc/ns.h"
 
@@ -78,28 +80,60 @@ struct fuse_node *fuse_root(struct fuse_fs *fs)
 void fuse_hold(struct vfs_mount *mnt, void *node)
 {
     struct fuse_node *n = node;
+
     (void)mnt;
-    n->refs++;
+    ref_get(&n->refs);
+}
+
+int fuse_hold_unless_gone(struct vfs_mount *mnt, void *node)
+{
+    (void)mnt;
+    return ref_get_live(&((struct fuse_node *)node)->refs);
+}
+
+int fuse_put_unless_last(struct vfs_mount *mnt, void *node)
+{
+    (void)mnt;
+    return ref_put_unless_last(&((struct fuse_node *)node)->refs);
+}
+
+/** Free the node whose record is at `head`, once no walk can read it. */
+static void node_free(struct rcu_head *head)
+{
+    kfree(head);
+}
+
+/** End the node `n`, whose last hold has gone, under the lock: its parent,
+ * whose hold is the caller's from here, or NULL. */
+static struct fuse_node *node_end(struct fuse_node *n)
+{
+    struct fuse_node *parent = n->parent;
+
+    *n->link = n->next;
+    if (n->next) {
+        n->next->link = n->link;
+    }
+    fuse_made_drop(n);
+    fuse_cache_free(n);
+    forget(n->fs, n->id, n->lookups);
+    call_rcu(&n->rcu, node_free);
+    return parent;
 }
 
 void fuse_put(struct vfs_mount *mnt, void *node)
 {
     struct fuse_node *n = node;
+    struct fuse_conn *fc;
 
-    (void)mnt;
-    while (n && --n->refs == 0) {
-        struct fuse_node *parent = n->parent;
-
-        *n->link = n->next;
-        if (n->next) {
-            n->next->link = n->link;
-        }
-        fuse_made_drop(n);
-        fuse_cache_free(n);
-        forget(n->fs, n->id, n->lookups);
-        kfree(n);
-        n = parent;
+    if (!n || fuse_put_unless_last(mnt, n)) {
+        return;
     }
+    fc = n->fs->conn;
+    fuse_conn_enter(fc);
+    while (n && ref_put(&n->refs)) {
+        n = node_end(n);
+    }
+    fuse_conn_leave(fc);
 }
 
 /** Update a held directory's path component, guarding against an invalid
@@ -313,6 +347,35 @@ static int import_attr(struct fuse_node *n, const struct fuse_attr *attr, struct
     return 0;
 }
 
+/** Put `fresh` in the node, for readers without the lock whole in its mode and
+ * owner (`fuse_walk_attrs`). */
+static void attr_store(struct fuse_node *n, const struct vfs_stat *fresh)
+{
+    n->attr_seq++;
+    k_barrier();
+    n->attr = *fresh;
+    k_barrier();
+    n->attr_seq++;
+}
+
+void fuse_walk_attrs(void *node, struct vfs_stat *st)
+{
+    const struct fuse_node *n = node;
+    const volatile struct vfs_stat *attr = &n->attr;
+    uint32_t seq;
+
+    do {
+        seq = n->attr_seq;
+        k_barrier();
+        st->mode = (attr->mode & ~FUSE_MODE_TYPE) | n->type;
+        st->uid = attr->uid;
+        st->gid = attr->gid;
+        k_barrier();
+    } while ((seq & 1u) || seq != n->attr_seq);
+    st->flags = 0;
+    st->flags_known = 0;
+}
+
 int fuse_attr_take(struct fuse_node *n, const struct fuse_attr *attr, uint64_t sec, uint32_t nsec,
                    uint64_t version, struct vfs_stat *st)
 {
@@ -337,7 +400,7 @@ int fuse_attr_take(struct fuse_node *n, const struct fuse_attr *attr, uint64_t s
     if (version < n->attr_version) {
         return 0;
     }
-    n->attr = fresh;
+    attr_store(n, &fresh);
     n->attr_known = 1;
     n->attr_until = fuse_expiry(sec, nsec);
     if (known && n->type == FUSE_MODE_REG) {
