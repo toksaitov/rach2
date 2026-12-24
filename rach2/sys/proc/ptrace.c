@@ -879,11 +879,18 @@ static int ptrace_traceme(void)
 }
 
 /** Whether `t`, which the caller holds, is still its tracee under kernel
- * id `pid`. The list and signal locks are held, in that order. */
+ * id `pid`, one that has ended and that no wait has taken among them. The list
+ * and signal locks are held, in that order. */
+static int ptrace_linked(const process_t *t, uint32_t pid)
+{
+    return t->pid == pid && t->state != PROC_UNUSED && (t->ptrace & PT_TRACED) &&
+           t->tracer == current_proc->tgid;
+}
+
+/** `ptrace_linked` for a tracee that has not ended. */
 static int ptrace_ours(const process_t *t, uint32_t pid)
 {
-    return t->pid == pid && t->state != PROC_UNUSED && t->state != PROC_ZOMBIE &&
-           (t->ptrace & PT_TRACED) && t->tracer == current_proc->tgid;
+    return ptrace_linked(t, pid) && t->state != PROC_ZOMBIE;
 }
 
 /** Take `t`'s stop for this request, like Linux 6.12's
@@ -1278,11 +1285,15 @@ static process_t *ptrace_lookup(uint32_t pid, uint32_t *kid)
     return t;
 }
 
-/** Request a seized tracee's next stop, with its signal state locked. */
+/** Request a seized tracee's next stop, with its signal state locked: 0, also
+ * for one that has ended, which makes none, or -EIO for one not seized. */
 static long ptrace_interrupt(process_t *t)
 {
     if (!(t->ptrace & PT_SEIZED)) {
         return -EIO;
+    }
+    if (t->state == PROC_ZOMBIE) {
+        return 0;
     }
     if (t->ptrace_status == 0) {
         t->ptrace |= PT_INTERRUPT;
@@ -1314,12 +1325,10 @@ static long ptrace_request(long request, uint32_t pid, uintptr_t addr, unsigned 
     }
     list_flags = tasklist_read_lock();
     sig_flags = signal_state_lock();
-    if (ptrace_ours(t, kid)) {
-        if (request == PTRACE_INTERRUPT) {
-            rc = ptrace_interrupt(t);
-        } else {
-            frozen = ptrace_freeze(t);
-        }
+    if (request == PTRACE_INTERRUPT) {
+        rc = ptrace_linked(t, kid) ? ptrace_interrupt(t) : -ESRCH;
+    } else {
+        frozen = ptrace_ours(t, kid) && ptrace_freeze(t);
     }
     signal_state_unlock(sig_flags);
     tasklist_read_unlock(list_flags);

@@ -7971,6 +7971,7 @@
         {"assertion_id": "tp-arch-get-fs", "checks": "On x86-64, ARCH_GET_FS through PTRACE_ARCH_PRCTL reads the thread pointer.", "source": "program"},
         {"assertion_id": "tp-peekuser-fs", "checks": "On x86-64, PEEKUSER of fs_base reads the thread pointer.", "source": "program"},
         {"assertion_id": "tp-arch-prctl-errors", "checks": "On x86-64, PTRACE_ARCH_PRCTL is EFAULT for a null address and EINVAL for an unknown code.", "source": "program"},
+        {"assertion_id": "interrupt-ended", "checks": "PTRACE_INTERRUPT of a child killed and left unreaped by waitid with WNOWAIT succeeds when the child was seized and is EIO when it was attached, and is ESRCH once the child is reaped.", "source": "program"},
         {"assertion_id": "tp-arch-set-eperm", "checks": "On x86-64, ARCH_SET_FS and ARCH_SET_GS of a base at or above the end of user space are EPERM.", "source": "program"},
         {"assertion_id": "tp-pokeuser-eio", "checks": "On x86-64, POKEUSER of such a base is EIO.", "source": "program"},
         {"assertion_id": "tp-setregs-eio", "checks": "On x86-64, SETREGS with such an FS base is EIO.", "source": "program"},

@@ -16,7 +16,9 @@
  * whose view it was given in. A detach of a thread that ended while traced
  * frees its record, once and after the list lock is let go, and a detach of a
  * process that has ended whole tells its parent, unless the parent is the
- * tracer.
+ * tracer. PTRACE_INTERRUPT of a thread that has ended and is still traced
+ * answers as for one that runs and wakes nothing; every request that needs a
+ * stop is ESRCH there.
  */
 #include "proc/ptrace.c"
 
@@ -490,6 +492,27 @@ unsigned int arch_atomic_xchg(volatile unsigned int *p, unsigned int value)
 }
 
 /**
+ * PTRACE_INTERRUPT of a tracee that has ended, before its tracer waits for it:
+ * 0 for a seized one, with nothing asked of it or woken, -EIO for one that was
+ * attached, and -ESRCH once it is traced no more. PTRACE_CONT of it is -ESRCH.
+ */
+static void interrupt_ended(void)
+{
+    setup();
+    tracee.state = PROC_ZOMBIE;
+    check(request_tracee(PTRACE_INTERRUPT, 0, 0) == 0 && !(tracee.ptrace & PT_INTERRUPT) &&
+              wakes == 0,
+          "an interrupt of a seized thread that ended does nothing and succeeds");
+    check(request_tracee(PTRACE_CONT, 0, 0) == -ESRCH, "a thread that ended does not go on");
+    tracee.ptrace &= ~PT_SEIZED;
+    check(request_tracee(PTRACE_INTERRUPT, 0, 0) == -EIO,
+          "an interrupt of an attached thread that ended is EIO");
+    tracee.ptrace = 0;
+    check(request_tracee(PTRACE_INTERRUPT, 0, 0) == -ESRCH,
+          "an interrupt of a thread not traced is ESRCH");
+}
+
+/**
  * Run every row; 0 when each passes, 1 otherwise. A register-set request
  * holds the tracee across the iovec and data copies. PTRACE_INTERRUPT
  * releases a listening tracee. PTRACE_SETOPTIONS and PTRACE_SEIZE fail with
@@ -556,6 +579,7 @@ int main(void)
     namespace_ids();
     clone_notifications();
     detach_ended();
+    interrupt_ended();
     printf("ptrace-hosttest: result: %s\n", failures ? "fail" : "pass");
     return failures != 0;
 }

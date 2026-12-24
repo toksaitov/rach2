@@ -104,7 +104,9 @@
  * two together before it finds the pidfd, and refuses SI_USER to a process
  * group even from its own process. The thread of a child that has ended is
  * found by rt_tgsigqueueinfo, tgkill, tkill and pidfd_send_signal's thread
- * scope until the child is reaped.
+ * scope until the child is reaped. PTRACE_INTERRUPT of a tracee that has ended
+ * and that no wait has taken succeeds when the tracee was seized and fails with
+ * EIO when it was attached, and once the tracee is reaped it is ESRCH.
  * The waits of these rows end on the stop or state they wait for, with no
  * limit of their own, so a loaded host never fails one and a stop that
  * never comes holds it to the case's bound.
@@ -165,7 +167,7 @@
  * `queued-unknown-extension`, `sigqueueinfo-error-order`,
  * `tgsigqueueinfo-error-order`, `pidfd-send-signal-error-order`,
  * `queued-extension-unread`, `setsiginfo-extension-unread`,
- * `pidfd-send-signal-scope-order`, `zombie-thread-signal`,
+ * `pidfd-send-signal-scope-order`, `zombie-thread-signal`, `interrupt-ended`,
  * `tp-set-readback` and `tp-tracee-runs`.
  * x86-64 adds `setoptions-wide-einval`,
  * `ds-kernel-eio`, `ds-kept`, `seize-wide-einval`,
@@ -3581,10 +3583,67 @@ static int setsiginfo_extension_unread(void)
 }
 
 /**
+ * Kill the traced child `c` and leave it unreaped, as waitid with WNOWAIT does;
+ * then PTRACE_INTERRUPT must give `want`, 0 or an errno, and ESRCH once the
+ * child is reaped. Returns whether it did; the child is reaped either way.
+ */
+static int interrupt_after_end(pid_t c, int want)
+{
+    siginfo_t si;
+    long rc;
+    int ok;
+
+    memset(&si, 0, sizeof(si));
+    ok = kill(c, SIGKILL) == 0 && waitid(P_PID, (id_t)c, &si, WEXITED | WNOWAIT) == 0 &&
+         si.si_pid == c;
+    errno = 0;
+    rc = ptrace(PTRACE_INTERRUPT, c, NULL, NULL);
+    ok = ok && (want == 0 ? rc == 0 : rc == -1 && errno == want);
+    ok = waitpid(c, NULL, 0) == c && ok;
+    return ptrace(PTRACE_INTERRUPT, c, NULL, NULL) == -1 && errno == ESRCH && ok;
+}
+
+/**
+ * Check PTRACE_INTERRUPT of a tracee that has ended and is not reaped: 0 for a
+ * seized one, as Linux's ptrace_check_attach ignores the state for this
+ * request, so that a tracer that interrupts every thread takes no thread that
+ * has just ended for one it does not trace; EIO for an attached one; and ESRCH
+ * once it is reaped. Returns 0, or 1 after the failure is printed.
+ */
+static int interrupt_ended(void)
+{
+    int status, seized;
+    pid_t c;
+
+    for (seized = 1; seized >= 0; seized--) {
+        c = fork();
+        if (c == 0) {
+            for (;;) {
+                pause();
+            }
+        }
+        if (c < 0 || ptrace(seized ? PTRACE_SEIZE : PTRACE_ATTACH, c, NULL, NULL) != 0 ||
+            (!seized && (waitpid(c, &status, 0) != c || !WIFSTOPPED(status)))) {
+            if (c > 0) {
+                finish_register_child(c);
+            }
+            return fail("a tracee to interrupt after its end");
+        }
+        if (!interrupt_after_end(c, seized ? 0 : EIO)) {
+            return fail(seized
+                            ? "PTRACE_INTERRUPT of a seized tracee that has ended failed"
+                            : "PTRACE_INTERRUPT of an attached tracee that has ended was not EIO");
+        }
+    }
+    held();
+    return 0;
+}
+
+/**
  * Run the rows of `queue_order`, `pidfd_order`, `queue_extension_unread`,
- * `setsiginfo_extension_unread`, `pidfd_scope_order` and `zombie_thread`
- * with the pages of `edge` mapped, and unmap them. Returns 0, or 1 after
- * the failure is printed.
+ * `setsiginfo_extension_unread`, `pidfd_scope_order`, `zombie_thread` and
+ * `interrupt_ended` with the pages of `edge` mapped, and unmap them. Returns 0,
+ * or 1 after the failure is printed.
  */
 static int siginfo_copy_order(void)
 {
@@ -3594,7 +3653,8 @@ static int siginfo_copy_order(void)
         return fail("two pages, the second unreadable");
     }
     rc = queue_order() || pidfd_order() || queue_extension_unread() ||
-         setsiginfo_extension_unread() || pidfd_scope_order() || zombie_thread();
+         setsiginfo_extension_unread() || pidfd_scope_order() || zombie_thread() ||
+         interrupt_ended();
     edge_unmap();
     return rc;
 }
@@ -4287,6 +4347,7 @@ static const char *const later_rows[] = {
     "setsiginfo-extension-unread",
     "pidfd-send-signal-scope-order",
     "zombie-thread-signal",
+    "interrupt-ended",
 #if defined __x86_64__
     "tp-arch-get-fs",
     "tp-peekuser-fs",

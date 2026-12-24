@@ -376,6 +376,8 @@ with
 and
 .Dv SIGTRAP ,
 at its next return to user mode.
+A tracee that has ended and that no wait has taken makes no stop, and the
+request succeeds, as on Linux.
 A tracee blocked in a system call that a signal would interrupt is
 interrupted for the stop, as a stop signal would interrupt it: a call that
 is restarted after a stop and a continue is restarted when the tracer
