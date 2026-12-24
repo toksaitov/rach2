@@ -566,8 +566,7 @@ static void submit_thread_main(void)
 }
 
 /** Start the worker the first time a request waits for a fence, under the
- * GEM lock: 0, or -ENOMEM. The list of processes is the big lock's, which is
- * taken for the new thread alone. */
+ * GEM lock: 0, or -ENOMEM. */
 static int32_t submit_worker_start(void)
 {
     process_t *p;
@@ -575,9 +574,7 @@ static int32_t submit_worker_start(void)
     if (submit_thread) {
         return 0;
     }
-    bkl_enter();
     p = kthread_create("ki915", submit_thread_main);
-    bkl_exit();
     if (!p) {
         klog(KLOG_ERR, "i915", "worker: refused: no record or stack for it");
         return -ENOMEM;

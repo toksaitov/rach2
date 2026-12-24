@@ -1518,8 +1518,8 @@ void evdev_sysfs_start(void)
     }
     bkl_enter();
     evdev_sysfs_sync();
-    thread = kthread_create("kinputd", sync_thread);
     bkl_exit();
+    thread = kthread_create("kinputd", sync_thread);
     if (!thread) {
         klog(KLOG_ERR, "input", "sysfs: worker: refused: no record or stack for it");
         return;

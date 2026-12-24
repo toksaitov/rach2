@@ -25,7 +25,6 @@
 #include "../mm/kheap.h"
 #include "../mm/usercopy.h"
 #include "../proc/process.h"
-#include "../proc/smp.h"
 #include "../proc/sched.h"
 #include "../proc/tgroup.h"
 #include "../rtc.h"
@@ -3634,8 +3633,7 @@ static void vgpu_worker(void)
 }
 
 /** Make the worker, `virtio_gpu`, once. A failure is logged, and an open
- * then serves a pending display change itself. The list of processes is the
- * big lock's, which is taken for the new thread alone. */
+ * then serves a pending display change itself. */
 static void vgpu_worker_start(void)
 {
     static volatile unsigned int claimed;
@@ -3644,9 +3642,7 @@ static void vgpu_worker_start(void)
     if (vgpu_thread || arch_atomic_xchg(&claimed, 1u)) {
         return;
     }
-    bkl_enter();
     p = kthread_create("virtio_gpu", vgpu_worker);
-    bkl_exit();
     if (!p) {
         klog(KLOG_ERR, "virtio_gpu", "worker: refused: no record or stack for it");
         (void)arch_atomic_xchg(&claimed, 0u);
@@ -3977,9 +3973,7 @@ void vgpu_stop(struct virtio_gpu_device *vg)
     wake_all();
     dead_wait(vg, device_unused);
     vg->vdev->config_changed = NULL;
-    bkl_enter();
     virtio_teardown(vg->vdev);
-    bkl_exit();
     commands_fail(vg);
     wake_all();
 }
@@ -4070,23 +4064,18 @@ static void vgpu_strip(struct virtio_gpu_device *vg)
 /** The core's unplug, after the nodes have gone, Linux's virtio_gpu_remove:
  * the display is turned off, which lets go of the framebuffers it shows,
  * the device stopped (`vgpu_stop`) and stripped, and the virtio device shown
- * unbound, as Linux's device_release_driver ends, under the big lock, which
- * the tables of debugfs and /sys still need. It leaves the driver's table
+ * unbound, as Linux's device_release_driver ends. It leaves the driver's table
  * last, so that a transport whose device goes meanwhile waits for all of
  * this (`vgpu_removed`). The record stays until the last reference. */
 static void vgpu_unplug(struct drm_device *dev)
 {
     struct virtio_gpu_device *vg = to_vg(dev);
 
-    bkl_enter();
     vgpu_reset_remove(vg);
-    bkl_exit();
     (void)drm_atomic_helper_shutdown(dev);
     vgpu_stop(vg);
     vgpu_strip(vg);
-    bkl_enter();
     virtio_driver_unbind(vg->vdev);
-    bkl_exit();
     devices_remove(vg);
 }
 
@@ -4279,25 +4268,23 @@ static int32_t vgpu_config_init(struct virtio_gpu_device *vg)
 /**
  * Make the device's nodes and register it below its virtio device, which is
  * shown bound to virtio_gpu first, as Linux's driver core binds a device
- * before the driver's probe runs. 0, or -errno with the nodes removed and
- * the binding taken away. The tables of /sys are the big lock's, which is
- * taken for the binding alone.
+ * before the driver's probe runs, and send its "bind" uevent. 0, or -errno
+ * with the nodes removed and the binding taken away. Nothing unplugs the
+ * device before this returns, neither a loss (`up`) nor a write of `reset`,
+ * which is not made yet, so the binding is changed by one thread at a time.
  */
 static int32_t vgpu_register(struct virtio_gpu_device *vg)
 {
-    int32_t rc;
+    int32_t rc = virtio_driver_bind(vg->vdev, "virtio_gpu");
 
-    bkl_enter();
-    rc = virtio_driver_bind(vg->vdev, "virtio_gpu");
-    bkl_exit();
     if (rc == 0) {
         vg->drm.pci = vg->pci;
         vg->drm.sysfs_parent = virtio_bus_dir(vg->vdev);
         rc = drm_dev_register(&vg->drm);
-        if (rc != 0) {
-            bkl_enter();
+        if (rc == 0) {
+            virtio_driver_bound(vg->vdev);
+        } else {
             virtio_driver_unbind(vg->vdev);
-            bkl_exit();
         }
     }
     return rc;
@@ -4320,9 +4307,6 @@ static int32_t vgpu_up(struct virtio_gpu_device *vg)
     if (dead) {
         drm_dev_unplug(&vg->drm);
     } else {
-        bkl_enter();
-        virtio_driver_bound(vg->vdev);
-        bkl_exit();
         wake_all();
     }
     drm_dev_put(&vg->drm);
