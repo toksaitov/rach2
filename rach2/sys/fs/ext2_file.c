@@ -1650,11 +1650,13 @@ static int node_write_out(struct vfs_mount *mnt, struct ext2_node *n, int data_o
  * Linux's `generic_buffers_fsync` writes a dirty inode
  * (`sync_inode_metadata`, fs/buffer.c:607), its failure returned as it
  * stands, since it was reported where it arose or is a device's, then a
- * regular file's blocks written as `node_write_out` says,
- * `data_only` for `fdatasync`. Any other file, a mount that is not
- * writable, and the sync of a whole mount (a NULL `handle`) write the
- * device's dirty buffers instead (`ext2_em_write_out`): a directory's entries
- * are not tagged as its own. A failure is recorded as the batch's error
+ * regular file's blocks written as `node_write_out` says, `data_only` for
+ * `fdatasync`, after the names removed before the call that are kept back on
+ * the mount (`ext2_removals_commit`), which its flush so covers. Any other
+ * file, a mount that is not writable, and the sync of a whole mount (a NULL
+ * `handle`) write the device's dirty buffers instead (`ext2_em_write_out`): a
+ * directory's entries are not tagged as its own. A failure is recorded as the
+ * batch's error
  * and returned, and an EIO of a file's fsync is also reported to the mount's
  * policy (`ext2_mark_error`), so that errors=panic stops the kernel, as Linux's
  * `ext2_fsync` reports one to `ext2_error` (fs/ext2/file.c:161); a failure
@@ -1685,7 +1687,8 @@ static int file_sync(struct vfs_mount *mnt, void *handle, int data_only)
     } else if (!n || (n->mode & S_IFMT_) != S_IFREG_ || !ext2_admits(em)) {
         rc = ext2_em_write_out(mnt);
     } else {
-        rc = node_write_out(mnt, n, data_only);
+        rc = ext2_removals_commit(em);
+        rc = rc != 0 ? rc : node_write_out(mnt, n, data_only);
     }
     if (rc == -EIO && n) {
         klog(KLOG_WARN, "ext2", "fsync: a write of the device failed");

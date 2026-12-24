@@ -4,29 +4,9 @@
 #include "../lib/kerrno.h"
 #include "../proc/smp.h"
 
-/** Map the exporter's pages; its mmap takes the new object reference. */
-static int32_t prime_mmap(struct dma_buf *buf, vma_t *vma)
-{
-    struct drm_gem_object *obj = buf->priv;
-    int32_t rc;
-
-    if (obj->dev->unplugged) {
-        return -ENODEV;
-    }
-    if (!obj->funcs || !obj->funcs->mmap) {
-        return -ENODEV;
-    }
-    drm_gem_object_get(obj);
-    rc = obj->funcs->mmap(obj, vma);
-    if (rc) {
-        drm_gem_object_put(obj);
-    }
-    return rc;
-}
-
 #ifndef RACH2_HOSTTEST
-/** Whether a put of `dev`'s object must take the big lock: the device
- * keeps its objects under it and the caller does not hold it. */
+/** Whether a mapping or a put of `dev`'s object must take the big lock: the
+ * device keeps its objects under it and the caller does not hold it. */
 static int prime_big_needed(struct drm_device *dev)
 {
     return !drm_core_check_feature(dev, DRIVER_KMS_UNLOCKED) && !bkl_held();
@@ -39,6 +19,36 @@ static int prime_big_needed(struct drm_device *dev)
     return 0;
 }
 #endif
+
+/** Map the exporter's pages; its mmap takes the new object reference. Runs
+ * without the big lock, but for an exporter whose device needs it
+ * (`prime_big_needed`). */
+static int32_t prime_mmap(struct dma_buf *buf, vma_t *vma)
+{
+    struct drm_gem_object *obj = buf->priv;
+    int32_t rc;
+    int big;
+
+    if (obj->dev->unplugged) {
+        return -ENODEV;
+    }
+    if (!obj->funcs || !obj->funcs->mmap) {
+        return -ENODEV;
+    }
+    big = prime_big_needed(obj->dev);
+    if (big) {
+        bkl_enter();
+    }
+    drm_gem_object_get(obj);
+    rc = obj->funcs->mmap(obj, vma);
+    if (rc) {
+        drm_gem_object_put(obj);
+    }
+    if (big) {
+        bkl_exit();
+    }
+    return rc;
+}
 
 /** Clear the weak export pointer, if it still names `buf`, before
  * releasing the exporter's object. The last put of an import may come

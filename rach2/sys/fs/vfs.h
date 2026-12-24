@@ -571,6 +571,17 @@ struct vfs_ops {
      * an object or a place with a mount on it among them. Called without that
      * lock, which it takes, and may sleep. NULL for any other type. */
     int (*lookup_name)(struct vfs_mount *mnt, void *dir, const char *name, void **node);
+    /* Put on the medium every file named or closed on the mount so far that it
+     * may lack, with its bytes and its path, before a removal on another
+     * volume (`vfs_given_write`). Called under the big lock and no other, and
+     * may sleep. 0, or -errno. NULL for a type that never calls
+     * `vfs_given`. */
+    int (*give)(struct vfs_mount *mnt);
+    /* Whether the removal of a name of `node` from the directory `dir`, both
+     * locked, takes a file with bytes from the medium. NULL for a type of
+     * which `getattr` tells it: no other name, and a size or a link's target
+     * (`vfs_removal_waits`). */
+    int (*removal_takes)(struct vfs_mount *mnt, void *dir, void *node);
 };
 
 /* `lookup_name`'s answer for a node whose name the name cache may not keep. */
@@ -871,8 +882,15 @@ struct vfs_mount {
     struct vfs_ino_err *ino_errs;
     /* The tick since which what a write-back of shared mappings' pages put
      * in the file system may have been dirty, the oldest kept, on the base
-     * mount; 0 for none (`vfs_writeback_aged`). Under the big lock. */
+     * mount; 0 for none (`vfs_writeback_aged`). Under `aged_lock` (vfs.c). */
     uint64_t aged;
+    /* On the base mount, the sessions whose programs have put files here that
+     * the medium may lack, each the bit of its number modulo 32, and of them
+     * those since the last write for a removal on another volume began: under
+     * `given_lock` (vfs.c). Whether such a write is under way, under the big
+     * lock (`vfs_given_write`). */
+    uint32_t given_by, given_new;
+    int giving;
     int claim; /* the devfs claim on the source's sectors, or -1 */
     /* The source string mount(2) was given, for /proc/mounts: a string of
      * the record (vfs_tree.h). */
@@ -2330,14 +2348,38 @@ int vfs_sync_all(const struct vfs_mount *asked);
  * recorded as the type and the cache record it. */
 void vfs_writeback_all(uint64_t before, uint64_t since);
 
+/** Note that the calling program has just named or closed a file on the base
+ * mount `mnt` that the medium may lack: a removal on another volume by a
+ * program of the same session then waits for it (`vfs_given_write`). Called
+ * once the file system would find the file for its `give`. */
+void vfs_given(struct vfs_mount *mnt);
+
+/** Whether the removal of a name of `node` from the directory `dir` of `mnt`,
+ * both locked where the type locks them, is to wait for `vfs_given_write`: it
+ * takes a file with bytes, and the caller's session has put one on another
+ * volume that its medium may lack. `node` may be NULL where the type has no
+ * lock of its own for it, and is then looked up by `name`. */
+int vfs_removal_waits(struct vfs_mount *mnt, void *dir, void *node, const char *name);
+
+/**
+ * Put on their media the files that programs of the caller's session have put
+ * on any volume but that of `mnt`, whose operation the caller is in
+ * (`vfs_enter`), so that a file moved from one volume to another, by a copy
+ * and a removal, is on one of the two after a power cut. A mount whose unmount
+ * has not decided is entered, and one whose unmount writes is waited for. The
+ * caller holds no lock of a file system. 0, or the first error, which each
+ * volume gives once: the caller then leaves the file.
+ */
+int vfs_given_write(const struct vfs_mount *mnt);
+
 /** Keep on the base of `mnt` that what was just written to one of its files
  * may have been dirty since tick `born`, as shared mappings' pages are
  * written into the file system with no age of their own: once `born` is as
  * old as the flusher's expiry, `vfs_writeback_all` writes the mount whole,
  * the type's pending writes and every dirty buffer of its device, as Linux
  * writes an expired inode's pages whatever their own age. The oldest of
- * the ticks given is kept. Under the big lock. */
-void vfs_writeback_aged(const struct vfs_mount *mnt, uint64_t born);
+ * the ticks given is kept. The caller keeps the mount. */
+void vfs_writeback_aged(struct vfs_mount *mnt, uint64_t born);
 
 /**
  * A description opened on `mnt`: the mount's reference count goes up; the

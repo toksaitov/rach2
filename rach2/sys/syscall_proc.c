@@ -8896,10 +8896,11 @@ static uint32_t vm_prot_of(uint32_t prot)
 }
 
 /** A copy in the heap of the path /proc/PID/fd would give the current
- * process's descriptor `fd`, for /proc/PID/maps to name the file a region
- * maps; NULL when there is no room or no path. Rebuilding the path may
- * sleep in the disk. */
-static char *fd_path_copy(int fd)
+ * process's descriptor `fd`, whose entry is `e`, for /proc/PID/maps to name
+ * the file a region maps; NULL when there is no room or no path. The name of
+ * a node of /dev or an anonymous object needs no lock (`procfs_object_path`);
+ * another path is rebuilt under the big lock, which may sleep in the disk. */
+static char *fd_path_copy(const fd_entry_t *e, int fd)
 {
     char *buf = kmalloc(VFS_PATH_MAX);
     char *copy = NULL;
@@ -8908,7 +8909,12 @@ static char *fd_path_copy(int fd)
     if (!buf) {
         return NULL;
     }
-    n = procfs_readlink_fd((int)current_proc->tgid, fd, buf, VFS_PATH_MAX - 1);
+    n = procfs_object_path(e, buf, VFS_PATH_MAX - 1);
+    if (n == 0) {
+        bkl_enter();
+        n = procfs_readlink_fd((int)current_proc->tgid, fd, buf, VFS_PATH_MAX - 1);
+        bkl_exit();
+    }
     if (n > 0) {
         copy = kmalloc((uint32_t)n + 1u);
         if (copy) {
@@ -9022,22 +9028,45 @@ static int mmap_writable(const fd_entry_t *e, struct shmem *sh, uint32_t *prot)
     return 1;
 }
 
-/** The record of a mapping through `e`, `shared` or not, of the file in
- * memory whose pages are `sh`, of a disk file with `disk`, or of any other
- * file; `writable` is `mmap_writable`'s 1, which goes back when the heap has
- * no room, for which the answer is NULL. */
-static struct vm_file *mmap_record(const fd_entry_t *e, struct shmem *sh, int disk, int shared,
-                                   int writable)
+/**
+ * Make the mapping `mmap_file` has checked, of the file of `e`, shared or not,
+ * into `src->file`: of the pages `sh` of a file in memory, `writable` when it
+ * is counted as one that may write them (`mmap_writable`), of a file on ext2
+ * (`disk`), or of any other. It is made without the big lock, but for a file
+ * of the KRFFS root, whose holders an unlink counts under it
+ * (`filemap_holds`). 0; -EBUSY for a mapping whose stores would reach a file
+ * on ext2 that backs a loop device, one attached since the look here too,
+ * which the making finds under the file's lock; or -ENOMEM, with the count
+ * given back.
+ */
+static int32_t mmap_file_make(const fd_entry_t *e, int shared, struct shmem *sh, int writable,
+                              int disk, struct map_source *src)
 {
-    struct vm_file *f = !shared ? filemap_private(e, sh, disk)
-                        : sh    ? filemap_shared(e, sh, writable)
-                        : disk  ? filemap_disk_shared(e)
-                                : filemap_new(e);
+    int stores = shared && disk && (e->flags & FD_FLAG_WRITE);
+    int big = fd_root_node(e) != NULL;
+    int32_t rc = 0;
 
-    if (!f && writable) {
+    if (big) {
+        bkl_enter();
+    }
+    if (stores && loop_backs(e->ofd->vmnt, e->ofd->vnode)) {
+        rc = -EBUSY;
+    } else {
+        src->file = !shared ? filemap_private(e, sh, disk)
+                    : sh    ? filemap_shared(e, sh, writable)
+                    : disk  ? filemap_disk_shared(e)
+                            : filemap_new(e);
+        if (!src->file) {
+            rc = stores && loop_backs(e->ofd->vmnt, e->ofd->vnode) ? -EBUSY : -ENOMEM;
+        }
+    }
+    if (big) {
+        bkl_exit();
+    }
+    if (rc != 0 && writable) {
         shmem_unmap_writable(sh);
     }
-    return f;
+    return rc;
 }
 
 /**
@@ -9065,7 +9094,8 @@ static struct vm_file *mmap_record(const fd_entry_t *e, struct shmem *sh, int di
  * (`fuse_map_backing`), as Linux's `backing_file_mmap` does, keeping the
  * noexec of the FUSE mount. A file of an overlay maps the pages of the file
  * behind it (`filemap_mapped`), and the overlay's mount and the descriptor
- * alone say what the mapping may do.
+ * alone say what the mapping may do. Called without the big lock
+ * (`mmap_file_make`).
  */
 static int32_t mmap_file(fd_entry_t *e, int shared, struct map_source *src)
 {
@@ -9097,17 +9127,13 @@ static int32_t mmap_file(fd_entry_t *e, int shared, struct map_source *src)
     if (shared && !sh && !disk && (src->prot & VM_PROT_WRITE)) {
         return -ENODEV;
     }
-    if (shared && disk && (e->flags & FD_FLAG_WRITE) && loop_backs(e->ofd->vmnt, e->ofd->vnode)) {
-        return -EBUSY;
-    }
     src->prot |= mmap_never(e, shared, !sh && !disk);
     if (shared && sh && (writable = mmap_writable(e, sh, &src->prot)) < 0) {
         return writable;
     }
-    src->file = mmap_record(e, sh, disk, shared, writable);
     src->type = shared && (sh || disk) ? VM_SHARED : VM_FILE;
     src->thp = e->ofd->vmnt->type == &vfs_ext2_type ? MAP_THP_FILE : MAP_THP_NONE;
-    return src->file ? 0 : -ENOMEM;
+    return mmap_file_make(e, shared, sh, writable, disk, src);
 }
 
 /**
@@ -9116,18 +9142,20 @@ static int32_t mmap_file(fd_entry_t *e, int shared, struct map_source *src)
  * and page offset in `src`, VM_SHARED for a shared mapping and VM_FILE for a
  * private one, is given to the operation, which sets its file, kind and
  * protection, and those go into `src`. The region is given the marks of the
- * rights mprotect may never give it first (`mmap_never`). The region the
- * call builds is not in the address space, so its start is 0 and its end
- * the length. The region is named for /proc/PID/maps by the descriptor's
- * link target now, once: every kind of descriptor with its own mmap, a
- * device, an anonymous inode or a file of /sys, has a target that names the
- * object and is the same from every root, so a reader with another root
- * would build the same path; with no room for the path the region has
- * none. The operation's error, or `filemap_check`'s.
+ * rights mprotect may never give it first (`mmap_never`). The region the call
+ * builds is not in the address space, so its start is 0 and its end the length.
+ * The operation runs under the big lock unless it is marked
+ * FILE_OPS_MMAP_UNLOCKED. The region is named for /proc/PID/maps by the
+ * descriptor's link target now, once: every kind of descriptor with its own
+ * mmap, a device, an anonymous inode or a file of /sys, has a target that names
+ * the object and is the same from every root, so a reader with another root
+ * would build the same path; with no room for the path the region has none. The
+ * operation's error, or `filemap_check`'s.
  */
 static int32_t mmap_object(fd_entry_t *e, int fd, int shared, uintptr_t len, struct map_source *src)
 {
     vma_t vma;
+    int big = !(e->ops->flags & FILE_OPS_MMAP_UNLOCKED);
     int32_t rc = filemap_check(e, shared, src->prot);
 
     if (rc != 0) {
@@ -9138,7 +9166,13 @@ static int32_t mmap_object(fd_entry_t *e, int fd, int shared, uintptr_t len, str
     vma.prot = src->prot | mmap_never(e, shared, 0);
     vma.type = shared ? VM_SHARED : VM_FILE;
     vma.pgoff = src->pgoff;
+    if (big) {
+        bkl_enter();
+    }
     rc = e->ops->mmap(e, &vma);
+    if (big) {
+        bkl_exit();
+    }
     if (rc != 0) {
         return rc;
     }
@@ -9147,7 +9181,7 @@ static int32_t mmap_object(fd_entry_t *e, int fd, int shared, uintptr_t len, str
     src->prot = vma.prot;
     src->pgoff = vma.pgoff;
     if (src->file && !src->file->path) {
-        src->file->path = fd_path_copy(fd);
+        src->file->path = fd_path_copy(e, fd);
     }
     return 0;
 }
@@ -9163,8 +9197,7 @@ static int mmap_reserves(uint32_t flags)
 /**
  * The file or shared memory a new mapping of `len` bytes maps, with the
  * region kind it makes, into `src`, whose protection and page offset the
- * caller set from its arguments. `e` is the descriptor `fd`, or NULL for
- * MAP_ANONYMOUS: an object that maps itself, a device's or
+ * caller set from its arguments: an object that maps itself, a device's or
  * a driver's (`mmap_object`), a mapping of a file (`mmap_file`), shared
  * anonymous memory (VM_SHARED), or NULL for private anonymous memory
  * (VM_ANON). /dev/zero maps as anonymous memory, after the access checks a
@@ -9177,19 +9210,24 @@ static int mmap_reserves(uint32_t flags)
  * MAP_THP_NONE for any other. Shared anonymous memory charges its length to
  * the committed memory, or each page as it is touched when the policy
  * takes MAP_NORESERVE (`mmap_reserves`), as Linux's shmem_zero_setup does,
- * and is -ENOMEM when the overcommit policy refuses the charge. It may
- * sleep, finding the path of an object that maps itself.
+ * and is -ENOMEM when the overcommit policy refuses the charge. It is
+ * called without the big lock, which it takes as the two halves say, and the
+ * call's hold of the descriptor (`fd_get`) keeps the file. It may sleep.
  */
-static int32_t mmap_backing(uint32_t flags, fd_entry_t *e, int fd, uintptr_t len,
-                            struct map_source *src)
+static int32_t mmap_backing(uint32_t flags, int fd, uintptr_t len, struct map_source *src)
 {
     int shared = (flags & MAP_TYPE) != MAP_PRIVATE;
-    int32_t rc;
+    fd_entry_t *e;
+    int32_t rc = 0;
 
     src->file = NULL;
     src->type = VM_ANON;
     src->thp = MAP_THP_NONE;
-    if (e) {
+    if (!(flags & MAP_ANONYMOUS)) {
+        e = fd_get(current_proc->fds, fd);
+        if (!e) {
+            return -EBADF;
+        }
         if (e->ops && e->ops->mmap) {
             return mmap_object(e, fd, shared, len, src);
         }
@@ -9207,59 +9245,20 @@ static int32_t mmap_backing(uint32_t flags, fd_entry_t *e, int fd, uintptr_t len
         src->file = filemap_anon_shared();
         src->type = VM_SHARED;
         if (!src->file) {
-            return -ENOMEM;
-        }
-        if (!mmap_reserves(flags)) {
+            rc = -ENOMEM;
+        } else if (!mmap_reserves(flags)) {
             filemap_shmem(src->file)->commit_each = 1;
         } else if ((rc = shmem_commit(filemap_shmem(src->file), (uint32_t)(len / PAGE_SIZE))) !=
                    0) {
             vm_file_unmap(src->file);
             src->file = NULL;
-            return rc;
         }
-        return 0;
+        return rc;
     }
     if (flags & MAP_ANONYMOUS) {
         src->thp = MAP_THP_ANON;
     }
     return 0;
-}
-
-/**
- * Whether `mmap_backing` of a mapping through the descriptor `e`, NULL for
- * anonymous memory, runs without the big lock: for anonymous memory, private
- * or shared, and for a file on a tmpfs, whose pages, counts and description
- * have locks of their own (shmem.h). A driver's mmap, the list of mappings
- * and the shared disk files' pages have none (filemap.c), and a file of an
- * overlay is reached through its layers.
- */
-static int mmap_unlocked(const fd_entry_t *e)
-{
-    return !e || (e->type == FD_TYPE_FILE && !e->ops && !e->node && e->ofd && e->ofd->vmnt &&
-                  e->ofd->vmnt->type == &vfs_tmpfs_type);
-}
-
-/** `mmap_backing` of a mapping through the descriptor `fd`, or of anonymous
- * memory, under the big lock where it needs it (`mmap_unlocked`): what that
- * returns, or -EBADF for a descriptor that is not open. */
-static int32_t mmap_source(uint32_t flags, int fd, uintptr_t len, struct map_source *src)
-{
-    fd_entry_t *e = NULL;
-    int32_t rc;
-    int big;
-
-    if (!(flags & MAP_ANONYMOUS) && (e = fd_get(current_proc->fds, fd)) == NULL) {
-        return -EBADF;
-    }
-    big = !mmap_unlocked(e);
-    if (big) {
-        bkl_enter();
-    }
-    rc = mmap_backing(flags, e, fd, len, src);
-    if (big) {
-        bkl_exit();
-    }
-    return rc;
 }
 
 /**
@@ -9566,7 +9565,7 @@ long ksys_mmap_pgoff(uintptr_t addr, uintptr_t length, uint32_t prot, uint32_t f
     regions_balance();
     src.prot = vm_prot_of(prot);
     src.pgoff = (uint32_t)pgoff;
-    rc = mmap_source(flags, fd, len, &src);
+    rc = mmap_backing(flags, fd, len, &src);
     if (rc != 0) {
         return rc;
     }

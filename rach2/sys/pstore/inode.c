@@ -482,6 +482,8 @@ static const struct vfs_ops pstore_vops = {
     0,                       /* hold_unless_gone */
     0,                       /* dir_removed */
     0,                       /* lookup_name */
+    0,                       /* give */
+    0,                       /* removal_takes */
 };
 
 /**

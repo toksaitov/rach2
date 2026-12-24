@@ -1860,15 +1860,6 @@ uint32_t shmem_resident_run(const struct shmem *sh, uint32_t first, uint32_t cou
     return have;
 }
 
-/** Whether the table has a page's leaf: never, since no row adds a page to
- * a disk file's shared mapping (`shmem_adopt`). */
-int shmem_has_leaf(const struct shmem *sh, uint32_t pgoff)
-{
-    (void)sh;
-    (void)pgoff;
-    return 0;
-}
-
 /** Fail the row: no page joins a shared mapping. */
 uintptr_t shmem_adopt(struct shmem *sh, uint32_t pgoff, uintptr_t phys)
 {
@@ -1956,6 +1947,13 @@ void vm_file_put(struct vm_file *f)
 {
     (void)f;
     check(0, "unexpected put of a mapping");
+}
+
+/** Fail the row: no row reclaims a page. */
+void mm_file_put_async(struct vm_file *f)
+{
+    (void)f;
+    check(0, "unexpected put of a mapping by reclaim");
 }
 
 /* The caller's buffer that `vfs_read` finds absent at every copy, and the
@@ -2200,7 +2198,7 @@ uint64_t tick_count(void)
 }
 
 /** The age of a shared mapping's written stores, which no row reads. */
-void vfs_writeback_aged(const struct vfs_mount *mnt, uint64_t born)
+void vfs_writeback_aged(struct vfs_mount *mnt, uint64_t born)
 {
     (void)mnt;
     (void)born;
@@ -2500,7 +2498,7 @@ int32_t devfs_setattr(const char *name, uint32_t mode, uint32_t uid, uint32_t gi
 }
 
 /** The name of a device descriptor, which no row has: the empty name. */
-const char *devfs_fd_name(struct fd_entry *e)
+const char *devfs_fd_name(const struct fd_entry *e)
 {
     (void)e;
     return "";
@@ -3632,6 +3630,31 @@ int vfs_rmdir(struct vfs_mount *mnt, void *dir, const char *name)
     made_dir.name[0] = '\0';
     removals++;
     return 0;
+}
+
+/* Whether a removal on the file-locked model is to wait for a file its session
+ * gave another volume, and the write's answer (`vfs_given_write`). */
+static int given_waits, given_rc;
+
+/** Whether the row has a file on another volume that the removal waits for,
+ * asked under the locks of the directory and the file. */
+int vfs_removal_waits(struct vfs_mount *mnt, void *dir, void *node, const char *name)
+{
+    (void)name;
+    if (given_waits) {
+        check(mnt == &fl_mount && fl_holds(dir) && fl_holds(node),
+              "a removal asks for the files given under both locks");
+    }
+    return given_waits;
+}
+
+/** Write the file given to the other volume, which wakes nobody and takes no
+ * lock of this one: the log has it between the locks. */
+int vfs_given_write(const struct vfs_mount *mnt)
+{
+    check(mnt == &fl_mount && given_waits, "a removal waits only when it was told to");
+    fl_note("given");
+    return given_rc;
 }
 
 /** Free the file an unlink takes the name of, as the root does. */
@@ -6126,6 +6149,20 @@ static void file_locked_orders(void)
     fl_row_end("M L5 L12 M unlink U12 U5 ", "an unlink locks the parent, then the file");
 
     fl_row_begin();
+    given_waits = 1;
+    check(unlink_named("/fl/b/w", 0, 0) == 0 && fl_nodes[FL_W].nlink == 0,
+          "an unlink of a file copied to another volume removes it");
+    fl_row_end("M L5 L12 M U12 U5 given L5 L12 M unlink U12 U5 ",
+               "once the copy is written, with no lock held, and asks once");
+
+    fl_row_begin();
+    given_rc = -EIO;
+    check(unlink_named("/fl/b/w", 0, 0) == -EIO && fl_nodes[FL_W].nlink == 1,
+          "an unlink whose copy cannot be written leaves the file");
+    fl_row_end("M L5 L12 M U12 U5 given ", "and takes no lock again");
+    given_waits = given_rc = 0;
+
+    fl_row_begin();
     check(do_rmdir("/fl/b/d", 0, 0) == 0 && fl_nodes[FL_D].nlink == 0,
           "an rmdir on a file-locked type removes the directory");
     fl_row_end("M L5 L30 M rmdir U30 U5 ", "an rmdir locks the parent, then the victim");
@@ -6202,7 +6239,6 @@ static void resident_copied(void)
     static struct dshare ds;
     static char out[2 * PAGE_SIZE];
     struct open_file ofd;
-    int big = 0;
 
     k_memset(&ofd, 0, sizeof(ofd));
     ofd.vmnt = &mount;
@@ -6210,6 +6246,7 @@ static void resident_copied(void)
     ofd.ino = 77;
     ds.mnt = &mount;
     ds.ino = 77;
+    ds.refs = 1;
     ds.sh.npages = 2;
     ds.stores = 1;
     k_memset(resident_pages[0], 'a', PAGE_SIZE);
@@ -6221,13 +6258,12 @@ static void resident_copied(void)
 
     resident_fail = (uintptr_t)resident_pages[1];
     k_memset(out, 0, sizeof(out));
-    check(file_read_locked(&ofd, (char __user *)out, sizeof(out), 0, &big) == 2 * PAGE_SIZE &&
+    check(file_read_locked(&ofd, (char __user *)out, sizeof(out), 0) == 2 * PAGE_SIZE &&
               out[0] == 'a' && out[PAGE_SIZE - 1] == 'a' && out[PAGE_SIZE] == 'b' &&
               out[2 * PAGE_SIZE - 1] == 'b',
           "a resident read returns a page `kmap_temp` has no slot for");
     check(cpu_maps == 0 && resident_refs == 0,
           "a resident read lets every page's mapping and reference go");
-    check(big == 0, "a resident read under the big lock takes it no more");
 
     resident_row = 0;
     resident_fail = 0;
@@ -6248,7 +6284,7 @@ static void race_map(void)
     race_ds.mnt = &race_mount;
     race_ds.ino = 77;
     race_ds.stores = 1;
-    race_ds.users = 1;
+    race_ds.refs = race_ds.users = 1;
     race_ds.sh.npages = 2;
     *dshare_bucket(race_ds.ino) = &race_ds;
     dshare_count = 1;
@@ -6259,14 +6295,13 @@ static void race_map(void)
 
 /**
  * A read without the big lock of an ext2 file of two pages that no mapping
- * holds when it starts. While its first page waits for the disk, another
- * thread maps the file shared and writable and stores 'S' over the second
- * page (`race_map`). The read returns the first page from the disk and the
- * second with the store, as Linux's filemap_read takes each folio from the
- * file's pages when it reaches it (mm/filemap.c:2649-2700), and gives back
- * the big lock it took to read the mapping's page, and through the file
- * system to read the disk; once through the file system, `cache` 0, and
- * once through the file page cache, `cache` 1.
+ * holds when it starts. While its first page waits for the disk, another thread
+ * maps the file shared and writable and stores 'S' over the second page
+ * (`race_map`). The read returns the first page from the disk and the second
+ * with the store, as Linux's filemap_read takes each folio from the file's
+ * pages when it reaches it (mm/filemap.c:2649-2700), and gives back the big
+ * lock it took through the file system to read the disk; once through the file
+ * system, `cache` 0, and once through the file page cache, `cache` 1.
  */
 static void resident_race_once(int cache, const char *how)
 {
@@ -6298,9 +6333,8 @@ static void resident_race_once(int cache, const char *how)
           "the second page has the store a mapping made while the first waited for the disk");
     check(race_reads == 1, "the second page is not read from the disk");
     check(e->ofd->offset == sizeof(out), "the offset moves past both pages");
-    check(bkl_host_takes == (cache ? 1 : 2) && !bkl_held(),
-          "the read takes the big lock for the mapping's page, and for the file system's read, "
-          "and gives it back");
+    check(bkl_host_takes == (cache ? 0 : 1) && !bkl_held(),
+          "the read takes the big lock for the file system's read alone, and gives it back");
     check(resident_refs == 0, "the read lets the mapping's page go");
     bkl_host_free = 0;
     race_row = 0;
@@ -6507,6 +6541,7 @@ static void read_end_past_unlocked(void)
     e->ofd->ino = 77;
     ds.mnt = &mount;
     ds.ino = 77;
+    ds.refs = 1;
     ds.stores = 1;
     *dshare_bucket(ds.ino) = &ds;
     dshare_count = 1;

@@ -26,25 +26,16 @@
  * a disk file marked dirty first (`filemap_pin_dirty`), as Linux's
  * i915_gem_userptr_put_pages dirties each page with set_page_dirty_lock
  * before its unpin, since the GPU may have written it; then the files held
- * for the pages go. Takes the big lock for the marks when the caller does
- * not hold it. */
+ * for the pages go. */
 void i915_gem_userptr_put_pages(struct drm_i915_gem_object *obj)
 {
     uint32_t i, n = (uint32_t)(obj->base.size >> PAGE_SHIFT);
-    int big;
 
     if (obj->frames) {
-        big = !bkl_held();
-        if (big) {
-            bkl_enter();
-        }
         for (i = 0; i < n; i++) {
             if (obj->userptr.files[i]) {
-                filemap_pin_dirty(obj->userptr.files[i], obj->userptr.pgoffs[i], obj->frames[i]);
+                filemap_pin_dirty(obj->userptr.files[i], obj->userptr.pgoffs[i]);
             }
-        }
-        if (big) {
-            bkl_exit();
         }
         for (i = 0; i < n; i++) {
             frame_unpin(obj->frames[i]);

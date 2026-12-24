@@ -642,6 +642,24 @@ int vfs_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg)
     return arg->op == VFS_XATTR_LIST ? 0 : -EOPNOTSUPP;
 }
 
+/** No session has given a file to another volume. */
+int vfs_removal_waits(struct vfs_mount *mnt, void *dir, void *node, const char *name)
+{
+    (void)mnt;
+    (void)dir;
+    (void)node;
+    (void)name;
+    return 0;
+}
+
+/** Fail the row: no removal here waits for another volume. */
+int vfs_given_write(const struct vfs_mount *mnt)
+{
+    (void)mnt;
+    check(0, "no removal waits for another volume");
+    return 0;
+}
+
 /** No core file is there before the dump makes one: -ENOENT. */
 int vfs_unlink_name(struct vfs_mount *mnt, void *dir, const char *name, int missing)
 {
@@ -1263,7 +1281,7 @@ int32_t devfs_setattr(const char *name, uint32_t mode, uint32_t uid, uint32_t gi
 }
 
 /** The name of a device descriptor, which no row has: the empty name. */
-const char *devfs_fd_name(struct fd_entry *e)
+const char *devfs_fd_name(const struct fd_entry *e)
 {
     (void)e;
     return "";
@@ -2253,6 +2271,13 @@ int filemap_disk_mapped(const struct vfs_mount *mnt, uint64_t ino)
     return 0;
 }
 
+/** No file has pages to write back. */
+int filemap_sync_file(const struct open_file *ofd)
+{
+    (void)ofd;
+    return 0;
+}
+
 /** The sync of an O_SYNC or O_DSYNC write, which no row opens: 0. */
 int vfs_fsync(struct vfs_mount *mnt, void *handle, uint32_t *seen)
 {
@@ -2765,7 +2790,6 @@ static int32_t refault_write(uint32_t absent, int append)
     check(state.own && write_depth == 1 && ns_depth == 1,
           "a write takes the file's write lock and then its node lock");
     state.append = append;
-    state.big = 0;
     n = file_write_locked(&entry, (const char __user *)buf, sizeof(buf), append ? NULL : &at,
                           &state);
     check(write_depth == 1 && ns_depth == 1, "and holds both when the write ends");

@@ -220,7 +220,7 @@ struct vm_file {
     int (*device)(struct vm_file *f, uint32_t pgoff, uintptr_t *phys);
     int unlocked;      /* `fill`, `share`, `around` and `device` run without the
                           big lock */
-    int ends_unlocked; /* `release` runs without the big lock */
+    int ends_unlocked; /* `release` does (`mm_reap`) */
     uint32_t (*around)(struct vm_file *f, uint32_t first, uint32_t count, uintptr_t *phys,
                        int hits);
     int (*mkwrite)(struct vm_file *f, uint32_t pgoff, uintptr_t phys);
@@ -272,8 +272,11 @@ struct vm_file {
  * maps the whole object (i915_gem_mman.c:253-295). `spaces`, or NULL, gives
  * the list of the address spaces that may map the object's pages (`struct
  * vm_spaces`), which the object keeps for as long as a region maps it, and
- * whose zaps then walk those spaces alone (`paging_zap_spaces`). Called under
- * the big kernel lock.
+ * whose zaps then walk those spaces alone (`paging_zap_spaces`). They are
+ * called under the big kernel lock, but for `page` and `put` of an object that
+ * sets `unlocked`, whose state is under locks of its own, which `page` takes
+ * itself, as i915's under the GEM lock; `put` is then called with no regions'
+ * lock held (`mm_reap`).
  */
 struct vm_spaces;
 struct vm_device_ops {
@@ -282,6 +285,7 @@ struct vm_device_ops {
     int (*access)(void *obj, uint64_t offset, void *buf, uint32_t len, int write);
     int whole;
     struct vm_spaces *(*spaces)(void *obj);
+    int unlocked;
 };
 
 /*
@@ -648,16 +652,19 @@ void vm_file_unmap(struct vm_file *f);
  * as a hint. */
 int vm_file_dead(void);
 
+/** Take a file off the list `vm_file_reap` empties, for the caller to release
+ * as `mm_reap` does; NULL when none waits. */
+struct vm_file *vm_file_dead_take(void);
+
 /**
- * Take a file whose last reference went off the list of those, for the
- * caller to call its `release`, under the big lock unless the file has
- * `ends_unlocked`; NULL when none waits. `mm_reap` empties the list so. A
- * release may sleep while it closes the file, and a region that still named
- * the file would then be copied by a fork, or its pages reached through the
- * page tables, after the file is gone: a caller releases once the regions it
- * changed and their page tables agree, and never between the two.
+ * Release every file whose last reference went, under the big lock, which the
+ * caller holds (`mm_reap` for one that may lack it). A release may sleep while
+ * it closes the file, and a region that still named the file would then be
+ * copied by a fork, or its pages reached through the page tables, after the
+ * file is gone. A caller runs this once the regions it changed and their
+ * page tables agree, and never between the two.
  */
-struct vm_file *vm_file_reap(void);
+void vm_file_reap(void);
 
 /**
  * Take [start, end) out of every region it meets, as munmap does: a region

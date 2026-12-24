@@ -141,29 +141,31 @@ int filemap_disk_pages(const struct vm_file *f);
  * than before on a machine with more to reclaim. Returns what `rmap_unmap`
  * returns, with `*freed` 1 when the frame went back to the allocator, or -1
  * for a frame that is neither. Under the big lock, from a thread that holds
- * no page-table lock; nothing here sleeps.
+ * no page-table lock; nothing here sleeps, and a mapping whose last region
+ * goes meanwhile is left to kmmput (`mm_file_put_async`).
  */
 int filemap_reclaim(uintptr_t phys, int *freed);
 
-/** Whether the file `ino` of `mnt` has resident pages for any private or
- * shared mapping, or dirty pages its last mapping left, which descriptor
- * writes must update and fsync writes (`filemap_sync_file`). With or
- * without the big lock: asked under the file's lock (`vfs_node_lock`), a
- * no stays true until it is let go, since a page joins a file's pages only
- * at a fault, which takes that lock. */
+/** Whether the file `ino` of `mnt` has resident pages for any private or shared
+ * mapping, or dirty pages its last mapping left, which descriptor writes must
+ * update and fsync writes (`filemap_sync_file`). Asked under the file's lock
+ * (`vfs_node_lock`), a no stays true until it is let go, since a page joins a
+ * file's pages only at a fault, which takes that lock. */
 int filemap_disk_mapped(const struct vfs_mount *mnt, uint64_t ino);
 
 /** Whether the pages in memory of the disk file `ino` of `mnt` may hold
  * stores the file lacks: whether a shared mapping through a descriptor open
  * for writing has mapped it. A file that only private mappings or read-only
  * shared ones map has pages equal to the file, so a read that finds none
- * reads the file, and one that finds some takes the big lock to read the
- * pages (`filemap_disk_mapped`). Without the big lock. */
+ * reads the file, and one that finds some reads the pages first
+ * (`filemap_read_resident`). */
 int filemap_disk_stores(const struct vfs_mount *mnt, uint64_t ino);
 
 /** Whether any shared mapping holds this disk file's pages, or dirty
  * pages a shared mapping left keep them. Private mappings alone do not
- * prevent a loop device attaching the file. */
+ * prevent a loop device attaching the file. Under the file's lock a no
+ * stays true of the mappings that may write it until the lock is let go,
+ * since each looks for a device under that lock before its first store. */
 int filemap_disk_shared_mapped(const struct vfs_mount *mnt, uint64_t ino);
 
 /**
@@ -178,30 +180,29 @@ int filemap_disk_shared_mapped(const struct vfs_mount *mnt, uint64_t ino);
  */
 int filemap_memory_shared_writable(const struct vfs_mount *mnt, void *node);
 
-/** After a write of the file `ino` on `mnt` that the file system accepted,
- * copy the `len` bytes at `off` from the kernel buffer `buf` the write was
- * made from into the file's pages in memory, clean or dirty, setting no
- * dirty bit, since the file has the bytes: every byte a write puts in the
- * file is in the pages before the file's lock goes, so that no write-back
- * puts older bytes over it. The caller holds the file's lock and the big
- * lock, and made the write from `buf` under the same hold of the file's
- * lock. Does not sleep or allocate. */
+/** After a write of the file `ino` on `mnt` that the file system accepted, copy
+ * the `len` bytes at `off` from the kernel buffer `buf` the write was made from
+ * into the file's pages in memory, clean or dirty, setting no dirty bit, since
+ * the file has the bytes: every byte a write puts in the file is in the pages
+ * before the file's lock goes, so that no write-back puts older bytes over it.
+ * The caller holds the file's lock, and made the write from `buf` under the
+ * same hold of it. Does not sleep or allocate. */
 void filemap_disk_written(const struct vfs_mount *mnt, uint64_t ino, uint64_t off, const void *buf,
                           uint32_t len);
 
 /**
- * Mark page `pgoff` of the file `f` maps dirty, as the holder of a write
- * pin of its frame `phys` lets the pin go, before the frame's unpin, as
- * Linux's unpin_user_pages_dirty_lock dirties each page a device may have
- * written (mm/gup.c:285-325): a write-back that began while the device
- * still stored into the frame writes the page again on its next pass. Does
- * nothing unless `f` is a shared mapping of a disk file through a
- * description open for writing and `phys` is still the file's page there.
- * The caller holds `f` and the big lock; this does not sleep. A write pin
- * through `pin_user` needs no call, since a long-term write pin refuses
- * such a mapping.
+ * Mark page `pgoff` of the file `f` maps dirty, as the holder of a write pin of
+ * its frame lets the pin go, before the frame's unpin, as Linux's
+ * unpin_user_pages_dirty_lock dirties each page a device may have written
+ * (mm/gup.c:285-325): a write-back that began while the device still stored
+ * into the frame writes the page again on its next pass. Does nothing unless
+ * `f` is a shared mapping of a disk file through a description open for
+ * writing. The file's lock is not taken, so a page a truncation has freed since
+ * is marked too: a pass finds none there, or writes once more the bytes the
+ * file has. The caller holds `f`; this does not sleep. A write pin through
+ * `pin_user` needs no call, since a long-term write pin refuses such a mapping.
  */
-void filemap_pin_dirty(struct vm_file *f, uint32_t pgoff, uintptr_t phys);
+void filemap_pin_dirty(struct vm_file *f, uint32_t pgoff);
 
 /*
  * The system calls on a file's descriptors call the four functions below,
@@ -212,26 +213,27 @@ void filemap_pin_dirty(struct vm_file *f, uint32_t pgoff, uintptr_t phys);
  */
 
 /**
- * Copy up to `count` bytes at `off` of the file `ino` of `mnt` to the user
+ * Copy up to `count` bytes at `off` of the file `ofd` is open on to the user
  * buffer `dst` from the page in memory that holds `off`, as Linux's
- * filemap_read copies the page cache's folio, so that a read sees the
- * stores of shared mappings without writing them back. The copy stays
- * within that page; the caller has cut `count` at the file's end. Returns
- * the bytes copied; 0 when the page is not in memory, and the caller then
- * reads the file; or -EFAULT when the buffer cannot be written. A reference
- * on the page is held across the copy, which may sleep; the page is mapped
- * (`kmap_cpu`) only to copy each piece of at most 512 bytes into a buffer
- * on the stack, so no mapping is held across the user copy, whose fault may
- * wait for a file's lock.
+ * filemap_read copies the page cache's folio, so that a read sees the stores of
+ * shared mappings without writing them back. The copy stays within that page;
+ * the caller has cut `count` at the file's end. Returns the bytes copied; 0
+ * when the page is not in memory, and the caller then reads the file; or
+ * -EFAULT when the buffer cannot be written. A reference on the page is held
+ * across the copy, which may sleep; the page is mapped (`kmap_cpu`) only to
+ * copy each piece of at most 512 bytes into a buffer on the stack, so no
+ * mapping is held across the user copy, whose fault may wait for a file's lock.
+ * The page is looked for under the file's lock, which this takes and lets go
+ * before the copy.
  */
-int32_t filemap_read_resident(const struct vfs_mount *mnt, uint64_t ino, uint64_t off,
-                              char __user *dst, uint32_t count);
+int32_t filemap_read_resident(const struct open_file *ofd, uint64_t off, char __user *dst,
+                              uint32_t count);
 
 /** After a truncation of the file `ino` of `mnt` to `size`, free the pages
  * in memory past the new end, which are first taken out of every mapping
  * (`shmem_truncate`), and clear their dirty bits. The caller holds the
- * file's lock and the big lock, on which the release of a device's write
- * pin relies to find the page still the file's (`filemap_pin_dirty`). */
+ * file's lock and the big lock, which the walk of the address spaces needs
+ * (`filemap_shmem_cut`). */
 void filemap_file_truncated(const struct vfs_mount *mnt, uint64_t ino, uint64_t size);
 
 /** For fsync of the file `ofd` is open on, write the file's dirty pages
@@ -242,8 +244,7 @@ void filemap_file_truncated(const struct vfs_mount *mnt, uint64_t ino, uint64_t 
  * file's own error sequence and for syncfs (`vfs_ino_err_set`), which the
  * caller's check then moves `ofd`'s cursor past (`vfs_ino_err_check`), so
  * that each other description of the file reports it once and the fsync of
- * another file of the file system does not. Under the big lock; this may
- * sleep. */
+ * another file of the file system does not. This may sleep. */
 int filemap_sync_file(const struct open_file *ofd);
 
 /** For sync, the flusher and the shutdown, write back the dirty pages of
@@ -262,13 +263,13 @@ void filemap_sync_all(void);
 int filemap_sync_mount(struct vfs_mount *mnt);
 
 /** For the put of the node `node`, inode `ino` of the base mount `mnt`, of a
- * file with no name left, that leaves only the two holds of its record's
- * writer (`wr_handle`): drop the record's dirty pages and let the writer go,
- * as Linux's evict drops an unlinked inode's pages (truncate_inode_pages_final,
+ * file with no name left, that leaves only the two holds of its record's writer
+ * (`wr_handle`): drop the record's dirty pages and let the writer go, as
+ * Linux's evict drops an unlinked inode's pages (truncate_inode_pages_final,
  * fs/inode.c:724), since nothing can read them any more and the writer would
- * keep the file's blocks until the unmount. Nothing is done while a mapping
- * of the file lives or a pass writes it. Under the big lock, before the
- * caller drops its hold; this may sleep. */
+ * keep the file's blocks until the unmount. Nothing is done while a mapping of
+ * the file lives or a pass writes it. Before the caller drops its hold; this
+ * may sleep. */
 void filemap_evict_unlinked(struct vfs_mount *mnt, uint64_t ino, void *node);
 
 /** For the unmount of `mnt`, a mount that is no bind and that nothing
@@ -287,8 +288,7 @@ void filemap_unmount(struct vfs_mount *mnt);
  * as `filemap_sync_file` records it; with `flush`, `f`'s description's
  * cursor into the file's error sequence moves past it, and a failure
  * recorded there since that description last looked (`vfs_ino_err_check`)
- * is the answer when nothing else failed. Under the big lock; this may
- * sleep. */
+ * is the answer when nothing else failed. This may sleep. */
 int filemap_msync(struct vm_file *f, int flush);
 
 /**

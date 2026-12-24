@@ -1207,9 +1207,6 @@ struct file_write_state {
     struct vfs_ref file;
     int own;    /* nonzero when the type's file lock is held */
     int append; /* end-of-file placement without changing O_APPEND */
-    /* nonzero once this call has taken the big lock for a file mappings
-     * hold pages of (`file_write_mapped`), which its caller gives back */
-    int big;
     /* The bytes [lo, hi) of the file the call wrote, for the uncache of an
      * O_DIRECT write (`write_synced`); lo above hi before the first. */
     uint64_t lo, hi;
@@ -1233,48 +1230,27 @@ struct write_snap {
 };
 
 /**
- * Whether the pages mappings hold of the file of `ofd` must take the bytes
- * a write moves (`filemap_disk_mapped`), asked under the file's lock before
- * each piece, which keeps a no true until it is let go, since a page joins
- * a file's pages only under that lock. Their copy (`filemap_disk_written`)
- * walks them under the big lock, which is taken for the rest of the call
- * when the caller lacks it and recorded in `state`.
+ * One piece of a write, `len` bytes of the caller's memory at `from` to `pos`.
+ * When mappings hold pages of the file (`filemap_disk_mapped`), asked under the
+ * file's lock, which keeps a no true until it is let go, since a page joins a
+ * file's pages only under that lock, at most the size of `snap`'s buffer is
+ * copied into it, up to the first page of the caller's that is not there, as
+ * ext2 copies a piece; the file is written from that copy and the same bytes
+ * put into the file's pages (`filemap_disk_written`), so that every byte the
+ * file system accepts is in the pages before the lock goes, with no read and no
+ * failure path, and no write-back of a page can put older bytes over the write.
+ * Otherwise the file system copies from the caller itself. `snap` says what the
+ * piece did. Returns the bytes written, 0 when the caller's first page was not
+ * there, or the write's error.
  */
-static int file_write_mapped(const struct open_file *ofd, struct file_write_state *state)
-{
-    if (!filemap_disk_mapped(ofd->vmnt, ofd->ino)) {
-        return 0;
-    }
-    if (!bkl_held()) {
-        bkl_enter();
-        state->big = 1;
-    }
-    return 1;
-}
-
-/**
- * One piece of a write, `len` bytes of the caller's memory at `from` to
- * `pos`. When mappings hold pages of the file (`file_write_mapped`), asked
- * under the file's lock, which then holds the big lock as well, at most
- * the size of `snap`'s buffer is copied into it, up to the first page of the
- * caller's that is not there, as ext2 copies a piece; the file is written
- * from that copy and the same bytes put into the file's pages
- * (`filemap_disk_written`),
- * so that every byte the file system accepts is in the pages before the
- * lock goes, with no read and no failure path, and no write-back of a page
- * can put older bytes over the write. Otherwise the file system copies from
- * the caller itself. `snap` says what the piece did. Returns the bytes
- * written, 0 when the caller's first page was not there, or the write's
- * error.
- */
-static int32_t file_write_piece(const struct open_file *ofd, struct file_write_state *state,
-                                uintptr_t from, uint32_t len, uint64_t pos, struct write_snap *snap)
+static int32_t file_write_piece(const struct open_file *ofd, uintptr_t from, uint32_t len,
+                                uint64_t pos, struct write_snap *snap)
 {
     uint32_t take;
     int32_t n;
 
     snap->next = 0;
-    if (!file_write_mapped(ofd, state)) {
+    if (!filemap_disk_mapped(ofd->vmnt, ofd->ino)) {
         return vfs_write(ofd->vmnt, ofd->fhandle, (const char *)from, len, pos);
     }
     if (!snap->buf) {
@@ -1331,7 +1307,7 @@ static int32_t file_write_pieces(fd_entry_t *entry, struct file_write_state *sta
 
     snap.buf = NULL;
     for (;;) {
-        n = file_write_piece(ofd, state, from + done, count - done, *pos, &snap);
+        n = file_write_piece(ofd, from + done, count - done, *pos, &snap);
         if (n > 0) {
             done += (uint32_t)n;
             *pos += (uint64_t)n;
@@ -1403,8 +1379,7 @@ static int32_t file_write_locked(fd_entry_t *entry, const char __user *buf, uint
 {
     struct open_file *ofd = entry->ofd;
     int append = state->append;
-    int mapped = file_write_mapped(ofd, state);
-    int held = !state->own && (append || mapped);
+    int held = !state->own && (append || filemap_disk_mapped(ofd->vmnt, ofd->ino));
     uint64_t pos, start;
     int32_t written;
 
@@ -1524,9 +1499,8 @@ static long write_synced(fd_entry_t *entry, long written, const struct file_writ
  * under the description's lock and the file's, as Linux's
  * generic_file_write_iter writes under the inode's lock alone
  * (mm/filemap.c:4191-4206 in 6.12): the type takes the big lock where it
- * still needs it, and this call takes it for the copy into the pages
- * mappings hold (`file_write_mapped`), the signal and the set-id change, and
- * inotify's report.
+ * still needs it, and this call takes it for the signal and the set-id
+ * change, and inotify's report.
  * On an O_SYNC or O_DSYNC description the write ends with the file's sync
  * (`write_synced`), with every lock of the write let go.
  */
@@ -1556,7 +1530,6 @@ static int32_t file_write(fd_entry_t *entry, const char __user *buf, uint32_t co
     }
     state.own = file_lock(ofd, &state.file);
     state.append = (ofd->status_flags & OFD_APPEND) != 0;
-    state.big = 0;
     state.lo = ~(uint64_t)0;
     state.hi = 0;
     if (loop_backs(ofd->vmnt, ofd->vnode)) {
@@ -1570,7 +1543,6 @@ static int32_t file_write(fd_entry_t *entry, const char __user *buf, uint32_t co
     if (written > 0) {
         desc_told(ofd, IN_MODIFY);
     }
-    big_give(state.big);
     return (int32_t)write_synced(entry, written, &state);
 }
 
@@ -9088,35 +9060,29 @@ long sys_close(isr_params_t *params)
 }
 
 /**
- * Flush what the descriptor `e`, which the caller holds and has checked,
- * is open on, by `sync_op`, as `sync_fd` says: a file or directory of a
- * mount through its type, with the pages shared mappings of the file hold
- * written back first, and anything else by writing back the whole cache.
- * The pages are written back under the big lock, taken when the caller
- * lacks it. Returns 0, -EIO, the type's error, a write-back error of the
- * file system recorded since the description's last sync looked, which
- * `sync_op` reports once to each description (`vfs_fsync`), or a failed
- * write-back of the file's mapped pages recorded in the file's own error
- * sequence since the description last looked (`vfs_ino_err_check`), whose
- * cursor moves past it whatever the answer, so that a later pass that wrote
- * the pages does not erase it and the description is not told it twice.
- * The type's EIO comes before the mapped pages' error only when that error
- * is the EROFS a mount that a failed write or a halt turned read-only gives
- * them, as Linux reports a failed writeback; any other error of the pages,
- * such as an ENOSPC of a page written into a hole, comes first.
+ * Flush what the descriptor `e`, which the caller holds and has checked, is
+ * open on, by `sync_op`, as `sync_fd` says: a file or directory of a mount
+ * through its type, with the pages shared mappings of the file hold written
+ * back first, and anything else by writing back the whole cache. Returns 0,
+ * -EIO, the type's error, a write-back error of the file system recorded since
+ * the description's last sync looked, which `sync_op` reports once to each
+ * description (`vfs_fsync`), or a failed write-back of the file's mapped pages
+ * recorded in the file's own error sequence since the description last looked
+ * (`vfs_ino_err_check`), whose cursor moves past it whatever the answer, so
+ * that a later pass that wrote the pages does not erase it and the description
+ * is not told it twice. The type's EIO comes before the mapped pages' error
+ * only when that error is the EROFS a mount that a failed write or a halt
+ * turned read-only gives them, as Linux reports a failed writeback; any other
+ * error of the pages, such as an ENOSPC of a page written into a hole, comes
+ * first.
  */
 static long sync_entry(fd_entry_t *e,
                        int (*sync_op)(struct vfs_mount *mnt, void *handle, uint32_t *seen))
 {
     if (e->ofd && e->ofd->vmnt) {
-        int32_t mapped = 0, rc, kept;
+        int32_t mapped, rc, kept;
 
-        if (filemap_disk_mapped(e->ofd->vmnt, e->ofd->ino)) {
-            int big = big_take();
-
-            mapped = filemap_sync_file(e->ofd);
-            big_give(big);
-        }
+        mapped = filemap_sync_file(e->ofd);
         rc = sync_op(e->ofd->vmnt, e->ofd->fhandle, &e->ofd->wb_seen);
         kept = vfs_ino_err_check(e->ofd->vmnt, e->ofd->ino, &e->ofd->ino_seen);
         if (mapped == 0) {
@@ -10376,7 +10342,7 @@ static int32_t read_ops(fd_entry_t *entry, char __user *buf, uint32_t count, siz
  * pages in memory of the file's shared mappings: whether a shared mapping
  * through a descriptor open for writing has mapped the file
  * (`filemap_disk_stores`), which another thread may have done while the
- * read slept on an earlier page. Without the big lock. */
+ * read slept on an earlier page. */
 static int file_read_cut(const struct open_file *ofd)
 {
     return filemap_disk_stores(ofd->vmnt, ofd->ino);
@@ -10468,32 +10434,28 @@ static int32_t file_read_plain(struct open_file *ofd, char __user *buf, uint32_t
 }
 
 /**
- * Read up to `count` bytes of the file of `ofd` at `pos` into the user's
- * `buf`, with the description's lock held, each page from where its newest
- * bytes are when the read reaches it, as Linux's filemap_read looks each
- * folio up in the file's pages (mm/filemap.c:2649-2700). While no shared
- * mapping through a descriptor open for writing has mapped the file
- * (`file_read_cut`), its pages in memory, if any, equal the file, and
- * `file_read_plain` reads it, asking again before each page, since such a
- * mapping made while the read slept on the disk may have stored into a
- * later page. From the first page where one has, the read holds the big
- * lock, which it takes when the caller did not and records in `*big` for
- * the caller to give back, and goes a page at a time, up to the size the
- * file has then: each page comes from the mappings' page in memory when
- * there is one (`filemap_read_resident`), so that the read sees their
- * stores, those an earlier buffer of the same readv made among them, and
- * any other from `file_read_plain`, whose bytes are the page's when it was
- * chosen, since a mapping that brings the page in while that read sleeps
- * can hold only stores made after it. An O_DIRECT read the device cannot
- * take as it is (`direct_misaligned`) is `direct_read_refused`'s answer
- * when it refuses;
- * one it can take leaves no copy of the bytes read in the cache
- * (`vfs_uncache`). The bytes read, which stop at the
- * first page that fails after some were read, 0 at the end, or the type's
- * error.
+ * Read up to `count` bytes of the file of `ofd` at `pos` into the user's `buf`,
+ * with the description's lock held, each page from where its newest bytes are
+ * when the read reaches it, as Linux's filemap_read looks each folio up in the
+ * file's pages (mm/filemap.c:2649-2700). While no shared mapping through a
+ * descriptor open for writing has mapped the file (`file_read_cut`), its pages
+ * in memory, if any, equal the file, and `file_read_plain` reads it, asking
+ * again before each page, since such a mapping made while the read slept on the
+ * disk may have stored into a later page. From the first page where one has,
+ * the read goes a page at a time, up to the size the file has then: each page
+ * comes from the mappings' page in memory when there is one
+ * (`filemap_read_resident`), so that the read sees their stores, those an
+ * earlier buffer of the same readv made among them, and any other from
+ * `file_read_plain`, whose bytes are the page's when it was chosen, since a
+ * mapping that brings the page in while that read sleeps can hold only stores
+ * made after it. An O_DIRECT read the device cannot take as it is
+ * (`direct_misaligned`) is `direct_read_refused`'s answer when it refuses; one
+ * it can take leaves no copy of the bytes read in the cache (`vfs_uncache`).
+ * The bytes read, which stop at the first page that fails after some were read,
+ * 0 at the end, or the type's error.
  */
 static int32_t file_read_locked(struct open_file *ofd, char __user *buf, uint32_t count,
-                                uint64_t pos, int *big)
+                                uint64_t pos)
 {
     struct vfs_stat st;
     uint32_t done = 0, piece;
@@ -10514,10 +10476,6 @@ static int32_t file_read_locked(struct open_file *ofd, char __user *buf, uint32_
     }
     while (done < count) {
         if (!paged && file_read_cut(ofd)) {
-            if (!bkl_held()) {
-                bkl_enter();
-                *big = 1;
-            }
             r = vfs_getattr(ofd->vmnt, ofd->vnode, &st);
             if (r != 0 || pos + done >= st.size) {
                 break;
@@ -10532,7 +10490,7 @@ static int32_t file_read_locked(struct open_file *ofd, char __user *buf, uint32_
             if (piece > PAGE_SIZE - (uint32_t)((pos + done) % PAGE_SIZE)) {
                 piece = PAGE_SIZE - (uint32_t)((pos + done) % PAGE_SIZE);
             }
-            r = filemap_read_resident(ofd->vmnt, ofd->ino, pos + done, buf + done, piece);
+            r = filemap_read_resident(ofd, pos + done, buf + done, piece);
             if (r == 0) {
                 r = file_read_plain(ofd, buf + done, piece, pos + done);
             }
@@ -10629,16 +10587,11 @@ static int file_try_read_hit(fd_entry_t *entry, char __user *buf, uint32_t count
  * KRFFS relocation cannot move the handle while it is in use.
  *
  * A file `file_vfs_unlocked` admits is read without the big lock, which the
- * read takes from the first page a shared mapping may have stored into the
- * file's pages, to read them (`file_read_locked`), and for a report to
- * inotify that a watch may want (`desc_told`). A private
- * mapping of the file or a shared one through a descriptor open only for
- * reading, whose pages equal the file, or a mapping of another file does
- * not make the read take it: Linux's filemap_read finds
- * the file's own folios from its inode and takes no lock beyond theirs
- * (mm/filemap.c:2614-2700). Every return after the description's lock
- * leaves by one path, which lets go of both locks, as Linux's ksys_read
- * releases the position on every answer of vfs_read
+ * read takes only for a report to inotify that a watch may want (`desc_told`):
+ * Linux's filemap_read finds the file's own folios from its inode and takes no
+ * lock beyond theirs (mm/filemap.c:2614-2700). Every return after the
+ * description's lock leaves by one path, which lets go of that lock, as Linux's
+ * ksys_read releases the position on every answer of vfs_read
  * (fs/read_write.c:701-714).
  */
 static int32_t file_read(fd_entry_t *entry, char __user *buf, uint32_t count, const uint64_t *at,
@@ -10648,7 +10601,6 @@ static int32_t file_read(fd_entry_t *entry, char __user *buf, uint32_t count, co
     struct kernel_iovec one[1];
     int32_t bytes_read;
     uint32_t room;
-    int big = 0;
 
     if (!(entry->flags & FD_FLAG_READ)) {
         return -EBADF;
@@ -10666,7 +10618,7 @@ static int32_t file_read(fd_entry_t *entry, char __user *buf, uint32_t count, co
         } else if (room == 0 && count > 0) {
             bytes_read = file_read_unwritable(ofd, at ? *at : ofd->offset);
         } else {
-            bytes_read = file_read_locked(ofd, buf, room, at ? *at : ofd->offset, &big);
+            bytes_read = file_read_locked(ofd, buf, room, at ? *at : ofd->offset);
         }
     }
     if (bytes_read > 0 && !at) {
@@ -10675,9 +10627,6 @@ static int32_t file_read(fd_entry_t *entry, char __user *buf, uint32_t count, co
     fd_ofd_unlock(ofd);
     if (bytes_read > 0) {
         desc_told(ofd, IN_ACCESS);
-    }
-    if (big) {
-        bkl_exit();
     }
     return bytes_read;
 }
@@ -19783,7 +19732,6 @@ static long iov_file_write(fd_entry_t *entry, uintptr_t addr, int count, long lo
         vfs_node_lock(&state.file);
     }
     state.append = append;
-    state.big = 0;
     state.lo = ~(uint64_t)0;
     state.hi = 0;
     rc = iov_file_refused(entry, iov, count, pos, wanted);
@@ -19804,7 +19752,6 @@ static long iov_file_write(fd_entry_t *entry, uintptr_t addr, int count, long lo
     if (rc > 0) {
         desc_told(ofd, IN_MODIFY);
     }
-    big_give(state.big);
     rc = write_synced(entry, rc, &state);
 out:
     kfree(iov);
@@ -19814,12 +19761,11 @@ out:
 /** Read the elements of the imported vector `iov` of `count` from the file
  * of `ofd`, whose description's lock the caller holds, at the description's
  * offset, which moves past the bytes read, for `pos` -1, or at `pos`, each
- * element where the one before it ended (`file_read_locked`), which sets
- * `*big` when it takes the big lock for the caller to give back. Return the
+ * element where the one before it ended (`file_read_locked`). Return the
  * bytes read, stopping at the first element not filled, or when none was
  * read 0 at the end of the file or the read's error. */
 static long iov_file_elements_read(struct open_file *ofd, const struct kernel_iovec *iov, int count,
-                                   long long pos, int *big)
+                                   long long pos)
 {
     uint64_t at = (uint64_t)pos;
     long total = 0;
@@ -19832,8 +19778,8 @@ static long iov_file_elements_read(struct open_file *ofd, const struct kernel_io
         if (len == 0) {
             continue;
         }
-        r = file_read_locked(ofd, (char __user *)iov[i].iov_base, len, pos == -1 ? ofd->offset : at,
-                             big);
+        r = file_read_locked(ofd, (char __user *)iov[i].iov_base, len,
+                             pos == -1 ? ofd->offset : at);
         if (r <= 0) {
             break;
         }
@@ -19850,16 +19796,15 @@ static long iov_file_elements_read(struct open_file *ofd, const struct kernel_io
 }
 
 /**
- * The part of `iov_file_read` under the description's lock of `entry`,
- * which it takes and drops, for the imported vector `iov` of `count`
- * elements and `wanted` bytes, whose first `room` bytes the caller can
- * write: -EINVAL when, at the shared offset (`pos` -1), the end passes
- * 2^63-1 (`rw_offset_end`); for an O_DIRECT read whose vector or offset
- * breaks the alignment rules, judged over the whole vector before an element
- * moves, `direct_read_refused`'s answer when it refuses; for no writable byte,
- * `file_read_unwritable`'s; otherwise the elements' read
- * (`iov_file_elements_read`). A read of a byte or more reports IN_ACCESS to
- * inotify. The big lock the read took is given back before the return.
+ * The part of `iov_file_read` under the description's lock of `entry`, which it
+ * takes and drops, for the imported vector `iov` of `count` elements and
+ * `wanted` bytes, whose first `room` bytes the caller can write: -EINVAL when,
+ * at the shared offset (`pos` -1), the end passes 2^63-1 (`rw_offset_end`); for
+ * an O_DIRECT read whose vector or offset breaks the alignment rules, judged
+ * over the whole vector before an element moves, `direct_read_refused`'s answer
+ * when it refuses; for no writable byte, `file_read_unwritable`'s; otherwise
+ * the elements' read (`iov_file_elements_read`). A read of a byte or more
+ * reports IN_ACCESS to inotify.
  */
 static long iov_file_read_locked(fd_entry_t *entry, const struct kernel_iovec *iov, int count,
                                  long long pos, uint32_t wanted, uint32_t room)
@@ -19867,7 +19812,6 @@ static long iov_file_read_locked(fd_entry_t *entry, const struct kernel_iovec *i
     struct open_file *ofd = entry->ofd;
     uint64_t at;
     int32_t answer;
-    int big = 0;
     long rc;
 
     fd_ofd_lock(ofd);
@@ -19880,14 +19824,11 @@ static long iov_file_read_locked(fd_entry_t *entry, const struct kernel_iovec *i
     } else if (room == 0) {
         rc = file_read_unwritable(ofd, pos == -1 ? ofd->offset : (uint64_t)pos);
     } else {
-        rc = iov_file_elements_read(ofd, iov, count, pos, &big);
+        rc = iov_file_elements_read(ofd, iov, count, pos);
     }
     fd_ofd_unlock(ofd);
     if (rc > 0) {
         desc_told(ofd, IN_ACCESS);
-    }
-    if (big) {
-        bkl_exit();
     }
     return rc;
 }
@@ -22435,8 +22376,53 @@ static int32_t unlink_root_name(const struct vfs_ref *parent, const char *leaf, 
     return vfs_unlink_name(parent->mnt, parent->node, leaf, 0);
 }
 
+/* What `unlink_locked` says of a removal that is to wait for files given to
+ * another volume (`vfs_removal_waits`). */
+#define UNLINK_WAITS 1
+
+/** Remove the name `leaf` of `parent`, on a type with the common rules, under
+ * the locks of the directory and the file: 0, a negative errno, CALL_AGAIN,
+ * or, with `ask` and nothing changed, UNLINK_WAITS. */
+static int32_t unlink_locked(const struct vfs_ref *parent, const char *leaf, int end,
+                             const struct vfs_stamp *st, int ask)
+{
+    struct vfs_ref victim;
+    int32_t rc;
+    int missing;
+
+    vfs_name_lock_changes(parent->mnt);
+    vfs_node_lock(parent);
+    rc = vfs_child_lock(parent, leaf, &victim);
+    missing = rc == -ENOENT;
+    if (rc == 0 || missing) {
+        rc = dir_recheck(parent, leaf, RECHECK_WRITE | RECHECK_MOUNT, st);
+    }
+    if (rc == 0 && end == PATH_END_SLASH) {
+        rc = leaf_dir_check(parent, leaf);
+        rc = rc == 0 ? -EISDIR : rc;
+    } else if (rc == 0) {
+        rc = missing ? 0 : cred_remove_ref(parent, leaf);
+        if (rc == 0) {
+            rc = walk_handoff(st);
+        }
+        if (rc == 0 && ask && !missing) {
+            rc = vfs_removal_waits(parent->mnt, parent->node, victim.node, leaf) ? UNLINK_WAITS : 0;
+        }
+        if (rc == 0) {
+            rc = vfs_unlink_name(parent->mnt, parent->node, leaf, missing);
+        }
+    }
+    vfs_child_unlock(&victim);
+    vfs_node_unlock(parent);
+    vfs_name_unlock_changes(parent->mnt);
+    return rc;
+}
+
 /** The body of `unlink_named` and of an unlink without the big lock: remove
- * the name `leaf` of `parent`, which is not a directory. */
+ * the name `leaf` of `parent`, which is not a directory. A file that its
+ * session may have copied to another volume goes once the copy is on the
+ * medium, which is waited for with no lock held, once a call
+ * (`vfs_given_write`). */
 static int32_t unlink_in(const struct vfs_ref *parent, const char *leaf, const char *path, int end,
                          const void *arg, const struct vfs_stamp *st)
 {
@@ -22454,31 +22440,11 @@ static int32_t unlink_in(const struct vfs_ref *parent, const char *leaf, const c
     } else if (mnt_is_root(vfs_mount_base(parent->mnt))) {
         rc = unlink_root_name(parent, leaf, end == PATH_END_SLASH, st);
     } else {
-        struct vfs_ref victim;
-        int missing;
-
-        vfs_name_lock_changes(parent->mnt);
-        vfs_node_lock(parent);
-        rc = vfs_child_lock(parent, leaf, &victim);
-        missing = rc == -ENOENT;
-        if (rc == 0 || missing) {
-            rc = dir_recheck(parent, leaf, RECHECK_WRITE | RECHECK_MOUNT, st);
+        rc = unlink_locked(parent, leaf, end, st, 1);
+        if (rc == UNLINK_WAITS) {
+            rc = vfs_given_write(parent->mnt);
+            rc = rc == 0 ? unlink_locked(parent, leaf, end, st, 0) : rc;
         }
-        if (rc == 0 && end == PATH_END_SLASH) {
-            rc = leaf_dir_check(parent, leaf);
-            rc = rc == 0 ? -EISDIR : rc;
-        } else if (rc == 0) {
-            rc = missing ? 0 : cred_remove_ref(parent, leaf);
-            if (rc == 0) {
-                rc = walk_handoff(st);
-            }
-            if (rc == 0) {
-                rc = vfs_unlink_name(parent->mnt, parent->node, leaf, missing);
-            }
-        }
-        vfs_child_unlock(&victim);
-        vfs_node_unlock(parent);
-        vfs_name_unlock_changes(parent->mnt);
     }
     return rc;
 }
@@ -22600,7 +22566,6 @@ static int32_t core_file_put(void *ctx, const void *buf, uint32_t len)
     struct core_file *cf = ctx;
     struct vfs_ref file;
     int32_t n;
-    int big;
 
     if (current_proc->sig_pending & KSIG_BIT(SIGKILL)) {
         return -EINTR;
@@ -22616,10 +22581,8 @@ static int32_t core_file_put(void *ctx, const void *buf, uint32_t len)
             return -EBUSY;
         }
         n = vfs_write(cf->ofd->vmnt, cf->ofd->fhandle, buf, len, cf->pos);
-        if (n > 0 && filemap_disk_mapped(cf->ofd->vmnt, cf->ofd->ino)) {
-            big = big_take();
+        if (n > 0) {
             filemap_disk_written(cf->ofd->vmnt, cf->ofd->ino, cf->pos, buf, (uint32_t)n);
-            big_give(big);
         }
         vfs_node_unlock(&file);
         vfs_write_unlock(&file);
