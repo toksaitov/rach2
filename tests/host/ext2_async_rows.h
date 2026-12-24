@@ -1626,17 +1626,18 @@ static void async_rename_had_row(void)
  * The same rename of a name the device never had, made since the last
  * sync, in a block not written since: the removal stays in the cache
  * (`name_unwritten`), so the rename writes nothing, and the sync after it
- * writes the table block with the raised count, then the root's block
- * once, with the new name alone, and the table block with the lowered
- * count after it. A stop after each of the sync's writes leaves no old
- * name, and no new one before the root's block is written; after it, the
- * new name's inode is in use with the count of the table block's last
- * write.
+ * writes the table block, then the root's block once, with the new name
+ * alone. The lowered count waits for no name, since the device never had the
+ * old one, so the table block's one write has it, or a write after the
+ * root's. A stop after each of the sync's writes leaves no old name, and no
+ * new one before the root's block is written; after it, the new name's inode
+ * is in use with the lowered count or still with the raised one, and with the
+ * lowered one after the sync.
  */
 static void async_rename_never_row(void)
 {
     uint64_t root = 0, table = 0;
-    int k, n, at_table, last_table, first, last, rc, ok;
+    int k, n, at_table, first, last, rc, ok;
 
     if (!rename_volume(0, &root, &table)) {
         return;
@@ -1648,7 +1649,6 @@ static void async_rename_never_row(void)
     rc = OPS->sync(&mnt);
     n = writes_made;
     at_table = first_write_of(table / 8);
-    last_table = last_write_of(table / 8);
     first = first_write_of(root);
     last = last_write_of(root);
     ok = ok && rc == 0 && !wlog_overflow && at_table >= 0 && first > at_table && last == first;
@@ -1671,12 +1671,13 @@ static void async_rename_never_row(void)
         (void)OPS->sync(&mnt);
         drop_as_crash();
         fflush(image);
-        ok = rename_names(k > first ? "new.txt" : 0, k > last_table ? "Links: 1" : "Links: 2");
+        ok = rename_names(k > first ? "new.txt" : 0, "Links: 1") ||
+             (k > first && k < n && rename_names("new.txt", "Links: 2"));
         if (!ok) {
             printf("  stopped after write %d of %d\n", k, n);
         }
         check(ok, "a stop of the sync after that rename leaves no old name, and the new one in "
-                  "use with the count the device has once the root's block is written");
+                  "use with no count below its names once the root's block is written");
     }
 }
 
