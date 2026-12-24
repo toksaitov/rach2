@@ -2588,7 +2588,8 @@ void i915_sysfs_register(struct drm_i915_private *i915);
 /**
  * First light whatever the command line says, as the fake chip's debugfs
  * file runs it on demand. The breadcrumb is polled; with the processor's
- * interrupts on, the user interrupt is taken by the handler.
+ * interrupts on, the user interrupt is taken by the handler. The caller
+ * holds the GEM lock, or binds the device, which no other thread reaches.
  *
  * @return 0, -EIO when the ring is not running, its submission is refused
  *         or the value read back is wrong, -ENOMEM, or -ETIME when the

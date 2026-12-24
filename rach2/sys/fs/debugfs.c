@@ -1094,7 +1094,7 @@ static void text_close(fd_entry_t *e)
 }
 
 static const struct file_ops text_ops = {text_read,  text_write, NULL,        NULL,
-                                         text_close, NULL,       text_llseek, 0};
+                                         text_close, NULL,       text_llseek, DEBUGFS_OPS_UNLOCKED};
 
 /** Bind the text file `n` to `e`: a `struct dfs_text` with no text yet.
  * 0, or -ENOMEM. */
@@ -1140,7 +1140,8 @@ static int32_t sw_sync_bind(fd_entry_t *e, int flags)
 }
 
 /* sync/sw_sync's operations until `sw_sync_open` replaces them. */
-static const struct file_ops sw_sync_unbound = {NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0};
+static const struct file_ops sw_sync_unbound = {NULL, NULL, NULL, NULL,
+                                                NULL, NULL, NULL, DEBUGFS_OPS_UNLOCKED};
 
 /** Emit the options that set ownership and mode of the debugfs root. */
 static void debugfs_options(const struct vfs_mount *mnt, vfs_option_emit emit, void *out)

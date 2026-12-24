@@ -8,6 +8,7 @@
 #include "autogroup.h"
 #include "balance.h"
 #include "fair.h"
+#include "mutex.h"
 #include "percpu.h"
 #include "process.h"
 #include "sched.h"
@@ -343,6 +344,11 @@ static int32_t server_show(void *data, char *buf, uint32_t cap)
     return (int32_t)o.len;
 }
 
+/* Held from the read of a fair server's pair to the set of it, so that a write
+ * of the runtime and one of the period at once keep both; Linux's
+ * sched_fair_server_write holds the run queue's lock over the two. */
+static struct mutex server_mutex = MUTEX_INIT_NAMED("fair_server_mutex");
+
 /**
  * Set the runtime or the period of processor N's fair server, as Linux's
  * `sched_fair_server_write` (kernel/sched/debug.c:344-402): the text is a
@@ -383,6 +389,7 @@ static int32_t server_store(void *data, const char __user *buf, uint32_t len)
     if (text[0] == '+' && n == 1u) {
         return -EINVAL;
     }
+    mutex_lock(&server_mutex);
     sched_fair_server((int)(at / 2u), &runtime, &period);
     if (at % 2u == SERVER_RUNTIME) {
         runtime = v;
@@ -390,6 +397,7 @@ static int32_t server_store(void *data, const char __user *buf, uint32_t len)
         period = v;
     }
     rc = sched_set_fair_server((int)(at / 2u), runtime, period);
+    mutex_unlock(&server_mutex);
     return rc != 0 ? rc : (int32_t)len;
 }
 

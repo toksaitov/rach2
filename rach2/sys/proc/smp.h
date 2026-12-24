@@ -124,16 +124,16 @@ int smp_cpu_count(void);
  */
 int smp_serialized(void);
 
-/** Answer the requests other processors left this one: stop for good, drop
- * a translation or every one, give up a page directory for the kernel's,
- * or run a function (`smp_call`). Called with interrupts off. */
+/** Answer the requests other processors left this one: stop for good in a
+ * panic, drop a translation or every one, give up a page directory for the
+ * kernel's, or run a function (`smp_call`). Called with interrupts off. */
 void smp_service(void);
 
 /** The interprocessor interrupt's handler, which the platform runs without
- * the big lock: it answers the requests in this processor's record
- * (`smp_service`), and reads the watched TSC's span where the tick kicked
- * this processor for it (`vclock_watch_cpu`). An interrupt sent only to
- * end an idle halt finds no request. */
+ * the big lock: it takes a stop, answers the requests in this processor's
+ * record (`smp_service`), and reads the watched TSC's span where the tick
+ * kicked this processor for it (`vclock_watch_cpu`). An interrupt sent only
+ * to end an idle halt finds no request. */
 void smp_ipi(void);
 
 /** End an idle wait on processor `cpu`, unless it is this one or not

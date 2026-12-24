@@ -41,13 +41,13 @@ int virtio_blk_init(void);
 void virtio_blk_start(void);
 
 /**
- * Do the work that waited for a process: let go of each removed disk that
- * was held at its removal and that nothing holds any more, so that its
- * number is free again, and read the capacity after a configuration change
- * whose interrupt could not read it. Returns at once when there is none.
- * In process context under the big lock, at the entry of a system call.
+ * Wait until a probe, a removal or the disks' work under way has ended, and
+ * keep every later one out for good, for `virtio_blk_shutdown`, which runs
+ * where nothing can sleep. Called once by `kernel_shutdown`, while the
+ * scheduler runs, or from the debug shell with it off, where a thread stopped
+ * inside is not waited for. The disks still take commands after it.
  */
-void virtio_blk_service(void);
+void virtio_blk_park(void);
 
 /**
  * Stop every disk for the machine's stop, as Linux's virtio bus resets
@@ -58,8 +58,8 @@ void virtio_blk_service(void);
  * buffer while the machine restarts. Each disk logs
  * `virtio-blk: NAME: shutdown: reset with no request in flight`, or what
  * was left unanswered. Every later command answers EIO. Called from
- * `kernel_shutdown` once the file systems are unmounted, before the
- * processors stop.
+ * `kernel_shutdown` once the file systems are unmounted and after
+ * `virtio_blk_park`, before the processors stop.
  */
 void virtio_blk_shutdown(void);
 

@@ -22,8 +22,11 @@
 #include "../klog.h"
 #include "../latency.h"
 #include "../mm/paging.h"
+#include "../proc/mutex.h"
 #include "../proc/percpu.h"
+#include "../proc/sched.h"
 #include "../proc/smp.h"
+#include "../proc/work.h"
 #include "../timer.h"
 #include "../udelay.h"
 #include "../virtio/virtio.h"
@@ -168,7 +171,8 @@ struct vblk_queue {
  * with the disk not dead, or counted in `pollers`, which the removal waits
  * for. The record is never freed: a disk that has gone keeps answering EIO
  * to whatever still names it, and the record serves a new device once
- * nothing holds the disk.
+ * nothing holds the disk. `used`, `up` and `gone` change under `vblk_mutex`,
+ * as does whose record it is.
  */
 struct vblk {
     struct spinlock lock;
@@ -182,7 +186,7 @@ struct vblk {
     volatile int dead;
     volatile int closed;       /* shutting down: no new command is taken */
     volatile int config_dirty; /* the configuration changed, and its read
-                                * waits for a process (`virtio_blk_service`) */
+                                * waits for a thread (`vblk_work`) */
     int config_poll;           /* no interrupt tells of a change: a polled
                                 * transfer reads the capacity first */
     uint32_t pollers;          /* callers inside the device: polled commands
@@ -215,10 +219,20 @@ struct vblk_cmd {
 static struct vblk vblks[VBLK_DISKS];
 static int vblk_registered; /* the driver is registered for later devices */
 
-/* Work waits for a process: a removed disk that something still held, or a
- * configuration change its interrupt could not read. Set anywhere, and
- * cleared by `virtio_blk_service` before it looks. */
-static volatile int vblk_waiting;
+/* Held over a probe, a removal and `vblk_work`, each whole, and for good by the
+ * shutdown (`virtio_blk_park`): whose record each of `vblks` is, and the order
+ * of the capacities a thread reads. No request takes it. Linux's virtblk_remove
+ * waits for its configuration work, and its disk goes at the last put. */
+static struct mutex vblk_mutex = MUTEX_INIT_NAMED("virtio_blk");
+
+/* What waits for a thread: a removed disk that something still held, and a
+ * configuration change its interrupt could not read. */
+static void vblk_work_run(struct work *work);
+static struct work vblk_work = WORK_INIT(vblk_work_run);
+
+/* How long after a look at a removed disk that is held comes the next, since
+ * no holder tells the driver of its end; `usb-storage` looks as often. */
+#define VBLK_HELD_NS 100000000
 
 /* Why the last bring-up step failed, for the line that reports it. */
 static const char *vblk_why = "";
@@ -1044,9 +1058,9 @@ static uint64_t vblk_capacity_set(struct vblk *vb, uint64_t sectors)
  * the transport goes, and a disk out of use or shutting down is not read.
  * On a transport whose configuration is register reads (`config_atomic`)
  * the read is under `vb`'s lock, so that two readers give the disk their
- * capacities in the order they read them; any other transport's read is a
- * process's, which the big lock orders. From the configuration's interrupt
- * or a polled transfer on such a transport, and from a process otherwise.
+ * capacities in the order they read them; any other transport's read is
+ * `vblk_work`'s, which `vblk_mutex` orders. From the configuration's interrupt
+ * or a polled transfer on such a transport, and from that work otherwise.
  */
 static void vblk_config_work(struct vblk *vb)
 {
@@ -1080,8 +1094,7 @@ static void vblk_config_work(struct vblk *vb)
 /**
  * The device's `config_changed`, from its interrupt: read the capacity
  * where the transport lets a handler read the configuration, and otherwise
- * leave the read to the next process that enters the kernel
- * (`virtio_blk_service`).
+ * leave the read to `vblk_work`.
  */
 static void vblk_config_changed(struct virtio_dev *d)
 {
@@ -1094,7 +1107,7 @@ static void vblk_config_changed(struct virtio_dev *d)
         vblk_config_work(vb);
     } else {
         vb->config_dirty = 1;
-        vblk_waiting = 1;
+        (void)work_queue(work_shared, &vblk_work);
     }
 }
 
@@ -1242,33 +1255,41 @@ static void vblk_kill(struct vblk *vb, const char *why)
 }
 
 /**
- * Whether anything still holds `vb`'s disk: a node open, a claim of a mount or
- * an area of swap, a request the device may answer, or a mount, a loop device
- * or a held or dirty block of the buffer cache on one of its views, as
- * `usbdisk_holds` counts a stick's.
+ * Whether anything still holds `vb`'s disk, whose device has gone: a node open,
+ * a claim of a mount or an area of swap, a mount, a loop device or a held or
+ * dirty block of the buffer cache on one of its views, or a request the device
+ * may answer, as `usbdisk_holds` counts a stick's. Each is looked at only once
+ * what could begin it anew was seen to have ended: nothing opens or claims a
+ * disk withdrawn, a claim ends after its mount has its record, a buffer is read
+ * or written for one of those, and a request is made for a buffer or an open.
+ * So no holder passes from a count not yet read to one already read.
  */
 static int vblk_disk_held(struct vblk *vb)
 {
     struct disk *d = vb->disk;
-    int k, held;
+    int k;
 
     if (!d) {
         return 0;
     }
-    held = disk_holds(d) + block_device_holds(&vb->bdev);
+    if (disk_holds(d)) {
+        return 1;
+    }
     for (k = -1; k < d->table.count; k++) {
         block_device_t *view = k < 0 ? &d->whole.part.device : &d->views[k].part.device;
 
-        held += vfs_device_holds(view) + bcache_device_holds(view) + block_device_holds(view);
+        if (vfs_device_holds(view) || bcache_device_holds(view) || block_device_holds(view)) {
+            return 1;
+        }
     }
-    return held;
+    return block_device_holds(&vb->bdev) != 0;
 }
 
 /**
  * Let go of the disk of `vb`, whose device has gone, once nothing holds
  * it: its number is free again and the record serves a new device. 1 when
  * the record is free, 0 while something holds the disk. In process
- * context, under the big lock.
+ * context, under `vblk_mutex`.
  */
 static int vblk_reclaim(struct vblk *vb)
 {
@@ -1311,8 +1332,8 @@ static void vblk_free_pages(struct vblk *vb)
  * as Linux's removal first ends its configuration work, the queues are
  * freed and the device given back. The disk's number is freed now when
  * nothing holds it; otherwise the disk stays, answering EIO, until its
- * last holder lets it go (`virtio_blk_service`). In process context, under
- * the big lock.
+ * last holder lets it go (`vblk_work_run`). In process context; it may
+ * sleep.
  */
 static void vblk_removed(struct virtio_dev *d)
 {
@@ -1323,6 +1344,7 @@ static void vblk_removed(struct virtio_dev *d)
     if (!vb) {
         return;
     }
+    mutex_lock(&vblk_mutex);
     vblk_kill(vb, "the device was removed");
     if (vb->disk) {
         disk_withdraw(vb->disk);
@@ -1354,19 +1376,23 @@ static void vblk_removed(struct virtio_dev *d)
     if (!vblk_reclaim(vb)) {
         klog(KLOG_INFO, "virtio-blk", "disk%d: held: released when its last holder lets go",
              vb->disk->number);
-        vblk_waiting = 1;
+        (void)work_delay(work_shared, &vblk_work, VBLK_HELD_NS);
     }
+    mutex_unlock(&vblk_mutex);
     virtio_put(d);
 }
 
-void virtio_blk_service(void)
+/**
+ * The function of `vblk_work`: let go of each removed disk that nothing holds
+ * any more, so that its number is free again, and read the capacity after a
+ * configuration change whose interrupt could not. While a removed disk is held
+ * it looks again after VBLK_HELD_NS.
+ */
+static void vblk_work_run(struct work *work)
 {
-    int i;
+    int i, held = 0;
 
-    if (!vblk_waiting) {
-        return;
-    }
-    vblk_waiting = 0;
+    mutex_lock(&vblk_mutex);
     for (i = 0; i < VBLK_DISKS; i++) {
         struct vblk *vb = &vblks[i];
 
@@ -1374,13 +1400,24 @@ void virtio_blk_service(void)
             continue;
         }
         if (vb->gone) {
-            if (!vblk_reclaim(vb)) {
-                vblk_waiting = 1;
-            }
+            held += !vblk_reclaim(vb);
         } else if (vb->config_dirty) {
             vb->config_dirty = 0;
             vblk_config_work(vb);
         }
+    }
+    mutex_unlock(&vblk_mutex);
+    if (held) {
+        (void)work_delay(work_shared, work, VBLK_HELD_NS);
+    }
+}
+
+void virtio_blk_park(void)
+{
+    if (sched_is_enabled()) {
+        mutex_lock(&vblk_mutex);
+    } else {
+        (void)mutex_trylock(&vblk_mutex); /* a holder never runs again */
     }
 }
 
@@ -1660,7 +1697,6 @@ static int vblk_bring_up(struct vblk *vb)
     vb->name[sizeof(vb->name) - 1] = '\0';
     vb->nqueues = vblk_queue_count(d);
     d->priv = vb;
-    d->irq_unlocked = 1;
     d->indirect_len = VBLK_TABLE_LEN;
     d->indirect_tables = VBLK_TABLES;
     d->config_changed = vblk_config_changed;
@@ -1732,7 +1768,7 @@ static void vblk_publish(struct vblk *vb)
 
 /** A record for a new device: one never used, or one whose device has gone
  * and whose disk nothing holds, which is released here if it was not yet;
- * NULL when all eight are taken. */
+ * NULL when all eight are taken. Under `vblk_mutex`, or at boot. */
 static struct vblk *vblk_record(void)
 {
     int i;
@@ -1780,15 +1816,14 @@ static void vblk_start_one(struct vblk *vb)
 }
 
 /**
- * Take device `d`, which the transport took after the boot's probe, as a
- * write to virtio-pci's `bind` gives it: the driver's probe of
- * `virtio_driver_register`. The disk is brought up, registered and its
- * table read, goes to its interrupts at once, since the boot's
- * `virtio_blk_start` has run, and then has its whole-disk window
- * published, `/dev/diskN`, as the boot publishes every disk's after their
- * start. 0, or -errno with `d` given back.
+ * Take device `d`, which the transport took after the boot's probe
+ * (`vblk_probe`). The disk is brought up, registered and its table read,
+ * goes to its interrupts at once, since the boot's `virtio_blk_start` has
+ * run, and then has its whole-disk window published, `/dev/diskN`, as the
+ * boot publishes every disk's after their start. 0, or -errno with `d` given
+ * back. Under `vblk_mutex`.
  */
-static int32_t vblk_probe(struct virtio_dev *d)
+static int32_t vblk_attach(struct virtio_dev *d)
 {
     struct vblk *vb = vblk_record();
     int rc;
@@ -1824,6 +1859,19 @@ static int32_t vblk_probe(struct virtio_dev *d)
     }
     virtio_driver_bound(d);
     return 0;
+}
+
+/** The driver's probe of `virtio_driver_register`, which a write to
+ * virtio-pci's `bind` calls: `vblk_attach`. It reads the disk's table, and so
+ * may sleep. */
+static int32_t vblk_probe(struct virtio_dev *d)
+{
+    int32_t rc;
+
+    mutex_lock(&vblk_mutex);
+    rc = vblk_attach(d);
+    mutex_unlock(&vblk_mutex);
+    return rc;
 }
 
 int virtio_blk_init(void)

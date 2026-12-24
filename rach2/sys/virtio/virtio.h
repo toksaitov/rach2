@@ -355,17 +355,12 @@ struct virtio_dev {
      * made over it and later calls virtio_put. NULL ignores it. */
     void (*removed)(struct virtio_dev *d);
     void *priv; /* the driver's */
-    /* Set by the driver before virtio_init when its queues' `done` and its
-     * `config_changed` take only locks of their own: virtio-pci then runs
-     * the device's MSI-X handlers without the big lock (ISR_UNLOCKED), and
-     * the INTx line's while each device on it says so. The other transports
-     * keep it. */
-    int irq_unlocked;
-    /* Set by such a driver whose `done` and `config_changed` run under a lock
-     * it shares with its other entries: `irq_lock` takes it before a handler
-     * reaps a queue or tells of a change, with interrupts off, and returns the
-     * flags for `irq_unlock`, which gives it back after. NULL for a driver
-     * whose functions take their own. */
+    /* A driver's `done` and `config_changed` run without the big lock, under
+     * locks of the driver's own. One whose two run under a lock it shares with
+     * its other entries sets these before virtio_init: `irq_lock` takes that
+     * lock before a handler reaps a queue or tells of a change, with interrupts
+     * off, and returns the flags for `irq_unlock`, which gives it back after.
+     * NULL for a driver whose functions take their own. */
     uint32_t (*irq_lock)(void);
     void (*irq_unlock)(uint32_t flags);
     /* The most bytes one dma_alloc gives, in whole pages that follow each

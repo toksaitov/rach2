@@ -505,7 +505,9 @@ static int word_is(const char *buf, uint32_t len, const char *w)
 
 /** Store `control` or `autosuspend_delay_ms`, as Linux's control_store and
  * autosuspend_delay_ms_store: "on" or "auto", or a number of milliseconds.
- * `len`, or -EINVAL. */
+ * `len`, or -EINVAL. A removal of the directory waits for a store, which may
+ * wait for a change of state under way; the owner stops the changes first
+ * (`pm_runtime_disable`), and a store after that finds the device awake. */
 static int32_t power_store(void *obj, int arg, const char *buf, uint32_t len)
 {
     struct pm_runtime *rpm = (struct pm_runtime *)obj;
@@ -530,8 +532,8 @@ static int32_t power_store(void *obj, int arg, const char *buf, uint32_t len)
 
 /* Linux's runtime attributes with their modes (drivers/base/power/sysfs.c). */
 static const struct sysfs_attr power_attrs[] = {
-    {"control", 0644u | SYSFS_SHOW_FREE, power_show, power_store},
-    {"autosuspend_delay_ms", 0644u | SYSFS_SHOW_FREE, power_show, power_store},
+    {"control", 0644u | SYSFS_SHOW_FREE | SYSFS_STORE_FREE, power_show, power_store},
+    {"autosuspend_delay_ms", 0644u | SYSFS_SHOW_FREE | SYSFS_STORE_FREE, power_show, power_store},
     {"runtime_status", 0444u | SYSFS_SHOW_FREE, power_show, NULL},
     {"runtime_active_time", 0444u | SYSFS_SHOW_FREE, power_show, NULL},
     {"runtime_suspended_time", 0444u | SYSFS_SHOW_FREE, power_show, NULL}};

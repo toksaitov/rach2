@@ -841,6 +841,12 @@ static void dest_screen(const struct klog_record *r)
  */
 static volatile unsigned int report_owner;
 
+/* The processor that stops the machine and wants the log for good
+ * (`klog_keep`), its number plus one, or 0. No other becomes the owner from
+ * then on: processors that log one record after another would else pass it
+ * among themselves for as long as they go on. */
+static volatile unsigned int klog_keeper;
+
 /* KLOG_REPORT_WAIT_MS in cycles of the time-stamp counter, counted at the
  * serial port's rate, faster than any processor's counter runs. */
 #define KLOG_REPORT_WAIT_CYCLES (KLOG_REPORT_WAIT_MS * 5000000UL)
@@ -849,9 +855,10 @@ static volatile unsigned int report_owner;
  * Take the report lock: KLOG_REPORT_LOCKED when taken; KLOG_REPORT_RING
  * when this processor holds it, as an interrupt of the holder finds it, or
  * when `bounded` and another held it for KLOG_REPORT_WAIT_MS;
- * KLOG_REPORT_PANIC when a panic finds it held by a processor the panic
- * has stopped. Only this processor writes its own number, so the first
- * reading cannot be stale for it.
+ * KLOG_REPORT_PANIC when a panic, or the processor that stops the machine
+ * (`klog_keep`), finds it held by a processor it has stopped. Only this
+ * processor writes its own number, so the first reading cannot be stale for
+ * it.
  */
 static int report_get(int bounded)
 {
@@ -863,7 +870,7 @@ static int report_get(int bounded)
     }
     start = arch_cycles();
     while (arch_atomic_cmpxchg(&report_owner, 0u, me) != 0u) {
-        if (k_panicking()) {
+        if (k_panicking() || klog_keeper == me) {
             return KLOG_REPORT_PANIC;
         }
         if (bounded && arch_cycles() - start >= (uint64_t)KLOG_REPORT_WAIT_CYCLES) {
@@ -1256,9 +1263,9 @@ static int klog_direct(int on)
 /**
  * Become the owner if there is none, or go one deeper as the owner, with
  * interrupts off; `klog_leave` ends it. 1 when in, and 0 when another
- * processor is, or in an NMI, which may have come in the middle of the
- * owner's work: the caller keeps its record for later. A panic goes in
- * whoever the owner was, since it has stopped the others.
+ * processor is, or keeps the log for good, or in an NMI, which may have come
+ * in the middle of the owner's work: the caller keeps its record for later. A
+ * panic goes in whoever the owner was, since it has stopped the others.
  */
 static int klog_enter(void)
 {
@@ -1268,7 +1275,8 @@ static int klog_enter(void)
         if (this_cpu()->in_nmi) {
             return 0;
         }
-        if (klog_owner != me && arch_atomic_cmpxchg(&klog_owner, 0u, me) != 0u) {
+        if (klog_owner != me && ((klog_keeper != 0u && klog_keeper != me) ||
+                                 arch_atomic_cmpxchg(&klog_owner, 0u, me) != 0u)) {
             return 0;
         }
     }
@@ -1359,13 +1367,16 @@ void klog_sync(void)
     }
 }
 
-/** The wait is as long as `smp_stop_others` gives a processor to stop. An
- * owner that has not left by then is stuck, and what it was writing stays
- * part written. */
+/** The owner leaves at the end of its delivery, and nobody follows it
+ * (`klog_keeper`). The wait is as long as `smp_stop_others` gives a processor
+ * to stop. An owner that has not left by then is stuck, and what it was writing
+ * stays part written; the port's lock, which it may hold for good, is passed
+ * over from then on (`report_get`). */
 void klog_keep(void)
 {
     uint32_t waited;
 
+    (void)arch_atomic_cmpxchg(&klog_keeper, 0u, arch_cpu_id() + 1u);
     for (waited = 0; !klog_enter(); waited += 10u) {
         if (waited >= 1000000u) {
             klog_owner = arch_cpu_id() + 1u;

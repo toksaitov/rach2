@@ -2224,13 +2224,24 @@ static int _krffs_on_disk;
    holds up ends well within it, and a dead disk's never does. */
 #define SHUTDOWN_WRITERS_MS 10000
 
-/** Flush the cache of a root nobody changes any more, waiting for the writes
- * the flusher or reclaim has in flight (`pc_sync_wait`), or passing over them
- * where scheduling is off, as in the debug shell, since the thread that made
- * one may never run again: 0, or what `pc_sync` answers. */
+/** Flush the cache of a root nobody changes any more and wait for the writes
+ * the flusher or reclaim has in flight, as `pc_sync_wait` does, but for
+ * SHUTDOWN_WRITERS_MS at most: the driver ends a write that its disk does not
+ * answer, after 30 s, and the flusher then tries the page again. Where
+ * scheduling is off, as in the debug shell, they are passed over, since the
+ * thread that made one may never run again. 0, or what `pc_sync` answers. */
 static int root_flush(void)
 {
-    return sched_is_enabled() ? pc_sync_wait() : pc_sync();
+    uint64_t end = tick_count() + MS_TO_TICKS(SHUTDOWN_WRITERS_MS);
+    int rc, failed = 0;
+    uint32_t seen;
+
+    do {
+        seen = pc_releases();
+        rc = pc_sync();
+        failed |= rc & PC_SYNC_FAILED;
+    } while ((rc & PC_SYNC_BUSY) && sched_is_enabled() && pc_wait_release_until(seen, end) == 0);
+    return failed | rc;
 }
 
 /**
@@ -2480,17 +2491,18 @@ static void shutdown_others(uint64_t deadline)
  * have put the cleared flag on the medium, so the next boot may or may not ask
  * for `fsck.krffs`.
  *
- * The big lock is taken next and kept to the end for the ports of a virtio
- * console, which only it guards, on a machine that has one; the page cache, the
- * USB stack, netconsole, the cards and the virtio disks have locks of their
- * own. It is taken while the scheduler runs, since a holder that waits would
- * never let it go after. Scheduling is disabled then, so that nothing else runs
- * on this processor: the timer does not switch away from a system call
- * (`in_syscall`), and `sched_disable` covers the debug shell and the kernel
- * threads, where it would. Between the unmount and `sched_disable` only the
- * wait for the USB thread's pass to end sleeps (`usb_thread_park`), after which
- * nothing serves a stick; without a root on a disk to unmount, the page cache
- * is flushed before it as well, so that what a stick is still owed reaches it.
+ * Scheduling is disabled then, so that nothing else runs on this processor:
+ * the timer does not switch away from a system call (`in_syscall`), and
+ * `sched_disable` covers the debug shell and the kernel threads, where it
+ * would. Between the unmount and `sched_disable` only three waits sleep: for
+ * the USB thread's pass to end (`usb_thread_park`), after which nothing serves
+ * a stick, and for a bind, a removal or the work of a virtio disk or a virtio
+ * console under way (`virtio_blk_park`, `virtio_console_park`), after which
+ * none begins, so that the last steps find their devices as they are. Without a
+ * root on a disk to unmount, the page cache is flushed before them as well, so
+ * that what a stick is still owed reaches it. What the last steps touch, the
+ * page cache, the USB stack, netconsole, the cards and the virtio devices, has
+ * locks of its own, and no step takes the big lock.
  *
  * The goodbye line is a log record and not a console line, so that it reaches
  * the serial port, the ring and netconsole, and the screen too on a boot that
@@ -2540,13 +2552,12 @@ void kernel_shutdown(int how)
     if (_krffs_on_disk && krffs_disk_mark_clean() == 0) {
         klog(KLOG_INFO, "shutdown", "clean unmount: dirty-mount flag cleared");
     }
-    if (virtio_console_present()) {
-        bkl_enter();
-    }
     if (!_krffs_on_disk && !root) {
         (void)pc_sync();
     }
     usb_thread_park();
+    virtio_blk_park();
+    virtio_console_park();
     sched_disable();
 
     if (root && !unmounted) {

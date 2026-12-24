@@ -773,12 +773,10 @@ static int64_t crc_data_llseek(fd_entry_t *e, int64_t offset, int whence)
     return -ESPIPE;
 }
 
-/* The entries are under the ring's lock, so no call needs the big one. */
+/* The entries are under the ring's lock, and the source is the driver's. */
 static const struct file_ops crc_data_ops = {
-    crc_data_read,   NULL,
-    crc_data_poll,   NULL,
-    crc_data_close,  NULL,
-    crc_data_llseek, FILE_OPS_POLL_UNLOCKED | FILE_OPS_READS_UNLOCKED | FILE_OPS_ENDS_UNLOCKED};
+    crc_data_read,  NULL, crc_data_poll,   NULL,
+    crc_data_close, NULL, crc_data_llseek, DEBUGFS_OPS_UNLOCKED | FILE_OPS_POLL_UNLOCKED};
 
 /* ------------------------------------------------------------------------
  * A connector's files, Linux's drm_debugfs_connector_add
@@ -825,7 +823,8 @@ static int32_t force_store(void *data, const char __user *buf, uint32_t len)
 }
 
 /** `edid_override`'s text, Linux's drm_edid_override_show: the override's
- * bytes, or nothing. */
+ * bytes, or nothing. Under the mode lock, as `edid_store`, which frees the
+ * bytes it replaces; Linux's takes the connector's edid_override_mutex. */
 static int32_t edid_show(void *data, char *buf, uint32_t cap)
 {
     const struct drm_connector *connector = (const struct drm_connector *)data;
@@ -834,9 +833,11 @@ static int32_t edid_show(void *data, char *buf, uint32_t cap)
     e.buf = buf;
     e.cap = cap;
     e.len = 0;
+    drm_modeset_lock_nointr(connector->dev);
     if (connector->edid_override) {
         emit_bytes(&e, (const char *)connector->edid_override, connector->edid_override_len);
     }
+    drm_modeset_unlock(connector->dev);
     return emit_end(&e);
 }
 
