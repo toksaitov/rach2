@@ -1216,13 +1216,6 @@ void vfs_name_dir(const struct vfs_name *name, struct vfs_ref *dir)
     (void)dir;
 }
 
-/** No row opens a /dev name, so none is asked about. */
-int devfs_opens_unlocked(const char *name)
-{
-    (void)name;
-    return 0;
-}
-
 /** No row opens a /dev name: -ENOENT. */
 int devfs_open(const char *name, int flags)
 {
@@ -2873,13 +2866,6 @@ static void refault_rows(void)
 const struct vfs_mount *vfs_mount_base(const struct vfs_mount *m)
 {
     return m;
-}
-
-/** Whether `m`'s type is read with a cached walk: as the type declares,
- * since no type of the model has a lookup under RCU. */
-int vfs_attrs_unlocked(const struct vfs_mount *m)
-{
-    return m->type->reads_unlocked;
 }
 
 /** The walk of a call on attributes, which no row makes: a miss. */
