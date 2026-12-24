@@ -17,10 +17,14 @@
  *
  * The table of the disks is these records with their windows, the nodes devfs
  * names the windows by, the loop devices' apart, and the claims of the mounts
- * (../fs/devfs.h). A change of it holds the big lock and `disks_lock`; a
- * reader holds either. A record is one of a fixed array and a driver keeps its
- * device's record for good, so what a reader copied stays readable when the
- * disk goes, and only the lock says of which disk it is.
+ * and the areas of swap (../fs/devfs.h). It is under `disks_lock`. A record is
+ * one of a fixed array and a driver keeps its device's record for good, so what
+ * a reader copied stays readable when the disk goes, and only the lock says of
+ * which disk it is. A disk is held by an open node of it (`opens`) and by a
+ * claim, each taken in the hold that finds the window present: while a disk has
+ * either, `disk_rescan` leaves its views in place and its driver does not let
+ * go of its record (`disk_holds`), and what the holder reads of the record, the
+ * window it has and the device, stays as it is without the lock.
  */
 
 #ifndef _DISK_H_
@@ -73,7 +77,7 @@ struct disk {
                                            * or the lag device over disk 0 */
     struct disk_window whole;             /* `/dev/diskN`, over `dev` */
     struct disk_window views[DISK_PARTS]; /* view `i` of `table.parts[i]` */
-    int opens;                            /* descriptors open on its nodes */
+    int opens;                            /* descriptions open on its nodes */
     int removable; /* a stick: its whole window is always published, and it may go */
     int released;  /* gone and let go of; the number is free */
     /* The range the raw writer holds on this disk, while `writer_held`. */
@@ -106,8 +110,13 @@ struct disk *disk_register(block_device_t *dev, const char *transport, int locat
 struct disk *disk_register_stick(block_device_t *dev, int location, const struct disk_stick *stick);
 
 /** `d` has gone: hide its nodes, and wake kueventd to tell. The record stays
- * while something holds the disk (`disk_release`). */
+ * while something holds the disk (`disk_release`), and nothing new does, since
+ * no window of it is found. */
 void disk_withdraw(struct disk *d);
+
+/** What holds `d` in the table: its open nodes and the claims on its ranges,
+ * which begin before a mount has its record and an area of swap is on. */
+int disk_holds(const struct disk *d);
 
 /**
  * Let go of `d`: a disk that has gone and that nothing holds. Its number is
@@ -132,11 +141,12 @@ void disks_unlock(uint32_t flags);
 const char *disk_table_name(const struct disk *d);
 
 /** Disk `n`, or NULL when there is none; a released disk is NULL too. Under
- * the big lock or `disks_lock`, as is every use of what it returns. */
+ * `disks_lock`, as is every use of what it returns, but where the boot and the
+ * drivers bring the disks up. */
 struct disk *disk_at(int n);
 
-/** The disk whose medium `dev` is or stands on, or NULL. Under the big lock
- * or `disks_lock`. */
+/** The disk whose medium `dev` is or stands on, or NULL. Under `disks_lock`,
+ * but at boot. */
 struct disk *disk_of(block_device_t *dev);
 
 /** How many disks are registered. */
@@ -167,12 +177,13 @@ int disk_scan_by(struct disk *d, block_device_t *backing, part_read_fn read);
  * Read `d`'s table again, for a table rewritten under a running system
  * (`BLKRRPART`).
  *
- * Refused with `-EBUSY` while a range of the disk is claimed by a mount or a
- * node of the disk is open by anyone but the caller, because a view that
- * moved under a mount would corrupt its file system; the caller holds one
- * descriptor, the whole-disk node it asked through. A scan under way is
- * waited for before the disk is judged, since a view it published may have
- * been mounted meanwhile.
+ * Refused with `-EBUSY` while a range of the disk is claimed, by a mount or an
+ * area of swap, or a node of the disk is open by anyone but the caller, because
+ * a view that moved under a mount would corrupt its file system; the caller
+ * holds one descriptor, the whole-disk node it asked through. The disk is
+ * judged in the hold of `disks_lock` that takes its views out of use, once a
+ * scan under way has ended, since a view it published may have been mounted
+ * meanwhile.
  *
  * @return 0 after the scan, or `-EIO` when the first sector would not read,
  *         which leaves the disk with no partitions and its views withdrawn: a

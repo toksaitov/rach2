@@ -1254,13 +1254,10 @@ static void vblk_kill(struct vblk *vb, const char *why)
 }
 
 /**
- * Whether anything still holds `vb`'s disk, whose device has gone: a node open,
- * a mount, a loop device or a held block of the buffer cache on one of its
- * views, or a request the device may answer, as `usbdisk_holds` counts a
- * stick's. Each is looked at only once what could begin it anew was seen to
- * have ended: nothing opens or mounts a disk withdrawn, a buffer is read or
- * written for one of those, and a request is made for a buffer or an open. So
- * no holder passes from a count not yet read to one already read.
+ * Whether anything still holds `vb`'s disk: a node open, a claim of a mount or
+ * an area of swap, a request the device may answer, or a mount, a loop device
+ * or a held or dirty block of the buffer cache on one of its views, as
+ * `usbdisk_holds` counts a stick's.
  */
 static int vblk_disk_held(struct vblk *vb)
 {
@@ -1270,9 +1267,7 @@ static int vblk_disk_held(struct vblk *vb)
     if (!d) {
         return 0;
     }
-    if (d->opens) {
-        return 1;
-    }
+    held = disk_holds(d) + block_device_holds(&vb->bdev);
     for (k = -1; k < d->table.count; k++) {
         block_device_t *view = k < 0 ? &d->whole.part.device : &d->views[k].part.device;
 

@@ -2898,25 +2898,20 @@ static int ext2_root_at(block_device_t *disk, uint64_t start, uint64_t count)
  */
 static int ext2_root_mount(block_device_t *disk, uint64_t start, uint64_t count, const char *path)
 {
-    struct block_device *view, *backing;
-    uint64_t first, span;
+    struct block_device *view;
     int claim, rc;
 
-    rc = devfs_window_of(path, &view, &backing, &first, &span);
+    rc = devfs_window_claim(path, &view, &claim);
     if (rc != 0) {
-        klog(KLOG_ERR, "ext2", "root: %s is not published", path);
-        return -1;
-    }
-    claim = devfs_claim(backing, first, first + span - 1);
-    if (claim < 0) {
-        klog(KLOG_ERR, "ext2", "root: %s is claimed", path);
+        klog(KLOG_ERR, "ext2", rc == -EBUSY ? "root: %s is claimed" : "root: %s is not published",
+             path);
         return -1;
     }
     block_partition_init(&_ext2_root_part, disk, start, count);
     devfs_window_alias(view, &_ext2_root_part.device);
     rc = vfs_init_root(&vfs_ext2_type, &_ext2_root_part.device, path, claim);
     if (rc != 0) {
-        devfs_release_claim(claim);
+        devfs_window_release(view, claim);
         klog(KLOG_ERR, "ext2", "root: %s refused", path);
         return -1;
     }
@@ -3592,7 +3587,7 @@ static int init_root_image(void)
              index);
         return -1;
     }
-    dev = loop_attached_at(index);
+    dev = loop_mount_hold(index); /* for good: the root is never unmounted */
     if (!dev || ext2_root_at(dev, 0, dev->sector_count) != 1) {
         klog(KLOG_ERR, "root", "image: %s on %s has no ext2 file system this kernel mounts", path,
              part);

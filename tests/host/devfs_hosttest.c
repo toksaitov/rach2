@@ -267,6 +267,19 @@ block_device_t *loop_node_device(int index, int write, int32_t *err)
     return 0;
 }
 
+/** No loop device is attached at `index`, so a mount holds none. */
+block_device_t *loop_mount_hold(int index)
+{
+    (void)index;
+    return 0;
+}
+
+/** Nothing to let go of: no mount holds a loop device. */
+void loop_mount_drop(block_device_t *device)
+{
+    (void)device;
+}
+
 /** No row passes a descriptor to a loop ioctl: -EBADF. */
 int fd_peek_hold(const struct process *p, int fd, struct fd_entry *out)
 {
