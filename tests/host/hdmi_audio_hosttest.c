@@ -1145,11 +1145,6 @@ int64_t rtc_monotonic_ns(void)
     return now_ns;
 }
 
-uint64_t arch_cycles(void)
-{
-    return 0;
-}
-
 uint8_t pci_read_config8(uint8_t bus, uint8_t device, uint8_t function, uint8_t offset)
 {
     (void)bus;

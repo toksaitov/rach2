@@ -3172,11 +3172,6 @@ int64_t rtc_monotonic_ns(void)
 {
     return (int64_t)kernel_ticks * TICK_NS;
 }
-/** No cycles are counted here. */
-uint64_t arch_cycles(void)
-{
-    return 0;
-}
 /** The tick count, whole. */
 uint64_t tick_count(void)
 {

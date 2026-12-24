@@ -1236,12 +1236,6 @@ int64_t rtc_monotonic_ns(void)
     return (int64_t)now_ms * 1000000;
 }
 
-/** No cycles are counted here. */
-uint64_t arch_cycles(void)
-{
-    return 0;
-}
-
 /** The boot processor. */
 uint32_t vtd_hw_apic_id(void)
 {
