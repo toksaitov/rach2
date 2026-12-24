@@ -470,6 +470,7 @@ static void bkl_acquire(struct percpu *cpu)
             break;
         }
         smp_service();
+        (void)smp_stop_nmi(); /* a stop, since no spinlock is held here */
         arch_relax();
         if (spins < BKL_CLAIM_AFTER) {
             spins++;
@@ -2533,14 +2534,18 @@ static void smp_stop_here(struct percpu *cpu)
 }
 
 /**
- * A stop is final. A TLB request is answered by dropping the page's
- * translation, or all of them, and then clearing the word, which is what
- * the sender waits for; the processor does not go on with a translation it
- * was asked to drop, since the sender frees the page once it sees the word
- * clear. A barrier request is answered by the locked exchange that clears
- * it, a full barrier, after a serializing instruction when it asks for one.
- * A function to run is answered by clearing it after a full barrier, so the
- * sender sees all the function wrote once it sees the slot clear.
+ * A stop is final, and only a panic's is taken here: this may be the wait for
+ * a spinlock by a processor that holds another, or has its place in the
+ * lock's queue, and the panic alone goes on past a lock that is never let go.
+ * A power off's waits for the interrupt (`smp_ipi`). A TLB request is
+ * answered by dropping the page's translation, or all of them, and then
+ * clearing the word, which is what the sender waits for; the processor does
+ * not go on with a translation it was asked to drop, since the sender frees
+ * the page once it sees the word clear. A barrier request is answered by the
+ * locked exchange that clears it, a full barrier, after a serializing
+ * instruction when it asks for one. A function to run is answered by clearing
+ * it after a full barrier, so the sender sees all the function wrote once it
+ * sees the slot clear.
  * A turn of a wait with interrupts off is also the watchdog's
  * (`watchdog_wait`).
  */
@@ -2550,7 +2555,7 @@ void smp_service(void)
 
     watchdog_wait();
 
-    if (cpu->stop_request) {
+    if (cpu->stop_request && k_panicking()) {
         smp_stop_here(cpu);
     }
     if (cpu->tlb_request) {
@@ -2585,8 +2590,16 @@ void smp_service(void)
     }
 }
 
+/** A stop is taken here, as Linux's `sysvec_reboot` takes it: what the
+ * interrupt came into had interrupts on, and so holds no spinlock that the
+ * processor which goes on would wait for. */
 void smp_ipi(void)
 {
+    struct percpu *cpu = this_cpu();
+
+    if (cpu->stop_request) {
+        smp_stop_here(cpu);
+    }
     smp_service();
     vclock_watch_cpu();
 }
@@ -2644,10 +2657,10 @@ static void tlb_wait(void)
 /**
  * A processor that runs one of the `n` spaces of `dirs` is in user mode, in
  * the kernel with interrupts on, or spinning with them off and answering
- * requests: each answers. While this one waits it answers its own requests,
- * a stop among them. Taking `ipi_lock`, whose exchange is a full barrier,
- * orders the caller's changes to the entries before the reads of each
- * processor's `space` and `current`: a processor that loads a space after
+ * requests: each answers. While this one waits it answers its own requests.
+ * Taking `ipi_lock`, whose exchange is a full barrier, orders the caller's
+ * changes to the entries before the reads of each processor's `space` and
+ * `current`: a processor that loads a space after
  * the read does so with a write of CR3, which serializes, and its walks see
  * the new entries. With `n` -1 every processor online but this one is asked,
  * whatever it runs.
@@ -2848,8 +2861,9 @@ void smp_kernel_mapping_changed(void)
 
 /* How long a stop waits for the processors asked to take it by the
  * interprocessor interrupt, which one with its interrupts off takes when it
- * next turns them on or spins in a lock; and then for those sent the NMI,
- * as Linux's `native_stop_other_cpus` waits (arch/x86/kernel/smp.c). */
+ * next turns them on, having let its spinlocks go, or, in a panic, when it
+ * spins in a lock; and then for those sent the NMI, as Linux's
+ * `native_stop_other_cpus` waits (arch/x86/kernel/smp.c). */
 #define STOP_WAIT_US     1000000u
 #define STOP_NMI_WAIT_US 10000u
 
