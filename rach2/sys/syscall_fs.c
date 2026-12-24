@@ -3707,7 +3707,7 @@ static int32_t name_change_from_user(int dirfd, const char __user *upath, name_c
                                      int32_t (*locked)(const char *path, int end, const void *arg),
                                      const void *arg)
 {
-    char *raw, *path;
+    char *raw = NULL, *path;
     int32_t rc = upath ? user_text(upath, &raw) : -EFAULT;
     int end, big;
 
@@ -7519,7 +7519,7 @@ static void open_record_parent(struct open_file *ofd, const char *name)
     char *page = NULL, *copy;
     char leaf[VFS_NAME_MAX + 1];
     struct vfs_mount *mnt;
-    uint64_t dir_ino, ino;
+    uint64_t dir_ino = 0, ino;
     uint32_t len;
     int rc, big;
 
@@ -7719,7 +7719,7 @@ static int32_t attr_change_unlocked(int dirfd, char *raw, int follow, attr_chang
 static int32_t attr_change_from_user(int dirfd, const char __user *upath, int follow,
                                      attr_change_t change, attr_locked_t locked, const void *arg)
 {
-    char *raw, *path;
+    char *raw = NULL, *path;
     int32_t rc = upath ? user_text(upath, &raw) : -EFAULT;
     int dir, big;
 
@@ -12465,7 +12465,7 @@ static int32_t dir_from_user(const char __user *upath,
                              int32_t (*locked)(char *path))
 {
     struct file_walk w;
-    char *raw, *path;
+    char *raw = NULL, *path;
     int32_t rc = upath ? user_text(upath, &raw) : -EFAULT;
     int tries, big;
 
@@ -15303,7 +15303,7 @@ static int32_t statfs_unlocked(const char *raw, struct user_statfs __user *out)
 
 long ksys_statfs(const char __user *upath, struct user_statfs __user *out)
 {
-    char *raw, *path;
+    char *raw = NULL, *path;
     int dir, big;
     int32_t rc = upath ? user_text(upath, &raw) : -EFAULT;
 
@@ -18981,7 +18981,7 @@ static int32_t truncate_unlocked(const char *raw, long long length)
  * (`truncate_path`), both from one copy of the path. 0 or a negative errno. */
 long ksys_truncate(const char __user *upath, long long length)
 {
-    char *raw, *path;
+    char *raw = NULL, *path;
     int dir, big;
     int32_t rc;
 
@@ -19175,6 +19175,7 @@ static int32_t link_in(const struct vfs_ref *src, const struct name_walk *to, co
     if (rc != 0) {
         return rc;
     }
+    st.mode = 0;
     if (parent->mnt != src->mnt) {
         rc = -EXDEV;
     } else if (vfs_synth_vpath(src->mnt, src->node) || mnt_is_root(src->mnt)) {

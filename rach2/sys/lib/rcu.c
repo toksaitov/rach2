@@ -11,6 +11,7 @@
 #include "../proc/sched.h"
 #include "../proc/smp.h"
 #include "../proc/wait_queue.h"
+#include "../rtc.h"
 #include "../timer.h"
 #endif
 
@@ -31,41 +32,58 @@ union rcu_count {
 
 static union rcu_count rcu_counts[NR_CPUS];
 
+/* The callbacks one batch runs at most; the number waiting on a processor
+ * past which its batches have no limit but RCU_BATCH_NS, and the number at
+ * which the limit is back: Linux's `blimit`, `qhimark` and `qlowmark`
+ * (kernel/rcu/tree.c:416-422). Past RCU_QOVLD, its `qovld`, where Linux
+ * presses every processor for a quiescent state, a thread that queues one
+ * more waits for the grace period. A batch of a long list runs one part in
+ * 1 << RCU_DIVISOR of it at least, Linux's `rcu_divisor`. */
+#define RCU_BLIMIT   10u
+#define RCU_QHIMARK  10000u
+#define RCU_QOVLD    (2u * RCU_QHIMARK)
+#define RCU_QLOWMARK 100u
+#define RCU_DIVISOR  7
+
+/* How long a batch of more than RCU_TIMED callbacks runs at most, in
+ * nanoseconds, looked at every 32nd: Linux's `rcu_resched_ns`. */
+#define RCU_BATCH_NS 3000000
+#define RCU_TIMED    100u
+
+/* Callbacks in the order they were queued. */
+struct rcu_list {
+    struct rcu_head *head, *last;
+    unsigned int count;
+};
+
 /*
- * A processor's callbacks, two lists in the order they were queued: `next`,
- * queued since the grace period under way began, which wait for the next
- * one to begin, and `wait`, those of the grace period under way, as Linux's
- * RCU_NEXT_TAIL and RCU_WAIT_TAIL segments. `lock` guards both; `call_rcu`
- * takes it on its own processor and the grace-period thread on each in
- * turn. `snap` and `watched` are the thread's alone: the count the grace
- * period began with, and whether the grace period still waits for the
- * processor.
+ * A processor's callbacks: `next`, queued since the grace period under way
+ * began, which wait for the next one to begin, `wait`, those of the grace
+ * period under way, and `done`, those whose grace period has ended, as
+ * Linux's RCU_NEXT_TAIL, RCU_WAIT_TAIL and RCU_DONE_TAIL segments. `lock`
+ * guards the lists, `queued`, `most` and `running`: `call_rcu` takes it on
+ * its own processor, the grace-period thread on each in turn, and whoever
+ * runs a batch.
  */
 struct rcu_cpu {
     struct spinlock lock;
-    struct rcu_head *next, *next_last;
-    struct rcu_head *wait, *wait_last;
+    struct rcu_list next, wait, done;
+    unsigned int queued; /* on the lists, or in the batch that runs */
+    unsigned int most;   /* RCU_BLIMIT, or RCU_QHIMARK past that many */
+    int running;         /* a batch runs, whose callbacks are off `done` */
+    /* The grace-period thread's alone: the count the grace period began
+     * with, and whether it still waits for the processor. */
     unsigned int snap;
     int watched;
-};
+#ifndef RACH2_HOSTTEST
+    wait_queue_t wq; /* the processor's thread, while `done` is empty */
+#endif
+} __attribute__((aligned(64)));
 
 static struct rcu_cpu rcu_cpus[NR_CPUS];
 
 /* The grace periods ended, which only the grace-period thread counts. */
 static volatile uint32_t gp_done;
-
-/* Callbacks queued or running on the grace-period thread. */
-static volatile unsigned int pending;
-
-/** Add `delta` to the callback count across all processors. */
-static void pending_add(int delta)
-{
-    unsigned int old;
-
-    do {
-        old = pending;
-    } while (arch_atomic_cmpxchg(&pending, old, old + (unsigned int)delta) != old);
-}
 
 /** A full barrier: a locked exchange, as `mb_here` in proc/membarrier.c. */
 static void rcu_mb(void)
@@ -112,60 +130,88 @@ uint32_t rcu_gp_completed(void)
     return gp_done;
 }
 
+/** The sum over the processors, each read without its lock. A callback
+ * counts until its batch has ended, so a sum of 0 says that all have
+ * returned. */
 uint32_t rcu_callbacks_pending(void)
 {
-    return pending;
+    uint32_t n = 0;
+    int c;
+
+    for (c = 0; c < NR_CPUS; c++) {
+        n += *(volatile unsigned int *)&rcu_cpus[c].queued;
+    }
+    return n;
 }
 
-/** Append the list from `first` to `last` to the list `*head`..`*tail`. */
-static void list_join(struct rcu_head **head, struct rcu_head **tail, struct rcu_head *first,
-                      struct rcu_head *last)
+/** Append the callbacks of `from` to `to` and leave `from` empty. */
+static void list_join(struct rcu_list *to, struct rcu_list *from)
 {
-    if (!first) {
+    if (!from->head) {
         return;
     }
-    if (*tail) {
-        (*tail)->next = first;
+    if (to->head) {
+        to->last->next = from->head;
     } else {
-        *head = first;
+        to->head = from->head;
     }
-    *tail = last;
+    to->last = from->last;
+    to->count += from->count;
+    from->head = NULL;
+    from->last = NULL;
+    from->count = 0;
 }
 
 #ifndef RACH2_HOSTTEST
-static void gp_kick(int hurry);
+static void gp_kick(int hurry, int many);
 #else
 /** The host tests run the grace periods themselves. */
-static void gp_kick(int hurry)
+static void gp_kick(int hurry, int many)
 {
     (void)hurry;
+    (void)many;
 }
 #endif
 
-/** Queue `head` on the running processor with `func` to call. */
-static void callback_queue(struct rcu_head *head, void (*func)(struct rcu_head *head))
+/**
+ * Queue `head` on the running processor with `func` to call, and wake the
+ * grace-period thread, at once with `hurry`. The callback that makes the
+ * processor's more than RCU_QHIMARK takes the limit off its batches and
+ * hurries the grace period, as Linux's `call_rcu_core` does
+ * (kernel/rcu/tree.c:3024-3037).
+ */
+static void callback_queue(struct rcu_head *head, void (*func)(struct rcu_head *head), int hurry)
 {
     struct rcu_cpu *c = &rcu_cpus[arch_cpu_id()];
+    struct rcu_list one;
+    int many = 0;
     uint32_t flags;
 
     head->func = func;
     head->next = NULL;
+    one.head = head;
+    one.last = head;
+    one.count = 1;
     flags = spin_lock_irqsave(&c->lock);
-    list_join(&c->next, &c->next_last, head, head);
-    pending_add(1); /* a full barrier between the list and `gp_kick`'s look */
+    list_join(&c->next, &one);
+    c->queued++;
+    if (c->queued > RCU_QHIMARK) {
+        hurry |= c->most != RCU_QHIMARK;
+        c->most = RCU_QHIMARK;
+        many = c->done.head != NULL || c->queued > RCU_QOVLD;
+    }
     spin_unlock_irqrestore(&c->lock, flags);
+    gp_kick(hurry, many);
 }
 
 void call_rcu(struct rcu_head *head, void (*func)(struct rcu_head *head))
 {
-    callback_queue(head, func);
-    gp_kick(0);
+    callback_queue(head, func, 0);
 }
 
 void call_rcu_hurry(struct rcu_head *head, void (*func)(struct rcu_head *head))
 {
-    callback_queue(head, func);
-    gp_kick(1);
+    callback_queue(head, func, 1);
 }
 
 /**
@@ -183,12 +229,8 @@ int rcu_gp_begin(void)
         struct rcu_cpu *r = &rcu_cpus[c];
         uint32_t flags = spin_lock_irqsave(&r->lock);
 
-        if (r->next) {
-            list_join(&r->wait, &r->wait_last, r->next, r->next_last);
-            r->next = NULL;
-            r->next_last = NULL;
-            any = 1;
-        }
+        any |= r->next.head != NULL;
+        list_join(&r->wait, &r->next);
         spin_unlock_irqrestore(&r->lock, flags);
     }
     if (!any) {
@@ -231,13 +273,98 @@ int rcu_gp_ended(void)
     return 1;
 }
 
+/** Whether a batch has run until `until`, a time of the monotonic clock, or
+ * has no such limit, 0. A host test has no clock. */
+static int batch_late(int64_t until)
+{
+#ifdef RACH2_HOSTTEST
+    (void)until;
+    return 0;
+#else
+    return until != 0 && rtc_monotonic_ns() >= until;
+#endif
+}
+
+/** The time at which a batch that begins now is late. */
+static int64_t batch_until(void)
+{
+#ifdef RACH2_HOSTTEST
+    return 0;
+#else
+    return rtc_monotonic_ns() + RCU_BATCH_NS;
+#endif
+}
+
 /**
- * Every processor's list is run, an offline processor's too, so a callback
- * queued on a processor that went offline is not lost, as Linux moves such
- * a processor's callbacks to a live one (`rcutree_migrate_callbacks`,
- * kernel/rcu/tree.c:5248). The
- * barrier orders the frees after the counts' reads that ended the grace
- * period.
+ * Run a batch of the callbacks of `r` whose grace period has ended, Linux's
+ * `rcu_do_batch` (kernel/rcu/tree.c:2528): `most` of them, or more of a long
+ * list, for RCU_BATCH_NS at most, in process context with no lock held. The
+ * rest goes back before those that came meanwhile, and a second caller
+ * leaves at once, so that they run in their order. It does not sleep.
+ */
+static void batch_run(struct rcu_cpu *r)
+{
+    struct rcu_list mine;
+    unsigned int most, ran = 0;
+    int64_t until = 0;
+    uint32_t flags = spin_lock_irqsave(&r->lock);
+
+    if (r->running || !r->done.head) {
+        spin_unlock_irqrestore(&r->lock, flags);
+        return;
+    }
+    mine = r->done;
+    r->done.head = NULL;
+    r->done.last = NULL;
+    r->done.count = 0;
+    r->running = 1;
+    most = mine.count >> RCU_DIVISOR;
+    most = most > r->most ? most : r->most;
+    spin_unlock_irqrestore(&r->lock, flags);
+    if (most > RCU_TIMED) {
+        until = batch_until();
+    }
+    while (mine.head && ran < most && (ran % 32u != 31u || !batch_late(until))) {
+        struct rcu_head *h = mine.head;
+
+        mine.head = h->next;
+        h->func(h);
+        ran++;
+    }
+    mine.count -= ran;
+    flags = spin_lock_irqsave(&r->lock);
+    if (mine.head) {
+        list_join(&mine, &r->done);
+        r->done = mine;
+    }
+    r->running = 0;
+    r->queued -= ran;
+    if (r->queued <= RCU_QLOWMARK) {
+        r->most = RCU_BLIMIT;
+    }
+    spin_unlock_irqrestore(&r->lock, flags);
+}
+
+/** Have the callbacks run that a grace period has just given `r`: by its
+ * processor's thread, or here in a host test, which has none. */
+static void batch_start(struct rcu_cpu *r)
+{
+#ifndef RACH2_HOSTTEST
+    wq_wake(&r->wq, 0);
+#else
+    while (r->done.head) {
+        batch_run(r);
+    }
+#endif
+}
+
+/**
+ * The callbacks of a processor that went offline go to the caller's, so that
+ * none is lost, as Linux moves such a processor's callbacks to a live one
+ * (`rcutree_migrate_callbacks`, kernel/rcu/tree.c:5248). A processor that had
+ * none in the grace period is not woken, so that an idle one stays in its
+ * halt. The barrier orders the frees after the counts' reads that ended the
+ * grace period.
  */
 void rcu_gp_finish(void)
 {
@@ -247,17 +374,31 @@ void rcu_gp_finish(void)
     gp_done++;
     for (c = 0; c < NR_CPUS; c++) {
         struct rcu_cpu *r = &rcu_cpus[c];
-        struct rcu_head *h, *n;
+        struct rcu_list ended;
         uint32_t flags = spin_lock_irqsave(&r->lock);
+        int ready;
 
-        h = r->wait;
-        r->wait = NULL;
-        r->wait_last = NULL;
+        ended = r->wait;
+        r->wait.head = NULL;
+        r->wait.last = NULL;
+        r->wait.count = 0;
+        if (!cpu_table[c].online) {
+            list_join(&r->done, &ended);
+            ended = r->done;
+            r->done.head = NULL;
+            r->done.last = NULL;
+            r->done.count = 0;
+            r->queued -= ended.count;
+            spin_unlock(&r->lock);
+            r = &rcu_cpus[arch_cpu_id()];
+            spin_lock(&r->lock);
+            r->queued += ended.count;
+        }
+        ready = ended.head != NULL;
+        list_join(&r->done, &ended);
         spin_unlock_irqrestore(&r->lock, flags);
-        for (; h; h = n) {
-            n = h->next;
-            h->func(h);
-            pending_add(-1);
+        if (ready) {
+            batch_start(r);
         }
     }
 }
@@ -277,30 +418,26 @@ static volatile unsigned int gp_asleep;
  * without waiting for the tick. */
 static volatile unsigned int gp_hurry;
 
-/* The callbacks that may wait before a thread that queues one more waits for
- * a grace period itself: Linux's `qhimark`, past which its processors run
- * their callbacks without a limit (kernel/rcu/tree.c:419). Here one thread
- * runs them all, and the makers of four processors outrun it. */
-#define RCU_MANY 10000u
-
 /** Wake the grace-period thread for a callback just queued: always with
- * `hurry`, and otherwise for the first one after it went to sleep. With
- * RCU_MANY waiting, a callback no sleeper waits for also sends its thread to
- * `rcu_throttle` at its return to user mode. The grace-period thread finds
+ * `hurry`, and otherwise for the first one after it went to sleep. It finds
  * every later callback itself, since it looks at the lists again before it
- * sleeps.
- * The thread stores `gp_asleep` and the caller its callback, each with a full
- * barrier before it looks at the other's, so that one of the two sees the
- * other's. */
-static void gp_kick(int hurry)
+ * sleeps. With `many` on the processor the thread that queued one more sees
+ * to them at its return to user mode (`rcu_relieve`).
+ * The grace-period thread stores `gp_asleep` and the caller its callback,
+ * each with a full barrier before it looks at the other's, so that one of the
+ * two sees the other's. */
+static void gp_kick(int hurry, int many)
 {
     if (!gp_thread) {
         return;
     }
+    if (many) {
+        proc_work_set(current_proc, WORK_RCU);
+    }
     if (hurry) {
         (void)arch_atomic_xchg(&gp_hurry, 1);
-    } else if (pending > RCU_MANY) {
-        proc_work_set(current_proc, WORK_RCU);
+    } else {
+        rcu_mb();
     }
     if (hurry || (gp_asleep && arch_atomic_xchg(&gp_asleep, 0))) {
         wq_wake(&gp_wait, 0);
@@ -316,7 +453,7 @@ static int gp_wanted(void *arg)
 
     (void)arg;
     for (c = 0; c < NR_CPUS; c++) {
-        if (*(struct rcu_head *const volatile *)&rcu_cpus[c].next) {
+        if (*(struct rcu_head *const volatile *)&rcu_cpus[c].next.head) {
             return 1;
         }
     }
@@ -351,19 +488,19 @@ static void gp_sleep_tick(wq_cond_fn due)
 
 /**
  * The grace-period thread, Linux's `rcu_gp_kthread` (kernel/rcu/tree.c:2229):
- * sleep until a callback is queued, begin a grace period at the next tick, look
- * at each tick whether it has ended, and run its callbacks. The wait for the
- * tick gathers the callbacks of a program that makes and removes files, one or
- * two a call, which would otherwise wake the thread for each, as Linux's
- * `call_rcu` leaves the start of a grace period to the tick
- * (`rcu_sched_clock_irq`, kernel/rcu/tree.c:2654); a callback of
- * `call_rcu_hurry` ends the wait. No step needs the big lock. Its own sleeps
- * are its processor's quiescent states, and so is the point just after it
- * begins a grace period: the thread is in no read section, and no other thread
- * can be in one on its processor, since none is switched out inside one. With
- * one processor online, or the others idle, the grace period then ends at once,
- * as Linux's `rcu_blocking_is_gp` takes the caller's own context for the grace
- * period on one processor.
+ * sleep until a callback is queued, begin a grace period at the next tick,
+ * look at each tick whether it has ended, and give its callbacks to their
+ * processors' threads. The wait for the tick gathers the callbacks of a
+ * program that makes and removes files, one or two a call, which would
+ * otherwise wake the thread for each, as Linux's `call_rcu` leaves the start
+ * of a grace period to the tick (`rcu_sched_clock_irq`,
+ * kernel/rcu/tree.c:2654); a callback of `call_rcu_hurry` ends the wait. No
+ * step needs the big lock. Its own sleeps are its processor's quiescent states,
+ * and so is the point just after it begins a grace period: the thread is in no
+ * read section, and no other thread can be in one on its processor, since none
+ * is switched out inside one. With one processor online, or the others idle,
+ * the grace period then ends at once, as Linux's `rcu_blocking_is_gp` takes the
+ * caller's own context for the grace period on one processor.
  */
 static void gp_main(void)
 {
@@ -386,6 +523,31 @@ static void gp_main(void)
             gp_sleep_tick(gp_tick_due);
         }
         rcu_gp_finish();
+    }
+}
+
+/** Whether callbacks of the processor `arg` are ready to run. */
+static int batch_ready(void *arg)
+{
+    return *(struct rcu_head *const volatile *)&((struct rcu_cpu *)arg)->done.head != NULL;
+}
+
+/**
+ * A processor's own thread, which runs the callbacks queued there, as Linux's
+ * `rcuc/N` does where its softirq does not (`rcu_cpu_kthread`,
+ * kernel/rcu/tree.c). It lets others in after each batch.
+ */
+static void batch_main(void)
+{
+    struct rcu_cpu *r = current_proc->kthread_data;
+
+    arch_irq_enable();
+    for (;;) {
+        (void)wq_wait_event_idle(&r->wq, batch_ready, r);
+        while (batch_ready(r)) {
+            batch_run(r);
+            sched_service_point();
+        }
     }
 }
 
@@ -433,51 +595,58 @@ void synchronize_rcu(void)
     }
 }
 
-/** With one processor too the wait is for the callbacks, which its
- * grace-period thread runs only when the makers let it. */
-void rcu_throttle(void)
+/**
+ * What the batch leaves wakes the processor's thread, which may have found
+ * `done` empty while the batch ran and gone to sleep. The wait is for a grace
+ * period that comes late, as when the host of a virtual machine holds a
+ * processor back: no batch can free anything then, and the kernel's heap,
+ * whose size has a bound here, would fill.
+ */
+void rcu_relieve(void)
 {
-    if (pending > RCU_MANY) {
+    struct rcu_cpu *r = &rcu_cpus[arch_cpu_id()];
+
+    if (!batch_ready(r) && r->queued > RCU_QOVLD) {
         sync_wait();
+        return;
+    }
+    batch_run(r);
+    if (batch_ready(r)) {
+        wq_wake(&r->wq, 0);
     }
 }
 
 #endif /* !RACH2_HOSTTEST */
 
-/** The thread is made as the lockup detector's are (watchdog.c); a boot
- * that cannot make it stops, since no callback would ever run. */
+/** The threads are made ready before the first program runs; a boot that
+ * cannot make them stops, since no callback would ever run. */
 void rcu_init(void)
 {
     int c;
 #ifndef RACH2_HOSTTEST
-    process_t *p;
-    uintptr_t base;
-    uint32_t flags;
+    char name[] = "rcuc/00";
 #endif
 
     for (c = 0; c < NR_CPUS; c++) {
         spin_lock_init(&rcu_cpus[c].lock, "rcu_cpu->lock");
+        rcu_cpus[c].most = RCU_BLIMIT;
     }
 #ifndef RACH2_HOSTTEST
-    wait_queue_init(&gp_wait);
-    flags = kirq_save();
-    base = kstack_alloc();
-    p = base ? alloc_process() : NULL;
-    if (!p) {
-        if (base) {
-            kstack_free(base + KERNEL_STACK_SIZE);
+    for (c = 0; c < NR_CPUS; c++) {
+        wait_queue_init(&rcu_cpus[c].wq);
+        if (!cpu_table[c].online) {
+            continue;
         }
-        kirq_restore(flags);
+        name[5] = (char)(c < 10 ? '0' + c : '0' + c / 10);
+        name[6] = (char)(c < 10 ? 0 : '0' + c % 10);
+        if (!kthread_create_on_cpu(name, batch_main, &rcu_cpus[c], c)) {
+            k_panic("rcu: rcuc: no record or stack for a processor's thread");
+        }
+    }
+    wait_queue_init(&gp_wait);
+    gp_thread = kthread_create("rcu_sched", gp_main);
+    if (!gp_thread) {
         k_panic("rcu: rcu_sched: no record or stack for it");
     }
-    p->kernel_stack = base + KERNEL_STACK_SIZE;
-    p->space_root = 0;
-    p->page_dir = NULL;
-    p->parent_pid = 0;
-    proc_set_comm(p, "rcu_sched");
-    setup_process_stack(p, gp_main);
-    gp_thread = p;
-    sched_make_ready(p);
-    kirq_restore(flags);
 #endif
 }
