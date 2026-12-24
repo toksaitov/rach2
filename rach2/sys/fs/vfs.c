@@ -2803,25 +2803,19 @@ int vfs_dir_entry(struct vfs_mount *mnt, const void *node, uint64_t *dir_ino, ch
     return 0;
 }
 
-/** `cached_take` of a mount that the caller judged. */
-static int cached_enter(struct vfs_mount *mnt, void *node, struct vfs_ref *cur)
-{
-    if (vfs_enter(mnt) != 0) {
-        return WALK_AGAIN;
-    }
-    mnt->type->ops->hold(mount_base(mnt), node);
-    cur->mnt = mnt;
-    cur->node = node;
-    return 0;
-}
-
 /** Enter `mnt` and hold `node` on it for a walk without the big lock, into
  * `cur`, when the walk may stand there: 0, or WALK_AGAIN with nothing taken.
  * The caller holds a lock or a hold that keeps both while this runs, and may
  * hold a spinlock: nothing here sleeps. */
 static int cached_take(struct vfs_mount *mnt, void *node, struct vfs_ref *cur)
 {
-    return mnt && node && walk_starts(mnt, node) ? cached_enter(mnt, node, cur) : WALK_AGAIN;
+    if (!mnt || !node || !walk_starts(mnt, node) || vfs_enter(mnt) != 0) {
+        return WALK_AGAIN;
+    }
+    mnt->type->ops->hold(mount_base(mnt), node);
+    cur->mnt = mnt;
+    cur->node = node;
+    return 0;
 }
 
 /** Whether `mnt` with its node `node` is the root directory of the KRFFS boot
@@ -2983,11 +2977,7 @@ static void *cached_hop_node(struct vfs_mount *root, const char *comp, uint32_t 
     return found;
 }
 
-/* How a walk without the big lock moves onto a mount (`cached_reach`). */
-#define REACH_HELD 1 /* it holds where it stands, and holds the root too */
-#define REACH_ENDS 2 /* its path ends there, so that it may stand on /proc */
-
-static int cached_cross(struct vfs_ref *cur, int how);
+static int cached_cross(struct vfs_ref *cur, int held);
 
 /**
  * The first step of a walk without the big lock from `root`, the root
@@ -3040,7 +3030,7 @@ static int cached_hop(struct vfs_mount *root, const char **path, struct vfs_ref 
     if (rc != 0) {
         return WALK_AGAIN;
     }
-    if (stacked && cached_cross(cur, REACH_HELD) != 0) {
+    if (stacked && cached_cross(cur, 1) != 0) {
         cached_put(cur->mnt, cur->node);
         vfs_leave(cur->mnt);
         return WALK_AGAIN;
@@ -3058,25 +3048,20 @@ static int cached_stands(const struct vfs_ref *at)
 }
 
 /** Move onto the root of `mnt`, found under a lock or in an RCU read section
- * that keeps the record, into `next`: entered and held with REACH_HELD in `how`
- * (`cached_enter`), and only looked at otherwise. With REACH_ENDS the root of a
- * mount of /proc serves too: its names need the big lock, and the path has none
- * left. 0, or WALK_AGAIN with nothing taken for a mount the walk may not stand
- * on, one being made or unmounted among them. */
-static int cached_reach(struct vfs_mount *mnt, int how, struct vfs_ref *next)
+ * that keeps the record, into `next`: entered and held with `held` set
+ * (`cached_take`), and only looked at otherwise. 0, or WALK_AGAIN with
+ * nothing taken for a mount the walk may not stand on, one being made or
+ * unmounted among them. */
+static int cached_reach(struct vfs_mount *mnt, int held, struct vfs_ref *next)
 {
     void *root = rcu_dereference(void, mnt->root);
-    int ends = (how & REACH_ENDS) && mnt->type == &vfs_procfs_type;
 
-    if (!root || !(ends || walk_starts(mnt, root))) {
-        return WALK_AGAIN;
-    }
-    if (how & REACH_HELD) {
-        return cached_enter(mnt, root, next);
+    if (held) {
+        return cached_take(mnt, root, next);
     }
     next->mnt = mnt;
     next->node = root;
-    return *(volatile const int *)&mnt->state == VFS_ACTIVE ? 0 : WALK_AGAIN;
+    return cached_stands(next) ? 0 : WALK_AGAIN;
 }
 
 /**
@@ -3085,17 +3070,17 @@ static int cached_reach(struct vfs_mount *mnt, int how, struct vfs_ref *next)
  * Linux's `__follow_mount_rcu` does (fs/namei.c:1521-1563). The mount is found
  * on the chain of the hash for its parent and node (`mount_chain`), as
  * `mount_covering` finds it, with no lock: the read section keeps the records
- * of the chain, and with REACH_HELD in `how`, for a walk that holds `cur`, the
- * one it moves to stays because it is entered (`cached_reach`). A chain that
- * changed meanwhile, or an empty one, is no answer until the places' sequence
- * has been checked. 0, with `cur` where a path through this place arrives; or
+ * of the chain, and with `held` set, for a walk that holds `cur`, the one it
+ * moves to stays because it is entered (`cached_reach`). A chain that changed
+ * meanwhile, or an empty one, is no answer until the places' sequence has been
+ * checked. 0, with `cur` where a path through this place arrives; or
  * WALK_AGAIN, with `cur` on the last mount reached, for a mount the walk may
- * not stand on, one that is going among them, and for two that the caller's
+ * not stand on, one being unmounted among them, and for two that the caller's
  * namespace sees, between which `mount_covering` chooses under the big lock.
- * The caller checks that sequence before using the answer. With REACH_HELD it
- * may sleep, to drop a hold it moved off (`cached_put`).
+ * The caller checks that sequence before using the answer. With `held` it may
+ * sleep, to drop a hold it moved off (`cached_put`).
  */
-static int cached_cross(struct vfs_ref *cur, int how)
+static int cached_cross(struct vfs_ref *cur, int held)
 {
     for (;;) {
         struct vfs_mount *m, *over = NULL;
@@ -3113,13 +3098,13 @@ static int cached_cross(struct vfs_ref *cur, int how)
             over = m;
         }
         if (over && rc == 0) {
-            rc = cached_reach(over, how, &next);
+            rc = cached_reach(over, held, &next);
         }
         rcu_read_unlock();
         if (rc != 0 || !over) {
             return rc;
         }
-        if (how & REACH_HELD) {
+        if (held) {
             cached_put(cur->mnt, cur->node);
             vfs_leave(cur->mnt);
         }
@@ -3272,19 +3257,13 @@ static __inline__ void walk_dots_push(struct walk *w)
 
 /** Enter the mount of `at` and hold its node, both found in the caller's RCU
  * read section, as Linux's `legitimize_path` does (fs/namei.c:768): 1, or 0
- * with nothing taken for a mount being unmounted or a node that is going. A
- * node of /proc is the root of the mount (REACH_ENDS), which holds it while it
- * is entered. */
+ * with nothing taken for a mount being unmounted or a node that is going. */
 static int walk_grab(const struct vfs_ref *at)
 {
-    const struct vfs_ops *ops = at->mnt->type->ops;
-
     if (vfs_enter(at->mnt) != 0) {
         return 0;
     }
-    if (at->mnt->type == &vfs_procfs_type) {
-        ops->hold(mount_base(at->mnt), at->node);
-    } else if (!ops->hold_unless_gone(mount_base(at->mnt), at->node)) {
+    if (!at->mnt->type->ops->hold_unless_gone(mount_base(at->mnt), at->node)) {
         vfs_leave(at->mnt);
         return 0;
     }
@@ -3479,18 +3458,6 @@ static int walk_cross_big(struct walk *w)
     return rc;
 }
 
-/** How the walk, not under the big lock, moves onto a mount (`cached_reach`).
- * Its path ends there when nothing of it is left, and the root of a mount of
- * /proc then serves a caller that asks for a place to mount or unmount at,
- * which uses the root without the big lock. */
-static __inline__ int walk_reach(const struct walk *w)
-{
-    int ends = *w->p == '\0' && (w->flags & VFS_WALK_MOUNT) && !(w->flags & VFS_WALK_PARENT) &&
-               !w->cached && !w->kept_big;
-
-    return (w->mode == WALK_KEEPS ? REACH_HELD : 0) | (ends ? REACH_ENDS : 0);
-}
-
 /**
  * Move the walk, on a node it has just arrived at, onto the root of the mount
  * that covers it, and on through each mount over that root in turn, as Linux's
@@ -3500,7 +3467,7 @@ static __inline__ int walk_reach(const struct walk *w)
  */
 static __inline__ int walk_cross(struct walk *w)
 {
-    if (w->mode != WALK_BIG && cached_cross(&w->cur, walk_reach(w)) == 0) {
+    if (w->mode != WALK_BIG && cached_cross(&w->cur, w->mode == WALK_KEEPS) == 0) {
         return 0;
     }
     return walk_cross_big(w);

@@ -6513,11 +6513,8 @@ static int synth_mount_of(const struct vfs_mount *m, uint64_t dev)
            (m->type == &vfs_sysfs_type && dev == SYSFS_FSID);
 }
 
-/* A descriptor that is on no mount, such as a pipe, is asked for without the
- * big lock, and its device leaves before the walk, as does a node whose mount
- * the caller holds as the hint. The walk needs the lock,
- * under which a record stays in its slot, and passes by a mount that is not
- * active: one being made has no files yet. */
+/* The walk does not sleep, so that a record it finds stays, and passes by a
+ * mount that is not active: one being made has no files yet. */
 uint32_t procfs_synth_mount_id(uint64_t dev, const struct vfs_mount *hint)
 {
     uint32_t id = 0;
@@ -6528,10 +6525,6 @@ uint32_t procfs_synth_mount_id(uint64_t dev, const struct vfs_mount *hint)
     }
     if (hint && synth_mount_of(hint, dev)) {
         return procfs_mount_id(hint);
-    }
-    big = !bkl_held();
-    if (big) {
-        bkl_enter();
     }
     for (j = 0; id == 0 && j < vfs_mount_slots(); j++) {
         const struct vfs_mount *m = vfs_mount_at(j);
@@ -14354,7 +14347,7 @@ static int procfs_gen_text(struct procfs_text *t, const struct vpath *vp, int pi
 static int procfs_render(struct procfs_text *t, const struct vpath *vp, int pid, int *key,
                          const struct mount_view *view)
 {
-    int big = (view || procfs_text_big(vp)) && !bkl_held();
+    int big = !view && procfs_text_big(vp) && !bkl_held();
     int len;
 
     if (big) {

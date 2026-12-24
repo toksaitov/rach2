@@ -167,7 +167,8 @@ struct utsns {
     char domainname[65];
 };
 
-/** Held for the store of a host or domain name and for the copy of both. */
+/** Guards the names of every UTS namespace, as Linux's uts_sem does: a
+ * sethostname writes one beside a uname that copies it (`uts_names`). */
 extern struct spinlock uts_lock;
 
 struct ipcns {

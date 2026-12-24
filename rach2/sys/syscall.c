@@ -3557,10 +3557,6 @@ struct kernel_utsname {
     char domainname[65];
 };
 
-/* Guards the names of every UTS namespace, as Linux's uts_sem does: a
- * sethostname writes one beside a uname that copies it. */
-static struct spinlock uts_lock = SPINLOCK_INIT_NAMED("uts");
-
 void uts_names(const struct utsns *ns, char *host, char *domain)
 {
     uint32_t flags = spin_lock_irqsave(&uts_lock);

@@ -1785,7 +1785,6 @@ static struct nsset *nsset_copy(const struct nsset *from, uint32_t flags, struct
                                 struct pidns *active, uint32_t uid, int32_t *err)
 {
     struct nsset *s = kzalloc(sizeof(*s));
-    uint32_t irq;
 
     if (!s) {
         *err = -ENOMEM;
