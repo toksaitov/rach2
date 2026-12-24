@@ -551,11 +551,13 @@ class Judge:
 
 def half_cut(reader, ino):
     """Whether orphan `ino` is a file with a name that a truncation was taking
-    the end from and whose extents fill blocks of their own. e2fsprogs 1.47.4
-    stops at such a block once it has freed it, when there are several
-    (dev-log/95-ext4/upstream.md), so the truncation is Linux's to end."""
-    _, _, links, ptrs, _, _ = reader.inode(ino)
-    return links != 0 and isinstance(ptrs, volume.Extents) and ptrs[1] >> 16 != 0
+    the end from, and one that e2fsprogs 1.47.4 damages when it ends it
+    (dev-log/95-ext4/upstream.md), so that the truncation is Linux's to end:
+    a file with a block of attributes, which it takes from the file, or one
+    whose extents fill blocks of their own, where it stops at such a block
+    once it has freed it, when there are several."""
+    _, _, links, ptrs, _, acl = reader.inode(ino)
+    return links != 0 and (acl != 0 or isinstance(ptrs, volume.Extents) and ptrs[1] >> 16 != 0)
 
 
 def read_files(run, img, cut, want):
