@@ -23,7 +23,7 @@
  * fuzz-deps: tests/host/compat/fd_flat.c tests/host/compat/bkl_none.c
  * fuzz-deps: tests/host/compat/mutex_none.c tests/host/compat/walkseq_host.c
  * fuzz-deps: tests/host/compat/hrtimer_host.c
- * fuzz-deps: tests/host/compat/work_host.c
+ * fuzz-deps: tests/host/compat/work_host.c tests/host/compat/rcu_none.c
  *
  * The kernel's own sources are linked whole, each its own unit, and vkms
  * is included here, so that the harness reaches its composer and clock.
