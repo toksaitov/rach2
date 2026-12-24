@@ -966,7 +966,8 @@ void vfs_mount_get(struct vfs_mount *mnt)
  * (`vfs_mount_unsee`), after which its maker looks for mounts to reap: either
  * this finds the mount unseen, or that finds nothing holding it. A mount that
  * a namespace sees is not summed, as Linux's `mntput_no_expire` does not
- * (fs/namespace.c:1405-1430).
+ * (fs/namespace.c:1405-1430). One with mounts on it is left to the caller's
+ * look under the tree lock, since those may not keep it (`mount_loose`).
  */
 int vfs_mount_put(struct vfs_mount *mnt)
 {
@@ -974,7 +975,8 @@ int vfs_mount_put(struct vfs_mount *mnt)
 
     rcu_read_lock();
     mount_count_add(&mount_line(mnt)->given, 1);
-    last = vfs_mount_unseen(mnt) && vfs_mount_refs(mnt) == 0;
+    last = vfs_mount_unseen(mnt) &&
+           (*(struct vfs_mount *const volatile *)&mnt->children || vfs_mount_refs(mnt) == 0);
     rcu_read_unlock();
     return last;
 }
@@ -1436,17 +1438,19 @@ static const char *path_last(const char *path)
  * The name a nameless mount is entered by from its parent's root directory:
  * its recorded path below its parent's, such as "shm" for /dev/shm, or
  * "kernel/debug", of more than one name, for /sys/kernel/debug inside /sys;
- * the last component of its path when that is not below its parent's. A caller
- * without the big lock is where `mount_in_view` says.
+ * the last component of its path when that is not below its parent's, or its
+ * parent has ended. A caller without the big lock is where `mount_in_view`
+ * says.
  */
 static const char *mount_entry_name(const struct vfs_mount *m)
 {
     const struct vfs_mount *parent = rcu_dereference(const struct vfs_mount, m->parent);
-    const char *above = rcu_dereference(const char, parent->covered_path);
+    const char *above = parent ? rcu_dereference(const char, parent->covered_path) : "/";
     const char *path = rcu_dereference(const char, m->covered_path);
     uint32_t pl = above[0] == '/' && above[1] == '\0' ? 0 : (uint32_t)k_strlen(above);
 
-    return path_under(path, above, pl) && path[pl + 1] != '\0' ? path + pl + 1 : path_last(path);
+    return parent && path_under(path, above, pl) && path[pl + 1] != '\0' ? path + pl + 1
+                                                                         : path_last(path);
 }
 
 /** Whether a nameless mount's entry name has more than one name in it. */
@@ -2446,11 +2450,14 @@ static void walk_name_text(struct walk_name *wn, const char *p, const char *end)
 static int nameless_up(const struct vfs_mount *m, struct walk_name *wn, const char **p,
                        const char **last_comp, char **linkpath, char **target)
 {
-    const char *entry = mount_entry_name(m);
-    uint32_t up = (uint32_t)k_strlen(entry);
-    const char *c;
+    const char *entry, *c;
+    uint32_t up;
     int rc;
 
+    rcu_read_lock(); /* the parent of a detached mount may end meanwhile */
+    entry = mount_entry_name(m);
+    rcu_read_unlock();
+    up = (uint32_t)k_strlen(entry);
     while (up > 0 && entry[up - 1] != '/') {
         up--;
     }
@@ -7212,23 +7219,28 @@ static int rename_guarded(struct vfs_mount *mnt, void *olddir, const char *oldna
 /** Whether `c`, a slot of the table, is a mount over a node of the file
  * system `base` shows, one being made or unmounted too, whose place a rename
  * there may move. A record off the hash has given back its hold on the node
- * (`mount_remove`). */
+ * (`mount_remove`). Under the tree lock; or for a first look in a read section
+ * of RCU, beside which the end of the parent takes `c` off it
+ * (`mounts_off`). */
 static int place_on(const struct vfs_mount *c, const struct vfs_mount *base)
 {
-    return c && c->hash_at && mount_base(c->parent) == base;
+    const struct vfs_mount *parent = c ? rcu_dereference(const struct vfs_mount, c->parent) : NULL;
+
+    return parent && c->hash_at && vfs_mount_base(parent) == base;
 }
 
-/** Whether a mount covers a node of the file system `base` shows. */
+/** Whether a mount covers a node of the file system `base` shows, by a first
+ * look for a caller without the tree lock. */
 static int places_on(const struct vfs_mount *base)
 {
-    int i;
+    int i, on = 0;
 
-    for (i = 0; i < vfs_mount_slots(); i++) {
-        if (place_on(vfs_mount_at(i), base)) {
-            return 1;
-        }
+    rcu_read_lock();
+    for (i = 0; i < vfs_mount_slots() && !on; i++) {
+        on = place_on(vfs_mount_at(i), base);
     }
-    return 0;
+    rcu_read_unlock();
+    return on;
 }
 
 /** Whether mount `d` is `c` or a mount below it in the tree. */
@@ -7320,7 +7332,10 @@ static int places_pass(const struct vfs_mount *base, char *now)
         struct vfs_ref at;
         int rc;
 
-        if (!place_on(vfs_mount_at(i), base) || !place_hold(i, base, &at)) {
+        rcu_read_lock();
+        rc = place_on(vfs_mount_at(i), base);
+        rcu_read_unlock();
+        if (!rc || !place_hold(i, base, &at)) {
             continue;
         }
         rc = vfs_node_path(at.mnt, at.node, now, VFS_COVERED_PATH_MAX);
@@ -13093,7 +13108,36 @@ static int umount_force(struct vfs_mount *m)
 }
 
 static int unmount_mount(struct vfs_mount *m, uint32_t nr);
-static int detached_free(const struct vfs_mount *m);
+
+/** How many of the references of `m` are those of mounts on it that have left
+ * the view (`loose`). They do not keep it, as on Linux no mount counts on its
+ * parent and the end of the parent takes them off (`mntput_no_expire`,
+ * fs/namespace.c). `*ending` gets one of them that a thread is ending, which
+ * needs `m` until it has let go of its place there, or NULL. Under the tree
+ * lock, or for a look that decides nothing in a read section of RCU. */
+static uint32_t mount_loose(const struct vfs_mount *m, struct vfs_mount **ending)
+{
+    struct vfs_mount *c = rcu_dereference(struct vfs_mount, m->children);
+    uint32_t n = 0;
+
+    *ending = NULL;
+    for (; c; c = rcu_dereference(struct vfs_mount, c->sibling)) {
+        if (c->loose && c->on_parent) {
+            *ending = c->state != VFS_ACTIVE ? c : *ending;
+            n++;
+        }
+    }
+    return n;
+}
+
+/** Whether something keeps `m`: a reference that is not of a loose mount on it,
+ * or one of those that is being ended. Where `mount_loose` says. */
+static int mount_kept(const struct vfs_mount *m)
+{
+    struct vfs_mount *ending;
+
+    return vfs_mount_refs(m) != mount_loose(m, &ending) || ending;
+}
 
 /* The number of the last umount2(2) that took a mount from view (`taken_by`).
  * Under the tree lock. */
@@ -13112,39 +13156,48 @@ static void volume_note(struct vfs_mount *m, uint32_t nr)
     }
 }
 
-/** Whether the mount `m`, out of every view, is being ended or has nothing left
- * that keeps it but the operations on it. Under the tree lock. */
-static int mount_going(const struct vfs_mount *m)
+/** The mount whose end that of `m` waits for: `m` itself, when it is out of
+ * every view and is being ended or nothing but the operations on it and `binds`
+ * binds keep it; a mount on it that a thread is ending, but for one that may
+ * wait for a server that is gone; or NULL when something else keeps it. Under
+ * the tree lock. */
+static struct vfs_mount *mount_last(struct vfs_mount *m, uint32_t binds)
 {
-    return detached_free(m) || (m->state == VFS_UNMOUNTING && vfs_mount_unseen(m));
+    struct vfs_mount *ending;
+    uint32_t loose = mount_loose(m, &ending);
+
+    if (!vfs_mount_unseen(m) || mount_permanent(m)) {
+        return NULL;
+    }
+    if (m->state == VFS_UNMOUNTING) {
+        return m;
+    }
+    if (m->state != VFS_ACTIVE || vfs_mount_refs(m) != binds + loose) {
+        return NULL;
+    }
+    return !ending ? m : ending->type->ops->umount_begin ? NULL : ending;
 }
 
-/** The mount whose end the volume of `base` waits for: `base`, or a bind of it
- * that is going as well; or NULL when something keeps the volume, a mount in
- * some view or on it, a file, a directory or a context of fspick(2). Under the
- * tree lock. */
+/** The mount whose end the volume of `base` waits for: `base`, a bind of it
+ * that is going as well, or a mount on one of them (`mount_last`); or NULL when
+ * something keeps the volume, a mount in some view, a file, a directory or a
+ * context of fspick(2). Under the tree lock. */
 static struct vfs_mount *volume_last(struct vfs_mount *base)
 {
     struct vfs_mount *going = NULL;
     uint32_t binds = 0;
     int i;
 
-    if (!vfs_mount_unseen(base)) {
-        return NULL;
-    }
-    if (mount_going(base)) {
-        return base;
-    }
     for (i = VFS_PERMANENT; i < mount_slots; i++) {
         if (mounts[i] && mounts[i]->bind_of == base) {
-            going = mounts[i];
-            if (!mount_going(going)) {
+            going = mount_last(mounts[i], 0);
+            if (!going) {
                 return NULL;
             }
             binds++;
         }
     }
-    return vfs_mount_refs(base) == binds ? going : NULL;
+    return !binds ? mount_last(base, 0) : mount_last(base, binds) ? going : NULL;
 }
 
 /** The mount whose end the unmount `nr` waits for next (`volume_last`), or NULL
@@ -13401,13 +13454,12 @@ int vfs_do_detach(const char *target, int how)
     return rc;
 }
 
-/** Whether no live namespace sees the mount `m` and nothing holds it, so
+/** Whether no live namespace sees the mount `m` and nothing keeps it, so
  * that it goes once the operations on it have ended. Under the tree lock, or
  * for a look that decides nothing in a read section of RCU. */
 static int detached_free(const struct vfs_mount *m)
 {
-    return m->state == VFS_ACTIVE && vfs_mount_unseen(m) && !mount_permanent(m) &&
-           vfs_mount_refs(m) == 0;
+    return m->state == VFS_ACTIVE && vfs_mount_unseen(m) && !mount_permanent(m) && !mount_kept(m);
 }
 
 /**
@@ -13942,6 +13994,48 @@ static int unmount_drained(struct vfs_mount *m, int spread)
     return vfs_umount_busy(m, spread);
 }
 
+/** Take off `m`, which nothing keeps and whose end begins, the mounts still on
+ * it, all of them out of view: each has no parent from then on, and a `..` at
+ * its root stays there, as on Linux (`__umount_mnt`, fs/namespace.c). Returns
+ * those that cover a node, for `places_put`, with an operation of the caller's
+ * on each, so that none of them ends before. Under the tree lock. */
+static struct vfs_mount *mounts_off(struct vfs_mount *m)
+{
+    struct vfs_mount *c, *off = NULL;
+
+    vfs_seq_begin();
+    while ((c = m->children) != NULL) {
+        void *covered = c->covered;
+
+        mount_attach(c, NULL, NULL);
+        if (c->on_parent) {
+            c->on_parent = 0;
+            vfs_mount_put(m);
+        }
+        if (covered) {
+            mount_visit(c);
+            c->off_node = covered;
+            c->off_next = off;
+            off = c;
+        }
+    }
+    vfs_seq_end();
+    return off;
+}
+
+/** Let go of the nodes of `m` that the mounts `off` covered (`mounts_off`),
+ * whose put may sleep while it frees a directory removed since. */
+static void places_put(struct vfs_mount *m, struct vfs_mount *off)
+{
+    while (off) {
+        struct vfs_mount *next = off->off_next;
+
+        node_put(m, off->off_node);
+        vfs_leave(off);
+        off = next;
+    }
+}
+
 /** The end of the unmount of `m`, no bind, after its operations drained and
  * nothing holds it: its file system is written out and ends, as
  * `unmount_mount` says. Under the big lock but for the types of
@@ -13994,9 +14088,11 @@ static void unmount_whole(struct vfs_mount *m)
  * Unmount the active mount `m`, as `vfs_do_umount` describes, and for the
  * umount2(2) of the number `nr` take the mounts at its place on the mounts that
  * receive from its parent from view too; the reaper's `nr` is 0. Returns 0, or
- * -EBUSY for a mount something uses, which stays. The caller found `m` in the
- * hold of the tree lock it calls this with, and this gives the lock back; the
- * caller reaps the detached mounts after a 0.
+ * -EBUSY for a mount something uses, which stays. The mounts still on `m` that
+ * have left the view, held by a file or a directory, do not keep it: its end
+ * takes them off. The caller found `m` in the hold of the tree lock it calls
+ * this with, and this gives the lock back; the caller reaps the detached mounts
+ * after a 0.
  *
  * A mount whose file system a bind still shows leaves the view and stays in
  * the table, since the binds have the file system through it, as a Linux
@@ -14027,6 +14123,7 @@ static void unmount_whole(struct vfs_mount *m)
 static int unmount_mount(struct vfs_mount *m, uint32_t nr)
 {
     int spread = nr != 0, busy = vfs_umount_busy(m, spread), stays, big;
+    struct vfs_mount *off = NULL;
 
     if (busy || mount_permanent(m)) {
         if (!busy) {
@@ -14043,9 +14140,11 @@ static int unmount_mount(struct vfs_mount *m, uint32_t nr)
     if (!busy) {
         unmount_hide(m, nr);
     }
-    stays = busy || vfs_mount_refs(m) > 0;
+    stays = busy || mount_kept(m);
     if (stays) {
         mount_state_set(m, VFS_ACTIVE);
+    } else if (m->children) {
+        off = mounts_off(m);
     }
     vfs_copies_open();
     unmounts_draining--;
@@ -14054,6 +14153,7 @@ static int unmount_mount(struct vfs_mount *m, uint32_t nr)
     if (stays) {
         return busy ? -EBUSY : 0;
     }
+    places_put(m, off);
     if (m->bind_of) {
         unmount_bind(m);
         return 0;
