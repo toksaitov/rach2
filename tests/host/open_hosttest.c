@@ -3468,6 +3468,13 @@ int vfs_rename_flags(const struct vfs_ref *opar, const char *oldname, const stru
     return -EINVAL;
 }
 
+/** Fail the row: the model has no bind, so its renames note none. */
+void vfs_binds_renamed(const struct vfs_rename_hold *h)
+{
+    (void)h;
+    check(0, "unexpected look for the roots of binds a rename moved");
+}
+
 /** Fail the row: the model has no mount below a directory, so its renames
  * note none. */
 void vfs_places_renamed(struct vfs_mount *base)

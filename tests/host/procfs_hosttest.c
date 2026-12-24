@@ -23,6 +23,7 @@
  * host-deps: rach2/sys/fs/sysfs.c rach2/sys/drm/drm_sysfs.c
  * host-deps: rach2/sys/evdev_sysfs.c
  * host-deps: rach2/sys/fs/name.c tests/host/compat/spinlock_host.c
+ * host-deps: rach2/sys/fs/dpath.c
  * host-deps: tests/host/compat/kirq_none.c
  * host-deps: tests/host/compat/mutex_none.c
  * host-deps: tests/host/compat/walkseq_host.c
@@ -1128,10 +1129,12 @@ uint32_t unix_inode(const fd_entry_t *e)
     return 0;
 }
 
-/* The model KRFFS root of the exe rows, another mount, the program's file
- * and its description, and the path the file has now, NULL for none. */
+/* The model KRFFS root of the exe rows, another mount, which is on it at
+ * /private, the program's file and its description, and the path the file has
+ * now, NULL for none. */
 const struct vfs_type vfs_krffs_type = {"krffs", 0, 0, 0};
-static struct vfs_mount root_mount, other_mount;
+static struct vfs_mount root_mount = {.covered_path = "/"};
+static struct vfs_mount other_mount = {.parent = &root_mount, .covered_path = "/private"};
 static char root_dir, program; /* only their addresses matter */
 static struct open_file exe_ofd;
 static const char *mounted_path;
@@ -1403,6 +1406,37 @@ int vfs_enter_held(struct vfs_mount *mnt)
 {
     (void)mnt;
     return 0;
+}
+/** No type of the model locks its files, so a path is read under the namespace
+ * lock. */
+int vfs_file_locked(const struct vfs_mount *mnt)
+{
+    (void)mnt;
+    return 0;
+}
+/** Whether the row's thread holds the one namespace lock. */
+int vfs_ns_held_by_caller(void)
+{
+    return mount_locks != 0;
+}
+/** No rename is under way. */
+void vfs_rename_settle(struct vfs_mount *mnt)
+{
+    (void)mnt;
+}
+/** Whether no mount and no name has changed since a path was begun: always, on
+ * one thread. */
+int walk_seen_above_still(const struct walk_seen *s)
+{
+    (void)s;
+    return 1;
+}
+/** No row holds a directory of /dev, /proc or /sys by its node. */
+int vfs_table_path(const struct vfs_ref *at, char *out)
+{
+    (void)at;
+    (void)out;
+    return -ENOENT;
 }
 /** No descriptor of the model is open on a node of /dev, /proc or /sys. */
 const struct vpath *vfs_synth_vpath(struct vfs_mount *mnt, void *node)
