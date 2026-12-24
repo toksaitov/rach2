@@ -75,7 +75,8 @@
 # Then it makes /usr/local and its directories, links
 # /usr/bin/chromium-headless-shell, in place of Debian's script, to the
 # browser, and links /bin/bash, /bin/sh, /bin/apropos, /bin/whatis,
-# /usr/bin/cc, /usr/bin/vi, /bin/mkfs.ext2, /sbin/fsck.ext2, /sbin/e2label,
+# /usr/bin/cc, /usr/bin/vi, /bin/mkfs.ext2, /sbin/fsck.ext2, those of ext3 and
+# ext4, /sbin/e2label,
 # /etc/mtab and /run, links each BusyBox applet that no file of the path
 # provides, gives each program of /bin and /usr/bin its name in the other, and
 # of /sbin and /usr/sbin, puts the CA bundle in /etc/ssl and links Debian's
@@ -629,13 +630,16 @@ ln -s man "$TREE/bin/whatis"
 ln -s gcc "$TREE/usr/bin/cc"
 ln -s vim "$TREE/usr/bin/vi"
 
-# mkfs.ext2 is a name of the manifest's mke2fs, the name util-linux's mkfs
-# runs for `mkfs -t ext2` and Debian's e2fsprogs links; fsck.ext2 is one of
-# e2fsck, which fsck runs for an ext2 volume; and e2label is one of tune2fs,
-# which acts as e2label when it is run by that name. The ext3 and ext4 names
-# are left out, since the kernel mounts neither's volumes.
-ln -s mke2fs "$TREE/bin/mkfs.ext2"
-ln -s e2fsck "$TREE/sbin/fsck.ext2"
+# mkfs.ext2, mkfs.ext3 and mkfs.ext4 are names of the manifest's mke2fs, which
+# makes a volume of the type it is called by: util-linux's mkfs runs them for
+# `mkfs -t TYPE`, and Debian's e2fsprogs links them. fsck.ext2 and the other two
+# are names of e2fsck, which fsck runs by the type blkid finds, ext4 for an ext2
+# volume with extra_isize. e2label is a name of tune2fs, which acts as e2label
+# when it is run by it.
+for type in ext2 ext3 ext4; do
+    ln -s mke2fs "$TREE/bin/mkfs.$type"
+    ln -s e2fsck "$TREE/sbin/fsck.$type"
+done
 ln -s tune2fs "$TREE/sbin/e2label"
 
 # The mount table where glibc's getmntent and GNU df look for it, as a

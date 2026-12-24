@@ -59,11 +59,11 @@ free_kib()
     df -Pk -- "$1" | awk 'NR == 2 { print $4 }'
 }
 
-# Fail unless $VOLUME is a writable ext2 mount of its own, so that nothing
-# written under it reaches the root's partition.
+# Fail unless $VOLUME is a writable mount of ext2, ext3 or ext4 of its own, so
+# that nothing written under it reaches the root's partition.
 volume()
 {
-    awk -v v="$VOLUME" '$2 == v && $3 == "ext2" && $4 ~ /(^|,)rw(,|$)/ { ok = 1 }
+    awk -v v="$VOLUME" '$2 == v && $3 ~ /^ext[234]$/ && $4 ~ /(^|,)rw(,|$)/ { ok = 1 }
         END { exit !ok }' /proc/mounts ||
         die "the data partition is not mounted at $VOLUME, so Steam would fill the root's partition"
 }
