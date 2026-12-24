@@ -21,14 +21,20 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "../ext2cut/cut.h"
+
+#ifndef RENAME_EXCHANGE
+#define RENAME_EXCHANGE 2
+#endif
 
 /* The most a file's bytes go to put_records in one piece. */
 #define PIECE     65536
@@ -617,6 +623,7 @@ static void calls_load(void)
 /* What `locks` calls and changes: two files with the bytes of number 1, a
  * directory, a name in it, and a directory in that. */
 #define FIRST  VOLUME "/p0/a.1"
+#define THIRD  FIRST ".m" /* a second name, made for a call */
 #define SECOND VOLUME "/p0/a.1.o"
 #define DIR    VOLUME "/p0/a.2"
 #define NAME   DIR "/a.1.n"
@@ -699,9 +706,8 @@ static void lock_call(int op, int fd, int other)
     case 9:
         /* Into the directory, over a name of the file whose lock is held, and
          * back. */
-        require(link(FIRST, NAME) == 0 && link(SECOND, FIRST ".m") == 0 &&
-                    rename(FIRST ".m", NAME) == 0 && rename(NAME, FIRST ".m") == 0 &&
-                    unlink(FIRST ".m") == 0,
+        require(link(FIRST, NAME) == 0 && link(SECOND, THIRD) == 0 && rename(THIRD, NAME) == 0 &&
+                    rename(NAME, THIRD) == 0 && unlink(THIRD) == 0,
                 "rename");
         break;
     case 11:
@@ -711,31 +717,62 @@ static void lock_call(int op, int fd, int other)
     case 12:
         require(mknod(DIR "/a.7", S_IFIFO | 0600, 0) == 0 && unlink(DIR "/a.7") == 0, "mknod");
         break;
-    default:
+    case 13:
         require(fallocate(fd, 0, CHUNK * chance(16), CHUNK) == 0 || errno == EOPNOTSUPP,
                 "fallocate");
+        break;
+    case 14:
+        require(link(FIRST, NAME) == 0 && link(SECOND, THIRD) == 0 &&
+                    syscall(SYS_renameat2, AT_FDCWD, NAME, AT_FDCWD, THIRD, RENAME_EXCHANGE) == 0 &&
+                    unlink(NAME) == 0 && unlink(THIRD) == 0,
+                "exchange");
+        break;
+    default:
+        value_of(target, 1, 40);
+        require(fsetxattr(fd, "user.lock", target, (size_t)chance(41), 0) == 0, "attribute");
+    }
+}
+
+/** Make the change that no call of its own asks for, `op`: the free of a file
+ * at its last close, or the store of an inode by a sync. */
+static void late_call(int op, int fd)
+{
+    int made;
+
+    if (op == 16) {
+        made = open(DIR "/a.8", O_CREAT | O_EXCL | O_WRONLY, 0644);
+        require(made >= 0 && unlink(DIR "/a.8") == 0, "a file with no name");
+        put(made, 8, 1, 0, RECORD);
+        require(close(made) == 0, "the last close");
+    } else {
+        put(fd, 1, 1, 0, RECORD);
+        require(syncfs(fd) == 0, "syncfs");
     }
 }
 
 /**
- * Want a node's lock inside a transaction, in each of the 14 ways in which a
- * call enters the driver, `cut.calls=` times each at least and until
- * `cut.syncs=` syncs were made beside it: one process makes the call,
- * a second holds the lock of the same file or directory and wants a
- * transaction, and a third has the journal commit all the time, which waits
- * for the first. A driver that takes its locks in the wrong order stops, and
- * the last line of the console names the call.
+ * Want a node's lock inside a transaction, in each of the ways in which a call
+ * enters the driver, and in the last close of a file and a sync, `cut.calls=`
+ * times each at least and until `cut.syncs=` syncs were made beside it: one
+ * process makes the call, a second holds the lock of the same file or directory
+ * and wants a transaction, and a third has the journal commit all the time,
+ * which waits for the first. A driver that takes its locks in the wrong order
+ * stops, and the last line of the console names the call. The first process has
+ * the call's name meanwhile, so that a kernel made to take them so can tell
+ * which call it serves. `cut.only=` runs one way alone.
  */
 static void locks_load(void)
 {
     static const struct {
         const char *name;
         int files; /* the second process holds a file's lock, not a directory's */
-    } WAY[] = {{"setattr", 1}, {"write", 1},    {"truncate", 1},      {"create", 0},
-               {"tmpfile", 0}, {"unlink", 1},   {"unlink-absent", 0}, {"mkdir", 0},
-               {"rmdir", 0},   {"rename", 1},   {"link", 1},          {"symlink", 0},
-               {"mknod", 0},   {"fallocate", 1}};
+    } WAY[] = {{"setattr", 1}, {"write", 1},     {"truncate", 1},      {"create", 0},
+               {"tmpfile", 0}, {"unlink", 1},    {"unlink-absent", 0}, {"mkdir", 0},
+               {"rmdir", 0},   {"rename", 1},    {"link", 1},          {"symlink", 0},
+               {"mknod", 0},   {"fallocate", 1}, {"exchange", 1},      {"attribute", 1},
+               {"close", 1},   {"sync", 1}};
     long calls = opt("cut.calls=", 100), n = opt("cut.syncs=", 12), i;
+    long only = opt("cut.only=", -1);
     int op, fd, other;
     pid_t pid, holder;
 
@@ -748,6 +785,8 @@ static void locks_load(void)
     beats = mmap(NULL, sizeof(*beats), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     require(beats != MAP_FAILED, "memory to share");
     for (op = 0; op < (int)(sizeof(WAY) / sizeof(WAY[0])); op++) {
+        if (only >= 0 && op != only)
+            continue;
         say("ext2cut: did locks %s\n", WAY[op].name);
         *beats = 0;
         pid = syncs();
@@ -755,8 +794,14 @@ static void locks_load(void)
         require(holder >= 0, "fork");
         if (holder == 0)
             hold(WAY[op].files);
-        for (i = 0; i < calls || *beats < n; i++)
-            lock_call(op, fd, other);
+        require(prctl(PR_SET_NAME, WAY[op].name) == 0, "a name of a process");
+        for (i = 0; i < calls || *beats < n; i++) {
+            if (op < 16)
+                lock_call(op, fd, other);
+            else
+                late_call(op, fd);
+        }
+        require(prctl(PR_SET_NAME, "locks") == 0, "a name of a process");
         quiet(holder);
         quiet(pid);
     }
