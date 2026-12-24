@@ -9,14 +9,14 @@ struct userns;
 struct wait_queue;
 
 /**
- * Take the connection's lock, and give one take of it back. It is one lock
- * for the queue of requests and for all that a file system keeps over the
+ * Take the connection's lock, and give one take of it back. It is one lock for
+ * the queue of requests and for all that a file system keeps over the
  * connection: its nodes, names, attributes and the marks of its pages. Its
- * holder takes it again without a wait, and every call below but the reads of
- * a value INIT settled takes it itself. A thread that holds it may sleep for
- * memory or for the big lock, and never waits with it for the daemon, for a
- * fault or for another file system, so that a wait for it is short. It is
- * taken after the VFS's locks of a mount or a node, and before a spinlock.
+ * holder takes it again without a wait, and every call below but the reads of a
+ * value INIT settled takes it itself. A thread that holds it may sleep for
+ * memory, and never waits with it for the daemon, for a fault or for another
+ * file system, so that a wait for it is short. It is taken after the VFS's
+ * locks of a mount or a node, and before a spinlock.
  */
 void fuse_conn_enter(struct fuse_conn *fc);
 void fuse_conn_leave(struct fuse_conn *fc);

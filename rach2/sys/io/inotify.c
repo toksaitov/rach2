@@ -389,7 +389,7 @@ struct vfs_mount *inotify_desc_file(const struct open_file *ofd, uint64_t *ino)
         *ino = ofd->ino;
         return ofd->vmnt;
     }
-    if (!inotify_mount_watched(mnt) || vfs_getattr_any(mnt, node, &st) != 0 ||
+    if (!inotify_mount_watched(mnt) || vfs_getattr(mnt, node, &st) != 0 ||
         ((st.mode & S_IFMT) != S_IFCHR && (st.mode & S_IFMT) != S_IFBLK)) {
         return NULL;
     }
