@@ -89,7 +89,7 @@ FEATURES = {
 # driver has it: Linux's ext4 then mounts with STRICT, since by default it
 # chooses a file's blocks late and its commit does not wait for them. The free
 # blocks of an `old` case's volume hold OLD, the bytes of files long gone,
-# which no file may show.
+# which no file may show; those of every volume that Rach2 writes do.
 SHAPE = {"memory": 256, "cpus": 2, "mib": VOLUME_MIB, "git": 0, "strict": 0, "old": 0,
          "cuts": 1000}
 STRICT = "nodelalloc,dioread_lock"
@@ -185,6 +185,8 @@ def record(name, work, how):
     writer, fs, load = parts(name)
     words, own = LOADS[load]
     shape = dict(SHAPE, **own)
+    if writer == "rach2":
+        shape["old"] = 1
     words += " cut.fs=%s cut.seed=%d" % (fs, how["seed"])
     if writer == "linux":
         words += " quiet cut.linux"

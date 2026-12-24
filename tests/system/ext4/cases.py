@@ -26,11 +26,14 @@ class Check:
         # and marks them unwritten until they are, unless both are turned off.
         self.late = (self.linux and "cut.fs=ext4" in run.words and
                      "nodelalloc,dioread_lock" not in run.words)
+        # Rach2 reserves the blocks of a file with pointers by a writing of
+        # zeros; on a disk of old bytes a block of zeros is a written one.
+        self.zeroed = not self.linux and "cut.fs=ext3" in run.words and "old=1" in run.words
 
     def reader(self, img):
         """A reader of the replayed volume `img`."""
         return self.reads(img, volume.Volume(img), self.run.group, linux=self.linux,
-                          late=self.late)
+                          late=self.late, zeroed=self.zeroed)
 
     def void(self):
         """Why the log of the run does not hold what the case is there to
@@ -155,7 +158,7 @@ class Revoke(Check):
 
     def void(self):
         windows = self.windows()
-        lack = [kind for kind in ("directory", "map", "attribute", "link") if not windows.get(kind)]
+        lack = [kind for _, (kind,) in self.told("revoke")[:-1] if not windows.get(kind)]
         return lack and "no block of these kinds went from the journal to a file and back while " \
             "its old bytes were in the journal: " + ", ".join(lack)
 
@@ -169,7 +172,9 @@ class Revoke(Check):
 class Full(Check):
     """A journal that is full and goes round. Its room is taken back in this
     order: the blocks to their places, a flush, the new tail, a flush; and
-    then a transaction writes over the oldest."""
+    then a transaction writes over the oldest. Linux does so at once. Rach2
+    takes the room back while half of the journal is free, so other flushes
+    come between, and the loss of the tail's own cannot show."""
 
     def void(self):
         run, history = self.run, self.run.history
@@ -187,7 +192,7 @@ class Full(Check):
             ahead += any(run.slots_of(w) & old for w in range(flushes[n] + 1, flushes[n + 1]))
         if not behind:
             return "no block went to its place right before the journal's tail moved"
-        if not ahead:
+        if not ahead and self.linux:
             return "no transaction wrote over the oldest right after the journal's tail moved"
         return None
 
@@ -218,6 +223,17 @@ class Held(Check):
 
 class Half(Check):
     """A truncation that takes several transactions."""
+
+    def needed(self):
+        """Some cuts between the commit of each transaction that leaves a
+        truncation half done and the next one's: the windows are short, and
+        the file's own writes are most of the log."""
+        ends = [tx.commit for tx in self.run.history.txs] + [len(self.run.entries)]
+        out = set()
+        for n in self.orphans(True):
+            first, last = ends[n] + 1, ends[n + 1]
+            out.update(range(first, last + 1, max(1, (last - first) // 8)))
+        return sorted(out)
 
     def void_after(self, cuts):
         if not self.cut_at(cuts, self.orphans(True)):
