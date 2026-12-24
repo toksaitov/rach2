@@ -3557,24 +3557,35 @@ struct kernel_utsname {
     char domainname[65];
 };
 
-const char *uts_hostname(void)
-{
-    return proc_utsns(current_proc)->hostname;
-}
+/* Guards the names of every UTS namespace, as Linux's uts_sem does: a
+ * sethostname writes one beside a uname that copies it. */
+static struct spinlock uts_lock = SPINLOCK_INIT_NAMED("uts");
 
-const char *uts_domainname(void)
+void uts_names(const struct utsns *ns, char *host, char *domain)
 {
-    return proc_utsns(current_proc)->domainname;
+    uint32_t flags = spin_lock_irqsave(&uts_lock);
+
+    if (host) {
+        k_memcpy(host, ns->hostname, sizeof(ns->hostname));
+    }
+    if (domain) {
+        k_memcpy(domain, ns->domainname, sizeof(ns->domainname));
+    }
+    spin_unlock_irqrestore(&uts_lock, flags);
 }
 
 /** Set `field`, 65 bytes, to the `len` bytes of `name`, at most 64. */
 static void uts_set(char *field, const char *name, uint32_t len)
 {
+    uint32_t flags;
+
     if (len > 64) {
         len = 64;
     }
+    flags = spin_lock_irqsave(&uts_lock);
     k_memcpy(field, name, len);
     field[len] = '\0';
+    spin_unlock_irqrestore(&uts_lock, flags);
 }
 
 void uts_set_hostname(const char *name, uint32_t len)
@@ -3780,14 +3791,13 @@ long sys_uname(isr_params_t *params)
 
     k_memset(&uts, 0, sizeof(uts));
     uname_field(uts.sysname, UTS_SYSNAME);
-    uname_field(uts.nodename, uts_hostname());
+    uts_names(proc_utsns(current_proc), uts.nodename, uts.domainname);
     uname_field(uts.release, UTS_RELEASE);
     uname_field(uts.version, UTS_VERSION);
     uname_field(uts.machine, ARCH_NAME);
     if (sizeof(long) > 4u && (current_proc->persona & 0xFFu) == PER_LINUX32) {
         uname_field(uts.machine, "i686");
     }
-    uname_field(uts.domainname, uts_domainname());
 
     if (copy_to_user(user_uts, &uts, sizeof(uts)) != 0) {
         return -EFAULT;

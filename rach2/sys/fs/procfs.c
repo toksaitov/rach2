@@ -336,8 +336,15 @@ static const char *procfs_kind_name(const struct vpath *vp)
  * the kernel's id of the process or thread for a file under /proc/<pid>,
  * the entry of a /proc/sys file, and the key of a /sys file's device,
  * interface or disk node.
+ *
+ * `lock` guards the text, `data` to `len`, and `fresh` and `stale`, and is
+ * held while a read makes the text and copies it out, as Linux's seq_file
+ * holds `m->lock` (fs/seq_file.c `seq_read_iter`): two preads of one
+ * description hold nothing else. A generator takes its own locks under it.
+ * The rest stays as the open set it.
  */
 struct procfs_file {
+    struct mutex lock;
     char *data; /* the text, from the heap; NULL for a file with no snapshot */
     int len;
     int origin_pid;          /* the process or thread, or the entry or key above */
@@ -354,18 +361,34 @@ struct procfs_file {
     /* A snapshot's path, with the process or thread `procfs_resolve_id`
      * gave at the open, by which a read from offset 0 makes it again
      * (`procfs_read`); `fresh` while no read has used the text since it was
-     * made, and `gen` counts the times it was made. `stale` while the open
-     * has left the text to the first read, at any offset
-     * (`procfs_text_at_read`). */
+     * made. `stale` while the open has left the text to the first read, at
+     * any offset (`procfs_text_at_read`). */
     struct vpath vp;
     int gen_pid;
     int fresh;
     int stale;
-    uint32_t gen;
     /* The owner the last lookup of a file of /proc/<pid> or of a
      * descriptor's fdinfo file gave it (`procfs_lookup_owner`). */
     struct synth_owner own;
 };
+
+/* The operations of a file of /proc or /sys whose read, poll and close run
+ * without the big lock: the read makes its text under the record's lock and
+ * takes the big lock itself for a text that needs it (`procfs_text_big`), and
+ * the poll reads words. The write runs with it. */
+#define PROC_READS_FREE (FILE_OPS_READS_UNLOCKED | FILE_OPS_POLL_UNLOCKED | FILE_OPS_ENDS_UNLOCKED)
+
+/** A record for an open file of /proc or /sys, zeroed but for its lock, or
+ * NULL when the heap has no room. */
+static struct procfs_file *procfs_file_new(void)
+{
+    struct procfs_file *f = kzalloc(sizeof(*f));
+
+    if (f) {
+        mutex_init(&f->lock, "proc_file");
+    }
+    return f;
+}
 
 /* The kept owners of the open descriptors, as a Linux inode of /proc/<pid>
  * keeps the owner `pid_revalidate` and `tid_fd_revalidate` set
@@ -1391,36 +1414,74 @@ static char *exe_present_path(krffs_node_t *node, int *err)
     return NULL;
 }
 
+/** Take the big lock to read the path or the attributes of a node of the
+ * mount `mnt`, or of the KRFFS root for NULL, unless the caller holds it or
+ * the type reads both under locks of its own (`reads_unlocked`), as ext2.
+ * Returns whether it was taken, for `path_unlock`. */
+static int path_lock(const struct vfs_mount *mnt)
+{
+    if (bkl_held() || (mnt && vfs_mount_base(mnt)->type->reads_unlocked)) {
+        return 0;
+    }
+    bkl_enter();
+    return 1;
+}
+
+/** Give back the big lock `path_lock` took when `taken` says it did. */
+static void path_unlock(int taken)
+{
+    if (taken) {
+        bkl_exit();
+    }
+}
+
+/** Let go of the directory `dir`, held by `proc_dir_hold`, if it is on a
+ * mount: under the big lock for a type whose last put needs it
+ * (`ends_unlocked`). */
+static void dir_let_go(struct vfs_ref *dir)
+{
+    int big;
+
+    if (!dir->mnt) {
+        return;
+    }
+    big = !bkl_held() && !vfs_mount_base(dir->mnt)->type->ends_unlocked;
+    if (big) {
+        bkl_enter();
+    }
+    vfs_desc_close(dir->mnt, dir->node, NULL);
+    if (big) {
+        bkl_exit();
+    }
+}
+
 /** A path from the mount table becomes relative to the reader's root.
  * A path outside that root remains absolute, as the saved exec path did. */
 static void exe_relative(char *path)
 {
     struct vfs_ref root;
-    char *prefix;
+    char *prefix = NULL;
     uint32_t n;
-    int rc;
+    int rc, big;
 
-    if (!current_proc || !current_proc->fs || !current_proc->fs->root_mnt) {
+    if (!current_proc || proc_dir_hold(current_proc, 1, &root) != 0) {
         return;
     }
-    prefix = kmalloc(VFS_PATH_MAX);
-    if (!prefix) {
-        return;
-    }
-    root.mnt = current_proc->fs->root_mnt;
-    root.node = current_proc->fs->root_node;
-    if (vfs_enter(root.mnt) != 0) {
+    if (!root.mnt || !(prefix = kmalloc(VFS_PATH_MAX)) || vfs_enter(root.mnt) != 0) {
+        dir_let_go(&root);
         kfree(prefix);
         return;
     }
-    vfs_ref_hold(&root);
+    big = path_lock(root.mnt);
     vfs_ns_lock(root.mnt);
     rc = vfs_node_path(root.mnt, root.node, prefix, VFS_PATH_MAX);
     vfs_ns_unlock(root.mnt);
     if (rc == -ENOENT && vfs_dir_removed(root.mnt, root.node)) {
         rc = proc_root_name_of(current_proc, prefix, VFS_PATH_MAX);
     }
-    vfs_ref_release(&root);
+    path_unlock(big);
+    vfs_leave(root.mnt);
+    dir_let_go(&root);
     if (rc == 0) {
         n = 0;
         while (prefix[n] && path[n] == prefix[n]) {
@@ -1439,7 +1500,8 @@ static void exe_relative(char *path)
 
 /** Reconstruct the executable's present path with its description held.
  * A named file on a file-locked mount uses the rename sequence and waits
- * for changes with the namespace lock free. Other paths use that lock.
+ * for changes with the namespace lock free. Other paths use that lock, and
+ * those of a type whose names need it the big lock (`path_lock`).
  * The description is released before the reader's root is read.
  * NULL with `*err` -EIO when a header or a path of the KRFFS root, or the
  * path, the held name's path or the attributes of another type, cannot be
@@ -1450,7 +1512,7 @@ static char *exe_file_path(struct open_file *file, int *deleted, int *err)
     krffs_node_t *node;
     struct vfs_stat st;
     char *path = NULL;
-    int rc, lock_mount;
+    int rc, lock_mount, big;
 
     *deleted = 0;
     *err = 0;
@@ -1458,6 +1520,7 @@ static char *exe_file_path(struct open_file *file, int *deleted, int *err)
         return NULL;
     }
     fd_ofd_ref(file);
+    big = path_lock(file->vmnt);
     lock_mount = !file->name || !file->vmnt->type->file_locked;
     if (lock_mount) {
         vfs_ns_lock(file->vmnt);
@@ -1503,6 +1566,7 @@ static char *exe_file_path(struct open_file *file, int *deleted, int *err)
     if (lock_mount) {
         vfs_ns_unlock(file->vmnt);
     }
+    path_unlock(big);
     fd_ofd_unref(file);
     if (path) {
         exe_relative(path);
@@ -1671,15 +1735,17 @@ int procfs_open_ns(int pid, int kind, int flags)
  * says there is one. May sleep. */
 static int root_path_of(const struct vfs_ref *root, int named, char *out, uint32_t cap, int *gone)
 {
-    int rc = vfs_enter(root->mnt);
+    int rc = vfs_enter(root->mnt), big;
 
     if (rc == 0) {
+        big = path_lock(root->mnt);
         *gone = vfs_dir_removed(root->mnt, root->node);
         if (!*gone || !named) {
             vfs_ns_lock(root->mnt);
             rc = vfs_node_path(root->mnt, root->node, out, cap);
             vfs_ns_unlock(root->mnt);
         }
+        path_unlock(big);
         vfs_leave(root->mnt);
     }
     return rc;
@@ -1736,9 +1802,7 @@ static int readlink_dir_of(const process_t *p, int root, char *buf, int cap)
         } else if (n >= 0 && dir.mnt && vfs_dir_removed(dir.mnt, dir.node)) {
             n = exe_put(buf, cap, n, " (deleted)");
         }
-        if (dir.mnt) {
-            vfs_desc_close(dir.mnt, dir.node, NULL);
-        }
+        dir_let_go(&dir);
         rc = n;
     }
     kfree(path);
@@ -2884,13 +2948,8 @@ static void ap_maps_identity(struct procfs_text *t, const struct mm *mm, const v
     }
     if (base->source_dev) {
         dev = base->source_dev;
-    } else {
-        for (i = 0; i < vfs_mount_slots(); i++) {
-            if (vfs_mount_at(i) == base) {
-                dev = procfs_mount_dev(i, base);
-                break;
-            }
-        }
+    } else if ((i = vfs_mount_index(base)) >= 0) {
+        dev = procfs_mount_dev(i, base);
     }
     ap_xlow(t, (dev >> 8) & 0xfffu, 2);
     ap_ch(t, ':');
@@ -3485,8 +3544,23 @@ static void ap_signal_sets(struct procfs_text *t, const process_t *p)
     ap_set(t, "SigCgt", sets.caught);
 }
 
+/** The 64-bit count `*v`, which its thread may add to meanwhile: read again
+ * until two readings agree, since i686 reads it in two halves. */
+static uint64_t count_read(const uint64_t *v)
+{
+    const volatile uint64_t *from = v;
+    uint64_t a, b = *from;
+
+    do {
+        a = b;
+        b = *from;
+    } while (a != b);
+    return a;
+}
+
 /** Append the completed timed wakes and their stage times, in microseconds.
- * The big lock keeps the record stable while this snapshot is built. */
+ * The thread may finish a wake meanwhile, so that the rows can be of two
+ * wakes; each number is whole. */
 static void procfs_waketime(struct procfs_text *t, const process_t *p)
 {
     const struct wake_record *w = &p->wake_time;
@@ -3513,7 +3587,7 @@ static void procfs_waketime(struct procfs_text *t, const process_t *p)
         if (i) {
             ap_ch(t, ' ');
         }
-        ap_u64(t, w->sum[i]);
+        ap_u64(t, count_read(&w->sum[i]));
     }
     ap_ch(t, '\n');
 }
@@ -3972,6 +4046,59 @@ static void opened_target(struct procfs_text *t, const struct open_file *file)
     kfree(path);
 }
 
+/** Append the path of the live KRFFS node `node` to `t`, or "/" for one that
+ * its path does not lead to (`procfs_file_target`). */
+static void krffs_target(struct procfs_text *t, krffs_node_t *node)
+{
+    char *path = kmalloc(VFS_PATH_MAX);
+    int rc;
+
+    if (!path) {
+        t->nomem = 1;
+        return;
+    }
+    rc = krffs_node_path(node, path, VFS_PATH_MAX);
+    if (rc == 0 && krffs_resolve_err(path, &rc) == node) {
+        ap_str(t, path);
+    } else if (rc == -EIO) {
+        t->err = -EIO;
+    } else {
+        ap_ch(t, '/');
+    }
+    kfree(path);
+}
+
+/** Append the present path of the file or directory of `file`, of a mount or
+ * NULL, to `t`, or what stands for it (`procfs_file_target`). */
+static void vfs_target(struct procfs_text *t, struct open_file *file)
+{
+    int deleted = 0, err = 0;
+    char *now = NULL;
+
+    if (!file || !file->vmnt) {
+        ap_ch(t, '/');
+        return;
+    }
+    if (file->name || file->vmnt->type->ops->path) {
+        now = exe_file_path(file, &deleted, &err);
+    }
+    if (now) {
+        ap_str(t, now);
+    } else if (err != 0) {
+        t->err = err;
+        return;
+    } else if (file->opened) {
+        opened_target(t, file);
+    } else {
+        ap_ch(t, '/');
+        return;
+    }
+    if (deleted) {
+        ap_str(t, " (deleted)");
+    }
+    kfree(now);
+}
+
 /**
  * Append the /proc/<pid>/fd/<fd> target of a file or directory descriptor to
  * `t`: the absolute path of a KRFFS node, "/memfd:NAME (deleted)" for a memfd
@@ -3994,52 +4121,21 @@ static void opened_target(struct procfs_text *t, const struct open_file *file)
 static void procfs_file_target(struct procfs_text *t, const fd_entry_t *e)
 {
     struct open_file *file = e->ofd;
-    int deleted = 0;
-    char *now = NULL;
     krffs_node_t head;
+    int big;
 
-    int err = 0;
-    int rc;
-
-    if (queue_target(t, e)) {
+    if (queue_target(t, e) || (!e->node && memfd_target(t, e))) {
         return;
     }
+    big = path_lock(e->node || !file ? NULL : file->vmnt);
     if (e->node && krffs_node_head(e->node, &head) != 0) {
         t->err = -EIO;
     } else if (e->node && head.type == KRFFS_RESERVED_NODE) {
-        char *path = kmalloc(VFS_PATH_MAX);
-
-        if (!path) {
-            t->nomem = 1;
-        } else if ((rc = krffs_node_path(e->node, path, VFS_PATH_MAX)) == 0 &&
-                   krffs_resolve_err(path, &rc) == e->node) {
-            ap_str(t, path);
-        } else if (rc == -EIO) {
-            t->err = -EIO;
-        } else {
-            ap_ch(t, '/');
-        }
-        kfree(path);
-    } else if (memfd_target(t, e)) {
-    } else if (file && file->vmnt && (file->name || file->vmnt->type->ops->path) &&
-               ((now = exe_file_path(file, &deleted, &err)) != NULL ||
-                (err == 0 && deleted && file->opened))) {
-        if (now) {
-            ap_str(t, now);
-        } else {
-            opened_target(t, file);
-        }
-        if (deleted) {
-            ap_str(t, " (deleted)");
-        }
-        kfree(now);
-    } else if (err != 0) {
-        t->err = err;
-    } else if (file && file->vmnt && file->opened) {
-        opened_target(t, file);
+        krffs_target(t, e->node);
     } else {
-        ap_ch(t, '/');
+        vfs_target(t, file);
     }
+    path_unlock(big);
 }
 
 /**
@@ -4989,6 +5085,7 @@ static void procfs_wlan_refused(struct procfs_text *t)
     uint32_t rescues[WLAN_RESCUES] = {0, 0, 0}, saved = 0, far = 0;
     unsigned i, r;
 
+    rcu_read_lock();
     for (i = 0; (wlan = wlan_at(i)) != 0; ++i) {
         wlan_get_counters(wlan, &c);
         tcp += c.tx_refused_tcp;
@@ -5002,6 +5099,7 @@ static void procfs_wlan_refused(struct procfs_text *t)
         saved += c.rescue_saved;
         far += c.rx_old_far;
     }
+    rcu_read_unlock();
     ap_str(t, "\nwlan_refused_tcp ");
     ap_u32(t, tcp);
     ap_str(t, "\nwlan_refused_ack ");
@@ -5034,7 +5132,7 @@ static void procfs_wlan_refused(struct procfs_text *t)
  * kind, its number, its holds and their sum in microseconds. */
 static void procfs_entry_holds(struct procfs_text *t)
 {
-    static unsigned char shown[BKL_ENTRY_KEYS];
+    unsigned char shown[(BKL_ENTRY_KEYS + 7) / 8]; /* a bit for each key */
     uint64_t us, best_us;
     uint32_t holds, best_holds = 0;
     int n, key, best;
@@ -5045,7 +5143,7 @@ static void procfs_entry_holds(struct procfs_text *t)
         best_us = 0;
         for (key = 0; key < BKL_ENTRY_KEYS; key++) {
             smp_entry_hold(key, &us, &holds);
-            if (!shown[key] && holds != 0 && (best < 0 || us > best_us)) {
+            if (!(shown[key / 8] >> (key % 8) & 1) && holds != 0 && (best < 0 || us > best_us)) {
                 best = key;
                 best_us = us;
                 best_holds = holds;
@@ -5054,7 +5152,7 @@ static void procfs_entry_holds(struct procfs_text *t)
         if (best < 0) {
             break;
         }
-        shown[best] = 1;
+        shown[best / 8] |= (unsigned char)(1u << (best % 8));
         ap_str(t, "\nbkl_hold_entry ");
         if (best < BKL_ENTRY_SYSCALLS) {
             ap_str(t, "syscall ");
@@ -5074,8 +5172,8 @@ static void procfs_entry_holds(struct procfs_text *t)
     }
 }
 
-/** Append live KVM objects on x86-64, each counted under the big lock, and
- * the work KVM did for guests without an exit to their callers. */
+/** Append live KVM objects on x86-64, each count one word, and the work KVM
+ * did for guests without an exit to their callers. */
 static void procfs_kvm_counts(struct procfs_text *t)
 {
 #if defined(__x86_64__) && !defined(RACH2_HOSTTEST)
@@ -5099,8 +5197,7 @@ static void procfs_kvm_counts(struct procfs_text *t)
 #endif
 }
 
-/** Append the vhost-net attachments that have ended and their frames,
- * under the big lock. */
+/** Append the vhost-net attachments that have ended and their frames. */
 static void procfs_vhost_counts(struct procfs_text *t)
 {
 #ifndef RACH2_HOSTTEST
@@ -5120,7 +5217,7 @@ static void procfs_vhost_counts(struct procfs_text *t)
 #endif
 }
 
-/** Append VT-d faults and live VFIO resources on x86-64, under the big lock. */
+/** Append VT-d faults and live VFIO resources on x86-64. */
 static void procfs_assignment_counts(struct procfs_text *t)
 {
 #if defined(__x86_64__) && !defined(RACH2_HOSTTEST)
@@ -8558,15 +8655,27 @@ int sysfs_net_pci_key(int index)
 /** Return the radio number of a visible interface, or -1. */
 int sysfs_net_wiphy(int index)
 {
-    const struct wlan *wlan = wlan_from_netdev(sysfs_netdev(index));
-    return wlan ? (int)wlan->radio->index : -1;
+    const struct wlan *wlan;
+    int radio;
+
+    rcu_read_lock();
+    wlan = wlan_from_netdev(sysfs_netdev(index));
+    radio = wlan ? (int)wlan->radio->index : -1;
+    rcu_read_unlock();
+    return radio;
 }
 
 /** Return a visible radio's static driver name, or NULL. */
 const char *sysfs_wlan_driver(int index)
 {
-    const struct wlan *wlan = net_ns_seen() ? wlan_by_index((unsigned)index) : 0;
-    return wlan ? wlan->radio->name : 0;
+    const struct wlan *wlan;
+    const char *name;
+
+    rcu_read_lock();
+    wlan = net_ns_seen() ? wlan_by_index((unsigned)index) : 0;
+    name = wlan ? wlan->radio->name : 0;
+    rcu_read_unlock();
+    return name;
 }
 
 int sysfs_device_exists(int node, int key)
@@ -9493,12 +9602,22 @@ static int procfs_gen_topology(struct procfs_text *t, int cpu, int attr)
     return t->len;
 }
 
-/** Render the attributes of a registered radio, with Linux's spelling. */
+/** Render the attributes of a registered radio, with Linux's spelling, from a
+ * copy of what the radio holds, since an append may sleep. */
 static int procfs_gen_phy(struct procfs_text *t, int key, int attr)
 {
-    const struct wlan *wlan = net_ns_seen() ? wlan_by_index((unsigned)key) : 0;
+    const struct wlan *wlan;
+    const char *name = 0;
+    uint8_t mac[6];
 
-    if (!wlan)
+    rcu_read_lock();
+    wlan = net_ns_seen() ? wlan_by_index((unsigned)key) : 0;
+    if (wlan) {
+        name = wlan->radio->name;
+        k_memcpy(mac, wlan->radio->mac, sizeof(mac));
+    }
+    rcu_read_unlock();
+    if (!name)
         return -ENOENT;
     switch (attr) {
     case 0:
@@ -9509,11 +9628,11 @@ static int procfs_gen_phy(struct procfs_text *t, int key, int attr)
         ap_u32(t, (unsigned)key);
         break;
     case 2:
-        ap_mac(t, wlan->radio->mac);
+        ap_mac(t, mac);
         break;
     case 3:
         ap_str(t, "DEVTYPE=wlan\nDRIVER=");
-        ap_str(t, wlan->radio->name);
+        ap_str(t, name);
         break;
     default:
         return -ENOENT;
@@ -9708,6 +9827,25 @@ static int procfs_gen_regattr(struct procfs_text *t, int handle)
 }
 
 /**
+ * Whether the text of the /sys file `attr` of the node `node` is made under
+ * the big lock: an attribute of a disk, whose tables of disks and partitions
+ * it guards, of an interface, for the same reason, one a driver registered,
+ * whose `show` reads the driver's record, a file of a PCI or USB device, and
+ * the wake alarm of the clock, a word beside a record. The others are words
+ * and constants, or have a lock of their own: the radio switches, the
+ * backlights and the clock's registers a spinlock, a radio its section of
+ * RCU.
+ */
+static int sysfs_text_big(int node, int attr)
+{
+    if (node == SYSFS_WLAN_PHY || node == SYSFS_BACKLIGHT || node == SYSFS_RFKILL ||
+        node == SYSFS_CPU_TOPOLOGY || node == SYSFS_CPU_CACHE_INDEX) {
+        return 0;
+    }
+    return !sysfs_attr(node, attr) || (node == SYSFS_RTC0 && attr == 5);
+}
+
+/**
  * Render the /sys file at the path `vp`: an attribute of a backlight, of a
  * disk node, of an interface, of a processor's topology or cache, or of a
  * fixed directory, a device's uevent, or a PCI function's config. `*key`
@@ -9772,8 +9910,8 @@ static int procfs_needs_pid(int kind);
 /**
  * Make the snapshot of `f` again, from the path and the process its open
  * resolved: 0, or the generator's error, -ESRCH for a process that is gone
- * as Linux answers a read of its file, with the old text kept. Nothing that
- * sleeps comes between taking the old text and putting the new.
+ * as Linux answers a read of its file, with the old text kept. The caller
+ * holds the record's lock.
  */
 static int procfs_regen(struct procfs_file *f)
 {
@@ -9787,11 +9925,39 @@ static int procfs_regen(struct procfs_file *f)
     kfree(f->data);
     f->data = text.buf;
     f->len = len;
-    f->gen++;
     return 0;
 }
 
 static int sysctl_numeric(int entry);
+
+/** `procfs_read` of the snapshot of `f` at the offset of `ofd`, under the
+ * record's lock. */
+static int32_t procfs_read_locked(struct procfs_file *f, struct open_file *ofd, char __user *buf,
+                                  uint32_t count)
+{
+    uint32_t off, n, left;
+    int rc;
+
+    if (f->stale || (ofd->offset == 0 && !f->fresh)) {
+        rc = procfs_regen(f);
+        if (rc != 0) {
+            return rc;
+        }
+    }
+    f->fresh = 0;
+    f->stale = 0;
+    if (ofd->offset >= (uint64_t)f->len) {
+        return 0;
+    }
+    off = (uint32_t)ofd->offset;
+    n = (uint32_t)f->len - off < count ? (uint32_t)f->len - off : count;
+    left = (uint32_t)copy_to_user_left(buf, f->data + off, n);
+    if (left == n) {
+        return n == 0 ? 0 : -EFAULT;
+    }
+    ofd->offset = off + (n - left);
+    return (int32_t)(n - left);
+}
 
 /**
  * Read the snapshot from the description's offset, which moves past what
@@ -9807,17 +9973,14 @@ static int sysctl_numeric(int entry);
  * (`sysctl_numeric`), so that a reader taking a byte at a time gets only
  * the first.
  *
- * The text goes out through a buffer on the stack, a piece at a time, since
- * the copy to the caller may sleep in a fault and pread64 holds no lock: a
- * sharer may make the snapshot again meanwhile, which frees the old text.
- * The read then ends short, before a piece of the new.
+ * The record's lock is held from the making of the text to the end of its
+ * copy, which may sleep in a fault, so that a sharer's read makes it again
+ * before or after, and never under this one.
  */
 static int32_t procfs_read(fd_entry_t *e, char __user *buf, uint32_t count)
 {
     struct procfs_file *f = (struct procfs_file *)e->priv;
-    char piece[256];
-    uint32_t off, n, done = 0, gen;
-    int rc;
+    int32_t rc;
 
     if (!f) {
         return 0;
@@ -9826,34 +9989,10 @@ static int32_t procfs_read(fd_entry_t *e, char __user *buf, uint32_t count)
         sysctl_numeric(f->origin_pid)) {
         return 0;
     }
-    if (f->stale || (e->ofd->offset == 0 && !f->fresh)) {
-        rc = procfs_regen(f);
-        if (rc != 0) {
-            return rc;
-        }
-    }
-    f->fresh = 0;
-    f->stale = 0;
-    if (e->ofd->offset >= (uint64_t)f->len) {
-        return 0;
-    }
-    off = (uint32_t)e->ofd->offset;
-    n = (uint32_t)f->len - off < count ? (uint32_t)f->len - off : count;
-    gen = f->gen;
-    while (done < n && f->gen == gen) {
-        uint32_t k = n - done < sizeof(piece) ? n - done : (uint32_t)sizeof(piece);
-
-        k_memcpy(piece, f->data + off + done, k);
-        if (copy_to_user(buf + done, piece, k) != 0) {
-            break;
-        }
-        done += k;
-    }
-    if (done == 0) {
-        return -EFAULT;
-    }
-    e->ofd->offset = off + done;
-    return (int32_t)done;
+    mutex_lock(&f->lock);
+    rc = procfs_read_locked(f, e->ofd, buf, count);
+    mutex_unlock(&f->lock);
+    return rc;
 }
 
 /** The write of a snapshot, which takes none: -EBADF. */
@@ -9932,9 +10071,9 @@ static void procfs_close(fd_entry_t *e)
     }
 }
 
-static const struct file_ops procfs_file_ops = {procfs_read,  procfs_write,          procfs_poll,
-                                                procfs_ioctl, procfs_close,          NULL,
-                                                NULL,         FILE_OPS_ENDS_UNLOCKED};
+static const struct file_ops procfs_file_ops = {procfs_read,  procfs_write,   procfs_poll,
+                                                procfs_ioctl, procfs_close,   NULL,
+                                                NULL,         PROC_READS_FREE};
 
 static struct mm *procfs_mem_mm(const struct procfs_file *f);
 
@@ -10055,7 +10194,7 @@ static int32_t procfs_strings_read(fd_entry_t *e, char __user *buf, uint32_t cou
 
 static const struct file_ops procfs_strings_ops = {
     procfs_strings_read, procfs_write, procfs_poll, procfs_ioctl,
-    procfs_close,        NULL,         NULL,        FILE_OPS_ENDS_UNLOCKED};
+    procfs_close,        NULL,         NULL,        PROC_READS_FREE};
 
 /** Whether `vp` is a file of a process whose reads go to the process's
  * memory (`procfs_strings_read`), and so has no text at its open. */
@@ -10159,7 +10298,7 @@ static const struct file_ops procfs_pciconfig_ops = {procfs_pciconfig_read,
                                                      procfs_close,
                                                      NULL,
                                                      NULL,
-                                                     FILE_OPS_ENDS_UNLOCKED};
+                                                     PROC_READS_FREE};
 
 /**
  * Whether the caller may open a /sys file, root's with the mode bits
@@ -10239,7 +10378,7 @@ static int procfs_open_pciconfig(const struct vpath *vp, int flags)
     if (!sysfs_pci_present(vp->syskey)) {
         return -ENOENT;
     }
-    f = kzalloc(sizeof(*f));
+    f = procfs_file_new();
     if (!f) {
         return -ENOMEM;
     }
@@ -10496,7 +10635,7 @@ static int procfs_open_pcibar(const struct vpath *vp, int flags)
     if (!sysfs_pci_attr_present(vp->syskey, vp->procfile)) {
         return -ENOENT;
     }
-    f = kzalloc(sizeof(*f));
+    f = procfs_file_new();
     if (!f) {
         return -ENOMEM;
     }
@@ -10617,8 +10756,8 @@ static int32_t procfs_mem_write(fd_entry_t *e, const char __user *buf, uint32_t 
 }
 
 static const struct file_ops procfs_mem_ops = {
-    procfs_mem_read,       procfs_mem_write, procfs_poll, procfs_ioctl, procfs_close, NULL, NULL,
-    FILE_OPS_ENDS_UNLOCKED};
+    procfs_mem_read, procfs_mem_write, procfs_poll, procfs_ioctl, procfs_close, NULL, NULL,
+    PROC_READS_FREE};
 
 int procfs_is_mem(const fd_entry_t *e)
 {
@@ -10660,7 +10799,7 @@ static int procfs_open_mem(const struct vpath *vp, int pid, int flags)
         mm_unhold(mm);
         return -EACCES;
     }
-    f = kzalloc(sizeof(*f));
+    f = procfs_file_new();
     if (!f) {
         mm_unhold(mm);
         return -ENOMEM;
@@ -11310,8 +11449,8 @@ static int32_t procfs_oom_write(fd_entry_t *e, const char __user *buf, uint32_t 
 }
 
 static const struct file_ops procfs_oom_ops = {
-    procfs_oom_read,       procfs_oom_write, procfs_poll, procfs_ioctl, procfs_close, NULL, NULL,
-    FILE_OPS_ENDS_UNLOCKED};
+    procfs_oom_read, procfs_oom_write, procfs_poll, procfs_ioctl, procfs_close, NULL, NULL,
+    PROC_READS_FREE};
 
 /** Which of the user namespace's files `file` is, NS_MAP_ (proc/ns.h). */
 static int idmap_which(int file)
@@ -11419,8 +11558,8 @@ static int32_t procfs_idmap_write(fd_entry_t *e, const char __user *buf, uint32_
 }
 
 static const struct file_ops procfs_idmap_ops = {
-    procfs_idmap_read,     procfs_idmap_write, procfs_poll, procfs_ioctl, procfs_close, NULL, NULL,
-    FILE_OPS_ENDS_UNLOCKED};
+    procfs_idmap_read, procfs_idmap_write, procfs_poll, procfs_ioctl, procfs_close, NULL, NULL,
+    PROC_READS_FREE};
 
 /**
  * Write /proc/<pid>/comm or /proc/<pid>/task/<tid>/comm as Linux's
@@ -11456,8 +11595,8 @@ static int32_t procfs_comm_write(fd_entry_t *e, const char __user *buf, uint32_t
 }
 
 static const struct file_ops procfs_comm_ops = {
-    procfs_idmap_read,     procfs_comm_write, procfs_poll, procfs_ioctl, procfs_close, NULL, NULL,
-    FILE_OPS_ENDS_UNLOCKED};
+    procfs_idmap_read, procfs_comm_write, procfs_poll, procfs_ioctl, procfs_close, NULL, NULL,
+    PROC_READS_FREE};
 
 /** Write /proc/<pid>/sched or /proc/<pid>/task/<tid>/sched as Linux's
  * `sched_write` does: whatever `buf` holds, the thread's schedstats are
@@ -11473,8 +11612,8 @@ static int32_t procfs_sched_write(fd_entry_t *e, const char __user *buf, uint32_
 }
 
 static const struct file_ops procfs_sched_ops = {
-    procfs_idmap_read,     procfs_sched_write, procfs_poll, procfs_ioctl, procfs_close, NULL, NULL,
-    FILE_OPS_ENDS_UNLOCKED};
+    procfs_idmap_read, procfs_sched_write, procfs_poll, procfs_ioctl, procfs_close, NULL, NULL,
+    PROC_READS_FREE};
 
 /* Linux's PROC_NUMBUF, the bytes of a number written to a /proc/<pid> file
  * with its NUL. */
@@ -11527,14 +11666,9 @@ static int32_t procfs_autogroup_write(fd_entry_t *e, const char __user *buf, uin
     return rc != 0 ? rc : (int32_t)n;
 }
 
-static const struct file_ops procfs_autogroup_ops = {procfs_idmap_read,
-                                                     procfs_autogroup_write,
-                                                     procfs_poll,
-                                                     procfs_ioctl,
-                                                     procfs_close,
-                                                     NULL,
-                                                     NULL,
-                                                     FILE_OPS_ENDS_UNLOCKED};
+static const struct file_ops procfs_autogroup_ops = {
+    procfs_idmap_read, procfs_autogroup_write, procfs_poll, procfs_ioctl, procfs_close, NULL, NULL,
+    PROC_READS_FREE};
 
 /**
  * Open /proc/<pid>/uid_map, gid_map, setgroups, comm or sched, `file` of
@@ -11563,7 +11697,7 @@ static int procfs_open_idmap(const struct vpath *vp, int file, int pid, int flag
         !proc_capable(current_proc, CAP_DAC_OVERRIDE) && current_fsuid() != uid) {
         return -EACCES;
     }
-    f = kzalloc(sizeof(*f));
+    f = procfs_file_new();
     if (!f) {
         return -ENOMEM;
     }
@@ -11622,7 +11756,7 @@ static int procfs_open_oom(const struct vpath *vp, int pid, int flags)
     if (acc != 0 && !proc_capable(current_proc, CAP_DAC_OVERRIDE) && current_fsuid() != uid) {
         return -EACCES;
     }
-    f = kzalloc(sizeof(*f));
+    f = procfs_file_new();
     if (!f) {
         return -ENOMEM;
     }
@@ -12066,6 +12200,16 @@ static int sysctl_def_text(struct procfs_text *t, int entry, struct userns *uns)
     return 1;
 }
 
+/** Append the host name of the caller's UTS namespace, or with `domain` its
+ * domain name. */
+static void ap_uts(struct procfs_text *t, int domain)
+{
+    char name[65];
+
+    uts_names(proc_utsns(current_proc), domain ? NULL : name, domain ? name : NULL);
+    ap_str(t, name);
+}
+
 /** Append the value of the /proc/sys file `entry` when it is one of a
  * namespace's: kernel/hostname and domainname of the caller's UTS
  * namespace, user/max_mnt_namespaces of the user namespace `uns`, or of
@@ -12074,9 +12218,9 @@ static int sysctl_def_text(struct procfs_text *t, int entry, struct userns *uns)
 static int sysctl_ns_text(struct procfs_text *t, int entry, struct userns *uns)
 {
     if (entry == SYNTH_SYS_HOSTNAME) {
-        ap_str(t, uts_hostname());
+        ap_uts(t, 0);
     } else if (entry == SYNTH_SYS_DOMAINNAME) {
-        ap_str(t, uts_domainname());
+        ap_uts(t, 1);
     } else if (entry == SYNTH_SYS_MAX_MNT_NAMESPACES) {
         ap_int(t, ns_max_mnt(uns ? uns : proc_userns(current_proc)));
     } else if (entry == SYNTH_SYS_NS_LAST_PID) {
@@ -12156,8 +12300,39 @@ static int sysctl_ipv4_text(struct procfs_text *t, int entry, int *rc)
     return 1;
 }
 
+/** Copy kernel/random/boot_id to `out`: drawn by the first reader, under a
+ * lock as Linux's bootid_spinlock, so that two first readers see one. */
+static void boot_id_get(uint8_t out[16])
+{
+    static struct spinlock lock = SPINLOCK_INIT_NAMED("boot_id");
+    static uint8_t id[16];
+    static int drawn;
+    uint32_t flags = spin_lock_irqsave(&lock);
+
+    if (!drawn) {
+        krandom_bytes(id, sizeof(id));
+        drawn = 1;
+    }
+    k_memcpy(out, id, sizeof(id));
+    spin_unlock_irqrestore(&lock, flags);
+}
+
+/** Whether the text of the /proc/sys file `entry` is made under the big
+ * lock: the settings of the interfaces, net/ipv6/conf, net/ipv4/conf and
+ * ip_forward, which are found by an interface's name. Every other one is a
+ * word, read once, or has a lock of its own. */
+static int sysctl_text_big(int entry)
+{
+    const char *dir;
+    int key;
+
+    return entry == SYNTH_SYS_IP_FORWARD || synth_sys_ipv6(entry, &dir, &key) ||
+           synth_sys_ipv4(entry, &dir, &key);
+}
+
 /**
- * The text a read of the /proc/sys file `entry` gives, appended to `t`.
+ * The text a read of the /proc/sys file `entry` gives, appended to `t`. The
+ * caller holds the big lock for one `sysctl_text_big` names.
  *
  * fs/file-nr is Linux's three figures: the open file descriptions, 0 for
  * the freed ones Linux keeps, and fs/file-max. kernel/random/boot_id is
@@ -12172,8 +12347,6 @@ static int sysctl_ipv4_text(struct procfs_text *t, int entry, int *rc)
  */
 static int procfs_sysctl_text(struct procfs_text *t, int entry, struct userns *uns)
 {
-    static uint8_t boot_id[16];
-    static int boot_id_drawn;
     uint8_t uuid[16];
     int i = sysctl_int(entry);
     const char *dir;
@@ -12211,14 +12384,12 @@ static int procfs_sysctl_text(struct procfs_text *t, int entry, struct userns *u
         ap_ulong(t, fd_file_max);
         ap_ch(t, '\n');
     } else if (entry == SYNTH_SYS_BOOT_ID || entry == SYNTH_SYS_UUID) {
-        if (entry == SYNTH_SYS_BOOT_ID && !boot_id_drawn) {
-            krandom_bytes(boot_id, sizeof(boot_id));
-            boot_id_drawn = 1;
-        }
-        if (entry == SYNTH_SYS_UUID) {
+        if (entry == SYNTH_SYS_BOOT_ID) {
+            boot_id_get(uuid);
+        } else {
             krandom_bytes(uuid, sizeof(uuid));
         }
-        ap_uuid(t, entry == SYNTH_SYS_BOOT_ID ? boot_id : uuid);
+        ap_uuid(t, uuid);
         ap_ch(t, '\n');
     } else {
         ap_str(t, synth_sys_text(entry));
@@ -12382,7 +12553,7 @@ static int32_t procfs_sysctl_read(fd_entry_t *e, char __user *buf, uint32_t coun
     uint32_t off = e->ofd->offset > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)e->ofd->offset;
     struct procfs_text t;
     uint32_t n = 0;
-    int rc;
+    int rc, big;
 
     if (!sysctl_may(f->origin_pid, SYSCTL_MAY_READ, f->userns)) {
         return -EPERM;
@@ -12390,8 +12561,15 @@ static int32_t procfs_sysctl_read(fd_entry_t *e, char __user *buf, uint32_t coun
     if (off != 0 && sysctl_numeric(f->origin_pid)) {
         return 0;
     }
+    big = sysctl_text_big(f->origin_pid) && !bkl_held();
+    if (big) {
+        bkl_enter();
+    }
     procfs_text_init(&t);
     rc = procfs_sysctl_text(&t, f->origin_pid, f->userns);
+    if (big) {
+        bkl_exit();
+    }
     if (rc != 0 || t.nomem) {
         kfree(t.buf);
         return rc != 0 ? rc : -ENOMEM;
@@ -12887,8 +13065,8 @@ static int32_t procfs_sysctl_write(fd_entry_t *e, const char __user *buf, uint32
 }
 
 static const struct file_ops procfs_sysctl_ops = {
-    procfs_sysctl_read,    procfs_sysctl_write, procfs_poll, procfs_ioctl, procfs_close, NULL, NULL,
-    FILE_OPS_ENDS_UNLOCKED};
+    procfs_sysctl_read, procfs_sysctl_write, procfs_poll, procfs_ioctl, procfs_close, NULL, NULL,
+    PROC_READS_FREE};
 
 /** Read a writable /sys attribute opened for writing as well: its value at
  * this read, from the description's offset. */
@@ -12898,8 +13076,11 @@ static int32_t procfs_sysattr_read(fd_entry_t *e, char __user *buf, uint32_t cou
     uint32_t off = e->ofd->offset > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)e->ofd->offset;
     struct procfs_text t;
     uint32_t n = 0;
-    int len;
+    int len, big = sysfs_text_big(f->origin_task >> 8, f->origin_task & 255) && !bkl_held();
 
+    if (big) {
+        bkl_enter();
+    }
     procfs_text_init(&t);
     len = f->origin_task >> 8 == SYSFS_BACKLIGHT
               ? procfs_gen_backlight(&t, f->origin_pid, f->origin_task & 255)
@@ -12908,6 +13089,9 @@ static int32_t procfs_sysattr_read(fd_entry_t *e, char __user *buf, uint32_t cou
           : f->origin_task >> 8 == SYSFS_REG
               ? procfs_gen_regattr(&t, f->origin_pid)
               : procfs_gen_sysattr(&t, f->origin_task >> 8, f->origin_task & 255);
+    if (big) {
+        bkl_exit();
+    }
     if (len < 0 || t.nomem) {
         kfree(t.buf);
         return len < 0 ? len : -ENOMEM;
@@ -13153,14 +13337,9 @@ static int32_t procfs_sysattr_write(fd_entry_t *e, const char __user *buf, uint3
     return rc;
 }
 
-static const struct file_ops procfs_sysattr_ops = {procfs_sysattr_read,
-                                                   procfs_sysattr_write,
-                                                   procfs_poll,
-                                                   procfs_ioctl,
-                                                   procfs_close,
-                                                   NULL,
-                                                   NULL,
-                                                   FILE_OPS_ENDS_UNLOCKED};
+static const struct file_ops procfs_sysattr_ops = {
+    procfs_sysattr_read, procfs_sysattr_write, procfs_poll, procfs_ioctl, procfs_close, NULL, NULL,
+    PROC_READS_FREE};
 
 /**
  * Open the writable attribute `attr` of the /sys directory `node` of the
@@ -13183,7 +13362,7 @@ static int procfs_open_sysattr(int node, int key, int attr, int flags)
     if (!sysfs_attr_may(node, key, attr, flags)) {
         return -EACCES;
     }
-    f = kzalloc(sizeof(*f));
+    f = procfs_file_new();
     if (!f) {
         return -ENOMEM;
     }
@@ -13358,7 +13537,7 @@ static int procfs_open_asound(int file, int flags)
     if (acc == 3 || asound_mode(file) != 0644 || !proc_privileged(current_proc)) {
         return -EACCES;
     }
-    f = kzalloc(sizeof(*f));
+    f = procfs_file_new();
     if (!f) {
         return -ENOMEM;
     }
@@ -13401,7 +13580,7 @@ static int procfs_open_acpicall(int flags)
     if (acc == 3 || !proc_privileged(current_proc)) {
         return -EACCES;
     }
-    f = kzalloc(sizeof(*f));
+    f = procfs_file_new();
     if (!f) {
         return -ENOMEM;
     }
@@ -13535,7 +13714,7 @@ static int procfs_open_irq(const struct vpath *vp, int flags)
     if (acc == 3 || (acc && (vp->procfile || !proc_privileged(current_proc)))) {
         return -EACCES;
     }
-    f = kzalloc(sizeof(*f));
+    f = procfs_file_new();
     if (!f) {
         return -ENOMEM;
     }
@@ -13591,7 +13770,7 @@ static int procfs_open_sysctl(int entry, int flags)
     if (acc == 3 || !sysctl_may(entry, op, NULL)) {
         return -EACCES;
     }
-    f = kzalloc(sizeof(*f));
+    f = procfs_file_new();
     if (!f) {
         return -ENOMEM;
     }
@@ -13952,46 +14131,86 @@ static int procfs_gen_pressure_cpu(struct procfs_text *t)
 }
 
 /* The files of the whole system whose text a generator makes from nothing
- * but `t`, by the kind of their node. */
+ * but `t`, by the kind of their node, and whether it runs under the big
+ * lock: for the disks, whose tables that lock guards, and vmstat's counts of
+ * them; the interfaces, the routes and the ARP table; the USB devices, the
+ * loop devices and the drivers' numbers; and the file locks, whose rows name
+ * their mounts. The other texts are counts, each read by itself, or are
+ * copied under a lock of their data's own. */
 static const struct {
     int kind;
     int (*gen)(struct procfs_text *t);
-} procfs_plain[] = {{VNODE_PROC_DISK, procfs_gen_disk},
-                    {VNODE_PROC_NET_DEV, procfs_gen_netdev},
-                    {VNODE_PROC_UPTIME, procfs_gen_uptime},
-                    {VNODE_PROC_STAT_SYS, procfs_gen_statsys},
-                    {VNODE_PROC_MEMINFO, procfs_gen_meminfo},
-                    {VNODE_PROC_LOADAVG, procfs_gen_loadavg},
-                    {VNODE_PROC_DISKSTATS, procfs_gen_diskstats},
-                    {VNODE_PROC_PARTITIONS, procfs_gen_partitions},
-                    {VNODE_PROC_VMSTAT, procfs_gen_vmstat},
-                    {VNODE_PROC_SLABINFO, procfs_gen_slabinfo},
-                    {VNODE_PROC_LOCKS, procfs_gen_locks},
-                    {VNODE_PROC_FS_LOCKWAIT, procfs_gen_lockwait},
-                    {VNODE_PROC_PRESSURE_IO, procfs_gen_pressure_io},
-                    {VNODE_PROC_PRESSURE_MEM, procfs_gen_pressure_mem},
-                    {VNODE_PROC_PRESSURE_CPU, procfs_gen_pressure_cpu},
-                    {VNODE_PROC_CPUINFO, procfs_gen_cpuinfo},
-                    {VNODE_PROC_USB, procfs_gen_usb},
-                    {VNODE_PROC_LOOP, procfs_gen_loop},
-                    {VNODE_PROC_INTERRUPTS, procfs_gen_interrupts},
-                    {VNODE_PROC_CONSOLE, procfs_gen_console},
-                    {VNODE_PROC_FILESYSTEMS, procfs_gen_filesystems},
-                    {VNODE_PROC_DEVICES, procfs_gen_devices},
-                    {VNODE_PROC_NET_ROUTE, procfs_gen_netroute},
-                    {VNODE_PROC_NET_ARP, procfs_gen_netarp}};
+    int big;
+} procfs_plain[] = {{VNODE_PROC_DISK, procfs_gen_disk, 1},
+                    {VNODE_PROC_NET_DEV, procfs_gen_netdev, 1},
+                    {VNODE_PROC_UPTIME, procfs_gen_uptime, 0},
+                    {VNODE_PROC_STAT_SYS, procfs_gen_statsys, 0},
+                    {VNODE_PROC_MEMINFO, procfs_gen_meminfo, 0},
+                    {VNODE_PROC_LOADAVG, procfs_gen_loadavg, 0},
+                    {VNODE_PROC_DISKSTATS, procfs_gen_diskstats, 1},
+                    {VNODE_PROC_PARTITIONS, procfs_gen_partitions, 1},
+                    {VNODE_PROC_VMSTAT, procfs_gen_vmstat, 1},
+                    {VNODE_PROC_SLABINFO, procfs_gen_slabinfo, 0},
+                    {VNODE_PROC_LOCKS, procfs_gen_locks, 1},
+                    {VNODE_PROC_FS_LOCKWAIT, procfs_gen_lockwait, 0},
+                    {VNODE_PROC_PRESSURE_IO, procfs_gen_pressure_io, 0},
+                    {VNODE_PROC_PRESSURE_MEM, procfs_gen_pressure_mem, 0},
+                    {VNODE_PROC_PRESSURE_CPU, procfs_gen_pressure_cpu, 0},
+                    {VNODE_PROC_CPUINFO, procfs_gen_cpuinfo, 0},
+                    {VNODE_PROC_USB, procfs_gen_usb, 1},
+                    {VNODE_PROC_LOOP, procfs_gen_loop, 1},
+                    {VNODE_PROC_INTERRUPTS, procfs_gen_interrupts, 0},
+                    {VNODE_PROC_CONSOLE, procfs_gen_console, 0},
+                    {VNODE_PROC_FILESYSTEMS, procfs_gen_filesystems, 0},
+                    {VNODE_PROC_DEVICES, procfs_gen_devices, 1},
+                    {VNODE_PROC_NET_ROUTE, procfs_gen_netroute, 1},
+                    {VNODE_PROC_NET_ARP, procfs_gen_netarp, 1}};
 
-/** The generator of `procfs_plain` for a node of `kind`, or NULL. */
-static int (*procfs_plain_gen(int kind))(struct procfs_text *t)
+/** The row of `procfs_plain` for a node of `kind`, or -1. */
+static int procfs_plain_row(int kind)
 {
     size_t i;
 
     for (i = 0; i < sizeof(procfs_plain) / sizeof(procfs_plain[0]); i++) {
         if (procfs_plain[i].kind == kind) {
-            return procfs_plain[i].gen;
+            return (int)i;
         }
     }
-    return NULL;
+    return -1;
+}
+
+/**
+ * Whether the text of the file `vp` is made under the big lock: a file of
+ * the whole system by its row of `procfs_plain`, a /proc/sys file by
+ * `sysctl_text_big`, a /sys file by `sysfs_text_big`, and a process's fdinfo,
+ * which reads the object of another process's descriptor. The files of
+ * /proc/net past the first, the swap areas, System V IPC and the devices'
+ * files have their tables under it too. The other files of a process are
+ * made with the process held, under its own locks, and the lock checker's
+ * under the checker's.
+ */
+static int procfs_text_big(const struct vpath *vp)
+{
+    int row = procfs_plain_row(vp->kind);
+
+    if (row >= 0) {
+        return procfs_plain[row].big;
+    }
+    switch (vp->kind) {
+    case VNODE_PROC_CMDLINE:
+    case VNODE_PROC_VERSION:
+    case VNODE_PROC_LOCKDEP:
+    case VNODE_PROC_LOCKDEP_STATS:
+        return 0;
+    case VNODE_PROC_SYS_FILE:
+        return sysctl_text_big(vp->sysent);
+    case VNODE_SYS_FILE:
+        return sysfs_text_big(vp->sysent, vp->procfile);
+    case VNODE_PROC_FDINFO:
+        return 1;
+    default:
+        return !procfs_needs_pid(vp->kind);
+    }
 }
 
 /**
@@ -14004,11 +14223,11 @@ static int (*procfs_plain_gen(int kind))(struct procfs_text *t)
  */
 static int procfs_gen_text(struct procfs_text *t, const struct vpath *vp, int pid, int *key)
 {
-    int (*plain)(struct procfs_text *t) = procfs_plain_gen(vp->kind);
+    int row = procfs_plain_row(vp->kind);
     int len;
 
-    if (plain) {
-        len = plain(t);
+    if (row >= 0) {
+        len = procfs_plain[row].gen(t);
     } else if (vp->kind == VNODE_PROC_CMDLINE) {
         /* The boot line and a newline, as Linux's /proc/cmdline has it. */
         const char *line = kcmdline_get();
@@ -14051,13 +14270,18 @@ static int procfs_gen_text(struct procfs_text *t, const struct vpath *vp, int pi
  * Render the file `vp` names into `t`, as `procfs_gen_text` does, which this
  * starts, or a table of mounts for its `view`: its length, with the text in
  * `t->buf` for the caller to free, or a negative error with nothing to free,
- * -ENOMEM when the heap ran out.
+ * -ENOMEM when the heap ran out. It takes the big lock for a table of mounts
+ * and for a text `procfs_text_big` names, and for no other.
  */
 static int procfs_render(struct procfs_text *t, const struct vpath *vp, int pid, int *key,
                          const struct mount_view *view)
 {
+    int big = (view || procfs_text_big(vp)) && !bkl_held();
     int len;
 
+    if (big) {
+        bkl_enter();
+    }
     procfs_text_init(t);
     if (view) {
         len = vp->kind == VNODE_PROC_FILE && vp->procfile == SYNTH_PROC_MOUNTINFO
@@ -14065,6 +14289,9 @@ static int procfs_render(struct procfs_text *t, const struct vpath *vp, int pid,
                   : procfs_gen_mounts(t, view);
     } else {
         len = procfs_gen_text(t, vp, pid, key);
+    }
+    if (big) {
+        bkl_exit();
     }
     /* -1 from a generator that ran out of heap is not -EPERM. */
     if (len < 0 || t->nomem) {
@@ -14217,7 +14444,7 @@ static int procfs_text_at_read(const struct vpath *vp)
     case VNODE_PROC_NET_ARP:
         return 0;
     default:
-        return procfs_is_mounts(vp) || procfs_plain_gen(vp->kind) != NULL;
+        return procfs_is_mounts(vp) || procfs_plain_row(vp->kind) >= 0;
     }
     switch (vp->procfile) {
     case SYNTH_PROC_CMDLINE:
@@ -14323,7 +14550,7 @@ int procfs_open(const struct vpath *vp, int flags)
         return -EACCES;
     }
 
-    f = kzalloc(sizeof(*f));
+    f = procfs_file_new();
     if (!f) {
         return -ENOMEM;
     }

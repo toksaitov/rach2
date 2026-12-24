@@ -205,11 +205,14 @@ int32_t fd_ring_rw(struct fd_entry *e, uintptr_t addr, uint32_t count, int64_t p
  * Returns 0 or -errno. May sleep under the big lock. */
 int32_t fd_ring_sync(struct fd_entry *e, int data);
 
-/** The host and domain names of the caller's UTS namespace, which uname
- * gives as its node name and domain name, for /proc/sys/kernel/hostname and
- * domainname. */
-const char *uts_hostname(void);
-const char *uts_domainname(void);
+struct utsns;
+
+/** Copy the host name of the UTS namespace `ns` to `host` and its domain
+ * name to `domain`, 65 bytes each with their NUL, both of one moment; NULL
+ * for one that is not wanted. They are uname's node name and domain name and
+ * the texts of /proc/sys/kernel/hostname and domainname. It takes no lock
+ * but a spinlock of its own. */
+void uts_names(const struct utsns *ns, char *host, char *domain);
 
 /** Whether the caller may set them: privileged over its UTS namespace. */
 int uts_privileged(void);
