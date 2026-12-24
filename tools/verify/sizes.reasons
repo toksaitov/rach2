@@ -788,8 +788,6 @@ tools/inspect/setidcheck.c:check_manifest lines 182 an inspector's check, one wa
 tools/inspect/setidcheck.c:check_suid_config complexity 33 an inspector's check, one walk over the format it reads
 tools/inspect/setidcheck.c:check_suid_config lines 128 an inspector's check, one walk over the format it reads
 tools/inspect/setidcheck.c:entry_add_trusted params 7 an inspector's check, one walk over the format it reads
-tools/inspect/setidcheck.c:ext2_open complexity 42 an inspector's check, one walk over the format it reads
-tools/inspect/setidcheck.c:ext2_open lines 111 an inspector's check, one walk over the format it reads
 tools/inspect/setidcheck.c:ext2_push params 9 an inspector's check, one walk over the format it reads
 tools/inspect/setidcheck.c:ext2_reach complexity 27 an inspector's check, one walk over the format it reads
 tools/inspect/setidcheck.c:parse_manifest complexity 31 an inspector's check, one walk over the format it reads
