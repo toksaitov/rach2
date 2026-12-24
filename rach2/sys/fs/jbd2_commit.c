@@ -383,6 +383,7 @@ static int log_commit(struct logging *l)
         be32_put(p + JBD2_C_CHKSUM, crc32c(c->super.seed, p, l->j->block_size));
     }
     rc = bcache_flush(l->j->dev);
+    rc = rc ? rc : l->j->error;
     if (rc == 0) {
         rc = log_write(l->j, l->at, 1, p);
     }
@@ -566,15 +567,17 @@ static enum duty duty_next(const struct jbd2 *j)
     return log_heavy(j, c) ? DUTY_EMPTY : DUTY_NONE;
 }
 
-/** Write the error of the abort into the journal's superblock, whose tail
- * stays, so that the next mount and `e2fsck` find it. The disk may refuse this
- * too. */
+/** After an abort, stop the cache's writes to the volume, which cannot be done
+ * by who aborts, under the cache's locks. Then write the error into the
+ * journal's superblock, whose tail stays, so that the next mount and `e2fsck`
+ * find it. The disk may refuse this too. */
 static void error_note(struct jbd2 *j)
 {
     struct jbd2_commit *c = j->commit;
     int rc;
 
     c->noted = 1;
+    bcache_halt_writes(j->dev);
     be32_put(c->raw + JBD2_S_ERRNO, (uint32_t)j->error);
     rc = jbd2_super_write(j, c->super.sequence, c->super.start);
     if (rc == 0) {
