@@ -309,7 +309,6 @@ static int tree_find(struct ext2_mount *em, const struct ext2_node *n, uint32_t 
     const char *why = tree_head_fault(p, TREE_ROOT_ROOM);
     struct ext2_meta m;
     ext2_blk_t blk = 0;
-    uint32_t first = 0;
     int level = 0, rc;
 
     path->end = TREE_END;
@@ -319,7 +318,7 @@ static int tree_find(struct ext2_mount *em, const struct ext2_node *n, uint32_t 
     }
     while (!why) {
         struct tree_step *step = &path->step[level];
-        uint32_t at;
+        uint32_t at, first;
 
         step->blk = blk;
         step->count = tree_count(p);
