@@ -2790,6 +2790,30 @@ static void ranges_size(struct ext2_node *n)
     tx_holds = 0;
 }
 
+/** A volume filled by one reservation: each second block of it can be written,
+ * in any order, and a block be taken out of what is left, though each makes an
+ * extent more and the tree gets nodes from the blocks kept for them. Data gets
+ * none of those. */
+static void ranges_kept(struct ext2_node *n)
+{
+    static uint8_t some[1024];
+    uint32_t bs = 1024, blocks, i, at;
+    int rc = ext2_truncate(&mnt, n, 0, 1);
+
+    check(rc == 0 && ext2_fallocate(&mnt, n, 0, 0, 90000ul * bs) == -ENOSPC, "a volume filled");
+    blocks = (uint32_t)(n->size / bs);
+    memset(some, 7, sizeof(some));
+    for (i = 0, rc = 0; i < blocks / 2 && rc == 0; i++) {
+        at = (uint32_t)(i * 7919ul % (blocks / 2)) * 2;
+        rc = ext2_write(&mnt, n, some, bs, (uint64_t)at * bs) == (int32_t)bs ? 0 : -ENOSPC;
+    }
+    check(rc == 0 && extents(n) >= blocks - 1, "write %u of %u into a full volume: %u extents", i,
+          blocks / 2, extents(n));
+    rc = ext2_write(&mnt, n, some, bs, (uint64_t)(blocks + 1) * bs);
+    check(rc == -ENOSPC && ext2_free_blocks(em) != 0, "a block of data: %d with %lu free", rc,
+          (unsigned long)ext2_free_blocks(em));
+}
+
 /** The answers of `fallocate`, and the form of the file it leaves. */
 static void ranges_rows(void)
 {
@@ -2798,6 +2822,7 @@ static void ranges_rows(void)
     ranges_errors(n);
     ranges_form(n);
     ranges_size(n);
+    ranges_kept(n);
     ext2_node_lock(n);
     file_end(n, "ranges");
 }

@@ -555,7 +555,7 @@ static int tree_leave(struct tree_change *c, ext2_blk_t blk, int use)
 static int tree_block_take(struct tree_change *c, uint32_t hint)
 {
     uint32_t *blk = &c->blk[c->fresh];
-    int rc = ext2_alloc_block(c->em, hint, blk), level;
+    int rc = ext2_alloc_node(c->em, hint, blk), level;
 
     if (rc != 0) {
         return rc;
