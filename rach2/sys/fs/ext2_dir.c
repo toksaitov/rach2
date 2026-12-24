@@ -1197,8 +1197,9 @@ int ext2_dir_write(struct ext2_mount *em, const struct ext2_node *d, uint64_t of
 
 /** Take a block for the missing block `index` of directory `d` in the caller's
  * handle on a volume with a journal, hold it into `m`, and raise `d->blocks`.
- * 0, or -errno with the block given back, though the inode has to be stored; a
- * block of a tree, which cannot be, stops the journal. */
+ * 0, or -errno with the block given back, though the inode has to be stored.
+ * One that a pointer block names cannot be, and stops the journal; one of a
+ * tree is refused after it is taken by a stopped journal alone. */
 static int dir_take(struct ext2_mount *em, struct ext2_node *d, uint32_t index, struct ext2_meta *m)
 {
     struct ext2_run run;

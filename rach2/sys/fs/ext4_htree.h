@@ -62,7 +62,8 @@ struct ext4_htree_way {
     struct ext2_window *w;
     struct ext4_htree_step step[EXT4_HTREE_DEPTH];
     uint32_t depth;             /* the steps there are, 1 or 2 */
-    uint32_t leaf;              /* the directory's block the way ends at */
+    uint32_t leaf;              /* the directory's block the way ends at, */
+    uint32_t low;               /* whose names have this hash or a later one */
     uint32_t left;              /* the leaves it may still go on to */
     uint32_t version;           /* the root's EXT4_HASH_ */
     struct ext4_name_hash hash; /* of the name looked for */
