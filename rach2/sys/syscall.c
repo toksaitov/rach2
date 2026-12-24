@@ -4458,8 +4458,9 @@ static void _syscall_handler(isr_params_t *params)
  * network (`fd_net_unlocked`) and, but for close, for a file or directory of a
  * type that sets `reads_unlocked` (`file_vfs_unlocked`); getdents64 lists such
  * a directory, fstatat, newfstatat and statx stat a path the name cache
- * finishes or a descriptor fstat admits (`stat_at_unlocked`), and open and
- * openat make a read-only descriptor of such a file (`open_unlocked`), and
+ * finishes or a descriptor fstat admits (`stat_at_unlocked`), and open,
+ * openat and openat2 without a RESOLVE_ flag make a read-only descriptor of
+ * such a file (`open_unlocked`), and
  * access, faccessat and faccessat2 check a path the name cache finishes
  * (`access_unlocked`), and readlink and readlinkat read a link it finds
  * (`readlink_unlocked`), each taking the big lock for anything else; poll,
@@ -4515,7 +4516,7 @@ static void unlock_file_calls(void)
         sys_utimensat,    sys_statfs,     sys_fstatfs,
         sys_statfs64,     sys_fstatfs64,  sys_utimensat_time64,
         sys_mknod,        sys_mknodat,    sys_memfd_create,
-        sys_memfd_secret,
+        sys_memfd_secret, sys_openat2,
     };
     uint32_t i;
 
