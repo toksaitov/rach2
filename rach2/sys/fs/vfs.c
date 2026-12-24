@@ -3369,7 +3369,7 @@ static int walk_component(const char **path, char *comp)
 /* How a walk keeps the mounts and nodes it looks at: */
 #define WALK_READS 0 /* by its RCU read section, which writes nothing and may not sleep */
 #define WALK_KEEPS 1 /* each by a hold, with its mount entered, so that it may sleep */
-#define WALK_BIG   2 /* so too, and under the big lock */
+#define WALK_BIG   2 /* so too, one step at a time, and asking the one sequence */
 #define WALK_DONE  3 /* not at all: the walk has ended or given up, and holds nothing */
 
 /* How many of the directories above it a walk keeps for `..`. */
@@ -3397,17 +3397,19 @@ struct walk_links {
  * path, and what it keeps. It begins under RCU and takes no hold and no lock,
  * as Linux's walk with LOOKUP_RCU does; it goes on with holds from a step that
  * may sleep (`walk_unlazy`), as Linux's does after `try_to_unlazy`
- * (fs/namei.c:840); and it takes the big lock for a step that needs it
- * (`walk_big`) and gives it back once it stands where it needs none
- * (`walk_small`). Without the big lock it stands only on a mount of a type
- * `walk_cacheable` admits. Nothing keeps a name, a mount or a root as the walk
- * found it: `seen` tells of their changes, and each answer, an error too,
+ * (fs/namei.c:840); and it goes in WALK_BIG for a step on a type that
+ * `walk_cacheable` does not admit (`walk_big`), until it stands on one that it
+ * does (`walk_small`). In WALK_BIG it has the big lock while a KRFFS is mounted
+ * (`mounts_big`), whose nodes move under that lock and count no holds, and
+ * without it stands on none. Nothing keeps a name, a mount or a root as the
+ * walk found it: `seen` tells of their changes, and each answer, an error too,
  * stands only if there was none.
  */
 struct walk {
     struct vfs_ref cur; /* where it stands; no mount before it has started */
     int mode;           /* WALK_READS, WALK_KEEPS, WALK_BIG or WALK_DONE */
-    int big;            /* it began under the big lock and stays there */
+    int big;            /* it began in WALK_BIG and stays there */
+    int locked;         /* in WALK_BIG, it has the big lock (`walk_lock_big`) */
     int plain;          /* `walk_plain` may take steps for it */
     int cwd;            /* its relative path starts at the working directory */
     int cached;         /* it never takes the big lock (`vfs_resolve_cached`) */
@@ -3565,15 +3567,40 @@ static int walk_unlazy(struct walk *w, void *found)
     return walk_take_holds(w, found, 1);
 }
 
+/** Put the walk `w` in WALK_BIG: while a KRFFS is mounted under the big lock,
+ * with where it stands among the thread's walk holders (`walk_hold_add`). */
+static void walk_lock_big(struct walk *w)
+{
+    w->locked = mounts_big();
+    if (w->locked) {
+        bkl_enter();
+        walk_hold_add(&w->cur);
+    }
+    w->mode = WALK_BIG;
+}
+
+/** Give back what `walk_lock_big` took, but the big lock itself with `keep`:
+ * whether that stays with the caller. */
+static int walk_unlock_big(struct walk *w, int keep)
+{
+    if (!w->locked) {
+        return 0;
+    }
+    walk_hold_drop(&w->cur);
+    if (!keep) {
+        bkl_exit();
+    }
+    return keep;
+}
+
 /**
- * Take the big lock for the walk `w`, with holds on where it stands and on
- * `found` as `walk_unlazy` takes them; the directories it keeps for `..` go,
- * since under the lock it climbs by the type's own `..`. Where it stands is
- * then registered among the thread's walk holders (`walk_hold_add`), and a keep
- * is at hand for an answer on a KRFFS (`walk_keep_spare`). What the walk has
- * read is asked for once, under the lock, and only by the one sequence, since
- * every answer asks in full (`walk_answer`). 0, at once for a walk that has the
- * lock; WALK_AGAIN for one that never takes it, which stays as it was, and when
+ * Put the walk `w` in WALK_BIG (`walk_lock_big`), with holds on where it stands
+ * and on `found` as `walk_unlazy` takes them; the directories it keeps for `..`
+ * go, since in that mode it climbs by the type's own `..`. A keep is at hand
+ * for an answer on a KRFFS (`walk_keep_spare`). What the walk has read is asked
+ * for once, after that, and only by the one sequence, since every answer asks
+ * in full (`walk_answer`). 0, at once for a walk in that mode; WALK_AGAIN for
+ * one that never takes the big lock, which stays as it was, and when
  * something it has read changed while it waited; or -ENOMEM. A walk that still
  * comes down to its start (`walk_from_table`) goes again too. `found` stays
  * held but when the walk is in WALK_DONE. May sleep.
@@ -3593,26 +3620,37 @@ static int walk_big(struct walk *w, void *found)
     if (rc != 0) {
         return rc;
     }
-    bkl_enter();
-    w->mode = WALK_BIG;
-    walk_hold_add(&w->cur);
+    walk_lock_big(w);
     rc = walk_keep_spare();
     return rc != 0 ? rc : walk_seen_calm(w->seen) ? 0 : WALK_AGAIN;
 }
 
-/** Give the big lock back when the walk, which is under it, took it for a step
- * (`walk_big`) and now stands where it needs none, but on a type of tables,
- * where a name sent it there. */
+/** Take the walk out of WALK_BIG when it went there for a step (`walk_big`) and
+ * now stands on a type that needs it no more, but on a type of tables, where a
+ * name sent it there. */
 static void walk_small(struct walk *w)
 {
     if (!w->big && walk_cacheable(w->cur.mnt) && !walk_by_table(w->cur.mnt)) {
-        walk_hold_drop(&w->cur);
+        (void)walk_unlock_big(w, 0);
         w->mode = WALK_KEEPS;
-        bkl_exit();
     }
 }
 
-/** Send the walk round again under the big lock, to ask the one sequence
+/** Before a step of a walk that may be in WALK_BIG, which it leaves when it can
+ * (`walk_small`): whether it must go again, since something changed while the
+ * last step slept, or since it stands on a KRFFS that was mounted after it
+ * asked for one (`walk_lock_big`), of whose nodes it may read nothing. */
+static __inline__ int walk_big_moved(struct walk *w)
+{
+    if (w->mode != WALK_BIG) {
+        return 0;
+    }
+    walk_small(w);
+    return w->mode == WALK_BIG &&
+           ((!w->locked && nodes_big(w->cur.mnt)) || !walk_seen_calm(w->seen));
+}
+
+/** Send the walk round again in WALK_BIG, to ask the one sequence
  * (`walk_seen_begin_all`), since what it is about to read has no count:
  * WALK_AGAIN. */
 static int walk_whole(struct walk *w)
@@ -5006,22 +5044,16 @@ static int walk_plain(struct walk *w)
 
 /** Walk from where the walk starts to the end of its path, by `walk_plain`
  * where it can and by one step of `walk_rest` or `walk_step` at a time where
- * not: 0, WALK_AGAIN, or a negative errno. Under the big lock each step begins
- * only while nothing has changed in the sleeps of the last, and a type that
- * takes the rest of a path is asked under it. */
+ * not: 0, WALK_AGAIN, or a negative errno. In WALK_BIG each step begins only
+ * while nothing has changed in the sleeps of the last, and a type that takes
+ * the rest of a path is asked in it. */
 static int walk_path(struct walk *w)
 {
     const struct vfs_mount *mnt;
     int rc = 0;
 
     while (rc == 0) {
-        if (w->mode == WALK_BIG) {
-            walk_small(w);
-            if (w->mode == WALK_BIG && !walk_seen_calm(w->seen)) {
-                return WALK_AGAIN;
-            }
-        }
-        if (walk_landed(w) != 0) {
+        if (walk_big_moved(w) || walk_landed(w) != 0) {
             return WALK_AGAIN;
         }
         while (*w->p == '/') {
@@ -5109,8 +5141,8 @@ static int walk_end(struct walk *w)
 }
 
 /**
- * Begin the walk `w` of `path` and what it reads: under the big lock, to ask
- * the one sequence, with `big` (`walk_seen_take`), else in an RCU read section
+ * Begin the walk `w` of `path` and what it reads: in WALK_BIG, to ask the one
+ * sequence, with `big` (`walk_seen_take`), else in an RCU read section
  * with `w->seen` begun by the caller. The path starts at `*start`, or when that
  * is NULL and `path` is a page that keeps a directory at that one, which goes
  * into `*held`, with the path after the directory's own; a scoped walk's starts
@@ -5124,8 +5156,9 @@ static int walk_open(struct walk *w, const struct vfs_ref **start, const char *p
     const char *from = path;
     int rc = 0;
 
-    w->mode = big ? WALK_BIG : WALK_READS;
+    w->mode = WALK_READS;
     w->big = big;
+    w->locked = 0;
     w->missing = 0;
     w->last = NULL;
     w->down = NULL;
@@ -5137,8 +5170,7 @@ static int walk_open(struct walk *w, const struct vfs_ref **start, const char *p
     w->cur.mnt = held->mnt = NULL;
     w->cur.node = held->node = NULL;
     if (big) {
-        bkl_enter();
-        walk_hold_add(&w->cur);
+        walk_lock_big(w);
         rc = walk_seen_take(w->seen, *start ? NULL : path);
         if (rc == 0 && !*start) {
             held->mnt = path_buf_mount(&path, &held->node);
@@ -5169,6 +5201,8 @@ static int walk_open(struct walk *w, const struct vfs_ref **start, const char *p
  * it holds what it keeps. */
 static void walk_close(struct walk *w, int answered)
 {
+    int big;
+
     if (w->mode == WALK_READS) {
         rcu_read_unlock();
     }
@@ -5179,11 +5213,9 @@ static void walk_close(struct walk *w, int answered)
     path_buf_put(w->links.linkpath);
     path_buf_put(w->links.target);
     if (w->mode == WALK_BIG) {
-        walk_hold_drop(&w->cur);
-        if (answered && w->kept_big) {
+        big = walk_unlock_big(w, answered && w->kept_big);
+        if (big) {
             *w->kept_big = 1;
-        } else {
-            bkl_exit();
         }
     }
     w->mode = WALK_DONE;
@@ -5255,8 +5287,8 @@ int vfs_walk_begin(struct walk_seen *seen)
  * caller and every type, as Linux's `link_path_walk` is, and goes on in the
  * cheapest way each step allows (`struct walk`): as a reader under RCU that
  * writes to nothing another walk reads; with holds, from a step that may sleep;
- * and under the big lock for a step on a type that needs it, so that a path to
- * /proc takes the lock for the part below /proc alone.
+ * and in WALK_BIG for a step on a type that needs it, under the big lock while
+ * a KRFFS is mounted.
  *
  * On a type with symbolic links, a name that is one is followed when more of
  * the path comes after it, and at the end unless the caller passed
@@ -5280,9 +5312,9 @@ int vfs_walk_begin(struct walk_seen *seen)
  * own path alone, so that no change elsewhere sends it round. When a change on
  * its path did, or it must read what no count tells of, a `..` above its start
  * or more than WALK_SEEN_NAMES names, or the caller's last stamp no longer held
- * (`vfs_stamp_failed`), the next is made under the big lock, once no change is
- * under way anywhere, and asks the one sequence, as Linux's walk goes again
- * with references and then under `rename_lock`'s. The two take turns while each
+ * (`vfs_stamp_failed`), the next begins in WALK_BIG, once no change is under
+ * way anywhere, and asks the one sequence, as Linux's walk goes again with
+ * references and then under `rename_lock`'s. The two take turns while each
  * loses, which the walk gate counts as WALK_GATE_RESTART, and a walk that loses
  * often keeps the changes of names back (`vfs_seq_lost`). The stamp of the
  * attempt that finishes, with a node or an error, is left with the thread
@@ -11504,20 +11536,20 @@ static int mount_construct(struct vfs_mount *m, uint32_t flags, const char *opti
     return 0;
 }
 
-/* A mount or a bind whose walks lost to a change of what a path names walks
- * again; after WALK_TRIES losses it goes on under the big lock, which the
- * changes that beat it then take too (`vfs_seq_crowded`). */
+/* How often a bind that finds nothing at a path a change has made old walks to
+ * it again. */
 #define WALK_TRIES 4
 
-/** Count a loss in `*lost` and take the big lock after WALK_TRIES of them, or
- * once a KRFFS is mounted, with `*big` set when this took it. */
+/** Count in `*lost` that a mount, a bind or an unmount lost its walks to a
+ * change of what a path names and walks again (`vfs_seq_lost`), and take the
+ * big lock once a KRFFS is mounted, with `*big` set when this took it. */
 static void walk_lost(int *lost, int *big)
 {
-    if ((++*lost == WALK_TRIES || mounts_big()) && !bkl_held()) {
+    if (mounts_big() && !bkl_held()) {
         bkl_enter();
         *big = 1;
     }
-    vfs_seq_lost((uint32_t)*lost);
+    vfs_seq_lost((uint32_t)++*lost);
 }
 
 /** The wait condition of `walk_again`: the mount of the number at `arg` is not
@@ -12388,6 +12420,9 @@ void vfs_walk_keeps_end(void)
     if (current_proc->mounts_due) {
         current_proc->mounts_due = 0;
         reap_waiting();
+    }
+    if (current_proc->walk_crowd) {
+        vfs_seq_lost_end();
     }
 }
 
