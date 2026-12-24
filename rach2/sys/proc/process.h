@@ -1906,6 +1906,15 @@ void reparent_children(uint32_t dead_pid);
  */
 int proc_exit_cleanup(int32_t status);
 
+/**
+ * End and reap every user process but the current one, and wait until the
+ * current one's other threads have ended and left their processors, for the
+ * last thread of an init that hands the machine back to the debug shell. The
+ * thread has left its process's count and still runs under the scheduler. The
+ * caller holds no lock; may sleep. Defined in syscall_proc.c.
+ */
+void proc_end_others(void);
+
 /** Give up what the end of the current process, whose last thread this is,
  * takes from its session: the framebuffer the process owns, the console its
  * session leads, hung up, and the pty slaves that session controls, each
