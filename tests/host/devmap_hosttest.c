@@ -613,9 +613,7 @@ void *kmalloc(size_t n)
 /** The host's malloc, zeroed. */
 void *kzalloc(size_t n)
 {
-    void *p = malloc(n);
-
-    return p ? k_memset(p, 0, n) : NULL;
+    return calloc(1, n);
 }
 
 /** The host's free. */

@@ -192,7 +192,7 @@ struct model_frame {
     unsigned refs;
 };
 static struct model_frame frames[64];
-static int frames_live, pins;
+static int frames_live, pins, writers;
 
 /** Release one page hold, freeing its bytes when the final holder goes. */
 uint32_t frame_unref(uintptr_t phys)
@@ -211,6 +211,55 @@ uint32_t frame_unref(uintptr_t phys)
     }
     CHECK(0, "release known frame");
     return 0;
+}
+
+/** Take one more hold of the page `phys` for a pin: 0, or -ENOMEM. */
+int frame_pin(uintptr_t phys)
+{
+    unsigned i;
+    for (i = 0; i < 64; i++) {
+        if (frames[i].phys == phys) {
+            frames[i].refs++;
+            pins++;
+            return 0;
+        }
+    }
+    CHECK(0, "pin known frame");
+    return -ENOMEM;
+}
+
+/** Let go of a pin and of its hold. */
+void frame_unpin(uintptr_t phys)
+{
+    pins--;
+    frame_unref(phys);
+}
+
+/** The size the row gave the file. */
+uint64_t shmem_size(const struct shmem *sh)
+{
+    return sh->size;
+}
+
+/** Count a writable mapping, which nothing refuses here. */
+int shmem_map_writable(struct shmem *sh)
+{
+    (void)sh;
+    writers++;
+    return 0;
+}
+
+/** Take the count of a writable mapping back. */
+void shmem_unmap_writable(struct shmem *sh)
+{
+    (void)sh;
+    writers--;
+}
+
+/** Nothing: the model's record needs no lock and no list of spaces. */
+void shmem_init(struct shmem *sh)
+{
+    (void)sh;
 }
 
 /** Find a resident page in the model's single leaf. */
@@ -252,7 +301,7 @@ int shmem_allocate(struct shmem *sh, uint64_t off, uint64_t len)
     return 0;
 }
 
-/** Give a page, new when there is none, with a reference for the caller. */
+/** Take a hold of a resident or newly allocated page. */
 uintptr_t shmem_map_page(struct shmem *sh, uint32_t page)
 {
     uintptr_t phys;
@@ -715,7 +764,7 @@ static void udmabuf_import(void)
     item.memfd = (uint32_t)memfd;
     fd = udma_create(UDMABUF_FLAGS_CLOEXEC, 1, &item);
     CHECK(fd >= 0 && pins == 2, "udmabuf pins both memfd pages");
-    CHECK(memfd_pages.writable == 0, "the look at the pages leaves no writable mapping");
+    CHECK(writers == 0, "the range counts as mapped to write only until its pages are pinned");
     handle = import_fd(&c, fd);
     CHECK(import_fd(&c, fd) == handle, "udmabuf import cache");
     obj = drm_handle_find(&c.objects, handle);
@@ -735,7 +784,7 @@ static void udmabuf_import(void)
     CHECK(frames_live == 2 && mapped_page(&vma, 1) == phys,
           "pins outlive memfd, dma-buf fds and handles");
     unmap(&vma);
-    CHECK(!frames_live && !pins, "last udmabuf import mapping frees pinned frames");
+    CHECK(!frames_live && pins == 0, "last udmabuf import mapping frees pinned frames");
 }
 
 /** Fail each allocation in export and import, then retry on the same files. */

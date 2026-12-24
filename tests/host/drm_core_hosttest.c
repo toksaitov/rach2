@@ -410,7 +410,7 @@ int copy_from_user(void *dst, const void __user *src, size_t n)
 #define MODEL_PAGES 64
 static int frames_live;
 
-/** Nothing: the model's pages need no lock. */
+/** Nothing: the model's record needs no lock and no list of spaces. */
 void shmem_init(struct shmem *sh)
 {
     (void)sh;

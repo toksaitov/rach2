@@ -648,7 +648,7 @@ int signal_kill_pending(void)
     return model_killed;
 }
 
-/** Nothing: the model's pages need no lock. */
+/** Nothing: the model's record needs no lock and no list of spaces. */
 void shmem_init(struct shmem *sh)
 {
     (void)sh;
