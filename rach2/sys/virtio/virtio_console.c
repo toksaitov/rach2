@@ -2418,8 +2418,8 @@ static void vcon_removed(struct virtio_dev *v)
     if (!d) {
         return;
     }
-    klog(KLOG_INFO, "virtio_console", "removed: %s", v->name);
     mutex_lock(&vcon_mutex);
+    klog(KLOG_INFO, "virtio_console", "removed: %s", v->name);
     vcon_remove(d);
     mutex_unlock(&vcon_mutex);
     virtio_put(v);
@@ -2543,13 +2543,12 @@ static void vcon_ports_start(struct vcon *d)
 }
 
 /** Wait, at most VCON_BOOT_WAIT_MS, until each port the boot line names
- * carries the console, reaping the control queues with interrupts off and
- * acting on their messages, as the thread would. Under `vcon_mutex`. */
+ * carries the console, reaping the control queues and acting on their
+ * messages, as the thread would. Under `vcon_mutex`. */
 static void vcon_boot_wait(void)
 {
     struct vcon *d;
     uint64_t start = arch_cycles(), limit = vcon_cycles(VCON_BOOT_WAIT_MS);
-    uint32_t flags = kirq_save();
 
     while (vcon_want_n > 0) {
         for (d = vcon_list; d; d = d->next) {
@@ -2570,7 +2569,6 @@ static void vcon_boot_wait(void)
         touch_nmi_watchdog();
         arch_relax();
     }
-    kirq_restore(flags);
 }
 
 /** The lowest device number no bound device has. */
