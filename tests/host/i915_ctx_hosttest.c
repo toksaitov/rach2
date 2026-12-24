@@ -419,6 +419,12 @@ int wq_wait_event_nointr(wait_queue_t *wq, wq_cond_fn cond, void *arg)
     return 0;
 }
 
+/** The same in the kernel's own threads. */
+int wq_wait_event_idle(wait_queue_t *wq, wq_cond_fn cond, void *arg)
+{
+    return wq_wait_event_nointr(wq, cond, arg);
+}
+
 /* Whether the next interruptible sleep ends at once with -EINTR, as one
  * a signal ends. */
 static int intr_next;

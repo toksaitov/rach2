@@ -17,6 +17,7 @@
  * host-deps: tests/host/compat/psi_none.c
  * host-deps: tests/host/compat/tasklist_none.c
  * host-deps: tests/host/compat/dir_held_host.c
+ * host-deps: tests/host/compat/devkick_none.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
  *
  * The rows check:

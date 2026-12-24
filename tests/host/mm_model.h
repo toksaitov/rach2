@@ -822,6 +822,12 @@ void bkl_timer_event(struct hrtimer *timer)
 {
     (void)timer;
 }
+
+/** Nothing, as `bkl_timer_event`. */
+void own_timer_event(struct hrtimer *timer)
+{
+    (void)timer;
+}
 #else
 /* 0: no frame taken calls the watch. */
 volatile uint32_t mem_watch_below;

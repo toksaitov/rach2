@@ -34,6 +34,13 @@ void bkl_timer_event(struct hrtimer *timer)
     (void)timer;
 }
 
+/** Nothing, as `bkl_timer_event`: the mark of a timer whose work has locks of
+ * its own. */
+void own_timer_event(struct hrtimer *timer)
+{
+    (void)timer;
+}
+
 /** Nothing, as `bkl_timer_event`: the mark of a timer of the network's. */
 void net_timer_event(struct hrtimer *timer)
 {
