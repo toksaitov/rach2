@@ -143,7 +143,8 @@
  * `privacy-kept-opens`, `privacy-dumpable`, `privacy-kept-files`,
  * `privacy-dev-list`, `privacy-kept-links`, `privacy-fchdir-owner`,
  * `privacy-fd-walk`, `privacy-link-walks`, `fd-size-reserved`,
- * `timer-si-timer`, `timer-overrun`, `timer-delete`, `sigqueue`,
+ * `timer-si-timer`, `timer-overrun`, `timer-delete`, `timer-ended-thread`,
+ * `sigqueue`,
  * `rt-sigqueueinfo`, `pty-nonblock-eagain`, `pty-writer-sleeps`, `pty-64k`,
  * `pty-whole-lines`, `signalfd-eagain`, `signalfd-read`, `itimer-interval`,
  * `itimer-signals`, `ptimer-gettime`, `ptimer-signals`, `itimer-first-tick`,
@@ -368,6 +369,89 @@ static int refusals(void)
     return 0;
 }
 
+/* The pipes on which the thread of `timer_ended_thread` gives its id and waits
+ * to be told to end. */
+static int ending_id[2], ending_go[2];
+
+/** Give this thread's id and end when told to. */
+static void *ending_thread(void *arg)
+{
+    pid_t tid = (pid_t)syscall(SYS_gettid);
+    char c;
+
+    (void)arg;
+    if (write(ending_id[1], &tid, sizeof tid) == (ssize_t)sizeof tid) {
+        (void)read(ending_go[0], &c, 1);
+    }
+    return NULL;
+}
+
+/**
+ * Check that a timer whose SIGEV_THREAD_ID names a thread sends nothing once
+ * that thread has ended, as Linux's finds no task for its pid: a one-shot timer
+ * and a periodic one of 1 ms, armed after the thread is joined, leave no signal
+ * pending when a later timer of the process's own signal, 20 ms on, has
+ * expired; the periodic one keeps its interval. SIGUSR2 is blocked. Returns 0,
+ * or 1 after the failure is printed.
+ */
+static int timer_ended_thread(void)
+{
+    struct itimerspec its, got;
+    struct sigevent ev;
+    pthread_t thread;
+    timer_t aimed[2], own;
+    sigset_t pending, alarm;
+    siginfo_t si;
+    pid_t tid = 0;
+    int i, ok;
+
+    if (pipe(ending_id) != 0 || pipe(ending_go) != 0 ||
+        pthread_create(&thread, NULL, ending_thread, NULL) != 0 ||
+        read(ending_id[0], &tid, sizeof tid) != (ssize_t)sizeof tid) {
+        return fail("the thread a timer's signal is for");
+    }
+    memset(&ev, 0, sizeof ev);
+    ev.sigev_notify = SIGEV_THREAD_ID;
+    ev.sigev_signo = SIGUSR2;
+    ev.sigev_notify_thread_id = tid;
+    ok = timer_create(CLOCK_MONOTONIC, &ev, &aimed[0]) == 0 &&
+         timer_create(CLOCK_MONOTONIC, &ev, &aimed[1]) == 0;
+    ev.sigev_notify = SIGEV_SIGNAL;
+    ev.sigev_signo = SIGALRM;
+    sigemptyset(&alarm);
+    sigaddset(&alarm, SIGALRM);
+    sigprocmask(SIG_BLOCK, &alarm, NULL);
+    ok = ok && timer_create(CLOCK_MONOTONIC, &ev, &own) == 0;
+    if (write(ending_go[1], "e", 1) != 1 || pthread_join(thread, NULL) != 0 || !ok) {
+        return fail("timer_create with SIGEV_THREAD_ID, and the thread's end");
+    }
+    memset(&its, 0, sizeof its);
+    its.it_value.tv_nsec = 1000000;
+    ok = timer_settime(aimed[0], 0, &its, NULL) == 0;
+    its.it_interval.tv_nsec = 1000000;
+    ok = ok && timer_settime(aimed[1], 0, &its, NULL) == 0;
+    memset(&its, 0, sizeof its);
+    its.it_value.tv_nsec = 20000000;
+    if (!ok || timer_settime(own, 0, &its, NULL) != 0 || sigwaitinfo(&alarm, &si) != SIGALRM) {
+        return fail("timer_settime of the timers of a thread that has ended");
+    }
+    sigpending(&pending);
+    ok = !sigismember(&pending, SIGUSR2) && timer_gettime(aimed[1], &got) == 0 &&
+         got.it_interval.tv_nsec == 1000000;
+    for (i = 0; i < 2; i++) {
+        timer_delete(aimed[i]);
+        close(ending_id[i]);
+        close(ending_go[i]);
+    }
+    timer_delete(own);
+    sigprocmask(SIG_UNBLOCK, &alarm, NULL);
+    if (!ok) {
+        return fail("a timer for a thread that has ended sent its signal");
+    }
+    held();
+    return 0;
+}
+
 /**
  * Check POSIX timers on SIGUSR2, which stays blocked and is taken by
  * sigwaitinfo. Returns 0, or 1 after the failure is printed.
@@ -414,7 +498,7 @@ static int timers(void)
     held();
     while (sigtimedwait(&set, &si, &zero) == SIGUSR2) {
     }
-    return 0;
+    return timer_ended_thread();
 }
 
 /**
@@ -3567,6 +3651,7 @@ static const char *const after_rows[] = {"clock-adjtime",
                                          "timer-si-timer",
                                          "timer-overrun",
                                          "timer-delete",
+                                         "timer-ended-thread",
                                          "sigqueue",
                                          "rt-sigqueueinfo",
                                          "pty-nonblock-eagain",

@@ -101,6 +101,9 @@ struct ktimer {
     int signo;
     uintptr_t value;
     uint32_t tid;          /* the thread SIGEV_THREAD_ID names */
+    uint64_t serial;       /* and that thread's `serial`, which another thread
+                            * given `tid` once it has ended does not have, as
+                            * Linux's timer keeps the struct pid */
     uint32_t overrun;      /* the intervals of the setting in force that
                             * the last periodic signal delivered since the
                             * setting counted past its first expiration, 0
@@ -1515,12 +1518,22 @@ static uint32_t overrun_add(uint32_t overrun, uint64_t more)
     return more >= 0x7FFFFFFFu - (uint64_t)overrun ? 0x7FFFFFFFu : overrun + (uint32_t)more;
 }
 
-/** The thread the signal of the POSIX timer `t` goes to, or NULL for its
- * process: the thread SIGEV_THREAD_ID named, while it has not ended
- * (`thread_of`). */
+/** The thread the signal of the POSIX timer `t` goes to: the one that
+ * SIGEV_THREAD_ID named while it has not ended (`thread_of`), and else NULL,
+ * for the timer's process, or when that thread has ended for nobody
+ * (`ptimer_gone`). */
 static process_t *ptimer_thread(const struct ktimer *t)
 {
-    return t->notify == SIGEV_THREAD_ID ? thread_of(t->tg, t->tid) : NULL;
+    process_t *p = t->notify == SIGEV_THREAD_ID ? thread_of(t->tg, t->tid) : NULL;
+
+    return p && p->serial == t->serial ? p : NULL;
+}
+
+/** Whether the signal of `t`, for which `ptimer_thread` gave `thread`, is for a
+ * thread that has ended. */
+static int ptimer_gone(const struct ktimer *t, const process_t *thread)
+{
+    return t->notify == SIGEV_THREAD_ID && !thread;
 }
 
 static int ptimer_fire_at(struct ktimer *t, uint64_t fresh, process_t *thread);
@@ -1551,23 +1564,26 @@ static int fire_here(void)
  * meanwhile, as Linux's does, but one of processor time, whose ticks go on
  * counting into `set_count`. A notification that waits is posted once that
  * signal is taken (`ptimer_rearm`), oldest first (`wait_seq`). SIGEV_NONE
- * posts nothing; a signal for a thread SIGEV_THREAD_ID named that has ended
- * goes to the process. The look at what is pending, the count and the post
- * are one hold of the signals' lock, as posixtimer_send_sigqueue's are of
- * siglock, so that no other sender's signal comes between them.
+ * posts nothing, and neither does a timer whose SIGEV_THREAD_ID named a thread
+ * that has ended, which stands from then on, as Linux's send_sigqueue finds no
+ * task (kernel/signal.c:2004-2007). The look at what is pending, the count and
+ * the post are one hold of the signals' lock, as posixtimer_send_sigqueue's are
+ * of siglock, so that no other sender's signal comes between them.
  *
  * Returns whether the process ignores the signal, which posting then drops, so
  * that no delivery will start a periodic timer again and the caller does
  * (`ptimer_restart`), as Linux's posix_timer_fn moves the timer of an ignored
- * signal on at once; 0 for SIGEV_NONE. A timer whose signal is pending or
- * waits stands until that is delivered, as Linux's posixtimer_rearm restarts
- * it then (kernel/time/posix-timers.c:258-279, `ptimer_rearm`). The caller
- * holds `timer_lock`, and may hold the signals' lock over it (`fire_here`).
+ * signal on at once; 0 for SIGEV_NONE and for a thread that has ended. A timer
+ * whose signal is pending or waits stands until that is delivered, as Linux's
+ * posixtimer_rearm restarts it then (kernel/time/posix-timers.c:258-279,
+ * `ptimer_rearm`). The caller holds `timer_lock`, and may hold the signals'
+ * lock over it (`fire_here`).
  */
 static int ptimer_fire(struct ktimer *t, uint64_t fresh)
 {
     uint32_t irq;
-    int arm;
+    process_t *thread;
+    int arm = 0;
 
     if (t->notify == SIGEV_NONE) {
         t->count = 0;
@@ -1576,7 +1592,13 @@ static int ptimer_fire(struct ktimer *t, uint64_t fresh)
     }
     irq = signal_state_lock();
     rcu_read_lock();
-    arm = ptimer_fire_at(t, fresh, ptimer_thread(t));
+    thread = ptimer_thread(t);
+    if (ptimer_gone(t, thread)) {
+        t->count = 0;
+        t->set_count = 0;
+    } else {
+        arm = ptimer_fire_at(t, fresh, thread);
+    }
     rcu_read_unlock();
     signal_state_unlock(irq);
     return arm;
@@ -1890,9 +1912,9 @@ void ptimer_discard(struct tgroup *tg, uint64_t bits)
  * kernel/signal.c:455-465). A deleted timer's record whose notification goes is
  * freed. Called by the thread, without `sig_lock`; publishes its zombie state
  * under `timer_lock` after the discard, so that no expiration is left for the
- * ending thread between the two. The timer that stood for such a signal is
- * started again (`ptimer_restart`), and later expirations go to the process
- * (`ptimer_thread`). The thread that debugfs's cputime_test carries the count
+ * ending thread between the two. The timer that stood for such a signal stands
+ * for good, as Linux's does, and later expirations of another go to nobody
+ * (`ptimer_gone`). The thread that debugfs's cputime_test carries the count
  * of, and its process, stop being tested, so that a record or group made later
  * at the same place is not.
  */
@@ -1904,14 +1926,13 @@ void ptimer_thread_exit(process_t *self)
 
     irq = spin_lock_irqsave(&timer_lock);
     for (t = tg->timers; t; t = t->in_group) {
-        if (t->notify == SIGEV_THREAD_ID && t->tid == self->pid) {
+        if (t->notify == SIGEV_THREAD_ID && t->serial == self->serial) {
             t->count = 0;
             t->set_count = 0;
-            ptimer_restart(t);
         }
     }
     for (t = tg->timers_gone; t; t = t->in_group) {
-        if (t->notify == SIGEV_THREAD_ID && t->tid == self->pid) {
+        if (t->notify == SIGEV_THREAD_ID && t->serial == self->serial) {
             t->count = 0;
         }
     }
@@ -2005,6 +2026,7 @@ long sys_timer_create(struct isr_params *params)
         int32_t notify;
         int32_t tid;
     } ev; /* the head of Linux's struct sigevent */
+    uint64_t serial = 0;
     uint32_t irq;
     int id = 0;
 
@@ -2021,12 +2043,13 @@ long sys_timer_create(struct isr_params *params)
         return -EINVAL;
     }
     if (ev.notify == SIGEV_THREAD_ID) {
-        int there;
+        const process_t *p;
 
         rcu_read_lock();
-        there = thread_of(tg, (uint32_t)ev.tid) != NULL;
+        p = thread_of(tg, (uint32_t)ev.tid);
+        serial = p ? p->serial : 0;
         rcu_read_unlock();
-        if (!there) {
+        if (!p) {
             return -EINVAL;
         }
     }
@@ -2064,6 +2087,7 @@ long sys_timer_create(struct isr_params *params)
     t->signo = ev.signo;
     t->value = SC_ARG(params, 1) ? ev.value : (uintptr_t)id;
     t->tid = (uint32_t)ev.tid;
+    t->serial = serial;
     t->key = next_gen();
     t->in_group = *link;
     *link = t;

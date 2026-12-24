@@ -41,18 +41,18 @@
  * equal ends by their last rearm; a discarded signal takes its timers' waiting
  * and not yet posted notifications and frees a deleted timer's record; a
  * thread's end drops its deferred timer signals and publishes death under one
- * lock; and exec deletes every timer and discards the timers' pending signals.
- * The timer's interrupt leaves a POSIX
- * timer's expiration for a holder of it to signal; timer_settime and
+ * lock, and a timer aimed at it signals nobody after; and exec deletes every
+ * timer and discards the timers' pending signals. The timer's interrupt leaves
+ * a POSIX timer's expiration for a holder of it to signal; timer_settime and
  * timer_delete post one still waiting, and exec drops it. An expired one-shot
  * timer of SIGEV_NONE has no time left. A tick that comes before the clock
  * reaches the time does not expire it. A periodic timer counts its expirations
  * from the time and interval it was given, to the nanosecond: one armed for a
  * time long past counts every interval since, and an interval of a tick and a
- * half keeps its phase. A timer of 200 days, past 2^32 ticks, reports 200
- * days, does not expire a tick early and expires at its tick; an interval of
- * 200 days is reported and waited whole; and a time past the most seconds a
- * setting keeps is taken as that most.
+ * half keeps its phase. A timer of 200 days, past 2^32 ticks, reports 200 days,
+ * does not expire a tick early and expires at its tick; an interval of 200 days
+ * is reported and waited whole; and a time past the most seconds a setting
+ * keeps is taken as that most.
  *
  * The model's clock is the tick count as the clocks count it, its place
  * within the tick and `clock_lag_ns` less, on every clock, with
@@ -1154,12 +1154,15 @@ static void posted_rows(void)
  * ends go with it, as Linux 6.12.115 flushes its pending sigqueues under its
  * signal lock (kernel/exit.c:203-207): one that waits for another sender's
  * signal there is posted nowhere. At the first unlock the thread is a zombie
- * already; another timer's signal survives, and later expirations go to the
- * process. A thread without timers publishes its state too.
+ * already; another timer's signal survives. Later expirations go nowhere, not
+ * to the process and not to a thread made later with the ended one's id, as
+ * Linux's send_sigqueue finds no task for the timer's pid; the timer stays
+ * armed, and one of processor time goes on counting. A thread without timers
+ * publishes its state too.
  */
 static void thread_exit_rows(void)
 {
-    static process_t ending;
+    static process_t ending, later;
     static struct ktimer second;
     struct setting every = {0, NS_PER_TICK, 0, NS_PER_TICK};
     struct setting once = {0, 0, 0, NS_PER_TICK};
@@ -1173,7 +1176,9 @@ static void thread_exit_rows(void)
         ending.state = PROC_RUNNING;
         ending.sig_pending = KSIG_BIT(SIGALRM); /* a user's */
         model_thread = &ending;
+        ending.serial = 7;
         timer.tid = ending.pid;
+        timer.serial = ending.serial;
         if (cpu) {
             timer.cpu_tg = &group;
         }
@@ -1204,9 +1209,19 @@ static void thread_exit_rows(void)
         } else {
             interrupt();
         }
-        CHECK(posts == 2 && (group.pending & KSIG_BIT(SIGALRM)),
-              "a later expiration follows the zombie publication and goes to the process");
+        CHECK(posts == 1 && group.pending == KSIG_BIT(SIGUSR1) && timer.count == 0,
+              "a later expiration, after the zombie publication, goes nowhere");
+        CHECK(timer.armed && !timer.started, "and the periodic timer stands");
+        later = ending;
+        later.serial = 8;
+        later.sig_pending = 0;
+        later.state = PROC_RUNNING;
+        model_thread = &later;
+        ptimer_fire(&timer, 1);
+        CHECK(posts == 1 && later.sig_pending == 0 && timer.count == 0,
+              "a thread given the ended one's id gets none of its signals");
         disarm(&timer);
+        model_thread = &ending;
     }
     group.timers = NULL;
     ending.state = PROC_RUNNING;

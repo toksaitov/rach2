@@ -8094,6 +8094,7 @@
         {"assertion_id": "sigqueue", "checks": "sigqueue's signal comes with SI_QUEUE, its value and its sender.", "source": "program"},
         {"assertion_id": "rt-sigqueueinfo", "checks": "rt_sigqueueinfo's signal comes with its errno and value.", "source": "program"},
         {"assertion_id": "pty-nonblock-eagain", "checks": "A non-blocking write to a raw pty slave past the master's ring is cut, and the next is EAGAIN.", "source": "program"},
+        {"assertion_id": "timer-ended-thread", "checks": "A one-shot and a periodic timer whose SIGEV_THREAD_ID names a thread that has been joined leave no signal pending once a later timer of the process has expired.", "source": "program"},
         {"assertion_id": "pty-writer-sleeps", "checks": "A slave writer past the master's ring is seen asleep for room in /proc.", "source": "program"},
         {"assertion_id": "pty-64k", "checks": "The master then reads every byte of the writer's 64 KiB.", "source": "program"},
         {"assertion_id": "pty-whole-lines", "checks": "Two writers' lines reach the master each whole, even when the first one's write waits for room.", "source": "program"},

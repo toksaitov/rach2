@@ -198,6 +198,8 @@ timers aimed at it, pending, waiting there or not yet posted, as Linux
 discards an ending thread's pending signals.
 The discard and the publication of the thread's zombie state share the
 timers' lock, so an expiration cannot survive between them.
+From then on such a timer sends nothing, to the process neither nor to a
+thread that is given the same ID, as on Linux.
 .Fn timer_getoverrun ,
 number 262 on i386 and 225 on x86-64, gives the overrun that the setting
 in force counted for the last signal of a periodic timer delivered since

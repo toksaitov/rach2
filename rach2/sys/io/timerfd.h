@@ -154,8 +154,8 @@ void ptimer_discard(struct tgroup *tg, uint64_t bits);
  * the ending thread `self`, pending or waiting on it, and free the deleted
  * timers they kept, then publish its zombie state under the same timer lock, as
  * Linux 6.12.115 flushes an ending thread's pending signals under its signal
- * lock (kernel/exit.c:203-207). Called by the thread under the list lock, after
- * every release that may sleep. */
+ * lock (kernel/exit.c:203-207); the live ones send nothing from then on. Called
+ * by the thread under the list lock, after every release that may sleep. */
 void ptimer_thread_exit(struct process *self);
 
 struct k_siginfo;
