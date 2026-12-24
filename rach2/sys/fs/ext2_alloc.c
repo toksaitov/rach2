@@ -282,27 +282,26 @@ static uint32_t bitmap_cache_block(struct ext2_mount *em, uint32_t g, int which,
  * or EXT2_INODE_BITMAP, that holds bit `index`, when a change of that bit to
  * `value` must wait for the block's write, and 0 when it may be made now.
  *
- * A free's cleared bit goes `after` what named the inode or block, the
- * zeroed inode or the cleared pointer, which are `first`, so that nothing
- * on the disk names an inode or a block whose bit is clear, and has no place
- * once the medium has them (`ext2_late_settled`); an allocation's set bit
- * goes before what names the new inode or block, the inode table block, which
- * the cache writes after every shared block dirtied before it but an `after`
- * one (`bcache_sync_last`), or a file's
- * pointer block, which waits for those shared blocks too
- * (`bcache_dirty_pointer`). One block holds both, and the cache keeps one
- * image of it, so a bitmap with a set bit not yet on the device cannot be
- * marked `after`, and one marked `after` cannot take a set bit: what names
- * the new one would go before it. So under the group's lock, which alone
- * changes its bitmaps, a dirty bitmap holds sets and clears with no place, or
- * clears alone, `after`, and a set in the second, or an `after` clear in the
- * first, waits until the block is written, by `bcache_sync_block`, which
- * writes an `after` behind the `first` blocks it follows. The mount keeps
- * most frees until the medium has what they follow (`late_keep`), so that
- * few bitmaps hold an `after` clear. The file-write batch's drain keeps the
- * same rule when it copies its image of a block bitmap into the cache
- * (`ext2_bitmap_turn`). A strict mount writes each change through, in
- * order, and never waits here. The caller holds the group's lock.
+ * A free's cleared bit goes `after` what named the inode or block, the zeroed
+ * inode or the cleared pointer, which are `first`, so that nothing on the disk
+ * names an inode or a block whose bit is clear, and has no place once the
+ * medium has that inode or pointer (`ext2_late_settled`); an allocation's set
+ * bit goes before what names the new inode or block, the inode table block,
+ * which the cache writes after every shared block dirtied before it but an
+ * `after` one (`bcache_sync_last`), or a file's pointer block, which waits for
+ * those shared blocks too (`bcache_dirty_pointer`). One block holds both, and
+ * the cache keeps one image of it, so a bitmap with a set bit not yet on the
+ * device cannot be marked `after`, and one marked `after` cannot take a set
+ * bit: what names the new one would go before it. So under the group's lock,
+ * which alone changes its bitmaps, a dirty bitmap holds sets and clears with
+ * no place, or clears alone, `after`, and a set in the second, or an `after`
+ * clear in the first, waits until the block is written, by
+ * `bcache_sync_block`, which writes an `after` behind the `first` blocks it
+ * follows. The mount keeps most frees until the medium has what they follow
+ * (`late_keep`), so that few bitmaps hold an `after` clear. The file-write
+ * batch's drain keeps the same rule when it copies its image of a block bitmap
+ * into the cache (`ext2_bitmap_turn`). A strict mount writes each change
+ * through, in order, and never waits here. The caller holds the group's lock.
  */
 static uint32_t bit_turn(struct ext2_mount *em, uint32_t g, int which, uint32_t index, int value)
 {
@@ -1135,22 +1134,22 @@ static int punch_free_now(struct ext2_mount *em, struct ext2_node *n, struct pun
 }
 
 /**
- * Keep for `ext2_late_free` the frees of the `count` blocks or inodes of
- * `at`, whose bits the bitmaps that `which` names hold, the bits set and the
- * free counts unchanged meanwhile: what named each was stored cleared, `first`,
- * before the call. A free's cleared bit turns its bitmap's block `after`,
- * and the next allocation in it waits for the block's write behind every
- * `first` block and a flush (`bit_turn`), so a program that removes files
- * and makes others in turn, as one that builds a directory anew does, would
- * wait for the disk at every turn. Linux's ext4 gives out no number again
- * either before its free is on the disk: a block once the journal has
- * committed the free (fs/ext4/mballoc.c:3994), an inode of a volume with no
- * journal a minute later (`recently_deleted`, fs/ext4/ialloc.c:672). Kept
- * are the frees of a mount that writes back and allocates (`ext2_allocates`),
- * while more than EXT2_LATE_ROOM blocks past the reserved ones, or inodes,
- * are free. The ring keeps a place for each group's lock (`late_back`). 1
- * when they are kept, -1 when a ring made empty would take them, which it is
- * not asked for a part of a file with more to come, or 0.
+ * Keep for `ext2_late_free` the frees of the `count` blocks or inodes of `at`,
+ * whose bits the bitmaps that `which` names hold, the bits set and the free
+ * counts unchanged meanwhile: what named each was stored cleared, `first`,
+ * before the call. A free's cleared bit turns its bitmap's block `after`, and
+ * the next allocation in it waits for the block's write behind every `first`
+ * block and a flush (`bit_turn`), so a program that removes files and makes
+ * others in turn, as one that builds a directory anew does, would wait for the
+ * disk at every turn. Linux's ext4 gives out no number again either before its
+ * free is on the disk: a block once the journal has committed the free
+ * (fs/ext4/mballoc.c:3994), an inode of a volume with no journal a minute
+ * later (`recently_deleted`, fs/ext4/ialloc.c:672). Kept are the frees of a
+ * mount that writes back and allocates (`ext2_allocates`), while more than
+ * EXT2_LATE_ROOM blocks past the reserved ones, or inodes, are free. The ring
+ * keeps a place for each group's lock (`late_back`). 1 when they are kept, -1
+ * when the ring is full and would take them once its frees are made, but not
+ * for a list as long as `ext2_punch` gives for each part of a large file, or 0.
  */
 static int late_keep(struct ext2_mount *em, int which, const uint32_t *at, uint32_t count)
 {
