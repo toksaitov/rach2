@@ -70,8 +70,9 @@ def main(tag):
         with open(s.OUT + tag + ".waits", "w", encoding="ascii") as f:
             sampler = subprocess.Popen([s.HERE + "/waits", s.GROUP + "run"], stdin=subprocess.PIPE, stdout=f)
         for name, word in (("profile", "kernel"), ("long", "0")):
-            with open(s.BKL + name, "w", encoding="ascii") as f:
-                f.write(word)
+            if os.path.exists(s.BKL + name):
+                with open(s.BKL + name, "w", encoding="ascii") as f:
+                    f.write(word)
         a = type("Arguments", (), {"n": True, "tag": tag,
                                    "command": "steam -overridepackageurl http://127.0.0.1:%d" % PORT})
         env = dict(x.split("=", 1) for x in s.text(s.RUN + "/env").split("\0") if "=" in x)

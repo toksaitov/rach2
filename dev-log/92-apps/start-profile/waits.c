@@ -116,7 +116,8 @@ static void sample(const char *what, const char *dir, int pid, int tid)
     count(key);
 }
 
-/** Print the calls of bkl/calls that have removed names and made them. */
+/** Print the calls of debugfs's calls that have removed names and made them;
+ * a kernel with a big lock has the file in bkl/. */
 static void print_names(void)
 {
     static char text[65536];
@@ -124,7 +125,8 @@ static void print_names(void)
     long gone = 0, made = 0, calls;
     int number;
 
-    if (slurp("/sys/kernel/debug/bkl/calls", text, sizeof(text)) <= 0) {
+    if (slurp("/sys/kernel/debug/bkl/calls", text, sizeof(text)) <= 0 &&
+        slurp("/sys/kernel/debug/calls", text, sizeof(text)) <= 0) {
         return;
     }
     for (line = strtok(text, "\n"); line; line = strtok(NULL, "\n")) {

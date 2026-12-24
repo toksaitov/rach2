@@ -6,7 +6,7 @@ Usage: start.py [-n] [-k | -i] [-x] [-u] [-c] [-w SECONDS] [-s SECONDS] [-m SECO
                 [-p SET] TAG COMMAND
 
 -n  shut the network: the program has the loopback alone
--k  profile the kernel, on Rach2 by bkl/profile and on Linux by kprof
+-k  profile the kernel, on Rach2 by debugfs's profile and on Linux by kprof
 -i  profile the kernel by the interrupt of a counter that runs out each
     million cycles of the kernel, which code with interrupts off does not
     hold back: on Linux by kprof, on Rach2 by a test kernel with bkl/nmi,
@@ -50,7 +50,8 @@ UID, GID, USER, HOME = 1622, 100, "startbench", "/home/startbench"
 RUN = "/run/start6858"
 OUT = HERE + "/out/"
 GROUP = "/sys/fs/cgroup/start6858/"
-BKL = "/sys/kernel/debug/bkl/"
+# Rach2's counts, in a directory of their own while the kernel had its big lock.
+BKL = "/sys/kernel/debug/bkl/" if os.path.isdir("/sys/kernel/debug/bkl") else "/sys/kernel/debug/"
 HZ = os.sysconf("SC_CLK_TCK")
 CYCLES = 1000000  # of the kernel's from one sample of -i to the next
 
@@ -187,6 +188,8 @@ def counters(profile):
         w = line.split()
         if len(w) >= 7:
             c["calls"][" ".join(w[:2])] = [int(x) for x in w[2:7]]
+        elif len(w) == 4 and w[0] in ("syscall", "vector", "ia32", "ioctl"):  # no big lock: no holds and no waits
+            c["calls"][" ".join(w[:2])] = [int(x) for x in w[2:4]] + [0] * 3
     c["locks"] = {}
     for line in text("/proc/fs/lockwait").splitlines():
         w = re.match(r"(.+?) \d+ \d+ \d+ (\d+) ", line)
@@ -430,15 +433,16 @@ def main():
     linux = (a.k or a.i) and not os.path.exists(BKL + "profile")
     a.k = "" if linux else "nmi" if a.i else "profile" if a.k else ""
     if a.k and not os.path.exists(BKL + a.k):
-        sys.exit("start: -i: this kernel has no bkl/nmi")
+        sys.exit("start: -i: this kernel has no nmi beside its profile")
     env = dict(x.split("=", 1) for x in text(RUN + "/env").split("\0") if "=" in x)
     desk = zoom.Desktop({k: env[k] for k in ("XDG_RUNTIME_DIR", "WAYLAND_DISPLAY")})
     before = dict(desk.tops)
     if a.k:
         with open(BKL + a.k, "w", encoding="ascii") as f:
             f.write("cycles %d" % CYCLES if a.i else "kernel")
-        with open(BKL + "long", "w", encoding="ascii") as f:
-            f.write("0")
+        if os.path.exists(BKL + "long"):
+            with open(BKL + "long", "w", encoding="ascii") as f:
+                f.write("0")
     samplers = {}
     for name, wanted, command in (("waits", a.x, [HERE + "/waits", GROUP + "run"] + ["names"] * a.u), ("kprof", linux, [HERE + "/kprof"] + [str(CYCLES)] * a.i),
                                    ("cycles", a.c, [HERE + "/cycles"])):

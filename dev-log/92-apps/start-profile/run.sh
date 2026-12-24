@@ -161,7 +161,7 @@ clean)
 esac
 [ -x waits ] || gcc -O2 -o waits waits.c || exit 1
 [ -x cycles ] || gcc -O2 -o cycles cycles.c || exit 1
-if [ "$(uname -s)" = Linux ] && [ ! -e /sys/kernel/debug/bkl ] && [ ! -x kprof ]; then
+if [ "$(uname -s)" = Linux ] && [ ! -e /sys/kernel/debug/bkl ] && [ ! -e /sys/kernel/debug/profile ] && [ ! -x kprof ]; then
     gcc -dM -E -include sys/syscall.h -x c /dev/null |
         sed -n 's/^#define __NR_\([a-z0-9_]*\) \([0-9]*\)$/[\2] = "\1",/p' > calls.h
     gcc -O2 -o kprof kprof.c || exit 1
@@ -342,7 +342,7 @@ for program in ${*:-$PROGRAMS}; do
     own)
         for f in /proc/sys/kernel/nmi_watchdog /sys/module/msr/parameters/allow_writes; do
             case $f in
-            *watchdog) [ -e /sys/kernel/debug/bkl ] || echo 0 > $f ;;
+            *watchdog) [ -e /sys/kernel/debug/bkl ] || [ -e /sys/kernel/debug/profile ] || echo 0 > $f ;;
             *) [ ! -e $f ] || echo on > $f ;;
             esac
         done

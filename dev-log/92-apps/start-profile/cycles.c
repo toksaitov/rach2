@@ -280,7 +280,8 @@ static int perf(void)
 int main(void)
 {
 #ifdef PERF
-    if (access("/sys/kernel/debug/bkl", F_OK) != 0) {
+    if (access("/sys/kernel/debug/bkl", F_OK) != 0 &&
+        access("/sys/kernel/debug/profile", F_OK) != 0) {
         return perf();
     }
 #endif
