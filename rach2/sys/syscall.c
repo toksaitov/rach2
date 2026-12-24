@@ -4250,7 +4250,8 @@ static void syscall_clock_unlock(void)
  * copy a descriptor. Each fills a record and a description of its own in a
  * slot it reserved under the descriptor table's lock: eventfd, epoll_create
  * and signalfd nothing more, pipe on the list of pipes and inotify_init on
- * that of the instances under the list's lock, which inotify_rm_watch takes
+ * that of the instances under the list's lock, which inotify_add_watch, whose
+ * walk needs no other (`sys_inotify_add_watch`), and inotify_rm_watch take
  * too, and pidfd_open on its process's under the group's (`ref_named`). dup,
  * dup2 and dup3 take the big lock themselves for a file of the KRFFS root
  * (`dup_big`). A program's threads make hundreds of these calls as
@@ -4259,15 +4260,25 @@ static void syscall_clock_unlock(void)
 static void syscall_own_unlock(void)
 {
     static syscall_fn_t const calls[] = {
-        sys_getrandom,     sys_getcwd,
-        sys_prctl,         sys_eventfd,
-        sys_eventfd2,      sys_epoll_create,
-        sys_epoll_create1, sys_pipe,
-        sys_pipe2,         sys_signalfd,
-        sys_signalfd4,     sys_inotify_init,
-        sys_inotify_init1, sys_inotify_rm_watch,
-        sys_pidfd_open,    sys_dup,
-        sys_dup2,          sys_dup3,
+        sys_getrandom,
+        sys_getcwd,
+        sys_prctl,
+        sys_eventfd,
+        sys_eventfd2,
+        sys_epoll_create,
+        sys_epoll_create1,
+        sys_pipe,
+        sys_pipe2,
+        sys_signalfd,
+        sys_signalfd4,
+        sys_inotify_init,
+        sys_inotify_init1,
+        sys_inotify_add_watch,
+        sys_inotify_rm_watch,
+        sys_pidfd_open,
+        sys_dup,
+        sys_dup2,
+        sys_dup3,
     };
     uint32_t i;
 
