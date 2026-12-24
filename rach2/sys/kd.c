@@ -19,6 +19,7 @@
 #include "proc/mutex.h"
 #include "proc/percpu.h"
 #include "proc/process.h"
+#include "proc/sched.h"
 #include "proc/wait_queue.h"
 #include "tty/tty.h"
 
@@ -60,9 +61,9 @@ static const unsigned char max_vals[KD_NR_TYPES] = {255, 255, 19, 19,  26, 255, 
 static struct spinlock kd_lock = SPINLOCK_INIT_NAMED("kd_lock");
 static volatile int kd_mode = K_UNICODE;
 static int kd_meta = K_ESCPREFIX;
-static unsigned int kd_leds = KD_LEDS_FOLLOW; /* KDSETLED's, or KD_LEDS_FOLLOW */
-static unsigned int kd_default_flags;         /* KDSKBLED's bits 4-6 */
-static struct keymap_state kd_kb;             /* the locks and their flags */
+static volatile unsigned int kd_leds = KD_LEDS_FOLLOW; /* KDSETLED's, or KD_LEDS_FOLLOW */
+static unsigned int kd_default_flags;                  /* KDSKBLED's bits 4-6 */
+static struct keymap_state kd_kb;                      /* the locks and their flags */
 
 /* The keymap: KM_MAX_TABLES tables, a NULL one absent. A table is the
  * built-in one of keymap.c until it is first written, and then a copy of
@@ -157,6 +158,21 @@ static int kd_may_configure(void)
 static unsigned int kd_leds_lit(void)
 {
     return kd_leds == KD_LEDS_FOLLOW ? kd_kb.ledflags & 7u : kd_leds;
+}
+
+/** Have every keyboard show the LEDs that are lit, once a setting or a lock
+ * flag has changed. Of two at once the one that shows them last finds the
+ * other's change, or shows them again: the flags are read again once they are
+ * shown, since `input_set_leds` takes a lock that comes before `kd_lock`. */
+static void kd_leds_put(void)
+{
+    unsigned int lit;
+
+    do {
+        lit = kd_leds_lit();
+        input_set_leds(lit);
+        sched_mb();
+    } while (kd_leds_lit() != lit);
 }
 
 /** Store the byte `v` at the user address `arg`. 0, or -EFAULT. */
@@ -612,7 +628,7 @@ static int32_t kd_set_request(uint32_t request, uintptr_t arg)
         return 0;
     case KDSETLED:
         kd_leds = (arg & ~7u) == 0 ? (unsigned int)arg : KD_LEDS_FOLLOW;
-        input_set_leds(kd_leds_lit());
+        kd_leds_put();
         return 0;
     case KDSKBLED:
         if (arg & ~0x77u) {
@@ -622,7 +638,7 @@ static int32_t kd_set_request(uint32_t request, uintptr_t arg)
         kd_kb.ledflags = (unsigned int)arg & 7u;
         kd_default_flags = ((unsigned int)arg >> 4) & 7u;
         spin_unlock_irqrestore(&kd_lock, flags);
-        input_set_leds(kd_leds_lit());
+        kd_leds_put();
         return 0;
     default:
         return -ENOTTY;
@@ -677,7 +693,9 @@ int kd_translates(void)
     return kd_mode_translates(kd_visible_mode());
 }
 
-void kd_scroll_lock(int stopped)
+/** The terminal's state is read under `kd_lock`, so that the last call to
+ * come here leaves the flag as the last change left output. */
+void kd_scroll_lock(void)
 {
     uint32_t flags;
     unsigned int old, now;
@@ -685,7 +703,7 @@ void kd_scroll_lock(int stopped)
     kd_init();
     flags = spin_lock_irqsave(&kd_lock);
     old = kd_kb.ledflags;
-    if (stopped) {
+    if (*(const volatile int *)&console_tty.ldisc.stopped) {
         kd_kb.ledflags |= KM_LED_SCROLL;
     } else {
         kd_kb.ledflags &= ~(unsigned int)KM_LED_SCROLL;
@@ -693,7 +711,7 @@ void kd_scroll_lock(int stopped)
     now = kd_kb.ledflags;
     spin_unlock_irqrestore(&kd_lock, flags);
     if (now != old && kd_leds == KD_LEDS_FOLLOW) {
-        input_set_leds(kd_leds_lit());
+        kd_leds_put();
     }
 }
 
@@ -830,9 +848,7 @@ static void kd_send(const char *buf, unsigned int n)
         if (k_scrollback_is_active()) {
             k_scrollback_end();
         }
-        for (i = 0; i < n; i++) {
-            tty_input_char(&console_tty, (unsigned char)buf[i]);
-        }
+        tty_input_bytes(&console_tty, buf, n);
         return;
     }
     if (n == 1 && buf[0] == 0x03) {
@@ -907,9 +923,10 @@ void kd_key_event(unsigned int keycode, int value)
                            (unsigned char)(keycode | (value == KD_KEY_RELEASE ? 0x80u : 0u)));
             return;
         }
-        tty_input_char(&console_tty, value == KD_KEY_RELEASE ? 0x80 : 0x00);
-        tty_input_char(&console_tty, (unsigned char)((keycode >> 7) | 0x80u));
-        tty_input_char(&console_tty, (unsigned char)(keycode | 0x80u));
+        buf[0] = (char)(value == KD_KEY_RELEASE ? 0x80 : 0x00);
+        buf[1] = (char)((keycode >> 7) | 0x80u);
+        buf[2] = (char)(keycode | 0x80u);
+        tty_input_bytes(&console_tty, buf, 3);
         return;
     }
     if (!kd_mode_translates(mode) || still_held) {
@@ -929,7 +946,7 @@ void kd_key_event(unsigned int keycode, int value)
     }
     spin_unlock_irqrestore(&kd_lock, flags);
     if (res.ledflags != old_leds && kd_leds == KD_LEDS_FOLLOW) {
-        input_set_leds(kd_leds_lit());
+        kd_leds_put();
     }
     if (res.kind == KM_RESULT_NONE || res.kind == KM_RESULT_LOCKS) {
         return;
@@ -953,7 +970,7 @@ void kd_state_save(struct kd_state *st)
     st->leds = kd_leds;
     spin_unlock_irqrestore(&kd_lock, flags);
     input_get_repeat(&st->repeat_delay, &st->repeat_period);
-    st->termios = console_tty.ldisc.tio;
+    tty_termios_of(&console_tty, &st->termios);
 }
 
 void kd_state_restore(const struct kd_state *st)
@@ -969,7 +986,7 @@ void kd_state_restore(const struct kd_state *st)
     kd_default_flags = (st->ledflags >> 4) & 7u;
     kd_leds = st->leds;
     spin_unlock_irqrestore(&kd_lock, flags);
-    input_set_leds(kd_leds_lit());
+    kd_leds_put();
     input_set_repeat(st->repeat_delay, st->repeat_period);
     tty_set_termios(&console_tty, &st->termios, 0);
     kd_set_mode(st->kbmode);

@@ -60,7 +60,7 @@ static void console_run(void);
 
 /* What the console has to do that no interrupt of its serial port brings
  * (`console_next`). */
-static struct bkl_timer console_timer = BKL_TIMER_INIT(console_run, BKL_TICK_CONSOLE);
+static struct bkl_timer console_timer = OWN_TIMER_INIT(console_run, BKL_TICK_CONSOLE);
 
 /* VTIME's unit, a tenth of a second, in milliseconds. */
 #define TTY_VTIME_MS 100u
@@ -78,21 +78,21 @@ uint32_t tty_lock(struct tty *t)
     return spin_lock_irqsave(&t->lock);
 }
 
-/** The LED follows output's flow as this hold leaves it: the console's flow
- * changes under the big lock alone, which orders two such changes. */
+/** The LED follows output's flow as it is once the lock is let go
+ * (`kd_scroll_lock`), so that of two changes at once the later one shows. */
 void tty_unlock(struct tty *t, uint32_t flags)
 {
     uint64_t due = t->sig_due;
     uint64_t serial = t->sig_serial;
     int pgid = t->sig_pgid;
-    int led = t->led_due, stopped = t->ldisc.stopped;
+    int led = t->led_due;
     int signo;
 
     t->sig_due = 0;
     t->led_due = 0;
     spin_unlock_irqrestore(&t->lock, flags);
     if (led) {
-        kd_scroll_lock(stopped);
+        kd_scroll_lock();
     }
     for (signo = 1; due != 0; signo++) {
         if (due & KSIG_BIT(signo)) {
@@ -602,6 +602,23 @@ void tty_input_char(struct tty *t, unsigned char c)
     tty_unlock(t, flags);
 }
 
+void tty_input_bytes(struct tty *t, const char *bytes, unsigned int count)
+{
+    uint32_t flags = tty_lock(t);
+    unsigned int held = n_tty_held(&t->ldisc);
+    unsigned int i;
+
+    for (i = 0; i < count; i++) {
+        if (t->sig_due != 0) {
+            tty_unlock(t, flags);
+            flags = tty_lock(t);
+        }
+        tty_receive(t, (unsigned char)bytes[i], 0);
+    }
+    tty_input_wake(t, held);
+    tty_unlock(t, flags);
+}
+
 int tty_lookahead(struct tty *t, unsigned char c, int echo)
 {
     int was = t->ldisc.stopped;
@@ -1056,20 +1073,14 @@ static void console_sink(void *ctx, unsigned char c);
  * for the device attributes or the cursor's position reads them as typed
  * bytes. They are fed here and not where the screen's parser makes them,
  * since the parser runs inside output and the discipline's echo writes
- * through it.
+ * through it. The caller has the terminal's write lock (`tty_write_user`), so
+ * that the answers come in the order of the queries.
  */
 static void console_answer(struct tty *t)
 {
     char buf[K_ANSWER_MAX];
-    unsigned int i, n;
-    uint32_t flags;
 
-    flags = kirq_save();
-    n = k_take_answer(buf, sizeof buf);
-    for (i = 0; i < n; i++) {
-        tty_input_char(t, (unsigned char)buf[i]);
-    }
-    kirq_restore(flags);
+    tty_input_bytes(t, buf, k_take_answer(buf, sizeof(buf)));
 }
 
 /** Whether `t`'s sink has room for one byte of output at its largest: two
@@ -1088,7 +1099,9 @@ static int tty_output_fits(struct tty *t)
  * and the sink has room: a VSTOP from the keyboard's interrupt stops the
  * console's write between two bytes, and echo that took room the caller
  * counted on makes the write short instead of dropping its bytes. The
- * console's settings change under the big lock, which its writer has.
+ * console's settings are read for each byte without its lock, so that a change
+ * beside the write takes effect between two bytes, or between the CR and the
+ * LF of one.
  */
 int tty_write(struct tty *t, const unsigned char *kbuf, int count)
 {
@@ -1548,7 +1561,8 @@ typedef char ktermios_is_36_bytes[(sizeof(struct ktermios) == 36 && KNCCS == 19)
 
 struct tty console_tty;
 
-/* Drains by console_pump and by console_pump_irq, for `/proc/console`. */
+/* Drains by console_pump and by console_pump_irq, for `/proc/console`; under
+ * the console's lock. */
 static uint32_t reader_drains, tick_drains;
 
 /**
@@ -1575,15 +1589,17 @@ static int console_serial_closed(void)
  * VSTOP and VSTART behind it (console_lookahead). The readers are woken
  * once, at the end. A signal is posted before the bytes behind it are taken,
  * the lock let go for it. Nothing is drained while the keyboard's mode
- * closes the console to COM1 (`console_serial_closed`). Returns whether the
- * budget ended it. From an interrupt as well.
+ * closes the console to COM1 (`console_serial_closed`). `drains` counts the
+ * call. Returns whether the budget ended it. From an interrupt as well.
  */
-static int console_drain(struct tty *t, int budget)
+static int console_drain(struct tty *t, int budget, uint32_t *drains)
 {
     uint32_t flags = tty_lock(t);
     unsigned int held = n_tty_held(&t->ldisc);
     int open = !console_serial_closed();
     int n, fed = 0;
+
+    ++*drains;
 
     for (n = 0; open && (budget < 0 || n < budget); n++) {
         int ch, looked;
@@ -1627,8 +1643,7 @@ static int console_drain(struct tty *t, int budget)
  */
 static void console_pump(struct tty *t)
 {
-    reader_drains++;
-    (void)console_drain(t, -1);
+    (void)console_drain(t, -1, &reader_drains);
 }
 
 /**
@@ -1643,8 +1658,7 @@ static void console_pump(struct tty *t)
  */
 static int console_pump_irq(struct tty *t)
 {
-    tick_drains++;
-    return console_drain(t, TTY_PUMP_BUDGET);
+    return console_drain(t, TTY_PUMP_BUDGET, &tick_drains);
 }
 
 /* The console's echo thread waits here for echo held (`console_echo_kick`)
@@ -1692,15 +1706,13 @@ static void console_echo_work(void)
 static process_t *echo_thread;
 
 /** The echo thread, kconsoled: sleep until a hangup is asked for, which it
- * makes, or echo is held and output runs, then write a batch of it,
- * holding the big lock but while it sleeps, with a service point after
- * each batch, as Linux's worker calls cond_resched between works; the
- * wait's predicate tests output's flow and the echo held, which a hangup
- * discards, again after each. */
+ * makes, or echo is held and output runs, then write a batch of it, with a
+ * service point after each, as Linux's worker calls cond_resched between
+ * works; the wait's predicate tests output's flow and the echo held, which a
+ * hangup discards, again after each. */
 static void kconsoled(void)
 {
     arch_irq_enable();
-    bkl_enter();
     for (;;) {
         (void)wq_wait_event_idle(&echo_wq, console_echo_due, NULL);
         if (console_hangup_due) {
@@ -1804,20 +1816,35 @@ void tty_console_counters(struct console_counters *out)
 
 /* The tick count of the next reading of a line left high: whole, so that no
  * quiet spell wraps it into the future, as Linux's timer arms from the
- * present. */
+ * present; under the console's lock, since a 32-bit processor stores it in two
+ * steps. */
 static uint64_t read_at;
+
+/** The ticks until the next reading of a line left high, 0 once it is due;
+ * and when `take` is set and it is due, put the one after it a
+ * CONSOLE_BACKUP_TICKS away. */
+static uint32_t console_read_wait(int take)
+{
+    uint32_t flags = tty_lock(&console_tty);
+    uint64_t now = tick_count();
+    uint32_t wait = read_at > now ? (uint32_t)(read_at - now) : 0;
+
+    if (take && wait == 0) {
+        read_at = now + CONSOLE_BACKUP_TICKS;
+    }
+    tty_unlock(&console_tty, flags);
+    return wait;
+}
 
 /** Start the console's timer for what no interrupt brings: the next tick for a
  * port without a receive interrupt, and for `more` bytes in the ring than one
  * drain takes; and the next reading of a line left high. */
 static void console_next(int more)
 {
-    uint64_t now = tick_count();
-
     if (more || !serial_rx_irq_on()) {
         bkl_timer_in(&console_timer, 1);
     } else if (serial_rx_line_high()) {
-        bkl_timer_in(&console_timer, read_at > now ? (uint32_t)(read_at - now) : 1u);
+        bkl_timer_in(&console_timer, console_read_wait(0));
     }
 }
 
@@ -1862,7 +1889,7 @@ static int console_deliver(void)
  * CONSOLE_BACKUP_TICKS, only while the handler has left the line high at its
  * pass limit: under KVM a reading is a port access that QEMU serves in its own
  * process, which waits for QEMU's main lock, some 200 us and up to 8 ms while a
- * virtio GPU works, with the big lock held. While a session owns the console
+ * virtio GPU works. While a session owns the console
  * the ring is then drained here, a budget at a time, whoever waits, with each
  * byte's echo held and the echo thread woken for it (console_pump_irq), so a
  * serial ^C/^Z reaches the foreground group at once and type-ahead waits in
@@ -1881,10 +1908,7 @@ static void console_service(void)
  * drain the ring, as `console_service` describes. */
 static void console_run(void)
 {
-    uint64_t now = tick_count();
-
-    if (!serial_rx_irq_on() || (serial_rx_line_high() && now >= read_at)) {
-        read_at = now + CONSOLE_BACKUP_TICKS;
+    if (!serial_rx_irq_on() || (serial_rx_line_high() && console_read_wait(1) == 0)) {
         serial_rx_service(TTY_PUMP_BUDGET);
     }
     console_next(console_deliver());

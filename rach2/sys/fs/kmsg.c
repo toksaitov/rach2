@@ -84,6 +84,7 @@ int32_t kmsg_open(fd_entry_t *e, int flags)
         return -ENOMEM;
     }
     mutex_init(&p->reading, "kmsg_read");
+    klog_sync();
     klog_seek(klog_written() - klog_len(), &at, &seq);
     place_set(p, at, seq);
     e->priv = p;
@@ -184,6 +185,7 @@ static int32_t place_read(struct kmsg_place *p, int nonblock, char __user *buf, 
     uint32_t n, at, seq, was, flags;
     int len;
 
+    klog_sync();
     while (!kmsg_more(p)) {
         if (nonblock) {
             return -EAGAIN;
@@ -284,7 +286,9 @@ int32_t kmsg_writev(const struct kernel_iovec *iov, int count)
     line[len] = '\0';
     text = line;
     prio = kmsg_priority(&text);
+    klog_hold();
     klog_user(prio, text);
+    klog_let_go();
     kfree(line);
     return (int32_t)len;
 }
@@ -322,6 +326,7 @@ int64_t kmsg_llseek(fd_entry_t *e, int64_t offset, int whence)
     if (offset != 0) {
         return -ESPIPE;
     }
+    klog_sync();
     switch (whence) {
     case SEEK_TO_SET:
         to = klog_written() - klog_len();

@@ -602,7 +602,8 @@ static const struct vfs_mount *file_type_mount(const fd_entry_t *e);
  * has it or by a holder of one (`socket_ref`); of an object
  * marked unlocked (`file_ops_unlocked`) but an end of a FIFO of the KRFFS root,
  * which may be an orphan's last holder; of one whose `close` alone is
- * (FILE_OPS_ENDS_UNLOCKED), and of one with none, as /dev/null; of a file or
+ * (FILE_OPS_ENDS_UNLOCKED), and of one with none, as /dev/null; of the
+ * console, which releases nothing; of a file or
  * directory of a type that sets `ends_unlocked`; and of a synthetic directory
  * or node, whose record frees itself. The end of the description judges what
  * it holds itself (`fd_ofd_unref`). It takes no lock.
@@ -620,8 +621,8 @@ static int fd_ends_unlocked(const fd_entry_t *e)
     if (e->ops) {
         return !e->ops->close || (e->ops->flags & FILE_OPS_ENDS_UNLOCKED) || file_ops_unlocked(e);
     }
-    return e->type == FD_TYPE_SYNTH_DIR || e->type == FD_TYPE_SYNTH_PATH ||
-           (m && vfs_mount_base(m)->type->ends_unlocked);
+    return e->type == FD_TYPE_CONSOLE || e->type == FD_TYPE_SYNTH_DIR ||
+           e->type == FD_TYPE_SYNTH_PATH || (m && vfs_mount_base(m)->type->ends_unlocked);
 }
 
 /** The big lock is taken as `fd_teardown` takes it: a description that
@@ -9267,7 +9268,8 @@ long sys_openat2(isr_params_t *params)
 }
 
 /**
- * A socket of the network has no operations, and its calls and its release ask
+ * The console has no operations and needs no lock but its terminal's (tty.h). A
+ * socket of the network has none either, and its calls and its release ask
  * `fd_net_unlocked`; a description that names a file is released by a file
  * system, but an end of a FIFO, which names the FIFO's file, moves bytes in its
  * pipe alone; and an operation that moves the description's offset
@@ -9282,6 +9284,9 @@ long sys_openat2(isr_params_t *params)
  */
 int file_ops_unlocked(const fd_entry_t *e)
 {
+    if (e && e->type == FD_TYPE_CONSOLE) {
+        return 1;
+    }
     if (!e || !e->ops || !(e->ops->flags & FILE_OPS_UNLOCKED) || e->type == FD_TYPE_SOCKET ||
         ops_offset_moves(e)) {
         return 0;
@@ -9291,14 +9296,14 @@ int file_ops_unlocked(const fd_entry_t *e)
 
 int file_seek_unlocked(const fd_entry_t *e)
 {
-    return file_ops_unlocked(e) && e->ops->llseek;
+    return file_ops_unlocked(e) && e->ops && e->ops->llseek;
 }
 
 /** A stream of the network answers from the word its last change stored, and
- * any other socket of it from words of its own (`socket_poll`). What
- * has no poll of its own and is neither a socket nor the console, a file or a
- * directory above all, is always ready (`poll_fd`), and the answer reads
- * nothing but the entry. */
+ * any other socket of it from words of its own (`socket_poll`), and the
+ * console under its terminal's lock (`tty_poll`). Anything else with no poll of
+ * its own, a file or a directory above all, is always ready (`poll_fd`), and
+ * the answer reads nothing but the entry. */
 int file_poll_unlocked(const fd_entry_t *e)
 {
     if (!e) {
@@ -9310,17 +9315,18 @@ int file_poll_unlocked(const fd_entry_t *e)
     if (e->type == FD_TYPE_SOCKET) {
         return fd_net_unlocked(e);
     }
-    return e->type != FD_TYPE_CONSOLE;
+    return 1;
 }
 
 /**
  * An ioctl touches the held device, not its retained inode or offset.
  * Its FILE_OPS_UNLOCKED dispatcher takes any lock its request needs,
- * as Linux's unlocked_ioctl does even for a file-system device node.
+ * as Linux's unlocked_ioctl does even for a file-system device node. The
+ * console's requests do the same.
  */
 int file_ioctl_unlocked(const fd_entry_t *e)
 {
-    return e && e->ops && (e->ops->flags & FILE_OPS_UNLOCKED);
+    return e && (e->type == FD_TYPE_CONSOLE || (e->ops && (e->ops->flags & FILE_OPS_UNLOCKED)));
 }
 
 /** The mount of the regular file or directory of a mounted type that

@@ -167,18 +167,17 @@ struct vcon_port {
 };
 
 /*
- * A bound device. The ports' and the control queues' state is written
- * under the big lock by the boot, the thread, the removal and the shutdown;
- * the interrupt handlers, which run under the big lock too since the
- * driver does not ask for unlocked ones (`irq_unlocked`), only hand the
- * returned buffers on. `vcon_tx_lock` guards the transmit side, each port's
- * `out`, `tx`, `tx_cur`, `tx_fill` and `tx_stuck`, the output ports and
- * `vcon_in`, `vcon_only` and `vcon_early`, which a processor without the
- * big lock also uses when it writes a report, and is taken with interrupts
- * off. The console's lock (`console_lock`), which guards the receive ring
- * the line feeds, also guards each port's received buffers. `vcon_ctl_lock`
- * guards each device's list of control buffers to act on. A queue's lock is
- * taken inside any of them, and nothing else is.
+ * A bound device. The ports' and the control queues' state is written under the
+ * big lock by the boot, the thread, the removal and the shutdown; the interrupt
+ * handlers, which run under the big lock too since the driver does not ask for
+ * unlocked ones (`irq_unlocked`), only hand the returned buffers on.
+ * `vcon_tx_lock` guards the transmit side, each port's `out`, `tx`, `tx_cur`,
+ * `tx_fill` and `tx_stuck`, the output ports and `vcon_in`, `vcon_only` and
+ * `vcon_early`, which klog's owner and a processor that writes a report use,
+ * and is taken with interrupts off. The console's lock (`console_lock`), which
+ * guards the receive ring the line feeds, also guards each port's received
+ * buffers. `vcon_ctl_lock` guards each device's list of control buffers to act
+ * on. A queue's lock is taken inside any of them, and nothing else is.
  */
 struct vcon {
     struct vcon *next;
@@ -1210,8 +1209,8 @@ static void vcon_line_update(void)
 /** Make `vcon_attaching` carry the console's output, and its input when
  * the boot line names it last, and attach the line to the console; the
  * input stays the UART's while no port has it. The early device writes no
- * more once a port of the boot line carries the log. Under the big lock
- * with interrupts off. */
+ * more once a port of the boot line carries the log. The caller has klog
+ * (`klog_hold`) and interrupts off. */
 static void vcon_attach_line(void)
 {
     struct vcon_port *p = vcon_attaching;
@@ -1244,8 +1243,11 @@ static void vcon_settle(struct vcon_port *p);
  * `klog_replay` attaches it inside its replay, so that each record reaches
  * the port once and in order, and meanwhile output goes to that port
  * alone. With a UART the records so far went there, and the port takes the
- * log from here on. Its nodes then follow what it is (`vcon_settle`).
- * Under the big lock. Returns 0, or -EIO once the device is closed.
+ * log from here on. No other processor writes a record or the console from
+ * the look at `closed` until the port has the output (`klog_hold`). Its nodes
+ * then follow what it is (`vcon_settle`). Under the big lock, which the wait
+ * for klog may let go meanwhile. Returns 0, or -EIO once the device is
+ * closed.
  */
 static int vcon_attach(struct vcon_port *p)
 {
@@ -1253,7 +1255,9 @@ static int vcon_attach(struct vcon_port *p)
     uint32_t irq, flags;
     int input = vcon_names(vcon_want_in, p);
 
+    klog_hold();
     if (p->dev->closed) {
+        klog_let_go();
         return -EIO;
     }
     irq = kirq_save();
@@ -1276,6 +1280,7 @@ static int vcon_attach(struct vcon_port *p)
     }
     vcon_attaching = 0;
     kirq_restore(irq);
+    klog_let_go();
     vcon_ctl_reply(p, VCON_DUE_OPEN);
     p->resize_due = 1;
     vcon_settle(p);

@@ -21,15 +21,15 @@
  * short and neither sleeps.
  *
  * The ring, the queue and the destinations are shared by every processor,
- * and the big lock is what keeps two of them out at once. A record made
- * where that does not hold, in an NMI or by a processor without the big
- * lock, as the lockup detectors' are, is kept whole in a queue of its own
- * that takes records from any processor without a lock, and a processor
- * that may write the rest moves it on at its next record, console write or
- * tick, or at the panic (`klog_flush`), as Linux's printk defers the legacy
- * consoles in an NMI. When the holder of the big lock is locked up, another
- * processor writes them out instead (`klog_flush_stuck`), and the two keep
- * out of each other's way (`klog_enter`).
+ * and one at a time writes them, the owner (`klog_owner`), as the holder of
+ * Linux's console_sem does. A record only tries to become the owner, and
+ * tries where a wait on what the destinations take is safe (`klog_direct`).
+ * Any other, as one made in an NMI, under a spinlock or beside the owner, is
+ * kept whole in a queue of its own that takes records from any processor
+ * without a lock, and the next processor to make a record, write the
+ * console, take a tick or go idle moves it on, or the panic does
+ * (`klog_flush`), as Linux's printk leaves a record to the console's owner
+ * and defers the legacy consoles in an NMI.
  *
  * The console calls are the other half of this file. The debug shell's
  * prompts and command output are a user interface, not a diagnostic: they are
@@ -56,6 +56,7 @@
 #include "proc/smp.h"
 #include "pstore/pstore.h"
 #include "timer.h"
+#include "udelay.h"
 #include "watchdog.h"
 
 /* The microseconds in one tick of `kernel_ticks`, which is read for the
@@ -264,9 +265,8 @@ static struct ring_state ring_st[2];
 static volatile unsigned int ring_cur;
 
 /* Held, with interrupts off, by a processor that reads or writes the ring:
- * the one that writes the kept records out for a locked-up holder of the
- * big lock (`klog_flush_stuck`) appends while the holder, should it come
- * back, may read. */
+ * the owner appends while another reads, and a report appends without being
+ * the owner (`klog_report`). */
 static volatile unsigned int ring_lock;
 
 /**
@@ -834,8 +834,8 @@ static void dest_screen(const struct klog_record *r)
 
 /*
  * klog's report lock: the number, plus one, of the processor that writes a
- * record to the port, or 0. A holder of the big lock writes the port under
- * it as a processor without it writes a report (`klog_report`), so the
+ * record to the port, or 0. The owner writes the port under it, as a
+ * processor that is not the owner writes a report (`klog_report`), so the
  * port has each record whole. It is the lock-order table's last row with
  * the checker's own (lib/lockdep.Readme.md): nothing is taken under it.
  */
@@ -916,6 +916,8 @@ static void serial_record(const struct klog_record *r)
 static int klog_enter_wait(void);
 static void klog_leave(void);
 
+/** The caller holds klog's state, so that `klog_enter_wait` waits for
+ * nothing. */
 void klog_replay(void (*attach)(void))
 {
     char chunk[128];
@@ -980,61 +982,9 @@ static void dest_serial(const struct klog_record *r)
 
 /* ---- destination 4: netconsole ---- */
 
-/*
- * Netconsole's share of the records that a processor without the big lock
- * writes out for a holder that is locked up (`klog_flush_stuck`), whole
- * records in the order written, which the next processor that may write
- * klog's state sends ahead of anything of its own (`net_send_owed`).
- * Netconsole, the Ethernet frame buffer and each driver's transmit ring
- * have no guard but the big lock (network/net.h), and the holder that comes
- * back runs them while that writer is still at work, so the writer leaves
- * them alone. Linux's writer likewise leaves a console it cannot lock to
- * the lock's holder, which writes each console from that console's own
- * place in the ring when it unlocks (`console_trylock`,
- * kernel/printk/printk.c:4511-4512; `con->seq`, :3081-3086), and
- * netconsole's send only trylocks the device's queue
- * (`HARD_TX_TRYLOCK`, net/core/netpoll.c:340-374). The room holds the
- * hundred or so records of a hard-lockup report with backtraces; a record
- * that does not fit is counted (`net_owed_lost`) and reported once the
- * rest are sent.
- */
-#define KLOG_NET_OWED 16384
-
-static char net_owed[KLOG_NET_OWED];
-static uint32_t net_owed_len;  /* bytes held */
-static uint32_t net_owed_sent; /* bytes of them netconsole has had */
-static int net_owed_lost;      /* records that did not fit */
-
-/* The records of `net_owed_lost` that a send of the held records found,
- * which the drain reports (`klog_drain`). */
-static int net_owed_dropped;
-
-/* 1 while `klog_flush_stuck` writes the records out; only one processor
- * writes klog's state at a time (`klog_enter`), so it is that one's. */
-static int net_stuck;
-
 /**
- * Give netconsole the records held for it, from where a send that a panic
- * stopped left off. The caller may write klog's state and is not
- * `klog_flush_stuck`.
- */
-static void net_send_owed(void)
-{
-    uint32_t i;
-
-    for (i = net_owed_sent; i < net_owed_len; i++) {
-        netconsole_putc(net_owed[i]);
-        net_owed_sent = i + 1u;
-    }
-    net_owed_dropped += net_owed_lost;
-    net_owed_lost = 0;
-    net_owed_len = 0;
-    net_owed_sent = 0;
-}
-
-/**
- * Offer the record to netconsole, whether or not it has a device yet, after
- * the records held for it; from `klog_flush_stuck`, hold it instead.
+ * Offer the record to netconsole, whether or not it has a device yet. Its
+ * ring is the owner's, as every destination is (`klog_hold`).
  *
  * This deliberately does not ask `netconsole_is_enabled`. Netconsole holds
  * what it is given before a device exists and sends it when one arrives, and
@@ -1047,20 +997,6 @@ static void dest_net(const struct klog_record *r)
 {
     uint32_t i;
 
-    if (net_stuck) {
-        if (r->len > KLOG_NET_OWED - net_owed_len) {
-            net_owed_lost++;
-            return;
-        }
-        for (i = 0; i < r->len; i++) {
-            net_owed[net_owed_len + i] = r->text[i];
-        }
-        net_owed_len += r->len;
-        return;
-    }
-    if (net_owed_len != 0) {
-        net_send_owed();
-    }
     for (i = 0; i < r->len; i++) {
         netconsole_putc(r->text[i]);
     }
@@ -1209,51 +1145,36 @@ static void pending_put(const struct klog_record *r, uint32_t kept)
  * kernel/printk/printk.c:3081-3086); it walks each console from its own
  * number (`console_flush_one_record`, :3144-3186), and its panic writes
  * from there on (`console_flush_on_panic`, :3449-3482), so only the
- * console that was writing has the record again. Records held for
- * netconsole while a holder was locked up (`net_owed`) go to it first.
+ * console that was writing has the record again.
  *
  * The count of the records dropped joins the queue, as any record does during
- * a delivery, and goes out in the same loop, once: what is dropped after it is
- * for the next drain to tell. So a drain ends, and stays on its stack, while
- * other processors make records faster than the console takes them.
+ * a delivery, and goes out in the same loop once no older record is kept, and
+ * only once: what is dropped after it is for the next drain to tell. So a drain
+ * ends, and stays on its stack, while other processors make records faster than
+ * the console takes them.
  */
 static void klog_drain(void)
 {
     int told = 0;
 
-    if (!net_stuck && net_owed_len != 0) {
-        net_send_owed();
-    }
     for (;;) {
         struct klog_record r;
         uint32_t flags;
         unsigned int n, had;
-        int lost, net_lost;
-        int i;
+        int lost, i;
 
         flags = kirq_save();
         if (pending_count() == 0) {
-            lost = told ? 0 : pending_lost;
+            lost = told || klog_kept() ? 0 : pending_lost;
             pending_lost -= lost;
-            net_lost = told || net_stuck ? 0 : net_owed_dropped;
-            net_owed_dropped -= net_lost;
-            if (lost == 0 && net_lost == 0) {
+            if (lost == 0) {
                 klog_delivering = 0;
                 kirq_restore(flags);
                 return;
             }
             told = 1;
             kirq_restore(flags);
-            if (lost > 0) {
-                klog(KLOG_WARN, "klog", "dropped: %d record(s) the queue could not hold",
-                     (int)lost);
-            }
-            if (net_lost > 0) {
-                klog(KLOG_WARN, "klog",
-                     "dropped: %d record(s) for netconsole written while the big lock's "
-                     "holder was locked up",
-                     net_lost);
-            }
+            klog(KLOG_WARN, "klog", "dropped: %d record(s) the queue could not hold", lost);
             continue;
         }
         n = pending_first;
@@ -1285,12 +1206,12 @@ static void klog_drain(void)
 /* ---- the records kept for later ---- */
 
 /*
- * The records made in an NMI or by a processor without the big lock
- * (`smp_serialized`), oldest first. A writer takes the next slot by a
+ * The records made where they may not go out (`klog_direct`) or beside the
+ * owner, oldest first. A writer takes the next slot by a
  * compare-and-exchange of `defer_tail`, which an NMI on the same processor
  * may also do, builds the record in it and then marks it whole in
- * `defer_whole`, with its sequence number plus one; the processor that
- * moves the records on takes them from `defer_head` while they are whole
+ * `defer_whole`, with its sequence number plus one; the owner, which
+ * moves the records on, takes them from `defer_head` while they are whole
  * and frees each slot by moving `defer_head` past it. A record that finds
  * the queue full is counted and dropped. A hard-lockup report with a
  * backtrace of each of a few other processors is some fifty records.
@@ -1307,84 +1228,155 @@ static volatile unsigned int defer_lost;
  * them left part built is skipped, since it will never be whole. */
 static int defer_skip;
 
-/* The number, plus one, of the processor that writes the kept records out
- * for a holder of the big lock that is locked up (`klog_flush_stuck`), or 0. */
-static volatile unsigned int defer_taking;
-
-/* How deep the processor that may write klog's shared state (`klog_enter`)
- * is in doing so, its interrupt handlers' records and console bytes
- * counted: only that one writes it, and it is 0 again before that
- * processor lets the big lock go, since no switch comes while it is not
- * (`sched_preempt`). */
-static volatile unsigned int klog_users;
+/* The processor that may write klog's shared state, its number plus one, or 0
+ * for none: the ring and the queue, the kept records' head, the delivery
+ * flags, the console's bytes and netconsole's ring. It is Linux's console_sem
+ * (kernel/printk/printk.c), taken by a try for a record (`klog_enter`) and
+ * with a wait for the console's bytes (`klog_enter_wait`). The owner is a
+ * processor and not a thread, so that the records and the console bytes of
+ * its interrupt handlers nest, `klog_users` deep, and no switch comes while
+ * it is one (`klog_inside`). */
+static volatile unsigned int klog_owner;
+static unsigned int klog_users;
 
 /**
- * Begin writing klog's shared state, the ring, the queue, the kept records'
- * head, the delivery flags and the console's bytes, with interrupts off;
- * `klog_leave` ends it. 1 when this processor may: it may write what the
- * big lock guards (`smp_serialized`) and no other is writing the kept
- * records out for it (`defer_taking`), or it has begun a panic, which
- * stopped the others. 0 otherwise, and the caller keeps its record for
- * later.
- *
- * A holder of the big lock and `klog_flush_stuck` exclude each other as
- * Dekker's algorithm has two processors do: each writes its own word by a
- * locked exchange, a full barrier, and then reads the other's, so at least
- * one of them sees the other and stands back. A holder already in, as an
- * interrupt handler's record finds it, stays in without reading
- * `defer_taking`: the writer reads the count after its own exchange and
- * stands back.
+ * Whether a record made here may go out from here, `on` telling whether its
+ * maker has interrupts on: inside what this processor writes already, where it
+ * waits in the queue; with interrupts on, where the maker holds none of the
+ * spinlocks the destinations take, which interrupts take too; and where the big
+ * lock is held, there is no other processor or this one panics
+ * (`smp_serialized`), so that a boot, a stop and a panic write their records
+ * at once. Interrupts are off by now.
+ */
+static int klog_direct(int on)
+{
+    return on || klog_owner == arch_cpu_id() + 1u || smp_serialized();
+}
+
+/**
+ * Become the owner if there is none, or go one deeper as the owner, with
+ * interrupts off; `klog_leave` ends it. 1 when in, and 0 when another
+ * processor is, or in an NMI, which may have come in the middle of the
+ * owner's work: the caller keeps its record for later. A panic goes in
+ * whoever the owner was, since it has stopped the others.
  */
 static int klog_enter(void)
 {
-    unsigned int taking;
+    unsigned int me = arch_cpu_id() + 1u;
 
-    if (!smp_serialized()) {
-        return 0;
+    if (!k_panicking()) {
+        if (this_cpu()->in_nmi) {
+            return 0;
+        }
+        if (klog_owner != me && arch_atomic_cmpxchg(&klog_owner, 0u, me) != 0u) {
+            return 0;
+        }
     }
-    if (arch_atomic_xchg(&klog_users, klog_users + 1u) != 0u) {
-        return 1;
-    }
-    taking = defer_taking;
-    if (taking != 0u && taking != arch_cpu_id() + 1u && !k_panicking()) {
-        klog_users--;
-        return 0;
-    }
+    klog_users++;
     return 1;
 }
 
 /**
  * As `klog_enter`, for the console's bytes, which cannot be kept for later:
- * while another processor writes the kept records out (`klog_flush_stuck`),
- * wait for it to finish, as Linux's printk waits for the console's owner
- * (`console_trylock_spinning`, kernel/printk/printk.c:1956) and its serial
- * console's waits touch the NMI watchdog (drivers/tty/serial/8250/
- * 8250_port.c:2083). The writer's work is bounded: the records kept when it
- * began. Interrupts off, so the wait answers other processors' requests
- * (`smp_service`), since the writer may itself wait for this processor to
- * drop a translation. 1 when in; 0 when this processor may not write
- * klog's state at all, and writes its bytes without it, as before the big
- * lock was taken.
+ * wait until the owner has left, as Linux's console_lock does. The owner
+ * works without a sleep and is not switched out, so the wait spins, for a
+ * console write or for the records of one delivery, with interrupts as the
+ * caller has them; with them off it answers other processors' requests
+ * (`smp_service`), since the owner may wait for this one to drop a
+ * translation. A caller that holds the big lock lets it go meanwhile where it
+ * can (`bkl_pause`), since an interrupt on the owner's processor may wait for
+ * that. 1 when in; 0 in an NMI, which never writes the console.
  */
 static int klog_enter_wait(void)
 {
-    while (!klog_enter()) {
-        if (!smp_serialized()) {
-            return 0;
+    uint32_t flags;
+    int depth, in;
+
+    for (;;) {
+        flags = kirq_save();
+        in = klog_enter();
+        kirq_restore(flags);
+        if (in || this_cpu()->in_nmi) {
+            return in;
         }
-        while (defer_taking != 0u && !k_panicking()) {
+        depth = bkl_pause();
+        while (klog_owner != 0u) {
             touch_nmi_watchdog();
-            smp_service();
+            if (!kirq_enabled()) {
+                smp_service();
+            }
             arch_relax();
         }
+        bkl_resume(depth);
     }
-    return 1;
 }
 
-/** End what a `klog_enter` that returned 1 began. */
+/** End what a `klog_enter` that returned 1 began. The count and the owner
+ * change with interrupts off, since a handler between the two would find
+ * this processor the owner of nothing. The count is 0 already when a panic
+ * inside has let everything go (`klog_deliver_directly`). */
 static void klog_leave(void)
 {
-    klog_users--;
+    uint32_t flags = kirq_save();
+
+    if (klog_users != 0u && --klog_users == 0u) {
+        k_barrier();
+        klog_owner = 0u;
+    }
+    kirq_restore(flags);
+}
+
+void klog_hold(void)
+{
+    (void)klog_enter_wait();
+}
+
+int klog_try_hold(void)
+{
+    uint32_t flags = kirq_save();
+    int in = klog_enter();
+
+    kirq_restore(flags);
+    return in;
+}
+
+/** The records kept meanwhile go out here, as Linux's console_unlock writes
+ * out what others have added. */
+void klog_let_go(void)
+{
+    klog_leave();
+    klog_flush();
+}
+
+/** The flush is inside the hold, since after it another processor may be the
+ * owner again. */
+void klog_sync(void)
+{
+    if (klog_kept()) {
+        klog_hold();
+        klog_flush();
+        klog_let_go();
+    }
+}
+
+/** The wait is as long as `smp_stop_others` gives a processor to stop. An
+ * owner that has not left by then is stuck, and what it was writing stays
+ * part written. */
+void klog_keep(void)
+{
+    uint32_t waited;
+
+    for (waited = 0; !klog_enter(); waited += 10u) {
+        if (waited >= 1000000u) {
+            klog_owner = arch_cpu_id() + 1u;
+            klog_delivering = 0;
+            console_writing = 0;
+            klog_users = 1u;
+            return;
+        }
+        smp_service();
+        k_udelay(10);
+    }
 }
 
 /**
@@ -1414,8 +1406,7 @@ static void defer_put(int prio, const char *subsystem, const char *format, va_li
  * Move the kept records before the sequence number `end`, oldest first,
  * into the ring and the queue of records waiting for the other
  * destinations, while that queue has room and the oldest is whole. The
- * caller may write klog's shared state and has interrupts off. The number
- * moved.
+ * caller is the owner and has interrupts off. The number moved.
  *
  * A record goes to the ring and to the queue each once, though a panic
  * stopped a collector between the two steps, or before `defer_head` moved
@@ -1460,51 +1451,9 @@ int klog_kept(void)
     return defer_head != defer_tail;
 }
 
-int klog_owed(void)
-{
-    return klog_kept() || net_owed_len != 0;
-}
-
 int klog_inside(void)
 {
-    return klog_users != 0u;
-}
-
-/**
- * The exchange of `defer_taking` is from 0, so a processor that finds
- * another writing leaves that one's number in place. Netconsole's share is
- * held for the holder (`net_owed`), since the network stack has no guard
- * but the big lock, which this processor does not hold. The records kept when
- * it began are those before the `defer_tail` it reads once it has the
- * kept records to itself: before then the holder, back, may still move
- * `defer_head` past an earlier reading.
- */
-void klog_flush_stuck(void)
-{
-    unsigned int end;
-    uint32_t flags;
-    int moved;
-
-    if (defer_head == defer_tail ||
-        arch_atomic_cmpxchg(&defer_taking, 0u, (unsigned int)arch_cpu_id() + 1u) != 0u) {
-        return;
-    }
-    if (klog_users != 0u) {
-        defer_taking = 0; /* the holder is writing klog; it writes them */
-        return;
-    }
-    end = defer_tail;
-    net_stuck = 1;
-    do {
-        flags = kirq_save();
-        moved = defer_collect(end);
-        klog_delivering = 1;
-        kirq_restore(flags);
-        klog_drain();
-    } while (moved > 0 && (int)(end - defer_head) > 0);
-    net_stuck = 0;
-    k_barrier();
-    defer_taking = 0;
+    return klog_owner == arch_cpu_id() + 1u;
 }
 
 /**
@@ -1513,10 +1462,10 @@ void klog_flush_stuck(void)
  * a delivery or a console write it leaves them to that one's end, since a tick
  * that added to the queue would keep a drain from ending too, and a record made
  * there puts them ahead of itself (`klog_deliver`). Not nested, records left in
- * the queue, as the panic finds
- * those of a delivery it stopped (`klog_deliver_directly`), go out first,
- * though a full queue took no kept record, and the kept ones after them,
- * so that the panic's own record comes after both, as Linux puts an NMI's
+ * the queue, as the panic finds those of a delivery it stopped
+ * (`klog_deliver_directly`), go out first, though a full queue took no kept
+ * record, and the kept ones after them, so that the panic's own record comes
+ * after both, as Linux puts an NMI's
  * record in its ring at once and defers only the console's write of it
  * (`is_printk_legacy_deferred`, kernel/printk/printk_safe.c:41-55), and
  * its panic writes the ring out in order (`console_flush_on_panic`,
@@ -1534,23 +1483,7 @@ void klog_flush(void)
             return;
         }
         if (klog_delivering || console_writing ||
-            (defer_collect(end) == 0 && pending_count() == 0 && net_owed_len == 0)) {
-            klog_leave();
-            kirq_restore(flags);
-            return;
-        }
-        klog_delivering = 1;
-        kirq_restore(flags);
-        klog_drain();
-        klog_leave();
-    }
-    if (net_owed_len != 0) {
-        flags = kirq_save();
-        if (!klog_enter()) {
-            kirq_restore(flags);
-            return;
-        }
-        if (klog_delivering || console_writing || net_owed_len == 0) {
+            (defer_collect(end) == 0 && pending_count() == 0)) {
             klog_leave();
             kirq_restore(flags);
             return;
@@ -1575,30 +1508,40 @@ void klog_flush(void)
  * way through, would be worse than the wait. The delivery that interrupted it
  * writes it out when its own record is finished.
  *
- * A record made where klog's shared state may not be written is kept for later
- * (`defer_put`); one made where it may comes after those kept before it, which
- * go out first (`klog_flush`), and those kept while it was being written go
- * out after it. Inside a delivery or a console write, those kept before it
- * join the ring and the queue ahead of it, and a record that finds some left
- * over, which the full queue could not take, is kept behind them, so that it
- * does not reach the ring first. A record that finds others queued and no
- * delivery under way, as the panic's first does after it has let the queue go
- * (`klog_deliver_directly`), writes them out first and then goes out itself,
- * since behind a full queue it would be dropped, as Linux's panic writes out
- * every record the consoles have not had (`console_flush_on_panic`,
- * kernel/printk/printk.c:3449-3482).
+ * A record made where it may not go out (`klog_direct`), or while another
+ * processor is the owner, is kept for later (`defer_put`); one that goes out
+ * comes after those kept before it, which go first (`klog_flush`), and those
+ * kept while it was being written go after it. An owner that leaves looks at
+ * the kept records once more, and a processor that has kept one beside the
+ * owner tries again, so of the two one finds the record, unless more came than
+ * a flush takes; those go out at the next tick, or when a reader of the ring
+ * asks for them (`klog_sync`). Inside a delivery or a console write, those kept
+ * before it join the ring and the queue ahead of it, and a record that finds
+ * the queue full of them is kept as well, behind any it could not take. A
+ * record that finds others queued and no delivery under way, as the panic's
+ * first does after it has let the queue go (`klog_deliver_directly`), writes
+ * them out first and then goes out itself, since behind a full queue it would
+ * be dropped, as Linux's panic writes out every record the consoles have not
+ * had (`console_flush_on_panic`, kernel/printk/printk.c:3449-3482).
  */
 static void klog_deliver(int prio, const char *subsystem, const char *format, va_list ap)
 {
     struct klog_record r;
-    uint32_t flags;
-    int nested, queued, i;
+    int on = kirq_enabled(), nested, queued, i;
+    uint32_t flags = kirq_save();
 
+    if (!klog_direct(on)) {
+        defer_put(prio, subsystem, format, ap);
+        kirq_restore(flags);
+        return;
+    }
+    kirq_restore(flags);
     klog_flush();
     flags = kirq_save();
     if (!klog_enter()) {
         defer_put(prio, subsystem, format, ap);
         kirq_restore(flags);
+        klog_flush();
         return;
     }
     if (!klog_delivering && !console_writing && pending_count() > 0) {
@@ -1610,7 +1553,7 @@ static void klog_deliver(int prio, const char *subsystem, const char *format, va
     nested = klog_delivering || console_writing;
     if (nested && defer_head != defer_tail) {
         (void)defer_collect(defer_tail);
-        if (defer_head != defer_tail && pending_full()) {
+        if (pending_full()) {
             klog_leave();
             defer_put(prio, subsystem, format, ap);
             kirq_restore(flags);
@@ -1633,11 +1576,13 @@ static void klog_deliver(int prio, const char *subsystem, const char *format, va
         }
         DESTS[i].write(&r);
     }
-    if (!nested) {
-        klog_drain();
-        klog_flush();
+    if (nested) {
+        klog_leave();
+        return;
     }
+    klog_drain();
     klog_leave();
+    klog_flush();
 }
 
 void klog_v(int level, const char *subsystem, const char *format, va_list ap)
@@ -1706,10 +1651,6 @@ void klog_report_end(int how)
 
 /* ---- the console ---- */
 
-/* The console writes of each processor that hold klog's state
- * (`klog_enter_wait`), which `console_write_end` lets go. */
-static unsigned int console_held[NR_CPUS];
-
 /**
  * Without the bracket a record raised in the middle of a write ends the open
  * line and begins its own, and a token printed in one write reaches the port
@@ -1722,20 +1663,16 @@ static unsigned int console_held[NR_CPUS];
  * around each call, so a line the shell prints in one call is one line of
  * the log.
  *
- * The bracket holds klog's state (`klog_enter_wait`) until it ends, so that
- * a processor writing the kept records out for a locked-up holder
- * (`klog_flush_stuck`) does not begin inside it, and the holder, back,
- * waits for that one to finish before its bytes go out.
+ * The writer is klog's owner until the bracket ends (`klog_enter_wait`), so
+ * that no other processor's record or console write begins inside it.
  */
 void console_write_begin(void)
 {
     uint32_t flags;
 
     klog_flush();
+    (void)klog_enter_wait();
     flags = kirq_save();
-    if (klog_enter_wait()) {
-        console_held[arch_cpu_id()]++;
-    }
     console_writing++;
     textcon_hold();
     kirq_restore(flags);
@@ -1744,25 +1681,11 @@ void console_write_begin(void)
 void console_write_end(void)
 {
     uint32_t flags;
-    unsigned int me = arch_cpu_id();
-    int held;
 
     serial_flush();
     flags = kirq_save();
-    held = console_held[me] > 0u;
-
     textcon_release();
-    if (held) {
-        console_held[me]--;
-    }
-    if (--console_writing > 0 || !held) {
-        if (held) {
-            klog_leave();
-        }
-        kirq_restore(flags);
-        return;
-    }
-    if (klog_delivering) {
+    if (--console_writing > 0 || klog_delivering) {
         klog_leave();
         kirq_restore(flags);
         return;
@@ -1789,16 +1712,11 @@ void console_write_end(void)
 void klog_deliver_directly(void)
 {
     uint32_t flags = kirq_save();
-    int c;
 
     klog_delivering = 0;
     console_writing = 0;
-    for (c = 0; c < NR_CPUS; c++) {
-        console_held[c] = 0;
-    }
     klog_users = 0;
-    defer_taking = 0;
-    net_stuck = 0;
+    klog_owner = 0;
     defer_skip = 1;
     kirq_restore(flags);
 }
@@ -2023,29 +1941,6 @@ int klog_screen_level(void)
 }
 
 /**
- * Hold klog's state for one console byte, so that the byte and the line
- * flags it sets never go out while another processor writes the kept
- * records out; inside a console write, which holds it already, this only
- * nests. 1 when held, for `console_byte_end`.
- */
-static int console_byte_begin(void)
-{
-    uint32_t flags = kirq_save();
-    int took = klog_enter_wait();
-
-    kirq_restore(flags);
-    return took;
-}
-
-/** Let go what `console_byte_begin` took when it returned 1 in `took`. */
-static void console_byte_end(int took)
-{
-    if (took) {
-        klog_leave();
-    }
-}
-
-/**
  * A terminal on the other end of a wire returns to column zero on a carriage
  * return, so a newline written here becomes carriage return and newline on the
  * port. The line discipline has already done that expansion for what it
@@ -2057,7 +1952,7 @@ static void console_byte_end(int took)
  */
 void console_putc(char c)
 {
-    int took = console_byte_begin();
+    int took = klog_enter_wait(); /* for the byte and the line flags it sets */
 
     quiet_seen = (uint32_t)kernel_ticks;
     if (quiet_on && c == '\n') {
@@ -2074,7 +1969,9 @@ void console_putc(char c)
     if (console_writing == 0) {
         serial_flush();
     }
-    console_byte_end(took);
+    if (took) {
+        klog_leave();
+    }
 }
 
 /**
@@ -2084,7 +1981,7 @@ void console_putc(char c)
  */
 void console_putc_raw(char c)
 {
-    int took = console_byte_begin();
+    int took = klog_enter_wait(); /* for the byte and the line flags it sets */
 
     quiet_seen = (uint32_t)kernel_ticks;
     if (quiet_on && c == '\n') {
@@ -2098,7 +1995,9 @@ void console_putc_raw(char c)
     if (console_writing == 0) {
         serial_flush();
     }
-    console_byte_end(took);
+    if (took) {
+        klog_leave();
+    }
 }
 
 /**

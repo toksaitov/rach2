@@ -1450,6 +1450,7 @@ static int32_t dev_bootlog_read(fd_entry_t *e, char __user *buf, uint32_t count)
     if (e->ofd->offset > 0xFFFFFFFFu) {
         return 0;
     }
+    klog_sync();
     while (done < count) {
         uint32_t want = count - done;
         uint32_t n;
@@ -2075,9 +2076,10 @@ static const struct file_ops grubcore_ops = {
     dev_grubcore_read, dev_grubcore_write, dev_poll, dev_ioctl, dev_grubcore_close, NULL, NULL, 0};
 static const struct file_ops bootpart_ops = {
     dev_bootpart_read, dev_bootpart_write, dev_poll, dev_ioctl, dev_bootpart_close, NULL, NULL, 0};
-/* /dev/kmsg's are kmsg.c's. A write keeps the big lock, under which a record
- * reaches the consoles at once (klog.c). */
-#define KMSG_FREE (FILE_OPS_READS_UNLOCKED | FILE_OPS_POLL_UNLOCKED)
+/* /dev/kmsg's are kmsg.c's. */
+#define KMSG_FREE                                                                  \
+    (FILE_OPS_READS_UNLOCKED | FILE_OPS_WRITES_UNLOCKED | FILE_OPS_POLL_UNLOCKED | \
+     FILE_OPS_ENDS_UNLOCKED)
 static const struct file_ops kmsg_ops = {kmsg_read,  kmsg_write, kmsg_poll,   kmsg_ioctl,
                                          kmsg_close, NULL,       kmsg_llseek, KMSG_FREE};
 static const struct file_ops bootlog_ops = {

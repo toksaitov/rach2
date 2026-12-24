@@ -150,6 +150,20 @@ void klog_flush(void)
     flushes++;
 }
 
+static int klog_holds; /* the holds of klog now open */
+
+/** Count a hold of klog. */
+void klog_hold(void)
+{
+    klog_holds++;
+}
+
+/** End one. */
+void klog_let_go(void)
+{
+    klog_holds--;
+}
+
 /** Count a replay, attach the line as the replay does, and write a word
  * through the console as the ring's records go, so that a row sees which
  * ports took it. */
@@ -158,6 +172,7 @@ void klog_replay(void (*attach)(void))
     const char *s = "REPLAY\r\n";
 
     replays++;
+    check(klog_holds == 1, "a replay runs with klog held");
     attach();
     while (*s) {
         serial_out(*s++);
@@ -282,6 +297,14 @@ void set_isr_handler(uint8_t vector, isr_handler_t handler, const char *name)
     (void)vector;
     (void)handler;
     (void)name;
+}
+
+/** Nor marks it as one that runs without the big lock. */
+void isr_register_flags(uint8_t vector, isr_handler_t handler, unsigned int flags)
+{
+    (void)vector;
+    (void)handler;
+    (void)flags;
 }
 
 /* ---- the nodes, the terminals and the queues of the kernel ---- */
