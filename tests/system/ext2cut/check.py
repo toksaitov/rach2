@@ -67,6 +67,17 @@ after two mkdirs in the copy's table block. None of the eight may write a
 block of the copies between the marks the guest gives at the save's start
 and end, which this script counts (`judge_copies`), and each copy must hold
 its own bytes below its size at every cut.
+The case `mapped` runs the load of maps.c: eight processes store through
+shared mappings of one file, each into a sector of its own in every page, with
+a number that only rises and a check in every word, beside msync of a range,
+fsync, fdatasync, an munmap and a new mmap, and four times an end of the file's
+last mapping, while a ninth cuts the file's end and makes it longer, past
+those pages. A group's memory.high and a process that holds the machine's
+memory short have reclaim take the file's pages under those stores, 100 of
+them at least, or the case fails. At each cut every sector must be whole and
+hold no number below the last that a returned sync covered, and the file must
+end where the ninth process put its end since the last fsync that kept it; it
+is cut after each write too.
 The cases of ops.c run four processes, each drawing operations from the seed:
 files written, grown, overwritten in place, truncated and replaced, with a
 block behind each level of pointer blocks; renames in a directory and between
@@ -297,6 +308,8 @@ CASES = {
     "ops-moves": (MOVES, {"volume": "data", "share": 4}, True),
     "truncs": ("cut.load=truncs cut.files=12 cut.room=400", {"mib": 16}, "every"),
     "renames": ("cut.load=renames cut.rounds=4", {"mib": 16}, "every"),
+    "mapped": ("cut.load=mapped cut.rounds=4 cut.steps=20 cut.leave=512 cut.high=512 cut.taken=100",
+               {"mib": 16, "memory": 96, "cpus": 4}, True),
     "renames-beside": ("cut.load=renames cut.rounds=4 cut.beside=2", {"mib": 16, "cpus": 4},
                        "every"),
 }
@@ -523,7 +536,13 @@ def boot(work, kernel, words, shape, patient, logged=True, arch="x86_64", trap=N
                     notes.write("synced %s %s %s %s %d\n"
                                 % (word[2], inside(word[3]), word[4], word[5], size))
                     notes.flush()
+                elif word[1] in ("held", "ended"):
+                    # What maps.c's load knows on the disk; it does not wait.
+                    size = os.stat(log).st_size
+                    notes.write("%s %d\n" % (" ".join(word[1:]), size))
+                    notes.flush()
                 elif (word[1] in ("change", "move", "dirmove") and len(word) in (3, 4) or
+                      word[1] == "ending" and len(word) == 4 or
                       word[1] == "rmdir" and len(word) == 5 or
                       word[1] == "mark" and len(word) == 5):
                     size = os.stat(log).st_size
@@ -585,6 +604,9 @@ def run_case(name, work, kernel, seed, patient, more, changes, jobs, kills, arch
     said = boot(work, kernel, words, shape, patient, arch=arch, trap=trap)
     if "cut.copy=" in words:
         judge_copies(work, said)
+    for line in said:
+        if "reclaim took" in line:
+            print("  " + line[len("ext2cut: "):], flush=True)
     moves, flushes = move_flushes(work)
     if moves > 1:
         print("ext2cut: %s: %d moves took %d flushes of the disk" % (name, moves, flushes),
