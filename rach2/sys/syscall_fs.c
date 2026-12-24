@@ -167,210 +167,10 @@ struct fd_kept {
  * file's place or made from its name, and FAT32 and exFAT, where it is the
  * file's directory entry.
  */
-static int fd_node_holders(const krffs_node_t *node, const fd_entry_t *except)
+static int mnt_files_by_node(const struct vfs_mount *mnt)
 {
-    krffs_node_t head;
-    const fd_entry_t *gone;
-    int held = 0;
-    process_t *pr;
-    fd_table_t *fds;
-    uint32_t list, flags;
-    int i;
-
-    if (!node) {
-        return 0;
-    }
-    list = tasklist_read_lock();
-    proc_for_each(pr)
-    {
-        fds = fd_table_lock_of(pr, &flags);
-        if (!fds) {
-            continue;
-        }
-        for (i = 0; i < fds->cap; i++) {
-            const fd_entry_t *e = fd_table_entry(fds, i);
-
-            if (e != except && fd_root_node(e) == node) {
-                held++;
-            }
-        }
-        for (i = 0; (gone = fd_gone_entry(fds, i)) != NULL; i++) {
-            if (gone != except && fd_root_node(gone) == node) {
-                held++;
-            }
-        }
-        fd_table_unlock(fds, flags);
-    }
-    tasklist_read_unlock(list);
-    if (unix_inflight_holds(node) || filemap_holds(node) || mm_exe_holds(vfs_root_mount(), node) ||
-        fd_kept_holds(node) || vfs_bind_holds(node)) {
-        held++;
-    }
-    if (krffs_node_head(node, &head) != 0) {
-        held++; /* a node whose type cannot be read is not freed */
-    } else if (krffs_mode_type(head.mode) == KRFFS_S_IFIFO) {
-        held += fd_ofd_holders(vfs_root_mount(), node, except ? except->ofd : NULL);
-    }
-    return held;
-}
-
-/**
- * Free `node`, an orphan of the KRFFS root whose last holder is `e`, after
- * dropping the record locks of the description of `e` when `e` has its last
- * reference. A lock of the root is keyed by its node's place
- * (`fd_lock_key`), and a node the allocator makes there later must meet none
- * of them; the description's own end drops them only after this, when
- * `fd_free` lets its last reference go. The caller holds the root's
- * namespace lock (`fd_release_lock`).
- */
-static void fd_free_orphan(const fd_entry_t *e, krffs_node_t *node)
-{
-    if (e->ofd && e->ofd->refcount == 1 && lock_any()) {
-        lock_ofd_gone(e->ofd);
-    }
-    krffs_remove_reserved_node(krffs_fs, node);
-}
-
-/**
- * Free the node of a FIFO of the KRFFS root that lost its name while open,
- * when `e`, an end of it or the reservation of an open of it that did not
- * finish, is the last to hold it: the release of a file's last descriptor
- * frees its orphan, and a FIFO's ends are its descriptors, opened through the
- * root or a bind of it. The caller holds the root's namespace lock.
- */
-static void fd_fifo_orphan(const fd_entry_t *e)
-{
-    krffs_node_t *fifo;
-    krffs_node_t head;
-
-    if (!e->ofd || !e->ofd->vmnt || !krffs_fs || !mnt_is_root(vfs_mount_base(e->ofd->vmnt))) {
-        return;
-    }
-    fifo = e->ofd->vnode;
-    if (fifo && fifo != krffs_fs->node && krffs_node_head(fifo, &head) == 0 &&
-        head.type == KRFFS_RESERVED_NODE && krffs_mode_type(head.mode) == KRFFS_S_IFIFO &&
-        head.name[0] == '\0' && fd_node_holders(fifo, e) == 0) {
-        fd_free_orphan(e, fifo);
-    }
-}
-
-int fd_orphanable(const fd_entry_t *e)
-{
-    struct vfs_mount *root = vfs_root_mount();
-
-    if (!krffs_fs) {
-        return 0;
-    }
-    if (e->type == FD_TYPE_FILE) {
-        return fd_root_node(e) != NULL;
-    }
-    return (e->type == FD_TYPE_PIPE || e->type == FD_TYPE_NONE) && e->ofd && e->ofd->vmnt &&
-           vfs_mount_base(e->ofd->vmnt) == root && mnt_is_root(root);
-}
-
-/**
- * The unlink and the rename of a file hold that lock while they count its
- * holders and take its name, and every allocation on the root holds it, so
- * under it the release's count of the holders and its reclaim of the node,
- * which marks the node's extent free and may sleep reading a neighbouring
- * header, come with no count and no allocation between them. A holder that the
- * count finds in a list of its own, a file mapping or a descriptor in flight,
- * takes the lock before it leaves that list, as the address space that runs the
- * file does (`fs_exe_lock`): until then a release of the file's other holders
- * counts it. The release takes the lock again, which its holder may do.
- */
-struct vfs_mount *fd_release_lock(const fd_entry_t *e)
-{
-    struct vfs_mount *root = vfs_root_mount();
-
-    if (!fd_orphanable(e)) {
-        return NULL;
-    }
-    vfs_ns_lock(root);
-    return root;
-}
-
-/**
- * Free the node of the KRFFS root that `e` holds, when the node lost its name
- * and `e` is its last holder: a file, or a FIFO whose end or reservation of
- * an open `e` is (`fd_fifo_orphan`). The count of the holders and the reclaim
- * run under the root's namespace lock (`fd_release_lock`). A descriptor in a
- * table stays there, and so among the holders, until the release that calls
- * this ends; a holder kept in a list of its own leaves the list under the
- * same lock, which it took first.
- */
-static void fd_release_orphan(fd_entry_t *e)
-{
-    struct vfs_mount *locked = fd_release_lock(e);
-    krffs_node_t *node;
-    krffs_node_t head;
-
-    if (!locked) {
-        return;
-    }
-    if (e->type == FD_TYPE_FILE) {
-        node = fd_root_node(e);
-        if (krffs_node_head(node, &head) == 0 && head.name[0] == '\0' &&
-            fd_node_holders(node, e) == 0) {
-            fd_free_orphan(e, node);
-            e->node = NULL;
-            if (e->ofd) {
-                e->ofd->vnode = NULL;
-            }
-        }
-    } else {
-        fd_fifo_orphan(e);
-    }
-    vfs_ns_unlock(locked);
-}
-
-int fs_node_is_held(const krffs_node_t *node)
-{
-    return fd_node_holders(node, NULL) > 0;
-}
-
-void fs_bind_root_gone(krffs_node_t *node)
-{
-    struct vfs_mount *root = vfs_root_mount();
-    krffs_node_t head;
-
-    if (!krffs_fs || !node || node == krffs_fs->node) {
-        return;
-    }
-    vfs_ns_lock(root);
-    if (krffs_node_head(node, &head) == 0 && head.type == KRFFS_RESERVED_NODE &&
-        head.name[0] == '\0' && fd_node_holders(node, NULL) == 0) {
-        krffs_remove_reserved_node(krffs_fs, node);
-    }
-    vfs_ns_unlock(root);
-}
-
-void fs_node_moved(const krffs_node_t *from, krffs_node_t *to)
-{
-    if (!from || from == to) {
-        return;
-    }
-    vfs_repoint(vfs_root_mount(), from, to);
-}
-
-/** Whether `mnt` is of KRFFS, the root's or a volume, whose nodes move under
- * the big lock and take their other changes under it. */
-static int mnt_krffs(const struct vfs_mount *mnt)
-{
-    return mnt->type == &vfs_krffs_type || mnt->type == &vfs_krffs_volume_type;
-}
-
-/**
- * Whether a lock on a file of `mnt` is found by the file's node, on a type
- * whose inode number does not stay with the file: KRFFS, the boot root or a
- * mounted volume, whose node is the file's place, which a growing write can
- * move and `vfs_repoint` moves every holder of; and FAT32 and exFAT, whose
- * node is one record per file while it is held, which a rename updates in
- * place, where the inode number is the file's directory entry.
- */
-static int mnt_locks_by_node(const struct vfs_mount *mnt)
-{
-    return mnt_krffs(mnt) || mnt->type == &vfs_vfat_type || mnt->type == &vfs_exfat_type;
+    return mnt->type == &vfs_krffs_type || mnt->type == &vfs_krffs_volume_type ||
+           mnt->type == &vfs_vfat_type || mnt->type == &vfs_exfat_type;
 }
 
 /**
@@ -8947,17 +8747,14 @@ long sys_close(isr_params_t *params)
  * only when that error is the EROFS a mount that a failed write or a halt
  * turned read-only gives them, as Linux reports a failed writeback; any other
  * error of the pages, such as an ENOSPC of a page written into a hole, comes
- * first. No type but KRFFS needs the big lock for it, whose node the
- * description names moves under that lock.
+ * first.
  */
 static long sync_entry(fd_entry_t *e,
                        int (*sync_op)(struct vfs_mount *mnt, void *handle, uint32_t *seen))
 {
     if (e->ofd && e->ofd->vmnt) {
-        int32_t mapped, rc, kept;
-        int big = mnt_krffs(e->ofd->vmnt) ? big_take() : 0;
+        int32_t mapped = filemap_sync_file(e->ofd), rc, kept;
 
-        mapped = filemap_sync_file(e->ofd);
         rc = sync_op(e->ofd->vmnt, e->ofd->fhandle, &e->ofd->wb_seen);
         kept = vfs_ino_err_check(e->ofd->vmnt, e->ofd->ino, &e->ofd->ino_seen);
         if (mapped == 0) {
@@ -8965,7 +8762,6 @@ static long sync_entry(fd_entry_t *e,
         } else if (mapped == -EROFS && rc == -EIO) {
             mapped = rc; /* the file's EIO over the mapping's EROFS, as Linux */
         }
-        big_give(big);
         return mapped;
     }
     return pc_sync_wait() != 0 ? -EIO : 0;
@@ -8987,7 +8783,7 @@ static long sync_entry(fd_entry_t *e,
  *
  * The call holds no lock of its own: the type syncs a file with none of the
  * file's, as Linux's ext2_fsync takes no inode lock (fs/ext2/file.c:153-163
- * in 6.12), and a KRFFS alone is given the big lock (`sync_entry`).
+ * in 6.12).
  */
 static long sync_fd(isr_params_t *params,
                     int (*sync_op)(struct vfs_mount *mnt, void *handle, uint32_t *seen))
@@ -9022,19 +8818,17 @@ long sys_fdatasync(isr_params_t *params)
  * window is given its backing at the boot alone, before any process runs. */
 int pc_sync_wait(void)
 {
-    int rc, big, failed = 0;
+    int rc, failed = 0;
     uint32_t seen;
 
     if (!pc_backed()) {
         return 0;
     }
-    big = big_take();
     for (;;) {
         seen = pc_releases();
         rc = pc_sync();
         failed |= rc & PC_SYNC_FAILED;
         if (!(rc & PC_SYNC_BUSY)) {
-            big_give(big);
             return failed;
         }
         pc_wait_release(seen);
@@ -9066,8 +8860,7 @@ static int sync_all(const struct vfs_mount *asked)
  * write failed stays dirty for a later call, a failed flush of the disk's
  * cache is made again by the next sync, and a mount whose device failed a
  * write is read-only from then on. The call holds no lock of its own, as
- * Linux's: each mount is kept by a visit while it is written, and the window
- * and a KRFFS are given the big lock for their part.
+ * Linux's: each mount is kept by a visit while it is written.
  */
 long sys_sync(isr_params_t *params)
 {
@@ -14201,51 +13994,25 @@ static int synth_is_link(const struct vpath *vp)
  * missing name or a directory on the way that is not one or may not be
  * searched, or -ENOTDIR for a path that names a directory by its end, which
  * follows a final link whatever `follow` says, and reaches anything else.
- *
- * The KRFFS root has a fixed identity, inode 1 and mode 0755, and times of
- * its own, which an entry made in it stamps, so that a program watching the
- * directory sees the change.
- *
- * The walk takes the lock of the mount it ends on, where the type asks for
- * one, and keeps it until the attributes are read: a node of a mounted
- * KRFFS volume is its offset, which a growing write that held the lock would
- * move, and a read at the offset the walk found would report whatever the
- * volume put there since.
  */
 static int32_t stat64_locked(const char *pathbuf, int dir, int follow, struct kstat *kst)
 {
+    const struct vpath *vp;
+    struct vfs_ref ref;
+    int32_t rc;
+
     follow |= dir;
     k_memset(kst, 0, sizeof(*kst));
-
-    {
-        struct vfs_ref ref;
-        const struct vpath *vp;
-        int rc =
-            vfs_resolve(0, pathbuf, VFS_WALK_LOCK | (follow ? 0 : VFS_WALK_NOFOLLOW), &ref, 0, 0);
-        if (rc != 0) {
-            return rc;
-        }
-        vp = vfs_synth_vpath(ref.mnt, ref.node);
-        if (vp) {
-            rc = synth_stat_ref(&ref, vp, kst, follow);
-        } else if (!mnt_is_root(ref.mnt)) {
-            rc = vfs_fill_stat64(kst, &ref);
-        } else if ((krffs_node_t *)ref.node == krffs_fs->node) {
-            kst->st_mode = S_IFDIR | 0755;
-            kst->st_nlink = 1;
-            kst->st_ino = 1;
-            kst->st_blksize = 4096;
-            rc = stat64_root_times(kst);
-        } else {
-            rc = krffs_fill_stat64(kst, (krffs_node_t *)ref.node);
-        }
-        vfs_walk_unlock(ref.mnt);
-        vfs_ref_release(&ref);
-        if (rc != 0) {
-            return rc;
-        }
+    rc = vfs_resolve(0, pathbuf, follow ? 0 : VFS_WALK_NOFOLLOW, &ref, 0, 0);
+    if (rc != 0) {
+        return rc;
     }
-
+    vp = vfs_synth_vpath(ref.mnt, ref.node);
+    rc = vp ? synth_stat_ref(&ref, vp, kst, follow) : vfs_fill_stat64(kst, &ref);
+    vfs_ref_release(&ref);
+    if (rc != 0) {
+        return rc;
+    }
     return dir && (kst->st_mode & S_IFMT) != S_IFDIR ? -ENOTDIR : 0;
 }
 
@@ -14257,14 +14024,13 @@ static int32_t stat_cached_path(struct unlocked_path *up, int dir, int follow, s
 static int stat_mount_root(const struct kstat *st);
 
 /** The attributes of the file at the user's `path` into `kst`, a final symbolic
- * link followed when `follow`: the path is copied once and walked without the
- * big lock and, for what that leaves, walked again in its canonical form, under
- * the big lock while a KRFFS is mounted (`vfs_names_lock`). 0 or a negative
- * errno. */
+ * link followed when `follow`: the path is copied once and walked by
+ * `stat_at_unlocked` and, for what that leaves, walked again in its canonical
+ * form. 0 or a negative errno. */
 static int32_t stat_user_path(const char __user *path, int follow, struct kstat *kst)
 {
     char *raw, *full = NULL;
-    int dir = 0, how;
+    int dir = 0;
     int32_t rc = user_text(path, &raw);
 
     if (rc != 0) {
@@ -14273,13 +14039,11 @@ static int32_t stat_user_path(const char __user *path, int follow, struct kstat 
     rc = bkl_held() ? CALL_LOCKED
                     : stat_at_unlocked(AT_FDCWD, raw, follow ? 0 : AT_SYMLINK_NOFOLLOW, kst, NULL);
     if (rc == CALL_LOCKED) {
-        how = vfs_names_lock();
         rc = path_from_text_dir(AT_FDCWD, raw, &full, &dir);
         if (rc == 0) {
             rc = stat64_locked(full, dir, follow, kst);
         }
         path_buf_put(full);
-        vfs_names_unlock(how);
     }
     path_buf_put(raw);
     return rc;
@@ -21704,7 +21468,7 @@ static int cachestat_allowed(fd_entry_t *e)
     if (ok && (uint32_t)st.st_uid != current_fsuid() && !proc_capable(current_proc, CAP_FOWNER)) {
         int32_t rc = access_fd(e, W_OK, AT_EACCESS, 0);
 
-        ok = rc == 0 || (rc == -EROFS && m && !vfs_sb_rdonly(m) && !halted_root_mount(m));
+        ok = rc == 0 || (rc == -EROFS && m && !vfs_sb_rdonly(m));
     }
     big_give(big);
     return ok;

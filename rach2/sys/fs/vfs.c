@@ -5731,15 +5731,12 @@ static int sync_writes(const struct vfs_mount *m, const struct vfs_mount *base)
 }
 
 /** Write what the file system of the base mount `m` holds in memory to its
- * medium, for a caller on it (`vfs_enter_sync`): the answer of the type's sync,
- * which has the big lock for a KRFFS alone, whose files have no other.
+ * medium, for a caller on it (`vfs_enter_sync`): the answer of the type's sync.
  * Sleeps. */
 static int mount_write(struct vfs_mount *m)
 {
-    int big = node_lock(m);
     int rc = m->type->ops->sync ? m->type->ops->sync(m) : 0;
 
-    node_unlock(big);
     if (m->dev && bcache_sync(m->dev) == 0) {
         (void)bcache_flush(m->dev);
     }

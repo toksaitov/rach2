@@ -2429,8 +2429,7 @@ int vfs_device_holds(block_device_t *dev);
  * mount syncfs(2) names, or NULL for sync(2): the answer is what the `sync`
  * of its file system gave when that has no device, and otherwise 0, as a
  * device's failure is recorded for the caller to find. The caller is on no
- * mount but by a reference. It needs no big lock; a KRFFS is given it for its
- * part. Sleeps. */
+ * mount but by a reference. It needs no big lock. Sleeps. */
 int vfs_sync_all(const struct vfs_mount *asked);
 
 /** The flusher's half for the mounts (writeback.h): for every active mount
