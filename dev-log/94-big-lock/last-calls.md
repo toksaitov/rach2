@@ -1,6 +1,6 @@
 # The file systems, the block cache and the calls on files without the big lock
 
-Task #6958, a third of the removal of #6944. Written on 24 December 2026 and read beside Linux 6.18. The code is on `later/lock-out` up to 84bf11d566, and the marks go in 3fd3e8215f, which #6944's last part takes in. Nothing of it is installed, nothing has run on the LENOVO, and no suite has run.
+Task #6958, a third of the removal of #6944. Written on 24 December 2026 and read beside Linux 6.18. The code is on `later/lock-out` up to 84bf11d566, with 80dd7de2c3 after it. The marks go in 3fd3e8215f, which #6944's last part takes in. Nothing of it is installed, nothing has run on the LENOVO, and no suite has run.
 
 * **No file in `fs`, `io` or `block` takes the big lock, nor does `syscall_fs.c`.** `procfs.c`, `epoll.c`, `sysfs.c`, `loop.c` and `usbdisk.c` are the work of #6944 and #6959 ([last-uses.md](last-uses.md)).
 * **The marks are gone:** the seven `FILE_OPS_` marks from 87 tables, and `reads_unlocked`, `writes_unlocked` and `ends_unlocked` from `struct vfs_type`. Everything had them. `fs/file.h` and `fs/vfs.h` now say once that the operations run beside any other call.
@@ -17,7 +17,7 @@ Task #6958, a third of the removal of #6944. Written on 24 December 2026 and rea
 | the terminals in `/dev/pts`, their attributes and their listing | RCU (`pts_nth`, `pts_node_read`) |
 | `F_SETPIPE_SZ` | the pipe's lock, and `pipes_lock` for the user's pages |
 | the owner that `F_GETLK` names | RCU (`pid_seen_by`) |
-| the affinity of an interrupt | `msi_lock` |
+| the affinity of an interrupt, and the listing of `/proc/irq` | `msi_lock`, taken for each vector |
 | the open of a device | `disks_lock`, `tty_mutex`, `fb_lock`, `mouse_lock`, `vn_devs_lock`, a VFIO group's lock, the count of a driver's opens under way |
 | the end of a description, a file behind a FUSE file | the locks of the file's own type |
 | the names of ext2 | the locks of their directories |
@@ -30,6 +30,10 @@ No place was left without an answer.
 ## The block cache's victim
 
 A miss that finds the cache full looks for a clean buffer among the 32 released longest ago, and takes `wb_lock` and writes a dirty one only when it finds none. A caller with the big lock went to the search under `wb_lock` at once, and so wrote the oldest dirty buffer. Now every caller looks for a clean one first. The callers that still held the lock, as far as was read, were the start of the system and a fault on a mapping of a disk's device file. For them a dirty block may now go to the disk later, with the next sync or writeback. The marks of order are kept as before.
+
+## The flags of a file
+
+`FS_IOC_SETFLAGS` stored through `vfs_setattr` alone, where the other changes of attributes enter the mount as a writer. It does so now (`attr_store`, 80dd7de2c3), as Linux's takes `mnt_want_write_file`, so a remount cannot make the mount read-only between the check and the store. The read-only mount is refused first: a user who does not own the file gets `EROFS`, where the answer was `EPERM`. A guest on x86-64 and one on i686 gave these answers. The remount in between was not forced.
 
 ## The races
 
@@ -50,7 +54,7 @@ Not forced:
 
 * **The first mount of cgroup2.** The kernel mounts it on `/sys/fs/cgroup` before the first program runs, so no program can be first.
 * **The opens of devices.** They take the same path by a device node as by `/dev`, and #6955 forced those ([small-devices.md](small-devices.md)).
-* **A listing of `/proc/irq` and asound's names.** They read single words that are never freed.
+* **A listing of `/proc/irq` and asound's names.** The first looks at each vector under `msi_lock`. The second reads single words that are never freed.
 
 ## The answers
 
