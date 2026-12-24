@@ -357,8 +357,9 @@ struct virtio_dev {
     void *priv; /* the driver's */
     /* Set by the driver before virtio_init when its queues' `done` and its
      * `config_changed` take only locks of their own: virtio-pci then runs
-     * the device's MSI-X handlers without the big lock (ISR_UNLOCKED). A
-     * shared INTx line and the other transports keep it. */
+     * the device's MSI-X handlers without the big lock (ISR_UNLOCKED), and
+     * the INTx line's while each device on it says so. The other transports
+     * keep it. */
     int irq_unlocked;
     /* Set by such a driver whose `done` and `config_changed` run under a lock
      * it shares with its other entries: `irq_lock` takes it before a handler
