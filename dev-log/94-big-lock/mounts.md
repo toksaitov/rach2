@@ -1,6 +1,6 @@
 # Mounts, unmounts and namespaces without the big lock
 
-The rest of 94-5.3 and step 94-9.8 of [the plan](plan.md) (#6930), written on 24 December 2026 and read beside Linux 6.18.67, whose lines are of `fs/namespace.c`. The code is on `later/mounts`, 00e3236e2, over the fourteenth system, 6f41557f5. It is not installed and has not run on the LENOVO.
+The rest of 94-5.3 and step 94-9.8 of [the plan](plan.md) (#6930), written on 24 December 2026 and read beside Linux 6.18.67, whose lines are of `fs/namespace.c`. The code is on `later/mounts`, be1c2e29e, over the fourteenth system, 6f41557f5, and joined with the seventeenth on `later/mounts-seventeenth`, ea456ed90 ([below](#over-the-seventeenth-system)). It is not installed and has not run on the LENOVO.
 
 * **`mount`, `umount2`, `pivot_root`, `unshare`, `setns` and a `clone` with new namespaces run without the big lock**, native and i386. A start of a sandbox took it 54 times in the first four, for 177 us; now it takes it 8 times, for 2 us, all for names inside `/proc`.
 * **The tree of mounts has a lock of its own**, as Linux's has: a mutex that a change holds from its checks to its end, and a spinlock under it for what a reader follows.
@@ -66,6 +66,17 @@ The first figure of the second column is x86-64's, the other i686's.
 * **The table of names of all tmpfs** is sized at the first mount. Two first mounts at once could have lost a name of the first (`names_init`). Found by reading.
 * **A process chosen for want of memory** could be put on the list of victims after its pages were already back, since the end of its address space no longer holds the big lock for the files. The mark now goes to its last value in one step (`mm_end_files`). Found by reading.
 
+## Over the seventeenth system
+
+`later/mounts-seventeenth` joins the branch with `later/seventeenth` 3143f4f6e. Fifteen places in nine files met, most of them comments and pages. Two were more:
+
+* **A tmpfs has locks of its own there**, and the list of files that may go to swap has a spinlock. So a file's bytes need the big lock no more at the end of a tmpfs, and `bytes_free` is gone.
+* **A mount's target on a tmpfs** is held by its directory's lock, as on ext2, where it was held by the mount's namespace lock.
+
+The 407 answers are the same on x86-64, i686 and the lock checker's kernel, and `stress.c` ran once on each: no wrong answer, no report. The three races were not forced again. A start of a sandbox takes 223 us in place of 410, and four at once 240 us a start in place of 314, one run of each kernel after the other.
+
+**A bind waits for a rename of a directory** on its source's file system (`vfs_rename_settle`), and a rename above a mount waits for the tree lock. The seventeenth brings tmpfs under that rule. A bind beside a program that renames such a directory without a pause, and others that mount as fast as they can, takes 865 us on average, and 88 without the renames. Nothing we know does that. Linux's bind waits for no rename.
+
 ## The checks
 
 * [stress.c](mounts/stress.c), 10 s on four processors: four sandboxes being made, with and without new UTS, IPC, network and PID namespaces, beside walks, mounts at one place, renames above a mount, `setns` into namespaces that end, readers of their tables and a volume's mounts. Once each on the fourteenth, the new x86-64 kernel, the lock checker's and i686: no wrong answer, the table at the end as at the start, no stop, no report of the lock checker.
@@ -80,7 +91,7 @@ The first figure of the second column is x86-64's, the other i686's.
 | `umount2` | 545 | 1131 | 792 |
 
 * The host tests `ns_limits` and `syscall` are linked with the new locks and pass, as do `tmpfs` and `mm`.
-* **Not checked:** the suites, a start of Steam, a desktop, and the LENOVO. The kernel that ran these checks is 866961682; what came after it are the host tests, the pages and comments.
+* **Not checked:** the suites, a start of Steam, a desktop, and the LENOVO. The kernel that ran these checks is 866961682; what came after it on `later/mounts` are the host tests, the pages and comments.
 
 ## Where the answers differ from Linux
 
