@@ -4747,24 +4747,21 @@ static int32_t proc_fd_open_from(fd_entry_t *src, int flags)
     return proc_fd_share(src, flags);
 }
 
-int32_t proc_fd_file(const struct vpath *vp, struct vfs_ref *ref, struct open_file **held)
+/** `proc_fd_file` once its descriptor's copy is taken: the same, for the file
+ * of `src`, a copy that `fd_peek_hold` or `proc_fd_entry` held and that this
+ * drops. */
+static int32_t fd_copy_file(fd_entry_t *src, struct vfs_ref *ref, struct open_file **held)
 {
     struct vfs_mount *mnt;
-    fd_entry_t src;
-    int32_t rc;
 
-    rc = proc_fd_entry(vp, &src);
-    if (rc != 0) {
-        return rc;
-    }
-    if (!src.ofd || !src.ofd->vmnt ||
-        (src.type != FD_TYPE_FILE && src.type != FD_TYPE_DIR && !mq_fd_ref(&src, NULL))) {
-        fd_peek_drop(&src);
+    if (!src->ofd || !src->ofd->vmnt ||
+        (src->type != FD_TYPE_FILE && src->type != FD_TYPE_DIR && !mq_fd_ref(src, NULL))) {
+        fd_peek_drop(src);
         return -EACCES;
     }
-    *held = src.ofd;
+    *held = src->ofd;
     fd_ofd_ref(*held);
-    fd_peek_drop(&src);
+    fd_peek_drop(src);
     mnt = (*held)->vmnt;
     if (vfs_enter(mnt) != 0) {
         fd_ofd_unref(*held);
@@ -4778,6 +4775,14 @@ int32_t proc_fd_file(const struct vpath *vp, struct vfs_ref *ref, struct open_fi
     ref->node = (*held)->vnode;
     vfs_ref_hold(ref);
     return 0;
+}
+
+int32_t proc_fd_file(const struct vpath *vp, struct vfs_ref *ref, struct open_file **held)
+{
+    fd_entry_t src;
+    int32_t rc = proc_fd_entry(vp, &src);
+
+    return rc == 0 ? fd_copy_file(&src, ref, held) : rc;
 }
 
 /** The access an open with `flags` asks for: CRED_R, CRED_W or both, as
@@ -18617,10 +18622,25 @@ static int32_t link_source(int dirfd, const char *raw, struct vfs_ref *src,
     return rc == 0 ? 0 : walk_seen_raced(&up->seen) ? CALL_AGAIN : CALL_LOCKED;
 }
 
+/**
+ * Whether the caller may name what `e`, a held copy of its descriptor, is open
+ * on by linkat's AT_EMPTY_PATH: the caller's credentials opened it
+ * (`fd_ofd_opener_is_current`), or the caller has CAP_DAC_READ_SEARCH, as
+ * Linux 6.12's path_init asks, so that a process cannot name a file it was
+ * only handed. The link must then be made from this copy, since another thread
+ * may put another file at the descriptor's number at any time.
+ */
+static int link_opener_ok(const fd_entry_t *e)
+{
+    return e->ofd &&
+           (fd_ofd_opener_is_current(e->ofd) || cap_holds(current_proc, CAP_DAC_READ_SEARCH));
+}
+
 /** What the caller's descriptor `fd` is open on, for a hard link to it by an
  * empty path: 0 with the file held and its mount entered in `*src`, for
- * `vfs_cached_release`; or CALL_LOCKED for a descriptor that is not open, or is
- * open on anything but a file of a type whose files have locks of their own. */
+ * `vfs_cached_release`; or CALL_LOCKED for a descriptor that is not open, that
+ * the caller may not link from (`link_opener_ok`), or that is open on anything
+ * but a file of a type whose files have locks of their own. */
 static int32_t link_source_fd(int fd, struct vfs_ref *src)
 {
     int32_t rc = CALL_LOCKED;
@@ -18629,8 +18649,8 @@ static int32_t link_source_fd(int fd, struct vfs_ref *src)
     if (fd < 0 || fd_peek_hold(current_proc, fd, &e) != 0) {
         return CALL_LOCKED;
     }
-    if (e.type == FD_TYPE_FILE && e.ofd && e.ofd->vmnt && vfs_file_locked(e.ofd->vmnt) &&
-        vfs_enter(e.ofd->vmnt) == 0) {
+    if (link_opener_ok(&e) && e.type == FD_TYPE_FILE && e.ofd->vmnt &&
+        vfs_file_locked(e.ofd->vmnt) && vfs_enter(e.ofd->vmnt) == 0) {
         src->mnt = e.ofd->vmnt;
         src->node = e.ofd->vnode;
         vfs_ref_hold(src);
@@ -18675,16 +18695,16 @@ static int32_t link_unlocked(int olddirfd, const char *rawold, int newdirfd, cha
 }
 
 /**
- * The file the /proc/PID/fd/N link `vp` reaches, into `src` as a walk
- * leaves it, entered and held, for linkat: an O_PATH descriptor's file and
- * a file with no name among them, as on Linux. 0, -EXDEV for a descriptor
- * of a pipe, a socket or a node of /dev or /proc, which have no mount to
- * link on, or `proc_fd_file`'s -ENOENT.
+ * The file of `e`, a held copy of a descriptor, which this drops, into `src`
+ * as a walk leaves it, entered and held, for linkat: an O_PATH descriptor's
+ * file and a file with no name among them, as on Linux. 0, -EXDEV for a
+ * descriptor of a pipe, a socket or a node of /dev or /proc, which have no
+ * mount to link on, or -ENOENT for a mount that is going.
  */
-static int32_t link_fd_vpath(const struct vpath *vp, struct vfs_ref *src)
+static int32_t link_fd_copy(fd_entry_t *e, struct vfs_ref *src)
 {
     struct open_file *held;
-    int32_t rc = proc_fd_file(vp, src, &held);
+    int32_t rc = fd_copy_file(e, src, &held);
 
     if (rc != 0) {
         return rc == -EACCES ? -EXDEV : rc;
@@ -18696,24 +18716,35 @@ static int32_t link_fd_vpath(const struct vpath *vp, struct vfs_ref *src)
     return 0;
 }
 
+/** The file the /proc/PID/fd/N link `vp` reaches, into `src` for linkat: as
+ * `link_fd_copy` answers, or -ENOENT for a link that has gone. */
+static int32_t link_fd_vpath(const struct vpath *vp, struct vfs_ref *src)
+{
+    fd_entry_t e;
+    int32_t rc = proc_fd_entry(vp, &e);
+
+    return rc == 0 ? link_fd_copy(&e, src) : rc;
+}
+
 /**
  * The file the caller's descriptor `fd` is open on, for linkat's
- * AT_EMPTY_PATH with an empty path, into `src` as `link_fd_vpath` leaves
+ * AT_EMPTY_PATH with an empty path, into `src` as `link_fd_copy` leaves
  * it: what /proc/self/fd/N reaches, without the walk to it. 0, -EBADF for a
- * descriptor that is not open, or `link_fd_vpath`'s error.
+ * descriptor that is not open, -ENOENT for one that the caller may not link
+ * from (`link_opener_ok`), or `link_fd_copy`'s error.
  */
 static int32_t link_fd_file(int fd, struct vfs_ref *src)
 {
-    struct vpath vp;
+    fd_entry_t e;
 
-    if (fd_get(current_proc->fds, fd) == NULL) {
+    if (fd < 0 || fd_peek_hold(current_proc, fd, &e) != 0) {
         return -EBADF;
     }
-    k_memset(&vp, 0, sizeof(vp));
-    vp.kind = VNODE_PROC_FD_LINK;
-    vp.pid = SYNTH_PID_SELF;
-    vp.procfd = fd;
-    return link_fd_vpath(&vp, src);
+    if (!link_opener_ok(&e)) {
+        fd_peek_drop(&e);
+        return -ENOENT;
+    }
+    return link_fd_copy(&e, src);
 }
 
 /**
@@ -18765,10 +18796,12 @@ again:
  * linkat's AT_EMPTY_PATH before either path is copied, as Linux 6.12's
  * path_init has it: a relative old path, the empty one among them, read
  * from the descriptor `dirfd` needs that descriptor open, else -EBADF, and
- * opened by the caller's credentials (`fd_ofd_opener_is_current`) or a
- * caller with CAP_DAC_READ_SEARCH, else -ENOENT, so that a process cannot
- * name a file it was only handed. `*empty` says whether the path is empty.
- * 0, or -EFAULT for a path outside the caller's memory. Needs no lock.
+ * one the caller may link from (`link_opener_ok`), else -ENOENT. `*empty` says
+ * whether the path is empty. 0, or -EFAULT for a path outside the caller's
+ * memory. This gives the refusal its place before those of the new name; what
+ * is linked for an empty path is judged again where it is looked up. A path
+ * from a directory needs no second look, since without AT_EMPTY_PATH the call
+ * walks it unasked. Needs no lock.
  */
 static int32_t link_empty_check(int dirfd, const char __user *upath, int *empty)
 {
@@ -18786,8 +18819,7 @@ static int32_t link_empty_check(int dirfd, const char __user *upath, int *empty)
     if (dirfd < 0 || fd_peek_hold(current_proc, dirfd, &e) != 0) {
         return -EBADF;
     }
-    if (!e.ofd ||
-        (!fd_ofd_opener_is_current(e.ofd) && !cap_holds(current_proc, CAP_DAC_READ_SEARCH))) {
+    if (!link_opener_ok(&e)) {
         rc = -ENOENT;
     }
     fd_peek_drop(&e);
