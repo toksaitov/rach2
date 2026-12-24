@@ -75,8 +75,10 @@ static int kept_stored(void)
  * The removal of a container's old copy: forty names of four files, all on
  * the medium, removed in turn from a directory of three blocks, and then the
  * directory. The names cost a write for each block the removals have left
- * and no flush, and the last block goes to the device before the directory's
- * own name, so that no stop leaves a directory without a path that has names.
+ * and no flush, and the last block, which goes with the directory, none: the
+ * device keeps its names until the sync has stored the directory's inode with
+ * no link (`bcache_moot`). A stop before that leaves the directory whole, or
+ * with no path and its names, for e2fsck.
  */
 static void kept_links_row(void)
 {
@@ -109,11 +111,11 @@ static void kept_links_row(void)
         last = copy ? order_inode_word(lock_ino(copy), 2) : 0;
         newname_put_dir(copy);
         rc = OPS->rmdir(&mnt, mnt.root, "copy");
-        check(rc == 0 && last != 0 && fseek(image, (long)(last * 4096), SEEK_SET_) == 0 &&
+        check(rc == 0 && OPS->sync(&mnt) == 0, "then the directory, and the volume synced");
+        check(last != 0 && fseek(image, (long)(last * 4096), SEEK_SET_) == 0 &&
                   fread(block, 1, sizeof(block), image) == sizeof(block) &&
-                  async_entry_ino(block, kept_name(KEPT_NAMES - 1)) == 0,
-              "then the directory, whose last block has no name on the device by then");
-        check(OPS->sync(&mnt) == 0, "and the volume synced");
+                  async_entry_ino(block, kept_name(KEPT_NAMES - 1)) != 0,
+              "with its last block never written without its names");
         newname_put_dir(store);
     }
     newname_judge(kept_stored, "each state has the files, their counts no lower than their names");
