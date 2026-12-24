@@ -28,7 +28,7 @@ Each of these came from two parts that were right alone, or from the question wh
 | the same | `umount2` with `MNT_DETACH` waited for good for a rename into a FUSE mount whose server was gone, where the seventeenth answered after a second | forced |
 | the same | a rename beside an unmount read a parent that the unmount had just taken away: a page fault in the kernel within a second; only in the fourth door | forced |
 | the manager | the end of a wait wiped the number of a later unmount of the same disk | read |
-| the host test `ext2` | a buffer kept the mark of a failed write after its device was gone, and took it into the next block it held; `names_commit` then took a dirty block for a written one, so the removal of a last name could reach the disk before the new name. The sixteenth and the seventeenth have it, since f4e7fc2ba | read; loop a forces it |
+| the host test `ext2` | a buffer kept the mark of a failed write after its device was gone, and took it into the next block it held; `names_commit` then took a dirty block for a written one, so the removal of a last name could reach the disk before the new name. The sixteenth and the seventeenth have it, since f4e7fc2ba | forced by loop a: of 22 states a power cut may leave, one has neither the file nor its copy |
 | the LENOVO, before the join | a `fork` took nearly twice its time with the first lists of pages, since each page directory's pair of frames was sought past every single free frame | measured there, then forced in a guest |
 
 The second was first said to be impossible. The program that asked had tried only a dead FUSE mount on the disk itself, and the answer "never" was drawn from seven rows that all lay on one side. The next row, a mount elsewhere, showed the wait. A claim that something never happens needs the list of the ways it could, and that list is what a second reader should be given.
@@ -54,7 +54,13 @@ Each once, in guests with their disks in memory, unless a row says otherwise.
 | The host tests that take in a changed file (loop a), at 209bcd1c3 | 62 link and 60 pass; `exfat` needs a volume that another machine makes, and `ext2` failed one row for the mark of a failed write |
 | `vfs_unmount`, and `open`, `filemap`, `procfs`, `corefile`, `ns_limits`, `rcu`, `paging`, `i915_ctx` and `i915_reset`, at a4971bd27 | pass |
 
-With e4901946d the whole host test `ext2` passes, and `bcache`, `bcache_lock`, `bcache_cost` and `fat32` too (loop a). No row above ran again on 1772d1a36, whose code differs from theirs by that commit alone. In a run where no write fails it changes nothing.
+| At 1772d1a36, kernel `b0e315086792`, by loop a | |
+|---|---|
+| `runtime` of ext2cut, x86-64 | passes, 6,123 power cuts |
+| The mark of a failed write, forced: cb99b20d5 on `later/failed-mark`, a row of the host test `ext2` | 22 of 22 states have the file or its copy; without the repair one has neither |
+| The host test `ext2`, whole, with that row | passes |
+
+The holds, `block` and the unmounts beside opens did not run again on 1772d1a36, whose code differs from theirs by e4901946d alone. In a run where no write fails that commit changes nothing.
 
 The three commits before the last, 07ca803c2, 41e9b10fb and bdadfd8c1, answer the check of a push to a milestone branch, which had 23 findings from 5c358cd65 to the head. None was a fault in the kernel: ten variables that are read only after the call that sets them has answered 0 are now set where they are declared, and three lines of `cppcheck.suppress` name what is right as it is. One was a real break, older than the eighteenth: the fuzzer of the display stack's ioctls had not linked since 15e418510. The whole check passes on bdadfd8c1, and on the commit after it.
 
