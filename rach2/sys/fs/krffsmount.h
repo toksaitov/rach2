@@ -18,9 +18,8 @@ extern const struct vfs_type vfs_krffs_volume_type;
  * `init_krffs_disk_root` brought its image up. */
 extern const struct vfs_type vfs_krffs_type;
 
-/** Keep every change off the boot root from now on, for the shutdown, by its
- * namespace lock, tried once, since scheduling is off, and never given back: 1,
- * or 0 when another process is inside a change. */
-int krffs_root_keep(void);
+/** Whether another process is inside a change of the boot root, whose namespace
+ * lock it holds, for the shutdown, which then leaves the dirty flag set. */
+int krffs_root_busy(void);
 
 #endif /* _KRFFSMOUNT_H_ */
