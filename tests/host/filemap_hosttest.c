@@ -421,6 +421,18 @@ void paging_cut_spaces(struct vm_spaces *s, uint32_t first)
     check(0, "unexpected cut of a file in memory");
 }
 
+static struct shmem *punched; /* the pages last punched, and the bytes */
+static uint64_t punched_at, punched_len;
+
+/** Note the bytes to be zeros in a file's pages. */
+int shmem_punch(struct shmem *sh, uint64_t off, uint64_t len)
+{
+    punched = sh;
+    punched_at = off;
+    punched_len = len;
+    return 0;
+}
+
 /** Add `phys` to the file's pages, counted with the locks held. */
 uintptr_t shmem_adopt(struct shmem *sh, uint32_t pgoff, uintptr_t phys)
 {
@@ -1434,6 +1446,20 @@ static void late_mark_rows(struct vm_file *f)
     model_page = 0;
 }
 
+/** A range zeroed in a file is zeroed in the pages that a mapping of it shows,
+ * and in no other file's. */
+static void zeroed_rows(const struct vm_file *f)
+{
+    struct dshare *ds = ((const struct filemap *)f)->ds;
+
+    punched = 0;
+    filemap_file_zeroed(ds->mnt, ds->ino + 1000, 5000, 100);
+    check(!punched, "a file that nobody maps has no pages to zero");
+    filemap_file_zeroed(ds->mnt, ds->ino, 5000, 100);
+    check(punched == &ds->sh && punched_at == 5000 && punched_len == 100,
+          "the bytes zeroed in a file are zeroed in its pages");
+}
+
 /** The faults of `disk_fault_rows` through `f`, a private mapping, and
  * `shared`, a shared one, of one disk file. */
 static void fault_rows(struct vm_file *f, struct vm_file *shared)
@@ -1456,6 +1482,7 @@ static void fault_rows(struct vm_file *f, struct vm_file *shared)
     cached_fault_row(f);
     around_rows(f);
     late_mark_rows(shared);
+    zeroed_rows(shared);
 }
 
 /**
