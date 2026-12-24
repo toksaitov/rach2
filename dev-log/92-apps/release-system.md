@@ -526,6 +526,26 @@ From this install on a walk checks two things more, and fails on either:
 
 The 19 power cuts and `try` and `untry` with these values did not run. The manager ran `run.sh` with them on the LENOVO.
 
+## The sixteenth install
+
+Task 6899 built the system of 095674e07, the closed head of `later/sixteenth`, with the fifteenth install as what it replaces. The LENOVO does not have it yet. Its changes are the kernel's and the pages of three system calls, which are not among the system's sources, so one sentence of `nix/Readme.md` gives it a path of its own: c82012160, the head below it, gives the fifteenth's.
+
+| | |
+|---|---|
+| System | `/nix/store/j94qqmww0yahdr3lsh36pf499yya9y9c-nixos-system-rach2-27.05pre-git` |
+| Kernel, x86-64 | `cff6cd1908d6b6f0b893b8a964daed379ba60bc05da444a2d1a908437e0a6a13` |
+| Store paths that `9dr4wm1i` lacks | 5: an export of 10,941,448 bytes, 13,488 KiB and 1,084 inodes on the data partition |
+
+No program changes. The verbs of run.sh are the seventh install's. The way back is `9dr4wm1i` with `e221e800f2f9`, and what `undo` needs goes to `/data/nixos/fixup-5abdd7f231-16/`. The first check of `trial` expects the fourteenth's system, `khchrdbb`, as the fallback of the record.
+
+`try` and `untry` are for a kernel alone on the sixteenth system. They use its twin, `/nix/store/f7vrb2figvxn7lwhcazwjlqy3pjjq7ic-nixos-system-rach2-27.05pre-git`, built with one empty line more in `nix/Readme.md`: 5 paths, an export of 10,941,448 bytes, 13,488 KiB and 1,084 inodes.
+
+In both exports each path comes after those it names.
+
+On 2026-12-24 `run.sh` ran in the UEFI guest, all in memory, and passed, from the fifteenth's system with the fourteenth's as the fallback of the record: `load` in 3 s, `trial` in 40 s, `commit` in 164 s and `back` in 31 s. Power cuts ran on the same host beside it, so these are not the install's own times: 40 s of the 51 that `commit` took more than in the fifteenth's walk are one `e2fsck` in the guest. `commit` ended with `volumes`, `e2fsck` found nothing on either volume, and after `back` the slots, the menu, the profile and the record were as before. The four stops that are timed took 0.8 to 1.1 s, and none waited for a unit. 20,000 opens each of seven paths left at most 256 bytes more of the kernel's heap in use.
+
+The 19 power cuts and `try` and `untry` with these values did not run, and `run.sh` has not run with them on the LENOVO.
+
 ## The lock's trial
 
 [lockcheck.py](release-system/lockcheck.py) locks a remote desktop on a machine reached by SSH, in an account and by a listener that it makes and removes, and has clients of other sizes see the prompt. Its header has the steps and the status of each end. On the LENOVO, just before the release, it is one command from the testing host, which makes the client, takes the LENOVO's lock and starts only on the kernel and the system that the script names:
