@@ -2316,7 +2316,9 @@ static uint32_t bytes_change(struct ext2_node *n, uint8_t *plain, uint32_t steps
             memcpy(plain + at, some, len);
             size = size > at + len ? size : at + len;
         } else if (what < 65) {
-            bytes_reserve(n, at / bs, 1 + len / bs);
+            if (ext4_has_tree(em, n)) {
+                bytes_reserve(n, at / bs, 1 + len / bs);
+            }
         } else if (what < 70) {
             i = chance(2) ? chance(size + 1) : size - (size < 5000 ? 0 : chance(5000));
             check(ext2_truncate(&mnt, n, i, 1) == 0, "step %u: a cut to %u", step, i);
@@ -2335,18 +2337,23 @@ static uint32_t bytes_change(struct ext2_node *n, uint8_t *plain, uint32_t steps
 
 /** The bytes of a file with a tree through the driver's own calls, with blocks
  * reserved ahead of the writes and behind the size, by a plain copy; and as
- * debugfs reads the file. */
+ * debugfs reads the file. The last file has pointers, whose runs of blocks come
+ * from the same function. */
 static void bytes_rows(void)
 {
     static uint8_t plain[BYTES_MOST];
     char request[300], path[256];
     uint32_t b, size;
 
-    for (b = 0; b < 3; b++) {
-        struct ext2_node *n = file_begin(1024u << b, "", 32);
+    for (b = 0; b < 4; b++) {
+        struct ext2_node *n = file_begin(1024u << b % 3, "", 32);
         void *f;
 
         memset(plain, 0, sizeof(plain));
+        if (b == 3) {
+            n->flags &= ~(uint32_t)TREE_FLAG;
+            memset(n->block, 0, sizeof(n->block));
+        }
         ext2_node_unlock(n);
         check(ext2_truncate(&mnt, n, 0, 1) == 0, "the cut to nothing");
         size = bytes_change(n, plain, 2500);
@@ -2366,7 +2373,7 @@ static void bytes_rows(void)
         }
         used_now = memory(realloc(used_now, BYTES_MOST + 1));
         check(fread(used_now, 1, BYTES_MOST + 1, f) == size && memcmp(used_now, plain, size) == 0,
-              "%u bytes a block: debugfs reads other bytes", 1024u << b);
+              "%u bytes a block, file %u: debugfs reads other bytes", 1024u << b % 3, b);
         fclose(f);
     }
 }
