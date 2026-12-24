@@ -13702,7 +13702,9 @@ static void unmount_whole(struct vfs_mount *m)
  * the table, since the binds have the file system through it, as a Linux
  * superblock lives while any mount of it does; the last bind's end lets the
  * reaper at it. A permanent mount stays there too. Neither waits for the
- * operations in progress on it, since nothing is torn down.
+ * operations in progress on it, since nothing is torn down. Any other waits,
+ * also when a user came after the look that found none, so that the answer 0
+ * says that nobody uses the mount.
  *
  * A device that has gone takes nothing, so the sync, the preparation, the
  * writeback and the flush are skipped for it: each would fail, and an
@@ -13725,7 +13727,7 @@ static int unmount_mount(struct vfs_mount *m, int spread)
 {
     int busy = vfs_umount_busy(m, spread), stays, big;
 
-    if (busy || vfs_mount_refs(m) > 0 || mount_permanent(m)) {
+    if (busy || vfs_mount_others(m) > 0 || mount_permanent(m)) {
         if (!busy) {
             unmount_hide(m, spread);
         }
