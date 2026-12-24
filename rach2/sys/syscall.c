@@ -4762,10 +4762,10 @@ static void _syscall_handler(isr_params_t *params)
  * making of a unix socket's file, chdir, fchdir, chroot and inotify_add_watch
  * take the locks of the types whose names they walk or change; open, openat and
  * openat2 take the big lock for a device whose own open needs it, the
- * framebuffer, the mouse and a file of debugfs (`synth_open_big`,
- * `fd_open_big`); memfd_create and memfd_secret make their file on a tmpfs,
- * which never needs it; statfs, the calls that change attributes by a
- * descriptor and ustat take it for a file whose type changes it, or counts its
+ * framebuffer and the mouse (`synth_open_big`, `fd_open_big`); memfd_create
+ * and memfd_secret make their file on a tmpfs, which never needs it; statfs,
+ * the calls that change attributes by a descriptor and ustat take it for a
+ * file whose type changes it, or counts its
  * blocks, under it (`fd_attr_lock`, `statfs_of_mount`, `ksys_ustat_counts`),
  * which no type of a disk does. Every other step those calls make takes the
  * locks of what it touches; the user-memory copies take the big lock until

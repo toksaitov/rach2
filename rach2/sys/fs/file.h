@@ -66,10 +66,10 @@ struct file_ops {
  * processor beside any other call, under the object's own locks, and so
  * does the release of its last descriptor when its description names no
  * file. The system calls take the big lock around them for every table
- * without it (`file_ops_lock`); ioctl uses the flag alone, even when a
- * description retains a device inode (`file_ioctl_unlocked`). Linux's
- * `unlocked_ioctl` once replaced
- * `ioctl` under the BKL one driver at a time.
+ * without it (`file_ops_lock`); an ioctl and a seek use the flag alone, even
+ * when the description retains the inode of a device or of a file of debugfs
+ * (`file_ioctl_unlocked`, `file_seek_unlocked`). Linux's `unlocked_ioctl` once
+ * replaced `ioctl` under the BKL one driver at a time.
  */
 #define FILE_OPS_UNLOCKED 1u
 
@@ -149,8 +149,8 @@ int file_ops_unlocked(const fd_entry_t *e);
  * ready. */
 int file_poll_unlocked(const fd_entry_t *e);
 
-/** Whether `e` has an llseek operation that may run without the big lock:
- * `file_ops_unlocked` holds and there is one. */
+/** Whether `e` has an llseek operation that may run without the big lock: its
+ * table sets FILE_OPS_UNLOCKED. */
 int file_seek_unlocked(const fd_entry_t *e);
 
 /** Whether `e` is the console or its ioctl dispatcher sets FILE_OPS_UNLOCKED. A

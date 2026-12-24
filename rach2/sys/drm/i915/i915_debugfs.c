@@ -416,7 +416,10 @@ static const char *const display_params[] = {"i915.dmc_firmware_path=",
                                              "i915.enable_dmc_wl=-1"};
 
 /** -ENODEV when the device is unplugged, since its registers are gone and
- * a file of it has no text; 0 otherwise. */
+ * a file of it has no text; 0 otherwise. The answer stays true only under a
+ * lock that the unplug takes after it marks the device: the GEM lock, under
+ * which its engines stop before its registers are unmapped, or the mode
+ * lock. */
 static int32_t gone(struct drm_i915_private *i915)
 {
     return i915->drm.unplugged ? -ENODEV : 0;
@@ -484,15 +487,16 @@ static void error_engine(struct emit *e, struct drm_i915_private *i915,
  * rings: its message when it is kept, the times, the processes of the
  * engines that had work on the chip, the GT's registers and fences, those
  * engines' parts, and the device's information and parameters. Its
- * wall-clock time is the clock's now less the state's age.
+ * wall-clock time is the clock's now less the state's age. The raw clock's
+ * rate is read from the chip, and is 0 once the device is unplugged.
  */
 static void error_text(struct emit *e, struct drm_i915_private *i915,
                        const struct i915_gpu_error *err)
 {
     uint64_t now = rtc_ticks_now(), age = ticks_ms(now - err->ticks);
     int64_t sec, nsec;
-    uint32_t sub, rawclk;
-    int i;
+    uint32_t sub, rawclk = 0;
+    int i, taken;
 
     rtc_realtime(&sec, &nsec);
     if (err->msg[0]) {
@@ -538,7 +542,11 @@ static void error_text(struct emit *e, struct drm_i915_private *i915,
     emit_params(e, &err->params);
     emit_lines(e, display_info, NELEM(display_info));
     i915_rpm_get(i915);
-    rawclk = i915_read(&i915->hw, PCH_RAWCLK_FREQ) & RAWCLK_FREQ_MASK;
+    taken = i915_gem_lock(i915);
+    if (!gone(i915)) {
+        rawclk = i915_read(&i915->hw, PCH_RAWCLK_FREQ) & RAWCLK_FREQ_MASK;
+    }
+    i915_gem_unlock(i915, taken);
     i915_rpm_put(i915);
     emitf(e, "rawclk rate: %u kHz\n", rawclk * 1000u);
     emit_lines(e, display_params, NELEM(display_params));
@@ -640,22 +648,27 @@ static void state_close(fd_entry_t *e)
  * forcewake is held, and with it the GT kept out of RC6, until the close,
  * so that a program may reach the registers through the BAR's mapping, as
  * IGT's register access does. The device is held, and held awake, until
- * the close. 0,
- * -ENODEV for a device unplugged, or -EIO when the forcewake is not
- * acknowledged.
+ * the close. The GEM lock keeps an unplug from unmapping the registers
+ * meanwhile. 0, -ENODEV for a device unplugged, or -EIO when the forcewake
+ * is not acknowledged.
  */
 static int32_t forcewake_user_open(fd_entry_t *e, int flags)
 {
     struct drm_i915_private *i915 = (struct drm_i915_private *)e->priv;
+    int32_t rc;
+    int taken;
 
     (void)flags;
-    if (gone(i915)) {
-        return -ENODEV;
-    }
     i915_rpm_get(i915);
-    if (i915_forcewake_get(i915) < 0) {
+    taken = i915_gem_lock(i915);
+    rc = gone(i915);
+    if (rc == 0 && i915_forcewake_get(i915) < 0) {
+        rc = -EIO;
+    }
+    i915_gem_unlock(i915, taken);
+    if (rc != 0) {
         i915_rpm_put(i915);
-        return -EIO;
+        return rc;
     }
     drm_dev_get(&i915->drm);
     return 0;
@@ -666,25 +679,29 @@ static int32_t forcewake_user_open(fd_entry_t *e, int flags)
 static void forcewake_user_close(fd_entry_t *e)
 {
     struct drm_i915_private *i915 = (struct drm_i915_private *)e->priv;
+    int taken;
 
     if (i915) {
+        taken = i915_gem_lock(i915);
         if (!gone(i915)) {
             i915_forcewake_put(i915);
         }
+        i915_gem_unlock(i915, taken);
         i915_rpm_put(i915);
         drm_dev_put(&i915->drm);
     }
     e->priv = NULL;
 }
 
-static const struct file_ops forcewake_user_ops = {NULL, NULL, NULL, NULL, forcewake_user_close,
-                                                   NULL, NULL, 0};
+static const struct file_ops forcewake_user_ops = {
+    NULL, NULL, NULL, NULL, forcewake_user_close, NULL, NULL, DEBUGFS_OPS_UNLOCKED};
 
-static const struct file_ops error_state_ops = {
-    state_read, error_state_write, NULL, NULL, state_close, NULL, state_llseek, 0};
+static const struct file_ops error_state_ops = {state_read,   error_state_write,   NULL,
+                                                NULL,         state_close,         NULL,
+                                                state_llseek, DEBUGFS_OPS_UNLOCKED};
 
 static const struct file_ops gpu_info_ops = {state_read,  NULL, NULL,         NULL,
-                                             state_close, NULL, state_llseek, 0};
+                                             state_close, NULL, state_llseek, DEBUGFS_OPS_UNLOCKED};
 
 /**
  * Open i915_error_state or, with `fresh`, i915_gpu_info: the text of the
@@ -821,8 +838,8 @@ static int32_t gem_objects_show(void *data, char *buf, uint32_t cap)
     e.buf = buf;
     e.cap = cap;
     e.len = 0;
-    /* A count, read under the list's lock without the GEM lock, since a
-     * show may not sleep, as Linux's reads its counters. */
+    /* A count, read under the list's lock without the GEM lock, as Linux's
+     * reads its counters. */
     flags = spin_lock_irqsave(&i915->drm.object_lock);
     for (base = i915->drm.objects; base; base = base->dev_next) {
         struct drm_i915_gem_object *obj = (struct drm_i915_gem_object *)base;
@@ -845,15 +862,12 @@ static int32_t gem_objects_show(void *data, char *buf, uint32_t cap)
 }
 
 /** i915_lpsp_status, Linux's Haswell test: LPSP is enabled while the
- * global display power well is off. -ENODEV after unplug. */
+ * global display power well is off. */
 static int32_t lpsp_status_show(void *data, char *buf, uint32_t cap)
 {
     struct drm_i915_private *i915 = (struct drm_i915_private *)data;
     struct emit e;
 
-    if (gone(i915)) {
-        return -ENODEV;
-    }
     e.buf = buf;
     e.cap = cap;
     e.len = 0;
@@ -913,9 +927,6 @@ static int32_t frequency_show(void *data, char *buf, uint32_t cap)
     e.buf = buf;
     e.cap = cap;
     e.len = 0;
-    if (gone(i915)) {
-        return -ENODEV;
-    }
     limits = i915_uncore_read(i915, GEN6_RP_STATE_LIMITS);
     perf = i915_uncore_read(i915, GEN6_GT_PERF_STATUS);
     if (i915_forcewake_get(i915) < 0) {
@@ -1002,9 +1013,6 @@ static int32_t rps_boost_show(void *data, char *buf, uint32_t cap)
     e.buf = buf;
     e.cap = cap;
     e.len = 0;
-    if (gone(i915)) {
-        return -ENODEV;
-    }
     emitf(&e, "RPS enabled? %s\n", yes_no(rps->enabled));
     emitf(&e, "RPS active? %s\n", yes_no(rps->active));
     emitf(&e, "GPU busy? %s\n", yes_no(i915->gt.awake));
@@ -1173,9 +1181,6 @@ static int32_t engine_info_show(void *data, char *buf, uint32_t cap)
     e.buf = buf;
     e.cap = cap;
     e.len = 0;
-    if (gone(i915)) {
-        return -ENODEV;
-    }
     if (gt->awake) {
         awake += rtc_ticks_now() - gt->unpark_ticks;
     }
@@ -1474,7 +1479,9 @@ static int32_t reset_store(void *data, const char __user *buf, uint32_t len)
         }
         val = (uint64_t)b;
     }
+    /* A reader takes the value once it sees it set. */
     i915->params.reset = (uint32_t)val;
+    k_barrier();
     i915->params.reset_set = 1;
     return (int32_t)len;
 }
@@ -1573,7 +1580,8 @@ static int32_t fifo_underrun_reset_show(void *data, char *buf, uint32_t cap)
  * carries the pipe CRCs is let through again; a false word does nothing.
  * IGT writes it before it starts a CRC and after its first commit. Under
  * the commit lock, as Linux waits for each CRTC's commit. `len`, -EINVAL
- * for another word, or -EINTR for a signal while the lock is waited for.
+ * for another word, -EINTR for a signal while the lock is waited for, or
+ * -ENODEV for a device unplugged.
  */
 static int32_t fifo_underrun_reset_store(void *data, const char __user *buf, uint32_t len)
 {
@@ -1596,13 +1604,14 @@ static int32_t fifo_underrun_reset_store(void *data, const char __user *buf, uin
     if (rc != 0) {
         return rc;
     }
-    for (pipe = 0; pipe < I915_NUM_PIPES; pipe++) {
+    rc = gone(i915);
+    for (pipe = 0; rc == 0 && pipe < I915_NUM_PIPES; pipe++) {
         if (i915->display.crtc[pipe].cfg.active) {
             intel_fifo_underrun_reporting(&i915->display.crtc[pipe], 1);
         }
     }
     drm_modeset_unlock(&i915->drm);
-    return (int32_t)len;
+    return rc != 0 ? rc : (int32_t)len;
 }
 
 static const struct debugfs_text_ops fifo_underrun_reset_ops = {fifo_underrun_reset_show,
@@ -1671,8 +1680,8 @@ static int32_t fifo_underrun_status_open(fd_entry_t *e, int flags)
     return display_status_open(e, I915_STATUS_FIFO);
 }
 
-static const struct file_ops display_status_ops = {state_read,  NULL, NULL,         NULL,
-                                                   state_close, NULL, state_llseek, 0};
+static const struct file_ops display_status_ops = {
+    state_read, NULL, NULL, NULL, state_close, NULL, state_llseek, DEBUGFS_OPS_UNLOCKED};
 
 /** Register the read-only display snapshots under the DRM device. */
 static int32_t display_status_register(struct drm_i915_private *i915, char *path, uint32_t cap)
@@ -1754,20 +1763,29 @@ static int32_t params_register(struct drm_i915_private *i915)
 }
 
 /** Run `show` on the device `data` held awake, for the files that read
- * its registers, as Linux's take a wakeref. */
+ * its registers, as Linux's take a wakeref, and under the GEM lock, which
+ * keeps the engines' status pages and the registers from an unplug until it
+ * is done. -ENODEV for a device unplugged. */
 static int32_t awake_show(int32_t (*show)(void *, char *, uint32_t), void *data, char *buf,
                           uint32_t cap)
 {
     struct drm_i915_private *i915 = (struct drm_i915_private *)data;
     int32_t rc;
+    int taken;
 
     i915_rpm_get(i915);
-    rc = show(data, buf, cap);
+    taken = i915_gem_lock(i915);
+    rc = gone(i915);
+    if (rc == 0) {
+        rc = show(data, buf, cap);
+    }
+    i915_gem_unlock(i915, taken);
     i915_rpm_put(i915);
     return rc;
 }
 
-/** `store` as `awake_show` runs a show. */
+/** Run `store` on the device `data` held awake; it takes the GEM lock itself,
+ * since it may wait for the chip. */
 static int32_t awake_store(int32_t (*store)(void *, const char __user *, uint32_t), void *data,
                            const char __user *buf, uint32_t len)
 {

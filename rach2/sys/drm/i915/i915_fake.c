@@ -1093,14 +1093,35 @@ static int fake_word(const char *s, uint32_t n, const char *w)
     return w[n] == '\0';
 }
 
+/** Run first light and keep its result, under the GEM lock, which orders its
+ * commands with the ring's others and keeps an unplug from the ring. 0, or
+ * -ENODEV for a device unplugged. */
+static int32_t fake_light(struct i915_fake *f)
+{
+    int32_t rc = -ENODEV;
+    int taken;
+
+    if (!f->i915) {
+        return rc;
+    }
+    taken = i915_gem_lock(f->i915);
+    if (!f->i915->drm.unplugged) {
+        f->light = i915_firstlight_run(f->i915);
+        rc = 0;
+    }
+    i915_gem_unlock(f->i915, taken);
+    return rc;
+}
+
 /**
  * Do one command of the file: `NAME` arms the fault NAME once, `NAME N`
  * N times (0 disarms it) and `NAME always` for good; `clear` disarms
- * every fault; and `light` runs first light now (i915_firstlight_run),
+ * every fault; and `light` runs first light now (`fake_light`),
  * whose result the text's `light` line then gives. A hung ring stays hung
  * until a reset of its domain whatever is armed.
  *
- * @return 0, or -EINVAL for a command of another form.
+ * @return 0, -EINVAL for a command of another form, or -ENODEV for `light`
+ *         once the device is unplugged.
  */
 static int32_t fake_command(struct i915_fake *f, const char *s, uint32_t n)
 {
@@ -1121,11 +1142,7 @@ static int32_t fake_command(struct i915_fake *f, const char *s, uint32_t n)
         return 0;
     }
     if (fake_word(s, w, "light") && w == n) {
-        if (!f->i915) {
-            return -ENODEV;
-        }
-        f->light = i915_firstlight_run(f->i915);
-        return 0;
+        return fake_light(f);
     }
     for (which = 0; which < FAKE_NFAULTS; which++) {
         if (fake_word(s, w, fake_fault_names[which])) {
@@ -1221,7 +1238,8 @@ static void fake_file_close(fd_entry_t *e)
 }
 
 static const struct file_ops fake_file_ops = {
-    fake_file_read, fake_file_write, NULL, NULL, fake_file_close, NULL, fake_file_llseek, 0};
+    fake_file_read,   fake_file_write,     NULL, NULL, fake_file_close, NULL,
+    fake_file_llseek, DEBUGFS_OPS_UNLOCKED};
 
 /** The open: the text made now, and a reference to the device, so that
  * the fake outlives the descriptor. */
