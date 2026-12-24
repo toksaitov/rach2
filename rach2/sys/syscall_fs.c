@@ -10928,10 +10928,11 @@ static long lseek_call(isr_params_t *params, fd_entry_t *entry)
  * a directory that `file_vfs_unlocked` admits, whose listing its type reads
  * under the directory's lock; a file or a directory of /proc, /sys or /dev,
  * whose seek changes the offset alone, under the description's lock
- * (`seek_listing`); a device whose every seek is to 0; and any descriptor the
- * call refuses without looking at its object, an O_PATH one, a pipe, a socket
- * or a terminal among them. Another device, the framebuffer and every other
- * seek of a file or a directory take it.
+ * (`seek_listing`); a device, a disk or a loop device among them, whose seek
+ * changes the position a transfer uses, under the description's lock that the
+ * transfer holds, or lands at 0; and any descriptor the call refuses without
+ * looking at its object, an O_PATH one, a pipe, a socket or a terminal among
+ * them. The framebuffer and every other seek of a file or a directory take it.
  */
 static int seek_unlocked(fd_entry_t *e, int whence)
 {
@@ -10946,9 +10947,6 @@ static int seek_unlocked(fd_entry_t *e, int whence)
     }
     if (e->type == FD_TYPE_DIR) {
         return file_vfs_unlocked(e);
-    }
-    if (e->type == FD_TYPE_DEVICE) {
-        return devfs_lseek_zero(e);
     }
     return e->type != FD_TYPE_FRAMEBUFFER;
 }
