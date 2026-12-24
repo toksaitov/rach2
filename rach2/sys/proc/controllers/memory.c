@@ -220,8 +220,8 @@ static void stocks_drain(void)
     }
 }
 
-/** Free the records of removed groups that hold no charge, with the big
- * lock held. */
+/** Free the records of removed groups that hold no charge. Each leaves the
+ * table of ids under `memcg_lock`, under which alone an id is looked up. */
 static void reap(void)
 {
     uint32_t i, flags;
