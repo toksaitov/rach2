@@ -3493,15 +3493,15 @@ static uint32_t path_object_link(char *path, struct vpath *vp)
  * description or a working directory records then names the object, and not
  * a descriptor of the process that walked it, which may be closed or reused.
  * A link whose text is no absolute path, a process gone, and a result too
- * long for the page leave the rest of `path` as it is. A path with such a link
- * takes the big lock, under which the objects' paths are read.
+ * long for the page leave the rest of `path` as it is. The readers of the
+ * objects' paths take the big lock for a node of a KRFFS alone.
  */
 static void path_expand_links(char *path)
 {
     struct vpath vp;
     char *text = NULL;
     uint32_t at;
-    int n, links, big = 0;
+    int n, links;
 
     for (links = 0; links < VFS_LINK_MAX; links++) {
         const fd_table_t *fds;
@@ -3511,9 +3511,6 @@ static void path_expand_links(char *path)
         at = path_object_link(path, &vp);
         if (at == 0) {
             break;
-        }
-        if (links == 0) {
-            big = big_take();
         }
         if (!text && !(text = path_buf_get())) {
             break;
@@ -3545,7 +3542,6 @@ static void path_expand_links(char *path)
         k_memcpy(path, text, (uint32_t)n);
         collapse_dots(path);
     }
-    big_give(big);
     path_buf_put(text);
 }
 
@@ -11543,9 +11539,10 @@ static int32_t chdir_unlocked(const struct vfs_ref *ref, struct walk_seen *seen)
  * chdir(2) or chroot(2) of the user's path `upath`: the path is copied once,
  * and `enter` takes the directory a walk without the big lock finds, which
  * begins again while changes come between (CALL_AGAIN). What it leaves
- * (CALL_LOCKED), and a path that walk does not finish, goes to `locked`, under
- * the big lock and with the path as `path_from_text_dir` makes it, a page to
- * write over. The answer of either, or a negative errno of the path.
+ * (CALL_LOCKED), and a path that walk does not finish, goes to `locked`, the
+ * second try (`vfs_names_lock`), with the path as `path_from_text_dir` makes
+ * it, a page to write over. The answer of either, or a negative errno of the
+ * path.
  */
 static int32_t dir_from_user(const char __user *upath,
                              int32_t (*enter)(const struct vfs_ref *ref, struct walk_seen *seen),
@@ -11554,7 +11551,7 @@ static int32_t dir_from_user(const char __user *upath,
     struct file_walk w;
     char *raw = NULL, *path;
     int32_t rc = upath ? user_text(upath, &raw) : -EFAULT;
-    int tries, big;
+    int tries, how;
 
     if (rc != 0) {
         return rc;
@@ -11568,13 +11565,13 @@ static int32_t dir_from_user(const char __user *upath,
         }
     }
     if (rc == CALL_AGAIN || rc == CALL_LOCKED) {
-        big = big_take();
+        how = vfs_names_lock();
         rc = path_from_text_dir(AT_FDCWD, raw, &path, NULL);
         if (rc == 0) {
             rc = locked(path);
             path_buf_put(path);
         }
-        big_give(big);
+        vfs_names_unlock(how);
     }
     path_buf_put(raw);
     return rc;
@@ -11583,9 +11580,9 @@ static int32_t dir_from_user(const char __user *upath,
 /**
  * chdir(2): make the directory the user's path in argument 0 names the
  * working directory; 0 or a negative errno. The working directory records the
- * canonical path of the directory the walk reached. A directory of ext2, KRFFS,
- * a tmpfs or an overlay is entered without the big lock (`chdir_unlocked`), and
- * one of /dev, /proc and /sys under it (`do_chdir`).
+ * canonical path of the directory the walk reached. A directory of ext2, a
+ * tmpfs or an overlay is entered by the first try (`chdir_unlocked`), and one
+ * of a KRFFS, /dev, /proc or /sys by the second (`do_chdir`).
  * A NULL path is -EFAULT, a path to anything but a directory -ENOTDIR, and a
  * missing one -ENOENT.
  */
@@ -11618,7 +11615,8 @@ static int32_t fchdir_unlocked(const fd_entry_t *entry)
     return rc == CALL_AGAIN ? CALL_LOCKED : rc;
 }
 
-/** `sys_fchdir` of the descriptor `entry` under the big lock. */
+/** `sys_fchdir` of the descriptor `entry`, under the big lock when it is open
+ * on a KRFFS. */
 static int32_t fchdir_locked(fd_entry_t *entry)
 {
     struct vfs_ref ref;
@@ -11679,10 +11677,10 @@ static int32_t fchdir_locked(fd_entry_t *entry)
     return rc;
 }
 
-/** The second try of fchdir on `entry`, under the big lock (`fchdir_locked`):
- * the directory is stored only while the stamp taken before its path is made
- * holds (`cwd_enter`), so that a mount that moves meanwhile, whose move finds
- * the caller elsewhere, leaves no old path; otherwise the call runs again. */
+/** The second try of fchdir on `entry` (`fchdir_locked`): the directory is
+ * stored only while the stamp taken before its path is made holds
+ * (`cwd_enter`), so that a mount that moves meanwhile, whose move finds the
+ * caller elsewhere, leaves no old path; otherwise the call runs again. */
 static int32_t fchdir_again(fd_entry_t *entry)
 {
     struct vfs_stamp st;
@@ -11735,7 +11733,7 @@ long sys_fchdir(isr_params_t *params)
     }
     rc = fchdir_unlocked(entry);
     if (rc == CALL_LOCKED) {
-        big = big_take();
+        big = fstat_unlocked(entry) ? 0 : big_take();
         rc = fchdir_again(entry);
         big_give(big);
     }
@@ -11894,7 +11892,7 @@ static int32_t chroot_unlocked(const struct vfs_ref *ref, struct walk_seen *seen
 }
 
 /** chroot(2) to the directory of the absolute canonical path in the page
- * `path`, which this writes over, under the big lock. */
+ * `path`, which this writes over: the second try (`vfs_names_lock`). */
 static int32_t chroot_locked(char *path)
 {
     struct vfs_stamp st;
@@ -16008,31 +16006,15 @@ static int32_t watch_synth(const struct vpath *vp, const struct synth_owner *own
     return rc;
 }
 
-/** Put the file or directory that the descriptor of the /proc/PID/fd/N link
- * `ref` is open on in place of the link (`proc_fd_file`); a descriptor of
- * anything else leaves it. */
-static void watch_linked(struct vfs_ref *ref)
-{
-    struct open_file *held;
-    struct vfs_ref obj;
-
-    if (proc_fd_file(vfs_synth_vpath(ref->mnt, ref->node), &obj, &held) == 0) {
-        fd_ofd_unref(held);
-        vfs_ref_release(ref);
-        *ref = obj;
-    }
-}
-
 /**
- * Add a watch of the file `ref`, which the caller's walk found and gives back
- * after this, for the events of `mask` to the inotify instance at `fd`: the
- * watch's descriptor or a negative errno. The path named a directory by its end
- * with `dir`. The hold on the file keeps its number, so that the last name that
- * goes meanwhile ends the watch once the hold is given back (`inotify_gone`).
- * The caller holds the big lock for a node that `synth_attrs_big` names. May
- * sleep.
+ * Add a watch of the file `ref`, which the caller holds, for the events of
+ * `mask` to the inotify instance at `fd`: the watch's descriptor or a negative
+ * errno. The path named a directory by its end with `dir`. The hold on the file
+ * keeps its number, so that the last name that goes meanwhile ends the watch
+ * once the hold is given back (`inotify_gone`). The caller holds the big lock
+ * for a KRFFS. May sleep.
  */
-static int32_t watch_found(int fd, struct vfs_ref *ref, int dir, uint32_t mask)
+static int32_t watch_node(int fd, const struct vfs_ref *ref, int dir, uint32_t mask)
 {
     const struct vpath *vp = vfs_synth_vpath(ref->mnt, ref->node);
     int follow = dir || !(mask & IN_DONT_FOLLOW);
@@ -16041,10 +16023,6 @@ static int32_t watch_found(int fd, struct vfs_ref *ref, int dir, uint32_t mask)
     int isdir = 0;
     int32_t rc;
 
-    if (vp && vp->kind == VNODE_PROC_FD_LINK && follow) {
-        watch_linked(ref);
-        vp = vfs_synth_vpath(ref->mnt, ref->node);
-    }
     dir = dir || (mask & IN_ONLYDIR);
     if (vp) {
         rc = watch_synth(vp, vfs_proc_dir_owner(ref), follow, dir, &ino, &isdir);
@@ -16057,10 +16035,50 @@ static int32_t watch_found(int fd, struct vfs_ref *ref, int dir, uint32_t mask)
     return rc != 0 ? rc : inotify_watch(fd, ref->mnt, ino, isdir, mask);
 }
 
+/** `watch_node`, into `*rc`, of the file or directory that the descriptor of
+ * the /proc/PID/fd/N link `vp` is open on, with its description held, and under
+ * the big lock where its attributes need it, as those of a KRFFS do; or 0 with
+ * nothing done for a descriptor of anything else, whose link is watched. */
+static int watch_linked(int fd, const struct vpath *vp, int dir, uint32_t mask, int32_t *rc)
+{
+    struct open_file *held;
+    struct vfs_ref obj;
+    fd_entry_t src;
+    int big, is_file;
+
+    if (proc_fd_entry(vp, &src) != 0) {
+        return 0;
+    }
+    big = src.ofd && src.ofd->vmnt && !vfs_attrs_unlocked(src.ofd->vmnt) ? big_take() : 0;
+    is_file = fd_copy_file(&src, &obj, &held) == 0;
+    if (is_file) {
+        vfs_walk_unlock(obj.mnt);
+        *rc = watch_node(fd, &obj, dir, mask);
+        vfs_ref_release(&obj);
+        fd_ofd_unref(held);
+    }
+    big_give(big);
+    return is_file;
+}
+
+/** `watch_node` of the file `ref` that a walk found, or of the one that the
+ * link of a descriptor names when the call follows it (`watch_linked`). */
+static int32_t watch_found(int fd, const struct vfs_ref *ref, int dir, uint32_t mask)
+{
+    const struct vpath *vp = vfs_synth_vpath(ref->mnt, ref->node);
+    int32_t rc;
+
+    if (vp && vp->kind == VNODE_PROC_FD_LINK && (dir || !(mask & IN_DONT_FOLLOW)) &&
+        watch_linked(fd, vp, dir, mask, &rc)) {
+        return rc;
+    }
+    return watch_node(fd, ref, dir, mask);
+}
+
 /** `sys_inotify_add_watch` of the path `raw`, copied once from the caller
- * (`user_text`), without the big lock but for a node that needs it
- * (`attrs_big`): a watch's descriptor, a negative errno, or
- * CALL_LOCKED with nothing done for a path that the walk does not finish. */
+ * (`user_text`), without the big lock but for a file system that needs it
+ * (`resolve_attrs`): a watch's descriptor, a negative errno, or CALL_LOCKED
+ * with nothing done for a path that the walk does not finish. */
 static int32_t watch_unlocked(int fd, const char *raw, uint32_t mask)
 {
     struct unlocked_path up;
@@ -16075,14 +16093,16 @@ static int32_t watch_unlocked(int fd, const char *raw, uint32_t mask)
     if (rc != 0) {
         return rc == VFS_CACHED_MISS ? CALL_LOCKED : rc;
     }
-    big = attrs_big(&ref, dir || !(mask & IN_DONT_FOLLOW));
     rc = watch_found(fd, &ref, dir, mask);
+    if (big) {
+        vfs_attrs_unlock(ref.mnt);
+    }
     attrs_release(&ref, big);
     return rc;
 }
 
-/** `watch_unlocked` by a walk that may take the big lock, which the caller
- * holds. */
+/** `watch_unlocked` by a walk that may sleep, the second try
+ * (`vfs_names_lock`). */
 static int32_t watch_locked(int fd, const char *raw, uint32_t mask)
 {
     struct vfs_ref ref;
@@ -16120,8 +16140,8 @@ static int32_t watch_locked(int fd, const char *raw, uint32_t mask)
  * hears the queue's removal. A device node of /dev reports its opens and
  * closes, as udev watches a disk's (`open_done_device`); any other node of
  * /dev, /proc or /sys can be watched and reports nothing, since no call that
- * changes one tells inotify. The call runs without the big lock, which it takes
- * for what `watch_unlocked` leaves.
+ * changes one tells inotify. What `watch_unlocked` leaves has a second try
+ * (`watch_locked`, `vfs_names_lock`).
  */
 long sys_inotify_add_watch(isr_params_t *params)
 {
@@ -16130,7 +16150,7 @@ long sys_inotify_add_watch(isr_params_t *params)
     uint32_t mask = (uint32_t)SC_ARG(params, 2);
     char *raw = NULL;
     int32_t rc;
-    int big;
+    int how;
 
     if (((mask & IN_MASK_ADD) && (mask & IN_MASK_CREATE)) || !(mask & IN_ALL_EVENTS)) {
         return -EINVAL;
@@ -16147,9 +16167,9 @@ long sys_inotify_add_watch(isr_params_t *params)
     }
     rc = bkl_held() ? CALL_LOCKED : watch_unlocked(fd, raw, mask);
     if (rc == CALL_LOCKED) {
-        big = big_take();
+        how = vfs_names_lock();
         rc = watch_locked(fd, raw, mask);
-        big_give(big);
+        vfs_names_unlock(how);
     }
     path_buf_put(raw);
     return rc;
