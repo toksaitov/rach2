@@ -547,7 +547,8 @@ int32_t fs_clone_ioctl(fd_entry_t *entry, uint32_t request, uintptr_t arg, int *
  * answers for a descriptor of any type. */
 int fs_clone_request(uint32_t request);
 
-/** Whether `entry` is a file or a directory of a file system and `request`
+/** Whether `entry` is a file or a directory, /proc's, /sys's and /dev's
+ * directories among them, whose type has no request of its own, and `request`
  * none of those `fs_flags_ioctl` and `fs_clone_ioctl` may answer, so that
  * ioctl(2) is -ENOTTY by the entry alone, as a program that asks each file
  * whether it is a terminal is told. */

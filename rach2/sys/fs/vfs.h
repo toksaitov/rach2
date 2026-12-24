@@ -2849,6 +2849,11 @@ struct vpath;
  * a mount of one of the three synthetic types. */
 const struct vpath *vfs_synth_vpath(struct vfs_mount *mnt, void *node);
 
+/** Whether the node `node` of the synthetic mount `mnt` is the mount's root, by
+ * its class: a walk may make a record of its own for the root it comes back to.
+ * Both are held by the caller. It takes no lock. */
+int vfs_synth_is_root(const struct vfs_mount *mnt, const void *node);
+
 struct synth_owner;
 /** Borrow the retained task identity of a resolved proc directory. */
 const struct synth_owner *vfs_proc_dir_owner(const struct vfs_ref *ref);

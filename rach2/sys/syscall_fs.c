@@ -9887,8 +9887,10 @@ int fs_clone_request(uint32_t request)
 
 int fs_ioctl_none(const fd_entry_t *entry, uint32_t request)
 {
-    return !entry->ops && (entry->type == FD_TYPE_FILE || entry->type == FD_TYPE_DIR) &&
-           request != FS_IOC_GETFLAGS && request != FS_IOC_SETFLAGS &&
+    int plain = entry->type == FD_TYPE_PROC || entry->type == FD_TYPE_SYNTH_DIR ||
+                (!entry->ops && (entry->type == FD_TYPE_FILE || entry->type == FD_TYPE_DIR));
+
+    return plain && request != FS_IOC_GETFLAGS && request != FS_IOC_SETFLAGS &&
            request != FS_IOC_GETVERSION && !fs_clone_request(request);
 }
 
@@ -10716,11 +10718,12 @@ static long lseek_call(isr_params_t *params, fd_entry_t *entry)
  * that a seek from its end, to its data or to a hole asks, is read as fstat
  * reads it (`file_attrs_unlocked`), the description's lock over its offset;
  * a directory that `file_vfs_unlocked` admits, whose listing its type reads
- * under the directory's lock; a device whose every seek is to 0; and any
- * descriptor the call refuses without looking at its object, an O_PATH one,
- * a pipe, a socket or a terminal among them. Another device, the
- * framebuffer, a /dev or /proc listing and every other seek of a file or a
- * directory take it.
+ * under the directory's lock; a file or a directory of /proc, /sys or /dev,
+ * whose seek changes the offset alone, under the description's lock
+ * (`seek_listing`); a device whose every seek is to 0; and any descriptor the
+ * call refuses without looking at its object, an O_PATH one, a pipe, a socket
+ * or a terminal among them. Another device, the framebuffer and every other
+ * seek of a file or a directory take it.
  */
 static int seek_unlocked(fd_entry_t *e, int whence)
 {
@@ -10739,8 +10742,7 @@ static int seek_unlocked(fd_entry_t *e, int whence)
     if (e->type == FD_TYPE_DEVICE) {
         return devfs_lseek_zero(e);
     }
-    return e->type != FD_TYPE_FRAMEBUFFER && e->type != FD_TYPE_SYNTH_DIR &&
-           e->type != FD_TYPE_PROC;
+    return e->type != FD_TYPE_FRAMEBUFFER;
 }
 
 /** lseek(2): `lseek_call`, under the big lock for a descriptor that
@@ -16150,11 +16152,10 @@ static int mount_root_is(struct vfs_mount *m, uint64_t ino)
  * descriptor's directory (`walk_text_begin`), as Linux's `vfs_statx`
  * walks a path under RCU first (fs/namei.c:2651-2653). `*root`, unless `root`
  * is NULL, takes whether the file is the root of its mount, as
- * `stat_mount_root` gives it. A file of /proc or /dev is one only on a bind
- * mount, since the root of any other mount of theirs is a directory, and is
- * then left to `stat_mount_root`, as is one whose description records no
- * mount. 0, a negative errno, or CALL_LOCKED with nothing done but `*kst`
- * written, for `stat_at` under the big lock.
+ * `stat_mount_root` gives it: a node of /proc, /sys or /dev is judged by its
+ * class (`vfs_synth_is_root`), and a description of one that keeps no node
+ * is left to `stat_mount_root`. 0, a negative errno, or CALL_LOCKED with
+ * nothing done but `*kst` written, for `stat_at` under the big lock.
  */
 static int32_t stat_at_unlocked(int dirfd, const char *raw, int flags, struct kstat *kst, int *root)
 {
@@ -16175,9 +16176,10 @@ static int32_t stat_at_unlocked(int dirfd, const char *raw, int flags, struct ks
         }
         if (file_attrs_unlocked(entry)) {
             *root = mount_root_is(entry->ofd->vmnt, kst->st_ino);
-        } else if (kst->st_mnt_id == 0 ||
-                   (entry->ofd && entry->ofd->synth_mnt && !entry->ofd->synth_mnt->bind_of)) {
+        } else if (kst->st_mnt_id == 0) {
             *root = 0;
+        } else if (entry->ofd && entry->ofd->synth_mnt) {
+            *root = vfs_synth_is_root(entry->ofd->synth_mnt, entry->ofd->synth_node);
         } else {
             return CALL_LOCKED;
         }
@@ -16221,7 +16223,7 @@ static int32_t stat_cached_path(struct unlocked_path *up, int dir, int follow, s
     }
     if (rc == 0 && root) {
         *root = big     ? stat_mount_root(kst)
-                : synth ? ref.node == ref.mnt->root
+                : synth ? vfs_synth_is_root(ref.mnt, ref.node)
                         : mount_root_is(ref.mnt, kst->st_ino);
     }
     attrs_release(&ref, big);

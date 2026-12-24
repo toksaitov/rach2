@@ -8897,6 +8897,21 @@ static int synth_place(struct vfs_mount *mnt, const char *inner, char *out, uint
     return 0;
 }
 
+/** Whether the classes `a` and `b` name one node of a synthetic file
+ * system. */
+static int synth_same(const struct vpath *a, const struct vpath *b)
+{
+    return a->kind == b->kind && a->pid == b->pid && a->tid == b->tid && a->procfd == b->procfd &&
+           a->procfile == b->procfile && a->pts_index == b->pts_index && a->sysent == b->sysent &&
+           a->syskey == b->syskey && streq(a->name, b->name);
+}
+
+int vfs_synth_is_root(const struct vfs_mount *mnt, const void *node)
+{
+    return node == mnt->root || synth_same(&((const struct synth_node *)node)->vp,
+                                           &((const struct synth_node *)mnt->root)->vp);
+}
+
 /**
  * Whether the place `inner` within the synthetic file system of `mnt`, as
  * `synth_place` takes it, is classified as the node `node` of that file
@@ -8922,9 +8937,7 @@ static int synth_names(struct vfs_mount *mnt, const void *node, const char *inne
     synth_at(vfs_synth_view(mnt), path, &b);
     synth_made(path, &b);
     node_unlock(big);
-    return a->kind == b.kind && a->pid == b.pid && a->tid == b.tid && a->procfd == b.procfd &&
-           a->procfile == b.procfile && a->pts_index == b.pts_index && a->sysent == b.sysent &&
-           a->syskey == b.syskey && streq(a->name, b.name);
+    return synth_same(a, &b);
 }
 
 /**
