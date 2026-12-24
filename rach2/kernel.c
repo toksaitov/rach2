@@ -438,38 +438,17 @@ static void timer_clock_try(int late)
     proc_clock_look();
 }
 
-/* The bit of row `row` of `bkl/tick` in a set of rows. */
-#define TICK_ROW_BIT(row) ((uint32_t)1 << (row))
-
-/**
- * The services that want the big lock now, as their rows in `bkl/tick`: the
- * ATA drives while a transfer waits, which a lost interrupt would leave
- * waiting, and the log while records are kept for a holder of the lock. Takes
- * no lock.
- */
-static uint32_t timer_locked_rows(void)
-{
-    uint32_t rows = 0;
-
-    if (ata_idle_ticks() <= 1u) {
-        rows |= TICK_ROW_BIT(BKL_TICK_PLATFORM);
-    }
-    if (klog_owed()) {
-        rows |= TICK_ROW_BIT(BKL_TICK_KLOG);
-    }
-    return rows;
-}
-
 /**
  * Take the big lock for the locked part of the boot processor's tick, or return
  * 0 when nothing waits for it, or to leave that part to a later tick. It is
- * wanted for the services `timer_locked_rows` names, and it is only tried; but
+ * wanted for the log while records are kept for a holder of the lock
+ * (`klog_owed`), the console's work, and it is only tried; but
  * the tick waits for it when it is the BOOT_TICK_SKIPS'th in a row that did not
  * get it, so that the work is at most that late. Interrupts are off.
  */
 static int timer_lock_take(void)
 {
-    if (timer_locked_rows() == 0) {
+    if (!klog_owed()) {
         boot_ticks_skipped = 0;
         return 0;
     }
@@ -484,12 +463,13 @@ static int timer_lock_take(void)
 }
 
 /**
- * The boot processor's periodic work that takes only locks of its own, from
- * the cycle count `t`, each charged to its row: the lag device's answers
- * under its lock, the block requests' deadlines under the pool's lock, and
- * the look for what a lost interrupt of a USB controller left under the
- * controllers' locks. No big lock is wanted and interrupts are off. Returns
- * the cycle count at its end.
+ * The boot processor's periodic work that takes only locks of its own, from the
+ * cycle count `t`, each charged to its row: the lag device's answers under its
+ * lock, the block requests' deadlines under the pool's lock, the ATA drives,
+ * while a transfer waits, which a lost interrupt would leave waiting, under
+ * their channels' locks, and the look for what a lost interrupt of a USB
+ * controller left under the controllers' locks. No big lock is wanted and
+ * interrupts are off. Returns the cycle count at its end.
  */
 static uint64_t timer_own_work(uint64_t t)
 {
@@ -497,6 +477,10 @@ static uint64_t timer_own_work(uint64_t t)
     t = bkl_tick_charge(BKL_TICK_BLOCK_LAG, t);
     block_request_tick();
     t = bkl_tick_charge(BKL_TICK_BLOCK_REQUEST, t);
+    if (ata_idle_ticks() <= 1u) {
+        platform_tick();
+        t = bkl_tick_charge(BKL_TICK_PLATFORM, t);
+    }
     usb_poll();
     return bkl_tick_charge(BKL_TICK_USB, t);
 }
@@ -515,19 +499,13 @@ static struct hrtimer load_timer = HRTIMER_INIT(timer_load_event);
 
 /**
  * The boot processor's work under the big lock, from the cycle count `t`: the
- * services that have some, each charged to its row; every other one that
- * needs the lock has a timer of its own (sys/bkltimer.h). The caller holds the
- * lock. Returns the cycle count at its end.
+ * log records kept for a holder of the lock, charged to their row; whatever
+ * else needs the lock has a timer of its own (sys/bkltimer.h). The caller holds
+ * the lock. Returns the cycle count at its end.
  */
 static uint64_t timer_locked_work(uint64_t t)
 {
-    uint32_t rows = timer_locked_rows();
-
-    if (rows & TICK_ROW_BIT(BKL_TICK_PLATFORM)) {
-        platform_tick();
-        t = bkl_tick_charge_held(BKL_TICK_PLATFORM, t);
-    }
-    if (rows & TICK_ROW_BIT(BKL_TICK_KLOG)) {
+    if (klog_owed()) {
         klog_flush();
         t = bkl_tick_charge_held(BKL_TICK_KLOG, t);
     }
@@ -673,7 +651,7 @@ static void timer_service_event(struct hrtimer *timer)
         return;
     }
     t = timer_own_work(start);
-    if (timer_locked_rows() == 0) {
+    if (!klog_owed()) {
         timer_service_rearm();
     } else if (bkl_try_enter()) {
         (void)timer_locked_work(t);
@@ -781,22 +759,22 @@ void timer_idle_work(void)
  * watched TSC's span where it is the processor's turn (`vclock_watch_cpu`), and
  * one that came in user mode is a quiescent state of its processor
  * (`rcu_tick`). On the boot processor the periodic work that has locks of its
- * own follows (`timer_own_work`): the lag device, the block requests' deadlines
- * and the look for a lost interrupt of a USB controller. No tick walks a list
- * of timers: every sleeper, alarm and program's timer of a clock is in a
- * processor's tree (hrtimer.h). A signal the accounting finds due, SIGVTALRM,
- * SIGPROF or that of a POSIX timer of processor time, is posted there
- * (`cpu_timer_tick`, `ptimer_cpu_tick`), and the timer set again, as Linux's
- * run_posix_cpu_timers does (kernel/time/posix-cpu-timers.c).
+ * own follows (`timer_own_work`): the lag device, the block requests'
+ * deadlines, the ATA drives and the look for a lost interrupt of a USB
+ * controller. No tick walks a list of timers: every sleeper, alarm and
+ * program's timer of a clock is in a processor's tree (hrtimer.h). A signal the
+ * accounting finds due, SIGVTALRM, SIGPROF or that of a POSIX timer of
+ * processor time, is posted there (`cpu_timer_tick`, `ptimer_cpu_tick`), and
+ * the timer set again, as Linux's run_posix_cpu_timers does
+ * (kernel/time/posix-cpu-timers.c).
  *
  * The second part is the boot processor's alone and takes the big lock, by a
  * try, only when something waits for it (`timer_lock_take`): the services that
  * need the lock and have no timer of their own (bkltimer.h) run where they have
- * work (`timer_locked_work`): the ATA drives and the log records kept for a
- * holder of the big lock. A tick that does not get the lock leaves this part to
- * a later one. On an idle machine no tick and no idle entry takes the lock.
- * Then each processor wakes the log's readers when the log has grown
- * (`kmsg_tick`).
+ * work (`timer_locked_work`): the log records kept for a holder of the big
+ * lock. A tick that does not get the lock leaves this part to a later one. On
+ * an idle machine no tick and no idle entry takes the lock. Then each processor
+ * wakes the log's readers when the log has grown (`kmsg_tick`).
  *
  * The tick is accounted as idle or busy before a signal it posts can wake a
  * process: the accounting records what the processor was doing when this tick
