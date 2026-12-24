@@ -15,6 +15,7 @@
 #include "../lib/kirq.h"
 #include "../lib/rcu.h"
 #include "../syscall.h"
+#include "../../kernel.h"
 #include "ns.h"
 
 /** Tell the parent of the process `leader` leads, whose last thread has
@@ -183,6 +184,10 @@ static void exit_drop_bkl(void)
  * local_bh_enable, before exit_notify tells the parent (966), so a parent
  * whose wait has returned finds the socket's end in the peer.
  *
+ * The last thread of an init that ran under the debug shell ends every other
+ * user process first (`proc_end_others`), while it can still sleep: it is
+ * known to be the last only from here on, whichever way each thread ended.
+ *
  * The rest follows do_exit's order. The last thread deletes the process's
  * POSIX timers, applies its semaphore adjustments and gives up its session's
  * terminals (`proc_session_end`), as disassociate_ctty comes after exit_fs.
@@ -224,6 +229,9 @@ int proc_exit_cleanup(int32_t status)
     proc_vfork_release(self);
     self->exit_code = tg->exiting ? tg->exit_code : status;
     last = exit_uncount(tg);
+    if (last && debug_shell_is_home && self->tgid == init_pid) {
+        proc_end_others();
+    }
     if (last) {
         ptimer_delete_all(tg);
         sysv_exit(tg);
