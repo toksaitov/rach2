@@ -572,8 +572,7 @@ static uint32_t vp_line_inflight;
 
 /** Wait until no `vp_intx` runs that may have seen a device before the caller
  * took it off the line or the list, as Linux's free_irq waits for the
- * handlers in flight (`synchronize_irq`, kernel/irq/manage.c). A handler
- * takes the big lock before it counts itself, so the caller may hold it. */
+ * handlers in flight (`synchronize_irq`, kernel/irq/manage.c). */
 static void vp_line_wait(void)
 {
     uint32_t flags, n;
@@ -585,39 +584,14 @@ static void vp_line_wait(void)
     } while (n != 0);
 }
 
-/** Whether a device on the line has a driver whose handlers need the big
- * lock (`irq_unlocked`). */
-static int vp_line_big(void)
-{
-    const struct virtio_pci *vp;
-    uint32_t flags = spin_lock_irqsave(&vp_slots_lock);
-    int big = 0;
-
-    for (vp = vp_list; vp && !big; vp = vp->next) {
-        big = vp->mode == VP_IRQ_INTX && !vp->dev.irq_unlocked;
-    }
-    spin_unlock_irqrestore(&vp_slots_lock, flags);
-    return big;
-}
-
-/**
- * The INTx line, which several devices may share: each device on it reads
- * its ISR status, which says whether it raised the line and why. The handler
- * runs without the big lock (ISR_UNLOCKED) and takes it only while a device
- * on the line has a driver that needs it; a device that joined the line since
- * and needs it is left to the next interrupt, which its line, still raised,
- * brings at once.
- */
+/** The INTx line, which several devices may share: each device on it reads
+ * its ISR status, which says whether it raised the line and why. */
 static void vp_intx(isr_params_t *p)
 {
     struct virtio_pci *vp;
     uint32_t flags;
-    int big = vp_line_big();
 
     (void)p;
-    if (big) {
-        bkl_enter();
-    }
     flags = spin_lock_irqsave(&vp_slots_lock);
     vp_line_inflight++;
     vp = vp_list;
@@ -625,7 +599,7 @@ static void vp_intx(isr_params_t *p)
     for (; vp; vp = vp->next) {
         uint8_t isr;
 
-        if (vp->mode != VP_IRQ_INTX || (!big && !vp->dev.irq_unlocked)) {
+        if (vp->mode != VP_IRQ_INTX) {
             continue;
         }
         isr = vp_isr_status(vp);
@@ -639,9 +613,6 @@ static void vp_intx(isr_params_t *p)
     flags = spin_lock_irqsave(&vp_slots_lock);
     vp_line_inflight--;
     spin_unlock_irqrestore(&vp_slots_lock, flags);
-    if (big) {
-        bkl_exit();
-    }
 }
 
 /** Free slots: how many. */
@@ -687,8 +658,7 @@ static void vp_intx_disable(struct virtio_pci *vp, int off)
 
 /** Mask MSI-X and release its remapping entries before `vp`'s vectors and
  * slots, waiting for each slot's handlers still running on other
- * processors, which may run without the big lock. Also undoes a partial
- * setup. */
+ * processors. Also undoes a partial setup. */
 static void vp_msix_free(struct virtio_pci *vp)
 {
     int e;
@@ -774,9 +744,7 @@ static int vp_msix_take(struct virtio_pci *vp, int n)
         vp->slot[e] = k;
         vp->nentries = e + 1;
         register_isr_handler((uint8_t)vector, vp_slot_handler[k], vp->dev.name);
-        if (vp->dev.irq_unlocked) {
-            isr_register_flags((uint8_t)vector, vp_slot_handler[k], ISR_UNLOCKED);
-        }
+        isr_register_flags((uint8_t)vector, vp_slot_handler[k], ISR_UNLOCKED);
         if (pci_msix_entry_set(&vp->pci, vp->msix_table, (unsigned int)e, (uint8_t)vector) != 0) {
             vp_msix_free(vp);
             return -1;
@@ -1736,13 +1704,6 @@ static int vp_key(const pci_device_t *p)
     return (int)p->bus << 8 | p->device << 3 | p->function;
 }
 
-/** Whether the driver of the device type `id` still takes a device and lets
- * go of it under the big lock: the disks'. */
-static int vp_child_big(uint16_t id)
-{
-    return id == VIRTIO_ID_BLOCK;
-}
-
 /**
  * Let go of the function of `vp`, as Linux's virtio_pci_remove does when
  * the function is unbound from virtio-pci: its child driver removed first
@@ -1765,15 +1726,7 @@ static void vp_unbind(struct virtio_pci *vp)
     int key = vp_key(&vp->pci);
 
     if (vp->dev.removed) {
-        int big = vp_child_big(vp->dev.id);
-
-        if (big) {
-            bkl_enter();
-        }
         vp->dev.removed(&vp->dev);
-        if (big) {
-            bkl_exit();
-        }
     }
     (void)virtio_reset(&vp->dev);
     if (vp->mode != VP_IRQ_NONE) {
@@ -1880,16 +1833,8 @@ static int vp_bind(const pci_device_t *p)
     }
     probe = virtio_driver_for(vp->dev.id);
     if (probe) {
-        int big = vp_child_big(vp->dev.id);
-
         vp->held = 1;
-        if (big) {
-            bkl_enter();
-        }
         k = (int)probe(&vp->dev);
-        if (big) {
-            bkl_exit();
-        }
         if (k != 0) {
             klog(KLOG_WARN, "virtio", "bind: %s: its driver refused it: error %d", vp->dev.name, k);
         }
