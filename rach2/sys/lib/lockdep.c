@@ -54,13 +54,12 @@
 #define LD_SLEEP_SPIN   5  /* a sleep or sleeping lock under a spinlock */
 #define LD_SLEEP_IRQ    6  /* a sleep or sleeping lock in an interrupt */
 #define LD_SLEEP_OFF    7  /* a sleep or sleeping lock with interrupts off */
-#define LD_BKL_SPIN     8  /* the big lock under a spinlock */
-#define LD_NO_CLASS     9  /* a lock never initialised */
-#define LD_BAD_RELEASE  10 /* a lock let go that the context does not hold */
-#define LD_NOT_HELD     11 /* lockdep_assert_held failed */
-#define LD_OFF          12 /* a pool is full: the checker stops */
-#define LD_SLEEP_RCU    13 /* a sleep or sleeping lock in an RCU read section */
-#define LD_RCU_NONE     14 /* lockdep_assert_rcu_or_held failed */
+#define LD_NO_CLASS     8  /* a lock never initialised */
+#define LD_BAD_RELEASE  9  /* a lock let go that the context does not hold */
+#define LD_NOT_HELD     10 /* lockdep_assert_held failed */
+#define LD_OFF          11 /* a pool is full: the checker stops */
+#define LD_SLEEP_RCU    12 /* a sleep or sleeping lock in an RCU read section */
+#define LD_RCU_NONE     13 /* lockdep_assert_rcu_or_held failed */
 
 /* A class: the locks of one init site, or one static lock, at one
  * subclass (struct lock_class). */
@@ -897,13 +896,6 @@ static void ld_print_one(int how, struct percpu *cpu, const struct ld_report *r)
     case LD_SLEEP_RCU:
         put_sleep(&t, r);
         break;
-    case LD_BKL_SPIN:
-        put_str(&t, "big lock");
-        put_at(&t, r->ip_a);
-        put_str(&t, " under spinlock ");
-        put_class(&t, r->b);
-        put_at(&t, r->ip_b);
-        break;
     case LD_NO_CLASS:
         put_str(&t, "lock without a class: ");
         put_hex(&t, r->addr);
@@ -1229,28 +1221,6 @@ void lockdep_rcu_quiet(uintptr_t ip)
     ld_leave(flags);
 }
 
-void lockdep_bkl_acquire(uintptr_t ip)
-{
-    struct lockdep_held *sp;
-    struct percpu *cpu;
-    uint32_t flags;
-
-    if (!ld_enter(&flags)) {
-        return;
-    }
-    cpu = this_cpu();
-    sp = &cpu->lockdep_spin;
-    if (sp->depth != 0) {
-        raw_spin_lock(&graph_lock);
-        if (ld_once(LD_BKL_SPIN, sp->locks[sp->depth - 1].cls, ip)) {
-            ld_report2(LD_BKL_SPIN, LD_NONE, sp->locks[sp->depth - 1].cls, ip,
-                       sp->locks[sp->depth - 1].ip);
-        }
-        raw_spin_unlock(&graph_lock);
-    }
-    ld_leave(flags);
-}
-
 /**
  * Called by `kirq_restore` just before interrupts come on, with them still
  * off, so it saves and restores no flags of its own, which would call it
@@ -1330,13 +1300,6 @@ void lockdep_assert_rcu_or_held_ip(const struct lockdep_map *map, uintptr_t ip)
 {
     if (this_cpu()->lockdep_rcu == 0) {
         ld_assert_held(LD_RCU_NONE, map, ip);
-    }
-}
-
-void bkl_assert_held_here(void)
-{
-    if (!smp_serialized()) {
-        k_panic("lockdep: big lock not held where it is needed");
     }
 }
 

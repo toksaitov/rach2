@@ -1,22 +1,12 @@
 /*
- * smp.h: the processors past the first, and the one lock for the kernel.
+ * smp.h: the processors past the first, and what one asks of another.
  *
- * Every entry to the kernel, a system call, a fault or an interrupt, takes
- * the big lock (`bkl_enter`), and every return from one gives it back
- * (`bkl_exit`). A processor that holds it may take it again: an interrupt
- * in the middle of a system call nests inside it. The lock is free when the
- * processor returns to user mode or waits idle (`bkl_drop`, `bkl_take`), so
- * user code runs on every processor at once, and kernel code on one at a
- * time, as Linux 2.0 and FreeBSD's Giant began. The context switch lets the
- * lock go: each thread keeps its own depth, and the switch's tail takes the
- * lock back at the incoming thread's depth (`schedule_tail`, sched.c).
- *
- * The interprocessor interrupts are taken without the lock: a TLB request
- * or a page directory to give up, which one sender at a time sends and
- * waits for, the stop, which a panic or a power off sends, and a kick that
- * ends an idle wait. A request is a word in the target's record and an
- * interrupt that has it look; a processor that waits with interrupts off,
- * for the big lock or for a spinlock, looks itself (`smp_service`).
+ * The interprocessor interrupts are a TLB request or a page directory to give
+ * up, which one sender at a time sends and waits for, the stop, which a panic
+ * or a power off sends, and a kick that ends an idle wait. A request is a word
+ * in the target's record and an interrupt that has it look; a processor that
+ * waits with interrupts off, for a spinlock or another's answer, looks itself
+ * (`smp_service`).
  */
 #ifndef _SMP_H_
 #define _SMP_H_
@@ -25,102 +15,14 @@
 
 struct page_dir;
 
-/** Take the big lock on an entry to the kernel, or once more when this
- * processor holds it. While it spins, with interrupts off, it answers this
- * processor's requests (`smp_service`). Never under a spinlock. */
-void bkl_enter(void);
-
-/** Nonzero when the running thread holds the big lock: this processor's
- * depth, which goes with the thread across a switch. Any context. */
-int bkl_held(void);
-
-/** Whether the running thread may spin while processor `cpu`'s thread holds
- * a sleeping lock it waits for, or with `cpu` -1 while the lock passes to a
- * waiter ahead: 1 without the big lock; with it, 0 once another processor
- * claims the big lock or `cpu` waits for it. Interrupts on. */
-int bkl_spin_ok(int cpu);
-
-/** Take the big lock as `bkl_enter` does when it is free or this processor
- * holds it, and return 1; return 0 at once, taking nothing, when another
- * processor holds it or waits for its turn. Interrupts are off. */
-int bkl_try_enter(void);
-
-/**
- * Let a processor that has claimed the big lock have it, and take it back at
- * the same depth; nothing when none has. `sched_service_point` calls it in
- * a long call on a processor with no switch to make, since a thread that never
- * sleeps and never returns to user mode would keep the lock. Interrupts are
- * off.
- */
-void bkl_yield(void);
-
-/** Give back what `bkl_enter` took, the lock itself on the outermost; a
- * panic when this processor does not hold it. */
-void bkl_exit(void);
-
-/**
- * Lend the big lock this processor holds to processor `cpu`, when `cpu`
- * waits for it while it runs `thread`, and wait until it gives the lock
- * back at its outermost exit or drop: for a holder that cannot sleep or let
- * the lock go, as a page-cache fill with interrupts off cannot, and that
- * waits for what `thread` holds while an interrupt there waits for the lock.
- * The lock goes to `cpu` alone and comes back to this processor alone, its
- * depth here unchanged, so the borrower runs inside this hold as a handler
- * of an interrupt taken here would. Returns 1 when the lock was lent and is
- * back, and 0 when nothing was lent: this processor does not hold it, or
- * `cpu` is this one, does not wait for it, or runs another thread.
- * Interrupts are off, and the caller holds no spinlock the borrower may take.
- */
-int bkl_lend(int cpu, const struct process *thread);
-
-/**
- * Record that the router of the entry under way took the big lock, for
- * `locked` 1, or ran its handlers without it, for 0, which `isr_leave` reads
- * back with `bkl_frame_pop`. The record is the current thread's, a bit for
- * each frame on its kernel stack, since an entry that sleeps may return on
- * another processor and other threads' entries come and go here meanwhile;
- * a processor with no current thread keeps its own. Interrupts are off, as
- * they are at every entry and return.
- */
-void bkl_frame_push(int locked);
-
-/** Take back the record of the newest frame, 1 when its router took the
- * big lock. Interrupts are off. */
-int bkl_frame_pop(void);
-
-/** The record of the newest frame, as `bkl_frame_pop` would return it,
- * left in place. Interrupts are off. */
-int bkl_frame_top(void);
-
-/** Let go of the big lock whatever the depth, before a switch, an idle wait
- * or a run of a guest, and return the depth for `bkl_take`. Interrupts are
- * off. */
-int bkl_drop(void);
-
-/** Take the big lock again at `depth`, as `bkl_drop` returned it. Interrupts
- * are off. */
-void bkl_take(int depth);
-
-/**
- * Let go of the big lock across a step that needs nothing it guards, where
- * the caller could sleep, and return the depth for `bkl_resume`; 0, with
- * nothing let go, for a caller that does not hold the lock, has interrupts
- * off or is in an interrupt, where `sched_give_way` gives nothing away
- * either. To the code around it the step is a sleep.
- */
-int bkl_pause(void);
-
-/** Take the big lock again at `depth`, as `bkl_pause` returned it. */
-void bkl_resume(int depth);
-
 /** The processors started and taking work, the boot processor counted. */
 int smp_cpu_count(void);
 
 /**
- * Whether this processor may write what the big lock guards from where it
- * runs: it has begun a panic, which stopped the others; or it is not in an
- * NMI and holds the big lock or is the only processor started. klog writes a
- * record made with interrupts off out at once only there (`klog_direct`).
+ * Whether no other processor runs kernel code while this one does: it has begun
+ * a panic, which stopped the others, or it is the only processor started and
+ * is not in an NMI. klog writes a record made with interrupts off out at once
+ * only there (`klog_direct`).
  */
 int smp_serialized(void);
 
@@ -129,11 +31,10 @@ int smp_serialized(void);
  * kernel's, or run a function (`smp_call`). Called with interrupts off. */
 void smp_service(void);
 
-/** The interprocessor interrupt's handler, which the platform runs without
- * the big lock: it takes a stop, answers the requests in this processor's
- * record (`smp_service`), and reads the watched TSC's span where the tick
- * kicked this processor for it (`vclock_watch_cpu`). An interrupt sent only
- * to end an idle halt finds no request. */
+/** The interprocessor interrupt's handler: it takes a stop, answers the
+ * requests in this processor's record (`smp_service`), and reads the watched
+ * TSC's span where the tick kicked this processor for it (`vclock_watch_cpu`).
+ * An interrupt sent only to end an idle halt finds no request. */
 void smp_ipi(void);
 
 /** End an idle wait on processor `cpu`, unless it is this one or not
@@ -157,9 +58,9 @@ void smp_kick_many(uint64_t cpus);
  * translates through `dir`, with one request to each, and wait until each
  * has; a processor whose current thread has no address space is marked to
  * load `dir` again at its next switch instead. One sender at a time sends
- * requests (smp.c), with interrupts off while it waits. The caller need
- * not hold the big lock; it has changed the pages' entries, and frees a
- * frame they named only after this returns.
+ * requests (smp.c), with interrupts off while it waits. The caller has
+ * changed the pages' entries, and frees a frame they named only after this
+ * returns.
  */
 void smp_tlb_shootdown(const struct page_dir *dir, uintptr_t start, uintptr_t end);
 
@@ -170,8 +71,7 @@ void smp_tlb_shootdown(const struct page_dir *dir, uintptr_t start, uintptr_t en
  * all, as Linux's arch_tlbbatch_flush flushes the processors a batch of
  * unmaps gathered (arch/x86/mm/tlb.c); `smp_tlb_shootdown` says which are
  * asked and which marked instead. Reclaim calls it for its batch of unmaps
- * with the big lock let go (`lru_shrink`), so that the wait for a
- * processor the host does not run holds no other.
+ * (`lru_shrink`).
  */
 void smp_tlb_shootdown_spaces(const struct page_dir *const *dirs, int n);
 
@@ -182,9 +82,7 @@ void smp_tlb_shootdown_spaces(const struct page_dir *const *dirs, int n);
  * Linux's `flush_tlb_kernel_range` (arch/x86/mm/tlb.c:998, 1109-1125). The
  * caller has changed the entries and
  * dropped its own translations, and frees a frame they named only after
- * this returns. A processor reads kernel memory without the big lock, at
- * its switches and idle waits among others, so the flush is made at once,
- * not at its next take of the lock. Any context but an NMI; interrupts are
+ * this returns. Any context but an NMI; interrupts are
  * off while it waits, and the caller may hold spinlocks, since a processor
  * that spins for one answers requests.
  */
@@ -225,9 +123,8 @@ const char *smp_ipi_name(int kind);
 /**
  * Have each other processor started in `cpus`, a bit for each, pass a full
  * memory barrier, and a serializing instruction as well with `sync_core`,
- * and wait until each has, for membarrier(2). One in user mode passes them
- * in the interrupt, and one in the kernel, which waits for the big lock,
- * while it waits. The caller holds the big lock.
+ * and wait until each has, for membarrier(2): in the interrupt, or while it
+ * waits with interrupts off (`smp_service`).
  */
 void smp_barrier(uint64_t cpus, int sync_core);
 
@@ -237,7 +134,7 @@ void smp_barrier(uint64_t cpus, int sync_core);
  * (kernel/smp.c:630-690). On this processor `fn` runs at once; on a
  * processor that is not online it does not run. Another processor runs it
  * in the interprocessor interrupt, or in a wait with interrupts off, which
- * answers requests: `fn` neither sleeps, nor takes the big lock or a
+ * answers requests: `fn` neither sleeps, nor takes a
  * spinlock its caller may hold, nor allocates or frees memory, since it may
  * run where the heap has let one of its locks go to wait for another. Any
  * context but an NMI; interrupts are off while the caller waits.

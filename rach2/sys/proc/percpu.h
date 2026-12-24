@@ -37,13 +37,12 @@ struct page_dir;
 #define IDLE_POLL_CHECK_US 10u /* between two looks for a device's or timer's interrupt */
 
 /*
- * What the shared kernel keeps for each processor: the process it runs and
- * its idle task, the page directory it translates through, its depth in the
- * big lock, whether it is started and whether it is halted in an idle wait, the
- * requests other processors left it, and the ticks that found it idle, in
- * user mode and in the kernel, which /proc/stat reports. The architecture
- * keeps a record of its own for the rest, a processor's descriptor tables
- * and stacks among them.
+ * What the shared kernel keeps for each processor: the process it runs and its
+ * idle task, the page directory it translates through, whether it is started
+ * and whether it is halted in an idle wait, the requests other processors left
+ * it, and the ticks that found it idle, in user mode and in the kernel, which
+ * /proc/stat reports. The architecture keeps a record of its own for the rest,
+ * a processor's descriptor tables and stacks among them.
  *
  * `this_cpu()` is the running processor's record, the entry of `cpu_table`
  * that `arch_cpu_id()` gives, and `current_proc` is its process. A processor
@@ -62,9 +61,7 @@ struct percpu {
     struct process *switch_prev;           /* the thread a switch here left, for its tail */
     uint64_t slice_event;                  /* the end of the slice begun, for its tail to arm */
     int slice_due;                         /* or whether that has come */
-    uint32_t bkl_frames;                   /* `bkl_frames` while it has no current thread */
     struct page_dir *space;                /* the page directory it translates through */
-    int bkl_depth;                         /* entries the big lock covers; >0: it holds it */
     int net_depth;                         /* the network's brackets, nested; >0: it is in one */
     int net_alone;                         /* 1: the outermost is `net_lock`'s (network/net.h) */
     int net_link_depth;                    /* its takes of `net_link_lock`, nested */
@@ -105,7 +102,6 @@ struct percpu {
     uint64_t idle_cycles;               /* cycle count as its last idle wait began */
     uint64_t idle_end_cycles;           /* and as its halt ended */
     int64_t tick_late_ns;               /* average delay of its tick's interrupt, ns */
-    volatile uint32_t bkl_waiting;      /* it waits for the big lock */
     uint32_t wake_irq_start;            /* latest serviced timer interrupt, at its entry */
 #ifdef RACH2_LOCKDEP
     /* The lock-order checker's (lib/lockdep.c): the spinlocks this
