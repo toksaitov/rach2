@@ -77,6 +77,14 @@ or the last close of an open file description.
 Sparse writes and hole fills drain before returning.
 An I/O error after some bytes were accepted returns their count;
 fsync reports the delayed error even after close and reopen.
+.Pp
+An ext2 volume with a journal has no batch.
+There a write goes in pieces of at most 1 MiB.
+After a stop of the machine the file has the whole of a piece or none of
+its new length, and a new block never has the bytes of another file.
+A write over bytes the file had may be there in part.
+A write on a full volume ends short at the first block that is not to be
+had.
 .Ss Pipes and terminals
 A pipe of
 .Em n

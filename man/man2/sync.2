@@ -146,6 +146,20 @@ way waits for that store, and stores the inode again only if it failed.
 An unmount completes after a failed write, as on Linux, and the volume
 remains marked invalid.
 .Pp
+On an ext2 volume with a journal,
+.Fn fsync
+writes the file's data and waits for the commit that has the last change of
+its inode, and
+.Fn fdatasync
+for the one that has the last change of its size or blocks.
+An fsync of a directory,
+.Fn sync
+and
+.Fn syncfs
+wait for the commit of every change made before the call.
+A commit writes the new data of its files before their new blocks and sizes,
+and begins by itself 5 seconds after its first change.
+.Pp
 A failed write on a mounted file system's device, whoever made it, the
 background flusher and an eviction included, a failed flush, a flush
 the file system makes inside an operation among them, a shared mapping's
@@ -174,8 +188,8 @@ runs the file system's fdatasync operation where it has one, and
 otherwise does what
 .Fn fsync
 does.
-Only ext2 has one: it leaves out the inode's table block when only the
-inode's times have changed since an earlier call wrote the block, and
+Only ext2 has one: without a journal it leaves out the inode's table block
+when only the inode's times have changed since an earlier call wrote the block, and
 writes it after a change of the size, block map, mode, owner or link
 count.
 .Pp
