@@ -2155,7 +2155,10 @@ $(IMAGES_DIR)/cgroup2-reclaim.disk: $(MKMBR)
 # alone and beside processes that make and remove names there, the names given
 # again and the saves beside the copy, each cut at every write with each write
 # since the flush lost in turn, and each volume judged again after the kernel's
-# check at its mount; and the next mount and a fill of a volume one such cut
+# check at its mount; stores of eight processes through shared mappings of one
+# file beside its syncs, its unmaps, a moving end and the reclaim of its pages,
+# after which every sector must be whole and as new as the last sync that
+# returned; and the next mount and a fill of a volume one such cut
 # left, which the kernel's check must repair; and on both architectures the
 # next mount of volumes that a stop in a directory's rename left with both its
 # names, or with the new name and the old `..`, also in a directory no name
@@ -2190,7 +2193,7 @@ $(ARCH_BUILD)/utils/sbin/test/cgroup2-reclaim-guest: tests/system/limits/reclaim
 $(ARCH_BUILD)/utils/sbin/test/containers-guest: tests/system/containers/runtime/check.c
 $(ARCH_BUILD)/utils/sbin/test/containers-probe: tests/system/containers/runtime/probe.c
 $(ARCH_BUILD)/utils/sbin/test/devbpf-guest: tests/cases/machine/devbpf_guest.c
-$(ARCH_BUILD)/utils/sbin/test/ext2cut-guest: $(addprefix tests/system/ext2cut/,load.c ops.c cut.h)
+$(ARCH_BUILD)/utils/sbin/test/ext2cut-guest: $(addprefix tests/system/ext2cut/,load.c ops.c maps.c cut.h)
 $(ARCH_BUILD)/utils/sbin/test/fuse-guest: $(addprefix tests/system/fuse/core/,check.c user.c check.h wire.h)
 $(ARCH_BUILD)/utils/sbin/test/fuse-cache-guest: \
     $(addprefix tests/system/fuse/cache/,check.c attrs.c cache.h) tests/system/fuse/core/wire.h

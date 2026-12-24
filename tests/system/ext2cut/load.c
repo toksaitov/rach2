@@ -9,7 +9,8 @@
  * or saved by a rename over them, also beside a large copy that shares their
  * inode table block; or, with cut.load=ops,
  * the operations of ops.c by several processes, or its loads of truncates
- * beside new directories and of renames in one directory block; or, with
+ * beside new directories and of renames in one directory block, or that of
+ * maps.c, of stores through shared mappings; or, with
  * `cut.check`, the mount of a volume a cut left, which the kernel checks, and
  * its fill.
  */
@@ -284,6 +285,18 @@ void removing(const char *path)
             path);
     take();
     dprintf(1, "ext2cut: rmdir %s %lu %08x\n", path, (unsigned long)st.st_ino, gen);
+    host_answer();
+    give();
+}
+
+/**
+ * Tell the host that step `i` is about to put the end of the file of maps.c at
+ * `size`, and wait for its answer: a cut from then on may find it there.
+ */
+void move_end(unsigned i, long size)
+{
+    take();
+    dprintf(1, "ext2cut: ending %u %ld\n", i, size);
     host_answer();
     give();
 }
@@ -902,11 +915,11 @@ static void close_file(long i, const char *dir, char *path, size_t room)
     if (way == 0)
         snprintf(path, room, "%s", first);
     else if (way == 1 || way == 4 || way == 6)
-        snprintf(path, room, "%s/a/b/f", dir);
+        snprintf(path, room, "%.63s/a/b/f", dir);
     else if (way == 7)
-        snprintf(path, room, "%s/a/b/e", dir);
+        snprintf(path, room, "%.63s/a/b/e", dir);
     else if (way == 5)
-        snprintf(path, room, "%s/f", dir);
+        snprintf(path, room, "%.63s/f", dir);
     else
         snprintf(path, room, VOLUME "/closed/to/f.%ld", i);
     if (way == 7) {
@@ -1699,7 +1712,7 @@ static void file_load(long n, long rounds, long every, long per)
  * Mount the volume, the whole of the first disk, run the load that the
  * kernel's arguments name, then unmount the volume and power off. With
  * cut.load=ops, cut.load=truncs or cut.load=renames it is one of ops.c's,
- * else a load of files (`file_load`) of
+ * with cut.load=mapped that of maps.c, else a load of files (`file_load`) of
  * `cut.n=` directories a round for `cut.rounds=` rounds, `cut.every=` and
  * `cut.group=`. With `cut.check` it mounts the volume as it is and no more
  * (`check_mount`). The console does not echo the host's answers, which
@@ -1743,6 +1756,8 @@ int main(void)
         truncs_load();
     else if (strstr(cmdline, "cut.load=renames") != NULL)
         renames_load();
+    else if (strstr(cmdline, "cut.load=mapped") != NULL)
+        mapped_load();
     else
         file_load(n, rounds, every, per);
     sync();
