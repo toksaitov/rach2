@@ -751,6 +751,7 @@ static void waits_clear(struct bbuf *b)
 static void set_clean(struct bbuf *b)
 {
     b->nameless = 0;
+    b->write_failed = 0;
     if (!b->dirty) {
         return;
     }
@@ -1883,7 +1884,6 @@ static void written_clean(struct bbuf **run, int n)
             versions_drop(run[i], &reap);
         }
         set_clean(run[i]);
-        run[i]->write_failed = 0;
         run[i]->order = 0;
     }
     write_gen++;

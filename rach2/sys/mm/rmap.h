@@ -46,7 +46,9 @@ struct page_dir;
 
 /* The counts /proc/vmstat and the Readme's tests read. */
 struct rmap_counts {
-    size_t records;  /* records in use: user entries that map a counted frame */
+    /* records in use: user entries that map a counted frame, the free records
+     * the processors keep left out */
+    size_t records;
     size_t capacity; /* records the pool has made, in use or free */
     uint64_t lost;   /* mappings no record could be had for, since boot */
     uint64_t stale;  /* records a walk found naming another frame, since boot */
@@ -63,6 +65,22 @@ void rmap_init(size_t frames);
 
 /** Whether `rmap_init` made the tables. */
 int rmap_ready(void);
+
+/** Give the free records every processor keeps back to the pool, and the
+ * blocks that leaves empty to the heap; returns how many there were. Reclaim
+ * calls it, and a mapping that would be lost. Any context that may free heap
+ * pages, with no chain lock held. */
+uint32_t rmap_drain(void);
+
+/** Whether an entry maps the frame at `phys`, read without its chain's
+ * lock: what it says may change at once, but for a caller that has the lock,
+ * or the page lists' lock as `lru_del_run` uses it. */
+int rmap_mapped(uintptr_t phys);
+
+/** Take the frame at `phys` off the page lists when no entry maps it, for a
+ * file in memory that lets it go (`lru_unhold`). Any context, with no chain
+ * lock held. */
+void rmap_unlist(uintptr_t phys);
 
 /**
  * Record that the entry of `dir` at the page `va` maps the frame at `phys`,
@@ -87,13 +105,13 @@ struct rmap_new {
 
 /**
  * Record the `n` entries `m` of `dir`, at most RMAP_RUN and each of a frame
- * the allocator counts, as `rmap_add` records each, with the pool's lock and
- * the page lists' taken once for all of them, as Linux's set_pte_range maps
- * a run of pages with one folio_add_file_rmap_ptes (mm/memory.c). A frame
- * joins its list after its chain's lock is let go, so the caller holds the
- * page-table lock, under which alone these records can go again, or gives
- * frames that another entry it keeps from changing maps already, which are
- * on their lists.
+ * the allocator counts, as `rmap_add` records each, with the locks of the
+ * processor's records and its batch taken once for all of them, as Linux's
+ * set_pte_range maps a run of pages with one folio_add_file_rmap_ptes
+ * (mm/memory.c). A frame joins its list after its chain's lock is let go, so
+ * the caller holds the page-table lock, under which alone these records can
+ * go again, or gives frames that another entry it keeps from changing maps
+ * already, which are on their lists.
  */
 void rmap_add_run(struct page_dir *dir, const struct rmap_new *m, uint32_t n);
 
@@ -113,8 +131,8 @@ struct rmap_old {
 };
 
 /** Take out the records of the `n` entries `m` of `dir`, at most RMAP_RUN,
- * as `rmap_remove` takes out each, with the pool's lock taken once for all
- * of them. */
+ * as `rmap_remove` takes out each, with the page lists' lock and that of the
+ * processor's records taken once for all of them. */
 void rmap_remove_run(struct page_dir *dir, const struct rmap_old *m, uint32_t n);
 
 /** Move the record of the entry of `dir` at `from`, which maps the frame at

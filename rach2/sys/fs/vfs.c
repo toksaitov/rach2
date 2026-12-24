@@ -1031,6 +1031,25 @@ static int enter_again(const struct vfs_mount *mnt)
     return again;
 }
 
+/** `mount_visit` for the kernel's own work, which `vfs_leave_own` ends. */
+static void mount_visit_own(struct vfs_mount *mnt)
+{
+    mount_count_add(&mnt->own_visits, 1);
+    mount_visit(mnt);
+}
+
+int vfs_enter_own(struct vfs_mount *mnt)
+{
+    int rc;
+
+    mount_count_add(&mnt->own_visits, 1);
+    rc = vfs_enter(mnt);
+    if (rc != 0) {
+        mount_count_add(&mnt->own_visits, -1);
+    }
+    return rc;
+}
+
 /** The visit is counted before the state is read, as in `vfs_enter`, and before
  * `draining`, which the unmount takes back in one atomic step before it reads
  * the visits (`unmount_drained`): either this finds that word gone, or the
@@ -1041,16 +1060,48 @@ int vfs_enter_sync(struct vfs_mount *mnt, struct vfs_ending *end)
 {
     int state;
 
-    mount_visit(mnt);
+    mount_visit_own(mnt);
     state = *(const volatile int *)&mnt->state;
     if (state == VFS_ACTIVE ||
         (state == VFS_UNMOUNTING && *(const volatile int *)&mnt->draining != 0)) {
         return 0;
     }
-    vfs_leave(mnt);
+    vfs_leave_own(mnt);
     end->mnt = state == VFS_UNMOUNTING ? mnt : NULL;
     end->slot = vfs_mount_index(mnt);
     return -EBUSY;
+}
+
+/** The count in `own_visits` is taken before the visit and given back after it,
+ * in a read section of RCU, which keeps the record of a mount that ends at the
+ * leave. */
+void vfs_leave_own(struct vfs_mount *mnt)
+{
+    rcu_read_lock();
+    vfs_leave(mnt);
+    mount_count_add(&mnt->own_visits, -1);
+    rcu_read_unlock();
+}
+
+/** Whether an operation of a program is on `m`, one that is not the kernel's
+ * own, and lasts. One of the kernel's that comes or goes meanwhile is in one of
+ * the two readings of `own_visits`, and two of them in turn, which one look may
+ * take for a program's, do not deceive three looks. */
+static int mount_worked(const struct vfs_mount *m)
+{
+    const volatile uint32_t *own = &m->own_visits;
+    uint32_t before, visits, looks;
+
+    for (looks = 0; looks < 3; looks++) {
+        before = *own;
+        k_barrier();
+        visits = vfs_mount_visits(m);
+        k_barrier();
+        if (visits <= before || visits <= *own) {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 /** The wait condition for an unmount that lets nobody enter: the mount of the
@@ -3688,7 +3739,7 @@ static int walk_hops(const struct walk *w, const struct vfs_ref *root)
 static int walk_hop(struct walk *w, struct vfs_mount *root)
 {
     const char *p = w->p;
-    struct vfs_ref next;
+    struct vfs_ref next = {NULL, NULL};
     int rc = walk_take_holds(w, NULL, 0); /* `walk_seen_still` is asked at the end */
 
     while (*p == '/') {
@@ -4464,7 +4515,7 @@ static int walk_past_file(struct walk *w)
 static int walk_step(struct walk *w)
 {
     char *comp = w->comp;
-    void *found;
+    void *found = NULL;
     int len, rc = walk_search(w);
 
     if (rc != 0) {
@@ -6421,7 +6472,7 @@ int vfs_sync_all(const struct vfs_mount *asked)
         } else if (bcache_sync(m->dev) == 0) {
             (void)bcache_flush(m->dev);
         }
-        vfs_leave(m);
+        vfs_leave_own(m);
     }
     return answer;
 }
@@ -6569,7 +6620,7 @@ int vfs_given_write(const struct vfs_mount *mnt)
             }
             err = given_write(m, bit);
             rc = rc != 0 ? rc : err;
-            vfs_leave(m);
+            vfs_leave_own(m);
         }
         i++;
     }
@@ -6581,9 +6632,9 @@ int vfs_given_write(const struct vfs_mount *mnt)
  * Enter the mount in slot `i` for the flusher: `*m` set to it, or to NULL for
  * a slot whose mount has nothing of its own to write, a bind, one with no
  * device and one whose device has gone among them, or is not active. 1, or 0
- * past the table's end. The big lock need not be held. The slot is read and
- * the mount entered in one RCU read section, so that
- * its record, freed a grace period after it leaves the table
+ * past the table's end. The caller leaves it by `vfs_leave_own`. The big lock
+ * need not be held. The slot is read and the mount entered in one RCU read
+ * section, so that its record, freed a grace period after it leaves the table
  * (`mount_release`), is there until the visit keeps it, as Linux takes a
  * superblock off its list and a hold of it under `sb_lock`
  * (`iterate_supers`, fs/super.c).
@@ -6596,7 +6647,7 @@ static int writeback_enter(int i, struct vfs_mount **m)
     more = i < vfs_mount_slots();
     *m = more ? mount_slot(i) : NULL;
     if (*m && ((*m)->state != VFS_ACTIVE || !(*m)->dev || (*m)->bind_of || vfs_mount_gone(*m) ||
-               vfs_enter(*m) != 0)) {
+               vfs_enter_own(*m) != 0)) {
         *m = NULL;
     }
     rcu_read_unlock();
@@ -6640,7 +6691,7 @@ void vfs_writeback_all(uint64_t before, uint64_t since)
         } else {
             (void)bcache_writeback(m->dev, since);
         }
-        vfs_leave(m);
+        vfs_leave_own(m);
     }
 }
 
@@ -10995,7 +11046,7 @@ static void mount_remove(struct vfs_mount *m)
     parent = m->parent;
     covered = m->covered;
     if (covered) {
-        mount_visit(parent);
+        mount_visit_own(parent);
     }
     if (m->on_parent) {
         vfs_mount_put(parent);
@@ -11007,7 +11058,7 @@ static void mount_remove(struct vfs_mount *m)
     vfs_tree_unlock();
     if (covered) {
         node_put(parent, covered);
-        vfs_leave(parent);
+        vfs_leave_own(parent);
     }
 }
 
@@ -11348,7 +11399,7 @@ int vfs_fs_make(const char *type, const char *source, uint32_t flags, const char
 {
     char top[] = "/";
     struct mount_ask ask;
-    struct vfs_mount *m;
+    struct vfs_mount *m = NULL;
     int big, rc;
 
     ask.type = mount_type_named(type);
@@ -13222,6 +13273,34 @@ static int unmount_over(void *arg)
     return over;
 }
 
+/** Wait for the end of `m` when another thread carries it out, and otherwise
+ * for the operations on it to end, a second at most. 0 when one of a program is
+ * there still, and else 1, for the caller to look again. Under the tree lock,
+ * which it lets go of meanwhile. */
+static int volume_wait(struct vfs_mount *m)
+{
+    uint32_t *waiters = &drain_waiters[drain_slot(m)];
+    struct drain_wait w;
+
+    w.on = m;
+    w.slot = vfs_mount_index(m);
+    w.end = m->state == VFS_UNMOUNTING ? 0 : kernel_ticks + TICK_HZ;
+    mount_count_add(waiters, 1);
+    vfs_tree_unlock();
+    if (w.end == 0) {
+        wq_wait_event_nointr(&unmounts_wq, unmount_over, &w);
+    } else {
+        current_proc->wakeup_tick = w.end;
+        while (!drained(&w)) {
+            wq_wait_event_nointr(&drain_wq, drained, &w);
+        }
+        current_proc->wakeup_tick = 0;
+    }
+    mount_count_add(waiters, -1);
+    vfs_tree_lock();
+    return w.end == 0 || kernel_ticks < w.end || mount_slot(w.slot) != w.on || !mount_worked(m);
+}
+
 /**
  * Return once each volume that the unmount `nr` answers for is on its medium
  * and ended, or something keeps it (`volume_going`).
@@ -13231,38 +13310,25 @@ static int unmount_over(void *arg)
  * over one that another thread is ending. Linux writes the volume in the thread
  * that drops the last mount and waits there for the flusher
  * (`generic_shutdown_super`, fs/super.c), so an answer of 0 says that the disk
- * may be taken out. What is left is therefore ended here, and the operations on
- * it and the thread that ends it are waited for however long the disk takes.
- * The caller is on no mount, which such a wait would have wait for itself, and
- * holds no lock. Sleeps.
+ * may be taken out. What is left is therefore ended here, and the kernel's own
+ * operations on it and the thread that ends it are waited for however long the
+ * disk takes. One of a program still there after a second, as a rename that
+ * waits for the answer of a server that is gone, is a user, as each path in use
+ * is on Linux. The caller is on no mount, which such a wait would have wait for
+ * itself, and holds no lock. Sleeps.
  */
 static void volume_settle(uint32_t nr)
 {
-    struct drain_wait w;
     struct vfs_mount *m;
 
-    w.end = 0;
     vfs_tree_lock();
     while ((m = volume_going(nr)) != NULL) {
-        int ending = m->state == VFS_UNMOUNTING;
-
-        if (!ending && vfs_mount_visits(m) == 0) {
+        if (m->state != VFS_UNMOUNTING && vfs_mount_visits(m) == 0) {
             (void)unmount_mount(m, 0);
-        } else {
-            uint32_t *waiters = &drain_waiters[drain_slot(m)];
-
-            w.on = m;
-            w.slot = vfs_mount_index(m);
-            mount_count_add(waiters, 1);
-            vfs_tree_unlock();
-            if (ending) {
-                wq_wait_event_nointr(&unmounts_wq, unmount_over, &w);
-            } else {
-                wq_wait_event_nointr(&drain_wq, drained, &w);
-            }
-            mount_count_add(waiters, -1);
+            vfs_tree_lock();
+        } else if (!volume_wait(m) && mount_base(m)->taken_by == nr) {
+            mount_base(m)->taken_by = 0; /* no later unmount has taken it */
         }
-        vfs_tree_lock();
     }
     vfs_tree_unlock();
 }
@@ -13955,9 +14021,10 @@ static struct vfs_mount *unmount_shut(struct vfs_mount *m, int spread)
  * answer and `vfs_copies_open`, which is left to the caller. The wait lets go
  * of the tree lock, held at the call and at the return.
  *
- * An operation on a copy is waited for two seconds at most, and so is one on a
- * mount with no device that binds keep, whose server may be gone: then it is a
- * user, as Linux counts each path in use (`propagate_mount_busy`, fs/pnode.c).
+ * The kernel's own operations are waited for however long the disk takes. One
+ * of a program that is there still after two seconds, as a rename that waits
+ * for the answer of a server that is gone, is a user, as each path in use is on
+ * Linux (`propagate_mount_busy`, fs/pnode.c).
  */
 static int unmount_drained(struct vfs_mount *m, int spread)
 {
@@ -13967,11 +14034,14 @@ static int unmount_drained(struct vfs_mount *m, int spread)
     while ((w.on = unmount_shut(m, spread)) != NULL) {
         uint32_t *waiters = &drain_waiters[drain_slot(w.on)];
 
-        w.slot = vfs_mount_index(w.on);
-        w.end = w.on == m && (m->dev || vfs_mount_others(m) == 0) ? 0 : limit;
-        if (w.end != 0 && kernel_ticks >= limit) {
-            return 1;
+        if (kernel_ticks >= limit) {
+            if (mount_worked(w.on)) {
+                return 1;
+            }
+            limit = kernel_ticks + TICK_HZ;
         }
+        w.slot = vfs_mount_index(w.on);
+        w.end = limit;
         vfs_copies_open();
         mount_count_add(waiters, 1);
         arch_atomic_xchg((volatile unsigned int *)(void *)&m->draining, 1);

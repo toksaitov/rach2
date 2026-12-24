@@ -525,6 +525,30 @@ volatile uint32_t mem_watch_below;
 void mem_watch_low(void)
 {}
 
+/** 0: no list for a processor is made here. */
+size_t mem_wmark_low(void)
+{
+    return 0;
+}
+
+/** The same. */
+size_t mem_wmark_high(void)
+{
+    return 0;
+}
+
+/** 0: nothing is kept back. */
+size_t mem_reserve_frames(void)
+{
+    return 0;
+}
+
+/** One processor runs. */
+int smp_cpu_count(void)
+{
+    return 1;
+}
+
 /** 0: no watermark, so the free count is never under it. */
 size_t mem_wmark_min(void)
 {

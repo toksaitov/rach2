@@ -394,7 +394,7 @@ static void release(struct dentry *e)
         spin_unlock_irqrestore(&dcache_lock, flags);
     }
     if (entered) {
-        vfs_leave(mnt);
+        vfs_leave_own(mnt);
     }
 }
 
@@ -424,7 +424,7 @@ static void drain(const struct vfs_mount *mnt)
 
     pp = &pending;
     while ((e = *pp) != 0) {
-        if (mnt ? e->mnt != mnt : vfs_ns_held_other(e->mnt) || vfs_enter(e->mnt) != 0) {
+        if (mnt ? e->mnt != mnt : vfs_ns_held_other(e->mnt) || vfs_enter_own(e->mnt) != 0) {
             pp = &e->out;
             continue;
         }
@@ -440,26 +440,26 @@ static void drain(const struct vfs_mount *mnt)
         out = e->out;
         put_entry(e);
         if (entered) {
-            vfs_leave(entered);
+            vfs_leave_own(entered);
         }
     }
 }
 
 /**
  * Take `e`, an entry of any mount, out of the cache, onto the list `*out` for
- * `release_list`, with an operation begun on its mount (`vfs_enter`): once the
- * entry is out, nothing else keeps an unmount from freeing the mount and its
- * nodes before the puts, as Linux takes a volume's `s_umount` by a try before
- * it prunes the volume's dentries (`super_cache_scan`, fs/super.c:178-197). An
- * entry whose mount is being unmounted goes to `pending`, where the unmount
- * finds it, since it forgets the mount's names, under `dcache_lock`, before it
- * takes the mount's entries from there (`dcache_forget_mount`). The caller
- * holds `dcache_lock`.
+ * `release_list`, with an operation begun on its mount (`vfs_enter_own`): once
+ * the entry is out, nothing else keeps an unmount from freeing the mount and
+ * its nodes before the puts, as Linux takes a volume's `s_umount` by a try
+ * before it prunes the volume's dentries (`super_cache_scan`,
+ * fs/super.c:178-197). An entry whose mount is being unmounted goes to
+ * `pending`, where the unmount finds it, since it forgets the mount's names,
+ * under `dcache_lock`, before it takes the mount's entries from there
+ * (`dcache_forget_mount`). The caller holds `dcache_lock`.
  */
 static void take_to_put(struct dentry *e, struct dentry **out)
 {
     take_out(e);
-    if (vfs_enter(e->mnt) != 0) {
+    if (vfs_enter_own(e->mnt) != 0) {
         put_later(e);
         return;
     }
