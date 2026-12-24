@@ -12,6 +12,15 @@ A volume with a journal leaves the batch of file writes out, and its commit writ
 | 20,000 writes of 4 KiB over a file, with the sync | 812 ms | 534 ms | 70 ms | 81 ms |
 | an append of 100 bytes with its `fsync` | 3.6 ms | 3.5 ms | 2.9 ms | 2.9 ms |
 
+**A small append beside another file's `fsync` costs that commit one block.** The commit waits for the bytes of a file that grew inside its last block, which Linux's does not. For 300 appends of 100 bytes to one file, each before an append and `fsync` of another:
+
+| | Writes for each | KiB for each | Median |
+|---|---:|---:|---:|
+| the `fsync` alone | 3.0 | 16 | 3.0 to 3.2 ms |
+| beside the append, whose bytes the commit waits for | 4.0 | 20 | 3.1 to 3.6 ms |
+| beside it, the bytes left to the write-back | 3.1 | 17 | 3.1 to 3.3 ms |
+| the same on Linux, ext4 | 3.0 | 16 | 3.1 ms |
+
 **An `fsync` beside a copy of 4 GiB waits longer.** It waits for the data the copy wrote since the last commit:
 
 | | Median | Nine of ten within | The longest | The copy |
