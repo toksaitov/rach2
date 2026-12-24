@@ -1015,24 +1015,28 @@ static int tree_cut_empty(struct tree_change *c, uint32_t from, uint32_t *to)
 static int tree_cut(struct ext2_mount *em, struct ext2_node *n, uint32_t from, uint32_t *to)
 {
     struct tree_extent was, put[2];
-    uint32_t end, first, i = 0;
+    uint32_t last, end, first, i = 0;
     struct tree_change c;
     struct tree_freed f;
     int rc = tree_start(&c, em, n, *to - 1), err, k;
     ext2_blk_t stop;
 
-    was = c.path.here;
-    if (rc == 0 && c.path.depth > 0 && c.path.step[c.path.depth].count == 0) {
+    if (rc != 0) {
+        return rc;
+    }
+    if (c.path.depth > 0 && c.path.step[c.path.depth].count == 0) {
         return tree_cut_empty(&c, from, to);
     }
-    if (rc != 0 || was.count == 0 || was.index + was.count <= from) {
-        *to = rc == 0 ? from : *to;
-        return rc;
+    was = c.path.here;
+    last = was.index + was.count;
+    if (was.count == 0 || last <= from) {
+        *to = from;
+        return 0;
     }
     f.count = 0;
     f.sum = 0;
     f.meta = (n->mode & S_IFMT_) != S_IFREG_;
-    end = was.index + was.count < *to ? was.index + was.count : *to;
+    end = last < *to ? last : *to;
     first = was.index > from ? was.index : from;
     if (f.meta && end - first > UNMAP_META) {
         first = end - UNMAP_META;
@@ -1044,11 +1048,11 @@ static int tree_cut(struct ext2_mount *em, struct ext2_node *n, uint32_t from, u
         put[i] = was;
         put[i++].count = first - was.index;
     }
-    if (end < was.index + was.count) {
+    if (*to < last) {
         put[i] = was;
         put[i].index = end;
-        put[i].phys += end - was.index;
-        put[i++].count -= end - was.index;
+        put[i].phys = stop;
+        put[i++].count = last - end;
     }
     tree_edit_make(&c, put, i, 1);
     *to = first;
