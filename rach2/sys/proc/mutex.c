@@ -162,16 +162,15 @@ static unsigned int osq_wait_next(volatile unsigned int *tail, struct osq_node *
 
 /**
  * Take the head of `m`'s queue of spinners: 1 once the caller is the one
- * spinner that tries the lock word, or 0 when it should sleep instead,
- * having left the queue, as Linux's osq_lock (osq_lock.c:91-210). A queued
- * spinner waits on its own place and reads neither the lock word nor the
- * holder, so the spinners behind the head touch no line the holder writes;
- * it leaves when the processor ahead is preempted by its hypervisor or the
- * caller must give way, a claim of the big lock it holds among the reasons
- * (`sched_spin_on`), and the head that finds the holder asleep passes the
- * queue on and leaves too. The place ahead is unlinked in Linux's three
- * steps: take back its pointer to this one, wait for the one behind or
- * become the last, and link the two.
+ * spinner that tries the lock word, or 0 when it should sleep instead, having
+ * left the queue, as Linux's osq_lock (osq_lock.c:91-210). A queued spinner
+ * waits on its own place and reads neither the lock word nor the holder, so the
+ * spinners behind the head touch no line the holder writes; it leaves when the
+ * processor ahead is preempted by its hypervisor or the caller must give way
+ * (`sched_spin_on`), and the head that finds the holder asleep passes the queue
+ * on and leaves too. The place ahead is unlinked in Linux's three steps: take
+ * back its pointer to this one, wait for the one behind or become the last, and
+ * link the two.
  */
 static int osq_lock(struct mutex *m)
 {
@@ -241,8 +240,8 @@ static void osq_unlock(struct mutex *m)
  * (kernel/locking/mutex.c:441-510). A hold is often shorter than a sleep and
  * a wake, which for a halted processor costs an interprocessor interrupt.
  * The spinner tries the word whenever it changes, and gives up when the
- * holder sleeps, is preempted by its hypervisor or waits for the big lock
- * the spinner holds, or when the spinner must give way (`sched_spin_on`).
+ * holder sleeps or is preempted by its hypervisor, or when the spinner must
+ * give way (`sched_spin_on`).
  * Only a thread that no interrupt switches spins, since its queue's place
  * is its processor's (`sched_spin_pinned`).
  */
@@ -506,15 +505,14 @@ static unsigned int state_change(struct rwsem *s, unsigned int clear, unsigned i
 #define RWSEM_SPIN_BLIND 5
 
 /**
- * Spin for `s` a short time: 1 once no bit of `busy` is set in its state,
- * for the caller to try it, or 0 for the caller to sleep. A page fault or an
- * mmap holds its regions' lock for less than a sleep and a wake take. The
- * spin ends early when the writer that holds `s` does not run on another
- * processor or the caller must give way, a claim of the big lock it holds
- * among the reasons (`sched_spin_on`). Readers leave no record, so one that
+ * Spin for `s` a short time: 1 once no bit of `busy` is set in its state, for
+ * the caller to try it, or 0 for the caller to sleep. A page fault or an mmap
+ * holds its regions' lock for less than a sleep and a wake take. The spin ends
+ * early when the writer that holds `s` does not run on another processor or the
+ * caller must give way (`sched_spin_on`). Readers leave no record, so one that
  * sleeps with `s` costs a waiter the whole spin. Only a thread that no
- * interrupt switches spins, and with interrupts on, since the holder may
- * wait for this processor to drop its translations.
+ * interrupt switches spins, and with interrupts on, since the holder may wait
+ * for this processor to drop its translations.
  */
 static int rwsem_spin(const struct rwsem *s, unsigned int busy)
 {

@@ -1010,7 +1010,7 @@ static void vp_let_go(struct virtio_pci *vp, int *use)
 
 /** The driver has let go of `d`: a record the unbind is done with is freed
  * now, any other stays for the next driver or the unbind's end; `put` of
- * virtio.h. Needs no big lock. */
+ * virtio.h. */
 static void vp_put(struct virtio_dev *d)
 {
     struct virtio_pci *vp = vp_of(d);

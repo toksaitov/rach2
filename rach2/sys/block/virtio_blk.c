@@ -3,7 +3,7 @@
  * each device on the shared virtio core, a request queue on each of its
  * virtqueues, the polled and the interrupt-driven transfer, flushes,
  * discards and writes of zeroes, and a device that fails or is removed,
- * each disk under its queues' locks and never the big lock.
+ * each disk under its queues' locks.
  * `sys/block/Readme.md` describes the design.
  */
 

@@ -487,8 +487,7 @@ void ns_ids_release(process_t *p);
  * as Linux's exit_task_namespaces does; nothing for one that has dropped it.
  * From here on `ns_of` finds none of them for the thread, and `proc_mntns` and
  * its like answer with the first of each kind. May sleep, on the end of a
- * namespace whose last thread this was, which takes the big lock where it needs
- * it. */
+ * namespace whose last thread this was. */
 void ns_exit(process_t *self);
 
 /** Drop `p`'s reference to its PID namespace, at the end of its record,

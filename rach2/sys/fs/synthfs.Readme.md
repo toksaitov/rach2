@@ -255,8 +255,6 @@ A look-up, a `stat`, an open, a read, a listing and a `readlink` in `/proc` and 
 * a setting made of more than one word is written under a mutex, one write at a time: the real-time bandwidth's two (`sched_rt_sysctl`), the lockup detectors' (`watchdog_mutex`) and an address space's `oom_score_adj` (`oom_adj_mutex`), as in Linux;
 * the uevents are numbered and sent under `uevent_mutex`, so that a listener reads their numbers in order, as Linux's `uevent_sock_mutex` has it; `/proc/audio`'s report is made under a mutex, since it asks the codecs.
 
-`/proc/loop` and a loop device's `loop` directory take it only to release a device whose medium went (`loop_settle`). A write takes it for an attribute of a driver whose `store` is not marked. A link of `/proc` to an object, a process's `exe`, `cwd` and `root`, or a descriptor's, is read without it and followed under it (`walk_leaves_link`). No other write takes it. In `/dev` the terminals and the devices of the built-in table that keep no state of an open are opened, and all of that table's are found and their attributes read, without it; a device a driver registered and a listing of `/dev` or of a directory of its table take it, and what root made there has a lock of its own.
-
 ## Limits
 
 * The namespaces are fixed but for the directories and links made under `/dev`. Nothing else in them can be created, removed, renamed or given new times (`EROFS`), nor can a made entry be given new times; nothing can be executed (`EACCES`, `syscall_proc.c`). `/dev/shm` and `/dev/mqueue` are separate mounts, entered by name from `/dev` ([tmpfs.Readme.md](tmpfs.Readme.md), [../ipc/Readme.md](../ipc/Readme.md)).

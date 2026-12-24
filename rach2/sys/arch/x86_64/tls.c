@@ -387,7 +387,8 @@ int tls_entry_set(process_t *t, uint32_t entry, const struct user_desc *u)
     return 0;
 }
 
-/** Read the base of a TLS or LDT selector of `t`, under the big lock. */
+/** Read the base of a TLS or LDT selector of `t`, the LDT's in a hold of the
+ * address space, whose release alone frees the table (ldt.c). */
 uintptr_t tls_selector_base(const process_t *t, unsigned int sel)
 {
     unsigned int entry = sel >> 3;
