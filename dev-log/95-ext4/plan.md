@@ -155,7 +155,7 @@ A stream writes the files in its row and no other. It asks another file's owner 
 | H | **Groups, 64 bits, checksums, features:** descriptors of 64 bytes, flexible and uninitialized groups, the table of features | `ext2_super.c`, `ext2_inode.c`, `ext2_meta.c`, `ext2_alloc.c`, `ext2_check.c`, `ext4_csum.c` | 1,100 | the same |
 | I | **The rig:** cuts with three replays side by side, Linux as the writer, a disk that loses its cache, cuts inside a replay | `tests/system/ext2cut/`, `tests/system/ext4/` | 1,200 | Linux alone at first: its ext3 and ext4, cut and replayed by `e2fsck` |
 | J | **The system around it:** every place that says ext2, `mke2fs` profiles, images, installer, recovery with `tune2fs`, manual pages | `utils/`, `nix/`, `tools/image/`, `tools/flow/`, `krffs/manifests/`, `kernel.c`, `man/` | 700 | guests on ext2, then on each type as it comes |
-| K | **The change of the installed volumes** | `tools/lenovo/ext4move/` | 500 | Linux's tools and a volume of the shape of `/data`; needs nothing of ours |
+| K | **The change of the installed volumes** | `tools/lenovo/ext4move/` | 500 | Linux's tools and a volume of the shape of `/data`; needs nothing of ours until the starts in a guest |
 | L | **Blocks of 1 and 2 KiB:** the marks at each caller, the strict way | by leave of B, D, E and H, after they have landed | 600 | the cuts of the others on volumes of 1 and 2 KiB. Nothing waits for it |
 
 Each stream also writes its own host test, its own fuzzer and its part of the Readmes. The fuzzer comes with the first function that reads a disk.
@@ -200,54 +200,75 @@ Hours are guesses, from the last fix-up: 91,500 lines in the kernel and 39,000 i
 
 Read on the LENOVO on 24 December: `/data` is partition 6, 137 GiB with 106 used and 24 free, 1.26 of 2.24 million inodes. The root image is a file of 4 GiB on it, 1.1 used. Partition 3, the GNU root, is 48 GiB. Partition 5 and partition 7 are not touched.
 
-### Three ways for /data
+### The way: out to the external disk, back onto a new volume
 
-| | Time | If it fails in the middle | The way back |
-|---|---|---|---|
-| 1. The tools change it on the machine | the change itself was 12 s, below | the volume is in no defined state. The tools' undo file does not help after a cut: its index is written without a flush (`undo_io.c:469`), so the disk may have the change and not the old block | the whole copy, 106 GiB back |
-| 2. A new volume and a copy back | 106 GiB out and back over the network with 1.26 million files, hours | an empty or half full volume until it ends | the whole copy; hard links, attributes and times all depend on the copying program |
-| 3. **The tools change the copy, and the machine gets only the blocks that differ** | the copy out, 12 s, some 710 MiB back | the same blocks are written again, as often as needed, and the end is the same | the old bytes of the same blocks, 710 MiB, until the volume is first written |
+The owner's decision of 25 December: "External disk, use that one to copy and move".
 
-**The recommendation is the third.** The work of the tools happens on a copy, where Linux mounts it, `e2fsck` checks it and every file is compared before the machine is touched at all. What the machine then does is to write a list of blocks. That cannot half succeed: a cut in the middle is mended by writing the list again from its start.
+* **Set aside: a change in place.** The tools make it in 12 s on a volume of `/data`'s shape, 710 MiB written, every file the same afterwards. But a cut in the middle leaves the volume in no defined state, and the tools' undo file does not help, since its index is written without a flush (`undo_io.c:469`).
 
-**Measured on 24 December,** on the testing PC in memory, with Linux's e2fsprogs 1.47.2, on a volume made as the installer makes `/data`: 137 GiB, 2.24 million inodes, 1.26 million of them used, 13 GiB of data.
+**The new volume is made on the external disk and proven there, and only then moved.** The other form, a new empty volume on the machine that is filled file by file over the network, would leave the machine without its data for as long as that takes, and compare the files only at the end. In this form partition 6 is not written before a whole ext4 volume with every file has been compared, checked by Linux and started in a guest. The move is then a copy of blocks: a cut or a lost network costs one piece, which is sent again.
 
-| Step | Time |
+**What holds for the whole time:**
+
+* **Every start leads to recovery.** Recovery is the menu's saved default from the first step to the last; the menu was made for that (`mkdisk_grub.sh`, "A repair is not one boot"). Recovery starts from its own partition and runs in memory, so it does not need partition 6. The machine's own state is nowhere needed to go on.
+* **The Mac keeps the record.** A program there, `volmove`, moves pieces of 64 MiB over ssh and notes each with its sum once it is on the disk and has been read back. When it is started again it goes on after the last noted piece.
+* **The Mac stays awake** by `caffeinate`, which ends with the program. An external disk that is unplugged gives an error at the next write; the program stops, says so, and goes on from the record once the disk is back and holds the pieces it should.
+* **A lost network or a hung machine** ends the piece under way. The program tries it again for as long as it is let, and reports after four minutes.
+* **Nothing is asked of the owner in the middle,** and nothing starts before the owner has said when the machine is free, with the hours below in hand.
+
+### Step by step
+
+| | Step | Its check | If it stops here | The way back |
+|---|---|---|---|---|
+| 1 | Recovery becomes the saved default and is started. The other partitions stay as they are | recovery answers, its kernel reads ext4, partition 6 is not mounted | the machine is in recovery | the saved default as before, a restart |
+| 2 | **Out:** the whole partition 6, free blocks too, to one file on the external disk | the sum of the partition, taken while it is read; a second read of the partition gives the same; the file read back from the external disk gives the same; `e2fsck -fn` of the file is clean; a guest starts from it as in step 6, which proves the way back | partition 6 is not written; goes on at the piece | as step 1 |
+| 3 | **The list of the original,** from the image, mounted read-only by Linux in a guest on the Mac: for each name its type, rights, owner, size, times, link text, device numbers, extended attributes and ACLs, flags, holes, SHA-256 of its bytes, and which names are one file | the count of files is the superblock's | made again | as step 1 |
+| 4 | **The new volume,** a second file on the external disk of the partition's exact size: `mke2fs -t ext4` with the defaults, 4.5 million inodes (one for 32 KiB), the old label and UUID, the inode tables written out. Linux copies every file from the read-only image (`rsync -aHAXS --numeric-ids`) | step 3's list made from the new volume is the same in every column; `e2fsck -fn` is clean | the new file is made again | as step 1 |
+| 5 | **The root image** in it is made new as ext4 in the same way, as `root.ext4`, and takes the place of `root.ext2`, which stays in the first image | its own list, the same; `e2fsck -fn` | the same | as step 1 |
+| 6 | **A start in a guest** from the new volume, with our kernel, emulated on the Mac, on a throw-away layer over the file, and with no network at all | the system comes up to the login window, its health checks pass, `/data` is ext4 with its journal | nothing was written, not even to the new file | as step 1 |
+| 7 | **In:** the pieces of the new file that hold a used block, to partition 6, in rising order. The first piece, with the superblock, is overwritten with zeros and flushed before any other, and gets its bytes last | each piece read back from the disk after a flush; at the end the whole again, and `e2fsck -fn` in recovery | **partition 6 is not whole.** Its first piece is zeros, so nothing takes it for a volume, old or new. The machine is in recovery; goes on at the piece | step 2's image written back, the same way, some 28 minutes |
+| 8 | **A trial start** of the new root image (`bootctl rootimage`), recovery still the saved default | the login window, the health checks, no error in the log, the count of files | a restart leads to recovery | step 2's image, which lacks only what the trial wrote |
+| 9 | **The normal start:** the saved default is the system again | as every install's | the fallback on partition 3 | the image lacks what was done since; from here a fault is mended and not undone |
+
+* **Partition 3 goes first,** days before if the machine is free, by the same program and the same steps: 48 GiB, and its loss costs least. Between the two the system on `/data` is as it was. From then on the fallback is an ext4 system that has been started.
+* **Before all of it** the release's kernel is in both boot slots, the fallback and recovery. An older kernel refuses ext4.
+* **Not kept by a copy of files:** inode numbers, the time of a file's last change of state (`ctime`) and of its birth. Git reads its index again once for it. Whether anything on the volume remembers inode numbers, such as an overlay's `origin` attributes, is searched for in the rehearsal, on a list of the attributes' names alone.
+
+### Time and writes
+
+Measured on 25 December: 256 MiB from the LENOVO to the external disk in 3.1 s, 83 MiB a second with the ssh's start in it; the external disk writes 360 MiB a second. The network sets the pace.
+
+| Part | Minutes |
 |---|---:|
-| `e2fsck -fy -D -E bmap2extent`: every file on extents, directories hashed | 3.9 s |
-| `resize2fs -b`: 64 bits | 0.9 s |
-| `e2fsck -fy` | 0.9 s |
-| `tune2fs -O metadata_csum,metadata_csum_seed` | 2.8 s |
-| `tune2fs -O has_journal,orphan_file -J size=256` | 0.8 s |
+| Out, 137 GiB | 28 |
+| The second reads and the check | 15 |
+| The new volume, 106 GiB in 1.26 million files, on one disk (a guess) | 30 to 60 |
+| Both lists and their comparison (a guess) | 20 to 30 |
+| Two starts in a guest, emulated (a guess) | 30 |
+| In, 106 GiB | 22 |
+| Reading back, check, trial and normal start | 15 |
 
-* 181,814 blocks differed at the end, 710 MiB in 4,424 runs. `/data` has eight times the data, but the blocks that change are its tables, directories and maps, which follow the number of files.
-* **`orphan_file` leaves one wrong count,** 8 sectors in its own inode, which `e2fsck -fn` reports. `e2fsck -fy` afterwards mends it, and the check is then clean. So the last step is always that.
-* On a volume with a tenth of the files, 120,002 of them, everything was the same before and after by Linux's mount: names, rights, owners, times, links, attributes and every byte.
-* Not measured: the copy over the network, and the same steps on the external disk.
+**Some 3 to 3.5 hours for `/data`, and one to 1.5 for partition 3.** The machine is needed for the whole of it. The rehearsal replaces the guesses, and the owner gets the hours before a time is named.
 
-### The way, step by step
+* **It writes 106 GiB once on the LENOVO's disk** for `/data` and what partition 3 holds, and is therefore done once.
+* **The rehearsal is on the testing PC, in memory,** with a made-up volume of the same shape: 137 GiB in a sparse file, 1.26 million files with links, holes, ACLs and attributes, and 13 GiB of data, which is what memory has room for. All nine steps run in a guest whose disk loses its power at each write of step 7, whose network goes away in each step that uses it, and whose copy disk fails. `volmove` runs there as it will run on the Mac. No byte of the owner's goes there.
 
-1. **The readers first.** The release puts the new kernel into both boot slots, the fallback and recovery, with every volume still ext2. An older kernel refuses ext4, so nothing changes while one of them could be asked to start from it.
-2. **The copy.** From recovery, with nothing mounted: every used block of the volume goes to the external disk on the Mac. It never goes to the testing PC, since it holds the homes. A first round may run days before; the last sends only what differs, by a sum for each MiB, so that the machine is out of use for the shorter time. The copy is compared whole and is kept.
-3. **The change of the copy,** on a second copy beside it, with the five steps above. Then `e2fsck -fn`, a mount by Linux in a guest on the Mac, and every file compared with the first copy. Then the same volume in a guest with our kernel.
-4. **The list:** the blocks that differ, with their new bytes, their old bytes, and the sum of the whole volume before and after.
-5. **The writing,** from recovery. The menu's default is recovery until the end. The tool, `volpatch`, first reads the volume and compares its sum: a volume that is not the one that was copied is refused. It writes the list, flushes, reads the volume whole again and compares the second sum. After a cut the machine is in recovery, and the same command runs again.
-6. **The look before the first start:** `e2fsck -fn` and a read-only mount by the new kernel, names and sizes compared with the copy. Until now `volpatch` takes everything back.
-7. **The first start** with `/data` written. From here the way back is the copy, which lacks what was done since. That is why steps 3 and 6 come before it.
+### The copy
 
-### The order of the three
+* **It stays** on the external disk, in a dated directory of its own among the backups, until the owner says otherwise. No sweep touches it.
+* **Only programs read it,** to copy and to compare. Nobody opens a file of it, no list of names leaves its directory, and nothing of it goes to the testing PC.
+* **The files never lie loose there.** That file system ignores owners and rights, so they stay inside the images of the volumes.
+* **Room:** two files of at most 137 GiB and partition 3's two of at most 48, of 696 GiB free.
 
-1. **Partition 3** first, by the same steps. It is the volume whose loss costs least. It could be made new as our own build, but it holds the fallback's accounts, keys and network, which would have to be carried over; the same way for all three volumes is one way to prove.
-2. **The root image:** a copy of the file beside the old one, 4 GiB of the 24 free, changed in a guest as above, and named in the menu for one start (`bootctl rootimage`). The old file stays.
-3. **`/data`** last, with partition 3 and the root image already proven.
+### The root image
+
+It is a journal upon a journal. Its flush becomes an `fsync` of a file, which commits `/data`'s journal; the order holds, at a cost. The start of the desktop is measured with it in a guest at meeting 4. If it shows, the image goes without a journal of its own, in the strict way.
 
 A new installation is made as ext4 by the installer.
 
-**The root image is a journal upon a journal.** Its flush becomes an `fsync` of a file, which commits `/data`'s journal; the order holds, at a cost. The start of the desktop is measured with it in a guest at meeting 4. If it shows, the image goes without a journal of its own, in the strict way.
-
 ### Every place that says ext2
 
-A mount of an installed volume that names `ext2` is refused once the volume is ext4, and the machine does not start. So all of them choose by the superblock before step 2. Read at aa7334cee3, these name the type:
+A mount of an installed volume that names `ext2` is refused once the volume is ext4, and the machine does not start. So all of them choose by the superblock in the release that comes before the change. Read at aa7334cee3, these name the type:
 
 | Volume | Where |
 |---|---|
@@ -286,7 +307,7 @@ No proof of the first draft is dropped. They run sooner because they run side by
 | Errors of the disk | a failed write in the journal, in place and in the data |
 | Memory | a commit under shortage: what may not be written in place is bounded by a quarter of the journal, and reclaim passes over it |
 | Volumes without a journal | the 6,010 cuts of today, after hour zero and at the end, since the split moved their code |
-| The change of the volumes | on a volume of the shape of `/data` in a guest: `volpatch` cut at each write and run again; the way back cut at each write; a volume changed since the copy refused; a list with a wrong byte refused |
+| The change of the volumes | the rehearsal on a made-up volume of the shape of `/data`: all nine steps, the power lost at each write of step 7 and of the way back, the network lost in each step that uses it, the external disk lost, a wrong byte in a piece, a partition that changed after step 2; each time `volmove` goes on or refuses, and the lists are the same at the end |
 | What it costs | the starts, `names-scale.c`, an `fsync` beside a copy, the writes of a start of Steam, in the guest and once on the LENOVO |
 
 **The LENOVO's disk sees none of the cuts.** It gets the trial start, the starts of the programs, the counts of writes, and the change itself.
@@ -299,7 +320,7 @@ No proof of the first draft is dropped. They run sooner because they run side by
 * **Streams that do not fit together.** The interfaces are the manager's; a change to one is made by the manager in one commit that builds with every stream.
 * **A split that breaks today's order.** It is made by moving whole functions, with no line changed, and the cuts of today run on it.
 * **Two journals fill at once,** the image's and `/data`'s. The inner commit waits for the outer and never the other way round. The case is forced.
-* **`/data` changes between the copy and the writing.** `volpatch` refuses it by the sum.
+* **`/data` changes between the copy and the writing.** It is not mounted from step 1 to step 7, and `volmove` reads the partition's sum again before it writes the first piece.
 
 ## Left out
 
@@ -311,6 +332,6 @@ No proof of the first draft is dropped. They run sooner because they run side by
 
 * The milestone as it stands, with one review and one release at its end.
 * `data=ordered` as the default.
-* The change of the LENOVO's three volumes after the release, by the third way and in the order above, with a whole copy of each on the external disk first.
+* The change of the LENOVO's three volumes after the release, out to the external disk and back as above, partition 3 first, at a time the owner names.
 * ext4 for new installations.
 * Whether the Mac's three loops run.
