@@ -1,11 +1,12 @@
 # What the 68 MiB of a start of Steam are, and what holds them back on Linux
 
-[steam-writes.md](steam-writes.md) counted what a start of Steam writes up to its window: 68 MiB on ours and 0.45 on Linux. This page follows both to a minute after a `sync`, names every block, and adds an ext4 with its journal, for [issue #6897](https://github.com/toksaitov/rach2/issues/6897). Counted on 24 December 2026 on the thirteenth system's ext2, `later/sysfs-lists` d7bbb3b78, and on 77bdb7874, the same with the removed names kept in memory. No code was changed.
+[steam-writes.md](steam-writes.md) counted what a start of Steam writes up to its window: 68 MiB on ours and 0.45 on Linux. This page follows both to a minute after a `sync`, names every block, and adds an ext4 with its journal, for [issue #6897](https://github.com/toksaitov/rach2/issues/6897). Counted on 24 December 2026 on the thirteenth system's ext2, `later/sysfs-lists` d7bbb3b78, and on 77bdb7874, the same with the removed names kept in memory. The count changed no code; rule 1, which came of it, is measured below on `later/newest-image` f4e7fc2ba.
 
 * **The two counts had different ends.** Linux writes nearly all of it too, 30 to 36 s later: 16.4 MiB in all without a journal and 25.3 with one, where ours writes 80.1.
 * **Ours sends the same blocks again and again:** 4,793 different blocks in 17,523 writes of a block up to the window. Linux sends each once.
 * **With the removed names in memory 37 MiB are left, and 27 of them go in four calls** that wait for them. One `unlink` of Steam's own writes 16.4 MiB in half a second.
-* **11 of the 37 MiB are one block written many times in a row with nothing between.** They can go without a change of when anything is written, or in what order.
+* **11 of the 37 MiB are one block written many times in a row with nothing between.** They went without a change of when anything is written, or in what order: 26 MiB are left, and the start waits 430 ms for the disk in place of 1,050.
+* **Of the 26 some 2.6 are needed** for every file that was closed. The rest may wait for the write-back, by a sync that writes less than the whole device and three more rules.
 * **A journal does not cost the wait.** ext4 with its journal writes 11.6 MiB up to the window in 123 requests, and the start waits 3 ms for them.
 
 ## The count
@@ -75,32 +76,69 @@ With the removals in memory, up to the window. Without that change 7,673 writes 
 |---|---|---|---|
 | 1 | of a block's images only the newest that may go is written; the older ones are settled by it | no | nothing |
 | 2 | the removed names stay in memory (`later/removals-alone`) | yes | bring a removed file or empty directory back, whole |
-| 3 | a removal waits in memory behind the closed files, where it now writes them | yes | bring the removed file back, while the copy made before it is short or missing; never lose both |
+| 3 | a removal writes the closed files and nothing else, and waits in memory behind the names given before it, where it now writes the whole device | yes | bring the removed file or link back, while the name of the link's copy is missing; never lose both |
 | 4 | a freed number is given out again only once its free is on the disk; until then another is taken | yes | nothing new; the number stays marked as used until `e2fsck` frees it, as it can now |
 | 5 | a directory that goes takes its block along unwritten; what its names held is freed after the directory's own name is gone | yes | bring the directory back with some of its files, each whole |
 | 6 | a sync writes its own file only (`later/sync-set`) | yes | lose a file nobody synced, though another program has synced since |
 
-**What each is worth up to the window,** worked out from the record and not measured; the ms are the guest's:
+### Rule 1, measured
 
-| | Writes | MiB | ms |
-|---|---:|---:|---:|
-| with 2, as counted | 6,524 | 37.1 | 1,300 |
-| and 1 | 3,657 | 25.9 | 860 |
-| and 3 to 6 | some 400 | some 1.5 | some 100 |
+One start each, up to the window:
 
-* **Rule 1 stands alone.** A wait on an image is met by any later state of the block on the disk, so the write of the newest image that waits for nothing may take the place of the older ones, if these are let go only when it has ended. What a cut can leave is then a part of what it can leave now.
-* **Rules 3 to 5 are worth nothing without 6.** What they keep back goes with the next write of the whole device, and Steam's next `fdatasync` comes right after the `unlink`. The pause would only move back to where the tenth had it.
-* **The set of 2 and 6 alone does not end the pause.** Its record has the same `unlink`, 3,150 writes and 0.37 s, and the same bitmaps.
-* **All over the disk the floor is some 16 to 20 MiB a start,** Linux's own figure, since the new container has to be written once. So a start would wear the disk by a quarter of today's 80 MiB, not by a hundredth.
+| | With 2 | With 2 and 1 |
+|---|---:|---:|
+| writes | 6,524 | 3,593 |
+| MiB | 37.1 | 26.0 |
+| the disk's own time, ms | 1,269 | 626 |
+| some program waits for the disk, ms | 1,050 | 428 |
+| all wait for it, ms | 639 | 295 |
+| the long `unlink`: writes, MiB | 3,155, 16.5 | 1,063, 8.4 |
 
-**Advice.** Rule 1 first; it needs no choice between speed and safety. Rule 2 as proposed. For the rest a journal instead of rules 3 to 6: each of these is one more order between single blocks, of which [writes.md](writes.md) counts eight sets already, and ext4 shows that a journal gives a stricter promise for 123 requests and no wait.
+A wait on an image is met by any later state of the block on the disk, so the write of the newest image that waits for nothing takes the place of the older ones, which are let go only when it has ended. The images are written as before when a wait between them is not met, or its block still owes a flush. The power-cut cases `tree`, `names` and `again` pass, 5,480 cuts. A cut in the middle of one block's write can now mix sectors of states further apart; a disk that keeps a cache could do that before.
+
+### The others over rules 1 and 2
+
+Worked out from that record by `left.py`: a write of a rule that waits is taken out and goes with the next write of the whole device. The *narrower sync* writes its own file, every file closed before it and what those wait for, in place of the whole device; the removal of a last name and a rename use the same list.
+
+| Rules that wait | With today's sync, MiB | With the narrower sync, MiB |
+|---|---:|---:|
+| none | 26.0 | 13.3 |
+| 3 | 24.4 | 13.3 |
+| 4 | 22.1 | 5.8 |
+| 5 | 22.4 | 9.6 |
+| 3, 4 and 5 | 16.9 | 2.1 |
+
+* **Rules 4 and 5 pay also without the narrower sync,** by 3.9 and 3.7 MiB: a bitmap that three calls write goes once, and the block of a directory that has gone never.
+* **Rule 3 needs it.** Steam's next `fdatasync` comes right after the `unlink` and would write what it kept.
+* **Rule 6 is not needed.** Over the narrower sync it would save half a MiB more, and lose a closed file that another program's sync saves now.
+* **What the narrower sync leaves for the write-back** is no regular file that was closed, but a new symbolic link, an empty directory, and the last bytes of a file still open. ext2, and ext4 without a journal, leave the same (`ext4_fsync_nojournal`, fs/ext4/fsync.c:82); a journal's commit takes the first two along.
+* **Rule 4 is Linux's too.** Without a journal ext4 passes over an inode freed in the last minute, or in the last six while its block is dirty (`recently_deleted`, fs/ext4/ialloc.c:672-733), and so is rule 5: `ext4_forget` drops the dirty mark of a block that is freed (fs/ext4/ext4_jbd2.c:268-294).
+
+**What the long `unlink` must write,** recorded with two throwaway kernels over rule 1:
+
+| | Writes | MiB |
+|---|---:|---:|
+| rule 1 | 1,063 | 8.4 |
+| and a list of 256 closed files in place of 8 | 1,056 | 8.4 |
+| the closed files, and the names given before | 880 | 6.1 |
+| of these, the closed files | 150 | 0.8 |
+
+* **The length of the list is not the cause.** `closed_write` writes a closed file's part of its block of inodes alone, and gives up when the block has an older image; then the whole device goes. In a new container each such block has one. It is enough to write that block with what it waits for (`bcache_sync_block_ordered`), as the third row does.
+* **The names are the container's symbolic links.** They must be on the disk before the removal, so that a link copied and its source removed are not both lost, but not before the call returns. So the removal may wait in memory behind them, when the closed files go at once: a removal that wrote nothing would take from a new file the save it has now.
+* **The estimate counts 85 blocks for these files, and 150 went.** So it is the least: with the measured figure the last column's 13.3, 5.8 and 2.1 are 13.7, 6.2 and 2.6.
+
+**All over the disk the floor is some 16 to 20 MiB a start,** Linux's own figure, since the new container has to be written once. So a start would wear the disk by a quarter of the thirteenth's 80 MiB, not by a hundredth.
+
+**Advice.** Rules 1 and 2 as they are; rule 5 next, which pays by itself; then the narrower sync with 3 and 4 as one change.
 
 ## How it was counted
 
-`iolog.py` gives a kernel a log of its requests with their callers, `record.sh` records the start in the guest on either kernel, `names.sh` asks `debugfs` afterwards which inode has each written block, and `record.py` makes the tables. They are in `steam-writes/`.
+`iolog.py` gives a kernel a log of its requests with their callers, `record.sh` records the start in the guest on either kernel, `names.sh` asks `debugfs` afterwards which inode has each written block, `record.py` makes the tables, and `left.py` the estimate. They are in `steam-writes/`.
 
 ## Not known
 
 * One record of each, but for Linux without a journal, which has two, 16.4 MiB both. Times are a disk's in memory beside other work on the host; only counts carry over.
 * The record of rules 2 and 6 together, `later/sync-set` 6063e3b7f, has no window: the desktop lost it, a known fault that has nothing to do with the disk (#6881). So it is not in the first table. In its first 5.4 s it wrote 43 MiB, some 6 of them of files gone at the end, which the others wrote after the window.
 * What rule 1 saves on the LENOVO.
+* Whether the web helper's file of 4 MiB was closed when a sync wrote it. If so the 2.6 MiB are 6.6.
+* The window with rule 1 came at 5.7 s against 5.3, one start each on a busy host, which says nothing of either.
