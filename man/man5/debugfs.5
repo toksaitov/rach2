@@ -1,4 +1,4 @@
-.Dd December 20, 2026
+.Dd December 24, 2026
 .Dt DEBUGFS 5
 .Os
 .Sh NAME
@@ -130,98 +130,30 @@ NAME: VALUE
 fences:
 --------------
 .Ed
-.It Pa bkl/calls
+.It Pa calls
 Mode 0644.
-The kernel's own counts of its entries and the big lock, a Rach2
+The kernel's own counts of its entries, a Rach2
 file with no Linux counterpart: a header, then a line for each system call
-by its number, each entry vector by its number, the takes after an idle
-wait and after a switch, the latter by the system call slept in, each
-kernel thread by its pid, with its name last, and each
+by its number, each entry vector by its number and each
 .Xr ioctl 2
 request by its number in hex, with any count:
 .Bd -literal -offset indent
-kind number calls wall_us holds held_us wait_us
-syscall 16 1200 5400 1200 3100 900
-vector 32 800 0 800 120 40
-ia32 54 300 900 300 700 100
-take 1 0 0 700 9800 2100
-slept 0 0 0 450 6300 1300
-kthread 118 0 0 400 900 300 ki915
-ioctl 0xc0406469 600 4100 600 2500 700
+kind number calls wall_us
+syscall 16 1200 5400
+vector 32 800 0
+ia32 54 300 900
+ioctl 0xc0406469 600 4100
 ioctl_lost 0
 .Ed
 .Pp
 .Ar calls
 counts a system call at its return and an interrupt or exception at its
-entry, whether or not it takes the lock, each processor on counts of its
-own, which a read sums;
+entry, each processor on counts of its own, which a read sums;
 .Ar wall_us
-is a system call's time from before its entry chose the lock to its
-return, its waits for the lock and its sleeps included, counted only with
+is a system call's time from its entry to its return, its sleeps
+included, counted only with
 .Ql rach2.cycleaccount
-on the kernel's command line and 0 without it;
-.Ar holds
-and
-.Ar held_us
-are the holds of the lock that the entry began, from the take to the
-give-back, as the lines
-.Ql bkl_hold_entry
-of
-.Pa /proc/stat
-count them: those of an entry that took the lock, and those a call or an
-interrupt that runs without it took, charged to the entry the thread was
-in;
-.Ar wait_us
-is the time those holds waited for the lock first.
-The lines
-.Ql take 0
-and
-.Ql take 1
-count the holds a thread takes again after an idle wait and after its
-switch, which have no calls.
-The switch lets the lock go and the thread takes it back when it runs
-again, whatever entry it is in, so
-.Ql take 1
-counts a system call's hold after each sleep.
-A
-.Ql slept
-line divides
-.Ql take 1
-by the system call the thread slept in, by its number, with no calls and
-no wall time: the rest of a call under the big lock after its sleeps.
-Its holds count under
-.Ql take 1
-too.
-A
-.Ql kthread
-line counts a kernel thread's own holds, those it takes outside any
-interrupt or exception it is in: those it takes in its code, and those it
-takes back after a sleep or an idle wait it began with the lock; a thread
-starts without the lock and has no line while it takes none.
-They count there alone, not under
-.Ql take
-or
-.Ql vector 0
-as well, so the lines of the file, the
-.Ql slept
-and
-.Ql ia32
-lines aside, never count one hold twice.
-The processors' idle tasks count together, as one line named
-.Ql idle .
-The kernel threads named are the first 32 to take the lock since the last
-zeroing; the holds of any after them count under
-.Ql take
-and
-.Ql vector 0 .
-The line
-.Ql vector 0
-counts, beside the divide error, the holds begun in no entry other than
-after a switch: those of a thread in no entry that takes the lock again
-after a run of a
-.Xr kvm 4
-guest, after another processor's claim or at a processor's start, and those
-of a thread that ends, whose call is over by then.
+on the kernel's command line and 0 without it.
 A system call numbered 512 or more counts as 512, a call of the i386 ABI
 under its own number.
 On x86-64 an
@@ -241,14 +173,6 @@ request for which none of the 32 slots its hash names is free or its own
 count in
 .Ql ioctl_lost ,
 which can count while most slots are free.
-The block layer takes no big lock: each disk driver serializes on locks
-of its own, and the AHCI, NVMe and ATA interrupts run without it.
-Two drivers take it under the block layer.
-USB storage does not: it leaves a submitted request in its intake and
-wakes the USB thread, kusbd, which starts it under the lock.
-A loop device takes it around each operation of the file system its
-backing file is on, as a descriptor's call does, except a read of a file
-system that reads without it.
 A write of anything zeroes the counts.
 A write of
 .Ql thread TID ,
@@ -256,8 +180,8 @@ or of
 .Ql thread NAME
 with a name of up to 15 bytes that is not all digits, also has the file
 count from then on only what the thread with that ID, or each thread of
-that name, does: its calls, its interrupts and exceptions, and the holds
-it takes; any other write counts every thread again.
+that name, does: its calls, and its interrupts and exceptions; any other write
+counts every thread again.
 While a thread is chosen the file ends with its lines:
 .Bd -literal -offset indent
 thread wined3d_cs
@@ -284,17 +208,16 @@ numbered as the
 lines are, and, for a sleep in an
 .Xr ioctl 2 ,
 by its request as well.
-.It Pa bkl/profile
+.It Pa profile
 Mode 0644.
-A profile of the kernel under the big lock, a Rach2 file: each processor's
-scheduler tick that finds the processor holding the lock takes a
+A profile of the kernel, a Rach2 file.
+Once a write has started it, each processor's
+scheduler tick that finds the processor in kernel mode outside an
+idle halt takes a
 sample of the instruction it stopped and the three return addresses above
 it, from the frame chain, 0 past its end, with the entry the running
-process is in; in the whole-kernel mode, which a write of
-.Ql kernel
-chooses, every tick that finds the processor in kernel mode outside an
-idle halt takes one, with or without the lock: its innermost system call, interrupt or exception, as
-.Pa bkl/calls
+process is in: its innermost system call, interrupt or exception, as
+.Pa calls
 names it,
 .Ql ioctl
 and the request for an
@@ -317,234 +240,16 @@ ioctl 0xc0406469 0xffffffff8024b1d0 0xffffffff80250c44 0xffffffff8024e9a8 0xffff
 .Ed
 .Pp
 The kernel's symbol table names the functions.
-A write zeroes the profile and chooses its mode: the whole kernel for a
-write that begins with
-.Ql kernel ,
-only while the thread whose ID follows it after a space runs, as in
+A write zeroes the profile.
+One that begins with
+.Ql kernel
+starts it, only while the thread whose ID follows after a space runs, as in
 .Ql kernel 791 ,
-if one does, and the big lock's holds for any other.
+if one does; any other stops it.
 A thread ID above 2147483647, or a write whose first 24 bytes end inside
 the ID, fails with
 .Er EINVAL
 and leaves the profile as it was.
-.It Pa bkl/long
-Mode 0644.
-The latest interrupt sample of each of the last 32 holds of the big lock
-sampled at 16 ms or older, oldest first, from a nested interrupt or from
-the tick.
-The header names the columns:
-.Bd -literal -offset indent
-clock_us age_us steal_us gap_us cpu pid comm vector syscall pc[8]
-.Ed
-.Pp
-The first two are the sample's TSC timestamp and the hold's age,
-converted to microseconds at the calibrated invariant TSC rate.
-The timestamp uses the same clock as
-.Pa /proc/audio Ns 's
-service clock-us, not uptime.
-Without calibration there are no records.
-.Ar steal_us
-is the time the host took the processor from the guest since the hold
-began, by KVM's steal-time record, and 0 without one;
-.Ar gap_us
-is the hold's longest stretch so far without a tick, which the tick's
-period of 4 ms bounds while interrupts are on and the host runs the
-processor.
-The next columns name the processor, the interrupted thread (0 for none),
-its command (a dash for none, spaces and nonprinting characters replaced
-by question marks), and the hold's entry as
-.Pa bkl/calls
-charges the hold: its vector and system call number, -1 for none, or
-.Ql take 0
-for a take after an idle wait and
-.Ql take 1
-for a take after a switch, in the same two columns.
-The eight hexadecimal PCs are the interrupted instruction and its
-callers, zero after the end of the bounded kernel-stack walk.
-Later interrupts during a hold replace its sample.
-A hold that ends without an interrupt can leave no sample.
-.Pp
-After the ring, a line
-.Ql ticks N lost M
-counts the ticks that found a hold of 16 ms or older and those the
-profile had no slot for, and under the header
-.Ql count comm pc[8]
-each slot of the profile gives the ticks with the same eight PCs and the
-command of the first.
-A read snapshots the ring and the profile once, before rendering them.
-A write empties both; a hold already under way can be sampled again.
-A write also has every later hold read the processor's cycle
-counter where it first enters reclaim or swap work, which bounds the
-running time that
-.Pa mem_lock
-gives.
-.It Pa bkl/trace
-Mode 0600.
-The scheduler's wakes of threads off the processor, selections and
-resumptions, and the big lock's completed outer holds and their waits,
-on the guest's time-stamp counter.
-A write of
-.Ql start
-allocates and empties a buffer of 524288 records and starts recording.
-.Ql start TID
-limits the trace to a positive decimal thread ID.
-It also records that thread's completed system calls when the kernel
-was booted with
-.Ql rach2.cycleaccount .
-A write of
-.Ql stop
-stops recording for a read, and
-.Ql clear
-stops recording, discards the records and frees the buffer.
-A read or another start while recording fails with
-.Er EBUSY .
-.Pp
-The binary header is four little-endian 32-bit words: version (1), record
-count, count of events lost to a full buffer and a reserved zero.
-Next come two anchors, one at start and one at stop.
-Each is three little-endian 64-bit words: the cycle count before the
-monotonic clock reading, the count after it, and the monotonic nanoseconds.
-.Pp
-Each 40-byte record has three 64-bit words for the event timestamp, the
-hold or call's start and the hold's wait in cycles; three 32-bit words for the guest thread
-ID, the signed system call number and a kind-specific argument; a 16-bit
-interrupt vector and one byte each for processor and record kind.
-Kind 1 is a wake, kind 2 a selection (its argument is the outgoing thread
-ID), kind 3 a resumption, and kind 4 a lock hold (its argument is the ioctl
-request if known, or zero).
-Kind 5 is a completed system call, with the end timestamp and no wait
-or argument.
-For a hold, the thread ID is that of the thread at acquisition and the
-event timestamp is the end; the wait spans the cycles preceding its start.
-The vector and system call are the entry the hold is charged to, as in
-.Pa bkl/long .
-The buffer stops accepting records when full.
-Cross-processor records may appear out of timestamp order.
-.It Pa bkl/tick
-Mode 0644.
-The parts of the timer tick, a Rach2 file: for each part, the ticks that
-ran it, summed over the processors, their time in time-stamp counter cycles
-and in microseconds, and the longest in microseconds.
-None of them takes the big lock.
-The first line is
-.Ql part calls cycles us max_us ,
-and a line follows for each part, in the order the tick runs them:
-.Ql clock ,
-.Ql account ,
-.Ql hda ,
-.Ql block_lag ,
-.Ql block_request ,
-.Ql speaker ,
-.Ql i915 ,
-.Ql vkms ,
-.Ql vblank ,
-.Ql usb ,
-.Ql load ,
-.Ql netdev ,
-.Ql netconsole ,
-.Ql ath9k ,
-.Ql tcp ,
-.Ql ip_frag ,
-.Ql ip6 ,
-.Ql netlink ,
-.Ql ip_loop ,
-.Ql platform ,
-.Ql console ,
-.Ql klog ,
-.Ql rearm ,
-.Ql interrupt ,
-.Ql stale ,
-.Ql enter ,
-.Ql slice_end ,
-.Ql service ,
-.Ql sched ,
-.Ql count ,
-.Ql vdso ,
-.Ql gap
-and
-.Ql queue .
-.Pp
-.Ql clock
-is the count of the tick and the clock's pass, which the boot processor's
-tick makes, or another processor's when the boot processor's is late,
-and none while another processor is in it;
-.Ql account
-is the time charged to the process the tick interrupted, on every tick,
-with the signals of its timers of processor time;
-.Ql block_lag ,
-.Ql block_request
-and
-.Ql usb ,
-the lag device's answers, the block requests' deadlines and the look ten
-times a second for what a lost interrupt of a USB controller left, are the
-boot processor's, on each of its ticks; and
-.Ql speaker
-is the wake of the log's readers, on every tick, and the end of a
-speaker's tone.
-.Ql hda ,
-.Ql i915 ,
-.Ql vkms
-and
-.Ql vblank
-are timers' runs: of the sound, of the i915's release of forcewake, of the
-virtual display and of the CRTCs without a vblank interrupt.
-Each runs on the processor that started it, only while something waits
-for it.
-.Ql load ,
-the timers of the load average, of the samples of the pressure and of the
-watch over free memory, on whatever processor each runs;
-.Ql platform ,
-the ATA drives' waits, by the boot processor's tick while a transfer is under
-way, and the timers of the watchdog, of a touchpad and of the PS/2 keyboard's
-commands; the kernel's other services, from
-.Ql netdev
-to
-.Ql console ,
-by a timer of each;
-.Ql klog ,
-the log records kept where they were made, on every tick that finds some; and
-.Ql rearm ,
-the boot processor's question to the services without a timer of their own
-when they are next due, at each idle entry and after each of their passes.
-A service runs only while something waits for it, and
-.Ql netdev
-and
-.Ql ath9k
-ten times a second while interrupts announce all their devices do.
-.Pp
-The last ten rows count each interrupt of the local timer, on every
-processor, and their time lies partly in the rows above:
-.Ql interrupt
-is one that served something, from the kernel's entry to the end of its
-handler;
-.Ql stale
-one that served nothing;
-.Ql enter
-the part before its handler, in which the kernel reads the clock and sets
-the timer's next time;
-.Ql slice_end
-the handler of one that came for the end of a thread's slice alone;
-.Ql service
-the run of the boot processor's services by their timer, with those under
-the lock, which lies in
-.Ql queue ;
-and
-.Ql sched
-the scheduler's part of a tick.
-.Ql count ,
-.Ql vdso
-and
-.Ql gap
-are the three parts of the clock's pass, wherever it is made: the count
-of the ticks, the vDSO's clock and the time since the last pass; and
-.Ql queue
-is the part of an interrupt that runs the timers of the processor's tree:
-the sleepers', the programs' and those that the kernel's own parts have
-started.
-The microseconds are 0 without an invariant time-stamp counter; the cycles
-are not.
-A write of anything zeroes the counts: each processor zeroes its own at
-its next tick, and a read counts them as zero until then.
 .It Pa lockdep/inject
 Mode 0600, only in the kernel built with
 .Ql make rach2-lockdep .
@@ -882,48 +587,6 @@ given back; WRITTEN the dirty entries written back; FRUITLESS the passes
 that gave nothing; SKIPPED the passes not made because the source had
 not changed since a pass that gave nothing; and TIME_US the microseconds
 spent in its passes.
-.It Pa mem_lock
-Mode 0444; a Rach2 file with no Linux counterpart.
-The longest completed outer holds of the big lock that included reclaim
-or swap work, since boot, after a header line, one line each for
-.Ql reclaim ,
-.Ql swap
-and
-.Ql high ,
-the reclaim that
-.Pa memory.high
-asks for a cgroup, which also counts under
-.Ql reclaim :
-.Bd -literal -offset indent
-work holds max_us last_site longest_site span_us vector syscall steal_us gap_us irq_us run_us run_held_us run_site run_from run_spin_us spin_us over run_acq_us run_mark_us
-.Ed
-.Pp
-Reclaim and swap take no big lock, so a count is of what takes it for
-itself, as the i915 shrinker does, or of an interrupt's work beside them.
-HOLDS counts the holds that included the work; MAX_US is the longest
-from take to release; LAST_SITE the source or operation last named in it;
-LONGEST_SITE and SPAN_US the longest stretch in one named site, or
-.Ql outside
-the named work, and its length; VECTOR and SYSCALL the entry that took the
-lock, as in
-.Pa bkl/long ;
-STEAL_US the host's steal time in the hold, GAP_US its longest
-stretch without a tick and IRQ_US the time its processor spent in
-interrupt handlers.
-RUN_US is the longest time the processor can have run the work in one
-hold: the lesser of the hold's time in named work and, for a hold of 16 ms
-or more once
-.Pa bkl/long
-has been written, the cycles of the processor's performance counter from
-the hold's first entry into named work to the release, less those it spun
-waiting for spinlocks, at the TSC's rate;
-RUN_HELD_US, RUN_SITE and RUN_FROM are that hold's length and its last and
-first named sites, and RUN_SPIN_US the counter's time it spun.
-SPIN_US is the most time any such hold spun waiting for spinlocks, and
-OVER the count of holds whose running time so bounded reached 16 ms.
-RUN_ACQ_US and RUN_MARK_US split the take of RUN_US's hold: from the
-lock's exchange to the hold's marks, and the marks themselves.
-Times are microseconds, and 0 without a calibrated invariant TSC.
 .It Pa zswap/
 The counts of zswap, the pool of compressed pages in front of swap
 .Pq Xr swapon 2 ,

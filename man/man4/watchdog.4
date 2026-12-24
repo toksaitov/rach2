@@ -1,4 +1,4 @@
-.Dd November 11, 2026
+.Dd December 24, 2026
 .Dt WATCHDOG 4
 .Os
 .Sh NAME
@@ -29,9 +29,8 @@ kernel thread
 .Ql watchdogd ,
 which runs at SCHED_FIFO priority 50, as Linux's does.
 The feed therefore stops when the kernel's timers stop, at a panic or when
-the processor that has this one hangs with its interrupts off, and also when watchdogd no longer
-runs, and when a feed falls due while the big lock has been held in one go
-for half the timeout, as by a kernel path that loops or deadlocks with it.
+the processor that has this one hangs with its interrupts off, and also when
+watchdogd no longer runs.
 The chipset then resets the machine after both stages of the timer,
 twice the timeout after the last feed.
 Before the first program starts, and in the kernel debug shell, the

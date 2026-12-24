@@ -1,4 +1,4 @@
-.Dd December 22, 2026
+.Dd December 24, 2026
 .Dt PROC 5
 .Os
 .Sh NAME
@@ -2254,96 +2254,6 @@ A sleep that ran its whole length is not counted.
 .It Li latency_timer_us
 Longest gap between two timer passes, which advance the tick count and fire
 the timeouts due, in microseconds.
-.It Li bkl_wait_us , bkl_wait_max_us
-Sum and longest acquisition of the big kernel lock, in microseconds since
-boot, measured by the processor's time-stamp counter.
-These include time when a hypervisor stopped a waiting processor.
-They are zero when no invariant counter was calibrated.
-.It Li bkl_wait_max_holds
-Outer holds completed between the start of the longest acquisition and its
-success, modulo 2^32, including a hold already in progress at its start.
-The count belongs to the same acquisition as
-.Li bkl_wait_max_us .
-It counts releases, including an idle drop, rather than distinct processors.
-.It Li bkl_wait_max_hold
-The last 32 of those completed holds, or all when fewer, oldest first:
-the entry, as for
-.Li bkl_hold_max_entry ,
-and the full hold time in microseconds, as for
-.Li bkl_hold_max_us .
-A hold already in progress when the acquisition began includes time before
-the wait, so these times need not sum to the acquisition time.
-.It Li bkl_hold_max_us
-Longest hold of the big kernel lock, from its take to its release, in
-microseconds since boot, measured by the same counter.
-.It Li bkl_hold_max_entry
-The kernel entry that made that hold, the one it counts under in
-.Li bkl_hold_entry ,
-printed as two numbers: its interrupt vector, 128 for a system call,
-and its system call number, \-1 when the entry was no system call.
-Where
-.Li bkl_hold_entry
-prints
-.Li syscall 4
-or
-.Li vector 32 ,
-this field prints
-.Li 128 4
-or
-.Li 32 \-1 ;
-a system call numbered 512 or above, which
-.Li bkl_hold_entry
-gathers under
-.Li syscall -1 ,
-prints its own number, or 512 when the hold was taken in such a call that
-runs without the big lock.
-Only
-.Ql take 0
-for a take after an idle wait and
-.Ql take 1
-for a thread's take after its switch read the same in both.
-The switch lets the big lock go, and the thread takes it back when it runs
-again, so a system call's hold after a sleep, a kernel thread's first hold
-and its holds after a sleep are
-.Ql take 1 .
-Vector 0 with \-1 is the divide error or a hold begun in no entry other
-than after a switch, such as a kernel thread's after it lets another
-processor's claim go first.
-.It Li bkl_hold_sample_us , bkl_hold_sample_pc
-The oldest hold of the big kernel lock that an interrupt on the holding
-processor has found, in microseconds since its take, and in hexadecimal the
-kernel instruction that interrupt stopped, followed by up to seven return
-addresses of its callers, read from the interrupted thread's kernel stack
-alone.
-A hold that keeps interrupts off is sampled only where it turns them on.
-.It Li bkl_hold_max_mark
-Five lines, one for each of 1, 2, 4, 8 and 16 seconds: the mark, then the
-first such sample past it in the longest hold, its age in microseconds and
-its instruction with callers; the age is 0 and the addresses absent when no
-interrupt came that late.
-.It Li bkl_hold_entry
-Up to 16 lines, one for each kernel entry that held the big kernel lock
-longest since boot, the longest first: the entry's kind,
-.Li syscall
-with its number,
-.Li vector
-with its interrupt vector, or
-.Li take
-with 0 for a take after an idle wait and 1 for a thread's take after its
-switch, then its holds and their sum in microseconds.
-A hold counts under the entry that took the lock, or under the entry the
-thread was in when it took the lock in a call or an interrupt that runs
-without it, up to the thread's next switch, idle wait or return to user
-mode; a hold begun after a switch counts under
-.Ql take 1
-whatever entry the thread is in, vector 0 counts the holds begun in no
-entry otherwise, as
-.Li bkl_hold_max_entry
-says, and
-.Li syscall -1
-gathers the system calls numbered 512 and above.
-The boot processor's start-up hold is not counted here or in
-.Li bkl_hold_max_us .
 .It Li latency_disk_us
 Longest block request from acceptance to completion, in microseconds.
 .It Li latency_diskwait_us
@@ -3402,14 +3312,10 @@ TimedWakeSum, the last wake, the wake with the longest total delay, and
 the sums of all completed wakes.
 A wake is completed at the thread's return to user mode, so a kernel
 thread's lines stay 0.
-Each of the latter three has eight microsecond columns:
-expiry to the servicing timer interrupt, that interrupt's wait for the
-big kernel lock after expiry, remaining timer work, run-queue wait,
-running toward the return to user mode, blocked again before that return,
-the queued CPU's waits for the big lock, and the returning thread's waits
-for the big lock.
-The last two are subsets of the queue and return columns.
-Only the first six are added for the total.
+Each of the latter three has five microsecond columns:
+expiry to the servicing timer interrupt, timer work, run-queue wait,
+running toward the return to user mode, and blocked again before that
+return; their sum is the total.
 The record ends just before the final register restore and return to
 user mode, and begins at the rounded deadline tick, after the wait is armed.
 The count and individual times wrap at 2^32; sums have 64 bits.
