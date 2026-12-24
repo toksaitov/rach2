@@ -785,7 +785,10 @@ int ext2_map_alloc(struct ext2_mount *em, struct ext2_node *n, uint32_t index, u
         return rc;
     }
     if (s.block == 0) {
-        rc = ext2_node_blocks_room(em, n) == 0 ? -EFBIG : ext2_alloc_block(em, s.hint, &b);
+        if (ext2_node_blocks_room(em, n) == 0) {
+            return -EFBIG;
+        }
+        rc = ext2_alloc_block(em, s.hint, &b);
         if (rc != 0) {
             return rc;
         }
