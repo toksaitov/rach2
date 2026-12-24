@@ -136,7 +136,8 @@ static void revoked_zap(struct drm_work *work)
     if (!drm_gem_object_get_unless_zero(&bo->shmem.base)) {
         return;
     }
-    paging_zap_device(&bo->shmem.base, 0, (uint32_t)(bo->shmem.base.size >> PAGE_SHIFT));
+    paging_zap_spaces(&bo->shmem.base.spaces, &bo->shmem.base, 0,
+                      (uint32_t)(bo->shmem.base.size >> PAGE_SHIFT));
     drm_gem_object_put(&bo->shmem.base);
 }
 
@@ -178,7 +179,8 @@ void vgpu_blob_pages_drop(struct virtio_gpu_device *vg, struct virtio_gpu_object
         return;
     }
     if (zap) {
-        paging_zap_device(&bo->shmem.base, 0, (uint32_t)(bo->shmem.base.size >> PAGE_SHIFT));
+        paging_zap_spaces(&bo->shmem.base.spaces, &bo->shmem.base, 0,
+                          (uint32_t)(bo->shmem.base.size >> PAGE_SHIFT));
     }
     /* The free ends the transport's revokes, so none queues the work after
      * the cancel. */
@@ -776,7 +778,8 @@ static void host_vm_put(void *obj)
     drm_gem_object_put((struct drm_gem_object *)obj);
 }
 
-static const struct vm_device_ops host_vm_ops = {host_vm_page, host_vm_put, NULL, 1, NULL, 0};
+static const struct vm_device_ops host_vm_ops = {
+    host_vm_page, host_vm_put, NULL, 1, drm_gem_object_spaces, 0};
 
 /**
  * The `mmap` of a blob of host memory, Linux's virtio_gpu_vram_mmap: the

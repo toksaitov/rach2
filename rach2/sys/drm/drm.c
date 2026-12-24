@@ -416,7 +416,7 @@ void drm_gem_object_zap(struct drm_gem_object *obj)
     struct drm_device *dev;
     int i;
 
-    paging_zap_device(obj, 0, (uint32_t)(obj->size >> PAGE_SHIFT));
+    paging_zap_spaces(&obj->spaces, obj, 0, (uint32_t)(obj->size >> PAGE_SHIFT));
     if (!buf) {
         return;
     }
@@ -428,7 +428,8 @@ void drm_gem_object_zap(struct drm_gem_object *obj)
         for (imported = drm_gem_object_next(dev, NULL); imported;
              imported = drm_gem_object_next(dev, imported)) {
             if (imported->import == buf) {
-                paging_zap_device(imported, 0, (uint32_t)(imported->size >> PAGE_SHIFT));
+                paging_zap_spaces(&imported->spaces, imported, 0,
+                                  (uint32_t)(imported->size >> PAGE_SHIFT));
             }
         }
         drm_dev_put(dev);
