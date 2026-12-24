@@ -2914,7 +2914,10 @@ static int vcon_due(void *arg)
 
 #ifndef RACH2_HOSTTEST
 /** khvcd: sleep until a device returns a control message, an hvc
- * terminal has bytes to move or a size is owed, then do it. */
+ * terminal has bytes to move or a size is owed, then do it, with a service
+ * point after each pass, as Linux's khvcd calls cond_resched: a waiter for the
+ * mutex that this processor is to run could not take it while there is always
+ * more to do. */
 static void vcon_thread(void)
 {
     arch_irq_enable();
@@ -2923,6 +2926,7 @@ static void vcon_thread(void)
         mutex_lock(&vcon_mutex);
         vcon_service();
         mutex_unlock(&vcon_mutex);
+        sched_service_point();
     }
 }
 
