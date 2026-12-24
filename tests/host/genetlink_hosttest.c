@@ -8,14 +8,14 @@
  * host-deps: rach2/sys/network/driver/netdev_room.c
  * host-deps: tests/host/compat/ip_tx_none.c
  * host-deps: rach2/sys/network/socket/sockfilter.c
- * host-deps: tests/host/compat/bkltimer_host.c
+ * host-deps: tests/host/compat/svctimer_host.c
  * host-deps: tests/host/compat/nd6_timer_none.c
  * host-deps: tests/host/compat/net_beside_none.c
  * host-deps: tests/host/compat/netdev_stats_host.c
  * host-deps: tests/host/compat/net_config_none.c
  */
 #include "../../rach2/sys/network/socket/netlink.c"
-#include "compat/bkltimer_host.h"
+#include "compat/svctimer_host.h"
 
 extern int printf(const char *format, ...);
 
@@ -913,11 +913,11 @@ static void link_policy_test(struct socket *route, struct socket *watch)
     check_link(watch, 1, 6, 1);
     carrier = 0;
     kernel_ticks += MS_TO_TICKS(100);
-    CHECK(bkl_timers_pass() == 1);
+    CHECK(svc_timers_pass() == 1);
     check_link(watch, 1, 2, 0);
     carrier = 1;
     kernel_ticks += 1000;
-    CHECK(bkl_timers_pass() == 1);
+    CHECK(svc_timers_pass() == 1);
     check_link(watch, 1, 5, 0);
     request[36] = 0;
     request[44] = 9;
@@ -937,7 +937,7 @@ static void link_gone_test(struct socket *watch)
 
     cards = 0;
     kernel_ticks += 1000;
-    CHECK(bkl_timers_pass() == 1);
+    CHECK(svc_timers_pass() == 1);
     n = (unsigned)take(watch);
     CHECK(n > 32 && get16(received + 4) == 17);
     CHECK((int)get32(received + 20) == card.index);
@@ -945,7 +945,7 @@ static void link_gone_test(struct socket *watch)
     CHECK(netlink_pending(watch) == -1);
     cards = 1;
     kernel_ticks += 1000;
-    CHECK(bkl_timers_pass() == 1);
+    CHECK(svc_timers_pass() == 1);
     n = (unsigned)take(watch);
     CHECK(n > 32 && get16(received + 4) == 16);
     drain(watch);
@@ -955,15 +955,15 @@ static void link_gone_test(struct socket *watch)
  * the next one to join starts it. */
 static void watch_stops_test(struct socket *watch)
 {
-    CHECK(bkl_timer_left(&watch_timer) == MS_TO_TICKS(100));
+    CHECK(svc_timer_left(&watch_timer) == MS_TO_TICKS(100));
     CHECK(netlink_setsockopt(watch, NETLINK_DROP_MEMBERSHIP, 1, 4) == 0);
     kernel_ticks += MS_TO_TICKS(100);
-    CHECK(bkl_timers_pass() == 1 && !watching);
-    CHECK(bkl_timer_left(&watch_timer) == -1);
+    CHECK(svc_timers_pass() == 1 && !watching);
+    CHECK(svc_timer_left(&watch_timer) == -1);
     CHECK(netlink_setsockopt(watch, NETLINK_ADD_MEMBERSHIP, 1, 4) == 0 && watching);
-    CHECK(bkl_timer_left(&watch_timer) == MS_TO_TICKS(100));
+    CHECK(svc_timer_left(&watch_timer) == MS_TO_TICKS(100));
     kernel_ticks += MS_TO_TICKS(100);
-    CHECK(bkl_timers_pass() == 1 && netlink_pending(watch) == -1);
+    CHECK(svc_timers_pass() == 1 && netlink_pending(watch) == -1);
 }
 
 /** Load the 64-bit word at `p`, in the host's order as netlink's are. */

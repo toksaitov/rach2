@@ -5,7 +5,7 @@
  * host-deps: rach2/sys/network/netconf.c rach2/sys/cmdline.c
  * host-deps: rach2/sys/network/route.c rach2/sys/network/driver/netdev_room.c
  * host-deps: rach2/sys/network/rule.c
- * host-deps: tests/host/compat/kheap_host.c tests/host/compat/bkltimer_host.c
+ * host-deps: tests/host/compat/kheap_host.c tests/host/compat/svctimer_host.c
  * host-deps: rach2/sys/tick.c rach2/sys/lib/kstd.c
  * host-deps: rach2/sys/network/ip6/addr6.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
@@ -39,7 +39,7 @@ extern void (*kheap_host_freeing)(void *p);
 #include "../../rach2/sys/network/ip6/route6.h"
 #include "../../rach2/sys/network/ip/ip.h"
 #include "../../rach2/sys/cmdline.h"
-#include "compat/bkltimer_host.h"
+#include "compat/svctimer_host.h"
 #include "../../rach2/sys/lib/kerrno.h"
 #include "../../rach2/sys/lib/kstring.h"
 #include "../../rach2/sys/klog.h"
@@ -971,18 +971,18 @@ static void timed_address_timer(void)
     NETDEV_ADDR4(nd, 0).valid_until = start + 300;
     netconf_lifetimes_start();
     kernel_ticks = start + 1;
-    CHECK(bkl_timers_pass() == 1 && !NETDEV_ADDR4(nd, 0).deprecated, "nothing ends at the start");
+    CHECK(svc_timers_pass() == 1 && !NETDEV_ADDR4(nd, 0).deprecated, "nothing ends at the start");
     kernel_ticks = start + 99;
-    CHECK(bkl_timers_pass() == 0, "the timer waits for the first end");
+    CHECK(svc_timers_pass() == 0, "the timer waits for the first end");
     kernel_ticks = start + 100;
-    CHECK(bkl_timers_pass() == 1 && nd->ip && NETDEV_ADDR4(nd, 0).deprecated,
+    CHECK(svc_timers_pass() == 1 && nd->ip && NETDEV_ADDR4(nd, 0).deprecated,
           "the timer deprecates the address");
     kernel_ticks = start + 299;
-    CHECK(bkl_timers_pass() == 0 && nd->ip, "the timer waits for the second end");
+    CHECK(svc_timers_pass() == 0 && nd->ip, "the timer waits for the second end");
     kernel_ticks = start + 300;
-    CHECK(bkl_timers_pass() == 1 && !nd->ip, "the timer deletes the address");
+    CHECK(svc_timers_pass() == 1 && !nd->ip, "the timer deletes the address");
     kernel_ticks = start + 100000;
-    CHECK(bkl_timers_pass() == 0, "no timer is left");
+    CHECK(svc_timers_pass() == 0, "no timer is left");
     kernel_ticks = start;
 }
 

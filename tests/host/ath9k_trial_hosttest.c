@@ -44,7 +44,7 @@
  * host-deps: rach2/sys/network/wireless/crypto/tkip.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/spinlock_host.c
- * host-deps: rach2/sys/lib/crc32.c tests/host/compat/bkltimer_host.c
+ * host-deps: rach2/sys/lib/crc32.c tests/host/compat/svctimer_host.c
  *
  * The machine is modelled where the driver meets it. A message is sent
  * while the chip raises an enabled cause with its interrupts on, as the
@@ -80,7 +80,7 @@
  */
 
 #include "ath9k_model.h"
-#include "compat/bkltimer_host.h"
+#include "compat/svctimer_host.h"
 #include "irq.h"
 #include "klog.h"
 #include "timer.h"
@@ -1455,7 +1455,7 @@ static void run_for(unsigned ms)
                         (void)ath9k_model_tx_complete(&model, q, NULL);
                 }
         deliver();
-        (void)bkl_timers_pass();
+        (void)svc_timers_pass();
         waited_since(start, "the look");
         run_work();
         station_run();

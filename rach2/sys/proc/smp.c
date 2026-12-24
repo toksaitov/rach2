@@ -280,8 +280,7 @@ static struct bkl_tally *bkl_tally[NR_CPUS] = {bkl_tally_boot};
  * count in. A read adds only the rows of the current generation, and a
  * processor whose rows are behind zeroes them before its next count, so no
  * processor writes another's rows, and a count that tested the filter in
- * the old generation lands in rows that no read adds, as `bkl_tick_gen`
- * does for bkl/tick. */
+ * the old generation lands in rows that no read adds. */
 static volatile uint32_t bkl_tally_gen;
 static volatile uint32_t bkl_tally_gens[NR_CPUS];
 
@@ -319,31 +318,6 @@ static struct mutex profile_mutex = MUTEX_INIT_NAMED("bkl_profile_mutex");
 static volatile int bkl_profile_whole;
 /* The thread the whole-kernel mode samples alone, by its ID; 0 for all. */
 static volatile uint32_t bkl_profile_tid;
-
-/* The tick's parts by row (`bkl_tick_charge`), in TSC cycles, kept by each
- * processor for its own ticks, which run without the big lock: a processor
- * writes its rows inside `seq`, odd while it writes, and zeroes them first
- * when `gen` is behind `bkl_tick_gen`, which a write of `bkl/tick` moves on,
- * so that no other processor writes them. The names `smp_tick_show` gives
- * the rows follow. */
-struct bkl_tick_count {
-    uint64_t cycles;
-    uint64_t max;
-    uint32_t calls;
-};
-struct bkl_tick_cpu {
-    volatile uint32_t seq;
-    volatile uint32_t gen;
-    struct bkl_tick_count rows[BKL_TICK_ROWS];
-};
-static struct bkl_tick_cpu bkl_ticks[NR_CPUS];
-static volatile uint32_t bkl_tick_gen;
-static const char *const bkl_tick_names[BKL_TICK_ROWS] = {
-    "clock", "account", "hda",       "block_lag", "block_request", "speaker",    "i915",
-    "vkms",  "vblank",  "usb",       "load",      "netdev",        "netconsole", "ath9k",
-    "tcp",   "ip_frag", "ip6",       "netlink",   "ip_loop",       "platform",   "console",
-    "klog",  "rearm",   "interrupt", "stale",     "enter",         "slice_end",  "service",
-    "sched", "count",   "vdso",      "gap",       "queue"};
 
 /* The probes an open-addressed table makes before it gives up. */
 #define BKL_PROBES 32
@@ -811,29 +785,6 @@ static void bkl_hold_end(struct percpu *cpu)
         k_memcpy(bkl_hold_early_cycles, bkl_early_cycles[c], sizeof(bkl_hold_early_cycles));
         k_memcpy(bkl_hold_early_pc, bkl_early_pc[c], sizeof(bkl_hold_early_pc));
     }
-}
-
-uint64_t bkl_tick_charge(int row, uint64_t start)
-{
-    uint64_t now = arch_cycles(), spent = now - start;
-    struct bkl_tick_cpu *mine = &bkl_ticks[arch_cpu_id()];
-    struct bkl_tick_count *c = &mine->rows[row];
-    uint32_t gen = bkl_tick_gen;
-
-    mine->seq++;
-    k_barrier();
-    if (mine->gen != gen) {
-        k_memset(mine->rows, 0, sizeof(mine->rows));
-        mine->gen = gen;
-    }
-    c->calls++;
-    c->cycles += spent;
-    if (spent > c->max) {
-        c->max = spent;
-    }
-    k_barrier();
-    mine->seq++;
-    return now;
 }
 
 /** This processor's tallies of the current generation, zeroed when they
@@ -1754,87 +1705,6 @@ int32_t smp_calls_store(void *data, const char __user *buf, uint32_t len)
         }
     }
     calls_start(kind, tid, word + sizeof(thread), n - sizeof(thread));
-    return (int32_t)len;
-}
-
-/** Add processor `c`'s rows to `sum`, read whole inside its `seq`, as
- * Linux's u64_stats_sync.h:22-24 reads a writer's counters; rows not yet
- * zeroed for the current generation count as zero. Interrupts are off, so
- * that this processor's own tick does not write while it is read. */
-static void tick_rows_add(int c, struct bkl_tick_count *sum)
-{
-    const struct bkl_tick_cpu *cpu = &bkl_ticks[c];
-    struct bkl_tick_count rows[BKL_TICK_ROWS];
-    uint32_t seq;
-    int row;
-
-    for (;;) {
-        seq = cpu->seq;
-        if (seq & 1u) {
-            arch_relax();
-            continue;
-        }
-        k_barrier();
-        if (cpu->gen != bkl_tick_gen) {
-            return;
-        }
-        k_memcpy(rows, cpu->rows, sizeof(rows));
-        k_barrier();
-        if (cpu->seq == seq) {
-            break;
-        }
-    }
-    for (row = 0; row < BKL_TICK_ROWS; row++) {
-        sum[row].calls += rows[row].calls;
-        sum[row].cycles += rows[row].cycles;
-        if (rows[row].max > sum[row].max) {
-            sum[row].max = rows[row].max;
-        }
-    }
-}
-
-int32_t smp_tick_show(void *data, char *buf, uint32_t cap)
-{
-    struct bkl_tick_count snap[BKL_TICK_ROWS];
-    struct bkl_text t;
-    uint32_t flags;
-    int row, c;
-
-    (void)data;
-    k_memset(snap, 0, sizeof(snap));
-    flags = kirq_save();
-    for (c = 0; c < NR_CPUS; c++) {
-        tick_rows_add(c, snap);
-    }
-    kirq_restore(flags);
-    t.buf = buf;
-    t.cap = cap;
-    t.len = 0;
-    text_str(&t, "part calls cycles us max_us\n");
-    for (row = 0; row < BKL_TICK_ROWS; row++) {
-        text_str(&t, bkl_tick_names[row]);
-        text_ch(&t, ' ');
-        text_dec(&t, snap[row].calls);
-        text_ch(&t, ' ');
-        text_dec(&t, snap[row].cycles);
-        text_ch(&t, ' ');
-        text_dec(&t, timer_cycles_us(snap[row].cycles));
-        text_ch(&t, ' ');
-        text_dec(&t, timer_cycles_us(snap[row].max));
-        text_ch(&t, '\n');
-    }
-    return (int32_t)t.len;
-}
-
-int32_t smp_tick_store(void *data, const char __user *buf, uint32_t len)
-{
-    uint32_t flags;
-
-    (void)data;
-    (void)buf;
-    flags = kirq_save();
-    bkl_tick_gen++;
-    kirq_restore(flags);
     return (int32_t)len;
 }
 

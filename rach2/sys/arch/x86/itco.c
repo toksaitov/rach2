@@ -338,7 +338,7 @@ static int itco_status(struct itco *t)
 #ifndef RACH2_HOSTTEST
 #include "board.h"
 #include "portio.h"
-#include "../../bkltimer.h"
+#include "../../svctimer.h"
 #include "../../fs/devfs.h"
 #include "../../fs/file.h"
 #include "../../mm/paging.h"
@@ -374,7 +374,7 @@ static void itco_feed_run(void);
 
 /* The feed's timer: started while the kernel feeds, and so never again once a
  * program has opened the device. */
-static struct bkl_timer feed_timer = OWN_TIMER_INIT(itco_feed_run, BKL_TICK_PLATFORM);
+static struct svc_timer feed_timer = SVC_TIMER_INIT(itco_feed_run);
 
 /** Read a TCO word at `reg` in the validated I/O window. */
 static uint16_t itco_rd(void *ctx, unsigned reg)
@@ -695,7 +695,7 @@ static void itco_feed_next(void)
     if (registered) {
         wait = itco_feed_wait(&watchdog, (uint32_t)kernel_ticks - feed_seen);
         if (wait != 0) {
-            bkl_timer_in(&feed_timer, wait);
+            svc_timer_in(&feed_timer, wait);
         }
     }
 }

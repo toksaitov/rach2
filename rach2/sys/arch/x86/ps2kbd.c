@@ -13,7 +13,7 @@
 #include "portio.h"
 #include "ps2kbd.h"
 
-#include "../../bkltimer.h"
+#include "../../svctimer.h"
 #include "../../evdev.h"
 #include "../../input.h"
 #include "../../klog.h"
@@ -158,7 +158,7 @@ static void kbd_run(void);
 /* The next step of the LED command or the probe that no byte from the keyboard
  * makes: a change of the LEDs to send, a byte the controller refused, an answer
  * that did not come. */
-static struct bkl_timer kbd_timer = OWN_TIMER_INIT(kbd_run, BKL_TICK_PLATFORM);
+static struct svc_timer kbd_timer = SVC_TIMER_INIT(kbd_run);
 
 /**
  * Write `byte` to the keyboard for the LED command or the probe, whose
@@ -302,7 +302,7 @@ static void reconnect_if_due(uint32_t now)
  * Any context. */
 static void kbd_leds_changed(void)
 {
-    bkl_timer_in(&kbd_timer, 1);
+    svc_timer_in(&kbd_timer, 1);
 }
 
 /**
@@ -533,7 +533,7 @@ static void kbd_next(void)
         return;
     }
     passed = (uint32_t)kernel_ticks - since;
-    bkl_timer_in(&kbd_timer, passed < wait ? wait - passed : 1u);
+    svc_timer_in(&kbd_timer, passed < wait ? wait - passed : 1u);
 }
 
 /**

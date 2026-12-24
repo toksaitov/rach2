@@ -12,7 +12,7 @@
  * listener, is a control block (`struct tcb`) from the kernel heap, on one
  * list. The socket layer opens, sends on and closes connections through the
  * calls below, each on a socket it has; `ip_rx` gives each segment
- * received to `tcp_rx`, and one timer (sys/bkltimer.h) runs at the first
+ * received to `tcp_rx`, and one timer (sys/svctimer.h) runs at the first
  * deadline any connection waits for, both with interrupts off.
  */
 

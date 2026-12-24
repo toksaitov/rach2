@@ -2018,7 +2018,6 @@ static uint32_t hh_wait_us(const struct hh_pcm *m)
  * the first that has something to do, or not when none runs. */
 static void hh_timer_run(struct hrtimer *timer)
 {
-    uint64_t start = arch_cycles();
     uint32_t first = 0, wait, flags;
     int k;
 
@@ -2036,7 +2035,6 @@ static void hh_timer_run(struct hrtimer *timer)
         hrtimer_start(timer, rtc_monotonic_ns() + (int64_t)first * 1000);
     }
     spin_unlock_irqrestore(&hh_slock, flags);
-    (void)bkl_tick_charge(BKL_TICK_HDA, start);
 }
 
 /** Take PCM 0's stream, /dev/dsp1's. */

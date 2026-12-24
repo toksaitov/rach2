@@ -5,7 +5,7 @@
  *
  * fuzz-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * fuzz-deps: tests/host/compat/kheap_host.c rach2/sys/arch/x86/pit.c
- * fuzz-deps: tests/host/compat/bkltimer_host.c
+ * fuzz-deps: tests/host/compat/svctimer_host.c
  * fuzz-deps: tests/host/compat/kirq_none.c tests/host/compat/spinlock_host.c
  * fuzz-deps: rach2/sys/network/net_hook.c rach2/sys/network/socket/address.c
  * fuzz-deps: rach2/sys/network/ip6/addr6.c

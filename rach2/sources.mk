@@ -39,7 +39,7 @@ C_SRC_SHARED = kernel.c \
     sys/ntp.c \
     sys/tick.c \
     sys/hrtimer.c \
-    sys/bkltimer.c \
+    sys/svctimer.c \
     sys/kbd.c \
     sys/mouse.c \
     sys/i2c.c \

@@ -3,7 +3,7 @@
  * on the host, with the Ethernet layer replaced by a recorder.
  *
  * host-deps: rach2/sys/lib/kstd.c rach2/sys/lib/kstring.c
- * host-deps: rach2/sys/lib/kctypes.c tests/host/compat/bkltimer_host.c
+ * host-deps: rach2/sys/lib/kctypes.c tests/host/compat/svctimer_host.c
  *
  * netconsole.c is compiled natively and driven through the same entry points
  * the kernel uses. This covers the cases the QEMU capture (`tests/run
@@ -434,7 +434,7 @@ void ip6_format(const uint8_t *a, char *out)
 }
 
 #include "../../rach2/sys/network/netconsole.c"
-#include "compat/bkltimer_host.h"
+#include "compat/svctimer_host.h"
 
 /* ------------------------------------------------------------------ */
 /* The test.                                                           */
@@ -460,7 +460,7 @@ static void nc_reset(void)
     nc_settle_ticks = 0;
     nc_settled = 0;
     nc_carrier_ticks = (uint64_t)NC_CARRIER_TIMEOUT * TICK_HZ;
-    bkl_timer_stop(&nc_timer);
+    svc_timer_stop(&nc_timer);
     nc_frames_start.begun = 0;
     nc_frames_start.up = 0;
     nc_frames_skipped = 0;
@@ -546,7 +546,7 @@ static void settle_rows(void)
     put_string("a\n");
     CHECK(frame_count == 0, "nor a line a tick before the settle time");
     host_ticks = 100 + nc_settle_ticks;
-    (void)bkl_timers_pass();
+    (void)svc_timers_pass();
     CHECK(frame_count == 1 && frame_len[0] == NETCONSOLE_HDR_LEN + 10 && nc_pending() == 0,
           "the try at the settle time sends what was held, with no later record");
 
@@ -557,8 +557,8 @@ static void settle_rows(void)
     put_string("again\n");
     CHECK(frame_count == 2 && nc_pending() == 0,
           "and a link that comes back is sent at once, with no settle");
-    (void)bkl_timers_pass();
-    CHECK(frame_count == 2 && bkl_timer_left(&nc_timer) == -1,
+    (void)svc_timers_pass();
+    CHECK(frame_count == 2 && svc_timer_left(&nc_timer) == -1,
           "and the timer sends nothing once the start is over, and stops");
 
     nc_reset();
@@ -574,12 +574,12 @@ static void settle_rows(void)
     netconsole_enable();
     put_string("x\n");
     host_ticks = nc_carrier_ticks - 2 * NC_START_POLL_MS;
-    (void)bkl_timers_pass();
+    (void)svc_timers_pass();
     CHECK(nc_frames_start.begun != 0 &&
-              bkl_timer_left(&nc_timer) == (int64_t)MS_TO_TICKS(NC_START_POLL_MS),
+              svc_timer_left(&nc_timer) == (int64_t)MS_TO_TICKS(NC_START_POLL_MS),
           "the start waits for carrier until its timeout, with a try every 10 ms");
     host_ticks = nc_carrier_ticks;
-    (void)bkl_timers_pass();
+    (void)svc_timers_pass();
     CHECK(nc_frames_start.begun == 0 && frame_count == 0,
           "and ends at the timeout, with the link still down");
     link_down = 0;
@@ -634,7 +634,7 @@ static void carrier_rows(void)
     CHECK(frame_count == 0, "a link down at the start holds the boot log");
     link_down = 0;
     host_ticks = 50;
-    (void)bkl_timers_pass();
+    (void)svc_timers_pass();
     CHECK(frame_count == 1 && nc_pending() == 0,
           "the timer sends it when the carrier comes back, with no later record");
 
@@ -645,10 +645,10 @@ static void carrier_rows(void)
     put_string("boot\n");
     link_down = 0;
     host_ticks = 50;
-    (void)bkl_timers_pass();
+    (void)svc_timers_pass();
     CHECK(frame_count == 0, "with a settle, the try that sees the carrier sends nothing yet");
     host_ticks = 50 + nc_settle_ticks;
-    (void)bkl_timers_pass();
+    (void)svc_timers_pass();
     CHECK(frame_count == 1 && nc_pending() == 0,
           "and the try at the settle's end sends it, with no later record");
 }

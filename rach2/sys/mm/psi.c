@@ -6,7 +6,7 @@
 #include "psi.h"
 
 #include "kheap.h"
-#include "../bkltimer.h"
+#include "../svctimer.h"
 #include "../fs/procfs.h"
 #include "../lib/rcu.h"
 #include "../lib/spinlock.h"
@@ -146,7 +146,7 @@ static process_t *marked;
  * state holds. Linux's psi_avgs_work stops as well once a period had no work
  * (kernel/sched/psi.c). Under `psi_lock`. */
 static void psi_sample(void);
-static struct bkl_timer sampler = OWN_TIMER_INIT(psi_sample, BKL_TICK_LOAD);
+static struct svc_timer sampler = SVC_TIMER_INIT(psi_sample);
 static enum { SAMPLER_OFF, SAMPLER_LAST, SAMPLER_ON } sampling;
 
 /** The smaller of `a` and `b`. */
@@ -293,7 +293,7 @@ static void psi_sample_start(void)
 {
     if (sampling != SAMPLER_ON && psi_held()) {
         sampling = SAMPLER_ON;
-        bkl_timer_in(&sampler, PSI_GROUP_TICKS);
+        svc_timer_in(&sampler, PSI_GROUP_TICKS);
     }
 }
 
@@ -831,12 +831,12 @@ static void psi_sample(void)
     now = counted_at;
     held = psi_held();
     if (held) {
-        bkl_timer_in(&sampler, PSI_GROUP_TICKS);
+        svc_timer_in(&sampler, PSI_GROUP_TICKS);
     } else {
         spinning = 0;
         sampling = sampling == SAMPLER_ON ? SAMPLER_LAST : SAMPLER_OFF;
         if (sampling == SAMPLER_LAST) {
-            bkl_timer_in(&sampler, PSI_FREQ + 1u);
+            svc_timer_in(&sampler, PSI_FREQ + 1u);
         }
     }
     spin_unlock(&psi_lock);

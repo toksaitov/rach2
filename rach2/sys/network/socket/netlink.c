@@ -5,7 +5,7 @@
  * caches and the sockets.
  */
 
-#include "../../bkltimer.h"
+#include "../../svctimer.h"
 #include "netlink.h"
 #include "sockfilter.h"
 #include "genetlink.h"
@@ -1759,7 +1759,7 @@ static int watching;
 
 /* The time of the next comparison, ten a second while a socket listens. */
 static void watch_run(void);
-static struct bkl_timer watch_timer = NET_TIMER_INIT(watch_run, BKL_TICK_NETLINK);
+static struct svc_timer watch_timer = NET_TIMER_INIT(watch_run);
 static int watch_timed; /* whether it is started; under net_lock */
 static struct nl_build watch_b;
 
@@ -2064,7 +2064,7 @@ static void watch_start(void)
     }
     if (!watch_timed) {
         watch_timed = 1;
-        bkl_timer_in(&watch_timer, MS_TO_TICKS(100));
+        svc_timer_in(&watch_timer, MS_TO_TICKS(100));
     }
 }
 
