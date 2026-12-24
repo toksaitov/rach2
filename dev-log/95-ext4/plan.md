@@ -1,106 +1,253 @@
-# 95 ext3 and ext4: the plan
+# 95 ext4: the plan
 
-Two milestones in one stack on the branch `milestone/95-ext4`: 95 is ext3, the journal; 96 is ext4, the format that Linux systems make today. Drafted on 24 December 2026, for approval. Nothing is built.
+One milestone on the branch `milestone/95-ext4`. It moves the installed system to ext4, with ext2 and ext3 as formats that Rach2 starts from, reads and writes as well. Drafted on 24 December 2026 and written new on 25 December, for two reviews and then for approval. Nothing is built.
 
-The journal is the cure for the order of writes that [writes.md](../94-big-lock/writes.md), chapter 1, asks for. That chapter proposed it "in ext3's form"; this plan takes the form whole, in Linux's own format, so that each volume can be read, repaired and written by Linux and by Rach2 in turn. A line of Linux below is of 6.12.115, a line of ours of master aa7334cee3.
+The first draft made ext3 a release of its own on the way. The journal is still the first need, but it is now built beside the rest and not before it. A line of Linux below is of 6.12.115, a line of ours of master aa7334cee3, a line of e2fsprogs of 1.47.4.
+
+## The owner's decisions
+
+"We want to migrate the system to ext4, still have solid boot and and general mount support for ext2 and ext3, build a solid parallelized plan, review with agy neon xhigh, and Astra xhigh, ensure maximum parallelism, maximum velocity, not at an expense of security and reliability though."
+
+Before it: "It is probably better to add ext3 and ext4 support, to be more robust and compatible with Linux systems."
 
 ## Goal
 
-* **A power cut leaves a volume as it was at one moment,** a few seconds back at most, with everything that `fsync` promised. The next mount needs no check of the whole volume: it replays the journal.
-* **Disks go both ways.** A disk that Linux made as ext3 or ext4 mounts and is written on Rach2; what Rach2 wrote, Linux's kernel mounts and its `e2fsck` finds clean. That holds after a clean unmount and after a pulled plug.
-* **Programs wait less.** `rename`, `unlink` and `rmdir` of linked files no longer wait for the disk in the call. Steam's start has 0.64 s of disk in it today ([starts-beside-linux.md](../94-big-lock/starts-beside-linux.md)); how much of it goes is measured, not promised.
+* **The installed system runs on ext4:** partition 3, the root image and `/data`.
+* **A power cut leaves a volume as it was at one moment,** a few seconds back at most, with everything that `fsync` promised. The next mount replays the journal and checks nothing else.
+* **Disks go both ways.** An ext2, ext3 or ext4 disk that Linux made is read and written on Rach2, and what Rach2 wrote Linux mounts and its `e2fsck` finds clean, after a pulled plug too.
+* **A machine starts from each of the three types:** the system and the fallback. Recovery, whose own root is in memory, checks and mounts each.
+* **Programs wait less.** `rename`, `unlink` and `rmdir` of linked files no longer wait for the disk in the call. How much of Steam's 0.64 s of disk goes is measured, not promised.
 
 ### Done, in figures
 
-* 95: the installed system runs on ext3 volumes. At every write of the load `runtime` of ext2cut, 6,000 cuts or more, the volume mounts, the replay by Rach2 and the replay by `e2fsck` give the same files and the same metadata, and `e2fsck -fn` is clean after either.
-* 95: a commit of git after `git gc` survives every cut. Today 24 of 3,680 cuts lose it. A program that syncs one of its files and not the others it names gets what Linux's ext3 gives it, by the same case run on both.
-* 95: a mount after a cut takes under a second on a volume with 200,000 files in the guest. Ours took 559 ms with its check there, and Linux 94 ms with 9 MiB of journal.
-* 96: a volume that the current `mke2fs -t ext4` makes, with its default features, is mounted writable, passes the same cuts, and is clean by Linux's `e2fsck` after ours, and by ours after Linux.
-* Both: no start of the six programs is slower than on 7c843e1bb7, and `names-scale.c` shows `rename`, `unlink` and `rmdir` within twice Linux's ext4.
+* At every write of ext2cut's load `runtime`, 6,000 cuts or more, on ext4 and on ext3, the replay by Rach2 and the replay by `e2fsck` give the same files and the same metadata, and `e2fsck -fn` is clean after either.
+* A commit of git after `git gc` survives every cut. Today 24 of 3,680 cuts lose it.
+* A volume of `mke2fs -t ext4` with its default features is written by Rach2 and by Linux in turn, five times each, and is clean after each turn.
+* Nine starts pass after a pulled plug: the system, the fallback, and recovery with its check, each with volumes of ext2, ext3 and ext4.
+* A mount after a cut takes under a second on a volume with 200,000 files in the guest. With today's check it took 559 ms, and Linux took 94 ms with 9 MiB of journal.
+* No start of the six programs is slower than on 7c843e1bb7, and `names-scale.c` shows `rename`, `unlink` and `rmdir` within twice Linux's ext4.
 
 ## What is there
 
-* **The driver.** `ext2.c`, `ext2_alloc.c`, `ext2_batch.c`, `ext2_check.c`, `ext2_dir.c`, `ext2_file.c`, `ext2_acl.c` and `ext2xattr.c`, 17,000 lines, over the block cache, `bcache.c`, 6,300. It knows `filetype`, `sparse_super`, `large_file` and `extra_isize`. A volume with a journal that needs replay, extents, 64-bit numbers or flexible groups is refused; one with `has_journal` that was unmounted cleanly mounts as ext2, and its journal is neither read nor written, as Linux's ext2 driver does it.
-* **Its order of writes.** 3,531 lines in 151 functions, eight sets of rules, told block by block by each call. They took 15 repairs since 1 December.
-* **The tools.** e2fsprogs 1.47.4 is built for Rach2: `mke2fs`, `e2fsck`, `tune2fs`, `resize2fs`, `dumpe2fs`, `debugfs`. They know the whole format already. The recovery system runs `e2fsck`.
-* **The proof.** ext2cut records every write and flush of a load and mounts the disk as it stood after each. `ext2stop`, 11,600 lines of host rows and a fuzzer stand beside it.
-* **What does not matter here.** GRUB's images read FAT alone, and the kernel and the recovery system lie on FAT, so nothing in what boots reads ext3 or ext4.
-* **What is missing.** The kernel has no CRC-32C, which ext4's metadata and the newer journals carry, and block numbers in the driver are 32 bits.
+* **The driver** is 17,400 lines over the block cache, `bcache.c`, of 6,300. It reads block pointers, blocks of 32 bits, descriptors of 32 bytes and plain directories, and writes volumes with blocks of 4 KiB.
+* **Nearly all metadata goes to the cache through one function,** `ext2_write_owned` (`ext2.c:3722`), which 28 calls reach by `ext2_write_bytes`. The others are `ext2_write_unnamed` and the drain of the batch of file writes (`drain_mark`, `ext2_batch.c:826`). A block can therefore join a transaction in three places, whoever called.
+* **Every change enters through one of 14 functions** that admit it (`admit_create` to `admit_fallocate`, `ext2.c:4813`). A handle opens and closes around the same calls. Four changes come by other ways and need handles of their own: attributes (`ext2_xattr`), the last close of a removed file (`em_reap`), the drain of the batch and the storing of inodes by the flusher and by `sync`.
+* **The order of writes** without a journal is 3,531 lines in 151 functions. It holds: 6,010 cuts passed on 24 December. It stays as it is for volumes without a journal.
+* **The driver runs on the host already,** whole, with the cache, in `ext2_hosttest` and in the fuzzer. A stream needs no kernel to begin.
+* **e2fsprogs 1.47.4 is built for Rach2** and knows the whole format. Recovery has `e2fsck`, `resize2fs` and `mke2fs`, but not `tune2fs`.
+* **GRUB reads FAT alone,** and the kernels and recovery lie on FAT. Nothing that boots before the kernel reads ext4.
 
 ## Design
 
-### One driver, three names, and a journal beside it
+### One driver under three names
 
-As in Linux, where `fs/ext4` serves ext2, ext3 and ext4 (`super.c:150`), the driver is one and is registered as `ext2`, `ext3` and `ext4`. The name says which features a mount accepts: an ext4 volume mounted as `ext3` is refused with the features named. The boot path and `mount` without a type choose by the superblock. A volume with a journal mounted as `ext2` is what it is on Linux: the journal is left alone, and after a cut the mount is refused.
+As in Linux, where `fs/ext4` serves all three (`super.c:150`), the driver is one, registered as `ext2`, `ext3` and `ext4`. The kernel's own mounts, and `mount` without a type, choose by the superblock. A volume with features its named type lacks is refused with the features named. One with a journal mounted as `ext2` has the journal left alone, and after a cut it is refused.
 
-The journal is a layer of its own, `rach2/sys/fs/jbd2.c` with `jbd2.h` and `jbd2_recover.c`, that knows blocks and transactions and nothing of inodes, as `fs/jbd2` is. The names of its operations are Linux's, so that a reader can hold the two side by side; the code is ours.
+| Volume | File maps | Written |
+|---|---|---|
+| ext2 | pointers | in today's order |
+| ext3 | pointers | through the journal |
+| ext4 | extents, and pointers in old files | through the journal |
+| ext4 without a journal | extents | in the strict way of `sync` mounts (`ext2_em_strict`) |
 
 ### The journal
 
+A layer of its own, `jbd2.c`, that knows blocks and transactions and nothing of inodes. The names of its operations are Linux's, so that a reader can hold the two side by side; the code is ours.
+
 | Part | Ours | Linux |
 |---|---|---|
-| A call that changes metadata | opens a handle with the number of blocks it may change; its blocks join the running transaction; closes the handle | `start_this_handle`, `transaction.c:316` |
-| The commit | every 5 s, at an `fsync`, or when the transaction reaches a quarter of the journal: file data, then the blocks and the revokes to the journal, a flush, the commit block with a flush | `jbd2_journal_commit_transaction`, `commit.c:348` |
-| A block changed again while it is being committed | the commit keeps the older bytes. The cache has older images of a block today; that part stays | `do_get_write_access` |
-| Writing in place | only after the commit, by the flusher, and then the journal's tail moves | `checkpoint.c` |
-| A block freed | is given out again only after the commit; a block of metadata that is freed gets a revoke record, so that a replay does not write it over a file's new data | `ext4/mballoc.c`, `revoke.c:326` |
-| A file that is open and has no name, a truncation cut in half | the orphan list in the superblock, ended at the next mount | `ext4/orphan.c:101` |
-| Replay | three passes: find the end, gather the revokes, write | `do_one_pass`, `recovery.c:489` |
-| A write error in the journal | the journal is aborted, the mount goes read-only, and nothing more is written in place | `jbd2_journal_abort` |
+| A call that changes metadata | opens a handle with the number of blocks it may change; its blocks join the running transaction | `start_this_handle`, `transaction.c:316` |
+| The commit | every 5 s, at an `fsync`, or when the transaction is a quarter of the journal: file data, then blocks and revokes to the journal, a flush, the commit block with a flush | `commit.c:348` |
+| A block changed again while it is committed | the commit keeps the older bytes. The cache has older images of a block today (`bcache_change`); that part stays | `do_get_write_access` |
+| Writing in place | only after the commit; then the journal's tail moves | `checkpoint.c` |
+| A freed block | is given out again only after the commit; a freed metadata block gets a revoke record, so that a replay does not write it over a file's new data | `revoke.c:326` |
+| An open file without a name, a truncation cut in half | the orphan list, or the orphan file, ended at the next mount | `orphan.c:101` |
+| Replay | find the end, gather the revokes, write | `recovery.c:489` |
+| A write error in the journal | the journal is aborted, the mount goes read-only, nothing more is written in place | `jbd2_journal_abort` |
 
-**The formats read and written:** journal superblock version 2, revokes, 64-bit tags, checksums version 2 and 3, and the older commit checksum. A journal on another device, asynchronous commits and Linux's fast commits are not written. A volume whose journal needs a replay that uses one of the three is refused with the reason, never half replayed; `e2fsck` replays it.
+**Read and written:** superblock version 2, revokes, 64-bit tags, checksums 2 and 3, and the older commit checksum. **Not written:** a journal on another device, asynchronous commits, fast commits. A replay that would need one of these is refused whole and left to `e2fsck`.
 
-**A read-only mount replays too,** as on Linux, unless the device itself is read-only; `noload` leaves the journal alone. This changes today's rule that such a mount writes nothing, and the recovery system's look at a volume must therefore say `noload`.
+**A read-only mount replays too,** as on Linux, unless the device is read-only or `noload` is given. Recovery's look at a volume says `noload`.
 
-### The three data modes, and the one we use
+### The order of locks
+
+The order is Linux's (`super.c`, the comment on lock ordering): **a file's or directory's own lock first, then the handle, then the locks inside.** The first draft had it the other way round, which would have been wrong.
+
+Our danger is a node's lock taken inside a handle. One program holds a handle and wants file B; another holds B and opens a handle, which waits for a commit, which waits for the first program's handle. Nobody goes on. So every node lock of a call is taken before its handle. The driver takes such locks deep inside today: the child in `child_take` and in `inode_new`, the file in `ext2_link`, the parents on a path walk. The stream of the names moves each one out or shows why nobody can hold it, as for a new inode no one has seen. The lock checker learns the handle as a lock, so that a missed one is reported at its first use and not at its first deadlock.
+
+The commit takes no node lock at all. It finds a file's data by the list the transaction has.
+
+### The three data modes
 
 | Mode | A file's new data | After a cut | Cost |
 |---|---|---|---|
-| `data=ordered` | on the disk before the commit that names its blocks | a file never shows another file's old bytes | one write |
+| `data=ordered` | on the disk before the commit that names its blocks | never another file's old bytes | one write |
 | `data=writeback` | whenever the flusher comes | a file may show old bytes of the disk | the least |
 | `data=journal` | through the journal | data and names of one moment | each byte twice |
 
-**All three are built, and `data=ordered` is the default, Linux's own.** `writeback` shows one account's deleted bytes in another's file after a cut, which today's driver never does, so it is for scratch volumes. `journal` writes each byte twice, which wears an SSD twice as fast and halves the speed of a copy. It costs little to build beside the others, and a volume that carries it as its default must mount.
+**All three are built and `ordered` is the default, as on Linux.** `writeback` can show one account's deleted bytes in another's file, which today's driver never does.
 
-**The known price of `ordered`** is that one program's `fsync` waits for the new data of every other file in the transaction: on ext3 a browser stood still beside a large copy. ext4 cured it by choosing a file's blocks only when the data goes out, so that data nobody synced is in no transaction. Our batch chooses them at the write. So 95 measures an `fsync` beside a copy of 4 GiB, and the later choice of blocks is a task of the stack, in 96, where the extents make it cheap. Should 95 show an `fsync` that waits longer than on 7c843e1bb7, that task moves in front of the installed volumes' change.
+The price of `ordered` is that one program's `fsync` waits for the new data of others in the transaction. Linux's ext4 softens it by choosing a file's blocks only when the data goes out. Our batch holds 1 MiB of data and chooses at the write, so an `fsync` beside a copy of 4 GiB is measured as soon as the journal runs. If it waits longer than on 7c843e1bb7, the late choice of blocks is built before the release, by the stream of the files.
 
-A file replaced by a rename keeps either its old or its new contents. In `ordered` that follows by itself; once blocks are chosen late, the rename writes the new file's data first, as `ext4_alloc_da_blocks` does (`namei.c:3878`).
+A rename over a file writes the new file's data first, as `ext4_alloc_da_blocks` does (`namei.c:3878`).
 
 ### ext4's format
 
-| Feature | In 96 | Why |
+| Feature | In this milestone |
+|---|---|
+| `extent` with unwritten extents, `64bit`, `flex_bg`, `uninit_bg`, `huge_file`, `dir_nlink`, `extra_isize`, `metadata_csum`, `metadata_csum_seed`, `orphan_file` | read and written: the defaults of `mke2fs -t ext4` in 1.47 |
+| `dir_index` | read and written, with all of Linux's hashes |
+| `ea_inode`, `inline_data`, `large_dir`, `meta_bg`, `mmp`, `bigalloc`, `quota`, `project`, `verity`, `casefold`, `encrypt` | no default of `mke2fs`: refused or mounted read-only, as each flag asks, and named in the log |
+
+### Blocks of 1 and 2 KiB
+
+`mke2fs` gives them to every volume below 512 MiB. They are read-only today, because the cache's buffer is 4 KiB and holds up to four blocks, so that writing one writes its neighbours too early.
+
+* With a journal, a buffer keeps one mark for each volume block in it, and the commit takes the marked ones. The interface names the volume's block from the start, so this comes in later without touching the callers.
+* Without a journal such a volume is written in the strict way: each change goes out before the next is made, so a neighbour is never early. It is slow, and safe.
+
+### A disk nobody trusts
+
+A stick is mounted by a user, so every number on it may have been chosen to hurt.
+
+* **One load for each kind of block checks it before anyone uses it:** lengths, counts, block numbers inside the volume and outside its own tables. The code behind the load does not check again and does not read the disk by another way.
+* **Every walk has an end that does not come from the disk.** An extent tree has a depth of at most 5, which must fall by one at each level; a hashed directory has at most two levels; a replay reads at most the journal's length in each pass; the orphan list ends after as many steps as there are inodes; a chain of colliding names ends with the directory's blocks.
+* **Memory has a bound.** A journal of 1 GiB may hold 260 million revokes. The table grows only to a fixed share of memory, and past it the mount is refused with a word on `e2fsck`.
+* **The journal is inode 8,** a regular file inside the volume, and none of its blocks may be the target of a replay. A replay may not write the journal over itself.
+* **A checksum is no proof of good will.** The fuzzers compute the right checksum after each change they make, so that the bad numbers behind it are reached.
+* **An error on a stick costs the stick,** never the kernel: the mount goes read-only, by `errors=`.
+
+## Streams
+
+### Hour zero: the interfaces
+
+The manager writes it in three commits, before the streams that need it. No behaviour changes: the 6,010 cuts and `ext2_hosttest` give what they gave.
+
+1. **The split into files by owner.** `ext2_dir.c`, 4,557 lines, becomes the entries of a directory, the operations on names, the order without a journal, and the paths. `ext2_file.c` gives off the block map and the sync. `ext2.c`, 5,418, gives off the superblock and mount, the inodes, and the admission.
+2. **The interfaces**, below.
+3. **Every new file, empty,** in the manifests, the host tests, the fuzzers and the registry of tests, so that no two streams edit a list. The 13 comparisons with `vfs_ext2_type` become one function.
+
+| Interface | What it gives | Behind it at first |
 |---|---|---|
-| `extent`, unwritten extents with them | read and written | every ext4 volume; one record for up to 128 MiB; `fallocate` without writing zeros |
-| `64bit` | read and written | the default of `mke2fs`; the block numbers in the driver become 64 bits, on i686 too |
-| `flex_bg`, `uninit_bg`, `huge_file`, `dir_nlink`, `extra_isize` | read and written | the default |
-| `metadata_csum`, `metadata_csum_seed`, `orphan_file` | read and written | the default of e2fsprogs 1.47; a wrong checksum is an error by the policy that `errors=` sets |
-| `dir_index` | read and written, all of Linux's hashes | the default for ext3 as well; until then the driver clears a directory's index flag at a change, as Linux's ext2 does. Large directories are searched by a scan today |
-| `ea_inode`, `inline_data`, `large_dir`, `meta_bg`, `mmp`, `bigalloc`, `quota`, `project`, `verity`, `casefold`, `encrypt` | not written | no default of `mke2fs`. Each is refused or mounted read-only as its flag asks, and the log names it |
+| `ext2_tx_begin`, `_more`, `_end` | a handle with room for so many blocks and revokes, more room, its end | nothing on a volume without a journal, as `ext4_get_nojournal` (`ext4_jbd2.c:33`) |
+| `ext2_tx_forget`, `_data`, `_wait` | a freed metadata block, a file's data that a commit must write first, the wait for a commit | nothing |
+| `ext2_map`, `ext2_unmap` | a run of a file's blocks: where, how many, a hole, unwritten; and its release | the pointers |
+| `ext2_meta_get`, `ext2_meta_put` | one load and one store for each kind: superblock, descriptor, both bitmaps, inode, directory, attributes, extents, orphan file | today's reads, checks and `ext2_write_owned` |
+| `ext2_dir_find`, `_add`, `_remove`, `_next` | a name in a directory | the scan |
+| `bcache_journal` | what the cache asks before it writes a block in place, and what it tells afterwards | "yes" |
+| `ext2_blk_t` | a block number of 64 bits | 32 bits checked at the edges |
 
-**Volumes with blocks of 1 or 2 KiB stay read-only,** as today, since the cache's block is 4 KiB. `mke2fs` makes such volumes below 512 MiB. A replay of their journal is done.
+The repairs of the fix-up that is running change `ext2_dir.c`, `ext2_file.c` and the sync. Hour zero begins when they have landed.
 
-### What becomes of the old order of writes
+### Who writes what
 
-A volume with a journal uses none of the eight sets of rules. A volume without one, an ext2 stick, still needs an order. For the whole stack the present code stays for it, untouched and covered by its tests.
+A stream writes the files in its row and no other. It asks another file's owner for a change.
 
-It goes in the last task, once no installed volume uses it: a volume without a journal is then written in the strict way that `sync` mounts have (`ext2_em_strict`), or in Linux's, which keeps no order and leaves the rest to `e2fsck`. **The recommendation is strict, with its cost on a stick measured first.** If a copy to an ext2 stick is more than a third slower, the old rules stay one release longer and the figures go into the next plan.
+| | Stream | Files it alone writes | Lines | Proves itself on |
+|---|---|---|---:|---|
+| A | **The journal's core:** handles, the running and the committing transaction, commit, revoke, checkpoint, abort | `jbd2.c` | 1,100 | the host, with a small cache of its own that loses power at any write |
+| B | **The cache under a journal:** no write in place before the commit, the older bytes, reclaim, the bound on memory, the marks in a buffer | `bcache.c`, `bcache.h`, `writeback.c` | 600 | the host, `bcache_hosttest`, with a journal of ten lines |
+| C | **The replay:** three passes, all tags and checksums, CRC-32C, the orphans at mount | `jbd2_recover.c`, `crc32c.c`, `ext2_orphan.c` | 900 | images that Linux and `debugfs` cut and wrote, with `e2fsck -E journal_only` beside it |
+| D | **The names on handles:** the 14 entries, the last close, the lock order, create to rename, attributes and ACLs, the orphan list | `ext2_admit.c`, `ext2_names.c`, `ext2_order.c`, `ext2_path.c`, `ext2_acl.c`, `ext2xattr.c` | 900 | the host, with handles that count and refuse one block too many |
+| E | **The files on handles:** the batch, write, truncate, `fsync` and `sync` as commits, the data modes | `ext2_file.c`, `ext2_batch.c`, `ext2_sync.c` | 900 | the same |
+| F | **Extents:** look-up, insert, split, merge, release, unwritten ones, `fallocate`, `FIEMAP`, `SEEK_HOLE` | `ext4_extents.c`, `ext2_map.c` | 1,500 | images of `mke2fs` and Linux; each tree it writes is read by `debugfs` and `e2fsck` |
+| G | **Hashed directories:** search, insert, split, listing with stable positions, the hashes | `ext4_htree.c`, `ext4_hash.c`, `ext2_dir.c` | 900 | the same, with names whose hashes collide |
+| H | **Groups, 64 bits, checksums, features:** descriptors of 64 bytes, flexible and uninitialized groups, the table of features | `ext2_super.c`, `ext2_inode.c`, `ext2_meta.c`, `ext2_alloc.c`, `ext2_check.c`, `ext4_csum.c` | 1,100 | the same |
+| I | **The rig:** cuts with three replays side by side, Linux as the writer, a disk that loses its cache, cuts inside a replay | `tests/system/ext2cut/`, `tests/system/ext4/` | 1,200 | Linux alone at first: its ext3 and ext4, cut and replayed by `e2fsck` |
+| J | **The system around it:** every place that says ext2, `mke2fs` profiles, images, installer, recovery with `tune2fs`, manual pages | `utils/`, `nix/`, `tools/image/`, `tools/flow/`, `krffs/manifests/`, `kernel.c`, `man/` | 700 | guests on ext2, then on each type as it comes |
+| K | **The change of the installed volumes** | `tools/lenovo/ext4move/` | 500 | Linux's tools and a volume of the shape of `/data`; needs nothing of ours |
+| L | **Blocks of 1 and 2 KiB:** the marks at each caller, the strict way | by leave of B, D, E and H, after they have landed | 600 | the cuts of the others on volumes of 1 and 2 KiB. Nothing waits for it |
+
+Each stream also writes its own host test, its own fuzzer and its part of the Readmes. The fuzzer comes with the first function that reads a disk.
+
+**Mounting ext4 read-only comes first of all.** It needs the look-up of F, the descriptors and the table of features of H, and no journal but a clean one. One loop writes both pieces, some 400 lines, right after hour zero, and gives them to F and H to grow.
+
+**Every stream has a second reader:** a loop of another stream, which reads what lands within the hour of its landing. A reads B and B reads A, D and E read each other, C and I, F and G, H and L, J and K. For A to E and K the reader reads for the disk: what is lost if the power goes at this line.
+
+### Where the streams meet
+
+| | Meeting | Needs | Proves |
+|---|---|---|---|
+| 1 | **ext3 is written** | A, B, C, D, E, I | the cuts, the revokes, a full journal, the races, errors of the disk, shortage of memory |
+| 2 | **ext4 is written, no journal** | F, G, H | Linux and `e2fsck` beside ours on the same trees, side by side with meeting 1 |
+| 3 | **ext4 with its journal** | 1, 2 | the cuts of meeting 1 on ext4, and the turns with Linux |
+| 4 | **The installed system on ext4** | 3, J, K | the nine starts, the walk of the change, the starts of the programs |
+
+### The critical path
+
+Hours are guesses, from the last fix-up: 91,500 lines in the kernel and 39,000 in the tests in 42 hours with five to eight loops, near 300 lines an hour for a loop. The journal's streams are reckoned at a third of that.
+
+**Hour zero 3, the journal's core 10, meeting 1 8, meeting 3 4, meeting 4 4: 29 hours.** Stream A is on it, and after it the faults that meeting 1 finds, which is the least certain figure of all. Splitting the cache (B) from the core (A) took about 6 hours off it. A journal split further would have two loops in one file.
+
+| Loop | Five loops, by hours | Eight loops, by hours |
+|---|---|---|
+| 1 | C 0-6, D 6-15, G 15-23 | C 0-6, G 6-14, meeting 2 17-21 |
+| 2 | I 0-8, B 8-16, meeting 1 16-24 | I 0-8, then runs the cuts |
+| 3 | K 0-6, E 6-15, H 15-24 | helps hour zero, ext4 read-only 3-7, H 7-17 |
+| 4 | helps hour zero, ext4 read-only 3-7, F 7-17, J 17-24 | K 0-6, F 6-17 |
+| 5 | helps hour zero, A 3-13, L 13-19, helps meeting 1 | helps hour zero, A 3-13, meeting 1 13-21 |
+| 6 | | helps hour zero, B 3-11, L 12-18 |
+| 7 | | D 3-12, helps meeting 1 |
+| 8 | | E 3-12, J 12-19 |
+| All | meetings 2 and 3 24-29, meeting 4 29-33 | meeting 3 21-25, meeting 4 25-29 |
+
+* **Five loops: about 33 hours. Eight: about 29,** the length of the critical path, so that a ninth would gain nothing. The three more are the Mac's, which run only on the owner's word.
+* If the guesses are off by half, it is 50 and 44.
+* C, I, K and J need no interface and begin before hour zero has ended.
+* After it come the user test, the review, its repairs and the release, as for every milestone, and then the change of the LENOVO.
 
 ## The installed volumes
 
-The LENOVO has three ext2 volumes of ours: partition 3 with the GNU root, partition 6, `/data`, with the store and the homes, and `/data/nixos/root.ext2`, the root image on `/data`.
+Read on the LENOVO on 24 December: `/data` is partition 6, 137 GiB with 106 used and 24 free, 1.26 of 2.24 million inodes. The root image is a file of 4 GiB on it, 1.1 used. Partition 3, the GNU root, is 48 GiB. Partition 5 and partition 7 are not touched.
 
-1. **First the readers.** The kernel with replay goes into both boot slots, the fallback system and the recovery system, on ext2 volumes as they are. An older kernel refuses a volume that needs a replay, so no volume gets a journal while one of the four could be asked to boot from it. This is the install of the stack, and it changes no volume.
-2. **Then the journal, in place.** From the recovery system: `e2fsck -fn`, `tune2fs -j`, `e2fsck -fn`. `tune2fs` writes the journal's own blocks and the superblock and moves no file. The sizes are its defaults: 128 MiB for a volume of 16 to 32 GiB, 256 MiB up to 64 GiB, 1 GiB from 128 GiB. For `/data` the plan gives 256 MiB, so that it does not take room from the homes. Partition 3 goes first, a trial start from it, then the root image, then `/data`.
-3. **The way back** is `tune2fs -O ^has_journal` after a clean unmount. The volume is then the ext2 it was, with every file written meanwhile. No step formats a volume, and none writes over a file.
-4. **ext4 is not turned on in place.** `tune2fs -O extents` would leave the old files as they are and could not be taken back. A volume becomes ext4 when it is next made: by the installer, from 96 on the default for a new installation, and on the LENOVO at a clean install, if one is ever ordered. Until then its volumes stay ext3, with all that a cut needs.
+### Three ways for /data
 
-**The root image is a journal upon a journal.** Its flushes become an `fsync` of the image file, which commits `/data`'s journal; the order holds. What the image's journal and its blocks hold is data to `/data`, so it goes out twice and not four times, and each inner commit costs an outer one. The cost is measured on the start of the desktop before step 2 goes on to `/data`. If it shows, the image goes without a journal of its own and is written strict, and the next clean install gives the root a partition.
+| | Time | If it fails in the middle | The way back |
+|---|---|---|---|
+| 1. The tools change it on the machine | the change itself was 12 s, below | the volume is in no defined state. The tools' undo file does not help after a cut: its index is written without a flush (`undo_io.c:469`), so the disk may have the change and not the old block | the whole copy, 106 GiB back |
+| 2. A new volume and a copy back | 106 GiB out and back over the network with 1.26 million files, hours | an empty or half full volume until it ends | the whole copy; hard links, attributes and times all depend on the copying program |
+| 3. **The tools change the copy, and the machine gets only the blocks that differ** | the copy out, 12 s, some 710 MiB back | the same blocks are written again, as often as needed, and the end is the same | the old bytes of the same blocks, 710 MiB, until the volume is first written |
 
-Before step 2 the sign-ins and the homes are copied as before every install.
+**The recommendation is the third.** The work of the tools happens on a copy, where Linux mounts it, `e2fsck` checks it and every file is compared before the machine is touched at all. What the machine then does is to write a list of blocks. That cannot half succeed: a cut in the middle is mended by writing the list again from its start.
+
+**Measured on 24 December,** on the testing PC in memory, with Linux's e2fsprogs 1.47.2, on a volume made as the installer makes `/data`: 137 GiB, 2.24 million inodes, 1.26 million of them used, 13 GiB of data.
+
+| Step | Time |
+|---|---:|
+| `e2fsck -fy -D -E bmap2extent`: every file on extents, directories hashed | 3.9 s |
+| `resize2fs -b`: 64 bits | 0.9 s |
+| `e2fsck -fy` | 0.9 s |
+| `tune2fs -O metadata_csum,metadata_csum_seed` | 2.8 s |
+| `tune2fs -O has_journal,orphan_file -J size=256` | 0.8 s |
+
+* 181,814 blocks differed at the end, 710 MiB in 4,424 runs. `/data` has eight times the data, but the blocks that change are its tables, directories and maps, which follow the number of files.
+* **`orphan_file` leaves one wrong count,** 8 sectors in its own inode, which `e2fsck -fn` reports. `e2fsck -fy` afterwards mends it, and the check is then clean. So the last step is always that.
+* On a volume with a tenth of the files, 120,002 of them, everything was the same before and after by Linux's mount: names, rights, owners, times, links, attributes and every byte.
+* Not measured: the copy over the network, and the same steps on the external disk.
+
+### The way, step by step
+
+1. **The readers first.** The release puts the new kernel into both boot slots, the fallback and recovery, with every volume still ext2. An older kernel refuses ext4, so nothing changes while one of them could be asked to start from it.
+2. **The copy.** From recovery, with nothing mounted: every used block of the volume goes to the external disk on the Mac. It never goes to the testing PC, since it holds the homes. A first round may run days before; the last sends only what differs, by a sum for each MiB, so that the machine is out of use for the shorter time. The copy is compared whole and is kept.
+3. **The change of the copy,** on a second copy beside it, with the five steps above. Then `e2fsck -fn`, a mount by Linux in a guest on the Mac, and every file compared with the first copy. Then the same volume in a guest with our kernel.
+4. **The list:** the blocks that differ, with their new bytes, their old bytes, and the sum of the whole volume before and after.
+5. **The writing,** from recovery. The menu's default is recovery until the end. The tool, `volpatch`, first reads the volume and compares its sum: a volume that is not the one that was copied is refused. It writes the list, flushes, reads the volume whole again and compares the second sum. After a cut the machine is in recovery, and the same command runs again.
+6. **The look before the first start:** `e2fsck -fn` and a read-only mount by the new kernel, names and sizes compared with the copy. Until now `volpatch` takes everything back.
+7. **The first start** with `/data` written. From here the way back is the copy, which lacks what was done since. That is why steps 3 and 6 come before it.
+
+### The order of the three
+
+1. **Partition 3** first, by the same steps. It is the volume whose loss costs least. It could be made new as our own build, but it holds the fallback's accounts, keys and network, which would have to be carried over; the same way for all three volumes is one way to prove.
+2. **The root image:** a copy of the file beside the old one, 4 GiB of the 24 free, changed in a guest as above, and named in the menu for one start (`bootctl rootimage`). The old file stays.
+3. **`/data`** last, with partition 3 and the root image already proven.
+
+A new installation is made as ext4 by the installer.
+
+**The root image is a journal upon a journal.** Its flush becomes an `fsync` of a file, which commits `/data`'s journal; the order holds, at a cost. The start of the desktop is measured with it in a guest at meeting 4. If it shows, the image goes without a journal of its own, in the strict way.
 
 ### Every place that says ext2
 
-By the rule above, a mount of an installed volume that names `ext2` works until the first cut and then refuses the volume, and the machine does not start. So all of them choose by the superblock before step 2. Read at aa7334cee3, these name the type:
+A mount of an installed volume that names `ext2` is refused once the volume is ext4, and the machine does not start. So all of them choose by the superblock before step 2. Read at aa7334cee3, these name the type:
 
 | Volume | Where |
 |---|---|
@@ -112,99 +259,58 @@ By the rule above, a mount of an installed volume that names `ext2` works until 
 | Recovery | `init` mounts the volume of a root image to check the image, `utils/init.c:2054` |
 | The installer and the release | six mounts in `utils/rach2-install`, two in `tools/flow/nixstage.sh`, one in `tools/lenovo/debian-ref/bootpart.sh` |
 
-**Comparing the type is the quieter fault,** since nothing is refused. These places ask whether a mount is `ext2` and would take an ext3 volume for something else:
+**Comparing the type is the quieter fault,** since nothing is refused:
 
-* The kernel, 13 comparisons with `vfs_ext2_type`: the page cache (`filecache.c`), the lookup of names (`dcache.c`), the overlay, which would refuse its layers, and `syscall_fs.c` and `syscall_proc.c`. They become one question, whether the driver is this one, asked in one function.
-* `init` (`utils/init.c:4305`) and `bootctl` (`utils/bootctl.c:2340`), which send a volume with errors to recovery's `e2fsck`. An ext3 volume with errors would never be checked. They read the journal's recovery flag beside the valid bit too.
-* `rach2-steam`, `crysis.sh` and `bootpart.sh`, which look for `ext2` in `/proc/mounts`.
+* The kernel has 13 comparisons with `vfs_ext2_type`: the page cache, the lookup of names, the overlay, which would refuse its layers, and `syscall_fs.c` and `syscall_proc.c`. Hour zero makes them one function.
+* `init` (`utils/init.c:4305`) and `bootctl` (`utils/bootctl.c:2340`) send a volume with errors to recovery's `e2fsck`. An ext4 volume with errors would never be checked.
+* `rach2-steam`, `crysis.sh` and `bootpart.sh` look for `ext2` in `/proc/mounts`.
 
-The search is made again on the stack's branch before step 2, the tests among it, since the code moves until then.
+The search is made again at meeting 4 and before the first volume changes.
 
 ## The proof
 
-Every load is short, on a disk in memory, once per kernel. "Both ways" is the rule of each row: Rach2 after Linux, and Linux after Rach2.
+No proof of the first draft is dropped. They run sooner because they run side by side, in memory, on volumes of 64 to 512 MiB, and because each fault is forced and not waited for. None runs twice on the same code.
 
 | What | How |
 |---|---|
-| Cuts of our writes | ext2cut's loads on an ext3, then an ext4 volume. At each write, three copies of the disk: one is mounted by Rach2, one replayed by `e2fsck -E journal_only`, one mounted by Linux in a guest at a sample of the cuts. The three hold the same files with the same bytes; `e2fsck -fn` is clean on each |
-| What a cut may take | the state is that of one moment: with a numbered log of the calls, everything up to some call is there and nothing after it, and everything that was synced is there. One rule in place of a list for each call |
-| Cuts of Linux's writes | the same loads run by Linux 6.12 on the recorded disk; Rach2 replays each cut and `e2fsck -fn` is clean |
-| A start after a cut | an installed system in a guest with all three volumes on ext3: the plug is pulled while partition 3, the root image and `/data` each have a journal to replay, one at a time and then all at once. NixOS starts, the fallback starts, and recovery checks each volume. The GNU root mounts inside NixOS, and a volume with its error bit set is sent to `e2fsck` |
+| Cuts of our writes | at each write three copies of the disk: Rach2 mounts one, `e2fsck -E journal_only` replays one, and Linux mounts one at a sample of the cuts. The same files, the same bytes, `e2fsck -fn` clean on each |
+| What a cut may take | one rule in place of a list for each call: with a numbered log of the calls, everything up to some call is there and nothing after it, and everything that was synced is there |
+| Cuts of Linux's writes | Linux 6.12 runs the loads on the recorded disk; Rach2 replays each cut |
 | A cut during the replay | each write of a replay is cut too, and the next replay ends in the same volume |
-| A disk that loses its cache | the writes since the last flush are dropped in part and in another order, which only correct flushes survive; the checker of ext2cut has the log for it |
-| Revokes | a directory's block freed, given to a file and filled before the next commit, then a cut: the file's data stays |
-| The journal's edges | a full journal, its wrap, a transaction as large as it may be, 64-bit tags, each checksum version, a damaged block of each kind |
-| Races | the lock checker's kernel over the loads; each new protection forced once with it and once without, on x86-64 and i686 |
-| Damaged volumes | the fuzzer over the journal, the extents, the hashed directories and the group descriptors, 60 s for each part |
-| Errors of the disk | a failed write in the journal, in place and in the data: the mount goes read-only and nothing newer than the last commit is in place |
-| Memory | a commit under memory shortage: what cannot be written in place before the commit is bounded by a quarter of the journal, and reclaim passes over it |
-| What it costs | the starts, `names-scale.c`, an `fsync` beside a copy, the writes of a start of Steam, on the guest and once on the LENOVO |
+| A start after a cut | the nine starts; and on the installed system in a guest with all three volumes on ext4, a journal to replay on each in turn and on all at once. The GNU root mounts inside NixOS, and a volume with its error bit set is sent to `e2fsck` |
+| A disk that loses its cache | the writes since the last flush are dropped in part and in another order |
+| Revokes | a directory's block is freed, given to a file and filled before the next commit, then the cut: the file's data stays |
+| The journal's edges | a full journal, its wrap, the largest transaction, 64-bit tags, each checksum version, a damaged block of each kind |
+| Races and locks | the lock checker's kernel over every load; each new protection forced once with it and once without, on x86-64 and i686; the deadlock of a node lock inside a handle forced for each of the 14 entries and the four other ways |
+| A hostile disk | each stream's fuzzer from its first day, with right checksums; at each meeting 60 s for each part; and one volume for each bound of "A disk nobody trusts", made by hand to break it |
+| Errors of the disk | a failed write in the journal, in place and in the data |
+| Memory | a commit under shortage: what may not be written in place is bounded by a quarter of the journal, and reclaim passes over it |
+| Volumes without a journal | the 6,010 cuts of today, after hour zero and at the end, since the split moved their code |
+| The change of the volumes | on a volume of the shape of `/data` in a guest: `volpatch` cut at each write and run again; the way back cut at each write; a volume changed since the copy refused; a list with a wrong byte refused |
+| What it costs | the starts, `names-scale.c`, an `fsync` beside a copy, the writes of a start of Steam, in the guest and once on the LENOVO |
 
-**The disk of the LENOVO sees none of the cuts.** On it run the trial start, the starts of the programs, the counts of writes, and `e2fsck -fn` before and after each volume's change.
-
-## Tasks
-
-Each closes with its proof, its part of the Readmes and its man pages. The numbers in brackets are lines of kernel code, guesses by the size of the same part of Linux and of ours.
-
-### 95: ext3
-
-| | Task | Files | Waits for |
-|---|---|---|---|
-| 95-1 | **The replay** [900]: journal superblock, the three passes, checksums, CRC-32C, the orphan list at mount, `noload`, the choice of the type by the superblock for the kernel's own mounts too, and one question in place of the 13 comparisons with `vfs_ext2_type`. A volume that Linux left after a cut mounts; ours are ext2 still | `jbd2_recover.c`, `jbd2.h`, `ext2.c`, a CRC file, `kernel.c`, `vfs.c`, the files of the comparisons | - |
-| 95-2 | **The checker:** ext2cut with three replays side by side, the rule of one moment, Linux as the writer, cuts within a replay | `tests/`, `tools/` | - |
-| 95-3 | **Transactions** [1,600]: handles, the running and the committing transaction, the older images, commit, revoke, checkpoint, abort, the bound on memory; in the cache one state "not in place before its commit", which victims, flusher and reclaim respect | `jbd2.c`, `bcache.c`, `writeback.c` | 95-1 for the format alone |
-| 95-4 | **The driver on handles** [1,500]: every change of names, inodes, bitmaps, blocks and attributes reserves and joins; the orphan list; `fsync` and `sync` as commits; frees kept until the commit. The table of each call and its reserve goes into the Readme | the `ext2*.c` files | 95-3 |
-| 95-5 | **The data modes** [400]: `ordered`, then `writeback` and `journal`; `commit=`, the volume's own default, `/proc/mounts`; an `fsync` beside a copy measured | `ext2_file.c`, `ext2_batch.c`, `jbd2.c` | 95-4 |
-| 95-6 | **The tools and the system:** `mke2fs` profiles, the image builders, the installer, recovery with `noload` and replay, `e2fsck.conf`, the boot's check left out after a replay, the steps for the installed volumes with their way back, walked in a guest with a cut at each write; every mount and comparison of "Every place that says ext2", but for the kernel's, which are 95-1's | `tools/image/`, `tools/flow/`, `nix/`, `utils/`, `krffs/manifests/`, `vendor/gnu/apps/`, `vendor/e2fsprogs/` | 95-1; its walk 95-5 |
-
-**Checkpoint slice:** `runtime` with the three replays, Linux as the writer, the cut within a replay, revokes, and the start after a cut of each of the three volumes.
-
-### 96: ext4
-
-| | Task | Files | Waits for |
-|---|---|---|---|
-| 96-1 | **64-bit numbers, flexible and uninitialized groups** [600], the group descriptor of 64 bytes | all of the driver, `ext2_alloc.c` first | 95-4 |
-| 96-2 | **Checksums** [500] of superblock, groups, bitmaps, inodes, directories, attributes and extents, the seed, the orphan file | each file's load and store | 96-1 |
-| 96-3 | **Extents** [1,500]: look-up, insert, split, merge, truncate, unwritten extents, `fallocate` with punch and zero range, `FIEMAP`, `SEEK_HOLE` | `ext4_extents.c`, `ext2_file.c` | 95-4, 96-1 |
-| 96-4 | **Hashed directories** [900]: search, insert, split, the listing in hash order with stable positions, the hashes of Linux | `ext4_htree.c`, `ext2_dir.c` | 95-4 |
-| 96-5 | **Blocks chosen when the data goes out** [900]: a reservation at the write, one run for a file, the rename that writes first | `ext2_batch.c`, `ext2_alloc.c` | 96-3 |
-| 96-6 | **ext4 as the installer's default,** `resize2fs` and the growth of a new root, the images | `tools/image/`, `nix/`, `utils/` | 96-2 to 96-4 |
-| 96-7 | **The old order out** [-3,500], by the measurement above | `bcache.c`, the `ext2*.c` files | the installed volumes have journals |
-
-**Checkpoint slice:** a volume of `mke2fs -t ext4` with its defaults, written by each side in turn five times over the same tree, the cuts of `runtime` on it, a file of 1 TiB with holes, a directory of 200,000 names.
-
-96-7 waits for step 2 on the LENOVO, so it is the first task after the stack's release and not a part of it.
-
-### Order and time
-
-95-1 and 95-2 begin at once, side by side, and 95-6 with them. 95-3, 95-4 and 95-5 follow one another; they are the length of 95. In 96 the checksums, the extents and the directories go side by side after 96-1.
-
-| | Loops at once | Hours, a guess |
-|---|---:|---:|
-| 95 | 3 | 20 to 30 |
-| 96 | 3 to 4 | 15 to 25 |
-| The end: user test, review, repairs, release | | as every stack's |
-
-The base of the guess: during the last fix-up 91,500 lines went into the kernel in 42 hours with five to eight loops, some 300 lines an hour for each loop with their proofs. The journal is slower work than that, since its three middle tasks touch the same code and each must be read by a second loop for the disk. So the figure for 95 is three times what its lines alone would take.
+**The LENOVO's disk sees none of the cuts.** It gets the trial start, the starts of the programs, the counts of writes, and the change itself.
 
 ## What can go wrong
 
-* **A call that reserves too few blocks** stops the journal in the middle of a change. Each handle counts what it used; the tests' kernel stops at the first that passes its reserve, and the table in the Readme has each call's largest.
-* **A lock held across a commit's wait.** A handle is opened before any node's lock, as Linux does it, and the lock checker learns the handle as a lock.
-* **The cache writes a block before its commit.** The one new state is tested at the single place where the cache sends a block to the disk, so a missed case stops the tests' kernel and never reaches a disk silently.
-* **Two journals fill at once,** the image's and `/data`'s. The inner commit waits for the outer; the outer never waits for the inner. The case is forced.
-* **A fault found after the volumes changed.** The way back takes a clean unmount and a minute from recovery, and the older kernel then reads the volume as ext2.
+* **A deadlock between a node's lock and a commit,** see the order of locks. This is the fault most likely to be found late, so the lock checker has the handle from hour zero.
+* **A call that reserves too few blocks.** Each handle counts, and the tests' kernel stops at the first that passes its reserve. The Readme has a table of each call's largest.
+* **A block written in place before its commit.** One place in the cache sends blocks to the disk, and it asks the journal. A missed case stops the tests' kernel.
+* **Streams that do not fit together.** The interfaces are the manager's; a change to one is made by the manager in one commit that builds with every stream.
+* **A split that breaks today's order.** It is made by moving whole functions, with no line changed, and the cuts of today run on it.
+* **Two journals fill at once,** the image's and `/data`'s. The inner commit waits for the outer and never the other way round. The case is forced.
+* **`/data` changes between the copy and the writing.** `volpatch` refuses it by the sum.
 
 ## Left out
 
-* Fast commits, a journal on another device, quotas, encryption, verity, case folding, inline data and clusters of blocks.
+* Fast commits, a journal on another device, quotas, encryption, verity, case folding, inline data, clusters of blocks.
 * Growing a mounted volume, and defragmentation.
-* The conversion of a volume in place to ext4.
-* Blocks smaller than 4 KiB for writing.
+* Taking out today's order for volumes without a journal. It is as safe as what would replace it, and the way to ext4 does not need it.
 
 ## What approval covers
 
-* The two milestones in this order and as one stack, with the checkpoint slices and one release at the end.
+* The milestone as it stands, with one review and one release at its end.
 * `data=ordered` as the default.
-* The change of the LENOVO's three volumes to ext3 in place, after the release, in the four steps above.
-* ext4 for new installations only.
+* The change of the LENOVO's three volumes after the release, by the third way and in the order above, with a whole copy of each on the external disk first.
+* ext4 for new installations.
+* Whether the Mac's three loops run.
