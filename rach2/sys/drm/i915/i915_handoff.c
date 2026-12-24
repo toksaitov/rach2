@@ -40,19 +40,20 @@
  * as intel_engines_release does before the rings' pages go back, so that
  * the chip reads none of them again; then the device unplugged from the
  * DRM core, which fails what was queued, masks every interrupt, gives the
- * message and its vector back and frees the rings. The commit lock is
- * held from the commit to the unplug and the GEM lock from the reset to
- * it, so that no master lights a pipe and no hangcheck starts a ring
- * again between them; Linux unplugs first, which keeps them out the same
- * way. Bus mastering goes off and the function is reset, as the bring-up
- * resets it, since the GPU goes on reaching memory until a reset stops
- * it, and its pages, the GTT's scratch page among them, go back with the
- * last reference. Then the kernel's claim on the function is given up,
- * which is what vfio-pci's bind waits for, and last the unbind uevent is
- * sent, as Linux's driver core sends it once the driver has let go.
- * Programs that still hold the card keep a record that reaches no
- * hardware: its registers read all ones and take no write
- * (`i915_pci_unmap`).
+ * message and its vector back and frees the rings, and its registers, the
+ * GTT and the aperture unmapped. The commit lock is held from the commit
+ * to the unmapping and the GEM lock from the reset to it, so that no
+ * master lights a pipe and no hangcheck starts a ring again between them,
+ * and no call that waited for either reaches a map as it goes; Linux
+ * unplugs first, which keeps them out the same way. Bus mastering goes off
+ * and the function is reset, as the bring-up resets it, since the GPU goes
+ * on reaching memory until a reset stops it, and its pages, the GTT's
+ * scratch page among them, go back with the last reference. Then the
+ * kernel's claim on the function is given up, which is what vfio-pci's bind
+ * waits for, and last the unbind uevent is sent, as Linux's driver core
+ * sends it once the driver has let go. Programs that still hold the card
+ * keep a record that reaches no hardware: its registers read all ones and
+ * take no write (`i915_pci_unmap`).
  *
  * Two things outside the driver drew through the device and stop with it.
  * The console may still be on the loader's framebuffer, which the Lenovo's
@@ -392,11 +393,12 @@ static int32_t handoff_refused(struct drm_i915_private *i915, const char *name, 
  * as the comment at the top says. The device is held awake throughout, as
  * Linux's i915_driver_remove holds a wakeref, so that no write of the
  * release is lost to a runtime suspend. The commit lock is held from the
- * display's commit to the unplug, so that no master's commit lights a
- * pipe between them, and the GEM lock from the GPU's reset to the unplug,
- * so that no hangcheck resets the GPU or starts a ring again after it. The
- * console leaves the device before both, since its own lock comes first; when
- * the aperture shows the loader's framebuffer it leaves that before, or it
+ * display's commit until the registers are unmapped, so that no master's
+ * commit lights a pipe between them, and the GEM lock from the GPU's reset
+ * until then, so that no hangcheck resets the GPU or starts a ring again
+ * after it and no call writes the GTT while its map goes. The console
+ * leaves the device before both, since its own lock comes first; when the
+ * aperture shows the loader's framebuffer it leaves that before, or it
  * would draw there again, where a master's buffer may be by now.
  * May sleep.
  *
@@ -456,6 +458,12 @@ static int32_t handoff_release(struct drm_i915_private *i915)
     intel_i2c_unregister(i915);
     releasing = i915;
     drm_dev_unplug(dev);
+    /* Under both locks still: a call that slept on one of them through the
+     * unplug writes the GTT without a look at `unplugged`, as the free of a
+     * bound buffer or a GEM_PWRITE does, and must find the maps gone. */
+    i915_aperture_fini(&i915->gem.aperture);
+    i915->gem.aperture.size = 0;
+    i915_pci_unmap(&i915->hw);
     i915_gem_unlock(i915, gem);
     drm_modeset_unlock(dev);
     /* The unplug gave the backlight back to the boot's driver, whose
@@ -464,9 +472,6 @@ static int32_t handoff_release(struct drm_i915_private *i915)
         pdev.function == 0) {
         backlight_stand_in();
     }
-    i915_aperture_fini(&i915->gem.aperture);
-    i915->gem.aperture.size = 0;
-    i915_pci_unmap(&i915->hw);
     pci_disable_bus_master(&pdev);
     reset = handoff_release_reset(&pdev, name);
     if (reset < 0) {
