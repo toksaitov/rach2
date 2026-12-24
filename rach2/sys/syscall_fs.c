@@ -3377,7 +3377,8 @@ static int resolve_attrs(struct unlocked_path *up, int flags, struct vfs_ref *ou
 /**
  * Whether the attributes of the synthetic node `vp`, the access to it and its
  * target are read under the big lock, a final link followed when `follow`:
- * those of a device of /dev, of a disk or an interface in /sys, of a vector's
+ * those of a device of /dev that comes and goes (`devfs_name_fixed`), of a
+ * pseudo-terminal, of a disk or an interface in /sys, of a vector's
  * or a sound card's file and of an interface's settings, whose tables that lock
  * guards, and of the object a descriptor's or a namespace's link is followed
  * to. The others are constants, or are read from a process or a table under its
@@ -3387,7 +3388,7 @@ static int synth_attrs_big(const struct vpath *vp, int follow)
 {
     switch (vp->kind) {
     case VNODE_DEV:
-    case VNODE_DEV_DIR:
+        return vp->view.pts || !devfs_name_fixed(vp->name);
     case VNODE_DEV_SUBDIR:
     case VNODE_DEV_MADE:
     case VNODE_PTS:
@@ -7868,10 +7869,14 @@ static int32_t open_name_unlocked(struct open_file *ofd, const struct vfs_mount 
  * Whether the open of the synthetic node `vp` with `flags` runs under the big
  * lock: of one whose attributes do (`synth_attrs_big`), a followed descriptor's
  * or namespace's link among them, for writing, which may start a device, and of
- * a file whose open or text needs that lock (`procfs_open_big`).
+ * a file whose open or text needs that lock (`procfs_open_big`); and never of a
+ * device whose open keeps nothing (`devfs_opens_unlocked`).
  */
 static int synth_open_big(const struct vpath *vp, int flags)
 {
+    if (vp->kind == VNODE_DEV) {
+        return vp->view.pts || !devfs_opens_unlocked(vp->name);
+    }
     return (flags & (O_ACCMODE | O_CREAT | O_TRUNC)) || synth_attrs_big(vp, 1) ||
            (!synth_kind_is_dir(vp->kind) && procfs_open_big(vp));
 }
@@ -7999,12 +8004,42 @@ static int32_t path_publish(struct vfs_ref *ref, struct vfs_name *name_entry, co
     return fd;
 }
 
+static int32_t synth_path_install(struct vfs_ref *ref, const struct vpath *vp, const char *name,
+                                  int flags);
+
+/** The end of an O_PATH open whose walk without the big lock found `ref`, a
+ * node of /proc, /sys or /dev, or one the open under that lock must take: a
+ * descriptor, a negative errno, or CALL_LOCKED with `ref` let go of. */
+static int32_t open_cached_path_table(struct vfs_ref *ref, char *path, struct unlocked_path *up,
+                                      int flags)
+{
+    const struct vpath *vp = vfs_synth_vpath(ref->mnt, ref->node);
+    int32_t rc = vp && path ? unlocked_path_text(path, up) : CALL_LOCKED;
+    int big;
+
+    if (rc != 0) {
+        vfs_cached_release(ref);
+        return rc;
+    }
+    big = synth_attrs_big(vp, !(flags & O_NOFOLLOW));
+    if (big) {
+        bkl_enter();
+    }
+    rc = synth_path_install(ref, vp, path_name(path), flags);
+    if (big) {
+        bkl_exit();
+    }
+    return rc;
+}
+
 /**
  * Resolve an O_PATH name without the big lock. A directory needs no name
  * record or namespace lock, and may finish on a type whose walk alone reads
  * attributes without the big lock. Other files need the entry the walk
- * records. Neither opens the node or takes a file access right. Leave a node
- * that needs a pin to the open under the big lock.
+ * records. Neither opens the node or takes a file access right. A node of
+ * /proc, /sys or /dev takes the big lock only where its attributes do
+ * (`synth_attrs_big`). Leave a node that needs a pin to the open under the big
+ * lock, and a path whose links `ofd_record_path` replaces.
  */
 static int32_t open_cached_path(char *path, struct unlocked_path *up, int flags)
 {
@@ -8020,10 +8055,14 @@ static int32_t open_cached_path(char *path, struct unlocked_path *up, int flags)
         vfs_cached_release(&up->start);
         return -EMFILE;
     }
-    rc = resolve_unlocked(path, up, walk | (directory ? 0 : VFS_WALK_LOCK), &ref,
+    rc = resolve_unlocked(path, up, walk | VFS_WALK_TABLES | (directory ? 0 : VFS_WALK_LOCK), &ref,
                           directory ? NULL : &entry);
     if (rc != 0) {
         return rc == VFS_CACHED_MISS ? CALL_LOCKED : rc;
+    }
+    if (vfs_synth_vpath(ref.mnt, ref.node) || (!up->at.mnt && name_opens_locked(path_name(path)))) {
+        vfs_name_put(entry); /* no description of such a node keeps one */
+        return open_cached_path_table(&ref, path, up, flags);
     }
     type = vfs_mount_base(ref.mnt)->type;
     rc = CALL_LOCKED;
@@ -8110,8 +8149,7 @@ static int32_t open_unlocked(int dirfd, char *raw, int flags, int end, int *rese
     if (end) {
         flags = (flags | O_DIRECTORY) & ~O_NOFOLLOW;
     }
-    if (!up.at.mnt && ((flags & O_PATH) ? name_opens_locked(path_name(path))
-                                        : name_walks_locked(path_name(path)))) {
+    if (!up.at.mnt && name_walks_locked(path_name(path))) {
         unlocked_path_drop(joined, &up);
         return CALL_LOCKED;
     }

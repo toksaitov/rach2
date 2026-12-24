@@ -2485,17 +2485,46 @@ static uint32_t entry_ino(const struct devfs_entry *dev)
     return DEVFS_INO(dev - dev_table);
 }
 
-/** The device named `name` present now, a table entry or a disk node, or
- * NULL. */
-static const struct devfs_entry *devfs_find(const char *name)
+/** The entry of the table named `name`, whether or not its device is present,
+ * or NULL. */
+static const struct devfs_entry *table_find(const char *name)
 {
-    const struct reg_slot *slot;
     int i;
 
     for (i = 0; i < DEVFS_NDEV; i++) {
         if (name_eq(dev_table[i].name, name)) {
-            return devfs_entry_present(&dev_table[i]) ? &dev_table[i] : NULL;
+            return &dev_table[i];
         }
+    }
+    return NULL;
+}
+
+int devfs_name_fixed(const char *name)
+{
+    const struct devfs_entry *dev = table_find(name);
+
+    return dev && dev->ops != &evdev_ops && dev->ops != &mixer_ops && dev->ops != &dsp_ops &&
+           dev->ops != &bootpart_ops && dev->ops != &grubcore_ops;
+}
+
+int devfs_opens_unlocked(const char *name)
+{
+    const struct devfs_entry *dev = table_find(name);
+
+    return dev && (dev->ops == &null_ops || dev->ops == &zero_ops || dev->ops == &full_ops ||
+                   dev->ops == &rand_ops);
+}
+
+/** The device named `name` present now, a table entry or a disk node, or
+ * NULL. */
+static const struct devfs_entry *devfs_find(const char *name)
+{
+    const struct devfs_entry *dev = table_find(name);
+    const struct reg_slot *slot;
+    int i;
+
+    if (dev) {
+        return devfs_entry_present(dev) ? dev : NULL;
     }
     for (i = 0; i < disk_node_count; i++) {
         if (name_eq(disk_nodes[i].name, name)) {
