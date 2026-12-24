@@ -209,6 +209,7 @@ typedef enum {
  * call it too. It may
  * sleep, and runs as `share` does.
  */
+struct process;
 struct vm_spaces;
 struct vm_file {
     uint32_t refs;
@@ -245,6 +246,10 @@ struct vm_file {
     struct vm_spaces *cut_spaces;
     uint32_t regions;                    /* those of `refs` that are regions */
     void (*unmapped)(struct vm_file *f); /* it takes spinlocks alone; or NULL */
+    /* The thread whose put was the last, which waits for the release
+     * (`mm_reap`), or NULL for one that does not. Compared and never
+     * followed, since the thread may be gone. */
+    const struct process *by;
 };
 
 /*
@@ -635,8 +640,14 @@ int vm_file_tryget(struct vm_file *f);
  * the file but puts it on the list `vm_file_reap` empties, so that a change
  * to the regions never sleeps part way through. The count falls to 0 under
  * the list's lock, in the same hold that puts the file on the list, so a
- * reap that follows a reading of 0 finds the file there or already taken. */
+ * reap that follows a reading of 0 finds the file there or already taken.
+ * The calling thread's next `mm_reap` returns once the file is released,
+ * whichever thread does that. */
 void vm_file_put(struct vm_file *f);
+
+/** `vm_file_put` for a caller that does not wait for the release, nor does
+ * its next `mm_reap`. */
+void vm_file_leave(struct vm_file *f);
 
 /** Take a reference to `f` for a region that maps it, or for the mapping a
  * call makes or moves; NULL is ignored. A record is made with the first. */
@@ -653,9 +664,26 @@ void vm_file_unmap(struct vm_file *f);
  * as a hint. */
 int vm_file_dead(void);
 
+/* A release under way, on the stack of the thread that runs it: that thread,
+ * and the one that waits for its end (`by` of the file). */
+struct vm_ending {
+    struct vm_ending *next;
+    const struct process *by, *run;
+};
+
 /** Take a file off the list `vm_file_reap` empties, for the caller to release
- * as `mm_reap` does; NULL when none waits. */
-struct vm_file *vm_file_dead_take(void);
+ * as `mm_reap` does, and note the release in `*e` until `vm_ending_over`; NULL
+ * when none waits, with nothing noted. */
+struct vm_file *vm_file_dead_take(struct vm_ending *e);
+
+/** End the release noted in `*e`: whether another thread may wait for it, whom
+ * the caller wakes. */
+int vm_ending_over(struct vm_ending *e);
+
+/** Whether another thread releases a file whose last put was the calling
+ * thread's. 0 for a thread that is itself inside a release, so that no two
+ * wait for each other. */
+int vm_ending_mine(void);
 
 /**
  * Release every file whose last reference went, under the big lock, which the
