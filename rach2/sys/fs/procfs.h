@@ -307,7 +307,7 @@ struct fd_kept;
  * mount is outside the caller's namespace, and -ENOENT for a file whose
  * name was removed unless `how` is PROCFS_FD_SOURCE. For chdir, return
  * -ENOTDIR if the descriptor holds no directory node. On an error nothing
- * is held. The caller holds the big lock.
+ * is held. Takes the big lock for a node of a type that needs it. May sleep.
  */
 int procfs_fd_ref(const struct vpath *vp, struct vfs_ref *out, char *path, int how,
                   struct fd_kept **kept);

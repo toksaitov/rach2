@@ -405,9 +405,9 @@ int32_t struct_from_user(void *out, uint32_t known, uintptr_t from, unsigned lon
 int32_t mount_place_from_user(int dirfd, const char __user *upath, int how, struct vfs_place *at,
                               char **page);
 
-/** An O_PATH descriptor on the place `at`, with O_CLOEXEC when `flags` has
- * it: openat(2)'s answers. */
-int32_t mount_place_open(const struct vfs_place *at, int flags);
+/** An O_PATH descriptor on the place `at`, whose path page is `page`, with
+ * O_CLOEXEC when `flags` has it: openat(2)'s answers. */
+int32_t mount_place_open(const struct vfs_place *at, char *page, int flags);
 
 /** An O_PATH descriptor on the root of the mount `m`, which no path need
  * name, with O_CLOEXEC when `flags` has it; or a negative errno. */
