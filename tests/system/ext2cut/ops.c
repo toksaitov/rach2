@@ -31,9 +31,6 @@
 
 #include "cut.h"
 
-/* A file's bytes are records of RECORD bytes, each naming the file, the
- * generation of its write and its own offset, as replay.py reads them. */
-#define RECORD   32
 /* A file's bytes lie below FLAT, or in the chunks of SLOT. */
 #define FLAT     65536
 #define NSLOT    3
@@ -84,6 +81,12 @@ static unsigned long long draw(void)
 static long pick(long n)
 {
     return n > 0 ? (long)(draw() % (unsigned long long)n) : 0;
+}
+
+/** `pick` for the loads of other files, one of which has its own. */
+long chance(long n)
+{
+    return pick(n);
 }
 
 /** Go on past `rc` < 0 when it is ENOSPC, the answer of a volume that is
@@ -159,7 +162,7 @@ static void records(char *buf, unsigned id, unsigned gen, long long at, long len
 
 /** Write `len` bytes of records at `at` of the open file `fd`; return
  * whether all went, ENOSPC answering no. */
-static int put_records(int fd, unsigned id, unsigned gen, long long at, long len)
+int put_records(int fd, unsigned id, unsigned gen, long long at, long len)
 {
     static char buf[FLAT];
     long rc;
@@ -219,7 +222,7 @@ static unsigned long file_digest(int k, int fd)
 }
 
 /** fsync the directory `p`. */
-static void sync_path(const char *p)
+void sync_path(const char *p)
 {
     int fd = open(p, O_RDONLY | O_DIRECTORY);
 
@@ -896,7 +899,7 @@ static void op_unlink_link(void)
 
 /** The target of the symbolic link numbered `id`, `len` bytes: its name
  * and a colon, repeated. */
-static void target_of(char *buf, unsigned id, long len)
+void target_of(char *buf, unsigned id, long len)
 {
     char unit[24];
     int n = snprintf(unit, sizeof(unit), "%c.%x:", who, id);
@@ -946,14 +949,24 @@ static void op_unlink_symlink(void)
     obj[k].kind = 0;
 }
 
+/** The value of `len` bytes of an attribute of the file numbered `id`: its
+ * name, repeated. */
+void value_of(char *buf, unsigned id, long len)
+{
+    char unit[24];
+    int n = snprintf(unit, sizeof(unit), "own %c.%06x ", who, id & 0xFFFFFF);
+    long k;
+
+    for (k = 0; k < len; k++)
+        buf[k] = unit[k % n];
+}
+
 /** Set, replace or remove an attribute of one of our files. */
 static void op_xattr(void)
 {
     char p[192], key[16], value[1024];
     int k = any('f', NULL);
-    long len = 8 + pick(900), j;
-    char unit[24];
-    int n;
+    long len = 8 + pick(900);
 
     if (k < 0)
         return;
@@ -963,9 +976,7 @@ static void op_xattr(void)
         require(removexattr(p, key) == 0 || errno == ENODATA, p);
         return;
     }
-    n = snprintf(unit, sizeof(unit), "own %c.%06x ", who, obj[k].id & 0xFFFFFF);
-    for (j = 0; j < len; j++)
-        value[j] = unit[j % n];
+    value_of(value, obj[k].id, len);
     done(setxattr(p, key, value, (size_t)len, 0), 0, p);
 }
 
@@ -1235,7 +1246,7 @@ static void only(void)
 
 /** Become process `p` of a load: its letter, its generator drawn from the
  * seed and its areas, the shared two and its own. */
-static void enter(long seed, long p)
+void enter(long seed, long p)
 {
     me = p;
     who = (char)('a' + p);
@@ -1353,7 +1364,7 @@ static void rounds(int n)
 /** Append to /v/ballast until the volume has `room` blocks free past the
  * reserved ones, or until ENOSPC when `room` is below 0. ext2 decides ENOSPC
  * for a whole write, so a write it refuses is halved down to a block. */
-static void fill_to(long long room)
+void fill_to(long long room)
 {
     static char buf[1 << 20];
     struct statvfs sv;

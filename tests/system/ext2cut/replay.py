@@ -756,7 +756,8 @@ class Reader:
         older one, whose every commit, tree and file is there, and so must
         the index, which `git fsck` reads too. The log of the branch is not
         asked, since git appends to it and orders nothing by it, nor the lock
-        files that a git the cut ended leaves."""
+        files that a git the cut ended leaves. `commits` is how many the
+        branch then leads to."""
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": tmp, "LC_ALL": "C",
                "GIT_CONFIG_NOSYSTEM": "1"}
         with tempfile.TemporaryDirectory(dir=tmp) as top:
@@ -779,6 +780,7 @@ class Reader:
         said = p.stdout.decode("latin-1").split()
         if p.returncode != 0 or not said or said != [str(n) for n in range(len(said), 0, -1)]:
             return ["git log exits %d and names the commits %s" % (p.returncode, " ".join(said))]
+        self.commits = len(said)
         return []
 
     def walk(self, ino=2, path=""):
