@@ -162,10 +162,13 @@ static int fb_drop(struct fb_owner *o)
 }
 
 /** Take the screen for the caller and attach its description, as fb.h
- * specifies. Allocations precede any change of ownership. */
+ * specifies. Allocations precede any change of ownership, and the keyboard's
+ * state is read before the console's lock is taken, since that takes the
+ * terminal's lock, which goes first (`fb_handed_back`). */
 int32_t fb_take(fd_entry_t *e)
 {
     struct fb_handle *h = (struct fb_handle *)e->priv;
+    struct kd_state keyboard;
     struct fb_owner *o;
     uint32_t flags;
 
@@ -208,14 +211,15 @@ int32_t fb_take(fd_entry_t *e)
         }
     }
     console_unblank_now();
+    kd_state_save(&keyboard);
     flags = console_lock();
     if (o != fb_top) {
         if (fb_top) {
-            kd_state_save(&fb_top->keyboard);
+            fb_top->keyboard = keyboard;
             fb_top->mode = gfx_current.mode;
             fb_event(fb_top);
         } else {
-            kd_state_save(&fb_console);
+            fb_console = keyboard;
         }
         o->previous = fb_top;
         o->linked = 1;
