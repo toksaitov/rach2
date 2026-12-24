@@ -137,8 +137,8 @@ int smp_cpu_count(void);
 /**
  * Whether this processor may write what the big lock guards from where it
  * runs: it has begun a panic, which stopped the others; or it is not in an
- * NMI and holds the big lock or is the only processor started. klog keeps
- * a record made elsewhere for a processor that may (klog.c).
+ * NMI and holds the big lock or is the only processor started. klog writes a
+ * record made with interrupts off out at once only there (`klog_direct`).
  */
 int smp_serialized(void);
 

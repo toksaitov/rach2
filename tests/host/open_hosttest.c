@@ -822,24 +822,36 @@ int32_t pipe_reopen(struct fd_entry *e, const struct fd_entry *src, int flags)
     return -ENXIO;
 }
 
-/** The device row's /dev name, "dri/card0"; any other row fails. */
-const char *devfs_name_of(int block, uint32_t rdev)
+/** The device row's device is there; any other row fails. */
+int devfs_name_of(int block, uint32_t rdev, char name[DEVFS_NODE_NAME_MAX])
 {
     (void)block;
     (void)rdev;
+    (void)name;
     check(in_dev_open != 0, "unexpected device node open");
-    return "dri/card0";
+    return 1;
+}
+
+/** Fail the row: no row opens a device by its name. */
+int devfs_open(const char *name, int flags)
+{
+    (void)name;
+    (void)flags;
+    check(0, "unexpected device open");
+    return -ENXIO;
 }
 
 /** The device row's open of its device, which sleeps, running what the row
  * has happen meanwhile, and then finds the device gone: -ENXIO. Any other
  * row fails. */
-int devfs_open(const char *name, int flags)
+int devfs_open_number(int block, uint32_t rdev, int flags)
 {
     void (*meanwhile)(void) = in_dev_open;
 
+    (void)block;
+    (void)rdev;
     (void)flags;
-    check(meanwhile && __builtin_strcmp(name, "dri/card0") == 0, "unexpected device open");
+    check(meanwhile != 0, "unexpected device open");
     in_dev_open = 0;
     if (meanwhile) {
         meanwhile();
@@ -2492,14 +2504,6 @@ uint32_t procfs_ino_irq(int vector, int attr)
     (void)vector;
     (void)attr;
     check(0, "unexpected stat of an interrupt affinity file");
-    return 0;
-}
-
-/** Fail the row: no row walks to a name of /dev without the big lock. */
-int devfs_name_fixed(const char *name)
-{
-    (void)name;
-    check(0, "unexpected question about a /dev name");
     return 0;
 }
 

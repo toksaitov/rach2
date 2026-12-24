@@ -53,6 +53,7 @@
 #include "sys/proc/sched.h"
 #include "sys/proc/sched_debug.h"
 #include "sys/proc/smp.h"
+#include "sys/proc/suspend.h"
 #include "sys/proc/work.h"
 #include "sys/power.h"
 #include "sys/evdev.h"
@@ -303,12 +304,6 @@ static uint32_t timer_passes_late;
  * reference whoever's tick it is. Row 11 of the lock order. */
 static struct spinlock clock_pass_lock = SPINLOCK_INIT_NAMED("clock_pass");
 
-/* The boot processor's ticks in a row that wanted the big lock and did not
- * get it, and the count at which its tick waits for the lock all the same.
- * Four scheduler callbacks are 16 ms at 250 Hz and 4 ms at 1000 Hz. */
-static uint32_t boot_ticks_skipped;
-#define BOOT_TICK_SKIPS 4u
-
 static void timer_clock_try(int late);
 
 /**
@@ -439,30 +434,6 @@ static void timer_clock_try(int late)
 }
 
 /**
- * Take the big lock for the locked part of the boot processor's tick, or return
- * 0 when nothing waits for it, or to leave that part to a later tick. It is
- * wanted for the log while records are kept for a holder of the lock
- * (`klog_owed`), the console's work, and it is only tried; but
- * the tick waits for it when it is the BOOT_TICK_SKIPS'th in a row that did not
- * get it, so that the work is at most that late. Interrupts are off.
- */
-static int timer_lock_take(void)
-{
-    if (!klog_owed()) {
-        boot_ticks_skipped = 0;
-        return 0;
-    }
-    if (!bkl_try_enter()) {
-        if (++boot_ticks_skipped < BOOT_TICK_SKIPS) {
-            return 0;
-        }
-        bkl_enter();
-    }
-    boot_ticks_skipped = 0;
-    return 1;
-}
-
-/**
  * The boot processor's periodic work that takes only locks of its own, from the
  * cycle count `t`, each charged to its row: the lag device's answers under its
  * lock, the block requests' deadlines under the pool's lock, the ATA drives,
@@ -497,17 +468,17 @@ static void timer_load_event(struct hrtimer *timer)
 
 static struct hrtimer load_timer = HRTIMER_INIT(timer_load_event);
 
-/**
- * The boot processor's work under the big lock, from the cycle count `t`: the
- * log records kept for a holder of the lock, charged to their row; whatever
- * else needs the lock has a timer of its own (sys/bkltimer.h). The caller holds
- * the lock. Returns the cycle count at its end.
- */
-static uint64_t timer_locked_work(uint64_t t)
+/** Write out the log records that were kept where they were made, from the
+ * cycle count `t`, charged to their row: every processor's tick does, and an
+ * idle one's last step before its wait, so that a record is a tick late at
+ * most whoever is stuck. While another processor writes records, they are left
+ * to that one or to the next tick. Interrupts are off. Returns the cycle count
+ * at its end. */
+static uint64_t timer_log_work(uint64_t t)
 {
-    if (klog_owed()) {
+    if (klog_kept()) {
         klog_flush();
-        t = bkl_tick_charge_held(BKL_TICK_KLOG, t);
+        t = bkl_tick_charge(BKL_TICK_KLOG, t);
     }
     return t;
 }
@@ -598,7 +569,7 @@ static uint32_t (*const service_queries[])(void) = {ata_idle_ticks, block_reques
  * timekeeping and NTP through each second. Interrupts are off. */
 static uint32_t timer_service_ticks(void)
 {
-    uint32_t wait = klog_owed() ? 1u : TICK_HZ, next;
+    uint32_t wait = klog_kept() ? 1u : TICK_HZ, next;
     unsigned int i;
 
     for (i = 0; i < sizeof(service_queries) / sizeof(service_queries[0]); i++) {
@@ -632,16 +603,11 @@ static void timer_service_tick(void)
     }
 }
 
-/**
- * Run the boot processor's due services without waiting for the big lock:
- * the function of `service_timer`. Those with locks of their own run, and the
- * others, where one has work, under the lock when a try gets it; a failed try
- * leaves them due and retries in a millisecond. Interrupts are off and no lock
- * is held.
- */
+/** Run the boot processor's due services, each under locks of its own: the
+ * function of `service_timer`. Interrupts are off and no lock is held. */
 static void timer_service_event(struct hrtimer *timer)
 {
-    uint64_t start = arch_cycles(), t;
+    uint64_t start = arch_cycles();
     int poll;
 
     (void)timer;
@@ -650,19 +616,8 @@ static void timer_service_event(struct hrtimer *timer)
         timer_service_install();
         return;
     }
-    t = timer_own_work(start);
-    if (!klog_owed()) {
-        timer_service_rearm();
-    } else if (bkl_try_enter()) {
-        (void)timer_locked_work(t);
-        timer_service_rearm();
-        bkl_exit();
-    } else {
-        spin_lock(&service_lock);
-        timer_service_target(1u);
-        spin_unlock(&service_lock);
-        timer_service_install();
-    }
+    (void)timer_log_work(timer_own_work(start));
+    timer_service_rearm();
     (void)bkl_tick_charge(BKL_TICK_SERVICE, start);
 }
 
@@ -684,14 +639,16 @@ static int timer_idle_woken(void)
     return cpu->current != NULL && cpu->current == cpu->idle && cpu->current->need_resched;
 }
 
-/** A record this processor logged wakes the log's readers here, before the
- * look for ready work. Then the boot processor asks its services when they are
- * next due, and another tells it of an earlier need it finds. No lock but the
- * services' own is taken. */
+/** The records kept go out here (`timer_log_work`), and one this processor
+ * logged wakes the log's readers, before the look for ready work. Then the boot
+ * processor asks its services when they are next due, and another tells it of
+ * an earlier need it finds. No lock but the services' and the log's own is
+ * taken. */
 int timer_idle_prepare(void)
 {
     int64_t deadline;
 
+    (void)timer_log_work(arch_cycles());
     kmsg_tick();
     if (timer_idle_woken()) {
         return 0;
@@ -749,32 +706,28 @@ void timer_idle_work(void)
  *
  * The tick runs without the big lock, as Linux's does (`tick_sched_handle`,
  * kernel/time/tick-sched.c:253-278, and `update_process_times`,
- * kernel/time/timer.c:2514-2529), in two parts. The first runs on every tick,
- * each step under a spinlock of its own. The boot processor's tick makes the
- * clock's pass, which advances the tick count and carries the vDSO's clock on
- * (`timer_clock_pass`), under `clock_pass_lock`, one writer at a time; another
- * processor's tick makes it only when the boot processor's is late
- * (`timer_pass_late`), and none makes it while another is in it. Every tick
- * then accounts itself as idle or busy (`sched_account_tick`) and reads the
- * watched TSC's span where it is the processor's turn (`vclock_watch_cpu`), and
- * one that came in user mode is a quiescent state of its processor
- * (`rcu_tick`). On the boot processor the periodic work that has locks of its
- * own follows (`timer_own_work`): the lag device, the block requests'
- * deadlines, the ATA drives and the look for a lost interrupt of a USB
- * controller. No tick walks a list of timers: every sleeper, alarm and
- * program's timer of a clock is in a processor's tree (hrtimer.h). A signal the
- * accounting finds due, SIGVTALRM, SIGPROF or that of a POSIX timer of
- * processor time, is posted there (`cpu_timer_tick`, `ptimer_cpu_tick`), and
+ * kernel/time/timer.c:2514-2529), each step under a spinlock of its own. The
+ * boot processor's tick makes the clock's pass, which advances the tick count
+ * and carries the vDSO's clock on (`timer_clock_pass`), under
+ * `clock_pass_lock`, one writer at a time; another processor's tick makes it
+ * only when the boot processor's is late (`timer_pass_late`), and none makes it
+ * while another is in it. Every tick then accounts itself as idle or busy
+ * (`sched_account_tick`) and reads the watched TSC's span where it is the
+ * processor's turn (`vclock_watch_cpu`), and one that came in user mode is a
+ * quiescent state of its processor (`rcu_tick`). On the boot processor the
+ * periodic work that has locks of its own follows (`timer_own_work`): the lag
+ * device, the block requests' deadlines, the ATA drives and the look for a lost
+ * interrupt of a USB controller. No tick walks a list of timers: every sleeper,
+ * alarm and program's timer of a clock is in a processor's tree (hrtimer.h). A
+ * signal the accounting finds due, SIGVTALRM, SIGPROF or that of a POSIX timer
+ * of processor time, is posted there (`cpu_timer_tick`, `ptimer_cpu_tick`), and
  * the timer set again, as Linux's run_posix_cpu_timers does
  * (kernel/time/posix-cpu-timers.c).
  *
- * The second part is the boot processor's alone and takes the big lock, by a
- * try, only when something waits for it (`timer_lock_take`): the services that
- * need the lock and have no timer of their own (bkltimer.h) run where they have
- * work (`timer_locked_work`): the log records kept for a holder of the big
- * lock. A tick that does not get the lock leaves this part to a later one. On
- * an idle machine no tick and no idle entry takes the lock. Then each processor
- * wakes the log's readers when the log has grown (`kmsg_tick`).
+ * Then each processor writes out the log records that were kept where they
+ * were made (`timer_log_work`), so that they appear though the processor that
+ * made them, or the one that writes the log, is stuck for good, and wakes the
+ * log's readers when the log has grown (`kmsg_tick`).
  *
  * The tick is accounted as idle or busy before a signal it posts can wake a
  * process: the accounting records what the processor was doing when this tick
@@ -785,7 +738,7 @@ void timer_idle_work(void)
  * handler runs with interrupts off, and nothing it calls waits on hardware.
  *
  * Then the handler counts the tick against the current thread's slice
- * (`sched_tick`), with the lock let go, and asks for a switch once the slice
+ * (`sched_tick`) and asks for a switch once the slice
  * has run out or a thread should run first; the interrupt's end takes it
  * (`sched_irq_exit`): at once when the current process is in user mode, and at
  * the call's exit when it is inside a system call, since a switch in the
@@ -798,16 +751,12 @@ void timer_idle_work(void)
  * console byte, as process 0 is while the debug shell prints a line; such a
  * thread gives way at a later tick.
  *
- * Each part's time is charged to its row of `bkl/tick` (`bkl_tick_charge`, or
- * `bkl_tick_charge_held` for one under the big lock); a locked part that ran
- * inside a hold of the code the tick interrupted is also charged to `nested`,
- * since its time is that hold's.
+ * Each part's time is charged to its row of `bkl/tick` (`bkl_tick_charge`).
  */
 static void timer_handler(isr_params_t *params)
 {
     int boot = arch_cpu_id() == 0;
-    int nested = this_cpu()->bkl_depth > 0;
-    uint64_t t = arch_cycles(), start;
+    uint64_t t = arch_cycles();
 
     if (boot) {
         timer_clock_try(0);
@@ -825,14 +774,7 @@ static void timer_handler(isr_params_t *params)
         t = timer_own_work(t);
     }
 
-    if (boot && timer_lock_take()) {
-        start = t = bkl_tick_charge(BKL_TICK_LOCK, t);
-        (void)timer_locked_work(t);
-        if (nested) {
-            (void)bkl_tick_charge_held(BKL_TICK_NESTED, start);
-        }
-        bkl_exit();
-    }
+    (void)timer_log_work(t);
     if (boot) {
         timer_service_tick();
     } else if (cpu_table[0].tick_stopped) {
@@ -2445,18 +2387,58 @@ static struct vfs_mount *image_host;
  * Write out the file system of mount `m` and mark it unmounted cleanly, for
  * a power off: its type's `shutdown`, which waits SHUTDOWN_WRITERS_MS at
  * most for the writers inside, or else its namespace lock, taken and never
- * given back, and `prepare_unmount`. May sleep. @return 1 when it was
- * marked clean.
+ * given back, and `prepare_unmount`. Under the big lock, as a volume's
+ * unmount. May sleep. @return 1 when it was marked clean.
  */
 static int shutdown_mount(struct vfs_mount *m)
 {
     const struct vfs_ops *ops = m->type->ops;
+    int clean;
 
+    bkl_enter();
     if (ops->shutdown) {
-        return ops->shutdown(m, tick_count() + MS_TO_TICKS(SHUTDOWN_WRITERS_MS)) == 0;
+        clean = ops->shutdown(m, tick_count() + MS_TO_TICKS(SHUTDOWN_WRITERS_MS)) == 0;
+    } else {
+        vfs_ns_lock(m);
+        clean = !ops->prepare_unmount || ops->prepare_unmount(m) == 0;
     }
-    vfs_ns_lock(m);
-    return !ops->prepare_unmount || ops->prepare_unmount(m) == 0;
+    bkl_exit();
+    return clean;
+}
+
+/**
+ * The newest mount of a disk made before the mount numbered `below`, or NULL;
+ * a bind shows another's file system and is no such mount. Its number goes to
+ * `*seq`. When it is being unmounted, `*ending` is set and its record may go
+ * at any moment. Otherwise it is entered as sync(2) enters it, a visit the
+ * shutdown never ends, so that no unmount that begins later ends the mount
+ * under it.
+ */
+static struct vfs_mount *shutdown_pick(uint32_t below, uint32_t *seq, int *ending)
+{
+    struct vfs_ending end;
+    struct vfs_mount *m, *pick;
+    int i, state, again;
+
+    do {
+        pick = 0;
+        rcu_read_lock();
+        for (i = 1; i < vfs_mount_slots(); i++) {
+            m = vfs_mount_at(i);
+            if (!m || !m->dev || m->bind_of || m->seq >= below || (pick && m->seq < *seq)) {
+                continue;
+            }
+            state = *(volatile int *)&m->state;
+            if (state == VFS_ACTIVE || state == VFS_UNMOUNTING) {
+                *ending = state == VFS_UNMOUNTING;
+                *seq = m->seq;
+                pick = m;
+            }
+        }
+        again = pick && !*ending && vfs_enter_sync(pick, &end) != 0;
+        rcu_read_unlock();
+    } while (again);
+    return pick;
 }
 
 /**
@@ -2468,33 +2450,22 @@ static int shutdown_mount(struct vfs_mount *m)
  * volume that holds the root's image, which goes after the root. Each is logged
  * as `shutdown: SOURCE: unmounted`, or as failed, after which its next mount
  * checks it. One that is being unmounted is waited for until the tick
- * `deadline`, and written if it stays. May sleep.
+ * `deadline`, and written if it stays; past the deadline it is left to its
+ * unmount. May sleep.
  */
 static void shutdown_others(uint64_t deadline)
 {
-    uint32_t below = 0xffffffffu;
-    struct vfs_mount *m, *pick;
-    int i;
+    uint32_t below = 0xffffffffu, seq = 0;
+    struct vfs_mount *pick;
+    int ending = 0;
 
-    for (;;) {
-        pick = 0;
-        for (i = 1; i < vfs_mount_slots(); i++) {
-            m = vfs_mount_at(i);
-            if (m && m->seq < below && (!pick || m->seq > pick->seq)) {
-                pick = m;
-            }
-        }
-        if (!pick) {
-            return;
-        }
-        if (pick->state == VFS_UNMOUNTING && pick->dev && !pick->bind_of &&
-            vfs_unmounts_wait(deadline)) {
+    while ((pick = shutdown_pick(below, &seq, &ending)) != 0) {
+        if (ending && vfs_unmounts_wait(deadline)) {
             continue;
         }
-        below = pick->seq;
-        if (pick->state != VFS_ACTIVE || !pick->dev || pick->bind_of ||
-            (pick->flags & VFS_MS_RDONLY) || pick == vfs_root_mount() || pick == image_host ||
-            vfs_mount_gone(pick)) {
+        below = seq;
+        if (ending || (pick->flags & VFS_MS_RDONLY) || pick == vfs_root_mount() ||
+            pick == image_host || vfs_mount_gone(pick)) {
             continue;
         }
         if (shutdown_mount(pick)) {
@@ -2506,18 +2477,6 @@ static void shutdown_others(uint64_t deadline)
     }
 }
 
-/* Whether a shutdown has begun; a second caller sleeps on `shutdown_wq`,
-   which nothing wakes, until the machine stops. */
-static int shutdown_started;
-static wait_queue_t shutdown_wq;
-
-/** The wait condition of a second shutdown: never true. */
-static int shutdown_never(void *arg)
-{
-    (void)arg;
-    return 0;
-}
-
 /**
  * The one way out of a running Rach2, from the debug shell or from
  * reboot(2).
@@ -2526,8 +2485,8 @@ static int shutdown_never(void *arg)
  * runs the firmware's `\_PTS(5)` there, whose methods may wait on the
  * embedded controller.
  *
- * The first caller goes on, and a second one sleeps for good
- * (`shutdown_started`).
+ * The first caller goes on, and a second one sleeps for good, as a suspend is
+ * refused from here on (`suspend_shut`).
  *
  * An unmount under way is waited for, for SHUTDOWN_WRITERS_MS at most
  * (`vfs_unmounts_wait`), since the machine would otherwise stop in the middle
@@ -2557,10 +2516,11 @@ static int shutdown_never(void *arg)
  * it waits for, and only that process can let it go: a shutdown that waited for
  * it with scheduling off would wait for ever on an idle machine.
  *
- * Scheduling is disabled next, so that a second caller cannot exist: the
- * timer does not switch away from a system call (`in_syscall`),
- * `sched_disable` covers the debug shell and the kernel threads, where it
- * would, and nothing returns from here to enter again. Between the unmount
+ * The big lock is taken next and kept to the end, since it is what guards the
+ * page cache of a KRFFS root and the consoles. Scheduling is disabled then, so
+ * that nothing else runs on this processor: the timer does not switch away
+ * from a system call (`in_syscall`), and `sched_disable` covers the debug shell
+ * and the kernel threads, where it would. Between the unmount
  * and `sched_disable` only the wait for the USB thread's pass to end sleeps
  * (`usb_thread_park`), after which nothing serves a stick; without a root on
  * a disk to unmount, the page cache is flushed before it as well, so that
@@ -2605,12 +2565,7 @@ void kernel_shutdown(int how)
     uint64_t deadline;
     int unmounted = 0, over;
 
-    if (shutdown_started) {
-        for (;;) {
-            (void)wq_wait_event_nointr(&shutdown_wq, shutdown_never, 0);
-        }
-    }
-    shutdown_started = 1;
+    suspend_shut();
     power_prepare(how);
     deadline = tick_count() + MS_TO_TICKS(SHUTDOWN_WRITERS_MS);
     do {
@@ -2629,6 +2584,7 @@ void kernel_shutdown(int how)
                  image_host->source);
         }
     }
+    bkl_enter();
     if (!_krffs_on_disk && !root) {
         (void)pc_sync();
     }

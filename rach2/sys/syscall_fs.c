@@ -602,7 +602,8 @@ static const struct vfs_mount *file_type_mount(const fd_entry_t *e);
  * has it or by a holder of one (`socket_ref`); of an object
  * marked unlocked (`file_ops_unlocked`) but an end of a FIFO of the KRFFS root,
  * which may be an orphan's last holder; of one whose `close` alone is
- * (FILE_OPS_ENDS_UNLOCKED), and of one with none, as /dev/null; of a file or
+ * (FILE_OPS_ENDS_UNLOCKED), and of one with none, as /dev/null; of the
+ * console, which releases nothing; of a file or
  * directory of a type that sets `ends_unlocked`; and of a synthetic directory
  * or node, whose record frees itself. The end of the description judges what
  * it holds itself (`fd_ofd_unref`). It takes no lock.
@@ -620,8 +621,8 @@ static int fd_ends_unlocked(const fd_entry_t *e)
     if (e->ops) {
         return !e->ops->close || (e->ops->flags & FILE_OPS_ENDS_UNLOCKED) || file_ops_unlocked(e);
     }
-    return e->type == FD_TYPE_SYNTH_DIR || e->type == FD_TYPE_SYNTH_PATH ||
-           (m && vfs_mount_base(m)->type->ends_unlocked);
+    return e->type == FD_TYPE_CONSOLE || e->type == FD_TYPE_SYNTH_DIR ||
+           e->type == FD_TYPE_SYNTH_PATH || (m && vfs_mount_base(m)->type->ends_unlocked);
 }
 
 /** The big lock is taken as `fd_teardown` takes it: a description that
@@ -3512,18 +3513,13 @@ static int resolve_attrs(struct unlocked_path *up, int flags, struct vfs_ref *ou
 /**
  * Whether the attributes of the synthetic node `vp`, the access to it and its
  * target are read under the big lock, a final link followed when `follow`:
- * those of a device of /dev that comes and goes (`devfs_name_fixed`), whose
- * table that lock guards, and of the object a descriptor's or a namespace's
- * link is followed to. The others are constants, or are read from a process or
- * a table under its own locks.
+ * those of the object a descriptor's or a namespace's link is followed to. The
+ * others are constants, or are read from a process or a table under its own
+ * locks.
  */
 static int synth_attrs_big(const struct vpath *vp, int follow)
 {
     switch (vp->kind) {
-    case VNODE_DEV:
-        return !devfs_name_fixed(vp->name);
-    case VNODE_DEV_SUBDIR:
-        return 1;
     case VNODE_PROC_FD_LINK:
     case VNODE_PROC_NS_LINK:
         return follow;
@@ -4795,7 +4791,8 @@ static int32_t proc_fd_reopen_node(const struct vfs_ref *keep, struct vfs_name *
 static int32_t proc_fd_reopen_device(fd_entry_t *src, int flags)
 {
     uint32_t mode = devfs_fd_mode(src), uid, gid;
-    const char *name = devfs_name_of((mode & 0170000u) == 0060000u, devfs_rdev(src));
+    uint32_t rdev = devfs_rdev(src);
+    int block = (mode & 0170000u) == 0060000u;
     struct open_file *ofd = src->ofd;
     struct vfs_ref keep;
     int32_t rc;
@@ -4809,7 +4806,7 @@ static int32_t proc_fd_reopen_device(fd_entry_t *src, int flags)
         vfs_desc_close(keep.mnt, keep.node, NULL);
         return rc;
     }
-    if (!name) {
+    if (!devfs_name_of(block, rdev, NULL)) {
         return -ENXIO;
     }
     if (ofd && ofd->synth_mnt) {
@@ -4820,7 +4817,7 @@ static int32_t proc_fd_reopen_device(fd_entry_t *src, int flags)
         devfs_fd_owner(src, &uid, &gid);
         rc = cred_access_bits(uid, gid, mode & 0777u, open_want(flags), 0);
     }
-    return rc != 0 ? rc : devfs_open(name, flags);
+    return rc != 0 ? rc : devfs_open_number(block, rdev, flags);
 }
 
 static int32_t proc_fd_open_from(fd_entry_t *src, int flags);
@@ -5931,7 +5928,6 @@ static int32_t open_device(int block, uint32_t rdev, int flags, const struct vfs
 {
     uint32_t major = (rdev >> 8) & 0xFFFu;
     uint32_t minor = (rdev & 0xFFu) | ((rdev >> 12) & 0xFFF00u);
-    const char *name;
 
     if (!block && major == 136) {
         return minor < PTY_KERNEL_INDEX ? pty_open_slave((int)minor, flags, 0) : -ENXIO;
@@ -5950,8 +5946,7 @@ static int32_t open_device(int block, uint32_t rdev, int flags, const struct vfs
             return rc;
         }
     }
-    name = devfs_name_of(block, rdev);
-    return name ? devfs_open(name, flags) : -ENXIO;
+    return devfs_open_number(block, rdev, flags);
 }
 
 /**
@@ -9247,7 +9242,8 @@ long sys_openat2(isr_params_t *params)
 }
 
 /**
- * A socket of the network has no operations, and its calls and its release ask
+ * The console has no operations and needs no lock but its terminal's (tty.h). A
+ * socket of the network has none either, and its calls and its release ask
  * `fd_net_unlocked`; a description that names a file is released by a file
  * system, but an end of a FIFO, which names the FIFO's file, moves bytes in its
  * pipe alone; and an operation that moves the description's offset
@@ -9262,6 +9258,9 @@ long sys_openat2(isr_params_t *params)
  */
 int file_ops_unlocked(const fd_entry_t *e)
 {
+    if (e && e->type == FD_TYPE_CONSOLE) {
+        return 1;
+    }
     if (!e || !e->ops || !(e->ops->flags & FILE_OPS_UNLOCKED) || e->type == FD_TYPE_SOCKET ||
         ops_offset_moves(e)) {
         return 0;
@@ -9271,14 +9270,14 @@ int file_ops_unlocked(const fd_entry_t *e)
 
 int file_seek_unlocked(const fd_entry_t *e)
 {
-    return file_ops_unlocked(e) && e->ops->llseek;
+    return file_ops_unlocked(e) && e->ops && e->ops->llseek;
 }
 
 /** A stream of the network answers from the word its last change stored, and
- * any other socket of it from words of its own (`socket_poll`). What
- * has no poll of its own and is neither a socket nor the console, a file or a
- * directory above all, is always ready (`poll_fd`), and the answer reads
- * nothing but the entry. */
+ * any other socket of it from words of its own (`socket_poll`), and the
+ * console under its terminal's lock (`tty_poll`). Anything else with no poll of
+ * its own, a file or a directory above all, is always ready (`poll_fd`), and
+ * the answer reads nothing but the entry. */
 int file_poll_unlocked(const fd_entry_t *e)
 {
     if (!e) {
@@ -9290,17 +9289,18 @@ int file_poll_unlocked(const fd_entry_t *e)
     if (e->type == FD_TYPE_SOCKET) {
         return fd_net_unlocked(e);
     }
-    return e->type != FD_TYPE_CONSOLE;
+    return 1;
 }
 
 /**
  * An ioctl touches the held device, not its retained inode or offset.
  * Its FILE_OPS_UNLOCKED dispatcher takes any lock its request needs,
- * as Linux's unlocked_ioctl does even for a file-system device node.
+ * as Linux's unlocked_ioctl does even for a file-system device node. The
+ * console's requests do the same.
  */
 int file_ioctl_unlocked(const fd_entry_t *e)
 {
-    return e && e->ops && (e->ops->flags & FILE_OPS_UNLOCKED);
+    return e && (e->type == FD_TYPE_CONSOLE || (e->ops && (e->ops->flags & FILE_OPS_UNLOCKED)));
 }
 
 /** The mount of the regular file or directory of a mounted type that
@@ -25748,7 +25748,7 @@ static int synth_entry(const char *what, uint32_t inode, uint8_t type, char *nam
 static int synth_dev_dir_dirent(int row, int n, char *name, uint64_t *ino, uint8_t *dtype)
 {
     const struct synth_dev_dir *d = synth_dev_dir_at(row);
-    const char *dn = NULL;
+    char dn[DEVFS_NODE_NAME_MAX];
     uint32_t dino = 0;
     int i;
 
@@ -25759,10 +25759,8 @@ static int synth_dev_dir_dirent(int row, int n, char *name, uint64_t *ino, uint8
             return synth_entry(synth_dev_dir_leaf(sub), sub->ino, DT_DIR, name, ino, dtype);
         }
     }
-    if (!d || !devfs_subdir_dirent(d->name, n, &dn, &dino)) {
-        dn = NULL;
-    }
-    return synth_entry(dn, dino, DT_CHR, name, ino, dtype);
+    i = d && devfs_subdir_dirent(d->name, n, dn, &dino);
+    return synth_entry(i ? dn : NULL, dino, DT_CHR, name, ino, dtype);
 }
 
 /** The `n`th entry of /sys/devices/system/cpu, as `synth_sys_dirent`
@@ -26132,16 +26130,16 @@ static int synth_sysvipc_dirent(int n, char *name, uint64_t *ino, uint8_t *dtype
 static int synth_dev_dirent(const struct vfs_mount *dev, int n, char *name, uint64_t *ino,
                             uint8_t *dtype)
 {
-    const char *dn = NULL;
+    char dn[DEVFS_NODE_NAME_MAX];
     uint32_t dino = 0;
     uint32_t dmode = 0;
     uint64_t mino = 0;
     int i, named = 0;
 
-    while (dev && vfs_named_mount(dev, named, &dn, &mino)) {
+    while (dev && vfs_named_mount(dev, named, NULL, NULL)) {
         named++;
     }
-    if (n < named && vfs_named_mount(dev, n, &dn, &mino)) {
+    if (n < named && vfs_named_mount(dev, n, dn, &mino)) {
         synth_name_put(name, dn);
         *ino = mino;
         *dtype = DT_DIR;
@@ -26174,7 +26172,7 @@ static int synth_dev_dirent(const struct vfs_mount *dev, int n, char *name, uint
             return 1;
         }
     }
-    if (!devfs_dirent(n, &dn, &dino) || !dn) {
+    if (!devfs_dirent(n, dn, &dino)) {
         return 0;
     }
     synth_name_put(name, dn);
@@ -26614,17 +26612,16 @@ static const struct vfs_mount *synth_dev_mount(const struct synth_dir *sd,
 }
 
 /**
- * Whether the directory `sd` is listed under the big lock: one of /dev, whose
- * tables that lock guards, as it does those of the vectors and the sound cards.
- * The others list constants, or a table under a lock of its own: the processes,
- * a process's threads and descriptors, the interfaces, the disks, the functions
- * of the PCI bus, what drivers put in /sys and what root made under /dev.
+ * Whether the directory `sd` is listed under the big lock: one of the
+ * terminals, the vectors or the sound cards, whose tables that lock guards. The
+ * others list constants, or a table under a lock of its own: the processes, a
+ * process's threads and descriptors, the interfaces, the disks, the functions
+ * of the PCI bus, the devices of /dev, what drivers put in /sys and what root
+ * made under /dev.
  */
 static int synth_list_big(const struct synth_dir *sd)
 {
     switch (sd->kind) {
-    case VNODE_DEV_DIR:
-    case VNODE_DEV_SUBDIR:
     case VNODE_PTS_DIR:
     case VNODE_PROC_IRQ_DIR:
     case VNODE_PROC_ASOUND_DIR:

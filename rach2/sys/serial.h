@@ -140,12 +140,13 @@ int serial_try_getc(void);
 /*
  * A line that carries the console beside the UART or in its place: the port
  * of a virtio console (virtio/virtio_console.c). The record outlives its
- * attachment, since a processor that writes a report without the big lock
- * may be in `out` when the line is detached; a line that has no device then
- * discards what it is given.
+ * attachment, since a processor that writes a record or a report may be in
+ * `out` when the line is detached; a line that has no device then discards
+ * what it is given.
  *
  * out: take one byte to send. Called with interrupts on or off, from a
- *     handler, during a panic, and by a processor without the big lock.
+ *     handler and during a panic, by klog's owner and by a processor that
+ *     writes a report.
  * flush: send what `out` took and wait, a bounded time, until the device
  *     has it, so that a reset or a power off that follows loses none.
  * rx_room: the ring has room again after a `serial_rx_feed` that it could
@@ -166,13 +167,13 @@ struct serial_line {
  * ring holds what the line feeds (`serial_rx_feed`), the UART is no longer
  * read and its receive interrupt is off; otherwise the line's input is
  * not the console's and the UART's still is. A second attach replaces the
- * first. Under the big lock.
+ * first. The caller holds klog (`klog_hold`), whose owner gives the line its
+ * bytes.
  */
 void serial_line_attach(const struct serial_line *line, int input, int uart);
 
 /** Give the console back to the UART when `line` is the console's line:
- * its output, its input and its receive interrupt as they were. Under the
- * big lock. */
+ * its output, its input and its receive interrupt as they were. */
 void serial_line_detach(const struct serial_line *line);
 
 /**
@@ -184,8 +185,8 @@ void serial_line_detach(const struct serial_line *line);
 int serial_rx_feed(const unsigned char *buf, int n);
 
 /** Run the function `serial_set_rx_notify` gave when the ring holds a
- * byte, as the UART's interrupt does after its service. Interrupts off,
- * under the big lock, from the line's interrupt. */
+ * byte, as the UART's interrupt does after its service. Interrupts off, from
+ * the line's interrupt. */
 void serial_rx_fed(void);
 
 /** Send what a line has taken and not yet sent (`flush` of the line);

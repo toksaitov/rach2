@@ -768,33 +768,6 @@ void watchdog_sched(void)
     softlockup_fn(&wd[arch_cpu_id()]);
 }
 
-/**
- * Write out klog's kept records when the processor that holds the big lock,
- * other than this one, has been reported hard-locked and has taken no tick
- * for a sample period since: the reports of the detectors, made in an NMI
- * or without the big lock, wait for a processor that holds it
- * (`klog_flush`), and that one is locked up. One that took a tick has come
- * back, and writes them out itself. A tick runs it, and so does each
- * sample period of a wait for the big lock (`watchdog_wait`), since under
- * load every other processor soon waits there with interrupts off and
- * takes no tick. Linux has no lock that every waiter spins on: its buddy
- * report runs in a processor that still takes interrupts, and printk's
- * irq_work writes it out there (kernel/printk/printk.c:4524-4583).
- */
-static void flush_for_holder(int me)
-{
-    uint64_t now = arch_cycles(), cycles = sample_cycles();
-    int c;
-
-    for (c = 0; c < NR_CPUS; c++) {
-        if (c != me && cpu_table[c].bkl_depth > 0 && wd[c].hardlockup_warned &&
-            (cycles == 0 || (int64_t)(now - wd[c].tick_tsc) > (int64_t)cycles)) {
-            klog_flush_stuck();
-            return;
-        }
-    }
-}
-
 /** Move the settings generation and wake parked CPUs to restart it. The
  * barrier keeps the new setting after the move (`watchdog_timer_fn`). */
 void watchdog_reconfigure(void)
@@ -871,9 +844,6 @@ static void watchdog_run(isr_params_t *params)
     if (w->timer_unset) {
         w->timer_unset = 0;
         w->timer_ns = now;
-    }
-    if (klog_kept()) {
-        flush_for_holder((int)arch_cpu_id());
     }
     if (FRAME_USER(params) || this_cpu()->idle_wait) {
         softlockup_fn(w);
@@ -980,7 +950,7 @@ void watchdog_wait(void)
         update_touch_ts(w);
         watchdog_hardlockup_kick(w, e);
         if (klog_kept()) {
-            flush_for_holder((int)arch_cpu_id());
+            klog_flush();
         }
     } else if ((e & WD_HARD) && !wd_perf && ++w->wait_periods % 3u == 0) {
         buddy_check(w);

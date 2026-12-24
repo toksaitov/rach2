@@ -40,7 +40,7 @@ A waiter passed over thus waits its 1024 turns, and then only for the claims of 
 ## Limits
 
 * No paravirtual spin lock. Under KVM, Linux's waiters halt after a bounded spin and the releaser wakes them by hypercall (`kernel/locking/qspinlock_paravirt.h`); Rach2's take the lock by test-and-set there. A halted waiter could not answer `smp_service`'s requests, which the holder may be waiting for.
-* A processor that the panic stops inside a wait stays queued, and the lock passes none behind it; the panic path takes no spin lock once the others are stopped (`console_lock` and `smp_serialized` answer at once while panicking).
+* A processor that the panic stops inside a wait stays queued, and the lock passes none behind it; the panic path takes no spin lock once the others are stopped (`console_lock` and klog's owner answer at once while panicking).
 
 ## Tests
 

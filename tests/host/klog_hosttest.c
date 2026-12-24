@@ -22,8 +22,9 @@
  * indirectly. That a re-entrant record does not tear the one being delivered,
  * and is printed after it rather than lost, is checked outright by re-entering
  * from the screen recorder. That the formatter's shared sink is protected is
- * checked by counting the brackets: one klog call takes exactly three, the
- * build, the ring append and the look at the queue, and they balance. A host
+ * checked by counting the brackets: one klog call takes exactly five, the
+ * question whether the record may go out, the build, the ring append, the look
+ * at the queue and the owner's leave, and they balance. A host
  * has no interrupts to land in the middle, so the count is what stands in for
  * the case that cannot be staged here.
  *
@@ -79,9 +80,9 @@ static int kept_then_nested;     /* at the screen: keep a record, then make one 
 static int holder_at_serial;     /* at the port: processor 0 makes a record */
 static int kept_at_serial;       /* at the port: processor 2 keeps a record */
 static int panicking;            /* what `k_panicking` says */
-static int relax_frees;          /* the other writer finishes at a wait's turn */
-static unsigned relax_turns;     /* the turns of a wait for the other writer */
-static unsigned serial_at_relax; /* the port's bytes when the other finished */
+static int relax_frees;          /* the owner leaves at a wait's turn */
+static unsigned relax_turns;     /* the turns of a wait for the owner */
+static unsigned serial_at_relax; /* the port's bytes when the owner left */
 static int stop_at_serial;       /* the panic stops this processor at this byte */
 static int stop_at_net;          /* the same, at this byte handed to netconsole */
 static jmp_buf stopped;          /* where a processor the panic stopped goes */
@@ -276,14 +277,47 @@ int k_panicking(void)
 }
 
 /** A turn of a wait: the ring's lock is never held by another here, and
- * while `relax_frees` another processor writing the kept records out
- * finishes at the wait's first turn, which notes the port's bytes then. */
+ * while `relax_frees` another processor that is klog's owner leaves at the
+ * wait's first turn, which notes the port's bytes then. */
 static void relax_turn(void);
 
 void arch_relax(void)
 {
     relax_turns++;
     relax_turn();
+}
+
+/** Every record is made with interrupts off, so that one goes out at once only
+ * from processor 0. */
+int kirq_enabled(void)
+{
+    return 0;
+}
+
+static unsigned pauses, resumes, delays;
+
+/** Count the times a waiter lets the big lock go. */
+int bkl_pause(void)
+{
+    pauses++;
+    return 1;
+}
+
+/** Count the times it takes the lock back. */
+void bkl_resume(int depth)
+{
+    resumes += depth == 1;
+}
+
+/** No other processor asks for anything here. */
+void smp_service(void)
+{}
+
+/** Count the delays of a bounded wait. */
+void k_udelay(uint32_t us)
+{
+    (void)us;
+    delays++;
 }
 
 /** No lockup detector to touch here. */
@@ -393,14 +427,17 @@ void console_unlock(uint32_t flags)
 }
 
 #include "../../rach2/sys/klog.c"
+
+/* Every processor outside an NMI. */
+struct percpu cpu_table[NR_CPUS];
 #include "compat/bkltimer_host.h"
 
-/** The other writer's end at a wait's turn, while `relax_frees`. */
+/** The owner's end at a wait's turn, while `relax_frees`. */
 static void relax_turn(void)
 {
-    if (relax_frees && defer_taking != 0u) {
+    if (relax_frees && klog_owner != 0u) {
         serial_at_relax = serial_len;
-        defer_taking = 0;
+        klog_owner = klog_users = 0;
     }
 }
 
@@ -436,9 +473,6 @@ static void reset(void)
     ring_st[0].kept = 0;
     ring_st[1] = ring_st[0];
     ring_cur = 0;
-    for (i = 0; i < NR_CPUS; i++) {
-        console_held[i] = 0;
-    }
     for (i = 0; i < KLOG_RING_SIZE; i++) {
         ring[i] = 0;
     }
@@ -449,7 +483,8 @@ static void reset(void)
     relax_turns = serial_at_relax = 0;
     defer_head = defer_tail = defer_lost = 0;
     defer_skip = 0;
-    defer_taking = klog_users = 0;
+    klog_owner = klog_users = 0;
+    pauses = resumes = delays = 0;
     ring_lock = 0;
     for (i = 0; i < KLOG_DEFER_MAX; i++) {
         defer_whole[i] = 0;
@@ -640,9 +675,9 @@ static void bracket_rows(void)
 
     reset();
     klog(KLOG_INFO, "b", "check: the brackets");
-    CHECK("a record takes three brackets", irq_pairs == 3);
+    CHECK("a record takes five brackets", irq_pairs == 5);
     ring_text(text, sizeof(text));
-    CHECK("and a read takes one more", irq_pairs == 4);
+    CHECK("and a read takes one more", irq_pairs == 6);
     CHECK("and leaves none open", irq_depth == 0 && irq_unbalanced == 0);
 }
 
@@ -865,12 +900,10 @@ static void kept_rows(void)
 
 /**
  * The records kept for later, when there are more than the queue holds,
- * which counts the ones it drops; and when the holder of the big lock is
- * locked up and another processor writes them out (`klog_flush_stuck`),
- * which stands back while the holder is in the middle of a record, while
- * the holder, back while it writes them, keeps its own for later.
+ * which counts the ones it drops; and those made beside klog's owner, which
+ * no record waits for and any processor writes out once it has left.
  */
-static void kept_stuck_rows(void)
+static void kept_beside_rows(void)
 {
     char text[CAP];
     int i;
@@ -894,68 +927,64 @@ static void kept_stuck_rows(void)
     CHECK("and every one reaches the ring once",
           count_lines(text) == KLOG_DEFER_MAX + 2 && !klog_kept());
 
-    /* Another processor writes them out for a holder locked up. */
+    /* A record of the big lock's holder while processor 1 writes. */
     reset();
+    klog_owner = 2;
+    klog_users = 1;
+    klog(KLOG_ERR, "holder", "made: beside the owner");
+    klog_flush();
+    CHECK("a record made beside the owner is kept, and a flush leaves it",
+          klog_len() == 0 && klog_kept() && klog_owner == 2);
+    klog_owner = klog_users = 0;
     host_cpu = 1;
-    klog(KLOG_ERR, "watchdog", "report: of the holder");
-    klog_users = 1; /* the holder is in the middle of a record */
-    klog_flush_stuck();
-    CHECK("the writer stands back while the holder is in a record",
-          klog_len() == 0 && klog_kept() && defer_taking == 0);
-    klog_users = 0;
     holder_at_serial = 1;
-    klog_flush_stuck();
+    klog_flush();
     ring_text(text, sizeof(text));
-    CHECK("otherwise it writes them out, and a holder back meanwhile keeps its own",
-          streq(text, "<3>[0.000000] watchdog: report: of the holder\n") && klog_kept());
+    CHECK("any processor writes it out then, and one made meanwhile is kept",
+          streq(text, "<3>[0.000000] holder: made: beside the owner\n") && klog_kept());
     serial[serial_len] = '\0';
-    CHECK("and the port has only the report",
-          streq(serial, "<3>[0.000000] watchdog: report: of the holder\r\n"));
-    CHECK("and lets the state go when done",
-          defer_taking == 0 && klog_delivering == 0 && pending_count() == 0);
+    CHECK("and the port has only the first",
+          streq(serial, "<3>[0.000000] holder: made: beside the owner\r\n"));
+    CHECK("and klog has no owner after it",
+          klog_owner == 0 && klog_users == 0 && klog_delivering == 0 && pending_count() == 0);
     host_cpu = 0;
     klog(KLOG_INFO, "holder", "next: after the writer is done");
     ring_text(text, sizeof(text));
-    CHECK("the holder's next record writes its kept one out ahead of itself",
-          streq(text, "<3>[0.000000] watchdog: report: of the holder\n"
+    CHECK("the next record writes the kept one out ahead of itself",
+          streq(text, "<3>[0.000000] holder: made: beside the owner\n"
                       "<3>[0.000000] holder: back: while another writes the kept records\n"
                       "<6>[0.000000] holder: next: after the writer is done\n"));
-    CHECK("and the holder leaves klog as it entered", klog_users == 0);
 }
 
 /**
- * Two processors that find the holder locked up: the second leaves the
- * first's number in `defer_taking`; a nested record of the holder's stays
- * in while a writer has exchanged it but not yet stood back; and the
- * writer takes only the records kept when it began, over the second pass
- * that more than the queue holds takes.
+ * The owner: a second processor leaves the first's number in place, a nested
+ * record of the owner's stays in, and a flush writes out only the records kept
+ * when it began, over the second pass that more than the queue holds takes.
  */
-static void flusher_rows(void)
+static void owner_rows(void)
 {
     char text[CAP];
     int i;
 
-    /* A second writer while processor 1 writes them out. */
     reset();
     host_cpu = 1;
-    klog(KLOG_ERR, "watchdog", "report: of the holder");
-    defer_taking = 2; /* processor 1 is writing the kept records out */
+    klog(KLOG_ERR, "watchdog", "report: of the tick");
+    klog_owner = 2; /* processor 1 is writing */
+    klog_users = 1;
     host_cpu = 2;
-    klog_flush_stuck();
+    klog_flush();
     CHECK("a second writer leaves the first's number and writes nothing",
-          defer_taking == 2 && klog_len() == 0 && klog_kept());
-    host_cpu = 0;
-    klog(KLOG_INFO, "holder", "next: while processor 1 writes");
-    CHECK("and the holder still keeps its record for later", klog_len() == 0 && klog_users == 0);
+          klog_owner == 2 && klog_users == 1 && klog_len() == 0 && klog_kept());
+    CHECK("and cannot hold klog by a try", !klog_try_hold() && klog_owner == 2);
 
-    /* A nested record of the holder's, after a writer's exchange. */
+    /* A nested record of the owner's, whose interrupts are off. */
     reset();
-    klog_users = 1; /* the holder is in the middle of a record */
-    defer_taking = 2;
-    klog(KLOG_ERR, "irq", "landed: inside the holder's record");
-    CHECK("a nested record stays in whatever defer_taking says",
-          klog_len() > 0 && !klog_kept() && klog_users == 1);
-    klog_users = 0;
+    host_cpu = 1;
+    klog_owner = 2;
+    klog_users = 1;
+    klog(KLOG_ERR, "irq", "landed: inside the owner's hold");
+    CHECK("a nested record of the owner's goes out", klog_len() > 0 && !klog_kept());
+    CHECK("and leaves it the owner", klog_owner == 2 && klog_users == 1);
 
     /* One more kept than the queue holds, and one kept while the writer
      * writes the first pass, which the second pass leaves for the next. */
@@ -965,56 +994,100 @@ static void flusher_rows(void)
         klog(KLOG_ERR, "watchdog", "report: line %d", i);
     }
     kept_at_serial = 1;
-    klog_flush_stuck();
+    klog_flush();
     ring_text(text, sizeof(text));
-    CHECK("the writer takes only the records kept when it began",
+    CHECK("a flush writes out only the records kept when it began",
           has(text, "watchdog: report: line 64\n") && !has(text, "nmi: kept") &&
               count_lines(text) == KLOG_PENDING_MAX + 1 && klog_kept());
     host_cpu = 0;
     klog(KLOG_INFO, "holder", "next: after the writer");
     ring_text(text, sizeof(text));
-    CHECK("and the holder writes the later one out ahead of its own",
+    CHECK("and the next record writes the later one out ahead of its own",
           has(text, "<3>[0.000000] nmi: kept: while another writes the kept records\n"
                     "<6>[0.000000] holder: next: after the writer\n"));
 }
 
 /**
- * The console's bytes inside klog's exclusion: the writer stands back
- * while the holder is inside a console write, and the holder's byte, made
- * while another processor writes the kept records out, waits for it to
- * finish; the holder is not switched out meanwhile (`klog_inside`).
+ * The console's bytes and the holds of klog: another processor's records are
+ * kept meanwhile and written out at the end, a byte, a write, a hold and a
+ * reader wait for the owner with the big lock let go, the owner is not
+ * switched out (`klog_inside`), and a stop takes klog from an owner that is
+ * stuck, after a second.
  */
 static void console_exclusion_rows(void)
 {
+    char text[CAP];
+
     reset();
     console_write_begin();
-    CHECK("a console write holds klog's state", klog_inside() && klog_users == 1);
+    CHECK("a console write is klog's owner", klog_inside() && klog_users == 1);
     host_cpu = 1;
-    klog(KLOG_ERR, "watchdog", "report: of the holder");
-    klog_flush_stuck();
-    CHECK("and the writer stands back inside it", klog_len() == 0 && defer_taking == 0);
+    klog(KLOG_ERR, "watchdog", "report: of the tick");
+    klog_flush();
+    CHECK("and another's flush stands back beside it", klog_len() == 0 && klog_owner == 1);
     host_cpu = 0;
     console_putc_raw('A');
     console_write_end();
-    CHECK("the write's end lets klog's state go", !klog_inside() && klog_users == 0);
+    CHECK("the write's end lets klog go", !klog_inside() && klog_users == 0);
+    serial[serial_len] = '\0';
+    CHECK("and writes out what was kept",
+          !klog_kept() && streq(serial, "A\r\n<3>[0.000000] watchdog: report: of the tick\r\n"));
 
     reset();
-    defer_taking = 2; /* processor 1 is writing the kept records out */
+    klog_owner = 2; /* processor 1 is writing records out */
     relax_frees = 1;
     console_putc('x');
     serial[serial_len] = '\0';
-    CHECK("a byte of the holder's waits for the writer to finish",
+    CHECK("a byte of the console's waits for the owner to leave",
           relax_turns > 0 && serial_at_relax == 0 && streq(serial, "x"));
-    CHECK("and lets klog's state go after it", klog_users == 0);
+    CHECK("with the big lock let go meanwhile", pauses == 1 && resumes == 1);
+    CHECK("and lets klog go after it", klog_owner == 0 && klog_users == 0);
 
     reset();
-    defer_taking = 2;
+    klog_owner = 2;
     relax_frees = 1;
     console_write_begin();
     CHECK("a console write begun meanwhile waits too",
-          relax_turns > 0 && defer_taking == 0 && klog_users == 1);
+          relax_turns > 0 && klog_owner == 1 && klog_users == 1);
     console_write_end();
-    CHECK("and ends with klog's state let go", klog_users == 0 && console_writing == 0);
+    CHECK("and ends with klog let go", klog_owner == 0 && console_writing == 0);
+
+    reset();
+    klog_hold();
+    klog_hold();
+    host_cpu = 1;
+    klog(KLOG_ERR, "tick", "made: beside a hold");
+    host_cpu = 0;
+    klog_let_go();
+    CHECK("holds nest", klog_inside() && klog_users == 1);
+    klog(KLOG_INFO, "holder", "made: inside the hold");
+    klog_let_go();
+    ring_text(text, sizeof(text));
+    CHECK("a record kept beside a hold and the holder's own go out in order",
+          !klog_inside() && streq(text, "<3>[0.000000] tick: made: beside a hold\n"
+                                        "<6>[0.000000] holder: made: inside the hold\n"));
+
+    reset();
+    host_cpu = 1;
+    klog(KLOG_ERR, "tick", "made: before the reader");
+    klog_owner = 3; /* processor 2 is writing */
+    relax_frees = 1;
+    klog_sync();
+    ring_text(text, sizeof(text));
+    CHECK("a reader waits for the owner and finds the record kept beside it",
+          relax_turns > 0 && !klog_kept() && klog_owner == 0 &&
+              streq(text, "<3>[0.000000] tick: made: before the reader\n"));
+
+    reset();
+    klog_owner = 2; /* processor 1 is stuck in a record */
+    klog_users = 1;
+    klog_delivering = 1;
+    klog_keep();
+    klog(KLOG_INFO, "poweroff", "powering off");
+    ring_text(text, sizeof(text));
+    CHECK("a stop takes klog from a stuck owner after a second",
+          delays == 100000u && klog_owner == 1 &&
+              streq(text, "<6>[0.000000] poweroff: powering off\n"));
 }
 
 /**
@@ -1196,15 +1269,11 @@ static void progress_rows(void)
 /** The rows of klog's exclusion, its ring's commit and its kept order. */
 static void exclusion_rows(void)
 {
-    flusher_rows();
+    owner_rows();
     console_exclusion_rows();
     panic_append_rows();
     nested_order_rows();
 }
-
-/** One processor: nothing to answer. */
-void smp_service(void)
-{}
 
 /**
  * Run the rows; the count of failures, at most 255.
@@ -1531,7 +1600,7 @@ int main(void)
 
     console_write_rows();
     kept_rows();
-    kept_stuck_rows();
+    kept_beside_rows();
     exclusion_rows();
     panic_queue_rows();
     panic_burst_rows();

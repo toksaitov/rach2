@@ -636,13 +636,6 @@ struct vfs_mount *inotify_desc_file(const struct open_file *ofd, uint64_t *ino)
     return NULL;
 }
 
-/** No name of the model is a device's. */
-int devfs_name_fixed(const char *name)
-{
-    (void)name;
-    return 0;
-}
-
 /** No node of the model is in /dev, /proc or /sys: NULL. */
 const struct vpath *vfs_synth_vpath(struct vfs_mount *mnt, void *node)
 {
@@ -2539,11 +2532,21 @@ int32_t pipe_reopen(struct fd_entry *e, const struct fd_entry *src, int flags)
 }
 
 /** No row names a device: NULL. */
-const char *devfs_name_of(int block, uint32_t rdev)
+int devfs_name_of(int block, uint32_t rdev, char name[DEVFS_NODE_NAME_MAX])
 {
     (void)block;
     (void)rdev;
-    return NULL;
+    (void)name;
+    return 0;
+}
+
+/** No row opens a device by its number: -ENXIO. */
+int devfs_open_number(int block, uint32_t rdev, int flags)
+{
+    (void)block;
+    (void)rdev;
+    (void)flags;
+    return -ENXIO;
 }
 
 /** The inode number of /proc/mounts, which no row reads: 0. */
