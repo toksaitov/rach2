@@ -1035,6 +1035,23 @@ uint32_t bkl_hold_us(void)
     return us > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)us;
 }
 
+uint32_t bkl_hold_age_ms(void)
+{
+    uint64_t since, us;
+    int i;
+
+    for (i = 0; i < NR_CPUS; i++) {
+        const volatile struct percpu *cpu = &cpu_table[i];
+
+        since = cpu->bkl_since;
+        us = timer_cycles_us(arch_cycles() - since);
+        if (cpu->bkl_depth > 0 && cpu->bkl_since == since && us >> 32 == 0) {
+            return (uint32_t)us / 1000u;
+        }
+    }
+    return 0;
+}
+
 void bkl_spin_begin(struct bkl_spin *s)
 {
     uint32_t flags = kirq_save();
