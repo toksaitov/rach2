@@ -10118,6 +10118,10 @@ static int procfs_regen(struct procfs_file *f)
     int key = f->gen_pid;
     int len = procfs_render(&text, &f->vp, f->gen_pid, &key, f->view);
 
+    if (len >= 0 && f->own.kept && procfs_held_pid(&f->own) < 0) {
+        kfree(text.buf); /* it may be of the next process with the number */
+        return -ESRCH;
+    }
     if (len < 0) {
         return len == -ENOENT && procfs_needs_pid(f->vp.kind) ? -ESRCH : len;
     }
