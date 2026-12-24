@@ -890,7 +890,7 @@ static struct vfs_ops ovl_ops;
  * namespace lock and, for the steps that change the layers' names,
  * `fs->tree`. */
 const struct vfs_type vfs_overlay_type = {"overlay", ovl_mount, &ovl_ops,        0,    1, 1, 0, 1,
-                                          0,         0,         VFS_DIRECT_NONE, NULL, 1};
+                                          0,         0,         VFS_DIRECT_NONE, NULL, 1, 1};
 
 struct vfs_mount *ovl_base(struct vfs_mount *mnt)
 {

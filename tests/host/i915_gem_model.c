@@ -954,9 +954,8 @@ void frame_unpin(uintptr_t phys)
 
 /** Count a pin's release marking page `pgoff` of `f` dirty, and whether
  * `f` and the frame were still held. */
-void filemap_pin_dirty(struct vm_file *f, uint32_t pgoff, uintptr_t phys)
+void filemap_pin_dirty(struct vm_file *f, uint32_t pgoff)
 {
-    (void)phys;
     pin_dirty_marks++;
     pin_dirty_pgoff = pgoff;
     pin_dirty_held = f->refs > 0 && user_pins > 0;

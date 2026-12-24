@@ -846,15 +846,26 @@ uint64_t sysfs_pci_bar_size(int key, int bar)
     return 0;
 }
 
-/** Every page of a model buffer is present, but for a refault row's from
- * its absent byte until it is brought in. */
-int vm_resident(uintptr_t addr, uintptr_t len, int write)
+/** The bytes of the `n` at `addr` before a refault row's absent byte; every
+ * other buffer is present. */
+static size_t row_there(uintptr_t addr, size_t n)
 {
-    (void)write;
-    if (!row_buf || absent_at == NO_ABSENT) {
-        return 1;
+    uintptr_t gone = (uintptr_t)row_buf + absent_at;
+
+    if (!row_buf || absent_at == NO_ABSENT || addr + n <= gone) {
+        return n;
     }
-    return addr + len <= (uintptr_t)(row_buf + absent_at);
+    return addr < gone ? gone - addr : 0;
+}
+
+/** Copy up to a refault row's absent byte: the bytes left. */
+size_t copy_from_buffer(void *dst, const void *src, size_t n, int fault)
+{
+    size_t there = row_there((uintptr_t)src, n);
+
+    check(!fault, "a copy under the file's node lock faults nothing in");
+    k_memcpy(dst, src, there);
+    return n - there;
 }
 
 /** Run the row's other process once, as it runs when it has the file's
@@ -1270,7 +1281,7 @@ int32_t devfs_setattr(const char *name, uint32_t mode, uint32_t uid, uint32_t gi
 }
 
 /** The name of a device descriptor, which no row has: the empty name. */
-const char *devfs_fd_name(struct fd_entry *e)
+const char *devfs_fd_name(const struct fd_entry *e)
 {
     (void)e;
     return "";
@@ -2260,6 +2271,13 @@ int filemap_disk_mapped(const struct vfs_mount *mnt, uint64_t ino)
     return 0;
 }
 
+/** No file has pages to write back. */
+int filemap_sync_file(const struct open_file *ofd)
+{
+    (void)ofd;
+    return 0;
+}
+
 /** The sync of an O_SYNC or O_DSYNC write, which no row opens: 0. */
 int vfs_fsync(struct vfs_mount *mnt, void *handle, uint32_t *seen)
 {
@@ -2772,7 +2790,6 @@ static int32_t refault_write(uint32_t absent, int append)
     check(state.own && write_depth == 1 && ns_depth == 1,
           "a write takes the file's write lock and then its node lock");
     state.append = append;
-    state.big = 0;
     n = file_write_locked(&entry, (const char __user *)buf, sizeof(buf), append ? NULL : &at,
                           &state);
     check(write_depth == 1 && ns_depth == 1, "and holds both when the write ends");
@@ -2787,7 +2804,7 @@ static int32_t refault_write(uint32_t absent, int append)
 /**
  * A write that meets a page of its buffer absent brings it in and goes on
  * to the full count, after bytes moved and before, and as often as the
- * type's stop races another thread that brings the page in. The file's
+ * type stops at a page that another thread has brought in by then. The file's
  * write lock stays held across the fault, so another process's append,
  * overwrite or truncation, which takes it, comes wholly after the write.
  */
@@ -2801,8 +2818,8 @@ static void refault_rows(void)
     row_begin();
     type_caps[0] = 0;
     caps_left = 1;
-    check(refault_write(NO_ABSENT, 0) == 32 && prefaults == 0,
-          "a write whose type stopped at a page another thread brought in goes on at once");
+    check(refault_write(NO_ABSENT, 0) == 32 && prefaults == 1,
+          "a write whose type stopped at a page another thread brought in goes on");
     check(file_len == 32 && file_is(0, 32, 'A'), "and writes every byte");
     row_end();
     row_begin();

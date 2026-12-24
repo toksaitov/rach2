@@ -1050,7 +1050,7 @@ int fd_is_valid(fd_table_t *t, int fd)
 
 /** The link rows use a pipe end, which names no device, terminal, socket,
  * file or directory. */
-const char *devfs_fd_name(struct fd_entry *e)
+const char *devfs_fd_name(const struct fd_entry *e)
 {
     (void)e;
     return "null";

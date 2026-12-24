@@ -855,7 +855,7 @@ static void shmem_vm_put(void *obj)
     drm_gem_object_put((struct drm_gem_object *)obj);
 }
 
-static const struct vm_device_ops shmem_vm_ops = {shmem_vm_page, shmem_vm_put, NULL, 0, NULL};
+static const struct vm_device_ops shmem_vm_ops = {shmem_vm_page, shmem_vm_put, NULL, 0, NULL, 0};
 
 /** The `mmap` of a shmem object: a device region over its frames. */
 static int32_t shmem_obj_mmap(struct drm_gem_object *obj, vma_t *vma)
@@ -899,6 +899,7 @@ struct drm_gem_shmem_object *drm_gem_shmem_create(struct drm_device *dev, uint64
         return NULL;
     }
     drm_gem_object_init(dev, &s->base, size, &shmem_funcs);
+    shmem_init(&s->pages);
     s->pages.size = size;
     s->map_wc = map_wc;
     s->base.map_wc = map_wc;

@@ -8,6 +8,7 @@
  * host-deps: tests/host/compat/bkl_none.c tests/host/compat/shmem_swap_none.c
  * host-deps: tests/host/compat/atomic_host.c tests/host/compat/spinlock_host.c
  * host-deps: tests/host/compat/kirq_none.c tests/host/compat/rcu_none.c
+ * host-deps: tests/host/compat/buffer_kernel.c
  *
  * The test includes both sources whole, with a pool of host pages for the
  * frames. A frame comes filled with 0xA5, as a real one comes with what its

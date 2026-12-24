@@ -3407,15 +3407,13 @@ int user_access_ok(uintptr_t addr, size_t len)
 }
 
 /**
- * Range-check a user buffer and bring in its pages before the kernel passes
- * the raw pointer to a lower layer (krffs, tcp, udp, the drivers) that
- * dereferences it directly. With demand paging a pointer inside user space
- * may still be unmapped (a never-touched heap page, or a wild address in no
- * VMA); `vm_prefault_range` faults the valid pages in here and fails on the
- * bad ones, so the lower layer's raw access does not fault in kernel mode.
- * 'write' is 1 when that layer writes into the buffer (so the pages need
- * write permission). Returns 1 or 0; it may sleep, and a 1 holds until the
- * caller sleeps.
+ * Range-check a user buffer and bring in its pages (`vm_prefault_range`), so
+ * that a call refuses a bad buffer before it does anything, and a copy made
+ * later under a lock that a fault may not be served under finds the pages
+ * there. `write` is 1 when the call writes into the buffer. Returns 1 or 0;
+ * it may sleep. A 1 promises nothing for the access that follows, since
+ * another thread may unmap a page at any moment: that access is a copy of
+ * mm/usercopy.h, which a fault ends.
  */
 int user_buffer_ok(uintptr_t addr, size_t len, int write)
 {
@@ -4450,44 +4448,48 @@ static void _syscall_handler(isr_params_t *params)
  * fallocate, fsync and fdatasync run without it for such a file alone
  * (`fd_change_lock`); splice between two pipes and tee need only the pipes'
  * locks, and splice takes the big lock for any other pair (`splice_file`);
- * mkdir, rmdir, unlink, symlink, link, rename and their forms with a
+ * mkdir, rmdir, unlink, symlink, link, rename, mknod and their forms with a
  * descriptor, and an open that makes its file, take it only for a name whose
  * directory the walk without it does not find or that is on a type without
- * `file_locked` (`name_walk`); chmod, chown, utimensat and truncate with their
+ * `file_locked` (`name_walk`), and mknod to ask the device policy about a
+ * device (`mknod_policy`); memfd_create and memfd_secret make their file on a
+ * tmpfs, which never needs it; chmod, chown, utimensat and truncate with their
  * forms, and statfs, walk to their file the same way (`file_walk`), and they
  * and their forms with a descriptor take it for a file whose type changes it,
  * or counts its blocks, under it (`fd_attr_lock`, `mnt_writes_unlocked`,
- * `statfs_of_mount`), and a truncation for a file that is mapped
- * (`file_cut_mapped`). Every other step those calls make takes the locks of
- * what it touches; the user-memory copies take the big lock until address
- * spaces have locks of their own. The forms of an architecture's own, i686's
- * split offsets and the i386 calls of x86-64, are marked as its tables are
- * filled (`arch_syscall_init`, `ia32_syscall_init`).
+ * `statfs_of_mount`), and a truncation to unmap the pages of a disk file past
+ * its new end (`filemap_shmem_cut`). Every other step those calls make takes
+ * the locks of what it touches; the user-memory copies take the big lock until
+ * address spaces have locks of their own. The forms of an architecture's own,
+ * i686's split offsets and the i386 calls of x86-64, are marked as its tables
+ * are filled (`arch_syscall_init`, `ia32_syscall_init`).
  */
 static void unlock_file_calls(void)
 {
     static const syscall_fn_t calls[] = {
-        sys_read,       sys_write,      sys_pread64,
-        sys_pwrite64,   sys_ioctl,      sys_fstat64,
-        sys_close,      sys_poll,       sys_ppoll,
-        sys_fstatat64,  sys_getdents64, sys_open,
-        sys_openat,     sys_readv,      sys_writev,
-        sys_flock,      sys_fcntl64,    sys_lseek,
-        sys__llseek,    sys_access,     sys_faccessat,
-        sys_faccessat2, sys_readlink,   sys_readlinkat,
-        sys_ftruncate,  sys_fallocate,  sys_fsync,
-        sys_fdatasync,  sys_splice,     sys_tee,
-        sys_stat64,     sys_lstat64,    sys_statx,
-        sys_mkdir,      sys_mkdirat,    sys_rmdir,
-        sys_unlink,     sys_unlinkat,   sys_symlink,
-        sys_symlinkat,  sys_link,       sys_linkat,
-        sys_rename,     sys_renameat,   sys_renameat2,
-        sys_select,     sys__newselect, sys_pselect6,
-        sys_chmod,      sys_fchmod,     sys_fchmodat,
-        sys_fchmodat2,  sys_chown,      sys_lchown,
-        sys_fchown,     sys_fchownat,   sys_truncate,
-        sys_utimensat,  sys_statfs,     sys_fstatfs,
-        sys_statfs64,   sys_fstatfs64,  sys_utimensat_time64,
+        sys_read,         sys_write,      sys_pread64,
+        sys_pwrite64,     sys_ioctl,      sys_fstat64,
+        sys_close,        sys_poll,       sys_ppoll,
+        sys_fstatat64,    sys_getdents64, sys_open,
+        sys_openat,       sys_readv,      sys_writev,
+        sys_flock,        sys_fcntl64,    sys_lseek,
+        sys__llseek,      sys_access,     sys_faccessat,
+        sys_faccessat2,   sys_readlink,   sys_readlinkat,
+        sys_ftruncate,    sys_fallocate,  sys_fsync,
+        sys_fdatasync,    sys_splice,     sys_tee,
+        sys_stat64,       sys_lstat64,    sys_statx,
+        sys_mkdir,        sys_mkdirat,    sys_rmdir,
+        sys_unlink,       sys_unlinkat,   sys_symlink,
+        sys_symlinkat,    sys_link,       sys_linkat,
+        sys_rename,       sys_renameat,   sys_renameat2,
+        sys_select,       sys__newselect, sys_pselect6,
+        sys_chmod,        sys_fchmod,     sys_fchmodat,
+        sys_fchmodat2,    sys_chown,      sys_lchown,
+        sys_fchown,       sys_fchownat,   sys_truncate,
+        sys_utimensat,    sys_statfs,     sys_fstatfs,
+        sys_statfs64,     sys_fstatfs64,  sys_utimensat_time64,
+        sys_mknod,        sys_mknodat,    sys_memfd_create,
+        sys_memfd_secret,
     };
     uint32_t i;
 
