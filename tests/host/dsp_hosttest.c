@@ -17,7 +17,7 @@
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: rach2/sys/audio/resample.c
  * host-deps: tests/host/compat/kheap_host.c
- * host-deps: tests/host/compat/spinlock_host.c
+ * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/mutex_none.c
  *
  * The test includes dsp.c and vchan.c whole. Playback reaches the model
  * through the mix, which the model plays as 16-bit stereo at 48000 Hz, or as
@@ -57,6 +57,12 @@ extern int memcmp(const void *a, const void *b, unsigned long n);
 
 static int failures;
 static const char *row; /* the row under way, named in a failure */
+
+/** Change a description's status as fd.c does, for one thread. */
+void fd_ofd_status_set(struct open_file *ofd, uint32_t clear, uint32_t set)
+{
+    ofd->status_flags = (ofd->status_flags & ~clear) | set;
+}
 
 /* The model driver: its stream, its two DMA periods, the bytes it played in
  * order since the row began, and what it was asked. */

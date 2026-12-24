@@ -12,6 +12,7 @@
 #include "../lib/kstring.h"
 #include "../lib/spinlock.h"
 #include "../mm/kheap.h"
+#include "../proc/mutex.h"
 
 #define VCHAN_RATE_MIN 1000u   /* the lowest rate a channel is granted */
 #define VCHAN_RATE_MAX 192000u /* the highest, and at most VCHAN_RATIO times the mix's */
@@ -107,7 +108,19 @@ static int vchan_format_ok(audio_format_t format)
            format == AUDIO_S24_3LE || format == AUDIO_S32LE;
 }
 
-/** The channel of stream `s`, or NULL. */
+/* The opens, closes, starts, stops and settings of the channels, the readers
+ * and the console's channel, one at a time: each is a look at the list and at
+ * what else runs and a call of the device's driver after it, which may sleep,
+ * so the locks of the lists cannot cover both. Linux's PCMs have `open_mutex`
+ * for an open and a close and the runtime's `buffer_mutex` for a setup, and a
+ * start of linked streams is one step under their group's lock. The driver's
+ * table has the calls that take it (`vchan_m_open` on), which run in process
+ * context with no spinlock held; the functions they wrap call each other. It
+ * comes after an open's of /dev/dsp and before the driver's own. */
+static struct mutex vchan_mutex = MUTEX_INIT_NAMED("vchan_mutex");
+
+/** The channel of stream `s`, or NULL. The caller holds `vchan_mutex` or
+ * `mix.lock`; the channel lasts until the caller that opened it closes it. */
 static struct vchan *vchan_find(const audio_stream_t *s)
 {
     struct vchan *c;
@@ -375,6 +388,7 @@ static int vchan_take(audio_driver_t *hw)
     return 0;
 }
 
+static int vchan_level(uint32_t process, int level);
 static int vchan_capture_open(audio_stream_t *s);
 static int vchan_capture_setup(audio_stream_t *s);
 static int vchan_capture_start(audio_stream_t *s);
@@ -414,9 +428,9 @@ static int vchan_open(audio_stream_t *s)
     }
     c->s = s;
     c->process = audio_process_id();
-    c->volume = vchan_pcm(-1);
     c->frame = vchan_frame_bytes(s);
     flags = spin_lock_irqsave(&mix.lock);
+    c->volume = vchan_level(c->process, -1);
     c->next = mix.list;
     mix.list = c;
     spin_unlock_irqrestore(&mix.lock, flags);
@@ -572,21 +586,35 @@ static void vchan_close(audio_stream_t *s)
 }
 
 /**
- * The frames of channel `c` played, from the device's position, and those
- * taken, into `*played` and `*taken`. Played is never more than taken: a
- * channel at a higher rate than the mix's is ahead of the last frame it gave
- * by the fraction of a frame of the mix.
+ * The frames of channel `s` played, from the device's position, and those
+ * taken, into `*played` and `*taken`, both 0 when it is not running. Played is
+ * never more than taken: a channel at a higher rate than the mix's is ahead of
+ * the last frame it gave by the fraction of a frame of the mix.
+ *
+ * The device's position is read between two holds of `mix.lock`, since the
+ * driver's lock is taken before it (`vchan_period`). The caller has `s` open,
+ * so its channel and the device's stream last meanwhile.
  */
-static void vchan_counts(struct vchan *c, uint32_t *played, uint32_t *taken)
+static void vchan_counts(const audio_stream_t *s, uint32_t *played, uint32_t *taken)
 {
     uint32_t h = 0, flags;
+    struct vchan *c;
+    int runs;
 
-    if (c->running && mix.running) {
-        h = mix.hw->stream_position(&mix.stream);
-    }
+    *played = *taken = 0;
     flags = spin_lock_irqsave(&mix.lock);
-    *taken = c->taken;
-    *played = c->running && c->joined ? vchan_played(c, h, 0) : 0;
+    c = vchan_find(s);
+    runs = c && c->running && mix.running;
+    spin_unlock_irqrestore(&mix.lock, flags);
+    if (!runs) {
+        return;
+    }
+    h = mix.hw->stream_position(&mix.stream);
+    flags = spin_lock_irqsave(&mix.lock);
+    if (c->running) {
+        *taken = c->taken;
+        *played = c->joined ? vchan_played(c, h, 0) : 0;
+    }
     if ((int32_t)(*played - *taken) > 0) {
         *played = *taken;
     }
@@ -597,15 +625,12 @@ static void vchan_counts(struct vchan *c, uint32_t *played, uint32_t *taken)
  * running. Safe with interrupts off. */
 static uint32_t vchan_position(audio_stream_t *s)
 {
-    struct vchan *c = vchan_find(s);
-    uint32_t played = 0, taken;
+    uint32_t played, taken;
 
     if (s->dir == AUDIO_CAPTURE) {
         return vchan_capture_position(s);
     }
-    if (c) {
-        vchan_counts(c, &played, &taken);
-    }
+    vchan_counts(s, &played, &taken);
     return played;
 }
 
@@ -614,13 +639,12 @@ static uint32_t vchan_position(audio_stream_t *s)
  * path. */
 static uint32_t vchan_delay(audio_stream_t *s)
 {
-    struct vchan *c = s ? vchan_find(s) : NULL;
     uint32_t played, taken;
 
-    if (!c || !c->running) {
+    if (!s) {
         return 0;
     }
-    vchan_counts(c, &played, &taken);
+    vchan_counts(s, &played, &taken);
     return taken - played;
 }
 
@@ -654,8 +678,8 @@ static struct {
     struct spinlock lock;
 } input;
 
-/** The reader of `s`, or NULL; the system calls are serialized by the
- * kernel lock, and the device's service walks the readers under input.lock. */
+/** The reader of `s`, or NULL. The caller holds `vchan_mutex` or
+ * `input.lock`, which the device's service walks the readers under. */
 static struct vchan_reader *vchan_reader_find(audio_stream_t *s)
 {
     struct vchan_reader *r;
@@ -986,10 +1010,15 @@ static void vchan_capture_close(audio_stream_t *s)
  * caller dropped and those staged for its next period. */
 static uint32_t vchan_capture_position(audio_stream_t *s)
 {
-    struct vchan_reader *r = vchan_reader_find(s);
+    struct vchan_reader *r;
     uint32_t flags, frames = 0, delta, n, frac, position = 0;
+    int runs;
 
-    if (r && r->running && !input.loopback)
+    flags = spin_lock_irqsave(&input.lock);
+    r = vchan_reader_find(s);
+    runs = r && r->running && !input.loopback;
+    spin_unlock_irqrestore(&input.lock, flags);
+    if (runs)
         position = input.hw->stream_position(&input.stream);
     flags = spin_lock_irqsave(&input.lock);
     if (r && r->running) {
@@ -1017,16 +1046,14 @@ void vchan_set_loopback(int enabled)
     input.loopback = enabled;
 }
 
-/** Read the calling process's PCM level, or set every playback channel it
- * opened when `level` is nonnegative. With no channels it reads 100. The
- * opener's process identity stays with a channel across fork and exec. */
-int vchan_pcm(int level)
+/** The PCM level of process `process`, set to `level` first when it is
+ * nonnegative, in every playback channel it opened; 100 with none. The caller
+ * holds `mix.lock`, in one hold with the list's change when it opens one. */
+static int vchan_level(uint32_t process, int level)
 {
     struct vchan *c;
-    uint32_t process = audio_process_id(), flags;
     int value = 100;
 
-    flags = spin_lock_irqsave(&mix.lock);
     for (c = mix.list; c; c = c->next) {
         if (c->process != process || c->s == &input.clock)
             continue;
@@ -1034,6 +1061,18 @@ int vchan_pcm(int level)
             c->volume = level > 100 ? 100 : level;
         value = c->volume;
     }
+    return value;
+}
+
+/** Read the calling process's PCM level, or set every playback channel it
+ * opened when `level` is nonnegative. With no channels it reads 100. The
+ * opener's process identity stays with a channel across fork and exec. */
+int vchan_pcm(int level)
+{
+    uint32_t process = audio_process_id();
+    uint32_t flags = spin_lock_irqsave(&mix.lock);
+    int value = vchan_level(process, level);
+
     spin_unlock_irqrestore(&mix.lock, flags);
     return value;
 }
@@ -1134,7 +1173,7 @@ static int vchan_console_start(uint32_t rate, audio_format_t format, int channel
 /** Whether the console's channel is running. */
 static bool vchan_console_playing(void)
 {
-    return console_audio.opened != 0;
+    return *(volatile int *)&console_audio.opened != 0;
 }
 
 /** Select the console channel's callback, or NULL for its write ring. */
@@ -1198,20 +1237,108 @@ static int vchan_input_level(int ctl, int source, int level)
 /** The channel's delay, or the console's queue and channel for NULL. */
 static uint32_t vchan_dispatch_delay(audio_stream_t *s)
 {
+    uint32_t frames = 0;
+
     if (s)
         return vchan_delay(s);
-    if (!console_audio.opened)
-        return 0;
-    return console_audio.used / vchan_frame_bytes(&console_audio.stream) +
-           vchan_delay(&console_audio.stream);
+    mutex_lock(&vchan_mutex);
+    if (console_audio.opened)
+        frames = console_audio.used / vchan_frame_bytes(&console_audio.stream) +
+                 vchan_delay(&console_audio.stream);
+    mutex_unlock(&vchan_mutex);
+    return frames;
 }
 
+/* The operations of vchan_driver that change a channel or a reader, each
+ * under `vchan_mutex`. */
+
 /** Shut down the console channel and then the hardware at machine exit. */
-static void vchan_shutdown(void)
+static void vchan_m_shutdown(void)
 {
+    mutex_lock(&vchan_mutex);
     vchan_console_stop();
     if (audio_hw->shutdown)
         audio_hw->shutdown();
+    mutex_unlock(&vchan_mutex);
+}
+
+/** vchan_console_start under the mutex. */
+static int vchan_m_console_start(uint32_t rate, audio_format_t format, int channels)
+{
+    int rc;
+
+    mutex_lock(&vchan_mutex);
+    rc = vchan_console_start(rate, format, channels);
+    mutex_unlock(&vchan_mutex);
+    return rc;
+}
+
+/** vchan_console_stop under the mutex. */
+static void vchan_m_console_stop(void)
+{
+    mutex_lock(&vchan_mutex);
+    vchan_console_stop();
+    mutex_unlock(&vchan_mutex);
+}
+
+/** vchan_console_write under the mutex, which keeps the ring it fills. */
+static int vchan_m_console_write(const uint8_t *buf, size_t size)
+{
+    int rc;
+
+    mutex_lock(&vchan_mutex);
+    rc = vchan_console_write(buf, size);
+    mutex_unlock(&vchan_mutex);
+    return rc;
+}
+
+/** vchan_open under the mutex. */
+static int vchan_m_open(audio_stream_t *s)
+{
+    int rc;
+
+    mutex_lock(&vchan_mutex);
+    rc = vchan_open(s);
+    mutex_unlock(&vchan_mutex);
+    return rc;
+}
+
+/** vchan_setup under the mutex. */
+static int vchan_m_setup(audio_stream_t *s)
+{
+    int rc;
+
+    mutex_lock(&vchan_mutex);
+    rc = vchan_setup(s);
+    mutex_unlock(&vchan_mutex);
+    return rc;
+}
+
+/** vchan_start under the mutex. */
+static int vchan_m_start(audio_stream_t *s)
+{
+    int rc;
+
+    mutex_lock(&vchan_mutex);
+    rc = vchan_start(s);
+    mutex_unlock(&vchan_mutex);
+    return rc;
+}
+
+/** vchan_stop under the mutex. */
+static void vchan_m_stop(audio_stream_t *s)
+{
+    mutex_lock(&vchan_mutex);
+    vchan_stop(s);
+    mutex_unlock(&vchan_mutex);
+}
+
+/** vchan_close under the mutex. */
+static void vchan_m_close(audio_stream_t *s)
+{
+    mutex_lock(&vchan_mutex);
+    vchan_close(s);
+    mutex_unlock(&vchan_mutex);
 }
 
 /* Hardware identity, and the beep generator, which needs no mix, are
@@ -1219,19 +1346,19 @@ static void vchan_shutdown(void)
 audio_driver_t vchan_driver = {"Virtual channels",
                                AUDIO_DRIVER_NONE,
                                NULL,
-                               vchan_shutdown,
-                               vchan_console_start,
-                               vchan_console_stop,
+                               vchan_m_shutdown,
+                               vchan_m_console_start,
+                               vchan_m_console_stop,
                                vchan_console_playing,
                                vchan_console_callback,
-                               vchan_console_write,
+                               vchan_m_console_write,
                                vchan_volume,
                                vchan_get_volume,
-                               vchan_open,
-                               vchan_setup,
-                               vchan_start,
-                               vchan_stop,
-                               vchan_close,
+                               vchan_m_open,
+                               vchan_m_setup,
+                               vchan_m_start,
+                               vchan_m_stop,
+                               vchan_m_close,
                                vchan_position,
                                vchan_dispatch_delay,
                                vchan_input_caps,

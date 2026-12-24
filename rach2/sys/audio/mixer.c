@@ -11,6 +11,7 @@
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
 #include "../mm/usercopy.h"
+#include "../proc/mutex.h"
 
 /*
  * The requests are OSS's, with Linux's numbers: MIXER_READ(n) is
@@ -62,7 +63,14 @@ struct mixer_info {
  * gain of each source is its own level times RECLEV, and IGAIN is the boost
  * of every source that has one. `ready` is 0 until the first request reads
  * the driver's levels.
+ *
+ * `mixer_lock` is held over each request, so that a level and what the driver
+ * has of it change together, as Linux's OSS mixer holds `reg_mutex` and the
+ * card's controls their semaphore (sound/core/oss/mixer_oss.c). The driver
+ * takes its own locks after it.
  */
+static struct mutex mixer_lock = MUTEX_INIT_NAMED("mixer_lock");
+
 static struct {
     int ready;
     int volume;
@@ -121,11 +129,12 @@ static void apply_gain(int src)
 }
 
 /** Give the driver the master volume: VOLUME, or VOLUME times PCM without
- * the mix. */
+ * the mix. What was given is kept, and not what the driver has after it, which
+ * another path may have set meanwhile for `sync_levels` to find. */
 static void apply_volume(void)
 {
-    audio->set_volume(audio == &vchan_driver ? mx.volume : scale(mx.volume, mx.pcm));
-    mx.applied = audio->get_volume();
+    mx.applied = audio == &vchan_driver ? mx.volume : scale(mx.volume, mx.pcm);
+    audio->set_volume(mx.applied);
 }
 
 /**
@@ -136,11 +145,11 @@ static void apply_volume(void)
  */
 static void sync_levels(void)
 {
-    int i, src, level;
+    int i, src, level, master = audio->get_volume();
 
     if (!mx.ready) {
         mx.ready = 1;
-        mx.volume = mx.applied = audio->get_volume();
+        mx.volume = mx.applied = master;
         mx.pcm = 100;
         for (i = 0; i < AUDIO_SOURCES; i++)
             mx.source[i] = 100;
@@ -153,8 +162,8 @@ static void sync_levels(void)
                 mx.igain = level;
         }
     }
-    if (audio->get_volume() != mx.applied) {
-        mx.volume = mx.applied = audio->get_volume();
+    if (master != mx.applied) {
+        mx.volume = mx.applied = master;
         mx.pcm = 100;
     }
 }
@@ -280,16 +289,13 @@ static int set_recsrc(int want)
     return recsrc();
 }
 
-int32_t mixer_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
+/** `mixer_ioctl` over a driver with a mixer, with `mixer_lock` held. */
+static int32_t mixer_request(uint32_t request, uintptr_t arg)
 {
     struct mixer_info info;
     uint32_t n = request & 0xFFu;
     int value, left, right;
 
-    (void)e;
-    if (!mixer_present()) {
-        return -ENODEV;
-    }
     sync_levels();
     switch (request) {
     case MIXER_READ(MIXER_RECSRC):
@@ -342,4 +348,18 @@ int32_t mixer_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
     set_level((int)n, value > 100 ? 100 : value);
     mx.writes++;
     return int_out(arg, stereo(get_level((int)n)));
+}
+
+int32_t mixer_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
+{
+    int32_t rc;
+
+    (void)e;
+    if (!mixer_present()) {
+        return -ENODEV;
+    }
+    mutex_lock(&mixer_lock);
+    rc = mixer_request(request, arg);
+    mutex_unlock(&mixer_lock);
+    return rc;
 }

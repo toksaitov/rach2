@@ -3055,8 +3055,8 @@ static int32_t console_audio_write(uintptr_t arg)
 }
 
 /**
- * The AUDIO_* requests on the active driver, under the big lock, which the
- * drivers' starts and stops need. Those other than AUDIO_GET_INFO are -ENODEV
+ * The AUDIO_* requests on the active driver, whose operations take its own
+ * locks. Those other than AUDIO_GET_INFO are -ENODEV
  * with no driver, and AUDIO_START and AUDIO_WRITE return the driver's -errno.
  * AUDIO_WRITE copies the caller's samples before calling the driver, whose
  * write may hold a spinlock. Any other request is -ENOTTY.
@@ -3128,8 +3128,6 @@ static int audio_request(uint32_t request)
  */
 static int32_t console_ioctl(uint32_t request, uintptr_t arg)
 {
-    int32_t rc;
-
     if (request == TIOCLINUX) {
         return console_tioclinux(arg);
     }
@@ -3147,10 +3145,7 @@ static int32_t console_ioctl(uint32_t request, uintptr_t arg)
         return 0;
     }
     if (audio_request(request)) {
-        bkl_enter();
-        rc = console_audio_ioctl(request, arg);
-        bkl_exit();
-        return rc;
+        return console_audio_ioctl(request, arg);
     }
     return kd_ioctl(request, arg);
 }
