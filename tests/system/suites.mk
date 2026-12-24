@@ -2036,13 +2036,14 @@ $(IMAGES_DIR)/cgroup2-reclaim.disk: $(MKMBR)
 # tests/system/containers/runtime as the /sbin/init of its RAM root.
 #
 # `tests/run overlay`: the overlay file system from process 1 of a machine of
-# its own, over tmpfs and over an ext2 disk: layers merged in lookup and
-# listing, opaque directories, a merged directory emptied as it is listed, a
-# lower file mapped across its copy-up, a program of a lower layer run, a file
-# copied up with its data and attributes on its first change or shared mapping,
-# a copy that finds the upper file system full and leaves the lower file
-# visible, names removed, renamed and replaced that stay so after a remount,
-# and, on ext2, a whiteout that a crash left pending. They are the cases of
+# its own, over tmpfs, over an ext2 disk and over an ext3 one, whose journal
+# takes each change of its names: layers merged in lookup and listing, opaque
+# directories, a merged directory emptied as it is listed, a lower file mapped
+# across its copy-up, a program of a lower layer run, a file copied up with its
+# data and attributes on its first change or shared mapping, a copy that finds
+# the upper file system full and leaves the lower file visible, names removed,
+# renamed and replaced that stay so after a remount, and, on a disk, a whiteout
+# that a crash left pending. They are the cases of
 # tests/cases/machine.overlay.json, with check.c of
 # tests/system/containers/overlay as the /sbin/init of their RAM root.
 #
@@ -2227,13 +2228,17 @@ $(SOLE_INITS:%=$(IMAGES_DIR)/%-test.krffs): \
     $(IMAGES_DIR)/%-test.krffs: krffs/manifests/%-test.manifest $(IMAGE_TOOLS) \
                                 $(ARCH_BUILD)/utils/sbin/test/%-guest | preflight krffs
 	$(MKIMAGE) $< $@ $(or $(SOLE_MIB_$*),4) 1024
-# The disk under the overlay suite's second case: an empty ext2 volume whose
-# upper layer 16 MiB lets the check fill.
-build/tests/cases/overlay/backing.ext2:
+# The disks under the overlay suite's second and third cases: an empty ext2
+# volume, and an ext3 one with the smallest journal, each of 16 MiB, which lets
+# the check fill its upper layer.
+build/tests/cases/overlay/backing.ext2: OVERLAY_DISK = filetype,sparse_super,large_file
+build/tests/cases/overlay/backing.ext3: OVERLAY_DISK = has_journal,ext_attr,filetype,sparse_super,large_file \
+                                                       -J size=4
+build/tests/cases/overlay/backing.ext2 build/tests/cases/overlay/backing.ext3:
 	@mkdir -p $(@D)
 	rm -f $@.tmp
-	. tools/setup/e2fsprogs_path.sh && E2FSPROGS_FAKE_TIME=1 mke2fs -q -t ext2 -F -b 4096 \
-	    -O none,filetype,sparse_super,large_file $@.tmp 16M
+	. tools/setup/e2fsprogs_path.sh && E2FSPROGS_FAKE_TIME=1 mke2fs -q -t $(subst .,,$(suffix $@)) \
+	    -F -b 4096 -O none,$(OVERLAY_DISK) $@.tmp 16M
 	mv $@.tmp $@
 
 # `tests/run nix-init`: nix-init, the first program of a NixOS root, started by
