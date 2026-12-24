@@ -187,6 +187,7 @@ typedef uint64_t ext2_blk_t;
 struct ext2_tx {
     struct ext2_mount *em;
     struct ext2_tx *joined; /* the caller's handle this one shares, or NULL */
+    uint32_t joins;         /* those that share this one and have not ended */
     struct ext2_tx *outer;  /* the caller's next handle, on another mount, or NULL */
     struct jbd2_handle handle;
 };
@@ -1076,6 +1077,7 @@ int ext2_release_inode(struct ext2_mount *em, struct ext2_node *n);
 /* ext2_tx.c: handles on the journal; without one each does nothing */
 int ext2_tx_begin(struct ext2_mount *em, struct ext2_tx *tx, uint32_t blocks, uint32_t revokes);
 int ext2_tx_more(struct ext2_mount *em, uint32_t blocks, uint32_t revokes);
+int ext2_tx_room(struct ext2_mount *em, uint32_t blocks, uint32_t revokes);
 void ext2_tx_end(struct ext2_tx *tx);
 int ext2_tx_access(struct ext2_mount *em, struct bbuf *b, uint32_t at, uint32_t len, int fresh);
 int ext2_tx_dirty(struct ext2_mount *em, struct bbuf *b, uint32_t at, uint32_t len);
