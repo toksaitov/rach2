@@ -6001,6 +6001,8 @@ checked:
             rc = fd;
             goto out;
         }
+        vfs_name_put(entry); /* of a device's node or a synthetic one */
+        entry = NULL;
         name = named;
         flags = flags_in;
         followed = 0;
