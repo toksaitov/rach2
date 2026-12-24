@@ -77,8 +77,8 @@ struct shmem_policy {
  * frees.
  *
  * `lock` is Linux's `i_pages` lock and its folio locks in one: it is over the
- * table and every member but `quota`, `policies`, `spaces`, `disk`, `swap`
- * and the links and the hold of the list of tables. It is taken with
+ * table and every member but `id`, `quota`, `policies`, `spaces`, `disk`,
+ * `swap` and the links and the hold of the list of tables. It is taken with
  * interrupts off, before a page-table lock, the page lists' and swap's, and
  * nothing sleeps under it. The frames, leaves and directories a change needs
  * are made before it is taken, and the entry is looked at again.
@@ -89,6 +89,10 @@ struct shmem_policy {
  */
 struct shmem {
     struct spinlock lock;
+    /* Its number, from `shmem_init` on, which no other table ever has: a
+     * futex in a shared mapping is named by it (proc/futex.c), as Linux names
+     * one by the inode's i_sequence. */
+    uint64_t id;
     uintptr_t **leaves; /* the directory: each leaf's frames, NULL for none */
     uint32_t nleaves;   /* the directory's length */
     uint32_t npages;    /* the pages the directory reaches, nleaves leaves' */
@@ -133,8 +137,8 @@ struct shmem {
 /* `writable` once a seal refuses a new shared writable mapping. */
 #define SHMEM_SEALED 0xFFFFFFFFu
 
-/** Make `sh`, in a zeroed record, an empty table, before anything can reach
- * it. */
+/** Make `sh`, in a zeroed record, an empty table with a number of its own,
+ * before anything can reach it. */
 void shmem_init(struct shmem *sh);
 
 /** Count a mapping of `sh` that comes, or with `on` 0 one that goes. */
