@@ -1393,18 +1393,6 @@ int procfs_open_big(const struct vpath *vp)
     return 0;
 }
 
-/** The rows' calls hold the big lock already. */
-int vfs_names_lock(void)
-{
-    return VFS_NAMES_HELD;
-}
-
-/** Nothing was taken. */
-void vfs_names_unlock(int how)
-{
-    (void)how;
-}
-
 /** No row opens a /dev name: -ENOENT. */
 int devfs_open(const char *name, int flags)
 {
