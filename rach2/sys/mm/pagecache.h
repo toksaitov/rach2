@@ -228,6 +228,10 @@ int pc_set_capacity(uint32_t slots);
  */
 int pc_dirty_level(void);
 
+/** Whether the window has a backing (`pc_set_backing`), so that a page of it
+ * may be dirty or a flush be due. Any context. */
+int pc_backed(void);
+
 /** The resident pages marked dirty now. */
 uint32_t pc_dirty_count(void);
 

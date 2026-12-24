@@ -912,6 +912,11 @@ int pc_dirty_level(void)
     return pc_dirty_pages >= pc_background() ? 1 : 0;
 }
 
+int pc_backed(void)
+{
+    return pc_read != NULL;
+}
+
 uint32_t pc_dirty_count(void)
 {
     return pc_dirty_pages;

@@ -249,12 +249,12 @@ void filemap_file_truncated(const struct vfs_mount *mnt, uint64_t ino, uint64_t 
  * another file of the file system does not. This may sleep. */
 int filemap_sync_file(const struct open_file *ofd);
 
-/** For sync, write back the dirty pages of every file a shared mapping maps
- * or left dirty pages of. A file whose mount's unmount writes is waited for
- * (`vfs_ending_wait`), so the caller is on no mount. A failure is not answered
- * here but recorded in the file's own error sequence and for syncfs
- * (`vfs_ino_err_set`), and the page stays dirty for a later write-back. Under
- * the big lock; this may sleep. */
+/** For sync, the flusher and the shutdown, write back the dirty pages of
+ * every file a shared mapping maps or left dirty pages of. A failure is not
+ * answered here but recorded in the file's own error sequence and for
+ * syncfs (`vfs_ino_err_set`), and the page stays dirty for a later
+ * write-back. The big lock need not be held: a type that needs it for a write
+ * is given it, a file at a time. This may sleep. */
 void filemap_sync_all(void);
 
 /** `filemap_sync_all` for the flusher and the shutdown, which waits for no

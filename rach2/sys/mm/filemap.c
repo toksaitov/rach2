@@ -2323,10 +2323,11 @@ struct dshare_walk {
 /** The next record of the walk `w`, kept in memory for the caller's
  * `dshare_unref`, or NULL at the end. A bucket's records are in falling
  * order of their numbers, so the walk goes on from one that has left its
- * bucket since. The caller holds the big lock from here until it has entered
- * the record's mount or knows it for one that stays: an unmount ends the
- * records of its mount under that lock (`filemap_unmount`) before it frees the
- * mount. */
+ * bucket since. A record in a bucket keeps its base mount's file system in
+ * use, and an unmount takes the last out before the mount's own record goes,
+ * a grace period later: so a caller that does not know the mount for one that
+ * stays enters it in the RCU read section of this call, or under the big
+ * lock, under which an unmount decides. */
 static struct dshare *dshare_walk_next(struct dshare_walk *w)
 {
     struct dshare *ds = NULL;
@@ -2401,12 +2402,17 @@ static int dshare_write_all(int wait)
     struct dshare *ds;
     int passed = 0;
 
-    bkl_assert_held();
-    while ((ds = dshare_walk_next(&w)) != NULL) {
-        uint64_t made = ds->made;
-        int refused = vfs_enter_sync(ds->mnt, &end) != 0;
+    int entered;
 
-        if (!refused) {
+    for (;;) {
+        rcu_read_lock();
+        ds = dshare_walk_next(&w);
+        entered = ds && vfs_enter(ds->mnt) == 0;
+        rcu_read_unlock();
+        if (!ds) {
+            return;
+        }
+        if (entered) {
             (void)dshare_sync(ds, 0, 0xFFFFFFFFu, NULL, 0);
             vfs_leave(ds->mnt);
         }
