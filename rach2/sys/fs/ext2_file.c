@@ -4,6 +4,7 @@
  */
 
 #include "ext2_internal.h"
+#include "jbd2.h"
 
 /** The `open` of `vfs_ops`: hold the node once more and return its handle.
  * A directory gets a handle of its own with its cursor yet to be read.
@@ -618,17 +619,22 @@ int32_t ext2_read_frames(struct vfs_mount *mnt, void *handle, uint32_t first, ui
  * A change of the mode gives the access ACL its new bits (`ext2_acl_chmod`),
  * and a failure there is the call's, with the mode changed, as Linux's
  * `ext2_setattr` answers. A strict mount drains the batch first
- * (`ext2_assert_writable`). Takes the node's lock, which the caller may hold
- * already, and is admitted. 0, -EROFS, or -errno.
+ * (`ext2_assert_writable`). On a volume with a journal the inode and the ACL
+ * change in one handle, which a strict mount commits. Takes the node's lock,
+ * which the caller may hold already, and is admitted. 0, -EROFS, or -errno.
  */
 int ext2_setattr(struct vfs_mount *mnt, void *node, int what, const struct vfs_stat *st)
 {
     struct ext2_mount *em = ext2_em_of(mnt);
     struct ext2_node *n = node;
-    int rc, acl = 0;
+    struct ext2_tx tx;
+    int rc, own, acl = 0;
 
     ext2_node_lock(n);
     rc = ext2_assert_writable(mnt, em);
+    if (rc == 0) {
+        rc = ext2_tx_begin(em, &tx, SETATTR_ROOM, 1);
+    }
     if (rc != 0) {
         ext2_node_unlock(n);
         return rc;
@@ -652,6 +658,12 @@ int ext2_setattr(struct vfs_mount *mnt, void *node, int what, const struct vfs_s
     }
     ext2_stamp(n, T_CTIME);
     rc = ext2_inode_store(em, n);
+    ext2_tx_note(em, n, 0);
+    own = tx.em != 0;
+    ext2_tx_end(&tx);
+    if (rc == 0 && own && ext2_em_strict(em)) {
+        rc = ext2_node_commit(em, n, 0);
+    }
     ext2_node_unlock(n);
     return rc != 0 ? rc : acl;
 }
@@ -670,6 +682,59 @@ int ext2_past_limit(const struct ext2_mount *em, const char *op, uint64_t offset
          "for %d-byte blocks",
          op, (int)(offset >> 20), (int)(em->file_limit >> 20), (int)em->block_size);
     return -EFBIG;
+}
+
+/**
+ * `ext2_truncate` on a volume with a journal: file `n` cut or grown to `size`,
+ * or its times alone set.
+ *
+ * The first handle has the new size, and for a cut the file's note as an orphan
+ * with it, so that a stop at any later point leaves the rest of the cut to the
+ * next mount. Then the tail of the last block is zeroed and the blocks past the
+ * size are given back in handles of their own (`ext2_orphan_cut`). Their data
+ * stays in the cache, dirty as it was, so the commit under way, whose inode may
+ * still name them under the old size, puts it on the disk first all the same;
+ * nobody gets the blocks before a later commit. A cut that fails has its old
+ * size again in memory, for a retry to cut it anew, and keeps the note.
+ *
+ * On a strict mount all of it is on the medium at the return. The caller holds
+ * `n`'s lock and no handle. 0 or -errno.
+ */
+static int truncate_logged(struct ext2_mount *em, struct ext2_node *n, uint64_t size,
+                           int stamp_times)
+{
+    uint64_t old = n->size;
+    struct ext2_tx tx;
+    int rc, err;
+
+    if (size == old && !stamp_times) {
+        return 0;
+    }
+    rc = ext2_tx_begin(em, &tx, 2 + EXT2_ORPHAN_ROOM, 0);
+    if (rc != 0) {
+        return rc;
+    }
+    if (size < old) {
+        rc = ext2_orphan_add(em, n);
+    }
+    if (rc == 0) {
+        ext2_node_size_set(n, size);
+        ext2_stamp(n, T_MTIME | T_CTIME);
+    }
+    err = ext2_inode_store(em, n);
+    ext2_tx_note(em, n, 1);
+    ext2_tx_end(&tx);
+    rc = rc != 0 ? rc : err;
+    if (rc == 0 && size < old) {
+        rc = ext2_orphan_cut(em, n);
+        ext2_em_balance(em);
+    }
+    if (rc != 0) {
+        ext2_node_size_set(n, old);
+    } else if (ext2_em_strict(em)) {
+        rc = ext2_node_commit(em, n, 0);
+    }
+    return rc;
 }
 
 /**
@@ -693,7 +758,8 @@ int ext2_past_limit(const struct ext2_mount *em, const char *op, uint64_t offset
  * before the size covers it. A growth past the volume's file limit is -EFBIG; a
  * shrink is not checked against it, so a file larger than the limit, which a
  * volume may hold from another system, can still be cut, as Linux's
- * `inode_newsize_ok` checks `s_maxbytes` only for growth. 0, -EINVAL for a file
+ * `inode_newsize_ok` checks `s_maxbytes` only for growth. On a volume with a
+ * journal `truncate_logged` does all but the checks. 0, -EINVAL for a file
  * that is not regular, -EFBIG, -EROFS, or -errno.
  */
 int ext2_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int stamp_times)
@@ -715,7 +781,9 @@ int ext2_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int stamp_
         return rc;
     }
     ext2_assert_node_locked(n);
-    if (size < n->size) {
+    if (em->journal) {
+        rc = n->fenced ? -EIO : truncate_logged(em, n, size, stamp_times);
+    } else if (size < n->size) {
         uint32_t keep = (uint32_t)((size + em->block_size - 1) >> em->block_shift);
         uint64_t old = n->size;
 
@@ -760,6 +828,418 @@ int ext2_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int stamp_
     return rc;
 }
 
+/* ---- writes on a volume with a journal ---- */
+
+/* The most bytes of a file one handle writes, on a boundary of as many. */
+#define EXT2_PIECE ((uint32_t)1 << 20)
+
+/* The bytes [`at`, `at` + `len`) of file `n`, written in one handle from the
+ * buffer at `src`. */
+struct ext2_piece {
+    struct ext2_mount *em;
+    struct ext2_node *n;
+    const uint8_t *src;
+    uint64_t at;
+    uint32_t len;
+    uint32_t done;  /* the bytes in the cache so far */
+    int named;      /* the commit waits for the piece's data (`ext2_tx_data`) */
+    uint64_t end;   /* the file's block after the last one taken, or 0 */
+    uint8_t *spare; /* a block of memory (`piece_buffer`), or NULL */
+};
+
+/** The bytes at `src`, `len` at most, whose pages are there, so that a copy of
+ * them takes no page fault: a look that a page may leave again after. */
+static uint32_t user_present(const uint8_t *src, uint32_t len)
+{
+    uint32_t have = 0;
+    uint8_t byte;
+
+    while (have < len && copy_from_buffer(&byte, src + have, 1, BUFFER_NOFAULT) == 0) {
+        have += PAGE_SIZE - ((uint32_t)(uintptr_t)(src + have) & (PAGE_SIZE - 1));
+    }
+    return have < len ? have : len;
+}
+
+/**
+ * Put the next `len` bytes of piece `p` into one block of the cache, at byte
+ * `off` of the volume after `head` zeros and with `tail` zeros behind them.
+ * With `fresh` nothing but zeros may stand where a byte does not arrive, and no
+ * block is read whose every byte is written here. Bytes over a file's older
+ * ones that the cache lacks are first copied to `p->spare`: a page of the
+ * buffer may be gone at the copy, and a block neither read nor written whole
+ * has neither the old bytes nor the new. The bytes copied, fewer than `len` at
+ * a page that is not there; or -errno with none.
+ */
+static int32_t piece_buffer(struct ext2_piece *p, uint64_t off, uint32_t head, uint32_t len,
+                            uint32_t tail, int fresh)
+{
+    uint64_t blk = off >> BCACHE_BLOCK_SHIFT;
+    uint32_t in = (uint32_t)off & (BCACHE_BLOCK_BYTES - 1), got;
+    int blank = fresh && head + len + tail == BCACHE_BLOCK_BYTES, rc;
+    const uint8_t *src = p->src + p->done;
+    struct bbuf *b;
+
+    if (!fresh && len == BCACHE_BLOCK_BYTES && !bcache_cached(p->em->dev, blk)) {
+        p->spare = p->spare ? p->spare : kmalloc(BCACHE_BLOCK_BYTES);
+        if (p->spare) {
+            len -= (uint32_t)copy_from_buffer(p->spare, src, len, BUFFER_NOFAULT);
+            src = p->spare;
+            blank = len == BCACHE_BLOCK_BYTES;
+        }
+    }
+    b = ext2_cache_get(p->em, blk, blank, &rc);
+    if (!b) {
+        return rc;
+    }
+    if (in + head + len + tail > b->bytes) {
+        bcache_release(b);
+        return -EIO;
+    }
+    k_memset(b->data + in, 0, head);
+    in += head;
+    got = len - (uint32_t)copy_from_buffer(b->data + in, src, len, BUFFER_NOFAULT);
+    if (fresh) {
+        k_memset(b->data + in + got, 0, len - got + tail);
+    }
+    if (fresh || got > 0) {
+        bcache_dirty_owned(b, p->n->ino);
+    }
+    bcache_release(b);
+    if (current_proc) {
+        current_proc->fs_written += got;
+    }
+    return (int32_t)got;
+}
+
+/**
+ * Zero the new blocks of the run `run` from byte `off` of the volume to its
+ * end, which the copy that stopped there did not reach: they are in
+ * the file's map already and have what another file left there. When that fails
+ * too, nobody may see them, so the journal is aborted before its commit names
+ * them and the node is fenced. 0 or -errno.
+ */
+static int piece_zero(struct ext2_piece *p, const struct ext2_run *run, uint64_t off)
+{
+    uint64_t end = (run->phys + run->count) << p->em->block_shift;
+    int rc = off < end ? ext2_write_owned(p->em, p->n->ino, off, 0, (uint32_t)(end - off),
+                                          WRITE_KIND(READ_DATA))
+                       : 0;
+
+    if (rc != 0) {
+        klog(KLOG_CRIT, "ext2", "inode %d: a new block cannot be filled", (int)p->n->ino);
+        p->n->fenced = 1;
+        jbd2_abort(p->em->journal, rc);
+    }
+    return rc;
+}
+
+/**
+ * Copy the next bytes of piece `p` into the run `run` of the file's blocks,
+ * which begins with the block they start in. Of new blocks and of those nobody
+ * wrote yet each byte the piece does not have is zeroed, and of the new ones
+ * all are filled, however the copy ends. 0 with the run or the piece filled; 1
+ * when it stopped at a page of the buffer that is not there; or -errno.
+ */
+static int piece_run(struct ext2_piece *p, const struct ext2_run *run)
+{
+    uint32_t bs = p->em->block_size, in = (uint32_t)(p->at + p->done) & (bs - 1);
+    uint32_t left = run->count * bs - in;
+    int fresh = (run->state & (EXT2_RUN_NEW | EXT2_RUN_UNWRITTEN)) != 0, rc = 0, err;
+    uint32_t head = fresh ? in : 0, tail;
+    uint64_t off = (run->phys << p->em->block_shift) + in - head;
+
+    left = left < p->len - p->done ? left : p->len - p->done;
+    tail = fresh ? (0u - (in + left)) & (bs - 1) : 0;
+    while (rc == 0 && left > 0) {
+        uint32_t take = BCACHE_BLOCK_BYTES - ((uint32_t)off & (BCACHE_BLOCK_BYTES - 1)) - head;
+        int32_t got;
+
+        take = take < left ? take : left;
+        got = piece_buffer(p, off, head, take, take == left ? tail : 0, fresh);
+        if (got < 0) {
+            rc = got;
+            break;
+        }
+        rc = (uint32_t)got < take;
+        p->done += (uint32_t)got;
+        off += head + take + (take == left ? tail : 0);
+        left -= take;
+        head = 0;
+    }
+    err = run->state & EXT2_RUN_NEW ? piece_zero(p, run, off) : 0;
+    return err != 0 ? err : rc;
+}
+
+/**
+ * The run of the file's blocks for the next bytes of piece `p`, at most `most`
+ * from block `index` on, into `run`, taken where the file has none. The first
+ * time a block is new to the file, or to be written for the first time, the
+ * commit is told of the whole piece's data, before the map changes, since that
+ * may fail and the change must not stand without it. 0; 1 when the handle has
+ * no room for one more change of the map; or -errno.
+ */
+static int piece_map(struct ext2_piece *p, uint32_t index, uint32_t most, struct ext2_run *run)
+{
+    uint64_t mask = p->em->block_size - 1u, first = p->at & ~mask;
+    int rc = ext2_map_find(p->em, p->n, index, most, run);
+
+    if (rc != 0 || !(run->state & (EXT2_RUN_HOLE | EXT2_RUN_UNWRITTEN))) {
+        return rc;
+    }
+    if (p->named) {
+        rc = ext2_tx_more(p->em, EXT2_MAP_ROOM, 0);
+    } else {
+        rc = ext2_tx_data(p->em, p->n, first, ((p->at + p->len + mask) & ~mask) - first);
+        p->named = rc == 0;
+    }
+    if (rc == 0 && (run->state & EXT2_RUN_HOLE)) {
+        rc = ext2_map(p->em, p->n, index, run->count, EXT2_MAP_TAKE, run);
+        p->end = rc == 0 ? (uint64_t)index + run->count : p->end;
+    }
+    return rc;
+}
+
+/**
+ * Make written the blocks from `index` on that nobody wrote before piece `p`
+ * put bytes into them, up to the last it reached, in the caller's handle, whose
+ * commit puts the bytes on the disk first. 0; 1 when the handle has no room for
+ * all; or -errno. What is not made written still reads as zeros, so `p->done`
+ * goes back to the end of what is, or to `before`.
+ */
+static int piece_written(struct ext2_piece *p, uint32_t index, uint32_t before)
+{
+    uint32_t shift = p->em->block_shift;
+    uint64_t end = p->done > before ? ((p->at + p->done - 1) >> shift) + 1 : index;
+    int rc = 0;
+
+    while (rc == 0 && index < end) {
+        struct ext2_run run;
+
+        rc = ext2_map(p->em, p->n, index, (uint32_t)(end - index), EXT2_MAP_WRITTEN, &run);
+        if (rc == 0 && (run.count == 0 || run.count > end - index)) {
+            rc = -EIO;
+        }
+        if (rc == 0) {
+            index += run.count;
+            rc = index < end ? ext2_tx_more(p->em, EXT2_MAP_ROOM, 0) : 0;
+        }
+    }
+    if (index < end) {
+        uint64_t kept = (uint64_t)index << shift;
+
+        p->done = kept > p->at + before ? (uint32_t)(kept - p->at) : before;
+    }
+    return rc;
+}
+
+/**
+ * Bring piece `p` into the cache, in the caller's handle, run by run of the
+ * file's blocks. 0; 1 when the piece ends early, at a page of the buffer that
+ * is not there or for want of room in the handle; or -errno. `p->done` has the
+ * bytes that arrived.
+ */
+static int piece_fill(struct ext2_piece *p)
+{
+    uint32_t shift = p->em->block_shift, bs = p->em->block_size;
+    int rc = 0;
+
+    while (rc == 0 && p->done < p->len) {
+        uint64_t at = p->at + p->done;
+        uint32_t index = (uint32_t)(at >> shift), before = p->done;
+        uint32_t most = (((uint32_t)at & (bs - 1)) + p->len - p->done + bs - 1) >> shift;
+        struct ext2_run run;
+
+        rc = piece_map(p, index, most, &run);
+        if (rc == 0) {
+            rc = piece_run(p, &run);
+            if (run.state & EXT2_RUN_UNWRITTEN) {
+                int err = piece_written(p, index, before);
+
+                rc = err != 0 ? err : rc;
+            }
+        }
+    }
+    return rc;
+}
+
+/**
+ * Store what piece `p` changed of its inode, in the caller's handle: the size
+ * it reached, the times and the map. `*cut` is set when blocks were taken past
+ * that size, for a copy that stopped short; the file is then an orphan, so that
+ * a stop before they are given back leaves them to the next mount. 0 or -errno.
+ */
+static int piece_store(struct ext2_piece *p, int *cut)
+{
+    struct ext2_mount *em = p->em;
+    struct ext2_node *n = p->n;
+    uint64_t reached = p->at + p->done;
+    int rc = 0, err;
+
+    if (p->done > 0) {
+        if (reached > n->size) {
+            ext2_node_size_set(n, reached);
+        }
+        ext2_stamp(n, T_MTIME | T_CTIME);
+        n->data_changes++;
+    } else if (!ext2_node_owes(n)) {
+        return 0;
+    }
+    *cut = p->end > (n->size + em->block_size - 1) >> em->block_shift;
+    if (*cut) {
+        rc = ext2_orphan_add(em, n);
+    }
+    err = ext2_inode_store(em, n);
+    ext2_tx_note(em, n, 1);
+    return rc != 0 ? rc : err;
+}
+
+/** Bring the blocks that bytes [`at`, `at` + `len`) of `n` begin and end in
+ * into the cache, those the write leaves a part of as it is, so that no handle
+ * waits for that read. A failure is left for the write to meet. */
+static void piece_fetch(struct ext2_mount *em, struct ext2_node *n, uint64_t at, uint32_t len)
+{
+    uint64_t end = at + len;
+    ext2_blk_t b;
+
+    if (((uint32_t)at & (BCACHE_BLOCK_BYTES - 1)) != 0 &&
+        data_block(em, n, (uint32_t)(at >> em->block_shift), &b) == 0 && b != 0) {
+        ext2_volume_fetch(em, (b << em->block_shift) >> BCACHE_BLOCK_SHIFT);
+    }
+    if (((uint32_t)end & (BCACHE_BLOCK_BYTES - 1)) != 0 && end < n->size &&
+        data_block(em, n, (uint32_t)((end - 1) >> em->block_shift), &b) == 0 && b != 0) {
+        ext2_volume_fetch(em, (b << em->block_shift) >> BCACHE_BLOCK_SHIFT);
+    }
+}
+
+/**
+ * Write piece `p` in one handle: its bytes into the cache, the blocks it takes,
+ * and the inode with them, so that a stop leaves the file with all of it or as
+ * it was. The room is that of one change of the map, and each more asks for its
+ * own (`piece_map`). The bytes written, fewer than the piece has when it ended
+ * early; -EFAULT for none at a page of the buffer that is not there; or -errno.
+ */
+static int32_t piece_write(struct ext2_piece *p)
+{
+    struct ext2_tx tx;
+    int rc, err, cut = 0;
+
+    piece_fetch(p->em, p->n, p->at, p->len);
+    rc = ext2_tx_begin(p->em, &tx, EXT2_MAP_ROOM + 2 + EXT2_ORPHAN_ROOM, 0);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = piece_fill(p);
+    err = piece_store(p, &cut);
+    ext2_tx_end(&tx);
+    if (cut) {
+        int left = ext2_orphan_cut(p->em, p->n);
+
+        err = err != 0 ? err : left;
+    }
+    if (err != 0 || p->done > 0) {
+        return err != 0 ? err : (int32_t)p->done;
+    }
+    return rc == 1 ? -EFAULT : rc;
+}
+
+/** Bring in the pages of the buffer at `src` that a piece of `len` bytes found
+ * missing, with no handle open and `n`'s lock let go (`user_refault`): all of
+ * them, or when one cannot be had the first alone, so that a write ends at the
+ * page that is not the caller's. */
+static int piece_refault(struct ext2_node *n, const uint8_t *src, uint32_t len)
+{
+    uint32_t first = PAGE_SIZE - ((uint32_t)(uintptr_t)src & (PAGE_SIZE - 1));
+    int rc = user_refault(n, src, len, 0);
+
+    return rc == -EFAULT && first < len ? user_refault(n, src, first, 0) : rc;
+}
+
+/**
+ * `ext2_file_write` on a volume with a journal, whose changes the batch must
+ * not hold back: `count` bytes at `offset`, in pieces of EXT2_PIECE, each in a
+ * handle of its own. Between two of them no handle is open, and there the pages
+ * of `buf` come in, dirty data is written back when there is much of it, and
+ * SIGKILL ends the write. ENOSPC is met at the block that is not to be had, and
+ * the write ends short there, as Linux's ext4 does; blocks freed since the last
+ * commit are not given out before it, so the first time a commit is waited for
+ * and the piece tried again. On a strict mount the bytes and the inode are on
+ * the medium at the return. The bytes written, or -errno for none.
+ */
+static int32_t write_logged(struct ext2_mount *em, struct ext2_node *n, const uint8_t *buf,
+                            uint32_t count, uint64_t offset)
+{
+    uint32_t done = 0;
+    int rc = 0, refaults = 0, commits = 0;
+    struct ext2_piece p;
+
+    k_memset(&p, 0, sizeof(p));
+    p.em = em;
+    p.n = n;
+    while (rc == 0 && done < count) {
+        uint32_t want = EXT2_PIECE - ((uint32_t)(offset + done) & (EXT2_PIECE - 1));
+        int32_t got;
+
+        want = want < count - done ? want : count - done;
+        if (n->fenced || !ext2_admits(em) || ext2_write_killed()) {
+            rc = n->fenced ? -EIO : !ext2_admits(em) ? -EROFS : -EINTR;
+            break;
+        }
+        p.src = buf + done;
+        p.at = offset + done;
+        p.len = user_present(p.src, want);
+        p.done = 0;
+        p.named = 0;
+        p.end = 0;
+        got = p.len > 0 ? piece_write(&p) : -EFAULT;
+        if (got > 0) {
+            done += (uint32_t)got;
+            refaults = 0;
+            ext2_em_balance(em);
+            sched_service_point();
+        } else if (got == -EFAULT && ++refaults <= EXT2_REFAULTS) {
+            rc = piece_refault(n, p.src, want);
+            if (rc == 0) {
+                break;
+            }
+            rc = rc == 1 ? 0 : rc;
+        } else if (got == -ENOSPC && commits++ == 0) {
+            rc = ext2_commit_all(em);
+        } else {
+            rc = got;
+        }
+    }
+    kfree(p.spare);
+    if (done > 0 && ext2_em_strict(em)) {
+        rc = ext2_node_commit(em, n, 0);
+        done = rc == 0 ? done : 0;
+    }
+    return done > 0 ? (int32_t)done : rc;
+}
+
+/** Whether `*count` bytes may be written to `n` at `offset`, with `*count`
+ * clipped at the volume's file limit: 0, also for no bytes; -EISDIR; -EIO for a
+ * fenced node; or -EFBIG. */
+static int write_limits(struct ext2_mount *em, const struct ext2_node *n, uint32_t *count,
+                        uint64_t offset)
+{
+    if ((n->mode & S_IFMT_) == S_IFDIR_) {
+        return -EISDIR;
+    }
+    if (*count == 0) {
+        return 0;
+    }
+    if (n->fenced) {
+        return -EIO;
+    }
+    if (offset >= em->file_limit) {
+        return ext2_past_limit(em, "write", offset);
+    }
+    if (*count > em->file_limit - offset) {
+        *count = (uint32_t)(em->file_limit - offset);
+    }
+    return 0;
+}
+
 /**
  * The `write` of `vfs_ops`: `count` bytes from `buf` at `offset`, through
  * the file-write batch, under the node's lock, which the caller may hold
@@ -795,8 +1275,10 @@ int ext2_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int stamp_
  * file limit and crosses it is clipped at the limit, and one that starts at or
  * past it is -EFBIG, as Linux's `generic_write_check_limits` does with
  * `s_maxbytes`. A fenced node (`n->fenced`) is -EIO, since the batch's drain
- * would store it. Returns the bytes accepted, -EISDIR, -EFBIG, -EIO, -EROFS,
- * -ENOSPC, -EFAULT, -EINTR, or -errno. The caller holds the node's lock.
+ * would store it. On a volume with a journal there is no batch, and
+ * `write_logged` does all of this. Returns the bytes accepted, -EISDIR,
+ * -EFBIG, -EIO, -EROFS, -ENOSPC, -EFAULT, -EINTR, or -errno. The caller holds
+ * the node's lock, and no handle.
  */
 int32_t ext2_file_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t count,
                         uint64_t offset)
@@ -805,24 +1287,15 @@ int32_t ext2_file_write(struct vfs_mount *mnt, void *handle, const void *buf, ui
     struct ext2_node *n = handle;
     const uint8_t *in = buf;
     uint32_t done = 0, pieces = 0;
-    int rc = 0, synchronous, refaults = 0;
+    int rc = write_limits(em, n, &count, offset), synchronous, refaults = 0;
 
-    if ((n->mode & S_IFMT_) == S_IFDIR_) {
-        return -EISDIR;
-    }
-    if (count == 0) {
-        return 0;
-    }
-    if (n->fenced) {
-        return -EIO;
-    }
-    if (offset >= em->file_limit) {
-        return ext2_past_limit(em, "write", offset);
-    }
-    if (count > em->file_limit - offset) {
-        count = (uint32_t)(em->file_limit - offset);
+    if (rc != 0 || count == 0) {
+        return rc;
     }
     ext2_assert_node_locked(n);
+    if (em->journal) {
+        return write_logged(em, n, in, count, offset);
+    }
 again:
     if (!ext2_admits(em)) {
         rc = -EROFS;
