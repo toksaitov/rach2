@@ -2101,7 +2101,6 @@ static int node_unref_from(struct ext2_mount *em, struct ext2_node *n, unsigned 
 static void node_unref(struct ext2_mount *em, struct ext2_node *n, int failed)
 {
     while (!node_unref_from(em, n, *(volatile unsigned int *)&n->refs, failed)) {
-        continue;
     }
 }
 
