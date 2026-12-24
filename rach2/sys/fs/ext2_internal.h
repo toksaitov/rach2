@@ -1388,6 +1388,8 @@ int ext2_attr_release(struct ext2_mount *em, uint32_t ino, uint32_t b);
 int ext2_bitmap_turn(struct ext2_mount *em, uint32_t g);
 void ext2_group_fetch(struct ext2_mount *em, uint32_t hint);
 int ext2_alloc_block(struct ext2_mount *em, uint32_t hint, uint32_t *out);
+int ext2_alloc_node(struct ext2_mount *em, uint32_t hint, uint32_t *out);
+uint32_t ext2_node_spare(const struct ext2_mount *em);
 void ext2_block_unwind(struct ext2_mount *em, uint32_t b);
 int ext2_block_free(struct ext2_mount *em, struct ext2_node *n, ext2_blk_t blk, uint32_t count,
                     int meta);

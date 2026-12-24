@@ -132,9 +132,10 @@ static uint32_t overhead_blocks(const struct ext2_mount *em)
     return n;
 }
 
-/**
- * The `statfs` of `vfs_ops`: the volume's size, free and reserved blocks and
- * inodes, the kept frees among the free (`ext2_late_free`), read as one
+/** The `statfs` of `vfs_ops`: the volume's size, free and reserved blocks and
+ * inodes, those kept for the nodes of extent trees among the reserved
+ * (`ext2_node_spare`) and the kept frees among the free (`ext2_late_free`),
+ * read as one
  * word with no lock. The size leaves out the blocks of the volume's own
  * structures (`overhead_blocks`), as Linux's ext2 does under its default
  * `bsddf`, so `df` counts as used only what files and directories take, as
@@ -149,7 +150,7 @@ int ext2_statfs(struct vfs_mount *mnt, struct vfs_statfs *st)
     st->bsize = em->block_size;
     st->blocks = em->blocks > overhead ? em->blocks - overhead : 0;
     st->bfree = ext2_free_blocks(em) + em->lates;
-    st->reserved = em->r_blocks;
+    st->reserved = em->r_blocks + ext2_node_spare(em);
     st->files = em->inodes;
     st->ffree = ext2_free_inodes(em);
     st->namelen = EXT2_NAME_MAX;

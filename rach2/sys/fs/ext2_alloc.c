@@ -626,6 +626,34 @@ int ext2_may_use_reserved(void)
     return current_proc && proc_capable(current_proc, CAP_SYS_RESOURCE);
 }
 
+/** The free blocks of the volume that only a node of an extent tree may take:
+ * one of fifty, and 4,096 at most, as Linux's `ext4_calculate_resv_clusters`
+ * has it. A file whose blocks `fallocate` reserved may need a node when they
+ * are written, and so may one that a hole is punched in, and neither has a
+ * block to give for it. 0 on a volume without such trees. */
+uint32_t ext2_node_spare(const struct ext2_mount *em)
+{
+    uint32_t part = em->blocks / 50;
+
+    if (!(em->incompat & EXT4_INCOMPAT_EXTENTS)) {
+        return 0;
+    }
+    return part < 4096 ? part : 4096;
+}
+
+/** Whether the volume has `need` free blocks for the caller: past those the
+ * superblock reserves, for one that is not privileged, and past those kept for
+ * nodes. A `node` may be any. */
+static int blocks_there(struct ext2_mount *em, uint64_t need, int node)
+{
+    uint64_t kept = node ? 0 : ext2_node_spare(em);
+
+    if (!node && !ext2_may_use_reserved()) {
+        kept += em->r_blocks;
+    }
+    return ext2_free_blocks(em) >= need + kept;
+}
+
 /**
  * Refuse block `b`, bit `bit` of group `g`'s block bitmap, which that
  * bitmap calls free, when it may not hold data (`ext2_data_block_ok`): a
@@ -732,8 +760,8 @@ static int group_take_block(struct ext2_mount *em, uint32_t g, uint32_t from, ui
  * the hint's on, wrapping, and last the part of the hint's group before the
  * hint. The bit is set and the group's count lowered before the block is
  * returned, so that no pointer ever names a free block, and the block after
- * it becomes the mount's hint. 0, -ENOSPC when none is free or only the
- * reserved blocks are and the caller is not privileged, -EROFS once a fault
+ * it becomes the mount's hint. 0, -ENOSPC when none is free for the caller or
+ * the `node` of an extent tree it wants (`blocks_there`), -EROFS once a fault
  * stopped the mount's allocations (`ext2_allocates`), or -errno. Each
  * group is searched and changed under its lock, one at a time, as Linux's
  * `ext2_new_blocks` sets a bit under `sb_bgl_lock`; the free count read
@@ -745,17 +773,15 @@ static int group_take_block(struct ext2_mount *em, uint32_t g, uint32_t from, ui
  * (`bit_turn`), so that what names the new block waits for its bit. The
  * caller holds no group's lock.
  */
-static int block_alloc(struct ext2_mount *em, uint32_t hint, uint32_t *out)
+static int block_alloc(struct ext2_mount *em, uint32_t hint, int node, uint32_t *out)
 {
     uint32_t g0, g, tried, turn = 0;
     uint32_t start_in;
-    uint64_t free;
 
     if (!ext2_allocates(em)) {
         return -EROFS;
     }
-    free = ext2_free_blocks(em);
-    if (free == 0 || (!ext2_may_use_reserved() && free <= em->r_blocks)) {
+    if (!blocks_there(em, 1, node)) {
         return -ENOSPC;
     }
     if (hint < em->first_data || hint >= em->blocks) {
@@ -1361,16 +1387,17 @@ void ext2_block_unwind(struct ext2_mount *em, uint32_t b)
 }
 
 /**
- * Allocate one block from `hint` into `*out` by `block_alloc`, whose groups'
+ * Allocate one block from `hint` into `*out`, for the `node` of an extent tree
+ * or anything else, by `block_alloc`, whose groups'
  * locks wait on the disk only for a block evicted again since its fetch.
  * The hint's group is fetched first with no lock held, and a search that
  * meets another bitmap the cache lacks lets its lock go, fetches it and
  * starts again, PLAN_TRIES times before it reads under the lock. An ENOSPC
  * makes the kept frees (`ext2_late_free`) and searches again. The caller
- * holds the lock of the node it allocates for and no group's lock. 0, or
+ * holds the lock of the inode it allocates for and no group's lock. 0, or
  * the errors of `block_alloc`.
  */
-int ext2_alloc_block(struct ext2_mount *em, uint32_t hint, uint32_t *out)
+static int block_find(struct ext2_mount *em, uint32_t hint, int node, uint32_t *out)
 {
     uint32_t missed;
     int tries, rc;
@@ -1378,7 +1405,7 @@ int ext2_alloc_block(struct ext2_mount *em, uint32_t hint, uint32_t *out)
     ext2_group_fetch(em, hint);
     for (tries = 0;; tries++) {
         ext2_plan_begin(em, tries);
-        rc = block_alloc(em, hint, out);
+        rc = block_alloc(em, hint, node, out);
         missed = ext2_plan_end(em);
         if (rc == -ENOSPC && ext2_late_free(em) > 0) {
             continue;
@@ -1388,6 +1415,19 @@ int ext2_alloc_block(struct ext2_mount *em, uint32_t hint, uint32_t *out)
         }
         ext2_volume_fetch(em, missed);
     }
+}
+
+/** Allocate one block from `hint` into `*out` (`block_find`). */
+int ext2_alloc_block(struct ext2_mount *em, uint32_t hint, uint32_t *out)
+{
+    return block_find(em, hint, 0, out);
+}
+
+/** `ext2_alloc_block` for a node of an extent tree, which may also be one of
+ * the blocks kept for that (`ext2_node_spare`). */
+int ext2_alloc_node(struct ext2_mount *em, uint32_t hint, uint32_t *out)
+{
+    return block_find(em, hint, 1, out);
 }
 
 /**
@@ -1575,8 +1615,8 @@ int ext2_late_old(struct ext2_mount *em, uint64_t before)
 }
 
 /**
- * Whether `need` blocks fit the free count, less the reserved blocks for a
- * caller that is not privileged, for a decision of ENOSPC before any block
+ * Whether the caller may take `need` blocks (`blocks_there`), for a decision of
+ * ENOSPC before any block
  * is taken: when they do not, the kept frees are made (`ext2_late_free`)
  * and the count read again. The caller holds no group's lock.
  */
@@ -1585,9 +1625,7 @@ int ext2_blocks_fit(struct ext2_mount *em, uint64_t need)
     int tries;
 
     for (tries = 0; tries < 2; tries++) {
-        uint64_t free = ext2_free_blocks(em);
-
-        if (need <= free && (ext2_may_use_reserved() || need == 0 || free - need >= em->r_blocks)) {
+        if (need == 0 || blocks_there(em, need, 0)) {
             return 1;
         }
         if (tries == 0 && ext2_late_free(em) <= 0) {
