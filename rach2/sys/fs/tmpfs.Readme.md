@@ -42,7 +42,7 @@ A regular file's pages may go to swap ([Swap](../mm/Readme.md#swap)), unless its
 
 ### Calls and locking
 
-No operation on a file in memory takes the big lock: `vfs_tmpfs_type` sets `file_locked`, `reads_unlocked`, `writes_unlocked` and `ends_unlocked` ([vfs.Readme.md](vfs.Readme.md)), and its nodes' locks, taken by the VFS and the system calls in the order [there](vfs.Readme.md#locks), and a few spinlocks do the work. Linux's locks for the same data are those of `mm/shmem.c` and the VFS in 6.18.
+`vfs_tmpfs_type` sets `file_locked` ([vfs.Readme.md](vfs.Readme.md)): its nodes' locks, taken by the VFS and the system calls in the order [there](vfs.Readme.md#locks), and a few spinlocks do the work. Linux's locks for the same data are those of `mm/shmem.c` and the VFS in 6.18.
 
 | Data | Lock | Linux's |
 |---|---|---|
@@ -63,9 +63,7 @@ What one call changes of the mode, the owners, the ACL and the times it changes 
 
 A write runs under the file's two locks and so brings in no page of the caller's buffer, which may be a mapping of the same file: it ends before the first that is absent, and `file_write_pieces` lets `lock` go, brings the page in and goes on, with `write_lock` held throughout. A read takes no lock of the file and advances the access time. A fault takes none either.
 
-`tmpfs_open` answers `ENXIO` for a device node, since `open(2)` opens the `/dev` device with the node's number before it calls the type. `tmpfs_dir_entry` gives the VFS the directory and the name of a directory, for the report of its open to inotify, from the tree itself. `fsync`, `sync` and the first half of an unmount do nothing and succeed; the unmount then frees the tree in a loop over the parent links (`free_tree`), not by recursion, since a tree may be as deep as a path is long and the kernel stack is 16 KiB. A mount of a tmpfs and its unmount run without the big lock; the first mount sizes the table of names under a mutex of its own, `tmpfs_starting`, for which another mount made at the same moment waits (`names_init`).
-
-The big lock is still taken around these files by calls that take it for every file: `msync`, a `mknod` of a device, `linkat` with `AT_SYMLINK_FOLLOW`, a walk through a link of `/proc/PID/fd`, and an open with `O_DIRECT`.
+`tmpfs_open` answers `ENXIO` for a device node, since `open(2)` opens the `/dev` device with the node's number before it calls the type. `tmpfs_dir_entry` gives the VFS the directory and the name of a directory, for the report of its open to inotify, from the tree itself. `fsync`, `sync` and the first half of an unmount do nothing and succeed; the unmount then frees the tree in a loop over the parent links (`free_tree`), not by recursion, since a tree may be as deep as a path is long and the kernel stack is 16 KiB. The first mount sizes the table of names under a mutex of its own, `tmpfs_starting`, for which another mount made at the same moment waits (`names_init`).
 
 ### The kernel's two mounts
 
