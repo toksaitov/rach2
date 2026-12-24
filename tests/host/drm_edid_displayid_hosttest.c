@@ -10,6 +10,7 @@
  * host-deps: tests/host/compat/spinlock_host.c
  * host-deps: tests/host/compat/hrtimer_host.c
  * host-deps: tests/host/compat/work_host.c
+ * host-deps: tests/host/compat/tick_none.c
  *
  * The rows: IGT's audio EDID with its audio and speaker blocks moved from
  * the CTA extension into a DisplayID extension's CTA block gives the ELD

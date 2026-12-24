@@ -11,6 +11,7 @@
  * host-deps: tests/host/compat/mutex_none.c
  * host-deps: tests/host/compat/hrtimer_host.c
  * host-deps: tests/host/compat/work_host.c
+ * host-deps: tests/host/compat/tick_none.c
  *
  * The rows: payloads of 1 MiB less SUBMIT_3D's header, 1 MiB and 4 MiB,
  * each through both ioctls, on a control queue with virtio-pci's bounds,
