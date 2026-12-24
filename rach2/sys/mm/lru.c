@@ -203,6 +203,7 @@ void lru_init(size_t frames)
     uint32_t state_pages = (uint32_t)((frames + PAGE_SIZE - 1) / PAGE_SIZE);
     struct lru_link *links;
     uint8_t *state;
+    int i;
 
     if (!rmap_ready() || frames / 2u > 0x7FFFFFFFu) {
         klog(KLOG_WARN, "lru", "off: no reverse map");
@@ -223,6 +224,9 @@ void lru_init(size_t frames)
     k_memset(links, 0, (size_t)link_pages * PAGE_SIZE);
     k_memset(state, 0, (size_t)state_pages * PAGE_SIZE);
     shadows_init(frames);
+    for (i = 0; i < NR_CPUS; i++) {
+        spin_lock_init(&_batches[i].lock, "lru_batch");
+    }
     _links = links;
     _frame_count = frames;
     _state = state; /* last: the hooks look at it */
