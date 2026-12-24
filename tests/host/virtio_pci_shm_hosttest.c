@@ -7,6 +7,7 @@
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/kirq_none.c
  * host-deps: tests/host/compat/bkl_none.c
+ * host-deps: tests/host/compat/bind_host.c
  *
  * The transport's DMA memory past a page comes as one run of consecutive
  * frames of any length, 255 MiB in its row, from the heap
