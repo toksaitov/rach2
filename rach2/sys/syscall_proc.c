@@ -10922,8 +10922,8 @@ int proc_nice_allowed(const process_t *p, int32_t nice)
  * (`proc_nice_allowed`); a caller with CAP_SYS_NICE may do both. The targets
  * that pass are changed even when others fail, and the call returns the error
  * of the last that failed, 0 when none did, or -ESRCH when nothing matched;
- * -EINVAL for an unknown `which`. The value is kept and inherited, and the
- * scheduler does not read it: every ready process takes its turn.
+ * -EINVAL for an unknown `which`. The value is kept and inherited, and is the
+ * thread's weight on its fair queue (`sched_set_nice`).
  */
 long sys_setpriority(isr_params_t *params)
 {
@@ -10944,6 +10944,7 @@ long sys_setpriority(isr_params_t *params)
         nice = NICE_MAX;
     }
     flags = tasklist_read_lock();
+    rcu_read_lock(); /* for the user namespace of a target */
     for (p = prio_first(which, who); p; p = prio_next(p, which)) {
         if (!prio_target(p, which, who)) {
             continue;
@@ -10961,6 +10962,7 @@ long sys_setpriority(isr_params_t *params)
         }
         sched_set_nice(p, nice);
     }
+    rcu_read_unlock();
     tasklist_read_unlock(flags);
     return rc;
 }
@@ -11347,36 +11349,22 @@ static int32_t sched_check(const process_t *p, const struct sched_req *a, int po
     return (a->flags & SCHED_FLAG_UTIL_CLAMP) ? -EOPNOTSUPP : 0;
 }
 
-/** Store in `p` the parameters `a` gives `policy`: a deadline thread's
- * runtime, deadline, period and flags, or an ordinary thread's nice value
- * and slice, clamped to 0.1 to 100 ms; and the policy and priority, which
- * the scheduler takes with the nice value under its lock and moves the
- * thread between its queues for (`sched_set_priority`). A real-time or
- * deadline policy has no timer slack, and a return from one restores the
- * default, as Linux's __setscheduler_params does. */
-static void sched_store(process_t *p, const struct sched_req *a, int policy)
+/** The change of a thread that `a` asks for under `policy`, whose checks
+ * read the thread's policy `from`, or -1 when they read none, with an
+ * ordinary thread's slice clamped to 0.1 to 100 ms. */
+static void sched_change_of(struct sched_change *to, const struct sched_req *a, int policy,
+                            int from, int reset)
 {
-    int32_t nice = p->nice;
-
-    if (policy == SCHED_DEADLINE) {
-        p->dl_runtime = a->runtime;
-        p->dl_deadline = a->deadline;
-        p->dl_period = a->period ? a->period : a->deadline;
-        p->dl_flags = a->flags & SCHED_DL_FLAGS;
-    } else if (sched_policy_fair(policy)) {
-        nice = a->nice;
-        p->sched_slice = a->runtime == 0                ? 0
-                         : a->runtime < SCHED_SLICE_MIN ? SCHED_SLICE_MIN
-                         : a->runtime > SCHED_SLICE_MAX ? SCHED_SLICE_MAX
-                                                        : (uint32_t)a->runtime;
-        sched_set_slice(p, p->sched_slice);
-    }
-    sched_set_priority(p, policy, a->priority, p->pi_priority, nice);
-    if (sched_policy_rt(policy) || policy == SCHED_DEADLINE) {
-        p->timer_slack_ns = 0;
-    } else if (p->timer_slack_ns == 0) {
-        p->timer_slack_ns = p->default_timer_slack_ns;
-    }
+    to->policy = policy;
+    to->from = from;
+    to->reset = reset;
+    to->keep = (a->flags & SCHED_FLAG_KEEP_PARAMS) != 0;
+    to->rt_priority = a->priority;
+    to->nice = a->nice;
+    to->slice = a->runtime == 0                ? 0
+                : a->runtime < SCHED_SLICE_MIN ? SCHED_SLICE_MIN
+                : a->runtime > SCHED_SLICE_MAX ? SCHED_SLICE_MAX
+                                               : (uint32_t)a->runtime;
 }
 
 /**
@@ -11387,40 +11375,45 @@ static void sched_store(process_t *p, const struct sched_req *a, int policy)
  * not have, -EBUSY. SCHED_FLAG_KEEP_PARAMS changes only the reset flag
  * after those checks.
  *
+ * The checks hold no lock. A call that keeps the policy judges by the one it
+ * read, so it starts again when the thread has another by the time the change
+ * is stored (`sched_change`), as Linux's does at `recheck`. A thread that
+ * owns or waits for a priority-inheriting futex passes its new priority on.
+ *
  * The scheduler has no deadline class, so no deadline bandwidth is
  * available: every otherwise valid request for that policy is -EBUSY,
  * as Linux's sched_dl_overflow refuses bandwidth it cannot provide.
  */
 static int32_t sched_apply(process_t *p, const struct sched_req *a)
 {
-    int policy = a->policy;
     uint64_t online = cpu_online_mask();
+    struct sched_change to;
+    int policy, from, reset;
     int32_t rc;
-    int reset;
 
-    if (policy < 0) {
-        reset = p->sched_reset;
-        policy = p->sched_policy;
-    } else {
-        reset = (a->flags & SCHED_FLAG_RESET_ON_FORK) != 0;
-        if (!sched_policy_valid(policy)) {
-            return -EINVAL;
+    do {
+        policy = a->policy;
+        from = -1;
+        if (policy < 0) {
+            reset = p->sched_reset;
+            policy = from = p->sched_policy;
+        } else {
+            reset = (a->flags & SCHED_FLAG_RESET_ON_FORK) != 0;
+            if (!sched_policy_valid(policy)) {
+                return -EINVAL;
+            }
         }
-    }
-    rc = sched_check(p, a, policy, reset);
-    if (rc != 0) {
-        return rc;
-    }
-    if (policy == SCHED_DEADLINE && (p->affinity & online) != online) {
-        return -EPERM;
-    }
-    if (policy == SCHED_DEADLINE) {
-        return -EBUSY;
-    }
-    p->sched_reset = (uint8_t)reset;
-    if (!(a->flags & SCHED_FLAG_KEEP_PARAMS)) {
-        sched_store(p, a, policy);
-        futex_pi_recalculate();
+        rc = sched_check(p, a, policy, reset);
+        if (rc != 0) {
+            return rc;
+        }
+        if (policy == SCHED_DEADLINE) {
+            return (p->affinity & online) != online ? -EPERM : -EBUSY;
+        }
+        sched_change_of(&to, a, policy, from, reset);
+    } while (!sched_change(p, &to));
+    if (!to.keep) {
+        futex_pi_base_changed();
     }
     return 0;
 }
@@ -11486,7 +11479,8 @@ long sys_sched_setparam(isr_params_t *params)
 
 /** Fill in `k` the parameters of `p`'s present policy, as Linux's
  * get_params: a deadline thread's parameters and flags, a real-time
- * thread's priority, or an ordinary thread's nice value and slice. */
+ * thread's priority, or an ordinary thread's nice value and slice. The
+ * caller holds the locks of a change of `p`. */
 static void sched_get_params(const process_t *p, struct sched_attr *k)
 {
     if (p->sched_policy == SCHED_DEADLINE) {
@@ -11501,6 +11495,21 @@ static void sched_get_params(const process_t *p, struct sched_attr *k)
         k->sched_nice = p->nice;
         k->sched_runtime = sched_slice_ns(p);
     }
+}
+
+/** Fill in `k` the policy of `p`, its SCHED_RESET_ON_FORK and its parameters
+ * (`sched_get_params`), all of one moment, since every change of them is one
+ * hold of the locks taken here (`sched_change`). */
+static void sched_get_attr(process_t *p, struct sched_attr *k)
+{
+    uint32_t flags = sched_thread_lock(p);
+
+    k->sched_policy = p->sched_policy;
+    if (p->sched_reset) {
+        k->sched_flags |= SCHED_FLAG_RESET_ON_FORK;
+    }
+    sched_get_params(p, k);
+    sched_thread_unlock(p, flags);
 }
 
 /**
@@ -11587,7 +11596,10 @@ long sys_sched_setattr(isr_params_t *params)
         return -ESRCH;
     }
     if (k.sched_flags & SCHED_FLAG_KEEP_PARAMS) {
+        uint32_t flags = sched_thread_lock(p);
+
         sched_get_params(p, &k);
+        sched_thread_unlock(p, flags);
     }
     if ((k.sched_flags >> 32) != 0) {
         proc_ref_put(p);
@@ -11631,11 +11643,7 @@ long sys_sched_getattr(isr_params_t *params)
         return -ESRCH;
     }
     k_memset(&k, 0, sizeof(k));
-    k.sched_policy = p->sched_policy;
-    if (p->sched_reset) {
-        k.sched_flags |= SCHED_FLAG_RESET_ON_FORK;
-    }
-    sched_get_params(p, &k);
+    sched_get_attr(p, &k);
     proc_ref_put(p);
     k.sched_flags &= SCHED_FLAG_ALL;
     k.size = usize < SCHED_ATTR_SIZE_VER1 ? usize : SCHED_ATTR_SIZE_VER1;
@@ -12361,6 +12369,21 @@ static long prctl_bset(unsigned long option, unsigned long cap)
     return 0;
 }
 
+/** PR_SET_TIMERSLACK: give the caller the timer slack `ns`, or its default
+ * for 0; nothing under a real-time or deadline policy, which has none. The
+ * thread's lock is held, under which another thread's scheduling call stores
+ * the policy with the slack that belongs to it (`sched_change`). */
+static void prctl_set_slack(unsigned long ns)
+{
+    process_t *p = current_proc;
+    uint32_t flags = spin_lock_irqsave(&p->pi_lock);
+
+    if (!sched_policy_rt(p->sched_policy) && p->sched_policy != SCHED_DEADLINE) {
+        p->timer_slack_ns = ns == 0 ? p->default_timer_slack_ns : ns;
+    }
+    spin_unlock_irqrestore(&p->pi_lock, flags);
+}
+
 /**
  * Operations on the calling process (prctl).
  *
@@ -12513,10 +12536,7 @@ static long prctl_do(isr_params_t *params)
                    ? (long)(unsigned long)-1
                    : (long)(unsigned long)current_proc->timer_slack_ns;
     case PR_SET_TIMERSLACK:
-        if (!sched_policy_rt(current_proc->sched_policy) &&
-            current_proc->sched_policy != SCHED_DEADLINE) {
-            current_proc->timer_slack_ns = arg2 == 0 ? current_proc->default_timer_slack_ns : arg2;
-        }
+        prctl_set_slack(arg2);
         return 0;
     default:
         return -EINVAL;

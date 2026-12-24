@@ -1364,9 +1364,25 @@ static void pi_recalculate(process_t *released)
     kirq_restore(flags);
 }
 
-void futex_pi_recalculate(void)
+/** Rebuild the donations after a waiter came or went (`pi_recalculate`). */
+static void futex_pi_recalculate(void)
 {
     pi_recalculate(NULL);
+}
+
+/** The barrier orders the caller's store of the priority before the look at
+ * the list. A waiter that files a state the look misses reads the priority
+ * after it, under its bucket's lock (`pi_top_priority`), and so the new
+ * one. */
+void futex_pi_base_changed(void)
+{
+    sched_mb();
+    if (pi_states == NULL) {
+        return;
+    }
+    bkl_enter();
+    futex_pi_recalculate();
+    bkl_exit();
 }
 
 /** Drop a waiter's reference; no state or owner pointer survives its last
