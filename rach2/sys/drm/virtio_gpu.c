@@ -3846,25 +3846,24 @@ static int32_t vgpu_transfer_to_host_ioctl(struct drm_device *dev, void *data,
     return rc;
 }
 
-/* The flags of every row: a render node may call it, without the big lock. */
-#define VGPU_ROW (DRM_RENDER_ALLOW | DRM_UNLOCKED)
-
 static const struct drm_ioctl_desc vgpu_ioctls[DRM_VIRTIO_NUM_IOCTLS] = {
-    {DRM_IOCTL_VIRTGPU_MAP, VGPU_ROW, vgpu_map_ioctl, "VIRTGPU_MAP"},
-    {DRM_IOCTL_VIRTGPU_EXECBUFFER, VGPU_ROW, vgpu_execbuffer_ioctl, "VIRTGPU_EXECBUFFER"},
-    {DRM_IOCTL_VIRTGPU_GETPARAM, VGPU_ROW, vgpu_getparam_ioctl, "VIRTGPU_GETPARAM"},
-    {DRM_IOCTL_VIRTGPU_RESOURCE_CREATE, VGPU_ROW, vgpu_resource_create_ioctl,
+    {DRM_IOCTL_VIRTGPU_MAP, DRM_RENDER_ALLOW, vgpu_map_ioctl, "VIRTGPU_MAP"},
+    {DRM_IOCTL_VIRTGPU_EXECBUFFER, DRM_RENDER_ALLOW, vgpu_execbuffer_ioctl, "VIRTGPU_EXECBUFFER"},
+    {DRM_IOCTL_VIRTGPU_GETPARAM, DRM_RENDER_ALLOW, vgpu_getparam_ioctl, "VIRTGPU_GETPARAM"},
+    {DRM_IOCTL_VIRTGPU_RESOURCE_CREATE, DRM_RENDER_ALLOW, vgpu_resource_create_ioctl,
      "VIRTGPU_RESOURCE_CREATE"},
-    {DRM_IOCTL_VIRTGPU_RESOURCE_INFO, VGPU_ROW, vgpu_resource_info_ioctl, "VIRTGPU_RESOURCE_INFO"},
-    {DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST, VGPU_ROW, vgpu_transfer_from_host_ioctl,
+    {DRM_IOCTL_VIRTGPU_RESOURCE_INFO, DRM_RENDER_ALLOW, vgpu_resource_info_ioctl,
+     "VIRTGPU_RESOURCE_INFO"},
+    {DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST, DRM_RENDER_ALLOW, vgpu_transfer_from_host_ioctl,
      "VIRTGPU_TRANSFER_FROM_HOST"},
-    {DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST, VGPU_ROW, vgpu_transfer_to_host_ioctl,
+    {DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST, DRM_RENDER_ALLOW, vgpu_transfer_to_host_ioctl,
      "VIRTGPU_TRANSFER_TO_HOST"},
-    {DRM_IOCTL_VIRTGPU_WAIT, VGPU_ROW, vgpu_wait_ioctl, "VIRTGPU_WAIT"},
-    {DRM_IOCTL_VIRTGPU_GET_CAPS, VGPU_ROW, vgpu_get_caps_ioctl, "VIRTGPU_GET_CAPS"},
-    {DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB, VGPU_ROW, vgpu_blob_ioctl,
+    {DRM_IOCTL_VIRTGPU_WAIT, DRM_RENDER_ALLOW, vgpu_wait_ioctl, "VIRTGPU_WAIT"},
+    {DRM_IOCTL_VIRTGPU_GET_CAPS, DRM_RENDER_ALLOW, vgpu_get_caps_ioctl, "VIRTGPU_GET_CAPS"},
+    {DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB, DRM_RENDER_ALLOW, vgpu_blob_ioctl,
      "VIRTGPU_RESOURCE_CREATE_BLOB"},
-    {DRM_IOCTL_VIRTGPU_CONTEXT_INIT, VGPU_ROW, vgpu_context_init_ioctl, "VIRTGPU_CONTEXT_INIT"}};
+    {DRM_IOCTL_VIRTGPU_CONTEXT_INIT, DRM_RENDER_ALLOW, vgpu_context_init_ioctl,
+     "VIRTGPU_CONTEXT_INIT"}};
 
 /* ------------------------------------------------------------------------
  * The device's life
