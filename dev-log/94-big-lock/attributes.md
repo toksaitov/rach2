@@ -106,7 +106,7 @@ Not checked:
 
 * `truncate` and `ftruncate` of a mapped file, for the record of shared mappings (`filemap_file_truncated`), which is #6927's.
 * The same calls on tmpfs (#6929), and the lists of `/proc` and `/sys` (#6931).
-* `ustat`, `mknod`, the extended attributes and the flags of `chattr`.
+* `ustat`, `mknod`, the extended attributes, which left it since ([xattrs.md](xattrs.md)), and the flags of `chattr`.
 
 Left open, older than this change and found by reading: a call that makes, renames or removes a name only looks at whether its mount is read-only, so one past that look can end after a bind's remount read-only has answered. `fd_mount_write_begin` would close it as it does for the attributes; Linux takes `mnt_want_write` there too.
 
