@@ -2,11 +2,11 @@
  * Check what `proc/futex.c` reads of a thread that may end while it works,
  * the robust futexes a thread's end releases, a wait's deadline, which
  * interrupted calls are restarted, and the bucket locks: a requeued
- * waiter's own unqueue, a wake's last store, a word that is not there under
- * a bucket's lock, and the big lock the PI operations take.
+ * waiter's own unqueue, a wake's last store and a word that is not there
+ * under a bucket's lock; and the name of a word in a shared mapping.
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
- * host-deps: rach2/sys/tick.c
+ * host-deps: rach2/sys/tick.c rach2/sys/proc/pi_mutex.c rach2/sys/lib/rbtree.c
  * host-deps: tests/host/compat/mmap_lock_host.c
  * host-cflags: -Wno-int-to-pointer-cast -Wno-pointer-to-int-cast
  * host-cflags: -DTICK_HZ=1000
@@ -46,9 +46,9 @@
  * A word is read and exchanged under a bucket's lock without a fault; the
  * model can hold one word's page away until a fault brings it in, as a page
  * never touched would be, and the call must let its locks go, bring the
- * page in and start again. The model's spinlocks trap when taken twice,
- * count the takes of bucket locks and whether the big lock was held, and
- * note a second lock taken below the first one's address.
+ * page in and start again. The model's spinlocks trap when taken twice and
+ * note a second lock taken below the first one's address. No call here takes
+ * the big lock, which the model does not have.
  */
 #include "proc/futex.c"
 
@@ -178,11 +178,18 @@ static struct mm self_mm;
  * that brought it in. */
 static uint32_t absent_at;
 static int absent_faults;
-/* The big lock's depth, the bucket locks taken, those taken under the big
- * lock, the lock taken last, and the second locks taken out of address
- * order. */
-static int bkl_depth, hb_takes, hb_takes_bkl, nested_misordered;
+/* The lock taken last, and the second locks taken out of address order. */
+static int nested_misordered;
 static struct spinlock *last_taken;
+/* The region every address of the model is in, or NULL for none, and the
+ * number of the pages it maps. */
+static vma_t *region;
+static uint64_t region_id;
+/* What the next look for a thread by its number does before it, once, as the
+ * thread's end on another processor may. */
+static void (*named_step)(void);
+/* The blocks of the heap that are in use. */
+static int heap_blocks;
 /* The word a thread on another processor sets FUTEX_WAITERS in, once, between
  * a load and the compare-and-exchange after it, whatever the interrupts. */
 static uint32_t raced_at;
@@ -352,20 +359,8 @@ void kirq_restore(uint32_t flags)
     masked = (int)flags;
 }
 
-/** Take the big lock: count the depth. */
-void bkl_enter(void)
-{
-    bkl_depth++;
-}
-
-/** Give the big lock back. */
-void bkl_exit(void)
-{
-    bkl_depth--;
-}
-
 /** Take `lock`, trapping when it is held, which on the machine would spin
- * for ever; count a bucket's take and whether the big lock was held. */
+ * for ever. */
 static void host_spin_take(struct spinlock *lock)
 {
     if (lock->locked) {
@@ -373,10 +368,6 @@ static void host_spin_take(struct spinlock *lock)
     }
     lock->locked = 1;
     last_taken = lock;
-    hb_takes++;
-    if (bkl_depth > 0) {
-        hb_takes_bkl++;
-    }
 }
 
 /** Take `lock`. */
@@ -394,6 +385,16 @@ void spin_lock_nested(struct spinlock *lock, unsigned int subclass)
         nested_misordered++;
     }
     host_spin_take(lock);
+}
+
+/** Take `lock` if it is free; whether it was. */
+int spin_trylock(struct spinlock *lock)
+{
+    if (lock->locked) {
+        return 0;
+    }
+    host_spin_take(lock);
+    return 1;
 }
 
 /** Give `lock` back. */
@@ -457,7 +458,19 @@ process_t *proc_named(uint32_t pid)
 /** `proc_named` with a reference, which the model does not count. */
 process_t *proc_named_ref(uint32_t pid)
 {
+    if (named_step) {
+        void (*step)(void) = named_step;
+
+        named_step = NULL;
+        step();
+    }
     return proc_named(pid);
+}
+
+/** The model's records stay for a whole row. */
+void proc_ref_get(process_t *p)
+{
+    (void)p;
 }
 
 /** The model's records stay for a whole row. */
@@ -595,10 +608,11 @@ void wq_wake_all(wait_queue_t *wq)
     }
 }
 
-/** List the thread of a waiter taken off under a bucket's lock. */
+/** List the thread of a waiter taken off under a bucket's lock, or given a
+ * mutex under the mutex's. */
 void sched_wake_list_add(struct wake_list *l, process_t *p)
 {
-    CHECK(!hb_all_free(), "a waiter is taken off under its bucket's lock");
+    CHECK(last_taken && masked, "a waiter is taken off under a lock");
     if (l->last) {
         l->last->wake_next = p;
     } else {
@@ -652,20 +666,19 @@ void rtc_mono_of_real(int64_t sec, int32_t nsec, int64_t *mono_sec, int32_t *mon
     }
 }
 
-/** The model has no regions: NULL. */
+/** The model's one region, or NULL. */
 vma_t *vm_find(vm_space_t *vm, uintptr_t addr)
 {
     (void)vm;
     (void)addr;
-    return NULL;
+    return region;
 }
 
-/** The model's user memory is always present, at a frame past its own
- * offset; any other address has no page. */
-uintptr_t paging_user_phys(page_dir_t *dir, uintptr_t addr)
+/** The number of the pages that the model's region maps. */
+uint64_t filemap_id(const struct vm_file *f)
 {
-    (void)dir;
-    return in_user(addr, 1) ? 0x100000u + addr : 0;
+    (void)f;
+    return region_id;
 }
 
 /** Whether [addr, addr + len) is user memory: the model's. */
@@ -681,16 +694,35 @@ int in_compat_syscall(void)
     return 0;
 }
 
-/** futex_waitv's vector, from the host's heap. */
+/** futex_waitv's vector or a PI state, from the host's heap. */
 void *kmalloc(size_t size)
 {
+    heap_blocks++;
     return calloc(1, size);
 }
 
 /** Give back what `kmalloc` returned. */
 void kfree(void *p)
 {
+    heap_blocks -= p != NULL;
     free(p);
+}
+
+/** The name of the caller's private word at `uaddr`. */
+static struct futex_key key_of(uint32_t uaddr)
+{
+    struct futex_key key;
+
+    (void)futex_key(uaddr, 0, &key);
+    return key;
+}
+
+/** The bucket of the caller's private word at `uaddr`. */
+static struct futex_hb *bucket_of(uint32_t uaddr)
+{
+    struct futex_key key = key_of(uaddr);
+
+    return futex_hash(&key);
 }
 
 /** File the model's waiter on the word at `uaddr`, as a sleeping FUTEX_WAIT
@@ -699,12 +731,11 @@ static void waiter_file(uint32_t uaddr)
 {
     k_memset(&waiter, 0, sizeof(waiter));
     k_memset(&waiter_s, 0, sizeof(waiter_s));
-    waiter.space = self.page_dir;
-    waiter.uaddr = uaddr;
+    waiter.key = key_of(uaddr);
     waiter.bitset = FUTEX_MATCH_ANY;
     waiter.s = &waiter_s;
     waiter.task = &self;
-    futex_queue(&waiter, futex_hash(waiter.space, waiter.uaddr));
+    futex_queue(&waiter, bucket_of(uaddr));
     wakes = wakes_held = 0;
 }
 
@@ -1164,14 +1195,12 @@ static void bucket_rows(void)
     p.esi = 1;
     p.edi = 304;
     nested_misordered = 0;
-    CHECK(futex_hash(self.page_dir, 300) != futex_hash(self.page_dir, 304),
-          "the two words hash to two buckets");
-    CHECK(sys_futex(&p) == 1 && !waiter.woken && waiter.uaddr == 304 &&
-              waiter.hb == futex_hash(self.page_dir, 304),
+    CHECK(bucket_of(300) != bucket_of(304), "the two words hash to two buckets");
+    CHECK(sys_futex(&p) == 1 && !waiter.woken && waiter.key.at == 304 &&
+              waiter.hb == bucket_of(304),
           "a requeue moves the waiter to the second futex's bucket");
     CHECK(nested_misordered == 0, "and takes the two buckets' locks in address order");
-    CHECK(futex_unqueue_q(&waiter) == 1 && waiter.hb == NULL &&
-              futex_hash(self.page_dir, 304)->head == NULL,
+    CHECK(futex_unqueue_q(&waiter) == 1 && waiter.hb == NULL && bucket_of(304)->head == NULL,
           "the waiter's unqueue takes it off the bucket it was moved to");
     waiter_file(400);
     p.ebx = 400;
@@ -1201,8 +1230,7 @@ static void fault_rows(void)
     p.ebx = 500;
     p.ecx = FUTEX_WAIT | FUTEX_PRIVATE_FLAG;
     p.edx = 7;
-    CHECK(sys_futex(&p) == -EAGAIN && absent_faults == 1 &&
-              futex_hash(self.page_dir, 500)->head == NULL,
+    CHECK(sys_futex(&p) == -EAGAIN && absent_faults == 1 && bucket_of(500)->head == NULL,
           "a wait whose word was not there brings it in, compares it and files nothing");
     word_set(504, 1u);
     absent_at = 504;
@@ -1223,29 +1251,40 @@ static void fault_rows(void)
 }
 
 /**
- * The PI operations take the big lock before a bucket's lock and give it
- * back, and the others take the bucket's lock alone, so that futex(2) runs
- * without the big lock except where PI states change.
+ * A word in a shared mapping is named by the number of the pages mapped and its
+ * byte in them, whatever its address, unless it is private; and one in a shared
+ * mapping of no file's pages is EFAULT, which bringing it in does not change.
  */
-static void bkl_rows(void)
+static void name_rows(void)
 {
+    struct futex_key a, b;
     isr_params_t p;
+    vma_t r;
 
-    word_set(520, 0u);
+    k_memset(&r, 0, sizeof(r));
+    r.type = VM_SHARED;
+    r.start = 0;
+    r.pgoff = 0x100001u;
+    region = &r;
+    region_id = 9;
+    CHECK(futex_key(520, 1, &a) == 0 && a.object == 9 &&
+              a.at == (((uint64_t)0x100001u << PAGE_SHIFT) + 520 + FUTEX_AT_OBJECT),
+          "a word in a shared mapping is named by its pages' number and its byte");
+    r.start = 256;
+    CHECK(futex_key(776, 1, &b) == 0 && futex_match(&a, &b),
+          "another mapping of the same pages gives the same name");
+    CHECK(futex_key(776, 0, &b) == 0 && !futex_match(&a, &b) && b.at == 776,
+          "a private word is named by its address there too");
+    region_id = 0;
     k_memset(&p, 0, sizeof(p));
     p.ebx = 520;
-    p.ecx = FUTEX_LOCK_PI | FUTEX_PRIVATE_FLAG;
-    hb_takes = hb_takes_bkl = 0;
-    CHECK(sys_futex(&p) == 0 && word_at(520) == self.pid, "LOCK_PI takes a free word");
-    p.ecx = FUTEX_UNLOCK_PI | FUTEX_PRIVATE_FLAG;
-    CHECK(sys_futex(&p) == 0 && word_at(520) == 0, "UNLOCK_PI frees it");
-    CHECK(hb_takes == 2 && hb_takes_bkl == 2 && bkl_depth == 0,
-          "the PI operations take their buckets under the big lock and give it back");
-    hb_takes = hb_takes_bkl = 0;
-    p.ecx = FUTEX_WAKE | FUTEX_PRIVATE_FLAG;
-    p.edx = 1;
-    CHECK(sys_futex(&p) == 0 && hb_takes == 1 && hb_takes_bkl == 0,
-          "a wake takes its bucket without the big lock");
+    p.ecx = FUTEX_WAIT;
+    p.edx = word_at(520);
+    CHECK(sys_futex(&p) == -EFAULT, "a wait in a shared mapping of a device is EFAULT");
+    p.ecx = FUTEX_WAKE;
+    CHECK(sys_futex(&p) == -EFAULT, "and so is a wake");
+    region = NULL;
+    CHECK(hb_all_free() && !masked, "every bucket's lock is free and interrupts are on after");
 }
 
 /** No process here runs another program. */
@@ -1278,11 +1317,11 @@ int main(void)
     realtime_lag();
     bucket_rows();
     fault_rows();
-    bkl_rows();
+    name_rows();
     if (failures) {
         return 1;
     }
     printf("futex-test: pass: the robust head, the robust release, the child's word, the "
-           "deadline, the restarts, the steps of real time and the bucket locks\n");
+           "deadline, the restarts, the steps of real time, the bucket locks and the names\n");
     return 0;
 }
