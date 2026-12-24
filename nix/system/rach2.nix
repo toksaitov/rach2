@@ -33,12 +33,15 @@
     };
   };
 
-  # The kernel has mounted the root by the time systemd starts.
+  # The kernel has mounted the root by the time systemd starts, as ext2, ext3
+  # or ext4 by its superblock. The type "auto" brings the system no program of
+  # a file system, so e2fsprogs is asked for by name.
   fileSystems."/" = lib.mkDefault {
     device = "/dev/root";
-    fsType = "ext2";
+    fsType = "auto";
     noCheck = true;
   };
+  boot.supportedFilesystems = [ "ext4" ];
   # The root image is a file on the data partition, which the kernel mounts on
   # /data and unmounts itself after systemd's last stage. So /data is busy
   # while systemd stops units, and is left out of umount.target, as / is.

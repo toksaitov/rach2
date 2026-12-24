@@ -65,7 +65,7 @@ in
           mount --bind "$at" ${root} &&
             mount -o remount,bind,ro,nosuid,nodev ${root}
         else
-          mount -t ext2 -o ro,nosuid,nodev ${partition} ${root}
+          mount -t ext4,ext3,ext2 -o ro,nosuid,nodev ${partition} ${root}
         fi || {
           echo "rach2-gnu: ${partition}: not mounted" >&2
           exit 0

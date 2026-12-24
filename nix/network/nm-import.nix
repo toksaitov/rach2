@@ -67,7 +67,7 @@ in
                 mount --bind "$at" ${gnu} &&
                   mount -o remount,bind,ro,nosuid,nodev ${gnu}
               else
-                mount -t ext2 -o ro,nosuid,nodev ${partition} ${gnu}
+                mount -t ext4,ext3,ext2 -o ro,nosuid,nodev ${partition} ${gnu}
               fi || echo "rach2-wifi-import: ${partition}: not mounted" >&2
             fi
             set -- / ${state}/wlan0.conf

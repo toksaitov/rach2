@@ -31,12 +31,20 @@
 
   # The FAT drivers accept uid, gid and umask. They already use UTF-8 and
   # check a dirty volume at mount; Linux's other FAT options fail with EINVAL.
+  # An error on a volume of ext2, ext3 or ext4 makes that volume read-only,
+  # whatever its superblock asks for.
   environment.etc."udisks2/mount_options.conf".text = ''
     [defaults]
     vfat_defaults=uid=$UID,gid=$GID,umask=0077
     vfat_allow=uid=$UID,gid=$GID,umask
     exfat_defaults=uid=$UID,gid=$GID,umask=0077
     exfat_allow=uid=$UID,gid=$GID,umask
+    ext2_defaults=errors=remount-ro
+    ext2_allow=errors=remount-ro
+    ext3_defaults=errors=remount-ro
+    ext3_allow=errors=remount-ro
+    ext4_defaults=errors=remount-ro
+    ext4_allow=errors=remount-ro
   '';
 
   # Rach2's block devices have no USB ancestor. Match the whole disk's
