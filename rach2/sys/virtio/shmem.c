@@ -19,10 +19,12 @@
 #include "../lib/kerrno.h"
 #include "../lib/kirq.h"
 #include "../lib/kstring.h"
+#include "../lib/refcount.h"
 #include "../mm/kheap.h"
 #include "../mm/paging.h"
 #include "../mm/shmem.h"
 #include "../mm/usercopy.h"
+#include "../proc/mutex.h"
 #include "../proc/process.h"
 #include "../proc/sched.h"
 #include "../proc/smp.h"
@@ -80,27 +82,29 @@ struct vshm_rev {
 /*
  * The transport's record of one attached region. `refs` counts the attach and
  * each bind of virtio-gpu until that bind's virtio_put, each map of the VM's
- * pages until its map_free, and the interrupt thread's reap while it runs, and
- * changes only with interrupts off (vs_get, vs_put), as kref's count is atomic.
- * Every thread that takes or drops one, a system call or a kernel thread such
- * as ki915 freeing an imported buffer, runs unswitched by the tick
- * (`no_tick_switch`); the count stays whole even without that rule. The record
- * is freed with the last; the detach gives back the region's pages and window,
- * and the driver's and maps' remaining references keep the record until they
- * let go. A record detached while objects still hold pages of its heap, as a
- * buffer whose dma-buf exists does through a reset, keeps its heap's map and
+ * pages until its map_free, and the interrupt thread's reap while it runs, as
+ * kref's count does, and the record is freed with the last. The detach gives
+ * back the region's pages and window once `pieces` is 0: it counts what
+ * `vs_dma_alloc` gave and has not back, and the calls that write through the
+ * window at this moment, which `window_enter` lets in until the detach sets
+ * `closing`. The driver's and maps' remaining references keep the record until
+ * they let go. A record detached while objects still hold pages of its heap, as
+ * a buffer whose dma-buf exists does through a reset, keeps its heap's map and
  * table of frames on `vshm_kept` until they give the last back, and a later
  * region over the same memory leaves those frames out of its heap meanwhile;
  * `vshm_lock` is over that list and those tables. `me` is the driver's block as
  * last stored and `dev` the device's as last read; both are this file's own
- * copies.
+ * copies, which the transport's thread writes. The counters of doorbells and
+ * maps are under `heap_lock`.
  */
 struct vshm {
     struct virtio_dev vdev; /* first, so that the device is the record */
-    uint32_t refs;
-    int attached; /* the region is mapped and its frames held */
-    int stop;     /* 0, or 1 + VGS_DETACH_*: the thread is to detach */
-    int bound;    /* virtio-gpu is bound over it */
+    volatile unsigned int refs;
+    uint32_t pieces; /* uses of the window under way; under vshm_lock */
+    int closing;     /* the detach takes the window; under vshm_lock */
+    int attached;    /* the region is mapped and its frames held */
+    int stop;        /* 0, or 1 + VGS_DETACH_*: the thread is to detach */
+    int bound;       /* virtio-gpu is bound over it */
     volatile uint8_t *base;
     uint64_t size;
     uint32_t npages;
@@ -122,10 +126,7 @@ struct vshm {
     struct vshm *gone_next; /* on vshm_kept, while `gone`; under vshm_lock */
     int gone;               /* detached with heap pages objects still hold;
                                under vshm_lock */
-    uintptr_t window;       /* where the window is or was mapped: set at
-                               the attach and never cleared, so that a
-                               give-back's range check holds through the
-                               detach and after it */
+
     struct spinlock heap_lock;
     /* The driver's interrupts, from virtio_ready to virtio_teardown: while
      * `irq_on`, a ring of the queue's doorbell, which sets `irq_due`, has
@@ -156,22 +157,24 @@ struct virtio_map {
     int live;
 };
 
-static struct vshm *vshm_cur;         /* the region attached, or detaching */
+static struct vshm *vshm_cur;         /* the region attached, or detaching; set under
+                                         vshm_lock and the big lock */
 static struct vshm *vshm_kept;        /* detached records whose heap pages objects hold */
 static struct vshm *vshm_marked;      /* the region whose heap leaves out their frames */
 static volatile uint32_t vshm_rang;   /* a bit for each vector rung since the thread looked */
 static wait_queue_t vshm_wq;          /* the thread sleeps here */
 static wait_queue_t vshm_detached_wq; /* a detacher waits here */
+static wait_queue_t vshm_pieces_wq;   /* the detach waits here for `pieces` */
 static volatile int vshm_irq_rang;    /* the queue's doorbell rang since the
                                          interrupt thread looked */
 static wait_queue_t vshm_irq_wq;      /* the interrupt thread sleeps here */
 /*
- * The lock over `vshm_kept`, each kept record's `gone`, `gone_next`, heap map
- * and tables, and `vshm_marked`, from its attach's marks to its detach. Pages
+ * The lock over `vshm_cur`, a record's `pieces` and `closing`, `vshm_kept`,
+ * each kept record's `gone`, `gone_next`, heap map and tables, and
+ * `vshm_marked`, from its attach's marks to its detach. Pages
  * come back from system calls and from the kernel threads that free a buffer,
  * ki915, kvkms and DRM's and virtio-gpu's workers, so a walk of the list, a
  * give-back to two heaps or a record's leaving it runs whole under one lock,
- * and not by the rule that the tick switches none of them (`no_tick_switch`),
  * as KVM keeps its irqfds under irqfds.lock (virt/kvm/eventfd.c:596-605 in
  * 6.12.115). Taken before a record's `heap_lock`, with interrupts off; what
  * leaves under it is freed after it is let go (vshm_tables_free), as
@@ -187,7 +190,8 @@ struct vshm_tables {
 };
 
 #ifndef RACH2_HOSTTEST
-static int vshm_ready; /* the queues are made */
+static int vshm_ready;                /* the queues and the lock are made */
+static struct mutex vshm_attach_lock; /* one attach at a time */
 static process_t *vshm_thread, *vshm_irq_thread;
 #endif
 
@@ -201,6 +205,15 @@ struct vshm_wait {
 static struct vshm *to_vs(struct virtio_dev *d)
 {
     return (struct vshm *)d->transport;
+}
+
+/** Add one to a counter of `vs` that any processor may raise. */
+static void vshm_count(struct vshm *vs, uint64_t *counter)
+{
+    uint32_t flags = spin_lock_irqsave(&vs->heap_lock);
+
+    ++*counter;
+    spin_unlock_irqrestore(&vs->heap_lock, flags);
 }
 
 /* ------------------------------------------------------------------------
@@ -229,7 +242,7 @@ static void vshm_store(struct vshm *vs)
     VGS_MB();
     if (vs->bells) {
         eventfd_signal(vs->out[VGS_VEC_CONTROL]);
-        vs->rung[VGS_VEC_CONTROL]++;
+        vshm_count(vs, &vs->rung[VGS_VEC_CONTROL]);
     }
 }
 
@@ -335,15 +348,6 @@ static uint32_t heap_take(struct vshm *vs, uint32_t n, uint32_t least, uint32_t 
     spin_unlock_irqrestore(&vs->heap_lock, flags);
     *got = 0;
     return vs->heap_pages;
-}
-
-/** Count in `refused` what the heap could not give. */
-static void heap_refused(struct vshm *vs)
-{
-    uint32_t flags = spin_lock_irqsave(&vs->heap_lock);
-
-    vs->refused++;
-    spin_unlock_irqrestore(&vs->heap_lock, flags);
 }
 
 /** The heap's free pages. */
@@ -483,10 +487,10 @@ static void vshm_sleep(struct vshm *vs, uint32_t ticks)
 /** Take the vectors rung since the thread last looked. */
 static uint32_t vshm_take_rang(void)
 {
-    uint32_t flags = kirq_save(), r = vshm_rang;
+    uint32_t flags = spin_lock_irqsave(&vshm_lock), r = vshm_rang;
 
     vshm_rang = 0;
-    kirq_restore(flags);
+    spin_unlock_irqrestore(&vshm_lock, flags);
     return r;
 }
 
@@ -726,7 +730,7 @@ static void vs_notify(struct virtio_dev *d, struct virtqueue *vq)
     (void)vq;
     if (vs->attached && vs->doorbells && vs->bells) {
         eventfd_signal(vs->out[VGS_VEC_QUEUE]);
-        vs->rung[VGS_VEC_QUEUE]++;
+        vshm_count(vs, &vs->rung[VGS_VEC_QUEUE]);
     }
 }
 
@@ -740,7 +744,7 @@ static int vs_irq_setup(struct virtio_dev *d, uint16_t nqueues)
 
 /**
  * Start the driver's interrupts: from now on a ring of the queue's doorbell
- * has the interrupt thread reap the queues (vshm_irq_run), as virtio-pci's
+ * has the interrupt thread reap the queues (vshm_reap), as virtio-pci's
  * interrupt does and as Linux's transports call vring_interrupt, so that an
  * answer reaches its waiter while the transport's thread is busy. That
  * thread binds the driver, and the bind may wait on an answer: the
@@ -768,21 +772,49 @@ static void vs_irq_release(struct virtio_dev *d)
     spin_unlock_irqrestore(&vs->irq_lock, flags);
 }
 
+/** Count one more use of the window of `vs`: 1, or 0 once the detach has
+ * begun, which waits for the uses under way (`vshm_window_wait`). */
+static int window_enter(struct vshm *vs)
+{
+    uint32_t flags = spin_lock_irqsave(&vshm_lock);
+    int in = vs->attached && !vs->closing;
+
+    if (in) {
+        vs->pieces++;
+    }
+    spin_unlock_irqrestore(&vshm_lock, flags);
+    return in;
+}
+
+/** End a use of the window. Any context: the wake is under vshm_lock, so
+ * that the detach that waits for it cannot free the record before. */
+static void window_exit(struct vshm *vs)
+{
+    uint32_t flags = spin_lock_irqsave(&vshm_lock);
+
+    if (--vs->pieces == 0 && vs->closing) {
+        wq_wake_all(&vshm_pieces_wq);
+    }
+    spin_unlock_irqrestore(&vshm_lock, flags);
+}
+
 /** Zeroed pages of the heap that follow each other, `bytes` rounded up to
  * pages, with the offset of the first as the device's address; NULL when the
- * heap has no such run. */
+ * heap has no such run or the region is being taken back. What it gives
+ * holds the window until `vs_dma_free`. */
 static void *vs_dma_alloc(struct virtio_dev *d, uint32_t bytes, uint64_t *addr)
 {
     struct vshm *vs = to_vs(d);
     uint32_t n = bytes / VGS_PAGE + (bytes % VGS_PAGE != 0), i, got;
     uint64_t off;
 
-    if (!vs->attached || n == 0) {
+    if (n == 0 || !window_enter(vs)) {
         return NULL;
     }
     i = heap_take(vs, n, n, 0, &got);
     if (i >= vs->heap_pages) {
-        heap_refused(vs);
+        vshm_count(vs, &vs->refused);
+        window_exit(vs);
         return NULL;
     }
     off = (uint64_t)heap_page(vs, i) * VGS_PAGE;
@@ -795,34 +827,19 @@ static void gone_give(struct vshm *vs, uintptr_t frame);
 static void vshm_gone_free(struct vshm *vs, struct vshm_tables *t);
 static void vshm_tables_free(struct vshm_tables *t);
 
-/** Give back the heap pages of `bytes` at `p`, after the detach too, which
- * keeps the record's heap while they are out; nothing for a queue's rings,
- * which the ring area holds. Takes vshm_lock, under which the detach moves
- * the record from its heap to the kept list. */
+/** Give back the heap pages of `bytes` at `p`, whose hold on the window has
+ * kept the region attached; nothing for a queue's rings, which the ring
+ * area holds. */
 static void vs_dma_free(struct virtio_dev *d, void *p, uint32_t bytes)
 {
     struct vshm *vs = to_vs(d);
-    struct vshm_tables t = {NULL, NULL, NULL};
-    uintptr_t at = (uintptr_t)p, base;
-    uint32_t n = bytes / VGS_PAGE + (bytes % VGS_PAGE != 0), i, first, flags;
+    uintptr_t at = (uintptr_t)p, heap = (uintptr_t)vs->base + (uintptr_t)vs->l.heap_off;
+    uint32_t n = bytes / VGS_PAGE + (bytes % VGS_PAGE != 0);
 
-    flags = spin_lock_irqsave(&vshm_lock);
-    base = vs->window;
-    if ((vs->attached || vs->gone) && at >= base + vs->l.heap_off && at < base + vs->size) {
-        first = (uint32_t)((at - base - vs->l.heap_off) / VGS_PAGE);
-        if (vs->attached) {
-            heap_give(vs, first, n);
-        } else {
-            for (i = first; i < first + n && i < vs->heap_pages; i++) {
-                gone_give(vs, vs->frames[heap_page(vs, i)]);
-            }
-            if (vs->heap_used == 0) {
-                vshm_gone_free(vs, &t);
-            }
-        }
+    if (at >= heap && at < (uintptr_t)vs->base + vs->size) {
+        heap_give(vs, (uint32_t)((at - heap) / VGS_PAGE), n);
+        window_exit(vs);
     }
-    spin_unlock_irqrestore(&vshm_lock, flags);
-    vshm_tables_free(&t);
 }
 
 /** No shared memory region beside the transport's own: -ENOENT, so that
@@ -908,7 +925,8 @@ static void backing_give(struct vshm *vs, struct shmem *sh, uint32_t from, uint3
  * heap has one, so that the device's memory entries for them are one, else
  * the free runs from the rover in turn, since pages a few long-lived
  * commands hold may leave no run as long as a large buffer among many free
- * pages. 0, or -ENOMEM, counted in `refused`, with nothing taken.
+ * pages. 0, or -ENOMEM, counted in `refused`, with nothing taken. The pages
+ * are zeroed through the window, which the call holds.
  */
 static int vs_backing_fill(struct virtio_dev *d, struct shmem *sh, uint64_t bytes)
 {
@@ -916,7 +934,7 @@ static int vs_backing_fill(struct virtio_dev *d, struct shmem *sh, uint64_t byte
     uint32_t n, done, first, got;
     int rc;
 
-    if (!vs->attached || bytes == 0 || bytes / VGS_PAGE > vs->heap_pages) {
+    if (bytes == 0 || bytes / VGS_PAGE > vs->heap_pages || !window_enter(vs)) {
         return -ENOMEM;
     }
     n = (uint32_t)(bytes / VGS_PAGE + (bytes % VGS_PAGE != 0));
@@ -931,11 +949,12 @@ static int vs_backing_fill(struct virtio_dev *d, struct shmem *sh, uint64_t byte
         }
     }
     if (rc != 0) {
-        heap_refused(vs);
+        vshm_count(vs, &vs->refused);
         backing_give(vs, sh, 0, n);
         shmem_free(sh);
         sh->size = bytes;
     }
+    window_exit(vs);
     return rc;
 }
 
@@ -1016,16 +1035,15 @@ static void vs_backing_release(struct virtio_dev *d, struct shmem *sh)
     vshm_tables_free(&t);
 }
 
-/** The offset of the region's frame `phys`, which must lie in the heap. */
+/** The offset of the region's frame `phys`, which must lie in the heap; the
+ * table is read under vshm_lock, under which a detach takes it away. */
 static int vs_dma_addr(struct virtio_dev *d, uintptr_t phys, uint64_t *addr)
 {
     struct vshm *vs = to_vs(d);
-    uint32_t page;
+    uint32_t flags = spin_lock_irqsave(&vshm_lock);
+    uint32_t page = vs->attached ? vshm_page_of(vs, phys) : vs->npages;
 
-    if (!vs->attached) {
-        return -EFAULT;
-    }
-    page = vshm_page_of(vs, phys);
+    spin_unlock_irqrestore(&vshm_lock, flags);
     if (page >= vs->npages || page < heap_page(vs, 0)) {
         return -EFAULT;
     }
@@ -1033,25 +1051,10 @@ static int vs_dma_addr(struct virtio_dev *d, uintptr_t phys, uint64_t *addr)
     return 0;
 }
 
-/**
- * Take a reference on the record. `refs` changes with interrupts off, so
- * that no tick passes the big lock on inside the load and the store even
- * from a thread the tick might switch. Every thread that takes one runs
- * unswitched (`no_tick_switch`), and this keeps the count whole without
- * that rule, as kref_get's atomic increment does
- * (include/linux/kref.h:43-46 in 6.12.115).
- */
-static void vs_get(struct vshm *vs)
-{
-    uint32_t flags = kirq_save();
-
-    vs->refs++;
-    kirq_restore(flags);
-}
-
 #if VSHM_PAGES
 /** KVM took a map's frames back: count it, then tell its owner, which
- * stops every use of them. Under the big lock; does not sleep. */
+ * stops every use of them. Under the big lock, as every change of `live` and
+ * of the maps' counters; does not sleep. */
 static void vshm_map_revoked(void *owner)
 {
     struct virtio_map *vm = (struct virtio_map *)owner;
@@ -1072,8 +1075,9 @@ static void vshm_map_revoked(void *owner)
  * so a transport without doorbells has none; its slots and its maker's
  * memory give the frames (`kvm_gpamap_new`). A map that had to wait for the
  * maker's regions' lock, which let the big lock go, is asked for again from
- * the transport's state and the VM's lookup. 0, -ENODEV without the VM, or
- * the map's error.
+ * the transport's state and the VM's lookup. The big lock, which KVM's list
+ * of VMs and its maps are under, is held from the test of the doorbell to
+ * the map's record. 0, -ENODEV without the VM, or the map's error.
  */
 static int vs_map_pages(struct virtio_dev *d, const struct virtio_run *runs, uint32_t n,
                         void (*revoke)(void *owner), void *owner, struct virtio_map **out)
@@ -1087,10 +1091,6 @@ static int vs_map_pages(struct virtio_dev *d, const struct virtio_run *runs, uin
     int rc;
 
     *out = NULL;
-again:
-    if (!vs->attached || !vs->bells || !vs->in[VGS_VEC_QUEUE].ev) {
-        return -ENODEV;
-    }
     g = (struct kvm_gpa_run *)kmalloc((size_t)n * sizeof(*g));
     vm = (struct virtio_map *)kzalloc(sizeof(*vm));
     if (!g || !vm || n == 0) {
@@ -1106,23 +1106,27 @@ again:
     vm->vs = vs;
     vm->revoke = revoke;
     vm->owner = owner;
-    kvm = kvm_vm_by_eventfd(vs->in[VGS_VEC_QUEUE].ev);
-    rc = kvm ? kvm_gpamap_new(kvm, g, n, vshm_map_revoked, vm, &vm->m) : -ENODEV;
+    bkl_enter();
+    do {
+        kvm = vs->attached && vs->bells && vs->in[VGS_VEC_QUEUE].ev
+                  ? kvm_vm_by_eventfd(vs->in[VGS_VEC_QUEUE].ev)
+                  : NULL;
+        rc = kvm ? kvm_gpamap_new(kvm, g, n, vshm_map_revoked, vm, &vm->m) : -ENODEV;
+    } while (rc == -EAGAIN);
+    if (rc == 0) {
+        vm->live = 1;
+        ref_get(&vs->refs);
+        vs->maps++;
+        vs->map_live++;
+        vs->map_pages += vm->pages;
+        *out = vm;
+    }
+    bkl_exit();
     kfree(g);
     if (rc != 0) {
         kfree(vm);
-        if (rc == -EAGAIN) {
-            goto again;
-        }
-        return rc;
     }
-    vm->live = 1;
-    vs_get(vs);
-    vs->maps++;
-    vs->map_live++;
-    vs->map_pages += vm->pages;
-    *out = vm;
-    return 0;
+    return rc;
 #else
     (void)d;
     (void)runs;
@@ -1148,9 +1152,11 @@ static uintptr_t vs_map_frame(struct virtio_map *vm, uint64_t i)
 
 static void vs_put(struct virtio_dev *d);
 
-/** Let go of a map and its hold on the record. */
+/** Let go of a map and its hold on the record. Takes the big lock, under
+ * which KVM revokes a map. */
 static void vs_map_free(struct virtio_map *vm)
 {
+    bkl_enter();
     if (vm->live) {
         vm->vs->map_live--;
         vm->vs->map_pages -= vm->pages;
@@ -1158,6 +1164,7 @@ static void vs_map_free(struct virtio_map *vm)
 #if VSHM_PAGES
     kvm_gpamap_free(vm->m);
 #endif
+    bkl_exit();
     vs_put(&vm->vs->vdev);
     kfree(vm);
 }
@@ -1166,22 +1173,15 @@ static void vshm_free(struct vshm *vs);
 
 /**
  * The attach, a driver's bind, a map or the interrupt thread's reap has let
- * go: free the record at its last reference. The decrement and its test
- * run with interrupts off, as kref_put's refcount_dec_and_test
- * (kref.h:62-69), so that exactly one caller sees the count reach 0; that
- * caller frees the record after the restore. No reference is left then,
- * but a detached record may still be on `vshm_kept`, where a give-back of
- * another record or an attach can reach it, so vshm_free takes it off
- * under vshm_lock before it frees it.
+ * go: free the record at its last reference. A detached record may still be
+ * on `vshm_kept` then, where a give-back of another record or an attach can
+ * reach it, so vshm_free takes it off under vshm_lock before it frees it.
  */
 static void vs_put(struct virtio_dev *d)
 {
     struct vshm *vs = to_vs(d);
-    uint32_t flags = kirq_save();
-    int last = vs->refs > 0 && --vs->refs == 0;
 
-    kirq_restore(flags);
-    if (last) {
+    if (ref_put(&vs->refs)) {
         vshm_free(vs);
     }
 }
@@ -1233,34 +1233,44 @@ static int vshm_bell_signal(struct eventfd_hook *h)
     struct vshm_bell *b = (struct vshm_bell *)h;
     struct vshm *vs = b->vs;
 
-    vs->woken[b->vector]++;
+    vshm_count(vs, &vs->woken[b->vector]);
+    spin_lock(&vshm_lock);
+    vshm_rang |= 1u << b->vector;
     if (b->vector == VGS_VEC_QUEUE) {
         vs->irq_due = 1;
         vshm_irq_rang = 1;
+    }
+    spin_unlock(&vshm_lock);
+    if (b->vector == VGS_VEC_QUEUE) {
         wq_wake_all(&vshm_irq_wq);
     }
-    vshm_rang |= 1u << b->vector;
     wq_wake_all(&vshm_wq);
     return 1;
 }
 
 /**
- * Reap the queues of `vs` when its queue's doorbell rang while the
- * driver's interrupts are on, as an interrupt handler would, with
- * `irq_lock` held and interrupts off. The interrupt thread calls it, in
- * process context under the big lock and holding no eventfd's lock.
+ * Reap the queues of `vs` while the driver's interrupts are on, as an
+ * interrupt handler would, with `irq_lock` held and interrupts off, so that
+ * no teardown frees a queue under it: the buffers answered. `due` asks for
+ * the reap only when the queue's doorbell has rung since the last. The
+ * transport's two threads call it, holding no eventfd's lock and without
+ * the big lock.
  */
-static void vshm_irq_run(struct vshm *vs)
+static int vshm_reap(struct vshm *vs, int due)
 {
     uint32_t flags = spin_lock_irqsave(&vs->irq_lock);
+    int i, n = 0;
 
-    if (vs->irq_due) {
+    if (vs->irq_due || !due) {
         vs->irq_due = 0;
-        if (vs->irq_on) {
-            virtio_interrupt_queues(&vs->vdev);
+        for (i = 0; vs->irq_on && i < VGS_QUEUES; i++) {
+            if (vs->vdev.queues[i]) {
+                n += virtqueue_reap(vs->vdev.queues[i]);
+            }
         }
     }
     spin_unlock_irqrestore(&vs->irq_lock, flags);
+    return n;
 }
 
 /** The doorbell's last descriptor closed: nothing more rings it, so the
@@ -1392,33 +1402,62 @@ static void vshm_unreserve(struct vshm *vs)
     }
 }
 
+/** Whether nothing uses the window of the record `arg` any more. */
+static int vshm_window_idle(void *arg)
+{
+    struct vshm *vs = (struct vshm *)arg;
+    uint32_t flags = spin_lock_irqsave(&vshm_lock);
+    int idle = vs->pieces == 0;
+
+    spin_unlock_irqrestore(&vshm_lock, flags);
+    return idle;
+}
+
+/** Let no new use of the window begin, and wait for those under way: a
+ * thread that was writing a command when its device was lost, which frees
+ * the command as soon as it finds that. */
+static void vshm_window_wait(struct vshm *vs)
+{
+    uint32_t flags = spin_lock_irqsave(&vshm_lock);
+
+    vs->closing = 1;
+    spin_unlock_irqrestore(&vshm_lock, flags);
+    if (!vshm_window_idle(vs)) {
+        (void)wq_wait_event_idle(&vshm_pieces_wq, vshm_window_idle, vs);
+    }
+}
+
 /**
- * Give back what the region holds: the doorbells' hooks and references,
- * the window and the frames. Every operation is a no-op once it has run,
- * but for giving back the heap pages objects still hold: under vshm_lock, the
- * record leaves `vshm_marked` and its heap, with what other records hold
- * cleared from it, either joins `vshm_kept` or has its tables freed, so a
- * give-back finds it attached or kept, never between. A give-back checks its
- * range against `window`, which stays set, so one that comes after the window
- * is unmapped and before `attached` clears still reaches the heap.
+ * Give back what the region holds: the doorbells' hooks and references, the
+ * window, once nothing writes through it, and the frames. Every operation is
+ * a no-op once it has run, but for giving back the heap pages objects still
+ * hold: under vshm_lock, the record leaves `vshm_marked` and its heap, with
+ * what other records hold cleared from it, either joins `vshm_kept` or has
+ * its tables freed, so a give-back finds it attached or kept, never between.
+ * Under the big lock, which the calls that find KVM's VM by a doorbell hold
+ * too, so each doorbell leaves the record before its reference goes.
  */
 static void vshm_release(struct vshm *vs)
 {
     struct vshm_tables t = {NULL, NULL, NULL};
+    struct eventfd *ev;
     uint32_t i, flags;
 
+    vshm_window_wait(vs);
     vs->bells = 0;
     for (i = 0; i < 2; i++) {
-        if (vs->in[i].ev) {
-            if (vs->in[i].hooked) {
-                (void)eventfd_hook_remove(vs->in[i].ev, &vs->in[i].hook, NULL);
-            }
-            eventfd_put(vs->in[i].ev);
+        ev = vs->in[i].ev;
+        if (ev) {
             vs->in[i].ev = NULL;
+            if (vs->in[i].hooked) {
+                (void)eventfd_hook_remove(ev, &vs->in[i].hook, NULL);
+            }
+            eventfd_put(ev);
         }
-        if (vs->out[i]) {
-            eventfd_put(vs->out[i]);
+        ev = vs->out[i];
+        if (ev) {
             vs->out[i] = NULL;
+            eventfd_put(ev);
         }
     }
     if (vs->base) {
@@ -1439,8 +1478,6 @@ static void vshm_release(struct vshm *vs)
         vshm_unreserve(vs);
     }
     if (vs->heap_map && vs->rev && vs->frames && vs->heap_used > 0) {
-        /* A backing holds its frames; a command's page is held by its
-         * address alone, which the table keeps for `gone_give`. */
         vs->gone = 1;
         vs->gone_next = vshm_kept;
         vshm_kept = vs;
@@ -1451,6 +1488,17 @@ static void vshm_release(struct vshm *vs)
     vshm_tables_free(&t);
 }
 
+/** Tell the driver that its device has gone; one that lets go of the device
+ * meanwhile takes `removed` away, so it is read once. */
+static void vshm_tell_removed(struct vshm *vs)
+{
+    void (*removed)(struct virtio_dev *) = vs->vdev.removed;
+
+    if (removed) {
+        removed(&vs->vdev);
+    }
+}
+
 /**
  * The thread's detach: the driver told that its device has gone, which
  * unplugs it, fails every pending fence and frees every resource, and
@@ -1459,10 +1507,10 @@ static void vshm_release(struct vshm *vs)
  */
 static void vshm_finish(struct vshm *vs)
 {
+    uint32_t flags;
+
     if (vs->bound) {
-        if (vs->vdev.removed) {
-            vs->vdev.removed(&vs->vdev);
-        }
+        vshm_tell_removed(vs);
         vs->bound = 0;
     }
     if (vs->me.state != VGS_DRV_GONE) {
@@ -1471,7 +1519,9 @@ static void vshm_finish(struct vshm *vs)
     klog(KLOG_INFO, "vgpu-shm", "detached: epoch %u, %s", (unsigned)vs->me.epoch,
          vs->stop == 1 + (int)VGS_DETACH_LOST ? "the device's VM died" : "in order");
     vshm_release(vs);
+    flags = spin_lock_irqsave(&vshm_lock);
     vshm_cur = NULL;
+    spin_unlock_irqrestore(&vshm_lock, flags);
     wq_wake_all(&vshm_detached_wq);
     vs_put(&vs->vdev);
 }
@@ -1503,17 +1553,17 @@ static int vshm_beat_lost(struct vshm *vs)
  * event, and on a device that has left the epoch, failed, reset or whose
  * heartbeat has stopped, have the driver drop it, which fails every
  * command and fence it holds with ENODEV, so that the next pass binds a
- * new one in a new epoch, as the transport's rules ask.
+ * new one in a new epoch, as the transport's rules ask. The completions are
+ * answered with the big lock let go; the blocks are read under it, since a
+ * reset by another thread starts a new epoch under it.
  */
 static void vshm_serve(struct vshm *vs, uint32_t rang)
 {
-    int n = 0, i, lost = 1;
+    int n, lost = 1;
 
-    for (i = 0; i < VGS_QUEUES; i++) {
-        if (vs->vdev.queues[i]) {
-            n += virtqueue_reap(vs->vdev.queues[i]);
-        }
-    }
+    bkl_exit();
+    n = vshm_reap(vs, 0);
+    bkl_enter();
     if (n > 0 && vs->doorbells && !(rang & (1u << VGS_VEC_QUEUE))) {
         vs->polls++;
     }
@@ -1529,9 +1579,7 @@ static void vshm_serve(struct vshm *vs, uint32_t rang)
         lost = 0;
     }
     if (lost) {
-        if (vs->vdev.removed) {
-            vs->vdev.removed(&vs->vdev);
-        }
+        vshm_tell_removed(vs);
         vs->bound = 0;
         return;
     }
@@ -1554,9 +1602,9 @@ static int vshm_present(void *arg)
  * doorbell, or each tick when it polls, and carries out a detach. The tick does
  * not switch it (`no_tick_switch`): it gives way where it sleeps, at the top of
  * each pass and after each look of `vshm_await` that fails, as vhost's worker
- * calls cond_resched between works (drivers/vhost/vhost.c:440 in 6.12.115), so
- * the state its steps change, which the big lock guards, never changes under
- * it.
+ * calls cond_resched between works (drivers/vhost/vhost.c:440 in 6.12.115). It
+ * holds the big lock but while it answers completions: the attach, the detach
+ * and a reset change the record's state under that lock.
  */
 static void vshm_main(void)
 {
@@ -1578,7 +1626,7 @@ static void vshm_main(void)
             continue;
         }
         if (!vs->bound) {
-            vs_get(vs);
+            ref_get(&vs->refs);
             vs->binds++;
             rc = virtio_gpu_bind(&vs->vdev);
             if (rc == 0) {
@@ -1610,16 +1658,13 @@ static int vshm_irq_woken(void *arg)
 
 /**
  * The transport's interrupt thread, `vgpu-shm-irq`: it reaps the attached
- * region's queues each time their doorbell rings (vshm_irq_run), as
+ * region's queues each time their doorbell rings (vshm_reap), as
  * Linux's vhost worker runs the work a wakeup queued, so that the reap
  * runs outside the eventfd's lock and while the transport's thread binds.
- * The tick does not switch it, as it does not `vgpu-shm`, so no detach
- * runs between its read of the region and the reap. It reads `vshm_cur`
- * only after it wakes, and from its vs_get to its vs_put it neither
- * sleeps nor lets the big lock go, since the reap runs under `irq_lock`,
- * so no detach and no other put runs inside the hold: the reference only
- * keeps the record across the reap, as KVM's irqfd_shutdown flushes the
- * irqfd's queued work before it frees the irqfd (virt/kvm/eventfd.c:143
+ * It never takes the big lock, as an interrupt does not. It takes a
+ * reference on the region with its read of `vshm_cur`, so that a detach
+ * beside the reap leaves the record whole, as KVM's irqfd_shutdown flushes
+ * the irqfd's queued work before it frees the irqfd (virt/kvm/eventfd.c:143
  * and :157 in 6.12.115).
  */
 static void vshm_irq_main(void)
@@ -1628,17 +1673,18 @@ static void vshm_irq_main(void)
     uint32_t flags;
 
     arch_irq_enable();
-    bkl_enter();
     for (;;) {
         sched_service_point();
         (void)wq_wait_event_idle(&vshm_irq_wq, vshm_irq_woken, NULL);
-        flags = kirq_save();
+        flags = spin_lock_irqsave(&vshm_lock);
         vshm_irq_rang = 0;
-        kirq_restore(flags);
         vs = vshm_cur;
         if (vs) {
-            vs_get(vs);
-            vshm_irq_run(vs);
+            ref_get(&vs->refs);
+        }
+        spin_unlock_irqrestore(&vshm_lock, flags);
+        if (vs) {
+            (void)vshm_reap(vs, 1);
             vs_put(&vs->vdev);
         }
     }
@@ -1706,7 +1752,6 @@ static int32_t vshm_take_region(struct vshm *vs, uintptr_t *frames, uint32_t npa
     vs->frames = frames;
     vs->npages = npages;
     vs->base = base;
-    vs->window = (uintptr_t)base;
     vs->size = (uint64_t)npages * VGS_PAGE;
     if (vgs_layout_make(&l, vs->size, VSHM_RING_LEN) != VGS_OK) {
         return -EINVAL;
@@ -1761,12 +1806,15 @@ static struct vshm *vshm_new(uint32_t peer)
 }
 
 /** What VGS_IOC_INFO reports of `vs`, or of no region when NULL. */
-static void vshm_info(const struct vshm *vs, struct vgs_info *out)
+static void vshm_info(struct vshm *vs, struct vgs_info *out)
 {
+    uint32_t flags;
+
     k_memset(out, 0, sizeof(*out));
     if (!vs) {
         return;
     }
+    flags = spin_lock_irqsave(&vs->heap_lock);
     out->attached = (uint32_t)vs->attached;
     out->bound = (uint32_t)vs->bound;
     out->epoch = vs->me.epoch;
@@ -1787,6 +1835,7 @@ static void vshm_info(const struct vshm *vs, struct vgs_info *out)
     out->map_pages = vs->map_pages;
     out->map_live = vs->map_live;
     out->revoked = vs->revoked;
+    spin_unlock_irqrestore(&vs->heap_lock, flags);
 }
 
 /**
@@ -1851,7 +1900,8 @@ static struct shmem *vshm_region_of(int32_t fd, int32_t *err)
  * thread's bind over them. 0; -EBUSY while a region is attached; -EBADF,
  * -EINVAL for a region or an eventfd the transport does not take, an
  * eventfd given both as a doorbell the device rings and one it is rung by,
- * or a nonzero flag, -ENOMEM.
+ * or a nonzero flag, -ENOMEM. Under vshm_attach_lock, since it sleeps between
+ * its look for an attached region and its own attach.
  */
 static int32_t vshm_attach(fd_entry_t *e, const struct vgs_attach *a)
 {
@@ -1859,7 +1909,7 @@ static int32_t vshm_attach(fd_entry_t *e, const struct vgs_attach *a)
     struct shmem *sh;
     uintptr_t *frames;
     uintptr_t va;
-    uint32_t npages, i, given = 0;
+    uint32_t npages, i, flags, given = 0;
     int32_t rc;
 
     if (vshm_cur) {
@@ -1921,7 +1971,9 @@ static int32_t vshm_attach(fd_entry_t *e, const struct vgs_attach *a)
          (unsigned)(vs->size / 1024u), (unsigned)vs->heap_pages, (unsigned)a->peer,
          vs->bells ? "doorbells offered" : "polling");
     e->priv = vs;
+    flags = spin_lock_irqsave(&vshm_lock);
     vshm_cur = vs;
+    spin_unlock_irqrestore(&vshm_lock, flags);
     wq_wake_all(&vshm_wq);
     return 0;
 }
@@ -1956,6 +2008,7 @@ static int32_t vshm_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
     struct vgs_attach a;
     struct vgs_info info;
     uint32_t how;
+    int32_t rc;
 
     if (!proc_privileged(current_proc)) {
         return -EPERM;
@@ -1965,7 +2018,10 @@ static int32_t vshm_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
         if (copy_from_user(&a, (const void __user *)arg, sizeof(a))) {
             return -EFAULT;
         }
-        return vshm_attach(e, &a);
+        mutex_lock(&vshm_attach_lock);
+        rc = vshm_attach(e, &a);
+        mutex_unlock(&vshm_attach_lock);
+        return rc;
     case VGS_IOC_DETACH:
         if (copy_from_user(&how, (const void __user *)arg, sizeof(how))) {
             return -EFAULT;
@@ -2000,6 +2056,9 @@ int32_t vgpu_shm_start(void)
     if (!vshm_ready) {
         wait_queue_init(&vshm_wq);
         wait_queue_init(&vshm_detached_wq);
+        wait_queue_init(&vshm_irq_wq);
+        wait_queue_init(&vshm_pieces_wq);
+        mutex_init(&vshm_attach_lock, "vshm_attach");
         vshm_ready = 1;
     }
     return devfs_node_register(&vshm_node);
