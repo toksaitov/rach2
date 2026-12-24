@@ -1203,17 +1203,15 @@ void vfs_ns_unlock(struct vfs_mount *mnt)
     }
 }
 
-int vfs_ns_keep_until(struct vfs_mount *mnt, uint64_t until)
+void vfs_ns_keep(struct vfs_mount *mnt)
 {
-    struct sleep_lock *ns = &mount_base(mnt)->ns;
-
-    if (sleep_lock_take_until(ns, until) != 0) {
-        return -EBUSY;
-    }
+    vfs_ns_lock(mnt);
 #ifdef RACH2_LOCKDEP
-    lockdep_release(&ns->dep, (uintptr_t)(const char *)__builtin_return_address(0));
+    if (sleep_lock_held(&mount_base(mnt)->ns)) {
+        lockdep_release(&mount_base(mnt)->ns.dep,
+                        (uintptr_t)(const char *)__builtin_return_address(0));
+    }
 #endif
-    return 0;
 }
 
 /* The permission the resolver checks. */

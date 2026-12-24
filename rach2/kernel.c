@@ -2385,7 +2385,7 @@ static int shutdown_mount(struct vfs_mount *m)
     if (ops->shutdown) {
         clean = ops->shutdown(m, tick_count() + MS_TO_TICKS(SHUTDOWN_WRITERS_MS)) == 0;
     } else {
-        vfs_ns_lock(m);
+        vfs_ns_keep(m);
         clean = !ops->prepare_unmount || ops->prepare_unmount(m) == 0;
     }
     if (big) {
