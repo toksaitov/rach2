@@ -594,30 +594,32 @@ void bcache_release(struct bbuf *buffer)
     (void)buffer;
 }
 
-/** Do nothing: no row reads the write-back errors the VFS reports. */
-void vfs_wb_err_set(struct vfs_mount *m, int rc)
-{
-    (void)m;
-    (void)rc;
-}
-
-/** Change the flags `mask` of `m` to those of `flags`, as the VFS does. */
+/** Change the flags `mask` of the mount to those of `flags`, as the VFS
+ * does. */
 void vfs_mount_flags_set(struct vfs_mount *m, uint32_t mask, uint32_t flags)
 {
     m->flags = (m->flags & ~mask) | (flags & mask);
 }
 
-/** Keep the first error of `m` in `write_error` and make it read-only, as the
- * VFS does: whether it was writable. */
-int vfs_mount_failed(struct vfs_mount *m, int rc)
+/** Make the mount read-only for a fault and keep its first error, as the VFS
+ * does. Returns whether it was writable. */
+int vfs_mount_stop(struct vfs_mount *base, int error)
 {
-    int wrote = !(m->flags & VFS_MS_RDONLY);
+    int wrote = !(base->flags & VFS_MS_RDONLY);
 
-    if (!m->write_error) {
-        m->write_error = rc;
+    base->flags |= VFS_MS_RDONLY;
+    base->stops++;
+    if (!base->write_error) {
+        base->write_error = error;
     }
-    m->flags |= VFS_MS_RDONLY;
     return wrote;
+}
+
+/** Do nothing: no row reads the write-back errors the VFS reports. */
+void vfs_wb_err_set(struct vfs_mount *m, int rc)
+{
+    (void)m;
+    (void)rc;
 }
 
 /** Whether the mount's device has gone, by the device's own mark. */

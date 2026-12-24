@@ -22,11 +22,12 @@
  * pass itself, so that a stick plugged in at boot is a disk when init
  * starts.
  *
- * A pass holds the big lock (`proc/smp.h`) but where it sleeps, and a system
- * call is not preempted, so no count is half updated while the pass reads
- * it; and a process only ever sleeps at a point where each thing it holds
- * has already been recorded in a count `usbdisk_holds` reads, so the
- * processes asleep inside system calls are counted exactly.
+ * What holds a stick is counted in the hold of `disks_lock` that finds its
+ * window: an open node by the disk's `opens`, a mount and an area of swap by a
+ * claim, each until its last use of the device has ended. A pass hides the
+ * windows of a stick that has gone first, so that nothing new holds it, and the
+ * counts of `usbdisk_holds` only fall from then on: once they are 0 nobody
+ * reaches the stick's device.
  */
 
 #include "usbdisk.h"
@@ -200,14 +201,15 @@ static block_device_t *view_of(struct disk *d, int k)
     return k < 0 ? &d->whole.part.device : &d->views[k].part.device;
 }
 
-/** What holds the disk `d` by the counts that are kept: its open nodes, its
- * requests, its mounts and their users. */
+/** What holds the disk `d` by the counts that are kept: its open nodes, the
+ * claims on it, its requests, its mounts and their users. */
 static int counted_holds(struct disk *d)
 {
+    int k, held = disk_holds(d), parts;
     uint32_t flags = disks_lock();
     block_device_t *dev = d->dev; /* NULL, with no request, once released */
-    int k, held = d->opens, parts = d->table.count;
 
+    parts = d->table.count;
     disks_unlock(flags);
     held += block_device_holds(dev);
     for (k = -1; k < parts; k++) {

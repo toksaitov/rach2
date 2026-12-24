@@ -139,9 +139,9 @@ static block_device_t fake_dev[2];
 static int fake_count;
 static int fake_claimed; /* nonzero: a mount holds fake[1] */
 
-/** Whether a mount holds `d`: only the second disk, and only while
+/** The claims on `d`: one, on the second disk alone, and only while
  *  `fake_claimed` is set. */
-int devfs_disk_claimed(const struct disk *d)
+int devfs_disk_claims(const struct disk *d)
 {
     return fake_claimed && d == &fake[1];
 }

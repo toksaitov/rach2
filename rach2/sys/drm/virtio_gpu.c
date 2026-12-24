@@ -4407,8 +4407,6 @@ int32_t virtio_gpu_bind(struct virtio_dev *vdev)
         virtio_put(vdev);
         return -ENOMEM;
     }
-    /* cmd_done and vgpu_config_changed take only the device's lock. */
-    vdev->irq_unlocked = 1;
     rc = virtio_init(vdev,
                      VIRTIO_BIT(VIRTIO_GPU_F_EDID) | VIRTIO_BIT(VIRTIO_GPU_F_VIRGL) |
                          VIRTIO_BIT(VIRTIO_GPU_F_RESOURCE_UUID) |

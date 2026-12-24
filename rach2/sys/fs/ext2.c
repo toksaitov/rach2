@@ -3095,18 +3095,14 @@ static int remount_writable(struct ext2_mount *em)
         rc = nodes_unstored(em);
     }
     if (rc == 0 && (!(em->state & EXT2_VALID_FS) || (em->state & EXT2_ERROR_FS))) {
-        int big;
-
         rc = ext2_check_volume(em);
-        big = ext2_big_enter();
         vfs_seq_begin();
         dcache_forget_mount(em->mnt);
         vfs_seq_end();
-        ext2_big_exit(big);
         if (rc > 0) {
             ext2_super_lock(em);
             em->mode = EXT2_MODE_RO;
-            vfs_mount_flags_set(em->mnt, VFS_MS_RDONLY, VFS_MS_RDONLY);
+            (void)vfs_mount_stop(em->mnt, 0);
             ext2_super_unlock(em);
             rc = -EROFS;
         }
@@ -3141,10 +3137,9 @@ static int remount_writable(struct ext2_mount *em)
  * a new inode whose bit is still dirty, would reach the device before the
  * blocks the order of writing back had it wait for. The flags change in one
  * step beside the read-only flag that a fault sets (`vfs_mount_flags_set`),
- * under `em->super` and before admission opens, so
- * that every writer let in after the remount sees them. The caller has
- * closed the mount (`em_close`) and holds no file lock. 0, or the sync's
- * -errno, with the flags as they were.
+ * before admission opens, so that every writer let in after the remount sees
+ * them. The caller has closed the mount (`em_close`) and holds no file lock.
+ * 0, or the sync's -errno, with the flags as they were.
  */
 static int remount_strictness(struct vfs_mount *mnt, struct ext2_mount *em, uint32_t flags)
 {
@@ -3157,9 +3152,7 @@ static int remount_strictness(struct vfs_mount *mnt, struct ext2_mount *em, uint
             return rc;
         }
     }
-    ext2_super_lock(em);
     vfs_mount_flags_set(mnt, VFS_MS_SYNCHRONOUS | VFS_MS_DIRSYNC, flags);
-    ext2_super_unlock(em);
     return 0;
 }
 
@@ -3221,6 +3214,47 @@ static int ext2_remount(struct vfs_mount *mnt, uint32_t flags, const char *optio
     return rc;
 }
 
+/* How long a shutdown waits for the last put of a removed file, in
+   milliseconds: a call that has just removed the name lets its hold go well
+   within it, and a process that has the file open may never. */
+#define LAST_PUT_MS 100
+
+/** The wait condition of `removed_wait`: no removed inode is left on the
+ * mount `arg` names, or one waits on its list for a caller free to reap it,
+ * or the deadline has come. */
+static int em_removed_by(void *arg)
+{
+    const struct em_deadline *d = arg;
+
+    return !nodes_unlinked(d->em) || ((const volatile struct ext2_mount *)d->em)->reap_count != 0 ||
+           tick_count() >= d->deadline;
+}
+
+/**
+ * Wait until every removed inode of the mount `em`, closed by
+ * `em_close_until`, is freed, but no longer than LAST_PUT_MS or the tick
+ * `deadline`: an unlink is no writer any more while its caller, or a walk that
+ * found the name just before, still holds the inode, and the last writer to
+ * leave is what wakes the shutdown. Each last put wakes the mount's queue, its
+ * node off the table by then (`node_free`). Without a process to sleep it
+ * only looks. The number of an inode that a file still has open, or 0. The
+ * caller holds no file lock.
+ */
+static uint32_t removed_wait(struct ext2_mount *em, uint64_t deadline)
+{
+    struct em_deadline d;
+    uint64_t soon = tick_count() + MS_TO_TICKS(LAST_PUT_MS);
+    uint32_t ino;
+
+    d.em = em;
+    d.deadline = soon < deadline ? soon : deadline;
+    while ((ino = nodes_unlinked(em)) != 0 && current_proc && tick_count() < d.deadline) {
+        em_wait_until(&d, em_removed_by);
+        em_reap(em);
+    }
+    return ino;
+}
+
 /**
  * The `shutdown` of `vfs_ops`, for each writable mount at a power off, the root
  * last (`kernel_shutdown`): admission closed for good and the writers inside
@@ -3232,9 +3266,9 @@ static int ext2_remount(struct vfs_mount *mnt, uint32_t flags, const char *optio
  * inside may hold a node lock, `em->batch`, a group's lock or a buffer, and
  * waits on a disk that may never answer, so a sync could wait for ever. The
  * valid bit stays clear on the medium, where a writable mount put it, and the
- * next mount checks the volume. A removed file still open, whose inode only its
- * last put frees, is -EBUSY too, after a sync: marked valid, the volume would
- * keep that inode for good.
+ * next mount checks the volume. A removed file still open (`removed_wait`),
+ * whose inode only its last put frees, is -EBUSY too, after a sync: marked
+ * valid, the volume would keep that inode for good.
  */
 static int ext2_shutdown(struct vfs_mount *mnt, uint64_t deadline)
 {
@@ -3247,7 +3281,7 @@ static int ext2_shutdown(struct vfs_mount *mnt, uint64_t deadline)
              (int)em->writers);
         return -EBUSY;
     }
-    ino = ext2_writes(em) ? nodes_unlinked(em) : 0;
+    ino = ext2_writes(em) ? removed_wait(em, deadline) : 0;
     if (ino) {
         klog(KLOG_WARN, "ext2", "shutdown: inode %d removed but open; the volume stays unclean",
              (int)ino);
@@ -3527,29 +3561,6 @@ static void time_put(const struct ext2_node *n, uint8_t *raw, uint32_t lo, uint3
 int ext2_em_strict(const struct ext2_mount *em)
 {
     return em->mnt && (em->mnt->flags & (VFS_MS_SYNCHRONOUS | VFS_MS_DIRSYNC)) != 0;
-}
-
-/**
- * Take the big lock for the forget of a mount's names (`remount_writable`)
- * when the caller runs without it: 1 when taken, for `ext2_big_exit`, and 0
- * when the caller held it. The caller holds no spinlock. A sleep lets the
- * lock go and takes it back, as every holder's does.
- */
-int ext2_big_enter(void)
-{
-    if (bkl_held()) {
-        return 0;
-    }
-    bkl_enter();
-    return 1;
-}
-
-/** Give back the big lock `ext2_big_enter` took when `taken` says it did. */
-void ext2_big_exit(int taken)
-{
-    if (taken) {
-        bkl_exit();
-    }
 }
 
 /** A barrier of the order: `bcache_sync` of the mount's device on a strict
@@ -4221,7 +4232,7 @@ void ext2_mark_error(struct ext2_mount *em)
     stop = em->mode == EXT2_MODE_RW && em->errors == EXT2_ERRORS_RO;
     if (stop) {
         em->mode = EXT2_MODE_STOPPED;
-        vfs_mount_flags_set(em->mnt, VFS_MS_RDONLY, VFS_MS_RDONLY);
+        (void)vfs_mount_stop(em->mnt, 0);
     }
     ext2_super_unlock(em);
     if (em->errors == EXT2_ERRORS_PANIC) {
@@ -4780,15 +4791,14 @@ static void em_finish_node(struct ext2_mount *em, struct ext2_node *n)
 }
 
 /**
- * Admit an operation on names to mount `em` and let the big lock go for it:
- * the operation runs under the directories' locks the VFS took, as Linux's
- * ext2 runs under the directories' `i_rwsem` (fs/namei.c:4121, 4482 and
- * 4615; `lock_rename`, 3250-3258), and no step of it takes the big lock but
- * the record of a fault (`ext2_mark_error`). A caller that holds the big lock,
- * as a system call's router took it, has one hold let go and taken back by
- * `names_end`, which is what a sleep in the operation does anyway; a
- * caller that holds it deeper keeps the rest, and the operation runs under
- * it. 1 when a hold was let go.
+ * Admit an operation on names to mount `em` and let the big lock go for it: the
+ * operation runs under the directories' locks the VFS took, as Linux's ext2
+ * runs under the directories' `i_rwsem` (fs/namei.c:4121, 4482 and 4615;
+ * `lock_rename`, 3250-3258), and no step of it takes the big lock. A caller
+ * that holds the big lock, as a system call's router took it, has one hold let
+ * go and taken back by `names_end`, which is what a sleep in the operation does
+ * anyway; a caller that holds it deeper keeps the rest, and the operation runs
+ * under it. 1 when a hold was let go.
  */
 static int names_begin(struct ext2_mount *em)
 {
@@ -5437,5 +5447,5 @@ static const struct vfs_ops ext2_ops = {
     ext2_removal_takes,
 };
 
-const struct vfs_type vfs_ext2_type = {"ext2", ext2_mount, &ext2_ops,         0, 1, 1, 1,
-                                       1,      1,          VFS_DIRECT_SECTOR, 0, 1, 1};
+const struct vfs_type vfs_ext2_type = {
+    "ext2", ext2_mount, &ext2_ops, 0, 1, 1, 1, 1, 1, VFS_DIRECT_SECTOR, 0, VFS_ENDS_MOUNTS, 1};

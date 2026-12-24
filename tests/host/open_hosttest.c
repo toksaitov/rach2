@@ -4713,13 +4713,6 @@ int vfs_mount_rdonly(const struct vfs_mount *m)
     return (vfs_mount_flags(m) & VFS_MS_RDONLY) || vfs_sb_rdonly(m);
 }
 
-/** No mount holds a device. */
-int vfs_device_holds(block_device_t *dev)
-{
-    (void)dev;
-    return 0;
-}
-
 /** Sync nothing: the model has no cache. */
 int bcache_sync(block_device_t *dev)
 {

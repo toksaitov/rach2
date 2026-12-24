@@ -5588,27 +5588,12 @@ static void open_copy_up_ino(const struct vfs_ref *ref, struct open_file *ofd)
     }
 }
 
-/** Give `entry`, whose description is open on a file of debugfs, the file's
- * own operations (`debugfs_bind`), under the big lock, which its registrant may
- * need. 0 or a negative errno. */
-static int32_t open_bind(fd_entry_t *entry, int flags)
-{
-    int big = big_take();
-    int32_t rc = debugfs_bind(entry->ofd->vnode, entry, flags);
-
-    big_give(big);
-    return rc;
-}
-
-/** End what `open_bind` opened in `entry`, for an open that fails after it. */
+/** End what `debugfs_bind` opened in `entry`, for an open that fails after
+ * it. */
 static void open_unbind(fd_entry_t *entry)
 {
-    int big;
-
     if (entry->ops && entry->ops->close) {
-        big = big_take();
         entry->ops->close(entry);
-        big_give(big);
     }
 }
 
@@ -5632,7 +5617,7 @@ static void open_unbind(fd_entry_t *entry)
  * O_DSYNC and O_DIRECT are status flags of the
  * description, which dup and fork share, and O_CLOEXEC, which opendir and
  * fopen's "e" mode rely on, marks the descriptor. A file of debugfs gets
- * the operations its registrant gave it (`open_bind`), which read, write
+ * the operations its registrant gave it (`debugfs_bind`), which read, write
  * and ioctl call in place of the file system's, and whose open may refuse
  * or sleep.
  *
@@ -5684,7 +5669,7 @@ static int32_t open_install(struct vfs_ref *ref, int fd, const char *name, int f
         entry->flags |= FD_FLAG_CLOEXEC;
     }
     if (type == FD_TYPE_FILE && vfs_mount_base(entry->ofd->vmnt)->type == &vfs_debugfs_type) {
-        rc = open_bind(entry, flags);
+        rc = debugfs_bind(entry->ofd->vnode, entry, flags);
         if (rc != 0) {
             fd_free(current_proc->fds, fd);
             return rc;
@@ -6247,13 +6232,10 @@ static int32_t remount_call(const isr_params_t *params, uint32_t flags)
         n = mount_path(SC_ARG(params, 1), &tpath, NULL);
     }
     if (n == 0) {
-        int big = flags & MS_BIND ? 0 : big_take();
-
         n = remount_at(
             tpath, atime_flags(flags & ~(uint32_t)(MS_REMOUNT | MS_BIND | MS_REC)),
             (flags & MS_BIND) != 0, data,
             !(flags & (VFS_MS_NOATIME | VFS_MS_NODIRATIME | VFS_MS_RELATIME | MS_STRICTATIME)));
-        big_give(big);
         path_buf_put(tpath);
     }
     kfree(data);
@@ -8366,7 +8348,8 @@ long sys_openat2(isr_params_t *params)
  * a description that names a file is released by a file system, but an end of a
  * FIFO, which names the FIFO's file, moves bytes in its pipe alone; and an
  * operation that moves the description's offset (`ops_offset_moves`) is one of
- * a framebuffer, a log device or a disk, whose data the big lock still guards.
+ * a framebuffer or a log device, whose data the big lock still guards, or of a
+ * disk, whose transfer holds the description itself (devfs.c).
  * The mount of a device node or of a synthetic node is not looked at: no
  * operation of the object touches it, the end of the description judges it and
  * the file (`fd_ofd_unref`), and `open_device_node` may add it once the
@@ -8386,9 +8369,12 @@ int file_ops_unlocked(const fd_entry_t *e)
     return !e->ofd || !e->ofd->vmnt || e->type == FD_TYPE_PIPE;
 }
 
+/** The flag decides alone, as for an ioctl: an `llseek` reads the offset of a
+ * description that the call holds where a transfer does (`seek_ops`), and
+ * nothing of the file the description names. */
 int file_seek_unlocked(const fd_entry_t *e)
 {
-    return file_ops_unlocked(e) && e->ops && e->ops->llseek;
+    return e && e->ops && e->ops->llseek && (e->ops->flags & FILE_OPS_UNLOCKED);
 }
 
 /** A stream of the network answers from the word its last change stored, and
@@ -8421,18 +8407,26 @@ int file_ioctl_unlocked(const fd_entry_t *e)
     return e && (e->type == FD_TYPE_CONSOLE || (e->ops && (e->ops->flags & FILE_OPS_UNLOCKED)));
 }
 
-/** The mount of the regular file or directory of a mounted type that
- * descriptor `e` names itself, not as a device or a synthetic node opened
- * through one; or NULL. */
-static const struct vfs_mount *file_type_mount(const fd_entry_t *e)
+/** The mount whose type answers for the attributes of descriptor `e`: that of
+ * the regular file or directory of a mounted type that `e` names itself, not as
+ * a device or a synthetic node opened through one; or NULL. */
+static const struct vfs_mount *file_attrs_mount(const fd_entry_t *e)
 {
     const struct open_file *ofd = e ? e->ofd : NULL;
 
-    if (!ofd || e->ops || (e->type != FD_TYPE_FILE && e->type != FD_TYPE_DIR) || ofd->dev_mnt ||
+    if (!ofd || (e->type != FD_TYPE_FILE && e->type != FD_TYPE_DIR) || ofd->dev_mnt ||
         ofd->synth_mnt) {
         return NULL;
     }
     return ofd->vmnt;
+}
+
+/** `file_attrs_mount` of a descriptor whose reads and writes are the type's
+ * too, and not those of operations of its own, as a file of debugfs has; or
+ * NULL. */
+static const struct vfs_mount *file_type_mount(const fd_entry_t *e)
+{
+    return e && !e->ops ? file_attrs_mount(e) : NULL;
 }
 
 /**
@@ -8450,10 +8444,10 @@ int file_vfs_unlocked(const fd_entry_t *e)
 
 /** Whether descriptor `e` names a regular file or a directory whose
  * attributes need no lock (`vfs_attrs_unlocked`): one `file_vfs_unlocked`
- * admits, and one of a tmpfs, a memfd among them. */
+ * admits, one of a tmpfs, a memfd among them, and one of debugfs. */
 static int file_attrs_unlocked(const fd_entry_t *e)
 {
-    const struct vfs_mount *m = file_type_mount(e);
+    const struct vfs_mount *m = file_attrs_mount(e);
 
     return m && vfs_attrs_unlocked(m);
 }
@@ -9887,6 +9881,33 @@ static int seek_needs_attrs(const struct open_file *ofd, int whence)
 }
 
 /**
+ * Seek `entry` by the `llseek` of its object, for lseek and _llseek. The
+ * description is held where a transfer that moves its offset holds it
+ * (`ops_offset_held`), as Linux's ksys_lseek holds a file's position lock,
+ * since a read under way would store its own offset over the seek's. The new
+ * offset, the operation's -errno, or -EOVERFLOW for one past `limit`.
+ */
+static int64_t seek_ops(fd_entry_t *entry, int64_t offset, int whence, uint64_t limit)
+{
+    struct open_file *held = ops_offset_held(entry);
+    int64_t at;
+
+    if (held) {
+        fd_ofd_lock(held);
+    }
+    at = entry->ops->llseek(entry, offset, whence);
+    if (at >= 0 && (uint64_t)at > limit) {
+        at = -EOVERFLOW;
+    } else if (at >= 0) {
+        entry->ofd->offset = (uint64_t)at;
+    }
+    if (held) {
+        fd_ofd_unlock(held);
+    }
+    return at;
+}
+
+/**
  * lseek(2): move the offset of the descriptor in argument 0 by the offset
  * in argument 1, a signed register's worth, and the whence in argument 2;
  * the new offset, or a negative errno with the offset unchanged.
@@ -9922,13 +9943,7 @@ static long lseek_call(isr_params_t *params, fd_entry_t *entry)
         return -EBADF;
     }
     if (entry->ops && entry->ops->llseek) {
-        at = entry->ops->llseek(entry, offset, whence);
-        if (at < 0)
-            return (long)at;
-        if ((uint64_t)at > limit)
-            return -EOVERFLOW;
-        entry->ofd->offset = (uint64_t)at;
-        return (long)at;
+        return (long)seek_ops(entry, offset, whence, limit);
     }
     if (entry->type == FD_TYPE_PIPE) {
         return -ESPIPE; /* a pipe is not seekable (POSIX) */
@@ -10016,12 +10031,12 @@ static long lseek_call(isr_params_t *params, fd_entry_t *entry)
  * a directory that `file_vfs_unlocked` admits, whose listing its type reads
  * under the directory's lock; a file or a directory of /proc, /sys or /dev,
  * whose seek changes the offset alone, under the description's lock
- * (`seek_listing`); a device whose every seek is to 0, or whose operations run
- * without the big lock, /dev/mem and the logs among them, whose size a seek
- * reads in one word; the framebuffer, likewise; and any descriptor the call
- * refuses without looking at its object, an O_PATH one, a pipe, a socket or a
- * terminal among them. A disk, a loop device and every other seek of a file or
- * a directory take it.
+ * (`seek_listing`); a device, a disk or a loop device among them, whose seek
+ * changes the position a transfer uses, under the description's lock that the
+ * transfer holds, reads its size in one word, or lands at 0; the framebuffer,
+ * likewise; and any descriptor the call refuses without looking at its object,
+ * an O_PATH one, a pipe, a socket or a terminal among them. Every other seek of
+ * a file or a directory takes it.
  */
 static int seek_unlocked(fd_entry_t *e, int whence)
 {
@@ -10036,9 +10051,6 @@ static int seek_unlocked(fd_entry_t *e, int whence)
     }
     if (e->type == FD_TYPE_DIR) {
         return file_vfs_unlocked(e);
-    }
-    if (e->type == FD_TYPE_DEVICE) {
-        return devfs_lseek_zero(e) || (e->ops && (e->ops->flags & FILE_OPS_UNLOCKED));
     }
     return 1;
 }
@@ -18779,13 +18791,11 @@ static long llseek_call(isr_params_t *params, fd_entry_t *entry)
         return -EBADF;
     }
     if (entry->ops && entry->ops->llseek) {
-        new_off = entry->ops->llseek(entry, off_from(offset_high, offset_low), whence);
-        if (new_off < 0)
+        new_off = seek_ops(entry, off_from(offset_high, offset_low), whence, 0x7fffffffffffffffULL);
+        if (new_off < 0) {
             return (long)new_off;
-        if (copy_to_user(result, &new_off, sizeof(new_off)))
-            return -EFAULT;
-        entry->ofd->offset = (uint64_t)new_off;
-        return 0;
+        }
+        return copy_to_user(result, &new_off, sizeof(new_off)) != 0 ? -EFAULT : 0;
     }
     if (entry->type == FD_TYPE_PIPE) {
         return -ESPIPE; /* a pipe is not seekable (POSIX) */

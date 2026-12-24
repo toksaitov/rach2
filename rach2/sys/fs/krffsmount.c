@@ -1557,7 +1557,7 @@ static void kv_abort_unmount(struct vfs_mount *mnt)
         bcache_flush(vol->dev) != 0) {
         klog(KLOG_WARN, "krffs",
              "unmount: the volume would not take its dirty flag back: read-only");
-        vfs_mount_flags_set(mnt, VFS_MS_RDONLY, VFS_MS_RDONLY);
+        (void)vfs_mount_stop(mnt, 0);
     }
 }
 
@@ -1601,7 +1601,7 @@ static int kv_prepare_unmount(struct vfs_mount *mnt)
         return 0;
     }
     if (krffs_set_dirty(vol->fs, 0) != 0) {
-        vfs_mount_flags_set(mnt, VFS_MS_RDONLY, VFS_MS_RDONLY);
+        (void)vfs_mount_stop(mnt, 0);
         klog(KLOG_WARN, "krffs", "unmount: clean flag write failed: read-only");
         return -EIO;
     }
@@ -2000,7 +2000,7 @@ const struct vfs_type vfs_krffs_volume_type = {"krffs",
                                                0,
                                                VFS_DIRECT_ANY,
                                                0,
-                                               1,
+                                               VFS_ENDS_MOUNTS,
                                                0};
 const struct vfs_type vfs_krffs_type = {"krffs",
                                         boot_root_mount,
@@ -2013,5 +2013,5 @@ const struct vfs_type vfs_krffs_type = {"krffs",
                                         0,
                                         VFS_DIRECT_ANY,
                                         0,
-                                        1,
+                                        VFS_ENDS_MOUNTS,
                                         0};

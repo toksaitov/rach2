@@ -291,8 +291,7 @@ void filemap_evict_unlinked(struct vfs_mount *mnt, uint64_t ino, void *node);
  * holds, once its operations have drained and before its file system is
  * written: write the pages in memory of its files, drop what cannot be
  * written, and let the files' handles go, so that no record outlives the
- * mount. No later step of the unmount can fail. Under the big lock; this
- * may sleep. */
+ * mount. No later step of the unmount can fail. This may sleep. */
 void filemap_unmount(struct vfs_mount *mnt);
 
 /** msync of the mapping `f` of a region: its file's pages written back

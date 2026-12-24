@@ -321,20 +321,37 @@ void mm_ptl_unlock(struct mm *mm, uint32_t flags)
     spin_unlock_irqrestore(&mm->ptl, flags);
 }
 
+/* The threads that wait for another's release of a file they put. */
+static wait_queue_t reap_wq;
+
+/** The wait condition of `mm_reap`: no other thread releases a file whose last
+ * put was the caller's. */
+static int reap_over(void *arg)
+{
+    (void)arg;
+    return !vm_ending_mine();
+}
+
 /** A thread holds no regions' lock while it reaps, since a release may
- * write a file back under the file's lock, which comes before them. */
+ * write a file back under the file's lock, which comes before them. The files
+ * of every thread are on one list, so another may have taken the caller's off
+ * it and still be writing back and closing them. The caller waits for that, as
+ * Linux's thread closes the files it let go of before it returns to the program
+ * (task_work_run, kernel/task_work.c): a program that has unmapped and closed a
+ * file may then unmount its volume or run it. */
 void mm_reap(void)
 {
+    int taken, mine = current_proc && current_proc->file_put;
+    struct vm_ending e;
     struct vm_file *f;
-    int taken;
 
-    if (!vm_file_dead()) {
+    if (!mine && !vm_file_dead()) {
         return;
     }
     if (current_proc && (current_proc->mmap_holds[0].mm || current_proc->mmap_holds[1].mm)) {
         return;
     }
-    while ((f = vm_file_dead_take()) != NULL) {
+    while ((f = vm_file_dead_take(&e)) != NULL) {
         taken = !f->ends_unlocked && !bkl_held();
         if (taken) {
             bkl_enter();
@@ -343,6 +360,13 @@ void mm_reap(void)
         if (taken) {
             bkl_exit();
         }
+        if (vm_ending_over(&e)) {
+            wq_wake_all(&reap_wq);
+        }
+    }
+    if (mine) {
+        current_proc->file_put = 0;
+        wq_wait_event_nointr(&reap_wq, reap_over, NULL);
     }
 }
 
@@ -462,7 +486,7 @@ void mm_put_async(struct mm *mm)
 
 void mm_file_put_async(struct vm_file *f)
 {
-    vm_file_put(f);
+    vm_file_leave(f);
     if (vm_file_dead()) {
         wq_wake_all(&put_wq);
     }
@@ -509,6 +533,7 @@ static void put_main(void)
 
 void mm_start(void)
 {
+    wait_queue_init_named(&reap_wq, "reap_wq");
     wait_queue_init_named(&put_wq, "kmmput_wq");
     if (!kthread_create("kmmput", put_main)) {
         k_panic("mm: no thread for kmmput");

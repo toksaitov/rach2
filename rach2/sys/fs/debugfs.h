@@ -16,6 +16,13 @@ struct block_device;
 /* The longest name of one file or directory, NUL not counted. */
 #define DEBUGFS_NAME_MAX 63
 
+/* The flags of a registered file's operations: every call on the file, its
+ * open and its last close among them, runs without the big lock, beside any
+ * other, so the operations take the locks of what they use. */
+#define DEBUGFS_OPS_UNLOCKED                                                  \
+    (FILE_OPS_UNLOCKED | FILE_OPS_READS_UNLOCKED | FILE_OPS_WRITES_UNLOCKED | \
+     FILE_OPS_ENDS_UNLOCKED)
+
 /* What an open of a registered file calls once its descriptor has `ops`
  * and `priv` = the registrant's `data`: it may replace both, and refuses
  * the open with -errno. `flags` are open(2)'s. It may sleep, and after a
@@ -31,7 +38,9 @@ typedef int32_t (*debugfs_open_fn)(fd_entry_t *e, int flags);
  * read from offset 0 makes the text anew, as seq_read
  * does. `store` takes a write of `len` bytes from the user's `buf` and
  * returns `len` or -errno; it may sleep. A file without `store` answers a
- * write with EINVAL.
+ * write with EINVAL. Two opens may be in the hooks of one file at once, a
+ * `store` beside a `show` or another `store`, so the hooks take a lock of the
+ * data's where what they read or change together must stay whole.
  */
 struct debugfs_text_ops {
     int32_t (*show)(void *data, char *buf, uint32_t cap);

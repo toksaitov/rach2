@@ -5,6 +5,7 @@
 
 #include "smp.h"
 
+#include "mutex.h"
 #include "process.h"
 #include "sched.h"
 #include "../cmdline.h"
@@ -310,6 +311,9 @@ static uint32_t bkl_profile_samples, bkl_profile_lost;
  * reads it under `profile_lock`, which keeps the table. */
 static volatile int bkl_profile_showing;
 static struct spinlock profile_lock = SPINLOCK_INIT_NAMED("bkl_profile");
+/* Held over a read of the profile's text and over its zeroing, so that the
+ * second of two does not let the ticks back into the first. */
+static struct mutex profile_mutex = MUTEX_INIT_NAMED("bkl_profile_mutex");
 /* Nonzero for the whole-kernel mode: every tick in kernel mode samples,
  * with or without the big lock. */
 static volatile int bkl_profile_whole;
@@ -466,6 +470,7 @@ static void bkl_acquire(struct percpu *cpu)
             break;
         }
         smp_service();
+        (void)smp_stop_nmi(); /* a stop, since no spinlock is held here */
         arch_relax();
         if (spins < BKL_CLAIM_AFTER) {
             spins++;
@@ -1619,11 +1624,15 @@ int32_t smp_calls_show(void *data, char *buf, uint32_t cap)
 {
     struct bkl_text t;
     int key;
+    int taken = !bkl_held();
 
     (void)data;
     t.buf = buf;
     t.cap = cap;
     t.len = 0;
+    if (taken) {
+        bkl_enter();
+    }
     text_str(&t, "kind number calls wall_us holds held_us wait_us\n");
     for (key = 0; key < BKL_ENTRY_SYSCALLS; key++) {
         text_count(&t, "syscall", (uint64_t)key, 0, &bkl_calls[key], key);
@@ -1660,7 +1669,51 @@ int32_t smp_calls_show(void *data, char *buf, uint32_t cap)
     if (filter_kind != FILTER_NONE) {
         text_filter(&t);
     }
+    if (taken) {
+        bkl_exit();
+    }
     return (int32_t)t.len;
+}
+
+/** Zero the call counts and count from now on every thread for a `kind` of
+ * FILTER_NONE, the thread `tid` for FILTER_TID, or those of the `len` bytes of
+ * `name` for FILTER_COMM (`smp_calls_store`), under the big lock, which this
+ * takes unless the caller holds it, and the run queues'. */
+static void calls_start(int kind, uint32_t tid, const char *name, uint32_t len)
+{
+    uint32_t flags, i;
+    int taken = !bkl_held();
+
+    if (taken) {
+        bkl_enter();
+    }
+    flags = sched_lock_take();
+    filter_kind = FILTER_NONE;
+    k_memset(bkl_calls, 0, sizeof(bkl_calls));
+    k_memset(bkl_compat, 0, sizeof(bkl_compat));
+    k_memset(bkl_slept, 0, sizeof(bkl_slept));
+    k_memset(bkl_threads, 0, sizeof(bkl_threads));
+    for (i = 0; i < BKL_IOCTL_SLOTS; i++) {
+        k_memset(&bkl_ioctls[i].count, 0, sizeof(bkl_ioctls[i].count));
+        bkl_ioctls[i].blocks = 0;
+    }
+    bkl_ioctls_lost = 0;
+    k_memset(switches, 0, sizeof(switches));
+    switches_lost = 0;
+    k_memset(blocks, 0, sizeof(blocks));
+    k_memset(filter_comm, 0, sizeof(filter_comm));
+    if (kind == FILTER_COMM) {
+        k_memcpy(filter_comm, name, len);
+    }
+    filter_tid = tid;
+    filter_kind = kind;
+    k_barrier();
+    bkl_tally_gen++;
+    this_cpu()->bkl_unfiltered = 1; /* this hold began before the zeroing */
+    sched_lock_give(flags);
+    if (taken) {
+        bkl_exit();
+    }
 }
 
 int32_t smp_calls_store(void *data, const char __user *buf, uint32_t len)
@@ -1669,7 +1722,6 @@ int32_t smp_calls_store(void *data, const char __user *buf, uint32_t len)
     char word[32];
     uint32_t n = len < sizeof(word) ? len : sizeof(word), i, tid = 0, digit;
     int kind = FILTER_NONE, digits = 1;
-    uint32_t flags;
 
     (void)data;
     if (n >= sizeof(thread) && copy_from_user(word, buf, n) == 0) {
@@ -1701,30 +1753,7 @@ int32_t smp_calls_store(void *data, const char __user *buf, uint32_t len)
             kind = FILTER_TID;
         }
     }
-    flags = sched_lock_take();
-    filter_kind = FILTER_NONE;
-    k_memset(bkl_calls, 0, sizeof(bkl_calls));
-    k_memset(bkl_compat, 0, sizeof(bkl_compat));
-    k_memset(bkl_slept, 0, sizeof(bkl_slept));
-    k_memset(bkl_threads, 0, sizeof(bkl_threads));
-    for (i = 0; i < BKL_IOCTL_SLOTS; i++) {
-        k_memset(&bkl_ioctls[i].count, 0, sizeof(bkl_ioctls[i].count));
-        bkl_ioctls[i].blocks = 0;
-    }
-    bkl_ioctls_lost = 0;
-    k_memset(switches, 0, sizeof(switches));
-    switches_lost = 0;
-    k_memset(blocks, 0, sizeof(blocks));
-    k_memset(filter_comm, 0, sizeof(filter_comm));
-    if (kind == FILTER_COMM) {
-        k_memcpy(filter_comm, word + sizeof(thread), n - sizeof(thread));
-    }
-    filter_tid = tid;
-    filter_kind = kind;
-    k_barrier();
-    bkl_tally_gen++;
-    this_cpu()->bkl_unfiltered = 1; /* this hold began before the zeroing */
-    sched_lock_give(flags);
+    calls_start(kind, tid, word + sizeof(thread), n - sizeof(thread));
     return (int32_t)len;
 }
 
@@ -1850,6 +1879,7 @@ int32_t smp_profile_show(void *data, char *buf, uint32_t cap)
     t.buf = buf;
     t.cap = cap;
     t.len = 0;
+    mutex_lock(&profile_mutex);
     profile_hold(1);
     text_str(&t, "samples ");
     text_dec(&t, bkl_profile_samples);
@@ -1869,6 +1899,7 @@ int32_t smp_profile_show(void *data, char *buf, uint32_t cap)
         }
     }
     profile_hold(0);
+    mutex_unlock(&profile_mutex);
     return (int32_t)t.len;
 }
 
@@ -1897,6 +1928,7 @@ int32_t smp_profile_store(void *data, const char __user *buf, uint32_t len)
     if (whole && i == n && n < len) {
         return -EINVAL;
     }
+    mutex_lock(&profile_mutex);
     profile_hold(1);
     k_memset(bkl_profile, 0, sizeof(bkl_profile));
     bkl_profile_samples = 0;
@@ -1904,13 +1936,14 @@ int32_t smp_profile_store(void *data, const char __user *buf, uint32_t len)
     bkl_profile_whole = whole;
     bkl_profile_tid = whole ? tid : 0;
     profile_hold(0);
+    mutex_unlock(&profile_mutex);
     return (int32_t)len;
 }
 
 /** Render a fixed copy of the last long holds, oldest first. The sizing
  * call copies the bounded ring with interrupts off; the output call uses
- * that same copy, as audio_proc_text does. Neither call sleeps, and both
- * run under the big lock. */
+ * that same copy, as audio_proc_text does. Each call takes the big lock,
+ * which guards the copy. */
 int32_t smp_long_show(void *data, char *buf, uint32_t cap)
 {
     static struct bkl_long_record snap[BKL_LONG_SLOTS];
@@ -1920,8 +1953,12 @@ int32_t smp_long_show(void *data, char *buf, uint32_t cap)
     struct bkl_text t;
     unsigned int i, j, first;
     uint32_t flags;
+    int taken = !bkl_held();
 
     (void)data;
+    if (taken) {
+        bkl_enter();
+    }
     if (!buf) {
         flags = kirq_save();
         count = bkl_long_count;
@@ -2001,23 +2038,34 @@ int32_t smp_long_show(void *data, char *buf, uint32_t cap)
         }
         text_ch(&t, '\n');
     }
+    if (taken) {
+        bkl_exit();
+    }
     return (int32_t)t.len;
 }
 
 /** Empty the long-hold ring; `len`. A hold already under way can be
- * sampled anew. The caller holds the big lock. */
+ * sampled anew. */
 int32_t smp_long_store(void *data, const char __user *buf, uint32_t len)
 {
-    uint32_t flags = kirq_save();
+    uint32_t flags;
+    int taken = !bkl_held();
 
     (void)data;
     (void)buf;
+    if (taken) {
+        bkl_enter();
+    }
+    flags = kirq_save();
     bkl_long_head = bkl_long_count = 0;
     k_memset(bkl_long_valid, 0, sizeof(bkl_long_valid));
     k_memset(bkl_long_prof, 0, sizeof(bkl_long_prof));
     bkl_long_ticks = bkl_long_prof_lost = 0;
     bkl_long_armed = 1;
     kirq_restore(flags);
+    if (taken) {
+        bkl_exit();
+    }
     return (int32_t)len;
 }
 
@@ -2032,21 +2080,28 @@ static void trace_stamp(struct bkl_trace_stamp *stamp)
 
 int32_t smp_trace_show(void *data, char *buf, uint32_t cap)
 {
-    uint32_t bytes, len;
+    uint32_t bytes;
+    int32_t len = -EBUSY;
+    int taken = !bkl_held();
 
     (void)data;
-    if (bkl_tracing) {
-        return -EBUSY;
+    if (taken) {
+        bkl_enter();
     }
-    bytes = bkl_trace.count * sizeof(*bkl_trace_rows);
-    len = sizeof(bkl_trace) + bytes;
-    if (buf && cap >= len) {
-        k_memcpy(buf, &bkl_trace, sizeof(bkl_trace));
-        if (bytes) {
-            k_memcpy(buf + sizeof(bkl_trace), bkl_trace_rows, bytes);
+    if (!bkl_tracing) {
+        bytes = bkl_trace.count * sizeof(*bkl_trace_rows);
+        len = (int32_t)(sizeof(bkl_trace) + bytes);
+        if (buf && cap >= (uint32_t)len) {
+            k_memcpy(buf, &bkl_trace, sizeof(bkl_trace));
+            if (bytes) {
+                k_memcpy(buf + sizeof(bkl_trace), bkl_trace_rows, bytes);
+            }
         }
     }
-    return (int32_t)len;
+    if (taken) {
+        bkl_exit();
+    }
+    return len;
 }
 
 /** Compare a write of `len` bytes with one complete command. */
@@ -2075,32 +2130,14 @@ static uint32_t trace_thread_id(const char *digits, uint32_t len)
     return tid;
 }
 
-int32_t smp_trace_store(void *data, const char __user *buf, uint32_t len)
+/** Start the trace for `start`, of the one thread `thread` or of all for 0;
+ * stop it for `stop`; or clear it for neither. 0, -EBUSY for a start while it
+ * records, or -ENOMEM. The caller holds the big lock. */
+static int32_t trace_change(int start, int stop, uint32_t thread)
 {
     struct bkl_trace_row *rows = NULL;
-    char word[18];
-    uint32_t n = len, flags, thread = 0;
-    int start, stop;
+    uint32_t flags;
 
-    (void)data;
-    if (n == 0 || n >= sizeof(word)) {
-        return -EINVAL;
-    }
-    if (copy_from_user(word, buf, n) != 0) {
-        return -EFAULT;
-    }
-    if (word[n - 1] == '\n') {
-        n--;
-    }
-    start = trace_command(word, n, "start");
-    if (n > 6 && trace_command(word, 6, "start ")) {
-        thread = trace_thread_id(word + 6, n - 6);
-        start = thread != 0;
-    }
-    stop = trace_command(word, n, "stop");
-    if (!start && !stop && !trace_command(word, n, "clear")) {
-        return -EINVAL;
-    }
     if (start && bkl_tracing) {
         return -EBUSY;
     }
@@ -2138,7 +2175,43 @@ int32_t smp_trace_store(void *data, const char __user *buf, uint32_t len)
     if (rows) {
         kfree(rows);
     }
-    return (int32_t)len;
+    return 0;
+}
+
+int32_t smp_trace_store(void *data, const char __user *buf, uint32_t len)
+{
+    char word[18];
+    uint32_t n = len, thread = 0;
+    int start, stop, taken = !bkl_held();
+    int32_t rc;
+
+    (void)data;
+    if (n == 0 || n >= sizeof(word)) {
+        return -EINVAL;
+    }
+    if (copy_from_user(word, buf, n) != 0) {
+        return -EFAULT;
+    }
+    if (word[n - 1] == '\n') {
+        n--;
+    }
+    start = trace_command(word, n, "start");
+    if (n > 6 && trace_command(word, 6, "start ")) {
+        thread = trace_thread_id(word + 6, n - 6);
+        start = thread != 0;
+    }
+    stop = trace_command(word, n, "stop");
+    if (!start && !stop && !trace_command(word, n, "clear")) {
+        return -EINVAL;
+    }
+    if (taken) {
+        bkl_enter();
+    }
+    rc = trace_change(start, stop, thread);
+    if (taken) {
+        bkl_exit();
+    }
+    return rc != 0 ? rc : (int32_t)len;
 }
 
 /**
@@ -2461,14 +2534,18 @@ static void smp_stop_here(struct percpu *cpu)
 }
 
 /**
- * A stop is final. A TLB request is answered by dropping the page's
- * translation, or all of them, and then clearing the word, which is what
- * the sender waits for; the processor does not go on with a translation it
- * was asked to drop, since the sender frees the page once it sees the word
- * clear. A barrier request is answered by the locked exchange that clears
- * it, a full barrier, after a serializing instruction when it asks for one.
- * A function to run is answered by clearing it after a full barrier, so the
- * sender sees all the function wrote once it sees the slot clear.
+ * A stop is final, and only a panic's is taken here: this may be the wait for
+ * a spinlock by a processor that holds another, or has its place in the
+ * lock's queue, and the panic alone goes on past a lock that is never let go.
+ * A power off's waits for the interrupt (`smp_ipi`). A TLB request is
+ * answered by dropping the page's translation, or all of them, and then
+ * clearing the word, which is what the sender waits for; the processor does
+ * not go on with a translation it was asked to drop, since the sender frees
+ * the page once it sees the word clear. A barrier request is answered by the
+ * locked exchange that clears it, a full barrier, after a serializing
+ * instruction when it asks for one. A function to run is answered by clearing
+ * it after a full barrier, so the sender sees all the function wrote once it
+ * sees the slot clear.
  * A turn of a wait with interrupts off is also the watchdog's
  * (`watchdog_wait`).
  */
@@ -2478,7 +2555,7 @@ void smp_service(void)
 
     watchdog_wait();
 
-    if (cpu->stop_request) {
+    if (cpu->stop_request && k_panicking()) {
         smp_stop_here(cpu);
     }
     if (cpu->tlb_request) {
@@ -2513,8 +2590,16 @@ void smp_service(void)
     }
 }
 
+/** A stop is taken here, as Linux's `sysvec_reboot` takes it: what the
+ * interrupt came into had interrupts on, and so holds no spinlock that the
+ * processor which goes on would wait for. */
 void smp_ipi(void)
 {
+    struct percpu *cpu = this_cpu();
+
+    if (cpu->stop_request) {
+        smp_stop_here(cpu);
+    }
     smp_service();
     vclock_watch_cpu();
 }
@@ -2572,10 +2657,10 @@ static void tlb_wait(void)
 /**
  * A processor that runs one of the `n` spaces of `dirs` is in user mode, in
  * the kernel with interrupts on, or spinning with them off and answering
- * requests: each answers. While this one waits it answers its own requests,
- * a stop among them. Taking `ipi_lock`, whose exchange is a full barrier,
- * orders the caller's changes to the entries before the reads of each
- * processor's `space` and `current`: a processor that loads a space after
+ * requests: each answers. While this one waits it answers its own requests.
+ * Taking `ipi_lock`, whose exchange is a full barrier, orders the caller's
+ * changes to the entries before the reads of each processor's `space` and
+ * `current`: a processor that loads a space after
  * the read does so with a write of CR3, which serializes, and its walks see
  * the new entries. With `n` -1 every processor online but this one is asked,
  * whatever it runs.
@@ -2776,8 +2861,9 @@ void smp_kernel_mapping_changed(void)
 
 /* How long a stop waits for the processors asked to take it by the
  * interprocessor interrupt, which one with its interrupts off takes when it
- * next turns them on or spins in a lock; and then for those sent the NMI,
- * as Linux's `native_stop_other_cpus` waits (arch/x86/kernel/smp.c). */
+ * next turns them on, having let its spinlocks go, or, in a panic, when it
+ * spins in a lock; and then for those sent the NMI, as Linux's
+ * `native_stop_other_cpus` waits (arch/x86/kernel/smp.c). */
 #define STOP_WAIT_US     1000000u
 #define STOP_NMI_WAIT_US 10000u
 

@@ -91,31 +91,33 @@ int vm_prefault_range(uintptr_t addr, uintptr_t len, int write)
     return 1;
 }
 
+/** Change the flags `mask` of the mount to those of `flags`, as the VFS
+ * does. */
+void vfs_mount_flags_set(struct vfs_mount *m, uint32_t mask, uint32_t flags)
+{
+    m->flags = (m->flags & ~mask) | (flags & mask);
+}
+
+/** Make the mount read-only for a fault and keep its first error, as the VFS
+ * does. Returns whether it was writable. */
+int vfs_mount_stop(struct vfs_mount *base, int error)
+{
+    int wrote = !(base->flags & VFS_MS_RDONLY);
+
+    base->flags |= VFS_MS_RDONLY;
+    base->stops++;
+    if (!base->write_error) {
+        base->write_error = error;
+    }
+    return wrote;
+}
+
 /** A write-back error recorded for the syncs to report: ignored, since
  * no input syncs through the VFS. */
 void vfs_wb_err_set(struct vfs_mount *mnt, int rc)
 {
     (void)mnt;
     (void)rc;
-}
-
-/** Change the flags `mask` of `mnt` to those of `flags`, as the VFS does. */
-void vfs_mount_flags_set(struct vfs_mount *mnt, uint32_t mask, uint32_t flags)
-{
-    mnt->flags = (mnt->flags & ~mask) | (flags & mask);
-}
-
-/** Keep the first error of `mnt` in `write_error` and make it read-only, as
- * the VFS does: whether it was writable. */
-int vfs_mount_failed(struct vfs_mount *mnt, int rc)
-{
-    int wrote = !(mnt->flags & VFS_MS_RDONLY);
-
-    if (!mnt->write_error) {
-        mnt->write_error = rc;
-    }
-    mnt->flags |= VFS_MS_RDONLY;
-    return wrote;
 }
 
 /** A file given to the volume, for which a removal on another waits: none
