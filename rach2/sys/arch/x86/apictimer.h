@@ -58,7 +58,7 @@ void apic_hr_init(uint32_t counts);
  * its time, or one raised before a hold-off (`apic_hr_leave`) that has not
  * ended. Other vectors return APIC_HR_TICK for normal dispatch; so does
  * periodic mode, with APIC_HR_QUEUE while a timer waits, which each tick then
- * looks at. Interrupts are off, before the router takes the big lock. */
+ * looks at. Interrupts are off. */
 int apic_hr_entry(uint32_t vector);
 
 /** End a timer interrupt of `vector` after its handlers, before the
@@ -71,7 +71,7 @@ void apic_hr_leave(uint32_t vector);
  * scheduler charges the running thread and asks for a switch or arms the
  * next end (`sched_slice_rearm`), and nothing else is looked at, as Linux's
  * hrtick does (kernel/sched/core.c). Interrupts are off, inside the router's
- * IRQ context and without the big lock. */
+ * IRQ context. */
 void apic_slice_interrupt(void);
 
 /** Serve the timers of this processor's tree in a local timer interrupt

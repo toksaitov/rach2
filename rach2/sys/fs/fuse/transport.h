@@ -33,8 +33,7 @@ struct fuse_out {
  * sleep. It tells the transport to look for queued work after this call
  * returns, and that the connection has ended, after an abort. The operations
  * below take the connection's lock themselves (`fuse_conn_enter`), so that a
- * transport calls them with the big lock or without it, and with no
- * spinlock. */
+ * transport calls them with no spinlock held. */
 struct fuse_conn *fuse_conn_new(void (*kick)(void *), void *argument);
 
 /** Keep the connection after the current holder lets it go. */

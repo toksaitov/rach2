@@ -401,19 +401,18 @@ static __inline__ unsigned fd_access_mode(const fd_entry_t *e)
  * `lock` guards the entries, `cap`, `next_free`, the sharer list and the
  * replacement of every sharer's map of held descriptors (`fd_held` in
  * process.h), as Linux's `files->file_lock` (include/linux/fdtable.h:51).
- * It is a spinlock, taken with interrupts off and held for no sleep, below
- * the big lock and the sleeping locks and above the scheduler's locks and
- * the heap's, which a growth under it takes. Every reservation,
- * publication, change of a descriptor's flags, release of a slot, dup2 and
- * growth takes it, and another process's table is read only under it
- * (`fd_peek`). A lookup in the caller's own table takes it only when it
- * finds the slot changing: a table only the caller has is read as it is,
- * as Linux's `__fget_light`, and a shared one is read with the hold set in
- * between two looks at the slot, as Linux's `__fget_files_rcu` takes the
- * file's reference between two reads of the array (`fd_get`). A slot that
- * a call has looked up or reserved is held by the call, so that no other
- * sharer releases what it names until the call ends, which also lets go
- * of the holds without the lock (`fd_holds_claim`).
+ * It is a spinlock, taken with interrupts off and held for no sleep, below the
+ * sleeping locks and above the scheduler's locks and the heap's, which a growth
+ * under it takes. Every reservation, publication, change of a descriptor's
+ * flags, release of a slot, dup2 and growth takes it, and another process's
+ * table is read only under it (`fd_peek`). A lookup in the caller's own table
+ * takes it only when it finds the slot changing: a table only the caller has is
+ * read as it is, as Linux's `__fget_light`, and a shared one is read with the
+ * hold set in between two looks at the slot, as Linux's `__fget_files_rcu`
+ * takes the file's reference between two reads of the array (`fd_get`). A slot
+ * that a call has looked up or reserved is held by the call, so that no other
+ * sharer releases what it names until the call ends, which also lets go of the
+ * holds without the lock (`fd_holds_claim`).
  *
  * A descriptor that dup2 replaces while calls of other sharers hold it
  * stays where those calls read it until the last of them ends, as Linux's
@@ -805,10 +804,9 @@ void fd_ofd_unref(struct open_file *ofd);
 
 /**
  * Clear the bits `clear` of the status flags of `ofd` (OFD_APPEND,
- * OFD_NONBLOCK) and set `set`, in one atomic step, so that F_SETFL, which
- * runs without the big lock, and FIONBIO and mq_setattr lose none of each
- * other's changes, as Linux changes `f_flags` under the file's `f_lock`
- * (fs/fcntl.c:82-84).
+ * OFD_NONBLOCK) and set `set`, in one atomic step, so that F_SETFL, FIONBIO and
+ * mq_setattr lose none of each other's changes, as Linux changes `f_flags`
+ * under the file's `f_lock` (fs/fcntl.c:82-84).
  */
 void fd_ofd_status_set(struct open_file *ofd, uint32_t clear, uint32_t set);
 

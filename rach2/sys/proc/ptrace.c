@@ -292,11 +292,11 @@ int ptrace_group_stop(void)
  * runs on (`sched_wake_signal`), as Linux 6.12's ptrace_signal_wake_up
  * sets TIF_SIGPENDING before signal_wake_up_state's wake or kick
  * (include/linux/sched/signal.h, kernel/signal.c:759-773). A
- * wait without the big lock ends only on the flag (`sig_woken`), and asks
- * `signal_pending`, which answers yes for the request, only once it is set;
- * a wake without it finds the wait's condition false and sleeps again. The
- * work's barrier comes between the flag and the read of the state, which a
- * sleeper sets before it tests the flag. The signal state is locked.
+ * wait that ends on that flag (WQ_SIGFLAG) asks `signal_pending`, which answers
+ * yes for the request, only once it is set; a wake without it finds the wait's
+ * condition false and sleeps again. The work's barrier comes between the flag
+ * and the read of the state, which a sleeper sets before it tests the flag. The
+ * signal state is locked.
  */
 static void ptrace_signal_wake(process_t *t)
 {

@@ -22,19 +22,17 @@
  * which keeps a waker on the sleeper's own processor out between its
  * filing and its block. Each queue's list, which the sleeper edits and a
  * waker walks, and the wakes made from it are under the queue's own
- * spinlock (`wq_lock`), which keeps out the other processors' wakers of
- * that queue, with the big lock or without it, and no other queue's.
- * A wake tests and sets the sleeper's state under the sleeper's own lock
- * (`sched_wake_blocked`), so that wakers of two queues, or a queue's and a
- * signal's, do not both make it ready; the interrupts that tell other
- * processors to select go out after the queue's lock (`wq_kick`).
- * The pairs are this file's own: under WAIT_QUEUE_HOSTTEST, in the host
- * tests that include this file, there is no interrupt to mask and no other
- * processor; a lock is a word that is set and cleared, `wq_host_held`
- * counts the queues held, a wake marks the process ready itself and asks
- * for an interrupt to the processor it ran on, and `wq_kick` counts the
- * interrupts and those sent while a queue was held. The list logic
- * exercised there is identical either way.
+ * spinlock (`wq_lock`), which keeps out the other processors' wakers of that
+ * queue, and no other queue's. A wake tests and sets the sleeper's state under
+ * the sleeper's own lock (`sched_wake_blocked`), so that wakers of two queues,
+ * or a queue's and a signal's, do not both make it ready; the interrupts that
+ * tell other processors to select go out after the queue's lock (`wq_kick`).
+ * The pairs are this file's own: under WAIT_QUEUE_HOSTTEST, in the host tests
+ * that include this file, there is no interrupt to mask and no other processor;
+ * a lock is a word that is set and cleared, `wq_host_held` counts the queues
+ * held, a wake marks the process ready itself and asks for an interrupt to the
+ * processor it ran on, and `wq_kick` counts the interrupts and those sent while
+ * a queue was held. The list logic exercised there is identical either way.
  */
 #ifdef WAIT_QUEUE_HOSTTEST
 static int wq_host_held, wq_host_kicks, wq_host_kicks_held;

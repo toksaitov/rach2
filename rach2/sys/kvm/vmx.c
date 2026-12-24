@@ -2157,28 +2157,28 @@ static void spec_switch(const struct kvm_vcpu *v, int cpu, int in)
 }
 
 /**
- * Run the guest until its next exit, with interrupts off and without the big
- * lock, as Linux's vmx_vcpu_run (vmx.c:7338-7476): the VMCS current
- * (`vmx_load`) and brought up to date; the host's state saved and the guest's
- * MSRs and floating-point state loaded at the first entry of a KVM_RUN or after
- * a switch away, to stay until `vmx_put`; the guest's XCR0, debug registers
- * and SPEC_CTRL in; HOST_CR3, HOST_CR4 and the EPT pointer written
- * only where they changed; VMLAUNCH, or VMRESUME once an entry of the VMCS
- * succeeded, as Linux's __vmx_vcpu_run_flags chooses (vmx.c:948-953); at the
- * exit the host's XCR0, debug registers and SPEC_CTRL back and the exit
- * read, with the VMCS left current and VMX on. The selectors, tables and MSRs
- * the exit leaves the guest's or changed wait for `vmx_put`: the kernel between
- * two runs uses none of them. The launch state is set after an exit that is no
- * failed entry, as Linux's vmx_vcpu_run sets `launched` (vmx.c:7476-7488). An
- * NMI or a machine check the run took from the host reaches the host's own
- * handler after the exit is read, as Linux's vmx_do_nmi_irqoff and
- * kvm_machine_check pass them on; the host's interrupt that ended the run waits
- * until the run loop turns interrupts on. Under the caller's single step the
- * STI and MOV SS shadow ends before the entry, as Linux's vmx_vcpu_run ends it:
- * the step over STI or MOV SS has been taken by the caller, and the shadow
- * under TF would make the entry fail for want of a pending single-step trap.
- * While `v->emul.resume` is set no guest runs: the next step of the instruction
- * under way is `exit`'s. 0, or -EIO when VMX cannot be turned on here.
+ * Run the guest until its next exit, with interrupts off, as Linux's
+ * vmx_vcpu_run (vmx.c:7338-7476): the VMCS current (`vmx_load`) and brought up
+ * to date; the host's state saved and the guest's MSRs and floating-point state
+ * loaded at the first entry of a KVM_RUN or after a switch away, to stay until
+ * `vmx_put`; the guest's XCR0, debug registers and SPEC_CTRL in; HOST_CR3,
+ * HOST_CR4 and the EPT pointer written only where they changed; VMLAUNCH, or
+ * VMRESUME once an entry of the VMCS succeeded, as Linux's __vmx_vcpu_run_flags
+ * chooses (vmx.c:948-953); at the exit the host's XCR0, debug registers and
+ * SPEC_CTRL back and the exit read, with the VMCS left current and VMX on. The
+ * selectors, tables and MSRs the exit leaves the guest's or changed wait for
+ * `vmx_put`: the kernel between two runs uses none of them. The launch state is
+ * set after an exit that is no failed entry, as Linux's vmx_vcpu_run sets
+ * `launched` (vmx.c:7476-7488). An NMI or a machine check the run took from the
+ * host reaches the host's own handler after the exit is read, as Linux's
+ * vmx_do_nmi_irqoff and kvm_machine_check pass them on; the host's interrupt
+ * that ended the run waits until the run loop turns interrupts on. Under the
+ * caller's single step the STI and MOV SS shadow ends before the entry, as
+ * Linux's vmx_vcpu_run ends it: the step over STI or MOV SS has been taken by
+ * the caller, and the shadow under TF would make the entry fail for want of a
+ * pending single-step trap. While `v->emul.resume` is set no guest runs: the
+ * next step of the instruction under way is `exit`'s. 0, or -EIO when VMX
+ * cannot be turned on here.
  */
 static int vmx_enter(struct kvm_vcpu *v)
 {

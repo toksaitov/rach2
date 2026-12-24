@@ -45,11 +45,10 @@ void hrtimer_init(struct hrtimer *timer, void (*fn)(struct hrtimer *timer));
  * that started it, or of the one that is running it now, which stays its
  * processor so that a timer never runs on two at once.
  *
- * `fn` runs with interrupts off and no lock held, the big lock included. It
- * may start its own timer again and may free the record, and it does not
- * sleep; work that sleeps or takes the big lock goes to a thread it wakes.
- * Where the processor's timer has no interrupt between ticks
- * (`timer_wakes_between`), `fn` runs at the first tick at or past `ns`.
+ * `fn` runs with interrupts off and no lock held. It may start its own timer
+ * again and may free the record, and it does not sleep; work that sleeps goes
+ * to a thread it wakes. Where the processor's timer has no interrupt between
+ * ticks (`timer_wakes_between`), `fn` runs at the first tick at or past `ns`.
  *
  * Any context, under any lock but one that `fn` waits for in an order the
  * caller breaks. Two processors may start one timer at once; the last to do

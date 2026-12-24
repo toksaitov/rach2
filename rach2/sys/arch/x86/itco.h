@@ -16,7 +16,7 @@ void itco_init(void);
  * watchdog was registered or the thread runs. */
 void itco_thread_start(void);
 
-/** Halt a registered watchdog for an orderly stop. Needs no big lock. */
+/** Halt a registered watchdog for an orderly stop. */
 void itco_shutdown(void);
 
 #endif

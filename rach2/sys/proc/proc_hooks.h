@@ -29,17 +29,16 @@ struct process;
  *   becomes a zombie (`proc_exit_cleanup`), as Linux's do_exit calls
  *   cgroup_exit.
  * release: the record of `p` is freed (`proc_free_parts`), in process
- *   context with no spinlock held, with or without the big lock. This comes
- *   for every record, whether its thread ran or its fork failed before
- *   can_fork or after it, so the hook reads its own state in the record
- *   (`cgroups` in process.h) to know what to undo.
- * charge_time: `p` ran `ns` nanoseconds more on its processor's task clock,
- *   charged as the scheduler adds them to its `se.sum_exec_runtime`. The
- *   run queues' lock is held with interrupts off, so the hook may not sleep
- *   or take a lock held anywhere while that lock is taken.
- * charge_memory: `p` takes `pages` pages, or gives back -`pages` when it is
- *   negative: 0, or -ENOMEM when its group has no room, which fails the
- *   allocation. Giving back always succeeds.
+ *   context with no spinlock held. This comes for every record, whether its
+ *   thread ran or its fork failed before can_fork or after it, so the hook
+ *   reads its own state in the record (`cgroups` in process.h) to know what to
+ *   undo. charge_time: `p` ran `ns` nanoseconds more on its processor's task
+ *   clock, charged as the scheduler adds them to its `se.sum_exec_runtime`. The
+ *   run queues' lock is held with interrupts off, so the hook may not sleep or
+ *   take a lock held anywhere while that lock is taken. charge_memory: `p`
+ *   takes `pages` pages, or gives back -`pages` when it is negative: 0, or
+ *   -ENOMEM when its group has no room, which fails the allocation. Giving back
+ *   always succeeds.
  */
 struct proc_hooks {
     const char *name;

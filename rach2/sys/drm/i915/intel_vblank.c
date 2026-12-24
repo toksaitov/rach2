@@ -18,12 +18,11 @@
  * The interrupt handler takes the pipe's events under the interrupt mask's
  * lock and leaves them in `display.de_iir`; the deferred work then runs
  * the DRM core's vblank code, which may mask the vblank again through
- * `intel_disable_vblank`, a call that takes that lock. The deferred work
- * runs without the big lock, on any processor, so each pipe's commit
- * event, boosts, interactive mark, watermarks pending for a vblank and CRC
- * state are kept under the DRM device's `event_lock`, as Linux keeps a
- * CRTC's event under it; the interrupt mask's lock and the core's
- * `vbl_lock` are taken inside it.
+ * `intel_disable_vblank`, a call that takes that lock. The deferred work runs
+ * on any processor, so each pipe's commit event, boosts, interactive mark,
+ * watermarks pending for a vblank and CRC state are kept under the DRM device's
+ * `event_lock`, as Linux keeps a CRTC's event under it; the interrupt mask's
+ * lock and the core's `vbl_lock` are taken inside it.
  */
 
 /** The display engine's events of each pipe that the driver takes, and

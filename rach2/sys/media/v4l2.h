@@ -25,13 +25,12 @@
 struct v4l2_dev;
 
 /*
- * A driver's answers. Each is called in process context, which may sleep,
- * without the big lock, with `priv` the pointer given to `v4l2_register`,
- * one call at a time for a device, the first perhaps before `v4l2_register`
- * has returned. A call racing `v4l2_disconnect` can still reach the driver,
- * which checks for removal. Each returns 0 or -errno,
- * which the ioctl returns; an enumeration past its last entry returns
- * -EINVAL.
+ * A driver's answers. Each is called in process context, which may sleep, with
+ * `priv` the pointer given to `v4l2_register`, one call at a time for a device,
+ * the first perhaps before `v4l2_register` has returned. A call racing
+ * `v4l2_disconnect` can still reach the driver, which checks for removal. Each
+ * returns 0 or -errno, which the ioctl returns; an enumeration past its last
+ * entry returns -EINVAL.
  *
  * `querycap` fills `driver` and `device_caps`; the core fills `card` and
  * `bus_info` from the registration, `version` and `capabilities`.

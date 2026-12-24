@@ -211,8 +211,8 @@ static int work_ready(void *arg)
 }
 
 /** The thread, kwlan: sleep until the earliest work is due or new work comes,
- * then run what is due, without the big lock. The tick's switch waits for its
- * sleeps and the service point after each work (`wlan_work_run_due`). */
+ * then run what is due. The tick's switch waits for its sleeps and the service
+ * point after each work (`wlan_work_run_due`). */
 static void work_thread(void)
 {
     uint64_t armed;

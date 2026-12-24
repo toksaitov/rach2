@@ -14,13 +14,13 @@
  *
  * After bring-up every call about a controller takes its lock, with interrupts
  * off, for the call's length, and takes no other lock but the heap's, the PCI
- * configuration space's and the log's. None needs the big lock. The interrupt
- * acknowledges (`xhci_interrupt_note`), the timer looks (`xhci_look`), and a
- * pass over the stack (`usb_pass`, usb.c) makes the other calls, but for a
- * class driver's submits from process context, which the core's `class_lock`
- * puts in order with the passes. The calls that only read what bring-up set,
- * `xhci_ports`, `xhci_capabilities`, `xhci_error`, `xhci_line_irq` and the
- * table's, take no lock.
+ * configuration space's and the log's. The interrupt acknowledges
+ * (`xhci_interrupt_note`), the timer looks (`xhci_look`), and a pass over the
+ * stack (`usb_pass`, usb.c) makes the other calls, but for a class driver's
+ * submits from process context, which the core's `class_lock` puts in order
+ * with the passes. The calls that only read what bring-up set, `xhci_ports`,
+ * `xhci_capabilities`, `xhci_error`, `xhci_line_irq` and the table's, take no
+ * lock.
  */
 
 #ifndef _XHCI_H_
@@ -342,8 +342,7 @@ int xhci_events(struct xhci_ctrl *hc);
  * (`xhci_interrupt_note`) waited for this drain and 0 otherwise. The first
  * drain after an acknowledgement writes the dequeue pointer back with the
  * busy bit whether or not it takes an event, since the controller raises no
- * further interrupt until that bit is written. Without the big lock or with
- * it.
+ * further interrupt until that bit is written.
  */
 int xhci_drain(struct xhci_ctrl *hc, int *noted);
 
@@ -354,7 +353,7 @@ int xhci_drain(struct xhci_ctrl *hc, int *noted);
  * the event ring's next block in memory. Returns 1 when an event waits, a
  * port has changed or a connection is settling, which is a drain's and a
  * step's to act on, and 0 otherwise or on a controller that is not running.
- * Without the big lock or with it, and from an interrupt.
+ * From an interrupt too.
  */
 int xhci_look(struct xhci_ctrl *hc, uint32_t milliseconds);
 
@@ -442,11 +441,11 @@ int xhci_interrupt_take(struct xhci_ctrl *hc);
 
 /**
  * Acknowledge the interrupt and leave the drain to a later call of
- * `xhci_drain`: what the interrupt handler calls, without the big lock,
- * before it wakes the USB thread. The order is `xhci_interrupt_take`'s, so
- * an event the controller writes after the acknowledgement is taken by that
- * drain, and the drain writes the busy bit back whatever it takes. Returns
- * 1, or 0 on a controller that is not running, which is not acknowledged.
+ * `xhci_drain`: what the interrupt handler calls before it wakes the USB
+ * thread. The order is `xhci_interrupt_take`'s, so an event the controller
+ * writes after the acknowledgement is taken by that drain, and the drain writes
+ * the busy bit back whatever it takes. Returns 1, or 0 on a controller that is
+ * not running, which is not acknowledged.
  */
 int xhci_interrupt_note(struct xhci_ctrl *hc);
 

@@ -45,8 +45,7 @@ int32_t cgroup2_write_control(struct vfs_mount *mnt, struct cgroup_node *node, c
 int cgroup2_may_move(struct vfs_mount *mnt, struct cgroup *source, struct cgroup *dst);
 
 /** Post an inotify modification of a controller's file in group, which the
- * caller holds, to each mounted view, as Linux's cgroup_file_notify. The big
- * lock need not be held. */
+ * caller holds, to each mounted view, as Linux's cgroup_file_notify. */
 void cgroup2_file_changed(struct cgroup *group, const struct cgroup_file *file);
 
 /** Find the group whose directory the caller's descriptor fd has open, as

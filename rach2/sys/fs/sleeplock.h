@@ -10,8 +10,7 @@
  * A sleeping lock keeps what must stay unchanged across a sleep, such as a
  * file's block map while its blocks are read; it is held across the sleep,
  * and every other caller that wants it waits. Its state changes by atomic
- * operations, so that callers with and without the big lock take it alike,
- * and a take and a give with no one waiting pass no spinlock.
+ * operations, so that a take and a give with no one waiting pass no spinlock.
  */
 
 #include "../lib/kint.h"
@@ -193,8 +192,7 @@ void sleep_lock_init(struct sleep_lock *l, struct sleep_lock_record *record, int
  * sleeping otherwise until the lock is let go; a signal does not end the
  * wait, since a waiter that retried without sleeping would never let the
  * holder run. The holder takes it again without a wait.
- * From a context that may sleep unless the caller holds `l` already, with
- * or without the big lock.
+ * From a context that may sleep unless the caller holds `l` already.
  */
 void sleep_lock_take(struct sleep_lock *l);
 
