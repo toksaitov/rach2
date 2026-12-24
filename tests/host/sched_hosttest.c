@@ -3,7 +3,7 @@
  * proc/sched.c and proc/wait_queue.c, with no switch of the processor.
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c rach2/sys/tick.c
- * host-deps: tests/host/compat/bkl_held.c tests/host/compat/rcu_none.c
+ * host-deps: tests/host/compat/rcu_none.c
  * host-deps: rach2/sys/lib/rbtree.c rach2/sys/proc/fair.c
  * host-deps: rach2/sys/proc/fair_group.c rach2/sys/proc/pelt.c
  * host-deps: rach2/sys/proc/balance.c rach2/sys/proc/autogroup.c
@@ -14,9 +14,8 @@
  *
  * The interrupt flag, the floating-point saves and the switch of stacks are
  * the test's; the selection, the process states, the wake marks and the
- * ready lists are the kernel's, and the big lock is a depth the model keeps
- * on each processor. The rows judge the order of dispatch and the counts,
- * never the host's speed.
+ * ready lists are the kernel's. The rows judge the order of dispatch and the
+ * counts, never the host's speed.
  */
 
 #include "proc/sched.c"
@@ -31,7 +30,6 @@ struct percpu cpu_table[NR_CPUS];
 process_t *proc_idle;
 volatile uint64_t kernel_ticks;
 unsigned int host_cpu;
-extern int bkl_host_free, bkl_host_takes;
 
 static void poll_wake_step(void);
 
@@ -155,9 +153,10 @@ static unsigned int irq_taken;
 /* A loopback datagram waiting, and the drains made. */
 static int loop_pending;
 static unsigned int loop_drains;
-/* Nonzero to make a thread ready when the idle wait lets the big lock go,
- * after the idle marker is set: a wake from another processor there. */
-static int resched_on_drop;
+/* Nonzero to make a thread ready at the clock's reading of the idle wait,
+ * after its first look for ready work and before the look that follows the
+ * marker: a wake from another processor there. */
+static int resched_on_mark;
 
 /** Count a halt; the interrupt that would end it is not modeled. */
 void arch_idle_masked(void)
@@ -292,10 +291,14 @@ int arch_irq_waiting(void)
     return 0;
 }
 
-/** 0: no row reads the cycle counter but an idle wait's poll, which none
- * runs. */
+/** The clock of an idle wait: 0 but in the rows of its poll. A row's wake
+ * comes here (`resched_on_mark`). */
 uint64_t arch_cycles(void)
 {
+    if (resched_on_mark) {
+        resched_on_mark = 0;
+        sched_make_ready(&procs[1]);
+    }
     return poll_rate ? poll_cycles++ : 0;
 }
 
@@ -536,40 +539,6 @@ void spin_lock_nested(struct spinlock *lock, unsigned int subclass)
     (void)subclass;
 }
 
-/* The big lock's takes the model saw: how many, and the last one's key. */
-static int bkl_takes, bkl_last_key;
-
-/** Let the modelled big lock go and return the processor's depth, which is
- * 0 in every row but the big lock's. */
-int bkl_drop(void)
-{
-    int depth = this_cpu()->bkl_depth;
-
-    this_cpu()->bkl_depth = 0;
-    if (resched_on_drop) {
-        resched_on_drop = 0;
-        sched_make_ready(&procs[1]);
-    }
-    return depth;
-}
-
-/** Nothing: there is no big lock. */
-void bkl_take(int depth)
-{
-    (void)depth;
-}
-
-/** Nothing: there is no big lock. */
-void bkl_yield(void)
-{}
-
-/** 1: there is no big lock to hold up a lock's holder. */
-int bkl_spin_ok(int cpu)
-{
-    (void)cpu;
-    return 1;
-}
-
 /** 0: no hypervisor takes a processor away. */
 int arch_cpu_preempted(int cpu)
 {
@@ -636,8 +605,8 @@ int signal_pending(void)
 }
 
 /** Deliver the loopback datagram the row left waiting, which an idle wait does
- * with interrupts off, with the big lock or without it, and count the drain: 1,
- * or 0 with nothing done when none waits. */
+ * with interrupts off, and count the drain: 1, or 0 with nothing done when none
+ * waits. */
 int ip_loop_drain_from(int from)
 {
     if (!loop_pending) {
@@ -966,42 +935,25 @@ static void lifecycle(void)
     schedule();
 }
 
-/**
- * The big lock does not cross a switch: the outgoing thread's depth is
- * saved in its record and the lock let go, a thread that holds nothing
- * runs without it, and the tail takes it back at the incoming thread's own
- * depth, counted as a switch's take. The tail clears the outgoing thread's
- * `on_cpu` and the incoming one's is set. An idle wait lets the lock go and
- * takes it back at the same depth, counted as an idle wait's take.
- */
-static void big_lock(void)
+/** The tail of a switch clears the outgoing thread's `on_cpu`, and the
+ * incoming one's is set; the thread switched away from comes back in its
+ * turn. */
+static void switch_tail(void)
 {
     int i;
 
     setup();
-    bkl_takes = 0;
     procs[0].on_cpu = 1;
-    this_cpu()->bkl_depth = 2;
     run_slice();
     schedule();
-    CHECK(current_proc != &procs[0] && procs[0].bkl_depth == 2,
-          "a switch saves the outgoing thread's depth");
-    CHECK(this_cpu()->bkl_depth == 0 && bkl_takes == 0,
-          "and a thread that holds nothing runs without the lock");
+    CHECK(current_proc != &procs[0], "a spent slice switches to another thread");
     CHECK(!procs[0].on_cpu && current_proc->on_cpu,
           "the tail clears the outgoing thread's on_cpu and the incoming one's is set");
     for (i = 0; i < 7 && current_proc != &procs[0]; i++) {
         run_slice();
         schedule();
     }
-    CHECK(current_proc == &procs[0] && this_cpu()->bkl_depth == 2 && bkl_takes == 1 &&
-              bkl_last_key == BKL_KEY_SWITCH,
-          "the tail takes the lock back at the incoming thread's depth, as a switch's take");
-    this_cpu()->bkl_depth = 1;
-    idle_wait_irq_on();
-    CHECK(this_cpu()->bkl_depth == 1 && bkl_takes == 2 && bkl_last_key == BKL_KEY_IDLE,
-          "an idle wait takes the lock back at its depth, as an idle wait's take");
-    this_cpu()->bkl_depth = 0;
+    CHECK(current_proc == &procs[0] && procs[0].on_cpu, "and the first thread runs again");
 }
 
 /**
@@ -1160,8 +1112,8 @@ static void accounting_held(void)
 
 /**
  * The load average's sample keeps the period's phase when the call that
- * makes it comes late, as the boot processor's does after ticks that found
- * the big lock held, and a gap of three periods folds three samples.
+ * makes it comes late, as the boot processor's does after a stretch with
+ * interrupts off, and a gap of three periods folds three samples.
  */
 static void load_phase(void)
 {
@@ -2042,18 +1994,7 @@ unsigned int arch_atomic_xchg(volatile unsigned int *p, unsigned int value)
     return old;
 }
 
-/** Take the modelled big lock back at `depth`, counting the take and its
- * key. */
-void bkl_take_as(int depth, int key)
-{
-    if (depth > 0) {
-        this_cpu()->bkl_depth = depth;
-        bkl_takes++;
-        bkl_last_key = key;
-    }
-}
-
-/** No thread is counted alone in `bkl/calls` here: nothing to note. */
+/** No thread is counted alone in `calls` here: nothing to note. */
 void bkl_note_switch(const struct process *old, const struct process *next, int yielded)
 {
     (void)old;
@@ -2284,29 +2225,15 @@ static void cancel_early(void)
 /**
  * A loopback drain in an idle wait takes a pending interrupt through its
  * window of one instruction before the idle marker is set, and returns with
- * interrupts off and no halt, with the big lock held as it was, or without
- * it, which the drain does not take.
+ * interrupts off and no halt.
  */
 static void idle_cancel_drains(void)
 {
     cancel_setup();
-    this_cpu()->bkl_depth = 1;
     loop_pending = 1;
     cancel_early();
-    CHECK(loop_drains == 1 && !loop_pending && cancel_taken(1) && this_cpu()->bkl_depth == 1,
-          "a drain under the big lock takes a pending interrupt before the marker, then returns");
-    this_cpu()->bkl_depth = 0;
-
-    cancel_setup();
-    bkl_host_free = 1;
-    bkl_host_takes = 0;
-    loop_pending = 1;
-    cancel_early();
-    CHECK(loop_drains == 1 && !loop_pending && bkl_host_takes == 0 && !bkl_held() &&
-              cancel_taken(1),
-          "a drain without the big lock takes none, and takes a pending interrupt before the "
-          "marker");
-    bkl_host_free = 0;
+    CHECK(loop_drains == 1 && !loop_pending && cancel_taken(1),
+          "a drain takes a pending interrupt before the marker, then returns");
     irq_pending = 0;
     idle_timer_ready = 0;
     irq_flags = 0x200;
@@ -2328,9 +2255,9 @@ static void idle_cancel_ready(void)
           "ready work before the marker takes a pending interrupt, unmarked, with no halt");
 
     cancel_setup();
-    resched_on_drop = 1;
+    resched_on_mark = 1;
     idle_wait_irq_off();
-    CHECK(!resched_on_drop && cancel_taken(0) && !idle_timer_enters && procs[0].need_resched,
+    CHECK(!resched_on_mark && cancel_taken(0) && !idle_timer_enters && procs[0].need_resched,
           "ready work after the marker takes a pending interrupt marked idle, with no halt");
 
     cancel_setup();
@@ -2820,7 +2747,7 @@ int main(int argc, char **argv)
     fairness();
     states();
     lifecycle();
-    big_lock();
+    switch_tail();
     dead_switch();
     sched_out_rows();
     accounting();
@@ -2860,7 +2787,7 @@ int main(int argc, char **argv)
     }
     dprintf(
         1,
-        "sched-hosttest: result: pass: priority, fairness, states, lifecycle, big lock, "
+        "sched-hosttest: result: pass: priority, fairness, states, lifecycle, switch tail, "
         "preempt due, "
         "accounting, "
         "load phase, "

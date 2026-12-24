@@ -1,9 +1,7 @@
 /*
- * ext2_write_rows.h: the rows of ext2's file writes without the big lock,
- * included by ext2_hosttest.c: two processes write, append, truncate,
- * fallocate and sync one file, the second run inside the first's disk
- * request, with the big lock reported free (compat/bkl_held.c), as the file
- * calls run on a type that sets `writes_unlocked`.
+ * ext2_write_rows.h: the rows of ext2's file writes, included by
+ * ext2_hosttest.c: two processes write, append, truncate, fallocate and sync
+ * one file, the second run inside the first's disk request.
  *
  * The calls take the node's lock as the VFS does: an O_APPEND write reads
  * the size and writes there under it (`file_write`, syscall_fs.c), as
@@ -43,8 +41,7 @@ static void wr_pause(void)
 }
 
 /** Ready a row's two processes: nothing done yet, A paused at its first read
- * of the disk, or its first write when `at_write`, and the big lock reported
- * free. */
+ * of the disk, or its first write when `at_write`. */
 static void wr_arm(void (*body)(void), int at_write)
 {
     wr_b_rc = -1;
@@ -55,21 +52,16 @@ static void wr_arm(void (*body)(void), int at_write)
     } else {
         read_pause = wr_pause;
     }
-    bkl_host_free = 1;
-    bkl_host_takes = 0;
     start_turns(body);
 }
 
-/** End a row's two processes, and check that A ran B at its request and that
- * neither kept a take of the big lock. */
+/** End a row's two processes, and check that A ran B at its request. */
 static void wr_end(const char *what)
 {
     finish_turns();
     read_pause = 0;
     write_pause = 0;
     check(wr_fired && !wr_ended, what);
-    check(!bkl_held(), "and every take of the big lock is given back");
-    bkl_host_free = 0;
 }
 
 /** Drop every block from the cache, so that the next call reads from the
@@ -324,7 +316,7 @@ static void wr_fsync_row(void)
 }
 
 /** The rows of one file's writes, truncation, fallocate and fsync by two
- * processes without the big lock, under a cache of 8192 buffers, as the
+ * processes, under a cache of 8192 buffers, as the
  * fsync rows run, so that no writer's drain writes the device's blocks. */
 static void write_lock_rows(void)
 {

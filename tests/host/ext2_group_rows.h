@@ -5,7 +5,7 @@
  * request under the group's lock, and the bitmaps, the descriptors and the
  * mount's free counts must agree after.
  *
- * Under the big lock two processes interleave only where one sleeps, and a
+ * The model's two processes interleave only where one sleeps, and a
  * bitmap read through the cache is kept by its buffer, which a process holds
  * while it loads the block. A block bitmap the write batch has an image of
  * is read from the image instead, with no buffer, so a process that loads

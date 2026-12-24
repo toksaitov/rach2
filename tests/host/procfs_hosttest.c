@@ -23,7 +23,7 @@
  * host-deps: rach2/sys/fs/sysfs.c rach2/sys/drm/drm_sysfs.c
  * host-deps: rach2/sys/evdev_sysfs.c
  * host-deps: rach2/sys/fs/name.c tests/host/compat/spinlock_host.c
- * host-deps: tests/host/compat/kirq_none.c tests/host/compat/bkl_none.c
+ * host-deps: tests/host/compat/kirq_none.c
  * host-deps: tests/host/compat/mutex_none.c
  * host-deps: tests/host/compat/walkseq_host.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c

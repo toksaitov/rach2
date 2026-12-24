@@ -832,7 +832,7 @@ static void polled_read_while_owner_sleeps(void)
 volatile uint64_t kernel_ticks;
 
 /** Count `n` ticks and run the driver's tick once, as the boot processor's
- *  tick does after `n - 1` ticks that found the big lock held. */
+ *  tick does after `n - 1` ticks that came with interrupts off. */
 static void tick(uint32_t n)
 {
     kernel_ticks += n;
@@ -992,7 +992,7 @@ static void registration_rows(void)
 }
 
 /** Four ticks while the owner sleeps: one, then three that one call
- *  counts, as after two boot ticks that found the big lock held. */
+ *  counts, as after two boot ticks that came with interrupts off. */
 static void ticks_while_asleep(void)
 {
     tick(1);

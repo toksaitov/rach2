@@ -522,15 +522,12 @@ int sched_is_enabled(void)
     return 1;
 }
 
-/* The sleeps for another's claim, and the loans of the big lock, with the
-   processor and the thread the last one went to. Each ends the other
-   caller's claim, as the holder does once it can go on, unless
-   `sleep_reclaims`, when a third caller takes the port before the sleeper
-   runs. Each sleep moves the clock, `ticks_now`, by `sleep_ticks`, and the
-   deadline the sleeper armed is the one it slept with. */
-static unsigned claim_sleeps, lends;
-static int lend_cpu, holds_bkl, sleep_reclaims;
-static const struct process *lend_thread;
+/* The sleeps for another's claim. Each ends the other caller's claim, as the
+   holder does once it can go on, unless `sleep_reclaims`, when a third caller takes the port before
+   the sleeper runs. Each sleep moves the clock, `ticks_now`, by `sleep_ticks`, and the deadline the
+   sleeper armed is the one it slept with. */
+static unsigned claim_sleeps;
+static int sleep_reclaims;
 static uint64_t ticks_now, sleep_ticks, slept_due;
 
 /** The clock in ticks: `ticks_now`. */
@@ -564,21 +561,6 @@ int wq_active(const wait_queue_t *wq)
 void wq_wake_all(wait_queue_t *wq)
 {
     (void)wq;
-}
-
-/** Lend the big lock, when the caller holds it (`holds_bkl`), to the
- *  holder's processor, whose interrupt then ends and whose holder ends its
- *  claim; record where it went. */
-int bkl_lend(int cpu, const struct process *thread)
-{
-    if (!holds_bkl) {
-        return 0;
-    }
-    lends++;
-    lend_cpu = cpu;
-    lend_thread = thread;
-    release_other_claim();
-    return 1;
 }
 
 /** The model's tables are in host memory, with no cache to write back. */
@@ -1577,12 +1559,10 @@ static void claim_bound_rows(void)
 }
 
 /**
- * Check how a polled command waits for another's claim whose holder took an
- * interrupt that waits for the big lock. A caller inside a system call with
- * interrupts on sleeps for the port, which lets the big lock go; one with
- * interrupts off lends the lock to the holder's processor and thread.
- * The sleep spends the bound's ticks, of which none pass here; each lend is
- * a step of the spinning wait, and the rows do not read the steps left.
+ * Check how a polled command waits for another's claim. A caller inside a
+ * system call with interrupts on sleeps for the port; one with interrupts
+ * off spins until the holder ends its claim. The sleep spends the bound's
+ * ticks, of which none pass here.
  */
 static void claim_wait_rows(void)
 {
@@ -1598,24 +1578,24 @@ static void claim_wait_rows(void)
     d->polling = 1;
     d->polling_cpu = 3;
     d->polling_proc = &holder_proc;
-    claim_sleeps = lends = 0;
+    claim_sleeps = 0;
     issued_locked = issued_unlocked = 0;
     in_call = 1;
     CHECK("a caller that can sleep sleeps for another's claim and then issues",
           ahci_run_command(d, ATA_IDENTIFY, 0, 0, buf, sizeof(buf), 0) == 0 && claim_sleeps == 1 &&
-              lends == 0 && caller_proc.disk_waits == 1 && issued_unlocked == 1 && !d->polling);
+              caller_proc.disk_waits == 1 && issued_unlocked == 1 && !d->polling);
     in_call = 0;
     d->polling = 1;
     d->polling_cpu = 3;
     d->polling_proc = &holder_proc;
     issued_locked = issued_unlocked = 0;
     interrupts_masked = 1;
-    holds_bkl = 1;
-    CHECK("one with interrupts off lends the big lock to the holder and then issues",
+    claim_waits = 0;
+    claim_release_after = 3;
+    CHECK("one with interrupts off spins until the holder ends its claim and then issues",
           ahci_run_command(d, ATA_IDENTIFY, 0, 0, buf, sizeof(buf), 0) == 0 && claim_sleeps == 1 &&
-              lends == 1 && lend_cpu == 3 && lend_thread == &holder_proc && issued_unlocked == 1 &&
-              !d->polling);
-    holds_bkl = 0;
+              claim_waits == 3 && issued_unlocked == 1 && !d->polling);
+    claim_release_after = 0;
     interrupts_masked = 0;
     cpu_table[0].current = 0;
 }
@@ -1644,7 +1624,7 @@ static void claim_deadline_rows(void)
     d->polling = 1;
     d->polling_cpu = 3;
     d->polling_proc = &holder_proc;
-    claim_sleeps = lends = 0;
+    claim_sleeps = 0;
     issued_locked = issued_unlocked = 0;
     logged_why = NULL;
     in_call = 1;

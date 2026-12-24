@@ -216,31 +216,6 @@ void lru_snapshot_refaults(void)
 
 /* ---- the kernel's services reclaim starts with: none runs ---- */
 
-/** There is no lock to drop in the model. */
-int bkl_drop(void)
-{
-    return 0;
-}
-
-/** Nothing to take again. */
-void bkl_take(int depth)
-{
-    (void)depth;
-}
-
-/** No clock or holds in the model. */
-void bkl_mem_stats(int kind, struct bkl_mem_stats *stats)
-{
-    (void)kind;
-    stats->holds = 0;
-    stats->max_us = 0;
-    stats->site = NULL;
-    stats->longest = NULL;
-    stats->span_us = 0;
-    stats->vector = 0;
-    stats->nr = -1;
-}
-
 /** No kswapd: the rows reclaim in the caller alone. */
 process_t *kthread_create(const char *name, void (*entry)(void))
 {
@@ -928,9 +903,8 @@ extern void (*host_wait)(struct mm *mm);
 
 static int wait_rc;
 
-/** What A's thread does while the walk waits for B's lock with the big lock
- * free: it touches the object again, which a pass that zapped A already
- * cannot see. */
+/** What A's thread does while the walk waits for B's lock: it touches the
+ * object again, whose fault finds what the object lends by then. */
 static void refault_a(struct mm *mm)
 {
     (void)mm;
@@ -1001,8 +975,10 @@ static void whole_rows(void)
     check(!mmap_held(&mm_a, 0), "no hold of the regions' lock is left after the cut");
 }
 
-/** A zap walk that waits for one space's lock zaps again a space that
- * faulted the object back in during the wait. */
+/** A zap walk that waits for one space's lock goes on from there: a space
+ * it zapped before, which faulted the object in during the wait, keeps what
+ * that fault found, since an object changes what it lends before it asks for
+ * the walk. */
 static void walk_rows(void)
 {
     uint32_t zaps, zaps_b;
@@ -1018,10 +994,11 @@ static void walk_rows(void)
     host_wait = refault_a;
     paging_zap_device(&wobj, 0, 1024);
     host_wait = NULL;
-    check(wait_rc == 1 && host_busy == NULL && mm_a.zaps == zaps + 2u && mm_b.zaps == zaps_b + 1u &&
-              pte_of(&dir_a, WW) == 0 && pte_of(&dir_a, WW + P) == 0 && pte_of(&dir_b, WW) == 0,
-          "a walk that waits for B's lock zaps A again, which faulted the object back in"
-          " meanwhile");
+    check(wait_rc == 1 && host_busy == NULL && mm_a.zaps == zaps + 1u && mm_b.zaps == zaps_b + 1u &&
+              (pte_of(&dir_a, WW) & PTE_P) && pte_of(&dir_b, WW) == 0,
+          "a walk that waits for B's lock zaps B and leaves A what its new fault found");
+    paging_zap_device(&wobj, 0, 1024);
+    check(pte_of(&dir_a, WW) == 0 && pte_of(&dir_a, WW + P) == 0, "and the next walk zaps A of it");
     check(!mmap_held(&mm_a, 0) && !mmap_held(&mm_b, 0),
           "no hold of the regions' lock is left after the walk");
 }

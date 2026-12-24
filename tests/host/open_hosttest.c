@@ -10,7 +10,7 @@
  * host-deps: rach2/sys/fs/fd.c rach2/sys/lib/kstring.c
  * host-deps: rach2/sys/lib/kctypes.c tests/host/compat/park_host.c
  * host-deps: rach2/sys/fs/nodelock.c rach2/sys/mm/notify.c
- * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/bkl_held.c
+ * host-deps: tests/host/compat/spinlock_host.c
  * host-deps: tests/host/compat/atomic_host.c tests/host/compat/rcu_none.c
  * host-deps: tests/host/compat/mmap_lock_host.c tests/host/compat/fsize_none.c
  * host-deps: tests/host/compat/swap_none.c tests/host/compat/reclaim_none.c
@@ -23,8 +23,6 @@
  *
  * The rows check:
  *
- * - a device ioctl admitted without the big lock despite its retained inode,
- *   with the last release and an unmarked ioctl still locked;
  * - an open that truncates a file of a mounted type, and the cleanup of an
  *   open that fails;
  * - the close of a descriptor whose release sleeps, by its own thread or at
@@ -57,14 +55,13 @@
  *   when no slot of `kmap_temp` is free, which maps each page with the
  *   processor's own slot and holds no mapping across its copy to user
  *   memory;
- * - a read of an ext2 file without the big lock while another thread, as
- *   the read's first page waits for the disk, maps the file shared and
- *   writable and stores into its second page, through the file system and
- *   through the file page cache (`resident_race`, which `--race-only` runs
- *   alone);
- * - a read without the big lock whose end a sharer's seek put past 2^63-1,
- *   which holds no big lock after, and an open without the big lock
- *   that installs descriptor 1 and is not made again under it;
+ * - a read of an ext2 file while another thread, as the read's first page waits
+ *   for the disk, maps the file shared and writable and stores into its second
+ *   page, through the file system and through the file page cache
+ *   (`resident_race`, which `--race-only` runs alone);
+ * - a read whose end a sharer's seek put past 2^63-1, and an open that the
+ *   name cache's walk finishes, which installs descriptor 1 and is not made
+ *   again with a full walk;
  * - on a model type that sets `file_locked`, with the node locks of
  *   rach2/sys/fs/nodelock.c, the order of the locks a create, an unlink,
  *   an rmdir and a rename in one directory and between two take, and a
@@ -588,17 +585,17 @@ void vfs_cwd_hold(char *text, struct vfs_ref *at)
     }
 }
 
-static int unlocked_row;
+static int cached_row;
 
-/** A path in one of the model's pages is walked under the big lock, but in the
- * unlocked open's row, whose absolute path starts at the root. */
+/** A path in one of the model's pages takes a full walk, but in the cached
+ * open's row, whose absolute path starts at the root. */
 int path_buf_start(const char *path, struct vfs_ref *start, const char **rest)
 {
     int i;
 
     (void)start;
     (void)rest;
-    for (i = 0; i < 4 && !unlocked_row; i++) {
+    for (i = 0; i < 4 && !cached_row; i++) {
         if (path == path_pages[i]) {
             return -1;
         }
@@ -653,7 +650,7 @@ int vfs_mount_index(const struct vfs_mount *m)
     return m == &mount ? 0 : -1;
 }
 
-/** Whether `m`'s type is read without the big lock: as the type declares,
+/** Whether `m`'s type is read with a cached walk: as the type declares,
  * since no type of the model has a lookup under RCU. */
 int vfs_attrs_unlocked(const struct vfs_mount *m)
 {
@@ -980,16 +977,11 @@ struct vfs_mount *vfs_root_mount(void)
  * `kmap_temp` finds no free slot for, and the references its reads hold. */
 static int resident_row;
 static uint8_t resident_pages[2][PAGE_SIZE];
-/* The unlocked open's row (`unlocked_open_one`): set while it runs, when the
- * name cache finishes the walk to `node` on a type that reads without the
- * big lock. */
-static int unlocked_row;
-static const struct vfs_type unlocked_type = {
-    .name = "unlocked", .ops = &model_type_ops, .reads_unlocked = 1, .ends_unlocked = 1};
-/* The big lock's model (`compat/bkl_held.c`): whether a row stands for a
- * caller without it, and the code's takes since the row cleared them. */
-extern int bkl_host_free;
-extern int bkl_host_takes;
+/* The cached open's row (`cached_open_one`): set while it runs, when the
+ * name cache finishes the walk to `node`. */
+static int cached_row;
+static const struct vfs_type cached_type = {
+    .name = "cached", .ops = &model_type_ops, .reads_unlocked = 1, .ends_unlocked = 1};
 static uintptr_t resident_fail;
 static int resident_refs;
 /* The race row (`resident_race`): set while it runs, an ext2 mount of a
@@ -1021,8 +1013,8 @@ int vfs_getattr(struct vfs_mount *mnt, void *at, struct vfs_stat *st)
         st->nlink = 1;
         return 0;
     }
-    if (unlocked_row) {
-        check(mnt == &mount && at == &node, "an unlocked open checks the file its walk found");
+    if (cached_row) {
+        check(mnt == &mount && at == &node, "a cached open checks the file its walk found");
         k_memset(st, 0, sizeof(*st));
         st->mode = 0100644;
         st->ino = 78;
@@ -1077,7 +1069,7 @@ int vfs_getattr(struct vfs_mount *mnt, void *at, struct vfs_stat *st)
     return getattr_error;
 }
 
-/** `vfs_getattr`, since no row's node needs the big lock for its attributes. */
+/** `vfs_getattr`, whose attributes no row's node guards. */
 int vfs_getattr_any(struct vfs_mount *mnt, void *at, struct vfs_stat *st)
 {
     return vfs_getattr(mnt, at, st);
@@ -1332,8 +1324,7 @@ void vfs_seq_end_as(int kind)
     (void)kind;
 }
 
-/** A walk without the big lock always begins, and what it has read always
- * stands. */
+/** A cached walk always begins, and what it has read always stands. */
 int vfs_walk_begin(struct walk_seen *seen)
 {
     seen->seq = 1;
@@ -1600,16 +1591,6 @@ void *kmap_temp(uintptr_t phys)
 /** A read of what a write left in a file fails in no row, so nothing gives
  * way between its tries. */
 void sched_service_point(void)
-{}
-
-/** No hold of the big lock is timed: a pass never lets it go for time. */
-uint32_t bkl_hold_us(void)
-{
-    return 0;
-}
-
-/** Not reached, `bkl_hold_us` being 0. */
-void bkl_mem_break(void)
 {}
 
 /** Unmap nothing: `kmap_temp` maps nothing. */
@@ -2622,10 +2603,6 @@ void epoll_release_file(struct open_file *ofd)
     (void)ofd;
 }
 
-/** No other processor claims the model's big lock. */
-void bkl_yield(void)
-{}
-
 /** One processor: nothing to wait for. */
 void arch_relax(void)
 {}
@@ -2748,7 +2725,7 @@ int vfs_resolve_cached_scoped(const struct vfs_scope *scope, struct walk_seen *s
     return VFS_CACHED_MISS;
 }
 
-/** The name cache's walk: in the unlocked open's row, `node` on `mount`
+/** The name cache's walk: in the cached open's row, `node` on `mount`
  * with no name recorded; otherwise a walk it cannot finish. */
 int vfs_resolve_cached(const struct vfs_ref *start, struct walk_seen *seen, const char *path,
                        int flags, struct vfs_ref *out, struct vfs_name **entry)
@@ -2758,7 +2735,7 @@ int vfs_resolve_cached(const struct vfs_ref *start, struct walk_seen *seen, cons
     (void)path;
     (void)flags;
     *entry = NULL;
-    if (!unlocked_row) {
+    if (!cached_row) {
         return VFS_CACHED_MISS;
     }
     out->mnt = &mount;
@@ -2781,7 +2758,7 @@ void proc_cwd_read(const struct process *p, char *out)
     k_strncpy(out, p->fs && p->fs->cwd[0] ? p->fs->cwd : "/", VFS_PATH_MAX);
 }
 
-/** The working directory's path and no pair to walk from, which no unlocked
+/** The working directory's path and no pair to walk from, which no cached
  * row asks for: "/" and -1. */
 int vfs_cwd_take(char *text, struct vfs_ref *start)
 {
@@ -3363,7 +3340,7 @@ int vfs_node_path(struct vfs_mount *mnt, void *at, char *out, uint32_t cap)
     return -ENOENT;
 }
 
-/** No row names a file by a descriptor's directory without the big lock. */
+/** No row names a file by a descriptor's directory. */
 int vfs_node_path_unlocked(struct vfs_mount *mnt, void *at, char *out, uint32_t cap)
 {
     return vfs_node_path(mnt, at, out, cap);
@@ -4004,7 +3981,7 @@ static void proc_fd_stat_errors(void)
  * descriptor of a /proc/PID/fd directory whose process is gone, which fails
  * with -ENOENT, hold the description while the owner closes the descriptor
  * as the stat runs, since the last close of a pipe frees what it names
- * without the big lock, as Linux's proc_fd_getattr holds the file
+ * at once, as Linux's proc_fd_getattr holds the file
  * (fs/proc/fd.c:182 in 6.12): the close frees nothing, and the stat's one
  * drop of its hold ends the description and the pipe or the path once.
  */
@@ -5373,13 +5350,12 @@ static void race_map(void)
 }
 
 /**
- * A read without the big lock of an ext2 file of two pages that no mapping
+ * A read of an ext2 file of two pages that no mapping
  * holds when it starts. While its first page waits for the disk, another thread
  * maps the file shared and writable and stores 'S' over the second page
  * (`race_map`). The read returns the first page from the disk and the second
  * with the store, as Linux's filemap_read takes each folio from the file's
- * pages when it reaches it (mm/filemap.c:2649-2700), and gives back the big
- * lock it took through the file system to read the disk; once through the file
+ * pages when it reaches it (mm/filemap.c:2649-2700); once through the file
  * system, `cache` 0, and once through the file page cache, `cache` 1.
  */
 static void resident_race_once(int cache, const char *how)
@@ -5403,8 +5379,6 @@ static void resident_race_once(int cache, const char *how)
     race_row = 1;
     race_cache = cache;
     race_reads = 0;
-    bkl_host_free = 1;
-    bkl_host_takes = 0;
     check(file_read(e, (char __user *)out, sizeof(out), NULL, sizeof(out)) == (int32_t)sizeof(out),
           how);
     check(out[0] == 'a' && out[PAGE_SIZE - 1] == 'a', "the first page comes from the disk");
@@ -5412,10 +5386,7 @@ static void resident_race_once(int cache, const char *how)
           "the second page has the store a mapping made while the first waited for the disk");
     check(race_reads == 1, "the second page is not read from the disk");
     check(e->ofd->offset == sizeof(out), "the offset moves past both pages");
-    check(bkl_host_takes == (cache ? 0 : 1) && !bkl_held(),
-          "the read takes the big lock for the file system's read alone, and gives it back");
     check(resident_refs == 0, "the read lets the mapping's page go");
-    bkl_host_free = 0;
     race_row = 0;
     race_cache = 0;
     race_mapped = 0;
@@ -5596,13 +5567,12 @@ static void resident_race(void)
 }
 
 /**
- * A read without the big lock of a file whose description a sharer's seek
+ * A read of a file whose description a sharer's seek
  * left at 2^63-1, while a writable shared mapping of the file has pages:
  * the read is -EINVAL, as Linux's rw_verify_area refuses it, before it
- * reaches a page, and holds no big lock after, as every answer of Linux's
- * ksys_read releases the position (fs/read_write.c:701-714).
+ * reaches a page.
  */
-static void read_end_past_unlocked(void)
+static void read_end_past(void)
 {
     static struct dshare ds;
     char out[2];
@@ -5625,12 +5595,8 @@ static void read_end_past_unlocked(void)
     *dshare_bucket(ds.ino) = &ds;
     dshare_count = 1;
     dshare_stores_in[dshare_index(77)] = 1;
-    bkl_host_free = 1;
-    bkl_host_takes = 0;
     check(file_read(e, (char __user *)out, sizeof(out), NULL, sizeof(out)) == -EINVAL,
           "a read whose end a sharer's seek put past 2^63-1 is EINVAL");
-    check(!bkl_held(), "and holds no big lock after");
-    bkl_host_free = 0;
     dshare_stores_in[dshare_index(77)] = 0;
     *dshare_bucket(ds.ino) = NULL;
     dshare_count = 0;
@@ -5642,32 +5608,27 @@ static void read_end_past_unlocked(void)
 }
 
 /**
- * An open without the big lock that the name cache finishes, of a regular
- * file on a type that reads without the lock, with descriptor 0 taken: it
- * returns descriptor 1, the one it installed, and is not made again under
- * the big lock, since the answer that sends a call there lies below every
- * errno and descriptor, as Linux's do_sys_openat2 returns the descriptor it
- * installs (fs/open.c:1419-1430).
+ * An open that the name cache's walk finishes, of a regular file, with
+ * descriptor 0 taken: it returns descriptor 1, the one it installed, and is not
+ * made again with a full walk, since the answer that sends a call there lies
+ * below every errno and descriptor, as Linux's do_sys_openat2 returns the
+ * descriptor it installs (fs/open.c:1419-1430).
  */
-static void unlocked_open_one(void)
+static void cached_open_one(void)
 {
     int zero;
 
     row_begin();
     zero = fd_alloc(proc.fds);
     check(zero == 0, "descriptor 0 is taken first");
-    mount.type = &unlocked_type;
-    unlocked_row = 1;
-    bkl_host_free = 1;
-    bkl_host_takes = 0;
+    mount.type = &cached_type;
+    cached_row = 1;
     check(open_from_user(AT_FDCWD, (const char __user *)"/f", 0, 0) == 1,
-          "an unlocked open with descriptor 0 taken returns descriptor 1");
-    check(bkl_host_takes == 0 && opens == 1,
-          "and opens the file once, never again under the big lock");
+          "a cached open with descriptor 0 taken returns descriptor 1");
+    check(opens == 1, "and opens the file once, never again with a full walk");
     check(fd_get(proc.fds, 1) != NULL && fd_get(proc.fds, 2) == NULL,
           "and installs descriptor 1 alone");
-    bkl_host_free = 0;
-    unlocked_row = 0;
+    cached_row = 0;
     mount.type = &mounted_type;
     row_end();
 }
@@ -6181,8 +6142,8 @@ int main(int argc, char **argv)
     resident_race();
     mapped_writers();
     mapped_snapshot();
-    read_end_past_unlocked();
-    unlocked_open_one();
+    read_end_past();
+    cached_open_one();
     protected_links();
     protected_creates();
     check(pass_holds == 0, "a pass over a mapped file lets go of it");

@@ -4,7 +4,7 @@
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/kirq_none.c
- * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/bkl_held.c
+ * host-deps: tests/host/compat/spinlock_host.c
  * host-deps: tests/host/compat/reclaim_none.c tests/host/compat/rcu_none.c
  * host-deps: tests/host/compat/psi_none.c tests/host/compat/overlay_none.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
@@ -25,11 +25,8 @@
  * writable one marks that file and not another of its bucket, and the
  * release of the last mapping of that file clears the mark.
  *
- * A mapping of a file of a type that reads without the big lock lets its
- * faults run without it, and one of another type, or of a file in memory,
- * does not. A fault without the big lock finds a disk file's page in memory
- * under the file's lock alone, and reads a page that is not there under the
- * file's lock, then adds it to the file's pages under the big lock as well,
+ * A fault finds a disk file's page in memory under the file's lock, and reads a
+ * page that is not there and adds it to the file's pages under the same lock,
  * which it gives back. A hit in the page cache supplies the page without
  * reading the file or storing the cached bytes again. A delayed write mark
  * after truncation refuses both an absent page and its replacement, so
@@ -136,16 +133,6 @@ void shmem_free(struct shmem *sh)
 void sched_service_point(void)
 {}
 
-/** No hold of the big lock is timed: a pass never lets it go for time. */
-uint32_t bkl_hold_us(void)
-{
-    return 0;
-}
-
-/** Not reached, `bkl_hold_us` being 0. */
-void bkl_mem_break(void)
-{}
-
 /** Let go of a record's write-back list, which no fault of the rows fills,
  * as paging.c frees it. */
 void paging_spaces_free(struct vm_spaces *s)
@@ -163,7 +150,7 @@ void shmem_free_yielding(struct shmem *sh)
     shmem_frees++;
 }
 
-/* The file whose mapping's description goes in `unlocked_release_rows`, and
+/* The file whose mapping's description goes in `release_rows`, and
  * whether its record was gone from the buckets by then. */
 static struct open_file *ends_ofd;
 static int ends_mapped;
@@ -234,10 +221,6 @@ static int lookups, lookups_locked, adopts, adopts_file, refs, reads;
 static int adopt_runs;
 /* Whether the page cache has the page, and its reads and stores. */
 static int model_cached, cache_reads, cache_stores;
-/* The big lock's model (`compat/bkl_held.c`): whether a row stands for a
- * caller without it, and the code's takes since the row cleared them. */
-extern int bkl_host_free;
-extern int bkl_host_takes;
 
 /** MODEL_FRAME. */
 uintptr_t alloc_user_frame(void)
@@ -245,8 +228,7 @@ uintptr_t alloc_user_frame(void)
     return MODEL_FRAME;
 }
 
-/* The type of the model's mounts, whose files are written with no big lock,
- * as ext2's are. */
+/* The type of the model's mounts. */
 static const struct vfs_type model_type = {.name = "model", .writes_unlocked = 1};
 
 /** An empty mount of the model's type. */
@@ -445,7 +427,7 @@ uintptr_t shmem_adopt(struct shmem *sh, uint32_t pgoff, uintptr_t phys)
     (void)sh;
     (void)pgoff;
     adopts++;
-    adopts_file += file_locked > 0 && !bkl_held();
+    adopts_file += file_locked > 0;
     model_page = phys;
     return phys;
 }
@@ -1313,15 +1295,14 @@ static void anon_shared_rows(void)
 }
 
 /**
- * What a read of a disk file without the big lock judges by
- * (`filemap_disk_stores`): whether a shared mapping through a descriptor
- * open for writing has mapped that file, whose pages may then hold stores
- * the file lacks. Private mappings leave it clear, as Linux's filemap_read
- * reads the file's own folios with no lock (mm/filemap.c:2614-2720), and so
- * does a shared mapping through a descriptor open only for reading, which
- * can never be made writable; a writable one sets it for its file alone,
- * not for 7, which shares a bucket of the 256 with 263; and the release of
- * the shared file's last mapping clears it.
+ * What a read of a disk file judges by (`filemap_disk_stores`): whether a
+ * shared mapping through a descriptor open for writing has mapped that file,
+ * whose pages may then hold stores the file lacks. Private mappings leave it
+ * clear, as Linux's filemap_read reads the file's own folios with no lock
+ * (mm/filemap.c:2614-2720), and so does a shared mapping through a descriptor
+ * open only for reading, which can never be made writable; a writable one sets
+ * it for its file alone, not for 7, which shares a bucket of the 256 with 263;
+ * and the release of the shared file's last mapping clears it.
  */
 static void disk_stores_rows(void)
 {
@@ -1394,27 +1375,25 @@ static void cached_fault_row(struct vm_file *f)
     check(f->share(f, 1, &phys) == 0 && phys == MODEL_FRAME && reads == 2 && cache_reads == 3 &&
               cache_stores == 2 && model_bytes[0] == 0xa5 && model_bytes[PAGE_SIZE - 1] == 0xa5,
           "a cache hit supplies the page without a file read or another cache store");
-    check(model_page == MODEL_FRAME && adopts == 3 && adopts_file == 3 && bkl_host_takes == 0 &&
-              !bkl_held() && file_locked == 0,
-          "and adds it under the file's lock alone");
+    check(model_page == MODEL_FRAME && adopts == 3 && adopts_file == 3 && file_locked == 0,
+          "and adds it under the file's lock");
     model_cached = 0;
 }
 
 /** The pages around a fault's that only the cache has join the file's pages
- * in one run, under the file's lock alone. */
+ * in one run, under the file's lock. */
 static void around_rows(struct vm_file *f)
 {
     uintptr_t phys[4];
 
     model_page = 0;
     model_cached = 1;
-    adopts = adopts_file = adopt_runs = bkl_host_takes = refs = 0;
+    adopts = adopts_file = adopt_runs = refs = 0;
     check(f->around(f, 0, 4, phys, 0) == 4 && phys[0] == MODEL_FRAME && phys[3] == MODEL_FRAME,
           "a fault finds the pages around its own in the cache");
     check(refs == 8, "each with a reference for the file's pages and one for the mapping");
-    check(adopt_runs == 1 && adopts == 4 && adopts_file == 4 && bkl_host_takes == 0 &&
-              file_locked == 0,
-          "and adds them in one run under the file's lock alone");
+    check(adopt_runs == 1 && adopts == 4 && adopts_file == 4 && file_locked == 0,
+          "and adds them in one run under the file's lock");
     model_page = 0;
     model_cached = 0;
     adopts = 0;
@@ -1455,93 +1434,73 @@ static void late_mark_rows(struct vm_file *f)
     model_page = 0;
 }
 
-/** The faults of `unlocked_rows` through `f`, a private mapping, and
- * `shared`, a shared one, of a file whose reads run without the big lock. */
+/** The faults of `disk_fault_rows` through `f`, a private mapping, and
+ * `shared`, a shared one, of one disk file. */
 static void fault_rows(struct vm_file *f, struct vm_file *shared)
 {
     uintptr_t phys = 0;
 
-    bkl_host_free = 1;
-    bkl_host_takes = 0;
     check(f->share(f, 1, &phys) == 1 && phys == MODEL_FRAME && reads == 1 && model_bytes[0] == 0x5a,
-          "a fault without the big lock reads a page that is not in memory");
-    check(adopts == 1 && adopts_file == 1 && bkl_host_takes == 0 && !bkl_held() && file_locked == 0,
-          "and adds it to the file's pages under the file's lock alone, given back");
+          "a fault reads a page that is not in memory");
+    check(adopts == 1 && adopts_file == 1 && file_locked == 0,
+          "and adds it to the file's pages under the file's lock, given back");
     model_page = 0;
     check(f->share(f, 0, &phys) == 1 && phys == MODEL_FRAME && reads == 2,
           "a fault reads another page that is not in memory");
-    check(adopts == 2 && adopts_file == 2 && bkl_host_takes == 0 && file_locked == 0,
-          "and adds it in the same way");
+    check(adopts == 2 && adopts_file == 2 && file_locked == 0, "and adds it in the same way");
     lookups = 0;
     lookups_locked = 0;
     check(shared->share(shared, 1, &phys) == 0 && phys == MODEL_FRAME && refs == 1 && reads == 2,
           "a page in memory is lent with a reference and no read");
-    check(lookups == 1 && lookups_locked == 1 && bkl_host_takes == 0 && file_locked == 0,
-          "under the file's lock alone");
+    check(lookups == 1 && lookups_locked == 1 && file_locked == 0, "under the file's lock");
     cached_fault_row(f);
     around_rows(f);
     late_mark_rows(shared);
-    bkl_host_free = 0;
 }
 
 /**
- * Which mappings' faults run without the big lock (`unlocked`): a regular
- * file's of a type that reads without it, as ext2's do, private or shared,
- * and a file in memory's, and no other type's; and how such a fault reaches
- * a disk file's pages (`filemap_disk_page`). A page not in memory is read
- * under the file's lock and joins the file's pages under that lock alone,
- * as Linux's __filemap_add_folio takes only the mapping's own lock
- * (mm/filemap.c:842-950); a page in memory is lent under the file's lock
- * alone, as Linux's filemap_fault finds and locks a folio with no global
- * lock (mm/filemap.c:3326-3370).
+ * How a fault of a mapping reaches a disk file's pages
+ * (`filemap_disk_page`): a page not in memory is read under the file's lock
+ * and joins the file's pages under that lock, as Linux's
+ * __filemap_add_folio takes only the mapping's own lock
+ * (mm/filemap.c:842-950); a page in memory is lent under the file's lock, as
+ * Linux's filemap_fault finds and locks a folio with no global lock
+ * (mm/filemap.c:3326-3370).
  */
-static void unlocked_rows(void)
+static void disk_fault_rows(void)
 {
-    static struct vfs_type reads_free, reads_locked;
+    static struct vfs_type reads_free;
     static struct shmem sh;
-    struct vfs_mount disk, other;
-    struct open_file ofd, ofd_other;
-    fd_entry_t e, e_other;
-    struct vm_file *f, *shared, *g, *mem;
+    struct vfs_mount disk;
+    struct open_file ofd;
+    fd_entry_t e;
+    struct vm_file *f, *shared, *mem;
 
     model_mount(&disk);
-    model_mount(&other);
     k_memset(&ofd, 0, sizeof(ofd));
-    k_memset(&ofd_other, 0, sizeof(ofd_other));
     k_memset(&e, 0, sizeof(e));
-    k_memset(&e_other, 0, sizeof(e_other));
     reads_free.reads_unlocked = 1;
     disk.type = &reads_free;
-    other.type = &reads_locked;
     ofd.vmnt = &disk;
     ofd.ino = 9;
-    ofd_other.vmnt = &other;
     e.type = FD_TYPE_FILE;
     e.ofd = &ofd;
-    e_other.type = FD_TYPE_FILE;
-    e_other.ofd = &ofd_other;
     f = filemap_private(&e, NULL, 1);
     shared = filemap_disk_shared(&e);
-    g = filemap_new(&e_other);
     mem = filemap_shared(&e, &sh, 0);
-    check(f && shared && g && mem, "each mapping is made");
-    if (!f || !shared || !g || !mem) {
+    check(f && shared && mem, "each mapping is made");
+    if (!f || !shared || !mem) {
         return;
     }
-    check(f->unlocked && shared->unlocked,
-          "a private and a shared mapping of a type that reads without the big lock run "
-          "their faults without it");
-    check(!g->unlocked, "a mapping of another type runs its faults under it");
-    check(mem->unlocked && mem->ends_unlocked && sh.maps == 1,
-          "a mapping of a file in memory runs its faults and its release without it");
+    check(sh.maps == 1, "a mapping of a file in memory is counted in the file");
 
     fault_rows(f, shared);
 
     mem->release(mem);
-    g->release(g);
-    shared->release(shared);
+    model_page = 0;
     f->release(f);
-    check(maps == NULL && dshare_count == 0, "the releases leave no mapping");
+    shared->release(shared);
+    check(maps == NULL && dshare_count == 0, "the release leaves no mapping");
 }
 
 /** The cache lacked the page, and has it now. */
@@ -1771,7 +1730,7 @@ static void reclaim_rows(void)
 }
 
 /** The last mapping of a file goes while a truncation of it sleeps in its
- * unmap with the big lock let go: the record stays until the truncation has
+ * unmap: the record stays until the truncation has
  * done with it, which the address sanitizer judges, and goes with it. */
 static void truncated_record_row(void)
 {
@@ -2819,47 +2778,31 @@ static struct vm_file *stored_file(struct vfs_mount *mnt, struct open_file *ofd,
 }
 
 /**
- * A disk file's mapping is made, stored to and released without the big
- * lock where the file's type writes without it, and its write-back takes
- * the lock where the type does not. The record leaves its bucket before the
- * mapping lets its description go, after which a new file may have the inode
- * number: were it found then, the new file would map the old one's pages.
+ * The release of a disk file's mapping writes its stored pages back. The
+ * record leaves its bucket before the mapping lets its description go, after
+ * which a new file may have the inode number: were it found then, the new
+ * file would map the old one's pages.
  */
-static void unlocked_release_rows(void)
+static void release_rows(void)
 {
-    static const struct vfs_type needs = {.name = "needs"};
     struct vfs_mount mnt;
     struct open_file ofd;
     struct vm_file *f;
-    int i;
 
-    for (i = 0; i < 2; i++) {
-        model_mount(&mnt);
-        mnt.type = i ? &needs : &model_type;
-        k_memset(&ofd, 0, sizeof(ofd));
-        bkl_host_free = 1;
-        bkl_host_takes = 0;
-        f = writeback_file(&mnt, &ofd);
-        if (!f) {
-            bkl_host_free = 0;
-            return;
-        }
-        check(f->ends_unlocked, "a disk file's mapping is released without the big lock");
-        check(bkl_host_takes == i, i ? "a type that needs the big lock opens the writer under it"
-                                     : "a mapping of ext2's is made without the big lock");
-        ends_ofd = &ofd;
-        ends_mapped = -1;
-        bkl_host_takes = 0;
-        vm_file_put(f);
-        vm_file_reap();
-        check(disk_bytes[0] == 0x65 && !bkl_held() && file_locked == 0 &&
-                  (i ? bkl_host_takes > 0 : bkl_host_takes == 0),
-              i ? "and its pages are written back and its writer released under it"
-                : "and written back and released without it");
-        check(ends_mapped == 0, "the record is not found once the description goes");
-        ends_ofd = NULL;
-        bkl_host_free = 0;
+    model_mount(&mnt);
+    k_memset(&ofd, 0, sizeof(ofd));
+    f = writeback_file(&mnt, &ofd);
+    if (!f) {
+        return;
     }
+    ends_ofd = &ofd;
+    ends_mapped = -1;
+    vm_file_put(f);
+    vm_file_reap();
+    check(disk_bytes[0] == 0x65 && file_locked == 0,
+          "the release writes the pages back and lets the file's lock go");
+    check(ends_mapped == 0, "the record is not found once the description goes");
+    ends_ofd = NULL;
 }
 
 /** A file that backs a loop device is not mapped for writing, asked under
@@ -3264,7 +3207,7 @@ int main(int argc, char **argv)
     device_noexec();
     anon_shared_rows();
     disk_stores_rows();
-    unlocked_rows();
+    disk_fault_rows();
     wait_rows();
     reclaim_rows();
     truncated_record_row();
@@ -3287,7 +3230,7 @@ int main(int argc, char **argv)
     evict_in_pass_row();
     bind_rows();
     two_pass_rows();
-    unlocked_release_rows();
+    release_rows();
     loop_rows();
     walk_rows();
     writeback_tail_rows();

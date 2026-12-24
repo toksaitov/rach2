@@ -2388,7 +2388,7 @@ int main(int argc, char **argv)
     CHECK(irq_depth == 0, "the end: the interrupt flag as it was");
     CHECK(!mutex_held(&dev_a->gem.lock) &&
               !mutex_held(&((struct i915_file *)file_a.driver_priv)->lock),
-          "the end: EXECBUFFER2, which runs without the big lock, gave the GEM lock and the "
+          "the end: EXECBUFFER2 gave the GEM lock and the "
           "file's context list lock back");
     printf("%s: %s\n", MODEL_TEST, failures ? "failed" : "ok");
     return failures != 0;

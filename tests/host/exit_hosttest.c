@@ -1,7 +1,7 @@
 /**
  * Drive exit cleanup through a contended close and working-directory release.
  *
- * host-deps: rach2/sys/proc/child_signal.c tests/host/compat/bkl_held.c
+ * host-deps: rach2/sys/proc/child_signal.c
  * host-deps: rach2/sys/proc/proc_hooks.c
  * host-deps: tests/host/compat/tasklist_none.c
  * host-deps: tests/host/compat/proc_children_host.c
@@ -191,19 +191,8 @@ void kirq_restore(uint32_t flags)
     irq_off = flags ? 0 : 1;
 }
 
-/* The times the end let go of the big lock, and whether the signal state's
- * lock is held. */
-static int lock_dropped;
+/* Whether the signal state's lock is held. */
 static int state_locked;
-
-/** Check that the big lock goes, whatever its depth, before any part of the
- * end. */
-int bkl_drop(void)
-{
-    CHECK(irq_off && !thread_released && !dropped, "the big lock goes first, interrupts off");
-    lock_dropped++;
-    return 2;
-}
 
 /** The signal state's lock, under which a process's threads are counted. */
 uint32_t signal_state_lock(void)
@@ -438,7 +427,7 @@ static void run_case(int files, int directory, int has_parent, int32_t status, i
     with_parent = has_parent;
     closed = cwd_released = root_released = adopted = notified = switches = vfork_released = 0;
     thread_released = ref_gets = dropped = loop_drained = irq_off = 0;
-    session_ended = ns_exited = unlisted = lock_dropped = 0;
+    session_ended = ns_exited = unlisted = 0;
     child.pid = 42;
     child.tgid = 42;
     child.tg = &child_group;
@@ -461,7 +450,7 @@ static void run_case(int files, int directory, int has_parent, int32_t status, i
     CHECK(proc_exit_cleanup(status) == 1, "the only thread's end is the process's");
 
     CHECK(switches == files + directory, "every requested wait was reached");
-    CHECK(lock_dropped == 1 && !state_locked, "the end lets go of the big lock once");
+    CHECK(!state_locked, "the end gives the signal state's lock back");
     CHECK(thread_released == 1, "the thread's futexes are released once");
     CHECK(ref_gets == 1, "the processor takes one reference to the record");
     CHECK(dropped == 1, "the address space goes once, at the thread's end");

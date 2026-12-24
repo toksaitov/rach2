@@ -1,8 +1,8 @@
 /*
  * ext2_service_rows.h: rows of ext2_hosttest.c, which includes this file after
  * ext2_pair_rows.h, for the service points of a free of a file's blocks
- * (`ext2_punch`) and of a write of a file and its drains, where the big lock is
- * let go and another process runs: a real competing operation at each one, a
+ * (`ext2_punch`) and of a write of a file and its drains, where another
+ * process may run: a real competing operation at each one, a
  * sync and e2fsck of the device at each one, and a device that fails at one.
  */
 #ifndef EXT2_SERVICE_ROWS_H_

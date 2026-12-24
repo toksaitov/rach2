@@ -63,13 +63,11 @@ static int fine_wakes;
  * until the thread ends its timed wait, as a pass on another processor that
  * holds the run queues' lock between its test and its record does; with
  * `signal_in_wait`, a caught signal is posted at that time. Whether a
- * signal the process acts on is pending, and the big lock's depth and
- * takes. */
+ * signal the process acts on is pending. */
 static int64_t step_after_fire, late_fired;
 static int fire_late;
 static int signal_in_wait;
 static int sig_pending;
-static int bkl_depth, bkl_takes;
 
 /** Count and print a failure when `c` is false. */
 #define CHECK(c, detail)                               \
@@ -296,25 +294,6 @@ int wq_wait_event(wait_queue_t *wq, wq_cond_fn cond, void *arg)
 int signal_pending(void)
 {
     return sig_pending;
-}
-
-/** Whether this processor holds the big lock. */
-int bkl_held(void)
-{
-    return bkl_depth > 0;
-}
-
-/** Take the big lock: count the depth and the take. */
-void bkl_enter(void)
-{
-    bkl_depth++;
-    bkl_takes++;
-}
-
-/** Give the big lock back. */
-void bkl_exit(void)
-{
-    bkl_depth--;
 }
 
 /** No row wakes a queue. */
@@ -659,9 +638,8 @@ static void realtime_steps(void)
  * A caught signal pending when the deadline has come ends the wait with
  * EINTR, not ETIMEDOUT, as Linux's wq_sleep tests signal_pending before the
  * timeout (ipc/mqueue.c): one posted as the timer ends the sleep at its
- * time, and one pending when a wait whose time has passed begins. The wait
- * takes no big lock to judge it. A signal not pending leaves the timeout
- * ETIMEDOUT.
+ * time, and one pending when a wait whose time has passed begins. A
+ * signal not pending leaves the timeout ETIMEDOUT.
  */
 static void signal_rows(void)
 {
@@ -673,9 +651,8 @@ static void signal_rows(void)
     deadline(&w, 101);
     w.q = &q;
     signal_in_wait = 1;
-    bkl_takes = 0;
-    CHECK(mq_sleep(&q, &w) == -EINTR && waits == 1 && bkl_takes == 0,
-          "a signal posted as the timer ends the wait is EINTR, judged without the big lock");
+    CHECK(mq_sleep(&q, &w) == -EINTR && waits == 1,
+          "a signal posted as the timer ends the wait is EINTR");
     fine_wakes = 0;
     mono_phase_ns = 0;
 

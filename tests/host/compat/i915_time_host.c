@@ -14,10 +14,3 @@ __attribute__((weak)) uint64_t arch_cycles(void)
 {
     return 0;
 }
-
-/** Nothing is charged. */
-__attribute__((weak)) uint64_t bkl_tick_charge(int part, uint64_t start)
-{
-    (void)part;
-    return start;
-}

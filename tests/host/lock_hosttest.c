@@ -12,7 +12,7 @@
  * steps the row sets before it. The heap, the wakes and the sleeps check
  * that the list's lock is free when they are called, and the last row runs
  * four host threads on the list at once, which the list's lock alone keeps
- * apart now that the calls run without the big lock.
+ * apart.
  */
 
 #include "fs/lock.c"
@@ -470,7 +470,7 @@ static void *thread_rounds(void *arg)
 
 /**
  * Four threads take and give back flock(2) and OFD locks of one file at
- * once, as the calls do on four processors without the big lock. No two
+ * once, as the calls do on four processors. No two
  * threads hold an exclusive flock(2) lock together, no call fails but by a
  * conflict, no lock is left, and the list's records stay whole for the
  * heap's checker. Without the list's lock in its place the threads lose

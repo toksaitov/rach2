@@ -2027,7 +2027,7 @@ static void keepalive_rows(void)
 /**
  * Check that the retransmission timer keeps the tick count when one call of
  * the timer follows several ticks, as the boot processor's does after ticks
- * that found the big lock held: with a call every fourth tick, the segment
+ * that came with interrupts off: with a call every fourth tick, the segment
  * goes again a timeout after it was sent, and not after a timeout's calls.
  */
 static void skipped_tick_rows(void)

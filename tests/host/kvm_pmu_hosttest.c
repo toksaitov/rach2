@@ -271,7 +271,7 @@ void kvm_queue_exception(struct kvm_vcpu *vcpu, uint8_t nr, int error, uint32_t 
     fault_count++;
 }
 
-/** Record an overflow delivered under the big lock. */
+/** Record an overflow delivered. */
 void kvm_lapic_pmi(struct kvm_vcpu *vcpu)
 {
     (void)vcpu;
@@ -516,7 +516,7 @@ static void intel_switch(void)
               (*reg(FIXED_CTRL) & 0xF0u) == 0xB0u,
           "the exit releases KVM's selectors and keeps the host's field");
     CHECK(v.pmu.global_status == (FIXED_BIT(0) | 1) && pmi_count == before,
-          "exit queues status but does not deliver outside the big lock");
+          "an exit queues the status and delivers nothing");
     kvm_pmu_prepare(&v);
     CHECK(pmi_count == before + 1, "next preparation delivers the pending PMI");
     kvm_pmu_prepare(&v);

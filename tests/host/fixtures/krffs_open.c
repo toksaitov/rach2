@@ -50,8 +50,8 @@ static struct fs_struct dirs;
 #define VFS_IS_DIR(mode) (((mode) & 0170000u) == 0040000u)
 
 /*
- * The model of a walk without the big lock: a type whose names the name cache
- * keeps, which reads without the big lock, and whose links hold their targets
+ * The model of a cached walk: a type whose names the name cache
+ * keeps, and whose links hold their targets
  * when `fast`, as ext2's fast links do. Its nodes are one table, each named in
  * its parent; `refs` counts the walk's holds, which every row gives back.
  * Reading the link `moving` moves the walk sequence, as a chroot by a thread
@@ -204,7 +204,7 @@ static int cache_readlink(struct vfs_mount *mnt, void *node, char *buf, uint32_t
     return ((struct cnode *)node)->target ? cache_target(node, buf, cap) : -EINVAL;
 }
 
-/** A link's target without its lock, for a walk without the big lock: a fast
+/** A link's target without its lock, for a cached walk: a fast
  * link only, -1 for any other. Reading `moving` or `d:` moves the walk
  * sequence, as a change of the root or of a name would. */
 static int cache_readlink_cached(struct vfs_mount *mnt, void *node, char *buf, uint32_t cap)
@@ -398,7 +398,7 @@ int path_buf_set_dir(char *buf, struct vfs_mount *mnt, void *node, const char *b
     return 0;
 }
 
-/** No page keeps a start the walk without the big lock could take. */
+/** No page keeps a start the cached walk could take. */
 int path_buf_start(const char *path, struct vfs_ref *start, const char **rest)
 {
     (void)path;
@@ -565,7 +565,7 @@ static int dcache_lookup_cached(struct vfs_mount *mnt, void *dir, const char *na
     return -EAGAIN;
 }
 
-/** The lookup of a walk without the big lock: the model's names, not held, and
+/** The lookup of a cached walk: the model's names, not held, and
  * none of KRFFS's, which keeps no names in the cache. No name is noted, since
  * every change here moves the places. */
 static int dcache_lookup_rcu(struct vfs_mount *mnt, void *dir, const char *name, void **node,
@@ -620,7 +620,7 @@ static void dcache_count_hits(uint32_t n)
     (void)n;
 }
 
-/* The lock a walk without the big lock reads the table under. */
+/* The lock a cached walk reads the table under. */
 static struct spinlock mount_table_lock = SPINLOCK_INIT;
 
 /** Lock nothing: the rows change the tree of mounts between their calls. */
@@ -690,7 +690,7 @@ int walk_seen_begin(struct walk_seen *s, const struct walk_count *own)
     return 1;
 }
 
-/** Begin a walk under the big lock, which reads the same sequence. */
+/** Begin a full walk, which reads the same sequence. */
 int walk_seen_begin_all(struct walk_seen *s)
 {
     (void)walk_seen_begin(s, NULL);
@@ -1708,7 +1708,7 @@ static void cache_layout(void)
     }
 }
 
-/** Resolve `path` by a walk that never takes the big lock, with a name record
+/** Resolve `path` by a cached walk alone, with a name record
  * when `entry`: 0 with the walk's answer in `out` when it ends on `node` of
  * `mnt`, given back; VFS_CACHED_MISS or another answer otherwise. */
 static int cached_at(const char *path, struct vfs_name **entry, struct vfs_mount *mnt, int node)
@@ -1727,8 +1727,8 @@ static int cached_at(const char *path, struct vfs_name **entry, struct vfs_mount
     return rc;
 }
 
-/** Resolve `path` as a call does that may take the big lock, as `cached_at`
- * says. */
+/** Resolve `path` as a call does, which goes on with a full walk where the
+ * cached one gives up, as `cached_at` says. */
 static int one_at(const char *path, struct vfs_mount *mnt, int node)
 {
     struct vfs_ref out = {NULL, NULL};
@@ -1741,7 +1741,7 @@ static int one_at(const char *path, struct vfs_mount *mnt, int node)
     return rc;
 }
 
-/** Resolve `path` by one walk that begins under the big lock and stays there,
+/** Resolve `path` by a full walk from its start,
  * as `cached_at` says. */
 static int full_at(const char *path, struct vfs_mount *mnt, int node)
 {
@@ -1804,7 +1804,7 @@ static void cached_walks_covered(void)
 }
 
 /**
- * The walk without the big lock, as Linux's walk under RCU (fs/namei.c): it
+ * The cached walk, as Linux's walk under RCU (fs/namei.c): it
  * follows a link whose target the node holds, relative from the link's
  * directory and absolute from the root, as pick_link and nd_jump_root
  * (fs/namei.c:970-1000, 1877-1882), "/" among them, and reads any other link
@@ -1823,7 +1823,7 @@ static void cached_walks_covered(void)
  * reaches, hides the files under it from both walks, whatever the cache held
  * before, as handle_mounts crosses mounts stacked on a mount's root
  * (fs/namei.c:1544) and handle_dots steps into the parent through it
- * (fs/namei.c:2040-2056). The walk that may take the big lock ends where that
+ * (fs/namei.c:2040-2056). A call's walk ends where that
  * one ends, and finishes each path that one gives up. Each row gives back
  * every hold and mount it took.
  */
@@ -1840,15 +1840,14 @@ static void cached_walks(void)
     cache_layout();
     mounts = cache_table;
     mount_slots = C_MOUNTS;
-    check(cached_at("/bin/tool", NULL, &croot, C_TOOL) == 0,
-          "a walk without the big lock finds a file");
+    check(cached_at("/bin/tool", NULL, &croot, C_TOOL) == 0, "a cached walk finds a file");
     cache_holds = 0;
     check(cached_at("/data/pfx/../pfx/dosdevices/c:/win", NULL, &cnamed, C_WIN) == 0 &&
               cache_holds == 1,
           "and holds the last node alone, whatever it came through");
     cache_holds = 0;
     check(one_at("/data/pfx/../pfx/dosdevices/c:/win", &cnamed, C_WIN) == 0 && cache_holds == 1,
-          "and so does the walk that may take the big lock");
+          "and so does a call's walk");
     check(cached_at("/bin/none", NULL, &croot, C_TOOL) == -ENOENT &&
               one_at("/bin/none", &croot, C_TOOL) == -ENOENT,
           "a name that is not there is ENOENT to both");

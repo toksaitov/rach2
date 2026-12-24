@@ -32,8 +32,8 @@
  * its object's `open` hook runs; references held by the walk over a
  * device's objects, and an object whose last put is under way passed over
  * by it and by mmap; events queued, polled, read and left by a closed
- * file; the mode lock a row runs under by its flags, and a big lock
- * inherited from a file-system device node let go for each; unplug; and
+ * file; the mode lock a row runs under by its flags; a call whose copy or
+ * allocation fails; unplug; and
  * kcmp of a dup, a fork's copy and two opens of a node, and its other
  * kinds. Each row that ends with the core's locks free shows that no call
  * left one held or took one twice, which the host's spinlock traps.
@@ -108,43 +108,6 @@ int32_t drm_atomic_queues_start(void)
 /** The commit lock, which the dispatcher takes for a KMS row and the
  * unplug for its mark: counted, so that a row sees it held and let go. */
 static int mode_lock_depth;
-
-/** The big lock, counted the same way (proc/smp.h). */
-static int bkl_depth, bkl_enters;
-
-void bkl_enter(void)
-{
-    bkl_enters++;
-    bkl_depth++;
-}
-
-void bkl_exit(void)
-{
-    bkl_depth--;
-}
-
-int bkl_held(void)
-{
-    return bkl_depth > 0;
-}
-
-/** Drop the whole inherited depth, as the dispatcher does for a row. */
-int bkl_drop(void)
-{
-    int depth = bkl_depth;
-
-    bkl_depth = 0;
-    return depth;
-}
-
-/** Restore the caller's depth after the row, with no lock left by it. */
-void bkl_take(int depth)
-{
-    if (depth) {
-        CHECK("a row left no big lock before restoring its caller", bkl_depth == 0);
-        bkl_depth = depth;
-    }
-}
 
 int32_t drm_modeset_lock(struct drm_device *dev)
 {
@@ -382,18 +345,14 @@ int wq_wait_event(wait_queue_t *wq, wq_cond_fn cond, void *arg)
 /* Run once by the next copy_to_user before it copies: a second reader
  * whose read runs while the first's copy sleeps. */
 static void (*copy_hook)(void);
-/* A row that expects both copies without an inherited big lock. */
-static int copies_unlocked, unlocked_copies, copy_out_fault;
+/* Nonzero to fail the next copies out. */
+static int copy_out_fault;
 
 int copy_to_user(void __user *dst, const void *src, size_t n)
 {
     void (*hook)(void) = copy_hook;
 
     copy_hook = NULL;
-    if (copies_unlocked) {
-        CHECK("copy out without the inherited big lock", bkl_depth == 0);
-        unlocked_copies++;
-    }
     if (hook) {
         hook();
     }
@@ -406,10 +365,6 @@ int copy_to_user(void __user *dst, const void *src, size_t n)
 
 int copy_from_user(void *dst, const void __user *src, size_t n)
 {
-    if (copies_unlocked) {
-        CHECK("copy in without the inherited big lock", bkl_depth == 0);
-        unlocked_copies++;
-    }
     if ((uintptr_t)src < 4096) {
         return -1;
     }
@@ -648,15 +603,14 @@ void krandom_bytes(void *buf, uint32_t n)
     }
 FOREIGN(drm_prime_handle_to_fd_ioctl)
 FOREIGN(drm_prime_fd_to_handle_ioctl)
-static int core_mode_big, core_mode_held;
+static int core_mode_held;
 
-/** Record the core KMS row's locks; this model has no mode objects. */
+/** Record the core KMS row's mode lock; this model has no mode objects. */
 int32_t drm_mode_getresources(struct drm_device *dev, void *data, struct drm_file *file)
 {
     (void)dev;
     (void)data;
     (void)file;
-    core_mode_big = bkl_depth;
     core_mode_held = mode_lock_depth;
     return -EOPNOTSUPP;
 }
@@ -699,15 +653,7 @@ FOREIGN(drm_syncobj_destroy_ioctl)
 FOREIGN(drm_syncobj_handle_to_fd_ioctl)
 FOREIGN(drm_syncobj_fd_to_handle_ioctl)
 FOREIGN(drm_syncobj_transfer_ioctl)
-/** A syncobj wait's model records the lock its dispatcher passed it. */
-int32_t drm_syncobj_wait_ioctl(struct drm_device *dev, void *data, struct drm_file *file)
-{
-    (void)dev;
-    (void)data;
-    (void)file;
-    CHECK("SYNCOBJ_WAIT runs without the big lock", bkl_depth == 0);
-    return -EOPNOTSUPP;
-}
+FOREIGN(drm_syncobj_wait_ioctl)
 FOREIGN(drm_syncobj_timeline_wait_ioctl)
 FOREIGN(drm_syncobj_eventfd_ioctl)
 FOREIGN(drm_syncobj_reset_ioctl)
@@ -760,24 +706,22 @@ static int32_t fake_echo(struct drm_device *dev, void *data, struct drm_file *fi
     return 0;
 }
 
-/* What a row's handler found held: the big lock's and the mode lock's
- * depths. */
+/* What a row's handler found held: the mode lock's depth. */
 struct fake_locks {
-    uint32_t big, mode;
+    uint32_t mode;
 };
 
 #define FAKE_IOCTL_RENDER DRM_IOWR(DRM_COMMAND_BASE + 1, struct fake_locks)
 #define FAKE_IOCTL_KMS    DRM_IOR(DRM_COMMAND_BASE + 2, struct fake_locks)
 #define FAKE_IOCTL_READ   DRM_IOR(DRM_COMMAND_BASE + 3, struct fake_locks)
 
-/** A row that reports the locks it runs under. */
+/** A row that reports the lock it runs under. */
 static int32_t fake_locks(struct drm_device *dev, void *data, struct drm_file *file)
 {
     struct fake_locks *l = (struct fake_locks *)data;
 
     (void)dev;
     (void)file;
-    l->big = (uint32_t)bkl_depth;
     l->mode = (uint32_t)mode_lock_depth;
     return 0;
 }
@@ -1009,7 +953,7 @@ static void test_identity(void)
     struct drm_stats st;
     struct drm_set_version sv;
     char name[4], date[16], desc[64], uniq[32];
-    int opened = opens, closed = postcloses; /* test_inherited's come first */
+    int opened = opens, closed = postcloses; /* test_failures' come first */
     int lastcloses = client_lastcloses;
 
     CHECK("open card0", open_node("dri/card0", &user_a, 0, &card) == 0);
@@ -1194,7 +1138,7 @@ static void test_dispatch(void)
 }
 
 /**
- * The locks a row runs under: the big lock for none; the mode lock across a
+ * The lock a row runs under: none for a render row; the mode lock across a
  * DRM_MODESET_LOCK row, the core's and a driver's; the master rule's check
  * before the mode lock is asked for; and on an unplugged device the row
  * refused with the mode lock let go.
@@ -1207,9 +1151,8 @@ static void test_locks(void)
     open_node("dri/card0", &user_a, 0, &card);
     open_node("dri/renderD128", &user_b, 0, &render);
     open_node("dri/card0", &user_b, 0, &other);
-    bkl_enters = 0;
-    CHECK("locks: a render row runs under neither",
-          ioc(&render, &user_b, FAKE_IOCTL_RENDER, &l) == 0 && l.big == 0 && l.mode == 0);
+    CHECK("locks: a render row runs without the mode lock",
+          ioc(&render, &user_b, FAKE_IOCTL_RENDER, &l) == 0 && l.mode == 0);
     {
         struct drm_syncobj_wait wait;
 
@@ -1217,78 +1160,59 @@ static void test_locks(void)
         CHECK("locks: a syncobj wait reaches its handler",
               ioc(&render, &user_b, DRM_IOCTL_SYNCOBJ_WAIT, &wait) == -EOPNOTSUPP);
     }
-    CHECK("locks: a KMS read runs under the mode lock alone",
-          ioc(&card, &user_a, FAKE_IOCTL_READ, &l) == 0 && l.big == 0 && l.mode == 1);
+    CHECK("locks: a KMS read runs under the mode lock",
+          ioc(&card, &user_a, FAKE_IOCTL_READ, &l) == 0 && l.mode == 1);
     {
         struct drm_mode_card_res res;
 
         k_memset(&res, 0, sizeof(res));
-        CHECK("locks: a core KMS row runs under the mode lock alone",
+        CHECK("locks: a core KMS row runs under the mode lock",
               ioc(&card, &user_a, DRM_IOCTL_MODE_GETRESOURCES, &res) == -EOPNOTSUPP &&
-                  core_mode_big == 0 && core_mode_held == 1);
+                  core_mode_held == 1);
     }
-    CHECK("locks: ATOMIC's row runs under the mode lock alone",
-          ioc(&card, &user_a, FAKE_IOCTL_KMS, &l) == 0 && l.big == 0 && l.mode == 1);
+    CHECK("locks: ATOMIC's row runs under the mode lock",
+          ioc(&card, &user_a, FAKE_IOCTL_KMS, &l) == 0 && l.mode == 1);
     CHECK("locks: the master rule refuses a client before the mode lock",
           ioc(&other, &user_b, FAKE_IOCTL_KMS, &l) == -EACCES);
-    CHECK("locks: no row took the big lock", bkl_enters == 0);
     fake_dev.unplugged = 1;
     CHECK("locks: an unplugged device refuses a KMS row",
           ioc(&card, &user_a, FAKE_IOCTL_READ, &l) == -ENODEV);
     fake_dev.unplugged = 0;
-    CHECK("locks: every row let both locks go", bkl_depth == 0 && mode_lock_depth == 0);
+    CHECK("locks: every row let the mode lock go", mode_lock_depth == 0);
     close_node(&other);
     close_node(&render);
     close_node(&card);
 }
 
-/**
- * A traced entry or a kernel caller can enter with a big lock. The
- * dispatcher gives that whole depth back across the copies and the handler,
- * including failures, and restores it before returning to the caller.
- * `drm-core inherited` runs these rows alone after the device setup.
- */
-static void test_inherited(void)
+/** A call whose copy in, copy out or allocation fails answers the error with
+ * no lock kept, and a call after it succeeds. */
+static void test_failures(void)
 {
     fd_entry_t card, render, other;
     struct fake_locks l;
-    int depth;
 
     open_node("dri/card0", &user_a, 0, &card);
     open_node("dri/renderD128", &user_b, 0, &render);
     open_node("dri/card0", &user_b, 0, &other);
     k_memset(&l, 0, sizeof(l));
-    for (depth = 1; depth <= 2; depth++) {
-        bkl_depth = depth;
-        copies_unlocked = 1;
-        unlocked_copies = 0;
-        CHECK("inherited: render row and both copies without the big lock",
-              ioc(&render, &user_b, FAKE_IOCTL_RENDER, &l) == 0 && l.big == 0 && l.mode == 0 &&
-                  unlocked_copies == 2 && bkl_depth == depth);
-        CHECK("inherited: copy-in failure restores the whole depth",
-              ioc(&render, &user_b, FAKE_IOCTL_RENDER, (void *)16) == -EFAULT &&
-                  bkl_depth == depth);
-        copy_out_fault = 1;
-        CHECK("inherited: copy-out failure restores the whole depth",
-              ioc(&render, &user_b, FAKE_IOCTL_RENDER, &l) == -EFAULT && bkl_depth == depth);
-        copy_out_fault = 0;
-        kheap_host_largest = DRM_IOCTL_STACK;
-        CHECK(
-            "inherited: allocation failure restores the whole depth",
-            ioc(&render, &user_b,
-                UAPI_IOC(UAPI_IOC_READ, DRM_IOCTL_BASE, DRM_COMMAND_BASE + 1, DRM_IOCTL_STACK + 1),
-                &l) == -ENOMEM &&
-                bkl_depth == depth);
-        kheap_host_largest = 0;
-        CHECK("inherited: a KMS row runs under the mode lock alone",
-              ioc(&card, &user_a, FAKE_IOCTL_KMS, &l) == 0 && l.big == 0 && l.mode == 1 &&
-                  bkl_depth == depth && mode_lock_depth == 0);
-        CHECK("inherited: permission failure restores the whole depth",
-              ioc(&other, &user_b, FAKE_IOCTL_KMS, &l) == -EACCES && bkl_depth == depth &&
-                  mode_lock_depth == 0);
-        copies_unlocked = 0;
-        bkl_depth = 0;
-    }
+    CHECK("failures: a copy in that fails is EFAULT",
+          ioc(&render, &user_b, FAKE_IOCTL_RENDER, (void *)16) == -EFAULT);
+    copy_out_fault = 1;
+    CHECK("failures: a copy out that fails is EFAULT",
+          ioc(&render, &user_b, FAKE_IOCTL_RENDER, &l) == -EFAULT);
+    CHECK("failures: and so it is after a KMS row, with the mode lock let go",
+          ioc(&card, &user_a, FAKE_IOCTL_KMS, &l) == -EFAULT && mode_lock_depth == 0);
+    copy_out_fault = 0;
+    kheap_host_largest = DRM_IOCTL_STACK;
+    CHECK("failures: a record the heap has no room for is ENOMEM",
+          ioc(&render, &user_b,
+              UAPI_IOC(UAPI_IOC_READ, DRM_IOCTL_BASE, DRM_COMMAND_BASE + 1, DRM_IOCTL_STACK + 1),
+              &l) == -ENOMEM);
+    kheap_host_largest = 0;
+    CHECK("failures: a caller that is not master is EACCES, with the mode lock let go",
+          ioc(&other, &user_b, FAKE_IOCTL_KMS, &l) == -EACCES && mode_lock_depth == 0);
+    CHECK("failures: a call after them succeeds",
+          ioc(&render, &user_b, FAKE_IOCTL_RENDER, &l) == 0 && l.mode == 0);
     close_node(&other);
     close_node(&render);
     close_node(&card);
@@ -2145,15 +2069,7 @@ int main(int argc, char **argv)
         printf("drm-core-test: mmap-space: ok\n");
         return 0;
     }
-    test_inherited();
-    if (argc == 2 && strcmp(argv[1], "inherited") == 0) {
-        if (fails) {
-            printf("drm-core-test: inherited: %d failed\n", fails);
-            return 1;
-        }
-        printf("drm-core-test: inherited: ok\n");
-        return 0;
-    }
+    test_failures();
     test_identity();
     test_caps();
     test_dispatch();
@@ -2172,7 +2088,7 @@ int main(int argc, char **argv)
     test_read_race();
     test_unplug();
     test_kcmp();
-    CHECK("the end: the big lock and the mode lock let go", bkl_depth == 0 && mode_lock_depth == 0);
+    CHECK("the end: the mode lock let go", mode_lock_depth == 0);
     if (fails) {
         printf("drm-core-test: %d failed\n", fails);
         return 1;

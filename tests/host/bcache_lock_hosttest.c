@@ -1,7 +1,7 @@
 /*
  * bcache_lock_hosttest.c: the buffer cache's write side under its own lock,
  * with host threads that dirty, write, sync, reserve and shrink one
- * device's buffers at once and no big lock anywhere.
+ * device's buffers at once.
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/host_threads.c tests/host/compat/psi_none.c
@@ -11,9 +11,8 @@
  * The test includes rach2/sys/fs/bcache.c whole, with `current_proc` a
  * thread's own process, the spinlock an atomic exchange, the mutex an
  * atomic owner that a waiter yields the processor for, and a sleep a loop
- * that yields until its condition holds. The big lock is gone: `bkl_held`
- * answers no, and a take of it fails the row, since a write that does not
- * fail never takes it. The device keeps its blocks in memory and yields
+ * that yields until its condition holds. The device keeps its blocks in
+ * memory and yields
  * inside every request, as a disk's sleep lets other callers run, and in
  * its test of a block written last, which every walk of the dirty lists
  * makes for the blocks it passes, as another processor runs while a walk
@@ -31,8 +30,7 @@
  * empty and whole.
  *
  * Run with RACH2_BCACHE_NO_WB set in the environment, the mutex does
- * nothing, which is the cache with the big lock taken out and no lock in
- * its place: the rows then fail, which shows that they reach what the lock
+ * nothing: the rows then fail, which shows that they reach what the lock
  * guards, and a walk of a dirty list whose links another thread broke goes
  * round it until the count of blocks a step's walks pass stops the test.
  */
@@ -259,25 +257,6 @@ int kirq_enabled(void)
 {
     return !irqs_off;
 }
-
-/* The takes of the big lock, which no row may make. */
-static int big_takes;
-
-/** The big lock, which no caller holds. */
-int bkl_held(void)
-{
-    return 0;
-}
-
-/** A take of the big lock: counted, for the rows to fail. */
-void bkl_enter(void)
-{
-    __atomic_add_fetch(&big_takes, 1, __ATOMIC_SEQ_CST);
-}
-
-/** Give back a take of the big lock. */
-void bkl_exit(void)
-{}
 
 /* The failed writes the cache records, which no row makes. */
 static int device_failures;
@@ -743,7 +722,7 @@ static void lists_whole(const char *row)
  * Run a row of `n` threads, each of `roles[i]`, `steps` steps, writers on
  * the blocks [first, first + count). Then, with one thread, sync once more
  * and check that every block's last version is on the device, the lists are
- * whole and empty, and no write was torn and none took the big lock.
+ * whole and empty, and no write was torn.
  */
 static void run_row(const char *row, int n, const int *roles, uint32_t first, uint32_t count,
                     int steps)
@@ -776,7 +755,7 @@ static void run_row(const char *row, int n, const int *roles, uint32_t first, ui
     lists_whole(row);
     CHECK(ndirty == 0, "and the last sync leaves nothing dirty");
     CHECK(torn_writes == 0, "no write carries a block being changed");
-    CHECK(big_takes == 0 && device_failures == 0, "no step takes the big lock or fails a write");
+    CHECK(device_failures == 0, "no step fails a write");
     printf("bcache_lock_hosttest: %s: %d threads, %d steps each\n", row, n, steps);
 }
 

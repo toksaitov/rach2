@@ -370,53 +370,6 @@ void smp_kernel_flush(uintptr_t start, uintptr_t end)
     kernel_flushes++;
 }
 
-/* Set by a row that calls as a caller without the big lock does, as munmap
- * and madvise do, and the depth of the code's own takes meanwhile. */
-static int model_bkl_free, model_bkl_depth;
-
-/** Whether the test holds the big lock: always, as the kernel under it,
- * unless a row reports it free and the code has not taken it. */
-int bkl_held(void)
-{
-    return !model_bkl_free || model_bkl_depth > 0;
-}
-
-/** Take the big lock: counted while a row reports it free. */
-void bkl_enter(void)
-{
-    if (model_bkl_free) {
-        model_bkl_depth++;
-    }
-}
-
-/** Give back a take of the big lock. */
-void bkl_exit(void)
-{
-    if (model_bkl_free) {
-        model_bkl_depth--;
-    }
-}
-
-/** 0: no other processor waits for the big lock here. */
-int bkl_pause(void)
-{
-    return 0;
-}
-
-/** Nothing: `bkl_pause` lets nothing go. */
-void bkl_resume(int depth)
-{
-    (void)depth;
-}
-
-/** No hold of the big lock is measured here, so no scope is named. */
-const char *bkl_mem_scope(int kind, const char *site)
-{
-    (void)kind;
-    (void)site;
-    return NULL;
-}
-
 /* Set by a row whose counts went below zero, as the debug kernel stops. */
 static int model_rss_below;
 
@@ -753,18 +706,6 @@ static unsigned int model_give_ways;
 void sched_give_way(void)
 {
     model_give_ways++;
-}
-
-/** No other thread waits for the big lock in the model, and no background
- * reclaimer runs: nothing. */
-void bkl_mem_break(void)
-{}
-
-/** No hold of the big lock is timed in the model, so no walk or scan stops
- * for one. */
-uint32_t bkl_hold_us(void)
-{
-    return 0;
 }
 
 /** Release the files whose last region went, as mm.c's does with no lock

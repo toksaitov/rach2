@@ -5,8 +5,8 @@
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  *
- * The loop is the kernel's; the interrupt flag, the big lock, the delivery
- * of signals and the rseq update are the test's. Its delivery takes
+ * The loop is the kernel's; the interrupt flag, the delivery of signals and
+ * the rseq update are the test's. Its delivery takes
  * SIGKILL first and otherwise gives the lowest deliverable signal a handler
  * frame and blocks it, and it computes the signal-work flag (`sig_woken`)
  * after each call as the kernel's `signal_recalc` does. A post from another
@@ -26,8 +26,6 @@ static int failures;
 
 /* The modeled interrupt flag, 1 when interrupts are on. */
 static int irq_on;
-/* The modeled big lock's depth. */
-static int bkl_depth;
 
 /* Where a row posts its signal from another processor: nowhere, during a
  * handler frame's copy, or during the rseq area's. */
@@ -65,18 +63,6 @@ uint32_t kirq_save(void)
 void kirq_restore(uint32_t flags)
 {
     irq_on = (flags & 0x200u) != 0;
-}
-
-/** Take the modeled big lock. */
-void bkl_enter(void)
-{
-    bkl_depth++;
-}
-
-/** Give the modeled big lock back. */
-void bkl_exit(void)
-{
-    bkl_depth--;
 }
 
 /** No datagram waits in these rows. */
@@ -150,7 +136,7 @@ void deliver_signals(isr_params_t *tf)
     int signo;
 
     (void)tf;
-    check(irq_on && bkl_depth == 0, "delivery runs with interrupts on and without the big lock");
+    check(irq_on, "delivery runs with interrupts on");
     if (++deliveries > 16) {
         check(0, "the return's loop ends");
         thread.sig_pending = 0;
@@ -189,8 +175,7 @@ void deliver_signals(isr_params_t *tf)
 void rseq_return(isr_params_t *params)
 {
     (void)params;
-    check(irq_on && bkl_depth == 0,
-          "the rseq area is written with interrupts on and without the big lock");
+    check(irq_on, "the rseq area is written with interrupts on");
     if (!thread.rseq_notify) {
         return;
     }
@@ -209,7 +194,6 @@ static void setup(enum post_at at, int signo)
     k_memset(&thread, 0, sizeof(thread));
     k_memset(&frame, 0, sizeof(frame));
     irq_on = 0;
-    bkl_depth = 0;
     post_at = at;
     post_signo = signo;
     deliveries = 0;
@@ -218,37 +202,28 @@ static void setup(enum post_at at, int signo)
     rseq_writes = 0;
 }
 
-/** Return to user mode as `isr_leave` does for an entry that ran without
- * the big lock, or with it when `locked` is set, and check what every return
+/** Return to user mode as `isr_leave` does, and check what every return
  * leaves. */
-static void leave_from(int locked)
+static void leave(void)
 {
-    bkl_depth = locked;
-    isr_leave_work(&frame, &thread, locked);
+    isr_leave_work(&frame, &thread, 0);
     check(!irq_on, "the return ends with interrupts off");
-    check(bkl_depth == 0, "the return gives the lock back");
     check(thread.in_syscall == 0, "the return puts the call mark back");
 }
 
-/** `leave_from` for an entry that ran without the big lock. */
-static void leave(void)
-{
-    leave_from(0);
-}
-
-/** An entry that took the big lock gives it back before its signals and its
- * rseq area, and at its end when it has neither. */
-static void lock_rows(void)
+/** A return does its signals and its rseq area together, and neither when it
+ * has only a switch to make. */
+static void work_rows(void)
 {
     setup(POST_NONE, 0);
     thread.rseq_notify = 1;
     post(SIGUSR1);
-    leave_from(1);
-    check(nframes == 1 && rseq_writes == 1, "an entry under the lock does its return's work");
+    leave();
+    check(nframes == 1 && rseq_writes == 1, "a return does its signal's and its rseq area's work");
 
     setup(POST_NONE, 0);
     proc_work_set(&thread, WORK_RESCHED);
-    leave_from(1);
+    leave();
     check(deliveries == 0 && rseq_writes == 0, "a return with no signal work delivers none");
 }
 
@@ -327,7 +302,7 @@ static void trace_rows(void)
 
 int main(void)
 {
-    lock_rows();
+    work_rows();
     kill_rows();
     frame_rows();
     trace_rows();

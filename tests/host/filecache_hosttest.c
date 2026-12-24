@@ -5,7 +5,6 @@
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/spinlock_host.c
- * host-deps: tests/host/compat/bkl_none.c
  *
  * filecache.c is included whole, so that a row calls `fc_new` and
  * `fc_insert` as `fc_store` does. The frames are a table of host pages with
@@ -190,14 +189,6 @@ int mem_frame_low(uintptr_t phys)
 {
     (void)phys;
     return 0;
-}
-
-/** No hold of the big lock is timed, so no part of one is named. */
-const char *bkl_mem_scope(int kind, const char *site)
-{
-    (void)kind;
-    (void)site;
-    return NULL;
 }
 
 /** Pressure stall information is not the rows' concern. */

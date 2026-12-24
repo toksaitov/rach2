@@ -189,7 +189,7 @@ static int failures, masked, saves;
 static int audio_copy_fails, audio_writes;
 static int completion, immediate, waits;
 static uint32_t completion_error; /* the pending error the handshake's end records */
-static int judged_blocked, judged_locked, big_lock, blocked_masked, sleeps, cut_short;
+static int judged_blocked, blocked_masked, sleeps, cut_short;
 static uint64_t blocked_until;
 static int post_at_block, wake_at_deadline, tick_signals, wake_unacted;
 static int state_at_unmask = -1, unblocked_unmasks;
@@ -945,10 +945,8 @@ static int ignored;
  * sleep acts on, or with one it ignores (`ignored`), which is dropped and the
  * flag cleared; a clear flag is no signal. The sleep asks with interrupts
  * masked and the thread blocked, which `judged_blocked` keeps of the first
- * question that finds the flag set, and without the big lock but on a CPU
- * clock, whose readings hold it, which `judged_locked` keeps. With
- * `signal_moves_ns`, a question that finds a signal moves the clock on by that
- * much, once.
+ * question that finds the flag set. With `signal_moves_ns`, a question that
+ * finds a signal moves the clock on by that much, once.
  */
 int signal_pending(void)
 {
@@ -957,7 +955,6 @@ int signal_pending(void)
     }
     if (judged_blocked < 0) {
         judged_blocked = masked && proc.state == PROC_BLOCKED;
-        judged_locked = big_lock > 0;
     }
     if (ignored) {
         ignored = 0;
@@ -1240,7 +1237,7 @@ static int remainder_untouched(void)
  * wait out its whole deadline with the signal already there. What says the
  * two are one step is that the process is already BLOCKED when the mask is
  * lifted before the yield. A signal found there is judged with the mask
- * lifted, under the big lock, which a sleep that finds none does not take.
+ * lifted.
  * The halt after a yield that ran nothing is masked too, so the tick that
  * ends it is not lost. The count the kernel keeps of the sleeps a signal cut
  * short rises only for one that ended early.
@@ -1274,8 +1271,7 @@ static void sleeps_masked(void)
     model_at(2000);
     proc.sig_woken = 1;
     CHECK(sleep_call(&p) == -EINTR, "a signal already there ends the sleep at once");
-    CHECK(judged_blocked == 1 && !judged_locked,
-          "the signal is judged masked, without the big lock, the sleeper blocked already");
+    CHECK(judged_blocked == 1, "the signal is judged masked, the sleeper blocked already");
     CHECK(sleeps == 0, "with no yield");
     CHECK(cut_short == 1, "and the count of sleeps a signal cut short rises");
     rem = remainder();
@@ -2658,28 +2654,6 @@ int ip_loop_drain_from(int from)
 {
     (void)from;
     return 0;
-}
-
-int bkl_held(void)
-{
-    return 0;
-}
-
-int bkl_try_enter(void)
-{
-    return 0;
-}
-
-/** The big lock, which a CPU clock's reading (`clock_get`) takes: one
- * thread. */
-void bkl_enter(void)
-{
-    big_lock++;
-}
-
-void bkl_exit(void)
-{
-    big_lock--;
 }
 
 int main(int argc, char **argv)

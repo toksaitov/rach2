@@ -9,7 +9,6 @@
  * host-deps: tests/host/compat/hrtimer_host.c
  * host-deps: tests/host/compat/work_host.c
  * host-deps: tests/host/compat/tick_none.c
- * host-deps: tests/host/compat/bkl_none.c
  *
  * A fake device has two CRTCs, each with a primary plane of XRGB8888, and a
  * virtual connector, connected, with 1280x800 preferred, 1024x768 and
@@ -47,7 +46,8 @@
  * framebuffer that goes with its device is forgotten once and not drawn on
  * again, and the next device is set at once; a master that comes while
  * the console waits for the commit lock keeps the screen; a device that
- * leaves while the console's commit sleeps leaves it no buffer; a second
+ * leaves while the console's commit sleeps waits for it and leaves the
+ * console no buffer; a second
  * connector through the first's encoder is left out of the console's
  * placement, which lights the first, and a third whose encoder reaches
  * only the first CRTC moves the first to the second, so that both are lit;
@@ -293,7 +293,8 @@ static struct drm_mode_config *mc = &dev.mode_config;
 #define VRAM_STEP 16u
 static uint8_t vram[MAX_GEM * VRAM_STEP + 1280u * 800u * 4u];
 static int next_gem, dumb_creates, intrude, unmapped, plane_updates;
-static int leave_in_update; /* the device leaves in the next plane update */
+static int leave_in_update; /* the device would leave in the next plane update */
+static int leave_waits;     /* and waits there for the console's lock */
 static int fail_checks;     /* the plane checks still to fail, -ENOMEM each */
 
 /* The pages behind every buffer, as the `page` hook gives them: 4 MiB,
@@ -361,8 +362,9 @@ static int detect(struct drm_connector *c, int force)
 }
 
 /** A dumb buffer: a model object with the test's `vmap`, a row of `width`
- * pixels of 4 bytes. With `intrude` set, a master comes meanwhile, as one
- * may while the console's commit sleeps. */
+ * pixels of 4 bytes. With `intrude` set, a newcomer gets the role
+ * meanwhile, as one may while the console's commit sleeps, and its call
+ * waits for the console's lock. */
 static int32_t fake_dumb_create(struct drm_file *file, struct drm_device *d,
                                 struct drm_mode_create_dumb *args)
 {
@@ -377,9 +379,7 @@ static int32_t fake_dumb_create(struct drm_file *file, struct drm_device *d,
     args->handle = gem_new(file, i, args->size);
     if (intrude) {
         intrude = 0;
-        file_open(&fc, &dev);
-        dev.open_count++;
-        drm_master_open(&fc);
+        dev.master = &fc;
     }
     return 0;
 }
@@ -398,7 +398,8 @@ static int32_t fake_plane_check(struct drm_plane *plane, struct drm_atomic_state
 }
 
 /** Count the plane's updates, which a flush is. With `leave_in_update`
- * set, the device leaves meanwhile, as it may while a commit sleeps. */
+ * set, note whether a device that leaves meanwhile, as it may while a
+ * commit sleeps, would wait for the console's lock. */
 static void fake_plane_update(struct drm_plane *plane, struct drm_atomic_state *state)
 {
     (void)plane;
@@ -406,7 +407,7 @@ static void fake_plane_update(struct drm_plane *plane, struct drm_atomic_state *
     plane_updates++;
     if (leave_in_update) {
         leave_in_update = 0;
-        drm_client_dev_unregister(&dev);
+        leave_waits = !mutex_trylock(&con_lock);
     }
 }
 
@@ -611,6 +612,9 @@ static void row_intruder(void)
     open_as_self(&fa);
     intrude = 1;
     file_close(&fa);
+    CHECK(!intrude && dev.master == &fc, "the newcomer has the role before the commit ends");
+    dev.master = NULL;
+    open_as_self(&fc); /* the newcomer's call, now that the console's lock is free */
     CHECK(dev.master == &fc && con.handed, "the newcomer holds the screen");
     CHECK(attaches == 2 && kd_unholds == 2 && kd_holds == 3,
           "the console neither draws nor gives the keyboard back meanwhile");
@@ -992,7 +996,7 @@ static int lock_other;
 /** Whether `arg`, a mutex, is free of this thread and the row's other. */
 static int mutex_free_model(void *arg)
 {
-    return !lock_other && ((struct mutex *)arg)->owner == 0;
+    return !(lock_other && arg == &dev.mode_lock) && ((struct mutex *)arg)->owner == 0;
 }
 
 /** Make `m` free. */
@@ -1003,7 +1007,8 @@ void mutex_init_key(struct mutex *m, const char *name, const struct lockdep_key 
     m->owner = 0;
 }
 
-/** Take `m`, waiting through the model while the row's other holds it. */
+/** Take `m`, waiting through the model while the row's other holds it: the
+ * commit lock alone, since the console holds its own over the wait. */
 void mutex_lock(struct mutex *m)
 {
     if (!mutex_free_model(m)) {
@@ -1043,14 +1048,15 @@ int mutex_held(const struct mutex *m)
     return m->owner != 0;
 }
 
-/** While the console waits for the commit lock, a master comes and the
- * lock is let go. */
+/** While the console waits for the commit lock, a newcomer gets the role,
+ * whose call then waits for the console's lock, and the commit lock is let
+ * go. */
 static void lock_wait_master(wq_cond_fn cond, void *arg)
 {
     (void)cond;
     (void)arg;
     model_wait = NULL;
-    open_as_self(&fc);
+    dev.master = &fc;
     lock_other = 0;
 }
 
@@ -1071,8 +1077,11 @@ static void row_late_master(void)
     model_wait = lock_wait_master;
     dev.open_count--;
     drm_client_dev_lastclose(&dev);
+    CHECK(!lock_other && plane_updates == p, "the console waited, and commits nothing");
+    dev.master = NULL;
+    open_as_self(&fc); /* the newcomer's call, now that the console's lock is free */
     return_comes();
-    CHECK(dev.master == &fc && con.handed && !lock_other && !mutex_held(&dev.mode_lock),
+    CHECK(dev.master == &fc && con.handed && !mutex_held(&dev.mode_lock),
           "the newcomer holds the screen");
     CHECK(plane_updates == p && dumb_creates == c && attaches == a,
           "the console neither commits nor draws over the newcomer");
@@ -1184,17 +1193,20 @@ static void row_return_waits(void)
 }
 
 /** The device leaves while the console's commit on the buffer it has
- * sleeps: the console keeps no buffer of it, and the next register makes
- * its own. */
+ * sleeps: it waits for the commit, the console then keeps no buffer of it,
+ * and the next register makes its own. */
 static void row_leave_in_commit(void)
 {
     int c = dumb_creates;
 
     CHECK(con.dev == &dev && con.fb && !con.handed, "the console has the screen");
     leave_in_update = 1;
+    leave_waits = 0;
     drm_client_dev_hotplug(&dev);
-    CHECK(!leave_in_update && !con.dev && !con.fb && !con.obj && dev.refs == 0,
-          "the device leaves in the commit, and the console keeps no buffer");
+    CHECK(!leave_in_update && leave_waits, "a device that leaves waits for the commit");
+    drm_client_dev_unregister(&dev);
+    CHECK(!con.dev && !con.fb && !con.obj && dev.refs == 0,
+          "the device leaves, and the console keeps no buffer");
     drm_client_dev_register(&dev);
     CHECK(con.fb && con.on_buffer && dumb_creates == c + 1, "the next register makes its own");
     drm_client_dev_unregister(&dev);

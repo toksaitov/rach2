@@ -47,8 +47,7 @@
  * model can hold one word's page away until a fault brings it in, as a page
  * never touched would be, and the call must let its locks go, bring the
  * page in and start again. The model's spinlocks trap when taken twice and
- * note a second lock taken below the first one's address. No call here takes
- * the big lock, which the model does not have.
+ * note a second lock taken below the first one's address.
  */
 #include "proc/futex.c"
 

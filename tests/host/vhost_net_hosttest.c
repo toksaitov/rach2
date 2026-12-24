@@ -8,8 +8,8 @@
  * another thread's request while VHOST_RESET_OWNER waits for the thread's
  * refill, and one that takes the tap away while the thread gives it a
  * frame. The stand-ins check that each page of the guest's memory is looked
- * up under the device's spinlock, that a frame goes to the stack without
- * it, in the device's turn, and that only a refill has the big lock.
+ * up under the device's spinlock, and that a frame goes to the stack, and a
+ * refill is made, without it, in the device's turn.
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/spinlock_host.c
@@ -97,7 +97,6 @@ static struct {
     uint8_t inject[2048];      /* the last frame given to the stack */
     uint8_t queue[4][64];      /* frames waiting in the tap, 60 bytes each */
     int queued;
-    int big;                      /* the thread's depth of the big lock */
     void (*in_inject)(void);      /* runs once as the stack takes a frame */
     int unlocked, locked, unheld; /* uses of a page, a tap and a pin out of turn */
 } k;
@@ -226,18 +225,6 @@ int tap_backend_set(struct tap *t, struct tap_backend *b)
     return 0;
 }
 
-/** The thread takes the big lock. */
-void bkl_enter(void)
-{
-    k.big++;
-}
-
-/** The thread gives the big lock back. */
-void bkl_exit(void)
-{
-    k.big--;
-}
-
 /** Offer the frames waiting in the tap to its backend, in order. */
 void tap_backend_drain(struct tap *t)
 {
@@ -253,7 +240,7 @@ int32_t tap_inject(struct tap *t, const uint8_t *frame, uint32_t len)
     void (*hook)(void) = k.in_inject;
 
     (void)t;
-    if (k.big || host_spin_held || !in_turn()) {
+    if (host_spin_held || !in_turn()) {
         k.locked++;
     }
     k.in_inject = 0;
@@ -405,7 +392,7 @@ uintptr_t pin_phys(const struct pin *pin, uint32_t i)
 int pin_refill(struct pin *pin, uint32_t i)
 {
     k.refills++;
-    if (k.big != 1 || host_spin_held || !in_turn()) {
+    if (host_spin_held || !in_turn()) {
         k.unheld++;
     }
     if (k.refill_error) {
@@ -1197,9 +1184,9 @@ static void end_ns(void)
 }
 
 /** The tap's network namespace ends while the thread gives the stack a frame
- * of it: that end does not wait, since the big lock it runs under keeps the
- * device and the tap's record, and the tap's descriptor is let go only once
- * the turn has ended. */
+ * of it: that end does not wait, since the network's configuration lock it
+ * runs under keeps the device and the tap's record, and the tap's descriptor
+ * is let go only once the turn has ended. */
 static void test_gone_race(void)
 {
     struct vnet *n;
@@ -1308,8 +1295,7 @@ int main(void)
     test_close_race();
     CHECK(k.unlocked == 0, "every page looked up under the device's lock");
     CHECK(k.locked == 0, "every frame given to the stack in the turn alone");
-    CHECK(k.unheld == 0, "every refill in the turn, with the big lock");
-    CHECK(k.big == 0, "the big lock given back");
+    CHECK(k.unheld == 0, "every refill in the turn alone");
     printf("%d failed\n", fails);
     return fails > 255 ? 255 : fails;
 }

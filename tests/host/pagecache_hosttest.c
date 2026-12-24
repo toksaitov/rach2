@@ -3,7 +3,6 @@
  * rach2/sys/mm/pagecache.c, over a model disk of 64 pages, and the copies
  * that answer a read the disk fails.
  *
- * host-deps:
  *
  * Built with PAGECACHE_HOSTTEST and PC_SLOTS=4, it includes pagecache.c
  * whole, so the static hash, clock and eviction code are reachable, and the
@@ -430,21 +429,6 @@ int signal_pending(void)
 {
     return 0;
 }
-
-/** The big lock is held: the sync's caller holds it, and the wait on a pin's
- * release neither takes nor tests it. */
-int bkl_held(void)
-{
-    return 1;
-}
-
-/** Take nothing: see `bkl_held`. */
-void bkl_enter(void)
-{}
-
-/** Give nothing back: see `bkl_held`. */
-void bkl_exit(void)
-{}
 
 /** Exchange `*p` for `value`, a full barrier, as the kernel's does: the wait
  * queue's barrier (`sched_mb`) is one. The old value. */

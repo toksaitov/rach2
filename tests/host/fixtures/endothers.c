@@ -22,8 +22,8 @@
  * off the zombies must be left alone and not waited for. The third row has a
  * process that runs in its address space, which must be sent SIGKILL,
  * waited for and reaped. The fourth has such a process running on another
- * processor, which takes its SIGKILL while init waits for an interrupt with
- * the big lock let go (`idle_wait_irq_on`). Each row has both kernel threads.
+ * processor, which takes its SIGKILL while init waits for an interrupt
+ * (`idle_wait_irq_on`). Each row has both kernel threads.
  *
  * The same rule extracts `exec_alone` and `exec_one_thread`, the end of the
  * other threads of a process before execve replaces its image, as Linux's
@@ -196,9 +196,8 @@ static void schedule(void)
     }
 }
 
-/** Wait for an interrupt with the big lock let go: a process sent SIGKILL
- * while it runs on another processor takes the signal there, in an
- * interrupt that needs the lock, and ends. */
+/** Wait for an interrupt: a process sent SIGKILL while it runs on another
+ * processor takes the signal there, in an interrupt, and ends. */
 static void idle_wait_irq_on(void)
 {
     process_t *p;
@@ -415,8 +414,8 @@ int main(void)
     add(&running, 3, 8, 0x2000, 0, PROC_RUNNING);
     proc_end_others();
     check(running.signalled == SIGKILL && running.released == 1,
-          "a process running on another processor takes its SIGKILL while init waits with the "
-          "big lock let go, and is reaped");
+          "a process running on another processor takes its SIGKILL while init waits, "
+          "and is reaped");
     kept();
 
     exec_rows();
