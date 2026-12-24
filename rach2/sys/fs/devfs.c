@@ -3828,61 +3828,62 @@ static int devfs_acl_read(const struct devfs_entry *dev, int index, struct vfs_x
     return (int)len;
 }
 
-/* A device, and the permission bits, the owner and the group by which a
- * caller's right to change them was judged. */
-struct dev_was {
-    const struct devfs_entry *dev;
-    uint32_t mode;
-    uint32_t uid;
-    uint32_t gid;
-};
-
-/** `dev` with its bits, owner and group as one change left them, into `*was`,
- * with `owned_lock` held. */
-static void dev_was_get(const struct devfs_entry *dev, struct dev_was *was)
+/** Whether `dev`, whose record is `o` or which has none, still has the owner,
+ * the group and the permission bits given. The caller holds `owned_lock`. */
+static int owned_is(const struct devfs_owned *o, const struct devfs_entry *dev, uint32_t uid,
+                    uint32_t gid, uint32_t mode)
 {
-    const struct devfs_owned *o = owned_of(dev);
-
-    was->dev = dev;
-    was->mode = o ? o->mode : dev->mode;
-    was->uid = o ? o->uid : 0;
-    was->gid = o ? o->gid : 0;
+    return (o ? o->uid : 0u) == uid && (o ? o->gid : 0u) == gid &&
+           (o ? o->mode : dev->mode) == mode;
 }
 
 /**
- * Store the ACL `next`, or none, and the permission bits `mode` of the device
- * `name`, in one step, when it is still the one `was` says, by which both were
- * made; with `set` a device that has no record gets one. The ACL it
- * had goes into `*old`. 0; -EAGAIN when another change came between; -ENOENT
- * for a device that is gone; or -ENOSPC. On an error `next` is still the
- * caller's.
+ * Replace or remove the ACL of the device `name`, with mode and ACL published
+ * together. The ACL is decoded, which may sleep, between two looks at the
+ * device: -ENOENT when it is gone by the second, and -EAGAIN with nothing
+ * changed when its owner, its group or its mode is no longer what the caller
+ * was judged by, as a chown's makes it. Freeing of an ACL runs outside the
+ * locks.
  */
-static int dev_acl_put(const char *name, const struct dev_was *was, const struct posix_acl *next,
-                       uint32_t mode, int set, struct posix_acl *old)
+static int devfs_acl_try(const char *name, int index, const struct vfs_xattr *arg)
 {
+    struct posix_acl next, old = {0, NULL};
+    const struct devfs_entry *dev;
+    struct devfs_owned *o = NULL;
     struct dev_found f;
-    struct dev_was now;
-    struct devfs_owned *o;
-    uint32_t flags;
-    int rc = 0;
+    uint32_t mode, was, uid, gid, flags;
+    int rc, stands;
+    int set = arg->op == VFS_XATTR_SET && arg->size != 0;
 
-    if (!dev_find(name, &f) || f.dev != was->dev) {
+    if (!dev_find(name, &f))
+        return -ENOENT;
+    dev = f.dev;
+    was = dev_mode(dev);
+    mode = devfs_type_bits(dev) | was;
+    dev_owner(dev, &uid, &gid);
+    dev_found_end(&f);
+    rc = posix_acl_take(arg, index, 1, mode, uid, &next);
+    if (!rc && next.count)
+        rc = posix_acl_update_mode(&next, uid, gid, &mode);
+    if (rc) {
+        posix_acl_free(&next);
+        return rc == 1 ? 0 : rc;
+    }
+    if (!dev_find(name, &f) || f.dev != dev) {
         dev_found_end(&f);
         return -ENOENT;
     }
     flags = spin_lock_irqsave(&owned_lock);
-    dev_was_get(f.dev, &now);
-    if (now.mode != was->mode || now.uid != was->uid || now.gid != was->gid) {
+    stands = owned_is(owned_of(dev), dev, uid, gid, was);
+    o = !stands ? NULL : set ? owned_take(dev) : owned_of(dev);
+    if (!stands) {
         rc = -EAGAIN;
-    } else {
-        o = set ? owned_take(f.dev) : owned_of(f.dev);
-        if (o) {
-            *old = o->acl;
-            o->acl = *next;
-            o->mode = (uint16_t)(mode & 0777u);
-        } else if (set) {
-            rc = -ENOSPC;
-        }
+    } else if (o) {
+        old = o->acl;
+        o->acl = next;
+        o->mode = (uint16_t)(mode & 0777u);
+    } else if (set) {
+        rc = -ENOSPC;
     }
     spin_unlock_irqrestore(&owned_lock, flags);
     dev_found_end(&f);
@@ -3923,6 +3924,19 @@ static int devfs_acl_write(const char *name, int index, const struct vfs_xattr *
         }
         rc = dev_acl_put(name, &was, &next, mode, set, &old);
         posix_acl_free(rc ? &next : &old);
+    } while (rc == -EAGAIN);
+    return rc;
+}
+
+/** `devfs_acl_try`, judged again for as long as a change of the device's owner
+ * or mode comes between its judgement and its store, where Linux judges and
+ * stores under one hold of the inode's lock. */
+static int devfs_acl_write(const char *name, int index, const struct vfs_xattr *arg)
+{
+    int rc;
+
+    do {
+        rc = devfs_acl_try(name, index, arg);
     } while (rc == -EAGAIN);
     return rc;
 }
