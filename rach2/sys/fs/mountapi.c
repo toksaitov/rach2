@@ -19,6 +19,7 @@
 #include "../mm/usercopy.h"
 #include "../proc/ns.h"
 #include "../proc/process.h"
+#include "../proc/smp.h"
 #include "../syscall.h"
 #include "fd.h"
 #include "file.h"
@@ -200,7 +201,7 @@ static void context_close(fd_entry_t *e)
 }
 
 static const struct file_ops context_ops = {context_read,  NULL, NULL, NULL,
-                                            context_close, NULL, NULL, 0};
+                                            context_close, NULL, NULL, FILE_OPS_UNLOCKED};
 
 /** A context of the type `type`, waiting in `phase`; NULL when the heap has
  * no room. */
@@ -468,10 +469,11 @@ static int config_create(struct fs_context *fc)
 }
 
 /** FSCONFIG_CMD_RECONFIGURE: change the file system as the context says. One
- * that was picked needs the privilege a remount does. */
+ * that was picked needs the privilege a remount does. The change runs under the
+ * big lock, as that of mount(2) with MS_REMOUNT does. */
 static int config_change(struct fs_context *fc)
 {
-    int rc;
+    int big, rc;
 
     if (fc->phase != FS_RECONF_PARAMS) {
         return -EBUSY;
@@ -479,7 +481,14 @@ static int config_change(struct fs_context *fc)
     if (fc->picked ? !cred_privileged() : !mount_privileged(fc->type)) {
         return -EPERM;
     }
+    big = !bkl_held();
+    if (big) {
+        bkl_enter();
+    }
     rc = vfs_fs_reconfigure(fc->base, fc->flags, fc->mask, fc->options);
+    if (big) {
+        bkl_exit();
+    }
     if (rc != 0) {
         fc->phase = FS_FAILED;
         return rc;
@@ -762,7 +771,7 @@ static long sys_open_tree(isr_params_t *params)
         return rc;
     }
     if (!(flags & OPEN_TREE_CLONE)) {
-        rc = mount_place_open(&at, cloexec ? O_CLOEXEC_FLAG : 0);
+        rc = mount_place_open(&at, page, cloexec ? O_CLOEXEC_FLAG : 0);
     } else if ((ns = mntns_detached()) == NULL) {
         rc = -ENOMEM;
     } else {
@@ -901,13 +910,13 @@ static long sys_mount_setattr(isr_params_t *params)
 void mountapi_start(void)
 {
     static const struct syscall_def calls[] = {
-        {"open_tree", 428, 428, sys_open_tree, NULL, 0},
-        {"move_mount", 429, 429, sys_move_mount, NULL, 0},
-        {"fsopen", 430, 430, sys_fsopen, NULL, 0},
-        {"fsconfig", 431, 431, sys_fsconfig, NULL, 0},
-        {"fsmount", 432, 432, sys_fsmount, NULL, 0},
-        {"fspick", 433, 433, sys_fspick, NULL, 0},
-        {"mount_setattr", 442, 442, sys_mount_setattr, NULL, 0}};
+        {"open_tree", 428, 428, sys_open_tree, NULL, 1},
+        {"move_mount", 429, 429, sys_move_mount, NULL, 1},
+        {"fsopen", 430, 430, sys_fsopen, NULL, 1},
+        {"fsconfig", 431, 431, sys_fsconfig, NULL, 1},
+        {"fsmount", 432, 432, sys_fsmount, NULL, 1},
+        {"fspick", 433, 433, sys_fspick, NULL, 1},
+        {"mount_setattr", 442, 442, sys_mount_setattr, NULL, 1}};
     uint32_t i;
 
     for (i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {

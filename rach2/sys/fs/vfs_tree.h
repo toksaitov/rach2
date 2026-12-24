@@ -180,14 +180,36 @@ struct vfs_mount *vfs_copies_shut(const struct vfs_mount *m);
  * goes through has taken them from view by then. */
 void vfs_copies_open(void);
 
+/** Have the mounts that a pivot_root hid keep the mounts they are on no longer
+ * (`loose`) where no namespace sees the file system of those any more. Until
+ * then a `..` from an open file of one climbs through them, as on Linux, where
+ * the pivot moves the mounts themselves. */
+void vfs_hidden_loosen(void);
+
 /** Mark `m` as going, for `vfs_umount_take`. */
 void vfs_umount_mark(struct vfs_mount *m);
 
 /** Take the marked mounts from view, and with them the mounts at the same
  * places on the mounts that receive from their parents, but for one with a
  * mount on it that stays; a mount over the root of one that goes takes its
- * place. Nothing is unmounted: `vfs_reap_detached` does that. One change of
- * what paths name. */
-void vfs_umount_take(void);
+ * place. Each comes off the mount it was on, but for a permanent one, one that
+ * the caller has begun to unmount, and one locked to a mount that goes too,
+ * whose place must not come to light. Nothing is unmounted: `vfs_reap_detached`
+ * does that. One change of what paths name. Returns the chain of those that
+ * covered a node, for `vfs_places_put`. */
+struct vfs_mount *vfs_umount_take(void);
+
+/** Take the mount `c`, which has left the view, off the mount it is on: it has
+ * no parent from then on, and a `..` at its root stays there, as on Linux
+ * (`__umount_mnt`, fs/namespace.c). Returns the chain `off`, with `c` before it
+ * when `c` covered a node, for `vfs_places_put`, and with an operation of the
+ * caller's on both mounts, so that neither ends before. Within a change of what
+ * paths name. */
+struct vfs_mount *vfs_mount_off(struct vfs_mount *c, struct vfs_mount *off);
+
+/** Let go of the nodes that the mounts of the chain `off` covered
+ * (`vfs_mount_off`), whose put may sleep while it frees a directory removed
+ * since. The caller does not hold the tree lock and reaps afterwards. */
+void vfs_places_put(struct vfs_mount *off);
 
 #endif /* _VFS_TREE_H_ */

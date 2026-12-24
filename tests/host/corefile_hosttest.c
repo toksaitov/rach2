@@ -526,6 +526,83 @@ void vfs_ref_release(struct vfs_ref *ref)
     (void)ref;
 }
 
+/** No walk of the model goes without the big lock: each misses, and the open
+ * takes the walk under it, which the rows follow. */
+int vfs_walk_begin(struct walk_seen *seen)
+{
+    (void)seen;
+    return 0;
+}
+
+/** See `vfs_walk_begin`. */
+int vfs_resolve_cached(const struct vfs_ref *start, struct walk_seen *seen, const char *path,
+                       int flags, struct vfs_ref *out, struct vfs_name **entry)
+{
+    (void)start;
+    (void)seen;
+    (void)path;
+    (void)flags;
+    (void)out;
+    (void)entry;
+    return VFS_CACHED_MISS;
+}
+
+/** See `vfs_walk_begin`. */
+int vfs_resolve_cached_scoped(const struct vfs_scope *scope, struct walk_seen *seen,
+                              const char *path, int flags, struct vfs_ref *out,
+                              struct vfs_scoped *end)
+{
+    (void)scope;
+    (void)seen;
+    (void)path;
+    (void)flags;
+    (void)out;
+    (void)end;
+    return VFS_CACHED_MISS;
+}
+
+/** The working directory has no pair to walk from. */
+int vfs_cwd_take(char *text, struct vfs_ref *start)
+{
+    text[0] = '/';
+    text[1] = '\0';
+    start->mnt = NULL;
+    start->node = NULL;
+    return -1;
+}
+
+/** Nothing was taken. */
+void vfs_cached_release(struct vfs_ref *ref)
+{
+    ref->mnt = NULL;
+    ref->node = NULL;
+}
+
+/** No name cache has the core file. */
+int vfs_dir_entry(struct vfs_mount *mnt, const void *node, uint64_t *dir_ino, char *leaf)
+{
+    (void)mnt;
+    (void)node;
+    (void)dir_ino;
+    (void)leaf;
+    return -1;
+}
+
+/** See `vfs_dir_entry`. */
+struct vfs_mount *inotify_desc_file(const struct open_file *ofd, uint64_t *ino)
+{
+    (void)ofd;
+    (void)ino;
+    return NULL;
+}
+
+/** No name of the model is a device's. */
+int devfs_name_fixed(const char *name)
+{
+    (void)name;
+    return 0;
+}
+
 /** No node of the model is in /dev, /proc or /sys: NULL. */
 const struct vpath *vfs_synth_vpath(struct vfs_mount *mnt, void *node)
 {

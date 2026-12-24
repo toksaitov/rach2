@@ -628,25 +628,29 @@ static int fd_ends_unlocked(const fd_entry_t *e)
 /** The big lock is taken as `fd_teardown` takes it: a description that
  * another descriptor has is let go in one atomic step, and the last one of
  * what `fd_ends_unlocked` admits ends without it. */
-void fd_release_backing(fd_entry_t *e)
+void fd_peek_drop(struct fd_entry *copy)
 {
     int big;
 
-    if (!e) {
+    if (copy->ofd && copy->type != FD_TYPE_SOCKET && !fd_orphanable(copy) &&
+        fd_ofd_unref_unless_last(copy->ofd)) {
         return;
     }
-    (void)fd_close_locks(e, 0);
-    if (e->ofd && e->type != FD_TYPE_SOCKET && !fd_orphanable(e) &&
-        fd_ofd_unref_unless_last(e->ofd)) {
-        return;
-    }
-    big = !fd_ends_unlocked(e);
+    big = !bkl_held() && !fd_ends_unlocked(copy);
     if (big) {
         bkl_enter();
     }
-    fd_release_objects(e);
+    fd_release_objects(copy);
     if (big) {
         bkl_exit();
+    }
+}
+
+void fd_release_backing(fd_entry_t *e)
+{
+    if (e) {
+        (void)fd_close_locks(e, 0);
+        fd_peek_drop(e);
     }
 }
 
@@ -4530,11 +4534,6 @@ int fd_peek_hold(const struct process *p, int fd, struct fd_entry *out)
     return fd_peek(p, fd, out, FD_PEEK_REF);
 }
 
-void fd_peek_drop(struct fd_entry *copy)
-{
-    fd_release_objects(copy);
-}
-
 struct fd_kept *fd_keep(const struct process *p, int fd, struct fd_entry **entry, int *err)
 {
     struct fd_kept *k;
@@ -4580,8 +4579,7 @@ void *fd_kept_node(const struct fd_kept *kept, const struct vfs_mount *mnt, void
  * The copy leaves the list under the root's namespace lock, as every holder
  * that `fd_node_holders` finds in a list of its own does, and the orphan's
  * check runs under the same hold; the rest of the release, which may close
- * the description, runs after it. The big lock is taken as a close takes it
- * (`fd_leaves_first`).
+ * the description, runs after it. Such a file alone needs the big lock here.
  */
 void fd_unkeep(struct fd_kept *kept)
 {
@@ -4593,7 +4591,7 @@ void fd_unkeep(struct fd_kept *kept)
     if (!kept) {
         return;
     }
-    big = fd_leaves_first(&kept->e) ? 0 : big_take();
+    big = fd_orphanable(&kept->e) ? big_take() : 0;
     locked = fd_release_lock(&kept->e);
     flags = spin_lock_irqsave(&fd_kept_lock);
     for (link = &fd_kept_list; *link != kept; link = &(*link)->next) {
@@ -4604,8 +4602,8 @@ void fd_unkeep(struct fd_kept *kept)
     if (locked) {
         vfs_ns_unlock(locked);
     }
-    fd_peek_drop(&kept->e);
     big_give(big);
+    fd_peek_drop(&kept->e);
     kfree(kept);
 }
 
@@ -6821,11 +6819,12 @@ static int join_cwd_unlocked(char *pathbuf, int len, int *dir)
 }
 
 /**
- * `path_from_user_dir` from the working directory for the calls that change
- * what is mounted where, which run without the big lock: they take it here for
- * the few paths `join_cwd_unlocked` leaves.
+ * `path_from_user_dir` for the calls that change what is mounted where, which
+ * run without the big lock: they take it here for the few paths from the
+ * working directory that `join_cwd_unlocked` leaves, and for a name in a
+ * descriptor's directory.
  */
-static int32_t mount_path(uintptr_t upath, char **out, int *dir)
+static int32_t mount_path_at(int dirfd, uintptr_t upath, char **out, int *dir)
 {
     char *buf = path_buf_get();
     int len, r, big;
@@ -6837,10 +6836,10 @@ static int32_t mount_path(uintptr_t upath, char **out, int *dir)
     if (len <= 0 || buf[0] == '/') {
         r = len < 0 ? len : join_path_at(buf, VFS_PATH_MAX, AT_FDCWD, len, dir);
     } else {
-        r = join_cwd_unlocked(buf, len, dir);
+        r = dirfd == AT_FDCWD ? join_cwd_unlocked(buf, len, dir) : CALL_LOCKED;
         if (r == CALL_LOCKED) {
             big = big_take();
-            r = join_path_at(buf, VFS_PATH_MAX, AT_FDCWD, len, dir);
+            r = join_path_at(buf, VFS_PATH_MAX, dirfd, len, dir);
             big_give(big);
         }
     }
@@ -6850,6 +6849,12 @@ static int32_t mount_path(uintptr_t upath, char **out, int *dir)
     }
     *out = buf;
     return 0;
+}
+
+/** `mount_path_at` from the working directory. */
+static int32_t mount_path(uintptr_t upath, char **out, int *dir)
+{
+    return mount_path_at(AT_FDCWD, upath, out, dir);
 }
 
 #define MS_REC 0x00004000u
@@ -8617,7 +8622,7 @@ static int32_t openat2_dir(int dirfd, char *out, int *outside)
 int32_t mount_place_from_user(int dirfd, const char __user *upath, int how, struct vfs_place *at,
                               char **page)
 {
-    int outside, rc = 0;
+    int outside, big, rc = 0;
     char first = '\0';
 
     at->path = NULL;
@@ -8628,10 +8633,12 @@ int32_t mount_place_from_user(int dirfd, const char __user *upath, int how, stru
         return -EFAULT;
     }
     if (first || !(how & PLACE_EMPTY)) {
-        rc = path_from_user(dirfd, upath, page);
+        rc = mount_path_at(dirfd, (uintptr_t)upath, page, NULL);
     } else if (dirfd == AT_FDCWD) {
         *page = path_buf_get();
+        big = big_take();
         rc = *page ? openat2_dir(dirfd, *page, &outside) : -ENOMEM;
+        big_give(big);
         if (rc != 0) {
             path_buf_put(*page);
             *page = NULL;
@@ -8641,11 +8648,12 @@ int32_t mount_place_from_user(int dirfd, const char __user *upath, int how, stru
     return rc;
 }
 
-int32_t mount_place_open(const struct vfs_place *at, int flags)
+/** `mount_place_open` of what the walk without the big lock leaves: a path, or
+ * the object of a descriptor. The caller has the big lock. */
+static int32_t place_open_locked(const struct vfs_place *at, int flags)
 {
     struct vpath vp;
 
-    flags |= O_PATH | (at->nofollow ? O_NOFOLLOW : 0);
     if (at->path) {
         return open_path(path_name(at->path), flags, NULL);
     }
@@ -8657,6 +8665,23 @@ int32_t mount_place_open(const struct vfs_place *at, int flags)
     vp.pid = SYNTH_PID_SELF;
     vp.procfd = at->fd;
     return proc_fd_open_path(&vp, flags);
+}
+
+int32_t mount_place_open(const struct vfs_place *at, char *page, int flags)
+{
+    int32_t rc = CALL_LOCKED;
+    int big;
+
+    flags |= O_PATH | (at->nofollow ? O_NOFOLLOW : 0);
+    if (page && page[1] != '/' && !bkl_held()) {
+        rc = open_unlocked(AT_FDCWD, page, flags, 0, NULL);
+    }
+    if (rc == CALL_LOCKED) {
+        big = big_take();
+        rc = place_open_locked(at, flags);
+        big_give(big);
+    }
+    return rc;
 }
 
 /**
@@ -14461,20 +14486,26 @@ int32_t mount_open_root(struct vfs_mount *m, int flags)
     const struct vpath *vp;
     struct vfs_ref ref;
     int32_t rc = vfs_enter(m);
+    int big;
 
     if (rc != 0) {
         return rc;
     }
+    vp = vfs_synth_vpath(m, m->root);
+    big = (vp ? synth_attrs_big(vp, 0) : !vfs_mount_base(m)->type->reads_unlocked) ? big_take() : 0;
     vfs_ns_lock(m);
     ref.mnt = m;
     ref.node = m->root;
     vfs_ref_hold(&ref);
-    vp = vfs_synth_vpath(m, m->root);
     if (!vp) {
         rc = path_install(&ref, NULL, "", flags | O_PATH);
     }
     vfs_ns_unlock(m);
-    return vp ? synth_path_install(&ref, vp, "", flags | O_PATH | O_NOFOLLOW) : rc;
+    if (vp) {
+        rc = synth_path_install(&ref, vp, "", flags | O_PATH | O_NOFOLLOW);
+    }
+    big_give(big);
+    return rc;
 }
 
 /**
@@ -15437,13 +15468,14 @@ int ksys_ustat_counts(uint32_t dev, uint64_t *bfree, uint64_t *ffree)
 {
     struct vfs_mount *m = mount_of_dev(dev);
     struct vfs_statfs vs;
-    int rc = 0;
+    int big, rc = 0;
 
     if (!m) {
         return -EINVAL;
     }
     *bfree = 0;
     *ffree = 0;
+    big = m->type->reads_unlocked ? 0 : big_take();
     if (mnt_is_root(m)) {
         *bfree = krffs_free_bytes() / STATFS_BSIZE;
     } else if (m->type->ops->statfs) {
@@ -15453,6 +15485,7 @@ int ksys_ustat_counts(uint32_t dev, uint64_t *bfree, uint64_t *ffree)
             *ffree = vs.ffree;
         }
     }
+    big_give(big);
     vfs_leave(m);
     return rc;
 }
