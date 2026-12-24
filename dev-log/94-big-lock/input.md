@@ -4,7 +4,7 @@ Two pieces of work of 23 December 2026. `later/sixth` joins the finished steps o
 
 * **A keyboard's or a mouse's report over USB no longer waits for the big lock, and neither does a key of a PS/2 keyboard.** The longest wait went from 15.4 ms, beside a stick pulled in use, and from 48.7 ms, beside two programs that hold the lock again and again, to none.
 * **A program reads its events without the big lock too:** beside those two programs at most 0.1 ms after an event's time, before 5.4 ms.
-* **A PS/2 mouse, touchpad or TrackPoint still waits at its interrupt's entry.** That is step 94-8.5, and the way to do it is below.
+* **A PS/2 mouse, touchpad or TrackPoint still waits at its interrupt's entry on this branch.** `later/kernel-threads` ends that, step 94-8.5, in the way given below.
 * No write to a disk, no flush and no order of writes changes, but for the one that `later/mmput-thread` moves, below.
 
 ## The join, `later/sixth` at 440242425
@@ -92,7 +92,9 @@ Three races that it had hidden, each forced once in a host test without its repa
 
 **Not run:** i686, which was only linked; anything on the LENOVO; the load that forced loop m's fault, on the join.
 
-## Left, for 94-8.5: the PS/2 mouse
+## For 94-8.5: the PS/2 mouse
+
+Done since on `later/kernel-threads`, as this chapter has it: the lock is `serio_lock`, and [kernel-threads.md](kernel-threads.md) has the race forced. The trial boot is still to come.
 
 Its interrupt drives the touchpads and the TrackPoint, some 9,000 lines (`ps2mouse.c`, `synaptics.c`, `trackpoint.c`, `alps.c`, `elantech.c`). By reading, one lock is enough, as Linux's `serio->lock`:
 

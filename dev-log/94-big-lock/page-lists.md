@@ -137,7 +137,7 @@ Not checked:
 
 `later/page-lists` ffb4463bb8 merges with `later/seventeenth` e05b1320c8 with no conflict. The three kernels of the merge link with no warning, and `turns` with 100,000 turns and `copies` pass on them: 8 KiB of difference on each, no wrong page. The merge itself is not pushed. 2d881bc7bb merges with 4df834386a with no conflict either; that merge was not built.
 
-With `later/kernel-threads` 3a43d169e3 (task #6932) it takes work by hand, read from a trial merge and not built:
+With `later/kernel-threads` 3a43d169e3 (task #6932) it takes work by hand. That join is made and built since, 028356a24b on `later/kernel-threads-page-lists`, over the eighteenth; [kernel-threads.md](kernel-threads.md#the-two-joins) has its checks:
 
 * **`batch_main` in `rcu.c` must lose its `bkl_exit()`.** A kernel thread begins without the big lock there, so the line stops the boot with "an exit from the kernel without its entry". Git marks a comment of that file and not this line.
 * **`pressure.c`:** keep that branch's code, whose rules have a lock, `rules_lock`, and put each of the two drains of ebb89ac585 just before the lock is taken, never under it: in `stall_act` when a stall is due, in `direct_reclaim` when the reclaim made no progress and the table is still short.
