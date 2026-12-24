@@ -31,26 +31,28 @@ static const struct dma_fence_ops vgpu_fence_ops = {fence_driver, fence_timeline
  * Initialize a command's fence once before reservation or descriptor
  * publication: the next id of the device's, on the command's fence
  * context, and with a ring, VIRTIO_GPU_FLAG_INFO_RING_IDX and the ring's
- * index, as Linux's virtio_gpu_fence_emit.
+ * index, as Linux's virtio_gpu_fence_emit. The device's `emit_lock` is the
+ * command's from the id on, so that the ids reach the queue in their order.
  */
 void vgpu_cmd_prepare(struct virtio_gpu_cmd *cmd)
 {
     struct virtio_gpu_ctrl_hdr *hdr = (void *)cmd->page;
     struct virtio_gpu_device *vg = cmd->vg;
-    uint32_t flags = spin_lock_irqsave(&vg->lock);
 
-    if (cmd->fence && !cmd->prepared) {
-        dma_fence_init(cmd->fence, &vgpu_fence_ops,
-                       cmd->fence_ctx ? cmd->fence_ctx : vg->fence_context, ++vg->fence_seq);
-        hdr->flags |= VIRTIO_GPU_FLAG_FENCE;
-        hdr->fence_id = vg->fence_seq;
-        if (cmd->ring) {
-            hdr->flags |= VIRTIO_GPU_FLAG_INFO_RING_IDX;
-            hdr->ring_idx = (uint8_t)cmd->ring_idx;
-        }
-        cmd->prepared = 1;
+    if (!cmd->fence || cmd->prepared) {
+        return;
     }
-    spin_unlock_irqrestore(&vg->lock, flags);
+    mutex_lock(&vg->emit_lock);
+    cmd->emitting = 1;
+    dma_fence_init(cmd->fence, &vgpu_fence_ops, cmd->fence_ctx ? cmd->fence_ctx : vg->fence_context,
+                   ++vg->fence_seq);
+    hdr->flags |= VIRTIO_GPU_FLAG_FENCE;
+    hdr->fence_id = vg->fence_seq;
+    if (cmd->ring) {
+        hdr->flags |= VIRTIO_GPU_FLAG_INFO_RING_IDX;
+        hdr->ring_idx = (uint8_t)cmd->ring_idx;
+    }
+    cmd->prepared = 1;
 }
 
 /**
@@ -80,20 +82,8 @@ int32_t vgpu_wait_dependency(struct virtio_gpu_device *vg, struct dma_fence *fen
     return rc ? rc : (vg->dead ? -ENODEV : 0);
 }
 
-/** Drop a reference a handler without the big lock took on `obj`: the last
- * one frees the object, which needs that lock (`vgpu_obj_free`). */
-static void obj_put_unlocked(struct drm_gem_object *obj)
-{
-    if (drm_gem_object_put_unless_last(obj)) {
-        return;
-    }
-    bkl_enter();
-    drm_gem_object_put(obj);
-    bkl_exit();
-}
-
 /**
- * VIRTGPU_WAIT with VIRTGPU_WAIT_NOWAIT, without the big lock: whether the
+ * VIRTGPU_WAIT with VIRTGPU_WAIT_NOWAIT: whether the
  * object's fences have signalled, from the snapshot its reservation's lock
  * gives and each fence's mark, as Linux's virtio_gpu_wait_ioctl tests them
  * (dma_resv_test_signaled). The answers' interrupts signal the fences, so
@@ -114,9 +104,9 @@ static int32_t wait_nowait(struct drm_gem_object *obj)
 
 /**
  * Implement Linux's buffer WAIT, with EBUSY for pending NOWAIT or a
- * 15-second expiry. The row runs without the big lock: a NOWAIT on a
+ * 15-second expiry. A NOWAIT on a
  * device whose answers come by interrupt tests the fences alone
- * (`wait_nowait`), and every other wait takes the lock, reaps the queues,
+ * (`wait_nowait`), and every other wait reaps the queues,
  * which answers a device without interrupts, and sleeps on the fence.
  */
 int32_t vgpu_wait_ioctl(struct drm_device *dev, void *data, struct drm_file *file)
@@ -136,20 +126,17 @@ int32_t vgpu_wait_ioctl(struct drm_device *dev, void *data, struct drm_file *fil
             return -ENOENT;
         }
         rc = wait_nowait(obj);
-        obj_put_unlocked(obj);
+        drm_gem_object_put(obj);
         return rc;
     }
-    bkl_enter();
     vgpu_reap(vg);
     obj = drm_gem_object_lookup(file, a->handle);
     if (!obj) {
-        bkl_exit();
         return -ENOENT;
     }
     f = dma_resv_snapshot(obj->resv, 1);
     drm_gem_object_put(obj);
     if (!f) {
-        bkl_exit();
         return -ENOMEM;
     }
     if (a->flags & VIRTGPU_WAIT_NOWAIT) {
@@ -170,7 +157,6 @@ int32_t vgpu_wait_ioctl(struct drm_device *dev, void *data, struct drm_file *fil
 #endif
     }
     dma_fence_put(f);
-    bkl_exit();
     return rc;
 }
 
@@ -226,13 +212,16 @@ static const struct file_ops reset_ops = {NULL,        reset_write, NULL, NULL,
 static int32_t hold_open(fd_entry_t *e, int flags)
 {
     struct virtio_gpu_device *vg = e->priv;
+    uint32_t irq = spin_lock_irqsave(&vg->lock);
+    int dead = vg->dead;
 
     (void)flags;
-    if (vg->dead) {
+    vg->answer_holds += !dead;
+    spin_unlock_irqrestore(&vg->lock, irq);
+    if (dead) {
         return -ENODEV;
     }
     drm_dev_get(&vg->drm);
-    vg->answer_holds++;
     return 0;
 }
 
@@ -242,8 +231,10 @@ static int32_t hold_open(fd_entry_t *e, int flags)
 static void hold_close(fd_entry_t *e)
 {
     struct virtio_gpu_device *vg = e->priv;
+    uint32_t flags = spin_lock_irqsave(&vg->lock);
 
     vg->answer_holds--;
+    spin_unlock_irqrestore(&vg->lock, flags);
     vgpu_reap(vg);
     drm_dev_put(&vg->drm);
 }
@@ -280,17 +271,19 @@ static uint32_t put_number(char *buf, uint32_t cap, uint32_t len, uint32_t n, ch
  * newest first. */
 static int32_t attachments_show(void *data, char *buf, uint32_t cap)
 {
-    const struct virtio_gpu_device *vg = data;
+    struct virtio_gpu_device *vg = data;
     const struct vgpu_context *ctx;
     const struct vgpu_attachment *a;
     uint32_t len = 0;
 
+    mutex_lock(&vg->attach_lock);
     for (ctx = vg->contexts; ctx; ctx = ctx->next) {
         for (a = ctx->attached; a; a = a->ctx_next) {
             len = put_number(buf, cap, len, ctx->id, ' ');
             len = put_number(buf, cap, len, a->bo->res_id, '\n');
         }
     }
+    mutex_unlock(&vg->attach_lock);
     return (int32_t)len;
 }
 

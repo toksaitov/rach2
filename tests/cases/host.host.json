@@ -797,7 +797,7 @@
         },
         {
           "assertion_id": "i915_shrink",
-          "checks": "tests/host/i915_shrink_hosttest.c runs the Intel graphics driver's shrinker as kswapd calls it on the chip of i915_gem_model.c: a scan of 40 DONTNEED objects gives way between each batch of purges with the GEM lock let go, revokes each object's maps in one walk of its list of spaces, gives way after its first object when its hold of the big lock is a slice long already, ends parked where it stopped when another thread took the GEM lock during a give-way, the next scan going on there, ends at the list's end when the object it parked at went meanwhile, and leaves the objects marked last to their time's end or to the last pass, which on a sleeping device takes those without a binding, under ASan and UBSan and exits 0",
+          "checks": "tests/host/i915_shrink_hosttest.c runs the Intel graphics driver's shrinker as kswapd calls it on the chip of i915_gem_model.c: a scan of 40 DONTNEED objects gives way between each batch of purges with the GEM lock let go, revokes each object's maps in one walk of its list of spaces, gives way after its first object when its hold of the GEM lock is a slice long already, ends parked where it stopped when another thread took the GEM lock during a give-way, the next scan going on there, ends at the list's end when the object it parked at went meanwhile, and leaves the objects marked last to their time's end or to the last pass, which on a sleeping device takes those without a binding, under ASan and UBSan and exits 0",
           "source": "scenario"
         },
         {

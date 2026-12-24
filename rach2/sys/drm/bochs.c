@@ -68,7 +68,11 @@
  * an unpinned object leaves video memory when a pin needs the room, the
  * least recently scanned out first. A move zaps the object's mappings, so
  * the next access faults to where it is now. `vram_next` links the
- * device's objects in video memory by offset.
+ * device's objects in video memory by offset. All of it but `low` is under
+ * the device's `vram_lock`, which a move holds from its zap to its end and a
+ * fault takes to ask where a page is (`bochs_vm_page`), so that no fault maps
+ * a page of the place an object leaves, as Linux's TTM moves and faults a
+ * buffer under its reservation. A pinned object does not move.
  */
 struct bochs_bo {
     struct drm_gem_object base;
@@ -86,7 +90,9 @@ struct bochs_bo {
  * the DISPI ports; `vram` is the kernel's write-combining window on video
  * memory, `vram_size` bytes from physical `vram_phys`. `qext_size` is the
  * size of QEMU's extended registers, 0 when there are none. `xres`, `yres`
- * and `stride` are the mode in force; `stride` is 0 until one is set.
+ * and `stride` are the mode in force; `stride` is 0 until one is set. The
+ * mode and the registers are the commit lock's; `vram_bos` and `use_clock`
+ * are under `vram_lock`, taken after it.
  */
 struct bochs_device {
     struct drm_device drm;
@@ -101,6 +107,7 @@ struct bochs_device {
     uint32_t xres, yres, stride, yres_virtual;
     uint8_t *edid;
     uint32_t edid_len;
+    struct mutex vram_lock;
     struct bochs_bo *vram_bos;
     uint32_t use_clock;
     struct drm_plane plane;
@@ -221,7 +228,8 @@ static void bochs_set_base(struct bochs_device *b, uint32_t px, uint32_t py, uin
 }
 
 /* ------------------------------------------------------------------------
- * Buffer objects in video memory
+ * Buffer objects in video memory. Each call down to `bochs_bo_to_vram` is
+ * made with the device's `vram_lock` held.
  */
 
 /**
@@ -298,7 +306,7 @@ static int32_t bochs_bo_evict(struct bochs_device *b, struct bochs_bo *bo)
 {
     uint32_t size = (uint32_t)bo->base.size;
 
-    paging_zap_device(bo, 0, size >> PAGE_SHIFT);
+    paging_zap_spaces(&bo->base.spaces, bo, 0, size >> PAGE_SHIFT);
     bo->pages.size = bo->base.size;
     if (shmem_write(&bo->pages, (const void *)(b->vram + bo->offset), size, 0) != (int32_t)size) {
         shmem_free(&bo->pages);
@@ -359,7 +367,7 @@ static int32_t bochs_bo_to_vram(struct bochs_device *b, struct bochs_bo *bo)
     if (err != 0) {
         return err;
     }
-    paging_zap_device(bo, 0, size >> PAGE_SHIFT);
+    paging_zap_spaces(&bo->base.spaces, bo, 0, size >> PAGE_SHIFT);
     if (shmem_read(&bo->pages, (void *)(b->vram + offset), size, 0) != (int32_t)size) {
         return -EIO;
     }
@@ -372,21 +380,26 @@ static int32_t bochs_bo_to_vram(struct bochs_device *b, struct bochs_bo *bo)
  * Linux's drm_gem_vram_pin: 0 or the move's error. */
 static int32_t bochs_bo_pin(struct bochs_device *b, struct bochs_bo *bo)
 {
-    int32_t err = bochs_bo_to_vram(b, bo);
+    int32_t err;
 
+    mutex_lock(&b->vram_lock);
+    err = bochs_bo_to_vram(b, bo);
     if (err == 0) {
         bo->pin_count++;
         bo->last_use = ++b->use_clock;
     }
+    mutex_unlock(&b->vram_lock);
     return err;
 }
 
 /** Let `bo` move again. */
-static void bochs_bo_unpin(struct bochs_bo *bo)
+static void bochs_bo_unpin(struct bochs_device *b, struct bochs_bo *bo)
 {
+    mutex_lock(&b->vram_lock);
     if (bo->pin_count > 0) {
         bo->pin_count--;
     }
+    mutex_unlock(&b->vram_lock);
 }
 
 /** The `page` of a mapping of a buffer: its page in video memory, or its
@@ -400,14 +413,16 @@ static int bochs_vm_page(void *obj, uint32_t pgoff, uintptr_t *phys)
     if (b->drm.unplugged || (uint64_t)pgoff >= bo->base.size >> PAGE_SHIFT) {
         return -1;
     }
+    mutex_lock(&b->vram_lock);
     if (bo->in_vram) {
-        *phys = (uintptr_t)(b->vram_phys + bo->offset + ((uint64_t)pgoff << PAGE_SHIFT));
-        return 0;
-    }
-    p = shmem_resident(&bo->pages, pgoff);
-    if (!p && shmem_allocate(&bo->pages, (uint64_t)pgoff << PAGE_SHIFT, PAGE_SIZE) == 0) {
+        p = (uintptr_t)(b->vram_phys + bo->offset + ((uint64_t)pgoff << PAGE_SHIFT));
+    } else {
         p = shmem_resident(&bo->pages, pgoff);
+        if (!p && shmem_allocate(&bo->pages, (uint64_t)pgoff << PAGE_SHIFT, PAGE_SIZE) == 0) {
+            p = shmem_resident(&bo->pages, pgoff);
+        }
     }
+    mutex_unlock(&b->vram_lock);
     if (!p) {
         return -1;
     }
@@ -421,7 +436,8 @@ static void bochs_vm_put(void *obj)
     drm_gem_object_put((struct drm_gem_object *)obj);
 }
 
-static const struct vm_device_ops bochs_vm_ops = {bochs_vm_page, bochs_vm_put, NULL, 0, NULL, 0};
+static const struct vm_device_ops bochs_vm_ops = {
+    bochs_vm_page, bochs_vm_put, NULL, 0, drm_gem_object_spaces, 1};
 
 /** The `mmap` of a buffer: write-combining, as TTM maps video memory. */
 static int32_t bochs_bo_mmap(struct drm_gem_object *obj, vma_t *vma)
@@ -433,11 +449,14 @@ static int32_t bochs_bo_mmap(struct drm_gem_object *obj, vma_t *vma)
  * and its record. */
 static void bochs_bo_free(struct drm_gem_object *obj)
 {
+    struct bochs_device *b = to_bochs(obj->dev);
     struct bochs_bo *bo = (struct bochs_bo *)obj;
 
+    mutex_lock(&b->vram_lock);
     if (bo->in_vram) {
-        bochs_vram_remove(to_bochs(obj->dev), bo);
+        bochs_vram_remove(b, bo);
     }
+    mutex_unlock(&b->vram_lock);
     shmem_free(&bo->pages);
     kfree(bo);
 }
@@ -485,10 +504,12 @@ static int32_t bochs_dumb_create(struct drm_file *file, struct drm_device *dev,
     shmem_init(&bo->pages);
     bo->pages.size = size;
     bo->low = file->console;
+    mutex_lock(&b->vram_lock);
     if (bochs_vram_find(b, size, bo->low, &offset) == 0) {
         k_memset((void *)(b->vram + offset), 0, size);
         bochs_vram_insert(b, bo, offset);
     }
+    mutex_unlock(&b->vram_lock);
     err = drm_gem_handle_create(file, &bo->base, &args->handle);
     drm_gem_object_put(&bo->base);
     if (err != 0) {
@@ -643,7 +664,7 @@ static int32_t bochs_atomic_commit(struct drm_device *dev, struct drm_atomic_sta
         err = drm_atomic_helper_commit(dev, state, nonblock);
         for (i = 0; i < DRM_MAX_PLANES; i++) {
             if (old[i] && err == 0) {
-                bochs_bo_unpin((struct bochs_bo *)old[i]->obj[0]);
+                bochs_bo_unpin(b, (struct bochs_bo *)old[i]->obj[0]);
             }
             drm_framebuffer_put(old[i]);
         }
@@ -654,7 +675,7 @@ static int32_t bochs_atomic_commit(struct drm_device *dev, struct drm_atomic_sta
     for (i = 0; i < pinned; i++) {
         ps = state->planes_new[i];
         if (ps && ps->fb) {
-            bochs_bo_unpin((struct bochs_bo *)ps->fb->obj[0]);
+            bochs_bo_unpin(b, (struct bochs_bo *)ps->fb->obj[0]);
         }
     }
     return err;
@@ -806,6 +827,7 @@ static int32_t bochs_bind(const pci_device_t *pdev, uintptr_t mmio, uint32_t mmi
     if (!b) {
         return -ENOMEM;
     }
+    mutex_init(&b->vram_lock, "bochs_vram_lock");
     b->pci = *pdev;
     b->mmio = mmio;
     b->mmio_size = mmio_size;

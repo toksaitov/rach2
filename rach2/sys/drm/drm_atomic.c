@@ -1677,8 +1677,8 @@ static int work_fence_progress(struct commit_work *w)
 
 /*
  * The late work: the drivers' works and the hotplug events, which one work of
- * the shared queue runs, one after the other, under the big lock, so that no
- * picture waits for them. `late_at` is the tick it runs at, 0 for at once,
+ * the shared queue runs, one after the other, so that no picture waits for
+ * them. `late_at` is the tick it runs at, 0 for at once,
  * while `late_set`; both are under `work_lock`.
  */
 static void late_run(struct work *work);
@@ -1817,37 +1817,8 @@ static void works_count(int n)
     (void)n;
 }
 
-/** Take the big lock in a work, which runs without it, for code that still
- * needs it, when `needed`. */
-static void worker_bkl_enter(int needed)
-{
-    if (needed) {
-        bkl_enter();
-    }
-}
-
-/** Give back what `worker_bkl_enter` took with the same `needed`. */
-static void worker_bkl_exit(int needed)
-{
-    if (needed) {
-        bkl_exit();
-    }
-}
 #else
-int drm_worker_bkl_takes, drm_works_ran;
-
-/** Count a take a work would make, for the host tests, which have no big
- * lock. */
-static void worker_bkl_enter(int needed)
-{
-    drm_worker_bkl_takes += needed != 0;
-}
-
-/** The host tests have no big lock. */
-static void worker_bkl_exit(int needed)
-{
-    (void)needed;
-}
+int drm_works_ran;
 
 /** Count `n` works, events or tails that ran. */
 static void works_count(int n)
@@ -1856,15 +1827,83 @@ static void works_count(int n)
 }
 #endif
 
-/** Run the queued drivers' works whose time has come, each once, under the
- * big lock, which a driver's work, such as i915's hotplug probe, still
- * needs. A work that queues itself again waits for the next run. The lock
- * is taken before a work leaves the queue, so that an owner's free, which
- * cancels its work under the lock, either takes the work off the queue or
- * runs once `fn` has begun, never between them. drm_dev_work_cancel does not
- * wait for a running `fn`, as Linux's cancel_work_sync does
- * (kernel/workqueue.c:4423-4424), so an `fn` that sleeps holds a reference to
- * its owner across the sleep. */
+/* The driver's work whose `fn` runs now, NULL for none, its device and the
+ * thread it runs in, under `work_lock`; `dev_work_wait` is woken when it ends.
+ * The mark is kept here, since a work's `fn` may free the work. */
+static const struct drm_work *dev_work_now;
+static const struct drm_device *dev_work_dev;
+static const struct process *dev_work_thread;
+static wait_queue_t dev_work_wait;
+
+/** Whether the `fn` of the work at `arg` runs in no other thread than the
+ * caller's. */
+static int dev_work_over(void *arg)
+{
+    uint32_t flags = spin_lock_irqsave(&work_lock);
+    int over = dev_work_now != (const struct drm_work *)arg || dev_work_thread == current_proc;
+
+    spin_unlock_irqrestore(&work_lock, flags);
+    return over;
+}
+
+int drm_dev_work_cancel_sync(struct drm_work *work)
+{
+    int off = drm_dev_work_cancel(work);
+
+    (void)wq_wait_event_nointr(&dev_work_wait, dev_work_over, work);
+    return off;
+}
+
+/** Whether no work of the device at `arg` runs in another thread than the
+ * caller's. */
+static int dev_works_over(void *arg)
+{
+    uint32_t flags = spin_lock_irqsave(&work_lock);
+    int over = dev_work_dev != (const struct drm_device *)arg || dev_work_thread == current_proc;
+
+    spin_unlock_irqrestore(&work_lock, flags);
+    return over;
+}
+
+void drm_dev_works_flush(struct drm_device *dev)
+{
+    (void)wq_wait_event_nointr(&dev_work_wait, dev_works_over, dev);
+}
+
+/** Mark that the work which ran has ended, and wake the cancels that wait. */
+static void dev_work_ended(void)
+{
+    uint32_t flags = spin_lock_irqsave(&work_lock);
+
+    dev_work_now = NULL;
+    dev_work_dev = NULL;
+    dev_work_thread = NULL;
+    spin_unlock_irqrestore(&work_lock, flags);
+    wq_wake_all(&dev_work_wait);
+}
+
+/** Take the first work whose time has come at `now` off the queue and mark it
+ * as the one that runs, in one hold of `work_lock`, so that a cancel finds it
+ * waiting or running. NULL for none. */
+static struct drm_work *dev_work_next(uint64_t now)
+{
+    uint32_t flags = spin_lock_irqsave(&work_lock);
+    struct drm_work *work;
+
+    for (work = dev_works; work && !dev_work_due(work, now); work = work->next) {
+    }
+    if (work) {
+        dev_work_unlink(work);
+        dev_work_now = work;
+        dev_work_dev = work->dev;
+        dev_work_thread = current_proc;
+    }
+    spin_unlock_irqrestore(&work_lock, flags);
+    return work;
+}
+
+/** Run the queued drivers' works whose time has come, each once and under no
+ * lock. A work that queues itself again waits for the next run. */
 static void dev_work_run(void)
 {
     struct drm_work *work;
@@ -1878,23 +1917,12 @@ static void dev_work_run(void)
         todo += dev_work_due(work, now);
     }
     spin_unlock_irqrestore(&work_lock, flags);
-    while (n < todo) {
-        worker_bkl_enter(1);
-        flags = spin_lock_irqsave(&work_lock);
-        for (work = dev_works; work && !dev_work_due(work, now); work = work->next) {
-        }
-        if (!work) {
-            spin_unlock_irqrestore(&work_lock, flags);
-            worker_bkl_exit(1);
-            break;
-        }
-        dev_work_unlink(work);
-        spin_unlock_irqrestore(&work_lock, flags);
+    while (n < todo && (work = dev_work_next(now)) != NULL) {
         dev = work->dev;
         if (!dev->unplugged) {
             work->fn(work);
         }
-        worker_bkl_exit(1);
+        dev_work_ended();
         drm_dev_put(dev);
         n++;
     }
@@ -1902,8 +1930,8 @@ static void dev_work_run(void)
 }
 
 /** Send the queued hotplug events, Linux's
- * drm_kms_helper_connector_hotplug_event for each, under the big lock,
- * which the uevent and the console's client take the lock for. */
+ * drm_kms_helper_connector_hotplug_event for each, under no lock: the uevent
+ * and the console's client take their own. */
 static void hotplug_work(void)
 {
     struct drm_connector *connector;
@@ -1919,12 +1947,10 @@ static void hotplug_work(void)
         nhotplugs--;
         k_memmove(hotplugs, hotplugs + 1, (uint32_t)nhotplugs * sizeof(hotplugs[0]));
         spin_unlock_irqrestore(&work_lock, flags);
-        worker_bkl_enter(1);
         if (!connector->dev->unplugged) {
             drm_sysfs_connector_hotplug_event(connector);
             drm_client_dev_hotplug(connector->dev);
         }
-        worker_bkl_exit(1);
         drm_dev_put(connector->dev);
         works_count(1);
     }
@@ -2014,24 +2040,16 @@ static int commit_due(struct commit_work *w)
  * the same objects has. The thread sleeps in no wait for a fence, whose
  * callback queues the work again.
  *
- * A tail reaches the driver's display hooks, which take only their own locks
- * on a device with DRIVER_KMS_UNLOCKED and need the big lock on any other, as
- * the ATOMIC ioctl's dispatch decides (`ioctl_call`, drm.c). So a nonblocking
- * commit's tail on i915 runs under the device's commit lock alone, as a
- * blocking one does in the ioctl. Like every kernel thread, the queue's is
- * not switched by the tick (`no_tick_switch`): a tail runs here as it runs
- * inline in a system call and gives way only where it sleeps, so a driver's
- * state, such as the transport a virtio-gpu card sits on, never changes
- * under it.
+ * A tail runs under the device's commit lock alone, as a blocking commit's
+ * does in the ioctl, and the driver's display hooks take their own.
  */
 static void commit_run(struct work *work)
 {
     struct commit_work *w =
         (struct commit_work *)(void *)((char *)work - offsetof(struct commit_work, work));
     struct drm_device *dev = w->state.dev;
-    int big = !drm_core_check_feature(dev, DRIVER_KMS_UNLOCKED), last;
+    int last;
 
-    worker_bkl_enter(big);
     drm_modeset_lock_nointr(dev);
     /* A run that began before the tail ended has one more behind it. */
     last = w->done && !work_pending(work);
@@ -2039,7 +2057,6 @@ static void commit_run(struct work *work)
         work_finish(w);
     }
     drm_modeset_unlock(dev);
-    worker_bkl_exit(big);
     if (last) {
         kfree(w);
         drm_dev_put(dev);
@@ -2051,14 +2068,12 @@ int32_t drm_atomic_queues_start(void)
     if (flip_queue && modeset_queue) {
         return 0;
     }
-    worker_bkl_enter(1);
     if (!flip_queue) {
         flip_queue = workq_create("kdrm_flip", WORKQ_HIGH);
     }
     if (!modeset_queue) {
         modeset_queue = workq_create("kdrm_modeset", WORKQ_ORDERED);
     }
-    worker_bkl_exit(1);
     return flip_queue && modeset_queue ? 0 : -ENOMEM;
 }
 

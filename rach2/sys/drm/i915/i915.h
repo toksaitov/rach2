@@ -40,9 +40,9 @@
  * between its copies in and out, an object's free and hooks, a fault,
  * the display's pins, retirement, the heartbeat and reset, debugfs, a
  * file's release and the unplug. Every wait for the GPU or a fence lets
- * it go for the sleep and takes it back after (`i915_gem_lock_drop`), as
- * the big lock goes at every sleep, so that what a waiter waits on, the
- * heartbeat's reset among it, never waits on the waiter; so a holder looks
+ * it go for the sleep and takes it back after (`i915_gem_lock_drop`), so
+ * that what a waiter waits on, the heartbeat's reset among it, never waits on
+ * the waiter; so a holder looks
  * again after a wait at what it found before. Reclaim only tries it, as
  * Linux's shrinker only tries its locks. A caller preparing a shmem pin
  * before touching bindings or domains may also let it go during direct
@@ -50,14 +50,15 @@
  * wait the pages and madvise state are looked up again. The engines'
  * requests, rings and submission are under each engine's `lock`.
  *
- * The order, outermost first: the big lock; a DRM device's `mode_lock`;
- * a file's context list lock (`struct i915_file`); the GEM lock, then the
- * other locks of objects, which may sleep; a reservation's lock; then the
- * locks of the hardware, which a holder takes with interrupts off and never
- * sleeps under: an engine's lock, the frequency lock of RPS, then the register
- * lock of forcewake and of any read and write the interrupt handler also
- * makes, then the interrupt mask's. The interrupt handler takes only the
- * hardware locks.
+ * The driver runs without the big lock, which it takes only to start its worker
+ * and to leave the memory notifier's list. The order, outermost first: a DRM
+ * device's `mode_lock`; a file's context list lock (`struct i915_file`); the
+ * GEM lock, then the other locks of objects, which may sleep; a reservation's
+ * lock; then the locks of the hardware, which a holder takes with interrupts
+ * off and never sleeps under: an engine's lock, the frequency lock of RPS, then
+ * the register lock of forcewake and of any read and write the interrupt
+ * handler also makes, then the interrupt mask's. The interrupt handler takes
+ * only the hardware locks.
  *
  * Interrupts. Every source is masked and its enable cleared before the
  * device's message is enabled, and a source is unmasked only once the
@@ -384,9 +385,8 @@ struct i915_irq {
  * waits for has signalled and every request before it has gone, as the
  * one timeline of a legacy ring in Linux orders them: `queued` is the
  * oldest request on the list not yet given to the chip, NULL when all
- * are. `kick` is set, under `lock`, when a request's last fence signals
- * outside the big kernel lock, and the submission worker then moves the
- * tail (i915_request.c).
+ * are. `kick` is set, under `lock`, when a request's last fence signals,
+ * and the submission worker then moves the tail (i915_request.c).
  *
  * Counts. `submitted` counts the requests given to the chip and `retired`
  * those retired with their breadcrumb written and no error, since the GT
@@ -2072,8 +2072,8 @@ int32_t i915_ggtt_insert(struct drm_i915_private *i915, uint64_t offset, const u
 /** Point the entries of [offset, offset + size) at the scratch page and
  * flush the GTT's cache once, after the last: 0, or `i915_ggtt_insert`'s
  * errors. With `may_yield` set, a caller that holds the GEM lock and keeps
- * the range reserved until the clear returns lets the big lock go every
- * 512 entries; only a caller that may sleep sets it, never one inside an
+ * the range reserved until the clear returns gives way every 512 entries;
+ * only a caller that may sleep sets it, never one inside an
  * MMU notifier's callback, its deferred revoke or the shrinker. */
 int32_t i915_ggtt_clear_range(struct drm_i915_private *i915, uint64_t offset, uint64_t size,
                               int may_yield);
@@ -2453,9 +2453,10 @@ void i915_gt_park(struct drm_i915_private *i915);
  * Read the pcode mailbox's command `mbox`, as Linux's snb_pcode_read: the
  * data written, the command posted with GEN6_PCODE_READY, the ready bit
  * waited for, 20.5 ms at most, then the data read back into `*val` and,
- * when `val1` is not NULL, `*val1`. The callers hold the big kernel lock,
- * which keeps one command in the mailbox at a time, as Linux's sb_lock;
- * never from an interrupt.
+ * when `val1` is not NULL, `*val1`. One command is in the mailbox at a time,
+ * for which Linux has sb_lock: the callers hold the GEM lock with the device
+ * awake, or bring the device up, or put it to sleep or wake it, when nobody
+ * else has it awake. Never from an interrupt.
  *
  * @return 0; -EAGAIN when a command is in the mailbox already; -ETIMEDOUT
  *         when it was not taken, named "pcode mailbox"; or the pcode's
@@ -2598,9 +2599,9 @@ int32_t i915_firstlight_run(struct drm_i915_private *i915);
 /*
  * Buffers (i915_gem.c, i915_vma.c, i915_gem_tiling.c, i915_gem_mman.c,
  * i915_gem_prime.c, i915_gem_evict.c, i915_gem_shrinker.c,
- * i915_gem_userptr.c and i915_fence.c). Every one is
- * called under the big kernel lock; those that wait may sleep, and the lock
- * is let go while they do.
+ * i915_gem_userptr.c and i915_fence.c). Those that change a buffer run under
+ * the GEM lock, as the Locking rule above says; those that wait may sleep,
+ * and the lock is let go while they do.
  */
 
 extern const struct drm_gem_object_funcs i915_gem_object_funcs;
@@ -3132,7 +3133,7 @@ void i915_gem_lock_retake(struct drm_i915_private *i915, int dropped);
  */
 uint32_t i915_gem_shrink_flags(struct drm_i915_private *i915, uint32_t want, uint32_t flags);
 
-/* The longest the shrinker's walk holds the big lock, in microseconds, and
+/* The longest the shrinker's walk holds the GEM lock, in microseconds, and
  * the most objects it purges, before it gives way, as Linux's shrinker
  * calls cond_resched after each batch it scans (mm/shrinker.c). */
 #define I915_SHRINK_SLICE_US 2000u
@@ -3141,8 +3142,8 @@ uint32_t i915_gem_shrink_flags(struct drm_i915_private *i915, uint32_t want, uin
 /* Where a walk of `i915_gem_shrink_walk` that goes on from the last one
  * went, and how it gives way. With `yield` set, for a walk whose caller
  * took the GEM lock itself and may sleep, it gives way between two objects
- * once it has looked at one since it last did and has held the big lock
- * I915_SHRINK_SLICE_US or purged I915_SHRINK_BATCH objects: it lets the GEM
+ * once it has looked at one since it last did and has held the GEM lock
+ * I915_SHRINK_SLICE_US or purged I915_SHRINK_BATCH objects: it lets the
  * lock go, with `gem.no_yield` put back to `no_yield` meanwhile, and only
  * tries to take it back. */
 struct i915_shrink_lap {
@@ -3154,6 +3155,7 @@ struct i915_shrink_lap {
     uint32_t looked;  /* objects looked at since it last gave way */
     uint32_t purged;  /* of them, those purged */
     uint8_t no_yield; /* `gem.no_yield` while the lock is let go */
+    int64_t since;    /* when it last took the lock, by dma_fence_now */
 };
 
 /* `i915_gem_shrink_flags` looking at no more than `scan` objects, adding
@@ -3253,9 +3255,9 @@ void i915_fence_write(struct drm_i915_private *i915, int id, uint64_t start, uin
                       uint32_t stride, uint32_t tiling);
 
 /*
- * The display. Each runs under the big kernel lock in process context
- * unless it says otherwise; the commit's hooks run under the DRM device's
- * commit lock.
+ * The display. Each runs in process context under the DRM device's
+ * `mode_lock`, as the commit's hooks do, or at the bind and the unplug, when
+ * nothing else reaches the display, unless it says otherwise.
  */
 
 /**
@@ -5020,7 +5022,7 @@ int32_t i915_display_status_sample(struct drm_i915_private *i915, enum i915_disp
  * card's uevent finds its parent's driver. 0, or -ENOSPC when every record
  * of a bound device is taken, or the error of showing it, which fails the
  * bind as Linux's really_probe stops when driver_sysfs_add fails, with
- * nothing shown. From the bind, under the big lock. */
+ * nothing shown. From the bind. */
 int32_t i915_handoff_link(struct drm_i915_private *i915);
 
 /** A device `i915_handoff_link` showed is registered: send the function's

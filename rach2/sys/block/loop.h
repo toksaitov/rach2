@@ -96,19 +96,25 @@ void loop_device_gone(block_device_t *device);
  * nothing for a device with no file. */
 void loop_rename(int index, const char *path);
 
-/** One line of /proc/loop for `index`, written into `buffer` of `cap` bytes:
- * its size, `rw` or `ro`, its writes and syncs, and its path or `(gone)`.
- * Returns its length, or 0 when the slot is free. */
-int loop_line(int index, char *buffer, uint32_t cap);
-
-/** The path the file that backs loop device `index` was attached by, and
- * in `*autoclear` its autoclear flag, for /sys/block/loopN/loop; NULL when
- * no file backs it. */
-const char *loop_backing(int index, int *autoclear);
-
 /** The longest backing path a control line may name; a line is that plus
  * its command word, and a longer write is refused. */
 #define LOOP_PATH_MAX 64
+
+/** One line of /proc/loop for `index`, written into `buffer` of `cap` bytes:
+ * its size, `rw` or `ro`, its writes and syncs, and its path or `(gone)`.
+ * Returns its length, or 0 when the slot is free or an attachment is still
+ * being made in it. This and the two calls below need no big lock; the first
+ * two take it to release a device whose medium went, and so may sleep. */
+int loop_line(int index, char *buffer, uint32_t cap);
+
+/** Whether a file backs loop device `index`: 1 with the path it was attached
+ * by copied into `path`, when that is not NULL, and the device's autoclear
+ * flag in `*autoclear`, for /sys/block/loopN/loop; or 0. */
+int loop_backing(int index, char path[LOOP_PATH_MAX], int *autoclear);
+
+/** The size in sectors and the counts of the transfers of loop device `index`:
+ * 1, or 0 with no file attached. */
+int loop_counts(int index, uint64_t *sectors, struct block_stats *stats);
 
 /**
  * The write handler behind /dev/loop-control: one command a write, `attach

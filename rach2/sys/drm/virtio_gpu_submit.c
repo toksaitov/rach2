@@ -544,10 +544,16 @@ static int32_t submit_begin(struct virtio_gpu_device *vg, struct drm_file *file,
     }
     *context = vg->fence_context;
     if (a->flags & VIRTGPU_EXECBUF_RING_IDX) {
-        if (!ctx || a->ring_idx >= ctx->num_rings || !ctx->base_fence_ctx) {
+        if (!ctx) {
             return -EINVAL;
         }
+        mutex_lock(&ctx->lock);
+        rc = a->ring_idx < ctx->num_rings && ctx->base_fence_ctx ? 0 : -EINVAL;
         *context = ctx->base_fence_ctx + a->ring_idx;
+        mutex_unlock(&ctx->lock);
+        if (rc) {
+            return rc;
+        }
     }
     vgpu_reap(vg);
     EXEC_MARK(marks, 1);
@@ -650,7 +656,7 @@ int32_t vgpu_execbuffer_ioctl(struct drm_device *dev, void *data, struct drm_fil
     }
     submit_sync_publish(cmd, ins, outs, a);
     EXEC_MARK(marks, 8);
-    vgpu_cmd_send_sleepable(cmd, submit_done, s);
+    vgpu_cmd_send(cmd, submit_done, s);
     EXEC_MARK(marks, 9);
 #ifdef RACH2_VGPU_PROFILE
     vgpu_profile_exec(vg, marks);

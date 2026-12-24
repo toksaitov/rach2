@@ -13,6 +13,13 @@
 /** The sector size every block device in Rach2 uses. */
 #define BLOCK_SECTOR_SIZE 512
 
+/* The characters of a disk's model, words 27-46 of IDENTIFY as ATA lays them
+ * out, and the most of its serial number. A stick's unit serial page can be
+ * longer than IDENTIFY's field; one that does not fit here is not published,
+ * since a prefix of a serial does not identify a disk. */
+#define DISK_MODEL_CHARS 40
+#define DISK_SERIAL_MAX  63
+
 typedef struct block_device block_device_t;
 
 struct block_request;

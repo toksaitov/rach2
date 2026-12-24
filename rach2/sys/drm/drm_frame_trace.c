@@ -53,14 +53,16 @@ void drm_frame_trace(enum drm_frame_event event, uint32_t object, uint64_t a, ui
     spin_unlock_irqrestore(&frame_trace_lock, flags);
 }
 
-/** Give a stopped capture's size and optionally copy it. The big lock
- * serializes reads and control writes. Once stopped, no producer writes. */
+/** Give a stopped capture's size and optionally copy it, under the lock
+ * that a start takes to begin the next. */
 static int32_t frame_trace_show(void *data, char *buf, uint32_t cap)
 {
-    uint32_t bytes, len;
+    uint32_t bytes, len, flags;
 
     (void)data;
+    flags = spin_lock_irqsave(&frame_trace_lock);
     if (drm_frame_trace_enabled) {
+        spin_unlock_irqrestore(&frame_trace_lock, flags);
         return -EBUSY;
     }
     bytes = capture.count * sizeof(records[0]);
@@ -69,10 +71,11 @@ static int32_t frame_trace_show(void *data, char *buf, uint32_t cap)
         k_memcpy(buf, &capture, sizeof(capture));
         k_memcpy(buf + sizeof(capture), records, bytes);
     }
+    spin_unlock_irqrestore(&frame_trace_lock, flags);
     return (int32_t)len;
 }
 
-/** Start a fresh capture or stop the current one. The big lock is held. */
+/** Start a fresh capture or stop the current one. */
 static int32_t frame_trace_store(void *data, const char __user *buf, uint32_t len)
 {
     char word[6];

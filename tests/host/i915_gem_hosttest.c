@@ -1020,11 +1020,11 @@ static void table_and_unplug(void)
         uint32_t want = DRM_RENDER_ALLOW;
 
         if (i915_ioctls[i].cmd == DRM_IOCTL_I915_GET_PIPE_FROM_CRTC_ID) {
-            want = DRM_MODESET_LOCK | DRM_UNLOCKED;
+            want = DRM_MODESET_LOCK;
         } else if (i915_ioctls[i].cmd == DRM_IOCTL_I915_GET_SPRITE_COLORKEY) {
-            want = DRM_MASTER | DRM_UNLOCKED;
+            want = DRM_MASTER;
         } else if (i915_ioctls[i].cmd == DRM_IOCTL_I915_SET_SPRITE_COLORKEY) {
-            want = DRM_MASTER | DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS;
+            want = DRM_MASTER | DRM_MODESET_LOCK;
         }
         bad += !i915_ioctls[i].func ||
                (want == DRM_RENDER_ALLOW ? !(i915_ioctls[i].flags & DRM_RENDER_ALLOW)
@@ -1036,10 +1036,7 @@ static void table_and_unplug(void)
     CHECK(
         !bad && !dup,
         "ioctls: each has a handler, a render node may call each but the display's, numbers apart");
-    for (i = 0, bad = 0; i < I915_NUM_IOCTLS; i++) {
-        bad += !(i915_ioctls[i].flags & DRM_UNLOCKED);
-    }
-    CHECK(!bad, "ioctls: every i915 row has its own locks and runs without the big lock");
+
     CHECK(UAPI_IOC_NR(DRM_IOCTL_I915_GEM_MMAP_GTT) == UAPI_IOC_NR(DRM_IOCTL_I915_GEM_MMAP_OFFSET) &&
               UAPI_IOC_SIZE(DRM_IOCTL_I915_GEM_MMAP_OFFSET) == 32,
           "ioctls: MMAP_OFFSET extends MMAP_GTT's number");

@@ -5,6 +5,7 @@
  *
  * host-deps: rach2/sys/keymap.c tests/host/compat/kheap_host.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
+ * host-deps: tests/host/compat/mutex_none.c
  *
  * Both files are included whole. A row sets the caller, a process of the
  * console's session, the holder of /fb, a privileged process or none of
@@ -137,17 +138,6 @@ unsigned int arch_atomic_xchg(volatile unsigned int *p, unsigned int value)
 
     *p = value;
     return was;
-}
-
-void mutex_lock(struct mutex *m)
-{
-    (void)m;
-    CHECK(locks_held == 0, "a mutex is taken under no spinlock");
-}
-
-void mutex_unlock(struct mutex *m)
-{
-    (void)m;
 }
 
 /** The console's settings, which nothing changes beside a save. */

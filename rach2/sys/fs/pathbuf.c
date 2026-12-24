@@ -13,6 +13,7 @@
 #include "../mm/kheap.h"
 #include "../mm/paging.h"
 #include "../proc/process.h"
+#include "../proc/smp.h"
 
 /* A path buffer is one page from `kalloc_pages`, which has no header. */
 typedef char pathbuf_is_one_page[VFS_PATH_MAX == PAGE_SIZE ? 1 : -1];
@@ -105,7 +106,7 @@ static void path_mount_put(process_t *p, int i)
  * looks the rest up from the directory's own place in the mount
  * (`synth_lookup_at` in vfs.c). A mount of /proc passed with no node, the
  * anchor of a scoped walk, is kept as its root, with no prefix, so that the
- * walk skips only the mount's place (`mount_prefix`).
+ * walk skips only the mount's place (`skip_place`).
  */
 static int path_start(struct vfs_mount *mnt, void *node, const char *base, struct vfs_ref *ref)
 {
@@ -154,13 +155,12 @@ int path_buf_set_dir(char *buf, struct vfs_mount *mnt, void *node, const char *b
     return 0;
 }
 
-int path_buf_set_cwd(char *buf)
+int path_buf_set_cwd(char *buf, const struct vfs_ref *at, const char *cwd)
 {
-    struct fs_struct *fs = current_proc->fs;
-    int task = path_buf_set_dir(buf, fs->cwd_mnt, fs->cwd_node, proc_cwd(current_proc));
+    int task = path_buf_set_dir(buf, at->mnt, at->node, cwd);
     int i;
 
-    if (!task && fs->cwd_mnt) {
+    if (!task && at->mnt) {
         return 0;
     }
     for (i = 0; i < PATH_BUFS; i++) {
@@ -169,24 +169,6 @@ int path_buf_set_cwd(char *buf)
         }
     }
     return task;
-}
-
-int path_buf_take_cwd(char *buf, char *cwd)
-{
-    struct vfs_ref at;
-    int i;
-
-    if (vfs_cwd_take(cwd, &at) != 0) {
-        return -1;
-    }
-    path_buf_set_dir(buf, at.mnt, at.node, cwd);
-    vfs_cached_release(&at);
-    for (i = 0; i < PATH_BUFS; i++) {
-        if (current_proc->path_bufs[i] == buf) {
-            current_proc->path_cwd |= 1u << i;
-        }
-    }
-    return 0;
 }
 
 /** The slot of the caller's path page that `path` is, when the page keeps
@@ -224,20 +206,17 @@ int path_buf_cwd_retake(const char *path)
     process_t *p = current_proc;
     struct vfs_ref now, was;
     int i = cwd_page(p, path);
-    uint32_t flags;
 
     if (i < 0 || !path_buf_cwd_moved(path)) {
         return 0;
     }
-    flags = spin_lock_irqsave(&p->fs->lock);
-    now.mnt = p->fs->cwd_mnt;
-    now.node = p->fs->cwd_node;
-    spin_unlock_irqrestore(&p->fs->lock, flags);
+    vfs_cwd_hold(NULL, &now);
     if (!now.mnt || !now.node || !p->path_mount[i]) {
+        if (now.mnt) {
+            vfs_desc_close(now.mnt, now.node, NULL);
+        }
         return -1;
     }
-    vfs_ref_hold(&now);
-    vfs_desc_open(now.mnt);
     was.mnt = p->path_mount[i];
     was.node = p->path_node[i];
     p->path_mount[i] = now.mnt;
@@ -271,30 +250,55 @@ void path_buf_set_mount(char *buf, struct vfs_mount *mnt)
     path_buf_set_dir(buf, mnt, NULL, NULL);
 }
 
-/** Locate a held mount in the caller's root, or in the whole mount table
- * for a directory marked as outside that root. Return its visible prefix. */
-static const char *mount_prefix(const process_t *p, const struct vfs_mount *mnt, const char *path)
+/** What is left of the path `s` past the path `prefix`, neither with a slash
+ * before it or after `prefix`; NULL for a path outside `prefix`. */
+static const char *skip_prefix(const char *prefix, const char *s)
 {
-    char *root;
-    struct vfs_ref ref;
-    const char *place;
-    size_t len = 0;
-    int rc;
+    while (*prefix == '/') {
+        prefix++;
+    }
+    while (*s == '/') {
+        s++;
+    }
+    if (*prefix) {
+        while (*prefix && *prefix == *s) {
+            prefix++;
+            s++;
+        }
+        if (*prefix || (*s && *s != '/')) {
+            return NULL;
+        }
+    }
+    while (*s == '/') {
+        s++;
+    }
+    return s;
+}
 
-    if (!p->fs->root_mnt || (path[0] == '/' && path[1] == '/')) {
-        return mnt->covered_path;
+/** What is left of `path` past the place of the held mount `mnt`, as the caller
+ * names it from its root, or from the root of the mount table for a path marked
+ * as outside that root by two slashes; NULL when `path` is not below that place
+ * or the place not below the root. The mount's place is read in one read
+ * section of RCU, since a move gives the mount another. May sleep. */
+static const char *skip_place(const struct vfs_mount *mnt, const char *path)
+{
+    char *root = NULL;
+    const char *place;
+    struct vfs_ref ref;
+    size_t len = 0;
+    int rc = 0;
+
+    if (current_proc->fs->root_mnt && !(path[0] == '/' && path[1] == '/')) {
+        root = kmalloc(VFS_COVERED_PATH_MAX);
+        rc = root ? vfs_root_take(&ref) : -ENOMEM;
+        if (rc == 0) {
+            rc = vfs_node_path_unlocked(ref.mnt, ref.node, root, VFS_COVERED_PATH_MAX);
+            vfs_ref_release(&ref);
+        }
     }
-    ref.mnt = p->fs->root_mnt;
-    ref.node = p->fs->root_node;
-    if (vfs_enter(ref.mnt) != 0) {
-        return NULL;
-    }
-    vfs_ref_hold(&ref);
-    root = kmalloc(VFS_COVERED_PATH_MAX);
-    rc = root ? vfs_node_path(ref.mnt, ref.node, root, VFS_COVERED_PATH_MAX) : -ENOMEM;
-    vfs_ref_release(&ref);
-    place = mnt->covered_path;
-    if (rc == 0 && (root[0] != '/' || root[1])) {
+    rcu_read_lock();
+    place = rcu_dereference(const char, mnt->covered_path);
+    if (rc == 0 && root && root[1]) {
         while (root[len] && place[len] == root[len]) {
             len++;
         }
@@ -302,8 +306,10 @@ static const char *mount_prefix(const process_t *p, const struct vfs_mount *mnt,
             rc = -ENOENT;
         }
     }
+    path = rc == 0 ? skip_prefix(place + len, path) : NULL;
+    rcu_read_unlock();
     kfree(root);
-    return rc == 0 ? place + len : NULL;
+    return path;
 }
 
 struct vfs_mount *path_buf_mount(const char **path, void **node)
@@ -316,7 +322,7 @@ struct vfs_mount *path_buf_mount(const char **path, void **node)
     }
     for (i = 0; i < PATH_BUFS; i++) {
         struct vfs_mount *m = p->path_mount[i];
-        const char *s = *path, *prefix;
+        const char *s = *path;
 
         if (!m || (s != p->path_bufs[i] && s != p->path_bufs[i] + 1)) {
             continue;
@@ -334,27 +340,9 @@ struct vfs_mount *path_buf_mount(const char **path, void **node)
             *node = p->path_node[i];
             return m;
         }
-        prefix = mount_prefix(p, m, s);
-        if (!prefix) {
+        s = skip_place(m, s);
+        if (!s) {
             return NULL;
-        }
-        while (*prefix == '/') {
-            prefix++;
-        }
-        while (*s == '/') {
-            s++;
-        }
-        if (*prefix) {
-            while (*prefix && *prefix == *s) {
-                prefix++;
-                s++;
-            }
-            if (*prefix || (*s && *s != '/')) {
-                return NULL;
-            }
-        }
-        while (*s == '/') {
-            s++;
         }
         *path = s;
         *node = m->root;
@@ -423,18 +411,15 @@ const char *fs_cwd(const struct fs_struct *fs)
     return fs->cwd_long ? fs->cwd_long : fs->cwd;
 }
 
-const char *proc_cwd(const struct process *p)
-{
-    return fs_cwd(p->fs);
-}
-
 uint32_t fs_dirs_read(struct fs_struct *fs, char *path, struct vfs_ref *root)
 {
     uint32_t flags = spin_lock_irqsave(&fs->lock);
     const char *cwd = fs_cwd(fs);
     uint32_t moves = fs->dirs.moves;
 
-    k_memcpy(path, cwd, k_strlen(cwd) + 1);
+    if (path) {
+        k_memcpy(path, cwd, k_strlen(cwd) + 1);
+    }
     if (root) {
         root->mnt = fs->root_mnt;
         root->node = fs->root_node;
@@ -483,21 +468,32 @@ int proc_root_name_of(const struct process *p, char *buf, uint32_t cap)
 
 int proc_dir_hold(const struct process *p, int root, struct vfs_ref *out)
 {
-    uint32_t flags = task_lock(p);
-    struct fs_struct *fs = p->fs;
+    struct fs_struct *fs;
+    uint32_t flags;
+    int big = 0, rc;
 
-    if (fs) {
-        spin_lock(&fs->lock);
-        out->mnt = root ? fs->root_mnt : fs->cwd_mnt;
-        out->node = root ? fs->root_node : fs->cwd_node;
-        if (out->mnt) {
-            vfs_ref_hold(out);
-            vfs_desc_open(out->mnt);
+    for (;;) {
+        flags = task_lock(p);
+        fs = p->fs;
+        rc = -ENOENT;
+        if (fs) {
+            spin_lock(&fs->lock);
+            out->mnt = root ? fs->root_mnt : fs->cwd_mnt;
+            out->node = root ? fs->root_node : fs->cwd_node;
+            rc = vfs_try_hold(out);
+            spin_unlock(&fs->lock);
         }
-        spin_unlock(&fs->lock);
+        task_unlock(p, flags);
+        if (rc != -EAGAIN) {
+            break;
+        }
+        bkl_enter();
+        big = 1;
     }
-    task_unlock(p, flags);
-    return fs ? 0 : -ENOENT;
+    if (big) {
+        bkl_exit();
+    }
+    return rc;
 }
 
 int proc_dir_held(const struct vfs_mount *mnt, const void *node, int root)

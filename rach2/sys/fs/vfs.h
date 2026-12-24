@@ -239,8 +239,8 @@ struct vfs_ops {
      * `*left` at a `..` that climbs above the mount root, which the walk
      * takes there; VFS_ROOT with `*left` at the name of a nameless mount at
      * the mount root, which the walk enters; VFS_ENTER with a nameless mount
-     * entered by more than one name in `*node`, not held, and `*left` past
-     * those names, which the walk enters; VFS_LINK with the node of a
+     * entered by more than one name in `*node`, entered, and `*left` past
+     * those names, which the walk goes on in; VFS_LINK with the node of a
      * /proc/PID/fd/N, cwd or root link held and `*left` at the rest after
      * it, which the walk goes on with from the link's object; or a negative
      * errno. */
@@ -1297,6 +1297,24 @@ void vfs_attrs_unlock(struct vfs_mount *mnt);
  */
 int vfs_cwd_take(char *text, struct vfs_ref *start);
 
+/**
+ * The caller's working directory of any type, for a path page or a call that
+ * keeps it across a sleep: its path into `text`, a path page or NULL for none,
+ * and its pair into `at`, held as a descriptor holds its file (`vfs_try_hold`),
+ * both of one moment, under the lock of the caller's `fs_struct`. The caller
+ * gives a pair whose mount is not NULL back with `vfs_desc_close`. The big lock
+ * is taken where the node's hold needs it, so no spinlock may be held.
+ */
+void vfs_cwd_hold(char *text, struct vfs_ref *at);
+
+/** Hold the object `r`, which a lock of the caller's keeps where it was found,
+ * as a descriptor holds its file: the node, and the mount's count, for
+ * `vfs_desc_close`; nothing for a NULL mount. 0; or -EAGAIN with nothing held
+ * when the type counts its nodes' holds under the big lock and the caller has
+ * not got it: the caller lets go of its lock, takes that one and looks again.
+ * Does not sleep, so the caller's lock may be a spinlock. */
+int vfs_try_hold(const struct vfs_ref *r);
+
 /** Give back what `vfs_cwd_take` or `vfs_resolve_cached` took, if anything;
  * may sleep, for a last put, which takes the big lock for a type that does
  * not set `reads_unlocked`. */
@@ -1725,9 +1743,7 @@ struct vfs_dirs_new {
  * to change the paths of the processes they concern after they began their
  * change of the places, so that a path from before such a change is never
  * stored after it. Otherwise 0; -ENOMEM; or -ENAMETOOLONG for a path past
- * VFS_PATH_MAX, with nothing changed. A caller takes the big lock first when
- * another thread shares `fs` (`fs_users`), since one that has that lock reads
- * its own directories without the record's.
+ * VFS_PATH_MAX, with nothing changed. Needs no big lock; may sleep.
  */
 int vfs_dirs_store(struct fs_struct *fs, const struct vfs_dirs_new *to, const struct vfs_stamp *st);
 
@@ -1883,6 +1899,13 @@ int vfs_file_locked(const struct vfs_mount *mnt);
  * a directory checks it again under the lock.
  */
 void vfs_node_lock(const struct vfs_ref *ref);
+/**
+ * `vfs_node_lock` for a caller that changes the file without asking the
+ * program that serves it, as a write does into the pages of FUSE's writeback
+ * cache or into a backing file: 0 with the lock, or -EINTR without it, when
+ * SIGKILL ended the wait (`vfs_ns_lock`). `vfs_node_unlock` follows either.
+ */
+int vfs_node_lock_killable(const struct vfs_ref *ref);
 /** Give back one take of the lock `vfs_node_lock` took for `ref`. */
 void vfs_node_unlock(const struct vfs_ref *ref);
 
@@ -2469,7 +2492,8 @@ int vfs_fsync_error(struct vfs_mount *mnt, uint32_t *seen);
  * one for each of its references (`refs`) and operations in flight. An
  * unmount waits out the operations and answers EBUSY while anything else
  * refers to the mount. Zero when nothing is mounted from the device, which
- * the stick and loop drivers wait for before they free one.
+ * the stick and loop drivers wait for before they free one. The count is exact
+ * under the big lock.
  */
 int vfs_device_holds(block_device_t *dev);
 

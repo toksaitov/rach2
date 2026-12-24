@@ -1692,6 +1692,16 @@ static void cfg_put(struct usb_cfg *cfg)
     spin_unlock_irqrestore(&class_lock, flags);
 }
 
+int usb_core_function_get(struct usb_function *function)
+{
+    return cfg_hold((struct class_fn *)function);
+}
+
+void usb_core_function_put(struct usb_function *function)
+{
+    cfg_put(((struct class_fn *)function)->cfg);
+}
+
 /** Let go of one reference to the request `r`, freeing it with the last,
  * which lets go of its block's. */
 static void request_put(struct class_request *r)
@@ -1816,14 +1826,11 @@ static struct class_fn *fn_of_endpoint(struct usb_device_state *d, int dci,
     return 0;
 }
 
-/** Give the driver of `fs`, until it is detached, the completion `c`, under
- * the big lock, as every call of a class driver is made. */
+/** Give the driver of `fs`, until it is detached, the completion `c`. */
 static void fn_deliver(struct class_fn *fs, const struct usb_completion *c)
 {
     if (fs->attached && !fs->detached && fs->f.driver->completion) {
-        usb_call_begin();
         fs->f.driver->completion(&fs->f, c);
-        usb_call_end();
     }
 }
 
@@ -2027,9 +2034,7 @@ static int fn_attach_all(struct usb_device_state *d)
         }
         fs->f.gone = 0;
         fs->attached = 1; /* so that `attach` may submit */
-        usb_call_begin();
         refused = fs->f.driver->attach(&fs->f);
-        usb_call_end();
         if (!refused) {
             attached++;
             klog(KLOG_INFO, "usb", "device: port %s: interface %d: %s", path_of(d),
@@ -2117,9 +2122,7 @@ static void fn_gone_all(struct usb_device_state *d)
         struct class_fn *fs = &cfg->fn[k];
 
         if (fs->attached && fs->f.driver->gone) {
-            usb_call_begin();
             fs->f.driver->gone(&fs->f);
-            usb_call_end();
         }
     }
 }
@@ -2139,9 +2142,7 @@ static void fn_detach_all(struct usb_device_state *d)
             fs->detached = 1;
             spin_unlock_irqrestore(&class_lock, flags);
             if (fs->f.driver->detach) {
-                usb_call_begin();
                 fs->f.driver->detach(&fs->f);
-                usb_call_end();
             }
         }
     }

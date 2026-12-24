@@ -152,13 +152,13 @@ static int64_t vkms_now(void)
  */
 
 /* The frames of the pages of a plane's buffer object that its framebuffer
- * covers, which a composition looks up under the big lock before it lets
- * the lock go: `n` pages from page `first` of `obj`, each page's frame in
- * `phys`, 0 for one that reads as zeros, with bit 0 set where the
- * composition took a pin on it. `live` is set when a frame could not be
- * pinned, a device's, which a reset of its device may take back: such a
- * plane's frames are looked up again at each read, and its composition
- * keeps the lock. */
+ * covers, which a composition looks up before its rows: `n` pages from page
+ * `first` of `obj`, each page's frame in `phys`, 0 for one that reads as
+ * zeros, with bit 0 set where the composition took a pin on it. `live` is
+ * set when a frame could not be pinned, a device's, which a reset of its
+ * device may take back: such a plane's frames are looked up again at each
+ * read, and a read beside the reset finds what the device's range then
+ * holds. */
 struct vkms_pages {
     struct drm_gem_object *obj;
     uintptr_t *phys;
@@ -176,8 +176,7 @@ struct vkms_pages {
  * no other processor drop a translation, where the shared slots of
  * `kmap_temp` have every processor drop its own each time a pool runs out,
  * a wait on each virtual processor the host holds back. On x86-64 both are
- * the direct map. Needs no big lock unless `pg->live`, when a frame
- * without a pin is looked up again.
+ * the direct map.
  */
 static void vkms_read(const struct vkms_pages *pg, uint64_t off, uint8_t *dst, uint32_t len)
 {
@@ -354,8 +353,8 @@ static void apply_lut(uint16_t *out, uint32_t w, const struct drm_color_lut *lut
 }
 
 #ifndef RACH2_HOSTTEST
-/** Give way between two rows of a frame, which hold no big lock: this
- * processor to a thread queued on it. */
+/** Give way between two rows of a frame: this processor to a thread queued
+ * on it. */
 static void compose_give_way(void)
 {
     sched_service_point();
@@ -373,35 +372,12 @@ static void compose_unpin(uintptr_t phys)
 {
     frame_unpin(phys);
 }
-
-/** Let go of the big lock for the rows of a frame; the depth for
- * `compose_relock`. */
-static int compose_unlock(void)
-{
-    uint32_t flags = kirq_save();
-    int depth = bkl_drop();
-
-    kirq_restore(flags);
-    return depth;
-}
-
-/** Take the big lock again at the `depth` `compose_unlock` let go of. */
-static void compose_relock(int depth)
-{
-    uint32_t flags;
-
-    if (depth) {
-        flags = kirq_save();
-        bkl_take(depth);
-        kirq_restore(flags);
-    }
-}
 #else
-/* The host tests have no big lock and no other thread; a test may run here
- * what another thread would run while the composer gives way, and read the
- * pins the composition holds and whether its rows run without the lock. */
+/* The host tests have no other thread; a test may run here what another
+ * thread would run while the composer gives way, and read the pins the
+ * composition holds. */
 static void (*compose_give_way_hook)(void);
-static int compose_pins, compose_unlocked, compose_pin_refuse;
+static int compose_pins, compose_pin_refuse;
 
 /** Run the test's `compose_give_way_hook`, if any. */
 static void compose_give_way(void)
@@ -429,20 +405,6 @@ static void compose_unpin(uintptr_t phys)
     (void)phys;
     compose_pins--;
 }
-
-/** Mark the rows as run without the lock. */
-static int compose_unlock(void)
-{
-    compose_unlocked = 1;
-    return 1;
-}
-
-/** Mark the lock taken again. */
-static void compose_relock(int depth)
-{
-    (void)depth;
-    compose_unlocked = 0;
-}
 #endif
 
 /**
@@ -452,7 +414,7 @@ static void compose_relock(int depth)
  * map each page of each row on its own. Nothing where the direct map
  * reaches every frame, for a plane with a frame the pool does not pin or a
  * page without a frame, or when the region has no room, which leaves the
- * reads to `kmap_cpu`. Under the big lock.
+ * reads to `kmap_cpu`.
  */
 static void compose_pages_map(struct vkms_pages *pg)
 {
@@ -489,11 +451,10 @@ static void compose_pages_map(struct vkms_pages *pg)
 /**
  * Look up into `pg`, one for each frame of the scene `s`, the frames of the
  * pages of its buffer object that its framebuffer covers, from its offset
- * for its height of rows, and pin each frame the pool keeps, so that the
- * rows may read them without the big lock: 1 when every frame found took a
- * pin, 0 when one did not (`live`), or -ENOMEM with what was taken still in
- * `pg` for `compose_pages_put`. Under the big lock, since a page may be
- * given on its first touch (`drm_gem_shmem_page`).
+ * for its height of rows, and pin each frame the pool keeps, so that it stays
+ * while the rows are read: 0, or -ENOMEM with what was taken still in `pg`
+ * for `compose_pages_put`. A page is given on its first touch
+ * (`drm_gem_shmem_page`).
  */
 static int32_t compose_pages_get(const struct vkms_scene *s, struct vkms_pages *pg)
 {
@@ -501,7 +462,6 @@ static int32_t compose_pages_get(const struct vkms_scene *s, struct vkms_pages *
     uint64_t end, first;
     uintptr_t phys;
     uint32_t i, k;
-    int32_t all = 1;
 
     k_memset(pg, 0, VKMS_MAX_PLANES * sizeof(*pg));
     for (i = 0; i < s->nframes; i++) {
@@ -530,16 +490,14 @@ static int32_t compose_pages_get(const struct vkms_scene *s, struct vkms_pages *
             pg[i].phys[k] = phys && compose_pin(phys) ? phys | 1u : phys;
             if (phys && !(pg[i].phys[k] & 1u)) {
                 pg[i].live = 1;
-                all = 0;
             }
         }
         compose_pages_map(&pg[i]);
     }
-    return all;
+    return 0;
 }
 
-/** Unmap, unpin and free what `compose_pages_get` took into `pg` for `s`.
- * Under the big lock. */
+/** Unmap, unpin and free what `compose_pages_get` took into `pg` for `s`. */
 static void compose_pages_put(const struct vkms_scene *s, struct vkms_pages *pg)
 {
     uint32_t i, k;
@@ -562,19 +520,14 @@ static void compose_pages_put(const struct vkms_scene *s, struct vkms_pages *pg)
  * black background, each plane blended over those below as premultiplied,
  * the gamma table applied, and return the CRC of the rows in `*crc`, as
  * Linux 6.12's blend and compose_active_planes do. 0, or -ENOMEM. May
- * sleep. Called with the big lock held, which it holds again on return.
+ * sleep.
  *
  * A frame of 1024x768 takes some 11 ms of the testing PC's processor, and in
- * a guest under load more than a frame of 60 Hz. Linux composes under no
- * global lock (vkms_composer_worker), and so does this composer: under the
- * big lock it allocates its rows and looks up and pins the frames each
- * plane's framebuffer covers, as Linux's prepare_fb maps them before the
- * composer runs; then it lets the lock go for the rows, so that neither
- * waits for the other's system calls, and takes it again to unpin. What it
- * reads stays held by `s` and by the pins; it gives way between rows to a
- * thread queued on its processor. A frame that takes no pin is a device's,
- * which a reset of the device may take back; a scene with one keeps the
- * lock for the whole composition and looks such frames up at each read.
+ * a guest under load more than a frame of 60 Hz. The composer holds no lock
+ * for it, as Linux's (vkms_composer_worker): it looks up and pins the frames
+ * each plane's framebuffer covers, as Linux's prepare_fb maps them before the
+ * composer runs, so that what it reads stays held by `s` and by the pins, and
+ * gives way between rows to a thread queued on its processor.
  */
 static int32_t vkms_compose(const struct vkms_scene *s, uint32_t *crc)
 {
@@ -585,8 +538,7 @@ static int32_t vkms_compose(const struct vkms_scene *s, uint32_t *crc)
     const struct drm_color_lut *lut = NULL;
     const struct vkms_frame *f;
     struct vkms_pages pg[VKMS_MAX_PLANES];
-    int32_t x0, rc = 0, pinned;
-    int depth;
+    int32_t x0, rc;
 
     for (i = 0; i < s->nframes; i++) {
         f = &s->frames[i];
@@ -598,8 +550,8 @@ static int32_t vkms_compose(const struct vkms_scene *s, uint32_t *crc)
     out = (uint16_t *)kmalloc(w * 8u);
     stage = (uint16_t *)kmalloc(w * 8u);
     row = (uint8_t *)kmalloc(maxrow);
-    pinned = compose_pages_get(s, pg);
-    if (!out || !stage || !row || pinned < 0) {
+    rc = compose_pages_get(s, pg);
+    if (!out || !stage || !row || rc != 0) {
         rc = -ENOMEM;
         goto out;
     }
@@ -609,7 +561,6 @@ static int32_t vkms_compose(const struct vkms_scene *s, uint32_t *crc)
         ratio = drm_div64((uint64_t)(lut_n - 1u) << 32, 0xffffu);
     }
     *crc = 0;
-    depth = pinned ? compose_unlock() : 0;
     for (ry = 0; ry < s->height; ry++) {
         if (ry > 0) {
             compose_give_way();
@@ -644,7 +595,6 @@ static int32_t vkms_compose(const struct vkms_scene *s, uint32_t *crc)
         }
         *crc = crc32_le(*crc, (const uint8_t *)out, w * 8u);
     }
-    compose_relock(depth);
 out:
     compose_pages_put(s, pg);
     kfree(out);
@@ -802,21 +752,14 @@ static int composer_ready(void *arg)
 }
 
 /** The composer thread, kvkms: sleep in an idle wait until a vblank asks for a
- * frame, then compose it, holding the big lock but while it sleeps and for
- * the rows of the frame, which hold none (`vkms_compose`), as Linux's
- * composer holds no global lock. Like every kernel thread, it is not
- * switched by the tick (`no_tick_switch`, which `setup_process_stack` sets),
- * since a frame's last put of a framebuffer may free an imported buffer
- * through its exporter, virtio-gpu's among them; it gives way where it
- * sleeps and between frames, as Linux's vkms_composer_worker runs on a
- * workqueue whose kworker gives way between works (kernel/workqueue.c:
- * 3298-3299 in 6.12.115), and between the rows of a frame. */
+ * frame, then compose it, as Linux's vkms_composer_worker does on a
+ * workqueue. The tick does not switch it (`no_tick_switch`): it gives way
+ * where it sleeps, between frames, and between the rows of one. */
 static void composer_main(void)
 {
     struct vkms_device *v = vkms_dev;
 
     arch_irq_enable();
-    bkl_enter();
     for (;;) {
         sched_service_point();
         (void)wq_wait_event_idle(&v->composer_wait, composer_ready, v);
@@ -825,36 +768,23 @@ static void composer_main(void)
 }
 
 /** Start the composer thread on the first CRC source that needs it: 0, or
- * -ENOMEM. */
+ * -ENOMEM. The list of processes is the big lock's, which is taken for the
+ * new thread alone. */
 static int32_t composer_start(struct vkms_device *v)
 {
     process_t *p;
-    uintptr_t base;
-    uint32_t flags;
 
     if (v->composer_started) {
         return 0;
     }
-    flags = kirq_save();
-    base = kstack_alloc();
-    p = base ? alloc_process() : NULL;
+    bkl_enter();
+    p = kthread_create("kvkms", composer_main);
+    bkl_exit();
     if (!p) {
-        if (base) {
-            kstack_free(base + KERNEL_STACK_SIZE);
-        }
-        kirq_restore(flags);
         klog(KLOG_ERR, "vkms", "composer: refused: no record or stack for it");
         return -ENOMEM;
     }
-    p->kernel_stack = base + KERNEL_STACK_SIZE;
-    p->space_root = 0;
-    p->page_dir = NULL;
-    p->parent_pid = 0;
-    proc_set_comm(p, "kvkms");
-    setup_process_stack(p, composer_main);
     v->composer_started = 1;
-    sched_make_ready(p);
-    kirq_restore(flags);
     klog(KLOG_DEBUG, "vkms", "composer: kvkms is pid %d", (int)p->pid);
     return 0;
 }

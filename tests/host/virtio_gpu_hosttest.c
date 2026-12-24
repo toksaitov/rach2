@@ -24,29 +24,29 @@
  * from its offset in the buffer; scattered pages, whose entries go on past the
  * command's page into extra pages; a queue too small for the commands, which
  * holds the rest until answers make room, in order; a plane update over a
- * device that runs commands at a kick, whose one kick, without the big lock on
- * virtio-pci and with it otherwise, carries the copy, the scanout and the
- * flush, even when the queue is full; SETCRTC of a buffer whose write fence has
- * not signalled, which sends nothing to the device until it has; an error
- * answer, which fails the fence with EIO; a device that never answers, whose
- * waiter gives up after five seconds and whose late answer the reaper frees;
- * the cursor, set with its hotspot and then moved; a display change, served at
- * the next open, which rereads the EDID and the displays, clears the event and
- * sends one hotplug; the driver's ioctls; a buffer's last reference, which
- * unrefs its resource and frees its pages once the host answers; virtio-vga,
- * which removes the firmware's framebuffer from its memory BARs; a device with
- * no scanout, which has no KMS; `nomodeset` and `virtio_gpu.modeset` on the
- * boot line, which refuse the device or bind it; an unplug, which fails the
- * commands still out with ENODEV and leaves nothing allocated once the last
- * reference goes; and a reset over a transport whose backing is its own heap,
- * which zaps an object no one exported and gives its frames back, and leaves an
- * exported object its frames until it is freed; and blobs mapped from a
- * transport's pages, whose revoke stops new faults, keeps the map and queues a
- * zap of the whole blob for the commit worker, which holds the blob across the
- * zap, in which the program's last reference may go; whose free takes a queued
- * zap off the queue; whose kill holds each blob across a zap in which the
- * program's last reference goes; and one whose UNREF cannot be had, whose kill
- * passes over it at count 0 and gives its frames back, and which is freed once.
+ * device that runs commands at a kick, whose one kick, without the big lock,
+ * carries the copy, the scanout and the flush, even when the queue is full;
+ * SETCRTC of a buffer whose write fence has not signalled, which sends nothing
+ * to the device until it has; an error answer, which fails the fence with EIO;
+ * a device that never answers, whose waiter gives up after five seconds and
+ * whose late answer the reaper frees; the cursor, set with its hotspot and then
+ * moved; a display change, served at the next open, which rereads the EDID and
+ * the displays, clears the event and sends one hotplug; the driver's ioctls; a
+ * buffer's last reference, which unrefs its resource and frees its pages once
+ * the host answers; virtio-vga, which removes the firmware's framebuffer from
+ * its memory BARs; a device with no scanout, which has no KMS; `nomodeset` and
+ * `virtio_gpu.modeset` on the boot line, which refuse the device or bind it; an
+ * unplug, which fails the commands still out with ENODEV and leaves nothing
+ * allocated once the last reference goes; and a reset over a transport whose
+ * backing is its own heap, which zaps an object no one exported and gives its
+ * frames back, and leaves an exported object its frames until it is freed; and
+ * blobs mapped from a transport's pages, whose revoke stops new faults, keeps
+ * the map and queues a zap of the whole blob for the commit worker, which holds
+ * the blob across the zap, in which the program's last reference may go; whose
+ * free takes a queued zap off the queue; whose kill holds each blob across a
+ * zap in which the program's last reference goes; and one whose UNREF cannot be
+ * had, whose free stops the device, gives the frames back and frees the blob
+ * once, after which a work unplugs the device.
  *
  * Returns 0 when every row passes, 1 otherwise.
  */
@@ -462,7 +462,6 @@ int fd_free(fd_table_t *table, int fd)
 static int hotplug_events, registered, released, unplugged_calls;
 static int frees;            /* objects freed through their `free` hook */
 static int backing_releases; /* backings given back while each still had pages */
-static int unplug_releases;  /* `backing_releases` once the last unplug's kill ended */
 
 /** Fill a device for `driver`, as drm.c does. */
 void drm_dev_init(struct drm_device *d, const struct drm_driver *driver)
@@ -535,63 +534,21 @@ int kirq_enabled(void)
     return 1;
 }
 
-/* The big lock, which one thread holds but between a drop and a take, and
- * the drops made. */
-static int bkl_out, bkl_drops;
+/* The depth of the big lock, which nothing holds but the bind and the unplug
+ * around the calls that need it. */
+static int bkl_depth;
 
-/** Give the big lock up at depth 1, counting the drop. */
-int bkl_drop(void)
-{
-    CHECK(!bkl_out, "the big lock is held when it is given up");
-    bkl_out = 1;
-    bkl_drops++;
-    return 1;
-}
-
-/** Take it back at `depth`. */
-void bkl_take(int depth)
-{
-    CHECK(bkl_out && depth == 1, "the big lock is taken back at the depth given up");
-    bkl_out = 0;
-}
-
-/** No other processor claims it. */
-void bkl_yield(void)
-{}
-
-/** Say whether the thread holds the big lock: always, but between a drop
- * and a take. */
-int bkl_held(void)
-{
-    return !bkl_out;
-}
-
-/** Take the big lock, which must have been given up. */
+/** Take the big lock. */
 void bkl_enter(void)
 {
-    CHECK(bkl_out, "the big lock is taken while it is held");
-    bkl_out = 0;
+    bkl_depth++;
 }
 
 /** Give up the big lock that bkl_enter took. */
 void bkl_exit(void)
 {
-    CHECK(!bkl_out, "the big lock is given up while it is not held");
-    bkl_out = 1;
-}
-
-/** Call VIRTGPU_WAIT as the DRM core calls its DRM_UNLOCKED row, without
- * the big lock, which the handler must not leave held. */
-static int32_t wait_unlocked(struct drm_device *d, struct drm_virtgpu_3d_wait *w,
-                             struct drm_file *f)
-{
-    int32_t rc;
-
-    bkl_out = 1;
-    rc = vgpu_wait_ioctl(d, w, f);
-    CHECK(bkl_out, "VIRTGPU_WAIT returns without the big lock");
-    bkl_out = 0;
-    return rc;
+    CHECK(bkl_depth > 0, "the big lock is given up while it is not held");
+    bkl_depth--;
 }
 
 /** One thread: interrupts need no masking. */
@@ -606,7 +563,7 @@ void kirq_restore(uint32_t flags)
     (void)flags;
 }
 
-/** An object of `dev`, as drm_gem.c makes one. */
+/** An object of `dev`, on its list, as drm_gem.c makes one. */
 void drm_gem_object_init(struct drm_device *d, struct drm_gem_object *obj, uint64_t size,
                          const struct drm_gem_object_funcs *funcs)
 {
@@ -617,6 +574,8 @@ void drm_gem_object_init(struct drm_device *d, struct drm_gem_object *obj, uint6
     obj->funcs = funcs;
     obj->resv = &obj->resv_own;
     drm_dev_get(d);
+    obj->dev_next = d->objects;
+    d->objects = obj;
 }
 
 /** Take a reference. */
@@ -649,19 +608,37 @@ int drm_gem_object_put_unless_last(struct drm_gem_object *obj)
 
 static void resv_drop(struct dma_resv *resv);
 
-/** Drop one; the last frees it through its hooks and drops its device. */
+/** Drop one; the last takes it off its device's list, frees it through its
+ * hooks and drops its device. */
 void drm_gem_object_put(struct drm_gem_object *obj)
 {
+    struct drm_gem_object **p;
     struct drm_device *d;
 
     if (!obj || --obj->refs > 0) {
         return;
     }
     d = obj->dev;
+    for (p = &d->objects; *p && *p != obj; p = &(*p)->dev_next) {
+    }
+    CHECK(*p == obj, "an object freed is on its device's list");
+    if (*p) {
+        *p = obj->dev_next;
+    }
     resv_drop(&obj->resv_own);
     frees++;
     obj->funcs->free(obj);
     drm_dev_put(d);
+}
+
+/** The object after `prev` on `d`'s list, held, with `prev` put. */
+struct drm_gem_object *drm_gem_object_next(struct drm_device *d, struct drm_gem_object *prev)
+{
+    struct drm_gem_object *o = prev ? prev->dev_next : d->objects;
+
+    drm_gem_object_get(o);
+    drm_gem_object_put(prev);
+    return o;
 }
 
 /* Handles, each with its `struct drm_handle`, where PRIME keeps its
@@ -906,6 +883,15 @@ void shmem_free(struct shmem *sh)
     sh->held = 0;
 }
 
+/** Move the pages of `from`, whose size stays, to `to`, which is empty. */
+void shmem_move(struct shmem *to, struct shmem *from)
+{
+    *to = *from;
+    from->leaves = NULL;
+    from->nleaves = 0;
+    from->held = 0;
+}
+
 static uint32_t maps_cache;
 
 /** A device mapping: its cache type kept; the reference is the region's. */
@@ -1021,7 +1007,6 @@ void drm_dev_unplug(struct drm_device *d)
     if (!d->unplugged) {
         d->unplugged = 1;
         vgpu_unplug(d);
-        unplug_releases = backing_releases;
         drm_dev_put(d);
     }
 }
@@ -1153,7 +1138,6 @@ static struct {
     int at_kick;             /* carry commands out only at a kick, as QEMU's device */
     uint32_t kicks;          /* kicks of either queue */
     uint32_t kicks_unlocked; /* of them, made without the big lock */
-    uint32_t kicks_counted;  /* of them, counted in the driver's `kicking` */
     uint32_t fail_type;      /* answer this command with an error: */
     uint32_t fail_resp;      /* this one, or ERR_INVALID_RESOURCE_ID for 0 */
     struct {
@@ -1470,14 +1454,15 @@ static const void *zapped;    /* the object of the last zap */
 static uint32_t zapped_count; /* and its count of pages */
 static int zaps;
 /* Run once, inside the next zap, as another thread runs while a zap waits
- * for a space's regions' lock with the big lock let go. */
+ * for a space's regions' lock. */
 static void (*zap_hook)(const void *obj);
 
 /** Count a zap of an object's mappings, the model having none to remove. */
-void paging_zap_device(const void *obj, uint32_t pgoff, uint32_t count)
+void paging_zap_spaces(struct vm_spaces *s, const void *obj, uint32_t pgoff, uint32_t count)
 {
     void (*hook)(const void *obj) = zap_hook;
 
+    (void)s;
     (void)pgoff;
     zapped = obj;
     zapped_count = count;
@@ -1492,7 +1477,7 @@ void paging_zap_device(const void *obj, uint32_t pgoff, uint32_t count)
  * has no mappings of a process. */
 void drm_gem_object_zap(struct drm_gem_object *obj)
 {
-    paging_zap_device(obj, 0, (uint32_t)(obj->size >> PAGE_SHIFT));
+    paging_zap_spaces(&obj->spaces, obj, 0, (uint32_t)(obj->size >> PAGE_SHIFT));
 }
 
 #ifdef VGPU_3D_TEST
@@ -1659,7 +1644,7 @@ int virtqueue_add(struct virtqueue *vq, const struct virtio_sg *sg, unsigned out
     return 0;
 }
 
-/** A kick: counted, with whether the big lock was given up for it; with
+/** A kick: counted, with whether the big lock was free at it; with
  * `at_kick` the chains not yet carried out are, in order; then answered
  * when the queue answers at its kick. */
 void virtqueue_kick(struct virtqueue *vq)
@@ -1668,8 +1653,7 @@ void virtqueue_kick(struct virtqueue *vq)
     uint32_t k;
 
     gpu.kicks++;
-    gpu.kicks_unlocked += bkl_out;
-    gpu.kicks_counted += vgpu_devices[0] && vgpu_devices[0]->kicking;
+    gpu.kicks_unlocked += bkl_depth == 0;
     for (k = 0; k < q->nflight; k++) {
         if (!q->flight[k].run) {
             run_chain(q, k);
@@ -2496,15 +2480,13 @@ static void dirty_clip(void)
 }
 
 /**
- * The notifies of a plane update, over a device that carries commands out
- * only at a kick, as QEMU's virtio-gpu without an ioeventfd does, with the
- * scheduler on. On virtio-pci's transport the copy goes in quiet and the
- * flush's one kick carries both, made without the big lock and counted in
- * `kicking`; a SETCRTC's copy, scanout and flush take one kick too. On a
- * transport whose notify needs the big lock, as the shared region's eventfd
- * does, the kick keeps it. With room for one command, the copy fills the
- * queue and the flush waits, and the flush's submission still kicks, so the
- * copy runs, its answer lets the flush in, and the flush runs.
+ * The notifies of a plane update, over a device that carries commands out only
+ * at a kick, as QEMU's virtio-gpu without an ioeventfd does, with the scheduler
+ * on. The copy goes in quiet and the flush's one kick carries both, made
+ * without the big lock; a SETCRTC's copy, scanout and flush take one kick too.
+ * With room for one command, the copy fills the queue and the flush waits, and
+ * the flush's submission still kicks, so the copy runs, its answer lets the
+ * flush in, and the flush runs.
  */
 static void row_kick(void)
 {
@@ -2514,19 +2496,15 @@ static void row_kick(void)
 
     gpu.at_kick = 1;
     sched_on = 1;
-    gpu.dev.notify_unlocked = 1;
     before = gpu.nlog;
     kicks = gpu.kicks;
-    bkl_drops = 0;
-    gpu.kicks_unlocked = gpu.kicks_counted = 0;
+    gpu.kicks_unlocked = 0;
     dirty_clip();
     CHECK(gpu.nlog == before + 2 && logged(before, VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D) &&
               logged(before + 1, VIRTIO_GPU_CMD_RESOURCE_FLUSH),
           "the copy and the flush run");
     CHECK(gpu.kicks == kicks + 1, "the flush's one kick carries the quiet copy");
-    CHECK(gpu.kicks_unlocked == 1 && bkl_drops == 1 && gpu.kicks_counted == 1 && !bkl_out,
-          "virtio-pci's kick is made without the big lock, counted in kicking");
-    CHECK(vg->kicking == 0, "no kick is left counted");
+    CHECK(gpu.kicks_unlocked == 1, "the kick is made without the big lock");
 
     (void)get_modes(modes, 64, NULL);
     k_memset(&set, 0, sizeof(set));
@@ -2549,15 +2527,6 @@ static void row_kick(void)
     CHECK(drm_mode_setcrtc(dev, &set, &file) == 0, "SETCRTC back to the buffer shown");
     CHECK(drm_mode_rmfb_ioctl(dev, &fb, &file) == 0, "RMFB of the framebuffer let go");
 
-    gpu.dev.notify_unlocked = 0;
-    bkl_drops = 0;
-    gpu.kicks_unlocked = 0;
-    kicks = gpu.kicks;
-    dirty_clip();
-    CHECK(gpu.kicks == kicks + 1 && gpu.kicks_unlocked == 0 && bkl_drops == 0,
-          "a notify that needs the big lock keeps it");
-
-    gpu.dev.notify_unlocked = 1;
     gpu.q[0].room = 1;
     before = gpu.nlog;
     kicks = gpu.kicks;
@@ -2571,7 +2540,6 @@ static void row_kick(void)
     gpu.q[0].room = 64;
     gpu.at_kick = 0;
     sched_on = 0;
-    gpu.dev.notify_unlocked = 0;
 }
 
 /* The write fence of the buffer `row_fence` shows, and the length of the
@@ -2784,13 +2752,13 @@ static void row_ioctls(void)
     k_memset(&w, 0, sizeof(w));
     w.handle = rc.bo_handle;
     w.flags = VIRTGPU_WAIT_NOWAIT;
-    CHECK(wait_unlocked(dev, &w, &file) == -EBUSY,
+    CHECK(vgpu_wait_ioctl(dev, &w, &file) == -EBUSY,
           "a 2D buffer of RESOURCE_CREATE is busy until its attach is answered, as on Linux");
     bo = dumb(64, 64, &h);
     CHECK(bo != NULL, "a dumb buffer while nothing is answered");
     if (bo) {
         w.handle = h;
-        CHECK(wait_unlocked(dev, &w, &file) == 0, "a dumb buffer's attach is not fenced");
+        CHECK(vgpu_wait_ioctl(dev, &w, &file) == 0, "a dumb buffer's attach is not fenced");
         drm_gem_object_put(&bo->shmem.base);
         CHECK(drm_gem_handle_delete(&file, h) == 0, "the dumb buffer's handle is closed");
     }
@@ -2801,7 +2769,7 @@ static void row_ioctls(void)
     vgpu_reap(vg);
     gpu.answer = ANSWER_KICK;
     w.handle = rc.bo_handle;
-    CHECK(wait_unlocked(dev, &w, &file) == 0, "and idle once it is");
+    CHECK(vgpu_wait_ioctl(dev, &w, &file) == 0, "and idle once it is");
     CHECK(res_find(rc.res_handle) && res_find(rc.res_handle)->format == rc.format,
           "the host has it in its format");
     rc.target = 3;
@@ -2826,14 +2794,14 @@ static void row_ioctls(void)
     k_memset(&w, 0, sizeof(w));
     w.handle = rc.bo_handle;
     w.flags = VIRTGPU_WAIT_NOWAIT;
-    CHECK(wait_unlocked(dev, &w, &file) == -EBUSY, "WAIT NOWAIT while the transfer is out");
+    CHECK(vgpu_wait_ioctl(dev, &w, &file) == -EBUSY, "WAIT NOWAIT while the transfer is out");
     gpu.q[0].flight[gpu.q[0].nflight - 1].answered = 1;
-    CHECK(wait_unlocked(dev, &w, &file) == -EBUSY,
+    CHECK(vgpu_wait_ioctl(dev, &w, &file) == -EBUSY,
           "WAIT NOWAIT reaps nothing: an answer waits for its interrupt");
     (void)virtqueue_reap(vg->ctrlq); /* the interrupt */
-    CHECK(wait_unlocked(dev, &w, &file) == 0, "WAIT NOWAIT once the answer's interrupt is taken");
+    CHECK(vgpu_wait_ioctl(dev, &w, &file) == 0, "WAIT NOWAIT once the answer's interrupt is taken");
     w.flags = 0;
-    CHECK(wait_unlocked(dev, &w, &file) == 0, "a waiting WAIT on an idle buffer");
+    CHECK(vgpu_wait_ioctl(dev, &w, &file) == 0, "a waiting WAIT on an idle buffer");
     gpu.answer = ANSWER_KICK;
     vgpu_reap(vg);
     CHECK(vgpu_execbuffer_ioctl(dev, NULL, &file) == -ENOSYS &&
@@ -3111,10 +3079,9 @@ static void row_revoke_held(void)
 
 /**
  * A mapped blob whose UNREF cannot be had: its free frees the map and,
- * without the command, unplugs the device, whose kill finds the blob on
- * its list at count 0, passes over it with no reference taken and no zap,
- * and gives its frames back to the transport at once, before the free
- * ends and frees the blob, once.
+ * without the command, stops the device, after which the blob's frames go
+ * back to the transport and the blob is freed, once; the device is
+ * unplugged by a work, which finds no object left to zap.
  */
 static void row_revoke_no_unref(void)
 {
@@ -3139,14 +3106,18 @@ static void row_revoke_no_unref(void)
     drm_dev_get(dev); /* for `unbind`, since the unplug drops the bind's */
     before = frees;
     zaps = 0;
-    backing_releases = unplug_releases = 0;
-    fail_one = 0; /* the UNREF's command */
+    backing_releases = 0;
+    fail_after = 0; /* the UNREF's command, however often it is asked for */
     drm_gem_object_put(&a->shmem.base);
-    CHECK(vg->dead && maps_live == 0,
-          "the free frees the map and, with no UNREF, kills the device");
-    CHECK(zaps == 0 && unplug_releases == 1,
-          "the kill passes over the blob at count 0 and gives its frames back at once");
-    CHECK(frees == before + 1 && backing_releases == 1, "the blob is freed once");
+    fail_after = -1;
+    CHECK(vg->dead && gpu.torn_down && maps_live == 0,
+          "the free frees the map and, with no UNREF, stops the device");
+    CHECK(frees == before + 1 && backing_releases == 1 && !dev->objects,
+          "the blob is freed once, its frames given back");
+    CHECK(!dev->unplugged, "the free does not unplug the device itself");
+    (void)drm_atomic_commit_work();
+    CHECK(dev->unplugged && zaps == 0 && backing_releases == 1,
+          "a work unplugs it, with nothing left to zap or give back");
     map_give = 0;
     unbind();
     gpu.dev.ops = &pci_ops;

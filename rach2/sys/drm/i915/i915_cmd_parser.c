@@ -673,7 +673,7 @@ static void cmd_index_build(struct cmd_index *ix, const struct cmd_engine *t)
     ix->usable = 1;
 }
 
-/** The index of `t`, made at the first call; the big lock serializes it. */
+/** The index of `t`, made at the first call, under the GEM lock. */
 static const struct cmd_index *cmd_index_of(const struct cmd_engine *t)
 {
     uint32_t i;

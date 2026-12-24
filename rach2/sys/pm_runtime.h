@@ -20,8 +20,8 @@
 /*
  * What the driver does for the core, each with the record's `owner`.
  *
- * `prepare` runs before a suspend, in process context under the big lock
- * and with nothing of the driver's held, while the device is still awake:
+ * `prepare` runs before a suspend, in process context with nothing of the
+ * driver's held, while the device is still awake:
  * it takes back what a sleep would break and a user would make again only
  * after a get, such as programs' maps of the device's memory. It may
  * sleep. 0, or -EAGAIN or -EBUSY to have the suspend tried again 10 or
@@ -37,9 +37,9 @@
  * returns 0 or -errno, which is recorded the same way, the device then
  * taken as awake, as Linux's i915 takes it.
  *
- * `schedule` has `pm_runtime_idle` called in process context under the big
- * lock `ms` milliseconds from now at the soonest, once however often it is
- * asked before then. It may be called in any context.
+ * `schedule` has `pm_runtime_idle` called in process context `ms`
+ * milliseconds from now at the soonest, once however often it is asked before
+ * then. It may be called in any context.
  */
 struct pm_runtime_ops {
     int32_t (*prepare)(void *owner);
@@ -150,8 +150,8 @@ void pm_runtime_set_delay(struct pm_runtime *rpm, int32_t ms);
  * The work `schedule` runs: when nothing holds the device, its sleeps are
  * enabled and allowed, no error stopped them and the delay since the last
  * put has passed, `prepare`, then `suspend`; otherwise nothing, or the work
- * asked for again at the time the delay ends. Process context, under the
- * big lock. May sleep in `prepare`.
+ * asked for again at the time the delay ends. Process context. May sleep in
+ * `prepare`.
  */
 void pm_runtime_idle(struct pm_runtime *rpm);
 
