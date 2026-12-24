@@ -3250,6 +3250,11 @@
           "source": "scenario"
         },
         {
+          "assertion_id": "jbd2_recover",
+          "checks": "every input of tests/fuzz/corpus/jbd2_recover/, of which there is at least one, passes through tests/fuzz/jbd2_recover_fuzz.c built as a replay program under ASan and UBSan",
+          "source": "scenario"
+        },
+        {
           "assertion_id": "krffs",
           "checks": "every input of tests/fuzz/corpus/krffs/, of which there is at least one, passes through tests/fuzz/krffs_fuzz.c built as a replay program under ASan and UBSan",
           "source": "scenario"
