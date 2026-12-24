@@ -1038,23 +1038,35 @@ int vfs_enter_own(struct vfs_mount *mnt)
     return rc;
 }
 
-/** The visit is counted before the state is read, as in `vfs_enter`, and before
- * `draining`, which the unmount takes back in one atomic step before it reads
- * the visits (`unmount_drained`): either this finds that word gone, or the
- * unmount finds the visit and waits for it. The unmount thus writes nothing
- * and decides nothing before the caller has left, however long it has waited
- * already. */
-int vfs_enter_sync(struct vfs_mount *mnt, struct vfs_ending *end)
+/** Enter `mnt` to write what it has, when it is active, or, with `late`, while
+ * its unmount waits for operations, however long it has waited: VFS_ACTIVE when
+ * the caller is on it, for `vfs_leave_own`, and otherwise the state that keeps
+ * it out. The visit is counted before the state is read, as in `vfs_enter`, and
+ * before `draining`, which the unmount takes back in one atomic step before it
+ * reads the visits (`unmount_drained`): either this finds that word gone, or
+ * the unmount finds the visit and waits for it. */
+static int enter_to_write(struct vfs_mount *mnt, int late)
 {
     int state;
 
     mount_visit_own(mnt);
     state = *(const volatile int *)&mnt->state;
-    if (state == VFS_ACTIVE ||
-        (state == VFS_UNMOUNTING && *(const volatile int *)&mnt->draining != 0)) {
+    if (state == VFS_UNMOUNTING && late && *(const volatile int *)&mnt->draining != 0) {
+        state = VFS_ACTIVE;
+    }
+    if (state != VFS_ACTIVE) {
+        vfs_leave_own(mnt);
+    }
+    return state;
+}
+
+int vfs_enter_sync(struct vfs_mount *mnt, struct vfs_ending *end)
+{
+    int state = enter_to_write(mnt, 0);
+
+    if (state == VFS_ACTIVE) {
         return 0;
     }
-    vfs_leave_own(mnt);
     end->mnt = state == VFS_UNMOUNTING ? mnt : NULL;
     end->slot = vfs_mount_index(mnt);
     return -EBUSY;
@@ -1092,9 +1104,9 @@ static int mount_worked(const struct vfs_mount *m)
     return 1;
 }
 
-/** The wait condition for an unmount that lets nobody enter: the mount of the
- * `struct vfs_ending` at `arg` has left its slot, is active again, or waits
- * for operations again; or the thread is to end. */
+/** The wait condition for an unmount under way: the mount of the
+ * `struct vfs_ending` at `arg` has left its slot or is active again; or the
+ * thread is to end. */
 static int mount_ended(void *arg)
 {
     const struct vfs_ending *e = arg;
@@ -1103,8 +1115,7 @@ static int mount_ended(void *arg)
 
     rcu_read_lock();
     m = e->slot < 0 ? NULL : mount_slot(e->slot);
-    over = m != e->mnt || *(const volatile int *)&m->state != VFS_UNMOUNTING ||
-           *(const volatile int *)&m->draining != 0;
+    over = m != e->mnt || *(const volatile int *)&m->state != VFS_UNMOUNTING;
     rcu_read_unlock();
     return over || signal_kill_pending();
 }
@@ -13742,11 +13753,10 @@ static int volume_held_up(const struct vfs_mount *base)
 }
 
 /** The next volume of the unmount `nr` that is `volume_held_up`, entered for a
- * sync (`vfs_enter_sync`), or NULL. Its number is taken back, so that each is
- * given once. Under the tree lock. */
+ * write of what it has (`enter_to_write`), or NULL. Its number is taken back,
+ * so that each is given once. Under the tree lock. */
 static struct vfs_mount *volume_to_write(uint32_t nr)
 {
-    struct vfs_ending end;
     int i;
 
     for (i = VFS_PERMANENT; i < mount_slots; i++) {
@@ -13754,7 +13764,7 @@ static struct vfs_mount *volume_to_write(uint32_t nr)
 
         if (base && base->taken_by == nr && volume_held_up(base)) {
             base->taken_by = 0;
-            if (vfs_enter_sync(base, &end) == 0) {
+            if (enter_to_write(base, 1) == VFS_ACTIVE) {
                 return base;
             }
         }
@@ -14524,7 +14534,6 @@ static int unmount_drained(struct vfs_mount *m, int spread)
         mount_count_add(waiters, 1);
         arch_atomic_xchg((volatile unsigned int *)(void *)&m->draining, 1);
         vfs_tree_unlock();
-        wq_wake_all(&unmounts_wq); /* who was refused meanwhile may enter */
         current_proc->wakeup_tick = w.end;
         while (!drained(&w)) {
             wq_wait_event_nointr(&drain_wq, drained, &w);

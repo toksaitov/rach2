@@ -1807,11 +1807,12 @@ struct vfs_ending {
     const struct vfs_mount *mnt;
     int slot;
 };
-/** `vfs_enter` for who is to write all that `mnt` has to its medium. A mount
- * whose unmount waits for its operations is entered however long it has waited,
- * and the unmount then waits for this one too. Otherwise -EBUSY, with
- * `end->mnt` set when an unmount decides or writes, whose end
- * `vfs_ending_wait` waits for, and NULL for a mount that is not active. The
+/** `vfs_enter` for who is to write all that `mnt` has to its medium. -EBUSY for
+ * a mount that is not active, with `end->mnt` set when an unmount of it is
+ * under way, whose end `vfs_ending_wait` waits for, and otherwise NULL. An
+ * unmount that waits for operations is not entered, since syncs that overlap
+ * would hold it up for ever; Linux's sync waits there too, behind the unmount
+ * that waits for `s_umount`. The
  * caller found `mnt` in the table in the read section of RCU it is still in, or
  * holds the tree lock. */
 int vfs_enter_sync(struct vfs_mount *mnt, struct vfs_ending *end);
@@ -1823,8 +1824,8 @@ int vfs_enter_own(struct vfs_mount *mnt);
 /** Leave `mnt`, which `vfs_enter_own` or `vfs_enter_sync` entered. */
 void vfs_leave_own(struct vfs_mount *mnt);
 /** Wait until the unmount that `vfs_enter_sync` met has ended, with all it had
- * to write on the medium, or lets operations enter: 0, and the caller looks
- * for the mount again; or -EINTR for a thread that is to end. The unmount may
+ * to write on the medium, or is refused: 0, and the caller looks for the mount
+ * again; or -EINTR for a thread that is to end. The unmount may
  * need any lock, so the caller holds none but the big one, which the sleep
  * gives back, and is on no mount. */
 int vfs_ending_wait(struct vfs_ending *end);
