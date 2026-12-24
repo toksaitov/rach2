@@ -558,7 +558,7 @@ static void calls_load(void)
     static const char *const OP[] = {"create",  "create", "mkdir",  "mkdir",  "link",
                                      "symlink", "rename", "rename", "rename", "unlink",
                                      "rmdir",   "size",   "mode"};
-    long n = opt("cut.calls=", 500), made = 0, arg = 0, rc = -1;
+    long n = opt("cut.calls=", 500), made = 0, arg = 0, rc;
     char p[64], q[64], target[256];
     const char *a, *b, *op;
     int fd;

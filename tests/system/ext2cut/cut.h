@@ -20,7 +20,7 @@ void require(int ok, const char *what);
 void fail(const char *fmt, ...) __attribute__((format(printf, 1, 2), noreturn));
 const char *word(const char *key);
 long opt(const char *key, long dflt);
-const char *text(const char *key, const char *dflt, char *buf, size_t room);
+const char *argument(const char *key, const char *dflt, char *buf, size_t room);
 int mount_volume(const char *dev, unsigned long flags);
 void remount(unsigned long flags);
 void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
