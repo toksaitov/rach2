@@ -1586,7 +1586,7 @@ int elantech_sysfs_add(int dir)
 
     for (i = 0; i < ETD_FILES; i++) {
         attr.name = etd_file_names[i];
-        attr.mode = 0644u;
+        attr.mode = 0644u | SYSFS_SHOW_OWN | SYSFS_STORE_OWN;
         attr.show = show_etd;
         attr.store = store_etd;
         h = sysfs_add_attr(dir, &attr, (void *)(uintptr_t)etd_generation, i);

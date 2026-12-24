@@ -1706,13 +1706,15 @@ static void kind_files(int kind, int n)
     if (kind == TP_VARIANT_IBM) {
         ok = ok && n_attrs == 14;
         for (i = 0; ok && i < 14; i++) {
-            ok = strcmp(attr_made[i].name, ibm_files[i]) == 0 && attr_made[i].mode == 0644u &&
+            ok = strcmp(attr_made[i].name, ibm_files[i]) == 0 &&
+                 attr_made[i].mode == (0644u | SYSFS_SHOW_FREE | SYSFS_STORE_OWN) &&
                  attr_made[i].parent == 7;
         }
         sprintf(what, "%s: all fourteen of Linux's files, root's to write", v);
     } else {
         ok = ok && n_attrs == 2 && strcmp(attr_made[0].name, "sensitivity") == 0 &&
-             strcmp(attr_made[1].name, "press_to_select") == 0 && attr_made[0].mode == 0644u;
+             strcmp(attr_made[1].name, "press_to_select") == 0 &&
+             attr_made[0].mode == (0644u | SYSFS_SHOW_FREE | SYSFS_STORE_OWN);
         sprintf(what, "%s: sensitivity and press_to_select alone, as Linux's", v);
     }
     CHECK(what, ok);

@@ -455,8 +455,9 @@ static int parse_tables(const uint8_t *rdesc, int length, struct hid_dev **out)
 /**
  * Take interface `iface` of `device` away, if it was taken: release what it
  * holds down, stop its repeat, take its event devices away and free its
- * tables and state. The big lock keeps an open event device's keymap call
- * out of the tables meanwhile.
+ * tables and state. An open event device's keymap call reads the tables under
+ * the device's lock while the device is there, so none does once it is taken
+ * away.
  */
 static void state_drop(int device, int iface)
 {
@@ -465,14 +466,12 @@ static void state_drop(int device, int iface)
     if (!state) {
         return;
     }
-    usb_call_begin();
     if (state->mode == HID_REPORT) {
         hidinput_disconnect(state->hid);
         free_tables(state->hid);
     }
     input_keyboard_detach(&state->kb);
     evdev_unregister(state->mouse);
-    usb_call_end();
     state_free(device, iface);
 }
 
@@ -557,9 +556,7 @@ int hid_setup_finish(int device, int iface)
         klog(KLOG_WARN, "usb", "hid: device %d interface %d: multitouch mode unavailable", device,
              state->number);
     }
-    usb_call_begin();
     made = hidinput_connect(hid);
-    usb_call_end();
     if (made < 0) {
         klog(KLOG_INFO, "usb", "hid: device %d interface %d: %s: no input device in its descriptor",
              device, state->number, hid->name);
@@ -598,20 +595,16 @@ int hid_attach_boot(int device, int iface, int kind, const struct hid_ids *ids)
     name_phys(state, device, ids->interface);
     if (kind == HID_MOUSE) {
         name_device(state->name, sizeof(state->name), ids, "USB HIDBP Mouse ");
-        usb_call_begin();
         state->mouse = mouse_register(state->name, state->phys, EVDEV_BUS_USB, ids->vendor,
                                       ids->product, MOUSE_WHEEL | MOUSE_HI_RES | MOUSE_SIDE);
         /* An open of `mouse` fails until a mouse of any kind is found. */
         input_mouse_found();
-        usb_call_end();
         return 0;
     }
     name_device(state->name, sizeof(state->name), ids, "USB HIDBP Keyboard ");
     state->kb.leds = usb_kick; /* the next pass sends the LEDs */
-    usb_call_begin();
     input_keyboard_attach(&state->kb, state->name, state->phys, EVDEV_BUS_USB, ids->vendor,
                           ids->product);
-    usb_call_end();
     return 0;
 }
 
@@ -648,8 +641,8 @@ static void report_take(struct hid_state *state, const uint8_t *report, int leng
     }
 }
 
-/** The big lock is not taken: the input layer's own locks are enough for a
- * report, and the interface's state is the USB thread's alone. */
+/** The input layer's own locks are enough for a report, and the interface's
+ * state is the USB thread's alone. */
 void hid_report(int device, int iface, const uint8_t *report, int length)
 {
     struct hid_state *state = state_of(device, iface);

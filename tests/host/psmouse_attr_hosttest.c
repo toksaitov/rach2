@@ -1270,9 +1270,9 @@ static void plain_rows(void)
           port_driver[1] == aux_files && file_of(1, "protocol") && file_of(1, "rate") &&
               file_of(1, "resolution") && file_of(1, "resetafter") && file_of(1, "resync_time") &&
               n_files == 5);
-    CHECK("each mode 0644 with a show and a store", file_of(1, "rate")->attr.mode == 0644u &&
-                                                        file_of(1, "rate")->attr.show &&
-                                                        file_of(1, "rate")->attr.store);
+    CHECK("each mode 0644 with a show and a store",
+          file_of(1, "rate")->attr.mode == (0644u | SYSFS_SHOW_FREE | SYSFS_STORE_OWN) &&
+              file_of(1, "rate")->attr.show && file_of(1, "rate")->attr.store);
     n_took = 0;
     CHECK("protocol reads PS/2", reads(1, "protocol", "PS/2\n"));
     CHECK("rate reads 100", reads(1, "rate", "100\n"));
@@ -1961,7 +1961,8 @@ static void elantech_rows(void)
     model_reset(KIND_PAD, V4_CLICKPAD);
     CHECK("a version 4 pad is brought up", init_mouse() == 0 && touchpad == TOUCHPAD_ELANTECH);
     for (i = 0; i < 13; i++) {
-        if (!file_of(1, names[i]) || file_of(1, names[i])->attr.mode != 0644u) {
+        if (!file_of(1, names[i]) ||
+            file_of(1, names[i])->attr.mode != (0644u | SYSFS_SHOW_OWN | SYSFS_STORE_OWN)) {
             all = 0;
         }
     }

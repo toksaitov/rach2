@@ -8019,10 +8019,10 @@ static int32_t open_name_unlocked(struct open_file *ofd, const struct vfs_mount 
  * Whether the open of the synthetic node `vp` with `flags` runs under the big
  * lock: of one whose attributes do (`synth_attrs_big`), a followed descriptor's
  * or namespace's link among them, and of a file whose open needs that lock
- * (`procfs_open_big`). The open of a device that keeps nothing
- * (`devfs_opens_unlocked`) never does, nor that of another file of /proc or
- * /sys, for writing too, which asks who the caller is and makes a record of its
- * own.
+ * (`procfs_open_big`). The open of a device that keeps nothing or has locks of
+ * its own (`devfs_opens_unlocked`) never does, nor that of another file of
+ * /proc or /sys, for writing too, which asks who the caller is and makes a
+ * record of its own.
  */
 static int synth_open_big(const struct vpath *vp)
 {

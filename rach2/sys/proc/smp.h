@@ -50,9 +50,8 @@ int bkl_try_enter(void);
 /**
  * Let a processor that has claimed the big lock have it, and take it back at
  * the same depth; nothing when none has. `sched_service_point` calls it in
- * a long call on a processor with no switch to make, and the mouse's
- * command runs between their waits, since a thread that never sleeps and
- * never returns to user mode would keep the lock across them. Interrupts are
+ * a long call on a processor with no switch to make, since a thread that never
+ * sleeps and never returns to user mode would keep the lock. Interrupts are
  * off.
  */
 void bkl_yield(void);
