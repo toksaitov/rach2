@@ -1468,7 +1468,7 @@ static void exe_relative(char *path)
     if (!current_proc || proc_dir_hold(current_proc, 1, &root) != 0) {
         return;
     }
-    if (!root.mnt || !(prefix = kmalloc(VFS_PATH_MAX)) || vfs_enter(root.mnt) != 0) {
+    if (!root.mnt || !(prefix = kmalloc(VFS_PATH_MAX)) || vfs_enter_held(root.mnt) != 0) {
         dir_let_go(&root);
         kfree(prefix);
         return;
@@ -1736,7 +1736,7 @@ int procfs_open_ns(int pid, int kind, int flags)
  * says there is one. May sleep. */
 static int root_path_of(const struct vfs_ref *root, int named, char *out, uint32_t cap, int *gone)
 {
-    int rc = vfs_enter(root->mnt), big;
+    int rc = vfs_enter_held(root->mnt), big;
 
     if (rc == 0) {
         big = path_lock(root->mnt);
@@ -2052,7 +2052,7 @@ static int fd_ref_of(fd_entry_t *copy, struct vfs_ref *out, char *path, int how,
     if (file && (mount || fd->type == FD_TYPE_DIR || fd->type == FD_TYPE_SYNTH_DIR)) {
         fd_object(file, out);
         if (out->mnt && out->node && fd_mount_taken(out->mnt, how)) {
-            rc = vfs_enter(out->mnt);
+            rc = vfs_enter_held(out->mnt);
             if (rc == 0) {
                 vfs_ref_hold(out);
                 if (path) {

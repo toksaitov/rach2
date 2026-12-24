@@ -1679,6 +1679,13 @@ void vfs_dirs_put(struct fs_struct *fs);
  * path that waits for the count to reach zero.
  */
 int vfs_enter(struct vfs_mount *mnt);
+/** `vfs_enter` for a caller that holds `mnt`, by an open file, a root or a
+ * working directory on it. An unmount that is just deciding refuses everybody
+ * for that moment, although it will find this hold and leave the mount, so the
+ * refusal is asked again once it has decided. -EBUSY for a mount whose unmount
+ * has waited a second for its operations. The caller holds neither the tree
+ * lock nor a lock taken after it, nor a spinlock. May sleep. */
+int vfs_enter_held(struct vfs_mount *mnt);
 /** End an operation `vfs_enter` counted, on this processor or another, and
  * wake an unmount that waits for the mount's operations to end. */
 void vfs_leave(struct vfs_mount *mnt);
