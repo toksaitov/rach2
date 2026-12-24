@@ -720,49 +720,25 @@ static uint32_t close_event(const struct open_file *ofd)
     return (ofd->watch_flags & OFD_WATCH_WRITE) ? IN_CLOSE_WRITE : IN_CLOSE_NOWRITE;
 }
 
-/** Whether the end of a description takes the big lock for the node it has on
- * `mnt`, NULL for none: unless the mount's type sets `ends_unlocked`. */
-static int node_end_big(const struct vfs_mount *mnt)
-{
-    return mnt && !vfs_mount_base(mnt)->type->ends_unlocked;
-}
-
 /**
- * Whether the end of description `ofd`, whose count reached 0, needs the big
- * lock: for a node on a type whose `release`, `put` and `unpin` run under the
- * lock (`ends_unlocked`). A tree of mounts ends under the locks of the mounts.
- * Linux's last `fput` of a file takes no lock but its own
- * (`__fput`, fs/file_table.c:442). The access reservation goes under `ofd_lock`
- * alone, and the name record puts its directory as the description its file
- * (`vfs_name_put`).
- * The description's record locks go under their list's lock (`lock_ofd_gone`),
- * and the report of the close to inotify under inotify's (`inotify_desc`).
- */
-static int ofd_end_big(const struct open_file *ofd)
-{
-    return node_end_big(ofd->vmnt) || node_end_big(ofd->dev_mnt) || node_end_big(ofd->synth_mnt);
-}
-
-/**
- * The count falls in one atomic step, so of two holders that let go at once
- * on different processors exactly one sees it reach 0 and ends the
- * description. The end may sleep, in a file system's release. It takes the
- * big lock, which some file systems still need, where `ofd_end_big` says. With
- * the count at 0 no descriptor names the description, so no lock of it can be
- * taken after `lock_any` looks, as Linux's locks_remove_file looks at the
- * file's lists without their lock (fs/locks.c:2698-2706).
+ * The count falls in one atomic step, so of two holders that let go at once on
+ * different processors exactly one sees it reach 0 and ends the description.
+ * The end may sleep, in a file system's release. It holds no lock across its
+ * steps, as Linux's last `fput` takes none but its own (`__fput`,
+ * fs/file_table.c:442): the access reservation goes under `ofd_lock`, the
+ * record locks under their list's lock (`lock_ofd_gone`), the report of the
+ * close to inotify under inotify's (`inotify_desc`), and a tree of mounts under
+ * the locks of the mounts. With the count at 0 no descriptor names the
+ * description, so no lock of it can be taken after `lock_any` looks, as Linux's
+ * locks_remove_file looks at the file's lists without their lock
+ * (fs/locks.c:2698-2706).
  */
 void fd_ofd_unref(struct open_file *ofd)
 {
     if (ofd && ofd->refcount > 0) {
         if (count_add(&ofd->refcount, -1) == 0) {
             struct ofd_rec *rec = ofd_rec_of(ofd);
-            int big = ofd_end_big(ofd);
             uint32_t flags;
-
-            if (big) {
-                bkl_enter();
-            }
 
             if (ofd->access) {
                 fd_ofd_access_drop(ofd);
@@ -817,9 +793,6 @@ void fd_ofd_unref(struct open_file *ofd)
                 ofd->tree = NULL;
             }
             ofd_recycle(rec);
-            if (big) {
-                bkl_exit();
-            }
         }
     }
 }

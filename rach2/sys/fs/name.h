@@ -42,18 +42,17 @@ int vfs_name_deleted(const struct vfs_name *name);
 void vfs_name_dir(const struct vfs_name *name, struct vfs_ref *dir);
 
 /** The entry `name` records as it is now, when its directory is on the mount
- * `mnt`: the directory's inode number in `*dir_ino` and the entry's own name
- * in `leaf`, of VFS_NAME_MAX + 1 bytes. 0, or -1 for a directory on another
- * mount or one whose attributes cannot be read. The caller holds `name`. It
- * needs the big lock only where the type's `getattr` and `put` do, and may
+ * `mnt`: the directory's inode number in `*dir_ino` and the entry's own name in
+ * `leaf`, of VFS_NAME_MAX + 1 bytes. 0, or -1 for a directory on another mount
+ * or one whose attributes cannot be read. The caller holds `name`. It may
  * sleep. */
 int vfs_name_entry(const struct vfs_name *name, const struct vfs_mount *mnt, uint64_t *dir_ino,
                    char *leaf);
 
-/* Read the selected entry's path under the big lock. On a file-locked
- * mount, enter without inode or namespace locks. A change during a sleeping
- * walk restarts it with changes excluded. Other types need the namespace lock.
- * A deleted entry keeps its own leaf. Return 0 or a negative errno. */
+/* Read the selected entry's path. On a file-locked mount, enter without inode
+ * or namespace locks. A change during a sleeping walk restarts it with changes
+ * excluded. Other types need the namespace lock. A deleted entry keeps its own
+ * leaf. Return 0 or a negative errno. */
 int vfs_name_path(struct vfs_name *name, void *node, char *out, uint32_t cap, int *deleted);
 
 /* Namespace notifications run only after successful mutation, under its

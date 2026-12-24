@@ -775,11 +775,10 @@ int fd_gone_claim(fd_table_t **table, fd_entry_t **e);
 int fd_gone_take(fd_table_t *table, fd_entry_t **e);
 
 /**
- * Add or drop a reference to an open file description, each in one atomic
- * step. The last unref drops the description's record locks, reports its
- * close to inotify, unpins an O_PATH node, closes a description of a
- * mounted file system and frees the description, under the big lock when
- * any of that has work to do; it may sleep. NULL is ignored.
+ * Add or drop a reference to an open file description, each in one atomic step.
+ * The last unref drops the description's record locks, reports its close to
+ * inotify, unpins an O_PATH node, closes a description of a mounted file system
+ * and frees the description; it may sleep. NULL is ignored.
  */
 void fd_ofd_ref(struct open_file *ofd);
 
@@ -835,20 +834,18 @@ struct open_file *fd_ofd_new(void);
 int fd_ofd_opener_is_current(struct open_file *ofd);
 
 struct vfs_ref;
-/** Reserve `ref` for writing (1), execution (2) or swap (3) in `ofd`, in
- * place of any reservation `ofd` held. Swap's is an executable one that
- * also counts as a writer of the mount (`access_writes`), as Linux's
- * swapon opens its file for writing and refuses writers to it. 0, -EROFS
- * for writing or swap through a mount that is read-only, or that a
- * remount is making so (`readonly_pending`), or
- * -ETXTBSY for an opposite reservation on the same file, found from a
- * count of each file's reservations as Linux's i_writecount, which leaves
- * `ofd`'s own as it was. Needs no memory, since the description brought the
- * count's record when it was made, and does
- * not sleep; the caller holds the node, and transfers that hold to the
- * description or releases the description before the node. The table of
- * reservations and read-only remount admission share `ofd_lock`. A type
- * that sets `writes_unlocked` needs no big lock for this reservation. */
+/** Reserve `ref` for writing (1), execution (2) or swap (3) in `ofd`, in place
+ * of any reservation `ofd` held. Swap's is an executable one that also counts
+ * as a writer of the mount (`access_writes`), as Linux's swapon opens its file
+ * for writing and refuses writers to it. 0, -EROFS for writing or swap through
+ * a mount that is read-only, or that a remount is making so
+ * (`readonly_pending`), or -ETXTBSY for an opposite reservation on the same
+ * file, found from a count of each file's reservations as Linux's i_writecount,
+ * which leaves `ofd`'s own as it was. Needs no memory, since the description
+ * brought the count's record when it was made, and does not sleep; the caller
+ * holds the node, and transfers that hold to the description or releases the
+ * description before the node. The table of reservations and read-only remount
+ * admission share `ofd_lock`. */
 int fd_ofd_access(struct open_file *ofd, const struct vfs_ref *ref, int access);
 
 /** Begin a remount of `mnt` read-only: -EBUSY while a description holds a

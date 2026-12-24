@@ -227,10 +227,8 @@ struct vfs_name *vfs_name_ref(struct vfs_name *name)
 }
 
 /**
- * The last put takes the record off its list under the spinlock and then
- * closes its parent, which may sleep, with the lock let go. A record of a
- * type that sets `ends_unlocked`, whose parent's `put` takes the big lock
- * where it needs it, may end without the big lock; any other needs it.
+ * The last put takes the record off its list under the spinlock and then closes
+ * its parent, which may sleep, with the lock let go.
  */
 void vfs_name_put(struct vfs_name *name)
 {

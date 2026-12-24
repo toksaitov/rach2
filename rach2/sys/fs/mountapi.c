@@ -10,9 +10,8 @@
  * (`vfs_fs_make`), and a mount or a tree that has no place is in a mount
  * namespace of its own, which its descriptor holds (`mntns_detached`).
  *
- * The calls run without the big lock. A context has a lock of its own, and
- * what is mounted where changes under the locks of vfs.c, which takes the big
- * lock for a type that is made, changed or ended under it.
+ * A context has a lock of its own, and what is mounted where changes under the
+ * locks of vfs.c.
  */
 
 #include "vfs.h"

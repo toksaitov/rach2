@@ -655,7 +655,7 @@ static void big_give(int taken)
 /** Report the events `mask` of the description `ofd` to inotify, only when a
  * watch may want one of them (`inotify_desc_wanted`), under inotify's own lock:
  * a file's number and directory the description has, and a device's node is
- * asked for its own (`vfs_getattr_any`). */
+ * asked for its own (`vfs_getattr`). */
 static void desc_told(struct open_file *ofd, uint32_t mask)
 {
     if (inotify_desc_wanted(ofd, mask)) {
@@ -2159,7 +2159,7 @@ static int32_t root_global(char *root)
     }
     rc = vfs_root_take(&r);
     if (rc == 0) {
-        rc = vfs_node_path_unlocked(r.mnt, r.node, root, VFS_PATH_MAX);
+        rc = vfs_node_path(r.mnt, r.node, root, VFS_PATH_MAX);
         vfs_ref_release(&r);
     }
     return rc;
@@ -2274,13 +2274,13 @@ static int dir_node_path(struct vfs_mount *mnt, void *node, char *out, uint32_t 
 {
     uint64_t seq;
     int known = vfs_seq_read(&seq);
-    int rc = vfs_node_path_unlocked(mnt, node, out, cap);
+    int rc = vfs_node_path(mnt, node, out, cap);
 
     while (rc == -ENOENT && !(known && vfs_seq_still(seq)) && !vfs_seq_mine() &&
            !vfs_ns_held_by_caller()) {
         vfs_seq_wait(&seq);
         known = 1;
-        rc = vfs_node_path_unlocked(mnt, node, out, cap);
+        rc = vfs_node_path(mnt, node, out, cap);
     }
     return rc;
 }
@@ -2880,8 +2880,8 @@ static int32_t unlocked_path_text(char *path, struct unlocked_path *up)
     }
     dir = path_buf_get();
     root = path_buf_get();
-    if (dir && root && vfs_node_path_unlocked(up->at.mnt, up->at.node, dir, VFS_PATH_MAX) == 0 &&
-        vfs_root_path_unlocked(root, VFS_PATH_MAX) == 0 && path_cut_root(dir, root) == 0) {
+    if (dir && root && vfs_node_path(up->at.mnt, up->at.node, dir, VFS_PATH_MAX) == 0 &&
+        vfs_root_path(root, VFS_PATH_MAX) == 0 && path_cut_root(dir, root) == 0) {
         uint32_t len = (uint32_t)k_strlen(path + 1);
 
         k_memmove(path, path + 1, len + 1);
@@ -6646,7 +6646,7 @@ static int entry_is(const struct vfs_ref *parent, const char *leaf, const char *
         if (vfs_resolve(0, name, VFS_WALK_NOFOLLOW, &found, NULL, 0) != 0) {
             return 0;
         }
-        is = found.mnt == parent->mnt && vfs_getattr_any(found.mnt, found.node, &st) == 0 &&
+        is = found.mnt == parent->mnt && vfs_getattr(found.mnt, found.node, &st) == 0 &&
              st.ino == ino;
         vfs_ref_release(&found);
         return is;
@@ -6654,7 +6654,7 @@ static int entry_is(const struct vfs_ref *parent, const char *leaf, const char *
     if (ops->lookup(parent->mnt, parent->node, leaf, &found.node) != 0) {
         return 0;
     }
-    is = vfs_getattr_any(parent->mnt, found.node, &st) == 0 && st.ino == ino;
+    is = vfs_getattr(parent->mnt, found.node, &st) == 0 && st.ino == ino;
     if (ops->put) {
         ops->put(parent->mnt, found.node);
     }
@@ -6680,7 +6680,7 @@ static int named_parent(const char *name, const struct vfs_mount *mnt, uint64_t 
         return -1;
     }
     if (parent.mnt == mnt && leaf[0] != '\0' && !leaf_is_dot(leaf) &&
-        vfs_getattr_any(parent.mnt, parent.node, &dir) == 0 && entry_is(&parent, leaf, name, ino)) {
+        vfs_getattr(parent.mnt, parent.node, &dir) == 0 && entry_is(&parent, leaf, name, ino)) {
         *dir_ino = dir.ino;
         rc = 0;
     }
@@ -11655,8 +11655,8 @@ static int32_t chdir_unlocked(const struct vfs_ref *ref, struct walk_seen *seen)
     path = path_buf_get();
     root = path_buf_get();
     rc = CALL_LOCKED;
-    if (path && root && vfs_node_path_unlocked(ref->mnt, ref->node, path, VFS_PATH_MAX) == 0 &&
-        vfs_root_path_unlocked(root, VFS_PATH_MAX) == 0 && path_cut_root(path, root) == 0) {
+    if (path && root && vfs_node_path(ref->mnt, ref->node, path, VFS_PATH_MAX) == 0 &&
+        vfs_root_path(root, VFS_PATH_MAX) == 0 && path_cut_root(path, root) == 0) {
         vfs_stamp_init(&st, seen->seq, 1);
         st.path = seen;
         to.path = path;
@@ -11975,7 +11975,7 @@ static int32_t root_enter(const struct vfs_ref *ref, char *buf, const struct vfs
     char *root = path_buf_get();
     int32_t rc = root ? cwd_global(buf) : -ENOMEM;
 
-    if (root && vfs_node_path_unlocked(ref->mnt, ref->node, root, VFS_PATH_MAX) == 0) {
+    if (root && vfs_node_path(ref->mnt, ref->node, root, VFS_PATH_MAX) == 0) {
         to.root_name = vfs_text_copy(root);
         rc = rc == 0 ? path_strip(buf, root) : rc;
     } else {

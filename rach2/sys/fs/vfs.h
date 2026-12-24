@@ -374,19 +374,18 @@ struct vfs_ops {
      * NULL for a type that keeps no file page in memory. */
     void (*cachestat)(struct vfs_mount *mnt, void *node, uint64_t first, uint64_t last,
                       struct vfs_cachestat *cs);
-    /* Drop a hold on `node` without the big lock when it is not the last and
-     * the put has nothing else to do: 1 when it did, 0 with nothing changed
-     * when the caller must `put`, under the big lock unless the type sets
-     * `reads_unlocked`. A type that sets `name_cache` or has `lookup_rcu` has
-     * it, for a walk without the big lock (`struct walk` in vfs.c); NULL for
-     * any other type. */
+    /* Drop a hold on `node` when it is not the last and the put has nothing
+     * else to do: 1 when it did, 0 with nothing changed when the caller must
+     * `put`, which may sleep. A type that sets `name_cache` or has `lookup_rcu`
+     * has it, for a cached walk (`struct walk` in vfs.c); NULL for any other
+     * type. */
     int (*put_unless_last)(struct vfs_mount *mnt, void *node);
     /* Copy the target of the symbolic link `node` into `buf` of `cap` bytes,
      * with a NUL, when the node in memory holds it, as Linux's `i_link` does
      * for a fast link: its length, or -1 for a target that must be read with
-     * `readlink`. Takes no lock and does not sleep, for a walk without the big
-     * lock, whose read section or hold keeps the node; NULL for a type that
-     * keeps no target so. */
+     * `readlink`. Takes no lock and does not sleep, for a cached walk, whose
+     * read section or hold keeps the node; NULL for a type that keeps no target
+     * so. */
     int (*readlink_cached)(struct vfs_mount *mnt, void *node, char *buf, uint32_t cap);
     /* Read pages `first` to `first + count - 1` of the regular file open as
      * `handle` into the page frames `frames`, a page each, with zeros in a
@@ -485,9 +484,9 @@ struct vfs_ops {
     int (*check_acl)(struct vfs_mount *mnt, void *node, int want, int use_real);
 #define VFS_MAY_NOT_BLOCK 0x80 /* in `want`: -ECHILD in place of a sleep, Linux's MAY_NOT_BLOCK */
     /* Read the mode, the owner IDs and the inode flags of a node, held or kept
-     * by an RCU read section, for a path walk without the big lock and for the
-     * guards of a change of a name. Fill only mode, uid, gid, flags and
-     * flags_known. NULL uses getattr. */
+     * by an RCU read section, for a cached path walk and for the guards of a
+     * change of a name. Fill only mode, uid, gid, flags and flags_known. NULL
+     * uses getattr. */
     void (*walk_attrs)(void *node, struct vfs_stat *st);
     /* Answer unlink of a name already found absent under the directory's
      * node lock. May check whether changes are admitted, but cannot change
@@ -537,24 +536,23 @@ struct vfs_ops {
      * type that does not set `file_locked`. */
     struct sleep_lock *(*node_lock)(struct vfs_mount *mnt, void *node);
     /* Look `name`, neither `.` nor `..`, up in the directory `dir` for a walk
-     * without the big lock (`struct walk` in vfs.c), in its RCU read section
-     * and without the mount's namespace lock, for a type whose names the name
-     * cache does not keep: 0 with the node in `*node`, which only the section
-     * keeps (`hold_unless_gone`); -ENOENT; or -EAGAIN for the walk to go
-     * again. Nothing need hold `dir` or be on the mount, whose `priv` an
-     * unmount may have cleared. It does not sleep. A type that has it has
-     * `hold`, `hold_unless_gone`, `put`, `put_unless_last`, `readlink`,
-     * `readlink_cached`, `walk_attrs` and `getattr` too, and all but `put`,
-     * and `check_acl` and `permission`, run so, on a node the caller holds or
-     * the section keeps (`vfs_attrs_unlocked`). NULL for any other type. */
+     * (`struct walk` in vfs.c), in its RCU read section and without the mount's
+     * namespace lock, for a type whose names the name cache does not keep: 0
+     * with the node in `*node`, which only the section keeps
+     * (`hold_unless_gone`); -ENOENT; or -EAGAIN for the walk to go again.
+     * Nothing need hold `dir` or be on the mount, whose `priv` an unmount may
+     * have cleared. It does not sleep. A type that has it has `hold`,
+     * `hold_unless_gone`, `put`, `put_unless_last`, `readlink`,
+     * `readlink_cached`, `walk_attrs` and `getattr` too, and all but `put`, and
+     * `check_acl` and `permission`, run so, on a node the caller holds or the
+     * section keeps. NULL for any other type. */
     int (*lookup_rcu)(struct vfs_mount *mnt, void *dir, const char *name, void **node);
     /* Take a hold on `node`, which the caller found in an RCU read section and
      * nothing need hold any more: 1, or 0 when the node is going, after which
-     * it is nobody's to take. The mount is entered. Takes no big lock and does
-     * not sleep. A type a walk without the big lock stands on has it, and
-     * frees the memory of its nodes and of what `lookup_rcu`, `walk_attrs`,
-     * `readlink_cached` and `check_acl` read a grace period after they went.
-     * NULL for any other type. */
+     * it is nobody's to take. The mount is entered. Does not sleep. A type a
+     * cached walk stands on has it, and frees the memory of its nodes and of
+     * what `lookup_rcu`, `walk_attrs`, `readlink_cached` and `check_acl` read a
+     * grace period after they went. NULL for any other type. */
     int (*hold_unless_gone)(struct vfs_mount *mnt, void *node);
     /* Whether the held directory `dir` has lost its name, by an rmdir or a
      * rename over it, as Linux's S_DEAD and d_unlinked say: it reads the
@@ -562,15 +560,15 @@ struct vfs_ops {
      * type that keeps no removed directory, or does not know of one
      * (`vfs_dir_removed`). */
     int (*dir_removed)(const void *dir);
-    /* Look `name`, neither `.` nor `..`, up in the directory `dir` for a
-     * walk without the big lock (`walk_search`), on a type with `lookup_rest`
-     * that sets `name_cache`: 0 with the node held in `*node`, which the name
-     * cache may keep for as long as no table of /proc, /sys or /dev changes
-     * (`vfs_tables_still`); VFS_NAME_ONCE with one it may not keep; -ENOENT;
-     * or -EAGAIN for a name that `lookup_rest` must take, a place
-     * with a mount on it in /dev among them. Called without that lock, which
-     * it takes only for a table that has no lock of its own, and may sleep.
-     * NULL for any other type. */
+    /* Look `name`, neither `.` nor `..`, up in the directory `dir` for a cached
+     * walk (`walk_search`), on a type with `lookup_rest` that sets
+     * `name_cache`: 0 with the node held in `*node`, which the name cache may
+     * keep for as long as no table of /proc, /sys or /dev changes
+     * (`vfs_tables_still`); VFS_NAME_ONCE with one it may not keep; -ENOENT; or
+     * -EAGAIN for a name that `lookup_rest` must take, a place with a mount on
+     * it in /dev among them. Called without that lock, which it takes only for
+     * a table that has no lock of its own, and may sleep. NULL for any other
+     * type. */
     int (*lookup_name)(struct vfs_mount *mnt, void *dir, const char *name, void **node);
     /* Put on the medium every file named or closed on the mount so far that it
      * may lack, with its bytes and its path, before a removal on another
@@ -644,18 +642,18 @@ struct vfs_type {
     int nodev;
     /* Nonzero for a type whose names the name cache keeps (dcache.h): one whose
      * `hold` keeps a node at one address, takes at most a spinlock of the
-     * type's own and may run without the big lock on a node already held, whose
-     * names compare byte for byte, and whose namespace changes only through the
-     * wrappers of vfs.c. Its `getattr` of a held node reads only the node, so a
-     * walk may judge a search permission without the big lock, and it has
-     * `put_unless_last`. ext2 and the overlay are such types. Or a type of
-     * tables, proc, sysfs or devtmpfs, whose `lookup_name` says which names may
-     * be kept, and whose nodes never change. VFS_NAMES_ASKED for a type with
-     * such nodes whose names the cache never keeps: FAT32 and exFAT, where
-     * several spellings name one file, FUSE, whose server says how long a name
-     * stands, and KRFFS, which has no hard links and one name for each node in
-     * the node itself. A walk asks the type for each name, and a change of one
-     * counts for every name of its directory. */
+     * type's own on a node already held, whose names compare byte for byte, and
+     * whose namespace changes only through the wrappers of vfs.c. Its `getattr`
+     * of a held node reads only the node, so a walk may judge a search
+     * permission in its read section, and it has `put_unless_last`. ext2 and
+     * the overlay are such types. Or a type of tables, proc, sysfs or devtmpfs,
+     * whose `lookup_name` says which names may be kept, and whose nodes never
+     * change. VFS_NAMES_ASKED for a type with such nodes whose names the cache
+     * never keeps: FAT32 and exFAT, where several spellings name one file,
+     * FUSE, whose server says how long a name stands, and KRFFS, which has no
+     * hard links and one name for each node in the node itself. A walk asks the
+     * type for each name, and a change of one counts for every name of its
+     * directory. */
     int name_cache;
 #define VFS_NAMES_ASKED 2
     /* Nonzero for a type that locks each file on its own (`lock_node`) in
@@ -1007,13 +1005,12 @@ struct vfs_mount {
     /* On a base mount with no device, which syncs run the type's `sync`, a
      * VFS_NODEV_ value the type's mount sets. */
     int nodev_sync;
-    /* Optional, set on a base mount by its type: the judgement of the
-     * `want` bits of the held node `node` that `vfs_may_access` asks of a
-     * file of the mount in place of its mode, as FUSE without
-     * default_permissions leaves the decision to its daemon, and as tmpfs
-     * reads the mode, the owner and the ACL in one hold of a lock, for the
-     * walk without the big lock. `use_real` is access(2)'s real ids. 0 or
-     * a negative errno. */
+    /* Optional, set on a base mount by its type: the judgement of the `want`
+     * bits of the held node `node` that `vfs_may_access` asks of a file of the
+     * mount in place of its mode, as FUSE without default_permissions leaves
+     * the decision to its daemon, and as tmpfs reads the mode, the owner and
+     * the ACL in one hold of a lock, for the cached walk. `use_real` is
+     * access(2)'s real ids. 0 or a negative errno. */
     int (*permission)(struct vfs_mount *mnt, void *node, int want, int use_real);
 };
 
@@ -1053,8 +1050,8 @@ struct vfs_ref {
 #define VFS_WALK_SOURCE   0x80
 #define VFS_WALK_TREE     0x400
 /* The caller of `vfs_resolve_cached` takes a node of /proc, /sys or /dev from
- * it, whose use may need the big lock (`vfs_synth_vpath`); any other gets
- * none, but may get a file of a mount below them. */
+ * it (`vfs_synth_vpath`); any other gets none, but may get a file of a mount
+ * below them. */
 #define VFS_WALK_TABLES   0x1000
 
 /** Whether the relative path `path` has no name in it, only "." and slashes,
@@ -1102,8 +1099,7 @@ void vfs_init(void);
  * unless chroot gave it another, when `path` begins with '/' or `start` is
  * NULL, and at `start`, the directory of an `*at` call, otherwise. A path that
  * begins with two slashes starts at the root of the mount table and keeps the
- * caller's root for `..` and absolute links. The caller needs no lock: a
- * step on a type that needs the big lock takes it itself.
+ * caller's root for `..` and absolute links. The caller needs no lock.
  *
  * On success `out` has the node, held, and the mount it is on, with that
  * mount's count of operations in progress taken, so the mount cannot be
@@ -1190,20 +1186,20 @@ int vfs_walk_begin(struct walk_seen *seen);
 
 /**
  * Resolve `path` by one attempt of `vfs_resolve`'s walk that never asks the one
- * sequence, from the names in memory and those a type that sets
- * `reads_unlocked` looks up, which may read the disk: an absolute path from the
- * caller's root, and a relative one from `start`, a directory the caller holds,
- * or with `start` NULL from the caller's working directory. 0 with `out` held
- * and its mount entered, for `vfs_cached_release`, on a type that such a walk
- * may stand on; -ENOENT for a name that is not there, or the
- * -errno of a lookup that failed; or VFS_CACHED_MISS with nothing taken, for a
- * path the caller resolves again by `vfs_resolve`. The caller began `seen`
- * before it took `start` (`vfs_walk_begin`): an answer stands only if nothing
- * the walk has read has changed since, and is a miss otherwise. `flags` takes
- * VFS_WALK_NOFOLLOW, VFS_WALK_REAL_IDS, VFS_WALK_CREATE and VFS_WALK_TABLES.
- * With `entry` given a file at the last name that is neither a directory nor a
- * link has its directory entry recorded there, as `vfs_resolve_entry` records
- * it. VFS_WALK_CREATE with `entry` given leaves the mode and the owner of that
+ * sequence, from the names in memory and those the type looks up, which may
+ * read the disk: an absolute path from the caller's root, and a relative one
+ * from `start`, a directory the caller holds, or with `start` NULL from the
+ * caller's working directory. 0 with `out` held and its mount entered, for
+ * `vfs_cached_release`, on a type that such a walk may stand on; -ENOENT for a
+ * name that is not there, or the -errno of a lookup that failed; or
+ * VFS_CACHED_MISS with nothing taken, for a path the caller resolves again by
+ * `vfs_resolve`. The caller began `seen` before it took `start`
+ * (`vfs_walk_begin`): an answer stands only if nothing the walk has read has
+ * changed since, and is a miss otherwise. `flags` takes VFS_WALK_NOFOLLOW,
+ * VFS_WALK_REAL_IDS, VFS_WALK_CREATE and VFS_WALK_TABLES. With `entry` given a
+ * file at the last name that is neither a directory nor a link has its
+ * directory entry recorded there, as `vfs_resolve_entry` records it.
+ * VFS_WALK_CREATE with `entry` given leaves the mode and the owner of that
  * name's directory in `seen` when it is sticky, by which the open is judged. A
  * creation itself goes by `vfs_resolve`. `*entry` is NULL on every other
  * answer.
@@ -1214,22 +1210,21 @@ int vfs_resolve_cached(const struct vfs_ref *start, struct walk_seen *seen, cons
 /**
  * `vfs_resolve_cached` for a caller that reads the attributes of the file, or
  * the target of a link, and nothing else: the same one attempt, which here ends
- * at a node of /proc, /sys or /dev too, found by its name alone. The caller
- * takes the big lock before it asks for an object behind that name that needs
- * it. `out` goes back with `vfs_cached_release`. With `start` NULL a relative
- * path is walked from the working directory. `flags` takes VFS_WALK_NOFOLLOW
- * and VFS_WALK_REAL_IDS. The caller does not hold the big lock. May sleep.
+ * at a node of /proc, /sys or /dev too, found by its name alone. `out` goes
+ * back with `vfs_cached_release`. With `start` NULL a relative path is walked
+ * from the working directory. `flags` takes VFS_WALK_NOFOLLOW and
+ * VFS_WALK_REAL_IDS. May sleep.
  */
 int vfs_resolve_attrs(const struct vfs_ref *start, struct walk_seen *seen, const char *path,
                       int flags, struct vfs_ref *out);
 
 /**
- * The caller's working directory for a walk without the big lock
- * (`vfs_resolve_cached`): its path into `text`, a path page, and, on a type a
- * walk without the big lock may stand on, its pair, entered and held, into
- * `start`, both read at once under the lock of the caller's `fs_struct`. 0
- * with `start` taken, which `vfs_cached_release` gives back; -1 with `start`
- * NULL for a directory such a walk does not start from. Nothing here sleeps.
+ * The caller's working directory for a cached walk (`vfs_resolve_cached`): its
+ * path into `text`, a path page, and, on a type such a walk may stand on, its
+ * pair, entered and held, into `start`, both read at once under the lock of the
+ * caller's `fs_struct`. 0 with `start` taken, which `vfs_cached_release` gives
+ * back; -1 with `start` NULL for a directory such a walk does not start from.
+ * Nothing here sleeps.
  */
 int vfs_cwd_take(char *text, struct vfs_ref *start);
 
@@ -1249,9 +1244,8 @@ void vfs_cwd_hold(char *text, struct vfs_ref *at);
  * lock may be a spinlock. */
 void vfs_desc_hold(const struct vfs_ref *r);
 
-/** Give back what `vfs_cwd_take` or `vfs_resolve_cached` took, if anything;
- * may sleep, for a last put, which takes the big lock for a type that does
- * not set `reads_unlocked`. */
+/** Give back what `vfs_cwd_take` or `vfs_resolve_cached` took, if anything; may
+ * sleep, for a last put. */
 void vfs_cached_release(struct vfs_ref *ref);
 
 /**
@@ -1339,18 +1333,18 @@ struct vfs_scoped {
 };
 
 /**
- * `vfs_resolve_scoped` by one attempt that never takes the big lock, as
- * `vfs_resolve_cached` makes it, with that call's `seen`, `flags`, `out` and
- * entry and its answers beside those of the rules. The anchor needs no path:
- * `scope`'s has 0 bytes, and `end->real` takes the path the walk took from the
- * anchor, or from the caller's root for an absolute path that does not start at
- * the anchor and after an absolute link that does not, as `end->anchored` says;
- * it is an empty string for a path that does not fit. An absolute path of a
- * scope with neither BENEATH nor IN_ROOT needs no anchor, which is then NULLs.
- * With VFS_WALK_CREATE and `end->leaf` a last name that is not there is 0 too,
- * with its directory in `out` and the name in `end->leaf`, which is "" on every
- * other answer. The walk climbs by `..` only to a directory it came down from,
- * so none above the anchor. An anchor inside /proc, /sys or /dev is a miss.
+ * `vfs_resolve_scoped` by one attempt, as `vfs_resolve_cached` makes it, with
+ * that call's `seen`, `flags`, `out` and entry and its answers beside those of
+ * the rules. The anchor needs no path: `scope`'s has 0 bytes, and `end->real`
+ * takes the path the walk took from the anchor, or from the caller's root for
+ * an absolute path that does not start at the anchor and after an absolute link
+ * that does not, as `end->anchored` says; it is an empty string for a path that
+ * does not fit. An absolute path of a scope with neither BENEATH nor IN_ROOT
+ * needs no anchor, which is then NULLs. With VFS_WALK_CREATE and `end->leaf` a
+ * last name that is not there is 0 too, with its directory in `out` and the
+ * name in `end->leaf`, which is "" on every other answer. The walk climbs by
+ * `..` only to a directory it came down from, so none above the anchor. An
+ * anchor inside /proc, /sys or /dev is a miss.
  */
 int vfs_resolve_cached_scoped(const struct vfs_scope *scope, struct walk_seen *seen,
                               const char *path, int flags, struct vfs_ref *out,
@@ -1454,9 +1448,9 @@ int vfs_mount_within(const struct vfs_mount *c, const struct vfs_mount *top);
 struct vfs_mount *vfs_mount_at(int idx);
 
 /** Call `visit` with `arg` for each file system of `type` that is mounted,
- * once, whatever binds show it. The big lock need not be held. `visit` runs in
- * a read section of RCU, which keeps the mount's record, and must not sleep; a
- * mount made or taken away meanwhile is visited or not. */
+ * once, whatever binds show it. `visit` runs in a read section of RCU, which
+ * keeps the mount's record, and must not sleep; a mount made or taken away
+ * meanwhile is visited or not. */
 void vfs_type_visit(const struct vfs_type *type, void (*visit)(struct vfs_mount *mnt, void *arg),
                     void *arg);
 
@@ -1514,8 +1508,7 @@ void vfs_mount_view_free(struct vfs_mount *m);
  * `origin` otherwise; NULL when it has none. */
 const struct vfs_mount *vfs_mount_seen_as(const struct vfs_mount *m, int immediate);
 
-/** Entry zero, the root of the mount table, read under the table's lock,
- * so a caller need not hold the big lock. */
+/** Entry zero, the root of the mount table, read under the table's lock. */
 struct vfs_mount *vfs_root_mount(void);
 
 /** Forget every name the cache keeps of the file system the calling
@@ -1672,7 +1665,7 @@ struct vfs_dirs_new {
  * to change the paths of the processes they concern after they began their
  * change of the places, so that a path from before such a change is never
  * stored after it. Otherwise 0; -ENOMEM; or -ENAMETOOLONG for a path past
- * VFS_PATH_MAX, with nothing changed. Needs no big lock; may sleep.
+ * VFS_PATH_MAX, with nothing changed. May sleep.
  */
 int vfs_dirs_store(struct fs_struct *fs, const struct vfs_dirs_new *to, const struct vfs_stamp *st);
 
@@ -1688,8 +1681,7 @@ int vfs_dir_removed(const struct vfs_mount *mnt, const void *dir);
 int vfs_dirs_copy(struct fs_struct *to, struct fs_struct *from);
 /** Let go of the working directory's and the root's holds of `fs`, and of the
  * root's name, when its last holder has let it go, so that no record leads to
- * it. May sleep, and takes the big lock where a type or a detached mount needs
- * it. */
+ * it. May sleep. */
 void vfs_dirs_put(struct fs_struct *fs);
 
 /**
@@ -1743,10 +1735,10 @@ int vfs_unmounts_wait(uint64_t deadline);
  * wake an unmount that waits for the mount's operations to end. */
 void vfs_leave(struct vfs_mount *mnt);
 /**
- * The operations in flight on `mnt`. With the big lock held and the mount
- * no longer active, 0 says that none is and that none comes; otherwise none
- * was at one moment of the call. Panics when more operations left the mount
- * than entered it.
+ * The operations in flight on `mnt`. With the tree lock held and the mount no
+ * longer active, 0 says that none is and that none comes; otherwise none was at
+ * one moment of the call. Panics when more operations left the mount than
+ * entered it.
  */
 uint32_t vfs_mount_visits(const struct vfs_mount *mnt);
 
@@ -1760,10 +1752,10 @@ void vfs_mount_get(struct vfs_mount *mnt);
  * two at once may both hear so. */
 int vfs_mount_put(struct vfs_mount *mnt);
 
-/** The references on `mnt`: with the big lock held and the mount seen by no
- * namespace or no longer active, 0 says that nothing holds it and nothing
- * comes to; otherwise nothing held it at one moment of the call. Panics when
- * more were given back than taken. */
+/** The references on `mnt`: with the tree lock held and the mount seen by no
+ * namespace or no longer active, 0 says that nothing holds it and nothing comes
+ * to; otherwise nothing held it at one moment of the call. Panics when more
+ * were given back than taken. */
 uint32_t vfs_mount_refs(const struct vfs_mount *mnt);
 
 /**
@@ -1948,10 +1940,10 @@ void vfs_rename_unlock(struct vfs_rename_hold *h);
 void vfs_rename_settle(struct vfs_mount *mnt);
 
 /**
- * Bring up to date the places of the mounts below the directories that
- * renames on the file system of `base` have moved. The caller holds the
- * rename lock of `base`, or its namespace lock on a type without
- * `file_locked`, and no lock of a node. Takes the big lock. May sleep.
+ * Bring up to date the places of the mounts below the directories that renames
+ * on the file system of `base` have moved. The caller holds the rename lock of
+ * `base`, or its namespace lock on a type without `file_locked`, and no lock of
+ * a node. May sleep.
  */
 void vfs_places_renamed(struct vfs_mount *base);
 
@@ -2334,11 +2326,11 @@ void vfs_mount_flags_set(struct vfs_mount *m, uint32_t mask, uint32_t flags);
 int vfs_mount_stop(struct vfs_mount *base, int error);
 
 /**
- * The file system `base` shows halted after an error its own check must
- * repair: `base` and every bind of it go read-only for the rest of their
- * lives, with a record in the kernel log, as Linux's ext4 does after an
- * error (errors=remount-ro). Nothing is recorded for the syncs to report,
- * since no write of the device failed. Under the big lock.
+ * The file system `base` shows halted after an error its own check must repair:
+ * `base` and every bind of it go read-only for the rest of their lives, with a
+ * record in the kernel log, as Linux's ext4 does after an error
+ * (errors=remount-ro). Nothing is recorded for the syncs to report, since no
+ * write of the device failed.
  */
 void vfs_mount_halted(struct vfs_mount *base);
 
@@ -2427,36 +2419,35 @@ int vfs_syncfs_error(struct vfs_mount *mnt, uint32_t *seen);
 int vfs_fsync_error(struct vfs_mount *mnt, uint32_t *seen);
 
 /**
- * How many holds the mounts on `dev` account for: one for each mount, and
- * one for each of its references (`refs`) and operations in flight. An
- * unmount waits out the operations and answers EBUSY while anything else
- * refers to the mount. Zero when nothing is mounted from the device, which
- * the stick and loop drivers wait for before they free one. The count is exact
- * under the big lock.
+ * How many holds the mounts on `dev` account for: one for each mount, and one
+ * for each of its references (`refs`) and operations in flight. An unmount
+ * waits out the operations and answers EBUSY while anything else refers to the
+ * mount. Zero when nothing is mounted from the device, which the stick and loop
+ * drivers wait for before they free one. A mount that comes or goes meanwhile
+ * may be missed or counted.
  */
 int vfs_device_holds(block_device_t *dev);
 
 /** sync(2)'s half for the mounts: for every active mount, not a bind, with a
- * device that is still there, the type's `sync`, then the cache's dirty
- * buffers of the device and the device's own flush; and for one with no
- * device the type's `sync` when its `nodev_sync` asks for it. A mount whose
- * unmount writes is waited for (`vfs_ending_wait`), so that what it had is on
- * the medium at the return, as Linux's sync waits for `s_umount`; only a thread
- * that is to end waits for none. `asked` is the
- * mount syncfs(2) names, or NULL for sync(2): the answer is what the `sync`
- * of its file system gave when that has no device, and otherwise 0, as a
- * device's failure is recorded for the caller to find. The caller is on no
- * mount but by a reference. It needs no big lock. Sleeps. */
+ * device that is still there, the type's `sync`, then the cache's dirty buffers
+ * of the device and the device's own flush; and for one with no device the
+ * type's `sync` when its `nodev_sync` asks for it. A mount whose unmount writes
+ * is waited for (`vfs_ending_wait`), so that what it had is on the medium at
+ * the return, as Linux's sync waits for `s_umount`; only a thread that is to
+ * end waits for none. `asked` is the mount syncfs(2) names, or NULL for
+ * sync(2): the answer is what the `sync` of its file system gave when that has
+ * no device, and otherwise 0, as a device's failure is recorded for the caller
+ * to find. The caller is on no mount but by a reference. Sleeps. */
 int vfs_sync_all(const struct vfs_mount *asked);
 
-/** The flusher's half for the mounts (writeback.h): for every active mount
- * that `vfs_sync_all` syncs, the type's `writeback` of what has waited
- * since tick `before`, then the cache's write-back of the device's buffers
- * dirty since mark `since` (`bcache_writeback`), or of all of them when the
- * type moved something into the cache, as Linux writes all of an expired
- * inode's pages; a mount whose `aged` is at or before a nonzero `before`
- * is written whole, its `aged` cleared first; no flush. A failure is
- * recorded as the type and the cache record it. It needs no big lock. */
+/** The flusher's half for the mounts (writeback.h): for every active mount that
+ * `vfs_sync_all` syncs, the type's `writeback` of what has waited since tick
+ * `before`, then the cache's write-back of the device's buffers dirty since
+ * mark `since` (`bcache_writeback`), or of all of them when the type moved
+ * something into the cache, as Linux writes all of an expired inode's pages; a
+ * mount whose `aged` is at or before a nonzero `before` is written whole, its
+ * `aged` cleared first; no flush. A failure is recorded as the type and the
+ * cache record it. */
 void vfs_writeback_all(uint64_t before, uint64_t since);
 
 /** Note that the calling program has just named or closed a file on the base
@@ -2566,11 +2557,9 @@ void vfs_cachestat(struct vfs_mount *mnt, void *node, uint64_t first, uint64_t l
 int vfs_fallocate(struct vfs_mount *mnt, void *handle, uint32_t mode, uint64_t offset,
                   uint64_t len);
 /**
- * Whether the caller's RLIMIT_FSIZE lets a file reach `end` bytes: 0, or
- * -EFBIG with SIGXFSZ sent to the calling thread, as Linux answers a write
- * that starts at the limit and a truncation past it. The signal is sent
- * under the big lock, which is taken when the caller lacks it. 0 outside a
- * process.
+ * Whether the caller's RLIMIT_FSIZE lets a file reach `end` bytes: 0, or -EFBIG
+ * with SIGXFSZ sent to the calling thread, as Linux answers a write that starts
+ * at the limit and a truncation past it. 0 outside a process.
  */
 int32_t vfs_fsize_refused(uint64_t end);
 /**
@@ -2595,17 +2584,14 @@ int vfs_fsync(struct vfs_mount *mnt, void *handle, uint32_t *seen);
 /** `vfs_fsync` by the type's fdatasync, or by its fsync for a type without
  * one. 0 or a negative errno. */
 int vfs_fdatasync(struct vfs_mount *mnt, void *handle, uint32_t *seen);
-/** The type's getattr, or -EINVAL for a type without one. */
+/** The type's getattr, or -EINVAL for a type without one. May sleep. */
 int vfs_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st);
-/** `vfs_getattr` for a caller that may lack the big lock, which it takes for a
- * node whose attributes are not read without it. May sleep. */
-int vfs_getattr_any(struct vfs_mount *mnt, void *node, struct vfs_stat *st);
-/** The type's setattr of the fields `what` gives: 0, -EBUSY for a size
- * change of a file that backs a loop device, whose length is the device's,
- * -EROFS for a type without `setattr`, -EPERM for a change other than of the
- * flags to an immutable or append-only file, or the type's error. A change
- * made is told to the file's own inotify watches; the caller, which knows
- * the name, tells its directory's. */
+/** The type's setattr of the fields `what` gives: 0, -EBUSY for a size change
+ * of a file that backs a loop device, whose length is the device's, -EROFS for
+ * a type without `setattr`, -EPERM for a change other than of the flags to an
+ * immutable or append-only file, or the type's error. A change made is told to
+ * the file's own inotify watches; the caller, which knows the name, tells its
+ * directory's. */
 int vfs_setattr(struct vfs_mount *mnt, void *node, int what, const struct vfs_stat *st);
 /** The inotify events of a setattr of `what`, by Linux's `fsnotify_change`:
  * the size and the modification time alone are a change of the data, and
@@ -2732,22 +2718,21 @@ int vfs_mknod(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode,
 int vfs_statfs(struct vfs_mount *mnt, struct vfs_statfs *st);
 
 /**
- * Whether the caller sees a mount at `name` inside directory `node` of
- * `mnt`: a nameless mount entered by that name, or a mount over the node the
- * name reaches, a mount still being made included. The node is looked up
- * only if a child mount can cover it. This is how a namespace change sees a
- * mount point the type's own lookup cannot know: unlink, rmdir and rename
- * answer EBUSY for it, and a directory cannot be removed or renamed while a
- * constructor sleeps over it. A caller that holds the lock of the node at
- * the name keeps a mount from coming over it (`vfs_cover_lock`). Needs the
- * big lock only where the type's `lookup` and `put` do. May sleep.
+ * Whether the caller sees a mount at `name` inside directory `node` of `mnt`: a
+ * nameless mount entered by that name, or a mount over the node the name
+ * reaches, a mount still being made included. The node is looked up only if a
+ * child mount can cover it. This is how a namespace change sees a mount point
+ * the type's own lookup cannot know: unlink, rmdir and rename answer EBUSY for
+ * it, and a directory cannot be removed or renamed while a constructor sleeps
+ * over it. A caller that holds the lock of the node at the name keeps a mount
+ * from coming over it (`vfs_cover_lock`). May sleep.
  */
 int vfs_leaf_mount(struct vfs_mount *mnt, void *node, const char *name);
 
-/** Whether the caller sees a nameless mount entered by `name` from `node`
- * of `mnt`, which mkdir and the other calls that make a name answer EEXIST
- * for. A mount over a node needs no look from them, since the name of that
- * node exists. Needs no big lock. */
+/** Whether the caller sees a nameless mount entered by `name` from `node` of
+ * `mnt`, which mkdir and the other calls that make a name answer EEXIST for. A
+ * mount over a node needs no look from them, since the name of that node
+ * exists. */
 int vfs_leaf_named(struct vfs_mount *mnt, const void *node, const char *name);
 
 /**
@@ -2758,21 +2743,12 @@ int vfs_leaf_named(struct vfs_mount *mnt, const void *node, const char *name);
  * 0, -ENAMETOOLONG, the type's error, or -ENOENT on a type without a `path`
  * operation, the synthetic types and mqueue, on the tmpfs of memfd_create,
  * which no path reaches, and through a bind for a node outside the tree the
- * bind shows. For a type that does not set `reads_unlocked`
- * the caller holds the big lock, or asks by way of `vfs_node_path_unlocked`;
- * may sleep.
+ * bind shows. The caller holds the mount and the node. A rename or a move of a
+ * mount meanwhile may give a path that never was, so a caller that no lock
+ * keeps them from judges it by a walk begun before the call
+ * (`walk_seen_above_still`). May sleep.
  */
 int vfs_node_path(struct vfs_mount *mnt, void *node, char *out, uint32_t cap);
-
-/**
- * `vfs_node_path` for a caller without the big lock, on a mount and a node it
- * holds: the lock is taken for a type whose
- * `path` needs it, one that does not set `reads_unlocked`, and not for a
- * mount's root. A rename or a move of a mount meanwhile may give a path that
- * never was, so the caller judges it by a walk begun before the call
- * (`walk_seen_above_still`).
- */
-int vfs_node_path_unlocked(struct vfs_mount *mnt, void *node, char *out, uint32_t cap);
 
 /**
  * The directory the directory `node` of `mnt`, which the caller holds, is in,
@@ -2781,24 +2757,23 @@ int vfs_node_path_unlocked(struct vfs_mount *mnt, void *node, char *out, uint32_
  * the type's own tree on a tmpfs, as Linux reads a dentry's `d_parent` and
  * `d_name`: 0; 1 for a directory that is in none, the root of the file system
  * or a removed one of a tmpfs; or -1 when the cache has no such name, on a type
- * that keeps none there among others. Needs the big lock only for a type whose
- * `put` does; may sleep.
+ * that keeps none there among others. May sleep.
  */
 int vfs_dir_entry(struct vfs_mount *mnt, const void *node, uint64_t *dir_ino, char *leaf);
 
 /**
- * The path of the caller's root from the root of the mount table, into `out`
- * of `cap` bytes, for a caller without the big lock, which judges it as it
- * does `vfs_node_path_unlocked`'s: "/" for a process with no root of its own.
- * 0, or -1 for a root that cannot be held or named so, such as a directory
- * below the root of a mount a walk without the big lock does not stand on.
+ * The path of the caller's root from the root of the mount table, into `out` of
+ * `cap` bytes, which the caller judges as it does `vfs_node_path`'s: "/" for a
+ * process with no root of its own. 0, or -1 for a root that cannot be held or
+ * named so, such as a directory below the root of a mount a cached walk does
+ * not stand on.
  */
-int vfs_root_path_unlocked(char *out, uint32_t cap);
+int vfs_root_path(char *out, uint32_t cap);
 
 /** Take the calling process's root, or the root of the mount table for a
  * process with none of its own, into `r`, its mount entered and its node held,
- * for `vfs_ref_release`: 0, or -EBUSY for a mount that cannot be entered. Takes
- * the big lock where the node needs it. May sleep. */
+ * for `vfs_ref_release`: 0, or -EBUSY for a mount that cannot be entered. May
+ * sleep. */
 int vfs_root_take(struct vfs_ref *r);
 
 struct vpath;
@@ -2869,7 +2844,7 @@ int vfs_may_access(struct vfs_mount *mnt, void *node, const struct vfs_stat *st,
  * permission, and holds the node lock for a change; a GET or a LIST needs no
  * lock, as Linux's `__vfs_getxattr` takes none (fs/xattr.c in 6.18).
  * Unsupported types list empty and return -EOPNOTSUPP otherwise. Enforces
- * read-only and inode flags. Needs no big lock. */
+ * read-only and inode flags. */
 int vfs_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg);
 
 #endif /* _VFS_H_ */

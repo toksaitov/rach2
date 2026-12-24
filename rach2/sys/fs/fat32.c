@@ -139,7 +139,7 @@ static struct sleep_lock_record write_record = SLEEP_LOCK_RECORD("fat32 write");
 static struct sleep_lock_record names_record = SLEEP_LOCK_RECORD("fat32 names");
 
 /** Free a node, or a mount's record, a grace period after nothing leads to it:
- * a walk without the big lock may still read either (`fat_walk_attrs`). */
+ * a walk may still read either (`fat_walk_attrs`). */
 static void node_free(struct rcu_head *head)
 {
     kfree(head);

@@ -272,7 +272,7 @@ static const char *skip_place(const struct vfs_mount *mnt, const char *path)
         root = kmalloc(VFS_COVERED_PATH_MAX);
         rc = root ? vfs_root_take(&ref) : -ENOMEM;
         if (rc == 0) {
-            rc = vfs_node_path_unlocked(ref.mnt, ref.node, root, VFS_COVERED_PATH_MAX);
+            rc = vfs_node_path(ref.mnt, ref.node, root, VFS_COVERED_PATH_MAX);
             vfs_ref_release(&ref);
         }
     }
