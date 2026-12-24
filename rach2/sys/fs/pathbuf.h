@@ -58,6 +58,12 @@ int path_buf_set_dir(char *buf, struct vfs_mount *mnt, void *node, const char *b
  * (`path_buf_cwd_moved`). Under the big lock, under which they change. */
 int path_buf_set_cwd(char *buf);
 
+/** `path_buf_set_cwd` for a caller without the big lock, with the path the
+ * directory had at that moment into the path page `cwd`, both read under the
+ * lock of the `fs_struct`: 0; or -1, with nothing kept, for a directory on a
+ * type whose holds are counted under the big lock, or with a path alone. */
+int path_buf_take_cwd(char *buf, char *cwd);
+
 /** Whether `path` is a page whose start is the working directory and the
  * working directory is no longer that pair, or no pair where the page
  * kept one, or one where the page kept none, as a chdir of a thread that
@@ -127,7 +133,7 @@ struct vfs_ref;
  * table and for a working directory with a path alone; or -ENOENT for a
  * thread that has none any more. Nothing is held, and the end of `p` lets
  * go of both directories without the big lock, so the node is only compared;
- * the mount stays while the caller, which holds the big lock, does not sleep.
+ * the mount stays while the caller does not sleep.
  */
 int proc_dir_of(const struct process *p, int root, struct vfs_ref *out);
 

@@ -24,6 +24,7 @@
 #include "../lib/idset.h"
 #include "../lib/kerrno.h"
 #include "../fs/synthfs.h"
+#include "../fs/vfs.h"
 #include "../klog.h"
 #include "../lib/ksignal.h"
 #include "../lib/kstring.h"
@@ -93,12 +94,17 @@ static struct nsset init_nsset = {1,           &init_mntns, &init_netns,   &init
                                   &init_ipcns, &init_pidns, &init_cgroupns};
 
 /* The inode number the next namespace made is given. */
-static uint32_t next_inum = NS_FIRST_DYNAMIC;
+static volatile unsigned int next_inum = NS_FIRST_DYNAMIC;
 
-/* The ids of the mount namespaces that exist, the first's 0, and the list
- * of those but the first. */
+struct spinlock uts_lock = SPINLOCK_INIT_NAMED("uts");
+
+/* The ids of the mount namespaces that exist, the first's 0, the list of those
+ * but the first, and the lock of both. One is made in one hold of the lock of
+ * the tree of mounts, from the check of the limits to its copies of the
+ * mounts (`mntns_new`), and leaves the list once no mount is seen by it. */
 static struct idset mnt_ids = {1u, NULL, 1};
 static struct mntns *mnt_list;
+static struct spinlock mnt_list_lock = SPINLOCK_INIT_NAMED("mnt_list");
 
 /* The live user namespaces but the first, which `userns_charged` counts,
  * and the lock of the list. One goes when the last credentials that hold it
@@ -183,7 +189,10 @@ static void pidns_unlist(struct pidns *ns)
  * namespace made meanwhile cannot take, and its place in the list. */
 static void mntns_gone(struct mntns *m)
 {
+    uint32_t flags;
+
     vfs_mntns_gone(m->id);
+    flags = spin_lock_irqsave(&mnt_list_lock);
     idset_del(&mnt_ids, m->id);
     if (m->prev) {
         m->prev->next = m->next;
@@ -193,6 +202,7 @@ static void mntns_gone(struct mntns *m)
     if (m->next) {
         m->next->prev = m->prev;
     }
+    spin_unlock_irqrestore(&mnt_list_lock, flags);
 }
 
 /** Free the PID namespace `head` is in, a grace period after its last
@@ -204,6 +214,26 @@ static void pidns_free_rcu(struct rcu_head *head)
     ns_put(&ns->parent->c);
     ns_put(&ns->c.owner->c);
     kfree(ns);
+}
+
+/** The end of the network or IPC namespace `c`, which lets go of its objects
+ * under the big lock: the interfaces and the queues need it. */
+static void objects_gone(struct ns_common *c)
+{
+    int big = !bkl_held();
+
+    if (big) {
+        bkl_enter();
+    }
+    if (c->kind == NS_NET) {
+        net_ns_gone((struct netns *)c);
+        kfree(((struct netns *)c)->lo);
+    } else {
+        ipc_ns_gone((struct ipcns *)c);
+    }
+    if (big) {
+        bkl_exit();
+    }
 }
 
 void ns_put(struct ns_common *c)
@@ -223,11 +253,8 @@ void ns_put(struct ns_common *c)
         mntns_gone((struct mntns *)c);
         break;
     case NS_NET:
-        net_ns_gone((struct netns *)c);
-        kfree(((struct netns *)c)->lo);
-        break;
     case NS_IPC:
-        ipc_ns_gone((struct ipcns *)c);
+        objects_gone(c);
         break;
     case NS_CGROUP:
         cgroup_put(((struct cgroupns *)c)->root);
@@ -249,7 +276,7 @@ static void *ns_new(uint32_t size, int kind, struct userns *owner)
         return NULL;
     }
     c->refs = 1;
-    c->inum = next_inum++;
+    c->inum = ref_add(&next_inum, 1u);
     c->kind = (uint32_t)kind;
     c->owner = owner;
     ns_get(&owner->c);
@@ -1107,7 +1134,8 @@ struct mntns *mntns_get(struct mntns *ns)
     return ns;
 }
 
-struct mntns *mntns_of_id(uint32_t id)
+/** `mntns_of_id`, with the lock of the list held. */
+static struct mntns *mntns_find(uint32_t id)
 {
     struct mntns *ns = id == init_mntns.id ? &init_mntns : mnt_list;
 
@@ -1117,6 +1145,25 @@ struct mntns *mntns_of_id(uint32_t id)
     return ns;
 }
 
+struct mntns *mntns_of_id(uint32_t id)
+{
+    uint32_t flags = spin_lock_irqsave(&mnt_list_lock);
+    struct mntns *ns = mntns_find(id);
+
+    spin_unlock_irqrestore(&mnt_list_lock, flags);
+    return ns;
+}
+
+int mntns_id_detached(uint32_t id)
+{
+    uint32_t flags = spin_lock_irqsave(&mnt_list_lock);
+    const struct mntns *ns = mntns_find(id);
+    int detached = ns && ns->detached;
+
+    spin_unlock_irqrestore(&mnt_list_lock, flags);
+    return detached;
+}
+
 struct userns *mntns_owner(const struct mntns *ns)
 {
     return ns->c.owner ? ns->c.owner : &init_userns;
@@ -1124,12 +1171,14 @@ struct userns *mntns_owner(const struct mntns *ns)
 
 void mntns_touch(uint32_t id)
 {
-    struct mntns *ns = mntns_of_id(id);
+    uint32_t flags = spin_lock_irqsave(&mnt_list_lock);
+    struct mntns *ns = mntns_find(id);
 
     if (ns) {
         ns->changes++;
         wq_wake_all(&ns->changed);
     }
+    spin_unlock_irqrestore(&mnt_list_lock, flags);
 }
 
 struct pidns *pidns_get(struct pidns *ns)
@@ -1472,21 +1521,19 @@ static void cred_userns_set(struct cred *c, struct userns *ns)
     c->securebits = 0;
 }
 
-/** Drop a reference to the set `s`, and with the last its namespaces, whose
- * ends need the big lock. */
+/** Drop a reference to the set `s`, and with the last its namespaces. May
+ * sleep. */
 static void nsset_put(struct nsset *s)
 {
     if (!s || s == &init_nsset || !ref_put(&s->refs)) {
         return;
     }
-    bkl_enter();
     ns_put(&s->mnt->c);
     ns_put(&s->net->c);
     ns_put(&s->uts->c);
     ns_put(&s->ipc->c);
     ns_put(&s->pid_children->c);
     ns_put(&s->cgroup->c);
-    bkl_exit();
     kfree(s);
 }
 
@@ -1584,7 +1631,7 @@ int ns_set_max_mnt(struct userns *ns, int32_t v)
 static uint32_t mntns_charged(const struct userns *ns, uint32_t uid)
 {
     const struct mntns *m;
-    uint32_t n = 0;
+    uint32_t n = 0, flags = spin_lock_irqsave(&mnt_list_lock);
 
     for (m = mnt_list; m; m = m->next) {
         const struct userns *at = m->c.owner;
@@ -1596,6 +1643,7 @@ static uint32_t mntns_charged(const struct userns *ns, uint32_t uid)
         }
         n += at == ns && u == uid && !m->detached;
     }
+    spin_unlock_irqrestore(&mnt_list_lock, flags);
     return n;
 }
 
@@ -1622,73 +1670,90 @@ static int mntns_charge_ok(struct userns *owner, uint32_t uid)
     }
 }
 
-/** Give the new mount namespace `ns` its id and its place in the list. */
-static void mntns_list(struct mntns *ns, uint32_t id)
+/** A mount namespace with the lowest free id and in the list, owned by `owner`,
+ * made by the kernel's uid `uid` or, with `detached`, charged to no one, with
+ * one reference and no mounts; NULL when the heap is full. */
+static struct mntns *mntns_listed(struct userns *owner, uint32_t uid, int detached)
 {
-    ns->id = id;
-    ns->next = mnt_list;
-    if (mnt_list) {
-        mnt_list->prev = ns;
-    }
-    mnt_list = ns;
-}
+    struct mntns *ns = ns_new(sizeof(*ns), NS_MNT, owner);
+    uint32_t flags;
+    int rc;
 
-/** A mount namespace with the lowest free id, owned by `owner` and made by
- * the kernel's uid `uid`, with a copy of each mount `from` has
- * (`vfs_mntns_copy`); NULL with `*err` -ENOSPC past a limit of
- * `mntns_charge_ok`, or -ENOMEM. It waits out the unmounts that are
- * draining first (`vfs_mntns_settle`), and from the check of the limits to
- * its joining `mnt_list`, which the next check counts, nothing sleeps, so
- * that two makings cannot both pass the last free place, as Linux charges
- * the namespace before it waits for the namespace lock (`alloc_mnt_ns`,
- * fs/namespace.c), and no unmount begins to drain before the copy. */
-static struct mntns *mntns_new(const struct mntns *from, struct userns *owner, uint32_t uid,
-                               int32_t *err)
-{
-    struct mntns *ns;
-    uint32_t id;
-
-    vfs_mntns_settle();
-    id = idset_first_free(&mnt_ids);
-    if (!mntns_charge_ok(owner, uid)) {
-        *err = -ENOSPC;
-        return NULL;
-    }
-    ns = ns_new(sizeof(*ns), NS_MNT, owner);
     if (!ns) {
-        *err = -ENOMEM;
-        return NULL;
-    }
-    if (idset_add(&mnt_ids, id) != 0 ||
-        vfs_mntns_copy(from->id, id, owner != mntns_owner(from)) != 0) {
-        idset_del(&mnt_ids, id);
-        ns_put(&owner->c);
-        kfree(ns);
-        *err = -ENOMEM;
         return NULL;
     }
     ns->maker_uid = uid;
-    mntns_list(ns, id);
+    ns->detached = detached;
+    flags = spin_lock_irqsave(&mnt_list_lock);
+    ns->id = idset_first_free(&mnt_ids);
+    rc = idset_add(&mnt_ids, ns->id);
+    if (rc == 0) {
+        ns->next = mnt_list;
+        if (mnt_list) {
+            mnt_list->prev = ns;
+        }
+        mnt_list = ns;
+    }
+    spin_unlock_irqrestore(&mnt_list_lock, flags);
+    if (rc != 0) {
+        ns_put(&owner->c);
+        kfree(ns);
+        return NULL;
+    }
+    return ns;
+}
+
+/** A mount namespace owned by `owner` and made by the kernel's uid `uid`, with
+ * a copy of each mount `from` has (`vfs_mntns_copy`); NULL with `*err` -ENOSPC
+ * past a limit of `mntns_charge_ok`, or -ENOMEM. The check of the limits, its
+ * joining `mnt_list`, which the next check counts, and the copy are one hold of
+ * the lock of the tree of mounts, so that two makings cannot both pass the last
+ * free place, and one taken once the unmounts that drain have ended
+ * (`vfs_tree_settle`), so that no unmount begins to drain before the copy. A
+ * failed copy is the end of the namespace. */
+static struct mntns *mntns_new(const struct mntns *from, struct userns *owner, uint32_t uid,
+                               int32_t *err)
+{
+    struct mntns *ns = NULL;
+    int32_t rc = 0;
+
+    vfs_tree_settle();
+    if (!mntns_charge_ok(owner, uid)) {
+        rc = -ENOSPC;
+    } else {
+        ns = mntns_listed(owner, uid, 0);
+        rc = ns ? vfs_mntns_copy(from->id, ns->id, owner != mntns_owner(from)) : -ENOMEM;
+    }
+    vfs_tree_unlock();
+    if (rc != 0) {
+        if (ns) {
+            ns_put(&ns->c);
+        }
+        *err = rc;
+        return NULL;
+    }
     return ns;
 }
 
 struct mntns *mntns_detached(void)
 {
-    struct userns *owner = mntns_owner(proc_mntns(current_proc));
-    uint32_t id = idset_first_free(&mnt_ids);
-    struct mntns *ns = ns_new(sizeof(*ns), NS_MNT, owner);
+    return mntns_listed(mntns_owner(proc_mntns(current_proc)), 0, 1);
+}
 
-    if (!ns) {
-        return NULL;
+/** `mq_root_made` of the new IPC namespace `ns`, under the big lock, which the
+ * mounts of that type are made under. */
+static int ipcns_root_made(struct ipcns *ns)
+{
+    int big = !bkl_held(), rc;
+
+    if (big) {
+        bkl_enter();
     }
-    if (idset_add(&mnt_ids, id) != 0) {
-        ns_put(&owner->c);
-        kfree(ns);
-        return NULL;
+    rc = mq_root_made(ns);
+    if (big) {
+        bkl_exit();
     }
-    ns->detached = 1;
-    mntns_list(ns, id);
-    return ns;
+    return rc;
 }
 
 /**
@@ -1702,6 +1767,7 @@ static struct nsset *nsset_copy(const struct nsset *from, uint32_t flags, struct
                                 struct pidns *active, uint32_t uid, int32_t *err)
 {
     struct nsset *s = kzalloc(sizeof(*s));
+    uint32_t irq;
 
     if (!s) {
         *err = -ENOMEM;
@@ -1753,8 +1819,10 @@ static struct nsset *nsset_copy(const struct nsset *from, uint32_t flags, struct
             *err = -ENOMEM;
             goto fail;
         }
+        irq = spin_lock_irqsave(&uts_lock);
         k_memcpy(u->hostname, from->uts->hostname, sizeof(u->hostname));
         k_memcpy(u->domainname, from->uts->domainname, sizeof(u->domainname));
+        spin_unlock_irqrestore(&uts_lock, irq);
         ns_put(&s->uts->c);
         s->uts = u;
     }
@@ -1765,7 +1833,7 @@ static struct nsset *nsset_copy(const struct nsset *from, uint32_t flags, struct
             *err = -ENOMEM;
             goto fail;
         }
-        if (mq_root_made(i) != 0) {
+        if (ipcns_root_made(i) != 0) {
             ns_put(&i->c);
             *err = -ENOMEM;
             goto fail;
@@ -2034,7 +2102,9 @@ void cap_own(struct cred *c)
 /**
  * The new namespaces are made before any of the caller's is replaced, so
  * that a failure to make one leaves the caller's as they were. The new set
- * is a copy, and the processes that shared the caller's set keep it.
+ * is a copy, and the processes that shared the caller's set keep it. The call
+ * runs without the big lock: each kind of namespace has a lock of its own for
+ * its list, and the caller alone changes its set.
  */
 long sys_unshare(isr_params_t *params)
 {
@@ -2466,7 +2536,9 @@ static long setns_pidfd(process_t *self, const process_t *target, unsigned long 
 
 /**
  * The caller is given a copy of its set with the one kind changed, so the
- * processes that shared the caller's set keep it.
+ * processes that shared the caller's set keep it. The call runs without the big
+ * lock, and the descriptor it was given stays open to its end (`fd_get`), and
+ * the namespace with it.
  */
 long sys_setns(isr_params_t *params)
 {

@@ -68,6 +68,10 @@ struct cow_copy;
 #define MM_RSS_SHMEM 2
 #define MM_RSS_KINDS 3
 
+/* What `oom_victim` of a space says. */
+#define MM_OOM_VICTIM 1u
+#define MM_OOM_ENDED  2u
+
 struct mm {
     /* Two counts (refcount.h), as Linux's mm_users and mm_count: the
      * threads and the readers that use the space's memory (`mm_get`), and
@@ -219,8 +223,10 @@ struct mm {
      * again, and a second call has nothing to do and answers 0. 0 in a new
      * space and in a fork's copy. */
     uint32_t reaped;
-    /* Every process using this space has been sent SIGKILL by the OOM path. */
-    volatile uint32_t oom_victim;
+    /* MM_OOM_VICTIM once every process using this space has been sent SIGKILL
+     * by the OOM path, MM_OOM_ENDED once its last user has freed its pages, and
+     * 0 before both. */
+    volatile unsigned int oom_victim;
     /* Of such a victim's space, on the list of those whose pages a choice
      * waits for (pressure.c), which holds the record (`mm_hold`) until the
      * last user has freed them or a reap has taken them: the next space on
