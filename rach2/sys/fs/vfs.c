@@ -2826,7 +2826,7 @@ static int cached_reach(struct vfs_mount *mnt, int held, struct vfs_ref *next)
  * checked. 0, with `cur` where a path through this place arrives; or
  * WALK_AGAIN, with `cur` on the last mount reached, for a mount the walk may
  * not stand on, one being unmounted among them, and for two that the caller's
- * namespace sees, between which `mount_covering` chooses under the big lock.
+ * namespace sees, between which `mount_covering` chooses in WALK_BIG.
  * The caller checks that sequence before using the answer. With `held` it may
  * sleep, to drop a hold it moved off (`cached_put`).
  */
@@ -2919,7 +2919,7 @@ struct walk {
     int big;            /* it began in WALK_BIG and stays there */
     int plain;          /* `walk_plain` may take steps for it */
     int cwd;            /* its relative path starts at the working directory */
-    int cached;         /* it never takes the big lock (`vfs_resolve_cached`) */
+    int cached;         /* it never goes in WALK_BIG (`vfs_resolve_cached`) */
     int no_page;        /* its path is known to be no page (`path_buf_start`) */
     int flags;          /* VFS_WALK_ flags, WALK_UNMOUNT and WALK_SYNTH */
     int real;           /* judge the search checks by the real ids */
@@ -3134,7 +3134,7 @@ static int walk_whole(struct walk *w)
 }
 
 /**
- * The walk gate's `event`, for a walk that may take the big lock; one that the
+ * The walk gate's `event`, for a walk that may go in WALK_BIG; one that the
  * gate may stop takes its holds first, on `found` too (`walk_unlazy`). 0, or
  * WALK_AGAIN as that returns it. May sleep for a thread the gate is armed for.
  */
@@ -3150,7 +3150,7 @@ static int walk_event(struct walk *w, void *found, int event)
     return 0;
 }
 
-/** Move a walk under the big lock to `node` of `mnt`, which it has entered:
+/** Move a walk in WALK_BIG to `node` of `mnt`, which it has entered:
  * hold the node, then let go of where the walk stood, whose put may sleep. */
 static void walk_go_entered(struct walk *w, struct vfs_mount *mnt, void *node)
 {
@@ -3163,7 +3163,7 @@ static void walk_go_entered(struct walk *w, struct vfs_mount *mnt, void *node)
     walk_drop(w, &was);
 }
 
-/** Move a walk under the big lock to `node` of `mnt`, which the caller keeps:
+/** Move a walk in WALK_BIG to `node` of `mnt`, which the caller keeps:
  * enter the mount and go there (`walk_go_entered`). 0; or with the walk
  * where it was WALK_AGAIN when an unmount was deciding about the mount
  * (`enter_again`) or something the walk read has changed, and else -EBUSY for a
@@ -3177,7 +3177,7 @@ static int walk_go(struct walk *w, struct vfs_mount *mnt, void *node)
     return 0;
 }
 
-/** Move a walk under the big lock from the root of its mount to what that
+/** Move a walk in WALK_BIG from the root of its mount to what that
  * mount is on, as the tree stands now: the directory it covers, or for a
  * nameless one the root directory of its parent. Under the tree lock the mount
  * keeps its parent and holds the directory. 0; -EBUSY for a parent that is not
@@ -3206,7 +3206,7 @@ static int walk_go_up(struct walk *w)
 }
 
 /** `walk_cross` from the first mount that the walk may not judge or stand on
- * without the big lock: under it. */
+ * by the counts of its own path: in WALK_BIG. */
 static int walk_cross_big(struct walk *w)
 {
     struct vfs_mount *m;
@@ -3222,8 +3222,8 @@ static int walk_cross_big(struct walk *w)
  * Move the walk, on a node it has just arrived at, onto the root of the mount
  * that covers it, and on through each mount over that root in turn, as Linux's
  * `__follow_mount_rcu` and `__traverse_mounts` do (fs/namei.c:1521-1563):
- * without the big lock while it can (`cached_cross`), and else under it. 0,
- * WALK_AGAIN, or -EBUSY for a mount that is not active.
+ * by the counts of its own path while it can (`cached_cross`), and else in
+ * WALK_BIG. 0, WALK_AGAIN, or -EBUSY for a mount that is not active.
  */
 static __inline__ int walk_cross(struct walk *w)
 {
@@ -3299,7 +3299,7 @@ static int walk_to_root(struct walk *w)
     return 0;
 }
 
-/** Put a walk under the big lock at the root of the mount table (`walk_top`),
+/** Put a walk in WALK_BIG at the root of the mount table (`walk_top`),
  * found and entered in one read section, which keeps its record: 0, or
  * WALK_AGAIN or -EBUSY as `walk_go` answers. May sleep. */
 static int walk_to_top(struct walk *w)
@@ -3452,7 +3452,7 @@ static __inline__ int walk_search(struct walk *w)
 }
 
 /**
- * The name `comp` in the directory a walk without the big lock stands on, noted
+ * The name `comp` in the directory a walk not in WALK_BIG stands on, noted
  * in `w->seen` before it is read: by the type's `lookup_rcu`, or from the name
  * cache, whose answers `w->hits` counts, or for a name the cache does not have
  * from the type's `lookup`, whose answer the cache then keeps
@@ -3496,7 +3496,7 @@ static int walk_lookup_free(struct walk *w, const char *comp, void **found)
     return rc != 0 ? rc : dcache_lookup(base, w->cur.node, comp, found);
 }
 
-/** The name `comp` in the directory a walk under the big lock stands on, from
+/** The name `comp` in the directory a walk in WALK_BIG stands on, from
  * the name cache or the type, from the cache alone under CACHED
  * (`dcache_lookup_cached`), noted in `w->seen` before it is read. As
  * `walk_lookup_free` returns. May sleep. */
@@ -3515,8 +3515,8 @@ static int walk_lookup_big(struct walk *w, const char *comp, void **found)
 }
 
 /** Look the name `comp` up where the walk stands, `walk_lookup_free` or
- * `walk_lookup_big`, with the walk gate's WALK_GATE_LOOKUP after it. Under the
- * big lock the answer is used only when nothing changed while the type
+ * `walk_lookup_big`, with the walk gate's WALK_GATE_LOOKUP after it. In
+ * WALK_BIG the answer is used only when nothing changed while the type
  * slept. */
 static int walk_lookup(struct walk *w, const char *comp, void **found)
 {
@@ -3567,9 +3567,8 @@ static int walk_spliced(struct walk *w, int absolute)
  * holds the target (`readlink_cached`), as Linux's walk under RCU reads
  * `i_link`, and otherwise by the type's `readlink`, for which the walk takes
  * its holds, as Linux's leaves RCU for a link that is not in memory
- * (fs/namei.c:1860-1870), and the big lock for a type that needs it. 0,
- * WALK_AGAIN, or a negative errno; `found` stays kept but when the walk is in
- * WALK_DONE. May sleep.
+ * (fs/namei.c:1860-1870). 0, WALK_AGAIN, or a negative errno; `found` stays
+ * kept but when the walk is in WALK_DONE. May sleep.
  */
 static int walk_link_text(struct walk *w, void *found, int *len)
 {
@@ -3621,7 +3620,7 @@ static int walk_link_read(struct walk *w, void *found, const char *rest)
 /** Follow the symbolic link `found` of attributes `st`, which the walk found
  * where it stands and named in its record, with `rest` the path after it, when
  * the walk's rules let it (`walk_follow_ok`). The walk gate's WALK_GATE_CACHED
- * comes once a walk that never takes the big lock has followed it. 0,
+ * comes once a walk that never goes in WALK_BIG has followed it. 0,
  * WALK_AGAIN, or a negative errno, with `found` let go of. May sleep. */
 static int walk_follow(struct walk *w, void *found, const struct vfs_stat *st, const char *rest)
 {
@@ -3651,7 +3650,7 @@ static int walk_follow(struct walk *w, void *found, const struct vfs_stat *st, c
  * rebuilds its path from the entry, as an O_PATH one that a bind names through
  * /proc/self/fd does, and the attributes of the directory. A directory has its
  * own path (`vfs_node_path`), and a link is followed past or names no file. A
- * walk that never takes the big lock keeps none of a type of tables, whose open
+ * walk that never goes in WALK_BIG keeps none of a type of tables, whose open
  * files have none, and of a file O_CREAT
  * opens in a sticky directory it notes that directory's mode and owner. The
  * entry comes from the heap and holds the directory, so the walk takes its
@@ -3704,7 +3703,7 @@ static int proc_walk_rest(const struct vfs_ref *cur, const char *p, uint32_t len
 /**
  * Move the walk to `found`, which it keeps, on the mount it stands on, and
  * across the mounts over it (`walk_cross`). The directory it leaves is kept for
- * a `..` when `more` of the path comes and the walk has not the big lock, and
+ * a `..` when `more` of the path comes and the walk is not in WALK_BIG, and
  * let go of otherwise. A file bound over the last name is the bind's root, on
  * another mount, which the entry recorded for the name does not name, so a
  * crossing drops what was recorded, as Linux's `__follow_mount_rcu` replaces
@@ -3842,7 +3841,7 @@ static int name_enters(const char *at, const char *comp, const char *rest, const
 /**
  * Find the nameless mount that `comp`, with the names after it for one of
  * several (`name_enters`), names from the root directory `w` stands on, as
- * `mount_named` does, for a walk without the big lock: the mount and its root,
+ * `mount_named` does, for a walk not in WALK_BIG: the mount and its root,
  * into `next` as `cached_reach` gives them, and the path left after its names
  * into `*left`. The mounts on that one are read from its list with no lock, and
  * only when it has a nameless one: the read section keeps the records and their
@@ -3923,8 +3922,9 @@ static int walk_into_named(struct walk *w, const char *comp, const struct vfs_re
 /**
  * Enter the nameless mount that `comp` names from its parent's root directory,
  * when the walk stands on one, and cross the mounts over its root, as /dev/shm
- * is entered from /dev: without the big lock while it can (`cached_named`), and
- * under it (`named_enter`) for one the walk may not judge or stand on so. 0;
+ * is entered from /dev: by the counts of its own path while it can
+ * (`cached_named`), and in WALK_BIG (`named_enter`) for one the walk may not
+ * judge or stand on so. 0;
  * WALK_OTHER for a name of no such mount; -EAGAIN for one that the walk of a
  * table cannot take by itself; WALK_AGAIN; or -EBUSY.
  */
@@ -3965,7 +3965,7 @@ static int walk_named(struct walk *w, const char *comp)
  * walk did not come to from above. At a mount over a directory the `..` runs
  * again at that directory, in the parent mount, since the mount's root replaces
  * it; the names above the directory are not among those the walk has read, so
- * the walk goes under the big lock and asks the one sequence (`walk_whole`). A
+ * the walk goes again in WALK_BIG and asks the one sequence (`walk_whole`). A
  * nameless mount is entered by name from its parent's root directory, so `..`
  * at its root is that directory and is used up there: the walk crosses the
  * mounts over it, as Linux's `handle_dots` steps into the parent through
@@ -4067,7 +4067,7 @@ static int walk_past_file(const struct walk *w)
  * there ends a walk that may create it, with the name in `w->leaf`. A name of a
  * table that the walk cannot take by itself, a link of /proc to follow to its
  * object among them (`walk_leaves_link`), is left to the type, which takes it
- * with the rest of the path under the big lock (`walk_rest`). 0, WALK_ENDS,
+ * with the rest of the path in WALK_BIG (`walk_rest`). 0, WALK_ENDS,
  * WALK_AGAIN, or a negative errno.
  */
 static int walk_step(struct walk *w)

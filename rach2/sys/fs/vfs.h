@@ -567,7 +567,7 @@ struct vfs_ops {
      * that sets `name_cache`: 0 with the node held in `*node`, which the name
      * cache may keep for as long as no table of /proc, /sys or /dev changes
      * (`vfs_tables_still`); VFS_NAME_ONCE with one it may not keep; -ENOENT;
-     * or -EAGAIN for a name the walk must take under the big lock, a place
+     * or -EAGAIN for a name that `lookup_rest` must take, a place
      * with a mount on it in /dev among them. Called without that lock, which
      * it takes only for a table that has no lock of its own, and may sleep.
      * NULL for any other type. */
@@ -1051,8 +1051,7 @@ struct vfs_ref {
 #define VFS_WALK_TREE     0x400
 /* The caller of `vfs_resolve_cached` takes a node of /proc, /sys or /dev from
  * it, whose use may need the big lock (`vfs_synth_vpath`); any other gets
- * none, but may get a file of a mount below them. A walk that may take the big
- * lock looks the names there up without it (`resolve_fd_path`). */
+ * none, but may get a file of a mount below them. */
 #define VFS_WALK_TABLES   0x1000
 
 /** Whether the relative path `path` has no name in it, only "." and slashes,
@@ -1100,9 +1099,8 @@ void vfs_init(void);
  * unless chroot gave it another, when `path` begins with '/' or `start` is
  * NULL, and at `start`, the directory of an `*at` call, otherwise. A path that
  * begins with two slashes starts at the root of the mount table and keeps the
- * caller's root for `..` and absolute links. The caller needs no lock: the
- * walk takes the big lock itself for a step on a type that needs it, and gives
- * it back before it returns.
+ * caller's root for `..` and absolute links. The caller needs no lock: a
+ * step on a type that needs the big lock takes it itself.
  *
  * On success `out` has the node, held, and the mount it is on, with that
  * mount's count of operations in progress taken, so the mount cannot be
@@ -1177,27 +1175,26 @@ struct pivot_old {
 int vfs_resolve_fd(const char *path, int flags, struct vfs_ref *out, char *fd_path,
                    struct fd_kept **kept);
 
-/** Begin `seen` (walkseq.h) for a walk of the calling thread without the big
- * lock, before it reads its root or its working directory: 1, or 0 for a path
- * the caller resolves under the big lock, while a mount or one of the two
+/** Begin `seen` (walkseq.h) for the one attempt of the calling thread
+ * (`vfs_resolve_cached`), before it reads its root or its working directory: 1,
+ * or 0 for a path the caller resolves whole, while a mount or one of the two
  * changes, and once after a stamp of the thread no longer held
  * (`vfs_stamp_failed`). */
 int vfs_walk_begin(struct walk_seen *seen);
 
-/* `vfs_resolve_cached`'s answer for a path it leaves to a walk that may take
- * the big lock. */
+/* `vfs_resolve_cached`'s answer for a path it leaves to the whole walk. */
 #define VFS_CACHED_MISS 1
 
 /**
- * Resolve `path` by one attempt of `vfs_resolve`'s walk that never takes the
- * big lock, from the names in memory and those a type that sets
+ * Resolve `path` by one attempt of `vfs_resolve`'s walk that never asks the one
+ * sequence, from the names in memory and those a type that sets
  * `reads_unlocked` looks up, which may read the disk: an absolute path from the
  * caller's root, and a relative one from `start`, a directory the caller holds,
  * or with `start` NULL from the caller's working directory. 0 with `out` held
- * and its mount entered, for `vfs_cached_release`, on a type that a walk
- * without the lock may stand on; -ENOENT for a name that is not there, or the
+ * and its mount entered, for `vfs_cached_release`, on a type that such a walk
+ * may stand on; -ENOENT for a name that is not there, or the
  * -errno of a lookup that failed; or VFS_CACHED_MISS with nothing taken, for a
- * path the caller resolves again under the big lock. The caller began `seen`
+ * path the caller resolves again by `vfs_resolve`. The caller began `seen`
  * before it took `start` (`vfs_walk_begin`): an answer stands only if nothing
  * the walk has read has changed since, and is a miss otherwise. `flags` takes
  * VFS_WALK_NOFOLLOW, VFS_WALK_REAL_IDS, VFS_WALK_CREATE and VFS_WALK_TABLES.
@@ -2741,8 +2738,9 @@ int vfs_leaf_named(struct vfs_mount *mnt, const void *node, const char *name);
  * 0, -ENAMETOOLONG, the type's error, or -ENOENT on a type without a `path`
  * operation, the synthetic types and mqueue, on the tmpfs of memfd_create,
  * which no path reaches, and through a bind for a node outside the tree the
- * bind shows. The caller holds the big lock, or asks by way of
- * `vfs_node_path_unlocked`; may sleep.
+ * bind shows. For a type that does not set `reads_unlocked`
+ * the caller holds the big lock, or asks by way of `vfs_node_path_unlocked`;
+ * may sleep.
  */
 int vfs_node_path(struct vfs_mount *mnt, void *node, char *out, uint32_t cap);
 
