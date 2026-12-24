@@ -7933,12 +7933,21 @@ static int32_t open_install_unlocked(int fd, const char *name, int flags, struct
     return fd;
 }
 
+/** Whether an open of a regular file of `type` gives its descriptor operations
+ * of its own, which the full open binds (`open_install`, `open_special`): a
+ * message queue's, a debugfs file's and a namespace's. */
+static int type_binds_opens(const struct vfs_type *type)
+{
+    return type == &vfs_mqueue_type || type == &vfs_debugfs_type || type == &vfs_nsfs_type;
+}
+
 /**
  * Check the existing node `ref` for a cached open and return its attributes
- * in `st`. The full open handles special nodes, writes on other types, O_CREAT
- * without a recorded entry, and O_TRUNC without write access. Return
- * CALL_LOCKED for those, or the usual open checks' result, before which O_CREAT
- * is judged by the directory that the walk noted in `seen`
+ * in `st`. The full open handles special nodes, files that bind their opens
+ * (`type_binds_opens`), writes on other types, O_CREAT without a recorded
+ * entry, and O_TRUNC without write access. Return CALL_LOCKED for those, or
+ * the usual open checks' result, before which O_CREAT is judged by the
+ * directory that the walk noted in `seen`
  * (`may_create_in_sticky`). The caller holds `ref` and `entry`.
  */
 static int open_cached_check(const struct vfs_ref *ref, const struct vfs_name *entry, int flags,
@@ -7953,7 +7962,7 @@ static int open_cached_check(const struct vfs_ref *ref, const struct vfs_name *e
         ((flags & O_TRUNC) && acc == 0) || vfs_getattr(ref->mnt, ref->node, st) != 0 ||
         ((st->mode & S_IFMT) != S_IFREG &&
          ((st->mode & S_IFMT) != S_IFDIR || acc != 0 || create)) ||
-        (create && !entry)) {
+        ((st->mode & S_IFMT) == S_IFREG && type_binds_opens(type)) || (create && !entry)) {
         return CALL_LOCKED;
     }
     rc = create ? may_create_in_sticky(ref, seen->dir_mode, seen->dir_uid) : 0;
@@ -8395,6 +8404,7 @@ static int32_t open_new_in(struct name_walk *w, int *fd, int flags, uint32_t mod
     int32_t rc;
 
     if (w->end || name_opens_locked(path_name(w->text)) ||
+        type_binds_opens(vfs_mount_base(w->dir.mnt)->type) ||
         vfs_leaf_named(w->dir.mnt, w->dir.node, w->leaf)) {
         return CALL_LOCKED;
     }
