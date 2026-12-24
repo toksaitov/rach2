@@ -4622,7 +4622,8 @@ static void _syscall_handler(isr_params_t *params)
  * forms, statfs, and an open with O_TMPFILE walk to their file or directory the
  * same way (`file_walk`), and they and their forms with a descriptor take it
  * for a file whose type changes it, or counts its blocks, under it
- * (`fd_attr_lock`, `mnt_writes_unlocked`, `statfs_of_mount`).
+ * (`fd_attr_lock`, `mnt_writes_unlocked`, `statfs_of_mount`). ustat takes it
+ * to ask a type without `reads_unlocked` for its counts (`ksys_ustat_counts`).
  * chdir, fchdir and chroot take it for a directory of a type that has its nodes
  * under it, /dev, /proc and /sys among them, and to store a directory that
  * several threads share (`chdir_unlocked`, `dirs_enter`).
@@ -4712,6 +4713,7 @@ static void unlock_file_calls(void)
         sys_chroot,
         sys_sendfile,
         sys_sendfile32,
+        sys_ustat,
     };
     uint32_t i;
 

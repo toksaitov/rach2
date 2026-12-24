@@ -42,8 +42,8 @@ struct fuse_uring_buffer {
 struct fuse_uring_entry {
     struct fuse_uring_entry *next, *queue_next;
     struct fuse_conn *fc;
-    struct uring *ring;
-    struct mm *mm; /* the address space that registered the buffers */
+    struct uring *ring; /* with a reference, until the entry is dropped */
+    struct mm *mm;      /* the address space that registered the buffers */
     struct pin_holder holder;
     struct fuse_uring_buffer header, payload;
     uint64_t tag; /* of the command waiting to fetch into this entry */
@@ -55,7 +55,8 @@ struct fuse_uring_entry {
 /* Used by ring close, cancellation and pin revocation, under the big lock. The
  * three calls a ring makes without it take it only when there is something
  * here (`entries_none`, `reap_due`): an entry of the caller's ring was made by
- * an earlier call on it. */
+ * an earlier call on it. An entry that another processor has just taken off
+ * may still complete its command, on a ring whose close found nothing here. */
 static struct fuse_uring_entry *entries;
 static volatile int reap_due;
 
@@ -248,6 +249,7 @@ static void drop_entry(struct fuse_uring_entry **link, int error)
         out.error = -ECONNABORTED;
         fuse_conn_uring_reply(fc, entry->id, &out, 0, NULL, NULL);
     }
+    uring_put(entry->ring);
     free_entry(entry);
     fuse_conn_put(fc);
 }
@@ -387,6 +389,7 @@ static int register_entry(struct fuse_conn *fc, struct uring *ring, const struct
     fuse_conn_get(fc);
     entry->qid = qid;
     entry->ring = ring;
+    uring_hold(ring);
     entry->tag = sqe->user_data;
     entry->waiting = 1;
     entry->next = entries;
