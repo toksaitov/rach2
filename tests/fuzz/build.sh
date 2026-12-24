@@ -20,7 +20,10 @@ shift 2>/dev/null
 OUT=build/tests/fuzz
 mkdir -p "$OUT"
 CC="${CC:-cc}"
-INC="-I rach2/sys -I rach2/sys/lib -I rach2/sys/proc -I utils -I krffs -I tests/host/compat"
+# The kernel's directories serve quoted names alone, as in the host suite, so
+# that <pthread.h> finds the system's sched.h.
+INC="-iquote rach2/sys -iquote rach2/sys/arch/x86 -iquote rach2/sys/arch/i686"
+INC="$INC -iquote rach2/sys/lib -iquote rach2/sys/proc -I utils -I krffs -I tests/host/compat"
 COMMON="-std=c99 -D_DEFAULT_SOURCE -D_FORTIFY_SOURCE=0 -DRACH2_HOSTTEST -DFIXTURE_NO_MAIN -g -O1 -Wno-empty-body -ffreestanding $INC"
 fail=0
 if [ $# -eq 0 ]; then
