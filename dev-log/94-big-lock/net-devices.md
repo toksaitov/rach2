@@ -98,14 +98,13 @@ Not checked:
 
 Under `net_lock`, with the stack to one processor, stands what [sockets.md](sockets.md#what-is-left) lists: a card's arrivals, ICMP, fragments, raw sockets, a veth's frames, and every change.
 
-## Joining it with the next system
+## In the eighteenth system
 
-`later/eighteenth` at 35bde21321 has `later/proc-files` already. Two files conflict:
+The join is 6e28cf054, over 8fabc7a4a. Seven files conflicted: `network/driver/netdev.c`, `proc/Readme.md`, `syscall.c` and the host tests `netdev`, `wlan_dev`, `wlan_join` and `wlan_join250`. Both sides stay in each.
 
-* **`network/driver/netdev.c`**, the end of an interface: both lines stay, `sysfs_dev_kick()` and then `wait_unheld(nd)`.
-* **`proc/Readme.md`**, the paragraph on the order of the locks: the text of the kernel's threads from there, and the network's rows from here.
+One fault was of the join alone. The threads of the kernel sleep there until they are called, and `netdev_withdraw`, which ends a pair, a bridge, a TAP, a radio and a card of virtio, no longer goes through `netdev_unregister`, which calls kueventd. So the `remove` event of an interface waited for the next change of any device. `netdev_withdraw` calls it now. [uevents.c](net-devices/uevents.c) makes and removes a pair and a TAP three times and listens: without the call none of the nine `remove` events came within a second, and with it each came within 1 ms, on x86-64 and i686.
 
-The join was not compiled.
+On the join `netdevs.c`, seven parts of 1.2 s each on x86-64, i686 and the lock checker's kernel, counts no fault, and part `h` no hold by a call of the network. `wlstress.c`, 8 s on x86-64 and the lock checker's kernel, ends with a radio that scans, and the checker reports nothing. The ten host tests `netdev`, `wlan_dev`, `wlan_join`, `wlan_join250`, `genetlink`, `synthfs`, `tap`, `nd6`, `netconf` and `virtio_net` pass.
 
 ## Running the programs
 

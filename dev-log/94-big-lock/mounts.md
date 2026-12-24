@@ -188,6 +188,19 @@ A mount on a volume that `umount2` with `MNT_DETACH` has taken from view, and th
 
 It is not repaired yet.
 
+## Two unmounts of one disk
+
+An unmount waits until the disk is written when nothing keeps it any more. The disk's mount has the number of the unmount that took the last mount of it from view, and that one waits. c8403d599 wrote the number when `umount` had found its mount, before the wait for the operations on it. Of two programs that unmount two mounts of a disk, the one that begins first may end last. It then found the other's number, waited for nobody, and answered 0 with the disk unwritten when the flusher was on it. 445258f5e writes the number in the hold of the tree lock that takes the mount from view.
+
+[order.c](mounts/order.c) unmounts a bind, whose unmount [holds.py](mounts/holds.py) holds for 1.5 s, and 0.3 s later the disk's first mount, with `umount2` or with `MNT_DETACH`; the flusher then stays on the disk for 3 s. [cut.sh](mounts/cut.sh) kills the guest at the answer and reads the disk on the host.
+
+| Kernel | x86-64 | i686 |
+|---|---|---|
+| c8403d599 | lost, answer after 2.5 s | lost, 2.5 s |
+| 445258f5e | whole and clean, 3.4 s | whole and clean, 3.4 s |
+
+The wait has no limit, so [block.c](mounts/block.c) asks whether a program that sleeps for good can hold `umount2` with `MNT_DETACH`: in the open of a FIFO on the disk, in a connect to a full socket there, and in a look-up, a rename, a link and a bind mount into a FUSE mount on the disk whose server never answers. Each of the seven rows is answered within 1.01 s on 445258f5e, on x86-64, i686 and the lock checker's kernel. The second is the wait for the operations on the FUSE mount, as on the seventeenth.
+
 ## The walks by rule in the eighteenth
 
 `openat2` with rules, `chdir`, `fchdir` and `chroot` run without the big lock from the eighteenth system on (`later/names-left`). Two programs ran on the join, 6715f4e2d, once on each kernel.
@@ -224,4 +237,4 @@ All were so on the fourteenth. None stops a program we know, and none has a task
 
 ## Running the programs
 
-Build each with [build.sh](unix-sockets/build.sh). [guest.sh](mounts/guest.sh) runs one as process 1 of a guest on a kernel of ours, with a small ext2 image `img` beside it for the rows of a volume, and [linux.sh](mounts/linux.sh) does the same on a Linux kernel, by way of [lx.c](mounts/lx.c). With `QUIET=1` and the word `tofile=1` the answers go to a file on the guest's disk, since the serial port is slow and changes the times. For a race, run `windows.py` in a clean checkout, build, and start `race.c`, or `undecided.c` for `race.decide`, with the words that its head names. For a `sync` beside an unmount, run `syncgate.py` in place of `windows.py`, and then `syncgate_guest.py`. `undecided.c` takes its directories from the root, or with `on=tmpfs` from a tmpfs; `opened.c`, `syncgate.c` and `child.c` need a second disk with an empty ext2, which is `/dev/disk1`.
+Build each with [build.sh](unix-sockets/build.sh). [guest.sh](mounts/guest.sh) runs one as process 1 of a guest on a kernel of ours, with a small ext2 image `img` beside it for the rows of a volume, and [linux.sh](mounts/linux.sh) does the same on a Linux kernel, by way of [lx.c](mounts/lx.c). With `QUIET=1` and the word `tofile=1` the answers go to a file on the guest's disk, since the serial port is slow and changes the times. For a race, run `windows.py` in a clean checkout, build, and start `race.c`, or `undecided.c` for `race.decide`, with the words that its head names. For a `sync` beside an unmount, run `syncgate.py` in place of `windows.py`, and then `syncgate_guest.py`. For two unmounts of one disk, run `holds.py`, build, and start `order.c` with `INIT=order cut.sh KERNEL vt=order LOG`. `undecided.c` takes its directories from the root, or with `on=tmpfs` from a tmpfs; `opened.c`, `syncgate.c`, `child.c`, `order.c` and `block.c` need a second disk with an empty ext2, which is `/dev/disk1`, and `cut.sh` makes one.
