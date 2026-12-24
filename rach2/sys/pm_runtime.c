@@ -530,11 +530,11 @@ static int32_t power_store(void *obj, int arg, const char *buf, uint32_t len)
 
 /* Linux's runtime attributes with their modes (drivers/base/power/sysfs.c). */
 static const struct sysfs_attr power_attrs[] = {
-    {"control", 0644u, power_show, power_store},
-    {"autosuspend_delay_ms", 0644u, power_show, power_store},
-    {"runtime_status", 0444u, power_show, NULL},
-    {"runtime_active_time", 0444u, power_show, NULL},
-    {"runtime_suspended_time", 0444u, power_show, NULL}};
+    {"control", 0644u | SYSFS_SHOW_FREE, power_show, power_store},
+    {"autosuspend_delay_ms", 0644u | SYSFS_SHOW_FREE, power_show, power_store},
+    {"runtime_status", 0444u | SYSFS_SHOW_FREE, power_show, NULL},
+    {"runtime_active_time", 0444u | SYSFS_SHOW_FREE, power_show, NULL},
+    {"runtime_suspended_time", 0444u | SYSFS_SHOW_FREE, power_show, NULL}};
 
 int pm_runtime_sysfs_add(struct pm_runtime *rpm, int parent)
 {

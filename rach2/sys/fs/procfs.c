@@ -9817,9 +9817,9 @@ static int procfs_gen_regattr(struct procfs_text *t, int handle)
 /**
  * Whether the text of the /sys file `attr` of the node `node` is made under
  * the big lock: an attribute of a disk, whose tables of disks and partitions
- * it guards, of an interface, for the same reason, one a driver registered,
- * whose `show` reads the driver's record, a file of a PCI or USB device, and
- * the wake alarm of the clock, a word beside a record. The others are words
+ * it guards, of an interface, for the same reason, a file of a PCI or USB
+ * device, and the wake alarm of the clock, a word beside a record. One a
+ * driver registered takes it itself (`sysfs_node_show`). The others are words
  * and constants, or have a lock of their own: the radio switches, the
  * backlights and the clock's registers a spinlock, a radio its section of
  * RCU.
@@ -9827,7 +9827,7 @@ static int procfs_gen_regattr(struct procfs_text *t, int handle)
 static int sysfs_text_big(int node, int attr)
 {
     if (node == SYSFS_WLAN_PHY || node == SYSFS_BACKLIGHT || node == SYSFS_RFKILL ||
-        node == SYSFS_CPU_TOPOLOGY || node == SYSFS_CPU_CACHE_INDEX) {
+        node == SYSFS_CPU_TOPOLOGY || node == SYSFS_CPU_CACHE_INDEX || node == SYSFS_REG) {
         return 0;
     }
     return !sysfs_attr(node, attr) || (node == SYSFS_RTC0 && attr == 5);

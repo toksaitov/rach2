@@ -25199,12 +25199,14 @@ static int synth_sys_dirent(int node, int key, int n, char *name, uint64_t *ino,
 {
     int anchor = node == SYSFS_REG ? key : sysfs_anchor_find(node, key);
     int count = anchor > 0 ? sysfs_node_count(anchor) : 0;
+    char what[SYSFS_NAME_MAX];
     int h, kind;
 
     if (n < count) {
         h = sysfs_node_nth(anchor, n);
         kind = sysfs_node_kind(h);
-        return synth_entry(h > 0 ? sysfs_node_name(h) : NULL, sysfs_ino(SYSFS_REG, h, 0),
+        sysfs_node_name(h, what);
+        return synth_entry(what[0] != '\0' ? what : NULL, sysfs_ino(SYSFS_REG, h, 0),
                            kind == SYSFS_NODE_ATTR   ? DT_REG
                            : kind == SYSFS_NODE_LINK ? DT_LNK
                                                      : DT_DIR,

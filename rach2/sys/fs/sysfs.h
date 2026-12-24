@@ -19,13 +19,25 @@
  * fixed directory has itself is never reached, since the fixed names are
  * classified first.
  *
- * Every call runs under the big kernel lock, from a probe, a system call or
- * a worker, never from an interrupt, since adding takes heap. A `show` runs
- * at each open of its file and at each read from offset 0, a `store` at each
- * write. Either may sleep, as a driver's that asks its device does, holding
- * a reference to whatever it uses after the sleep, since the entry may be
- * removed meanwhile; a uevent's `show`, which `sysfs_uevent` calls, must
- * not.
+ * The table has a lock of its own, so that the calls that read it, those
+ * after "What synthfs.c, procfs.c and the system calls read", need no other;
+ * an entry they name may be gone by the next call, which then says so. The
+ * calls that change it run under the big kernel lock, from a probe, a system
+ * call or a worker, never from an interrupt, since adding takes heap.
+ *
+ * A `show` runs at each open of its file and at each read from offset 0, a
+ * `store` at each write, both under the big lock but for a `show` marked
+ * SYSFS_SHOW_FREE, as a uevent's always is. Either may sleep, as a driver's
+ * that asks its device does, holding a reference to whatever it uses after
+ * the sleep, since the entry may be removed meanwhile; a uevent's `show`,
+ * which `sysfs_uevent` calls, must not.
+ *
+ * A `show` marked SYSFS_SHOW_FREE runs with no lock, and `sysfs_remove` of
+ * its entry waits until it has returned, as Linux's kernfs_drain waits for
+ * the active references of an entry. Whoever removes the entry may so free
+ * what the `show` reads once `sysfs_remove` is back, and must hold no lock
+ * the `show` takes; and the `show` reads only what stays while the entry is
+ * there, and what changes meanwhile under a lock or a word at a time.
  */
 
 #define SYSFS_NODES_MAX 65536 /* entries and anchors at once; the table grows */
@@ -64,9 +76,14 @@ int sysfs_anchor(int node, int key);
  * -EEXIST for a name taken, -ENAMETOOLONG, -ENOSPC or -ENOMEM. */
 int sysfs_add_dir(int parent, const char *name);
 
+/* A bit of `mode` in `struct sysfs_attr` above the permission bits: its
+ * `show` needs no big lock, as said above. */
+#define SYSFS_SHOW_FREE 01000u
+
 /* An attribute file: its name, its permission bits (0444 to read, 0644 or
- * 0200 when `store` takes writes), and how it is read and written, either
- * of which may be NULL. Drivers keep these in tables. */
+ * 0200 when `store` takes writes) with SYSFS_SHOW_FREE or not, and how it is
+ * read and written, either of which may be NULL. Drivers keep these in
+ * tables. */
 struct sysfs_attr {
     const char *name;
     uint32_t mode;
@@ -114,7 +131,9 @@ int sysfs_add_link(int parent, const char *name, int target);
 /** Add the file `uevent` below the directory `dir`, mode 0644, read through
  * `show`, whose text is the device's variables, a `KEY=value` on each line,
  * which every uevent of the directory carries; a privileged write of an
- * action sends that uevent (`sysfs_uevent_write`). Its handle, or -errno as
+ * action sends that uevent (`sysfs_uevent_write`). The `show` is
+ * SYSFS_SHOW_FREE's, and takes the big lock itself for what needs it. Its
+ * handle, or -errno as
  * `sysfs_add_attr`. */
 int sysfs_add_uevent(int dir, sysfs_show_t show, void *obj, int arg);
 
@@ -159,7 +178,8 @@ int32_t sysfs_uevent_parse(const char *buf, uint32_t len, char *action, char *en
 /** The number of the last uevent sent, /sys/kernel/uevent_seqnum. */
 uint32_t sysfs_uevent_seqnum(void);
 
-/** Remove the entry `handle` and every entry below it. A link to a removed
+/** Remove the entry `handle` and every entry below it, and wait for the
+ * calls of a SYSFS_SHOW_FREE `show` of theirs under way. A link to a removed
  * directory stays and leads nowhere (ENOENT) until its owner removes it. An
  * anchor, or a handle that is gone, is left alone. */
 void sysfs_remove(int handle);
@@ -186,8 +206,9 @@ int sysfs_node_child(int dir, const char *name, int len);
 int sysfs_node_count(int dir);
 int sysfs_node_nth(int dir, int n);
 
-/** The name of `handle`, or "" for an anchor or one that is gone. */
-const char *sysfs_node_name(int handle);
+/** Copy the name of `handle` to `out`, or "" for an anchor or one that is
+ * gone. */
+void sysfs_node_name(int handle, char out[SYSFS_NAME_MAX]);
 
 /** The directory or anchor `handle` is below, or 0. */
 int sysfs_node_parent(int handle);
@@ -217,7 +238,8 @@ int32_t sysfs_node_show(int handle, char *buf, uint32_t cap);
 int32_t sysfs_node_store(int handle, const char *buf, uint32_t len);
 
 /** The path of the entry or anchor `handle`, "/sys/...", into `out` of
- * `cap` bytes, NUL-terminated; "/sys" for one that is gone. */
+ * `cap` bytes, NUL-terminated; "/sys" for one that is gone or whose path
+ * does not fit. */
 void sysfs_node_path(int handle, char *out, int cap);
 
 /** The target of the link `handle` relative to the directory it is in, as

@@ -868,14 +868,16 @@ static void remove_serio_files(int *made)
  * protocol's, made on its first use. */
 static int serio_dir(int port)
 {
-    static const struct sysfs_attr attrs[] = {{"description", 0444u, show_serio, NULL},
-                                              {"modalias", 0444u, show_serio, NULL},
-                                              {"bind_mode", 0644u, show_serio, store_serio}};
-    static const struct sysfs_attr firmware = {"firmware_id", 0444u, show_serio, NULL};
-    static const struct sysfs_attr ids[] = {{"type", 0444u, show_serio, NULL},
-                                            {"proto", 0444u, show_serio, NULL},
-                                            {"id", 0444u, show_serio, NULL},
-                                            {"extra", 0444u, show_serio, NULL}};
+    static const struct sysfs_attr attrs[] = {
+        {"description", 0444u | SYSFS_SHOW_FREE, show_serio, NULL},
+        {"modalias", 0444u | SYSFS_SHOW_FREE, show_serio, NULL},
+        {"bind_mode", 0644u | SYSFS_SHOW_FREE, show_serio, store_serio}};
+    static const struct sysfs_attr firmware = {"firmware_id", 0444u | SYSFS_SHOW_FREE, show_serio,
+                                               NULL};
+    static const struct sysfs_attr ids[] = {{"type", 0444u | SYSFS_SHOW_FREE, show_serio, NULL},
+                                            {"proto", 0444u | SYSFS_SHOW_FREE, show_serio, NULL},
+                                            {"id", 0444u | SYSFS_SHOW_FREE, show_serio, NULL},
+                                            {"extra", 0444u | SYSFS_SHOW_FREE, show_serio, NULL}};
     int bus = serio_bus_devices(), made = 0, h, id;
     char name[16];
 
@@ -924,12 +926,13 @@ static int usbhid_dir(void)
  * running or does not drive that interface. */
 static int iface_dir(struct input_sys *r, int index, int ifnum)
 {
-    static const struct sysfs_attr attrs[] = {{"bInterfaceNumber", 0444u, show_iface, NULL},
-                                              {"bAlternateSetting", 0444u, show_iface, NULL},
-                                              {"bInterfaceClass", 0444u, show_iface, NULL},
-                                              {"bInterfaceSubClass", 0444u, show_iface, NULL},
-                                              {"bInterfaceProtocol", 0444u, show_iface, NULL},
-                                              {"modalias", 0444u, show_iface, NULL}};
+    static const struct sysfs_attr attrs[] = {
+        {"bInterfaceNumber", 0444u | SYSFS_SHOW_FREE, show_iface, NULL},
+        {"bAlternateSetting", 0444u | SYSFS_SHOW_FREE, show_iface, NULL},
+        {"bInterfaceClass", 0444u | SYSFS_SHOW_FREE, show_iface, NULL},
+        {"bInterfaceSubClass", 0444u | SYSFS_SHOW_FREE, show_iface, NULL},
+        {"bInterfaceProtocol", 0444u | SYSFS_SHOW_FREE, show_iface, NULL},
+        {"modalias", 0444u | SYSFS_SHOW_FREE, show_iface, NULL}};
     char dev[SYSFS_NAME_MAX], name[SYSFS_NAME_MAX];
     struct usb_sys_row row;
     struct iface_sys *f = NULL;
@@ -1055,15 +1058,16 @@ static void drop_iface(struct input_sys *r)
  */
 static int make_input(struct input_sys *r, int parent)
 {
-    static const struct sysfs_attr attrs[] = {{"name", 0444u, show_input, NULL},
-                                              {"phys", 0444u, show_input, NULL},
-                                              {"uniq", 0444u, show_input, NULL},
-                                              {"modalias", 0444u, show_input, NULL},
-                                              {"properties", 0444u, show_input, NULL}};
-    static const struct sysfs_attr ids[] = {{"bustype", 0444u, show_id, NULL},
-                                            {"vendor", 0444u, show_id, NULL},
-                                            {"product", 0444u, show_id, NULL},
-                                            {"version", 0444u, show_id, NULL}};
+    static const struct sysfs_attr attrs[] = {
+        {"name", 0444u | SYSFS_SHOW_FREE, show_input, NULL},
+        {"phys", 0444u | SYSFS_SHOW_FREE, show_input, NULL},
+        {"uniq", 0444u | SYSFS_SHOW_FREE, show_input, NULL},
+        {"modalias", 0444u | SYSFS_SHOW_FREE, show_input, NULL},
+        {"properties", 0444u | SYSFS_SHOW_FREE, show_input, NULL}};
+    static const struct sysfs_attr ids[] = {{"bustype", 0444u | SYSFS_SHOW_FREE, show_id, NULL},
+                                            {"vendor", 0444u | SYSFS_SHOW_FREE, show_id, NULL},
+                                            {"product", 0444u | SYSFS_SHOW_FREE, show_id, NULL},
+                                            {"version", 0444u | SYSFS_SHOW_FREE, show_id, NULL}};
     struct sysfs_attr caps[CAP_TYPES];
     char name[16];
     int i, h, id, cap;
@@ -1082,7 +1086,7 @@ static int make_input(struct input_sys *r, int parent)
     }
     for (i = 0; i < CAP_TYPES; i++) {
         caps[i].name = cap_types[i].name;
-        caps[i].mode = 0444u;
+        caps[i].mode = 0444u | SYSFS_SHOW_FREE;
         caps[i].show = show_cap;
         caps[i].store = NULL;
     }
@@ -1116,7 +1120,7 @@ static int make_input(struct input_sys *r, int parent)
  * links: 0, or -errno with nothing of it left. */
 static int make_event(struct input_sys *r)
 {
-    static const struct sysfs_attr dev_attr = {"dev", 0444u, show_event, NULL};
+    static const struct sysfs_attr dev_attr = {"dev", 0444u | SYSFS_SHOW_FREE, show_event, NULL};
     char name[16];
     int h;
 

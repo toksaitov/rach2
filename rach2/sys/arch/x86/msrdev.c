@@ -383,7 +383,7 @@ static int msr_dir(int parent, const char *name)
  */
 static int msr_sysfs(struct msr_dev *d)
 {
-    static const struct sysfs_attr dev = {"dev", 0444u, msr_show, NULL};
+    static const struct sysfs_attr dev = {"dev", 0444u | SYSFS_SHOW_FREE, msr_show, NULL};
     int cls = msr_dir(sysfs_anchor(SYSFS_CLASS, 0), "msr");
     int dir = msr_dir(msr_dir(sysfs_anchor(SYSFS_DEVICES, 0), "virtual"), "msr");
     char devno[16];
