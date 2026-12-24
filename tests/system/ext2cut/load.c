@@ -1130,7 +1130,10 @@ static void behind_commit(long i)
  * `n` commits in it, each of GIT_FILES files changed and one made in a new
  * directory, with the subject its number. Git syncs none of what it writes.
  * The first commit is synced, and /ready made behind it: from then on a cut
- * must leave a repository whose branch and index name only what is there.
+ * must leave a repository whose branch and index name only what is there. The
+ * host is told each commit that a sync has covered. With `cut.packed` git has
+ * packed the branch before each commit, by `git gc` or `git pack-refs`, so that
+ * the commit makes the branch's name anew.
  */
 static void commits(long n)
 {
@@ -1156,6 +1159,8 @@ static void commits(long n)
         }
         snprintf(subject, sizeof(subject), "-m%ld", i);
         git("add", "-A", ".");
+        if (i > 1 && strstr(cmdline, "cut.packed") != NULL)
+            git(i % 3 == 0 ? "gc" : "pack-refs", i % 3 == 0 ? "-q" : "--all", NULL);
         git("commit", "-q", subject);
         if (i == 1) {
             sync();
@@ -1164,6 +1169,8 @@ static void commits(long n)
         } else {
             behind_commit(i);
         }
+        if (i == 1 || i % 4 == 2)
+            say("ext2cut: did committed %ld\n", i);
     }
     say("ext2cut: committed\n");
 }
@@ -1788,21 +1795,22 @@ static int named_load(void)
                  {"truncs", truncs_load},
                  {"renames", renames_load},
                  {"mapped", mapped_load}};
-    const char *at = strstr(cmdline, "cut.load=");
-    size_t i, n;
+    char name[32];
+    size_t i;
 
-    if (at == NULL)
+    if (strstr(cmdline, "cut.load=") == NULL)
         return 0;
-    at += strlen("cut.load=");
-    n = strcspn(at, " \n");
+    text("cut.load=", "", name, sizeof(name));
     for (i = 0; i < sizeof(loads) / sizeof(loads[0]); i++) {
-        if (strlen(loads[i].name) == n && strncmp(at, loads[i].name, n) == 0) {
-            say("ext2cut: load %s\n", loads[i].name);
+        if (strcmp(loads[i].name, name) == 0) {
+            say("ext2cut: load %s\n", name);
             loads[i].run();
             return 1;
         }
     }
-    fail("no load is named %.*s", (int)n, at);
+    if (forced_load(name))
+        return 1;
+    fail("no load is named %s", name);
 }
 
 /**

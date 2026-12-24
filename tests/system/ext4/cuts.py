@@ -28,6 +28,9 @@ What e2fsck left is judged by what the log says and by no replay's word:
   a block that a map names as written holds what was written to it.
 * What the case itself asks (cases.py).
 
+One kind of orphan e2fsck cannot end, `half_cut` below; Linux ends those, and
+what it leaves is judged by the same rules.
+
 A cut inside a replay is judged in the same way: the writes of the model's
 replay, or those the program says it made, are cut in turn, with the writes
 since its last flush kept in part, and the next replay must end in the same
@@ -43,6 +46,7 @@ pass: ...` or `cuts: fail: ...`, and the status 0 or 1, or 3 for a case that
 is void, whose log does not hold what it is there to force.
 """
 
+import bisect
 import ctypes
 import mmap
 import multiprocessing
@@ -68,6 +72,8 @@ import volume  # noqa: E402  pylint: disable=wrong-import-position
 # judges before it ends.
 CUTS = 2000
 PART = 50
+# The cuts at a write, each with another part of those since the last flush.
+TURNS = 5
 # One cut in SAMPLE is mounted by Linux, MOUNTS volumes to a guest; and in one
 # in INSIDE, at most, the replay itself is cut, at INNER points.
 SAMPLE = 50
@@ -116,8 +122,37 @@ class Run(replay.Run):
         with open(os.path.join(work, "case")) as f:
             self.words = f.read()
         self.check = cases.find(self)
+        self.lost = []
         if fault in ("flush1", "flush2"):
             self.drop_flushes(fault)
+
+    def entry_at(self, note):
+        """The first cut that has all that was logged when the host read
+        `note`."""
+        return replay.prefix(self.entries, int(note[-1]))
+
+    def writes_block(self, k, b):
+        """Whether entry `k` of the log writes block `b` of the volume."""
+        e = self.entries[k]
+        return not e.flush and e.disk < (b + 1) * self.vol.bsize and \
+            b * self.vol.bsize < e.disk + e.length
+
+    def slots_of(self, k):
+        """The journal's blocks that entry `k` of the log writes."""
+        e, bs, slot_of = self.entries[k], self.vol.bsize, self.history.slot_of
+        if e.flush:
+            return set()
+        return {slot_of[b] for b in range(e.disk // bs, (e.disk + e.length + bs - 1) // bs)
+                if b in slot_of}
+
+    def metadata_write(self, k):
+        """Whether entry `k` of the log writes a block in its place that a
+        transaction before it holds."""
+        e, bs = self.entries[k], self.vol.bsize
+        return not e.flush and any(
+            b != 1024 // bs and b in self.history.versions and
+            self.history.txs[self.history.versions[b][0][0]].commit < k
+            for b in range(e.disk // bs, (e.disk + e.length + bs - 1) // bs))
 
     def named_nodes(self):
         """Nothing: a journaled volume keeps every inode's name whole, which
@@ -125,69 +160,86 @@ class Run(replay.Run):
         return {}
 
     def drop_flushes(self, fault):
-        """Have the disk lose each flush before (`flush1`) or behind
-        (`flush2`) a write that moves the journal's tail, as a checkpoint
-        without it would leave the disk: turn it into a write of nothing."""
-        flushes = [k for k, e in enumerate(self.entries) if e.flush]
-        for k, _, _ in self.history.tails[1:]:
-            near = [f for f in flushes if (f < k) == (fault == "flush1")]
-            if near:
-                at = near[-1] if fault == "flush1" else near[0]
+        """Have the disk lose one of the two flushes of each checkpoint, the
+        one right before (`flush1`) or right behind (`flush2`) the write that
+        moves the journal's tail from one transaction to a later one: turn it
+        into a write of nothing."""
+        tails = self.history.tails
+        for (_, was, before), (k, seq, start) in zip(tails, tails[1:]):
+            at = k - 1 if fault == "flush1" else k + 1
+            if before and start and seq > was and at < len(self.entries) and self.entries[at].flush:
                 self.entries[at] = replay.Entry(False, 0, 0, 0, self.entries[at].end)
+                self.lost.append(at)
+
+    def unlike(self):
+        """The blocks that the disk after the run and its log with every write
+        kept do not have alike. A block of a file is none of them: QEMU reads
+        the guest's page once for each, and a truncation may clear the page's
+        end in between. The journal's blocks, and what it holds, are copies
+        that nobody changes."""
+        bs = self.vol.bsize
+        whole = replay.Image(self, os.path.join(self.work, "whole.img"))
+        try:
+            whole.advance(len(self.entries))
+            with open(os.path.join(self.work, "disk.img"), "rb") as f:
+                return [b for b in range(self.vol.blocks)
+                        if f.read(bs) != whole.map[b * bs:(b + 1) * bs] and
+                        (b in self.history.versions or b in self.history.slot_of)]
+        finally:
+            whole.close()
 
     def points(self, most):
-        """At most `most` cuts, each (C, F, kept) as in replay.py: after each
-        write W since the last flush F every write since F; then, in turns,
-        every one but one, W alone, and parts of them drawn by the seed. With
-        more writes than `most` the writes are drawn too. A cut comes once."""
+        """About `most` cuts, each (C, F, kept) as in replay.py. At a write W
+        since the last flush F the disk keeps every write since F; none of
+        them; W alone; every one but one; and parts of them drawn by the seed.
+        The writes come in an order drawn too, TURNS cuts at each and more
+        when there is room, since a cut that keeps every write says little of
+        a flush. Of a log with lost flushes only the writes between one and
+        the next flush are cut, where alone it can be seen. The cuts that the
+        case needs come first, and a cut comes once."""
         rng = random.Random(self.seed)
         spans = []
         last = -1
+        since = {}
         for k, e in enumerate(self.entries):
             if e.flush:
                 last = k
             elif e.length:
                 spans.append((k, last))
-        writes = [k for k, _ in spans]
+                since.setdefault(last, []).append(k)
         self.writes = len(spans)
-        if len(spans) > most:
-            spans = sorted(rng.sample(spans, most))
+        if self.lost:
+            spans = [(k, f) for k, f in spans if any(f < at < k for at in self.lost)]
+        rng.shuffle(spans)
         out, seen = [], set()
 
-        def add(k, f, kept):
+        def add(c, f, kept):
             name = (f, tuple(kept))
             if name not in seen:
                 seen.add(name)
-                out.append((k + 1, f, kept))
+                out.append((c, f, kept))
 
-        first = {}
-        for n, k in enumerate(writes):
-            first[k] = n
-        since = {}
-        for k, f in spans:
-            low = first[k]
-            while low > 0 and writes[low - 1] > f:
-                low -= 1
-            since[k] = writes[low:first[k] + 1]
-            add(k, f, since[k])
-        for turn in range(64):
-            before = len(out)
+        for c in self.check.needed():
+            f = max((k for k in range(c) if self.entries[k].flush), default=-1)
+            add(c, f, [k for k in since.get(f, []) if k < c])
+        for turns in (range(TURNS), range(TURNS, 64)):
             for k, f in spans:
-                if len(out) >= most:
-                    break
-                all_ = since[k]
-                if turn == 0:
-                    add(k, f, [k])
-                elif turn == 1:
-                    add(k, f, [])
-                elif len(all_) > 1 and turn % 2 == 0:
-                    lost = rng.choice(all_[:-1])
-                    add(k, f, [x for x in all_ if x != lost])
-                elif len(all_) > 1:
-                    part = rng.random()
-                    add(k, f, [x for x in all_ if rng.random() < part])
-            if len(out) >= most or turn > 1 and len(out) == before:
-                break
+                all_ = since[f][:bisect.bisect_right(since[f], k)]
+                for turn in turns:
+                    if len(out) >= most:
+                        break
+                    if turn == 0:
+                        add(k + 1, f, all_)
+                    elif turn == 1:
+                        add(k + 1, f, [k])
+                    elif turn == 2:
+                        add(k + 1, f, [])
+                    elif len(all_) > 1 and turn % 2:
+                        lost = rng.choice(all_[:-1])
+                        add(k + 1, f, [x for x in all_ if x != lost])
+                    elif len(all_) > 1:
+                        part = rng.random()
+                        add(k + 1, f, [x for x in all_ if rng.random() < part])
         out.sort(key=lambda cut: (cut[1], cut[0]))
         return out
 
@@ -274,20 +326,25 @@ class Judge:
         for f in self.files:
             f.close()
 
-    def judge(self, kept, cut, deep=False, copy=None):
+    def judge(self, kept, cut, deep=False, sampled=False, copy=None):
         """The faults of the volume at cut `cut` with the writes `kept` after
-        the image's; with `deep` its replay is cut too. `copy` is given the
-        volume's file, before any replay, and the files that were found."""
+        the image's; with `deep` its replay is cut too. With `sampled`, and
+        where Linux must end its orphans, `copy` is given the volume's file,
+        before any replay, and the files that were found, or None."""
         undo = [(k, self.image.write(k)) for k in kept]
         try:
-            return self.replays(kept, cut, deep, copy)
+            return self.replays(kept, cut, deep, sampled, copy)
         finally:
             for k, old in reversed(undo):
                 os.pwrite(self.image.fd, old, self.run.entries[k].disk)
 
-    def replays(self, kept, cut, deep, copy):
+    def replays(self, kept, cut, deep, sampled, copy):
         run = self.run
         theirs, own, _ = self.files
+        head = run.history.map[0] * run.vol.bsize
+        if not volume.Volume(self.image.map).recover and \
+                journal.Super(self.image.map[head:head + 1024]).start != 0:
+            return ["the journal holds transactions, and the volume does not say so"]
         try:
             writes = self.own_replay(self.image.fd, self.image.map)
             orphans = volume.Reader(own.map, volume.Volume(own.map)).orphans()
@@ -301,7 +358,7 @@ class Judge:
             faults += self.inside(writes, cut)
         found, bad = self.files_of(theirs, cut, want)
         faults += bad
-        if copy is not None and not faults:
+        if copy is not None and not faults and (sampled or found is None):
             copy(self.image.fd, found)
         return faults
 
@@ -408,16 +465,20 @@ class Judge:
 
     def files_of(self, file, cut, want):
         """End the orphans of the replayed volume `file` by e2fsck -f and read
-        its files; return them, by path, and the faults."""
+        its files; return them, by path, and the faults. The files are None
+        for a volume that Linux has to end (`half_cut`)."""
         run = self.run
         reader = run.check.reader(file.map)
         faults = []
         try:
             orphans = reader.orphans()
+            half = any(half_cut(reader, ino) for ino in orphans)
         except (ValueError, struct.error, IndexError) as why:
-            orphans = []
+            orphans, half = [], False
             faults.append("the orphans cannot be read: %s" % why)
         faults += run.check.before(reader, cut, want, orphans)
+        if half:
+            return None, faults
         status, said = tool("e2fsck", "-fy", "-E", "no_optimize_extents", file.path)
         for line in TOTALS.sub("", said).splitlines():
             m = ORPHAN.fullmatch(line)
@@ -426,24 +487,9 @@ class Judge:
             faults.append("e2fsck: " + line)
         if status not in (0, 1):
             faults.append("e2fsck -fy exits %d" % status)
-        reader = run.check.reader(file.map)
-        found = {}
-        try:
-            found = reader.walk()
-            if replay.COMMITS_READY in found:
-                faults += reader.repository(run.work)
-        except (ValueError, struct.error, IndexError, KeyError) as why:
-            faults.append("the volume cannot be read: %s" % why)
-        faults += reader.faults
-        bad, kept = replay.judge_synced(found, run.synced, cut, run.names_at)
+        found, bad, kept = read_files(run, file.map, cut, want)
         self.synced += kept
-        faults += bad + replay.judge_saved(found, run.saved, cut)
-        if run.stored is not None:
-            bad, slots = run.stored.faults(reader.slots, cut)
-            faults += bad
-            self.synced += slots
-        faults += run.check.after(reader, found, cut, want)
-        return found, faults
+        return found, faults + bad
 
     def inside(self, writes, cut):
         """The faults of cuts at points of a replay whose writes are `writes`:
@@ -482,6 +528,37 @@ class Judge:
         return out
 
 
+def half_cut(reader, ino):
+    """Whether orphan `ino` is a file with a name that a truncation was taking
+    the end from and whose extents fill blocks of their own. e2fsprogs 1.47.4
+    frees such a block twice and then stops (dev-log/95-ext4/upstream.md), so
+    the truncation is Linux's to end."""
+    _, _, links, ptrs, _, _ = reader.inode(ino)
+    return links != 0 and isinstance(ptrs, volume.Extents) and ptrs[1] >> 16 != 0
+
+
+def read_files(run, img, cut, want):
+    """Read the files of the volume `img`, replayed after cut `cut` and with
+    its orphans ended; return them, by path, the faults and how many synced
+    files the cut had to keep."""
+    reader = run.check.reader(img)
+    found, faults = {}, []
+    try:
+        found = reader.walk()
+        if replay.COMMITS_READY in found:
+            faults += reader.repository(run.work)
+    except (ValueError, struct.error, IndexError, KeyError) as why:
+        faults.append("the volume cannot be read: %s" % why)
+    faults += reader.faults
+    bad, kept = replay.judge_synced(found, run.synced, cut, run.names_at)
+    faults += bad + replay.judge_saved(found, run.saved, cut)
+    if run.stored is not None:
+        bad, slots = run.stored.faults(reader.slots, cut)
+        faults += bad
+        kept += slots
+    return found, faults + run.check.after(reader, found, cut, want), kept
+
+
 class How:
     """How the volumes are replayed: Rach2's program, or None for the model
     with its fault; and the kernel and the initrd of the Linux that mounts the
@@ -498,8 +575,9 @@ class Linux:
     """The mounts of a sample of the cuts by Linux: up to MOUNTS volumes wait
     in files, and one guest mounts each writable in turn, which replays its
     journal and ends its orphans, and unmounts it. e2fsck -fn must then find
-    each clean, with the files, sizes and bytes that e2fsck's replay left and
-    each inode's fields but for those a mount sets."""
+    each clean, with the files, sizes and bytes that e2fsck's replay left. The
+    volumes whose orphans e2fsck cannot end wait here too, and are judged by
+    the cut's own rules."""
 
     def __init__(self, run, path, how):
         self.run = run
@@ -507,6 +585,7 @@ class Linux:
         self.how = how
         self.waiting = []
         self.mounted = 0
+        self.synced = 0
 
     def add(self, cut, fd, found):
         """Take the volume of the file `fd` of `cut`, whose files are
@@ -562,7 +641,7 @@ class Linux:
             if lines != ["mounted writable", "unmounted"]:
                 faults = ["Linux: %s: %s" % (lines or "said nothing of it", text.strip()[-300:])]
             else:
-                faults = ["after Linux's mount: " + x for x in self.judge(path, found)]
+                faults = ["after Linux's mount: " + x for x in self.judge(cut, path, found)]
             if faults:
                 failed.append((cut, faults))
             os.unlink(path)
@@ -570,18 +649,20 @@ class Linux:
         self.waiting = []
         return failed
 
-    def judge(self, path, found):
-        status, said = tool("e2fsck", "-fn", path)
+    def judge(self, cut, path, found):
+        """The faults of the volume `path` that Linux unmounted."""
+        status, said = tool("e2fsck", "-fn", "-E", "no_optimize_extents", path)
         faults = ["e2fsck: " + line for line in said.splitlines() if not QUIET.fullmatch(line)]
         if status != 0:
             faults.append("e2fsck -fn exits %d" % status)
         with open(path, "rb") as f:
             img = f.read()
-        reader = self.run.check.reader(img)
-        try:
-            there = reader.walk()
-        except (ValueError, struct.error, IndexError) as why:
-            return faults + ["the volume cannot be read: %s" % why]
+        c, f, kept = cut
+        there, bad, synced = read_files(self.run, img, c, self.run.history.last(f, kept))
+        faults += bad
+        if found is None:
+            self.synced += synced
+            return faults
         for p in sorted(set(there) | set(found)):
             if there.get(p) != found.get(p):
                 faults.append("%s is %s, and %s after e2fsck's replay"
@@ -614,10 +695,10 @@ def work_on(job):
                 break
             judge.advance(f)
             copy = None
-            if linux and n % SAMPLE == 0:
+            if linux:
                 cut = (c, f, kept)
                 copy = lambda fd, found, cut=cut: linux.add(cut, fd, found)  # noqa: E731
-            faults = judge.judge(kept, c, n % INSIDE == INSIDE // 2, copy)
+            faults = judge.judge(kept, c, n % INSIDE == INSIDE // 2, n % SAMPLE == 0, copy)
             if faults:
                 failed.append((c, f, kept, faults))
             if linux and linux.full():
@@ -626,7 +707,8 @@ def work_on(job):
             mount()
     finally:
         judge.close()
-    return failed, judge.synced, linux.mounted if linux else 0, judge.inner
+    return (failed, judge.synced + (linux.synced if linux else 0), linux.mounted if linux else 0,
+            judge.inner)
 
 
 def describe(run, k):
@@ -694,15 +776,10 @@ def main(argv):
           "files" % (seed, len(run.entries) - flushes, flushes, len(history.txs),
                      max((len(tx.blocks) for tx in history.txs), default=0), len(run.synced)),
           flush=True)
-    whole = replay.Image(run, os.path.join(run.work, "whole.img"))
-    try:
-        whole.advance(len(run.entries))
-        with open(os.path.join(run.work, "disk.img"), "rb") as f:
-            same = f.read() == whole.map[:]
-    finally:
-        whole.close()
-    if not same:
-        print("cuts: fail: with every write kept, the volume differs from the disk")
+    unlike = run.unlike()
+    if unlike:
+        print("cuts: fail: with every write kept, the volume differs from the disk in block %d, %s"
+              % (unlike[0], run.vol.role(unlike[0])))
         return 1
     void = run.check.void()
     if void:

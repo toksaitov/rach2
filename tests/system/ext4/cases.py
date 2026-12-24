@@ -1,10 +1,15 @@
 """cases.py: what the cases of the ext4 suite ask of a cut beyond the rules
 every cut must hold (cuts.py), and whether a run forced what its case is there
-to force."""
+to force, which the log of the disk's writes says.
+"""
 
+import bisect
 import re
+import struct
 
 import volume
+
+RECOVER = volume.RECOVER
 
 
 class Check:
@@ -36,6 +41,10 @@ class Check:
         """The same of the run's cuts, each (number, (C, F, kept))."""
         return None
 
+    def needed(self):
+        """The cuts C that the case cannot do without."""
+        return []
+
     def before(self, reader, cut, want, orphans):
         """The faults of a volume once it was replayed, which `reader` reads,
         with `orphans` on its lists."""
@@ -46,7 +55,377 @@ class Check:
         are `found`."""
         return []
 
+    # What the log says, for the classes below.
+
+    def told(self, *words):
+        """The guest's lines `did WORDS ...`, each (entry, the words after)."""
+        n = len(words) + 1
+        return [(self.run.entry_at(note), note[n:-1]) for note in self.run.notes
+                if note[:n] == ("did",) + words]
+
+    def tail(self, cut):
+        """The number of the oldest transaction that a replay at the entry
+        `cut` begins with, or None for an empty journal."""
+        tails = self.run.history.tails
+        _, seq, start = tails[bisect.bisect_left([t[0] for t in tails], cut) - 1]
+        return seq if start else None
+
+    def inodes(self):
+        """The inodes that the transactions write: (transaction, by its place,
+        inode, its bytes), in the order of the transactions."""
+        vol = self.run.vol
+        per = vol.bsize // vol.isize
+        tables = {}
+        for g, (_, _, table) in enumerate(vol.groups):
+            for b in range((vol.ipg + per - 1) // per):
+                tables[table + b] = g * vol.ipg + b * per + 1
+        for n, tx in enumerate(self.run.history.txs):
+            for b, data in tx.blocks.items():
+                first = tables.get(b)
+                for k in range(per if first else 0):
+                    yield n, first + k, data[k * vol.isize:(k + 1) * vol.isize]
+
+    def orphans(self, linked):
+        """The transactions, by their places, at whose end an inode that has a
+        name (`linked`) or has none is on the volume's list of orphans or in
+        its orphan file."""
+        run, vol, history = self.run, self.run.vol, self.run.history
+        links = {}
+        for n, ino, data in self.inodes():
+            links.setdefault(ino, []).append((n, struct.unpack_from("<H", data, 26)[0]))
+        homes = {1024 // vol.bsize: None}
+        if vol.orphan_file:
+            reader = volume.Reader(run.base, vol)
+            node = reader.inode(vol.orphan_file)
+            homes.update((b, vol.bsize // 4 - 2) for b in reader.mapped(node[3], node[1]).values())
+        now = {}
+        out = set()
+        for n, tx in enumerate(history.txs):
+            for b, room in homes.items():
+                data = tx.blocks.get(b)
+                if data is not None and room is None:
+                    now[b] = struct.unpack_from("<I", data, 1024 % vol.bsize + 232)
+                elif data is not None:
+                    now[b] = struct.unpack_from("<%dI" % room, data)
+            for ino in {i for inos in now.values() for i in inos if i}:
+                known = [had for at, had in links.get(ino, []) if at <= n]
+                if known and (known[-1] > 0) == linked:
+                    out.add(n)
+        return out
+
+    def cut_at(self, cuts, places):
+        """How many of `cuts` leave the disk at a transaction of `places`."""
+        last = self.run.history.last
+        return sum(1 for _, (_, f, kept) in cuts if last(f, kept) in places)
+
+
+class Revoke(Check):
+    """A block that a transaction wrote as metadata, that a later one freed
+    and that a file has now: the replay may not write the old bytes over the
+    file's. Then the block is metadata again, and its new bytes do count."""
+
+    def needed(self):
+        return sorted({a for spans in self.windows().values() for a, _ in spans})
+
+    def windows(self):
+        """For each kind of block, the cuts, from and to, at which the old
+        metadata is in the journal and the file's bytes are on the disk."""
+        run, history = self.run, self.run.history
+        marks = self.told("revoke")
+        out = {}
+        for (begin, (kind,)), (end, _) in zip(marks, marks[1:]):
+            out[kind] = []
+            for n, tx in enumerate(history.txs):
+                if not begin <= tx.commit < end:
+                    continue
+                for b in tx.revokes:
+                    old = [m for m, data in history.versions[b] if m < n and data is not None and
+                           history.txs[m].commit >= begin]
+                    again = [m for m, data in history.versions[b] if m > n and data is not None and
+                             history.txs[m].commit < end]
+                    given = [k for k in range(tx.commit, end) if run.writes_block(k, b)]
+                    if not old or not again or not given:
+                        continue
+                    first = next(k for k in range(given[0], end) if run.entries[k].flush) + 1
+                    last = history.txs[again[0]].commit
+                    if first < last and self.tail(last) is not None and \
+                            self.tail(last) <= history.txs[old[0]].seq:
+                        out[kind].append((first, last))
+        return out
+
+    def void(self):
+        windows = self.windows()
+        lack = [kind for kind in ("directory", "map", "attribute", "link") if not windows.get(kind)]
+        return lack and "no block of these kinds went from the journal to a file and back while " \
+            "its old bytes were in the journal: " + ", ".join(lack)
+
+    def void_after(self, cuts):
+        lack = [kind for kind, spans in self.windows().items()
+                if not any(a <= c <= b for _, (c, _, _) in cuts for a, b in spans)]
+        return lack and "no cut fell between the file's sync and the block's next use: " + \
+            ", ".join(lack)
+
+
+class Full(Check):
+    """A journal that is full and goes round. Its room is taken back in this
+    order: the blocks to their places, a flush, the new tail, a flush; and
+    then a transaction writes over the oldest."""
+
+    def void(self):
+        run, history = self.run, self.run.history
+        rounds = sum(1 for tx in history.txs if tx.slots != sorted(tx.slots))
+        if rounds < 2:
+            return "the journal went round %d times" % rounds
+        flushes = [k for k, e in enumerate(run.entries) if e.flush]
+        behind = ahead = 0
+        for (_, was, _), (k, seq, start) in zip(history.tails, history.tails[1:]):
+            n = bisect.bisect_left(flushes, k)
+            if start == 0 or seq <= was or n < 2 or n + 2 > len(flushes):
+                continue
+            behind += any(run.metadata_write(w) for w in range(flushes[n - 2] + 1, flushes[n - 1]))
+            old = {slot for tx in history.txs if was <= tx.seq < seq for slot in tx.slots}
+            ahead += any(run.slots_of(w) & old for w in range(flushes[n] + 1, flushes[n + 1]))
+        if not behind:
+            return "no block went to its place right before the journal's tail moved"
+        if not ahead:
+            return "no transaction wrote over the oldest right after the journal's tail moved"
+        return None
+
+
+class Largest(Check):
+    """A transaction of the most blocks the journal lets one have."""
+
+    def void(self):
+        history = self.run.history
+        most = max(len(tx.slots) for tx in history.txs)
+        if most < history.sup.length // 5:
+            return "the largest transaction has %d blocks of %d" % (most, history.sup.length)
+        return None
+
+
+class Held(Check):
+    """Removed things that a program holds open: a cut ends them."""
+
+    def void_after(self, cuts):
+        if not self.cut_at(cuts, self.orphans(False)):
+            return "no cut fell while a removed file was held"
+        return None
+
+    def after(self, reader, found, cut, want):
+        return ["%s, whose removal was synced, is there" % path[len("/v"):]
+                for at, (path,) in self.told("gone") if at <= cut and path[len("/v"):] in found]
+
+
+class Half(Check):
+    """A truncation that takes several transactions."""
+
+    def void_after(self, cuts):
+        if not self.cut_at(cuts, self.orphans(True)):
+            return "no cut fell inside a truncation"
+        return None
+
+
+class Beside(Check):
+    """Small files synced while a long copy goes on."""
+
+    def void(self):
+        run = self.run
+        copy = [k for k, e in enumerate(run.entries)
+                if not e.flush and run.log[e.data:e.data + 8] == b"b.000001"]
+        saves = [w for w in run.synced if copy and copy[0] < w[5] < copy[-1]]
+        if len(saves) < 3:
+            return "%d files were synced while the copy was written" % len(saves)
+        return None
+
+
+class Tail(Check):
+    """A file cut inside a block and made longer again, beside a commit."""
+
+    def void(self):
+        sizes, straddled = {}, set()
+        for _, ino, data in self.inodes():
+            size = struct.unpack_from("<I", data, 4)[0]
+            who = (ino, data[100:104])
+            if sizes.setdefault(who, size) != size and size and sizes[who]:
+                straddled.add(who)
+            sizes[who] = size
+        if len(straddled) < 5:
+            return "a commit fell between the lengths of %d files" % len(straddled)
+        return None
+
+
+class Rest(Check):
+    """A part of a reserved block written, and the rest of it never."""
+
+    def void(self):
+        if "cut.fs=ext4" not in self.run.words:
+            return None
+        reader = volume.Reader(self.run.base, self.run.vol)
+        fresh, both = set(), set()
+        for _, ino, data in self.inodes():
+            ptrs = struct.unpack_from("<15I", data, 40)
+            who = (ino, data[100:104])
+            if ptrs[0] & 0xFFFF != volume.EXTENT_MAGIC or ptrs[1] & 0xFFFF0000:
+                continue
+            kinds = {unwritten for _, _, _, unwritten in reader.runs(ptrs)}
+            if kinds == {True}:
+                fresh.add(who)
+            elif kinds == {True, False} and who in fresh:
+                both.add(who)
+        if len(both) < 5:
+            return "%d files had a part of their reserved blocks written" % len(both)
+        return None
+
+
+class Marks(Check):
+    """The marks that a mount, a remount and an unmount leave."""
+
+    def void(self):
+        run = self.run
+        at = 1024 + 96
+        marks = [struct.unpack_from("<I", run.log, e.data + at - e.disk)[0] & RECOVER != 0
+                 for e in run.entries if not e.flush and e.disk <= at < e.disk + e.length]
+        turns = sum(1 for a, b in zip(marks, marks[1:]) if a != b)
+        if turns < 8:
+            return "the mark of a journal to replay changed %d times" % turns
+        return None
+
+
+class Pipes(volume.Reader):
+    """Reads a volume on which a pipe may have a name."""
+
+    def walk(self, ino=2, path=""):
+        found = super().walk(ino, path)
+        self.faults = [x for x in self.faults if not re.search(r" is inode \d+ of mode 01\d{4}$", x)]
+        return found
+
+
+class Locks(Check):
+    """A node's lock wanted inside a transaction, for each way a call enters
+    the driver, while the journal commits."""
+
+    reads = Pipes
+
+    def void(self):
+        marks = self.told("locks")
+        commits = [tx.commit for tx in self.run.history.txs]
+        few = [way for (begin, (way,)), (end, _) in zip(marks, marks[1:])
+               if sum(1 for k in commits if begin <= k < end) < 3]
+        if len(marks) != 15 or few:
+            return "the journal made fewer than three commits beside these of %d calls: %s" \
+                % (len(marks) - 1, ", ".join(few))
+        return None
+
+
+class Commits(Check):
+    """Git's commits, of which it syncs nothing. That the branch leads to a
+    commit that is whole, replay.py's `repository` asks; and a commit that a
+    sync covered is there."""
+
+    def void(self):
+        if not self.told("committed"):
+            return "no commit was synced"
+        return None
+
+    def after(self, reader, found, cut, want):
+        need = max([int(n) for at, (n,) in self.told("committed") if at <= cut], default=0)
+        there = getattr(reader, "commits", 0)
+        if there < need:
+            return ["the branch leads to %d commits, and a sync answered for %d" % (there, need)]
+        return []
+
+
+class Names(volume.Reader):
+    """Reads what `calls` made below /c: each name's kind, mode, length and
+    inode."""
+
+    def walk(self, ino=2, path=""):
+        found = {}
+        for name, child in self.entries(ino):
+            if ino == 2 and name != "c":
+                continue
+            p = path + "/" + name
+            mode, size, links, _, _, _ = self.inode(child)
+            kind = {0x4000: "d", 0x8000: "f", 0xA000: "l"}.get(mode & 0xF000, "?")
+            found[p] = (kind, 0 if kind == "l" else mode & 0o7777, 0 if kind == "d" else size,
+                        child, links)
+            if kind == "d":
+                if len(path) > 4096:
+                    raise ValueError("the directories below /c do not end")
+                found.update(self.walk(child, p))
+        return found
+
+
+def look(tree):
+    """What tells one state of `calls` from another: each name with its kind,
+    mode and length, and the first name of its inode. `tree` maps a name to
+    (kind, mode, length, inode, ...)."""
+    first = {}
+    for p in sorted(tree):
+        first.setdefault(tree[p][3], p)
+    return tuple((p, tree[p][:3], first[tree[p][3]]) for p in sorted(tree))
+
+
+class Calls(Check):
+    """One process's calls, each whole: a cut leaves the names, lengths and
+    modes as after some call, none before the last one a sync answered for."""
+
+    reads = Names
+
+    def __init__(self, run):
+        super().__init__(run)
+        self.kept = [(at, int(n)) for at, (n,) in self.told("kept")]
+        self.states = {}
+        tree = {"/c": ("d", 0o755, 0, 0)}
+        self.states[look(tree)] = [0]
+        for k, (_, (n, op, a, b, arg)) in enumerate(self.told("call"), 1):
+            if int(n) != k:
+                raise ValueError("the host missed call %d" % k)
+            self.call(tree, k, op, "/c/" + a, "/c/" + b, int(arg))
+            self.states.setdefault(look(tree), []).append(k)
+
+    @staticmethod
+    def call(tree, k, op, a, b, arg):
+        """Do in `tree` what call `k` did."""
+        if op in ("create", "mkdir", "symlink"):
+            tree[a] = {"create": ("f", 0o644, 0, k), "mkdir": ("d", 0o755, 0, k),
+                       "symlink": ("l", 0, arg, k)}[op]
+        elif op in ("unlink", "rmdir"):
+            del tree[a]
+        elif op == "link":
+            tree[b] = tree[a]
+        elif op == "rename":
+            if b in tree and tree[a][3] == tree[b][3]:
+                return
+            for p in [p for p in tree if p == a or p.startswith(a + "/")]:
+                tree[b + p[len(a):]] = tree.pop(p)
+        else:
+            kind, mode, size, ino = tree[a]
+            new = (kind, arg, size, ino) if op == "mode" else (kind, mode, arg, ino)
+            for p in [p for p in tree if tree[p][3] == ino]:
+                tree[p] = new
+
+    def after(self, reader, found, cut, want):
+        need = max([n for at, n in self.kept if at <= cut], default=-1)
+        if not found and need < 0:
+            return []
+        there = self.states.get(look(found))
+        if there is None:
+            return ["the names are those after no call, and a sync answered for %d" % need]
+        if there[-1] < need:
+            return ["the names are those after call %d, and a sync answered for %d"
+                    % (there[-1], need)]
+        return []
+
+
+CASES = {"revoke": Revoke, "full": Full, "largest": Largest, "held": Held, "half": Half,
+         "beside": Beside, "tail": Tail, "rest": Rest, "marks": Marks, "calls": Calls,
+         "locks": Locks}
+
 
 def find(run):
     """The check of the case that made `run`."""
-    return Check(run)
+    load = re.findall(r"\bcut\.load=(\w+)", run.words)
+    if "cut.commits=" in run.words:
+        return Commits(run)
+    return CASES.get(load[-1] if load else None, Check)(run)

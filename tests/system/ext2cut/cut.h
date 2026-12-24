@@ -10,6 +10,9 @@
 #define VOLUME "/v"
 /* The unit of a file's digest, whatever the volume's block. */
 #define CHUNK  4096
+/* A file's bytes are records of RECORD bytes, each naming the file, the
+ * generation of its write and its own offset, as replay.py reads them. */
+#define RECORD 32
 
 extern char cmdline[4096];
 
@@ -29,6 +32,14 @@ void move_end(unsigned i, long size);
 void sysctl(const char *p, const char *value);
 unsigned long digest(int fd, long long size, const long long *chunks, int n);
 unsigned long crc32(unsigned long crc, const void *buf, unsigned long len);
+long chance(long n);
+void enter(long seed, long p);
+int put_records(int fd, unsigned id, unsigned gen, long long at, long len);
+void target_of(char *buf, unsigned id, long len);
+void value_of(char *buf, unsigned id, long len);
+void sync_path(const char *p);
+void fill_to(long long room);
+int forced_load(const char *name);
 void ops_load(void);
 void truncs_load(void);
 void renames_load(void);

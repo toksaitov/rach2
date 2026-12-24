@@ -19,7 +19,9 @@ Usage: python3 -I tests/system/ext4/check.py --list
            [--jobs N] [--cuts N] [--replay PROGRAM] [--fault FAULT]
            [--words WORDS] CASE ...
 
-A case is FS-LOAD, as ext4-runtime. It works in a directory of the host's
+A case is FS-LOAD, as ext4-runtime; or FS-faults, which shows that the judge
+finds each of the faults that journal.py and cuts.py can build in: the log of
+the load that forces a fault must pass without it and fail with it. A case works in a directory of the host's
 memory, /dev/shm, as ../ext2cut/check.py does; `room` says how much it may
 take, and a case for which the memory has no room fails before it starts.
 Each case prints `ext4: CASE: pass` or `ext4: CASE: fail: WHY`, and the status
@@ -73,9 +75,11 @@ FEATURES = {
 # The guest and its volume, as a case changes them. A `strict` case asks that a
 # file's data come before its size, synced or not, as Rach2's driver has it:
 # Linux's ext4 then mounts with STRICT, since by default it chooses a file's
-# blocks late and its commit does not wait for them.
-SHAPE = {"memory": 256, "cpus": 2, "mib": VOLUME_MIB, "git": 0, "strict": 0}
+# blocks late and its commit does not wait for them. The free blocks of an `old`
+# case's volume hold OLD, the bytes of files long gone, which no file may show.
+SHAPE = {"memory": 256, "cpus": 2, "mib": VOLUME_MIB, "git": 0, "strict": 0, "old": 0}
 STRICT = "nodelalloc,dioread_lock"
+OLD = (b"the bytes of a file that was removed long ago\n" * 90)[:4096]
 
 # Each load: the kernel's words for it and its shape where it differs from
 # SHAPE. A case is one of them on ext3 or on ext4.
@@ -88,7 +92,25 @@ LOADS = {
     "again": ("cut.again=40", {}),
     "saves": ("cut.saves=300", {"strict": 1}),
     "ops": ("cut.load=ops cut.procs=4 cut.ops=300 cut.fill0=300 cut.fill1=600", {}),
+    "commits": ("cut.commits=12", {"git": 32, "strict": 1}),
+    "packs": ("cut.commits=12 cut.packed", {"git": 32, "strict": 1}),
+    # Those of forced.c.
+    "revoke": ("cut.load=revoke", {}),
+    "full": ("cut.load=full", {}),
+    "largest": ("cut.load=largest", {}),
+    "held": ("cut.load=held", {}),
+    "half": ("cut.load=half", {}),
+    "beside": ("cut.load=beside", {}),
+    "tail": ("cut.load=tail", {"old": 1}),
+    "rest": ("cut.load=rest", {"old": 1}),
+    "marks": ("cut.load=marks", {}),
+    "calls": ("cut.load=calls", {}),
+    "locks": ("cut.load=locks", {}),
 }
+# The loads that force the faults of `faults`, each with those it forces.
+FAULTY = {"revoke": ("revoke",), "full": ("commit", "flush1", "flush2")}
+# The most cuts of a volume with a fault built in, which some dozen show.
+FAULT_CUTS = 300
 LINUX = "build/x86_64/ext4/linux"
 RACH2 = ("build/x86_64/rach2/kernel", "build/x86_64/images/ext2cut-test.krffs")
 
@@ -98,7 +120,14 @@ def make_volume(path, fs, shape):
     ext2cut.run(["mke2fs", "-q", "-F", "-t", fs, "-b", "4096", "-I", "256", "-U", UUID, "-O",
                  FEATURES[fs], "-J", "size=4", "-E",
                  "hash_seed=%s,root_owner=0:0,lazy_itable_init=0,lazy_journal_init=0" % UUID,
-                 path, "%dM" % shape["mib"]])
+                 "-m", "0", path, "%dM" % shape["mib"]])
+    if shape["old"]:
+        free = re.findall(r"^  Free blocks: (.*)$", ext2cut.run(["dumpe2fs", path]), re.M)
+        with open(path, "r+b") as f:
+            for part in re.findall(r"\d+(?:-\d+)?", " ".join(free)):
+                first, _, last = part.partition("-")
+                f.seek(int(first) * len(OLD))
+                f.write(OLD * (int(last or first) - int(first) + 1))
 
 
 def boot(work, how, words, shape):
@@ -174,8 +203,31 @@ def judge(work, how, fault=None):
     return p.returncode, text.splitlines()[-1] if text else "cuts.py said nothing"
 
 
+def run_faults(name, work, how):
+    """Run the case `name` of the built-in faults in the directory `work`;
+    raise Failed when one is not found."""
+    fs = name.split("-", 1)[0]
+    for load, faults in FAULTY.items():
+        part = os.path.join(work, load)
+        os.mkdir(part)
+        record("%s-%s" % (fs, load), part, how)
+        for fault in (None,) + faults:
+            cuts = min(how["cuts"], FAULT_CUTS) if fault else how["cuts"]
+            status, last = judge(part, dict(how, cuts=cuts), fault)
+            if fault is None and status != 0:
+                raise Failed("%s, with no fault: %s" % (load, last))
+            if fault is not None and status != 1:
+                raise Failed("the fault %s was not found: %s" % (fault, last))
+            if fault is not None:
+                print("  ext4: found: %s, by the load %s" % (fault, load), flush=True)
+        shutil.rmtree(part)
+
+
 def run_case(name, work, how):
     """Run case `name` in the directory `work`; raise Failed on a fault."""
+    if name.endswith("-faults"):
+        run_faults(name, work, how)
+        return
     record(name, work, how)
     status, last = judge(work, how, how["fault"])
     if status != 0:
@@ -187,13 +239,13 @@ def room(name, jobs):
     load and after it and one for what a failure keeps, the log, and for each
     of the `jobs` processes five volumes and those that wait for Linux, which
     hold what is not zero, a half of each at most."""
-    mib = dict(SHAPE, **LOADS[name.split("-", 1)[1]][1])["mib"]
+    mib = dict(SHAPE, **LOADS.get(name.split("-", 1)[1], ("", {}))[1])["mib"]
     return mib * 3 + ext2cut.LOG_MIB + jobs * mib * 9
 
 
 def names():
     """Every case, in order."""
-    return ["%s-%s" % (fs, load) for load in LOADS for fs in FEATURES]
+    return ["%s-%s" % (fs, load) for load in list(LOADS) + ["faults"] for fs in FEATURES]
 
 
 def main(argv):
