@@ -8,6 +8,7 @@
 #include "../../io/uring/internal.h"
 #include "../../lib/kerrno.h"
 #include "../../lib/kstring.h"
+#include "../../lib/spinlock.h"
 #include "../../mm/kheap.h"
 #include "../../mm/paging.h"
 #include "../../mm/pin.h"
@@ -34,7 +35,9 @@ struct fuse_uring_header {
     uint64_t reserved;
 };
 
+struct fuse_uring_entry;
 struct fuse_uring_buffer {
+    struct fuse_uring_entry *entry; /* the one it is part of */
     struct pin *pin;
     uint32_t offset; /* first byte in the first page */
 };
@@ -42,14 +45,16 @@ struct fuse_uring_buffer {
 struct fuse_uring_entry {
     struct fuse_uring_entry *next, *queue_next;
     struct fuse_conn *fc;
-    struct uring *ring; /* with a reference, until the entry is dropped */
-    struct mm *mm;      /* the address space that registered the buffers */
+    struct uring *ring;   /* with a reference, until the entry is dropped */
+    struct mm *mm;        /* the address space that registered the buffers */
+    struct spinlock lock; /* over `revoked` and each page's copy; interrupts off */
     struct pin_holder holder;
     struct fuse_uring_buffer header, payload;
     uint64_t tag; /* of the command waiting to fetch into this entry */
     uint64_t id;  /* of the delivered request, or zero */
     unsigned int qid;
-    int pages, waiting, revoked;
+    int pages, waiting;
+    volatile int revoked; /* the memory took the buffers' pins back */
 };
 
 /* Used by ring close, cancellation and pin revocation. An entry goes on this
@@ -60,7 +65,7 @@ struct fuse_uring_entry {
  * earlier call on it. An entry that another processor has just taken off may
  * still complete its command, on a ring whose close found nothing here. */
 static struct fuse_uring_entry *entries;
-static volatile int reap_due;
+static volatile unsigned int reap_due;
 
 /** Whether no ring has an entry, asked without the big lock. */
 static int entries_none(void)
@@ -137,19 +142,30 @@ unsigned int fuse_uring_route(struct fuse_conn *fc, const struct fuse_in *in, ui
     return cpu + 1u;
 }
 
-/** Copy between kernel memory and live pinned frames, with no sleep. A
- * non-NULL `dest` reads the frames, otherwise `source` supplies bytes. */
+/** Copy between kernel memory and a buffer's pinned frames, with no sleep. A
+ * non-NULL `dest` reads the frames, otherwise `source` supplies bytes. Each
+ * page is copied under the entry's lock, which the withdrawal of the pins
+ * takes (`revoked`) before their frames go; after it a read gives zeros and a
+ * write does nothing. */
 static void buffer_copy(const struct fuse_uring_buffer *buf, void *dest, const void *source,
                         uint32_t len)
 {
     uint32_t offset = buf->offset;
-    uint32_t page = 0, n, flags, copied = 0;
+    uint32_t page = 0, n, flags, irq, copied = 0;
     char *base;
 
     while (copied < len) {
         n = PAGE_SIZE - offset;
         if (n > len - copied) {
             n = len - copied;
+        }
+        irq = spin_lock_irqsave(&buf->entry->lock);
+        if (buf->entry->revoked) {
+            spin_unlock_irqrestore(&buf->entry->lock, irq);
+            if (dest) {
+                k_memset((char *)dest + copied, 0, len - copied);
+            }
+            return;
         }
         base = kmap_cpu(pin_phys(buf->pin, page++), &flags);
         if (dest) {
@@ -158,6 +174,7 @@ static void buffer_copy(const struct fuse_uring_buffer *buf, void *dest, const v
             k_memcpy(base + offset, (const char *)source + copied, n);
         }
         kunmap_cpu(base, flags);
+        spin_unlock_irqrestore(&buf->entry->lock, irq);
         offset = 0;
         copied += n;
     }
@@ -202,14 +219,17 @@ void fuse_uring_dispatch(struct fuse_conn *fc, unsigned int qid)
     uring_complete(entry->ring, entry->tag, 0);
 }
 
-/** Stop using a revoked mapping and wake the ring worker to drop its pins
- * outside the memory notifier. The callback must not sleep. */
+/** Stop using a revoked mapping, once the copy of a page that runs has ended,
+ * and wake the ring worker to drop its pins outside the memory notifier. The
+ * callback must not sleep, and comes without the big lock. */
 static void revoked(struct pin *pin, void *owner)
 {
     struct fuse_uring_entry *entry = owner;
+    uint32_t flags = spin_lock_irqsave(&entry->lock);
 
     (void)pin;
     entry->revoked = 1;
+    spin_unlock_irqrestore(&entry->lock, flags);
     reap_due = 1;
     uring_async_kick();
 }
@@ -356,7 +376,7 @@ void fuse_uring_reap(void)
         return;
     }
     bkl_enter();
-    reap_due = 0;
+    (void)arch_atomic_xchg(&reap_due, 0); /* before the walk reads an entry */
     key.revoked = 1;
     while (drop_one(&key, -EFAULT)) {
     }
@@ -369,6 +389,7 @@ static int pin_buffer(struct fuse_uring_entry *entry, struct fuse_uring_buffer *
 {
     int pages, rc;
 
+    buf->entry = entry;
     buf->offset = (uint32_t)(addr & (PAGE_SIZE - 1u));
     pages = (int)((buf->offset + size + PAGE_SIZE - 1u) / PAGE_SIZE);
     if (!uring_charge(pages)) {
@@ -434,6 +455,7 @@ static int register_entry(struct fuse_conn *fc, struct uring *ring, const struct
     if (!entry) {
         return -ENOMEM;
     }
+    spin_lock_init(&entry->lock, "fuse_uring_entry");
     entry->mm = current_proc->mm;
     entry->holder.release = revoked;
     entry->holder.owner = entry;
@@ -478,6 +500,9 @@ static int commit_entry(struct fuse_conn *fc, struct uring *ring, unsigned int q
         return -EFAULT;
     }
     buffer_copy(&entry->header, &header, NULL, sizeof(header));
+    if (entry->revoked) {
+        return -EFAULT;
+    }
     k_memcpy(&out, header.message, sizeof(out));
     if (header.size > payload_room(fc)) {
         header.size = 0;

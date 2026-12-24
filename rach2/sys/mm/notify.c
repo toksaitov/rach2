@@ -7,7 +7,13 @@
 
 #include "mm.h"
 #include "../arch/arch.h"
+#include "../lib/kirq.h"
 #include "../proc/smp.h"
+
+/* A range's `state`, changed under its space's page-table lock. */
+#define MMN_OFF   0 /* on no list */
+#define MMN_ON    1 /* on its space's list */
+#define MMN_GOING 2 /* told of no more changes; off the list once no call of it runs */
 
 /** Add `delta` to `*count` in one atomic step, a full barrier on x86. */
 static void count_add(volatile uint32_t *count, uint32_t delta)
@@ -30,21 +36,74 @@ void mmn_change_end(struct mm *mm)
     count_add(&mm->changing, (uint32_t)-1);
 }
 
-/** The list is changed under the page-table lock too, so that a fault that
- * changes a present page reads it in the same hold as it changes the entry
- * (`page_change_begin` in paging.c). */
+/** Take `r` off its space's list when it is going and no call of it runs.
+ * Under the page-table lock. Its owner may free the record as soon as it reads
+ * MMN_OFF, so the caller reads nothing of `r` after. */
+static void range_settle(struct mmn_range *r)
+{
+    if (r->state != MMN_GOING || r->calls != 0) {
+        return;
+    }
+    *r->pprev = r->next;
+    if (r->next) {
+        r->next->pprev = r->pprev;
+    }
+    r->next = NULL;
+    r->pprev = NULL;
+    k_barrier();
+    r->state = MMN_OFF;
+}
+
+/**
+ * Call `r` for `event` and the part it has of [start, end), with the
+ * page-table lock, whose saved flags are in `*flags`, let go meanwhile. The
+ * call is counted in the range, which keeps it on the list and its record its
+ * owner's until the call has returned. Returns the range after it, read under
+ * the lock again, before the range can leave the list.
+ */
+static struct mmn_range *range_call(struct mm *mm, struct mmn_range *r, int event, uintptr_t start,
+                                    uintptr_t end, uint32_t *flags)
+{
+    struct mmn_range *next;
+
+    r->seq++;
+    r->calls++;
+    mm_ptl_unlock(mm, *flags);
+    r->ops->invalidate(r, event, r->start > start ? r->start : start, r->end < end ? r->end : end);
+    *flags = mm_ptl_lock(mm);
+    r->calls--;
+    next = r->next;
+    range_settle(r);
+    return next;
+}
+
+/** Answer the other processors' requests while this one waits for a call to
+ * return, which may wait for the answer. */
+static void call_wait(void)
+{
+    if (!kirq_enabled()) {
+        smp_service();
+    }
+    arch_relax();
+}
+
+/** The range holds the space's record, not the space, until its owner's
+ * `mmn_unregister`, which may come after the space's end. */
 void mmn_register(struct mm *mm, struct mmn_range *r, uintptr_t start, uintptr_t end,
                   const struct mmn_ops *ops, void *owner)
 {
     uint32_t flags;
 
+    mm_hold(mm);
     r->mm = mm;
     r->start = start;
     r->end = end;
     r->ops = ops;
     r->owner = owner;
     r->seq = 0;
+    r->calls = 0;
     flags = mm_ptl_lock(mm);
+    r->state = MMN_ON;
     r->next = mm->notify;
     if (r->next) {
         r->next->pprev = &r->next;
@@ -54,22 +113,40 @@ void mmn_register(struct mm *mm, struct mmn_range *r, uintptr_t start, uintptr_t
     mm_ptl_unlock(mm, flags);
 }
 
-void mmn_unregister(struct mmn_range *r)
+void mmn_leave(struct mmn_range *r)
 {
-    uint32_t flags;
+    uint32_t flags = mm_ptl_lock(r->mm);
 
-    if (!r->mm) {
-        return;
-    }
-    flags = mm_ptl_lock(r->mm);
-    *r->pprev = r->next;
-    if (r->next) {
-        r->next->pprev = r->pprev;
+    if (r->state == MMN_ON) {
+        r->state = MMN_GOING;
     }
     mm_ptl_unlock(r->mm, flags);
+}
+
+void mmn_unregister(struct mmn_range *r)
+{
+    struct mm *mm = r->mm;
+    uint32_t flags;
+
+    if (!mm) {
+        return;
+    }
+    flags = mm_ptl_lock(mm);
+    if (r->state == MMN_ON) {
+        r->state = MMN_GOING;
+    }
+    range_settle(r);
+    mm_ptl_unlock(mm, flags);
+    while (r->state != MMN_OFF) {
+        call_wait();
+    }
     r->mm = NULL;
-    r->next = NULL;
-    r->pprev = NULL;
+    mm_unhold(mm);
+}
+
+int mmn_live(const struct mmn_range *r)
+{
+    return r->state == MMN_ON;
 }
 
 int mmn_meets(const struct mm *mm, uintptr_t start, uintptr_t end)
@@ -77,74 +154,52 @@ int mmn_meets(const struct mm *mm, uintptr_t start, uintptr_t end)
     const struct mmn_range *r;
 
     for (r = mm->notify; r; r = r->next) {
-        if (r->start < end && start < r->end) {
+        if (r->state == MMN_ON && r->start < end && start < r->end) {
             return 1;
         }
     }
     return 0;
 }
 
-/** The next range is read before the call, since a callback may unregister
- * its own range, which clears that range's link. The walk and the calls
- * are made under the big lock, taken when the caller runs without it, once
- * a look under the page-table lock has found a range that hears of the
- * change. */
 void mmn_notify(struct mm *mm, int event, uintptr_t start, uintptr_t end)
 {
-    struct mmn_range *r, *next;
+    struct mmn_range *r;
     uint32_t flags;
-    int taken, any;
 
     if (!mm || start >= end || !mm->notify) {
         return;
     }
     flags = mm_ptl_lock(mm);
-    any = mmn_meets(mm, start, end);
-    mm_ptl_unlock(mm, flags);
-    if (!any) {
-        return;
-    }
-    taken = !bkl_held();
-    if (taken) {
-        bkl_enter();
-    }
-    for (r = mm->notify; r; r = next) {
-        next = r->next;
-        if (r->start < end && start < r->end) {
-            r->seq++;
-            r->ops->invalidate(r, event, r->start > start ? r->start : start,
-                               r->end < end ? r->end : end);
+    r = mm->notify;
+    while (r) {
+        if (r->state == MMN_ON && r->start < end && start < r->end) {
+            r = range_call(mm, r, event, start, end, &flags);
+        } else {
+            r = r->next;
         }
     }
-    if (taken) {
-        bkl_exit();
-    }
+    mm_ptl_unlock(mm, flags);
 }
 
-/** The page-table lock is taken for the look at a list with no range, so
- * that a driver that has just taken the last one off, under both locks, has
- * let go of the space. */
+/** A range that is going already is its owner's or another call's to take
+ * off, and is waited for, so that no call for the space runs once this
+ * returns. */
 void mmn_release(struct mm *mm)
 {
     struct mmn_range *r;
     uint32_t flags = mm_ptl_lock(mm);
-    int any = mm->notify != NULL;
 
-    mm_ptl_unlock(mm, flags);
-    if (!any) {
-        return;
-    }
-    bkl_enter();
-    while ((r = mm->notify) != NULL) {
-        mm->notify = r->next;
-        if (r->next) {
-            r->next->pprev = &mm->notify;
+    while (mm->notify) {
+        for (r = mm->notify; r && r->state != MMN_ON; r = r->next) {
         }
-        r->mm = NULL;
-        r->next = NULL;
-        r->pprev = NULL;
-        r->seq++;
-        r->ops->invalidate(r, MMN_RELEASE, r->start, r->end);
+        if (r) {
+            r->state = MMN_GOING;
+            (void)range_call(mm, r, MMN_RELEASE, r->start, r->end, &flags);
+            continue;
+        }
+        mm_ptl_unlock(mm, flags);
+        call_wait();
+        flags = mm_ptl_lock(mm);
     }
-    bkl_exit();
+    mm_ptl_unlock(mm, flags);
 }
