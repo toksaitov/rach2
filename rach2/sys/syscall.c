@@ -4753,31 +4753,28 @@ static void _syscall_handler(isr_params_t *params)
  * (`file_vfs_unlocked`); readv, writev, preadv, pwritev and their second forms
  * take it where read and write do (`rw_call_lock`); getdents64 lists such a
  * directory, fstatat, newfstatat and statx stat a path the name cache finishes
- * or a descriptor fstat admits (`stat_at_unlocked`), and open, openat and
- * openat2 without a RESOLVE_ flag make a read-only descriptor of such a file
- * (`open_unlocked`), as openat2 does with one (`openat2_unlocked`), and access,
- * faccessat and faccessat2 check a path the name cache finishes
- * (`access_unlocked`), and readlink and readlinkat read a link it finds
- * (`readlink_unlocked`), each taking the big lock for anything else; poll,
- * ppoll, select and pselect6 scan their descriptors the same way and sleep
- * without it; flock and fcntl's lock commands take the advisory locks' own lock
- * (fs/lock.c), and the big lock only for a file keyed by its node
- * (`fd_locks_by_node`), and fcntl takes it for the commands `fcntl_big` names;
- * lseek and _llseek take it for a descriptor `seek_unlocked` does not admit;
- * write, pwrite64 and writev write a regular file of a type that sets
- * `writes_unlocked` without it (`file_vfs_writes_unlocked`), and ftruncate,
- * fallocate, fsync and fdatasync run without it for such a file alone
- * (`fd_change_lock`); splice between two pipes and tee need only the pipes'
- * locks, and splice and sendfile take the big lock only where a read of the one
- * end or a write of the other would (`copy_lock`); mkdir, rmdir, unlink,
- * symlink, link, rename, mknod and their forms with a descriptor, chmod, chown,
- * utimensat and truncate, and the making of a unix socket's file, take it only
- * for a name that one walk without it does not finish while a KRFFS is mounted
- * (`vfs_names_lock`), and an open that makes its file for a name that such a
- * walk does not finish or on a type without `writes_unlocked` (`name_walk`);
- * memfd_create and memfd_secret make their file on a tmpfs, which never needs
- * it; statfs and an open with O_TMPFILE walk to their file or directory the
- * same way (`file_walk`), and statfs and the calls that change attributes by a
+ * or a descriptor fstat admits (`stat_at_unlocked`), and access, faccessat and
+ * faccessat2 check a path the name cache finishes (`access_unlocked`), and
+ * readlink and readlinkat read a link it finds (`readlink_unlocked`), each
+ * taking the big lock for anything else; poll, ppoll, select and pselect6 scan
+ * their descriptors the same way and sleep without it; flock and fcntl's lock
+ * commands take the advisory locks' own lock (fs/lock.c), and the big lock only
+ * for a file keyed by its node (`fd_locks_by_node`), and fcntl takes it for the
+ * commands `fcntl_big` names; lseek and _llseek take it for a descriptor
+ * `seek_unlocked` does not admit; write, pwrite64 and writev write a regular
+ * file of a type that sets `writes_unlocked` without it
+ * (`file_vfs_writes_unlocked`), and ftruncate, fallocate, fsync and fdatasync
+ * run without it for such a file alone (`fd_change_lock`); splice between two
+ * pipes and tee need only the pipes' locks, and splice and sendfile take the
+ * big lock only where a read of the one end or a write of the other would
+ * (`copy_lock`); mkdir, rmdir, unlink, symlink, link, rename, mknod and their
+ * forms with a descriptor, chmod, chown, utimensat and truncate, and the making
+ * of a unix socket's file, take it only for a name that one walk without it
+ * does not finish while a KRFFS is mounted (`vfs_names_lock`), and so do open,
+ * openat and openat2, which take it besides for a device whose own open needs
+ * it, the framebuffer, the mouse and a file of debugfs (`synth_open_big`,
+ * `fd_open_big`); memfd_create and memfd_secret make their file on a tmpfs,
+ * which never needs it; statfs and the calls that change attributes by a
  * descriptor take it for a file whose type changes it, or counts its blocks,
  * under it (`fd_attr_lock`, `statfs_of_mount`). ustat takes it to ask a type
  * without `reads_unlocked` for its counts (`ksys_ustat_counts`). chdir, chroot
