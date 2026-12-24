@@ -99,22 +99,22 @@ struct fs_struct {
     /* The working directory's hold: its mount and node, the node held on a
      * type with `hold`, /dev, /proc and /sys among them, or NULL for the boot
      * root's root directory and a synthetic one entered through a descriptor
-     * that keeps no mount (vfs_cwd_set). A name relative to it is walked from
-     * this pair, and one relative to a NULL pair by its path. */
+     * that keeps no mount (vfs_dirs_store). A name relative to it is walked
+     * from this pair, and one relative to a NULL pair by its path. */
     struct vfs_mount *cwd_mnt;
     void *cwd_node;
     /* The root directory chroot set: its mount and held node, or NULL for
-     * the root of the mount table (vfs_root_set). Absolute paths start there
+     * the root of the mount table (vfs_dirs_store). Absolute paths start there
      * and `..` stops there. */
     struct vfs_mount *root_mnt;
     void *root_node;
     /* The changes of the two directories and the path, under the lock
-     * (`vfs_dirs_change`), for a walk without the big lock. */
+     * (`vfs_dirs_store`), for a walk without the big lock. */
     struct walk_count dirs;
-    /* The path that root had at its chroot, or NULL (vfs_root_name). */
+    /* The path that root had at its chroot, or NULL (vfs_dirs_store). */
     const char *root_name;
-    /* Guards the members above, which change under the big lock and this,
-     * for a walk that reads the root without the big lock (vfs.c). */
+    /* Guards the members above. A thread that shares them with others changes
+     * them under the big lock too, under which those may read them. */
     struct spinlock lock;
     /* File-creation mask (umask(2)), low 9 bits. */
     uint32_t umask;

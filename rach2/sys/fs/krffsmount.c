@@ -1063,8 +1063,8 @@ static int kv_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t
 
 /**
  * Whether the node at `at` is some process's working directory, which the
- * process record keeps as the mount and the node's handle (`vfs_cwd_set`), or
- * held by a walk, as the start a path page keeps or where a walk registers
+ * process record keeps as the mount and the node's handle (`vfs_dirs_store`),
+ * or held by a walk, as the start a path page keeps or where a walk registers
  * that it stands while it sleeps (`vfs_walk_holds`), through any mount of the
  * volume, a bind or a mount namespace's copy among them. This type counts no
  * handles, so neither takes a hold on the node, and a removal looks for it in

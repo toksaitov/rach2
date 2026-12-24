@@ -2120,6 +2120,11 @@ int vfs_node_path(struct vfs_mount *mnt, void *node, char *out, uint32_t cap)
     return -ENOENT;
 }
 
+int vfs_node_path_unlocked(struct vfs_mount *mnt, void *node, char *out, uint32_t cap)
+{
+    return vfs_node_path(mnt, node, out, cap);
+}
+
 /** No caller of the model asks for a path with a namespace lock held. */
 int vfs_ns_held_by_caller(void)
 {

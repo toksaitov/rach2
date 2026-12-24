@@ -306,25 +306,23 @@ void vfs_mntns_moved(process_t *p)
     uint32_t id = proc_mntns(p)->id;
     struct vfs_mount *rmnt = p->fs->root_mnt ? p->fs->root_mnt : vfs_root_mount();
     void *rnode = p->fs->root_mnt ? p->fs->root_node : rmnt->root;
-    struct vfs_mount *root, *cwd;
+    struct vfs_dirs_new to = {NULL, NULL, NULL, NULL, NULL};
+    struct vfs_ref root, cwd;
 
     vfs_tree_lock();
-    root = copy_in(rmnt, id);
-    cwd = copy_in(p->fs->cwd_mnt, id);
+    root.mnt = copy_in(rmnt, id);
+    cwd.mnt = copy_in(p->fs->cwd_mnt, id);
     vfs_tree_unlock();
-    vfs_seq_begin();
-    if (root) {
-        vfs_root_set(p, root, rnode);
+    root.node = rnode;
+    cwd.node = p->fs->cwd_node;
+    to.root = root.mnt ? &root : NULL;
+    to.cwd = cwd.mnt ? &cwd : NULL;
+    (void)vfs_dirs_store(p->fs, &to, NULL);
+    if (root.mnt) {
+        vfs_desc_drop(root.mnt);
     }
-    if (cwd) {
-        vfs_cwd_set(p, cwd, p->fs->cwd_node);
-    }
-    vfs_seq_end();
-    if (root) {
-        vfs_desc_drop(root);
-    }
-    if (cwd) {
-        vfs_desc_drop(cwd);
+    if (cwd.mnt) {
+        vfs_desc_drop(cwd.mnt);
     }
 }
 
@@ -372,21 +370,21 @@ static struct vfs_mount *root_of(uint32_t id)
  */
 void vfs_mntns_joined(process_t *p)
 {
-    struct vfs_mount *top;
+    struct vfs_dirs_new to = {"/", NULL, NULL, NULL, NULL};
+    struct vfs_ref top;
 
     vfs_mounts_changed();
     vfs_tree_lock();
-    top = root_of(proc_mntns(p)->id);
+    top.mnt = root_of(proc_mntns(p)->id);
     vfs_tree_unlock();
-    if (!top) {
+    if (!top.mnt) {
         return;
     }
-    vfs_seq_begin();
-    vfs_root_set(p, top, top->root);
-    vfs_cwd_set(p, top, top->root);
-    (void)proc_cwd_set(p, "/");
-    vfs_seq_end();
-    vfs_desc_drop(top);
+    top.node = top.mnt->root;
+    to.cwd = &top;
+    to.root = &top;
+    (void)vfs_dirs_store(p->fs, &to, NULL);
+    vfs_desc_drop(top.mnt);
 }
 
 /**

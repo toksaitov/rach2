@@ -62,7 +62,7 @@ static struct vfs_mount *table[SLOTS];
 static int unmounts, copies, moves;
 static int failures;
 /* The directories every process of the rows shares, which the moves of a
- * new namespace leave as they are (`vfs_root_set`). */
+ * new namespace leave as they are (`vfs_dirs_store`). */
 static struct fs_struct dirs;
 
 /** The threads that share `fs`: its count, with no hold of a mover's. */
@@ -189,28 +189,14 @@ void vfs_desc_drop(struct vfs_mount *m)
     m->visits_shared.given++;
 }
 
-/** The moves of a process into a new namespace, counted and not made, since
- * the rows' processes share one record. */
-void vfs_root_set(struct process *p, struct vfs_mount *mnt, void *node)
+/** The moves of a process into a new namespace, of its root and of its working
+ * directory, counted and not made, since the rows' processes share one
+ * record. */
+int vfs_dirs_store(struct fs_struct *fs, const struct vfs_dirs_new *to, const struct vfs_stamp *st)
 {
-    (void)p;
-    (void)mnt;
-    (void)node;
-    moves++;
-}
-
-void vfs_cwd_set(struct process *p, struct vfs_mount *mnt, void *node)
-{
-    (void)p;
-    (void)mnt;
-    (void)node;
-    moves++;
-}
-
-int proc_cwd_set(struct process *p, const char *path)
-{
-    (void)p;
-    (void)path;
+    (void)fs;
+    (void)st;
+    moves += (to->root != NULL) + (to->cwd != NULL);
     return 0;
 }
 
