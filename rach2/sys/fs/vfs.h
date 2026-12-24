@@ -1057,8 +1057,13 @@ struct vfs_ref {
 #define VFS_WALK_TREE     0x400
 /* The caller of `vfs_resolve_cached` takes a node of /proc, /sys or /dev from
  * it, whose use may need the big lock (`vfs_synth_vpath`); any other gets
- * none, but may get a file of a mount below them. */
+ * none, but may get a file of a mount below them. A walk that may take the big
+ * lock looks the names there up without it (`resolve_fd_path`). */
 #define VFS_WALK_TABLES   0x1000
+
+/** Whether the relative path `path` has no name in it, only "." and slashes,
+ * and so names the directory it starts from. */
+int vfs_path_names_start(const char *path);
 
 /* openat2(2)'s RESOLVE_ restrictions, with Linux's values, which
  * `vfs_resolve_scoped` applies to its walk. BENEATH and IN_ROOT scope the
