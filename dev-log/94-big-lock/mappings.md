@@ -1,6 +1,6 @@
 # Mapping, unmapping and faults without the big lock
 
-Task #6927, step 94-5.5 of [plan.md](plan.md). `munmap`, the page fault, `mmap`, `mprotect`, `madvise`, `mremap`, `brk` and `msync` no longer take the big lock, but for files of the first root. The code is on `later/mappings`, 6fcc356ee, over the fifteenth system, b3ce548b3, which has all of it but `msync` (f33b3454d) and the host tests (6fcc356ee). "Before" is the fourteenth system, 9de589278. Files in memory are #6929's work, on `later/memory-files`, and are in the figures here. Loop s has read the branch up to f33b3454d. It has not run on the LENOVO. Linux's lines are 6.18.67's.
+Task #6927, step 94-5.5 of [plan.md](plan.md). `munmap`, the page fault, `mmap`, `mprotect`, `madvise`, `mremap`, `brk` and `msync` no longer take the big lock, but for files of the first root. The code is on `later/mappings`, 6fcc356ee, over the fifteenth system, b3ce548b3, which has all of it but `msync` (f33b3454d) and the host tests (6fcc356ee). "Before" is the fourteenth system, 9de589278. Files in memory are #6929's work, on `later/memory-files`, and are in the figures here. Loop s has read the branch up to f33b3454d. Linux's lines are 6.18.67's.
 
 The processors are told of a changed mapping before its page is given back, as before and as in Linux.
 
@@ -144,7 +144,8 @@ All ran in guests under KVM, on x86-64 and i686 unless a line says otherwise.
 
 Not checked:
 
-* Nothing of f33b3454d or 6fcc356ee has run on the LENOVO, and no suite has run.
+* `later/mappings` has not run on the LENOVO, and no suite has run.
+* No power was cut while programs stored through shared mappings of a disk file. Loop v makes that case for the fifteenth.
 * The buffers of i915 ran on the driver's model in QEMU alone.
 * `ext2_hosttest` was stopped by a time limit of mine at the last head and gave no verdict. Its groups for reads, writes, locks and fsync passed at 12cf79865.
 * The missed child of a fork was forced for a file in memory, not for i915's buffers, which have the same list and the same repair.
@@ -165,7 +166,7 @@ Left open, older than this work and found by reading:
 
 ## Joining it
 
-The fifteenth system has it up to f0c08c49d, joined by loop s. What is left is f33b3454d and 6fcc356ee, which merge with b3ce548b3 as they stand on `later/mappings`. The host tests `tmpfs`, `filemap`, `open` and `procfs` do not compile there; `later/memory-files` d3ee4ee12 mends them, and the paragraphs on files in memory in the Readme of `sys/mm`.
+The fifteenth system has it up to f0c08c49d, joined by loop s. `later/memory-files` db399d9aa has the whole of `later/mappings`, `msync` and the host tests among it, so the next system takes that branch alone. It also mends the host tests `tmpfs`, `filemap`, `open` and `procfs`, and the paragraphs on files in memory in the Readme of `sys/mm`.
 
 ## The programs
 
