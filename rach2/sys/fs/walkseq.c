@@ -314,6 +314,8 @@ static void seen_clear(struct walk_seen *s, int ask)
     s->full = 0;
     s->named = 0;
     s->names_now = 0;
+    s->dir_mode = 0;
+    s->dir_uid = 0;
     s->n = 0;
 }
 

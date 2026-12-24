@@ -196,6 +196,10 @@ int wq_wait_event_sigflag_counted(wait_queue_t *wq, wq_cond_fn cond, void *arg, 
  */
 void wq_wake(wait_queue_t *wq, uint32_t kinds);
 
+/** `wq_wake` for the queue's pollers alone, the records with a function, for
+ * a change that none of the sleepers on `wq` waits for, who sleep on. */
+void wq_wake_pollers(wait_queue_t *wq, uint32_t kinds);
+
 /** Call `fn` with the process of each waiter on `wq` and `arg`, under the
  * queue's lock, with interrupts off, as timerfd's expiry starts each
  * waiter's wake record under the run queues' lock (`waketime_expire`); `fn`

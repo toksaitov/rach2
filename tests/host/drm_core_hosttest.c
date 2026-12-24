@@ -410,7 +410,13 @@ int copy_from_user(void *dst, const void __user *src, size_t n)
 #define MODEL_PAGES 64
 static int frames_live;
 
-uintptr_t shmem_resident(const struct shmem *sh, uint32_t pgoff)
+/** Nothing: the model's record needs no lock and no list of spaces. */
+void shmem_init(struct shmem *sh)
+{
+    (void)sh;
+}
+
+uintptr_t shmem_resident(struct shmem *sh, uint32_t pgoff)
 {
     if (!sh->leaves || pgoff >= MODEL_PAGES) {
         return 0;

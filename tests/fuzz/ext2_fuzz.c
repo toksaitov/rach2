@@ -9,6 +9,7 @@
  * fuzz-deps: rach2/sys/fs/ext2_file.c rach2/sys/fs/ext2_acl.c
  * fuzz-deps: rach2/sys/fs/posixacl.c
  * fuzz-deps: tests/host/compat/ids_root.c tests/host/compat/walkseq_host.c
+ * fuzz-deps: tests/host/compat/buffer_kernel.c
  * fuzz-deps: rach2/sys/fs/ext2.c rach2/sys/fs/bcache.c rach2/sys/fs/fatcommon.c
  * fuzz-deps: rach2/sys/block/chain.c rach2/sys/fs/sleeplock.c
  * fuzz-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
@@ -81,15 +82,6 @@ int timer_cycles_agree(void)
     return 1;
 }
 
-/** Return 1: every buffer the walk passes is present. */
-int vm_resident(uintptr_t addr, uintptr_t len, int write)
-{
-    (void)addr;
-    (void)len;
-    (void)write;
-    return 1;
-}
-
 /** Return 1: nothing the walk passes is ever absent. */
 int vm_prefault_range(uintptr_t addr, uintptr_t len, int write)
 {
@@ -105,6 +97,13 @@ void vfs_wb_err_set(struct vfs_mount *mnt, int rc)
 {
     (void)mnt;
     (void)rc;
+}
+
+/** A file given to the volume, for which a removal on another waits: none
+ * does, since an input has one volume. */
+void vfs_given(struct vfs_mount *mnt)
+{
+    (void)mnt;
 }
 
 /** Whether the mount's device has gone, by the device's own mark. */

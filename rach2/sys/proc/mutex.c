@@ -17,9 +17,11 @@
 #define DEP_CALLER ((uintptr_t)(const char *)__builtin_return_address(0))
 #ifdef RACH2_LOCKDEP
 #define DEP_ACQUIRE(map) lockdep_acquire((map), 0, LOCKDEP_SLEEPING, DEP_CALLER)
+#define DEP_TRIED(map)   lockdep_acquire((map), 0, LOCKDEP_SLEEP_TRY, DEP_CALLER)
 #define DEP_RELEASE(map) lockdep_release((map), DEP_CALLER)
 #else
 #define DEP_ACQUIRE(map) ((void)0)
+#define DEP_TRIED(map)   ((void)0)
 #define DEP_RELEASE(map) ((void)0)
 #endif
 
@@ -324,13 +326,13 @@ static void mutex_wait_init(struct mutex_wait *w, struct mutex *m, int killable)
     w->killable = killable;
 }
 
-/** A trylock that succeeds is noted as a take, which adds its order. */
+/** A trylock that succeeds is noted as held, which adds no order. */
 int mutex_trylock(struct mutex *m)
 {
     if (!mutex_take(m)) {
         return 0;
     }
-    DEP_ACQUIRE(&m->dep);
+    DEP_TRIED(&m->dep);
     return 1;
 }
 
@@ -562,7 +564,7 @@ int down_read_trylock(struct rwsem *s)
     if (!read_take(s)) {
         return 0;
     }
-    DEP_ACQUIRE(&s->dep);
+    DEP_TRIED(&s->dep);
     return 1;
 }
 
@@ -732,7 +734,7 @@ int down_write_trylock(struct rwsem *s)
     if (!write_take(s)) {
         return 0;
     }
-    DEP_ACQUIRE(&s->dep);
+    DEP_TRIED(&s->dep);
     return 1;
 }
 

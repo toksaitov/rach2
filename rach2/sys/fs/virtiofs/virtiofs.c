@@ -236,7 +236,7 @@ static int virtiofs_option(const char *key, const char *value)
 
 static const struct vfs_type virtiofs_type = {
     "virtiofs", virtiofs_mount, &virtiofs_ops,   0, 1, 0, 0, 0, 0,
-    0,          VFS_DIRECT_ANY, virtiofs_option, 0};
+    0,          VFS_DIRECT_ANY, virtiofs_option, 0, 1};
 
 /** Register the file system type and the driver, and bind every device
  * virtio-pci found; after fuse_start, whose operations the type takes. */

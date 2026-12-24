@@ -610,6 +610,12 @@ void *kmalloc(size_t n)
     return malloc(n);
 }
 
+/** The host's malloc, zeroed. */
+void *kzalloc(size_t n)
+{
+    return calloc(1, n);
+}
+
 /** The host's free. */
 void kfree(void *p)
 {
@@ -859,7 +865,7 @@ static int obj_access(void *o, uint64_t offset, void *buf, uint32_t len, int wri
     return 0;
 }
 
-static const struct vm_device_ops obj_ops = {obj_page, obj_put, obj_access, 0, 0};
+static const struct vm_device_ops obj_ops = {obj_page, obj_put, obj_access, 0, 0, 0};
 
 static struct obj dev_obj, ram_obj;
 

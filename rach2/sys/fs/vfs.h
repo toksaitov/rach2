@@ -635,10 +635,9 @@ struct vfs_type {
     const struct vfs_ops *ops;
     /* Nonzero when a description's use of this file system must be taken
      * under the mount's namespace lock: KRFFS moves a file's bytes while it
-     * is open, ext2 keeps a batch of dirty blocks between calls, and the
-     * operations of tmpfs take no lock of their own. A file system with
-     * none of these needs no lock, and taking it there would serialise
-     * every reader of one volume. */
+     * is open, and its boot root reads through the same calls. A file system
+     * that needs none takes none, since the lock would serialise every
+     * reader of one volume. */
     int ns_serialised;
     /* Nonzero for a type that stands on no device, tmpfs, mqueue and the
      * three synthetic types: mount(2) takes any source string for one and
@@ -661,22 +660,25 @@ struct vfs_type {
     int file_locked;
     /* Nonzero for a type whose `lookup`, `read`, `readdir`, `readlink`,
      * `getattr`, `path`, `open`, `release`, `hold` and `put` run without the
-     * big lock on a node the caller holds, into kernel buffers, each taking the
-     * lock itself for a step that needs it, as Linux's ext2 reads under the
-     * inode's own lock alone; the file calls then run without it on the type's
-     * regular files, directories and links, and a walk looks a name up for the
-     * first time without it. A type that sets it sets `name_cache`. One that
-     * does not set `file_locked`, the overlay, makes its changes under the big
-     * lock and the mount's namespace lock, and keeps them from its own readers
-     * itself. */
+     * big lock on a node the caller holds, and whose `statfs` runs without
+     * it, each taking the lock itself for a step that needs it, as Linux's
+     * ext2 reads under the inode's own lock alone; the file calls and statfs
+     * then run without it on the type's regular files, directories and links,
+     * and a walk looks a name up for the first time without it. A type that
+     * sets it sets `name_cache` or has `lookup_rcu`. One that does not set
+     * `file_locked`, the overlay, makes its changes under the big lock and the
+     * mount's namespace lock, and keeps them from its own readers itself. */
     int reads_unlocked;
     /* Nonzero for a type whose `write`, `truncate`, `fallocate`, `fsync`
-     * and `fdatasync` of a regular file run without the big lock under the
-     * file's own lock (`lock_node`), as Linux's ext2 writes under the
-     * inode's `i_rwsem`, each taking the big lock itself for a step that
-     * needs it; write, pwrite64, writev, ftruncate, fallocate, fsync and
-     * fdatasync then run without it on the type's regular files. A type
-     * that sets it sets `reads_unlocked`. */
+     * and `fdatasync` of a regular file, and whose `setattr` of any file, run
+     * without the big lock under the file's own lock (`lock_node`), as Linux's
+     * ext2 writes under the inode's `i_rwsem`, each taking the big lock itself
+     * for a step that needs it; write, pwrite64, writev, truncate, ftruncate,
+     * fallocate, fsync and fdatasync then run without it on the type's regular
+     * files, and the calls that change attributes on all its files. Its
+     * `getattr` and `walk_attrs` give the mode, the owner and the group as one
+     * change left them, whatever runs beside them. A type that sets it sets
+     * `reads_unlocked`. */
     int writes_unlocked;
     /* Nonzero for a type whose directory cursor is a byte of the directory,
      * which its `readdir` moves to the next record's start when a seek or a
@@ -693,11 +695,17 @@ struct vfs_type {
      * once. NULL for a type that judges its options at the mount alone. */
     int (*option)(const char *key, const char *value);
     /* Nonzero for a type whose `release` and `put` run without the big lock,
-     * each taking it itself for a step that needs it, as the last hold on a
-     * file with no name does on tmpfs. A close of a descriptor on the type,
-     * or on a node of it, then takes the lock only there. A type that sets
+     * each taking it itself for a step that needs it, as the last hold on an
+     * ext2 file with no name does. A close of a descriptor on the type, or on
+     * a node of it, then takes the lock only there. A type that sets
      * `reads_unlocked` sets it. */
     int ends_unlocked;
+    /* Nonzero for a type whose `read` and `write` move the bytes of a
+     * buffer in the caller's memory by the copies of usercopy.h
+     * (`copy_to_buffer`), or hand it on to another type's through
+     * `vfs_read` and `vfs_write`, since a page of it may go at any moment.
+     * Those two give any other type a kernel buffer. */
+    int user_buffers;
 };
 
 /* How a file system renders one of its options to the mount tables. */
@@ -875,7 +883,7 @@ struct vfs_mount {
     struct vfs_ino_err *ino_errs;
     /* The tick since which what a write-back of shared mappings' pages put
      * in the file system may have been dirty, the oldest kept, on the base
-     * mount; 0 for none (`vfs_writeback_aged`). Under the big lock. */
+     * mount; 0 for none (`vfs_writeback_aged`). Under `aged_lock` (vfs.c). */
     uint64_t aged;
     /* On the base mount, the sessions whose programs have put files here that
      * the medium may lack, each the bit of its number modulo 32, and of them
@@ -955,9 +963,10 @@ struct vfs_mount {
      * records, since every walk of a path waits while a change is under
      * way: FUSE, whose daemon's own walks would wait for the change, so
      * that it could never answer; overlay, whose layers' calls make changes
-     * of their own; and ext2, whose calls wait for the disk with the
+     * of their own; ext2, whose calls wait for the disk with the
      * directories' locks held, which its lookups take, as Linux's lookups
-     * wait for a rename only on the directories' `i_rwsem`. */
+     * wait for a rename only on the directories' `i_rwsem`; and tmpfs, whose
+     * lookups take them too, and which needs the change of no other record. */
     int names_after_call;
     /* On a base mount with no device, which syncs run the type's `sync`, a
      * VFS_NODEV_ value the type's mount sets. */
@@ -1199,9 +1208,10 @@ int vfs_walk_begin(struct walk_seen *seen);
  * VFS_WALK_NOFOLLOW, VFS_WALK_REAL_IDS, VFS_WALK_LOCK, VFS_WALK_CREATE and
  * VFS_WALK_TABLES. With `entry` given a file at the last name that is neither a
  * directory nor a link has its directory entry recorded there, as
- * `vfs_resolve_entry` records it. VFS_WALK_CREATE with `entry` given gives a
- * miss for a file in a sticky directory. A creation itself goes by
- * `vfs_resolve`. `*entry` is NULL on every other answer.
+ * `vfs_resolve_entry` records it. VFS_WALK_CREATE with `entry` given leaves
+ * the mode and the owner of that name's directory in `seen` when it is sticky,
+ * by which the open is judged. A creation itself goes by `vfs_resolve`.
+ * `*entry` is NULL on every other answer.
  */
 int vfs_resolve_cached(const struct vfs_ref *start, struct walk_seen *seen, const char *path,
                        int flags, struct vfs_ref *out, struct vfs_name **entry);
@@ -2378,8 +2388,8 @@ int vfs_given_write(const struct vfs_mount *mnt);
  * old as the flusher's expiry, `vfs_writeback_all` writes the mount whole,
  * the type's pending writes and every dirty buffer of its device, as Linux
  * writes an expired inode's pages whatever their own age. The oldest of
- * the ticks given is kept. Under the big lock. */
-void vfs_writeback_aged(const struct vfs_mount *mnt, uint64_t born);
+ * the ticks given is kept. The caller keeps the mount. */
+void vfs_writeback_aged(struct vfs_mount *mnt, uint64_t born);
 
 /**
  * A description opened on `mnt`: the mount's reference count goes up; the
@@ -2439,7 +2449,11 @@ void vfs_bind_trace_init(void);
  * every page of the file.
  */
 /** The type's read: the bytes read, 0 at the end, -EINVAL for a type without
- * `read`, or the type's error. */
+ * `read`, or the type's error. `buf` may be the caller's memory: a type that
+ * does not set `user_buffers` then reads into a kernel buffer, and the copy
+ * out of it, which may sleep on a fault, comes after the type has let its
+ * locks go; the read ends at the first byte the caller cannot write, and is
+ * -EFAULT when that is the first. */
 int32_t vfs_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t count, uint64_t offset);
 /** The type's `read_frames`, with `done` as it takes it: the
  * pages filled, or started for `done`, 0 at the end, -ENOSYS for a type
@@ -2447,7 +2461,9 @@ int32_t vfs_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t count,
 int32_t vfs_read_frames(struct vfs_mount *mnt, void *handle, uint32_t first, uint32_t count,
                         const uintptr_t *frames, const struct block_frames_done *done);
 /** The type's write: the bytes written, -EROFS for a type without `write`,
- * or the type's error. */
+ * or the type's error. `buf` may be the caller's memory, which is copied
+ * into a kernel buffer first as `vfs_read` copies out of one; a write longer
+ * than that buffer is several of the type's. */
 int32_t vfs_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t count,
                   uint64_t offset);
 /** Truncate through `handle`, the handle of an open of the file, which on
@@ -2697,10 +2713,12 @@ int vfs_node_path_unlocked(struct vfs_mount *mnt, void *node, char *out, uint32_
 /**
  * The directory the directory `node` of `mnt`, which the caller holds, is in,
  * its inode number into `*dir_ino`, and the name it has there, into `leaf` of
- * VFS_NAME_MAX + 1 bytes, as the name cache has them (`dcache_parent_of`), as
- * Linux reads a dentry's `d_parent` and `d_name`: 0, or -1 when the cache has
- * no such name, on a type that keeps none there among others. Needs the big
- * lock only for a type whose `put` does; may sleep.
+ * VFS_NAME_MAX + 1 bytes, as the name cache has them (`dcache_parent_of`), or
+ * the type's own tree on a tmpfs, as Linux reads a dentry's `d_parent` and
+ * `d_name`: 0; 1 for a directory that is in none, the root of the file system
+ * or a removed one of a tmpfs; or -1 when the cache has no such name, on a type
+ * that keeps none there among others. Needs the big lock only for a type whose
+ * `put` does; may sleep.
  */
 int vfs_dir_entry(struct vfs_mount *mnt, const void *node, uint64_t *dir_ino, char *leaf);
 

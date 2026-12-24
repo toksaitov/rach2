@@ -23,28 +23,27 @@
  * here take the same locks again by depth, and those of the nodes they
  * reach themselves. A reader takes its node's lock alone and lets it go
  * around a block the cache lacks. A copy to or from a user buffer under a
- * node lock runs in one step with a `vm_resident` that passed; a page not
- * present is brought in with the locks let go, or, when the caller holds a
- * file lock of its own, ends the call short (`user_refault`).
+ * node lock brings no page in (BUFFER_NOFAULT); one that is not there is
+ * brought in with the locks let go, or, when the caller holds a file lock of
+ * its own, ends the call short (`user_refault`).
  *
  * The nodes in memory have locks of their own, as Linux's inodes do: the
  * list and the hash `em->table_lock`, and each node's state and last hold its
  * `state_lock`; an inode is found, held, loaded, ended and freed under them
  * and without the big lock (`ext2_node_for`, `ext2_put`).
  *
- * The big lock covers a change of attributes' steps between its sleeps, since
- * the VFS calls that under it, and what is the VFS's or another part's: a
- * mount's flags and `write_error`, the check and copy of a user buffer
- * (`vm_resident`) and the record of a removed file's shared mappings
+ * The big lock covers what is the VFS's or another part's: a mount's flags
+ * and `write_error` and the record of a removed file's shared mappings
  * (`ext2_put`), for which it is taken here (`ext2_big_enter`). The cache's
  * writes have a lock of their own (bcache.h). A reader may run without it:
  * `lookup`, `read`, `readdir`, `getattr`, `open`, `release`, `hold` and `put`
- * of a node the caller holds, into kernel buffers (the type sets
- * `reads_unlocked`). So may a writer of a regular file's data: `write`,
- * `truncate`, `fallocate`, `fsync` and `fdatasync` (the type sets
- * `writes_unlocked`), under the file's node lock as Linux's ext2 writes
- * under the inode's `i_rwsem`, with the batch's, the groups' and the
- * superblock's locks for what they share with other files. A reader
+ * of a node the caller holds (the type sets `reads_unlocked`), which sees a
+ * change of the mode, the owner and the group whole (`ext2_node_rights_set`).
+ * So may a writer of a regular file's data, `write`, `truncate`, `fallocate`,
+ * `fsync` and `fdatasync`, and a change of any file's attributes, `setattr`
+ * (the type sets `writes_unlocked`), under the file's node lock as Linux's
+ * ext2 writes under the inode's `i_rwsem`, with the batch's, the groups' and
+ * the superblock's locks for what they share with other files. A reader
  * holds its node's lock, which every writer of the node's blocks holds too,
  * and reads the batch's images under `wb->lock`, in the step that finds
  * them.
@@ -74,6 +73,7 @@
 #include "../arch/arch.h"
 #include "../mm/kheap.h"
 #include "../mm/paging.h"
+#include "../mm/usercopy.h"
 #include "../block/block.h"
 #include "../klog.h"
 #include "../lib/kerrno.h"
@@ -250,8 +250,10 @@ struct ext2_node {
     uint32_t uid, gid;
     uint32_t flags; /* i_flags, which the VFS enforces in part */
     uint32_t nlink;
-    uint64_t size;                /* 64 bits for a regular file, 32 for the rest */
-    uint32_t size_seq;            /* odd while `size` changes (`ext2_node_size_set`) */
+    uint64_t size; /* 64 bits for a regular file, 32 for the rest */
+    /* Odd while `size`, or `mode`, `uid` and `gid`, change
+     * (`node_seq_begin`). */
+    uint32_t seq;
     uint32_t blocks;              /* i_blocks, in 512-byte units */
     uint32_t block[EXT2_NBLOCKS]; /* 12 direct, then single, double and triple indirect */
     struct ext2_time atime, mtime, ctime;
@@ -838,6 +840,7 @@ int ext2_node_hold_live(struct ext2_node *n);
 int ext2_node_claim(struct ext2_node *n);
 void ext2_node_size_set(struct ext2_node *n, uint64_t size);
 void ext2_node_size_batch(struct ext2_node *n, uint64_t size);
+void ext2_node_rights_set(struct ext2_node *n, int what, const struct vfs_stat *st);
 struct ext2_node *ext2_node_make(struct ext2_mount *em);
 int ext2_node_publish(struct ext2_mount *em, struct ext2_node *n, uint32_t ino);
 void ext2_node_unhold(struct ext2_mount *em, struct ext2_node *n);
@@ -982,6 +985,8 @@ void ext2_writeback_free(struct ext2_writeback *wb);
 int ext2_writeback_has(struct ext2_mount *em, uint32_t block);
 int ext2_writeback_copy(struct ext2_mount *em, uint32_t block, uint32_t at, void *buf, uint32_t len,
                         int into);
+int ext2_writeback_give(struct ext2_mount *em, uint32_t block, uint32_t at, uint8_t *dst,
+                        uint32_t *len);
 int ext2_batch_pending(const struct ext2_mount *em);
 int ext2_writeback_holds(const struct ext2_mount *em, const struct ext2_node *n);
 int ext2_writeback_keeps(struct ext2_mount *em, const struct ext2_node *n);
@@ -992,8 +997,8 @@ int ext2_writeback_contiguous(struct ext2_mount *em, struct ext2_node *n, uint64
                               uint32_t count);
 int ext2_writeback_space(struct ext2_mount *em, struct ext2_node *n, uint64_t offset,
                          uint32_t count);
-int ext2_writeback_fit(struct ext2_mount *em, struct ext2_node *n, uint64_t offset,
-                       const uint8_t *src, uint32_t len);
+int32_t ext2_writeback_fit(struct ext2_mount *em, struct ext2_node *n, uint64_t offset,
+                           const uint8_t *src, uint32_t len);
 int ext2_writeback_room(struct ext2_mount *em, int synchronous);
 int ext2_writeback_init(struct ext2_mount *em);
 

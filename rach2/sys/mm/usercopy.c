@@ -103,6 +103,64 @@ size_t copy_to_user_left(void __user *dst, const void *src, size_t n)
     return user_copy((void __force *)dst, src, (__force uintptr_t)dst, n);
 }
 
+int buffer_is_user(uintptr_t addr)
+{
+    return addr >= USER_ADDR_MIN && addr < USER_ADDR_MAX &&
+           !proc_window_covers(current_proc, addr, 1);
+}
+
+/** `user_copy`, whose faults are not resolved unless `fault` is set. A copy
+ * inside one that faults may not, so the flag is put back as it was. */
+static size_t buffer_copy(void *dst, const void *src, uintptr_t addr, size_t n, int fault)
+{
+    uint32_t was;
+    size_t left;
+
+    if (fault || !current_proc) {
+        return user_copy(dst, src, addr, n);
+    }
+    was = current_proc->user_nofault;
+    current_proc->user_nofault = 1;
+    left = user_copy(dst, src, addr, n);
+    current_proc->user_nofault = was;
+    return left;
+}
+
+size_t copy_to_buffer(void *dst, const void *src, size_t n, int fault)
+{
+    static const uint8_t zeros[256];
+    size_t take, left;
+
+    if (!buffer_is_user((uintptr_t)dst)) {
+        if (src) {
+            k_memcpy(dst, src, n);
+        } else {
+            k_memset(dst, 0, n);
+        }
+        return 0;
+    }
+    if (src) {
+        return buffer_copy(dst, src, (uintptr_t)dst, n, fault);
+    }
+    for (; n > 0; n -= take, dst = (uint8_t *)dst + take) {
+        take = n < sizeof(zeros) ? n : sizeof(zeros);
+        left = buffer_copy(dst, zeros, (uintptr_t)dst, take, fault);
+        if (left != 0) {
+            return n - (take - left);
+        }
+    }
+    return 0;
+}
+
+size_t copy_from_buffer(void *dst, const void *src, size_t n, int fault)
+{
+    if (!buffer_is_user((uintptr_t)src)) {
+        k_memcpy(dst, src, n);
+        return 0;
+    }
+    return buffer_copy(dst, src, (uintptr_t)src, n, fault);
+}
+
 /** Whether the aligned word at the user address `addr` may be tried: it lies
  * in user space, or in the thread's window, and there is an address space to
  * find it in. */

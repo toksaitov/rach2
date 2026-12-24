@@ -92,6 +92,37 @@ size_t copy_from_user_left(void *dst, const void __user *src, size_t n);
  * caller that counts them in its result. */
 size_t copy_to_user_left(void __user *dst, const void *src, size_t n);
 
+/* Whether a copy of a buffer brings in a page of the caller's memory that
+ * is not there, for `copy_to_buffer` and `copy_from_buffer`. */
+#define BUFFER_FAULT   1
+#define BUFFER_NOFAULT 0
+
+/**
+ * Copy `n` bytes from `src`, or zeros for NULL, to `dst`, the buffer a file
+ * is read into: the calling process's memory, or the kernel's own, which an
+ * address outside user space or in the thread's window
+ * (`user_window_open`) is. Returns the bytes not copied, 0 when all were;
+ * those before them are in `dst`. With BUFFER_FAULT a page that is not
+ * there comes in as in `copy_to_user`, which may sleep; with BUFFER_NOFAULT
+ * the copy ends there and takes no lock, for a caller that holds a file's
+ * lock or a spinlock, which lets it go, brings the page in
+ * (`vm_prefault_range`) and tries again, as Linux's file reads copy with
+ * page faults disabled (`copy_folio_to_iter_atomic`). No check beforehand
+ * says that a page stays, since an unmap waits for no file's lock.
+ */
+size_t copy_to_buffer(void *dst, const void *src, size_t n, int fault);
+
+/**
+ * Copy `n` bytes to `dst` from `src`, the buffer a file is written from,
+ * which is memory of either kind and with `fault` as in `copy_to_buffer`.
+ * Returns the bytes not copied, which are left as they were in `dst`.
+ */
+size_t copy_from_buffer(void *dst, const void *src, size_t n, int fault);
+
+/** Whether `addr`, of a buffer as `copy_to_buffer` takes, is the calling
+ * process's memory and not the kernel's. */
+int buffer_is_user(uintptr_t addr);
+
 /**
  * Read the aligned 32-bit user word at `src` into `*val` in one load, which a
  * store from another processor cannot tear, with the checks and the faults

@@ -8,6 +8,7 @@
  * host-deps: tests/host/compat/bkl_none.c tests/host/compat/shmem_swap_none.c
  * host-deps: tests/host/compat/atomic_host.c tests/host/compat/spinlock_host.c
  * host-deps: tests/host/compat/kirq_none.c tests/host/compat/rcu_none.c
+ * host-deps: tests/host/compat/buffer_kernel.c
  *
  * The test includes both sources whole, with a pool of host pages for the
  * frames. A frame comes filled with 0xA5, as a real one comes with what its
@@ -129,6 +130,56 @@ uint32_t uid_seen(uint32_t kid)
 uint32_t gid_seen(uint32_t kid)
 {
     return kid;
+}
+
+/** A sleeping lock that nobody holds. */
+void sleep_lock_init(struct sleep_lock *l, struct sleep_lock_record *record, int flags)
+{
+    (void)record;
+    (void)flags;
+    l->state = SLEEP_LOCK_FREE;
+}
+
+/** Take a sleeping lock alone, which one thread must find free. */
+void sleep_lock_take(struct sleep_lock *l)
+{
+    CHECK(l->state == SLEEP_LOCK_FREE);
+    l->state = SLEEP_LOCK_HELD;
+}
+
+/** Let a sleeping lock go. */
+void sleep_lock_give(struct sleep_lock *l)
+{
+    CHECK(l->state == SLEEP_LOCK_HELD);
+    l->state = SLEEP_LOCK_FREE;
+}
+
+/** Share a sleeping lock, which nobody may hold alone. */
+void sleep_lock_share(struct sleep_lock *l)
+{
+    CHECK(l->state != SLEEP_LOCK_HELD);
+    l->state += SLEEP_LOCK_SHARE;
+}
+
+/** Give a share back. */
+void sleep_lock_unshare(struct sleep_lock *l)
+{
+    CHECK(l->state >= SLEEP_LOCK_SHARE);
+    l->state -= SLEEP_LOCK_SHARE;
+}
+
+/** Nothing: the VFS takes a directory's lock before a change there, and the
+ * rows, which are one thread, call the type without it. */
+void sleep_lock_assert(const struct sleep_lock *l, const char *message)
+{
+    (void)l;
+    (void)message;
+}
+
+/** Nothing: no address space maps a file here. */
+void paging_spaces_free(struct vm_spaces *s)
+{
+    (void)s;
 }
 
 /** Count the scheduling points of a sparse cache walk. */
@@ -688,10 +739,14 @@ static void mapping(void)
     tmpfs_put(&mnt, f);
 }
 
-/** A truncation of memory a mapping maps takes the pages it frees out of
- *  the mapping first, from the first page past the new end, so that after
- *  the file grows again a write and the mapping's next touch meet in one
- *  page. Memory no mapping maps is truncated without the mapping side. */
+/** A truncation of a file in memory takes the pages it frees out of its
+ *  mappings first, from the first page past the new end, so that after the
+ *  file grows again a write and a mapping's next touch meet in one page. It
+ *  asks the mapping side at every shrink, which finds the mappings by the
+ *  file's own list of address spaces, and at no growth, since no fault maps
+ *  a page past the size. A disk file's table may hold a page past the size
+ *  it knows, which a read-around put there, so a mapped one is cut then too,
+ *  and one no mapping maps is not. */
 static void truncation(void)
 {
     void *f = make(NULL, "t", 0644);
@@ -702,7 +757,7 @@ static void truncation(void)
     mapped[0] = shmem_map_page(sh, 0);
     mapped[3] = shmem_map_page(sh, 3);
     cuts = 0;
-    sh->size = 0; /* a disk read-around may not have sampled the size */
+    CHECK(tmpfs_truncate(&mnt, f, 4 * PAGE_SIZE, 1) == 0 && cuts == 0 && mapped[3] != 0);
     CHECK(tmpfs_truncate(&mnt, f, PAGE_SIZE + 1, 1) == 0 && cuts == 1 && cut_first == 2);
     CHECK(mapped[0] != 0 && mapped[3] == 0 && refs[frame_index(mapped[0])] == 2);
     CHECK(tmpfs_truncate(&mnt, f, 0, 1) == 0 && cuts == 2 && cut_first == 0 && mapped[0] == 0);
@@ -711,8 +766,17 @@ static void truncation(void)
     CHECK(mapped[3] != 0 && pool[frame_index(mapped[3])][0] == 'x');
     free_frame(mapped[3]);
     mapped[3] = 0;
+    sh->disk = 1;
+    shmem_size_set(sh, 0);
+    CHECK(shmem_truncate(sh, PAGE_SIZE) == 0 && cuts == 3 && cut_first == 1);
+    CHECK(shmem_resident(sh, 3) == 0 && sh->held == 0);
+    CHECK(shmem_truncate(sh, 2 * PAGE_SIZE) == 0 && cuts == 3);
     sh->maps = 0;
-    CHECK(tmpfs_truncate(&mnt, f, 0, 1) == 0 && cuts == 2);
+    mapped[3] = shmem_map_page(sh, 3);
+    free_frame(mapped[3]);
+    mapped[3] = 0;
+    CHECK(shmem_truncate(sh, 3 * PAGE_SIZE) == 0 && cuts == 3 && sh->held == 0);
+    sh->disk = 0;
     tmpfs_put(&mnt, f);
 }
 
@@ -1166,7 +1230,7 @@ static void unreadable_tail(void)
     uintptr_t *e, phys;
 
     CHECK(sh != NULL && tmpfs_write(&mnt, f, "abcdefgh", 8, PAGE_SIZE + 100) == 8);
-    e = slot(sh, 1, 0);
+    e = slot(sh, 1);
     CHECK(e != NULL && *e != 0 && !IS_SWAP(*e) && frames_in_use() == frames + 1);
     phys = *e;
     *e = (uintptr_t)PTE_SWAPMARK;
@@ -1176,11 +1240,11 @@ static void unreadable_tail(void)
     disown(sh, phys);
     free_frame(phys);
     CHECK(tmpfs_truncate(&mnt, f, PAGE_SIZE + 102, 1) == -EIO && sh->size == PAGE_SIZE + 108 &&
-          IS_SWAP(*slot(sh, 1, 0)));
-    CHECK(tmpfs_fallocate(&mnt, f, 0x03, PAGE_SIZE + 102, 2) == -EIO && IS_SWAP(*slot(sh, 1, 0)));
+          IS_SWAP(*slot(sh, 1)));
+    CHECK(tmpfs_fallocate(&mnt, f, 0x03, PAGE_SIZE + 102, 2) == -EIO && IS_SWAP(*slot(sh, 1)));
     CHECK(tmpfs_truncate(&mnt, f, PAGE_SIZE + 200, 1) == 0 && sh->size == PAGE_SIZE + 200 &&
-          IS_SWAP(*slot(sh, 1, 0)));
-    CHECK(tmpfs_fallocate(&mnt, f, 0x03, PAGE_SIZE, PAGE_SIZE) == 0 && *slot(sh, 1, 0) == 0 &&
+          IS_SWAP(*slot(sh, 1)));
+    CHECK(tmpfs_fallocate(&mnt, f, 0x03, PAGE_SIZE, PAGE_SIZE) == 0 && *slot(sh, 1) == 0 &&
           sh->swapped == 0);
     CHECK(tmpfs_truncate(&mnt, f, PAGE_SIZE + 102, 1) == 0 && sh->size == PAGE_SIZE + 102);
     k_memset(buf, 0x5A, sizeof(buf));
@@ -1225,10 +1289,10 @@ static void find_moved(void)
 
 /**
  * The give-ways of a file's free. A file with a page in each of four
- * leaves gives no way at an unlink while a hold remains, and three, one
- * between each two leaves, at its last put. A rename over such a file
- * gives way three times as it frees it, and at each the moved file is
- * found by its new name.
+ * leaves gives no way at an unlink while a hold remains, and four, one
+ * after each leaf, at its last put. A rename over such a file gives way
+ * four times as it frees it, and at each the moved file is found by its
+ * new name.
  */
 static void give_way_per_leaf(void)
 {
@@ -1239,7 +1303,7 @@ static void give_way_per_leaf(void)
     give_ways = 0;
     CHECK(tmpfs_unlink(&mnt, NULL, "big") == 0 && give_ways == 0);
     tmpfs_put(&mnt, f);
-    CHECK(give_ways == 3 && frames_in_use() == frames);
+    CHECK(give_ways == 4 && frames_in_use() == frames);
 
     tmpfs_put(&mnt, four_leaves("dst"));
     moved = make(NULL, "src", 0644);
@@ -1249,7 +1313,7 @@ static void give_way_per_leaf(void)
     at_give_way = find_moved;
     CHECK(tmpfs_rename(&mnt, NULL, "src", NULL, "dst") == 0);
     at_give_way = NULL;
-    CHECK(give_ways == 3 && moved_found == 3 && frames_in_use() == frames);
+    CHECK(give_ways == 4 && moved_found == 4 && frames_in_use() == frames);
     CHECK(look(NULL, "src") == NULL);
     CHECK(tmpfs_unlink(&mnt, NULL, "dst") == 0);
 }
@@ -1593,7 +1657,7 @@ static void judge(void)
  * group bits are still its mask: a judgement waits for the end. */
 static void half_a_change(void)
 {
-    uint32_t mode = judged->mode, flags = rights_begin(judged);
+    uint32_t mode = judged->mode, flags = attrs_begin(judged);
 
     CHECK(judged->acl.access.count == 0);
     judged->mode = mode | 0020u;
@@ -1601,7 +1665,7 @@ static void half_a_change(void)
     judge();
     CHECK(waited == 1);
     judged->mode = mode;
-    rights_end(judged, flags);
+    attrs_end(judged, flags);
     judge();
     CHECK(waited == 1);
 }
@@ -1613,7 +1677,8 @@ static void half_a_change(void)
  * alone at each place the judgement lets the change in, and at each place
  * such a change, or one of the mode and the group together, lets the
  * judgement in; and waits when it comes into the middle of a change, both at
- * its first store and at its last.
+ * its first store and at its last, of the change itself and of the one that
+ * then sets the change time.
  */
 static void walk_permission(void)
 {
@@ -1635,7 +1700,7 @@ static void walk_permission(void)
     for (i = 0; i < 4; i++) {
         waited = 0;
         change_list();
-        CHECK(waited == 2);
+        CHECK(waited == 4);
     }
     between = 0;
     half_a_change();
@@ -1648,7 +1713,7 @@ static void walk_permission(void)
     between = judge;
     CHECK(tmpfs_setattr(&mnt, judged, VFS_SET_MODE | VFS_SET_GID, &st) == 0);
     between = 0;
-    CHECK(waited == 2);
+    CHECK(waited == 4);
     CHECK(let == 0);
     tmpfs_put(&mnt, judged);
     CHECK(tmpfs_unlink(&mnt, NULL, "judged") == 0);
@@ -1660,8 +1725,9 @@ static void walk_permission(void)
  * table's and a mapping's; a page the memory has already is given in place
  * of the caller's frame, which goes back; a page past the last one a file in
  * memory may have is 0, its frame given back; and a page not named is left
- * alone. A look at the run (`shmem_resident_run`) finds the same pages, and
- * none in a leaf the table does not have.
+ * alone. A loan of the run (`shmem_lend_run`) finds the same pages, each with
+ * one reference more, and none in a leaf the table does not have or, when the
+ * size is asked for, past the size.
  */
 static void adopted_run(void)
 {
@@ -1670,6 +1736,7 @@ static void adopted_run(void)
     uint32_t i, first = SHMEM_LEAF - 2u;
 
     k_memset(&sh, 0, sizeof(sh));
+    shmem_init(&sh);
     had = alloc_user_frame();
     CHECK(shmem_adopt(&sh, first + 1u, had) == had && refs[frame_index(had)] == 2);
     free_frame(had);
@@ -1683,9 +1750,16 @@ static void adopted_run(void)
     CHECK(refs[frame_index(had)] == 2 && refs[frame_index(frame[1])] == 0);
     CHECK(refs[frame_index(frame[2])] == 1 && shmem_resident(&sh, first + 2u) == 0);
     CHECK(shmem_resident(&sh, first + 3u) == frame[3]);
-    CHECK(shmem_resident_run(&sh, first - 1u, 6, seen) == 0x16u && seen[0] == 0);
+    CHECK(shmem_lend_run(&sh, first - 1u, 6, 0, seen) == 0x16u && seen[0] == 0);
     CHECK(seen[1] == frame[0] && seen[2] == had && seen[3] == 0 && seen[4] == frame[3]);
-    CHECK(shmem_resident_run(&sh, 2u * SHMEM_LEAF - 1u, 2, seen) == 0 && seen[1] == 0);
+    CHECK(refs[frame_index(frame[0])] == 3 && refs[frame_index(had)] == 3);
+    free_frame(frame[0]);
+    free_frame(had);
+    free_frame(frame[3]);
+    shmem_size_set(&sh, (uint64_t)(first + 1u) * PAGE_SIZE);
+    CHECK(shmem_lend_run(&sh, first - 1u, 6, 1, seen) == 0x2u && seen[2] == 0);
+    free_frame(frame[0]);
+    CHECK(shmem_lend_run(&sh, 2u * SHMEM_LEAF - 1u, 2, 0, seen) == 0 && seen[1] == 0);
     phys[0] = alloc_user_frame();
     phys[1] = frame[2];
     frame_ref_some(phys, 2u, 1);

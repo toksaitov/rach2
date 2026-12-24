@@ -50,11 +50,12 @@
  * getsockopt of SO_PEERPIDFD reserves its descriptor as accept does, and one
  * whose copy fails leaves neither it nor the pidfd. A datagram send that finds
  * its peer's queue full and does not wait, or waits no longer, has the next
- * receive wake the sender's pollers once, though none of them polled. Each
- * row ends with nothing allocated. A pipe's sleeping lock is the kernel's
- * (`fs/sleeplock.c`). The sibling runs as the row's own process, which that
- * lock takes for its holder, so a sibling would take a pipe's lock that the
- * sleeping call holds without waiting; no row has it take one. Where the
+ * receive wake the sender's pollers once, though none of them polled. The
+ * pollers of a datagram's sender are told of room whenever the message is
+ * freed. Each row ends with nothing allocated. A pipe's sleeping lock is the
+ * kernel's (`fs/sleeplock.c`). The sibling runs as the row's own process, which
+ * that lock takes for its holder, so a sibling would take a pipe's lock that
+ * the sleeping call holds without waiting; no row has it take one. Where the
  * row's own thread sleeps in a socket's wait, a row's `own_wait` moves the
  * model's clock, queues bytes or has a sibling take the signal, and the
  * deadline each wait arms is kept, so that the rows of SO_RCVTIMEO and
@@ -458,38 +459,10 @@ int vm_prefault_range(uintptr_t addr, uintptr_t len, int write)
     return 1;
 }
 
-/**
- * `arch_user_copy` over the model: the pages of the user end are touched in
- * order, and one that is not present for the access faults and is brought
- * in as the page fault handler would bring it in (`vm_prefault_range`).
- * Returns the bytes not copied from the first page the fault cannot serve,
- * or 0.
- */
-size_t arch_user_copy(void *dst, const void *src, size_t n)
-{
-    uintptr_t d = (uintptr_t)dst;
-    int write = d >= USER_BASE && d - USER_BASE < sizeof(memory);
-    uintptr_t user = write ? d : (uintptr_t)src;
-    size_t done = 0;
-
-    while (done < n) {
-        size_t room = PAGE_SIZE - ((user + done) & (PAGE_SIZE - 1u));
-        size_t chunk = n - done < room ? n - done : room;
-
-        if (!vm_resident(user + done, chunk, write) &&
-            !vm_prefault_range(user + done, chunk, write)) {
-            return n - done;
-        }
-        k_memcpy((char *)dst + done, (const char *)src + done, chunk);
-        done += chunk;
-    }
-    return 0;
-}
-
 /** Whether every page of [addr, addr + len) is present, with no sleep: 1,
  * or 0 for a page outside the model or not present, which the caller then
  * brings in (`vm_prefault_range`). */
-int vm_resident(uintptr_t addr, uintptr_t len, int write)
+static int user_present(uintptr_t addr, uintptr_t len, int write)
 {
     uint32_t page, last;
 
@@ -510,12 +483,40 @@ int vm_resident(uintptr_t addr, uintptr_t len, int write)
     return 1;
 }
 
+/**
+ * `arch_user_copy` over the model: the pages of the user end are touched in
+ * order, and one that is not present for the access faults and is brought
+ * in as the page fault handler would bring it in (`vm_prefault_range`).
+ * Returns the bytes not copied from the first page the fault cannot serve,
+ * or 0.
+ */
+size_t arch_user_copy(void *dst, const void *src, size_t n)
+{
+    uintptr_t d = (uintptr_t)dst;
+    int write = d >= USER_BASE && d - USER_BASE < sizeof(memory);
+    uintptr_t user = write ? d : (uintptr_t)src;
+    size_t done = 0;
+
+    while (done < n) {
+        size_t room = PAGE_SIZE - ((user + done) & (PAGE_SIZE - 1u));
+        size_t chunk = n - done < room ? n - done : room;
+
+        if (!user_present(user + done, chunk, write) &&
+            !vm_prefault_range(user + done, chunk, write)) {
+            return n - done;
+        }
+        k_memcpy((char *)dst + done, (const char *)src + done, chunk);
+        done += chunk;
+    }
+    return 0;
+}
+
 /** Bring in the user page of [addr, addr + len) for an access of the helpers
  * below: 1, or 0 when its fault cannot be served, or may not be, with the
  * thread's `user_nofault` set. */
 static int user_touch(uintptr_t addr, size_t len, int write)
 {
-    return vm_resident(addr, len, write) ||
+    return user_present(addr, len, write) ||
            (!current_proc->user_nofault && vm_prefault_range(addr, len, write));
 }
 
@@ -858,6 +859,15 @@ void wq_wake(wait_queue_t *wq, uint32_t kinds)
     }
 }
 
+/** A wake of the pollers alone, which the parked sibling sleeps through. */
+void wq_wake_pollers(wait_queue_t *wq, uint32_t kinds)
+{
+    uint32_t wakes = parked_wakes;
+
+    wq_wake(wq, kinds);
+    parked_wakes = wakes;
+}
+
 /** A wake from a record's function, which the model makes as any other. */
 void wq_wake_nested(wait_queue_t *wq, uint32_t kinds, unsigned int nest, uint64_t *cpus)
 {
@@ -1186,7 +1196,7 @@ int32_t fs_socket_lookup(const char *path, struct vfs_ref *ref, uint32_t *ino)
 }
 
 /** Let go of the hold `fs_socket_lookup` gave. */
-void vfs_ref_release(struct vfs_ref *ref)
+void fs_socket_release(struct vfs_ref *ref)
 {
     files_found--;
     ref->mnt = NULL;
@@ -2671,6 +2681,109 @@ static void edge_row(int type)
     end_row("edge");
 }
 
+/* The bytes of the receiver's name at AT(1, 0) in the rows of a datagram's
+ * edges, or 0 for a sender connected to it. */
+static uint32_t edge_len;
+
+/** Send a byte from the sender the row watches, on 1, as the row has it send,
+ * or by the receiver's name from the other one, on 2. */
+static int32_t send_byte(int fd)
+{
+    uint32_t len = fd == 2 ? abstract_at(AT(1, 0), "sink") : edge_len;
+
+    return unix_sendto(fd_at(fd), AT(2, 0), 1, MSG_DONTWAIT, len ? AT(1, 0) : 0, len);
+}
+
+/** Receive a byte on 0, and whether there was one. */
+static int take_byte(void)
+{
+    return unix_recvfrom(fd_at(0), AT(3, 0), 1, MSG_DONTWAIT, 0, 0) == 1;
+}
+
+/** The edges of a queue that was never full: one at each receive of the
+ * sender's datagram, and none at a send or a receive of another's. */
+static void edges_of_receives(void)
+{
+    int i;
+
+    for (i = 1; i <= 3; i++) {
+        check(send_byte(1) == 1 && edges == (uint32_t)i - 1u, "datagram edge: a send gives none");
+        check(take_byte() && edges == (uint32_t)i,
+              "each receive of a datagram gives its sender's epoll one edge for room");
+    }
+    check(send_byte(2) == 1 && take_byte() && edges == 3,
+          "a receive of another's datagram gives it none");
+}
+
+/** The edges of a queue full of another's datagrams, and of one that the
+ * sender filled itself. */
+static void edges_of_refusals(void)
+{
+    const struct unix_sock *s = sock_at(1);
+    int i;
+
+    for (edges = 0, i = 0; i < 1024 && send_byte(2) == 1; i++) {
+    }
+    check(i < 1024 && edges == 0 && send_byte(1) == -EAGAIN && edges == 1,
+          "a send that a queue full of another's datagrams refuses gives it one");
+    check(take_byte() && edges == (edge_len ? 1u : 2u) && send_byte(1) == 1,
+          "the room after that gives one to a connected sender alone");
+    while (take_byte()) {
+    }
+    for (edges = 0, i = 0; i < 1024 && send_byte(1) == 1; i++) {
+    }
+    check(i < 1024 && edges == 0, "a queue the socket filled itself gives none at the refusal");
+    sock_at(1)->full_due = 0;
+    while (take_byte() && edges == 0) {
+    }
+    check(s->sent * 4u <= s->sndbuf && s->sent > 0,
+          "nor its receives, until at most a quarter of the buffer is on it");
+}
+
+/**
+ * An edge-triggered epoll on a datagram socket, connected or with `named`
+ * one that names its receiver, is told of room each time a message of that
+ * socket is freed, as on Linux 6.18: by a receive though the queue was never
+ * full, by a send that the queue, full of another's messages, refuses, and by
+ * the receiver's close. It is told of no other sender's message, nor while
+ * more than a quarter of the socket's buffer is on queues, as after it filled
+ * one itself; and a thread asleep on the sender's queue for data sleeps
+ * through each. A sender may close before its message is received.
+ */
+static void dgram_edge_row(int named)
+{
+    static struct wq_waiter reg;
+    uint32_t len;
+
+    setup();
+    check(unix_socket(SOCK_DGRAM, 0, 0) == 0 && unix_socket(SOCK_DGRAM, 0, 0) == 1 &&
+              unix_socket(SOCK_DGRAM, 0, 0) == 2,
+          "datagram edge: a receiver and two senders");
+    len = abstract_at(AT(1, 0), "sink");
+    edge_len = named ? len : 0;
+    check(unix_bind(fd_at(0), AT(1, 0), len) == 0 &&
+              (named || unix_connect(fd_at(1), AT(1, 0), len) == 0),
+          "datagram edge: the receiver has a name");
+    set_bytes(AT(2, 0), "e");
+    k_memset(&reg, 0, sizeof(reg));
+    reg.func = edge_wake;
+    edges = 0;
+    wq_entry_add(&sock_at(1)->wq, &reg);
+    parked_on = &sock_at(1)->wq;
+    parked_wakes = 0;
+    edges_of_receives();
+    edges_of_refusals();
+    edges = 0;
+    check(do_close(0) == 0 && edges >= 1, "the receiver's close gives one for the datagrams left");
+    check(parked_wakes == (named ? 0u : 1u), "no thread asleep for data is woken for room");
+    parked_on = NULL;
+    wq_entry_remove(&reg);
+    check(unix_socket(SOCK_DGRAM, 0, 0) == 0 && unix_bind(fd_at(0), AT(1, 0), len) == 0 &&
+              send_byte(2) == 1 && do_close(2) == 0 && take_byte(),
+          "a datagram is received after its sender has closed");
+    end_row("datagram edge");
+}
+
 /** Set up the process and its shared table, and run every row; 0 when
  * each passes, 1 otherwise. */
 int main(int argc, char **argv)
@@ -2736,6 +2849,8 @@ int main(int argc, char **argv)
     room_row(1);
     edge_row(SOCK_STREAM);
     edge_row(SOCK_SEQPACKET);
+    dgram_edge_row(0);
+    dgram_edge_row(1);
     dprintf(1, "unix-hosttest: result: %s: %d failures\n", failures ? "fail" : "pass", failures);
     return failures ? 1 : 0;
 }

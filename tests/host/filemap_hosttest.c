@@ -5,7 +5,7 @@
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/kirq_none.c
  * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/bkl_held.c
- * host-deps: tests/host/compat/reclaim_none.c
+ * host-deps: tests/host/compat/reclaim_none.c tests/host/compat/rcu_none.c
  * host-deps: tests/host/compat/psi_none.c tests/host/compat/overlay_none.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
  *
@@ -163,11 +163,19 @@ void shmem_free_yielding(struct shmem *sh)
     shmem_frees++;
 }
 
+/* The file whose mapping's description goes in `unlocked_release_rows`, and
+ * whether its record was gone from the buckets by then. */
+static struct open_file *ends_ofd;
+static int ends_mapped;
+
 /** Count the release of a mapped file's descriptor. */
 void fd_release_backing(fd_entry_t *e)
 {
     fd_ofd_unref(e->ofd);
     backing_releases++;
+    if (ends_ofd) {
+        ends_mapped = filemap_disk_mapped(ends_ofd->vmnt, ends_ofd->ino);
+    }
 }
 
 /** No mount is locked for a release. */
@@ -216,16 +224,13 @@ static uint64_t model_size = 2 * PAGE_SIZE;
 static int disk_writes, disk_error;
 static uint8_t disk_bytes[PAGE_SIZE];
 static struct vm_file *model_dead;
-/* Whether the leaf of the file's pages that a page goes in exists. */
-static int model_leaf;
 /* What another thread does once the file's lock is let go, run once: a
  * fault that waited for the lock, or a release that runs meanwhile. */
 static void (*model_unlock_hook)(void);
 /* The lookups of the file's pages and those made under the file's lock;
- * the additions, those made under both the file's lock and the big lock,
- * and those under the file's lock alone; the references taken; and the
- * reads of the file. */
-static int lookups, lookups_locked, adopts, adopts_locked, adopts_file, refs, reads;
+ * the additions, and those made under the file's lock alone; the references
+ * taken; and the reads of the file. */
+static int lookups, lookups_locked, adopts, adopts_file, refs, reads;
 static int adopt_runs;
 /* Whether the page cache has the page, and its reads and stores. */
 static int model_cached, cache_reads, cache_stores;
@@ -238,6 +243,17 @@ extern int bkl_host_takes;
 uintptr_t alloc_user_frame(void)
 {
     return MODEL_FRAME;
+}
+
+/* The type of the model's mounts, whose files are written with no big lock,
+ * as ext2's are. */
+static const struct vfs_type model_type = {.name = "model", .writes_unlocked = 1};
+
+/** An empty mount of the model's type. */
+static void model_mount(struct vfs_mount *mnt)
+{
+    k_memset(mnt, 0, sizeof(*mnt));
+    mnt->type = &model_type;
 }
 
 /** Take the file's lock. */
@@ -373,7 +389,7 @@ int vfs_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
 }
 
 /** The frame in the file's pages, counted with the locks it was found under. */
-uintptr_t shmem_resident(const struct shmem *sh, uint32_t pgoff)
+uintptr_t shmem_resident(struct shmem *sh, uint32_t pgoff)
 {
     (void)sh;
     (void)pgoff;
@@ -382,24 +398,45 @@ uintptr_t shmem_resident(const struct shmem *sh, uint32_t pgoff)
     return model_page;
 }
 
-/** `shmem_resident` of each page. */
-uint32_t shmem_resident_run(const struct shmem *sh, uint32_t first, uint32_t count, uintptr_t *phys)
+/** `shmem_resident` of each page, with a reference for the mapping. */
+uint32_t shmem_lend_run(struct shmem *sh, uint32_t first, uint32_t count, int sized,
+                        uintptr_t *phys)
 {
     uint32_t i, have = 0;
 
+    (void)sized;
     for (i = 0; i < count; i++) {
         phys[i] = shmem_resident(sh, first + i);
         have |= (uint32_t)(phys[i] != 0) << i;
     }
+    frame_ref_some(phys, have, 1);
     return have;
 }
 
-/** Whether the page's leaf exists: `model_leaf`. */
-int shmem_has_leaf(const struct shmem *sh, uint32_t pgoff)
+/** Nothing: one thread needs no lock of the table's. */
+void shmem_init(struct shmem *sh)
 {
     (void)sh;
-    (void)pgoff;
-    return model_leaf;
+}
+
+/** Count a mapping that comes, or goes with `on` 0. */
+void shmem_map_count(struct shmem *sh, int on)
+{
+    sh->maps += on ? 1u : 0u - 1u;
+}
+
+/** Take the count of a writable mapping back. */
+void shmem_unmap_writable(struct shmem *sh)
+{
+    sh->writable--;
+}
+
+/** Fail the row: no file in memory is cut. */
+void paging_cut_spaces(struct vm_spaces *s, uint32_t first)
+{
+    (void)s;
+    (void)first;
+    check(0, "unexpected cut of a file in memory");
 }
 
 /** Add `phys` to the file's pages, counted with the locks held. */
@@ -408,7 +445,6 @@ uintptr_t shmem_adopt(struct shmem *sh, uint32_t pgoff, uintptr_t phys)
     (void)sh;
     (void)pgoff;
     adopts++;
-    adopts_locked += file_locked > 0 && bkl_held();
     adopts_file += file_locked > 0 && !bkl_held();
     model_page = phys;
     return phys;
@@ -784,12 +820,17 @@ void klog(int level, const char *subsystem, const char *format, ...)
           "no log is made under a record's bitmap lock");
 }
 
-/** Not reached. */
+/* Whether the model's file backs a loop device. */
+static int model_loop;
+
+/** `model_loop`, which a mapping that may write the file asks under its
+ * lock. */
 int loop_backs(struct vfs_mount *mnt, void *node)
 {
     (void)mnt;
     (void)node;
-    return 0;
+    check(file_locked > 0, "a loop device is looked for under the file's lock");
+    return model_loop;
 }
 
 /* tmpfs's type, which no mount of the model has. */
@@ -817,22 +858,26 @@ static int model_pte_w;
 static uint32_t model_zaps;
 static int wrprotects, wrprotect_maps;
 
+/* The mappings of `clean_rows`, a shared one and a private one, for the walk
+ * below; NULL in the other rows. */
+static struct vm_file *walk_files[2];
+
 /**
  * The walk of a record's write-back list, under the file's lock, as paging.c
- * makes it: each mapping on `maps` whose file keeps the list `s` stands for
+ * makes it: each of `walk_files` whose file keeps the list `s` stands for
  * a region of four pages at 0x400000 that maps the file from page 0, and
  * each such region that maps one of the pages `first` to `end - 1` has its
  * entries made read-only and its space's count of zaps moved.
  */
 void paging_wrprotect_spaces(struct vm_spaces *s, uint32_t first, uint32_t end)
 {
-    struct filemap *m;
+    int i;
 
     check(file_locked > 0, "a write-back's walk runs under the file's lock");
     check(s != NULL && first < end, "a write-back walks its record's list over the pass's pages");
     wrprotects++;
-    for (m = maps; m; m = m->next) {
-        if (m->vf.wb_spaces == s && first < 4u) {
+    for (i = 0; i < 2; i++) {
+        if (walk_files[i] && walk_files[i]->wb_spaces == s && first < 4u) {
             wrprotect_maps++;
             model_zaps++;
             model_pte_w = 0;
@@ -865,10 +910,11 @@ int proc_in_syscall(void)
 }
 
 /** Not reached. */
-int shmem_get_page(struct shmem *sh, uint32_t pgoff, uintptr_t *phys)
+int shmem_get_page(struct shmem *sh, uint32_t pgoff, int sized, uintptr_t *phys)
 {
     (void)sh;
     (void)pgoff;
+    (void)sized;
     *phys = 0;
     return -ENOMEM;
 }
@@ -1089,7 +1135,7 @@ uint64_t tick_count(void)
 }
 
 /** The age of written stores, which no row reads. */
-void vfs_writeback_aged(const struct vfs_mount *mnt, uint64_t born)
+void vfs_writeback_aged(struct vfs_mount *mnt, uint64_t born)
 {
     (void)mnt;
     (void)born;
@@ -1150,6 +1196,13 @@ void vm_file_put(struct vm_file *f)
     }
 }
 
+/** Drop reclaim's reference, whose release, for kmmput, waits for the row's
+ * reap. */
+void mm_file_put_async(struct vm_file *f)
+{
+    vm_file_put(f);
+}
+
 /** Run queued releases, including those queued by another release. */
 void vm_file_reap(void)
 {
@@ -1179,8 +1232,10 @@ static int same(const char *s, const char *want)
  * which Linux's shmem_zero_setup gives its file (mm/shmem.c:5383-5389); no
  * entry and no description, so /proc/PID/maps names it by its path alone;
  * its own pages in memory; and an inode number of the mount of memfds, a new
- * one for each, where a mapped file has none. Each release takes it off the
- * list of mappings and gives back what it holds.
+ * one for each, where a mapped file has none. The list of mappings has the
+ * mapped file and never such memory, whose table counts its mapping. Each
+ * release gives back what the mapping holds, the file's leaves the list, and
+ * the memory's leaves the list as it is.
  */
 static void anon_shared_rows(void)
 {
@@ -1210,18 +1265,21 @@ static void anon_shared_rows(void)
     check(file->path == NULL && filemap_entry(file) != NULL && filemap_entry(file)->ofd == &ofd &&
               filemap_ofd(file) == &ofd && filemap_anon_ino(file) == 0u,
           "a mapped file keeps its descriptor's copy and no such number");
-    check(maps == (struct filemap *)file && maps->next == (struct filemap *)b &&
-              maps->next->next == (struct filemap *)a && maps->next->next->next == NULL,
-          "each is on the list of mappings");
+    check(maps == (struct filemap *)file && maps->next == NULL &&
+              ((struct filemap *)a)->pprev == NULL && ((struct filemap *)b)->pprev == NULL,
+          "the mapped file alone is on the list of mappings");
+    check(filemap_shmem(a)->maps == 1 && filemap_shmem(b)->maps == 1,
+          "and the table of shared anonymous memory counts its mapping");
     b->release(b);
     check(shmem_frees == 1 && backing_releases == 0 && maps == (struct filemap *)file &&
-              maps->next == (struct filemap *)a,
-          "a release of shared anonymous memory frees its pages and leaves the list");
+              maps->next == NULL,
+          "a release of shared anonymous memory frees its pages and not the list's");
     file->release(file);
-    check(shmem_frees == 1 && backing_releases == 1 && maps == (struct filemap *)a,
-          "a release of a mapped file gives its descriptor back");
+    check(shmem_frees == 1 && backing_releases == 1 && maps == NULL,
+          "a release of a mapped file gives its descriptor back and empties the list");
     a->release(a);
-    check(shmem_frees == 2 && maps == NULL, "and the last release empties the list");
+    check(shmem_frees == 2 && backing_releases == 1 && maps == NULL,
+          "and the last release frees the other memory's pages");
 }
 
 /**
@@ -1242,7 +1300,7 @@ static void disk_stores_rows(void)
     struct vfs_mount disk;
     fd_entry_t e7, e263, e263_read;
 
-    k_memset(&disk, 0, sizeof(disk));
+    model_mount(&disk);
     k_memset(&ofd7, 0, sizeof(ofd7));
     k_memset(&ofd263, 0, sizeof(ofd263));
     k_memset(&e7, 0, sizeof(e7));
@@ -1301,29 +1359,26 @@ static void cached_fault_row(struct vm_file *f)
     uintptr_t phys = 0;
 
     model_page = 0;
-    model_leaf = 1;
     model_cached = 1;
     k_memset(model_bytes, 0, sizeof(model_bytes));
     check(f->share(f, 1, &phys) == 0 && phys == MODEL_FRAME && reads == 2 && cache_reads == 3 &&
               cache_stores == 2 && model_bytes[0] == 0xa5 && model_bytes[PAGE_SIZE - 1] == 0xa5,
           "a cache hit supplies the page without a file read or another cache store");
-    check(model_page == MODEL_FRAME && adopts == 3 && adopts_file == 2 && bkl_host_takes == 0 &&
+    check(model_page == MODEL_FRAME && adopts == 3 && adopts_file == 3 && bkl_host_takes == 0 &&
               !bkl_held() && file_locked == 0,
-          "and adds it to the existing leaf under the file's lock alone");
+          "and adds it under the file's lock alone");
     model_cached = 0;
 }
 
 /** The pages around a fault's that only the cache has join the file's pages
- * in one run, under the file's lock alone where their leaf exists and under
- * the big lock too, taken once, where it must be made. */
+ * in one run, under the file's lock alone. */
 static void around_rows(struct vm_file *f)
 {
     uintptr_t phys[4];
 
     model_page = 0;
-    model_leaf = 1;
     model_cached = 1;
-    adopts = adopts_file = adopts_locked = adopt_runs = bkl_host_takes = refs = 0;
+    adopts = adopts_file = adopt_runs = bkl_host_takes = refs = 0;
     check(f->around(f, 0, 4, phys, 0) == 4 && phys[0] == MODEL_FRAME && phys[3] == MODEL_FRAME,
           "a fault finds the pages around its own in the cache");
     check(refs == 8, "each with a reference for the file's pages and one for the mapping");
@@ -1331,13 +1386,6 @@ static void around_rows(struct vm_file *f)
               file_locked == 0,
           "and adds them in one run under the file's lock alone");
     model_page = 0;
-    model_leaf = 0;
-    adopts = adopt_runs = 0;
-    check(f->around(f, 0, 4, phys, 0) == 4 && adopt_runs == 1 && adopts == 4 &&
-              adopts_locked == 4 && bkl_host_takes == 1 && !bkl_held() && file_locked == 0,
-          "and under the big lock too, taken once, where their leaf must be made");
-    model_page = 0;
-    model_leaf = 1;
     model_cached = 0;
     adopts = 0;
     check(f->around(f, 0, 4, phys, 0) == 0 && phys[0] == 0 && phys[3] == 0 && adopts == 0,
@@ -1387,19 +1435,13 @@ static void fault_rows(struct vm_file *f, struct vm_file *shared)
     bkl_host_takes = 0;
     check(f->share(f, 1, &phys) == 1 && phys == MODEL_FRAME && reads == 1 && model_bytes[0] == 0x5a,
           "a fault without the big lock reads a page that is not in memory");
-    check(adopts == 1 && adopts_locked == 1 && bkl_host_takes == 1 && !bkl_held() &&
-              file_locked == 0,
-          "and adds it, its leaf not yet made, to the file's pages under the file's lock and "
-          "the big lock, both given back");
+    check(adopts == 1 && adopts_file == 1 && bkl_host_takes == 0 && !bkl_held() && file_locked == 0,
+          "and adds it to the file's pages under the file's lock alone, given back");
     model_page = 0;
-    model_leaf = 1;
-    bkl_host_takes = 0;
     check(f->share(f, 0, &phys) == 1 && phys == MODEL_FRAME && reads == 2,
           "a fault reads another page that is not in memory");
-    check(adopts == 2 && adopts_file == 1 && bkl_host_takes == 0 && file_locked == 0,
-          "and adds it to a leaf that exists under the file's lock alone");
-    model_leaf = 0;
-    bkl_host_takes = 0;
+    check(adopts == 2 && adopts_file == 2 && bkl_host_takes == 0 && file_locked == 0,
+          "and adds it in the same way");
     lookups = 0;
     lookups_locked = 0;
     check(shared->share(shared, 1, &phys) == 0 && phys == MODEL_FRAME && refs == 1 && reads == 2,
@@ -1415,11 +1457,9 @@ static void fault_rows(struct vm_file *f, struct vm_file *shared)
 /**
  * Which mappings' faults run without the big lock (`unlocked`): a regular
  * file's of a type that reads without it, as ext2's do, private or shared,
- * and no other type's, nor a file in memory's; and how such a fault reaches
+ * and a file in memory's, and no other type's; and how such a fault reaches
  * a disk file's pages (`filemap_disk_page`). A page not in memory is read
- * under the file's lock and joins the file's pages under the big lock too
- * when its leaf must be made, since readers under the big lock alone walk
- * the table's arrays, and under the file's lock alone when the leaf exists,
+ * under the file's lock and joins the file's pages under that lock alone,
  * as Linux's __filemap_add_folio takes only the mapping's own lock
  * (mm/filemap.c:842-950); a page in memory is lent under the file's lock
  * alone, as Linux's filemap_fault finds and locks a folio with no global
@@ -1434,8 +1474,8 @@ static void unlocked_rows(void)
     fd_entry_t e, e_other;
     struct vm_file *f, *shared, *g, *mem;
 
-    k_memset(&disk, 0, sizeof(disk));
-    k_memset(&other, 0, sizeof(other));
+    model_mount(&disk);
+    model_mount(&other);
     k_memset(&ofd, 0, sizeof(ofd));
     k_memset(&ofd_other, 0, sizeof(ofd_other));
     k_memset(&e, 0, sizeof(e));
@@ -1453,7 +1493,7 @@ static void unlocked_rows(void)
     f = filemap_private(&e, NULL, 1);
     shared = filemap_disk_shared(&e);
     g = filemap_new(&e_other);
-    mem = filemap_shared(&e, &sh);
+    mem = filemap_shared(&e, &sh, 0);
     check(f && shared && g && mem, "each mapping is made");
     if (!f || !shared || !g || !mem) {
         return;
@@ -1462,7 +1502,8 @@ static void unlocked_rows(void)
           "a private and a shared mapping of a type that reads without the big lock run "
           "their faults without it");
     check(!g->unlocked, "a mapping of another type runs its faults under it");
-    check(!mem->unlocked, "and so does a mapping of a file in memory");
+    check(mem->unlocked && mem->ends_unlocked && sh.maps == 1,
+          "a mapping of a file in memory runs its faults and its release without it");
 
     fault_rows(f, shared);
 
@@ -1599,7 +1640,7 @@ static void wait_rows(void)
     struct vm_file *f;
     fd_entry_t e;
 
-    k_memset(&disk, 0, sizeof(disk));
+    model_mount(&disk);
     k_memset(&ofd, 0, sizeof(ofd));
     k_memset(&e, 0, sizeof(e));
     reads_free.reads_unlocked = 1;
@@ -1660,7 +1701,7 @@ static void reclaim_rows(void)
     uint8_t buf[16];
     int freed;
 
-    k_memset(&disk, 0, sizeof(disk));
+    model_mount(&disk);
     k_memset(&ofd, 0, sizeof(ofd));
     k_memset(&e, 0, sizeof(e));
     ofd.vmnt = &disk;
@@ -1708,7 +1749,7 @@ static void truncated_record_row(void)
     struct open_file ofd;
     fd_entry_t e;
 
-    k_memset(&disk, 0, sizeof(disk));
+    model_mount(&disk);
     k_memset(&ofd, 0, sizeof(ofd));
     k_memset(&e, 0, sizeof(e));
     ofd.vmnt = &disk;
@@ -1775,7 +1816,7 @@ static void writeback_retry_rows(void)
     struct dshare *ds;
     int freed, released;
 
-    k_memset(&mnt, 0, sizeof(mnt));
+    model_mount(&mnt);
     k_memset(&ofd, 0, sizeof(ofd));
     f = writeback_file(&mnt, &ofd);
     if (!f) {
@@ -1811,7 +1852,7 @@ static void writeback_release_rows(void)
     struct vm_file *f;
     extern unsigned long kheap_host_largest;
 
-    k_memset(&mnt, 0, sizeof(mnt));
+    model_mount(&mnt);
     k_memset(&ofd, 0, sizeof(ofd));
     f = writeback_file(&mnt, &ofd);
     if (!f) {
@@ -1831,7 +1872,7 @@ static void writeback_release_rows(void)
     vm_file_put(f);
     check(filemap_sync_file(&ofd) == 0 && disk_writes == 1 && disk_bytes[0] == 0x65,
           "fsync writes a queued writer's stores without waiting for its release");
-    check(model_dead == f && maps == (struct filemap *)f && record_of(f)->ndirty == 0,
+    check(model_dead == f && !f->dead && record_of(f)->ndirty == 0,
           "and leaves the release queued and the page clean while the writer lives");
     vm_file_reap();
     check(!maps && !model_dead && dshare_count == 0 && disk_writes == 1,
@@ -1855,7 +1896,7 @@ static void writeback_late_put_rows(void)
     struct open_file ofd;
     struct vm_file *f;
 
-    k_memset(&mnt, 0, sizeof(mnt));
+    model_mount(&mnt);
     k_memset(&ofd, 0, sizeof(ofd));
     f = writeback_file(&mnt, &ofd);
     if (!f) {
@@ -1907,7 +1948,7 @@ static void writeback_bounded_rows(void)
     struct vm_file *f;
     int holds = backing_holds;
 
-    k_memset(&mnt, 0, sizeof(mnt));
+    model_mount(&mnt);
     k_memset(&ofd, 0, sizeof(ofd));
     f = writeback_file(&mnt, &ofd);
     if (!f) {
@@ -1939,7 +1980,7 @@ static void writeback_sync_retry_rows(void)
     struct vm_file *f;
     int released;
 
-    k_memset(&mnt, 0, sizeof(mnt));
+    model_mount(&mnt);
     k_memset(&ofd, 0, sizeof(ofd));
     k_memset(&between, 0, sizeof(between));
     k_memset(&after, 0, sizeof(after));
@@ -1958,7 +1999,7 @@ static void writeback_sync_retry_rows(void)
     disk_error = 0;
     filemap_sync_all();
     check(!maps && !model_dead && backing_releases == released + 1 && disk_bytes[0] == 0x65 &&
-              dshare_count == 0 && !dshare_of(&mnt, ofd.ino) && writers_open() == 0 &&
+              dshare_count == 0 && !filemap_disk_mapped(&mnt, ofd.ino) && writers_open() == 0 &&
               mount_enters == 0 && entered_mount == &mnt,
           "a successful sync(2) frees the kept pages, the writer and the file's record, inside "
           "the mount");
@@ -2015,7 +2056,7 @@ static void msync_retry_rows(void)
     struct dshare *ds;
     int rc;
 
-    k_memset(&mnt, 0, sizeof(mnt));
+    model_mount(&mnt);
     k_memset(&ofd, 0, sizeof(ofd));
     k_memset(&ofd2, 0, sizeof(ofd2));
     k_memset(&ofd3, 0, sizeof(ofd3));
@@ -2055,8 +2096,7 @@ static void msync_retry_rows(void)
     check(model_fsync(&early) == 0, "once");
     check(model_syncfs(&early) == -EIO, "and its syncfs is told");
     check(model_syncfs(&early) == 0, "once");
-    check(maps == (struct filemap *)g && !maps->next && !ds->wr_handle && ds->ndirty == 0 &&
-              writers_open() == 0,
+    check(ds->users == 1 && !ds->wr_handle && ds->ndirty == 0 && writers_open() == 0,
           "the retry cleaned the page and let the record's writer go");
     h = second_mapping(&ofd, &ofd3, 1);
     check(h && h->mkwrite(h, 0, model_page) == 0, "a new writable mapping stores again");
@@ -2115,7 +2155,7 @@ static void release_order_rows(void)
     struct dshare *ds;
     int freed, released;
 
-    k_memset(&mnt, 0, sizeof(mnt));
+    model_mount(&mnt);
     k_memset(&ofd, 0, sizeof(ofd));
     f = writeback_file(&mnt, &ofd);
     if (!f) {
@@ -2162,7 +2202,7 @@ static void sync_order_rows(void)
     struct dshare *ds;
     int freed, released;
 
-    k_memset(&mnt, 0, sizeof(mnt));
+    model_mount(&mnt);
     k_memset(&ofd, 0, sizeof(ofd));
     f = writeback_file(&mnt, &ofd);
     if (!f) {
@@ -2215,7 +2255,7 @@ static void retry_rows(void)
     int kind, freed, released;
 
     for (kind = 0; kind < RETRIES; kind++) {
-        k_memset(&mnt, 0, sizeof(mnt));
+        model_mount(&mnt);
         k_memset(&ofd, 0, sizeof(ofd));
         k_memset(&own, 0, sizeof(own));
         f = writeback_file(&mnt, &ofd);
@@ -2274,7 +2314,7 @@ static void refusal_retry(void)
     struct dshare *ds;
     uint32_t i;
 
-    k_memset(&mnt, 0, sizeof(mnt));
+    model_mount(&mnt);
     k_memset(&ofd, 0, sizeof(ofd));
     f = writeback_file(&mnt, &ofd);
     if (!f) {
@@ -2312,7 +2352,7 @@ static void truncate_rows(void)
     struct dshare *ds;
     int released;
 
-    k_memset(&mnt, 0, sizeof(mnt));
+    model_mount(&mnt);
     k_memset(&ofd, 0, sizeof(ofd));
     f = writeback_file(&mnt, &ofd);
     if (!f) {
@@ -2348,7 +2388,7 @@ static void written_copy_rows(void)
     uint8_t buf[16];
     int before;
 
-    k_memset(&mnt, 0, sizeof(mnt));
+    model_mount(&mnt);
     k_memset(&ofd, 0, sizeof(ofd));
     f = writeback_file(&mnt, &ofd);
     if (!f) {
@@ -2380,7 +2420,7 @@ static void gone_rows(void)
     struct vm_file *f;
     int released;
 
-    k_memset(&mnt, 0, sizeof(mnt));
+    model_mount(&mnt);
     k_memset(&ofd, 0, sizeof(ofd));
     f = writeback_file(&mnt, &ofd);
     if (!f) {
@@ -2414,8 +2454,8 @@ static void unmount_rows(void)
     int fail;
 
     for (fail = 0; fail < 2; fail++) {
-        k_memset(&mnt, 0, sizeof(mnt));
-        k_memset(&other, 0, sizeof(other));
+        model_mount(&mnt);
+        model_mount(&other);
         k_memset(&ofd, 0, sizeof(ofd));
         f = writeback_file(&mnt, &ofd);
         if (!f) {
@@ -2456,8 +2496,8 @@ static void remount_rows(void)
     struct vm_file *f;
     struct dshare *ds;
 
-    k_memset(&mnt, 0, sizeof(mnt));
-    k_memset(&other, 0, sizeof(other));
+    model_mount(&mnt);
+    model_mount(&other);
     k_memset(&ofd, 0, sizeof(ofd));
     f = writeback_file(&mnt, &ofd);
     if (!f) {
@@ -2498,7 +2538,7 @@ static void evict_rows(void)
     void *node;
     int other;
 
-    k_memset(&mnt, 0, sizeof(mnt));
+    model_mount(&mnt);
     k_memset(&ofd, 0, sizeof(ofd));
     f = writeback_file(&mnt, &ofd);
     if (!f) {
@@ -2561,7 +2601,7 @@ static void evict_in_pass_row(void)
     struct vfs_ref other;
     struct vm_file *f;
 
-    k_memset(&mnt, 0, sizeof(mnt));
+    model_mount(&mnt);
     k_memset(&ofd, 0, sizeof(ofd));
     f = writeback_file(&mnt, &ofd);
     if (!f) {
@@ -2602,8 +2642,8 @@ static void bind_rows(void)
     fd_entry_t e;
     int released;
 
-    k_memset(&base, 0, sizeof(base));
-    k_memset(&bind, 0, sizeof(bind));
+    model_mount(&base);
+    model_mount(&bind);
     k_memset(&ofd, 0, sizeof(ofd));
     bind.bind_of = &base;
     f = writeback_file(&bind, &ofd);
@@ -2669,7 +2709,7 @@ static void two_pass_rows(void)
     struct vm_file *f, *g;
     fd_entry_t e;
 
-    k_memset(&mnt, 0, sizeof(mnt));
+    model_mount(&mnt);
     k_memset(&ofd, 0, sizeof(ofd));
     k_memset(&other, 0, sizeof(other));
     k_memset(&watch, 0, sizeof(watch));
@@ -2713,6 +2753,142 @@ static void two_pass_rows(void)
           "the two files' releases write their pages and leave no writer");
 }
 
+/** A shared mapping of the file `ino` of `mnt` through `ofd`, open for
+ * writing, with its page 0 stored to; NULL when it cannot be made. */
+static struct vm_file *stored_file(struct vfs_mount *mnt, struct open_file *ofd, uint64_t ino)
+{
+    struct vm_file *f = writeback_file(mnt, ofd);
+
+    if (f) { /* the file's number is `writeback_file`'s: map the one asked for */
+        fd_entry_t e = ((struct filemap *)f)->entry;
+
+        vm_file_put(f);
+        vm_file_reap();
+        ofd->ino = ino;
+        f = filemap_disk_shared(&e);
+    }
+    if (f) {
+        record_of(f)->sh.npages = 1;
+        check(f->mkwrite(f, 0, model_page) == 0, "the file's page is stored to");
+    }
+    return f;
+}
+
+/**
+ * A disk file's mapping is made, stored to and released without the big
+ * lock where the file's type writes without it, and its write-back takes
+ * the lock where the type does not. The record leaves its bucket before the
+ * mapping lets its description go, after which a new file may have the inode
+ * number: were it found then, the new file would map the old one's pages.
+ */
+static void unlocked_release_rows(void)
+{
+    static const struct vfs_type needs = {.name = "needs"};
+    struct vfs_mount mnt;
+    struct open_file ofd;
+    struct vm_file *f;
+    int i;
+
+    for (i = 0; i < 2; i++) {
+        model_mount(&mnt);
+        mnt.type = i ? &needs : &model_type;
+        k_memset(&ofd, 0, sizeof(ofd));
+        bkl_host_free = 1;
+        bkl_host_takes = 0;
+        f = writeback_file(&mnt, &ofd);
+        if (!f) {
+            bkl_host_free = 0;
+            return;
+        }
+        check(f->ends_unlocked, "a disk file's mapping is released without the big lock");
+        check(bkl_host_takes == i, i ? "a type that needs the big lock opens the writer under it"
+                                     : "a mapping of ext2's is made without the big lock");
+        ends_ofd = &ofd;
+        ends_mapped = -1;
+        bkl_host_takes = 0;
+        vm_file_put(f);
+        vm_file_reap();
+        check(disk_bytes[0] == 0x65 && !bkl_held() && file_locked == 0 &&
+                  (i ? bkl_host_takes > 0 : bkl_host_takes == 0),
+              i ? "and its pages are written back and its writer released under it"
+                : "and written back and released without it");
+        check(ends_mapped == 0, "the record is not found once the description goes");
+        ends_ofd = NULL;
+        bkl_host_free = 0;
+    }
+}
+
+/** A file that backs a loop device is not mapped for writing, asked under
+ * the file's lock, and the refusal leaves no record; a mapping counts as one
+ * the attach of a device finds, a shared one alone. */
+static void loop_rows(void)
+{
+    struct vfs_mount mnt;
+    struct open_file ofd;
+    struct vm_file *f;
+    fd_entry_t e;
+
+    model_mount(&mnt);
+    k_memset(&ofd, 0, sizeof(ofd));
+    k_memset(&e, 0, sizeof(e));
+    ofd.vmnt = &mnt;
+    ofd.ino = 21;
+    e.type = FD_TYPE_FILE;
+    e.flags = FD_FLAG_READ | FD_FLAG_WRITE;
+    e.ofd = &ofd;
+    model_loop = 1;
+    f = filemap_disk_shared(&e);
+    check(!f && dshare_count == 0 && writers_open() == 0 && node_holds == 0 &&
+              !filemap_disk_stores(&mnt, 21),
+          "a loop device's file is not mapped for writing, and no record is left");
+    model_loop = 0;
+    f = filemap_private(&e, NULL, 1);
+    check(f && filemap_disk_mapped(&mnt, 21) && !filemap_disk_shared_mapped(&mnt, 21),
+          "a private mapping keeps no device off its file");
+    if (f) {
+        vm_file_put(f);
+    }
+    e.flags = FD_FLAG_READ;
+    f = filemap_disk_shared(&e);
+    check(f && filemap_disk_shared_mapped(&mnt, 21), "a shared one does");
+    if (f) {
+        vm_file_put(f);
+    }
+    vm_file_reap();
+    check(dshare_count == 0 && !filemap_disk_shared_mapped(&mnt, 21), "until it goes");
+}
+
+/** sync(2) reaches every record of a bucket, those after one that leaves the
+ * bucket as its pass ends among them. */
+static void walk_rows(void)
+{
+    struct vfs_mount mnt;
+    struct open_file ofd[3];
+    struct vm_file *f;
+    int i;
+
+    model_mount(&mnt);
+    k_memset(ofd, 0, sizeof(ofd));
+    for (i = 0; i < 3; i++) {
+        disk_error = 0;
+        f = stored_file(&mnt, &ofd[i], 7 + (uint64_t)i * DSHARE_BUCKETS);
+        disk_error = -EIO;
+        if (f) {
+            vm_file_put(f);
+        }
+        vm_file_reap();
+    }
+    disk_error = 0;
+    disk_writes = 0;
+    check(dshare_count == 3 && writers_open() == 3, "three files' last write-backs fail");
+    filemap_sync_all();
+    check(disk_writes == 3 && dshare_count == 0 && writers_open() == 0 && node_holds == 0,
+          "the next sync writes all three and lets their records go");
+    for (i = 0; i < 3; i++) {
+        (void)model_fsync(&ofd[i]);
+    }
+}
+
 /** Stores beyond EOF are zeroed before a later growth can expose them. */
 static void writeback_tail_rows(void)
 {
@@ -2720,7 +2896,7 @@ static void writeback_tail_rows(void)
     struct open_file ofd;
     struct vm_file *f;
 
-    k_memset(&mnt, 0, sizeof(mnt));
+    model_mount(&mnt);
     k_memset(&ofd, 0, sizeof(ofd));
     f = writeback_file(&mnt, &ofd);
     if (!f) {
@@ -2828,7 +3004,7 @@ static void pin_gone(void)
 {
     model_bytes[0] = 0x77;
     if (pin_marks) {
-        filemap_pin_dirty(pin_file, 0, MODEL_FRAME);
+        filemap_pin_dirty(pin_file, 0);
     }
     model_pinned = 0;
 }
@@ -2859,9 +3035,7 @@ static void pin_rows(struct vm_file *f, struct open_file *ofd, struct dshare *ds
     check(filemap_sync_file(ofd) == 0 && disk_bytes[0] == 0x77 && ds->ndirty == 0,
           "and the next pass writes the device's last store");
     model_bytes[0] = 0x79;
-    filemap_pin_dirty(f, 0, MODEL_FRAME + PAGE_SIZE);
-    check(ds->ndirty == 0, "a release of a frame that is no longer the file's page marks nothing");
-    filemap_pin_dirty(f, 0, MODEL_FRAME);
+    filemap_pin_dirty(f, 0);
     check(ds->ndirty == 1 && dshare_stored(ds, 0) && filemap_sync_file(ofd) == 0 &&
               disk_bytes[0] == 0x79 && ds->ndirty == 0,
           "a release after the last pass marks the page, and the next pass writes it");
@@ -2888,7 +3062,7 @@ static void grow_freeing(void *p)
     check(bits_watched->stored != p,
           "the old directory is freed only after its successor is published");
     ((uint32_t **)p)[0] = NULL;
-    filemap_pin_dirty(grow_file, 0, MODEL_FRAME);
+    filemap_pin_dirty(grow_file, 0);
 }
 
 /**
@@ -2942,7 +3116,7 @@ static void clean_rows(void)
     struct dshare *ds;
     fd_entry_t e;
 
-    k_memset(&mnt, 0, sizeof(mnt));
+    model_mount(&mnt);
     k_memset(&ofd, 0, sizeof(ofd));
     k_memset(&own, 0, sizeof(own));
     f = writeback_file(&mnt, &ofd);
@@ -2959,6 +3133,8 @@ static void clean_rows(void)
     e.ofd = &own;
     p = filemap_private(&e, NULL, 1);
     check(p != NULL && ds->writers == 1, "a private mapping of the same file is made");
+    walk_files[0] = f;
+    walk_files[1] = p;
     model_pte_w = 1;
     wrprotects = wrprotect_maps = 0;
     check(filemap_sync_file(&ofd) == 0 && disk_writes == 1 && disk_bytes[0] == 0x65,
@@ -2971,11 +3147,12 @@ static void clean_rows(void)
     pin_rows(f, &ofd, ds);
     pin_grow_rows(f, ds);
     if (p) {
-        filemap_pin_dirty(p, 0, MODEL_FRAME);
+        filemap_pin_dirty(p, 0);
         check(ds->ndirty == 0, "a release through a private mapping marks nothing");
         vm_file_put(p);
     }
     bits_watched = NULL;
+    walk_files[0] = walk_files[1] = NULL;
     vm_file_put(f);
     vm_file_reap();
     check(!maps && dshare_count == 0 && !model_dead, "the clean rows leave no mapping");
@@ -3066,6 +3243,9 @@ int main(int argc, char **argv)
     evict_in_pass_row();
     bind_rows();
     two_pass_rows();
+    unlocked_release_rows();
+    loop_rows();
+    walk_rows();
     writeback_tail_rows();
     clean_rows();
     check(writers_open() == 0 && node_holds == 0 && mount_enters == 0,

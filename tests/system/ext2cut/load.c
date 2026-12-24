@@ -9,7 +9,8 @@
  * or saved by a rename over them, also beside a large copy that shares their
  * inode table block; or, with cut.load=ops,
  * the operations of ops.c by several processes, or its loads of truncates
- * beside new directories and of renames in one directory block; or, with
+ * beside new directories and of renames in one directory block, or that of
+ * maps.c, of stores through shared mappings; or, with
  * `cut.check`, the mount of a volume a cut left, which the kernel checks, and
  * its fill.
  */
@@ -284,6 +285,18 @@ void removing(const char *path)
             path);
     take();
     dprintf(1, "ext2cut: rmdir %s %lu %08x\n", path, (unsigned long)st.st_ino, gen);
+    host_answer();
+    give();
+}
+
+/**
+ * Tell the host that step `i` is about to put the end of the file of maps.c at
+ * `size`, and wait for its answer: a cut from then on may find it there.
+ */
+void move_end(unsigned i, long size)
+{
+    take();
+    dprintf(1, "ext2cut: ending %u %ld\n", i, size);
     host_answer();
     give();
 }
@@ -902,11 +915,11 @@ static void close_file(long i, const char *dir, char *path, size_t room)
     if (way == 0)
         snprintf(path, room, "%s", first);
     else if (way == 1 || way == 4 || way == 6)
-        snprintf(path, room, "%s/a/b/f", dir);
+        snprintf(path, room, "%.63s/a/b/f", dir);
     else if (way == 7)
-        snprintf(path, room, "%s/a/b/e", dir);
+        snprintf(path, room, "%.63s/a/b/e", dir);
     else if (way == 5)
-        snprintf(path, room, "%s/f", dir);
+        snprintf(path, room, "%.63s/f", dir);
     else
         snprintf(path, room, VOLUME "/closed/to/f.%ld", i);
     if (way == 7) {
@@ -1696,10 +1709,41 @@ static void file_load(long n, long rounds, long every, long per)
 }
 
 /**
+ * Run the load that the kernel's argument `cut.load=` names, one of ops.c's or
+ * that of maps.c, and return 1; 0 when there is no such argument. The host is
+ * told the name first, and refuses a guest that did not tell it, since a
+ * program built before the load was written would run another in its place.
+ */
+static int named_load(void)
+{
+    static const struct {
+        const char *name;
+        void (*run)(void);
+    } loads[] = {{"ops", ops_load},
+                 {"truncs", truncs_load},
+                 {"renames", renames_load},
+                 {"mapped", mapped_load}};
+    const char *at = strstr(cmdline, "cut.load=");
+    size_t i, n;
+
+    if (at == NULL)
+        return 0;
+    at += strlen("cut.load=");
+    n = strcspn(at, " \n");
+    for (i = 0; i < sizeof(loads) / sizeof(loads[0]); i++) {
+        if (strlen(loads[i].name) == n && strncmp(at, loads[i].name, n) == 0) {
+            say("ext2cut: load %s\n", loads[i].name);
+            loads[i].run();
+            return 1;
+        }
+    }
+    fail("no load is named %.*s", (int)n, at);
+}
+
+/**
  * Mount the volume, the whole of the first disk, run the load that the
- * kernel's arguments name, then unmount the volume and power off. With
- * cut.load=ops, cut.load=truncs or cut.load=renames it is one of ops.c's,
- * else a load of files (`file_load`) of
+ * kernel's arguments name, then unmount the volume and power off: that of
+ * `cut.load=` (`named_load`), or else a load of files (`file_load`) of
  * `cut.n=` directories a round for `cut.rounds=` rounds, `cut.every=` and
  * `cut.group=`. With `cut.check` it mounts the volume as it is and no more
  * (`check_mount`). The console does not echo the host's answers, which
@@ -1737,13 +1781,7 @@ int main(void)
                 mount("/dev/disk0", VOLUME, "ext2", 0,
                       strstr(cmdline, "cut.trap") != NULL ? "errors=remount-ro" : NULL) == 0,
             "mount the volume");
-    if (strstr(cmdline, "cut.load=ops") != NULL)
-        ops_load();
-    else if (strstr(cmdline, "cut.load=truncs") != NULL)
-        truncs_load();
-    else if (strstr(cmdline, "cut.load=renames") != NULL)
-        renames_load();
-    else
+    if (!named_load())
         file_load(n, rounds, every, per);
     sync();
     say("ext2cut: done\n");

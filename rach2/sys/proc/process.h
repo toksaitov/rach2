@@ -607,7 +607,7 @@ struct process {
     uint32_t frame_refused;
     /* Nonzero while a fault of the thread's own access to user memory in the
      * kernel is not to be resolved and ends the access, as under Linux's
-     * pagefault_disable (`get_user_u32_nofault`). */
+     * pagefault_disable (`get_user_u32_nofault`, BUFFER_NOFAULT). */
     uint32_t user_nofault;
     /* Frames the thread may still take just above the reserve while those
      * frames are kept for threads that were refused one (`mem_may_take`):
@@ -1163,7 +1163,9 @@ static __inline__ void task_unlock(const process_t *p, uint32_t flags)
  * WORK_DEBUGREG: the processor's debug registers may not be the thread's.
  * WORK_WAKETIME: a timed wake's record to finish (waketime.h).
  * WORK_MEMHIGH: charges past memory.high to reclaim for and sleep off
- * (`memcg_high`, `mem_high_return`).
+ * (`memcg_high`, `mem_high_return`). WORK_RCU: a callback queued while too
+ * many wait for a grace period, one of which the thread sits out
+ * (`rcu_throttle`).
  */
 #define WORK_SIGNAL   0x01u
 #define WORK_RESCHED  0x02u
@@ -1174,10 +1176,11 @@ static __inline__ void task_unlock(const process_t *p, uint32_t flags)
 #define WORK_DEBUGREG 0x40u
 #define WORK_WAKETIME 0x80u
 #define WORK_MEMHIGH  0x100u
+#define WORK_RCU      0x200u
 #define WORK_ENTRY    (WORK_TRACE | WORK_SECCOMP)
 #define WORK_EXIT                                                                      \
     (WORK_SIGNAL | WORK_RESCHED | WORK_TRACE | WORK_RSEQ | WORK_LOOP | WORK_DEBUGREG | \
-     WORK_WAKETIME | WORK_MEMHIGH)
+     WORK_WAKETIME | WORK_MEMHIGH | WORK_RCU)
 
 /** Set the work `bits` on thread `t`, after the work they stand for is
  * made, from any processor and in any context; a NULL `t` is no one's. A

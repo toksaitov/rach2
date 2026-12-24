@@ -648,8 +648,14 @@ int signal_kill_pending(void)
     return model_killed;
 }
 
+/** Nothing: the model's record needs no lock and no list of spaces. */
+void shmem_init(struct shmem *sh)
+{
+    (void)sh;
+}
+
 /** The page `page` of `sh`, given or 0. */
-uintptr_t shmem_resident(const struct shmem *sh, uint32_t page)
+uintptr_t shmem_resident(struct shmem *sh, uint32_t page)
 {
     return sh->leaves && page < sh->npages ? sh->leaves[0][page] : 0;
 }
@@ -954,9 +960,8 @@ void frame_unpin(uintptr_t phys)
 
 /** Count a pin's release marking page `pgoff` of `f` dirty, and whether
  * `f` and the frame were still held. */
-void filemap_pin_dirty(struct vm_file *f, uint32_t pgoff, uintptr_t phys)
+void filemap_pin_dirty(struct vm_file *f, uint32_t pgoff)
 {
-    (void)phys;
     pin_dirty_marks++;
     pin_dirty_pgoff = pgoff;
     pin_dirty_held = f->refs > 0 && user_pins > 0;

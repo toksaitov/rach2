@@ -1007,9 +1007,26 @@ void lockdep_init_map(struct lockdep_map *map, const char *name, const struct lo
     map->flags = 0;
 }
 
+/** The flags of a lock taken the way `how` says, in an interrupt or not. */
+static unsigned char held_flags(int how, int irq)
+{
+    unsigned int flags = irq ? LOCKDEP_HELD_IRQ : 0u;
+
+    if (how == LOCKDEP_TRY || how == LOCKDEP_SLEEP_TRY) {
+        flags |= LOCKDEP_HELD_TRY;
+    }
+    if (how >= LOCKDEP_SLEEPING) {
+        flags |= LOCKDEP_HELD_SLEEP;
+    }
+    return (unsigned char)flags;
+}
+
 /**
  * The lock is noted as held once checked, so a lock that deadlocks is
- * reported before the wait; a report does not stop the take.
+ * reported before the wait; a report does not stop the take. A trylock never
+ * waits, so that one of a sleeping lock is right under a spinlock too and adds
+ * no order (`check_wait_context`, lockdep.c:4887, and `validate_chain`, 3903,
+ * in 6.18).
  */
 void lockdep_acquire(struct lockdep_map *map, unsigned int subclass, int how, uintptr_t ip)
 {
@@ -1026,7 +1043,7 @@ void lockdep_acquire(struct lockdep_map *map, unsigned int subclass, int how, ui
     }
     cpu = this_cpu();
     irq = in_interrupt();
-    ctx = how == LOCKDEP_SLEEPING ? sleep_stack(cpu) : &cpu->lockdep_spin;
+    ctx = how >= LOCKDEP_SLEEPING ? sleep_stack(cpu) : &cpu->lockdep_spin;
     if (ctx->depth == LOCKDEP_DEPTH) {
         raw_spin_lock(&graph_lock);
         ld_stop(LD_OFF_DEPTH);
@@ -1062,7 +1079,7 @@ void lockdep_acquire(struct lockdep_map *map, unsigned int subclass, int how, ui
         }
         raw_spin_unlock(&graph_lock);
     }
-    if (how != LOCKDEP_TRY) {
+    if (how != LOCKDEP_TRY && how != LOCKDEP_SLEEP_TRY) {
         list = lists[arch_cpu_id()];
         n = ld_context(cpu, how, irq, list);
         ld_chain_key(list, n, c, irq, &h1, &h2);
@@ -1079,9 +1096,7 @@ void lockdep_acquire(struct lockdep_map *map, unsigned int subclass, int how, ui
     h->ip = ip;
     h->cls = (unsigned short)c;
     h->subclass = (unsigned char)subclass;
-    h->flags = (unsigned char)((how == LOCKDEP_TRY ? LOCKDEP_HELD_TRY : 0u) |
-                               (irq ? LOCKDEP_HELD_IRQ : 0u) |
-                               (how == LOCKDEP_SLEEPING ? LOCKDEP_HELD_SLEEP : 0u));
+    h->flags = held_flags(how, irq);
     ctx->depth++;
     ld_leave(flags);
 }

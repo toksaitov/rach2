@@ -13,6 +13,12 @@
  * nothing holds its frame but the table and the entries that map it, which
  * reclaim takes first; a frame a device or a driver holds stays. The pages
  * of a disk file and of a driver's object never go to swap.
+ *
+ * Each table has a spinlock (`lock`), which every function here takes for
+ * itself, so that a fault, a read, a write, a truncation and reclaim may
+ * meet on one file with no other lock in common. A frame a function gives
+ * without a reference stays only while the caller keeps the table from
+ * changing by a lock of its own.
  */
 #ifndef _SHMEM_H_
 #define _SHMEM_H_
@@ -21,12 +27,14 @@
 #include "../lib/kint.h"
 #include "vm.h"
 
-/* The pages one leaf of a table reaches: a page of entries. */
+/* The pages one leaf of a table reaches: 1024 entries. */
 #define SHMEM_LEAF 1024u
 
 /*
  * A count of the pages that files hold against a limit, which a tmpfs mount
- * keeps for its files; a limit of 0 is none. Both are as wide as the frame
+ * keeps for its files; a limit of 0 is none. `used` changes in atomic steps,
+ * a page at a time, each against the limit it finds, since the files of a
+ * mount share the count and no lock. Both are as wide as the frame
  * counts, so a mount on x86-64 may hold more than 16 TiB of pages. A quota
  * with `cap` reads its limit from it at each page taken instead, 0 then
  * meaning no room: memfd_secret's count of a user's pages, against the
@@ -43,7 +51,8 @@ struct shmem_quota {
  * shared policy of a shmem inode: it belongs to the pages and not to a
  * mapping, so that every mapping of them in every process reads it, and it
  * stays when the last mapping goes. A file's records are in page order and
- * apart (mempolicy.c); `pol` is a copy, whose `refs` nothing reads.
+ * apart (mempolicy.c); `pol` is a copy, whose `refs` nothing reads. Under
+ * the big lock.
  */
 struct shmem_policy {
     struct shmem_policy *next;
@@ -59,22 +68,40 @@ struct shmem_policy {
  * span is, so a hole costs nothing and a file reaches SHMEM_MAX_SIZE without
  * one array of that length. The table holds one reference to each frame, and
  * a shared mapping holds one more for every page it maps. `maps` counts the
- * mappings (filemap.c) that map the memory, and while it is not 0 a
- * truncation takes the pages it frees out of them first, so that a mapping
- * never keeps a page the file no longer has. `policies` are the policies
- * mbind gave its pages, which a truncation leaves and `shmem_free` frees.
+ * mappings (filemap.c) that map the memory. A truncation sets the size first
+ * and then takes the pages it frees out of every mapping, so that a mapping
+ * never keeps a page the file no longer has: a fault that looks for a page
+ * after it finds the new size, and one that had its page before finds the
+ * space's count of zaps moved (`paging_cut_spaces`). `policies` are the
+ * policies mbind gave its pages, which a truncation leaves and `shmem_free`
+ * frees.
+ *
+ * `lock` is Linux's `i_pages` lock and its folio locks in one: it is over the
+ * table and every member but `quota`, `policies`, `spaces`, `disk`, `swap`
+ * and the links and the hold of the list of tables. It is taken with
+ * interrupts off, before a page-table lock, the page lists' and swap's, and
+ * nothing sleeps under it. The frames, leaves and directories a change needs
+ * are made before it is taken, and the entry is looked at again.
+ *
+ * Reclaim finds a table from a frame with no lock but RCU's read section
+ * (`shmem_reclaim`), so the memory of a table that was `swap` is freed only
+ * after a grace period (`call_rcu`).
  */
 struct shmem {
+    struct spinlock lock;
     uintptr_t **leaves; /* the directory: each leaf's frames, NULL for none */
     uint32_t nleaves;   /* the directory's length */
     uint32_t npages;    /* the pages the directory reaches, nleaves leaves' */
     uint32_t held;      /* the frames the table holds */
-    /* The file's size in bytes, changed under the big lock by
-     * `shmem_size_set` alone, and read without it by `shmem_size`: two words
-     * on i686, whose change `size_moves` counts, odd during one. */
+    /* The file's size in bytes, changed by `shmem_size_set` alone, and read
+     * without the lock by `shmem_size`: two words on i686, whose change
+     * `size_moves` counts, odd during one. */
     uint64_t size;
     uint32_t size_moves;
-    uint32_t maps;             /* the mappings of it, which a truncation reaches */
+    uint32_t maps; /* the mappings of it */
+    /* The shared mappings of it through a description open for writing,
+     * or SHMEM_SEALED once a seal refuses them (`shmem_map_writable`). */
+    uint32_t writable;
     struct shmem_quota *quota; /* the count its pages are held against, or NULL */
     struct shmem_policy *policies;
     /* The pages it has charged to the committed memory (`vm_commit_pages`),
@@ -86,22 +113,56 @@ struct shmem {
     uint8_t commit_each;
     uint8_t swap;   /* its pages may go to swap (`shmem_set_swap`) */
     uint8_t locked; /* SHM_LOCK: they stay in memory meanwhile */
+    uint8_t disk;   /* a disk file's pages, whose mappings `spaces` lacks */
     /* Of the entries, those that name a slot of swap in place of a frame;
      * the quota and the commit count them as pages still. */
     uint32_t swapped;
-    /* Swapoff's hold while it reads its pages back, which a free waits
-     * for, and the mark of the pass that last read them. */
+    /* The address spaces that may map its pages, which a fault joins before
+     * it looks for a page (`cut_spaces` of `struct vm_file`), as Linux
+     * reaches a file's mappings through its tree of regions. It has a lock
+     * of its own. */
+    struct vm_spaces spaces;
+    /* The holds of the walks of the tables that are `swap`, which keep it
+     * on their list (`shmem_set_swap`), and its links there. Under the
+     * list's lock. */
     uint32_t unuse;
-    uint32_t unuse_mark;
-    struct shmem *swap_prev, *swap_next; /* the tables that are `swap` */
+    struct shmem *swap_prev, *swap_next;
 };
+
+/* `writable` once a seal refuses a new shared writable mapping. */
+#define SHMEM_SEALED 0xFFFFFFFFu
+
+/** Make `sh`, in a zeroed record, an empty table, before anything can reach
+ * it. */
+void shmem_init(struct shmem *sh);
+
+/** Count a mapping of `sh` that comes, or with `on` 0 one that goes. */
+void shmem_map_count(struct shmem *sh, int on);
+
+/**
+ * Count a shared mapping of `sh` through a description open for writing,
+ * before it is made: 0, or -EPERM once a seal refuses one, as Linux's
+ * mapping_map_writable. `shmem_unmap_writable` takes the count back.
+ */
+int shmem_map_writable(struct shmem *sh);
+void shmem_unmap_writable(struct shmem *sh);
+
+/** Refuse every later `shmem_map_writable` of `sh`, for a seal of its
+ * writes: 0, or -EBUSY with nothing changed while a mapping it counted
+ * lives, as Linux's mapping_deny_writable, or while a page is pinned
+ * (`frame_pin`), which a device may write though its mapping has gone.
+ * Linux waits some 150 ms for such a pin before it answers EBUSY
+ * (memfd_wait_for_pins, mm/memfd.c); this answers at once. The caller holds
+ * the file's locks, so that one seal comes at a time. */
+int shmem_deny_writable(struct shmem *sh);
 
 /** Whether the quota of `sh` has no room for another page, which a mapping
  * that touches a page it lacks answers with SIGBUS, as Linux does. */
 int shmem_quota_full(const struct shmem *sh);
 
-/** Make `size` the size of `sh`, with no page freed or made. Under the big
- * lock, as Linux's i_size_write needs the inode's. */
+/** Make `size` the size of `sh`, with no page freed or made. The caller's
+ * own lock keeps two changes of a size that is read first apart, as Linux's
+ * i_size_write needs the inode's. */
 void shmem_size_set(struct shmem *sh, uint64_t size);
 
 /** The size of `sh` for a caller with no lock, whole on i686 too, as Linux's
@@ -117,31 +178,40 @@ uint64_t shmem_size(const struct shmem *sh);
 int shmem_commit(struct shmem *sh, uint32_t pages);
 
 /**
- * Let the pages of `sh`, which holds none yet, go to swap, or not with
- * `on` 0: a tmpfs file's but memfd_secret's, and shared anonymous memory's.
- * Under the big lock.
+ * Let the pages of `sh`, which holds none, go to swap, or not with `on` 0:
+ * a tmpfs file's but memfd_secret's, and shared anonymous memory's. With
+ * `on` 0 it may sleep, while a swapoff walks past the table.
  */
 void shmem_set_swap(struct shmem *sh, int on);
 
-/** Read `count` bytes at `off` into `buf`, a hole as zeros, a page in swap
- * read back first, which may sleep: the bytes read, fewer at the end of the
- * data, or -EIO when no temporary mapping was free or a page could not be
- * read from swap before a byte was read, -ENOMEM when no frame could be had
- * for it. */
+/** Read `count` bytes at `off` into `buf`, memory of the kernel's or of the
+ * calling process's (`copy_to_buffer`), a hole as zeros, a page in swap read
+ * back first, which may sleep. A caller needs no lock against a truncation:
+ * the size is read again once each page is held. The bytes read, fewer at
+ * the end of the data or before a byte of `buf` that cannot be written;
+ * -EFAULT when that is the first, -EIO when no temporary mapping was free or
+ * a page could not be read from swap before a byte was read, or -ENOMEM when
+ * no frame could be had for it.
+ */
 int32_t shmem_read(struct shmem *sh, void *buf, uint32_t count, uint64_t off);
 
-/** Write `count` bytes of `buf` at `off`, growing the size, a page in swap
- * read back first: the bytes written, fewer when a page could not be had
- * or mapped part way; -ENOSPC when none could be written, -EIO when the
- * first page could not be read from swap, and -EFBIG for a range that
- * passes SHMEM_MAX_SIZE. */
+/** Write `count` bytes of `buf`, memory of either kind as for `shmem_read`,
+ * at `off`, growing the size, a page in swap read back first. The caller holds
+ * the file's lock, so no page of `buf` is brought in: the write ends before the
+ * first that is not there, with 0 when that is the first (`file_write_pieces`
+ * in syscall_fs.c). The bytes written, fewer also when a page could not be had
+ * or mapped part way; -ENOSPC when no page could be had, -EIO when the first
+ * page could not be read from swap, and -EFBIG for a range that passes
+ * SHMEM_MAX_SIZE. */
 int32_t shmem_write(struct shmem *sh, const void *buf, uint32_t count, uint64_t off);
 
 /**
- * Set the size, freeing the pages past it, which it first takes out of
+ * Set the size, freeing the pages past it, which it then takes out of
  * every region that maps them (`filemap_shmem_cut`), and their slots of
- * swap. The part of the last page past the new end is zeroed in its frame
- * before any page goes, so that it reads as zeros if the file grows again,
+ * swap. The caller's lock of the file keeps out every other change of the
+ * size and every write; a read, a fault and reclaim may meet it. Sleeps. The
+ * part of the last page past the new end is zeroed in its frame before the
+ * size changes, so that it reads as zeros if the file grows again,
  * as Linux's shmem_undo_range zeroes its partial folio; for a smaller size
  * a page in swap is read back for it first, which may sleep, while past an
  * end that grows or stays the bytes were past the old end too. 0; -EFBIG
@@ -161,27 +231,27 @@ uintptr_t shmem_map_page(struct shmem *sh, uint32_t pgoff);
  * `shmem_map_page` with the reason of a failure: 0 with `*phys` the frame
  * and a reference taken, 1 the same when the page was read from swap, which
  * a fault counts as major; -ENOSPC when the quota or the table has no room,
- * -ENOMEM when no frame could be had, -EIO when swap could not be read.
+ * -ENOMEM when no frame could be had, -EIO when swap could not be read. With
+ * `sized` a page past the size is -ENXIO, which is judged in the hold of the
+ * lock that finds the page or puts it in the table, so that no page joins
+ * one that a truncation has cut, as Linux's shmem_get_folio_gfp judges it
+ * under the folio's lock.
  */
-int shmem_get_page(struct shmem *sh, uint32_t pgoff, uintptr_t *phys);
+int shmem_get_page(struct shmem *sh, uint32_t pgoff, int sized, uintptr_t *phys);
 
 /** The frame of page `pgoff` if the memory has one, else 0, a page in swap
- * among the 0s; nothing is allocated and no reference is taken. */
-uintptr_t shmem_resident(const struct shmem *sh, uint32_t pgoff);
+ * among the 0s; nothing is allocated and no reference is taken, so a lock of
+ * the caller's keeps the page there. */
+uintptr_t shmem_resident(struct shmem *sh, uint32_t pgoff);
 
 /** The entries of the inclusive range [first, last] that name a slot of
  * swap, without visiting absent leaves, for a mapping's Swap in smaps. */
-uint64_t shmem_swapped_in(const struct shmem *sh, uint32_t first, uint32_t last);
+uint64_t shmem_swapped_in(struct shmem *sh, uint32_t first, uint32_t last);
 
 /** Count resident pages in the inclusive range [first, last], without
  * visiting absent leaves. The caller keeps `sh` alive; the walk offers
  * scheduling between leaves and keeps no pointer across those points. */
-uint64_t shmem_count(const struct shmem *sh, uint32_t first, uint32_t last);
-
-/** Whether the table has the leaf that holds page `pgoff`, so that
- * `shmem_adopt` of the page allocates nothing and changes only its entry
- * and the counts, leaving the arrays a reader walks where they are. */
-int shmem_has_leaf(const struct shmem *sh, uint32_t pgoff);
+uint64_t shmem_count(struct shmem *sh, uint32_t first, uint32_t last);
 
 /** Make `phys`, a frame the caller filled, page `pgoff` unless the memory
  * has one by now; the table takes the caller's reference, and the caller's
@@ -190,11 +260,12 @@ int shmem_has_leaf(const struct shmem *sh, uint32_t pgoff);
  * given back, when the table cannot reach the page. */
 uintptr_t shmem_adopt(struct shmem *sh, uint32_t pgoff, uintptr_t phys);
 
-/** `shmem_resident` of each of the `count` pages, at most 32, from `first`
- * on, in `phys[i]`, with each leaf looked up once. Returns the pages with a
- * frame, a bit each. */
-uint32_t shmem_resident_run(const struct shmem *sh, uint32_t first, uint32_t count,
-                            uintptr_t *phys);
+/** The frame of each of the `count` pages, at most 32, from `first` on, in
+ * `phys[i]`, with a reference taken for the caller's mapping, or 0 for a page
+ * with none, in swap, or, with `sized`, past the size. All are of one
+ * moment. Returns the pages with a frame, a bit each. */
+uint32_t shmem_lend_run(struct shmem *sh, uint32_t first, uint32_t count, int sized,
+                        uintptr_t *phys);
 
 /** `shmem_adopt` of each frame `phys[i]` that bit i of `which` names, as page
  * `first + i`, each with two references of the caller's, the table's and
@@ -206,14 +277,14 @@ uint32_t shmem_adopt_run(struct shmem *sh, uint32_t first, uint32_t which, uintp
 /**
  * Take page `pgoff` out of the table when it holds the frame `phys`, the
  * table's reference passing to the caller, as reclaim evicts a file's clean
- * page: 1, or 0 with nothing changed. The caller holds the file's lock and
- * the big lock, as a truncation does, so that no fault and no reader of the
- * table meets the page meanwhile.
+ * page: 1, or 0 with nothing changed. The caller holds the file's lock, as a
+ * truncation does, so that no fault maps the page meanwhile.
  */
 int shmem_take(struct shmem *sh, uint32_t pgoff, uintptr_t phys);
 
 /** Give every page of [off, off + len) a frame, zeroed where there was none,
- * as fallocate(2) does, and leave the size as it is; 0, or -ENOSPC when a
+ * as fallocate(2) does, and leave the size as it is, giving way after every
+ * SHMEM_LEAF pages; 0, or -ENOSPC when a
  * frame or the quota's room runs out, or -EFBIG past SHMEM_MAX_SIZE. */
 int shmem_allocate(struct shmem *sh, uint64_t off, uint64_t len);
 
@@ -222,19 +293,22 @@ int shmem_allocate(struct shmem *sh, uint64_t off, uint64_t len);
  * while one does, and the parts of the pages at its ends are zeroed. A page
  * in swap covered whole gives its slot back; one at an end is read back
  * first, which may sleep. The walk passes over a leaf the table does not
- * have whole. 0, or -ENOMEM or -EIO when a page at an end could not be read
- * back, the pages before it made zeros already. */
+ * have whole, and gives way after each leaf. The caller's lock of the file
+ * keeps a write and a truncation out. 0, or -ENOMEM or -EIO when a page at an
+ * end could not be read back, the pages before it made zeros already. */
 int shmem_punch(struct shmem *sh, uint64_t off, uint64_t len);
 
-/** Free every page, its slot of swap and the policies of the pages; the
- * size is 0 after. Nothing here sleeps; a table that is `swap` is freed
- * by `shmem_free_yielding`, which waits for a swapoff that reads it. */
+/** Free every page, its slot of swap, the policies of the pages and the list
+ * `spaces`; the size is 0 after. No mapping of the memory is left. Nothing here
+ * sleeps; a table that is `swap` is freed by `shmem_free_yielding`, which
+ * waits for a swapoff that reads it. */
 void shmem_free(struct shmem *sh);
 
 /**
- * Free as `shmem_free` does, giving way to the big lock's waiters and the
- * tick's switch after each leaf of SHMEM_LEAF pages (`sched_give_way`), for
- * a caller that may sleep and whose `sh` no other thread reaches. There are
+ * Free as `shmem_free` does, giving way to the tick's switch, and to the big
+ * lock's waiters for a caller that has it, after each leaf of SHMEM_LEAF pages
+ * (`sched_give_way`), for a caller that may sleep and whose `sh` no other
+ * thread reaches. There are
  * three: tmpfs, for a file that has lost its last name and its last hold,
  * `filemap_release`, for shared anonymous memory's own pages once the
  * mapping is off its list and its last region is gone, and the i915
@@ -253,7 +327,11 @@ void shmem_free_yielding(struct shmem *sh);
  * writer writes it and frees it later, so `*freed` stays 0. Returns
  * RMAP_UNMAPPED, RMAP_BUSY, RMAP_KEEP for a frame of no such table, one
  * that something else holds, or no free slot, or RMAP_LOCKED for a locked
- * table or region. Under the big lock; nothing here sleeps.
+ * table or region. The table is found under RCU and its lock is held from the
+ * look at the page to the entry's change, across the unmap, so that a fault,
+ * a read or a write finds the page or its slot and nothing between, as
+ * Linux's reclaim holds the folio's lock across try_to_unmap. Under the big
+ * lock, which the unmap needs; nothing here sleeps.
  */
 int shmem_reclaim(uintptr_t phys, int *freed);
 
@@ -261,16 +339,15 @@ int shmem_reclaim(uintptr_t phys, int *freed);
  * Make the table of the owner of each frame and put on the anonymous page
  * lists every frame the tables that are `swap` hold, once, when swap is
  * first set up (`swap_setup`): 0 or -ENOMEM, after which no shmem page goes
- * to swap. Takes the big lock.
+ * to swap. Sleeps.
  */
 int shmem_swap_setup(size_t frames);
 
 /**
  * Read back every page of a table that is `swap` whose slot is on the area
- * `area`, for swapoff: 0, -EINTR on a signal, -ENOMEM or -EIO. Sleeps;
- * takes the big lock, and lets it go after every 16 pages read back and
- * every leaf scanned (`bkl_mem_break`). The caller holds no other lock but
- * a mutex.
+ * `area`, for swapoff: 0, -EINTR on a signal, -ENOMEM or -EIO. Sleeps, and
+ * gives way after every 16 pages read back and every leaf scanned
+ * (`sched_give_way`). The caller holds no lock but a mutex.
  */
 int shmem_swap_unuse(int area);
 

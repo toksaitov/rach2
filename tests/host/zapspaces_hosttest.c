@@ -21,7 +21,8 @@
  * mm_model.h includes paging.c whole over a model of the page tables. The
  * object has two parts, as an i915 buffer has its four kinds of mapping,
  * which share one list. The rows: a fault adds its space to the list once,
- * and a fork adds the child the parent's entries went to; a zap with no
+ * and a fork adds the child the parent's entries went to, at a place after
+ * the parent's even when one before it is free; a zap with no
  * part named unmaps every part's pages in each space on the list and moves
  * each one's count of zaps, and leaves a space off the list alone; a zap of
  * one part's range unmaps that alone; a space with no region of the object
@@ -99,7 +100,7 @@ static struct vm_spaces *part_spaces(void *data)
     return &owner(data)->spaces;
 }
 
-static const struct vm_device_ops part_ops = {part_page, part_put, NULL, 0, part_spaces};
+static const struct vm_device_ops part_ops = {part_page, part_put, NULL, 0, part_spaces, 0};
 
 /** Map four pages of part `part` of the object at `va` in `mm`: 0 or -1. */
 static int map_part(struct mm *mm, uintptr_t va, int *part)
@@ -156,6 +157,37 @@ static void unmap_at(struct mm *mm, uintptr_t va)
     mmap_unlock(mm);
 }
 
+/** The place of a fork's child on the list: after its parent's, though a
+ * place before that one is free, since a zap that waits for the parent has
+ * passed it. Leaves the list and the three spaces empty. */
+static void list_fork_row(void)
+{
+    mm_c.dir = &dir_c;
+    mm_c.users = 1;
+    check(map_part(&mm_c, V0, &obj.part[0]) == 0 && map_part(&mm_a, V0, &obj.part[0]) == 0 &&
+              resolve_held(&mm_c, V0, 1, ~(uintptr_t)0) == 1 &&
+              resolve_held(&mm_a, V0, 1, ~(uintptr_t)0) == 1,
+          "C and then A map and fault the object");
+    unmap_at(&mm_c, V0);
+    vm_file_reap();
+    paging_zap_spaces(&obj.spaces, NULL, 0, 0);
+    check(obj.spaces.count == 2 && !obj.spaces.mm[0] && obj.spaces.mm[1] == &mm_a,
+          "C leaves a free place before A's");
+    mmap_write_lock(&mm_a);
+    check(paging_fork_copy(&mm_a, &dir_b) == 0 && vm_copy(&mm_b.vm, &mm_a.vm) == 0 &&
+              paging_spaces_fork(&mm_b, &mm_a) == 0,
+          "a fork copies A into B");
+    mmap_unlock(&mm_a);
+    check(obj.spaces.count == 3 && !obj.spaces.mm[0] && obj.spaces.mm[2] == &mm_b,
+          "B's place is after A's, where a zap that waited for A still comes");
+    unmap_at(&mm_a, V0);
+    unmap_at(&mm_b, V0);
+    vm_file_reap();
+    paging_zap_spaces(&obj.spaces, NULL, 0, 0);
+    check(obj.spaces.count == 0, "both leave the list");
+    vm_free(&mm_b.vm); /* the next fork copies into an empty space */
+}
+
 /** The list's contract, its first half: who joins, and what a zap does. */
 static void list_join_rows(void)
 {
@@ -174,7 +206,7 @@ static void list_join_rows(void)
 
     mmap_write_lock(&mm_a);
     check(paging_fork_copy(&mm_a, &dir_b) == 0 && vm_copy(&mm_b.vm, &mm_a.vm) == 0 &&
-              paging_spaces_fork(&mm_b) == 0,
+              paging_spaces_fork(&mm_b, &mm_a) == 0,
           "a fork copies A into B");
     mmap_unlock(&mm_a);
     check(obj.spaces.count == 2 && listed(&mm_b) && (pte_of(&dir_b, V0) & PTE_P),
@@ -296,7 +328,7 @@ static struct vm_spaces *tspaces(void *data)
     return &towner(data)->spaces;
 }
 
-static const struct vm_device_ops t_ops = {tpage, part_put, NULL, 0, tspaces};
+static const struct vm_device_ops t_ops = {tpage, part_put, NULL, 0, tspaces, 0};
 
 struct host_timespec {
     long tv_sec;
@@ -472,6 +504,7 @@ int filemap_disk_pages(const struct vm_file *f)
 int main(void)
 {
     model_start(NAME);
+    list_fork_row();
     list_join_rows();
     list_leave_rows();
     time_rows();

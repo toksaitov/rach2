@@ -790,20 +790,36 @@ static int32_t drm_node_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
     return drm_ioctl((struct drm_file *)e->priv, request, arg);
 }
 
-/** mmap of a node: a buffer object's pages (`drm_gem_mmap`). */
+/** mmap of a node: a buffer object's pages (`drm_gem_mmap`), under the big
+ * lock on a device without DRIVER_KMS_UNLOCKED, which keeps its objects under
+ * it. */
 static int32_t drm_node_mmap(fd_entry_t *e, struct vma *vma)
 {
-    return drm_gem_mmap((struct drm_file *)e->priv, vma);
+    struct drm_file *file = (struct drm_file *)e->priv;
+    int big = !drm_core_check_feature(file->dev, DRIVER_KMS_UNLOCKED);
+    int32_t rc;
+
+    if (big) {
+        bkl_enter();
+    }
+    rc = drm_gem_mmap(file, vma);
+    if (big) {
+        bkl_exit();
+    }
+    return rc;
 }
 
 /* read and poll take only the event lock; ioctl takes the big lock for a
- * row without DRM_UNLOCKED, and close for the file's release. A device
+ * row without DRM_UNLOCKED, close for the file's release, and mmap for a
+ * device that needs it. A device
  * node's read and close take the big lock all the same
  * (`file_ops_unlocked`); its poll does not (FILE_OPS_POLL_UNLOCKED), as
  * Linux's drm_poll takes none. */
 static const struct file_ops drm_fops = {
-    drm_read,       NULL,          drm_poll, drm_node_ioctl,
-    drm_node_close, drm_node_mmap, NULL,     FILE_OPS_UNLOCKED | FILE_OPS_POLL_UNLOCKED};
+    drm_read,       NULL,
+    drm_poll,       drm_node_ioctl,
+    drm_node_close, drm_node_mmap,
+    NULL,           FILE_OPS_UNLOCKED | FILE_OPS_POLL_UNLOCKED | FILE_OPS_MMAP_UNLOCKED};
 
 /** Whether the held descriptor belongs to this DRM core's node operations. */
 int drm_is_file(const fd_entry_t *entry)

@@ -301,6 +301,10 @@ static const char *log_path(const char *path)
  * record stays for good. */
 static struct vfs_mount *root_record;
 
+/* The record of the tmpfs of memfd_create (`vfs_memfd_mount`), for the same
+ * reader: set once at the boot. */
+static struct vfs_mount *memfd_record;
+
 /** Clear the record `m` of the mount numbered `id`, new from the heap or
  * whose strings are no one's. */
 static void mount_clear(struct vfs_mount *m, uint32_t id)
@@ -2741,11 +2745,11 @@ static int cached_end_ok(const struct vfs_mount *mnt, int flags, int record)
 
 /** Whether a walk for a file's attributes (`vfs_resolve_attrs`) that ends on
  * `mnt` leaves the namespace lock with its caller: on a type whose attributes
- * are read under it, KRFFS and its boot root among them, and not on tmpfs,
- * whose own locks serve, nor on /sys and /dev, whose nodes never change. */
+ * are read under it, KRFFS and its boot root among them, and not on /sys and
+ * /dev, whose nodes never change. */
 static int attrs_ns_locked(const struct vfs_mount *mnt)
 {
-    return mnt->type->ns_serialised && !mnt->type->ops->lookup_rcu && !walk_by_table(mnt);
+    return mnt->type->ns_serialised && !walk_by_table(mnt);
 }
 
 void vfs_attrs_unlock(struct vfs_mount *mnt)
@@ -2777,6 +2781,12 @@ int vfs_dir_entry(struct vfs_mount *mnt, const void *node, uint64_t *dir_ino, ch
     void *dir;
     int rc;
 
+    if (node == mount_base(mnt)->root) {
+        return 1;
+    }
+    if (mnt->type == &vfs_tmpfs_type) {
+        return tmpfs_dir_entry(mount_base(mnt), node, dir_ino, leaf);
+    }
     if (dcache_parent_of(mount_base(mnt), node, &dir, leaf, VFS_NAME_MAX + 1) < 0) {
         return -1;
     }
@@ -3930,8 +3940,8 @@ static int walk_follow(struct walk *w, void *found, const struct vfs_stat *st, c
  * /proc/self/fd does, and the attributes of the directory. A directory has its
  * own path (`vfs_node_path`), and a link is followed past or names no file. A
  * walk that never takes the big lock leaves an entry on a type that sets
- * `ns_serialised` (`cached_end_ok`), and a file in a sticky directory that
- * O_CREAT opens, which the open judges by that directory, to one that may. The
+ * `ns_serialised` (`cached_end_ok`) to one that may, and of a file O_CREAT
+ * opens in a sticky directory it notes that directory's mode and owner. The
  * entry comes from the heap and holds the directory, so the walk takes its
  * holds first, but none for a `..`, which no path has after its last name. 0,
  * WALK_AGAIN, or a negative errno, with `found` kept but when the walk is in
@@ -3952,9 +3962,6 @@ static int walk_keep_last(struct walk *w, void *found, const char *leaf, const s
     }
     entry = entry && rc == 0 && !VFS_IS_DIR(st->mode) && (st->mode & VFS_S_IFMT) != VFS_S_IFLNK;
     if (entry && w->cached) {
-        if ((w->flags & VFS_WALK_CREATE) && (w->dir_mode & 01000u)) {
-            return WALK_AGAIN;
-        }
         entry = cached_end_ok(mnt, w->flags, 1);
     }
     if (rc != 0 || (!entry && !(r && r->dir))) {
@@ -3968,6 +3975,11 @@ static int walk_keep_last(struct walk *w, void *found, const char *leaf, const s
     }
     if (rc == 0 && r->dir) {
         rc = vfs_getattr(mnt, w->cur.node, r->dir);
+    }
+    if (rc == 0 && w->cached && (w->flags & VFS_WALK_CREATE) && (w->dir_mode & 01000u)) {
+        rc = vfs_getattr(mnt, w->cur.node, &own);
+        w->seen->dir_mode = own.mode;
+        w->seen->dir_uid = own.uid;
     }
     return rc;
 }
@@ -5552,6 +5564,100 @@ void vfs_repoint(struct vfs_mount *mnt, const void *from, void *to)
 
 /* The default-answer wrappers. */
 
+/* The most bytes a read or a write of the caller's memory moves by one call
+ * of a type that takes kernel buffers alone (`bounce_get`). */
+#define VFS_BOUNCE_BYTES (16u * PAGE_SIZE)
+
+/* A kernel buffer that stands for the caller's memory in a type's read or
+ * write (`user_buffers`). */
+struct bounce {
+    uint8_t *at;
+    uint32_t size;
+    uint8_t small[256]; /* the buffer when the heap has no room */
+};
+
+/** Have a buffer for a move of `count` bytes: as many, VFS_BOUNCE_BYTES at
+ * most, or a page, or the bytes in `b` itself, so that a full heap makes a
+ * move slow and never fails it. `bounce_put` gives it back. */
+static void bounce_get(struct bounce *b, uint32_t count)
+{
+    b->size = count < VFS_BOUNCE_BYTES ? count : VFS_BOUNCE_BYTES;
+    b->at = b->size > sizeof(b->small) ? kmalloc(b->size) : NULL;
+    if (!b->at && b->size > PAGE_SIZE) {
+        b->size = PAGE_SIZE;
+        b->at = kmalloc(b->size);
+    }
+    if (!b->at) {
+        b->at = b->small;
+        b->size = b->size < sizeof(b->small) ? b->size : (uint32_t)sizeof(b->small);
+    }
+}
+
+/** Give back the buffer of `bounce_get`. */
+static void bounce_put(struct bounce *b)
+{
+    if (b->at != b->small) {
+        kfree(b->at);
+    }
+}
+
+/** `vfs_read` into `buf`, `count` bytes of the caller's memory, for a type
+ * that takes kernel buffers alone. */
+static int32_t read_bounced(struct vfs_mount *mnt, void *handle, uint8_t *buf, uint32_t count,
+                            uint64_t offset)
+{
+    struct bounce b;
+    uint32_t done = 0, take, left = 0;
+    int32_t n;
+
+    bounce_get(&b, count);
+    do {
+        take = count - done < b.size ? count - done : b.size;
+        n = mnt->type->ops->read(mount_base(mnt), handle, b.at, take, offset + done);
+        if (n > 0) {
+            left = (uint32_t)copy_to_buffer(buf + done, b.at, (uint32_t)n, BUFFER_FAULT);
+            done += (uint32_t)n - left;
+        }
+    } while (n == (int32_t)take && left == 0 && done < count);
+    bounce_put(&b);
+    if (done > 0) {
+        return (int32_t)done;
+    }
+    return left != 0 ? -EFAULT : n;
+}
+
+/** `vfs_write` of `buf`, `count` bytes of the caller's memory, for a type
+ * that takes kernel buffers alone. */
+static int32_t write_bounced(struct vfs_mount *mnt, void *handle, const uint8_t *buf,
+                             uint32_t count, uint64_t offset)
+{
+    struct bounce b;
+    uint32_t done = 0, take, left;
+    int32_t n;
+
+    bounce_get(&b, count);
+    do {
+        take = count - done < b.size ? count - done : b.size;
+        left = (uint32_t)copy_from_buffer(b.at, buf + done, take, BUFFER_FAULT);
+        take -= left;
+        n = take == 0 ? -EFAULT
+                      : mnt->type->ops->write(mount_base(mnt), handle, b.at, take, offset + done);
+        if (n > 0) {
+            done += (uint32_t)n;
+        }
+    } while (n == (int32_t)take && left == 0 && done < count);
+    bounce_put(&b);
+    return done > 0 ? (int32_t)done : n;
+}
+
+/** Whether a read or a write of `count` bytes at `buf` through `mnt` goes by
+ * a kernel buffer: `buf` is the caller's memory and the type does not copy
+ * to and from that itself (`user_buffers`). */
+static int bounced(const struct vfs_mount *mnt, const void *buf, uint32_t count)
+{
+    return count > 0 && !mnt->type->user_buffers && buffer_is_user((uintptr_t)buf);
+}
+
 int32_t vfs_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t count, uint64_t offset)
 {
     if (vfs_mount_gone(mnt)) {
@@ -5559,6 +5665,9 @@ int32_t vfs_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t count,
     }
     if (!mnt->type->ops->read) {
         return -EINVAL;
+    }
+    if (bounced(mnt, buf, count)) {
+        return read_bounced(mnt, handle, buf, count, offset);
     }
     return mnt->type->ops->read(mount_base(mnt), handle, buf, count, offset);
 }
@@ -5596,7 +5705,9 @@ int32_t vfs_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t
         return -EROFS;
     }
     filecache_before(mnt, handle_node(mnt, handle), &was);
-    n = mnt->type->ops->write(mount_base(mnt), handle, buf, count, offset);
+    n = bounced(mnt, buf, count)
+            ? write_bounced(mnt, handle, buf, count, offset)
+            : mnt->type->ops->write(mount_base(mnt), handle, buf, count, offset);
     filecache_changed(mnt, handle_node(mnt, handle), &was, offset < was.size ? offset : was.size,
                       offset + (count ? count : 1u));
     return n;
@@ -6034,6 +6145,23 @@ int vfs_sync_all(const struct vfs_mount *asked)
     return answer;
 }
 
+/* Covers each mount's `aged`, 64 bits, which i686 reads in two. */
+static struct spinlock aged_lock = SPINLOCK_INIT_NAMED("mount.aged");
+
+/** Whether the age of `m` (`aged`) is at or before a nonzero `before`, the
+ * age then cleared. */
+static int aged_take(struct vfs_mount *m, uint64_t before)
+{
+    uint32_t flags = spin_lock_irqsave(&aged_lock);
+    int due = before != 0 && m->aged != 0 && m->aged <= before;
+
+    if (due) {
+        m->aged = 0;
+    }
+    spin_unlock_irqrestore(&aged_lock, flags);
+    return due;
+}
+
 /*
  * The files given to other volumes. A move between two volumes is a copy, or a
  * new symbolic link, and a removal, which nothing but their order keeps apart
@@ -6194,8 +6322,7 @@ void vfs_writeback_all(uint64_t before, uint64_t since)
             vfs_enter(m) != 0) {
             continue;
         }
-        if (before != 0 && m->aged != 0 && m->aged <= before) {
-            m->aged = 0; /* before the writes, so an age kept meanwhile stays */
+        if (aged_take(m, before)) { /* before the writes, so an age kept meanwhile stays */
             if (m->type->ops->writeback) {
                 (void)m->type->ops->writeback(m, ~(uint64_t)0);
             }
@@ -6210,22 +6337,16 @@ void vfs_writeback_all(uint64_t before, uint64_t since)
     }
 }
 
-void vfs_writeback_aged(const struct vfs_mount *mnt, uint64_t born)
+void vfs_writeback_aged(struct vfs_mount *mnt, uint64_t born)
 {
-    const struct vfs_mount *base = vfs_mount_base(mnt);
-    int i;
+    struct vfs_mount *base = mount_base(mnt);
+    uint32_t flags = spin_lock_irqsave(&aged_lock);
 
     born = born ? born : 1u;
-    for (i = 0; i < vfs_mount_slots(); i++) {
-        struct vfs_mount *m = mount_slot(i);
-
-        if (m == base) {
-            if (m->aged == 0 || born < m->aged) {
-                m->aged = born;
-            }
-            return;
-        }
+    if (base->aged == 0 || born < base->aged) {
+        base->aged = born;
     }
+    spin_unlock_irqrestore(&aged_lock, flags);
 }
 
 /** `vfs_getattr` for a caller that may lack the big lock, which it takes on a
@@ -6554,17 +6675,17 @@ static int names_kind(struct vfs_mount *mnt, int kind)
 /**
  * Begin the same change for every other walk, with the walk sequence: before
  * the type's call, `first`, and after it on a mount that sets
- * `names_after_call`, FUSE's, overlay's and ext2's, whose calls may wait
- * for a process, a layer or the disk while every walk of a path would wait
- * for the change. The change then brackets only the VFS's own records,
- * which it updates after the call, and a walk that spans the call sees the
- * sequence move; during the call the directories' locks, which the caller
- * holds and the type's lookups take, keep a lookup there from its
- * intermediate states. Each wrapper calls it once with `first` set and once
- * without, and ends the change with `names_end`; `kind` is WALK_COUNTED or
- * WALK_RENAME. The names of KRFFS have no counts, and a walk without the big
- * lock crosses the boot root by them (`cached_hop`), so any change of one is
- * of WALK_PLACES.
+ * `names_after_call`, FUSE's, overlay's, ext2's and tmpfs's, whose calls may
+ * wait for a process, a layer or the disk, or give way as they free a file's
+ * pages, while every walk of a path would wait for the change. The change
+ * then brackets only the VFS's own records, which it updates after the call,
+ * and a walk that spans the call sees the sequence move; during the call the
+ * directories' locks, which the caller holds and the type's lookups take,
+ * keep a lookup there from its intermediate states. Each wrapper calls it
+ * once with `first` set and once without, and ends the change with
+ * `names_end`; `kind` is WALK_COUNTED or WALK_RENAME. The names of KRFFS have
+ * no counts, and a walk without the big lock crosses the boot root by them
+ * (`cached_hop`), so any change of one is of WALK_PLACES.
  */
 static void names_begin(struct vfs_mount *mnt, int first, int kind)
 {
@@ -7876,7 +7997,7 @@ static int kfs_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags,
 }
 
 const struct vfs_type vfs_krffs_type = {"krffs", kfs_mount, &krffs_ops,     1, 0, 0, 0, 0,
-                                        0,       0,         VFS_DIRECT_ANY, 0, 0};
+                                        0,       0,         VFS_DIRECT_ANY, 0, 0, 0};
 
 /* The three synthetic types, of /dev, /proc and /sys. */
 
@@ -9402,15 +9523,16 @@ static int sysfs_option(const char *key, const char *value)
 /* /dev's type, by Linux's name for it, which the mount tables show: systemd
  * reads it there to judge whether udev's events will come. */
 const struct vfs_type vfs_devfs_type = {
-    "devtmpfs", devfs_mount, &devfs_vops, 0, 1, 1, 0, 0, 0, 0, VFS_DIRECT_NONE, devtmpfs_option, 1};
+    "devtmpfs", devfs_mount,     &devfs_vops,     0, 1, 1, 0, 0, 0,
+    0,          VFS_DIRECT_NONE, devtmpfs_option, 1, 0};
 const struct vfs_type vfs_devpts_type = {"devpts", devpts_mount,    &devfs_vops,   0, 1, 0, 0, 0, 0,
-                                         0,        VFS_DIRECT_NONE, devpts_option, 1};
+                                         0,        VFS_DIRECT_NONE, devpts_option, 1, 0};
 const struct vfs_type vfs_procfs_type = {"proc", procfs_mount,    &procfs_vops, 0, 1, 0, 0, 0, 0,
-                                         0,      VFS_DIRECT_NONE, proc_option,  1};
+                                         0,      VFS_DIRECT_NONE, proc_option,  1, 0};
 const struct vfs_type vfs_sysfs_type = {"sysfs", sysfs_mount,     &sysfs_vops,  0, 1, 1, 0, 0, 0,
-                                        0,       VFS_DIRECT_NONE, sysfs_option, 1};
+                                        0,       VFS_DIRECT_NONE, sysfs_option, 1, 0};
 const struct vfs_type vfs_debugfs_type = {
-    "debugfs", debugfs_mount, &debugfs_vops, 0, 1, 0, 0, 0, 0, 0, VFS_DIRECT_NONE, 0, 0};
+    "debugfs", debugfs_mount, &debugfs_vops, 0, 1, 0, 0, 0, 0, 0, VFS_DIRECT_NONE, 0, 0, 0};
 
 const struct vpath *vfs_synth_vpath(struct vfs_mount *mnt, void *node)
 {
@@ -9551,6 +9673,7 @@ static void install_permanent(void)
     mounts[3]->flags = VFS_MS_NOSUID | VFS_MS_NODEV;
     install(4, &vfs_tmpfs_type, "", "", 0, "mode=0555,size=0,nr_inodes=0");
     mounts[4]->flags = VFS_MS_NOSUID | VFS_MS_NODEV;
+    rcu_assign_pointer(memfd_record, mounts[4]);
     install(5, &vfs_sysfs_type, "/sys", "sysfs", mounts[0], 0);
     mounts[5]->flags = VFS_MS_NOSUID | VFS_MS_NODEV | VFS_MS_NOEXEC;
     install(6, &vfs_mqueue_type, "/dev/mqueue", "mqueue", mounts[1], 0);
@@ -9561,7 +9684,7 @@ static void install_permanent(void)
 
 struct vfs_mount *vfs_memfd_mount(void)
 {
-    return mounts[4];
+    return memfd_record;
 }
 
 static int root_installed;

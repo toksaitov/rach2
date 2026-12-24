@@ -130,7 +130,10 @@ int walk_count_still(const struct walk_count *c, uint32_t moves);
  * held at one moment, that of the check. `seq` is the one sequence for the
  * stamp of the walk's answer, read just before the last check, so that nothing
  * on the path has changed since it; a walk that asks that sequence alone
- * (WALK_ASK_ALL) read it before anything else, and notes no name.
+ * (WALK_ASK_ALL) read it before anything else, and notes no name. The mode and
+ * the owner of the last name's directory, Linux's nd->dir_mode and dir_vfsuid,
+ * are for an open with O_CREAT (`vfs_resolve_cached`), 0 unless the directory
+ * is sticky.
  */
 struct walk_seen {
     uint64_t seq;
@@ -145,6 +148,8 @@ struct walk_seen {
     int full;           /* the walk read what no count tells of, or too many names */
     int named;          /* no directory was being renamed at the last check */
     uint64_t names_now; /* the renames' sequence then, read before the check */
+    uint32_t dir_mode;
+    uint32_t dir_uid;
     uint32_t n;
     struct walk_seen_name {
         uint32_t chain;

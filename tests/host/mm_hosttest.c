@@ -228,19 +228,27 @@ void up_write(struct rwsem *s)
     rw_ups++;
 }
 
-/** 1: the test is the one thread, under the big lock. */
+/* Whether the row runs without the big lock, and the depth it is then held
+ * to. */
+static int bkl_free, bkl_deep;
+
+/** The test is the one thread, under the big lock but in `reap_rows`. */
 int bkl_held(void)
 {
-    return 1;
+    return !bkl_free || bkl_deep > 0;
 }
 
-/** Nothing: the test runs under the big lock throughout. */
+/** Count a take of the big lock. */
 void bkl_enter(void)
-{}
+{
+    bkl_deep++;
+}
 
-/** Nothing, as `bkl_enter`. */
+/** Count the big lock's give. */
 void bkl_exit(void)
-{}
+{
+    bkl_deep--;
+}
 
 /** 0: the test runs under the big lock throughout. */
 int bkl_pause(void)
@@ -290,10 +298,36 @@ void wq_wake_all(wait_queue_t *wq)
     wakes++;
 }
 
-/** 1: a file may wait, so that `mm_reap` reaches `vm_file_reap`. */
+/* The files that wait for a release, for `reap_rows`, and whether one is
+ * said to wait when none does, so that `mm_reap` looks for one, in every
+ * row but `put_later`. */
+static struct vm_file *dead_files;
+static int dead_said = 1;
+
+/** Whether a file may wait. */
 int vm_file_dead(void)
 {
-    return 1;
+    return dead_said || dead_files;
+}
+
+/** The next of `dead_files`; the look that finds none ends a reap, and is
+ * counted as one. */
+struct vm_file *vm_file_dead_take(void)
+{
+    struct vm_file *f = dead_files;
+
+    reaps += f == NULL;
+    dead_files = f ? f->dead : NULL;
+    return f;
+}
+
+/** Drop a reference, the last of which leaves the file waiting. */
+void vm_file_put(struct vm_file *f)
+{
+    if (--f->refs == 0) {
+        f->dead = dead_files;
+        dead_files = f;
+    }
 }
 
 /** Stop the test: a panic is a failure of the row that made it. */
@@ -341,12 +375,6 @@ void vm_free(vm_space_t *vm)
 {
     (void)vm;
     regions_freed++;
-}
-
-/** Count a reap of the mapped files. */
-void vm_file_reap(void)
-{
-    reaps++;
 }
 
 /** No space here is an out-of-memory victim's, so none is on its list. */
@@ -595,6 +623,7 @@ static void put_later(void)
     ref.node = &program_node;
     CHECK(mm_exe_open(a, &ref) == 0, "the space keeps its program's file");
     pages_freed = dirs_freed = regions_freed = wakes = 0;
+    dead_said = 0;
     mm_get(a);
     mm_put_async(a);
     CHECK(a->users == 1 && wakes == 0 && !put_due(NULL),
@@ -612,6 +641,7 @@ static void put_later(void)
     CHECK(pages_freed == 2 && dirs_freed == 2 && regions_freed == 2 && exe_locks == locks + 1 &&
               !put_due(NULL) && a->dir == NULL && a->holds == 1,
           "kmmput's pass ends both, and the record of one stays for its holder");
+    dead_said = 1;
     mm_unhold(a);
     rows++;
 }
@@ -667,6 +697,45 @@ static void lock_holds(void)
     rows++;
 }
 
+/* The files `reap_rows` released, and those released with the big lock
+ * held. */
+static int released, released_big;
+
+/** Count the release of a file and the big lock at it. */
+static void count_release(struct vm_file *f)
+{
+    (void)f;
+    released++;
+    released_big += bkl_held() != 0;
+}
+
+/** A file is released under the big lock unless its release needs none
+ * (`ends_unlocked`), and one whose last reference a caller that may not
+ * sleep dropped is left to kmmput. */
+static void reap_rows(void)
+{
+    struct vm_file with, without;
+    int before = wakes;
+
+    k_memset(&with, 0, sizeof(with));
+    k_memset(&without, 0, sizeof(without));
+    with.refs = without.refs = 1;
+    with.release = without.release = count_release;
+    without.ends_unlocked = 1;
+    bkl_free = 1;
+    vm_file_put(&without);
+    mm_reap();
+    CHECK(released == 1 && released_big == 0,
+          "a file whose release needs no big lock is released without it");
+    mm_file_put_async(&with);
+    CHECK(released == 1 && wakes == before + 1, "a last put that may not sleep wakes kmmput");
+    mm_reap();
+    CHECK(released == 2 && released_big == 1 && !bkl_held(),
+          "and any other file is released under the big lock, given back after");
+    bkl_free = 0;
+    rows++;
+}
+
 /** Run the rows, or with `--lock-only` the holds of the regions' locks
  * alone; 0 when every check passed, 1 otherwise. */
 int main(int argc, char **argv)
@@ -684,12 +753,13 @@ int main(int argc, char **argv)
     program_file();
     put_later();
     lock_holds();
-    CHECK(rows == 7 && dirs == 11, "every row ran");
+    reap_rows();
+    CHECK(rows == 8 && dirs == 11, "every row ran");
     if (failures) {
         return 1;
     }
     printf("mm-test: pass: a hold keeps the record, a user the memory and the program's file, "
-           "the resident counts keep their kinds, kmmput ends the spaces left to it, and a "
-           "thread's lock holds count\n");
+           "the resident counts keep their kinds, kmmput ends the spaces left to it, a "
+           "thread's lock holds count, and a file is released with the locks it needs\n");
     return 0;
 }

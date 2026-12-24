@@ -1118,7 +1118,13 @@ memory do.
 A device object refuses the caller or the range, as
 .Pa /dev/mem
 refuses a caller without privilege and a frame of RAM; the range meets
-a sealed mapping, as above; or an
+a sealed mapping, as above; a shared mapping that may be written is asked
+of a file that has
+.Dv F_SEAL_WRITE
+or
+.Dv F_SEAL_FUTURE_WRITE
+.Pq Xr memfd_create 2 ;
+or an
 .Fn mmap
 of a file of
 .Xr memfd_secret 2 ,

@@ -291,7 +291,7 @@ static void run_put(void *obj)
     kvm_vm_put(((struct kvm_vcpu *)obj)->vm);
 }
 
-static const struct vm_device_ops run_vm_ops = {run_page, run_put, NULL, 0, NULL};
+static const struct vm_device_ops run_vm_ops = {run_page, run_put, NULL, 0, NULL, 0};
 
 /* A private mapping of a vCPU's run pages: the record its region names,
  * which holds a reference to the VM. */
@@ -360,6 +360,7 @@ static int32_t vcpu_mmap(fd_entry_t *e, struct vma *vma)
             return -ENOMEM;
         }
         c->vf.refs = 1;
+        c->vf.regions = 1;
         c->vf.fill = run_copy_fill;
         c->vf.release = run_copy_release;
         c->vcpu = v;

@@ -430,16 +430,21 @@ static void access_leave(struct ofd_rec *rec, const struct vfs_mount *mnt, const
     rec->spare = a;
 }
 
+/** Count one writer more, or with `by` -1 one less, of `mnt` and of its file
+ * system. The caller holds `ofd_lock`. */
+static void mount_count_writer(struct vfs_mount *mnt, int by)
+{
+    mnt->writers += (uint32_t)by;
+    (mnt->bind_of ? mnt->bind_of : mnt)->fs_writers += (uint32_t)by;
+}
+
 /** Count the write or swap reservation `ofd` holds, if it holds one, among
  * the writers of the mount it is through and of that mount's file system, or
  * with `by` -1 no longer. The caller holds `ofd_lock`. */
 static void access_count_writer(const struct open_file *ofd, int by)
 {
-    struct vfs_mount *mnt = ofd->access_mnt;
-
     if (ofd->access == 1 || ofd->access_writes) {
-        mnt->writers += (uint32_t)by;
-        (mnt->bind_of ? mnt->bind_of : mnt)->fs_writers += (uint32_t)by;
+        mount_count_writer(ofd->access_mnt, by);
     }
 }
 
@@ -462,6 +467,14 @@ void fd_ofd_access_drop(struct open_file *ofd)
     spin_unlock_irqrestore(&ofd_lock, flags);
 }
 
+/** Whether `mnt` refuses a new writer: it or its file system is read-only, or
+ * a remount is making it so. The caller holds `ofd_lock`. */
+static int write_refused(const struct vfs_mount *mnt)
+{
+    return mnt->readonly_pending || vfs_mount_base(mnt)->readonly_pending == 1 ||
+           vfs_mount_rdonly(mnt);
+}
+
 int fd_ofd_access(struct open_file *ofd, const struct vfs_ref *ref, int access)
 {
     uint32_t flags = spin_lock_irqsave(&ofd_lock);
@@ -469,9 +482,7 @@ int fd_ofd_access(struct open_file *ofd, const struct vfs_ref *ref, int access)
     int kind = access == 3 ? 2 : access, writes = access == 3;
     int rc = 0;
 
-    if (access != 2 &&
-        (ref->mnt->readonly_pending || vfs_mount_base(ref->mnt)->readonly_pending == 1 ||
-         vfs_mount_rdonly(ref->mnt))) {
+    if (access != 2 && write_refused(ref->mnt)) {
         rc = -EROFS;
     } else if (a && a->count[2 - kind] > 0) {
         rc = -ETXTBSY;
@@ -522,6 +533,26 @@ void fd_mount_readonly_end(struct vfs_mount *mnt)
     uint32_t flags = spin_lock_irqsave(&ofd_lock);
 
     mnt->readonly_pending = 0;
+    spin_unlock_irqrestore(&ofd_lock, flags);
+}
+
+int fd_mount_write_begin(struct vfs_mount *mnt)
+{
+    uint32_t flags = spin_lock_irqsave(&ofd_lock);
+    int rc = write_refused(mnt) ? -EROFS : 0;
+
+    if (rc == 0) {
+        mount_count_writer(mnt, 1);
+    }
+    spin_unlock_irqrestore(&ofd_lock, flags);
+    return rc;
+}
+
+void fd_mount_write_end(struct vfs_mount *mnt)
+{
+    uint32_t flags = spin_lock_irqsave(&ofd_lock);
+
+    mount_count_writer(mnt, -1);
     spin_unlock_irqrestore(&ofd_lock, flags);
 }
 

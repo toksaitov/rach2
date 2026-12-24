@@ -37,7 +37,7 @@ static void udma_map_put(void *obj)
     dma_buf_put(obj);
 }
 
-static const struct vm_device_ops udma_vm_ops = {udma_page, udma_map_put, NULL, 0, NULL};
+static const struct vm_device_ops udma_vm_ops = {udma_page, udma_map_put, NULL, 0, NULL, 1};
 
 /** Map the pinned pages shared, retaining the buffer for the mapping. */
 static int32_t udma_mmap(struct dma_buf *b, vma_t *vma)
@@ -50,12 +50,12 @@ static int32_t udma_mmap(struct dma_buf *b, vma_t *vma)
     return rc;
 }
 
-/** Return every acquired page reference, including a partial creation. */
+/** Give back every pin taken, those of a partial creation too. */
 static void udma_free(struct udmabuf *u)
 {
     uint32_t i;
     for (i = 0; i < u->count; i++)
-        frame_unref(u->pages[i]);
+        frame_unpin(u->pages[i]);
     kfree(u->pages);
     kfree(u);
 }
@@ -76,71 +76,94 @@ static uintptr_t udma_buf_page(struct dma_buf *b, uint32_t pgoff)
 
 static const struct dma_buf_ops udma_ops = {udma_mmap, udma_release, NULL, udma_buf_page};
 
+/**
+ * Pin the pages of the range `item` of a file in memory at the end of `u`,
+ * which has room for them. The file is sealed against shrinking and not against
+ * writing, since a mapping of the buffer may write its pages, and a pinned page
+ * refuses that seal while the buffer lives (`shmem_deny_writable`), as Linux's
+ * memfd_wait_for_pins finds the folios of memfd_pin_folios. Until every page is
+ * pinned the range counts as a writable mapping, so that no seal comes between
+ * the look and the pins. 0 or a negative errno, with the pins taken left to
+ * `udma_free`.
+ */
+static int32_t udma_range(struct udmabuf *u, const struct udmabuf_create_item *item)
+{
+    const fd_entry_t *e = fd_get(current_proc->fds, (int32_t)item->memfd);
+    uint32_t first = (uint32_t)(item->offset >> 12), pages = (uint32_t)(item->size >> 12);
+    uint32_t seals, i;
+    struct shmem *sh;
+    int32_t rc = 0;
+
+    if (!e || (e->flags & FD_FLAG_PATH) || !e->ofd || !e->ofd->vmnt ||
+        e->ofd->vmnt->type != &vfs_tmpfs_type || !(sh = tmpfs_shmem(e->ofd->vnode))) {
+        return -EBADFD;
+    }
+    seals = tmpfs_seals(e->ofd->vnode);
+    if (!(seals & TMPFS_SEAL_SHRINK) || (seals & TMPFS_SEAL_WRITE)) {
+        return -EINVAL;
+    }
+    if (loop_backs(e->ofd->vmnt, e->ofd->vnode)) {
+        return -EBUSY; /* its pages are reached through the device alone */
+    }
+    if (item->offset > shmem_size(sh) || item->size > shmem_size(sh) - item->offset ||
+        shmem_map_writable(sh) != 0) {
+        return -EINVAL;
+    }
+    for (i = 0; i < pages && rc == 0; i++) {
+        uintptr_t phys = shmem_map_page(sh, first + i);
+
+        rc = phys && frame_pin(phys) == 0 ? 0 : -ENOMEM;
+        if (rc == 0) {
+            u->pages[u->count++] = phys;
+        }
+        if (phys) {
+            (void)frame_unref(phys); /* the file's own hold and the pin keep it */
+        }
+    }
+    shmem_unmap_writable(sh);
+    return rc;
+}
+
 /** Validate and pin each range, concatenating its pages into one buffer. */
 static int32_t udma_create(uint32_t flags, uint32_t count, struct udmabuf_create_item *items)
 {
     struct udmabuf *u;
     struct dma_buf *b;
-    fd_entry_t *e;
-    struct shmem *sh;
-    uint32_t i, j, seals, pages, total = 0;
-    uintptr_t phys;
-    int32_t rc = -EINVAL;
-    if (!count || count > UDMABUF_LIST_LIMIT)
+    uint32_t i, total = 0;
+    int32_t rc = 0;
+
+    if (!count || count > UDMABUF_LIST_LIMIT) {
         return -EINVAL;
+    }
     for (i = 0; i < count; i++) {
-        if ((items[i].offset | items[i].size) & 4095)
+        if (((items[i].offset | items[i].size) & 4095) ||
+            (items[i].size >> 12) > UDMABUF_PAGE_LIMIT - total) {
             return -EINVAL;
-        if ((items[i].size >> 12) > UDMABUF_PAGE_LIMIT - total)
-            return -EINVAL;
+        }
         total += (uint32_t)(items[i].size >> 12);
     }
-    if (!total)
+    if (!total) {
         return -EINVAL;
+    }
     u = kzalloc(sizeof(*u));
-    if (!u)
+    if (!u) {
         return -ENOMEM;
+    }
     u->pages = kmalloc((size_t)total * sizeof(*u->pages));
     if (!u->pages) {
         kfree(u);
         return -ENOMEM;
     }
-    for (i = 0; i < count; i++) {
-        e = fd_get(current_proc->fds, (int32_t)items[i].memfd);
-        if (!e || (e->flags & FD_FLAG_PATH) || !e->ofd || !e->ofd->vmnt ||
-            e->ofd->vmnt->type != &vfs_tmpfs_type || !(sh = tmpfs_shmem(e->ofd->vnode))) {
-            rc = -EBADFD;
-            goto fail;
-        }
-        seals = tmpfs_seals(e->ofd->vnode);
-        if (!(seals & TMPFS_SEAL_SHRINK) || (seals & TMPFS_SEAL_WRITE))
-            goto fail;
-        if (loop_backs(e->ofd->vmnt, e->ofd->vnode)) {
-            rc = -EBUSY; /* its pages are reached through the device alone */
-            goto fail;
-        }
-        if (items[i].offset > sh->size || items[i].size > sh->size - items[i].offset)
-            goto fail;
-        pages = (uint32_t)(items[i].size >> 12);
-        for (j = 0; j < pages; j++) {
-            phys = shmem_map_page(sh, (uint32_t)(items[i].offset >> 12) + j);
-            if (!phys) {
-                rc = -ENOMEM;
-                goto fail;
-            }
-            u->pages[u->count++] = phys;
-        }
+    for (i = 0; i < count && rc == 0; i++) {
+        rc = udma_range(u, &items[i]);
     }
-    b = dma_buf_export((uint64_t)total << 12, &udma_ops, u, NULL);
+    b = rc == 0 ? dma_buf_export((uint64_t)total << 12, &udma_ops, u, NULL) : NULL;
     if (!b) {
-        rc = -ENOMEM;
-        goto fail;
+        udma_free(u);
+        return rc != 0 ? rc : -ENOMEM;
     }
     rc = dma_buf_fd(b, flags & UDMABUF_FLAGS_CLOEXEC ? 02000000u : 0);
     dma_buf_put(b);
-    return rc;
-fail:
-    udma_free(u);
     return rc;
 }
 

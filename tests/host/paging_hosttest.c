@@ -1407,11 +1407,12 @@ static void fault_race_rows(void)
     check(reader.zaps == 0 && reader.changes == 0 && *r == ((pte_t)RACE_FRAME | PTE_P | PTE_U),
           "and leaves alone a space that maps the file but never stored to it");
     gone.dir = gone_dir;
-    check(spaces_join(&gone, &race_file) == 0 && race_spaces.count == 2,
+    check(spaces_join(&gone, &race_file, NULL) == 0 && race_spaces.count == 2,
           "a second space joins the list");
     paging_wrprotect_spaces(&race_spaces, 0, 0xFFFFFFFFu);
-    check(race_spaces.count == 1 && race_spaces.mm[0] == &mm && gone.zaps == 0 && mm.zaps == 4,
-          "a space on the list with no region of the file leaves it at the next walk");
+    check(race_spaces.count == 1 && race_spaces.mm[0] == &mm && gone.zaps == 1 && mm.zaps == 4,
+          "a space on the list with no region of the file leaves it at the next walk, which "
+          "moves its count, so that a store's fault that met it on the list joins again");
     mmap_unlock(&mm);
 
     paging_spaces_free(&race_spaces);

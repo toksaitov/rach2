@@ -581,12 +581,16 @@ static int ovl_readlink_cached(struct vfs_mount *mnt, void *node, char *buf, uin
     return real->type->ops->readlink_cached(real, at, buf, cap);
 }
 
-/** Report an overlay's storage through the top writable or readable layer. */
+/** Report an overlay's storage through the top writable or readable layer,
+ * under that layer's locks where its type needs them (`ovl_layer_enter`). */
 static int ovl_statfs(struct vfs_mount *mnt, struct vfs_statfs *st)
 {
     const struct ovl_fs *fs = mnt->priv;
-    int rc = vfs_statfs(fs->layer[fs->layer[0].mnt ? 0 : 1].mnt, st);
+    struct vfs_mount *layer = fs->layer[fs->layer[0].mnt ? 0 : 1].mnt;
+    int entered = ovl_layer_enter(layer);
+    int rc = vfs_statfs(layer, st);
 
+    ovl_layer_leave(layer, entered);
     if (!rc) {
         st->magic = OVERLAY_MAGIC;
     }
@@ -886,7 +890,7 @@ static struct vfs_ops ovl_ops;
  * namespace lock and, for the steps that change the layers' names,
  * `fs->tree`. */
 const struct vfs_type vfs_overlay_type = {"overlay", ovl_mount, &ovl_ops,        0,    1, 1, 0, 1,
-                                          0,         0,         VFS_DIRECT_NONE, NULL, 1};
+                                          0,         0,         VFS_DIRECT_NONE, NULL, 1, 1};
 
 struct vfs_mount *ovl_base(struct vfs_mount *mnt)
 {

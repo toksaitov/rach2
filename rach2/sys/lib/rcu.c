@@ -277,9 +277,18 @@ static volatile unsigned int gp_asleep;
  * without waiting for the tick. */
 static volatile unsigned int gp_hurry;
 
+/* The callbacks that may wait before a thread that queues one more waits for
+ * a grace period itself: Linux's `qhimark`, past which its processors run
+ * their callbacks without a limit (kernel/rcu/tree.c:419). Here one thread
+ * runs them all, and the makers of four processors outrun it. */
+#define RCU_MANY 10000u
+
 /** Wake the grace-period thread for a callback just queued: always with
- * `hurry`, and otherwise for the first one after it went to sleep. It finds
- * every later one itself, since it looks at the lists again before it sleeps.
+ * `hurry`, and otherwise for the first one after it went to sleep. With
+ * RCU_MANY waiting, a callback no sleeper waits for also sends its thread to
+ * `rcu_throttle` at its return to user mode. The grace-period thread finds
+ * every later callback itself, since it looks at the lists again before it
+ * sleeps.
  * The thread stores `gp_asleep` and the caller its callback, each with a full
  * barrier before it looks at the other's, so that one of the two sees the
  * other's. */
@@ -290,6 +299,8 @@ static void gp_kick(int hurry)
     }
     if (hurry) {
         (void)arch_atomic_xchg(&gp_hurry, 1);
+    } else if (pending > RCU_MANY) {
+        proc_work_set(current_proc, WORK_RCU);
     }
     if (hurry || (gp_asleep && arch_atomic_xchg(&gp_asleep, 0))) {
         wq_wake(&gp_wait, 0);
@@ -403,20 +414,34 @@ static int sync_ended(void *arg)
     return ((const struct rcu_sync *)arg)->done;
 }
 
-/** A grace period is a callback's: the caller sleeps until it runs, as
- * Linux's `wait_rcu_gp`. Before the thread starts only the boot processor
- * runs. */
-void synchronize_rcu(void)
+/** Sleep until a callback of the caller's own has run, and with it those that
+ * its processor had queued before, as Linux's `wait_rcu_gp`. */
+static void sync_wait(void)
 {
     struct rcu_sync s;
 
-    if (!gp_thread || smp_cpu_count() < 2) {
-        return;
-    }
     k_memset(&s, 0, sizeof(s));
     wait_queue_init(&s.wq);
     call_rcu_hurry(&s.head, sync_done);
     (void)wq_wait_event_nointr(&s.wq, sync_ended, &s);
+}
+
+/** A grace period is a callback's. Before the thread starts only the boot
+ * processor runs. */
+void synchronize_rcu(void)
+{
+    if (gp_thread && smp_cpu_count() >= 2) {
+        sync_wait();
+    }
+}
+
+/** With one processor too the wait is for the callbacks, which its
+ * grace-period thread runs only when the makers let it. */
+void rcu_throttle(void)
+{
+    if (pending > RCU_MANY) {
+        sync_wait();
+    }
 }
 
 #endif /* !RACH2_HOSTTEST */

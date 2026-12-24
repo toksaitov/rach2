@@ -776,12 +776,12 @@ void unpin(struct pin *pin)
     pins--;
 }
 
-/** Count the releases of the files the pins held, which VFIO makes at the
+/** Count the releases of the regions the pins held, which VFIO makes at the
  * end of each operation that unpins, and the pins left at the last. Linux
  * unpins inside iommu->lock, which may sleep, in the unmap
  * (vfio_iommu_type1.c:1409), the detach (:2508), the release (:2601) and a
  * failed map (:1490); Rach2's unpin may not, and releases the files after. */
-void vm_file_reap(void)
+void mm_reap(void)
 {
     reaps++;
     reap_pins = pins;

@@ -677,6 +677,33 @@
       ],
       "timing": [],
       "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.ext2cut.mapped",
+      "behavior": "eight processes store through shared mappings of one ext2 file of 192 pages, which QEMU's blklogwrites driver logs, each into its own sector of every page, a word at a time, each word with the sector's number, which only rises, and a check; between the stores they msync a range, fsync, fdatasync, unmap the file and map it anew, and at the end of each of four rounds all have let the file go at once, while a ninth process cuts the file's end and makes it longer 80 times past those pages, the flusher writes back what has been dirty for 50 ms, and a memory.high of 512 KiB for the nine and a process that holds the guest's 96 MiB short have reclaim take the file's pages; a power cut at any point of the log, and a stop after any write, leaves a volume e2fsck repairs where every sector is whole and holds no number below the last that a returned sync covered, and the file ends where the ninth process put its end since the last fsync that kept it",
+      "units": ["ext2", "rach2/sys/mm/filemap.c", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_batch.c", "rach2/sys/fs/ext2_file.c", "tests/system/ext2cut/check.py", "tests/system/ext2cut/replay.py", "tests/system/ext2cut/load.c", "tests/system/ext2cut/maps.c", "tests/system/ext2cut/cut.h"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["ext2cut", "mapped"], "inputs": {}, "repetitions": 1, "seed": 6315},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "e2fsck"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and the replay's processes and removes its directory on every exit but a failure, whose directory the program keeps with the log, the volumes and the console"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "check.py passes: each process of the guest finds in its sector, before each store and after each new mapping of a round, by a load or by read(2), the number it stored last, and the ninth finds zeros in what a growth gave the file back; reclaim has taken at least 100 pages from under a mapping that had stored to them; the run's log replays onto the volume it started from to the volume it left, which e2fsck -fn finds clean after the load's unmount; and at each cut, up to 8000 of them at points before and after the flushes drawn by the seed 6315, each keeping every write before the last flush and a part of those after it, and at a cut after each write that keeps every write before it, e2fsck -fn finds only what ext2.Readme.md lets a stop leave; each sector of the 192 pages holds one number in every word, or the first words of a number and the rest of the one before, each with its check, and no number below the last whose msync, fsync or fdatasync had returned before the cut, by the log's size when its line was read; each sector past them holds what the ninth process stored there, or zeros; and the file's size is one the ninth process had begun to give it by the cut, and none older than the last that an fsync kept", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [
+        {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
+      ],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 3600000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 3600000000, "ceiling_us": 7200000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 1543503872, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
     }
   ]
 }
