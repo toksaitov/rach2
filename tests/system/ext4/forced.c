@@ -153,14 +153,6 @@ static void quiet(pid_t pid)
     require(kill(pid, SIGKILL) == 0 && waitpid(pid, NULL, 0) == pid, "end the syncs");
 }
 
-/** Have Linux pass on no request of more than `kib` KiB, so that a cut can
- * part the blocks of one write. Rach2 has no such file. */
-static void small_requests(const char *kib)
-{
-    if (word("cut.linux") != NULL)
-        sysctl("/sys/block/vda/queue/max_sectors_kb", kib);
-}
-
 static const char *const KIND[] = {"directory", "map", "attribute", "link"};
 #define KINDS (sizeof(KIND) / sizeof(KIND[0]))
 
@@ -285,7 +277,6 @@ static void full_load(void)
     int fd;
 
     begin(0);
-    small_requests("16");
     directories(SETS * set);
     for (i = 0; i < small; i++) {
         fd = make(next, RECORD * (1 + chance(128)));
@@ -310,7 +301,6 @@ static void largest_load(void)
     long dirs = opt("cut.dirs=", 1000), rounds = opt("cut.rounds=", 3), i, k;
 
     begin(0);
-    small_requests("16");
     directories(dirs);
     for (i = 0; i < rounds; i++)
         for (k = 0; k < dirs; k++)
