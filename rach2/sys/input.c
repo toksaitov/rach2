@@ -12,7 +12,7 @@
 
 #include "input.h"
 
-#include "bkltimer.h"
+#include "arch/arch.h"
 #include "display/blank.h"
 #include "evdev.h"
 #include "hrtimer.h"
@@ -21,7 +21,6 @@
 #include "lib/kstring.h"
 #include "lib/spinlock.h"
 #include "kbd.h"
-#include "proc/smp.h"
 #include "proc/suspend.h"
 #include "rtc.h"
 #include "timer.h"
@@ -82,13 +81,13 @@ static int mouse_present;
 
 /*
  * The keys the console has yet to take, the oldest at `console_first`. What the
- * console does with a key, its terminal's echo, a signal, the scrollback, needs
- * the big lock, and a keyboard's report does not wait for that: it leaves the
- * key here, and whoever gets the lock takes them all in order, the reporter
- * itself when the lock is free and otherwise `console_timer`. Linux's keyboard
- * handler leaves its characters in the terminal's flip buffer in the same way,
- * for a work queue. `console_taking` is set while someone takes them, so that
- * what a key itself does to the keyboard's mode takes no other in its middle.
+ * console does with a key, its terminal's echo, a signal, the scrollback, takes
+ * locks that a keyboard's report, under `input_lock`, may not: it leaves the
+ * key here, and takes it once it has let that go. Linux's keyboard handler
+ * leaves its characters in the terminal's flip buffer in the same way, for a
+ * work queue. `console_taking` is set while one processor takes them, which
+ * takes all that others leave meanwhile, so that the console has the keys one
+ * at a time and in order.
  */
 #define CONSOLE_KEYS 64u
 struct console_key {
@@ -98,11 +97,8 @@ struct console_key {
 static struct console_key console_keys[CONSOLE_KEYS];
 static unsigned int console_first;
 static volatile unsigned int console_count;
-static int console_taking;
+static volatile int console_taking;
 static struct spinlock console_keys_lock = SPINLOCK_INIT_NAMED("console_keys_lock");
-
-static void console_take(void);
-static struct bkl_timer console_timer = BKL_TIMER_INIT(console_take, BKL_TICK_INPUT);
 
 /** Start the repeat's timer for `repeat_due`, with a little room to share
  * another interrupt. The caller holds `input_lock`. */
@@ -169,7 +165,9 @@ void input_cancel_repeat(void)
     spin_unlock_irqrestore(&input_lock, flags);
 }
 
-void input_set_leds(unsigned int mask)
+/** Show the LEDs `of`, LED_* of kd.h, of every keyboard as they are in `on`,
+ * and leave the others as they are. */
+static void leds_change(unsigned int of, unsigned int on)
 {
     struct input_keyboard *kb;
     unsigned int was;
@@ -177,7 +175,7 @@ void input_set_leds(unsigned int mask)
 
     flags = spin_lock_irqsave(&input_lock);
     was = leds_wanted;
-    leds_wanted = mask & (LED_SCR | LED_NUM | LED_CAP);
+    leds_wanted = (was & ~of) | (on & of);
     for (kb = keyboards; kb; kb = kb->next) {
         evdev_report_leds(kb->dev, evdev_leds(leds_wanted));
         if (kb->leds && leds_wanted != was) {
@@ -185,6 +183,11 @@ void input_set_leds(unsigned int mask)
         }
     }
     spin_unlock_irqrestore(&input_lock, flags);
+}
+
+void input_set_leds(unsigned int mask)
+{
+    leds_change(LED_SCR | LED_NUM | LED_CAP, mask);
 }
 
 unsigned int input_leds(void)
@@ -239,10 +242,9 @@ int input_raw_bytes(unsigned int keycode, int value, uint8_t *out)
 
 /**
  * Take the console's keys, each as `kd_key_event` and as its raw view, until
- * none is left; nothing when this processor is in the middle of one already.
- * Interrupts are off for the time, since COM1's feeds the same terminal and may
- * find the big lock its own processor's. The caller holds the big lock: the
- * function of `console_timer`.
+ * none is left; nothing while another processor takes them. Interrupts are off
+ * for the time, so that no key that comes on this processor finds a take under
+ * way below it. The caller holds no spinlock.
  */
 static void console_take(void)
 {
@@ -275,8 +277,8 @@ static void console_take(void)
 
 /** A key that needs nothing but its count, as every one does while a graphical
  * session holds the screen, is counted here and not left for later. The queue
- * cannot fill: each reporter serves it after every key it leaves, and waits for
- * the lock once it is half full. */
+ * does not fill: each reporter serves it after every key it leaves, and waits
+ * for the processor that takes the keys once it is half full. */
 void input_console_key(unsigned int keycode, int value)
 {
     unsigned int at;
@@ -297,26 +299,26 @@ void input_console_key(unsigned int keycode, int value)
     spin_unlock_irqrestore(&console_keys_lock, flags);
 }
 
+/** The wait, in an interrupt too, is for a processor with interrupts off, whose
+ * locks no code that this interrupt stopped can hold. */
 void input_console_serve(void)
 {
-    if (console_count == 0) {
-        return;
+    if (console_count != 0) {
+        console_take();
+        while (console_taking && console_count >= CONSOLE_KEYS / 2) {
+            arch_relax();
+        }
     }
-    if (console_count >= CONSOLE_KEYS / 2) {
-        bkl_enter();
-    } else if (!bkl_try_enter()) {
-        bkl_timer_at(&console_timer, rtc_monotonic_ns());
-        return;
-    }
-    console_take();
-    bkl_exit();
 }
 
+/** The other processor takes every key left before this call, with interrupts
+ * off and without sleeping. */
 void input_console_flush(void)
 {
-    bkl_enter();
     console_take();
-    bkl_exit();
+    while (console_taking) {
+        arch_relax();
+    }
 }
 
 /**
@@ -345,29 +347,19 @@ static void deliver(struct input_keyboard *kb, unsigned int keycode, int value, 
 void input_written(uint16_t type, uint16_t code, int32_t value)
 {
     static const unsigned int leds[3] = {LED_NUM, LED_CAP, LED_SCR};
-    unsigned int mask, now;
-    int delay, period;
 
     switch (type) {
     case EV_LED:
         if (code >= 3) {
             return;
         }
-        mask = input_leds();
-        now = value ? mask | leds[code] : mask & ~leds[code];
-        if (now != mask) {
-            input_set_leds(now);
-        }
+        leds_change(leds[code], value ? leds[code] : 0);
         return;
     case EV_REP:
         if (code > REP_PERIOD || value < 0) {
             return;
         }
-        input_get_repeat(&delay, &period);
-        if ((code == REP_DELAY ? delay : period) != value) {
-            input_set_repeat(code == REP_DELAY ? value : delay,
-                             code == REP_PERIOD ? value : period);
-        }
+        input_set_repeat(code == REP_DELAY ? value : -1, code == REP_PERIOD ? value : -1);
         return;
     case EV_KEY:
         input_console_key(code, value);
@@ -478,14 +470,14 @@ int input_keyboard_release(struct evdev *dev, unsigned int keycode)
 }
 
 /**
- * Send the repeats of the held key due by now, the function of
- * `repeat_timer`, which runs with interrupts off and without the big lock: a
- * repeat goes out as `input_key_event`'s events do, with the value
- * KD_KEY_REPEAT, and the next is due a period after the last was due, not after
- * the run that sent it, so that a late run keeps a 33 ms period on average. A
- * run that comes late sends at most four and starts the count again from now. A
- * key whose repeat comes due while the period is 0 repeats no more until it is
- * pressed again, as on Linux, whose timer is not started then.
+ * Send the repeats of the held key due by now, the function of `repeat_timer`,
+ * which runs with interrupts off: a repeat goes out as `input_key_event`'s
+ * events do, with the value KD_KEY_REPEAT, and the next is due a period after
+ * the last was due, not after the run that sent it, so that a late run keeps a
+ * 33 ms period on average. A run that comes late sends at most four and starts
+ * the count again from now. A key whose repeat comes due while the period is 0
+ * repeats no more until it is pressed again, as on Linux, whose timer is not
+ * started then.
  */
 static void repeat_run(struct hrtimer *timer)
 {

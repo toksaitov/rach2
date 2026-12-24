@@ -89,14 +89,13 @@ static uint16_t keymap[INPUT_SET1_KEYMAP];
 
 /*
  * Over what follows, `kbd`, `leds` and the kept bytes, as Linux's serio->lock:
- * the interrupt runs without the big lock and holds this one for a byte, so
- * that a key waits for no processor that holds the big lock. A reconnect and a
- * probe bind and unbind the event device, which needs the big lock, and that is
- * never waited for here. So `kbd.apart` is set while serio0's driver is not at
- * work as usual: the interrupt then only keeps its bytes, and the holder of the
- * big lock takes them in order (`kbd_apart`), the interrupt itself when that
- * lock is free, and otherwise `kbd_timer`. Meanwhile that holder alone changes
- * the state, without this lock.
+ * the interrupt holds it for a byte. A reconnect and a probe bind and unbind
+ * the event device, which takes locks that come before this one, and gives the
+ * console the keys a lost keyboard held. So `kbd.apart` is set while serio0's
+ * driver is not at work as usual: the interrupt then only keeps its bytes, and
+ * whoever finds `kbd.moving` clear, the interrupt or `kbd_timer`, sets it and
+ * takes them in order (`kbd_apart`), as Linux's kseriod alone reconnects a
+ * port. Meanwhile the mover alone changes the state, without this lock.
  */
 static struct spinlock kbd_lock = SPINLOCK_INIT_NAMED("kbd_lock");
 
@@ -119,7 +118,8 @@ static int n_kept;
 static struct {
     int off;        /* the i8042's setup failed: the port is given up */
     int unbound;    /* atkbd left serio0 after a failed reconnect */
-    int apart;      /* the holder of the big lock alone moves the driver on */
+    int apart;      /* the mover alone moves the driver on (`kbd_lock`) */
+    int moving;     /* and there is one */
     int translated; /* the controller translates set 2 into set 1 */
     int portable;   /* the firmware calls the machine portable */
     int due;        /* a BAT came: reconnect once the LED command ends */
@@ -157,9 +157,8 @@ static void kbd_run(void);
 
 /* The next step of the LED command or the probe that no byte from the keyboard
  * makes: a change of the LEDs to send, a byte the controller refused, an answer
- * that did not come. Started from any context (`kbd_leds_changed`), so with
- * `bkl_timer_in` alone. */
-static struct bkl_timer kbd_timer = BKL_TIMER_INIT(kbd_run, BKL_TICK_PLATFORM);
+ * that did not come. */
+static struct bkl_timer kbd_timer = OWN_TIMER_INIT(kbd_run, BKL_TICK_PLATFORM);
 
 /**
  * Write `byte` to the keyboard for the LED command or the probe, whose
@@ -641,8 +640,9 @@ static void byte_apart(uint8_t code, uint32_t now)
  * Move the driver on while `kbd.apart` is set: take the bytes kept, start the
  * reconnect that is due and, with `step` set, make the timer's step. Once the
  * driver is at work again and no byte is left, the interrupt takes its bytes
- * itself. The caller holds the big lock with interrupts off, and not
- * `kbd_lock`.
+ * itself. Nothing while another processor moves it on, which takes the bytes
+ * kept before it ends and starts the timer again, nor once the port is given
+ * up. Interrupts are off, and the caller does not hold `kbd_lock`.
  */
 static void kbd_apart(int step)
 {
@@ -650,6 +650,13 @@ static void kbd_apart(int step)
     uint8_t code;
     int i;
 
+    spin_lock(&kbd_lock);
+    if (kbd.moving || kbd.off) {
+        spin_unlock(&kbd_lock);
+        return;
+    }
+    kbd.moving = 1;
+    spin_unlock(&kbd_lock);
     reconnect_if_due(now);
     spin_lock(&kbd_lock);
     while (n_kept > 0 || step) {
@@ -669,11 +676,12 @@ static void kbd_apart(int step)
         spin_lock(&kbd_lock);
     }
     kbd.apart = kbd.job != JOB_NONE || kbd.unbound || kbd.due;
+    kbd.moving = 0;
     kbd_next();
     spin_unlock(&kbd_lock);
 }
 
-/** The function of `kbd_timer`, under the big lock with interrupts off. */
+/** The function of `kbd_timer`, with interrupts off. */
 static void kbd_run(void)
 {
     spin_lock(&kbd_lock);
@@ -697,13 +705,12 @@ static void kbd_run(void)
  * port would give the last byte again. A byte the status marks as the
  * mouse's is left unread for the mouse's IRQ 12 handler: read here, it would
  * be taken for a key and lost from the mouse's packet. The byte then goes to
- * `byte_at_work`, or while `kbd.apart` is set to `byte_apart`, here or, while
- * another processor holds the big lock, in `kbd_timer`.
+ * `byte_at_work`, or while `kbd.apart` is set to `byte_apart`, here or on the
+ * processor that moves the driver on already.
  *
- * Runs in interrupt context, without the big lock (ISR_UNLOCKED), with an
- * arbitrary process's page directory loaded, so it translates through the
- * kernel's own directory around the work, which may touch kernel data the
- * interrupted one does not map.
+ * Runs in interrupt context (ISR_UNLOCKED), with an arbitrary process's page
+ * directory loaded, so it translates through the kernel's own directory around
+ * the work, which may touch kernel data the interrupted one does not map.
  */
 static void kbd_irq(isr_params_t *params)
 {
@@ -729,11 +736,8 @@ static void kbd_irq(isr_params_t *params)
     }
     apart = kbd.apart;
     spin_unlock(&kbd_lock);
-    if (apart && bkl_try_enter()) {
+    if (apart) {
         kbd_apart(0);
-        bkl_exit();
-    } else if (apart) {
-        bkl_timer_at(&kbd_timer, rtc_monotonic_ns());
     }
     input_console_serve();
     paging_leave_kernel(saved);
@@ -765,14 +769,20 @@ void kbd_init(void)
     pic_unmask_irq(1);
 }
 
-/** Once `kbd.off` is set under the lock no interrupt takes a byte, and one that
- * was taking it has ended; the big lock, which the caller holds, keeps the
- * timer out. */
+/** Once `kbd.off` is set under the lock no interrupt takes a byte, one that was
+ * taking it has ended, and nobody moves the driver on but this call. */
 void kbd_stop(void)
 {
     uint32_t flags = spin_lock_irqsave(&kbd_lock);
-    int said = kbd.off, bound = leds.ready && !kbd.unbound;
+    int said, bound;
 
+    while (kbd.moving) { /* another processor, whose interrupts are off */
+        spin_unlock(&kbd_lock);
+        arch_relax();
+        spin_lock(&kbd_lock);
+    }
+    said = kbd.off;
+    bound = leds.ready && !kbd.unbound;
     kbd.off = 1;
     kbd.apart = 1;
     n_kept = 0;

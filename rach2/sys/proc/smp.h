@@ -32,13 +32,6 @@ struct page_dir;
  * processor's requests (`smp_service`). Never under a spinlock. */
 void bkl_enter(void);
 
-/** Take the big lock, for a kernel thread that does not hold it and has
- * interrupts on: they stay on while it waits, so that the wait, however long,
- * holds up nothing else on this processor, and are off on return. The thread
- * claims its turn as `bkl_enter` does. No statistic counts the wait, which
- * takes in the interrupts served meanwhile. */
-void bkl_enter_open(void);
-
 /** Nonzero when the running thread holds the big lock: this processor's
  * depth, which goes with the thread across a switch. Any context. */
 int bkl_held(void);
@@ -461,22 +454,14 @@ int32_t smp_profile_show(void *data, char *buf, uint32_t cap);
 int32_t smp_profile_store(void *data, const char __user *buf, uint32_t len);
 
 /* The rows of the tick's counts (`bkl_tick_charge`, debugfs's `bkl/tick`):
- * the parts of a tick in the order it runs them. `CLOCK` and `ACCOUNT` run
- * without the big lock, the second on every processor and the first on the one
- * whose tick makes the clock's pass, and so do the services with locks of their
- * own, `HDA` to `VBLANK`: `BLOCK_LAG` and `BLOCK_REQUEST` on the boot
- * processor's ticks, the wake of the log's readers in `SPEAKER` on every tick,
- * and the others by their timers. `LOCK` is the tick's try for the big lock, or
- * its wait. `PLATFORM` and `KLOG` run under it. `LOAD`, the timers of the load
- * average, the pressure and free memory, and the other services from `NETDEV`
- * to `CONSOLE` run by timers, some under the big lock (sys/bkltimer.h) and the
- * others under locks of their own, as the network's do; each row counts apart
- * the calls that ran under the big lock (`bkl_tick_charge_held`). `REARM`, the
- * boot processor's question to the services without a timer when they are next
- * due, takes no big lock. `NESTED` counts the ticks and timers whose locked
- * part ran inside a hold the interrupted code already had, with that part's
- * time, which the rows count too: such time is the interrupted hold's, not
- * vector 32's.
+ * the parts of a tick in the order it runs them, none of which takes the big
+ * lock. `ACCOUNT` is every processor's and `CLOCK` that of the one whose tick
+ * makes the clock's pass; `BLOCK_LAG` and `BLOCK_REQUEST` are the boot
+ * processor's, the wake of the log's readers in `SPEAKER` every tick's, and so
+ * is `KLOG`, the records kept where they were made. The other services, among
+ * them `LOAD`, the timers of the load average, the pressure and free memory,
+ * run by timers (sys/bkltimer.h). `REARM` is the boot processor's question to
+ * the services without a timer when they are next due.
  *
  * The rows from `INTERRUPT` count the local timer's interrupts whole and by
  * their parts outside the lock, on every processor, and overlap the rows of
@@ -498,7 +483,6 @@ enum bkl_tick_row {
     BKL_TICK_VKMS,
     BKL_TICK_VBLANK,
     BKL_TICK_USB,
-    BKL_TICK_LOCK,
     BKL_TICK_LOAD,
     BKL_TICK_NETDEV,
     BKL_TICK_NETCONSOLE,
@@ -508,12 +492,10 @@ enum bkl_tick_row {
     BKL_TICK_IP6,
     BKL_TICK_NETLINK,
     BKL_TICK_IP_LOOP,
-    BKL_TICK_INPUT,
     BKL_TICK_PLATFORM,
     BKL_TICK_CONSOLE,
     BKL_TICK_KLOG,
     BKL_TICK_REARM,
-    BKL_TICK_NESTED,
     BKL_TICK_INTERRUPT,
     BKL_TICK_STALE,
     BKL_TICK_ENTER,
@@ -532,15 +514,10 @@ enum bkl_tick_row {
  * off; no lock is needed, since each processor keeps its own rows. */
 uint64_t bkl_tick_charge(int row, uint64_t start);
 
-/** As `bkl_tick_charge`, for a part that ran under the big lock: the call
- * counts in the row's `held` too. The lock may be given back by now. */
-uint64_t bkl_tick_charge_held(int row, uint64_t start);
-
 /** Write the tick's counts as debugfs's `bkl/tick` shows them: for each row,
- * its calls, their time in TSC cycles and in microseconds, the longest in
- * microseconds, and the calls that ran under the big lock, summed over the
- * processors, each one's rows read whole inside its sequence count. The caller
- * holds the big lock. */
+ * its calls, their time in TSC cycles and in microseconds, and the longest in
+ * microseconds, summed over the processors, each one's rows read whole inside
+ * its sequence count. The caller holds the big lock. */
 int32_t smp_tick_show(void *data, char *buf, uint32_t cap);
 
 /** Zero the tick's counts: each processor zeroes its own rows at its next
