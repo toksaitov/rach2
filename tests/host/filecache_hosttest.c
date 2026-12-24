@@ -273,8 +273,10 @@ void klog(int level, const char *sys, const char *fmt, ...)
     (void)fmt;
 }
 
-/* The type `fc_file_of` takes for ext2's; nothing of it is read. */
-const struct vfs_type vfs_ext2_type;
+/* The type `fc_file_of` takes for ext2's, by its operations, none of which it
+ * calls. */
+static const struct vfs_ops fake_ext2_ops;
+const struct vfs_type vfs_ext2_type = {.name = "ext2", .ops = &fake_ext2_ops};
 
 /* A file: what `vfs_getattr` gives for the node that points here. */
 struct fake_file {

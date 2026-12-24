@@ -297,7 +297,7 @@ static void age_push(struct dentry *e)
  * `dcache_lock`. */
 static void hold_count(const struct vfs_mount *mnt, void *node, int delta, int made)
 {
-    if (mnt->type == &vfs_ext2_type) {
+    if (ext2_drives(mnt->type)) {
         ext2_name_held(node, delta, made);
     }
 }
@@ -505,7 +505,7 @@ static void trim(struct dentry **out)
  * nothing, as one of a node from a table never does. */
 static int put_writes_nothing(const struct vfs_mount *mnt, const void *node)
 {
-    if (mnt->type == &vfs_ext2_type) {
+    if (ext2_drives(mnt->type)) {
         return ext2_put_writes_nothing(mnt, node);
     }
     return mnt->type != &vfs_overlay_type || overlay_put_writes_nothing(node);
