@@ -80,9 +80,10 @@ void fbcon_gfx_begin(void);
  * picture's palette, for the frames drawn after. */
 void fbcon_gfx_palette(const uint8_t *rgb);
 
-/** Draw the picture `pixels`, 320x200 palette indices, on the screen;
- * nothing at the native mode. */
-void fbcon_gfx_frame(const uint8_t *pixels);
+/** Draw `count` lines from line `first` of the picture `pixels`, 320x200
+ * palette indices, on the screen; nothing at the native mode. The caller holds
+ * the console's lock. */
+void fbcon_gfx_lines(const uint8_t *pixels, uint32_t first, uint32_t count);
 
 /** Describe the screen in `*s`, its size, pitch and pixel format, as
  * FB_GETINFO reports it; 0, or -1 when the console is on no framebuffer. */
