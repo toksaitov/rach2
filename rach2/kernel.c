@@ -2024,9 +2024,8 @@ static void exec_program(int argc, char *argv[])
 /**
  * Stop the machine because the boot cannot go on. Never returns.
  *
- * The other processors stop first: until the first program runs they spin
- * for the big lock the boot holds, and a refusal that stopped only this one
- * would leave them so.
+ * The other processors stop first: they take their ticks in their idle
+ * loops, and a refusal that stopped only this one would leave them so.
  */
 static void boot_stop(void)
 {
@@ -4814,7 +4813,9 @@ static const struct debugfs_text_ops lockdep_inject_ops = {lockdep_inject_show,
  * files (`sched_debugfs_init`), the lag device's block/lag
  * (`block_lag_ctl_init`), vfs/bind_trace, vfs/walk_gate
  * (`walk_gate_init`) and, with the checker, lockdep/inject in debugfs;
- * a failure there is logged. */
+ * a failure there is logged. The vDSO's clock comes next (`vclock_start`),
+ * and the processors take interrupts and work once all of it is made
+ * (`smp_let_go`). */
 static void start_processors(void)
 {
     smp_start();
@@ -4847,6 +4848,8 @@ static void start_processors(void)
         klog(KLOG_WARN, "lockdep", "debugfs: inject not registered");
     }
 #endif
+    vclock_start();
+    smp_let_go();
 }
 
 /** Publish the virtio devices and start the console and tablet drivers.
@@ -4919,9 +4922,9 @@ static void start_virtio(void)
  * before anything depends on it. The timing is measured after the network
  * (`check_timing`), and the string routines swept with `rach2.strings`.
  * `rach2.diag` shows the diagnostic numbers once more, on a screen nothing
- * scrolls, before init takes the console. The other processors start last
- * and wait for the big lock until the first program, or the debug shell's
- * first idle wait, lets it go.
+ * scrolls, before init takes the console. The other processors start last,
+ * and take interrupts and work once what they use is made
+ * (`start_processors`).
  *
  * A normal boot then halts when no root is mounted (`refuse_unmounted_root`),
  * and otherwise starts /sbin/init as PID 1 (`boot_init_process`), which does
@@ -5250,7 +5253,6 @@ void kernel_main(const struct boot_info *boot)
     }
 
     start_processors();
-    vclock_start();
 
     rescue_mode = kcmdline_has("rach2.rescue") || kcmdline_has("init=rescue");
 

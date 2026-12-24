@@ -681,7 +681,12 @@ int smp_stop_nmi(void);
 /** Make the boot processor's idle task and start the others the firmware
  * lists, as many as `maxcpus=` allows, the boot one counted; a panic when
  * the heap has no room for the boot processor's idle task. A processor
- * that does not start or come online is reported and left out. */
+ * that does not start or come online is reported and left out. Each waits
+ * with interrupts off, answering requests, until `smp_let_go`. */
 void smp_start(void);
+
+/** Let the started processors take interrupts and work: the boot calls it
+ * once, when what each of them uses has been made. */
+void smp_let_go(void);
 
 #endif /* _SMP_H_ */
