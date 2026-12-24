@@ -874,8 +874,14 @@ uintptr_t drm_gem_shmem_page(struct drm_gem_shmem_object *obj, uint32_t pgoff)
     return sh->leaves[0][pgoff];
 }
 
+/** Nothing: the model's record needs no lock and no list of spaces. */
+void shmem_init(struct shmem *sh)
+{
+    (void)sh;
+}
+
 /** A model object's page at `pgoff`, 0 for one not given yet. */
-uintptr_t shmem_resident(const struct shmem *sh, uint32_t pgoff)
+uintptr_t shmem_resident(struct shmem *sh, uint32_t pgoff)
 {
     return sh->leaves && pgoff < sh->npages ? sh->leaves[0][pgoff] : 0;
 }

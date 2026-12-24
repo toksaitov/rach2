@@ -610,6 +610,12 @@ void *kmalloc(size_t n)
     return malloc(n);
 }
 
+/** The host's malloc, zeroed. */
+void *kzalloc(size_t n)
+{
+    return calloc(1, n);
+}
+
 /** The host's free. */
 void kfree(void *p)
 {
