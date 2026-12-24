@@ -205,11 +205,11 @@ static block_device_t *view_of(struct disk *d, int k)
 static int counted_holds(struct disk *d)
 {
     uint32_t flags = disks_lock();
-    block_device_t *dev = d->dev; /* NULL once the disk is released */
+    block_device_t *dev = d->dev; /* NULL, with no request, once released */
     int k, held = d->opens, parts = d->table.count;
 
     disks_unlock(flags);
-    held += dev ? block_device_holds(dev) : 0;
+    held += block_device_holds(dev);
     for (k = -1; k < parts; k++) {
         held += block_device_holds(view_of(d, k)) + vfs_device_holds(view_of(d, k));
     }
