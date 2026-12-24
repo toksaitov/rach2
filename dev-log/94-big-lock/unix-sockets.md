@@ -120,6 +120,37 @@ Nanoseconds, before at 12771561b and after at 9141a44c0, one run of each within 
 
 [unixpairs.c](unix-sockets/unixpairs.c), [unixnames.c](unix-sockets/unixnames.c) and [unixmake.c](unix-sockets/unixmake.c) make the table again: `build.sh OUT SOURCE` links a program, and `guest.sh KERNEL PROGRAM LOG` runs it in a guest that powers off.
 
+## The wake for room
+
+Added on 24 December (#6926), after a restart of the LENOVO on the thirteenth install took 175 s in place of 2.
+
+**c47c26293 took an edge away that programs wait for.** With it a receive woke the senders only when it found the queue full, which spares a wake for each message. But after a message with a descriptor `dbus-broker` 37 sends nothing more until its edge-triggered epoll says EPOLLOUT and SIOCOUTQ is 0 (`socket_dispatch_write`). Linux says it whenever a message has been received whole and at most a quarter of the sender's buffer is still in use (`unix_write_space`, 597). Without it the bus stood still with its queue empty, at a power-off and at a sign-in.
+
+**The repair, 953806c09 on `later/unix-room-edge`, tells the two apart** (`wake_writers`). A thread asleep in a send is woken only when the queue was full. An epoll is told of each message received whole (`wq_wake_pollers` in `wait_queue.c`). It is meant for the fifteenth system; the fourteenth takes c47c26293 back.
+
+Whether the epoll says EPOLLOUT once the peer has received the one message on the queue, by [unixedge.c](unix-sockets/unixedge.c):
+
+| | Stream | Packets | Datagrams |
+|---|---|---|---|
+| Linux 6.18 | yes | yes | yes |
+| the twelfth, 728ef883d329 | yes | yes | no |
+| the thirteenth, 0838f347a7b2 | no | no | no |
+| the repair, on x86-64, on i686 and in the lock checker's kernel | yes | yes | no |
+
+* The datagrams' "no" is older than all of these kernels and is left as it is.
+* The guest that stood still over 120 s at its power-off takes 1.4 s with the repair, and 1.3 s with c47c26293 taken back (loop s, each once).
+* The lock checker had no report. The host test of `unix.c` has a row for the edge, which fails on c47c26293.
+
+A request of 100 bytes and its answer on a stream, client and server each on a processor of its own, by [unixtrips.c](unix-sockets/unixtrips.c). The median of 8 rounds of 60,000, in two guests of each kernel, the kernels in turn:
+
+| | The server sleeps in an epoll | The server sleeps in the receive |
+|---|---:|---:|
+| the twelfth | 12.3 us | 12.2 us |
+| the thirteenth | 12.8 us | 12.8 us |
+| the repair | 12.5 us | 12.7 us |
+
+The client sleeps once a trip on all three. So neither c47c26293 nor the repair makes such a trip shorter. A first run gave the twelfth 16.3 and 13.7 us, on a busier host, and did not repeat.
+
 ## What is left under the big lock
 
 | What | Where | Goes with |
