@@ -161,7 +161,7 @@ The rows `role` and `lease` of [core.c](graphics/core.c) and all rows of [camera
 
 ## Not checked
 
-* **No run on the LENOVO.** [lenovo.sh](graphics/lenovo.sh) is for a trial start there: it counts the holds of the screen's and the camera's calls and reads the log. In QEMU, with virgl and the test camera, it passed twice at 36965b4e9b. The Intel driver's part was read and linked, and its host tests were changed for it. No machine here has the chip, so none of its races was forced.
+* **No run on the LENOVO.** [lenovo.sh](graphics/lenovo.sh) is for a trial start there: it counts the screen's and the camera's calls and reads the log. In QEMU, with virgl and the test camera, it passed twice at 36965b4e9b, when it counted their holds of the big lock too. It reads `calls`, the file's name since that lock went; in that form it ran with stand-ins for the machine's files and commands alone. The Intel driver's part was read and linked, and its host tests were changed for it. No machine here has the chip, so none of its races was forced.
 * The locks that no program here could load were read only: `virtio_gpu_pages`, `virtio_gpu_host_visible` and `vshm_attach`, whose device QEMU does not have; `virtio_gpu_join`; `drm_apertures_lock`, `kd_mode_lock` and `drm_devices_lock`, which a start or a probe takes.
 * The locks were switched off on the lock checker's kernels alone, since the switch goes by the checker's names.
 * The host tests link, and none was run. No suite was run.
