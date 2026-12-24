@@ -2766,6 +2766,12 @@ int vfs_dir_entry(struct vfs_mount *mnt, const void *node, uint64_t *dir_ino, ch
  */
 int vfs_root_path_unlocked(char *out, uint32_t cap);
 
+/** Take the calling process's root, or the root of the mount table for a
+ * process with none of its own, into `r`, its mount entered and its node held,
+ * for `vfs_ref_release`: 0, or -EBUSY for a mount that cannot be entered. Takes
+ * the big lock where the node needs it. May sleep. */
+int vfs_root_take(struct vfs_ref *r);
+
 struct vpath;
 /** The classification stored in a synthetic node, or NULL when `mnt` is not
  * a mount of one of the three synthetic types. */

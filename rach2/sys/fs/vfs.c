@@ -1941,8 +1941,7 @@ static int own_dir_take(struct vfs_ref *r, void (*own)(struct vfs_ref *))
     return rc;
 }
 
-/** `own_dir_take` of the calling process's root. */
-static int root_take(struct vfs_ref *r)
+int vfs_root_take(struct vfs_ref *r)
 {
     return own_dir_take(r, walk_root);
 }
@@ -12256,7 +12255,7 @@ static int table_path(char *path)
     if (!prefix) {
         return -ENOMEM;
     }
-    rc = root_take(&root);
+    rc = vfs_root_take(&root);
     if (rc == 0 && root.node == root.mnt->root) {
         k_strncpy(prefix, rcu_dereference(const char, root.mnt->covered_path),
                   VFS_COVERED_PATH_MAX);
@@ -12746,7 +12745,7 @@ static int unmount_target(const char *target, char *out)
     int rc;
 
     if (current_proc && current_proc->fs->root_mnt) {
-        rc = root_take(&root);
+        rc = vfs_root_take(&root);
         if (rc != 0) {
             return rc;
         }
@@ -13485,7 +13484,7 @@ int vfs_pivot_mounts(const char *new_root, const char *put_old, struct vfs_ref *
     while (rc == 1) {
         vfs_seq_wait(&seq);
         vfs_stamp_init(&since, seq, 1);
-        rc = root_take(&old->root);
+        rc = vfs_root_take(&old->root);
         if (rc != 0) {
             break;
         }
