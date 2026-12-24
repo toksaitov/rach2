@@ -40,10 +40,10 @@ static int leave_memhigh(process_t *p, int locked)
 }
 
 /**
- * The wait of the thread `p` for the callbacks of RCU that pile up
- * (`rcu_throttle`), without the big lock, which is given back when the entry
- * took it (`locked`), with interrupts on and the thread marked in a call.
- * Interrupts are off again at the return, whose 0 is the caller's new
+ * What the thread `p` does about the callbacks of RCU that pile up on its
+ * processor (`rcu_relieve`), without the big lock, which is given back when
+ * the entry took it (`locked`), with interrupts on and the thread marked in a
+ * call. Interrupts are off again at the return, whose 0 is the caller's new
  * `locked`.
  */
 static int leave_rcu(process_t *p, int locked)
@@ -57,7 +57,7 @@ static int leave_rcu(process_t *p, int locked)
     p->in_syscall = 1;
     flags = kirq_save();
     kirq_restore(flags | 0x200u);
-    rcu_throttle();
+    rcu_relieve();
     (void)kirq_save();
     p->in_syscall = was_in_call;
     return 0;
@@ -76,7 +76,7 @@ static int leave_rcu(process_t *p, int locked)
  * then the debug registers (`debugreg_resume`) and a timed wake's record
  * (`waketime_return`). Before all of them come the penalty of charges past
  * memory.high (`leave_memhigh`), whose sleep a signal ends, so that the signal
- * is delivered after it, and the wait for callbacks of RCU (`leave_rcu`). A
+ * is delivered after it, and the callbacks of RCU that pile up (`leave_rcu`). A
  * delivery holds no lock but those it takes itself, as Linux's get_signal takes
  * the siglock, so that a thread its tracer, a stop or a slow page of its stack
  * keeps there holds up no other.

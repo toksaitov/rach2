@@ -1909,12 +1909,9 @@ void setup_process_stack(process_t *proc, void (*entry_point)(void))
     arch_context_init(proc, kthread_start);
 }
 
-process_t *kthread_create(const char *name, void (*entry)(void))
-{
-    return kthread_create_data(name, entry, NULL);
-}
-
-process_t *kthread_create_data(const char *name, void (*entry)(void), void *data)
+/** Make the kernel thread `name` that begins at `entry` with `data` in its
+ * record, ready on one of the processors of `cpus`, or NULL. */
+static process_t *kthread_make(const char *name, void (*entry)(void), void *data, uint64_t cpus)
 {
     process_t *p;
     uintptr_t base;
@@ -1933,12 +1930,29 @@ process_t *kthread_create_data(const char *name, void (*entry)(void), void *data
     p->space_root = 0;
     p->page_dir = NULL;
     p->parent_pid = 0;
-    proc_set_comm(p, name);
+    k_strncpy(p->comm, name, sizeof(p->comm) - 1); /* a '/' and all: rcuc/0 */
+    p->comm[sizeof(p->comm) - 1] = 0;
     setup_process_stack(p, entry);
     p->kthread_data = data;
+    p->affinity = cpus;
     sched_make_ready(p);
     kirq_restore(flags);
     return p;
+}
+
+process_t *kthread_create(const char *name, void (*entry)(void))
+{
+    return kthread_create_data(name, entry, NULL);
+}
+
+process_t *kthread_create_data(const char *name, void (*entry)(void), void *data)
+{
+    return kthread_make(name, entry, data, ~(uint64_t)0);
+}
+
+process_t *kthread_create_on_cpu(const char *name, void (*entry)(void), void *data, int cpu)
+{
+    return kthread_make(name, entry, data, (uint64_t)1 << cpu);
 }
 
 void proc_child_info(const process_t *child, const process_t *receiver, struct k_siginfo *info)
