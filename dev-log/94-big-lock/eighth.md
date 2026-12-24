@@ -28,6 +28,7 @@ At 21:47:34 a guest of head B began `timer-races.c`'s last row but two, which se
 * **The host:** eight other guests ran within that minute, each in its usual time, the last until 21:47:52. The one that stopped should have ended at 21:47:45. So the host did not stop them all. Whether it stopped one is not known.
 * **By reading:** the manager found no fault in the clock's setting, nor I in `apictimer.c` and the idle loop. An idle processor keeps a time for the watchdog, 4 s at most, and that pass serves every timer that is due, so one lost timer costs seconds and not a minute.
 * **Loop v's run of 19:20** (`writes.md`, chapter 2) stopped the same way on a kernel without these timers.
+* **The stop of the other processors at the power off** can hang this kernel when it is forced, but this guest could hardly reach it (`power-off-stop.md`).
 
 `eighth/stopped.py` runs a guest so that the next stop tells more.
 
