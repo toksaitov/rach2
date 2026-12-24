@@ -596,7 +596,7 @@ static int kv_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **
 {
     struct krffs_volume *vol = vol_of(mnt);
     struct krffs_inode *d = dir ? dir : mnt->root;
-    uint64_t found;
+    uint64_t found = 0;
     int rc = 0;
 
     if (name[0] == '.' && name[1] == '\0') {
