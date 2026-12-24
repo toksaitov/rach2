@@ -6227,6 +6227,7 @@
         {"assertion_id": "ns-addr", "checks": "The child gives vpn0 10.77.0.1/24 and sets it up; its address dump has the address and the first namespace's does not.", "source": "program"},
         {"assertion_id": "ns-route", "checks": "The child's routes to 10.78.0.0/16 in its main table and 10.79.0.0/16 in table 52, with a rule of priority 100 to table 52, take vpn0 in ip route get, and ip rule lists the rule between Linux's three; the first namespace has neither route nor rule.", "source": "program"},
         {"assertion_id": "ns-deliver", "checks": "A UDP datagram to 10.77.0.1 written into vpn0 reaches the child's socket bound to any address at its port, and not the first namespace's socket bound to the same.", "source": "program"},
+        {"assertion_id": "ns-ping", "checks": "The three operations of ping(2) to this machine are ENETUNREACH in the child's namespace and are answered in the first.", "source": "program"},
         {"assertion_id": "ns-move", "checks": "RTM_NEWLINK with IFLA_NET_NS_PID moves the TUN mv0 into the child, where it keeps its index, and IFLA_NET_NS_FD of the first namespace moves it back; moving lo is EINVAL.", "source": "program"},
         {"assertion_id": "ns-gone", "checks": "When the child ends, mv1, moved into its namespace, and gone0, made there with TUNSETPERSIST, are removed; mv1's descriptor reads EBADFD and the first namespace makes an mv1 again.", "source": "program"}
       ],

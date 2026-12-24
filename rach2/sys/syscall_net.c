@@ -1885,11 +1885,26 @@ static int32_t do_recvfrom(fd_entry_t *entry, uintptr_t buf_ptr, int len, int fl
     return (flags & MSG_TRUNC) ? whole : bytes;
 }
 
-/** SC_PING: an ICMP echo to `dst_ip`; the round-trip time in ticks, or the
- * error of `icmp_ping`. */
-static int32_t do_ping(uint32_t dst_ip)
+/**
+ * SC_PING_DATA: an ICMP echo to the address `args[0]` with `args[1]` bytes
+ * of data and the hop limit `args[2]`. Returns the reply's ICMP length in
+ * the low 16 bits and its hop limit in the 8 above them, or -EINVAL for a
+ * hop limit outside 1 to 255, -EMSGSIZE, or the error of `icmp_ping_data`.
+ */
+static int32_t do_ping_data(const unsigned long *args)
 {
-    return (int32_t)icmp_ping(dst_ip);
+    uint16_t got = 0;
+    uint8_t got_ttl = 0;
+    int rc;
+
+    if (args[2] < 1 || args[2] > 255) {
+        return -EINVAL;
+    }
+    if (args[1] != (uint32_t)args[1]) {
+        return -EMSGSIZE;
+    }
+    rc = icmp_ping_data((uint32_t)args[0], (uint32_t)args[1], (uint8_t)args[2], &got, &got_ttl);
+    return rc < 0 ? rc : (int32_t)((uint32_t)got | (uint32_t)got_ttl << 16);
 }
 
 /**
@@ -1912,8 +1927,7 @@ static int32_t do_ping6(const unsigned long *args)
         return -EINVAL;
     }
     flags = net_enter();
-    known = !args[1] ||
-            (args[1] <= 0x7ffffffful && net_ns_seen() && netdev_by_index((int)args[1]) != NULL);
+    known = !args[1] || (args[1] <= 0x7ffffffful && netdev_by_index((int)args[1]) != NULL);
     net_unlock(flags);
     if (!known) {
         return -ENODEV;
@@ -1926,6 +1940,31 @@ static int32_t do_ping6(const unsigned long *args)
     }
     rc = icmp_ping6_data(dst, (int)args[1], (uint32_t)args[2], (uint8_t)args[3], &got, &got_hlim);
     return rc < 0 ? rc : (int32_t)((uint32_t)got | (uint32_t)got_hlim << 16);
+}
+
+/** Whether sub-call `call` is one of the kernel's own echo, which names no
+ * socket. */
+static int is_ping(int call)
+{
+    return call == SC_PING || call == SC_PING_DATA || call == SC_PING6;
+}
+
+/**
+ * Run the echo sub-call `call` with its arguments `args`. The stack sends
+ * an echo in the first network namespace, whoever asks, so a caller in
+ * another is refused with -ENETUNREACH, as the send of a raw socket there is
+ * (`cut_off`). SC_PING returns the round-trip time in ticks or the error of
+ * `icmp_ping`, and the others what `do_ping_data` and `do_ping6` do.
+ */
+static int32_t do_ping(int call, const unsigned long *args)
+{
+    if (!net_ns_seen()) {
+        return -ENETUNREACH;
+    }
+    if (call == SC_PING_DATA) {
+        return do_ping_data(args);
+    }
+    return call == SC_PING6 ? do_ping6(args) : (int32_t)icmp_ping((uint32_t)args[0]);
 }
 
 /** Whether the handshake of `sock` has completed: ESTABLISHED, or
@@ -6085,24 +6124,6 @@ static int32_t socket_run(int call, fd_entry_t *e, const unsigned long *args)
                          (int)args[5]);
     case SC_RECVFROM:
         return do_recvfrom(e, args[1], (int)USER_RW_LEN(args[2]), (int)args[3], args[4], args[5]);
-    case SC_PING:
-        return do_ping((uint32_t)args[0]);
-    case SC_PING_DATA: {
-        uint16_t got = 0;
-        uint8_t got_ttl = 0;
-        int rc;
-
-        if (args[2] < 1 || args[2] > 255) {
-            return -EINVAL;
-        }
-        if (args[1] != (uint32_t)args[1]) {
-            return -EMSGSIZE;
-        }
-        rc = icmp_ping_data((uint32_t)args[0], (uint32_t)args[1], (uint8_t)args[2], &got, &got_ttl);
-        return rc < 0 ? rc : (int32_t)((uint32_t)got | (uint32_t)got_ttl << 16);
-    }
-    case SC_PING6:
-        return do_ping6(args);
     case SC_CONNECT:
         return do_connect(e, args[1], (int)args[2]);
     case SC_LISTEN:
@@ -6236,10 +6257,11 @@ int32_t socket_call(int call, unsigned long *args)
     if (call == SC_RECVMMSG) {
         return recvmmsg_call(args, 0);
     }
-    e = (call != SC_SOCKET && call != SC_PING && call != SC_PING_DATA && call != SC_PING6 &&
-         current_proc)
-            ? fd_get(current_proc->fds, (int)args[0])
-            : (fd_entry_t *)0;
+    if (is_ping(call)) {
+        return do_ping(call, args);
+    }
+    e = (call != SC_SOCKET && current_proc) ? fd_get(current_proc->fds, (int)args[0])
+                                            : (fd_entry_t *)0;
     if (e && e->type == FD_TYPE_UNIX) {
         return socket_by_family(call, e, args, 1);
     }

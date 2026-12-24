@@ -1,4 +1,4 @@
-.Dd November 3, 2026
+.Dd December 24, 2026
 .Dt PING 2
 .Os
 .Sh NAME
@@ -73,6 +73,11 @@ neighbour cache, as
 describes.
 An error of the first request's send fails the call at once.
 .Pp
+The echo is sent in the first network namespace alone, and a caller in
+another
+.Pq Xr unshare 2
+is refused, as the send of a raw socket there is.
+.Pp
 The call sends an ICMP echo request and waits for a reply.
 It makes at most four attempts, each with a deadline of 1000 ticks
 or one second.
@@ -139,7 +144,9 @@ one card.
 The data of operation 0x1001 is more than 65507 bytes, or that of
 operation 0x1002 more than 65527.
 .It Bq Er ENETUNREACH
-No interface reaches the IPv6 address.
+No interface reaches the IPv6 address, or the caller is in a network
+namespace other than the first, where the three operations fail for any
+address.
 .It Bq Er ENODEV
 The interface index of operation 0x1002 names no interface.
 .It Bq Er ENOMEM
@@ -151,4 +158,5 @@ Transmit errors are not returned separately by this operation.
 .Sh SEE ALSO
 .Xr ping 1 ,
 .Xr socket 2 ,
-.Xr socketcall 2
+.Xr socketcall 2 ,
+.Xr unshare 2
