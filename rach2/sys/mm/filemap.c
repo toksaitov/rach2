@@ -1823,6 +1823,13 @@ struct shmem *filemap_shmem(const struct vm_file *f)
     return f && f->release == filemap_release ? ((const struct filemap *)f)->sh : NULL;
 }
 
+uint64_t filemap_id(const struct vm_file *f)
+{
+    const struct shmem *sh = filemap_shmem(f);
+
+    return sh ? sh->id : 0u;
+}
+
 const struct open_file *filemap_ofd(const struct vm_file *f)
 {
     return f && f->release == filemap_release ? ((const struct filemap *)f)->entry.ofd : NULL;

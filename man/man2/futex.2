@@ -48,9 +48,9 @@ with
 made to share one, name it alike.
 A word in a shared mapping, a file in
 .Pa /dev/shm
-or shared anonymous memory, is named instead by its page's frame and its
-offset in it, which every process mapping the page names alike, unless the
-operation has
+or shared anonymous memory, is named instead by the file and its offset in
+it, which every process mapping the file names alike, also while the page is
+in swap, unless the operation has
 .Dv FUTEX_PRIVATE_FLAG ;
 a mutex made
 .Dv PTHREAD_PROCESS_SHARED
@@ -256,7 +256,7 @@ with the same layout on i386 and x86-64.
 .Dv FUTEX2_PRIVATE ,
 128, names the word as
 .Dv FUTEX_PRIVATE_FLAG
-does, and without it a word in a shared mapping is named by its page as
+does, and without it a word in a shared mapping is named by its file as
 above, so a
 .Dv FUTEX_WAKE
 of
@@ -481,10 +481,12 @@ did not hold its value.
 .Fa uaddr ,
 .Fa timeout ,
 .Fa waiters
-or a word it names is not readable, an address is outside user space, or
-the word
+or a word it names is not readable, an address is outside user space, the
+word
 .Dv FUTEX_WAKE_OP
-changes is not writable.
+changes is not writable, or a word named without
+.Dv FUTEX_PRIVATE_FLAG
+is in a shared mapping of a device's memory, which has no file's pages.
 .It Er EINTR
 A handler ended a wait with a timeout, or one without
 .Dv SA_RESTART

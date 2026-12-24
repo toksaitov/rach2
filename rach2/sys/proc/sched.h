@@ -56,7 +56,10 @@ void sched_set_priority(process_t *p, int policy, unsigned int rt_priority,
 /** Give `p` the nice value `nice`, as `sched_set_priority` does. */
 void sched_set_nice(process_t *p, int32_t nice);
 
-/** Give `p` the inherited priority `prio`, as `sched_set_priority` does. */
+/** Give `p` the inherited priority `prio`, as `sched_set_priority` does, but
+ * with the thread's own lock, `pi_lock`, held by the caller and interrupts off.
+ * One it has already changes nothing, and the thread keeps its place on its
+ * queue, as Linux's rt_mutex_setprio leaves it. */
 void sched_set_inherited(process_t *p, unsigned int prio);
 
 /* What a scheduling call stores in a thread (`sched_change`). */

@@ -160,12 +160,12 @@ static void exit_drop_bkl(void)
  * (`sched_preempt`), also on the exception and signal-delivery paths, which
  * run outside a system call.
  *
- * The thread goes through its end without the big lock, as Linux's do_exit
- * goes through it without a lock of the whole kernel, and each part takes
- * what it needs. The big lock is taken by a part alone, and only where there
- * is something it guards: a PI futex held (`proc_thread_gone`), a file or an
- * object whose release needs it (`fd_end`, `vfs_dirs_put`), datagrams on the
- * loopback backlog, and a session's terminals (`proc_session_end`).
+ * The thread goes through its end without the big lock, as Linux's do_exit goes
+ * through it without a lock of the whole kernel, and each part takes what it
+ * needs. The big lock is taken by a part alone, and only where there is
+ * something it guards: a file or an object whose release needs it (`fd_end`,
+ * `vfs_dirs_put`), datagrams on the loopback backlog, and a session's terminals
+ * (`proc_session_end`).
  *
  * The thread's own part comes first: its robust futexes and the word
  * CLONE_CHILD_CLEARTID names, which are in its address space; then the
