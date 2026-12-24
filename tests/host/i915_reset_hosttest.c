@@ -566,6 +566,7 @@ static void done(struct i915_model *m)
 {
     i915_driver_postclose(&dev.drm, &file_a);
     i915_driver_postclose(&dev.drm, &file_b);
+    i915_requests_leave(&dev);
     i915_requests_unplug(&dev);
     i915_gt_fini(&dev);
     CHECK("done: every context image and range given back", ranges_held == 0);

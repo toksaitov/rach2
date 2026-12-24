@@ -702,6 +702,7 @@ static void done(struct i915_model *m)
 {
     i915_driver_postclose(&dev.drm, &file_a);
     i915_driver_postclose(&dev.drm, &file_b);
+    i915_requests_leave(&dev);
     i915_requests_unplug(&dev);
     i915_gt_fini(&dev);
     i915_ggtt_carry_park(&dev);
@@ -2090,11 +2091,12 @@ static void row_park_kick_after_notice(void)
     /* The ring runs the request only once the worker has its notice, and
      * a pass first takes the notice the default state's request left. One
      * release for the deadline of the waits for other drivers' fences, one
-     * for each engine's submission notice, then the retire worker's. */
+     * for each engine's submission notice between the two steps of the walk
+     * of the one device, to it and past it, then the retire worker's. */
     notice_ring = i915_model_ring_state(&m, 0);
     notice_ring->stuck = 1;
     (void)i915_submit_work();
-    unlocks_left = 1 + I915_NUM_ENGINES + 1;
+    unlocks_left = 1 + 1 + I915_NUM_ENGINES + 1 + 1;
     unlock_when = notice_taken;
     (void)i915_submit_work();
     CHECK("kick: its signal just after the worker took its notice leaves this pass alone",
