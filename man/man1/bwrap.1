@@ -1,4 +1,4 @@
-.Dd December 16, 2026
+.Dd December 24, 2026
 .Dt BWRAP 1
 .Os
 .Sh NAME
@@ -65,14 +65,6 @@ and
 .Fl -unshare-all ,
 which makes a cgroup namespace where the kernel has one, make one whose
 root is the cgroup bubblewrap runs in.
-.It
-In a network namespace that
-.Fl -unshare-net
-makes, a raw or packet socket reaches nothing, so
-.Xr ping 1
-fails there; TCP and UDP reach 127/8 and
-.Ql ::1
-on its loopback interface.
 .It
 After
 .Fn pivot_root

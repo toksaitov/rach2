@@ -73,10 +73,10 @@ neighbour cache, as
 describes.
 An error of the first request's send fails the call at once.
 .Pp
-The echo is sent in the first network namespace alone, and a caller in
-another
-.Pq Xr unshare 2
-is refused, as the send of a raw socket there is.
+The echo is sent in the caller's network namespace
+.Pq Xr unshare 2 ,
+by its interfaces, addresses and routes, and only a reply that arrives there
+answers it.
 .Pp
 The call sends an ICMP echo request and waits for a reply.
 It makes at most four attempts, each with a deadline of 1000 ticks
@@ -90,7 +90,7 @@ The caller sleeps while waiting, allowing other processes to run.
 Each call has an echo identifier of its own, which no other call in
 progress and no ICMP datagram socket
 .Pq Xr socket 2
-holds, so any number of calls run
+of its network namespace holds, so any number of calls run
 at once, from any processes, and a reply ends only the wait of the call
 it answers.
 .Pp
@@ -144,11 +144,10 @@ one card.
 The data of operation 0x1001 is more than 65507 bytes, or that of
 operation 0x1002 more than 65527.
 .It Bq Er ENETUNREACH
-No interface reaches the IPv6 address, or the caller is in a network
-namespace other than the first, where the three operations fail for any
-address.
+No interface of the caller's network namespace reaches the IPv6 address.
 .It Bq Er ENODEV
-The interface index of operation 0x1002 names no interface.
+The interface index of operation 0x1002 names no interface of the caller's
+network namespace.
 .It Bq Er ENOMEM
 The kernel had no memory for a request of more than 1472 bytes of data.
 .It Bq Er ETIMEDOUT

@@ -1,4 +1,4 @@
-.Dd November 3, 2026
+.Dd December 24, 2026
 .Dt SOCKET 2
 .Os
 .Sh NAME
@@ -33,7 +33,8 @@ With
 open, as on a Linux whose
 .Ql net.ipv4.ping_group_range
 admits every group.
-The kernel gives it an echo identifier that no other such socket holds.
+The kernel gives it an echo identifier that no other such socket of its
+network namespace holds.
 It sends only echo requests (type 8, code 0, at least 8 bytes; others
 are
 .Er EINVAL ) ,
@@ -67,7 +68,7 @@ the kernel adds the header.
 data operations return
 .Er EOPNOTSUPP .
 .Dv CAP_NET_RAW
-is required.
+is required in the user namespace that owns the caller's network namespace.
 .It Dv AF_INET6 , SOCK_STREAM
 A TCP stream socket; protocol is zero or IPPROTO_TCP (6).
 .It Dv AF_INET6 , SOCK_DGRAM
@@ -95,11 +96,11 @@ says
 (255) creates a socket that sends IPv6 datagrams the caller built whole,
 header included, and receives nothing, as on Linux.
 .Dv CAP_NET_RAW
-is required.
+is required in the user namespace that owns the caller's network namespace.
 .It Dv AF_PACKET , SOCK_DGRAM No or Dv SOCK_RAW
 A packet socket, which receives the frames of one Ethernet protocol that
-arrive on an interface, whoever they are addressed to, and sends frames of
-its own.
+arrive on an interface of its network namespace, whoever they are addressed
+to, and sends frames of its own.
 With
 .Dv SOCK_DGRAM
 it reads and writes the payload, and the kernel keeps the link header; with
@@ -107,7 +108,7 @@ it reads and writes the payload, and the kernel keeps the link header; with
 it reads and writes the whole frame.
 A TUN has no link header for either.
 .Dv CAP_NET_RAW
-is required.
+is required in the user namespace that owns the caller's network namespace.
 The low 16 bits of
 .Fa protocol
 hold the Ethernet protocol in network byte order, such as IPv4 (0x0800), ARP
@@ -255,7 +256,8 @@ was asked for a domain other than
 .Dv AF_UNIX .
 .It Bq Er EPERM
 A raw IPv4 or IPv6 socket or a packet socket was requested without
-.Dv CAP_NET_RAW .
+.Dv CAP_NET_RAW
+in the user namespace that owns the caller's network namespace.
 .It Bq Er EPROTONOSUPPORT
 An IPv4 or IPv6 stream protocol is neither zero nor
 .Dv IPPROTO_TCP ,

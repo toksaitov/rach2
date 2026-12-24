@@ -1,4 +1,4 @@
-.Dd December 20, 2026
+.Dd December 24, 2026
 .Dt BIND 2
 .Os
 .Sh NAME
@@ -156,9 +156,9 @@ A TCP port already has a live listener at an address that meets the one
 asked for and does not share it by
 .Dv SO_REUSEPORT ,
 or no ephemeral port is free for a bind to port zero.
-Another ICMP datagram socket, or a call of
+Another ICMP datagram socket of the same network namespace, or a call of
 .Xr ping 2
-in progress, holds the echo identifier asked for.
+in progress there, holds the echo identifier asked for.
 .It Er EADDRNOTAVAIL
 The address is not zero, not in
 .Ql 127/8 ,

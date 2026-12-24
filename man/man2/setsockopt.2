@@ -1,4 +1,4 @@
-.Dd December 23, 2026
+.Dd December 24, 2026
 .Dt SETSOCKOPT 2
 .Os
 .Sh NAME
@@ -132,8 +132,11 @@ from a port unreachable.
 The result is zero when no error is pending.
 .It Dv SO_BINDTODEVICE
 The value is an interface-name string.
-A nonempty name must identify a registered interface; an empty string
-clears the setting.
+A nonempty name must identify an interface of the socket's network
+namespace; an empty string clears the setting.
+To change or clear one already made needs
+.Dv CAP_NET_RAW
+in the user namespace that owns that namespace.
 A positive length is required.
 The kernel copies at most 16 bytes into a zero-filled 16-byte buffer and
 sets its byte 15 to zero, so a whole

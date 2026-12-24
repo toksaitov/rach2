@@ -1290,7 +1290,7 @@ for its leading NUL byte.
 .It Pa /proc/net/packet
 Linux's heading and a row for each bound
 .Dv AF_PACKET
-socket, which
+socket of the reader's network namespace, which
 .Ql ss -0
 reads: the socket's address, which is zeros as wide as a pointer; the
 reference count; the type, 2 for

@@ -1,4 +1,4 @@
-.Dd December 16, 2026
+.Dd December 24, 2026
 .Dt CAPGET 2
 .Os
 .Sh NAME
@@ -62,8 +62,9 @@ a port below 1024.
 an interface's configuration and the routes, in the owner of the network
 namespace.
 .It Dv CAP_NET_RAW No (13)
-raw and packet sockets, and
-.Dv SO_BINDTODEVICE .
+raw and packet sockets, and a change of
+.Dv SO_BINDTODEVICE ,
+in the owner of the network namespace.
 .It Dv CAP_IPC_LOCK No (14) and Dv CAP_IPC_OWNER No (15)
 locked memory past
 .Dv RLIMIT_MEMLOCK ,

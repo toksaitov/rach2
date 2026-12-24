@@ -90,7 +90,8 @@ interfaces made or moved into it are removed and the others go back to
 the first namespace.
 A datagram a TUN or TAP of the namespace receives is delivered to the
 namespace's sockets.
-Its TCP and UDP sockets of either family bind, connect and send by the
+Its TCP, UDP, raw and ICMP datagram sockets of either family bind, connect
+and send by the
 namespace's own interfaces, addresses, routes and rules: to 127/8 while its
 .Ql lo
 has 127.0.0.1, to
@@ -103,12 +104,14 @@ an
 .Dv IPV6_PKTINFO
 interface and a scope id that name another namespace's interface fail with
 .Er ENODEV .
-A raw or packet socket there, an ICMP datagram socket among them, binds
-but receives nothing, and its connect and send fail with
-.Er ENETUNREACH ,
-as Rach2's own
+A packet socket there binds to, sends by and receives from the namespace's
+interfaces alone, and Rach2's own
 .Xr ping 2
-does.
+goes by them too.
+A raw or packet socket needs
+.Dv CAP_NET_RAW
+in the user namespace that owns the network namespace, which root of a user
+namespace has over a network namespace made in it.
 .Pa /proc/net
 and
 .Pa /sys/class/net
@@ -292,5 +295,4 @@ A user or PID namespace would be nested past the limit.
 .Xr proc 5
 .Sh STANDARDS
 These are Linux calls.
-Linux also has time namespaces, which this kernel has not, and its
-network namespaces carry raw and packet sockets, which one here does not.
+Linux also has time namespaces, which this kernel has not.
