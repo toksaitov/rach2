@@ -39,7 +39,7 @@ A copy wrote to the number of its descriptor and looked that up anew for each pi
 
 ## Which calls still hold it
 
-`bkl/calls` charges each call's holds to its thread. Part `h` of [netdevs.c](net-devices/netdevs.c) does each of these twenty times: on x86-64, on i686 and on the lock checker's kernel no call of the network held the big lock.
+`bkl/calls` charges each call's holds to its thread. Part `h` of [netdevs.c](net-devices/netdevs.c) does each of these twenty times: on x86-64 and i686 no call of the network held the big lock. Each count has one hold of an `open` and a `close`, those of the table itself, and two have one of a page fault.
 
 * a pair of interfaces made, given an address, a route and a neighbour, listed three ways, and removed
 * the ioctls of an interface
@@ -47,6 +47,7 @@ A copy wrote to the number of its descriptor and looked that up anew for each pi
 * `sendfile` and the three kinds of `splice`, with a TCP and an AF_UNIX socket
 * the kernel's ping
 * a bridge made, given a port, and removed
+* a netlink socket of routing, of netfilter and of generic netlink, bound and closed, and the first line, in a network namespace of its own too
 
 The first run of that part found two holds that reading had missed, both repaired in e3c1040af5: the ping on x86-64, whose call has a number of its own there, and an open of a setting for writing.
 

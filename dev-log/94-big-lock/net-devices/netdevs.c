@@ -992,6 +992,25 @@ static void do_bridge(void)
         fault("a bridge: %s", strerror(errno));
 }
 
+/* Sockets of routing, of netfilter and of generic netlink, bound and closed. */
+static void do_sockets(void)
+{
+    static const int protocols[] = {ROUTE, 12, 16};
+    struct {
+        uint16_t family, pad;
+        uint32_t port, groups;
+    } a = {AF_NETLINK, 0, 0, 0};
+    int i;
+
+    for (i = 0; i < 3; i++) {
+        int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, protocols[i]);
+
+        if (fd < 0 || bind(fd, (void *)&a, sizeof(a)))
+            fault("a netlink socket: %s", strerror(errno));
+        close(fd);
+    }
+}
+
 static void *holds(void *arg)
 {
     mount("debug", "/sys/kernel/debug", "debugfs", 0, 0);
@@ -1007,6 +1026,13 @@ static void *holds(void *arg)
     held("copies with an AF_UNIX socket", do_copies);
     held("the kernel's ping", do_ping);
     held("a bridge with a port", do_bridge);
+    held("netlink sockets, bound and closed", do_sockets);
+    close(nl);
+    nl = -1;
+    if (unshare(CLONE_NEWNET))
+        fault("a namespace: %s", strerror(errno));
+    held("the first in a namespace of its own", do_links);
+    held("the sockets there", do_sockets);
     return arg;
 }
 
