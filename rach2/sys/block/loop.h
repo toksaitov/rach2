@@ -37,6 +37,19 @@ block_device_t *loop_attached_at(int index);
 block_device_t *loop_node_device(int index, int write, int32_t *err);
 
 /**
+ * Hold the device of `index` for a mount, from before the mount has a record
+ * until its end, so that no detach takes the file from under it: the device,
+ * for `loop_mount_drop` to let go of, or NULL when nothing is attached.
+ */
+block_device_t *loop_mount_hold(int index);
+
+/** The mount that held `device` by `loop_mount_hold` is gone, or was not made:
+ * a loop device set to clear itself that nothing else holds is detached, as
+ * Linux does at the last release, which may sleep. Nothing for a device that is
+ * no loop device. */
+void loop_mount_drop(block_device_t *device);
+
+/**
  * Attach `path` to loop device `index`, or to the first free one when `index`
  * is -1. `writable` asks for a device that takes writes, which needs write
  * access to the file. Syscall context; it sleeps.
@@ -59,12 +72,12 @@ int loop_attach(int index, const char *path, int writable);
 
 /**
  * Detach loop device `index`. `EINVAL` for an index past the devices,
- * `ENOENT` when nothing is attached, and `EBUSY` while an attachment is still
- * being made, anything is mounted on the device, a buffer of it is held, or
- * a transfer is inside the file system the file is on; `EIO` when its dirty
- * buffers would not write. Otherwise the buffers are written and dropped and
- * the file is released. A device whose medium went has nothing to write and
- * is only released.
+ * `ENOENT` when nothing is attached, `ENXIO` when another detach lets it go
+ * first, and `EBUSY` while an attachment is still being made, anything is
+ * mounted on the device, a buffer of it is held, or a transfer is inside the
+ * file system the file is on; `EIO` when its dirty buffers would not write.
+ * Otherwise the buffers are written and dropped and the file is released. A
+ * device whose medium went has nothing to write and is only released.
  */
 int loop_detach(int index);
 
@@ -103,8 +116,8 @@ void loop_rename(int index, const char *path);
 /** One line of /proc/loop for `index`, written into `buffer` of `cap` bytes:
  * its size, `rw` or `ro`, its writes and syncs, and its path or `(gone)`.
  * Returns its length, or 0 when the slot is free or an attachment is still
- * being made in it. This and the two calls below need no big lock; the first
- * two take it to release a device whose medium went, and so may sleep. */
+ * being made in it. This and the call below release a device whose medium went,
+ * and so may sleep. */
 int loop_line(int index, char *buffer, uint32_t cap);
 
 /** Whether a file backs loop device `index`: 1 with the path it was attached
@@ -189,9 +202,5 @@ int32_t loop_control_ioctl(uint32_t request, uintptr_t arg);
  * reference closed; a close may clear a device set to clear itself. */
 void loop_node_opened(int index);
 void loop_node_closed(int index);
-
-/** A mount of `device` went: when it is a loop device set to clear itself
- * that nothing else holds, detach it, as Linux does at the last release. */
-void loop_unmounted(block_device_t *device);
 
 #endif /* _LOOP_H_ */

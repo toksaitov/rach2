@@ -9210,7 +9210,8 @@ long sys_openat2(isr_params_t *params)
  * a description that names a file is released by a file system, but an end of a
  * FIFO, which names the FIFO's file, moves bytes in its pipe alone; and an
  * operation that moves the description's offset (`ops_offset_moves`) is one of
- * a framebuffer, a log device or a disk, whose data the big lock still guards.
+ * a framebuffer or a log device, whose data the big lock still guards, or of a
+ * disk, whose transfer holds the description itself (devfs.c).
  * The mount of a device node or of a synthetic node is not looked at: no
  * operation of the object touches it, the end of the description judges it and
  * the file (`fd_ofd_unref`), and `open_device_node` may add it once the

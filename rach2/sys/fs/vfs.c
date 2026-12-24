@@ -11028,14 +11028,13 @@ void vfs_tree_settle(void)
  * sectors claimed, and `*flags` made read-only for a read-only device
  * (BLOCK_READ_ONLY). A type with no device takes any source string, claims
  * nothing and has a NULL device. Returns 0, or the errno with nothing
- * claimed: that of `devfs_window_of`, or EBUSY for a claimed range. The caller
- * looks for a mount of the device where it takes the slot (`device_mounted`).
+ * claimed, that of `devfs_window_claim`. The caller looks for a mount of the
+ * device where it takes the slot (`device_mounted`), and gives the device back
+ * by `devfs_window_release`.
  */
 static int mount_source(const struct vfs_type *t, const char *source, block_device_t **dev,
                         uint32_t *flags, int *claim)
 {
-    block_device_t *backing;
-    uint64_t first, count;
     int rc;
 
     *dev = 0;
@@ -11043,21 +11042,11 @@ static int mount_source(const struct vfs_type *t, const char *source, block_devi
     if (t->nodev) {
         return 0;
     }
-    rc = devfs_window_of(source, dev, &backing, &first, &count);
-    if (rc != 0) {
-        return rc;
-    }
-    if ((*dev)->flags & BLOCK_READ_ONLY) {
+    rc = devfs_window_claim(source, dev, claim);
+    if (rc == 0 && ((*dev)->flags & BLOCK_READ_ONLY)) {
         *flags |= VFS_MS_RDONLY;
     }
-    if (backing) {
-        rc = devfs_claim(backing, first, first + count - 1);
-        if (rc < 0) {
-            return rc;
-        }
-        *claim = rc;
-    }
-    return 0;
+    return rc;
 }
 
 /** Whether a mount, or one being made, is on `dev`, NULL for none. Under the
@@ -11458,8 +11447,8 @@ struct mount_ask {
     char *real;
     char *canon;
     uint32_t flags;      /* read-only for a read-only device (`mount_source`) */
-    block_device_t *dev; /* what the source names, or NULL */
-    int claim;           /* the claim on its sectors until a record has it, or -1 */
+    block_device_t *dev; /* what the source names, until a record has it, or NULL */
+    int claim;           /* the claim on its sectors, as `dev`, or -1 */
     uint32_t making;     /* the mount being made in its way (`covered_already`), or 0 */
 };
 
@@ -11518,8 +11507,9 @@ static int mount_sourced(struct mount_ask *ask, struct vfs_mount *parent, void *
         return -ENOMEM;
     }
     m->claim = ask->claim;
-    ask->claim = -1;
     mount_device(m, ask->dev);
+    ask->claim = -1;
+    ask->dev = NULL;
     *made = m;
     return 0;
 }
@@ -11572,7 +11562,7 @@ static int mount_construct(struct vfs_mount *m, uint32_t flags, const char *opti
 
         mount_remove(m);
         mount_refused(dev);
-        devfs_release_claim(claim);
+        devfs_window_release(dev, claim);
         vfs_reap_detached();
         return rc;
     }
@@ -11746,7 +11736,7 @@ int vfs_do_mount(const char *source, const char *target, const char *type, uint3
             fd_unkeep(kept);
             kept = NULL;
         } while (rc == 1 && (rc = walk_again(&ask.making, &lost, &big)) == 1);
-        devfs_release_claim(ask.claim);
+        devfs_window_release(ask.dev, ask.claim);
     }
     node_unlock(big);
     kfree(pages);
@@ -11789,7 +11779,7 @@ int vfs_fs_make(const char *type, const char *source, uint32_t flags, const char
         vfs_tree_lock();
         rc = mount_sourced(&ask, NULL, NULL, &m);
         vfs_tree_unlock();
-        devfs_release_claim(ask.claim);
+        devfs_window_release(ask.dev, ask.claim);
     }
     rc = rc != 0 ? rc : mount_construct(m, ask.flags, options);
     if (rc == 0) {
@@ -14549,11 +14539,8 @@ static void unmount_whole(struct vfs_mount *m)
         m->type->ops->unmount(m);
     }
     vfs_ns_unlock(m);
-    devfs_release_claim(claim);
     m->dev = NULL;
-    if (dev) {
-        loop_unmounted(dev); /* its file's disk is free with the slot */
-    }
+    devfs_window_release(dev, claim); /* the disk of a loop device's file is free with the slot */
     mount_remove(m);
 }
 

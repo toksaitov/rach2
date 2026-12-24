@@ -2083,7 +2083,7 @@ void vfs_walk_unlock(struct vfs_mount *mnt);
  * for a target path of VFS_COVERED_PATH_MAX bytes or more; EINVAL for a
  * target whose path names some other place of its synthetic type; EBUSY for
  * a target that is covered or is reserved by a mount being made; ENOTDIR
- * for a target that is no directory; the source's errors (`devfs_window_of`)
+ * for a target that is no directory; the source's errors (`devfs_window_claim`)
  * and EBUSY for a claimed range or a device with a mount already; ENOMEM;
  * ENOSPC for a namespace with no room for more mounts; and the
  * constructor's error.
