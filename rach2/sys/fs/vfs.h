@@ -834,6 +834,11 @@ struct vfs_mount {
     /* A lazy unmount has waited its second for the operations on this
      * mount to end (`reap_waiting`). Under the tree lock. */
     int outwaited;
+    /* On the base of a file system on a device, the number of the last
+     * umount2(2) that took a mount of it from view, which waits for its end
+     * when that was the last one (`volume_settle` in vfs.c). Under the tree
+     * lock. */
+    uint32_t taken_by;
     /* The namespace lock (`vfs_ns_lock`). */
     struct sleep_lock ns;
     /* On the base of a file-locked mount, changes of names share this
@@ -2041,10 +2046,10 @@ int vfs_do_mount(const char *source, const char *target, const char *type, uint3
  * not returned, as Linux's umount returns none: it is logged, and the
  * volume, left marked in use, has the next mount check it.
  *
- * With 0 the volume of a device is on its medium and its device is free,
- * unless something still keeps it: a mount in some view, an open file, a root
- * or a working directory. The caller is on no mount (`vfs_enter`). Sleeps for
- * as long as the device takes.
+ * With 0 the volume of a device is on its medium and its device is free, a
+ * loop device's file with it, unless something still keeps the volume: a mount
+ * in some view, an open file, a root or a working directory. The caller is on
+ * no mount (`vfs_enter`). Sleeps for as long as the device takes.
  */
 int vfs_do_umount(const char *target, int how);
 
@@ -2057,7 +2062,10 @@ int vfs_do_umount(const char *target, int how);
  * target naming an outside working directory from its held reference,
  * since a pivot can leave its recorded path unreachable. A mount no
  * live namespace sees any more is unmounted once nothing holds it
- * (`vfs_reap_detached`). A namespace's copy of the root is taken only when
+ * (`vfs_reap_detached`); a volume that nothing holds at the call is written and
+ * its device free at the return, as for `vfs_do_umount`, but for a type that
+ * waits for a server (`umount_begin`), which is waited for a second at most.
+ * A namespace's copy of the root is taken only when
  * the caller's root is below it, as pivot_root(".", ".") leaves it; the
  * mounts the caller's root is below then stay, out of their peer groups.
  * Returns 0 or a negative errno: the resolver's errors; ENOTDIR and EINVAL

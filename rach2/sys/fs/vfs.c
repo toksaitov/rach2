@@ -13095,21 +13095,20 @@ static int umount_force(struct vfs_mount *m)
 static int unmount_mount(struct vfs_mount *m, int spread);
 static int detached_free(const struct vfs_mount *m);
 
-/* The volume an unmount answers for: the slot and the number (`seq`) of its
- * base mount, whose record may go meanwhile. The slot is -1 for a file system
- * on no device. */
-struct umount_volume {
-    int slot;
-    uint32_t seq;
-};
+/* The number of the last umount2(2) that took a mount from view (`taken_by`).
+ * Under the tree lock. */
+static uint32_t unmount_number;
 
-/** Note in `v` the volume that the mount `m` shows. Under the tree lock. */
-static void volume_note(struct umount_volume *v, const struct vfs_mount *m)
+/** Note that the unmount `nr` takes the mount `m` from view, and so answers for
+ * its volume, unless a later one takes another mount of it. A file system on no
+ * device is not noted. Under the tree lock. */
+static void volume_note(struct vfs_mount *m, uint32_t nr)
 {
-    const struct vfs_mount *base = vfs_mount_base(m);
+    struct vfs_mount *base = mount_base(m);
 
-    v->slot = base->dev ? vfs_mount_index(base) : -1;
-    v->seq = base->seq;
+    if (base->dev) {
+        base->taken_by = nr;
+    }
 }
 
 /** Whether the mount `m`, out of every view, is being ended or has nothing left
@@ -13119,17 +13118,17 @@ static int mount_going(const struct vfs_mount *m)
     return detached_free(m) || (m->state == VFS_UNMOUNTING && vfs_mount_unseen(m));
 }
 
-/** The mount whose end the volume `v` waits for: its base, or a bind of it that
- * is going as well; or NULL when the volume has ended or something keeps it, a
- * mount in some view, a file, a directory or a context of fspick(2). Under the
+/** The mount whose end the volume of `base` waits for: `base`, or a bind of it
+ * that is going as well; or NULL when something keeps the volume, a mount in
+ * some view or on it, a file, a directory or a context of fspick(2). Under the
  * tree lock. */
-static struct vfs_mount *volume_going(const struct umount_volume *v)
+static struct vfs_mount *volume_last(struct vfs_mount *base)
 {
-    struct vfs_mount *base = vfs_mount_at(v->slot), *going = NULL;
+    struct vfs_mount *going = NULL;
     uint32_t binds = 0;
     int i;
 
-    if (!base || base->seq != v->seq || !vfs_mount_unseen(base)) {
+    if (!vfs_mount_unseen(base)) {
         return NULL;
     }
     if (mount_going(base)) {
@@ -13147,6 +13146,21 @@ static struct vfs_mount *volume_going(const struct umount_volume *v)
     return vfs_mount_refs(base) == binds ? going : NULL;
 }
 
+/** The mount whose end the unmount `nr` waits for next (`volume_last`), or NULL
+ * when each volume it answers for has ended or is kept. Under the tree lock. */
+static struct vfs_mount *volume_going(uint32_t nr)
+{
+    struct vfs_mount *going = NULL;
+    int i;
+
+    for (i = VFS_PERMANENT; i < mount_slots && !going; i++) {
+        if (mounts[i] && mounts[i]->taken_by == nr) {
+            going = volume_last(mounts[i]);
+        }
+    }
+    return going;
+}
+
 /** The wait condition for the end of an unmount that another thread carries
  * out: the mount of the `struct drain_wait` at `arg` has left its slot, or is
  * active again. */
@@ -13162,8 +13176,8 @@ static int unmount_over(void *arg)
 }
 
 /**
- * Return once the volume `v`, a mount of which the caller has unmounted, is on
- * its medium and ended, or something keeps it (`volume_going`).
+ * Return once each volume that the unmount `nr` answers for is on its medium
+ * and ended, or something keeps it (`volume_going`).
  *
  * The unmount of a mount that copies show leaves the end of the volume to the
  * reaper, which passes over a mount that the flusher or a sync(2) is on and
@@ -13175,14 +13189,14 @@ static int unmount_over(void *arg)
  * The caller is on no mount, which such a wait would have wait for itself, and
  * holds no lock. Sleeps.
  */
-static void volume_settle(const struct umount_volume *v)
+static void volume_settle(uint32_t nr)
 {
     struct drain_wait w;
     struct vfs_mount *m;
 
     w.end = 0;
     vfs_tree_lock();
-    while ((m = volume_going(v)) != NULL) {
+    while ((m = volume_going(nr)) != NULL) {
         int ending = m->state == VFS_UNMOUNTING;
 
         if (!ending && vfs_mount_visits(m) == 0) {
@@ -13208,9 +13222,9 @@ static void volume_settle(const struct umount_volume *v)
 
 int vfs_do_umount(const char *target, int how)
 {
-    struct umount_volume volume = {-1, 0};
     struct umount_walk uw;
     struct vfs_mount *m;
+    uint32_t nr = 0;
     int rc;
 
     umount_walk_begin(&uw, how);
@@ -13218,7 +13232,8 @@ int vfs_do_umount(const char *target, int how)
         rc = umount_walk(&uw, target, &m);
     } while (rc == 1);
     if (rc == 0) {
-        volume_note(&volume, m);
+        nr = ++unmount_number;
+        volume_note(m, nr);
         rc = m->state != VFS_ACTIVE || !m->parent ? -EBUSY : 0;
         if (rc == 0 && (how & VFS_UMOUNT_FORCE)) {
             rc = umount_force(m);
@@ -13232,7 +13247,7 @@ int vfs_do_umount(const char *target, int how)
     umount_walk_end(&uw);
     if (rc == 0) {
         vfs_reap_detached();
-        volume_settle(&volume);
+        volume_settle(nr);
     }
     return rc;
 }
@@ -13273,8 +13288,11 @@ static int detached_by(const struct vfs_mount *c, const struct vfs_mount *m,
  * parents meets it before `root`, the mount of the caller's root
  * (`detached_by`). With `old_root`, `m` a namespace's copy of the root that
  * `root` is below, a mount `root` is below leaves its peer group and stays
- * instead, as `pivot_hide` leaves it. Under the tree lock. */
-static void detach_mark(struct vfs_mount *m, const struct vfs_mount *root, int old_root)
+ * instead, as `pivot_hide` leaves it. The unmount `nr` answers for the volumes
+ * of those marked, but for one whose operations may wait for a server that is
+ * gone, which a lazy unmount is to be rid of. Under the tree lock. */
+static void detach_mark(struct vfs_mount *m, const struct vfs_mount *root, int old_root,
+                        uint32_t nr)
 {
     int i;
 
@@ -13288,6 +13306,9 @@ static void detach_mark(struct vfs_mount *m, const struct vfs_mount *root, int o
             vfs_mount_leave(c, 0);
         } else {
             vfs_umount_mark(c);
+            if (!c->type->ops->umount_begin) {
+                volume_note(c, nr);
+            }
         }
     }
 }
@@ -13333,8 +13354,8 @@ static int detach_walk(struct umount_walk *uw, const char *target, struct vfs_mo
  * when the caller's root is below it, as pivot_root(".", ".") leaves it in
  * a new namespace, where runc lets go of it: the mounts the caller's root is
  * below leave their peer groups and stay, as `pivot_hide` leaves them, and
- * the rest are detached. */
-static int detach_locked(struct vfs_mount *m, int how)
+ * the rest are detached. The number of the unmount goes to `*nr`. */
+static int detach_locked(struct vfs_mount *m, int how, uint32_t *nr)
 {
     struct vfs_mount *root;
     int rc = m->state != VFS_ACTIVE ? -EBUSY : 0;
@@ -13350,7 +13371,8 @@ static int detach_locked(struct vfs_mount *m, int how)
         return -EINVAL;
     }
     klog(KLOG_INFO, "vfs", "detached: %s", log_path(m->covered_path));
-    detach_mark(m, root, !m->parent);
+    *nr = ++unmount_number;
+    detach_mark(m, root, !m->parent, *nr);
     vfs_umount_take();
     return 0;
 }
@@ -13360,6 +13382,7 @@ int vfs_do_detach(const char *target, int how)
 {
     struct umount_walk uw;
     struct vfs_mount *m;
+    uint32_t nr = 0;
     int rc;
 
     umount_walk_begin(&uw, how);
@@ -13367,12 +13390,13 @@ int vfs_do_detach(const char *target, int how)
         rc = detach_walk(&uw, target, &m);
     } while (rc == 1);
     if (rc == 0) {
-        rc = detach_locked(m, how);
+        rc = detach_locked(m, how, &nr);
         vfs_tree_unlock();
     }
     umount_walk_end(&uw);
     if (rc == 0) {
         reap_after_walks();
+        volume_settle(nr);
     }
     return rc;
 }
@@ -13956,11 +13980,12 @@ static void unmount_whole(struct vfs_mount *m)
         m->type->ops->unmount(m);
     }
     vfs_ns_unlock(m);
-    devfs_release_claim(claim); /* before who waits for the slot mounts again */
-    mount_remove(m);
+    devfs_release_claim(claim);
+    m->dev = NULL;
     if (dev) {
-        loop_unmounted(dev);
+        loop_unmounted(dev); /* its file's disk is free with the slot */
     }
+    mount_remove(m);
 }
 
 /**
