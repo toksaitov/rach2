@@ -30,6 +30,7 @@
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/ext2_around_host.c
  * host-deps: tests/host/compat/disks_one.c tests/host/compat/kheap_host.c
+ * host-deps: tests/host/compat/work_one.c
  * host-deps: tests/host/compat/ids_root.c tests/host/compat/walkseq_host.c
  * host-deps: tests/host/compat/buffer_kernel.c
  * host-deps: tests/host/compat/blockmax_host.c
@@ -70,6 +71,7 @@
 #include "../../rach2/sys/proc/tgroup.h"
 #include "command_host.h"
 #include "fixdir_host.h"
+#include "work_one.h"
 
 extern int printf(const char *fmt, ...);
 extern int snprintf(char *s, unsigned long n, const char *fmt, ...);
@@ -176,28 +178,6 @@ void klog(int level, const char *sys, const char *fmt, ...)
     }
 }
 
-/** A wait of a thread for work, which no thread here makes. */
-int wq_wait_event_idle(wait_queue_t *wq, wq_cond_fn cond, void *arg)
-{
-    (void)wq;
-    (void)cond;
-    (void)arg;
-    k_panic("a journal's thread runs");
-    return 0;
-}
-
-/** Processes may sleep: 1. */
-int sched_is_enabled(void)
-{
-    return 1;
-}
-
-/** A tick is a hundredth of a second. */
-uint64_t tick_centisecs(uint32_t hundredths)
-{
-    return hundredths;
-}
-
 /** Every page of the program's buffer is there: 1. */
 int vm_prefault_range(uintptr_t addr, uintptr_t len, int write)
 {
@@ -205,63 +185,6 @@ int vm_prefault_range(uintptr_t addr, uintptr_t len, int write)
     (void)len;
     (void)write;
     return 1;
-}
-
-struct workq {
-    int queued;
-};
-static struct workq shared, own;
-struct workq *const work_shared = &shared;
-static struct work *shared_work; /* the one that waits in `work_shared` */
-
-/** No thread runs a queue: the journal's work is done by who waits for it. */
-int work_threads_run(void)
-{
-    return 0;
-}
-
-struct workq *workq_create(const char *name, unsigned int flags)
-{
-    (void)name;
-    (void)flags;
-    return &own;
-}
-
-void work_init_key(struct work *work, void (*fn)(struct work *work), const char *name,
-                   const struct lockdep_key *key)
-{
-    (void)name;
-    (void)key;
-    memset(work, 0, sizeof(*work));
-    work->fn = fn;
-}
-
-int work_queue(struct workq *queue, struct work *work)
-{
-    if (queue == &shared) {
-        check(!shared_work || shared_work == work, "two works at once");
-        shared_work = work;
-    }
-    return 1;
-}
-
-int work_cancel_wait(struct work *work)
-{
-    int waited = shared_work == work;
-
-    shared_work = waited ? 0 : shared_work;
-    return waited;
-}
-
-/** Run the work that waits in the shared queue. */
-static void works(void)
-{
-    struct work *work = shared_work;
-
-    shared_work = 0;
-    if (work) {
-        work->fn(work);
-    }
 }
 
 /* ---- the disk ---- */
@@ -615,7 +538,7 @@ static int volume_mount(const struct vfs_type *type, uint32_t flags, const char 
         }
         (void)bcache_drop(&dev);
         mnt.write_error = 0;
-        check(!shared_work, "a work left after a refused mount");
+        check(!work_one_waits(), "a work left after a refused mount");
     }
     return rc;
 }
@@ -625,7 +548,7 @@ static int volume_unmount(void)
 {
     int rc = OPS->sync(&mnt), prepared = 0, flushed;
 
-    works();
+    work_one_run();
     if (rc == 0 && (dev.flags & BLOCK_WRITE_FAILED)) {
         rc = -EIO;
     }
@@ -644,7 +567,7 @@ static int volume_unmount(void)
     OPS->unmount(&mnt);
     em = 0;
     mnt.write_error = 0;
-    check(!shared_work, "a work left after an unmount");
+    check(!work_one_waits(), "a work left after an unmount");
     check(bcache_invalidate(&dev) == 0, "a buffer left after an unmount");
     return rc;
 }
@@ -1529,7 +1452,7 @@ static void policy_rows(const uint8_t *clean)
         went(file_sync(&f, 5000), "an fsync");
         step = "damage";
         ext2_mark_error(em);
-        works();
+        work_one_run();
         check((mnt.write_error != 0) == rows[i].stops, "the mount %s: %.200s",
               rows[i].stops ? "goes on" : "stops", records);
         rc = file_write(&f, 5000, 100);
