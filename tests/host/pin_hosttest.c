@@ -13,6 +13,7 @@
  * host-deps: tests/host/compat/commit_none.c
  * host-deps: tests/host/compat/swap_none.c
  * host-deps: tests/host/compat/space_walk_host.c
+ * host-deps: tests/host/compat/relax_none.c tests/host/compat/kirq_on.c
  * host-deps: tests/host/compat/mutex_none.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
  * host-cflags: -U__UINTPTR_TYPE__ -D__UINTPTR_TYPE__=unsigned
@@ -28,7 +29,7 @@
  * a read pin of a region without PROT_READ takes only a page there already,
  * and none with PIN_SLOW;
  * a pin of an object's frames refuses a frame the allocator does not count;
- * the frame KVM shares with another program (`paging_user_ram_frame`) is
+ * the frame KVM shares with another program (`paging_user_ram_frames`) is
  * given for a writable private page and refused for a memfd_secret page and
  * for every page once the address space has ended, its directory gone,
  * and a run of them read in one walk crosses a leaf table's end and a
@@ -380,12 +381,12 @@ static void frame_rows(void)
     memlock(0xFFFFFFFFu);
 }
 
-/** The frame of a page for another program to map: given for an ordinary
- * writable page, refused for a memfd_secret page and once the address space
- * has ended, as mm_put leaves it with no directory. */
+/** The frame of a page for another program to map: given with a reference
+ * for an ordinary writable page, refused with none for a memfd_secret page and
+ * once the address space has ended, as mm_put leaves it with no directory. */
 static void ram_frame_rows(void)
 {
-    uintptr_t plain = VA + 64 * P, secret = VA + 68 * P;
+    uintptr_t plain = VA + 64 * P, secret = VA + 68 * P, own, hidden, frame = 0;
     struct mm ended;
 
     check(vm_insert(&mm_a.vm, plain, plain + P, RW, VM_ANON) == 0 &&
@@ -395,13 +396,17 @@ static void ram_frame_rows(void)
               resolve_held(&mm_a, secret, 1, ~(uintptr_t)0) == 1 &&
               (pte_of(&dir_a, secret) & (PTE_P | PTE_W)) == (PTE_P | PTE_W),
           "a page of each is in and writable");
-    check(paging_user_ram_frame(&mm_a, plain) != 0 &&
-              paging_user_ram_frame(&mm_a, plain) == PTE_ADDR(pte_of(&dir_a, plain)),
-          "the ordinary page's frame is given");
-    check(paging_user_ram_frame(&mm_a, secret) == 0, "the secret page's frame is refused");
+    own = PTE_ADDR(pte_of(&dir_a, plain));
+    hidden = PTE_ADDR(pte_of(&dir_a, secret));
+    check(paging_user_ram_frames(&mm_a, plain, 1, &frame) == 1 && frame == own &&
+              frame_word(own) == 2,
+          "the ordinary page's frame is given with a reference");
+    frame_unref(own);
+    check(paging_user_ram_frames(&mm_a, secret, 1, &frame) == 0 && frame_word(hidden) == 1,
+          "the secret page's frame is refused");
     ended = mm_a;
     ended.dir = NULL;
-    check(paging_user_ram_frame(&ended, plain) == 0,
+    check(paging_user_ram_frames(&ended, plain, 1, &frame) == 0 && frame_word(own) == 1,
           "no frame is given once the address space has ended");
     vm_remove(&mm_a.vm, plain, secret + P);
     unmap_user_range(&mm_a, plain, secret + P);
@@ -432,11 +437,18 @@ static void ram_run_rows(void)
     }
     check(paging_user_ram_frames(&mm_a, from, 4, frames) == 4, "a run of the four is given whole");
     for (i = 0; i < 4; i++) {
-        ok &= frames[i] != 0 && frames[i] == PTE_ADDR(pte_of(&dir_a, from + i * P));
+        ok &= frames[i] != 0 && frames[i] == PTE_ADDR(pte_of(&dir_a, from + i * P)) &&
+              frame_word(frames[i]) == 2;
+        frame_unref(frames[i]);
     }
-    check(ok, "each frame is its page's, on both sides of the table's end and the region's");
-    check(paging_user_ram_frames(&mm_a, from + P, 5, frames) == 3,
+    check(ok, "each frame is its page's, referenced once more, on both sides of the table's end "
+              "and the region's");
+    check(paging_user_ram_frames(&mm_a, from + P, 5, frames) == 3 &&
+              frame_word(PTE_ADDR(pte_of(&dir_a, VB + 2 * P))) == 1,
           "a run into the secret region stops where it begins, at a page the region refuses");
+    for (i = 0; i < 3; i++) {
+        frame_unref(frames[i]);
+    }
     check(paging_user_ram_frames(&mm_a, VB + 3 * P, 1, frames) == 0,
           "a run past the last region gives nothing");
     vm_remove(&mm_a.vm, from, VB + 3 * P);

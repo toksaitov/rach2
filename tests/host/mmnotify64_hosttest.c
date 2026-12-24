@@ -14,6 +14,7 @@
  * host-deps: tests/host/compat/mutex_none.c tests/host/compat/rcu_none.c
  * host-deps: tests/host/compat/tasklist_none.c
  * host-deps: tests/host/compat/space_walk_host.c
+ * host-deps: tests/host/compat/relax_none.c
  * host-cflags: -DRACH2_HOST_X86_64
  *
  * Returns 0 when every row passes, 1 otherwise.
