@@ -54,7 +54,11 @@ struct fuse_uring_entry {
 
 /* Used by ring close, cancellation and pin revocation. An entry goes on this
  * list and its queue, and leaves them, under the big lock and its
- * connection's, so that either keeps an entry in its place. */
+ * connection's, so that either keeps an entry in its place. The three calls a
+ * ring makes without the big lock take it only when there is something here
+ * (`entries_none`, `reap_due`): an entry of the caller's ring was made by an
+ * earlier call on it. An entry that another processor has just taken off may
+ * still complete its command, on a ring whose close found nothing here. */
 static struct fuse_uring_entry *entries;
 static volatile int reap_due;
 
@@ -318,6 +322,10 @@ void fuse_uring_close(struct uring *ring)
 {
     struct entry_key key = {0};
 
+    if (entries_none()) {
+        return;
+    }
+    bkl_enter();
     key.ring = ring;
     while (drop_one(&key, 0)) {
     }
@@ -327,10 +335,17 @@ void fuse_uring_close(struct uring *ring)
 int fuse_uring_cancel(struct uring *ring, uint64_t tag)
 {
     struct entry_key key = {0};
+    int rc;
 
+    if (entries_none()) {
+        return -ENOENT;
+    }
+    bkl_enter();
     key.ring = ring;
     key.tag = &tag;
-    return drop_one(&key, -ECANCELED) ? 0 : -ENOENT;
+    rc = drop_one(&key, -ECANCELED) ? 0 : -ENOENT;
+    bkl_exit();
+    return rc;
 }
 
 void fuse_uring_reap(void)
@@ -379,6 +394,7 @@ static int publish_entry(struct fuse_conn *fc, struct fuse_uring_entry *entry, u
     entry->fc = fc;
     fuse_conn_get(fc);
     entry->qid = qid;
+    uring_hold(entry->ring);
     entry->waiting = 1;
     entry->next = entries;
     entries = entry;

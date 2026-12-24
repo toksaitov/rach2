@@ -6904,9 +6904,9 @@ static int dir_on_boot_root(int dirfd)
 
 /**
  * `path_from_user_dir` for the calls that change what is mounted where, which
- * run without the big lock: they take it here for a path from the directory of
- * a descriptor and for the few from the working directory that
- * `join_cwd_unlocked` leaves.
+ * run without the big lock: they take it here for the few paths from the
+ * working directory that `join_cwd_unlocked` leaves, and for a name in a
+ * directory of the KRFFS boot root that a descriptor is open on.
  */
 static int32_t mount_path_at(int dirfd, uintptr_t upath, char **out, int *dir)
 {
@@ -6918,9 +6918,11 @@ static int32_t mount_path_at(int dirfd, uintptr_t upath, char **out, int *dir)
     }
     len = strncpy_from_user(buf, (const char __user *)upath, VFS_PATH_MAX);
     if (len <= 0 || buf[0] == '/') {
-        r = len < 0 ? len : join_path_at(buf, VFS_PATH_MAX, dirfd, len, dir);
+        r = len < 0 ? len : join_path_at(buf, VFS_PATH_MAX, AT_FDCWD, len, dir);
     } else {
-        r = dirfd == AT_FDCWD ? join_cwd_unlocked(buf, len, dir) : CALL_LOCKED;
+        r = dirfd == AT_FDCWD         ? join_cwd_unlocked(buf, len, dir)
+            : dir_on_boot_root(dirfd) ? CALL_LOCKED
+                                      : join_path_at(buf, VFS_PATH_MAX, dirfd, len, dir);
         if (r == CALL_LOCKED) {
             big = big_take();
             r = join_path_at(buf, VFS_PATH_MAX, dirfd, len, dir);
@@ -8782,8 +8784,9 @@ int32_t mount_place_from_user(int dirfd, const char __user *upath, int how, stru
     return rc;
 }
 
-/** `mount_place_open`, under the big lock. */
-static int32_t place_open_big(const struct vfs_place *at, int flags)
+/** `mount_place_open` of what the walk without the big lock leaves: a path, or
+ * the object of a descriptor. The caller has the big lock. */
+static int32_t place_open_locked(const struct vfs_place *at, int flags)
 {
     struct vpath vp;
 
@@ -8800,12 +8803,20 @@ static int32_t place_open_big(const struct vfs_place *at, int flags)
     return proc_fd_open_path(&vp, flags);
 }
 
-int32_t mount_place_open(const struct vfs_place *at, int flags)
+int32_t mount_place_open(const struct vfs_place *at, char *page, int flags)
 {
-    int big = big_take();
-    int32_t rc = place_open_big(at, flags);
+    int32_t rc = CALL_LOCKED;
+    int big;
 
-    big_give(big);
+    flags |= O_PATH | (at->nofollow ? O_NOFOLLOW : 0);
+    if (page && page[1] != '/' && !bkl_held()) {
+        rc = open_unlocked(AT_FDCWD, page, flags, 0, NULL);
+    }
+    if (rc == CALL_LOCKED) {
+        big = big_take();
+        rc = place_open_locked(at, flags);
+        big_give(big);
+    }
     return rc;
 }
 
@@ -14609,17 +14620,16 @@ static int32_t synth_path_install(struct vfs_ref *ref, const struct vpath *vp, c
 
 int32_t mount_open_root(struct vfs_mount *m, int flags)
 {
-    const struct vpath *vp = vfs_synth_vpath(m, m->root);
+    const struct vpath *vp;
     struct vfs_ref ref;
     int32_t rc = vfs_enter(m);
-    int big = 0;
+    int big;
 
     if (rc != 0) {
         return rc;
     }
-    if (vp ? synth_attrs_big(vp, 0) : !m->type->ends_unlocked) {
-        big = big_take();
-    }
+    vp = vfs_synth_vpath(m, m->root);
+    big = (vp ? synth_attrs_big(vp, 0) : !vfs_mount_base(m)->type->reads_unlocked) ? big_take() : 0;
     vfs_ns_lock(m);
     ref.mnt = m;
     ref.node = m->root;

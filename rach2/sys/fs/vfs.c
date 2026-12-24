@@ -10841,15 +10841,11 @@ int vfs_remount_walked(struct vfs_mount *named, uint32_t flags, const char *opti
 
 int vfs_fs_reconfigure(struct vfs_mount *base, uint32_t flags, uint32_t mask, const char *options)
 {
-    int i, rc, big = !bkl_held();
+    int i, rc;
 
-    if (big) {
-        bkl_enter();
-    }
     vfs_mntns_hold();
     rc = remount_held(base, NULL, (base->flags & ~mask) | (flags & mask), options);
     vfs_mntns_release();
-    node_unlock(big);
     vfs_tree_lock();
     for (i = 0; rc == 0 && i < mount_slots; i++) {
         if (mounts[i] && mounts[i]->state == VFS_ACTIVE && !vfs_mount_unseen(mounts[i]) &&
@@ -13168,13 +13164,6 @@ static int setattr_locked(struct vfs_mount *m, const struct vfs_attr_change *ch,
     return rc;
 }
 
-/** `mount_still` for a mount that may also be in a detached tree, which has its
- * place there for as long as the tree does, whatever others rename. */
-static int mount_or_tree_still(const struct vfs_stamp *st, const struct vfs_mount *m)
-{
-    return mount_still(st, m) || (m->state == VFS_ACTIVE && vfs_mount_detached(m) && !mounts_big());
-}
-
 int vfs_mount_setattr(struct vfs_mount *m, const struct vfs_attr_change *ch, int privileged,
                       const struct vfs_stamp *st)
 {
@@ -13182,7 +13171,7 @@ int vfs_mount_setattr(struct vfs_mount *m, const struct vfs_attr_change *ch, int
 
     vfs_mntns_hold();
     vfs_tree_lock();
-    rc = mount_or_tree_still(st, m) ? setattr_locked(m, ch, privileged) : 1;
+    rc = mount_still(st, m) ? setattr_locked(m, ch, privileged) : 1;
     vfs_tree_unlock();
     vfs_mntns_release();
     return rc;
