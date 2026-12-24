@@ -1,4 +1,4 @@
-.Dd December 16, 2026
+.Dd December 24, 2026
 .Dt UNSHARE 2
 .Os
 .Sh NAME
@@ -105,7 +105,10 @@ interface and a scope id that name another namespace's interface fail with
 .Er ENODEV .
 A raw or packet socket there, an ICMP datagram socket among them, binds
 but receives nothing, and its connect and send fail with
-.Er ENETUNREACH .
+.Er ENETUNREACH ,
+as Rach2's own
+.Xr ping 2
+does.
 .Pa /proc/net
 and
 .Pa /sys/class/net

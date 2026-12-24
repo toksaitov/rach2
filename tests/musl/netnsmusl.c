@@ -28,6 +28,10 @@
  * child's socket bound to any address at its port, and not the first
  * namespace's socket bound to the same.
  *
+ * `ns-ping`: the kernel's own echo, the three operations of ping(2), is
+ * ENETUNREACH in the child, to 127.0.0.1 and to ::1 alike, and is answered
+ * in the first namespace.
+ *
  * `ns-move`: RTM_NEWLINK with IFLA_NET_NS_PID moves the first namespace's
  * TUN mv0 into the child, where it is found by name and its index, and with
  * IFLA_NET_NS_FD of the first namespace's /proc/PID/ns/net the child moves
@@ -54,9 +58,11 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "../pingcall.h"
 #include "../probe_args.h"
 #include "../probe_report.h"
 
@@ -133,8 +139,8 @@ static const char *part; /* the part under way */
 static int up_fd[2];     /* the child's results to the parent */
 static int down_fd[2];   /* the parent's go to the child */
 
-static const char *const parts[] = {"ns-tun",     "ns-addr", "ns-route",
-                                    "ns-deliver", "ns-move", "ns-gone"};
+static const char *const parts[] = {"ns-tun",  "ns-addr", "ns-route", "ns-deliver",
+                                    "ns-ping", "ns-move", "ns-gone"};
 
 /** Fail the part under way for `what`, with errno, once. */
 static void miss(const char *what)
@@ -495,6 +501,27 @@ static int udp_inject(int fd)
     return write(fd, p, sizeof(p)) == (ssize_t)sizeof(p) ? 0 : -1;
 }
 
+/** Make the three operations of ping(2) to this machine, by 127.0.0.1 and
+ * ::1: how many were answered, or -1 when one failed otherwise than with
+ * ENETUNREACH, whose errno is left. */
+static int pings(void)
+{
+    static const int ops[] = {SC_PING, SC_PING_DATA, SC_PING6};
+    unsigned long args[3][4] = {{0x7f000001ul}, {0x7f000001ul, 56, 64}, {0, 0, 56, 64}};
+    unsigned i;
+    int n = 0;
+
+    args[2][0] = (unsigned long)&in6addr_loopback;
+    for (i = 0; i < sizeof(ops) / sizeof(ops[0]); i++) {
+        if (syscall(SYS_PINGCALL, ops[i], args[i]) >= 0) {
+            n++;
+        } else if (errno != ENETUNREACH) {
+            return -1;
+        }
+    }
+    return n;
+}
+
 /* ------------------------------------------------------------------ */
 /* The two halves.                                                    */
 /* ------------------------------------------------------------------ */
@@ -636,6 +663,8 @@ static void child(void)
              index);
     }
     wait_go();
+    tell(pings() == 0 ? 0 : "an operation of ping(2) was not ENETUNREACH in the child", index);
+    wait_go();
     child_moves();
     _exit(0);
 }
@@ -707,8 +736,8 @@ static int parent_routes(int *u)
     return 0;
 }
 
-/** The parent's halves of `ns-deliver` and `ns-move`: the child's pid
- * passed on. 0, or -1 when the child has gone. */
+/** The parent's halves of `ns-deliver`, `ns-ping` and `ns-move`: the
+ * child's pid passed on. 0, or -1 when the child has gone. */
 static int parent_moves(int pid, int u)
 {
     struct result res;
@@ -720,6 +749,13 @@ static int parent_moves(int pid, int u)
     }
     if (u < 0 || recv(u, got, sizeof(got), MSG_DONTWAIT) != -1 || errno != EAGAIN) {
         miss("the first namespace's socket took the child's datagram");
+    }
+    go(0);
+    if (!hear("ns-ping", &res)) {
+        return -1;
+    }
+    if (pings() != 3) {
+        miss("an operation of ping(2) was not answered in the first namespace");
     }
     fd = tun_open("mv0", 0);
     index = (int)if_nametoindex("mv0");
