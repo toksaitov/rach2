@@ -8395,7 +8395,9 @@ struct synth_node {
 };
 
 /** A new node of the classification `vp`, with one hold, in `*node`: 0, or
- * -ENOMEM, with a record in the kernel log, when the heap has no room. */
+ * -ENOMEM, with a record in the kernel log, when the heap has no room, or
+ * -ENOENT for a directory of a process that has ended since `vp` was made: a
+ * node that kept no owner would pass to the next process with the number. */
 static int synth_take(const struct vpath *vp, void **node)
 {
     int task = synth_dir_of_proc(vp->kind);
@@ -8406,8 +8408,14 @@ static int synth_take(const struct vpath *vp, void **node)
         return -ENOMEM;
     }
     n->vp = *vp;
-    if (task) {
-        procfs_owner_keep((struct synth_owner *)(n + 1), vp);
+    if (task && !synth_self_link(vp)) {
+        struct synth_owner *own = (struct synth_owner *)(n + 1);
+
+        procfs_owner_keep(own, vp);
+        if (!own->kept) {
+            kfree(n);
+            return -ENOENT;
+        }
     }
     n->refs = 1;
     *node = n;
