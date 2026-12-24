@@ -1,12 +1,12 @@
 # /proc, /sys and the cgroups' files without the big lock
 
-The rest of 94-3.2 of [the plan](plan.md), with what 94-6.2 has of `/proc` (#6931). Written on 24 December 2026 and read beside Linux 6.18.67. The code is on `later/proc-files`, aff4213b9, over `later/memory-files` 8e7b0905f, and has the seventeenth system and the mounts of #6930 merged in. A second reader, loop s, has read it up to c4c1ebdbe, with two repairs. It is not installed and has not run on the LENOVO.
+The rest of 94-3.2 of [the plan](plan.md), with what 94-6.2 has of `/proc` (#6931). Written on 24 December 2026 and read beside Linux 6.18.67. The code is on `later/proc-files`, aff4213b9, over `later/memory-files` 8e7b0905f, and has the seventeenth system and the mounts of #6930 merged in. A second reader, loop s, has read it up to c4c1ebdbe, with two repairs. A kernel with its first pieces has run on the LENOVO on trial, and nothing is installed.
 
 * **A look-up, a `stat`, an open, a read, a listing and a `readlink` in `/proc`, `/sys` and a cgroup run without the big lock**, but for the files [below](#what-still-takes-it). Of 1,437 files and directories in a guest, all took it before; 238 do now.
 * **A start of IDEA reads none of those 238.** Of the 54 kinds of access the trace of one shows, all took the lock before. Five do now, and IDEA makes none of the five.
 * **Sixteen races were forced**, on x86-64, i686 and the lock checker's kernel. Each goes wrong without its protection and none does with it.
 * `setitimer`, `getitimer`, `alarm`, `sched_getaffinity`, and `openat2` without a `RESOLVE_` flag run without it too.
-* **Not shown yet:** the time a start gains. That takes `bkl/calls` in a real start on the LENOVO.
+* **On the LENOVO** the lock was held about half as long in one later start of Steam and of Firefox, and a third less in one of VS Code ([below](#on-the-lenovo)). A start of IDEA with it has not been read yet.
 
 ## The list
 
@@ -44,6 +44,30 @@ Which files these are the counters do not say. So IDEA 2026.3.1 was traced on Li
 
 The longest holds were of files no start reads often: a PCI function's `config`, 1.65 ms, the clock's `time`, `date` and `since_epoch`, 0.21 ms, `/proc/cpuinfo`, and the listings of `/proc/sys/vm` and `/proc/irq`, 47 and 41 us. While one of them ran, every other processor's call that needed the lock waited.
 
+## On the LENOVO
+
+The manager's reading of `bkl/calls` in one later start of each program, before this work and on a kernel with the pieces before 5788b51ed, in ms held. Both kernels differ in more than this work, so not all of the gain is its own.
+
+| | All | `openat` | `read` | `getdents64` | Waited |
+|---|---:|---:|---:|---:|---:|
+| Steam | 386 to 178 | 102 to 39 | 41 to 18 | 19 to 14 | 96 to 24 |
+| VS Code | 343 to 216 | 113 to 55 | 56 to 26 | 3 to under 2 | 17 to 3 |
+| Firefox | 128 to 60 | 64 to 11 | 31 to 16 | 5 to 4 | 22 to 6 |
+
+That kernel still took the lock in 1,983 of 18,040 calls of `openat` in VS Code and in 3,925 of 85,120 in Steam, 10 to 28 us each. The counters do not say of which files. In a trace of VS Code's first 45 s on Linux, of 11,820 opens, three kinds take the lock in a guest at aff4213b9 with an ext2 root, where fifty of each kind were made. They are some 1,080 opens, so they explain about half of the 1,983, and what the rest are is not known. None of the three is a file of `/proc` or `/sys`, or one made on ext2:
+
+| Opens | In the trace | Under the big lock |
+|---|---:|---|
+| A new file in `/dev/shm` | 1,014 | each |
+| The directory `/dev/dri` | 58 | each |
+| A node in `/dev/dri` | 8 | each, for a name that the guest did not have |
+| A new file on ext2, or an old one cut by `O_TRUNC` | 282 | none |
+| A file of ext2, a directory or a missing name, for the first time or again | some 8,400 | none |
+
+A new file of a tmpfs mounted at `/t` takes none. In `/dev/shm` it does since the walk to the name's directory (`name_walk_try`, `syscall_fs.c`) does not say that it may pass through the table of `/dev` (`VFS_WALK_TABLES`), and so gives up there. `unlink` of a name in `/dev/shm` takes the lock for the same reason. With the flag, and the big lock kept for a name whose directory is itself one of `/dev`, `/proc` or `/sys`, both take none in the same guest. That repair is not in `later/proc-files`: it goes to #6934, whose calls it is about, with its races still to be forced.
+
+It also had 297 long calls of `read` in VS Code, 87 us each. What they read is not known. No file of `/proc`, `/sys` or a cgroup that the trace reads takes the lock at aff4213b9.
+
 ## What each read rests on
 
 | What | Linux | Ours |
@@ -69,7 +93,7 @@ The longest holds were of files no start reads often: a PCI function's `config`,
 
 ## The races, forced
 
-[hold.py](proc-files/hold.py) puts a wait into the window of each read and a word that takes the protection out. [races.c](proc-files/races.c) and [net.c](proc-files/net.c) hold a reader there, make the change beside it, and look at the answer. All at aff4213b9 but the last, which ran at 6449adb34; the network's files have not changed since. The three kernels gave the same verdicts.
+[hold.py](proc-files/hold.py) puts a wait into the window of each read and a word that takes the protection out. [races.c](proc-files/races.c) and [net.c](proc-files/net.c) hold a reader there, make the change beside it, and look at the answer. All ran at aff4213b9, and the three kernels gave the same verdicts.
 
 | What is read | What changes beside it | Without the protection |
 |---|---|---|
@@ -107,13 +131,13 @@ At aff4213b9 where nothing else is said, each once, in guests under KVM.
 * **IDEA's files.** [start.c](proc-files/start.c), the 54 kinds on an ext2 root with the cgroups at `/sys/fs/cgroup`, as the installed system has them: 54 took the lock before and 5 do now, on x86-64 and i686. In one earlier run of five, two of twenty opens of `smaps` took it too. Why is not known.
 * **Names that cross mounts.** `start.c` also asks for `..` out of a cgroup and out of `/sys/fs/cgroup`, a bind of `/proc`, and a process whose root is a directory with a `/proc` of its own. All lead where they should.
 * **Texts.** [texts.c](proc-files/texts.c), 1,466 lines on x86-64 and 1,431 on i686: what each file's `stat`, `fstat`, link, names and first bytes say. Digits and random ids aside, they are the same before and after but for the link names above and, on i686, the size of the memory, which follows the kernel's own.
-* **Load.** [load.c](proc-files/load.c), 24 s on each of the three kernels: 2.4 million files read by three processes, beside some 67,000 processes, groups, mounts, device entries, PCI slots and keyboard ports made and ended. No panic, no report of the lock checker, and the heap did not grow with them. At 6449adb34 `net.c` read `/proc/net` for 8 s beside 2,248 pairs of interfaces and 4.2 million sockets: no wrong line.
+* **Load.** [load.c](proc-files/load.c), 24 s on each of the three kernels: 2.4 million files read by three processes, beside some 67,000 processes, groups, mounts, device entries, PCI slots and keyboard ports made and ended. No panic, no report of the lock checker, and the heap did not grow with them. `net.c` read `/proc/net` for 8 s on each beside 2,437 pairs of interfaces and 5.1 million sockets in all: no wrong line.
 
 Not checked:
 
 * No suite has run. The host tests `procfs`, `open`, `synthfs`, `ns_limits` and `printk` did not compile with these commits, for want of stand-ins, and loop s has taken them.
-* Nothing has run on the LENOVO, and no hand-over of a real i915.
-* No start of a program was timed.
+* What came after the first pieces, 5788b51ed and aff4213b9, has not run on the LENOVO, and no real i915 was handed over.
+* The time a start takes was not compared, only the lock in it.
 
 ## What still takes it
 
