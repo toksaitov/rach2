@@ -1,0 +1,14 @@
+# Upstream faults of milestone 94
+
+The format and the index of every milestone's faults are in [dev-log/upstream.md](../upstream.md).
+
+## QEMU loses a level interrupt of its split irqchip under load
+
+* Project: QEMU 10.2.1, Ubuntu's `1:10.2.1+ds-1ubuntu3.4` on the testing PC; the lines below are of the tag `v10.2.1`, `target/i386/kvm/kvm.c` with SHA-256 `076cef3b...ffc2`, `hw/intc/ioapic.c` with `bbc18297...92ba` and `accel/kvm/kvm-all.c` with `d3eb26a2...0928`. The tag `v11.1.2`, the version the LENOVO's system has, and the master of 2026-12-24, `096b0687e608`, have the same case without the lock.
+* Fails: with `kernel-irqchip=split` a device's line stays raised and its interrupt is never sent. `kvm_cpu_exec` gives the big QEMU lock back before it enters the guest (`kvm-all.c:3165`) and handles the exit of an end of interrupt without it (`kvm-all.c:3329`, `kvm.c:6148`), so `ioapic_eoi_broadcast` changes the redirection entry beside `ioapic_set_irq` in the main loop. The main loop reads the entry with Remote IRR set (`ioapic.c:174`), the processor's thread clears Remote IRR and finds no request (`ioapic.c:274`), and the main loop then sets the request and sends nothing (`ioapic.c:180`). A device with VIRTIO_RING_F_EVENT_IDX does not raise its line again.
+* Found: 2026-12-24 on the testing PC, milestone 94, task #6957: the network of the installed desktop stalled three times, after 21 uploads of 12 MiB over ssh at most, on the lock checker's kernel, under `-machine q35,kernel-irqchip=split -device intel-iommu,intremap=on`.
+* Reproduction: start `tests/system/installed-desktop/run.sh` with those two options in `RACH2_DESKTOP_DEVICES`, whose `-nic` gives the network card no MSI-X and so the I/O APIC's line 10, and send it files of 12 MiB one after another over ssh.
+* Evidence: at a stall `info pic` shows line 10 unmasked, with IRR and without Remote IRR; `info irq` counts 6031 assertions where Rach2 counts 6030 interrupts; the card's receive queue has 62 buffers returned past `used_event`, and no local APIC has a request. Two writes of the line's redirection entry through QEMU's gdb stub, which run `ioapic_service`, each brought the interrupts back: 119 of them until the next loss, and then 68, after which both counts were 6218 and nothing waited. With the same kernel and the card on MSI-X, 100 uploads of 100 passed.
+* Rach2: nothing in the kernel. A dry run with the split irqchip gives the card as `-netdev` and `-device virtio-net-pci`, which has MSI-X; no suite of the tree uses `-nic` with the split irqchip.
+* Status: reported by another user on 2026-11-06, open: [QEMU issue 4816](https://gitlab.com/qemu-project/qemu/-/work_items/4816), which finds the same race with a Linux guest under `-M microvm`, and no stall in 24 boots with the lock taken around the call.
+* Next: none of Rach2's own; follow the issue, and drop the note in `tests/kvm/Readme.md` once a fixed QEMU is on the testing PC.
