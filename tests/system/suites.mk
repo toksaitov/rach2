@@ -2147,10 +2147,15 @@ $(IMAGES_DIR)/cgroup2-reclaim.disk: $(MKMBR)
 # which every synced file has its bytes and no file another's; the same judge
 # held against four built-in faults, a revoke ignored, a transaction taken
 # without its commit and each of a checkpoint's two flushes lost, all of which
-# it must find; and one ext2 volume written by Linux and by Rach2 in turn. They
-# are the cases of tests/cases/host.ext4cut.json, each a case of
-# tests/system/ext4/check.py, whose Linux guest and replay are made below and
-# whose Rach2 guest is ext2cut's.
+# it must find; one ext2 volume written by Linux and by Rach2 in turn; and
+# the loads written by Rach2 on ext3 over the bytes of an old file, judged the
+# same way, with six files saved by renames of which the last alone is synced, a
+# volume with a journal in a file of another one while memory is short, and a
+# disk that fails one request, of a writer, whom it must be told, and of each of
+# the mounts of a volume that was cut. They are the cases of
+# tests/cases/host.ext4cut.json, each a case of tests/system/ext4/check.py,
+# whose Linux guest and replay are made below and whose Rach2 guest is
+# ext2cut's.
 #
 # `tests/run ahcisafe`: the data a disk on QEMU's AHCI controller keeps while
 # eight writers, half through the page cache with an fdatasync after every
