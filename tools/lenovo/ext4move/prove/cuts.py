@@ -1,0 +1,492 @@
+#!/usr/bin/env python3
+"""cuts.py: volmove on a volume of 256 MiB, cut at every point.
+
+The machine is volpeer on a file behind cutdisk.c, which loses its power at any
+write or flush, and wire.py, which loses the network at any message. The new
+volume goes in and the old one back with a cut at each event and a loss at each
+message; each time volmove goes on, and the partition must end as it does with
+no cut. At the cut itself the partition must be the old volume whole, the new
+one whole, or none. Then come the other faults, each forced once.
+
+Usage: cuts.py [-j JOBS] [-p PART/PARTS] [-s STEP] [-k WORD] DIRECTORY
+DIRECTORY is made, in memory for speed, and removed; it takes 3 GiB. -p takes
+one of a few parts, which may run side by side, -s every so many cuts only, -k
+the cases whose name has WORD.
+"""
+
+import argparse
+import concurrent.futures
+import multiprocessing
+import os
+import random
+import re
+import shutil
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+TOP = os.path.realpath(os.path.join(HERE, "../../../.."))
+sys.path.insert(0, os.path.dirname(HERE))
+
+from movelib import extfs  # noqa: E402
+from movelib.durable import Record  # noqa: E402
+
+SIZE = 256 << 20
+UUID = "3b0a5f0e-95e4-4d0e-9a55-0123456789ab"
+GUID = "1acef00d-95e4-4d0e-9a55-0123456789ab"
+THIRD = slice(1024, 1536)
+ZEROS = bytes(512)
+
+
+def run(*argv, **more):
+    """Run a program that must succeed."""
+    return subprocess.run(argv, check=True, stdout=subprocess.PIPE, **more).stdout
+
+
+def read(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def write(path, data):
+    with open(path, "wb") as f:
+        f.write(data if isinstance(data, bytes) else str(data).encode())
+
+
+def fill(tree, seed, files):
+    """Make a tree of small files, a few long ones, holes and links."""
+    draw = random.Random(seed)
+    for n in range(files):
+        where = os.path.join(tree, f"d{n % 40}", f"e{n % 7}")
+        os.makedirs(where, exist_ok=True)
+        path = os.path.join(where, f"f{n}")
+        write(path, draw.randbytes(draw.choice((100, 3000, 5000, 70000))))
+        if n % 50 == 0:
+            os.truncate(path, 900000)
+        if n % 9 == 0:
+            os.link(path, path + ".link")
+        if n % 11 == 0:
+            os.symlink("x" * draw.choice((20, 90)), path + ".sym")
+    for n in range(3):
+        write(os.path.join(tree, f"long{n}"), draw.randbytes(9 << 20))
+
+
+class Bench:
+    """The volumes and what the partition must be with each."""
+
+    def __init__(self, top):
+        self.top = top
+        self.so, self.peer = f"{top}/cutdisk.so", f"{top}/volpeer"
+        shared = ("-shared", "-fPIC", "-ldl")
+        run("cc", "-O2", "-o", self.so, f"{HERE}/cutdisk.c", *shared)
+        # cutdisk.c stands for open and not for what a fortified one becomes.
+        peer = ("cc", "-O2", "-U_FORTIFY_SOURCE", f"-I{TOP}/utils", "-o", self.peer)
+        peer += (f"{HERE}/../volpeer.c", "-lpthread")
+        fast = subprocess.run((*peer, f"{HERE}/sha_fast.c", "-lcrypto"), check=False)
+        if fast.returncode != 0:
+            run(*peer, f"{TOP}/utils/sha256.c")
+        self.old_image, self.new_image = f"{top}/old.img", f"{top}/new.img"
+        self.make("ext2", f"{top}/first.img", 1)
+        self.make("ext4", self.new_image, 2)
+        self.old = bytearray(read(f"{top}/first.img"))
+        draw = random.Random(3)
+        for at, count in self.gaps(self.old):
+            self.old[at : at + count] = draw.randbytes(count)
+        self.old = bytes(self.old)
+        new = read(self.new_image)
+        after = bytearray(self.old)
+        for at, count in self.used(new):
+            after[at : at + count] = new[at : at + count]
+        self.new, self.new_third = bytes(after), new[THIRD]
+        self.old_third = self.old[THIRD]
+        write(f"{top}/after.img", self.new)
+        run("e2fsck", "-fn", f"{top}/after.img", stderr=subprocess.DEVNULL)
+        os.unlink(f"{top}/after.img")
+        self.notes = f"{top}/notes"
+
+    def make(self, kind, path, seed):
+        tree = f"{self.top}/tree"
+        fill(tree, seed, 2400)
+        with open(path, "wb") as f:
+            f.truncate(SIZE)
+        run("mke2fs", "-q", "-t", kind, "-b", "4096", "-U", UUID, "-L", "made up", "-d", tree, path)
+        shutil.rmtree(tree)
+
+    @staticmethod
+    def used(data):
+        _, runs = extfs.used_runs(lambda at, count: data[at : at + count], len(data))
+        return [(at * 4096, count * 4096) for at, count in runs]
+
+    def gaps(self, data):
+        at = 0
+        for start, count in self.used(data):
+            if start > at:
+                yield at, start - at
+            at = start + count
+        if at < len(data):
+            yield at, len(data) - at
+
+    def prepare(self):
+        """Steps 2 and 5: out, both seals and the second copy, compared."""
+        case = Case(self, "prepare", self.old, notes=None)
+        case.ok("out", self.old_image)
+        assert read(self.old_image) == self.old
+        case.ok("seal", "old", self.old_image)
+        case.ok("seal", "new", self.new_image)
+        case.ok("copy", self.old_image, f"{self.top}/copy")
+        case.ok("uncopy", f"{self.top}/copy", f"{case.dir}/again.img")
+        again = read(f"{case.dir}/again.img")
+        assert all(again[a : a + n] == self.old[a : a + n] for a, n in self.used(self.old))
+        shutil.copytree(case.notes, self.notes)
+        case.end()
+
+
+class Case:
+    """One machine with its partition, and one directory of notes."""
+
+    def __init__(self, bench, name, disk, notes=""):
+        self.bench, self.dir = bench, f"{bench.top}/case.{name}"
+        self.notes, self.said = f"{self.dir}/notes", ""
+        os.makedirs(f"{self.dir}/room")
+        os.makedirs(f"{self.dir}/bin")
+        write(f"{self.dir}/disk", disk)
+        self.boots("recovery", "absent")
+        self.proc()
+        if notes is None:
+            os.makedirs(self.notes)
+        else:
+            shutil.copytree(notes or bench.notes, self.notes)
+        self.target()
+
+    def target(self, **other):
+        """Write the file `target`, with other values where they are given."""
+        ssh = f"python3 {HERE}/wire.py {self.dir}"
+        values = {"ssh": ssh, "model": "MADE UP SSD 1TB", "serial": "S 123", "part": 6}
+        values.update({"start": 2048, "sectors": SIZE // 512, "guid": GUID, "uuid": UUID})
+        values.update(other)
+        write(f"{self.notes}/target", "".join(f"{k} = {v}\n" for k, v in values.items()))
+
+    def proc(self, state="free", more=""):
+        write(
+            f"{self.dir}/proc-disk",
+            "state present\ndriver ahci\nserial S 999\n"
+            "disk 0 ahci 0 4000000 gpt MADE UP SSD 1TB\n"
+            f"identity 0 512 fixed {state} S 123\n"
+            "part 0 1 34 2014 1acef00d-0000-4d0e-9a55-0123456789ab BIOS boot\n"
+            f"part 0 6 2048 {SIZE // 512} {GUID} Rach2 data\n{more}",
+        )
+
+    def boots(self, saved, armed, booted="recovery, from the recovery partition"):
+        path = f"{self.dir}/bin/bootctl"
+        write(
+            path,
+            f"#!/bin/sh\necho 'bootctl: saved_entry: {saved}'\n"
+            f"echo 'bootctl: next_entry: {armed}'\necho 'bootctl: booted: {booted}'\n",
+        )
+        os.chmod(path, 0o755)
+
+    def move(self, *argv, **env):
+        """Run volmove; its exit status. What it said is in `said`."""
+        done = subprocess.run(
+            [
+                *(sys.executable, f"{HERE}/quick.py", "-n", self.notes, "-p", self.bench.peer),
+                *("-g", env.pop("patience", "20"), "-r", f"{self.dir}/room", *argv),
+            ],
+            env=dict(os.environ, CUTDISK_SO=self.bench.so, **env),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            check=False,
+            timeout=600,
+        )
+        self.said = done.stdout.decode("utf-8", "replace")
+        return done.returncode
+
+    def expect(self, status, *argv, says="", **env):
+        got = self.move(*argv, **env)
+        if got != status or says not in self.said:
+            raise AssertionError(f"{argv}: status {got}, not {status} with {says!r}:\n{self.said}")
+
+    def ok(self, *argv, **env):
+        self.expect(0, *argv, **env)
+
+    def set(self, name, n):
+        write(f"{self.dir}/{name}", n)
+
+    def number(self, name):
+        path = f"{self.dir}/{name}"
+        return int(read(path)) if os.path.exists(path) else 0
+
+    def disk(self):
+        return read(f"{self.dir}/disk")
+
+    def end(self):
+        shutil.rmtree(self.dir)
+
+
+def judge_cut(bench, disk, before, after, after_third, used):
+    """What a cut may leave: the volume before, whole; the one after, whole in
+    its used blocks; or a third sector of zeros, which no kernel mounts."""
+    if disk[THIRD] == ZEROS:
+        return
+    if disk[THIRD] == before[THIRD]:
+        assert disk == before, "the old third sector stands before changed blocks"
+        return
+    assert disk[THIRD] == after_third, "the third sector is neither, nor zeros"
+    for at, count in used:
+        assert disk[at : at + count] == after[at : at + count], "a volume that is not whole"
+
+
+def way(bench, name):
+    """The start, the end, and the command of a way."""
+    if name == "in":
+        return bench.old, bench.new, ("in", bench.new_image)
+    return bench.new, bench.old, ("back", bench.old_image)
+
+
+def cut(bench, name, at):
+    """The power goes at event `at`; the same command then goes on."""
+    before, after, command = way(bench, name)
+    case = Case(bench, f"{name}-cut-{at}", before)
+    case.set("cut", at)
+    case.set("seed", at)
+    case.expect(1, *command, patience="0")
+    judge_cut(bench, case.disk(), before, after, after[THIRD], bench.used(after))
+    case.set("cut", 0)
+    case.ok(*command)
+    assert case.disk() == after, "the end is another than without a cut"
+    case.end()
+
+
+def lose(bench, name, at):
+    """The network goes at message `at`; the same volmove goes on."""
+    before, after, command = way(bench, name)
+    case = Case(bench, f"{name}-lose-{at}", before)
+    case.set("lose", at)
+    case.ok(*command)
+    assert "the connection is lost" in case.said, "no message was lost"
+    assert case.disk() == after, "the end is another than without a loss"
+    case.end()
+
+
+def turn(bench, _, at):
+    """A cut on the way in, and then the way back instead."""
+    case = Case(bench, f"turn-{at}", bench.old)
+    case.set("cut", at)
+    case.set("seed", at)
+    case.expect(1, "in", bench.new_image, patience="0")
+    case.set("cut", 0)
+    case.ok("back", bench.old_image)
+    assert case.disk() == bench.old, "the way back does not end in step 2"
+    case.expect(3, "back", bench.new_image, says="is not the volume")
+    case.ok("in", bench.new_image)
+    assert case.disk() == bench.new, "the way in after the way back"
+    case.end()
+
+
+def unplugged(bench, name, after):
+    """The external disk goes after `after` reads or writes; then it is back."""
+    command = {
+        "out": ("out", "IMAGE"),
+        "seal": ("seal", "old", "IMAGE"),
+        "copy": ("copy", "IMAGE", "COPY"),
+        "in": ("in", "IMAGE"),
+        "back": ("back", "IMAGE"),
+    }[name]
+    case = Case(bench, f"unplugged-{name}-{after}", bench.new if name == "back" else bench.old)
+    path = f"{case.dir}/image"
+    if name == "out":
+        os.unlink(f"{case.notes}/out.record")
+    else:
+        shutil.copyfile(bench.new_image if name == "in" else bench.old_image, path)
+    if name == "seal":
+        os.unlink(f"{case.notes}/old.seal")
+    command = [{"IMAGE": path, "COPY": f"{case.dir}/copy"}.get(word, word) for word in command]
+    case.expect(1, *command, says="is gone or fails", LOSE_DISK=f"{path}:{after}")
+    assert re.search(r"piece \d+|the (volume|image)", case.said), case.said
+    case.ok(*command)
+    if name in ("in", "back"):
+        assert case.disk() == (bench.new if name == "in" else bench.old)
+    elif name == "out":
+        assert read(path) == bench.old
+    elif name == "seal":
+        assert read(f"{case.notes}/old.seal") == read(f"{bench.notes}/old.seal")
+    else:
+        assert read(f"{case.dir}/copy") == read(f"{bench.top}/copy")
+    case.end()
+
+
+def refusals(bench, _, __):
+    """What volmove refuses before it writes a byte."""
+    case = Case(bench, "refusals", bench.old)
+    into = ("in", bench.new_image)
+
+    def refuse(says, *argv):
+        case.expect(3, *(argv or into), says=says)
+
+    for name, value, says in (
+        ("serial", "S 124", "no disk here has"),
+        ("model", "MADE UP SSD 2TB", "no disk here has"),
+        ("start", 4096, "partition 6 begins at sector 2048"),
+        ("guid", UUID, "partition 6 has the GUID"),
+        ("part", 5, "has no partition 5"),
+        ("uuid", GUID, "the partition holds the volume"),
+    ):
+        case.target(**{name: value})
+        refuse("is the record of another move")
+        os.rename(f"{case.notes}/out.record", f"{case.notes}/kept")
+        refuse(says, "out", f"{case.dir}/image")
+        assert not os.path.exists(f"{case.notes}/out.record"), "a refused move left a record"
+        os.rename(f"{case.notes}/kept", f"{case.notes}/out.record")
+    case.target()
+    case.proc(state="mounted")
+    refuse("is mounted or in use")
+    case.proc(more="disk 1 ahci 1 9 none MADE UP SSD 1TB\nidentity 1 512 fixed free S 123\n")
+    refuse("two disks have")
+    case.proc()
+    for saved, armed in (("candidate", "absent"), ("recovery", "candidate")):
+        case.boots(saved, armed)
+        refuse("would not start recovery")
+    case.boots("recovery", "empty (a trial was consumed)", "candidate")
+    refuse("not recovery")
+    case.boots("recovery", "empty (a trial was consumed)")
+    refuse("is not the volume", "in", bench.old_image)
+    assert case.disk() == bench.old and not case.number("events"), "something was written"
+    changed = bytearray(bench.old)
+    changed[200 << 20] ^= 1
+    write(f"{case.dir}/disk", bytes(changed))
+    refuse("is not what came out in step 2: piece 50 differs")
+    refuse("piece 50 differs", "sum")
+    write(f"{case.dir}/disk", bench.old[:1024] + ZEROS + bench.old[1536:])
+    refuse("its record is not here")
+    assert not case.number("events"), "something was written"
+    case.end()
+
+
+def wrong_bytes(bench, _, __):
+    """A wrong byte in the external disk's file, on the machine's disk while it
+    is written, and there later; and a write that fails."""
+    case = Case(bench, "wrong", bench.old)
+    path = f"{case.dir}/image"
+    data = bytearray(read(bench.new_image))
+    at = next(at + count - 9 for at, count in bench.used(bytes(data)) if at > 100 << 20)
+    data[at] ^= 4
+    write(path, bytes(data))
+    case.expect(3, "in", path, says="is not what was sealed")
+    case.end()
+    case = Case(bench, "wrong", bench.old)
+    for fault, says in (("rot", "gives back other bytes"), ("bad", "failed at byte")):
+        case.set(fault, case.number("events") + 20)
+        case.expect(1, "in", bench.new_image, says=says)
+        case.set(fault, 0)
+    disk = bytearray(case.disk())
+    disk[5000] ^= 1
+    write(f"{case.dir}/disk", bytes(disk))
+    case.ok("in", bench.new_image)
+    assert case.disk() == bench.new
+    assert "nothing is written" not in case.said
+    case.ok("in", bench.new_image, says="nothing is written")
+    case.ok("back", "-u", bench.old_image)
+    disk = bytearray(case.disk())
+    disk[1100] ^= 1
+    write(f"{case.dir}/disk", bytes(disk))
+    case.expect(3, "back", bench.old_image, says="has been written since")
+    case.end()
+
+
+def records(bench, _, __):
+    """A record cut short at each byte of its last lines goes on; one that is
+    damaged before them is refused; so is a file that changed since."""
+    case = Case(bench, "records", bench.old)
+    path, record = f"{case.dir}/image", f"{case.notes}/out.record"
+    whole = read(record)
+    last = whole[: whole.rindex(b"piece 63")]
+    shutil.copyfile(bench.old_image, path)
+    for keep in range(len(last) - 100, len(last), 7):
+        write(record, last[:keep] + bytes(40))
+        case.ok("out", path)
+        assert Record.peek(record)["whole"] == Record.peek(f"{bench.notes}/out.record")["whole"]
+    write(record, whole[:200] + b"?" + whole[201:])
+    case.expect(3, "out", path, says="the record is damaged")
+    write(record, last)
+    data = bytearray(bench.old)
+    data[77 << 20] ^= 1
+    write(path, bytes(data))
+    case.ok("out", path, says="piece 19 of")
+    assert read(path) == bench.old
+    copy = read(f"{bench.top}/copy")
+    for keep in (0, 9, 5000, len(copy) // 2, len(copy) - 1):
+        write(f"{case.dir}/copy", copy[:keep])
+        case.ok("copy", path, f"{case.dir}/copy")
+        assert read(f"{case.dir}/copy") == copy
+    write(f"{case.dir}/copy", copy[:99] + b"?" + copy[100:])
+    case.expect(3, "copy", path, f"{case.dir}/copy", says="another volume")
+    case.end()
+
+
+def counts(bench, name):
+    """How many events and messages a way has with nothing in its path."""
+    before, after, command = way(bench, name)
+    case = Case(bench, f"{name}-whole", before)
+    case.set("lose", 1 << 40)
+    case.ok(*command)
+    assert case.disk() == after
+    out = case.number("events"), case.number("messages")
+    case.end()
+    return out
+
+
+BENCH = None
+
+
+def one(job):
+    """Run one case; its name, and what was wrong or None."""
+    act, name, at = job
+    label = f"{act.__name__} {name} {at}"
+    try:
+        act(BENCH, name, at)
+        return label, None
+    except (AssertionError, subprocess.SubprocessError, OSError) as e:
+        return label, f"{type(e).__name__}: {e}"
+
+
+def main():
+    global BENCH  # the workers are forks, and take it with them
+    parser = argparse.ArgumentParser(usage=__doc__)
+    parser.add_argument("-j", type=int, default=3)
+    parser.add_argument("-s", type=int, default=1)
+    parser.add_argument("-k", default="")
+    parser.add_argument("-p", default="1/1")
+    parser.add_argument("directory")
+    args = parser.parse_args()
+    os.makedirs(args.directory)
+    try:
+        BENCH = Bench(os.path.realpath(args.directory))
+        BENCH.prepare()
+        jobs = [(refusals, "", 0), (wrong_bytes, "", 0), (records, "", 0)]
+        jobs += [(unplugged, n, k) for n in ("out", "seal", "copy", "in", "back") for k in (3, 90)]
+        for name in ("in", "back"):
+            events, messages = counts(BENCH, name)
+            print(f"cuts: {name}: {events} events, {messages} messages", flush=True)
+            jobs += [(cut, name, at) for at in range(1, events + 1, args.s)]
+            jobs += [(lose, name, at) for at in range(1, messages + 1, args.s)]
+            if name == "in":
+                jobs += [(turn, "", at) for at in range(1, events + 1, 9 * args.s)]
+        jobs = [job for job in jobs if args.k in f"{job[0].__name__} {job[1]} {job[2]}"]
+        part, parts = map(int, args.p.split("/"))
+        jobs = jobs[part - 1 :: parts]
+        failed, forked = 0, multiprocessing.get_context("fork")
+        with concurrent.futures.ProcessPoolExecutor(args.j, forked) as pool:
+            for n, (label, wrong) in enumerate(pool.map(one, jobs), 1):
+                if wrong:
+                    failed += 1
+                    print(f"cuts: FAILED: {label}: {wrong}", flush=True)
+                if n % 100 == 0:
+                    print(f"cuts: {n} of {len(jobs)}, {failed} failed", flush=True)
+        print(f"cuts: result: {len(jobs)} cases, {failed} failed")
+        return 1 if failed else 0
+    finally:
+        shutil.rmtree(args.directory)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
