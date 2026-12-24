@@ -55,6 +55,7 @@
 #include "../lib/kirq.h"
 #include "../lib/spinlock.h"
 #include "../arch/arch.h"
+#include "../fs/bcache.h"
 #include "block.h"
 
 #include "../cmdline.h"
@@ -1168,6 +1169,20 @@ static void count_in_flight(block_device_t *device, block_device_t *disk, int de
     pool_unlock(flags);
 }
 
+/** In a kernel the tests boot, stop at a write or a discard of a sector that a
+ * journal keeps from its place (`bcache_journal_check`): the buffer cache has
+ * left it out of its writes, and this looks at whatever comes to the disk. */
+static void journal_asked(block_device_t *device, uint64_t lba, uint64_t count)
+{
+#if defined(RACH2_LOCKDEP) || defined(RACH2_HARNESS)
+    bcache_journal_check(device, lba, count);
+#else
+    (void)device;
+    (void)lba;
+    (void)count;
+#endif
+}
+
 int block_request_flags(block_device_t *device, int write, uint64_t lba, uint32_t count,
                         void *buffer, uint32_t req_flags)
 {
@@ -1178,6 +1193,9 @@ int block_request_flags(block_device_t *device, int write, uint64_t lba, uint32_
 
     if (!device) {
         return -EIO;
+    }
+    if (write) {
+        journal_asked(device, lba, count);
     }
     count_in_flight(device, disk, 1);
     rc = transfer(device, write, lba, count, buffer, req_flags);
@@ -1786,6 +1804,7 @@ int block_discard(block_device_t *device, uint64_t lba, uint64_t count, int zero
     if (!in_range(device, lba, count)) {
         return -EIO;
     }
+    journal_asked(device, lba, count);
     most = zeroes ? dev->max_zeroes : dev->max_discard;
     if (!dev->submit || most == 0 || (block_flags(dev) & BLOCK_FAULT_SAFE)) {
         if (zeroes) {

@@ -132,9 +132,16 @@ struct bbuf {
     struct bcache_waits *waits; /* the orders it waits for, or NULL */
     uint32_t seen;              /* the last look along a block's way that met
                                  * it (bcache.c, `way_level`) */
+    int mixed;                  /* it has dirty data of several files, and `owner`
+                                 * is 0: a sync of any of them writes it
+                                 * (`bcache_dirty_part`); clear while clean */
     uint32_t kept;              /* the sectors, a bit each from the lowest, that
                                  * the device's journal keeps from their places
                                  * (`bcache_journal_hold`) */
+    uint32_t owed;              /* the sectors changed since they were written
+                                 * that may go now, on a device with a journal,
+                                 * none of them in `kept`; 0 in a dirty buffer
+                                 * stands for all it has */
     uint32_t checked;           /* the sectors whose content the file system has
                                  * found sound since they were read, for its
                                  * use; clear in a buffer just given a block */
@@ -270,6 +277,20 @@ void bcache_dirty_ordered(struct bbuf *b, int order);
  * with 0. Panics when the caller does not hold the buffer.
  */
 void bcache_dirty_owned(struct bbuf *b, uint64_t owner);
+
+/**
+ * `bcache_dirty_owned` for the volume's blocks in the bytes [`at`, `at` +
+ * `len`) of the held buffer `b`, whole sectors, which are data of the file
+ * `owner`: what a file system whose blocks are smaller than a buffer calls for
+ * them. A part marked while another part of the buffer is dirty for another
+ * owner makes the buffer one of several files' (`mixed`), shared to the order
+ * of the writes and written by a sync of any owner. On a device with a journal
+ * only these sectors are to be written, so that a neighbour which a transaction
+ * changed and then freed does not go with them. The range is no longer
+ * `checked`, since a file may put any bytes there. For the whole of the buffer
+ * it is `bcache_dirty_owned`.
+ */
+void bcache_dirty_part(struct bbuf *b, uint32_t at, uint32_t len, uint64_t owner);
 
 /**
  * Mark a held buffer for writeback as a pointer block of `owner`, as
@@ -687,11 +708,13 @@ uint32_t bcache_reserve(block_device_t *dev, uint32_t n);
 int bcache_cached(block_device_t *dev, uint64_t blk);
 /** Drop `dev`'s buffer of block `blk` when it is clean and nobody holds
  * it, as an O_DIRECT read or write leaves no copy of a file's data in
- * memory (`vfs_ops.uncache`); a dirty or held one stays. */
+ * memory (`vfs_ops.uncache`); a dirty or held one stays, and one a journal has
+ * a part of. */
 void bcache_forget(block_device_t *dev, uint64_t blk);
 
 /** Whether `dev`'s block `blk` is in the cache: 0 when it is not, 1 when it
- * is, and 2 when it is and is dirty, for cachestat(2). */
+ * is, and 2 when it is and the device lacks bytes of it, dirty or kept by a
+ * journal, for cachestat(2). */
 int bcache_state(block_device_t *dev, uint64_t blk);
 
 /**
@@ -769,12 +792,21 @@ int bcache_sync_unflushed(block_device_t *dev);
  * to its place only after that transaction's commit, by whichever path the
  * cache writes: a sync, a run of neighbours, an eviction, a shrink, reclaim.
  * The unit is the sector, since a buffer may hold blocks of 1 KiB of which some
- * may go and some may not: a write of a buffer leaves out the sectors in
- * `kept`, and the buffer stays dirty for them.
+ * may go and some may not. A buffer has two sets of sectors: those in `kept`
+ * are left out of every write, and those in `owed` are to be written. It is
+ * dirty while it has any of the second, so that one whose changes are all kept
+ * is not counted, looked at or waited for by the flusher or a sync, which could
+ * do nothing for it; the journal's commit is what they wait for. It keeps its
+ * block in the cache meanwhile, and so does one with a record in `journal`.
  *
  * What the journal hands over it asks back by the version of the bytes, the
  * count of marks at their last change (`bcache_marks`): a write that ends late
  * names an older version, and says nothing of the bytes there now.
+ *
+ * The orders of the cache (`bcache_dirty_ordered`, `bcache_order_after`) are
+ * not kept on such a device: they ask for nothing there, since a commit is
+ * whole or absent. A write through the cache (`bcache_write`) writes what is
+ * not kept, and answers -EBUSY when that is nothing.
  *
  * Every call but `bcache_journal` names a range [`at`, `at` + `len`) of whole
  * sectors.
@@ -785,8 +817,10 @@ int bcache_sync_unflushed(block_device_t *dev);
  * each write of a buffer of the device to its place, with the buffer, which the
  * writer still holds, the sectors written, the version they had when the write
  * began and 0 or the write's -errno. It runs under the cache's write lock and
- * must not sleep. NULL ends it, once no sector of the device is kept. 0, or
- * -EOPNOTSUPP while the cache cannot keep a journal's rules.
+ * must not sleep. Buffers dirty already are written whole as before. NULL ends
+ * it, once no sector of the device is kept and no buffer has a record: what is
+ * kept still goes nowhere, and is logged. 0, or -EBUSY for a device that has a
+ * journal, or an image of a block not yet written (`bcache_change`).
  */
 int bcache_journal(block_device_t *dev,
                    void (*wrote)(void *arg, struct bbuf *b, uint32_t sectors, uint64_t version,
@@ -801,22 +835,47 @@ void bcache_journal_hold(struct bbuf *b, uint32_t at, uint32_t len);
 
 /** The commit of a range of `b` is on the medium, and no younger transaction
  * has changed it: mark it dirty and let any path write it. The version it has
- * from now on, which a later `wrote` names. The caller has kept `b` by its
- * record in `journal`, and holds it. */
+ * from now on, above 0, which a later `wrote` names. The caller has kept `b` by
+ * its record in `journal`, and holds it. */
 uint64_t bcache_journal_let(struct bbuf *b, uint32_t at, uint32_t len);
 
 /** A range of the held buffer `b` belongs to a block that was freed: its bytes
- * go nowhere, not in place either, though the rest of the buffer may. */
+ * go nowhere, not in place either, though the rest of the buffer may. It may be
+ * kept, dirty, both in parts, or neither. Its content is no longer
+ * `checked`. */
 void bcache_journal_drop(struct bbuf *b, uint32_t at, uint32_t len);
+
+/**
+ * The buffers each journal may keep now, the frozen copies of its blocks
+ * counted: half of the cache for all of them together, in equal parts, and a
+ * quarter for one alone, so that a second takes nothing from it. It shrinks
+ * when a third comes, so a journal reads it again for each transaction.
+ */
+uint32_t bcache_journal_share(void);
+
+/**
+ * Whether the cache has room for a journal on `dev` whose largest call changes
+ * `largest` blocks, asked before `bcache_journal`: 0 with its share in
+ * `*share`, or -ENOSPC when the share it or a journal there already would have
+ * is under BCACHE_JOURNAL_CALLS times the largest call, for a mount that is
+ * then read-only. Two transactions have the share, each room for two calls.
+ */
+#define BCACHE_JOURNAL_CALLS 4u
+int bcache_journal_room(block_device_t *dev, uint32_t largest, uint32_t *share);
+
+/** Panic when a sector of the `count` from `lba` on is one that the journal of
+ * `dev` keeps from its place: asked by the block layer before each write and
+ * discard in the kernels the tests boot, whoever sends it. */
+void bcache_journal_check(block_device_t *dev, uint64_t lba, uint64_t count);
 
 /**
  * Drop `dev`'s buffers at unmount and clear its failed-write mark. -EBUSY,
  * with nothing dropped, when a first walk of the buffers finds one of
- * `dev`'s held or dirty; 0 otherwise. Both walks let the cache's lock go
- * between batches, so a buffer of `dev` taken behind the first walk may be
- * held or dirty when the second reaches it: a held one is dropped at its
- * release, and a dirty one is left for its write. The caller has stopped
- * every use of `dev`, so that neither comes but by a race.
+ * `dev`'s held, dirty or in a journal's transaction; 0 otherwise. Both walks
+ * let the cache's lock go between batches, so a buffer of `dev` taken behind
+ * the first walk may be held or dirty when the second reaches it: a held one
+ * is dropped at its release, and a dirty one is left for its write. The caller
+ * has stopped every use of `dev`, so that neither comes but by a race.
  */
 int bcache_invalidate(block_device_t *dev);
 
@@ -838,7 +897,9 @@ int bcache_drop(block_device_t *dev);
  * blocks from now on (BLOCK_WRITES_HALTED). A sync answers -EIO, and an
  * eviction, a shrink and the flusher pass the dirty blocks over, which stay
  * dirty until the unmount drops them (`bcache_drop`), so that the medium
- * keeps what the last sync before the halt wrote.
+ * keeps what the last sync before the halt wrote. Waits for nothing, and may be
+ * called under the cache's write lock, as by a journal that a failed write
+ * aborts (`bcache_journal`).
  */
 void bcache_halt_writes(block_device_t *dev);
 
@@ -855,7 +916,8 @@ void bcache_recovering(block_device_t *dev, int active);
  * nowhere left to be written and an unmount waits for the dirty ones to
  * go. One a process holds is marked to be dropped at its release, because
  * the holder is asleep in a request that is about to fail and its buffer
- * must not be handed to anyone else in the meantime.
+ * must not be handed to anyone else in the meantime. One with a journal's
+ * record is dropped at the first release after the record has gone.
  */
 void bcache_device_gone(block_device_t *dev);
 
