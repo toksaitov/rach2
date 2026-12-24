@@ -483,7 +483,7 @@ The build was checked against the twelfth's: the tree of 98295ec1a with the four
 
 ## The fourteenth install
 
-Task 6899 built the system of 9de589278, the closed head of `later/fourteenth`, with the twelfth install as what it replaces, since the thirteenth's was taken back. The LENOVO does not have it yet. Its changes are the kernel's and one manual page of a system call, which is not among the system's sources, so one sentence of `nix/Readme.md` gives it a path of its own: 334e56790, the head below it, gives the thirteenth's.
+Task 6899 built the system of 9de589278, the closed head of `later/fourteenth`, with the twelfth install as what it replaces, since the thirteenth's was taken back. The LENOVO runs it since 07:09 on 24 December 2026 (UTC+6); the record is [2026-12-24-fourteenth.md](../fixups/2026-12-24-fourteenth.md). Its changes are the kernel's and one manual page of a system call, which is not among the system's sources, so one sentence of `nix/Readme.md` gives it a path of its own: 334e56790, the head below it, gives the thirteenth's.
 
 | | |
 |---|---|
@@ -499,7 +499,7 @@ The build was checked against the thirteenth's: the tree of 596069cf3 with the f
 
 On 2026-12-24 `run.sh` ran in the UEFI guest, all in memory, and passed, with the twelfth's system running and the thirteenth's, `x2hpp7m5`, as the fallback of the record, as the way back from the thirteenth leaves the LENOVO: `load` in 2 s, `trial` in 26 s, `commit` in 108 s and `back` in 24 s. Two walks before it passed too, with `4df55670bc51`, the kernel of 6f41557f5, which lost 512 bytes of its heap at each open of a device or of a file of `/sys`. The first of them had the eleventh's system as the fallback, and its values would have been refused on the LENOVO, since the first check of `trial` takes no other fallback than `PREVIOUS`. In all three, `commit` ended with `volumes`, `e2fsck` found nothing on either volume, and after `back` the slots, the menu, the profile and the record were as before.
 
-Four of a walk's five restarts stop a whole system. From the first unit stopped to the end these took 0.8 to 1.0 s in all three walks, and none waited for a unit. The fifth, out of recovery, was not timed alone. What passes between the command and the first unit is not in these figures, but the steps as wholes took about what they took in the twelfth's walk: 27, 128 and 29 s for `trial`, `commit` and `back`. The 19 power cuts and `try` and `untry` with these values did not run, and `run.sh` has not run with them on the LENOVO.
+Four of a walk's five restarts stop a whole system. From the first unit stopped to the end these took 0.8 to 1.0 s in all three walks, and none waited for a unit. The fifth, out of recovery, was not timed alone. What passes between the command and the first unit is not in these figures, but the steps as wholes took about what they took in the twelfth's walk: 27, 128 and 29 s for `trial`, `commit` and `back`. The 19 power cuts and `try` and `untry` with these values did not run. The manager ran `run.sh` with them on the LENOVO.
 
 ## The lock's trial
 

@@ -82,6 +82,7 @@ What the [twelfth install](2026-12-24-twelfth.md) owed is still owed.
 ## Found and not repaired here
 
 * **A restart or a power-off can take 175 s in place of 2,** and a sign-in can stand still. Since `c47c26293` a sender's epoll is no longer told of a message received, which `dbus-broker` waits for ([unix-sockets.md](../94-big-lock/unix-sockets.md)). A guest of this system hung at each power-off, three in a row, of which the one left to end took 136 s. At 06:22 the manager ordered the LENOVO back to the twelfth system. The fourteenth takes the commit back.
+* **Each open of a device or of a file of `/sys` lost 512 bytes of the kernel's heap** and a count of its mount, as on the twelfth. 2,000 opens of `/dev/null` took 1,140,832 bytes on the LENOVO (the manager). A long run fills the heap and hangs. The fourteenth repairs it, `6db14d872`.
 * **A file moved to another volume could be lost by a power cut,** since the removal could reach its disk half a minute before the copy reached the other. The fourteenth repairs it.
 * One start of Steam writes 68 MiB until its window, where Linux's ext4 with its journal writes 12 (loop v, #6897 at 05:41). The fourteenth takes it to 37.
 * `open`, `chdir`, `statfs` and `openat2` of `/dev/null/..` answer with the directory, and a link whose text ends in a slash opens the plain file it names. Linux says `ENOTDIR` to both.
