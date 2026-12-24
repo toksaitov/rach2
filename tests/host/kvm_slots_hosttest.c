@@ -5,6 +5,7 @@
  * host-deps: tests/host/compat/atomic_host.c tests/host/compat/spinlock_host.c
  * host-deps: tests/host/compat/kirq_none.c tests/host/compat/kirq_on.c
  * host-deps: tests/host/compat/host_threads.c
+ * host-deps: tests/host/compat/mm_hold_none.c
  * host-cflags: -DRACH2_HOST_X86_64 -DRACH2_HOST_CPU -pthread
  *
  * slots.c, tdp.c, dirty.c and mm/notify.c are the kernel's, included
@@ -487,18 +488,6 @@ int wq_wait_event_nointr(wait_queue_t *wq, wq_cond_fn cond, void *arg)
     }
     slot_syncs++;
     return 0;
-}
-
-/** Nothing: the caller's record outlives the test. */
-void mm_hold(struct mm *mm)
-{
-    (void)mm;
-}
-
-/** Nothing, as `mm_hold`. */
-void mm_unhold(struct mm *mm)
-{
-    (void)mm;
 }
 
 /** Take `mm`'s page-table lock, around the notice list's changes: the
