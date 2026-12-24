@@ -41,6 +41,15 @@ void ext4_extent_init(struct ext2_node *n);
 int ext4_extent_find(struct ext2_mount *em, const struct ext2_node *n, uint32_t index,
                      uint32_t most, struct ext2_run *run);
 
+/** `ext2_map` of a file with a tree. What it takes begins, where that is free,
+ * beside the blocks before it. An error leaves the tree as it was, unless it
+ * fenced the node and aborted the journal. */
+int ext4_extent_map(struct ext2_mount *em, struct ext2_node *n, uint32_t index, uint32_t most,
+                    int how, struct ext2_run *run);
+
+/** `ext2_unmap` of a file with a tree, for any range. */
+int ext4_extent_unmap(struct ext2_mount *em, struct ext2_node *n, uint32_t from, uint32_t to);
+
 /** The check and the checksum of a tree's block, for the row META_EXTENT of
  * `meta_rules`. The check gives -EUCLEAN for damage, which it logs; whoever
  * loads the block reports it, once it holds no buffer. */

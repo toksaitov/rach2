@@ -1159,6 +1159,12 @@ int ext2_map_find(struct ext2_mount *em, const struct ext2_node *n, uint32_t ind
 int ext2_map(struct ext2_mount *em, struct ext2_node *n, uint32_t index, uint32_t most, int how,
              struct ext2_run *run);
 int ext2_unmap(struct ext2_mount *em, struct ext2_node *n, uint32_t from, uint32_t to);
+/** Take a run of free blocks in one group, `most` at most, that begins at the
+ * first free block from `hint` on or, with `there`, at `hint` alone, for a run
+ * that goes on. In the caller's handle, for a map that will name them. The
+ * blocks taken, with the first in `*first`; 0 when `hint` is not free; or
+ * -errno with none taken. */
+int ext2_map_take(struct ext2_mount *em, uint32_t hint, int there, uint32_t most, uint32_t *first);
 int ext2_block_at(struct ext2_mount *em, const struct ext2_node *n, uint32_t index,
                   ext2_blk_t *out);
 uint32_t ext2_pointer_levels(const struct ext2_mount *em, uint32_t index);
