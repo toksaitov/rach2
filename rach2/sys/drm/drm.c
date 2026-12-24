@@ -457,6 +457,7 @@ void drm_dev_unplug(struct drm_device *dev)
     if (was) {
         return;
     }
+    drm_dev_works_flush(dev);
     entries_remove(dev);
     drm_client_dev_unregister(dev);
     for (obj = drm_gem_object_next(dev, NULL); obj; obj = drm_gem_object_next(dev, obj)) {

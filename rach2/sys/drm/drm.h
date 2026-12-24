@@ -1975,15 +1975,14 @@ extern int drm_worker_bkl_takes, drm_works_ran;
 void drm_connector_hotplug_later(struct drm_connector *connector);
 
 /*
- * A driver's work, whose `fn` runs in process context with the big kernel
- * lock held and no commit lock, one after the other on the shared queue
- * (work.h), as Linux's drivers queue work on their own workqueues: a
- * hotplug's probe, which may sleep on the sink and may commit, as Linux's
- * delayed work too. A work.h work of its own would not do while its owners
- * rely on the big lock: `drm_dev_work_cancel` does not wait. `queued` and `due`
- * are the core's: set while the work waits, and the tick of rtc_ticks_now
- * it waits for, 0 for none; `dev` holds a reference to its device
- * meanwhile.
+ * A driver's work, whose `fn` runs in process context under no lock, one after
+ * the other on the shared queue (work.h), as Linux's drivers queue work on
+ * their own workqueues: a hotplug's probe, which may sleep on the sink and may
+ * commit, as Linux's delayed work too. The core holds a reference to the
+ * device while a work waits or runs, and passes over the work of a device that
+ * has been unplugged. `queued` and `due` are the core's: set while the work
+ * waits, and the tick of rtc_ticks_now it waits for, 0 for none; `dev` is its
+ * device meanwhile.
  */
 struct drm_work {
     void (*fn)(struct drm_work *work);
@@ -2002,13 +2001,24 @@ void drm_dev_work_later(struct drm_device *dev, struct drm_work *work);
  * and this one. Any context. */
 void drm_dev_work_later_ms(struct drm_device *dev, struct drm_work *work, uint32_t ms);
 
-/** Take `work` off the queue if it waits; for a driver going away, or an
- * owner that does the work's job itself. 1 when this call took it off, 0 when
- * it was not queued, as when a thread has taken it to run.
- * A caller under the big lock that sees 0 for a work a thread took sees
- * it after its `fn` has begun, and does not wait for it to end, so an `fn`
- * that sleeps holds a reference to its owner. Any context. */
+/** Take `work` off the queue if it waits, as Linux's cancel_delayed_work: 1
+ * when this call took it off, 0 when it was not queued, as when its `fn` has
+ * begun. It does not wait for a running `fn`, so its caller keeps what `fn`
+ * uses. Any context. */
 int drm_dev_work_cancel(struct drm_work *work);
+
+/** `drm_dev_work_cancel`, which then waits until no other thread runs the
+ * `fn`, as Linux's cancel_delayed_work_sync, for an owner that frees what the
+ * `fn` uses. Called by the `fn` itself it does not wait, since a work's last
+ * put may free its owner. The caller holds no lock the `fn` takes and has
+ * seen to it that nobody queues the work again. May sleep. */
+int drm_dev_work_cancel_sync(struct drm_work *work);
+
+/** Wait until no other thread runs a work of `dev`, which has been marked
+ * unplugged, so that none begins after it: for the unplug, whose driver then
+ * takes down what the works use, as Linux's drivers cancel each of theirs. The
+ * caller holds no lock a work takes. May sleep. */
+void drm_dev_works_flush(struct drm_device *dev);
 
 /* ---- Vblanks, their events and CRCs, in drm_vblank.c ---- */
 
