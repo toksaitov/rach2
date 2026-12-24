@@ -2544,12 +2544,6 @@ int vfs_device_holds(block_device_t *dev);
  * part. Sleeps. */
 int vfs_sync_all(const struct vfs_mount *asked);
 
-/** The `sync` of the type of the base mount `base`, which the caller is on or
- * keeps, 0 for a type with none, under the big lock for a KRFFS alone, whose
- * files have no other. For a sync, and for an overlay's of its upper layer.
- * Sleeps. */
-int vfs_type_sync(struct vfs_mount *base);
-
 /** The flusher's half for the mounts (writeback.h): for every active mount
  * that `vfs_sync_all` syncs, the type's `writeback` of what has waited
  * since tick `before`, then the cache's write-back of the device's buffers

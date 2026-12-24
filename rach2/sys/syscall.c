@@ -4760,7 +4760,7 @@ static void _syscall_handler(isr_params_t *params)
  * file of a type that sets `writes_unlocked` without it
  * (`file_vfs_writes_unlocked`), and ftruncate and fallocate run without it for
  * such a file alone (`fd_change_lock`); sync, syncfs, fsync, fdatasync and
- * sync_file_range take it for a KRFFS alone (`sync_entry`, `vfs_type_sync`,
+ * sync_file_range take it for a KRFFS alone (`sync_entry`, `mount_write`,
  * `pc_sync_wait`); splice between two pipes and tee need only the pipes' locks,
  * and splice and sendfile take the big lock only where a read of the one end or
  * a write of the other would (`copy_lock`); mkdir, rmdir, unlink, symlink,

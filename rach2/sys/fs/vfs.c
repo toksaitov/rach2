@@ -6500,19 +6500,16 @@ int vfs_fsync_error(struct vfs_mount *mnt, uint32_t *seen)
  * would hide it, as Linux's fsync reports a mapping's recorded error once to
  * each file (`file_check_and_advance_wb_err`, mm/filemap.c:726). The cursor
  * moves past the sync's own failure too, which was recorded before it
- * returned, so the description is not told it twice. The big lock is taken
- * for the operation of KRFFS alone (`node_lock`). */
+ * returned, so the description is not told it twice. */
 static int sync_handle(struct vfs_mount *mnt, void *handle,
                        int (*op)(struct vfs_mount *mnt, void *handle), uint32_t *seen)
 {
-    int rc, kept, big;
+    int rc, kept;
 
     if (!op) {
         rc = mnt->dev ? bcache_sync(mnt->dev) : 0;
     } else {
-        big = node_lock(mnt);
         rc = op(mount_base(mnt), handle);
-        node_unlock(big);
     }
     if (rc == 0 && mnt->dev) {
         rc = bcache_flush(mnt->dev);
@@ -6645,26 +6642,16 @@ static int sync_writes(const struct vfs_mount *m, const struct vfs_mount *base)
            (m == base && m->nodev_sync != VFS_NODEV_NONE);
 }
 
-int vfs_type_sync(struct vfs_mount *base)
-{
-    int big, rc;
-
-    if (!base->type->ops->sync) {
-        return 0;
-    }
-    big = node_lock(base);
-    rc = base->type->ops->sync(base);
-    node_unlock(big);
-    return rc;
-}
-
 /** Write what the file system of the base mount `m` holds in memory to its
- * medium, for a caller on it (`vfs_enter_sync`): the answer of the type's sync.
+ * medium, for a caller on it (`vfs_enter_sync`): the answer of the type's sync,
+ * which has the big lock for a KRFFS alone, whose files have no other.
  * Sleeps. */
 static int mount_write(struct vfs_mount *m)
 {
-    int rc = vfs_type_sync(m);
+    int big = node_lock(m);
+    int rc = m->type->ops->sync ? m->type->ops->sync(m) : 0;
 
+    node_unlock(big);
     if (m->dev && bcache_sync(m->dev) == 0) {
         (void)bcache_flush(m->dev);
     }
