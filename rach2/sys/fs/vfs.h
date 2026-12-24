@@ -1698,13 +1698,16 @@ int vfs_register_type(const struct vfs_type *type);
 /**
  * The `n`-th nameless mount entered by name from the root directory of
  * `parent`, as /dev, /proc and /sys are from the root's and /dev/shm and
- * /dev/mqueue from /dev's: its name in `*name`, and the inode number of its
- * root, or 0 when the type reports none, in `*ino`. 1, or 0 past the last.
+ * /dev/mqueue from /dev's: its name in `name`, and the inode number of its
+ * root, or 0 when the type reports none or the mount is going, in `*ino`,
+ * unless `ino` is NULL, which asks only whether there is one. 1, or 0 past the
+ * last. May sleep for the number.
  * The synthetic directories list them with their own entries. A mount
  * entered by more than one name, which is no entry of that directory, is
  * left out.
  */
-int vfs_named_mount(const struct vfs_mount *parent, int n, const char **name, uint64_t *ino);
+int vfs_named_mount(const struct vfs_mount *parent, int n, char name[VFS_NAME_MAX + 1],
+                    uint64_t *ino);
 
 struct process;
 struct fs_struct;

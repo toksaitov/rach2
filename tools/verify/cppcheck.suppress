@@ -70,6 +70,16 @@ unusedStructMember:*sys/network/driver/tap.c
 # cache line; nothing reads it.
 unusedStructMember:*sys/network/core/net_core.c
 
+# The state of a thread is written by other processors, which is what the
+# second test, under the run queues' lock, finds; and the end of a list of
+# wakes is an address no thread has.
+knownConditionTrueFalse:*sys/proc/sched.c
+intToPointerCast:*sys/proc/sched.c
+
+# A disk's number past the table's end is a loop device's, and cppcheck takes
+# the number in each caller for one inside the table.
+knownConditionTrueFalse:*sys/fs/devfs.c
+
 # mount_setattr(2)'s `struct mount_attr` holds the user namespace of an
 # idmapped mount, which Rach2 refuses, and its test's copy holds it too.
 unusedStructMember:*sys/fs/mountapi.c

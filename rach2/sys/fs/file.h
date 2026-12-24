@@ -136,16 +136,17 @@ int file_ops_unlocked(const fd_entry_t *e);
 
 /** Whether a poll of `e` may run without the big lock: its table sets
  * FILE_OPS_POLL_UNLOCKED, `file_ops_unlocked` holds, it is a TCP socket
- * (`socket_poll`), or it has no poll operation and is no socket and not the
- * console, such as a file, which is always ready. */
+ * (`socket_poll`), or it has no poll operation and is no socket: the console,
+ * polled under its terminal's lock (`tty_poll`), or a file, which is always
+ * ready. */
 int file_poll_unlocked(const fd_entry_t *e);
 
 /** Whether `e` has an llseek operation that may run without the big lock:
- * `file_ops_unlocked` holds. */
+ * `file_ops_unlocked` holds and there is one. */
 int file_seek_unlocked(const fd_entry_t *e);
 
-/** Whether `e`'s ioctl dispatcher sets FILE_OPS_UNLOCKED. A held device
- * node's retained inode and offset need no lock for an ioctl. */
+/** Whether `e` is the console or its ioctl dispatcher sets FILE_OPS_UNLOCKED. A
+ * held device node's retained inode and offset need no lock for an ioctl. */
 int file_ioctl_unlocked(const fd_entry_t *e);
 
 /** Whether `entry` is a file or a directory, /proc's, /sys's and /dev's

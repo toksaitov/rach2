@@ -674,6 +674,7 @@ void power_stop(int how)
         k_panic_hook();
     }
     pci_msi_shutdown((int)arch_cpu_id());
+    klog_keep();
     smp_stop_others();
     kvmclock_cpu_stop();
 

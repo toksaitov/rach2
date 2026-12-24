@@ -61,11 +61,12 @@
  * console write (`console_write_begin`), waits in a queue of sixty-four for
  * the rest of its destinations and goes out when that write ends; one
  * raised when the queue is full is dropped, and a later record says how
- * many were. A record made in an NMI, or by a processor without the big
- * lock (`smp_serialized`), is kept whole, in a queue of 128 that any
- * processor may add to, until a processor that holds the big lock makes a
- * record, writes the console or takes the boot processor's tick, or the
- * panic writes its own (`klog_flush`); it then reaches the ring and the
+ * many were. One processor at a time writes records out. A record made while
+ * another does, in an NMI, or with interrupts off and without the big lock,
+ * where the caller may hold a spinlock, is kept whole, in a queue of 128 that
+ * any processor may add to, until a processor makes a record that goes out,
+ * writes the console, takes a tick or goes idle, or the panic writes its own
+ * (`klog_flush`); it then reaches the ring and the
  * destinations, in the order the records were made. A record made inside
  * a delivery or a console write while kept records wait for room in the
  * full queue is kept behind them, so the ring has it after them too.
@@ -95,11 +96,11 @@ void klog_v(int level, const char *subsystem, const char *format, va_list ap);
 #define KLOG_REPORT_WAIT_MS 100UL
 
 /**
- * Begin a report that cannot wait for the big lock, the lock-order
+ * Begin a report that cannot be kept for later, the lock-order
  * checker's: its records go to the ring at once, from any processor, and
  * to the serial port under klog's report lock, which a record written to
  * the port by the usual path also holds, so that two never mix. The screen
- * and netconsole, which the big lock guards, do not have them, nor
+ * and netconsole, which one processor at a time writes, do not have them, nor
  * ramoops's console. Interrupts are off from the begin to
  * `klog_report_end`, and the caller takes no lock in between. Returns a
  * KLOG_REPORT_ number, for `klog_report` and `klog_report_end`.
@@ -112,21 +113,48 @@ void klog_report(int how, int level, const char *subsystem, const char *format, 
 /** End the report `how` began. */
 void klog_report_end(int how);
 
-/** Write out the records kept for later, oldest first, when this processor
- * may (`smp_serialized`) and no other is writing them out for it
- * (`klog_flush_stuck`), after the records a delivery the panic stopped left
- * in the queue, and send netconsole the records `klog_flush_stuck` held for
- * it. Those kept after it began are left for the next. Nothing inside another
- * record's delivery or a console write, whose end does it, nothing otherwise,
- * and nothing, with no interrupt bracket, while none is kept or held. */
+/** Write out the records kept for later, oldest first, unless another
+ * processor writes records or the console, after the records a delivery the
+ * panic stopped left in the queue. Those kept after it began are left for the
+ * next. Nothing inside another record's delivery or a console write, whose
+ * end does it, and nothing, with no interrupt bracket, while none is kept. It
+ * waits for nobody but the serial port and the locks of the destinations, so
+ * the caller holds no spinlock but what a tick may find held. */
 void klog_flush(void);
 
 /** Whether records are kept for later. */
 int klog_kept(void);
 
-/** Whether `klog_flush` has something to write out: records kept, or held for
- * netconsole. Any context, with no lock. */
-int klog_owed(void);
+/** Have in the ring every record made before the call, for a thread about to
+ * read it: write out those kept for later, after a wait for the processor that
+ * writes records or the console now. A program that writes /dev/kmsg, or whose
+ * call logged, then finds its record. */
+void klog_sync(void);
+
+/**
+ * Keep every other processor from writing records and console bytes, whose
+ * records are kept meanwhile, until `klog_let_go` writes those out: for a
+ * thread, or the boot, that changes what the records go to. Waits for a
+ * delivery or a console write under way, its hold of the big lock given up
+ * meanwhile. Holds nest, and the holder does not sleep and is not switched out
+ * (`klog_inside`). Its own records go out at once.
+ */
+void klog_hold(void);
+
+/** As `klog_hold` with no wait, from an interrupt too: 1 when held, 0 while
+ * another processor writes. */
+int klog_try_hold(void);
+
+/** End a `klog_hold`, or a `klog_try_hold` that returned 1. */
+void klog_let_go(void);
+
+/**
+ * As `klog_hold`, for good, for the processor that is about to stop the
+ * others at a power off or a restart, so that none stops with a record or the
+ * port's lock in hand and its own records go out to the end. It waits at most
+ * a second. Interrupts are off.
+ */
+void klog_keep(void);
 
 /**
  * Run `attach`, which attaches a line to the serial console
@@ -136,35 +164,18 @@ int klog_owed(void);
  * carriage return and a newline. A line that takes the console over once
  * its device is found is given the log this way, as Linux's
  * register_console gives a new console the buffer (CON_PRINTBUFFER). The
- * records raised so far go out first (`klog_flush`); then klog's state and
- * the console's report lock are held from before `attach` to the replay's
+ * records raised so far go out first (`klog_flush`); then
+ * the console's report lock is held from before `attach` to the replay's
  * end, which is the ring's end as `attach` left it, so that no record is
  * written to the line both live and in the replay, and one raised meanwhile
- * goes out after it. The caller has interrupts off.
+ * goes out after it. The caller holds klog (`klog_hold`), with interrupts
+ * off.
  */
 void klog_replay(void (*attach)(void));
 
-/**
- * Write out the records kept for later from a processor that may not write
- * klog's shared state, outside an NMI, once the hard-lockup detector has
- * reported the holder of the big lock locked up: that one would never
- * write them, and Linux writes such a report from the processor that found
- * it. One processor at a time does, and only the records kept when it
- * began. They go to the ring, the screen and the serial port; netconsole's
- * share is held for the next processor that may write klog's state, or the
- * panic, since netconsole and the network stack below it have no guard but
- * the big lock. It does nothing while the holder is writing klog's state
- * itself, a record, a console write or a console byte, and the holder,
- * should it come back meanwhile, keeps its records for later until this is
- * done and waits for it before a console byte goes out.
- */
-void klog_flush_stuck(void);
-
-/** Whether this processor, which holds the big lock, is writing klog's
- * state: a record, a console write or a console byte. A switch to another
- * thread waits until it is not (`sched_preempt`), since the count would
- * stay up while the big lock passes on and `klog_flush_stuck` would stand
- * back for good. */
+/** Whether this processor is writing records or the console, or holds klog
+ * (`klog_hold`). A switch to another thread waits until it is not
+ * (`sched_preempt`), since the hold is the processor's. */
 int klog_inside(void);
 
 /**
@@ -335,7 +346,8 @@ int klog_time(void);
  * The debug shell's own output: the screen and the serial port, nothing else.
  * `console_putc` writes one byte, and a newline goes to the port as a
  * carriage return and a newline; `console_printf` formats as `k_printf` does,
- * as one console write.
+ * as one console write. They wait for a record or a console write of another
+ * processor.
  *
  * A prompt is not a diagnostic. It does not belong in the machine's log, and
  * it must not be broadcast: netconsole sends the log to whoever is on the
@@ -349,7 +361,8 @@ void console_putc_raw(char c);
 
 /**
  * Bracket a console write, a program's chunk or a call of the debug shell's
- * `console_puts` or `console_printf`: a record raised inside it waits for its
+ * `console_puts` or `console_printf`: it waits for the records and the console
+ * write of another processor, a record raised inside it waits for its
  * end, and the screen's cursor is held and placed once at the end. Brackets
  * nest, and no writer sleeps inside one, nor is switched out
  * (`klog_inside`). `console_write_end` writes out the records that waited,
