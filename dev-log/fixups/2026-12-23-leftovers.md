@@ -1,6 +1,6 @@
 # Fix-up 2026-12-23-leftovers
 
-This fix-up of the release 5abdd7f231 repaired what the release had left over, brought the starts of programs near Linux's, and took the one big lock out of the kernel. It reached the LENOVO in nineteen parts on 23 and 24 December 2026. This file is the record of the whole: what changed, what was tested and what was not. Each part has a record of its own with its whole digests, its checks and who read it, and each piece of the lock's removal has a page in [94-big-lock](../94-big-lock/plan.md). Times are UTC+6.
+This fix-up of the release 5abdd7f231 repaired what the release had left over, brought the starts of programs near Linux's, and took the one big lock out of the kernel. It reached the LENOVO in eighteen installs on 23 and 24 December 2026, numbered to the nineteenth, since the sixth was never installed. This file is the record of the whole: what changed, what was tested and what was not. Each install has a record with its whole digests, its checks and who read it, and each piece of the lock's removal has a page in [94-big-lock](../94-big-lock/plan.md). Times are UTC+6.
 
 No suite and no review has run on any of it, by the rule for a fix-up. The section [Not checked](#not-checked-owed-to-the-next-end) is what the next end owes.
 
@@ -29,7 +29,7 @@ BASE is `c3f9fc4215`, master after the release. From there to `9efd40750c` there
 | [eighteenth](2026-12-24-nineteenth.md#the-seventeenth-and-the-eighteenth-install) | 12:05 | `1772d1a360` | `767e3375c2` | `b0e315086792` | `847qziig` |
 | [nineteenth](2026-12-24-nineteenth.md) | not installed yet | `9efd40750c` | not on master yet | `51cadebec943` | `z3c1raab` |
 
-* The sixth was a kernel tried for one start and never installed.
+* The sixth was a kernel tried for one start.
 * The fourth and every later part is a kernel alone, but for one program, `rach2-read-ahead`, in the eighth.
 * The thirteenth was taken back to the twelfth, since a connection of the bus could stand still. The fourteenth has its changes without the one that did it.
 * The scripts of an install, its walk in a guest and the way back are in [release-system.md](../92-apps/release-system.md). How the ninth to the eighteenth were put together, and what their joins found, is in their journals: [ninth](../94-big-lock/ninth.md), [tenth](../94-big-lock/tenth.md), [eleventh](../94-big-lock/eleventh.md), [twelfth](../94-big-lock/twelfth.md), [thirteenth](../94-big-lock/thirteenth.md), [fourteenth](../94-big-lock/fourteenth.md), [fifteenth](../94-big-lock/fifteenth.md), [sixteenth](../94-big-lock/sixteenth.md), [seventeenth](../94-big-lock/seventeenth.md) and [eighteenth](../94-big-lock/eighteenth.md).
@@ -103,7 +103,7 @@ The format did not change, and neither did the drivers of the built-in disks in 
 
 ## Faults repaired
 
-The faults a user or an administrator could meet. The records and pages have the rest. The release has those without a mark, as far as was looked; a star marks one that a part of this fix-up had brought.
+The faults a user or an administrator could meet. The records and pages have the rest. A star marks one that an earlier install of this fix-up had brought; the others are older, unless the row says that nobody looked.
 
 Memory, files and disks:
 
@@ -188,7 +188,7 @@ Over the whole fix-up:
 
 ## Found and not repaired here
 
-As of `9efd40750c`. The three first ones are the ones to look at.
+As of `9efd40750c`. The first three matter most.
 
 * **A guest on the testing host stopped twice on 23 December,** at 19:20 and 21:47, and nobody knows why (#6923). The likelier cause is QEMU, which can sleep over a request of its guest; that is not proved. The one hang found in the kernel, at a power off, was forced and is repaired by `b043fff30b`, but neither guest could well reach it ([power-off-stop.md](../94-big-lock/power-off-stop.md)).
 * **A power cut can still take what `git` has just written** in two cases: a program syncs the file it renames and not the others that it names; and a commit after `git gc` or `git pack-refs`, in 24 of 3,680 cuts, all of them while the disk was written (#6926). `later/rename-after-names` repairs the second. It was left out, since each rename to a free name then costs a flush.
