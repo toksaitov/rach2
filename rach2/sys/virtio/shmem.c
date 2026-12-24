@@ -68,7 +68,8 @@ struct vshm_bell {
     struct vshm *vs;
     struct eventfd *ev;
     uint32_t vector;
-    int hooked; /* on the eventfd's list */
+    volatile int hooked; /* from its add until it is removed or its hangup
+                          * has run */
 };
 
 /* A frame of the region and its page, in the table sorted by frame. */
@@ -1264,14 +1265,36 @@ static void vshm_irq_run(struct vshm *vs)
 }
 
 /** The doorbell's last descriptor closed: nothing more rings it, so the
- * thread polls from now on. Under the big lock. */
+ * thread polls from now on. Under no lock: once `hooked` is 0 the record may
+ * be freed (`vshm_bell_drop`). */
 static void vshm_bell_hangup(struct eventfd_hook *h)
 {
     struct vshm_bell *b = (struct vshm_bell *)h;
 
-    b->hooked = 0;
     b->vs->bells = 0;
+    k_barrier();
+    b->hooked = 0;
     wq_wake_all(&vshm_wq);
+}
+
+/** Whether the hangup of the doorbell `arg` has run. */
+static int vshm_bell_told(void *arg)
+{
+    return !((const struct vshm_bell *)arg)->hooked;
+}
+
+/** Take the doorbell `b` off its eventfd, or wait for the hangup of a last
+ * close that took it off first: nothing reaches its record after. */
+static void vshm_bell_drop(struct vshm_bell *b)
+{
+    if (!b->hooked) {
+        return;
+    }
+    if (eventfd_hook_remove(b->ev, &b->hook, NULL)) {
+        b->hooked = 0;
+    } else {
+        (void)wq_wait_event_nointr(&vshm_wq, vshm_bell_told, b);
+    }
 }
 
 /* ------------------------------------------------------------------------
@@ -1410,9 +1433,7 @@ static void vshm_release(struct vshm *vs)
     vs->bells = 0;
     for (i = 0; i < 2; i++) {
         if (vs->in[i].ev) {
-            if (vs->in[i].hooked) {
-                (void)eventfd_hook_remove(vs->in[i].ev, &vs->in[i].hook, NULL);
-            }
+            vshm_bell_drop(&vs->in[i]);
             eventfd_put(vs->in[i].ev);
             vs->in[i].ev = NULL;
         }
@@ -1912,10 +1933,11 @@ static int32_t vshm_attach(fd_entry_t *e, const struct vgs_attach *a)
         vshm_free(vs);
         return rc;
     }
+    /* Set before each add, since a hangup that clears them may run by then. */
     vs->bells = given == 4;
     for (i = 0; vs->bells && i < 2; i++) {
-        vs->in[i].hooked = eventfd_hook_add(vs->in[i].ev, &vs->in[i].hook) >= 0;
-        vs->bells = vs->bells && vs->in[i].hooked;
+        vs->in[i].hooked = 1;
+        (void)eventfd_hook_add(vs->in[i].ev, &vs->in[i].hook);
     }
     klog(KLOG_INFO, "vgpu-shm", "attached: %u KiB, heap %u pages, peer %u, %s",
          (unsigned)(vs->size / 1024u), (unsigned)vs->heap_pages, (unsigned)a->peer,

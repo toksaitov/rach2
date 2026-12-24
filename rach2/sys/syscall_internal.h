@@ -48,6 +48,11 @@ void fd_end(fd_table_t *table, int fd, fd_entry_t *e);
  */
 struct vfs_mount *fd_release_lock(const fd_entry_t *e);
 
+/** Whether `e` may be the last holder of a node of the KRFFS root that lost
+ * its name: it is open on a file of that root, or is an end or a reservation
+ * of a FIFO there. It takes no lock. */
+int fd_orphanable(const fd_entry_t *e);
+
 /**
  * At the end of a system call: let go of the descriptors the call held in its
  * shared table, and release those another sharer closed meanwhile that no other
@@ -477,6 +482,11 @@ krffs_node_t *fd_root_node(const fd_entry_t *e);
  * -EACCES, -EPERM, or the error of reading the attributes.
  */
 int32_t cred_access_ref(const struct vfs_ref *r, int want, int use_real);
+
+/** `cred_access_ref` over the attributes `st` already read from `r`, for a
+ * caller that goes on with them, as an exec does with the set-id bits. */
+int32_t cred_access_attrs(const struct vfs_ref *r, const struct vfs_stat *st, int want,
+                          int use_real);
 
 /**
  * The permission check of the `want` bits over the KRFFS root node `node`, by

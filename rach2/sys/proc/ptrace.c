@@ -710,12 +710,11 @@ static void ptrace_unpark(process_t *t)
  * may make the tracer's requests, so it is as privileged as its least
  * privileged live thread; a leader that has ended keeps its record and its
  * credentials, and does not count. A group with no live thread is not
- * privileged.
+ * privileged. The caller holds the list lock.
  */
-static int group_privileged(const struct tgroup *tg, const process_t *covered)
+static int group_privileged_locked(const struct tgroup *tg, const process_t *covered)
 {
     const process_t *t;
-    uint32_t flags = tasklist_read_lock();
     int privileged = 0;
 
     tgroup_for_each(t, tg)
@@ -728,17 +727,31 @@ static int group_privileged(const struct tgroup *tg, const process_t *covered)
             }
         }
     }
+    return privileged;
+}
+
+/** `group_privileged_locked` in a hold of the list lock of its own. */
+static int group_privileged(const struct tgroup *tg, const process_t *covered)
+{
+    uint32_t flags = tasklist_read_lock();
+    int privileged = group_privileged_locked(tg, covered);
+
     tasklist_read_unlock(flags);
     return privileged;
 }
 
-int ptrace_tracer_privileged(const process_t *t)
+/** The mark, the tracer's number and its threads are read in one hold of the
+ * list lock, which a detach and the tracer's end change them under
+ * (`ptrace_detach`), so that no thread just let go is taken for one whose
+ * tracer has no rights. */
+int ptrace_tracer_unsafe(const process_t *t)
 {
-    process_t *tracer = get_process_ref(t->tracer);
-    int privileged = tracer != NULL && group_privileged(tracer->tg, NULL);
+    uint32_t flags = tasklist_read_lock();
+    const process_t *tracer = (t->ptrace & PT_TRACED) ? get_process(t->tracer) : NULL;
+    int unsafe = tracer != NULL && !group_privileged_locked(tracer->tg, NULL);
 
-    proc_ref_put(tracer);
-    return privileged;
+    tasklist_read_unlock(flags);
+    return unsafe;
 }
 
 /** Make the caller's process the tracer of `t`, which it may trace, with the

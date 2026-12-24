@@ -274,6 +274,14 @@ int wq_wait_event_idle(wait_queue_t *wq, wq_cond_fn cond, void *arg)
     return 0;
 }
 
+/** No detach here waits for a doorbell's hangup. */
+int wq_wait_event_nointr(wait_queue_t *wq, wq_cond_fn cond, void *arg)
+{
+    (void)wq;
+    check(cond(arg), "a wait for a hangup that nobody runs");
+    return 0;
+}
+
 /** One thread: there is no one to give way to. */
 void sched_service_point(void)
 {}

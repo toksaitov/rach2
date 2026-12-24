@@ -2652,6 +2652,9 @@ int vfs_fsync(struct vfs_mount *mnt, void *handle, uint32_t *seen);
 int vfs_fdatasync(struct vfs_mount *mnt, void *handle, uint32_t *seen);
 /** The type's getattr, or -EINVAL for a type without one. */
 int vfs_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st);
+/** `vfs_getattr` for a caller that may lack the big lock, which it takes for a
+ * node whose attributes are not read without it. May sleep. */
+int vfs_getattr_any(struct vfs_mount *mnt, void *node, struct vfs_stat *st);
 /** The type's setattr of the fields `what` gives: 0, -EBUSY for a size
  * change of a file that backs a loop device, whose length is the device's,
  * -EROFS for a type without `setattr`, -EPERM for a change other than of the
