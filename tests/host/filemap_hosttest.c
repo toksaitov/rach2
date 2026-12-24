@@ -925,7 +925,7 @@ int frame_pinned(uintptr_t phys)
     return model_pinned;
 }
 
-/** Nothing: no address space here has an entry to take. */
+/** Not reached. */
 void paging_zap_where(int (*match)(const struct vma *r, void *arg, uintptr_t *lo, uintptr_t *hi),
                       void *arg)
 {

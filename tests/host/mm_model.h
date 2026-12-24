@@ -882,18 +882,6 @@ size_t mem_wmark_min(void)
     return 0;
 }
 
-/** 0: no list for a processor is made here. */
-size_t mem_wmark_low(void)
-{
-    return 0;
-}
-
-/** The same. */
-size_t mem_wmark_high(void)
-{
-    return 0;
-}
-
 /** 0: nothing is kept back. */
 size_t mem_reserve_frames(void)
 {
@@ -1003,8 +991,7 @@ static void model_start(const char *name)
 
     model_name = name;
     _frames = calloc(FRAMES, sizeof(uint32_t));
-    /* init_paging's anonymous-frame bits */
-    _frame_anon = calloc((FRAMES + 31u) / 32u, sizeof(uint32_t));
+    _frame_anon = calloc((FRAMES + 7u) / 8u, 1); /* init_paging's anonymous-frame bits */
     frame_mem = calloc(FRAMES, PAGE_SIZE);
     _frames_number = FRAMES;
     _window_frames = FRAMES;

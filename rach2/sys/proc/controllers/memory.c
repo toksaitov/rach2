@@ -9,7 +9,6 @@
 
 #include "../../fs/cgroup2/cgroup2.h"
 #include "../../lib/kerrno.h"
-#include "../../lib/kirq.h"
 #include "../../lib/spinlock.h"
 #include "../../mm/kheap.h"
 #include "../../mm/paging.h"
@@ -118,25 +117,6 @@ static struct spinlock memcg_lock = SPINLOCK_INIT_NAMED("memcg_lock");
 static struct memcg *volatile changed_list;
 static wait_queue_t notify_wq;
 
-/*
- * The pages a processor has charged ahead to one record, Linux's struct
- * memcg_stock_pcp (mm/memcontrol.c:1771): a charge to that record takes from
- * them and an uncharge puts back, with no lock another processor wants, and
- * `memcg_lock` is taken once for CHARGE_BATCH pages. A record's `usage` has
- * the stocks in it, so it is up to CHARGE_BATCH pages for each processor
- * above what the group's frames come to. Whoever refuses a charge, ends a
- * victim or reads memory.current gives the stocks back first
- * (`stocks_drain`). `m` is NULL while `pages` is 0, and the pages keep its
- * record. `lock` is taken with interrupts off, before `memcg_lock`.
- */
-struct memcg_stock {
-    struct spinlock lock;
-    uint32_t pages;
-    struct memcg *m;
-    char rest[64]; /* no line of the next one's */
-};
-static struct memcg_stock stocks[NR_CPUS];
-
 /** A live group's record. */
 static struct memcg *rec_of(const struct cgroup *group)
 {
@@ -180,43 +160,6 @@ static void events_kick(void)
 {
     if (changed_list) {
         wq_wake_all(&notify_wq);
-    }
-}
-
-/** Take `pages` off `m` and each record above it. Hold `memcg_lock`. */
-static void sub(struct memcg *m, uint64_t pages)
-{
-    for (; m; m = m->parent) {
-        m->usage -= m->usage >= pages ? pages : m->usage;
-    }
-}
-
-/** Give the stock `s`, whose lock is held, back to its record. Hold
- * `memcg_lock`. */
-static void stock_give(struct memcg_stock *s)
-{
-    sub(s->m, s->pages);
-    s->m = NULL;
-    s->pages = 0;
-}
-
-/** Give every processor's stock back, so that each record's `usage` is what
- * its frames come to, but for charges under way, as Linux's drain_all_stock.
- * Called with no lock of the controller's held. */
-static void stocks_drain(void)
-{
-    uint32_t c, flags;
-
-    for (c = 0; c < NR_CPUS; c++) {
-        struct memcg_stock *s = &stocks[c];
-
-        if (*(const volatile uint32_t *)&s->pages != 0) {
-            flags = spin_lock_irqsave(&s->lock);
-            spin_lock(&memcg_lock);
-            stock_give(s);
-            spin_unlock(&memcg_lock);
-            spin_unlock_irqrestore(&s->lock, flags);
-        }
     }
 }
 
@@ -307,91 +250,23 @@ static void high_batch(struct memcg *m, uint32_t pages)
     }
 }
 
-/** The record the running thread's charges go to. */
-static struct memcg *charged_rec(void)
-{
-    struct memcg *m = *(struct memcg *const volatile *)&current_proc->memcg;
-
-    return m ? m : root_rec;
-}
-
-/** Charge `pages` to `m` by way of the stock `s`, whose lock is held: from
- * what it has, or with a batch charged ahead, whose rest it keeps. Returns 1,
- * or 0 when a limit has no room for the batch. Hold `memcg_lock`. */
-static int stock_charge(struct memcg_stock *s, struct memcg *m, uint32_t pages)
-{
-    if (s->m != m || s->pages < pages) {
-        uint32_t batch = pages > CHARGE_BATCH ? pages : CHARGE_BATCH;
-
-        if (over_limit(m, batch)) {
-            return 0;
-        }
-        add(m, batch);
-        if (pages >= CHARGE_BATCH) {
-            return 1;
-        }
-        if (s->m != m) {
-            stock_give(s);
-        }
-        s->m = m;
-        s->pages += batch;
-    }
-    s->pages -= pages;
-    if (s->pages == 0) {
-        s->m = NULL;
-    }
-    return 1;
-}
-
-/**
- * `charge` of mem_charge_ops (pressure.h). A charge that the processor's
- * stock and the thread's own batch (`high_batch`) both cover takes no lock
- * but the stock's, as Linux's consume_stock. Any other goes by way of the
- * stock under `memcg_lock` (`stock_charge`), and one that a limit has no
- * batch's room for is judged by itself, once every stock is given back, as
- * Linux's try_charge_memcg drains them before it refuses (mm/memcontrol.c).
- * The caller's record is read from its own process record: a move to another
- * group replaces it under `memcg_lock` (`memory_attach`) before the old
- * group can go, and a stock keeps the record it is of.
- */
+/** `charge` of mem_charge_ops (pressure.h). The caller's record is read
+ * from its own process record under `memcg_lock`, under which a move to
+ * another group replaces it (`memory_attach`) before the old group can go,
+ * as Linux's charge finds its memcg under RCU and takes no lock of the
+ * scheduler's. A charge past memory.high is judged a batch at a time
+ * (`high_batch`). */
 static int mc_charge(uint32_t pages)
 {
-    struct memcg_stock *s;
     struct memcg *m, *over;
     uint32_t flags;
-    int id, done;
+    int id;
 
     if (!current_proc || proc_is_kthread(current_proc) || !ids) {
         return 0;
     }
-    flags = kirq_save();
-    s = &stocks[arch_cpu_id()];
-    spin_lock(&s->lock);
-    m = charged_rec();
-    if (s->m == m && s->pages > pages && current_proc->memcg_stock >= pages) {
-        s->pages -= pages;
-        current_proc->memcg_stock -= pages;
-        id = m->id;
-        spin_unlock(&s->lock);
-        kirq_restore(flags);
-        return id;
-    }
-    spin_lock(&memcg_lock);
-    m = charged_rec();
-    done = stock_charge(s, m, pages);
-    if (done) {
-        high_batch(m, pages);
-    }
-    id = m->id;
-    spin_unlock(&memcg_lock);
-    spin_unlock(&s->lock);
-    kirq_restore(flags);
-    if (done) {
-        return id;
-    }
-    stocks_drain();
     flags = spin_lock_irqsave(&memcg_lock);
-    m = charged_rec();
+    m = current_proc->memcg ? current_proc->memcg : root_rec;
     over = over_limit(m, pages);
     if (over) {
         event(over, EV_MAX);
@@ -406,64 +281,37 @@ static int mc_charge(uint32_t pages)
     return id;
 }
 
-/** `charge_to` of mem_charge_ops, judged as `mc_charge` judges a charge that
- * its stock does not cover. The frames charged to `id` keep its record. */
+/** `charge_to` of mem_charge_ops, judged as `mc_charge` judges a charge.
+ * The frames charged to `id` keep its record. */
 static int mc_charge_to(int id, uint32_t pages)
 {
     struct memcg *m, *over = NULL;
-    uint32_t flags;
-    int pass;
+    uint32_t flags = spin_lock_irqsave(&memcg_lock);
 
-    for (pass = 0; pass < 2; pass++) {
-        if (pass != 0) {
-            stocks_drain();
-        }
-        flags = spin_lock_irqsave(&memcg_lock);
-        m = id > 0 && (uint32_t)id < MEMCG_IDS ? ids[id] : NULL;
+    m = id > 0 && (uint32_t)id < MEMCG_IDS ? ids[id] : NULL;
+    if (m) {
         over = over_limit(m, pages);
-        if (!over) {
-            add(m, pages);
-        } else if (pass != 0) {
+        if (over) {
             event(over, EV_MAX);
-        }
-        spin_unlock_irqrestore(&memcg_lock, flags);
-        if (!over) {
-            return 0;
+        } else {
+            add(m, pages);
         }
     }
+    spin_unlock_irqrestore(&memcg_lock, flags);
     events_kick();
-    return -1;
+    return over ? -1 : 0;
 }
 
-/** `uncharge` of mem_charge_ops: the pages go to the processor's stock when
- * it is the record's or empty, and what it then has past CHARGE_BATCH back to
- * the record, but for half a batch, so that a charge and an uncharge in turn
- * do not each take `memcg_lock`. A removed group's go to its record, which
- * nobody charges again. */
+/** `uncharge` of mem_charge_ops. */
 static void mc_uncharge(int id, uint32_t pages)
 {
-    uint32_t flags = kirq_save(), all;
-    struct memcg_stock *s = &stocks[arch_cpu_id()];
-    struct memcg *m;
+    uint32_t flags = spin_lock_irqsave(&memcg_lock);
+    struct memcg *m = id > 0 && (uint32_t)id < MEMCG_IDS ? ids[id] : NULL;
 
-    spin_lock(&s->lock);
-    all = s->pages + pages;
-    if (s->m && s->m->id == id && all <= CHARGE_BATCH) {
-        s->pages = all;
-    } else {
-        spin_lock(&memcg_lock);
-        m = id > 0 && (uint32_t)id < MEMCG_IDS ? ids[id] : NULL;
-        if (m && m->group && (!s->m || s->m == m)) {
-            s->m = m;
-            s->pages = all <= CHARGE_BATCH ? all : CHARGE_BATCH / 2u;
-            sub(m, all - s->pages);
-        } else {
-            sub(m, pages);
-        }
-        spin_unlock(&memcg_lock);
+    for (; m; m = m->parent) {
+        m->usage -= m->usage >= pages ? pages : m->usage;
     }
-    spin_unlock(&s->lock);
-    kirq_restore(flags);
+    spin_unlock_irqrestore(&memcg_lock, flags);
 }
 
 /** Whether the record of the id `group` is the group `arg`'s or one below
@@ -608,7 +456,6 @@ static struct memcg *reclaim_until(struct memcg *m, uint64_t pages, int direct)
     int pass, passes = direct ? 1 : RECLAIM_PASSES;
 
     for (pass = 0;; pass++) {
-        stocks_drain();
         flags = spin_lock_irqsave(&memcg_lock);
         over = over_limit(m, pages);
         short_by = over ? over->usage + pages - over->max : 0;
@@ -633,7 +480,6 @@ static int mc_oom(void)
         return 0;
     }
     m = rec_of(cgroup_member(current_proc));
-    stocks_drain();
     flags = spin_lock_irqsave(&memcg_lock);
     over = over_limit(m, 1);
     spin_unlock_irqrestore(&memcg_lock, flags);
@@ -792,7 +638,6 @@ static uint32_t mc_high_delay(uint32_t pages)
             ticks = 0;
             break;
         }
-        stocks_drain();
         got = reclaim_high(m, ask);
         ticks = high_penalty(m, pages);
         if (ticks <= HIGH_DELAY_LEAST) {
@@ -844,9 +689,6 @@ static int memory_online(struct cgroup *group, void *state)
     }
     ((struct memory_state *)state)->rec = m;
     if (!m->parent) {
-        for (i = 0; i < NR_CPUS; i++) {
-            spin_lock_init(&stocks[i].lock, "memcg_stock");
-        }
         root_rec = m;
     }
     return 0;
@@ -888,7 +730,6 @@ static void memory_offline(struct cgroup *group, void *state)
     m->group = NULL;
     dead++;
     spin_unlock_irqrestore(&memcg_lock, flags);
-    stocks_drain();
     reap();
 }
 
@@ -925,12 +766,8 @@ static int32_t value_read(struct cgroup *group, void *buf, uint32_t count, uint6
 {
     struct ctl_text t;
     uint64_t v;
-    uint32_t flags;
+    uint32_t flags = spin_lock_irqsave(&memcg_lock);
 
-    if (which == V_CURRENT) {
-        stocks_drain();
-    }
-    flags = spin_lock_irqsave(&memcg_lock);
     v = *value_of(rec_of(group), which);
     spin_unlock_irqrestore(&memcg_lock, flags);
     ctl_text_init(&t, buf, count, offset);
@@ -1227,11 +1064,9 @@ static int32_t stat_read(struct cgroup *g, void *s, void *buf, uint32_t n, uint6
         "inactive_file", "active_file", "unevictable"};
     struct ctl_text t;
     uint64_t anon;
-    uint32_t i, flags;
+    uint32_t i, flags = spin_lock_irqsave(&memcg_lock);
 
     (void)s;
-    stocks_drain();
-    flags = spin_lock_irqsave(&memcg_lock);
     anon = bytes(rec_of(g)->usage);
     spin_unlock_irqrestore(&memcg_lock, flags);
     ctl_text_init(&t, buf, n, off);

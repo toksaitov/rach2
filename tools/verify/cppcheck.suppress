@@ -50,25 +50,9 @@ unusedStructMember:*sys/lib/rcu.c
 # of their own, and `union qslot` a place to 16 bytes; nothing reads the pads.
 unusedStructMember:*sys/lib/spinlock.c
 
-# The batches of the page lists, the locks and free records of the reverse
-# map and the memory groups' stocks are padded to lines of their own in the
-# same way; nothing reads the pads.
-unusedStructMember:*sys/mm/lru.c
-unusedStructMember:*sys/mm/rmap.c
-unusedStructMember:*sys/proc/controllers/memory.c
-
-# The mount table's array and a mount's strings begin with the head that their
-# free waits a grace period by; `call_rcu` and the callback reach it by
-# the block's address, never by the member's name.
-unusedStructMember:*sys/fs/vfs.c
-
 # tap.c's `struct tap_ifreq_shape` mirrors Linux's `struct ifreq` only for its
 # size, the bytes TUNSETIFF and TUNGETIFF copy; nothing reads its members.
 unusedStructMember:*sys/network/driver/tap.c
-
-# net_core.c's `union net_cpu` holds an array only for its size, that of a
-# cache line; nothing reads it.
-unusedStructMember:*sys/network/core/net_core.c
 
 # mount_setattr(2)'s `struct mount_attr` holds the user namespace of an
 # idmapped mount, which Rach2 refuses, and its test's copy holds it too.
@@ -235,11 +219,6 @@ unassignedVariable:*sys/proc/ptrace.c
 # does not know the cancel waits, calls the test of the list's head constant.
 autoVariables:*sys/network/wireless/nl80211.c
 knownConditionTrueFalse:*sys/network/wireless/nl80211.c
-
-# The call that takes a radio's interface down links its request, on its own
-# stack, into the radio's list, and it or the radio's removal unlinks it
-# before the call returns.
-autoVariables:*sys/network/wireless/wiphy.c
 
 # A receive notes the queue's generation, then faults the user's pages in,
 # which sleeps; another receiver may take the queue meanwhile, which is what

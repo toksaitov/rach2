@@ -208,8 +208,8 @@ void filemap_pin_dirty(struct vm_file *f, uint32_t pgoff);
  * The system calls on a file's descriptors call the four functions below,
  * with `filemap_disk_written` above, so that the file and its resident
  * mapped pages agree.
- * Each may sleep, and each but `filemap_file_truncated` does nothing when the
- * file has no resident-page owner.
+ * Each does nothing when the file has no resident-page owner, and each but
+ * `filemap_file_truncated` may sleep.
  */
 
 /**
@@ -231,9 +231,7 @@ int32_t filemap_read_resident(const struct open_file *ofd, uint64_t off, char __
 
 /** After a truncation of the file `ino` of `mnt` to `size`, free the pages
  * in memory past the new end, which are first taken out of every mapping
- * (`shmem_truncate`), and clear their dirty bits; the pages that the mappings
- * of a file with no record hold past it, such as one of the RAM root, are
- * taken out of them too, private copies among them. The caller holds the
+ * (`shmem_truncate`), and clear their dirty bits. The caller holds the
  * file's lock, under which a fault looks for a page, so that none brings one
  * in again; on a type without one, FAT32 or exFAT, it holds the big lock,
  * which their faults take. A length with no page past it in memory, as a

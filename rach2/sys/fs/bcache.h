@@ -100,8 +100,7 @@ struct bbuf {
     uint64_t releases;          /* holds ended, under cache_spin; kept across reuse */
     uint32_t stamp;             /* last release, for least-recently-released */
     int waiters;                /* processes waiting for the hold to end, woken or not */
-    int write_failed;           /* its last write failed: not a victim until one succeeds;
-                                 * clear while clean */
+    int write_failed;           /* its last write failed: not a victim until one succeeds */
     int order;                  /* BCACHE_ORDER_FIRST, BCACHE_ORDER_AFTER or 0 */
     uint64_t owner;             /* the one file this dirty block is written for,
                                  * or 0 for a shared block; clear while clean */

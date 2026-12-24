@@ -195,7 +195,7 @@ static const struct sysctl_def commit_defs[] = {
 
 void commit_start(void)
 {
-    unsigned long free_kb = (unsigned long)frame_free_total() * PAGE_KB;
+    unsigned long free_kb = (unsigned long)frame_free_count() * PAGE_KB;
     unsigned i;
 
     admin_reserve_kbytes =

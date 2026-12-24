@@ -1876,14 +1876,6 @@ void shmem_unmap_writable(struct shmem *sh)
     sh->writable--;
 }
 
-/** Nothing: no address space here has an entry to take. */
-void paging_zap_where(int (*match)(const struct vma *r, void *arg, uintptr_t *lo, uintptr_t *hi),
-                      void *arg)
-{
-    (void)match;
-    (void)arg;
-}
-
 /** Fail the row: no file in memory is cut. */
 void paging_cut_spaces(struct vm_spaces *s, uint32_t first)
 {

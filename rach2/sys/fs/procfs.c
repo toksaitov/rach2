@@ -5658,7 +5658,7 @@ static void ap_frames_as_kb(struct procfs_text *t, size_t frames)
 static int procfs_gen_meminfo(struct procfs_text *t)
 {
     size_t total = frame_total_count();
-    size_t free_frames = frame_free_total();
+    size_t free_frames = frame_free_count();
     size_t kept = mem_wmark_high();
     size_t low_total = frame_window_total_count();
     size_t low_free = frame_window_free_count();
@@ -5916,7 +5916,7 @@ static int procfs_gen_vmstat(struct procfs_text *t)
                       {"thp_split_pmd", THP_SPLIT_PMD},
                       {"thp_zero_page_alloc", THP_ZERO_PAGE_ALLOC},
                       {"thp_zero_page_alloc_failed", THP_ZERO_PAGE_ALLOC_FAILED}};
-    size_t free_frames = frame_free_total();
+    size_t free_frames = frame_free_count();
     uint32_t file_pages = bcache_resident() + pc_resident() + filecache_pages();
     uint32_t in = 0, out = 0, major, minor;
     struct lru_counts lru;
@@ -8480,9 +8480,8 @@ int sysfs_device_key(int node, int n)
         }
         return -1;
     }
-    found = -1;
     bkl_enter();
-    for (i = 0; i < USB_MAX_DEVICES && found < 0; i++) {
+    for (i = 0, found = -1; i < USB_MAX_DEVICES && found < 0; i++) {
         if (usb_core_row(i, &r) == 0 && (key = sysfs_usb_key(&r)) >= 0 && seen++ == n) {
             found = key;
         }
