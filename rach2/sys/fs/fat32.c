@@ -18,14 +18,17 @@
 #include "../klog.h"
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
+#include "../lib/rcu.h"
+#include "../lib/refcount.h"
+#include "../lib/spinlock.h"
 #include "../panic.h"
 #include "../proc/process.h"
-#include "../proc/smp.h"
 #include "../proc/wait_queue.h"
 #include "../rtc.h"
 #include "bcache.h"
 #include "fat32name.h"
 #include "fatcommon.h"
+#include "sleeplock.h"
 
 #define FAT_S_IFDIR 0040000u
 #define FAT_S_IFREG 0100000u
@@ -44,14 +47,40 @@
 
 #define LFN_MAX_ENTRIES 20 /* 20 * 13 = 260 code units, past the 255 limit */
 
+/*
+ * The locks of a volume, in the order they are taken, as Linux's vfat has
+ * `i_rwsem`, `s_lock` and `fat_lock` (fs/fat/fat.h in 6.12):
+ *
+ *   a file's `write`       one write or truncation of the file at a time
+ *   the mount's namespace  every change of the volume, a file's bytes and the
+ *     lock                 FAT among them
+ *   `names`                the entries of the directories: held by a change of
+ *                          them to its end, and by a lookup, a listing and a
+ *                          path, which take it without the namespace lock
+ *   a buffer of the cache  the bytes of one block
+ *   `lock`                 a spinlock: the list of nodes, the last put, and the
+ *                          fields of a node that a caller without the namespace
+ *                          lock reads
+ *
+ * A read of a file takes `lock` alone, for its size and first cluster, and
+ * goes again when the file was cut meanwhile (`cuts`), since the clusters it
+ * read may have been another file's by then.
+ */
+
+struct fat_mount;
+
 struct fat_node {
+    struct rcu_head rcu;   /* first, for `node_free` */
     struct fat_node *next; /* the mount's list of nodes in memory */
-    int refs;
+    struct fat_mount *fm;
+    volatile unsigned int refs; /* the holds (refcount.h); a node on the list has one */
+    struct sleep_lock write;    /* `fat_lock_write` */
     int is_dir;
     uint32_t dir_cluster; /* the directory holding the entry; 0 for the root */
     uint32_t index;       /* entry index in that directory */
     uint32_t first;       /* first cluster; 0 for an empty file or the root */
     uint32_t size;
+    uint32_t cuts; /* the truncations that shortened the file, modulo 2^32 */
     uint16_t date, time, cdate, ctime, adate;
     uint8_t ctenth; /* creation time, hundredths of a second, 0 to 199 */
     uint8_t attr;
@@ -60,6 +89,7 @@ struct fat_node {
     /* The entry is gone but a description or a directory still holds the
      * node: the chain is freed at the last put, and no lookup finds it. */
     int unlinked;
+    struct fat_node *up; /* of a directory with no entry, the one it was in, held for its `..` */
     /* The last cluster reached by a read, so a sequential read walks the
      * chain once rather than from the start on every call. */
     uint32_t hint_index;
@@ -78,6 +108,7 @@ struct new_name {
 };
 
 struct fat_mount {
+    struct rcu_head rcu; /* first, for `node_free` */
     block_device_t *dev;
     uint32_t spc;      /* sectors per cluster, a power of two to 64 */
     uint32_t reserved; /* sectors before the first FAT */
@@ -97,12 +128,26 @@ struct fat_mount {
     int dirty_set;       /* the dirty flag has been written for this mount */
     uint32_t alloc_hint; /* where the next first-fit search starts */
     struct vfs_mount *mnt;
+    struct sleep_lock names;
+    struct spinlock lock;
     struct fat_node *nodes; /* the nodes in memory, from the heap */
     struct new_name nn;     /* the name a create, mkdir or rename is writing */
 };
 
-/** Take `n` off the mount's list of nodes and free it. */
-static void node_drop(struct fat_mount *fm, struct fat_node *n)
+/* The records of the two kinds of lock (sleeplock.h). */
+static struct sleep_lock_record write_record = SLEEP_LOCK_RECORD("fat32 write");
+static struct sleep_lock_record names_record = SLEEP_LOCK_RECORD("fat32 names");
+
+/** Free a node, or a mount's record, a grace period after nothing leads to it:
+ * a walk without the big lock may still read either (`fat_walk_attrs`). */
+static void node_free(struct rcu_head *head)
+{
+    kfree(head);
+}
+
+/** Take `n` off the mount's list of nodes, if it is on it. Under `lock`, or
+ * with nobody else on the mount. */
+static void node_out(struct fat_mount *fm, const struct fat_node *n)
 {
     struct fat_node **link = &fm->nodes;
 
@@ -112,7 +157,18 @@ static void node_drop(struct fat_mount *fm, struct fat_node *n)
     if (*link) {
         *link = n->next;
     }
-    kfree(n);
+}
+
+/** Free every node of the mount and its record, with nobody on it. */
+static void mount_free(struct fat_mount *fm)
+{
+    while (fm->nodes) {
+        struct fat_node *n = fm->nodes;
+
+        fm->nodes = n->next;
+        call_rcu(&n->rcu, node_free);
+    }
+    call_rcu(&fm->rcu, node_free);
 }
 
 static int count_free(struct fat_mount *fm);
@@ -215,6 +271,37 @@ static int fat_next(struct fat_mount *fm, uint32_t cluster, uint32_t *next)
     return 0;
 }
 
+/** The place of the last walk of the chain of `node` into `*i` and `*c`, when
+ * it is not past `index`: 0, or -EAGAIN when the file was cut since it had
+ * `cuts`. */
+static int hint_get(struct fat_mount *fm, const struct fat_node *node, uint32_t cuts,
+                    uint32_t index, uint32_t *i, uint32_t *c)
+{
+    uint32_t flags = spin_lock_irqsave(&fm->lock);
+    int rc = node->cuts == cuts ? 0 : -EAGAIN;
+
+    if (rc == 0 && node->hint_cluster && node->hint_index <= index) {
+        *c = node->hint_cluster;
+        *i = node->hint_index;
+    }
+    spin_unlock_irqrestore(&fm->lock, flags);
+    return rc;
+}
+
+/** Leave the place `i`, the cluster `c`, of a walk of the chain that `node` had
+ * at `cuts`, for the next. */
+static void hint_set(struct fat_mount *fm, struct fat_node *node, uint32_t cuts, uint32_t i,
+                     uint32_t c)
+{
+    uint32_t flags = spin_lock_irqsave(&fm->lock);
+
+    if (node->cuts == cuts) {
+        node->hint_index = i;
+        node->hint_cluster = c;
+    }
+    spin_unlock_irqrestore(&fm->lock, flags);
+}
+
 /**
  * Find the cluster `index` clusters into the chain at `first`.
  *
@@ -222,10 +309,11 @@ static int fat_next(struct fat_mount *fm, uint32_t cluster, uint32_t *next)
  * chain that ends before the index answers -ENXIO, which a directory reads
  * as its end and a file as damage. `node`, which may be NULL, keeps the
  * place of its last walk: a walk starts there when it is not past
- * `index`, and leaves its own place there.
+ * `index`, and leaves its own place there. `first` is what the node had at
+ * its count of `cuts`; -EAGAIN when the file has been cut since.
  */
-static int chain_at(struct fat_mount *fm, struct fat_node *node, uint32_t first, uint32_t index,
-                    uint32_t *cluster)
+static int chain_from(struct fat_mount *fm, struct fat_node *node, uint32_t cuts, uint32_t first,
+                      uint32_t index, uint32_t *cluster)
 {
     uint32_t c = first;
     uint32_t i = 0;
@@ -234,9 +322,8 @@ static int chain_at(struct fat_mount *fm, struct fat_node *node, uint32_t first,
     if (index >= fm->cluster_count) {
         return -EIO;
     }
-    if (node && node->hint_cluster && node->hint_index <= index) {
-        c = node->hint_cluster;
-        i = node->hint_index;
+    if (node && hint_get(fm, node, cuts, index, &i, &c) != 0) {
+        return -EAGAIN;
     }
     while (i < index) {
         uint32_t n;
@@ -254,60 +341,142 @@ static int chain_at(struct fat_mount *fm, struct fat_node *node, uint32_t first,
         i++;
     }
     if (node) {
-        node->hint_index = index;
-        node->hint_cluster = c;
+        hint_set(fm, node, cuts, index, c);
     }
     *cluster = c;
     return 0;
 }
 
+/** `chain_from` for a caller whose locks keep the chain of `node` from being
+ * cut: a directory's, or a file's under the namespace lock. */
+static int chain_at(struct fat_mount *fm, struct fat_node *node, uint32_t first, uint32_t index,
+                    uint32_t *cluster)
+{
+    return chain_from(fm, node, node ? node->cuts : 0, first, index, cluster);
+}
+
 /* ---- the nodes ---- */
 
-/** A new node from the heap with one reference, on the mount's list, or
- * NULL when the heap has none. */
-static struct fat_node *node_take(struct fat_mount *fm)
+/** A new node from the heap with one reference, for `node_add`, or NULL when
+ * the heap has none. */
+static struct fat_node *node_new(struct fat_mount *fm)
 {
     struct fat_node *n = kzalloc(sizeof(*n));
 
     if (n) {
+        n->fm = fm;
         n->refs = 1;
-        n->next = fm->nodes;
-        fm->nodes = n;
+        sleep_lock_init(&n->write, &write_record, 0);
     }
     return n;
 }
 
-/** The node in memory with this identity, held once more, or NULL. An
- * unlinked node has no identity. */
-static struct fat_node *node_find(struct fat_mount *fm, int is_dir, uint32_t dir_cluster,
-                                  uint32_t index, uint32_t first)
+/** Put `n`, whose fields are set, on the mount's list. The caller holds `names`
+ * from its look for a node of the same entry, so that a file has one. */
+static void node_add(struct fat_mount *fm, struct fat_node *n)
+{
+    uint32_t flags = spin_lock_irqsave(&fm->lock);
+
+    n->next = fm->nodes;
+    fm->nodes = n;
+    spin_unlock_irqrestore(&fm->lock, flags);
+}
+
+/** The node in memory with this identity, or NULL: a directory is known by its
+ * first cluster `first`, a file by its entry `index` of the directory at
+ * `dir_cluster`, and an unlinked node has no identity. Under `lock`. */
+static struct fat_node *find_locked(struct fat_mount *fm, int is_dir, uint32_t dir_cluster,
+                                    uint32_t index, uint32_t first)
 {
     struct fat_node *n;
 
     for (n = fm->nodes; n; n = n->next) {
-        if (n->is_dir != is_dir || n->unlinked) {
-            continue;
-        }
-        if (is_dir ? n->first == first : (n->dir_cluster == dir_cluster && n->index == index)) {
-            n->refs++;
-            return n;
+        if (n->is_dir == is_dir && !n->unlinked &&
+            (is_dir ? n->first == first : (n->dir_cluster == dir_cluster && n->index == index))) {
+            break;
         }
     }
-    return 0;
+    return n;
+}
+
+/** The node `find_locked` finds, held once more, or NULL. */
+static struct fat_node *node_find(struct fat_mount *fm, int is_dir, uint32_t dir_cluster,
+                                  uint32_t index, uint32_t first)
+{
+    uint32_t flags = spin_lock_irqsave(&fm->lock);
+    struct fat_node *n = find_locked(fm, is_dir, dir_cluster, index, first);
+
+    if (n) {
+        ref_get(&n->refs);
+    }
+    spin_unlock_irqrestore(&fm->lock, flags);
+    return n;
+}
+
+/** Whether a node is in memory for the entry that has just been freed, of a
+ * directory at `first` or of a file at `index` of `dir_cluster`: 1 with the
+ * node unlinked, whose last put frees the chain, and with a directory's parent
+ * `up` held by it; or 0, for the caller to free the chain. Under `names`, which
+ * keeps a lookup from making the node anew. */
+static int node_unlinks(struct fat_mount *fm, int is_dir, uint32_t dir_cluster, uint32_t index,
+                        uint32_t first, struct fat_node *up)
+{
+    uint32_t flags = spin_lock_irqsave(&fm->lock);
+    struct fat_node *n = find_locked(fm, is_dir, dir_cluster, index, first);
+
+    if (n) {
+        n->unlinked = 1;
+        if (is_dir) {
+            ref_get(&up->refs);
+            n->up = up;
+        }
+    }
+    spin_unlock_irqrestore(&fm->lock, flags);
+    return n != 0;
 }
 
 /** The `hold` operation: one more reference to the node. */
 static void fat_hold(struct vfs_mount *mnt, void *node)
 {
     (void)mnt;
-    ((struct fat_node *)node)->refs++;
+    ref_get(&((struct fat_node *)node)->refs);
+}
+
+/** The `hold_unless_gone` of `vfs_ops`. */
+static int fat_hold_unless_gone(struct vfs_mount *mnt, void *node)
+{
+    (void)mnt;
+    return ref_get_live(&((struct fat_node *)node)->refs);
+}
+
+/** The `put_unless_last` of `vfs_ops`. */
+static int fat_put_unless_last(struct vfs_mount *mnt, void *node)
+{
+    (void)mnt;
+    return ref_put_unless_last(&((struct fat_node *)node)->refs);
+}
+
+/** Drop a reference to `n` and take the node off the list with the last, in one
+ * step under `lock`, so that a node there is always held: whether it was the
+ * last. */
+static int node_leaves(struct fat_mount *fm, struct fat_node *n)
+{
+    uint32_t flags = spin_lock_irqsave(&fm->lock);
+    int last = ref_put(&n->refs);
+
+    if (last) {
+        node_out(fm, n);
+    }
+    spin_unlock_irqrestore(&fm->lock, flags);
+    return last;
 }
 
 static int free_chain(struct fat_mount *fm, uint32_t first);
 
 /**
  * The `put` operation: drop a reference, and at the last one free the
- * node, with its chain when it is unlinked.
+ * node, with its chain when it is unlinked, and give back the hold a removed
+ * directory has on its parent, which may be the last of that one too.
  *
  * The entry of an unlinked file went at the unlink, so a crash before the
  * chain is freed here leaks its clusters. Takes the mount's namespace lock
@@ -317,18 +486,20 @@ static void fat_put(struct vfs_mount *mnt, void *node)
 {
     struct fat_node *n = node;
 
-    if (n->refs > 0) {
-        n->refs--;
-    }
-    if (n->refs == 0) {
-        if (n->unlinked && n->first != 0) {
-            struct fat_mount *fm = mnt->priv;
+    while (n && !ref_put_unless_last(&n->refs)) {
+        struct fat_mount *fm = n->fm;
+        struct fat_node *up = n->up;
 
+        if (!node_leaves(fm, n)) {
+            return;
+        }
+        if (n->unlinked && n->first != 0) {
             vfs_ns_lock(mnt);
             free_chain(fm, n->first);
             vfs_ns_unlock(mnt);
         }
-        node_drop((struct fat_mount *)mnt->priv, n);
+        call_rcu(&n->rcu, node_free);
+        n = up;
     }
 }
 
@@ -523,23 +694,19 @@ static uint32_t entry_first(const uint8_t *raw)
 }
 
 /** The node for the scanned entry in the directory at `dir_cluster` (0 for
- * the root): the one in memory, held once more, or a new one; NULL when
- * the heap has none. */
+ * the root), which is no `.` or `..`: the one in memory, held once more, or a
+ * new one; NULL when the heap has none. Under `names`. */
 static struct fat_node *node_for(struct fat_mount *fm, uint32_t dir_cluster,
                                  const struct fat_scan *sc)
 {
     int is_dir = (sc->ent.raw[11] & ATTR_DIRECTORY) ? 1 : 0;
     uint32_t first = entry_first(sc->ent.raw);
-    struct fat_node *n;
+    struct fat_node *n = node_find(fm, is_dir, dir_cluster, sc->index, first);
 
-    if (is_dir && first == 0) {
-        first = fm->root_cluster; /* `..` naming the root */
-    }
-    n = node_find(fm, is_dir, dir_cluster, sc->index, first);
     if (n) {
         return n;
     }
-    n = node_take(fm);
+    n = node_new(fm);
     if (!n) {
         return 0;
     }
@@ -557,6 +724,7 @@ static struct fat_node *node_for(struct fat_mount *fm, uint32_t dir_cluster,
     n->adate = (uint16_t)le16(sc->ent.raw + 18);
     n->time = (uint16_t)le16(sc->ent.raw + 22);
     n->date = (uint16_t)le16(sc->ent.raw + 24);
+    node_add(fm, n);
     return n;
 }
 
@@ -1063,9 +1231,15 @@ static void unjoin_run(struct fat_mount *fm, uint32_t tail, uint32_t run_first)
  * `fat_now` also gives belong to the creation time and are dropped. */
 static void stamp_mtime(struct fat_node *n)
 {
+    uint16_t date, time;
     uint8_t tenth;
+    uint32_t flags;
 
-    fat_now(&n->date, &n->time, &tenth);
+    fat_now(&date, &time, &tenth);
+    flags = spin_lock_irqsave(&n->fm->lock);
+    n->date = date;
+    n->time = time;
+    spin_unlock_irqrestore(&n->fm->lock, flags);
 }
 
 /** Build the 32 bytes of the entry of `n` in `raw` from its fields. */
@@ -1122,16 +1296,21 @@ static int write_entry_raw(struct fat_mount *fm, uint32_t dir_first, uint32_t in
 
 /** Rewrite the entry of `n` from its fields: the one write that publishes a
  * size, a first cluster or a time. An unlinked node has no entry, and its
- * fields stay in memory for the descriptions that still use it. */
+ * fields stay in memory for the descriptions that still use it. Takes `names`,
+ * so that a lookup never makes a node from the entry as it was once this one
+ * has gone. */
 static int write_node_entry(struct fat_mount *fm, struct fat_node *n)
 {
     uint8_t raw[32];
+    int rc = 0;
 
-    if (n->unlinked) {
-        return 0;
+    sleep_lock_take(&fm->names);
+    if (!n->unlinked) {
+        entry_of(n, raw);
+        rc = write_entry_raw(fm, n->dir_cluster, n->index, raw);
     }
-    entry_of(n, raw);
-    return write_entry_raw(fm, n->dir_cluster, n->index, raw);
+    sleep_lock_give(&fm->names);
+    return rc;
 }
 
 /**
@@ -1200,9 +1379,6 @@ static int free_slots(struct fat_mount *fm, struct fat_node *dir, uint32_t first
         if (rc != 0) {
             unjoin_run(fm, tail, newc);
             return rc;
-        }
-        if (dir) {
-            dir->hint_cluster = 0;
         }
         total += per_cluster;
     }
@@ -1319,34 +1495,6 @@ static int find_entry(struct fat_mount *fm, struct fat_node *dir, uint32_t first
     }
 }
 
-/** The file node in memory for entry `index` of the directory at
- * `dir_cluster`, held or not, or NULL. */
-static struct fat_node *node_at(struct fat_mount *fm, uint32_t dir_cluster, uint32_t index)
-{
-    struct fat_node *n;
-
-    for (n = fm->nodes; n; n = n->next) {
-        if (!n->unlinked && !n->is_dir && n->dir_cluster == dir_cluster && n->index == index) {
-            return n;
-        }
-    }
-    return 0;
-}
-
-/** The directory node in memory whose first cluster is `first`, held or
- * not, or NULL. */
-static struct fat_node *dir_node_at(struct fat_mount *fm, uint32_t first)
-{
-    struct fat_node *n;
-
-    for (n = fm->nodes; n; n = n->next) {
-        if (n->is_dir && n->first == first) {
-            return n;
-        }
-    }
-    return 0;
-}
-
 /** Set `*has` to whether the directory at `first` has an entry other than
  * `.` and `..`; 0 or a negative errno. */
 static int dir_has_entries(struct fat_mount *fm, uint32_t first, int *has)
@@ -1384,85 +1532,179 @@ static struct fat_mount *fm_of(struct vfs_mount *mnt)
     return mnt->priv;
 }
 
+/** The cluster, never 0, of the directory that the `..` of the directory at `c`
+ * names, into `*parent`: 0, or -EIO for a directory without one or a read that
+ * fails. Under `names`. */
+static int dotdot_at(struct fat_mount *fm, uint32_t c, uint32_t *parent)
+{
+    struct fat_dirent e;
+    int rc = fat_read_bytes(fm, cluster_offset(fm, c) + 32, e.raw, 32);
+
+    if (rc != 0 || !raw_eq(e.raw, (const uint8_t *)"..         ")) {
+        return -EIO;
+    }
+    *parent = entry_first(e.raw);
+    if (*parent == 0) {
+        *parent = fm->root_cluster;
+    }
+    return 0;
+}
+
+/** Find the entry of the directory at `c` in its parent, the directory at
+ * `parent`: 1 with `sc` filled, 0 when there is none, or a negative errno.
+ * Under `names`. */
+static int dir_entry_of(struct fat_mount *fm, uint32_t parent, uint32_t c, struct fat_scan *sc)
+{
+    uint32_t cursor = 0;
+    int got;
+
+    do {
+        got = dir_scan(fm, 0, parent, &cursor, sc);
+    } while (got > 0 && (!(sc->ent.raw[11] & ATTR_DIRECTORY) || entry_first(sc->ent.raw) != c ||
+                         raw_eq(sc->ent.raw, (const uint8_t *)".          ") ||
+                         raw_eq(sc->ent.raw, (const uint8_t *)"..         ")));
+    return got;
+}
+
+/** The cluster by which entries name the directory at `c`: 0 for the root. */
+static uint32_t dir_named(const struct fat_mount *fm, uint32_t c)
+{
+    return c == fm->root_cluster ? 0 : c;
+}
+
+/** The node for the scanned entry `sc` as the answer of a lookup (`node_for`):
+ * 0 with it in `*node`, or -ENOMEM. */
+static int lookup_node(struct fat_mount *fm, uint32_t dir_cluster, const struct fat_scan *sc,
+                       void **node)
+{
+    struct fat_node *n = node_for(fm, dir_cluster, sc);
+
+    if (!n) {
+        klog(KLOG_WARN, "vfat", "lookup: kernel heap allocation failed");
+        return -ENOMEM;
+    }
+    *node = n;
+    return 0;
+}
+
+/**
+ * The directory `d` is in, held, into `*node`: what its `..` says, the root
+ * for the root itself, or the one a removed directory was in. A node not in
+ * memory is made from the directory's own entry, one directory further up, and
+ * not from the `..`, since a node writes its attributes and times where its
+ * entry is. 0; -ENOMEM; or -EIO, for a parent without an entry too. Under
+ * `names`.
+ */
+static int lookup_up(struct vfs_mount *mnt, struct fat_node *d, void **node)
+{
+    struct fat_mount *fm = mnt->priv;
+    struct fat_node *up = d->up ? d->up : d->first == fm->root_cluster ? d : 0;
+    struct fat_scan sc;
+    uint32_t c = 0, above;
+    int rc = up ? 0 : dotdot_at(fm, d->first, &c);
+
+    if (rc != 0) {
+        return rc;
+    }
+    if (!up && c == fm->root_cluster) {
+        up = mnt->root;
+    }
+    if (up) {
+        ref_get(&up->refs);
+    } else {
+        up = node_find(fm, 1, 0, 0, c);
+    }
+    if (up) {
+        *node = up;
+        return 0;
+    }
+    rc = dotdot_at(fm, c, &above);
+    if (rc == 0) {
+        rc = dir_entry_of(fm, above, c, &sc);
+        rc = rc > 0 ? lookup_node(fm, dir_named(fm, above), &sc, node) : rc == 0 ? -EIO : rc;
+    }
+    return rc;
+}
+
 /**
  * The `lookup` operation: the long name or the alias, matched as vfat on
- * Linux matches them. `.` is the directory itself, and `..` names the
- * parent by its first cluster, zero for the root.
+ * Linux matches them. `.` is the directory itself, and `..` is
+ * `lookup_up`'s. A directory with no entry of its own has no other name.
  */
 static int fat_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **node)
 {
     struct fat_mount *fm = fm_of(mnt);
     struct fat_node *d = dir ? dir : mnt->root;
-    uint32_t dir_cluster = d->first == fm->root_cluster ? 0 : d->first;
-    uint32_t cursor = 0;
+    struct fat_scan sc;
+    int rc;
 
     if (name[0] == '.' && name[1] == '\0') {
-        d->refs++;
+        ref_get(&d->refs);
         *node = d;
         return 0;
     }
-    for (;;) {
-        struct fat_scan sc;
-        int got = dir_scan(fm, d, d->first, &cursor, &sc);
-
-        if (got < 0) {
-            return got;
-        }
-        if (got == 0) {
-            return -ENOENT;
-        }
-        if (names_match(sc.name, name) || names_match(sc.alias, name)) {
-            struct fat_node *n;
-
-            n = node_for(fm, dir_cluster, &sc);
-            if (!n) {
-                klog(KLOG_WARN, "vfat", "lookup: kernel heap allocation failed");
-                return -ENOMEM;
-            }
-            *node = n;
-            return 0;
-        }
+    sleep_lock_take(&fm->names);
+    if (name[0] == '.' && name[1] == '.' && name[2] == '\0') {
+        rc = lookup_up(mnt, d, node);
+    } else {
+        rc = d->unlinked ? 0 : find_entry(fm, d, d->first, name, &sc);
+        rc = rc > 0 ? lookup_node(fm, dir_named(fm, d->first), &sc, node) : rc == 0 ? -ENOENT : rc;
     }
+    sleep_lock_give(&fm->names);
+    return rc;
 }
 
-/**
- * The `getattr` operation. Every entry reports 0777 less the mount's
- * umask, as vfat on Linux does: FAT has no execute bit, and a program on a
- * volume runs unless the mount is `noexec`. The read-only attribute takes
- * away the write bits.
- */
+/** The mode of `n`. Every entry has 0777 less the mount's umask, as vfat on
+ * Linux gives it: FAT has no execute bit, and a program on a volume runs unless
+ * the mount is `noexec`. The read-only attribute takes away the write bits. */
+static uint32_t node_mode(const struct fat_node *n)
+{
+    uint32_t mode = (n->is_dir ? FAT_S_IFDIR : FAT_S_IFREG) | (0777u & ~n->fm->umask);
+
+    return (n->attr & ATTR_READ_ONLY) ? mode & ~0222u : mode;
+}
+
+/** The `getattr` operation, all of it as one moment had it. */
 static int fat_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
 {
     struct fat_mount *fm = fm_of(mnt);
-    struct fat_node *n = node;
+    const struct fat_node *n = node;
+    uint32_t tenth, flags;
 
     k_memset(st, 0, sizeof(*st));
-    st->mode = (n->is_dir ? FAT_S_IFDIR : FAT_S_IFREG) | (0777u & ~fm->umask);
-    if (n->attr & ATTR_READ_ONLY) {
-        st->mode &= ~0222u;
-    }
     st->uid = fm->uid;
     st->gid = fm->gid;
-    st->nlink = 1;
+    st->nlink = n->unlinked ? 0 : 1;
+    flags = spin_lock_irqsave(&fm->lock);
+    st->mode = node_mode(n);
     st->size = n->size;
     st->ino = fat_inode(n->is_dir, n->first, n->dir_cluster, n->index);
     st->mtime_sec = fat_epoch(n->date, n->time);
-    {
-        uint32_t tenth = n->ctenth > 199 ? 0 : n->ctenth; /* 0 to 199 by the format */
-
-        st->ctime_sec = fat_epoch(n->cdate, n->ctime) + tenth / 100;
-        st->ctime_nsec = (int64_t)(tenth % 100) * 10000000;
-    }
+    tenth = n->ctenth > 199 ? 0 : n->ctenth; /* 0 to 199 by the format */
+    st->ctime_sec = fat_epoch(n->cdate, n->ctime) + tenth / 100;
+    st->ctime_nsec = (int64_t)(tenth % 100) * 10000000;
     st->atime_sec = fat_epoch(n->adate, 0);
+    spin_unlock_irqrestore(&fm->lock, flags);
     return 0;
+}
+
+/** The `walk_attrs` of `vfs_ops`: the mode follows from one byte. */
+static void fat_walk_attrs(void *node, struct vfs_stat *st)
+{
+    const struct fat_node *n = node;
+
+    st->mode = node_mode(n);
+    st->uid = n->fm->uid;
+    st->gid = n->fm->gid;
+    st->flags = 0;
+    st->flags_known = 0;
 }
 
 /** The `open` operation: the handle is the node, held once more. */
 static int fat_open(struct vfs_mount *mnt, void *node, int flags, void **handle)
 {
-    (void)mnt;
     (void)flags;
-    ((struct fat_node *)node)->refs++;
+    fat_hold(mnt, node);
     *handle = node;
     return 0;
 }
@@ -1473,25 +1715,39 @@ static void fat_release(struct vfs_mount *mnt, void *handle)
     fat_put(mnt, handle);
 }
 
-/** The `read` operation. A chain shorter than the size is -EIO, after
- * whatever was read before it. */
-static int32_t fat_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t count,
-                        uint64_t offset)
+/* Where a file's bytes are, as one moment had it. */
+struct fat_reach {
+    uint32_t first;
+    uint32_t size;
+    uint32_t cuts;
+};
+
+/** What `n` has now, into `r`. */
+static void node_reach(const struct fat_node *n, struct fat_reach *r)
 {
-    struct fat_mount *fm = fm_of(mnt);
-    struct fat_node *n = handle;
+    uint32_t flags = spin_lock_irqsave(&n->fm->lock);
+
+    r->first = n->first;
+    r->size = n->size;
+    r->cuts = n->cuts;
+    spin_unlock_irqrestore(&n->fm->lock, flags);
+}
+
+/** Read up to `count` bytes at `offset` of the file `n`, which reaches as far
+ * as `r` says, into `buf`: the bytes read, 0 at the end, or a negative errno
+ * when the first cannot be read. What it leaves in `buf` is the file's only
+ * when the file was not cut meanwhile (`fat_read`). */
+static int32_t read_reach(struct fat_mount *fm, struct fat_node *n, const struct fat_reach *r,
+                          uint8_t *buf, uint32_t count, uint64_t offset)
+{
     uint32_t cbytes = cluster_bytes(fm);
-    uint8_t *out = buf;
     uint32_t done = 0;
 
-    if (n->is_dir) {
-        return -EISDIR;
-    }
-    if (offset >= n->size) {
+    if (offset >= r->size) {
         return 0;
     }
-    if (count > n->size - offset) {
-        count = (uint32_t)(n->size - offset);
+    if (count > r->size - offset) {
+        count = (uint32_t)(r->size - offset);
     }
     while (done < count) {
         uint32_t at = (uint32_t)offset + done;
@@ -1503,23 +1759,49 @@ static int32_t fat_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t
         if (take > count - done) {
             take = count - done;
         }
-        if (n->first == 0) {
+        if (r->first == 0) {
             return -EIO;
         }
-        rc = chain_at(fm, n, n->first, at / cbytes, &cluster);
+        rc = chain_from(fm, n, r->cuts, r->first, at / cbytes, &cluster);
         if (rc == -ENXIO) {
             rc = -EIO;
         }
-        if (rc != 0) {
-            return done > 0 ? (int32_t)done : rc;
+        if (rc == 0) {
+            rc = fat_read_bytes(fm, cluster_offset(fm, cluster) + in, buf + done, take);
         }
-        rc = fat_read_bytes(fm, cluster_offset(fm, cluster) + in, out + done, take);
         if (rc != 0) {
             return done > 0 ? (int32_t)done : rc;
         }
         done += take;
     }
     return (int32_t)done;
+}
+
+/**
+ * The `read` operation. A chain shorter than the size is -EIO, after
+ * whatever was read before it.
+ *
+ * It keeps no truncation waiting: a file that was cut while it was read is read
+ * again from what is left of it, since a cluster the cut freed may have had
+ * another file's bytes by the time it was copied. Linux's truncation waits for
+ * the pages under read instead (`truncate_pagecache`, before `fat_free`).
+ */
+static int32_t fat_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t count,
+                        uint64_t offset)
+{
+    struct fat_mount *fm = fm_of(mnt);
+    struct fat_node *n = handle;
+    struct fat_reach r;
+    int32_t got;
+
+    if (n->is_dir) {
+        return -EISDIR;
+    }
+    do {
+        node_reach(n, &r);
+        got = read_reach(fm, n, &r, buf, count, offset);
+    } while (*(const volatile uint32_t *)&n->cuts != r.cuts);
+    return got;
 }
 
 /** Drop from the buffer cache the clean blocks that hold the volume's bytes
@@ -1540,24 +1822,22 @@ static void fat_forget_bytes(struct fat_mount *fm, uint64_t off, uint32_t len)
  * than the call, as Linux's FAT reads and writes O_DIRECT around the page
  * cache (`fat_direct_IO`). A block that is dirty or held stays, and so
  * does one that also holds the FAT or another file, which a later read
- * brings back. Takes the big lock, under which the chain does not change;
- * a chain that ends early leaves the rest cached.
+ * brings back. A chain that ends early, or that a truncation cuts meanwhile,
+ * leaves the rest cached.
  */
 static void fat_uncache(struct vfs_mount *mnt, void *handle, uint64_t offset, uint64_t len)
 {
     struct fat_mount *fm = fm_of(mnt);
     struct fat_node *n = handle;
     uint32_t cbytes = cluster_bytes(fm);
+    struct fat_reach r;
     uint64_t at, end;
-    int big = !bkl_held();
 
-    if (n->is_dir || n->first == 0 || len == 0) {
+    node_reach(n, &r);
+    if (n->is_dir || r.first == 0 || len == 0) {
         return;
     }
-    if (big) {
-        bkl_enter();
-    }
-    end = len > n->size || offset > n->size - len ? n->size : offset + len;
+    end = len > r.size || offset > r.size - len ? r.size : offset + len;
     for (at = offset; at < end;) {
         uint32_t in = (uint32_t)at % cbytes; /* a FAT32 file is below 4 GiB */
         uint32_t take = cbytes - in;
@@ -1566,19 +1846,16 @@ static void fat_uncache(struct vfs_mount *mnt, void *handle, uint64_t offset, ui
         if (take > end - at) {
             take = (uint32_t)(end - at);
         }
-        if (chain_at(fm, n, n->first, (uint32_t)at / cbytes, &cluster) != 0) {
+        if (chain_from(fm, n, r.cuts, r.first, (uint32_t)at / cbytes, &cluster) != 0) {
             break;
         }
         fat_forget_bytes(fm, cluster_offset(fm, cluster) + in, take);
         at += take;
     }
-    if (big) {
-        bkl_exit();
-    }
 }
 
 /** The `readdir` operation: the cursor is the index of the next 32-byte
- * entry. */
+ * entry. -ENOENT for a directory that was removed, as Linux answers. */
 static int fat_readdir(struct vfs_mount *mnt, void *handle, uint32_t *cursor,
                        struct vfs_dirent *ent)
 {
@@ -1590,7 +1867,9 @@ static int fat_readdir(struct vfs_mount *mnt, void *handle, uint32_t *cursor,
     if (!d->is_dir) {
         return -ENOTDIR;
     }
-    got = dir_scan(fm, d, d->first, cursor, &sc);
+    sleep_lock_take(&fm->names);
+    got = d->unlinked ? -ENOENT : dir_scan(fm, d, d->first, cursor, &sc);
+    sleep_lock_give(&fm->names);
     if (got <= 0) {
         return got;
     }
@@ -1611,7 +1890,8 @@ static int fat_readdir(struct vfs_mount *mnt, void *handle, uint32_t *cursor,
 }
 
 /** Count the free clusters of the active FAT into `free_clusters`, which
- * allocation and freeing keep current from then on. */
+ * allocation and freeing keep current from then on, under the namespace lock
+ * all three. */
 static int count_free(struct fat_mount *fm)
 {
     uint64_t off =
@@ -1634,6 +1914,7 @@ static int count_free(struct fat_mount *fm)
         }
     }
     fm->free_clusters = free_count;
+    k_barrier(); /* `fat_statfs` reads the two without a lock */
     fm->free_known = 1;
     return 0;
 }
@@ -1645,16 +1926,17 @@ static int fat_statfs(struct vfs_mount *mnt, struct vfs_statfs *st)
 {
     struct fat_mount *fm = fm_of(mnt);
 
-    if (!fm->free_known) {
+    if (!*(volatile int *)&fm->free_known) {
         int rc;
 
         vfs_ns_lock(mnt);
-        rc = count_free(fm);
+        rc = fm->free_known ? 0 : count_free(fm);
         vfs_ns_unlock(mnt);
         if (rc != 0) {
             return rc;
         }
     }
+    k_barrier();
     st->magic = 0x4d44u; /* MSDOS_SUPER_MAGIC, what Linux reports for vfat */
     st->bsize = cluster_bytes(fm);
     st->blocks = fm->cluster_count;
@@ -1680,29 +1962,42 @@ static void assert_locked(struct vfs_mount *mnt)
     }
 }
 
+/** Begin a change of the names in `d` on `mnt`, whose namespace lock the VFS
+ * holds, so that a create that waited behind another sees what that one made: 0
+ * with `names` held, for `names_end`, or with nothing held -EROFS on a
+ * read-only mount and -ENOENT for a directory that was removed. */
+static int names_begin(struct vfs_mount *mnt, struct fat_mount *fm, const struct fat_node *d)
+{
+    if (!fm->writable || (mnt->flags & VFS_MS_RDONLY)) {
+        return -EROFS;
+    }
+    assert_locked(mnt);
+    if (d->unlinked) {
+        return -ENOENT;
+    }
+    sleep_lock_take(&fm->names);
+    return 0;
+}
+
+/** End the change `names_begin` began, and pass on its answer `rc`. */
+static int names_end(struct fat_mount *fm, int rc)
+{
+    sleep_lock_give(&fm->names);
+    return rc;
+}
+
 /** Whether `name` is in `d`, by long name or alias as the lookup matches:
- * 1, 0, or a negative errno. The caller holds the namespace lock, so a
- * create that waited behind another sees what that one made. */
+ * 1, 0, or a negative errno. */
 static int dir_has_name(struct fat_mount *fm, struct fat_node *d, const char *name)
 {
-    uint32_t cursor = 0;
+    struct fat_scan sc;
 
-    for (;;) {
-        struct fat_scan sc;
-        int got = dir_scan(fm, d, d->first, &cursor, &sc);
-
-        if (got <= 0) {
-            return got;
-        }
-        if (names_match(sc.name, name) || names_match(sc.alias, name)) {
-            return 1;
-        }
-    }
+    return find_entry(fm, d, d->first, name, &sc);
 }
 
 /**
- * Take the mount's namespace lock for an operation the VFS does not lock:
- * write, truncate and setattr; the namespace operations arrive locked.
+ * Take the mount's namespace lock for an operation the VFS may not have
+ * locked: write, truncate and setattr; the namespace operations arrive locked.
  *
  * @return 0 with the lock held, or -EROFS with it released when the mount
  *         is read-only. The test is made under the lock, so a writer
@@ -1773,6 +2068,37 @@ static int zero_gap(struct fat_mount *fm, struct fat_node *n, uint32_t file, uin
         return 0;
     }
     return put_file_bytes(fm, n, file, n->size, 0, (uint32_t)(gap_end - n->size));
+}
+
+/** Give `n` the size `size`, no smaller than it has, and with `first` not 0 its
+ * first cluster, once its bytes are on the disk that far. */
+static void node_grow(struct fat_node *n, uint32_t first, uint32_t size)
+{
+    uint32_t flags = spin_lock_irqsave(&n->fm->lock);
+
+    if (first != 0) {
+        n->first = first;
+    }
+    n->size = size;
+    spin_unlock_irqrestore(&n->fm->lock, flags);
+}
+
+/** Give `n` the size `size`, no larger than it has, of which `keep` clusters
+ * stay, before any cluster is freed: no read begun before gives a byte of what
+ * follows (`fat_read`). */
+static void node_cut(struct fat_node *n, uint32_t size, uint32_t keep)
+{
+    uint32_t flags = spin_lock_irqsave(&n->fm->lock);
+
+    n->size = size;
+    if (keep == 0) {
+        n->first = 0;
+    }
+    if (n->hint_index >= keep) {
+        n->hint_cluster = 0;
+    }
+    n->cuts++;
+    spin_unlock_irqrestore(&n->fm->lock, flags);
 }
 
 /**
@@ -1871,15 +2197,12 @@ static int32_t fat_write(struct vfs_mount *mnt, void *handle, const void *buf, u
         if (rc != 0) {
             goto undo;
         }
-    } else if (run_first != 0) {
-        n->first = run_first;
+    }
+    if (run_first != 0 || end > n->size) {
+        node_grow(n, have == 0 ? run_first : 0, end > n->size ? (uint32_t)end : n->size);
     }
     if (run_first != 0) {
-        n->hint_index = needed - 1;
-        n->hint_cluster = run_last;
-    }
-    if (end > n->size) {
-        n->size = (uint32_t)end;
+        hint_set(fm, n, n->cuts, needed - 1, run_last);
     }
     stamp_mtime(n);
     rc = write_node_entry(fm, n);
@@ -2002,23 +2325,17 @@ static int fat_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int 
             if (rc != 0) {
                 goto out;
             }
-        } else if (run_first != 0) {
-            n->first = run_first;
         }
-        n->size = (uint32_t)size;
+        node_grow(n, have == 0 ? run_first : 0, (uint32_t)size);
         stamp_mtime(n);
         rc = write_node_entry(fm, n);
-        n->hint_cluster = 0;
         goto out;
     }
     {
         uint32_t old_first = n->first;
         uint32_t cut = 0;
 
-        n->size = (uint32_t)size;
-        if (keep == 0) {
-            n->first = 0;
-        }
+        node_cut(n, (uint32_t)size, keep);
         stamp_mtime(n);
         rc = write_node_entry(fm, n);
         if (rc == 0) {
@@ -2046,7 +2363,6 @@ static int fat_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int 
         if (cut != 0) {
             rc = free_chain(fm, cut);
         }
-        n->hint_cluster = 0;
     }
 out:
     vfs_ns_unlock(mnt);
@@ -2063,6 +2379,7 @@ static int fat_setattr(struct vfs_mount *mnt, void *node, int what, const struct
     struct fat_mount *fm = fm_of(mnt);
     struct fat_node *n = node;
     int read_only = -1;
+    uint32_t flags;
     int rc;
 
     if (((what & VFS_SET_UID) && st->uid != fm->uid) ||
@@ -2090,6 +2407,7 @@ static int fat_setattr(struct vfs_mount *mnt, void *node, int what, const struct
     assert_locked(mnt);
     rc = mark_dirty(fm);
     if (rc == 0) {
+        flags = spin_lock_irqsave(&fm->lock);
         if ((what & VFS_SET_MODE) && read_only == 0) {
             n->attr = (uint8_t)(n->attr & ~ATTR_READ_ONLY);
         } else if ((what & VFS_SET_MODE) && read_only == 1) {
@@ -2103,6 +2421,7 @@ static int fat_setattr(struct vfs_mount *mnt, void *node, int what, const struct
         if (what & VFS_SET_MTIME) {
             fat_stamp(st->mtime_sec, &n->date, &n->time);
         }
+        spin_unlock_irqrestore(&fm->lock, flags);
         rc = write_node_entry(fm, n);
     }
     vfs_ns_unlock(mnt);
@@ -2148,25 +2467,15 @@ static int fat_sync(struct vfs_mount *mnt)
     return rc;
 }
 
-/** The `create` operation: a new empty file, with no cluster, in free
- * entries of `dir`. */
-static int fat_create(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode,
-                      void **node)
+/** `fat_create` in `d`, under `names`. */
+static int create_in(struct fat_mount *fm, struct fat_node *d, const char *name, void **node)
 {
-    struct fat_mount *fm = fm_of(mnt);
-    struct fat_node *d = dir ? dir : mnt->root;
-    uint32_t dir_cluster = d->first == fm->root_cluster ? 0 : d->first;
     struct fat_node *n;
     struct new_name *nn = &fm->nn;
     uint8_t raw[32];
     uint32_t index = 0;
     int rc;
 
-    (void)mode;
-    if (!fm->writable || (mnt->flags & VFS_MS_RDONLY)) {
-        return -EROFS;
-    }
-    assert_locked(mnt);
     rc = dir_has_name(fm, d, name);
     if (rc != 0) {
         return rc > 0 ? -EEXIST : rc;
@@ -2175,7 +2484,7 @@ static int fat_create(struct vfs_mount *mnt, void *dir, const char *name, uint32
     if (rc != 0) {
         return rc;
     }
-    n = node_take(fm);
+    n = node_new(fm);
     if (!n) {
         return -ENOMEM;
     }
@@ -2184,13 +2493,13 @@ static int fat_create(struct vfs_mount *mnt, void *dir, const char *name, uint32
         rc = free_slots(fm, d, d->first, nn->entries + 1, &index);
     }
     if (rc != 0) {
-        node_drop(fm, n);
+        kfree(n);
         return rc;
     }
     k_memcpy(n->name11, nn->name11, 11);
     n->lower = nn->lower;
     n->is_dir = 0;
-    n->dir_cluster = dir_cluster;
+    n->dir_cluster = dir_named(fm, d->first);
     n->index = index + nn->entries;
     n->first = 0;
     n->size = 0;
@@ -2202,11 +2511,25 @@ static int fat_create(struct vfs_mount *mnt, void *dir, const char *name, uint32
     entry_of(n, raw);
     rc = write_name_entries(fm, d->first, index, nn, raw);
     if (rc != 0) {
-        node_drop(fm, n);
+        kfree(n);
         return rc;
     }
+    node_add(fm, n);
     *node = n;
     return 0;
+}
+
+/** The `create` operation: a new empty file, with no cluster, in free
+ * entries of `dir`. */
+static int fat_create(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode,
+                      void **node)
+{
+    struct fat_mount *fm = fm_of(mnt);
+    struct fat_node *d = dir ? dir : mnt->root;
+    int rc = names_begin(mnt, fm, d);
+
+    (void)mode;
+    return rc != 0 ? rc : names_end(fm, create_in(fm, d, name, node));
 }
 
 /** Free entry `index` of the directory at `dir_first`: 0xE5 in its first
@@ -2250,44 +2573,29 @@ static int free_name_entries(struct fat_mount *fm, uint32_t dir_first, const str
     return free_entries(fm, dir_first, sc->start, sc->index);
 }
 
-/** Dispose of the chain at `first` of the file whose entry `index` of the
- * directory at `dir_cluster` is gone: freed now, or, when a node holds it,
- * left for the node's last put. */
-static int retire_chain(struct vfs_mount *mnt, struct fat_mount *fm, uint32_t dir_cluster,
-                        uint32_t index, uint32_t first)
+/** Dispose of what the entry `sc` of the directory `d`, which is gone from it,
+ * named: its chain freed now, or left for the last put of its node in
+ * memory. */
+static int retire_chain(struct fat_mount *fm, struct fat_node *d, const struct fat_scan *sc)
 {
-    struct fat_node *n = node_at(fm, dir_cluster, index);
+    uint32_t first = entry_first(sc->ent.raw);
+    int is_dir = (sc->ent.raw[11] & ATTR_DIRECTORY) != 0;
 
-    (void)mnt;
-    if (n && n->refs > 0) {
-        n->unlinked = 1;
+    if (node_unlinks(fm, is_dir, dir_named(fm, d->first), sc->index, first, d)) {
         return 0;
-    }
-    if (n) {
-        node_drop(fm, n);
     }
     return first ? free_chain(fm, first) : 0;
 }
 
-/** The `unlink` operation: the name's entries freed, then the chain. */
-static int fat_unlink(struct vfs_mount *mnt, void *dir, const char *name)
+/** `fat_unlink` in `d`, under `names`. */
+static int unlink_in(struct fat_mount *fm, struct fat_node *d, const char *name)
 {
-    struct fat_mount *fm = fm_of(mnt);
-    struct fat_node *d = dir ? dir : mnt->root;
-    uint32_t dir_cluster = d->first == fm->root_cluster ? 0 : d->first;
     struct fat_scan sc;
-    int got, rc;
+    int got = find_entry(fm, d, d->first, name, &sc);
+    int rc;
 
-    if (!fm->writable || (mnt->flags & VFS_MS_RDONLY)) {
-        return -EROFS;
-    }
-    assert_locked(mnt);
-    got = find_entry(fm, d, d->first, name, &sc);
-    if (got < 0) {
-        return got;
-    }
-    if (got == 0) {
-        return -ENOENT;
+    if (got <= 0) {
+        return got < 0 ? got : -ENOENT;
     }
     if (sc.ent.raw[11] & ATTR_DIRECTORY) {
         return -EISDIR;
@@ -2296,39 +2604,39 @@ static int fat_unlink(struct vfs_mount *mnt, void *dir, const char *name)
     if (rc == 0) {
         rc = free_name_entries(fm, d->first, &sc);
     }
-    if (rc != 0) {
-        return rc;
-    }
-    return retire_chain(mnt, fm, dir_cluster, sc.index, entry_first(sc.ent.raw));
+    return rc != 0 ? rc : retire_chain(fm, d, &sc);
 }
 
-/**
- * The `mkdir` operation: the new cluster is taken zeroed and ended, with
- * `.` and `..`, and reaches the medium, with the parent's room for the
- * name, before the parent's entry is written last; a crash before that
- * leaks the cluster. A failure before the entries' write frees the cluster.
- * A failed write of the entries may leave the short entry in the cache,
- * dirty (`bcache_write`), for a later sync to put on the disk, so the
- * cluster is then freed only once the entries are written free again;
- * otherwise it stays allocated, lost clusters a check frees, or the
- * directory itself when the entry reaches the disk.
- */
-static int fat_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode)
+/** The `unlink` operation: the name's entries freed, then the chain. */
+static int fat_unlink(struct vfs_mount *mnt, void *dir, const char *name)
 {
     struct fat_mount *fm = fm_of(mnt);
     struct fat_node *d = dir ? dir : mnt->root;
-    uint32_t parent_cluster = d->first == fm->root_cluster ? 0 : d->first;
+    int rc = names_begin(mnt, fm, d);
+
+    return rc != 0 ? rc : names_end(fm, unlink_in(fm, d, name));
+}
+
+/**
+ * `fat_mkdir` in `d`, under `names`: the new cluster is taken zeroed and ended,
+ * with `.` and `..`, and reaches the medium, with the parent's room for the
+ * name, before the parent's entry is written last; a crash before that leaks
+ * the cluster. A failure before the entries' write frees the cluster. A failed
+ * write of the entries may leave the short entry in the cache, dirty
+ * (`bcache_write`), for a later sync to put on the disk, so the cluster is then
+ * freed only once the entries are written free again; otherwise it stays
+ * allocated, lost clusters a check frees, or the directory itself when the
+ * entry reaches the disk.
+ */
+static int mkdir_in(struct fat_mount *fm, struct fat_node *d, const char *name)
+{
+    uint32_t parent_cluster = dir_named(fm, d->first);
     struct fat_node n;
     struct new_name *nn = &fm->nn;
     uint32_t c, unused, index = 0;
     uint8_t raw[64];
     int rc;
 
-    (void)mode;
-    if (!fm->writable || (mnt->flags & VFS_MS_RDONLY)) {
-        return -EROFS;
-    }
-    assert_locked(mnt);
     rc = dir_has_name(fm, d, name);
     if (rc != 0) {
         return rc > 0 ? -EEXIST : rc;
@@ -2384,43 +2692,36 @@ static int fat_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_
     return rc;
 }
 
-/** The `rmdir` operation. A directory a node holds, as a description or a
- * working directory does, is -EBUSY. The name is off the medium before
- * the clusters are freed. */
-static int fat_rmdir(struct vfs_mount *mnt, void *dir, const char *name)
+/** The `mkdir` operation. */
+static int fat_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode)
 {
     struct fat_mount *fm = fm_of(mnt);
     struct fat_node *d = dir ? dir : mnt->root;
-    struct fat_scan sc;
-    struct fat_node *held;
-    uint32_t first;
-    int got, has, rc;
+    int rc = names_begin(mnt, fm, d);
 
-    if (!fm->writable || (mnt->flags & VFS_MS_RDONLY)) {
-        return -EROFS;
-    }
-    assert_locked(mnt);
-    got = find_entry(fm, d, d->first, name, &sc);
-    if (got < 0) {
-        return got;
-    }
-    if (got == 0) {
-        return -ENOENT;
+    (void)mode;
+    return rc != 0 ? rc : names_end(fm, mkdir_in(fm, d, name));
+}
+
+/** `fat_rmdir` in `d`, under `names`. */
+static int rmdir_in(struct fat_mount *fm, struct fat_node *d, const char *name)
+{
+    struct fat_scan sc;
+    int got = find_entry(fm, d, d->first, name, &sc);
+    int has, rc;
+
+    if (got <= 0) {
+        return got < 0 ? got : -ENOENT;
     }
     if (!(sc.ent.raw[11] & ATTR_DIRECTORY)) {
         return -ENOTDIR;
     }
-    first = entry_first(sc.ent.raw);
-    rc = dir_has_entries(fm, first, &has);
+    rc = dir_has_entries(fm, entry_first(sc.ent.raw), &has);
     if (rc != 0) {
         return rc;
     }
     if (has) {
         return -ENOTEMPTY;
-    }
-    held = dir_node_at(fm, first);
-    if (held && held->refs > 0) {
-        return -EBUSY;
     }
     rc = mark_dirty(fm);
     if (rc == 0) {
@@ -2429,13 +2730,19 @@ static int fat_rmdir(struct vfs_mount *mnt, void *dir, const char *name)
     if (rc == 0) {
         rc = bcache_flush(fm->dev);
     }
-    if (rc != 0) {
-        return rc;
-    }
-    if (held) {
-        node_drop(fm, held);
-    }
-    return free_chain(fm, first);
+    return rc != 0 ? rc : retire_chain(fm, d, &sc);
+}
+
+/** The `rmdir` operation. The name is off the medium before the clusters are
+ * freed, which for a directory a node holds, as a description or a working
+ * directory does, is at the node's last put. */
+static int fat_rmdir(struct vfs_mount *mnt, void *dir, const char *name)
+{
+    struct fat_mount *fm = fm_of(mnt);
+    struct fat_node *d = dir ? dir : mnt->root;
+    int rc = names_begin(mnt, fm, d);
+
+    return rc != 0 ? rc : names_end(fm, rmdir_in(fm, d, name));
 }
 
 /** Whether the directory at cluster `dir` (0 for the root) is `anc` or lies
@@ -2477,8 +2784,36 @@ static int set_dotdot(struct fat_mount *fm, uint32_t c, uint32_t parent)
     return rc;
 }
 
+/** Give the node `n`, held by the caller or NULL, the name `name11` with the
+ * case bits `lower` in the entry `index` of the directory at `dir_cluster`,
+ * once its file's entry is there. */
+static void node_moves(struct fat_mount *fm, struct fat_node *n, const uint8_t *name11,
+                       uint8_t lower, uint32_t dir_cluster, uint32_t index)
+{
+    uint32_t flags;
+
+    if (!n) {
+        return;
+    }
+    flags = spin_lock_irqsave(&fm->lock);
+    k_memcpy(n->name11, name11, 11);
+    n->lower = lower;
+    n->dir_cluster = dir_cluster;
+    n->index = index;
+    spin_unlock_irqrestore(&fm->lock, flags);
+}
+
+/** The node in memory, held, of the file or directory of the short entry `sc`
+ * of the directory at cluster `dir_cluster`, or NULL. */
+static struct fat_node *scan_node(struct fat_mount *fm, uint32_t dir_cluster,
+                                  const struct fat_scan *sc)
+{
+    return node_find(fm, (sc->ent.raw[11] & ATTR_DIRECTORY) != 0, dir_cluster, sc->index,
+                     entry_first(sc->ent.raw));
+}
+
 /**
- * The `rename` operation, within one mount.
+ * `fat_rename` from `od` to `nd`, under `names`.
  *
  * In one directory, with no destination and a name of as many entries,
  * the entries are rewritten in place. Otherwise the destination is freed
@@ -2490,24 +2825,18 @@ static int set_dotdot(struct fat_mount *fm, uint32_t c, uint32_t parent)
  * nothing. The moved node is held through the writes, which sleep, so
  * that a last close meanwhile does not free it.
  */
-static int fat_rename(struct vfs_mount *mnt, void *olddir, const char *oldname, void *newdir,
-                      const char *newname)
+static int rename_in(struct vfs_mount *mnt, struct fat_node *od, const char *oldname,
+                     struct fat_node *nd, const char *newname)
 {
     struct fat_mount *fm = fm_of(mnt);
-    struct fat_node *od = olddir ? olddir : mnt->root;
-    struct fat_node *nd = newdir ? newdir : mnt->root;
-    uint32_t od_cluster = od->first == fm->root_cluster ? 0 : od->first;
-    uint32_t nd_cluster = nd->first == fm->root_cluster ? 0 : nd->first;
+    uint32_t od_cluster = dir_named(fm, od->first);
+    uint32_t nd_cluster = dir_named(fm, nd->first);
     struct fat_scan src, dst;
     struct fat_node *moved;
     struct new_name *nn = &fm->nn;
     uint32_t index;
     int got, rc, is_dir, dst_exists;
 
-    if (!fm->writable || (mnt->flags & VFS_MS_RDONLY)) {
-        return -EROFS;
-    }
-    assert_locked(mnt);
     got = find_entry(fm, od, od->first, oldname, &src);
     if (got < 0) {
         return got;
@@ -2547,9 +2876,6 @@ static int fat_rename(struct vfs_mount *mnt, void *olddir, const char *oldname, 
             if (has) {
                 return -ENOTEMPTY;
             }
-            if (dir_node_at(fm, entry_first(dst.ent.raw))) {
-                return -EBUSY;
-            }
         }
     }
     if (is_dir && od_cluster != nd_cluster) {
@@ -2569,17 +2895,13 @@ static int fat_rename(struct vfs_mount *mnt, void *olddir, const char *oldname, 
     if (rc != 0) {
         return rc;
     }
-    moved = is_dir ? dir_node_at(fm, entry_first(src.ent.raw)) : node_at(fm, od_cluster, src.index);
-    if (moved) {
-        moved->refs++;
-    }
+    moved = scan_node(fm, od_cluster, &src);
     if (od_cluster == nd_cluster && !dst_exists && src.index - src.start == nn->entries) {
         k_memcpy(src.ent.raw, nn->name11, 11);
         src.ent.raw[12] = nn->lower;
         rc = write_name_entries(fm, od->first, src.start, nn, src.ent.raw);
-        if (rc == 0 && moved) {
-            k_memcpy(moved->name11, nn->name11, 11);
-            moved->lower = nn->lower;
+        if (rc == 0) {
+            node_moves(fm, moved, nn->name11, nn->lower, od_cluster, src.index);
         }
         goto out;
     }
@@ -2590,11 +2912,7 @@ static int fat_rename(struct vfs_mount *mnt, void *olddir, const char *oldname, 
     if (dst_exists) {
         rc = free_name_entries(fm, nd->first, &dst);
         if (rc == 0) {
-            if (dst.ent.raw[11] & ATTR_DIRECTORY) {
-                rc = free_chain(fm, entry_first(dst.ent.raw));
-            } else {
-                rc = retire_chain(mnt, fm, nd_cluster, dst.index, entry_first(dst.ent.raw));
-            }
+            rc = retire_chain(fm, nd, &dst);
         }
         if (rc != 0) {
             goto out;
@@ -2622,13 +2940,7 @@ static int fat_rename(struct vfs_mount *mnt, void *olddir, const char *oldname, 
     if (rc != 0) {
         goto out;
     }
-    if (moved) {
-        k_memcpy(moved->name11, nn->name11, 11);
-        moved->lower = nn->lower;
-        moved->dir_cluster = nd_cluster;
-        moved->index = index + nn->entries;
-    }
-    rc = 0;
+    node_moves(fm, moved, nn->name11, nn->lower, nd_cluster, index + nn->entries);
 out:
     if (moved) {
         fat_put(mnt, moved);
@@ -2636,13 +2948,19 @@ out:
     return rc;
 }
 
-/** The node in memory of the file or directory of the short entry `sc` of
- * the directory at cluster `dir_cluster`, held or not, or NULL. */
-static struct fat_node *scan_node(struct fat_mount *fm, uint32_t dir_cluster,
-                                  const struct fat_scan *sc)
+/** The `rename` operation, within one mount. */
+static int fat_rename(struct vfs_mount *mnt, void *olddir, const char *oldname, void *newdir,
+                      const char *newname)
 {
-    return (sc->ent.raw[11] & ATTR_DIRECTORY) ? dir_node_at(fm, entry_first(sc->ent.raw))
-                                              : node_at(fm, dir_cluster, sc->index);
+    struct fat_mount *fm = fm_of(mnt);
+    struct fat_node *od = olddir ? olddir : mnt->root;
+    struct fat_node *nd = newdir ? newdir : mnt->root;
+    int rc = names_begin(mnt, fm, od);
+
+    if (rc != 0) {
+        return rc;
+    }
+    return names_end(fm, nd->unlinked ? -ENOENT : rename_in(mnt, od, oldname, nd, newname));
 }
 
 /** Build in `raw` the short entry that keeps the name, and its case bits,
@@ -2852,31 +3170,52 @@ static int exchange_write(struct fat_mount *fm, const struct fat_side *a, const 
 
 /** Move the node in memory of `from`'s file, if any, to the entry of `to`,
  * whose name it takes. */
-static void side_move(const struct fat_side *from, const struct fat_side *to)
+static void side_move(struct fat_mount *fm, const struct fat_side *from, const struct fat_side *to)
 {
-    struct fat_node *n = from->node;
-
-    if (n) {
-        k_memcpy(n->name11, to->sc.ent.raw, 11);
-        n->lower = to->sc.ent.raw[12];
-        n->dir_cluster = to->cluster;
-        n->index = to->sc.index;
-    }
+    node_moves(fm, from->node, to->sc.ent.raw, to->sc.ent.raw[12], to->cluster, to->sc.index);
 }
 
-/** Find the name `name` in the directory `dir` of `mnt` for an exchange,
- * into `s`: 0, -ENOENT, or the scan's error. */
-static int side_find(struct vfs_mount *mnt, struct fat_node *dir, const char *name,
+/** Find the name `name` in the directory `dir` for an exchange, into `s`: 0,
+ * -ENOENT, or the scan's error. */
+static int side_find(struct fat_mount *fm, struct fat_node *dir, const char *name,
                      struct fat_side *s)
 {
-    struct fat_mount *fm = fm_of(mnt);
     int got;
 
-    s->dir = dir ? dir : mnt->root;
-    s->cluster = s->dir->first == fm->root_cluster ? 0 : s->dir->first;
+    s->dir = dir;
+    s->cluster = dir_named(fm, dir->first);
     s->node = 0;
-    got = find_entry(fm, s->dir, s->dir->first, name, &s->sc);
+    got = dir->unlinked ? 0 : find_entry(fm, dir, dir->first, name, &s->sc);
     return got < 0 ? got : got == 0 ? -ENOENT : 0;
+}
+
+/** Exchange the names `a` and `b`, found but with no node yet, under `names`:
+ * the rest of `fat_rename_flags`. */
+static int exchange_sides(struct vfs_mount *mnt, struct fat_side *a, struct fat_side *b)
+{
+    struct fat_mount *fm = fm_of(mnt);
+    int rc = exchange_allowed(fm, a, b);
+
+    if (rc == 0) {
+        rc = mark_dirty(fm);
+    }
+    if (rc != 0) {
+        return rc;
+    }
+    a->node = scan_node(fm, a->cluster, &a->sc);
+    b->node = scan_node(fm, b->cluster, &b->sc);
+    rc = exchange_write(fm, a, b);
+    if (rc == 0) {
+        side_move(fm, a, b);
+        side_move(fm, b, a);
+    }
+    if (a->node) {
+        fat_put(mnt, a->node);
+    }
+    if (b->node) {
+        fat_put(mnt, b->node);
+    }
+    return rc;
 }
 
 /**
@@ -2903,45 +3242,18 @@ static int fat_rename_flags(struct vfs_mount *mnt, void *olddir, const char *old
     if (flags != VFS_RENAME_EXCHANGE) {
         return -EINVAL;
     }
-    if (!fm->writable || (mnt->flags & VFS_MS_RDONLY)) {
-        return -EROFS;
-    }
-    assert_locked(mnt);
-    rc = side_find(mnt, olddir, oldname, &a);
+    rc = names_begin(mnt, fm, olddir ? olddir : mnt->root);
     if (rc != 0) {
         return rc;
     }
-    rc = side_find(mnt, newdir, newname, &b);
-    if (rc != 0 || (a.cluster == b.cluster && a.sc.index == b.sc.index)) {
-        return rc;
-    }
-    rc = exchange_allowed(fm, &a, &b);
+    rc = side_find(fm, olddir ? olddir : mnt->root, oldname, &a);
     if (rc == 0) {
-        rc = mark_dirty(fm);
+        rc = side_find(fm, newdir ? newdir : mnt->root, newname, &b);
     }
-    if (rc != 0) {
-        return rc;
+    if (rc == 0 && (a.cluster != b.cluster || a.sc.index != b.sc.index)) {
+        rc = exchange_sides(mnt, &a, &b);
     }
-    a.node = scan_node(fm, a.cluster, &a.sc);
-    b.node = scan_node(fm, b.cluster, &b.sc);
-    if (a.node) {
-        a.node->refs++;
-    }
-    if (b.node) {
-        b.node->refs++;
-    }
-    rc = exchange_write(fm, &a, &b);
-    if (rc == 0) {
-        side_move(&a, &b);
-        side_move(&b, &a);
-    }
-    if (a.node) {
-        fat_put(mnt, a.node);
-    }
-    if (b.node) {
-        fat_put(mnt, b.node);
-    }
-    return rc;
+    return names_end(fm, rc);
 }
 
 /**
@@ -2987,12 +3299,9 @@ static void fat_unmount(struct vfs_mount *mnt)
 {
     struct fat_mount *fm = fm_of(mnt);
 
-    while (fm->nodes) {
-        node_drop(fm, fm->nodes);
-    }
     mnt->priv = 0;
     mnt->root = 0;
-    kfree(fm);
+    mount_free(fm);
 }
 
 /** 0 when the `n` bytes at `a` and `b` are the same, else 1. */
@@ -3522,7 +3831,6 @@ static int fat_mount_on(struct fat_mount *fm, struct vfs_mount *mnt, block_devic
         fm->alloc_hint = 2;
     }
     fm->writable = (flags & VFS_MS_RDONLY) == 0;
-    fm->mnt = mnt;
     {
         uint8_t raw[4];
         uint8_t byte = 0;
@@ -3544,12 +3852,13 @@ static int fat_mount_on(struct fat_mount *fm, struct vfs_mount *mnt, block_devic
         }
     }
 
-    root = node_take(fm);
+    root = node_new(fm);
     if (!root) {
         return -ENOMEM;
     }
     root->is_dir = 1;
     root->first = fm->root_cluster;
+    node_add(fm, root);
     mnt->priv = fm;
     mnt->root = root;
     return 0;
@@ -3581,80 +3890,46 @@ static int fat_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags,
     if (!fm) {
         return -ENOMEM;
     }
+    fm->mnt = mnt;
+    spin_lock_init(&fm->lock, "fat32");
+    sleep_lock_init(&fm->names, &names_record, SLEEP_LOCK_FILE);
     rc = fat_mount_on(fm, mnt, dev, flags, options);
     if (rc != 0) {
-        while (fm->nodes) {
-            node_drop(fm, fm->nodes);
-        }
-        kfree(fm);
+        mount_free(fm);
     } else {
         mnt->show_options = fat_options;
+        mnt->names_after_call = 1; /* a walk elsewhere does not wait for this device */
     }
     return rc;
 }
 
-/** The `path` operation: the path of a directory node in the mount, rebuilt
- * from the volume, the parent by the `..` entry and the name by the entry
- * in the parent whose first cluster is the child's, up to the root. A
- * directory descriptor's `*at` calls resolve against it, so they follow a
- * rename of the directory. -ENAMETOOLONG past `cap` or `WALK_DEPTH`
- * levels. */
-static int fat_path(struct vfs_mount *mnt, void *node, char *buf, uint32_t cap)
+/** `fat_path` of the directory at `c`, under `names`. */
+static int path_of(struct fat_mount *fm, uint32_t c, char *buf, uint32_t cap)
 {
-    struct fat_mount *fm = fm_of(mnt);
-    struct fat_node *n = node;
-    uint32_t c = n->first;
     uint32_t len = 0;
     int depth;
 
-    if (!n->is_dir) {
-        return -ENOTDIR;
-    }
     buf[0] = '\0';
     for (depth = 0; c != fm->root_cluster && depth < WALK_DEPTH; depth++) {
-        struct fat_dirent dotdot;
-        uint32_t parent, cursor = 0;
         struct fat_scan sc;
-        int found = 0;
-        int rc = fat_read_bytes(fm, cluster_offset(fm, c) + 32, dotdot.raw, 32);
+        uint32_t parent, nl;
+        int rc = dotdot_at(fm, c, &parent);
 
         if (rc != 0) {
             return rc;
         }
-        parent = entry_first(dotdot.raw);
-        if (parent == 0) {
-            parent = fm->root_cluster;
+        rc = dir_entry_of(fm, parent, c, &sc);
+        if (rc <= 0) {
+            return rc < 0 ? rc : -ENOENT;
         }
-        for (;;) {
-            int got = dir_scan(fm, 0, parent == fm->root_cluster ? 0 : parent, &cursor, &sc);
-
-            if (got < 0) {
-                return got;
-            }
-            if (got == 0) {
-                break;
-            }
-            if ((sc.ent.raw[11] & ATTR_DIRECTORY) && entry_first(sc.ent.raw) == c &&
-                !raw_eq(sc.ent.raw, (const uint8_t *)".          ") &&
-                !raw_eq(sc.ent.raw, (const uint8_t *)"..         ")) {
-                found = 1;
-                break;
-            }
+        nl = (uint32_t)k_strlen(sc.name);
+        if (len + nl + 1 >= cap) {
+            return -ENAMETOOLONG;
         }
-        if (!found) {
-            return -ENOENT;
-        }
-        {
-            uint32_t nl = (uint32_t)k_strlen(sc.name);
-
-            if (len + nl + 1 >= cap) {
-                return -ENAMETOOLONG;
-            }
-            k_memmove(buf + nl + 1, buf, len + 1);
-            buf[0] = '/';
-            k_memcpy(buf + 1, sc.name, nl);
-            len += nl + 1;
-        }
+        k_memmove(buf + nl + 1, buf, len + 1);
+        buf[0] = '/';
+        k_memcpy(buf + 1, sc.name, nl);
+        len += nl + 1;
         c = parent;
     }
     if (depth == WALK_DEPTH) {
@@ -3665,6 +3940,43 @@ static int fat_path(struct vfs_mount *mnt, void *node, char *buf, uint32_t cap)
         buf[1] = '\0';
     }
     return 0;
+}
+
+/** The `path` operation: the path of a directory node in the mount, rebuilt
+ * from the volume, the parent by the `..` entry and the name by the entry
+ * in the parent whose first cluster is the child's, up to the root. A
+ * directory descriptor's `*at` calls resolve against it, so they follow a
+ * rename of the directory. -ENOENT for a directory that was removed, and
+ * -ENAMETOOLONG past `cap` or `WALK_DEPTH` levels. */
+static int fat_path(struct vfs_mount *mnt, void *node, char *buf, uint32_t cap)
+{
+    struct fat_mount *fm = fm_of(mnt);
+    const struct fat_node *n = node;
+    int rc;
+
+    if (!n->is_dir) {
+        return -ENOTDIR;
+    }
+    sleep_lock_take(&fm->names);
+    rc = n->unlinked ? -ENOENT : path_of(fm, n->first, buf, cap);
+    sleep_lock_give(&fm->names);
+    return rc;
+}
+
+/** The `lock_write` operation: one write or truncation of the file at a time,
+ * with no other lock held, since its caller may wait for a page of the
+ * program's. */
+static void fat_lock_write(struct vfs_mount *mnt, void *node)
+{
+    (void)mnt;
+    sleep_lock_take(&((struct fat_node *)node)->write);
+}
+
+/** The `unlock_write` operation. */
+static void fat_unlock_write(struct vfs_mount *mnt, void *node)
+{
+    (void)mnt;
+    sleep_lock_give(&((struct fat_node *)node)->write);
 }
 
 /** The `dir_removed` of `vfs_ops`. */
@@ -3701,47 +4013,47 @@ static const struct vfs_ops vfat_ops = {
     0, /* abort_unmount */
     fat_unmount,
     fat_path,
-    0,                /* symlink */
-    0,                /* mknod */
-    0,                /* pin: a hold keeps a node */
-    0,                /* unpin */
-    0,                /* remount */
-    0,                /* fallocate */
-    0,                /* fdatasync */
-    0,                /* lock_node */
-    0,                /* unlock_node */
-    0,                /* shutdown */
-    0,                /* xattr */
-    0,                /* cachestat */
-    0,                /* put_unless_last */
-    0,                /* readlink_cached */
-    0,                /* read_frames */
-    0,                /* handle_node */
-    0,                /* writeback */
-    0,                /* lock_write */
-    0,                /* unlock_write */
+    0, /* symlink */
+    0, /* mknod */
+    0, /* pin: a hold keeps a node */
+    0, /* unpin */
+    0, /* remount */
+    0, /* fallocate */
+    0, /* fdatasync */
+    0, /* lock_node */
+    0, /* unlock_node */
+    0, /* shutdown */
+    0, /* xattr */
+    0, /* cachestat */
+    fat_put_unless_last,
+    0, /* readlink_cached */
+    0, /* read_frames */
+    0, /* handle_node */
+    0, /* writeback */
+    fat_lock_write,
+    fat_unlock_write,
     fat_rename_flags, /* rename_flags */
     0,                /* tmpfile */
     fat_uncache,      /* uncache */
     0,                /* phase */
     0,                /* data_at */
     0,                /* check_acl */
-    0,                /* walk_attrs */
-    0,                /* unlink_absent */
-    0,                /* flush */
-    0,                /* map */
-    0,                /* umount_begin */
-    0,                /* open_cut */
-    0,                /* create_open */
-    0,                /* bmap */
-    0,                /* node_lock */
-    0,                /* lookup_rcu */
-    0,                /* hold_unless_gone */
+    fat_walk_attrs,
+    0, /* unlink_absent */
+    0, /* flush */
+    0, /* map */
+    0, /* umount_begin */
+    0, /* open_cut */
+    0, /* create_open */
+    0, /* bmap */
+    0, /* node_lock */
+    0, /* lookup_rcu */
+    fat_hold_unless_gone,
     fat_dir_removed,
     0, /* lookup_name */
     0, /* give */
     0, /* removal_takes */
 };
 
-const struct vfs_type vfs_vfat_type = {"vfat", fat_mount, &vfat_ops,         0, 0, 0, 0, 0,
-                                       0,      0,         VFS_DIRECT_SECTOR, 0, 0, 0};
+const struct vfs_type vfs_vfat_type = {
+    "vfat", fat_mount, &vfat_ops, 0, 0, VFS_NAMES_ASKED, 0, 1, 1, 0, VFS_DIRECT_SECTOR, 0, 1, 0};
