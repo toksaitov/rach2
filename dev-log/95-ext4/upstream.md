@@ -46,6 +46,17 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Status: unreported.
 * Next: `super.c` on the branch master is that of 1.47.4 (the entry above); report it with that one.
 
+## e2fsck takes the attributes of a file whose truncation it ends
+
+* Project: e2fsprogs 1.47.4, as above; Ubuntu's 1.47.2 does the same.
+* Fails: when e2fsck ends the truncation of an orphan that has a name, the file loses its block of extended attributes, its ACLs among them, so that a file an ACL shut a user out of is open to that user by its mode alone. `release_inode_blocks` goes on to `release_acl` (`e2fsck/super.c:238`) for a file that is only cut as for one that is removed. It leaves `i_blocks` as it was, one block too many, and `e2fsck -p` calls the volume clean. Linux's `ext4_orphan_cleanup` truncates such a file and leaves its attributes.
+* Found: 2026-12-25 on the testing PC, milestone 95, task #7003: a power cut inside a truncation of Rach2's, in the case `rach2-ext3-ops-pressure` of `tests/run ext4cut`, once memory was short enough. Every transaction in the journal named the block; the volume after e2fsck did not.
+* Reproduction: on an ext3 or ext4 volume of 4 KiB blocks without `orphan_file`, write a file of 200,000 bytes with `debugfs`; give it a value of 675 bytes with `ea_set`; set its size to 1,184 with `sif` and make it the orphan with `ssv last_orphan`; run `e2fsck -p`, then `e2fsck -fn` and `ea_get` of `debugfs`.
+* Evidence: `i_blocks is 16, should be 8` and no value after the steps, on ext3 and on ext4, and the same with the sizes 0 and 100,000. With the patch the value is there and `e2fsck -fn` finds nothing in all six; a file without a name still gives its block back.
+* Rach2: `orphan-truncate.patch` of `vendor/e2fsprogs` ends `release_inode_blocks` before the attributes for a file with a name. The judge of `tests/run ext4cut` runs the host's e2fsck, and gives a cut with such a file to Linux 6.12.107 alone (`half_cut` in `tests/system/ext4/cuts.py`).
+* Status: unreported.
+* Next: `super.c` on the branch master is that of 1.47.4 (the first entry); report it with that one.
+
 ## Linux's ext4 lists a block again when its last names go
 
 * Project: Linux 6.12.107, Debian's `linux-image-6.12.107+deb13-cloud-amd64-unsigned` 6.12.107-1, which `tests/kvm/guests/debian.txt` pins. The lines below are of 6.12.115.

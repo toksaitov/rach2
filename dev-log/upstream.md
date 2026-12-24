@@ -307,4 +307,5 @@ The bullets state only what the records show. A fact the records do not hold, su
 | e2fsck leaves a cut file's old bytes in its last block | e2fsprogs 1.47.4 | 95 | unreported | [95-ext4/upstream.md](95-ext4/upstream.md#e2fsck-leaves-a-cut-files-old-bytes-in-its-last-block) |
 | e2fsck does not count the extent blocks that a truncation frees | e2fsprogs 1.47.4 | 95 | unreported | [95-ext4/upstream.md](95-ext4/upstream.md#e2fsck-does-not-count-the-extent-blocks-that-a-truncation-frees) |
 | e2fsck leaves blocks of a cut file mapped in clusters it freed | e2fsprogs 1.47.4 | 95 | unreported | [95-ext4/upstream.md](95-ext4/upstream.md#e2fsck-leaves-blocks-of-a-cut-file-mapped-in-clusters-it-freed) |
+| e2fsck takes the attributes of a file whose truncation it ends | e2fsprogs 1.47.4 | 95 | unreported | [95-ext4/upstream.md](95-ext4/upstream.md#e2fsck-takes-the-attributes-of-a-file-whose-truncation-it-ends) |
 | Linux's ext4 lists a block again when its last names go | Linux 6.12.107 | 95 | unreported | [95-ext4/upstream.md](95-ext4/upstream.md#linuxs-ext4-lists-a-block-again-when-its-last-names-go) |
