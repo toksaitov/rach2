@@ -1038,23 +1038,35 @@ int vfs_enter_own(struct vfs_mount *mnt)
     return rc;
 }
 
-/** The visit is counted before the state is read, as in `vfs_enter`, and before
- * `draining`, which the unmount takes back in one atomic step before it reads
- * the visits (`unmount_drained`): either this finds that word gone, or the
- * unmount finds the visit and waits for it. The unmount thus writes nothing
- * and decides nothing before the caller has left, however long it has waited
- * already. */
-int vfs_enter_sync(struct vfs_mount *mnt, struct vfs_ending *end)
+/** Enter `mnt` to write what it has, when it is active, or, with `late`, while
+ * its unmount waits for operations, however long it has waited: VFS_ACTIVE when
+ * the caller is on it, for `vfs_leave_own`, and otherwise the state that keeps
+ * it out. The visit is counted before the state is read, as in `vfs_enter`, and
+ * before `draining`, which the unmount takes back in one atomic step before it
+ * reads the visits (`unmount_drained`): either this finds that word gone, or
+ * the unmount finds the visit and waits for it. */
+static int enter_to_write(struct vfs_mount *mnt, int late)
 {
     int state;
 
     mount_visit_own(mnt);
     state = *(const volatile int *)&mnt->state;
-    if (state == VFS_ACTIVE ||
-        (state == VFS_UNMOUNTING && *(const volatile int *)&mnt->draining != 0)) {
+    if (state == VFS_UNMOUNTING && late && *(const volatile int *)&mnt->draining != 0) {
+        state = VFS_ACTIVE;
+    }
+    if (state != VFS_ACTIVE) {
+        vfs_leave_own(mnt);
+    }
+    return state;
+}
+
+int vfs_enter_sync(struct vfs_mount *mnt, struct vfs_ending *end)
+{
+    int state = enter_to_write(mnt, 0);
+
+    if (state == VFS_ACTIVE) {
         return 0;
     }
-    vfs_leave_own(mnt);
     end->mnt = state == VFS_UNMOUNTING ? mnt : NULL;
     end->slot = vfs_mount_index(mnt);
     return -EBUSY;
@@ -1092,9 +1104,9 @@ static int mount_worked(const struct vfs_mount *m)
     return 1;
 }
 
-/** The wait condition for an unmount that lets nobody enter: the mount of the
- * `struct vfs_ending` at `arg` has left its slot, is active again, or waits
- * for operations again; or the thread is to end. */
+/** The wait condition for an unmount under way: the mount of the
+ * `struct vfs_ending` at `arg` has left its slot or is active again; or the
+ * thread is to end. */
 static int mount_ended(void *arg)
 {
     const struct vfs_ending *e = arg;
@@ -1103,8 +1115,7 @@ static int mount_ended(void *arg)
 
     rcu_read_lock();
     m = e->slot < 0 ? NULL : mount_slot(e->slot);
-    over = m != e->mnt || *(const volatile int *)&m->state != VFS_UNMOUNTING ||
-           *(const volatile int *)&m->draining != 0;
+    over = m != e->mnt || *(const volatile int *)&m->state != VFS_UNMOUNTING;
     rcu_read_unlock();
     return over || signal_kill_pending();
 }
@@ -6536,26 +6547,7 @@ int vfs_fdatasync(struct vfs_mount *mnt, void *handle, uint32_t *seen)
     return sync_handle(mnt, handle, ops->fdatasync ? ops->fdatasync : ops->fsync, seen);
 }
 
-/** Whether a mount in a slot before `i` is on `dev` and shows the file system
- * of `base`, whose failure that mount's turn in `vfs_device_failed` has
- * recorded. */
-static int failed_base_seen(const block_device_t *dev, const struct vfs_mount *base, int i)
-{
-    int j;
-
-    for (j = 0; j < i; j++) {
-        const struct vfs_mount *m = vfs_mount_at(j);
-
-        if (m && m->dev == dev && vfs_mount_base(m) == base) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
-/** Change the flags `mask` of `m` to those of `flags` in one step beside every
- * other change of them. */
-static void mount_flags_set(struct vfs_mount *m, uint32_t mask, uint32_t flags)
+void vfs_mount_flags_set(struct vfs_mount *m, uint32_t mask, uint32_t flags)
 {
     uint32_t irq = spin_lock_irqsave(&mount_table_lock);
 
@@ -6563,28 +6555,56 @@ static void mount_flags_set(struct vfs_mount *m, uint32_t mask, uint32_t flags)
     spin_unlock_irqrestore(&mount_table_lock, irq);
 }
 
+/** `vfs_mount_flags_set` of the file system's flags of the base mount `m` for
+ * a remount, which leaves one read-only whose device has failed since the
+ * remount asked (`remount_held`). */
+static void mount_super_set(struct vfs_mount *m, uint32_t flags)
+{
+    uint32_t irq = spin_lock_irqsave(&mount_table_lock);
+
+    if (m->write_error) {
+        flags |= VFS_MS_RDONLY;
+    }
+    m->flags = (m->flags & ~VFS_MS_SUPER) | (flags & VFS_MS_SUPER);
+    spin_unlock_irqrestore(&mount_table_lock, irq);
+}
+
+int vfs_mount_failed(struct vfs_mount *m, int rc)
+{
+    struct vfs_mount *base = mount_base(m);
+    uint32_t irq = spin_lock_irqsave(&mount_table_lock);
+    int wrote = !(base->flags & VFS_MS_RDONLY);
+
+    if (!m->write_error) {
+        m->write_error = rc;
+    }
+    base->flags |= VFS_MS_RDONLY; /* the file system's, as SB_RDONLY */
+    spin_unlock_irqrestore(&mount_table_lock, irq);
+    return wrote;
+}
+
+/** A mount made on the device meanwhile, a bind, may be passed by. Its base,
+ * which it keeps in the table, is not, and has the failure for both. */
 void vfs_device_failed(block_device_t *dev, uint64_t lba, int rc)
 {
     int i;
 
     vfs_seq_begin();
+    rcu_read_lock();
     for (i = 0; i < vfs_mount_slots(); i++) {
         struct vfs_mount *m = vfs_mount_at(i);
 
         if (!m || m->dev != dev) {
             continue;
         }
-        if (!m->write_error) {
-            m->write_error = rc;
-        }
-        if (!failed_base_seen(dev, vfs_mount_base(m), i)) {
+        (void)vfs_mount_failed(m, rc);
+        if (!m->bind_of) {
             vfs_wb_err_set(m, rc); /* once for a base and its binds */
         }
-        /* The file system's, as SB_RDONLY. */
-        mount_flags_set(mount_base(m), VFS_MS_RDONLY, VFS_MS_RDONLY);
         klog(KLOG_WARN, "vfs", "read-only: %s: write of sector %d failed (%d)",
-             log_path(m->covered_path), (int)lba, rc);
+             log_path(rcu_dereference(const char, m->covered_path)), (int)lba, rc);
     }
+    rcu_read_unlock();
     vfs_seq_end();
 }
 
@@ -6599,7 +6619,7 @@ void vfs_mount_halted(struct vfs_mount *base)
         if (!m || vfs_mount_base(m) != base) {
             continue;
         }
-        mount_flags_set(base, VFS_MS_RDONLY, VFS_MS_RDONLY); /* the file system's, as SB_RDONLY */
+        vfs_mount_flags_set(base, VFS_MS_RDONLY, VFS_MS_RDONLY); /* as SB_RDONLY */
         klog(KLOG_WARN, "vfs", "read-only: %s: the file system halted", log_path(m->covered_path));
     }
     vfs_seq_end();
@@ -6634,36 +6654,58 @@ static int sync_writes(const struct vfs_mount *m, const struct vfs_mount *base)
 }
 
 /** Write what the file system of the base mount `m` holds in memory to its
- * medium, for a caller on it (`vfs_enter_sync`): the answer of the type's sync.
+ * medium, for a caller on it (`vfs_enter_sync`): the answer of the type's sync,
+ * which has the big lock for a KRFFS alone, whose files have no other.
  * Sleeps. */
 static int mount_write(struct vfs_mount *m)
 {
+    int big = node_lock(m);
     int rc = m->type->ops->sync ? m->type->ops->sync(m) : 0;
 
+    node_unlock(big);
     if (m->dev && bcache_sync(m->dev) == 0) {
         (void)bcache_flush(m->dev);
     }
     return rc;
 }
 
+/* What `sync_enter` made of a slot. */
+#define SYNC_PASSED  0 /* no mount there, or none to write */
+#define SYNC_ENTERED 1 /* the mount is entered, for `vfs_leave_own` */
+#define SYNC_REFUSED 2 /* it is being made or unmounted (`struct vfs_ending`) */
+
+/** Enter the mount `m`, which the caller read from its slot, for a write of
+ * what it holds (`vfs_enter_sync`) when `wanted` says it is one of those: a
+ * SYNC_ value. In the read section of RCU in which the slot was read, which
+ * keeps the record until the visit does (`writeback_enter`). */
+static int sync_enter(struct vfs_mount *m, int wanted, struct vfs_ending *end)
+{
+    if (!wanted) {
+        return SYNC_PASSED;
+    }
+    return vfs_enter_sync(m, end) == 0 ? SYNC_ENTERED : SYNC_REFUSED;
+}
+
 int vfs_sync_all(const struct vfs_mount *asked)
 {
     const struct vfs_mount *base = asked ? vfs_mount_base(asked) : NULL;
     struct vfs_ending end;
-    int i = 0, rc, answer = 0;
+    struct vfs_mount *m;
+    int i = 0, rc, got, answer = 0;
 
     while (i < vfs_mount_slots()) {
-        struct vfs_mount *m = mount_slot(i);
-
-        if (!m || !sync_writes(m, base)) {
-            i++;
-            continue;
-        }
-        if (vfs_enter_sync(m, &end) != 0) {
+        rcu_read_lock();
+        m = mount_slot(i);
+        got = sync_enter(m, m && sync_writes(m, base), &end);
+        rcu_read_unlock();
+        if (got == SYNC_REFUSED) {
             i += !end.mnt || vfs_ending_wait(&end) != 0;
             continue;
         }
         i++;
+        if (got == SYNC_PASSED) {
+            continue;
+        }
         rc = mount_write(m);
         answer = m == base && !m->dev ? rc : answer;
         vfs_leave_own(m);
@@ -6762,31 +6804,46 @@ int vfs_removal_waits(struct vfs_mount *mnt, void *dir, void *node, const char *
  * mount `arg` is under way. */
 static int given_idle(void *arg)
 {
-    return !((const struct vfs_mount *)arg)->giving;
+    return !*(const volatile int *)&((const struct vfs_mount *)arg)->giving;
+}
+
+/** Begin the write of what was given to `m` for the session `bit`: 1, 0 when
+ * the medium has the session's files by now, or -EAGAIN while another thread
+ * writes. */
+static int given_begin(struct vfs_mount *m, uint32_t bit)
+{
+    uint32_t flags = spin_lock_irqsave(&given_lock);
+    int rc = m->giving ? -EAGAIN : (m->given_by & bit) != 0;
+
+    if (rc == 1) {
+        m->giving = 1;
+        m->given_new = 0;
+    }
+    spin_unlock_irqrestore(&given_lock, flags);
+    return rc;
 }
 
 /** Put on the medium what was given to `m`, which the caller has entered, for
  * a removal of the session `bit`. The sessions that gave nothing since the
  * write began are let go; after a failure only the caller's own, so that each
- * other one is told by a write of its own. Under the big lock. */
+ * other one is told by a write of its own. One thread writes at a time, and the
+ * others wait for its end and look again. Sleeps. */
 static int given_write(struct vfs_mount *m, uint32_t bit)
 {
     uint32_t flags;
     int rc;
 
-    wq_wait_event_nointr(&given_wq, given_idle, m);
-    if ((m->given_by & bit) == 0) {
+    while ((rc = given_begin(m, bit)) == -EAGAIN) {
+        wq_wait_event_nointr(&given_wq, given_idle, m);
+    }
+    if (rc == 0) {
         return 0;
     }
-    m->giving = 1;
-    flags = spin_lock_irqsave(&given_lock);
-    m->given_new = 0;
-    spin_unlock_irqrestore(&given_lock, flags);
     rc = vfs_mount_gone(m) || !m->type->ops->give ? -EIO : m->type->ops->give(m);
     flags = spin_lock_irqsave(&given_lock);
     m->given_by &= m->given_new | (rc == 0 ? 0 : ~bit);
-    spin_unlock_irqrestore(&given_lock, flags);
     m->giving = 0;
+    spin_unlock_irqrestore(&given_lock, flags);
     wq_wake_all(&given_wq);
     return rc;
 }
@@ -6796,29 +6853,29 @@ int vfs_given_write(const struct vfs_mount *mnt)
     const struct vfs_mount *base = vfs_mount_base(mnt);
     uint32_t bit = given_bit();
     struct vfs_ending end;
-    int i = 0, err, rc = 0;
+    struct vfs_mount *m;
+    int i = 0, got, err, rc = 0;
 
-    bkl_enter();
     while (i < vfs_mount_slots()) {
-        struct vfs_mount *m = mount_slot(i);
-
-        if (given_other(m, base, bit)) {
-            if (vfs_enter_sync(m, &end) != 0) {
-                err = end.mnt ? vfs_ending_wait(&end) : 0; /* its unmount writes all there is */
-                if (err != 0) {
-                    rc = err;
-                    break;
-                }
-                i += !end.mnt;
-                continue;
+        rcu_read_lock();
+        m = mount_slot(i);
+        got = sync_enter(m, given_other(m, base, bit), &end);
+        rcu_read_unlock();
+        if (got == SYNC_REFUSED) {
+            err = end.mnt ? vfs_ending_wait(&end) : 0; /* its unmount writes all there is */
+            if (err != 0) {
+                return err;
             }
+            i += !end.mnt;
+            continue;
+        }
+        i++;
+        if (got == SYNC_ENTERED) {
             err = given_write(m, bit);
             rc = rc != 0 ? rc : err;
             vfs_leave_own(m);
         }
-        i++;
     }
-    bkl_exit();
     return rc;
 }
 
@@ -6848,24 +6905,10 @@ static int writeback_enter(int i, struct vfs_mount **m)
     return more;
 }
 
-/** The type's `writeback` of the entered mount `m`, 0 for a type with none,
- * under the big lock for a type whose files are not written without it. */
+/** The type's `writeback` of the entered mount `m`, 0 for a type with none. */
 static int type_writeback(struct vfs_mount *m, uint64_t before)
 {
-    int rc, big;
-
-    if (!m->type->ops->writeback) {
-        return 0;
-    }
-    big = !m->type->writes_unlocked && !bkl_held();
-    if (big) {
-        bkl_enter();
-    }
-    rc = m->type->ops->writeback(m, before);
-    if (big) {
-        bkl_exit();
-    }
-    return rc;
+    return m->type->ops->writeback ? m->type->ops->writeback(m, before) : 0;
 }
 
 void vfs_writeback_all(uint64_t before, uint64_t since)
@@ -10827,9 +10870,9 @@ static void set_mount_attrs(struct vfs_mount *m, uint32_t flags)
 {
     vfs_seq_begin();
     if (m->bind_of) {
-        mount_flags_set(m, ~0u, flags & (VFS_MS_MOUNT | VFS_MS_RDONLY));
+        vfs_mount_flags_set(m, ~0u, flags & (VFS_MS_MOUNT | VFS_MS_RDONLY));
     } else {
-        mount_flags_set(m, VFS_MS_MOUNT, flags);
+        vfs_mount_flags_set(m, VFS_MS_MOUNT, flags);
         m->mnt_rdonly = (flags & VFS_MS_RDONLY) != 0;
     }
     vfs_seq_end();
@@ -10889,7 +10932,7 @@ static int remount_held(struct vfs_mount *m, struct vfs_mount *named, uint32_t f
         return rc;
     }
     vfs_seq_begin();
-    mount_flags_set(m, VFS_MS_SUPER, flags);
+    mount_super_set(m, flags);
     if (named) {
         set_mount_attrs(named, flags);
     }
@@ -13710,11 +13753,10 @@ static int volume_held_up(const struct vfs_mount *base)
 }
 
 /** The next volume of the unmount `nr` that is `volume_held_up`, entered for a
- * sync (`vfs_enter_sync`), or NULL. Its number is taken back, so that each is
- * given once. Under the tree lock. */
+ * write of what it has (`enter_to_write`), or NULL. Its number is taken back,
+ * so that each is given once. Under the tree lock. */
 static struct vfs_mount *volume_to_write(uint32_t nr)
 {
-    struct vfs_ending end;
     int i;
 
     for (i = VFS_PERMANENT; i < mount_slots; i++) {
@@ -13722,7 +13764,7 @@ static struct vfs_mount *volume_to_write(uint32_t nr)
 
         if (base && base->taken_by == nr && volume_held_up(base)) {
             base->taken_by = 0;
-            if (vfs_enter_sync(base, &end) == 0) {
+            if (enter_to_write(base, 1) == VFS_ACTIVE) {
                 return base;
             }
         }
@@ -14492,7 +14534,6 @@ static int unmount_drained(struct vfs_mount *m, int spread)
         mount_count_add(waiters, 1);
         arch_atomic_xchg((volatile unsigned int *)(void *)&m->draining, 1);
         vfs_tree_unlock();
-        wq_wake_all(&unmounts_wq); /* who was refused meanwhile may enter */
         current_proc->wakeup_tick = w.end;
         while (!drained(&w)) {
             wq_wait_event_nointr(&drain_wq, drained, &w);

@@ -3106,7 +3106,7 @@ static int remount_writable(struct ext2_mount *em)
         if (rc > 0) {
             ext2_super_lock(em);
             em->mode = EXT2_MODE_RO;
-            em->mnt->flags |= VFS_MS_RDONLY;
+            vfs_mount_flags_set(em->mnt, VFS_MS_RDONLY, VFS_MS_RDONLY);
             ext2_super_unlock(em);
             rc = -EROFS;
         }
@@ -3139,30 +3139,27 @@ static int remount_writable(struct ext2_mount *em)
  * each change through in the caller's order, and its first write of a
  * bitmap holding a free's cleared bit `after`, or of a table block holding
  * a new inode whose bit is still dirty, would reach the device before the
- * blocks the order of writing back had it wait for. The flags change under
- * the big lock and `em->super`, beside the read-only flag a fault sets
- * (`ext2_writeback_error`, `ext2_mark_error`), before admission opens, so
+ * blocks the order of writing back had it wait for. The flags change in one
+ * step beside the read-only flag that a fault sets (`vfs_mount_flags_set`),
+ * under `em->super` and before admission opens, so
  * that every writer let in after the remount sees them. The caller has
  * closed the mount (`em_close`) and holds no file lock. 0, or the sync's
  * -errno, with the flags as they were.
  */
 static int remount_strictness(struct vfs_mount *mnt, struct ext2_mount *em, uint32_t flags)
 {
-    uint32_t strict = flags & (VFS_MS_SYNCHRONOUS | VFS_MS_DIRSYNC);
-    int big, rc;
+    int rc;
 
-    if (strict != 0 && !ext2_em_strict(em) && ext2_writes(em)) {
+    if ((flags & (VFS_MS_SYNCHRONOUS | VFS_MS_DIRSYNC)) && !ext2_em_strict(em) && ext2_writes(em)) {
         em_hold(em);
         rc = sync_by(mnt, 1);
         if (rc != 0) {
             return rc;
         }
     }
-    big = ext2_big_enter();
     ext2_super_lock(em);
-    mnt->flags = (mnt->flags & ~(VFS_MS_SYNCHRONOUS | VFS_MS_DIRSYNC)) | strict;
+    vfs_mount_flags_set(mnt, VFS_MS_SYNCHRONOUS | VFS_MS_DIRSYNC, flags);
     ext2_super_unlock(em);
-    ext2_big_exit(big);
     return 0;
 }
 
@@ -3533,13 +3530,10 @@ int ext2_em_strict(const struct ext2_mount *em)
 }
 
 /**
- * Take the big lock for what it still keeps when the caller runs without
- * it, as a writer of a file's data, a change of its attributes and an
- * operation on names do: the node table's walks and changes and the VFS's
- * flags of the mount. 1 when taken, for
- * `ext2_big_exit`, and 0 when the caller held it. The caller holds no
- * spinlock. A sleep lets the lock go and takes it back, as every holder's
- * does.
+ * Take the big lock for the forget of a mount's names (`remount_writable`)
+ * when the caller runs without it: 1 when taken, for `ext2_big_exit`, and 0
+ * when the caller held it. The caller holds no spinlock. A sleep lets the
+ * lock go and takes it back, as every holder's does.
  */
 int ext2_big_enter(void)
 {
@@ -4212,18 +4206,13 @@ int ext2_inode_times_later(struct ext2_mount *em, struct ext2_node *d)
  * changes (`ext2_writes`), and only a remount writable, which waits for them
  * and checks the volume, ends the stop (`remount_writable`); the batch's
  * writes accepted before are drained by the flusher, a sync or that
- * remount; and EXT2_ERRORS_PANIC stops the kernel, on any mount. A reader
- * without the big lock takes it, for the mount's flags. The caller holds no
- * buffer.
+ * remount; and EXT2_ERRORS_PANIC stops the kernel, on any mount. The caller
+ * holds no buffer.
  */
 void ext2_mark_error(struct ext2_mount *em)
 {
-    int big = !bkl_held();
     int stop;
 
-    if (big) {
-        bkl_enter();
-    }
     (void)ext2_state_change(em, EXT2_ERROR_FS, 0);
     ext2_super_lock(em);
     if (ext2_keeps_state(em) && sb_write(em, WRITE_DURABLE | WRITE_KIND(READ_QUIET)) != 0) {
@@ -4232,7 +4221,7 @@ void ext2_mark_error(struct ext2_mount *em)
     stop = em->mode == EXT2_MODE_RW && em->errors == EXT2_ERRORS_RO;
     if (stop) {
         em->mode = EXT2_MODE_STOPPED;
-        em->mnt->flags |= VFS_MS_RDONLY;
+        vfs_mount_flags_set(em->mnt, VFS_MS_RDONLY, VFS_MS_RDONLY);
     }
     ext2_super_unlock(em);
     if (em->errors == EXT2_ERRORS_PANIC) {
@@ -4240,9 +4229,6 @@ void ext2_mark_error(struct ext2_mount *em)
     }
     if (stop) {
         klog(KLOG_CRIT, "ext2", "error: remounting read-only");
-    }
-    if (big) {
-        bkl_exit();
     }
 }
 
