@@ -4718,8 +4718,8 @@ void i915_requests_unplug(struct drm_i915_private *i915);
 
 /** Take the device off the submission worker's list for good and wait until
  * the worker has left it, so that its record, registers and engines may go.
- * Before `i915_requests_unplug`, and without the GEM lock, which the worker's
- * visit may wait for. May sleep. */
+ * Before `i915_requests_unplug`, with the GEM lock, as an unbind has it, or
+ * without it: the worker's visit only tries that lock. May sleep. */
 void i915_requests_leave(struct drm_i915_private *i915);
 
 /** Hold back every submission to the device's engines while a reset reads
