@@ -389,8 +389,11 @@ static int sync_logged(struct ext2_mount *em, int *settle, int owner)
  * another file's: the commit that has the name then has the bytes first, as
  * Linux's `ext4_alloc_da_blocks` sees to. Waits for no write of them; without
  * such a page, and on a volume without a journal, it returns at once. The
- * caller holds no lock of `n` and no handle. 0, or the error of the first page
- * that could not be written, which the file's next `fsync` reports as well.
+ * caller may hold `n`'s lock, as a rename does, which each write takes again.
+ * It has no handle and is not admitted yet (`ext2_em_admit`), since each write
+ * is, and would wait at the gate of a remount that waits for the caller. 0, or
+ * the error of the first page that could not be written, which the file's next
+ * `fsync` reports as well.
  */
 int ext2_data_place(struct ext2_mount *em, struct ext2_node *n)
 {
