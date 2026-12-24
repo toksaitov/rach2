@@ -413,6 +413,9 @@ int block_request(block_device_t *d, int write, uint64_t lba, uint32_t count, vo
     return write ? d->write(d, lba, count, data) : d->read(d, lba, count, data);
 }
 
+#define SB          1024 /* the superblock's place on the volume */
+#define HAS_JOURNAL 4    /* the bit of its compatible features, at 92 */
+
 /* A volume at a moment the machine may stop. */
 struct shot {
     uint8_t *bytes;
@@ -428,6 +431,17 @@ static void *memory(unsigned long bytes)
         exit(1);
     }
     return p;
+}
+
+/** The mounted volume as a stop now would leave it, from malloc. */
+static uint8_t *disk_copy(void)
+{
+    uint8_t *v = memory(disk_bytes);
+
+    bcache_sync(&dev);
+    memcpy(v, disk, disk_bytes);
+    v[SB + 92] |= HAS_JOURNAL;
+    return v;
 }
 
 /* ---- the journal's model, in place of ext2_tx.c ---- */
@@ -466,9 +480,7 @@ static void tx_end_all(void)
     }
     tx_ended += changed;
     if (changed && shots_of && tx_ended % shots_of == 0 && shot_count < SHOTS) {
-        bcache_sync(&dev);
-        shots[shot_count].bytes = memory(disk_bytes);
-        memcpy(shots[shot_count++].bytes, disk, disk_bytes);
+        shots[shot_count++].bytes = disk_copy();
     }
     tx.loose = 0;
     tx.used = 0;
@@ -618,8 +630,6 @@ static void wr32(uint8_t *p, uint32_t v)
     p[2] = (uint8_t)(v >> 16);
     p[3] = (uint8_t)(v >> 24);
 }
-
-#define SB 1024 /* the superblock's place */
 
 /** The block size of the volume `v`. */
 static uint32_t v_block(const uint8_t *v)
@@ -910,7 +920,8 @@ static int volume_mount(const uint8_t *v, int end)
 
     records[0] = 0;
     memcpy(disk, v, disk_bytes);
-    disk[SB + 58] |= 1; /* a journal's volume is not checked at a mount */
+    disk[SB + 58] |= 1;                     /* a journal's volume is not checked */
+    disk[SB + 92] &= (uint8_t)~HAS_JOURNAL; /* the journal here is the model */
     if (bcache_invalidate(&dev) != 0) {
         k_panic("the cache did not empty");
     }
@@ -956,6 +967,7 @@ static void volume_unmount(void)
     OPS->put(&mnt, mnt.root);
     OPS->unmount(&mnt);
     bcache_sync(&dev);
+    disk[SB + 92] |= HAS_JOURNAL;
     em = 0;
 }
 
@@ -1254,7 +1266,7 @@ static uint8_t *volume_stopped(const uint8_t *made)
 {
     struct file files[FILES + 1];
     char name[16];
-    uint8_t *v = memory(disk_bytes);
+    uint8_t *v;
     int i, listed, rc = volume_mount(made, 1);
 
     for (i = 0; i <= FILES; i++) {
@@ -1267,7 +1279,7 @@ static uint8_t *volume_stopped(const uint8_t *made)
         }
     }
     check(rc == 0 && named_right(files, FILES + 1, &listed), "a stopped volume was not made");
-    memcpy(v, disk, disk_bytes);
+    v = disk_copy();
     for (i = 0; i <= FILES; i++) {
         file_close(&files[i]);
     }
@@ -1360,8 +1372,7 @@ static void full_rows(void)
     rc = file_unlink(&files[10]) | file_halve(&files[11]);
     check(rc == 0 && named_right(files, 300, &listed) && listed == 36,
           "a place given back is taken again: %d are listed", listed);
-    v = memory(disk_bytes);
-    memcpy(v, disk, disk_bytes);
+    v = disk_copy();
     for (i = 0; i < 300; i++) {
         if (files[i].is != F_FREED) {
             file_close(&files[i]);
@@ -1380,7 +1391,7 @@ static void full_rows(void)
 static void sums_rows(void)
 {
     uint8_t *made = volume_make(4096, "orphan_file,metadata_csum", 2, 12);
-    uint8_t *v = memory(disk_bytes);
+    uint8_t *v;
     static char said[16384];
     struct file f;
     int rc, listed;
@@ -1392,7 +1403,7 @@ static void sums_rows(void)
     tx_settle();
     f.is = F_HALF;
     check(rc == 0 && named_right(&f, 1, &listed) && listed == 0, "a note with a checksum: %d", rc);
-    memcpy(v, disk, disk_bytes);
+    v = disk_copy();
     file_close(&f);
     volume_unmount();
 
