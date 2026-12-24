@@ -194,9 +194,10 @@ too.
 A
 .Ql kthread
 line counts a kernel thread's own holds, those it takes outside any
-interrupt or exception it is in: its first hold, its holds after each
-sleep or idle wait, and those it takes in its code; they count there
-alone, not under
+interrupt or exception it is in: those it takes in its code, and those it
+takes back after a sleep or an idle wait it began with the lock; a thread
+starts without the lock and has no line while it takes none.
+They count there alone, not under
 .Ql take
 or
 .Ql vector 0
@@ -483,22 +484,24 @@ for it.
 .Ql lock
 is the tick's take of the big lock, its try and any wait, counted only on
 a tick that took the lock; a try that failed is counted in no row.
-Only the boot processor's tick tries, while a service that needs the lock
-has work, and it waits at its fourth failed try in a row.
+Only the boot processor's tick tries, while log records kept for a holder
+of the lock wait, and it waits at its fourth failed try in a row.
 The rows after it are the tick's part under the lock and the kernel's
 services, of which
 .Ql held
 tells the calls that ran under it:
 .Ql load ,
 the timers of the load average, of the samples of the pressure and of the
-watch over free memory, on whatever processor each runs, the first of them
-without the lock; the kernel's other services, from
+watch over free memory, on whatever processor each runs, without the lock;
+.Ql platform ,
+the ATA drives' waits, by the boot processor's tick while a transfer is under
+way, and the timers of the watchdog and of a touchpad, all without the lock,
+and that of the PS/2 keyboard's commands, with it; the kernel's other
+services, from
 .Ql netdev
 to
 .Ql console ,
-all but
-.Ql platform ,
-the ATA drives, by a timer of each, of which those of the network but
+by a timer of each, of which those of the network but
 .Ql netconsole ,
 and the wireless card's, run without the lock; and
 .Ql klog ,
