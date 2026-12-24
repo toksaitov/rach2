@@ -144,7 +144,9 @@ struct bbuf {
                                  * stands for all it has */
     uint32_t checked;           /* the sectors whose content the file system has
                                  * found sound since they were read, for its
-                                 * use; clear in a buffer just given a block */
+                                 * use; clear in a buffer just given a block.
+                                 * The bits from 16 on are the file system's
+                                 * alone, and say nothing without a sector's */
     void *journal;              /* the journal's record of its blocks, for
                                  * its use; while it is set the buffer keeps
                                  * its block */
