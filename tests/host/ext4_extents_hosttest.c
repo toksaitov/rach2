@@ -2170,6 +2170,10 @@ static int failure_judge(struct ext2_node **held, int which, int kind, int k, co
     return 1;
 }
 
+/* More than any change of `failing` has: a release of 60 blocks asks some 200
+ * leaves, three for each block. */
+#define MOST_FAILURES 400
+
 /** Each failure of each change of `failing`. */
 static void failures_rows(void)
 {
@@ -2187,10 +2191,10 @@ static void failures_rows(void)
     memcpy(was, &table, sizeof(table));
     for (which = 0; which < 5; which++) {
         for (kind = 0; kind < 4; kind++) {
-            for (k = 0; k < 200 && failure_judge(&n, which, kind, k, kept); k++) {
+            for (k = 0; k < MOST_FAILURES && failure_judge(&n, which, kind, k, kept); k++) {
                 memcpy(&table, was, sizeof(table));
             }
-            check(k < 200, "%s: failures without end", failing[which]);
+            check(k < MOST_FAILURES, "%s: failures without end", failing[which]);
             printf("%s: %d failures of kind %d\n", failing[which], k, kind);
             memcpy(&table, was, sizeof(table));
         }
