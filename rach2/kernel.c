@@ -2289,15 +2289,31 @@ static int root_flush(void)
  * fails, the flag's state on the medium is unknown. The cache page can be
  * clean if the write succeeded and the flush failed.
  *
- * A check owed or a node this mount left without a name keeps the flag
- * set; both are asked of memory before anything reads the root, so that a
- * disk that no longer reads cannot panic the shutdown there, and the cache
- * is flushed for what it can still write.
+ * No page of the root may change from the first flush on, or the disk could
+ * read clean without the change. So the root's namespace lock is taken first
+ * and never given back (`krffs_root_keep`), with scheduling still on, since
+ * the holder must run to let it go. It stops, on every processor:
  *
- * A change still under way on the root, whose writer holds the root's
- * namespace lock (`krffs_root_busy`) and sleeps with scheduling now
- * off, keeps the flag set too: its writes stop where a power cut would
- * stop them, and only the next mount's repair finishes them.
+ * - a write, a truncation, a change of attributes and every change of a name,
+ *   which take it before they touch a page; the write-back of a shared
+ *   mapping is such a write;
+ * - the last put of a file without a name, which takes it to free the node. One
+ *   that waits has left its node in the count of those without a name, and the
+ *   flag then stays set.
+ *
+ * The flusher, reclaim and an eviction do not take it. They write only pages
+ * that are dirty already, and each page they write is pinned until its write
+ * has ended, so a flush that waits for the pins (`root_flush`) leaves no page
+ * dirty and none in flight, and with the lock kept none becomes dirty after.
+ *
+ * A change still under way after SHUTDOWN_WRITERS_MS keeps the flag set: its
+ * writes stop where a power cut would stop them, and only the next mount's
+ * repair finishes them. The debug shell, with scheduling off, waits for none.
+ *
+ * A check owed or a node this mount left without a name keeps the flag
+ * set; both are asked of memory, once the lock is had, before anything reads
+ * the root, so that a disk that no longer reads cannot panic the shutdown
+ * there, and the cache is flushed for what it can still write.
  *
  * The root's mode is read through the page cache (`pc_copy_out`) before
  * either flush, so that a page that cannot be read or given a frame is an
@@ -2314,11 +2330,9 @@ static int krffs_disk_mark_clean(void)
     if (!_krffs_on_disk) {
         return -1;
     }
-    if (krffs_root_check_owed() || krffs_root_has_orphans() || krffs_root_busy()) {
-        klog(KLOG_WARN, "krffs", "%s; image stays dirty",
-             krffs_root_check_owed()    ? "check owed"
-             : krffs_root_has_orphans() ? "nodes without a name"
-                                        : "a change is under way");
+    if (!krffs_root_keep(tick_count() +
+                         (sched_is_enabled() ? MS_TO_TICKS(SHUTDOWN_WRITERS_MS) : 0))) {
+        klog(KLOG_WARN, "krffs", "a change is under way; image stays dirty");
         (void)pc_sync();
         return -1;
     }
@@ -2492,31 +2506,31 @@ static void shutdown_others(uint64_t deadline)
  * it waits for, and only that process can let it go: a shutdown that waited for
  * it with scheduling off would wait for ever on an idle machine.
  *
- * The big lock is taken next and kept to the end where the root is a KRFFS,
- * around its clean mark, and on a machine with a virtio console, whose ports
- * only it guards; the page cache, the USB stack, netconsole, the cards and the
- * virtio disks have locks of their own. It is taken while the scheduler runs,
- * since a holder that waits would never let it go after. Scheduling is disabled
- * then, so that nothing else runs on this processor: the timer does not switch
- * away from a system call (`in_syscall`), and `sched_disable` covers the debug
- * shell and the kernel threads, where it would. Between the unmount and
- * `sched_disable` only the wait for the USB thread's pass to end sleeps
- * (`usb_thread_park`), after which nothing serves a stick; without a root on a
- * disk to unmount, the page cache is flushed before it as well, so that what a
- * stick is still owed reaches it.
+ * A KRFFS root on a disk is then flushed and its dirty-mount flag cleared
+ * (`krffs_disk_mark_clean`), with scheduling on for the same reason and its
+ * namespace lock kept from there on, so that no write lands between the flush
+ * and the clear, nor after. The clean-unmount line is printed only when the
+ * flag was cleared: a failure has already said why, and a line printed either
+ * way would be one no test could trust. On any other machine the page cache is
+ * flushed at the end. A failed flush does not keep the machine from stopping,
+ * since an unwritable disk would otherwise make a machine that cannot be
+ * stopped; it leaves the flag's state on the medium unknown, since a write that
+ * failed on a later sector, or a flush that failed after the write, may still
+ * have put the cleared flag on the medium, so the next boot may or may not ask
+ * for `fsck.krffs`.
  *
- * A KRFFS root on a disk is flushed and its dirty-mount flag cleared
- * (`krffs_disk_mark_clean`), and the clean-unmount line is printed only when
- * the flag was cleared: a failure has already said why, and a line printed
- * either way would be one no test could trust. That flush passes over a page
- * another process is writing instead of waiting for it, and runs with
- * scheduling off, so that no write lands between it and the clear. On any
- * other machine the page cache is flushed. A failed flush does not keep the
- * machine from stopping, since an unwritable disk would otherwise make a
- * machine that cannot be stopped; it leaves the flag's state on the medium
- * unknown, since a write that failed on a later sector, or a flush that failed
- * after the write, may still have put the cleared flag on the medium, so the
- * next boot may or may not ask for `fsck.krffs`.
+ * Scheduling is disabled then, so that nothing else runs on this processor:
+ * the timer does not switch away from a system call (`in_syscall`), and
+ * `sched_disable` covers the debug shell and the kernel threads, where it
+ * would. Between the unmount and `sched_disable` only three waits sleep: for
+ * the USB thread's pass to end (`usb_thread_park`), after which nothing serves
+ * a stick, and for a bind, a removal or the work of a virtio disk or a virtio
+ * console under way (`virtio_blk_park`, `virtio_console_park`), after which
+ * none begins, so that the last steps find their devices as they are. Without a
+ * root on a disk to unmount, the page cache is flushed before them as well, so
+ * that what a stick is still owed reaches it. What the last steps touch, the
+ * page cache, the USB stack, netconsole, the cards and the virtio devices, has
+ * locks of its own, and no step takes the big lock.
  *
  * The goodbye line is a log record and not a console line, so that it reaches
  * the serial port, the ring and netconsole, and the screen too on a boot that
@@ -2563,8 +2577,8 @@ void kernel_shutdown(int how)
                  image_host->source);
         }
     }
-    if (!root || virtio_console_present()) {
-        bkl_enter();
+    if (_krffs_on_disk && krffs_disk_mark_clean() == 0) {
+        klog(KLOG_INFO, "shutdown", "clean unmount: dirty-mount flag cleared");
     }
     if (!_krffs_on_disk && !root) {
         (void)pc_sync();

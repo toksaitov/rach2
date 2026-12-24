@@ -882,8 +882,9 @@ struct vfs_mount {
     uint64_t max_bytes;
     /* The error of the first failed write, 0 for none: the latch that
      * keeps the mount read-only for the rest of its life, which a remount
-     * read-write refuses. A sync reports errors through `wb_err`. Set under
-     * the table's lock with the flag (`vfs_mount_stop`). */
+     * read-write refuses. A sync reports errors through `wb_err`. Of a base
+     * mount alone, for its binds too; set in one step with the read-only flag
+     * (`vfs_mount_stop`), and read as a word with no lock. */
     int write_error;
     /* On a base mount, how often a fault made it read-only (`vfs_mount_stop`),
      * by which a remount finds one that came while it ran. Under the table's
@@ -1803,6 +1804,13 @@ void vfs_ns_unlock(struct vfs_mount *mnt);
  */
 void vfs_ns_keep(struct vfs_mount *mnt);
 
+/** Take the namespace lock of `mnt` to keep it until the machine stops, for a
+ * shutdown, waiting for it until the tick `until`, not 0: 0 with the lock kept,
+ * which nobody has again, or -EBUSY. The lock checker is told that it was given
+ * back, since the locks a stopping machine takes under it say nothing of
+ * their order elsewhere. */
+int vfs_ns_keep_until(struct vfs_mount *mnt, uint64_t until);
+
 /** Whether a program serves the file system of `mnt`, as FUSE's: a call of its
  * type may wait for ever, and only for SIGKILL, so no lock that others need is
  * held across one. */
@@ -2307,13 +2315,16 @@ int vfs_remount_walked(struct vfs_mount *m, uint32_t flags, const char *options,
  * device records this one once for the syncs to report (`vfs_wb_err_set`),
  * however many binds show it, so that a sync between two records does not
  * report one failure twice. The buffer cache calls it for a failed write or
- * flush (`bcache_flush`) and for a device that has gone. It finds the mounts in
- * a read section of RCU, and may sleep at its end (`vfs_seq_end`).
+ * flush (`bcache_flush`) and for a device that has gone. It needs no lock, and
+ * the caller may hold the cache's: it does not sleep, since the end of its
+ * change (`vfs_seq_end`) writes back only what an outer change of the thread's
+ * put off, and leaves that to the outer one's end.
  */
 void vfs_device_failed(block_device_t *dev, uint64_t lba, int rc);
 
-/** Change the flags `mask` of the mount `m` to those of `flags`, in one step
- * beside every other change of them. Does not sleep. */
+/** Change the flags `mask` of `m`, a word that a failed write, a halt, a
+ * remount and a fault of the volume each change a part of, to those of `flags`
+ * in one step beside every other change of them. Does not sleep. */
 void vfs_mount_flags_set(struct vfs_mount *m, uint32_t mask, uint32_t flags);
 
 /** Have a fault make the file system of the base mount `base` read-only, as

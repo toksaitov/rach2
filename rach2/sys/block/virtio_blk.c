@@ -24,6 +24,7 @@
 #include "../mm/paging.h"
 #include "../proc/mutex.h"
 #include "../proc/percpu.h"
+#include "../proc/sched.h"
 #include "../proc/smp.h"
 #include "../proc/work.h"
 #include "../timer.h"
@@ -1254,10 +1255,14 @@ static void vblk_kill(struct vblk *vb, const char *why)
 }
 
 /**
- * Whether anything still holds `vb`'s disk: a node open, a claim of a mount or
- * an area of swap, a request the device may answer, or a mount, a loop device
- * or a held or dirty block of the buffer cache on one of its views, as
- * `usbdisk_holds` counts a stick's.
+ * Whether anything still holds `vb`'s disk, whose device has gone: a node open,
+ * a claim of a mount or an area of swap, a mount, a loop device or a held or
+ * dirty block of the buffer cache on one of its views, or a request the device
+ * may answer, as `usbdisk_holds` counts a stick's. Each is looked at only once
+ * what could begin it anew was seen to have ended: nothing opens or claims a
+ * disk withdrawn, a claim ends after its mount has its record, a buffer is read
+ * or written for one of those, and a request is made for a buffer or an open.
+ * So no holder passes from a count not yet read to one already read.
  */
 static int vblk_disk_held(struct vblk *vb)
 {
@@ -1267,7 +1272,9 @@ static int vblk_disk_held(struct vblk *vb)
     if (!d) {
         return 0;
     }
-    held = disk_holds(d) + block_device_holds(&vb->bdev);
+    if (disk_holds(d)) {
+        return 1;
+    }
     for (k = -1; k < d->table.count; k++) {
         block_device_t *view = k < 0 ? &d->whole.part.device : &d->views[k].part.device;
 
@@ -1407,7 +1414,11 @@ static void vblk_work_run(struct work *work)
 
 void virtio_blk_park(void)
 {
-    mutex_lock(&vblk_mutex);
+    if (sched_is_enabled()) {
+        mutex_lock(&vblk_mutex);
+    } else {
+        (void)mutex_trylock(&vblk_mutex); /* a holder never runs again */
+    }
 }
 
 /**

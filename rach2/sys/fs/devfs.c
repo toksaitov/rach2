@@ -1263,7 +1263,7 @@ static int32_t loopctl_write(fd_entry_t *entry, const char __user *buffer, uint3
  * or of the loop devices. */
 static const struct file_ops loop_ops = {
     loop_node_read, loop_node_write, dev_poll, loop_node_ioctl, loop_node_close, NULL,
-    NULL,           DISK_FREE};
+    NULL,           DEV_PLACED};
 
 /** write of /dev/framefail: the count its first 16 bytes begin with arms
  * the test switch of the frame allocator (`paging_framefail_arm`). Returns
@@ -1306,7 +1306,7 @@ static int32_t loopctl_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
 }
 
 static const struct file_ops loopctl_ops = {dev_eof_read, loopctl_write, dev_poll, loopctl_ioctl,
-                                            NULL,         NULL,          NULL,     DISK_FREE};
+                                            NULL,         NULL,          NULL,     DEV_FREE};
 
 /* /dev/mem's size: the physical addresses 32 bits reach; and the first
  * megabyte, which it reaches whoever owns it, firmware's tables among it. */
@@ -2109,16 +2109,16 @@ static const struct file_ops rfkill_ops = {rfkill_read,  rfkill_write, rfkill_po
                                            rfkill_close, NULL,         NULL,        DEV_FREE};
 
 static const struct file_ops grubcore_ops = {
-    dev_grubcore_read, dev_grubcore_write, dev_poll, dev_ioctl, raw_close, NULL, NULL, DISK_FREE};
+    dev_grubcore_read, dev_grubcore_write, dev_poll, dev_ioctl, raw_close, NULL, NULL, DEV_PLACED};
 static const struct file_ops bootpart_ops = {
-    dev_bootpart_read, dev_bootpart_write, dev_poll, dev_ioctl, raw_close, NULL, NULL, DISK_FREE};
+    dev_bootpart_read, dev_bootpart_write, dev_poll, dev_ioctl, raw_close, NULL, NULL, DEV_PLACED};
 /* /dev/kmsg's are kmsg.c's. */
 static const struct file_ops kmsg_ops = {kmsg_read,  kmsg_write, kmsg_poll,   kmsg_ioctl,
                                          kmsg_close, NULL,       kmsg_llseek, DEV_FREE};
 static const struct file_ops bootlog_ops = {
-    dev_bootlog_read, dev_sink_write, dev_poll, dev_ioctl, NULL, NULL, NULL, 0};
+    dev_bootlog_read, dev_sink_write, dev_poll, dev_notty_ioctl, NULL, NULL, NULL, DEV_PLACED};
 static const struct file_ops diskwin_ops = {dev_disk_read, dev_disk_write, dev_poll, dev_ioctl,
-                                            raw_close,     NULL,           NULL,     DISK_FREE};
+                                            raw_close,     NULL,           NULL,     DEV_PLACED};
 
 /** Whether `dev` is a raw window a write may reach, for the writer
  * reservation: the whole disks and the two boot windows in every build, the
@@ -2809,14 +2809,12 @@ int devfs_opens_unlocked(const char *name)
     int unlocked;
 
     if (dev) {
-        return !dev->ops || dev->ops == &null_ops || dev->ops == &zero_ops ||
-               dev->ops == &full_ops || dev->ops == &rand_ops || dev->ops == &evdev_ops ||
-               dev->ops == &loop_ops || dev->ops == &loopctl_ops || raw_window_of(dev);
+        return !dev->ops || (dev->ops->flags & FILE_OPS_OPENS_UNLOCKED) != 0;
     }
     if (!dev_find(name, &f)) {
         return 0;
     }
-    unlocked = f.lock == DEV_DISK || (f.dev->ops && (f.dev->ops->flags & FILE_OPS_OPENS_UNLOCKED));
+    unlocked = f.lock == DEV_DISK || !f.dev->ops || (f.dev->ops->flags & FILE_OPS_OPENS_UNLOCKED);
     dev_found_end(&f);
     return unlocked;
 }

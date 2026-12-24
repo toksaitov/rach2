@@ -1214,6 +1214,19 @@ void vfs_ns_keep(struct vfs_mount *mnt)
 #endif
 }
 
+int vfs_ns_keep_until(struct vfs_mount *mnt, uint64_t until)
+{
+    struct sleep_lock *ns = &mount_base(mnt)->ns;
+
+    if (sleep_lock_take_until(ns, until) != 0) {
+        return -EBUSY;
+    }
+#ifdef RACH2_LOCKDEP
+    lockdep_release(&ns->dep, (uintptr_t)(const char *)__builtin_return_address(0));
+#endif
+    return 0;
+}
+
 /* The permission the resolver checks. */
 
 /** Read only the mode, the owner IDs and the flags the walk and a change of a
@@ -10167,17 +10180,17 @@ int vfs_do_mount(const char *source, const char *target, const char *type, uint3
     ask.canon = pages + VFS_PATH_MAX;
     ask.making = 0;
     ask.sourced = 0;
+    ask.dev = NULL;
     ask.claim = -1;
     big = mount_big(ask.type);
-    rc = mount_claim(&ask);
-    if (rc == 0) {
-        do {
-            vfs_walk_keeps_back(keeps);
-            rc = mount_new(&ask, &kept);
-            fd_unkeep(kept);
-            kept = NULL;
-        } while (rc == 1 && (rc = walk_again(&ask.making, &lost, &big)) == 1);
-        devfs_window_release(ask.dev, ask.claim);
+    do {
+        rc = mount_new(&ask, &kept);
+        fd_unkeep(kept);
+        kept = NULL;
+    } while (rc == 1 && (rc = walk_again(&ask.making, &lost)) == 1);
+    devfs_window_release(ask.dev, ask.claim);
+    if (big) {
+        bkl_exit();
     }
     kfree(pages);
     return rc;

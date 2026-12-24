@@ -2962,9 +2962,13 @@ void virtio_console_thread_start(void)
 }
 #endif
 
-int virtio_console_present(void)
+void virtio_console_park(void)
 {
-    return *(struct vcon *const volatile *)&vcon_list != 0;
+    if (sched_is_enabled()) {
+        mutex_lock(&vcon_mutex);
+    } else {
+        (void)mutex_trylock(&vcon_mutex); /* a holder never runs again */
+    }
 }
 
 void virtio_console_shutdown(void)

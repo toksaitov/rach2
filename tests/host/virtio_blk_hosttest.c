@@ -146,6 +146,13 @@ int kirq_enabled(void)
 void smp_service(void)
 {}
 
+static int sched_on = 1;
+
+int sched_is_enabled(void)
+{
+    return sched_on;
+}
+
 uint64_t rtc_ticks_now(void)
 {
     return ticks;
@@ -281,6 +288,14 @@ struct disk *disk_register(block_device_t *dev, const char *transport, int locat
     check(identify[27] == 0x2020 && identify[46] == 0x2020, "the model words are spaces");
     registered++;
     return d;
+}
+
+/* The claims of mounts and areas of swap on the first disk. */
+static int claims;
+
+int disk_holds(const struct disk *d)
+{
+    return d->opens + (d == &disks[0] ? claims : 0);
 }
 
 /** Hide the disk that has gone, as the registry does. */
@@ -927,6 +942,7 @@ static void model_reset(int n)
     host_cpu = 0;
     mounts = 0;
     cached_blocks = 0;
+    claims = 0;
     (void)work_cancel(&vblk_work);
     vblk_mutex.owner = 0; /* a shutdown keeps it */
     log_clear();
@@ -1496,8 +1512,8 @@ static void removal(void)
 }
 
 /**
- * A disk that is open, mounted or has blocks in the buffer cache when its
- * device is removed stays, answering EIO, and is let go once its last
+ * A disk that is open, mounted, claimed or has blocks in the buffer cache
+ * when its device is removed stays, answering EIO, and is let go once its last
  * holder is, by the driver's work, which looks again and again until then.
  */
 static void held_removal(void)
@@ -1506,7 +1522,7 @@ static void held_removal(void)
     struct model *m = &models[0];
     int was, k;
 
-    for (k = 0; k < 3; k++) {
+    for (k = 0; k < 4; k++) {
         model_reset(2);
         ndevs = 1;
         (void)virtio_blk_init();
@@ -1514,6 +1530,7 @@ static void held_removal(void)
         disks[0].opens = k == 0;
         mounts = k == 1;
         cached_blocks = k == 2;
+        claims = k == 3;
         was = released;
         m->dev.removed(&m->dev);
         check(released == was && !disks[0].released && !disks[0].present && vblks[0].used,
@@ -1528,6 +1545,7 @@ static void held_removal(void)
         disks[0].opens = 0;
         mounts = 0;
         cached_blocks = 0;
+        claims = 0;
         works_pass();
         check(released == was, "the work comes at its time");
         work_later();
@@ -1535,7 +1553,8 @@ static void held_removal(void)
                   logged("disk0: released"),
               k == 0   ? "the close of its last descriptor lets the disk go"
               : k == 1 ? "its unmount lets the disk go"
-                       : "its last cached block lets the disk go");
+              : k == 2 ? "its last cached block lets the disk go"
+                       : "the end of the last claim on it lets the disk go");
         work_later();
         check(released == was + 1 && !work_pending(&vblk_work), "once, and the work is over");
         check(probe_fn(&models[1].dev) == 0 && vblks[0].dev == &models[1].dev && disks[0].present &&
@@ -1680,9 +1699,13 @@ static void shutdown(void)
     (void)disk0()->submit(disk0(), &r[0]);
     model_irq(m);
     check(disk0()->unflushed && m->flushes == 0, "a disk is marked unflushed at the stop");
+    vblk_mutex.owner = 1; /* a thread stopped inside a bind */
+    sched_on = 0;
+    virtio_blk_park();
+    sched_on = 1;
     virtio_blk_shutdown();
     check(m->flushes == 1 && m->dirty == 0 && !disk0()->unflushed && m->status == 0,
-          "the shutdown flushes its cache before the reset");
+          "the debug shell's shutdown waits for no thread and flushes its cache before the reset");
 
     model_reset(2);
     (void)virtio_blk_init();

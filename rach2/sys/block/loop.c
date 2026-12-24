@@ -405,34 +405,6 @@ block_device_t *loop_mount_hold(int index)
 }
 
 /**
- * Follow a node that moved, which is what a KRFFS relocation does to one.
- *
- * An attachment names its file by its mount and its node, and the VFS owns
- * the sweep over every other holder; this is the loop devices' part of it.
- * Only the memory root uses node pointers as open handles. Mounted KRFFS
- * retains its open record when the node moves.
- */
-void loop_repoint(struct vfs_mount *mnt, const void *from, void *to)
-{
-    uint32_t flags;
-    int i;
-
-    flags = spin_lock_irqsave(&loop_lock);
-    for (i = 0; i < LOOP_DEVICES; i++) {
-        if (loops[i].mnt != mnt) {
-            continue;
-        }
-        if (loops[i].node == from) {
-            loops[i].node = to;
-        }
-        if (mnt->type == &vfs_krffs_type && loops[i].handle == from) {
-            loops[i].handle = to;
-        }
-    }
-    spin_unlock_irqrestore(&loop_lock, flags);
-}
-
-/**
  * Whether the file `node` of `mnt` backs a loop device. A caller with an
  * open handle asks with its node (`handle_node` in vfs.c), since another
  * open of the same file has a handle of its own.
@@ -1076,10 +1048,7 @@ static int loop_attach_from(int index, const char *path, const struct open_file 
 
 int loop_attach(int index, const char *path, int writable)
 {
-    int how = vfs_names_lock(), rc = loop_attach_from(index, path, NULL, writable, 0);
-
-    vfs_names_unlock(how);
-    return rc;
+    return loop_attach_from(index, path, NULL, writable, 0);
 }
 
 void loop_rename(int index, const char *path)
@@ -1224,24 +1193,6 @@ static int word_is(const char *line, const char *word)
     return 1;
 }
 
-/** `loop_attach` of the file at `path` for a command, or with `path` NULL
- * `loop_detach`, under the big lock, which is still what one attachment or
- * detachment of a device has against another and against its node's opens,
- * ioctls and mounts. */
-static int loop_command(int index, const char *path, int writable)
-{
-    int big = !bkl_held(), rc;
-
-    if (big) {
-        bkl_enter();
-    }
-    rc = path ? loop_attach(index, path, writable) : loop_detach(index);
-    if (big) {
-        bkl_exit();
-    }
-    return rc;
-}
-
 /**
  * A line and not a structure, because a line is what a shell can send.
  */
@@ -1298,7 +1249,7 @@ int loop_control_write(const char *buffer, uint32_t count)
         if (*path != '/') {
             return -EINVAL; /* an absolute path, since the device has no cwd */
         }
-        return loop_command(index, path, writable);
+        return loop_attach(index, path, writable);
     }
     if (word_is(word, "detach ")) {
         char *arg = word + 7;
@@ -1310,7 +1261,7 @@ int loop_control_write(const char *buffer, uint32_t count)
         if (index < 0 || *arg != '\0') {
             return -EINVAL; /* `detach N` and nothing after it */
         }
-        return loop_command(index, NULL, 0);
+        return loop_detach(index);
     }
     return -EINVAL;
 }

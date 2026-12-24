@@ -44,7 +44,8 @@ void virtio_blk_start(void);
  * Wait until a probe, a removal or the disks' work under way has ended, and
  * keep every later one out for good, for `virtio_blk_shutdown`, which runs
  * where nothing can sleep. Called once by `kernel_shutdown`, while the
- * scheduler runs. The disks still take commands after it.
+ * scheduler runs, or from the debug shell with it off, where a thread stopped
+ * inside is not waited for. The disks still take commands after it.
  */
 void virtio_blk_park(void);
 

@@ -10033,9 +10033,10 @@ static long lseek_call(isr_params_t *params, fd_entry_t *entry)
  * whose seek changes the offset alone, under the description's lock
  * (`seek_listing`); a device, a disk or a loop device among them, whose seek
  * changes the position a transfer uses, under the description's lock that the
- * transfer holds, or lands at 0; and any descriptor the call refuses without
- * looking at its object, an O_PATH one, a pipe, a socket or a terminal among
- * them. The framebuffer and every other seek of a file or a directory take it.
+ * transfer holds, reads its size in one word, or lands at 0; the framebuffer,
+ * likewise; and any descriptor the call refuses without looking at its object,
+ * an O_PATH one, a pipe, a socket or a terminal among them. Every other seek of
+ * a file or a directory takes it.
  */
 static int seek_unlocked(fd_entry_t *e, int whence)
 {
@@ -10051,7 +10052,7 @@ static int seek_unlocked(fd_entry_t *e, int whence)
     if (e->type == FD_TYPE_DIR) {
         return file_vfs_unlocked(e);
     }
-    return e->type != FD_TYPE_FRAMEBUFFER;
+    return 1;
 }
 
 /** lseek(2): `lseek_call`, under the big lock for a descriptor that

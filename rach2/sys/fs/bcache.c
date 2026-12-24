@@ -1742,19 +1742,6 @@ static int sync_leaves(const struct bbuf *b, const struct sync_scope *scope)
 }
 
 /**
- * Record a failed write or flush of `dev` at sector `lba` against its mounts,
- * which go read-only (`vfs_device_failed`), with `wb_lock` given up meanwhile,
- * since the end of the change may sleep in a write-back a file system put off.
- */
-static void device_failed(block_device_t *dev, uint64_t lba, int rc)
-{
-    int held = wb_out();
-
-    vfs_device_failed(dev, lba, rc);
-    wb_back(held);
-}
-
-/**
  * Mark `dev` as failed in a write, and with it `b`, the first buffer of the
  * request that failed, or NULL for a flush, under `cache_spin`, since a
  * release reads both (`write_barred`); `wb_lock` is held.

@@ -471,7 +471,7 @@ static void reset(void)
     defer_head = defer_tail = defer_lost = 0;
     defer_skip = 0;
     klog_owner = klog_users = klog_keeper = 0;
-    pauses = resumes = delays = 0;
+    delays = 0;
     ring_lock = 0;
     for (i = 0; i < KLOG_DEFER_MAX; i++) {
         defer_whole[i] = 0;

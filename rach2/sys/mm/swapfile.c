@@ -626,13 +626,11 @@ static int area_of(const struct vfs_ref *ref, const struct vfs_stat *st)
  */
 static int take_path(struct swap_file *sf, const char *path, uint64_t *bytes)
 {
-    int how = vfs_names_lock();
     struct vfs_ref ref;
     struct vfs_stat st;
     int rc = vfs_resolve(0, path, 0, &ref, 0, 0);
 
     if (rc != 0) {
-        vfs_names_unlock(how);
         return rc;
     }
     vfs_node_lock(&ref);
@@ -648,7 +646,6 @@ static int take_path(struct swap_file *sf, const char *path, uint64_t *bytes)
     } else if (rc == 0 && (st.mode & 0170000u) != 0100000u) {
         rc = -EINVAL;
     } else if (rc == 0) {
-        vfs_names_unlock(how);
         rc = take_file(sf, &ref);
         if (rc == 0) {
             vfs_leave(ref.mnt); /* the open keeps the mount; the node's hold moved to it */
@@ -656,11 +653,9 @@ static int take_path(struct swap_file *sf, const char *path, uint64_t *bytes)
             *bytes = st.size;
             return 0;
         }
-        how = vfs_names_lock();
     }
     vfs_node_unlock(&ref);
     vfs_ref_release(&ref);
-    vfs_names_unlock(how);
     *bytes = st.size;
     return rc;
 }
@@ -729,24 +724,21 @@ int swap_on(const char *path, int flags)
 /**
  * Find the area whose device or file `path` names, once what is committed fits
  * without it, as Linux's swapoff asks first (security_vm_enough_memory_mm),
- * which only overcommit 2 refuses: its index, or `swap_off`'s errno. The big
- * lock is held for the walk as in `take_path`.
+ * which only overcommit 2 refuses: its index, or `swap_off`'s errno.
  */
 static int off_find(const char *path)
 {
     struct vfs_ref ref;
     struct vfs_stat st;
-    int index = -1, how, rc;
+    int index = -1, rc;
 
     mutex_lock(&_swapon_mutex);
-    how = vfs_names_lock();
     rc = vfs_resolve(0, path, 0, &ref, 0, 0);
     if (rc == 0) {
         rc = vfs_getattr(ref.mnt, ref.node, &st);
         index = rc == 0 ? area_of(&ref, &st) : -1;
         vfs_ref_release(&ref);
     }
-    vfs_names_unlock(how);
     if (rc == 0 && index < 0) {
         rc = -EINVAL;
     }
