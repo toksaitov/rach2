@@ -2106,7 +2106,7 @@ $(IMAGES_DIR)/cgroup2-reclaim.disk: $(MKMBR)
 # drawing every operation whose writes ext2 orders from a seed, then the frees
 # ext2 keeps through a remount, an ENOSPC and a stopped mount, on a volume
 # whose writes and flushes QEMU logs, cut before and after its flushes with the
-# writes after the last flush kept in part, the places, the commits, the
+# blocks written after the last flush kept in part, the places, the commits, the
 # runtime, the saves and the loads of the operations after each write too, and
 # each cut judged by e2fsck -fn and the bytes of the synced files under the
 # names they had; files of up to 64 blocks cut or removed beside new
