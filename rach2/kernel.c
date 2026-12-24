@@ -2264,16 +2264,15 @@ static int _krffs_on_disk;
  * fails, the flag's state on the medium is unknown. The cache page can be
  * clean if the write succeeded and the flush failed.
  *
- * A change still under way on the root keeps the flag set: its writes stop
- * where a power cut would stop them, and only the next mount's repair finishes
- * them. Otherwise the root's namespace lock is taken here for good
- * (`krffs_root_keep`), so that no processor begins a change between the look
- * and the clear.
- *
  * A check owed or a node this mount left without a name keeps the flag
- * set too; both are asked of memory, with the changes over and before anything
- * reads the root, so that a disk that no longer reads cannot panic the
- * shutdown there, and the cache is flushed for what it can still write.
+ * set; both are asked of memory before anything reads the root, so that a
+ * disk that no longer reads cannot panic the shutdown there, and the cache
+ * is flushed for what it can still write.
+ *
+ * A change still under way on the root, whose writer holds the root's
+ * namespace lock (`krffs_root_busy`) and sleeps with scheduling now
+ * off, keeps the flag set too: its writes stop where a power cut would
+ * stop them, and only the next mount's repair finishes them.
  *
  * The root's mode is read through the page cache (`pc_copy_out`) before
  * either flush, so that a page that cannot be read or given a frame is an
@@ -2286,17 +2285,15 @@ static int _krffs_on_disk;
 static int krffs_disk_mark_clean(void)
 {
     uint16_t mode;
-    int kept;
 
     if (!_krffs_on_disk) {
         return -1;
     }
-    kept = krffs_root_keep();
-    if (!kept || krffs_root_check_owed() || krffs_root_has_orphans()) {
+    if (krffs_root_check_owed() || krffs_root_has_orphans() || krffs_root_busy()) {
         klog(KLOG_WARN, "krffs", "%s; image stays dirty",
-             !kept                     ? "a change is under way"
-             : krffs_root_check_owed() ? "check owed"
-                                       : "nodes without a name");
+             krffs_root_check_owed()    ? "check owed"
+             : krffs_root_has_orphans() ? "nodes without a name"
+                                        : "a change is under way");
         (void)pc_sync();
         return -1;
     }
@@ -2469,15 +2466,15 @@ static void shutdown_others(uint64_t deadline)
  * it waits for, and only that process can let it go: a shutdown that waited for
  * it with scheduling off would wait for ever on an idle machine.
  *
- * The big lock is taken next and kept to the end for the ports of a virtio
- * console, which only it guards, on a machine that has one; the page cache of a
- * KRFFS root, the USB stack, netconsole, the cards and the virtio disks have
- * locks of their own. It is taken while the scheduler runs, since a holder that
- * waits would never let it go after. Scheduling is disabled then, so that
- * nothing else runs on this processor: the timer does not switch away from a
- * system call (`in_syscall`), and `sched_disable` covers the debug shell and
- * the kernel threads, where it would. Between the unmount
- * and `sched_disable` only the wait for the USB thread's pass to end sleeps
+ * The big lock is taken next and kept to the end where the root is a KRFFS,
+ * around its clean mark, and on a machine with a virtio console, whose ports
+ * only it guards; the page cache, the USB stack, netconsole, the cards and the
+ * virtio disks have locks of their own. It is taken while the scheduler runs,
+ * since a holder that waits would never let it go after. Scheduling is disabled
+ * then, so that nothing else runs on this processor: the timer does not switch
+ * away from a system call (`in_syscall`), and `sched_disable` covers the debug
+ * shell and the kernel threads, where it would. Between the unmount and
+ * `sched_disable` only the wait for the USB thread's pass to end sleeps
  * (`usb_thread_park`), after which nothing serves a stick; without a root on a
  * disk to unmount, the page cache is flushed before it as well, so that what a
  * stick is still owed reaches it.
@@ -2540,7 +2537,7 @@ void kernel_shutdown(int how)
                  image_host->source);
         }
     }
-    if (virtio_console_present()) {
+    if (!root || virtio_console_present()) {
         bkl_enter();
     }
     if (!_krffs_on_disk && !root) {
