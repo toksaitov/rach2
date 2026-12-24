@@ -141,8 +141,10 @@ struct virtio_pci {
     struct virtio_pci *next;
     uint16_t command; /* the command word before the probe, less bus mastering */
     int claimed;      /* the probe made the kernel the function's PCI owner */
-    int held;         /* a driver has `dev`, from virtio_pci_find to virtio_put */
+    int held;         /* a driver has `dev`, from virtio_pci_find to virtio_put;
+                         cleared under vp_slots_lock */
     int gone;         /* unbound: its windows given back, its registers out of reach */
+    int loose;        /* the unbind is done with it; under vp_slots_lock */
     struct vp_window common, notify, isr, device;
     uint32_t notify_mult; /* bytes between queues' notification addresses */
     struct vp_shm shm[VP_SHM];
@@ -172,7 +174,8 @@ static struct vp_slot vp_slots[VP_SLOTS];
 
 /* The slots' owners and counts, which a handler without the big lock reads
  * while vp_msix_free, under it, gives a slot back, and the links of `vp_list`,
- * which the INTx line's handler follows (`vp_line_inflight`). */
+ * which the INTx line's handler follows (`vp_line_inflight`), and which of
+ * the unbind and the driver's virtio_put lets go of a record last. */
 static struct spinlock vp_slots_lock = SPINLOCK_INIT_NAMED("virtio_slots_lock");
 
 /** The record behind `d`. */
@@ -1007,14 +1010,18 @@ static int vp_shm_region(struct virtio_dev *d, uint8_t id, uint64_t *addr, uint6
     return -ENOENT;
 }
 
-/** The driver has let go of `d`: an unbound record is freed now, a bound
- * one stays on the list for the next driver; `put` of virtio.h. */
+/** The driver has let go of `d`: a record the unbind is done with is freed
+ * now, any other stays for the next driver or the unbind's end; `put` of
+ * virtio.h. Needs no big lock. */
 static void vp_put(struct virtio_dev *d)
 {
     struct virtio_pci *vp = vp_of(d);
+    uint32_t flags = spin_lock_irqsave(&vp_slots_lock);
+    int last = vp->loose;
 
     vp->held = 0;
-    if (vp->gone) {
+    spin_unlock_irqrestore(&vp_slots_lock, flags);
+    if (last) {
         kfree(vp);
     }
 }
@@ -1642,7 +1649,6 @@ static int vp_probe_one(const pci_device_t *p, struct virtio_pci **out)
     vp->pci = *p;
     vp->dev.ops = &vp_ops;
     vp->dev.dma_max = VIRTIO_DMA_ANY;
-    vp->dev.notify_unlocked = 1;
     vp->dev.config_atomic = 1;
     vp->dev.transport = vp;
     vp->dev.id = vp_type(p);
@@ -1721,7 +1727,7 @@ static void vp_unbind(struct virtio_pci *vp)
     struct virtio_pci **link;
     uint32_t flags;
     pci_device_t pdev = vp->pci;
-    int key = vp_key(&vp->pci);
+    int key = vp_key(&vp->pci), held;
 
     if (vp->dev.removed) {
         vp->dev.removed(&vp->dev);
@@ -1746,7 +1752,11 @@ static void vp_unbind(struct virtio_pci *vp)
     (void)sysfs_pci_uevent(key, "unbind");
     klog(KLOG_INFO, "virtio", "unbound: %s: %02x:%02x.%d", vp->dev.name, pdev.bus, pdev.device,
          pdev.function);
-    if (!vp->held) {
+    flags = spin_lock_irqsave(&vp_slots_lock);
+    held = vp->held;
+    vp->loose = 1;
+    spin_unlock_irqrestore(&vp_slots_lock, flags);
+    if (!held) {
         kfree(vp);
     }
 }

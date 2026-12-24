@@ -356,6 +356,12 @@ int vm_device_map(vma_t *vma, const struct vm_device_ops *ops, void *obj, uint32
     return 0;
 }
 
+/** Nothing to free: the model lists no space that maps an object. */
+void paging_spaces_free(struct vm_spaces *s)
+{
+    (void)s;
+}
+
 /** Release a mapped region's object once at final unmap. */
 static void unmap(vma_t *vma)
 {
@@ -1064,8 +1070,6 @@ static void vgem_fences(void)
 
     CHECK(!vgem_attach(&v, handle, VGEM_FENCE_WRITE, &id) && id == 4, "write fence is id 4");
     CHECK(resv_busy(imported, 0), "importer waits for the new writer");
-    CHECK((vgem_ioctls[0].flags & DRM_UNLOCKED) && (vgem_ioctls[1].flags & DRM_UNLOCKED),
-          "both fence calls run without the big lock, as Linux's");
     CHECK(!mutex_held(&((struct vgem_file *)v.driver_priv)->lock),
           "each call gives the file's fence lock back");
     fd_free(&table, fd);

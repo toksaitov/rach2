@@ -984,12 +984,14 @@ static int dfs_remount(struct vfs_mount *mnt, uint32_t flags, const char *option
 struct dfs_text {
     const struct debugfs_text_ops *ops;
     void *data;
-    char *text; /* kmalloc'd, or NULL before the first read */
+    struct mutex lock; /* one read at a time, Linux's of a seq_file */
+    char *text;        /* kmalloc'd, or NULL before the first read */
     uint32_t len;
 };
 
 /** Make `t`'s text anew through its `show`, sizing it first and again if
- * it grew between the two calls. 0, `show`'s -errno or -ENOMEM. */
+ * it grew between the two calls. 0, `show`'s -errno or -ENOMEM. Under
+ * `t`'s lock. */
 static int32_t text_fill(struct dfs_text *t)
 {
     int32_t len, n;
@@ -1019,10 +1021,8 @@ static int32_t text_fill(struct dfs_text *t)
     return 0;
 }
 
-/** Read the text from the description's offset, made anew at offset 0, as
- * seq_read does; bytes read, 0 at its end, `show`'s -errno, -ENOMEM or
- * -EFAULT. */
-static int32_t text_read(fd_entry_t *e, char __user *buf, uint32_t count)
+/** `text_read` under the text's lock. */
+static int32_t text_read_locked(fd_entry_t *e, char __user *buf, uint32_t count)
 {
     struct dfs_text *t = e->priv;
     struct open_file *ofd = e->ofd;
@@ -1046,6 +1046,21 @@ static int32_t text_read(fd_entry_t *e, char __user *buf, uint32_t count)
     }
     ofd->offset = off + n;
     return (int32_t)n;
+}
+
+/** Read the text from the description's offset, made anew at offset 0, as
+ * seq_read does; bytes read, 0 at its end, `show`'s -errno, -ENOMEM or
+ * -EFAULT. Another reader of the description waits meanwhile, since it
+ * would free the text this one copies. */
+static int32_t text_read(fd_entry_t *e, char __user *buf, uint32_t count)
+{
+    struct dfs_text *t = e->priv;
+    int32_t rc;
+
+    mutex_lock(&t->lock);
+    rc = text_read_locked(e, buf, count);
+    mutex_unlock(&t->lock);
+    return rc;
 }
 
 /** Give a write to the file's `store`; -EINVAL for a file without one. */
@@ -1092,6 +1107,7 @@ static int32_t text_bind(const struct debugfs_node *n, fd_entry_t *e)
     }
     t->ops = n->text;
     t->data = n->data;
+    mutex_init(&t->lock, "debugfs_text");
     e->ops = &text_ops;
     e->priv = t;
     return 0;

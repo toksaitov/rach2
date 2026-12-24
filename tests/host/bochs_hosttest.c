@@ -265,6 +265,12 @@ void drm_gem_object_init(struct drm_device *d, struct drm_gem_object *obj, uint6
     }
 }
 
+/** The spaces that map an object, as the core's (drm_gem.c). */
+struct vm_spaces *drm_gem_object_spaces(void *obj)
+{
+    return &((struct drm_gem_object *)obj)->spaces;
+}
+
 /* The firmware's ranges the probe removed. */
 static uint64_t removed_base[8], removed_size[8];
 static int nremoved;
@@ -382,8 +388,9 @@ static int zaps;
 static const void *zapped[8];
 
 /** Record a zap of `obj`'s mappings. */
-void paging_zap_device(const void *obj, uint32_t pgoff, uint32_t count)
+void paging_zap_spaces(struct vm_spaces *s, const void *obj, uint32_t pgoff, uint32_t count)
 {
+    (void)s;
     (void)pgoff;
     (void)count;
     if (zaps < 8) {

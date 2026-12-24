@@ -738,34 +738,16 @@ void shmem_free_yielding(struct shmem *sh)
     shmem_free(sh);
 }
 
-/** A give-way, which one thread has no one to give to: counted. */
+/* What another thread does at a give-way, if anything. */
+static void (*give_way_hook)(void);
+
+/** A give-way: counted, and the row's other thread run. */
 void sched_give_way(void)
 {
     give_ways++;
-}
-
-/* The big lock's give-ways of a shrinker's walk (`bkl_mem_break`), what
- * another thread does in each, if anything, and how long a row says the
- * big lock has been held (`bkl_hold_us`). */
-static int bkl_breaks;
-static void (*bkl_break_hook)(void);
-static uint32_t model_hold_us;
-
-/** A give-way of the big lock: counted, the row's other thread run, and
- * the hold begun again. */
-void bkl_mem_break(void)
-{
-    bkl_breaks++;
-    if (bkl_break_hook) {
-        bkl_break_hook();
+    if (give_way_hook) {
+        give_way_hook();
     }
-    model_hold_us = 0;
-}
-
-/** The hold of the big lock the row sets. */
-uint32_t bkl_hold_us(void)
-{
-    return model_hold_us;
 }
 
 int pin_frames(struct mm *mm, const uintptr_t *frames, uint32_t count,
@@ -976,6 +958,7 @@ static fd_table_t table;
 static fd_entry_t slots[64];
 static struct open_file descriptions[64];
 static int64_t now_ns;
+static int64_t clock_step; /* what each reading of the clock adds to it */
 static struct dma_fence *signal_on_wait;
 /* A call a row makes once, at the next sleep, before the sleep's fence
  * signals: what another thread does while the sleeper waits. */
@@ -985,6 +968,7 @@ void rtc_monotonic(int64_t *sec, int64_t *ns)
 {
     *sec = now_ns / 1000000000ll;
     *ns = now_ns % 1000000000ll;
+    now_ns += clock_step;
 }
 
 uint64_t rtc_ticks_now(void)

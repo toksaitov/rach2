@@ -20,6 +20,7 @@
 #include "../mm/kheap.h"
 #include "../mm/paging.h"
 #include "../mm/usercopy.h"
+#include "../proc/mutex.h"
 #include "../proc/percpu.h"
 #include "../proc/process.h"
 #include "../proc/smp.h"
@@ -46,16 +47,20 @@
 struct drm_minor {
     struct devfs_node node;
     char name[DEVFS_NODE_NAME_MAX];
-    struct drm_device *dev;
-    int type; /* DRM_MINOR_PRIMARY or DRM_MINOR_RENDER */
+    int index; /* the card index, by which an open finds the device */
+    int type;  /* DRM_MINOR_PRIMARY or DRM_MINOR_RENDER */
 };
 
 /* The devices by card index, from registration to the release of the
- * record, and the two nodes of each. */
+ * record, under `devices_lock`, as Linux's drm_minors_xa under its own; and
+ * the two nodes of each, which its registration and its unplug alone
+ * change. The table holds no reference: a reader takes one while the count
+ * is not 0 (`dev_hold_at`). */
 static struct drm_device *devices[DRM_MAX_DEVICES];
+static struct spinlock devices_lock = SPINLOCK_INIT_NAMED("drm_devices_lock");
 static struct drm_minor minors[DRM_MAX_DEVICES][2];
 
-static struct drm_master_notifier *master_notifiers;
+static struct drm_master_notifier *volatile master_notifiers;
 
 /* A firmware device's range of the framebuffer, while it drives it. */
 struct drm_aperture {
@@ -64,6 +69,13 @@ struct drm_aperture {
     void (*remove)(struct drm_device *dev);
 };
 
+/* Guards the two below, as Linux's apertures_lock; no hook of a firmware
+ * device runs under it. */
+#ifdef RACH2_LOCKDEP
+static struct mutex apertures_lock = {0, -1, 0, {0}, LOCKDEP_MAP_STATIC("drm_apertures_lock")};
+#else
+static struct mutex apertures_lock = {0, -1, 0, {0}};
+#endif
 static struct drm_aperture apertures[DRM_APERTURE_MAX];
 
 /* Set once a native driver has removed the firmware devices: no firmware
@@ -106,6 +118,7 @@ void drm_start(void)
 
 void drm_file_locks_init(struct drm_file *file)
 {
+    mutex_init(&file->prime_lock, "drm_prime_lock");
     spin_lock_init(&file->objects.lock, "drm_table_lock");
     spin_lock_init(&file->syncobjs.lock, "drm_syncobj_table_lock");
 }
@@ -120,6 +133,9 @@ void drm_dev_init(struct drm_device *dev, const struct drm_driver *driver)
     spin_lock_init(&dev->object_lock, "drm_object_lock");
     spin_lock_init(&dev->event_lock, "drm_event_lock");
     spin_lock_init(&dev->vbl_lock, "drm_vbl_lock");
+    mutex_init(&dev->master_mutex, "drm_master_mutex");
+    mutex_init(&dev->lease_mutex, "drm_lease_mutex");
+    mutex_init(&dev->filelist_mutex, "drm_filelist_mutex");
     mutex_init(&dev->mode_lock, "drm_mode_lock");
 }
 
@@ -133,13 +149,11 @@ void drm_dev_get(struct drm_device *dev)
 }
 
 /* Atomic, as Linux's kref (drm_drv.c:810-829), since a buffer object's
- * last reference, which holds the device, may go on any processor. The
- * driver's `release` then runs with or without the big lock, as after a
- * queued commit's end (`commit_run`), so it reaches only what is the
- * device's own. */
+ * last reference, which holds the device, may go on any processor, so the
+ * driver's `release` reaches only what is the device's own. */
 void drm_dev_put(struct drm_device *dev)
 {
-    uint32_t old;
+    uint32_t old, flags;
 
     if (!dev) {
         return;
@@ -150,23 +164,53 @@ void drm_dev_put(struct drm_device *dev)
     if (old != 1u) {
         return;
     }
-    if (dev->index >= 0 && devices[dev->index] == dev) {
-        devices[dev->index] = NULL;
+    if (dev->index >= 0) {
+        flags = spin_lock_irqsave(&devices_lock);
+        if (devices[dev->index] == dev) {
+            devices[dev->index] = NULL;
+        }
+        spin_unlock_irqrestore(&devices_lock, flags);
     }
     if (dev->driver->release) {
         dev->driver->release(dev);
     }
 }
 
-struct drm_device *drm_dev_at(int index)
+/** The device of card index `index`, unplugged or not, with a reference for
+ * the caller, or NULL for none and for one whose last reference has gone,
+ * which leaves the table under this lock before its record is freed. */
+static struct drm_device *dev_hold_at(int index)
+{
+    struct drm_device *dev;
+    uint32_t old, flags;
+
+    flags = spin_lock_irqsave(&devices_lock);
+    dev = devices[index];
+    while (dev) {
+        old = dev->refs;
+        if (old == 0) {
+            dev = NULL;
+        } else if (arch_atomic_cmpxchg((volatile unsigned int *)&dev->refs, old, old + 1u) == old) {
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&devices_lock, flags);
+    return dev;
+}
+
+struct drm_device *drm_dev_acquire(int index)
 {
     struct drm_device *dev;
 
     if (index < 0 || index >= DRM_MAX_DEVICES) {
         return NULL;
     }
-    dev = devices[index];
-    return dev && dev->registered && !dev->unplugged ? dev : NULL;
+    dev = dev_hold_at(index);
+    if (dev && dev->unplugged) {
+        drm_dev_put(dev);
+        return NULL;
+    }
+    return dev;
 }
 
 /** Append `n` in decimal to `s` at `*at`, within `room`. */
@@ -224,9 +268,9 @@ static void default_unique(struct drm_device *dev)
 static int32_t drm_node_open(struct devfs_node *node, fd_entry_t *e, int flags);
 static const struct file_ops drm_fops;
 
-/** Fill node `type` of card `index` for `dev`: "dri/cardN" at minor N or
+/** Fill node `type` of card `index`: "dri/cardN" at minor N or
  * "dri/renderD(128 + N)" at minor 128 + N. */
-static struct drm_minor *minor_fill(struct drm_device *dev, int index, int type)
+static struct drm_minor *minor_fill(int index, int type)
 {
     struct drm_minor *m = &minors[index][type == DRM_MINOR_RENDER];
     uint32_t at = 0;
@@ -234,7 +278,7 @@ static struct drm_minor *minor_fill(struct drm_device *dev, int index, int type)
 
     put_str(m->name, &at, sizeof(m->name), type == DRM_MINOR_RENDER ? "dri/renderD" : "dri/card");
     put_dec(m->name, &at, sizeof(m->name), (uint32_t)minor);
-    m->dev = dev;
+    m->index = index;
     m->type = type;
     m->node.name = m->name;
     m->node.major = DRM_MAJOR;
@@ -248,17 +292,91 @@ static struct drm_minor *minor_fill(struct drm_device *dev, int index, int type)
     return m;
 }
 
-int32_t drm_dev_register(struct drm_device *dev)
+/** Give `dev` the lowest free card index, or none with -ENOSPC. An open
+ * finds the device by it from then on, as on Linux once the minor is in
+ * its table, though no node names it yet. */
+static int32_t index_take(struct drm_device *dev)
 {
-    struct drm_minor *card, *render = NULL;
-    int32_t rc;
-    uint32_t j;
+    uint32_t flags = spin_lock_irqsave(&devices_lock);
     int i;
 
     for (i = 0; i < DRM_MAX_DEVICES && devices[i]; i++) {
     }
-    if (i == DRM_MAX_DEVICES) {
-        return -ENOSPC;
+    if (i < DRM_MAX_DEVICES) {
+        devices[i] = dev;
+        dev->index = i;
+    }
+    spin_unlock_irqrestore(&devices_lock, flags);
+    return i < DRM_MAX_DEVICES ? 0 : -ENOSPC;
+}
+
+/** Take back the index `index_take` gave `dev`, whose registration failed. */
+static void index_drop(struct drm_device *dev)
+{
+    uint32_t flags = spin_lock_irqsave(&devices_lock);
+
+    devices[dev->index] = NULL;
+    dev->index = -1;
+    spin_unlock_irqrestore(&devices_lock, flags);
+}
+
+/** Make the nodes of `dev` and its entries in /sys and debugfs: 0, or
+ * -errno with none left made. The tables of all three are under the big
+ * lock. */
+static int32_t entries_make(struct drm_device *dev)
+{
+    struct drm_minor *card = minor_fill(dev->index, DRM_MINOR_PRIMARY), *render = NULL;
+    int32_t rc;
+
+    bkl_enter();
+    rc = devfs_node_register(&card->node);
+    if (rc == 0 && drm_core_check_feature(dev, DRIVER_RENDER)) {
+        render = minor_fill(dev->index, DRM_MINOR_RENDER);
+        rc = devfs_node_register(&render->node);
+        if (rc != 0) {
+            devfs_node_unregister(&card->node);
+        }
+    }
+    if (rc == 0) {
+        rc = drm_sysfs_register(dev);
+        if (rc != 0 && render) {
+            devfs_node_unregister(&render->node);
+        }
+        if (rc != 0) {
+            devfs_node_unregister(&card->node);
+        }
+    }
+    if (rc == 0) {
+        drm_debugfs_register(dev);
+        (void)arch_atomic_xchg(&dev->registered, 1u);
+    }
+    bkl_exit();
+    return rc;
+}
+
+/** Take away what `entries_make` made, once, for an unplug or for a
+ * registration that an unplug came into. */
+static void entries_remove(struct drm_device *dev)
+{
+    if (!arch_atomic_xchg(&dev->registered, 0)) {
+        return;
+    }
+    bkl_enter();
+    drm_debugfs_unregister(dev);
+    drm_sysfs_unregister(dev);
+    devfs_node_unregister(&minors[dev->index][0].node);
+    devfs_node_unregister(&minors[dev->index][1].node);
+    bkl_exit();
+}
+
+int32_t drm_dev_register(struct drm_device *dev)
+{
+    int32_t rc;
+    uint32_t j;
+
+    rc = index_take(dev);
+    if (rc != 0) {
+        return rc;
     }
     (void)drm_atomic_queues_start();
     /* Linux's fixup_encoder_possible_clones: an encoder clones at least
@@ -273,33 +391,19 @@ int32_t drm_dev_register(struct drm_device *dev)
     if (!dev->unique[0]) {
         default_unique(dev);
     }
-    card = minor_fill(dev, i, DRM_MINOR_PRIMARY);
-    rc = devfs_node_register(&card->node);
+    rc = entries_make(dev);
     if (rc != 0) {
+        index_drop(dev);
         return rc;
     }
-    if (drm_core_check_feature(dev, DRIVER_RENDER)) {
-        render = minor_fill(dev, i, DRM_MINOR_RENDER);
-        rc = devfs_node_register(&render->node);
-        if (rc != 0) {
-            devfs_node_unregister(&card->node);
-            return rc;
-        }
-    }
-    dev->index = i;
-    rc = drm_sysfs_register(dev);
-    if (rc != 0) {
-        if (render) {
-            devfs_node_unregister(&render->node);
-        }
-        devfs_node_unregister(&card->node);
-        return rc;
-    }
-    devices[i] = dev;
-    dev->registered = 1;
-    drm_debugfs_register(dev);
-    klog(KLOG_INFO, "drm", "%s: card%d", dev->driver->ident.name, i);
+    klog(KLOG_INFO, "drm", "%s: card%d", dev->driver->ident.name, dev->index);
     drm_client_dev_register(dev);
+    /* An unplug meanwhile, by a driver that found its device gone, saw the
+     * device before the entries or the console had it. */
+    if (dev->unplugged) {
+        entries_remove(dev);
+        drm_client_dev_unregister(dev);
+    }
     return 0;
 }
 
@@ -307,22 +411,26 @@ void drm_gem_object_zap(struct drm_gem_object *obj)
 {
     struct drm_gem_object *imported;
     struct dma_buf *buf = obj->dma_buf;
+    struct drm_device *dev;
     int i;
 
-    paging_zap_device(obj, 0, (uint32_t)(obj->size >> PAGE_SHIFT));
+    paging_zap_spaces(&obj->spaces, obj, 0, (uint32_t)(obj->size >> PAGE_SHIFT));
     if (!buf) {
         return;
     }
     for (i = 0; i < DRM_MAX_DEVICES; i++) {
-        if (!devices[i]) {
+        dev = dev_hold_at(i);
+        if (!dev) {
             continue;
         }
-        for (imported = drm_gem_object_next(devices[i], NULL); imported;
-             imported = drm_gem_object_next(devices[i], imported)) {
+        for (imported = drm_gem_object_next(dev, NULL); imported;
+             imported = drm_gem_object_next(dev, imported)) {
             if (imported->import == buf) {
-                paging_zap_device(imported, 0, (uint32_t)(imported->size >> PAGE_SHIFT));
+                paging_zap_spaces(&imported->spaces, imported, 0,
+                                  (uint32_t)(imported->size >> PAGE_SHIFT));
             }
         }
+        drm_dev_put(dev);
     }
 }
 
@@ -330,7 +438,7 @@ void drm_dev_unplug(struct drm_device *dev)
 {
     struct drm_gem_object *obj;
     struct drm_file *f;
-    int was;
+    unsigned int was;
 
     if (dev->unplugged) {
         return;
@@ -340,31 +448,28 @@ void drm_dev_unplug(struct drm_device *dev)
      * another unplug may have run while this one slept for the lock. */
     if (drm_core_check_feature(dev, DRIVER_MODESET)) {
         drm_modeset_lock_nointr(dev);
-        was = dev->unplugged;
-        dev->unplugged = 1;
+        was = arch_atomic_xchg(&dev->unplugged, 1u);
         drm_modeset_unlock(dev);
-        if (was) {
-            return;
-        }
     } else {
-        dev->unplugged = 1;
+        was = arch_atomic_xchg(&dev->unplugged, 1u);
     }
-    if (dev->registered) {
-        drm_debugfs_unregister(dev);
-        drm_sysfs_unregister(dev);
-        devfs_node_unregister(&minors[dev->index][0].node);
-        devfs_node_unregister(&minors[dev->index][1].node);
-        drm_client_dev_unregister(dev);
+    if (was) {
+        return;
     }
+    drm_dev_works_flush(dev);
+    entries_remove(dev);
+    drm_client_dev_unregister(dev);
     for (obj = drm_gem_object_next(dev, NULL); obj; obj = drm_gem_object_next(dev, obj)) {
         drm_gem_object_zap(obj);
     }
     if (drm_core_check_feature(dev, DRIVER_MODESET)) {
         drm_vblank_unplug(dev);
     }
+    mutex_lock(&dev->filelist_mutex);
     for (f = dev->files; f; f = f->dev_next) {
         wq_wake_all(&f->event_wait);
     }
+    mutex_unlock(&dev->filelist_mutex);
     if (dev->driver->unplug) {
         dev->driver->unplug(dev);
     }
@@ -378,19 +483,7 @@ void drm_dev_unplug(struct drm_device *dev)
 void drm_master_notifier_register(struct drm_master_notifier *n)
 {
     n->next = master_notifiers;
-    master_notifiers = n;
-}
-
-void drm_master_notifier_unregister(struct drm_master_notifier *n)
-{
-    struct drm_master_notifier **link;
-
-    for (link = &master_notifiers; *link; link = &(*link)->next) {
-        if (*link == n) {
-            *link = n->next;
-            return;
-        }
-    }
+    (void)arch_atomic_xchg_ptr((volatile uintptr_t *)&master_notifiers, (uintptr_t)n);
 }
 
 void drm_master_changed(struct drm_device *dev, struct drm_file *master)
@@ -407,30 +500,73 @@ void drm_master_changed(struct drm_device *dev, struct drm_file *master)
  */
 
 /**
+ * Put `file`, just opened, on its device's list with its place in the master
+ * role: the lessee of the CREATE_LEASE whose thread opens it, or master of
+ * a card with none, or a client of the master's; a render node's file has
+ * none. The file is on the list before it can be master, so that the close
+ * of another file at that moment sees it (`drm_file_release`).
+ */
+static void file_list(struct drm_file *file)
+{
+    struct drm_device *dev = file->dev;
+    int primary = file->minor_type == DRM_MINOR_PRIMARY;
+    struct drm_lease_open *lo;
+
+    if (primary) {
+        mutex_lock(&dev->master_mutex);
+    }
+    mutex_lock(&dev->filelist_mutex);
+    lo = dev->lease_open;
+    if (lo && (!primary || lo->opener != current_proc || lo->file)) {
+        lo = NULL;
+    }
+    if (lo) {
+        /* A lessee: a master record of its own, under its lessor's. */
+        file->master_id = ++dev->next_master_id;
+        file->is_master = 1;
+        file->authenticated = 1;
+        file->lessor_id = lo->lessor_id;
+        file->lessee_id = lo->lessee_id;
+        file->leases = lo->leases;
+        file->lease_count = lo->lease_count;
+        lo->leases = NULL;
+        lo->file = file;
+    }
+    file->dev_next = dev->files;
+    dev->files = file;
+    dev->open_count++;
+    mutex_unlock(&dev->filelist_mutex);
+    if (primary && !lo) {
+        drm_master_open(file);
+    }
+    if (primary) {
+        mutex_unlock(&dev->master_mutex);
+    }
+}
+
+/**
  * The open of a node, its registry's `open`: a new file of the device on
  * the descriptor `e`, which the driver's `open` sees, master of a card with
  * none, or the lessee that CREATE_LEASE opens when its thread opens the
  * card (`drm_device.lease_open`), as Linux's drm_mode_create_lease_ioctl
- * makes the file it clones one. ENODEV for a device unplugged, EBUSY under
- * O_EXCL, ENOMEM, or the driver's error.
+ * makes the file it clones one. The file keeps the reference to the device
+ * that finding it took. ENODEV for a device unplugged, EBUSY under O_EXCL,
+ * ENOMEM, or the driver's error.
  */
 static int32_t drm_node_open(struct devfs_node *node, fd_entry_t *e, int flags)
 {
     struct drm_minor *m = (struct drm_minor *)node->priv;
-    struct drm_device *dev = m->dev;
-    struct drm_lease_open *lo;
+    struct drm_device *dev = drm_dev_acquire(m->index);
     struct drm_file *file;
     int32_t rc;
 
-    if (!dev || dev->unplugged) {
+    if (!dev) {
         return -ENODEV;
     }
-    if (flags & DRM_O_EXCL) {
-        return -EBUSY;
-    }
-    file = kzalloc(sizeof(*file));
+    file = flags & DRM_O_EXCL ? NULL : (struct drm_file *)kzalloc(sizeof(*file));
     if (!file) {
-        return -ENOMEM;
+        drm_dev_put(dev);
+        return flags & DRM_O_EXCL ? -EBUSY : -ENOMEM;
     }
     drm_file_locks_init(file);
     file->dev = dev;
@@ -443,7 +579,6 @@ static int32_t drm_node_open(struct devfs_node *node, fd_entry_t *e, int flags)
     file->open_mode = (uint32_t)flags & 3u;
     file->ofd = e->ofd;
     wait_queue_init(&file->event_wait);
-    drm_dev_get(dev);
     if (dev->driver->open) {
         rc = dev->driver->open(dev, file);
         if (rc != 0) {
@@ -452,24 +587,7 @@ static int32_t drm_node_open(struct devfs_node *node, fd_entry_t *e, int flags)
             return rc;
         }
     }
-    file->dev_next = dev->files;
-    dev->files = file;
-    dev->open_count++;
-    lo = dev->lease_open;
-    if (lo && lo->opener == current_proc && !lo->file && file->minor_type == DRM_MINOR_PRIMARY) {
-        /* A lessee: a master record of its own, under its lessor's. */
-        file->master_id = ++dev->next_master_id;
-        file->is_master = 1;
-        file->authenticated = 1;
-        file->lessor_id = lo->lessor_id;
-        file->lessee_id = lo->lessee_id;
-        file->leases = lo->leases;
-        file->lease_count = lo->lease_count;
-        lo->leases = NULL;
-        lo->file = file;
-    } else if (file->minor_type == DRM_MINOR_PRIMARY) {
-        drm_master_open(file);
-    }
+    file_list(file);
     e->priv = file;
     return 0;
 }
@@ -496,18 +614,32 @@ static void events_release(struct drm_file *file)
     }
 }
 
+/** Whether a file of `dev`'s primary node is on its list, under
+ * `filelist_mutex`. */
+static int primary_listed(const struct drm_device *dev)
+{
+    const struct drm_file *f;
+
+    for (f = dev->files; f && f->minor_type != DRM_MINOR_PRIMARY; f = f->dev_next) {
+    }
+    return f != NULL;
+}
+
 /**
  * The release of a file, as Linux's drm_file_free: its events, its
  * display objects, its syncobj and buffer handles, its master role and its
  * leases, then the driver's `postclose`; after the last file of the
  * device's primary node, the console's return, as Linux's drm_release
  * calls drm_lastclose after the device's last; and the device's reference.
+ * The file leaves the list late, so that a lessee's objects stay leased
+ * until its lease goes, and under one hold with the question whether it was
+ * the last, so that one close of two at once finds that.
  */
 static void drm_file_release(struct drm_file *file)
 {
     struct drm_device *dev = file->dev;
     struct drm_file **link;
-    int primary = file->minor_type == DRM_MINOR_PRIMARY;
+    int last;
 
     events_release(file);
     drm_mode_file_release(file);
@@ -520,6 +652,7 @@ static void drm_file_release(struct drm_file *file)
     if (dev->driver->postclose) {
         dev->driver->postclose(dev, file);
     }
+    mutex_lock(&dev->filelist_mutex);
     for (link = &dev->files; *link; link = &(*link)->dev_next) {
         if (*link == file) {
             *link = file->dev_next;
@@ -527,38 +660,34 @@ static void drm_file_release(struct drm_file *file)
         }
     }
     dev->open_count--;
+    last = file->minor_type == DRM_MINOR_PRIMARY && !primary_listed(dev);
+    mutex_unlock(&dev->filelist_mutex);
     kfree(file);
-    if (primary && !drm_primary_open(dev)) {
+    if (last) {
         drm_client_dev_lastclose(dev);
     }
     drm_dev_put(dev);
 }
 
-int drm_primary_open(const struct drm_device *dev)
+int drm_primary_open(struct drm_device *dev)
 {
-    const struct drm_file *f;
+    int found;
 
-    for (f = dev->files; f; f = f->dev_next) {
-        if (f->minor_type == DRM_MINOR_PRIMARY) {
-            return 1;
-        }
-    }
-    return 0;
+    mutex_lock(&dev->filelist_mutex);
+    found = primary_listed(dev);
+    mutex_unlock(&dev->filelist_mutex);
+    return found;
 }
 
-/** The close of a node's last descriptor of an open file description,
- * which the descriptor's release calls without the big lock: the release
- * of the file reaches the display, the syncobjs and the driver, and takes
- * it. */
+/** The close of a node's last descriptor of an open file description:
+ * the release of its file. */
 static void drm_node_close(fd_entry_t *e)
 {
     struct drm_file *file = (struct drm_file *)e->priv;
 
     if (file) {
         e->priv = NULL;
-        bkl_enter();
         drm_file_release(file);
-        bkl_exit();
     }
 }
 
@@ -790,33 +919,23 @@ static int32_t drm_node_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
     return drm_ioctl((struct drm_file *)e->priv, request, arg);
 }
 
-/** mmap of a node: a buffer object's pages (`drm_gem_mmap`), under the big
- * lock on a device without DRIVER_KMS_UNLOCKED, which keeps its objects under
- * it. */
+/** mmap of a node: a buffer object's pages (`drm_gem_mmap`). */
 static int32_t drm_node_mmap(fd_entry_t *e, struct vma *vma)
 {
-    struct drm_file *file = (struct drm_file *)e->priv;
-    int big = !drm_core_check_feature(file->dev, DRIVER_KMS_UNLOCKED);
-    int32_t rc;
-
-    if (big) {
-        bkl_enter();
-    }
-    rc = drm_gem_mmap(file, vma);
-    if (big) {
-        bkl_exit();
-    }
-    return rc;
+    return drm_gem_mmap((struct drm_file *)e->priv, vma);
 }
 
-/* read and poll take only the event lock; ioctl takes the big lock for a
- * row without DRM_UNLOCKED, close for the file's release, and mmap for a
- * device that needs it. */
-static const struct file_ops drm_fops = {
-    drm_read,       NULL,
-    drm_poll,       drm_node_ioctl,
-    drm_node_close, drm_node_mmap,
-    NULL,           FILE_OPS_UNLOCKED | FILE_OPS_POLL_UNLOCKED | FILE_OPS_MMAP_UNLOCKED};
+/* No operation needs the big lock, as none of Linux's takes a lock of the
+ * whole kernel. */
+static const struct file_ops drm_fops = {drm_read,
+                                         NULL,
+                                         drm_poll,
+                                         drm_node_ioctl,
+                                         drm_node_close,
+                                         drm_node_mmap,
+                                         NULL,
+                                         FILE_OPS_UNLOCKED | FILE_OPS_POLL_UNLOCKED |
+                                             FILE_OPS_MMAP_UNLOCKED | FILE_OPS_ENDS_UNLOCKED};
 
 /** Whether the held descriptor belongs to this DRM core's node operations. */
 int drm_is_file(const fd_entry_t *entry)
@@ -833,135 +952,93 @@ int drm_is_file(const fd_entry_t *entry)
 /* The core's ioctls, Linux 6.12's drm_ioctls with their flags. A number no
  * row names answers EINVAL. */
 static const struct drm_ioctl_desc drm_ioctls[] = {
-    DRM_IOCTL_DEF(DRM_IOCTL_VERSION, drm_version, DRM_RENDER_ALLOW | DRM_UNLOCKED),
+    DRM_IOCTL_DEF(DRM_IOCTL_VERSION, drm_version, DRM_RENDER_ALLOW),
     DRM_IOCTL_DEF(DRM_IOCTL_GET_UNIQUE, drm_getunique, 0),
     DRM_IOCTL_DEF(DRM_IOCTL_GET_MAGIC, drm_getmagic, 0),
     DRM_IOCTL_DEF(DRM_IOCTL_GET_CLIENT, drm_getclient, 0),
-    DRM_IOCTL_DEF(DRM_IOCTL_GET_STATS, drm_getstats, DRM_UNLOCKED),
-    DRM_IOCTL_DEF(DRM_IOCTL_GET_CAP, drm_getcap, DRM_RENDER_ALLOW | DRM_UNLOCKED),
+    DRM_IOCTL_DEF(DRM_IOCTL_GET_STATS, drm_getstats, 0),
+    DRM_IOCTL_DEF(DRM_IOCTL_GET_CAP, drm_getcap, DRM_RENDER_ALLOW),
     DRM_IOCTL_DEF(DRM_IOCTL_SET_CLIENT_CAP, drm_setclientcap, 0),
     DRM_IOCTL_DEF(DRM_IOCTL_SET_VERSION, drm_setversion, DRM_MASTER),
 
-    DRM_IOCTL_DEF(DRM_IOCTL_SET_UNIQUE, drm_invalid_op,
-                  DRM_AUTH | DRM_MASTER | DRM_ROOT_ONLY | DRM_UNLOCKED),
-    DRM_IOCTL_DEF(DRM_IOCTL_BLOCK, drm_noop, DRM_AUTH | DRM_MASTER | DRM_ROOT_ONLY | DRM_UNLOCKED),
-    DRM_IOCTL_DEF(DRM_IOCTL_UNBLOCK, drm_noop,
-                  DRM_AUTH | DRM_MASTER | DRM_ROOT_ONLY | DRM_UNLOCKED),
+    DRM_IOCTL_DEF(DRM_IOCTL_SET_UNIQUE, drm_invalid_op, DRM_AUTH | DRM_MASTER | DRM_ROOT_ONLY),
+    DRM_IOCTL_DEF(DRM_IOCTL_BLOCK, drm_noop, DRM_AUTH | DRM_MASTER | DRM_ROOT_ONLY),
+    DRM_IOCTL_DEF(DRM_IOCTL_UNBLOCK, drm_noop, DRM_AUTH | DRM_MASTER | DRM_ROOT_ONLY),
     DRM_IOCTL_DEF(DRM_IOCTL_AUTH_MAGIC, drm_authmagic, DRM_MASTER),
 
     DRM_IOCTL_DEF(DRM_IOCTL_SET_MASTER, drm_setmaster_ioctl, 0),
     DRM_IOCTL_DEF(DRM_IOCTL_DROP_MASTER, drm_dropmaster_ioctl, 0),
 
-    DRM_IOCTL_DEF(DRM_IOCTL_ADD_DRAW, drm_noop,
-                  DRM_AUTH | DRM_MASTER | DRM_ROOT_ONLY | DRM_UNLOCKED),
-    DRM_IOCTL_DEF(DRM_IOCTL_RM_DRAW, drm_noop,
-                  DRM_AUTH | DRM_MASTER | DRM_ROOT_ONLY | DRM_UNLOCKED),
-    DRM_IOCTL_DEF(DRM_IOCTL_FINISH, drm_noop, DRM_AUTH | DRM_UNLOCKED),
-    DRM_IOCTL_DEF(DRM_IOCTL_WAIT_VBLANK, drm_wait_vblank_ioctl, DRM_UNLOCKED | DRM_KMS),
-    DRM_IOCTL_DEF(DRM_IOCTL_UPDATE_DRAW, drm_noop,
-                  DRM_AUTH | DRM_MASTER | DRM_ROOT_ONLY | DRM_UNLOCKED),
+    DRM_IOCTL_DEF(DRM_IOCTL_ADD_DRAW, drm_noop, DRM_AUTH | DRM_MASTER | DRM_ROOT_ONLY),
+    DRM_IOCTL_DEF(DRM_IOCTL_RM_DRAW, drm_noop, DRM_AUTH | DRM_MASTER | DRM_ROOT_ONLY),
+    DRM_IOCTL_DEF(DRM_IOCTL_FINISH, drm_noop, DRM_AUTH),
+    DRM_IOCTL_DEF(DRM_IOCTL_WAIT_VBLANK, drm_wait_vblank_ioctl, 0),
+    DRM_IOCTL_DEF(DRM_IOCTL_UPDATE_DRAW, drm_noop, DRM_AUTH | DRM_MASTER | DRM_ROOT_ONLY),
 
-    DRM_IOCTL_DEF(DRM_IOCTL_GEM_CLOSE, drm_gem_close_ioctl,
-                  DRM_RENDER_ALLOW | DRM_UNLOCKED | DRM_KMS),
+    DRM_IOCTL_DEF(DRM_IOCTL_GEM_CLOSE, drm_gem_close_ioctl, DRM_RENDER_ALLOW),
     DRM_IOCTL_DEF(DRM_IOCTL_GEM_FLINK, drm_gem_flink_ioctl, DRM_AUTH),
     DRM_IOCTL_DEF(DRM_IOCTL_GEM_OPEN, drm_gem_open_ioctl, DRM_AUTH),
 
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_GETRESOURCES, drm_mode_getresources,
-                  DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_GETRESOURCES, drm_mode_getresources, DRM_MODESET_LOCK),
 
     DRM_IOCTL_DEF(DRM_IOCTL_PRIME_HANDLE_TO_FD, drm_prime_handle_to_fd_ioctl, DRM_RENDER_ALLOW),
     DRM_IOCTL_DEF(DRM_IOCTL_PRIME_FD_TO_HANDLE, drm_prime_fd_to_handle_ioctl, DRM_RENDER_ALLOW),
 
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_GETPLANERESOURCES, drm_mode_getplane_res,
-                  DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_GETCRTC, drm_mode_getcrtc,
-                  DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_SETCRTC, drm_mode_setcrtc,
-                  DRM_MASTER | DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_GETPLANE, drm_mode_getplane,
-                  DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_SETPLANE, drm_mode_setplane,
-                  DRM_MASTER | DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_CURSOR, drm_mode_cursor_ioctl,
-                  DRM_MASTER | DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_GETGAMMA, drm_mode_gamma_get_ioctl,
-                  DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_SETGAMMA, drm_mode_gamma_set_ioctl,
-                  DRM_MASTER | DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_GETENCODER, drm_mode_getencoder,
-                  DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_GETCONNECTOR, drm_mode_getconnector,
-                  DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_ATTACHMODE, drm_noop, DRM_MASTER | DRM_UNLOCKED),
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_DETACHMODE, drm_noop, DRM_MASTER | DRM_UNLOCKED),
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_GETPROPERTY, drm_mode_getproperty_ioctl,
-                  DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_GETPLANERESOURCES, drm_mode_getplane_res, DRM_MODESET_LOCK),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_GETCRTC, drm_mode_getcrtc, DRM_MODESET_LOCK),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_SETCRTC, drm_mode_setcrtc, DRM_MASTER | DRM_MODESET_LOCK),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_GETPLANE, drm_mode_getplane, DRM_MODESET_LOCK),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_SETPLANE, drm_mode_setplane, DRM_MASTER | DRM_MODESET_LOCK),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_CURSOR, drm_mode_cursor_ioctl, DRM_MASTER | DRM_MODESET_LOCK),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_GETGAMMA, drm_mode_gamma_get_ioctl, DRM_MODESET_LOCK),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_SETGAMMA, drm_mode_gamma_set_ioctl, DRM_MASTER | DRM_MODESET_LOCK),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_GETENCODER, drm_mode_getencoder, DRM_MODESET_LOCK),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_GETCONNECTOR, drm_mode_getconnector, DRM_MODESET_LOCK),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_ATTACHMODE, drm_noop, DRM_MASTER),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_DETACHMODE, drm_noop, DRM_MASTER),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_GETPROPERTY, drm_mode_getproperty_ioctl, DRM_MODESET_LOCK),
     DRM_IOCTL_DEF(DRM_IOCTL_MODE_SETPROPERTY, drm_connector_property_set_ioctl,
-                  DRM_MASTER | DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_GETPROPBLOB, drm_mode_getblob_ioctl,
-                  DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_GETFB, drm_mode_getfb, DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_GETFB2, drm_mode_getfb2_ioctl,
-                  DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_ADDFB, drm_mode_addfb_ioctl,
-                  DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_ADDFB2, drm_mode_addfb2_ioctl,
-                  DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_RMFB, drm_mode_rmfb_ioctl,
-                  DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_CLOSEFB, drm_mode_closefb_ioctl,
-                  DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
+                  DRM_MASTER | DRM_MODESET_LOCK),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_GETPROPBLOB, drm_mode_getblob_ioctl, DRM_MODESET_LOCK),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_GETFB, drm_mode_getfb, DRM_MODESET_LOCK),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_GETFB2, drm_mode_getfb2_ioctl, DRM_MODESET_LOCK),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_ADDFB, drm_mode_addfb_ioctl, DRM_MODESET_LOCK),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_ADDFB2, drm_mode_addfb2_ioctl, DRM_MODESET_LOCK),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_RMFB, drm_mode_rmfb_ioctl, DRM_MODESET_LOCK),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_CLOSEFB, drm_mode_closefb_ioctl, DRM_MODESET_LOCK),
     DRM_IOCTL_DEF(DRM_IOCTL_MODE_PAGE_FLIP, drm_mode_page_flip_ioctl,
-                  DRM_MASTER | DRM_UNLOCKED | DRM_KMS | DRM_MODESET_LOCK),
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_DIRTYFB, drm_mode_dirtyfb_ioctl,
-                  DRM_MASTER | DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
+                  DRM_MASTER | DRM_MODESET_LOCK),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_DIRTYFB, drm_mode_dirtyfb_ioctl, DRM_MASTER | DRM_MODESET_LOCK),
     DRM_IOCTL_DEF(DRM_IOCTL_MODE_CREATE_DUMB, drm_mode_create_dumb_ioctl, 0),
     DRM_IOCTL_DEF(DRM_IOCTL_MODE_MAP_DUMB, drm_mode_mmap_dumb_ioctl, 0),
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_DESTROY_DUMB, drm_mode_destroy_dumb_ioctl, DRM_UNLOCKED | DRM_KMS),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_DESTROY_DUMB, drm_mode_destroy_dumb_ioctl, 0),
     DRM_IOCTL_DEF(DRM_IOCTL_MODE_OBJ_GETPROPERTIES, drm_mode_obj_get_properties_ioctl,
-                  DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
+                  DRM_MODESET_LOCK),
     DRM_IOCTL_DEF(DRM_IOCTL_MODE_OBJ_SETPROPERTY, drm_mode_obj_set_property_ioctl,
-                  DRM_MASTER | DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_CURSOR2, drm_mode_cursor2_ioctl,
-                  DRM_MASTER | DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_ATOMIC, drm_mode_atomic_ioctl,
-                  DRM_MASTER | DRM_UNLOCKED | DRM_KMS | DRM_MODESET_LOCK),
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_CREATEPROPBLOB, drm_mode_createblob_ioctl,
-                  DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_DESTROYPROPBLOB, drm_mode_destroyblob_ioctl,
-                  DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
-
-    DRM_IOCTL_DEF(DRM_IOCTL_SYNCOBJ_CREATE, drm_syncobj_create_ioctl,
-                  DRM_RENDER_ALLOW | DRM_UNLOCKED),
-    DRM_IOCTL_DEF(DRM_IOCTL_SYNCOBJ_DESTROY, drm_syncobj_destroy_ioctl,
-                  DRM_RENDER_ALLOW | DRM_UNLOCKED),
-    DRM_IOCTL_DEF(DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, drm_syncobj_handle_to_fd_ioctl,
-                  DRM_RENDER_ALLOW | DRM_UNLOCKED),
-    DRM_IOCTL_DEF(DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, drm_syncobj_fd_to_handle_ioctl,
-                  DRM_RENDER_ALLOW | DRM_UNLOCKED),
-    DRM_IOCTL_DEF(DRM_IOCTL_SYNCOBJ_TRANSFER, drm_syncobj_transfer_ioctl,
-                  DRM_RENDER_ALLOW | DRM_UNLOCKED),
-    DRM_IOCTL_DEF(DRM_IOCTL_SYNCOBJ_WAIT, drm_syncobj_wait_ioctl, DRM_RENDER_ALLOW | DRM_UNLOCKED),
-    DRM_IOCTL_DEF(DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, drm_syncobj_timeline_wait_ioctl,
-                  DRM_RENDER_ALLOW | DRM_UNLOCKED),
-    DRM_IOCTL_DEF(DRM_IOCTL_SYNCOBJ_EVENTFD, drm_syncobj_eventfd_ioctl,
-                  DRM_RENDER_ALLOW | DRM_UNLOCKED),
-    DRM_IOCTL_DEF(DRM_IOCTL_SYNCOBJ_RESET, drm_syncobj_reset_ioctl,
-                  DRM_RENDER_ALLOW | DRM_UNLOCKED),
-    DRM_IOCTL_DEF(DRM_IOCTL_SYNCOBJ_SIGNAL, drm_syncobj_signal_ioctl,
-                  DRM_RENDER_ALLOW | DRM_UNLOCKED),
-    DRM_IOCTL_DEF(DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL, drm_syncobj_timeline_signal_ioctl,
-                  DRM_RENDER_ALLOW | DRM_UNLOCKED),
-    DRM_IOCTL_DEF(DRM_IOCTL_SYNCOBJ_QUERY, drm_syncobj_query_ioctl,
-                  DRM_RENDER_ALLOW | DRM_UNLOCKED),
-    DRM_IOCTL_DEF(DRM_IOCTL_CRTC_GET_SEQUENCE, drm_crtc_get_sequence_ioctl,
-                  DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
-    DRM_IOCTL_DEF(DRM_IOCTL_CRTC_QUEUE_SEQUENCE, drm_crtc_queue_sequence_ioctl,
-                  DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
-    /* The lease rows walk the device's files and open one, under the big
-     * lock that keeps the list. */
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_CREATE_LEASE, drm_mode_create_lease_ioctl,
                   DRM_MASTER | DRM_MODESET_LOCK),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_CURSOR2, drm_mode_cursor2_ioctl, DRM_MASTER | DRM_MODESET_LOCK),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_ATOMIC, drm_mode_atomic_ioctl, DRM_MASTER | DRM_MODESET_LOCK),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_CREATEPROPBLOB, drm_mode_createblob_ioctl, DRM_MODESET_LOCK),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_DESTROYPROPBLOB, drm_mode_destroyblob_ioctl, DRM_MODESET_LOCK),
+
+    DRM_IOCTL_DEF(DRM_IOCTL_SYNCOBJ_CREATE, drm_syncobj_create_ioctl, DRM_RENDER_ALLOW),
+    DRM_IOCTL_DEF(DRM_IOCTL_SYNCOBJ_DESTROY, drm_syncobj_destroy_ioctl, DRM_RENDER_ALLOW),
+    DRM_IOCTL_DEF(DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, drm_syncobj_handle_to_fd_ioctl, DRM_RENDER_ALLOW),
+    DRM_IOCTL_DEF(DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, drm_syncobj_fd_to_handle_ioctl, DRM_RENDER_ALLOW),
+    DRM_IOCTL_DEF(DRM_IOCTL_SYNCOBJ_TRANSFER, drm_syncobj_transfer_ioctl, DRM_RENDER_ALLOW),
+    DRM_IOCTL_DEF(DRM_IOCTL_SYNCOBJ_WAIT, drm_syncobj_wait_ioctl, DRM_RENDER_ALLOW),
+    DRM_IOCTL_DEF(DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, drm_syncobj_timeline_wait_ioctl,
+                  DRM_RENDER_ALLOW),
+    DRM_IOCTL_DEF(DRM_IOCTL_SYNCOBJ_EVENTFD, drm_syncobj_eventfd_ioctl, DRM_RENDER_ALLOW),
+    DRM_IOCTL_DEF(DRM_IOCTL_SYNCOBJ_RESET, drm_syncobj_reset_ioctl, DRM_RENDER_ALLOW),
+    DRM_IOCTL_DEF(DRM_IOCTL_SYNCOBJ_SIGNAL, drm_syncobj_signal_ioctl, DRM_RENDER_ALLOW),
+    DRM_IOCTL_DEF(DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL, drm_syncobj_timeline_signal_ioctl,
+                  DRM_RENDER_ALLOW),
+    DRM_IOCTL_DEF(DRM_IOCTL_SYNCOBJ_QUERY, drm_syncobj_query_ioctl, DRM_RENDER_ALLOW),
+    DRM_IOCTL_DEF(DRM_IOCTL_CRTC_GET_SEQUENCE, drm_crtc_get_sequence_ioctl, DRM_MODESET_LOCK),
+    DRM_IOCTL_DEF(DRM_IOCTL_CRTC_QUEUE_SEQUENCE, drm_crtc_queue_sequence_ioctl, DRM_MODESET_LOCK),
+    /* CREATE_LEASE takes the commit lock itself, for a part of its work. */
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_CREATE_LEASE, drm_mode_create_lease_ioctl, DRM_MASTER),
     DRM_IOCTL_DEF(DRM_IOCTL_MODE_LIST_LESSEES, drm_mode_list_lessees_ioctl,
                   DRM_MASTER | DRM_MODESET_LOCK),
     DRM_IOCTL_DEF(DRM_IOCTL_MODE_GET_LEASE, drm_mode_get_lease_ioctl,
@@ -1021,33 +1098,18 @@ void drm_dev_pm_put(struct drm_device *dev)
     }
 }
 
-/** Whether `row` needs no big lock on `dev`, as ioctl_call judges it. */
-static int ioctl_unlocked(struct drm_device *dev, const struct drm_ioctl_desc *row)
-{
-    return (row->flags & DRM_UNLOCKED) &&
-           (!(row->flags & DRM_KMS) || drm_core_check_feature(dev, DRIVER_KMS_UNLOCKED));
-}
-
 /**
- * Call `row`'s handler on `kdata` for `file` if the file may call it. Every
- * handler not marked DRM_UNLOCKED runs under the big lock, and so does a
- * DRM_KMS row on a device without DRIVER_KMS_UNLOCKED; an unlocked row takes
- * it for nothing, the question whether the file is master included, so that a
- * compositor's picture waits for no other program. A DRM_MODESET_LOCK row
- * then holds the device's `mode_lock`, taken after the big lock and with
- * a signal ending the wait for it (-EINTR), and finds the device unplugged
- * only while it holds it, so that an unplug waits for it to end.
+ * Call `row`'s handler on `kdata` for `file` if the file may call it. A
+ * DRM_MODESET_LOCK row holds the device's `mode_lock`, a signal ending the
+ * wait for it (-EINTR), and finds the device unplugged only while it holds
+ * it, so that an unplug waits for it to end.
  */
 static int32_t ioctl_call(struct drm_device *dev, const struct drm_ioctl_desc *row, void *kdata,
                           struct drm_file *file)
 {
-    int big = !ioctl_unlocked(dev, row);
     int mode = (row->flags & DRM_MODESET_LOCK) != 0;
     int32_t rc;
 
-    if (big) {
-        bkl_enter();
-    }
     /* Linux's drm_file_update_pid: a file passed on is the user's now,
      * unless it was master, whose owner the master rules keep. */
     if (!file->was_master && current_proc) {
@@ -1064,17 +1126,14 @@ static int32_t ioctl_call(struct drm_device *dev, const struct drm_ioctl_desc *r
             drm_modeset_unlock(dev);
         }
     }
-    if (big) {
-        bkl_exit();
-    }
     return rc;
 }
 
 /**
  * Dispatch `cmd` for the held file, copying its argument at `arg`: 0 or a
- * negative errno. An unlocked row runs without an inherited big lock too,
- * from its argument's copy in through its copy out, restoring the caller's
- * depth on every return.
+ * negative errno. The call runs without an inherited big lock too, from its
+ * argument's copy in through its copy out, restoring the caller's depth on
+ * every return.
  */
 int32_t drm_ioctl(struct drm_file *file, uint32_t cmd, uintptr_t arg)
 {
@@ -1085,7 +1144,7 @@ int32_t drm_ioctl(struct drm_file *file, uint32_t cmd, uintptr_t arg)
     uint32_t irqflags;
     char stack[DRM_IOCTL_STACK];
     char *kdata;
-    int depth = 0;
+    int depth;
     int32_t rc;
 
     if (dev->unplugged) {
@@ -1104,11 +1163,9 @@ int32_t drm_ioctl(struct drm_file *file, uint32_t cmd, uintptr_t arg)
         return -EINVAL;
     }
     /* A traced entry or another kernel caller may still hold the big lock. */
-    if (ioctl_unlocked(dev, row)) {
-        irqflags = kirq_save();
-        depth = bkl_drop();
-        kirq_restore(irqflags);
-    }
+    irqflags = kirq_save();
+    depth = bkl_drop();
+    kirq_restore(irqflags);
     in_size = out_size = UAPI_IOC_SIZE(cmd);
     if (!(UAPI_IOC_DIR(cmd) & UAPI_IOC_DIR(row->cmd) & UAPI_IOC_WRITE)) {
         in_size = 0;
@@ -1159,13 +1216,15 @@ restore:
  * The firmware framebuffer's handoff
  */
 
-int32_t drm_aperture_acquire_firmware(struct drm_device *dev, uint64_t base, uint64_t size,
-                                      void (*remove)(struct drm_device *dev))
+/** A free slot of the table for the range of `size` bytes at `base`, or -1
+ * when none is free, a range there overlaps it or a native driver has
+ * come. Under `apertures_lock`. */
+static int aperture_slot(uint64_t base, uint64_t size)
 {
     int i, free = -1;
 
     if (aperture_native) {
-        return -EBUSY;
+        return -1;
     }
     for (i = 0; i < DRM_APERTURE_MAX; i++) {
         if (!apertures[i].dev) {
@@ -1174,56 +1233,74 @@ int32_t drm_aperture_acquire_firmware(struct drm_device *dev, uint64_t base, uin
             }
         } else if (base < apertures[i].base + apertures[i].size &&
                    apertures[i].base < base + size) {
-            return -EBUSY;
+            return -1;
         }
     }
-    if (free < 0) {
-        return -EBUSY;
+    return free;
+}
+
+int32_t drm_aperture_acquire_firmware(struct drm_device *dev, uint64_t base, uint64_t size,
+                                      void (*remove)(struct drm_device *dev))
+{
+    int slot;
+
+    mutex_lock(&apertures_lock);
+    slot = aperture_slot(base, size);
+    if (slot >= 0) {
+        apertures[slot].dev = dev;
+        apertures[slot].base = base;
+        apertures[slot].size = size;
+        apertures[slot].remove = remove;
     }
-    apertures[free].dev = dev;
-    apertures[free].base = base;
-    apertures[free].size = size;
-    apertures[free].remove = remove;
-    return 0;
+    mutex_unlock(&apertures_lock);
+    return slot >= 0 ? 0 : -EBUSY;
 }
 
 void drm_aperture_release_firmware(struct drm_device *dev)
 {
     int i;
 
+    mutex_lock(&apertures_lock);
     for (i = 0; i < DRM_APERTURE_MAX; i++) {
         if (apertures[i].dev == dev) {
             apertures[i].dev = NULL;
         }
     }
+    mutex_unlock(&apertures_lock);
 }
 
 int drm_aperture_is_firmware(const struct drm_device *dev)
 {
-    int i;
+    int i, found = 0;
 
+    mutex_lock(&apertures_lock);
     for (i = 0; i < DRM_APERTURE_MAX; i++) {
-        if (apertures[i].dev == dev) {
-            return 1;
-        }
+        found |= apertures[i].dev == dev;
     }
-    return 0;
+    mutex_unlock(&apertures_lock);
+    return found;
 }
 
 int32_t drm_aperture_remove_conflicting(uint64_t base, uint64_t size, const char *name)
 {
-    int i;
+    struct drm_aperture a;
+    int i, taken;
 
-    aperture_native = 1;
     for (i = 0; i < DRM_APERTURE_MAX; i++) {
-        struct drm_aperture a = apertures[i];
-
-        if (!a.dev || base >= a.base + a.size || a.base >= base + size) {
+        /* The slot is freed first, so that one caller has the device, and a
+         * remove hook that registers again, or removes another, takes the
+         * lock and sees a consistent table. */
+        mutex_lock(&apertures_lock);
+        aperture_native = 1;
+        a = apertures[i];
+        taken = a.dev && base < a.base + a.size && a.base < base + size;
+        if (taken) {
+            apertures[i].dev = NULL;
+        }
+        mutex_unlock(&apertures_lock);
+        if (!taken) {
             continue;
         }
-        /* The slot is freed first, so that a remove hook that registers
-         * again, or removes another, sees a consistent table. */
-        apertures[i].dev = NULL;
         klog(KLOG_INFO, "drm", "aperture: %s takes the framebuffer of %s", name,
              a.dev->driver ? a.dev->driver->ident.name : "?");
         drm_client_dev_unregister(a.dev);
@@ -1300,8 +1377,11 @@ int32_t drm_version(struct drm_device *dev, void *data, struct drm_file *file)
 int32_t drm_getunique(struct drm_device *dev, void *data, struct drm_file *file)
 {
     struct drm_unique *u = (struct drm_unique *)data;
-    size_t n = file->set_busid ? k_strlen(dev->unique) : 0;
+    size_t n;
 
+    mutex_lock(&dev->master_mutex);
+    n = file->set_busid ? k_strlen(dev->unique) : 0;
+    mutex_unlock(&dev->master_mutex);
     if (u->unique_len >= n && copy_to_user(u->unique, dev->unique, n) != 0) {
         return -EFAULT;
     }
@@ -1469,17 +1549,21 @@ int32_t drm_setclientcap(struct drm_device *dev, void *data, struct drm_file *fi
     return 0;
 }
 
-/** Give the master record `master_id` of `dev` its bus name, by marking
- * each of its files. */
-static void set_busid(struct drm_device *dev, uint32_t master_id)
+/** Give the master record of `file` its bus name, by marking each of the
+ * record's files. */
+static void set_busid(struct drm_device *dev, const struct drm_file *file)
 {
     struct drm_file *f;
 
+    mutex_lock(&dev->master_mutex);
+    mutex_lock(&dev->filelist_mutex);
     for (f = dev->files; f; f = f->dev_next) {
-        if (f->master_id == master_id) {
+        if (f->master_id == file->master_id) {
             f->set_busid = 1;
         }
     }
+    mutex_unlock(&dev->filelist_mutex);
+    mutex_unlock(&dev->master_mutex);
 }
 
 /** SET_VERSION, as Linux 6.12: EINVAL for an interface or a driver version
@@ -1498,7 +1582,7 @@ int32_t drm_setversion(struct drm_device *dev, void *data, struct drm_file *file
         rc = -EINVAL;
     } else {
         if (sv->drm_di_major != -1 && sv->drm_di_minor >= 1) {
-            set_busid(dev, file->master_id);
+            set_busid(dev, file);
         }
         if (sv->drm_dd_major != -1 && (sv->drm_dd_major != id->major || sv->drm_dd_minor < 0 ||
                                        sv->drm_dd_minor > id->minor)) {

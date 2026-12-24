@@ -633,14 +633,16 @@ int32_t drm_framebuffer_dirty(struct drm_device *dev, struct drm_framebuffer *fb
     if (!dev->mode_config.fb_dirty) {
         return -ENOSYS;
     }
-    damage = drm_property_create_blob(dev, (uint32_t)sizeof(*rect), rect, &rc);
-    if (!damage) {
-        return rc != 0 ? rc : -ENOMEM;
-    }
+    /* A blob and its references are the commit lock's too. */
     drm_modeset_lock_nointr(dev);
-    rc = dirty_commit(dev, fb, damage);
+    damage = drm_property_create_blob(dev, (uint32_t)sizeof(*rect), rect, &rc);
+    if (damage) {
+        rc = dirty_commit(dev, fb, damage);
+        drm_property_blob_put(damage);
+    } else {
+        rc = rc != 0 ? rc : -ENOMEM;
+    }
     drm_modeset_unlock(dev);
-    drm_property_blob_put(damage);
     return rc;
 }
 

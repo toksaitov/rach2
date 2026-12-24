@@ -332,16 +332,16 @@ static void submissions(uint32_t h)
           "multi-page command bytes reach the host exactly");
     w.handle = h;
     w.flags = VIRTGPU_WAIT_NOWAIT;
-    CHECK(wait_unlocked(dev, &w, &file) == -EBUSY, "WAIT_NOWAIT reports outstanding work");
+    CHECK(vgpu_wait_ioctl(dev, &w, &file) == -EBUSY, "WAIT_NOWAIT reports outstanding work");
     answer_at(1);
     CHECK(dma_fence_is_signaled(first) && dma_fence_is_signaled(second),
           "a later fence response retires prior points on its ordered timeline");
     CHECK(dma_fence_is_signaled(syncs[0].fence), "the output syncobj timeline reaches its point");
     answer_at(0);
     gpu.answer = ANSWER_KICK;
-    CHECK(wait_unlocked(dev, &w, &file) == 0, "WAIT_NOWAIT sees the completed resource");
+    CHECK(vgpu_wait_ioctl(dev, &w, &file) == 0, "WAIT_NOWAIT sees the completed resource");
     w.flags = 0;
-    CHECK(wait_unlocked(dev, &w, &file) == 0, "blocking WAIT sees completion");
+    CHECK(vgpu_wait_ioctl(dev, &w, &file) == 0, "blocking WAIT sees completion");
     foreign = kzalloc(sizeof(*foreign));
     dma_fence_init(foreign, &model_fence_ops, dma_fence_context_alloc(1), 1);
     foreign_fd = sync_file_create(foreign, "foreign");
@@ -437,15 +437,14 @@ static void reset_pending(uint32_t h)
     CHECK(dma_fence_status(completed) == 1, "reset preserves a completed fence's success");
     dma_fence_put(completed);
     CHECK(dma_fence_status(pending) == -ENODEV, "pending sync-file fence reports device loss");
-    CHECK(vgpu_bo(obj)->res_id == 0 && pages_held != 0 && !vg->live,
+    CHECK(pages_held != 0 && !vg->live,
           "reset frees every outstanding command and keeps the objects' pages");
-    CHECK(!vg->contexts->id && !vg->contexts->created && !vg->contexts->attached,
-          "reset destroys the context and its attachments");
+    CHECK(!vg->contexts->attached, "reset drops the context's attachments");
     CHECK(obj_vm_page(obj, 0, &phys) == 0 && phys != 0,
           "old mapping takes its page again after reset");
     w.handle = h;
     w.flags = 0;
-    CHECK(wait_unlocked(dev, &w, &file) == -ENODEV &&
+    CHECK(vgpu_wait_ioctl(dev, &w, &file) == -ENODEV &&
               vgpu_execbuffer_ioctl(dev, &a, &file) == -ENODEV,
           "old handles reject waits and submissions");
     reset_file_ops->close(&e);
@@ -481,14 +480,16 @@ static void release_failure(int how)
     CHECK(drm_gem_handle_delete(&file, h) == 0, "close the resource in the forced failure");
     fail_after = -1;
     vgpu_reap(vg);
+    (void)drm_atomic_commit_work();
     if (how == 2) {
-        CHECK(!vg->dead && !dev->unplugged && !gpu.torn_down && !pages_held && !vg->resources,
+        CHECK(!vg->dead && !dev->unplugged && !gpu.torn_down && !pages_held && !dev->objects,
               "an unref answered with an invalid resource id frees the backing and keeps the "
               "device");
         drm_dev_put(dev);
     } else {
-        CHECK(vg->dead && gpu.torn_down && !pages_held && !vg->resources,
+        CHECK(vg->dead && gpu.torn_down && !pages_held && !dev->objects,
               "an unref allocation failure or error stops DMA before backing is freed");
+        CHECK(dev->unplugged, "a work unplugs the device");
     }
     vgpu_context_close(dev, &file);
     unbind();

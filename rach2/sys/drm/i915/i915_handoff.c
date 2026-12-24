@@ -201,8 +201,8 @@ static int deadline_passed(void *arg)
     return rtc_ticks_now() >= *(const uint64_t *)arg;
 }
 
-/** Wait `ms` milliseconds at least: a process sleeps to the tick after,
- * giving up the big lock, and anything else spins. */
+/** Wait `ms` milliseconds at least: a process sleeps to the tick after, and
+ * anything else spins. */
 static void handoff_msleep(unsigned int ms)
 {
     static wait_queue_t sleepers;
@@ -358,8 +358,9 @@ static void handoff_scratch_keep(struct drm_i915_private *i915, const char *name
 /**
  * Give back what the release took when it is refused: the GEM lock and
  * the commit lock when `gem` and `locked` say it holds them, RPS and RC6
- * when `pm_off` says it turned them off, and the device's wakeref; the
- * refusal logged and the console told to look again. Returns `err`.
+ * when `pm_off` says it turned them off, the console's device, which the
+ * console left before the commit lock was taken, and the device's wakeref;
+ * the refusal logged and the console told to look again. Returns `err`.
  */
 static int32_t handoff_refused(struct drm_i915_private *i915, const char *name, int32_t err,
                                int gem, int locked, int pm_off)
@@ -377,6 +378,9 @@ static int32_t handoff_refused(struct drm_i915_private *i915, const char *name, 
     }
     klog(KLOG_ERR, "i915", "handoff: %s: not released: error %d", name, (int)err);
     if (!dev->unplugged) {
+        if (locked) {
+            drm_client_dev_register(dev);
+        }
         drm_client_dev_hotplug(dev);
     }
     i915_rpm_put(i915);
@@ -391,7 +395,9 @@ static int32_t handoff_refused(struct drm_i915_private *i915, const char *name, 
  * release is lost to a runtime suspend. The commit lock is held from the
  * display's commit to the unplug, so that no master's commit lights a
  * pipe between them, and the GEM lock from the GPU's reset to the unplug,
- * so that no hangcheck resets the GPU or starts a ring again after it.
+ * so that no hangcheck resets the GPU or starts a ring again after it. The
+ * console leaves the device before both, since its own lock comes first, and
+ * the loader's framebuffer when the aperture shows it.
  * May sleep.
  *
  * @return 0; the commit's error; -EBUSY while a program sleeps with a
@@ -422,6 +428,10 @@ static int32_t handoff_release(struct drm_i915_private *i915)
             pm_off = 1;
         }
         i915_gem_unlock(i915, taken);
+        drm_client_dev_unregister(dev);
+        if (boot_screen_in_aperture(i915)) {
+            drm_client_boot_screen_gone();
+        }
         drm_modeset_lock_nointr(dev);
         locked = 1;
         err = drm_atomic_helper_shutdown(dev);
@@ -441,9 +451,6 @@ static int32_t handoff_release(struct drm_i915_private *i915)
     }
     if (i915->display.dp.pps.ready && i915->display.dp.pps.power_cycle_ms > power_cycle_ms) {
         power_cycle_ms = i915->display.dp.pps.power_cycle_ms;
-    }
-    if (boot_screen_in_aperture(i915)) {
-        drm_client_boot_screen_gone();
     }
     intel_dp_aux_dev_unregister(i915);
     intel_i2c_unregister(i915);

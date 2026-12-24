@@ -4,7 +4,7 @@
  * one DONTNEED. A scan that purges them all gives way between two objects
  * after each batch of I915_SHRINK_BATCH purges, with the GEM lock let go
  * and `gem.no_yield` as it was, and revokes each object's maps in one walk
- * of its list of address spaces; a scan that has held the big lock
+ * of its list of address spaces; a scan that has held the GEM lock
  * I915_SHRINK_SLICE_US gives way after its first object. A give-way that
  * finds the GEM lock taken by another thread ends the scan without it,
  * parked at the object it would have looked at next, and the next scan goes
@@ -87,29 +87,34 @@ static uint32_t purged(uint32_t n)
     return got;
 }
 
-/* What each give-way found: the device's purges so far, and whether the
- * GEM lock was free and `gem.no_yield` clear in every one. At the give-way
- * `take_at` another thread takes the GEM lock; at the give-way `close_at`
- * the handle `close_handle_at` closes. */
+/* The scan's give-ways, and what each found: the device's purges so far,
+ * and whether the GEM lock was free and `gem.no_yield` clear in every one.
+ * At the give-way `take_at` another thread takes the GEM lock; at the
+ * give-way `close_at` the handle `close_handle_at` closes. */
 #define BREAKS 16
+static int breaks;
 static uint32_t break_purges[BREAKS];
 static int lock_free, yield_clear, take_at, close_at;
 static uint32_t close_handle_at;
 
-/** The other thread, while the shrinker gives way. */
+/** The other thread, while the shrinker gives way; its own give-ways do not
+ * count. */
 static void on_break(void)
 {
-    if (bkl_breaks <= BREAKS) {
-        break_purges[bkl_breaks - 1] = dev_a->gem.purged;
+    give_way_hook = 0;
+    breaks++;
+    if (breaks <= BREAKS) {
+        break_purges[breaks - 1] = dev_a->gem.purged;
     }
     lock_free = lock_free && !mutex_held(&dev_a->gem.lock);
     yield_clear = yield_clear && dev_a->gem.no_yield == 0;
-    if (bkl_breaks == take_at) {
+    if (breaks == take_at) {
         CHECK(mutex_trylock(&dev_a->gem.lock), "lost: another thread takes the GEM lock");
     }
-    if (bkl_breaks == close_at) {
+    if (breaks == close_at) {
         close_handle(&file_a, close_handle_at);
     }
+    give_way_hook = on_break;
 }
 
 /** Ask the shrinker for `want` frames as kswapd does: the frames it gave,
@@ -123,7 +128,7 @@ static uint32_t scan(uint32_t want, uint32_t *scanned)
     sc.want = want;
     sc.scan = ~0u;
     sc.may_sleep = 1;
-    bkl_breaks = 0;
+    breaks = 0;
     lock_free = yield_clear = 1;
     got = dev_a->gem.shrinker.base.scan(&dev_a->gem.shrinker.base, &sc);
     *scanned = sc.scanned;
@@ -132,8 +137,8 @@ static uint32_t scan(uint32_t want, uint32_t *scanned)
 
 /** A scan of the whole set gives way after each batch of purges, with the
  * GEM lock free and `no_yield` clear, and revokes each object's maps in
- * one walk; then one whose hold of the big lock is long already gives way
- * after its first object. */
+ * one walk; then one that takes a slice for each reading of the clock gives
+ * way after its first object. */
 static void batch_rows(void)
 {
     uint32_t before, seen, i;
@@ -142,12 +147,11 @@ static void batch_rows(void)
     make_set(SET);
     before = dev_a->gem.purged;
     zaps = 0;
-    model_hold_us = 0;
     CHECK(scan(SET, &seen) == SET && purged(SET) == SET && seen == SET,
           "batch: a scan purges every object, each looked at once");
-    CHECK(bkl_breaks == (int)(SET / I915_SHRINK_BATCH) - 1,
+    CHECK(breaks == (int)(SET / I915_SHRINK_BATCH) - 1,
           "batch: it gives way between each batch of purges and the next");
-    for (i = 0; i < (uint32_t)bkl_breaks && i < BREAKS; i++) {
+    for (i = 0; i < (uint32_t)breaks && i < BREAKS; i++) {
         spaced = spaced && break_purges[i] - before == (i + 1u) * I915_SHRINK_BATCH;
     }
     CHECK(spaced, "batch: each give-way comes after a batch of purges");
@@ -160,10 +164,11 @@ static void batch_rows(void)
 
     make_set(SET);
     before = dev_a->gem.purged;
-    model_hold_us = I915_SHRINK_SLICE_US;
+    clock_step = (int64_t)I915_SHRINK_SLICE_US * 1000;
     CHECK(scan(SET, &seen) == SET && purged(SET) == SET, "slice: a scan purges every object");
-    CHECK(bkl_breaks >= 1 && break_purges[0] - before == 1u,
-          "slice: a hold of the big lock already a slice long gives way after the first object");
+    clock_step = 0;
+    CHECK(breaks >= 1 && break_purges[0] - before == 1u,
+          "slice: a hold of the GEM lock a slice long gives way after the first object");
     close_set(SET);
 }
 
@@ -176,7 +181,6 @@ static void lost_rows(void)
     uint32_t seen;
 
     make_set(SET);
-    model_hold_us = 0;
     take_at = 1;
     next = &object(&file_a, handles[SET - 1u - I915_SHRINK_BATCH])->base;
     CHECK(scan(SET, &seen) == I915_SHRINK_BATCH && seen == I915_SHRINK_BATCH &&
@@ -195,7 +199,7 @@ static void lost_rows(void)
     make_set(I915_SHRINK_BATCH + 1u);
     close_at = 1;
     close_handle_at = handles[0];
-    CHECK(scan(SET, &seen) == I915_SHRINK_BATCH && seen == I915_SHRINK_BATCH && bkl_breaks == 1,
+    CHECK(scan(SET, &seen) == I915_SHRINK_BATCH && seen == I915_SHRINK_BATCH && breaks == 1,
           "gone: the object parked at, the last, goes during the give-way; the scan ends");
     CHECK(dev_a->drm.shrink_cursor == 0 && !mutex_held(&dev_a->gem.lock),
           "gone: the walk is at the list's end, the lock free");
@@ -216,7 +220,6 @@ static void marked_rows(void)
     uint64_t changes;
     uint32_t seen;
 
-    model_hold_us = 0;
     model_total = 4u * I915_MARKED_PART;
     make_set(6);
     CHECK(scan(SET, &seen) == 2 && object(&file_a, handles[0])->madv == __I915_MADV_PURGED &&
@@ -286,10 +289,10 @@ int main(void)
     file_a.dev = &dev_a->drm;
     i915_gem_shrinker_register(dev_a);
     before = allocations;
-    bkl_break_hook = on_break;
+    give_way_hook = on_break;
     batch_rows();
     lost_rows();
-    bkl_break_hook = 0;
+    give_way_hook = 0;
     marked_rows();
     i915_gem_shrinker_unregister(dev_a);
     CHECK(!dev_a->drm.objects && !frames_live && !pins_live, "the end: no object or page left");
