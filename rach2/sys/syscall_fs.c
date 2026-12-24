@@ -5808,7 +5808,8 @@ static int32_t open_file(const char *name, int flags, uint32_t mode, const struc
 again:
     rc = vfs_resolve_entry(
         name,
-        (flags & O_NOFOLLOW) || ((flags & O_CREAT) && (flags & O_EXCL)) ? VFS_WALK_NOFOLLOW : 0,
+        ((flags & O_NOFOLLOW) || ((flags & O_CREAT) && (flags & O_EXCL)) ? VFS_WALK_NOFOLLOW : 0) |
+            ((flags & O_CREAT) ? VFS_WALK_CREATE : 0),
         &ref, NULL, &entry, &dir);
     vfs_stamp_get(&st);
     if (!current_proc->walk_consume) {

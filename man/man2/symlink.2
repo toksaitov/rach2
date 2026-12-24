@@ -24,6 +24,10 @@ creates
 with the symbolic-link text
 .Fa target .
 The target is stored without resolving it and need not exist.
+A target that ends in a slash leads to a directory alone: a call that
+follows the link to anything else returns
+.Er ENOTDIR ,
+as on Linux.
 An existing destination, including a dangling symbolic link, is not
 replaced.
 An empty target is refused.

@@ -2912,6 +2912,9 @@ struct walk {
     int flags;          /* VFS_WALK_ flags, WALK_UNMOUNT and WALK_SYNTH */
     int real;           /* judge the search checks by the real ids */
     int missing;        /* it ends at the missing name in `leaf` (VFS_WALK_CREATE) */
+    int to_dir;         /* a link it followed at the path's end has a slash after
+                         * its text, so the end is a directory (`walk_end_dir`)
+                         * */
     struct walk_seen *seen;
     const char *p;    /* the path that is left */
     const char *last; /* in it, the leaf a parent walk ends before, or NULL */
@@ -3582,7 +3585,8 @@ static int walk_link_text(struct walk *w, void *found, int *len)
 /**
  * Put the target of the link `found`, on the mount the walk stands on, in front
  * of `rest`, the path after the link, in `w->links.linkpath`, with the walk's
- * path pages taken at its first link; `found` is let go of. The walk takes its
+ * path pages taken at its first link; `found` is let go of. A slash after the
+ * text of a link at the path's end is noted (`to_dir`). The walk takes its
  * holds before a page it must ask the heap for and before a gate that may stop
  * it. 1 when the target is absolute, 0 when it is relative; WALK_AGAIN; or
  * -ELOOP past VFS_LINK_MAX links, -ENOENT for an empty target, -ENAMETOOLONG,
@@ -3603,6 +3607,10 @@ static int walk_link_read(struct walk *w, void *found, const char *rest)
     }
     rc = rc != 0 ? rc : walk_link_text(w, found, &len);
     walk_put(w, w->cur.mnt, found);
+    if (rc == 0 && len > 0 && lk->target[len - 1] == '/' && walk_at_end(rest)) {
+        w->to_dir = 1;
+        w->plain = 0; /* `walk_step` judges the last name */
+    }
     return rc != 0 ? rc : walk_splice(lk->linkpath, lk->target, len, rest);
 }
 
@@ -4048,6 +4056,13 @@ static int walk_past_file(const struct walk *w)
     return synth_past_present(vfs_synth_vpath(w->cur.mnt, w->cur.node)) ? -ENOTDIR : -ENOENT;
 }
 
+/** Whether the walk is at the last name of a link's text with a slash after it,
+ * for an open that may make a file. */
+static int walk_makes_dir(const struct walk *w)
+{
+    return w->to_dir && (w->flags & VFS_WALK_CREATE) && walk_at_end(w->p);
+}
+
 /**
  * Take one name of the path, after the search check of the directory the walk
  * stands on: `.`, `..` (`walk_up`), a nameless mount (`walk_named`), or a name
@@ -4055,8 +4070,11 @@ static int walk_past_file(const struct walk *w)
  * there ends a walk that may create it, with the name in `w->leaf`. A name of a
  * table that the walk cannot take by itself, a link of /proc to follow to its
  * object among them (`walk_leaves_link`), is left to the type, which takes it
- * with the rest of the path in WALK_BIG (`walk_rest`). 0, WALK_ENDS,
- * WALK_AGAIN, or a negative errno.
+ * with the rest of the path in WALK_BIG (`walk_rest`). The last name of a
+ * link's text with a slash after it is -EISDIR for an open that may make a
+ * file, whatever has the name, as Linux's `open_last_lookups` answers before it
+ * looks (`trailing_slashes`, fs/namei.c). 0, WALK_ENDS, WALK_AGAIN, or a
+ * negative errno.
  */
 static int walk_step(struct walk *w)
 {
@@ -4070,6 +4088,9 @@ static int walk_step(struct walk *w)
     len = walk_component(&w->p, comp);
     if (len < 0) {
         return len;
+    }
+    if (walk_makes_dir(w)) {
+        return -EISDIR;
     }
     if (comp[0] == '.' && comp[1] == '\0') {
         return 0;
@@ -4205,8 +4226,9 @@ static int walk_rest_link(struct walk *w, void *found, const char *from)
  * `how`, 0 or VFS_LINK, for the part of it from `from` to where the path that
  * is left begins: to the object or the program of a link of /proc, through a
  * link the walk follows, or to the node, where the walk ends
- * (`walk_rest_kind`). 0, WALK_ENDS, WALK_AGAIN, or a negative errno, with
- * `found` let go of.
+ * (`walk_rest_kind`). A descriptor's link at the end is followed here too when
+ * a slash after a link's text asks for the directory it refers to. 0,
+ * WALK_ENDS, WALK_AGAIN, or a negative errno, with `found` let go of.
  */
 static int walk_rest_found(struct walk *w, const char *from, void *found, int how)
 {
@@ -4215,8 +4237,12 @@ static int walk_rest_found(struct walk *w, const char *from, void *found, int ho
     int kept = walk_sys_link_kept(vp, how, w->flags, w->p);
     int kind = kept ? 0 : walk_rest_kind(vp, how, mnt, found, w->last != NULL, w->flags);
     int program = kind == WALK_REST_LINK && vp->kind == VNODE_PROC_EXE;
-    int rc = walk_rest_follow_ok(&w->rules, mnt, vp, kind, w->flags, &w->links.count);
+    int rc;
 
+    if (!kept && w->to_dir && synth_object_link(vp)) {
+        kind = WALK_REST_OBJECT;
+    }
+    rc = walk_rest_follow_ok(&w->rules, mnt, vp, kind, w->flags, &w->links.count);
     if (rc != 0) {
         node_put(mnt, found);
         return rc;
@@ -4487,10 +4513,28 @@ static int walk_path(struct walk *w)
     return rc == WALK_ENDS ? 0 : rc;
 }
 
+/** Whether the walk may end where it stands when a slash after a link's text
+ * asks for a directory (`to_dir`), as Linux's `path_lookupat` and `do_open` ask
+ * under LOOKUP_DIRECTORY (fs/namei.c): 0, -ENOTDIR, -EISDIR for an open that
+ * may make a file, or the error of the node's attributes. */
+static int walk_end_dir(const struct walk *w)
+{
+    struct vfs_mount *mnt = w->cur.mnt;
+    struct vfs_stat st;
+    int rc = vfs_synth_vpath(mnt, w->cur.node) ? synth_walk_mode(mnt, w->cur.node, &st)
+                                               : walk_attrs(mnt, w->cur.node, &st);
+
+    if (rc != 0 || VFS_IS_DIR(st.mode)) {
+        return rc;
+    }
+    return (w->flags & VFS_WALK_CREATE) ? -EISDIR : -ENOTDIR;
+}
+
 /**
  * End the walk where it stands, with the walk gate's WALK_GATE_DONE first: the
  * search check of a directory that is the answer of a parent walk or of one
- * that ends at a missing name, and the last check, with nothing after it that
+ * that ends at a missing name, that of a link's text which names a directory by
+ * its end (`walk_end_dir`), and the last check, with nothing after it that
  * sleeps. 0 with the walk holding where it stands; WALK_AGAIN; or a negative
  * errno. May sleep.
  */
@@ -4507,6 +4551,9 @@ static int walk_end(struct walk *w)
     }
     if (rc == 0 && ((w->flags & VFS_WALK_PARENT) || w->missing)) {
         rc = walk_search(w);
+    }
+    if (rc == 0 && w->to_dir && !vfs_mount_gone(mnt)) {
+        rc = walk_end_dir(w);
     }
     rc = rc == 0 ? walk_end_ok(&w->rules, mnt) : rc;
     if (rc != 0) {
@@ -4542,6 +4589,7 @@ static int walk_open(struct walk *w, const struct vfs_ref **start, const char *p
     w->mode = WALK_READS;
     w->big = big;
     w->missing = 0;
+    w->to_dir = 0;
     w->last = NULL;
     w->down = NULL;
     w->dir_mode = 0;
@@ -5091,7 +5139,7 @@ int vfs_resolve_entry(const char *path, int flags, struct vfs_ref *out, char *re
     record.entry = entry;
     record.scope = NULL;
     record.dir = dir;
-    rc = resolve_path(0, path, flags & ~(VFS_WALK_PARENT | VFS_WALK_CREATE), out, 0, 0, &record);
+    rc = resolve_path(0, path, flags & ~VFS_WALK_PARENT, out, 0, 0, &record);
     if (rc == 0) {
         replay_found(out, entry, dir);
     }
@@ -7376,6 +7424,39 @@ static int proc_child(struct vfs_mount *mnt, void *parent, const char *full, int
     return VFS_STEP;
 }
 
+/** 1 for the name `comp` of `len` bytes when it is `.`, 2 when it is `..`, and
+ * 0 for any other. */
+static int text_dots(const char *comp, uint32_t len)
+{
+    if (comp[0] != '.') {
+        return 0;
+    }
+    return len == 1 ? 1 : len == 2 && comp[1] == '.' ? 2 : 0;
+}
+
+/**
+ * Whether a `.` or a `..` may follow the first `out` bytes of `full` in a path
+ * resolved as text: 0 for a directory that is there, -ENOTDIR for a file, a
+ * process's exe among them, and -ENOENT for what is not there, as a walk that
+ * takes one name at a time answers by its search check (`walk_past_file`).
+ */
+static int synth_dots_ok(const struct synth_view *view, char *full, uint32_t out)
+{
+    struct vpath vp;
+
+    full[out] = '\0';
+    synth_at(view, full, &vp);
+    synth_made(full, &vp);
+    if (vp.kind == VNODE_ENOENT || !synth_past_present(&vp) ||
+        (vp.kind == VNODE_DEV_SUBDIR && !devfs_subdir_present(vp.devdir))) {
+        return -ENOENT;
+    }
+    if (vp.kind == VNODE_DEV_MADE) {
+        return devtree_is_dir(vp.syskey) > 0 ? 0 : -ENOTDIR;
+    }
+    return synth_dir_kind(vp.kind) ? 0 : -ENOTDIR;
+}
+
 /** Finish a synthetic lookup by classifying the last name and holding it. */
 static int synth_final(char *full, const struct synth_view *view, void **node)
 {
@@ -7402,7 +7483,8 @@ static int synth_final(char *full, const struct synth_view *view, void **node)
  * The rest of a path through a synthetic namespace whose root directory
  * `prefix` names, "dev", "proc" or "sys", through the end of `tail`. A `..`
  * inside it is resolved by the text, since the namespace is a table
- * classified by string. A `..` that would climb above the mount root returns
+ * classified by string, once what it follows is known to be a directory
+ * (`synth_dots_ok`). A `..` that would climb above the mount root returns
  * VFS_CLIMB with `*left` at that `..`, which the walk takes at the mount
  * root. A name at the mount root that a nameless mount is entered by, as
  * `shm` in /dev after `pts/..`, returns VFS_ROOT with `*left` at that name;
@@ -7438,7 +7520,7 @@ static int synth_rest(struct vfs_mount *mnt, const char *prefix, const struct sy
     const char *p = tail->start;
     const char *end = tail->end;
     char *full = path_buf_get();
-    int kind;
+    int kind, dots;
 
     if (!full) {
         return -ENOMEM;
@@ -7470,10 +7552,15 @@ static int synth_rest(struct vfs_mount *mnt, const char *prefix, const struct sy
             kind = VFS_ROOT;
             goto done;
         }
-        if (len == 1 && comp[0] == '.') {
+        dots = text_dots(comp, len);
+        kind = dots && out > plen ? synth_dots_ok(view, full, out) : 0;
+        if (kind != 0) {
+            goto done;
+        }
+        if (dots == 1) {
             continue;
         }
-        if (len == 2 && comp[0] == '.' && comp[1] == '.') {
+        if (dots == 2) {
             if (out <= plen) {
                 *left = comp;
                 kind = VFS_CLIMB;

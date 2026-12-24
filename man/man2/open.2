@@ -273,9 +273,12 @@ follows a final symbolic link even under
 and returns
 .Er ENOTDIR
 when the path reaches anything but a directory.
+So does a final symbolic link whose own text ends in a slash, once it is
+followed.
 With
 .Dv O_CREAT ,
-which asks for a file, such a path creates nothing: it returns
+which asks for a file, such a path creates nothing, and neither does such
+a link: it returns
 .Er EISDIR
 once the directories before its last name are walked, and a last
 .Pa \&.

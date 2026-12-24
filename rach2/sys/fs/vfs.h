@@ -1010,7 +1010,9 @@ struct vfs_ref {
 /* A walk of `vfs_resolve_scoped` that may end at a last name that does not
  * exist, as an open with O_CREAT may: it then returns VFS_MISSING with the
  * parent directory held and the name in `leaf`, after following a link at
- * the end to the name its target ends with, unless VFS_WALK_NOFOLLOW. */
+ * the end to the name its target ends with, unless VFS_WALK_NOFOLLOW. For it
+ * and for `vfs_resolve_entry`, which finds no missing name, the flag makes a
+ * link at the end whose text ends in a slash EISDIR. */
 #define VFS_WALK_CREATE   0x10
 #define VFS_MISSING       1
 /* Flags of `vfs_resolve_fd` for a final /proc/PID/fd/N link: MOUNT requires
@@ -1093,6 +1095,8 @@ void vfs_init(void);
  * `readlink`; EACCES or ENOTDIR from the search check; EACCES for a link of
  * /proc to another process's file or directory that the caller may not read,
  * and ENOTDIR for a path past such a link to a pipe, a socket or a device;
+ * ENOTDIR for a link at the end whose text ends in a slash and that leads to no
+ * directory;
  * ENAMETOOLONG for a component over VFS_NAME_MAX, a leaf over `leafcap` or a
  * link's expansion over VFS_PATH_MAX; ELOOP past VFS_LINK_MAX links; ENOENT
  * for an empty link target or before a root is installed; EINVAL for a parent

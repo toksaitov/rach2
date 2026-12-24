@@ -64,7 +64,12 @@
  * trailing slash is followed by the calls that look it up, O_NOFOLLOW and
  * AT_SYMLINK_NOFOLLOW notwithstanding, lchown and utimensat changing the
  * directory and not the link, and is ENOTDIR to unlink and rename, in /dev/shm
- * and on an ext2 root.
+ * and on an ext2 root. There too a link whose own text ends in a slash leads to
+ * a directory alone: one to a file is ENOTDIR to stat, access, open, with
+ * O_PATH too, chdir, statfs, truncate and openat2, and one to a file or to a
+ * name that nothing has is EISDIR to open with O_CREAT, which makes nothing. A
+ * device, a file of /proc and the link /proc/self/exe are ENOTDIR to those
+ * calls with a ".." or a "." after them.
  *
  * With a directory argument, which the machine.ext2 cases give as /tmp
  * on an ext2 root, the probe's own directory is made there and must have a
@@ -90,9 +95,9 @@
  * `ext2-lseek-reuse`, `ext2-seekdir-reuse`, `ext2-lseek-limit` and
  * `ext2-getdents-removed` on ext2, or `places` without them; and `links`,
  * `links` with
- * `own-link-followed` and `own-link-unlink-enotdir`, or `none`, for a file
- * system with no symbolic links. A failure before the probe has tried a
- * symbolic link reports no branch of `links`.
+ * `own-link-followed`, `own-link-unlink-enotdir` and `own-link-text-slash`, or
+ * `none`, for a file system with no symbolic links. A failure before the probe
+ * has tried a symbolic link reports no branch of `links`.
  */
 
 #define _GNU_SOURCE
@@ -118,6 +123,13 @@
 
 /* The renameat2 flag, which musl does not declare. */
 #define RENAME_NOREPLACE 1
+
+/* openat2's number, the same on both architectures, and its `struct open_how`,
+ * which musl does not declare either. */
+#define NR_OPENAT2 437
+struct how {
+    unsigned long long flags, mode, resolve;
+};
 
 /* The directory the probe makes, and its entries. */
 static char base[256], file[300], sub[300], link_name[300];
@@ -186,7 +198,8 @@ static const char *const start_ids[] = {"symlink-or-eperm",   "own-dir-types",  
 static const char *const reuse_ids[] = {"ext2-lseek-reuse", "ext2-seekdir-reuse",
                                         "ext2-lseek-limit", "ext2-getdents-removed"};
 static const char *const root_ids[] = {"root-ebusy", "root-eexist", "root-bind"};
-static const char *const synth_ids[] = {"proc-dot-rename", "dev-noreplace", "synth-new-slash"};
+static const char *const synth_ids[] = {"proc-dot-rename", "dev-noreplace", "synth-new-slash",
+                                        "synth-file-dots"};
 static const char *const taken_ids[] = {"synth-taken"};
 static const char *const unreadable_ids[] = {"unreadable-taken"};
 static const char *const devices_ids[] = {"device-enotdir"};
@@ -222,7 +235,8 @@ static const char *const own_ids[] = {"own-open-enotdir",
                                       "own-connect-slash",
                                       "own-umount-slash",
                                       "own-link-followed",
-                                      "own-link-unlink-enotdir"};
+                                      "own-link-unlink-enotdir",
+                                      "own-link-text-slash"};
 static const char *const shm_ids[] = {"shm-open-enotdir",
                                       "shm-access-enotdir",
                                       "shm-chmod-enotdir",
@@ -255,7 +269,8 @@ static const char *const shm_ids[] = {"shm-open-enotdir",
                                       "shm-connect-slash",
                                       "shm-umount-slash",
                                       "shm-link-followed",
-                                      "shm-link-unlink-enotdir"};
+                                      "shm-link-unlink-enotdir",
+                                      "shm-link-text-slash"};
 static const char *const types_ids[] = {"dev-types", "proc-types", "proc-list-ended"};
 static const char *const given_ids[] = {"root-bin-types"};
 static const char *const texts_ids[] = {"cpuinfo",     "self-mounts",     "loadavg",
@@ -284,7 +299,7 @@ static struct group *const groups[] = {
 
 /* The rows of `link_ends`, the last of `dir_end_calls`, which the probe's own
  * directory has only where the file system has symbolic links. */
-#define LINK_ROWS 2
+#define LINK_ROWS 3
 
 /** Report every row not yet reported not run, and end the report. */
 static void finish(void)
@@ -782,7 +797,8 @@ static int fd_refused(int fd, int err)
  * e, which the rows make, the name n, which nothing has, the socket file k,
  * the program x, a script and then an ELF image, and the symbolic link ld to
  * s, which the rows make and remove, each also with a slash after it, "s",
- * or a last "." or "..". */
+ * or a last "." or ".."; and the links lf and ln, whose own texts are "f/" and
+ * "n/". */
 struct ends {
     char f[300], fs[304], fdot[304];
     char s[300], ss[304], sdot[304], sdotdot[304];
@@ -790,6 +806,7 @@ struct ends {
     char n[300], ns[304], ndot[304];
     char k[300], ks[304], x[300];
     char ld[300], lds[304];
+    char lf[300], ln[300];
 };
 
 /** Fill `p` with the paths of the rows in `dir`. */
@@ -813,6 +830,8 @@ static void ends_in(struct ends *p, const char *dir)
     snprintf(p->x, sizeof(p->x), "%s/x", dir);
     snprintf(p->ld, sizeof(p->ld), "%s/ld", dir);
     snprintf(p->lds, sizeof(p->lds), "%s/ld/", dir);
+    snprintf(p->lf, sizeof(p->lf), "%s/lf", dir);
+    snprintf(p->ln, sizeof(p->ln), "%s/ln", dir);
 }
 
 /**
@@ -1277,6 +1296,64 @@ static int socket_ends(const struct ends *p)
     return 0;
 }
 
+/** openat2 of `path` with `flags`, a mode of 0644 under O_CREAT and no RESOLVE_
+ * flag: a descriptor, or -1 with errno set. */
+static int openat2_path(const char *path, int flags)
+{
+    struct how how;
+
+    memset(&how, 0, sizeof(how));
+    how.flags = (unsigned long long)(unsigned)flags;
+    how.mode = flags & O_CREAT ? 0644 : 0;
+    return (int)syscall(NR_OPENAT2, AT_FDCWD, path, &how, sizeof(how));
+}
+
+/** Whether `path`, which leads to something that is no directory but names a
+ * directory by an end, its own or that of a link's text, is ENOTDIR to the
+ * calls that look it up: stat, access, open, with O_PATH too, openat2, chdir,
+ * statfs and truncate. */
+static int no_directory(const char *path)
+{
+    struct statfs sf;
+    struct stat st;
+
+    return refused(stat(path, &st), ENOTDIR) && refused(access(path, F_OK), ENOTDIR) &&
+           fd_refused(open(path, O_RDONLY), ENOTDIR) && fd_refused(open(path, O_PATH), ENOTDIR) &&
+           fd_refused(openat2_path(path, O_RDONLY), ENOTDIR) && refused(chdir(path), ENOTDIR) &&
+           refused(statfs(path, &sf), ENOTDIR) && refused(truncate(path, 0), ENOTDIR);
+}
+
+/**
+ * Links whose own text ends in a slash, which asks for a directory as a slash
+ * after the path does: `lf`, whose text is "f/", is ENOTDIR (`no_directory`),
+ * and EISDIR to an open and an openat2 with O_CREAT; `ln`, whose text is "n/",
+ * is ENOENT to an open, and with O_CREAT EISDIR, which makes nothing at n, as
+ * Linux answers before it looks the name up; and lstat finds a link in both. 0,
+ * or 1 once the failure is reported.
+ */
+static int link_texts(const struct ends *p)
+{
+    struct stat st;
+    int ok = symlink("f/", p->lf) == 0 && symlink("n/", p->ln) == 0;
+
+    if (!ok) {
+        return fail("make links whose texts end in a slash");
+    }
+    if (!no_directory(p->lf) || !fd_refused(open(p->lf, O_RDWR | O_CREAT, 0644), EISDIR) ||
+        !fd_refused(openat2_path(p->lf, O_RDWR | O_CREAT), EISDIR) || lstat(p->lf, &st) != 0 ||
+        !S_ISLNK(st.st_mode)) {
+        return fail("a link whose text is a file's name and a slash was not refused as Linux does");
+    }
+    if (!fd_refused(open(p->ln, O_RDONLY), ENOENT) ||
+        !fd_refused(open(p->ln, O_RDWR | O_CREAT, 0644), EISDIR) ||
+        !fd_refused(openat2_path(p->ln, O_RDWR | O_CREAT), EISDIR) ||
+        !refused(lstat(p->n, &st), ENOENT)) {
+        return fail("O_CREAT through a link whose text is a new name and a slash was not EISDIR");
+    }
+    held();
+    return 0;
+}
+
 /**
  * A symbolic link to a directory named with a trailing slash names the
  * directory, and the calls that look the path up follow it, as Linux's do,
@@ -1319,10 +1396,10 @@ static int link_ends(const struct ends *p)
  * The calls that take a path, other than the stat calls, given one that
  * names a directory by its end, in `dir`, which has the regular file f and
  * the directory s: `lookup_ends`, `make_ends`, `remove_ends`, `at_ends`,
- * `exec_ends` and `socket_ends`, and `link_ends` where the symbolic link ld
- * can be made, which `need_links` requires, with the empty directory e and
- * the link made for them and taken away after, as is whatever a failing row
- * made at n. 0, or 1 once the failure is reported.
+ * `exec_ends` and `socket_ends`, and `link_ends` and `link_texts` where the
+ * symbolic link ld can be made, which `need_links` requires, with the empty
+ * directory e and the links made for them and taken away after, as is whatever
+ * a failing row made at n. 0, or 1 once the failure is reported.
  */
 static int dir_end_calls(const char *dir, int need_links)
 {
@@ -1356,9 +1433,11 @@ static int dir_end_calls(const char *dir, int need_links)
         rc = socket_ends(&p);
     }
     if (rc == 0 && links) {
-        rc = link_ends(&p);
+        rc = link_ends(&p) || link_texts(&p);
     }
     unlink(p.ld);
+    unlink(p.lf);
+    unlink(p.ln);
     rmdir(p.e);
     unlink(p.n);
     rmdir(p.n);
@@ -1436,10 +1515,16 @@ static int root_rows(void)
  * the mount point /dev; a new name with a slash after it is ENOENT to
  * symlink and link when the namespace does not have it, and EEXIST to
  * symlink and mknod, and EADDRINUSE to bind, when it does, a mount point
- * among them. 0, or 1 once the failure is reported.
+ * among them. And a "." or a ".." after a name there that is no directory, a
+ * link to a program's file among them, is ENOTDIR to the calls that look the
+ * path up (`no_directory`). 0, or 1 once the failure is reported.
  */
 static int synth_name_rows(void)
 {
+    static const char *const no_dirs[] = {"/dev/null/..",      "/dev/null/.",
+                                          "/proc/version/..",  "/proc/self/stat/../stat",
+                                          "/proc/self/exe/..", "/proc/sys/kernel/ostype/.."};
+    unsigned i;
     int s;
     int made;
 
@@ -1471,6 +1556,12 @@ static int synth_name_rows(void)
     }
     if (made) {
         return fail("a new name in /dev or /proc with a trailing slash was not ENOENT or EEXIST");
+    }
+    held();
+    for (i = 0; i < sizeof(no_dirs) / sizeof(no_dirs[0]); i++) {
+        if (!no_directory(no_dirs[i])) {
+            return fail("a . or .. after a file of /dev or /proc was not ENOTDIR");
+        }
     }
     held();
     return 0;
