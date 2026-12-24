@@ -40,6 +40,7 @@
  */
 
 #include "loop.h"
+#include "../fs/sysfs_dev.h"
 #include "../mm/filemap.h"
 
 #include "../fs/bcache.h"
@@ -513,6 +514,7 @@ static void loop_release(struct loop_device *loop)
     if (mnt) {
         vfs_desc_close(mnt, node, handle);
     }
+    sysfs_dev_kick();
 }
 
 /**
@@ -573,6 +575,7 @@ void loop_device_gone(block_device_t *device)
         loops[i].release_due = 1;
         loops[i].leaving = 1;
         spin_unlock_irqrestore(&loop_lock, flags);
+        sysfs_dev_kick();
         bcache_device_gone(&loops[i].dev);
         flags = spin_lock_irqsave(&loop_lock);
         loops[i].leaving = 0;
@@ -790,6 +793,9 @@ static int loop_publish(struct loop_device *loop, void *node, block_device_t *ba
         loop->attached = 1;
     }
     spin_unlock_irqrestore(&loop_lock, flags);
+    if (rc == 0) {
+        sysfs_dev_kick();
+    }
     return rc;
 }
 

@@ -33,6 +33,7 @@
 #include "loop.h"
 #include "../fs/bcache.h"
 #include "../fs/devfs.h"
+#include "../fs/sysfs_dev.h"
 #include "../fs/vfs.h"
 #include "../klog.h"
 #include "../lib/kerrno.h"
@@ -340,6 +341,7 @@ static void close_down(int n)
 
     if (d) {
         d->present = 0;
+        sysfs_dev_kick();
         for (k = -1; k < d->table.count; k++) {
             loop_device_gone(view_of(d, k));
             bcache_device_gone(view_of(d, k));

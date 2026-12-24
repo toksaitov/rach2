@@ -3578,6 +3578,7 @@ void devfs_disk_withdraw(void)
             d->whole.present = 0;
         }
     }
+    sysfs_dev_kick();
 }
 
 /**
@@ -3606,6 +3607,7 @@ void devfs_disk_publish(struct disk *d)
     if (d->size_lock) {
         spin_unlock_irqrestore(d->size_lock, flags);
     }
+    sysfs_dev_kick();
 }
 
 /**
