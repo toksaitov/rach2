@@ -165,7 +165,8 @@ static int connector_on(const struct drm_connector *c)
 /** A connector's attribute `arg`, as Linux's drm_sysfs.c writes it:
  * `status` connected, disconnected or unknown; `enabled` while an encoder
  * drives it; `dpms` On or Off; `modes` one name to a line; `edid` the
- * sink's bytes; `connector_id` its object's ID; `uevent` its type. */
+ * sink's bytes; `connector_id` its object's ID; `uevent` its type. -ENODEV
+ * once the device is unplugged, for a file that needs the commit lock. */
 static int32_t show_connector(void *obj, int arg, char *buf, uint32_t cap)
 {
     struct drm_connector *c = (struct drm_connector *)obj;
@@ -179,8 +180,8 @@ static int32_t show_connector(void *obj, int arg, char *buf, uint32_t cap)
     int locked = arg == CONN_ENABLED || arg == CONN_DPMS || arg == CONN_MODES || arg == CONN_EDID;
 
     emit_init(&e, buf, cap);
-    if (locked) {
-        drm_modeset_lock_nointr(c->dev);
+    if (locked && drm_modeset_lock_plugged(c->dev) != 0) {
+        return -ENODEV;
     }
     switch (arg) {
     case CONN_STATUS:
