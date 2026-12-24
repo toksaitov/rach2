@@ -257,6 +257,12 @@ void filemap_file_truncated(const struct vfs_mount *mnt, uint64_t ino, uint64_t 
  * another file of the file system does not. This may sleep. */
 int filemap_sync_file(const struct open_file *ofd);
 
+/** `filemap_sync_file` for the file `ino` of `mnt`, which a file system names
+ * so before a change that must not overtake the file's bytes: its dirty pages
+ * are written to the file, and nothing waits for the disk. The caller holds no
+ * lock of the file, which each write takes. */
+int filemap_write_file(const struct vfs_mount *mnt, uint64_t ino);
+
 /** For sync, write back the dirty pages of every file a shared mapping maps
  * or left dirty pages of. A file whose mount's unmount writes is waited for
  * (`vfs_ending_wait`), so the caller is on no mount. A failure is not answered
