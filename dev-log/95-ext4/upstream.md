@@ -45,3 +45,14 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: `orphan-truncate.patch` of `vendor/e2fsprogs` unmaps every block past the end and frees the last cluster when no block that stays is in it. Rach2's driver does not mount such a volume.
 * Status: unreported.
 * Next: `super.c` on the branch master is that of 1.47.4 (the entry above); report it with that one.
+
+## Linux's ext4 lists a block again when its last names go
+
+* Project: Linux 6.12.107, Debian's `linux-image-6.12.107+deb13-cloud-amd64-unsigned` 6.12.107-1, which `tests/kvm/guests/debian.txt` pins. The lines below are of 6.12.115.
+* Fails: a program that lists a directory without an index gets names twice, though nobody touched them, when the last names of a block are removed while its listing stands just before them. `ext4_readdir` (`fs/ext4/dir.c:236`) goes through the block from its start when the directory has changed, to find a record at or past its place. The record before the removed ones now ends with the block, so the offset it finds is the block's size. Line 254 joins that to the block's place by `|`, not by `+`: for a block with an odd number the bit is set already, so the place falls back to the block's start and all its names come again. For an even one it is the next block's, which is right.
+* Found: 2026-12-25 on the testing PC, milestone 95, task #7002, where Rach2 and Linux change the same directories in turn (`htree/turns.sh`): a listing of Linux beside four processes that make, rename and remove names gave 29 names twice.
+* Reproduction: `htree/again.c` as process 1 of a guest, with a second disk made by `mke2fs -t ext3 -b 4096 -O ^dir_index`. It lists 340 names, a name a call, and removes the last name of a block once the one before it was given.
+* Evidence: 67 names twice for block 1 and for block 3, none for blocks 2 and 4. On the kernel of this task the same program gets each name once for all four.
+* Rach2: nothing to repair; `dir_realign` in `ext2_dir.c` goes on at the next block. `turns.c` lets Linux give a name twice in a directory without an index.
+* Status: unreported.
+* Next: `fs/ext4/dir.c` on the branch master, read on 2026-12-25 with its last change of 2026-12-21, has the same expression at line 260; look through the archive of linux-ext4 and see whether `fs/ext2` and `fs/ext3` of older versions differ, then send a patch that adds the offset.

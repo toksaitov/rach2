@@ -285,6 +285,7 @@ int main(void)
         volume("/dev/vdb", "ext4");
     } else {
         volume("/dev/disk0", "ext2");
+        volume("/dev/disk1", "ext3");
     }
     volume("none", "tmpfs");
     printf("names-scale: done\n");
