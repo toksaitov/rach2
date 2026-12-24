@@ -622,25 +622,19 @@ static int attr_atime(uint32_t attr, uint32_t *flags)
 /** Open the root of `m`, the mount `made` of the detached namespace `ns`,
  * O_PATH, with the namespace given to the description; with `rc`, the error
  * of the mount's making, or on one here, the namespace ends and the mount
- * with it. So it does when another thread has closed the descriptor since it
- * was there to close, whose number may be another file's by now. */
+ * with it. A close by another thread meanwhile ends the description only at
+ * the end of this call, which holds the number it allocated (`fd_alloc`), and
+ * finds the namespace there. */
 static long tree_install(struct mntns *ns, struct vfs_mount *m, int rc, int cloexec)
 {
-    fd_entry_t held;
-
     if (rc == 0) {
         rc = mount_open_root(m, cloexec ? O_CLOEXEC_FLAG : 0);
     }
-    if (rc >= 0 && fd_peek_hold(current_proc, rc, &held) == 0) {
-        if (held.ofd && (held.ofd->vmnt == m || held.ofd->synth_mnt == m)) {
-            held.ofd->tree = ns;
-            ns = NULL;
-        }
-        fd_peek_drop(&held);
-    }
-    if (ns) {
+    if (rc < 0) {
         vfs_tree_closed(ns);
+        return rc;
     }
+    fd_slot(current_proc->fds, rc)->ofd->tree = ns;
     return rc;
 }
 
