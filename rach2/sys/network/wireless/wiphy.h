@@ -61,8 +61,7 @@ void wlan_set_event_handler(wlan_event_fn handler);
 /** Register nl80211's family, let the software radio register with the
  * registry and make the radios `rach2.wsim=N` asks for; until then
  * /dev/wsim refuses opens. Boot calls it once the network stack is set up,
- * in process context under the big lock without net_lock. Returns the
- * number of radios made. */
+ * in process context without net_lock. Returns the number of radios made. */
 int wlan_init(void);
 
 /** Return registered phy index, or NULL. The caller has the station's lock or
