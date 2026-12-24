@@ -488,11 +488,12 @@ static void fat_put(struct vfs_mount *mnt, void *node)
 
     while (n && !ref_put_unless_last(&n->refs)) {
         struct fat_mount *fm = n->fm;
-        struct fat_node *up = n->up;
+        struct fat_node *up;
 
         if (!node_leaves(fm, n)) {
             return;
         }
+        up = n->up; /* a removal could set it until the node left */
         if (n->unlinked && n->first != 0) {
             vfs_ns_lock(mnt);
             free_chain(fm, n->first);
