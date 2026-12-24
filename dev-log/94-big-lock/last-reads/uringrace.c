@@ -39,6 +39,7 @@ struct shared {
 };
 static struct shared *sh;
 static int rounds = 300;
+static int full; /* the second pass, whose rounds are enough to meet each case */
 
 struct ring {
     int fd;
@@ -447,7 +448,7 @@ static void r_fixed(void)
     ring_open(&ring, 16);
     sh->at[1] = 0;
     crew(f_fixed);
-    if (!sh->at[2] || !sh->at[3]) bad("no transfer done, or none refused", sh->at[2], sh->at[3]);
+    if (full && (!sh->at[2] || !sh->at[3])) bad("no transfer done, or none refused", sh->at[2], sh->at[3]);
     close(ring.fd); ring_unmap(&ring);
     munmap(area, SPAN);
     close(files[0]); close(files[1]);
@@ -714,7 +715,7 @@ static void herd(void (*fn)(int))
 static void r_entries(void)
 {
     herd(entries);
-    if (!sh->at[5] || !sh->at[6]) bad("no cancellation won, or none lost", sh->at[5], sh->at[6]);
+    if (full && (!sh->at[5] || !sh->at[6])) bad("no cancellation won, or none lost", sh->at[5], sh->at[6]);
 }
 
 /* A command to a device that a clone gives another connection meanwhile: the
@@ -767,7 +768,7 @@ static void r_clone(void)
     mkdir("/tmp/f", 0755);
     if (fork() == 0) { clones(0); _exit(0); }
     if (wait(&st) < 0 || st) bad("the process's end", st, 0);
-    if (!sh->at[7]) bad("no clone done", 0, 0);
+    if (full && !sh->at[7]) bad("no clone done", 0, 0);
 }
 
 static const struct { const char *name; void (*run)(void); } rows[] = {
@@ -803,6 +804,7 @@ int main(int argc, char **argv)
     sh = mmap(NULL, sizeof(*sh), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     for (pass = 0; pass < 2; pass++) {
         int n = rounds;
+        full = pass;
         if (pass == 0) rounds = n / 10;
         for (i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
             struct timespec a, b;
