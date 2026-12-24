@@ -146,11 +146,6 @@ int procfs_fd_count(int pid);
  */
 int procfs_open(const struct vpath *vp, int flags);
 
-/** Whether `procfs_open` of the file `vp` for reading runs under the big lock:
- * of a table of mounts, a vector's file, the ACPI call file and the memory of a
- * PCI function's BAR. Any other takes it itself for a text that needs it. */
-int procfs_open_big(const struct vpath *vp);
-
 /** The inode of /proc/irq for vector -1, its vector's directory at attr 0,
  * or its requested and effective mask files at attrs 1 and 2. */
 uint32_t procfs_ino_irq(int vector, int attr);
