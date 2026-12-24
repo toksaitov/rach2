@@ -459,6 +459,82 @@ static void newname_copied_row(int part, int added)
                          : "each state has the file or its copy");
 }
 
+/** The write of a device that fails each one: -EIO. */
+static int newname_refuse(block_device_t *d, uint64_t lba, uint32_t count, const void *buf)
+{
+    (void)d;
+    (void)lba;
+    (void)count;
+    (void)buf;
+    return -EIO;
+}
+
+/**
+ * Leave the cache's next misses the buffers of a device that was lost after
+ * each of their writes failed. Returns whether every write did.
+ */
+static int newname_lost_buffers(void)
+{
+    block_device_t lost = dev;
+    uint64_t blk;
+    int failed = 1;
+
+    lost.flags = BLOCK_FAULT_SAFE;
+    lost.write = newname_refuse;
+    for (blk = 0; blk < 16; blk++) {
+        struct bbuf *b = bcache_get(&lost, blk);
+
+        if (!b) {
+            failed = 0;
+            break;
+        }
+        bcache_dirty(b);
+        bcache_release(b);
+        failed &= bcache_sync_block(&lost, blk) != 0;
+    }
+    bcache_device_gone(&lost);
+    return failed;
+}
+
+/**
+ * A file copied to a directory whose block lies in a buffer that a lost
+ * device left, its last write there failed: another file of that directory is
+ * removed, which stays in the cache, and then the one that was copied, whose
+ * removal an fsync of its directory writes. The failure is the lost device's,
+ * so the block counts as dirty from the copy's name on, and the last removal
+ * has it written first (`names_commit`).
+ */
+static void newname_reused_row(void)
+{
+    void *a = 0, *b = 0;
+    uint64_t blk = 0;
+    int rc;
+
+    if (flush_row_mount()) {
+        a = newname_dir(mnt.root, "a", "/a");
+        b = newname_dir(mnt.root, "b", "/b");
+        rc = newname_file(a, "x", 0);
+        rc = rc == 0 ? newname_file(b, "t", 1) : rc;
+        check(rc == 0 && OPS->sync(&mnt) == 0 && newname_capture() &&
+                  debugfs_numbers("stat /b", "(0):", &blk, 1) == 1,
+              "a file made and synced in each of two directories");
+        bcache_forget(&dev, blk);
+        check(!bcache_cached(&dev, blk) && newname_lost_buffers(),
+              "one directory's block leaves the cache, and a device is lost whose writes failed");
+        rc = newname_file(b, "y", 0);
+        check(rc == 0 && bcache_dirtied(&dev, blk) != 0,
+              "the other's file is copied to it, whose block then counts as dirty");
+        rc = OPS->unlink(&mnt, b, "t");
+        rc = rc == 0 ? OPS->unlink(&mnt, a, "x") : rc;
+        check(rc == 0 && newname_fsync(a) == 0 && newname_is("/b/y", 0),
+              "its older file is removed, then the one that was copied, whose directory is synced");
+        newname_put_dir(b);
+        newname_put_dir(a);
+    }
+    newname_judge(newname_copied, "each state has the file or its copy, whose directory's block "
+                                  "is in a buffer of a lost device");
+}
+
 /** Whether the name given last is there only with the file made before it. */
 static int newname_ahead(void)
 {
@@ -569,6 +645,7 @@ static void newname_rows(void)
     newname_copied_row(0, 0);
     newname_copied_row(1, 0);
     newname_copied_row(0, 1);
+    newname_reused_row();
     newname_ahead_row();
     newname_given_row();
 }
