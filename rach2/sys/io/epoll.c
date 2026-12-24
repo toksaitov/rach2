@@ -134,6 +134,10 @@ struct epoll {
     struct spinlock lock;
     struct epitem *rdhead;
     struct epitem *rdtail;
+    /* Under `lock`: the registrations on the ready list or on the batch a wait
+     * or a poll of the set has in hand, one word that a wait reads without the
+     * lock (`ep_available`). */
+    uint32_t ready;
     /* The sleepers of epoll_wait, as Linux's `ep->wq`, and the pollers of
      * the set, poll's and select's records and the registrations of the
      * set in other sets, as `ep->poll_wait`. */
@@ -201,6 +205,7 @@ static void ep_put(struct epoll *ep)
  * `lock` is held. */
 static void rd_link(struct epoll *ep, struct epitem *it, int at_head)
 {
+    ep->ready += it->rdstate == EPI_IDLE;
     if (at_head) {
         it->rdprev = NULL;
         it->rdnext = ep->rdhead;
@@ -238,6 +243,7 @@ static void rd_unlink(struct epoll *ep, struct epitem *it)
     }
     it->rdnext = it->rdprev = NULL;
     it->rdstate = EPI_IDLE;
+    ep->ready--;
 }
 
 /**
@@ -434,6 +440,7 @@ static void batch_end(struct epoll *ep, struct ep_batch *b)
         } else {
             it->rdnext = NULL;
             it->rdstate = EPI_IDLE;
+            ep->ready--;
         }
     }
     wake = ep->rdhead != NULL;
@@ -1090,13 +1097,16 @@ long sys_epoll_ctl(struct isr_params *params)
     return rc;
 }
 
-/** Whether the set `ctx` has a registration on its ready list, read
- * without its lock, as Linux's `ep_events_available`: the wait's test
- * before it sleeps, which a wake that puts one there follows with its
- * wake of the sleepers. */
+/** Whether the set `ctx` has a registration on its ready list, or on the
+ * batch another wait or a poll of the set has taken from it, read without the
+ * lock, as Linux's `ep_events_available`, which asks for a scan under way too:
+ * the wait's test before it sleeps, which a wake that puts one there follows
+ * with its wake of the sleepers. After a yes `send_events` waits for the
+ * batch's end at the set's `mtx`, so that a wait that may not sleep reports an
+ * event that is there. */
 static int ep_available(void *ctx)
 {
-    return ((const struct epoll *)ctx)->rdhead != NULL;
+    return *(const volatile uint32_t *)&((const struct epoll *)ctx)->ready != 0;
 }
 
 /**

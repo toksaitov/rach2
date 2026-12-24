@@ -22,14 +22,16 @@
  * outer one for the kinds its own registrations watch. A one-shot
  * registration reports once and then nothing until EPOLL_CTL_MOD. A wait on
  * a set of many registrations polls only those a wake or an earlier report
- * put on its ready list. A wake of an object that two sets watch with
- * EPOLLEXCLUSIVE, each with a sleeper, wakes one sleeper and readies one
+ * put on its ready list. A wait that may not sleep, begun while another's
+ * batch has the only ready registration, finds the set ready, and one begun
+ * once a batch has dropped it does not. A wake of an object that two sets watch
+ * with EPOLLEXCLUSIVE, each with a sleeper, wakes one sleeper and readies one
  * set, and with no sleeper readies both, as Linux's; EPOLLEXCLUSIVE with
  * EPOLL_CTL_MOD, with a set or with EPOLLPRI is EINVAL. An EPOLL_CTL_ADD that
- * would nest sets more than four deep below the outermost, or make a cycle,
- * is ELOOP, whether the chain would grow above the set added to, below the
- * set added, or both, and a set held by two paths counts by the longer. Five
- * sets nest, and a wait on the first reports an object in the fifth.
+ * would nest sets more than four deep below the outermost, or make a cycle, is
+ * ELOOP, whether the chain would grow above the set added to, below the set
+ * added, or both, and a set held by two paths counts by the longer. Five sets
+ * nest, and a wait on the first reports an object in the fifth.
  *
  * A registration lasts while its open file is open, whatever became of the
  * number it was added by, and reports its file's events as in Linux; the
@@ -64,6 +66,10 @@ static uint8_t arena[1024];
 static int failures;
 /* The polls of model objects since a row last cleared the count. */
 static int polls;
+/* A set each poll of a model object looks at as another thread's wait would
+ * before it sleeps or gives up, or NULL, and how many looks found it ready. */
+static struct epoll *looked_at;
+static int seen_ready;
 
 /** Count and print a failure when `condition` is false. */
 #define CHECK(condition, detail)                            \
@@ -90,6 +96,9 @@ static short model_poll(fd_entry_t *e, short events, struct wait_queue **wq)
     struct model *m = (struct model *)e->priv;
 
     polls++;
+    if (looked_at) {
+        seen_ready += ep_available(looked_at);
+    }
     if (wq) {
         *wq = &m->wq;
     }
@@ -725,6 +734,40 @@ static void large_set(void)
     close_fd(ep);
 }
 
+/**
+ * While a wait has a set's only ready registration on its batch, the look of
+ * another wait finds the set ready, as Linux's ep_events_available asks for a
+ * scan under way too: one with a timeout of 0 would otherwise report nothing
+ * for a descriptor that is ready throughout. Once a batch has dropped the
+ * registration, whose object is no longer ready, the look finds nothing, and
+ * neither does it after the registration's removal from the list.
+ */
+static void beside_a_batch(void)
+{
+    static struct model m;
+    int ep = create();
+    int fd = open_model(&m, POLLIN);
+    struct epoll *set = (struct epoll *)slot(ep)->priv;
+
+    CHECK(!ep_available(set), "an empty set is not ready");
+    CHECK(add(ep, fd, EPOLLIN) == 0 && ep_available(set), "a ready registration readies its set");
+    looked_at = set;
+    seen_ready = 0;
+    polls = 0;
+    CHECK(wait_set(ep) == 1 && polls == 1 && seen_ready == 1,
+          "a look at a set whose batch another wait has finds it ready");
+    CHECK(wait_set(ep) == 1 && ep_available(set), "a level-triggered registration stays ready");
+    m.ready = 0;
+    CHECK(wait_set(ep) == 0 && !ep_available(set), "a batch that dropped it leaves the set empty");
+    looked_at = NULL;
+    m.ready = POLLIN;
+    wq_wake(&m.wq, WQ_DATA);
+    CHECK(ep_available(set) && ctl(ep, EPOLL_CTL_DEL, fd, 0) == 0 && !ep_available(set),
+          "a removal from the ready list leaves the set empty");
+    close_fd(fd);
+    close_fd(ep);
+}
+
 /* The model sleepers of epoll_wait on two sets, and the wakes of each. */
 static struct wq_waiter sleepers[2];
 static int sleeper_wakes[2];
@@ -820,6 +863,7 @@ int main(void)
     nest_forked();
     one_shot();
     large_set();
+    beside_a_batch();
     exclusive();
     printf("epoll-hosttest: result: %s: %d failures\n", failures ? "fail" : "pass", failures);
     return failures ? 1 : 0;
