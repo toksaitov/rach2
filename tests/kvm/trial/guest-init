@@ -22,6 +22,9 @@ sum() { $b sha256sum | $b cut -c 1-64; }
 echo "guest: processors: $($b grep -c '^processor' /proc/cpuinfo), clock $($b cat /sys/devices/system/clocksource/clocksource0/current_clocksource)"
 $b ip link set lo up
 $b ip addr add "${net%%:*}/24" dev eth0
+# This queue drops only when it is full; Debian's fq_codel also drops a packet
+# that waited too long, now and then a ping's, and that loss is the guest's own.
+echo pfifo_fast > /proc/sys/net/core/default_qdisc
 $b ip link set eth0 up
 # The host gives its end an address once QEMU has made the interface.
 n=0
