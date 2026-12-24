@@ -1897,6 +1897,14 @@ void vfs_ns_lock(struct vfs_mount *mnt);
  * next waiter in. */
 void vfs_ns_unlock(struct vfs_mount *mnt);
 
+/**
+ * Take the namespace lock of `mnt` as `vfs_ns_lock` does, never to give it
+ * back, for a power off, which takes the locks of all mounts on disks one
+ * after another. The lock checker is told that the lock was given back, since
+ * the next mount's would otherwise look like a second take of it.
+ */
+void vfs_ns_keep(struct vfs_mount *mnt);
+
 /** Whether a program serves the file system of `mnt`, as FUSE's: a call of its
  * type may wait for ever, and only for SIGKILL, so no lock that others need is
  * held across one. */

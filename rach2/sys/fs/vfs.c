@@ -1258,6 +1258,17 @@ void vfs_ns_unlock(struct vfs_mount *mnt)
     }
 }
 
+void vfs_ns_keep(struct vfs_mount *mnt)
+{
+    vfs_ns_lock(mnt);
+#ifdef RACH2_LOCKDEP
+    if (sleep_lock_held(&mount_base(mnt)->ns)) {
+        lockdep_release(&mount_base(mnt)->ns.dep,
+                        (uintptr_t)(const char *)__builtin_return_address(0));
+    }
+#endif
+}
+
 /* The permission the resolver checks. */
 
 /** Read only the mode, the owner IDs and the flags the walk and a change of a
