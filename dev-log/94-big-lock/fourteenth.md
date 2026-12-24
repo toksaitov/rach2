@@ -1,6 +1,6 @@
 # How the fourteenth system was put together
 
-The fourteenth system is a kernel alone, over the thirteenth, 596069cf3 ([thirteenth.md](thirteenth.md)). It is `later/fourteenth`, closed at 6f41557f5 on 24 December 2026 at 06:19, after a first close at 28883a4b9 at 05:50; times are UTC+6. The LENOVO gets it from the twelfth, 98295ec1a, since the thirteenth was taken back there at 06:22. A branch goes in when a second reader has said yes to it.
+The fourteenth system is a kernel alone, over the thirteenth, 596069cf3 ([thirteenth.md](thirteenth.md)). It is `later/fourteenth`, closed at 9de589278 on 24 December 2026 at 06:51, after closes at 28883a4b9 at 05:50 and at 6f41557f5 at 06:19; times are UTC+6. The LENOVO runs it since 07:09. It got it from the twelfth, 98295ec1a, since the thirteenth was taken back there at 06:22. A branch goes in when a second reader has said yes to it.
 
 | Its parts, in the order of the merges | The reader's yes |
 |---|---|
@@ -61,6 +61,12 @@ c47c26293 says that nobody waits for room at a queue that is not full, its rows 
 
 The last is loop d's narrower form: each message that goes wakes the sender's pollers, and only a queue found full wakes the threads asleep in a send. It is right, and it joins no version: measured again on a quieter host it saves nothing against the change taken back, 12.5 us for a request and its answer in place of 12.3 (loop d, #6926 at 06:28).
 
+## The record that nobody gave back
+
+The third close is for a leak. An open walks without the big lock, and the walk leaves a record of the name it found, 512 bytes of the kernel's heap that also count their mount. `open_cached_file` gives the record to the description of an ordinary file. A device or a file of `/sys` is opened under the big lock by a walk of its own, and the first walk's record stayed where it was. So each open of `/dev/null` lost one, on the twelfth, the thirteenth and the fourteenth as closed at 6f41557f5, and none of their readers saw it. In a guest of 512 MiB the heap was full after some 500,000 opens, and the guest hung. On the LENOVO 2,000 opens took 1,140,832 bytes.
+
+Loop a found it by counting `HeapUsed` in `/proc/meminfo` around the calls, and 6db14d872 gives the record back, in one line. The row `heap-tables` of `ofdprobe` checks it, and fails on the kernel before. Then loop a counted 76 kinds of call that take a path, on 51 paths: no other loses memory. Since then a walk of an install opens seven paths 20,000 times each and compares `HeapUsed` before and after.
+
 ## Checks
 
 Each ran once in guests of four processors with their disks in memory.
@@ -81,7 +87,7 @@ Two loops made the last join at the same time, and the two trees were the same t
 
 ## The kernel and the system
 
-The kernels, linked from 18bd2ac75, over which the closed head changes only a host test: x86-64 `4df55670bc51edf3b121fdc12168a21172469610eacf63800b94fe52e80761d0`, i686 `8be4b42ada7a873bdd01ed59c13a0d4d42592559ba3e8bf41af5e78257e505f2`. The checks above ran on the head before it, whose file system code is the same; `unix-hosttest` passes at this one. [release-system.md](../92-apps/release-system.md) has the system and its twin.
+The kernels of the closed head: x86-64 `b198c44c16b8bf4f3b605acbb9101fd7ff77db41538d3205912e795d74f97c9f`, i686 `5fb3770ca8bb82ba86563081f96f44eafe8ba39bbf095b9d9c3453ab3cadad73`. The checks above ran on 3d21df68f, whose file system code is the same. `unix-hosttest` passes at 6f41557f5, and `ofdprobe` and the walk of the install at the closed head. [release-system.md](../92-apps/release-system.md) has the system and its twin.
 
 `link(2)` changed, and yet the system came out with the thirteenth's path, since of the manual pages only those that `nix/system/default.nix` lists are among its sources. The sentence in `nix/Readme.md` that says so gives it a path of its own.
 
