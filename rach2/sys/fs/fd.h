@@ -373,14 +373,12 @@ static __inline__ unsigned fd_access_mode(const fd_entry_t *e)
  */
 #define FD_MODE_SET   0x01u /* the bits below are set */
 #define FD_MODE_PREAD 0x02u /* pread64 and pwrite64 take it: not a stream */
-#define FD_MODE_POS                                                             \
-    0x04u                        /* read and write start at an offset whose end \
-                                    is checked: FMODE_PREAD but no directory */
-#define FD_MODE_RAW_POS    0x08u /* the offset is a raw disk window's `raw_offset` */
-#define FD_MODE_UNSIGNED   0x10u /* offsets are unsigned (FMODE_UNSIGNED_OFFSET) */
-#define FD_MODE_POS_HELD   0x20u /* an ops-backed transfer holds the description */
-#define FD_MODE_READ_FREE  0x40u /* read and pread64 run without the big lock */
-#define FD_MODE_WRITE_FREE 0x80u /* write and pwrite64 run without the big lock */
+#define FD_MODE_POS                                                           \
+    0x04u                      /* read and write start at an offset whose end \
+                                  is checked: FMODE_PREAD but no directory */
+#define FD_MODE_RAW_POS  0x08u /* the offset is a raw disk window's `raw_offset` */
+#define FD_MODE_UNSIGNED 0x10u /* offsets are unsigned (FMODE_UNSIGNED_OFFSET) */
+#define FD_MODE_POS_HELD 0x20u /* an ops-backed transfer holds the description */
 
 /* The most chunks a table has (fd.c), enough for FD_NR_OPEN_MAX. */
 #define FD_CHUNKS 22
@@ -718,14 +716,12 @@ int fd_close_claim(fd_table_t *table, int fd, fd_entry_t **e);
 
 /**
  * `fd_close_claim` that also empties the slot, in the same hold of the
- * lock, when the caller is to release the entry now and `at_once` says that
- * its release needs no slot: 2, with the entry copied to `*taken`, which `*e`
- * then is, and the number free for another call, as Linux's close takes the
- * file out of the table before it lets go of it (`file_close_fd_locked`,
- * fs/file.c:855). `at_once` runs under the lock and may not sleep.
+ * lock, when the caller is to release the entry now: 1, with the entry copied
+ * to `*taken`, which `*e` then is, and the number free for another call, as
+ * Linux's close takes the file out of the table before it lets go of it
+ * (`file_close_fd_locked`, fs/file.c:855).
  */
-int fd_close_take(fd_table_t *table, int fd, int (*at_once)(const fd_entry_t *), fd_entry_t *taken,
-                  fd_entry_t **e);
+int fd_close_take(fd_table_t *table, int fd, fd_entry_t *taken, fd_entry_t **e);
 
 /**
  * Put `nw`, a whole entry the caller made for dup2 with its references

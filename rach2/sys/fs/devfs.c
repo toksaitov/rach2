@@ -3893,11 +3893,6 @@ void devfs_fd_owner(struct fd_entry *e, uint32_t *uid, uint32_t *gid)
     }
 }
 
-int devfs_fd_stat_unlocked(const struct fd_entry *e)
-{
-    return e->type == FD_TYPE_DEVICE && e->dev;
-}
-
 int devfs_node_acl(const char *name, int want, int real)
 {
     const struct devfs_owned *o;

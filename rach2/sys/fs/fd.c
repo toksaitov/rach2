@@ -1644,11 +1644,10 @@ static int close_left(fd_table_t *table, int fd, fd_entry_t *e)
 
 int fd_close_claim(fd_table_t *table, int fd, fd_entry_t **claimed)
 {
-    return fd_close_take(table, fd, NULL, NULL, claimed);
+    return fd_close_take(table, fd, NULL, claimed);
 }
 
-int fd_close_take(fd_table_t *table, int fd, int (*at_once)(const fd_entry_t *), fd_entry_t *taken,
-                  fd_entry_t **claimed)
+int fd_close_take(fd_table_t *table, int fd, fd_entry_t *taken, fd_entry_t **claimed)
 {
     uint32_t flags;
     fd_entry_t *e;
@@ -1668,11 +1667,10 @@ int fd_close_take(fd_table_t *table, int fd, int (*at_once)(const fd_entry_t *),
     } else {
         *claimed = e;
         rc = close_left(table, fd, e) ? 0 : 1;
-        if (rc == 1 && at_once && at_once(e)) {
+        if (rc == 1 && taken) {
             *taken = *e;
             *claimed = taken;
             free_after_locked(table, fd, e);
-            rc = 2;
         }
     }
     fd_table_unlock(table, flags);
