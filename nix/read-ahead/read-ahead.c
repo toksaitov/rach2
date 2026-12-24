@@ -29,10 +29,11 @@
 /* The most file data that one request asks for. */
 #define CHUNK (128u * 1024u)
 
-/* An inode of ext2 names the first 12 blocks of its file, and each block of
- * its map 1024 more, or 1024 blocks of the map. The disk reads such a block
- * alone, but a run of 128 KiB for one that follows the block read last, as the
- * first block of the map's second level follows the one that names it. */
+/* An inode of ext2 or ext3 names the first 12 blocks of its file, and each
+ * block of its map 1024 more, or 1024 blocks of the map. The disk reads such a
+ * block alone, but a run of 128 KiB for one that follows the block read last,
+ * as the first block of the map's second level follows the one that names it.
+ * An ext4 file's extents take fewer blocks than this. */
 #define DIRECT      12u
 #define MAP_PAGES   1024u
 #define MAP_SECTORS (PAGE / SECTOR)

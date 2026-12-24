@@ -4,8 +4,9 @@
 # DIR/initrd. Linux's line needs the words of the menu's entry that Rach2's
 # kernel reads: `rach2.rootimage=SPEC,N:/PATH` and `rach2.boot=SPEC,M`, with
 # the disk as `disk` here. The initrd mounts partition N at /data and the image
-# PATH from it by a loop device, both with Linux's ext4, which keeps their ext2
-# format, since Linux's ext2 refuses to write a volume with extra_isize. It
+# PATH from it by a loop device, both with Linux's ext4, which writes ext2,
+# ext3 and ext4 and keeps the format of each; its ext2 refuses to write a
+# volume with extra_isize. It
 # links /dev/bootpart to partition M for bootctl, mounts what Rach2's kernel
 # mounts before process 1, and gives way to the image's /sbin/init, nix-init,
 # which starts the generation. The generation has no kernel of its own, so the
