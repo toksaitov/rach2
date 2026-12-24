@@ -12,6 +12,7 @@
  * host-deps: tests/host/compat/mutex_none.c
  * host-deps: tests/host/compat/hrtimer_host.c
  * host-deps: tests/host/compat/work_host.c
+ * host-deps: tests/host/compat/tick_none.c
  *
  * The rows: the parameters a device with blobs, UUIDs, context initialization
  * and a host-visible region gives; blobs of host memory, whose commands go

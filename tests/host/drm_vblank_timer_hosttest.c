@@ -11,6 +11,7 @@
  * host-deps: tests/host/compat/spinlock_host.c
  * host-deps: tests/host/compat/hrtimer_host.c
  * host-deps: tests/host/compat/work_host.c
+ * host-deps: tests/host/compat/tick_none.c
  *
  * The fake driver has one CRTC whose vblank hooks are the core's timer
  * helpers, a primary plane, and a connector with the Lenovo panel's EDID.
