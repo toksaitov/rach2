@@ -40,7 +40,7 @@ cd "$R" || exit 1 # etude-launch reads the tree it is started in
 launch=/usr/local/libexec/rach2/etude-launch
 [ -x "$launch" ] && launch="$launch legacy" || launch=
 RACH2_GUEST_MEM=${MEM:-512} $launch timeout "${LIMIT:-120}" qemu-system-x86_64 -nodefaults \
-    -accel kvm -cpu host -smp "${CPUS:-4}" -m "${MEM:-512}" -kernel "$W/k/$tag$kernel" \
+    -accel kvm -cpu "${CPU:-host}" -smp "${CPUS:-4}" -m "${MEM:-512}" -kernel "$W/k/$tag$kernel" \
     -append "panic=1 $APPEND" -initrd "$d/root" "$@" -serial "file:$d/log" \
     -display none -no-reboot < /dev/null || echo "guest: qemu ended $?"
 tr -d '\r' < "$d/log" | grep -a -v '^<[4-7]>' | grep -a -v '^$'

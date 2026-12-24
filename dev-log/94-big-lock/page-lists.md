@@ -1,6 +1,6 @@
 # Lists of free pages for each processor
 
-Task #6933, the locks that [mappings.md](mappings.md) found next once the big lock was gone from `munmap` and the page fault. Each processor now has its own list of free frames, its own batch of pages on their way to the page lists, its own free records of the reverse map, its own pages charged ahead to a memory group, and its own callbacks of RCU. The code is on `later/page-lists`, 2d881bc7bb, over `later/memory-files` a7e28d260d, and is not installed. "Before" is a7e28d260d. The times and the forced races are those of ffb4463bb8 and were not taken again after the two repairs of [the second reading](#the-second-reading). Linux's lines are 6.18.67's.
+Task #6933, the locks that [mappings.md](mappings.md) found next once the big lock was gone from `munmap` and the page fault. Each processor now has its own list of free frames, its own batch of pages on their way to the page lists, its own free records of the reverse map, its own pages charged ahead to a memory group, and its own callbacks of RCU. The code is on `later/page-lists`, f60dd7523a, over `later/memory-files` a7e28d260d, and is not installed. "Before" is a7e28d260d. The times of the next section and the forced races are those of ffb4463bb8 and were not taken again after the two repairs of [the second reading](#the-second-reading) and that of [the slow fork](#the-slow-fork). Linux's lines are 6.18.67's.
 
 Four processes that map, touch and unmap memory at once take 1.07 times as long each as one alone on x86-64 and 1.15 times on i686, where they took 2.1 and 1.8.
 
@@ -73,6 +73,8 @@ One wait is left, and Linux has none there. When the grace period itself comes l
 | f020de31e2 | a grace period wakes only the threads that have callbacks |
 | ebb89ac585 | the lists are emptied before a victim is chosen |
 | 2d881bc7bb | both in the Readmes |
+| 510e05a4ca | the pairs of frames that page directories take stay whole on the lists |
+| f60dd7523a | the findings of a milestone push's checks, and the host test `devmap64` |
 
 ## Faults found
 
@@ -82,6 +84,7 @@ One wait is left, and Linux has none there. When the grace period itself comes l
 | A processor that found the table empty, and then every list empty because another processor's drain had just emptied them into the table, refused the allocation | a program ended for lack of memory with a megabyte free | would have come with 5cb7715cd8; found by reading, then forced | d056ab1dca |
 | A direct reclaim without progress and the rule of a sustained stall chose a victim by the table's count alone | a program ended for lack of memory with free frames on the lists, 15.5 MiB on the LENOVO at most | came with 5cb7715cd8; found by the second reading, then forced | ebb89ac585 |
 | Every grace period woke the `rcuc/N` of every processor, with callbacks or without | an idle processor leaves its halt for nothing | came with 29e71203b1; found by the second reading | f020de31e2 |
+| Each `fork` sought three pairs of free frames past every single free frame below them, under the lock of the table | `fork` takes longer the more single free frames lie low in memory, ten times as long with 1 GiB of such holes, and more the more processors fork | on the base; the lists made the way longer; found by the LENOVO's figures | 510e05a4ca, [the slow fork](#the-slow-fork) |
 | The name of a kernel thread was cut at its last `/` | `rcuc/0` shows as `0` in `ps` | on the base, where no name had one | 29e71203b1 |
 
 ## The races, forced
@@ -115,6 +118,48 @@ Its two faults are in the table above. On kernels of `look.py`, before the repai
 | [short.c](page-lists/short.c): a program without privilege takes all of a guest of 160 MiB on one processor while the other three idle with full lists | a victim chosen with 1,524 frames in the table, one below the min mark, and 249 on the lists, on x86-64 and i686 | 0 on the lists at the choice, on all three kernels |
 | [wakes.c](page-lists/wakes.c): one process on processor 0 makes and closes some 2,600 files in two seconds | `rcuc/0` to `rcuc/3` each woken 369 times, on x86-64 | `rcuc/0` woken 357, 337 and 365 times on x86-64, i686 and the lock checker's kernel, the others never |
 
+## The slow fork
+
+[lists.c](page-lists/lists.c) on the LENOVO, idle, showed what no guest had: the lists do their work there, and `fork` became slower. Microseconds a turn for one, two and four processes, each on a processor of its own, the best of three runs of 0.7 s, taken by the manager on 2026-12-24. Processors 0 and 1 are one core and 2 and 3 the other.
+
+| A turn | The sixteenth system, without the lists | ebb89ac585 |
+|---|---:|---:|
+| 16 anonymous pages | 37.5, 55.4, 81.0 | 36.2, 55.2, 57.0 |
+| 256 anonymous pages | 548, 813, 1,267 | 564, 871, 963 |
+| 16 pages of a memfd | 33.6, 50.3, 59.6 | 33.2, 52.4, 53.7 |
+| `fork`, `_exit`, `waitpid` | 126, 208, 247 | 221, 418, 809 |
+
+**The cause.** On x86-64 a page directory of a program takes two consecutive frames, the second for the tables that huge pages replace, and a `fork` makes three directories. `alloc_frames` sought each pair in the table from the lowest free frame up, passing every single free frame on the way, with `frame_lock` held. The base does so too. There a single frame is always taken from the lowest place, which fills the holes, and a pair that goes back is the lowest pair again. With the lists its two halves went to a processor's list as single frames, so the next `fork` had to go further for its pair, and a list that overflows takes no frame from the table, so that the holes stayed.
+
+A guest that has just started has no holes. [forks.c](page-lists/forks.c) makes them: it leaves every eighth page of a stretch of memory free. Two runs for each kernel, four processors as two cores; `h` is 128 MiB of holes, `h1024` 1 GiB:
+
+| Kernel | No holes | `h` | `h1024` |
+|---|---:|---:|---:|
+| a7e28d260d | 18.6, 24.0, 34.8 | 37, 68, 87 to 134 | 244, 668, 1,310 |
+| ffb4463bb8 | | 39, 87, 187 | 242, 611, 1,280 |
+| 2d881bc7bb | 18.3, 24.5, 33.5 | 41, 90, 195 | 230, 597, 1,205 |
+| f60dd7523a | 19.9, 24.8, 33.9 | 26, 34, 55 | 26, 35, 54 |
+
+The column without holes is the row of `lists.c`, one run on a quiet host, and ffb4463bb8 has one run of each of the others. What one process's turn did, on kernels of [ipis.py](page-lists/ipis.py):
+
+| A turn, `h` | a7e28d260d | 2d881bc7bb | f60dd7523a |
+|---|---:|---:|---:|
+| Searches for a pair | 3 | 3 | 0 |
+| Single free frames passed | 4,086 | 10,143 | 0 |
+| Frames from the first looked at to the pair | 58,471 | 93,484 | 0 |
+
+Nothing else a turn does differs between the first two: two switches, no wake of an `rcuc/N` or of `rcu_sched` in 99 turns of 100, one process record freed by RCU, one flush of the heap's freed stacks on all processors in 17 turns, and, without holes, 200,000 to 213,000 instructions.
+
+**The repair.** A processor's list keeps pairs too, as Linux's lists keep the orders above 0 (`struct per_cpu_pages`): `free_frame_pair` puts a directory back whole, and a list without a pair takes half of the 32 it may keep in one search. The drains, `MemFree` and the last look before a refusal count them.
+
+**Tried and left out.** Where each child ends on another processor than its parent's (`x`), one list fills while the other gives back, and one search for each 16 pairs is left: 49,000 frames a turn with 1 GiB of holes, some 25 of 188 us. A hint for the lowest pair, beside the one for the lowest free frame, brought that to 19,000 frames and the turn to 170 us. It left the longest search as it was and put a second rule on every free.
+
+**Checked** on the lock checker's kernel of f60dd7523a:
+
+* `turns` with 20,000 turns, and with 6,000 turns and too little memory, found no wrong page, and `short` ends its program.
+* Forks beside a program that empties the lists of all processors without end (`d`) left the free memory as it was within 0.5 MiB. In ten runs of that load the row takes 132, 376 and 55 us in the middle, against 159, 505 and 525 on a7e28d260d and 176, 471 and 550 on 2d881bc7bb.
+* With 100,000 turns on x86-64 at the repair, before the two commits took their last form, the free memory and the heap's pages together ended 8 KiB lower.
+
 ## The checks
 
 All ran in guests under KVM on x86-64, i686 and the lock checker's kernel of x86-64, unless a line says otherwise.
@@ -129,8 +174,8 @@ All ran in guests under KVM on x86-64, i686 and the lock checker's kernel of x86
 
 Not checked:
 
-* No figure from the LENOVO is here. The manager has the times of the fifteenth system there and runs the same program on ebb89ac585.
-* No suite ran. The host tests that compile a changed file were compiled and linked on ffb4463bb8, and of these only `fd`, `kvm_slots` and `proc_ref` were run, which pass. An earlier check had said that these three do not compile. They do, on a7e28d260d, on 9eb7ccd54e and on six heads of the systems from the twelfth to the seventeenth; `kvm_slots` fails only when its own `host-cflags` line is left out.
+* The repair of `fork` has not run on the LENOVO.
+* No suite ran. The host tests that name a changed file were compiled and linked on ffb4463bb8, and of these only `fd`, `kvm_slots` and `proc_ref` were run, which pass. `devmap64`, which takes in another test's file, was missed then and did not compile; f60dd7523a repairs it. There `paging`, `devmap` and `devmap64` pass, and every test that takes in another's file links. An earlier check had said that these three do not compile. They do, on a7e28d260d, on 9eb7ccd54e and on six heads of the systems from the twelfth to the seventeenth; `kvm_slots` fails only when its own `host-cflags` line is left out.
 * Root can move an `rcuc/N` thread to another processor by `sched_setaffinity`, which Linux refuses with `EINVAL`. The callbacks still run one batch at a time.
 
 ## Joining it
@@ -160,6 +205,11 @@ sh memory-files/guest.sh each pile new
 sh memory-files/build.sh TREE look "$PWD/page-lists/look.py"
 MEM=160 sh page-lists/guest.sh look 64 short ""
 sh page-lists/guest.sh look 64 wakes ""
+MEM=2048 sh page-lists/guest.sh new 64 lists ""
+MEM=3072 sh page-lists/guest.sh new 64 forks h1024
+sh memory-files/build.sh TREE count "$PWD/page-lists/ipis.py"
+MEM=2048 sh page-lists/guest.sh count 64 forks h
+MEM=512 sh page-lists/guest.sh new dep forks dh360
 ```
 
-`TREE` stands at the commit to build and has no change of its own. `W` is an absolute path; it keeps the kernels, as `$W/k/new64`, and what the guests said.
+`TREE` stands at the commit to build and has no change of its own. `W` is an absolute path; it keeps the kernels, as `$W/k/new64`, and what the guests said. `CPU` gives QEMU another processor model than the host's. The letters of `forks` are at its head. The row of `lists` for `brk` says nothing: musl's `sbrk` refuses a change.
