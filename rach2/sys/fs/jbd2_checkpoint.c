@@ -61,7 +61,8 @@ static int buffer_waits(struct jbd2 *j, const struct bbuf *b, const struct jbd2_
 
 /** Write buffer `blk` of the device in its place if `tx` still waits for it. A
  * younger transaction cannot take its blocks meanwhile, since it would need the
- * buffer. */
+ * buffer. So the cache does not refuse the write as one of kept blocks alone,
+ * and if it ever did, `tx_place` would see that nothing was gained. */
 static int buffer_place(struct jbd2 *j, const struct jbd2_tx *tx, uint64_t blk)
 {
     struct bbuf *b;
@@ -76,7 +77,7 @@ static int buffer_place(struct jbd2 *j, const struct jbd2_tx *tx, uint64_t blk)
     }
     rc = buffer_waits(j, b, tx) ? bcache_write_unflushed(b) : 0;
     bcache_release(b);
-    return rc;
+    return rc == -EBUSY ? 0 : rc;
 }
 
 /** Put into `to` the numbers of the first BATCH buffers whose blocks `tx` waits
