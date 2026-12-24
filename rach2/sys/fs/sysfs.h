@@ -22,22 +22,25 @@
  * The table has a lock of its own, so that the calls that read it, those
  * after "What synthfs.c, procfs.c and the system calls read", need no other;
  * an entry they name may be gone by the next call, which then says so. The
- * calls that change it run under the big kernel lock, from a probe, a system
- * call or a worker, never from an interrupt, since adding takes heap.
+ * calls that change it run from a probe, a system call or a worker, never
+ * from an interrupt, since adding takes heap; who adds and who removes one
+ * entry are ordered by a lock of the driver's.
  *
  * A `show` runs at each open of its file and at each read from offset 0, a
  * `store` at each write, both under the big lock but for a `show` marked
- * SYSFS_SHOW_FREE, as a uevent's always is. Either may sleep, as a driver's
- * that asks its device does, holding a reference to whatever it uses after
- * the sleep, since the entry may be removed meanwhile; a uevent's `show`,
- * which `sysfs_uevent` calls, must not.
+ * SYSFS_SHOW_FREE, as a uevent's always is, and a `store` marked
+ * SYSFS_STORE_FREE. Either may sleep, as a driver's that asks its device
+ * does, holding a reference to whatever it uses after the sleep, since the
+ * entry may be removed meanwhile; a uevent's `show`, which `sysfs_uevent`
+ * calls, must not.
  *
- * A `show` marked SYSFS_SHOW_FREE runs with no lock, and `sysfs_remove` of
- * its entry waits until it has returned, as Linux's kernfs_drain waits for
- * the active references of an entry. Whoever removes the entry may so free
- * what the `show` reads once `sysfs_remove` is back, and must hold no lock
- * the `show` takes; and the `show` reads only what stays while the entry is
- * there, and what changes meanwhile under a lock or a word at a time.
+ * A call so marked runs with no lock, and `sysfs_remove` of its entry waits
+ * until it has returned, as Linux's kernfs_drain waits for the active
+ * references of an entry. Whoever removes the entry may so free what the
+ * call reads once `sysfs_remove` is back, must hold no lock the call takes,
+ * and must not be the call itself; and the call reads only what stays while
+ * the entry is there, and what changes meanwhile under a lock or a word at a
+ * time. Two writes of one file may run at once.
  */
 
 #define SYSFS_NODES_MAX 65536 /* entries and anchors at once; the table grows */
@@ -76,14 +79,20 @@ int sysfs_anchor(int node, int key);
  * -EEXIST for a name taken, -ENAMETOOLONG, -ENOSPC or -ENOMEM. */
 int sysfs_add_dir(int parent, const char *name);
 
-/* A bit of `mode` in `struct sysfs_attr` above the permission bits: its
- * `show` needs no big lock, as said above. */
-#define SYSFS_SHOW_FREE 01000u
+/** The directory `name` below `parent`, made when it is not there, by this
+ * call or by another at the same time: its handle, or -errno as
+ * `sysfs_add_dir`; a `parent` that is an error is returned. */
+int sysfs_dir_at(int parent, const char *name);
+
+/* The bits of `mode` in `struct sysfs_attr` above the permission bits: its
+ * `show`, or its `store`, needs no big lock, as said above. */
+#define SYSFS_SHOW_FREE  01000u
+#define SYSFS_STORE_FREE 02000u
 
 /* An attribute file: its name, its permission bits (0444 to read, 0644 or
- * 0200 when `store` takes writes) with SYSFS_SHOW_FREE or not, and how it is
- * read and written, either of which may be NULL. Drivers keep these in
- * tables. */
+ * 0200 when `store` takes writes) with the bits above that hold for it, and
+ * how it is read and written, either of which may be NULL. Drivers keep
+ * these in tables. */
 struct sysfs_attr {
     const char *name;
     uint32_t mode;

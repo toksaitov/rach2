@@ -10,12 +10,10 @@
 #include "../../arch/arch.h"
 #include "../../klog.h"
 #include "../../lib/kerrno.h"
-#include "../../lib/kirq.h"
 #include "../../lib/kstring.h"
 #include "../../mm/kheap.h"
+#include "../../proc/mutex.h"
 #include "../../proc/process.h"
-#include "../../proc/sched.h"
-#include "../../proc/smp.h"
 #include "../../virtio/virtio.h"
 
 #define VFS_PAGE 4096u
@@ -38,12 +36,20 @@ struct virtiofs_req {
     void **page;          /* each page, the message's first */
 };
 
-struct virtiofs *virtiofs_list;
-
-/* The worker's queue, and whether some device has work. */
+/* The worker's queue, whether some device has work, and the worker, which is
+ * made once under `worker_mutex`. */
 static wait_queue_t worker_wq;
 static volatile int worker_due;
 static process_t *worker;
+static struct mutex worker_mutex = {0,
+                                    -1,
+                                    0,
+                                    {0}
+#ifdef RACH2_LOCKDEP
+                                    ,
+                                    LOCKDEP_MAP_STATIC("virtiofs_worker")
+#endif
+};
 
 /** Pages of `bytes` bytes. */
 static uint32_t pages_of(uint32_t bytes)
@@ -355,13 +361,38 @@ static struct virtiofs_req *take_done(struct virtiofs *v)
     return first;
 }
 
+/** Begin the worker's turn at `v`, in which the requests, the spare pages and
+ * the counters of the device are the worker's and a teardown waits
+ * (`virtiofs_down`): 1, or 0 for a device with no work or whose queues are
+ * down or about to be. */
+static int turn_begin(struct virtiofs *v)
+{
+    uint32_t flags = spin_lock_irqsave(&v->lock);
+    int due = v->work && v->up && !v->stopping;
+
+    if (due) {
+        v->serving = 1;
+    }
+    spin_unlock_irqrestore(&v->lock, flags);
+    return due;
+}
+
+/** End the worker's turn at `v`. */
+static void turn_end(struct virtiofs *v)
+{
+    uint32_t flags = spin_lock_irqsave(&v->lock);
+
+    v->serving = 0;
+    spin_unlock_irqrestore(&v->lock, flags);
+    wq_wake_all(&v->idle);
+}
+
 /** The worker's turn at `v`: the replies the device returned go to the
  * connection, then the connection's queued requests to the device. */
 static void service(struct virtiofs *v)
 {
     struct virtiofs_req *r, *next;
 
-    v->serving = 1;
     for (r = take_done(v); r; r = next) {
         next = r->next;
         if (r->in_pages && v->fc) {
@@ -372,8 +403,6 @@ static void service(struct virtiofs *v)
     if (v->fc && !v->stopping) {
         send_more(v);
     }
-    v->serving = 0;
-    wq_wake_all(&v->idle);
 }
 
 /** The worker's wait condition: some device has work. */
@@ -383,20 +412,19 @@ static int worker_has_work(void *arg)
     return worker_due;
 }
 
-/** kvirtiofs: serve each device that has work, holding the big lock from
- * one sleep to the next. */
+/** kvirtiofs: serve each device that has work, holding the one it is at. */
 static void worker_main(void)
 {
     struct virtiofs *v;
 
     arch_irq_enable();
-    bkl_enter();
     for (;;) {
         (void)wq_wait_event_idle(&worker_wq, worker_has_work, NULL);
         worker_due = 0;
-        for (v = virtiofs_list; v; v = v->next) {
-            if (v->work && v->up && !v->stopping) {
+        for (v = virtiofs_next(NULL); v; v = virtiofs_next(v)) {
+            if (turn_begin(v)) {
                 service(v);
+                turn_end(v);
             }
         }
     }
@@ -419,7 +447,7 @@ void virtiofs_kick(void *argument)
 }
 
 /** A queue's completion: the device returned `token`, having written `len`
- * bytes. From the queue's interrupt, without the big lock. */
+ * bytes. From the queue's interrupt. */
 static void req_done(struct virtqueue *vq, void *token, uint32_t len)
 {
     struct virtiofs *v = vq->priv;
@@ -439,7 +467,7 @@ static void req_done(struct virtqueue *vq, void *token, uint32_t len)
 int virtiofs_up(struct virtiofs *v)
 {
     struct virtio_dev *d = v->dev;
-    uint32_t i, chain = 0;
+    uint32_t i, flags, chain = 0;
     int rc;
 
     d->irq_unlocked = 1;
@@ -466,7 +494,9 @@ int virtiofs_up(struct virtiofs *v)
         return rc;
     }
     v->max_pages = chain - 4u;
+    flags = spin_lock_irqsave(&v->lock);
     v->up = 1;
+    spin_unlock_irqrestore(&v->lock, flags);
     return 0;
 }
 
@@ -479,12 +509,14 @@ static int not_serving(void *arg)
 void virtiofs_down(struct virtiofs *v)
 {
     struct virtiofs_req *r;
-    uint32_t i;
+    uint32_t i, flags;
 
     if (!v->up) {
         return;
     }
+    flags = spin_lock_irqsave(&v->lock);
     v->stopping = 1;
+    spin_unlock_irqrestore(&v->lock, flags);
     (void)wq_wait_event_nointr(&v->idle, not_serving, v);
     virtio_teardown(v->dev);
     (void)take_done(v);
@@ -503,38 +535,22 @@ void virtiofs_down(struct virtiofs *v)
         v->spares--;
         virtio_dma_free(v->dev, v->spare[v->spares], VFS_PAGE);
     }
+    flags = spin_lock_irqsave(&v->lock);
     v->up = 0;
     v->stopping = 0;
+    spin_unlock_irqrestore(&v->lock, flags);
 }
 
 int virtiofs_worker_start(void)
 {
-    uintptr_t base;
-    uint32_t flags;
-    process_t *p;
+    int rc;
 
-    if (worker) {
-        return 0;
+    mutex_lock(&worker_mutex);
+    if (!worker) {
+        wait_queue_init_named(&worker_wq, "kvirtiofs");
+        worker = kthread_create("kvirtiofs", worker_main);
     }
-    wait_queue_init_named(&worker_wq, "kvirtiofs");
-    flags = kirq_save();
-    base = kstack_alloc();
-    p = base ? alloc_process() : NULL;
-    if (!p) {
-        if (base) {
-            kstack_free(base + KERNEL_STACK_SIZE);
-        }
-        kirq_restore(flags);
-        return -ENOMEM;
-    }
-    p->kernel_stack = base + KERNEL_STACK_SIZE;
-    p->space_root = 0;
-    p->page_dir = NULL;
-    p->parent_pid = 0;
-    proc_set_comm(p, "kvirtiofs");
-    setup_process_stack(p, worker_main);
-    worker = p;
-    sched_make_ready(p);
-    kirq_restore(flags);
-    return 0;
+    rc = worker ? 0 : -ENOMEM;
+    mutex_unlock(&worker_mutex);
+    return rc;
 }

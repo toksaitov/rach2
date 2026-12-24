@@ -670,8 +670,8 @@ int virtio_pci_probe(void);
  *
  * @return 0; -ENODEV for a function that is not there, is no virtio
  *         function or whose driver_override names another driver; -EBUSY
- *         for one a driver has, or while a write of the driver's files
- *         sleeps; or the probe's error.
+ *         for one a driver has; or the probe's error. The caller has
+ *         `pci_rescan_lock`.
  */
 int virtio_pci_bind(uint8_t bus, uint8_t devfn);
 
@@ -681,8 +681,8 @@ int virtio_pci_bind(uint8_t bus, uint8_t devfn);
  * controller ejects it: its child driver removed, the device reset and its
  * interrupts, windows and claim given back. May sleep.
  *
- * @return 0; -ENODEV for a function the transport does not have; -EBUSY
- *         while a write of the driver's files sleeps.
+ * @return 0; -ENODEV for a function the transport does not have. The caller
+ *         has `pci_rescan_lock`.
  */
 int virtio_pci_unbind(uint8_t bus, uint8_t devfn);
 

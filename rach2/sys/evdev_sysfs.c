@@ -889,7 +889,7 @@ static int serio_dir(int port)
     static const struct sysfs_attr attrs[] = {
         {"description", 0444u | SYSFS_SHOW_FREE, show_serio, NULL},
         {"modalias", 0444u | SYSFS_SHOW_FREE, show_serio, NULL},
-        {"bind_mode", 0644u | SYSFS_SHOW_FREE, show_serio, store_serio}};
+        {"bind_mode", 0644u | SYSFS_SHOW_FREE | SYSFS_STORE_FREE, show_serio, store_serio}};
     static const struct sysfs_attr firmware = {"firmware_id", 0444u | SYSFS_SHOW_FREE, show_serio,
                                                NULL};
     static const struct sysfs_attr ids[] = {{"type", 0444u | SYSFS_SHOW_FREE, show_serio, NULL},

@@ -190,7 +190,8 @@ struct vfio_device *vfio_device_by_name(const char *name, int len);
  * reads it: none, or that driver's name. The stored text is compared, so a
  * literal "(null)", which the file shows as it shows none, names a driver.
  * A function VFIO has not grouped has no driver_override and allows any.
- * The i686 kernel has no VFIO, so there every driver is allowed.
+ * The i686 kernel has no VFIO, so there every driver is allowed. The caller
+ * has `pci_rescan_lock` or the big lock: a write of the file takes both.
  */
 #if defined(__x86_64__) || defined(RACH2_HOSTTEST)
 int vfio_override_allows(int key, const char *driver);
