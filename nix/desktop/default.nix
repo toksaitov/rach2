@@ -103,9 +103,14 @@ let
     pname = "rach2-garcon";
     patches = (old.patches or [ ]) ++ [ ./garcon-links.patch ];
   });
-  xfdesktop = (pkgs.xfdesktop.override { inherit garcon; }).overrideAttrs {
+  # xfdesktop draws its own default, Xfce's picture, on a display or a workspace
+  # that has no wallpaper set, so that default is Rach2's.
+  xfdesktop = (pkgs.xfdesktop.override { inherit garcon; }).overrideAttrs (old: {
     pname = "rach2-xfdesktop";
-  };
+    configureFlags = (old.configureFlags or [ ]) ++ [
+      "--with-default-backdrop-filename=/usr/share/backgrounds/rach2/6-hills.jpg"
+    ];
+  });
   whiskerMenu =
     (pkgs.xfce4-whiskermenu-plugin.override {
       inherit garcon;
