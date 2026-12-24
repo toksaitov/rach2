@@ -3514,10 +3514,10 @@ static int resolve_attrs(struct unlocked_path *up, int flags, struct vfs_ref *ou
 /**
  * Whether the attributes of the synthetic node `vp`, the access to it and its
  * target are read under the big lock, a final link followed when `follow`:
- * those of a device of /dev that comes and goes (`devfs_name_fixed`), of a
- * pseudo-terminal and of a disk in /sys, whose tables that lock guards, and of
- * the object a descriptor's or a namespace's link is followed to. The others
- * are constants, or are read from a process or a table under its own locks.
+ * those of a device of /dev that comes and goes (`devfs_name_fixed`) and of a
+ * pseudo-terminal, whose tables that lock guards, and of the object a
+ * descriptor's or a namespace's link is followed to. The others are constants,
+ * or are read from a process or a table under its own locks.
  */
 static int synth_attrs_big(const struct vpath *vp, int follow)
 {
@@ -3528,10 +3528,6 @@ static int synth_attrs_big(const struct vpath *vp, int follow)
     case VNODE_PTS:
     case VNODE_PTS_DIR:
         return 1;
-    case VNODE_SYS_DIR:
-    case VNODE_SYS_LINK:
-    case VNODE_SYS_FILE:
-        return SYSFS_IS_LOCKED(vp->sysent);
     case VNODE_PROC_FD_LINK:
     case VNODE_PROC_NS_LINK:
         return follow;
@@ -25646,24 +25642,6 @@ static int synth_sys_net_dirent(int node, int key, int n, char *name, uint64_t *
     return 0;
 }
 
-/** The `n`th disk node of devfs's table that /sys/block lists: a partition
- * in the directory of the disk node `key`, a whole disk for -1, and any for
- * -2; its index, or -1 past the last. */
-static int sysfs_block_nth(int key, int n)
-{
-    struct devfs_disk_row row;
-    int i, got;
-
-    for (i = 0; (got = devfs_disk_row(i, &row)) >= 0; i++) {
-        if (got == 1 &&
-            (key == -2 || (key < 0 ? row.partno == 0 : row.partno != 0 && row.whole == key)) &&
-            n-- == 0) {
-            return i;
-        }
-    }
-    return -1;
-}
-
 /** Write MAJOR:MINOR into `out`, which has room for it. */
 static void synth_put_devno(char *out, uint32_t major, uint32_t minor)
 {
@@ -25701,7 +25679,7 @@ static int synth_sys_block_dirent(int node, int key, int n, char *name, uint64_t
 {
     struct devfs_disk_row row;
     const char *attr = SYSFS_IS_BLOCK(node) ? sysfs_attr(node, n) : NULL;
-    int i, count = 0;
+    int i, count = 0, looped;
 
     if (attr) {
         k_strncpy(name, attr, 31);
@@ -25714,7 +25692,8 @@ static int synth_sys_block_dirent(int node, int key, int n, char *name, uint64_t
         count++;
     }
     n -= count;
-    if (node == SYSFS_BLOCK_DISK && n == 2 && sysfs_block_loop(key) >= 0) {
+    looped = node == SYSFS_BLOCK_DISK && sysfs_block_loop(key) >= 0;
+    if (n == 2 && looped) {
         k_strncpy(name, "loop", 31);
         *ino = sysfs_ino(SYSFS_BLOCK_LOOP, key, 0);
         *dtype = DT_DIR;
@@ -25729,11 +25708,11 @@ static int synth_sys_block_dirent(int node, int key, int n, char *name, uint64_t
     if (node != SYSFS_BLOCK && node != SYSFS_DEV_BLOCK && node != SYSFS_BLOCK_DISK) {
         return 0;
     }
-    i = sysfs_block_nth(node == SYSFS_BLOCK        ? -1
-                        : node == SYSFS_BLOCK_DISK ? key
-                                                   : -2,
-                        node == SYSFS_BLOCK_DISK ? n - 2 - (sysfs_block_loop(key) >= 0) : n);
-    if (i < 0 || devfs_disk_row(i, &row) != 1) {
+    i = devfs_disk_nth(node == SYSFS_BLOCK        ? DEVFS_DISKS_WHOLE
+                       : node == SYSFS_BLOCK_DISK ? key
+                                                  : DEVFS_DISKS_ALL,
+                       node == SYSFS_BLOCK_DISK ? n - 2 - looped : n, &row);
+    if (i < 0) {
         return 0;
     }
     if (node == SYSFS_DEV_BLOCK) {
@@ -26635,10 +26614,10 @@ static const struct vfs_mount *synth_dev_mount(const struct synth_dir *sd,
 
 /**
  * Whether the directory `sd` is listed under the big lock: one of /dev, whose
- * tables that lock guards, as it does those of the vectors, the sound cards and
- * the disks. The others list constants, or a table under a lock of its own: the
- * processes, a process's threads and descriptors, the interfaces, the functions
- * of the PCI bus, what drivers put in /sys and what root made under /dev.
+ * tables that lock guards, as it does those of the vectors and the sound cards.
+ * The others list constants, or a table under a lock of its own: the processes,
+ * a process's threads and descriptors, the interfaces, the disks, the functions
+ * of the PCI bus and what drivers put in /sys.
  */
 static int synth_list_big(const struct synth_dir *sd)
 {
@@ -26649,8 +26628,6 @@ static int synth_list_big(const struct synth_dir *sd)
     case VNODE_PROC_IRQ_DIR:
     case VNODE_PROC_ASOUND_DIR:
         return 1;
-    case VNODE_SYS_DIR:
-        return SYSFS_IS_LOCKED(sd->pid);
     default:
         return 0;
     }

@@ -102,8 +102,11 @@ static struct loop_device loops[LOOP_DEVICES];
  * `unflushed`, `base` and `node` for `loop_backs`, and the attachment a
  * transfer reads while `attached`: the device's `sector_count` and the file
  * (`mnt`, `node`, `handle`, `ino`, `writable`), whose writers hold the big
- * lock as well, so a reader holding that sees them without this. Taken with
- * interrupts off; it is a leaf. */
+ * lock as well, so a reader holding that sees them without this. What /proc
+ * and /sys show is read under it too: whether the slot is `used` or
+ * `attaching`, and of one that is used and not attaching the size, `writable`,
+ * `path` and `autoclear`, which are set while the slot is attaching. Taken
+ * with interrupts off; it is a leaf. */
 static struct spinlock loop_lock = SPINLOCK_INIT_NAMED("loop_lock");
 
 /** What a transfer reads of the attachment when it begins. */
@@ -505,14 +508,14 @@ static void loop_release(struct loop_device *loop)
     loop->release_due = 0;
     loop->base = 0;
     loop->node = 0;
-    spin_unlock_irqrestore(&loop_lock, flags);
     loop->attaching = 0;
     loop->used = 0;
     loop->autoclear = 0;
+    loop->path[0] = '\0';
+    spin_unlock_irqrestore(&loop_lock, flags);
     loop->mnt = 0;
     loop->handle = 0;
     loop->wres = 0;
-    loop->path[0] = '\0';
     bcache_invalidate(&loop->dev);
     fd_ofd_unref(wres);
     if (mnt) {
@@ -527,8 +530,25 @@ static void loop_release(struct loop_device *loop)
  */
 static void loop_unclaim(struct loop_device *loop)
 {
+    uint32_t flags = spin_lock_irqsave(&loop_lock);
+
     loop->attaching = 0;
     loop->used = 0;
+    spin_unlock_irqrestore(&loop_lock, flags);
+}
+
+/** Whether a device whose medium went waits for its release and may have it,
+ * the farewell being done. */
+static int loop_release_owed(void)
+{
+    uint32_t flags = spin_lock_irqsave(&loop_lock);
+    int i, owed = 0;
+
+    for (i = 0; i < LOOP_DEVICES; i++) {
+        owed |= loops[i].release_due && !loops[i].leaving;
+    }
+    spin_unlock_irqrestore(&loop_lock, flags);
+    return owed;
 }
 
 /**
@@ -540,12 +560,19 @@ static void loop_unclaim(struct loop_device *loop)
  * with no transfer in flight that nothing holds, once the farewell is done
  * with it (`loop_device_gone`). It runs from system calls:
  * the control node's commands and ioctls, a device's ioctls, and the reads of
- * /proc/loop and /sys/block/loopN/loop.
+ * /proc/loop and /sys/block/loopN/loop, which have no big lock: it is taken
+ * here, and only when a release is owed.
  */
 static void loop_settle(void)
 {
-    int i;
+    int big = !bkl_held(), i;
 
+    if (!loop_release_owed()) {
+        return;
+    }
+    if (big) {
+        bkl_enter();
+    }
     for (i = 0; i < LOOP_DEVICES; i++) {
         struct loop_device *loop = &loops[i];
 
@@ -554,6 +581,9 @@ static void loop_settle(void)
             continue;
         }
         loop_release(loop);
+    }
+    if (big) {
+        bkl_exit();
     }
 }
 
@@ -625,44 +655,93 @@ static uint32_t put_number(char *buffer, uint32_t at, uint32_t cap, uint64_t val
     return at;
 }
 
-int loop_line(int index, char *buffer, uint32_t cap)
-{
-    struct loop_device *loop;
-    uint32_t at = 0, writes, syncs, flags;
+/** What /proc and /sys show of a device, copied under `loop_lock`. */
+struct loop_shown {
+    int attached; /* 0 for one whose file is gone */
+    int writable, autoclear;
+    uint32_t writes, syncs;
+    uint64_t sectors;
+    char path[LOOP_PATH_MAX];
+};
 
-    loop_settle();
-    if (index < 0 || index >= LOOP_DEVICES || !loops[index].used || cap == 0) {
+/** Copy what is shown of device `index` into `out`: 1, or 0 when its slot is
+ * free or its attachment is still being made. */
+static int loop_shown(int index, struct loop_shown *out)
+{
+    const struct loop_device *loop;
+    uint32_t flags;
+    int there;
+
+    if (index < 0 || index >= LOOP_DEVICES) {
         return 0;
     }
     loop = &loops[index];
     flags = spin_lock_irqsave(&loop_lock);
-    writes = loop->writes;
-    syncs = loop->syncs;
+    there = loop->used && !loop->attaching;
+    if (there) {
+        out->attached = loop->attached;
+        out->writable = loop->writable;
+        out->autoclear = loop->autoclear;
+        out->writes = loop->writes;
+        out->syncs = loop->syncs;
+        out->sectors = loop->dev.sector_count;
+        k_memcpy(out->path, loop->path, sizeof(out->path));
+    }
     spin_unlock_irqrestore(&loop_lock, flags);
+    return there;
+}
+
+int loop_line(int index, char *buffer, uint32_t cap)
+{
+    struct loop_shown loop;
+    uint32_t at = 0;
+
+    loop_settle();
+    if (cap == 0 || !loop_shown(index, &loop)) {
+        return 0;
+    }
     at = put_text(buffer, at, cap, "loop");
     at = put_number(buffer, at, cap, (uint32_t)index);
     at = put_text(buffer, at, cap, " ");
-    at = put_number(buffer, at, cap, loop->dev.sector_count * BLOCK_SECTOR_SIZE);
-    at = put_text(buffer, at, cap, loop->writable ? " rw " : " ro ");
+    at = put_number(buffer, at, cap, loop.sectors * BLOCK_SECTOR_SIZE);
+    at = put_text(buffer, at, cap, loop.writable ? " rw " : " ro ");
     at = put_text(buffer, at, cap, "writes ");
-    at = put_number(buffer, at, cap, writes);
+    at = put_number(buffer, at, cap, loop.writes);
     at = put_text(buffer, at, cap, " syncs ");
-    at = put_number(buffer, at, cap, syncs);
+    at = put_number(buffer, at, cap, loop.syncs);
     at = put_text(buffer, at, cap, " ");
-    at = put_text(buffer, at, cap, loop->attached ? loop->path : "(gone)");
+    at = put_text(buffer, at, cap, loop.attached ? loop.path : "(gone)");
     at = put_text(buffer, at, cap, "\n");
     buffer[at] = '\0';
     return (int)at;
 }
 
-const char *loop_backing(int index, int *autoclear)
+int loop_backing(int index, char path[LOOP_PATH_MAX], int *autoclear)
 {
+    struct loop_shown loop;
+
     loop_settle();
-    if (index < 0 || index >= LOOP_DEVICES || !loops[index].used || !loops[index].attached) {
-        return NULL;
+    if (!loop_shown(index, &loop) || !loop.attached) {
+        return 0;
     }
-    *autoclear = loops[index].autoclear;
-    return loops[index].path;
+    *autoclear = loop.autoclear;
+    if (path) {
+        k_memcpy(path, loop.path, LOOP_PATH_MAX);
+    }
+    return 1;
+}
+
+int loop_counts(int index, uint64_t *sectors, struct block_stats *stats)
+{
+    uint32_t flags = spin_lock_irqsave(&loop_lock);
+    int there = index >= 0 && index < LOOP_DEVICES && loops[index].attached;
+
+    if (there) {
+        *sectors = loops[index].dev.sector_count;
+        *stats = loops[index].dev.stats;
+    }
+    spin_unlock_irqrestore(&loop_lock, flags);
+    return there;
 }
 
 /**
@@ -762,12 +841,13 @@ static int loop_prepare(struct vfs_ref *ref, void *handle, struct vfs_stat *st, 
 /**
  * Fill in `loop`'s device over the file `node` of `loop->mnt`, `size` bytes
  * on the device `backing`, and publish it under `loop_lock`, after every
- * field a transfer reads is set. `phase` is where the first byte lies in
- * a sector of the medium. Publish the file's identity with it: 0, or -EBUSY
- * with only `node` set, for `loop_release`, when a file in memory has a
- * mapping whose stores reach it by now. mmap takes no lock that keeps it out,
- * but counts such a mapping before it asks `loop_backs`, so the look at the
- * count in the hold that publishes finds it, or mmap finds the device.
+ * field a transfer reads is set, with the end of the attaching. `phase` is
+ * where the first byte lies in a sector of the medium. Publish the file's
+ * identity with it: 0, or -EBUSY with only `node` set, for `loop_release`, when
+ * a file in memory has a mapping whose stores reach it by now. mmap takes no
+ * lock that keeps it out, but counts such a mapping before it asks
+ * `loop_backs`, so the look at the count in the hold that publishes finds it,
+ * or mmap finds the device.
  */
 static int loop_publish(struct loop_device *loop, void *node, block_device_t *backing,
                         uint64_t size, uint32_t phase)
@@ -795,6 +875,7 @@ static int loop_publish(struct loop_device *loop, void *node, block_device_t *ba
     } else {
         loop->base = vfs_mount_base(loop->mnt);
         loop->attached = 1;
+        loop->attaching = 0;
     }
     spin_unlock_irqrestore(&loop_lock, flags);
     if (rc == 0) {
@@ -848,12 +929,54 @@ static int loop_takeable(struct vfs_ref *ref, struct vfs_stat *st)
 }
 
 /**
+ * Claim the slot `index`, or the first free one for -1, for an attachment that
+ * is to clear itself when `autoclear`: its index, or -EINVAL or -EBUSY.
+ *
  * The slot is claimed before the steps that can sleep: a second attach that
  * found it free would publish over this one, and what the first had opened
  * would have nobody left to release it. The claim forgets the device the
  * slot last stood on, so a medium going while those steps sleep does not
  * match a claim that has published nothing.
- *
+ */
+static int loop_claim(int index, int autoclear)
+{
+    struct loop_device *loop;
+    uint32_t flags;
+    int i;
+
+    if (index >= LOOP_DEVICES) {
+        return -EINVAL;
+    }
+    for (i = 0; index < 0 && i < LOOP_DEVICES; i++) {
+        index = loops[i].used ? -1 : i;
+    }
+    if (index < 0) {
+        return -EBUSY;
+    }
+    loop_settle();
+    loop = &loops[index];
+    if (loop->used) {
+        return -EBUSY;
+    }
+    flags = spin_lock_irqsave(&loop_lock);
+    loop->used = 1;
+    loop->attaching = 1;
+    loop->attached = 0;
+    loop->in_flight = 0;
+    loop->writes = 0;
+    loop->syncs = 0;
+    loop->release_due = 0;
+    spin_unlock_irqrestore(&loop_lock, flags);
+    loop->claim++;
+    loop->autoclear = autoclear;
+    loop->mnt = 0;
+    loop->handle = 0;
+    loop->wres = 0;
+    loop->dev.backing = 0;
+    return index;
+}
+
+/**
  * A writable attachment reserves the file for writing through the mount it
  * was reached by, as an open for writing does (`fd_ofd_access`): `EROFS`
  * through a read-only mount, or one a remount is making so, and `ETXTBSY`
@@ -867,8 +990,10 @@ static int loop_takeable(struct vfs_ref *ref, struct vfs_stat *st)
  */
 /** `loop_attach`, of the file the description `ofd` is open on when it is
  * not NULL (`loop_take_desc`), `path` then only the name the attachment
- * reports, and of the file `path` names otherwise (`loop_resolve`). */
-static int loop_attach_from(int index, const char *path, const struct open_file *ofd, int writable)
+ * reports, and of the file `path` names otherwise (`loop_resolve`); set to
+ * clear itself when `autoclear`. */
+static int loop_attach_from(int index, const char *path, const struct open_file *ofd, int writable,
+                            int autoclear)
 {
     struct vfs_ref ref;
     struct vfs_stat st;
@@ -876,41 +1001,13 @@ static int loop_attach_from(int index, const char *path, const struct open_file 
     struct open_file *wres = 0;
     void *handle = 0;
     uint32_t seen = 0, seen_fs = 0; /* the attachment's cursors; syncfs's is unused */
-    int i;
     int rc;
 
-    if (index >= LOOP_DEVICES) {
-        return -EINVAL;
-    }
+    index = loop_claim(index, autoclear);
     if (index < 0) {
-        for (i = 0; i < LOOP_DEVICES; i++) {
-            if (!loops[i].used) {
-                index = i;
-                break;
-            }
-        }
-        if (index < 0) {
-            return -EBUSY;
-        }
+        return index;
     }
-    loop_settle();
     loop = &loops[index];
-    if (loop->used) {
-        return -EBUSY;
-    }
-    loop->used = 1;
-    loop->claim++;
-    loop->attaching = 1;
-    loop->attached = 0;
-    loop->in_flight = 0;
-    loop->writes = 0;
-    loop->syncs = 0;
-    loop->release_due = 0;
-    loop->autoclear = 0;
-    loop->mnt = 0;
-    loop->handle = 0;
-    loop->wres = 0;
-    loop->dev.backing = 0;
     if (writable) {
         wres = fd_ofd_new();
         if (!wres) {
@@ -958,7 +1055,6 @@ static int loop_attach_from(int index, const char *path, const struct open_file 
     loop->ino = (uint32_t)st.ino;
     k_strncpy(loop->path, path, sizeof(loop->path));
     loop->path[sizeof(loop->path) - 1] = '\0';
-    loop->attaching = 0;
     rc = loop_publish(loop, ref.node, ref.mnt->dev, st.size, loop_phase(&ref, handle));
     vfs_node_unlock(&ref);
     if (rc != 0) {
@@ -973,19 +1069,22 @@ static int loop_attach_from(int index, const char *path, const struct open_file 
 
 int loop_attach(int index, const char *path, int writable)
 {
-    return loop_attach_from(index, path, NULL, writable);
+    return loop_attach_from(index, path, NULL, writable, 0);
 }
 
 void loop_rename(int index, const char *path)
 {
     struct loop_device *loop;
+    uint32_t flags;
 
     if (index < 0 || index >= LOOP_DEVICES || !loops[index].attached) {
         return;
     }
     loop = &loops[index];
+    flags = spin_lock_irqsave(&loop_lock);
     k_strncpy(loop->path, path, sizeof(loop->path));
     loop->path[sizeof(loop->path) - 1] = '\0';
+    spin_unlock_irqrestore(&loop_lock, flags);
 }
 
 /**
@@ -1198,13 +1297,10 @@ int loop_info_flags(const uint8_t *info, uint32_t *flags)
 int loop_attach_file(int index, const struct open_file *ofd, const char *path, int writable,
                      uint32_t flags)
 {
-    int rc = loop_attach_from(index, path, ofd, writable && !(flags & LO_FLAGS_READ_ONLY));
+    int rc = loop_attach_from(index, path, ofd, writable && !(flags & LO_FLAGS_READ_ONLY),
+                              (flags & LO_FLAGS_AUTOCLEAR) != 0);
 
-    if (rc < 0) {
-        return rc;
-    }
-    loops[rc].autoclear = (flags & LO_FLAGS_AUTOCLEAR) != 0;
-    return 0;
+    return rc < 0 ? rc : 0;
 }
 
 /** Detach `loop` when it is set to clear itself and nothing holds it: no
