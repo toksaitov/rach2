@@ -2,6 +2,7 @@
 a move goes on."""
 
 import collections
+import contextlib
 import os
 import queue
 import shlex
@@ -266,6 +267,8 @@ class Link:
             self.open = False
             self.pipe.kill()
             self.pipe.wait()
+            with contextlib.suppress(OSError):  # what was not sent
+                self.pipe.stdin.close()
 
 
 class Machine:
