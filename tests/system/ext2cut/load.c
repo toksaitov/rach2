@@ -1839,6 +1839,42 @@ static int named_load(void)
     fail("no load is named %s", name);
 }
 
+/** On the kernel with the lock checker, tell the host how many reports it has
+ * made, whether it still checks, and how often a journal's handle stands among
+ * its orders. `cut.abba` has it report two locks of its own first, so that the
+ * host can be seen to fail for it. */
+static void lock_reports(void)
+{
+    static char text[1 << 20];
+    const char *p, *reports, *state;
+    size_t n = 0;
+    ssize_t got;
+    int fd = open("/proc/lockdep", O_RDONLY), handles = 0;
+
+    if (fd < 0)
+        return;
+    while (n < sizeof(text) - 1 && (got = read(fd, text + n, sizeof(text) - 1 - n)) > 0)
+        n += (size_t)got;
+    require(close(fd) == 0, "/proc/lockdep");
+    text[n] = '\0';
+    for (p = text; (p = strstr(p, "jbd2_handle")) != NULL; p++)
+        handles++;
+    if (strstr(cmdline, "cut.abba") != NULL) {
+        require(mkdir("/d", 0700) == 0 && mount("d", "/d", "debugfs", 0, NULL) == 0, "debugfs");
+        fd = open("/d/lockdep/inject", O_WRONLY);
+        require(fd >= 0 && write(fd, "abba", 4) == 4 && close(fd) == 0, "a report of the checker");
+    }
+    fd = open("/proc/lockdep_stats", O_RDONLY);
+    require(fd >= 0 && (got = read(fd, text, sizeof(text) - 1)) > 0 && close(fd) == 0,
+            "/proc/lockdep_stats");
+    text[got] = '\0';
+    reports = strstr(text, " reports:");
+    state = strstr(text, " checking:");
+    require(reports != NULL && state != NULL, "the lock checker's counts");
+    say("ext2cut: checker %ld %s %d\n", strtol(reports + strlen(" reports:"), NULL, 10),
+        strstr(state, "off") != NULL ? "off" : "on", handles);
+}
+
 /**
  * Mount the volume, the whole of the first disk, run the load that the
  * kernel's arguments name, then unmount the volume and power off: that of
@@ -1886,6 +1922,7 @@ int main(void)
     sync();
     say("ext2cut: done\n");
     require(umount(VOLUME) == 0, "unmount the volume");
+    lock_reports();
     say("ext2cut: unmounted\n");
     reboot(RB_POWER_OFF);
     require(0, "power off");
