@@ -1618,8 +1618,32 @@ int dcache_seen(struct walk_seen *s, const struct vfs_mount *on, const void *dir
 }
 
 /** No walk loses to a change. */
-int vfs_seq_crowded(void)
+void vfs_seq_give_way(void)
+{}
+
+/** The rows' calls hold the big lock already. */
+int vfs_names_lock(void)
 {
+    return VFS_NAMES_HELD;
+}
+
+/** Nothing was taken. */
+void vfs_names_unlock(int how)
+{
+    (void)how;
+}
+
+/** An fstat here keeps the lock the caller has. */
+int devfs_fd_stat_unlocked(const struct fd_entry *e)
+{
+    (void)e;
+    return 0;
+}
+
+/** As for a device. */
+int procfs_fd_stat_unlocked(const struct fd_entry *e)
+{
+    (void)e;
     return 0;
 }
 

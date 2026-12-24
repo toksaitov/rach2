@@ -1104,6 +1104,21 @@ void vfs_cpus_started(void);
  */
 void vfs_init(void);
 
+/* How `vfs_names_lock` left the big lock, for `vfs_names_unlock`. */
+#define VFS_NAMES_HELD   0 /* as it was: the caller or its caller sees to it */
+#define VFS_NAMES_LOCKED 1 /* taken */
+#define VFS_NAMES_FREE   2 /* not taken, and the thread marked (`walk_free` in process.h) */
+
+/** Begin the part of a call that walks to a file by `vfs_resolve` and its like
+ * and uses it: under the big lock while a KRFFS is mounted, whose nodes move
+ * under it, and without it otherwise. A walk of that part that ends on a KRFFS
+ * mounted meanwhile has the call run again from its start, which then takes the
+ * lock: -EINTR with RESTART_NOINTR. May sleep. */
+int vfs_names_lock(void);
+
+/** End what `vfs_names_lock` began, which returned `how`. */
+void vfs_names_unlock(int how);
+
 /**
  * Resolve `path` to a held node, in `out`.
  *

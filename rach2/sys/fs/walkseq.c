@@ -371,14 +371,22 @@ int walk_seen_above_still(const struct walk_seen *s)
            (s->ask != WALK_ASK_PATH || part_still(&parts[PART_RENAMES], s->renames));
 }
 
+/* A wait of `vfs_seq_wait`: the thread, and the sequence at which too many
+ * changes have passed it by. */
+struct seq_waiter {
+    const process_t *p;
+    uint64_t past;
+};
+
 /** The wait condition of `vfs_seq_wait`: no change is under way but those
- * the waiting thread `arg` has begun itself, whose tokens are counted
- * there, since the condition may be tested by the thread that wakes it. */
+ * the waiting thread has begun itself, whose tokens are counted there, since
+ * the condition may be tested by the thread that wakes it; or too many have
+ * passed. */
 static int seq_calm(void *arg)
 {
-    const process_t *p = (const process_t *)arg;
+    const struct seq_waiter *w = arg;
     uint32_t flags = spin_lock_irqsave(&seq_lock);
-    int calm = seq_active == own_tokens(p);
+    int calm = seq_active == own_tokens(w->p) || seq_now >= w->past;
 
     spin_unlock_irqrestore(&seq_lock, flags);
     return calm;
@@ -386,9 +394,17 @@ static int seq_calm(void *arg)
 
 void vfs_seq_wait(uint64_t *seq)
 {
+    struct seq_waiter w;
+
+    w.p = current_proc;
+    w.past = seq_load(&seq_now) + 2 * SEQ_PASSED;
     while (!vfs_seq_read(seq) && current_proc) {
         walk_gate(WALK_GATE_WAIT);
-        wq_wait_event_nointr(&seq_wq, seq_calm, current_proc);
+        if (seq_load(&seq_now) >= w.past) {
+            vfs_seq_lost(SEQ_TURNS);
+            w.past = seq_load(&seq_now) + 2 * SEQ_PASSED;
+        }
+        wq_wait_event_nointr(&seq_wq, seq_calm, &w);
     }
 }
 
@@ -453,18 +469,42 @@ int walk_seen_raced(struct walk_seen *s)
     return s->raced || !walk_seen_still(s);
 }
 
-/* The tick, its low half, until which the changes of names take the big lock,
- * or 0 (`vfs_seq_crowded`). A store lost to another only shortens that. */
+/* The tick, its low half, until which the changes of names wait, or 0
+ * (`seq_crowded`), the thread that lost last, whose call ends the wait, and
+ * where they sleep (`vfs_seq_give_way`). A store lost to another only shortens
+ * that. */
 static volatile uint32_t crowd_until;
+static const process_t *volatile crowd_by;
+static wait_queue_t crowd_wq;
 
 void vfs_seq_lost(uint32_t times)
 {
+    const process_t *was = crowd_by;
+
     if (times >= SEQ_TURNS) {
         crowd_until = ((uint32_t)kernel_ticks + MS_TO_TICKS(SEQ_CROWD_MS)) | 1;
+        crowd_by = current_proc;
+        if (was && was != current_proc) {
+            wq_wake_all(&crowd_wq);
+        }
+        if (current_proc) {
+            current_proc->walk_crowd = 1;
+        }
     }
 }
 
-int vfs_seq_crowded(void)
+void vfs_seq_lost_end(void)
+{
+    current_proc->walk_crowd = 0;
+    if (crowd_by == current_proc) {
+        crowd_by = NULL;
+        crowd_until = 0;
+        wq_wake_all(&crowd_wq);
+    }
+}
+
+/** Whether a walk that lost too often keeps the changes of names back. */
+static int seq_crowded(void)
 {
     uint32_t until = crowd_until;
 
@@ -472,6 +512,35 @@ int vfs_seq_crowded(void)
         crowd_until = until = 0;
     }
     return until != 0;
+}
+
+/* A change of a name that waits: the thread that kept it back when it came, and
+ * the tick at which it goes on in any case. */
+struct crowd_waiter {
+    const process_t *by;
+    uint64_t until;
+};
+
+/** The wait condition of `vfs_seq_give_way`: the call that kept the change back
+ * has ended, or another keeps the changes back now, or the time is over. */
+static int crowd_over(void *arg)
+{
+    const struct crowd_waiter *w = arg;
+
+    return crowd_by != w->by || !seq_crowded() || tick_count() >= w->until;
+}
+
+void vfs_seq_give_way(void)
+{
+    struct crowd_waiter w;
+
+    w.by = crowd_by;
+    if (current_proc && w.by && seq_crowded()) {
+        w.until = tick_count() + MS_TO_TICKS(SEQ_CROWD_MS);
+        current_proc->wakeup_tick = w.until;
+        (void)wq_wait_event_nointr(&crowd_wq, crowd_over, &w);
+        current_proc->wakeup_tick = 0;
+    }
 }
 
 /** Note that a stamp of the calling thread no longer holds, for the walk

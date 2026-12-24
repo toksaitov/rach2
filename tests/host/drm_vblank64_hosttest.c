@@ -7,7 +7,7 @@
  * host-deps: tests/host/compat/fd_flat.c
  * host-deps: tests/host/compat/spinlock_host.c
  * host-deps: tests/host/compat/atomic_host.c tests/host/compat/resv_host.c
- * host-deps: tests/host/compat/mutex_none.c
+ * host-deps: tests/host/compat/mutex_none.c tests/host/compat/rcu_none.c
  * host-deps: tests/host/compat/walkseq_host.c
  * host-deps: tests/host/compat/hrtimer_host.c
  * host-deps: tests/host/compat/work_host.c
