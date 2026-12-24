@@ -13,9 +13,10 @@
  * in 6.12, where a group is a ring of its mounts; here a mount has the
  * group's number, and the table is searched for the others.
  *
- * Everything here runs under the big lock. The fields `tree_next`, `trees`,
- * `twin`, `place_next` and `mark` of a record belong to the change under way,
- * which sets each before it reads it and does not sleep between.
+ * Everything here runs under the tree lock (`vfs_tree_lock`), unless its
+ * contract says that it takes it. The fields `tree_next`, `trees`, `twin`,
+ * `place_next` and `mark` of a record belong to the change under way, which
+ * sets each before it reads it and holds the lock from the one to the other.
  */
 
 #include "vfs_tree.h"
@@ -24,6 +25,7 @@
 #include "../mm/kheap.h"
 #include "../proc/ns.h"
 #include "../proc/process.h"
+#include "../proc/smp.h"
 #include "pathbuf.h"
 #include "walkseq.h"
 
@@ -178,6 +180,16 @@ static int tree_share(struct vfs_mount *top)
 }
 
 int vfs_mount_propagation(struct vfs_mount *m, uint32_t type, int rec)
+{
+    int rc;
+
+    vfs_tree_lock();
+    rc = vfs_mount_seen(m) ? vfs_tree_propagation(m, type, rec) : -EINVAL;
+    vfs_tree_unlock();
+    return rc;
+}
+
+int vfs_tree_propagation(struct vfs_mount *m, uint32_t type, int rec)
 {
     struct vfs_mount *t;
 
@@ -596,12 +608,14 @@ static struct vfs_mount *same_place(const struct vfs_mount *m)
 static void trees_publish(struct vfs_mount *top)
 {
     struct vfs_mount *t, *m, *over;
+    struct vfs_ref was;
 
     vfs_seq_begin();
     for (t = top; t; t = t->trees) {
         over = same_place(t);
         if (over) {
-            vfs_mount_put_on(over, t, t->root);
+            vfs_mount_put_on(over, t, t->root, &was);
+            vfs_place_put(&was); /* `t` has another hold on each */
         }
         for (m = t; m; m = m->tree_next) {
             m->state = VFS_ACTIVE;
@@ -612,7 +626,7 @@ static void trees_publish(struct vfs_mount *top)
     vfs_seq_end();
 }
 
-void vfs_tree_abort(struct vfs_mount *top)
+void vfs_tree_drop(struct vfs_mount *top)
 {
     struct vfs_mount *t, *m;
 
@@ -623,19 +637,36 @@ void vfs_tree_abort(struct vfs_mount *top)
             m->mark = 0;
         }
     }
-    vfs_reap_detached();
 }
 
-int vfs_tree_attach(struct vfs_mount *top)
+int vfs_tree_join(struct vfs_mount *top)
 {
     int rc = spread_from(top, top->parent, top->covered, top->covered_path);
 
     if (rc != 0) {
-        vfs_tree_abort(top);
+        vfs_tree_drop(top);
         return rc;
     }
     trees_publish(top);
     return 0;
+}
+
+int vfs_tree_attach(struct vfs_mount *top)
+{
+    int rc;
+
+    vfs_tree_lock();
+    if (top->parent && vfs_mount_unseen(top->parent)) {
+        vfs_tree_drop(top);
+        rc = -EINVAL;
+    } else {
+        rc = vfs_tree_join(top);
+    }
+    vfs_tree_unlock();
+    if (rc != 0) {
+        vfs_reap_detached();
+    }
+    return rc;
 }
 
 int vfs_tree_bind(struct vfs_mount *top, struct vfs_mount *from, const char *full,
@@ -767,7 +798,8 @@ static process_t *cwd_next(const struct vfs_mount *top, uint32_t after)
  * whose root's path cannot be had, keeps its path. The root's path may
  * sleep, so each process is looked for again after it, and its directories
  * are held while the path changes, since its end lets go of them without the
- * big lock. */
+ * big lock, which this has for the holds (`proc_dir_hold`) and for the change
+ * of a path that another thread reads under it (`fs_cwd`). */
 static void cwds_follow(struct vfs_mount *top, const char *was)
 {
     char *root = path_buf_get(), *a = path_buf_get(), *b = path_buf_get();
@@ -778,8 +810,11 @@ static void cwds_follow(struct vfs_mount *top, const char *was)
         uint32_t was_pid = p->pid;
         struct fs_struct *fs;
         struct vfs_ref at;
-        int rc;
+        int rc, big = !bkl_held();
 
+        if (big) {
+            bkl_enter();
+        }
         k_strncpy(root, "/", VFS_PATH_MAX);
         rc = proc_dir_hold(p, 1, &at);
         if (rc == 0 && at.mnt) {
@@ -794,9 +829,14 @@ static void cwds_follow(struct vfs_mount *top, const char *was)
         fs = again == p ? proc_fs_hold(p) : NULL;
         if (fs) {
             vfs_seq_begin();
-            cwd_follow(fs, root, was, top->covered_path, a, b);
+            rcu_read_lock();
+            cwd_follow(fs, root, was, rcu_dereference(const char, top->covered_path), a, b);
+            rcu_read_unlock();
             vfs_seq_end();
             proc_fs_unhold(fs);
+        }
+        if (big) {
+            bkl_exit();
         }
         if (again) {
             proc_ref_put(again);
@@ -867,7 +907,7 @@ static void places_take(struct vfs_mount *top)
 }
 
 int vfs_tree_move(struct vfs_mount *m, struct vfs_mount *parent, void *covered, const char *path,
-                  const char **was)
+                  struct vfs_ref *old, const char **was)
 {
     const char *place = vfs_text_copy(m->covered_path);
     uint32_t id = (uint32_t)vfs_mount_ns_id(m);
@@ -889,12 +929,12 @@ int vfs_tree_move(struct vfs_mount *m, struct vfs_mount *parent, void *covered, 
         places_drop(m);
         vfs_text_free(place);
         if (m->trees) {
-            vfs_tree_abort(m->trees);
+            vfs_tree_drop(m->trees);
         }
         tree_shared(m, 0);
         return rc;
     }
-    vfs_mount_put_on(m, parent, covered);
+    vfs_mount_put_on(m, parent, covered, old);
     places_take(m);
     trees_publish(m);
     vfs_seq_end();
@@ -1077,6 +1117,8 @@ static void marks_spread(void)
  * the paths, all keep the ones they had. */
 static void topper_stays(struct vfs_mount *over, struct vfs_mount *m)
 {
+    struct vfs_ref was;
+
     while (m->parent && m->parent->mark == MARK_GOES) {
         m = m->parent;
     }
@@ -1084,7 +1126,8 @@ static void topper_stays(struct vfs_mount *over, struct vfs_mount *m)
     if (places_make(over, m->covered_path) == 0) {
         places_take(over);
     }
-    vfs_mount_put_on(over, m->parent, m->covered);
+    vfs_mount_put_on(over, m->parent, m->covered, &was);
+    vfs_place_put(&was); /* the mount that goes holds its root and is not reaped yet */
 }
 
 void vfs_umount_take(void)
