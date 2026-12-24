@@ -9313,7 +9313,7 @@ static void mount_device(struct vfs_mount *m, block_device_t *dev)
 }
 
 int vfs_init_root(const struct vfs_type *type, struct block_device *dev, const char *source,
-                  int claim)
+                  int claim, uint32_t flags, const char *options)
 {
     struct vfs_mount *m;
     int rc;
@@ -9339,7 +9339,7 @@ int vfs_init_root(const struct vfs_type *type, struct block_device *dev, const c
         return -ENOMEM;
     }
     mount_device(m, dev);
-    rc = type->mount(m, dev, 0, 0);
+    rc = type->mount(m, dev, flags, options);
     if (rc != 0) {
         mount_texts_free(m);
         mount_clear(m, m->id);
@@ -9448,8 +9448,7 @@ static const struct vfs_type *mount_types[VFS_BUILTIN_TYPES + VFS_REGISTERED_TYP
 static int mount_type_count = VFS_BUILTIN_TYPES;
 #define VFS_MOUNT_TYPES mount_type_count
 
-/** The type of `mount_types` named `name`, or NULL. */
-static const struct vfs_type *type_named(const char *name)
+const struct vfs_type *vfs_type_named(const char *name)
 {
     int i;
 
@@ -9490,7 +9489,7 @@ static const struct vfs_type *mount_type_named(const char *name)
     if (!sub) {
         return streq(name, "proc")       ? &vfs_procfs_type
                : streq(name, "devtmpfs") ? &vfs_devfs_type
-                                         : type_named(name);
+                                         : vfs_type_named(name);
     }
     n = (uint32_t)(sub - 1 - name);
     if (n == 0 || n >= sizeof(head) || sub[0] == '\0') {
@@ -9498,7 +9497,7 @@ static const struct vfs_type *mount_type_named(const char *name)
     }
     k_memcpy(head, name, n);
     head[n] = '\0';
-    t = type_named(head);
+    t = vfs_type_named(head);
     return t && t->option && t->option("subtype", sub) == 0 ? t : 0;
 }
 

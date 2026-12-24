@@ -44,7 +44,7 @@
 #include "sys/fs/vfs.h"
 #include "sys/fs/walkseq.h"
 #include "sys/fs/writeback.h"
-#include "sys/fs/ext2.h"
+#include "sys/fs/extsuper.h"
 #include "sys/proc/process.h"
 #include "sys/io/timerfd.h"
 #include "sys/tty/tty.h"
@@ -2822,83 +2822,105 @@ static void discover_boot_devices(void)
                            disc_parts[0].sector_count);
 }
 
-/** The little-endian 32-bit word at `p`. */
-static uint32_t sb_le32(const uint8_t *p)
+/* The partition device the ext2, ext3 or ext4 root is mounted on. */
+static block_partition_t _ext_root_part;
+
+/* The superblock `ext_root_at` read last, kept for the identity checks. */
+static uint8_t ext_sb[BLOCK_SECTOR_SIZE * 2];
+
+/**
+ * The one look at a volume before any of the kernel's own mounts: the name of
+ * the type the superblock of the `count` sectors at `start` of `disk` asks
+ * for, "ext2", "ext3" or "ext4" (`extsuper_type`), or NULL for no superblock
+ * of theirs, a partition too small, or a failed read.
+ *
+ * It reads the superblock alone, past the cache, and keeps of it what no
+ * replay of a journal changes, the features, the UUID and the label. The
+ * rest of the volume is read by the mount, which replays the journal first.
+ */
+static const char *ext_root_at(block_device_t *disk, uint64_t start, uint64_t count)
 {
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+    if (count < 4 || disk->read(disk, start + 2, 2, ext_sb) != 0) {
+        return 0;
+    }
+    return extsuper_type(ext_sb);
 }
 
-/* The partition device the ext2 root is mounted on. */
-static block_partition_t _ext2_root_part;
-
-/* The superblock `ext2_root_at` read last, kept for the identity checks. */
-static uint8_t ext2_sb[BLOCK_SECTOR_SIZE * 2];
-
-/** What the ext2 superblock of the `count` sectors at `start` of `disk`, at
- * sector `start + 2`, says: 0 for no ext2 magic, a partition too small, or a
- * failed read; -1 for features this driver does not mount; 1 for a mountable
- * volume. */
-static int ext2_root_at(block_device_t *disk, uint64_t start, uint64_t count)
+/** The driver of the type `name`, which `ext_root_at` read of the volume shown
+ * as `path`, or NULL, logged with the volume's features, when this kernel has
+ * none. */
+static const struct vfs_type *ext_root_type(const char *name, const char *path)
 {
-    uint32_t rev, incompat;
+    const struct vfs_type *type = vfs_type_named(name);
+    char features[EXTSUPER_FEATURES_MAX];
 
-    if (count < 4 || disk->read(disk, start + 2, 2, ext2_sb) != 0) {
-        return 0;
+    if (!type) {
+        extsuper_features(ext_sb, features);
+        klog(KLOG_ERR, "root", "%s: refused: %s, which this kernel does not mount: %s", path, name,
+             features);
     }
-    if (ext2_sb[56] != 0x53 || ext2_sb[57] != 0xEF) {
-        return 0;
-    }
-    rev = sb_le32(ext2_sb + 76);
-    incompat = rev >= 1 ? sb_le32(ext2_sb + 96) : 0;
-    if (rev > 1 || (incompat & ~0x2u) != 0 || sb_le32(ext2_sb + 24) > 2) {
-        return -1;
-    }
-    return 1;
+    return type;
 }
 
 /**
- * Mount the ext2 root at `start` of `disk`, `count` sectors, published as
- * `path`. Returns 0 mounted, -1, logged, when `path` is not published, is
- * claimed already, or does not mount.
+ * Mount the root of the type `name`, which `ext_root_at` has just read of the
+ * `count` sectors at `start` of `disk`, published as `path`. Returns 0
+ * mounted, -1, logged, when this kernel has no such type, or `path` is not
+ * published, is claimed already, or does not mount.
+ *
+ * A volume whose journal does not replay is refused. With `repair` it is then
+ * mounted read-only without its journal, `noload`, which is enough for init to
+ * find it so and send the machine to recovery's e2fsck; without, the caller
+ * has another way there.
  *
  * The root reads the disk itself, as the KRFFS root does: the partition nodes
  * are on the lag wrapper for the tests, and a root that slept behind it
  * would sleep outside any process.
  */
-static int ext2_root_mount(block_device_t *disk, uint64_t start, uint64_t count, const char *path)
+static int ext_root_mount(const char *name, block_device_t *disk, uint64_t start, uint64_t count,
+                          const char *path, int repair)
 {
+    const struct vfs_type *type = ext_root_type(name, path);
     struct block_device *view;
     int claim, rc;
 
+    if (!type) {
+        return -1;
+    }
     rc = devfs_window_claim(path, &view, &claim);
     if (rc != 0) {
-        klog(KLOG_ERR, "ext2", rc == -EBUSY ? "root: %s is claimed" : "root: %s is not published",
+        klog(KLOG_ERR, name, rc == -EBUSY ? "root: %s is claimed" : "root: %s is not published",
              path);
         return -1;
     }
-    block_partition_init(&_ext2_root_part, disk, start, count);
-    devfs_window_alias(view, &_ext2_root_part.device);
-    rc = vfs_init_root(&vfs_ext2_type, &_ext2_root_part.device, path, claim);
+    block_partition_init(&_ext_root_part, disk, start, count);
+    devfs_window_alias(view, &_ext_root_part.device);
+    rc = vfs_init_root(type, &_ext_root_part.device, path, claim, 0, 0);
+    if (rc != 0 && rc != -ENOMEM && repair && (extsuper_unclean(ext_sb) & EXTSUPER_JOURNAL)) {
+        klog(KLOG_ERR, name,
+             "root: %s: refused: %d, with a journal to replay; read-only without it", path, rc);
+        rc = vfs_init_root(type, &_ext_root_part.device, path, claim, VFS_MS_RDONLY, "noload");
+    }
     if (rc != 0) {
         devfs_window_release(view, claim);
-        klog(KLOG_ERR, "ext2", "root: %s refused", path);
+        klog(KLOG_ERR, name, "root: %s refused", path);
         return -1;
     }
     set_fore_color(light_green);
-    klog(KLOG_INFO, "ext2", "root: %s%s", path,
+    klog(KLOG_INFO, name, "root: %s%s", path,
          (vfs_root_mount()->flags & VFS_MS_RDONLY) ? ", read-only" : "");
     set_fore_color(light_grey);
     return 0;
 }
 
 /**
- * Mount an ext2 root from the boot disk as entry zero of the mount table
- * (`rach2.root=ext2`): the first of the table's entries 1 to 4 whose
- * superblock has the magic and a feature set the driver can mount at all.
+ * Mount an ext2, ext3 or ext4 root from the boot disk as entry zero of the
+ * mount table (`rach2.root=ext2`, which names the driver): the first of the
+ * table's entries 1 to 4 whose superblock is of a type this kernel has.
  * The check at mount decides whether that root is writable; a later
  * partition is not tried in its place. The window is claimed as `mount(2)`
  * claims one, so the same partition cannot be mounted twice. Returns 0
- * mounted, -1 otherwise, the reason logged under `ext2: root`.
+ * mounted, -1 otherwise, the reason logged.
  *
  * The entries and the reads are the boot disk's, which `rach2.boot=` can make
  * a disk other than the first the block layer published. The entries come
@@ -2907,9 +2929,10 @@ static int ext2_root_mount(block_device_t *disk, uint64_t start, uint64_t count,
  * in that registry, since naming another disk's partition would claim that
  * one and leave this one free to be mounted a second time.
  */
-static int init_ext2_root(void)
+static int init_ext_root(void)
 {
     block_device_t *disk;
+    const char *type;
     struct disk *reg;
     int number;
 
@@ -2921,7 +2944,7 @@ static int init_ext2_root(void)
     reg = disk_of(disk);
     for (number = 1; reg && number <= MBR_PART_COUNT; number++) {
         char path[24];
-        int slot, found = -1, at;
+        int slot, found = -1;
 
         for (slot = 0; slot < reg->table.count; slot++) {
             if (reg->table.parts[slot].number == number) {
@@ -2932,20 +2955,13 @@ static int init_ext2_root(void)
             continue;
         }
         part_node_path(path, reg, found);
-        at = ext2_root_at(disk, reg->table.parts[found].start_lba,
-                          reg->table.parts[found].sector_count);
-        if (at == 0) {
+        type = ext_root_at(disk, reg->table.parts[found].start_lba,
+                           reg->table.parts[found].sector_count);
+        if (!type || !ext_root_type(type, path)) {
             continue;
         }
-        if (at < 0) {
-            klog(KLOG_WARN, "ext2",
-                 "root: %s has the magic and features this driver "
-                 "does not mount",
-                 path);
-            continue;
-        }
-        return ext2_root_mount(disk, reg->table.parts[found].start_lba,
-                               reg->table.parts[found].sector_count, path);
+        return ext_root_mount(type, disk, reg->table.parts[found].start_lba,
+                              reg->table.parts[found].sector_count, path, 1);
     }
     klog(KLOG_ERR, "ext2", "root: no ext2 partition on the disk");
     return -1;
@@ -3240,22 +3256,6 @@ static void part_node_path(char out[24], const struct disk *d, int slot)
     put_number(out, &n, (unsigned)d->table.parts[slot].number);
 }
 
-/** The 36-character text of the ext2 UUID in `ext2_sb`. */
-static void ext2_uuid_text(char out[37])
-{
-    static const char digits[] = "0123456789abcdef";
-    int i, n = 0;
-
-    for (i = 0; i < 16; i++) {
-        if (i == 4 || i == 6 || i == 8 || i == 10) {
-            out[n++] = '-';
-        }
-        out[n++] = digits[ext2_sb[104 + i] >> 4];
-        out[n++] = digits[ext2_sb[104 + i] & 0xF];
-    }
-    out[n] = '\0';
-}
-
 /**
  * The entry number after the comma of an identity, `,M`, at `p`: the number,
  * or -1 when `p` is not a comma and decimal digits to the end of the string.
@@ -3302,9 +3302,9 @@ static int spec_mbr_id(const char *p, uint32_t *id)
 /**
  * Whether partition `slot` of `d` is the one `spec` names.
  *
- * `LABEL=` and `UUID=` read the partition's ext2 superblock, since a label
+ * `LABEL=` and `UUID=` read the partition's ext superblock, since a label
  * may be the volume's, so a partition with neither a GPT name nor a
- * readable ext2 superblock does not match those.
+ * readable ext superblock does not match those.
  */
 static int root_spec_matches(const char *spec, struct disk *d, int slot)
 {
@@ -3344,15 +3344,15 @@ static int root_spec_matches(const char *spec, struct disk *d, int slot)
         return 1;
     }
     if (str_starts(spec, "LABEL=") || str_starts(spec, "UUID=")) {
-        if (ext2_root_at(d->dev, e->start_lba, e->sector_count) == 0) {
+        if (!ext_root_at(d->dev, e->start_lba, e->sector_count)) {
             return 0;
         }
         if (str_starts(spec, "UUID=")) {
-            ext2_uuid_text(text);
+            extsuper_uuid(ext_sb, text);
             return str_equal_fold(spec + 5, text);
         }
         for (i = 0; i < 16; i++) {
-            text[i] = (char)ext2_sb[120 + i];
+            text[i] = (char)ext_sb[120 + i];
         }
         text[16] = '\0';
         return text[0] != '\0' && str_equal(spec + 6, text);
@@ -3431,15 +3431,18 @@ static int root_spec_named(void)
  * An identity names the root by what the partition table says of it rather
  * than by its place: `PARTUUID=` a GPT entry's GUID, `MBRID=id,M` an MBR's
  * disk id and entry number, `GPTID=guid,M` a GUID table's disk GUID and
- * entry number, `UUID=` an ext2 volume's UUID, `LABEL=` a GPT entry's name
- * or an ext2 volume's label, or `/dev/diskNpM` as the rescue override. Every
+ * entry number, `UUID=` the UUID of an ext2, ext3 or ext4 volume, `LABEL=` a
+ * GPT entry's name or such a volume's label, or `/dev/diskNpM` as the rescue
+ * override. Every
  * partition of every registered disk is compared, and the root is mounted
  * only when exactly one matches: none is "not found", two is "ambiguous",
  * and both leave nothing mounted, because a first match would put a clone's
- * root where the named one was meant. `rach2.rootfstype=` names the type,
- * `krffs` or `ext2`; without it the partition's first sectors decide, KRFFS
- * tried first. A KRFFS root must lie within the 32-bit sector numbers the
- * window addresses.
+ * root where the named one was meant. `rach2.rootfstype=` names the driver:
+ * `krffs`, or `ext2`, `ext3` or `ext4`, which are one driver, whose type the
+ * superblock chooses, so that a menu written for an ext2 root starts it once
+ * it is ext4. With `auto`, or without the word, the partition's first sectors
+ * decide, KRFFS tried first. A KRFFS root must lie within the 32-bit sector
+ * numbers the window addresses.
  */
 static int init_root_by_identity(const char *spec, int *krffs_mounted)
 {
@@ -3447,7 +3450,8 @@ static int init_root_by_identity(const char *spec, int *krffs_mounted)
     const struct part_entry *e;
     char type[8];
     char path[24];
-    int want_krffs = 0, want_ext2 = 0;
+    const char *ext;
+    int want_krffs = 0, want_ext = 0;
 
     *krffs_mounted = 0;
     if (block_ready() != 0 || root_resolve(spec, &m) != 1) {
@@ -3457,13 +3461,14 @@ static int init_root_by_identity(const char *spec, int *krffs_mounted)
     part_node_path(path, m.disk, m.slot);
     if (kcmdline_value("rach2.rootfstype", type, sizeof(type))) {
         want_krffs = str_equal(type, "krffs");
-        want_ext2 = str_equal(type, "ext2");
-        if (!want_krffs && !want_ext2) {
-            klog(KLOG_ERR, "root", "%s: rach2.rootfstype=%s is not krffs or ext2", path, type);
+        want_ext = extsuper_named(type);
+        if (!want_krffs && !want_ext && !str_equal(type, "auto")) {
+            klog(KLOG_ERR, "root", "%s: rach2.rootfstype=%s is not krffs, ext2, ext3, ext4 or auto",
+                 path, type);
             return -1;
         }
     }
-    if (!want_ext2 && krffs_root_at(m.disk->dev, e->start_lba, e->sector_count)) {
+    if (!want_ext && krffs_root_at(m.disk->dev, e->start_lba, e->sector_count)) {
         if (e->start_lba > 0xFFFFFFFFull || e->sector_count > 0xFFFFFFFFull) {
             klog(KLOG_ERR, "root", "%s: past what the KRFFS window addresses", path);
             return -1;
@@ -3477,14 +3482,15 @@ static int init_root_by_identity(const char *spec, int *krffs_mounted)
         *krffs_mounted = 1;
         return 0;
     }
-    if (!want_krffs && ext2_root_at(m.disk->dev, e->start_lba, e->sector_count) == 1) {
-        klog(KLOG_INFO, "root", "%s: %s, ext2", spec, path);
-        return ext2_root_mount(m.disk->dev, e->start_lba, e->sector_count, path);
+    ext = want_krffs ? 0 : ext_root_at(m.disk->dev, e->start_lba, e->sector_count);
+    if (ext) {
+        klog(KLOG_INFO, "root", "%s: %s, %s", spec, path, ext);
+        return ext_root_mount(ext, m.disk->dev, e->start_lba, e->sector_count, path, 1);
     }
     klog(KLOG_ERR, "root", "%s: %s has no %s file system this kernel mounts", spec, path,
-         want_krffs  ? "KRFFS"
-         : want_ext2 ? "ext2"
-                     : "root");
+         want_krffs ? "KRFFS"
+         : want_ext ? type
+                    : "root");
     return -1;
 }
 
@@ -3504,12 +3510,14 @@ static int root_image_named(void)
 }
 
 /**
- * Mount the root from an image file, `rach2.rootimage=SPEC:/PATH`: the ext2
+ * Mount the root from an image file, `rach2.rootimage=SPEC:/PATH`: the
  * partition `SPEC` names, by the forms of `rach2.root=`, mounted first as
  * the root; the file PATH on it attached to a loop device, writable; the
- * ext2 file system in the file mounted as the root in its place; and the
+ * file system in the file mounted as the root in its place; and the
  * partition left mounted, entered as /data from the new root, since the
- * loop device reads the file through it. Returns 0, or -1 with the reason
+ * loop device reads the file through it. Each of the two is ext2, ext3 or
+ * ext4, as its own superblock says, and the partition's journal is replayed
+ * before the image on it is read. Returns 0, or -1 with the reason
  * logged under `root`, after which the partition may be mounted as the root
  * and the caller must not start init from it.
  *
@@ -3522,6 +3530,8 @@ static int init_root_image(void)
     struct root_match m;
     const struct part_entry *e;
     block_device_t *dev;
+    const struct vfs_type *type;
+    const char *ext;
     char part[24], node[16], shown[LOOP_PATH_MAX];
     char *path = 0;
     int i, index, rc;
@@ -3542,12 +3552,12 @@ static int init_root_image(void)
     }
     e = &m.disk->table.parts[m.slot];
     part_node_path(part, m.disk, m.slot);
-    if (ext2_root_at(m.disk->dev, e->start_lba, e->sector_count) != 1) {
-        klog(KLOG_ERR, "root", "image: %s: %s has no ext2 file system this kernel mounts",
-             root_image, part);
+    ext = ext_root_at(m.disk->dev, e->start_lba, e->sector_count);
+    if (!ext) {
+        klog(KLOG_ERR, "root", "image: %s: %s has no ext file system", root_image, part);
         return -1;
     }
-    if (ext2_root_mount(m.disk->dev, e->start_lba, e->sector_count, part) != 0) {
+    if (ext_root_mount(ext, m.disk->dev, e->start_lba, e->sector_count, part, 0) != 0) {
         return -1;
     }
     index = loop_attach(-1, path, 1);
@@ -3557,14 +3567,18 @@ static int init_root_image(void)
         return -1;
     }
     dev = loop_mount_hold(index); /* for good: the root is never unmounted */
-    if (!dev || ext2_root_at(dev, 0, dev->sector_count) != 1) {
-        klog(KLOG_ERR, "root", "image: %s on %s has no ext2 file system this kernel mounts", path,
-             part);
+    ext = dev ? ext_root_at(dev, 0, dev->sector_count) : 0;
+    if (!ext) {
+        klog(KLOG_ERR, "root", "image: %s on %s has no ext file system", path, part);
+        return -1;
+    }
+    type = ext_root_type(ext, path);
+    if (!type) {
         return -1;
     }
     k_strncpy(node, "/dev/loop0", sizeof(node));
     node[9] = (char)('0' + index); /* LOOP_DEVICES is below ten */
-    rc = vfs_root_over_image(&vfs_ext2_type, dev, node, ROOT_IMAGE_PLACE, &image_host);
+    rc = vfs_root_over_image(type, dev, node, ROOT_IMAGE_PLACE, &image_host);
     if (rc != 0) {
         klog(KLOG_ERR, "root", "image: %s on %s did not mount: %d", path, part, rc);
         return -1;
@@ -3574,7 +3588,7 @@ static int init_root_image(void)
     shown[sizeof(shown) - 1] = '\0';
     loop_rename(index, shown);
     set_fore_color(light_green);
-    klog(KLOG_INFO, "root", "image: %s on %s, ext2 through %s%s; %s is %s", path, part, node,
+    klog(KLOG_INFO, "root", "image: %s on %s, %s through %s%s; %s is %s", path, part, ext, node,
          (vfs_root_mount()->flags & VFS_MS_RDONLY) ? ", read-only" : "", ROOT_IMAGE_PLACE, part);
     set_fore_color(light_grey);
     return 0;
@@ -5222,7 +5236,7 @@ void kernel_main(const struct boot_info *boot)
             root_ext2 = 1;
             root_image_failed = mounted != 0;
         } else if (kcmdline_has("rach2.root=ext2")) {
-            mounted = init_ext2_root();
+            mounted = init_ext_root();
             root_ext2 = 1;
         } else if (root_spec_named()) {
             int krffs_root = 0;
