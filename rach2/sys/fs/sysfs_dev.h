@@ -26,7 +26,8 @@
  * Each fixed directory of these, which synthfs.c classifies, is given the
  * `subsystem` link it lacks, and a backlight and the clock their `uevent`,
  * by which udev's enumerator and libudev tell the subsystem of a device.
- * A pass also runs in the caller on `sysfs_dev_sync`.
+ * A pass also runs in the caller on `sysfs_dev_sync`. Passes run one at a time,
+ * under a mutex, and need no big lock.
  */
 
 /** Make the first pass and start kueventd. Once, at boot, after the drivers
@@ -35,7 +36,8 @@ void sysfs_dev_start(void);
 
 /** Make a pass now, in the caller, as a system call that attached or
  * detached a device does before it returns, so that its caller's next
- * `udevadm settle` waits for the uevent. Process context, no spinlock held. */
+ * `udevadm settle` waits for the uevent. A pass under way is waited for first.
+ * Process context, no spinlock held. */
 void sysfs_dev_sync(void);
 
 /** Have kueventd make a pass, since a device came, went, or changed its name
