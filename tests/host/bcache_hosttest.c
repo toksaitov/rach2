@@ -2555,6 +2555,36 @@ static void newest_first_row(void)
 }
 
 /**
+ * Check on `wide`, a write-through disk, that a failed write which carries a
+ * newer state leaves every state dirty and nothing after them written, and
+ * that a later sync writes the newest bytes, then the blocks that wait.
+ */
+static void newest_failed_row(void)
+{
+    uint32_t dirty;
+
+    check(newest_chain() && bcache_sync_block(&wide, 34) == 0 &&
+              bcache_sync_block(&wide, 35) == 0 && bcache_sync_block(&wide, 36) == 0 &&
+              bcache_flush(&wide) == 0,
+          "the entry block with three images, every table block on the medium");
+    dirty = bcache_dirty_count();
+    writes_made = 0;
+    fail_lba = 29 * 8;
+    check(bcache_sync_block(&wide, 46) != 0 && writes_made == 0 &&
+              (wide.flags & BLOCK_WRITE_FAILED) && bcache_dirty_count() == dirty &&
+              dirty_now(&wide, 29) && dirty_now(&wide, 46),
+          "a failed write of all its states settles none, and the block after is not written");
+    fail_lba = 0;
+    wide.flags &= ~BLOCK_WRITE_FAILED;
+    writes_made = 0;
+    blockmax_flushes = 0;
+    check(bcache_sync(&wide) == 0 && image_wide[29 * 4096 + 1] == 0x53 && writes_made > 1 &&
+              writes_lba[0] == 29 * 8 && writes_lba[writes_made - 1] == 44 * 8 &&
+              writes_flushes[writes_made - 1] == 1 && bcache_dirty_count() == 0,
+          "a later sync writes the newest bytes, a flush, and the blocks after");
+}
+
+/**
  * Check on `wide`, a write-through disk, that of a block's images one write
  * carries the newest whose waits are on the medium: none past a wait whose
  * block still owes a flush, all with the keyed buffer once every wait is met,
@@ -2596,6 +2626,7 @@ static void newest_rows(void)
           "goes in one write with its newest bytes");
     bcache_sync(&wide);
     newest_first_row();
+    newest_failed_row();
 }
 
 /** Whether the writes since `writes_made` was 0 are of the `n` blocks of `blk`,

@@ -2739,11 +2739,11 @@ static int way_sweep(struct bbuf *b, uint32_t flags, const struct sync_scope *an
  * parents' inodes that a directory's block waits for. One of them held by
  * another process lets `b` go for the wait, since that holder may be
  * waiting for `b`, and the caller looks again; so does a `b` that a reader
- * took since the caller's look. At most two buffers are held at once: `b`,
- * and the `first` an `after` waits for while it is written. The caller
- * holds `wb_lock`. The write of `b`'s last image may take `b`'s bytes with it
- * (`write_buffer_flags`); `b` then needs no write of its own, but the disk's
- * flush when `flags` ask for it.
+ * took since the caller's look. At most three buffers are held at once: `b`,
+ * the `first` an `after` waits for while it is written, and the newer state
+ * whose bytes that write takes. The caller holds `wb_lock`. The write of `b`'s
+ * last image may take `b`'s bytes with it (`write_buffer_flags`); `b` then
+ * needs no write of its own, but the disk's flush when `flags` ask for it.
  *
  * A write of what `b` waits for that meets a buffer another process holds
  * waits for nothing itself (`held_met`): it gives the buffer back, and
