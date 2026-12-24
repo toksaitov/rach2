@@ -588,12 +588,12 @@ The 19 power cuts and `try` and `untry` with these values did not run, nor `run.
 
 ## The nineteenth install
 
-Task 6966 built the system of 8eb392dcc, the closed head of `later/lock-out`, whose kernel has no big lock, with the eighteenth install as what it replaces. Two changes outside the kernel give it a path of its own: `mk/host-fixtures.mk`, which is among the files the remote desktop's server is built with, and the text at the head of `nix/desktop/labwc-vfork.patch`, from which labwc is built.
+Task 6966 built the system of 9efd40750, the closed head of `later/lock-out`, whose kernel has no big lock, with the eighteenth install as what it replaces. Two changes outside the kernel give it a path of its own: `mk/host-fixtures.mk`, which is among the files the remote desktop's server is built with, and the text at the head of `nix/desktop/labwc-vfork.patch`, from which labwc is built.
 
 | | |
 |---|---|
 | System | `/nix/store/z3c1raabk9dqpi1n2382h5nan0kqhl4d-nixos-system-rach2-27.05pre-git` |
-| Kernel, x86-64 | `d9b13848b15e32d185c3e2eff2ff77f4d4304607cd157fd8a9d490f0a6fda93d` |
+| Kernel, x86-64 | `51cadebec94301e589e162612149bfddb244f297684c0cff81dea09d69abaf2c`, which names c24fe8b71, the last commit that changed its sources |
 | Store paths that `847qziig` lacks | 24: an export of 25,803,352 bytes, 95,672 KiB and 20,108 inodes on the data partition |
 
 No program changes. labwc and `rach2-rdp` were built again, and what names them has a new path for that. Each of the 24 paths was compared with the eighteenth's of the same name, with the changed store paths in the files taken as equal: only `source`, the copy of the tree, differs, in five files, which are the two above, `nix/Readme.md`, and `Readme.md` and `switch.py` of `tests/fixtures/user-test`. The verbs of run.sh are the seventh install's. The way back is `847qziig` with `b0e315086792`, and what `undo` needs goes to `/data/nixos/fixup-5abdd7f231-19/`. The first check of `trial` expects the seventeenth's system, `k5hvs62b`, as the fallback of the record.
@@ -602,7 +602,7 @@ No program changes. labwc and `rach2-rdp` were built again, and what names them 
 
 In both exports each path comes after those it names.
 
-On 2026-12-24 `run.sh` ran in the UEFI guest, all in memory, and passed, from the eighteenth's system with the seventeenth's as the fallback of the record: `load` in 4 s, `trial` in 23 s, `commit` in 103 s and `back` in 24 s. Other loops worked on the host beside it. `commit` ended with `volumes`, `e2fsck` found nothing on either volume, and after `back` the slots, the block, the menu, the profile and the record were as before, and `grub.cfg` was the old one byte for byte. The four stops that are timed took 0.8 s each, and none waited for a unit. 20,000 opens each of seven paths left no more of the kernel's heap in use than before them.
+On 2026-12-24 `run.sh` ran in the UEFI guest, all in memory, and passed, from the eighteenth's system with the seventeenth's as the fallback of the record: `load` in 4 s, `trial` in 23 s, `commit` in 106 s and `back` in 23 s. Other loops worked on the host beside it. A walk before it passed too, with `d9b13848b15e`, the kernel of 8eb392dcc, which lacks the repair of a network card's counts and is not to be installed. `commit` ended with `volumes`, `e2fsck` found nothing on either volume, and after `back` the slots, the block, the menu, the profile and the record were as before, and `grub.cfg` was the old one byte for byte. The four stops that are timed took 0.8 s each, and none waited for a unit. 20,000 opens each of seven paths left no more of the kernel's heap in use than before them.
 
 The 19 power cuts and `try` and `untry` with these values did not run, nor `run.sh` on the LENOVO.
 
