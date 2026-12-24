@@ -210,10 +210,15 @@ struct ext2_run {
 #define EXT2_MAP_WRITTEN 3 /* make unwritten blocks written, whose data goes first */
 
 /* The most blocks one `ext2_map` that takes blocks or makes them written
- * changes in the caller's handle, beside the inode's own: with pointers three
- * new blocks of them, the one they hang in, and a bitmap and a descriptor for
- * each new block and for the run; with extents a tree of five levels split
- * along its whole way, and the same for its new blocks. */
+ * changes in the caller's handle, beside the inode's own. With pointers 11:
+ *
+ *   3  the new pointer blocks of a triple tree, the last with the run's
+ *      pointers; with fewer new ones, the block that names the first
+ *   6  a bitmap and a descriptor's block for each, all in groups of their own
+ *   2  the same for the run, which ends at the edge of its group
+ *
+ * With extents 22: the five blocks of a tree below the inode and as many new
+ * ones, 10 for the bitmaps and descriptors of those, and 2 for the run. */
 #define EXT2_MAP_ROOM 24
 
 /* The bitmaps of a group, by the byte of its descriptor that names each. */
