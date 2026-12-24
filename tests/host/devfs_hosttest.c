@@ -8,6 +8,7 @@
  * host-deps: rach2/sys/block/partition.c rach2/sys/block/gpt.c
  * host-deps: tests/host/compat/spinlock_host.c
  * host-deps: rach2/sys/lib/crc32.c tests/host/compat/bkl_none.c
+ * host-deps: tests/host/compat/mutex_none.c
  * host-deps: tests/host/compat/walkseq_host.c
  * host-deps: rach2/sys/fs/posixacl.c tests/host/compat/ids_root.c
  *
@@ -415,15 +416,35 @@ static int32_t node_open(struct devfs_node *node, fd_entry_t *e, int flags)
 
 static const struct file_ops node_ops = {NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0};
 
+/** Whether the character device of the number `rdev` is named `name`. */
+static int numbered(uint32_t rdev, const char *name)
+{
+    char n[DEVFS_NODE_NAME_MAX];
+
+    return devfs_name_of(0, rdev, n) && name_eq(n, name);
+}
+
+/** The device named `name`, or NULL, with no lock held. */
+static const struct devfs_entry *entry_named(const char *name)
+{
+    const struct devfs_entry *dev;
+    struct dev_found f;
+
+    (void)dev_find(name, &f);
+    dev = f.dev;
+    dev_found_end(&f);
+    return dev;
+}
+
 /** Whether the listing of the directory `dir` of /dev ("" for /dev itself)
  * has `name` with the inode `ino`. */
 static int listed(const char *dir, const char *name, uint32_t ino)
 {
-    const char *n;
+    char n[DEVFS_NODE_NAME_MAX];
     uint32_t i;
     int k;
 
-    for (k = 0; *dir ? devfs_subdir_dirent(dir, k, &n, &i) : devfs_dirent(k, &n, &i); k++) {
+    for (k = 0; *dir ? devfs_subdir_dirent(dir, k, n, &i) : devfs_dirent(k, n, &i); k++) {
         if (name_eq(n, name) && i == ino) {
             return 1;
         }
@@ -460,12 +481,11 @@ static void registry(void)
     check(devfs_stat("dri/card0", &mode, &rdev, &ino) == 0 && rdev == (226u << 8) &&
               (mode & 0777u) == 0666u && (mode & 0170000u) == 0020000u,
           "and is found by its path, a character device at 226:0 with mode 0666");
-    check(devfs_name_of(0, 226u << 8) && name_eq(devfs_name_of(0, 226u << 8), "dri/card0") &&
-              devfs_name_of(1, 226u << 8) == NULL,
+    check(numbered(226u << 8, "dri/card0") && !devfs_name_of(1, 226u << 8, NULL),
           "and by its number, as a character device only");
     check(listed("dri", "card0", ino) && !listed("", "dri/card0", ino) && devfs_subdir_present(dri),
           "and is listed in /dev/dri, which is present, and not in /dev");
-    dev = devfs_find("dri/card0");
+    dev = entry_named("dri/card0");
     k_memset(&e, 0, sizeof(e));
     e.priv = &e;
     check(dev && devfs_open_state(dev, &e, 2) == 0 && node_opens == 1 && e.priv == &card_state,
@@ -487,7 +507,7 @@ static void registry(void)
     other.name = "dri/by-name";
     other.alias = 1;
     check(devfs_node_register(&other) == 0 && devfs_stat("dri/by-name", 0, &rdev, 0) == 0 &&
-              rdev == (226u << 8) && name_eq(devfs_name_of(0, 226u << 8), "dri/card0"),
+              rdev == (226u << 8) && numbered(226u << 8, "dri/card0"),
           "a second name of 226:0 registers, and the number still names dri/card0");
     devfs_node_unregister(&other);
     other.alias = 0;
@@ -496,7 +516,7 @@ static void registry(void)
           "dri/renderD128 registers at 226:128 with an inode of its own");
     devfs_node_unregister(&card);
     devfs_node_unregister(&render);
-    check(devfs_stat("dri/card0", 0, 0, 0) != 0 && devfs_name_of(0, 226u << 8) == NULL &&
+    check(devfs_stat("dri/card0", 0, 0, 0) != 0 && !devfs_name_of(0, 226u << 8, NULL) &&
               !listed("dri", "card0", ino),
           "unregistered, dri/card0 is gone by path, number and listing");
     check(!devfs_subdir_present(dri) && devfs_subdir_present(input),
@@ -554,8 +574,8 @@ static void wide_numbers(void)
     uint32_t rdev = 0, want = (300u & 0xFFu) | (244u << 8) | ((300u & 0xFFF00u) << 12);
 
     check(devfs_node_register(&port) == 0 && devfs_stat("vport1p300", 0, &rdev, 0) == 0 &&
-              rdev == want && name_eq(devfs_name_of(0, want), "vport1p300") &&
-              devfs_name_of(0, (244u << 8) | (300u & 0xFFu)) == NULL,
+              rdev == want && numbered(want, "vport1p300") &&
+              !devfs_name_of(0, (244u << 8) | (300u & 0xFFu), NULL),
           "a minor past 255 keeps its number, packed as Linux packs it");
     k_memset(name, 'n', sizeof(name));
     k_memcpy(name, "virtio-ports/", 13);
@@ -637,7 +657,7 @@ static void many_ports(void)
     port_nodes(nodes, names, "one");
     check(port_register(nodes) == PORT_NODES,
           "two consoles of 129 named ports register all 516 nodes, each found by its path");
-    check(name_eq(devfs_name_of(0, 244u << 8 | 128u), "vport1p128"),
+    check(numbered(244u << 8 | 128u, "vport1p128"),
           "and the last port's number names its node and not its alias");
     check(devfs_node_register(&extra) == 0, "and a node more registers after them");
     devfs_node_unregister(&extra);

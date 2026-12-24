@@ -31,6 +31,12 @@ struct vfs_xattr;
  */
 #define DEVFS_FSID 5u
 
+/* A node's path below /dev, with its NUL, as a lookup carries it
+ * (synthfs.h's `struct vpath`): the longest is a link of udev's
+ * /dev/virtio-ports, its directory's 13 bytes and a name of Linux's
+ * NAME_MAX, 255. */
+#define DEVFS_NODE_NAME_MAX 269
+
 /* The access a device policy is asked about, Linux's DEVCG_ACC_ bits. */
 #define DEVFS_ACC_MKNOD 1u
 #define DEVFS_ACC_READ  2u
@@ -81,11 +87,11 @@ int devfs_check(int block, uint32_t major, uint32_t minor, unsigned access);
  */
 int devfs_open(const char *name, int flags);
 
-/** Whether `name` is a device of the table that is always there, whose name,
- * number and attributes `devfs_stat` and `devfs_owner` then give without the
- * big lock, which guards the disk nodes, the registry and the presence of the
- * others. Any context. */
-int devfs_name_fixed(const char *name);
+/** `devfs_open` of the device present now whose number, packed as `devfs_stat`
+ * reports it, is `rdev`, a block device's when `block` is nonzero and a
+ * character device's otherwise, which is what a device node on a disk file
+ * system opens: -ENXIO when there is none. */
+int devfs_open_number(int block, uint32_t rdev, int flags);
 
 /** Whether an open of the device `name` needs no big lock either: /dev/null,
  * zero, full, random and urandom, which keep no state of an open, and the
@@ -106,12 +112,11 @@ int devfs_opens_unlocked(const char *name);
 int devfs_stat(const char *name, uint32_t *mode, uint32_t *rdev, uint32_t *ino);
 
 /**
- * The name of the device present now whose number, packed as `devfs_stat`
- * reports it, is `rdev`: a block device's when `block` is nonzero and a
- * character device's otherwise; NULL when there is none. This is what a
- * device node on a disk file system opens.
+ * Whether a device present now has the number `rdev`, packed as `devfs_stat`
+ * reports it, a block device's when `block` is nonzero and a character
+ * device's otherwise: 1, with its name in `name` unless that is NULL, or 0.
  */
-const char *devfs_name_of(int block, uint32_t rdev);
+int devfs_name_of(int block, uint32_t rdev, char name[DEVFS_NODE_NAME_MAX]);
 
 /** The device number, packed as `devfs_stat` gives it, of the device the
  * descriptor `e` is open on, for fstat; 0 for a descriptor that is not of a
@@ -133,7 +138,7 @@ uint32_t devfs_fd_mode(struct fd_entry *e);
 int devfs_owner(const char *name, uint32_t *uid, uint32_t *gid);
 
 /** Read or change the POSIX ACL of the device `name`, or list the name of
- * the ACL when present. The caller holds the big lock and supplies kernel
+ * the ACL when present. The caller supplies kernel
  * buffers. Returns the byte count or 0 on success, or a negative errno. */
 int devfs_node_xattr(const char *name, struct vfs_xattr *arg);
 
@@ -146,11 +151,9 @@ int devfs_node_acl(const char *name, int want, int real);
  * `devfs_owner` gives them; 0 and 0 for a descriptor not of a device. */
 void devfs_fd_owner(struct fd_entry *e, uint32_t *uid, uint32_t *gid);
 
-/** Whether an fstat of the device descriptor `e` needs no big lock: its
- * device is a row of the table built in, such as /dev/null, whose numbers
- * never change and whose owner and mode have a lock of their own
- * (`owned_lock`). The big lock guards the record of a node a driver
- * registers, which another node may take over. */
+/** Whether an fstat of the device descriptor `e` needs no big lock: of every
+ * one that has its device, whose numbers, owner and mode have locks of their
+ * own. */
 int devfs_fd_stat_unlocked(const struct fd_entry *e);
 
 /**
@@ -350,7 +353,7 @@ int devfs_lseek_zero(struct fd_entry *e);
  * names a device, 0 past the last. A device in a directory of /dev is not
  * among them (`devfs_subdir_dirent`).
  */
-int devfs_dirent(int n, const char **name, uint32_t *ino);
+int devfs_dirent(int n, char name[DEVFS_NODE_NAME_MAX], uint32_t *ino);
 
 /**
  * The `n`th device present now in the directory `dir` of /dev, "input",
@@ -358,7 +361,7 @@ int devfs_dirent(int n, const char **name, uint32_t *ino);
  * in the directory, such as eventN, and its inode. Returns 1, or 0 past
  * the last. A row in the directory is not among them.
  */
-int devfs_subdir_dirent(const char *dir, int n, const char **name, uint32_t *ino);
+int devfs_subdir_dirent(const char *dir, int n, char name[DEVFS_NODE_NAME_MAX], uint32_t *ino);
 
 /** Whether row `row` of /dev's directories (synthfs.h) is present now: 1
  * for a row marked `always`, one with a device present or one with a row
@@ -404,11 +407,6 @@ int devfs_subdir_present(int row);
 #define DEVFS_INO_SLOT_BASE 0x00200000u
 /* The devices that may have an owner, group or mode of their own at once. */
 #define DEVFS_OWNED_MAX     256
-/* A node's path below /dev, with its NUL, as a lookup carries it
- * (synthfs.h's `struct vpath`): the longest is a link of udev's
- * /dev/virtio-ports, its directory's 13 bytes and a name of Linux's
- * NAME_MAX, 255. */
-#define DEVFS_NODE_NAME_MAX 269
 struct devfs_node {
     const char *name;
     uint16_t major, minor;
@@ -426,10 +424,13 @@ struct devfs_node {
  * one too long, -EEXIST for a name the table, a disk
  * or a registered node has, or, unless `alias`, the numbers of a character
  * device present, -ENOMEM when no slot is free and the heap has no room
- * for one, or -ENOSPC when no slot is free and DEVFS_SLOTS_MAX are made. */
+ * for one, or -ENOSPC when no slot is free and DEVFS_SLOTS_MAX are made. May
+ * sleep. */
 int32_t devfs_node_register(struct devfs_node *node);
 
-/** Withdraw `node` from /dev; nothing for a node not registered. */
+/** Withdraw `node` from /dev; nothing for a node not registered. Waits for the
+ * calls of the node's `open` under way, so the caller holds no lock that takes,
+ * and may free the node afterwards. May sleep. */
 void devfs_node_unregister(struct devfs_node *node);
 
 struct block_device;
