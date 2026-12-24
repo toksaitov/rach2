@@ -1205,16 +1205,22 @@ int proc_cwd_of(const struct process *p, char *buf, int cap)
     return cap > 0;
 }
 
+/** Hold `r` and count its mount, which no row's type needs the big lock for. */
+int vfs_try_hold(const struct vfs_ref *r)
+{
+    if (r->mnt) {
+        vfs_ref_hold(r);
+        vfs_desc_open(r->mnt);
+    }
+    return 0;
+}
+
 /** `proc_dir_of`, held and counted, as pathbuf.c gives it. */
 int proc_dir_hold(const struct process *p, int root, struct vfs_ref *out)
 {
     int rc = proc_dir_of(p, root, out);
 
-    if (rc == 0 && out->mnt) {
-        vfs_ref_hold(out);
-        vfs_desc_open(out->mnt);
-    }
-    return rc;
+    return rc == 0 ? vfs_try_hold(out) : rc;
 }
 
 /** The root or the working directory of `p`, as pathbuf.c reads them. */

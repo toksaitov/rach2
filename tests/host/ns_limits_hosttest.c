@@ -142,6 +142,35 @@ const char *vfs_text_copy(const char *s)
     return "";
 }
 
+/** The count of a record's changes, which no row's pair makes beside another
+ * thread. */
+uint32_t fs_dirs_read(struct fs_struct *fs, char *path, struct vfs_ref *root)
+{
+    (void)path;
+    (void)root;
+    return fs->dirs.moves;
+}
+
+/** The root or the working directory of `p` with its mount counted; no row's
+ * node has holds. */
+int proc_dir_hold(const struct process *p, int root, struct vfs_ref *out)
+{
+    out->mnt = root ? p->fs->root_mnt : p->fs->cwd_mnt;
+    out->node = root ? p->fs->root_node : p->fs->cwd_node;
+    if (out->mnt) {
+        vfs_mount_get(out->mnt);
+    }
+    return 0;
+}
+
+/** Give back what `proc_dir_hold` took. */
+void vfs_desc_close(struct vfs_mount *mnt, void *node, void *handle)
+{
+    (void)node;
+    (void)handle;
+    vfs_desc_drop(mnt);
+}
+
 /** vfs_prop.c's; no row has a mount in a group. */
 void vfs_mount_leave(struct vfs_mount *m, int slave)
 {
