@@ -744,6 +744,17 @@ static int tree_root_change(struct tree_change *c)
     return rc;
 }
 
+/** End a change of `n`'s tree that failed with `rc` after its first byte: the
+ * caller's handle would commit the half that is made. Returns `rc`. */
+static int tree_half(struct ext2_mount *em, struct ext2_node *n, int rc)
+{
+    klog(KLOG_CRIT, "ext2", "inode %d: a change of its extent tree stopped half way: %d",
+         (int)n->ino, rc);
+    n->fenced = 1;
+    jbd2_abort(em->journal, rc);
+    return rc;
+}
+
 /**
  * Make the change `c` of a tree in the caller's handle, from the leaf up, with
  * new nodes from `hint` on, and release the nodes it leaves empty. The inode is
@@ -771,11 +782,7 @@ static int tree_change(struct tree_change *c, uint32_t hint)
     }
     kfree(c->copy);
     if (rc < 0) {
-        klog(KLOG_CRIT, "ext2", "inode %d: a change of its extent tree stopped half way: %d",
-             (int)c->n->ino, rc);
-        c->n->fenced = 1;
-        jbd2_abort(c->em->journal, rc);
-        return rc;
+        return tree_half(c->em, c->n, rc);
     }
     ext2_node_blocks_add(c->n, fresh * sectors);
     rc = 0;
@@ -920,11 +927,11 @@ int ext4_extent_map(struct ext2_mount *em, struct ext2_node *n, uint32_t index, 
     if (!em->journal) {
         return -EROFS;
     }
-    if ((run->state & EXT2_RUN_HOLE) && (how == EXT2_MAP_TAKE || how == EXT2_MAP_RESERVE)) {
-        return tree_take(em, n, index, how == EXT2_MAP_RESERVE, run);
+    if (run->state & EXT2_RUN_HOLE) {
+        return how == EXT2_MAP_WRITTEN ? 0 : tree_take(em, n, index, how != EXT2_MAP_TAKE, run);
     }
-    if ((run->state & EXT2_RUN_UNWRITTEN) && how == EXT2_MAP_WRITTEN) {
-        return tree_mark(em, n, index, 0, run);
+    if (run->state & EXT2_RUN_UNWRITTEN ? how == EXT2_MAP_WRITTEN : how == EXT4_MAP_ZERO) {
+        return tree_mark(em, n, index, how == EXT4_MAP_ZERO, run);
     }
     return 0;
 }
@@ -1158,6 +1165,261 @@ int ext4_extent_unmap(struct ext2_mount *em, struct ext2_node *n, uint32_t from,
     }
     ext2_em_balance(em);
     return 0;
+}
+
+/* ---- the move of a file's end ---- */
+
+/*
+ * A range taken out of a file, or put into it, moves all that the file has
+ * behind the range: each extent there begins at another block of the file, and
+ * with the first extent of a leaf the entries above it that lead there. The
+ * leaves are gone over in an order that keeps the tree sound after each one:
+ * from the range on when the extents move down, and from the end when they move
+ * up. One handle has them all where the transaction has the room. When it has
+ * not, a stop between two handles leaves a hole as long as the range at another
+ * place than the caller asked for, as it does on Linux, and loses no block.
+ */
+#define SHIFT_ROOM (TREE_DEPTH + 2) /* a leaf, the nodes above it, the inode, the superblock */
+
+/* What a walk over the leaves does with each. */
+#define SHIFT_LOOK  0 /* read and check it */
+#define SHIFT_LEAVE 1 /* and have the handle's leave to change it */
+#define SHIFT_MAKE  2 /* and change it */
+
+/* A move of all that `n` has from its block `from` on, by `by` blocks. */
+struct tree_shift {
+    struct ext2_mount *em;
+    struct ext2_node *n;
+    uint32_t from, by;
+    int down;
+    uint32_t at; /* a block of the file that the next leaf maps */
+    int over;    /* there is no next leaf */
+};
+
+/** Move the entries [`i`, `end`) of node `p` that begin at `s->from` or
+ * behind it. */
+static void shift_entries(const struct tree_shift *s, uint8_t *p, uint32_t i, uint32_t end)
+{
+    for (; i < end; i++) {
+        uint32_t key = tree_key(p, i);
+
+        if (key >= s->from) {
+            LE32_PUT(p + (i + 1) * TREE_ENTRY, s->down ? key - s->by : key + s->by);
+        }
+    }
+}
+
+/** The highest level that changes with the leaf of `path`: a node's entry on
+ * the way moves when the first block below it does. */
+static int shift_top(const struct tree_shift *s, const struct tree_path *path)
+{
+    int level = path->depth;
+
+    while (level > 0 && path->step[level].first >= s->from) {
+        if (path->step[--level].at != 0) {
+            break;
+        }
+    }
+    return level;
+}
+
+/** Set `s` to the leaf after that of `path`, in the order of the move, or to
+ * its end. */
+static void shift_next(struct tree_shift *s, const struct tree_path *path)
+{
+    int level = path->depth;
+
+    if (s->down) {
+        s->at = path->end;
+        s->over = path->end == TREE_END;
+        return;
+    }
+    while (level > 0 && path->step[level - 1].at == 0) {
+        level--;
+    }
+    s->over = level == 0 || path->step[path->depth].first <= s->from;
+    s->at = s->over ? 0 : path->step[path->depth].first - 1;
+}
+
+/** Have the handle's leave for every node of `path`, which keeps those in the
+ * cache that only lead to a leaf too, so that no read is left to fail between
+ * two changes; or with `make` change the leaf and what changes above it. 0 or
+ * -errno. */
+static int shift_leaf(const struct tree_shift *s, const struct tree_path *path, int make)
+{
+    int level = path->depth, top = make ? shift_top(s, path) : 1, rc = 0;
+
+    for (; rc == 0 && level >= top; level--) {
+        const struct tree_step *step = &path->step[level];
+        uint32_t i = level == path->depth ? 0 : step->at;
+        uint32_t end = level == path->depth ? step->count : i + 1;
+        struct ext2_meta m;
+
+        if (level > 0) {
+            rc = tree_get(s->em, s->n, step->blk, META_CHANGE, &m);
+            if (rc == 0) {
+                if (make) {
+                    shift_entries(s, m.data, i, end);
+                }
+                rc = ext2_meta_put(&m, make);
+            }
+        } else if (make) {
+            ext2_node_dirty(s->n);
+            shift_entries(s, (uint8_t *)s->n->block, i, end);
+        }
+    }
+    return rc;
+}
+
+/** The nodes of `path` that are not on the way of the leaf before it, whose
+ * blocks are in `seen`, and are there after this. */
+static uint32_t shift_fresh(const struct tree_path *path, ext2_blk_t *seen)
+{
+    uint32_t fresh = 0;
+    int level;
+
+    for (level = 1; level <= path->depth; level++) {
+        fresh += path->step[level].blk != seen[level];
+        seen[level] = path->step[level].blk;
+    }
+    return fresh;
+}
+
+/** Go over the next leaves of `s`, `*leaves` at most, and do `what` with each
+ * (SHIFT_). `*leaves` becomes the number done. A SHIFT_LEAVE asks for the room
+ * of each leaf but the first, which the caller's handle has. 0; 1 when the
+ * handle has no room for more; or -errno. */
+static int shift_walk(struct tree_shift *s, uint32_t *leaves, int what)
+{
+    ext2_blk_t seen[TREE_DEPTH + 1] = {0, 0, 0, 0, 0, 0};
+    uint32_t most = *leaves, fresh;
+    struct tree_path path;
+    int rc = 0;
+
+    for (*leaves = 0; *leaves < most && !s->over; ++*leaves) {
+        rc = tree_find(s->em, s->n, s->at, &path);
+        if (rc == 0 && what == SHIFT_LEAVE) {
+            fresh = shift_fresh(&path, seen);
+            rc = *leaves > 0 ? ext2_tx_more(s->em, fresh, 0) : 0;
+        }
+        if (rc == 0 && what != SHIFT_LOOK) {
+            rc = shift_leaf(s, &path, what == SHIFT_MAKE);
+        }
+        if (rc != 0) {
+            break;
+        }
+        shift_next(s, &path);
+        sched_service_point();
+    }
+    return rc;
+}
+
+/** Move the leaves of `s` that the caller's handle has room for, all of them or
+ * none, and store the inode, whose size changes by `s->by` blocks with the
+ * first leaf that moves up or the last that moves down. Its first store has the
+ * handle's leave for its block before a leaf changes. 0 or -errno. */
+static int shift_round(struct tree_shift *s)
+{
+    uint64_t bytes = (uint64_t)s->by << s->em->block_shift;
+    struct tree_shift ahead = *s;
+    uint32_t leaves = ~0u;
+    int first = !s->down && s->at == TREE_END - 1, rc = ext2_inode_store(s->em, s->n);
+
+    rc = rc == 0 ? shift_walk(&ahead, &leaves, SHIFT_LEAVE) : rc;
+    if (rc < 0) {
+        return rc;
+    }
+    s->n->extent.count = 0;
+    rc = shift_walk(s, &leaves, SHIFT_MAKE);
+    if (s->down ? s->over : first) {
+        ext2_node_size_set(s->n, s->down ? s->n->size - bytes : s->n->size + bytes);
+    }
+    ext2_stamp(s->n, T_MTIME | T_CTIME);
+    rc = rc == 0 ? ext2_inode_store(s->em, s->n) : rc;
+    ext2_tx_note(s->em, s->n, 1);
+    return rc == 0 ? 0 : tree_half(s->em, s->n, rc);
+}
+
+/** Cut the extent of `n` that goes across its block `at` in two there, in the
+ * caller's handle. 0 or -errno. */
+static int tree_part(struct ext2_mount *em, struct ext2_node *n, uint32_t at)
+{
+    struct tree_extent put[2];
+    struct tree_change c;
+    int rc = tree_start(&c, em, n, at);
+    uint32_t in = at - c.path.here.index;
+
+    if (rc != 0 || c.path.here.count == 0 || in == 0 || in >= c.path.here.count) {
+        return rc;
+    }
+    put[0] = put[1] = c.path.here;
+    put[0].count = in;
+    put[1].index = at;
+    put[1].count -= in;
+    put[1].phys += in;
+    tree_edit_make(&c, put, 2, 1);
+    return tree_change(&c, ext2_alloc_hint(em));
+}
+
+/** See that what `n` has can move up by `by` blocks from its block `from` on:
+ * no block passes the last one a file may have, and an extent begins at `from`
+ * or none goes across it. In handles of its own. 0; -EINVAL; or -errno. */
+static int shift_part(struct ext2_mount *em, struct ext2_node *n, uint32_t from, uint32_t by)
+{
+    struct tree_path path;
+    struct ext2_tx tx;
+    int rc = tree_find(em, n, TREE_END - 1, &path), err;
+
+    if (rc != 0) {
+        return rc;
+    }
+    if (path.here.count != 0 && by > TREE_END - (path.here.index + path.here.count)) {
+        return -EINVAL;
+    }
+    rc = ext2_tx_begin(em, &tx, EXT2_MAP_ROOM + 2, 0);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = tree_part(em, n, from);
+    err = n->fenced ? 0 : ext2_inode_store(em, n);
+    ext2_tx_end(&tx);
+    return rc != 0 ? rc : err;
+}
+
+int ext4_extent_shift(struct ext2_mount *em, struct ext2_node *n, uint32_t from, uint32_t by,
+                      int down)
+{
+    struct tree_shift s, look;
+    uint32_t leaves = ~0u;
+    struct ext2_tx tx;
+    int rc;
+
+    ext2_assert_node_locked(n);
+    if (!em->journal) {
+        return -EROFS;
+    }
+    rc = down ? 0 : shift_part(em, n, from, by);
+    s.em = em;
+    s.n = n;
+    s.from = from;
+    s.by = by;
+    s.down = down;
+    s.at = down ? from : TREE_END - 1;
+    s.over = 0;
+    look = s;
+    rc = rc == 0 ? shift_walk(&look, &leaves, SHIFT_LOOK) : rc;
+    rc = rc == 0 ? ext2_tx_begin(em, &tx, SHIFT_ROOM, 0) : rc;
+    if (rc != 0) {
+        return rc;
+    }
+    while (rc >= 0 && !s.over) {
+        rc = n->fenced || (em->dev->flags & BLOCK_WRITE_FAILED) ? -EIO
+                                                                : ext2_tx_room(em, SHIFT_ROOM, 0);
+        rc = rc < 0 ? rc : shift_round(&s);
+    }
+    ext2_tx_end(&tx);
+    ext2_em_balance(em);
+    return rc;
 }
 
 void ext4_extent_init(struct ext2_node *n)

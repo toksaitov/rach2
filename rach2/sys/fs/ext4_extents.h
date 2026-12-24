@@ -18,6 +18,10 @@ struct ext2_run;
 #define EXT4_EXTENTS_FL       0x00080000u
 #define EXT4_INCOMPAT_EXTENTS 0x0040u
 
+/* One more of the ways that `ext4_extent_map` takes beside those of `ext2_map`:
+ * EXT2_MAP_RESERVE, and written blocks become unwritten too. */
+#define EXT4_MAP_ZERO 4
+
 /* The run of a regular file found last in its extent tree, which answers the
  * next look inside it without the tree (ext4_extents.c). `count` 0 is none.
  * Under the node lock, which a look at a regular file holds alone. */
@@ -49,6 +53,15 @@ int ext4_extent_map(struct ext2_mount *em, struct ext2_node *n, uint32_t index, 
 
 /** `ext2_unmap` of a file with a tree, for any range. */
 int ext4_extent_unmap(struct ext2_mount *em, struct ext2_node *n, uint32_t from, uint32_t to);
+
+/** Move all that `n` has from its block `from` on by `by` blocks, and the
+ * file's size with it: `down`, over a range before `from` that the caller has
+ * released, or up, which leaves a hole. In handles of its own, one for any file
+ * of a common form (ext4_extents.c). The caller holds `n`'s lock and no handle.
+ * 0; -EINVAL for a block moved past the last a file may have; or -errno, with
+ * the file as it was, unless it has more leaves than one handle takes. */
+int ext4_extent_shift(struct ext2_mount *em, struct ext2_node *n, uint32_t from, uint32_t by,
+                      int down);
 
 /** The check and the checksum of a tree's block, for the row META_EXTENT of
  * `meta_rules`. The check gives -EUCLEAN for damage, which it logs; whoever

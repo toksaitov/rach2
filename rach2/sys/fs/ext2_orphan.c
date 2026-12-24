@@ -435,19 +435,11 @@ int ext2_orphan_del(struct ext2_mount *em, struct ext2_node *n)
 static int orphan_tail_zero(struct ext2_mount *em, struct ext2_node *n)
 {
     uint32_t in = (uint32_t)n->size & (em->block_size - 1);
-    struct ext2_run run;
-    int rc;
 
     if (in == 0 || (n->mode & S_IFMT_) != S_IFREG_) {
         return 0;
     }
-    rc = ext2_map(em, n, (uint32_t)(n->size >> em->block_shift), 1, EXT2_MAP_FIND, &run);
-    if (rc != 0 || (run.state & (EXT2_RUN_HOLE | EXT2_RUN_UNWRITTEN))) {
-        return rc;
-    }
-    rc = ext2_write_owned(em, n->ino, ((uint64_t)run.phys << em->block_shift) + in, 0,
-                          em->block_size - in, WRITE_KIND(READ_DATA));
-    return rc == 0 ? ext2_tx_data(em, n, n->size, em->block_size - in) : rc;
+    return ext2_bytes_zero(em, n, n->size, em->block_size - in);
 }
 
 int ext2_orphan_cut(struct ext2_mount *em, struct ext2_node *n)
