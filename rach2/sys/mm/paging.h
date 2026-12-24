@@ -827,7 +827,10 @@ void free_frame(uintptr_t phys);
 uintptr_t paging_virt_to_phys(uintptr_t va);
 
 /** The physical address `dir` maps the user address `va` to, or 0 when the
- * page is not present. */
+ * page is not present, a page in swap among them. It takes no hold: beside
+ * reclaim the page may leave that frame at any moment, whatever lock of the
+ * regions the caller holds to read, so the answer names a frame and does not
+ * lend it. */
 uintptr_t paging_user_phys(page_dir_t *dir, uintptr_t va);
 
 /* What `paging_user_page` finds at an address. */
