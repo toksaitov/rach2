@@ -141,7 +141,8 @@ struct vfs_name;
  * ahead is the `size` pages from `start`, and the reader's arrival at the
  * first of its last `async_size` pages, which carries the cache's mark,
  * starts the next window without waiting for it. Zero at the open but for
- * `prev_pos`.
+ * `prev_pos`. `ra_pages` and `random` are words that fadvise64 stores without
+ * the description's lock, as Linux's `generic_fadvise` does.
  */
 /* The pages of the default readahead window: Linux's VM_READAHEAD_PAGES,
  * 128 KiB (include/linux/pagemap.h:1375), which `bdi_init` gives every

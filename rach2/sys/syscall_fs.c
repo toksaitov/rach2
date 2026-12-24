@@ -9579,7 +9579,10 @@ void fd_holds_release(void)
  * `first` to `last`, or with CLOSE_RANGE_CLOEXEC marks each close-on-exec
  * instead; CLOSE_RANGE_UNSHARE first gives a caller that shares its table a
  * copy of its own. A number past the table is no descriptor. 0, or -EINVAL for
- * a flag it does not take or `first` past `last`, or -ENOMEM.
+ * a flag it does not take or `first` past `last`, or -ENOMEM. Runs without the
+ * big lock, as close(2) does (`close_fd`): each entry is held from its lookup
+ * (`fd_get`), so that one that another sharer closes or replaces meanwhile
+ * stays until this call ends.
  */
 long sys_close_range(isr_params_t *params)
 {
@@ -9847,6 +9850,11 @@ long sys_readahead(isr_params_t *params)
  * NOREUSE changes nothing, as on Linux, whose flag only its page ageing
  * reads. A file of an overlay passes its advice to the file behind it
  * (`file_cached`), as Linux's `ovl_fadvise` does.
+ *
+ * It takes neither the big lock nor the description's, so that it does not wait
+ * for a read through it: each word of the readahead it stores is read once by a
+ * read (`fc_max_pages`), and the cache, which has pages of ext2 alone, is under
+ * its own lock and the file's.
  */
 long ksys_fadvise64(int fd, long long offset, long long len, uint32_t advice)
 {
@@ -15125,14 +15133,12 @@ static int synth_is_link(const struct vpath *vp)
 }
 
 /**
- * stat64 and lstat64 under the big lock, from the prepared `pathbuf` with
- * directory ending `dir`. A final symbolic link is followed when `follow`;
- * attributes are copied out to `st` with the owner and group the caller's user
- * namespace sees; 0, or a negative errno: -EFAULT for a NULL argument or a bad
- * buffer, the walk's error for a missing name or a directory on the way that
- * is not one or may not be searched, or -ENOTDIR for a path that names a
- * directory by its end, which follows a final link whatever `follow` says, and
- * reaches anything else.
+ * The second try of `stat_user_path`, from the prepared `pathbuf` with
+ * directory ending `dir`: the attributes into `kst`, a final symbolic link
+ * followed when `follow`; 0, or a negative errno: the walk's error for a
+ * missing name or a directory on the way that is not one or may not be
+ * searched, or -ENOTDIR for a path that names a directory by its end, which
+ * follows a final link whatever `follow` says, and reaches anything else.
  *
  * The KRFFS root has a fixed identity, inode 1 and mode 0755, and times of
  * its own, which an entry made in it stamps, so that a program watching the
@@ -15144,12 +15150,10 @@ static int synth_is_link(const struct vpath *vp)
  * move, and a read at the offset the walk found would report whatever the
  * volume put there since.
  */
-static int32_t stat64_locked(const char *pathbuf, int dir, struct user_stat __user *st, int follow)
+static int32_t stat64_locked(const char *pathbuf, int dir, int follow, struct kstat *kst)
 {
-    struct kstat kst;
-
     follow |= dir;
-    k_memset(&kst, 0, sizeof(kst));
+    k_memset(kst, 0, sizeof(*kst));
 
     {
         struct vfs_ref ref;
@@ -15161,17 +15165,17 @@ static int32_t stat64_locked(const char *pathbuf, int dir, struct user_stat __us
         }
         vp = vfs_synth_vpath(ref.mnt, ref.node);
         if (vp) {
-            rc = synth_stat_ref(&ref, vp, &kst, follow);
+            rc = synth_stat_ref(&ref, vp, kst, follow);
         } else if (!mnt_is_root(ref.mnt)) {
-            rc = vfs_fill_stat64(&kst, &ref);
+            rc = vfs_fill_stat64(kst, &ref);
         } else if ((krffs_node_t *)ref.node == krffs_fs->node) {
-            kst.st_mode = S_IFDIR | 0755;
-            kst.st_nlink = 1;
-            kst.st_ino = 1;
-            kst.st_blksize = 4096;
-            rc = stat64_root_times(&kst);
+            kst->st_mode = S_IFDIR | 0755;
+            kst->st_nlink = 1;
+            kst->st_ino = 1;
+            kst->st_blksize = 4096;
+            rc = stat64_root_times(kst);
         } else {
-            rc = krffs_fill_stat64(&kst, (krffs_node_t *)ref.node);
+            rc = krffs_fill_stat64(kst, (krffs_node_t *)ref.node);
         }
         vfs_walk_unlock(ref.mnt);
         vfs_ref_release(&ref);
@@ -15180,10 +15184,7 @@ static int32_t stat64_locked(const char *pathbuf, int dir, struct user_stat __us
         }
     }
 
-    if (dir && (kst.st_mode & S_IFMT) != S_IFDIR) {
-        return -ENOTDIR;
-    }
-    return stat64_put(st, &kst);
+    return dir && (kst->st_mode & S_IFMT) != S_IFDIR ? -ENOTDIR : 0;
 }
 
 static int32_t stat_at_unlocked(int dirfd, const char *raw, int flags, struct kstat *kst,
@@ -15193,37 +15194,48 @@ static int32_t stat_cached_path(struct unlocked_path *up, int dir, int follow, s
 
 static int stat_mount_root(const struct kstat *st);
 
-/** Stat a path copied once, by the walk without the big lock and, for what
- * that leaves, by the walk of the canonical path under it. */
+/** The attributes of the file at the user's `path` into `kst`, a final symbolic
+ * link followed when `follow`: the path is copied once and walked without the
+ * big lock and, for what that leaves, walked again in its canonical form, under
+ * the big lock while a KRFFS is mounted (`vfs_names_lock`). 0 or a negative
+ * errno. */
+static int32_t stat_user_path(const char __user *path, int follow, struct kstat *kst)
+{
+    char *raw, *full = NULL;
+    int dir = 0, how;
+    int32_t rc = user_text(path, &raw);
+
+    if (rc != 0) {
+        return rc;
+    }
+    rc = bkl_held() ? CALL_LOCKED
+                    : stat_at_unlocked(AT_FDCWD, raw, follow ? 0 : AT_SYMLINK_NOFOLLOW, kst, NULL);
+    if (rc == CALL_LOCKED) {
+        how = vfs_names_lock();
+        rc = path_from_text_dir(AT_FDCWD, raw, &full, &dir);
+        if (rc == 0) {
+            rc = stat64_locked(full, dir, follow, kst);
+        }
+        path_buf_put(full);
+        vfs_names_unlock(how);
+    }
+    path_buf_put(raw);
+    return rc;
+}
+
+/** stat64 and lstat64 of the user's `path` into `st` (`stat_user_path`), with
+ * the owner and group the caller's user namespace sees: 0 or a negative errno,
+ * -EFAULT for a NULL pointer or a copy that fails among them. */
 static int32_t do_stat64(const char __user *path, struct user_stat __user *st, int follow)
 {
     struct kstat kst;
-    char *raw, *full = NULL;
-    int dir = 0, how;
     int32_t rc;
 
     if (!current_proc || !path || !st) {
         return -EFAULT;
     }
-    rc = user_text(path, &raw);
-    if (rc != 0) {
-        return rc;
-    }
-    rc = bkl_held() ? CALL_LOCKED
-                    : stat_at_unlocked(AT_FDCWD, raw, follow ? 0 : AT_SYMLINK_NOFOLLOW, &kst, NULL);
-    if (rc == CALL_LOCKED) {
-        how = vfs_names_lock();
-        rc = path_from_text_dir(AT_FDCWD, raw, &full, &dir);
-        if (rc == 0) {
-            rc = stat64_locked(full, dir, st, follow);
-        }
-        path_buf_put(full);
-        vfs_names_unlock(how);
-    } else if (rc == 0) {
-        rc = stat64_put(st, &kst);
-    }
-    path_buf_put(raw);
-    return rc;
+    rc = stat_user_path(path, follow, &kst);
+    return rc != 0 ? rc : stat64_put(st, &kst);
 }
 
 /**
@@ -17786,15 +17798,21 @@ static int32_t access_empty(int dirfd, int mode, int flags)
     return do_access(NULL, mode, 0, flags);
 }
 
-/** Whether `access_empty` of `dirfd` needs no big lock: for a descriptor whose
- * attributes, and the access list of its file, are read without it, as in the
- * access of a path to the same file (`access_path`), and for one that is not
- * open. */
+/** Whether `access_fd` of `e` needs no big lock: the attributes, and the access
+ * list of its file, are read without it, as in the access of a path to the same
+ * file (`access_path`). */
+static int access_fd_unlocked(const fd_entry_t *e)
+{
+    return file_attrs_unlocked(e) || synth_fstat_unlocked(e);
+}
+
+/** Whether `access_empty` of `dirfd` needs no big lock: for a descriptor that
+ * `access_fd_unlocked` admits, and for one that is not open. */
 static int access_empty_unlocked(int dirfd)
 {
     const fd_entry_t *e = dirfd == AT_FDCWD ? NULL : fd_get(current_proc->fds, dirfd);
 
-    return e ? file_attrs_unlocked(e) || synth_fstat_unlocked(e) : dirfd != AT_FDCWD;
+    return e ? access_fd_unlocked(e) : dirfd != AT_FDCWD;
 }
 
 /**
@@ -22506,7 +22524,8 @@ static long vmsplice_write(fd_entry_t *e, uintptr_t uiov, int iovcnt, uint32_t w
  * or a buffer of a negative length (`iov_import`, which cuts the total at
  * MAX_RW_COUNT), -EFAULT for a vector or a buffer the caller cannot reach,
  * 0 for buffers of no bytes, -EBADF for a descriptor that is no pipe, or
- * the pipe's error.
+ * the pipe's error. It runs without the big lock, under the pipe's lock and,
+ * for the look at a source page, the lock of the address space's regions.
  */
 long sys_vmsplice(isr_params_t *params)
 {
@@ -22665,43 +22684,24 @@ static int copy_same_file(const fd_entry_t *a, const fd_entry_t *b)
 }
 
 /**
- * copy_file_range(2): copy up to the length in argument 4 from the regular
- * file open on the descriptor in argument 0 to the one in argument 2, with
- * the offsets at the user's addresses in arguments 1 and 3, each moving
- * past what was copied, or the descriptions' offsets where an address is 0,
- * and the flags in argument 5, which must be 0. There is no file system
+ * The body of copy_file_range(2) from the descriptor `in` to `out`, NULL for
+ * one not open: copy up to `len` bytes, with the offsets at the user's
+ * addresses `uoff_in` and `uoff_out`, each moving past what was copied, or the
+ * descriptions' offsets where an address is 0. There is no file system
  * here that shares extents, so every copy is the generic one, through the
  * read and write paths (`copy_from_file`), between any two mounts, as Linux
  * falls back to for a file system without its own. The length is cut at
- * the end of the input.
- *
- * Returns the bytes copied, 0 at or past the end of the input, or a negative
- * errno in Linux's order: -EINVAL for a flag, -EBADF for a descriptor not
- * open, -EISDIR for a directory, -EINVAL for anything else not a regular
- * file, -EBADF for an input not open for reading or an output not open for
- * writing or with O_APPEND, -EFAULT, -EINVAL for an offset below 0,
- * -EOVERFLOW for a range past the largest offset, -EINVAL for ranges of one
- * file that overlap, or the error of the first read or write.
+ * the end of the input. Called with the lock that `copy_lock` takes for the
+ * two. Returns what `sys_copy_file_range` does.
  */
-long sys_copy_file_range(isr_params_t *params)
+static long copy_range(fd_entry_t *in, uintptr_t uoff_in, fd_entry_t *out, uintptr_t uoff_out,
+                       uint32_t len)
 {
-    uintptr_t uoff_in = SC_ARG(params, 1);
-    uintptr_t uoff_out = SC_ARG(params, 3);
-    uint32_t len = USER_RW_LEN(SC_ARG(params, 4));
     struct vfs_stat st;
-    fd_entry_t *in, *out;
     uint64_t pos_in, pos_out;
     int32_t rc;
     char *buf;
 
-    if (SC_ARG(params, 5) != 0) {
-        return -EINVAL;
-    }
-    if (!current_proc) {
-        return -ESRCH;
-    }
-    in = copy_fd((int)SC_ARG(params, 0));
-    out = copy_fd((int)SC_ARG(params, 2));
     if (!in || !out) {
         return -EBADF;
     }
@@ -22753,6 +22753,41 @@ long sys_copy_file_range(isr_params_t *params)
                    copy_pos_done(out, uoff_out, 0, pos_out) != 0)) {
         return -EFAULT;
     }
+    return rc;
+}
+
+/**
+ * copy_file_range(2): copy up to the length in argument 4 from the regular
+ * file open on the descriptor in argument 0 to the one in argument 2, with
+ * the offsets at the user's addresses in arguments 1 and 3 and the flags in
+ * argument 5, which must be 0 (`copy_range`). It takes the big lock where a
+ * read(2) of the one or a write(2) of the other does (`copy_lock`).
+ *
+ * Returns the bytes copied, 0 at or past the end of the input, or a negative
+ * errno in Linux's order: -EINVAL for a flag, -EBADF for a descriptor not
+ * open, -EISDIR for a directory, -EINVAL for anything else not a regular
+ * file, -EBADF for an input not open for reading or an output not open for
+ * writing or with O_APPEND, -EFAULT, -EINVAL for an offset below 0,
+ * -EOVERFLOW for a range past the largest offset, -EINVAL for ranges of one
+ * file that overlap, or the error of the first read or write.
+ */
+long sys_copy_file_range(isr_params_t *params)
+{
+    fd_entry_t *in, *out;
+    int big;
+    long rc;
+
+    if (SC_ARG(params, 5) != 0) {
+        return -EINVAL;
+    }
+    if (!current_proc) {
+        return -ESRCH;
+    }
+    in = copy_fd((int)SC_ARG(params, 0));
+    out = copy_fd((int)SC_ARG(params, 2));
+    big = copy_lock(in, out);
+    rc = copy_range(in, SC_ARG(params, 1), out, SC_ARG(params, 3), USER_RW_LEN(SC_ARG(params, 4)));
+    file_ops_unlock(big);
     return rc;
 }
 
@@ -23036,25 +23071,27 @@ long sys_memfd_secret(isr_params_t *params)
  * by its file-system user id or has privilege over files, as Linux's
  * inode_owner_or_capable judges, or may write it by its mode, as Linux's
  * file_permission judges, which a read-only file system refuses and a
- * mount read-only alone does not.
+ * mount read-only alone does not. Takes the big lock where the access of
+ * the same descriptor does (`access_fd_unlocked`).
  */
 static int cachestat_allowed(fd_entry_t *e)
 {
     struct vfs_mount *m = fd_mount(e);
     struct kstat st;
-    int32_t rc;
+    int big, ok;
 
     if (e->flags & FD_FLAG_WRITE) {
         return 1;
     }
-    if (fstat_fill(e, &st) != 0) {
-        return 0;
+    big = access_fd_unlocked(e) ? 0 : big_take();
+    ok = fstat_fill(e, &st) == 0;
+    if (ok && (uint32_t)st.st_uid != current_fsuid() && !proc_capable(current_proc, CAP_FOWNER)) {
+        int32_t rc = access_fd(e, W_OK, AT_EACCESS, 0);
+
+        ok = rc == 0 || (rc == -EROFS && m && !vfs_sb_rdonly(m) && !halted_root_mount(m));
     }
-    if ((uint32_t)st.st_uid == current_fsuid() || proc_capable(current_proc, CAP_FOWNER)) {
-        return 1;
-    }
-    rc = access_fd(e, W_OK, AT_EACCESS, 0);
-    return rc == 0 || (rc == -EROFS && m && !vfs_sb_rdonly(m) && !halted_root_mount(m));
+    big_give(big);
+    return ok;
 }
 
 /**
@@ -23069,6 +23106,11 @@ static int cachestat_allowed(fd_entry_t *e)
  * descriptor that is not open, or is an O_PATH one, is EBADF; a range that
  * cannot be read EFAULT; a caller `cachestat_allowed` refuses EPERM; flags
  * not 0 EINVAL; a record that cannot be written EFAULT.
+ *
+ * The types that count, ext2 and tmpfs, do so under the file's own lock, and
+ * their node stays the description's while it is open, so the count takes
+ * neither the big lock nor the description's, and does not wait for a read
+ * through it, as Linux's filemap_cachestat walks the file's pages under RCU.
  */
 long sys_cachestat(isr_params_t *params)
 {
@@ -23097,9 +23139,7 @@ long sys_cachestat(isr_params_t *params)
     k_memset(&cs, 0, sizeof(cs));
     if ((e->type == FD_TYPE_FILE || e->type == FD_TYPE_DIR) && e->ofd && e->ofd->vmnt &&
         e->ofd->vnode) {
-        fd_ofd_lock(e->ofd);
         vfs_cachestat(e->ofd->vmnt, e->ofd->vnode, first, last, &cs);
-        fd_ofd_unlock(e->ofd);
     }
     return copy_to_user((void __user *)SC_ARG(params, 2), &cs, sizeof(cs)) != 0 ? -EFAULT : 0;
 }
@@ -23402,178 +23442,57 @@ static void stat_times_from_stat64(struct linux_stat *kst, const struct kstat *s
     kst->st_ctime_nsec = s64->st_ctime_nsec;
 }
 
-/** The three times of a KRFFS node, whose header the caller read into
- * `head`, into the old stat. */
-static void stat_node_times(struct linux_stat *kst, const krffs_node_t *head)
+/** The id `id` in the 16 bits of the old stat: Linux's `high2lowuid`, which
+ * has 65534 for one too wide, since a cut 65536 would read as root. */
+static unsigned short old_id(uint32_t id)
 {
-    struct kstat s64;
-
-    stat64_node_times(&s64, head);
-    stat_times_from_stat64(kst, &s64);
+    return (unsigned short)(id > 0xFFFFu ? NS_OVERFLOW_ID : id);
 }
 
-/** Copy the old stat `kst` out to `st`, or answer -ENOTDIR when the path
- * named a directory by its end (`path_names_dir`) and reached something
- * else, as Linux's walk does. */
-static int32_t old_stat_put(struct linux_stat __user *st, const struct linux_stat *kst, int dir)
+/** Copy `kst` out to the user's old stat `st`, with the owner and group the
+ * caller's user namespace sees, as `stat64_put` does: 0, -EFAULT, or
+ * -EOVERFLOW for an inode number, a link count or a size too wide for its
+ * field, as Linux's `cp_new_stat` answers (fs/stat.c). */
+static int32_t old_stat_put(struct linux_stat __user *st, const struct kstat *kst)
 {
-    struct linux_stat seen = *kst;
+    struct linux_stat old;
 
-    if (dir && (kst->st_mode & S_IFMT) != S_IFDIR) {
-        return -ENOTDIR;
+    if (kst->st_ino > 0xFFFFFFFFu || kst->st_nlink > 0xFFFFu || kst->st_size < 0 ||
+        kst->st_size > 0x7FFFFFFF) {
+        return -EOVERFLOW;
     }
-    seen.st_uid = (unsigned short)uid_seen(kst->st_uid);
-    seen.st_gid = (unsigned short)gid_seen(kst->st_gid);
-    return copy_to_user(st, &seen, sizeof(seen)) != 0 ? -EFAULT : 0;
-}
-
-/** The root directory's three times, into the old stat: 0, or -EIO as
- * `stat64_root_times` answers. */
-static int32_t stat_root_times(struct linux_stat *kst)
-{
-    struct kstat s64;
-    int32_t rc = stat64_root_times(&s64);
-
-    stat_times_from_stat64(kst, &s64);
-    return rc;
+    k_memset(&old, 0, sizeof(old));
+    old.st_dev = (unsigned long)kst->st_dev;
+    old.st_ino = (unsigned long)kst->st_ino;
+    old.st_mode = (unsigned short)kst->st_mode;
+    old.st_nlink = (unsigned short)kst->st_nlink;
+    old.st_uid = old_id(uid_seen(kst->st_uid));
+    old.st_gid = old_id(gid_seen(kst->st_gid));
+    old.st_rdev = (unsigned long)kst->st_rdev;
+    old.st_size = (unsigned long)kst->st_size;
+    old.st_blksize = (unsigned long)kst->st_blksize;
+    old.st_blocks = (unsigned long)kst->st_blocks;
+    stat_times_from_stat64(&old, kst);
+    return copy_to_user(st, &old, sizeof(old)) != 0 ? -EFAULT : 0;
 }
 
 /**
- * Fill the old stat `kst` of the node `node` of the KRFFS root, for
- * `do_old_stat`, whose caller holds the walk's lock. Returns 0, or -EIO for
- * a header that cannot be read.
- */
-static int32_t old_stat_root_node(krffs_node_t *node, struct linux_stat *kst)
-{
-    krffs_node_t head;
-
-    if (krffs_node_head(node, &head) != 0) {
-        return -EIO;
-    }
-    /* '..' can reach the root, whose stored mode may lack S_IFDIR. */
-    kst->st_mode = node == krffs_fs->node
-                       ? S_IFDIR | 0755
-                       : (unsigned short)(krffs_mode_type(head.mode) | (head.mode & 07777));
-    kst->st_nlink = 1;
-    kst->st_uid = (unsigned short)head.uid;
-    kst->st_gid = (unsigned short)head.gid;
-    kst->st_size = (unsigned long)head.data_size;
-    kst->st_blksize = 4096;
-    kst->st_blocks = (head.data_size + 511) / 512;
-    kst->st_ino = (unsigned long)krffs_node_ino(&head);
-    stat_node_times(kst, &head);
-    return 0;
-}
-
-/**
- * The core of the old stat(2) and lstat(2): the file the user path `path`
- * names, relative to the working directory, into the old `struct linux_stat`
- * at `st`, a final link followed when `follow` or when the path named a
- * directory by its end. Returns 0 or a negative errno: -EFAULT for a NULL
- * pointer or a copy that fails, -ENOTDIR for a path that named a directory
- * by its end and reached something else, or the walk's errors, -ENOENT,
- * -ENOTDIR and -EACCES among them.
- *
- * "/", for a process without a root of its own (`names_tree_root`) on a
- * KRFFS boot root, is reported without a walk as that root directory: mode
- * 0755, inode 1, owner 0, and the root's stored times, which a name made in
- * it stamps, so a program watching the directory sees the change. On a root
- * of another type, ext2 among them, "/" is walked like any other path. A
- * file of /dev, /proc or /sys, or of another mounted type, is filled from
- * the stat64 the wider calls give, narrowed. The walk keeps its mount's lock
- * until the node is read, as `do_stat64`'s does. A KRFFS root file has a
- * link count of 1, since KRFFS has no hard links.
+ * The core of the old stat(2) and lstat(2): the attributes stat64 gives for the
+ * user path `path` (`stat_user_path`), a final link followed when `follow`,
+ * into the old `struct linux_stat` at `st`. Returns 0 or a negative errno:
+ * -EFAULT for a NULL pointer or a copy that fails, -EOVERFLOW for a file the
+ * structure cannot describe (`old_stat_put`), or the path's error.
  */
 static int32_t do_old_stat(const char __user *path, struct linux_stat __user *st, int follow)
 {
-    struct linux_stat kst;
-    char *pathbuf;
-    int dir = 0;
-    int len;
+    struct kstat kst;
+    int32_t rc;
 
     if (!current_proc || !path || !st) {
         return -EFAULT;
     }
-
-    len = path_from_user_dir(AT_FDCWD, path, &pathbuf, &dir);
-    if (len != 0) {
-        return len;
-    }
-    follow |= dir;
-
-    k_memset(&kst, 0, sizeof(kst));
-
-    if (names_tree_root(pathbuf) && vfs_root_mount()->type == &vfs_krffs_type) {
-        path_buf_put(pathbuf);
-        kst.st_mode = S_IFDIR | 0755; /* drwxr-xr-x */
-        kst.st_nlink = 1;
-        kst.st_ino = 1;
-        kst.st_blksize = 4096;
-        if (stat_root_times(&kst) != 0) {
-            return -EIO;
-        }
-        return old_stat_put(st, &kst, dir);
-    }
-
-    {
-        struct vfs_ref ref;
-        const struct vpath *svp;
-        int32_t rc =
-            vfs_resolve(0, pathbuf, VFS_WALK_LOCK | (follow ? 0 : VFS_WALK_NOFOLLOW), &ref, 0, 0);
-
-        path_buf_put(pathbuf);
-        if (rc != 0) {
-            return rc;
-        }
-        svp = vfs_synth_vpath(ref.mnt, ref.node);
-        if (svp) {
-            struct kstat s64;
-
-            rc = synth_stat_ref(&ref, svp, &s64, follow);
-            vfs_walk_unlock(ref.mnt);
-            vfs_ref_release(&ref);
-            if (rc != 0) {
-                return rc;
-            }
-            kst.st_mode = (unsigned short)s64.st_mode;
-            kst.st_nlink = (unsigned short)s64.st_nlink;
-            kst.st_dev = (unsigned long)s64.st_dev;
-            kst.st_ino = (unsigned long)s64.st_ino;
-            kst.st_rdev = (unsigned long)s64.st_rdev;
-            kst.st_blksize = (unsigned long)s64.st_blksize;
-            stat_times_from_stat64(&kst, &s64);
-            return old_stat_put(st, &kst, dir);
-        }
-        if (!mnt_is_root(ref.mnt)) {
-            struct kstat s64;
-
-            rc = vfs_fill_stat64(&s64, &ref);
-            vfs_walk_unlock(ref.mnt);
-            vfs_ref_release(&ref);
-            if (rc != 0) {
-                return rc;
-            }
-            kst.st_mode = (unsigned short)s64.st_mode;
-            kst.st_nlink = (unsigned short)s64.st_nlink;
-            kst.st_dev = (unsigned long)s64.st_dev;
-            kst.st_ino = (unsigned long)s64.st_ino;
-            kst.st_uid = (unsigned short)s64.st_uid;
-            kst.st_gid = (unsigned short)s64.st_gid;
-            kst.st_rdev = (unsigned long)s64.st_rdev;
-            kst.st_size = (unsigned long)s64.st_size;
-            kst.st_blksize = (unsigned long)s64.st_blksize;
-            kst.st_blocks = (unsigned long)s64.st_blocks;
-            stat_times_from_stat64(&kst, &s64);
-            return old_stat_put(st, &kst, dir);
-        }
-        rc = old_stat_root_node(ref.node, &kst);
-        vfs_walk_unlock(ref.mnt);
-        vfs_ref_release(&ref);
-        if (rc != 0) {
-            return rc;
-        }
-    }
-    return old_stat_put(st, &kst, dir);
+    rc = stat_user_path(path, follow, &kst);
+    return rc != 0 ? rc : old_stat_put(st, &kst);
 }
 
 /**

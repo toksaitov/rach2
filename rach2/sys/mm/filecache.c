@@ -1102,10 +1102,12 @@ static uint32_t fc_next_miss(const struct fc_file *f, uint32_t index, uint32_t m
  * description's `ra_pages`, or for a read longer than that as many as it
  * asks up to what one request to the device moves, as Linux's
  * `ractl_max_pages` allows a read up to `bdi->io_pages`
- * (mm/readahead.c:522-535). */
+ * (mm/readahead.c:522-535). `ra_pages` is read once, since fadvise64 stores it
+ * without a lock. */
 static uint32_t fc_max_pages(const struct open_file *ofd, uint32_t req)
 {
-    uint32_t max = ofd->ra.ra_pages ? ofd->ra.ra_pages : FILE_RA_PAGES, io = max;
+    uint32_t set = *(const volatile uint32_t *)&ofd->ra.ra_pages;
+    uint32_t max = set ? set : FILE_RA_PAGES, io = max;
     block_device_t *dev = vfs_mount_base(ofd->vmnt)->dev;
 
     if (dev) {
