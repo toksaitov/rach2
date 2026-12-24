@@ -9165,16 +9165,27 @@ static int mount_permanent(const struct vfs_mount *m)
 }
 
 /**
- * Drop what a failed mount read of device `dev` from the cache, as an
- * unmount does. The device nodes of /dev read and write a device past the
- * cache, so a block the failed constructor left there would be stale once
- * a program wrote the device, as mkfs does, and the next mount would read
- * it. A NULL `dev` has nothing to drop.
+ * Empty the cache of device `dev` after a mount its file system refused, as an
+ * unmount does: what the constructor changed is written, unless a write of it
+ * failed, and every buffer is dropped, a dirty one too. The device nodes of
+ * /dev read and write a device past the cache, so a block left there would be
+ * stale once a program wrote the device, as mkfs does: the next mount would
+ * read it, and a dirty one would be written over the program's. A NULL `dev`
+ * has nothing to drop.
  */
 static void mount_refused(block_device_t *dev)
 {
-    if (dev) {
-        (void)bcache_invalidate(dev);
+    int dropped;
+
+    if (!dev) {
+        return;
+    }
+    if (!(dev->flags & BLOCK_WRITE_FAILED)) {
+        (void)bcache_sync(dev);
+    }
+    dropped = bcache_drop(dev);
+    if (dropped > 0) {
+        klog(KLOG_WARN, "vfs", "mount: refused: %d dirty buffers dropped", dropped);
     }
 }
 

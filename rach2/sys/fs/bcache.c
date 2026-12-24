@@ -7299,8 +7299,7 @@ int bcache_drop(block_device_t *dev)
  * a `cond_resched` between (mm/truncate.c:509-541). A buffer of `dev` a
  * process takes while the second walk has let the lock go is dropped at
  * its release, as at a device's loss, and one dirtied meanwhile is left
- * for its write. The callers have stopped every use of `dev` before: an
- * unmount, a mount the file system refused (`mount_refused`), a loop
+ * for its write. The callers have stopped every use of `dev` before: a loop
  * device's detach, and a disk whose partition table is set or read again
  * (`disk_scan`). The failed-write mark is cleared under
  * `cache_spin`, as every change of it is made. */
