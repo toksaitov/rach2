@@ -14356,13 +14356,12 @@ static int procfs_plain_row(int kind)
 
 /**
  * Whether the text of the file `vp` is made under the big lock: a /sys file by
- * `sysfs_text_big`, and the swap areas, whose table is that lock's. The files
- * of the whole system in `procfs_plain` need none. Those of /proc/net are
- * copied under the network's locks, a radio's counts in a section of RCU, those
- * of System V IPC, of /proc/bus/input and of the sound cards under locks of
- * their own. The files of a process are made with the process held, under its
- * own locks, a descriptor's with what it names held, and the lock checker's
- * under the checker's.
+ * `sysfs_text_big`. The files of the whole system in `procfs_plain` need none.
+ * Those of /proc/net are copied under the network's locks, a radio's counts in
+ * a section of RCU, those of System V IPC, of /proc/bus/input, of the swap
+ * areas and of the sound cards under locks of their own. The files of a process
+ * are made with the process held, under its own locks, a descriptor's with what
+ * it names held, and the lock checker's under the checker's.
  */
 static int procfs_text_big(const struct vpath *vp)
 {

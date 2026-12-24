@@ -3510,10 +3510,10 @@ static int resolve_attrs(struct unlocked_path *up, int flags, struct vfs_ref *ou
 /**
  * Whether the attributes of the synthetic node `vp`, the access to it and its
  * target are read under the big lock, a final link followed when `follow`:
- * those of a device of /dev that comes and goes (`devfs_name_fixed`) and of a
- * disk in /sys, whose tables that lock guards, and of the object a
- * descriptor's or a namespace's link is followed to. The others are constants,
- * or are read from a process or a table under its own locks.
+ * those of a device of /dev that comes and goes (`devfs_name_fixed`), whose
+ * table that lock guards, and of the object a descriptor's or a namespace's
+ * link is followed to. The others are constants, or are read from a process or
+ * a table under its own locks.
  */
 static int synth_attrs_big(const struct vpath *vp, int follow)
 {
@@ -3521,7 +3521,6 @@ static int synth_attrs_big(const struct vpath *vp, int follow)
     case VNODE_DEV:
         return !devfs_name_fixed(vp->name);
     case VNODE_DEV_SUBDIR:
-    case VNODE_DEV_MADE:
         return 1;
     case VNODE_PROC_FD_LINK:
     case VNODE_PROC_NS_LINK:
@@ -5050,6 +5049,23 @@ static int32_t synth_open_pts(const struct vpath *vp, int flags)
         return -EACCES;
     }
     return ptmx_open(vp->view.pts, flags);
+}
+
+/** Open the directory `vp` made under /dev, which is read by its mode and
+ * owner, once `synth_open_dir` has no other refusal, as Linux's `may_open`
+ * answers -EISDIR before -EACCES. -ENOENT for one that is gone. */
+static int32_t synth_open_made(const struct vpath *vp, int flags)
+{
+    struct devtree_attr a;
+    int32_t rc = 0;
+
+    if (devtree_attr(vp->syskey, &a) != 0 || (a.mode & S_IFMT) != S_IFDIR) {
+        return -ENOENT;
+    }
+    if (!(flags & (O_PATH | O_CREAT)) && open_want(flags) == CRED_R) {
+        rc = cred_access_bits(a.uid, a.gid, a.mode, CRED_R, 0);
+    }
+    return rc != 0 ? rc : synth_open_dir(vp, flags, NULL);
 }
 
 /** Open the synthetic node at `ref`, using `vp` for its kind and device
@@ -9220,15 +9236,17 @@ long sys_openat2(isr_params_t *params)
 
 /**
  * A socket of the network has no operations, and its calls and its release ask
- * `fd_net_unlocked`, and an operation that moves the description's offset
+ * `fd_net_unlocked`; a description that names a file is released by a file
+ * system, but an end of a FIFO, which names the FIFO's file, moves bytes in its
+ * pipe alone; and an operation that moves the description's offset
  * (`ops_offset_moves`) is one of a framebuffer, a log device or a disk, whose
  * data the big lock still guards. The mount of a device node or of a synthetic
  * node is not looked at: no operation of the object touches it, the end of the
- * description takes the big lock itself for a type that needs it
- * (`ofd_end_big`), and `open_device_node` may add it once the descriptor is
- * published, so that FD_MODE_READ_FREE and FD_MODE_WRITE_FREE (`fd_mode_of`)
- * must not depend on it. Linux's read_zero and write_null take no lock
- * whatever the file system of their node (drivers/char/mem.c).
+ * description judges it and the file (`fd_ofd_unref`), and `open_device_node`
+ * may add it once the descriptor is published, so that FD_MODE_READ_FREE and
+ * FD_MODE_WRITE_FREE (`fd_mode_of`) must not depend on it. Linux's read_zero
+ * and write_null take no lock whatever the file system of their node
+ * (drivers/char/mem.c).
  */
 int file_ops_unlocked(const fd_entry_t *e)
 {
@@ -9236,7 +9254,7 @@ int file_ops_unlocked(const fd_entry_t *e)
         ops_offset_moves(e)) {
         return 0;
     }
-    return !e->ofd || !e->ofd->vmnt;
+    return !e->ofd || !e->ofd->vmnt || e->type == FD_TYPE_PIPE;
 }
 
 int file_seek_unlocked(const fd_entry_t *e)
@@ -26583,7 +26601,7 @@ static const struct vfs_mount *synth_dev_mount(const struct synth_dir *sd,
  * tables that lock guards, as it does those of the vectors and the sound cards.
  * The others list constants, or a table under a lock of its own: the processes,
  * a process's threads and descriptors, the interfaces, the disks, the functions
- * of the PCI bus and what drivers put in /sys.
+ * of the PCI bus, what drivers put in /sys and what root made under /dev.
  */
 static int synth_list_big(const struct synth_dir *sd)
 {
