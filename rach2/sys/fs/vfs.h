@@ -452,7 +452,8 @@ struct vfs_ops {
      * made Linux's checks of both names, and the two names are of two
      * different nodes. 0, or the type's error. NULL for a type that takes
      * neither, which the common layer answers with -EINVAL, as Linux's ext2
-     * does (fs/ext2/namei.c in 6.12). */
+     * does (fs/ext2/namei.c in 6.12), and which it answers too for a mount
+     * that sets VFS_RENAMES_PLAIN. */
     int (*rename_flags)(struct vfs_mount *mnt, void *olddir, const char *oldname, void *newdir,
                         const char *newname, uint32_t flags);
     /* open(2) with O_TMPFILE: a new regular file of `mode` in the
@@ -759,6 +760,15 @@ struct vfs_mount {
      * ACLs (`check_acl`) and applies the umask itself, where a directory
      * has no default ACL, so a creation hands it the mode unmasked. */
     int sb_posixacl;
+    /* On a base mount of a type with `rename_flags`, what its mount found of
+     * the volume: 0 for a type whose every mount takes the flags,
+     * VFS_RENAMES_PLAIN for a volume that takes none, as ext2 without a
+     * journal, where a stop could leave half of an exchange, and
+     * VFS_RENAMES_WHOLE for one that does where another of the type may not
+     * (`vfs_renames_flags`). */
+    int sb_renames;
+#define VFS_RENAMES_PLAIN 1
+#define VFS_RENAMES_WHOLE 2
     /* Optional, on the base mount. Emits current file-system options. */
     void (*show_options)(const struct vfs_mount *, vfs_option_emit, void *);
     int state;
@@ -2692,14 +2702,18 @@ int vfs_rename(const struct vfs_ref *opar, const char *oldname, const struct vfs
                const char *newname, struct vfs_rename_hold *h);
 /**
  * renameat2(2)'s VFS_RENAME_EXCHANGE or VFS_RENAME_WHITEOUT in `flags`, with
- * VFS_RENAME_NOREPLACE beside the second, through the type's
- * `rename_flags`: `vfs_rename`'s answers, and -EINVAL for a type without
- * `rename_flags`. An exchange swaps the names in the records of open files
- * too, and tells inotify of two moves. The caller holds the rename's locks
- * in `h` and has found the two names of two nodes for an exchange.
+ * VFS_RENAME_NOREPLACE beside the second, through the type's `rename_flags`:
+ * `vfs_rename`'s answers, and -EINVAL for a mount that takes no flags
+ * (`vfs_renames_flags`). An exchange swaps the names in the records of open
+ * files too, and tells inotify of two moves. The caller holds the rename's
+ * locks in `h` and has found the two names of two nodes for an exchange.
  */
 int vfs_rename_flags(const struct vfs_ref *opar, const char *oldname, const struct vfs_ref *npar,
                      const char *newname, uint32_t flags, struct vfs_rename_hold *h);
+/** Whether `mnt` takes `vfs_rename_flags`: its type has the operation, and its
+ * volume does not do without (`sb_renames`). It does not change while the mount
+ * stands. */
+int vfs_renames_flags(const struct vfs_mount *mnt);
 /** The type's link of `node` as `name` in `dir`: 0, -EPERM for a type
  * without `link`, for an immutable or append-only file or for an immutable
  * directory, or the type's error. */
