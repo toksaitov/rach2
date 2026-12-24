@@ -130,6 +130,11 @@ OPS_NAME = re.compile(r"([a-h]\.[0-9a-f]+)(\.[a-z0-9]+)*")
 OPS_DIRS = r"/(s[01]|p\d)(/[a-h]\.[0-9a-f]+(\.[a-z0-9]+)*)*"
 OPS_RECORD = re.compile(rb"([a-h]\.[0-9a-f]{6}) [0-9a-f]{4} ([0-9a-f]{12}) *\n")
 SHARED_VALUE = (b"shared " * 40)[:200]
+# The access ACL of `turns` of ../ext4/forced.c on the disk: all rights for the
+# owner, the group and the mask, none for user 1, and all or none for the
+# others.
+ACL_VALUES = tuple(struct.pack("<I2H2HI2H2H2H", 1, 1, 7, 2, 0, 1, 4, 7, 16, 7, 32, others)
+                   for others in (7, 0))
 # The cuts of each kind between two flushes, and the most cuts of a run: a
 # run with more flushes than that allows is cut between flushes drawn by the
 # seed.
@@ -750,7 +755,7 @@ class Reader:
             self.faults.append("%s, inode %d: %s" % (path, child, why))
             return
         for key, value in pairs:
-            if key == "1:s" and value == SHARED_VALUE:
+            if key == "1:s" and value == SHARED_VALUE or key == "2:" and value in ACL_VALUES:
                 continue
             if name is not None and value == ops_value(name, len(value)):
                 continue
