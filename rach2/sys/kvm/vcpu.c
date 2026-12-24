@@ -1,8 +1,7 @@
 /*
  * vcpu.c: a VM's vCPUs: the vCPU descriptor, its run pages mapped into the
  * caller, KVM_RUN's loop, and the ioctls of the vCPU's state. Each ioctl
- * holds the vCPU's mutex; KVM_RUN runs without the big lock and the others
- * under it, as kvm.c's VM ioctls do.
+ * holds the vCPU's mutex, as Linux's does.
  */
 
 #include "kvm.h"
@@ -291,7 +290,7 @@ static void run_put(void *obj)
     kvm_vm_put(((struct kvm_vcpu *)obj)->vm);
 }
 
-static const struct vm_device_ops run_vm_ops = {run_page, run_put, NULL, 0, NULL, 0};
+static const struct vm_device_ops run_vm_ops = {run_page, run_put, NULL, 0, NULL, 1};
 
 /* A private mapping of a vCPU's run pages: the record its region names,
  * which holds a reference to the VM. */
@@ -363,6 +362,8 @@ static int32_t vcpu_mmap(fd_entry_t *e, struct vma *vma)
         c->vf.regions = 1;
         c->vf.fill = run_copy_fill;
         c->vf.release = run_copy_release;
+        c->vf.unlocked = 1;
+        c->vf.ends_unlocked = 1;
         c->vcpu = v;
         kvm_vm_get(v->vm);
         kvm_count(KVM_COUNT_RUN_MAPPING, 1);
@@ -380,20 +381,16 @@ static int32_t vcpu_mmap(fd_entry_t *e, struct vma *vma)
 }
 
 /** The last close of a vCPU's descriptor: its reference to the VM goes,
- * and the vCPU lives on with the VM, as on Linux. Called without the big
- * lock, which the VM's release takes. */
+ * and the vCPU lives on with the VM, as on Linux. */
 static void vcpu_close(fd_entry_t *e)
 {
-    bkl_enter();
     kvm_vm_put(((struct kvm_vcpu *)e->priv)->vm);
     e->priv = NULL;
-    bkl_exit();
 }
 
-/* The descriptor's calls run without the big lock (FILE_OPS_UNLOCKED):
- * kvm_vcpu_ioctl takes it for all but KVM_RUN, and mmap runs under it. */
-static const struct file_ops vcpu_ops = {NULL,       NULL,      NULL, kvm_vcpu_ioctl,
-                                         vcpu_close, vcpu_mmap, NULL, FILE_OPS_UNLOCKED};
+static const struct file_ops vcpu_ops = {
+    NULL,       NULL,      NULL, kvm_vcpu_ioctl,
+    vcpu_close, vcpu_mmap, NULL, FILE_OPS_UNLOCKED | FILE_OPS_MMAP_UNLOCKED};
 
 void kvm_vcpu_free(struct kvm_vcpu *v)
 {
@@ -420,38 +417,77 @@ void kvm_vcpu_free(struct kvm_vcpu *v)
 
 static uint64_t cr4_reserved_by(const struct kvm_vcpu *v);
 
-int32_t kvm_vcpu_create(struct kvm_vm *vm, uint32_t id)
+/** Whether `vm` has a vCPU of the id `id`. Under the VM's `lock`. */
+static int id_taken(const struct kvm_vm *vm, uint32_t id)
 {
-    struct kvm_vcpu *v;
-    fd_entry_t *e;
     uint32_t i;
-    int32_t r;
-    int fd;
 
-    if (id >= KVM_MAX_VCPU_IDS || vm->nr_vcpus >= KVM_MAX_VCPUS) {
-        return -EINVAL;
-    }
-    /* The first vCPU settles the bound of the ids, as Linux's
-     * kvm_arch_vcpu_precreate. */
-    if (!vm->max_vcpu_ids) {
-        vm->max_vcpu_ids = KVM_MAX_VCPU_IDS;
-    }
-    if (id >= vm->max_vcpu_ids) {
-        return -EINVAL;
-    }
     for (i = 0; i < vm->nr_vcpus; i++) {
         if (vm->vcpus[i]->id == id) {
-            return -EEXIST;
+            return 1;
         }
     }
-    v = kzalloc(sizeof(*v));
+    return 0;
+}
+
+/** Count a vCPU of the id `id` among those `vm` is making, which settles
+ * what may not change once there is one: 0, -EINVAL or -EEXIST as
+ * `kvm_vcpu_create` says. */
+static int32_t vcpu_begin(struct kvm_vm *vm, uint32_t id)
+{
+    int32_t r = 0;
+
+    mutex_lock(&vm->lock);
+    /* The first vCPU settles the bound of the ids, as Linux's
+     * kvm_arch_vcpu_precreate. */
+    if (id < KVM_MAX_VCPU_IDS && vm->nr_created < KVM_MAX_VCPUS && !vm->max_vcpu_ids) {
+        vm->max_vcpu_ids = KVM_MAX_VCPU_IDS;
+    }
+    if (id >= KVM_MAX_VCPU_IDS || vm->nr_created >= KVM_MAX_VCPUS || id >= vm->max_vcpu_ids) {
+        r = -EINVAL;
+    } else if (id_taken(vm, id)) {
+        r = -EEXIST;
+    } else {
+        vm->nr_created++;
+    }
+    mutex_unlock(&vm->lock);
+    return r;
+}
+
+/** Give the whole vCPU `v` its place among its VM's, unless another thread
+ * made one of the same id meanwhile, as Linux's kvm_vm_ioctl_create_vcpu
+ * looks again under kvm->lock: 0 or -EEXIST. The run loops read the array
+ * without the lock, so the entry is whole before the count takes it in. */
+static int32_t vcpu_place(struct kvm_vm *vm, struct kvm_vcpu *v)
+{
+    int32_t r = -EEXIST;
+
+    mutex_lock(&vm->lock);
+    if (!id_taken(vm, v->id)) {
+        v->index = vm->nr_vcpus;
+        kvm_xen_vcpu_place(v);
+        vm->vcpus[v->index] = v;
+        k_barrier();
+        vm->nr_vcpus = v->index + 1u;
+        r = 0;
+    }
+    mutex_unlock(&vm->lock);
+    return r;
+}
+
+/** Make a vCPU of `vm` with the id `id`, whole but for its place: 0 with
+ * it in `*out`, or -ENOMEM or the backend's error. */
+static int32_t vcpu_make(struct kvm_vm *vm, uint32_t id, struct kvm_vcpu **out)
+{
+    struct kvm_vcpu *v = kzalloc(sizeof(*v));
+    int32_t r;
+
     if (!v) {
         return -ENOMEM;
     }
     kvm_count(KVM_COUNT_VCPU, 1);
     v->vm = vm;
     v->id = id;
-    v->index = vm->nr_vcpus;
     v->cpu = -1;
     v->clock_cpu = -1;
     v->xs_row = -1;
@@ -493,16 +529,40 @@ int32_t kvm_vcpu_create(struct kvm_vm *vm, uint32_t id)
             goto fail;
         }
     }
-    fd = fd_alloc(current_proc->fds);
-    if (fd < 0) {
-        r = fd;
-        goto fail;
+    *out = v;
+    return 0;
+fail:
+    kvm_vcpu_free(v);
+    return r;
+}
+
+/** The VM's `lock` is held to count the vCPU and to place it, and not while
+ * it is made, as Linux holds kvm->lock. */
+int32_t kvm_vcpu_create(struct kvm_vm *vm, uint32_t id)
+{
+    struct kvm_vcpu *v = NULL;
+    fd_entry_t *e;
+    int32_t r = vcpu_begin(vm, id);
+    int fd = -1;
+
+    if (r != 0) {
+        return r;
     }
-    /* The run loops of the other vCPUs read the array without the big
-     * lock: the entry is whole before the count takes it in. */
-    vm->vcpus[vm->nr_vcpus] = v;
-    k_barrier();
-    vm->nr_vcpus++;
+    r = vcpu_make(vm, id, &v);
+    if (r == 0) {
+        fd = fd_alloc(current_proc->fds);
+        r = fd < 0 ? fd : vcpu_place(vm, v);
+    }
+    if (r != 0) {
+        if (fd >= 0) {
+            fd_free(current_proc->fds, fd);
+        }
+        kvm_vcpu_free(v);
+        mutex_lock(&vm->lock);
+        vm->nr_created--;
+        mutex_unlock(&vm->lock);
+        return r;
+    }
     kvm_vm_get(vm);
     kvm_tsc_sync(v, NULL);
     e = fd_slot(current_proc->fds, fd);
@@ -512,9 +572,6 @@ int32_t kvm_vcpu_create(struct kvm_vm *vm, uint32_t id)
     e->flags = FD_FLAG_READ | FD_FLAG_WRITE | FD_FLAG_CLOEXEC;
     fd_install(current_proc->fds, fd);
     return fd;
-fail:
-    kvm_vcpu_free(v);
-    return r;
 }
 
 /** OR `bits` into `v`'s requests atomically, since another processor's
@@ -999,8 +1056,8 @@ static int prepare_due(const struct kvm_vcpu *v)
  * request that a step sets for an earlier one, as the steal time a halted
  * wait asks for, cancels the entry, which the next pass takes
  * (KVM_REQ_NOENTER). 1 when ready, 0 for an exit to the caller, or a
- * negative error. Without the big lock; the helpers take the locks they
- * need, and may write logged guest pages.
+ * negative error. The helpers take the locks they need, and may write logged
+ * guest pages.
  */
 static int32_t run_prepare(struct kvm_vcpu *v)
 {
@@ -2205,7 +2262,7 @@ static int32_t device_attr(struct kvm_vcpu *v, uint32_t request, uintptr_t arg)
     return 0;
 }
 
-/** The ioctls of `v` but KVM_RUN, under its mutex and the big lock. */
+/** The ioctls of `v` but KVM_RUN, under its mutex. */
 static int32_t vcpu_state_ioctl(struct kvm_vcpu *v, uint32_t request, uintptr_t arg)
 {
     struct kvm_mp_state mp;
@@ -2309,15 +2366,14 @@ static int32_t vcpu_state_ioctl(struct kvm_vcpu *v, uint32_t request, uintptr_t 
 }
 
 /**
- * A vCPU's ioctl, called without the big lock as an unlocked file's operation,
- * or with a hold the system call's entry took for its own reasons: seccomp, a
- * held descriptor or USB work (`syscall_entry_locked`). KVM_RUN lets such a
- * hold go for the whole run and takes it back at the same depth before it
- * returns, so that neither the guest nor the exits the kernel handles keep the
- * big lock, as Linux's KVM_RUN holds only the vCPU's mutex
- * (virt/kvm/kvm_main.c:4489-4515). Every other request runs under the big lock.
- * -EINTR when SIGKILL ends the wait for the vCPU's mutex, with the entry's hold
- * back at its depth.
+ * A vCPU's ioctl, under its mutex alone, as Linux's kvm_vcpu_ioctl
+ * (virt/kvm/kvm_main.c:4452-4515). It is called without the big lock, or with a
+ * hold the system call's entry took for its own reasons: seccomp, a held
+ * descriptor or USB work (`syscall_entry_locked`). KVM_RUN lets such a hold go
+ * for the whole run and takes it back at the same depth before it returns, so
+ * that neither the guest nor the exits the kernel handles keep it. -EINTR when
+ * SIGKILL ends the wait for the vCPU's mutex, with the entry's hold back at its
+ * depth.
  */
 int32_t kvm_vcpu_ioctl(struct fd_entry *e, uint32_t request, uintptr_t arg)
 {
@@ -2349,9 +2405,7 @@ int32_t kvm_vcpu_ioctl(struct fd_entry *e, uint32_t request, uintptr_t arg)
     if (vcpu_lock(v) != 0) {
         return -EINTR;
     }
-    bkl_enter();
     r = vcpu_state_ioctl(v, request, arg);
-    bkl_exit();
     vcpu_unlock(v);
     return r;
 }

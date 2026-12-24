@@ -1,18 +1,17 @@
 /*
- * slots.c: a VM's memory slots, ranges of the caller's memory that the
- * guest sees at guest-physical addresses, each on the address space's
- * change notice so that the guest-physical tables follow every change to
- * the pages behind it. The table is changed under the big lock, which the
- * VM's ioctls hold, and `mmu_lock`, as Linux's slots change under
- * slots_lock (virt/kvm/kvm_main.c:1870), and each change is a write of the
- * table's sequence count. A lookup from a vCPU's run takes no lock: it
- * walks the tree inside a section of the VM's readers, two counts and no
- * lock, which this file keeps for the VM (`kvm_srcu_read_lock`), and walks
- * again when the count says a change came meanwhile, as Linux's readers
- * search kvm_memslots under kvm->srcu (kvm_main.c:1599-1633). A change
- * waits for every section that may have seen a slot or a log as it was
- * before it frees either or returns, as Linux waits with
- * synchronize_srcu_expedited (kvm_main.c:1633).
+ * slots.c: a VM's memory slots, ranges of the caller's memory that the guest
+ * sees at guest-physical addresses, each on the address space's change notice
+ * so that the guest-physical tables follow every change to the pages behind
+ * it. The table is changed under the VM's `slots_lock`, as Linux's slots are
+ * (virt/kvm/kvm_main.c:1870), and `mmu_lock`, and each change is a write of
+ * the table's sequence count. A lookup from a vCPU's run takes no lock: it
+ * walks the tree inside a section of the VM's readers, two counts and no lock,
+ * which this file keeps for the VM (`kvm_srcu_read_lock`), and walks again
+ * when the count says a change came meanwhile, as Linux's readers search
+ * kvm_memslots under kvm->srcu (kvm_main.c:1599-1633). A change waits for
+ * every section that may have seen a slot or a log as it was before it frees
+ * either or returns, as Linux waits with synchronize_srcu_expedited
+ * (kvm_main.c:1633).
  */
 
 #include "kvm.h"
@@ -66,7 +65,7 @@ struct slot {
  * A VM's slots, in a tree by number and one by first frame, as Linux keeps
  * them in a hash by number and a tree by frame (struct kvm_memslots,
  * include/linux/kvm_host.h); `last` is the one `kvm_slot_find_locked` last
- * found. The trees and the slots' fields are under the big lock and
+ * found. The trees and the slots' fields are under `slots_lock` and
  * `mmu_lock` to change, either to read. A change is also a write of `seq`,
  * odd while it is under way, so that a reader with neither lock walks the
  * tree by frame again when it moved (`kvm_slot_find_read`), as a reader of
@@ -334,15 +333,14 @@ static int drained(void *arg)
 }
 
 /**
- * A section that may have loaded what the caller replaced has its join
- * seen by both waits, whichever count it joined; new readers join the
- * other count during each wait, so neither waits for them. A wait lets the
- * big lock go, so a second replacement may come meanwhile; `srcu_gp_lock`
- * keeps it from changing `srcu_gen` under the first, which could leave one
- * of them waiting for the count new readers join, and readers that keep
- * overlapping would keep it waiting for ever. Linux orders its scans and
- * changes of generation the same way, under srcu_gp_mutex
- * (kernel/rcu/srcutree.c:1658).
+ * A section that may have loaded what the caller replaced has its join seen by
+ * both waits, whichever count it joined; new readers join the other count
+ * during each wait, so neither waits for them. A second replacement, of a
+ * filter or a connection, may come meanwhile; `srcu_gp_lock` keeps it from
+ * changing `srcu_gen` under the first, which could leave one of them waiting
+ * for the count new readers join, and readers that keep overlapping would keep
+ * it waiting for ever. Linux orders its scans and changes of generation the
+ * same way, under srcu_gp_mutex (kernel/rcu/srcutree.c:1658).
  */
 void kvm_srcu_synchronize(struct kvm_vm *vm)
 {

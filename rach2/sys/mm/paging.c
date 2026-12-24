@@ -5458,19 +5458,22 @@ static pte_t *user_span(page_dir_t *dir, uintptr_t va, uintptr_t end, uintptr_t 
 
 /** The region is found once for each it crosses and the leaf table once
  * for each table's span, so that a run of n pages costs n reads of entries
- * and not n walks from the top. */
+ * and not n walks from the top. The page-table lock is let go between two
+ * tables, for an interrupt that waits. */
 uint64_t paging_user_ram_frames(struct mm *mm, uintptr_t va, uint64_t n, uintptr_t *frames)
 {
     const vma_t *vma = NULL;
     pte_t *table = NULL;
     uintptr_t addr, end, next = 0, phys;
     uint64_t got = 0;
+    uint32_t flags;
     pte_t e;
 
     if (!mm->dir || n > (~(uintptr_t)0 - va) / PAGE_SIZE) {
         return 0;
     }
     end = va + (uintptr_t)n * PAGE_SIZE;
+    flags = mm_ptl_lock(mm);
     for (addr = va; addr < end; addr += PAGE_SIZE, got++) {
         if (!vma || addr >= vma->end) {
             vma = vm_find(&mm->vm, addr);
@@ -5483,6 +5486,8 @@ uint64_t paging_user_ram_frames(struct mm *mm, uintptr_t va, uint64_t n, uintptr
             break;
         }
         if (!table || addr >= next) {
+            mm_ptl_unlock(mm, flags);
+            flags = mm_ptl_lock(mm);
             table = user_span(mm->dir, addr, end, &next);
             if (!table) {
                 break;
@@ -5497,16 +5502,11 @@ uint64_t paging_user_ram_frames(struct mm *mm, uintptr_t va, uint64_t n, uintptr
             (vma->type != VM_SHARED && frame_maps(phys / PAGE_SIZE) > 1)) {
             break;
         }
+        frame_ref(phys);
         frames[got] = phys;
     }
+    mm_ptl_unlock(mm, flags);
     return got;
-}
-
-uintptr_t paging_user_ram_frame(struct mm *mm, uintptr_t va)
-{
-    uintptr_t phys;
-
-    return paging_user_ram_frames(mm, va, 1, &phys) == 1 ? phys : 0;
 }
 
 uintptr_t paging_user_phys(page_dir_t *dir, uintptr_t va)

@@ -1,10 +1,9 @@
 /*
  * exitstat.c: the guests' exits counted by the processor's exit code since
- * boot, with the TSC cycles of each kind's entry, run and exit, its wait for
- * the big lock and its handling, and the exits the backend's fast path took,
- * read from the debug file kvm/exit_stats.
- * KVM_RUN runs without the big lock, so each processor keeps counts of its
- * own.
+ * boot, with the TSC cycles of each kind's entry, run, exit and handling, and
+ * the exits the backend's fast path took, read from the debug file
+ * kvm/exit_stats. Each processor keeps counts of its own, so that a vCPU's
+ * exit takes no lock to count.
  */
 
 #include "kvm.h"
@@ -47,11 +46,8 @@
  *            entry and exit and the guest's own run;
  *   exit     from the exit to the backend's return: the host's state put
  *            back and the exit read;
- *   wait     the part of the exit's handling spent waiting for the big
- *            lock (`kvm_bkl_enter`), which the exits the kernel handles
- *            without it never do;
- *   handle   the rest of the time from the backend's return to just
- *            before the next entry, or to KVM_RUN's return;
+ *   handle   from the backend's return to just before the next entry, or to
+ *            KVM_RUN's return;
  *   prepare  the part of `handle` from the run loop's first pass over its
  *            top after the exit was handled to the end of `handle`: a
  *            switch to another thread at the slice's end, the requests,
@@ -67,7 +63,7 @@
  * whose `prepare` is 0.
  */
 struct row {
-    uint64_t exits, kernel, user, wait, handle, prepare, entry, run, exit, fast;
+    uint64_t exits, kernel, user, handle, prepare, entry, run, exit, fast;
 };
 
 /*
@@ -342,41 +338,24 @@ uint64_t kvm_exit_count(void)
 }
 
 /** Close the open account of `v`'s exit in `row` at the TSC count `now`:
- * its waits for the big lock go to the row's wait, the rest of its time
- * since `v->xs_mark` to its handling. `now` may come from another
- * processor than `v->xs_mark`, whose TSC may read a little lower, as
+ * the time since `v->xs_mark` goes to its handling. `now` may come from
+ * another processor than `v->xs_mark`, whose TSC may read a little lower, as
  * Linux's kvm_arch_vcpu_load finds a backwards TSC when a vCPU moves
  * (arch/x86/kvm/x86.c:4584-4588); such a span counts as 0, not as a
  * wrap of some 2^64 cycles. */
-static void account_close(struct row *row, struct kvm_vcpu *v, uint64_t now)
+static void account_close(struct row *row, const struct kvm_vcpu *v, uint64_t now)
 {
-    uint64_t spent = now >= v->xs_mark ? now - v->xs_mark : 0;
-
-    if (v->xs_wait > spent) {
-        v->xs_wait = spent; /* the waits too may span two processors */
-    }
-    row->wait += v->xs_wait;
-    row->handle += spent - v->xs_wait;
+    row->handle += now >= v->xs_mark ? now - v->xs_mark : 0;
 }
 
 /** Count in `row` the preparation of `v`'s exit, from `v->xs_prep` to the
- * TSC count `entry`, without the waits for the big lock inside it, as
- * `account_close` counts the handling, of which it is a part. A span to a
- * processor whose TSC reads lower counts as 0, as there. Before
- * `account_close`, which may cut `v->xs_wait`. */
+ * TSC count `entry`, a part of its handling. A span to a processor whose TSC
+ * reads lower counts as 0, as `account_close`'s does. */
 static void prepare_close(struct row *row, const struct kvm_vcpu *v, uint64_t entry)
 {
-    uint64_t spent, waited;
-
-    if (!v->xs_prep) {
-        return;
+    if (v->xs_prep && entry >= v->xs_prep) {
+        row->prepare += entry - v->xs_prep;
     }
-    spent = entry >= v->xs_prep ? entry - v->xs_prep : 0;
-    waited = v->xs_wait - v->xs_prep_wait;
-    if (waited > spent) {
-        waited = spent;
-    }
-    row->prepare += spent - waited;
 }
 
 void kvm_exitstat_exit(struct kvm_vcpu *v, uint64_t entry, uint64_t left)
@@ -409,14 +388,12 @@ void kvm_exitstat_exit(struct kvm_vcpu *v, uint64_t entry, uint64_t left)
     v->xs_out = 0;
     v->xs_row = (int32_t)r;
     v->xs_mark = left;
-    v->xs_wait = 0;
 }
 
 void kvm_exitstat_prepare(struct kvm_vcpu *v)
 {
     if (v->xs_row >= 0 && !v->xs_prep) {
         v->xs_prep = arch_cycles();
-        v->xs_prep_wait = v->xs_wait;
     }
 }
 
@@ -446,22 +423,6 @@ void kvm_exitstat_done(struct kvm_vcpu *v)
     v->xs_prep = 0;
     v->xs_row = -1;
     kirq_restore(flags);
-}
-
-void kvm_bkl_enter(struct kvm_vcpu *v)
-{
-    uint64_t start, end;
-
-    if (!v || v->xs_row < 0 || bkl_held()) {
-        bkl_enter();
-        return;
-    }
-    start = arch_cycles();
-    bkl_enter();
-    end = arch_cycles();
-    if (end > start) {
-        v->xs_wait += end - start; /* 0 when the wait moved to a lower TSC */
-    }
 }
 
 /* A text being written: `len` bytes so far, of which those below `cap`
@@ -527,7 +488,7 @@ static void put_hex(struct out *o, uint32_t n)
  * kvm/exit_stats's text: a line with the backend and the TSC's rate, a
  * line naming the columns, then one line for each kind with exits: the
  * code, the exits, those handled in the kernel and those that ended
- * KVM_RUN, the cycles of `struct row` from `wait` to `exit`, the fast
+ * KVM_RUN, the cycles of `struct row` from `handle` to `exit`, the fast
  * exits, and the name last, since SVM's exceptions' names have a space.
  * Each count is the sum of the processors' rows.
  */
@@ -544,7 +505,7 @@ static int32_t exitstat_show(void *data, char *buf, uint32_t cap)
     put_str(&o, kvm_backend ? kvm_backend->name : "none");
     put_str(&o, " tsc_khz ");
     put_dec(&o, kvm_tsc_khz());
-    put_str(&o, "\ncode exits kernel user wait_cycles handle_cycles prepare_cycles entry_cycles "
+    put_str(&o, "\ncode exits kernel user handle_cycles prepare_cycles entry_cycles "
                 "run_cycles exit_cycles fast name\n");
     for (i = 0; i < ROWS; i++) {
         struct row sum;
@@ -557,7 +518,6 @@ static int32_t exitstat_show(void *data, char *buf, uint32_t cap)
                 sum.exits += rows[c][i].exits;
                 sum.kernel += rows[c][i].kernel;
                 sum.user += rows[c][i].user;
-                sum.wait += rows[c][i].wait;
                 sum.handle += rows[c][i].handle;
                 sum.prepare += rows[c][i].prepare;
                 sum.entry += rows[c][i].entry;
@@ -576,8 +536,6 @@ static int32_t exitstat_show(void *data, char *buf, uint32_t cap)
         put_dec(&o, sum.kernel);
         put_str(&o, " ");
         put_dec(&o, sum.user);
-        put_str(&o, " ");
-        put_dec(&o, sum.wait);
         put_str(&o, " ");
         put_dec(&o, sum.handle);
         put_str(&o, " ");
@@ -630,6 +588,8 @@ static int32_t exitstat_store(void *data, const char __user *buf, uint32_t len)
 
 static const struct debugfs_text_ops exitstat_ops = {exitstat_show, exitstat_store};
 
+/** Two VMs made at once may both find a processor without its counts; the
+ * one that puts its rows there second frees them. */
 void kvm_exitstat_cpus(void)
 {
     struct row *made;
@@ -642,11 +602,9 @@ void kvm_exitstat_cpus(void)
         made = kzalloc(ROWS * sizeof(struct row));
         if (!made) {
             klog(KLOG_WARN, "kvm", "failed: no memory for processor %u's exit counts", (unsigned)i);
-        } else if (rows[i]) {
+        } else if (arch_atomic_cmpxchg_ptr((volatile uintptr_t *)&rows[i], 0, (uintptr_t)made) !=
+                   0) {
             kfree(made);
-        } else {
-            k_barrier();
-            rows[i] = made;
         }
     }
 }

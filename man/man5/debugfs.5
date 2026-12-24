@@ -1102,8 +1102,8 @@ A first line names the backend and the TSC's rate, a second the columns,
 then each code with exits has a line:
 .Bd -literal -offset indent
 backend vmx|svm tsc_khz KHZ
-code exits kernel user wait_cycles handle_cycles prepare_cycles entry_cycles run_cycles exit_cycles fast name
-0xCODE EXITS KERNEL USER WAIT HANDLE PREPARE ENTRY RUN EXIT FAST NAME
+code exits kernel user handle_cycles prepare_cycles entry_cycles run_cycles exit_cycles fast name
+0xCODE EXITS KERNEL USER HANDLE PREPARE ENTRY RUN EXIT FAST NAME
 .Ed
 .Pp
 .Ar KERNEL
@@ -1119,13 +1119,9 @@ date;
 from there to the exit, the processor's entry and exit and the guest's
 own run;
 .Ar EXIT
-from the exit to the backend's return;
-.Ar WAIT
-is the part of the exit's handling spent waiting for the big kernel lock,
-which an exit the kernel handles without it never does; and
+from the exit to the backend's return; and
 .Ar HANDLE
-the rest of the time from the backend's return to just before the next
-entry, or to
+from the backend's return to just before the next entry, or to
 .Dv KVM_RUN Ns 's
 return.
 .Ar PREPARE
@@ -1134,10 +1130,8 @@ is the part of
 from the run loop's first pass over its top after the exit is handled:
 a switch to another thread at the end of the slice, the requests, the
 local APIC's work and the event to inject.
-A wait for the big kernel lock inside it counts in
-.Ar WAIT ,
-as one in the rest of the handling does, and a preparation that ends on
-a processor whose TSC reads lower than the one where it began counts 0.
+A preparation that ends on a processor whose TSC reads lower than the one
+where it began counts 0.
 A HLT the kernel handles only marks the vCPU halted; its sleep until an
 interrupt comes at the loop's top, so both
 .Ar HANDLE

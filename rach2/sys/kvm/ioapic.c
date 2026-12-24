@@ -125,8 +125,8 @@ int kvm_ioapic_counts(struct kvm_vm *vm, uint32_t pin, uint32_t *counts)
     struct guest_ioapic *p = ioapic_of(vm);
     uint32_t i, flags;
 
-    if (!p || pin >= KVM_IOAPIC_NUM_PINS) {
-        return -1;
+    if (!p || !vm->irq || pin >= KVM_IOAPIC_NUM_PINS) {
+        return -1; /* `vm->irq`, whose lock this takes, is set last */
     }
     flags = kvm_chip_lock(vm);
     for (i = 0; i < KVM_PIN_STEPS; i++) {
