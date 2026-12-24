@@ -12,7 +12,7 @@ Step 94-5.3 of [the plan](plan.md). A process or a thread is made, ends and is w
 | `exit_group` | 9,101 before, 8,867 now | 27,294 | 0 |
 | `fork` | 10,662 before, 13,866 now | 21,324 | 0 |
 
-One hold of about 0.8 us is left for each process that ends, in `mm_end_files` (`mm/mm.c`), which closes the program's file.
+One hold of about 0.8 us is left for each process that ends, in `mm_end_files` (`mm/mm.c`), which closes the program's file. `later/mounts` takes it away ([mounts.md](mounts.md)).
 
 A round of a fork, an end and a wait, in us, for the step that frees `fork`, two runs of each kernel:
 
@@ -30,7 +30,7 @@ One process alone gains nothing: it takes more locks than before, each of them f
 * The wait looks at the children under the list lock, held to read, and at each child's stops under the signal state's lock. It marks the child it takes there, so that of two threads that wait one gets it, and takes the record off the list under the list lock held to write.
 * The end lets go of what the thread has, one part after another, each under that part's own lock. It publishes the end in one hold of the list lock, held to write, and tells the parent in the same hold once every thread of the process has ended.
 * The start copies each part under the lock that guards it, and makes the child one of its process in one hold of the list lock and the signal state's. An end, an `execve`, a stop or a tracer's end that comes later finds the child among the others.
-* A start still takes the big lock for a new namespace, for `CLONE_INTO_CGROUP`, for a region that maps a device, for a directory on a type whose references it counts, such as a tmpfs, and for a local descriptor table. A fork of a process with several threads takes it for a moment, before it makes the pages read-only, since a thread under it may have found a page writable and not have written yet (`fork_settle`).
+* A start still takes the big lock for a new namespace (on `later/mounts` only for the queues of an IPC namespace, [mounts.md](mounts.md)), for `CLONE_INTO_CGROUP`, for a region that maps a device, for a directory on a type whose references it counts, such as a tmpfs, and for a local descriptor table. A fork of a process with several threads takes it for a moment, before it makes the pages read-only, since a thread under it may have found a page writable and not have written yet (`fork_settle`).
 
 ## The faults that only the big lock hid
 
@@ -69,7 +69,7 @@ Twenty-five races of a start and an end, once each on x86-64, i686 and the kerne
 
 ## What is left
 
-* `mm_end_files`, whose list has a lock of its own on `later/fork` (`exe_lock`).
+* `mm_end_files`, whose list has a lock of its own on `later/fork` (`exe_lock`). Done on `later/mounts`, but for a victim of the choice for want of memory.
 * `execve` from the moment it ends the other threads, below.
 * A POSIX timer aimed at one thread goes on after that thread has ended and signals the process. Linux sends nothing then.
 * A signal of `ITIMER_PROF` or `ITIMER_VIRTUAL` that the clock's tick leaves for its thread to post is dropped when that thread ends first.
