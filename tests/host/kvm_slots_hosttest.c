@@ -3,7 +3,8 @@
  * model of the caller's page tables.
  *
  * host-deps: tests/host/compat/atomic_host.c tests/host/compat/spinlock_host.c
- * host-deps: tests/host/compat/kirq_none.c tests/host/compat/host_threads.c
+ * host-deps: tests/host/compat/kirq_none.c tests/host/compat/kirq_on.c
+ * host-deps: tests/host/compat/host_threads.c
  * host-cflags: -DRACH2_HOST_X86_64 -DRACH2_HOST_CPU -pthread
  *
  * slots.c, tdp.c, dirty.c and mm/notify.c are the kernel's, included
@@ -360,20 +361,6 @@ pte_t *mmu_user_table(page_dir_t *dir, uintptr_t va, int create)
     return host_pt[(va - HVA) / MIB2];
 }
 
-/** 1: the test runs as the one thread, which holds the big lock. */
-int bkl_held(void)
-{
-    return 1;
-}
-
-/** Nothing: the test runs under the big lock throughout. */
-void bkl_enter(void)
-{}
-
-/** Nothing, as `bkl_enter`. */
-void bkl_exit(void)
-{}
-
 /* The read holds of the caller's address space that the fault holds, and
  * those it took. */
 static int mmap_reads, mmap_takes;
@@ -500,6 +487,18 @@ int wq_wait_event_nointr(wait_queue_t *wq, wq_cond_fn cond, void *arg)
     }
     slot_syncs++;
     return 0;
+}
+
+/** Nothing: the caller's record outlives the test. */
+void mm_hold(struct mm *mm)
+{
+    (void)mm;
+}
+
+/** Nothing, as `mm_hold`. */
+void mm_unhold(struct mm *mm)
+{
+    (void)mm;
 }
 
 /** Take `mm`'s page-table lock, around the notice list's changes: the
@@ -1665,9 +1664,11 @@ static void dirty_ring_rows(void)
     cap.args[0] = 4096;
     CHECK(kvm_dirty_enable_ring(&vm, &cap) == -EINVAL, "no ring enabled after vCPU creation");
     vm.nr_vcpus = 0;
+    vm.nr_created = 0;
     CHECK(kvm_dirty_enable_ring(&vm, &cap) == 0, "ring enabled before vCPUs");
     CHECK(kvm_dirty_enable_ring(&vm, &cap) == -EINVAL, "ring enabled only once");
     vm.nr_vcpus = 2;
+    vm.nr_created = 2;
     for (i = 0; i < 2; i++) {
         vcpu[i].vm = &vm;
         vcpu[i].dirty_ring = rings[i];
@@ -1865,6 +1866,7 @@ int main(int argc, char **argv)
         return 1;
     }
     vm.nr_vcpus = 2;
+    vm.nr_created = 2;
     for (i = 0; i < 2; i++) {
         vm.vcpus[i] = &vcpu[i];
         vcpu[i].vm = &vm;

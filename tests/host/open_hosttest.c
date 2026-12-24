@@ -780,6 +780,23 @@ uint32_t procfs_mount_dev(int i, const struct vfs_mount *m)
 }
 
 /** The clock, which no row reads. */
+/** Nothing: no range is registered on a notice, which would hold its space's
+ * record. */
+void mm_hold(struct mm *mm)
+{
+    (void)mm;
+}
+
+/** Nothing, as `mm_hold`. */
+void mm_unhold(struct mm *mm)
+{
+    (void)mm;
+}
+
+/** Nothing: no other processor asks this one for work. */
+void smp_service(void)
+{}
+
 void rtc_realtime(int64_t *seconds, int64_t *nanoseconds)
 {
     *seconds = 0;

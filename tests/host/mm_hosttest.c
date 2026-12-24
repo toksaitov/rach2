@@ -9,6 +9,7 @@
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/atomic_host.c
  * host-deps: tests/host/compat/tasklist_none.c
+ * host-deps: tests/host/compat/relax_none.c tests/host/compat/kirq_on.c
  *
  * `mm/mm.c` is included whole, over a model of the paging layer that counts
  * what is freed. A hold, which a /proc/PID/mem descriptor takes, must keep

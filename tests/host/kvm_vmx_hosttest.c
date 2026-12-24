@@ -77,7 +77,7 @@
  * with the local APIC in the kernel, a WRMSR of the TSC deadline and the
  * preemption timer's expiry entering again with the run loop not run and
  * counted as fast, and a request ending it with the WRMSR stepped once;
- * and kvm/exit_stats's eleven columns in order, a run's entry, run and
+ * and kvm/exit_stats's ten columns in order, a run's entry, run and
  * exit as the model's TSC steps them.
  */
 #include "kvm/vmx.c"
@@ -276,6 +276,16 @@ int fd_alloc(fd_table_t *t)
         }
     }
     return -EMFILE;
+}
+
+int fd_free(fd_table_t *t, int fd)
+{
+    (void)t;
+    if (fd < 0 || fd >= 64 || !reserved[fd]) {
+        return -1;
+    }
+    reserved[fd] = 0;
+    return 0;
 }
 
 static struct devfs_node *registered;
@@ -5533,10 +5543,10 @@ static size_t length(const char *s)
     return len;
 }
 
-/** The line of kvm/exit_stats in `text` whose code is `code`, its ten
+/** The line of kvm/exit_stats in `text` whose code is `code`, its nine
  * counts after the code read into `n`: 1 when it is there whole, with the
  * name `name` last, and 0 otherwise. */
-static int stat_line(const char *text, const char *code, const char *name, uint64_t n[10])
+static int stat_line(const char *text, const char *code, const char *name, uint64_t n[9])
 {
     const char *p = text;
     size_t len = length(code), i;
@@ -5548,7 +5558,7 @@ static int stat_line(const char *text, const char *code, const char *name, uint6
         return 0;
     }
     p += len;
-    for (i = 0; i < 10; i++) {
+    for (i = 0; i < 9; i++) {
         if (*p++ != ' ' || *p < '0' || *p > '9') {
             return 0;
         }
@@ -5563,20 +5573,20 @@ static int stat_line(const char *text, const char *code, const char *name, uint6
 /**
  * kvm/exit_stats through the VMX backend: a CPUID exit the kernel handles,
  * then a HLT for the caller. Each line gives, in this order, the code, the
- * exits, those handled in the kernel, those that ended KVM_RUN, the wait,
- * the handling and its preparation, the entry, run and exit the backend
- * timed around VMLAUNCH and VMRESUME, which the model's TSC steps make 3,
- * 1000 and 7 cycles, and the exits the fast path took.
+ * exits, those handled in the kernel, those that ended KVM_RUN, the
+ * handling and its preparation, the entry, run and exit the backend timed
+ * around VMLAUNCH and VMRESUME, which the model's TSC steps make 3, 1000 and
+ * 7 cycles, and the exits the fast path took.
  */
 static void exitstat_rows(void)
 {
-    static const char columns[] = "\ncode exits kernel user wait_cycles handle_cycles "
-                                  "prepare_cycles entry_cycles run_cycles exit_cycles fast name\n";
+    static const char columns[] = "\ncode exits kernel user handle_cycles prepare_cycles "
+                                  "entry_cycles run_cycles exit_cycles fast name\n";
     static char buf[2048];
     struct kvm_userspace_memory_region region = {0, 0, 0, sizeof(ram), 0};
     unsigned int was_cpu = host_cpu;
     const char *nl;
-    uint64_t n[10];
+    uint64_t n[9];
     int32_t len;
     int vm, fd;
 
@@ -5599,13 +5609,13 @@ static void exitstat_rows(void)
     for (nl = buf; *nl && *nl != '\n'; nl++) {
     }
     CHECK(same(buf, "backend vmx tsc_khz ", 20) && same(nl, columns, sizeof(columns) - 1u),
-          "kvm/exit_stats names its backend and its eleven columns, in order");
-    CHECK(stat_line(buf, "0xa", "CPUID", n) && n[0] == 1 && n[1] == 1 && n[2] == 0 && n[6] == 3 &&
-              n[7] == 1000 && n[8] == 7 && n[9] == 0,
+          "kvm/exit_stats names its backend and its ten columns, in order");
+    CHECK(stat_line(buf, "0xa", "CPUID", n) && n[0] == 1 && n[1] == 1 && n[2] == 0 && n[5] == 3 &&
+              n[6] == 1000 && n[7] == 7 && n[8] == 0,
           "CPUID's line: one exit, handled in the kernel, whose run's entry, run and exit "
           "took 3, 1000 and 7 cycles, and none on the fast path");
-    CHECK(stat_line(buf, "0xc", "HLT", n) && n[0] == 1 && n[1] == 0 && n[2] == 1 && n[5] == 0 &&
-              n[6] == 3 && n[7] == 1000 && n[8] == 7 && n[9] == 0,
+    CHECK(stat_line(buf, "0xc", "HLT", n) && n[0] == 1 && n[1] == 0 && n[2] == 1 && n[4] == 0 &&
+              n[5] == 3 && n[6] == 1000 && n[7] == 7 && n[8] == 0,
           "HLT's line: one exit that ended KVM_RUN, with no preparation, and the same three");
     exitstat_ops->store(exitstat_data, (const char __user *)"0", 1);
     fdclose(fd);
@@ -5748,7 +5758,7 @@ static void fast_rows(void)
     struct kvm_userspace_memory_region region = {0, 0, 0, sizeof(ram), 0};
     unsigned int was_cpu = host_cpu;
     struct kvm_run *rp;
-    uint64_t n[10];
+    uint64_t n[9];
     int32_t len;
     int vm, fd, runs;
 
@@ -5777,10 +5787,10 @@ static void fast_rows(void)
           "run loop not run, each delivering the timer");
     len = exitstat_ops->show(exitstat_data, buf, sizeof(buf) - 1u);
     buf[len > 0 && len < (int32_t)sizeof(buf) ? len : 0] = '\0';
-    CHECK(stat_line(buf, "0x20", "MSR_WRITE", n) && n[0] == 1 && n[1] == 1 && n[5] == 0 &&
-              n[9] == 1 && stat_line(buf, "0x34", "PREEMPTION_TIMER", n) && n[0] == 1 &&
-              n[1] == 1 && n[5] == 0 && n[9] == 1 && stat_line(buf, "0xc", "HLT", n) && n[0] == 1 &&
-              n[2] == 1 && n[9] == 0,
+    CHECK(stat_line(buf, "0x20", "MSR_WRITE", n) && n[0] == 1 && n[1] == 1 && n[4] == 0 &&
+              n[8] == 1 && stat_line(buf, "0x34", "PREEMPTION_TIMER", n) && n[0] == 1 &&
+              n[1] == 1 && n[4] == 0 && n[8] == 1 && stat_line(buf, "0xc", "HLT", n) && n[0] == 1 &&
+              n[2] == 1 && n[8] == 0,
           "kvm/exit_stats counts the two as fast, with no preparation, and the HLT as not");
 
     set_regs(fd, 0x1000, 0, 0x6E0, 0);
