@@ -5,6 +5,8 @@
  */
 
 #include "ext2_internal.h"
+#include "../lib/kirq.h"
+#include "../mm/pressure.h"
 #include "jbd2.h"
 
 /** The caller's open handle on mount `em`, or NULL. A thread has one handle a
@@ -191,12 +193,29 @@ void ext2_tx_end(struct ext2_tx *tx)
     }
 }
 
+/** Whether a call of the journal that answered `rc` is made again: after
+ * -ENOMEM, once reclaim has had a turn, as `ext2_cache_get` waits for a buffer,
+ * since an operation that ends half made in its handle would be committed so.
+ * Linux asks its allocator for this memory with __GFP_NOFAIL. */
+static int tx_again(const struct ext2_mount *em, int rc)
+{
+    if (rc != -ENOMEM || !kirq_enabled() || ext2_device_lost(em)) {
+        return 0;
+    }
+    if (!current_proc->reclaiming) {
+        mem_balance();
+    }
+    sched_give_way();
+    return 1;
+}
+
 /**
  * Leave to change the bytes [`at`, `at` + `len`) of the held buffer `b`, blocks
  * of `em`'s metadata, asked before the first byte changes. With `fresh` the
- * block was allocated in this handle and what it holds is nobody's. 0, also
- * without a journal, or -errno with nothing to be changed: -EIO with no handle
- * open, -ENOMEM, or the error that aborted the journal.
+ * block was allocated in this handle and what it holds is nobody's. Memory that
+ * is short is waited for (`tx_again`). 0, also without a journal, or -errno
+ * with nothing to be changed: -EIO with no handle open, or the error that
+ * aborted the journal.
  */
 int ext2_tx_access(struct ext2_mount *em, struct bbuf *b, uint32_t at, uint32_t len, int fresh)
 {
@@ -216,7 +235,9 @@ int ext2_tx_access(struct ext2_mount *em, struct bbuf *b, uint32_t at, uint32_t 
         if (take > len) {
             take = len;
         }
-        rc = jbd2_access(&tx->handle, b, at, take, fresh);
+        do {
+            rc = jbd2_access(&tx->handle, b, at, take, fresh);
+        } while (tx_again(em, rc));
         at += take;
         len -= take;
     }
@@ -266,6 +287,7 @@ int ext2_tx_dirty(struct ext2_mount *em, struct bbuf *b, uint32_t at, uint32_t l
 int ext2_tx_forget(struct ext2_mount *em, ext2_blk_t blk)
 {
     struct ext2_tx *tx;
+    int rc;
 
     if (!em->journal) {
         return 0;
@@ -277,7 +299,13 @@ int ext2_tx_forget(struct ext2_mount *em, ext2_blk_t blk)
     if (blk > 0xFFFFFFFFu) {
         return -EFBIG;
     }
-    return ext2_data_block_ok(em, (uint32_t)blk) ? jbd2_forget(&tx->handle, blk) : 0;
+    if (!ext2_data_block_ok(em, (uint32_t)blk)) {
+        return 0;
+    }
+    do {
+        rc = jbd2_forget(&tx->handle, blk);
+    } while (tx_again(em, rc));
+    return rc;
 }
 
 /** The `len` bytes of file `n` from `from` on, new to blocks that the caller's
@@ -287,12 +315,19 @@ int ext2_tx_forget(struct ext2_mount *em, ext2_blk_t blk)
 int ext2_tx_data(struct ext2_mount *em, const struct ext2_node *n, uint64_t from, uint64_t len)
 {
     struct ext2_tx *tx;
+    int rc;
 
     if (!em->journal || len == 0) {
         return 0;
     }
     tx = tx_need(em, "new data");
-    return tx ? jbd2_data_add(&tx->handle, n->ino, from, from + len - 1) : -EIO;
+    if (!tx) {
+        return -EIO;
+    }
+    do {
+        rc = jbd2_data_add(&tx->handle, n->ino, from, from + len - 1);
+    } while (tx_again(em, rc));
+    return rc;
 }
 
 /** Note in `n` that the caller's handle has changed its inode, for an `fsync`
@@ -309,6 +344,15 @@ void ext2_tx_note(struct ext2_mount *em, struct ext2_node *n, int data)
             n->datasync_tid = n->sync_tid;
         }
     }
+}
+
+/** The ID of the transaction that the caller's open handle on `em` is in, for
+ * what waits for its commit; 0 without such a handle. */
+uint32_t ext2_tx_tid(const struct ext2_mount *em)
+{
+    struct ext2_tx *tx = em->journal ? tx_open(em) : 0;
+
+    return tx ? tx->handle.tx->tid : 0;
 }
 
 /** Wait until the change that `ext2_tx_note` put down as `tid` is on the

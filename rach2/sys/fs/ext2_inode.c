@@ -566,8 +566,7 @@ static int slot_read(struct ext2_mount *em, int kind, uint32_t ino, uint8_t *raw
 /**
  * Load inode `ino` into `n`, its slot read through the getter
  * (`ext2_slot_at`), as a READ_SLOT with `report` set and a READ_QUIET
- * otherwise. The first 128 bytes of the
- * slot are read, and of a larger slot the extra fields up to EXT2_LARGE;
+ * otherwise. The whole slot is read;
  * the owner and group have their high halves at bytes 120 and 122, and a
  * regular file's size has its high word at byte 108. An `i_extra_isize`
  * that is not a multiple of 4 or passes the slot is logged and -EIO, as
@@ -588,11 +587,10 @@ static int slot_read(struct ext2_mount *em, int kind, uint32_t ino, uint8_t *raw
  */
 static int inode_load(struct ext2_mount *em, uint32_t ino, struct ext2_node *n, int report)
 {
-    uint8_t raw[EXT2_LARGE];
+    uint8_t raw[EXT2_SLOT];
     int i, rc;
 
-    rc = slot_read(em, report ? READ_SLOT : READ_QUIET, ino, raw,
-                   em->inode_size > EXT2_GOOD_OLD ? EXT2_LARGE : EXT2_GOOD_OLD);
+    rc = slot_read(em, report ? READ_SLOT : READ_QUIET, ino, raw, em->inode_size);
     if (rc != 0) {
         return rc;
     }
@@ -919,6 +917,21 @@ void ext2_hold(struct vfs_mount *mnt, void *node)
     ext2_node_ref((struct ext2_node *)node, 1);
 }
 
+/** Store the inode of `n` for its last put or close, on a volume with a journal
+ * in a handle of its own, since the caller is in none. The caller holds `n`'s
+ * lock. 0 or -errno, with the mark kept. */
+static int node_store_last(struct ext2_mount *em, struct ext2_node *n)
+{
+    struct ext2_tx tx;
+    int rc = ext2_tx_begin(em, &tx, EXT2_STORE_ROOM, 0);
+
+    if (rc == 0) {
+        rc = ext2_inode_store(em, n);
+        ext2_tx_end(&tx);
+    }
+    return rc;
+}
+
 /**
  * Store the live node `n`, whose last close `node_closed` found, if it still
  * has its mark, count its list of shared blocks lost, and give back the
@@ -937,7 +950,7 @@ static void node_closed_store(struct ext2_mount *em, struct ext2_node *n)
 
     ext2_em_enter_node(em, n);
     if (n->unstored && !n->unlinked && ext2_writes(em)) {
-        rc = ext2_inode_store(em, n);
+        rc = node_store_last(em, n);
     }
     node_list_lost(em, n);
     ext2_em_leave(em);
@@ -975,7 +988,7 @@ static void node_free(struct ext2_mount *em, struct ext2_node *n)
         if (freed) {
             rc = ext2_release_inode(em, n);
         } else if (n->unstored) {
-            rc = ext2_inode_store(em, n);
+            rc = node_store_last(em, n);
         }
         ext2_node_unlock(n);
         if (rc != 0) {
@@ -1550,16 +1563,26 @@ uint64_t ext2_inode_offset(const struct ext2_mount *em, uint32_t ino)
  * the two leaves a volume e2fsck finds no fault in. It is set in memory only
  * once block 0 in the cache has it: the write may sleep, and whoever finds it
  * in memory, without `em->super`, stores a large inode that waits for nothing
- * more than what is dirty by then. 0, or -errno.
+ * more than what is dirty by then. With a journal the flag goes in the caller's
+ * handle, which stores the inode too. 0, or -errno.
  */
 static int large_file_flag(struct ext2_mount *em)
 {
-    uint8_t raw[4];
+    struct ext2_meta m;
+    uint8_t raw[4], *sb;
     int rc;
 
     ext2_super_lock(em);
     LE32_PUT(raw, em->ro_compat | EXT2_RO_LARGE_FILE);
-    rc = ext2_write_bytes(em, 1024 + 100, raw, 4, WRITE_THROUGH | WRITE_KIND(READ_SUPER));
+    if (em->journal) {
+        rc = ext2_super_get(em, META_CHANGE, &m, &sb);
+        if (rc == 0) {
+            k_memcpy(sb + 100, raw, 4);
+            rc = ext2_meta_put(&m, 1);
+        }
+    } else {
+        rc = ext2_write_bytes(em, 1024 + 100, raw, 4, WRITE_THROUGH | WRITE_KIND(READ_SUPER));
+    }
     if (rc == 0) {
         (void)ext2_feature_add(em, &em->ro_compat, EXT2_RO_LARGE_FILE);
     }
@@ -1680,6 +1703,92 @@ int ext2_inode_encode(struct ext2_mount *em, struct ext2_node *n, uint8_t *raw, 
     return 0;
 }
 
+/** Whether the inode of `n` needs the superblock's `large_file` flag, which
+ * does not have it (`large_file_flag`). */
+static int large_file_new(const struct ext2_mount *em, const struct ext2_node *n)
+{
+    return (n->mode & S_IFMT_) == S_IFREG_ && n->size >= 0x80000000u &&
+           !(em->ro_compat & EXT2_RO_LARGE_FILE);
+}
+
+/** The store of `n` found a field changed in memory without the mark: log it,
+ * report it, and fence the node (`n->fenced`). The caller holds no buffer.
+ * -EIO. */
+static int inode_unmarked(struct ext2_mount *em, struct ext2_node *n)
+{
+    klog(KLOG_CRIT, "ext2", "inode %d: changed but not marked", (int)n->ino);
+    n->fenced = 1;
+    ext2_mark_error(em);
+    return -EIO;
+}
+
+/** Whether what `fdatasync` keeps of an inode differs between the slots `was`
+ * and `now`: its size, its flags, its blocks and their map. */
+static int inode_data_changed(const uint8_t *was, const uint8_t *now)
+{
+    uint32_t i;
+
+    for (i = 0; i < EXT2_GOOD_OLD; i++) {
+        if (now[i] != was[i] &&
+            ((i >= 4 && i < 8) || (i >= 28 && i < 100) || (i >= 108 && i < 112))) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/** Whether any of the `len` bytes of the slots `was` and `now` differ. */
+static int inode_slot_changed(const uint8_t *was, const uint8_t *now, uint32_t len)
+{
+    uint32_t i;
+
+    for (i = 0; i < len && now[i] == was[i]; i++) {
+    }
+    return i < len;
+}
+
+/**
+ * The work of `ext2_inode_write` on a volume with a journal, in the caller's
+ * handle, whose room has the table block and the superblock's
+ * (EXT2_STORE_ROOM). The slot is encoded, the whole of it, in the hold of its
+ * block that the change is made under, since the removal of a neighbour from
+ * the orphan list changes the deletion time of this inode in such a hold
+ * (`ext2_orphan_next`). A slot that comes out as it was joins no transaction.
+ * What an `fsync` and an `fdatasync` wait for is noted here (`ext2_tx_note`).
+ * 0, or -errno.
+ */
+static int inode_change(struct ext2_mount *em, struct ext2_node *n, uint64_t at, int fresh,
+                        int marked)
+{
+    uint8_t was[EXT2_SLOT], *raw;
+    struct ext2_meta m;
+    int rc = large_file_new(em, n) ? large_file_flag(em) : 0, changed, unmarked;
+
+    if (rc == 0) {
+        rc = ext2_meta_get(em, META_INODE, n->ino, at >> em->block_shift, META_CHANGE, &m);
+    }
+    if (rc != 0) {
+        return rc;
+    }
+    raw = m.data + ((uint32_t)at & (em->block_size - 1));
+    k_memcpy(was, raw, em->inode_size);
+    if (fresh) {
+        k_memset(raw, 0, em->inode_size);
+    }
+    inode_encode(em, n, raw);
+    unmarked = !fresh && !marked && inode_field_changed(was, raw, em->inode_size);
+    if (unmarked) {
+        k_memcpy(raw, was, em->inode_size);
+    }
+    changed = inode_slot_changed(was, raw, em->inode_size);
+    if (changed) {
+        ext2_tx_note(em, n, fresh || inode_data_changed(was, raw));
+    }
+    rc = ext2_meta_put(&m, changed);
+    n->growth_block = 0;
+    return unmarked ? inode_unmarked(em, n) : rc;
+}
+
 static int inode_write(struct ext2_mount *em, struct ext2_node *n, int fresh, int how, int marked);
 
 /**
@@ -1725,6 +1834,9 @@ static int inode_write(struct ext2_mount *em, struct ext2_node *n, int fresh, in
  * refused, and it counts as one that failed for a sync, the valid bit and a
  * remount's check, until its last put drops it. The mark is not set again, so
  * that no retry writes what memory holds. A fenced node is -EIO at once.
+ *
+ * On a volume with a journal the store is one of the caller's handle, whatever
+ * `how` says (`inode_change`).
  */
 int ext2_inode_write(struct ext2_mount *em, struct ext2_node *n, int fresh, int how)
 {
@@ -1741,7 +1853,7 @@ int ext2_inode_write(struct ext2_mount *em, struct ext2_node *n, int fresh, int 
  * the call cleared it. 0, or -errno. */
 static int inode_write(struct ext2_mount *em, struct ext2_node *n, int fresh, int how, int marked)
 {
-    uint8_t raw[256], was[EXT2_LARGE];
+    uint8_t raw[EXT2_SLOT], was[EXT2_LARGE];
     uint64_t at;
     uint32_t len = em->inode_size > EXT2_GOOD_OLD ? EXT2_LARGE : EXT2_GOOD_OLD;
     int rc, changed = fresh;
@@ -1752,6 +1864,9 @@ static int inode_write(struct ext2_mount *em, struct ext2_node *n, int fresh, in
     rc = ext2_slot_at(em, READ_SLOT, n->ino, &at);
     if (rc != 0) {
         return rc;
+    }
+    if (em->journal) {
+        return inode_change(em, n, at, fresh, marked);
     }
     if (fresh) {
         len = em->inode_size;
@@ -1766,14 +1881,10 @@ static int inode_write(struct ext2_mount *em, struct ext2_node *n, int fresh, in
         changed = ext2_inode_encode(em, n, raw, len);
         if (changed && !marked && !ext2_writeback_holds(em, n) &&
             inode_field_changed(was, raw, len)) {
-            klog(KLOG_CRIT, "ext2", "inode %d: changed but not marked", (int)n->ino);
-            n->fenced = 1;
-            ext2_mark_error(em);
-            return -EIO;
+            return inode_unmarked(em, n);
         }
     }
-    if ((n->mode & S_IFMT_) == S_IFREG_ && n->size >= 0x80000000u &&
-        !(em->ro_compat & EXT2_RO_LARGE_FILE)) {
+    if (large_file_new(em, n)) {
         ext2_node_share(em, n, 0);
         rc = large_file_flag(em);
         if (rc != 0) {
@@ -1847,14 +1958,15 @@ static void inode_blocks_fetch(struct ext2_mount *em, const struct ext2_node *n)
 
 /**
  * Give back inode `n`, whose blocks are freed, for `ext2_release_inode`, in the
- * caller's handle: its note as an orphan (`ext2_orphan_del`), its slot, written
- * zeroed with its deletion time, its attribute block and its bit. A stop leaves
+ * caller's handle: its note as an orphan (`ext2_orphan_del`), its slot, the
+ * whole of it, attributes behind its fields among them, written zeroed with its
+ * deletion time, its attribute block and its bit. A stop leaves
  * all of them or none, so that no orphan is an inode already free, and no inode
  * is taken that nothing names. 0, or -errno.
  */
 static int inode_give(struct ext2_mount *em, struct ext2_node *n, int was_dir)
 {
-    uint8_t raw[128];
+    uint8_t raw[EXT2_SLOT];
     int rc = ext2_orphan_del(em, n);
 
     if (rc != 0) {
@@ -1862,7 +1974,7 @@ static int inode_give(struct ext2_mount *em, struct ext2_node *n, int was_dir)
     }
     k_memset(raw, 0, sizeof(raw));
     LE32_PUT(raw + 20, ext2_now_seconds()); /* i_dtime */
-    rc = ext2_write_bytes(em, ext2_inode_offset(em, n->ino), raw, sizeof(raw),
+    rc = ext2_write_bytes(em, ext2_inode_offset(em, n->ino), raw, em->inode_size,
                           (ext2_em_strict(em) ? WRITE_THROUGH : WRITE_FIRST) |
                               WRITE_KIND(READ_SLOT));
     if (rc != 0) {
