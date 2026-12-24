@@ -91,11 +91,11 @@ static void writer(int w)
 static void sizer(void)
 {
     char p[64];
-    int i = 0;
+    unsigned i = 0;
     struct stat st;
     while (!GET(s->stop)) {
-        off_t to = (i * 977) % 9000;
-        snprintf(p, sizeof(p), "/mnt/d/k%d", i % STAY);
+        off_t to = i % 9000 * 977 % 9000;
+        snprintf(p, sizeof(p), "/mnt/d/k%u", i % STAY);
         if (truncate(p, to) != 0 || chmod(p, 0600 + (i & 7)) != 0 || stat(p, &st) != 0 ||
             st.st_size != to)
             ADD(s->errors, 1);

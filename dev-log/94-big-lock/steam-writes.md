@@ -310,6 +310,32 @@ A listing beside a kept removal shows the directory as the call left it, since t
 
 * *When:* clearing the mark would let the times of such a file go later. *Order:* no change. *Worth:* one write and one flush for each such sync, so it can wait for the next change there.
 
+## 8. A block passes to who waits for it
+
+While one program changed sizes without a pause, some 100,000 times a second or more, a `creat`, `sync` or `fsync` on the same volume waited for seconds, on the thirteenth and on `later/next` d6d403622. It had two causes in the cache.
+
+* A wait looked for a moment in which nobody held the block, and the other program had it again first. `bcache_wait_unheld`, `sync_batches` and every get did so.
+* A write-out never came to the end of what its block waits for. A block bitmap waits for a table block, and the table block for the data its inodes name. The program changed the table block and the data as fast as they were written. With the first cause repaired alone, one sync of block 17, the bitmap a file's first block is taken in, wrote 68,492 blocks in 9.2 s and waited for nobody.
+
+Since then a caller that has waited has a turn: whoever comes to take the block after it waits behind it. A write-out has its turn also at the blocks on its way that wait for others, once eight blocks dirtied since it began were on that way. What is written and in which order is decided as before. The order of the wait beside the locks held at each place that takes a block is in [vfs.Readme.md](../../rach2/sys/fs/vfs.Readme.md).
+
+`turns.c` has two programs make and remove files, one call `sync`, one `fsync` and one change sizes and modes, for 25 s on a disk in memory in a guest of four processors. The longest of three runs without the change and of six with it, 24 December:
+
+| Call | Without | With |
+|---|---|---|
+| `creat`, with a write of 100 bytes and the `close` | 25.0 s, not ended | 0.035 s |
+| `sync` | 25.0 s, not ended | 0.93 s |
+| `fsync` | 0.19 s | 0.10 s |
+
+* The 0.93 s are of a run beside the guest without the change, which kept the processors busy. In the other five the longest `sync` took 0.23 to 0.31 s. `creat` was measured with its write in two runs without the change and three with it.
+* In `listrace.c` the longest `fsync` was 9.6 s without the change and 0.1 s with it, and the longest `sync` 2.9 s and 0.2 s.
+* A `sync` there writes some 600 blocks twice over, beside two removals that each write the device, so 0.2 to 0.3 s is its work.
+* The program that changes sizes makes 60,000 to 80,000 changes a second beside the four, where it made 270,000 to 330,000: it now waits for the write-outs too. Alone it is as fast as before, 426,000. Four of them on the same files make 850,000 to 900,000 against 900,000 to 950,000, and as many as before on a busy host.
+* The part `runtime` of ext2cut passes, with 1,313 writes and 811 flushes against 1,308 and 802, and the volumes check clean.
+* `tests/host/bcache_lock_hosttest.c` has a rival that takes a block again at once, or changes a block's way at each write. It is stopped after 1,000 takes, which the old code needs in each of the five rows; the new one ends them after 1 to 10.
+
+A removal of a file's last name still waits for a write of the device, 0.2 s and more here, since the names and the files closed before it go first (chapter 1).
+
 ## In which order
 
 | | Proposal | When | Order | LENOVO, at most |
@@ -329,7 +355,6 @@ The waits are the pressure figures of one start. They are bounds and not a forec
 * On the LENOVO, Linux ran with its home below a tmpfs, so what its own disk waits would be there is not measured.
 * What a flush costs on the LENOVO. The trace on the machine itself was not run.
 * i686.
-* How a block of the cache should pass to who waits for it. While one program changes sizes without a pause, some 100,000 times a second, a `creat`, `sync` or `fsync` on the same volume can wait for seconds, on the thirteenth as well: `bcache_wait_unheld` and `sync_batches` wait until they find a block that nobody holds, and the other program holds it again first. With 0.2 ms between the changes the longest sync was 0.34 s. Ending the first of the two waits with its present holder did not help alone.
 
 ## Making it again
 
@@ -337,6 +362,7 @@ The waits are the pressure figures of one start. They are bounds and not a forec
 * `sh steam-writes/gitcut.sh PROGRAM KERNEL WORDS [MODULES]` ends a guest behind the calls of `gitlike.c`, a commit, a copy or a move, at once or ten seconds later, and prints what its disks hold; `FS=ext4` takes Linux to ext4, and `TWO=vfat` or `TWO=exfat` makes the second disk a stick's.
 * `sh steam-writes/movecut.sh PROGRAM KERNEL WORD [SECONDS]` ends a guest behind the 4,000 moves of `movevol.c`, beside unmounts of their target.
 * `sh steam-writes/listrace.sh PROGRAM KERNEL [WORDS]` runs `listrace.c` as init, a quarter of a minute, and checks the volume.
+* `sh steam-writes/turns.sh PROGRAM KERNEL [WORDS]` runs `turns.c` as init, half a minute, and checks the volume.
 * `python3 steam-writes/lxcut.py ext4|ext2 [packed]` runs the commits of ext2cut with a real git on Linux, `gitload.c`, and judges the disk after every write, half a minute.
 * `trace.patch` goes on 39723e030. It adds `wtrace` to debugfs, a record of each request and sync with the program and the functions that led to it, and holds the counts of [rename-wait](../92-apps/rename-wait.md).
 * `steam-writes/start.sh` records one start in a guest of `../92-apps/rename-wait/guest.sh`. `requests.py` reads the record of ours and `lintrace.py` that of Linux. Only a test account's home was used. The script joins the two that made these records, one for each kernel, and was not run in this form.
