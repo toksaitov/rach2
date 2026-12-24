@@ -874,7 +874,7 @@ static int32_t piece_buffer(struct ext2_piece *p, uint64_t off, uint32_t head, u
                             uint32_t tail, int fresh)
 {
     uint64_t blk = off >> BCACHE_BLOCK_SHIFT;
-    uint32_t in = (uint32_t)off & (BCACHE_BLOCK_BYTES - 1), got;
+    uint32_t in = (uint32_t)off & (BCACHE_BLOCK_BYTES - 1), from = in, got;
     int blank = fresh && head + len + tail == BCACHE_BLOCK_BYTES, rc;
     const uint8_t *src = p->src + p->done;
     struct bbuf *b;
@@ -902,7 +902,7 @@ static int32_t piece_buffer(struct ext2_piece *p, uint64_t off, uint32_t head, u
         k_memset(b->data + in + got, 0, len - got + tail);
     }
     if (fresh || got > 0) {
-        bcache_dirty_owned(b, p->n->ino);
+        ext2_data_mark(p->em, b, from, in + (fresh ? len + tail : got) - from, p->n->ino);
     }
     bcache_release(b);
     if (current_proc) {

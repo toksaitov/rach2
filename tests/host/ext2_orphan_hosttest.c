@@ -32,6 +32,8 @@
  * host-deps: tests/host/compat/fsize_none.c tests/host/compat/spin_none.c
  * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/rcu_none.c
  * host-deps: tests/host/compat/dcache_none.c tests/host/compat/psi_none.c
+ * host-deps: tests/host/compat/filemap_none.c
+ * host-deps: tests/host/compat/jbd2_abort_host.c
  *
  * The test has a model of the journal in place of ext2_tx.c: a handle counts
  * the blocks it changes against the room it asked for, and its end is a moment

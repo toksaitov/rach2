@@ -32,6 +32,7 @@
  * fuzz-deps: tests/host/compat/spin_none.c tests/host/compat/spinlock_host.c
  * fuzz-deps: tests/host/compat/rcu_none.c
  * fuzz-deps: tests/host/compat/dcache_none.c
+ * fuzz-deps: tests/host/compat/filemap_none.c
  * fuzz-deps: tests/host/compat/psi_none.c
  */
 #include "../../rach2/sys/fs/ext2.h"

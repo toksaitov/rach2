@@ -38,6 +38,7 @@
  * host-deps: tests/host/compat/atomic_host.c tests/host/compat/fsize_none.c
  * host-deps: tests/host/compat/ids_root.c tests/host/compat/walkseq_host.c
  * host-deps: tests/host/compat/psi_none.c tests/host/compat/overlay_none.c
+ * host-deps: tests/host/compat/filemap_none.c
  * host-first: its interruption matrices run for minutes
  *
  * The volumes are made here from a staged tree by the host's mke2fs with the
@@ -4252,10 +4253,11 @@ static void hold_partial_pointer(void)
  * On a 1 KiB volume, a page whose pointer block becomes busy part way
  * through it does not count. A 32 KiB file, which debugfs writes since the
  * driver mounts the volume read-only, has eight pages; its single indirect
- * block maps blocks 12 to 31, so page 3 is blocks 12 to 15. The walk's
- * sixteenth step, the service point, comes before block 14, and holding
- * the pointer block there leaves block 15 unread: pages 0 to 2 count, and
- * page 3 does not.
+ * block maps blocks 12 to 31, so page 3 is blocks 12 to 15, of which 13 is a
+ * hole, so that the walk looks at the pointers behind it again. Its
+ * sixteenth step, the service point, comes before that look, and holding
+ * the pointer block there leaves them unread: pages 0 to 2 count, and page 3
+ * does not, whose first block is in the cache.
  */
 static void cache_partial_row(void)
 {
@@ -4267,6 +4269,7 @@ static void cache_partial_row(void)
     int rc;
 
     memset(data, 0x5a, sizeof(data));
+    memset(data + 13 * 1024, 0, 1024);
     f = fopen(fix_path("partial.bin"), "wb");
     check(f && fwrite(data, 1, sizeof(data), f) == sizeof(data), "the 32 KiB file is staged");
     if (f) {
