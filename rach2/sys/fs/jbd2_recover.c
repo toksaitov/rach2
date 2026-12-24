@@ -1019,6 +1019,21 @@ static int replay_flush(struct replay *r)
     return rc;
 }
 
+/** Write the superblock in `r->head`, whose log starts at `start` and goes on
+ * with the transaction `sequence`, to its place `phys`, and flush it. */
+static int super_put(struct replay *r, uint64_t phys, uint32_t sequence, uint32_t start)
+{
+    int rc;
+
+    jbd2_super_tail(r->head, &r->super, sequence, start);
+    rc = r->vol->write(r->vol->arg, phys, r->head);
+    if (rc != 0) {
+        r->out->why = "a journal superblock that cannot be written";
+        return rc;
+    }
+    return replay_flush(r);
+}
+
 /** Make the log empty on the disk. The next transaction's ID passes over the
  * one that ended the log, whose blocks may still lie there; and when that one
  * was damaged, over every ID the log may hold after it. */
@@ -1032,16 +1047,7 @@ static int replay_empty(struct replay *r)
         r->out->sequence += r->length;
     }
     rc = replay_super(r, &phys);
-    if (rc != 0) {
-        return rc;
-    }
-    jbd2_super_tail(r->head, &r->super, r->out->sequence, 0);
-    rc = r->vol->write(r->vol->arg, phys, r->head);
-    if (rc != 0) {
-        r->out->why = "a journal superblock that cannot be written";
-        return rc;
-    }
-    return replay_flush(r);
+    return rc != 0 ? rc : super_put(r, phys, r->out->sequence, 0);
 }
 
 /** The second pass and the third, and the flush of what the third wrote, made
@@ -1074,6 +1080,10 @@ static int replay_run(struct replay *r, int how)
 
     if (rc != 0) {
         return rc;
+    }
+    if (how == JBD2_CLEAR) {
+        be32_put(r->head + JBD2_S_ERRNO, 0);
+        return super_put(r, phys, r->super.sequence, r->super.start);
     }
     r->out->error = r->super.error;
     r->out->sequence = r->super.sequence + 1;
