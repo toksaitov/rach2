@@ -89,33 +89,6 @@ int vfs_ns_held_by_caller(void)
     return ns_held;
 }
 
-/* The takes of the big lock the calls hold, 1 for a caller that holds it,
-   as every row but `reader_rows` calls; 0 for a reader without it, which
-   the cache takes only to record a failed write. `big_takes` counts the
-   takes, and `reads_unlocked` the device reads made without it. */
-static int big_held = 1;
-static int big_takes;
-static int reads_unlocked;
-
-/** The big lock's answer: whether the caller holds it. */
-int bkl_held(void)
-{
-    return big_held > 0;
-}
-
-/** Take the big lock, counted in `big_takes`. */
-void bkl_enter(void)
-{
-    big_takes++;
-    big_held++;
-}
-
-/** Give back a take of the big lock. */
-void bkl_exit(void)
-{
-    big_held--;
-}
-
 /* The takes of the cache's write lock, `wb_lock`, and how many are held. A
    restore hook stands for another processor, which in the kernel waits for
    the lock; here it takes the lock as it is, so the count only nests. With
@@ -358,7 +331,6 @@ static int fake_read(block_device_t *d, uint64_t lba, uint32_t count, void *buf)
         return -5;
     }
     reads_made++;
-    reads_unlocked += big_held == 0;
     last_count = count;
     if (fail_reads) {
         return -5;
@@ -2892,7 +2864,7 @@ static void writeback_rows(void)
  * has let `cache_spin` go end the run (`pause_rows`).
  */
 /** Fill the cache of forty with blocks 1 to 40 of `vast`, the first `clean`
- * of them clean and the rest dirty, as a caller with the big lock. */
+ * of them clean and the rest dirty. */
 static void fill_forty(unsigned clean)
 {
     uint32_t written = 0;
@@ -2912,14 +2884,53 @@ static void fill_forty(unsigned clean)
     }
 }
 
+/* The blocks `crowd` dirties: with one more dirty buffer before them they fill
+   the head of the release order, the 32 buffers among which a miss looks for a
+   clean victim before it writes a dirty one (`victim_clean`). */
+#define CROWD    31u
+#define CROWD_AT 200u /* the first of them, on `vast` */
+
+/** Dirty CROWD blocks of `vast`, released after a row's own dirty buffers, so
+ * that a miss finds no clean buffer at the head and searches for a victim from
+ * the least recently released, the row's own. */
+static void crowd(void)
+{
+    unsigned i;
+
+    for (i = 0; i < CROWD; i++) {
+        struct bbuf *b = bcache_get_blank(&vast, CROWD_AT + i);
+
+        bcache_dirty(b);
+        bcache_release(b);
+    }
+}
+
+/** Dirty the crowd, then read `n` blocks of `other`, more than the cache has
+ * clean buffers for, with `writes_made` counted from the first read. */
+static void crowd_and_read(unsigned n)
+{
+    unsigned i;
+
+    crowd();
+    writes_made = 0;
+    for (i = 0; i < n; i++) {
+        bcache_release(bcache_get(&other, i % (BIG_SECTORS / 8)));
+    }
+}
+
+/** Write the crowd's blocks and drop them. */
+static void crowd_gone(void)
+{
+    check(bcache_sync(&vast) == 0 && bcache_invalidate(&vast) == 0, "the crowd's blocks go");
+}
+
 /**
- * The calls of a reader without the big lock: a hit takes no lock, a miss
- * that finds a clean buffer near the head of the release order chooses and
- * keys it and reads the device with neither the big lock nor the write lock,
- * and writes nothing, and a miss that finds only dirty buffers takes the
- * write lock before it chooses, to write one, and gives it back; none takes
- * the big lock. Whether the victim was keyed at the first take of the write
- * lock tells the two misses apart (`take_keyed`).
+ * The calls of a reader: a hit takes no write lock, a miss that finds a
+ * clean buffer near the head of the release order chooses and keys it and
+ * reads the device without the write lock, and writes nothing, and a miss
+ * that finds only dirty buffers takes the write lock before it chooses, to
+ * write one, and gives it back. Whether the victim was keyed at the first
+ * take of the write lock tells the two misses apart (`take_keyed`).
  */
 static void reader_rows(void)
 {
@@ -2927,40 +2938,30 @@ static void reader_rows(void)
 
     fill_forty(10);
     image_vast[300 * 4096] = 0x5A;
-    big_held = 0;
-    big_takes = 0;
     wb_takes = 0;
     writes_made = 0;
     reads_made = 0;
-    reads_unlocked = 0;
     b = bcache_get(&vast, 300);
-    check(b != 0 && big_takes == 0 && wb_takes == 0 && writes_made == 0 && reads_made == 1 &&
-              reads_unlocked == 1 && b->data[0] == 0x5A,
-          "a reader's miss takes a clean buffer with no write and reads with no lock");
+    check(b != 0 && wb_takes == 0 && writes_made == 0 && reads_made == 1 && b->data[0] == 0x5A,
+          "a reader's miss takes a clean buffer with no write and reads without the write lock");
     bcache_release(b);
     b = bcache_get(&vast, 300);
-    check(b != 0 && big_takes == 0 && wb_takes == 0 && reads_made == 1,
-          "and its hit takes no lock");
+    check(b != 0 && wb_takes == 0 && reads_made == 1, "and its hit takes no write lock");
     bcache_release(b);
-    big_held = 1;
 
     fill_forty(0);
-    big_held = 0;
-    big_takes = 0;
     wb_takes = 0;
     writes_made = 0;
     take_dev = &vast;
     take_blk = 300;
     take_keyed = -1;
     b = bcache_get(&vast, 300);
-    check(b != 0 && wb_takes > 0 && wb_depth == 0 && writes_made == 1 && big_takes == 0 &&
-              big_held == 0,
+    check(b != 0 && wb_takes > 0 && wb_depth == 0 && writes_made == 1,
           "a reader's miss among dirty buffers takes the write lock to write one, and gives it "
           "back");
     check(take_keyed == 0, "and takes the write lock before it chooses its victim");
     take_dev = 0;
     bcache_release(b);
-    big_held = 1;
     (void)bcache_sync(&vast);
     (void)bcache_invalidate(&vast);
 }
@@ -3030,7 +3031,7 @@ static uint32_t reclaimed;
 
 /** The release's give of `cache_spin` seen by another processor: the
  *  waiter `reclaim_buffer` counted finds it unheld and leaves, and a
- *  shrink under the big lock takes `cache_spin` at once and frees every clean
+ *  shrink takes `cache_spin` at once and frees every clean
  *  buffer nobody holds or waits for, as a reclaim would. */
 static void reclaim_after_release(void)
 {
@@ -3038,9 +3039,7 @@ static void reclaim_after_release(void)
 
     wakes_at_reclaim = wakes_made;
     reclaim_buffer->waiters--;
-    bkl_enter();
     reclaimed = bcache_shrink(BCACHE_BUFFERS, 0, &written);
-    bkl_exit();
 }
 
 /**
@@ -3217,7 +3216,7 @@ static void pause_release(void)
 }
 
 /**
- * A miss under the big lock on a cache whose every buffer but one is held,
+ * A miss on a cache whose every buffer but one is held,
  * and that one dirty with its write failed: hit and let go at every pause of
  * the search, it stays unfit, so its releases are no progress, and the miss
  * fails after its sixteen retries while the hits go on. Each retry follows
@@ -3308,7 +3307,7 @@ static void victim_dirty_and_irq_rows(void)
 }
 
 /**
- * A miss under the big lock on a cache whose every buffer but one is held:
+ * A miss on a cache whose every buffer but one is held:
  * the one fit buffer, hit and let go at the search's first pause, goes
  * behind the buffers the turn passed over, and the next turn takes it. Hit
  * and let go at each of sixty pauses, more than the sixteen retries of a
@@ -3707,13 +3706,10 @@ int main(int argc, char **argv)
     b->data[0] = 0x77;
     bcache_dirty(b);
     bcache_release(b);
-    writes_made = 0;
-    for (i = 0; i < BCACHE_BUFFERS; i++) {
-        c = bcache_get(&other, i);
-        bcache_release(c);
-    }
+    crowd_and_read(BCACHE_BUFFERS);
     check(writes_made == 1 && writes_lba[0] == 64 && image_small[8 * 4096] == 0x77,
           "a dirty victim is written before its buffer is reused");
+    crowd_gone();
 
     b = bcache_get(&fake, 11);
     b->data[0] = 0x11;
@@ -3723,15 +3719,12 @@ int main(int argc, char **argv)
     b->data[0] = 0x10;
     bcache_dirty_ordered(b, BCACHE_ORDER_FIRST);
     bcache_release(b);
-    writes_made = 0;
-    for (i = 0; i < BCACHE_BUFFERS; i++) {
-        c = bcache_get(&other, i);
-        bcache_release(c);
-    }
+    crowd_and_read(BCACHE_BUFFERS);
     check(writes_made == 2 && writes_lba[0] == 80 && writes_lba[1] == 88,
           "an evicted after buffer is written after the device's first, the older though it is");
     check(image_small[10 * 4096] == 0x10 && image_small[11 * 4096] == 0x11,
           "with both buffers' bytes");
+    crowd_gone();
     b = bcache_get(&fake, 11);
     b->data[0] = 0x22;
     bcache_dirty_ordered(b, BCACHE_ORDER_AFTER);
@@ -3741,15 +3734,13 @@ int main(int argc, char **argv)
     d->data[0] = 0x33;
     bcache_dirty_ordered(d, BCACHE_ORDER_FIRST);
     current_proc = &proc_a;
-    writes_made = 0;
-    for (i = 0; i < 2 * BCACHE_BUFFERS; i++) {
-        c = bcache_get(&other, i % (BIG_SECTORS / 8));
-        bcache_release(c);
-    }
+    crowd_and_read(2 * BCACHE_BUFFERS);
     b = bcache_get(&fake, 11);
-    check(writes_made == 0 && b->dirty && b->data[0] == 0x22,
-          "an after buffer is not evicted while another process holds a first of its device");
+    check(writes_made == 2 && writes_lba[0] == CROWD_AT * 8 &&
+              writes_lba[1] == (CROWD_AT + 1) * 8 && b->dirty && b->data[0] == 0x22,
+          "an after buffer is passed over while another process holds a first of its device");
     bcache_release(b);
+    crowd_gone();
     current_proc = &proc_b;
     bcache_release(d);
     current_proc = &proc_a;
@@ -3870,6 +3861,8 @@ int main(int argc, char **argv)
             check(dirty != 0, "a block of the device above is taken");
             bcache_dirty(dirty);
             bcache_release(dirty);
+            vast.backing = &fake;
+            crowd();
             ns_held = 1;
             writes_made = 0;
             for (i2 = 0; i2 < BCACHE_BUFFERS; i2++) {
@@ -3880,8 +3873,10 @@ int main(int argc, char **argv)
                 }
             }
             check(writes_made == 0,
-                  "and its dirty block is passed over while a mount's lock is held");
+                  "and dirty blocks of such devices are passed over while a mount's lock is held");
             ns_held = 0;
+            crowd_gone();
+            vast.backing = 0;
             bcache_sync(&nested);
             bcache_invalidate(&nested);
             bcache_invalidate(&other);
@@ -3896,7 +3891,7 @@ int main(int argc, char **argv)
             for (i2 = 0; i2 < BCACHE_BUFFERS; i2++) {
                 b2 = bcache_get(&other, (uint64_t)i2);
                 check(b2 != 0, "a buffer is taken to fill the cache");
-                if (i2 == 0) {
+                if (i2 <= (int)CROWD) {
                     bcache_dirty(b2);
                 }
                 if (b2) {
@@ -3910,7 +3905,7 @@ int main(int argc, char **argv)
             if (b2) {
                 bcache_release(b2);
             }
-            bcache_invalidate(&other);
+            check(bcache_sync(&other) == 0 && bcache_invalidate(&other) == 0, "and the blocks go");
         }
         {
             struct bbuf *held;

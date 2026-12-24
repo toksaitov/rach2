@@ -60,9 +60,8 @@ struct process;
  * queue whose wake means look again, or NULL for a descriptor always ready. */
 short poll_fd(struct fd_entry *e, short events, struct wait_queue **wq);
 
-/** `poll_fd` for a caller that holds the big lock, or has found that the
- * poll of `e` runs without it (`file_poll_unlocked`), and may hold a
- * spinlock of an earlier row than the object's own (epoll's set lock). */
+/** `poll_fd` for a caller that may hold a spinlock of an earlier row than the
+ * object's own (epoll's set lock). */
 short poll_fd_held(struct fd_entry *e, short events, struct wait_queue **wq);
 
 /* A scan of what a wait watches, for `poll_wait`: it puts the wait queue of

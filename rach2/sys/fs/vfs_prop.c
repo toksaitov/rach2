@@ -784,7 +784,7 @@ static int root_text(const process_t *p, char *out)
     if (rc == 0 && at.mnt) {
         rc = vfs_enter_held(at.mnt);
         if (rc == 0) {
-            rc = vfs_node_path_unlocked(at.mnt, at.node, out, VFS_PATH_MAX);
+            rc = vfs_node_path(at.mnt, at.node, out, VFS_PATH_MAX);
             vfs_leave(at.mnt);
         }
         vfs_desc_close(at.mnt, at.node, NULL);
