@@ -112,7 +112,9 @@ static void put_be32(uint8_t *p, uint32_t v)
  * (`net_ns_lend`): a netlink socket's, to the process that writes a request
  * on it. A process may sleep inside the call, so each has a slot of its
  * own; `ns_lent_count` counts the slots in use, so that while none is lent
- * no caller looks at them. */
+ * no caller looks at them. The slots change under the big lock. A caller
+ * without it, a read of /proc/net, looks for its own slot alone, which only it
+ * takes and gives back. */
 #define NET_NS_LENT_MAX 16
 static struct {
     const process_t *p;
