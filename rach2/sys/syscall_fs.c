@@ -4007,6 +4007,7 @@ static int32_t open_path(const char *name, int flags, const struct handle_want *
 static int32_t proc_fd_open_path(const struct vpath *vp, int flags);
 
 static int32_t open_named(const char *name, int flags, uint32_t mode, int end, int reserved);
+static int32_t open_tmpfile_unlocked(int dirfd, const char *raw, int flags, uint32_t mode, int end);
 
 int cred_privileged(void)
 {
@@ -8135,7 +8136,8 @@ static int32_t open_new_unlocked(int dirfd, char *raw, int flags, uint32_t mode,
  * it. An O_TMPFILE open tells inotify of itself (`open_tmpfile`).
  *
  * A caller without the big lock tries `open_unlocked` first, then for a file
- * to be made `open_new_unlocked`, and takes the big lock for what they leave.
+ * to be made `open_new_unlocked`, or `open_tmpfile_unlocked` for one with no
+ * name, and takes the big lock for what they leave.
  * All use the same copy of the caller's text (`user_text`). An absolute path
  * is canonicalized in that page with its directory ending saved. A relative
  * path is joined at each attempt so its walk starts from the directory the
@@ -8168,7 +8170,9 @@ static int32_t open_from_user(int dirfd, const char __user *upath, int flags, ui
     }
     big = !bkl_held();
     rc = big ? open_unlocked(dirfd, path, flags, end, &reserved) : CALL_LOCKED;
-    if (rc == CALL_LOCKED && big && !end) {
+    if (rc == CALL_LOCKED && big && open_is_tmpfile(flags)) {
+        rc = open_tmpfile_unlocked(dirfd, path, flags, mode, end);
+    } else if (rc == CALL_LOCKED && big && !end) {
         crowd = (flags & O_CREAT) ? crowd_take() : 0;
         rc = open_new_unlocked(dirfd, path, flags, mode, &reserved);
         big_give(crowd);
@@ -13514,6 +13518,91 @@ static int32_t tmpfile_make(struct vfs_ref *dir, int flags, uint32_t mode,
     return rc;
 }
 
+/** What `tmpfile_make` made, `node`, held in `file` on the mount of `dir`,
+ * whose entry it shares, with its attributes in `*st`, its name "#INO" in
+ * `leaf` and the record of that name in `*entry`: 0, or a negative errno with
+ * the file let go. */
+static int32_t tmpfile_record(const struct vfs_ref *dir, void *node, struct vfs_ref *file,
+                              struct vfs_stat *st, char leaf[24], struct vfs_name **entry)
+{
+    int32_t rc;
+
+    file->mnt = dir->mnt;
+    file->node = node;
+    rc = vfs_getattr(file->mnt, node, st);
+    if (rc == 0) {
+        tmpfile_leaf(leaf, st->ino);
+        rc = vfs_name_capture_deleted(dir, leaf, entry);
+    }
+    if (rc != 0) {
+        vfs_ref_put(file);
+    }
+    return rc;
+}
+
+/** One try of `open_tmpfile_unlocked` in the directory `w` found, on a type
+ * whose files have locks of their own, in the slot `*fd`, which is -1 once this
+ * has published or freed it: the descriptor, a negative errno, CALL_AGAIN when
+ * what the walk found changed, or CALL_LOCKED for another type. */
+static int32_t tmpfile_open_in(struct file_walk *w, int *fd, int flags, uint32_t mode)
+{
+    struct vfs_name *entry = NULL;
+    int slot = *fd;
+    struct vfs_ref file;
+    struct vfs_stat st;
+    void *node = NULL;
+    char leaf[24];
+    int32_t rc;
+
+    if (!vfs_file_locked(w->ref.mnt)) {
+        return CALL_LOCKED;
+    }
+    walk_gate(WALK_GATE_HANDOFF);
+    rc = tmpfile_make(&w->ref, flags, mode, &w->st, &node);
+    if (rc == 0) {
+        rc = tmpfile_record(&w->ref, node, &file, &st, leaf, &entry);
+    }
+    if (rc != 0) {
+        return rc;
+    }
+    vfs_ref_put(&w->ref);
+    *fd = -1;
+    rc = open_make_unlocked(&file, entry, slot, NULL, flags & ~O_TRUNC, &st);
+    return rc == 0 ? open_install_unlocked(slot, NULL, flags, NULL) : rc;
+}
+
+/**
+ * `open_tmpfile` for a caller without the big lock, of the path `raw`, which is
+ * relative to `dirfd` or absolute, canonical and with its ending in `end`: the
+ * descriptor, a negative errno, or CALL_LOCKED with nothing made, for
+ * `open_tmpfile`. The file's path is the one its record gives.
+ */
+static int32_t open_tmpfile_unlocked(int dirfd, const char *raw, int flags, uint32_t mode, int end)
+{
+    int32_t rc = CALL_AGAIN;
+    struct file_walk w;
+    int fd, tries;
+
+    if ((flags & O_DIRECT) || (flags & O_ACCMODE) == O_ACCMODE) {
+        return CALL_LOCKED;
+    }
+    fd = fd_alloc(current_proc->fds);
+    if (fd < 0) {
+        return fd;
+    }
+    for (tries = 0; rc == CALL_AGAIN && tries < NAME_TRIES; tries++) {
+        rc = file_walk(dirfd, raw, end || !(flags & O_NOFOLLOW), 0, &w);
+        if (rc == 0) {
+            rc = tmpfile_open_in(&w, &fd, flags, mode);
+            vfs_cached_release(&w.ref);
+        }
+    }
+    if (fd >= 0) {
+        fd_free(current_proc->fds, fd);
+    }
+    return rc == CALL_AGAIN ? CALL_LOCKED : rc;
+}
+
 /**
  * The open with O_TMPFILE of the directory `name`, leading '/' stripped: a
  * new regular file with no name there, opened with `flags`, as Linux's
@@ -13568,16 +13657,7 @@ again:
         goto again;
     }
     if (rc == 0) {
-        file = dir;
-        file.node = node;
-        rc = vfs_getattr(file.mnt, node, &st);
-        if (rc == 0) {
-            tmpfile_leaf(leaf, st.ino);
-            rc = vfs_name_capture_deleted(&dir, leaf, &entry);
-        }
-        if (rc != 0) {
-            vfs_ref_put(&file);
-        }
+        rc = tmpfile_record(&dir, node, &file, &st, leaf, &entry);
     }
     path = rc == 0 ? path_buf_get() : NULL;
     if (rc == 0 && !path) {
@@ -18534,10 +18614,34 @@ static int32_t link_source(int dirfd, const char *raw, struct vfs_ref *src,
     return rc == 0 ? 0 : walk_seen_raced(&up->seen) ? CALL_AGAIN : CALL_LOCKED;
 }
 
+/** What the caller's descriptor `fd` is open on, for a hard link to it by an
+ * empty path: 0 with the file held and its mount entered in `*src`, for
+ * `vfs_cached_release`; or CALL_LOCKED for a descriptor that is not open, or is
+ * open on anything but a file of a type whose files have locks of their own. */
+static int32_t link_source_fd(int fd, struct vfs_ref *src)
+{
+    int32_t rc = CALL_LOCKED;
+    fd_entry_t e;
+
+    if (fd < 0 || fd_peek_hold(current_proc, fd, &e) != 0) {
+        return CALL_LOCKED;
+    }
+    if (e.type == FD_TYPE_FILE && e.ofd && e.ofd->vmnt && vfs_file_locked(e.ofd->vmnt) &&
+        vfs_enter(e.ofd->vmnt) == 0) {
+        src->mnt = e.ofd->vmnt;
+        src->node = e.ofd->vnode;
+        vfs_ref_hold(src);
+        rc = 0;
+    }
+    fd_peek_drop(&e);
+    return rc;
+}
+
 /** A hard link whose walks take no big lock: `rawold`, relative to `olddirfd`,
- * by the name `rawnew`, relative to `newdirfd`, neither followed. The answer,
- * or CALL_LOCKED with nothing changed, for the call that walks under the lock,
- * which gives the refusals of the walks in their order. */
+ * or with `rawold` NULL what that descriptor is open on, by the name `rawnew`,
+ * relative to `newdirfd`, neither followed. The answer, or CALL_LOCKED with
+ * nothing changed, for the call that walks under the lock, which gives the
+ * refusals of the walks in their order. */
 static int32_t link_unlocked(int olddirfd, const char *rawold, int newdirfd, char *rawnew)
 {
     struct vfs_ref src;
@@ -18547,13 +18651,13 @@ static int32_t link_unlocked(int olddirfd, const char *rawold, int newdirfd, cha
     int tries, big;
 
     for (tries = 0; rc == CALL_AGAIN && tries < NAME_TRIES; tries++) {
-        rc = link_source(olddirfd, rawold, &src, &from);
+        rc = rawold ? link_source(olddirfd, rawold, &src, &from) : link_source_fd(olddirfd, &src);
         if (rc != 0) {
             continue;
         }
         rc = name_walk(newdirfd, rawnew, 0, &to);
         if (rc == 0) {
-            to.st.also = &from.seen;
+            to.st.also = rawold ? &from.seen : NULL;
             walk_gate(WALK_GATE_HANDOFF);
             big = name_big_take(&to);
             rc = link_in(&src, &to, NULL);
@@ -18661,11 +18765,12 @@ again:
  * opened by the caller's credentials (`fd_ofd_opener_is_current`) or a
  * caller with CAP_DAC_READ_SEARCH, else -ENOENT, so that a process cannot
  * name a file it was only handed. `*empty` says whether the path is empty.
- * 0, or -EFAULT for a path outside the caller's memory.
+ * 0, or -EFAULT for a path outside the caller's memory. Needs no lock.
  */
 static int32_t link_empty_check(int dirfd, const char __user *upath, int *empty)
 {
-    fd_entry_t *entry;
+    fd_entry_t e;
+    int32_t rc = 0;
     char c;
 
     if (copy_from_user(&c, upath, 1) != 0) {
@@ -18675,15 +18780,15 @@ static int32_t link_empty_check(int dirfd, const char __user *upath, int *empty)
     if (c == '/' || dirfd == AT_FDCWD) {
         return 0;
     }
-    entry = fd_get(current_proc->fds, dirfd);
-    if (!entry) {
+    if (dirfd < 0 || fd_peek_hold(current_proc, dirfd, &e) != 0) {
         return -EBADF;
     }
-    if (!entry->ofd ||
-        (!fd_ofd_opener_is_current(entry->ofd) && !cap_holds(current_proc, CAP_DAC_READ_SEARCH))) {
-        return -ENOENT;
+    if (!e.ofd ||
+        (!fd_ofd_opener_is_current(e.ofd) && !cap_holds(current_proc, CAP_DAC_READ_SEARCH))) {
+        rc = -ENOENT;
     }
-    return 0;
+    fd_peek_drop(&e);
+    return rc;
 }
 
 /** The body of `do_symlink` and of a symlink without the big lock: make the
@@ -18873,8 +18978,8 @@ static int32_t link_locked(int olddirfd, const char *rawold, int newdirfd, const
  * reports a bad pointer as -EFAULT, before the source is looked up, so a
  * missing source is -ENOENT and not the -EPERM of a file system without
  * links. The link is tried without the big lock (`link_unlocked`), but for one
- * that follows its source or names it by a descriptor, and what that leaves is
- * made under it (`link_locked`). With AT_EMPTY_PATH the old directory
+ * that follows its source, and what that leaves is made under it
+ * (`link_locked`). With AT_EMPTY_PATH the old directory
  * descriptor is checked first (`link_empty_check`). Returns 0 or a negative
  * errno.
  */
@@ -18886,9 +18991,7 @@ static int32_t link_from_user(int olddirfd, const char __user *uold, int newdirf
     int32_t rc = 0;
 
     if (flags & AT_EMPTY_PATH) {
-        big = big_take();
         rc = link_empty_check(olddirfd, uold, &empty);
-        big_give(big);
     }
     if (rc == 0 && !empty) {
         rc = user_text(uold, &rawold);
@@ -18896,7 +18999,7 @@ static int32_t link_from_user(int olddirfd, const char __user *uold, int newdirf
     if (rc == 0) {
         rc = user_text(unew, &rawnew);
     }
-    if (rc == 0 && (flags || bkl_held())) {
+    if (rc == 0 && ((flags & AT_SYMLINK_FOLLOW) || bkl_held())) {
         rc = CALL_LOCKED;
     } else if (rc == 0) {
         big = crowd_take();
