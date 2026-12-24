@@ -802,7 +802,9 @@ static struct tmpfs_node *dir_of(struct vfs_mount *mnt, void *dir)
  * root, or a name in the directory, held; -ENOTDIR for a node that is no
  * directory, or -ENOENT. A name is looked up with the directory's lock shared,
  * as Linux's `lookup_slow` does, so that a rename in the directory is not seen
- * half made. */
+ * half made; and so is `..`, whose directory a rename holds locked until the
+ * walks can tell that it moved (`names_after_call`), so that a walk that must
+ * stay below a directory does not climb out by a parent it has just got. */
 static int tmpfs_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **node)
 {
     struct tmpfs_node *d = dir_of(mnt, dir);
@@ -816,10 +818,12 @@ static int tmpfs_lookup(struct vfs_mount *mnt, void *dir, const char *name, void
     if (name[0] == '.' && name[1] == '\0') {
         (void)node_ref(d, 1);
     } else if (name[0] == '.' && name[1] == '.' && name[2] == '\0') {
+        sleep_lock_share(&d->lock);
         flags = spin_lock_irqsave(&d->tm->walk);
         found = d->parent;
         (void)node_ref(found, 1);
         spin_unlock_irqrestore(&d->tm->walk, flags);
+        sleep_lock_unshare(&d->lock);
     } else {
         sleep_lock_share(&d->lock);
         e = find(d, name);
