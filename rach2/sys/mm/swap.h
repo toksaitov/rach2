@@ -311,7 +311,8 @@ void swap_area_publish(int index);
 int swap_area_drain(int index);
 
 /** Take the area at `index`, drained, off the list; its tables are the
- * caller's to free after. */
+ * caller's to free after. The areas below one with a default priority, which
+ * is negative, close the gap, as Linux's swapoff moves them. */
 void swap_area_forget(int index);
 
 /** The sector of slot page `page` of `a`, or 0 for none. */

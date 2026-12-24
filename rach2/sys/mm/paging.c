@@ -5655,17 +5655,16 @@ unsigned long paging_user_swapped(struct mm *mm, uintptr_t start, uintptr_t end)
 }
 
 /* The pages `paging_swap_unuse` reads back, and the spans of leaf tables
- * its search steps over, between two breaks of the big lock, which
- * swapoff's call holds: a page in zswap's pool comes back with no wait for
- * the disk, and a pass that finds nothing still reads every entry of every
- * space, as Linux's unuse_pmd_range calls cond_resched for each table. */
+ * its search steps over, before it gives way to other threads: a page in
+ * zswap's pool comes back with no wait for the disk, and a pass that finds
+ * nothing still reads every entry of every space, as Linux's unuse_pmd_range
+ * calls cond_resched for each table. */
 #define UNUSE_BATCH  16u
 #define UNUSE_TABLES 16u
 
 /** The first page of `mm` at or above `va` whose entry names a slot of the
  * swap area `area`, or 0 for none. The regions' lock is held, which keeps
- * them while the big lock goes after every UNUSE_TABLES spans; the table is
- * looked up after. */
+ * them while other threads run after every UNUSE_TABLES spans. */
 static uintptr_t swap_next_of(struct mm *mm, uintptr_t va, int area)
 {
     const vma_t *r;
@@ -5680,7 +5679,7 @@ static uintptr_t swap_next_of(struct mm *mm, uintptr_t va, int area)
             pte_t *table;
 
             if (++spans % UNUSE_TABLES == 0) {
-                bkl_mem_break();
+                sched_give_way();
             }
             table = user_span(mm->dir, va, r->end, &next);
             for (; table && va < next; va += PAGE_SIZE) {
@@ -5738,7 +5737,7 @@ int paging_swap_unuse(struct mm *mm, int area)
                 va += PAGE_SIZE;
             }
         } else if (++pages % UNUSE_BATCH == 0) {
-            bkl_mem_break(); /* the walk keeps only `va` */
+            sched_give_way(); /* the walk keeps only `va` */
         }
     }
     mmap_unlock(mm);

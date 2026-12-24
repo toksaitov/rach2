@@ -1227,9 +1227,9 @@ int paging_swap_entry(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *lef
  * frame could be had, or -EIO when a read failed. A page unmapped, reaped or
  * read back while a read let the regions' lock go needs nothing more, and
  * one that could not be read back for another reason is passed over for
- * swapoff's next pass. Takes the regions' lock to read, and lets the big
- * lock go after every 16 pages read back and every 16 leaf tables searched
- * (`bkl_mem_break`); sleeps.
+ * swapoff's next pass. Takes the regions' lock to read, and gives way to other
+ * threads after every 16 pages read back and every 16 leaf tables searched;
+ * sleeps.
  */
 int paging_swap_unuse(struct mm *mm, int area);
 
