@@ -8,11 +8,12 @@ Nothing here has touched a real volume: what is proven is proven on made-up ones
 
 The testing PC makes the two things that the Mac cannot, and the Mac takes them from there with their sums:
 
-    make ARCH=x86_64 rach2-recovery-image
+    make ARCH=x86_64 rach2 busybox rach2-recovery-image
     sh tools/lenovo/ext4move/mkpeer.sh build/tmp/volpeer
     python3 tools/lenovo/ext4move/guest/mkguest aarch64-linux build/tmp/guest
+    python3 tools/lenovo/ext4move/guest/mkguest rach2 build/tmp/guest-ours build/x86_64
 
-NOTES is a directory on the Mac's own disk with `volpeer`, `guest/` and the file `target`, which `volmove look` helps to write from `/proc/disk` there:
+NOTES is a directory on the Mac's own disk with `volpeer`, `guest/`, `guest-ours/` and the file `target`, which `volmove look` helps to write from `/proc/disk` there:
 
     ssh = ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 root@LENOVO
     model = the model of `disk N`, as it stands there
@@ -34,11 +35,34 @@ OLD, ROOT and NEW are files on the external disk, COPY one on the Mac's. Each li
     volmake -n NOTES root OLD ROOT
     volmake -n NOTES new OLD ROOT NEW
     volmove -n NOTES seal new NEW
+    volmake -n NOTES start OLD
+    volmake -n NOTES ours NEW NOTES/lists/new.list
+    volmake -n NOTES start NEW
     volmove -n NOTES in NEW
+
+`start OLD` proves the way back before it is needed, `start NEW` the new volume before anything is written. `out` refuses a volume that is not clean, as after a loss of power. `e2fsck` by hand is not enough then, since the root image inside the volume is not clean either: set the saved default back with `bootctl env saved_entry candidate`, let the system start, which repairs both, and begin again with the first line.
 
 After the last, `e2fsck -fn` on the partition, in recovery, finds nothing. At any point from the first write on, `volmove -n NOTES back OLD` gives the partition the bytes it had, and `volmove uncopy COPY IMAGE` makes OLD's volume again when the external disk is lost.
 
 `volmove` keeps the Mac awake while it runs. When four minutes pass without a piece it says so and goes on trying; `-g SECONDS` has it give up. Each program's usage has the rest.
+
+## Results
+
+The rehearsal at 6 GiB, 182,000 names and 2.6 GiB in use, with a machine in QEMU on a testing PC that five other loops load, on 25 December 2026:
+
+| Step | Seconds | What decides it |
+|---|---|---|
+| 2, `out` | 97 | the partition's length, twice: ssh gave 65 MiB/s, the second read on the machine 500 |
+| 2, `seal` and `copy` | 10 | what is in use |
+| 3, `list` | 45 | the names, 4,000 a second, and what is in use |
+| 4 and 5, `root` and `new` | 103 | the names, 1,800 a second: a copy, a list and `e2fsck` |
+| 6, `start` | 36 | the system; 45 by emulation, as the Mac must do it |
+| 7, `in` | 108 | the partition's length once, then what is in use: 45 MiB/s, and read back |
+| 7, `e2fsck -fn` | 11 | the inodes |
+| the way back | 156 | what is in use, and the partition's length twice for its free blocks |
+| 8, the trial start, and recovery again | 28 | the system |
+
+ssh's cipher is what limits QEMU's network here. Each phase ended as it should: the new volume in its partition is clean and has the old one's list, with no stop and with 20; the way back leaves the partition with the sum of `out`; and the system starts from it and takes an upgrade. The starts from the new volume and the full shape have not run yet, since both need a kernel that reads ext4.
 
 ## Interfaces
 
@@ -58,15 +82,18 @@ After the last, `e2fsck -fn` on the partition, in recovery, finds nothing. At an
 * **The new volume** is made with each feature named, with one inode for 32 KiB and the old volume's label, UUID, reserved share and answer to errors. `rsync` copies the files in two passes, first those with holes and then the rest without looking for any, so that a file that had none, a swap file or an image, gets none. The flags and the times of reading come last, from the list.
 * **The root image** is a volume of its own and is made by the same steps. It goes into the new volume under its old name with every block written.
 * **The list decides.** `vollist` writes for each name its type, rights, owner, size, times of change and of reading, link text or device number, flags, every extended attribute with its bytes, how many names the file has and which, whether it has holes, and the SHA-256 of its bytes. `volmake` compares the lists of the old and the new volume. Before it lists, the guest makes a small volume with an attribute of each kind, mounts it again and reads them, so that a kernel or a tool that does not show them ends the step.
+* **Our own kernel has the last word before `in`.** `ours` starts it in a guest from a small root of its own, mounts the volume read-only by the type given and has it write the same list, which must be Linux's. `start` starts the installed system from the root image inside the volume, by its own command line, without a network and on a layer that is thrown away, and waits until the unit that checks each boot has ended well. A complaint of a file system or the block cache at the level of a warning fails it.
 * **The guest** is the pinned nixpkgs' kernel, BusyBox, Python, e2fsprogs and rsync in RAM, for the PC that runs it: arm64 on the Mac, x86-64 on the testing PC. It sees the images as disks by their serials, the old one read-only, and shares only `lists/`.
 
 ## Limits
 
 * Volumes have blocks of 4 KiB. An ext2 or ext4 volume with a journal to replay, orphans, or a feature that is not known here is refused.
 * A copy of files does not keep a file's inode number and generation, its times of birth and of its last change of state, nor which of its zeros are holes. The list leaves them out.
+* Nothing that remembers inode numbers was found. The attributes on an installed system are systemd's alone, `user.crtime_usec` on a journal and `user.random-seed-creditable`, and are copied. Rach2's overlay marks opaque directories and whiteouts and writes no `origin`; the containers here keep their layers as plain directories; the database of Nix knows paths and sums. git and ccache keep a file's number beside its times, see that it changed, and read the file once more. No mail store, no file index and no backup program that keeps numbers is part of the system.
 * A directory's size is its file system's own and is not compared.
 * A flag that ext4 does not let a user set would be in the old list and not in the new, and `new` then fails; ext2 volumes of Rach2 have none.
 * Our kernel must read ext4 before the new volume can start, in a guest or on the machine.
+* On a volume that Linux wrote, `ours` names two things that our kernel does not show yet: the attributes and ACLs that Linux keeps inside the inode, and the flag `P` of a directory, by which its files take its project.
 
 ## Tests
 
@@ -75,7 +102,17 @@ All of them run on made-up volumes, in memory, and remove what they make. They n
     python3 tools/lenovo/ext4move/prove/cuts.py -j 3 build/tmp/cuts
     python3 tools/lenovo/ext4move/prove/fuzz.py -t 60
     python3 tools/lenovo/ext4move/prove/makes.py build/tmp/guest build/tmp/makes
+    python3 tools/lenovo/ext4move/prove/rehearse.py -g 6 -f 20000 build/tmp/guest \
+        build/tmp/rehearsal machine out in back stops back upgrade
 
 * `cuts.py` moves a volume of 256 MiB with 2,400 files in and back, with `volpeer` on a disk that keeps its writes in a cache until a flush, and starts anew after each cut: the power gone at each of the 294 writes and flushes, the network lost at each of the 754 messages, the other way taken after a cut, the external disk gone in each step, a wrong byte in the image, in the record and on the disk, and each refusal. The end is always the same bytes, and between the first write and the last nothing on the partition has the magic. `-p K/N` runs a part and `-k WORD` the cases with WORD in their name.
 * `fuzz.py` changes the superblock, the descriptors and the bitmaps of small volumes, makes their checksums right again, and has `extfs.py` judge them: each is refused or gives runs inside the volume, within a bounded time.
 * `makes.py` makes up a volume with every kind of name, type, right, owner, time, attribute, flag, link and hole, and has `volmake` list and make it. It then spoils one thing of each kind on a copy, 17 in all, and the comparison must name each and nothing else. Last, each disk goes away at several places of each step, and `volmake` is killed: no file may have its final name, and the same command must then end well.
+* `rehearse.py` does the whole move with a machine in QEMU: an installed disk with the real loader, recovery and a small NixOS on Rach2, whose data partition it fills with made-up files. It takes the steps in their order, then the way back with the trial start and the normal one of the installed system, then the steps again with 20 stops, and last an upgrade of the system. The stops are the power gone at the end of step 1, before the first piece and at the last one, on both sides of the third sector's two writes, and with a byte of the disk changed meanwhile; `volmove` and `volmake` killed; the network and the external disk gone; a wrong byte in the new volume's file; a partition that changed after `out`, and one that is not clean. After each loss of power the machine starts recovery by itself. It needs `tests/system/generations`' inputs, `guest-ours` beside the guest, and keeps its state and each step's seconds in the directory, which is yours to remove. `-g`, `-f` and `-m` set the partition's size, the number of files and their mean size; `-4` has our kernel read ext4 too.
+
+The full shape, 137 GiB with 1.26 million files and 8 GiB of data, needs a kernel that reads ext4 and begins with
+
+    python3 tools/lenovo/ext4move/prove/rehearse.py -4 -z 75 -l 16 build/tmp/guest \
+        /dev/shm/rehearsal machine out in back stops upgrade
+
+It takes some 28 GiB of memory, by the sizes measured at 6 GiB with 20,000 and with 100,000 files: 8 for each of the disk, the old volume and the new one, and 4 for the guests. By the speeds above it runs for about three and a half hours, of which the two times that the partition comes out take 80 minutes. `-z 75` makes the files of 75 directories in a hundred zeros, which take no memory and are listed, copied and sent as the others are, and `-l 16` ends the run when the computer has less than 16 GiB left. A phase that failed is given again once its fault is mended; the phases before it are not.

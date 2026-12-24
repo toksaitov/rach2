@@ -48,10 +48,12 @@ def some(rng, count):
     return out
 
 
-def ordinary(top, first, last, mean, seed):
-    """The directories first to last, each with EACH names."""
+def ordinary(top, first, last, mean, seed, zeros):
+    """The directories first to last, each with EACH names. In `zeros` of a
+    hundred the files are of zeros, for which a disk in memory needs no room."""
     for number in range(first, last):
         rng = random.Random(seed * 1_000_003 + number)
+        empty = number % 100 < zeros
         where = f"{top}/tree/{number % 199:03d}/{number // 199 % 97:02d}/d{number}"
         os.makedirs(where, exist_ok=True)
         for n in range(EACH):
@@ -63,7 +65,7 @@ def ordinary(top, first, last, mean, seed):
                 continue
             else:
                 size = min(int(rng.expovariate(1 / mean)), mean * 40)
-                write(path, some(rng, size), rng.choice((0o644, 0o600, 0o755, 0o444)))
+                write(path, bytes(size) if empty else some(rng, size), rng.choice((0o644, 0o600, 0o755, 0o444)))
                 last_file = path
                 if kind == 12:
                     os.setxattr(path, "user.mark", rng.randbytes(rng.randrange(1, 300)))
@@ -199,7 +201,7 @@ def odd(top, far):
     os.makedirs(deep)
 
 
-def fill(top, files, mean, seed, far):
+def fill(top, files, mean, seed, far, zeros=0):
     """Fill a mounted volume with some `files` names."""
     odd(top + "/odd", far)
     count = files // EACH
@@ -207,7 +209,7 @@ def fill(top, files, mean, seed, far):
     fork = multiprocessing.get_context("fork")
     with concurrent.futures.ProcessPoolExecutor(os.cpu_count(), fork) as pool:
         work = [
-            pool.submit(ordinary, top, at, min(at + step, count), mean, seed)
+            pool.submit(ordinary, top, at, min(at + step, count), mean, seed, zeros)
             for at in range(0, count, step)
         ]
         for n, part in enumerate(work):
@@ -228,22 +230,31 @@ def make(device, label, uuid):
 def run(job):
     """Make the volume on the disk `old`: job["files"] names, with a mean size
     of job["mean"] bytes, one of job["far_mib"] MiB with holes, and a root
-    image of job["root_mib"] MiB."""
-    device = voljob.disk("old")
-    make(device, "rach2-data", "69890000-1111-4222-8333-444455556666")
+    image of job["root_mib"] MiB; job["zeros"] of a hundred directories have
+    files of zeros. With no root_mib the volume is there already,
+    and gets the names beside its own."""
+    device, new = voljob.disk("old"), "root_mib" in job
+    if new:
+        make(device, "rach2-data", "69890000-1111-4222-8333-444455556666")
     with voljob.mounted(device, "/old", "rw,noatime") as top:
-        fill(top, job["files"], job["mean"], 1, job["far_mib"] << 20)
-        os.mkdir(top + "/nixos")
-        image = top + "/nixos/root.ext2"
-        write(image, b"")
-        with open(image, "r+b") as f:
-            for _ in range(job["root_mib"]):
-                f.write(bytes(1 << 20))
-        with voljob.looped(image, True) as loop:
-            make(loop, "rach2-root", "69890000-aaaa-4bbb-8ccc-ddddeeeeffff")
-            with voljob.mounted(loop, "/tmp/root", "rw,noatime") as root:
-                fill(root, job["root_files"], job["mean"], 2, 64 << 20)
-        os.utime(image, ns=(TIMES + 1, TIMES + 2))
+        if new:
+            make_root(job, top + "/nixos")
+        fill(top, job["files"], job["mean"], 1, job["far_mib"] << 20, job.get("zeros", 0))
         voljob.run("sync")
         voljob.say(voljob.run("df", top).splitlines()[-1])
     voljob.judge(device)
+
+
+def make_root(job, where):
+    """Make a root image, every block of it written."""
+    os.mkdir(where)
+    image = where + "/root.ext2"
+    write(image, b"")
+    with open(image, "r+b") as f:
+        for _ in range(job["root_mib"]):
+            f.write(bytes(1 << 20))
+    with voljob.looped(image, True) as loop:
+        make(loop, "rach2-root", "69890000-aaaa-4bbb-8ccc-ddddeeeeffff")
+        with voljob.mounted(loop, "/tmp/root", "rw,noatime") as root:
+            fill(root, job["root_files"], job["mean"], 2, 64 << 20)
+    os.utime(image, ns=(TIMES + 1, TIMES + 2))
