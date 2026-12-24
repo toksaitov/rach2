@@ -297,12 +297,14 @@ static uint32_t rec_take(void)
 
 /** Take `n` free records, at most RMAP_RUN, into `rec`: from the running
  * processor's cache, which is filled from the pool when it has fewer.
- * Returns how many could be had, the first of `rec`; the caches of all
- * processors are emptied before it gives up. */
+ * Returns how many could be had, the first of `rec`. Before it gives up it
+ * empties the caches of all processors, and looks once more when they had
+ * none, since another processor may have emptied them just before. */
 static uint32_t recs_alloc(uint32_t *rec, uint32_t n)
 {
     struct rec_cache *c;
     uint32_t flags, got = 0;
+    int last = 0;
 
     for (;;) {
         flags = kirq_save();
@@ -320,7 +322,7 @@ static uint32_t recs_alloc(uint32_t *rec, uint32_t n)
         }
         spin_unlock(&c->lock);
         kirq_restore(flags);
-        if (got == n || (!pool_grow() && rmap_drain() == 0)) {
+        if (got == n || (!pool_grow() && rmap_drain() == 0 && last++)) {
             return got;
         }
     }

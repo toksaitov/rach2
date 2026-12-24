@@ -627,12 +627,15 @@ static int pool_gives(int user_page, size_t *floor, int *turn)
 /** Whether the current thread may take a frame now, as `mem_may_take`
  * answers without its marks; `*floor` is the thread's (`reserve_floor`),
  * and `*turn` says that only the thread's turn can let it, the frames just
- * above the floor being kept. A thread the pool refuses is asked for again
- * once the frames on the processors' lists are back in it. */
+ * above the floor being kept. A thread the pool refuses is judged again once
+ * the frames on the processors' lists are back in it, by whoever's drain. */
 static int may_take(int user_page, size_t *floor, int *turn)
 {
-    return pool_gives(user_page, floor, turn) ||
-           (paging_lists_drain() != 0 && pool_gives(user_page, floor, turn));
+    if (pool_gives(user_page, floor, turn)) {
+        return 1;
+    }
+    (void)paging_lists_drain();
+    return pool_gives(user_page, floor, turn);
 }
 
 /** `may_take`'s answer, with its marks: a frame given or refused counts
