@@ -10387,7 +10387,8 @@ const struct vfs_type vfs_procfs_type = {"proc", procfs_mount,    &procfs_vops, 
 const struct vfs_type vfs_sysfs_type = {"sysfs", sysfs_mount,     &sysfs_vops,  0, 1, 1, 0, 0, 0,
                                         0,       VFS_DIRECT_NONE, sysfs_option, 1, 0};
 const struct vfs_type vfs_debugfs_type = {
-    "debugfs", debugfs_mount, &debugfs_vops, 0, 1, 0, 0, 0, 0, 0, VFS_DIRECT_NONE, 0, 0, 0};
+    "debugfs", debugfs_mount,   &debugfs_vops, 0, 1, 0, 0, 1, 1,
+    0,         VFS_DIRECT_NONE, 0,             VFS_ENDS_MOUNTS, 0};
 
 const struct vpath *vfs_synth_vpath(struct vfs_mount *mnt, void *node)
 {
