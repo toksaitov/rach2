@@ -1709,10 +1709,41 @@ static void file_load(long n, long rounds, long every, long per)
 }
 
 /**
+ * Run the load that the kernel's argument `cut.load=` names, one of ops.c's or
+ * that of maps.c, and return 1; 0 when there is no such argument. The host is
+ * told the name first, and refuses a guest that did not tell it, since a
+ * program built before the load was written would run another in its place.
+ */
+static int named_load(void)
+{
+    static const struct {
+        const char *name;
+        void (*run)(void);
+    } loads[] = {{"ops", ops_load},
+                 {"truncs", truncs_load},
+                 {"renames", renames_load},
+                 {"mapped", mapped_load}};
+    const char *at = strstr(cmdline, "cut.load=");
+    size_t i, n;
+
+    if (at == NULL)
+        return 0;
+    at += strlen("cut.load=");
+    n = strcspn(at, " \n");
+    for (i = 0; i < sizeof(loads) / sizeof(loads[0]); i++) {
+        if (strlen(loads[i].name) == n && strncmp(at, loads[i].name, n) == 0) {
+            say("ext2cut: load %s\n", loads[i].name);
+            loads[i].run();
+            return 1;
+        }
+    }
+    fail("no load is named %.*s", (int)n, at);
+}
+
+/**
  * Mount the volume, the whole of the first disk, run the load that the
- * kernel's arguments name, then unmount the volume and power off. With
- * cut.load=ops, cut.load=truncs or cut.load=renames it is one of ops.c's,
- * with cut.load=mapped that of maps.c, else a load of files (`file_load`) of
+ * kernel's arguments name, then unmount the volume and power off: that of
+ * `cut.load=` (`named_load`), or else a load of files (`file_load`) of
  * `cut.n=` directories a round for `cut.rounds=` rounds, `cut.every=` and
  * `cut.group=`. With `cut.check` it mounts the volume as it is and no more
  * (`check_mount`). The console does not echo the host's answers, which
@@ -1750,15 +1781,7 @@ int main(void)
                 mount("/dev/disk0", VOLUME, "ext2", 0,
                       strstr(cmdline, "cut.trap") != NULL ? "errors=remount-ro" : NULL) == 0,
             "mount the volume");
-    if (strstr(cmdline, "cut.load=ops") != NULL)
-        ops_load();
-    else if (strstr(cmdline, "cut.load=truncs") != NULL)
-        truncs_load();
-    else if (strstr(cmdline, "cut.load=renames") != NULL)
-        renames_load();
-    else if (strstr(cmdline, "cut.load=mapped") != NULL)
-        mapped_load();
-    else
+    if (!named_load())
         file_load(n, rounds, every, per);
     sync();
     say("ext2cut: done\n");

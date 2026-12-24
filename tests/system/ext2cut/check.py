@@ -602,6 +602,10 @@ def run_case(name, work, kernel, seed, patient, more, changes, jobs, kills, arch
         make_git(os.path.join(work, "git.img"), shape["git"])
     shutil.copyfile(base, os.path.join(work, "disk.img"))
     said = boot(work, kernel, words, shape, patient, arch=arch, trap=trap)
+    load = re.search(r"\bcut\.load=(\S+)", words)
+    if load and "ext2cut: load " + load.group(1) not in said:
+        raise Failed("the guest did not run the load %s: its image is older than the case"
+                     % load.group(1))
     if "cut.copy=" in words:
         judge_copies(work, said)
     for line in said:
