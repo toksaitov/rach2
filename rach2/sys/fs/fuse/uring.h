@@ -17,9 +17,11 @@ struct fuse_uring {
     unsigned int registered; /* queues with registered entries */
 };
 
-/** Return the ring state held by the connection. All operations below hold the
- * big kernel lock, but for the last three, which a ring or its worker calls
- * without it and which take it when a ring has an entry. */
+/** Return the ring state held by the connection. The ring works under the
+ * big lock, as io_uring does: the callers of all the calls below hold it, and
+ * those of the calls that take a connection hold its lock too, but for
+ * `fuse_uring_cmd`. The calls without one take the lock of each connection
+ * they find an entry of, and may sleep. */
 struct fuse_uring *fuse_conn_uring(struct fuse_conn *fc);
 
 /** Report whether `fc` has negotiated the ring transport, or a negative
@@ -47,7 +49,9 @@ void fuse_conn_uring_reply(struct fuse_conn *fc, uint64_t id, const struct fuse_
                            uint32_t size, void (*copy)(void *, void *, uint32_t), void *source);
 
 /** Register or rearm an entry from the 80-byte device command, setting
- * `*queued` when it takes the CQ slot. The caller holds `fc` across sleeps. */
+ * `*queued` when it takes the CQ slot. The caller holds `fc` across sleeps, by
+ * a reference and without its lock, since the command's buffers are read and
+ * pinned here. */
 int fuse_uring_cmd(struct fuse_conn *fc, struct uring *ring, const struct uring_sqe *sqe,
                    const void *command, int *queued);
 

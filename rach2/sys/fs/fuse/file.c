@@ -306,6 +306,26 @@ int32_t fuse_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t count
     return fuse_cache_read(f, buf, count, offset, user);
 }
 
+/** Copy the `*size` bytes at the user address `buf` into a buffer of the
+ * heap, with the lock of `fc` let go: the buffer, with `*size` the bytes that
+ * could be read, or NULL with `*size` 0 for a fault at the first and as it
+ * was without memory. */
+static char *write_copy(struct fuse_conn *fc, const void *buf, uint32_t *size)
+{
+    int depth = fuse_conn_pause(fc);
+    char *copy = kmalloc(*size);
+
+    if (copy) {
+        *size -= (uint32_t)copy_from_user_left(copy, (const void __user *)buf, *size);
+        if (!*size) {
+            kfree(copy);
+            copy = NULL;
+        }
+    }
+    fuse_conn_resume(fc, depth);
+    return copy;
+}
+
 int fuse_write_through(struct fuse_file *f, const void *buf, uint32_t size, uint64_t offset)
 {
     struct fuse_node *n = f->node;
@@ -317,14 +337,9 @@ int fuse_write_through(struct fuse_file *f, const void *buf, uint32_t size, uint
     int rc;
 
     if (user_span_ok((uintptr_t)buf, size)) {
-        copy = kmalloc(size);
+        copy = write_copy(fc, buf, &size);
         if (!copy) {
-            return -ENOMEM;
-        }
-        size -= (uint32_t)copy_from_user_left(copy, (const void __user *)buf, size);
-        if (!size) {
-            kfree(copy);
-            return -EFAULT;
+            return size ? -ENOMEM : -EFAULT;
         }
         buf = copy;
     }

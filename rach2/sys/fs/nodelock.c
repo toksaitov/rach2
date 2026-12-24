@@ -38,6 +38,11 @@ int vfs_file_locked(const struct vfs_mount *mnt)
     return vfs_mount_base(mnt)->type->file_locked;
 }
 
+int vfs_served(const struct vfs_mount *mnt)
+{
+    return vfs_mount_base(mnt)->names_after_call == VFS_NAMES_SERVED;
+}
+
 /** The node `ref` names, its mount's root for a NULL node. */
 static void *ref_node(const struct vfs_ref *ref)
 {
@@ -455,6 +460,9 @@ int vfs_cover_lock(const struct vfs_ref *tref)
     struct vfs_stat st;
 
     vfs_node_lock(tref);
+    if (vfs_served(base) && !sleep_lock_held(&base->ns)) {
+        return -EINTR;
+    }
     if (tref->node && vfs_dir_removed(base, tref->node)) {
         return -ENOENT;
     }

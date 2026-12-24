@@ -335,7 +335,10 @@ static int name_still_present(const struct vfs_ref *parent, const char *leaf, vo
 }
 
 /** Reconstruct one path with its parent held across every sleeping call.
- * Return the lookup or walk error, or 0 with the path and deleted flag. */
+ * Return the lookup or walk error, or 0 with the path and deleted flag. A
+ * program that serves the file system is not asked whether the entry is still
+ * there, since it may never answer: the record is taken as it is, as Linux's
+ * d_path takes a dentry. */
 static int name_path_once(struct vfs_name *name, void *node, char *out, uint32_t cap, int *deleted)
 {
     struct vfs_ref parent;
@@ -344,7 +347,7 @@ static int name_path_once(struct vfs_name *name, void *node, char *out, uint32_t
     int rc;
 
     *deleted = name_read(name, &parent, entry);
-    rc = *deleted ? 0 : name_still_present(&parent, entry, node);
+    rc = *deleted || vfs_served(parent.mnt) ? 0 : name_still_present(&parent, entry, node);
     if (rc == 0) {
         rc = vfs_node_path(parent.mnt, parent.node, out, cap);
         if (rc == -ENOENT && parent.mnt->bind_of) {
@@ -390,8 +393,10 @@ void vfs_name_unlock_changes(struct vfs_mount *mnt)
 }
 
 /** Read the whole path at one walk sequence. The caller's namespace lock
- * excludes changes on other types. On a file-locked type, a racing change
- * sends even a failed walk to one retry with the base mount's lock held. */
+ * excludes changes on other types, but for a file system that a program serves,
+ * whose record and whose directories' names are each read as they stand. On a
+ * file-locked type, a racing change sends even a failed walk to one retry with
+ * the base mount's lock held. */
 int vfs_name_path(struct vfs_name *name, void *node, char *out, uint32_t cap, int *deleted)
 {
     struct vfs_mount *base = name_base(name->parent.mnt);

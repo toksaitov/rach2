@@ -595,6 +595,10 @@ struct vfs_ops {
 #define VFS_NODEV_SYNCFS 1
 #define VFS_NODEV_SYNC   2
 
+/* `names_after_call` of a mount whose file system a program serves
+ * (`vfs_served`). */
+#define VFS_NAMES_SERVED 2
+
 /* The open flag that with O_TMPFILE makes a file no link may name, O_EXCL in
  * x86's numbering. */
 #define VFS_O_EXCL 0200
@@ -993,13 +997,14 @@ struct vfs_mount {
      * name begins (walkseq.h), which then brackets only the VFS's own
      * records, since every walk of a path waits while a change is under
      * way: FUSE, whose daemon's own walks would wait for the change, so
-     * that it could never answer; overlay, whose layers' calls make changes
-     * of their own; ext2, whose calls wait for the disk with the
-     * directories' locks held, which its lookups take, as Linux's lookups
-     * wait for a rename only on the directories' `i_rwsem`; FAT32 and exFAT,
-     * whose calls and lookups take a lock of the volume; and tmpfs, whose
-     * lookups take the directories' too, and which needs the change of no other
-     * record. */
+     * that it could never answer, and which sets VFS_NAMES_SERVED, so that the
+     * change of the name's own count waits for the call too; overlay, whose
+     * layers' calls make changes of their own; ext2, whose calls wait for the
+     * disk with the directories' locks held, which its lookups take, as Linux's
+     * lookups wait for a rename only on the directories' `i_rwsem`; FAT32 and
+     * exFAT, whose calls and lookups take a lock of the volume; and tmpfs,
+     * whose lookups take the directories' too, and which needs the change of no
+     * other record. Nonzero, or VFS_NAMES_SERVED. */
     int names_after_call;
     /* On a base mount with no device, which syncs run the type's `sync`, a
      * VFS_NODEV_ value the type's mount sets. */
@@ -1840,10 +1845,19 @@ int vfs_ns_held_other(const struct vfs_mount *mnt);
  * every namespace change and by the constructor and the unmount. The holder
  * may take it again, since a type's own operations lock for the callers
  * that arrive unlocked (`write`, `sync`, a last `put`) and are also called
- * under it. */
+ * under it. On a file system that a program serves (`vfs_served`), whose
+ * holder may wait for ever, SIGKILL ends the wait and the killed caller goes on
+ * without the lock: its requests fail with -EINTR, unsent, and the type keeps
+ * its own state under a lock of its own. */
 void vfs_ns_lock(struct vfs_mount *mnt);
-/** Release one taking of the lock; the last one lets the next waiter in. */
+/** Release one taking of the lock, if the caller has it; the last one lets the
+ * next waiter in. */
 void vfs_ns_unlock(struct vfs_mount *mnt);
+
+/** Whether a program serves the file system of `mnt`, as FUSE's: a call of its
+ * type may wait for ever, and only for SIGKILL, so no lock that others need is
+ * held across one. */
+int vfs_served(const struct vfs_mount *mnt);
 
 /**
  * Whether `mnt`, or the file system a bind shows, locks each file on its own

@@ -17,11 +17,11 @@ int fuse_device_register(void);
 int fuse_device_is(const struct fd_entry *e);
 
 /** Get the connection of a read-write FUSE descriptor, with a reference,
- * or NULL. The caller holds the big lock and drops the result with put. */
+ * or NULL. The caller drops the result with put. */
 struct fuse_conn *fuse_device_conn(int fd);
 
 /** Take a reference to the connection of a read-write FUSE file, or NULL.
- * Call under the big lock with the file held. */
+ * Call with the file held. */
 struct fuse_conn *fuse_device_entry_conn(const struct fd_entry *e);
 
 /**
@@ -29,7 +29,6 @@ struct fuse_conn *fuse_device_entry_conn(const struct fd_entry *e);
  * an imported vector of `total` bytes, are one reply, gathered, as libfuse
  * writes a header and its body as two elements. The bytes taken, or
  * -EINVAL, -EFAULT, -ENOMEM or the reply's error, as write(2) gives them.
- * Called under the big kernel lock.
  */
 int32_t fuse_device_writev(struct fd_entry *e, const struct kernel_iovec *iov, int count,
                            uint32_t total);
@@ -38,8 +37,7 @@ int32_t fuse_device_writev(struct fd_entry *e, const struct kernel_iovec *iov, i
  * readv(2) of the /dev/fuse descriptor `e`: one request, scattered across
  * the `count` elements of `iov`, of `total` bytes, in order, as Linux's
  * `fuse_dev_read` fills an iterator. The request's length or a negative
- * errno, as read(2) gives them. Called under the big kernel lock; it may
- * sleep.
+ * errno, as read(2) gives them. May sleep.
  */
 int32_t fuse_device_readv(struct fd_entry *e, const struct kernel_iovec *iov, int count,
                           uint32_t total);
@@ -53,8 +51,7 @@ int32_t fuse_device_readv(struct fd_entry *e, const struct kernel_iovec *iov, in
  * so does the splice. The request is in the pipe before it counts as
  * delivered, so a reply cannot overtake it, and the pipe holds a copy:
  * nothing in it refers to the request once the splice returns. The
- * request's length or a negative errno. Called under the big kernel lock;
- * it may sleep.
+ * request's length or a negative errno. May sleep.
  */
 int32_t fuse_device_splice_read(struct fd_entry *e, struct fd_entry *out, uint32_t len,
                                 int nonblock);
@@ -65,8 +62,7 @@ int32_t fuse_device_splice_read(struct fd_entry *e, struct fd_entry *out, uint32
  * already, as Linux's `fuse_dev_splice_write` takes it without waiting.
  * The bytes are copied out of the pipe and taken from it whatever the
  * reply's answer. `len`, or -EINVAL for a length outside a message or a
- * pipe that holds fewer bytes, -ENOMEM, or the reply's error. Called under
- * the big kernel lock.
+ * pipe that holds fewer bytes, -ENOMEM, or the reply's error.
  */
 int32_t fuse_device_splice_write(struct fd_entry *in, struct fd_entry *e, uint32_t len);
 
@@ -75,7 +71,7 @@ int32_t fuse_device_splice_write(struct fd_entry *in, struct fd_entry *e, uint32
  * file that passes through to a backing file, the description the daemon
  * registered it by, as Linux's `fuse_passthrough_mmap` maps the backing
  * file; NULL for any other descriptor. The file holds the description while
- * it is open. Under the big kernel lock.
+ * it is open.
  */
 struct open_file *fuse_map_backing(const struct fd_entry *e);
 
