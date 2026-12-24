@@ -513,6 +513,56 @@ void ext2_dir_hint_removed(struct ext2_mount *em, struct ext2_node *d, uint32_t 
     }
 }
 
+/* The records that a search goes past, in the block that its window has. */
+struct dir_skip {
+    const char *name; /* not one with this name, of */
+    uint32_t len;     /* so many bytes, 0 for none, */
+    uint32_t need;    /* nor one with so much room, 0 for none */
+    uint32_t prev;    /* the byte of the last record gone past, */
+    uint32_t most;    /* and the most room in any of them */
+};
+
+/**
+ * Go past records in the block of the window `w`, from byte `at` of the
+ * directory on, and return the byte of the first that the search `s` has to
+ * look at: one that may have its name or has the room it needs, one of no
+ * inode, or one that `ext2_dir_scan_in` would refuse and then reports; or the
+ * block's end. A search reads half a block's records on the way to a name, so
+ * they are judged here in one loop, without a copy of each, as in Linux's
+ * `ext4_search_dir` (fs/ext4/namei.c:1501).
+ */
+static uint32_t dir_skip(const struct ext2_mount *em, const struct ext2_window *w, uint32_t at,
+                         struct dir_skip *s)
+{
+    uint32_t in = at & (em->block_size - 1), start = at - in, ino, len, room, i;
+    const uint8_t *p;
+
+    while (in + 8 <= em->block_size) {
+        p = w->data + in;
+        ino = (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+        len = (uint32_t)p[4] | (uint32_t)p[5] << 8;
+        if (ino == 0 || ino > em->inodes || len % 4 || in + len > em->block_size ||
+            p[6] + 8u > len) {
+            break;
+        }
+        room = len - ((p[6] + 11u) & ~3u);
+        if (s->need && room >= s->need) {
+            break;
+        }
+        if (p[6] == s->len) {
+            for (i = s->len; i > 0 && p[7 + i] == (uint8_t)s->name[i - 1]; i--) {
+            }
+            if (i == 0) {
+                break;
+            }
+        }
+        s->most = room > s->most ? room : s->most;
+        s->prev = start + in;
+        in += len;
+    }
+    return start + in;
+}
+
 /** Search the block at `start` under the directory's lock. Return 1 with
  * the matching entry and its predecessor in `m`, 0 when absent, or -EIO.
  * Only a scan that reaches the end of the block can fill a summary, which
@@ -523,8 +573,14 @@ static int dir_find_block(struct ext2_mount *em, const struct ext2_node *d, stru
     struct ext2_scan *sc = &m->entry;
     struct ext2_room *room = m->room;
     struct ext2_dir_hint fresh;
-    uint32_t cursor = start, prev = start, most = 0, mark;
+    uint32_t cursor = start, mark;
     int fill = hint && dir_hint_worth(hint, m->epoch) != HINT_EXACT;
+    struct dir_skip skip;
+
+    skip.name = m->name;
+    skip.len = m->name ? (uint32_t)k_strlen(m->name) : 0;
+    skip.prev = start;
+    skip.most = 0;
 
     if (fill) {
         k_memset(&fresh, 0, sizeof(fresh));
@@ -541,10 +597,10 @@ static int dir_find_block(struct ext2_mount *em, const struct ext2_node *d, stru
         }
         if (m->name && sc->ino != 0 && ext2_names_equal(sc->name, m->name)) {
             m->at = here;
-            m->prev = prev;
+            m->prev = skip.prev;
             return 1;
         }
-        most = ext2_dirent_room(sc) > most ? ext2_dirent_room(sc) : most;
+        skip.most = ext2_dirent_room(sc) > skip.most ? ext2_dirent_room(sc) : skip.most;
         if (room && !room->found && ext2_dirent_room(sc) >= room->need) {
             room->found = 1;
             room->at = here;
@@ -556,12 +612,16 @@ static int dir_find_block(struct ext2_mount *em, const struct ext2_node *d, stru
         if (fill) {
             dir_hint_entry(&fresh, sc);
         }
-        prev = here;
+        skip.prev = here;
+        if (!fill && w->data && cursor - start < em->block_size) {
+            skip.need = room && !room->found ? room->need : 0;
+            cursor = dir_skip(em, w, cursor, &skip);
+        }
     } while (cursor - start < em->block_size);
     if (fill) {
         dir_hint_fill(em, hint, &fresh, m->epoch);
     } else if (hint && sleep_lock_held(&d->lock)) {
-        hint->room = (uint16_t)most;
+        hint->room = (uint16_t)skip.most;
     }
     return 0;
 }
