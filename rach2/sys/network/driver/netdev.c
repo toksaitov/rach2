@@ -839,14 +839,18 @@ static struct mutex counters_lock = {0, -1, 0, {0}, LOCKDEP_MAP_STATIC("netdev_c
 static struct mutex counters_lock = {0, -1, 0, {0}};
 #endif
 
+/** The driver's table is read once: `netdev_release` puts another in its place,
+ * which has no `counters`, before it waits for the caller's hold. */
 void netdev_counters(const struct netdev *nd, struct netdev_counters *out)
 {
+    const struct netdev_ops *ops = nd->ops;
+
     k_memset(out, 0, sizeof(*out));
-    if (!nd->ops->counters) {
+    if (!ops->counters) {
         return;
     }
     mutex_lock(&counters_lock);
-    if (!nd->ops->counters(nd->dev, out)) {
+    if (!ops->counters(nd->dev, out)) {
         k_memset(out, 0, sizeof(*out));
     }
     mutex_unlock(&counters_lock);
