@@ -92,13 +92,12 @@ void usb_serve_idle(void);
 void usb_poll(void);
 
 /**
- * Begin and end a call of a pass's that needs the big lock: into a class driver
- * of `usb_class_drivers`, which keeps its state under it, or to add an input
+ * Begin and end a call of a pass's that needs the big lock: to add an input
  * device or take one away. The call holds it, and the rest of a pass, a
- * keyboard's report among it, does without it. A pass makes such calls
- * one after another, none inside another, with no spinlock held and
- * interrupts on. usb/pump gives the longest hold, and the longest wait
- * before one.
+ * keyboard's report and a class driver's calls among it, does without it. A
+ * pass makes such calls one after another, none inside another, with no
+ * spinlock held and interrupts on. usb/pump gives the longest hold, and the
+ * longest wait before one.
  */
 void usb_call_begin(void);
 void usb_call_end(void);
