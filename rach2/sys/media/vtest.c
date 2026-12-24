@@ -468,8 +468,7 @@ static int32_t vt_store(void *obj, int arg, const char *buf, uint32_t len)
 
 void vtest_init(void)
 {
-    static const struct sysfs_attr connected = {
-        "connected", 0644u | SYSFS_SHOW_FREE | SYSFS_STORE_FREE, vt_show, vt_store};
+    static const struct sysfs_attr connected = {"connected", 0644u, vt_show, vt_store};
     int h;
 
     if (!kcmdline_param_bool("rach2.vtest", 0)) {

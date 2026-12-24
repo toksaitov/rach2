@@ -1483,7 +1483,7 @@ static long sys_bpf(isr_params_t *params)
     }
 }
 
-static const struct syscall_def bpf_def = {"bpf", NR_BPF_I386, NR_BPF_X86_64, sys_bpf, NULL, 1};
+static const struct syscall_def bpf_def = {"bpf", NR_BPF_I386, NR_BPF_X86_64, sys_bpf, NULL};
 
 /** Register bpf(2), the groups' program lists and the device policy. */
 void device_bpf_start(void)

@@ -300,8 +300,8 @@ static void aux_devno(char *out, uint32_t cap, uint32_t minor)
  */
 static int32_t aux_dev_add(struct intel_dp *dp)
 {
-    static const struct sysfs_attr attrs[] = {{"dev", 0444u | SYSFS_SHOW_FREE, aux_show, NULL},
-                                              {"name", 0444u | SYSFS_SHOW_FREE, aux_show, NULL}};
+    static const struct sysfs_attr attrs[] = {{"dev", 0444u, aux_show, NULL},
+                                              {"name", 0444u, aux_show, NULL}};
     int parent = drm_sysfs_connector_dir(dp->connector);
     struct aux_dev *a = NULL;
     uint32_t i, minor;

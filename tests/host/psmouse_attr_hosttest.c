@@ -1263,7 +1263,7 @@ static void plain_rows(void)
               file_of(1, "resolution") && file_of(1, "resetafter") && file_of(1, "resync_time") &&
               n_files == 5);
     CHECK("each mode 0644 with a show and a store",
-          file_of(1, "rate")->attr.mode == (0644u | SYSFS_SHOW_FREE | SYSFS_STORE_OWN) &&
+          file_of(1, "rate")->attr.mode == (0644u | SYSFS_STORE_OWN) &&
               file_of(1, "rate")->attr.show && file_of(1, "rate")->attr.store);
     n_took = 0;
     CHECK("protocol reads PS/2", reads(1, "protocol", "PS/2\n"));

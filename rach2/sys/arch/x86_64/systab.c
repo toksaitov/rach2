@@ -124,19 +124,6 @@ static long sys_rach2_ping(isr_params_t *params)
     return sys_socketcall(params);
 }
 
-/** Mark the native accept wrapper unlocked, the ping, whose echoes the
- * network's locks cover, arch_prctl, which reads and sets registers and
- * words of the calling thread alone, and sync_file_range, whose i386 form is
- * another handler, and register the call gate. */
-static void register_dispatch(void (*dispatch)(isr_params_t *))
-{
-    syscall_unlock(SYSCALL_ABI_NATIVE, sys_accept_noflags);
-    syscall_unlock(SYSCALL_ABI_NATIVE, sys_rach2_ping);
-    syscall_unlock(SYSCALL_ABI_NATIVE, sys_arch_prctl);
-    syscall_unlock(SYSCALL_ABI_NATIVE, sys_sync_file_range);
-    register_isr_handler(SYSCALL_VECTOR, dispatch, "syscall");
-}
-
 /** `syscall_entry` gives its frame the vector SYSCALL_VECTOR, though no
  * gate has it, and calls `_isr_router`, which runs the handler registered
  * on that vector here, `dispatch`. */
@@ -454,5 +441,5 @@ void arch_syscall_init(syscall_fn_t *table, void (*dispatch)(isr_params_t *param
     table[SYS_EPOLL_PWAIT2] = sys_epoll_pwait2;
     table[SYS_RACH2_PING] = sys_rach2_ping;
 
-    register_dispatch(dispatch);
+    register_isr_handler(SYSCALL_VECTOR, dispatch, "syscall");
 }

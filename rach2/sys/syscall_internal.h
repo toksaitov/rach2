@@ -23,16 +23,14 @@ extern volatile uint32_t fb_owner_pid;
  * clears the slot with `fd_free_after`, and reads nothing of the description
  * through `e`. The close, the dup2 replacement of an open target, the execve
  * CLOEXEC sweep and the release of a table by its last sharer come here.
- * Nothing when `e` is NULL. Takes the big lock where the release needs it.
- * May sleep.
+ * Nothing when `e` is NULL. May sleep.
  */
 void fd_release_backing(fd_entry_t *e);
 
 /** Close `e`, the entry of descriptor `fd` of `table`, which the caller has
  * marked closing and releasing, at the end of the table: flush it, drop the
  * table's record locks on its file, release what it holds and free its slot,
- * as a close does. Takes the big lock itself where an object needs it. May
- * sleep. */
+ * as a close does. May sleep. */
 void fd_end(fd_table_t *table, int fd, fd_entry_t *e);
 
 /**
@@ -483,8 +481,10 @@ long sys_readahead(isr_params_t *params);
  * them. The file's owner, or a privileged caller, sets the flags; the
  * immutable and append-only flags, which the VFS enforces, only a privileged
  * caller changes, as CAP_LINUX_IMMUTABLE does on Linux, and another caller is
- * -EPERM. The type answers a flag it does not keep: ext2 drops it, and tmpfs
- * answers -EOPNOTSUPP.
+ * -EPERM. The flags are read, judged and stored in one hold of the file's
+ * lock, as in Linux's vfs_fileattr_set, so that an owner's call never puts back
+ * flags from before a privileged caller's. The type answers a flag it does not
+ * keep: ext2 drops it, and tmpfs answers -EOPNOTSUPP.
  */
 int32_t fs_flags_ioctl(fd_entry_t *entry, uint32_t request, uintptr_t arg, int *handled);
 
@@ -625,8 +625,8 @@ int32_t stream_readv(fd_entry_t *entry, const struct kernel_iovec *iov, uint32_t
 int32_t stream_writev(fd_entry_t *entry, const struct kernel_iovec *iov, uint32_t count, int flags);
 
 /** Whether `e`, NULL for none, is a descriptor of a socket of the network, a
- * stream, datagram, raw, packet or netlink one, whose calls and last close run
- * without the big lock and take it where they reach what it guards. */
+ * stream, datagram, raw, packet or netlink one, whose calls and last close
+ * take the network's own locks. */
 int fd_net_unlocked(const fd_entry_t *e);
 
 /* The flags of a receive that leaves what it reads queued, and of a send or a
@@ -1227,9 +1227,9 @@ int32_t munmap_shm(uintptr_t addr, const struct shmem *sh, size_t size);
 
 /** How many attachments the pages `sh` have, each address space's regions
  * that map them from the start counted once however many threads share it.
- * Called under the big lock; each space's regions are read under their
- * lock, and a wait for one lets the big lock go, so the caller holds what
- * it reads `sh` from across the call (`shm_nattch`, ipc/sysv.c). */
+ * Each space's regions are read under their lock, for which it may sleep,
+ * so the caller holds what it reads `sh` from across the call
+ * (`shm_nattch`, ipc/sysv.c). */
 uint32_t shm_attaches(const struct shmem *sh);
 
 /* The handlers syscall.c defines for the table (arch/<arch>/systab.c): the

@@ -8647,9 +8647,24 @@ long sys_fadvise64(isr_params_t *params)
 #define FS_IOC_SETFLAGS   (0x40006602u | FS_IOC_LONG)
 #define FS_IOC_GETVERSION (0x80007601u | FS_IOC_LONG)
 
+/** Whether the caller may give the file with the attributes `st` the flags
+ * `want`, as `fs_flags_ioctl` says: 0 or -EPERM. */
+static int fs_flags_rule(const struct vfs_stat *st, uint32_t want)
+{
+    if (!proc_capable(current_proc, CAP_FOWNER) && current_fsuid() != st->uid) {
+        return -EPERM;
+    }
+    if (((want ^ st->flags) & (VFS_FL_IMMUTABLE | VFS_FL_APPEND)) &&
+        !proc_capable(current_proc, CAP_LINUX_IMMUTABLE)) {
+        return -EPERM;
+    }
+    return 0;
+}
+
 int32_t fs_flags_ioctl(fd_entry_t *entry, uint32_t request, uintptr_t arg, int *handled)
 {
     struct vfs_stat st;
+    struct vfs_ref ref;
     uint32_t want;
     int rc;
 
@@ -8672,15 +8687,19 @@ int32_t fs_flags_ioctl(fd_entry_t *entry, uint32_t request, uintptr_t arg, int *
     if (copy_from_user(&want, (const void __user *)arg, sizeof(want)) != 0) {
         return -EFAULT;
     }
-    if (!proc_capable(current_proc, CAP_FOWNER) && current_fsuid() != st.uid) {
-        return -EPERM;
+    ref.mnt = entry->ofd->vmnt;
+    ref.node = entry->ofd->vnode;
+    vfs_node_lock(&ref);
+    rc = vfs_getattr(ref.mnt, ref.node, &st);
+    if (rc == 0) {
+        rc = fs_flags_rule(&st, want);
     }
-    if (((want ^ st.flags) & (VFS_FL_IMMUTABLE | VFS_FL_APPEND)) &&
-        !proc_capable(current_proc, CAP_LINUX_IMMUTABLE)) {
-        return -EPERM;
+    if (rc == 0) {
+        st.flags = want;
+        rc = vfs_setattr(ref.mnt, ref.node, VFS_SET_FLAGS, &st);
     }
-    st.flags = want;
-    return vfs_setattr(entry->ofd->vmnt, entry->ofd->vnode, VFS_SET_FLAGS, &st);
+    vfs_node_unlock(&ref);
+    return rc;
 }
 
 /* The requests of cp --reflink and of other programs that share a file's

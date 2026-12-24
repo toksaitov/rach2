@@ -916,13 +916,13 @@ static long sys_mount_setattr(isr_params_t *params)
 void mountapi_start(void)
 {
     static const struct syscall_def calls[] = {
-        {"open_tree", 428, 428, sys_open_tree, NULL, 1},
-        {"move_mount", 429, 429, sys_move_mount, NULL, 1},
-        {"fsopen", 430, 430, sys_fsopen, NULL, 1},
-        {"fsconfig", 431, 431, sys_fsconfig, NULL, 1},
-        {"fsmount", 432, 432, sys_fsmount, NULL, 1},
-        {"fspick", 433, 433, sys_fspick, NULL, 1},
-        {"mount_setattr", 442, 442, sys_mount_setattr, NULL, 1}};
+        {"open_tree", 428, 428, sys_open_tree, NULL},
+        {"move_mount", 429, 429, sys_move_mount, NULL},
+        {"fsopen", 430, 430, sys_fsopen, NULL},
+        {"fsconfig", 431, 431, sys_fsconfig, NULL},
+        {"fsmount", 432, 432, sys_fsmount, NULL},
+        {"fspick", 433, 433, sys_fspick, NULL},
+        {"mount_setattr", 442, 442, sys_mount_setattr, NULL}};
     uint32_t i;
 
     for (i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {

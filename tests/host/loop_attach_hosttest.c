@@ -490,8 +490,8 @@ static void relocation_row(void)
     check(loop && loop->read(loop, 0, 1, output) == 0 && memcmp(output, payload, 512) == 0,
           "loop read avoids the reused old extent");
     k_memset(output, 0x55, sizeof(output));
-    check(loop && loop->write(loop, 0, 1, output) == 0, "loop writes the relocated image");
-    check(loops[0].in_flight == 0, "and no write is left counted in flight");
+    check(loop && loop->write(loop, 0, 1, output) == 0 && loops[0].in_flight == 0,
+          "loop writes the relocated image and ends its transfer");
     check(vfs_read(&mount, reused, output, 512, 0) == 512 && memcmp(output, replacement, 512) == 0,
           "loop write preserves the replacement file");
     check(loop_detach(0) == 0 && !depth && !opened && !refs && !active,

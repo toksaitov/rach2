@@ -20,24 +20,20 @@
  * length are refused, so the image does not move under the file system
  * mounted on the device.
  *
- * The block layer calls the device without the big lock. A transfer reads the
- * attachment and counts itself in flight under `loop_lock`, and a detach or a
- * release unpublishes the device under it only when no transfer is in flight.
- * Linux's loop checks `lo_state` in `loop_queue_rq`
- * (drivers/block/loop.c:1815-1825); its `loop_clr_fd` only marks the device
- * `LO_FLAGS_AUTOCLEAR`, and `Lo_rundown` as well for a sole opener
- * (loop.c:1187-1189); with other openers the device stays `Lo_bound` until
- * `lo_release`, at the last close, marks it `Lo_rundown` and lets the file go
- * (loop.c:1707-1715), when no I/O can be in flight. Here a detach does it at
- * once and answers `EBUSY` while a transfer is in flight. The transfer then
- * runs in the caller, which is this device's worker, where Linux's runs on its
- * work queue (loop.c:776-869), and takes the big lock for the file system under
- * it as a descriptor's call does: for a write and a sync unless the type writes
- * without it (`writes_unlocked`), and for a read unless it reads without it
- * (`reads_unlocked`).
+ * A transfer reads the attachment and counts itself in flight under
+ * `loop_lock`, and a detach or a release unpublishes the device under it only
+ * when no transfer is in flight. Linux's loop checks `lo_state` in
+ * `loop_queue_rq` (drivers/block/loop.c:1815-1825); its `loop_clr_fd` only
+ * marks the device `LO_FLAGS_AUTOCLEAR`, and `Lo_rundown` as well for a sole
+ * opener (loop.c:1187-1189); with other openers the device stays `Lo_bound`
+ * until `lo_release`, at the last close, marks it `Lo_rundown` and lets the
+ * file go (loop.c:1707-1715), when no I/O can be in flight. Here a detach does
+ * it at once and answers `EBUSY` while a transfer is in flight. The transfer
+ * then runs in the caller, which is this device's worker, where Linux's runs on
+ * its work queue (loop.c:776-869), under the locks of the file system the file
+ * is on.
  *
- * Attaching and detaching take that lock for the open and the close of such a
- * file alone. Each step of them that decides something is one hold of
+ * Each step of attaching and detaching that decides something is one hold of
  * `loop_lock`, where Linux holds `lo_mutex` (loop.c:77) across them, and what
  * sleeps, the sync of a detach's buffers and the close of the file among it,
  * runs with no lock held: the close may end the last mount of another loop
@@ -61,7 +57,6 @@
 #include "../lib/spinlock.h"
 #include "../mm/usercopy.h"
 #include "../proc/process.h"
-#include "../proc/smp.h"
 
 struct loop_device {
     block_device_t dev; /* first: a device pointer is a loop pointer */
@@ -211,16 +206,10 @@ static void loop_end(struct loop_device *loop, const struct loop_file *f, int wr
 }
 
 /**
- * Enter the file system under `mnt` for a transfer: count it in the caller's
+ * Enter the file system a transfer's file is on: count it in the caller's
  * `device_io`, so that a SIGKILL pending for the caller does not end the
  * transfer's write there and the name cache's deferred puts are not run by the
- * write's unlock of the file (`dcache_drain`), and take the big lock as a
- * descriptor's call does (`file_read_lock`, `file_vfs_writes_unlocked`,
- * syscall_fs.c), for a read (`read`) only when the type does not read without
- * it, and for a write or a sync only when it does not write without it, under
- * the file's own lock, which orders the writes of either. Returns 1 when it
- * took the lock, which `loop_fs_exit` gives back, and 0 when the caller holds
- * it already or the transfer needs none.
+ * write's unlock of the file (`dcache_drain`).
  *
  * The transfer runs in whatever thread reached the device: one that writes
  * back the cache of the file system on the device as it dies, from its exit
@@ -230,26 +219,16 @@ static void loop_end(struct loop_device *loop, const struct loop_file *f, int wr
  * caller's signal is a failed write of the device, which the file system
  * above it records and answers by going read-only.
  */
-static int loop_fs_enter(const struct vfs_mount *mnt, int read)
+static void loop_fs_enter(void)
 {
-    const struct vfs_type *type = vfs_mount_base(mnt)->type;
-
     if (current_proc) {
         current_proc->device_io++;
     }
-    if (bkl_held() || (read ? type->reads_unlocked : type->writes_unlocked)) {
-        return 0;
-    }
-    bkl_enter();
-    return 1;
 }
 
-/** Give back what `loop_fs_enter` took. */
-static void loop_fs_exit(int big)
+/** End what `loop_fs_enter` began. */
+static void loop_fs_exit(void)
 {
-    if (big) {
-        bkl_exit();
-    }
     if (current_proc) {
         current_proc->device_io--;
     }
@@ -292,14 +271,13 @@ static int loop_read(block_device_t *device, uint64_t lba, uint32_t count, void 
     uint32_t bytes = count * BLOCK_SECTOR_SIZE;
     struct loop_file f;
     int32_t got;
-    int big;
 
     if (!loop_count_ok(count) || loop_begin(loop, lba, count, &f) != 0) {
         return -EIO;
     }
-    big = loop_fs_enter(f.mnt, 1);
+    loop_fs_enter();
     got = vfs_read(f.mnt, f.handle, buffer, bytes, lba * BLOCK_SECTOR_SIZE);
-    loop_fs_exit(big);
+    loop_fs_exit();
     loop_end(loop, &f, 0, 0);
     if (got < 0 || (uint32_t)got != bytes) {
         klog(KLOG_WARN, "loop", "read: loop%d: sector %u: short by %d", loop->index, (uint32_t)lba,
@@ -321,7 +299,6 @@ static int loop_write(block_device_t *device, uint64_t lba, uint32_t count, cons
     struct loop_file f;
     struct vfs_ref file;
     int32_t wrote;
-    int big;
 
     if (!loop_count_ok(count) || loop_begin(loop, lba, count, &f) != 0) {
         return -EIO;
@@ -330,7 +307,7 @@ static int loop_write(block_device_t *device, uint64_t lba, uint32_t count, cons
         loop_end(loop, &f, 0, 0);
         return -EROFS;
     }
-    big = loop_fs_enter(f.mnt, 0);
+    loop_fs_enter();
     file.mnt = f.mnt;
     file.node = f.node;
     vfs_node_lock(&file);
@@ -339,7 +316,7 @@ static int loop_write(block_device_t *device, uint64_t lba, uint32_t count, cons
         filemap_disk_written(f.mnt, f.ino, lba * BLOCK_SECTOR_SIZE, buffer, (uint32_t)wrote);
     }
     vfs_node_unlock(&file);
-    loop_fs_exit(big);
+    loop_fs_exit();
     loop_end(loop, &f, 1, 0);
     if (wrote < 0 || (uint32_t)wrote != bytes) {
         klog(KLOG_WARN, "loop", "write: loop%d: sector %u: short by %d", loop->index, (uint32_t)lba,
@@ -358,15 +335,15 @@ static int loop_flush(block_device_t *device, struct block_request *request)
 {
     struct loop_device *loop = loop_of(device);
     struct loop_file f;
-    int big, rc;
+    int rc;
 
     (void)request;
     if (loop_begin(loop, 0, 0, &f) != 0) {
         return -EIO;
     }
-    big = loop_fs_enter(f.mnt, 0);
+    loop_fs_enter();
     rc = vfs_fsync(f.mnt, f.handle, &loop->wb_seen);
-    loop_fs_exit(big);
+    loop_fs_exit();
     loop_end(loop, &f, 0, rc == 0);
     return rc == 0 ? 0 : -EIO;
 }
@@ -430,39 +407,13 @@ int loop_backs(struct vfs_mount *mnt, void *node)
     return backs;
 }
 
-/** Take the big lock for the opening or the close of a file of `mnt`, unless
- * the caller has it or the type opens and closes one without it: whether this
- * took it, for `loop_file_unlock`. */
-static int loop_file_lock(const struct vfs_mount *mnt)
-{
-    const struct vfs_type *type = vfs_mount_base(mnt)->type;
-
-    if (bkl_held() || (type->writes_unlocked && type->ends_unlocked)) {
-        return 0;
-    }
-    bkl_enter();
-    return 1;
-}
-
-/** Give back what `loop_file_lock` took. */
-static void loop_file_unlock(int big)
-{
-    if (big) {
-        bkl_exit();
-    }
-}
-
 /** Close the file `node` of `mnt`, open as `handle` with the reservation `wres`
  * or NULL, that an attachment had. The mount may be the last of a volume that
- * is detached already, which then ends here. May sleep; no lock is held but the
- * big one. */
+ * is detached already, which then ends here. May sleep; no lock is held. */
 static void loop_file_close(struct vfs_mount *mnt, void *node, void *handle, struct open_file *wres)
 {
-    int big = loop_file_lock(mnt);
-
     fd_ofd_unref(wres);
     vfs_desc_close(mnt, node, handle);
-    loop_file_unlock(big);
 }
 
 /**
@@ -1295,11 +1246,9 @@ int loop_info_flags(const uint8_t *info, uint32_t *flags)
 int loop_attach_file(int index, const struct open_file *ofd, const char *path, int writable,
                      uint32_t flags)
 {
-    int big = ofd->vmnt ? loop_file_lock(ofd->vmnt) : 0;
     int rc = loop_attach_from(index, path, ofd, writable && !(flags & LO_FLAGS_READ_ONLY),
                               (flags & LO_FLAGS_AUTOCLEAR) != 0);
 
-    loop_file_unlock(big);
     return rc < 0 ? rc : 0;
 }
 
