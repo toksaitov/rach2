@@ -1241,59 +1241,84 @@ static void leaves_rows(void)
     leaves_new = 0;
 }
 
-/** Changes on a volume without a free block: what needs one is refused after
- * one wait for a commit, with everything as it was, and what needs none is
- * made. */
+/** Fill the mounted volume with a file, and with `held` take its last block
+ * from it, which nobody gets before a commit. */
+static void volume_fill(int held, const char *what)
+{
+    static uint8_t fill[1024];
+    struct ext2_node *n;
+    void *node = 0;
+    uint64_t end = 0;
+    int rc, got = 0;
+
+    OPS->lock_node(&mnt, mnt.root);
+    rc = OPS->create(&mnt, mnt.root, "fill", 0600, &node);
+    OPS->unlock_node(&mnt, mnt.root);
+    n = node;
+    if (n) {
+        OPS->lock_node(&mnt, n);
+        while ((got = OPS->write(&mnt, &n->file_handle, fill, sizeof(fill), end)) > 0) {
+            end += (uint32_t)got;
+        }
+        tx_holds = held;
+        rc = held ? OPS->truncate(&mnt, &n->file_handle, end - sizeof(fill), 1) : 0;
+        OPS->unlock_node(&mnt, n);
+        ext2_put(&mnt, n);
+    }
+    check(rc == 0 && got == -ENOSPC, "%s: the volume did not fill: %d", what, rc);
+}
+
+/** Make the change of row `r` on a full volume, or with `held` on one whose
+ * only block waits for a commit. A change that needs a block, for which the
+ * answer is 1, is refused, with everything as it was, or made after one wait;
+ * any other is made at once. */
+static int full_run(const uint8_t *made, const struct model *first, const struct row *r, int held,
+                    int needs)
+{
+    struct model m = *first, was, after;
+    int want, rc, i;
+
+    base_mount(made, 1, r->what);
+    row_begin(&m, r);
+    volume_fill(held, r->what);
+    was = m;
+    tx_waits = 0;
+    shots_of = 1;
+    rc = change_make(&m, &r->o, &want, &after);
+    shots_of = tx_holds = 0;
+    check(held ? rc == 0 && tx_waits == needs : (rc == 0 || rc == -ENOSPC) && tx_waits == 0,
+          "%s, %d blocks held back: %d after %d waits", r->what, held, rc, tx_waits);
+    check(!(em->state & EXT2_ERROR_FS), "%s: damage: %.160s", r->what, records);
+    driver_is(&m, r->what);
+    volume_unmount();
+    (void)volume_is(disk, &m, r->what, "on a full volume");
+    (void)sound(disk, r->what);
+    for (i = 0; i < shots_waited; i++) {
+        (void)volume_is(shots[i].bytes, &was, r->what, "before the wait");
+    }
+    for (; i < shot_count; i++) {
+        (void)volume_is(shots[i].bytes, &m, r->what, "after a stop");
+        recovered(shots[i].bytes, r->what);
+    }
+    shots_clear();
+    return rc != 0;
+}
+
+/** Changes on a volume without a free block, and with one that a commit gives
+ * back. A block of its own changes in place; else the change takes one. */
 static void full_rows(void)
 {
     struct model first;
     uint8_t *made = base_make(1024, mib_of(1024), &first);
-    static uint8_t fill[4096];
-    int i;
+    int i, refused = 0;
 
     for (i = 0; i < ROWS; i++) {
-        const struct row *r = &rows[i];
-        struct model m = first, after;
-        struct ext2_node *n;
-        void *node = 0;
-        int want, rc, needs;
-        uint64_t end = 0;
+        int needs = full_run(made, &first, &rows[i], 0, 0);
 
-        base_mount(made, 1, r->what);
-        row_begin(&m, r);
-        OPS->lock_node(&mnt, mnt.root);
-        rc = OPS->create(&mnt, mnt.root, "fill", 0600, &node);
-        OPS->unlock_node(&mnt, mnt.root);
-        n = node;
-        want = 0;
-        if (n) {
-            OPS->lock_node(&mnt, n);
-            while ((want = OPS->write(&mnt, &n->file_handle, fill, sizeof(fill), end)) > 0) {
-                end += (uint32_t)want;
-            }
-            OPS->unlock_node(&mnt, n);
-        }
-        check(rc == 0 && want == -ENOSPC, "%s: the volume did not fill: %d", r->what, rc);
-        if (n) {
-            ext2_put(&mnt, n);
-        }
-        tx_waits = 0;
-        shots_of = 1;
-        rc = change_make(&m, &r->o, &want, &after);
-        shots_of = 0;
-        /* A block of its own changes in place, and else the change takes
-         * one. */
-        needs = taken(&after.f[r->o.f], OUTSIDE, -1) != 0 && r->handles &&
-                (taken(&m.f[r->o.f], OUTSIDE, -1) == 0 || r->o.f == SHARER || r->o.f == OTHER);
-        check(rc == 0 || (rc == -ENOSPC && needs), "%s: %d on a full volume", r->what, rc);
-        check(tx_waits == (rc != 0), "%s: %d waits", r->what, tx_waits);
-        check(!(em->state & EXT2_ERROR_FS), "%s: damage: %.160s", r->what, records);
-        driver_is(&m, r->what);
-        volume_unmount();
-        (void)volume_is(disk, &m, r->what, "on a full volume");
-        (void)sound(disk, r->what);
-        shots_judge(&m, r->what);
+        (void)full_run(made, &first, &rows[i], 1, needs);
+        refused += needs;
     }
+    check(refused > 8 && refused < ROWS - 8, "%d changes needed a block", refused);
     free(made);
 }
 

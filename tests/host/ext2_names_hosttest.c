@@ -831,19 +831,29 @@ static struct tree tree_first(uint8_t *v)
     return t;
 }
 
-/** Give the root and the big directory a default ACL of five entries, which
- * every file made there takes, without a journal. */
-static void acls_give(const struct tree *t)
-{
-    static const uint8_t acl[] = {2,  0, 0, 0,                      /* the version */
-                                  1,  0, 7, 0, 255, 255, 255, 255,  /* the owner */
-                                  2,  0, 6, 0, 232, 3,   0,   0,    /* user 1000 */
-                                  4,  0, 5, 0, 255, 255, 255, 255,  /* the group */
-                                  16, 0, 7, 0, 255, 255, 255, 255,  /* the mask */
-                                  32, 0, 5, 0, 255, 255, 255, 255}; /* the others */
-    struct vfs_xattr set = {VFS_XATTR_SET, "system.posix_acl_default", (void *)acl, sizeof(acl), 0};
-    int x;
+/* The ACLs that the directories may have: one that fits the inode of a file
+ * made there, or one with so many users that it takes a block. */
+enum { ACLS_NONE, ACLS_SHORT, ACLS_LONG };
 
+/** Give the root and the big directory a default ACL of one user or, for
+ * ACLS_LONG, twelve, which every file made there takes, without a journal. */
+static void acls_give(const struct tree *t, int acls)
+{
+    /* The rights and the tag of the owner, a user, the group, the mask and the
+     * others. */
+    static const uint32_t entry[] = {0x70001, 0x60002, 0x50004, 0x70010, 0x50020};
+    static uint8_t acl[4 + 8 * 16];
+    struct vfs_xattr set = {VFS_XATTR_SET, "system.posix_acl_default", acl, 0, 0};
+    int x, users = acls == ACLS_LONG ? 12 : 1;
+
+    wr32(acl, 2); /* the version */
+    for (x = 0; x < users + 4; x++) {
+        int k = x == 0 ? 0 : x <= users ? 1 : x - users + 1;
+
+        wr32(acl + 4 + x * 8, entry[k]);
+        wr32(acl + 8 + x * 8, k == 1 ? 999u + (uint32_t)x : ~0u);
+    }
+    set.size = 4 + 8 * ((uint32_t)users + 4);
     em->journal = 0;
     for (x = ROOT; x <= BIG; x++) {
         struct ext2_node *n = node_of(t, x);
@@ -962,7 +972,7 @@ static void row_begin(const uint8_t *made, struct tree *t, const struct row *r, 
 
     check(rc == 0, "%s: the mount: %d", r->what, rc);
     if (acls) {
-        acls_give(t);
+        acls_give(t, acls);
     }
     for (i = 0; i < FIRST && r->first[i].what != O_NONE; i++) {
         if (r->first[i].what >= O_OPEN) {
@@ -1084,7 +1094,8 @@ static void large_rows(void)
 /** Every change with the ACLs that a new file takes from its directory. */
 static void acls_rows(void)
 {
-    rows_run(1024, "^orphan_file", 0, 1, 0);
+    rows_run(1024, "^orphan_file", 0, ACLS_SHORT, 0);
+    rows_run(1024, "^orphan_file", 0, ACLS_LONG, 0);
 }
 
 /** Every change with an orphan file. */
@@ -1180,7 +1191,7 @@ static void load_run(uint8_t *made, uint32_t seed, int acls)
     rc = volume_mount(made, 1);
     check(rc == 0, "%s: the mount: %d", what, rc);
     if (acls) {
-        acls_give(&t);
+        acls_give(&t, acls);
     }
     tx_watch = disk_copy();
     tx_loose = 0;
@@ -1220,7 +1231,8 @@ static void load_run(uint8_t *made, uint32_t seed, int acls)
     shots_clear();
 }
 
-/** Loads on both sizes of blocks, with ACLs and without. */
+/** Loads on both sizes of blocks, without ACLs, with short and with long
+ * ones. */
 static void load_rows(void)
 {
     uint8_t *made;
@@ -1228,12 +1240,12 @@ static void load_rows(void)
 
     made = volume_make(1024, "^orphan_file", 0, SMALL);
     for (seed = 1; seed <= 8; seed++) {
-        load_run(made, seed, seed % 2 == 0);
+        load_run(made, seed, (int)(seed % 3));
     }
     free(made);
     made = volume_make(4096, "orphan_file", 2, LARGE);
     for (; seed <= 14; seed++) {
-        load_run(made, seed, seed % 2 == 0);
+        load_run(made, seed, (int)(seed % 3));
     }
     free(made);
 }
@@ -1303,20 +1315,61 @@ static void ballast_give(uint8_t *v)
     }
 }
 
+/** Release the last `count` blocks of the ballast in a handle of the mounted
+ * volume, for the commit that will give them back. */
+static void ballast_release(int count)
+{
+    struct ext2_tx tx_of;
+    int rc = 0;
+
+    tx_holds = 1;
+    check(ext2_tx_begin(em, &tx_of, 4, 0) == 0, "no handle for the ballast");
+    while (rc == 0 && count-- > 0) {
+        rc = ext2_block_free(em, 0, ballast[--ballasts], 1, 0);
+    }
+    ext2_tx_end(&tx_of);
+    check(rc == 0, "the ballast stays: %d", rc);
+}
+
+/** Judge the copies made before the wait for a commit, which have the tree `t`
+ * still, and forget them. */
+static void shots_early(const struct tree *t, const char *what)
+{
+    struct tree left = tree_stopped(t);
+    int i, n = shots_waited;
+
+    for (i = 0; i < n; i++) {
+        recovered(shots[i].bytes, what);
+        (void)tree_is(disk, &left, 0, what, "before the wait");
+        free(shots[i].bytes);
+    }
+    for (; i < shot_count; i++) {
+        shots[i - n] = shots[i];
+    }
+    shot_count -= n;
+    shots_waited = 0;
+}
+
+/* The blocks that `full_run` gives back with `held`: more than a change
+ * takes. */
+#define HELD 12
+
 /** Run row `r` with `keep` free blocks, `apart` groups from each other or side
- * by side for 0: it is done whole, or it is refused with ENOSPC, after one wait
- * for a commit, and the tree is as it was. The blocks its handle changed, or 0
- * when it was refused. */
+ * by side for 0: it is done whole, or it is refused with ENOSPC and the tree is
+ * as it was. With `held` HELD more blocks are free once a commit has been
+ * waited for: it is done, after one wait, or none if it needs no block. The
+ * blocks its handle changed, or 0 when it was refused or had to wait. */
 static uint32_t full_run(const uint8_t *made, const struct row *r, int keep, uint32_t apart,
-                         int acls)
+                         int acls, int held)
 {
     uint8_t *v = memory(disk_bytes);
     struct tree t, after, before;
     char what[100];
     uint32_t used;
-    int want, rc, i;
+    int want, rc, i, waits;
 
-    snprintf(what, sizeof(what), "%s, %d blocks free", r->what, keep);
+    snprintf(what, sizeof(what), "%s, %d blocks free, %d held back", r->what, keep,
+             held ? HELD : 0);
     memcpy(v, made, disk_bytes);
     t = tree_first(v);
     row_begin(made, &t, r, acls);
@@ -1329,15 +1382,20 @@ static uint32_t full_run(const uint8_t *made, const struct row *r, int keep, uin
     ballast_take(v, keep, apart);
     rc = volume_mount(v, 1);
     check(rc == 0, "%s: the mount: %d", what, rc);
-    mnt.sb_posixacl = acls;
+    mnt.sb_posixacl = acls != ACLS_NONE;
+    if (held) {
+        ballast_release(HELD);
+    }
+    before = t;
     tx_watch = disk_copy();
     tx_loose = tx_waits = 0;
     shots_of = 1;
     rc = change_make(&t, &r->o, &want, &after);
-    shots_of = 0;
+    shots_of = tx_holds = 0;
+    waits = tx_waits;
     used = shot_count > 0 ? shots[0].used : 1;
-    check(rc == want || rc == -ENOSPC, "%s: %d", what, rc);
-    check(tx_waits == (rc == -ENOSPC), "%s: %d waits", what, tx_waits);
+    check(rc == want || (rc == -ENOSPC && !held), "%s: %d", what, rc);
+    check(waits == 0 || (held && waits == 1), "%s: %d waits", what, waits);
     check(tx_loose == 0, "%s: %d blocks changed outside a handle", what, tx_loose);
     free(tx_watch);
     tx_watch = 0;
@@ -1350,9 +1408,10 @@ static uint32_t full_run(const uint8_t *made, const struct row *r, int keep, uin
     for (i = 0; i < shot_count; i++) {
         ballast_give(shots[i].bytes);
     }
+    shots_early(&before, what);
     shots_judge(&after, what);
     free(v);
-    return rc == 0 ? used : 0;
+    return rc == 0 && waits == 0 ? used : 0;
 }
 
 /** Whether row `r` needs no open file, which a new mount has not. */
@@ -1374,14 +1433,17 @@ static void full_rows(void)
 
     for (block = 1024; block <= 4096; block *= 4) {
         uint8_t *made = volume_make(block, "^orphan_file", 0, block == 1024 ? SMALL : LARGE);
+        int acls = block == 1024 ? ACLS_LONG : 0;
 
         for (i = 0; i < ROWS; i++) {
             if (!row_closed(&rows[i])) {
                 continue;
             }
-            for (keep = 0; !full_run(made, &rows[i], keep, 0, block == 1024) && keep < 12; keep++) {
+            for (keep = 0; !full_run(made, &rows[i], keep, 0, acls, 0) && keep < 12; keep++) {
             }
             check(keep < 12, "%s: never done", rows[i].what);
+            check((full_run(made, &rows[i], 0, 0, acls, 1) == 0) == (keep > 0),
+                  "%s: a wait with nothing to wait for, or none", rows[i].what);
             most = keep > most ? keep : most;
         }
         free(made);
@@ -1403,7 +1465,7 @@ static void apart_run(int acls)
     made = volume_make(1024, "^orphan_file,^resize_inode", 0, 32);
     group_blocks = 0;
     for (i = 0; i < ROWS; i++) {
-        uint32_t used = row_closed(&rows[i]) ? full_run(made, &rows[i], 14, 9, acls) : 1;
+        uint32_t used = row_closed(&rows[i]) ? full_run(made, &rows[i], 14, 9, acls, 0) : 1;
 
         check(used > 0, "%s: not done", rows[i].what);
         if (loud && row_closed(&rows[i])) {
@@ -1427,7 +1489,7 @@ static void apart_rows(void)
 /** And with them. */
 static void apart2_rows(void)
 {
-    apart_run(1);
+    apart_run(ACLS_LONG);
 }
 
 /* ---- faults ---- */

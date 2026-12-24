@@ -326,13 +326,14 @@ static void names_end(struct ext2_mount *em)
 }
 
 /** Whether a change of names or attributes that answered `rc` is made once
- * more: it found no room on a volume with a journal, where nothing freed since
- * the last commit is given out before it. That commit is waited for the first
- * time, which `*tries` counts, as Linux's `ext4_should_retry_alloc` has it. The
- * caller holds the locks of its nodes, which no commit takes. */
+ * more: it found no room on a volume with a journal, which holds back a block
+ * freed since the last commit (`ext2_held_any`). That commit is waited for the
+ * first time, which `*tries` counts, as Linux's `ext4_should_retry_alloc` has
+ * it. The caller holds the locks of its nodes, which no commit takes. */
 int ext2_space_again(struct ext2_mount *em, int rc, int *tries)
 {
-    return rc == -ENOSPC && em->journal && (*tries)++ == 0 && ext2_commit_all(em) == 0;
+    return rc == -ENOSPC && em->journal && ext2_held_any(em) && (*tries)++ == 0 &&
+           ext2_commit_all(em) == 0;
 }
 
 /** The `setattr` of `vfs_ops`: `ext2_setattr`, admitted under the node's
