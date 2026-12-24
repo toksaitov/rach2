@@ -52,7 +52,9 @@ struct fuse_uring_entry {
     int pages, waiting, revoked;
 };
 
-/* Used by ring close, cancellation and pin revocation. */
+/* Used by ring close, cancellation and pin revocation. An entry goes on this
+ * list and its queue, and leaves them, under the big lock and its
+ * connection's, so that either keeps an entry in its place. */
 static struct fuse_uring_entry *entries;
 static int reap_due;
 
@@ -212,17 +214,19 @@ static void free_entry(struct fuse_uring_entry *entry)
 }
 
 /** Unlink an entry before waking either side or releasing its resources.
- * A nonzero error is also published to a command waiting for a request. */
-static void drop_entry(struct fuse_uring_entry **link, int error)
+ * A nonzero error is also published to a command waiting for a request.
+ * Under the big lock and the connection's; may sleep. */
+static void drop_entry(struct fuse_uring_entry *entry, int error)
 {
-    struct fuse_uring_entry *entry = *link;
     struct fuse_conn *fc = entry->fc;
     struct fuse_uring *fuse = fuse_conn_uring(fc);
     struct fuse_uring_entry **queue = &fuse->queues[entry->qid];
     struct fuse_uring_entry **at;
     struct fuse_out out;
 
-    *link = entry->next;
+    for (at = &entries; *at != entry; at = &(*at)->next) {
+    }
+    *at = entry->next;
     for (at = queue; *at != entry; at = &(*at)->queue_next) {
     }
     *at = entry->queue_next;
@@ -243,62 +247,94 @@ static void drop_entry(struct fuse_uring_entry **link, int error)
     fuse_conn_put(fc);
 }
 
+/* Which entries a walk looks for; a member that is NULL or 0 asks nothing. */
+struct entry_key {
+    const struct fuse_conn *fc;
+    const struct uring *ring;
+    const uint64_t *tag; /* of a command that waits */
+    int revoked;
+};
+
+/** The first entry that `key` describes, or NULL. */
+static struct fuse_uring_entry *entry_find(const struct entry_key *key)
+{
+    struct fuse_uring_entry *e;
+
+    for (e = entries; e; e = e->next) {
+        if ((!key->fc || e->fc == key->fc) && (!key->ring || e->ring == key->ring) &&
+            (!key->tag || (e->waiting && e->tag == *key->tag)) && (!key->revoked || e->revoked)) {
+            break;
+        }
+    }
+    return e;
+}
+
+/** Drop one entry that `key`, of no connection, describes, as `drop_entry`
+ * does with `error`: 1, or 0 when there is none. A wait for the lock of the
+ * entry's connection lets the big lock go, so the entry is looked for once
+ * more under both. */
+static int drop_one(const struct entry_key *key, int error)
+{
+    struct entry_key one = *key;
+    struct fuse_uring_entry *e;
+    struct fuse_conn *fc;
+    int dropped = 0;
+
+    while (!dropped && (e = entry_find(key)) != NULL) {
+        fc = e->fc;
+        one.fc = fc;
+        fuse_conn_get(fc);
+        fuse_conn_enter(fc);
+        e = entry_find(&one);
+        if (e) {
+            drop_entry(e, error);
+            dropped = 1;
+        }
+        fuse_conn_leave(fc);
+        fuse_conn_put(fc);
+    }
+    return dropped;
+}
+
 void fuse_uring_abort(struct fuse_conn *fc)
 {
-    struct fuse_uring_entry **link = &entries;
+    struct entry_key key = {0};
+    struct fuse_uring_entry *e;
 
-    if (!fuse_conn_uring(fc)->registered) {
-        return;
-    }
-    while (*link) {
-        if ((*link)->fc == fc) {
-            drop_entry(link, -ENOTCONN);
-        } else {
-            link = &(*link)->next;
-        }
+    key.fc = fc;
+    while (fuse_conn_uring(fc)->registered && (e = entry_find(&key)) != NULL) {
+        drop_entry(e, -ENOTCONN);
     }
 }
 
 void fuse_uring_close(struct uring *ring)
 {
-    struct fuse_uring_entry **link = &entries;
+    struct entry_key key = {0};
 
-    while (*link) {
-        if ((*link)->ring == ring) {
-            drop_entry(link, 0);
-        } else {
-            link = &(*link)->next;
-        }
+    key.ring = ring;
+    while (drop_one(&key, 0)) {
     }
 }
 
 int fuse_uring_cancel(struct uring *ring, uint64_t tag)
 {
-    struct fuse_uring_entry **link;
+    struct entry_key key = {0};
 
-    for (link = &entries; *link; link = &(*link)->next) {
-        if ((*link)->ring == ring && (*link)->waiting && (*link)->tag == tag) {
-            drop_entry(link, -ECANCELED);
-            return 0;
-        }
-    }
-    return -ENOENT;
+    key.ring = ring;
+    key.tag = &tag;
+    return drop_one(&key, -ECANCELED) ? 0 : -ENOENT;
 }
 
 void fuse_uring_reap(void)
 {
-    struct fuse_uring_entry **link = &entries;
+    struct entry_key key = {0};
 
     if (!reap_due) {
         return;
     }
     reap_due = 0;
-    while (*link) {
-        if ((*link)->revoked) {
-            drop_entry(link, -EFAULT);
-        } else {
-            link = &(*link)->next;
-        }
+    key.revoked = 1;
+    while (drop_one(&key, -EFAULT)) {
     }
 }
 
@@ -318,14 +354,40 @@ static int pin_buffer(struct fuse_uring_entry *entry, struct fuse_uring_buffer *
     return rc;
 }
 
+/** Put `entry`, whose buffers are pinned, on its connection's queue `qid`
+ * and on the list: 0, or -EFAULT when a buffer has been withdrawn
+ * meanwhile, or the error of a connection that ended. Under the big lock
+ * and the connection's. */
+static int publish_entry(struct fuse_conn *fc, struct fuse_uring_entry *entry, unsigned int qid)
+{
+    struct fuse_uring *fuse = fuse_conn_uring(fc);
+    int rc = entry->revoked ? -EFAULT : fuse_conn_uring_status(fc);
+
+    if (rc) {
+        return rc;
+    }
+    entry->fc = fc;
+    fuse_conn_get(fc);
+    entry->qid = qid;
+    entry->waiting = 1;
+    entry->next = entries;
+    entries = entry;
+    entry->queue_next = fuse->queues[qid];
+    if (!entry->queue_next) {
+        fuse->registered++;
+    }
+    fuse->queues[qid] = entry;
+    return 0;
+}
+
 /** Validate the two iovecs and publish their pins after both are ready.
- * Pinning may sleep, so recheck the connection before adding the entry. */
+ * Reading and pinning them may fault, which may ask the connection's own
+ * daemon, so its lock is taken only to add the entry (`publish_entry`). */
 static int register_entry(struct fuse_conn *fc, struct uring *ring, const struct uring_sqe *sqe,
                           unsigned int qid)
 {
     struct kernel_iovec vec[2];
     struct fuse_uring_entry *entry;
-    struct fuse_uring *fuse = fuse_conn_uring(fc);
     uint32_t room = payload_room(fc);
     int rc;
 
@@ -353,30 +415,21 @@ static int register_entry(struct fuse_conn *fc, struct uring *ring, const struct
     if (rc == 0) {
         rc = pin_buffer(entry, &entry->payload, vec[1].iov_base, room);
     }
+    entry->ring = ring;
+    entry->tag = sqe->user_data;
     if (rc == 0) {
-        rc = entry->revoked ? -EFAULT : fuse_conn_uring_status(fc);
+        fuse_conn_enter(fc);
+        rc = publish_entry(fc, entry, qid);
+        fuse_conn_leave(fc);
     }
     if (rc) {
         free_entry(entry);
-        return rc;
     }
-    entry->fc = fc;
-    fuse_conn_get(fc);
-    entry->qid = qid;
-    entry->ring = ring;
-    entry->tag = sqe->user_data;
-    entry->waiting = 1;
-    entry->next = entries;
-    entries = entry;
-    entry->queue_next = fuse->queues[qid];
-    if (!entry->queue_next) {
-        fuse->registered++;
-    }
-    fuse->queues[qid] = entry;
-    return 0;
+    return rc;
 }
 
-/** Finish a registered entry's request and rearm it with the new tag. */
+/** Finish a registered entry's request and rearm it with the new tag. Under
+ * the big lock and the connection's. */
 static int commit_entry(struct fuse_conn *fc, struct uring *ring, unsigned int qid, uint64_t id,
                         uint64_t tag)
 {
@@ -429,14 +482,18 @@ int fuse_uring_cmd(struct fuse_conn *fc, struct uring *ring, const struct uring_
         rc = register_entry(fc, ring, sqe, cmd.qid);
         break;
     case FUSE_URING_COMMIT:
+        fuse_conn_enter(fc);
         rc = commit_entry(fc, ring, cmd.qid, cmd.commit_id, sqe->user_data);
+        fuse_conn_leave(fc);
         break;
     default:
         return -EINVAL;
     }
     if (!rc) {
         *queued = 1;
+        fuse_conn_enter(fc);
         fuse_uring_dispatch(fc, cmd.qid);
+        fuse_conn_leave(fc);
     }
     return rc;
 }

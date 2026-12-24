@@ -3,8 +3,18 @@
 #ifndef _FUSE_FS_H_
 #define _FUSE_FS_H_
 
+/*
+ * Everything here is under the lock of the mount's connection
+ * (`fuse_conn_enter`), but for the counts of holds, and the callers of the
+ * functions below hold it, unless one says otherwise: the operations the VFS
+ * calls take it (ops.c). A function that may sleep lets it go while it waits
+ * for the daemon, copies to or from user memory or works on a backing file,
+ * and what it has read of a node may have changed after that.
+ */
+
 #include "connection.h"
 #include "../vfs.h"
+#include "../../lib/rcu.h"
 #include "../../proc/wait_queue.h"
 
 #define FUSE_MODE_TYPE 0170000u
@@ -75,12 +85,15 @@ struct fuse_page;
 struct fuse_backing;
 
 struct fuse_node {
+    struct rcu_head rcu; /* first, for the free after a grace period */
     struct fuse_fs *fs;
     struct fuse_node *next; /* the bucket of `fs->nodes` */
     struct fuse_node **link;
     uint64_t id, generation;
     uint64_t lookups; /* reference count held at the daemon */
-    uint32_t refs;    /* holds in this kernel */
+    /* Holds in this kernel, which change without the lock, but for the last
+     * one's end, under it, so that a node of the table is always held. */
+    volatile unsigned int refs;
     uint32_t type;
     struct fuse_node *parent; /* held, and set only for a named directory */
     /* The handle CREATE or TMPFILE opened, for the open that made the file,
@@ -91,6 +104,7 @@ struct fuse_node {
      * monotonic time in nanoseconds; `attr_known` is 0 before the first.
      * `attr.size` is the size reads go up to, which a write extends. */
     struct vfs_stat attr;
+    volatile uint32_t attr_seq; /* odd while the mode and the owner change */
     int attr_known;
     int64_t attr_until;
     uint64_t attr_version; /* the count of `fs->attr_version` at its last change */
@@ -149,9 +163,20 @@ int fuse_permission(struct fuse_fs *fs);
 /** Allocate a root, with one hold returned to the mount. */
 struct fuse_node *fuse_root(struct fuse_fs *fs);
 
-/** Take and drop VFS node holds. A final put returns the daemon's holds. */
+/** Take and drop VFS node holds. A final put returns the daemon's holds. The
+ * last put takes the lock itself, and `mnt` is not used. */
 void fuse_hold(struct vfs_mount *mnt, void *node);
 void fuse_put(struct vfs_mount *mnt, void *node);
+
+/** Take a hold on a node found in a read section of RCU, 0 when it is going;
+ * and drop one that is not the last, 0 when it is. Without the lock. */
+int fuse_hold_unless_gone(struct vfs_mount *mnt, void *node);
+int fuse_put_unless_last(struct vfs_mount *mnt, void *node);
+
+/** The type, the mode and the owner the daemon last gave for `node`, without
+ * the lock and without asking whether they are still valid (`walk_attrs` of
+ * vfs_ops). The type never changes, and is right before the first answer. */
+void fuse_walk_attrs(void *node, struct vfs_stat *st);
 
 /**
  * Turn an entry the daemon gave, of LOOKUP, a creation or READDIRPLUS, for
@@ -235,7 +260,8 @@ int fuse_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg);
 
 /** The answer of the access ACL of `node`, read from the daemon, for the
  * `want` bits (vfs_ops' `check_acl`): -EAGAIN unless the daemon took
- * FUSE_POSIX_ACL and the node has one. May sleep. */
+ * FUSE_POSIX_ACL and the node has one. May sleep; -ECHILD in its place with
+ * VFS_MAY_NOT_BLOCK, which the caller may ask without the lock. */
 int fuse_check_acl(struct vfs_mount *mnt, void *node, int want, int use_real);
 
 /** Judge access to `node` by its attributes and access ACL, as the VFS
@@ -283,6 +309,15 @@ void fuse_dir_free(struct fuse_file *file);
 
 /** Register the file system types at boot. */
 int fuse_mount_register(void);
+
+/** Put the operations of ops.c, which take the connection's lock, in `ops`,
+ * whose others stay. */
+void fuse_ops_fill(struct vfs_ops *ops);
+
+/** File-system statistics by STATFS, and the two halves of a sync, the pages
+ * of the writeback cache and SYNCFS (mount.c). */
+int fuse_statfs(struct vfs_mount *mnt, struct vfs_statfs *st);
+int fuse_sync(struct vfs_mount *mnt);
 
 /** Find the node the daemon names `id` on `fs`, or NULL. Not held. */
 struct fuse_node *fuse_node_find(struct fuse_fs *fs, uint64_t id);
@@ -419,8 +454,8 @@ int fuse_notify(void *fs, int code, const void *body, uint32_t len);
  * -ELOOP for a file on a mount stacked as deep as the connection's, or
  * -ENOMEM. `fuse_backing_close` takes identity `id` out of the table for
  * FUSE_DEV_IOC_BACKING_CLOSE: 0, -EPERM as above, -EINVAL for an id not
- * above 0, or -ENOENT; the files open through it keep it. Under the big
- * lock.
+ * above 0, or -ENOENT; the files open through it keep it. Both without the
+ * connection's lock. May sleep.
  */
 int fuse_backing_open(struct fuse_conn *fc, const struct fuse_backing_map *map);
 int fuse_backing_close(struct fuse_conn *fc, int32_t id);

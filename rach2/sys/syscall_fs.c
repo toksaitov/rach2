@@ -453,18 +453,19 @@ static int fd_locks_by_node(const fd_entry_t *e)
  * The flush of a close of the descriptor `e`, a file of a mount whose type
  * has one, FUSE's FLUSH among them, as Linux's `filp_flush` has every close
  * do before the record locks go (`vfs_flush`), with the closing table as
- * the owner of the locks. Under the big lock, taken unless the caller holds
- * it. 0, or the error close(2) returns, the descriptor closed all the same.
+ * the owner of the locks. Under the big lock on a type whose changes need it
+ * (`writes_unlocked`). 0, or the error close(2) returns, the descriptor closed
+ * all the same.
  */
 static int fd_close_flush(const fd_entry_t *e)
 {
-    int held = bkl_held(), rc;
+    int big = !bkl_held() && !vfs_mount_base(e->ofd->vmnt)->type->writes_unlocked, rc;
 
-    if (!held) {
+    if (big) {
         bkl_enter();
     }
     rc = vfs_flush(e->ofd->vmnt, e->ofd->fhandle, current_proc->fds);
-    if (!held) {
+    if (big) {
         bkl_exit();
     }
     return rc;
@@ -1033,13 +1034,15 @@ static uint32_t fsize_fit(uint64_t pos, uint32_t count)
 /**
  * Whether a change of a file on `mnt` takes the file's lock
  * (`vfs_node_lock`) of its own: on a type that locks each file
- * (`file_locked`), and on an overlay, FAT32, exFAT and FUSE, where it is the
- * mount's namespace lock, which no description's lock takes with it since the
- * reads go without (`reads_unlocked`).
+ * (`file_locked`), and on one that gives a file's write lock without
+ * (`lock_write`), an overlay, FAT32 and exFAT, where it is the mount's
+ * namespace lock, which no description's lock takes with it since the reads go
+ * without. FUSE has neither: a write to a server that does not answer keeps
+ * back no other file's.
  */
 static int file_locks_changes(const struct vfs_mount *mnt)
 {
-    return vfs_file_locked(mnt) || vfs_mount_base(mnt)->type->reads_unlocked;
+    return vfs_file_locked(mnt) || vfs_mount_base(mnt)->type->ops->lock_write;
 }
 
 /**
@@ -16392,9 +16395,13 @@ static int stat_mount_root(const struct kstat *st)
         ref.node = m->root;
         vfs_ref_hold(&ref);
         k_memset(&root, 0, sizeof(root));
-        vfs_ns_lock(m);
+        if (m->type->ns_serialised) {
+            vfs_ns_lock(m);
+        }
         is = ref_stat(&ref, 0, &root) == 0 && root.st_ino == st->st_ino;
-        vfs_ns_unlock(m);
+        if (m->type->ns_serialised) {
+            vfs_ns_unlock(m);
+        }
         vfs_ref_release(&ref);
     }
     return is;
@@ -21329,12 +21336,11 @@ static int32_t copy_regular(fd_entry_t *e)
  * lock, `free` being FD_MODE_READ_FREE for the copy's input and
  * FD_MODE_WRITE_FREE for its output: an end of a pipe or of a FIFO, whose
  * rings have locks of their own, or an object whose read(2) or write(2) takes
- * none (`fd_mode_of`), a socket among them. /dev/fuse, whose requests the copy
- * moves whole, is asked under it.
+ * none (`fd_mode_of`), a socket and /dev/fuse among them.
  */
 static int copy_end_free(fd_entry_t *e, uint32_t free)
 {
-    return pipe_is(e) || (!fuse_device_is(e) && (fd_mode(e) & free) != 0);
+    return pipe_is(e) || (fd_mode(e) & free) != 0;
 }
 
 /** Take the big lock for a copy from `in` to `out`, either of which may be

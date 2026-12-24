@@ -317,6 +317,9 @@ int fuse_check_acl(struct vfs_mount *mnt, void *node, int want, int use_real)
     if (!acls_taken(n->fs) || n->type == FUSE_MODE_LINK) {
         return -EAGAIN;
     }
+    if (want & VFS_MAY_NOT_BLOCK) {
+        return -ECHILD;
+    }
     rc = acl_read(n, POSIX_ACL_ACCESS_NAME, &a);
     if (rc == -EOPNOTSUPP) {
         return -EAGAIN;
