@@ -256,10 +256,8 @@ void isr_free_vector(int vector)
     vector_handlers[vector] = 0;
 }
 
-/* The handlers registered, and those of them marked to run without the big
- * lock. */
+/* The handlers registered. */
 static int registered_handlers;
-static int unlocked_handlers;
 
 /** Count the handler on `vector`; a row that raises an interrupt calls
  * the handler itself. */
@@ -269,16 +267,6 @@ void register_isr_handler(uint8_t vector, isr_handler_t handler, const char *nam
     (void)name;
     vector_handlers[vector]++;
     registered_handlers++;
-}
-
-/** Count the mark: the handler must run without the big lock. */
-void isr_register_flags(uint8_t vector, isr_handler_t handler, unsigned int flags)
-{
-    (void)vector;
-    (void)handler;
-    if (flags & ISR_UNLOCKED) {
-        unlocked_handlers++;
-    }
 }
 
 /** Take nothing: the rows run on one processor. */
@@ -560,7 +548,6 @@ static void reset(int count)
         controllers[n].looks = 0;
     }
     registered_handlers = 0;
-    unlocked_handlers = 0;
     usb_work = work_interrupt = 0;
     usb_messages = 0;
     for (n = 0; n < 256; n++) {
@@ -778,8 +765,7 @@ int main(void)
     controllers[1].irq = 11;
     controllers[1].line_enabled = 1;
     usb_interrupts_start();
-    CHECK("each handler is marked to run without the big lock",
-          registered_handlers == 3 && unlocked_handlers == 3);
+    CHECK("a handler is registered for each source", registered_handlers == 3);
     usb_msi_handler(NULL);
     CHECK("the handler acknowledges every controller",
           controllers[0].noted && controllers[1].noted);

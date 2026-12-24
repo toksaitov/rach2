@@ -206,7 +206,7 @@ static void setup(enum post_at at, int signo)
  * leaves. */
 static void leave(void)
 {
-    isr_leave_work(&frame, &thread, 0);
+    isr_leave_work(&frame, &thread);
     check(!irq_on, "the return ends with interrupts off");
     check(thread.in_syscall == 0, "the return puts the call mark back");
 }

@@ -220,10 +220,9 @@ void pci_enable_bus_master(pci_device_t *dev)
 
 #include "../../rach2/sys/arch/x86/isr.h"
 
-/* What `ata_init` registered for the primary channel's line, 14, vector
-   46: the handler, and the handler and flags it marked. */
-static isr_handler_t handler_registered, handler_marked;
-static unsigned int handler_flags;
+/* The handler `ata_init` registered for the primary channel's line, 14,
+ * vector 46. */
+static isr_handler_t handler_registered;
 
 /** Keep the primary channel's handler. */
 void register_isr_handler(uint8_t vector, isr_handler_t handler, const char *name)
@@ -231,16 +230,6 @@ void register_isr_handler(uint8_t vector, isr_handler_t handler, const char *nam
     (void)name;
     if (vector == 46) {
         handler_registered = handler;
-    }
-}
-
-/** Keep the primary channel's handler's flags: ISR_UNLOCKED, which the
- *  driver gives it. */
-void isr_register_flags(uint8_t vector, isr_handler_t handler, unsigned int flags)
-{
-    if (vector == 46) {
-        handler_marked = handler;
-        handler_flags = flags;
     }
 }
 
@@ -973,10 +962,9 @@ static void held_lock_rows(void)
 }
 
 /**
- * Check what `ata_init` registers: the channel's interrupt, run without the
- * big lock (ISR_UNLOCKED), as `nvme_hosttest` checks the NVMe queue's. The
- * model's drive answers IDENTIFY with no sectors, so nothing is published;
- * the row runs last, since the probe resets the drives' records.
+ * Check what `ata_init` registers: the channel's interrupt. The model's drive
+ * answers IDENTIFY with no sectors, so nothing is published; the row runs last,
+ * since the probe resets the drives' records.
  */
 static void registration_rows(void)
 {
@@ -984,9 +972,7 @@ static void registration_rows(void)
     model_reset(2);
     in_syscall = 0;
     CHECK(ata_init() == -1, "a probe that finds no disk fails");
-    CHECK(handler_registered == ata_irq && handler_marked == ata_irq &&
-              handler_flags == ISR_UNLOCKED,
-          "the channel's interrupt is registered to run without the big lock");
+    CHECK(handler_registered == ata_irq, "the channel's interrupt is registered");
     CHECK(channels[0].lock.locked == 0 && refused == 0 && garbage_reads == 0,
           "the probe leaves the channel's lock free and met no other command");
 }

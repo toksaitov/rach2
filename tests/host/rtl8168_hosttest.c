@@ -354,7 +354,7 @@ static int model_freed_in_flight;
 static int model_late_runs; /* deliveries run at the sync */
 
 /** Run the message on its way, if any, through the handler on its vector,
- * as the router does once the stopping processor lets the big lock go. */
+ * as the router does while the driver stops. */
 void isr_vector_sync(int vector)
 {
     if (model_in_flight && model_handler != 0 && model_handler_vector == vector) {
@@ -1021,14 +1021,6 @@ uint64_t tick_count(void)
     return model_ticks;
 }
 
-/** Record that the message can arrive without the big lock. */
-static int model_unlocked;
-void isr_register_flags(uint8_t vector, isr_handler_t handler, unsigned int flags)
-{
-    model_unlocked =
-        vector == model_handler_vector && handler == model_handler && (flags & ISR_UNLOCKED);
-}
-
 /** The model drives the worker one poll at a time itself. */
 process_t *kthread_create(const char *name, void (*entry)(void))
 {
@@ -1206,7 +1198,6 @@ static void model_reset(void)
     model_msi_vector = -1;
     model_handler = 0;
     model_handler_vector = -1;
-    model_unlocked = 0;
     model_net_takes = 0;
     r8168_pending = 0;
     r8168_threaded = 0;
@@ -1420,7 +1411,7 @@ void mmio_unmap(uintptr_t va, size_t size)
  *   * a driver that never came up neither sends nor receives;
  *   * the driver's table and the balance and order of its locks;
  *   * the card's messages: the vector the machine gave, the handler registered
- *     without the big lock before the device is enabled, and the sources
+ *     before the device is enabled, and the sources
  *     unmasked after it. The handler masks the sources and schedules the poll.
  *     The poll acknowledges before draining, and takes the network's lock once
  *     per receive budget, with no driver lock held during input;
@@ -1754,7 +1745,7 @@ static void message_rows(void)
     unsigned before;
     int ack_at;
 
-    CHECK(model_unlocked, "the message handler is registered without the network's lock");
+    CHECK(model_handler != 0, "the message handler is registered");
     for (i = 0; i < len; i++) {
         r8168_rx_buf[0][i] = (unsigned char)(i + 3);
     }

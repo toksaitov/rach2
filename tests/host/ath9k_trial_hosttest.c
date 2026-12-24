@@ -368,15 +368,6 @@ void register_isr_handler(uint8_t vector, isr_handler_t handler, const char *nam
     msi_handler = handler;
 }
 
-/* The handler was marked to run without the big lock. */
-static int msi_unlocked;
-
-void isr_register_flags(uint8_t vector, isr_handler_t handler, unsigned int flags)
-{
-    (void)vector;
-    msi_unlocked = handler == msi_handler && flags == ISR_UNLOCKED;
-}
-
 void isr_vector_sync(int vector)
 {
     (void)vector;
@@ -1893,7 +1884,7 @@ static int trial(void)
                  "17aa:4026") == 1);
     CHECK(!chip_irq_on_at_msi);
     CHECK(msi_align_asked == (polled ? 0 : 4));
-    CHECK(msi_unlocked == !polled);
+    CHECK((msi_handler != 0) == !polled);
     CHECK(!(ath9k_model_peek(&model, AR_IER) & AR_IER_ENABLE));
     CHECK(serdes_writes == 1);
     CHECK(ath9k_model_peek(&model, AR_PCIE_PM_CTRL) & AR_PCIE_PM_CTRL_ENA);

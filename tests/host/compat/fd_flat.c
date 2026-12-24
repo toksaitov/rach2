@@ -72,14 +72,6 @@ int fd_peek(const struct process *p, int fd, fd_entry_t *out, int ref)
     return 0;
 }
 
-/** The big lock for a call on `e`: the test has one thread, so nothing is
- * taken, and nothing is given back. */
-int file_ops_lock(const fd_entry_t *e)
-{
-    (void)e;
-    return 0;
-}
-
 /** An ioctl uses its object's locks even with a retained device inode. */
 int file_ioctl_unlocked(const fd_entry_t *e)
 {
@@ -92,10 +84,4 @@ int fs_ioctl_none(const fd_entry_t *entry, uint32_t request)
     (void)entry;
     (void)request;
     return 0;
-}
-
-/** Give back what `file_ops_lock` took: nothing. */
-void file_ops_unlock(int taken)
-{
-    (void)taken;
 }

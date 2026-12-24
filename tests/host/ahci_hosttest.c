@@ -504,7 +504,7 @@ unsigned int arch_atomic_xchg(volatile unsigned int *p, unsigned int value)
     *p = value;
     return was;
 }
-static struct process caller_proc, holder_proc;
+static struct process caller_proc;
 
 /* Whether the caller is inside a system call, which with interrupts on lets
    a wait for another's claim sleep. */
@@ -864,14 +864,6 @@ void register_isr_handler(uint8_t vector, isr_handler_t handler, const char *nam
     (void)vector;
     (void)handler;
     (void)name;
-}
-
-/** Mark no handler: no vector is ever given. */
-void isr_register_flags(uint8_t vector, isr_handler_t handler, unsigned int flags)
-{
-    (void)vector;
-    (void)handler;
-    (void)flags;
 }
 
 /** End the claim of the row's other polled caller on port 0. */
@@ -1576,8 +1568,6 @@ static void claim_wait_rows(void)
     cpu_table[0].current = &caller_proc;
     caller_proc.disk_waits = 0;
     d->polling = 1;
-    d->polling_cpu = 3;
-    d->polling_proc = &holder_proc;
     claim_sleeps = 0;
     issued_locked = issued_unlocked = 0;
     in_call = 1;
@@ -1586,8 +1576,6 @@ static void claim_wait_rows(void)
               caller_proc.disk_waits == 1 && issued_unlocked == 1 && !d->polling);
     in_call = 0;
     d->polling = 1;
-    d->polling_cpu = 3;
-    d->polling_proc = &holder_proc;
     issued_locked = issued_unlocked = 0;
     interrupts_masked = 1;
     claim_waits = 0;
@@ -1622,8 +1610,6 @@ static void claim_deadline_rows(void)
     cpu_table[0].current = &caller_proc;
     caller_proc.wakeup_tick = 7;
     d->polling = 1;
-    d->polling_cpu = 3;
-    d->polling_proc = &holder_proc;
     claim_sleeps = 0;
     issued_locked = issued_unlocked = 0;
     logged_why = NULL;

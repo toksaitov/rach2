@@ -224,14 +224,6 @@ void register_isr_handler(uint8_t vector, isr_handler_t handler, const char *nam
     (void)name;
 }
 
-/** Nothing, as `register_isr_handler`. */
-void isr_register_flags(uint8_t vector, isr_handler_t handler, unsigned int flags)
-{
-    (void)vector;
-    (void)handler;
-    (void)flags;
-}
-
 /** Reserve nothing and return 0; main points rx_buf at the test's ring. */
 uintptr_t mem_reserve(size_t size, bool align)
 {

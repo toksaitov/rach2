@@ -650,13 +650,6 @@ int vfs_mount_index(const struct vfs_mount *m)
     return m == &mount ? 0 : -1;
 }
 
-/** Whether `m`'s type is read with a cached walk: as the type declares,
- * since no type of the model has a lookup under RCU. */
-int vfs_attrs_unlocked(const struct vfs_mount *m)
-{
-    return m->type && m->type->reads_unlocked;
-}
-
 /** The open model's descriptors never refer to exported dma-bufs. */
 int is_dma_buf_file(const fd_entry_t *e)
 {
@@ -1069,12 +1062,6 @@ int vfs_getattr(struct vfs_mount *mnt, void *at, struct vfs_stat *st)
     return getattr_error;
 }
 
-/** `vfs_getattr`, whose attributes no row's node guards. */
-int vfs_getattr_any(struct vfs_mount *mnt, void *at, struct vfs_stat *st)
-{
-    return vfs_getattr(mnt, at, st);
-}
-
 /** The rows have a root. */
 int vfs_root_mounted(void)
 {
@@ -1403,20 +1390,6 @@ int dcache_seen(struct walk_seen *s, const struct vfs_mount *on, const void *dir
 /** No walk loses to a change. */
 void vfs_seq_give_way(void)
 {}
-
-/** An fstat here keeps the lock the caller has. */
-int devfs_fd_stat_unlocked(const struct fd_entry *e)
-{
-    (void)e;
-    return 0;
-}
-
-/** As for a device. */
-int procfs_fd_stat_unlocked(const struct fd_entry *e)
-{
-    (void)e;
-    return 0;
-}
 
 /** Make `st` the stamp of a walk at `seq`, checked when `on`. */
 void vfs_stamp_init(struct vfs_stamp *st, uint64_t seq, int on)
@@ -2239,14 +2212,6 @@ uint32_t procfs_ino_irq(int vector, int attr)
     (void)vector;
     (void)attr;
     check(0, "unexpected stat of an interrupt affinity file");
-    return 0;
-}
-
-/** Fail the row, for the same reason. */
-int devfs_opens_unlocked(const char *name)
-{
-    (void)name;
-    check(0, "unexpected question about a /dev name");
     return 0;
 }
 
@@ -3338,21 +3303,6 @@ int vfs_node_path(struct vfs_mount *mnt, void *at, char *out, uint32_t cap)
     (void)cap;
     check(0, "unexpected node path");
     return -ENOENT;
-}
-
-/** No row names a file by a descriptor's directory. */
-int vfs_node_path_unlocked(struct vfs_mount *mnt, void *at, char *out, uint32_t cap)
-{
-    return vfs_node_path(mnt, at, out, cap);
-}
-
-/** No row's process has a root of its own. */
-int vfs_root_path_unlocked(char *out, uint32_t cap)
-{
-    (void)out;
-    (void)cap;
-    check(0, "unexpected root path");
-    return -1;
 }
 
 /** Count an operation on the device row's mount; fail any other row, which
@@ -5766,28 +5716,6 @@ static void protected_creates(void)
     vfs_protected_fifos = 1;
 }
 
-/** Neither a device's ioctl nor its last release needs its inode's lock. */
-static void ioctl_entry_lock(void)
-{
-    static const struct file_ops unlocked_ops = {.flags = FILE_OPS_UNLOCKED};
-    static const struct file_ops locked_ops = {0};
-    struct open_file ofd;
-    fd_entry_t entry;
-
-    k_memset(&ofd, 0, sizeof(ofd));
-    k_memset(&entry, 0, sizeof(entry));
-    entry.type = FD_TYPE_DEVICE;
-    entry.ofd = &ofd;
-    entry.ops = &unlocked_ops;
-    ofd.dev_mnt = &mount;
-    check(file_ioctl_unlocked(&entry), "a marked device ioctl ignores its retained inode");
-    check(file_ops_unlocked(&entry), "a marked device's last release ignores its retained inode");
-    entry.ops = &locked_ops;
-    check(!file_ioctl_unlocked(&entry), "an unmarked device ioctl stays locked");
-    entry.ops = NULL;
-    check(!file_ioctl_unlocked(&entry), "a descriptor without device operations stays locked");
-}
-
 /** The directory number and the saved kernel PID can name different tasks. */
 static void held_fd_directory(void)
 {
@@ -6112,7 +6040,6 @@ int main(int argc, char **argv)
         printf("open-hosttest: attributes: %s\n", failures ? "fail" : "pass");
         return failures != 0;
     }
-    ioctl_entry_lock();
     truncation();
     close_sleeping();
     deferred_release();

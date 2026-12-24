@@ -1472,13 +1472,6 @@ void pts_drop(int id)
     (void)id;
 }
 
-/** No row opens a file whose open needs the big lock. */
-static int synth_open_big(const struct vpath *vp)
-{
-    (void)vp;
-    return 0;
-}
-
 /** No row opens a file of debugfs. */
 int32_t debugfs_bind(void *node, fd_entry_t *e, int flags)
 {
