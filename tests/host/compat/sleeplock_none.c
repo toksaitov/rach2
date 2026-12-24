@@ -24,6 +24,14 @@ void sleep_lock_take(struct sleep_lock *l)
     sleep_locks_held++;
 }
 
+/** `sleep_lock_take`, which never waits: 0. */
+int sleep_lock_take_until(struct sleep_lock *l, uint64_t until)
+{
+    (void)until;
+    sleep_lock_take(l);
+    return 0;
+}
+
 /** Give back one take of `l`. */
 void sleep_lock_give(struct sleep_lock *l)
 {
