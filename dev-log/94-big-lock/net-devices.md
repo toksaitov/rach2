@@ -85,7 +85,7 @@ One earlier run ended with four faults, lines of `stat/arp_cache` where `/proc/n
 Not checked:
 
 * **Nothing ran on the LENOVO.** Whether its wireless card joins a network and keeps its round trip is open. The driver is as it was, but the interface's way up and down, the scans' and the station's requests now run without the big lock.
-* The mutex around a card's own counts was not forced: no card of these guests has any.
+* The mutex around a card's own counts was not forced: no card of these guests has any. Its wait was forced later, [below](#a-card-unbound-under-its-readers).
 * No suite ran, and no time was measured.
 
 ## What still takes the big lock
@@ -106,6 +106,26 @@ One fault was of the join alone. The threads of the kernel sleep there until the
 
 On the join `netdevs.c`, seven parts of 1.2 s each on x86-64, i686 and the lock checker's kernel, counts no fault, and part `h` no hold by a call of the network. `wlstress.c`, 8 s on x86-64 and the lock checker's kernel, ends with a radio that scans, and the checker reports nothing. The ten host tests `netdev`, `wlan_dev`, `wlan_join`, `wlan_join250`, `genetlink`, `synthfs`, `tap`, `nd6`, `netconf` and `virtio_net` pass.
 
+## A card unbound under its readers
+
+The second reading (#6967), of the whole removal in `network/`, `ipc/`, `io/` and `syscall_net.c`, found one fault that stops the kernel. It is of 3f5abbbb69, which took the big lock out of the files that show a card's counts.
+
+`netdev_counters` looked whether the card's table of calls has a `counters`, waited for the mutex around the counts, and read the table again for the call. The end of a card first puts the table of an absent card there and then waits for its holders. That table has no `counters`, so a reader that had waited called address 0. Root's unbind of the card beside a read of `/proc/net/dev` or of `/sys/class/net/IF/statistics` is enough. On the LENOVO only the wired card, of rtl8168, has a `counters`. The eighteenth install and master 767e3375c have the fault; the release 5abdd7f231 does not.
+
+The table is read once now (c24fe8b716). The reader's hold keeps the card itself until the call is back.
+
+[cardrace.c](net-devices/cardrace.c) unbinds and binds the e1000 200 times beside three readers, and [cardhold.py](net-devices/cardhold.py) gives that card a `counters` of 2 ms. Four processors, KVM:
+
+| Kernel | Without the repair | With it |
+|---|---|---|
+| x86-64 | stopped within 0.5 s, page fault at address 0 | 200 rounds, 0 wrong |
+| i686 | stopped within 0.5 s, invalid opcode at address 3 | 200 rounds, 0 wrong |
+| the lock checker's, x86-64 | stopped within 0.5 s, page fault at address 0 | 200 rounds, 0 wrong, no report |
+
+* **The kernel's heap grows by 7 KB a round, and that is no leak.** The names of `/sys` that a change makes stale stay in the name cache: `namecache_entries` of `/proc/stat` rises by 8 a round. The cache has a limit, which this load did not reach.
+* **Left for later:** a CONNECT of nl80211 whose request has just run, when its radio is removed before the caller wakes, frees its record twice, in `nl80211_detach` and in `nl_connect`. It was found by reading and not forced, and it is older than the removal of the lock. Only a software radio, which root opens through `/dev/wsim`, is removed like this.
+* **Not run:** the unbind of rtl8168 on the LENOVO, and the host tests.
+
 ## Running the programs
 
 `guest.py`, `build.sh` and `wlstress.c` are in [sockets/](sockets/). In a directory with `guest.py`, `KRFFS` naming the host's krffs and `MUSL` the musl of the architecture:
@@ -123,3 +143,13 @@ run.sh KERNEL netdevs 1500 -w "race.held race.nohold" e
 ```
 
 The other words are `race.request` with part `u` and `race.space` with part `n`, both without the protection by `race.noconfig`. `wlinit.c` is the radios' load as process 1 of a guest, `wl.s=N` on the kernel's line its seconds.
+
+For the card's race, `build.sh` and `guest.sh` are those of [last-reads/](last-reads/). In a clean checkout of the kernel, with `W` a directory in memory and `TREE` a built tree:
+
+```
+D=$PWD/dev-log/94-big-lock
+sh $D/last-reads/build.sh $PWD new $D/net-devices/cardhold.py
+PROGS=$D/net-devices WORDS="only=counts rounds=200" LIMIT=50 \
+    DEVICES="-netdev user,id=n0 -device e1000,netdev=n0,addr=0x4" \
+    sh $D/last-reads/guest.sh cardrace new 64 32 dep
+```
