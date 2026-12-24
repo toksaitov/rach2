@@ -313,26 +313,6 @@ static void fs_end(struct fs_struct *fs)
     kfree(fs);
 }
 
-/** Drop a holder's count of the directories and umask `fs`, one that
- * `proc_fs_hold` took for `guest` 1, or nothing for NULL; the last ends them
- * (`fs_end`). */
-static void fs_put(struct fs_struct *fs, uint32_t guest)
-{
-    uint32_t flags;
-    int last;
-
-    if (!fs) {
-        return;
-    }
-    flags = spin_lock_irqsave(&fs->lock);
-    fs->guests -= guest;
-    last = ref_put(&fs->refs);
-    spin_unlock_irqrestore(&fs->lock, flags);
-    if (last) {
-        fs_end(fs);
-    }
-}
-
 struct fs_struct *proc_fs_hold(const process_t *p)
 {
     uint32_t flags = task_lock(p);
@@ -350,7 +330,19 @@ struct fs_struct *proc_fs_hold(const process_t *p)
 
 void proc_fs_unhold(struct fs_struct *fs)
 {
-    fs_put(fs, 1);
+    uint32_t flags;
+    int last;
+
+    if (!fs) {
+        return;
+    }
+    flags = spin_lock_irqsave(&fs->lock);
+    fs->guests--;
+    last = ref_put(&fs->refs);
+    spin_unlock_irqrestore(&fs->lock, flags);
+    if (last) {
+        fs_end(fs);
+    }
 }
 
 unsigned int fs_users(struct fs_struct *fs)
@@ -363,16 +355,27 @@ unsigned int fs_users(struct fs_struct *fs)
 }
 
 /** Make `fs`, whose count is the caller's to give, or NULL the directories
- * and umask of `p`, under the record's lock, and return those it had, whose
- * count the caller drops (`fs_put`). */
+ * and umask of `p`, and drop its count of those it had, in one hold of their
+ * lock, as Linux's exit_fs and unshare do (fs/fs_struct.c, kernel/fork.c), so
+ * that an execve beside it never counts a sharer that no thread is
+ * (`exec_fs_hold`). What it had, for the caller to end (`fs_end`), when that
+ * was the last count, or NULL. */
 static struct fs_struct *fs_exchange(process_t *p, struct fs_struct *fs)
 {
     uint32_t flags = task_lock(p);
     struct fs_struct *was = p->fs;
+    int last = 0;
 
+    if (was) {
+        spin_lock(&was->lock);
+    }
     p->fs = fs;
+    if (was) {
+        last = ref_put(&was->refs);
+        spin_unlock(&was->lock);
+    }
     task_unlock(p, flags);
-    return was;
+    return last ? was : NULL;
 }
 
 /**
@@ -407,28 +410,18 @@ static int fs_own(process_t *p, struct fs_struct *from)
         kfree(own);
         return rc;
     }
-    fs_put(was, 0);
+    if (was) {
+        fs_end(was);
+    }
     return 0;
 }
 
-/** The pointer and the count go in one hold of the `fs_struct`'s lock, as
- * Linux's exit_fs has them go (fs/fs_struct.c), so that an execve beside it
- * never counts a sharer that no thread is (`exec_fs_hold`). */
 void proc_fs_put(process_t *p)
 {
-    uint32_t flags = task_lock(p);
-    struct fs_struct *fs = p->fs;
-    int last = 0;
+    struct fs_struct *was = fs_exchange(p, NULL);
 
-    if (fs) {
-        spin_lock(&fs->lock);
-        p->fs = NULL;
-        last = ref_put(&fs->refs);
-        spin_unlock(&fs->lock);
-    }
-    task_unlock(p, flags);
-    if (last) {
-        fs_end(fs);
+    if (was) {
+        fs_end(was);
     }
 }
 
@@ -1710,6 +1703,27 @@ static int32_t exec_fd_file(int fd, struct vfs_ref *ref, struct open_file **held
     return proc_fd_file(&vp, ref, held);
 }
 
+/** Take the big lock to ask for and open the file at `ref`, unless the locks
+ * of its type are enough (`reads_unlocked`): whether it was taken, for
+ * `exec_ref_unlock`. */
+static int exec_ref_lock(const struct vfs_ref *ref)
+{
+    int big = !vfs_mount_base(ref->mnt)->type->reads_unlocked;
+
+    if (big) {
+        bkl_enter();
+    }
+    return big;
+}
+
+/** Give back what `exec_ref_lock` took. */
+static void exec_ref_unlock(int big)
+{
+    if (big) {
+        bkl_exit();
+    }
+}
+
 /** Whether the node `ref` a walk that did not follow its last component
  * ended on is a symbolic link: a link of a mounted volume or of the KRFFS
  * root, or a /proc/PID/fd/N link, which execveat with AT_SYMLINK_NOFOLLOW
@@ -1718,16 +1732,41 @@ static int exec_is_link(const struct vfs_ref *ref)
 {
     const struct vpath *vp = vfs_synth_vpath(ref->mnt, ref->node);
     struct vfs_stat vst;
+    int big, link;
 
     if (vp != NULL) {
         return vp->kind == VNODE_PROC_FD_LINK;
     }
+    big = exec_ref_lock(ref);
     if (mnt_is_root(ref->mnt)) {
         krffs_node_t head;
 
-        return krffs_node_head(ref->node, &head) == 0 && krffs_mode_type(head.mode) == 0120000u;
+        link = krffs_node_head(ref->node, &head) == 0 && krffs_mode_type(head.mode) == 0120000u;
+    } else {
+        link = vfs_getattr(ref->mnt, ref->node, &vst) == 0 && (vst.mode & 0170000u) == 0120000u;
     }
-    return vfs_getattr(ref->mnt, ref->node, &vst) == 0 && (vst.mode & 0170000u) == 0120000u;
+    exec_ref_unlock(big);
+    return link;
+}
+
+/**
+ * Judge the caller's right to run the file at `ref` again when its attributes
+ * `st` have set-id bits, on attributes read anew into `st`, both under the lock
+ * of the node that a change of them holds, as Linux's bprm_fill_uid does
+ * (fs/exec.c): the bits may have come since the first judgement, with a mode
+ * that keeps the caller out. A caller kept out now runs the program without
+ * them.
+ */
+static void exec_judge_setid(const struct vfs_ref *ref, struct vfs_stat *st)
+{
+    if (!(st->mode & (KRFFS_MODE_SUID | KRFFS_MODE_SGID))) {
+        return;
+    }
+    vfs_node_lock(ref);
+    if (vfs_getattr(ref->mnt, ref->node, st) != 0 || cred_access_attrs(ref, st, CRED_X, 0) != 0) {
+        st->mode &= ~(uint32_t)(KRFFS_MODE_SUID | KRFFS_MODE_SGID);
+    }
+    vfs_node_unlock(ref);
 }
 
 /**
@@ -1746,7 +1785,8 @@ static int32_t exec_check(struct exec_file *f, const struct vfs_ref *ref, const 
         vfs_mount_base(ref->mnt)->sb_noexec) {
         return -EACCES;
     }
-    if (vfs_getattr(ref->mnt, ref->node, vst) == 0 && (vst->mode & 0170000u) == 0040000u) {
+    rc = vfs_getattr(ref->mnt, ref->node, vst);
+    if (rc == 0 && (vst->mode & 0170000u) == 0040000u) {
         return -EACCES;
     }
     if (mnt_is_root(ref->mnt)) {
@@ -1768,16 +1808,16 @@ static int32_t exec_check(struct exec_file *f, const struct vfs_ref *ref, const 
         }
         return rc;
     }
-    rc = cred_access_ref(ref, CRED_X, 0);
     if (rc == 0) {
-        f->readable = cred_access_ref(ref, CRED_R, 0) == 0;
-        rc = vfs_getattr(ref->mnt, ref->node, vst);
+        rc = cred_access_attrs(ref, vst, CRED_X, 0);
     }
     if (rc == 0) {
+        f->readable = cred_access_attrs(ref, vst, CRED_R, 0) == 0;
         rc = vfs_open_node(ref->mnt, ref->node, 0, &f->handle);
     }
     if (rc == 0) {
         f->ref = *ref;
+        exec_judge_setid(ref, vst);
     }
     return rc;
 }
@@ -1825,7 +1865,9 @@ static int32_t exec_check(struct exec_file *f, const struct vfs_ref *ref, const 
  * class and the owner's first, and would hand its executor egid 0. Setgid
  * without group-execute is the mark of mandatory locking in Unix, which
  * nothing here implements. On a mount with MS_NOSUID the bits are read and
- * ignored, and file capabilities are not read. 0 or a negative errno.
+ * ignored, and file capabilities are not read. The caller need not hold the
+ * big lock, which is taken for what the walk and the file need it for
+ * (`exec_ref_lock`). 0 or a negative errno.
  */
 static int32_t exec_open(struct exec_file *f, const char *path, int end, int how,
                          struct exec_setid *id, struct mm *keep)
@@ -1835,7 +1877,7 @@ static int32_t exec_open(struct exec_file *f, const char *path, int end, int how
     struct vfs_ref ref;
     struct vfs_stat vst;
     char *real = path_buf_get();
-    int nosuid;
+    int nosuid, big;
     int32_t rc;
 
     f->ref.mnt = NULL;
@@ -1868,6 +1910,7 @@ static int32_t exec_open(struct exec_file *f, const char *path, int end, int how
         path_buf_put(real);
         return rc;
     }
+    big = exec_ref_lock(&ref);
     nosuid = (ref.mnt->flags & VFS_MS_NOSUID) != 0;
     rc = exec_check(f, &ref, keep, &vst);
     if (rc == 0) {
@@ -1891,6 +1934,7 @@ static int32_t exec_open(struct exec_file *f, const char *path, int end, int how
     if (f->ref.mnt == NULL) {
         vfs_ref_release(&ref);
     }
+    exec_ref_unlock(big);
     fd_ofd_unref(link);
     if (rc == 0 && id != NULL) {
         id->mode = vst.mode & KRFFS_MODE_SUID;
@@ -1920,9 +1964,8 @@ static int32_t exec_open(struct exec_file *f, const char *path, int end, int how
  * allows; one more, as a chain that loops reaches, is -ELOOP once its
  * interpreter is open. A script execveat reached through a close-on-exec
  * descriptor is -ENOENT, since its interpreter could not open it, as Linux's
- * BINPRM_FLAGS_PATH_INACCESSIBLE has it. The caller need not hold the big
- * lock, which the change of one file for the other takes. 0, -ENOEXEC,
- * -ENOENT, -ELOOP, or an error of the open or the read.
+ * BINPRM_FLAGS_PATH_INACCESSIBLE has it. 0, -ENOEXEC, -ENOENT, -ELOOP, or an
+ * error of the open or the read.
  */
 static int32_t exec_script(struct exec_state *s)
 {
@@ -1950,11 +1993,9 @@ static int32_t exec_script(struct exec_state *s)
         }
         s->id.mode = 0;
         k_memset(&s->id.cap, 0, sizeof(s->id.cap));
-        bkl_enter();
         exec_file_close(&s->prog);
         mm_exe_close(s->mm);
         rc = exec_open(&s->prog, s->path, s->path_end, EXEC_WALK, NULL, s->mm);
-        bkl_exit();
         if (rc != 0) {
             return rc;
         }
@@ -1962,18 +2003,6 @@ static int32_t exec_script(struct exec_state *s)
             return -ELOOP;
         }
     }
-}
-
-/**
- * Whether the calling thread has a tracer that is not privileged
- * (`ptrace_tracer_privileged`), which could write the new image's memory and
- * registers at the exec's stop and so act with any ids or capabilities the
- * image would be given. Linux's `ptracer_capable` makes the same test of the
- * credentials the tracer had when it attached.
- */
-static int exec_traced(void)
-{
-    return (current_proc->ptrace & PT_TRACED) && !ptrace_tracer_privileged(current_proc);
 }
 
 /**
@@ -2067,21 +2096,20 @@ static uint32_t exec_owner_ids(struct exec_state *s, const process_t *p)
  * Settle an exec that applies set-id bits or grows the permitted set, as
  * `exec_ids` says: an unsafe one, whose permitted set in `s` is kept within
  * `p`'s and whose ids may go back to the real ones, gains nothing and is 0;
- * a safe one holds off CLONE_FS and is 1. The tracer and the sharers of the
- * directories are judged, and CLONE_FS held off, in one hold of the big lock.
+ * a safe one holds off CLONE_FS and is 1. One is unsafe with a tracer that
+ * could write the new image's memory and registers at the exec's stop
+ * (`ptrace_tracer_unsafe`) or with sharers of its directories
+ * (`exec_fs_hold`). No tracer comes after the look, since an attach waits for
+ * the guard the exec holds (`exec_guard`).
  */
 static int exec_gain(struct exec_state *s, process_t *p)
 {
     uint32_t i;
     int safe;
 
-    bkl_enter();
-    safe = !p->no_new_privs && !exec_traced() && exec_fs_hold();
+    safe = !p->no_new_privs && !ptrace_tracer_unsafe(p) && exec_fs_hold();
     if (safe) {
         s->fs_held = p->fs;
-    }
-    bkl_exit();
-    if (safe) {
         return 1;
     }
     if (p->no_new_privs || !id_capable(CAP_SETUID)) {
@@ -2122,9 +2150,9 @@ static int exec_gain(struct exec_state *s, process_t *p)
  *
  * An exec that applies set-id bits or grows the permitted set is unsafe
  * when the caller set no_new_privs, has a tracer without CAP_SYS_PTRACE
- * (`exec_traced`), or shares its directories and umask with another process
- * (`exec_fs_hold`), since each could change the image once it had the new
- * ids: its permitted set is then kept within the caller's, and for a caller
+ * (`ptrace_tracer_unsafe`), or shares its directories and umask with another
+ * process (`exec_fs_hold`), since each could change the image once it had the
+ * new ids: its permitted set is then kept within the caller's, and for a caller
  * without CAP_SETUID in its user namespace, or under no_new_privs, the
  * effective ids are the real ones. The caller has taken `exec_guard`, so that
  * no tracer can attach and no other thread can set the caller's no_new_privs
@@ -2266,8 +2294,7 @@ static int exec_load(struct exec_state *s, uintptr_t bias, elf_image_t *img)
  * in, just below the image's mmap base, and one with fixed addresses at those.
  * Its own PT_INTERP is ignored. The new image starts at its entry, and `*base`,
  * AT_BASE, is the distance it was moved by. The interpreter's file takes the
- * program's place in `s->prog`, under the big lock, which the caller need not
- * hold.
+ * program's place in `s->prog`.
  *
  * The path is held to the rule execve's own is (`canonicalize_named`), in
  * the one walk of the open: one that names a directory by its end must
@@ -2289,10 +2316,8 @@ static int32_t exec_interp(struct exec_state *s, uintptr_t *base)
     if (rc < 0) {
         return rc;
     }
-    bkl_enter();
     exec_file_close(&s->prog);
     rc = exec_open(&s->prog, s->layout.interp, end, EXEC_WALK, NULL, s->mm);
-    bkl_exit();
     if (rc != 0) {
         return rc;
     }
@@ -2495,19 +2520,18 @@ static int exec_alone(void *arg)
  * the process id, and leads, with the stop or continue report the leader's
  * record keeps (`proc_exchange_pids`) and with its alarm, as Linux's
  * `de_thread` exchanges the two ids. A SIGALRM that the old leader's timer
- * sends meanwhile goes to whichever of the two leads then (`alarm_run`). The
- * ids are exchanged under the big lock, so that a call that found the old
- * leader under it is done with that record. A tracer of the old leader alone is
- * woken, since no wait of its reports that thread any more (`ptrace_dropped`).
+ * sends meanwhile goes to whichever of the two leads then (`alarm_run`). A
+ * call that found the old leader's record holds it, or reads it in a section
+ * of RCU, so its end needs no lock but the list's. A tracer of the old leader
+ * alone is woken, since no wait of its reports that thread any more
+ * (`ptrace_dropped`).
  */
 static void exec_take_leader(void)
 {
     process_t *old = current_proc->tg->leader;
 
-    bkl_enter();
     proc_alarm_take(current_proc, old);
     proc_exchange_pids(current_proc, old);
-    bkl_exit();
     ptrace_dropped(old);
     proc_release(old);
 }
@@ -2652,8 +2676,8 @@ static void exec_files(struct exec_state *s)
  *
  * The caller need not hold the big lock, as Linux's `begin_new_exec` holds
  * none: the thread is its process's only one, and what others read or change
- * meanwhile has a lock of its own. The exchange of the ids, the end of a
- * descriptor whose type needs it and a request of io_uring take it.
+ * meanwhile has a lock of its own. The end of a descriptor whose type needs it
+ * and a request of io_uring take it.
  */
 static void exec_commit(isr_params_t *params, struct exec_state *s)
 {
@@ -2759,8 +2783,9 @@ static int proc_is_synthetic(void)
  * the program they run is named by that path, not the link's, in its comm,
  * and in its own link where its file has no present path to give. For a
  * process whose root has no synthetic /proc (`proc_is_synthetic`), a path
- * under /proc is an ordinary one, so the path stays as the walk resolved it.
- * 0, or the link's error.
+ * under /proc is an ordinary one, so the path stays as the walk resolved it,
+ * and so it does when the process has ended since the walk, whose program is
+ * open already. 0, or the link's error.
  */
 static int32_t exec_link_name(struct exec_state *s)
 {
@@ -2775,7 +2800,7 @@ static int32_t exec_link_name(struct exec_state *s)
     pid = procfs_resolve_id(&vp);
     n = pid < 0 ? -ENOENT : procfs_exe_name(pid, path, VFS_PATH_MAX - 1);
     if (n < 0) {
-        return n;
+        return n == -ENOENT ? 0 : n;
     }
     path[n] = '\0';
     mm_set_exe(s->mm, path);
@@ -2909,10 +2934,8 @@ static int32_t exec_name(struct exec_state *s, const struct exec_call *c, int *h
  * tracers and filters out (`exec_guard`), go on from a `#!` script to its
  * interpreter, choose the ids and the layout, and load it (`exec_build`). The
  * caller need not hold the big lock, since the address space and the stack are
- * the call's alone (`exec_space`); what needs the lock takes it: a file whose
- * type is read under it, the change to a script's interpreter or to the dynamic
- * linker, and the judgement of a program that gains rights (`exec_gain`). 0 or
- * a negative errno.
+ * the call's alone (`exec_space`); a file whose type is read under it takes it
+ * (`exec_reads_unlocked`). 0 or a negative errno.
  */
 static int32_t exec_prepare(struct exec_state *s, const struct exec_call *c, const char *name)
 {
@@ -2950,11 +2973,11 @@ static int32_t exec_prepare(struct exec_state *s, const struct exec_call *c, con
  * descriptor table of the caller's own, ends the process's other threads,
  * and only then commits, so every refusal and every failure of the load
  * returns to the caller with its image and its descriptor table intact. It
- * holds the big lock from the path to the open file alone; what needs it
- * after that takes it (`exec_prepare`, `exec_commit`). The vectors are of the
- * caller's ABI, 4-byte pointers for an i386 call (`exec_vec_get`). Returns 0
- * once the image is committed, with the return frame at the new image's
- * entry, or a negative errno.
+ * runs without the big lock, which a file whose type needs it takes
+ * (`exec_open`, `exec_file_read`). The vectors are of the caller's ABI, 4-byte
+ * pointers for an i386 call (`exec_vec_get`). Returns 0 once the image is
+ * committed, with the return frame at the new image's entry, or a negative
+ * errno.
  */
 static int32_t exec_run(isr_params_t *params, struct exec_state *s, const struct exec_call *c)
 {
@@ -2962,7 +2985,6 @@ static int32_t exec_run(isr_params_t *params, struct exec_state *s, const struct
     int how;
     int32_t rc;
 
-    bkl_enter();
     rc = exec_name(s, c, &how, &name);
     if (rc == 0) {
         s->mm = mm_new();
@@ -2979,7 +3001,6 @@ static int32_t exec_run(isr_params_t *params, struct exec_state *s, const struct
     if (rc == 0) {
         rc = exec_link_name(s);
     }
-    bkl_exit();
     if (rc == 0) {
         rc = exec_prepare(s, c, name);
     }
@@ -8882,9 +8903,8 @@ static uint32_t vm_prot_of(uint32_t prot)
 
 /** A copy in the heap of the path /proc/PID/fd would give the current
  * process's descriptor `fd`, whose entry is `e`, for /proc/PID/maps to name
- * the file a region maps; NULL when there is no room or no path. The name of
- * a node of /dev or an anonymous object needs no lock (`procfs_object_path`);
- * another path is rebuilt under the big lock, which may sleep in the disk. */
+ * the file a region maps; NULL when there is no room or no path. May sleep in
+ * the disk. */
 static char *fd_path_copy(const fd_entry_t *e, int fd)
 {
     char *buf = kmalloc(VFS_PATH_MAX);
@@ -8896,9 +8916,7 @@ static char *fd_path_copy(const fd_entry_t *e, int fd)
     }
     n = procfs_object_path(e, buf, VFS_PATH_MAX - 1);
     if (n == 0) {
-        bkl_enter();
         n = procfs_readlink_fd((int)current_proc->tgid, fd, buf, VFS_PATH_MAX - 1);
-        bkl_exit();
     }
     if (n > 0) {
         copy = kmalloc((uint32_t)n + 1u);

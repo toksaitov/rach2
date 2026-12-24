@@ -12,8 +12,9 @@
  * /dev itself (DEVTREE_ROOT), a directory of /dev's table (DEVTREE_ROW,
  * synthfs.h), or a directory made here. The names devfs and synthfs give
  * are not looked up here; the caller refuses a new entry that would take
- * one (`EEXIST`). The functions run under the big kernel lock, and only
- * the allocation of a new entry may sleep, before anything is changed.
+ * one (`EEXIST`). The functions take a lock of their own, and no caller
+ * needs the big kernel lock. One that changes what a name leads to counts it
+ * for the walks (WALK_TABLES, walkseq.h) and may sleep; the others do not.
  */
 
 #define DEVTREE_ROOT   0
@@ -46,6 +47,9 @@ struct devtree_attr {
  * listens elsewhere, as systemd's does, removes the link and makes its own. */
 #define DEVTREE_LOG_TARGET "/var/run/log"
 
+/* The room for an entry's name, the NUL with it. */
+#define DEVTREE_NAME 256
+
 /** The id of the entry named by the `len` bytes at `name` in `parent`, or
  * 0 for none. */
 int devtree_child(int parent, const char *name, uint32_t len);
@@ -58,15 +62,27 @@ int devtree_child(int parent, const char *name, uint32_t len);
  */
 int devtree_resolve(const char *rel, uint32_t len);
 
+/**
+ * Hold the entry `id` for a caller that has found it by its name: once
+ * removed it goes on giving its attributes, and a link its target, as Linux's
+ * inode does with its last name gone, until `devtree_put` has given back each
+ * hold. 0, or -ENOENT for one removed already.
+ */
+int devtree_hold(int id);
+
+/** Give back one hold of `devtree_hold`. */
+void devtree_put(int id);
+
 /** Whether the entry `id` is there and is a directory: 1, 0 for a link,
- * -ENOENT for none. */
+ * -ENOENT for none and for one that is removed. */
 int devtree_is_dir(int id);
 
-/** Fill `a` with the attributes of the entry `id`: 0, or -ENOENT. */
+/** Fill `a` with the attributes of the entry `id`, there or held, `nlink` 0
+ * for a removed one: 0, or -ENOENT. */
 int devtree_attr(int id, struct devtree_attr *a);
 
-/** Copy the target of the link `id`, without a NUL, into `buf` of `cap`
- * bytes, cut to fit: its whole length, -ENOENT, or -EINVAL for a
+/** Copy the target of the link `id`, there or held, without a NUL, into `buf`
+ * of `cap` bytes, cut to fit: its whole length, -ENOENT, or -EINVAL for a
  * directory. */
 int devtree_readlink(int id, char *buf, uint32_t cap);
 
@@ -76,11 +92,14 @@ int devtree_readlink(int id, char *buf, uint32_t cap);
 void devtree_path(int id, char *out, int cap);
 
 /**
- * The `n`th entry of `parent`, in the order they were made: its name, inode
- * and directory type, `VFS_DT_DIR` or `VFS_DT_LNK`. 1, or 0 past the last.
- * The name stays valid until the entry is removed or renamed.
+ * The first entry of `parent` whose id is `from` or above: its name into
+ * `name`, of DEVTREE_NAME bytes, its inode and its directory type,
+ * `VFS_DT_DIR` or `VFS_DT_LNK`. Its id, or 0 past the last. A listing that
+ * goes on from the id after the last it gave skips no entry that stays,
+ * whatever is removed meanwhile: the ids are given in the order the entries
+ * are made, and a rename keeps them.
  */
-int devtree_dirent(int parent, int n, const char **name, uint32_t *ino, uint8_t *dtype);
+int devtree_dirent(int parent, int from, char *name, uint32_t *ino, uint8_t *dtype);
 
 /**
  * Make the entry `name` in `parent`: a directory with the permission bits
@@ -100,18 +119,27 @@ int devtree_make(int parent, const char *name, uint32_t mode, const char *target
  */
 int devtree_remove(int parent, const char *name, int dir);
 
+/* What `devtree_rename` is asked besides: to keep an entry at the new name,
+ * and to move a directory only. */
+#define DEVTREE_NOREPLACE 0x1
+#define DEVTREE_DIR       0x2
+
 /**
  * Move the entry `oname` of `from` to `nname` in `to`, replacing an entry
  * there as rename(2) does: a directory only by an empty directory
  * (-ENOTDIR, -ENOTEMPTY) and a link only by an entry that is no directory
- * (-EISDIR); with `noreplace` an entry there is -EEXIST. A directory moved
- * below itself is -EINVAL. 0, -ENOENT, -ENAMETOOLONG or -ENOMEM.
+ * (-EISDIR); with DEVTREE_NOREPLACE in `how` an entry there is -EEXIST, and
+ * with DEVTREE_DIR a link to move is -ENOTDIR. A directory moved below itself
+ * is -EINVAL. 0, -ENOENT, -ENAMETOOLONG or -ENOMEM.
  */
-int devtree_rename(int from, const char *oname, int to, const char *nname, int noreplace);
+int devtree_rename(int from, const char *oname, int to, const char *nname, int how);
 
-/** Set the permission bits of `id` to `mode` unless it is (uint32_t)-1,
- * and its owner and group unless each is (uint32_t)-1, and stamp its
- * change time. 0, or -ENOENT. */
-int devtree_setattr(int id, uint32_t mode, uint32_t uid, uint32_t gid);
+/** Set the permission bits of `id`, there or held, to `mode` unless it is
+ * (uint32_t)-1, and its owner and group unless each is (uint32_t)-1, and stamp
+ * its change time, for a caller whose right to do it was judged by `was`
+ * (`devtree_attr`): 0, -ENOENT, or -EAGAIN with nothing changed when its mode,
+ * owner or group is no longer the one in `was`. */
+int devtree_setattr(int id, const struct devtree_attr *was, uint32_t mode, uint32_t uid,
+                    uint32_t gid);
 
 #endif
