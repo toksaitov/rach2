@@ -64,6 +64,16 @@ int ext4_has_tree(const struct ext2_mount *em, const struct ext2_node *n)
     return (n->flags & EXT4_EXTENTS_FL) && (em->incompat & EXT4_INCOMPAT_EXTENTS);
 }
 
+uint64_t ext4_extent_limit(const struct ext2_mount *em)
+{
+    uint32_t most = 0xFFFFFFFFu;
+
+    if (!(em->ro_compat & EXT2_RO_HUGE_FILE)) {
+        most >>= em->block_shift - 9;
+    }
+    return (uint64_t)most << em->block_shift;
+}
+
 /* ---- the bytes of a node ---- */
 
 /** The entries of node `p`, and the room it has for them. */
@@ -590,7 +600,8 @@ static int inode_leave(struct ext2_mount *em, const struct ext2_node *n)
 /** Have all that the change `c` needs before its first byte changes: the blocks
  * of its new nodes, from `hint` on, and the handle's leave for every block it
  * writes and for the inode's, which keeps the block in the cache. 0; -EFBIG for
- * a tree of too many levels; or -errno, with nothing changed and nothing kept.
+ * a tree of too many levels or more nodes than `i_blocks` can count; or -errno,
+ * with nothing changed and nothing kept.
  */
 static int tree_prepare(struct tree_change *c, uint32_t hint)
 {
@@ -603,6 +614,9 @@ static int tree_prepare(struct tree_change *c, uint32_t hint)
     c->copy = 0;
     want = tree_wants(c, &top);
     if (want > (uint32_t)(path->depth - top) && path->depth == TREE_DEPTH) {
+        return -EFBIG;
+    }
+    if (want > ext2_node_blocks_room(c->em, c->n)) {
         return -EFBIG;
     }
     if (want > 0) {
@@ -849,7 +863,7 @@ static int tree_leave_names(struct ext2_mount *em, const struct ext2_node *n, ui
 static int tree_take(struct ext2_mount *em, struct ext2_node *n, uint32_t index, int unwritten,
                      struct ext2_run *run)
 {
-    uint32_t most = run->count, first;
+    uint32_t most = run->count, room = ext2_node_blocks_room(em, n), first;
     ext2_blk_t goal = 0;
     struct tree_change c;
     struct tree_extent e;
@@ -865,7 +879,11 @@ static int tree_take(struct ext2_mount *em, struct ext2_node *n, uint32_t index,
         goal = ext2_alloc_hint(em);
     }
     most = most < tree_longest(unwritten) ? most : tree_longest(unwritten);
-    most = names ? 1 : most;
+    most = most < room ? most : room;
+    most = names && most > 1 ? 1 : most;
+    if (most == 0) {
+        return -EFBIG;
+    }
     got = ext2_map_take(em, (uint32_t)goal, 0, most, &first);
     if (got < 0) {
         return got;
@@ -875,15 +893,16 @@ static int tree_take(struct ext2_mount *em, struct ext2_node *n, uint32_t index,
     e.phys = first;
     e.unwritten = unwritten;
     tree_edit_make(&c, &e, 1, 0);
+    ext2_node_blocks_add(n, (uint32_t)got * (em->block_size / 512));
     rc = names ? tree_leave_names(em, n, first) : 0;
     rc = rc == 0 ? tree_change(&c, first + (uint32_t)got) : rc;
     if (rc != 0) {
+        ext2_node_blocks_sub(n, (uint32_t)got * (em->block_size / 512));
         while (got > 0) {
             ext2_block_unwind(em, first + (uint32_t)--got);
         }
         return rc;
     }
-    ext2_node_blocks_add(n, (uint32_t)got * (em->block_size / 512));
     tree_keep(n, &e);
     run->phys = first;
     run->count = (uint32_t)got;

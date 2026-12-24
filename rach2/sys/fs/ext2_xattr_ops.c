@@ -320,7 +320,7 @@ static void change_note(const struct attr_change *c, uint32_t now)
 /** Whether `n`, which has no attribute block, cannot count one more. */
 static int blocks_full(const struct ext2_mount *em, const struct ext2_node *n)
 {
-    return !n->file_acl && n->blocks > 0xFFFFFFFFu - em->block_size / 512;
+    return !n->file_acl && ext2_node_blocks_room(em, n) == 0;
 }
 
 /* ---- a change in the caller's handle ---- */
@@ -474,7 +474,8 @@ static int attr_feature(struct ext2_mount *em)
 static int change_store(const struct attr_change *c, uint32_t now)
 {
     struct ext2_node *n = c->n;
-    uint32_t old = n->file_acl, blocks = n->blocks;
+    uint32_t old = n->file_acl;
+    uint64_t blocks = n->blocks;
     int inside = n->attrs_inside, rc;
 
     change_note(c, now);
@@ -484,7 +485,7 @@ static int change_store(const struct attr_change *c, uint32_t now)
     }
     if (rc != 0) {
         EXT2_NODE_SET(n, file_acl, old);
-        EXT2_NODE_SET(n, blocks, blocks);
+        ext2_node_blocks_set(n, blocks);
         n->attrs_inside = inside;
     }
     return rc;

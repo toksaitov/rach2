@@ -162,13 +162,12 @@ int ext2_node_hold_live(struct ext2_node *n)
     return 1;
 }
 
-/**
- * Begin a change of `n`, whose lock the caller holds, that a reader without the
- * lock must see whole (`node_size`, `ext2_walk_attrs`): `n->seq` is odd until
- * `node_seq_end`, as Linux's `i_size_write` keeps a sequence around the size of
- * a 32-bit kernel (include/linux/fs.h:976-981). Interrupts stay off while the
- * count is odd, since a reader spins until it is even. The interrupt state, for
- * `node_seq_end`.
+/** Begin a change of `n`, whose lock the caller holds, that a reader without
+ * the lock must see whole (`node_wide`, `ext2_walk_attrs`): `n->seq` is odd
+ * until `node_seq_end`, as Linux's `i_size_write` keeps a sequence around the
+ * size of a 32-bit kernel (include/linux/fs.h:976-981). Interrupts stay off
+ * while the count is odd, since a reader spins until it is even. The interrupt
+ * state, for `node_seq_end`.
  */
 static uint32_t node_seq_begin(struct ext2_node *n)
 {
@@ -211,7 +210,7 @@ static int node_seq_passed(const struct ext2_node *n, uint32_t at)
 /**
  * Set the size of `n`, whose lock the caller holds, without its mark, for a
  * piece of the file-write batch, which holds the node until its drain stores
- * it: stored so that `node_size` reads it whole without the lock, since on
+ * it: stored so that `node_wide` reads it whole without the lock, since on
  * i686 the 64-bit store is two, and a reader between them would see half of
  * each.
  */
@@ -261,18 +260,19 @@ void ext2_node_size_set(struct ext2_node *n, uint64_t size)
     ext2_node_size_batch(n, size);
 }
 
-/** The size of `n`, read whole without its lock, as Linux's `i_size_read`
- * reads it under the sequence (include/linux/fs.h:947-956). */
-static uint64_t node_size(const struct ext2_node *n)
+/** The field `wide` of `n`, its size or its blocks, read whole without its
+ * lock, as Linux's `i_size_read` reads the size under the sequence
+ * (include/linux/fs.h:947-956). */
+static uint64_t node_wide(const struct ext2_node *n, const uint64_t *wide)
 {
     uint32_t at;
-    uint64_t size;
+    uint64_t value;
 
     do {
         at = node_seq_read(n);
-        size = *(const volatile uint64_t *)&n->size;
+        value = *(const volatile uint64_t *)wide;
     } while (node_seq_passed(n, at));
-    return size;
+    return value;
 }
 
 /** A new node for `em`, zeroed, N_LOADING and held once by the caller,
@@ -513,6 +513,40 @@ static struct ext2_time time_load(const struct ext2_node *n, const uint8_t *raw,
     return t;
 }
 
+/** Whether `i_blocks` of `n` counts blocks of the volume, as no driver writes
+ * it before a file has 2^48 sectors, but another tool may. */
+static int blocks_whole(const struct ext2_mount *em, const struct ext2_node *n)
+{
+    return (em->ro_compat & EXT2_RO_HUGE_FILE) && (n->flags & EXT2_HUGE_FILE_FL);
+}
+
+/** The blocks of `n`, whose flags are read, in 512-byte units, from its slot
+ * `raw`: 32 bits, or with the feature `huge_file` 48. */
+static uint64_t blocks_get(const struct ext2_mount *em, const struct ext2_node *n,
+                           const uint8_t *raw)
+{
+    uint64_t blocks = ext2_le32(raw + 28);
+
+    if (em->ro_compat & EXT2_RO_HUGE_FILE) {
+        blocks |= (uint64_t)ext2_le16(raw + EXT2_BLOCKS_HIGH) << 32;
+    }
+    return blocks_whole(em, n) ? blocks << (em->block_shift - 9) : blocks;
+}
+
+/** Put the blocks of `n` into its slot `raw`, in the unit they were read in. */
+static void blocks_put(const struct ext2_mount *em, const struct ext2_node *n, uint8_t *raw)
+{
+    uint64_t blocks = node_wide(n, &n->blocks);
+
+    if (blocks_whole(em, n)) {
+        blocks >>= em->block_shift - 9;
+    }
+    LE32_PUT(raw + 28, (uint32_t)blocks);
+    if (em->ro_compat & EXT2_RO_HUGE_FILE) {
+        LE16_PUT(raw + EXT2_BLOCKS_HIGH, (uint32_t)(blocks >> 32));
+    }
+}
+
 /** Whether `n` is a fast symbolic link, its target in the pointer words:
  * a link whose `i_blocks` counts no block but its extended-attribute
  * block, as Linux's `ext2_inode_is_fast_symlink` decides. */
@@ -625,8 +659,8 @@ static int inode_load(struct ext2_mount *em, uint32_t ino, struct ext2_node *n, 
              (unsigned)n->mode);
         goto damaged;
     }
-    n->blocks = ext2_le32(raw + 28);
     n->flags = ext2_le32(raw + 32);
+    n->blocks = blocks_get(em, n, raw);
     n->generation = ext2_le32(raw + 100);
     n->file_acl = ext2_le32(raw + 104);
     if (report && n->file_acl != 0 && ext2_zone_check(em, ino, "attribute block", n->file_acl)) {
@@ -1364,12 +1398,11 @@ void ext2_walk_attrs(void *node, struct vfs_stat *st)
  * The `getattr` of `vfs_ops`: the inode's fields as the node has them, with
  * `i_blocks`, the generation and the flags lsattr sees, copied with no lock a
  * word at a time, as Linux's `generic_fillattr` reads the inode without its
- * lock, but for the size (`node_size`) and the mode with the owner and group
- * (`ext2_walk_attrs`), each read whole. A device's numbers are in the old
- * encoding in the first pointer word, major and minor a byte each, or in the
- * new one in the second
- * when the first is zero, and `rdev` packs them as the kernel does. Always
- * 0.
+ * lock, but for the size and the blocks (`node_wide`) and the mode with the
+ * owner and group (`ext2_walk_attrs`), each read whole. A device's numbers are
+ * in the old encoding in the first pointer word, major and minor a byte each,
+ * or in the new one in the second when the first is zero, and `rdev` packs them
+ * as the kernel does. Always 0.
  */
 int ext2_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
 {
@@ -1379,7 +1412,7 @@ int ext2_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
     k_memset(st, 0, sizeof(*st));
     ext2_walk_attrs(n, st);
     st->nlink = n->nlink;
-    st->size = node_size(n);
+    st->size = node_wide(n, &n->size);
     st->ino = n->ino;
     if ((n->mode & S_IFMT_) == S_IFCHR_ || (n->mode & S_IFMT_) == S_IFBLK_) {
         uint32_t major, minor;
@@ -1401,7 +1434,7 @@ int ext2_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
     st->mtime_nsec = n->mtime.nsec;
     st->ctime_sec = n->ctime.sec;
     st->ctime_nsec = n->ctime.nsec;
-    st->blocks = n->blocks;
+    st->blocks = node_wide(n, &n->blocks);
     st->blocks_known = 1;
     st->generation = n->generation;
     st->generation_known = 1;
@@ -1469,20 +1502,46 @@ void ext2_node_dirty(struct ext2_node *n)
     n->unstored |= EXT2_MARKED;
 }
 
+/** Set `n`'s `i_blocks` to `sectors` 512-byte units without its mark, for a
+ * piece of the file-write batch, as `ext2_node_size_batch` sets the size. */
+void ext2_node_blocks_batch(struct ext2_node *n, uint64_t sectors)
+{
+    uint32_t flags = node_seq_begin(n);
+
+    n->blocks = sectors;
+    node_seq_end(n, flags);
+}
+
+/** Set `n`'s `i_blocks` to `sectors` 512-byte units and mark the node
+ * (`ext2_node_dirty`). */
+void ext2_node_blocks_set(struct ext2_node *n, uint64_t sectors)
+{
+    ext2_node_dirty(n);
+    ext2_node_blocks_batch(n, sectors);
+}
+
 /** Add `sectors` 512-byte units to `n`'s `i_blocks` and mark the node
  * (`ext2_node_dirty`). */
 void ext2_node_blocks_add(struct ext2_node *n, uint32_t sectors)
 {
-    ext2_node_dirty(n);
-    n->blocks += sectors;
+    ext2_node_blocks_set(n, n->blocks + sectors);
 }
 
 /** Take `sectors` 512-byte units from `n`'s `i_blocks`, down to 0 at the
  * least, and mark the node (`ext2_node_dirty`). */
 void ext2_node_blocks_sub(struct ext2_node *n, uint32_t sectors)
 {
-    ext2_node_dirty(n);
-    n->blocks = n->blocks >= sectors ? n->blocks - sectors : 0;
+    ext2_node_blocks_set(n, n->blocks >= sectors ? n->blocks - sectors : 0);
+}
+
+/** How many more blocks of the volume `n`'s `i_blocks` can count, 2^31 at most:
+ * its field on the disk has 32 bits, or with the feature `huge_file` 48. */
+uint32_t ext2_node_blocks_room(const struct ext2_mount *em, const struct ext2_node *n)
+{
+    uint64_t most = em->ro_compat & EXT2_RO_HUGE_FILE ? 0xFFFFFFFFFFFFull : 0xFFFFFFFFull;
+    uint64_t left = n->blocks < most ? (most - n->blocks) >> (em->block_shift - 9) : 0;
+
+    return left < 0x80000000u ? (uint32_t)left : 0x80000000u;
 }
 
 /** Set the block pointer `*slot` of `n`'s tree to `b`: one in a pointer block
@@ -1593,17 +1652,17 @@ static int large_file_flag(struct ext2_mount *em)
 }
 
 /**
- * Encode the fields of `n` this driver keeps into the inode `raw`, leaving
- * its other bytes as they are; the deletion time is cleared, or has the next
+ * Encode the fields of `n` this driver keeps into the inode `raw`, leaving its
+ * other bytes as they are; the deletion time is cleared, or has the next
  * orphan's number for a file on that list (`ext2_orphan_next`). On a volume of
- * large inodes `raw` has EXT2_LARGE bytes or more, and the extra size and
- * the extra fields it covers are written too. The size is read whole
- * (`node_size`), since a drain encodes a node another process may be
+ * large inodes `raw` has EXT2_LARGE bytes or more, and the extra size and the
+ * extra fields it covers are written too. The size and the blocks are read
+ * whole (`node_wide`), since a drain encodes a node another process may be
  * resizing under its own lock.
  */
 static void inode_encode(struct ext2_mount *em, const struct ext2_node *n, uint8_t *raw)
 {
-    uint64_t size = node_size(n);
+    uint64_t size = node_wide(n, &n->size);
     int i;
 
     LE16_PUT(raw + 0, n->mode);
@@ -1615,7 +1674,7 @@ static void inode_encode(struct ext2_mount *em, const struct ext2_node *n, uint8
     LE32_PUT(raw + 20, ext2_orphan_next(em, n->ino)); /* i_dtime, which a live inode has none of */
     LE16_PUT(raw + 24, n->gid & 0xFFFFu);
     LE16_PUT(raw + 26, n->nlink);
-    LE32_PUT(raw + 28, n->blocks);
+    blocks_put(em, n, raw);
     LE32_PUT(raw + 32, n->flags);
     for (i = 0; i < (int)EXT2_NBLOCKS; i++) {
         LE32_PUT(raw + 40 + i * 4, n->block[i]);

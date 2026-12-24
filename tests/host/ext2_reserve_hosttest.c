@@ -1627,7 +1627,7 @@ uint32_t kirq_save(void)
 }
 
 /** Restore the flag and deliver the pending interrupt only after the size
- * sequence is even, when it can finish `node_size`. */
+ * sequence is even, when it can finish `node_wide`. */
 void kirq_restore(uint32_t flags)
 {
     irq_on = flags != 0;
@@ -1635,7 +1635,7 @@ void kirq_restore(uint32_t flags)
         irq_pending = 0;
         check(!(file.seq & 1u), "a size reader's interrupt waits for the even sequence");
         if (!(file.seq & 1u)) {
-            irq_size = node_size(&file);
+            irq_size = node_wide(&file, &file.size);
             irq_readers++;
         }
     }

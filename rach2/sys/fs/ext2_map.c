@@ -694,7 +694,9 @@ static int map_reach(struct ext2_mount *em, struct ext2_node *n, uint32_t index,
         uint8_t ptr[4];
 
         if (*slot == 0) {
-            rc = map_branch(em, n, slot, s->slot_at, s->level, s->hint);
+            rc = ext2_node_blocks_room(em, n) == 0
+                     ? -EFBIG
+                     : map_branch(em, n, slot, s->slot_at, s->level, s->hint);
             if (rc != 0) {
                 return rc;
             }
@@ -745,26 +747,25 @@ static int map_alloc_tree(struct ext2_mount *em, struct ext2_node *n, uint32_t i
 }
 
 /**
- * The block for data index `index` of `n`, allocated when missing, into
- * `*out`, with `*fresh` set for a new data block. A missing pointer block is
- * allocated and its zeros written before the pointer to it (`map_zero`), so
- * that the pointer cannot reach the disk over what the block held before;
- * an inode that has that pointer is stored at once. So is a new data block
- * that a pointer block names; one the inode names directly is the caller's
- * to write, before it stores the inode. A data block's pointer is
- * written after the block is in the bitmap, and a pointer block's after the
- * block's zeros. Each pointer block is marked at its level (`WRITE_LEVEL`),
- * so that a mount that writes back keeps that order too. A directory's
- * blocks are shared, as its entries are, and a regular file's are its own.
- * `n->blocks` and the inode's own pointers change in memory, each change
- * marking the node, after a store of a new indirect pointer that cleared the
- * mark too (`ext2_node_blocks_add`, `ext2_node_slot_set`); the caller
- * stores the inode with them,
- * and holds `n`'s lock and not `em->batch`. A block taken that a failure
- * leaves unnamed is freed again and `n->blocks` lowered, in memory and with
- * no store (`map_branch`). 0,
- * -EFBIG past the triple indirect's reach, -ENOSPC, -EIO for a block out of
- * range, reported (`ext2_zone_check`), or -errno.
+ * The block for data index `index` of `n`, allocated when missing, into `*out`,
+ * with `*fresh` set for a new data block. A missing pointer block is allocated
+ * and its zeros written before the pointer to it (`map_zero`), so that the
+ * pointer cannot reach the disk over what the block held before; an inode that
+ * has that pointer is stored at once. So is a new data block that a pointer
+ * block names; one the inode names directly is the caller's to write, before it
+ * stores the inode. A data block's pointer is written after the block is in the
+ * bitmap, and a pointer block's after the block's zeros. Each pointer block is
+ * marked at its level (`WRITE_LEVEL`), so that a mount that writes back keeps
+ * that order too. A directory's blocks are shared, as its entries are, and a
+ * regular file's are its own. `n->blocks` and the inode's own pointers change
+ * in memory, each change marking the node, after a store of a new indirect
+ * pointer that cleared the mark too (`ext2_node_blocks_add`,
+ * `ext2_node_slot_set`); the caller stores the inode with them, and holds `n`'s
+ * lock and not `em->batch`. A block taken that a failure leaves unnamed is
+ * freed again and `n->blocks` lowered, in memory and with no store
+ * (`map_branch`). 0, -EFBIG past the triple indirect's reach or what `i_blocks`
+ * can count, -ENOSPC, -EIO for a block out of range, reported
+ * (`ext2_zone_check`), or -errno.
  */
 int ext2_map_alloc(struct ext2_mount *em, struct ext2_node *n, uint32_t index, uint32_t *out,
                    int *fresh)
@@ -784,7 +785,7 @@ int ext2_map_alloc(struct ext2_mount *em, struct ext2_node *n, uint32_t index, u
         return rc;
     }
     if (s.block == 0) {
-        rc = ext2_alloc_block(em, s.hint, &b);
+        rc = ext2_node_blocks_room(em, n) == 0 ? -EFBIG : ext2_alloc_block(em, s.hint, &b);
         if (rc != 0) {
             return rc;
         }
@@ -973,6 +974,7 @@ static int map_run(struct ext2_mount *em, struct ext2_node *n, uint32_t index, u
 {
     struct map_slot s;
     int rc = map_reach(em, n, index, &s);
+    uint32_t room = ext2_node_blocks_room(em, n);
 
     run->phys = 0;
     run->count = 0;
@@ -981,6 +983,10 @@ static int map_run(struct ext2_mount *em, struct ext2_node *n, uint32_t index, u
         return rc;
     }
     most = most < s.left ? most : s.left;
+    most = most < room ? most : room;
+    if (most == 0) {
+        return -EFBIG;
+    }
     do {
         rc = map_step(em, n, index, &s, most - run->count, run);
     } while (rc > 0 && run->count < most);
@@ -1010,9 +1016,10 @@ static int map_run(struct ext2_mount *em, struct ext2_node *n, uint32_t index, u
  *
  * The caller holds `n`'s lock, alone for any `how` but EXT2_MAP_FIND. A file
  * with pointers has no unwritten blocks, so EXT2_MAP_RESERVE and
- * EXT2_MAP_WRITTEN are -EOPNOTSUPP there. 0; -EFBIG past the map's reach;
- * -ENOSPC; -EAGAIN under a plan, with `run->count` the blocks from `index` on
- * that the block it lacks maps, or 0 when that is not known; or -errno.
+ * EXT2_MAP_WRITTEN are -EOPNOTSUPP there. 0; -EFBIG past the map's reach or
+ * what `i_blocks` can count; -ENOSPC; -EAGAIN under a plan, with `run->count`
+ * the blocks from `index` on that the block it lacks maps, or 0 when that is
+ * not known; or -errno.
  */
 int ext2_map(struct ext2_mount *em, struct ext2_node *n, uint32_t index, uint32_t most, int how,
              struct ext2_run *run)

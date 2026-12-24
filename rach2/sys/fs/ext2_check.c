@@ -644,7 +644,7 @@ static int check_blocks(struct ext2_check *c, const struct ext2_node *n, int as_
         }
         named = 1;
     }
-    return check_size(c, n, n->blocks != count * (em->block_size / 512) + attr,
+    return check_size(c, n, n->blocks != (uint64_t)count * (em->block_size / 512) + attr,
                       named && last >= limit);
 }
 

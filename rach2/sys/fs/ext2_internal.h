@@ -103,6 +103,7 @@
 #define EXT2_FL_USER_VISIBLE    0x0003DFFFu
 #define EXT2_FL_USER_MODIFIABLE 0x000380FFu
 #define EXT2_INDEX_FL           0x00001000u /* a hashed index lies behind the entries */
+#define EXT2_HUGE_FILE_FL       0x00040000u /* i_blocks counts blocks of the volume */
 
 #define EXT2_COMPAT_HAS_JOURNAL  0x0004u
 #define EXT2_COMPAT_EXT_ATTR     0x0008u
@@ -111,6 +112,7 @@
 #define EXT2_COMPAT_ORPHAN_FILE  0x1000u
 #define EXT2_RO_SPARSE_SUPER     0x0001u
 #define EXT2_RO_LARGE_FILE       0x0002u
+#define EXT2_RO_HUGE_FILE        0x0008u /* i_blocks has 48 bits (`blocks_get`) */
 #define EXT2_RO_DIR_NLINK        0x0020u
 #define EXT2_RO_EXTRA_ISIZE      0x0040u
 #define EXT2_RO_ORPHAN_PRESENT   0x10000u /* the orphan file may have an orphan */
@@ -157,6 +159,7 @@
  * slot has attributes.
  */
 #define EXT2_GOOD_OLD     128u
+#define EXT2_BLOCKS_HIGH  116u /* the high 16 bits of i_blocks, with `huge_file` */
 #define EXT2_EXTRA_ISIZE  128u
 #define EXT2_CTIME_EXTRA  132u
 #define EXT2_MTIME_EXTRA  136u
@@ -313,10 +316,10 @@ struct ext2_node {
     uint32_t flags; /* i_flags, which the VFS enforces in part */
     uint32_t nlink;
     uint64_t size; /* 64 bits for a regular file, 32 for the rest */
-    /* Odd while `size`, or `mode`, `uid` and `gid`, change
+    /* Odd while `size`, `blocks`, or `mode`, `uid` and `gid`, change
      * (`node_seq_begin`). */
     uint32_t seq;
-    uint32_t blocks;              /* i_blocks, in 512-byte units */
+    uint64_t blocks;              /* i_blocks, in 512-byte units */
     uint32_t block[EXT2_NBLOCKS]; /* 12 direct, then single, double and triple indirect */
     struct ext2_time atime, mtime, ctime;
     struct ext2_time crtime; /* i_crtime, kept where `extra_isize` covers it */
@@ -650,7 +653,7 @@ struct ext2_mount {
 #endif
     uint32_t block_size;
     uint32_t block_shift; /* log2 of the block size: the kernel has no 64-bit division */
-    uint64_t file_limit;  /* the largest regular file the pointers and i_blocks address */
+    uint64_t file_limit;  /* the largest regular file with pointers (`ext2_file_limit`) */
     /* The superblock's block and inode counts, first data block, blocks and
      * inodes per group, inode size and first unreserved inode; the groups. */
     uint32_t blocks, inodes, first_data, bpg, ipg, groups, inode_size, first_ino;
@@ -1062,7 +1065,7 @@ int ext2_shutdown(struct vfs_mount *mnt, uint64_t deadline);
 void ext2_unmount(struct vfs_mount *mnt);
 int ext2_sb_note(struct ext2_mount *em);
 int ext2_super_get(struct ext2_mount *em, int use, struct ext2_meta *m, uint8_t **sb);
-uint64_t ext2_file_limit(uint32_t block_shift);
+uint64_t ext2_file_limit(uint32_t block_shift, int huge);
 void ext2_count_blocks(struct ext2_mount *em, int delta, uint32_t hint);
 void ext2_count_inodes(struct ext2_mount *em, int delta);
 uint64_t ext2_free_blocks(struct ext2_mount *em);
@@ -1119,8 +1122,11 @@ void ext2_node_relist(struct ext2_mount *em, struct ext2_node *n);
 struct ext2_time ext2_time_fit(const struct ext2_node *n, uint32_t extra_end, int64_t sec,
                                int64_t nsec);
 void ext2_node_dirty(struct ext2_node *n);
+void ext2_node_blocks_batch(struct ext2_node *n, uint64_t sectors);
+void ext2_node_blocks_set(struct ext2_node *n, uint64_t sectors);
 void ext2_node_blocks_add(struct ext2_node *n, uint32_t sectors);
 void ext2_node_blocks_sub(struct ext2_node *n, uint32_t sectors);
+uint32_t ext2_node_blocks_room(const struct ext2_mount *em, const struct ext2_node *n);
 void ext2_node_slot_set(struct ext2_node *n, uint32_t *slot, uint64_t slot_at, uint32_t b);
 void ext2_node_nlink_set(struct ext2_node *n, uint32_t nlink);
 void ext2_stamp(struct ext2_node *n, int which);
