@@ -1471,10 +1471,8 @@ static void vshm_release(struct vshm *vs)
     for (i = 0; i < 2; i++) {
         ev = vs->in[i].ev;
         if (ev) {
+            vshm_bell_drop(&vs->in[i]);
             vs->in[i].ev = NULL;
-            if (vs->in[i].hooked) {
-                (void)eventfd_hook_remove(ev, &vs->in[i].hook, NULL);
-            }
             eventfd_put(ev);
         }
         ev = vs->out[i];

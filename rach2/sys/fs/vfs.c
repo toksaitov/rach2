@@ -14709,7 +14709,8 @@ static int dir_big(const struct vfs_mount *mnt)
 int vfs_dirs_copy(struct fs_struct *to, struct fs_struct *from)
 {
     uint32_t path_room = 0, name_room = 0, path, name, flags;
-    struct vfs_text *root = NULL;
+    struct vfs_text *root_name = NULL;
+    struct vfs_ref cwd, root;
     char *text = NULL;
     int rc = 0;
 
@@ -14726,8 +14727,8 @@ int vfs_dirs_copy(struct fs_struct *to, struct fs_struct *from)
         path_room = path;
         name_room = name;
         text = path ? kmalloc(path) : NULL;
-        root = name ? kmalloc(VFS_TEXT_AT + name) : NULL;
-        if ((path && !text) || (name && !root)) {
+        root_name = name ? kmalloc(VFS_TEXT_AT + name) : NULL;
+        if ((path && !text) || (name && !root_name)) {
             kfree(text);
             kfree(root_name);
             return -ENOMEM;
@@ -14750,9 +14751,9 @@ int vfs_dirs_copy(struct fs_struct *to, struct fs_struct *from)
             text = NULL;
         }
         if (name) {
-            k_memcpy(root->s, from->root_name, name);
-            to->root_name = root->s;
-            root = NULL;
+            k_memcpy(root_name->s, from->root_name, name);
+            to->root_name = root_name->s;
+            root_name = NULL;
         }
     }
     spin_unlock_irqrestore(&from->lock, flags);
