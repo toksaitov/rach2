@@ -10740,7 +10740,7 @@ long sys_map_shadow_stack(isr_params_t *params)
  * The writes sleep and may wait for a file's lock, which comes before the
  * regions' lock, so each region is found again by address under the
  * regions' lock held to read and its file held across its write, with the
- * lock let go. 0, or -EIO when a write failed.
+ * lock let go. The big lock is not needed. 0, or -EIO when a write failed.
  */
 static int32_t msync_range(uintptr_t addr, uintptr_t end, int flush)
 {
