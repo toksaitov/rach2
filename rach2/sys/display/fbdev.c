@@ -8,6 +8,7 @@
 #include "../kio.h"
 #include "../kd.h"
 #include "../io/poll.h"
+#include "../proc/mutex.h"
 #include "../proc/wait_queue.h"
 #include "../fs/fd.h"
 #include "../fs/file.h"
@@ -21,9 +22,24 @@
  * memory, before it stores them with the console's lock held. */
 #define FB_CHUNK 4096u
 
-/* The big kernel lock serializes owners and descriptions. The console lock
- * also excludes interrupt output while the screen is handed over; the
- * keyboard's settings follow without it (`fb_handed_back`). */
+/* The lines of mode 13h's picture, and those drawn in one hold of the
+ * console's lock, which keeps interrupts off. */
+#define FB_PICTURE_LINES 200u
+#define FB_LINES         10u
+
+/* The changes of owner and of mode, one at a time: the stack of owners stays
+ * as it is while this is held, across the console's lock and the keyboard's
+ * settings, which follow a change without that lock (`fb_handed_back`), as
+ * Linux holds `fb_info->lock` over an open, a release and an ioctl
+ * (`lock_fb_info`). Taken before the terminal's locks and the console's, and
+ * never with a description's lock wanted, since a write holds that while it
+ * waits for the screen.
+ *
+ * What a call finds in a record or a handle, and `fb_top`, `fb_epoch` and
+ * `fb_held`, also change under the console's lock alone, which is what a
+ * read, a write, a poll and a DRM master take; `keyboard` is this lock's. */
+static struct mutex fb_lock = MUTEX_INIT_NAMED("fb_lock");
+
 struct fb_owner {
     struct fb_owner *previous;
     uint32_t pid;             /* thread group id, not a reusable process pointer */
@@ -51,7 +67,8 @@ static wait_queue_t fb_wq;
 static uint32_t fb_epoch; /* changes at every transfer or change of mode */
 static int fb_held;       /* a DRM master has the screen: writes wait */
 
-/** The owner attached to `e`, or NULL before its open has taken the screen. */
+/** The owner attached to `e`, or NULL before its open has taken the screen.
+ * The caller holds the console lock or `fb_lock`. */
 static struct fb_owner *fb_client(const fd_entry_t *e)
 {
     struct fb_handle *h = (struct fb_handle *)e->priv;
@@ -59,7 +76,8 @@ static struct fb_owner *fb_client(const fd_entry_t *e)
     return h ? h->owner : NULL;
 }
 
-/** Whether the description and calling process own the display now. */
+/** Whether the description and calling process own the display now. The
+ * caller holds the console lock or `fb_lock`. */
 static int fb_owned(const fd_entry_t *e)
 {
     return fb_top && fb_client(e) == fb_top && current_proc && fb_top->pid == current_proc->tgid;
@@ -83,7 +101,8 @@ static int fb_descendant(uint32_t owner)
 }
 
 /** Append the next alternating ownership event and wake readers and pollers.
- * A counter keeps every transition without allocating in the release path. */
+ * A counter keeps every transition without allocating in the release path.
+ * The caller holds the console lock. */
 static void fb_event(struct fb_owner *o)
 {
     o->pending++;
@@ -91,9 +110,10 @@ static void fb_event(struct fb_owner *o)
 }
 
 /** Remove `o` from the stack, giving the screen to the next owner or to the
- * console when it was on top. The caller holds the console lock; this does
- * not sleep. Returns 1 when the screen went to another, which the caller
- * finishes once it has let the console lock go (`fb_handed_back`), else 0. */
+ * console when it was on top. The caller holds `fb_lock` and the console
+ * lock; this does not sleep. Returns 1 when the screen went to another, which
+ * the caller finishes once it has let the console lock go (`fb_handed_back`),
+ * else 0. */
 static int fb_unlink(struct fb_owner *o)
 {
     struct fb_owner **at = &fb_top;
@@ -132,20 +152,25 @@ static int fb_unlink(struct fb_owner *o)
  * the console's terminal the settings of the owner now on top, or the
  * console's own, and then tell that owner. Without the console lock, since
  * the settings take the terminal's lock, under which a drain of COM1 takes
- * the console's. The caller has held the big lock since before `fb_unlink`,
- * so the owners have not changed.
+ * the console's. The caller has held `fb_lock` since before `fb_unlink`, so
+ * the owners have not changed.
  */
 static void fb_handed_back(void)
 {
+    uint32_t flags;
+
     kd_state_restore(fb_top ? &fb_top->keyboard : &fb_console);
+    flags = console_lock();
     /* Under a DRM master the screen comes back at `fb_unhold`. */
     if (fb_top && !fb_held) {
         fb_event(fb_top);
     }
+    console_unlock(flags);
 }
 
-/** Drop one description's reference to `o`. The caller holds the console
- * lock. A last close releases even when a forked child closes it last.
+/** Drop one description's reference to `o`. The caller holds `fb_lock` and
+ * the console lock. A last close releases even when a forked child closes it
+ * last.
  * Returns what `fb_unlink` returned, 0 when the owner stays. */
 static int fb_drop(struct fb_owner *o)
 {
@@ -161,80 +186,113 @@ static int fb_drop(struct fb_owner *o)
     return handed;
 }
 
-/** Take the screen for the caller and attach its description, as fb.h
- * specifies. Allocations precede any change of ownership, and the keyboard's
- * state is read before the console's lock is taken, since that takes the
- * terminal's lock, which goes first (`fb_handed_back`). */
-int32_t fb_take(fd_entry_t *e)
+/** A record for the calling process as the display's owner, not on the stack
+ * yet, with the console's sixteen colors as its palette; NULL without
+ * memory. */
+static struct fb_owner *fb_owner_new(void)
 {
-    struct fb_handle *h = (struct fb_handle *)e->priv;
+    struct fb_owner *o = (struct fb_owner *)kmalloc(sizeof(*o));
+    unsigned int i;
+
+    if (!o) {
+        return NULL;
+    }
+    k_memset(o, 0, sizeof(*o));
+    o->pid = current_proc->tgid;
+    o->next_event = FB_EVENT_LOST;
+    for (i = 0; i < 16; i++) {
+        unsigned int bright = (i & 8u) ? 85u : 0u;
+
+        o->palette[i * 3] = (uint8_t)((i & 4u ? 170u : 0u) + bright);
+        o->palette[i * 3 + 1] = (uint8_t)((i & 2u ? 170u : 0u) + bright);
+        o->palette[i * 3 + 2] = (uint8_t)((i & 1u ? 170u : 0u) + bright);
+    }
+    o->palette[6 * 3 + 1] = 85; /* CGA's dark yellow is brown. */
+    return o;
+}
+
+/** Put `o`, a new record, on top of the stack, with the screen in mode 13h:
+ * the owner or the console below keeps `keyboard`, its settings until now.
+ * The caller holds `fb_lock` and the console lock. */
+static void fb_link(struct fb_owner *o, const struct kd_state *keyboard)
+{
+    if (fb_top) {
+        fb_top->keyboard = *keyboard;
+        fb_top->mode = gfx_current.mode;
+        fb_event(fb_top);
+    } else {
+        fb_console = *keyboard;
+    }
+    o->previous = fb_top;
+    o->linked = 1;
+    fb_top = o;
+    fb_owner_pid = o->pid;
+    fb_epoch++;
+    fb_enter();
+    fb_set_palette(o->palette);
+}
+
+/** `fb_take`, with `fb_lock` held. Allocations precede any change of
+ * ownership, and the keyboard's state is read before the console's lock is
+ * taken, since that takes the terminal's lock, which goes first
+ * (`fb_handed_back`). A DRM master takes the screen under the console's lock
+ * alone, so whether one has it is asked there. */
+static int32_t fb_take_locked(fd_entry_t *e)
+{
+    struct fb_handle *h = (struct fb_handle *)e->priv, *handle = h;
+    struct fb_owner *o = fb_top, *fresh = NULL;
     struct kd_state keyboard;
-    struct fb_owner *o;
     uint32_t flags;
 
     if (fb_top && !fb_descendant(fb_top->pid)) {
         return -EBUSY;
     }
-    if (fb_held && (!fb_top || fb_top->pid != current_proc->tgid)) {
-        return -EBUSY;
-    }
     if (!h) {
-        h = (struct fb_handle *)kmalloc(sizeof(*h));
-        if (!h) {
+        handle = (struct fb_handle *)kmalloc(sizeof(*handle));
+        if (!handle) {
             return -ENOMEM;
         }
-        h->owner = NULL;
+        handle->owner = NULL;
     }
-    o = fb_top;
     if (!o || o->pid != current_proc->tgid) {
-        o = (struct fb_owner *)kmalloc(sizeof(*o));
+        o = fresh = fb_owner_new();
         if (!o) {
-            if (!e->priv) {
-                kfree(h);
+            if (!h) {
+                kfree(handle);
             }
             return -ENOMEM;
-        }
-        k_memset(o, 0, sizeof(*o));
-        o->pid = current_proc->tgid;
-        o->next_event = FB_EVENT_LOST;
-        {
-            unsigned int i;
-
-            for (i = 0; i < 16; i++) {
-                unsigned int bright = (i & 8u) ? 85u : 0u;
-
-                o->palette[i * 3] = (uint8_t)((i & 4u ? 170u : 0u) + bright);
-                o->palette[i * 3 + 1] = (uint8_t)((i & 2u ? 170u : 0u) + bright);
-                o->palette[i * 3 + 2] = (uint8_t)((i & 1u ? 170u : 0u) + bright);
-            }
-            o->palette[6 * 3 + 1] = 85; /* CGA's dark yellow is brown. */
         }
     }
     console_unblank_now();
     kd_state_save(&keyboard);
     flags = console_lock();
-    if (o != fb_top) {
-        if (fb_top) {
-            fb_top->keyboard = keyboard;
-            fb_top->mode = gfx_current.mode;
-            fb_event(fb_top);
-        } else {
-            fb_console = keyboard;
+    if (fresh && fb_held) {
+        console_unlock(flags);
+        kfree(fresh);
+        if (!h) {
+            kfree(handle);
         }
-        o->previous = fb_top;
-        o->linked = 1;
-        fb_top = o;
-        fb_owner_pid = o->pid;
-        fb_epoch++;
-        fb_enter();
-        fb_set_palette(o->palette);
+        return -EBUSY;
+    }
+    if (fresh) {
+        fb_link(fresh, &keyboard);
     }
     o->references++;
-    (void)fb_drop(h->owner); /* never the owner on top, which `o` is */
-    h->owner = o;
-    e->priv = h;
+    (void)fb_drop(handle->owner); /* never the owner on top, which `o` is */
+    handle->owner = o;
+    e->priv = handle;
     console_unlock(flags);
     return 0;
+}
+
+int32_t fb_take(fd_entry_t *e)
+{
+    int32_t rc;
+
+    mutex_lock(&fb_lock);
+    rc = fb_take_locked(e);
+    mutex_unlock(&fb_lock);
+    return rc;
 }
 
 int fb_taken(void)
@@ -247,9 +305,11 @@ int fb_taken(void)
 void fb_release_if_owner(uint32_t pid)
 {
     struct fb_owner *o;
-    uint32_t flags = console_lock();
+    uint32_t flags;
     int handed = 0;
 
+    mutex_lock(&fb_lock);
+    flags = console_lock();
     for (o = fb_top; o; o = o->previous) {
         if (o->pid == pid) {
             handed = fb_unlink(o);
@@ -260,14 +320,41 @@ void fb_release_if_owner(uint32_t pid)
     if (handed) {
         fb_handed_back();
     }
+    mutex_unlock(&fb_lock);
 }
 
-/** Whether events wait, or the owner has permanently left the stack. */
+/** Take the next event for `e` into `*event`: 1, or 0 when the owner has
+ * left the stack and every event is read, -EAGAIN when none waits, or -EBUSY
+ * for a description of another process. */
+static int32_t fb_event_take(fd_entry_t *e, struct fb_event *event)
+{
+    uint32_t flags = console_lock();
+    struct fb_owner *o = fb_client(e);
+    int32_t rc;
+
+    if (!o || o->pid != current_proc->tgid) {
+        rc = -EBUSY;
+    } else if (o->pending) {
+        event->type = o->next_event;
+        o->next_event = event->type == FB_EVENT_LOST ? FB_EVENT_REGAINED : FB_EVENT_LOST;
+        o->pending--;
+        rc = 1;
+    } else {
+        rc = o->linked ? -EAGAIN : 0;
+    }
+    console_unlock(flags);
+    return rc;
+}
+
+/** Whether a read has an answer: an event, or that none will come. */
 static int fb_readable(void *arg)
 {
-    struct fb_owner *o = fb_client((fd_entry_t *)arg);
+    uint32_t flags = console_lock();
+    const struct fb_owner *o = fb_client((fd_entry_t *)arg);
+    int ready = !o || o->pid != current_proc->tgid || o->pending != 0 || !o->linked;
 
-    return !o || o->pid != current_proc->tgid || o->pending != 0 || !o->linked;
+    console_unlock(flags);
+    return ready;
 }
 
 /** Read one whole event, waiting interruptibly unless O_NONBLOCK is set.
@@ -275,8 +362,8 @@ static int fb_readable(void *arg)
  * does, it consumes before the user copy, so -EFAULT loses that event. */
 static int32_t fb_read(fd_entry_t *e, char __user *buf, uint32_t count)
 {
-    struct fb_owner *o;
     struct fb_event event;
+    int32_t rc;
 
     if (count == 0) {
         return 0;
@@ -284,7 +371,7 @@ static int32_t fb_read(fd_entry_t *e, char __user *buf, uint32_t count)
     if (count < sizeof(event)) {
         return -EINVAL;
     }
-    while (!fb_readable(e)) {
+    while ((rc = fb_event_take(e, &event)) == -EAGAIN) {
         if (e->ofd && (e->ofd->status_flags & OFD_NONBLOCK)) {
             return -EAGAIN;
         }
@@ -292,16 +379,9 @@ static int32_t fb_read(fd_entry_t *e, char __user *buf, uint32_t count)
             return -EINTR;
         }
     }
-    o = fb_client(e);
-    if (!o || o->pid != current_proc->tgid) {
-        return -EBUSY;
+    if (rc <= 0) {
+        return rc;
     }
-    if (!o->pending) {
-        return 0;
-    }
-    event.type = o->next_event;
-    o->next_event = event.type == FB_EVENT_LOST ? FB_EVENT_REGAINED : FB_EVENT_LOST;
-    o->pending--;
     if (copy_to_user((void __user *)buf, &event, sizeof(event)) != 0) {
         return -EFAULT;
     }
@@ -312,25 +392,31 @@ static int32_t fb_read(fd_entry_t *e, char __user *buf, uint32_t count)
  * POLLOUT only for the active owner. Inherited handles report POLLERR. */
 static short fb_poll(fd_entry_t *e, short events, struct wait_queue **wq)
 {
-    struct fb_owner *o = fb_client(e);
+    const struct fb_owner *o;
     short mask = 0;
+    uint32_t flags;
 
     if (wq) {
         *wq = &fb_wq;
     }
+    flags = console_lock();
+    o = fb_client(e);
     if (!o || o->pid != current_proc->tgid) {
-        return POLLERR;
+        mask = POLLERR;
+    } else {
+        if (o->pending) {
+            mask |= POLLIN;
+        }
+        if (fb_owned(e) && !fb_held) {
+            mask |= POLLOUT;
+        }
+        mask &= events;
+        if (!o->linked) {
+            mask |= POLLHUP;
+        }
     }
-    if (o->pending) {
-        mask |= POLLIN;
-    }
-    if (!o->linked) {
-        return (mask & events) | POLLHUP;
-    }
-    if (fb_owned(e) && !fb_held) {
-        mask |= POLLOUT;
-    }
-    return mask & events;
+    console_unlock(flags);
+    return mask;
 }
 
 /** Draw the mode of the owner on top again on a screen the console was just
@@ -390,17 +476,28 @@ void fb_screen_moved(void)
     }
 }
 
+/** Whether `e` owns the screen and a DRM master has it now, so that a write
+ * waits. */
+static int fb_screen_away(const fd_entry_t *e)
+{
+    uint32_t flags = console_lock();
+    int away = fb_held && fb_owned(e);
+
+    console_unlock(flags);
+    return away;
+}
+
 /** Whether a write may go on: no DRM master has the screen, or `arg`'s
  * description has lost it, which the write then reports. */
 static int fb_writable(void *arg)
 {
-    return !fb_held || !fb_owned((fd_entry_t *)arg);
+    return !fb_screen_away((const fd_entry_t *)arg);
 }
 
 /** The byte extent of the active mode, for seeks and bounded writes. */
 uint32_t fb_size(void)
 {
-    return gfx_current.size;
+    return *(volatile uint32_t *)&gfx_current.size;
 }
 
 /**
@@ -410,7 +507,7 @@ uint32_t fb_size(void)
  */
 static int32_t fb_wait_screen(fd_entry_t *e)
 {
-    while (fb_held && fb_owned(e)) {
+    while (fb_screen_away(e)) {
         if (e->ofd && (e->ofd->status_flags & OFD_NONBLOCK)) {
             return -EAGAIN;
         }
@@ -429,6 +526,14 @@ struct fb_shot {
     uint32_t at;
     uint32_t epoch;
 };
+
+/** Whether `e` still owns the screen as `shot` found it. The caller holds the
+ * console lock. */
+static int fb_same(const fd_entry_t *e, const struct fb_shot *shot)
+{
+    return fb_owned(e) && gfx_current.mode == shot->mode && gfx_current.size == shot->size &&
+           fb_epoch == shot->epoch;
+}
 
 /**
  * Copy `count` bytes of `buf` to the pixels at `shot->at` in pieces of
@@ -450,8 +555,7 @@ static uint32_t fb_store(fd_entry_t *e, const char __user *buf, uint32_t count, 
             break;
         }
         flags = console_lock();
-        same = fb_owned(e) && gfx_current.mode == shot->mode && gfx_current.size == shot->size &&
-               fb_epoch == shot->epoch;
+        same = fb_same(e, shot);
         if (same) {
             k_memcpy(gfx_current.framebuffer + shot->at + done, chunk, n);
             if (shot->mode == GFX_MODE_NATIVE) {
@@ -467,6 +571,37 @@ static uint32_t fb_store(fd_entry_t *e, const char __user *buf, uint32_t count, 
     return done;
 }
 
+/** Show the picture a write stored, FB_LINES of its lines at a time, each
+ * under the console's lock while `e` still owns the screen as `shot` found
+ * it: a picture drawn after that would land on the next owner's screen, or on
+ * a buffer the console has given back. */
+static void fb_show(const fd_entry_t *e, const struct fb_shot *shot)
+{
+    uint32_t line, flags;
+    int same = 1;
+
+    for (line = 0; same && line < FB_PICTURE_LINES; line += FB_LINES) {
+        flags = console_lock();
+        same = fb_same(e, shot);
+        if (same) {
+            fb_present_lines(line, FB_LINES);
+        }
+        console_unlock(flags);
+    }
+}
+
+/** What a write that stored nothing answers: 0 when a DRM master took the
+ * screen from `e`, for the caller to wait and start again, -EFAULT when `e`
+ * has it as `shot` found it, and otherwise -EBUSY. */
+static int32_t fb_nothing_stored(const fd_entry_t *e, const struct fb_shot *shot)
+{
+    uint32_t flags = console_lock();
+    int32_t rc = !fb_owned(e) ? -EBUSY : fb_held ? 0 : fb_epoch == shot->epoch ? -EFAULT : -EBUSY;
+
+    console_unlock(flags);
+    return rc;
+}
+
 /**
  * One pass of `fb_write` in the mode in force: the bytes written, or
  * -errno; 0 when a DRM master took the screen before the first byte, for
@@ -474,22 +609,27 @@ static uint32_t fb_store(fd_entry_t *e, const char __user *buf, uint32_t count, 
  */
 static int32_t fb_write_pass(fd_entry_t *e, const char __user *buf, uint32_t count)
 {
-    gfx_mode_t mode = gfx_current.mode;
     uint64_t at = e->ofd ? e->ofd->offset : 0;
-    uint32_t size = gfx_current.size;
-    uint32_t epoch = fb_epoch;
     struct fb_shot shot;
-    uint32_t done;
+    uint32_t done, flags;
     uint8_t *chunk;
+    int owned;
 
-    if (!fb_owned(e) || mode == GFX_MODE_NONE) {
+    flags = console_lock();
+    owned = fb_owned(e);
+    shot.mode = gfx_current.mode;
+    shot.size = gfx_current.size;
+    shot.epoch = fb_epoch;
+    console_unlock(flags);
+    if (!owned || shot.mode == GFX_MODE_NONE) {
         return -EBUSY;
     }
-    if (at > size) {
+    if (at > shot.size) {
         return -EFBIG;
     }
-    if (count > size - (uint32_t)at) {
-        count = size - (uint32_t)at;
+    shot.at = (uint32_t)at;
+    if (count > shot.size - shot.at) {
+        count = shot.size - shot.at;
     }
     if (count == 0) {
         return -ENOSPC;
@@ -498,23 +638,16 @@ static int32_t fb_write_pass(fd_entry_t *e, const char __user *buf, uint32_t cou
     if (chunk == NULL) {
         return -ENOMEM;
     }
-    shot.mode = mode;
-    shot.size = size;
-    shot.at = (uint32_t)at;
-    shot.epoch = epoch;
     done = fb_store(e, buf, count, chunk, &shot);
     kfree(chunk);
-    if (done == 0 && fb_held && fb_owned(e)) {
-        return 0;
-    }
     if (done == 0) {
-        return fb_owned(e) && fb_epoch == epoch ? -EFAULT : -EBUSY;
+        return fb_nothing_stored(e, &shot);
     }
-    if (mode == GFX_MODE_NATIVE && e->ofd) {
+    if (shot.mode == GFX_MODE_NATIVE && e->ofd) {
         e->ofd->offset = at + done;
     }
-    if (mode == GFX_MODE_VGA_13H && fb_owned(e) && fb_epoch == epoch) {
-        fb_present();
+    if (shot.mode == GFX_MODE_VGA_13H) {
+        fb_show(e, &shot);
     }
     return (int32_t)done;
 }
@@ -572,6 +705,111 @@ static void fb_rewind(fd_entry_t *e)
     }
 }
 
+/** FB_SETPALETTE: load mode 13h's 768 bytes at `arg` as the palette of the
+ * owner `e`: 0, -EFAULT, or -EBUSY for a caller that is not the owner or
+ * whose screen changed while the bytes came in. */
+static int32_t fb_set_colors(const fd_entry_t *e, uintptr_t arg)
+{
+    uint8_t palette[768];
+    uint32_t flags, epoch;
+    int32_t rc = 0;
+
+    flags = console_lock();
+    epoch = fb_epoch;
+    if (!fb_owned(e)) {
+        rc = -EBUSY;
+    }
+    console_unlock(flags);
+    if (rc != 0) {
+        return rc;
+    }
+    if (!arg || copy_from_user(palette, (const void __user *)arg, sizeof(palette)) != 0) {
+        return -EFAULT;
+    }
+    flags = console_lock();
+    if (!fb_owned(e) || fb_epoch != epoch) {
+        rc = -EBUSY;
+    } else {
+        k_memcpy(fb_top->palette, palette, sizeof(palette));
+        fb_set_palette(palette);
+    }
+    console_unlock(flags);
+    return rc;
+}
+
+/** FB_GETINFO: the framebuffer into the struct fb_screen at `arg`, for the
+ * owner `e`: 0, -EBUSY for another caller, -ENODEV on the VGA's text mode, or
+ * -EFAULT. */
+static int32_t fb_get_info(const fd_entry_t *e, uintptr_t arg)
+{
+    struct fb_screen screen;
+    uint32_t flags = console_lock();
+    int32_t rc = !fb_owned(e) ? -EBUSY : fb_screen(&screen) != 0 ? -ENODEV : 0;
+
+    console_unlock(flags);
+    if (rc != 0) {
+        return rc;
+    }
+    if (!arg || copy_to_user((void __user *)arg, &screen, sizeof(screen)) != 0) {
+        return -EFAULT;
+    }
+    return 0;
+}
+
+/** Put the screen of the owner `e` in `mode`, mode 13h or the native one,
+ * unless it is in it: 1 when it changed, 0, or -ENODEV for a native mode the
+ * screen cannot have. The caller holds `fb_lock`. */
+static int32_t fb_change_mode(gfx_mode_t mode)
+{
+    int32_t rc = 1;
+    uint32_t flags;
+
+    if (gfx_current.mode == mode) {
+        return 0;
+    }
+    if (mode == GFX_MODE_VGA_13H) {
+        console_unblank_now();
+    }
+    flags = console_lock();
+    if (mode == GFX_MODE_VGA_13H) {
+        fb_enter();
+        fb_set_palette(fb_top->palette);
+    } else if (fb_enter_native() == NULL) {
+        rc = -ENODEV;
+    }
+    if (rc == 1) {
+        fb_epoch++;
+    }
+    console_unlock(flags);
+    return rc;
+}
+
+/** The mode requests of `fb_ioctl`: 1 when the description's offset goes back
+ * to 0, or what `fb_ioctl` returns. The caller holds `fb_lock`. */
+static int32_t fb_mode_request(fd_entry_t *e, uint32_t request)
+{
+    uint32_t flags;
+    int32_t rc;
+
+    if (!fb_owned(e)) {
+        if (fb_top != NULL || request != FB_MODE_13H) {
+            return -EBUSY;
+        }
+        rc = fb_take_locked(e);
+        return rc == 0 ? 1 : rc;
+    }
+    if (request != FB_MODE_TEXT) {
+        return fb_change_mode(request == FB_MODE_13H ? GFX_MODE_VGA_13H : GFX_MODE_NATIVE);
+    }
+    flags = console_lock();
+    rc = fb_unlink(fb_top);
+    console_unlock(flags);
+    if (rc) {
+        fb_handed_back();
+    }
+    return 0;
+}
+
 /**
  * ioctl(2) on /fb, the requests of <rach2/fb.h>: FB_MODE_13H, FB_MODE_TEXT,
  * FB_SETPALETTE, FB_GETINFO and FB_MODE_NATIVE. Returns 0 or a negative
@@ -591,88 +829,25 @@ static void fb_rewind(fd_entry_t *e)
  */
 static int32_t fb_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
 {
-    uint32_t flags;
-    uint32_t epoch = fb_epoch;
     int32_t rc;
 
-    if (request != FB_MODE_13H && request != FB_MODE_TEXT && request != FB_SETPALETTE &&
-        request != FB_GETINFO && request != FB_MODE_NATIVE) {
+    if (request == FB_SETPALETTE) {
+        return fb_set_colors(e, arg);
+    }
+    if (request == FB_GETINFO) {
+        return fb_get_info(e, arg);
+    }
+    if (request != FB_MODE_13H && request != FB_MODE_TEXT && request != FB_MODE_NATIVE) {
         return -ENOTTY;
     }
-    if (!fb_owned(e) && (fb_owner_pid != 0 || request != FB_MODE_13H)) {
-        return -EBUSY;
+    mutex_lock(&fb_lock);
+    rc = fb_mode_request(e, request);
+    mutex_unlock(&fb_lock);
+    if (rc == 1) {
+        fb_rewind(e); /* past the lock: a write that waits for the screen holds the offset's */
+        rc = 0;
     }
-    switch (request) {
-    case FB_MODE_13H:
-        if (!fb_owned(e)) {
-            rc = fb_take(e);
-            if (rc == 0) {
-                fb_rewind(e);
-            }
-            return rc;
-        }
-        if (gfx_current.mode != GFX_MODE_VGA_13H) {
-            console_unblank_now();
-            flags = console_lock();
-            fb_enter();
-            fb_set_palette(fb_top->palette);
-            fb_epoch++;
-            console_unlock(flags);
-            fb_rewind(e);
-        }
-        return 0;
-    case FB_MODE_NATIVE:
-        if (gfx_current.mode != GFX_MODE_NATIVE) {
-            uint8_t *pixels;
-
-            flags = console_lock();
-            pixels = fb_enter_native();
-            if (pixels) {
-                fb_epoch++;
-            }
-            console_unlock(flags);
-            if (pixels == NULL) {
-                return -ENODEV;
-            }
-            fb_rewind(e);
-        }
-        return 0;
-    case FB_MODE_TEXT:
-        flags = console_lock();
-        rc = fb_unlink(fb_top);
-        console_unlock(flags);
-        if (rc) {
-            fb_handed_back();
-        }
-        return 0;
-    case FB_GETINFO: {
-        struct fb_screen screen;
-
-        if (fb_screen(&screen) != 0) {
-            return -ENODEV;
-        }
-        if (!arg || copy_to_user((void __user *)arg, &screen, sizeof(screen)) != 0) {
-            return -EFAULT;
-        }
-        return 0;
-    }
-    default: {
-        uint8_t palette[768];
-
-        if (!arg || copy_from_user(palette, (const void __user *)arg, sizeof(palette)) != 0) {
-            return -EFAULT;
-        }
-        flags = console_lock();
-        if (!fb_owned(e) || fb_epoch != epoch) {
-            console_unlock(flags);
-            return -EBUSY;
-        }
-        k_memcpy(fb_top->palette, palette, sizeof(palette));
-        fb_set_palette(palette);
-        console_unlock(flags);
-        return 0;
-    }
-    }
+    return rc;
 }
 
 /** Release the description's owner reference, wherever the caller sits in
@@ -687,14 +862,25 @@ static void fb_close(fd_entry_t *e)
     if (!h) {
         return;
     }
+    mutex_lock(&fb_lock);
     flags = console_lock();
     handed = fb_drop(h->owner);
     console_unlock(flags);
     if (handed) {
         fb_handed_back();
     }
+    mutex_unlock(&fb_lock);
     kfree(h);
     e->priv = NULL;
 }
 
-const struct file_ops fb_file_ops = {fb_read, fb_write, fb_poll, fb_ioctl, fb_close, NULL, NULL, 0};
+const struct file_ops fb_file_ops = {fb_read,
+                                     fb_write,
+                                     fb_poll,
+                                     fb_ioctl,
+                                     fb_close,
+                                     NULL,
+                                     NULL,
+                                     FILE_OPS_UNLOCKED | FILE_OPS_POLL_UNLOCKED |
+                                         FILE_OPS_READS_UNLOCKED | FILE_OPS_WRITES_UNLOCKED |
+                                         FILE_OPS_ENDS_UNLOCKED};

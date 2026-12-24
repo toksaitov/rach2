@@ -100,8 +100,12 @@ void fb_set_palette(const uint8_t *data);
 
 /** Show the picture written to mode 13h's pixels, on a framebuffer console,
  * where the VGA's memory reaches no screen; nothing on a VGA or at the
- * native mode, whose pixels are the screen's. */
+ * native mode, whose pixels are the screen's. The caller holds the console's
+ * lock. */
 void fb_present(void);
+
+/** `fb_present` of the `count` lines from line `first` of the picture's 200. */
+void fb_present_lines(uint32_t first, uint32_t count);
 
 /*
  * The /fb device, display/fbdev.c: the descriptor an open of "fb" makes
@@ -116,8 +120,9 @@ extern const struct file_ops fb_file_ops;
 
 /** Attach the open description `e` and make the calling process the display's
  * owner, at mode 13h, the console unblanked first; 0, -ENOMEM, or -EBUSY for
- * a caller outside the current owner's descendants. Same-owner opens share
- * its ownership. */
+ * a caller outside the current owner's descendants, or a new owner while a DRM
+ * master has the screen. Same-owner opens share its ownership. Process
+ * context, no lock held. */
 int32_t fb_take(struct fd_entry *e);
 
 /**
@@ -132,7 +137,7 @@ uint32_t fb_size(void);
 int fb_taken(void);
 
 /** Release the stack entry for thread group `pid`, active or suspended,
- * before its process record can be reaped. Process context, big lock held. */
+ * before its process record can be reaped. Process context, no lock held. */
 void fb_release_if_owner(uint32_t pid);
 
 /**
