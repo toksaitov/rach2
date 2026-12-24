@@ -330,16 +330,16 @@ static int blocks_full(const struct ext2_mount *em, const struct ext2_node *n)
 static int feature_log(struct ext2_mount *em)
 {
     struct ext2_meta m;
-    int rc = 0;
+    uint8_t *sb;
+    int rc;
 
     if (em->compat & EXT2_COMPAT_EXT_ATTR) {
         return 0;
     }
     ext2_super_lock(em);
-    rc = ext2_meta_get(em, META_SUPER, 0, 1024u >> em->block_shift, META_CHANGE, &m);
+    rc = ext2_super_get(em, META_CHANGE, &m, &sb);
     if (rc == 0) {
-        LE32_PUT(m.data + (1024u & (em->block_size - 1)) + 92,
-                 ext2_feature_add(em, &em->compat, EXT2_COMPAT_EXT_ATTR));
+        LE32_PUT(sb + 92, ext2_feature_add(em, &em->compat, EXT2_COMPAT_EXT_ATTR));
         rc = ext2_meta_put(&m, 1);
     }
     ext2_super_unlock(em);
