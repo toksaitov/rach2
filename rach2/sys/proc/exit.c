@@ -61,19 +61,18 @@ static void exit_tell_end(process_t *leader)
 }
 
 /** The part of `proc_release` under the list lock: `p` leaves the list with
- * its id, and when it was the last thread beside a leader that ended before
- * it, the process has now ended whole and its end is told. */
+ * its id, its counts left to the process first, a leader's too, since a reader
+ * of the process's CPU clock may hold it past its reaping, as Linux's
+ * __exit_signal adds every thread's; and when it was the last thread beside a
+ * leader that ended before it, the process has now ended whole and its end is
+ * told. */
 static void release_unlist(process_t *p)
 {
     process_t *leader = p->tg->leader;
 
-    if (p == leader) {
-        proc_unlist(p);
-        return;
-    }
     proc_thread_fold(p);
     proc_unlist(p);
-    if (proc_ended(leader)) {
+    if (p != leader && proc_ended(leader)) {
         exit_tell_end(leader);
     }
 }

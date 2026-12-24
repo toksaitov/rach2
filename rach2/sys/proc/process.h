@@ -1450,10 +1450,10 @@ void proc_free_parts(process_t *p);
 void free_process(process_t *proc);
 
 /** Free the record of the thread `p`, which has ended and which no wait
- * reports any more, as Linux's release_task does: a thread that does not
- * lead its process leaves its counts to it (`proc_thread_fold`), and when it
- * was the last beside a leader that had ended before it, the end of the
- * whole process is told now, to the leader's tracer or its parent. The
+ * reports any more, as Linux's release_task does: the thread leaves its
+ * counts to its process (`proc_thread_fold`), and when it was the last
+ * beside a leader that had ended before it, the end of the whole process is
+ * told now, to the leader's tracer or its parent. The
  * caller has taken `p` off the zombies by marking it PROC_UNUSED, so that
  * nobody else frees it, and holds no spinlock. Defined in exit.c. */
 void proc_release(process_t *p);
