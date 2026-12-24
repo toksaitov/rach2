@@ -5276,6 +5276,43 @@ int vfs_walk_begin(struct walk_seen *seen)
     return !vfs_stamp_failed() && calm;
 }
 
+int vfs_names_lock(void)
+{
+    if (bkl_held() || (current_proc && current_proc->walk_free)) {
+        return VFS_NAMES_HELD;
+    }
+    if (mounts_big() || !current_proc) {
+        bkl_enter();
+        return VFS_NAMES_LOCKED;
+    }
+    current_proc->walk_free = 1;
+    return VFS_NAMES_FREE;
+}
+
+void vfs_names_unlock(int how)
+{
+    if (how == VFS_NAMES_LOCKED) {
+        bkl_exit();
+    } else if (how == VFS_NAMES_FREE) {
+        current_proc->walk_free = 0;
+    }
+}
+
+/** Whether the walk of `flags` that answered `ref` ended on a KRFFS that was
+ * mounted since its call found none and went on without the big lock
+ * (`vfs_names_lock`): 1 with the answer and its namespace lock let go of. */
+static int walk_unlocked_end(struct vfs_ref *ref, int flags)
+{
+    if (!current_proc || !current_proc->walk_free || !nodes_big(ref->mnt) || bkl_held()) {
+        return 0;
+    }
+    if (flags & VFS_WALK_LOCK) {
+        vfs_walk_unlock(ref->mnt);
+    }
+    vfs_ref_release(ref);
+    return 1;
+}
+
 /**
  * Resolve one path, as `vfs_resolve` says; with WALK_UNMOUNT, for an unmount,
  * the walk may end on a mount whose device has gone, though it looks up no name
@@ -5378,6 +5415,10 @@ static int resolve_path(const struct vfs_ref *start, const char *path, int flags
         walk_goes_again(&lost);
         full |= seen.full;
         big = !big;
+    }
+    if (rc == 0 && walk_unlocked_end(&w.cur, flags)) {
+        walk_record_clear(record, 1);
+        rc = walk_call_again();
     }
     if (rc == 0) {
         *out = w.cur;
@@ -5594,6 +5635,9 @@ int vfs_resolve_cwd(int flags, struct vfs_ref *ref)
         }
         rc = cwd_take(flags, ref, &seen);
     } while (rc == WALK_AGAIN);
+    if (rc == 0 && walk_unlocked_end(ref, flags)) {
+        return walk_call_again();
+    }
     return rc == CWD_NO_PAIR ? 1 : rc;
 }
 
