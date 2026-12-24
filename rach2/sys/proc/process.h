@@ -645,6 +645,9 @@ struct process {
         uint32_t depth;
         uint32_t write;
     } mmap_holds[2];
+    /* Set by the thread's last put of a mapped file (`vm_file_put`), and
+     * cleared by its `mm_reap`, which waits for the release. */
+    int file_put;
     /* It waits, with its registers and floating-point state saved, for the
      * core another thread of its process writes (`core_park`). */
     uint32_t core_parked;

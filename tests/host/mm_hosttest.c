@@ -300,6 +300,14 @@ int wq_wait_event_idle(wait_queue_t *wq, wq_cond_fn cond, void *arg)
     return 0;
 }
 
+/** No wait: no other thread releases a file here. */
+int wq_wait_event_nointr(wait_queue_t *wq, wq_cond_fn cond, void *arg)
+{
+    (void)wq;
+    CHECK(cond(arg), "a reap waits for no release of another thread");
+    return 0;
+}
+
 /** Count a wake, of kmmput. */
 void wq_wake_all(wait_queue_t *wq)
 {
@@ -321,13 +329,27 @@ int vm_file_dead(void)
 
 /** The next of `dead_files`; the look that finds none ends a reap, and is
  * counted as one. */
-struct vm_file *vm_file_dead_take(void)
+struct vm_file *vm_file_dead_take(struct vm_ending *e)
 {
     struct vm_file *f = dead_files;
 
+    (void)e;
     reaps += f == NULL;
     dead_files = f ? f->dead : NULL;
     return f;
+}
+
+/** End a release; no other thread waits for one here. */
+int vm_ending_over(struct vm_ending *e)
+{
+    (void)e;
+    return 0;
+}
+
+/** No other thread releases a file here. */
+int vm_ending_mine(void)
+{
+    return 0;
 }
 
 /** Drop a reference, the last of which leaves the file waiting. */
@@ -337,6 +359,12 @@ void vm_file_put(struct vm_file *f)
         f->dead = dead_files;
         dead_files = f;
     }
+}
+
+/** `vm_file_put`, which nobody waits after here either. */
+void vm_file_leave(struct vm_file *f)
+{
+    vm_file_put(f);
 }
 
 /** Stop the test: a panic is a failure of the row that made it. */
