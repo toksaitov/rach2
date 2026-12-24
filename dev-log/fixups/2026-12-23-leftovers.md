@@ -149,7 +149,7 @@ Stops and waits without an end:
 | A program that starts and ends threads quickly got `ENOMEM` from `clone` | `715057d47` | twelfth |
 | * Each open of a device or of a file of `/sys` lost 512 bytes of the heap, until the machine hung. The twelfth and the thirteenth have it | `6db14d872` | fourteenth |
 | * A connection of the bus stood still, and a restart took 175 s. The thirteenth alone has it | `18bd2ac75` | fourteenth |
-| * Each end of a child of a process with a `chroot` damaged the kernel's heap. The tenth to the eighteenth have it | `cd84e70f9` | nineteenth |
+| * Each end of a child of a process with a `chroot` damaged the kernel's heap. The twelfth to the eighteenth have it, by reading | `cd84e70f9` | nineteenth |
 | A thread that waits for a child, a shared futex whose page had been to swap, and the waiter of an io_uring whose thread had ended slept for ever | `06d8873ce`, `10e838c7a`, `5289095f2` | nineteenth |
 | A release of the graphics card beside the close of a buffer stopped the kernel; forced on the fake card, not met | `8eb392dcc` | nineteenth |
 | * A read of a wired card's counts beside its unbind called address 0. The eighteenth has it | `c24fe8b716` | nineteenth |
