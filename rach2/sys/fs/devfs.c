@@ -2347,20 +2347,28 @@ int devfs_disk_node_at(int i, const char **name, uint32_t *major, uint32_t *mino
 
 static const struct devfs_entry *devfs_find(const char *name);
 
+/* The big lock guards the nodes of the disks and the ones drivers make. */
 int devfs_numbers(const char *path, uint32_t *major, uint32_t *minor)
 {
     const struct devfs_entry *dev;
+    int big;
 
     if (path[0] != '/' || path[1] != 'd' || path[2] != 'e' || path[3] != 'v' || path[4] != '/') {
         return 0;
     }
-    dev = devfs_find(path + 5);
-    if (!dev) {
-        return 0;
+    big = !devfs_name_fixed(path + 5) && !bkl_held();
+    if (big) {
+        bkl_enter();
     }
-    *major = dev->major;
-    *minor = dev->minor;
-    return 1;
+    dev = devfs_find(path + 5);
+    if (dev) {
+        *major = dev->major;
+        *minor = dev->minor;
+    }
+    if (big) {
+        bkl_exit();
+    }
+    return dev != NULL;
 }
 
 void devfs_each_char(void (*fn)(const char *name, uint32_t major, uint32_t minor, void *arg),
