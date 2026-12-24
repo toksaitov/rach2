@@ -108,10 +108,11 @@ set -eu
 NEW_KERNEL=4df55670bc51edf3b121fdc12168a21172469610eacf63800b94fe52e80761d0
 NEW=/nix/store/khchrdbbbp4b25h8gw9kamg1bg337y9k-nixos-system-rach2-27.05pre-git
 COMMIT=6f41557f54aeb26727686e67ff25395917f81aa5
-# The end of the twelfth install, where this one begins, and the system behind it.
+# The twelfth part's system, where this one begins, and the fallback of its record:
+# the thirteenth part's, since a system that was taken back becomes the fallback.
 OLD=/nix/store/8hd7jxv24ij6084kj27wax9k4vkspqn4-nixos-system-rach2-27.05pre-git
 OLD_KERNEL=728ef883d32911b9953b4dd95a7e08a293e1862c132c41060db1cffebfd983b3
-PREVIOUS=/nix/store/428cjjvvmw5n9h57rcvhipav6s0k74yg-nixos-system-rach2-27.05pre-git
+PREVIOUS=/nix/store/x2hpp7m5nla36ff4r0i11lvmdffwg07i-nixos-system-rach2-27.05pre-git
 NAME=fixup-5abdd7f231-14
 me=install.sh
 # trykernel.sh tries one kernel, whose digest is TRYKERNEL, on the system of this
