@@ -47,6 +47,11 @@ static size_t _owner_frames;
  * atomic steps (`count_add`). */
 static size_t _resident, _swapped;
 
+/* The number of the table made last, which starts at 0 and never wraps, under
+ * a lock of its own, since i686 cannot count 64 bits in one step. */
+static uint64_t _last_id;
+static struct spinlock ids_lock = SPINLOCK_INIT_NAMED("shmem ids");
+
 /* A table that leaves the list waits here for the walks' holds. */
 static wait_queue_t _unuse_wq;
 
@@ -64,6 +69,10 @@ static void count_add(size_t *p, long delta)
 
 void shmem_init(struct shmem *sh)
 {
+    uint32_t flags = spin_lock_irqsave(&ids_lock);
+
+    sh->id = ++_last_id;
+    spin_unlock_irqrestore(&ids_lock, flags);
     spin_lock_init(&sh->lock, "shmem");
     spin_lock_init(&sh->policy_lock, "shmem_policy");
     vm_spaces_init(&sh->spaces);
