@@ -10005,10 +10005,10 @@ struct xattr_args {
     void __user *user; /* the caller's value or list buffer */
 };
 
-/** Hold the node of the file description of `e`, a held copy of a descriptor,
- * for an attribute call. The caller decides whether an O_PATH descriptor is
- * accepted. Returns 1 for a description with no node, or the result of entering
- * its mount. */
+/** The node of the file description of `e`, a held copy of a descriptor, for an
+ * attribute call; the copy's hold keeps the node too. The caller decides
+ * whether an O_PATH descriptor is accepted. Returns 1 for a description with no
+ * node, or the result of entering its mount, which the caller leaves. */
 static int xattr_fd_ref(const fd_entry_t *e, struct vfs_ref *ref)
 {
     const struct open_file *ofd = e->ofd;
@@ -10020,10 +10020,8 @@ static int xattr_fd_ref(const fd_entry_t *e, struct vfs_ref *ref)
     if (!ref->mnt || (!ofd->vmnt && ref->mnt->type != &vfs_devfs_type))
         return 1;
     rc = vfs_enter_held(ref->mnt);
-    if (rc == 0) {
+    if (rc == 0)
         ref->node = ofd->vmnt ? ofd->vnode : ofd->synth_node;
-        vfs_ref_hold(ref);
-    }
     return rc;
 }
 
@@ -10196,7 +10194,7 @@ static int xattr_on_fd(fd_entry_t *e, const struct vfs_stamp *st, struct xattr_a
 
     if (rc == 0) {
         rc = xattr_on(&ref, st, a);
-        vfs_cached_release(&ref);
+        vfs_leave(ref.mnt);
     } else if (rc == 1) {
         rc = xattr_none(a);
     }
