@@ -967,6 +967,8 @@ asks for a cgroup, which also counts under
 work holds max_us last_site longest_site span_us vector syscall steal_us gap_us irq_us run_us run_held_us run_site run_from run_spin_us spin_us over run_acq_us run_mark_us
 .Ed
 .Pp
+Reclaim and swap take no big lock, so a count is of what takes it for
+itself, as the i915 shrinker does, or of an interrupt's work beside them.
 HOLDS counts the holds that included the work; MAX_US is the longest
 from take to release; LAST_SITE the source or operation last named in it;
 LONGEST_SITE and SPAN_US the longest stretch in one named site, or
