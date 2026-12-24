@@ -1,6 +1,6 @@
 /**
  * vfs_unmount: the unmount functions of rach2/sys/fs/vfs.c, compiled whole
- * with substitutes for the calls they make, and checked in 29 checks, for
+ * with substitutes for the calls they make, and checked in 34 checks, for
  * the vfs-unmount case of tests/run usbdisk.
  *
  * Preparation copies the functions into unmount.inc. The substitutes for the
@@ -18,8 +18,10 @@
  * earlier failed write, and a writeback or a flush that fails after the
  * preparation each let the unmount complete, as Linux's does, with no
  * preparation or writeback after the failure, the preparation put back after
- * it, and the device's buffers dropped. The USB disk rows test the same path
- * with a real device.
+ * it, and the device's buffers dropped. The cases of a volume that copies in
+ * another namespace kept check that the unmount ends it itself, once the
+ * flusher has left it, and waits for another thread that is ending it or its
+ * last copy. The USB disk rows test the same path with a real device.
  */
 #include <errno.h>
 #include <stddef.h>
@@ -53,6 +55,9 @@
 #define kmalloc                  malloc
 #define kfree                    free
 #define rcu_dereference(type, p) (p) /* one thread: a plain read (lib/rcu.h) */
+#define rcu_read_lock()          ((void)0)
+#define rcu_read_unlock()        ((void)0)
+#define TICK_HZ                  250
 
 /* The parts of the kernel's structures that the unmount path reads. */
 struct block_device {
@@ -65,6 +70,7 @@ struct fd_kept;
 struct vfs_ops {
     int (*sync)(struct vfs_mount *);
     int (*prepare_unmount)(struct vfs_mount *);
+    void (*umount_begin)(struct vfs_mount *);
     void (*abort_unmount)(struct vfs_mount *);
     void (*put)(struct vfs_mount *, void *);
     void (*unmount)(struct vfs_mount *);
@@ -87,6 +93,9 @@ struct vfs_mount {
     int on_parent; /* it counts on its parent */
     int locked;    /* the caller may not take it off */
     int outwaited; /* a lazy unmount waits for its operations no more */
+    int hidden;    /* 1 out of the caller's view, 2 out of every view */
+    int goes;      /* a copy in another namespace that an unmount takes along */
+    uint32_t seq;
     struct vfs_mount *bind_of;
 };
 struct vfs_ref {
@@ -103,6 +112,7 @@ struct fs_struct {
 };
 struct process {
     struct fs_struct *fs;
+    uint64_t wakeup_tick;
 };
 static struct vfs_mount records[6], *mounts[6];
 static struct block_device disks[6];
@@ -111,7 +121,7 @@ static int lookup_error, resolve_calls, syncs, prepares, flushes, invalidates;
 static int puts_count, releases, claims, locks, waits, sync_error, failures;
 static int writeback_error, flush_error, aborts, warnings, dirty_left;
 static struct fs_struct caller_fs;
-static struct process caller = {&caller_fs};
+static struct process caller = {&caller_fs, 0};
 static struct process *current_proc = &caller;
 static const char *root_path; /* the path of the caller's root, when it has one */
 static int root_holds, ref_releases;
@@ -167,7 +177,18 @@ static void abort_prepare(struct vfs_mount *m)
     (void)m;
     aborts++;
 }
-static struct vfs_ops ops = {sync_mount, prepare, abort_prepare, put, unmount_fs};
+
+/* The forced unmounts begun. */
+static int begins;
+
+/** Count a forced unmount's begin. */
+static void begin_unmount(struct vfs_mount *m)
+{
+    (void)m;
+    begins++;
+}
+
+static struct vfs_ops ops = {sync_mount, prepare, begin_unmount, abort_prepare, put, unmount_fs};
 static struct vfs_type type = {&ops};
 
 /* What the walk gives of a descriptor link, as vfs.c's. */
@@ -204,11 +225,10 @@ static void fd_unkeep(struct fd_kept *kept)
 {
     (void)kept;
 }
-/** Count a reference released. */
+/** Count a reference released; one with no mount holds nothing. */
 static void vfs_ref_release(struct vfs_ref *r)
 {
-    (void)r;
-    ref_releases++;
+    ref_releases += r->mnt != NULL;
 }
 /** The attributes of `node`: the mode in `node_mode`, a directory unless a
  * case sets another, or EIO when the device of `m` is gone. Counted. */
@@ -222,21 +242,38 @@ static int vfs_getattr(struct vfs_mount *m, void *node, struct vfs_stat *st)
     st->mode = node_mode;
     return 0;
 }
+/** `vfs_getattr`, which needs no big lock here. */
+static int getattr_any(struct vfs_mount *m, void *node, struct vfs_stat *st)
+{
+    return vfs_getattr(m, node, st);
+}
+/** Count an operation on `m`. */
+static void mount_visit(struct vfs_mount *m)
+{
+    m->inprogress++;
+}
 /** Entering a mount always succeeds. */
 static int vfs_enter(struct vfs_mount *m)
 {
-    (void)m;
+    mount_visit(m);
     return 0;
 }
-/** Count a hold on the caller's root. */
-static void vfs_ref_hold(const struct vfs_ref *r)
+/** End an operation on `m`. */
+static void vfs_leave(struct vfs_mount *m)
 {
-    (void)r;
+    m->inprogress--;
+}
+/** Give the caller's root in `r`, and count the hold on it. */
+static int vfs_root_take(struct vfs_ref *r)
+{
+    r->mnt = caller_fs.root_mnt;
+    r->node = caller_fs.root_node;
     root_holds++;
+    return 0;
 }
 /** The path of the caller's root, `root_path`; the path asks for no other
  * node, and the fixture aborts if it does. */
-static int vfs_node_path(struct vfs_mount *m, void *node, char *out, uint32_t cap)
+static int node_path_checked(struct vfs_mount *m, void *node, char *out, uint32_t cap)
 {
     (void)m;
     if (node != caller_fs.root_node || strlen(root_path) + 1 > cap)
@@ -244,12 +281,68 @@ static int vfs_node_path(struct vfs_mount *m, void *node, char *out, uint32_t ca
     strcpy(out, root_path);
     return 0;
 }
-/** Give back the hold of `m` on the node it covers, where it has one; the
- * fixture keeps no hash of mounts. */
-static void mount_uncover(struct vfs_mount *m)
+/** Give back a hold on `node` of `m`. */
+static void node_put(struct vfs_mount *m, void *node)
 {
-    if (m->covered)
-        put(m->parent, m->covered);
+    put(m, node);
+}
+
+/* The lock of the mounts' tree, which is taken once at a time. */
+static int tree_held;
+
+/** Take the tree lock. */
+static void vfs_tree_lock(void)
+{
+    if (tree_held++)
+        abort();
+}
+/** Give the tree lock back. */
+static void vfs_tree_unlock(void)
+{
+    if (--tree_held)
+        abort();
+}
+
+/** No call here needs the big lock, which nobody has. */
+static int bkl_held(void)
+{
+    return 1;
+}
+/** Nothing takes the big lock (`bkl_held`). */
+static void bkl_enter(void)
+{
+    abort();
+}
+/** The type of no mount needs the big lock. */
+static int mount_big(const struct vfs_type *t)
+{
+    (void)t;
+    return 0;
+}
+/** Give the big lock back where `big` says that it was taken. */
+static void node_unlock(int big)
+{
+    if (big)
+        abort();
+}
+/** No type here moves its nodes, as KRFFS does. */
+static int type_moves(const struct vfs_type *t)
+{
+    (void)t;
+    return 0;
+}
+/** Every type here has pages of files. */
+static int type_unlocked(const struct vfs_type *t)
+{
+    (void)t;
+    return 0;
+}
+/** Every bind holds its root itself. */
+static int base_keeps(const struct vfs_mount *m, const void *node)
+{
+    (void)m;
+    (void)node;
+    return 0;
 }
 /** Count the namespace lock taken. */
 static void vfs_ns_lock(struct vfs_mount *m)
@@ -263,21 +356,30 @@ static void vfs_ns_unlock(struct vfs_mount *m)
     (void)m;
     locks--;
 }
-/** Whether no operation is in progress on `m`. */
-static int drained(struct vfs_mount *m)
+struct drain_wait;
+static struct vfs_mount *waited_for(const struct drain_wait *w);
+static int unmounts_wq;
+
+/** A wait for the mount of the `struct drain_wait` at `arg`: without the tree
+ * lock and not for nothing, or the fixture aborts. It is counted. On
+ * `unmounts_wq` another thread ends that mount meanwhile, and lets its base go
+ * when it is a bind; on the other queue the operations on it end. */
+static void wq_wait_event_nointr(int *q, int (*ready)(void *), void *arg)
 {
-    return m->inprogress == 0;
-}
-/** The wait for `m` to drain: it must be unmounting, marked as draining and
- * not yet drained, or the fixture aborts; the wait is counted and sets
- * `inprogress` to 0. */
-static void wq_wait_event_nointr(int *q, int (*ready)(struct vfs_mount *), struct vfs_mount *m)
-{
-    (void)q;
-    if (m->state != VFS_UNMOUNTING || !m->draining || ready(m))
+    struct vfs_mount *m = waited_for(arg);
+
+    if (tree_held || ready(arg))
         abort();
     waits++;
-    m->inprogress = 0;
+    if (q == &unmounts_wq) {
+        m->state = VFS_FREE;
+        if (m->bind_of)
+            m->bind_of->refs--;
+    } else {
+        m->inprogress = 0;
+    }
+    if (!ready(arg))
+        abort();
 }
 /** The block cache's writeback of `d`, which `writeback_error` fails. */
 static int bcache_sync(struct block_device *d)
@@ -353,24 +455,60 @@ static void loop_unmounted(struct block_device *d)
     (void)d;
 }
 
-/* The record another mount namespace has as its copy of a mount, which the
- * caller's does not see, or NULL. */
-static struct vfs_mount *unseen;
-
-/** Whether the caller's mount namespace sees `m`: every record but
- * `unseen`, which an unmount that only takes a mount from view sets. */
+/** Whether the caller's mount namespace sees `m`. */
 static int vfs_mount_seen(const struct vfs_mount *m)
 {
-    return m != unseen;
+    return m->hidden == 0;
 }
-/** Take `m` from view. */
+/** Whether no mount namespace sees `m`. */
+static int vfs_mount_unseen(const struct vfs_mount *m)
+{
+    return m->hidden == 2;
+}
+/** Take `m` from every view. */
 static void vfs_mount_unsee(struct vfs_mount *m)
 {
-    unseen = m;
+    m->hidden = 2;
 }
+/** The mount whose file system `m` shows. */
+static const struct vfs_mount *vfs_mount_base(const struct vfs_mount *m)
+{
+    return m->bind_of ? m->bind_of : m;
+}
+/** The record in the slot `i`, or NULL. */
+static struct vfs_mount *mount_slot(int i)
+{
+    return i < 0 || i >= mount_slots ? NULL : mounts[i];
+}
+/** The mount in the slot `i`, or NULL. */
+static struct vfs_mount *vfs_mount_at(int i)
+{
+    struct vfs_mount *m = mount_slot(i);
 
-/** Whether something uses `m` beside the bind at the last record; the model
- * has no mount that receives from another. */
+    return m && m->state != VFS_FREE ? m : NULL;
+}
+/** The slot of `m`, or -1. */
+static int vfs_mount_index(const struct vfs_mount *m)
+{
+    return m->state == VFS_FREE ? -1 : (int)(m - records);
+}
+/** The references on `m` that a bind has. */
+static uint32_t vfs_mount_others(const struct vfs_mount *m)
+{
+    return records[5].bind_of == m;
+}
+/** No unmount here has to keep others off a copy, since one thread runs, and no
+ * operation is on one. */
+static struct vfs_mount *vfs_copies_shut(const struct vfs_mount *m)
+{
+    (void)m;
+    return NULL;
+}
+/** Nothing was shut (`vfs_copies_shut`). */
+static void vfs_copies_open(void)
+{}
+
+/** Whether something uses `m` beside the bind at the last record. */
 static int vfs_umount_busy(const struct vfs_mount *m, int spread)
 {
     (void)spread;
@@ -386,20 +524,28 @@ static void vfs_umount_mark(struct vfs_mount *m)
     marked = m;
 }
 
-/** Take the marked mount from view. */
+/* What comes to the volume the moment it has left the view: the flusher, or
+ * another thread that ends the mount `ended`; or neither. */
+static int flusher_comes;
+static struct vfs_mount *ended;
+
+/** Take the marked mount and its copies that go from view. */
 static void vfs_umount_take(void)
 {
+    int i;
+
     vfs_mount_unsee(marked);
+    for (i = 0; i < mount_slots; i++) {
+        if (records[i].goes && records[i].bind_of == marked)
+            vfs_mount_unsee(&records[i]);
+    }
+    marked->inprogress += flusher_comes;
 }
 
-/* The forced unmounts begun. */
-static int begins;
-
-/** Count a forced unmount's begin. */
+/** Begin a forced unmount as the type does. */
 static void vfs_umount_begin(struct vfs_mount *m)
 {
-    (void)m;
-    begins++;
+    m->type->ops->umount_begin(m);
 }
 
 /** Put one of a mount's references, which vfs.c counts for each processor;
@@ -437,17 +583,9 @@ static unsigned int arch_atomic_xchg(volatile unsigned int *p, unsigned int valu
 static uint32_t tree_seq;
 static uint32_t tree_changes;
 
-/** Begin a change of what a path names, as walkseq.c's does. */
-static void vfs_seq_begin(void)
+/** Note a change of what a path names. */
+static void vfs_mounts_changed(void)
 {
-    tree_changes++;
-    tree_seq++;
-}
-
-/** End the change `vfs_seq_begin` began. */
-static void vfs_seq_end(void)
-{
-    tree_changes--;
     tree_seq++;
 }
 
@@ -456,13 +594,6 @@ struct vfs_stamp {
     uint64_t seq;
     int on;
 };
-
-/** Make `st` the stamp `seq`, checked when `on` is set. */
-static void vfs_stamp_init(struct vfs_stamp *st, uint64_t seq, int on)
-{
-    st->seq = seq;
-    st->on = on;
-}
 
 /** The last walk's stamp, which the fixture's walks leave unchecked. */
 static void vfs_stamp_get(struct vfs_stamp *st)
@@ -478,10 +609,22 @@ static int vfs_stamp_still(const struct vfs_stamp *st)
     return !st->on || (tree_changes == 0 && st->seq == tree_seq);
 }
 
-/* The count of unmounts draining, and the queue a namespace's making waits
- * on for it, which the fixture never waits on. */
+/** Whether the walk of `st` still leads to `m`. */
+static int mount_still(const struct vfs_stamp *st, const struct vfs_mount *m)
+{
+    return m->state == VFS_ACTIVE || vfs_stamp_still(st);
+}
+
+/** No walk here is lost to a change. */
+static void walk_lost(int *lost, int *big)
+{
+    (void)lost;
+    (void)big;
+    abort();
+}
+
+/* The count of unmounts draining. */
 static uint32_t unmounts_draining;
-static int unmounts_wq;
 
 /* The unmounts that wait for a mount's operations, and their queue. */
 static uint32_t drain_waiters[2];
@@ -516,16 +659,35 @@ static void wq_wake_all(int *q)
 }
 
 static int unmount_mount(struct vfs_mount *m, int spread);
+static int detached_free(const struct vfs_mount *m);
 static int reap_pass(void);
 
-/** The lazy unmounts' last step: one pass, since no operation of the one
- * thread is under way to wait for. */
+/** The lazy unmounts' last step: one pass, which waits for nobody. The other
+ * thread of a case has begun by then to end `ended`, and before a volume it has
+ * ended the copy of it. */
 static void reap_after_walks(void)
 {
+    if (ended == &records[4]) {
+        records[5].state = VFS_FREE;
+        records[4].refs = 0;
+    }
+    if (ended)
+        ended->state = VFS_UNMOUNTING;
     (void)reap_pass();
 }
 
 #include "unmount.inc"
+
+/** The mount that `w` waits for: marked as draining, unless its unmount has
+ * ended the wait for operations or another thread carries it out. */
+static struct vfs_mount *waited_for(const struct drain_wait *w)
+{
+    struct vfs_mount *m = mount_slot(w->slot);
+
+    if (m != w->on || (!m->draining && !vfs_mount_unseen(m)))
+        abort();
+    return m;
+}
 
 /**
  * Reset the model: the root, /mnt/a whose device is gone and which a walk
@@ -548,6 +710,7 @@ static void setup(void)
         records[i].covered_path = "/unused";
         records[i].state = VFS_ACTIVE;
         records[i].claim = 1;
+        records[i].seq = (uint32_t)i + 1;
     }
     records[3].parent = &records[0];
     records[3].covered_path = "/mnt/a";
@@ -568,8 +731,9 @@ static void setup(void)
     walk_node = NULL;
     fm_unmounts = fm_misplaced = 0;
     fm_last = NULL;
-    unseen = NULL;
     begins = 0;
+    flusher_comes = 0;
+    ended = NULL;
 }
 
 /** Count a failed case, `name`, and report it. */
@@ -606,6 +770,14 @@ static void child_cases(void)
           "removed parent releases without writes");
 }
 
+/** Unmount `m`, found in the hold of the tree lock that the unmount gives
+ * back, with nothing reaped after it. */
+static int unmount_one(struct vfs_mount *m)
+{
+    vfs_tree_lock();
+    return unmount_mount(m, 1);
+}
+
 /** The cases of a bind's unmount, held and not. */
 static void bind_cases(void)
 {
@@ -614,16 +786,56 @@ static void bind_cases(void)
     records[5].covered_path = "/mnt/bind";
     records[4].refs = 1;
     records[5].refs = 1;
-    check(unmount_mount(&records[5], 1) == -EBUSY && records[5].state == VFS_ACTIVE &&
+    check(unmount_one(&records[5]) == -EBUSY && records[5].state == VFS_ACTIVE &&
               records[4].refs == 1 && !fm_unmounts,
           "a held bind stays mounted, its base's files' pages untouched");
     records[5].refs = 0;
     check(vfs_do_umount("/mnt/a/b", VFS_UMOUNT_FORCE) == 0 && records[4].state == VFS_ACTIVE &&
-              unseen == &records[4] && begins == 1 && !syncs && !fm_unmounts,
+              records[4].hidden == 2 && begins == 1 && !syncs && !fm_unmounts && !waits,
           "a base with a bind leaves the view, and its file system stays for the bind");
-    check(unmount_mount(&records[5], 1) == 0 && !records[5].state && records[4].refs == 0 &&
+    check(unmount_one(&records[5]) == 0 && !records[5].state && records[4].refs == 0 &&
               records[4].state == VFS_ACTIVE && !fm_unmounts && !syncs,
           "a bind's unmount lets its base go and leaves the base's files' pages to the base");
+}
+
+/** Make the last record a copy of the live child in another namespace, which an
+ * unmount of the child takes along. */
+static void setup_copy(void)
+{
+    setup();
+    records[5].bind_of = &records[4];
+    records[5].covered_path = "/mnt/a/b";
+    records[5].hidden = 1;
+    records[5].goes = 1;
+    records[4].refs = 1;
+}
+
+/** The cases of a volume that a copy kept, whose unmount returns once it is
+ * written and ended, whoever is on it by then. */
+static void volume_cases(void)
+{
+    setup_copy();
+    check(vfs_do_umount("/mnt/a/b", 0) == 0 && !records[4].state && !records[5].state &&
+              syncs == 1 && claims == 1 && !waits,
+          "an unmount ends the copy and then the volume");
+    setup_copy();
+    flusher_comes = 1;
+    check(vfs_do_umount("/mnt/a/b", 0) == 0 && !records[4].state && syncs == 1 && waits == 1 &&
+              !records[4].inprogress,
+          "an unmount waits for the flusher that came since, and ends the volume itself");
+    setup_copy();
+    ended = &records[4];
+    check(vfs_do_umount("/mnt/a/b", 0) == 0 && !records[4].state && !syncs && waits == 1,
+          "an unmount waits for another thread that ends the volume, and writes nothing itself");
+    setup_copy();
+    ended = &records[5];
+    check(vfs_do_umount("/mnt/a/b", 0) == 0 && !records[4].state && !records[5].state &&
+              syncs == 1 && waits == 1,
+          "an unmount waits for another thread that ends the last copy, then ends the volume");
+    setup_copy();
+    records[4].refs = 2;
+    check(vfs_do_umount("/mnt/a/b", 0) == -EBUSY && records[4].state == VFS_ACTIVE && !waits,
+          "a volume that a file keeps refuses the unmount");
 }
 
 /** The cases of an unmount whose sync failed, or whose device's earlier
@@ -716,7 +928,7 @@ int main(void)
     setup();
     records[5].parent = &records[3];
     records[5].covered_path = records[4].covered_path;
-    unseen = &records[5];
+    records[5].hidden = 1;
     check(vfs_do_umount("/mnt/a/b", 0) == 0 && !records[4].state && records[5].state == VFS_ACTIVE,
           "another namespace's copy of the same name is not a second candidate");
     setup();
@@ -737,8 +949,9 @@ int main(void)
     check(vfs_do_umount("/mnt/a/b", 1) == 0 && !records[4].state && !getattrs,
           "a target named as a directory below a removed device unmounts by its recorded name");
     bind_cases();
+    volume_cases();
     if (failures)
         return 1;
-    puts("vfs-unmount: result: 29 checks passed");
+    puts("vfs-unmount: result: 34 checks passed");
     return 0;
 }
