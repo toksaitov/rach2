@@ -188,7 +188,7 @@ guest.sh compare answers old new
 guest.sh each load new
 races.sh TREE
 MEM=160 DISK=512 SWAP=1 guest.sh each swapload new
-build.sh TREE slow slow.py; guest.sh each pile slow
+build.sh TREE slow $PWD/slow.py; guest.sh each pile slow
 ```
 
 [changed.sh](memory-files/changed.sh) builds a kernel with `count.py`, or with [why.py](memory-files/why.py), which logs each path that a connect or an open leaves to the lock. [chrome.sh](memory-files/chrome.sh) starts Chromium under it on the desktop-check disk, in 35 s, and [counted.py](memory-files/counted.py) names what was counted. `changed.sh`, `races.sh` and `build.sh` with a change refuse a tree with edits and put it back at the end.
