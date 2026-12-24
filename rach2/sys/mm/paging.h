@@ -833,6 +833,10 @@ uintptr_t paging_virt_to_phys(uintptr_t va);
  * lend it. */
 uintptr_t paging_user_phys(page_dir_t *dir, uintptr_t va);
 
+/** Whether the address space of `dir` has a page at `va`, in memory or in
+ * swap. The caller holds the regions' lock, so that the tables stay. */
+int paging_user_backed(page_dir_t *dir, uintptr_t va);
+
 /* What `paging_user_page` finds at an address. */
 #define PAGING_PAGE_NONE   0 /* no page */
 #define PAGING_PAGE_ZERO   1 /* a page a read brought in zeroed, never stored into */

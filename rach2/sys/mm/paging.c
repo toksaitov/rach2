@@ -3890,23 +3890,23 @@ static int access_bring(struct mm *mm, const vma_t *vma, uintptr_t addr)
     return rc ? 0 : -EIO;
 }
 
-/** One page's part of `paging_access`: `len` bytes at `addr`, within one
- * page, to or from `p`, a write when `flags` has PAGING_ACCESS_WRITE; 0,
- * -EIO or -ENOMEM as `paging_access` says. A device region's bytes go
- * through `access_device`, and a region of memfd_secret and the vDSO's data
- * page are -EIO, as Linux's get_user_pages refuses both. A region with no
- * access is -EIO unless `flags` has PAGING_ACCESS_FORCE: then a read of a
- * page of private anonymous memory that has none gives zeros, as Linux's
- * zero page does, and any other page is backed with a PROT_NONE entry
- * (`vm_resolve_forced`). The resolution and, for a write, the balance of
- * memory before a copy, made once, may sleep with `mm`'s regions' lock let
- * go, so the region is looked up again after them, and must still allow
- * some access, or with the force any. A page that reclaim takes at any
- * moment before the copy holds its frame is resolved again. A shared
- * file's frame is held and validated by `mkwrite` before every kernel
- * store, even when the entry already allows writes, so writeback includes
- * the copied bytes. -EINTR when SIGKILL ended a take of the lock again
- * within a killable access, which left the lock let go (`access_lost`). */
+/** One page's part of `paging_access`: `len` bytes at `addr`, within one page,
+ * to or from `p`, a write when `flags` has PAGING_ACCESS_WRITE; 0, -EIO or
+ * -ENOMEM as `paging_access` says. A device region's bytes go through
+ * `access_device`, and a region of memfd_secret and the vDSO's data page are
+ * -EIO, as Linux's get_user_pages refuses both. A region with no access is
+ * -EIO unless `flags` has PAGING_ACCESS_FORCE: then a read of a page of
+ * private anonymous memory that has none, in memory or in swap, gives zeros,
+ * as Linux's zero page does, and any other page is backed with a PROT_NONE
+ * entry (`vm_resolve_forced`). The resolution and, for a write, the balance
+ * of memory before a copy, made once, may sleep with `mm`'s regions' lock let
+ * go, so the region is looked up again after them, and must still allow some
+ * access, or with the force any. A page that reclaim takes at any moment
+ * before the copy holds its frame is resolved again. A shared file's frame is
+ * held and validated by `mkwrite` before every kernel store, even when the
+ * entry already allows writes, so writeback includes the copied bytes. -EINTR
+ * when SIGKILL ended a take of the lock again within a killable access, which
+ * left the lock let go (`access_lost`). */
 static int access_page(struct mm *mm, uintptr_t addr, uint8_t *p, uint32_t len, int flags)
 {
     const vma_t *vma;
@@ -3926,7 +3926,8 @@ retry:
         return -EIO;
     }
     if (!pte_present(mm->dir, addr)) {
-        if (PROT_NO_ACCESS(vma->prot) && !write && !vma->file) {
+        if (PROT_NO_ACCESS(vma->prot) && !write && !vma->file &&
+            !paging_user_backed(mm->dir, addr)) {
             k_memset(p, 0, len);
             return 0;
         }
@@ -5678,6 +5679,13 @@ uintptr_t paging_user_phys(page_dir_t *dir, uintptr_t va)
     pte_t e = user_entry(dir, va);
 
     return PTE_MAPPED(e) ? PTE_ADDR(e) | (va & (PAGE_SIZE - 1)) : 0;
+}
+
+int paging_user_backed(page_dir_t *dir, uintptr_t va)
+{
+    pte_t e = user_entry(dir, va);
+
+    return PTE_MAPPED(e) || PTE_IS_SWAP(e);
 }
 
 /**
