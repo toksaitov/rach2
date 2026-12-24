@@ -1603,7 +1603,7 @@ static void stream_sigpipe(void)
     signal_post_thread(current_proc, SIGPIPE, &info);
 }
 
-int fd_net_unlocked(const fd_entry_t *e)
+int fd_is_net(const fd_entry_t *e)
 {
     return e && e->type == FD_TYPE_SOCKET && e->sock && !e->ops;
 }
@@ -6141,7 +6141,7 @@ static int32_t socket_run(int call, fd_entry_t *e, const unsigned long *args)
  * send goes without (`netlink_send`). */
 static int call_has_socket(int call, const fd_entry_t *e)
 {
-    if (!fd_net_unlocked(e) || e->sock->type == SOCK_STREAM) {
+    if (!fd_is_net(e) || e->sock->type == SOCK_STREAM) {
         return 0;
     }
     switch (call) {
