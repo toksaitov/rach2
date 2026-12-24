@@ -997,16 +997,16 @@ static int map_step(struct ext2_mount *em, struct ext2_node *n, uint32_t index,
                     const struct map_slot *s, uint32_t most, struct ext2_run *run)
 {
     uint8_t raw[MAP_STEP * 4];
-    uint32_t hint = run->count ? (uint32_t)run->phys + run->count : s->hint, next = 0, count, i;
+    uint32_t hint = run->count ? (uint32_t)run->phys + run->count : s->hint, next = 0, count, i = 0;
     int rc = ext2_map_take(em, hint, run->count != 0, most < MAP_STEP ? most : MAP_STEP, &next);
 
     if (rc <= 0) {
         return rc;
     }
     count = (uint32_t)rc;
-    for (i = 0; i < count; i++) {
+    do {
         LE32_PUT(raw + i * 4, next + i);
-    }
+    } while (++i < count);
     if (s->slot_at != 0) {
         rc = ext2_write_owned(em, n->ino, s->slot_at + (uint64_t)run->count * 4, raw, count * 4,
                               WRITE_LEVEL(1) | WRITE_THROUGH | WRITE_KIND(READ_MAP));
