@@ -651,28 +651,36 @@ int vfs_walk_holds(const struct vfs_mount *mnt, const void *node)
 }
 
 /** The working directory's start, which the model's mounts never cover. */
-int path_buf_set_cwd(char *buf)
+int path_buf_set_cwd(char *buf, const struct vfs_ref *at, const char *cwd)
 {
-    return path_buf_set_dir(buf, current_proc->fs->cwd_mnt, current_proc->fs->cwd_node,
-                            proc_cwd(current_proc));
+    return path_buf_set_dir(buf, at->mnt, at->node, cwd);
 }
 
-/** The same start with the directory's path, one moment of the one thread. */
-int path_buf_take_cwd(char *buf, char *cwd)
+/** The working directory's pair and path, held as vfs.c holds them. */
+void vfs_cwd_hold(char *text, struct vfs_ref *at)
 {
-    proc_cwd_read(current_proc, cwd);
-    path_buf_set_cwd(buf);
-    return 0;
+    at->mnt = current_proc->fs->cwd_mnt;
+    at->node = current_proc->fs->cwd_node;
+    if (at->mnt) {
+        vfs_ref_hold(at);
+        vfs_desc_open(at->mnt);
+    }
+    if (text) {
+        proc_cwd_read(current_proc, text);
+    }
 }
 
-/** A path in one of the model's pages is walked under the big lock. */
+static int unlocked_row;
+
+/** A path in one of the model's pages is walked under the big lock, but in the
+ * unlocked open's row, whose absolute path starts at the root. */
 int path_buf_start(const char *path, struct vfs_ref *start, const char **rest)
 {
     int i;
 
     (void)start;
     (void)rest;
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < 4 && !unlocked_row; i++) {
         if (path == path_pages[i]) {
             return -1;
         }
@@ -707,12 +715,6 @@ void path_buf_put(char *buf)
             path_pages_out[i] = 0;
         }
     }
-}
-
-/** No row's path is relative. */
-const char *proc_cwd(const struct process *p)
-{
-    return p->fs && p->fs->cwd[0] ? p->fs->cwd : "/";
 }
 
 /** The mount the model has, at the index a stat reports as its device. */
@@ -3044,13 +3046,10 @@ void vfs_attrs_unlock(struct vfs_mount *mnt)
     (void)mnt;
 }
 
-/** The working directory's path, which no unlocked row asks for, since the
- * unlocked open's row names an absolute path: "/". */
+/** The working directory's path, "/" for a row that gives none. */
 void proc_cwd_read(const struct process *p, char *out)
 {
-    (void)p;
-    out[0] = '/';
-    out[1] = '\0';
+    k_strncpy(out, p->fs && p->fs->cwd[0] ? p->fs->cwd : "/", VFS_PATH_MAX);
 }
 
 /** The working directory's path and no pair to walk from, which no unlocked
@@ -7019,7 +7018,7 @@ static int covered_lookup(struct vfs_mount *mnt, void *dir, const char *name, vo
 static void departed_proc_open(void)
 {
     struct kstat st;
-    char buf[64];
+    char buf[VFS_PATH_MAX];
     int outside, fd;
     struct vfs_ref ref = {&cwd_proc, &proc_root};
     fd_entry_t *entry;
