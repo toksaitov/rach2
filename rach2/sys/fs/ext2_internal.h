@@ -1257,9 +1257,11 @@ int ext2_space_again(struct ext2_mount *em, int rc, int *tries);
 /*
  * ext2_dir.c. A name's entry is found (`ext2_dir_find`, `ext2_dir_find_room`),
  * put in (`ext2_dir_add`), taken out (`ext2_dir_remove_at` in ext2_order.c) and
- * listed (`ext2_dir_next`) by these alone, whether the directory has an index
+ * listed (`ext2_readdir`) by these alone, whether the directory has an index
  * or not: a place in it, `at`, is a byte of the directory in both, and a
- * position of a listing is whatever `ext2_dir_next` gave.
+ * position of a listing is whatever `ext2_readdir` gave. A scan reads by bytes
+ * (`ext2_dir_scan`), so one that goes on after a change can miss a name that
+ * a split moved.
  */
 void ext2_dir_changed(struct ext2_node *d);
 void ext2_window_open(struct ext2_window *w, int how);
@@ -1267,8 +1269,6 @@ void ext2_window_close(struct ext2_window *w);
 int ext2_dir_scan_in(struct ext2_mount *em, const struct ext2_node *d, struct ext2_window *w,
                      uint32_t *cursor, struct ext2_scan *sc, uint32_t wanted);
 int ext2_dir_scan(struct ext2_mount *em, const struct ext2_node *d, uint32_t *cursor,
-                  struct ext2_scan *sc);
-int ext2_dir_next(struct ext2_mount *em, const struct ext2_node *d, uint64_t *pos,
                   struct ext2_scan *sc);
 int ext2_dir_damaged(struct ext2_mount *em, uint32_t ino, const char *why);
 int ext2_names_equal(const char *a, const char *b);

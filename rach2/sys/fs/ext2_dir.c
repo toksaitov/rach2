@@ -268,27 +268,6 @@ int ext2_dir_scan(struct ext2_mount *em, const struct ext2_node *d, uint32_t *cu
     return got;
 }
 
-/**
- * The entry of directory `d` at the position `*pos` of its listing, 0 for the
- * first, and the position moved past it: 1 with `sc` filled, 0 at the end, or
- * -EIO as `ext2_dir_scan_in` answers. A position stays good while names come
- * and go: a listing that goes on from one gives every name that was there all
- * the time once. Without an index it is a byte of the directory.
- */
-int ext2_dir_next(struct ext2_mount *em, const struct ext2_node *d, uint64_t *pos,
-                  struct ext2_scan *sc)
-{
-    uint32_t at = (uint32_t)*pos;
-    int got;
-
-    if (*pos >= d->size) {
-        return 0;
-    }
-    got = ext2_dir_scan(em, d, &at, sc);
-    *pos = at;
-    return got;
-}
-
 /** Refuse directory inode `ino`, damaged as `why` says: logged, reported to
  * the mount's policy (`ext2_mark_error`) and -EIO. The caller holds no
  * buffer. */
