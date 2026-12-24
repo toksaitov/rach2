@@ -1,6 +1,6 @@
 # The last places of processes, /proc, sockets and the drivers without the big lock
 
-Task #6943, the places of [plan.md](plan.md) that no other card of the big lock has. Written on 24 December 2026 and read beside Linux 6.18. The code is in `later/lock-out` up to 8ee8b3caa1; its last part, FUSE's ring and io_uring's pins, is on `later/ring-entries` (aee0ffeb25), over the pins of #6942, and goes onto the shared branch with them. Nothing of it is installed, nothing has run on the LENOVO, no suite has run, and no second reader has read it.
+Task #6943, the places of [plan.md](plan.md) that no other card of the big lock has. Written on 24 December 2026 and read beside Linux 6.18. The code is in `later/lock-out` up to 0bad72d9e4, but for its last part, FUSE's ring and io_uring's pins. That is on `later/ring-entries` (52d2c079f0), over the pins of #6942, whose races are not forced yet, and goes onto the shared branch with them. Nothing of it is installed, nothing has run on the LENOVO, no suite has run, and no second reader has read it.
 
 * **Seven groups of places have left the lock:** the processor-time clocks and the small calls, the files of `/proc` and `/sys` and what a write of them sets, `execve`, the Unix sockets with eventfds and FIFOs, the control groups with `ptrace`, the binds and the hot plug of PCI functions with virtiofs, and `reboot`.
 * **In a desktop's start they took the lock some 22,000 times, and now some 300 times,** all for filters (#6951) or by a thread that slept in another card's place. With the other cards' work the whole start takes it 8,535 times in place of 66,558.
@@ -80,9 +80,9 @@ Of the change alone, found before they could show:
 
 8. An attach by `ptrace` was overwritten by a `PTRACE_TRACEME` at the same moment.
 9. Two devices bound at once could take one interrupt slot, and a card taken out beside its bind could stay in the list.
-10. A clone of `/dev/fuse` beside a command of a ring took a reference on one connection and gave it back on another, since a clone needs no big lock any more (#6939).
+10. A clone of `/dev/fuse` beside a command of a ring took a reference on one connection and gave it back on another, since a clone needs no big lock any more (#6939). 0bad72d9e4, forced on the shared branch by itself: 0 of 300 with it, and without it a CPU exception, a page fault, or on i686 a guest that stands.
 
-Beside them, three host tests of the graphics did not link, for want of a stand-in, and do now.
+Beside them, host tests of the graphics and of the message queues did not link on the shared branch, for want of a stand-in or with one given twice, and do now. None was run.
 
 ## The races
 

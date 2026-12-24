@@ -164,7 +164,7 @@ For #6943, by name; all of it but `/dev/dri` and the disks is done, and [its pag
 * `clock_gettime` of a processor-time clock: some 4,000 holds in a start, for 1.1 ms, by `dbus-broker`;
 * the DRM's `ioctl`s: 634 holds for 7.6 ms in VS Code.
 
-Others: `/dev/fuse` and FUSE's commands on a ring are #6939's; files of the KRFFS root keep the lock; the pins of an io_uring's registered buffers are made under it.
+Others: `/dev/fuse` was #6939's; files of the KRFFS root keep the lock. FUSE's commands on a ring and the pins of an io_uring's registered buffers are out of it on `later/ring-entries`, [with the last places](last-places.md).
 
 For the later list, differences from Linux that no program has asked about:
 
