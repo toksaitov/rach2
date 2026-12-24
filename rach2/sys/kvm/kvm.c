@@ -1170,8 +1170,7 @@ static int params_start(int backend)
             n = 0;
         }
         attr.name = kvm_params[i].name;
-        attr.mode = (kvm_params[i].kind == PARAM_FIXED ? 0444u : 0644u | SYSFS_STORE_FREE) |
-                    SYSFS_SHOW_FREE;
+        attr.mode = kvm_params[i].kind == PARAM_FIXED ? 0444u : 0644u;
         attr.store = kvm_params[i].kind == PARAM_FIXED ? NULL : param_store;
         h = sysfs_add_attr(dir, &attr, NULL, (int)i);
         if (h < 0) {

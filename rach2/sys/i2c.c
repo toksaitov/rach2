@@ -656,8 +656,7 @@ static int i2c_dir(int parent, const char *name)
  * finds the driver loaded; each once. 0, or -errno. */
 static int32_t i2c_sysfs_init(void)
 {
-    static const struct sysfs_attr initstate = {"initstate", 0444u | SYSFS_SHOW_FREE, i2c_show,
-                                                NULL};
+    static const struct sysfs_attr initstate = {"initstate", 0444u, i2c_show, NULL};
     int made, dir;
 
     if (bus_dir <= 0) {
@@ -703,8 +702,8 @@ static void i2c_sysfs_remove(struct i2c_adapter *adap, int announced)
  */
 static int32_t i2c_sysfs_add(struct i2c_adapter *adap, int parent)
 {
-    static const struct sysfs_attr name = {"name", 0444u | SYSFS_SHOW_FREE, i2c_show, NULL};
-    static const struct sysfs_attr dev = {"dev", 0444u | SYSFS_SHOW_FREE, i2c_show, NULL};
+    static const struct sysfs_attr name = {"name", 0444u, i2c_show, NULL};
+    static const struct sysfs_attr dev = {"dev", 0444u, i2c_show, NULL};
     char devno[16];
     int h, sub;
 

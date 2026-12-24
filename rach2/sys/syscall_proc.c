@@ -590,8 +590,7 @@ int proc_group_exit(int32_t code, int core)
  * line and stdin-wait state are cleared in the same window, so a keyboard
  * interrupt cannot append to a stale command buffer or find a stale stdin
  * waiter; `shell_loop` clears them again on entry. The shell then runs from
- * the top of the boot stack. The end lets go of the big lock
- * (`proc_exit_cleanup`), which is taken again for the return.
+ * the top of the boot stack.
  *
  * A process that is not init leaves through the scheduler as a zombie its
  * parent reaps; when nothing is ready at that moment, since its parent may be
@@ -648,7 +647,6 @@ int32_t exit_current(int32_t code)
         proc_task_dead();
     }
 
-    bkl_enter(); /* the shell runs under it */
     init_end_line(exiting_pid, code);
     console_puts("Init process exited. Returning to kernel debug shell.");
 
@@ -750,35 +748,12 @@ struct exec_setid {
     struct filecap cap;
 };
 
-/** Take the big lock to ask for, open or read the file at `ref`, unless the
- * locks of its type are enough (`reads_unlocked`): whether it was taken, for
- * `exec_ref_unlock`. */
-static int exec_ref_lock(const struct vfs_ref *ref)
-{
-    int big = !vfs_mount_base(ref->mnt)->type->reads_unlocked;
-
-    if (big) {
-        bkl_enter();
-    }
-    return big;
-}
-
-/** Give back what `exec_ref_lock` took. */
-static void exec_ref_unlock(int big)
-{
-    if (big) {
-        bkl_exit();
-    }
-}
-
 /**
  * An `elf_read_fn` over an `exec_file`. A whole page of a mounted file at a
  * page's offset, which is what the loader reads of a segment, comes from the
  * file page cache when it has it, and is kept there when it has not, so a
  * program started again reads no page of its text from the disk. The count
- * read, or -1 with the error of the read in `f->err`. The caller need not hold
- * the big lock, which is taken for a type that reads under it
- * (`reads_unlocked`).
+ * read, or -1 with the error of the read in `f->err`.
  */
 static int exec_file_read(void *ctx, void *dst, uint32_t count, uint32_t off)
 {
@@ -788,7 +763,6 @@ static int exec_file_read(void *ctx, void *dst, uint32_t count, uint32_t off)
     struct vfs_ref at = f->ref; /* the file as the page cache knows it */
     uint32_t epoch = 0;
     int32_t got;
-    int big;
 
     if (behind) {
         at.mnt = behind->ofd->vmnt;
@@ -800,9 +774,7 @@ static int exec_file_read(void *ctx, void *dst, uint32_t count, uint32_t off)
             return (int)count;
         }
     }
-    big = exec_ref_lock(&f->ref);
     got = vfs_read(f->ref.mnt, f->handle, dst, count, off);
-    exec_ref_unlock(big);
     if (got < 0) {
         f->err = got;
         return -1;
@@ -827,27 +799,17 @@ static int32_t exec_load_err(const struct exec_file *f, int rc, int32_t malforme
 }
 
 /** Release the handle and the node `f` holds, if any, and the mapping of the
- * file the loader did not take. The caller need not hold the big
- * lock, which is taken for a type whose releases need it (`ends_unlocked`). */
+ * file the loader did not take. */
 static void exec_file_close(struct exec_file *f)
 {
-    int big;
-
     if (f->map) {
         vm_file_put(f->map);
         f->map = NULL;
         mm_reap();
     }
     if (f->ref.mnt) {
-        big = !vfs_mount_base(f->ref.mnt)->type->ends_unlocked;
-        if (big) {
-            bkl_enter();
-        }
         vfs_release(f->ref.mnt, f->handle);
         vfs_ref_release(&f->ref);
-        if (big) {
-            bkl_exit();
-        }
         f->ref.mnt = NULL;
         f->handle = NULL;
     }
@@ -1650,15 +1612,11 @@ static int exec_is_link(const struct vfs_ref *ref)
 {
     const struct vpath *vp = vfs_synth_vpath(ref->mnt, ref->node);
     struct vfs_stat vst;
-    int big, link;
 
     if (vp != NULL) {
         return vp->kind == VNODE_PROC_FD_LINK;
     }
-    big = exec_ref_lock(ref);
-    link = vfs_getattr(ref->mnt, ref->node, &vst) == 0 && (vst.mode & 0170000u) == 0120000u;
-    exec_ref_unlock(big);
-    return link;
+    return vfs_getattr(ref->mnt, ref->node, &vst) == 0 && (vst.mode & 0170000u) == 0120000u;
 }
 
 /**
@@ -1753,9 +1711,7 @@ static int32_t exec_check(struct exec_file *f, const struct vfs_ref *ref, struct
  * class and the owner's first, and would hand its executor egid 0. Setgid
  * without group-execute is the mark of mandatory locking in Unix, which
  * nothing here implements. On a mount with MS_NOSUID the bits are read and
- * ignored, and file capabilities are not read. The caller need not hold the
- * big lock, which is taken for what the walk and the file need it for
- * (`exec_ref_lock`). 0 or a negative errno.
+ * ignored, and file capabilities are not read. 0 or a negative errno.
  */
 static int32_t exec_open(struct exec_file *f, const char *path, int end, int how,
                          struct exec_setid *id, struct mm *keep)
@@ -1765,7 +1721,7 @@ static int32_t exec_open(struct exec_file *f, const char *path, int end, int how
     struct vfs_ref ref;
     struct vfs_stat vst;
     char *real = path_buf_get();
-    int nosuid, big;
+    int nosuid;
     int32_t rc;
 
     f->ref.mnt = NULL;
@@ -1795,7 +1751,6 @@ static int32_t exec_open(struct exec_file *f, const char *path, int end, int how
         path_buf_put(real);
         return rc;
     }
-    big = exec_ref_lock(&ref);
     nosuid = (ref.mnt->flags & VFS_MS_NOSUID) != 0;
     rc = exec_check(f, &ref, &vst);
     if (rc == 0) {
@@ -1818,7 +1773,6 @@ static int32_t exec_open(struct exec_file *f, const char *path, int end, int how
     if (f->ref.mnt == NULL) {
         vfs_ref_release(&ref);
     }
-    exec_ref_unlock(big);
     fd_ofd_unref(link);
     if (rc == 0 && id != NULL) {
         id->mode = vst.mode & KRFFS_MODE_SUID;
@@ -2043,8 +1997,7 @@ static int exec_gain(struct exec_state *s, process_t *p)
  * while the exec runs, and an exec that applies the bits or grows the set
  * holds off CLONE_FS in the threads that share its directories (`fork_fs`)
  * until its workspace goes, so the choice made here holds until the image is
- * the process's. The caller need not hold the big lock: only this thread
- * changes its credentials, and `exec_gain` takes the lock for the rest.
+ * the process's. Only this thread changes its credentials.
  */
 static void exec_ids(struct exec_state *s)
 {
@@ -2159,9 +2112,9 @@ static void exec_layout(struct exec_state *s)
 /**
  * Load the open file of `s` at `bias` above its own addresses into the new
  * address space, as `img` then says, which takes the file's mapping over.
- * The caller need not hold the big lock: nobody else knows the space's page
- * tables but reclaim, which leaves a page alone while no region covers it,
- * and the regions come later (`exec_space`). What `elf_load_image_at` returns.
+ * Nobody else knows the space's page tables but reclaim, which leaves a page
+ * alone while no region covers it, and the regions come later (`exec_space`).
+ * What `elf_load_image_at` returns.
  */
 static int exec_load(struct exec_state *s, uintptr_t bias, elf_image_t *img)
 {
@@ -2255,9 +2208,9 @@ static int exec_commit_check(const struct exec_state *s)
  * Give the new image's address space its regions, those of the image and its
  * dynamic linker, the vDSO's and the stack's, write the stack as `aux` and the
  * 16 random bytes `random16` have it, and map it. The caller holds the space's
- * regions' lock to write and need not hold the big lock: nobody else reaches
- * the space but reclaim, which finds a page of it by the reverse map and tries
- * that lock first. 0, or -ENOMEM.
+ * regions' lock to write; nobody else reaches the space but reclaim, which
+ * finds a page of it by the reverse map and tries that lock first. 0, or
+ * -ENOMEM.
  */
 static int32_t exec_space(struct exec_state *s, struct uimage_aux *aux, const uint8_t random16[16])
 {
@@ -2436,8 +2389,8 @@ static void exec_take_leader(void)
  * and leaves `exec_task` to its owner: the exec returns -EAGAIN, and the
  * thread ends on its way back to user mode, as Linux's `de_thread` has its
  * exec give up. The test and the mark are one hold of the signal state's
- * lock, under which `exit_group` and a fatal signal begin the process's end
- * without the big lock, so that of two that begin together one gives way.
+ * lock, under which `exit_group` and a fatal signal begin the process's end,
+ * so that of two that begin together one gives way.
  * Only the caller that set `exec_task` clears it, under the same lock, and
  * takes its own SIGKILL into account there. Returns 0 or -EAGAIN; may sleep.
  */
@@ -2480,7 +2433,7 @@ static int32_t exec_one_thread(void)
  * to, and the commit writes over them. A table never shrinks, but another
  * sharer may grow it while the exec sleeps, so `exec_files_fit` widens the
  * storage again after the last sleep, and the commit's copy grows it once
- * more if a sharer that runs without the big lock grew the table since.
+ * more if a sharer grew the table since.
  * 0, or -ENOMEM.
  */
 static int32_t exec_files_stage(struct exec_state *s)
@@ -2558,10 +2511,9 @@ static void exec_files(struct exec_state *s)
  * the outermost frame (`arch_exec_frame`). Last, it tells the parts that
  * follow processes in groups (proc_hooks.h).
  *
- * The caller need not hold the big lock, as Linux's `begin_new_exec` holds
- * none: the thread is its process's only one, and what others read or change
- * meanwhile has a lock of its own. The end of a descriptor whose type needs it
- * and a request of io_uring take it.
+ * The caller holds no lock, as Linux's `begin_new_exec` holds none: the thread
+ * is its process's only one, and what others read or change meanwhile has a
+ * lock of its own.
  */
 static void exec_commit(isr_params_t *params, struct exec_state *s)
 {
@@ -2816,9 +2768,8 @@ static int32_t exec_name(struct exec_state *s, const struct exec_call *c, int *h
  * strings of the call `c`, with `name` for the path when it is not NULL, keep
  * tracers and filters out (`exec_guard`), go on from a `#!` script to its
  * interpreter, choose the ids and the layout, and load it (`exec_build`). The
- * caller need not hold the big lock, since the address space and the stack are
- * the call's alone (`exec_space`); a file whose type is read under it takes it
- * (`exec_ref_lock`). 0 or a negative errno.
+ * address space and the stack are the call's alone (`exec_space`). 0 or a
+ * negative errno.
  */
 static int32_t exec_prepare(struct exec_state *s, const struct exec_call *c, const char *name)
 {
@@ -2855,12 +2806,10 @@ static int32_t exec_prepare(struct exec_state *s, const struct exec_call *c, con
  * linker it names, in that address space, sets aside the storage of a
  * descriptor table of the caller's own, ends the process's other threads,
  * and only then commits, so every refusal and every failure of the load
- * returns to the caller with its image and its descriptor table intact. It
- * runs without the big lock, which a file whose type needs it takes
- * (`exec_open`, `exec_file_read`). The vectors are of the caller's ABI, 4-byte
- * pointers for an i386 call (`exec_vec_get`). Returns 0 once the image is
- * committed, with the return frame at the new image's entry, or a negative
- * errno.
+ * returns to the caller with its image and its descriptor table intact. The
+ * vectors are of the caller's ABI, 4-byte pointers for an i386 call
+ * (`exec_vec_get`). Returns 0 once the image is committed, with the return
+ * frame at the new image's entry, or a negative errno.
  */
 static int32_t exec_run(isr_params_t *params, struct exec_state *s, const struct exec_call *c)
 {
@@ -3090,7 +3039,7 @@ static int fork_commit_check(const vm_space_t *vm)
  * map, needs to look at the copy's regions. The copy joins the lists of the
  * device objects it maps (`paging_spaces_fork`) and the child's record before
  * `mm`'s lock goes, so that a walk of the process list that waited for that
- * lock finds the copy there. The big lock is not needed.
+ * lock finds the copy there.
  */
 static int fork_mm(process_t *child, struct mm *mm, uint32_t flags)
 {
@@ -3602,13 +3551,10 @@ fail:
  * that a move of its process between groups finds it (`group_fork`).
  * A failure gives back everything built for the child so far.
  *
- * It runs without the big lock, as Linux's copy_process does: each part is
- * copied under the lock that guards it, and the attach under the list lock and
- * the signal state's. The big lock is taken for the queues of a new IPC
- * namespace (`nsset_copy`), a mapped device (`spaces_join`), a directory of a
- * type that needs it (`fs_own`) and an LDT. A group given by descriptor stays
- * in its tree by `cgroup_mutex` (`cgroup_clone_into`).
- * The child's first run holds it no more than the parent does.
+ * As in Linux's copy_process, each part is copied under the lock that guards
+ * it, and the attach is under the list lock and the signal state's. A group
+ * given by descriptor stays in its tree by `cgroup_mutex`
+ * (`cgroup_clone_into`).
  */
 static int32_t do_fork(isr_params_t *params, const struct fork_req *req)
 {
@@ -3662,8 +3608,6 @@ static int32_t do_fork(isr_params_t *params, const struct fork_req *req)
     child->vfork_waiting = (req->flags & CLONE_VFORK) != 0;
     child->cpu = parent->cpu;
     child->affinity = parent->affinity;
-    child->bkl_depth = 0;
-    child->bkl_frames = 0;
     rc = fork_attach(child, parent, req->flags, &pending, &event);
     if (rc != 0) {
         goto fail_hooks;
@@ -4490,9 +4434,9 @@ static int wait_scan(int idtype, uint32_t id, int options, struct wait_report *o
  * CLD_DUMPED with the signal; a stop's is CLD_STOPPED with the stop signal,
  * and a continue's CLD_CONTINUED with SIGCONT.
  *
- * The wait runs without the big lock, as Linux's do_wait runs under
- * `tasklist_lock` and the child's `siglock` (`wait_scan`), and so does the reap
- * that ends it (`wait_done`), as Linux's release_task.
+ * The wait looks under the list lock and the signal state's (`wait_scan`), as
+ * Linux's do_wait runs under `tasklist_lock` and the child's `siglock`, and so
+ * does the reap that ends it (`wait_done`), as Linux's release_task.
  *
  * Without WNOHANG the caller then sleeps on its process's child queue, which
  * an exit, a stop or a continue wakes, until a child has an event or a
@@ -4801,7 +4745,7 @@ long sys_waitid(isr_params_t *params)
  * -EINVAL for any other `who`, Linux's RUSAGE_BOTH among them, -EFAULT for
  * a structure that cannot be written.
  *
- * The call runs without the big lock. RUSAGE_THREAD reads only the calling
+ * RUSAGE_THREAD reads only the calling
  * thread's own counters: its processor time under `timer_lock`, which every
  * writer of it holds, debugfs's cputime_test on another processor among
  * them, so that the i686 sees each 64-bit count whole (`thread_cpu_time`);
@@ -4946,7 +4890,7 @@ static uint64_t sigact_mask(const struct k_sigaction *sa)
  * signal-work flags and the dispositions of every thread, and each process's
  * stop and end. Every reader and writer of them takes it for each region of
  * `sig_irq_save`, once at the outermost of the regions it nests on its
- * processor, and needs no big lock. It comes after the list lock, under which
+ * processor. It comes after the list lock, under which
  * an end is told and a wait looks, and after timerfd's `timer_lock`, under
  * which a timer posts its signal and a region that takes or discards a
  * timer's signal begins (`sig_hold_take`); and before the wait queues', the
@@ -5239,7 +5183,7 @@ static int sig_wants(const process_t *t, uint64_t bits)
  * `complete_signal` chooses it: `target` when it can take the signal
  * (`sig_wants`), or else the first thread that can; `target` itself when no
  * thread can, and nothing when `target` has ended or been reaped, which a
- * post without the big lock may meet.
+ * post may meet.
  */
 static process_t *sig_taker(process_t *target, int signo)
 {
@@ -7430,8 +7374,7 @@ static int sigfd_take(const struct sigfd *sf, struct k_siginfo *info)
  * is: a signal of the mask that the thread blocks goes to another thread
  * that does not block it, or ends the process, as on Linux; only one that
  * no thread takes is left for the read. EINVAL for a buffer shorter than a
- * record, EFAULT when no record could be copied. Runs without the big lock
- * but for the taking of a signal (`sigfd_take`).
+ * record, EFAULT when no record could be copied.
  */
 static int32_t sigfd_read(fd_entry_t *e, char __user *buf, uint32_t count)
 {
@@ -7472,7 +7415,7 @@ static int32_t sigfd_read(fd_entry_t *e, char __user *buf, uint32_t count)
 /** Readable while a signal of the mask is pending for the poller; its queue
  * is the poller's process's signalfd queue, which every signal sent and
  * every change of a mask wakes, as Linux 6.12.115's `signalfd_poll` waits on
- * `signalfd_wqh` (fs/signalfd.c:51-65). Runs without the big lock. */
+ * `signalfd_wqh` (fs/signalfd.c:51-65). */
 static short sigfd_poll(fd_entry_t *e, short events, struct wait_queue **wq)
 {
     struct sigfd *sf = (struct sigfd *)e->priv;
@@ -7483,9 +7426,9 @@ static short sigfd_poll(fd_entry_t *e, short events, struct wait_queue **wq)
     return (short)(sigfd_pending(sf) ? (events & POLLIN) : 0);
 }
 
-/** Free the signalfd's record when its last descriptor closes, without the
- * big lock: no call is on it any more, since a call holds its descriptor
- * (`fd_get`), and an epoll registration of it is gone (`epoll_release_file`).
+/** Free the signalfd's record when its last descriptor closes: no call is on it
+ * any more, since a call holds its descriptor (`fd_get`), and an epoll
+ * registration of it is gone (`epoll_release_file`).
  * The queue its pollers wait on is their process's, not the record's. */
 static void sigfd_close(fd_entry_t *e)
 {
@@ -7503,8 +7446,8 @@ static const struct file_ops sigfd_ops = {
  * SFD_NONBLOCK and SFD_CLOEXEC. SIGKILL and SIGSTOP are left out of the mask,
  * as Linux leaves them. A change wakes the process's readers and pollers of
  * signalfds, since a signal of the new mask may be pending already, as
- * Linux's do_signalfd4 does (fs/signalfd.c:312-316 of 6.18). Runs without
- * the big lock. Returns the descriptor, or -EINVAL for another size,
+ * Linux's do_signalfd4 does (fs/signalfd.c:312-316 of 6.18). Returns the
+ * descriptor, or -EINVAL for another size,
  * an unknown flag or an open descriptor that is not a signalfd, -EBADF for a
  * descriptor that is not open, -EFAULT, -ENOMEM, or `fd_alloc`'s error.
  */
@@ -8919,7 +8862,7 @@ static int mmap_writable(const fd_entry_t *e, struct shmem *sh, uint32_t *prot)
  * Make the mapping `mmap_file` has checked, of the file of `e`, shared or not,
  * into `src->file`: of the pages `sh` of a file in memory, `writable` when it
  * is counted as one that may write them (`mmap_writable`), of a file on ext2
- * (`disk`), or of any other. It is made without the big lock. 0; -EBUSY for a
+ * (`disk`), or of any other. 0; -EBUSY for a
  * mapping whose stores would reach a file on ext2 that backs a loop device, one
  * attached since the look here too, which the making finds under the file's
  * lock; or -ENOMEM, with the count given back.
@@ -8971,7 +8914,6 @@ static int32_t mmap_file_make(const fd_entry_t *e, int shared, struct shmem *sh,
  * Linux's `backing_file_mmap` does, keeping the noexec of the FUSE mount. A
  * file of an overlay maps the pages of the file behind it (`filemap_mapped`),
  * and the overlay's mount and the descriptor alone say what the mapping may do.
- * Called without the big lock (`mmap_file_make`).
  */
 static int32_t mmap_file(fd_entry_t *e, int shared, struct map_source *src)
 {
@@ -9020,8 +8962,8 @@ static int32_t mmap_file(fd_entry_t *e, int shared, struct map_source *src)
  * protection, and those go into `src`. The region is given the marks of the
  * rights mprotect may never give it first (`mmap_never`). The region the call
  * builds is not in the address space, so its start is 0 and its end the length.
- * The operation runs under the big lock unless it is marked
- * FILE_OPS_MMAP_UNLOCKED. The region is named for /proc/PID/maps by the
+ * The operation takes the locks of its object. The region is named for
+ * /proc/PID/maps by the
  * descriptor's link target now, once: every kind of descriptor with its own
  * mmap, a device, an anonymous inode or a file of /sys, has a target that names
  * the object and is the same from every root, so a reader with another root
@@ -9031,7 +8973,6 @@ static int32_t mmap_file(fd_entry_t *e, int shared, struct map_source *src)
 static int32_t mmap_object(fd_entry_t *e, int fd, int shared, uintptr_t len, struct map_source *src)
 {
     vma_t vma;
-    int big = !(e->ops->flags & FILE_OPS_MMAP_UNLOCKED);
     int32_t rc = filemap_check(e, shared, src->prot);
 
     if (rc != 0) {
@@ -9042,13 +8983,7 @@ static int32_t mmap_object(fd_entry_t *e, int fd, int shared, uintptr_t len, str
     vma.prot = src->prot | mmap_never(e, shared, 0);
     vma.type = shared ? VM_SHARED : VM_FILE;
     vma.pgoff = src->pgoff;
-    if (big) {
-        bkl_enter();
-    }
     rc = e->ops->mmap(e, &vma);
-    if (big) {
-        bkl_exit();
-    }
     if (rc != 0) {
         return rc;
     }
@@ -9086,9 +9021,8 @@ static int mmap_reserves(uint32_t flags)
  * MAP_THP_NONE for any other. Shared anonymous memory charges its length to
  * the committed memory, or each page as it is touched when the policy
  * takes MAP_NORESERVE (`mmap_reserves`), as Linux's shmem_zero_setup does,
- * and is -ENOMEM when the overcommit policy refuses the charge. It is
- * called without the big lock, which it takes as the two halves say, and the
- * call's hold of the descriptor (`fd_get`) keeps the file. It may sleep.
+ * and is -ENOMEM when the overcommit policy refuses the charge. The call's
+ * hold of the descriptor (`fd_get`) keeps the file. It may sleep.
  */
 static int32_t mmap_backing(uint32_t flags, int fd, uintptr_t len, struct map_source *src)
 {
@@ -10623,7 +10557,7 @@ long sys_map_shadow_stack(isr_params_t *params)
  * The writes sleep and may wait for a file's lock, which comes before the
  * regions' lock, so each region is found again by address under the
  * regions' lock held to read and its file held across its write, with the
- * lock let go. The big lock is not needed. 0, or -EIO when a write failed.
+ * lock let go. 0, or -EIO when a write failed.
  */
 static int32_t msync_range(uintptr_t addr, uintptr_t end, int flush)
 {
@@ -12350,7 +12284,7 @@ static void prctl_set_slack(unsigned long ns)
  * past 64, a dumpable value other than 0 and 1, or arguments not as above;
  * -EFAULT for a pointer that cannot be read or written.
  *
- * It runs without the big lock: an option reads or stores a word or the name of
+ * An option reads or stores a word or the name of
  * the calling thread, its process or its address space, which other threads
  * read as Linux's do, replaces the thread's own credentials, or changes its
  * filters under the signal state's lock.

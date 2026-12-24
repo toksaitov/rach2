@@ -620,8 +620,8 @@ static int32_t store_bind(void *obj, int arg, const char *buf, uint32_t len)
     return err != 0 ? err : (int32_t)len;
 }
 
-static const struct sysfs_attr attr_bind = {"bind", 0200u | SYSFS_STORE_FREE, 0, store_bind};
-static const struct sysfs_attr attr_unbind = {"unbind", 0200u | SYSFS_STORE_FREE, 0, store_unbind};
+static const struct sysfs_attr attr_bind = {"bind", 0200u, 0, store_bind};
+static const struct sysfs_attr attr_unbind = {"unbind", 0200u, 0, store_unbind};
 
 /** The directory `name` below `parent`, made when it is not there yet. */
 static int dir_at(int parent, const char *name)

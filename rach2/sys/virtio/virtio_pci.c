@@ -1878,10 +1878,8 @@ static int32_t vp_store_unbind(void *obj, int arg, const char *buf, uint32_t len
     return vp ? (int32_t)len : k != 0 ? k : -ENODEV;
 }
 
-static const struct sysfs_attr vp_attr_bind = {"bind", 0200u | SYSFS_STORE_FREE, NULL,
-                                               vp_store_bind};
-static const struct sysfs_attr vp_attr_unbind = {"unbind", 0200u | SYSFS_STORE_FREE, NULL,
-                                                 vp_store_unbind};
+static const struct sysfs_attr vp_attr_bind = {"bind", 0200u, NULL, vp_store_bind};
+static const struct sysfs_attr vp_attr_unbind = {"unbind", 0200u, NULL, vp_store_unbind};
 
 /** Make /sys/bus/pci/drivers/virtio-pci with `bind` and `unbind`, as Linux
  * registers the driver whether or not a function is there for it. A

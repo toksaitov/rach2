@@ -720,8 +720,7 @@ static int32_t uvc_discarded_show(void *obj, int arg, char *buf, uint32_t cap)
     return n;
 }
 
-static const struct sysfs_attr uvc_discarded_attr = {"uvc_discarded", 0444u | SYSFS_SHOW_FREE,
-                                                     uvc_discarded_show, 0};
+static const struct sysfs_attr uvc_discarded_attr = {"uvc_discarded", 0444u, uvc_discarded_show, 0};
 
 /**
  * Add the VideoControl interface's `uvc_discarded` file, once, from process
