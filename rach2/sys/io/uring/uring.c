@@ -218,16 +218,21 @@ static uint32_t cq_ready(struct uring *ring)
 }
 
 /** The completions the consumer has not taken, for a poll or a wait, which
- * takes no lock. The kept head is read first and the tail last, so that a head
- * the consumer has moved since lies between the two; any other is ignored, as
- * in `cq_ready`. */
+ * takes no lock. The kept head is read first and the kernel's tail last, so
+ * that a head the consumer has moved since lies between the two, or is the
+ * program's tail when it took a completion that the kernel's tail does not
+ * count yet; any other is ignored, as in `cq_ready`. */
 static uint32_t cq_unread(const struct uring *ring)
 {
     uint32_t base = load_index(&ring->cq_head);
     uint32_t head = load_index(&ring->shared->cq_head);
+    uint32_t shown = load_index(&ring->shared->cq_tail);
     uint32_t tail = load_index(&ring->cq_tail);
 
-    return head - base <= tail - base ? tail - head : tail - base;
+    if (head - base <= tail - base) {
+        return tail - head;
+    }
+    return head == shown ? 0 : tail - base;
 }
 
 /** Report completions to poll and room in the submission queue to writers,
