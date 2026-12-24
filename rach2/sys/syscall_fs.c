@@ -8031,10 +8031,10 @@ static int synth_open_big(const struct vpath *vp, int flags)
  * the big lock where the node needs it (`synth_open_big`). `ref` is let go of.
  * The descriptor, which the call holds once it is made (`fd_alloc`), so that
  * what is recorded in it stays; or a negative errno; or CALL_LOCKED with
- * nothing done for a walk that something has passed since, which the open under
- * the lock answers.
+ * nothing done when a name the walk noted in `seen` has changed since, which
+ * the open under the lock answers.
  */
-static int32_t open_cached_table(struct vfs_ref *ref, char *path, int flags)
+static int32_t open_cached_table(struct vfs_ref *ref, char *path, int flags, struct walk_seen *seen)
 {
     struct vpath vp = *vfs_synth_vpath(ref->mnt, ref->node);
     const char *name = path_name(path);
@@ -8042,7 +8042,8 @@ static int32_t open_cached_table(struct vfs_ref *ref, char *path, int flags)
     int permanent = mount_permanent_at(ref->mnt), big = synth_open_big(&vp, flags);
     int32_t rc;
 
-    vfs_stamp_get(&first);
+    vfs_stamp_init(&first, seen->seq, 1);
+    first.path = seen;
     if (big) {
         bkl_enter();
     }
@@ -8090,7 +8091,7 @@ static int32_t open_cached_file(int fd, char *path, struct unlocked_path *up, in
         rc = path ? unlocked_path_text(path, up) : CALL_LOCKED;
         if (rc == 0) {
             fd_free(current_proc->fds, fd);
-            return open_cached_table(&ref, path, flags);
+            return open_cached_table(&ref, path, flags, &up->seen);
         }
         vfs_cached_release(&ref);
     } else if (rc == 0) {
