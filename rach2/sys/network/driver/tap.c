@@ -1452,9 +1452,9 @@ void tap_ns_gone(const struct netns *ns)
     }
 }
 
-/* Every operation runs without the big lock: the rings are under tap_lock, a
- * record's making, its attach and its end under the configuration's lock, and
- * an option of the interface is one word, which a frame reads once. */
+/* The rings are under tap_lock, a record's making, its attach and its end under
+ * the configuration's lock, and an option of the interface is one word, which a
+ * frame reads once. */
 static const struct file_ops tap_file_ops = {
     tap_read, tap_write, tap_poll, tap_ioctl, tap_close, NULL, NULL, FILE_OPS_UNLOCKED,
 };

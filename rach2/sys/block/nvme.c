@@ -1,8 +1,8 @@
 /*
  * nvme.c: the NVMe driver: bring-up of the controllers, their admin and I/O
  * queues, the polled and the interrupt-driven transfer, and recovery, each
- * controller under its I/O queue's locks and never the big lock.
- * `sys/block/Readme.md` describes the design.
+ * controller under its I/O queue's locks. `sys/block/Readme.md` describes the
+ * design.
  */
 
 #include "nvme.h"
@@ -178,23 +178,22 @@ struct nvme_slot {
  *
  * Two spinlocks of the I/O queue serialize the controller, as Linux's
  * `nvmeq->sq_lock` and `nvmeq->cq_poll_lock` do a queue's two halves
- * (drivers/nvme/host/pci.c:192-197), and no big lock is taken. `sq_lock`
- * covers the submission queue's tail and its doorbell (`nvme_push`, as
- * `nvme_queue_rq` and `nvme_submit_cmds` at pci.c:981-984, 995-1002), the
- * slots, `seq`, `next_ns`, each namespace's queue, `wseq` and `unflushed`,
- * and `resetting` and `dead`. `cq_poll_lock` covers the completion queue's
- * head and phase and the right to take its entries, which the interrupt and
- * a polled caller both do, as Linux's poll paths take it (pci.c:1210-1227);
- * an entry taken is acted on under `sq_lock` inside it. The order is
- * `cq_poll_lock`, `sq_lock`, then the request pool's lock, which a
- * completion takes, and the drivers' counters' last; both are taken with
- * interrupts off. `resetting` is set and cleared under both, so either
- * lock reads it; while it is set the recovery alone touches the controller,
- * its queues and `dead`, as Linux's `nvme_dev_disable` runs under
- * `shutdown_lock` with the queues quiesced (pci.c:2785-2831). The admin
- * queue and the identify page are the bring-up's and the recovery's alone.
- * `bounce_lock` keeps the bounce page for one polled transfer at a time and
- * is taken before the other two.
+ * (drivers/nvme/host/pci.c:192-197). `sq_lock` covers the submission queue's
+ * tail and its doorbell (`nvme_push`, as `nvme_queue_rq` and `nvme_submit_cmds`
+ * at pci.c:981-984, 995-1002), the slots, `seq`, `next_ns`, each namespace's
+ * queue, `wseq` and `unflushed`, and `resetting` and `dead`. `cq_poll_lock`
+ * covers the completion queue's head and phase and the right to take its
+ * entries, which the interrupt and a polled caller both do, as Linux's poll
+ * paths take it (pci.c:1210-1227); an entry taken is acted on under `sq_lock`
+ * inside it. The order is `cq_poll_lock`, `sq_lock`, then the request pool's
+ * lock, which a completion takes, and the drivers' counters' last; both are
+ * taken with interrupts off. `resetting` is set and cleared under both, so
+ * either lock reads it; while it is set the recovery alone touches the
+ * controller, its queues and `dead`, as Linux's `nvme_dev_disable` runs under
+ * `shutdown_lock` with the queues quiesced (pci.c:2785-2831). The admin queue
+ * and the identify page are the bring-up's and the recovery's alone.
+ * `bounce_lock` keeps the bounce page for one polled transfer at a time and is
+ * taken before the other two.
  */
 struct nvme_ctrl {
     struct spinlock sq_lock;
@@ -229,8 +228,8 @@ struct nvme_ctrl {
 
 static struct nvme_ctrl nvme_ctrls[NVME_CONTROLLERS];
 static int nvme_nctrls;
-/* Messages the handler has taken, under `nvme_messages_lock`, since the
- * handler runs on any processor without the big lock. */
+/* Messages the handler has taken, under `nvme_messages_lock`, since the handler
+ * runs on any processor. */
 static struct spinlock nvme_messages_lock = SPINLOCK_INIT_NAMED("nvme_messages_lock");
 static uint32_t nvme_messages;
 
@@ -1484,10 +1483,10 @@ static void nvme_unlock(struct nvme_ctrl *c, uint32_t flags)
  * `nvme_lock` to the end: the locks are released with `spin_unlock` and the
  * caller's flags restored only once `resetting` is clear, splitting the
  * pair that Linux's `__raw_spin_unlock_irqrestore` makes
- * (include/linux/spinlock_api_smp.h:146-151). An interrupt taken between
- * the two would wait in the router for the big lock, whose holder may be
- * waiting for this recovery, as Linux's `nvme_dev_disable` keeps
- * `shutdown_lock` from its start to its end (pci.c:2785-2831).
+ * (include/linux/spinlock_api_smp.h:146-151). An interrupt taken between the
+ * two would hold up the callers that wait for this recovery, as Linux's
+ * `nvme_dev_disable` keeps `shutdown_lock` from its start to its end
+ * (pci.c:2785-2831).
  */
 static void nvme_recover(struct nvme_ctrl *c, const char *why)
 {
@@ -1880,12 +1879,11 @@ static int nvme_flush_submit(block_device_t *device, struct block_request *r)
 }
 
 /**
- * The controllers' message, which runs without the big lock (ISR_UNLOCKED):
- * every controller moved to messages, unless it is being reset, has its
- * completions taken under `cq_poll_lock` and its waiting requests issued
- * under `sq_lock`, as Linux's `nvme_irq` polls its queue's completions
- * (pci.c:1175-1186). The vectors of all the controllers share this handler,
- * so it looks at each.
+ * The controllers' message: every controller moved to messages, unless it is
+ * being reset, has its completions taken under `cq_poll_lock` and its waiting
+ * requests issued under `sq_lock`, as Linux's `nvme_irq` polls its queue's
+ * completions (pci.c:1175-1186). The vectors of all the controllers share this
+ * handler, so it looks at each.
  */
 static void nvme_handler(isr_params_t *params)
 {

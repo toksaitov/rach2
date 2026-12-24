@@ -596,16 +596,15 @@ static int ofd_idle(void *arg)
  * The description lock comes before the namespace lock, as Linux's
  * `f_pos_lock` (fs/file.c:1167) comes before `i_rwsem`: a read(2) holds the
  * description and may fault into a file mapping, whose fill takes the
- * namespace lock (`fs_read_at`). `busy` is taken by an atomic exchange,
- * since a read of a file of a type that sets `reads_unlocked` takes it
- * without the big lock; the waiter is on the queue before it looks again,
- * so the give's wake does not pass it by. The give wakes the queue only
- * when it has a sleeper, as Linux's `__mutex_unlock_slowpath` wakes only
- * with a waiter recorded: a wake of an empty queue costs a pass with
- * interrupts off, on every read and seek. Its exchange is a full barrier
- * before the read of the queue, and a waiter passes one between its filing
- * and its test (`wq_wait`), so either the waiter sees the lock free or the
- * give sees the waiter.
+ * namespace lock (`fs_read_at`). `busy` is taken by an atomic exchange, since
+ * two processors may take it at once; the waiter is on the queue before it
+ * looks again, so the give's wake does not pass it by. The give wakes the queue
+ * only when it has a sleeper, as Linux's `__mutex_unlock_slowpath` wakes only
+ * with a waiter recorded: a wake of an empty queue costs a pass with interrupts
+ * off, on every read and seek. Its exchange is a full barrier before the read
+ * of the queue, and a waiter passes one between its filing and its test
+ * (`wq_wait`), so either the waiter sees the lock free or the give sees the
+ * waiter.
  */
 void fd_ofd_lock(struct open_file *ofd)
 {

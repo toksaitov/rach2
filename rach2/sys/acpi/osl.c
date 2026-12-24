@@ -381,9 +381,8 @@ ACPI_STATUS AcpiOsDeleteSemaphore(ACPI_SEMAPHORE handle)
 /**
  * Take `units` of the semaphore, waiting `timeout` milliseconds at most for
  * them, ACPI_WAIT_FOREVER for no limit. A process blocks on the semaphore's
- * queue with its deadline armed, giving up the big lock, if it has it, while it
- * sleeps; the boot, an interrupt and an idle task spin a millisecond at a time.
- * AE_TIME when the time ran out.
+ * queue with its deadline armed; the boot, an interrupt and an idle task spin a
+ * millisecond at a time. AE_TIME when the time ran out.
  */
 ACPI_STATUS AcpiOsWaitSemaphore(ACPI_SEMAPHORE handle, UINT32 units, UINT16 timeout)
 {
@@ -493,8 +492,8 @@ static int tick_reached(void *arg)
 }
 
 /**
- * Wait `milliseconds`, at least: a process sleeps to the tick after,
- * giving up the big lock if it has it; the boot spins.
+ * Wait `milliseconds`, at least: a process sleeps to the tick after; the boot
+ * spins.
  */
 void AcpiOsSleep(UINT64 milliseconds)
 {
@@ -537,10 +536,9 @@ static int sci_line = -1;
 static volatile uint32_t sci_taken, sci_done; /* the handler's, which one processor runs */
 
 /** The SCI's handler on its line's vector: ACPICA's routine, which reads
- * and clears the fixed events' and the GPEs' status. Without the big lock
- * (ISR_UNLOCKED), as Linux's acpi_irq: ACPICA takes its own for the registers
- * and the GPEs, and the handlers it calls, the fixed buttons' and the
- * embedded controller's, take theirs. */
+ * and clears the fixed events' and the GPEs' status. ACPICA takes its own locks
+ * for the registers and the GPEs, and the handlers it calls, the fixed buttons'
+ * and the embedded controller's, take theirs. */
 static void osl_sci(isr_params_t *params)
 {
     ACPI_OSD_HANDLER routine = sci_routine;
@@ -804,13 +802,12 @@ void AcpiOsWaitEventsComplete(void)
     (void)wq_wait_event_nointr(&queue_idle, queue_is_idle, NULL);
 }
 
-/** ACPICA's thread, kacpid: run the queue's work as it comes, without the big
- * lock, which a work that needs it takes itself, as the PCI slots' does, and
- * sleep when there is none in an idle wait, which /proc/stat does not count as
- * blocked; a wait inside a method still counts. The tick's switch waits for its
- * sleeps and the service point after each work (`osl_drain`). Its sleep ends by
- * the tick at the earliest timed work's, which it arms again after each run,
- * since a timed work queued meanwhile may come before it. */
+/** ACPICA's thread, kacpid: run the queue's work as it comes, and sleep when
+ * there is none in an idle wait, which /proc/stat does not count as blocked; a
+ * wait inside a method still counts. The tick's switch waits for its sleeps and
+ * the service point after each work (`osl_drain`). Its sleep ends by the tick
+ * at the earliest timed work's, which it arms again after each run, since a
+ * timed work queued meanwhile may come before it. */
 static void osl_thread(void)
 {
     uint32_t flags;

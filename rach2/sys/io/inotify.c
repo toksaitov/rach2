@@ -101,12 +101,11 @@ struct inotify {
 /*
  * The one lock of every watch and every queue: the chains, the lists, the
  * counts, `cookies`, and what an instance has queued. A call that changes a
- * name tells the watches under it with or without the big lock. It is held
- * for a chain or an event at a time, with interrupts off, and an event is
- * allocated and its readers are woken under it, so that no close frees the
- * instance meanwhile. Linux has a mark's lock, a group's mutex and its
- * `notification_lock` for the same (fs/notify/mark.c:21-45); ours are few
- * enough to share one.
+ * name tells the watches under it. It is held for a chain or an event at a
+ * time, with interrupts off, and an event is allocated and its readers are
+ * woken under it, so that no close frees the instance meanwhile. Linux has a
+ * mark's lock, a group's mutex and its `notification_lock` for the same
+ * (fs/notify/mark.c:21-45); ours are few enough to share one.
  */
 static struct spinlock watch_lock = SPINLOCK_INIT_NAMED("inotify");
 
@@ -525,8 +524,7 @@ static int take_event(struct inotify *in, uint32_t room, uint32_t head[4], struc
  * or -EFAULT. A read of an empty queue is -EAGAIN when the description is
  * non-blocking, and -EINTR when a signal ends its wait. A reader whose event
  * another took between the end of its wait and its look waits again, as
- * Linux's inotify_read does (fs/notify/inotify/inotify_user.c:249-299 of
- * 6.18). Runs without the big lock.
+ * Linux's inotify_read does (fs/notify/inotify/inotify_user.c:249-299 of 6.18).
  */
 static int32_t inotify_read(fd_entry_t *e, char __user *buf, uint32_t count)
 {
@@ -631,8 +629,7 @@ static void unlist(struct inotify *in)
  * as Linux frees a group's marks under the group's own mutex
  * (fsnotify_clear_marks_by_group), which no other group waits for. Meanwhile
  * a watch not yet freed still takes events and may go by another call or by
- * an unmount, so each watch freed is the head of the list as it is then. Runs
- * without the big lock.
+ * an unmount, so each watch freed is the head of the list as it is then.
  */
 static void inotify_close(fd_entry_t *e)
 {
@@ -755,7 +752,7 @@ int32_t inotify_watch(int fd, struct vfs_mount *mnt, uint64_t ino, int isdir, ui
 /** inotify_rm_watch(2) of an instance and a watch descriptor: 0, -EBADF
  * for a descriptor that is not open, or -EINVAL for one that is no instance
  * or for a watch it does not have. The look and the removal are one hold of
- * `watch_lock`. Runs without the big lock. */
+ * `watch_lock`. */
 long sys_inotify_rm_watch(struct isr_params *params)
 {
     fd_entry_t *e = fd_get(current_proc->fds, (int)SC_ARG(params, 0));
@@ -803,7 +800,7 @@ static int32_t enlist(struct inotify *in)
 
 /** A new instance with the flags `flags`, and a descriptor of the caller's
  * on it: the descriptor, -EINVAL for another flag, -ENOMEM, -EMFILE past the
- * user's instances, or `fd_alloc`'s error. Runs without the big lock. */
+ * user's instances, or `fd_alloc`'s error. */
 static int32_t inotify_open(uint32_t flags)
 {
     struct inotify *in;
