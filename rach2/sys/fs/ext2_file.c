@@ -59,10 +59,11 @@ void ext2_release(struct vfs_mount *mnt, void *handle)
 
 /* The most times a read or a write brings the pages of a user buffer in
  * again with no byte moved between, before it answers -EFAULT, and the most
- * blocks a read fetches for one piece with the locks let go: the three
- * pointer levels and the data block. */
+ * blocks a read fetches for one piece with the locks let go: the blocks of the
+ * map, of which a tree of extents has five levels at most, and the data
+ * block. */
 #define EXT2_REFAULTS 8
-#define EXT2_FETCHES  4
+#define EXT2_FETCHES  6
 
 /**
  * Bring in the pages of the user buffer [addr, addr + len) that a copy
@@ -90,60 +91,46 @@ static int user_refault(struct ext2_node *n, const void *addr, uint32_t len, int
 }
 
 /**
+ * Where the volume has block `index` of `n`'s data, into `*out`: 0 for one that
+ * reads as zeros, a hole or a block that nobody wrote yet. 0, or the errors of
+ * `ext2_map`. The caller holds `n`'s lock.
+ */
+static int data_block(struct ext2_mount *em, const struct ext2_node *n, uint32_t index,
+                      ext2_blk_t *out)
+{
+    struct ext2_run run;
+    int rc = ext2_map_find(em, n, index, 1, &run);
+
+    *out = rc != 0 || (run.state & (EXT2_RUN_HOLE | EXT2_RUN_UNWRITTEN)) ? 0 : run.phys;
+    return rc;
+}
+
+/**
  * The first block on the way to byte `at` of `n` that neither the cache
- * nor the batch has, a pointer block or the data block, into `*blk` as a
- * block of the cache: 1, or 0 when the way is had whole, ends in a hole, or
- * meets a fault, which the read under the lock then reports. Reads only
- * pointer blocks the cache has, so it waits on the disk only for one
- * evicted after the look.
+ * nor the batch has, one of the map or the data block, into `*blk` as a
+ * block of the cache: 1; 0 when the way is had whole or ends in a hole; or
+ * the errors of `ext2_map`. The look is a plan's (`ext2_plan_begin`), so that
+ * it reads nothing from the disk.
  */
 static int read_missing(struct ext2_mount *em, const struct ext2_node *n, uint64_t at,
                         uint64_t *blk)
 {
-    uint32_t per = em->block_size / 4;
-    uint32_t index = (uint32_t)(at >> em->block_shift);
-    uint32_t b, span = per, div = 1;
-    int level, i;
+    ext2_blk_t b = 0;
+    uint32_t missed;
+    int rc;
 
-    if (index < EXT2_NDIR) {
-        b = n->block[index];
-        level = 0;
-    } else {
-        index -= EXT2_NDIR;
-        for (level = 1; level <= 3 && index >= span; level++) {
-            index -= span;
-            span *= per;
-        }
-        if (level > 3) {
-            return 0;
-        }
-        b = n->block[EXT2_NDIR + level - 1];
-        for (i = 1; i < level; i++) {
-            div *= per;
-        }
+    ext2_plan_begin(em, 0);
+    rc = data_block(em, n, (uint32_t)(at >> em->block_shift), &b);
+    missed = ext2_plan_end(em);
+    if (rc == -EAGAIN) {
+        *blk = missed;
+        return 1;
     }
-    for (;;) {
-        uint64_t off = (uint64_t)b * em->block_size;
-        uint8_t ptr[4];
-
-        if (b == 0 || !ext2_data_block_ok(em, b)) {
-            return 0;
-        }
-        *blk = off >> BCACHE_BLOCK_SHIFT;
-        if (!ext2_writeback_has(em, (uint32_t)*blk) && !bcache_cached(em->dev, *blk)) {
-            return 1;
-        }
-        if (level == 0) {
-            return 0;
-        }
-        if (ext2_read_bytes(em, READ_QUIET, 0, off + (uint64_t)(index / div) * 4, ptr, 4) != 0) {
-            return 0;
-        }
-        b = ext2_le32(ptr);
-        index %= div;
-        div /= per;
-        level--;
+    if (rc != 0 || b == 0) {
+        return rc;
     }
+    *blk = (b << em->block_shift) >> BCACHE_BLOCK_SHIFT;
+    return !ext2_writeback_has(em, (uint32_t)*blk) && !bcache_cached(em->dev, *blk);
 }
 
 /**
@@ -151,19 +138,20 @@ static int read_missing(struct ext2_mount *em, const struct ext2_node *n, uint64
  * lacks into it, with `n`'s lock let go, so that a disk that takes seconds
  * holds up no other call on the file. The block is only a hint here: the
  * caller, under the lock again, looks the file up anew, and a block freed
- * or evicted meanwhile costs it a read under it. Whether the lock was let
+ * or evicted meanwhile costs it a read under it. 1 when the lock was let
  * go, after which `n` may have changed; a caller that took it more than
- * once keeps it across the fetch.
+ * once keeps it across the fetch. 0 with nothing to fetch, or the errors of
+ * `ext2_map`.
  */
 static int read_fetch(struct vfs_mount *mnt, struct ext2_node *n, uint64_t at)
 {
     struct ext2_mount *em = ext2_em_of(mnt);
-    uint64_t blk;
+    uint64_t blk = 0;
     struct bbuf *b;
-    int rc;
+    int rc = read_missing(em, n, at, &blk);
 
-    if (!read_missing(em, n, at, &blk)) {
-        return 0;
+    if (rc <= 0) {
+        return rc;
     }
     ext2_node_unlock(n);
     b = ext2_cache_get(em, blk, 0, &rc);
@@ -181,15 +169,16 @@ static int read_fetch(struct vfs_mount *mnt, struct ext2_node *n, uint64_t at)
  * (BUFFER_NOFAULT), since bringing it in under `n`'s lock could wait for
  * another file's; a cache with no buffer to give is waited for
  * (`ext2_cache_get`). The bytes copied; -EFAULT for none; or the errors
- * of `ext2_block_at` and `ext2_cache_get`.
+ * of `ext2_map` and `ext2_cache_get`.
  */
 static int32_t read_piece(struct ext2_mount *em, const struct ext2_node *n, uint64_t at,
                           uint8_t *dst, uint32_t len)
 {
     struct bbuf *buf;
     uint64_t off;
-    uint32_t b, in, got = len;
-    int rc = ext2_block_at(em, n, (uint32_t)(at >> em->block_shift), &b);
+    ext2_blk_t b;
+    uint32_t in, got = len;
+    int rc = data_block(em, n, (uint32_t)(at >> em->block_shift), &b);
 
     if (rc != 0) {
         return rc;
@@ -198,7 +187,7 @@ static int32_t read_piece(struct ext2_mount *em, const struct ext2_node *n, uint
         got = len - (uint32_t)copy_to_buffer(dst, NULL, len, BUFFER_NOFAULT);
         return got > 0 ? (int32_t)got : -EFAULT;
     }
-    off = (uint64_t)b * em->block_size + ((uint32_t)at & (em->block_size - 1));
+    off = (b << em->block_shift) + ((uint32_t)at & (em->block_size - 1));
     in = (uint32_t)off & (BCACHE_BLOCK_BYTES - 1);
     if (ext2_writeback_give(em, (uint32_t)(off >> BCACHE_BLOCK_SHIFT), in, dst, &got)) {
         return got > 0 ? (int32_t)got : -EFAULT;
@@ -218,7 +207,8 @@ static int32_t read_piece(struct ext2_mount *em, const struct ext2_node *n, uint
 
 /**
  * The `read` of `vfs_ops`: up to `count` bytes at `offset`, ending at the size,
- * the batch's pending writes included and a hole read as zeros, under the
+ * the batch's pending writes included and a hole, or a block nobody wrote yet,
+ * read as zeros, under the
  * node's lock, which a block the cache lacks on the way to the data lets go
  * (`read_fetch`); the access time does not change. A page of the buffer that is
  * not present at the copy is brought in with the lock let go (`user_refault`),
@@ -248,8 +238,10 @@ int32_t ext2_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t count
         uint64_t at = offset + done;
         uint32_t take = em->block_size - ((uint32_t)at & (em->block_size - 1));
 
-        if (fetches < EXT2_FETCHES && read_fetch(mnt, n, at)) {
+        rc = fetches < EXT2_FETCHES ? read_fetch(mnt, n, at) : 0;
+        if (rc != 0) {
             fetches++;
+            rc = rc > 0 ? 0 : rc;
             continue;
         }
         if (take > count - done) {
@@ -298,20 +290,22 @@ int32_t ext2_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t count
 
 /**
  * Find the blocks of page `pg` of `n`, for `frame_plan`: `*first` is the
- * first one's, 0 for a hole, and EXT2_PAGE_COPY when they are neither all
- * holes nor one run on the device, which only blocks smaller than a page
- * can be. 0, or the errors of `ext2_block_at`.
+ * first one's, 0 for a page of zeros, and EXT2_PAGE_COPY when they are neither
+ * all without data (`data_block`) nor one run on the device, which only blocks
+ * smaller than a page can be. 0, or the errors of `ext2_map`.
  */
 static int frame_blocks(struct ext2_mount *em, const struct ext2_node *n, uint32_t pg,
                         uint64_t *first)
 {
     uint32_t at = (uint32_t)(((uint64_t)pg * PAGE_SIZE) >> em->block_shift);
     uint32_t per = em->block_size < PAGE_SIZE ? (uint32_t)PAGE_SIZE >> em->block_shift : 1u;
-    uint32_t b0 = 0, b, i;
+    ext2_blk_t b0 = 0, b;
+    uint32_t i;
     int rc;
 
+    *first = 0;
     for (i = 0; i < per; i++) {
-        rc = ext2_block_at(em, n, at + i, &b);
+        rc = data_block(em, n, at + i, &b);
         if (rc != 0) {
             return rc;
         }
@@ -333,7 +327,7 @@ static int frame_blocks(struct ext2_mount *em, const struct ext2_node *n, uint32
  * page `ext2_read` must read: a block the batch has an image of or the
  * cache holds, either of which may be newer than the device, or a page of
  * smaller blocks that are not one run, as Linux's `do_mpage_readpage` gives
- * such a page to `block_read_full_folio`. 0, or the errors of `ext2_block_at`.
+ * such a page to `block_read_full_folio`. 0, or the errors of `ext2_map`.
  * The caller holds `n`'s lock, so that no write of the file changes a
  * block after the look; a drain of another file's write moves this file's
  * images into the cache before it lets them go, so a block is in one or the
@@ -611,6 +605,11 @@ int32_t ext2_read_frames(struct vfs_mount *mnt, void *handle, uint32_t first, ui
 }
 
 /* ---- the operations ---- */
+
+/* The room of a change of attributes in its handle: the inode's block, the
+ * superblock for `large_file`, and for the ACL an attribute block given up and
+ * another taken, each with its bitmap and descriptor. */
+#define SETATTR_ROOM 8
 
 /**
  * The `setattr` of `vfs_ops`: the permission bits, the owner, the group, the
@@ -900,15 +899,15 @@ int32_t ext2_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_
  * no longer than the call, as Linux's direct I/O goes around the page
  * cache. A block that is dirty, held or in the write batch stays, and so
  * does a block of the map: only a data block is dropped. Holds the node's
- * lock, under which the map does not change (`ext2_block_at`), which may
- * read a pointer block; a failed read leaves the rest of the range cached.
+ * lock, under which the map does not change (`ext2_map`), which may
+ * read a block of the map; a failed read leaves the rest of the range cached.
  */
 void ext2_uncache(struct vfs_mount *mnt, void *node, uint64_t offset, uint64_t len)
 {
     struct ext2_mount *em = ext2_em_of(mnt);
     struct ext2_node *n = node;
     uint64_t at, end;
-    uint32_t b;
+    ext2_blk_t b;
 
     if ((n->mode & S_IFMT_) != S_IFREG_ || len == 0) {
         return;
@@ -916,11 +915,11 @@ void ext2_uncache(struct vfs_mount *mnt, void *node, uint64_t offset, uint64_t l
     ext2_node_lock(n);
     end = len > n->size || offset > n->size - len ? n->size : offset + len;
     for (at = offset & ~(uint64_t)(em->block_size - 1u); at < end; at += em->block_size) {
-        if (ext2_block_at(em, n, (uint32_t)(at >> em->block_shift), &b) != 0) {
+        if (data_block(em, n, (uint32_t)(at >> em->block_shift), &b) != 0) {
             break;
         }
-        if (b != 0 && ext2_data_block_ok(em, b)) {
-            bcache_forget(em->dev, ((uint64_t)b << em->block_shift) >> BCACHE_BLOCK_SHIFT);
+        if (b != 0) {
+            bcache_forget(em->dev, (b << em->block_shift) >> BCACHE_BLOCK_SHIFT);
         }
     }
     ext2_node_unlock(n);
@@ -928,38 +927,42 @@ void ext2_uncache(struct vfs_mount *mnt, void *node, uint64_t offset, uint64_t l
 
 /**
  * The `data_at` of `vfs_ops` for the node: the first byte in [`offset`,
- * `end`) of regular file `n` that an allocated block holds, or `end` when
- * every block there is a hole, as Linux's ext2 maps a direct read
+ * `end`) of regular file `n` that a written block holds, or `end` when
+ * none does, as Linux's ext2 maps a direct read
  * (`ext2_iomap_begin`). Holds the node's lock, under which the map does not
- * change (`ext2_block_at`), which may read a pointer block; a failed read
+ * change (`ext2_map`), which may read a block of the map; a failed read
  * counts its block as held, so that the caller's alignment rule applies.
  */
 uint64_t ext2_data_at(struct vfs_mount *mnt, void *node, uint64_t offset, uint64_t end)
 {
     struct ext2_mount *em = ext2_em_of(mnt);
     struct ext2_node *n = node;
-    uint64_t at;
-    uint32_t b;
+    uint64_t at = offset & ~(uint64_t)(em->block_size - 1u);
+    struct ext2_run run;
 
     if ((n->mode & S_IFMT_) != S_IFREG_ || offset >= end) {
         return offset;
     }
     ext2_node_lock(n);
-    for (at = offset & ~(uint64_t)(em->block_size - 1u); at < end; at += em->block_size) {
-        if (ext2_block_at(em, n, (uint32_t)(at >> em->block_shift), &b) != 0 || b != 0) {
+    while (at < end) {
+        uint64_t left = ((end - 1) >> em->block_shift) - (at >> em->block_shift) + 1;
+
+        if (ext2_map_find(em, n, (uint32_t)(at >> em->block_shift),
+                          left < 0xFFFFFFFFu ? (uint32_t)left : 0xFFFFFFFFu, &run) != 0 ||
+            !(run.state & (EXT2_RUN_HOLE | EXT2_RUN_UNWRITTEN))) {
             break;
         }
+        at += (uint64_t)run.count << em->block_shift;
     }
     ext2_node_unlock(n);
     return at < offset ? offset : at < end ? at : end;
 }
 
-/* The cached-only map walk, in logical block order. A page counts once,
- * after its last allocated block; holes alone count no page. */
+/* The walk of a file's map by `ext2_cachestat`, in the order of its blocks. A
+ * page counts once, after its last block with data; one without counts not. */
 struct ext2_cache_walk {
     struct ext2_mount *em;
     struct vfs_cachestat *cs;
-    uint32_t first, last; /* inclusive logical block indexes */
     uint32_t perpage;
     uint32_t page;
     uint32_t visits; /* steps since the last scheduling point */
@@ -976,92 +979,65 @@ static void cache_page_end(struct ext2_cache_walk *walk)
     walk->any = walk->missing = walk->dirty = 0;
 }
 
-/** Count one allocated data block at logical `index`, present in the
- * pending write batch or the buffer cache. No lock is taken and no read
- * or wait is performed: the file's node lock keeps its map stable. */
-static void cache_data(struct ext2_cache_walk *walk, uint32_t block, uint32_t index)
+/** Take a step of the walk, giving way every EXT2_SERVICE_BLOCKS steps. No
+ * buffer is held across it. */
+static void cache_step(struct ext2_cache_walk *walk)
 {
-    struct ext2_mount *em = walk->em;
-    uint64_t key = ((uint64_t)block << em->block_shift) >> BCACHE_BLOCK_SHIFT;
-    int pending = ext2_writeback_has(em, (uint32_t)key);
-    uint32_t page = index / walk->perpage;
-    int state = pending ? pending : bcache_state(em->dev, key);
+    if (++walk->visits == EXT2_SERVICE_BLOCKS) {
+        sched_service_point();
+        walk->visits = 0;
+    }
+}
 
+/** Go on to page `page` of the walk, counting the one before it. */
+static void cache_page(struct ext2_cache_walk *walk, uint32_t page)
+{
     if (page != walk->page) {
         cache_page_end(walk);
         walk->page = page;
     }
+}
+
+/** Note that the `count` blocks from logical `index` on are not in memory, as
+ * far as anything else of their first and their last page is. */
+static void cache_lost(struct ext2_cache_walk *walk, uint32_t index, uint32_t count)
+{
+    cache_page(walk, index / walk->perpage);
+    walk->missing = 1;
+    cache_page(walk, (index + count - 1u) / walk->perpage);
+    walk->missing = 1;
+}
+
+/** Count one data block at logical `index`, present in the
+ * pending write batch or the buffer cache. No lock is taken and no read
+ * or wait is performed: the file's node lock keeps its map stable. */
+static void cache_data(struct ext2_cache_walk *walk, ext2_blk_t block, uint32_t index)
+{
+    struct ext2_mount *em = walk->em;
+    uint64_t key = (block << em->block_shift) >> BCACHE_BLOCK_SHIFT;
+    int pending = ext2_writeback_has(em, (uint32_t)key);
+    int state = pending ? pending : bcache_state(em->dev, key);
+
+    cache_page(walk, index / walk->perpage);
     walk->any = 1;
     walk->missing |= state == 0;
     walk->dirty |= state == 2;
 }
 
-/** Read entry `index` of a pointer `block` from the batch or a resident,
- * idle buffer. Return 1 with the pointer in `out`, or 0 for an uncached
- * map block. Never fetch metadata merely to count cached data pages. */
-static int cache_pointer(struct ext2_mount *em, uint32_t block, uint32_t index, uint32_t *out)
-{
-    uint64_t at = ((uint64_t)block << em->block_shift) + index * 4u;
-    uint32_t offset = (uint32_t)at & (BCACHE_BLOCK_BYTES - 1u);
-    uint8_t raw[4];
-
-    if (!ext2_writeback_copy(em, (uint32_t)(at >> BCACHE_BLOCK_SHIFT), offset, raw, sizeof(raw),
-                             0) &&
-        !bcache_copy_cached(em->dev, at >> BCACHE_BLOCK_SHIFT, offset, raw, sizeof(raw))) {
-        return 0;
-    }
-    *out = ext2_le32(raw);
-    return 1;
-}
-
-/** Visit the allocated, resident part of a subtree rooted at `block`.
- * Its logical indexes are [base, base + span), and `level` is 0 for data,
- * up to 3 for a pointer block. The node lock remains held, but no buffer
- * pointer survives the scheduling point every EXT2_SERVICE_BLOCKS steps. */
-static void cache_branch(struct ext2_cache_walk *walk, uint32_t block, uint32_t base, uint32_t span,
-                         int level)
-{
-    uint32_t first, last, sub, i;
-
-    if (++walk->visits == EXT2_SERVICE_BLOCKS) {
-        sched_service_point();
-        walk->visits = 0;
-    }
-    if (!block || !ext2_data_block_ok(walk->em, block) || base > walk->last ||
-        base + span - 1u < walk->first) {
-        return;
-    }
-    if (level == 0) {
-        cache_data(walk, block, base);
-        return;
-    }
-    sub = span / (walk->em->block_size / 4u);
-    first = walk->first > base ? (walk->first - base) / sub : 0;
-    last = walk->last < base + span - 1u ? (walk->last - base) / sub : span / sub - 1u;
-    for (i = first; i <= last; i++) {
-        uint32_t child;
-
-        if (!cache_pointer(walk->em, block, i, &child)) {
-            /* The rest of the page under way, if any, is under this entry. */
-            if ((base + i * sub) / walk->perpage == walk->page) {
-                walk->missing = 1;
-            }
-            return;
-        }
-        cache_branch(walk, child, base + i * sub, sub, level - 1);
-    }
-}
-
-/** Count file pages whose allocated blocks are in the batch or cache.
- * Walk only allocated branches with resident metadata, under the node's
- * lock. A sparse hole costs one step per absent branch, and the call
- * performs no disk I/O; long walks let other kernel work run. */
+/** Count file pages whose blocks with data are in the batch or cache.
+ * The map is looked at under the node's lock by plans (`ext2_plan_begin`), so
+ * the call performs no disk I/O: what a block of the map that is not in memory
+ * would map counts as not in memory either. A hole costs one step for each
+ * absent branch, and long walks let other kernel work run. */
 void ext2_cachestat(struct vfs_mount *mnt, void *node, uint64_t first, uint64_t last,
                     struct vfs_cachestat *cs)
 {
     struct ext2_node *n = node;
+    struct ext2_mount *em = ext2_em_of(mnt);
     struct ext2_cache_walk walk;
-    uint32_t base, span, i;
+    uint64_t index, end;
+    uint32_t i;
+    int rc = 0;
 
     ext2_node_lock(n);
     if (n->size == 0 || first > (n->size - 1u) >> 12) {
@@ -1072,32 +1048,42 @@ void ext2_cachestat(struct vfs_mount *mnt, void *node, uint64_t first, uint64_t 
         last = (n->size - 1u) >> 12;
     }
     k_memset(&walk, 0, sizeof(walk));
-    walk.em = ext2_em_of(mnt);
+    walk.em = em;
     walk.cs = cs;
-    walk.perpage = 4096u / walk.em->block_size;
-    walk.first = (uint32_t)(first * walk.perpage);
-    walk.last = (uint32_t)((last + 1u) * walk.perpage - 1u);
-    if (walk.last > (n->size - 1u) >> walk.em->block_shift) {
-        walk.last = (uint32_t)((n->size - 1u) >> walk.em->block_shift);
+    walk.perpage = 4096u / em->block_size;
+    index = first * walk.perpage;
+    end = (last + 1u) * walk.perpage;
+    if (end > ((n->size - 1u) >> em->block_shift) + 1u) {
+        end = ((n->size - 1u) >> em->block_shift) + 1u;
     }
-    for (i = 0; i < EXT2_NDIR; i++) {
-        cache_branch(&walk, n->block[i], i, 1, 0);
-    }
-    base = EXT2_NDIR;
-    span = 1;
-    for (i = 1; i <= 3; i++) {
-        span *= walk.em->block_size / 4u;
-        cache_branch(&walk, n->block[EXT2_NDIR + i - 1u], base, span, (int)i);
-        base += span;
+    while (index < end && (rc == 0 || rc == -EAGAIN)) {
+        uint32_t most = end - index < 0xFFFFFFFFu ? (uint32_t)(end - index) : 0xFFFFFFFFu;
+        struct ext2_run run;
+
+        run.count = 0;
+        cache_step(&walk);
+        ext2_plan_begin(em, 0);
+        rc = ext2_map_find(em, n, (uint32_t)index, most, &run);
+        (void)ext2_plan_end(em);
+        run.count = run.count == 0 ? 1u : run.count < most ? run.count : most;
+        if (rc == -EAGAIN) {
+            cache_lost(&walk, (uint32_t)index, run.count);
+        } else if (rc == 0 && !(run.state & (EXT2_RUN_HOLE | EXT2_RUN_UNWRITTEN))) {
+            for (i = 0; i < run.count; i++) {
+                cache_data(&walk, run.phys + i, (uint32_t)index + i);
+                cache_step(&walk);
+            }
+        }
+        index += run.count;
     }
     cache_page_end(&walk);
     ext2_node_unlock(n);
 }
 
 /** Copy `len` bytes of `n`'s data at `off` into `dst`, a hole read as zeros;
- * 0, the errors of `ext2_block_at`, or a failed read's -errno, which sets
+ * 0, the errors of `ext2_map`, or a failed read's -errno, which sets
  * `*unread` when that is not NULL: the caller that reports a failed read of
- * a directory's block tells it from damage `ext2_block_at` has reported. */
+ * a directory's block tells it from damage `ext2_map` has reported. */
 int ext2_read_data(struct ext2_mount *em, const struct ext2_node *n, uint64_t off, void *dst,
                    uint32_t len, int *unread)
 {
@@ -1107,21 +1093,20 @@ int ext2_read_data(struct ext2_mount *em, const struct ext2_node *n, uint64_t of
         uint32_t index = (uint32_t)(off >> em->block_shift);
         uint32_t in = (uint32_t)off & (em->block_size - 1);
         uint32_t take = em->block_size - in;
-        uint32_t b;
+        ext2_blk_t b;
         int rc;
 
         if (take > len) {
             take = len;
         }
-        rc = ext2_block_at(em, n, index, &b);
+        rc = data_block(em, n, index, &b);
         if (rc != 0) {
             return rc;
         }
         if (b == 0) {
             k_memset(out, 0, take);
         } else {
-            rc = ext2_read_bytes(em, READ_DATA, n->ino, (uint64_t)b * em->block_size + in, out,
-                                 take);
+            rc = ext2_read_bytes(em, READ_DATA, n->ino, (b << em->block_shift) + in, out, take);
             if (rc != 0) {
                 if (unread) {
                     *unread = 1;
