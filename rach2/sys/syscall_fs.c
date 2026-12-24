@@ -288,10 +288,7 @@ static void fd_fifo_orphan(const fd_entry_t *e)
     }
 }
 
-/** Whether `e` may be the last holder of a node of the KRFFS root that lost
- * its name: it is open on a file of that root, or is an end or a reservation
- * of a FIFO there. It takes no lock. */
-static int fd_orphanable(const fd_entry_t *e)
+int fd_orphanable(const fd_entry_t *e)
 {
     struct vfs_mount *root = vfs_root_mount();
 
@@ -603,7 +600,8 @@ static const struct vfs_mount *file_type_mount(const fd_entry_t *e);
  * Whether the last release of `e` runs without the big lock: that of a socket
  * of the network, whose references are taken under the lock of a table that
  * has it or by a holder of one (`socket_ref`); of an object
- * marked unlocked (`file_ops_unlocked`), of one whose `close` alone is
+ * marked unlocked (`file_ops_unlocked`) but an end of a FIFO of the KRFFS root,
+ * which may be an orphan's last holder; of one whose `close` alone is
  * (FILE_OPS_ENDS_UNLOCKED), and of one with none, as /dev/null; of a file or
  * directory of a type that sets `ends_unlocked`; and of a synthetic directory
  * or node, whose record frees itself. The end of the description judges what
@@ -613,7 +611,7 @@ static int fd_ends_unlocked(const fd_entry_t *e)
 {
     const struct vfs_mount *m = file_type_mount(e);
 
-    if (e->node) {
+    if (e->node || (e->type == FD_TYPE_PIPE && fd_orphanable(e))) {
         return 0;
     }
     if (e->type == FD_TYPE_SOCKET) {
@@ -9233,8 +9231,10 @@ long sys_openat2(isr_params_t *params)
 
 /**
  * A socket of the network has no operations, and its calls and its release ask
- * `fd_net_unlocked`; a description that names a file, a device node or a
- * synthetic node is released by a file system; and an operation that moves the
+ * `fd_net_unlocked`; a description that names a device node or a synthetic
+ * node, or a file, is released by a file system, but an end of a FIFO, which
+ * names the FIFO's file, moves bytes in its pipe alone, and the description's
+ * end judges the file (`fd_ofd_unref`); and an operation that moves the
  * description's offset (`ops_offset_moves`) is one of a framebuffer, a log
  * device or a disk, whose data the big lock still guards.
  */
@@ -9247,7 +9247,7 @@ int file_ops_unlocked(const fd_entry_t *e)
         return 0;
     }
     ofd = e->ofd;
-    return !ofd || (!ofd->vmnt && !ofd->dev_mnt && !ofd->synth_mnt);
+    return !ofd || e->type == FD_TYPE_PIPE || (!ofd->vmnt && !ofd->dev_mnt && !ofd->synth_mnt);
 }
 
 int file_seek_unlocked(const fd_entry_t *e)
@@ -9384,7 +9384,7 @@ static int file_rw_unlocked(const fd_entry_t *e)
         ops_offset_moves(e)) {
         return 0;
     }
-    return !e->ofd || !e->ofd->vmnt;
+    return !e->ofd || !e->ofd->vmnt || e->type == FD_TYPE_PIPE;
 }
 
 /**
