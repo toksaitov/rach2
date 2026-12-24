@@ -144,7 +144,7 @@ The lock checker also reported the shutdown of two FAT volumes as a second take 
 
 ## The checks
 
-* **The kernels.** x86-64, i686 and the lock checker's link at 7b64937f1a, where the counts, the requests, the races, the answers, the crowd and the power offs of a KRFFS root ran. The desktop ran on c1e900c3c3. The landed kernel differs from that in the clean mark of a KRFFS root, in what a KRFFS does when its unmount cannot write the dirty flag, and in comments.
+* **The kernels.** x86-64, i686 and the lock checker's link at 7b64937f1a, where the counts, the requests, the races, the answers, the crowd and the power offs of a KRFFS root ran. The desktop ran on c1e900c3c3. The landed kernel differs from that in the clean mark of a KRFFS root, in what a KRFFS does when its unmount cannot write the dirty flag, in the stops of the walk gate, which only a test arms, and in comments.
 * **The host tests.** Those that name a changed file link, and so do the fuzzers. Only the rows of ext2's nodes were run, for the row this change adds (`shutdown_last_put_row`): they pass, and without the wait the new row fails.
 * **Not checked:** no suite, no real disk, no stick but QEMU's.
 
