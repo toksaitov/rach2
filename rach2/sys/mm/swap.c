@@ -108,7 +108,8 @@ static wait_queue_t _progress_wq; /* `swap_writeback_wait` waits for progress */
 static int _active; /* areas that take pages */
 static uint64_t _cached, _pswpin, _pswpout, _write_errors, _read_errors;
 static uint32_t _writing;  /* frames the writer is writing */
-static uint32_t _progress; /* runs the writer wrote and passes that freed a frame */
+static uint32_t _progress; /* runs written, pages given to the pool and passes that freed
+                            * a frame: whoever waits for one sees it change */
 
 pte_t swap_pte(swap_slot_t s)
 {
@@ -999,8 +1000,8 @@ static void jobs_sort(struct job *jobs, uint32_t n)
  *
  * Each frame is mapped on this processor alone (`kmap_cpu`), with
  * interrupts off for its copy. A slot of `kmap_temp` may need a sweep,
- * which drops every processor's translations and waits for each to answer
- * with the big lock held, for as long as a virtual processor is not run.
+ * which drops every processor's translations and waits for each to answer,
+ * for as long as a virtual processor is not run.
  */
 static void write_run(struct job *jobs, uint32_t n, uint32_t span)
 {
@@ -1096,6 +1097,18 @@ static void ring_refill(void)
     }
 }
 
+/** Count progress and wake who waits for it (`swap_writeback_wait`). A
+ * reclaimer counts beside the writer (`reclaim_settle`), hence the lock: a
+ * count lost would leave a waiter asleep to its deadline. */
+static void progress_made(void)
+{
+    uint32_t flags = spin_lock_irqsave(&swap_lock);
+
+    _progress++;
+    spin_unlock_irqrestore(&swap_lock, flags);
+    wq_wake_all(&_progress_wq);
+}
+
 /** Take up to BATCH frames from the ring into `_jobs`, each with a
  * reference of the pass's: the count taken. */
 static uint32_t jobs_take(void)
@@ -1154,8 +1167,7 @@ static uint32_t jobs_write(struct job *writes, uint32_t w, uint32_t *drop, uint3
         }
     }
     if (disk < w) {
-        _progress++;
-        wq_wake_all(&_progress_wq);
+        progress_made();
     }
     jobs_sort(writes, disk);
     for (i = 0; i < disk; i += run) {
@@ -1169,8 +1181,7 @@ static uint32_t jobs_write(struct job *writes, uint32_t w, uint32_t *drop, uint3
         }
         write_run(&writes[i], run, span);
         if (writes[i].status == 0) {
-            _progress++; /* a slow device's pass lasts seconds; a run is less */
-            wq_wake_all(&_progress_wq);
+            progress_made(); /* a slow device's pass lasts seconds; a run is less */
         }
     }
     for (i = 0; i < w; i++) {
@@ -1329,8 +1340,7 @@ static int writer_pass(void)
         freed += frame_unref((uintptr_t)_jobs[i].frame * PAGE_SIZE) == 0;
     }
     if (freed) {
-        _progress++;
-        wq_wake_all(&_progress_wq);
+        progress_made();
     }
     return moved || w > errors || freed || drops;
 }
@@ -1339,7 +1349,11 @@ static int writer_pass(void)
  * The writer's thread: passes while they write or free frames, then a
  * wait for a kick or a second, after which it looks again, for frames the
  * reverse map queued without a kick and for writes that failed, so that a
- * disk that refuses every write is asked once a second.
+ * disk that refuses every write is asked once a second. It never takes the
+ * big lock: `swap_lock` guards the cache and the ring, the pool has its own,
+ * the jobs and the buffer are the writer's alone, and an area stays while a
+ * frame of it is in the cache, as each is until its write is settled, which
+ * swapoff waits for (`swap_area_drain`).
  *
  * It is marked as inside a call while it passes, as the flusher is
  * (fs/writeback.c), so that a disk sleeps it for each answer: outside a
@@ -1354,18 +1368,15 @@ static void writer_main(void)
     unsigned long pflags;
 
     arch_irq_enable();
-    bkl_enter();
     current_proc->reclaiming++; /* its requests may take from the reserve */
     for (;;) {
         _kicked = 0;
         current_proc->in_syscall = 1;
         sched_mb();
         psi_memstall_enter(&pflags);
-        (void)bkl_mem_scope(BKL_MEM_SWAP, "writer");
         while (writer_pass() > 0) {
-            bkl_mem_break();
+            sched_give_way();
         }
-        (void)bkl_mem_scope(BKL_MEM_SWAP, NULL);
         psi_memstall_leave(&pflags);
         current_proc->in_syscall = 0;
         sched_mb();
