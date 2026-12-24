@@ -1250,6 +1250,12 @@ int vfs_getattr(struct vfs_mount *mnt, void *at, struct vfs_stat *st)
     return getattr_error;
 }
 
+/** `vfs_getattr`, since no row's node needs the big lock for its attributes. */
+int vfs_getattr_any(struct vfs_mount *mnt, void *at, struct vfs_stat *st)
+{
+    return vfs_getattr(mnt, at, st);
+}
+
 /** The mkdir rows have a root. */
 int vfs_root_mounted(void)
 {
