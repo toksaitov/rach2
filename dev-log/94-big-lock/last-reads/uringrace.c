@@ -91,14 +91,18 @@ static void crew(void (*fn)(int))
 static void take(volatile int *l) { while (__sync_lock_test_and_set(l, 1)) spin(1); }
 static void give(volatile int *l) { __sync_lock_release(l); }
 
-static int ring_open(struct ring *r, unsigned n)
+/* The bytes from one submission's entry to the next, twice as many with SQE128. */
+static size_t stride(const struct ring *r) { return sizeof(*r->sqes) << (r->p.flags & URING_SETUP_SQE128 ? 1 : 0); }
+
+static int ring_make(struct ring *r, unsigned n, unsigned flags)
 {
     memset(r, 0, sizeof(*r));
+    r->p.flags = flags;
     r->fd = syscall(425, n, &r->p);
     if (r->fd < 0) { bad("setup", n, 0); return -1; }
     r->length = r->p.sq.extra + r->p.sq_entries * 4;
     r->queues = mmap(NULL, r->length, PROT_READ | PROT_WRITE, MAP_SHARED, r->fd, URING_OFF_SQ_RING);
-    r->sqes = mmap(NULL, r->p.sq_entries * sizeof(*r->sqes), PROT_READ | PROT_WRITE, MAP_SHARED, r->fd, URING_OFF_SQES);
+    r->sqes = mmap(NULL, r->p.sq_entries * stride(r), PROT_READ | PROT_WRITE, MAP_SHARED, r->fd, URING_OFF_SQES);
     r->lock = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     if (r->queues == MAP_FAILED || r->sqes == MAP_FAILED || r->lock == MAP_FAILED) { bad("the ring's maps", n, 0); return -1; }
     r->sq_head = (void *)(r->queues + r->p.sq.head);
@@ -109,10 +113,11 @@ static int ring_open(struct ring *r, unsigned n)
     r->cqes = (void *)(r->queues + r->p.cq.payload);
     return 0;
 }
+static int ring_open(struct ring *r, unsigned n) { return ring_make(r, n, 0); }
 static void ring_unmap(struct ring *r)
 {
     munmap(r->queues, r->length);
-    munmap(r->sqes, r->p.sq_entries * sizeof(*r->sqes));
+    munmap(r->sqes, r->p.sq_entries * stride(r));
     munmap((void *)r->lock, 4096);
 }
 static long enter(struct ring *r, unsigned n, unsigned min)
@@ -134,6 +139,8 @@ static int reap(struct ring *r)
     give(r->lock);
     return n;
 }
+/* An SQE128 ring's entry is followed by the 16 bytes of its command, here a FUSE
+ * command that names no request and the queue in the entry's `addr3`. */
 static void push(struct ring *r, const struct uring_sqe *sqe)
 {
     for (;;) {
@@ -141,7 +148,16 @@ static void push(struct ring *r, const struct uring_sqe *sqe)
         take(r->lock);
         tail = *r->sq_tail;
         if (tail - __atomic_load_n(r->sq_head, __ATOMIC_ACQUIRE) < r->p.sq_entries) {
-            r->sqes[tail & (r->p.sq_entries - 1)] = *sqe;
+            {
+                struct uring_sqe *to = (void *)((char *)r->sqes + (tail & (r->p.sq_entries - 1)) * stride(r));
+                *to = *sqe;
+                if (r->p.flags & URING_SETUP_SQE128) {
+                    uint16_t queue = (uint16_t)sqe->addr3;
+                    to->addr3 = 0;
+                    memset(&to->addr3, 0, 80);
+                    memcpy((char *)&to->addr3 + 16, &queue, 2);
+                }
+            }
             r->array[tail & (r->p.sq_entries - 1)] = tail & (r->p.sq_entries - 1);
             __atomic_store_n(r->sq_tail, tail + 1, __ATOMIC_RELEASE);
             give(r->lock);
@@ -549,54 +565,58 @@ static void r_taken(void)
     close(ring.fd); ring_unmap(&ring);
 }
 
-/* A FUSE server that ends with an entry on its ring: its address space goes
- * first, which has the worker drop the entry beside the close of the ring. The
- * ring's descriptor lies below the device's, whose close would drop the entry,
- * and above `ahead` others, whose close gives the worker its time. */
-static void server(int ahead)
+/* Mount a connection of one's own at `dir`, a directory of a mount namespace
+ * of one's own, answer its INIT with the ring's flag and return its device, at
+ * descriptor `at` or above, or -1. */
+static int fuse_on(const char *dir, int at)
 {
     static struct { uint32_t len, op; uint64_t unique, node; uint32_t who[4]; char body[8192]; } in;
     struct { uint32_t len; int32_t error; uint64_t unique; uint32_t w[16]; } out;
-    static char header[4096], payload[65536 * 4];
     char o[64];
-    int dev = open("/dev/fuse", O_RDWR), fd, k;
-    struct uring_params p;
-    char *q, *sq;
-    struct iovec v[2] = {{header, 288}, {payload, sizeof(payload)}};
+    int low = open("/dev/fuse", O_RDWR), dev = fcntl(low, F_DUPFD, at);
 
-    unshare(CLONE_NEWNS);
-    mount("none", "/", NULL, MS_REC | MS_PRIVATE, NULL);
-    dev = fcntl(dev, F_DUPFD, 1000);
-    close(3);
+    close(low);
     snprintf(o, sizeof(o), "fd=%d,rootmode=40000,user_id=0,group_id=0", dev);
-    if (dev < 0 || mount("race", "/tmp/f", "fuse", 0, o)) _exit(11);
-    if (read(dev, &in, sizeof(in)) < 40 || in.op != 26) _exit(12);
+    if (dev < 0 || mount("race", dir, "fuse", 0, o)) return -1;
+    if (read(dev, &in, sizeof(in)) < 40 || in.op != 26) return -1;
     memset(&out, 0, sizeof(out));
     out.len = 80; out.unique = in.unique;
     out.w[0] = 7; out.w[1] = 42; out.w[2] = 65536; out.w[3] = 1u << 30;
     out.w[5] = 65536; out.w[6] = 1; out.w[8] = 1u << 9;
-    if (write(dev, &out, 80) != 80) _exit(13);
-    memset(&p, 0, sizeof(p));
-    p.flags = URING_SETUP_SQE128;
-    k = syscall(425, 8, &p);
-    fd = fcntl(k, F_DUPFD, 900);
-    close(k);
+    return write(dev, &out, 80) == 80 ? dev : -1;
+}
+static void own_mounts(void)
+{
+    unshare(CLONE_NEWNS);
+    mount("none", "/", NULL, MS_REC | MS_PRIVATE, NULL);
+}
+
+/* A FUSE server that ends with an entry on its ring: its address space goes
+ * first, which has the worker drop the entry beside the close of the ring. The
+ * ring's descriptor lies below the device's, whose close would drop the entry,
+ * and above `ahead` others, whose close gives the worker its time. */
+#define ROOM 262144
+static void server(int ahead)
+{
+    static char header[4096], payload[ROOM];
+    struct iovec v[2] = {{header, 288}, {payload, sizeof(payload)}};
+    struct uring_sqe s;
+    struct ring r;
+    int dev, fd;
+
+    own_mounts();
+    dev = fuse_on("/tmp/f", 1000);
+    if (dev < 0) _exit(11);
+    if (ring_make(&r, 8, URING_SETUP_SQE128)) _exit(14);
+    fd = fcntl(r.fd, F_DUPFD, 900);
+    close(r.fd);
+    r.fd = fd;
     while (ahead--) eventfd(0, 0);
-    q = mmap(NULL, p.sq.extra + p.sq_entries * 4, PROT_READ | PROT_WRITE, MAP_SHARED, fd, URING_OFF_SQ_RING);
-    sq = mmap(NULL, p.sq_entries * 128, PROT_READ | PROT_WRITE, MAP_SHARED, fd, URING_OFF_SQES);
-    if (fd < 0 || q == MAP_FAILED || sq == MAP_FAILED) _exit(14);
-    {
-        struct uring_sqe *s = (void *)sq;
-        s->opcode = URING_OP_URING_CMD; s->fd = dev; s->off = 1; s->user_data = 5;
-        s->addr = (uintptr_t)v; s->len = 2;
-        *(uint32_t *)(q + p.sq.extra) = 0;
-        __atomic_store_n((uint32_t *)(q + p.sq.tail), 1, __ATOMIC_RELEASE);
-    }
-    if (syscall(426, fd, 1, 0, 0, NULL, 0) != 1) _exit(15);
-    if (*(uint32_t *)(q + p.cq.tail) != 0) {
-        k = ((struct uring_cqe *)(q + p.cq.payload))->res;
-        _exit(k < 0 && k > -200 ? -k : 16);
-    }
+    s = sqe_of(URING_OP_URING_CMD, dev, 5);
+    s.off = 1; s.addr = (uintptr_t)v; s.len = 2;
+    push(&r, &s);
+    if (enter(&r, 1, 0) != 1) _exit(15);
+    if (*r.cq_tail != 0) _exit(r.cqes[0].res < 0 && r.cqes[0].res > -200 ? -r.cqes[0].res : 16);
     __sync_fetch_and_add(&sh->at[4], 1);
     raise(SIGKILL);
 }
@@ -611,10 +631,149 @@ static void r_server(void)
     }
 }
 
+/* Servers, each with a connection and rings of its own, whose entries leave the
+ * list of all rings' entries at once and in each way there is: a cancellation,
+ * two of them beside an unmap of the buffers, the end of the connection beside a
+ * cancellation, an unmap alone and the close of the ring. Each command that was
+ * accepted completes once, with -ECANCELED once for each cancellation that found
+ * it, unless the ring has gone. */
+#define HELD 4
+static struct ring ering;
+static int ebase, edev, efound[2];
+static void drop_all(int who)
+{
+    int j;
+    for (j = 0; j < HELD; j++) {
+        struct uring_sqe s = sqe_of(URING_OP_ASYNC_CANCEL, -1, ebase + 10 + who * 10 + j);
+        s.addr = ebase + j;
+        one(&ering, &s);
+        until(&ering, ebase + 10 + who * 10 + j);
+        if (sh->res[ebase + 10 + who * 10 + j] == 0) efound[who]++;
+        else if (sh->res[ebase + 10 + who * 10 + j] != -ENOENT) bad("a cancellation", sh->res[ebase + 10 + who * 10 + j], who);
+    }
+}
+static void *dropper(void *arg) { drop_all((int)(long)arg); return NULL; }
+static void entries(int me)
+{
+    static char header[HELD][4096];
+    char dir[32], *room[HELD];
+    int i, j, canceled, cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    pthread_t t[2];
+
+    ebase = me * 100 + 1;
+    snprintf(dir, sizeof(dir), "/tmp/e%d", me);
+    mkdir(dir, 0755);
+    own_mounts();
+    edev = -1;
+    for (i = 0; i < rounds; i++) {
+        int kind = (i + me) % 5;
+        if (edev < 0 && (edev = fuse_on(dir, 0)) < 0) { bad("a connection", i, me); return; }
+        if (ring_make(&ering, 32, URING_SETUP_SQE128)) return;
+        for (j = 0; j < 100; j++) sh->seen[ebase + j] = 0;
+        efound[0] = efound[1] = canceled = 0;
+        for (j = 0; j < HELD; j++) {
+            struct uring_sqe s = sqe_of(URING_OP_URING_CMD, edev, ebase + j);
+            struct iovec v[2];
+            room[j] = mmap(NULL, ROOM, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            v[0].iov_base = header[j]; v[0].iov_len = 288;
+            v[1].iov_base = room[j]; v[1].iov_len = ROOM;
+            s.off = 1; s.addr = (uintptr_t)v; s.len = 2; s.addr3 = j % cpus;
+            one(&ering, &s);
+        }
+        reap(&ering);
+        for (j = 0; j < HELD; j++) if (sh->seen[ebase + j]) bad("an entry refused", sh->res[ebase + j], i);
+        if (kind == 0) drop_all(0);
+        if (kind == 1 || kind == 2) pthread_create(&t[0], NULL, dropper, (void *)0);
+        if (kind == 1) pthread_create(&t[1], NULL, dropper, (void *)1);
+        if (kind == 2) { umount2(dir, MNT_DETACH); close(edev); edev = -1; }
+        if (kind == 1 || kind == 3) { spin(i * 53 % 3000); for (j = 0; j < HELD; j++) munmap(room[j], ROOM); }
+        if (kind == 1 || kind == 2) pthread_join(t[0], NULL);
+        if (kind == 1) pthread_join(t[1], NULL);
+        for (j = 0; j < HELD && kind != 4; j++) {
+            until(&ering, ebase + j);
+            if (sh->res[ebase + j] == -ECANCELED) canceled++;
+            else if (sh->res[ebase + j] != (kind == 2 ? -ENOTCONN : -EFAULT)) bad("a command's end", sh->res[ebase + j], kind);
+        }
+        for (j = 0; j < HELD && kind != 4; j++) if (sh->seen[ebase + j] != 1) bad("a command's ends", sh->seen[ebase + j], kind);
+        if (canceled != efound[0] + efound[1]) bad("ends by a cancellation and those that found one", canceled, efound[0] + efound[1]);
+        if (kind == 1 || kind == 2) __sync_fetch_and_add(&sh->at[5], canceled);
+        if (kind == 1 || kind == 2) __sync_fetch_and_add(&sh->at[6], HELD - canceled);
+        close(ering.fd);
+        ring_unmap(&ering);
+        for (j = 0; j < HELD; j++) munmap(room[j], ROOM);
+    }
+    if (edev >= 0) { umount2(dir, MNT_DETACH); close(edev); }
+}
+/* Run `fn` in THREADS processes, each with its number. */
+static void herd(void (*fn)(int))
+{
+    int i, st;
+    for (i = 0; i < THREADS; i++) if (fork() == 0) { fn(i); _exit(0); }
+    for (i = 0; i < THREADS; i++) if (wait(&st) < 0 || st) bad("a process's end", st, i);
+}
+static void r_entries(void)
+{
+    herd(entries);
+    if (!sh->at[5] || !sh->at[6]) bad("no cancellation won, or none lost", sh->at[5], sh->at[6]);
+}
+
+/* A command to a device that a clone gives another connection meanwhile: the
+ * reference it takes is the one it lets go. While the command has it, a clone is
+ * refused with EINVAL, since the device's connection is in use. */
+static int cdev;
+static void *cloner(void *arg)
+{
+    int i;
+    for (i = 0; i < rounds; i++) {
+        meet(2, i * 2);
+        spin(i * 31 % 2000);
+        if (ioctl(cdev, 0x8004e500, arg) == 0) sh->at[7]++;
+        else if (errno != EINVAL) bad("a clone", i, 0);
+        meet(2, i * 2 + 1);
+    }
+    return NULL;
+}
+static void clones(int me)
+{
+    static int dev;
+    pthread_t t;
+    int i;
+    own_mounts();
+    dev = fuse_on("/tmp/f", 0);
+    if (dev < 0 || ring_make(&ering, 32, URING_SETUP_SQE128)) { bad("a connection", me, 0); return; }
+    sh->go = 0;
+    pthread_create(&t, NULL, cloner, &dev);
+    for (i = 0; i < rounds; i++) {
+        struct uring_sqe s;
+        cdev = open("/dev/fuse", O_RDWR);
+        s = sqe_of(URING_OP_URING_CMD, cdev, 7);
+        s.off = 9;
+        meet(2, i * 2);
+        spin(1000);
+        one(&ering, &s);
+        meet(2, i * 2 + 1);
+        close(cdev);
+        reap(&ering);
+    }
+    pthread_join(t, NULL);
+    usleep(200000);
+    if (umount2("/tmp/f", MNT_DETACH)) bad("the unmount", 0, 0);
+    close(dev);
+    close(ering.fd);
+}
+static void r_clone(void)
+{
+    int st;
+    mkdir("/tmp/f", 0755);
+    if (fork() == 0) { clones(0); _exit(0); }
+    if (wait(&st) < 0 || st) bad("the process's end", st, 0);
+    if (!sh->at[7]) bad("no clone done", 0, 0);
+}
+
 static const struct { const char *name; void (*run)(void); } rows[] = {
     {"nop", r_nop}, {"poll", r_poll}, {"timeout", r_timeout}, {"close", r_close}, {"thread", r_thread},
     {"exec", r_exec}, {"fixed", r_fixed}, {"files", r_files}, {"wait", r_wait},
-    {"taken", r_taken}, {"server", r_server},
+    {"taken", r_taken}, {"server", r_server}, {"entries", r_entries}, {"clone", r_clone},
 };
 static unsigned long meminfo(const char *key)
 {
@@ -661,6 +820,8 @@ int main(int argc, char **argv)
         for (i = 0; i < 30; i++) { usleep(100000); h1 = meminfo("HeapUsed"); m1 = meminfo("MemFree"); if (pass && h1 <= h0) break; }
         if (!pass) { h0 = h1; m0 = m1; }
     }
+    if (sh->at[5]) printf("row entries: %ld ended by a cancellation in a race, %ld by the other\n", sh->at[5], sh->at[6]);
+    if (sh->at[7]) printf("row clone: %ld clones done beside a command\n", sh->at[7]);
     if (sh->at[2]) printf("row fixed: %ld transfers done, %ld refused\n", sh->at[2], sh->at[3]);
     printf("row heap %lu then %lu, free %lu then %lu kB\n", h0, h1, m0, m1);
     printf("uringrace: %ld wrong in all\n", all);

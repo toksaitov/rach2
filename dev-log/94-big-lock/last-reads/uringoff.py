@@ -4,10 +4,14 @@
 # mutex of a registration, 32 a transfer's reference to its table, 64 the lock
 # of a buffer's end, 128 the cancellation at a thread's end, 256 that at an
 # execve, 512 the order in which a completion is published, 2048 the reading of
-# the program's tail by a wait and 4096 the reference of FUSE's entry to its
-# ring. With 4, 4096 and 1024, which leaves nothing out, a completion waits
+# the program's tail by a wait, 4096 the reference of FUSE's entry to its
+# ring, 8192 the lock of the list of FUSE's entries, 16384 the second look for
+# an entry under its connection's lock, 32768 the reference to the connection
+# that is waited for and 65536 the one reading of a description's connection.
+# With 4, 4096 and 1024, which leaves nothing out, a completion waits
 # before it gives its ring back, and a freed ring is filled with a pattern; with
-# 1024 and 2048 it waits between the program's tail and the kernel's.
+# 1024 and 2048 it waits between the program's tail and the kernel's. The last
+# four hold their windows open with 1024 too, the third for two grace periods.
 import sys
 T = sys.argv[1] + '/rach2/sys/'
 def load(p): return open(T + p).read()
@@ -33,8 +37,8 @@ s = one(s, '    publish_index(&ring->shared->cq_tail, ring->cq_tail + 1);\n    p
     publish_index(&ring->cq_tail, ring->cq_tail + 1); }
 ''')
 s = one(s, '    return head == shown ? 0 : tail - base;', '    return head == shown && !(uring_off & 2048) ? 0 : tail - base;')
-s = one(s, '    spin_lock_init(&area_lock, "uring_area");\n', '''    { static const char *const words[] = {"off=1", "off=2", "off=4", "off=8", "off=16", "off=32", "off=64", "off=128", "off=256", "off=512", "off=1024", "off=2048", "off=4096"};
-      for (i = 0; i < 13; i++) if (kcmdline_has(words[i])) uring_off = 1u << i; }
+s = one(s, '    spin_lock_init(&area_lock, "uring_area");\n', '''    { static const char *const words[] = {"off=1", "off=2", "off=4", "off=8", "off=16", "off=32", "off=64", "off=128", "off=256", "off=512", "off=1024", "off=2048", "off=4096", "off=8192", "off=16384", "off=32768", "off=65536"};
+      for (i = 0; i < 17; i++) if (kcmdline_has(words[i])) uring_off = 1u << i; }
     spin_lock_init(&area_lock, "uring_area");
 ''')
 save('io/uring/uring.c', s)
@@ -68,5 +72,30 @@ save('io/uring/resource.c', s)
 s = load('fs/fuse/uring.c')
 s = one(s, '    if (entry->waiting && error) {\n        uring_complete(', '    if (uring_off & (1024 | 4096)) { unsigned int w; for (w = 0; w < 20000; w++) __asm__ __volatile__("pause"); }\n    if (entry->waiting && error) {\n        uring_complete(')
 s = one(s, '    uring_put(entry->ring);\n', '    if (!(uring_off & 4096)) uring_put(entry->ring);\n')
-s = one(s, '    uring_hold(ring);\n', '    if (!(uring_off & 4096)) uring_hold(ring);\n')
+s = one(s, '    uring_hold(entry->ring);\n', '    if (!(uring_off & 4096)) uring_hold(entry->ring);\n')
+PAUSE = '{ unsigned int w; for (w = 0; w < %d; w++) __asm__ __volatile__("pause"); }'
+s = one(s, 'struct fuse_uring_cmd_req {', '#include "../../lib/kirq.h"\n#include "../../lib/rcu.h"\n\nstruct fuse_uring_cmd_req {')
+s = lock(s, '&entries_lock', 8192)
+s = one(s, '    entry->next = entries;\n', '    entry->next = entries;\n    if (uring_off & (1024 | 8192)) ' + PAUSE % 200 + '\n')
+s = one(s, '    struct entry_key one = *key;\n', '    struct entry_key one = *key;\n    struct fuse_uring_entry *seen;\n')
+s = one(s, '(fc = entry_conn(key)) != NULL) {\n        one.fc = fc;\n', """(fc = entry_conn(key, &seen)) != NULL) {
+        one.fc = fc;
+        if (uring_off & (1024 | 16384)) """ + PAUSE % 4000 + """
+        if (uring_off & (1024 | 32768)) { synchronize_rcu(); synchronize_rcu(); }
+""")
+s = one(s, 'entry_conn(const struct entry_key *key)\n', 'entry_conn(const struct entry_key *key, struct fuse_uring_entry **seen)\n')
+s = one(s, '    const struct fuse_uring_entry *e = entry_find(key);\n    struct fuse_conn *fc = e ? e->fc : NULL;\n\n    if (fc) {', '    struct fuse_uring_entry *e = entry_find(key);\n    struct fuse_conn *fc = e ? e->fc : NULL;\n\n    *seen = e;\n    if (fc && !(uring_off & 32768)) {')
+s = one(s, '        e = entry_of(&one);\n', '        e = (uring_off & 16384) ? seen : entry_of(&one);\n')
+s = one(s, '        fuse_conn_leave(fc);\n        fuse_conn_put(fc);\n    }\n    return dropped;', '        fuse_conn_leave(fc);\n        if (!(uring_off & 32768)) fuse_conn_put(fc);\n    }\n    return dropped;')
 save('fs/fuse/uring.c', s)
+s = load('fs/fuse/connection.c')
+s = one(s, '{\n    kfree(head);\n}', '{\n    if (uring_off & (1024 | 32768 | 65536)) k_memset(head, 0x6b, sizeof(struct fuse_conn));\n    kfree(head);\n}')
+s = one(s, 'static struct sleep_lock_record conn_locks', 'extern unsigned int uring_off;\nstatic struct sleep_lock_record conn_locks')
+save('fs/fuse/connection.c', s)
+s = load('fs/fuse/device.c')
+s = one(s, 'struct fuse_dev {\n', 'extern unsigned int uring_off;\nstruct fuse_dev {\n')
+s = one(s, '    fuse_conn_get(fc);\n    return fc;\n', "    if (uring_off & (1024 | 65536)) " + PAUSE % 4000 + """
+    fuse_conn_get(fc);
+    return (uring_off & 65536) ? dev_conn(e) : fc;
+""")
+save('fs/fuse/device.c', s)
