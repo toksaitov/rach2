@@ -7,6 +7,7 @@
 #include "debugreg.h"
 #include "../../syscall.h"
 #include "../../lib/kirq.h"
+#include "../../lib/rcu.h"
 #include "../../mm/pressure.h"
 #include "../../proc/process.h"
 #include "../../proc/ptrace.h"
@@ -39,6 +40,30 @@ static int leave_memhigh(process_t *p, int locked)
 }
 
 /**
+ * The wait of the thread `p` for the callbacks of RCU that pile up
+ * (`rcu_throttle`), without the big lock, which is given back when the entry
+ * took it (`locked`), with interrupts on and the thread marked in a call.
+ * Interrupts are off again at the return, whose 0 is the caller's new
+ * `locked`.
+ */
+static int leave_rcu(process_t *p, int locked)
+{
+    uint32_t was_in_call = p->in_syscall;
+    uint32_t flags;
+
+    if (locked) {
+        bkl_exit();
+    }
+    p->in_syscall = 1;
+    flags = kirq_save();
+    kirq_restore(flags | 0x200u);
+    rcu_throttle();
+    (void)kirq_save();
+    p->in_syscall = was_in_call;
+    return 0;
+}
+
+/**
  * The return to user mode's work, which the thread's work bits call for, with
  * interrupts off and the big lock held when `locked` says the entry took it,
  * which this gives back, as Linux's `exit_to_user_mode_loop` acts only on the
@@ -49,11 +74,12 @@ static int leave_memhigh(process_t *p, int locked)
  * then, with the big lock given back, a signal to deliver and the thread's rseq
  * area (`rseq_return`), when `signal_return_work` or `rseq_notify` says so;
  * then the debug registers (`debugreg_resume`) and a timed wake's record
- * (`waketime_return`). Before all of them comes the penalty of charges past
+ * (`waketime_return`). Before all of them come the penalty of charges past
  * memory.high (`leave_memhigh`), whose sleep a signal ends, so that the signal
- * is delivered after it. A delivery holds no lock but those it takes itself, as
- * Linux's get_signal takes the siglock, so that a thread its tracer, a stop or
- * a slow page of its stack keeps there holds up no other.
+ * is delivered after it, and the wait for callbacks of RCU (`leave_rcu`). A
+ * delivery holds no lock but those it takes itself, as Linux's get_signal takes
+ * the siglock, so that a thread its tracer, a stop or a slow page of its stack
+ * keeps there holds up no other.
  *
  * The user copies of signal and rseq work run with interrupts on, and may sleep
  * on a fault. When interrupts go off again, a migration or a signal to act on
@@ -83,6 +109,9 @@ K_NOINLINE void isr_leave_work(isr_params_t *params, process_t *p, int locked)
 
     if ((work & WORK_MEMHIGH) && p->memcg_high != 0) {
         locked = leave_memhigh(p, locked);
+    }
+    if (work & WORK_RCU) {
+        locked = leave_rcu(p, locked);
     }
     for (;;) {
         if (work & WORK_LOOP) {
