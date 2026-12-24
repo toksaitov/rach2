@@ -3,6 +3,7 @@
 # built as PROGRAM by ../timers-graphics/build.sh, on one of our kernels or, with
 # MODULES, on Linux. MODULES is a directory with the modules that a bzImage needs
 # for virtio disks, ext2 and ext4, as 0.ko, 1.ko and so on in the order to load.
+# Ours has an ext3 volume in the place of the ext4 one.
 # The guest has four processors and 6 GiB; its disks are files in TMPDIR, best
 # on a tmpfs, and go at the end. It takes some 10 s.
 top=$(git rev-parse --show-toplevel)
@@ -17,6 +18,7 @@ if [ -n "$3" ]; then
     (cd "$t/root" && find . | cpio -o -H newc --quiet) >"$t/initrd"
     append="console=ttyS0 mitigations=off"
 else
+    mke2fs -q -t ext3 -b 4096 -N 120000 -E root_owner=0:0 -F "$t/ext4" || exit 1
     printf 'dir 0755 /sbin\ndir 0755 /mnt\nfile 0755 /sbin/init %s\n' "$2" >"$t/list"
     truncate -s 4M "$t/initrd" && "$krffs/mkfs.krffs" "$t/initrd" >/dev/null &&
         STAGEIMAGE_DEPS=/dev/null "$krffs/stageimage.krffs" "$t/list" "$t/initrd" >/dev/null ||
