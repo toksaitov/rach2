@@ -3055,40 +3055,14 @@ static int32_t console_audio_write(uintptr_t arg)
 }
 
 /**
- * Answer the console's requests: TIOCLINUX (`console_tioclinux`), KIOCSOUND
- * and KDMKTONE on the PC speaker in Linux's encodings (`speaker_tone`),
- * Linux's KD* keyboard requests (`kd_ioctl`), and the AUDIO_* requests on
- * the active driver. The AUDIO_* requests other than AUDIO_GET_INFO are
- * -ENODEV with no driver, and AUDIO_START and AUDIO_WRITE return the
- * driver's -errno. AUDIO_WRITE copies the caller's samples before calling
- * the driver, whose write may hold a spinlock. Any other request is
- * -ENOTTY.
+ * The AUDIO_* requests on the active driver, under the big lock, which the
+ * drivers' starts and stops need. Those other than AUDIO_GET_INFO are -ENODEV
+ * with no driver, and AUDIO_START and AUDIO_WRITE return the driver's -errno.
+ * AUDIO_WRITE copies the caller's samples before calling the driver, whose
+ * write may hold a spinlock. Any other request is -ENOTTY.
  */
-static int32_t console_ioctl(uint32_t request, uintptr_t arg)
+static int32_t console_audio_ioctl(uint32_t request, uintptr_t arg)
 {
-    int32_t rc;
-
-    if (request == TIOCLINUX) {
-        return console_tioclinux(arg);
-    }
-    if (request == KIOCSOUND) {
-        speaker_tone((uint32_t)arg, 0);
-        return 0;
-    }
-    if (request == KDMKTONE) {
-        /* A length of 0 silences, as Linux's does. */
-        if ((arg >> 16) & 0xFFFF) {
-            speaker_tone((uint32_t)(arg & 0xFFFF), (uint32_t)((arg >> 16) & 0xFFFF));
-        } else {
-            speaker_tone(0, 0);
-        }
-        return 0;
-    }
-    rc = kd_ioctl(request, arg);
-    if (rc != -ENOTTY) {
-        return rc;
-    }
-
     switch (request) {
     case AUDIO_GET_INFO: {
         struct audio_info kinfo;
@@ -3137,6 +3111,48 @@ static int32_t console_ioctl(uint32_t request, uintptr_t arg)
         break;
     }
     return -ENOTTY;
+}
+
+/** Whether `request` is an AUDIO_* one, which `console_audio_ioctl` answers. */
+static int audio_request(uint32_t request)
+{
+    return request == AUDIO_GET_INFO || request == AUDIO_START || request == AUDIO_STOP ||
+           request == AUDIO_WRITE || request == AUDIO_SET_VOLUME;
+}
+
+/**
+ * Answer the console's requests: TIOCLINUX (`console_tioclinux`), KIOCSOUND
+ * and KDMKTONE on the PC speaker in Linux's encodings (`speaker_tone`),
+ * Linux's KD* keyboard requests (`kd_ioctl`), and the AUDIO_* requests
+ * (`console_audio_ioctl`). Any other request is -ENOTTY.
+ */
+static int32_t console_ioctl(uint32_t request, uintptr_t arg)
+{
+    int32_t rc;
+
+    if (request == TIOCLINUX) {
+        return console_tioclinux(arg);
+    }
+    if (request == KIOCSOUND) {
+        speaker_tone((uint32_t)arg, 0);
+        return 0;
+    }
+    if (request == KDMKTONE) {
+        /* A length of 0 silences, as Linux's does. */
+        if ((arg >> 16) & 0xFFFF) {
+            speaker_tone((uint32_t)(arg & 0xFFFF), (uint32_t)((arg >> 16) & 0xFFFF));
+        } else {
+            speaker_tone(0, 0);
+        }
+        return 0;
+    }
+    if (audio_request(request)) {
+        bkl_enter();
+        rc = console_audio_ioctl(request, arg);
+        bkl_exit();
+        return rc;
+    }
+    return kd_ioctl(request, arg);
 }
 
 /**
@@ -3198,15 +3214,16 @@ long sys_vhangup(isr_params_t *params)
  * call with its arguments taken out of the frame.
  *
  * A type whose ioctl runs without the big lock (`file_ioctl_unlocked`) has
- * every request but those three go to its own `ioctl` without it, as
- * Linux's `unlocked_ioctl` (`ioctl_unlocked`), and the requests of a socket's
- * own and of the interfaces run without it as well (`socket_ioctl`). A
- * pseudo-terminal's go through the whole list (`ioctl_in_turn`), under the
- * locks of terminals alone. Those three need no big lock either, nor does a
- * request that
- * no file system answers on a file or a directory (`fs_ioctl_none`), such as
- * the TCGETS by which a C library asks of each file it opens whether it is a
- * terminal. Every other type's requests run under the big lock.
+ * every request but those three go to its own `ioctl` without it, as Linux's
+ * `unlocked_ioctl` (`ioctl_unlocked`), and the requests of a socket's own and
+ * of the interfaces run without it as well (`socket_ioctl`). The console's and
+ * a pseudo-terminal's go through the whole list (`ioctl_in_turn`), under the
+ * locks of terminals and of the keyboard alone, but for the AUDIO_* requests,
+ * which take the big lock for the driver. Those three need no big lock either,
+ * nor does a request that no file system answers on a file or a directory
+ * (`fs_ioctl_none`), such as the TCGETS by which a C library asks of each file
+ * it opens whether it is a terminal. Every other type's requests run under the
+ * big lock.
  */
 long sys_ioctl(isr_params_t *params)
 {
@@ -3247,7 +3264,7 @@ static int32_t pty_master_mode_ioctl(fd_entry_t *entry, uint32_t request, uintpt
 
 /** The requests of `ioctl_fd` after FIOCLEX, FIONCLEX and FIONBIO, on
  * `entry`, an open descriptor of the caller's, each asked of in the order
- * `sys_ioctl` gives: under the big lock, but for a pseudo-terminal's. */
+ * `sys_ioctl` gives: under the big lock, but for a terminal's. */
 static long ioctl_in_turn(fd_entry_t *entry, uint32_t request, uintptr_t arg)
 {
     if (fd_tty_hung(entry)) {
@@ -3304,7 +3321,7 @@ static long ioctl_in_turn(fd_entry_t *entry, uint32_t request, uintptr_t arg)
 /**
  * The requests of `ioctl_fd` after FIOCLEX, FIONCLEX and FIONBIO on
  * `entry`, whose type's ioctl runs without the big lock
- * (`file_ioctl_unlocked`): an end of a pseudo-terminal's are
+ * (`file_ioctl_unlocked`): the console's and an end of a pseudo-terminal's are
  * `ioctl_in_turn`'s, and any other's go in Linux's order: FICLONE and
  * FICLONERANGE, which `do_vfs_ioctl` answers for a descriptor of any type
  * (fs/ioctl.c), and refuses here without a look at a file, since no file of
@@ -3319,7 +3336,7 @@ static long ioctl_unlocked(fd_entry_t *entry, uint32_t request, uintptr_t arg)
     int handled = 0;
     long rc;
 
-    if (pty_slave_tty(entry) || pty_master_link(entry)) {
+    if (entry->type == FD_TYPE_CONSOLE || pty_slave_tty(entry) || pty_master_link(entry)) {
         return ioctl_in_turn(entry, request, arg);
     }
     rc = fs_clone_ioctl(entry, request, arg, &handled);
@@ -3795,6 +3812,7 @@ long sys_syslog(isr_params_t *params)
     if (!syslog_allowed()) {
         return -EPERM;
     }
+    klog_sync();
     switch (action) {
     case SYSLOG_ACTION_READ:
         if (len < 0) {

@@ -1207,6 +1207,12 @@ void klog(int level, const char *subsystem, const char *format, ...)
     }
 }
 
+/** No record is kept for later, and no row reads the log. */
+void klog_sync(void)
+{
+    (void)unexpected();
+}
+
 /** The length of the kernel log, which no row reads. */
 uint32_t klog_len(void)
 {

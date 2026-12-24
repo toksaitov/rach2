@@ -482,6 +482,8 @@ uint8_t get_curr_color_attr(void)
 
 void k_scrollback_page_up(void)
 {
+    uint32_t flags = console_lock();
+
     if (_viewport_top_line > _history_start_line + textcon_rows) {
         _viewport_top_line -= textcon_rows;
     } else {
@@ -490,10 +492,13 @@ void k_scrollback_page_up(void)
 
     _follow_live = (_viewport_top_line == _live_top_line);
     textcon_sync();
+    console_unlock(flags);
 }
 
 void k_scrollback_page_down(void)
 {
+    uint32_t flags = console_lock();
+
     if (_viewport_top_line + textcon_rows < _live_top_line) {
         _viewport_top_line += textcon_rows;
         _follow_live = false;
@@ -503,20 +508,27 @@ void k_scrollback_page_down(void)
     }
 
     textcon_sync();
+    console_unlock(flags);
 }
 
 void k_scrollback_home(void)
 {
+    uint32_t flags = console_lock();
+
     _viewport_top_line = _history_start_line;
     _follow_live = (_viewport_top_line == _live_top_line);
     textcon_sync();
+    console_unlock(flags);
 }
 
 void k_scrollback_end(void)
 {
+    uint32_t flags = console_lock();
+
     _viewport_top_line = _live_top_line;
     _follow_live = true;
     textcon_sync();
+    console_unlock(flags);
 }
 
 bool k_scrollback_is_active(void)
