@@ -2245,7 +2245,8 @@ int vfs_fs_mount(struct vfs_mount *base, uint32_t flags, struct mntns *ns, struc
 
 /** FSCONFIG_CMD_RECONFIGURE: change the flags `mask` of the file system of
  * `base` to those of `flags`, and give it `options`, through every mount
- * that shows it. The errors of `vfs_remount`. May sleep. */
+ * that shows it. The errors of `vfs_remount`. The types' own changes run under
+ * the big lock, which this takes unless the caller has it. May sleep. */
 int vfs_fs_reconfigure(struct vfs_mount *base, uint32_t flags, uint32_t mask, const char *options);
 
 /** Whether the type mount(2) knows as `type` is there: 0, with the function
