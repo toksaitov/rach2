@@ -294,7 +294,8 @@ struct vm_device_ops {
  * tree (unmap_mapping_range, mm/memory.c): a zap of the object walks these
  * and no other (`paging_zap_spaces`). A fault adds its space before it asks
  * the object for a page (`device_fault`), and a fork adds the child of a
- * space that maps the object (`paging_spaces_fork`), so that a space with
+ * space that maps the object (`paging_spaces_fork`), after its parent, so
+ * that a walk that waits for the parent comes to it, and so that a space with
  * an entry of the object, or a fault under way that may make one, is on
  * the list. Each space on it has a hold (`mm_hold`); a zap takes off a
  * space with no region of the object left, and a zap or an add one whose
