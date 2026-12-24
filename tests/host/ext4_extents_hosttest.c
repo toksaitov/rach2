@@ -469,6 +469,10 @@ static long tx_tight = -1;
  * that no handle keeps there. */
 static int tx_poor;
 
+/* Whether the blocks that a handle frees wait for a commit (`ext2_tx_wait`), as
+ * on a volume in use; otherwise its end gives them back. */
+static int tx_holds;
+
 /** Let the cache have the buffers of a handle that ends. */
 static void tx_let(void)
 {
@@ -575,7 +579,7 @@ int ext2_tx_access(struct ext2_mount *em, struct bbuf *b, uint32_t at, uint32_t 
         }
     }
     if (tx_poor) {
-        (void)bcache_shrink(~0u, 0, &written);
+        (void)bcache_shrink(~0u, 1, &written);
     }
     return 0;
 }
@@ -2126,8 +2130,8 @@ static const char *const failing[] = {"a block more",
                                       "a part made written",
                                       "the front of a leaf released",
                                       "a range inserted",
-                                      "a range collapsed"};
-#define FAILING ((int)(sizeof(failing) / sizeof(failing[0])))
+                                      "a range collapsed",
+                                      "all but a leaf released"};
 
 /** Make change `which` of `failing`. */
 static int failing_make(struct ext2_node *n, int which)
@@ -2147,6 +2151,8 @@ static int failing_make(struct ext2_node *n, int which)
         return ext4_extent_shift(em, n, LOW_BLOCKS - 90, 40, 0);
     case 6: /* all the file has */
         return ext4_extent_shift(em, n, 2, 2, 1);
+    case 7: /* the tree gets lower */
+        return ext2_unmap(em, n, 4, ~0u);
     }
     return map_call(n, LOW_BLOCKS - 90, 10, EXT2_MAP_WRITTEN, &run);
 }
@@ -2162,7 +2168,7 @@ static void table_after(struct ext2_node *n, int which, const char *what)
         int rc = ext4_extent_find(em, n, slot_index(s), 1, &run);
 
         if (rc == 0 && (run.state & EXT2_RUN_HOLE) && table.phys[s] != 0) {
-            wrong += which == 0 || which == 3 || which > 4;
+            wrong += which == 0 || which == 3 || which == 5 || which == 6;
             table.phys[s] = table.unwritten[s] = 0;
             table.taken--;
         }
@@ -2253,7 +2259,7 @@ static void failures_rows(void)
 {
     struct ext2_node *n = file_begin(1024, "", 16);
     uint32_t target = host_cache_target;
-    int which, kind, k;
+    int which, k;
     uint8_t *kept, *was;
 
     host_cache_target = 2 * TX_BLOCKS; /* one handle has all of a change */
@@ -2265,17 +2271,8 @@ static void failures_rows(void)
     was = memory(malloc(sizeof(table)));
     memcpy(kept, disk, disk_bytes);
     memcpy(was, &table, sizeof(table));
-    for (which = 0; which < FAILING; which++) {
-        for (kind = 0; kind < 4; kind++) {
-            int by = which == 6 && kind > 0 ? 29 : 1; /* of each of a thousand nodes */
-
-            for (k = 0; k < 9000 && failure_judge(&n, which, kind, k, kept); k += by) {
-                memcpy(&table, was, sizeof(table));
-            }
-            check(k < 9000, "%s: failures without end", failing[which]);
-            printf("%s: %d failures of kind %d\n", failing[which], k, kind);
-            memcpy(&table, was, sizeof(table));
-        }
+    for (which = 0; which < 7; which++) {
+        failures_each(&n, which, kept, was);
     }
     host_cache_target = target; /* and a move that needs many handles */
     for (k = 0; k < 100; k += 9) {
@@ -2292,7 +2289,6 @@ static void failures_rows(void)
     failures_each(&n, 7, kept, was);
     check(n->block[1] >> 16 == 0, "one leaf in a tree of %u levels", n->block[1] >> 16);
     check(fenced_seen > 0, "no change was stopped half way");
-    host_cache_target = target;
     free(kept);
     free(was);
     ext2_node_unlock(n);
@@ -2442,6 +2438,9 @@ static void moves_rows(void)
         for (i = 0; i < volumes[v].fill; i++) {
             (void)change_make(n, volumes[v].reach, 5);
         }
+        range_make(n, SLOTS - 1, SLOTS, 1, EXT2_MAP_RESERVE);
+        check(ext4_extent_shift(em, n, 0, 1, 0) == -EINVAL, "a move past the last block");
+        table_judge(n, "a move past the last block");
         unmap_call(n, LOW_BLOCKS, ~0u);
         deep = n->block[1] >> 16;
         for (i = stops = 0; i < volumes[v].steps && fails == 0; i++) {
@@ -2697,11 +2696,12 @@ static struct ext2_node *form_begin(uint32_t bs, int mib)
     return n;
 }
 
-/** The answers of `fallocate`, and the form of the file it leaves. */
-static void ranges_rows(void)
+/** The answers of `fallocate` that are errors, on the empty file `n` of a
+ * volume of 1 KiB blocks, which gets ten blocks and a half, and the cut of what
+ * a file has past its end. */
+static void ranges_errors(struct ext2_node *n)
 {
     static uint8_t some[12 * 1024];
-    struct ext2_node *n = form_begin(1024, 16);
     uint32_t i, bs = 1024, half = 512, had;
     int rc;
 
@@ -2721,6 +2721,13 @@ static void ranges_rows(void)
           n->blocks);
     had = n->blocks;
     check(ext2_truncate(&mnt, n, 21 * half, 1) == 0 && n->blocks == had, "a second cut");
+}
+
+/** The form of the file of `ranges_errors` after ranges zeroed and holes. */
+static void ranges_form(struct ext2_node *n)
+{
+    static uint8_t some[1024];
+    uint32_t bs = 1024, half = 512, had = n->blocks;
 
     /* A range zeroed keeps its blocks and one extent for each state. */
     check(ext2_fallocate(&mnt, n, ZERO | KEEP, 2 * bs, 3 * bs) == 0 && n->blocks == had &&
@@ -2728,6 +2735,11 @@ static void ranges_rows(void)
           "a range zeroed: %u extents, %u sectors", extents(n), n->blocks);
     check(ext2_fallocate(&mnt, n, 0, 0, 21 * half) == 0 && n->blocks == had && extents(n) == 3,
           "a range that has its blocks");
+
+    /* What lies past the end behind a hole goes with a cut to the size too. */
+    check(ext2_fallocate(&mnt, n, KEEP, 40 * bs, 3 * bs) == 0 && n->blocks == had + 6 &&
+              ext2_truncate(&mnt, n, 21 * half, 1) == 0 && n->blocks == had,
+          "%u sectors past the end and a hole", n->blocks);
 
     /* In part of one block, and up to the block the end is in. */
     check(ext2_fallocate(&mnt, n, PUNCH | KEEP, 6 * bs + 100, 200) == 0 && n->blocks == had &&
@@ -2741,6 +2753,23 @@ static void ranges_rows(void)
           "a hole over the end: %u sectors", n->blocks);
     check(ext2_fallocate(&mnt, n, PUNCH | KEEP, 11 * bs, 90 * bs) == 0 && n->blocks == had + 6,
           "a hole past the end: %u sectors", n->blocks);
+}
+
+/** The size of `n` after a range at its end, and on a full volume. */
+static void ranges_size(struct ext2_node *n)
+{
+    uint32_t bs = 1024, had;
+    int rc;
+
+    /* A file of whole blocks: a range that ends where it does, and one that
+     * grows it. */
+    check(ext2_truncate(&mnt, n, 10 * bs, 1) == 0 &&
+              ext2_fallocate(&mnt, n, COLLAPSE, 8 * bs, 2 * bs) == -EINVAL &&
+              ext2_fallocate(&mnt, n, INSERT, 10 * bs, 2 * bs) == -EINVAL && n->size == 10 * bs,
+          "a move at the end of a file of %lu bytes", (unsigned long)n->size);
+    check(ext2_fallocate(&mnt, n, ZERO, 8 * bs, 8 * bs) == 0 && n->size == 16 * bs &&
+              states(n, 8 * bs, 8 * bs) == 2,
+          "a range zeroed over the end: size %lu", (unsigned long)n->size);
 
     /* The size grows as far as there was room, and not when there was none. */
     check(ext2_truncate(&mnt, n, 0, 1) == 0, "the cut to nothing");
@@ -2751,6 +2780,24 @@ static void ranges_rows(void)
     rc = ext2_fallocate(&mnt, n, 0, had + 100 * bs, bs);
     check(rc == -ENOSPC && n->size == had, "a full volume: %d, size %lu for %u", rc,
           (unsigned long)n->size, had);
+
+    /* What was freed since the last commit is there after one. */
+    tx_holds = 1;
+    check(ext2_fallocate(&mnt, n, PUNCH | KEEP, 500 * bs, 300 * bs) == 0 &&
+              ext2_fallocate(&mnt, n, 0, had + 100 * bs, 200 * bs) == 0 &&
+              n->size == had + 300 * bs,
+          "blocks freed in a full volume: size %lu", (unsigned long)n->size);
+    tx_holds = 0;
+}
+
+/** The answers of `fallocate`, and the form of the file it leaves. */
+static void ranges_rows(void)
+{
+    struct ext2_node *n = form_begin(1024, 16);
+
+    ranges_errors(n);
+    ranges_form(n);
+    ranges_size(n);
     ext2_node_lock(n);
     file_end(n, "ranges");
 }
