@@ -21,14 +21,14 @@
  * every manifest in krffs/manifests and requires one for every entry.
  *
  * The image inventory (`setidcheck --image FILE --manifest PATH [--offset
- * BYTES] [--size BYTES]`, or `--ext2 FILE` in place of `--image FILE` for an
- * ext2 volume) reads the built image instead of the text. For KRFFS it
- * walks the node chain the way fsck.krffs does, requires the ring to close
- * on the size the root records, and rebuilds every reserved node's path
+ * BYTES] [--size BYTES]`, or `--ext2 FILE` in place of `--image FILE` for a
+ * volume of ext2, ext3 or ext4) reads the built image instead of the text. For
+ * KRFFS it walks the node chain the way fsck.krffs does, requires the ring to
+ * close on the size the root records, and rebuilds every reserved node's path
  * from `parent_id`; then it compares what it finds against the same
- * declarations. An image whose entry says `sysroot` also has the
- * compiler's search paths inventoried and its staged header tree compared,
- * path by path and byte by byte, with the musl install it was staged from.
+ * declarations. An image whose entry says `sysroot` also has the compiler's
+ * search paths inventoried and its staged header tree compared, path by path
+ * and byte by byte, with the musl install it was staged from.
  *
  * `setidcheck --applets [TABLE]` reads the staged busybox applet tables
  * and configs and the two init binaries. `setidcheck --free --image FILE
@@ -1954,17 +1954,18 @@ static int trusted_text_matches(const struct image *im, const char *path, const 
 /* ---- the ext2 reader ----
 
    A small read-only reader of its own, sharing nothing with the kernel's
-   driver, for the profile tools/image/mkext2.sh writes: revision 1,
-   4 KiB blocks, 256-byte inodes, and the features resize_inode, filetype,
-   sparse_super, large_file and extra_isize with no other; the same with
+   driver, for the volumes of ext2, ext3 and ext4 that tools/image/mkext2.sh
+   writes: revision 1, 4 KiB blocks, 256-byte inodes, and the features of
+   one of the profiles of tools/image/extprofile.sh with no other; ext2 with
    128-byte inodes and without extra_isize, the profile of older images, is
-   read too. Any other feature, any block
-   outside the volume or inside its structural blocks, any malformed
-   directory entry and any inode it cannot place fail the image, so that
-   the build stops on an image this program cannot read. It keeps the bytes
-   of each regular file of up to `EXT2_FILE_MAX`, and walks a larger file's
-   blocks without keeping them. It lists every node reached from the root with its
-   type, owner, group, mode and set-id bits, follows every directory to its
+   read too. A journal must be empty, since the reader replays none.
+   Checksums are e2fsck's to judge, which mkext2.sh runs first. Any other
+   feature, any block outside the volume or inside its structural blocks, any
+   malformed directory entry or extent and any inode it cannot place fail the
+   image, so that the build stops on an image this program cannot read. It
+   keeps the bytes of each regular file of up to `EXT2_FILE_MAX`, and walks a
+   larger file's blocks without keeping them. It lists every node reached
+   from the root with its type, owner, group, mode and set-id bits, follows every directory to its
    end, and lists a second name for one inode as a node of its own, so that
    a hard link to a set-id file is an undeclared set-id path. */
 
@@ -1973,6 +1974,29 @@ static int trusted_text_matches(const struct image *im, const char *path, const 
 #define EXT2_INODE     128u /* the part of an inode the reader reads */
 #define EXT2_FIRST_INO 11u
 #define EXT2_FT_MAX    7u
+
+/* An inode's flag that its map is a tree of extents, the magic of each node
+   of such a tree, the bytes of a node's header and of an entry, and the
+   depth no tree passes. */
+#define EXT4_EXTENTS_FL  0x80000ul
+#define EXT4_EXT_MAGIC   0xF30Au
+#define EXT4_EXT_BYTES   12u
+#define EXT4_EXT_DEPTH   5u
+/* An extent longer than this is unwritten, by the length above it. */
+#define EXT4_EXT_WRITTEN 32768ul
+
+/* The volumes the reader reads: the feature words, compatible, incompatible
+   and read-only, that extprofile.sh gives each type, and the inode size
+   that goes with them, 0 for 128 or 256. */
+static const struct {
+    const char *type;
+    unsigned long compat, incompat, ro_compat, inode_size;
+} ext2_profiles[] = {
+    {"ext2", 0x10, 0x2, 0x43, 256},
+    {"ext2", 0x10, 0x2, 0x3, 0},
+    {"ext3", 0x34, 0x2, 0x3, 256},
+    {"ext4", 0x1034, 0x22c2, 0x46b, 256},
+};
 
 /* The largest regular file whose bytes the reader keeps. The checks read
    only declared texts, staged headers and a few small files, none near
@@ -1992,7 +2016,8 @@ struct ext2 {
     unsigned long blocks, inodes, bpg, ipg, groups;
     unsigned long inode_size;   /* the bytes of an inode's slot, 128 or 256 */
     unsigned long reserved_gdt; /* blocks kept after each descriptor table */
-    unsigned char *gd;          /* the group descriptors, 32 bytes each */
+    unsigned long gd_size;      /* the bytes of a group descriptor, 32 or 64 */
+    unsigned char *gd;          /* the group descriptors */
     unsigned char *structural;  /* one byte per block: 1 if a table's */
     unsigned char *seen_dir;    /* one byte per inode: a directory reached */
     unsigned char *seen_file;   /* one byte per inode: a file reached */
@@ -2055,23 +2080,109 @@ static int ext2_data_block(struct ext2 *fs, unsigned long b, unsigned char *buf,
 }
 
 /**
- * Open the ext2 volume of `size` bytes at byte `offset` of `path`, a size of
- * 0 meaning the rest of the file, and check its superblock against the
- * profile. Return 0, or -1 with `fs->err` set; `ext2_close` releases `fs`
- * either way.
- *
- * Every block that is not data is marked structural: the superblock and
- * the descriptors, in group 0 and in every backup sparse_super keeps
+ * The block that the descriptor of group `g` names at its byte `at`, 0 for
+ * the block bitmap, 4 for the inode bitmap and 8 for the inode table, or the
+ * volume's block count, which no block has, when the high half that a 64-byte
+ * descriptor adds puts it past 32 bits.
+ */
+static unsigned long ext2_group_block(const struct ext2 *fs, unsigned long g, unsigned at)
+{
+    const unsigned char *d = fs->gd + g * fs->gd_size;
+
+    if (fs->gd_size == 64 && rd32(d + 32 + at) != 0)
+        return fs->blocks;
+    return rd32(d + at);
+}
+
+/**
+ * Require the inode size and the features in superblock `sb` to be one of
+ * the profiles, and set the sizes of an inode and of a descriptor in `fs`.
+ * Return 0, or -1 with `fs->err` set.
+ */
+static int ext2_check_profile(struct ext2 *fs, const unsigned char *sb)
+{
+    unsigned long compat, incompat, ro_compat;
+    unsigned long i;
+
+    fs->inode_size = rd16(sb + 88);
+    if (fs->inode_size != 128 && fs->inode_size != 256)
+        return ext2_fail(fs, "inode size %lu; the profile is 256 or 128", fs->inode_size);
+    compat = rd32(sb + 92);
+    incompat = rd32(sb + 96);
+    ro_compat = rd32(sb + 100);
+    for (i = 0; i < sizeof(ext2_profiles) / sizeof(ext2_profiles[0]); i++)
+        if (compat == ext2_profiles[i].compat && incompat == ext2_profiles[i].incompat &&
+            ro_compat == ext2_profiles[i].ro_compat &&
+            (ext2_profiles[i].inode_size == 0 || ext2_profiles[i].inode_size == fs->inode_size))
+            break;
+    if (i == sizeof(ext2_profiles) / sizeof(ext2_profiles[0]))
+        return ext2_fail(fs,
+                         "features %#lx/%#lx/%#lx (compatible, "
+                         "incompatible, read-only) with inodes of %lu bytes; "
+                         "tools/image/extprofile.sh gives ext2 0x10/0x2/0x43, "
+                         "ext3 0x34/0x2/0x3 and ext4 0x1034/0x22c2/0x46b, "
+                         "with inodes of 256",
+                         compat, incompat, ro_compat, fs->inode_size);
+    /* 0x80 is 64bit, whose descriptors have a second half. */
+    fs->gd_size = (incompat & 0x80) != 0 ? rd16(sb + 254) : 32;
+    if (fs->gd_size != 32 && fs->gd_size != 64)
+        return ext2_fail(fs, "group descriptors of %lu bytes; the profile is 64", fs->gd_size);
+    if ((incompat & 0x80) != 0 && rd32(sb + 336) != 0)
+        return ext2_fail(fs, "the volume has 2^32 blocks or more");
+    return 0;
+}
+
+/**
+ * Mark every block of `fs` that is not data as structural: the superblock
+ * and the descriptors, in group 0 and in every backup sparse_super keeps
  * (groups 0, 1 and the powers of 3, 5 and 7, each a power of one base
  * alone), the blocks kept after the descriptors for a grow, which the
- * resize inode owns, and each group's two bitmaps and inode table.
+ * resize inode owns, and each group's two bitmaps and inode table. Return
+ * 0, or -1 with `fs->err` set for a table outside the volume.
+ */
+static int ext2_mark_structure(struct ext2 *fs)
+{
+    unsigned long g, i;
+
+    /* With 4 KiB blocks the superblock is in block 0, the descriptors in 1. */
+    fs->structural[0] = 1;
+    fs->structural[1] = 1;
+    for (g = 0; g < fs->groups; g++) {
+        unsigned long bb = ext2_group_block(fs, g, 0);
+        unsigned long ib = ext2_group_block(fs, g, 4);
+        unsigned long it = ext2_group_block(fs, g, 8);
+        unsigned long it_blocks = (fs->ipg * fs->inode_size + EXT2_BLOCK - 1) / EXT2_BLOCK;
+
+        if (bb >= fs->blocks || ib >= fs->blocks || it >= fs->blocks || it + it_blocks > fs->blocks)
+            return ext2_fail(fs,
+                             "group %lu names tables outside the "
+                             "volume",
+                             g);
+        fs->structural[bb] = 1;
+        fs->structural[ib] = 1;
+        for (i = 0; i < it_blocks; i++)
+            fs->structural[it + i] = 1;
+        if (g <= 1 || ext2_is_power(g, 3) || ext2_is_power(g, 5) || ext2_is_power(g, 7)) {
+            unsigned long first = g * fs->bpg;
+            unsigned long gd_blocks = (fs->groups * fs->gd_size + EXT2_BLOCK - 1) / EXT2_BLOCK;
+
+            for (i = 0; i <= gd_blocks + fs->reserved_gdt && first + i < fs->blocks; i++)
+                fs->structural[first + i] = 1;
+        }
+    }
+    return 0;
+}
+
+/**
+ * Open the ext2, ext3 or ext4 volume of `size` bytes at byte `offset` of
+ * `path`, a size of 0 meaning the rest of the file, and check its superblock
+ * against the profile. Return 0, or -1 with `fs->err` set; `ext2_close`
+ * releases `fs` either way.
  */
 static int ext2_open(struct ext2 *fs, const char *path, int64_t offset, int64_t size)
 {
     unsigned char sb[1024];
     struct stat st;
-    unsigned long g, i;
-    unsigned long compat, incompat, ro_compat;
 
     memset(fs, 0, sizeof(*fs));
     if (stat(path, &st) != 0)
@@ -2101,21 +2212,8 @@ static int ext2_open(struct ext2 *fs, const char *path, int64_t offset, int64_t 
         return ext2_fail(fs, "revision %lu; the profile is revision 1", rd32(sb + 76));
     if (rd32(sb + 24) != 2)
         return ext2_fail(fs, "block size %lu; the profile is 4096", 1024ul << rd32(sb + 24));
-    fs->inode_size = rd16(sb + 88);
-    if (fs->inode_size != 128 && fs->inode_size != 256)
-        return ext2_fail(fs, "inode size %lu; the profile is 256 or 128", fs->inode_size);
-    compat = rd32(sb + 92);
-    incompat = rd32(sb + 96);
-    ro_compat = rd32(sb + 100);
-    if (compat != 0x10 || incompat != 0x2 ||
-        (ro_compat != 0x3 && (ro_compat != 0x43 || fs->inode_size != 256)))
-        return ext2_fail(fs,
-                         "features %#lx/%#lx/%#lx (compatible, "
-                         "incompatible, read-only); the profile is "
-                         "0x10/0x2/0x43, resize_inode, filetype, sparse_super, "
-                         "large_file and extra_isize alone, or 0x10/0x2/0x3 "
-                         "without extra_isize",
-                         compat, incompat, ro_compat);
+    if (ext2_check_profile(fs, sb) != 0)
+        return -1;
     fs->reserved_gdt = rd16(sb + 206);
     if (rd32(sb + 84) != EXT2_FIRST_INO)
         return ext2_fail(fs, "first inode %lu; the profile is 11", rd32(sb + 84));
@@ -2143,8 +2241,8 @@ static int ext2_open(struct ext2 *fs, const char *path, int64_t offset, int64_t 
     if (fs->groups * fs->ipg < fs->inodes)
         return ext2_fail(fs, "%lu inodes do not fit %lu groups of %lu", fs->inodes, fs->groups,
                          fs->ipg);
-    fs->gd = xmalloc(fs->groups * 32);
-    if (ext2_read(fs, EXT2_BLOCK, fs->gd, fs->groups * 32) != 0)
+    fs->gd = xmalloc(fs->groups * fs->gd_size);
+    if (ext2_read(fs, EXT2_BLOCK, fs->gd, fs->groups * fs->gd_size) != 0)
         return -1;
     fs->structural = xmalloc(fs->blocks);
     memset(fs->structural, 0, fs->blocks);
@@ -2152,33 +2250,7 @@ static int ext2_open(struct ext2 *fs, const char *path, int64_t offset, int64_t 
     memset(fs->seen_dir, 0, fs->inodes + 1);
     fs->seen_file = xmalloc(fs->inodes + 1);
     memset(fs->seen_file, 0, fs->inodes + 1);
-    /* With 4 KiB blocks the superblock is in block 0, the descriptors in 1. */
-    fs->structural[0] = 1;
-    fs->structural[1] = 1;
-    for (g = 0; g < fs->groups; g++) {
-        unsigned long bb = rd32(fs->gd + g * 32 + 0);
-        unsigned long ib = rd32(fs->gd + g * 32 + 4);
-        unsigned long it = rd32(fs->gd + g * 32 + 8);
-        unsigned long it_blocks = (fs->ipg * fs->inode_size + EXT2_BLOCK - 1) / EXT2_BLOCK;
-
-        if (bb >= fs->blocks || ib >= fs->blocks || it >= fs->blocks || it + it_blocks > fs->blocks)
-            return ext2_fail(fs,
-                             "group %lu names tables outside the "
-                             "volume",
-                             g);
-        fs->structural[bb] = 1;
-        fs->structural[ib] = 1;
-        for (i = 0; i < it_blocks; i++)
-            fs->structural[it + i] = 1;
-        if (g <= 1 || ext2_is_power(g, 3) || ext2_is_power(g, 5) || ext2_is_power(g, 7)) {
-            unsigned long first = g * fs->bpg;
-            unsigned long gd_blocks = (fs->groups * 32 + EXT2_BLOCK - 1) / EXT2_BLOCK;
-
-            for (i = 0; i <= gd_blocks + fs->reserved_gdt && first + i < fs->blocks; i++)
-                fs->structural[first + i] = 1;
-        }
-    }
-    return 0;
+    return ext2_mark_structure(fs);
 }
 
 /** Close the file and free the maps of `fs`, which may have failed to open. */
@@ -2207,7 +2279,7 @@ static int ext2_inode(struct ext2 *fs, unsigned long ino, unsigned char *out)
         return ext2_fail(fs, "inode %lu cannot be placed in %lu inodes", ino, fs->inodes);
     g = (ino - 1) / fs->ipg;
     index = (ino - 1) % fs->ipg;
-    table = rd32(fs->gd + g * 32 + 8);
+    table = ext2_group_block(fs, g, 8);
     return ext2_read(fs, (uint64_t)table * EXT2_BLOCK + (uint64_t)index * fs->inode_size, out,
                      EXT2_INODE);
 }
@@ -2259,12 +2331,79 @@ static int ext2_take_pointer(struct ext2_blocks *w, unsigned long b, int level, 
     return 0;
 }
 
+/** Hand zero blocks to `w->take` up to block `end` of the file, or to its
+ *  last. Return 0, or -1 when `take` fails. */
+static int ext2_take_zeros(struct ext2_blocks *w, unsigned long end)
+{
+    unsigned char buf[EXT2_BLOCK];
+
+    memset(buf, 0, sizeof(buf));
+    for (; w->done < end && w->done < w->count; w->done++)
+        if (w->take(w->ctx, w->done, buf) != 0)
+            return -1;
+    return 0;
+}
+
+/**
+ * Hand to `w->take` the blocks that the extent tree's node `node`, of `size`
+ * bytes and at depth `depth`, maps, in the file's order: an unwritten extent
+ * and the gap before an extent are blocks of zeros. `depth` is EXT4_EXT_DEPTH
+ * + 1 for the root, whose header says its own; every other node's must be one
+ * less than its parent's, and none but the root may be empty, so the walk
+ * ends. Return 0, or -1 with the
+ * reader's error set when a node is malformed, an extent begins before the
+ * end of the last, a block does not read or `take` fails.
+ */
+static int ext4_take_node(struct ext2_blocks *w, const unsigned char *node, size_t size,
+                          unsigned depth, const char *what)
+{
+    unsigned entries = rd16(node + 2), i;
+
+    if (rd16(node) != EXT4_EXT_MAGIC || entries > (size - EXT4_EXT_BYTES) / EXT4_EXT_BYTES ||
+        (depth > EXT4_EXT_DEPTH ? rd16(node + 6) > EXT4_EXT_DEPTH
+                                : rd16(node + 6) != depth || entries == 0))
+        return ext2_fail(w->fs, "%s: malformed extent node (magic %#x, %u entries, depth %u)", what,
+                         rd16(node), entries, rd16(node + 6));
+    depth = rd16(node + 6);
+    for (i = 0; i < entries && w->done < w->count; i++) {
+        const unsigned char *e = node + EXT4_EXT_BYTES * (i + 1);
+        unsigned char buf[EXT2_BLOCK];
+        unsigned long first = rd32(e), len, b, n;
+
+        if (depth != 0) {
+            /* An index: the node's block in 48 bits, whose high 16 are 0 on
+               a volume of less than 2^32 blocks. */
+            b = rd16(e + 8) != 0 ? w->fs->blocks : rd32(e + 4);
+            if (ext2_data_block(w->fs, b, buf, what) != 0 ||
+                ext4_take_node(w, buf, sizeof(buf), depth - 1, what) != 0)
+                return -1;
+            continue;
+        }
+        len = rd16(e + 4);
+        b = rd16(e + 6) != 0 ? w->fs->blocks : rd32(e + 8);
+        if (first < w->done || len == 0)
+            return ext2_fail(w->fs, "%s: extent at block %lu of %lu blocks after block %lu", what,
+                             first, len, w->done);
+        if (ext2_take_zeros(w, first) != 0)
+            return -1;
+        if (len > EXT4_EXT_WRITTEN) {
+            if (ext2_take_zeros(w, first + len - EXT4_EXT_WRITTEN) != 0)
+                return -1;
+            continue;
+        }
+        for (n = 0; n < len && w->done < w->count; n++, w->done++)
+            if (ext2_data_block(w->fs, b + n, buf, what) != 0 || w->take(w->ctx, w->done, buf) != 0)
+                return -1;
+    }
+    return 0;
+}
+
 /**
  * Hand every block of an inode's data in order to `take` with its index,
- * through the twelve direct pointers and the three levels of indirect ones;
- * a hole is handed as a block of zeros. The walk stops after `count`
- * blocks, the number the inode's size covers. Return 0, or -1 when a block
- * does not read or `take` fails.
+ * through its tree of extents, or through the twelve direct pointers and the
+ * three levels of indirect ones; a hole is handed as a block of zeros. The
+ * walk stops after `count` blocks, the number the inode's size covers. Return
+ * 0, or -1 when a block does not read or `take` fails.
  */
 static int ext2_walk_blocks(struct ext2 *fs, const unsigned char *inode, unsigned long count,
                             const char *what,
@@ -2278,6 +2417,10 @@ static int ext2_walk_blocks(struct ext2 *fs, const unsigned char *inode, unsigne
     w.done = 0;
     w.take = take;
     w.ctx = ctx;
+    if ((rd32(inode + 32) & EXT4_EXTENTS_FL) != 0)
+        return ext4_take_node(&w, inode + 40, 60, EXT4_EXT_DEPTH + 1, what) != 0
+                   ? -1
+                   : ext2_take_zeros(&w, count);
     for (i = 0; i < 12 && w.done < w.count; i++)
         if (ext2_take_pointer(&w, rd32(inode + 40 + i * 4), 0, what) != 0)
             return -1;
@@ -2542,7 +2685,7 @@ static int ext2_dir_block(void *ctx, unsigned long index, const unsigned char *b
 }
 
 /**
- * Read the ext2 volume at `offset` of `path` into the node table
+ * Read the ext2, ext3 or ext4 volume at `offset` of `path` into the node table
  * `check_image` judges. Return 0, or -1 with `im->err` set.
  */
 static int read_ext2(struct image *im, const char *path, int64_t offset, int64_t size)
@@ -2568,14 +2711,14 @@ static void sysroot_checks(const struct allow *allow, const struct image *im, co
 
 /**
  * Inventory the image `image` against the allowlist entry of the manifest
- * `manifest`: an ext2 volume when `ext2` is set, else a KRFFS region of
- * `size` bytes at `offset`. Each fault is a finding in `problems`: no entry,
- * or one with nothing to find; an image that does not read; an init not as
- * declared; a sysroot fault; a set-id node not declared, not as declared or
- * not a regular file; a declared set-id node missing; an unsafe directory
- * above a declared path; a trusted file missing, set-id or not as declared;
- * and a sentinel missing or not as declared. `summary` gets a line of
- * counts, and is empty when the check stops early.
+ * `manifest`: a volume of ext2, ext3 or ext4 when `ext2` is set, else a KRFFS
+ * region of `size` bytes at `offset`. Each fault is a finding in `problems`:
+ * no entry, or one with nothing to find; an image that does not read; an init
+ * not as declared; a sysroot fault; a set-id node not declared, not as
+ * declared or not a regular file; a declared set-id node missing; an unsafe
+ * directory above a declared path; a trusted file missing, set-id or not as
+ * declared; and a sentinel missing or not as declared. `summary` gets a line
+ * of counts, and is empty when the check stops early.
  *
  * The KRFFS root node is not inventoried: KRFFS_MODE_DIRTY is 0004000, the
  * setuid bit's own place, and the root is the one node that has it. A
@@ -4415,11 +4558,22 @@ static int st_write_file(const char *path, const char *text)
     return fclose(f);
 }
 
+/* What mke2fs is told for a fixture: ext2 as older images had it, and ext3 and
+ * ext4 as tools/image/extprofile.sh gives them. */
+#define ST_EXT2 "-t ext2 -I 128 -O none,sparse_super,large_file,filetype,resize_inode"
+#define ST_EXT3 \
+    "-t ext3 -I 256 -O none,sparse_super,large_file,filetype,resize_inode,has_journal,dir_index"
+#define ST_EXT4                                                                                   \
+    "-t ext4 -I 256 -O none,sparse_super,large_file,filetype,resize_inode,has_journal,dir_index," \
+    "extent,64bit,flex_bg,huge_file,dir_nlink,extra_isize,metadata_csum,metadata_csum_seed,"      \
+    "orphan_file"
+
 /**
- * Build the clean fixture volume at `out`: 0, or -1 when the host tools are
- * not there or fail.
+ * Build the clean fixture volume at `out`, whose type and features are the
+ * words `profile` of mke2fs: 0, or -1 when the host tools are not there or
+ * fail.
  */
-static int st_ext2_fixture(const char *out)
+static int st_ext2_fixture(const char *out, const char *profile)
 {
     char tree[512], cmd[4096], script[512];
 
@@ -4455,12 +4609,9 @@ static int st_ext2_fixture(const char *out)
         return -1;
     unlink(out);
     snprintf(cmd, sizeof(cmd),
-             "%s: > '%s' && E2FSPROGS_FAKE_TIME=1 \"$_st_mke2fs\" -q -F -t ext2 -b 4096 "
-             "-I 128 -O sparse_super,large_file,filetype,^dir_index,"
-             "resize_inode,^ext_attr,^has_journal,^extent,^64bit,^flex_bg,"
-             "^metadata_csum,^huge_file,^dir_nlink,^extra_isize -d '%s' "
+             "%s: > '%s' && E2FSPROGS_FAKE_TIME=1 \"$_st_mke2fs\" -q -F -b 4096 %s -d '%s' "
              "'%s' 8M && \"$_st_debugfs\" -w -f '%s' '%s'",
-             st_e2fs_tools, out, tree, out, script, out);
+             st_e2fs_tools, out, profile, tree, out, script, out);
     if (st_run(cmd) != 0)
         return -1;
     st_rm_tree(tree);
@@ -4523,7 +4674,7 @@ static long st_ext2_inode_at(const char *image, unsigned long ino)
     }
     g = (ino - 1) / fs.ipg;
     index = (ino - 1) % fs.ipg;
-    table = rd32(fs.gd + g * 32 + 8);
+    table = ext2_group_block(&fs, g, 8);
     at = (long)(table * EXT2_BLOCK + index * fs.inode_size);
     ext2_close(&fs);
     return at;
@@ -4562,6 +4713,112 @@ static void st_ext2_case(const struct allow *img_allow, const char *name, const 
 }
 
 /**
+ * Write to `path` the file whose map takes a tree of extents of depth 1: a
+ * block of the letter of its place, `a` for the first, at each even block to
+ * the tenth, and holes between. Return 0, or -1 on a failure.
+ */
+static int st_sparse_file(const char *path)
+{
+    unsigned char block[EXT2_BLOCK];
+    FILE *f = fopen(path, "wb");
+    int i, bad = f == NULL;
+
+    for (i = 0; !bad && i <= 10; i += 2) {
+        memset(block, 'a' + i, sizeof(block));
+        bad = fseek(f, (long)i * (long)EXT2_BLOCK, SEEK_SET) != 0 ||
+              fwrite(block, 1, sizeof(block), f) != sizeof(block);
+    }
+    if (f != NULL && fclose(f) != 0)
+        bad = 1;
+    return bad ? -1 : 0;
+}
+
+/**
+ * The reader's rows for ext3 and ext4: a clean fixture of each, a file of six
+ * extents with a hole after each but the last, one of which debugfs then makes
+ * an unwritten extent, and copies of the ext4 one with a node of a tree or an
+ * extent broken.
+ */
+static void st_ext4_rows(const struct allow *img_allow)
+{
+    char clean[512], mut[512], sparse[512], commands[1024];
+    struct list got = {NULL, 0, 0};
+    struct image im;
+    const struct node *n;
+    unsigned long ino;
+    unsigned char b[4] = {0, 0, 0, 0}, index[16];
+    FILE *f;
+    long at;
+    int ok, i;
+
+    snprintf(clean, sizeof(clean), "%s/img-fixture.ext4", st_tmp);
+    snprintf(mut, sizeof(mut), "%s/img-mutant.ext4", st_tmp);
+    snprintf(sparse, sizeof(sparse), "%s/sparse", st_tmp);
+    if (st_ext2_fixture(clean, ST_EXT3) == 0)
+        st_ext2_case(img_allow, "a clean ext3 fixture", clean, 1, "");
+    if (st_ext2_fixture(clean, ST_EXT4) != 0 || st_sparse_file(sparse) != 0) {
+        addf(&got, "the ext4 fixture could not be built");
+        st_case("the ext4 fixture is built by the host's e2fsprogs", &got, 1, "");
+        return;
+    }
+    st_ext2_case(img_allow, "a clean ext4 fixture", clean, 1, "");
+    if (st_ext2_copy(clean, mut, "set_inode_field /bin/su uid 5") == 0)
+        st_ext2_case(img_allow, "ext4: a set-id file at the wrong owner", mut, 0,
+                     "allowlist declares 04755:0:0");
+
+    snprintf(commands, sizeof(commands), "write %s /sparse\nfallocate /sparse 3 3", sparse);
+    ok = st_ext2_copy(clean, mut, commands) == 0 && read_ext2(&im, mut, 0, 0) == 0;
+    if (ok) {
+        n = path_find(&im, "/sparse");
+        ok = n != NULL && n->data_len == 11 * EXT2_BLOCK;
+        for (i = 0; ok && i < 11 * (int)EXT2_BLOCK; i++) {
+            int block = i / (int)EXT2_BLOCK;
+
+            ok = n->data[i] == (block % 2 == 0 ? 'a' + block : 0);
+        }
+        image_free(&im);
+    }
+    if (!ok)
+        addf(&got, "a block of the file is not as it was written");
+    st_case("ext4: a file of six extents, holes and an unwritten one", &got, 1, "");
+
+    ino = st_ext2_inode_of(clean, "/bin/su");
+    at = ino ? st_ext2_inode_at(clean, ino) : -1;
+    if (at <= 0)
+        return;
+    if (st_ext2_poke(clean, mut, at + 40, b, 2) == 0)
+        st_ext2_case(img_allow, "ext4: an extent node without its magic", mut, 0,
+                     "malformed extent node");
+    b[0] = 5;
+    if (st_ext2_poke(clean, mut, at + 40 + 2, b, 2) == 0)
+        st_ext2_case(img_allow, "ext4: more extents than the inode holds", mut, 0,
+                     "malformed extent node");
+    /* Depth 1, and in place of the extent an index that names its block. */
+    memset(index, 0, sizeof(index));
+    index[0] = 1;
+    f = fopen(clean, "rb");
+    if (f != NULL && fseek(f, at + 40 + 12 + 8, SEEK_SET) == 0 && fread(index + 10, 1, 4, f) == 4 &&
+        st_ext2_poke(clean, mut, at + 40 + 6, index, sizeof(index)) == 0)
+        st_ext2_case(img_allow, "ext4: a data block as a node of the tree", mut, 0,
+                     "malformed extent node");
+    if (f != NULL)
+        fclose(f);
+    b[0] = 1;
+    if (st_ext2_poke(clean, mut, at + 40 + 12 + 6, b, 2) == 0)
+        st_ext2_case(img_allow, "ext4: an extent past 2^32 blocks", mut, 0, "outside the");
+    b[0] = 0;
+    if (st_ext2_poke(clean, mut, at + 40 + 12 + 4, b, 2) == 0)
+        st_ext2_case(img_allow, "ext4: an extent of no blocks", mut, 0, "extent at block 0 of 0");
+    b[0] = 1;
+    if (st_ext2_poke(clean, mut, at + 40 + 12 + 8, b, 4) == 0)
+        st_ext2_case(img_allow, "ext4: an extent inside a table", mut, 0,
+                     "which is a bitmap, a table or a superblock");
+    unlink(clean);
+    unlink(mut);
+    unlink(sparse);
+}
+
+/**
  * The ext2 reader's rows: a fixture built by the host's mke2fs and debugfs,
  * read back and judged, and copies of it with one thing changed. A host
  * without those tools fails one case.
@@ -4573,7 +4830,7 @@ static void st_ext2_rows(const struct allow *img_allow)
 
     snprintf(clean, sizeof(clean), "%s/img-fixture.ext2", st_tmp);
     snprintf(mut, sizeof(mut), "%s/img-mutant.ext2", st_tmp);
-    if (st_ext2_fixture(clean) != 0) {
+    if (st_ext2_fixture(clean, ST_EXT2) != 0) {
         addf(&got, "the ext2 fixture could not be built; mke2fs and "
                    "debugfs are required host tools");
         st_case("the ext2 fixture is built by the host's e2fsprogs", &got, 1, "");
@@ -4666,7 +4923,7 @@ static void st_ext2_rows(const struct allow *img_allow)
         b[3] = 0;
         if (st_ext2_poke(clean, mut, 1024 + 96, b, 4) == 0)
             st_ext2_case(img_allow, "ext2: a feature outside the profile", mut, 0,
-                         "the profile is 0x10/0x2/0x43");
+                         "gives ext2 0x10/0x2/0x43");
         /* A block past the volume in the set-id file's first pointer. */
         ino = st_ext2_inode_of(clean, "/bin/su");
         at = ino ? st_ext2_inode_at(clean, ino) : -1;
@@ -5414,6 +5671,7 @@ static int selftest(struct allow *allow)
         st_image(&img_allow, "an unprivileged file missing", "img-fixture", region, IMG_TOTAL, 0, 0,
                  "present and unprivileged");
         st_ext2_rows(&img_allow);
+        st_ext4_rows(&img_allow);
         n = IMG_NODES[3];
         n.mode = 0777;
         fixture(3, &n, NULL, 0, region);
