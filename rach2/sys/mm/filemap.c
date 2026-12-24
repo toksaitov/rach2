@@ -2278,10 +2278,8 @@ void filemap_pin_dirty(struct vm_file *f, uint32_t pgoff)
 
 void filemap_file_truncated(const struct vfs_mount *mnt, uint64_t ino, uint64_t size)
 {
-    struct dshare *ds;
+    struct dshare *ds = dshare_get(mnt, ino);
 
-    bkl_assert_held();
-    ds = dshare_get(mnt, ino);
     if (ds) {
         (void)shmem_truncate(&ds->sh, size);
         (void)dshare_unmark_from(ds, (uint32_t)((size + PAGE_SIZE - 1) / PAGE_SIZE));
@@ -2492,6 +2490,7 @@ static int shmem_cut_match(const vma_t *r, void *arg, uintptr_t *lo, uintptr_t *
 void filemap_shmem_cut(struct shmem *sh, uint32_t first)
 {
     struct shmem_cut c;
+    int taken = !bkl_held();
 
     if (!sh->disk) {
         paging_cut_spaces(&sh->spaces, first);
@@ -2499,7 +2498,13 @@ void filemap_shmem_cut(struct shmem *sh, uint32_t first)
     }
     c.sh = sh;
     c.first = first;
+    if (taken) {
+        bkl_enter();
+    }
     paging_zap_where(shmem_cut_match, &c);
+    if (taken) {
+        bkl_exit();
+    }
 }
 
 int filemap_holds(const void *node)
