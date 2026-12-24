@@ -1776,6 +1776,14 @@ void vfs_leave(struct vfs_mount *mnt)
     leaves++;
 }
 
+/** The tree lock, which a look at a mount by its number takes: no other call
+ * runs meanwhile, and the table here does not change. */
+void vfs_tree_lock(void)
+{}
+
+void vfs_tree_unlock(void)
+{}
+
 /** Not reached: no description here has a detached tree of mounts. */
 void vfs_tree_closed(struct mntns *ns)
 {
@@ -2542,14 +2550,6 @@ int devfs_opens_unlocked(const char *name)
     (void)name;
     check(0, "unexpected question about a /dev name");
     return 0;
-}
-
-/** Fail the row: no row walks to a file of /proc without the big lock. */
-int procfs_open_big(const struct vpath *vp)
-{
-    (void)vp;
-    check(0, "unexpected question about a /proc file");
-    return 1;
 }
 
 /** Fail the row, for the same reason. */

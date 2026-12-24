@@ -603,6 +603,25 @@ void vfs_wb_err_set(struct vfs_mount *m, int rc)
     (void)rc;
 }
 
+/** Change the flags `mask` of `m` to those of `flags`, as the VFS does. */
+void vfs_mount_flags_set(struct vfs_mount *m, uint32_t mask, uint32_t flags)
+{
+    m->flags = (m->flags & ~mask) | (flags & mask);
+}
+
+/** Keep the first error of `m` in `write_error` and make it read-only, as the
+ * VFS does: whether it was writable. */
+int vfs_mount_failed(struct vfs_mount *m, int rc)
+{
+    int wrote = !(m->flags & VFS_MS_RDONLY);
+
+    if (!m->write_error) {
+        m->write_error = rc;
+    }
+    m->flags |= VFS_MS_RDONLY;
+    return wrote;
+}
+
 /** Whether the mount's device has gone, by the device's own mark. */
 int vfs_mount_gone(const struct vfs_mount *m)
 {

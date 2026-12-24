@@ -40,10 +40,10 @@ void fbcon_gfx_palette(const uint8_t *rgb)
     gfx_palette_seen = rgb;
 }
 
-/** Record the frame handed to the framebuffer console. */
-void fbcon_gfx_frame(const uint8_t *pixels)
+/** Record the whole frame handed to the framebuffer console. */
+void fbcon_gfx_lines(const uint8_t *pixels, uint32_t first, uint32_t count)
 {
-    gfx_frame_seen = pixels;
+    gfx_frame_seen = first == 0 && count == VGA_GFX_HEIGHT ? pixels : NULL;
 }
 
 /* The framebuffer console's screen for the native mode: 1366x768 at 32 bits

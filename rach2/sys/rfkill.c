@@ -9,6 +9,7 @@
 #include "lib/spinlock.h"
 #include "mm/kheap.h"
 #include "mm/usercopy.h"
+#include "proc/mutex.h"
 #include "proc/wait_queue.h"
 
 struct rfkill {
@@ -34,16 +35,26 @@ struct rfkill_client {
     struct rfkill_client *next;
     struct rfkill_event_rec queue[RFKILL_QUEUE];
     unsigned head, count;
-    uint32_t size; /* bytes of an event this open reads and writes */
+    /* Bytes of an event this open reads and writes; a call reads it once. */
+    volatile uint32_t size;
 };
 
 static const char *const type_names[RFKILL_NUM_TYPES] = {
     0, "wlan", "bluetooth", "ultrawideband", "wimax", "wwan", "gps", "fm", "nfc"};
 
+/* Held over a switch's coming and going and over each change of a soft block,
+ * the owner's `set_block` in it, as Linux's rfkill_global_mutex: two writes at
+ * once would leave the radio as one asked and the switch as the other did, and
+ * a switch would go while its owner is asked. Taken before `rfkill_lock` and
+ * whatever `set_block` takes. */
+static struct mutex rfkill_mutex = MUTEX_INIT_NAMED("rfkill_mutex");
+/* The switches: one comes, goes or changes its soft block under both locks, so
+ * either keeps them for a reader. */
 static struct rfkill switches[RFKILL_MAX];
 static unsigned next_index;
 /* The soft block a new switch of each type starts with: the last
- * RFKILL_OP_CHANGE_ALL's, as Linux's rfkill_global_states. */
+ * RFKILL_OP_CHANGE_ALL's, as Linux's rfkill_global_states; under
+ * `rfkill_mutex`. */
 static unsigned type_soft[RFKILL_NUM_TYPES];
 static struct rfkill_client *clients;
 /* Guards the switches' states, the clients and their queues; taken with
@@ -83,7 +94,7 @@ static int broadcast(const struct rfkill *rf, unsigned op)
     return clients != 0;
 }
 
-/** The registered switch of index `index`, or NULL. */
+/** The registered switch of index `index`, or NULL; either lock held. */
 static struct rfkill *find(int index)
 {
     unsigned i;
@@ -111,11 +122,14 @@ int rfkill_register(const char *name, unsigned type, int phy, const struct rfkil
     len = k_strlen(name);
     if (len == 0 || len >= RFKILL_NAME_MAX)
         return -EINVAL;
+    mutex_lock(&rfkill_mutex);
     for (i = 0; i < RFKILL_MAX && !rf; ++i)
         if (!switches[i].used)
             rf = &switches[i];
-    if (!rf)
+    if (!rf) {
+        mutex_unlock(&rfkill_mutex);
         return -ENOSPC;
+    }
     flags = spin_lock_irqsave(&rfkill_lock);
     k_memset(rf, 0, sizeof(*rf));
     k_memcpy(rf->name, name, len + 1);
@@ -126,12 +140,13 @@ int rfkill_register(const char *name, unsigned type, int phy, const struct rfkil
     rf->ops = ops;
     rf->data = data;
     rf->used = 1;
+    *out = rf;
     queued = broadcast(rf, RFKILL_OP_ADD);
     spin_unlock_irqrestore(&rfkill_lock, flags);
+    mutex_unlock(&rfkill_mutex);
     if (queued)
         wq_wake(&rfkill_wq, WQ_DATA);
     sysfs_dev_kick();
-    *out = rf;
     return 0;
 }
 
@@ -140,12 +155,18 @@ void rfkill_unregister(struct rfkill *rf)
     uint32_t flags;
     int queued;
 
-    if (!rf || !rf->used)
+    if (!rf)
         return;
+    mutex_lock(&rfkill_mutex);
+    if (!rf->used) {
+        mutex_unlock(&rfkill_mutex);
+        return;
+    }
     flags = spin_lock_irqsave(&rfkill_lock);
     queued = broadcast(rf, RFKILL_OP_DEL);
     rf->used = 0;
     spin_unlock_irqrestore(&rfkill_lock, flags);
+    mutex_unlock(&rfkill_mutex);
     if (queued)
         wq_wake(&rfkill_wq, WQ_DATA);
     sysfs_dev_kick();
@@ -183,7 +204,8 @@ unsigned rfkill_index(const struct rfkill *rf)
 
 /** Set the soft block of `rf`: the owner's `set_block` first, then the new
  * state and its RFKILL_OP_CHANGE, as Linux's rfkill_set_block. An unchanged
- * block calls nothing. Returns 0 or the owner's error. */
+ * block calls nothing. Returns 0 or the owner's error. `rfkill_mutex` is
+ * held. */
 static int set_soft(struct rfkill *rf, unsigned blocked)
 {
     uint32_t flags;
@@ -205,7 +227,8 @@ static int set_soft(struct rfkill *rf, unsigned blocked)
     return 0;
 }
 
-int rfkill_nth(int n)
+/** `rfkill_nth` with either lock held. */
+static int nth_index(int n)
 {
     unsigned i;
     int below = -1, best;
@@ -224,9 +247,22 @@ int rfkill_nth(int n)
     return below;
 }
 
+int rfkill_nth(int n)
+{
+    uint32_t flags = spin_lock_irqsave(&rfkill_lock);
+    int index = nth_index(n);
+
+    spin_unlock_irqrestore(&rfkill_lock, flags);
+    return index;
+}
+
 int rfkill_present(int index)
 {
-    return find(index) != 0;
+    uint32_t flags = spin_lock_irqsave(&rfkill_lock);
+    int there = find(index) != 0;
+
+    spin_unlock_irqrestore(&rfkill_lock, flags);
+    return there;
 }
 
 int rfkill_lookup(const char *name, int len)
@@ -244,14 +280,17 @@ int rfkill_lookup(const char *name, int len)
             return -1;
         index = index * 10 + (name[i] - '0');
     }
-    return find(index) ? index : -1;
+    return rfkill_present(index) ? index : -1;
 }
 
 int rfkill_phy(int index)
 {
+    uint32_t flags = spin_lock_irqsave(&rfkill_lock);
     const struct rfkill *rf = find(index);
+    int phy = rf ? rf->phy : -1;
 
-    return rf ? rf->phy : -1;
+    spin_unlock_irqrestore(&rfkill_lock, flags);
+    return phy;
 }
 
 /* A bounded writer of attribute text. */
@@ -352,7 +391,8 @@ int rfkill_show(int index, int attr, char *out, int cap)
     return t.len > cap ? -ENOSPC : t.len;
 }
 
-int rfkill_store(int index, int attr, const char *text, int len)
+/** `rfkill_store` with `rfkill_mutex` held. */
+static int store_held(int index, int attr, const char *text, int len)
 {
     struct rfkill *rf = find(index);
     unsigned long n;
@@ -373,6 +413,16 @@ int rfkill_store(int index, int attr, const char *text, int len)
     return set_soft(rf, attr == RFKILL_ATTR_SOFT ? v : !v);
 }
 
+int rfkill_store(int index, int attr, const char *text, int len)
+{
+    int rc;
+
+    mutex_lock(&rfkill_mutex);
+    rc = store_held(index, attr, text, len);
+    mutex_unlock(&rfkill_mutex);
+    return rc;
+}
+
 int32_t rfkill_open(fd_entry_t *e)
 {
     struct rfkill_client *c = (struct rfkill_client *)kzalloc(sizeof(*c));
@@ -383,7 +433,7 @@ int32_t rfkill_open(fd_entry_t *e)
         return -ENOMEM;
     c->size = RFKILL_EVENT_SIZE_V1;
     flags = spin_lock_irqsave(&rfkill_lock);
-    for (n = 0; (index = rfkill_nth(n)) >= 0; ++n)
+    for (n = 0; (index = nth_index(n)) >= 0; ++n)
         client_push(c, find(index), RFKILL_OP_ADD);
     c->next = clients;
     clients = c;
@@ -403,7 +453,7 @@ int32_t rfkill_read(fd_entry_t *e, char __user *buf, uint32_t count)
     struct rfkill_client *c = (struct rfkill_client *)e->priv;
     struct rfkill_event_rec ev;
     uint8_t out[RFKILL_EVENT_SIZE_EXT];
-    uint32_t flags, n;
+    uint32_t flags, n, size;
 
     for (;;) {
         flags = spin_lock_irqsave(&rfkill_lock);
@@ -426,7 +476,8 @@ int32_t rfkill_read(fd_entry_t *e, char __user *buf, uint32_t count)
     out[6] = ev.soft;
     out[7] = ev.hard;
     out[8] = ev.reasons;
-    n = count < c->size ? count : c->size;
+    size = c->size;
+    n = count < size ? count : size;
     if (n > sizeof(out))
         n = sizeof(out);
     /* Like Linux, the event is gone even when the copy faults. */
@@ -437,36 +488,35 @@ int32_t rfkill_write(fd_entry_t *e, const char __user *buf, uint32_t count)
 {
     struct rfkill_client *c = (struct rfkill_client *)e->priv;
     uint8_t ev[RFKILL_EVENT_SIZE_EXT];
-    uint32_t index;
+    uint32_t index, size = c->size;
     unsigned type, soft, i;
 
     if (count < RFKILL_EVENT_SIZE_V1 - 1)
         return -EINVAL;
     if (count > sizeof(ev))
         count = sizeof(ev);
-    if (count > c->size)
-        count = c->size;
+    if (count > size)
+        count = size;
     k_memset(ev, 0, sizeof(ev));
     if (copy_from_user(ev, buf, count) != 0)
         return -EFAULT;
     k_memcpy(&index, ev, 4);
     type = ev[4];
     soft = ev[6] ? 1u : 0u;
-    if (type >= RFKILL_NUM_TYPES)
+    if (type >= RFKILL_NUM_TYPES || (ev[5] != RFKILL_OP_CHANGE_ALL && ev[5] != RFKILL_OP_CHANGE))
         return -EINVAL;
-    if (ev[5] == RFKILL_OP_CHANGE_ALL) {
+    mutex_lock(&rfkill_mutex);
+    if (ev[5] == RFKILL_OP_CHANGE_ALL)
         for (i = 0; i < RFKILL_NUM_TYPES; ++i)
             if (type == RFKILL_TYPE_ALL || i == type)
                 type_soft[i] = soft;
-    } else if (ev[5] != RFKILL_OP_CHANGE) {
-        return -EINVAL;
-    }
     /* An owner's refusal leaves its switch as it was, and the write goes
      * on to the rest, as Linux's does. */
     for (i = 0; i < RFKILL_MAX; ++i)
         if (switches[i].used && (type == RFKILL_TYPE_ALL || switches[i].type == type) &&
             (ev[5] == RFKILL_OP_CHANGE_ALL || switches[i].index == index))
             (void)set_soft(&switches[i], soft);
+    mutex_unlock(&rfkill_mutex);
     return (int32_t)count;
 }
 

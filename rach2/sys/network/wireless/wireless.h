@@ -130,10 +130,9 @@ struct wlan_event {
  * keys and sessions, and the radio's operations that may sleep, as Linux's
  * `wiphy->mtx` (include/net/cfg80211.h): the worker holds it while a callback
  * runs, and every other context that changes a station or walks what the
- * worker changes takes it, among them each request of nl80211. It is taken
- * before the big lock, whose holder may wait for it, since every sleep gives
- * the big lock up, and never under net_lock or a spinlock. The frames that
- * leave and arrive take the queues' spinlocks instead (data.h).
+ * worker changes takes it, among them each request of nl80211. It is never
+ * taken under net_lock or a spinlock. The frames that leave and arrive take
+ * the queues' spinlocks instead (data.h).
  */
 
 /** Take the station's lock; process context, may sleep. With scheduling off,
@@ -160,20 +159,19 @@ struct wlan_work {
 
 /**
  * Register a driver-owned radio and create phyN and wlanN, initially down.
- * Call from process context under the big lock, without net_lock; takes the
- * configuration's lock (`net_config_lock`) and in it the station's. Returns 0
- * and *out, or -EINVAL/-ENOSPC/-ENOMEM with no registration. Radio storage and
- * its ops remain valid until wlan_unregister_radio returns.
+ * Call from process context, without net_lock; takes the configuration's
+ * lock (`net_config_lock`) and in it the station's. Returns 0 and *out, or
+ * -EINVAL/-ENOSPC/-ENOMEM with no registration. Radio storage and its ops
+ * remain valid until wlan_unregister_radio returns.
  */
 int wlan_register_radio(struct wlan_radio *radio, struct wlan **out);
 
 /** Stop radio, cancel scans, drain work, status and the interface's requests
  * to go down, and remove interfaces, waiting for whoever holds one
- * (`netdev_hold`). Process context under the big lock, not the station's or the
+ * (`netdev_hold`). Process context, not under the station's lock or the
  * configuration's, which it takes, and without net_lock; never the wireless
- * worker, whose work it waits for; may sleep. Frees
- * registry-owned wlan only. Driver must prevent new IRQ callbacks before
- * this call returns. */
+ * worker, whose work it waits for; may sleep. Frees registry-owned wlan
+ * only. Driver must prevent new IRQ callbacks before this call returns. */
 void wlan_unregister_radio(struct wlan *wlan);
 
 /** Queue work for absolute tick due, or at zero for the tick now, behind

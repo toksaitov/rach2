@@ -6,7 +6,7 @@
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: rach2/sys/audio/resample.c
  * host-deps: tests/host/compat/kheap_host.c
- * host-deps: tests/host/compat/spinlock_host.c
+ * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/mutex_none.c
  *
  * The rows: O_RDWR on a device without capture opens playback alone, and
  * on one without playback capture alone, as Linux's snd_pcm_oss_open_file

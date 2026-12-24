@@ -7,7 +7,7 @@
  * at all, as on a machine booted by UEFI, so entering and leaving the mode
  * and loading its palette leave the hardware alone: the picture is kept in
  * memory (`gfx_shadow`), and the console draws it on the framebuffer, as
- * tall as the screen, with the palette loaded (`fbcon_gfx_frame`). There
+ * tall as the screen, with the palette loaded (`fbcon_gfx_lines`). There
  * the native mode gives the program the framebuffer itself
  * (`fb_enter_native`).
  */
@@ -542,9 +542,14 @@ void fb_set_palette(const uint8_t *data)
     }
 }
 
-void fb_present(void)
+void fb_present_lines(uint32_t first, uint32_t count)
 {
     if (fbcon_active && gfx_current.mode == GFX_MODE_VGA_13H) {
-        fbcon_gfx_frame(gfx_shadow);
+        fbcon_gfx_lines(gfx_shadow, first, count);
     }
+}
+
+void fb_present(void)
+{
+    fb_present_lines(0, VGA_GFX_HEIGHT);
 }

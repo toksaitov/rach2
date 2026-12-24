@@ -1195,6 +1195,24 @@ static int word_is(const char *line, const char *word)
     return 1;
 }
 
+/** `loop_attach` of the file at `path` for a command, or with `path` NULL
+ * `loop_detach`, under the big lock, which is still what one attachment or
+ * detachment of a device has against another and against its node's opens,
+ * ioctls and mounts. */
+static int loop_command(int index, const char *path, int writable)
+{
+    int big = !bkl_held(), rc;
+
+    if (big) {
+        bkl_enter();
+    }
+    rc = path ? loop_attach(index, path, writable) : loop_detach(index);
+    if (big) {
+        bkl_exit();
+    }
+    return rc;
+}
+
 /**
  * A line and not a structure, because a line is what a shell can send.
  */
@@ -1251,7 +1269,7 @@ int loop_control_write(const char *buffer, uint32_t count)
         if (*path != '/') {
             return -EINVAL; /* an absolute path, since the device has no cwd */
         }
-        return loop_attach(index, path, writable);
+        return loop_command(index, path, writable);
     }
     if (word_is(word, "detach ")) {
         char *arg = word + 7;
@@ -1263,7 +1281,7 @@ int loop_control_write(const char *buffer, uint32_t count)
         if (index < 0 || *arg != '\0') {
             return -EINVAL; /* `detach N` and nothing after it */
         }
-        return loop_detach(index);
+        return loop_command(index, NULL, 0);
     }
     return -EINVAL;
 }
@@ -1381,16 +1399,16 @@ int32_t loop_ioctl(int index, int privileged, uint32_t request, uintptr_t arg)
 
 int32_t loop_control_ioctl(uint32_t request, uintptr_t arg)
 {
+    uint32_t flags;
     int i;
 
     loop_settle();
     if (request == LOOP_CTL_GET_FREE) {
-        for (i = 0; i < LOOP_DEVICES; i++) {
-            if (!loops[i].used) {
-                return i;
-            }
+        flags = spin_lock_irqsave(&loop_lock);
+        for (i = 0; i < LOOP_DEVICES && loops[i].used; i++) {
         }
-        return -ENOSPC;
+        spin_unlock_irqrestore(&loop_lock, flags);
+        return i < LOOP_DEVICES ? i : -ENOSPC;
     }
     if (request == LOOP_CTL_ADD) {
         return arg < LOOP_DEVICES ? -EEXIST : -ENOSPC; /* the four are made at boot */

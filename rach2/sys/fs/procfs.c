@@ -373,10 +373,10 @@ struct procfs_file {
 };
 
 /* The operations of a file of /proc or /sys run without the big lock: the read
- * makes its text under the record's lock and takes the big lock itself for a
- * text that needs it (`procfs_text_big`), the poll reads words, and the write
- * takes the locks of what it changes, and the big lock itself for the few
- * attributes of /sys that need it (`sysattr_store_big`). */
+ * makes its text under the record's lock, the poll reads words, and the write
+ * takes the locks of what it changes. An attribute that a driver registered
+ * takes the big lock itself unless it is marked (`sysfs_node_show`,
+ * `sysfs_node_store`). */
 #define PROC_FREE                                                                  \
     (FILE_OPS_READS_UNLOCKED | FILE_OPS_WRITES_UNLOCKED | FILE_OPS_POLL_UNLOCKED | \
      FILE_OPS_ENDS_UNLOCKED)
@@ -9292,6 +9292,7 @@ static int32_t khugepaged_store(int attr, char *text, uint32_t count)
 static int procfs_gen_sysattr(struct procfs_text *t, int node, int attr)
 {
     rtc_time_t now;
+    int64_t alarm;
 
     if (!sysfs_attr(node, attr)) {
         return -ENOENT;
@@ -9348,8 +9349,9 @@ static int procfs_gen_sysattr(struct procfs_text *t, int node, int attr)
         return t->len;
     }
     if (attr == 5) {
-        if (devfs_rtc_wakealarm() >= 0) {
-            ap_u32(t, (uint32_t)devfs_rtc_wakealarm());
+        alarm = devfs_rtc_wakealarm();
+        if (alarm >= 0) {
+            ap_u32(t, (uint32_t)alarm);
             ap_ch(t, '\n');
         }
         return t->len;
@@ -9976,20 +9978,6 @@ static int procfs_gen_regattr(struct procfs_text *t, int handle)
         }
         want = got;
     }
-}
-
-/**
- * Whether the text of the /sys file `attr` of the node `node` is made under
- * the big lock: the wake alarm of the clock, a word beside a record. One a
- * driver registered takes it itself (`sysfs_node_show`). The others are words
- * and constants, or have a lock of their own: the disks, the PCI functions, the
- * radio switches, the backlights and the clock's registers a spinlock, a USB
- * device its mutex, a radio its section of RCU; an interface is held
- * (`netdev_index_get`).
- */
-static int sysfs_text_big(int node, int attr)
-{
-    return node == SYSFS_RTC0 && attr == 5;
 }
 
 /**
@@ -10963,12 +10951,6 @@ static int procfs_open_mem(const struct vpath *vp, int pid, int flags)
 }
 
 /**
- * Render /proc/audio, whose text `audio_proc_text` writes from one snapshot:
- * its length, or -1 with `nomem` set when the heap has no room. The text
- * published is as long as the pass that wrote it said, and a pass that
- * needed more room than the snapshot's first measure runs again with it.
- */
-/**
  * Render the file of /proc/asound numbered `file` (audio/asound.h): the
  * cards, a card's id, or one of the HDMI card's ELD files. -ENOENT for a
  * file the cards no longer have.
@@ -10994,6 +10976,12 @@ static int procfs_gen_asound(struct procfs_text *t, int file)
     return t->len;
 }
 
+/**
+ * Render /proc/audio, whose text `audio_proc_text` writes from one snapshot:
+ * its length, or -1 with `nomem` set when the heap has no room. The text
+ * published is as long as the pass that wrote it said, and a pass that
+ * needed more room than the snapshot's first measure runs again with it.
+ */
 static int procfs_gen_audio(struct procfs_text *t)
 {
     static struct mutex report = PROCFS_MUTEX("audio_report");
@@ -13212,11 +13200,8 @@ static int32_t procfs_sysattr_read(fd_entry_t *e, char __user *buf, uint32_t cou
     uint32_t off = e->ofd->offset > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)e->ofd->offset;
     struct procfs_text t;
     uint32_t n = 0;
-    int len, big = sysfs_text_big(f->origin_task >> 8, f->origin_task & 255) && !bkl_held();
+    int len;
 
-    if (big) {
-        bkl_enter();
-    }
     procfs_text_init(&t);
     len = f->origin_task >> 8 == SYSFS_BACKLIGHT
               ? procfs_gen_backlight(&t, f->origin_pid, f->origin_task & 255)
@@ -13225,9 +13210,6 @@ static int32_t procfs_sysattr_read(fd_entry_t *e, char __user *buf, uint32_t cou
           : f->origin_task >> 8 == SYSFS_REG
               ? procfs_gen_regattr(&t, f->origin_pid)
               : procfs_gen_sysattr(&t, f->origin_task >> 8, f->origin_task & 255);
-    if (big) {
-        bkl_exit();
-    }
     if (len < 0 || t.nomem) {
         kfree(t.buf);
         return len < 0 ? len : -ENOMEM;
@@ -13435,16 +13417,6 @@ static int32_t procfs_sysattr_store(const struct procfs_file *f, char *text, uin
     return rc != 0 ? rc : (int32_t)count;
 }
 
-/** Whether the store of an attribute of the /sys directory `node` runs under
- * the big lock: a radio switch's and the clock's alarm. The others are words,
- * or have a lock of their own, as the table of the disks, which a disk's
- * uevent reads; one a driver registered takes the big lock itself unless it
- * is marked (`sysfs_node_store`). */
-static int sysattr_store_big(int node)
-{
-    return node == SYSFS_RFKILL || node == SYSFS_RTC0;
-}
-
 /**
  * Write a writable /sys attribute, as Linux's kernfs writes a sysfs file:
  * the first PAGE_SIZE bytes at most of the `count` at `buf` go to the
@@ -13460,7 +13432,6 @@ static int32_t procfs_sysattr_write(fd_entry_t *e, const char __user *buf, uint3
     const struct procfs_file *f = (const struct procfs_file *)e->priv;
     char *text;
     int32_t rc;
-    int big;
 
     if (count == 0) {
         return 0;
@@ -13476,14 +13447,7 @@ static int32_t procfs_sysattr_write(fd_entry_t *e, const char __user *buf, uint3
         rc = -EFAULT;
     } else {
         text[count] = '\0';
-        big = sysattr_store_big(f->origin_task >> 8) && !bkl_held();
-        if (big) {
-            bkl_enter();
-        }
         rc = procfs_sysattr_store(f, text, count);
-        if (big) {
-            bkl_exit();
-        }
     }
     kfree(text);
     if (rc > 0) {
@@ -13597,7 +13561,7 @@ static const struct file_ops procfs_acpicall_ops = {procfs_acpicall_read,
                                                     procfs_close,
                                                     NULL,
                                                     NULL,
-                                                    FILE_OPS_ENDS_UNLOCKED};
+                                                    PROC_FREE};
 
 /* The bytes a write open of an ELD file takes, as Linux's
  * snd_info_text_entry_write takes at most 16 KiB. */
@@ -14341,43 +14305,10 @@ static int procfs_plain_row(int kind)
 }
 
 /**
- * Whether the text of the file `vp` is made under the big lock: a /sys file by
- * `sysfs_text_big`. The files of the whole system in `procfs_plain` need none.
- * Those of /proc/net are copied under the network's locks, a radio's counts in
- * a section of RCU, those of System V IPC, of /proc/bus/input, of the swap
- * areas and of the sound cards under locks of their own. The files of a process
- * are made with the process held, under its own locks, a descriptor's with what
- * it names held, and the lock checker's under the checker's.
- */
-static int procfs_text_big(const struct vpath *vp)
-{
-    if (procfs_plain_row(vp->kind) >= 0) {
-        return 0;
-    }
-    switch (vp->kind) {
-    case VNODE_PROC_CMDLINE:
-    case VNODE_PROC_VERSION:
-    case VNODE_PROC_LOCKDEP:
-    case VNODE_PROC_LOCKDEP_STATS:
-    case VNODE_PROC_BUS_INPUT:
-    case VNODE_PROC_AUDIO:
-    case VNODE_PROC_ASOUND:
-    case VNODE_PROC_SYSVIPC:
-    case VNODE_PROC_SWAPS:
-    case VNODE_PROC_NET_TCP:
-    case VNODE_PROC_NET_FILE:
-    case VNODE_PROC_SYS_FILE:
-        return 0;
-    case VNODE_SYS_FILE:
-        return sysfs_text_big(vp->sysent, vp->procfile);
-    default:
-        return !procfs_needs_pid(vp->kind);
-    }
-}
-
-/**
  * Write into `t` the text of the /proc or /sys file `vp` names, the process
- * or thread `pid` as `procfs_resolve_id` gave it for a file of a process.
+ * or thread `pid` as `procfs_resolve_id` gave it for a file of a process. The
+ * big lock is not held: what a text is made of are words, or has a lock of its
+ * own, and a process is held.
  * `*key` gets what the descriptor's `origin_pid` keeps when it is not `pid`:
  * the entry of a /proc/sys file, or the key of a /sys file. Returns the
  * text's length, -EOVERFLOW for a /proc/disk past its bound, or a negative
@@ -14432,18 +14363,14 @@ static int procfs_gen_text(struct procfs_text *t, const struct vpath *vp, int pi
  * Render the file `vp` names into `t`, as `procfs_gen_text` does, which this
  * starts, or a table of mounts for its `view`: its length, with the text in
  * `t->buf` for the caller to free, or a negative error with nothing to free,
- * -ENOMEM when the heap ran out. It takes the big lock for a text
- * `procfs_text_big` names, and for a table of mounts the lock of their tree.
+ * -ENOMEM when the heap ran out. It takes the lock of the mounts' tree for a
+ * table of mounts.
  */
 static int procfs_render(struct procfs_text *t, const struct vpath *vp, int pid, int *key,
                          const struct mount_view *view)
 {
-    int big = !view && procfs_text_big(vp) && !bkl_held();
     int len;
 
-    if (big) {
-        bkl_enter();
-    }
     procfs_text_init(t);
     if (view) {
         vfs_tree_lock();
@@ -14453,9 +14380,6 @@ static int procfs_render(struct procfs_text *t, const struct vpath *vp, int pid,
         vfs_tree_unlock();
     } else {
         len = procfs_gen_text(t, vp, pid, key);
-    }
-    if (big) {
-        bkl_exit();
     }
     /* -1 from a generator that ran out of heap is not -EPERM. */
     if (len < 0 || t->nomem) {
@@ -14667,11 +14591,6 @@ static int procfs_open_text(struct procfs_file *f, const struct vpath *vp, int p
     f->fresh = 1;
     procfs_note_origin(f, vp, pid, key);
     return 0;
-}
-
-int procfs_open_big(const struct vpath *vp)
-{
-    return vp->kind == VNODE_PROC_ACPI_CALL;
 }
 
 /**

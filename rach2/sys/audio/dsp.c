@@ -17,6 +17,7 @@
 #include "../lib/spinlock.h"
 #include "../mm/kheap.h"
 #include "../mm/usercopy.h"
+#include "../proc/mutex.h"
 #include "../proc/wait_queue.h"
 
 /*
@@ -106,7 +107,8 @@ struct dsp_count_info {
  * use, a circle of `used` bytes from `head` on; it is NULL in a direction
  * the open does not have. The program adds at the tail and the driver's
  * service takes from the head (playback), or the driver adds and the
- * program takes (capture), each under the open's lock.
+ * program takes (capture), each under the open's `lock`; the rest changes
+ * under its `mutex`, but for `blocks` and `gone`, which are the lock's too.
  * While `running` the driver's stream is started. `gone` is set, under the
  * open's lock, when the driver's device went (`dsp_gone`): the direction
  * then moves no more, and every call on the open fails with ENODEV, as on a
@@ -134,8 +136,16 @@ struct dsp_chan {
  * silence among them, and `data_end` is `given` just after the last frame of
  * data, so the data has played once the stream's position reaches it.
  * Capture starts at the first read or poll for input.
+ *
+ * `mutex` is held by each call on the open but for its waits (`dsp_wait`), so
+ * that the streams are started, stopped and laid out by one call at a time,
+ * as Linux's OSS layer holds `runtime->oss.params_lock` for a period of a
+ * read or a write and for a change of the parameters
+ * (sound/core/oss/pcm_oss.c). It comes before the locks of the driver, the
+ * mix's mutex first. `lock` is what the driver's service takes.
  */
 struct dsp {
+    struct mutex mutex;
     struct dsp_chan play;
     struct dsp_chan rec;
     struct spinlock lock;
@@ -548,27 +558,43 @@ static int dsp_readable(void *arg)
 }
 
 /** The wait condition of a drain: playback stopped or gone, or no whole
- * frame queued and the position past the last frame of data. */
+ * frame queued and the position past the last frame of data, which the
+ * driver's service sets in the hold that takes the frame. */
 static int dsp_drained(void *arg)
 {
     struct dsp *d = (struct dsp *)arg;
     struct dsp_chan *c = &d->play;
+    uint32_t flags = spin_lock_irqsave(&d->lock);
+    uint32_t end = d->data_end;
+    int queued = c->used >= frame_bytes(&c->stream);
 
+    spin_unlock_irqrestore(&d->lock, flags);
     if (!c->running || c->gone) {
         return 1;
     }
-    if (c->used >= frame_bytes(&c->stream)) {
-        return 0;
-    }
-    return (int32_t)(c->drv->stream_position(&c->stream) - d->data_end) >= 0;
+    return !queued && (int32_t)(c->drv->stream_position(&c->stream) - end) >= 0;
+}
+
+/** Sleep until `cond` holds of `d` or a signal comes, as `wq_wait_event`
+ * does, with the open's mutex given back for the sleep. What the caller read
+ * under the mutex may have changed at its end. */
+static int dsp_wait(struct dsp *d, wq_cond_fn cond)
+{
+    int rc;
+
+    mutex_unlock(&d->mutex);
+    rc = wq_wait_event(&d->wq, cond, d);
+    mutex_lock(&d->mutex);
+    return rc;
 }
 
 /**
  * Play what is queued and wait until it has played, then stop playback and
  * drop a partial frame left over: SNDCTL_DSP_SYNC. With the trigger off, or
- * in an open with no playback, nothing plays and nothing is dropped. 0,
- * -EINTR when a signal ends the wait, which leaves the stream running,
- * -ENODEV when the device has gone, or the driver's error.
+ * in an open with no playback, nothing plays and nothing is dropped. What
+ * another thread queues meanwhile is waited for too. 0, -EINTR when a signal
+ * ends the wait, which leaves the stream running, -ENODEV when the device has
+ * gone, or the driver's error.
  */
 static int32_t dsp_drain(struct dsp *d)
 {
@@ -577,8 +603,10 @@ static int32_t dsp_drain(struct dsp *d)
     if (rc != 0) {
         return rc;
     }
-    if (wq_wait_event(&d->wq, dsp_drained, d) < 0) {
-        return -EINTR;
+    while (!dsp_drained(d)) {
+        if (dsp_wait(d, dsp_drained) < 0) {
+            return -EINTR;
+        }
     }
     if (d->play.gone) {
         d->play.running = 0;
@@ -728,6 +756,7 @@ int32_t dspdev_open_driver(fd_entry_t *e, int flags, audio_driver_t *drv)
         return -ENOMEM;
     }
     wait_queue_init(&d->wq);
+    mutex_init(&d->mutex, "dsp_mutex");
     spin_lock_init(&d->lock, "dsp");
     d->trigger = PCM_ENABLE_INPUT | PCM_ENABLE_OUTPUT;
     if (out) {
@@ -754,7 +783,8 @@ int32_t dspdev_open_driver(fd_entry_t *e, int flags, audio_driver_t *drv)
     return 0;
 }
 
-int32_t dspdev_write(fd_entry_t *e, const char __user *buf, uint32_t count)
+/** `dspdev_write` with the open's mutex held, which each wait gives back. */
+static int32_t dsp_write_held(fd_entry_t *e, const char __user *buf, uint32_t count)
 {
     struct dsp *d = (struct dsp *)e->priv;
     struct dsp_chan *c = &d->play;
@@ -778,7 +808,7 @@ int32_t dspdev_write(fd_entry_t *e, const char __user *buf, uint32_t count)
             if (e->ofd->status_flags & OFD_NONBLOCK) {
                 return done ? (int32_t)done : -EAGAIN;
             }
-            if (wq_wait_event(&d->wq, dsp_writable, d) < 0) {
+            if (dsp_wait(d, dsp_writable) < 0) {
                 return done ? (int32_t)done : -EINTR;
             }
             continue;
@@ -804,7 +834,19 @@ int32_t dspdev_write(fd_entry_t *e, const char __user *buf, uint32_t count)
     return (int32_t)done;
 }
 
-int32_t dspdev_read(fd_entry_t *e, char __user *buf, uint32_t count)
+int32_t dspdev_write(fd_entry_t *e, const char __user *buf, uint32_t count)
+{
+    struct dsp *d = (struct dsp *)e->priv;
+    int32_t rc;
+
+    mutex_lock(&d->mutex);
+    rc = dsp_write_held(e, buf, count);
+    mutex_unlock(&d->mutex);
+    return rc;
+}
+
+/** `dspdev_read` with the open's mutex held, which each wait gives back. */
+static int32_t dsp_read_held(fd_entry_t *e, char __user *buf, uint32_t count)
 {
     struct dsp *d = (struct dsp *)e->priv;
     struct dsp_chan *c = &d->rec;
@@ -828,7 +870,7 @@ int32_t dspdev_read(fd_entry_t *e, char __user *buf, uint32_t count)
             if (e->ofd->status_flags & OFD_NONBLOCK) {
                 return done ? (int32_t)done : -EAGAIN;
             }
-            if (wq_wait_event(&d->wq, dsp_readable, d) < 0) {
+            if (dsp_wait(d, dsp_readable) < 0) {
                 return done ? (int32_t)done : -EINTR;
             }
             continue;
@@ -848,6 +890,19 @@ int32_t dspdev_read(fd_entry_t *e, char __user *buf, uint32_t count)
     return (int32_t)done;
 }
 
+int32_t dspdev_read(fd_entry_t *e, char __user *buf, uint32_t count)
+{
+    struct dsp *d = (struct dsp *)e->priv;
+    int32_t rc;
+
+    mutex_lock(&d->mutex);
+    rc = dsp_read_held(e, buf, count);
+    mutex_unlock(&d->mutex);
+    return rc;
+}
+
+/** Linux's snd_pcm_oss_poll starts the capture too, under the mutex its
+ * parameters have, so a poll of this device may sleep for it. */
 short dspdev_poll(fd_entry_t *e, short events, struct wait_queue **wq)
 {
     struct dsp *d = (struct dsp *)e->priv;
@@ -857,6 +912,7 @@ short dspdev_poll(fd_entry_t *e, short events, struct wait_queue **wq)
     if (dsp_is_gone(d)) {
         return POLLERR | POLLNVAL;
     }
+    mutex_lock(&d->mutex);
     if ((events & POLLIN) && d->rec.ring) {
         (void)dsp_record_start(d);
         if (d->rec.used >= d->rec.stream.period_bytes) {
@@ -867,6 +923,7 @@ short dspdev_poll(fd_entry_t *e, short events, struct wait_queue **wq)
         d->play.size - d->play.used >= d->play.stream.period_bytes) {
         ready |= POLLOUT;
     }
+    mutex_unlock(&d->mutex);
     return ready;
 }
 
@@ -1096,7 +1153,9 @@ static int dsp_triggers(struct dsp *d)
            ((d->play.ring ? PCM_ENABLE_OUTPUT : 0) | (d->rec.ring ? PCM_ENABLE_INPUT : 0));
 }
 
-int32_t dspdev_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
+/** `dspdev_ioctl` with the open's mutex held, which a drain's wait gives
+ * back. */
+static int32_t dsp_ioctl_held(fd_entry_t *e, uint32_t request, uintptr_t arg)
 {
     struct dsp *d = (struct dsp *)e->priv;
     int duplex = d->play.ring && d->rec.ring;
@@ -1145,7 +1204,7 @@ int32_t dspdev_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
     case DSP_POST:
         return dsp_start(d);
     case DSP_NONBLOCK:
-        e->ofd->status_flags |= OFD_NONBLOCK;
+        fd_ofd_status_set(e->ofd, OFD_NONBLOCK, OFD_NONBLOCK);
         return 0;
     case DSP_GETTRIGGER:
         return int_out(arg, dsp_triggers(d));
@@ -1163,6 +1222,17 @@ int32_t dspdev_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
     return ((request >> 8) & 0xFFu) == 'P' ? -EINVAL : -ENOTTY;
 }
 
+int32_t dspdev_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
+{
+    struct dsp *d = (struct dsp *)e->priv;
+    int32_t rc;
+
+    mutex_lock(&d->mutex);
+    rc = dsp_ioctl_held(e, request, arg);
+    mutex_unlock(&d->mutex);
+    return rc;
+}
+
 void dspdev_close(fd_entry_t *e)
 {
     struct dsp *d = (struct dsp *)e->priv;
@@ -1170,6 +1240,7 @@ void dspdev_close(fd_entry_t *e)
     if (!d) {
         return;
     }
+    mutex_lock(&d->mutex);
     if (d->play.ring && !(e->ofd->status_flags & OFD_NONBLOCK)) {
         (void)dsp_drain(d);
     }
@@ -1181,6 +1252,7 @@ void dspdev_close(fd_entry_t *e)
     if (d->rec.ring) {
         d->rec.drv->stream_close(&d->rec.stream);
     }
+    mutex_unlock(&d->mutex);
     e->priv = NULL;
     kfree(d->play.ring);
     kfree(d->rec.ring);

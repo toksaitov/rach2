@@ -125,13 +125,15 @@ static long sys_rach2_ping(isr_params_t *params)
 }
 
 /** Mark the native accept wrapper unlocked, the ping, whose echoes the
- * network's locks cover, and arch_prctl, which reads and sets registers and
- * words of the calling thread alone, and register the call gate. */
+ * network's locks cover, arch_prctl, which reads and sets registers and
+ * words of the calling thread alone, and sync_file_range, whose i386 form is
+ * another handler, and register the call gate. */
 static void register_dispatch(void (*dispatch)(isr_params_t *))
 {
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_accept_noflags);
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_rach2_ping);
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_arch_prctl);
+    syscall_unlock(SYSCALL_ABI_NATIVE, sys_sync_file_range);
     register_isr_handler(SYSCALL_VECTOR, dispatch, "syscall");
 }
 
