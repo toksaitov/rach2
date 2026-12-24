@@ -3621,6 +3621,12 @@ int vfs_enter(struct vfs_mount *mnt)
     return -EBUSY;
 }
 
+/** The same for a caller that holds the mount, as each row's call does. */
+int vfs_enter_held(struct vfs_mount *mnt)
+{
+    return vfs_enter(mnt);
+}
+
 /* The holds a pass has on the mapped files it writes back (`dshare_pass`),
  * none once the rows are done. */
 static int pass_holds;
