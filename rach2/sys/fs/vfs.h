@@ -1746,10 +1746,10 @@ struct vfs_ending {
  * `vfs_ending_wait` waits for, and NULL for a mount that is not active. The
  * caller found `mnt` since it last slept, in the table or by the big lock. */
 int vfs_enter_sync(struct vfs_mount *mnt, struct vfs_ending *end);
-/** `vfs_enter` for work of the kernel's own, which ends when the medium has
- * answered: the flusher's, a sync's and the put of a node that nobody names any
- * more. An unmount waits for it however long it takes. `vfs_leave_own` ends
- * it. */
+/** `vfs_enter` for work of the kernel's own, which ends when the medium or the
+ * server of the type has answered: the flusher's, a sync's and the put of a
+ * node that nobody names any more. An unmount waits for it however long it
+ * takes. `vfs_leave_own` ends it. */
 int vfs_enter_own(struct vfs_mount *mnt);
 /** Leave `mnt`, which `vfs_enter_own` or `vfs_enter_sync` entered. */
 void vfs_leave_own(struct vfs_mount *mnt);
