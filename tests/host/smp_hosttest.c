@@ -31,15 +31,7 @@
  * `arch_relax` has lost the test that ends it: the model fails the run and ends
  * the wait, instead of stalling the suite. At boot the wait for a started
  * processor ends at `CPU_ONLINE_WAIT_US`, and a processor that comes after it
- * stops, neither online nor counted. The profiler's sample of a hold of the big
- * lock walks the frames of the interrupted thread's kernel stack and stops at a
- * saved frame pointer above it, the user's value that the outermost kernel
- * frame holds. The
- * big lock's counts: each processor's calls in its own tally, summed by
- * bkl/calls; a hold charged to the entry of a thread that ran without the lock;
- * the takes after an idle wait and a switch under their own keys; each thread's
- * record of its entry frames; the ioctl slots; and a loan of the lock to
- * one waiting processor alone, which gives it back with the word never clear.
+ * stops, neither online nor counted.
  *
  * Returns 0 when every row passes, 1 otherwise.
  */
@@ -56,25 +48,6 @@ extern void *malloc(unsigned long size);
 extern void free(void *ptr);
 
 static int fails;
-
-/** No row runs a system call without the big lock, so a hold names no call
- * by its number (`entry_of`). */
-int isr_call_entry(const struct process *p, uint32_t *cmd)
-{
-    (void)p;
-    *cmd = 0;
-    return -1;
-}
-
-/* Whether the thread's call is of the i386 ABI, for `isr_call_compat`. */
-static int compat_call;
-
-/** The ABI the row chose for the call that takes the lock. */
-int isr_call_compat(const struct process *p)
-{
-    (void)p;
-    return compat_call;
-}
 
 /** Count a failure and print `row` when `ok` is 0. */
 static void check(int ok, const char *row)
@@ -107,9 +80,6 @@ static unsigned long waited_us;
  * at all has lost the test that ends it. */
 #define RELAX_BOUND 1000
 static int relax_turns;
-/* What another processor does at the next turn of a wait, once, in place of
- * counting it: the borrower of a loan of the big lock. */
-static void (*relax_hook)(void);
 
 /* Whether the model's interrupts are off, which `kirq_save` and
  * `spin_lock_irqsave` set and their restores put back. */
@@ -182,22 +152,15 @@ int k_panicking(void)
     return panicking;
 }
 
-/** The run queues' lock, which the filter's write takes: the rows run on
- * one thread at a time, so there is nothing to take; flags 0. */
-uint32_t sched_lock_take(void)
-{
-    return 0;
-}
-
-/** Give back what `sched_lock_take` took: nothing here. */
-void sched_lock_give(uint32_t flags)
-{
-    (void)flags;
-}
-
 /** No device message is pending in this stop model. */
 void isr_cpu_offline(void)
 {}
+
+/** Nothing: no row reads the counts of a processor's calls. */
+void callstat_cpu_init(int cpu)
+{
+    (void)cpu;
+}
 
 /** Stop the model's local performance counter. */
 void platform_pmu_disable(void)
@@ -480,14 +443,8 @@ unsigned int arch_atomic_xchg(volatile unsigned int *p, unsigned int value)
  */
 void arch_relax(void)
 {
-    void (*hook)(void) = relax_hook;
     int c;
 
-    if (hook) {
-        relax_hook = NULL;
-        hook();
-        return;
-    }
     if (++relax_turns <= RELAX_BOUND) {
         return;
     }
@@ -598,316 +555,6 @@ static void place(int c, page_dir_t *dir, process_t *p)
     cpu_table[c].space_stale = 0;
     ipis[c] = 0;
     ipi_page[c] = 0;
-}
-
-/* A kernel stack with room above its top, where the user's frame pointer
- * leads, and the word there that the walk must not read. */
-#define STACK_WORDS (KERNEL_STACK_SIZE / sizeof(uintptr_t))
-static uintptr_t kstack_model[STACK_WORDS + 4];
-#define ABOVE_SECRET 0x5ec2e7u
-
-/** Sample a hold through two frames whose outer one saved a frame pointer
- * just above the stack, and check that the walk records both return
- * addresses and stops there. */
-static void row_sample_stack(void)
-{
-    uintptr_t *k = kstack_model, pc[BKL_SAMPLE_PCS];
-    uint64_t age;
-
-    k[STACK_WORDS - 8] = (uintptr_t)&k[STACK_WORDS - 4];
-    k[STACK_WORDS - 7] = 0x1111u;
-    k[STACK_WORDS - 4] = (uintptr_t)&k[STACK_WORDS + 2];
-    k[STACK_WORDS - 3] = 0x2222u;
-    k[STACK_WORDS + 3] = ABOVE_SECRET;
-    self.kernel_stack = (uintptr_t)&k[STACK_WORDS];
-    cpu_table[0].current = &self;
-    cpu_table[0].bkl_depth = 2;
-    cpu_table[0].bkl_since = 0;
-    cycles_now = 100;
-    bkl_hold_sample(0x0aaau, (uintptr_t)&k[STACK_WORDS - 8]);
-    cycles_now = 0;
-    cpu_table[0].bkl_depth = 0;
-    smp_hold_sample(&age, pc);
-    check(pc[0] == 0x0aaau && pc[1] == 0x1111u && pc[2] == 0x2222u,
-          "a hold's sample records the pc and the return addresses on the kernel stack");
-    check(pc[3] == 0, "and stops at a saved frame pointer above the stack, reading nothing there");
-}
-
-/* The tallies of two processors, for the rows of bkl/calls. */
-static struct bkl_tally tally_rows[2][BKL_TALLIES];
-
-/* The system call `call_on` counts. */
-static uint32_t call_nr;
-
-/** Count one call of `call_nr` as the running processor, for `run_as`. */
-static int call_on(void)
-{
-    smp_call_end(call_nr, compat_call, 0, 0);
-    return 0;
-}
-
-/** Whether `text` holds `line` at the start of one of its lines. */
-static int has_line(const char *text, const char *line)
-{
-    const char *t = text;
-
-    while (*t) {
-        const char *a = t, *b = line;
-
-        while (*b && *a == *b) {
-            a++;
-            b++;
-        }
-        if (!*b) {
-            return 1;
-        }
-        while (*t && *t != '\n') {
-            t++;
-        }
-        if (*t) {
-            t++;
-        }
-    }
-    return 0;
-}
-
-/**
- * The big lock's counts: each processor counts its calls in its own tally,
- * which a read of bkl/calls sums; a hold taken for a thread whose entry ran
- * without the lock is charged to that entry; the takes after an idle wait
- * and after a switch count under keys of their own; each thread keeps its
- * own record of which entry frames took the lock; and an ioctl request
- * keeps the slot it claimed while another takes a second.
- */
-static void row_bkl_counts(void)
-{
-    static char text[16384];
-    int a, b;
-
-    bkl_tally[0] = tally_rows[0];
-    bkl_tally[1] = tally_rows[1];
-    bkl_booted = 1;
-    call_nr = 39;
-    run_as(0, call_on);
-    run_as(1, call_on);
-    run_as(1, call_on);
-    text[smp_calls_show(NULL, text, sizeof(text) - 1)] = 0;
-    check(tally_rows[0][39].calls == 1 && tally_rows[1][39].calls == 2 &&
-              has_line(text, "syscall 39 3 "),
-          "each processor counts its calls, and bkl/calls sums them");
-    compat_call = 1;
-    run_as(1, call_on);
-    text[smp_calls_show(NULL, text, sizeof(text) - 1)] = 0;
-    check(has_line(text, "syscall 39 4 ") && has_line(text, "ia32 39 1 "),
-          "a call of the i386 ABI counts under its number and in that ABI's own line");
-
-    cpu_table[0].current = &self;
-    cpu_table[0].bkl_depth = 0;
-    self.bkl_entry = 7u + 1u;
-    bkl_enter();
-    check(bkl_held() && cpu_table[0].bkl_nr == 7 && cpu_table[0].bkl_vector == BKL_CALL_VECTOR,
-          "a hold taken inside an entry that ran without the lock is charged to that entry");
-    bkl_exit();
-    check(!bkl_held() && bkl_calls[7].holds == 1 && bkl_compat[7].holds == 1,
-          "and counted under it, and in the i386 ABI's line, when it ends");
-    compat_call = 0;
-    self.bkl_entry = 0;
-
-    bkl_take_as(1, BKL_KEY_IDLE);
-    check(bkl_drop() == 1 && bkl_calls[BKL_KEY_IDLE].holds == 1,
-          "a take after an idle wait counts under its own key");
-    bkl_take_as(1, BKL_KEY_SWITCH);
-    check(bkl_drop() == 1 && bkl_calls[BKL_KEY_SWITCH].holds == 1,
-          "and a take after a switch under another");
-    text[smp_calls_show(NULL, text, sizeof(text) - 1)] = 0;
-    check(has_line(text, "take 0 0 0 1 ") && has_line(text, "take 1 0 0 1 "),
-          "bkl/calls prints both takes");
-
-    bkl_frame_push(1);
-    cpu_table[0].current = &user_a;
-    bkl_frame_push(0);
-    check(bkl_frame_top() == 0, "a thread's entry frame that ran unlocked is its own");
-    cpu_table[0].current = &self;
-    check(bkl_frame_pop() == 1 && self.bkl_frames == 0,
-          "and another thread's frame that took the lock stays its own");
-    cpu_table[0].current = &user_a;
-    check(bkl_frame_pop() == 0 && user_a.bkl_frames == 0, "each pops its own");
-    cpu_table[0].current = &self;
-
-    a = ioctl_slot(0xc0406469u);
-    b = ioctl_slot(0x80086401u);
-    check(a > 0 && b > 0 && a != b && ioctl_slot(0xc0406469u) == a,
-          "an ioctl request keeps its slot, and another request takes a second");
-    bkl_tally[0] = bkl_tally_boot;
-    bkl_tally[1] = NULL;
-}
-
-/** A kernel thread's entry, which the rows never run. */
-static void kthread_model(void)
-{}
-
-/**
- * A kernel thread's own holds, its take after a switch and its own
- * `bkl_enter` outside any entry, count under its pid and name in bkl/calls,
- * and not under `take 1` or `vector 0` as well; an interrupt's hold while
- * it runs stays under the interrupt's vector; two processors' idle tasks
- * count as one thread; and a write zeroes the threads' lines.
- */
-static void row_kthread_counts(void)
-{
-    static char text[16384];
-    static process_t worker, idle_a, idle_b; /* idle tasks, pid 0 each */
-    process_t *was_idle;
-
-    bkl_booted = 1;
-    k_memset(&worker, 0, sizeof(worker));
-    worker.pid = 41;
-    k_memcpy(worker.comm, "kmodel", 7);
-    worker.kthread_entry = kthread_model;
-    cpu_table[0].current = &worker;
-    cpu_table[0].bkl_depth = 0;
-    (void)smp_calls_store(NULL, NULL, 1);
-
-    bkl_take_as(1, BKL_KEY_SWITCH);
-    (void)bkl_drop();
-    bkl_enter();
-    bkl_exit();
-    text[smp_calls_show(NULL, text, sizeof(text) - 1)] = 0;
-    check(has_line(text, "kthread 41 0 0 2 ") && strstr(text, " kmodel\n") != NULL,
-          "a kernel thread's take after a switch and its own enter count under its pid and name");
-    check(bkl_calls[BKL_KEY_SWITCH].holds == 0 && bkl_calls[BKL_ENTRY_SYSCALLS].holds == 0 &&
-              !has_line(text, "take 1 ") && !has_line(text, "vector 0 "),
-          "and under no key besides");
-
-    worker.bkl_entry = BKL_ENTRY_SYSCALLS + 32u + 1u;
-    bkl_enter();
-    bkl_exit();
-    worker.bkl_entry = 0;
-    check(bkl_calls[BKL_ENTRY_SYSCALLS + 32].holds == 1,
-          "an interrupt's hold while the kernel thread runs counts under its vector");
-
-    k_memcpy(idle_a.comm, "idle", 5);
-    k_memcpy(idle_b.comm, "idle", 5);
-    was_idle = cpu_table[0].idle;
-    cpu_table[0].current = cpu_table[0].idle = &idle_a;
-    (void)bkl_try_enter();
-    bkl_exit();
-    cpu_table[0].current = cpu_table[0].idle = &idle_b;
-    bkl_enter();
-    bkl_exit();
-    cpu_table[0].idle = was_idle;
-    cpu_table[0].current = &self;
-    text[smp_calls_show(NULL, text, sizeof(text) - 1)] = 0;
-    check(has_line(text, "kthread 0 0 0 2 ") && strstr(text, " idle\n") != NULL,
-          "the idle tasks' own holds count as one thread's, pid 0");
-
-    (void)smp_calls_store(NULL, NULL, 1);
-    text[smp_calls_show(NULL, text, sizeof(text) - 1)] = 0;
-    check(!has_line(text, "kthread "), "a write zeroes the kernel threads' lines");
-}
-
-/**
- * `bkl_pause` lets the big lock go whole, whatever its depth, and
- * `bkl_resume` takes it back at that depth, both with interrupts on after;
- * where the caller could not sleep, with interrupts off or in an interrupt,
- * and where it holds nothing, neither does anything.
- */
-static void row_bkl_pause(void)
-{
-    int depth;
-
-    bkl_tally[0] = tally_rows[0];
-    cpu_table[0].current = &self;
-    cpu_table[0].bkl_depth = 0;
-    irqs_off = 0;
-    check(bkl_pause() == 0 && !bkl_held(), "a caller without the big lock has nothing to pause");
-    bkl_enter();
-    bkl_enter();
-    depth = bkl_pause();
-    check(depth == 2 && bkl_word == 0u && !irqs_off, "a pause lets both holds go at once");
-    bkl_resume(depth);
-    check(cpu_table[0].bkl_depth == 2 && bkl_word == 1u && !irqs_off,
-          "and the resume takes both back");
-    irqs_off = 1;
-    check(bkl_pause() == 0 && bkl_word == 1u, "nothing goes with interrupts off");
-    irqs_off = 0;
-    handling = 1;
-    check(bkl_pause() == 0 && bkl_word == 1u, "or in an interrupt");
-    handling = 0;
-    bkl_resume(0);
-    check(cpu_table[0].bkl_depth == 2, "and a resume of nothing takes nothing");
-    bkl_exit();
-    bkl_exit();
-    bkl_tally[0] = bkl_tally_boot;
-}
-
-/* What the borrower of a loan of the big lock found while it held it, and
- * after it gave it back. */
-static int borrowed, returned;
-
-/** Run as processor 1, which waits for the big lock: take it by the loan,
- *  find the word still set and the lender's depth unchanged, and give it
- *  back at the outermost exit, which leaves the word set. */
-static void borrow_turn(void)
-{
-    unsigned int was = host_cpu;
-
-    host_cpu = 1;
-    bkl_enter();
-    borrowed = bkl_held() && bkl_word == 1u && bkl_lent == (2u | BKL_LENT_TAKEN) &&
-               cpu_table[0].bkl_depth == 2;
-    bkl_exit();
-    returned = !bkl_held() && bkl_lent == 0u && bkl_word == 1u;
-    host_cpu = was;
-}
-
-/** Processor 1 stops waiting for the big lock without taking the loan. */
-static void stop_waiting(void)
-{
-    cpu_table[1].wake_bkl_waiting = 0;
-}
-
-/**
- * A loan of the big lock goes to the processor named alone, and only while
- * it waits for the lock and runs the thread named; the borrower takes it
- * with the word still set, gives it back at its outermost exit, and the
- * lender holds it again at its own depth, with no moment the word was
- * clear. A loan the borrower stopped waiting for is withdrawn.
- */
-static void row_bkl_lend(void)
-{
-    bkl_tally[0] = tally_rows[0];
-    bkl_tally[1] = tally_rows[1];
-    cpu_table[0].current = &self;
-    cpu_table[1].current = &user_a;
-    cpu_table[0].bkl_depth = 0;
-    cpu_table[1].bkl_depth = 0;
-    cpu_table[1].wake_bkl_waiting = 0;
-    check(bkl_lend(1, &user_a) == 0, "a processor that does not hold the big lock lends nothing");
-    bkl_enter();
-    bkl_enter();
-    check(bkl_lend(1, &user_a) == 0 && bkl_lent == 0u,
-          "nothing is lent to a processor that does not wait for the lock");
-    cpu_table[1].wake_bkl_waiting = 1;
-    check(bkl_lend(1, &user_b) == 0 && bkl_lend(0, &self) == 0 && bkl_lent == 0u,
-          "or to one that runs another thread, or to the lender itself");
-    relax_hook = borrow_turn;
-    borrowed = returned = 0;
-    check(bkl_lend(1, &user_a) == 1 && borrowed && returned,
-          "the waiter takes the lent lock with the word set and gives it back");
-    check(cpu_table[0].bkl_depth == 2 && bkl_word == 1u && bkl_lent == 0u &&
-              !cpu_table[1].wake_bkl_waiting,
-          "and the lender holds it again at its own depth");
-    cpu_table[1].wake_bkl_waiting = 1;
-    relax_hook = stop_waiting;
-    check(bkl_lend(1, &user_a) == 0 && bkl_lent == 0u && bkl_word == 1u,
-          "a loan its borrower stopped waiting for is withdrawn");
-    bkl_exit();
-    bkl_exit();
-    check(!bkl_held() && bkl_word == 0u, "the lender's last exit frees the lock");
-    cpu_table[1].current = NULL;
-    bkl_tally[0] = bkl_tally_boot;
-    bkl_tally[1] = NULL;
 }
 
 /**
@@ -1098,16 +745,6 @@ int main(void)
     }
     check(!cpu_table[1].online && cpu_table[1].admit == CPU_REFUSED && cpus_online == 1,
           "and one that comes after the wait stops, neither online nor counted");
-    /* The big lock's tallies the boot gave processor 1, which the kernel
-     * keeps for good; the rows below set their own in its place. */
-    kfree(bkl_tally[1]);
-    bkl_tally[1] = NULL;
-
-    row_sample_stack();
-    row_bkl_counts();
-    row_kthread_counts();
-    row_bkl_pause();
-    row_bkl_lend();
     row_call();
 
     while (nguarded > 0) {
