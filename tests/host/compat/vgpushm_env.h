@@ -157,6 +157,12 @@ static uintptr_t sh_frames[SHMEM_LEAF], sh_far[SHMEM_LEAF];
 static uintptr_t *sh_dir[SH_LEAVES];
 static uint32_t sh_lookups;
 
+/** Nothing: the model's record needs no lock and no list of spaces. */
+void shmem_init(struct shmem *sh)
+{
+    (void)sh;
+}
+
 /** The frame at `pgoff`, or 0, as the directory of `sh` holds it. */
 uintptr_t shmem_resident(struct shmem *sh, uint32_t pgoff)
 {

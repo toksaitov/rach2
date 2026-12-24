@@ -4152,7 +4152,8 @@ static void syscall_own_unlock(void)
  * takes the big lock only around the steps that reach what has no lock of
  * its own, the change of entries that takes a page away or a right from
  * it, the change notice and the release of files; its balance and populate
- * run with neither. The i386 table's own mmap and mmap2 are marked as it is
+ * run with neither. msync changes no region: it writes under the files' locks
+ * (`filemap_msync`). The i386 table's own mmap and mmap2 are marked as it is
  * filled (`ia32_syscall_init`).
  */
 static void syscall_mm_unlock(void)
@@ -4160,7 +4161,7 @@ static void syscall_mm_unlock(void)
     static syscall_fn_t const calls[] = {
         sys_brk,           sys_mmap,     sys_mmap2,      sys_munmap, sys_mprotect,
         sys_pkey_mprotect, sys_mremap,   sys_madvise,    sys_mlock,  sys_munlock,
-        sys_mlock2,        sys_mlockall, sys_munlockall,
+        sys_mlock2,        sys_mlockall, sys_munlockall, sys_msync,
     };
     uint32_t i;
 
