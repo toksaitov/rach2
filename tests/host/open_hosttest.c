@@ -3646,6 +3646,12 @@ int vfs_enter_held(struct vfs_mount *mnt)
     return vfs_enter(mnt);
 }
 
+/** Leave the mount after a write of all it has. */
+void vfs_leave_own(struct vfs_mount *mnt)
+{
+    vfs_leave(mnt);
+}
+
 /** The same for a write of all the mount has; no unmount is in the way. */
 int vfs_enter_sync(struct vfs_mount *mnt, struct vfs_ending *end)
 {
