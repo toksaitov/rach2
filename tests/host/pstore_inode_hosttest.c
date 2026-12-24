@@ -1,6 +1,9 @@
 /* Check the inode size and saved record of a pstore file after truncation.
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c rach2/sys/lib/kstd.c
+ * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/atomic_host.c
+ * host-deps: tests/host/compat/mutex_none.c tests/host/compat/rcu_none.c
+ * host-deps: tests/host/compat/kirq_none.c
  */
 static void pstore_start(void);
 #include "pstore/inode.c"
@@ -36,17 +39,6 @@ void vfs_mount_get(struct vfs_mount *mnt)
     mnt->visits_shared.taken++;
 }
 
-/** Drop a view the failed remount of a second mount took. */
-int vfs_mount_put(struct vfs_mount *mnt)
-{
-    mnt->visits_shared.given++;
-    return mount_refs(mnt) == 0;
-}
-
-/** No row lets the shared superblock go. */
-void vfs_reap_detached(void)
-{}
-
 /** Apply the superblock flags after a successful reconfiguration. */
 int vfs_remount(struct vfs_mount *mnt, uint32_t flags, const char *options)
 {
@@ -77,7 +69,8 @@ static void option_value(void *out, const char *name, uint64_t value, enum vfs_o
     *(int *)out = same(name, "kmsg_bytes") && fmt == VFS_OPT_DEC ? (int)value : -2;
 }
 
-/** Remount the shared superblock and check its rendered dump threshold. */
+/** Remount the shared superblock, which each view counts beside the kernel's
+ * own reference, and check its rendered dump threshold. */
 static int mount_options(void)
 {
     struct vfs_mount first = {0}, second = {0};
@@ -85,7 +78,7 @@ static int mount_options(void)
 
     ok = pstore_mount(&first, NULL, 0, "kmsg_bytes=32") == 0 && kmsg_bytes == 32 &&
          pstore_mount(&second, NULL, VFS_MS_RDONLY, NULL) == 0 && first.bind_of == second.bind_of &&
-         first.bind_of->flags == VFS_MS_RDONLY && mount_refs(first.bind_of) == 2;
+         first.bind_of->flags == VFS_MS_RDONLY && mount_refs(first.bind_of) == 3;
     if (ok) {
         first.bind_of->show_options(first.bind_of, option_value, &shown);
         ok = shown == 32 && ps_remount(first.bind_of, 0, "kmsg_bytes=0,kmsg_bytes=bad") == 0 &&

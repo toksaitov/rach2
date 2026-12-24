@@ -734,17 +734,12 @@ static int mount_rdonly(struct vfs_mount *mnt)
 
 /* Reference and transient counts. */
 
-static void synth_hold(struct vfs_mount *mnt, void *node);
-
-/** Whether the holds, the puts and the attributes of the nodes of `mnt` need
- * the big lock: of a type whose reads run under it (`reads_unlocked`), but not
- * of one that looks names up beside its changes (`lookup_rcu`), nor of /dev,
- * /proc and /sys, whose nodes count their own holds. */
+/** Whether the names and the attributes of the nodes of `mnt` need the big
+ * lock: of KRFFS alone, whose nodes move under it and count no holds. Every
+ * other type counts its nodes' holds with no lock or one of its own. */
 static int nodes_big(const struct vfs_mount *mnt)
 {
-    const struct vfs_type *t = mnt->type;
-
-    return !t->reads_unlocked && !t->ops->lookup_rcu && t->ops->hold != synth_hold;
+    return type_moves(mnt->type);
 }
 
 /** Take the big lock when the nodes of `mnt` need it (`nodes_big`) and the
@@ -767,60 +762,28 @@ static void node_unlock(int big)
     }
 }
 
-/** Whether a bind whose root is `node`, shown by `mnt`, takes no hold on it:
- * the root of the file system itself, which the mount that has the file system
- * holds, and a bind counts on that mount for as long as it lives. Asked for the
- * types whose holds need the big lock, so that a copy of a namespace with
- * debugfs in it does not take it; not for KRFFS, whose nodes move. */
-static int base_keeps(const struct vfs_mount *mnt, const void *node)
-{
-    return node == vfs_mount_base(mnt)->root && nodes_big(mnt) && !type_moves(mnt->type);
-}
-
-/** Whether a caller must have the big lock to hold a node of `mnt`, and has it
- * not. A type that counts no holds, as KRFFS, asks for none. */
-static int hold_waits(const struct vfs_mount *mnt)
-{
-    return mnt->type->ops->hold && nodes_big(mnt) && !bkl_held();
-}
-
-int vfs_try_hold(const struct vfs_ref *r)
-{
-    if (!r->mnt) {
-        return 0;
-    }
-    if (hold_waits(r->mnt)) {
-        return -EAGAIN;
-    }
-    if (r->mnt->type->ops->hold) {
-        r->mnt->type->ops->hold(mount_base(r->mnt), r->node);
-    }
-    vfs_mount_get(r->mnt);
-    return 0;
-}
-
 /** One more hold on `node`, which something holds, on a type that counts
- * holds. */
+ * holds. Does not sleep. */
 static void node_hold(struct vfs_mount *mnt, void *node)
 {
-    int big;
-
     if (mnt->type->ops->hold) {
-        big = node_lock(mnt);
         mnt->type->ops->hold(mount_base(mnt), node);
-        node_unlock(big);
     }
 }
 
 /** Put a node a lookup returned, on a type that counts holds. */
 static void node_put(struct vfs_mount *mnt, void *node)
 {
-    int big;
-
     if (mnt->type->ops->put) {
-        big = node_lock(mnt);
         mnt->type->ops->put(mount_base(mnt), node);
-        node_unlock(big);
+    }
+}
+
+void vfs_desc_hold(const struct vfs_ref *r)
+{
+    if (r->mnt) {
+        node_hold(r->mnt, r->node);
+        vfs_mount_get(r->mnt);
     }
 }
 
@@ -2026,36 +1989,26 @@ static void own_cwd(struct vfs_ref *r)
     r->node = rcu_dereference(void, current_proc->fs->cwd_node);
 }
 
-/** One attempt of `own_dir_take`, which an unmount that decides may refuse: a
- * second round has the big lock when the node's hold needs it, which the first
- * finds under the record's lock, a spinlock. */
+/** One attempt of `own_dir_take`, which an unmount that decides may refuse. */
 static int own_dir_enter(struct vfs_ref *r, void (*own)(struct vfs_ref *))
 {
     struct fs_struct *fs = current_proc ? current_proc->fs : NULL;
     uint32_t flags = 0;
-    int big = 0, rc;
+    int rc;
 
-    for (;;) {
-        rcu_read_lock();
-        if (fs) {
-            flags = spin_lock_irqsave(&fs->lock);
-        }
-        own(r);
-        rc = !r->mnt ? 0 : hold_waits(r->mnt) ? -EAGAIN : vfs_enter(r->mnt);
-        if (rc == 0 && r->mnt && r->mnt->type->ops->hold) {
-            r->mnt->type->ops->hold(mount_base(r->mnt), r->node);
-        }
-        if (fs) {
-            spin_unlock_irqrestore(&fs->lock, flags);
-        }
-        rcu_read_unlock();
-        if (rc != -EAGAIN) {
-            break;
-        }
-        bkl_enter();
-        big = 1;
+    rcu_read_lock();
+    if (fs) {
+        flags = spin_lock_irqsave(&fs->lock);
     }
-    node_unlock(big);
+    own(r);
+    rc = r->mnt ? vfs_enter(r->mnt) : 0;
+    if (rc == 0 && r->mnt) {
+        node_hold(r->mnt, r->node);
+    }
+    if (fs) {
+        spin_unlock_irqrestore(&fs->lock, flags);
+    }
+    rcu_read_unlock();
     return rc;
 }
 
@@ -2063,8 +2016,8 @@ static int own_dir_enter(struct vfs_ref *r, void (*own)(struct vfs_ref *))
  * Take the root `walk_root` gives, or the directory `own_cwd` gives, by `own`,
  * into `r`, its mount entered and its node held, for `vfs_ref_release`. The two
  * words are read and the holds taken in one hold of the lock they change
- * under, and with the big lock when the hold needs it (`hold_waits`). The
- * directory keeps its mount, so a refusal is asked again under the tree lock,
+ * under. The directory keeps its mount, so a refusal is asked again under the
+ * tree lock,
  * as in `vfs_enter_held`. 0, with nothing held for a NULL mount, or -EBUSY for
  * a mount that cannot be entered. The caller does not hold the tree lock. May
  * sleep.
@@ -2100,25 +2053,15 @@ void vfs_cwd_hold(char *text, struct vfs_ref *at)
 {
     struct fs_struct *fs = current_proc->fs;
     const char *cwd;
-    uint32_t flags;
-    int big = 0, rc;
+    uint32_t flags = spin_lock_irqsave(&fs->lock);
 
-    for (;;) {
-        flags = spin_lock_irqsave(&fs->lock);
-        own_cwd(at);
-        rc = vfs_try_hold(at);
-        if (rc == 0 && text) {
-            cwd = fs_cwd(fs);
-            k_memcpy(text, cwd, k_strlen(cwd) + 1);
-        }
-        spin_unlock_irqrestore(&fs->lock, flags);
-        if (rc == 0) {
-            break;
-        }
-        bkl_enter();
-        big = 1;
+    own_cwd(at);
+    vfs_desc_hold(at);
+    if (text) {
+        cwd = fs_cwd(fs);
+        k_memcpy(text, cwd, k_strlen(cwd) + 1);
     }
-    node_unlock(big);
+    spin_unlock_irqrestore(&fs->lock, flags);
 }
 
 /** Ask for the calling thread's call to run again from its start once it
@@ -10386,8 +10329,20 @@ const struct vfs_type vfs_procfs_type = {"proc", procfs_mount,    &procfs_vops, 
                                          0,      VFS_DIRECT_NONE, proc_option,  1, 0};
 const struct vfs_type vfs_sysfs_type = {"sysfs", sysfs_mount,     &sysfs_vops,  0, 1, 1, 0, 0, 0,
                                         0,       VFS_DIRECT_NONE, sysfs_option, 1, 0};
-const struct vfs_type vfs_debugfs_type = {
-    "debugfs", debugfs_mount, &debugfs_vops, 0, 1, 0, 0, 0, 0, 0, VFS_DIRECT_NONE, 0, 0, 0};
+const struct vfs_type vfs_debugfs_type = {"debugfs",
+                                          debugfs_mount,
+                                          &debugfs_vops,
+                                          0,
+                                          1,
+                                          0,
+                                          0,
+                                          1,
+                                          1,
+                                          0,
+                                          VFS_DIRECT_NONE,
+                                          0,
+                                          VFS_ENDS_MOUNTS,
+                                          0};
 
 const struct vpath *vfs_synth_vpath(struct vfs_mount *mnt, void *node)
 {
@@ -11538,7 +11493,6 @@ static int mount_construct(struct vfs_mount *m, uint32_t flags, const char *opti
         m->bind_root = vfs_text_root;
         vfs_mount_get(m->bind_of);
         vfs_tree_unlock();
-        node_put(m, m->root); /* the constructor's hold (`base_keeps`) */
     }
     sleep_lock_give(&m->ns);
     if (rc != 0) {
@@ -12122,9 +12076,7 @@ struct vfs_mount *vfs_mount_clone(struct vfs_mount *c, struct vfs_mount *parent,
     if (covered) {
         node_hold(parent, covered);
     }
-    if (!base_keeps(c, c->root)) {
-        node_hold(c, c->root);
-    }
+    node_hold(c, c->root);
     return m;
 }
 
@@ -12711,16 +12663,6 @@ static int bind_change(const struct bind_ask *ask, int gone, int two, struct vfs
     return rc;
 }
 
-/** Let go of the source `sref` of a bind that was placed, which keeps the
- * walk's hold on the node unless its base does (`base_keeps`). */
-static void bind_leave(const struct vfs_ref *sref)
-{
-    if (base_keeps(sref->mnt, sref->node)) {
-        node_put(sref->mnt, sref->node);
-    }
-    vfs_leave(sref->mnt);
-}
-
 /**
  * Place a bind of the place `sref` holds over the one `tref` holds, both
  * walks' references taken over: the mounts below the source too with `rec`,
@@ -12789,7 +12731,7 @@ static int bind_refs(struct vfs_ref *sref, struct vfs_ref *tref, int rec,
         node_put(tref->mnt, tref->node);
     }
     vfs_leave(tref->mnt);
-    bind_leave(sref);
+    vfs_leave(sref->mnt);
     if (rc != 0) {
         vfs_reap_detached();
     }
@@ -12959,7 +12901,7 @@ static int tree_open_held(struct vfs_ref *sref, struct bind_source *src, int rec
         rc = bind_join(&ask, m);
         vfs_tree_unlock();
     }
-    bind_leave(sref);
+    vfs_leave(sref->mnt);
     if (rc != 0) {
         vfs_reap_detached();
     }
@@ -14339,11 +14281,13 @@ void vfs_pivot_done(struct pivot_old *old)
  * The end of a bind's unmount, after its operations drained and nothing
  * holds it: its root and covered node are put back and its parent, if any,
  * and base let go; the file system it showed is not written, since its base
- * still shows it. A namespace's copy of its root has no parent. The log has
- * a record of it only when its opens and releases differ: a bind is made,
- * moved and unmounted with no record, as on Linux, since a sandbox of Nix
- * makes one for each path its build depends on, over a thousand. The nodes of
- * KRFFS are let go of under the big lock, which the type counts them under.
+ * still shows it. The root goes with no lock held, since the last reference to
+ * a namespace unmounts what the namespace had. A namespace's copy of its root
+ * has no parent. The log has a record of it only when its opens and releases
+ * differ: a bind is made, moved and unmounted with no record, as on Linux,
+ * since a sandbox of Nix makes one for each path its build depends on, over a
+ * thousand. The nodes of KRFFS are let go of under the big lock, which the
+ * type counts them under.
  */
 static void unmount_bind(struct vfs_mount *m)
 {
@@ -14353,11 +14297,7 @@ static void unmount_bind(struct vfs_mount *m)
     if (big) {
         bkl_enter();
     }
-    if (!base_keeps(m, m->root)) {
-        vfs_ns_lock(m);
-        node_put(m, m->root);
-        vfs_ns_unlock(m);
-    }
+    node_put(m, m->root);
     bind_let_go(m);
     node_unlock(big);
     opens = lines_sum(m, offsetof(struct vfs_visits, opens));
@@ -14759,8 +14699,8 @@ out:
 }
 
 /** Whether the directory of `mnt` in a `fs_struct` is copied under the big
- * lock alone: its type counts its nodes' holds under that lock (`nodes_big`),
- * or, as KRFFS, counts none, and `rmdir` asks the records under it. */
+ * lock alone: KRFFS counts no holds, and its `rmdir` asks the records under
+ * that lock. */
 static int dir_big(const struct vfs_mount *mnt)
 {
     return mnt != NULL && nodes_big(mnt);
@@ -14801,8 +14741,8 @@ int vfs_dirs_copy(struct fs_struct *to, struct fs_struct *from)
         cwd.node = to->cwd_node = from->cwd_node;
         root.mnt = to->root_mnt = from->root_mnt;
         root.node = to->root_node = from->root_node;
-        (void)vfs_try_hold(&cwd);
-        (void)vfs_try_hold(&root);
+        vfs_desc_hold(&cwd);
+        vfs_desc_hold(&root);
         to->umask = from->umask;
         k_memcpy(to->cwd, from->cwd, sizeof(to->cwd));
         if (path) {

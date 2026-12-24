@@ -194,6 +194,14 @@ void set_isr_handler(uint8_t vector, isr_handler_t handler, const char *name)
     (void)name;
 }
 
+/** Nor marks it as one that runs without the big lock. */
+void isr_register_flags(uint8_t vector, isr_handler_t handler, unsigned int flags)
+{
+    (void)vector;
+    (void)handler;
+    (void)flags;
+}
+
 /** Put the ring's head and tail at `at`, the look ahead's cursor at
  * `looked`, and the `n` bytes of `s` in the ring after the head. */
 static void seed(uint32_t at, uint32_t looked, const char *s, int n)

@@ -1923,38 +1923,25 @@ static int procfs_fd_target(const fd_entry_t *e, struct vfs_ref *out, struct syn
 }
 
 /** `procfs_fd_target` of the descriptor `n` of `p`, with the object held and
- * its mount counted, or the mount alone for a name on it, under the table's
- * lock, a spinlock: a second round has the big lock when the node's hold needs
- * it (`vfs_try_hold`). -ENOENT for a process with no table. */
+ * its mount counted (`vfs_desc_hold`), or the mount alone for a name on it,
+ * under the table's lock. -ENOENT for a process with no table. */
 static int fd_target_hold(const process_t *p, int n, struct vfs_ref *out, struct synth_dir *sd)
 {
-    fd_table_t *table;
     uint32_t flags;
-    int big = 0, rc;
+    fd_table_t *table = fd_table_lock_of(p, &flags);
+    int rc;
 
-    for (;;) {
-        out->mnt = NULL;
-        table = fd_table_lock_of(p, &flags);
-        if (!table) {
-            rc = -ENOENT;
-            break;
-        }
-        rc = procfs_fd_target(n < table->cap ? fd_table_entry(table, n) : NULL, out, sd);
-        if (rc == 0) {
-            rc = vfs_try_hold(out);
-        } else if (rc == 1 && out->mnt) {
-            vfs_desc_open(out->mnt);
-        }
-        fd_table_unlock(table, flags);
-        if (rc != -EAGAIN) {
-            break;
-        }
-        bkl_enter();
-        big = 1;
+    out->mnt = NULL;
+    if (!table) {
+        return -ENOENT;
     }
-    if (big) {
-        bkl_exit();
+    rc = procfs_fd_target(n < table->cap ? fd_table_entry(table, n) : NULL, out, sd);
+    if (rc == 0) {
+        vfs_desc_hold(out);
+    } else if (rc == 1 && out->mnt) {
+        vfs_desc_open(out->mnt);
     }
+    fd_table_unlock(table, flags);
     return rc;
 }
 

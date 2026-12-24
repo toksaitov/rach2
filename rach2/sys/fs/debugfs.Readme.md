@@ -4,7 +4,7 @@ debugfs is the debug file system the kernel mounts at `/sys/kernel/debug`: a tre
 
 ## Interfaces
 
-[debugfs.h](debugfs.h) has the calls a subsystem makes, under the big kernel lock:
+[debugfs.h](debugfs.h) has the calls a subsystem makes, with or without the big kernel lock:
 
 * `debugfs_create_file(path, mode, ops, open, data)` registers a file at a path from the mount's root, such as `sync/sw_sync`, with the directories on the path that are not there yet, mode 0755. Every node is root's. An open of the file binds `ops` to the descriptor with `priv` set to `data`, then calls `open`, which may put other operations and another `priv` in their place, as `sw_sync_open` does, or refuse the open. The open may sleep, as `crc/data`'s does for the commit lock, and leaves the descriptor alone after a sleep, since the table may have moved.
 * `debugfs_create_text(path, mode, ops, data)` registers a text file, Linux's seq file with a write: `ops->show(data, buf, cap)` writes the text and returns its whole length, and is called to size it and again to fill it; a read from offset 0 makes the text anew, and later reads give the rest from the description's offset. `ops->store(data, buf, len)` takes a write from user space and may sleep; a file without it answers a write with `EINVAL`.
@@ -18,9 +18,9 @@ The kernel's own files are registered by the first mount: `sync/sw_sync`, mode 0
 
 ## Design
 
-A node is a heap record with its name, its parent, its children in the order they were made, its mode, its inode number, a count of holds, its owner, which it takes from its parent, and, for a file, its operations, its open or its text hooks, its data and its size, or, for a link, its target. The root is initially owned by root with mode 0700. A full remount updates the supplied `mode=`, `uid=` and `gid=` fields of the shared inode. Mount listings report the last full remount's options independently of chmod and chown.
+A node is a heap record with its name, its parent, its children in the order they were made, its mode, its inode number, a count of references, its owner, which it takes from its parent, and, for a file, its operations, its open or its text hooks, its data and its size, or, for a link, its target. The root is initially owned by root with mode 0700. A full remount updates the supplied `mode=`, `uid=` and `gid=` fields of the shared inode. Mount listings report the last full remount's options independently of chmod and chown.
 
-A walk's lookup and an open description each hold the node they have. A node taken out leaves its parent's list at once, so no lookup finds it, and a directory taken out answers `ENOENT` to a lookup and a listing; the record is freed by its last put. A node's inode number is the count of nodes made before it, plus one, and is never given again.
+The tree has a reference to each node in it, and a walk's lookup and an open description each have one to the node they hold. One spinlock, `tree_lock`, is over the tree and what a change of attributes stores, so the file system needs no big lock; a node is filled before it is entered, and a directory on its way is allocated outside the lock, after which the path is looked up again (`create`). A node taken out leaves its parent's list at once, so no lookup finds it, and a directory taken out answers `ENOENT` to a lookup and a listing; its last reference lets go of its owner and frees the record a grace period later, since a walk may find a node and hold nothing (`dfs_lookup_rcu`). A node's inode number is the count of nodes made before it, plus one, and is never given again.
 
 The walk enters debugfs from `/sys`: `/sys` is synthetic and takes the rest of a path in one call, so no node of it can be covered, and debugfs is a nameless mount entered by the names `kernel/debug` from `/sys`'s root, whose `..` is `/sys/kernel` ([vfs.Readme.md](vfs.Readme.md)). It is permanent mount 7, made at boot with `nosuid`, `nodev` and `noexec`, as Linux systems mount it.
 

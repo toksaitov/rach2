@@ -602,7 +602,8 @@ static const struct vfs_mount *file_type_mount(const fd_entry_t *e);
  * has it or by a holder of one (`socket_ref`); of an object
  * marked unlocked (`file_ops_unlocked`) but an end of a FIFO of the KRFFS root,
  * which may be an orphan's last holder; of one whose `close` alone is
- * (FILE_OPS_ENDS_UNLOCKED), and of one with none, as /dev/null; of a file or
+ * (FILE_OPS_ENDS_UNLOCKED), and of one with none, as /dev/null; of the
+ * console, which releases nothing; of a file or
  * directory of a type that sets `ends_unlocked`; and of a synthetic directory
  * or node, whose record frees itself. The end of the description judges what
  * it holds itself (`fd_ofd_unref`). It takes no lock.
@@ -620,8 +621,8 @@ static int fd_ends_unlocked(const fd_entry_t *e)
     if (e->ops) {
         return !e->ops->close || (e->ops->flags & FILE_OPS_ENDS_UNLOCKED) || file_ops_unlocked(e);
     }
-    return e->type == FD_TYPE_SYNTH_DIR || e->type == FD_TYPE_SYNTH_PATH ||
-           (m && vfs_mount_base(m)->type->ends_unlocked);
+    return e->type == FD_TYPE_CONSOLE || e->type == FD_TYPE_SYNTH_DIR ||
+           e->type == FD_TYPE_SYNTH_PATH || (m && vfs_mount_base(m)->type->ends_unlocked);
 }
 
 /** The big lock is taken as `fd_teardown` takes it: a description that
@@ -7935,12 +7936,21 @@ static int32_t open_install_unlocked(int fd, const char *name, int flags, struct
     return fd;
 }
 
+/** Whether an open of a regular file of `type` gives its descriptor operations
+ * of its own, which the full open binds (`open_install`, `open_special`): a
+ * message queue's, a debugfs file's and a namespace's. */
+static int type_binds_opens(const struct vfs_type *type)
+{
+    return type == &vfs_mqueue_type || type == &vfs_debugfs_type || type == &vfs_nsfs_type;
+}
+
 /**
  * Check the existing node `ref` for a cached open and return its attributes
- * in `st`. The full open handles special nodes, writes on other types, O_CREAT
- * without a recorded entry, and O_TRUNC without write access. Return
- * CALL_LOCKED for those, or the usual open checks' result, before which O_CREAT
- * is judged by the directory that the walk noted in `seen`
+ * in `st`. The full open handles special nodes, files that bind their opens
+ * (`type_binds_opens`), writes on other types, O_CREAT without a recorded
+ * entry, and O_TRUNC without write access. Return CALL_LOCKED for those, or
+ * the usual open checks' result, before which O_CREAT is judged by the
+ * directory that the walk noted in `seen`
  * (`may_create_in_sticky`). The caller holds `ref` and `entry`.
  */
 static int open_cached_check(const struct vfs_ref *ref, const struct vfs_name *entry, int flags,
@@ -7955,7 +7965,7 @@ static int open_cached_check(const struct vfs_ref *ref, const struct vfs_name *e
         ((flags & O_TRUNC) && acc == 0) || vfs_getattr(ref->mnt, ref->node, st) != 0 ||
         ((st->mode & S_IFMT) != S_IFREG &&
          ((st->mode & S_IFMT) != S_IFDIR || acc != 0 || create)) ||
-        (create && !entry)) {
+        ((st->mode & S_IFMT) == S_IFREG && type_binds_opens(type)) || (create && !entry)) {
         return CALL_LOCKED;
     }
     rc = create ? may_create_in_sticky(ref, seen->dir_mode, seen->dir_uid) : 0;
@@ -8397,6 +8407,7 @@ static int32_t open_new_in(struct name_walk *w, int *fd, int flags, uint32_t mod
     int32_t rc;
 
     if (w->end || name_opens_locked(path_name(w->text)) ||
+        type_binds_opens(vfs_mount_base(w->dir.mnt)->type) ||
         vfs_leaf_named(w->dir.mnt, w->dir.node, w->leaf)) {
         return CALL_LOCKED;
     }
@@ -9237,7 +9248,8 @@ long sys_openat2(isr_params_t *params)
 }
 
 /**
- * A socket of the network has no operations, and its calls and its release ask
+ * The console has no operations and needs no lock but its terminal's (tty.h). A
+ * socket of the network has none either, and its calls and its release ask
  * `fd_net_unlocked`; a description that names a file is released by a file
  * system, but an end of a FIFO, which names the FIFO's file, moves bytes in its
  * pipe alone; and an operation that moves the description's offset
@@ -9252,6 +9264,9 @@ long sys_openat2(isr_params_t *params)
  */
 int file_ops_unlocked(const fd_entry_t *e)
 {
+    if (e && e->type == FD_TYPE_CONSOLE) {
+        return 1;
+    }
     if (!e || !e->ops || !(e->ops->flags & FILE_OPS_UNLOCKED) || e->type == FD_TYPE_SOCKET ||
         ops_offset_moves(e)) {
         return 0;
@@ -9261,14 +9276,14 @@ int file_ops_unlocked(const fd_entry_t *e)
 
 int file_seek_unlocked(const fd_entry_t *e)
 {
-    return file_ops_unlocked(e) && e->ops->llseek;
+    return file_ops_unlocked(e) && e->ops && e->ops->llseek;
 }
 
 /** A stream of the network answers from the word its last change stored, and
- * any other socket of it from words of its own (`socket_poll`). What
- * has no poll of its own and is neither a socket nor the console, a file or a
- * directory above all, is always ready (`poll_fd`), and the answer reads
- * nothing but the entry. */
+ * any other socket of it from words of its own (`socket_poll`), and the
+ * console under its terminal's lock (`tty_poll`). Anything else with no poll of
+ * its own, a file or a directory above all, is always ready (`poll_fd`), and
+ * the answer reads nothing but the entry. */
 int file_poll_unlocked(const fd_entry_t *e)
 {
     if (!e) {
@@ -9280,17 +9295,18 @@ int file_poll_unlocked(const fd_entry_t *e)
     if (e->type == FD_TYPE_SOCKET) {
         return fd_net_unlocked(e);
     }
-    return e->type != FD_TYPE_CONSOLE;
+    return 1;
 }
 
 /**
  * An ioctl touches the held device, not its retained inode or offset.
  * Its FILE_OPS_UNLOCKED dispatcher takes any lock its request needs,
- * as Linux's unlocked_ioctl does even for a file-system device node.
+ * as Linux's unlocked_ioctl does even for a file-system device node. The
+ * console's requests do the same.
  */
 int file_ioctl_unlocked(const fd_entry_t *e)
 {
-    return e && e->ops && (e->ops->flags & FILE_OPS_UNLOCKED);
+    return e && (e->type == FD_TYPE_CONSOLE || (e->ops && (e->ops->flags & FILE_OPS_UNLOCKED)));
 }
 
 /** The mount of the regular file or directory of a mounted type that

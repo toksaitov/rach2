@@ -469,30 +469,19 @@ int proc_root_name_of(const struct process *p, char *buf, uint32_t cap)
 int proc_dir_hold(const struct process *p, int root, struct vfs_ref *out)
 {
     struct fs_struct *fs;
-    uint32_t flags;
-    int big = 0, rc;
+    uint32_t flags = task_lock(p);
+    int rc = -ENOENT;
 
-    for (;;) {
-        flags = task_lock(p);
-        fs = p->fs;
-        rc = -ENOENT;
-        if (fs) {
-            spin_lock(&fs->lock);
-            out->mnt = root ? fs->root_mnt : fs->cwd_mnt;
-            out->node = root ? fs->root_node : fs->cwd_node;
-            rc = vfs_try_hold(out);
-            spin_unlock(&fs->lock);
-        }
-        task_unlock(p, flags);
-        if (rc != -EAGAIN) {
-            break;
-        }
-        bkl_enter();
-        big = 1;
+    fs = p->fs;
+    if (fs) {
+        spin_lock(&fs->lock);
+        out->mnt = root ? fs->root_mnt : fs->cwd_mnt;
+        out->node = root ? fs->root_node : fs->cwd_node;
+        vfs_desc_hold(out);
+        spin_unlock(&fs->lock);
+        rc = 0;
     }
-    if (big) {
-        bkl_exit();
-    }
+    task_unlock(p, flags);
     return rc;
 }
 
