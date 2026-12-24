@@ -233,7 +233,7 @@ static uint32_t ring_write(const uint8_t *data, uint32_t count)
  * context with no spinlock held, as Linux's PCM operations hold the
  * runtime's buffer_mutex (sound/core/pcm_native.c:715 of 6.12), so that no
  * operation runs in the middle of the service (hda_service_thread). It is
- * the lock order's row 8.
+ * the lock order's row 7.
  */
 static struct spinlock stream_lock = SPINLOCK_INIT_NAMED("hda_stream");
 static struct mutex stream_mutex;

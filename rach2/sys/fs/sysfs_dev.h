@@ -42,7 +42,7 @@ void sysfs_dev_sync(void);
 
 /** Have kueventd make a pass, since a device came, went, or changed its name
  * or size. Whoever changes one of the tables above calls it after the change,
- * for nothing else brings a pass. Any context, under no lock of row 12 of the
+ * for nothing else brings a pass. Any context, under no lock of row 11 of the
  * order or later (proc/Readme.md). */
 void sysfs_dev_kick(void);
 
