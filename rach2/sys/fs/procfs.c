@@ -4286,11 +4286,14 @@ static void proc_file_target(struct procfs_text *t, const fd_entry_t *e)
         return;
     }
     if (pf->origin_file == SYNTH_SYS_UEVENT) {
-        char where[64];
+        char where[256];
         int node = pf->origin_task >> 8;
 
         synth_sys_path(node, pf->origin_pid, where, (int)sizeof(where));
         ap_str(t, where);
+        if (node == SYSFS_REG) {
+            return; /* the path of the table's file itself */
+        }
         ap_ch(t, '/');
         ap_str(t, sysfs_attr(node, pf->origin_task & 255) ? sysfs_attr(node, pf->origin_task & 255)
                                                           : "uevent");
