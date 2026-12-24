@@ -40,8 +40,8 @@ They had the lock for some 2 ms in all, 1.6 of it in `bpf`. The 394 holds of `cl
 | a run of a program | a read section, on every processor at once | **under that spinlock** |
 
 * **The chain of a filter needs no lock to be read by its own thread.** What another thread gives it, by a TSYNC, holds the chain that it had.
-* **The spinlock of the maps is older than this step.** It is held with interrupts off for one run or one look at one map. A lock for each map would need the programs to run in a read section first, and the hash to be read beside a change, which its move of the last entry into the gap does not allow. The systems here load some ten programs, none on the path of every packet; it is a task for the day that changes.
-* **A change of a map and the look it rests on are one hold now.** The look had been the big lock's and the change the spinlock's. An update of a trie makes its two nodes before it takes the lock, as Linux does, so without memory it is ENOMEM where it could have been EEXIST.
+* **The spinlock of the maps is older than this step.** It is held with interrupts off for one run or one look at one map. A lock for each map would need the programs to run in a read section first, and the hash to be read beside a change, which its move of the last entry into the gap does not allow. No program has been seen to wait for it, and none was looked for.
+* **A change of a map and the look it rests on are one hold now.** The look had been the big lock's and the change the spinlock's. An update of a trie makes the nodes it may need before it takes the lock, so without memory it is ENOMEM where it could have been EEXIST, as in Linux, which makes the first of the two there.
 * **An attachment, a detachment and a query find the group, judge it and change or read it in one hold of `cgroup_mutex`.** The answer of a query is copied out after it.
 
 ## The races
