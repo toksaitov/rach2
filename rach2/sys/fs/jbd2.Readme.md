@@ -1,6 +1,6 @@
 # The journal
 
-ext3 and ext4 write each change of their metadata to a journal, a file of the volume, before they write it to its place, so that a machine that lost power finds either all of a change or none. The format is that of Linux's jbd2. `jbd2_tx.c` and `jbd2_revoke.c` join the changes of a mounted volume into transactions. `jbd2_recover.c` replays such a journal at a mount: it finds the whole transactions in the log, copies their blocks to their places and marks the log empty. `crc32c.c` is the checksum the journal and ext4's metadata carry.
+ext3 and ext4 write each change of their metadata to a journal, a file of the volume, before they write it to its place, so that a machine that lost power finds either all of a change or none. The format is that of Linux's jbd2. `jbd2_tx.c` and `jbd2_revoke.c` join the changes of a mounted volume into transactions. `jbd2_commit.c` writes each transaction to the log, and `jbd2_checkpoint.c` brings its blocks to their places and gives its room in the log back. `jbd2_recover.c` replays such a journal at a mount: it finds the whole transactions in the log, copies their blocks to their places and marks the log empty. `crc32c.c` is the checksum the journal and ext4's metadata carry.
 
 ## Interfaces
 
@@ -15,6 +15,15 @@ ext3 and ext4 write each change of their metadata to a journal, a file of the vo
 5. `jbd2_stop` closes the handle. With `sync` set it asks for the commit and waits for nothing.
 
 A call whose work has no bound asks for more with `jbd2_extend`, which gives it at once or refuses. When it is refused, the call brings the volume to a point where it is whole, closes its handle and opens the next.
+
+The one who mounts the volume does the rest:
+
+* `jbd2_open` begins the journal, which a replay has left empty. It writes nothing. The volume's `needs_recovery` is on the disk before the first handle opens.
+* `jbd2_commit_ask` asks for the commit of a transaction, `jbd2_commit_wait` waits for it, and `jbd2_sync` commits all that has changed.
+* `jbd2_abort` stops the journal after an error.
+* `jbd2_close` commits, brings every block to its place and leaves an empty log. When it returns 0, `needs_recovery` may go.
+
+The journal calls back through `struct jbd2_ops`: for the data of files before a commit, for each transaction that is on the medium, whose freed blocks may then be given out again, and for an abort.
 
 `jbd2_tx_close`, `jbd2_tx_bytes`, `jbd2_tx_done`, `jbd2_tx_placed` and `jbd2_tx_drop` are for the commit and the checkpoint, and so is `jbd2_revoke_list`.
 
@@ -70,6 +79,52 @@ A release of a long file changes more than one transaction holds. It runs in a h
 
 Each handle counts the blocks and revokes it has left. One that asks past them is refused with `-ENOSPC` and named in the kernel's log. A block changed without leave is a worse fault, since a commit may have been copying it: its bytes are dropped and the journal is aborted. A kernel built for the tests stops at either, so that the first call at fault is found.
 
+### The commit
+
+A journal has a thread (`thread_serve`), which commits the running transaction 5 seconds after its first handle, when somebody asks, and when it has no room left for the next handle. The order of a commit is what makes it whole or absent:
+
+1. The transaction is closed, and takes its blocks of the log.
+2. The data of its files goes to the disk (`ops->data`).
+3. The revokes, the descriptors and the copies of the blocks go to the log, in any order.
+4. A flush, then the commit block, then another flush. Without the first flush a disk may keep the commit block and lose a copy. Without the second the commit would be answered for and could still be lost.
+5. `ops->committed` is called, and those who wait are woken.
+
+The log's blocks go past the buffer cache, in runs of up to 256 KiB from pages set aside when the journal was opened, so a commit asks for no memory. A descriptor is known only when all of its blocks have been copied, since a tag carries the checksum of its copy. It goes out in the same run when that has not left yet, and by itself otherwise.
+
+The first commit after an empty log also writes the superblock, with the start of the log, before the transaction's blocks, and the flush of step 4 covers it. If the power is lost before that flush, the log is empty or begins with a transaction that has no commit block, and either is right.
+
+The journal's superblock decides the format: tags of 32 or 64 bits, checksums of version 2 or 3 in every record, or the older checksum in the commit block alone. `jbd2_open` turns on revokes, 64 bits on a volume that needs them, and version 3 on a volume whose metadata has checksums, as Linux does. A journal of version 1 becomes one of version 2 with the first commit.
+
+### The checkpoint
+
+A transaction keeps its blocks of the log until all it changed is in place. The cache writes most of them on its own, with the rest of what is dirty. The thread writes what is left when the log has less than half of its room free, or when `jbd2_start` waits for some:
+
+1. The blocks go to their places, in rising order, but for those that a younger transaction has changed again and keeps.
+2. A flush. Otherwise the log could lose its copy of a block that the disk had not kept yet.
+3. The superblock, with the oldest transaction that is still needed as the start of the log.
+4. Another flush, and only then the room is free. Otherwise a new commit could write over a transaction that the superblock on the medium still names, and a replay would end there, before all that came later.
+
+The cache reports each write by `jbd2_wrote`, with the version of the bytes it wrote. A write that began before a younger commit names an older version and marks nothing. A transaction with nothing left to place, behind one that waits, gives its record back at once and leaves its part of the log to that one.
+
+When a block that the running transaction has changed again is all that holds the room, the thread commits that transaction and tries once more.
+
+### Where no thread runs
+
+The kernel's works run only once the first program has started, and no longer when the scheduler is off. Whoever waits for the journal there makes the thread's turn himself (`jbd2_turn_here`). When the scheduler went off while the thread stood in the middle of a turn, or while a handle was open, nobody can end that, and the journal is aborted.
+
+While it commits, the thread counts as the holder of a file's lock (`file_locks` in `process.h`). When it needs a buffer, the cache then does not write back a volume whose file is on this one, since that write would open a handle here and wait for the thread.
+
+### An abort
+
+A write or a flush that fails, in the log, of a file's data or in a checkpoint, aborts the journal. Linux goes on after a failed write of data unless told otherwise. Here the commit would name a block that holds another file's old bytes.
+
+* No handle opens, no change is given leave, and no transaction commits.
+* The cache writes nothing of the volume to its place any more (`bcache_halt_writes`).
+* The log's start stays, so that the next mount replays what was committed.
+* Everybody who waits wakes with the error.
+
+`jbd2_abort` waits for nothing, since it may be called inside a handle or by the cache in the middle of a write. The thread then writes the error into the journal's superblock, where the next mount and `e2fsck` find it.
+
 ### The order of the locks
 
 A file's or directory's own lock, the handle, the locks of groups and of the superblock, a held buffer, the cache's locks, `j->lock`. A program that held a handle and wanted a file's lock could wait for one that holds the file and waits for room, which waits for the commit, which waits for the first program's handle.
@@ -123,12 +178,16 @@ The tables are pages of 4 KiB under two levels of pages of pointers, since a ker
 
 ## Limits
 
-* No journal is opened for writing yet: `jbd2_open` answers `-EOPNOTSUPP`, and the cache does the same when it is given a journal.
+* No mount opens a journal for writing yet.
+* `jbd2_open` refuses blocks of more than 4 KiB, a page.
+* The checkpoint writes one buffer at a time and waits for each. What the cache has written on its own goes in runs.
 * A journal with fast commits or asynchronous ones, with features it does not know or with more than one volume is refused whole, with the reason named, and nothing is written.
 * A journal on another device is not looked for.
 
 ## Tests
 
 `tests/host/jbd2_tx_hosttest.c` runs the handles and the revokes over a cache, a disk and a log of its own, and cuts the power at every write.
+
+`tests/host/jbd2_commit_hosttest.c` runs the commit and the checkpoint over the real handles and the real replay on volumes that `mke2fs` made, and loses the power at each write and each flush.
 
 `tests/host/jbd2_recover_hosttest.c` holds the replay against a model, against a disk that loses power or fails, and against `e2fsck`, and is the replay program that `tests/system/ext4/cuts.py` holds against `e2fsprogs` and Linux on volumes whose power was cut under Linux; `tests/fuzz/jbd2_recover_fuzz.c` gives it logs made to hurt. [The host tests' Readme](../../../tests/host/Readme.md) and [the fuzzers'](../../../tests/fuzz/Readme.md) say what each covers.
