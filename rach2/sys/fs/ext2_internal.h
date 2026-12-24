@@ -27,34 +27,31 @@
  * brought in with the locks let go, or, when the caller holds a file lock of
  * its own, ends the call short (`user_refault`).
  *
- * The nodes in memory have locks of their own, as Linux's inodes do: the
- * list and the hash `em->table_lock`, and each node's state and last hold its
+ * The nodes in memory have locks of their own, as Linux's inodes do: the list
+ * and the hash `em->table_lock`, and each node's state and last hold its
  * `state_lock`; an inode is found, held, loaded, ended and freed under them
- * and without the big lock (`ext2_node_for`, `ext2_put`).
+ * (`ext2_node_for`, `ext2_put`).
  *
- * Nothing here takes the big lock. A mount's flags and `write_error` are the
- * VFS's and change by its calls (`vfs_mount_stop`), the record of a removed
- * file's shared mappings has a lock of its own (`ext2_put`), and so have the
- * cache's writes (bcache.h). A reader may run without it:
+ * A mount's flags and `write_error` are the VFS's and change by its calls
+ * (`vfs_mount_stop`), the record of a removed file's shared mappings has a lock
+ * of its own (`ext2_put`), and so have the cache's writes (bcache.h). A reader,
  * `lookup`, `read`, `readdir`, `getattr`, `open`, `release`, `hold` and `put`
- * of a node the caller holds (the type sets `reads_unlocked`), which sees a
- * change of the mode, the owner and the group whole (`ext2_node_rights_set`).
- * So may a writer of a regular file's data, `write`, `truncate`, `fallocate`,
- * `fsync` and `fdatasync`, and a change of any file's attributes, `setattr`
- * (the type sets `writes_unlocked`), under the file's node lock as Linux's
+ * of a node the caller holds, sees a change of the mode, the owner and the
+ * group whole (`ext2_node_rights_set`). A writer of a regular file's data,
+ * `write`, `truncate`, `fallocate`, `fsync` and `fdatasync`, and a change of
+ * any file's attributes, `setattr`, run under the file's node lock as Linux's
  * ext2 writes under the inode's `i_rwsem`, with the batch's, the groups' and
- * the superblock's locks for what they share with other files. A reader
- * holds its node's lock, which every writer of the node's blocks holds too,
- * and reads the batch's images under `wb->lock`, in the step that finds
- * them.
+ * the superblock's locks for what they share with other files. A reader holds
+ * its node's lock, which every writer of the node's blocks holds too, and reads
+ * the batch's images under `wb->lock`, in the step that finds them.
  *
- * The operations on names, create, mknod, unlink, mkdir, rmdir, link,
- * symlink and rename, let the big lock go once admitted (`names_begin` in
- * ext2.c) and run under the directories' locks the VFS took, as a writer of
- * a file's data runs under its node's. They search, decide and write under
- * those locks and the groups', and make, find and end inodes under the node
- * table's. The walk of `..` entries in `is_below` reads each block from a
- * buffer it holds, as each write copies into one.
+ * The operations on names, create, mknod, unlink, mkdir, rmdir, link, symlink
+ * and rename, are admitted by `names_begin` (ext2.c) and run under the
+ * directories' locks the VFS took, as a writer of a file's data runs under its
+ * node's. They search, decide and write under those locks and the groups', and
+ * make, find and end inodes under the node table's. The walk of `..` entries in
+ * `is_below` reads each block from a buffer it holds, as each write copies into
+ * one.
  *
  * The node locks, `em->batch`, the groups' locks and `em->super` count in
  * their holder's `file_locks` (process.h), so that reclaim under any of them
@@ -440,8 +437,9 @@ struct ext2_dir_handle {
 #define EXT2_WB_BYTES       (1024u * 1024u)
 /* What a process writes before em_balance asks it to write back. */
 #define EXT2_BALANCE_SHARE  (1024u * 1024u)
-/* The blocks a write or a drain handles between two offers of the big lock:
- * at some 58 us a block, the 15 ms of a whole batch becomes about 1 ms. */
+/* The blocks a write or a drain handles between two offers of the processor
+ * (`sched_service_point`): at some 58 us a block, the 15 ms of a whole batch
+ * becomes about 1 ms. */
 #define EXT2_SERVICE_BLOCKS 16u
 #define EXT2_WB_DATA        256
 #define EXT2_WB_META        32

@@ -188,8 +188,8 @@ int ext2_node_hold_live(struct ext2_node *n)
  * lock must see whole (`node_size`, `ext2_walk_attrs`): `n->seq` is odd until
  * `node_seq_end`, as Linux's `i_size_write` keeps a sequence around the size of
  * a 32-bit kernel (include/linux/fs.h:976-981). Interrupts stay off while the
- * count is odd: an interrupt waiting for the big lock must not stop a writer
- * whose reader holds that lock. The interrupt state, for `node_seq_end`.
+ * count is odd, since a reader spins until it is even. The interrupt state, for
+ * `node_seq_end`.
  */
 static uint32_t node_seq_begin(struct ext2_node *n)
 {
@@ -818,17 +818,15 @@ static int em_admit(struct ext2_mount *em)
  * caller checks once admitted whether the mount is still writable, since
  * the remount it waited for may have made it read-only.
  *
- * It may hold node locks while it waits, so an admitted writer takes no
- * lock beyond those it held when it was admitted, but a dying inode's and
- * that of an inode it makes, which it has before another can find the inode
- * (`inode_new` in ext2_dir.c): the remount waits for every admitted writer,
- * and one that slept on a lock held by a writer that waits here would never
- * end. A change of one file, which not every caller locks, is admitted by
- * `em_enter_node`, and so is the store of a last close (`node_closed_store`),
- * which a caller with a file lock leaves for later: an admitted writer puts a
- * node only while it holds such a lock.
- * The count and the gate change under `em->admit_lock`, since a writer of a
- * file's data comes without the big lock.
+ * It may hold node locks while it waits, so an admitted writer takes no lock
+ * beyond those it held when it was admitted, but a dying inode's and that of an
+ * inode it makes, which it has before another can find the inode (`inode_new`
+ * in ext2_dir.c): the remount waits for every admitted writer, and one that
+ * slept on a lock held by a writer that waits here would never end. A change of
+ * one file, which not every caller locks, is admitted by `em_enter_node`, and
+ * so is the store of a last close (`node_closed_store`), which a caller with a
+ * file lock leaves for later: an admitted writer puts a node only while it
+ * holds such a lock. The count and the gate change under `em->admit_lock`.
  */
 static void em_enter(struct ext2_mount *em)
 {
@@ -1812,18 +1810,17 @@ static struct ext2_node *node_join(struct ext2_mount *em, struct ext2_node *n, i
 }
 
 /**
- * The node for inode `ino`, held once more if the mount has it in memory
- * and loaded into a new record otherwise; NULL with `*rc` set, -ENOMEM when
- * the heap has no room, -ESTALE for a freed inode (`inode_load`,
- * `node_outlive`), which the caller reports when it read the number under
- * its directory's lock (`ext2_stale`), or the load's -errno. The record is
- * published N_LOADING before the load, which sleeps in the cache, so that a
- * second lookup meanwhile waits for it and does not make another; a node on
- * its way out is waited for, and the inode then looked up anew, but for a
- * linked one left on `em->reap` to be stored, which is taken back
- * (`node_revive`). The caller may hold node locks: the load holds none, and a
- * node that dies holds none it needs. It needs no big lock and holds no
- * spinlock.
+ * The node for inode `ino`, held once more if the mount has it in memory and
+ * loaded into a new record otherwise; NULL with `*rc` set, -ENOMEM when the
+ * heap has no room, -ESTALE for a freed inode (`inode_load`, `node_outlive`),
+ * which the caller reports when it read the number under its directory's lock
+ * (`ext2_stale`), or the load's -errno. The record is published N_LOADING
+ * before the load, which sleeps in the cache, so that a second lookup meanwhile
+ * waits for it and does not make another; a node on its way out is waited for,
+ * and the inode then looked up anew, but for a linked one left on `em->reap` to
+ * be stored, which is taken back (`node_revive`). The caller may hold node
+ * locks: the load holds none, and a node that dies holds none it needs. The
+ * caller holds no spinlock.
  *
  * The walk gate's WALK_GATE_LOAD comes once the record for a cold inode is
  * made and before it is published, where a test may stop a lookup in the
@@ -3328,8 +3325,8 @@ static int table_listed(const struct ext2_node *m)
 
 /**
  * Whether the table block `blk` may name a block tagged `owner`, a data or
- * pointer block of inode `owner` (`ext2_write_owned`): 0 when that inode is
- * not in it. BCACHE_NAMES_NEW when the device may lack the block: its node has
+ * pointer block of inode `owner` (`ext2_write_owned`): 0 when that inode is not
+ * in it. BCACHE_NAMES_NEW when the device may lack the block: its node has
  * allocated or freed since its blocks were last written, by the test
  * `table_unsynced` makes, or, while a list was lost, is not in memory, had its
  * last close (`closed`) or was loaded again since (`lost_list`). The cache
@@ -3337,10 +3334,10 @@ static int table_listed(const struct ext2_node *m)
  * dirtied before it. BCACHE_NAMES_OLD otherwise: a block a file overwrote in
  * place is named on the device already, and one an `fsync` took off the list
  * has been written, but perhaps not flushed, which the cache knows. Runs under
- * the cache's walks, under its write lock or its spinlock and with or without
- * the big lock, so it looks the node up under `em->table_lock`, under which a
- * node leaves the hash before it is freed (`node_drop`), reads its lists under
- * `em->share_lock` inside it, and sleeps nowhere.
+ * the cache's walks, under its write lock or its spinlock, so it looks the node
+ * up under `em->table_lock`, under which a node leaves the hash before it is
+ * freed (`node_drop`), reads its lists under `em->share_lock` inside it, and
+ * sleeps nowhere.
  */
 static int table_names(void *arg, uint64_t blk, uint64_t owner)
 {
@@ -3634,39 +3631,36 @@ void ext2_node_share_group(struct ext2_mount *em, struct ext2_node *n, uint32_t 
 }
 
 /**
- * Copy `len` bytes from `src`, or zeros for NULL, to byte offset `off` of
- * the volume, written the way `sync` says (WRITE_THROUGH and the rest), or
- * left dirty with 0, tagged as a block of inode `owner` alone when that is
- * nonzero (`bcache_dirty_owned`), for a data or pointer block of a file,
- * and as shared otherwise, which clears a tag a freed block kept. A pointer
- * block that gains a pointer has its level added to `sync`
- * (`WRITE_LEVEL`), so that it is not written before what it names. A
- * whole block is not read first, since nothing of it survives. A block the
- * file-write batch has an image of gets the bytes in its image too, in the
- * same step as the buffer, so that the drain, which copies the image over
- * the cache's block, keeps them: an inode stored into a table block the
- * batch holds, a bit beside the batch's reservations, a descriptor or the
- * superblock's counts. The buffer is held across both copies, as the
- * batch holds it to list an image and the drain to copy one over the
- * block, so a reader that holds the buffer or copies under the batch's
- * spinlock sees each write whole; the cache's write lock keeps the marks
- * and writes (bcache.h), so the caller needs no big lock. A block of an
- * inode table, or of a directory's entries or a symlink's target, waits
- * from the change on for the orders the caller's operation keeps
- * (`bcache_change`, `bcache_order_after`), a failure of which is -ENOMEM
- * before a byte changes; and a directory's block is marked as entries
- * (`bcache_dirty_entry`), which only an order waits for. This is the
- * write funnel: a mount that does not write (`ext2_writes`), read-only
- * outside the check and the opening of a writable mount or remount, or
- * failed, writes nothing: -EROFS, logged as `ext2: write refused: the mount
- * is read-only: block B`. A part of a block the cache lacks is read first,
- * the only read a write makes, under the kind `sync` names (`WRITE_KIND`):
- * a failed read is logged and reported as the read primitive's of that kind
- * is (`read_failed`), and -EIO. Its zone was checked by the read of the
- * same block that gave the caller what it writes. A cache with no buffer to
- * give is waited for (`ext2_cache_get`), so that memory short fails no
- * write, and is -ENOMEM, unreported, only for a caller that may not sleep.
- * 0, or -errno.
+ * Copy `len` bytes from `src`, or zeros for NULL, to byte offset `off` of the
+ * volume, written the way `sync` says (WRITE_THROUGH and the rest), or left
+ * dirty with 0, tagged as a block of inode `owner` alone when that is nonzero
+ * (`bcache_dirty_owned`), for a data or pointer block of a file, and as shared
+ * otherwise, which clears a tag a freed block kept. A pointer block that gains
+ * a pointer has its level added to `sync` (`WRITE_LEVEL`), so that it is not
+ * written before what it names. A whole block is not read first, since nothing
+ * of it survives. A block the file-write batch has an image of gets the bytes
+ * in its image too, in the same step as the buffer, so that the drain, which
+ * copies the image over the cache's block, keeps them: an inode stored into a
+ * table block the batch holds, a bit beside the batch's reservations, a
+ * descriptor or the superblock's counts. The buffer is held across both copies,
+ * as the batch holds it to list an image and the drain to copy one over the
+ * block, so a reader that holds the buffer or copies under the batch's spinlock
+ * sees each write whole; the cache's write lock keeps the marks and writes
+ * (bcache.h). A block of an inode table, or of a directory's entries or a
+ * symlink's target, waits from the change on for the orders the caller's
+ * operation keeps (`bcache_change`, `bcache_order_after`), a failure of which
+ * is -ENOMEM before a byte changes; and a directory's block is marked as
+ * entries (`bcache_dirty_entry`), which only an order waits for. This is the
+ * write funnel: a mount that does not write (`ext2_writes`), read-only outside
+ * the check and the opening of a writable mount or remount, or failed, writes
+ * nothing: -EROFS, logged as `ext2: write refused: the mount is read-only:
+ * block B`. A part of a block the cache lacks is read first, the only read a
+ * write makes, under the kind `sync` names (`WRITE_KIND`): a failed read is
+ * logged and reported as the read primitive's of that kind is (`read_failed`),
+ * and -EIO. Its zone was checked by the read of the same block that gave the
+ * caller what it writes. A cache with no buffer to give is waited for
+ * (`ext2_cache_get`), so that memory short fails no write, and is -ENOMEM,
+ * unreported, only for a caller that may not sleep. 0, or -errno.
  */
 /**
  * Write through or mark dirty the held buffer `b`, just changed by
@@ -4068,21 +4062,20 @@ static int inode_write(struct ext2_mount *em, struct ext2_node *n, int fresh, in
  * slot the encoder covers. A regular file of 2 GiB or more sets `large_file`
  * first.
  *
- * An inode the file-write batch holds stays in the node on a mount that
- * writes back (`ext2_writeback_keeps`): its pointers may name blocks the batch
- * has not put in the cache yet, and the table block in the cache goes to the
- * device with any neighbour's sync. The drain encodes the node. A strict
- * mount drains the batch before any store but the batch's own
- * (`ext2_assert_writable`). A table block that cannot be read is reported
- * to the mount's policy, as for a load (READ_SLOT), whether the read or the
- * write meets it (`ext2_write_owned`). A change of a field but the
- * times sets `n->dirty_meta` after the store, even on error so a retry
- * covers any dirty buffer left by the failed write. The
- * superblock is listed among `n`'s shared blocks when `large_file` is set
- * for it. The caller holds `n`'s lock, or has `n` alone, a new inode or one
- * freed at its last put; that keeps the slot's bytes and the batch's hold
- * on `n` from changing under the read, the batch test and the write, so it
- * needs no big lock. 0, or -errno.
+ * An inode the file-write batch holds stays in the node on a mount that writes
+ * back (`ext2_writeback_keeps`): its pointers may name blocks the batch has not
+ * put in the cache yet, and the table block in the cache goes to the device
+ * with any neighbour's sync. The drain encodes the node. A strict mount drains
+ * the batch before any store but the batch's own (`ext2_assert_writable`). A
+ * table block that cannot be read is reported to the mount's policy, as for a
+ * load (READ_SLOT), whether the read or the write meets it
+ * (`ext2_write_owned`). A change of a field but the times sets `n->dirty_meta`
+ * after the store, even on error so a retry covers any dirty buffer left by the
+ * failed write. The superblock is listed among `n`'s shared blocks when
+ * `large_file` is set for it. The caller holds `n`'s lock, or has `n` alone, a
+ * new inode or one freed at its last put; that keeps the slot's bytes and the
+ * batch's hold on `n` from changing under the read, the batch test and the
+ * write. 0, or -errno.
  *
  * The node's mark (EXT2_MARKED of `n->unstored`) is copied and traded for
  * EXT2_STORING before the encode, as Linux clears an inode's dirty bits
@@ -4791,42 +4784,27 @@ static void em_finish_node(struct ext2_mount *em, struct ext2_node *n)
 }
 
 /**
- * Admit an operation on names to mount `em` and let the big lock go for it: the
- * operation runs under the directories' locks the VFS took, as Linux's ext2
- * runs under the directories' `i_rwsem` (fs/namei.c:4121, 4482 and 4615;
- * `lock_rename`, 3250-3258), and no step of it takes the big lock. A caller
- * that holds the big lock, as a system call's router took it, has one hold let
- * go and taken back by `names_end`, which is what a sleep in the operation does
- * anyway; a caller that holds it deeper keeps the rest, and the operation runs
- * under it. 1 when a hold was let go.
+ * Admit an operation on names to mount `em`, which runs under the directories'
+ * locks the VFS took, as Linux's ext2 runs under the directories' `i_rwsem`
+ * (fs/namei.c:4121, 4482 and 4615; `lock_rename`, 3250-3258).
  */
-static int names_begin(struct ext2_mount *em)
+static void names_begin(struct ext2_mount *em)
 {
     bcache_order_end();
     em_enter(em);
-    if (bkl_held()) {
-        bkl_exit();
-        return 1;
-    }
-    return 0;
 }
 
-/** End an operation `names_begin` admitted, with the final puts it left,
- * and give the caller back the big lock that `names_begin` let go, as
- * `gave` says. The operation counts as a block written by the caller for
- * the balance (`ext2_em_balance`), since the blocks it dirtied, and the
- * images the cache kept of them (`bcache_change`), wait in the cache as a
- * file's writes do. */
-static void names_end(struct ext2_mount *em, int gave)
+/** End an operation `names_begin` admitted, with the final puts it left. The
+ * operation counts as a block written by the caller for the balance
+ * (`ext2_em_balance`), since the blocks it dirtied, and the images the cache
+ * kept of them (`bcache_change`), wait in the cache as a file's writes do. */
+static void names_end(struct ext2_mount *em)
 {
     bcache_order_end();
     if (current_proc) {
         current_proc->fs_written += em->block_size;
     }
     ext2_em_balance(em);
-    if (gave) {
-        bkl_enter();
-    }
     em_finish(em);
 }
 
@@ -4869,40 +4847,37 @@ static int admit_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, in
     return rc;
 }
 
-/** The `create` of `vfs_ops`: `ext2_create`, admitted, without the big lock
- * (`names_begin`). */
+/** The `create` of `vfs_ops`: `ext2_create`, admitted (`names_begin`). */
 static int admit_create(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode,
                         void **node)
 {
-    int gave, rc;
+    int rc;
 
-    gave = names_begin(ext2_em_of(mnt));
+    names_begin(ext2_em_of(mnt));
     rc = ext2_create(mnt, dir, name, mode, node);
-    names_end(ext2_em_of(mnt), gave);
+    names_end(ext2_em_of(mnt));
     return rc;
 }
 
-/** The `tmpfile` of `vfs_ops`: `ext2_tmpfile`, admitted, without the big
- * lock (`names_begin`). */
+/** The `tmpfile` of `vfs_ops`: `ext2_tmpfile`, admitted (`names_begin`). */
 static int admit_tmpfile(struct vfs_mount *mnt, void *dir, uint32_t mode, int linkable, void **node)
 {
-    int gave, rc;
+    int rc;
 
-    gave = names_begin(ext2_em_of(mnt));
+    names_begin(ext2_em_of(mnt));
     rc = ext2_tmpfile(mnt, dir, mode, linkable, node);
-    names_end(ext2_em_of(mnt), gave);
+    names_end(ext2_em_of(mnt));
     return rc;
 }
 
-/** The `unlink` of `vfs_ops`: `ext2_unlink`, admitted, without the big lock
- * (`names_begin`). */
+/** The `unlink` of `vfs_ops`: `ext2_unlink`, admitted (`names_begin`). */
 static int admit_unlink(struct vfs_mount *mnt, void *dir, const char *name)
 {
-    int gave, rc;
+    int rc;
 
-    gave = names_begin(ext2_em_of(mnt));
+    names_begin(ext2_em_of(mnt));
     rc = ext2_unlink(mnt, dir, name);
-    names_end(ext2_em_of(mnt), gave);
+    names_end(ext2_em_of(mnt));
     return rc;
 }
 
@@ -4912,87 +4887,79 @@ static int admit_unlink(struct vfs_mount *mnt, void *dir, const char *name)
 static int admit_unlink_absent(struct vfs_mount *mnt)
 {
     struct ext2_mount *em = ext2_em_of(mnt);
-    int gave = names_begin(em);
-    int rc = ext2_assert_writable(mnt, em);
+    int rc;
 
-    if (gave) {
-        bkl_enter();
-    }
+    names_begin(em);
+    rc = ext2_assert_writable(mnt, em);
     em_finish(em);
     return rc == 0 ? -ENOENT : rc;
 }
 
-/** The `mkdir` of `vfs_ops`: `ext2_mkdir`, admitted, without the big lock
- * (`names_begin`). */
+/** The `mkdir` of `vfs_ops`: `ext2_mkdir`, admitted (`names_begin`). */
 static int admit_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode)
 {
-    int gave, rc;
+    int rc;
 
-    gave = names_begin(ext2_em_of(mnt));
+    names_begin(ext2_em_of(mnt));
     rc = ext2_mkdir(mnt, dir, name, mode);
-    names_end(ext2_em_of(mnt), gave);
+    names_end(ext2_em_of(mnt));
     return rc;
 }
 
-/** The `rmdir` of `vfs_ops`: `ext2_rmdir`, admitted, without the big lock
- * (`names_begin`). */
+/** The `rmdir` of `vfs_ops`: `ext2_rmdir`, admitted (`names_begin`). */
 static int admit_rmdir(struct vfs_mount *mnt, void *dir, const char *name)
 {
-    int gave, rc;
+    int rc;
 
-    gave = names_begin(ext2_em_of(mnt));
+    names_begin(ext2_em_of(mnt));
     rc = ext2_rmdir(mnt, dir, name);
-    names_end(ext2_em_of(mnt), gave);
+    names_end(ext2_em_of(mnt));
     return rc;
 }
 
-/** The `rename` of `vfs_ops`: `ext2_rename`, admitted, without the big lock
- * (`names_begin`). */
+/** The `rename` of `vfs_ops`: `ext2_rename`, admitted (`names_begin`). */
 static int admit_rename(struct vfs_mount *mnt, void *olddir, const char *oldname, void *newdir,
                         const char *newname)
 {
-    int gave, rc;
+    int rc;
 
-    gave = names_begin(ext2_em_of(mnt));
+    names_begin(ext2_em_of(mnt));
     rc = ext2_rename(mnt, olddir, oldname, newdir, newname);
-    names_end(ext2_em_of(mnt), gave);
+    names_end(ext2_em_of(mnt));
     return rc;
 }
 
-/** The `link` of `vfs_ops`: `ext2_link`, admitted, without the big lock
- * (`names_begin`). */
+/** The `link` of `vfs_ops`: `ext2_link`, admitted (`names_begin`). */
 static int admit_link(struct vfs_mount *mnt, void *dir, const char *name, void *node)
 {
-    int gave, rc;
+    int rc;
 
-    gave = names_begin(ext2_em_of(mnt));
+    names_begin(ext2_em_of(mnt));
     rc = ext2_link(mnt, dir, name, node);
-    names_end(ext2_em_of(mnt), gave);
+    names_end(ext2_em_of(mnt));
     return rc;
 }
 
-/** The `symlink` of `vfs_ops`: `ext2_symlink`, admitted, without the big lock
- * (`names_begin`). */
+/** The `symlink` of `vfs_ops`: `ext2_symlink`, admitted (`names_begin`). */
 static int admit_symlink(struct vfs_mount *mnt, void *dir, const char *name, const char *target)
 {
-    int gave, rc;
+    int rc;
 
-    gave = names_begin(ext2_em_of(mnt));
+    names_begin(ext2_em_of(mnt));
     rc = ext2_symlink(mnt, dir, name, target);
-    names_end(ext2_em_of(mnt), gave);
+    names_end(ext2_em_of(mnt));
     return rc;
 }
 
-/** The `mknod` of `vfs_ops`: `ext2_mknod`, admitted, without the big lock
- * (`names_begin`). */
+/** The `mknod` of `vfs_ops`: `ext2_mknod`, admitted (`names_begin`). */
 static int admit_mknod(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode,
                        uint32_t rdev, void **node)
 {
-    int gave, rc;
+    int rc;
 
-    gave = names_begin(ext2_em_of(mnt));
+    names_begin(ext2_em_of(mnt));
     rc = ext2_mknod(mnt, dir, name, mode, rdev, node);
-    names_end(ext2_em_of(mnt), gave);
+    names_end(ext2_em_of(mnt));
     return rc;
 }
 

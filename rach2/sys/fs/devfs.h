@@ -153,11 +153,6 @@ int devfs_node_acl(const char *name, int want, int real);
  * `devfs_owner` gives them; 0 and 0 for a descriptor not of a device. */
 void devfs_fd_owner(struct fd_entry *e, uint32_t *uid, uint32_t *gid);
 
-/** Whether an fstat of the device descriptor `e` needs no big lock: of every
- * one that has its device, whose numbers, owner and mode have locks of their
- * own. */
-int devfs_fd_stat_unlocked(const struct fd_entry *e);
-
 /**
  * Give the device `name` the permission bits of `mode`, the owner `uid`
  * and the group `gid`, each left as it is when (uint32_t)-1, as udev sets

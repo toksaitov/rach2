@@ -935,11 +935,7 @@ static const struct family families[] = {
  * one whose arguments differ translates the requests that need it, as
  * Linux's compat handler of the family does. A request of a type no family
  * holds is -ENOTTY, as Linux answers a compat caller on a file with no
- * compat handler; rach2/ia32.md lists the families. A family's handler runs
- * under the big lock unless the descriptor's type runs without it
- * (`file_ioctl_unlocked`) or is a file or a directory that answers no such
- * request (`fs_ioctl_none`), of which it touches nothing itself; one that
- * passes takes what the native call takes.
+ * compat handler; rach2/ia32.md lists the families.
  */
 long compat_sys_ioctl(isr_params_t *params)
 {
@@ -958,16 +954,7 @@ long compat_sys_ioctl(isr_params_t *params)
     }
     for (i = 0; i < FAMILIES; i++) {
         if (families[i].type == IOC_TYPE(cmd)) {
-            long rc;
-            int big;
-
-            if (!families[i].fn) {
-                return pass(fd, cmd, arg);
-            }
-            big = file_ioctl_unlocked(e) || fs_ioctl_none(e, cmd) ? 0 : file_ops_lock(e);
-            rc = families[i].fn(e, fd, cmd, arg);
-            file_ops_unlock(big);
-            return rc;
+            return families[i].fn ? families[i].fn(e, fd, cmd, arg) : pass(fd, cmd, arg);
         }
     }
     return -ENOTTY;

@@ -373,14 +373,12 @@ static __inline__ unsigned fd_access_mode(const fd_entry_t *e)
  */
 #define FD_MODE_SET   0x01u /* the bits below are set */
 #define FD_MODE_PREAD 0x02u /* pread64 and pwrite64 take it: not a stream */
-#define FD_MODE_POS                                                             \
-    0x04u                        /* read and write start at an offset whose end \
-                                    is checked: FMODE_PREAD but no directory */
-#define FD_MODE_RAW_POS    0x08u /* the offset is a raw disk window's `raw_offset` */
-#define FD_MODE_UNSIGNED   0x10u /* offsets are unsigned (FMODE_UNSIGNED_OFFSET) */
-#define FD_MODE_POS_HELD   0x20u /* an ops-backed transfer holds the description */
-#define FD_MODE_READ_FREE  0x40u /* read and pread64 run without the big lock */
-#define FD_MODE_WRITE_FREE 0x80u /* write and pwrite64 run without the big lock */
+#define FD_MODE_POS                                                           \
+    0x04u                      /* read and write start at an offset whose end \
+                                  is checked: FMODE_PREAD but no directory */
+#define FD_MODE_RAW_POS  0x08u /* the offset is a raw disk window's `raw_offset` */
+#define FD_MODE_UNSIGNED 0x10u /* offsets are unsigned (FMODE_UNSIGNED_OFFSET) */
+#define FD_MODE_POS_HELD 0x20u /* an ops-backed transfer holds the description */
 
 /* The most chunks a table has (fd.c), enough for FD_NR_OPEN_MAX. */
 #define FD_CHUNKS 22
@@ -718,14 +716,12 @@ int fd_close_claim(fd_table_t *table, int fd, fd_entry_t **e);
 
 /**
  * `fd_close_claim` that also empties the slot, in the same hold of the
- * lock, when the caller is to release the entry now and `at_once` says that
- * its release needs no slot: 2, with the entry copied to `*taken`, which `*e`
- * then is, and the number free for another call, as Linux's close takes the
- * file out of the table before it lets go of it (`file_close_fd_locked`,
- * fs/file.c:855). `at_once` runs under the lock and may not sleep.
+ * lock, when the caller is to release the entry now: 1, with the entry copied
+ * to `*taken`, which `*e` then is, and the number free for another call, as
+ * Linux's close takes the file out of the table before it lets go of it
+ * (`file_close_fd_locked`, fs/file.c:855).
  */
-int fd_close_take(fd_table_t *table, int fd, int (*at_once)(const fd_entry_t *), fd_entry_t *taken,
-                  fd_entry_t **e);
+int fd_close_take(fd_table_t *table, int fd, fd_entry_t *taken, fd_entry_t **e);
 
 /**
  * Put `nw`, a whole entry the caller made for dup2 with its references
@@ -775,11 +771,10 @@ int fd_gone_claim(fd_table_t **table, fd_entry_t **e);
 int fd_gone_take(fd_table_t *table, fd_entry_t **e);
 
 /**
- * Add or drop a reference to an open file description, each in one atomic
- * step. The last unref drops the description's record locks, reports its
- * close to inotify, unpins an O_PATH node, closes a description of a
- * mounted file system and frees the description, under the big lock when
- * any of that has work to do; it may sleep. NULL is ignored.
+ * Add or drop a reference to an open file description, each in one atomic step.
+ * The last unref drops the description's record locks, reports its close to
+ * inotify, unpins an O_PATH node, closes a description of a mounted file system
+ * and frees the description; it may sleep. NULL is ignored.
  */
 void fd_ofd_ref(struct open_file *ofd);
 
@@ -835,20 +830,18 @@ struct open_file *fd_ofd_new(void);
 int fd_ofd_opener_is_current(struct open_file *ofd);
 
 struct vfs_ref;
-/** Reserve `ref` for writing (1), execution (2) or swap (3) in `ofd`, in
- * place of any reservation `ofd` held. Swap's is an executable one that
- * also counts as a writer of the mount (`access_writes`), as Linux's
- * swapon opens its file for writing and refuses writers to it. 0, -EROFS
- * for writing or swap through a mount that is read-only, or that a
- * remount is making so (`readonly_pending`), or
- * -ETXTBSY for an opposite reservation on the same file, found from a
- * count of each file's reservations as Linux's i_writecount, which leaves
- * `ofd`'s own as it was. Needs no memory, since the description brought the
- * count's record when it was made, and does
- * not sleep; the caller holds the node, and transfers that hold to the
- * description or releases the description before the node. The table of
- * reservations and read-only remount admission share `ofd_lock`. A type
- * that sets `writes_unlocked` needs no big lock for this reservation. */
+/** Reserve `ref` for writing (1), execution (2) or swap (3) in `ofd`, in place
+ * of any reservation `ofd` held. Swap's is an executable one that also counts
+ * as a writer of the mount (`access_writes`), as Linux's swapon opens its file
+ * for writing and refuses writers to it. 0, -EROFS for writing or swap through
+ * a mount that is read-only, or that a remount is making so
+ * (`readonly_pending`), or -ETXTBSY for an opposite reservation on the same
+ * file, found from a count of each file's reservations as Linux's i_writecount,
+ * which leaves `ofd`'s own as it was. Needs no memory, since the description
+ * brought the count's record when it was made, and does not sleep; the caller
+ * holds the node, and transfers that hold to the description or releases the
+ * description before the node. The table of reservations and read-only remount
+ * admission share `ofd_lock`. */
 int fd_ofd_access(struct open_file *ofd, const struct vfs_ref *ref, int access);
 
 /** Begin a remount of `mnt` read-only: -EBUSY while a description holds a

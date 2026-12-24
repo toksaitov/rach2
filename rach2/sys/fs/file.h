@@ -135,23 +135,9 @@ struct file_ops {
  */
 #define FILE_OPS_OPENS_UNLOCKED 128u
 
-/** Whether a call on `e`, and the release of its last descriptor, may run
- * without the big lock: its operations are marked FILE_OPS_UNLOCKED, it is
- * no socket, its description names no file unless it is an end of a FIFO, and
- * no operation of it moves the description's offset. The release of an end of a
- * FIFO of the KRFFS root alone takes it. */
-int file_ops_unlocked(const fd_entry_t *e);
-
-/** Whether a poll of `e` may run without the big lock: its table sets
- * FILE_OPS_POLL_UNLOCKED, `file_ops_unlocked` holds, it is a TCP socket
- * (`socket_poll`), or it has no poll operation and is no socket: the console,
- * polled under its terminal's lock (`tty_poll`), or a file, which is always
- * ready. */
+/** Whether a poll of `e` may run without the big lock, as that of every open
+ * descriptor may. */
 int file_poll_unlocked(const fd_entry_t *e);
-
-/** Whether `e` has an llseek operation that may run without the big lock: its
- * table sets FILE_OPS_UNLOCKED. */
-int file_seek_unlocked(const fd_entry_t *e);
 
 /** Whether `e` is the console or its ioctl dispatcher sets FILE_OPS_UNLOCKED. A
  * held device node's retained inode and offset need no lock for an ioctl. */
@@ -163,27 +149,5 @@ int file_ioctl_unlocked(const fd_entry_t *e);
  * ioctl(2) is -ENOTTY by the entry alone, as a program that asks each file
  * whether it is a terminal is told. */
 int fs_ioctl_none(const fd_entry_t *entry, uint32_t request);
-
-/** Whether descriptor `e` names a regular file or a directory of a type
- * that sets `reads_unlocked`, whose reads, listings and attributes run
- * without the big lock (vfs.h). */
-int file_vfs_unlocked(const fd_entry_t *e);
-
-/** Whether descriptor `e` names a regular file that `file_vfs_unlocked`
- * admits of a type that also sets `writes_unlocked`, whose writes,
- * truncations, fallocate and syncs run without the big lock (vfs.h). */
-int file_vfs_writes_unlocked(const fd_entry_t *e);
-
-/** Take the big lock for a call on `e` unless `file_ops_unlocked` says
- * otherwise, and return whether it was taken, for `file_ops_unlock`. */
-int file_ops_lock(const fd_entry_t *e);
-
-/** `file_ops_lock` for descriptor `fd` of the caller's table, looked up and
- * held for the call (`fd_get`); a descriptor not open takes the lock, and
- * the call reports its -EBADF under it. */
-int fd_call_lock(int fd);
-
-/** Give back the big lock `file_ops_lock` took when `taken` says so. */
-void file_ops_unlock(int taken);
 
 #endif /* _FILE_H_ */

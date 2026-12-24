@@ -50,28 +50,6 @@ static void backing_put(struct fuse_conn *fc, struct fuse_backing *b)
     }
 }
 
-/** Take the big lock for a call on a file of `mnt`, a type whose reads or,
- * for `writes`, writes still need it: whether it was taken, for
- * `backing_unlock`. */
-static int backing_lock(const struct vfs_mount *mnt, int writes)
-{
-    const struct vfs_type *type = vfs_mount_base(mnt)->type;
-
-    if (writes ? type->writes_unlocked : type->reads_unlocked) {
-        return 0;
-    }
-    bkl_enter();
-    return 1;
-}
-
-/** Give back the big lock `backing_lock` took when `taken` says so. */
-static void backing_unlock(int taken)
-{
-    if (taken) {
-        bkl_exit();
-    }
-}
-
 /** The backing file `id` of `fc` with a reference taken, or NULL. */
 static struct fuse_backing *backing_get(struct fuse_conn *fc, int32_t id)
 {
@@ -163,11 +141,7 @@ static int backing_register(struct fuse_conn *fc, struct fuse_backing *b)
 /** The attributes of the file open as `e` into `*st`: 0 or an errno. */
 static int backing_stat(const fd_entry_t *e, struct vfs_stat *st)
 {
-    int big = backing_lock(e->ofd->vmnt, 0);
-    int rc = vfs_getattr(e->ofd->vmnt, e->ofd->vnode, st);
-
-    backing_unlock(big);
-    return rc;
+    return vfs_getattr(e->ofd->vmnt, e->ofd->vnode, st);
 }
 
 int fuse_backing_open(struct fuse_conn *fc, const struct fuse_backing_map *map)
@@ -273,7 +247,7 @@ static int passthrough_open(struct fuse_file *f)
     struct fuse_node *n = f->node;
     struct fuse_conn *fc = n->fs->conn;
     struct fuse_backing *b;
-    int rc, big, depth;
+    int rc, depth;
 
     if (f->backing_id <= 0) {
         return -EINVAL;
@@ -292,9 +266,7 @@ static int passthrough_open(struct fuse_file *f)
     }
     n->backing_opens++;
     depth = fuse_conn_pause(fc);
-    big = backing_lock(b->ofd->vmnt, 0);
     rc = vfs_open_node(b->ofd->vmnt, b->ofd->vnode, (int)f->flags, &f->backing_handle);
-    backing_unlock(big);
     fuse_conn_resume(fc, depth);
     if (rc != 0) {
         backing_leave(n, b);
@@ -331,7 +303,7 @@ void fuse_file_io_release(struct fuse_file *f)
     struct fuse_node *n = f->node;
     struct fuse_conn *fc = n->fs->conn;
     struct fuse_backing *b = f->backing;
-    int big, depth;
+    int depth;
 
     if (f->cached) {
         n->cached_opens--;
@@ -341,12 +313,7 @@ void fuse_file_io_release(struct fuse_file *f)
         return;
     }
     depth = fuse_conn_pause(fc);
-    big = b->ofd->vmnt && !vfs_mount_base(b->ofd->vmnt)->type->ends_unlocked;
-    if (big) {
-        bkl_enter();
-    }
     vfs_release(b->ofd->vmnt, f->backing_handle);
-    backing_unlock(big);
     fuse_conn_resume(fc, depth);
     f->backing = NULL;
     f->backing_handle = NULL;
@@ -369,10 +336,8 @@ int32_t fuse_backing_read(struct fuse_file *f, void *buf, uint32_t count, uint64
 {
     struct fuse_conn *fc = f->node->fs->conn;
     int depth = fuse_conn_pause(fc);
-    int big = backing_lock(f->backing->ofd->vmnt, 0);
     int32_t rc = vfs_read(f->backing->ofd->vmnt, f->backing_handle, buf, count, offset);
 
-    backing_unlock(big);
     fuse_conn_resume(fc, depth);
     return rc;
 }
@@ -383,18 +348,16 @@ int32_t fuse_backing_write(struct fuse_file *f, const void *buf, uint32_t count,
     struct fuse_conn *fc = n->fs->conn;
     struct vfs_ref file;
     int32_t rc;
-    int big, depth;
+    int depth;
 
     file.mnt = f->backing->ofd->vmnt;
     file.node = f->backing->ofd->vnode;
     depth = fuse_conn_pause(fc);
-    big = backing_lock(file.mnt, 1);
     vfs_write_lock(&file);
     vfs_node_lock(&file);
     rc = vfs_write(file.mnt, f->backing_handle, buf, count, offset);
     vfs_node_unlock(&file);
     vfs_write_unlock(&file);
-    backing_unlock(big);
     fuse_conn_resume(fc, depth);
     if (rc > 0) {
         if (offset + (uint32_t)rc > n->attr.size) {

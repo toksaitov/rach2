@@ -464,11 +464,11 @@ static int fuse_option(const char *key, const char *value)
     return mount_option(&o, text, text + n);
 }
 
-/* The types' calls run without the big lock, under the connection's own
- * (ops.c). The names are the daemon's, which the cache of cache.c keeps for as
- * long as it says, so the VFS keeps none and asks for each. A change of names
- * takes the mount's namespace lock, and a write no lock of the VFS. What all
- * mounts share is the list of control.c, which has a lock of its own. */
+/* The types' calls run under the connection's own lock (ops.c). The names are
+ * the daemon's, which the cache of cache.c keeps for as long as it says, so the
+ * VFS keeps none and asks for each. A change of names takes the mount's
+ * namespace lock, and a write no lock of the VFS. What all mounts share is the
+ * list of control.c, which has a lock of its own. */
 static struct vfs_ops fuse_ops;
 static const struct vfs_type fuse_type = {
     "fuse", fuse_mount, &fuse_ops,      1,           VFS_NAMES_ASKED, 0, 1,

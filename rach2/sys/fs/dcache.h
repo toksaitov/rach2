@@ -52,11 +52,9 @@ struct walk_seen;
  *
  * The lists, the chains, their counts and the entry counts change under the
  * cache lock. A lookup reads its chain under RCU, with no lock, and holds a
- * found node only while the node lives. Hits are counted by processor. No
- * function here needs the big lock for itself; one that calls the type's
- * `lookup` or `put`, which may sleep and come after the entry has left the
- * lists, needs it for a type whose own calls do, any but one that sets
- * `file_locked`.
+ * found node only while the node lives. Hits are counted by processor. One that
+ * calls the type's `lookup` or `put`, which come after the entry has left the
+ * lists, may sleep.
  */
 
 /* The bounds of the number of names kept, which grows with the machine's

@@ -89,17 +89,11 @@ static short poll_locked(fd_entry_t *e, short events, struct wait_queue **wq)
     return (short)(events & (POLLIN | POLLOUT));
 }
 
-/** The question runs under the big lock unless the descriptor's poll runs
- * without it (`file_poll_unlocked`); the caller holds no spinlock. */
+/** An object's poll reads its state in words or under locks of its own. */
 short poll_fd(fd_entry_t *e, short events, struct wait_queue **wq)
 {
-    int big = !file_poll_unlocked(e) && file_ops_lock(e);
-    short revents;
-
     *wq = NULL;
-    revents = poll_locked(e, events, wq);
-    file_ops_unlock(big);
-    return revents;
+    return poll_locked(e, events, wq);
 }
 
 short poll_fd_held(fd_entry_t *e, short events, struct wait_queue **wq)
