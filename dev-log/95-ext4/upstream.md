@@ -1,0 +1,14 @@
+# Upstream faults of milestone 95
+
+The format and the index of every milestone's faults are in [dev-log/upstream.md](../upstream.md).
+
+## e2fsck cannot end a truncation that empties one of several extent blocks
+
+* Project: e2fsprogs 1.47.4, `e2fsprogs-1.47.4.tar.gz` with SHA-256 `da274408...3b96`, which `vendor/e2fsprogs` pins; Ubuntu's 1.47.2 does the same. The lines below are of 1.47.4.
+* Fails: `e2fsck -fy` stops the truncation of an orphan at the first extent block it empties, when the file has more than one, with `Already cleared indirect block (2070) found in orphaned inode 12.`, and then makes a longer file of what is left. `release_inode_blocks` (`e2fsck/super.c:220`) walks the file with `BLOCK_FLAG_DEPTH_TRAVERSE`, which gives `release_inode_block` an extent block after the blocks it maps. When the last extent of a block goes, `ext2fs_extent_delete` has freed the extent block itself (`lib/ext2fs/extent.c:1699`), and `ext2fs_block_iterate3`, which read the next entry before it changed this one, visits the block all the same. `release_inode_block` finds it free in the bitmap (`e2fsck/super.c:119`) and gives the walk up. Pass 1 then takes the size from the extents that remain: a file of 341 blocks and as many holes, being cut to nothing, came back 2,772,992 bytes long with one block of its old bytes. A file with one extent block, 340 extents in blocks of 4 KiB, is cut as it should be. `debugfs punch`, which walks the tree in another way, empties the file of 341 blocks.
+* Found: 2026-12-24 on the testing PC, milestone 95, task #6988: a power cut inside Linux's truncation of a file of thousands of extents, in the case `half` of `tests/run ext4cut`. `e2fsck -fn` accepted the volume as the cut left it.
+* Reproduction: on an ext4 volume of 4 KiB blocks without `orphan_file`, write with `debugfs` a file of 341 blocks, each followed by a hole of one; set its size to 0 with `sif` and make it the orphan with `ssv last_orphan`; run `e2fsck -fy`. With 340 blocks the same steps end well.
+* Evidence: the steps above gave the message with 341, 700, 1,360, 1,500 and 3,000 blocks and size 0, and not with 100 and 340 blocks, nor where the new size left the first extent block in use. gdb shows the two visits of block 2070, first from `ext2fs_extent_delete` and then from `ext2fs_block_iterate3`.
+* Rach2: the judge of `tests/run ext4cut` gives such a volume to Linux 6.12.107 alone (`half_cut` in `tests/system/ext4/cuts.py`), which ends the truncation and leaves a volume that `e2fsck -fn` finds clean. Rach2's `e2fsck` on the recovery image has the fault.
+* Status: unreported.
+* Next: `super.c` and `block.c` on the branch master, read on 2026-12-25 at `76b5934a82da`, are those of 1.47.4, and `extent.c` differs in debugging code alone; look through the list's archive, then report it to linux-ext4 with the steps.
