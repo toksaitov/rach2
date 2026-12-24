@@ -161,8 +161,8 @@ int cgroup_set_subtree(struct cgroup *group, unsigned int mask);
 /** Return the controller at index, or NULL at the end of the registrations. */
 const struct cgroup_controller *cgroup_controller_at(unsigned int index);
 
-/** Set the callback that tells the watchers of a group's cgroup.events, with
- * the big lock held. Called once at boot. */
+/** Set the callback that tells the watchers of a group's cgroup.events, which
+ * its caller holds, with the big lock or without it. Called once at boot. */
 void cgroup_set_population_notify(void (*notify)(struct cgroup *group));
 
 #endif

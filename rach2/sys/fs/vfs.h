@@ -1406,6 +1406,13 @@ int vfs_mount_within(const struct vfs_mount *c, const struct vfs_mount *top);
  * the readers of the whole table, /proc/mounts among them. */
 struct vfs_mount *vfs_mount_at(int idx);
 
+/** Call `visit` with `arg` for each file system of `type` that is mounted,
+ * once, whatever binds show it. The big lock need not be held. `visit` runs in
+ * a read section of RCU, which keeps the mount's record, and must not sleep; a
+ * mount made or taken away meanwhile is visited or not. */
+void vfs_type_visit(const struct vfs_type *type, void (*visit)(struct vfs_mount *mnt, void *arg),
+                    void *arg);
+
 /** The slot of mount `m` in the table, read under the table's lock, so a
  * caller without the big lock may ask; -1 when `m` has none. */
 int vfs_mount_index(const struct vfs_mount *m);

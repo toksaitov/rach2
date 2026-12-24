@@ -504,6 +504,35 @@ struct vfs_mount *vfs_mount_at(int idx)
     return mounts[idx];
 }
 
+/** The mount whose file system `m` shows, as `vfs_mount_base` gives it, for
+ * the callers that change it. */
+static struct vfs_mount *mount_base(struct vfs_mount *m)
+{
+    struct vfs_mount *of = rcu_dereference(struct vfs_mount, m->bind_of);
+
+    return of ? of : m;
+}
+
+void vfs_type_visit(const struct vfs_type *type, void (*visit)(struct vfs_mount *mnt, void *arg),
+                    void *arg)
+{
+    struct vfs_mount *m;
+    uint32_t flags;
+    int i, more = 1;
+
+    for (i = 0; more; i++) {
+        rcu_read_lock();
+        flags = spin_lock_irqsave(&mount_table_lock);
+        more = i < mount_slots;
+        m = more ? mounts[i] : NULL;
+        spin_unlock_irqrestore(&mount_table_lock, flags);
+        if (m && m->state != VFS_FREE && m->type == type && mount_base(m) == m) {
+            visit(m, arg);
+        }
+        rcu_read_unlock();
+    }
+}
+
 int vfs_mount_index(const struct vfs_mount *m)
 {
     uint32_t flags = spin_lock_irqsave(&mount_table_lock);
@@ -531,15 +560,6 @@ int vfs_mount_gone(const struct vfs_mount *mnt)
     block_device_t *dev = rcu_dereference(block_device_t, mnt->dev);
 
     return dev && ((dev->flags | block_flags(dev)) & BLOCK_GONE);
-}
-
-/** The mount whose file system `m` shows, as `vfs_mount_base` gives it, for
- * the callers that change it. */
-static struct vfs_mount *mount_base(struct vfs_mount *m)
-{
-    struct vfs_mount *of = rcu_dereference(struct vfs_mount, m->bind_of);
-
-    return of ? of : m;
 }
 
 void vfs_mount_place_set(struct vfs_mount *m, const char *path)
