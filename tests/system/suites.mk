@@ -1432,12 +1432,16 @@ endif
 # zeros and writes them, which the wide cases' disk reservation counts. Its
 # prerequisites are the sealed root's, since the manifest is the same.
 INSTALLER_EXT2 = $(IMAGES_DIR)/installer-root.ext2
-$(INSTALLER_EXT2): $(FS_DEMO_IMAGES) $(DEMO_CREDS) krffs/manifests/rach2-metal-disk.manifest \
+# The same root of the other types, which nix/boot/check.py puts in its place.
+INSTALLER_EXTS = $(INSTALLER_EXT2) $(IMAGES_DIR)/installer-root.ext3 \
+                 $(IMAGES_DIR)/installer-root.ext4
+$(INSTALLER_EXTS): $(FS_DEMO_IMAGES) $(DEMO_CREDS) krffs/manifests/rach2-metal-disk.manifest \
                    $(MANIFEST_DEPS_rach2_metal_disk) $(MAN_ALL) \
                    tools/image/mkext2.sh $(IMAGE_TOOLS) | preflight krffs rach2 utils \
                    check-busybox check-tcc check-pdpmake check-setid check-dropbearmulti \
                    check-e2fsck kbd libtsm sox_ng hostap iw ports/doom term unifont
-	sh tools/image/mkext2.sh krffs/manifests/rach2-metal-disk.manifest $@ 64 16384 24576
+	sh tools/image/mkext2.sh --type $(patsubst .%,%,$(suffix $@)) \
+	    krffs/manifests/rach2-metal-disk.manifest $@ 64 16384 24576
 INSTALLER_DISK = $(IMAGES_DIR)/installer-test.disk
 # The disk's layout is in its recipe here, so the recipe's file is a
 # prerequisite.

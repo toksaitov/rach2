@@ -1,11 +1,11 @@
 #!/usr/bin/env sh
 
 #
-# mkext2.sh: build one ext2 image out of tree from a manifest.
+# mkext2.sh: build one ext2, ext3 or ext4 image out of tree from a manifest.
 #
 # stageimage.krffs materialises the manifest into a fresh directory and lists
 # every node with its mode and owner; mke2fs writes the volume from that
-# directory with the one feature profile this kernel's driver writes; debugfs
+# directory with the features of the image's type (extprofile.sh); debugfs
 # then sets each node's owner, mode and set-id bits, because a build that is
 # not root cannot make a root-owned set-id file on the host and mke2fs takes
 # what the host directory says; e2fsck must find the volume clean; and the
@@ -13,8 +13,11 @@
 # built under a temporary name and renamed into place only after every step
 # passes, so no unchecked image ever exists under the target's name.
 #
-# Usage: ./mkext2.sh [--overlay PROGRAM] <manifest> <output.ext2> [size_mb]
-#                    [blocks_per_group] [bytes_per_inode]
+# Usage: ./mkext2.sh [--type TYPE] [--overlay PROGRAM] <manifest> <output>
+#                    [size_mb] [blocks_per_group] [bytes_per_inode]
+#
+# The type is ext2 unless --type names ext3 or ext4, whose journal takes its
+# room from the size: 4 MiB below 128 MiB, and 16 MiB below 1 GiB.
 #
 # The default size is 1024 MiB, the size of the sealed disk's third partition;
 # the file is sparse on the host. The group size and the inode ratio are
@@ -55,10 +58,15 @@ STAGEIMAGE="$REPO/build/krffs/stageimage.krffs"
 SETIDCHECK="$REPO/build/tools/inspect/setidcheck"
 
 OVERLAY=
-if [ "$1" = --overlay ]; then
-    OVERLAY="$2"
+TYPE=ext2
+while :; do
+    case "$1" in
+        --overlay) OVERLAY="$2" ;;
+        --type) TYPE="$2" ;;
+        *) break ;;
+    esac
     shift 2
-fi
+done
 MANIFEST="$1"
 OUT="$2"
 SIZE="${3:-1024}"
@@ -66,7 +74,7 @@ GROUP_BLOCKS="${4:-}"
 INODE_BYTES="${5:-}"
 
 if [ -z "$MANIFEST" ] || [ -z "$OUT" ]; then
-    echo "usage: mkext2.sh [--overlay PROGRAM] <manifest> <output.ext2> [size_mb] [blocks_per_group] [bytes_per_inode]" >&2
+    echo "usage: mkext2.sh [--type TYPE] [--overlay PROGRAM] <manifest> <output> [size_mb] [blocks_per_group] [bytes_per_inode]" >&2
     exit 2
 fi
 set --
@@ -100,6 +108,9 @@ if [ ! -x "$STAGEIMAGE" ]; then
     echo "mkext2: $STAGEIMAGE is missing; run 'make -C krffs' first" >&2
     exit 1
 fi
+
+. "$REPO/tools/image/extprofile.sh"
+WORDS=$(ext_words "$TYPE") || { echo "mkext2: $TYPE is not ext2, ext3 or ext4" >&2; exit 2; }
 
 # e2fsprogs, on the path or where a package manager keeps it.
 . "$REPO/tools/setup/e2fsprogs_path.sh"
@@ -198,17 +209,17 @@ for list in "$TREE"/root/.ssh/authorized_keys* "$TREE"/home/*/.ssh/authorized_ke
     }
 done
 
-# The profile: revision 1, 4 KiB blocks, 256-byte inodes, the four
-# features the driver writes and the resize inode that keeps room for the
-# descriptor table a grow needs, with every other feature mke2fs's
-# configuration file might add named and switched off. The times, the
+# The profile: revision 1, 4 KiB blocks, 256-byte inodes and the type's
+# features, none of them left to mke2fs's configuration file. The times, the
 # identifier and the directory hash seed, which mke2fs draws at random even
-# with dir_index off, are fixed, so that one manifest makes one image.
-PROFILE="sparse_super,large_file,filetype,^dir_index,resize_inode,^ext_attr,^has_journal,^extent,^64bit,^flex_bg,^metadata_csum,^huge_file,^dir_nlink,extra_isize"
+# without dir_index, are fixed, so that one manifest makes one image; so is
+# whether the inode tables and the journal are written, which mke2fs would take
+# from the host's kernel.
 : > "$TMP"
 MKSTATUS=0
-E2FSPROGS_FAKE_TIME="$STAMP" mke2fs -q -F -t ext2 -b 4096 -I 256 -O "$PROFILE" "$@" \
-    -E hash_seed=52616368-3200-4578-7432-000000000002 \
+# shellcheck disable=SC2046 # the profile is several words
+E2FSPROGS_FAKE_TIME="$STAMP" mke2fs -q -F $(ext_profile "$TYPE") "$@" \
+    -E hash_seed=52616368-3200-4578-7432-000000000002,lazy_itable_init=0,lazy_journal_init=0 \
     -U 52616368-3200-4578-7432-000000000001 -L rach2 -d "$TREE" "$TMP" "${SIZE}M" \
     > "$MKLOG" 2>&1 || MKSTATUS=$?
 cat "$MKLOG" >&2
@@ -241,9 +252,10 @@ if [ -n "$INODE_BYTES" ] && ! awk -v inodes="$(sb 0)" -v blocks="$(sb 4)" -v bpg
     exit 1
 fi
 [ "$(sb16 88)" = "256" ] || { echo "mkext2: inode size $(sb16 88), not 256" >&2; exit 1; }
-[ "$(sb 92)" = "16" ] || { echo "mkext2: compatible features $(sb 92), not resize_inode alone" >&2; exit 1; }
-[ "$(sb 96)" = "2" ] || { echo "mkext2: incompatible features $(sb 96), not filetype alone" >&2; exit 1; }
-[ "$(sb 100)" = "67" ] || { echo "mkext2: read-only features $(sb 100), not sparse_super, large_file and extra_isize" >&2; exit 1; }
+[ "$(sb 92) $(sb 96) $(sb 100)" = "$WORDS" ] || {
+    echo "mkext2: features $(sb 92) $(sb 96) $(sb 100), not the $WORDS of $TYPE" >&2
+    exit 1
+}
 
 # The owners, modes and set-id bits from the manifest, one debugfs command
 # each, with the type bits kept: `mode` is the whole i_mode. Then the four

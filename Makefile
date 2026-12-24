@@ -176,11 +176,15 @@ IMAGES_DIR      = $(ARCH_BUILD)/images
 TEST_IMAGE      = $(IMAGES_DIR)/test.krffs
 OS_SIMPLE_IMAGE = $(IMAGES_DIR)/os-simple.krffs
 OS_REAL_IMAGE   = $(IMAGES_DIR)/os-real.krffs
-OS_REAL_EXT2    = $(IMAGES_DIR)/os-real.ext2
+# The type of the os-real system's volume, ext2, ext3 or ext4. The volume's
+# name says it, and the GRUB disk's too when it is another than ext2.
+ROOT_TYPE       = ext2
+ROOT_TYPE_TAG   = $(patsubst %,-%,$(filter-out ext2,$(ROOT_TYPE)))
+OS_REAL_EXT2    = $(IMAGES_DIR)/os-real.$(ROOT_TYPE)
 METAL_IMAGE     = $(IMAGES_DIR)/rach2-metal.krffs
 TERM_IMAGE      = $(IMAGES_DIR)/rach2-term.krffs
 OS_REAL_DISK    = $(IMAGES_DIR)/os-real.disk
-OS_REAL_GRUB_DISK = $(IMAGES_DIR)/os-real-grub$(RECOVERY_KEY_TAG).disk
+OS_REAL_GRUB_DISK = $(IMAGES_DIR)/os-real-grub$(ROOT_TYPE_TAG)$(RECOVERY_KEY_TAG).disk
 ETUDE_DISK      = $(IMAGES_DIR)/etude-disk.disk
 MKIMAGE         = krffs/mkimage.sh
 BINFIND         = build/tools/inspect/binfind
@@ -1417,7 +1421,7 @@ no-recovery-key:
 	for d in $(addsuffix /images,$(ARCH_BUILDS)); do \
 	    rm -f $$d/rach2-recovery-with-key.krffs $$d/rach2-recovery-with-key.iso \
 	          $$d/rach2-install-stick-with-key.img $$d/rach2-sealed-with-key.disk \
-	          $$d/os-real-grub-with-key.disk \
+	          $$d/os-real-grub-with-key.disk $$d/os-real-grub-ext[34]*.disk \
 	          $$d/rach2-recovery.krffs $$d/rach2-recovery.iso \
 	          $$d/rach2-install-stick.img $$d/install-test-stick.img \
 	          $$d/rach2-sealed.disk $$d/os-real-grub.disk; \
@@ -1447,7 +1451,7 @@ release: $(RELEASE_GOALS)
 
 DEMO_CREDS = krffs/authorized_keys krffs/shadow
 
-IMAGE_TOOLS = krffs/mkimage.sh krffs/programs.sh $(SETIDCHECK) tools/inspect/setid.allow \
+IMAGE_TOOLS = tools/image/extprofile.sh krffs/mkimage.sh krffs/programs.sh $(SETIDCHECK) tools/inspect/setid.allow \
               build/krffs/mkfs.krffs build/krffs/stageimage.krffs
 
 -include $(TEST_IMAGE).d $(OS_SIMPLE_IMAGE).d $(OS_REAL_IMAGE).d
@@ -1536,13 +1540,14 @@ $(OS_REAL_IMAGE): $(DEMO_CREDS) krffs/manifests/os-real.manifest $(MANIFEST_DEPS
 	$(MKIMAGE) krffs/manifests/os-real.manifest $@ $(OS_REAL_MIB) $$(($(OS_REAL_FREE_KIB)$(if $(wildcard ports/doom/doom1.wad),, + $(OS_REAL_WAD_KIB))))
 
 # The same manifest as an ext2 volume, which `rach2.root=ext2` mounts as the
-# root: 1 GiB, sparse on the host. tools/image/mkext2.sh stages it through
-# stageimage's tree mode, formats it with the host's mke2fs on the one profile
-# the driver writes, sets the owners with debugfs, and passes it through
-# e2fsck and the set-id guard's own ext2 reader before it is named. The
-# prerequisites are the KRFFS image's, so the two are built from one tree.
+# root, or as the ext3 or ext4 one that ROOT_TYPE names: 1 GiB, sparse on the
+# host. tools/image/mkext2.sh stages it through stageimage's tree mode, formats
+# it with the host's mke2fs on the type's profile (extprofile.sh), sets the
+# owners with debugfs, and passes it through e2fsck and the set-id guard's own
+# ext2 reader before it is named. The prerequisites are the KRFFS image's, so
+# the two are built from one tree.
 $(OS_REAL_EXT2): $(DEMO_CREDS) krffs/manifests/os-real.manifest $(MANIFEST_DEPS_os_real) tools/image/mkext2.sh $(IMAGE_TOOLS) $(MAN_ALL) | preflight krffs rach2 $(MANIFEST_PARTS_os_real)
-	sh tools/image/mkext2.sh krffs/manifests/os-real.manifest $@ 1024
+	sh tools/image/mkext2.sh --type $(ROOT_TYPE) krffs/manifests/os-real.manifest $@ 1024
 
 # The metal image: what the Lenovo G50-70 boots from a USB stick. The module
 # GRUB loads is the whole system, since nothing is mounted from a disk, so it
@@ -1795,13 +1800,14 @@ $(SEALED_DISK): $(KERNEL) $(RECOVERY_KERNEL) $(RECOVERY_IMAGE) $(SEALED_EXT2) \
 
 
 
-# The GRUB disk `rach2/run_from_disk.sh` boots: the os-real system as an ext2
-# root on the third partition, reached through the boot loader with no kernel
-# given to the emulator, which is the path a machine takes. The suites build
-# their own disks in tests/system/suites.mk; this one exists for a person, and
-# no suite boots it, so tests/system/build_rules_test.sh reads its rule from
-# the make database instead. Its recovery partition carries the recovery
-# image, so a tree with a recovery key names it `os-real-grub-with-key.disk`.
+# The GRUB disk `rach2/run_from_disk.sh` boots: the os-real system as a root of
+# the type ROOT_TYPE names on the third partition, reached through the boot
+# loader with no kernel given to the emulator, which is the path a machine
+# takes. The suites build their own disks in tests/system/suites.mk; this one
+# exists for a person, and no suite boots it, so
+# tests/system/build_rules_test.sh reads its rule from the make database
+# instead. Its recovery partition carries the recovery image, so a tree with a
+# recovery key names it `os-real-grub-with-key.disk`.
 .PHONY: os-real-grub-disk
 os-real-grub-disk: krffs rach2 rach2-recovery rach2-recovery-image $(MANIFEST_PARTS_os_real)
 	@$(MAKE) --no-print-directory $(OS_REAL_GRUB_DISK)

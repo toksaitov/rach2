@@ -15,7 +15,7 @@ The guest mounts the volume, its first disk here, with `mount -t ext2 /dev/disk0
 
 * `mkstore.sh VOLUME PATH...` writes VOLUME anew and says `mkstore: VOLUME: N store paths` on standard output. Each PATH is a store path of the host; the volume holds their closure.
 * The volume's root is a `/nix`: `store`, with mode 1775 as an installed system's, and `var/nix` with `db`, `gcroots`, `profiles` and `temproots`, as `nix copy` writes a local store. `store/.links` is the local store's own directory. Every file is root's.
-* It is ext2 with the features Rach2's driver writes, the profile of `tools/image/mkext2.sh`, labelled `Rach2 store`, as large as the closure and a quarter more, and at least 32 MiB, for what the guest adds.
+* It is ext2 with the features Rach2's driver writes, the ext2 profile of `tools/image/extprofile.sh`, labelled `Rach2 store`, as large as the closure and a quarter more, and at least 32 MiB, for what the guest adds.
 * The exit status is 0 when the volume is written, 2 for a wrong usage or a path outside `/nix/store`, and the failing command's otherwise.
 
 ## Design
