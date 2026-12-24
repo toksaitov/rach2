@@ -9,7 +9,7 @@ KRFFS is the file system of the first root, which a guest and the recovery syste
 * **What is written to a disk, and in which order, is as before** ([below](#the-disk)).
 * **Twenty-four races were forced** on x86-64, i686 and the lock checker's kernel. Each goes wrong without its protection and right with it.
 * **Seven answers of 452 differ from the base**, all nearer to Linux's ([below](#what-answers-otherwise)).
-* **One hole was mine**, in the clean mark of a root at a power off. Its repair is #6944's, 8c9c66bde8.
+* **One hole was mine**, in the clean mark of a root at a power off. Its repair is #6944's, c106b7a100.
 
 ## What the big lock guarded
 
@@ -63,7 +63,7 @@ The order is ext2's: the file's `write`, the mount's namespace lock, `ring`, a b
 
 **Every row is 0 now**, on x86-64 and i686. The lock checker's kernel counts 2 for the mapping, which is its own check of the resident pages, as [the page on mappings](mappings.md) says.
 
-An unmount and a mount of a volume took it 21 times for 3.8 ms, and take it 15 times for 3.9. #6954 takes them out: [volumes.md](volumes.md).
+An unmount and a mount of a volume took it 21 times for 3.8 ms, and take it 15 times for 3.9. #6954 has taken them out: [volumes.md](volumes.md).
 
 How long a call takes was not measured.
 
@@ -125,7 +125,7 @@ Other calls of my small programs, and reading the code, show more:
 
 ## Faults met on the way
 
-* **A root on a disk could be marked clean over a change that was half made**, a fault of this task. The shutdown asks once whether a change is under way, writes everything out and clears the dirty flag. The big lock kept other processors' writers out in between, and no longer does. The readers of #6944 and #6954 found it, and [power.c](volumes/power.c) forces it. The repair takes the root's namespace lock for good before the look. It is #6944's 8c9c66bde8 and lands by itself. Until then a guest with a KRFFS root on a disk has the hole. An installed system does not start from one.
+* **A root on a disk could be marked clean over a change that was half made**, a fault of this task. The shutdown asks once whether a change is under way, writes everything out and clears the dirty flag. The big lock kept other processors' writers out in between, and no longer does. The readers of #6944 and #6954 found it, and [power.c](volumes/power.c) forces it. The repair, #6944's c106b7a100, takes the root's namespace lock for good before the flush. An installed system does not start from one.
 * **A listing of a volume could go on inside another file's bytes**, on the base. A read of a directory began where the last had ended, and a removal could have made that place part of a file. It now starts at the ring's start each time and skips what it has shown.
 * **A new socket could answer for a removed one**, on the base. A socket, a pipe and a lock were found by the place of their node, which another file may have by then. They are found by the record.
 * **A directory that had been bound stayed in use after the unmount**, a fault of this task until a67e2c8fe8.
@@ -135,8 +135,7 @@ Other calls of my small programs, and reading the code, show more:
 
 ## What still takes the big lock
 
-* The making and the end of a KRFFS volume, until #6954 is on `later/lock-out` ([volumes.md](volumes.md)).
-* The opens of devices, the setting up of a loop device, `F_SETPIPE_SZ`, and the shutdown, on a KRFFS as on any other type.
+* The opens of devices and `F_SETPIPE_SZ`, on a KRFFS as on any other type.
 
 **Left as they were:** `rmdir` of a directory that a program has open or stands in is `EBUSY`, and Linux removes it, since the format has no place for a directory without a name. A shrinking file finds its private mappings by the number the file had when it was opened, which on a volume a move changes.
 

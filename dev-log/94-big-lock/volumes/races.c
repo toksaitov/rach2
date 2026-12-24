@@ -80,7 +80,7 @@ static void rest(volatile int *flag)
 static int meet(int bits, int spot, void (*held)(void), void (*rival)(void))
 {
     pid_t a, b;
-    int st, early = 0;
+    int st, early = 0, unseen;
 
     memset((void *)told, 0, sizeof(*told));
     ctl(1, bits, 0, 0);
@@ -125,11 +125,17 @@ static int meet(int bits, int spot, void (*held)(void), void (*rival)(void))
     while (ctl(2, 0, 0, 0) == 1 && !early) {
         early = told->done && ctl(2, 0, 0, 0) == 1;
     }
+    unseen = ctl(2, 0, 0, 0) == 4;
     ctl(3, 0, 0, 0);
+    told->over = 1;
     waitpid(a, &st, 0);
     waitpid(b, &st, 0);
     carried = -1;
     ctl(1, 0, 0, 0);
+    if (unseen) {
+        printf("races: unmet: the rival was not run while the hold stood\n");
+        return -1;
+    }
     return early;
 }
 

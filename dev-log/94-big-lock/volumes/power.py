@@ -1,7 +1,7 @@
-# power.py TREE: 30 ms between the look for a change under way on a KRFFS root
-# and the clear of its dirty flag at a power off, and the changes made in them
-# on the log. With `power.off` on the kernel's line the look is made without the
-# lock's take. Test only.
+# power.py TREE: 30 ms between the first flush of a KRFFS root at a power off and
+# the clear of its dirty flag, and the changes made in them on the log. With
+# `power.off` on the kernel's line the shutdown gives the root's namespace lock
+# back before the flush. Test only.
 import sys
 t = sys.argv[1] + '/rach2/'
 
@@ -33,18 +33,22 @@ static uint64_t race_tsc(void)
 
 static int krffs_disk_mark_clean(void)
 ''')
-put('kernel.c', '    kept = krffs_root_keep();\n', '''    {
-        uint64_t was, t0;
+put('kernel.c', '    if (krffs_root_check_owed() || krffs_root_has_orphans()) {\n', '''    if (kcmdline_has("power.off")) {
+        sleep_lock_give(&vfs_root_mount()->ns);
+    }
+    if (krffs_root_check_owed() || krffs_root_has_orphans()) {
+''')
+FLUSHED = '''flush failed before the clear; image stays dirty");
+        return -1;
+    }
+'''
+put('kernel.c', FLUSHED, FLUSHED + '''    {
+        uint64_t was = race_changes(), t0;
 
-        kept = krffs_root_keep();
-        if (kept && kcmdline_has("power.off")) {
-            sleep_lock_give(&vfs_root_mount()->ns);
-        }
-        was = race_changes();
-        for (t0 = race_tsc(); kept && race_tsc() - t0 < 100000000u;) {
+        for (t0 = race_tsc(); race_tsc() - t0 < 100000000u;) {
             __asm__ volatile("pause");
         }
-        klog(KLOG_WARN, "power", "%d changes between the look and the clear",
+        klog(KLOG_WARN, "power", "%d changes between the flush and the clear",
              (int)(race_changes() - was));
     }
 ''')
