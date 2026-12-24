@@ -883,7 +883,9 @@ struct vfs_mount {
     uint64_t max_bytes;
     /* The error of the first failed write, 0 for none: the latch that
      * keeps the mount read-only for the rest of its life, which a remount
-     * read-write refuses. A sync reports errors through `wb_err`. */
+     * read-write refuses. A sync reports errors through `wb_err`. Set with
+     * the read-only flag in one step (`vfs_mount_failed`), and read as a word
+     * with no lock. */
     int write_error;
     /* Set while a remount makes this mount read-only, from the check for
      * writers on (`fd_mount_readonly_begin`) to the flag's change: an open
@@ -2296,9 +2298,21 @@ int vfs_remount_walked(struct vfs_mount *m, uint32_t flags, const char *options,
  * device records this one once for the syncs to report (`vfs_wb_err_set`),
  * however many binds show it, so that a sync between two records does not
  * report one failure twice. The buffer cache calls it for a failed write or
- * flush (`bcache_flush`) and for a device that has gone. Under the big lock.
+ * flush (`bcache_flush`) and for a device that has gone. It needs no lock, and
+ * the caller may hold the cache's.
  */
 void vfs_device_failed(block_device_t *dev, uint64_t lba, int rc);
+
+/** Record in `m` that a write of its file system failed with `rc`: the first
+ * such error in `write_error`, and the file system read-only for the rest of
+ * its life, in one step beside every other change of the two, a remount's
+ * among them. Nonzero when the file system was writable. Does not sleep. */
+int vfs_mount_failed(struct vfs_mount *m, int rc);
+
+/** Change the flags `mask` of `m`, a word that a failed write, a halt, a
+ * remount and a fault of the volume each change a part of, to those of `flags`
+ * in one step beside every other change of them. Does not sleep. */
+void vfs_mount_flags_set(struct vfs_mount *m, uint32_t mask, uint32_t flags);
 
 /**
  * The file system `base` shows halted after an error its own check must

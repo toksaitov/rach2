@@ -99,6 +99,25 @@ void vfs_wb_err_set(struct vfs_mount *mnt, int rc)
     (void)rc;
 }
 
+/** Change the flags `mask` of `mnt` to those of `flags`, as the VFS does. */
+void vfs_mount_flags_set(struct vfs_mount *mnt, uint32_t mask, uint32_t flags)
+{
+    mnt->flags = (mnt->flags & ~mask) | (flags & mask);
+}
+
+/** Keep the first error of `mnt` in `write_error` and make it read-only, as
+ * the VFS does: whether it was writable. */
+int vfs_mount_failed(struct vfs_mount *mnt, int rc)
+{
+    int wrote = !(mnt->flags & VFS_MS_RDONLY);
+
+    if (!mnt->write_error) {
+        mnt->write_error = rc;
+    }
+    mnt->flags |= VFS_MS_RDONLY;
+    return wrote;
+}
+
 /** A file given to the volume, for which a removal on another waits: none
  * does, since an input has one volume. */
 void vfs_given(struct vfs_mount *mnt)
