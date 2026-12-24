@@ -33,10 +33,9 @@
  * black, a table of 257 entries refused, the primary turned by 180
  * degrees and the cursor by 90 and reflected, and the cursor in RGB565 and
  * ARGB16161616 (76-12.3). A framebuffer removed between two rows of a
- * frame a commit composes, the rows composed without the big lock with
- * every page pinned, the old plane state and the scene holding it to the
- * end and the frames getting its CRC; frames that take no pin, as a
- * device's, composed under the lock.
+ * frame a commit composes, every page pinned, the old plane state and the
+ * scene holding it to the end and the frames getting its CRC; and frames
+ * that take no pin, as a device's.
  *
  * Returns 0 when every row passes, 1 otherwise.
  */
@@ -1022,11 +1021,11 @@ static void row_commit_flush(void)
 
 /* The framebuffer the next row removes while a commit composes the frames
  * asked before it, its ID and record, and what the hook saw then: whether it
- * ran, RMFB's result, whether the rows ran without the big lock, the pins
- * held and the framebuffer's references after the removal. */
+ * ran, RMFB's result, the pins held and the framebuffer's references after
+ * the removal. */
 static uint32_t fb_gone;
 static struct drm_framebuffer *gone;
-static int rm_tried, rm_rc, rm_unlocked, rm_pins;
+static int rm_tried, rm_rc, rm_pins;
 static uint32_t rm_refs;
 
 /** `compose_give_way_hook`: between two rows of the old scene's frame,
@@ -1037,23 +1036,22 @@ static void rmfb_hook(void)
         return;
     }
     rm_tried = 1;
-    rm_unlocked = compose_unlocked;
     rm_pins = compose_pins;
     rm_rc = drm_mode_rmfb_ioctl(&v->drm, &fb_gone, &fa);
     rm_refs = gone->base.refs;
 }
 
-/** `compose_give_way_hook`: note whether the rows run without the lock. */
-static void locked_hook(void)
+/** `compose_give_way_hook`: note the pins held between two rows. */
+static void pins_hook(void)
 {
     rm_tried = 1;
-    rm_unlocked = compose_unlocked;
+    rm_pins = compose_pins;
 }
 
 /** A framebuffer removed while a commit composes the frames asked before it
- * stays whole to the composition's end: the rows run without the big lock,
- * every page of each plane pinned, the frames get its CRC, and the pins are
- * dropped after. The sanitizers would see a read of it once freed. */
+ * stays whole to the composition's end: every page of each plane is pinned
+ * while the rows run, the frames get its CRC, and the pins are dropped
+ * after. The sanitizers would see a read of it once freed. */
 static void row_rmfb_composing(void)
 {
     struct req r;
@@ -1080,7 +1078,7 @@ static void row_rmfb_composing(void)
 
     frame();
     frame();
-    rm_tried = rm_unlocked = rm_pins = 0;
+    rm_tried = rm_pins = 0;
     rm_rc = -1;
     rm_refs = 0;
     compose_give_way_hook = rmfb_hook;
@@ -1090,7 +1088,7 @@ static void row_rmfb_composing(void)
     compose_give_way_hook = NULL;
     CHECK(rm_tried && rm_rc == 0,
           "rmfb/data: the framebuffer removed while the old scene's frame composes");
-    CHECK(rm_unlocked, "rmfb/data: the rows compose without the big lock");
+
     CHECK(rm_pins == (W * 4 * H + 4095) / 4096 + 64 * 64 * 4 / 4096,
           "rmfb/data: every page of the primary and the cursor pinned");
     CHECK(rm_refs == 2, "rmfb/data: the old plane state and the old scene still hold it");
@@ -1105,19 +1103,18 @@ static void row_rmfb_composing(void)
     }
     CHECK(n_old == 2 && n_new >= 1 && order,
           "rmfb/data: the frames asked before the flip get the removed framebuffer's CRC");
-    CHECK(compose_pins == 0 && !compose_unlocked,
-          "rmfb/data: every pin dropped and the lock taken again");
+    CHECK(compose_pins == 0, "rmfb/data: every pin dropped");
     CHECK(drm_framebuffer_lookup(&v->drm, &fa, fb_gone) == NULL, "rmfb/data: its ID gone");
 
     rm_tried = 0;
-    rm_unlocked = 1;
+    rm_pins = -1;
     compose_pin_refuse = 1;
-    compose_give_way_hook = locked_hook;
+    compose_give_way_hook = pins_hook;
     CHECK(next_crc(NULL) == crc_a, "rmfb/data: frames that take no pin, the same CRC");
     compose_give_way_hook = NULL;
     compose_pin_refuse = 0;
-    CHECK(rm_tried && !rm_unlocked && compose_pins == 0,
-          "rmfb/data: frames that take no pin compose under the lock");
+    CHECK(rm_tried && rm_pins == 0 && compose_pins == 0,
+          "rmfb/data: frames that take no pin are read without one");
 }
 
 /** A gamma table of zeros makes the frame black; 257 entries are

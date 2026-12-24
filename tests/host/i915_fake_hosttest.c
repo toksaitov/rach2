@@ -18,6 +18,7 @@
  * host-deps: rach2/sys/mm/frame.c tests/host/compat/spinlock_host.c
  * host-deps: rach2/sys/drm/i915/i915_aperture.c rach2/sys/drm/i915/i915_fence.c
  * host-deps: tests/host/compat/i915_gem_lock_host.c
+ * host-deps: tests/host/compat/modeset_lock_none.c
  * host-deps: tests/host/compat/mutex_none.c
  * host-deps: tests/host/compat/i915_rpm_host.c
  *

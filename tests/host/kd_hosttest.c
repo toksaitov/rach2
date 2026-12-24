@@ -5,6 +5,7 @@
  *
  * host-deps: rach2/sys/keymap.c tests/host/compat/kheap_host.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
+ * host-deps: tests/host/compat/mutex_none.c
  *
  * Both files are included whole. A row sets the caller, a process of the
  * console's session, the holder of /fb, a privileged process or none of

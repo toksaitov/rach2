@@ -481,11 +481,18 @@ int32_t udmabuf_start(void)
     return 0;
 }
 
-void paging_zap_device(const void *obj, uint32_t pgoff, uint32_t count)
+void paging_zap_spaces(struct vm_spaces *s, const void *obj, uint32_t pgoff, uint32_t count)
 {
+    (void)s;
     (void)obj;
     (void)pgoff;
     (void)count;
+}
+
+/** Nothing to free: the model lists no space that maps an object. */
+void paging_spaces_free(struct vm_spaces *s)
+{
+    (void)s;
 }
 
 /** No mapping is made: the program has no mmap. */
