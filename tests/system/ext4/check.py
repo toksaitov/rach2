@@ -156,8 +156,7 @@ def make_volume(path, fs, shape):
 
 def boot(work, how, writer, words, shape):
     """Boot the load on the system `writer` with the volume of `work` behind
-    its log; return what it said. QEMU joins no neighbouring writes, so that
-    the log has each as the guest sent it."""
+    its log; return what it said."""
     disk, log = os.path.join(work, "disk.img"), os.path.join(work, "log")
     open(log, "wb").close()
     argv = ["qemu-system-x86_64", "-accel", ext2cut.accel(), "-cpu", "max", "-m",
@@ -167,7 +166,7 @@ def boot(work, how, writer, words, shape):
             "-blockdev", "driver=file,filename=%s,node-name=disk" % disk,
             "-blockdev", "driver=file,filename=%s,node-name=log" % log,
             "-blockdev", "driver=blklogwrites,file=disk,log=log,log-sector-size=512,node-name=cut",
-            "-device", "virtio-blk-pci,drive=cut,request-merging=off"]
+            "-device", "virtio-blk-pci,drive=cut"]
     if shape["git"]:
         argv += ["-drive", "file=%s,format=raw,if=none,id=git,readonly=on"
                  % os.path.join(work, "git.img"), "-device", "virtio-blk-pci,drive=git"]

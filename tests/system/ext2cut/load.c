@@ -197,9 +197,7 @@ int mount_volume(const char *dev, unsigned long flags)
 /**
  * Make a Linux guest, which `cut.linux` names, look as the loads expect: load
  * the module of its disks, /virtio_blk.ko, mount the devices and /sys, and
- * give each disk the name Rach2 gives it, /dev/diskN for /dev/vdX. The first
- * is sent no write of more than a block, though Linux joins neighbours, so
- * that a cut can part them as a disk may.
+ * give each disk the name Rach2 gives it, /dev/diskN for /dev/vdX.
  */
 static void on_linux(void)
 {
@@ -222,7 +220,6 @@ static void on_linux(void)
         require(symlink(from + strlen("/dev/"), to) == 0, to);
     }
     require(i > 0, "the guest has no disk");
-    sysctl("/sys/block/vda/queue/max_sectors_kb", "4");
 }
 
 /**

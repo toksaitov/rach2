@@ -1120,7 +1120,7 @@ class Run:
     def __init__(self, work, seed):
         self.work = work
         self.seed = seed
-        self.entries, self.log = parse(os.path.join(work, "log"))
+        self.entries, self.log = self.logged()
         self.group = GROUP
         if os.path.exists(os.path.join(work, "case")):
             # The last counts, as the guest takes it (load.c's `opt`).
@@ -1138,6 +1138,10 @@ class Run:
         self.removed = self.dir_removals()
         self.named = self.named_nodes()
         self.stored = Stored(self.notes, self.entries)
+
+    def logged(self):
+        """The entries of the run's log, and its bytes."""
+        return parse(os.path.join(self.work, "log"))
 
     def windows(self):
         """Each synced file's kind, paths, the note from which it had each,
