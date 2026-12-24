@@ -148,6 +148,8 @@ struct walk_seen {
     int full;           /* the walk read what no count tells of, or too many names */
     int named;          /* no directory was being renamed at the last check */
     uint64_t names_now; /* the renames' sequence then, read before the check */
+    uint32_t dir_mode;
+    uint32_t dir_uid;
     uint32_t n;
     struct walk_seen_name {
         uint32_t chain;

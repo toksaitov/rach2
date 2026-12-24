@@ -3702,9 +3702,8 @@ fail:
  * copied under the lock that guards it, and the attach under the list lock and
  * the signal state's. The big lock is taken for the queues of a new IPC
  * namespace (`nsset_copy`), CLONE_INTO_CGROUP, a mapped device
- * (`spaces_join`), a directory of a type that needs it (`fs_own`), an LDT, and,
- * for a moment, for an address space with other users (`fork_settle`). The
- * child's first run holds it no more than the parent does.
+ * (`spaces_join`), a directory of a type that needs it (`fs_own`) and an LDT.
+ * The child's first run holds it no more than the parent does.
  */
 static int32_t do_fork(isr_params_t *params, const struct fork_req *req)
 {

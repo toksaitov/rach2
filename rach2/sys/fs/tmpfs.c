@@ -524,51 +524,29 @@ static int node_drop(struct tmpfs_node *n)
     return last;
 }
 
-/** Free the bytes of the node `n`, which nothing reaches any more: giving way
- * (`shmem_free_yielding`), and under the big lock, which guards the list of the
- * tables that may go to swap, the owners of their frames and the counts of
- * secret memory. A directory has no bytes and is on no list, so the end of a
- * mount that has directories alone takes no big lock. */
-static void bytes_free(struct tmpfs_node *n)
-{
-    int big = !is_dir(n) && !bkl_held();
-
-    if (big) {
-        bkl_enter();
-    }
-    shmem_free_yielding(&n->data);
-    if (n->secret) {
-        secret_put(n->secret);
-    }
-    if (big) {
-        bkl_exit();
-    }
-}
-
 /**
- * Free a node that nothing holds and no name names, and let go of the hold a
- * directory has on its parent, which may free the parent in turn. A removed
- * directory some process still holds keeps its removed parent this way, so
- * its `..` stays a directory to list and to walk. The climb is a loop, since
- * a chain of removed directories may be as deep as a tree. A file's pages
- * are freed giving way every leaf (`bytes_free`): no name, hold or
- * mapping reaches the node then, since a mapping holds its file, and the
- * parent it holds stays held until the node is gone. A type's unlink and
- * last put may sleep, as ext2's do, so every caller already lets the big
- * lock go there. A caller settles only once every name it changes is in
- * place and holds no node it has not settled, since another thread may
- * walk the tree, or close and free a node no name holds, while the big
- * lock is let go; a directory has no pages, so its settle gives no way.
- * With no name left a walk without the big lock finds no way to the node,
- * and one that has a hold gives it back under the big lock
- * (`tmpfs_put_unless_last`), so both counts at 0 stay there.
+ * Give back a hold on `n`, or on nothing for NULL, and free the node when no
+ * hold and no name is left (`node_drop`), and with a directory the hold it has
+ * on its parent, which may free the parent in turn. A removed directory some
+ * process still holds keeps its removed parent this way, so its `..` stays a
+ * directory to list and to walk. The climb is a loop, since a chain of removed
+ * directories may be as deep as a tree. With no name left a walk finds no way
+ * to the node, and with no hold no other put does, so the thread that drops
+ * the last of the two has the node to itself. A file's pages are freed giving
+ * way every leaf (`shmem_free_yielding`): no mapping reaches them, since a
+ * mapping holds its file. May sleep, and may run under the locks of other
+ * nodes; a caller that changes two names puts the node they leave once both
+ * are in place, since that may take long.
  */
 static void node_put(struct tmpfs_node *n)
 {
     while (n && node_drop(n)) {
         struct tmpfs_node *up = is_dir(n) && n->parent != n ? n->parent : NULL;
 
-        bytes_free(n);
+        shmem_free_yielding(&n->data);
+        if (n->secret) {
+            secret_put(n->secret);
+        }
         while (n->xattrs) {
             struct tmpfs_xattr *xa = n->xattrs;
 

@@ -6343,15 +6343,8 @@ void vfs_writeback_aged(struct vfs_mount *mnt, uint64_t born)
     uint32_t flags = spin_lock_irqsave(&aged_lock);
 
     born = born ? born : 1u;
-    for (i = 0; i < vfs_mount_slots(); i++) {
-        struct vfs_mount *m = mount_slot(i);
-
-        if (m == base) {
-            if (m->aged == 0 || born < m->aged) {
-                m->aged = born;
-            }
-            return;
-        }
+    if (base->aged == 0 || born < base->aged) {
+        base->aged = born;
     }
     spin_unlock_irqrestore(&aged_lock, flags);
 }
