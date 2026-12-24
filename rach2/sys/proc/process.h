@@ -1625,7 +1625,8 @@ void proc_alarm_take(process_t *to, process_t *from);
 void proc_alarm_taken(process_t *p);
 
 /** Work since boot, modulo 2^32: the entries of the pid buckets examined for
- * index 0, and those of the uid buckets for 1. */
+ * index 0, which may miss some of two walks made at once, and those of the uid
+ * buckets for 1. */
 uint32_t proc_work_count(unsigned int index);
 
 /** The user-mode registers of the thread `t`, which is not running in user
