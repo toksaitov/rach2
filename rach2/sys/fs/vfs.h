@@ -1300,20 +1300,18 @@ int vfs_cwd_take(char *text, struct vfs_ref *start);
 /**
  * The caller's working directory of any type, for a path page or a call that
  * keeps it across a sleep: its path into `text`, a path page or NULL for none,
- * and its pair into `at`, held as a descriptor holds its file (`vfs_try_hold`),
- * both of one moment, under the lock of the caller's `fs_struct`. The caller
- * gives a pair whose mount is not NULL back with `vfs_desc_close`. The big lock
- * is taken where the node's hold needs it, so no spinlock may be held.
+ * and its pair into `at`, held as a descriptor holds its file
+ * (`vfs_desc_hold`), both of one moment, under the lock of the caller's
+ * `fs_struct`. The caller gives a pair whose mount is not NULL back with
+ * `vfs_desc_close`.
  */
 void vfs_cwd_hold(char *text, struct vfs_ref *at);
 
 /** Hold the object `r`, which a lock of the caller's keeps where it was found,
  * as a descriptor holds its file: the node, and the mount's count, for
- * `vfs_desc_close`; nothing for a NULL mount. 0; or -EAGAIN with nothing held
- * when the type counts its nodes' holds under the big lock and the caller has
- * not got it: the caller lets go of its lock, takes that one and looks again.
- * Does not sleep, so the caller's lock may be a spinlock. */
-int vfs_try_hold(const struct vfs_ref *r);
+ * `vfs_desc_close`; nothing for a NULL mount. Does not sleep, so the caller's
+ * lock may be a spinlock. */
+void vfs_desc_hold(const struct vfs_ref *r);
 
 /** Give back what `vfs_cwd_take` or `vfs_resolve_cached` took, if anything;
  * may sleep, for a last put, which takes the big lock for a type that does
