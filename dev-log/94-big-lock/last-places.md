@@ -1,6 +1,6 @@
 # The last places of processes, /proc, sockets and the drivers without the big lock
 
-Task #6943, the places of [plan.md](plan.md) that no other card of the big lock has. Written on 24 December 2026 and read beside Linux 6.18. The code is in `later/lock-out` up to 0bad72d9e4, but for its last part, FUSE's ring and io_uring's pins. That is on `later/ring-entries` (52d2c079f0), over the pins of #6942, whose races are not forced yet, and goes onto the shared branch with them. Nothing of it is installed, nothing has run on the LENOVO, no suite has run, and no second reader has read it.
+Task #6943, the places of [plan.md](plan.md) that no other card of the big lock has. Written on 24 December 2026 and read beside Linux 6.18. The code is in `later/lock-out` up to 0bad72d9e4, and its last part, FUSE's ring and io_uring's pins (52d2c079f0), up to 493ed6c2d1, with [the pins of #6942](virtual-machines.md) that it needs. Nothing of it is installed, nothing has run on the LENOVO, no suite has run, and no second reader has read it.
 
 * **Seven groups of places have left the lock:** the processor-time clocks and the small calls, the files of `/proc` and `/sys` and what a write of them sets, `execve`, the Unix sockets with eventfds and FIFOs, the control groups with `ptrace`, the binds and the hot plug of PCI functions with virtiofs, and `reboot`.
 * **In a desktop's start they took the lock some 22,000 times, and now some 300 times,** all for filters (#6951) or by a thread that slept in another card's place. With the other cards' work the whole start takes it 8,535 times in place of 66,558.
@@ -115,7 +115,7 @@ Each program is the init of a guest of [guest.sh](last-reads/guest.sh). A kernel
 * the mutexes of `/proc/audio` and of a write to an ELD, since the guest has no sound card;
 * `watchdog_mutex` and the lock of the memory's watermarks, whose loss shows nothing a program can read;
 * the wait of a removal for a store in `/sys`: no file that can go has such a store yet;
-* a map of a virtual machine's pages through the shared region, which needs KVM and the bed's machine, and is #6942's;
+* a map of a virtual machine's pages through the shared region, which needs KVM and the bed's machine; [#6942](virtual-machines.md) forced the end of such a map by the test's own call;
 * the thread that a work queue makes, which lost no protection.
 
 ## What is left
