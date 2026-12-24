@@ -988,14 +988,13 @@ static void drain_inode_marks(struct ext2_mount *em, const struct ext2_image *im
  * On a mount that writes back the copies are all the work, since the caller
  * made the cache's room and waited out others' holds of the blocks
  * (`drain_enter`); so the lock waits on the disk only for what others took
- * meanwhile. Every EXT2_SERVICE_BLOCKS copies the drain offers the big lock,
- * with no buffer held: the point is the one where the next `ext2_cache_get`
- * may sleep, and `em->batch` keeps the batch while others run. A cache
- * refusal waits for reclaim and retries the same image. A strict
- * mount holds the lock across its ordered writes, as its option asks: each
- * stage is synced and flushed before the next enters the cache, so that a
- * sync or an eviction can write only a stage whose dependencies are on the
- * medium.
+ * meanwhile. Every EXT2_SERVICE_BLOCKS copies the drain offers the processor,
+ * with no buffer held: the point is the one where the next `ext2_cache_get` may
+ * sleep, and `em->batch` keeps the batch while others run. A cache refusal
+ * waits for reclaim and retries the same image. A strict mount holds the lock
+ * across its ordered writes, as its option asks: each stage is synced and
+ * flushed before the next enters the cache, so that a sync or an eviction can
+ * write only a stage whose dependencies are on the medium.
  *
  * At the end the batch is emptied and its inodes, whose holds the caller
  * puts with the lock let go (`drain_release`), go in `held`, their number
@@ -1133,10 +1132,9 @@ static int drain_enter(struct ext2_mount *em, int killable)
 /**
  * Write the batch out (`drain_stages`), its inodes' holds put and the cache
  * balanced after the lock goes (`drain_release`). A removed device fails at
- * once, also with nothing in the batch. The drain runs with or without the
- * big lock, which the cache's write side does not need (bcache.h). The
- * caller holds no `em->batch`. When `node` is given, the batch must still
- * hold it after taking the lock. 0, or -errno.
+ * once, also with nothing in the batch. The caller holds no `em->batch`. When
+ * `node` is given, the batch must still hold it after taking the lock. 0, or
+ * -errno.
  */
 static int writeback_drain(struct ext2_mount *em, const struct ext2_node *node)
 {
