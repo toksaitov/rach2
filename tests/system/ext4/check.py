@@ -136,7 +136,7 @@ LOADS = {
     # That of broken.c.
     "first": ("cut.load=first", {}),
     # Those of saves.c.
-    "last": ("cut.load=last", {"strict": 1}),
+    "last": ("cut.load=last cut.rounds=5", {"strict": 1}),
     "upon": ("cut.load=upon", {"inner": 20, "memory": 96, "cuts": 300}),
 }
 # The loads that force the faults of `faults`, each with those it forces.
@@ -188,7 +188,8 @@ def boot(work, how, writer, words, shape, disk=None):
     image, log = os.path.join(work, "disk.img"), os.path.join(work, "log")
     open(log, "wb").close()
     argv = [how["qemu"] if writer == "rach2" else "qemu-system-x86_64", "-accel", ext2cut.accel(),
-            "-cpu", "max", "-m", str(shape["memory"]), "-smp", str(shape["cpus"]), "-nodefaults", "-display", "none",
+            "-cpu", "max", "-m", str(shape["memory"]), "-smp", str(shape["cpus"]), "-nodefaults",
+            "-display", "none",
             "-no-reboot", "-serial", "stdio", "-monitor", "none", "-kernel", how[writer][0],
             "-initrd", how[writer][1], "-append", "console=ttyS0 panic=-1 " + words]
     if disk:
