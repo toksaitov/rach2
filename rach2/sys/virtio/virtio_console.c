@@ -69,6 +69,11 @@
  * bounds its handler: each moves at most a pump's budget from the ring. */
 #define VCON_RX_PASSES 256
 
+/* The moves of an hvc terminal's bytes each way in one pass of the thread,
+ * which lets go of the driver's mutex between passes, however long a writer or
+ * the host's end keeps up with it. */
+#define VCON_HVC_MOVES 32
+
 /* The ports the boot line may name. */
 #define VCON_WANT_MAX 8
 
@@ -1986,17 +1991,19 @@ static void vcon_settle(struct vcon_port *p)
  * the rest waiting for the device to return a page. The bytes handed to the
  * device leave the slave's output queue (`pty_kernel_sent`), on which
  * tcdrain waits, as on Linux it waits for hvc's buffer to reach the
- * hypervisor. The thread's, under `vcon_mutex`.
+ * hypervisor. What VCON_HVC_MOVES leave is the next pass's. The thread's,
+ * under `vcon_mutex`.
  */
 static void vcon_hvc_pump(struct vcon_port *p)
 {
     unsigned char tmp[256];
     uint32_t n, fed, put, flags;
+    int in, out;
 
     if (p->resize_due) {
         vcon_resize(p);
     }
-    for (;;) {
+    for (in = 0; in < VCON_HVC_MOVES; in++) {
         n = vcon_rx_peek(p, p->life, tmp, sizeof(tmp));
         if (n == 0) {
             break;
@@ -2007,7 +2014,7 @@ static void vcon_hvc_pump(struct vcon_port *p)
             break;
         }
     }
-    for (;;) {
+    for (out = 0; out < VCON_HVC_MOVES; out++) {
         if (p->hold_n == 0) {
             p->hold_n = pty_kernel_take(p->tty, p->hold, VCON_HOLD);
         }
@@ -2022,6 +2029,9 @@ static void vcon_hvc_pump(struct vcon_port *p)
         k_memmove(p->hold, p->hold + put, p->hold_n - put);
         p->hold_n -= put;
         pty_kernel_sent(p->tty, put);
+    }
+    if (in == VCON_HVC_MOVES || out == VCON_HVC_MOVES) {
+        vcon_kick();
     }
 }
 
