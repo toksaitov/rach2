@@ -4094,31 +4094,6 @@ void bcache_dirty_entry(struct bbuf *b)
     wb_give();
 }
 
-/* The mark is `wb_lock`'s, and the dirty bit both locks', as in `mark`.
- * Nothing waits for an `after` by the classes, and a block that orders
- * name, or that keeps an image, is left, so no wait is cut short. */
-int bcache_settle(struct bbuf *b, uint64_t dirtied)
-{
-    uint32_t flags;
-    int settled;
-
-    if (!b || b->holder != caller_pid()) {
-        k_panic("bcache: hold rule: a settle by a process that does not hold the buffer");
-        return 0;
-    }
-    wb_take();
-    flags = cache_lock();
-    settled = b->dirty && !b->write_failed && !b->discard && b->dirtied == dirtied &&
-              b->order == BCACHE_ORDER_AFTER && !b->version && !ordered(b) && b->need == 0;
-    if (settled) {
-        set_clean(b);
-        b->order = 0;
-    }
-    cache_unlock(flags);
-    wb_give();
-    return settled;
-}
-
 /**
  * Whether the wait on `t`, keyed to block `blk` of `dev`, as it stood at
  * the mark `k`, or on `owner`'s part of it, is not met (`wait_way`).
@@ -4716,9 +4691,8 @@ static void check_sync_holds(const struct bbuf *b, block_device_t *dev)
 
 /** Whether `b`, which was the dirty buffer of block `blk` of `dev` or a dirty
  * image of it before a sleep, still is. The device may have gone meanwhile,
- * or an allocation settled a bitmap (`bcache_settle`), and a shrink may then
- * have given `b` back to the heap, so `b` is read only once it is found among
- * the block's buffers. `wb_lock` is held. */
+ * and a shrink may then have given `b` back to the heap, so `b` is read only
+ * once it is found among the block's buffers. `wb_lock` is held. */
 static int still_dirty(block_device_t *dev, uint64_t blk, const struct bbuf *b)
 {
     uint32_t flags = cache_lock();
