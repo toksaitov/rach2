@@ -395,6 +395,7 @@ class Judge:
                                                        p.returncode,
                                                        p.stdout.decode("latin-1").strip()[-200:]))
             entries, data = replay.parse(log)
+            os.unlink(log)
             bs = self.run.vol.bsize
             return [None if e.flush else (e.disk // bs, data[e.data:e.data + e.length])
                     for e in entries]
