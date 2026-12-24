@@ -11,7 +11,7 @@
  * host-deps: rach2/sys/network/driver/ath9k/recover.c
  * host-deps: rach2/sys/network/driver/ath9k/ampdu.c
  * host-deps: tests/host/ath9k_model.c rach2/sys/lib/kstring.c
- * host-deps: rach2/sys/lib/kctypes.c tests/host/compat/bkltimer_host.c
+ * host-deps: rach2/sys/lib/kctypes.c tests/host/compat/svctimer_host.c
  * host-deps: tests/host/compat/spinlock_host.c
  */
 #define main ath9k_mac_rows

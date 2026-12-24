@@ -41,7 +41,7 @@
 
 #include "klog.h"
 
-#include "bkltimer.h"
+#include "svctimer.h"
 #include "kio.h"
 #include "serial.h"
 #include "arch/arch.h"
@@ -663,7 +663,7 @@ static volatile int quiet_on;
 static void quiet_run(void);
 
 /* Runs every QUIET_DRAW_MS while the screen is held for the quiet boot. */
-static struct bkl_timer quiet_timer = OWN_TIMER_INIT(quiet_run, BKL_TICK_CONSOLE);
+static struct svc_timer quiet_timer = SVC_TIMER_INIT(quiet_run);
 
 /* Why the timer is to end the quiet boot (`klog_quiet_ask`), or NULL. */
 static const char *volatile quiet_asked;
@@ -1250,10 +1250,9 @@ static unsigned int klog_users;
  * Whether a record made here may go out from here, `on` telling whether its
  * maker has interrupts on: inside what this processor writes already, where it
  * waits in the queue; with interrupts on, where the maker holds none of the
- * spinlocks the destinations take, which interrupts take too; and where the big
- * lock is held, there is no other processor or this one panics
- * (`smp_serialized`), so that a boot, a stop and a panic write their records
- * at once. Interrupts are off by now.
+ * spinlocks the destinations take, which interrupts take too; and where there
+ * is no other processor or this one panics (`smp_serialized`), so that a boot
+ * and a panic write their records at once. Interrupts are off by now.
  */
 static int klog_direct(int on)
 {
@@ -1291,14 +1290,12 @@ static int klog_enter(void)
  * console write or for the records of one delivery, with interrupts as the
  * caller has them; with them off it answers other processors' requests
  * (`smp_service`), since the owner may wait for this one to drop a
- * translation. A caller that holds the big lock lets it go meanwhile where it
- * can (`bkl_pause`), since an interrupt on the owner's processor may wait for
- * that. 1 when in; 0 in an NMI, which never writes the console.
+ * translation. 1 when in; 0 in an NMI, which never writes the console.
  */
 static int klog_enter_wait(void)
 {
     uint32_t flags;
-    int depth, in;
+    int in;
 
     for (;;) {
         flags = kirq_save();
@@ -1307,7 +1304,6 @@ static int klog_enter_wait(void)
         if (in || this_cpu()->in_nmi) {
             return in;
         }
-        depth = bkl_pause();
         while (klog_owner != 0u) {
             touch_nmi_watchdog();
             if (!kirq_enabled()) {
@@ -1315,7 +1311,6 @@ static int klog_enter_wait(void)
             }
             arch_relax();
         }
-        bkl_resume(depth);
     }
 }
 
@@ -1827,7 +1822,7 @@ void klog_quiet_begin(void)
     textcon_hold_screen();
     progress_drawn = PROGRESS_REDRAW;
     console_unlock(flags);
-    bkl_timer_in(&quiet_timer, MS_TO_TICKS(QUIET_DRAW_MS));
+    svc_timer_in(&quiet_timer, MS_TO_TICKS(QUIET_DRAW_MS));
 }
 
 int klog_quiet(void)
@@ -1878,7 +1873,7 @@ void klog_quiet_ask(const char *why)
 {
     if (quiet_on) {
         quiet_asked = why;
-        bkl_timer_in(&quiet_timer, 1);
+        svc_timer_in(&quiet_timer, 1);
     }
 }
 
@@ -1925,7 +1920,7 @@ static void quiet_run(void)
 {
     quiet_step();
     if (quiet_on) {
-        bkl_timer_in(&quiet_timer, MS_TO_TICKS(QUIET_DRAW_MS));
+        svc_timer_in(&quiet_timer, MS_TO_TICKS(QUIET_DRAW_MS));
     }
 }
 

@@ -32,7 +32,7 @@
 
 #include "ps2mouse.h"
 #include "smbios.h"
-#include "../../bkltimer.h"
+#include "../../svctimer.h"
 #include "../../evdev.h"
 #include "../../klog.h"
 #include "../../lib/kstring.h"
@@ -304,7 +304,7 @@ static uint32_t flush_at;
 static void flush_run(void);
 
 /* Started with `flush_armed`, and left to find nothing when it is cleared. */
-static struct bkl_timer flush_timer = OWN_TIMER_INIT(flush_run, BKL_TICK_PLATFORM);
+static struct svc_timer flush_timer = SVC_TIMER_INIT(flush_run);
 
 /* Stick packets from a pad without a stick, logged once. */
 static unsigned int rejected_stick;
@@ -1427,7 +1427,7 @@ static int handle_interleaved_ps2(void)
     if (pktcnt == 6) {
         flush_armed = 1;
         flush_at = (uint32_t)kernel_ticks + MS_TO_TICKS(20);
-        bkl_timer_tick(&flush_timer, tick_count() + MS_TO_TICKS(20));
+        svc_timer_tick(&flush_timer, tick_count() + MS_TO_TICKS(20));
         return GOOD_DATA;
     }
     flush_armed = 0;
@@ -1519,7 +1519,7 @@ static void flush_run(void)
 
     flush_if_due();
     if (flush_armed) {
-        bkl_timer_in(&flush_timer, flush_at - (uint32_t)kernel_ticks);
+        svc_timer_in(&flush_timer, flush_at - (uint32_t)kernel_ticks);
     }
     ps2mouse_unlock(flags);
 }

@@ -2152,7 +2152,6 @@ int init_mouse(void)
 
     last_tick = (uint32_t)kernel_ticks;
     register_isr_handler(44, mouse_irq_handler, "mouse");
-    isr_register_flags(44, mouse_irq_handler, ISR_UNLOCKED);
 
     arch_irq_enable();
 

@@ -17,6 +17,7 @@
 #include "../../proc/process.h"
 #include "../../proc/sched.h"
 #include "../../proc/smp.h"
+#include "../../proc/callstat.h"
 #include "../../vdso.h"
 
 #if RACH2_IA32
@@ -510,12 +511,11 @@ uintptr_t ia32_vdso_sigreturn(int rt)
  * among them, has it as at address 0, in the first page, where the program
  * takes SIGSEGV.
  *
- * The call takes the big lock, or runs without it, and counts in debugfs's
- * bkl/calls, as an `int $0x80` does (`isr_syscall_at`). The read of EBP
- * from the stack comes before the call's entry, with interrupts off as at
- * the entry, and inside the call's time when the cycle account is on; a
- * read that fails pushes a frame record of no lock for the return and
- * counts the call once under its number, as the call it stands for.
+ * The call counts in debugfs's calls, as an `int $0x80` does
+ * (`isr_syscall_at`). The read of EBP from the stack comes before the call's
+ * entry, with interrupts off as at the entry, and inside the call's time when
+ * the cycle account is on; a read that fails counts the call once under its
+ * number, as the call it stands for.
  *
  * After the call, and the signal its return delivers (`isr_leave`), the
  * return may be by `sysretl`, as Linux's opportunistic SYSRETL: when the
@@ -544,8 +544,7 @@ int ia32_fast_syscall(isr_params_t *p, int sysenter)
     if (copy_from_user(&ebp, (const void __user *)(uintptr_t)(uint32_t)p->rsp, sizeof(ebp)) != 0) {
         current_proc->orig_nr = (int32_t)(uint32_t)p->rax;
         p->rax = (uint64_t)(int64_t)-EFAULT;
-        bkl_frame_push(0);
-        smp_call_end((uint32_t)current_proc->orig_nr, 1, 0, start);
+        callstat_call((uint32_t)current_proc->orig_nr, 1, 0, start);
     } else {
         p->rbp = ebp;
         isr_syscall_at(p, start);

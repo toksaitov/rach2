@@ -3,7 +3,7 @@
  * fragmenting of a datagram sent is `ip_tx_opts`'s, in ip.c.
  */
 
-#include "../../bkltimer.h"
+#include "../../svctimer.h"
 #include "../../lib/kstring.h"
 #include "../../mm/kheap.h"
 #include "../../proc/smp.h"
@@ -47,7 +47,7 @@ static struct ip_frag_queue ip_frag_queues[IP_FRAG_QUEUES];
 
 /* The timer that gives reassemblies up, started for the first to do so. */
 static void ip_frag_expire(void);
-static struct bkl_timer ip_frag_timer = NET_TIMER_INIT(ip_frag_expire, BKL_TICK_IP_FRAG);
+static struct svc_timer ip_frag_timer = NET_TIMER_INIT(ip_frag_expire);
 
 /* The bytes of the heap every queue holds, at most IP_FRAG_MEM_MAX. */
 static uint32_t ip_frag_mem;
@@ -138,7 +138,7 @@ static struct ip_frag_queue *ip_frag_queue_of(uint32_t src, uint32_t dst, uint16
     q->src = src;
     q->dst = dst;
     q->expires = (uint32_t)kernel_ticks + IP_FRAG_TIMEOUT_SECONDS * TICK_HZ;
-    bkl_timer_by(&ip_frag_timer, q->expires);
+    svc_timer_by(&ip_frag_timer, q->expires);
     q->total = 0;
     return q;
 }
@@ -310,7 +310,7 @@ static void ip_frag_expire(void)
             continue;
         }
         if ((int32_t)((uint32_t)kernel_ticks - q->expires) < 0) {
-            bkl_timer_by(&ip_frag_timer, q->expires);
+            svc_timer_by(&ip_frag_timer, q->expires);
             continue;
         }
         if (!q->dead) {

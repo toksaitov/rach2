@@ -6,7 +6,7 @@
  * host-deps: rach2/sys/virtio/virtqueue.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/spinlock_host.c
- * host-deps: tests/host/compat/bkltimer_host.c
+ * host-deps: tests/host/compat/svctimer_host.c
  * host-deps: tests/host/compat/net_beside_none.c
  * host-deps: tests/host/compat/net_config_none.c
  * host-cflags: -DRACH2_HOST_CPU
@@ -39,7 +39,7 @@ extern int memcmp(const void *a, const void *b, unsigned long n);
 extern int strcmp(const char *a, const char *b);
 
 #include "network/driver/virtio_net.c"
-#include "compat/bkltimer_host.h"
+#include "compat/svctimer_host.h"
 #include "network/ethernet/ethernet.h"
 #include "network/net.h"
 #include "virtio/virtio.h"
@@ -1080,7 +1080,7 @@ static void row_bring_up(void)
           "the interface's device in /sys is a link to the virtio device's directory");
     check(nd.pci_key == -1, "and no link to the PCI function stands in its place");
     check(nd.mtu == 1500 && nd.mtu_max == 0, "without VIRTIO_NET_F_MTU the MTU stays 1500");
-    check(bkl_timer_left(&vnet_timer) == -1, "a device that interrupts is not polled");
+    check(svc_timer_left(&vnet_timer) == -1, "a device that interrupts is not polled");
     check(m.bound && strcmp(m.bound, "virtio_net") == 0 && m.bound_sent == 1,
           "the device is shown bound to virtio_net and its bind announced");
     check(nd.ops->link(nd.dev, &link) == 1 && link.up == 1 && link.mbps == 0 &&
@@ -1782,7 +1782,7 @@ static void row_rebind_mtu(void)
 static void one_poll(void)
 {
     ticks++;
-    check(bkl_timers_pass() == 1, "the timer of the polls runs");
+    check(svc_timers_pass() == 1, "the timer of the polls runs");
 }
 
 /**
@@ -1800,7 +1800,7 @@ static void row_polled(void)
 
     fresh(QEMU_OFFER);
     m.polled = 1;
-    check(virtio_net_netdev.init(&nd, 0) == NETDEV_UP && bkl_timer_left(&vnet_timer) == 1,
+    check(virtio_net_netdev.init(&nd, 0) == NETDEV_UP && svc_timer_left(&vnet_timer) == 1,
           "a device without interrupts is polled");
     check(dev_rx(frame_of(60, 1), 60, 1, 1) && ngot == 0, "a frame waits");
     one_poll();
@@ -1832,7 +1832,7 @@ static void row_polled(void)
           "and an interval later, the cable pulled out");
     nd.ops->stop(nd.dev);
     one_poll();
-    check(bkl_timer_left(&vnet_timer) == -1, "a stopped device is polled no more");
+    check(svc_timer_left(&vnet_timer) == -1, "a stopped device is polled no more");
 }
 
 int main(void)

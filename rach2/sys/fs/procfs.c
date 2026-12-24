@@ -406,8 +406,7 @@ static struct procfs_file *procfs_file_new(void)
  * (fs/proc/base.c:2066, fs/proc/fd.c:161) where no getattr works it out
  * again (base.c:776-778, fd.c:103-106, fd.c:350-366, fd.c:411-415,
  * base.c:3945-3958). The list, and what its records say of their nodes, change
- * under `procfs_owned_lock`, which is taken under the big lock by a lookup and
- * without it by a close. */
+ * under `procfs_owned_lock`. */
 static struct synth_owner *procfs_owned;
 static struct spinlock procfs_owned_lock = SPINLOCK_INIT;
 
@@ -1392,27 +1391,6 @@ int procfs_exe_file(int pid, struct vfs_ref *out, struct vfs_name **entry, int u
     return rc;
 }
 
-/** Take the big lock to read the path or the attributes of a node of the mount
- * `mnt`, or of none for NULL, unless the caller holds it or the type reads both
- * under locks of its own (`reads_unlocked`). Returns whether it was taken, for
- * `path_unlock`. */
-static int path_lock(const struct vfs_mount *mnt)
-{
-    if (bkl_held() || (mnt && vfs_mount_base(mnt)->type->reads_unlocked)) {
-        return 0;
-    }
-    bkl_enter();
-    return 1;
-}
-
-/** Give back the big lock `path_lock` took when `taken` says it did. */
-static void path_unlock(int taken)
-{
-    if (taken) {
-        bkl_exit();
-    }
-}
-
 /** Take the namespace lock of `mnt` to read the path of one of its nodes,
  * or of an open file's record when `named`, unless the path is read without:
  * a record's on a type that locks each file (`vfs_name_path`), and every one
@@ -1429,22 +1407,11 @@ static int path_ns_lock(struct vfs_mount *mnt, int named)
 }
 
 /** Let go of the directory `dir`, held by `proc_dir_hold`, if it is on a
- * mount: under the big lock for a type whose last put needs it
- * (`ends_unlocked`). */
-static void dir_let_go(struct vfs_ref *dir)
+ * mount. */
+static void dir_let_go(const struct vfs_ref *dir)
 {
-    int big;
-
-    if (!dir->mnt) {
-        return;
-    }
-    big = !bkl_held() && !vfs_mount_base(dir->mnt)->type->ends_unlocked;
-    if (big) {
-        bkl_enter();
-    }
-    vfs_desc_close(dir->mnt, dir->node, NULL);
-    if (big) {
-        bkl_exit();
+    if (dir->mnt) {
+        vfs_desc_close(dir->mnt, dir->node, NULL);
     }
 }
 
@@ -1455,7 +1422,7 @@ static void exe_relative(char *path)
     struct vfs_ref root;
     char *prefix = NULL;
     uint32_t n;
-    int rc, big, locked;
+    int rc, locked;
 
     if (!current_proc || proc_dir_hold(current_proc, 1, &root) != 0) {
         return;
@@ -1465,7 +1432,6 @@ static void exe_relative(char *path)
         kfree(prefix);
         return;
     }
-    big = path_lock(root.mnt);
     locked = path_ns_lock(root.mnt, 0);
     rc = vfs_node_path(root.mnt, root.node, prefix, VFS_PATH_MAX);
     if (locked) {
@@ -1474,7 +1440,6 @@ static void exe_relative(char *path)
     if (rc == -ENOENT && vfs_dir_removed(root.mnt, root.node)) {
         rc = proc_root_name_of(current_proc, prefix, VFS_PATH_MAX);
     }
-    path_unlock(big);
     vfs_leave(root.mnt);
     dir_let_go(&root);
     if (rc == 0) {
@@ -1496,8 +1461,7 @@ static void exe_relative(char *path)
 /** Reconstruct the executable's present path with its description held.
  * A named file on a file-locked mount uses the rename sequence and waits
  * for changes with the namespace lock free. Other paths use that lock
- * (`path_ns_lock`), and those of a type whose names need it the big lock
- * (`path_lock`).
+ * (`path_ns_lock`).
  * The description is released before the reader's root is read.
  * NULL with `*err` -EIO when the path, the held name's path or the attributes
  * cannot be read, which the reader answers, never a recorded name in its
@@ -1506,7 +1470,7 @@ static char *exe_file_path(struct open_file *file, int *deleted, int *err)
 {
     struct vfs_stat st;
     char *path = NULL;
-    int rc, lock_mount, big;
+    int rc, lock_mount;
 
     *deleted = 0;
     *err = 0;
@@ -1514,7 +1478,6 @@ static char *exe_file_path(struct open_file *file, int *deleted, int *err)
         return NULL;
     }
     fd_ofd_ref(file);
-    big = path_lock(file->vmnt);
     lock_mount = path_ns_lock(file->vmnt, file->name != NULL);
     if (file->name) {
         *deleted = vfs_name_deleted(file->name);
@@ -1546,7 +1509,6 @@ static char *exe_file_path(struct open_file *file, int *deleted, int *err)
     if (lock_mount) {
         vfs_ns_unlock(file->vmnt);
     }
-    path_unlock(big);
     fd_ofd_unref(file);
     if (path) {
         exe_relative(path);
@@ -1715,10 +1677,9 @@ int procfs_open_ns(int pid, int kind, int flags)
  * says there is one. May sleep. */
 static int root_path_of(const struct vfs_ref *root, int named, char *out, uint32_t cap, int *gone)
 {
-    int rc = vfs_enter_held(root->mnt), big, locked;
+    int rc = vfs_enter_held(root->mnt), locked;
 
     if (rc == 0) {
-        big = path_lock(root->mnt);
         *gone = vfs_dir_removed(root->mnt, root->node);
         if (!*gone || !named) {
             locked = path_ns_lock(root->mnt, 0);
@@ -1727,7 +1688,6 @@ static int root_path_of(const struct vfs_ref *root, int named, char *out, uint32
                 vfs_ns_unlock(root->mnt);
             }
         }
-        path_unlock(big);
         vfs_leave(root->mnt);
     }
     return rc;
@@ -2026,26 +1986,10 @@ static int fd_mount_taken(const struct vfs_mount *mnt, int how)
            (how == PROCFS_FD_TREE && vfs_mount_detached(mnt));
 }
 
-/** Whether the node of the descriptor's copy `copy` is held and named under the
- * big lock: that of a type which needs it (`reads_unlocked`), but for a node of
- * /proc, /sys or /dev, whose path the description has from its open. */
-static int fd_ref_big(const fd_entry_t *copy)
-{
-    struct vfs_ref at;
-
-    if (!copy->ofd) {
-        return 0;
-    }
-    fd_object(copy->ofd, &at);
-    return at.mnt && !vfs_mount_base(at.mnt)->type->reads_unlocked &&
-           !vfs_synth_vpath(at.mnt, at.node);
-}
-
 /** The part of `procfs_fd_ref` after the descriptor is found: the node of its
- * copy `copy`, which this takes over, under the big lock where `fd_ref_big`
- * says. */
-static int fd_ref_taken(fd_entry_t *copy, struct vfs_ref *out, char *path, int how,
-                        struct fd_kept **kept)
+ * copy `copy`, which this takes over. */
+static int fd_ref_of(fd_entry_t *copy, struct vfs_ref *out, char *path, int how,
+                     struct fd_kept **kept)
 {
     int mount = how != PROCFS_FD_DIR;
     struct open_file *file;
@@ -2081,23 +2025,6 @@ static int fd_ref_taken(fd_entry_t *copy, struct vfs_ref *out, char *path, int h
     }
     *kept = k;
     return 0;
-}
-
-/** `fd_ref_taken` of the copy `copy`, with the big lock for a node that needs
- * it. */
-static int fd_ref_of(fd_entry_t *copy, struct vfs_ref *out, char *path, int how,
-                     struct fd_kept **kept)
-{
-    int big = !bkl_held() && fd_ref_big(copy), rc;
-
-    if (big) {
-        bkl_enter();
-    }
-    rc = fd_ref_taken(copy, out, path, how, kept);
-    if (big) {
-        bkl_exit();
-    }
-    return rc;
 }
 
 int procfs_fd_ref(const struct vpath *vp, struct vfs_ref *out, char *path, int how,
@@ -2946,13 +2873,8 @@ static void maps_names_free(struct maps_names *mn)
     uint32_t i;
 
     for (i = 0; i < mn->n; i++) {
-        uint32_t flags;
-
         kfree(mn->v[i].path);
         vm_file_put(mn->v[i].file);
-        flags = kirq_save();
-        bkl_yield();
-        kirq_restore(flags);
     }
     kfree(mn->v);
     kfree(mn->exe);
@@ -3071,12 +2993,7 @@ static int procfs_gen_maps(struct procfs_text *t, process_t *p)
         return -EINTR;
     }
     for (r = vm_first(&mm->vm); r; r = vm_next(r)) {
-        uint32_t flags;
-
         ap_maps_line(t, mm, r, &names);
-        flags = kirq_save();
-        bkl_yield();
-        kirq_restore(flags);
     }
     mm_read_end(mm);
     maps_names_free(&names);
@@ -4143,15 +4060,9 @@ static void vfs_target(struct procfs_text *t, struct open_file *file)
  */
 static void procfs_file_target(struct procfs_text *t, const fd_entry_t *e)
 {
-    struct open_file *file = e->ofd;
-    int big;
-
-    if (queue_target(t, e) || memfd_target(t, e)) {
-        return;
+    if (!queue_target(t, e) && !memfd_target(t, e)) {
+        vfs_target(t, e->ofd);
     }
-    big = path_lock(file ? file->vmnt : NULL);
-    vfs_target(t, file);
-    path_unlock(big);
 }
 
 /**
@@ -4331,7 +4242,7 @@ static void proc_file_target(struct procfs_text *t, const fd_entry_t *e)
  * or is under way, has no link, as it has no entry in the directory's
  * listing and no lookup finds it. The entry is copied under its table's
  * lock with a hold on what it names (`fd_peek_hold`), since its owner may
- * close it meanwhile without the big lock, and the hold is given back once
+ * close it meanwhile, and the hold is given back once
  * the text is made, as Linux's `proc_fd_link` holds the file it reads
  * (fs/proc/fd.c:182).
  */
@@ -5117,54 +5028,6 @@ static void procfs_wlan_refused(struct procfs_text *t)
     ap_u32(t, far);
 }
 
-/* The entries `procfs_entry_holds` lists, the longest first. */
-#define PROCFS_HOLD_ENTRIES 16
-
-/** Append to `t` the `bkl_hold_entry` lines: the entries that held the big
- * lock longest since boot, as many as `PROCFS_HOLD_ENTRIES`, each with its
- * kind, its number, its holds and their sum in microseconds. */
-static void procfs_entry_holds(struct procfs_text *t)
-{
-    unsigned char shown[(BKL_ENTRY_KEYS + 7) / 8]; /* a bit for each key */
-    uint64_t us, best_us;
-    uint32_t holds, best_holds = 0;
-    int n, key, best;
-
-    k_memset(shown, 0, sizeof(shown));
-    for (n = 0; n < PROCFS_HOLD_ENTRIES; n++) {
-        best = -1;
-        best_us = 0;
-        for (key = 0; key < BKL_ENTRY_KEYS; key++) {
-            smp_entry_hold(key, &us, &holds);
-            if (!(shown[key / 8] >> (key % 8) & 1) && holds != 0 && (best < 0 || us > best_us)) {
-                best = key;
-                best_us = us;
-                best_holds = holds;
-            }
-        }
-        if (best < 0) {
-            break;
-        }
-        shown[best / 8] |= (unsigned char)(1u << (best % 8));
-        ap_str(t, "\nbkl_hold_entry ");
-        if (best < BKL_ENTRY_SYSCALLS) {
-            ap_str(t, "syscall ");
-            ap_u32(t, (uint32_t)best);
-        } else if (best < BKL_KEY_BIGCALL) {
-            ap_str(t, "vector ");
-            ap_u32(t, (uint32_t)(best - BKL_ENTRY_SYSCALLS));
-        } else if (best == BKL_KEY_BIGCALL) {
-            ap_str(t, "syscall -1");
-        } else {
-            ap_str(t, best == BKL_KEY_IDLE ? "take 0" : "take 1");
-        }
-        ap_ch(t, ' ');
-        ap_u32(t, best_holds);
-        ap_ch(t, ' ');
-        ap_u64(t, best_us);
-    }
-}
-
 /** Append live KVM objects on x86-64, each count one word, and the work KVM
  * did for guests without an exit to their callers. */
 static void procfs_kvm_counts(struct procfs_text *t)
@@ -5239,54 +5102,10 @@ static void procfs_assignment_counts(struct procfs_text *t)
 #endif
 }
 
-/** Append a big-lock hold's entry as its vector and system call number, -1
- * for none, or as `take 0` or `take 1` for a take after an idle wait or a
- * switch, as bkl/calls names it. */
-static void procfs_hold_entry(struct procfs_text *t, uint32_t vector, int32_t nr)
-{
-    if (nr == BKL_NR_IDLE || nr == BKL_NR_SWITCH) {
-        ap_str(t, nr == BKL_NR_IDLE ? "take 0" : "take 1");
-        return;
-    }
-    ap_u32(t, vector);
-    ap_ch(t, ' ');
-    if (nr < 0) {
-        ap_str(t, "-1");
-    } else {
-        ap_u32(t, (uint32_t)nr);
-    }
-}
-
-/** Append the retained holds completed during the longest big-lock wait. */
-static void procfs_wait_holds(struct procfs_text *t, uint32_t holds)
-{
-    uint32_t i, vector;
-    uint64_t us;
-    int32_t nr;
-
-    for (i = 0; i < holds && i < BKL_WAIT_HOLDS; i++) {
-        smp_wait_hold(i, &us, &vector, &nr);
-        ap_str(t, "\nbkl_wait_max_hold ");
-        procfs_hold_entry(t, vector, nr);
-        ap_ch(t, ' ');
-        ap_u64(t, us);
-    }
-}
-
 /** The counts of the kernel's own work for `/proc/stat`, from
- * `process_pid_steps` to the last `bkl_hold_entry`, each on a line of
- * its own. */
+ * `process_pid_steps` to `vdso_tsc`, each on a line of its own. */
 static void procfs_work_counts(struct procfs_text *t)
 {
-    uint64_t total, longest, held, age;
-    uint32_t vector, holds;
-    int32_t nr;
-    uintptr_t pc[BKL_SAMPLE_PCS];
-    int i, m;
-
-    smp_wait_stats(&total, &longest, &holds);
-    smp_hold_stats(&held, &vector, &nr);
-    smp_hold_sample(&age, pc);
     ap_str(t, "process_pid_steps ");
     ap_u32(t, proc_work_count(0));
     ap_str(t, "\nprocess_uid_steps ");
@@ -5309,36 +5128,6 @@ static void procfs_work_counts(struct procfs_text *t)
     ap_u32(t, clock_calls());
     ap_str(t, "\nvdso_tsc ");
     ap_u32(t, (uint32_t)vclock_running());
-    ap_str(t, "\nbkl_wait_us ");
-    ap_u64(t, total);
-    ap_str(t, "\nbkl_wait_max_us ");
-    ap_u64(t, longest);
-    ap_str(t, "\nbkl_wait_max_holds ");
-    ap_u32(t, holds);
-    procfs_wait_holds(t, holds);
-    ap_str(t, "\nbkl_hold_max_us ");
-    ap_u64(t, held);
-    ap_str(t, "\nbkl_hold_max_entry ");
-    procfs_hold_entry(t, vector, nr);
-    ap_str(t, "\nbkl_hold_sample_us ");
-    ap_u64(t, age);
-    ap_str(t, "\nbkl_hold_sample_pc");
-    for (i = 0; i < BKL_SAMPLE_PCS && pc[i]; i++) {
-        ap_ch(t, ' ');
-        ap_xlow(t, (unsigned long)pc[i], 1);
-    }
-    for (m = 0; m < BKL_SAMPLE_MARKS; m++) {
-        smp_hold_early(m, &age, pc);
-        ap_str(t, "\nbkl_hold_max_mark ");
-        ap_u32(t, 1u << m);
-        ap_ch(t, ' ');
-        ap_u64(t, age);
-        for (i = 0; i < BKL_SAMPLE_PCS && pc[i]; i++) {
-            ap_ch(t, ' ');
-            ap_xlow(t, (unsigned long)pc[i], 1);
-        }
-    }
-    procfs_entry_holds(t);
     ap_ch(t, '\n');
 }
 
@@ -8262,15 +8051,13 @@ int sysfs_usb_key(const struct usb_sys_row *r)
 }
 
 /*
- * The table of the disks is the big lock's. What /sys asks of it, by a name or
- * a key, takes that lock for the question, so that a walk, a stat or a listing
- * of /sys holds it for the names of the disks alone. A disk may go between two
- * questions, and the second then finds none; who needs both to be of one disk
- * holds the lock over them, as the classification of a path does
- * (`synth_classify_sys_disk`). The key of a USB device is read with no lock
- * (`usb_core_key`), since a walk asks for it in a read section, and its row is
- * copied under the device's own mutex (`usb_core_row`). The controllers are
- * found once, at boot.
+ * The table of the disks is under `disks_lock`. What /sys asks of it, by a name
+ * or a key, takes that lock for the question. A disk may go between two
+ * questions, and the second then finds none; a key is one disk number's node
+ * for good, so both are of one directory (`synth_classify_sys_disk`). The key
+ * of a USB device is read with no lock (`usb_core_key`), since a walk asks for
+ * it in a read section, and its row is copied under the device's own mutex
+ * (`usb_core_row`). The controllers are found once, at boot.
  */
 
 int sysfs_usb_pci_key(int key)
@@ -10624,7 +10411,7 @@ static void pcibar_put(void *obj)
     (void)obj;
 }
 
-static const struct vm_device_ops pcibar_vm_ops = {pcibar_page, pcibar_put, NULL, 0, NULL, 0};
+static const struct vm_device_ops pcibar_vm_ops = {pcibar_page, pcibar_put, NULL, 0, NULL};
 
 /**
  * mmap of a resourceN or resourceN_wc file, as Linux's pci_mmap_resource:
@@ -12376,9 +12163,9 @@ static void boot_id_get(uint8_t out[16])
 }
 
 /**
- * The text a read of the /proc/sys file `entry` gives, appended to `t`. It
- * needs no big lock: a value is a word, read once, or has a lock of its own, as
- * the settings of the interfaces have the network's.
+ * The text a read of the /proc/sys file `entry` gives, appended to `t`. A
+ * value is a word, read once, or has a lock of its own, as the settings of the
+ * interfaces have the network's.
  *
  * fs/file-nr is Linux's three figures: the open file descriptions, 0 for
  * the freed ones Linux keeps, and fs/file-max. kernel/random/boot_id is
@@ -14173,9 +13960,8 @@ static int procfs_gen_pressure_cpu(struct procfs_text *t)
 }
 
 /* The files of the whole system whose text a generator makes from nothing but
- * `t`, by the kind of their node. None needs the big lock: the texts are
- * counts, each read by itself, or are copied under a lock of their data's
- * own. */
+ * `t`, by the kind of their node. The texts are counts, each read by itself,
+ * or are copied under a lock of their data's own. */
 static const struct {
     int kind;
     int (*gen)(struct procfs_text *t);
@@ -14219,9 +14005,8 @@ static int procfs_plain_row(int kind)
 
 /**
  * Write into `t` the text of the /proc or /sys file `vp` names, the process
- * or thread `pid` as `procfs_resolve_id` gave it for a file of a process. The
- * big lock is not held: what a text is made of are words, or has a lock of its
- * own, and a process is held.
+ * or thread `pid` as `procfs_resolve_id` gave it for a file of a process. What
+ * a text is made of are words, or has a lock of its own, and a process is held.
  * `*key` gets what the descriptor's `origin_pid` keeps when it is not `pid`:
  * the entry of a /proc/sys file, or the key of a /sys file. Returns the
  * text's length, -EOVERFLOW for a /proc/disk past its bound, or a negative

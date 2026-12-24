@@ -744,7 +744,6 @@ static int vp_msix_take(struct virtio_pci *vp, int n)
         vp->slot[e] = k;
         vp->nentries = e + 1;
         register_isr_handler((uint8_t)vector, vp_slot_handler[k], vp->dev.name);
-        isr_register_flags((uint8_t)vector, vp_slot_handler[k], ISR_UNLOCKED);
         if (pci_msix_entry_set(&vp->pci, vp->msix_table, (unsigned int)e, (uint8_t)vector) != 0) {
             vp_msix_free(vp);
             return -1;
@@ -813,7 +812,6 @@ static int vp_irq_setup(struct virtio_dev *d, uint16_t nqueues)
     vp->mode = VP_IRQ_INTX;
     vp->line = vp->pci.irq;
     register_isr_handler((uint8_t)IRQ_VECTOR(vp->line), vp_intx, "virtio");
-    isr_register_flags((uint8_t)IRQ_VECTOR(vp->line), vp_intx, ISR_UNLOCKED);
     vp_intx_disable(vp, 0);
     klog(KLOG_INFO, "virtio", "interrupts: %s: intx line %d", vp->dev.name, vp->line);
     return 0;

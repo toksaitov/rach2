@@ -1,7 +1,7 @@
 /* The shared boot (`kernel_main`), the mount of the root, the kernel debug
  * shell, and the end of a process by a signal and of the machine. */
 
-#include "sys/bkltimer.h"
+#include "sys/svctimer.h"
 #include "sys/idle_timer.h"
 #include "sys/arch/arch.h"
 #include "kernel.h"
@@ -53,6 +53,7 @@
 #include "sys/proc/sched.h"
 #include "sys/proc/sched_debug.h"
 #include "sys/proc/smp.h"
+#include "sys/proc/callstat.h"
 #include "sys/proc/suspend.h"
 #include "sys/proc/work.h"
 #include "sys/power.h"
@@ -317,15 +318,14 @@ static void timer_clock_try(int late);
  * NTP state each second of real time that began (`rtc_seconds`), whose tick
  * length the next ticks take; carry the vDSO's clock on to the tick at that
  * rate (`vclock_tick`); and measure the gap since the last pass
- * (`latency_tick`). The caller holds `clock_pass_lock` with interrupts off,
- * and no big lock: readers of the tick on other processors read it inside
- * its sequence count (`tick_count`, clock.c).
+ * (`latency_tick`). The caller holds `clock_pass_lock` with interrupts off, and
+ * readers of the tick on other processors read it inside its sequence count
+ * (`tick_count`, clock.c).
  */
 static void timer_clock_pass(void)
 {
     int64_t length = rtc_tick_length();
     uint32_t seconds;
-    uint64_t t = arch_cycles();
 
     tick_write_begin();
     seconds = rtc_tick_advance(timer_tick_clock(), length);
@@ -334,11 +334,8 @@ static void timer_clock_pass(void)
     if (seconds != 0) {
         rtc_seconds(seconds);
     }
-    t = bkl_tick_charge(BKL_TICK_COUNT, t);
     vclock_tick();
-    t = bkl_tick_charge(BKL_TICK_VDSO, t);
     latency_tick();
-    (void)bkl_tick_charge(BKL_TICK_GAP, t);
 }
 
 /* Each processor's timer for an interrupt that somebody wants there and that
@@ -435,53 +432,42 @@ static void timer_clock_try(int late)
 }
 
 /**
- * The boot processor's periodic work that takes only locks of its own, from the
- * cycle count `t`, each charged to its row: the lag device's answers under its
- * lock, the block requests' deadlines under the pool's lock, the ATA drives,
- * while a transfer waits, which a lost interrupt would leave waiting, under
- * their channels' locks, and the look for what a lost interrupt of a USB
- * controller left under the controllers' locks. No big lock is wanted and
- * interrupts are off. Returns the cycle count at its end.
+ * The boot processor's periodic work, each part under a lock of its own: the
+ * lag device's answers under its lock, the block requests' deadlines under the
+ * pool's lock, the ATA drives, while a transfer waits, which a lost interrupt
+ * would leave waiting, under their channels' locks, and the look for what a
+ * lost interrupt of a USB controller left under the controllers' locks.
+ * Interrupts are off.
  */
-static uint64_t timer_own_work(uint64_t t)
+static void timer_own_work(void)
 {
     block_lag_tick();
-    t = bkl_tick_charge(BKL_TICK_BLOCK_LAG, t);
     block_request_tick();
-    t = bkl_tick_charge(BKL_TICK_BLOCK_REQUEST, t);
     if (ata_idle_ticks() <= 1u) {
         platform_tick();
-        t = bkl_tick_charge(BKL_TICK_PLATFORM, t);
     }
     usb_poll();
-    return bkl_tick_charge(BKL_TICK_USB, t);
 }
 
 /** Sample the load averages, the function of the load's timer, which waits
  * for the next sample. It takes no lock. */
 static void timer_load_event(struct hrtimer *timer)
 {
-    uint64_t start = arch_cycles();
-
     hrtimer_start_range(timer, timer_tick_at(tick_count() + sched_load_tick()), TICK_NS);
-    (void)bkl_tick_charge(BKL_TICK_LOAD, start);
 }
 
 static struct hrtimer load_timer = HRTIMER_INIT(timer_load_event);
 
-/** Write out the log records that were kept where they were made, from the
- * cycle count `t`, charged to their row: every processor's tick does, and an
- * idle one's last step before its wait, so that a record is a tick late at
- * most whoever is stuck. While another processor writes records, they are left
- * to that one or to the next tick. Interrupts are off. Returns the cycle count
- * at its end. */
-static uint64_t timer_log_work(uint64_t t)
+/** Write out the log records that were kept where they were made: every
+ * processor's tick does, and an idle one's last step before its wait, so that a
+ * record is a tick late at most whoever is stuck. While another processor
+ * writes records, they are left to that one or to the next tick. Interrupts are
+ * off. */
+static void timer_log_work(void)
 {
     if (klog_kept()) {
         klog_flush();
-        t = bkl_tick_charge(BKL_TICK_KLOG, t);
     }
-    return t;
 }
 
 /* When the boot processor next serves those services while its tick is
@@ -561,7 +547,7 @@ static void timer_service_install(void)
 }
 
 /* What each service with no timer of its own answers for the ticks until it
- * is next due, from 1 to TICK_HZ, without the big lock (sys/idle_timer.h). */
+ * is next due, from 1 to TICK_HZ (sys/idle_timer.h). */
 static uint32_t (*const service_queries[])(void) = {ata_idle_ticks, block_request_idle_ticks,
                                                     block_lag_idle_ticks, usb_idle_ticks};
 
@@ -581,17 +567,13 @@ static uint32_t timer_service_ticks(void)
 }
 
 /** Ask the services when they are next due and start the boot processor's
- * timer for then, charged to the row `rearm`. That processor's, with
- * interrupts off. */
+ * timer for then. That processor's, with interrupts off. */
 static void timer_service_rearm(void)
 {
-    uint64_t t = arch_cycles();
-
     spin_lock(&service_lock);
     timer_service_target(timer_service_ticks());
     spin_unlock(&service_lock);
     timer_service_install();
-    (void)bkl_tick_charge(BKL_TICK_REARM, t);
 }
 
 /** As `timer_service_rearm`, from the boot processor's tick: while its ticks
@@ -608,7 +590,6 @@ static void timer_service_tick(void)
  * function of `service_timer`. Interrupts are off and no lock is held. */
 static void timer_service_event(struct hrtimer *timer)
 {
-    uint64_t start = arch_cycles();
     int poll;
 
     (void)timer;
@@ -617,9 +598,9 @@ static void timer_service_event(struct hrtimer *timer)
         timer_service_install();
         return;
     }
-    (void)timer_log_work(timer_own_work(start));
+    timer_own_work();
+    timer_log_work();
     timer_service_rearm();
-    (void)bkl_tick_charge(BKL_TICK_SERVICE, start);
 }
 
 /** Start the timer for the time another processor gave; unrelated kicks leave
@@ -649,7 +630,7 @@ int timer_idle_prepare(void)
 {
     int64_t deadline;
 
-    (void)timer_log_work(arch_cycles());
+    timer_log_work();
     kmsg_tick();
     if (timer_idle_woken()) {
         return 0;
@@ -705,9 +686,9 @@ void timer_idle_work(void)
  * Service a processor's scheduler tick, account its elapsed kernel tick units,
  * and preempt its current process.
  *
- * The tick runs without the big lock, as Linux's does (`tick_sched_handle`,
- * kernel/time/tick-sched.c:253-278, and `update_process_times`,
- * kernel/time/timer.c:2514-2529), each step under a spinlock of its own. The
+ * Each step of the tick runs under a spinlock of its own, as Linux's do
+ * (`tick_sched_handle`, kernel/time/tick-sched.c:253-278, and
+ * `update_process_times`, kernel/time/timer.c:2514-2529). The
  * boot processor's tick makes the clock's pass, which advances the tick count
  * and carries the vDSO's clock on (`timer_clock_pass`), under
  * `clock_pass_lock`, one writer at a time; another processor's tick makes it
@@ -739,53 +720,43 @@ void timer_idle_work(void)
  * handler runs with interrupts off, and nothing it calls waits on hardware.
  *
  * Then the handler counts the tick against the current thread's slice
- * (`sched_tick`) and asks for a switch once the slice
- * has run out or a thread should run first; the interrupt's end takes it
- * (`sched_irq_exit`): at once when the current process is in user mode, and at
- * the call's exit when it is inside a system call, since a switch in the
- * middle of one is unsafe; timer IRQs stay enabled during a call to keep the
- * clock and the timers going. A kernel thread defers the switch to its next
- * sleep or service point (`no_tick_switch`), as Linux without
- * CONFIG_PREEMPTION does, since its work changes state that only the big lock
- * guards. Process 0 and the debug shell's test threads are switched at once,
- * unless inside klog (`klog_inside`), in a record, a console write or a
- * console byte, as process 0 is while the debug shell prints a line; such a
- * thread gives way at a later tick.
- *
- * Each part's time is charged to its row of `bkl/tick` (`bkl_tick_charge`).
+ * (`sched_tick`) and asks for a switch once the slice has run out or a thread
+ * should run first; the interrupt's end takes it (`sched_irq_exit`): at once
+ * when the current process is in user mode, and at the call's exit when it is
+ * inside a system call, since a switch in the middle of one is unsafe; timer
+ * IRQs stay enabled during a call to keep the clock and the timers going. A
+ * kernel thread defers the switch to its next sleep or service point
+ * (`no_tick_switch`), as Linux without CONFIG_PREEMPTION does. Process 0 and
+ * the debug shell's test threads are switched at once, unless inside klog
+ * (`klog_inside`), in a record, a console write or a console byte, as process 0
+ * is while the debug shell prints a line; such a thread gives way at a later
+ * tick.
  */
 static void timer_handler(isr_params_t *params)
 {
     int boot = arch_cpu_id() == 0;
-    uint64_t t = arch_cycles();
 
     if (boot) {
         timer_clock_try(0);
-        t = bkl_tick_charge(BKL_TICK_CLOCK, t);
     }
     sched_account_tick(FRAME_USER(params) != 0, timer_tick_due());
     rcu_tick(FRAME_USER(params) != 0);
-    t = bkl_tick_charge(BKL_TICK_ACCOUNT, t);
     if (!boot && timer_pass_late()) {
         timer_clock_try(1);
-        t = bkl_tick_charge(BKL_TICK_CLOCK, t);
     }
     vclock_watch_cpu();
     if (boot) {
-        t = timer_own_work(t);
+        timer_own_work();
     }
 
-    (void)timer_log_work(t);
+    timer_log_work();
     if (boot) {
         timer_service_tick();
     } else if (cpu_table[0].tick_stopped) {
         timer_idle_notify();
     }
-    t = arch_cycles();
     kmsg_tick();
-    t = bkl_tick_charge(BKL_TICK_SPEAKER, t);
     sched_tick();
-    (void)bkl_tick_charge(BKL_TICK_SCHED, t);
 }
 
 /**
@@ -827,8 +798,7 @@ static void shell_lockup(const char *args)
  * the process's status SIGKILL's (`sig_complete`), which WCOREFLAG then is not
  * added to, as Linux 6.12.115's `coredump_finish` leaves out 0x80
  * (fs/coredump.c:473-474). The look for that SIGKILL and the status are one
- * region of the signals' lock, as there, and the file is written under the big
- * lock, which the file systems need. The caller has set `in_syscall` and
+ * region of the signals' lock, as there. The caller has set `in_syscall` and
  * enabled interrupts, as a system call writing the file would: the timer does
  * not switch away in the middle of the file system's work, and a disk that
  * answers only by interrupt, as a USB stick does, can be waited for.
@@ -839,9 +809,7 @@ static int32_t terminate_core(int32_t signo)
     int32_t rc;
     int dumped;
 
-    bkl_enter();
     rc = fs_core_file(signo, current_proc->rlim[RLIM_CORE].cur);
-    bkl_exit();
     flags = signal_state_lock();
     dumped = rc == 0 && !(current_proc->sig_pending & KSIG_BIT(SIGKILL));
     if (dumped) {
@@ -951,7 +919,6 @@ void terminate_current_process(int32_t signo)
         if (!debug_shell_is_home) {
             panic_init_died(); /* never returns */
         }
-        bkl_enter(); /* the end let it go; the shell runs under it */
         init_end_line(pid, current_proc->tg->exit_code);
         console_puts("Init process exited. Returning to kernel debug shell.");
 
@@ -1450,10 +1417,9 @@ static void preempt_proc_b(void)
  * it passes when both ran.
  *
  * The test is one processor's: the shell and both threads are bound to the
- * processor the shell runs on until it ends. A thread spinning in the kernel
- * holds the big lock, so on a second processor it would keep the first from
- * taking its own tick, which the round-robin turns are counted by, and the
- * shell would free a thread still running there.
+ * processor the shell runs on until it ends. On two processors the threads
+ * would take no turns, and the shell would free a thread still running on the
+ * other.
  */
 static void test_preempt(void)
 {
@@ -1835,7 +1801,6 @@ static void enter_program(struct mm *mm, const char *name, uintptr_t entry, uint
     arch_tls_set(user_proc->tls_base);
 
     arch_irq_disable();
-    (void)bkl_drop();
     arch_enter_user(entry, sp);
 
     console_puts("exec: returned from user mode");
@@ -2381,9 +2346,8 @@ static struct vfs_mount *image_host;
  * Write out the file system of mount `m` and mark it unmounted cleanly, for
  * a power off: its type's `shutdown`, which waits SHUTDOWN_WRITERS_MS at
  * most for the writers inside, or else its namespace lock, taken and never
- * given back, and `prepare_unmount`. Every type of a disk's file system runs
- * these without the big lock (VFS_ENDS_MOUNTS). May sleep. @return 1 when it
- * was marked clean.
+ * given back, and `prepare_unmount`. May sleep. @return 1 when it was marked
+ * clean.
  */
 static int shutdown_mount(struct vfs_mount *m)
 {
@@ -2530,7 +2494,7 @@ static void shutdown_others(uint64_t deadline)
  * root on a disk to unmount, the page cache is flushed before them as well, so
  * that what a stick is still owed reaches it. What the last steps touch, the
  * page cache, the USB stack, netconsole, the cards and the virtio devices, has
- * locks of its own, and no step takes the big lock.
+ * locks of its own.
  *
  * The goodbye line is a log record and not a console line, so that it reaches
  * the serial port, the ring and netconsole, and the screen too on a boot that
@@ -4909,13 +4873,10 @@ static void start_network(void)
     (void)ath9k_probe();
 }
 
-/* debugfs's big-lock counts, profile, long holds and the tick's parts, each
- * zeroed by a write (proc/smp.c). */
-static const struct debugfs_text_ops bkl_calls_ops = {smp_calls_show, smp_calls_store};
-static const struct debugfs_text_ops bkl_profile_ops = {smp_profile_show, smp_profile_store};
-static const struct debugfs_text_ops bkl_long_ops = {smp_long_show, smp_long_store};
-static const struct debugfs_text_ops bkl_tick_ops = {smp_tick_show, smp_tick_store};
-static const struct debugfs_text_ops bkl_trace_ops = {smp_trace_show, smp_trace_store};
+/* debugfs's counts of the kernel's entries and the profile of its time, each
+ * zeroed by a write (proc/callstat.c). */
+static const struct debugfs_text_ops calls_ops = {callstat_calls_show, callstat_calls_store};
+static const struct debugfs_text_ops profile_ops = {callstat_profile_show, callstat_profile_store};
 /* debugfs's cputime_test, the faults the CPU-time rows of the suites force
  * (io/timerfd.c). */
 static const struct debugfs_text_ops cputime_test_ops = {ptimer_test_show, ptimer_test_store};
@@ -4932,13 +4893,13 @@ static const struct debugfs_text_ops lockdep_inject_ops = {lockdep_inject_show,
  * (`virtio_net_cpus_started`) and each mount a line of visits for each
  * (`vfs_cpus_started`), and start the lockup detectors on all of them
  * (`watchdog_init`), the grace-period thread (`rcu_init`), the flusher
- * (`writeback_init`) and khugepaged (`thp_init`), then register bkl/calls,
- * bkl/profile, bkl/long, bkl/tick, bkl/trace, cputime_test, the scheduler's
- * files (`sched_debugfs_init`), the lag device's block/lag
- * (`block_lag_ctl_init`), vfs/walk_gate (`walk_gate_init`) and, with the
- * checker, lockdep/inject in debugfs; a failure there is logged. The vDSO's
- * clock comes next (`vclock_start`), and the processors take interrupts and
- * work once all of it is made (`smp_let_go`). */
+ * (`writeback_init`) and khugepaged (`thp_init`), then register calls,
+ * profile, cputime_test, the scheduler's files (`sched_debugfs_init`), the
+ * lag device's block/lag (`block_lag_ctl_init`), vfs/walk_gate
+ * (`walk_gate_init`) and, with the checker, lockdep/inject in debugfs; a
+ * failure there is logged. The vDSO's clock comes next (`vclock_start`), and
+ * the processors take interrupts and work once all of it is made
+ * (`smp_let_go`). */
 static void start_processors(void)
 {
     smp_start();
@@ -4951,12 +4912,9 @@ static void start_processors(void)
     rcu_init();
     writeback_init();
     thp_init();
-    if (debugfs_create_text("bkl/calls", 0644u, &bkl_calls_ops, NULL) != 0 ||
-        debugfs_create_text("bkl/profile", 0644u, &bkl_profile_ops, NULL) != 0 ||
-        debugfs_create_text("bkl/long", 0644u, &bkl_long_ops, NULL) != 0 ||
-        debugfs_create_text("bkl/tick", 0644u, &bkl_tick_ops, NULL) != 0 ||
-        debugfs_create_text("bkl/trace", 0600u, &bkl_trace_ops, NULL) != 0) {
-        klog(KLOG_WARN, "bkl", "debugfs: files not registered");
+    if (debugfs_create_text("calls", 0644u, &calls_ops, NULL) != 0 ||
+        debugfs_create_text("profile", 0644u, &profile_ops, NULL) != 0) {
+        klog(KLOG_WARN, "callstat", "debugfs: files not registered");
     }
     if (debugfs_create_text("cputime_test", 0600u, &cputime_test_ops, NULL) != 0) {
         klog(KLOG_WARN, "cputime", "debugfs: cputime_test not registered");
@@ -4986,25 +4944,23 @@ static void start_virtio(void)
 /**
  * The order of the boot is the hardware's and the allocator's.
  *
- * The boot is kernel code, and holds the big lock, as every entry into the
- * kernel does, until the first program enters user mode. Before anything is
- * allocated, the modules are checked (`modlayout_check`) and the bump
- * allocator is moved past the highest end of those below the window, since
- * the modules need not be in address order, so that it does not carve page
- * tables over their bytes; a module above the window is reserved in the frame
- * map and mapped into the module region once paging is up. A module past
- * 4 GiB, before the kernel image or over another panics, with the reason in
- * the panic's own message: `k_panic` clears the screen, on a machine with no
- * serial port a line printed before it would be gone before a camera could
- * read it, and the panic's record goes to the port and netconsole. The
- * command line is taken next (`kcmdline_capture`), from the boot record's own
- * copy of the loader's string, before the first boot option is read; a line
- * too long to keep whole is logged as cut (`capture_cmdline`). `panic=` and
- * `oops=panic` are read at once (`k_panic_setup`), so that a panic from then
- * on resets as they ask; one before halts.
- * `rach2.loglevel=N` sets how much of the log the screen shows; the ring and
- * the port keep every record, and a boot being brought up wants all of them
- * on the screen, since the screen is then the only instrument there is.
+ * Before anything is allocated, the modules are checked (`modlayout_check`) and
+ * the bump allocator is moved past the highest end of those below the window,
+ * since the modules need not be in address order, so that it does not carve
+ * page tables over their bytes; a module above the window is reserved in the
+ * frame map and mapped into the module region once paging is up. A module past
+ * 4 GiB, before the kernel image or over another panics, with the reason in the
+ * panic's own message: `k_panic` clears the screen, on a machine with no serial
+ * port a line printed before it would be gone before a camera could read it,
+ * and the panic's record goes to the port and netconsole. The command line is
+ * taken next (`kcmdline_capture`), from the boot record's own copy of the
+ * loader's string, before the first boot option is read; a line too long to
+ * keep whole is logged as cut (`capture_cmdline`). `panic=` and `oops=panic`
+ * are read at once (`k_panic_setup`), so that a panic from then on resets as
+ * they ask; one before halts. `rach2.loglevel=N` sets how much of the log the
+ * screen shows; the ring and the port keep every record, and a boot being
+ * brought up wants all of them on the screen, since the screen is then the only
+ * instrument there is.
  *
  * The firmware's memory map is logged a range to a line at the debug level,
  * since only a person debugging the allocator asks where each range is, and
@@ -5062,8 +5018,6 @@ static void start_virtio(void)
 void kernel_main(const struct boot_info *boot)
 {
     uint32_t num_modules = boot->modules;
-
-    bkl_enter();
 
     if (num_modules > 0) {
         static struct modlayout_range ranges[MAX_MODULES];

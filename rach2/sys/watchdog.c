@@ -811,8 +811,7 @@ static void watchdog_restart(struct wd_cpu *w, int64_t now, int unset)
 /**
  * A tick that finds user mode, or the processor halted in an idle wait,
  * runs the soft-lockup function: Linux's stopper thread would have
- * preempted the one and been chosen by the other, and here the tick that
- * finds another processor holding the big lock does not schedule at all.
+ * preempted the one and been chosen by the other.
  * The first tick after `watchdog_init` arms the processor's counter, so
  * that a lockup within the first sample period is caught, and the first
  * after a write of the settings restarts the detectors (`watchdog_restart`),
@@ -866,7 +865,7 @@ void watchdog_tick(isr_params_t *params)
 }
 
 /** Run a sample due by monotonic time from an idle timer event, with
- * interrupts off before any wait for the big lock. */
+ * interrupts off. */
 void watchdog_event(isr_params_t *params)
 {
     watchdog_run(params);
@@ -895,16 +894,8 @@ int64_t watchdog_idle_deadline(void)
 }
 
 /**
- * A processor that waits with interrupts off, for the big lock, a spinlock
- * or another processor's answer, takes no ticks. Every processor that wants
- * the big lock waits so while another holds it, the idle ones too, which
- * take it at each tick to schedule; Linux has no such lock. A waiter for
- * the big lock is not locked up by its own fault, so each sample period of
- * its wait counts as its timer, which moves its count and runs the buddy
- * check every third, and only the holder is reported: by its own counter's
- * NMI, or by the buddy check that goes on from the waiter before it; the
- * wait touches its soft-lockup timestamp too, for the same reason. Any
- * other wait, for a spinlock or an answer, leaves its count still, so that
+ * A processor that waits with interrupts off, for a spinlock or another
+ * processor's answer, takes no ticks. The wait leaves its count still, so that
  * its buddy reports it, as Linux's detector reports a processor that spins
  * with interrupts off, and two that wait on each other are both reported;
  * without a counter, each third sample period of the wait runs its own
@@ -945,13 +936,7 @@ void watchdog_wait(void)
     w->in_wait = 1;
     w->wait_tsc = now;
     watchdog_enable(w, e);
-    if (this_cpu()->wake_bkl_waiting) {
-        update_touch_ts(w);
-        watchdog_hardlockup_kick(w, e);
-        if (klog_kept()) {
-            klog_flush();
-        }
-    } else if ((e & WD_HARD) && !wd_perf && ++w->wait_periods % 3u == 0) {
+    if ((e & WD_HARD) && !wd_perf && ++w->wait_periods % 3u == 0) {
         buddy_check(w);
     }
     w->in_wait = 0;

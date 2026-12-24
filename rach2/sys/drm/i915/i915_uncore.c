@@ -134,7 +134,6 @@ static void i915_fw_release(struct drm_i915_private *i915)
 static void i915_fw_timer_run(struct hrtimer *timer)
 {
     struct i915_uncore *u = rb_entry(timer, struct i915_uncore, timer);
-    uint64_t start = arch_cycles();
     uint32_t flags = spin_lock_irqsave(&u->lock);
 
     if (u->timer_armed && u->active) {
@@ -146,7 +145,6 @@ static void i915_fw_timer_run(struct hrtimer *timer)
         }
     }
     spin_unlock_irqrestore(&u->lock, flags);
-    (void)bkl_tick_charge(BKL_TICK_I915, start);
 }
 
 int32_t i915_forcewake_get(struct drm_i915_private *i915)

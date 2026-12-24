@@ -187,7 +187,6 @@ static void fault_log(const struct vtd_unit *u, uint64_t lo, uint64_t hi, int wh
  * the function of `fault_timer`. */
 static void fault_event(struct hrtimer *timer)
 {
-    uint64_t start = arch_cycles();
     int i;
 
     (void)timer;
@@ -196,7 +195,6 @@ static void fault_event(struct hrtimer *timer)
             vtd_fault_unit(&vtd_units[i]);
         }
     }
-    (void)bkl_tick_charge(BKL_TICK_PLATFORM, start);
 }
 
 static struct hrtimer fault_timer = HRTIMER_INIT(fault_event);

@@ -17,7 +17,7 @@
 #include "../../../irq.h"
 #include "../../../klog.h"
 #include "../../../cmdline.h"
-#include "../../../bkltimer.h"
+#include "../../../svctimer.h"
 #include "../../../arch/arch.h"
 #include "../../../proc/smp.h"
 #include "../../../timer.h"
@@ -59,7 +59,7 @@ static struct ath9k *msi_card;
  * at, set before the timer first starts. */
 static void look_run(void);
 static void look_event(struct hrtimer *timer);
-static struct bkl_timer look_timer = {HRTIMER_INIT(look_event), look_run, BKL_TICK_ATH9K, 0, 0, 0};
+static struct svc_timer look_timer = {HRTIMER_INIT(look_event), look_run, 0, 0, 0};
 static struct ath9k *look_card;
 
 /**
@@ -144,7 +144,6 @@ int ath9k_intr_attach(struct ath9k *ah)
     }
     msi_card = ah;
     register_isr_handler((uint8_t)vector, ath9k_msi, "ath9k");
-    isr_register_flags((uint8_t)vector, ath9k_msi, ISR_UNLOCKED);
     if (pci_msi_enable(&ah->bus.dev, (uint8_t)vector) != 0) {
         isr_free_vector(vector);
         msi_card = 0;
@@ -407,9 +406,9 @@ void ath9k_look_start(struct ath9k *ah)
     if (!look_allowed(ah))
         return;
     if (!ah->mac.msi || ah->mac.missed || ah->rx.held[0] || ah->rx.held[1])
-        bkl_timer_soon(&look_timer);
+        svc_timer_soon(&look_timer);
     else
-        bkl_timer_look(&look_timer);
+        svc_timer_look(&look_timer);
 }
 
 /** The work of `look_timer`: a look, and the next one's time. */
@@ -424,12 +423,10 @@ static void look_run(void)
  * later, as `net_timer_event` does for the network's timers. */
 static void look_event(struct hrtimer *timer)
 {
-    struct bkl_timer *t = rb_entry(timer, struct bkl_timer, timer);
+    struct svc_timer *t = rb_entry(timer, struct svc_timer, timer);
     struct ath9k *ah = look_card;
-    uint64_t start = arch_cycles();
     uint32_t flags = spin_lock_irqsave(&ah->lock);
 
-    bkl_timer_work(t);
+    svc_timer_work(t);
     spin_unlock_irqrestore(&ah->lock, flags);
-    (void)bkl_tick_charge(t->row, start);
 }

@@ -129,7 +129,6 @@ static void i915_msi_start(struct drm_i915_private *i915)
     }
     i915->msi_vector = vector;
     register_isr_handler((uint8_t)vector, i915_irq_handler, "i915");
-    isr_register_flags((uint8_t)vector, i915_irq_handler, ISR_UNLOCKED);
     if (pci_msi_enable(&i915->pci, (uint8_t)vector) != 0) {
         isr_free_vector(vector);
         i915->msi_vector = -1;

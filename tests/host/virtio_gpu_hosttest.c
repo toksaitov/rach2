@@ -244,13 +244,6 @@ uint64_t arch_cycles(void)
     return 0;
 }
 
-/** Nothing is charged. */
-uint64_t bkl_tick_charge(int part, uint64_t start)
-{
-    (void)part;
-    return start;
-}
-
 /** Ticks of a millisecond. */
 uint64_t rtc_ticks_now(void)
 {

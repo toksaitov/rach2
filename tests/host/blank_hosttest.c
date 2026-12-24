@@ -3,7 +3,7 @@
  * records of the screen, the backlights, the log and the clock.
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
- * host-deps: tests/host/compat/bkltimer_host.c tests/host/compat/atomic_host.c
+ * host-deps: tests/host/compat/svctimer_host.c tests/host/compat/atomic_host.c
  * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/kirq_none.c
  *
  * The rows: `consoleblank=` sets the time; the text console blanks once
@@ -26,7 +26,7 @@
  */
 
 #include "display/blank.c"
-#include "compat/bkltimer_host.h"
+#include "compat/svctimer_host.h"
 
 extern int printf(const char *format, ...);
 
@@ -209,7 +209,7 @@ static int ticks(unsigned int n)
 
     while (n-- > 0) {
         kernel_ticks++;
-        ran += bkl_timers_pass();
+        ran += svc_timers_pass();
     }
     return ran;
 }
@@ -331,7 +331,7 @@ static void row_fb_undarkened(void)
     CHECK(!console_is_blank() && screen_blanks == 0 && light_offs == 0 && display_offs == 0 &&
               recorded("blank: refused"),
           "no blank under /fb that nothing darkens, with a record");
-    CHECK(bkl_timer_left(&blank_timer) == 5 * TICK_HZ, "the time counts again from the refusal");
+    CHECK(svc_timer_left(&blank_timer) == 5 * TICK_HZ, "the time counts again from the refusal");
     console_blank_now();
     CHECK(!console_is_blank() && screen_blanks == 0 && light_offs == 0,
           "no forced blank under /fb that nothing darkens");

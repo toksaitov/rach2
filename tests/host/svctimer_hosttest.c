@@ -1,11 +1,11 @@
 /*
- * bkltimer_hosttest.c: the timers of the kernel's periodic work: the deadlines
- * `bkl_timer_by` gathers for work under its timer's lock, and work that takes
+ * svctimer_hosttest.c: the timers of the kernel's periodic work: the deadlines
+ * `svc_timer_by` gathers for work under its timer's lock, and work that takes
  * locks of its own.
  *
  * host-deps: rach2/sys/tick.c
  */
-#include "../../rach2/sys/bkltimer.c"
+#include "../../rach2/sys/svctimer.c"
 
 extern int printf(const char *format, ...);
 
@@ -21,16 +21,10 @@ static int failures;
 #define CHECK(x, what)                                       \
     do {                                                     \
         if (!(x)) {                                          \
-            printf("bkltimer_hosttest: FAILED: %s\n", what); \
+            printf("svctimer_hosttest: FAILED: %s\n", what); \
             failures++;                                      \
         }                                                    \
     } while (0)
-
-/** A cycle count nobody reads. */
-uint64_t arch_cycles(void)
-{
-    return 0;
-}
 
 /** The clock the test moves. */
 int64_t rtc_monotonic_ns(void)
@@ -54,13 +48,6 @@ int64_t timer_tick_at(uint64_t tick)
 int k_panicking(void)
 {
     return panicking;
-}
-
-/** The rows of `bkl/tick` are not read here. */
-uint64_t bkl_tick_charge(int part, uint64_t start)
-{
-    (void)part;
-    return start;
 }
 
 /** Record a start. */
@@ -91,7 +78,7 @@ static uint32_t names[3];
 static int asks_soon;
 static void work(void);
 static void locked_event(struct hrtimer *t);
-static struct bkl_timer timer = {HRTIMER_INIT(locked_event), work, 0, 0, 0, 0};
+static struct svc_timer timer = {HRTIMER_INIT(locked_event), work, 0, 0, 0};
 
 /** The work: it holds the lock, and names its deadlines. */
 static void work(void)
@@ -102,10 +89,10 @@ static void work(void)
     ran++;
     for (i = 0; i < 3; i++) {
         if (names[i] != 0) {
-            bkl_timer_by(&timer, names[i]);
+            svc_timer_by(&timer, names[i]);
         }
         if (asks_soon && i == 1) {
-            bkl_timer_soon(&timer);
+            svc_timer_soon(&timer);
         }
     }
 }
@@ -115,7 +102,7 @@ static void work(void)
 static void locked_event(struct hrtimer *t)
 {
     held = 1;
-    bkl_timer_work(rb_entry(t, struct bkl_timer, timer));
+    svc_timer_work(rb_entry(t, struct svc_timer, timer));
     held = 0;
 }
 
@@ -132,19 +119,19 @@ static void clear(void)
 static void sooner(void)
 {
     clear();
-    bkl_timer_by(&timer, 1100);
+    svc_timer_by(&timer, 1100);
     CHECK(starts == 1 && soft == 1100, "the first deadline starts the timer");
-    bkl_timer_by(&timer, 1200);
-    bkl_timer_by(&timer, 1100);
+    svc_timer_by(&timer, 1200);
+    svc_timer_by(&timer, 1100);
     CHECK(starts == 1, "a later one does not move it");
-    bkl_timer_by(&timer, 1050);
+    svc_timer_by(&timer, 1050);
     CHECK(starts == 2 && soft == 1050, "a sooner one does");
-    bkl_timer_by(&timer, 900);
+    svc_timer_by(&timer, 900);
     CHECK(starts == 3 && soft == 1001, "one that has passed is the next tick's");
     locked_event(&timer.timer);
     CHECK(ran == 1 && starts == 3, "work that names none leaves the timer stopped");
     now = 0x1FFFFFFF0ull;
-    bkl_timer_by(&timer, 0x10u);
+    svc_timer_by(&timer, 0x10u);
     CHECK(starts == 4 && soft == 0x200000010ll, "the low half may wrap");
     locked_event(&timer.timer);
     now = 1000;
@@ -160,7 +147,7 @@ static void gathered(void)
     names[2] = 1400;
     locked_event(&timer.timer);
     CHECK(ran == 1 && starts == 1 && soft == 1150, "the soonest of three starts the timer once");
-    bkl_timer_by(&timer, 1200);
+    svc_timer_by(&timer, 1200);
     CHECK(starts == 1, "and stands afterwards");
     names[1] = 0;
     now = 1150;
@@ -174,12 +161,12 @@ static void gathered(void)
 static void soon(void)
 {
     clear();
-    bkl_timer_by(&timer, 1100);
-    bkl_timer_soon(&timer);
+    svc_timer_by(&timer, 1100);
+    svc_timer_soon(&timer);
     CHECK(starts == 2 && soft == clock_ns + 1000000, "a poll is a millisecond away");
     clock_ns += 400000;
-    bkl_timer_soon(&timer);
-    bkl_timer_by(&timer, 1001);
+    svc_timer_soon(&timer);
+    svc_timer_by(&timer, 1001);
     CHECK(starts == 2, "and nothing puts it off");
     names[0] = 1300;
     names[2] = 1200;
@@ -200,11 +187,11 @@ static void looks(void)
 {
     clear();
     now = 4 * IDLE_LOOK_TICKS;
-    bkl_timer_look(&timer);
+    svc_timer_look(&timer);
     CHECK(starts == 1 && soft == 5 * IDLE_LOOK_TICKS, "a look is a whole wait away on the grid");
     locked_event(&timer.timer);
     now = 5 * IDLE_LOOK_TICKS - 1;
-    bkl_timer_look(&timer);
+    svc_timer_look(&timer);
     CHECK(starts == 2 && soft == 5 * IDLE_LOOK_TICKS, "and at the grid's next count off it");
     locked_event(&timer.timer);
     now = 1000;
@@ -215,11 +202,11 @@ static void panics(void)
 {
     clear();
     panicking = 1;
-    bkl_timer_by(&timer, 1100);
-    bkl_timer_soon(&timer);
+    svc_timer_by(&timer, 1100);
+    svc_timer_soon(&timer);
     CHECK(starts == 0, "a panic starts no timer");
     panicking = 0;
-    bkl_timer_by(&timer, 1100);
+    svc_timer_by(&timer, 1100);
     CHECK(starts == 1, "and leaves none marked as started");
     locked_event(&timer.timer);
 }
@@ -234,10 +221,10 @@ static void own_work(void)
  * alone. */
 static void own(void)
 {
-    static struct bkl_timer mine = OWN_TIMER_INIT(own_work, 0);
+    static struct svc_timer mine = SVC_TIMER_INIT(own_work);
 
     clear();
-    own_timer_event(&mine.timer);
+    svc_timer_event(&mine.timer);
     CHECK(ran == 1 && starts == 0, "a timer whose work has locks of its own runs it once");
 }
 
@@ -250,6 +237,6 @@ int main(void)
     looks();
     panics();
     own();
-    printf("bkltimer_hosttest: %s\n", failures ? "FAILED" : "PASS");
+    printf("svctimer_hosttest: %s\n", failures ? "FAILED" : "PASS");
     return failures != 0;
 }

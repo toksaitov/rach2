@@ -3,7 +3,7 @@
  * model of the chip.
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
- * host-deps: tests/host/compat/bkltimer_host.c
+ * host-deps: tests/host/compat/svctimer_host.c
  * host-deps: tests/host/compat/net_beside_none.c
  *
  * The chip is not emulated by QEMU or anything else on the development host,
@@ -950,7 +950,7 @@ static void m_udelay(unsigned usec)
 /* ------------------------------------------------------------------ */
 
 #include "network/driver/rtl8168.c"
-#include "compat/bkltimer_host.h"
+#include "compat/svctimer_host.h"
 #include "idle_timer.h"
 
 /** Mark the driver's lock in the model. */
@@ -1632,43 +1632,43 @@ static void look_rows(void)
 
     model_reset();
     model_ticks = 4 * IDLE_LOOK_TICKS + 3;
-    CHECK(rtl8168_init(&model_iface, 0) == NETDEV_UP && bkl_timer_left(&r8168_timer) == 1,
+    CHECK(rtl8168_init(&model_iface, 0) == NETDEV_UP && svc_timer_left(&r8168_timer) == 1,
           "looks: the bring-up starts them");
     model_ticks++;
-    CHECK(bkl_timers_pass() == 1 && r8168_msi_vector == 48 && bkl_timer_left(&r8168_timer) == 1,
+    CHECK(svc_timers_pass() == 1 && r8168_msi_vector == 48 && svc_timer_left(&r8168_timer) == 1,
           "looks: a millisecond apart with no thread for the messages to wake");
     r8168_threaded = 1;
     model_ticks++;
-    CHECK(bkl_timers_pass() == 1 && bkl_timer_left(&r8168_timer) == LOOK_WAIT,
+    CHECK(svc_timers_pass() == 1 && svc_timer_left(&r8168_timer) == LOOK_WAIT,
           "looks: a tenth of a second apart once the thread serves the messages");
     model_swallow_doorbell = 1;
     CHECK(rtl8168_tx(model_iface.dev, frame, sizeof(frame)) == NETDEV_TX_OK &&
-              bkl_timer_left(&r8168_timer) == 1,
+              svc_timer_left(&r8168_timer) == 1,
           "looks: the next tick after a frame was sent");
     model_ticks++;
-    CHECK(bkl_timers_pass() == 1 && bkl_timer_left(&r8168_timer) == 1 && r8168_pending,
+    CHECK(svc_timers_pass() == 1 && svc_timer_left(&r8168_timer) == 1 && r8168_pending,
           "looks: and each tick while the chip has it");
     model_swallow_doorbell = 0;
     model_tx_drain();
     r8168_run_poll();
     model_ticks++;
-    CHECK(bkl_timers_pass() == 1 && bkl_timer_left(&r8168_timer) == LOOK_WAIT,
+    CHECK(svc_timers_pass() == 1 && svc_timer_left(&r8168_timer) == LOOK_WAIT,
           "looks: and a tenth of a second apart again once it has gone");
     model_reg[R8168_INTRSTATUS] = 0x80; /* transmit descriptor unavailable */
     model_ticks += IDLE_LOOK_TICKS;
-    CHECK(bkl_timers_pass() == 1 && !r8168_missed && !r8168_pending &&
-              bkl_timer_left(&r8168_timer) == LOOK_WAIT,
+    CHECK(svc_timers_pass() == 1 && !r8168_missed && !r8168_pending &&
+              svc_timer_left(&r8168_timer) == LOOK_WAIT,
           "looks: and with a status whose source is not enabled, as after a frame sent");
     model_reg[R8168_INTRSTATUS] = R8168_INTR_RXOK;
     model_ticks += IDLE_LOOK_TICKS;
-    CHECK(bkl_timers_pass() == 1 && r8168_missed && bkl_timer_left(&r8168_timer) == 1,
+    CHECK(svc_timers_pass() == 1 && r8168_missed && svc_timer_left(&r8168_timer) == 1,
           "looks: a status no message announced has them a millisecond apart");
     r8168_run_poll();
     model_reg[R8168_INTRSTATUS] = R8168_INTR_RXOK;
     model_handler(0);
     r8168_run_poll();
     model_ticks++;
-    CHECK(bkl_timers_pass() == 1 && bkl_timer_left(&r8168_timer) == LOOK_WAIT,
+    CHECK(svc_timers_pass() == 1 && svc_timer_left(&r8168_timer) == LOOK_WAIT,
           "looks: until the next message");
     r8168_msi_storms = 1;
     batch.generation = r8168_generation;
@@ -1678,10 +1678,10 @@ static void look_rows(void)
     r8168_deliver(&batch);
     irq_leave();
     net_unlock(flags);
-    CHECK(bkl_timer_left(&r8168_timer) == 1, "looks: a storm has them a millisecond apart at once");
+    CHECK(svc_timer_left(&r8168_timer) == 1, "looks: a storm has them a millisecond apart at once");
     rtl8168_stop(model_iface.dev);
     model_ticks++;
-    CHECK(bkl_timers_pass() == 1 && bkl_timer_left(&r8168_timer) == -1,
+    CHECK(svc_timers_pass() == 1 && svc_timer_left(&r8168_timer) == -1,
           "looks: a stopped card is not looked at");
     r8168_threaded = 0;
     CHECK(!model_bad_lock && !lock_depth && !model_ring_lock, "looks: lock order and balance");

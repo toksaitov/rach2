@@ -6,7 +6,7 @@
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/spinlock_host.c rach2/sys/wcwidth.c
  * host-deps: rach2/sys/tick.c tests/host/compat/fault_host.c
- * host-deps: tests/host/compat/bkltimer_host.c
+ * host-deps: tests/host/compat/svctimer_host.c
  * host-cflags: -DRACH2_HOST_CPU
  *
  * The console, the log and the panic are included whole, and `k_stop` jumps

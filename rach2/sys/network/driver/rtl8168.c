@@ -34,7 +34,7 @@
  * License, version 2 only, and it keeps that license (COPYING).
  */
 
-#include "../../bkltimer.h"
+#include "../../svctimer.h"
 #include "../../klog.h"
 #include "../../lib/kstring.h"
 #include "rtl8168.h"
@@ -209,7 +209,7 @@ static uint32_t r8168_look_work; /* frames polled on a look's request with MSI o
 static int r8168_missed;
 static void r8168_look(void);
 static void r8168_look_next(void);
-static struct bkl_timer r8168_timer = NET_TIMER_INIT(r8168_look, BKL_TICK_NETDEV);
+static struct svc_timer r8168_timer = NET_TIMER_INIT(r8168_look);
 
 /*
  * The rings and their buffers, in .bss, which this kernel's image places
@@ -1395,7 +1395,7 @@ static int rtl8168_tx(void *dev, const uint8_t *data, uint16_t len)
     io->w8(R8168_TXPOLL, R8168_TXPOLL_NPQ);
     r8168_tx_packets++;
     spin_unlock(&r8168_lock);
-    bkl_timer_by(&r8168_timer, (uint32_t)tick_count() + 1u);
+    svc_timer_by(&r8168_timer, (uint32_t)tick_count() + 1u);
     net_link_leave(flags);
     return NETDEV_TX_OK;
 }
@@ -1620,11 +1620,11 @@ static void r8168_look_next(void)
         return;
     }
     if (polled) {
-        bkl_timer_soon(&r8168_timer);
+        svc_timer_soon(&r8168_timer);
     } else if (sent) {
-        bkl_timer_by(&r8168_timer, (uint32_t)tick_count() + 1u);
+        svc_timer_by(&r8168_timer, (uint32_t)tick_count() + 1u);
     } else {
-        bkl_timer_look(&r8168_timer);
+        svc_timer_look(&r8168_timer);
     }
 }
 
@@ -1717,7 +1717,6 @@ static void r8168_interrupts_enable(void)
         return;
     }
     register_isr_handler((uint8_t)vector, rtl8168_isr, "rtl8168");
-    isr_register_flags((uint8_t)vector, rtl8168_isr, ISR_UNLOCKED);
     if (pci_msi_enable(&r8168_pci, (uint8_t)vector) != 0) {
         klog(KLOG_INFO, "rtl8168", "interrupts: polled, the card sends no messages");
         isr_free_vector(vector);

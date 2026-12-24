@@ -187,8 +187,6 @@ int vm_device_map(vma_t *vma, const struct vm_device_ops *ops, void *obj, uint32
     d->vf.regions = 1;
     d->vf.release = vm_device_release;
     d->vf.device = vm_device_page;
-    d->vf.unlocked = ops->unlocked;
-    d->vf.ends_unlocked = ops->unlocked;
     d->ops = ops;
     d->obj = obj;
     d->spaces = ops->spaces ? ops->spaces(obj) : NULL;

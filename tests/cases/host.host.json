@@ -181,11 +181,6 @@
           "source": "scenario"
         },
         {
-          "assertion_id": "bkltimer",
-          "checks": "tests/host/bkltimer_hosttest.c compiles with its host-deps sources under ASan and UBSan and exits 0",
-          "source": "scenario"
-        },
-        {
           "assertion_id": "blank",
           "checks": "tests/host/blank_hosttest.c compiles with its host-deps sources under ASan and UBSan and exits 0",
           "source": "scenario"
@@ -413,6 +408,11 @@
         {
           "assertion_id": "ia32_ipc",
           "checks": "tests/host/ia32_ipc_hosttest.c checks the i386 System V IPC records with and without IPC_64, msgbuf, the ipc msgrcv pair, mq_attr, rlimit, rusage, sysinfo, tms, the robust list head and the old utsname sizes of the x86-64 kernel's compat calls against Linux 6.12 under ASan and UBSan",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "svctimer",
+          "checks": "tests/host/svctimer_hosttest.c compiles with its host-deps sources under ASan and UBSan and exits 0",
           "source": "scenario"
         },
         {

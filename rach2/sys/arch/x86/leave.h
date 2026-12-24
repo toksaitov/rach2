@@ -6,6 +6,6 @@
 
 #include "../../proc/process.h"
 
-void isr_leave_work(isr_params_t *params, process_t *p, int locked);
+void isr_leave_work(isr_params_t *params, process_t *p);
 
 #endif /* _X86_LEAVE_H_ */

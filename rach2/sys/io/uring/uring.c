@@ -170,7 +170,7 @@ static int area_page(void *obj, uint32_t pgoff, uintptr_t *phys)
     return 0;
 }
 
-static const struct vm_device_ops area_vm = {area_page, area_put, NULL, 1, NULL, 1};
+static const struct vm_device_ops area_vm = {area_page, area_put, NULL, 1, NULL};
 
 /** Map a shared ring or the SQEs, with an area reference for the VM file. */
 static int32_t uring_mmap(fd_entry_t *e, vma_t *vma)

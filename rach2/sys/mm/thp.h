@@ -33,7 +33,7 @@ struct vma;
  * khugepaged scanning 4096 pages every 10 seconds, waiting a minute after
  * a huge page could not be had, and collapsing a range that has any page
  * present (max_ptes_none 511), at most 256 of them shared and 64 swapped.
- * The big lock covers a change; a reader takes each word as it stands.
+ * A change stores one word, which a reader takes as it stands.
  */
 struct thp_policy {
     int enabled;              /* THP_ALWAYS, THP_MADVISE or THP_NEVER */

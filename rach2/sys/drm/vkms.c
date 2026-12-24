@@ -842,7 +842,7 @@ static void vkms_vblank(struct vkms_device *v)
 static void vkms_timer_run(struct hrtimer *timer)
 {
     struct vkms_device *v = rb_entry(timer, struct vkms_device, timer);
-    uint64_t start = arch_cycles(), n;
+    uint64_t n;
     int64_t now = vkms_now();
     uint32_t flags;
     int due = 0;
@@ -866,7 +866,6 @@ static void vkms_timer_run(struct hrtimer *timer)
         hrtimer_start(timer, v->next_ns);
     }
     spin_unlock_irqrestore(&v->timer_lock, flags);
-    (void)bkl_tick_charge(BKL_TICK_VKMS, start);
 }
 
 /**

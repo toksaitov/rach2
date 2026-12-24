@@ -3,7 +3,7 @@
  * driver reads from the command line through cmdline.c.
  * host-deps: rach2/sys/cmdline.c rach2/sys/lib/kstd.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
- * host-deps: tests/host/compat/bkltimer_host.c
+ * host-deps: tests/host/compat/svctimer_host.c
  * host-deps: tests/host/compat/spinlock_host.c
  */
 #include <stdarg.h>
@@ -13,7 +13,7 @@ extern int strcmp(const char *a, const char *b);
 
 #undef RACH2_HOSTTEST
 #include "arch/x86/itco.c"
-#include "compat/bkltimer_host.h"
+#include "compat/svctimer_host.h"
 
 extern int vsnprintf(char *out, size_t size, const char *format, va_list ap);
 
@@ -711,7 +711,7 @@ static int feed_ticks(unsigned n)
 
     while (n-- > 0) {
         kernel_ticks++;
-        ran += bkl_timers_pass();
+        ran += svc_timers_pass();
     }
     return ran;
 }
@@ -728,10 +728,10 @@ static void timer_rows(void)
     watchdog.hz = TICK_HZ;
     feed_seen = (uint32_t)kernel_ticks;
     itco_feed_next();
-    CHECK(bkl_timer_left(&feed_timer) < 0);
+    CHECK(svc_timer_left(&feed_timer) < 0);
     registered = 1;
     itco_feed_next();
-    CHECK(bkl_timer_left(&feed_timer) < 0); /* halted */
+    CHECK(svc_timer_left(&feed_timer) < 0); /* halted */
     CHECK(itco_boot_arm(&watchdog) == 0);
     itco_feed_next();
     fed = model.writes;
@@ -739,7 +739,7 @@ static void timer_rows(void)
     CHECK(feed_ticks(10u * (5u * TICK_HZ / 2u + 1u)) == 10 && model.writes == fed + 11);
     CHECK(itco_open(NULL, NULL, 0) == 0);
     fed = model.writes;
-    CHECK(feed_ticks(60u * TICK_HZ) <= 1 && model.writes == fed && bkl_timer_left(&feed_timer) < 0);
+    CHECK(feed_ticks(60u * TICK_HZ) <= 1 && model.writes == fed && svc_timer_left(&feed_timer) < 0);
     CHECK(itco_write(NULL, "V", 1) == 1);
     itco_close(NULL);
     CHECK(feed_ticks(60u * TICK_HZ) == 0);
@@ -753,7 +753,7 @@ static void timer_rows(void)
     itco_feed_next();
     fed = model.writes;
     (void)feed_ticks(20u * TICK_HZ - 1u);
-    CHECK(model.writes > fed && bkl_timer_left(&feed_timer) == 1);
+    CHECK(model.writes > fed && svc_timer_left(&feed_timer) == 1);
     fed = model.writes;
     CHECK(feed_ticks(60u * TICK_HZ) == 1 && model.writes == fed && watchdog.open_left == 0);
 
@@ -762,7 +762,7 @@ static void timer_rows(void)
     watchdog.hz = TICK_HZ;
     model.stuck_halt = 1;
     itco_shutdown();
-    CHECK(bkl_timer_left(&feed_timer) < 0); /* NO_REBOOT holds the reset back */
+    CHECK(svc_timer_left(&feed_timer) < 0); /* NO_REBOOT holds the reset back */
     registered = 0;
     watchdog.open_limited = 0;
 }

@@ -202,7 +202,6 @@ int vtd_hw_fault_vector(void)
         return -1;
     }
     register_isr_handler((uint8_t)v, fault_isr, "dmar");
-    isr_register_flags((uint8_t)v, fault_isr, ISR_UNLOCKED);
     return v;
 }
 

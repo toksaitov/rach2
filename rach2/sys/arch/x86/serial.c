@@ -442,7 +442,6 @@ void serial_enable_rx_irq(void)
         return;
     }
     set_isr_handler(SERIAL_VECTOR, &_serial_rx_handler, "com1");
-    isr_register_flags(SERIAL_VECTOR, &_serial_rx_handler, ISR_UNLOCKED);
     pic_unmask_irq(SERIAL_IRQ);
     _rx_irq_wanted = 1;
     if (!_line_input) {

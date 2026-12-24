@@ -338,7 +338,7 @@ static int itco_status(struct itco *t)
 #ifndef RACH2_HOSTTEST
 #include "board.h"
 #include "portio.h"
-#include "../../bkltimer.h"
+#include "../../svctimer.h"
 #include "../../fs/devfs.h"
 #include "../../fs/file.h"
 #include "../../mm/paging.h"
@@ -374,7 +374,7 @@ static void itco_feed_run(void);
 
 /* The feed's timer: started while the kernel feeds, and so never again once a
  * program has opened the device. */
-static struct bkl_timer feed_timer = OWN_TIMER_INIT(itco_feed_run, BKL_TICK_PLATFORM);
+static struct svc_timer feed_timer = SVC_TIMER_INIT(itco_feed_run);
 
 /** Read a TCO word at `reg` in the validated I/O window. */
 static uint16_t itco_rd(void *ctx, unsigned reg)
@@ -695,7 +695,7 @@ static void itco_feed_next(void)
     if (registered) {
         wait = itco_feed_wait(&watchdog, (uint32_t)kernel_ticks - feed_seen);
         if (wait != 0) {
-            bkl_timer_in(&feed_timer, wait);
+            svc_timer_in(&feed_timer, wait);
         }
     }
 }
@@ -758,22 +758,17 @@ static int feed_waiting(void *arg)
 }
 
 /** The thread watchdogd: sleep until the timer leaves a feed, then do it
- * under the watchdog's lock, without the big lock. A feed is left out when the
- * big lock has been held in one go since about the last one, as by a path that
- * loops or a deadlock: a kernel that has stopped so is reset, though this
- * thread runs. */
+ * under the watchdog's lock. A kernel in which this thread no longer runs
+ * leaves the timer unfed and is reset, as with Linux's watchdogd
+ * (drivers/watchdog/watchdog_dev.c). */
 static void itco_feeder(void)
 {
-    uint32_t held, age;
+    uint32_t held;
 
     arch_irq_enable();
     for (;;) {
         (void)wq_wait_event_idle(&feed_wq, feed_waiting, NULL);
-        age = bkl_hold_age_ms();
         held = spin_lock_irqsave(&watchdog_lock);
-        if (age >= (uint32_t)watchdog.timeout * 500u) {
-            watchdog.feed_due = 0;
-        }
         itco_feed_work(&watchdog);
         spin_unlock_irqrestore(&watchdog_lock, held);
     }

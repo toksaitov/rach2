@@ -27,6 +27,7 @@
 #include "../../proc/rseq.h"
 #include "../../proc/sched.h"
 #include "../../proc/smp.h"
+#include "../../proc/callstat.h"
 #include "../../timer.h"
 #include "../../watchdog.h"
 #include "debugreg.h"
@@ -116,14 +117,6 @@ static isr_handler_t _isr_handlers[256][ISR_MAX_VECTOR_HANDLERS];
  * two devices on one line are two names on it. */
 static const char *_isr_names[256][ISR_MAX_VECTOR_HANDLERS];
 
-/* Each handler's flags (ISR_UNLOCKED), indexed as the chain is. */
-static uint8_t _isr_flags[256][ISR_MAX_VECTOR_HANDLERS];
-
-/* Nonzero for a vector whose chain has a handler and only handlers marked
- * ISR_UNLOCKED, which its router runs without the big lock. A change of a
- * chain clears it before the new handler goes on (`vector_unlocked`). */
-static volatile uint8_t _isr_unlocked[256];
-
 /*
  * How lines 0 to 15 reach the processor: through the 8259 pair, or through
  * the I/O APIC once `isr_lines_to_apic` has run. With the I/O APIC a line is
@@ -142,11 +135,9 @@ static uint16_t lines_pci;
  * x86_64/isr_handler.s call; x86-64's exceptions and interrupts reach the
  * first two through `x86_64_route` (x86_64/idt.c). */
 void _isr_router(isr_params_t *params);
-void isr_router_locked(isr_params_t *params);
 void isr_syscall(isr_params_t *params);
 void isr_syscall_at(isr_params_t *params, uint64_t start);
 int isr_call_ioctl(const isr_params_t *params);
-int isr_entry_lock(const isr_params_t *params);
 
 void _irq_router(isr_params_t *params);
 
@@ -290,10 +281,9 @@ static int _exception_signal(const isr_params_t *params, struct k_siginfo *info)
 }
 
 /**
- * The handler of every processor exception without one of its own
- * (`init_isr`), which takes no big lock: what it reads and changes is the
- * running thread's own, and a signal, the LDT and the log have locks of
- * their own.
+ * The handler of every processor exception without one of its own (`init_isr`):
+ * what it reads and changes is the running thread's own, and a signal, the LDT
+ * and the log have locks of their own.
  *
  * Without a handler the router would return to the faulting instruction,
  * which would fault again without end. A fault taken in user mode (the
@@ -504,12 +494,10 @@ void init_isr(void)
     int vector;
 
     k_memset(&_isr_handlers, 0, sizeof(_isr_handlers));
-    k_memset(&_isr_flags, 0, sizeof(_isr_flags));
 
     for (vector = 0; vector < 32; vector++) {
         if (vector != 2 && vector != 8 && vector != 14 && vector != 18) {
             register_isr_handler((uint8_t)vector, &_exception_handler, "exception");
-            exception_unlock((uint8_t)vector);
         }
     }
     register_isr_handler(2, &_hardware_fault_handler, "nmi");
@@ -534,8 +522,7 @@ static void line_route(int line)
                             (uint8_t)lapic_id());
 }
 
-/** Count one more in `*count`, which processors without the big lock count
- * too. */
+/** Count one more in `*count`, which other processors count too. */
 static void count_up(volatile uint32_t *count)
 {
     uint32_t n;
@@ -553,30 +540,6 @@ static void count_down(volatile uint32_t *count)
     do {
         n = *count;
     } while (arch_atomic_cmpxchg(count, n, n - 1u) != n);
-}
-
-/** Set `vector`'s mark from its chain: nonzero when it has a handler and
- * every handler on it carries ISR_UNLOCKED. Called with the big lock held,
- * after a change of the chain or its flags. */
-static void vector_unlocked(uint8_t vector)
-{
-    int i, n = 0, all = 1;
-
-    for (i = 0; i < ISR_MAX_VECTOR_HANDLERS; i++) {
-        if (_isr_handlers[vector][i] != 0) {
-            n++;
-            all = all && (_isr_flags[vector][i] & ISR_UNLOCKED) != 0;
-        }
-    }
-    _isr_unlocked[vector] = (uint8_t)(n > 0 && all);
-}
-
-/** Clear `vector`'s mark before a handler without ISR_UNLOCKED goes on its
- * chain, so that no router runs the new handler without the big lock. */
-static void vector_relock(uint8_t vector)
-{
-    _isr_unlocked[vector] = 0;
-    sched_mb();
 }
 
 /** A handler went on `vector`: when it is a line's, route the line. */
@@ -634,7 +597,7 @@ void isr_line_release(int line, int level)
     }
 }
 
-/** Return the free message vectors under the big lock. */
+/** Return the free message vectors. */
 int isr_free_vector_count(void)
 {
     return vector_free_count();
@@ -677,11 +640,9 @@ void isr_free_vector(int vector)
         spin_unlock_irqrestore(&handler_lock, flags);
         return;
     }
-    vector_relock((uint8_t)vector);
     for (i = 0; i < ISR_MAX_VECTOR_HANDLERS; i++) {
         _isr_handlers[vector][i] = 0;
         _isr_names[vector][i] = 0;
-        _isr_flags[vector][i] = 0;
     }
     (void)vector_give(vector);
     spin_unlock_irqrestore(&handler_lock, flags);
@@ -709,8 +670,6 @@ void register_isr_handler(uint8_t vector, isr_handler_t handler, const char *nam
     }
     for (i = 0; i < ISR_MAX_VECTOR_HANDLERS; i++) {
         if (_isr_handlers[vector][i] == 0) {
-            vector_relock(vector);
-            _isr_flags[vector][i] = 0;
             _isr_handlers[vector][i] = handler;
             _isr_names[vector][i] = name;
             vector_registered(vector);
@@ -719,41 +678,6 @@ void register_isr_handler(uint8_t vector, isr_handler_t handler, const char *nam
         }
     }
     klog(KLOG_ERR, "isr", "handler: vector %d chain full", vector);
-    spin_unlock_irqrestore(&handler_lock, irqflags);
-}
-
-void isr_register_flags(uint8_t vector, isr_handler_t handler, unsigned int flags)
-{
-    int i;
-    uint32_t irqflags = spin_lock_irqsave(&handler_lock);
-
-    for (i = 0; i < ISR_MAX_VECTOR_HANDLERS; i++) {
-        if (_isr_handlers[vector][i] == handler && handler != 0) {
-            _isr_flags[vector][i] = (uint8_t)flags;
-            vector_unlocked(vector);
-            spin_unlock_irqrestore(&handler_lock, irqflags);
-            return;
-        }
-    }
-    klog(KLOG_ERR, "isr", "handler: not on vector %d's chain", vector);
-    spin_unlock_irqrestore(&handler_lock, irqflags);
-}
-
-void exception_unlock(uint8_t vector)
-{
-    int i;
-    uint32_t irqflags = spin_lock_irqsave(&handler_lock);
-
-    if (vector >= 32) {
-        spin_unlock_irqrestore(&handler_lock, irqflags);
-        return;
-    }
-    for (i = 0; i < ISR_MAX_VECTOR_HANDLERS; i++) {
-        if (_isr_handlers[vector][i] != 0) {
-            _isr_flags[vector][i] |= ISR_UNLOCKED;
-        }
-    }
-    vector_unlocked(vector);
     spin_unlock_irqrestore(&handler_lock, irqflags);
 }
 
@@ -769,14 +693,11 @@ void set_isr_handler(uint8_t vector, isr_handler_t handler, const char *name)
     int i;
     uint32_t irqflags = spin_lock_irqsave(&handler_lock);
 
-    vector_relock(vector);
-    _isr_flags[vector][0] = 0;
     _isr_handlers[vector][0] = handler;
     _isr_names[vector][0] = name;
     for (i = 1; i < ISR_MAX_VECTOR_HANDLERS; i++) {
         _isr_handlers[vector][i] = 0;
         _isr_names[vector][i] = 0;
-        _isr_flags[vector][i] = 0;
     }
     vector_registered(vector);
     spin_unlock_irqrestore(&handler_lock, irqflags);
@@ -786,43 +707,23 @@ void set_isr_handler(uint8_t vector, isr_handler_t handler, const char *name)
  * Run every handler chained on the interrupt's vector.
  *
  * Each shared-line handler inspects its own device first and returns quickly
- * when the interrupt is not its own.
+ * when the interrupt is not its own. Each place of the chain is read once, and
+ * no lock is held: a driver that takes its handler off waits first until no run
+ * of the chain is under way (`isr_vector_sync`), as Linux's handlers run with
+ * the descriptor's lock let go and free_irq waits for them
+ * (kernel/irq/handle.c, handle_irq_event; kernel/irq/manage.c, __free_irq).
  */
 static void _dispatch(isr_params_t *params)
 {
-    isr_handler_t handlers[ISR_MAX_VECTOR_HANDLERS];
-    uint32_t flags;
-    int i, needs_lock = 0, took_lock = 0;
+    const volatile isr_handler_t *chain = _isr_handlers[params->vector];
+    isr_handler_t handler;
+    int i;
 
-    if (params->vector == 2 || params->vector == 8 || params->vector == 18) {
-        /* These chains are immutable once processors take NMIs. */
-        for (i = 0; i < ISR_MAX_VECTOR_HANDLERS; i++) {
-            if (_isr_handlers[params->vector][i]) {
-                _isr_handlers[params->vector][i](params);
-            }
-        }
-        return;
-    }
-    flags = spin_lock_irqsave(&handler_lock);
     for (i = 0; i < ISR_MAX_VECTOR_HANDLERS; i++) {
-        handlers[i] = _isr_handlers[params->vector][i];
-        if (handlers[i] && !(_isr_flags[params->vector][i] & ISR_UNLOCKED)) {
-            needs_lock = 1;
+        handler = chain[i];
+        if (handler) {
+            handler(params);
         }
-    }
-    spin_unlock_irqrestore(&handler_lock, flags);
-    if (needs_lock && params->vector > IRQ_VECTOR(0) && params->vector <= ISR_MSI_LAST &&
-        params->vector != ISR_SYSCALL_VECTOR && !this_cpu()->bkl_depth) {
-        bkl_enter();
-        took_lock = 1;
-    }
-    for (i = 0; i < ISR_MAX_VECTOR_HANDLERS; i++) {
-        if (handlers[i]) {
-            handlers[i](params);
-        }
-    }
-    if (took_lock) {
-        bkl_exit();
     }
 }
 
@@ -883,75 +784,34 @@ static void panic_if_reading(const isr_params_t *params)
 }
 
 /**
- * Charge the hold under way to the ioctl(2) request of the system call in
- * `params`, of either ABI, for bkl/calls. Returns the request's slot plus
- * one, which `smp_call_end` takes, or 0 for another call or a request no
- * slot took. With or without the big lock; `ia32_fast_syscall` (vdso32.c)
- * calls it as `_isr_router` does.
+ * The slot of the ioctl(2) request of the system call in `params`, of either
+ * ABI, plus one, which `callstat_call` counts it by, or 0 for another call or
+ * a request no slot took.
  */
 int isr_call_ioctl(const isr_params_t *params)
 {
     if ((uint32_t)SC_NR(params) != CALL_IOCTL_NR(params)) {
         return 0;
     }
-    return bkl_note_ioctl((uint32_t)SC_ARG(params, 1));
-}
-
-/**
- * Take the big lock for the exception or system call in `params` unless it
- * runs without it, and record which in the thread's frame records
- * (`bkl_frame_push`), for `isr_leave`. A system call is judged by its
- * handler and ABI and the thread's state (`syscall_entry_locked`), an
- * exception by its chain (`exception_unlock`), which has the mark on each
- * vector. Returns nonzero when the lock
- * was taken. Interrupts are off.
- */
-int isr_entry_lock(const isr_params_t *params)
-{
-    int locked = params->vector == SYSCALL_ENTRY ? syscall_entry_locked(params)
-                                                 : !_isr_unlocked[params->vector];
-
-    if (locked) {
-        bkl_enter();
-    }
-    bkl_frame_push(locked);
-    return locked;
+    return callstat_ioctl((uint32_t)SC_ARG(params, 1));
 }
 
 /**
  * Run the system call in `params`, as Linux's `do_syscall_64` does, with
  * interrupts off; `isr_leave` makes its return. `start` is the cycle count
- * of the entry, 0 with the cycle account off. A call that runs without the
- * big lock (`syscall_entry_locked`) pushes a frame record of 0 and does
- * nothing else of the lock's: the entry's name for bkl/calls is not kept,
- * and a hold the call takes is charged to it by its number
- * (`bkl_mark_hold`). A call that takes the lock records the frame, names
- * the hold and keeps the entry's name around the handler
- * (`isr_router_locked`). Either counts in bkl/calls under its number and
- * an ioctl's request, and with the cycle account on its time too
- * (`smp_call_end`). The gate has one handler, the dispatcher
+ * of the entry, 0 with the cycle account off. The call counts in debugfs's
+ * calls under its number and an ioctl's request, and with the cycle account on
+ * its time too (`callstat_call`). The gate has one handler, the dispatcher
  * (`arch_syscall_init`). Inline in both of its callers, so that the native
  * entry's call costs no more than one function.
  */
 static __inline__ void syscall_run(isr_params_t *params, uint64_t start)
 {
-    process_t *p = current_proc;
     uint32_t nr = (uint32_t)SC_NR(params);
-    int ioctl = 0, compat = SC_COMPAT(params);
+    int ioctl = isr_call_ioctl(params), compat = SC_COMPAT(params);
 
-    if (syscall_entry_locked(params)) {
-        bkl_enter();
-        bkl_frame_push(1);
-        ioctl = isr_call_ioctl(params);
-        isr_router_locked(params);
-    } else {
-        p->bkl_frames <<= 1;
-        if (nr == CALL_IOCTL_NR(params)) {
-            ioctl = bkl_note_ioctl((uint32_t)SC_ARG(params, 1));
-        }
-        _isr_handlers[SYSCALL_ENTRY][0](params);
-    }
-    smp_call_end(nr, compat, ioctl, start);
+    _isr_handlers[SYSCALL_ENTRY][0](params);
+    callstat_call(nr, compat, ioctl, start);
 }
 
 /**
@@ -985,41 +845,27 @@ void isr_syscall_at(isr_params_t *params, uint64_t start)
 
 /**
  * Run the handler chain of a processor exception or a system call
- * (`isr_syscall`), under the big lock unless the entry runs without it
- * (`isr_entry_lock`); `isr_leave` gives the lock back. `params` is the
- * saved register frame, so that a handler can change the saved registers,
- * a system call's result for one. An exception during the panic's read of
- * the process or its stack panics before its handler runs
- * (`panic_if_reading`).
+ * (`isr_syscall`). `params` is the saved register frame, so that a handler can
+ * change the saved registers, a system call's result for one. An exception
+ * during the panic's read of the process or its stack panics before its handler
+ * runs (`panic_if_reading`).
  */
 void _isr_router(isr_params_t *params)
 {
+    uint32_t mark;
+
     if (params->vector == SYSCALL_ENTRY) {
         isr_syscall(params);
         return;
     }
     user_entry(params);
     panic_if_reading(params);
-    (void)isr_entry_lock(params);
-    isr_router_locked(params);
-}
-
-/** Dispatch a saved frame, with the big lock held when its entry took it
- * (`isr_entry_lock`); isr_leave releases it. */
-void isr_router_locked(isr_params_t *params)
-{
-    int32_t nr = params->vector == SYSCALL_ENTRY ? (int32_t)SC_NR(params) : -1;
-    struct bkl_entry_saved saved;
-
-    bkl_note_entry((uint32_t)params->vector, nr, bkl_frame_top());
-    bkl_entry_push(&saved, (uint32_t)params->vector, nr,
-                   nr >= 0 && (uint32_t)nr == CALL_IOCTL_NR(params), (uint32_t)SC_ARG(params, 1));
+    mark = callstat_enter((uint32_t)params->vector);
 #ifdef DEBUG
     klog(KLOG_DEBUG, "isr", "interrupt: vector 0x%X", params->vector);
 #endif
-
     _dispatch(params);
-    bkl_entry_pop(&saved);
+    callstat_leave(mark);
 }
 
 int isr_call_entry(const process_t *p, uint32_t *cmd)
@@ -1033,21 +879,15 @@ int isr_call_entry(const process_t *p, uint32_t *cmd)
     }
     if ((uint32_t)nr == CALL_IOCTL_NR(f)) {
         *cmd = (uint32_t)SC_ARG(f, 1);
-        return BKL_PROFILE_IOCTL;
+        return CALL_IOCTL;
     }
-    return nr < BKL_ENTRY_SYSCALLS ? (int)nr : BKL_KEY_BIGCALL;
-}
-
-int isr_call_compat(const process_t *p)
-{
-    return !p->kthread_entry && p->in_syscall && SC_COMPAT(proc_user_frame(p));
+    return nr < CALL_SYSCALLS ? (int)nr : CALL_BIG;
 }
 
 /**
  * Dispatch the NMI, the double fault or the machine check, which arrive at
- * any instruction, without the big lock: their handlers report and stop,
- * and the processor they interrupted may hold the lock, spin for it, or be
- * between the exchange that takes it and the count of its depth. On x86-64
+ * any instruction, inside a spinlock's hold or its wait among them: their
+ * handlers report and stop, and wait for no lock. On x86-64
  * each arrives on an interrupt stack of its own. On i686 the NMI and the
  * machine check arrive on the stack in use, and the double fault starts a
  * task of its own (`isr_double_fault`), which does not come here.
@@ -1059,36 +899,22 @@ void isr_paranoid_router(isr_params_t *params)
 
 /**
  * The return from a router to the interrupted code, with interrupts off:
- * give back the big lock the router took, after the work of a return to
- * user mode when the thread's work bits or ended threads call for it
- * (`isr_leave_work`), and note the cycle count of a return to user mode
+ * nothing for kernel code; for user code the work the thread's work bits call
+ * for (`isr_leave_work`), and the cycle count of the return
  * (`user_cycles`) when the cycle account is on, so that a tick held while
  * interrupts were off in the kernel and taken at the return's first user
  * instruction charges the kernel's time as system time
- * (`sched_account_tick`). A forked child's first return comes here too,
- * with the depth its fork gave it.
+ * (`sched_account_tick`). A forked child's first return comes here too.
  */
 void isr_leave(isr_params_t *params)
 {
     process_t *p = current_proc;
-    int locked;
 
-    if (p) {
-        locked = (int)(p->bkl_frames & 1u);
-        p->bkl_frames >>= 1;
-    } else {
-        locked = bkl_frame_pop();
-    }
     if (!FRAME_USER(params)) {
-        if (locked) {
-            bkl_exit();
-        }
         return;
     }
     if ((p->work & WORK_EXIT) != 0) {
-        isr_leave_work(params, p, locked);
-    } else if (locked) {
-        bkl_exit();
+        isr_leave_work(params, p);
     }
     if (sched_cycle_account) {
         this_cpu()->user_cycles = arch_cycles();
@@ -1096,7 +922,7 @@ void isr_leave(isr_params_t *params)
 }
 
 /**
- * Take a local vector, without the big lock: the interprocessor interrupt,
+ * Take a local vector: the interprocessor interrupt,
  * whose request is in this processor's record (`smp_ipi`), and the APIC's
  * spurious vector, which needs no end-of-interrupt.
  *
@@ -1107,17 +933,16 @@ void isr_leave(isr_params_t *params)
  * request left after the service reads its record comes with an interrupt
  * of its own, taken after the return, since interrupts stay off.
  *
- * An interprocessor interrupt that finds user mode with a requested
- * reschedule, signal work or its thread's rseq marked takes the switch
- * after its end of interrupt, without the big lock, then returns through
- * `isr_leave`, which takes the lock for signal work or the rseq area, so
- * that a move updates the area, a barrier aborts its section and a signal
- * another processor posted (`sched_wake_signal`) is taken before user code
- * resumes, as Linux's return from the reschedule interrupt runs
- * exit_to_user_mode_loop for _TIF_SIGPENDING. An interrupt in kernel mode
- * leaves the request for the system call's next scheduling point. One that
- * ended an idle halt marks the idle task awake (`sched_idle_awake`), as the
- * device's and the timer's router does.
+ * An interprocessor interrupt that finds user mode with a requested reschedule,
+ * signal work or its thread's rseq marked takes the switch after its end of
+ * interrupt and returns through `isr_leave`, so that a move updates the area, a
+ * barrier aborts its section and a signal another processor posted
+ * (`sched_wake_signal`) is taken before user code resumes, as Linux's return
+ * from the reschedule interrupt runs exit_to_user_mode_loop for
+ * _TIF_SIGPENDING. An interrupt in kernel mode leaves the request for the
+ * system call's next scheduling point. One that ended an idle halt marks the
+ * idle task awake (`sched_idle_awake`), as the device's and the timer's router
+ * does.
  */
 void isr_local_router(isr_params_t *params)
 {
@@ -1135,7 +960,6 @@ void isr_local_router(isr_params_t *params)
         timer_service_ipi();
         if (FRAME_USER(params) && current_proc &&
             (current_proc->work & (WORK_RESCHED | WORK_RSEQ | WORK_SIGNAL)) != 0) {
-            bkl_frame_push(0);
             isr_leave(params);
         }
         return;
@@ -1152,33 +976,25 @@ void isr_local_router(isr_params_t *params)
  */
 static void irq_dispatch(isr_params_t *params, int timer_kind)
 {
-    struct bkl_entry_saved saved;
     int queue = (timer_kind & APIC_HR_QUEUE) != 0;
     int after = queue && (timer_kind & APIC_HR_TICK) != 0 && !timer_tick_shared();
-    uint64_t t = arch_cycles();
 
     irq_enter();
-    bkl_entry_push(&saved, (uint32_t)params->vector, -1, 0, 0);
     if (params->vector != IRQ_VECTOR(0)) {
         _dispatch(params);
     } else {
         if (queue && !after) {
             apic_queue_interrupt(params);
-            t = bkl_tick_charge(BKL_TICK_QUEUE, t);
         }
         if ((timer_kind & APIC_HR_TICK) != 0) {
             _dispatch(params);
         } else if ((timer_kind & APIC_HR_SLICE) != 0) {
             apic_slice_interrupt();
-            (void)bkl_tick_charge(BKL_TICK_SLICE_END, t);
         }
         if (after) {
-            t = arch_cycles();
             apic_queue_interrupt(params);
-            (void)bkl_tick_charge(BKL_TICK_QUEUE, t);
         }
     }
-    bkl_entry_pop(&saved);
     irq_leave();
 }
 
@@ -1263,10 +1079,8 @@ static void message_enter(uint32_t vector, int timer)
 }
 
 /**
- * Take the big lock, unless every handler of the chain runs without it
- * (`isr_register_flags`) or the vector is the tick's, count a device's
- * interrupt, run its vector's chain and end it at the controller it came
- * through; `isr_leave` gives the lock back.
+ * Count a device's interrupt, run its vector's chain and end it at the
+ * controller it came through.
  *
  * A message from a PCI device, vector 48 and up, has no 8259 line to
  * acknowledge, and is an edge: the local APIC's end-of-interrupt comes
@@ -1305,13 +1119,10 @@ static void message_enter(uint32_t vector, int timer)
  * scheduler's task clock leaves out (`irq_time_exit`); the switch comes
  * after it.
  *
- * The tick takes no big lock here: its handler runs the clock's pass, the
- * accounting and the timer pass without it, each under a spinlock of its
- * own, and takes the lock itself, by a try, only for the work that still
- * needs it (`timer_handler`, kernel.c), as Linux's tick takes no global
- * lock (kernel/time/tick-sched.c:253-278, kernel/time/timer.c:2514-2529).
- * A holder of the lock on another processor, such as the sound mix's, so
- * takes nothing from this processor's ticks or from its user code.
+ * The tick's handler runs the clock's pass, the accounting and the timer pass,
+ * each under a spinlock of its own (`timer_handler`, kernel.c), as Linux's tick
+ * takes no global lock (kernel/time/tick-sched.c:253-278,
+ * kernel/time/timer.c:2514-2529).
  *
  * The timer's interrupts, the tick and the one between ticks, end first
  * when the lines go through the I/O APIC, as Linux's
@@ -1322,18 +1133,15 @@ static void message_enter(uint32_t vector, int timer)
  * until the handler is done, so the vector cannot come again within it.
  *
  * Every interrupt first lets the local APIC timer go on from an interrupt
- * between ticks or a tick (`apic_hr_entry`), before the big lock, so that a
- * wait for the lock does not hold back the next tick; an interrupt at the
+ * between ticks or a tick (`apic_hr_entry`), before any handler, so that a
+ * wait for a lock does not hold back the next tick; an interrupt at the
  * tick's vector that the clock says is not the tick is acknowledged and
- * goes no further, returning as a tick does, with a frame of its own that
- * holds no lock, so that `isr_leave` pops no frame of the code it
- * interrupted. The timer's interrupts, the tick and the one between
+ * goes no further. The timer's interrupts, the tick and the one between
  * ticks, note when they came and when they went on, which a timed wake
- * they make is measured from (`waketime_expire`). The interrupt between
- * ticks takes the big lock only by a try, to post the signals of the timers
- * it runs (`timer_queue_pass`).
+ * they make is measured from (`waketime_expire`).
  * Every tick runs the lockup detectors' part (`watchdog_tick`) first, since
- * a processor locked up with interrupts off may hold the big lock for good.
+ * a processor locked up with interrupts off may hold a lock for good that a
+ * handler takes.
  * The third timer interrupt in a row whose handlers ran past the timer's
  * next expiry holds the timer off before it returns (`apic_hr_leave`), so
  * that the code it interrupted runs before the next.
@@ -1341,7 +1149,7 @@ static void message_enter(uint32_t vector, int timer)
  * An interrupt that ended a halt, which it knows by the frame's address,
  * marks the idle task awake (`sched_idle_awake`) and resumes with interrupts
  * off. Otherwise a tick already pending at the
- * `iret`, which a wait for the big lock longer than a tick makes likely,
+ * `iret`, which a handler longer than a tick makes likely,
  * arrives before the `cli` that follows the halt, and the processor stays in
  * this router, still marked idle, with ready work on its queue.
  */
@@ -1370,21 +1178,14 @@ static void irq_time_exit(struct percpu *cpu)
     }
 }
 
-/** End an interrupt that went through its chain: close its time, then take
- * the switch a wake or the tick asked for (`sched_irq_exit`). */
-static void irq_leave_chain(struct percpu *cpu)
+/** End an interrupt that went through its chain: close its time, put back the
+ * mark `mark` of the entry it interrupted (`callstat_enter`), then take the
+ * switch a wake or the tick asked for (`sched_irq_exit`). */
+static void irq_leave_chain(struct percpu *cpu, uint32_t mark)
 {
     irq_time_exit(cpu);
+    callstat_leave(mark);
     sched_irq_exit();
-}
-
-/** Charge the cycles since `begun` to row `row` of `bkl/tick` when the
- * interrupt is the local timer's, as `timer` says. */
-static void timer_charge(int timer, int row, uint64_t begun)
-{
-    if (timer) {
-        (void)bkl_tick_charge(row, begun);
-    }
 }
 
 void _irq_router(isr_params_t *params)
@@ -1392,9 +1193,8 @@ void _irq_router(isr_params_t *params)
     int eoi_word_set = lapic_eoi_enter();
     struct percpu *cpu = this_cpu();
     int timer = timer_vector(params->vector);
-    uint32_t wake_irq = timer ? waketime_clock() : 0;
-    int locked = 1, timer_kind;
-    uint64_t begun = arch_cycles();
+    uint32_t wake_irq = timer ? waketime_clock() : 0, mark;
+    int timer_kind;
 #if defined(__x86_64__)
     uintptr_t fp = (uintptr_t)params->rbp;
 #else
@@ -1418,35 +1218,19 @@ void _irq_router(isr_params_t *params)
         count_up(&irq_count);
         count_up(&vector_count[params->vector - 32]);
         count_up(&cpu_vector_count[arch_cpu_id()][params->vector - 32]);
-        bkl_frame_push(0); /* isr_leave pops it as a tick's without the lock */
-        timer_charge(timer, BKL_TICK_STALE, begun);
         irq_time_exit(cpu);
         return;
     }
     if (params->vector == IRQ_VECTOR(0) && (timer_kind & APIC_HR_TICK) != 0) {
-        bkl_tick_hold((uintptr_t)FRAME_PC(params), fp);
         if (!FRAME_USER(params) && FRAME_PC(params) != (unsigned long)arch_idle_resume) {
-            bkl_profile_sample((uintptr_t)FRAME_PC(params), fp);
+            callstat_sample((uintptr_t)FRAME_PC(params), fp);
         }
         watchdog_tick(params);
     }
-    if (params->vector != IRQ_VECTOR(0)) {
-        locked = !_isr_unlocked[params->vector];
-        if (locked) {
-            bkl_enter();
-        }
-    } else {
-        locked = 0;
-    }
-    bkl_frame_push(locked);
     if (timer) {
         cpu->wake_irq_start = wake_irq;
-        cpu->wake_irq_locked = waketime_clock();
     }
-    bkl_note_entry((uint32_t)params->vector, -1, locked);
-    if (locked) {
-        bkl_hold_sample((uintptr_t)FRAME_PC(params), fp);
-    }
+    mark = callstat_enter((uint32_t)params->vector);
     count_up(&irq_count);
     if (params->vector >= 32 && params->vector <= ISR_MSI_LAST) {
         count_up(&vector_count[params->vector - 32]);
@@ -1462,12 +1246,11 @@ void _irq_router(isr_params_t *params)
         if (!timer) {
             count_down(&vector_active[params->vector]);
         }
-        irq_leave_chain(cpu); /* a woken reader runs now, or at the call's exit */
+        irq_leave_chain(cpu, mark); /* a woken reader runs now, or at the call's exit */
         return;
     }
 
     if (lines_apic) {
-        timer_charge(timer, BKL_TICK_ENTER, begun);
         irq_dispatch(params, timer_kind);
         if (params->vector != IRQ_VECTOR(0)) {
             lapic_eoi((uint32_t)params->vector, eoi_word_set);
@@ -1475,8 +1258,7 @@ void _irq_router(isr_params_t *params)
         if (timer) {
             apic_hr_leave(params->vector);
         }
-        timer_charge(timer, BKL_TICK_INTERRUPT, begun);
-        irq_leave_chain(cpu);
+        irq_leave_chain(cpu, mark);
         return;
     }
 
@@ -1490,7 +1272,7 @@ void _irq_router(isr_params_t *params)
     if (timer) {
         apic_hr_leave(params->vector);
     }
-    irq_leave_chain(cpu);
+    irq_leave_chain(cpu, mark);
 }
 
 /**
@@ -1580,7 +1362,7 @@ struct pending_query {
     int pending;
 };
 
-/** Read only this processor's controller; no locks or big lock are taken. */
+/** Read only this processor's controller; no lock is taken. */
 static void pending_on_cpu(void *arg)
 {
     struct pending_query *q = arg;
@@ -1616,8 +1398,8 @@ static int vector_pending(int vector, int here)
 }
 
 /** Read every online controller, since a migrated vector can still be
- * pending on a previous destination. An acknowledged entry waiting for
- * the big lock or running its chain remains pending in vector_active. */
+ * pending on a previous destination. An acknowledged entry that runs its
+ * chain remains pending in vector_active. */
 int isr_vector_pending(int vector)
 {
     return vector_pending(vector, 1);
@@ -1630,7 +1412,7 @@ void isr_vector_sync(int vector)
 
     while (vector_pending(vector, on)) {
         flags = kirq_save();
-        bkl_yield();
+        smp_service();       /* the chain under way may wait for this processor */
         kirq_restore(flags); /* with interrupts on, one pending here is taken now */
         arch_relax();
     }

@@ -811,14 +811,14 @@ int k_panic_reading(void)
 
 #ifdef MM_MODEL_PRESSURE
 /** Nothing: the test looks at the free count itself. */
-void bkl_timer_in(struct bkl_timer *t, uint32_t ticks)
+void svc_timer_in(struct svc_timer *t, uint32_t ticks)
 {
     (void)t;
     (void)ticks;
 }
 
 /** Nothing: no timer of the test's runs. */
-void own_timer_event(struct hrtimer *timer)
+void svc_timer_event(struct hrtimer *timer)
 {
     (void)timer;
 }

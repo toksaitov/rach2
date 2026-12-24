@@ -310,11 +310,9 @@ int mm_get_live(struct mm *mm);
  * there before its put (`mm_drop`), since another holder's may be the last.
  * The directory leaves the space, its count and the table of spaces by
  * directory, with the regions' lock held to write, before its pages are
- * freed, so that the walks, which run without the big lock
- * (`free_user_pages`), work on tables nothing else reaches: a holder that is
- * not a user, as reclaim is, reads the directory under that lock and finds
- * none, as after the put. The end takes the big lock itself for a file
- * whose release needs it.
+ * freed, so that the walks (`free_user_pages`) work on tables nothing else
+ * reaches: a holder that is not a user, as reclaim is, reads the directory
+ * under that lock and finds none, as after the put.
  * Linux's exit_mmap likewise frees the regions with preemption on and the
  * space unreachable (mm/mmap.c:1957-1969).
  */
@@ -361,13 +359,12 @@ void mm_unhold(struct mm *mm);
  * as Linux's fault drops it around a read of a file; it finds what it
  * looked up again after.
  *
- * Every change of the regions holds the lock to write and is made without
- * the big lock (regions.h), so every reader of the regions holds the lock,
- * to read or, for a walk that changes them, to write. So does every change
- * of entries that takes a present page away or a right from it
- * (`unmap_user_range`, `paging_protect_range`, `paging_move_range`,
- * `paging_fork_copy`), which the big lock does not keep out: no check that
- * a page is present holds once the regions' lock is let go, and the kernel
+ * Every change of the regions holds the lock to write (regions.h), so every
+ * reader of the regions holds the lock, to read or, for a walk that changes
+ * them, to write. So does every change of entries that takes a present page
+ * away or a right from it (`unmap_user_range`, `paging_protect_range`,
+ * `paging_move_range`, `paging_fork_copy`): no check that a page is present
+ * holds once the regions' lock is let go, and the kernel
  * reaches user memory by copies alone that a missing page ends
  * (usercopy.h). Code that maps what it read elsewhere, as KVM's fault does,
  * holds the regions' lock to read and counts on `changing` and `changes` for
@@ -441,8 +438,7 @@ uint32_t mm_ptl_lock(struct mm *mm);
 /** Give back the page-table lock `mm_ptl_lock` took. */
 void mm_ptl_unlock(struct mm *mm, uint32_t flags);
 
-/** Release the files whose last region went (`vm_file_reap`), each under the
- * big lock but one whose release runs without it (`ends_unlocked`), unless the
+/** Release the files whose last region went (`vm_file_reap`), unless the
  * calling thread holds a regions' lock: a release may unmap a device object's
  * pages from every space (`paging_zap_device`), which takes their locks.
  * Returns once every file whose last put was the calling thread's is released,

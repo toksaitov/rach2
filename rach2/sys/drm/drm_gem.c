@@ -865,8 +865,8 @@ static void shmem_vm_put(void *obj)
 
 /* Its frames are under the table's own lock, and an import's exporter gives
  * them under its own. */
-static const struct vm_device_ops shmem_vm_ops = {
-    shmem_vm_page, shmem_vm_put, NULL, 0, drm_gem_object_spaces, 1};
+static const struct vm_device_ops shmem_vm_ops = {shmem_vm_page, shmem_vm_put, NULL, 0,
+                                                  drm_gem_object_spaces};
 
 /** The `mmap` of a shmem object: a device region over its frames. */
 static int32_t shmem_obj_mmap(struct drm_gem_object *obj, vma_t *vma)
