@@ -339,15 +339,15 @@ int vfs_stamp_begin(const struct vfs_stamp *st);
 int vfs_stamp_begin_as(const struct vfs_stamp *st, int kind);
 
 /** Whether the calling thread's last stamp to be asked no longer held, which
- * this clears: its next walk is then the whole one, which waits until no
- * change is under way (`vfs_seq_wait`), since the one attempt would
- * give a stamp that cannot hold while a change elsewhere lasts, and the call
- * would begin again and again. */
+ * this clears: its next walk is then a full one, which waits until no change is
+ * under way (`vfs_seq_wait`), since a cached one would give a stamp that cannot
+ * hold while a change elsewhere lasts, and the call would begin again and
+ * again. */
 int vfs_stamp_failed(void);
 
-/* The events of the walk gate (`walk_gate`), of which the one attempt of a call
- * (`vfs_resolve_cached`) reaches the second, the third and the last, and any
- * other walk the rest: an attempt begins, with its start taken; one attempt has
+/* The events of the walk gate (`walk_gate`), of which a cached walk
+ * (`vfs_resolve_cached`) reaches the second, the third and the last, and a full
+ * walk the rest: an attempt begins, with its start taken; a cached walk has
  * taken its start and sequence and not yet walked; it gave up; the walk has
  * looked a name up and not yet used the answer; it found that something it had
  * read has changed and starts again; a call that changes what its walk found
@@ -363,8 +363,8 @@ int vfs_stamp_failed(void);
  * rename, a truncation, a change of attributes, or the publication of a mount
  * or a bind; the walk is about to take a `..`; it has read a symbolic link's
  * absolute target and not yet moved to the root; it has reached its end and not
- * yet made its last check (`walk_end`); and one attempt has followed a symbolic
- * link and not yet taken the next name (`walk_follow`). */
+ * yet made its last check (`walk_end`); and a cached walk has followed a
+ * symbolic link and not yet taken the next name (`walk_follow`). */
 #define WALK_GATE_FULL     0
 #define WALK_GATE_UNLOCKED 1
 #define WALK_GATE_MISS     2

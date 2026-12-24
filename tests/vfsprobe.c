@@ -1531,7 +1531,7 @@ static void gated_swap(void)
  * A walk that a change comes between at a sleep starts again from its root, as
  * Linux's does when its sequences fail (fs/namei.c `try_to_unlazy` in 6.12).
  * The gate stops a child's O_CREAT open of ../x/f, whose `..`, which stays at
- * the child's root, only a whole walk takes for a creation, where
+ * the child's root, only a full walk takes for a creation, where
  * the lookup of x may sleep, as one of ext2 does when it reads the directory
  * from the disk, and the parent swaps x and y: the walk goes again and reads
  * the 3 bytes of the new x's f, where going on in the directory it held would
