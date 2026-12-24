@@ -397,8 +397,7 @@ void arch_regset_get(const struct process *t, unsigned long type, uint8_t *out);
 long arch_regset_set(struct process *t, unsigned long type, const uint8_t *in, uint32_t len);
 
 /** At a switch to `next`: load the hardware breakpoints `next` has, or
- * clear the processor's enables when it has none. The caller holds the big
- * lock with interrupts off. */
+ * clear the processor's enables when it has none. Interrupts are off. */
 void arch_debug_switch(const struct process *next);
 
 /** The bytes of the floating-point notes of one thread in a core file. */

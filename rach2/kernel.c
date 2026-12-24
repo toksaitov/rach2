@@ -303,7 +303,7 @@ static uint32_t timer_passes_late;
 /* The clock's pass has one writer at a time, as Linux's `jiffies_lock`
  * (kernel/time/tick-sched.c:91); a tick that finds another processor in the
  * pass leaves the pass to it, since that one counts the ticks due from the
- * reference whoever's tick it is. Row 11 of the lock order. */
+ * reference whoever's tick it is. Row 10 of the lock order. */
 static struct spinlock clock_pass_lock = SPINLOCK_INIT_NAMED("clock_pass");
 
 static void timer_clock_try(int late);
@@ -1739,9 +1739,8 @@ static uintptr_t boot_stack(struct mm *mm, int argc, char *argv[], char *envp[],
  * terminal to a login session.
  *
  * The scheduler is enabled, since fork and waitpid need it, and the debug
- * shell stops reading the console. The boot and the debug shell hold the big
- * lock until here; a program in user mode holds none, so it is let go, with
- * interrupts off, just before the entry.
+ * shell stops reading the console. Interrupts are off just before the entry,
+ * whose return to user mode turns them on.
  */
 static void enter_program(struct mm *mm, const char *name, uintptr_t entry, uintptr_t sp)
 {

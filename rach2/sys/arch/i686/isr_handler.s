@@ -292,10 +292,10 @@ isr_common_handler:
     addl $4, %esp
 
 # The return through the frame at the stack pointer, where a forked child's
-# first switch also comes after its tail. isr_leave (isr.c)
-# delivers a pending signal on a return to user mode, which may rewrite the
-# frame or end the thread; then the segment registers the entry saved, the TLS selector in gs among them,
-# are loaded again, and iret restores IF from the saved EFLAGS.
+# first switch also comes after its tail. isr_leave (isr.c) delivers a pending
+# signal on a return to user mode, which may rewrite the frame or end the
+# thread; then the segment registers the entry saved, the TLS selector in gs
+# among them, are loaded again, and iret restores IF from the saved EFLAGS.
 .globl isr_return
 isr_return:
     pushl %esp

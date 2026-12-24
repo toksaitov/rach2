@@ -266,8 +266,9 @@ static void tlb_wait(void)
  * (`space_stale`), as Linux skips a processor in lazy TLB mode. The switch
  * may come meanwhile, so the mark is a handshake: the mark, a full
  * barrier, and a second read of that processor's `current`, against the
- * switch's store of `current`, the full barrier of letting the run queues'
- * lock go, and its read of the mark (`switch_space`, context.c). Either the
+ * switch's store of `current`, its full barrier (the exchange in `schedule`,
+ * since letting the run queues' lock go is a plain store and orders nothing
+ * here), and its read of the mark (`switch_space`, context.c). Either the
  * switch sees the mark and loads the space again, or the second read sees
  * the new thread and the processor is interrupted. This spares an idle
  * processor a wake for each page that `fork` or `munmap` changes in a
