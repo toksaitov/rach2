@@ -4,6 +4,7 @@
  */
 
 #include "ext2_internal.h"
+#include "ext4_htree.h"
 
 /** Refuse symbolic link `n`, damaged as `why` says: logged, reported to the
  * mount's policy (`ext2_mark_error`) and -EIO. The caller holds no buffer. */
@@ -939,6 +940,39 @@ int ext2_unlink(struct vfs_mount *mnt, void *dir, const char *name)
     return rc;
 }
 
+/** Give the new directory `n`, whose parent is inode `parent`, its first block
+ * with `.` and `..` on a volume without a journal, where the cache writes the
+ * block before the inode that will name it (DIR_ORDER). The caller sets the
+ * size. 0 or -errno. */
+static int first_block(struct ext2_mount *em, struct ext2_node *n, uint32_t parent)
+{
+    uint32_t b;
+    uint8_t head[24];
+    int fresh, rc = ext2_map_alloc(em, n, 0, &b, &fresh);
+
+    if (rc != 0) {
+        return rc;
+    }
+    ext2_dir_changed(n);
+    k_memset(head, 0, sizeof(head));
+    LE32_PUT(head, n->ino);
+    LE16_PUT(head + 4, 12);
+    head[6] = 1;
+    head[7] = (em->incompat & EXT2_INCOMPAT_FILETYPE) ? 2 : 0;
+    head[8] = '.';
+    LE32_PUT(head + 12, parent);
+    LE16_PUT(head + 16, em->block_size - 12);
+    head[18] = 2;
+    head[19] = head[7];
+    head[20] = '.';
+    head[21] = '.';
+    rc = ext2_shared_block_new(em, (uint64_t)b * em->block_size, head, 24, DIR_ORDER);
+    if (rc == 0) {
+        ext2_dir_block_note(em, (uint64_t)b * em->block_size);
+    }
+    return rc;
+}
+
 /**
  * The `mkdir` of `vfs_ops`: a new directory `name` in `dir`, with the
  * permission bits of `mode` and the ACLs it takes from `dir`, stored first
@@ -947,14 +981,15 @@ int ext2_unlink(struct vfs_mount *mnt, void *dir, const char *name)
  * parent's entry last; a stop before the inode leaves a set bit with nothing
  * behind it. On a mount that writes back the same order is kept in the
  * cache, without a write before the call returns: the new inode waits for
- * the block, the parent's entry for the inode (`ext2_shared_block_new`,
+ * the block, the parent's entry for the inode (`first_block`,
  * `ext2_inode_commit`), where Linux's `ext2_make_empty` writes both
  * (fs/ext2/dir.c:650 in Linux 6.12.115), and the new inode for the parent's
  * raised count, since e2fsck counts its `..` once it is live, named or not;
  * Linux writes that count after the entry (`ext2_mkdir` raises it before
  * `ext2_add_link`, whose `ext2_handle_dirsync` ends in
  * `sync_inode_metadata`). So a stop leaves the count above the names rather
- * than below them.
+ * than below them. With a journal the block is a directory's as any other,
+ * with its checksum (`ext2_dir_make`).
  * A failure frees the new inode (`new_end`), and lowers the parent's
  * count again in memory when the entry was not written, which the parent's
  * mark has its next store write, with a journal at the end of the same handle
@@ -969,9 +1004,8 @@ int ext2_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode
     struct ext2_node *d = dir ? dir : mnt->root;
     struct ext2_room room;
     struct ext2_new w;
-    uint32_t b = 0, links;
-    uint8_t head[24];
-    int rc, fresh;
+    uint32_t links;
+    int rc;
 
     rc = name_room(mnt, d, name, &room);
     if (rc != 0) {
@@ -986,26 +1020,9 @@ int ext2_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode
     }
     rc = ext2_acl_init(mnt, w.n, &w.acls);
     if (rc == 0) {
-        rc = ext2_map_alloc(em, w.n, 0, &b, &fresh);
+        rc = em->journal ? ext2_dir_make(em, w.n, d->ino) : first_block(em, w.n, d->ino);
     }
     if (rc == 0) {
-        ext2_dir_changed(w.n);
-        k_memset(head, 0, sizeof(head));
-        LE32_PUT(head, w.n->ino);
-        LE16_PUT(head + 4, 12);
-        head[6] = 1;
-        head[7] = (em->incompat & EXT2_INCOMPAT_FILETYPE) ? 2 : 0;
-        head[8] = '.';
-        LE32_PUT(head + 12, d->ino);
-        LE16_PUT(head + 16, em->block_size - 12);
-        head[18] = 2;
-        head[19] = head[7];
-        head[20] = '.';
-        head[21] = '.';
-        rc = ext2_shared_block_new(em, (uint64_t)b * em->block_size, head, 24, DIR_ORDER);
-    }
-    if (rc == 0) {
-        ext2_dir_block_note(em, (uint64_t)b * em->block_size);
         links = d->nlink;
         dir_gains(d);
         ext2_stamp(d, T_MTIME | T_CTIME);
