@@ -12784,24 +12784,6 @@ static int table_path(char *path)
     return rc;
 }
 
-/** `nsfs_source` of the bind source `ref`, under the big lock, which the links
- * of /proc need. The root of a mount of /proc is none and takes none. */
-static int source_ns(struct vfs_ref *ref)
-{
-    int big, rc;
-
-    if (ref->mnt->type != &vfs_procfs_type || ref->node == ref->mnt->root) {
-        return 0;
-    }
-    big = !bkl_held();
-    if (big) {
-        bkl_enter();
-    }
-    rc = nsfs_source(ref);
-    node_unlock(big);
-    return rc;
-}
-
 /**
  * Resolve and hold a bind operand, with its path from the mount table.
  * A final proc descriptor link gives the held object (`procfs_fd_ref`), and
@@ -12840,7 +12822,7 @@ static int bind_resolve(const struct vfs_place *at, int flags, struct vfs_ref *r
             vfs_ref_release(ref);
             return rc;
         }
-        rc = link ? 0 : source_ns(ref);
+        rc = link ? 0 : nsfs_source(ref);
         if (rc < 0) {
             return rc;
         }
