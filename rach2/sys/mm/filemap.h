@@ -259,8 +259,9 @@ int filemap_sync_file(const struct open_file *ofd);
 
 /** `filemap_sync_file` for the file `ino` of `mnt`, which a file system names
  * so before a change that must not overtake the file's bytes: its dirty pages
- * are written to the file, and nothing waits for the disk. The caller holds no
- * lock of the file, which each write takes. */
+ * are written to the file, and nothing waits for the disk. Each write takes the
+ * file's lock, which the caller may hold, and is a call of its own to the file
+ * system. */
 int filemap_write_file(const struct vfs_mount *mnt, uint64_t ino);
 
 /** For sync, write back the dirty pages of every file a shared mapping maps
