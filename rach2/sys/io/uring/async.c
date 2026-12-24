@@ -200,7 +200,8 @@ static void work_scan(struct poll_deadline *next)
     int64_t sec, nsec;
     int rc;
 
-    if (++pass == 0) {
+    pass++;
+    if (pass == 0) {
         pass = 1;
     }
     rtc_monotonic(&sec, &nsec);

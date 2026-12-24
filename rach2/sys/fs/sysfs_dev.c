@@ -541,7 +541,7 @@ static void fixed_vars(struct fixed_dev *f)
     char name[NETDEV_NAME_SIZE];
     struct emit e;
     int32_t n;
-    int wlan;
+    int wlan = 0;
 
     if (f->kind == FIXED_NET ? !fixed_net(f->key, name, &wlan)
                              : f->kind == FIXED_BLOCK && devfs_disk_row(f->key, &row) != 1) {

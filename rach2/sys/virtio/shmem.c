@@ -2084,7 +2084,11 @@ static int32_t vshm_attach(fd_entry_t *e, const struct vgs_attach *a)
     klog(KLOG_INFO, "vgpu-shm", "attached: %u KiB, heap %u pages, peer %u, %s",
          (unsigned)(vs->size / 1024u), (unsigned)vs->heap_pages, (unsigned)a->peer,
          vs->bells ? "doorbells offered" : "polling");
-    vs->serial = ++vshm_serial ? vshm_serial : ++vshm_serial;
+    vshm_serial++;
+    if (vshm_serial == 0) {
+        vshm_serial = 1;
+    }
+    vs->serial = vshm_serial;
     e->priv = (void *)(uintptr_t)vs->serial;
     flags = spin_lock_irqsave(&vshm_lock);
     vshm_cur = vs;

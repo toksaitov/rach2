@@ -1534,8 +1534,8 @@ static int vcon_writable(void *arg)
 
 /**
  * Put `n` bytes at `bytes` in the pages of `h`'s port and give the device
- * what they hold, or with `n` 0 only ask whether the port takes any. The
- * pages the device has returned are taken back first, as Linux's
+ * what they hold, or with `n` 0, and `bytes` NULL, only ask whether the port
+ * takes any. The pages the device has returned are taken back first, as Linux's
  * reclaim_consumed_buffers does before a port's writability is judged: those
  * returned while its transmit queue asked for no interrupt have had no reap.
  * Returns the bytes put; -EAGAIN while the port takes none; -ENODEV once it
@@ -1651,7 +1651,7 @@ static int32_t vcon_vport_write(fd_entry_t *e, const char __user *buf, uint32_t 
 
     while (done < count) {
         n = count - done < sizeof(tmp) ? count - done : (uint32_t)sizeof(tmp);
-        put = vcon_vport_put(h, tmp, 0);
+        put = vcon_vport_put(h, NULL, 0);
         if (put == 0) {
             if (copy_from_user(tmp, buf + done, n) != 0) {
                 return done ? (int32_t)done : -EFAULT;
