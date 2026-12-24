@@ -27,6 +27,7 @@
 #include "io.h"
 
 #define WPLACE  "/w"  /* the mount of the writeback cache */
+#define WBIND   "/wb" /* a bind of it */
 #define W_START 8192u /* the bytes "w" has at the daemon at first */
 
 static int wdev = -1;
@@ -187,8 +188,8 @@ static void w_read(const struct fuse_in *in)
     wanswer(in, 0, wbody, len);
 }
 
-/** WRITE of "w" into its bytes, refused with EIO when the case asks, or of
- * "big", whose bytes are counted. */
+/** WRITE of "w" into its bytes, refused with EIO or answered late when the
+ * case asks, or of "big", whose bytes are counted. */
 static void w_write(const struct fuse_in *in)
 {
     struct fuse_io_in io;
@@ -221,6 +222,10 @@ static void w_write(const struct fuse_in *in)
     }
     if (io.offset + io.size > sh->wb_size) {
         sh->wb_size = (uint32_t)(io.offset + io.size);
+    }
+    sh->wb_held += sh->wb_hold != 0;
+    while (sh->wb_hold) {
+        usleep(1000);
     }
     wanswer(in, 0, &out, sizeof(out));
 }
@@ -661,6 +666,38 @@ static void check_pressure(void)
     dprintf(1, "fuse io: the dirty limit and reclaim passed\n");
 }
 
+/** An unmount beside a syncfs that sleeps for the daemon's answer to a WRITE:
+ * a bind keeps the file system, so the unmount passes the syncfs by, which goes
+ * on. The bind then takes the mount's place for the rows after. */
+static void check_sync_unmount(void)
+{
+    static unsigned char page[4096];
+    uint32_t held = sh->wb_held;
+    int fd, status;
+    pid_t syncer;
+
+    require(mkdir(WBIND, 0755) == 0 && mount(WPLACE, WBIND, NULL, MS_BIND, NULL) == 0,
+            "bind the mount");
+    fd = open(WBIND "/w", O_RDWR);
+    require(fd >= 0 && pwrite(fd, page, sizeof(page), 0) == sizeof(page), "write w by the bind");
+    sh->wb_hold = 1;
+    syncer = fork();
+    require(syncer >= 0, "fork the syncfs");
+    if (!syncer) {
+        _exit(syncfs(fd) == 0 ? 0 : errno);
+    }
+    while (sh->wb_held == held) {
+        sched_yield();
+    }
+    require(umount(WPLACE) == 0, "unmount beside a syncfs that waits for the daemon");
+    require(waitpid(syncer, &status, WNOHANG) == 0, "the syncfs waits on");
+    sh->wb_hold = 0;
+    require(waitpid(syncer, &status, 0) == syncer && status == 0, "the syncfs ends");
+    require(close(fd) == 0 && mount(WBIND, WPLACE, NULL, MS_BIND, NULL) == 0 && umount(WBIND) == 0,
+            "put the bind in the mount's place");
+    dprintf(1, "fuse io: an unmount beside a syncfs passed\n");
+}
+
 /** The daemon dies with a page dirty: close reports the page lost, and the
  * mount goes. */
 static void check_death(pid_t daemon)
@@ -702,5 +739,6 @@ void check_writeback(void)
     check_signals();
     check_truncation();
     check_pressure();
+    check_sync_unmount();
     check_death(daemon);
 }

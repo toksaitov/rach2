@@ -87,6 +87,8 @@ struct shared {
     uint32_t wb_fail;       /* answer WRITEs of "w" with EIO */
     uint32_t wb_fail_times; /* answer SETATTRs of its times with EIO */
     uint32_t wb_slow;       /* leave each request queued a few milliseconds */
+    uint32_t wb_hold;       /* keep the answer to a WRITE of "w" while set */
+    uint32_t wb_held;       /* WRITEs whose answer was kept */
     uint32_t wb_size;       /* the size of "w" at the daemon */
     uint32_t wb_end;        /* the furthest end of a WRITE of "w" */
     uint32_t wb_setsize;    /* SETATTRs of "w" that set the size */

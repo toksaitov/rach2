@@ -1010,11 +1010,14 @@ void user_exercise(int policy)
  * whose references fill more requests than the queue takes of others. */
 #define BLK_NAMES 3000u
 
+/* The name whose LOOKUP waits for the judge. */
+#define BLK_SLOW "slow"
+
 /** Serve a fuseblk mount, from after the mount, since a read before it is
  * EPERM: INIT, the root's attributes, LOOKUP of any name as a new file kept
- * for long, and DESTROY, which says so on `told` once every reference
- * LOOKUP gave has come back, and answers only once a byte comes on `hold`;
- * then end at ENODEV. */
+ * for long, but BLK_SLOW, whose LOOKUP says so on `told` and is answered only
+ * once a byte comes on `hold`, and DESTROY, which does the same once every
+ * reference LOOKUP gave has come back; then end at ENODEV. */
 static void serve_blk(int fd, int told, int hold)
 {
     static union {
@@ -1044,6 +1047,10 @@ static void serve_blk(int fd, int told, int hold)
             out.attr.nlink = 2;
             answer(fd, &request.in, 0, &out, sizeof(out));
         } else if (request.in.opcode == FUSE_LOOKUP) {
+            if (strcmp((const char *)body, BLK_SLOW) == 0) {
+                require(write(told, "l", 1) == 1, "say the slow LOOKUP came");
+                require(read(hold, &byte, 1) == 1, "wait for the judge to let its answer go");
+            }
             memset(&made, 0, sizeof(made));
             made.nodeid = 2 + given++;
             made.entry_valid = made.attr_valid = 100000;
@@ -1085,15 +1092,24 @@ static int sleeps_in(pid_t pid, const char *name)
     return strcmp(wchan, name) == 0;
 }
 
-void blk_exercise(void)
-{
-    int control, loop, image, fd, told[2], hold[2], status, n;
-    char path[32], options[96], byte;
-    uint32_t i;
-    struct stat st;
-    pid_t daemon_pid, unmounter;
+/* The loop device of a fuseblk mount, its image, its daemon, and the pipes to
+ * that one. */
+struct blk {
+    int control, loop, image, told, hold;
+    pid_t daemon;
+};
 
-    require(mkdir("/blk", 0755) == 0 && mount("img", "/blk", "tmpfs", 0, NULL) == 0, "image tmpfs");
+/** Mount fuseblk at /f over a loop device, with a daemon (`serve_blk`). */
+static void blk_begin(struct blk *b)
+{
+    int control, loop, image, fd, told[2], hold[2], n;
+    char path[32], options[96];
+    struct stat st;
+    pid_t daemon_pid;
+
+    require((mkdir("/blk", 0755) == 0 || errno == EEXIST) &&
+                mount("img", "/blk", "tmpfs", 0, NULL) == 0,
+            "image tmpfs");
     image = open("/blk/img", O_CREAT | O_RDWR, 0600);
     require(image >= 0 && ftruncate(image, 1 << 20) == 0, "make the image");
     control = open("/dev/loop-control", O_RDWR);
@@ -1118,11 +1134,44 @@ void blk_exercise(void)
     close(hold[0]);
     close(fd);
     require(stat("/f", &st) == 0 && S_ISDIR(st.st_mode), "stat the fuseblk root");
+    b->control = control;
+    b->loop = loop;
+    b->image = image;
+    b->told = told[0];
+    b->hold = hold[1];
+    b->daemon = daemon_pid;
+}
+
+/** End what `blk_begin` made, once the daemon has seen the mount end. */
+static void blk_end(const struct blk *b)
+{
+    int status;
+
+    require(waitpid(b->daemon, &status, 0) == b->daemon && status == 0, "fuseblk daemon ends");
+    close(b->told);
+    close(b->hold);
+    require(ioctl(b->loop, LOOP_CLR_FD, 0) == 0, "detach the image");
+    close(b->loop);
+    close(b->control);
+    close(b->image);
+    require(umount("/blk") == 0, "unmount the image tmpfs");
+}
+
+void blk_exercise(void)
+{
+    struct blk b;
+    char path[32], byte;
+    struct stat st;
+    int status;
+    uint32_t i;
+    pid_t unmounter;
+
+    blk_begin(&b);
     for (i = 0; i < BLK_NAMES; i++) {
         snprintf(path, sizeof(path), "/f/n%u", i);
         require(stat(path, &st) == 0 && S_ISREG(st.st_mode), "stat a name to keep");
     }
-    require(fcntl(told[0], F_SETFL, O_NONBLOCK) == 0 && read(told[0], &byte, 1) == -1 &&
+    require(fcntl(b.told, F_SETFL, O_NONBLOCK) == 0 && read(b.told, &byte, 1) == -1 &&
                 errno == EAGAIN,
             "no DESTROY before the unmount");
     unmounter = fork();
@@ -1130,20 +1179,45 @@ void blk_exercise(void)
     if (unmounter == 0) {
         _exit(umount("/f") == 0 ? 0 : errno);
     }
-    require(fcntl(told[0], F_SETFL, 0) == 0 && read(told[0], &byte, 1) == 1 && byte == 'd',
+    require(fcntl(b.told, F_SETFL, 0) == 0 && read(b.told, &byte, 1) == 1 && byte == 'd',
             "DESTROY comes at the unmount");
     while (!sleeps_in(unmounter, "request_wait_answer")) {
         require(waitpid(unmounter, &status, WNOHANG) == 0, "umount waits for DESTROY's answer");
     }
-    require(write(hold[1], "a", 1) == 1, "let DESTROY's answer go");
+    require(write(b.hold, "a", 1) == 1, "let DESTROY's answer go");
     require(waitpid(unmounter, &status, 0) == unmounter && status == 0, "unmount fuseblk");
-    require(waitpid(daemon_pid, &status, 0) == daemon_pid && status == 0, "fuseblk daemon ends");
-    close(told[0]);
-    close(hold[1]);
-    require(ioctl(loop, LOOP_CLR_FD, 0) == 0, "detach the image");
-    close(loop);
-    close(control);
-    close(image);
-    require(umount("/blk") == 0, "unmount the image tmpfs");
+    blk_end(&b);
     dprintf(1, "fuse: fuseblk sends DESTROY at the unmount\n");
+}
+
+/** The look-up of BLK_SLOW sleeps for the daemon while the mount is detached,
+ * which outlasts the unmount's wait for it. Its end ends the mount, with no
+ * other change of the mounts: DESTROY comes, and the loop device is free. The
+ * look-up's own answer is not judged, since its path has gone meanwhile. */
+void blk_outlast(void)
+{
+    struct blk b;
+    struct stat st;
+    char byte;
+    int status;
+    pid_t sleeper;
+
+    blk_begin(&b);
+    sleeper = fork();
+    require(sleeper >= 0, "fork the sleeper");
+    if (sleeper == 0) {
+        _exit(stat("/f/" BLK_SLOW, &st) == 0 ? 0 : errno);
+    }
+    require(read(b.told, &byte, 1) == 1 && byte == 'l', "the slow LOOKUP comes");
+    require(umount2("/f", MNT_DETACH) == 0, "detach the mount beside a look-up");
+    require(fcntl(b.told, F_SETFL, O_NONBLOCK) == 0 && read(b.told, &byte, 1) == -1 &&
+                errno == EAGAIN,
+            "no DESTROY while the look-up sleeps");
+    require(write(b.hold, "a", 1) == 1, "let the look-up's answer go");
+    require(fcntl(b.told, F_SETFL, 0) == 0 && read(b.told, &byte, 1) == 1 && byte == 'd',
+            "DESTROY comes at the end of the look-up");
+    require(write(b.hold, "a", 1) == 1, "let DESTROY's answer go");
+    require(waitpid(sleeper, &status, 0) == sleeper && WIFEXITED(status), "the look-up ends");
+    blk_end(&b);
+    dprintf(1, "fuse: a look-up that outlasts an unmount ends the mount\n");
 }

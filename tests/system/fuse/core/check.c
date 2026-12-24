@@ -329,6 +329,7 @@ int main(void)
     exercise(0);
     exercise(1);
     blk_exercise();
+    blk_outlast();
     user_exercise(1);
     user_exercise(0);
     require(umount(CONTROL) == 0, "unmount control");

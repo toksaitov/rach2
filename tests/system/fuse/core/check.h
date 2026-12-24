@@ -19,4 +19,8 @@ void user_exercise(int policy);
  * DESTROY's answer. */
 void blk_exercise(void);
 
+/** Detach a fuseblk mount beside a look-up that sleeps for its daemon, and
+ * check that the look-up's end ends the mount. */
+void blk_outlast(void);
+
 #endif
