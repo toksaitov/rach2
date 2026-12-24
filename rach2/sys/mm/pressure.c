@@ -429,7 +429,7 @@ static const struct sysctl_def scale_def = {
 
 void mem_pressure_counts(struct mem_pressure_counts *counts)
 {
-    counts->charged = frame_total_count() - frame_free_count();
+    counts->charged = frame_total_count() - frame_free_total();
     counts->reclaimed = reclaimed_frames;
     counts->reclaimed_kswapd = kswapd_frames;
     counts->scanned = scanned_direct;
@@ -612,11 +612,8 @@ static size_t keep_frames(void)
     return mem_reserve_frames() / 16u;
 }
 
-/** Whether the current thread may take a frame now, as `mem_may_take`
- * answers without its marks; `*floor` is the thread's (`reserve_floor`),
- * and `*turn` says that only the thread's turn can let it, the frames just
- * above the floor being kept. */
-static int may_take(int user_page, size_t *floor, int *turn)
+/** `may_take`'s answer by the frames the pool has free now. */
+static int pool_gives(int user_page, size_t *floor, int *turn)
 {
     size_t free = frame_free_count();
 
@@ -633,6 +630,17 @@ static int may_take(int user_page, size_t *floor, int *turn)
     }
     *turn = 1;
     return current_proc->frame_turn > 0;
+}
+
+/** Whether the current thread may take a frame now, as `mem_may_take`
+ * answers without its marks; `*floor` is the thread's (`reserve_floor`),
+ * and `*turn` says that only the thread's turn can let it, the frames just
+ * above the floor being kept. A thread the pool refuses is asked for again
+ * once the frames on the processors' lists are back in it. */
+static int may_take(int user_page, size_t *floor, int *turn)
+{
+    return pool_gives(user_page, floor, turn) ||
+           (paging_lists_drain() != 0 && pool_gives(user_page, floor, turn));
 }
 
 /** `may_take`'s answer, with its marks: a frame given or refused counts
