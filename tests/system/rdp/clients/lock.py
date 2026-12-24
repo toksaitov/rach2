@@ -32,10 +32,19 @@ SETTINGS = """<?xml version="1.0" encoding="UTF-8"?>
 </channel>
 """
 SAVER = "org.xfce.ScreenSaver /org/xfce/ScreenSaver org.xfce.ScreenSaver"
-# The same point's colours, for a client of 1366x768: the prompt's background
-# and the desktop's. It is black under the saver.
-PROMPT = "pixel 1300 300 0e495b"
-DESKTOP = "pixel 1300 300 a75220"
+
+
+def box(width, height, scale=1):
+    """The upper left corner of the prompt's box, in the middle of a screen."""
+    return f"pixel {width // 2 - 148 * scale} {height // 2 - 89 * scale} 2d2e30"
+
+
+# What a client of 1366x768 sees: the prompt's box, and the Home icon of a
+# desktop with nothing over it. Both have the desktop's wallpaper behind them,
+# and the screen is black under the saver.
+PROMPT = box(1366, 768)
+DESKTOP = "pixel 63 60 a4caee"
+WALLPAPER = "pixel 1300 300 a75220"
 # The prompt says that a password was wrong in a bar across its middle, which
 # has the same colour before, while it checks the password.
 WRONG = "pixel 540 408 b14d30"
@@ -157,11 +166,11 @@ def visits(guest, one, two):
             seen = True
             print("rdp-installed: lock: a client saw the desktop behind a saver not yet locked")
         else:
-            two.client("frame", prompted(two), PROMPT)
+            two.client("frame", prompted(two), PROMPT, WALLPAPER)
             locked = True
         if first and locked:
             print("rdp-installed: lock: clients that came and went without input saw the "
-                  "prompt and did not put the lock off")
+                  "prompt, over the desktop's wallpaper, and did not put the lock off")
             return
     raise RuntimeError(f"clients without input put a lock off: with the saver {first}, "
                        f"a minute after it {locked}")
@@ -169,17 +178,17 @@ def visits(guest, one, two):
 
 def sizes(guest, desk):
     """A client of any size sees the prompt of a locked desktop at once, and
-    one that changes its size keeps it."""
+    one that makes its screen smaller keeps it, in the place it had."""
     def client(size, *commands, scale=100):
         guest.client("frame", *commands, user=desk.user, password=desk.password,
                      options=(f"/size:{size}", f"/scale-desktop:{scale}", "/kbd:unicode"))
 
     dismiss(desk)
-    client("1280x720", prompted(desk), "pixel 1200 300 0e495b")
-    client("1600x900", prompted(desk), "pixel 1000 700 0e495b", "resize 1024 768",
-           "size 1024 768", "pixel 1000 300 0e495b")
+    client("1280x720", prompted(desk), box(1280, 720))
+    client("1600x900", prompted(desk), box(1600, 900), "resize 1024 768",
+           "size 1024 768", box(1600, 900))
     dismiss(desk)
-    client("800x1400", prompted(desk), "pixel 400 1000 0e495b", scale=200)
+    client("800x1400", prompted(desk), box(800, 1400, 2), scale=200)
     print("rdp-installed: lock: clients of other sizes saw the prompt")
 
 

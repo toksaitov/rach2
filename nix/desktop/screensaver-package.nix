@@ -63,5 +63,10 @@ pkgs.xfce4-screensaver.overrideAttrs (old: {
     # A call of SimulateUserActivity put off a lock that was due some minutes
     # after the saver, though nobody was there.
     ./screensaver-lock-due.patch
+    # The unlock dialog looked for the wallpaper under the monitor's model,
+    # where xfdesktop saves it under the connector, and drew Xfce's own picture
+    # for want of it. The saver tells it the place, by the workspace too, and
+    # what it draws where nothing is set is Rach2's default.
+    ./screensaver-wallpaper.patch
   ];
 })

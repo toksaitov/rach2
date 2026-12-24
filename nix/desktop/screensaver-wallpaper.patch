@@ -1,0 +1,347 @@
+--- a/src/gs-lock-plug.c
++++ b/src/gs-lock-plug.c
+@@ -114,6 +114,7 @@
+     guint response_idle_id;
+ 
+     gint monitor_index;
++    char *backdrop; /* the wallpaper's place in xfdesktop's settings, or NULL */
+ 
+     GList *key_events;
+ 
+@@ -138,7 +139,8 @@
+     PROP_LOGOUT_COMMAND,
+     PROP_SWITCH_ENABLED,
+     PROP_STATUS_MESSAGE,
+-    PROP_MONITOR_INDEX
++    PROP_MONITOR_INDEX,
++    PROP_BACKDROP
+ };
+ 
+ static guint lock_plug_signals[LAST_SIGNAL] = { 0 };
+@@ -953,6 +955,9 @@
+         case PROP_MONITOR_INDEX:
+             g_value_set_int (value, self->priv->monitor_index);
+             break;
++        case PROP_BACKDROP:
++            g_value_set_string (value, self->priv->backdrop);
++            break;
+         default:
+             G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
+             break;
+@@ -1019,6 +1024,9 @@
+         case PROP_MONITOR_INDEX:
+             gs_lock_plug_set_monitor_index (self, g_value_get_int (value));
+             break;
++        case PROP_BACKDROP:
++            self->priv->backdrop = g_value_dup_string (value);
++            break;
+         default:
+             G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
+             break;
+@@ -1084,6 +1092,13 @@
+                                                        200,
+                                                        0,
+                                                        G_PARAM_READWRITE | G_PARAM_CONSTRUCT_ONLY));
++    g_object_class_install_property (object_class,
++                                     PROP_BACKDROP,
++                                     g_param_spec_string ("backdrop",
++                                                          NULL,
++                                                          NULL,
++                                                          NULL,
++                                                          G_PARAM_READWRITE | G_PARAM_CONSTRUCT_ONLY));
+ }
+ 
+ static void
+@@ -1470,7 +1485,7 @@
+             monitor = gdk_display_get_monitor (display, 0);
+     }
+ 
+-    xfce_bg_load_from_preferences (bg, monitor);
++    xfce_bg_load_from_preferences (bg, monitor, plug->priv->backdrop);
+ 
+     gdk_monitor_get_geometry (monitor, &geometry);
+     *monitor_width = geometry.width;
+@@ -1748,6 +1763,7 @@
+     g_return_if_fail (plug->priv != NULL);
+ 
+     g_free (plug->priv->logout_command);
++    g_free (plug->priv->backdrop);
+ 
+     g_object_unref (plug->priv->prefs);
+     plug->priv->prefs = NULL;
+@@ -1767,13 +1783,15 @@
+                   const gchar *logout_command,
+                   gboolean switch_enabled,
+                   const gchar *status_message,
+-                  gint monitor_index) {
++                  gint monitor_index,
++                  const gchar *backdrop) {
+     GSLockPlug *plug = g_object_new (GS_TYPE_LOCK_PLUG,
+                                      "logout-enabled", logout_enabled,
+                                      "logout-command", logout_command,
+                                      "switch-enabled", switch_enabled,
+                                      "status-message", status_message,
+                                      "monitor-index", monitor_index,
++                                     "backdrop", backdrop,
+                                      NULL);
+ 
+     gtk_window_set_focus_on_map (GTK_WINDOW (plug->priv->plug_widget), TRUE);
+--- a/src/gs-lock-plug.h
++++ b/src/gs-lock-plug.h
+@@ -63,7 +63,8 @@
+                   const gchar *logout_command,
+                   gboolean switch_enabled,
+                   const gchar *status_message,
+-                  gint monitor_index);
++                  gint monitor_index,
++                  const gchar *backdrop);
+ GtkWidget *
+ gs_lock_plug_get_widget (GSLockPlug *plug);
+ 
+--- a/src/gs-window.c
++++ b/src/gs-window.c
+@@ -35,6 +35,7 @@
+ #ifdef ENABLE_WAYLAND
+ #include <gdk/gdkwayland.h>
+ #include <libwlembed-gtk3/libwlembed-gtk3.h>
++#include <libxfce4windowing/libxfce4windowing.h>
+ #endif
+ 
+ #include <gdk/gdkkeysyms.h>
+@@ -45,6 +46,7 @@
+ #include "gs-prefs.h"
+ #include "gs-window.h"
+ #include "subprocs.h"
++#include "xfce-bg.h"
+ #include "xfce-desktop-utils.h"
+ 
+ static void
+@@ -1445,6 +1447,62 @@
+     return 0;
+ }
+ 
++#ifdef ENABLE_WAYLAND
++/* The number of the workspace whose wallpaper the monitor shows: xfdesktop
++ * shows one workspace's on all of them unless it is told not to. */
++static gint
++get_backdrop_workspace (XfconfChannel *channel,
++                        XfwScreen *screen,
++                        XfwMonitor *monitor) {
++    XfwWorkspaceManager *manager = xfw_screen_get_workspace_manager (screen);
++
++    if (xfconf_channel_get_bool (channel, "/backdrop/single-workspace-mode", TRUE)) {
++        return xfconf_channel_get_int (channel, "/backdrop/single-workspace-number", 0);
++    }
++
++    for (GList *l = xfw_workspace_manager_list_workspace_groups (manager); l != NULL; l = l->next) {
++        XfwWorkspace *workspace = xfw_workspace_group_get_active_workspace (l->data);
++        if (workspace != NULL && g_list_find (xfw_workspace_group_get_monitors (l->data), monitor) != NULL) {
++            return xfw_workspace_get_number (workspace);
++        }
++    }
++
++    return 0;
++}
++
++/* The place in xfdesktop's settings of the wallpaper that the window's
++ * monitor shows, or NULL. xfdesktop names a monitor by its connector, and
++ * under Wayland GDK's model of a monitor is another name. The dialog cannot
++ * tell the place, since the compositor it runs in shows it no workspaces. */
++static gchar *
++get_backdrop (GSWindow *window) {
++    XfconfChannel *channel = xfconf_channel_get ("xfce4-desktop");
++    XfwScreen *screen = xfw_screen_get_default ();
++    GList *monitors = xfw_screen_get_monitors (screen);
++    GList *l = monitors;
++    gchar *backdrop = NULL;
++
++    while (l != NULL && xfw_monitor_get_gdk_monitor (l->data) != window->priv->monitor) {
++        l = l->next;
++    }
++    if (l != NULL) {
++        gint workspace = get_backdrop_workspace (channel, screen, l->data);
++        const gchar *connector = xfw_monitor_get_connector (monitors->data);
++        gchar *style = g_strdup_printf ("/backdrop/screen0/monitor%s/workspace%d/image-style", connector, workspace);
++
++        /* a wallpaper that spans the monitors is the first one's */
++        if (xfconf_channel_get_int (channel, style, XFCE_BG_PLACEMENT_NONE) != XFCE_BG_PLACEMENT_SPANNED) {
++            connector = xfw_monitor_get_connector (l->data);
++        }
++        backdrop = g_strdup_printf ("/backdrop/screen0/monitor%s/workspace%d", connector, workspace);
++        g_free (style);
++    }
++
++    g_object_unref (screen);
++    return backdrop;
++}
++#endif
++
+ static void
+ popup_dialog (GSWindow *window) {
+     gboolean result;
+@@ -1472,6 +1530,19 @@
+     g_string_append_printf (command, " --height='%i'", window->priv->geometry.height);
+     g_string_append_printf (command, " --width='%i'", window->priv->geometry.width);
+ 
++#ifdef ENABLE_WAYLAND
++    if (GDK_IS_WAYLAND_DISPLAY (gdk_display_get_default ())) {
++        gchar *backdrop = get_backdrop (window);
++
++        if (backdrop != NULL) {
++            gchar *quoted = g_shell_quote (backdrop);
++            g_string_append_printf (command, " --backdrop=%s", quoted);
++            g_free (quoted);
++            g_free (backdrop);
++        }
++    }
++#endif
++
+     if (is_logout_enabled (window)) {
+         command = g_string_append (command, " --enable-logout");
+         g_string_append_printf (command, " --logout-command='%s'", window->priv->prefs->logout_command);
+--- a/src/xfce-bg.c
++++ b/src/xfce-bg.c
+@@ -47,10 +47,8 @@
+ #include "xfce-bg.h"
+ 
+ #define XFCE_BG_CACHE_DIR "xfce/background"
+-/* Default wallpaper in Xfce 4.20 */
+-#define XFCE_BG_FALLBACK_IMG "xfce-x.svg"
+-/* For legacy xfdesktop, this is no longer shipped in 4.20 */
+-#define XFCE_BG_FALLBACK_IMG_4_18 "xfce-teal.jpg"
++/* Rach2's default wallpaper */
++#define XFCE_BG_FALLBACK_IMG "rach2-6-hills.jpg"
+ 
+ /* We keep the large pixbufs around if the next update
+    in the slideshow is less than 60 seconds away */
+@@ -196,7 +194,8 @@
+ static void
+ xfce_bg_load_from_xfconf (XfceBG *bg,
+                           XfconfChannel *channel,
+-                          GdkMonitor *monitor);
++                          GdkMonitor *monitor,
++                          const gchar *backdrop);
+ 
+ static void
+ xfce_bg_set_placement (XfceBG *bg,
+@@ -315,24 +314,21 @@
+         if (g_file_test (path, G_FILE_TEST_EXISTS))
+             return path;
+         g_free (path);
+-
+-        path = g_build_filename (dirs[i], "backgrounds", "xfce", XFCE_BG_FALLBACK_IMG_4_18, NULL);
+-        if (g_file_test (path, G_FILE_TEST_EXISTS))
+-            return path;
+-        g_free (path);
+     }
+ 
+     return NULL;
+ }
+ 
+-/* This function loads the user's preferences */
++/* This function loads the user's preferences: those under backdrop, unless it
++ * is NULL or has none, and else those under the monitor's model */
+ void
+ xfce_bg_load_from_preferences (XfceBG *bg,
+-                               GdkMonitor *monitor) {
++                               GdkMonitor *monitor,
++                               const gchar *backdrop) {
+     XfconfChannel *channel;
+ 
+     channel = xfconf_channel_get ("xfce4-desktop");
+-    xfce_bg_load_from_xfconf (bg, channel, monitor);
++    xfce_bg_load_from_xfconf (bg, channel, monitor, backdrop);
+ 
+     /* Queue change to force background redraw */
+     queue_changed (bg);
+@@ -340,7 +336,7 @@
+ 
+ static gboolean
+ xfce_bg_check_property_prefix (XfconfChannel *channel,
+-                               gchar *prefix) {
++                               const gchar *prefix) {
+     gchar *property;
+ 
+     property = g_strconcat (prefix, "/last-image", NULL);
+@@ -390,9 +386,14 @@
+ 
+ static gchar *
+ xfce_bg_get_property_prefix (XfconfChannel *channel,
+-                             const gchar *monitor_name) {
++                             const gchar *monitor_name,
++                             const gchar *backdrop) {
+     gchar *prefix;
+ 
++    if (backdrop != NULL && xfce_bg_check_property_prefix (channel, backdrop)) {
++        return g_strdup (backdrop);
++    }
++
+     /* Check for workspace usage */
+     prefix = g_strconcat ("/backdrop/screen0/monitor", monitor_name, "/workspace0", NULL);
+     if (xfce_bg_check_property_prefix (channel, prefix)) {
+@@ -421,7 +422,8 @@
+ static void
+ xfce_bg_load_from_xfconf (XfceBG *bg,
+                           XfconfChannel *channel,
+-                          GdkMonitor *monitor) {
++                          GdkMonitor *monitor,
++                          const gchar *backdrop) {
+     char *tmp;
+     char *filename;
+     XfceBGColorType ctype;
+@@ -445,10 +447,14 @@
+     }
+ 
+     monitor_name = gdk_monitor_get_model (mon);
+-    prop_prefix = xfce_bg_get_property_prefix (channel, monitor_name);
++    prop_prefix = xfce_bg_get_property_prefix (channel, monitor_name, backdrop);
+ 
+     property = g_strconcat (prop_prefix, "/image-style", NULL);
+     placement = xfconf_channel_get_int (channel, property, XFCE_BG_PLACEMENT_ZOOMED);
++    if (backdrop != NULL && placement == XFCE_BG_PLACEMENT_SPANNED) {
++        /* a picture as wide as all monitors would widen the dialog too */
++        placement = XFCE_BG_PLACEMENT_ZOOMED;
++    }
+ 
+     /* Filename */
+     g_free (property);
+--- a/src/xfce-bg.h
++++ b/src/xfce-bg.h
+@@ -80,7 +80,8 @@
+ xfce_bg_new (void);
+ void
+ xfce_bg_load_from_preferences (XfceBG *bg,
+-                               GdkMonitor *monitor);
++                               GdkMonitor *monitor,
++                               const gchar *backdrop);
+ 
+ /* Drawing and thumbnailing */
+ GdkPixbuf *
+--- a/src/xfce4-screensaver-dialog.c
++++ b/src/xfce4-screensaver-dialog.c
+@@ -63,6 +63,7 @@
+ static char *status_message = NULL;
+ static char *away_message = NULL;
+ static gint monitor_index = 0;
++static char *backdrop = NULL;
+ 
+ static GOptionEntry entries[] = {
+     { "verbose", 0, 0, G_OPTION_ARG_NONE, &verbose,
+@@ -85,6 +86,8 @@
+       N_ ("Monitor width"), NULL },
+     { "monitor", 0, 0, G_OPTION_ARG_INT, &monitor_index,
+       N_ ("Monitor index"), NULL },
++    { "backdrop", 0, 0, G_OPTION_ARG_STRING, &backdrop,
++      N_ ("Place of the wallpaper in xfdesktop's settings"), N_ ("PROPERTY") },
+     { NULL }
+ };
+ 
+@@ -364,7 +367,7 @@
+ 
+     gs_profile_start (NULL);
+ 
+-    plug = gs_lock_plug_new (enable_logout, logout_command, enable_switch, status_message, monitor_index);
++    plug = gs_lock_plug_new (enable_logout, logout_command, enable_switch, status_message, monitor_index, backdrop);
+     plug_widget = gs_lock_plug_get_widget (plug);
+     gtk_widget_set_size_request (plug_widget, dialog_width, dialog_height);
+     g_signal_connect (GS_LOCK_PLUG (plug), "response", G_CALLBACK (response_cb), NULL);
