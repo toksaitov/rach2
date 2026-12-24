@@ -2870,6 +2870,12 @@ const struct vpath *vfs_synth_vpath(struct vfs_mount *mnt, void *node)
     return mnt == &cwd_proc && node == &proc_root ? &proc_root : NULL;
 }
 
+/** The one synthetic node of the rows is the root of its mount. */
+int vfs_synth_is_root(const struct vfs_mount *mnt, const void *node)
+{
+    return mnt == &cwd_proc && node == &proc_root;
+}
+
 /** The model exposes no proc namespace links. */
 int procfs_ns_hold(int pid, int kind, int use_real, struct ns_common **out)
 {
