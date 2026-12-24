@@ -1,0 +1,81 @@
+#!/bin/busybox sh
+# guest-init: /init of the guest that trial.sh starts. It works the two
+# processors, the disk /dev/vda and the card eth0 at once, and prints one line
+# `guest: WHAT: VALUES` for each, which trial.sh judges.
+#
+# On the kernel's line, trial.net=ADDRESS:PEER names the card's address and the
+# host's, trial.mib=N the MiB written to the disk, and trial.load=N the seconds
+# of load after which the guest powers off; 0 loads it until it is killed.
+b=/bin/busybox
+$b mkdir -p /proc /sys /dev /tmp
+$b mount -t proc proc /proc
+$b mount -t sysfs sysfs /sys
+$b mount -t devtmpfs devtmpfs /dev
+$b mount -t tmpfs tmpfs /tmp
+for m in failover net_failover virtio_net virtio_blk; do
+    $b insmod /lib/modules/$m.ko || echo "guest: module: $m: failed"
+done
+word() { $b sed -n "s/.*trial\.$1=\([^ ]*\).*/\1/p" /proc/cmdline; }
+net=$(word net) mib=$(word mib) load=$(word load)
+sum() { $b sha256sum | $b cut -c 1-64; }
+
+echo "guest: processors: $($b grep -c '^processor' /proc/cpuinfo), clock $($b cat /sys/devices/system/clocksource/clocksource0/current_clocksource)"
+$b ip link set lo up
+$b ip addr add "${net%%:*}/24" dev eth0
+$b ip link set eth0 up
+# The host gives its end an address once QEMU has made the interface.
+n=0
+until $b ping -c 1 -W 1 "${net#*:}" > /dev/null || [ $n -ge 20 ]; do
+    n=$((n + 1))
+done
+
+# Each processor sums memory in a loop of its own until /tmp/stop is there.
+work()
+{
+    while [ ! -e /tmp/stop ]; do
+        $b dd if=/dev/zero bs=1M count=8 2> /dev/null | $b sha256sum > /dev/null
+        echo r >> "/tmp/rounds$1"
+    done
+}
+: > /tmp/rounds0
+: > /tmp/rounds1
+work 0 &
+one=$!
+work 1 &
+two=$!
+$b taskset -p 1 $one > /dev/null
+$b taskset -p 2 $two > /dev/null
+echo 'guest: load: started'
+if [ "$load" = 0 ]; then
+    n=0
+    while :; do
+        $b dd if=/dev/urandom of=/dev/vda bs=1M count=4 oflag=direct 2> /dev/null
+        n=$((n + 1))
+        echo "guest: held: $n"
+    done
+fi
+
+$b ping -i 0.05 -c $((load * 20)) -s 1400 "${net#*:}" > /tmp/ping &
+pings=$!
+# The host sends one stream to port 5001 and reads another from port 5002.
+$b nc -l -p 5001 > /tmp/came &
+came=$!
+$b dd if=/dev/urandom of=/tmp/goes bs=1M count=16 2> /dev/null
+$b nc -l -p 5002 < /tmp/goes &
+goes=$!
+echo 'guest: ports: open'
+$b dd if=/dev/urandom of=/tmp/data bs=1M count="$mib" 2> /dev/null
+$b dd if=/tmp/data of=/dev/vda bs=1M oflag=direct 2> /dev/null
+echo "guest: disk: $(sum < /tmp/data) written, $($b dd if=/dev/vda bs=1M count="$mib" iflag=direct 2> /dev/null | sum) read, $mib MiB"
+wait $came $goes
+echo "guest: came: $(sum < /tmp/came)"
+echo "guest: goes: $(sum < /tmp/goes)"
+wait $pings
+: > /tmp/stop
+wait
+echo "guest: ping: $($b grep received /tmp/ping)"
+echo "guest: rounds: $($b wc -l < /tmp/rounds0) and $($b wc -l < /tmp/rounds1)"
+$b dmesg | $b grep -E 'BUG:|WARNING: CPU|Oops|Kernel panic|general protection|lockup|rcu.*stall|clocksource.*unstable|I/O error|blocked for more|NETDEV WATCHDOG' > /tmp/bad
+$b sed 's/^/guest: log: /' /tmp/bad
+echo "guest: end: $($b wc -l < /tmp/bad) lines of its log tell of a fault"
+$b poweroff -f
