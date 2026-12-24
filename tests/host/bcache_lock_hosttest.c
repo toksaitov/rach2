@@ -29,6 +29,10 @@
  * sync leaves every block's last version on the device and the dirty lists
  * empty and whole.
  *
+ * Before those, one thread plays a rival that takes a block again the moment it
+ * lets it go, or changes what a block waits for at each write of it: a get, a
+ * sync and a write of one block must end after a few of its turns.
+ *
  * Run with RACH2_BCACHE_NO_WB set in the environment, the mutex does
  * nothing: the rows then fail, which shows that they reach what the lock
  * guards, and a walk of a dirty list whose links another thread broke goes
@@ -89,6 +93,21 @@ static struct bbuf *reuse_target, *reuse_held;
 static process_t reuse_owner, reuse_taker;
 static int reuse_check;
 static void reuse_progress(void);
+
+/* A process that takes a block again at once whenever the test's waits for it,
+ * or, with `rival_way`, changes a table block and one of the data blocks that
+ * must go before it at each request. It stops after RIVAL_MOST takes, so that a
+ * cache which lets it go on fails the row and does not hang it. */
+#define RIVAL_BLK   7u
+#define RIVAL_AFTER 1u
+#define RIVAL_TABLE 2u
+#define RIVAL_DATA  3u /* and the next */
+#define RIVAL_MOST  1000
+static process_t rival;
+static struct bbuf *rival_held;
+static int rival_on, rival_way, rival_takes;
+static void rival_again(void);
+static void rival_changes(void);
 
 /** The kernel's panic: print the text and stop. */
 void k_panic(const char *s)
@@ -221,6 +240,7 @@ int wq_wait_event_nointr(wait_queue_t *wq, wq_cond_fn cond, void *arg)
     }
     while (!cond(arg)) {
         delayed_progress();
+        rival_again();
         sched_yield();
     }
     return 0;
@@ -415,6 +435,7 @@ static int disk_write(block_device_t *d, uint64_t lba, uint32_t count, const voi
 
     (void)d;
     sched_yield();
+    rival_changes();
     for (i = 0; i < count / BCACHE_BLOCK_SECTORS; i++) {
         uint64_t v = version_of(p + (size_t)i * BCACHE_BLOCK_BYTES);
         uint64_t blk = lba / BCACHE_BLOCK_SECTORS + i;
@@ -1001,6 +1022,146 @@ static void reuse_wait_row(int mode)
     printf("bcache_lock_hosttest: reuse before recheck: mode %d\n", mode);
 }
 
+/** Let the rival's block go and take it again at once, as a process that is on
+ * its processor does before a woken one looks, unless it would have to wait. */
+static void rival_again(void)
+{
+    process_t *was = thread_proc;
+
+    if (!rival_on) {
+        return;
+    }
+    thread_proc = &rival;
+    if (rival_held) {
+        bcache_release(rival_held);
+        rival_held = 0;
+    }
+    if (rival_takes < RIVAL_MOST && !bcache_busy(&disk, RIVAL_BLK)) {
+        rival_held = bcache_get(&disk, RIVAL_BLK);
+        CHECK(rival_held != 0, "the rival has its block again");
+        if (rival_held) {
+            bcache_dirty(rival_held);
+            rival_takes++;
+        }
+    }
+    thread_proc = was;
+}
+
+/** Change the data block the device is not writing and then the table block,
+ * which so waits for it, unless the rival would have to wait for either. */
+static void rival_changes(void)
+{
+    process_t *was = thread_proc;
+    uint64_t data = RIVAL_DATA + (uint64_t)(rival_takes & 1);
+    struct bbuf *b;
+
+    if (!rival_way || rival_takes >= RIVAL_MOST) {
+        return;
+    }
+    thread_proc = &rival;
+    if (bcache_busy(&disk, data)) {
+        data = RIVAL_DATA + (data == RIVAL_DATA);
+    }
+    if (!bcache_busy(&disk, data) && !bcache_busy(&disk, RIVAL_TABLE)) {
+        b = bcache_get(&disk, data);
+        CHECK(b != 0, "the rival has its data block");
+        if (b) {
+            bcache_dirty(b);
+            bcache_release(b);
+        }
+        b = bcache_get(&disk, RIVAL_TABLE);
+        CHECK(b != 0, "the rival has its table block");
+        if (b) {
+            bcache_dirty_ordered(b, BCACHE_ORDER_FIRST);
+            bcache_release(b);
+            rival_takes++;
+        }
+    }
+    thread_proc = was;
+}
+
+/** Whether `blk` is the rival's table block, written last. */
+static int rival_last(void *arg, uint64_t blk)
+{
+    (void)arg;
+    return blk == RIVAL_TABLE;
+}
+
+/**
+ * Have the block the rival takes again and again: by a get, or with `call` 1
+ * by a sync, with 2 by a sync of the block. The rival may have it a few times
+ * more, and then waits behind the caller.
+ */
+static void rival_row(int call)
+{
+    static const char *const calls[] = {"get", "sync", "sync of the block"};
+    process_t *was = thread_proc;
+    struct bbuf *b;
+
+    CHECK(bcache_invalidate(&disk) == 0, "the rival's row starts with no disk buffers");
+    rival.pid = 60;
+    rival_takes = 0;
+    rival_on = 1;
+    rival_again();
+    if (call == 0) {
+        b = bcache_get(&disk, RIVAL_BLK);
+        CHECK(b != 0, "the get has the block");
+        if (b) {
+            bcache_release(b);
+        }
+    } else {
+        CHECK((call == 1 ? bcache_sync(&disk) : bcache_sync_block(&disk, RIVAL_BLK)) == 0,
+              "the block is written");
+    }
+    rival_on = 0;
+    CHECK(rival_takes <= 8, "the block passes to who waits for it");
+    printf("bcache_lock_hosttest: rival: %s after %d takes\n", calls[call], rival_takes);
+    if (rival_held) {
+        thread_proc = &rival;
+        bcache_release(rival_held);
+        rival_held = 0;
+        thread_proc = was;
+    }
+    CHECK(bcache_sync(&disk) == 0, "the rival's block syncs");
+}
+
+/**
+ * Write a table block, by a sync, or with `after` set an after that waits for
+ * it, by a sync of that block, while the rival gives the table block a new data
+ * block to wait for at each request. The way must stop growing.
+ */
+static void rival_way_row(int after)
+{
+    struct bbuf *b;
+    int i;
+
+    CHECK(bcache_invalidate(&disk) == 0, "the way's row starts with no disk buffers");
+    bcache_sync_last(&disk, rival_last, 0, 0);
+    for (i = 0; i < 2 + after; i++) {
+        b = bcache_get(&disk, i == 0 ? RIVAL_DATA : i == 1 ? RIVAL_TABLE : RIVAL_AFTER);
+        CHECK(b != 0, "the way's row gets its blocks");
+        if (!b) {
+            return;
+        }
+        if (i == 0) {
+            bcache_dirty(b);
+        } else {
+            bcache_dirty_ordered(b, i == 1 ? BCACHE_ORDER_FIRST : BCACHE_ORDER_AFTER);
+        }
+        bcache_release(b);
+    }
+    rival_takes = 0;
+    rival_way = 1;
+    CHECK((after ? bcache_sync_block(&disk, RIVAL_AFTER) : bcache_sync(&disk)) == 0,
+          "the block at the way's end is written");
+    rival_way = 0;
+    CHECK(rival_takes <= 100, "the way to a block stops growing");
+    printf("bcache_lock_hosttest: rival: %s after %d changes of its way\n",
+           after ? "sync of an after" : "sync of a table block", rival_takes);
+    CHECK(bcache_sync(&disk) == 0, "the way's blocks sync");
+    bcache_sync_last(&disk, 0, 0, 0);
+}
+
 int main(void)
 {
     static const int dirty_and_sync[6] = {ROLE_WRITER, ROLE_WRITER, ROLE_WRITER,
@@ -1025,6 +1186,12 @@ int main(void)
     reuse_wait_row(1);
     reuse_wait_row(2);
     bcache_set_limit(48);
+    rival_row(0);
+    rival_row(1);
+    rival_row(2);
+    rival_way_row(0);
+    rival_way_row(1);
+    CHECK(bcache_invalidate(&disk) == 0, "the rival's rows leave no disk buffers");
     __builtin_memset(image, 0, sizeof(image));
     bcache_sync_last(&disk, yield_last, 0, 0);
 

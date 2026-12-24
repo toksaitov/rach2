@@ -1143,10 +1143,10 @@ int ext2_plan_has(struct ext2_mount *em, uint32_t blk)
 }
 
 /** Bring cache block `blk` into the cache when neither it nor the batch has
- * it, and wait until no other process holds it, sleeping on the disk and, for
- * a buffer, on reclaim (`ext2_cache_get`); the caller holds no buffer, no
- * group's lock and not `em->batch`. A failed read is left for the caller's
- * own read to meet. */
+ * it, or wait until the hold another process has on it ends, sleeping on the
+ * disk and, for a buffer, on reclaim (`ext2_cache_get`); the caller holds no
+ * buffer, no group's lock and not `em->batch`. A failed read is left for the
+ * caller's own read to meet. */
 void ext2_volume_fetch(struct ext2_mount *em, uint64_t blk)
 {
     struct bbuf *b;

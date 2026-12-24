@@ -7,11 +7,11 @@
  *
  * Two locks guard the state. `cache_spin` covers what a reader touches: the
  * index and each buffer's key, the release order, the empties and the list of
- * all buffers, each buffer's holder, release count, waiters, stamp and discard
- * mark, the start of a share and the end of a marked one (`shared`), and the
- * run state of a fill. It is held only while those change or are read for a
- * decision, never across a request or a wait. `wb_lock`, a mutex, covers the
- * write side: the dirty lists and every field of the order the dirty marks
+ * all buffers, each buffer's holder, release count, waiters, turns, stamp and
+ * discard mark, the start of a share and the end of a marked one (`shared`),
+ * and the run state of a fill. It is held only while those change or are read
+ * for a decision, never across a request or a wait. `wb_lock`, a mutex, covers
+ * the write side: the dirty lists and every field of the order the dirty marks
  * give, and so every dirty mark, write, sync, reserve and eviction of a dirty
  * buffer. It is given up around every sleep, a request, a wait for a buffer, a
  * service point, and taken again after, so a step between two sleeps sees the
@@ -996,23 +996,67 @@ static int shared(struct bbuf *b)
     return seen != 0;
 }
 
-/** Whether a caller that may change `b`, or take its buffer, has to wait: it is
- * held, or read in place (`shared`). `cache_spin` is held. */
+/** Whether `b` is held, or read in place (`shared`). `cache_spin` is held. */
 static int taken(struct bbuf *b)
 {
     return b->holder != -1 || shared(b);
 }
 
-/** Take `b` off the caller's list and mark it unheld, counted in `fit_gos`
- * when it is not kept for a fill and is clean or dirty with a write that is
- * not barred; `cache_spin` is held. */
+/* A wait for a buffer: it keeps the buffer alive and names the hold whose end
+ * it awaits, or, on the buffer's queue of turns, the caller's place in it. */
+struct buffer_wait {
+    struct bbuf *buf;         /* counted in its waiters until the wait or the turn
+                               * ends, or NULL */
+    uint64_t releases;        /* the release count when the held buffer was met */
+    struct buffer_wait *next; /* the turn after this one, the first after the last */
+    block_device_t *dev;      /* the buffer's key when the turn was asked for */
+    uint64_t blk;
+    int pid;    /* whose turn it is */
+    int stores; /* it takes the buffer to store in it, and so waits for the
+                 * readers too; clear for a write-out */
+};
+
+/** The turn `b`'s queue has come to, or NULL with none asked for;
+ * `cache_spin` is held. */
+static struct buffer_wait *turn_first(const struct bbuf *b)
+{
+    return b->turns ? b->turns->next : 0;
+}
+
+/** Whether the turn at `b` is another process's; `cache_spin` is held. */
+static int turn_of_other(const struct bbuf *b)
+{
+    const struct buffer_wait *first = turn_first(b);
+
+    return first && first->pid != caller_pid();
+}
+
+/** Whether a caller that may change `b`, or take its buffer, has to wait: it
+ * is taken (`taken`), or the turn is another's (`turn_of_other`). `cache_spin`
+ * is held. */
+static int barred(struct bbuf *b)
+{
+    return taken(b) || turn_of_other(b);
+}
+
+/** Count in `fit_gos` that `b`, let go or at the end of a turn, may be a
+ * miss's again, when it is not kept for a fill and is clean or dirty with a
+ * write that is not barred, and count the change; `cache_spin` is held. */
+static void fit_go(const struct bbuf *b)
+{
+    if (b != fill_keep && (!b->dirty || !write_barred(b))) {
+        fit_gos++;
+    }
+    stat_ready++;
+}
+
+/** Take `b` off the caller's list and mark it unheld (`fit_go`);
+ * `cache_spin` is held. */
 static void unhold(struct bbuf *b)
 {
     struct bbuf **link;
 
-    if (b != fill_keep && (!b->dirty || !write_barred(b))) {
-        fit_gos++;
-    }
+    fit_go(b);
 
     for (link = held_list(); *link; link = &(*link)->hold_next) {
         stat_visits++;
@@ -1025,7 +1069,6 @@ static void unhold(struct bbuf *b)
     b->holder = -1;
     b->writing = 0;
     b->releases++;
-    stat_ready++;
 }
 
 /**
@@ -1163,12 +1206,6 @@ static int victim_may_be_written(block_device_t *victim, block_device_t *filling
     return !vfs_ns_held_by_caller();
 }
 
-/* A wait keeps the buffer alive and names the hold whose end it awaits. */
-struct buffer_wait {
-    struct bbuf *buf;  /* counted in waiters until the wait ends, or NULL */
-    uint64_t releases; /* the release count when the held buffer was met */
-};
-
 /** Whether the observed hold ended, even if the buffer was reused before
  * this look. The wait keeps the buffer alive; `cache_spin` covers the
  * release count, including its two-word read on i686. */
@@ -1248,12 +1285,298 @@ static void wait_unheld(struct bbuf *b, uint32_t flags)
     wait_unheld_how(b, flags, 0);
 }
 
-/** Hold `b` for the caller when nobody holds it or reads it in place, under
- * `cache_spin`: 1 when held, 0 otherwise. */
+/*
+ * The turns.
+ *
+ * A wait for the end of a hold does not say who takes the buffer next: a
+ * process that takes a block again at once has it before the woken one looks.
+ * One that does so 100,000 times a second, as a change of files' sizes takes
+ * their inodes' block, kept a sync from it for seconds. So a caller that has
+ * waited asks for a turn: it goes on the buffer's queue, and whoever comes to
+ * take the block after it waits behind it (`barred`), as Linux hands a folio's
+ * lock to a waiter that found it taken again (`folio_wait_bit_common`,
+ * mm/filemap.c:1255-1378). A get asks after TURN_PASSES waits, so that callers
+ * that take one block in turn do not switch at every release, and a write-out
+ * at its first, since it waits for the disk in any case.
+ *
+ * A turn is no hold. It keeps out who would take the block to store in it, or
+ * its buffer for another block, and neither a write-out nor, while one holds
+ * the block, a reader: a block is written once for each time it went dirty,
+ * and nobody dirties it meanwhile. What is written, and in which order, is
+ * decided as without the turn.
+ *
+ * What a block waits for (`way_to`) may be changed as fast as it is written,
+ * too: an `after` waits for a table block, which others give new blocks to name
+ * while those it named are written. So a write-out whose way has grown so takes
+ * its turn at each block there that waits for others (`way_turns`).
+ *
+ * No wait closes a circle by a turn, since its owner waits for less than a
+ * holder of the block may:
+ *
+ * * A get waits in the queue for the block's holder and its readers, as it
+ *   waits without a turn, with the locks and the lower blocks it has, and
+ *   takes the block when its turn comes. Whoever is behind it waits as for a
+ *   holder.
+ * * A write-out holds no block of the device when it waits. In its turn it
+ *   waits for `wb_lock`, whose holder waits for nothing, and for requests, as
+ *   it does when it holds the block for its write. It keeps the turn in a wait
+ *   for another block only when that one is higher (`turns_wait`), as a holder
+ *   may take only a higher one (`check_hold_rules`): whoever has the higher
+ *   block waits for none below it. A turn asked for with a block held is not
+ *   waited for (`way_turns`). So every wait for a block goes upward from the
+ *   blocks its caller holds or has its turn at.
+ * * Whoever has a block, by a hold or a turn, takes no sleeping lock of its
+ *   volume, only those of a volume below a loop device, so that a caller may
+ *   wait here with any it has.
+ */
+
+/* The waits for a block's holders after which a get asks for a turn: Linux's
+ * `sysctl_page_lock_unfairness` (mm/filemap.c:1089). */
+#define TURN_PASSES 5
+
+/** Whether the turn `arg` has come: it is the first of its buffer's queue and
+ * nobody holds the buffer, nor reads it when the caller stores in it; or the
+ * buffer has another block by now, for which the caller waits no more. */
+static int turn_come(void *arg)
+{
+    const struct buffer_wait *turn = arg;
+    struct bbuf *b = turn->buf;
+    uint32_t flags = cache_lock();
+    int come = b->dev != turn->dev || b->blk != turn->blk ||
+               (turn_first(b) == turn && b->holder == -1 && (!turn->stores || !shared(b)));
+
+    cache_unlock(flags);
+    return come;
+}
+
+/** End the caller's turn, or its place in the queue, and its count in the
+ * buffer's waiters; nothing with no turn asked for. Unless somebody holds the
+ * buffer, whose release then wakes them, whoever waits is woken here, and the
+ * end counts as a release, for who waits for one (`wait_unheld`). Called
+ * without `cache_spin`. */
+static void turn_end(struct buffer_wait *turn)
+{
+    struct bbuf *b = turn->buf;
+    struct buffer_wait *before;
+    uint64_t cpus = 0;
+    uint32_t flags;
+    int done;
+
+    if (!b) {
+        return;
+    }
+    turn->buf = 0;
+    flags = cache_lock();
+    for (before = b->turns; before->next != turn; before = before->next) {
+    }
+    before->next = turn->next;
+    if (b->turns == turn) {
+        b->turns = before == turn ? 0 : before;
+    }
+    b->waiters--;
+    if (b->holder == -1) {
+        fit_go(b);
+        b->releases++;
+        if (b->waiters > 0) {
+            wq_wake_all_deferred(&b->wq, &cpus);
+        }
+    }
+    done = version_done(b);
+    cache_unlock(flags);
+    sched_kick_cpus(cpus);
+    if (done) {
+        version_free(b);
+    }
+}
+
+/** Sleep until the turn `turn` has come (`turn_come`), with `wb_lock` given up
+ * meanwhile when the caller holds it, as `wait_release` sleeps. The caller
+ * looks up its block again, and ends the turn once it has the block or gives
+ * it up (`turn_end`). */
+static void turn_wait(struct buffer_wait *turn)
+{
+    int held = wb_out(), io = psi_io_enter();
+
+    (void)wq_wait_event_nointr(&turn->buf->wq, turn_come, turn);
+    psi_io_leave(io);
+    wb_back(held);
+}
+
+/** Put `turn` last on the queue of `b`, which is counted among its waiters
+ * until the turn's end, for a caller that `stores` in it or writes it out;
+ * `cache_spin` is held. */
+static void turn_ask(struct buffer_wait *turn, struct bbuf *b, int stores)
+{
+    turn->buf = b;
+    turn->dev = b->dev;
+    turn->blk = b->blk;
+    turn->pid = caller_pid();
+    turn->stores = stores;
+    turn->next = b->turns ? b->turns->next : turn;
+    if (b->turns) {
+        b->turns->next = turn;
+    }
+    b->turns = turn;
+    b->waiters++;
+}
+
+/**
+ * Wait for the turn `turn` at the buffer `met`, which the caller counted among
+ * its waiters (`met_note`), for a caller that `stores` in it or writes it out.
+ * The turn, when it is at another buffer, ends there first.
+ */
+static void turn_next(struct buffer_wait *turn, struct buffer_wait *met, int stores)
+{
+    struct bbuf *b = met->buf;
+    uint32_t flags;
+
+    met->buf = 0;
+    if (turn->buf != b) {
+        turn_end(turn);
+    }
+    flags = cache_lock();
+    if (!turn->buf) {
+        turn_ask(turn, b, stores);
+    }
+    b->waiters--;
+    cache_unlock(flags);
+    turn_wait(turn);
+}
+
+/* The turns a write-out may have at once on the way to its block: the way has
+ * at most six blocks (`must_precede`), of which the first is the block itself
+ * and the last waits for none. */
+#define WAY_TURNS 4
+
+/* The turns of a write-out of one block, and of the blocks on its way
+ * (`way_to`). */
+struct sync_turns {
+    struct buffer_wait met;            /* the buffer to wait for, found held, or none */
+    struct buffer_wait at;             /* at the block */
+    struct buffer_wait way[WAY_TURNS]; /* at blocks that must reach the device before it */
+    uint64_t since;                    /* `marks` when the call began */
+    int tries;                         /* the blocks on the way dirtied since, up to WAY_TRIES */
+};
+
+/* The blocks dirtied since a write-out began that it writes or waits for on the
+ * way to its block before it keeps the way from growing. Until then others go
+ * on changing the block and those it waits for, as the files of a large copy
+ * do; after that it takes its turn at each of them (`way_turns`), so that a
+ * process which changes them and what they name faster than the disk takes them
+ * cannot keep the write-out. The blocks dirty since before it began are its own
+ * work, however many, and keep nobody out. */
+#define WAY_TRIES 8
+
+/** Make `turns` no turn at all, for a call that begins now; `wb_lock` is
+ * held. */
+static void turns_init(struct sync_turns *turns)
+{
+    int i;
+
+    turns->met.buf = 0;
+    turns->at.buf = 0;
+    for (i = 0; i < WAY_TURNS; i++) {
+        turns->way[i].buf = 0;
+    }
+    turns->since = marks;
+    turns->tries = 0;
+}
+
+/** End every one of `turns`, for the next block or a wait of another kind. */
+static void turns_end(struct sync_turns *turns)
+{
+    int i;
+
+    turn_end(&turns->at);
+    for (i = 0; i < WAY_TURNS; i++) {
+        turn_end(&turns->way[i]);
+    }
+}
+
+/** Whether the way to a write-out's block has grown as far as it may
+ * (WAY_TRIES), and it takes its turn at the block `b` before it goes on. */
+static int turns_due(const struct sync_turns *turns, const struct bbuf *b)
+{
+    return turns->tries >= WAY_TRIES && turns->at.buf != b;
+}
+
+/** Count `d`, a dirty block on the way that is written or waited for next, when
+ * it went dirty since the write-out began; `wb_lock` is held. */
+static void turns_count(struct sync_turns *turns, const struct bbuf *d)
+{
+    if (d->dirtied > turns->since && turns->tries < WAY_TRIES) {
+        turns->tries++;
+    }
+}
+
+/** The turn on the way at the buffer `b`, or with `b` NULL a free one; NULL
+ * with none. */
+static struct buffer_wait *way_turn(struct sync_turns *turns, const struct bbuf *b)
+{
+    int i;
+
+    for (i = 0; i < WAY_TURNS; i++) {
+        if (turns->way[i].buf == b) {
+            return &turns->way[i];
+        }
+    }
+    return 0;
+}
+
+/** Note `b`, which the caller found held under `cache_spin`, or dirty under
+ * `wb_lock`, in `*met`, for a wait once it has let its own buffers go. */
+static void met_note(struct bbuf *b, struct buffer_wait *met)
+{
+    b->waiters++;
+    met->buf = b;
+    met->releases = b->releases;
+}
+
+/**
+ * Wait in turn for the buffer `turns->met` that a write-out of block `blk` of
+ * its device noted: that block, which the caller `stores` in or writes out, or
+ * one on its way. The other turns are kept when they are at lower blocks, since
+ * whoever has the higher one waits for none below it, and end first otherwise;
+ * the turn at the block itself ends too while WAY_TRIES lasts. Nothing with no
+ * buffer met. The caller holds no buffer of the device; `wb_lock` is given up
+ * meanwhile.
+ */
+static void turns_wait(struct sync_turns *turns, uint64_t blk, int stores)
+{
+    struct bbuf *b = turns->met.buf;
+    struct buffer_wait *turn;
+    int i;
+
+    if (!b) {
+        return;
+    }
+    for (i = 0; i < WAY_TURNS; i++) {
+        turn = &turns->way[i];
+        if (turn->buf && turn->buf != b && turn->blk >= b->blk) {
+            turn_end(turn);
+        }
+    }
+    if (b->blk == blk) {
+        turn_next(&turns->at, &turns->met, stores);
+        return;
+    }
+    turns_count(turns, b);
+    if (turns->at.buf && (turns->at.blk >= b->blk || turns->tries < WAY_TRIES)) {
+        turn_end(&turns->at);
+    }
+    turn = way_turn(turns, b);
+    if (!turn) {
+        turn = way_turn(turns, 0);
+    }
+    turn_next(turn ? turn : &turns->way[WAY_TURNS - 1], &turns->met, 0);
+}
+
+/** Hold `b` for the caller when nobody holds it or reads it in place and the
+ * turn is no other's, under `cache_spin`: 1 when held, 0 otherwise. */
 static int try_hold(struct bbuf *b)
 {
     uint32_t flags = cache_lock();
-    int got = !taken(b);
+    int got = !barred(b);
 
     if (got) {
         hold(b);
@@ -1664,6 +1987,62 @@ static struct bbuf *way_to(const struct bbuf *b)
         }
     }
     return d;
+}
+
+/** Count the block `last`, the next to write on the way to a write-out's block
+ * (`turns_count`), and say whether `way_turns` has something to do: the way has
+ * grown as far as it may, or a wait left a turn on it. `turns` NULL asks for
+ * no turns. `wb_lock` is held. */
+static int way_grown(struct sync_turns *turns, const struct bbuf *last)
+{
+    int i, left = 0;
+
+    if (!turns) {
+        return 0;
+    }
+    turns_count(turns, last);
+    for (i = 0; i < WAY_TURNS; i++) {
+        left |= turns->way[i].buf != 0;
+    }
+    return left || turns->tries >= WAY_TRIES;
+}
+
+/**
+ * Keep the way to a write-out's block from growing further (`way_grown`): take
+ * the caller's turn at each block of it that waits for others, from `first`,
+ * which the write-out's block waits for, down to `last`, the next to write, and
+ * end its turns at blocks written since. The writes are decided as before; a
+ * block with the turn at it names no more until its own. No wait is made, so
+ * the caller may hold its block. `wb_lock` is held.
+ */
+static void way_turns(struct sync_turns *turns, struct bbuf *first, const struct bbuf *last)
+{
+    struct bbuf *way[WAY_TURNS], *d;
+    struct buffer_wait *turn;
+    uint32_t flags;
+    int n = 0, i, k;
+
+    d = turns->tries < WAY_TRIES ? 0 : first;
+    while (d && d != last && n < WAY_TURNS) {
+        way[n++] = d;
+        d = first_before(d);
+    }
+    for (i = 0; i < WAY_TURNS; i++) {
+        turn = &turns->way[i];
+        for (k = 0; k < n && way[k] != turn->buf; k++) {
+        }
+        if (k == n && turn->buf != last) {
+            turn_end(turn);
+        }
+    }
+    for (i = 0; i < n; i++) {
+        turn = way_turn(turns, 0);
+        if (turn && !way_turn(turns, way[i])) {
+            flags = cache_lock();
+            turn_ask(turn, way[i], 0);
+            cache_unlock(flags);
+        }
+    }
 }
 
 /** Whether a write of `b` is kept from an eviction, a shrink or a reserve:
@@ -2332,9 +2711,11 @@ static int write_buffer_flags(struct bbuf *b, uint32_t flags)
     return rc;
 }
 
-static int write_one_met(struct bbuf *b, uint32_t flags, struct buffer_wait *met);
+static int write_one_met(struct bbuf *b, uint32_t flags, struct buffer_wait *met,
+                         struct sync_turns *turns);
 static int write_run_met(struct bbuf *first, uint64_t *last, uint32_t flags,
-                         const struct sync_scope *scope, struct buffer_wait *met);
+                         const struct sync_scope *scope, struct buffer_wait *met,
+                         struct sync_turns *turns);
 
 /**
  * The end of a write that met `b`, which another process holds, as `met`
@@ -2354,9 +2735,7 @@ static int held_met(struct bbuf *b, struct buffer_wait *met)
     }
     flags = cache_lock();
     if (b->holder != -1 && b->holder != caller_pid()) {
-        b->waiters++;
-        met->buf = b;
-        met->releases = b->releases;
+        met_note(b, met);
     }
     cache_unlock(flags);
     return 1;
@@ -2508,8 +2887,10 @@ static int way_level(struct bbuf *b, uint64_t *out)
  * first, as long as the next needs no flush: an image after an image of
  * its own block needs none. Each block, `b`'s own among them, is looked up
  * again and checked after every sleep, since a `b` the caller does not
- * hold may be written meanwhile, and an image of it freed. `any` and
- * `busy` are those of `write_follower`.
+ * hold may be written meanwhile, and an image of it freed. The sweep ends
+ * once a look finds only blocks dirtied since it began, so that others who
+ * dirty them as fast cannot keep it. `any` and `busy` are those of
+ * `write_follower`.
  *
  * @return 0; 1 when a write met a buffer another process holds, given in
  *         `busy` (`held_met`); or the -errno of a failed write.
@@ -2518,13 +2899,13 @@ static int way_sweep(struct bbuf *b, uint32_t flags, const struct sync_scope *an
                      struct buffer_wait *busy)
 {
     block_device_t *dev = b->dev;
-    uint64_t root = b->blk, blk[WAY_LEVEL];
+    uint64_t root = b->blk, since = marks, blk[WAY_LEVEL];
     uint32_t lf;
-    int n, i, wrote, image;
+    int n, i, owed, image;
 
     for (;;) {
         n = way_level(b, blk);
-        wrote = 0;
+        owed = 0;
         image = 0;
         for (i = 0; i < n; i += !image) {
             struct bbuf *c;
@@ -2545,14 +2926,14 @@ static int way_sweep(struct bbuf *b, uint32_t flags, const struct sync_scope *an
             image = c->version;
             busy->buf = 0;
             busy->releases = 0;
-            rc = follows(c) ? write_one_met(c, flags, busy)
-                            : write_run_met(c, &end, flags, any, busy);
+            owed |= c->dirtied <= since;
+            rc = follows(c) ? write_one_met(c, flags, busy, 0)
+                            : write_run_met(c, &end, flags, any, busy, 0);
             if (rc != 0) {
                 return rc;
             }
-            wrote++;
         }
-        if (n < WAY_LEVEL || wrote == 0) {
+        if (n < WAY_LEVEL || !owed) {
             return 0;
         }
         lf = cache_lock();
@@ -2588,6 +2969,10 @@ static int way_sweep(struct bbuf *b, uint32_t flags, const struct sync_scope *an
  * last image may take `b`'s bytes with it (`write_buffer_flags`); `b` then
  * needs no write of its own, but the disk's flush when `flags` ask for it.
  *
+ * A block on the way that waits for others itself is not held, and others may
+ * give it new blocks to wait for: `turns`, unless NULL, keeps the way from
+ * growing without end (`way_turns`).
+ *
  * A write of what `b` waits for that meets a buffer another process holds
  * waits for nothing itself (`held_met`): it gives the buffer back, and
  * `b` is let go before the wait, as is every buffer the callers hold that
@@ -2599,7 +2984,8 @@ static int way_sweep(struct bbuf *b, uint32_t flags, const struct sync_scope *an
  *         flush, which leaves `b` dirty, or -EIO for a block the caller
  *         holds itself.
  */
-static int write_follower(struct bbuf *b, uint32_t flags, struct buffer_wait *met)
+static int write_follower(struct bbuf *b, uint32_t flags, struct buffer_wait *met,
+                          struct sync_turns *turns)
 {
     struct sync_scope any;
     struct bbuf *d;
@@ -2621,9 +3007,7 @@ static int write_follower(struct bbuf *b, uint32_t flags, struct buffer_wait *me
             uint64_t cpus = 0;
 
             unhold_wake(b, &cpus);
-            d->waiters++;
-            busy.buf = d;
-            busy.releases = d->releases;
+            met_note(d, &busy);
             cache_unlock(lf);
             sched_kick_cpus(cpus);
             return met_wait(&busy, met);
@@ -2631,15 +3015,18 @@ static int write_follower(struct bbuf *b, uint32_t flags, struct buffer_wait *me
         cache_unlock(lf);
         busy.buf = 0;
         busy.releases = 0;
+        if (way_grown(turns, d)) {
+            way_turns(turns, first_before(b), d);
+        }
         if (holder != -1) {
             rc = -EIO;
         } else if (follows(d) && flush_due(b->dev, &d, 1) && writes_covered(b->dev) != swept) {
             swept = writes_covered(b->dev);
             rc = way_sweep(b, way, &any, &busy);
         } else if (follows(d)) {
-            rc = write_one_met(d, way, &busy);
+            rc = write_one_met(d, way, &busy, 0);
         } else {
-            rc = write_run_met(d, &end, way, &any, &busy);
+            rc = write_run_met(d, &end, way, &any, &busy, 0);
         }
         if (rc == 1) {
             let_go(b);
@@ -2664,12 +3051,13 @@ static int write_follower(struct bbuf *b, uint32_t flags, struct buffer_wait *me
  * that took `b` since the caller's look, or one `write_follower` gave;
  * with `met`, no wait is made, and the buffer to wait on is given in
  * `*met` (`held_met`). The caller holds `wb_lock`. */
-static int write_one_met(struct bbuf *b, uint32_t flags, struct buffer_wait *met)
+static int write_one_met(struct bbuf *b, uint32_t flags, struct buffer_wait *met,
+                         struct sync_turns *turns)
 {
     int rc;
 
     if (follows(b)) {
-        return write_follower(b, flags, met);
+        return write_follower(b, flags, met, turns);
     }
     if (!try_hold_writing(b)) {
         return held_met(b, met);
@@ -2682,7 +3070,7 @@ static int write_one_met(struct bbuf *b, uint32_t flags, struct buffer_wait *met
 /** `write_one_met` that waits itself. */
 static int write_one(struct bbuf *b, uint32_t flags)
 {
-    return write_one_met(b, flags, 0);
+    return write_one_met(b, flags, 0, 0);
 }
 
 /* The staging buffer a run of blocks is written or read through, the most
@@ -2800,7 +3188,8 @@ static int run_gather(struct bbuf *first, const struct sync_scope *scope)
  * 273, 290).
  */
 static int write_run_met(struct bbuf *first, uint64_t *last, uint32_t flags,
-                         const struct sync_scope *scope, struct buffer_wait *met)
+                         const struct sync_scope *scope, struct buffer_wait *met,
+                         struct sync_turns *turns)
 {
     struct bbuf **run = run_held;
     block_device_t *dev = first->dev;
@@ -2810,7 +3199,7 @@ static int write_run_met(struct bbuf *first, uint64_t *last, uint32_t flags,
     n = run_gather(first, scope);
     *last = first->blk;
     if (n == 1) {
-        return write_one_met(first, flags, met);
+        return write_one_met(first, flags, met, turns);
     }
     rc = run_flush_before(run, n) ? order_flush(dev, run, n) : 0;
     if (rc == 0 && (dev->flags & BLOCK_WRITES_HALTED)) {
@@ -2858,7 +3247,7 @@ static int write_run_met(struct bbuf *first, uint64_t *last, uint32_t flags,
 static int write_run(struct bbuf *first, uint64_t *last, uint32_t flags,
                      const struct sync_scope *scope)
 {
-    return write_run_met(first, last, flags, scope, 0);
+    return write_run_met(first, last, flags, scope, 0, 0);
 }
 
 /** The valid byte count of block `blk`: whole, or the device's short tail. */
@@ -2908,7 +3297,7 @@ static int victim_fit(struct bbuf *b, block_device_t *filling, struct first_ask 
 {
     struct bbuf *d;
 
-    if (b == fill_keep || taken(b)) {
+    if (b == fill_keep || barred(b)) {
         return 0;
     }
     if (!b->dirty) {
@@ -3063,12 +3452,12 @@ static struct bbuf *victim_any(block_device_t *filling, struct victim_search *s,
 }
 
 /**
- * A dirty buffer another caller holds whose release can let reclaim
- * proceed, or NULL. Failed writes and devices this miss may not write are
- * left. The buffer must follow every buffer the caller holds in the hold
- * order, so waiting cannot make a cycle with its holder. The caller holds
+ * A dirty buffer another caller holds, or has its turn at, whose release can
+ * let reclaim proceed, or NULL. Failed writes and devices this miss may not
+ * write are left. The buffer must follow every buffer the caller holds in the
+ * hold order, so waiting cannot make a cycle with its holder. The caller holds
  * `wb_lock` and `cache_spin`, taken with `*flags`; the walk gives the
- * spinlock up every WALK_BATCH buffers. A returned buffer stays held under
+ * spinlock up every WALK_BATCH buffers. A returned buffer stays so under
  * that lock until the caller files its wait with `wait_unheld`.
  */
 static struct bbuf *victim_busy(block_device_t *filling, uint32_t *flags)
@@ -3079,8 +3468,8 @@ static struct bbuf *victim_busy(block_device_t *filling, uint32_t *flags)
 
     for (b = bufs; b; b = bufs_next(b, &n, flags)) {
         stat_visits++;
-        if (!b->dirty || b->holder == -1 || b->holder == caller_pid() || write_barred(b) ||
-            !victim_may_be_written(b->dev, filling)) {
+        if (!b->dirty || b->holder == caller_pid() || (b->holder == -1 && !turn_of_other(b)) ||
+            write_barred(b) || !victim_may_be_written(b->dev, filling)) {
             continue;
         }
         for (held = *held_list(); held; held = held->hold_next) {
@@ -3167,7 +3556,7 @@ static struct bbuf *victim_clean(void)
     }
     for (b = lru_head; b && n < CLEAN_LOOK; b = b->lru_next, n++) {
         stat_visits++;
-        if (b != fill_keep && !b->dirty && !taken(b)) {
+        if (b != fill_keep && !b->dirty && !barred(b)) {
             return b;
         }
     }
@@ -3429,7 +3818,7 @@ int bcache_busy(block_device_t *dev, uint64_t blk)
 {
     uint32_t flags = cache_lock();
     struct bbuf *b = index_find(dev, blk);
-    int busy = b != 0 && taken(b);
+    int busy = b != 0 && barred(b);
 
     cache_unlock(flags);
     return busy;
@@ -3439,32 +3828,33 @@ int bcache_ready(block_device_t *dev, uint64_t blk)
 {
     uint32_t flags = cache_lock();
     struct bbuf *b = index_find(dev, blk);
-    int ready = b != 0 && !taken(b);
+    int ready = b != 0 && !barred(b);
 
     cache_unlock(flags);
     return ready;
 }
 
-/** Sleep until nobody holds `dev`'s block `blk`, for `bcache_wait_unheld`
- * and, `killable`, for `bcache_wait_unheld_killable`: 0, or -EINTR once
- * SIGKILL is pending in a killable wait. */
+/** Sleep until the hold or the turn found on `dev`'s block `blk` ends, for
+ * `bcache_wait_unheld` and, `killable`, for `bcache_wait_unheld_killable`: 0,
+ * or -EINTR once SIGKILL is pending in a killable wait. A look for a moment
+ * without a holder could go on for ever beside a process that takes the block
+ * again and again. */
 static int wait_block_unheld(block_device_t *dev, uint64_t blk, int killable)
 {
-    for (;;) {
-        uint32_t flags = cache_lock();
-        struct bbuf *b = index_find(dev, blk);
+    uint32_t flags = cache_lock();
+    struct bbuf *b = index_find(dev, blk);
 
-        if (!b || !taken(b)) {
-            cache_unlock(flags);
-            return 0;
-        }
-        if (killable && caller_killed()) {
-            cache_unlock(flags);
-            return -EINTR;
-        }
-        stat_waits++;
-        wait_unheld_how(b, flags, killable);
+    if (!b || !barred(b)) {
+        cache_unlock(flags);
+        return 0;
     }
+    if (killable && caller_killed()) {
+        cache_unlock(flags);
+        return -EINTR;
+    }
+    stat_waits++;
+    wait_unheld_how(b, flags, killable);
+    return killable && caller_killed() ? -EINTR : 0;
 }
 
 void bcache_wait_unheld(block_device_t *dev, uint64_t blk)
@@ -3563,6 +3953,52 @@ static struct bbuf *fill_victim(block_device_t *dev, uint64_t blk, struct bbuf *
 }
 
 /**
+ * Hold the cached block `blk` of `dev` for a get. While another process has
+ * it, the caller waits, and after TURN_PASSES waits it has its turn
+ * (`turn_ask`), so that it waits no longer than those who came before it hold
+ * the block. The block is looked up again after each wait, which gives
+ * `wb_lock` up. NULL for a block the cache lacks, with `cache_spin` held,
+ * taken with `*flags`.
+ */
+static struct bbuf *get_cached(block_device_t *dev, uint64_t blk, uint32_t *flags)
+{
+    struct buffer_wait turn;
+    struct bbuf *b;
+    int passes = 0;
+
+    turn.buf = 0;
+    for (;;) {
+        *flags = cache_lock();
+        b = index_find(dev, blk);
+        if (turn.buf && turn.buf != b) {
+            cache_unlock(*flags);
+            turn_end(&turn);
+            continue;
+        }
+        if (!b) {
+            return 0;
+        }
+        if (!barred(b)) {
+            hold(b);
+            stat_hits++;
+            cache_unlock(*flags);
+            turn_end(&turn);
+            return b;
+        }
+        stat_waits++;
+        if (passes++ < TURN_PASSES) {
+            wait_unheld(b, *flags);
+            continue;
+        }
+        if (!turn.buf) {
+            turn_ask(&turn, b, 1);
+        }
+        cache_unlock(*flags);
+        turn_wait(&turn);
+    }
+}
+
+/**
  * The two gets: `bcache_get`, and with `blank` set `bcache_get_blank`.
  *
  * A cached block is returned as it is either way; a miss is filled from the
@@ -3583,6 +4019,9 @@ static struct bbuf *fill_victim(block_device_t *dev, uint64_t blk, struct bbuf *
  * block past the device's end, a cache with no buffer to give, or a failed
  * read. On failure `*error` is -ENOMEM for a cache with no buffer to
  * give, or -EIO for a failed or out-of-range read.
+ *
+ * A block another process holds is waited for, in turn when others take it
+ * first again and again (`get_cached`).
  *
  * A hit and a miss that finds a clean victim near the head of the release order
  * (`victim_clean`) take `cache_spin` alone, so a caller reads a cached block,
@@ -3615,17 +4054,8 @@ static struct bbuf *get(block_device_t *dev, uint64_t blk, int blank, int *fresh
     search.clean = !kirq_enabled();
 
 again:
-    flags = cache_lock();
-    b = index_find(dev, blk);
+    b = get_cached(dev, blk, &flags);
     if (b) {
-        if (taken(b)) {
-            stat_waits++;
-            wait_unheld(b, flags);
-            goto again;
-        }
-        hold(b);
-        stat_hits++;
-        cache_unlock(flags);
         goto done;
     }
     if (!filled && dev == ahead_dev && blk == ahead_next) {
@@ -3851,15 +4281,18 @@ again:
     sched_kick_cpus(cpus);
 }
 
-/* A buffer marked for its last reader (READERS_TOLD) takes no more, so that
- * whoever waits for its readers is not passed by new ones for ever. */
+/* A buffer marked for its last reader (READERS_TOLD) takes no more, and
+ * neither does an unheld one whose turn is a caller's that stores in it, so
+ * that whoever waits for its readers is not passed by new ones for ever. */
 struct bbuf *bcache_share(block_device_t *dev, uint64_t blk)
 {
     uint32_t flags = cache_lock();
     struct bbuf *b = index_find(dev, blk);
+    const struct buffer_wait *first = b ? turn_first(b) : 0;
     uint32_t seen;
 
-    if (!b || b->discard || (b->holder != -1 && !b->writing) || (b->readers & READERS_TOLD)) {
+    if (!b || b->discard || (b->holder != -1 && !b->writing) || (b->readers & READERS_TOLD) ||
+        (b->holder == -1 && first && first->stores)) {
         cache_unlock(flags);
         return 0;
     }
@@ -4656,18 +5089,21 @@ static int still_dirty(block_device_t *dev, uint64_t blk, const struct bbuf *b)
  * (`write_run`). A block of them that needs a flush first (`flush_due`)
  * leaves `b` dirty for the pass's next scan, which comes after
  * one flush for every block so left (`sync_batches`); one another process
- * holds is waited for, as the pass waits for `b`. `*last` receives the last
- * block of `b`'s run, and `*wrote` is raised for each request. `wb_lock` is
- * held, and `b` is not, so each write on the way is followed by a look for
- * it (`still_dirty`).
+ * holds is given in `turns->met` for the pass to wait for. `*last`
+ * receives the last block of `b`'s run, and `*wrote` is raised for each
+ * request. `wb_lock` is held, and `b` is not, so each write on the way is
+ * followed by a look for it (`still_dirty`). Others may change `b` while its
+ * way is written; once WAY_TRIES blocks dirtied since the pass began were on
+ * it, the pass has its turn at `b`, and at those on the way that wait for
+ * others, before it writes another such (`*turns`, `way_turns`).
  *
- * @return 0 with `b` written; WRITE_LATER with `b` dirty; 1 after a wait, or
- *         with `b` clean or gone after a write on the way; or the -errno of
- *         a failed write, or -EIO for a block on the way that the caller
- *         holds itself.
+ * @return 0 with `b` written; WRITE_LATER with `b` dirty; 1 with a buffer to
+ *         wait for, with the turn at `b` due (`turns_due`), or with `b` clean
+ *         or gone after a write on the way; or the -errno of a failed write,
+ *         or -EIO for a block on the way that the caller holds itself.
  */
 static int write_ready(struct bbuf *b, uint64_t *last, uint32_t flags,
-                       const struct sync_scope *scope, uint32_t *wrote)
+                       const struct sync_scope *scope, uint32_t *wrote, struct sync_turns *turns)
 {
     block_device_t *dev = b->dev;
     uint64_t blk = b->blk;
@@ -4687,14 +5123,24 @@ static int write_ready(struct bbuf *b, uint64_t *last, uint32_t flags,
                 cache_unlock(lf);
                 return -EIO;
             }
-            wait_unheld(d, lf);
-            return 1;
+            cache_unlock(lf);
+            return held_met(d, &turns->met);
         }
         cache_unlock(lf);
         if (follows(t) && flush_due(t->dev, &t, 1)) {
             return WRITE_LATER;
         }
-        rc = d ? write_run(d, &end, way, &any) : write_run(b, last, flags, scope);
+        if (d && d->dirtied > turns->since && turns_due(turns, b)) {
+            lf = cache_lock();
+            met_note(b, &turns->met);
+            cache_unlock(lf);
+            return 1;
+        }
+        if (d && way_grown(turns, d)) {
+            way_turns(turns, first_before(b), d);
+        }
+        rc = d ? write_run_met(d, &end, way, &any, &turns->met, 0)
+               : write_run_met(b, last, flags, scope, &turns->met, 0);
         if (rc != 0 || !d) {
             *wrote += rc == 0;
             return rc;
@@ -4825,9 +5271,12 @@ static int wait_gathers(const block_device_t *dev, const struct sync_scope *scop
  * while the batch's writes slept is skipped. A sync that holds the last
  * blocks leaves the afters too while any `first` is dirty, since their
  * firsts may be among the last blocks, and gathers again after a wait that
- * found a `first` dirty while it did not leave them. It does not gather
- * after every wait: two syncs of one device wait for each other's blocks
- * thousands of times in a pass, and each gather sorts every dirty block.
+ * found a `first` dirty while it did not leave them. A block another process
+ * holds, the next one or one on its way, is waited for in turn (`turns_wait`),
+ * so that a process that takes the block again and again cannot keep the pass.
+ * It does not gather after every wait: two syncs of one device wait for each
+ * other's blocks thousands of times in a pass, and each gather sorts every
+ * dirty block.
  * Afters it left while the firsts were written meanwhile go in its next
  * round. Each block owed is written once, and one dirtied again since is
  * not owed, so the pass ends whatever other writers do.
@@ -4836,8 +5285,10 @@ static int sync_batches(block_device_t *dev, int pass, struct sync_scope *scope,
                         int cap)
 {
     struct sync_levels lv = {0, 0, 0, 0};
+    struct sync_turns turns;
     uint64_t from = 0;
 
+    turns_init(&turns);
     lv.on = scope->levels != 0;
     for (;;) {
         int n, i;
@@ -4867,17 +5318,25 @@ static int sync_batches(block_device_t *dev, int pass, struct sync_scope *scope,
 
             if (!next || !sync_wants(next, pass, scope) || next->blk < from) {
                 cache_unlock(flags);
+                turns_end(&turns);
                 continue;
             }
+            turns.met.buf = 0;
             if (next->holder != -1 && next->holder != caller_pid()) {
-                wait_unheld(next, flags);
+                met_note(next, &turns.met);
+                cache_unlock(flags);
                 rc = 1;
             } else {
                 cache_unlock(flags);
                 check_sync_holds(next, dev);
                 how = next->order == BCACHE_ORDER_FIRST ? scope->first_flags : scope->flags;
-                rc = lv.on ? write_ready(next, &last, how, scope, &lv.wrote)
-                           : write_run(next, &last, how, scope);
+                rc = lv.on ? write_ready(next, &last, how, scope, &lv.wrote, &turns)
+                           : write_run_met(next, &last, how, scope, &turns.met, &turns);
+            }
+            if (rc == 1) {
+                turns_wait(&turns, batch[i], 0);
+            } else {
+                turns_end(&turns);
             }
             if (rc == WRITE_LATER) {
                 int held = wb_out();
@@ -4892,6 +5351,7 @@ static int sync_batches(block_device_t *dev, int pass, struct sync_scope *scope,
                 return rc;
             }
             if (rc > 0 && wait_gathers(dev, scope)) {
+                turns_end(&turns);
                 break;
             }
             if (rc > 0 || image) {
@@ -5184,34 +5644,52 @@ int bcache_sync_only(block_device_t *dev, uint64_t upto, uint64_t but)
 
 /** `bcache_sync_block_ready` under `wb_lock`. What the block waits for is
  * written here one block a call, and not held: the caller looks at its own
- * state between the calls. */
+ * state between the calls. A block another process holds, `blk` or the one to
+ * write, is waited for in turn (`turns_wait`). */
 static int sync_block_ready(block_device_t *dev, uint64_t blk)
 {
-    uint32_t flags = cache_lock();
-    struct bbuf *b = index_find(dev, blk), *d;
+    struct sync_turns turns;
     int rc;
 
-    if (!b || !b->dirty) {
+    turns_init(&turns);
+    for (;;) {
+        uint32_t flags = cache_lock();
+        struct bbuf *b = index_find(dev, blk), *d;
+
+        turns.met.buf = 0;
+        if (!b || !b->dirty) {
+            cache_unlock(flags);
+            rc = 0;
+            break;
+        }
+        if ((b->holder != -1 && b->holder != caller_pid()) || turns_due(&turns, b)) {
+            met_note(b, &turns.met);
+            cache_unlock(flags);
+            turns_wait(&turns, blk, 0);
+            continue;
+        }
         cache_unlock(flags);
-        return 0;
+        d = way_to(b);
+        if (!d) {
+            rc = 0;
+            break;
+        }
+        if (d->holder == caller_pid()) {
+            rc = -EIO;
+            break;
+        }
+        rc = d->holder != -1
+                 ? held_met(d, &turns.met)
+                 : write_one_met(d, d->order == BCACHE_ORDER_FIRST ? 0 : unflushed_flags(dev),
+                                 &turns.met, 0);
+        if (rc != 1) {
+            rc = rc < 0 ? rc : 1;
+            break;
+        }
+        turns_wait(&turns, blk, 0);
     }
-    if (b->holder != -1 && b->holder != caller_pid()) {
-        wait_unheld(b, flags);
-        return 1;
-    }
-    cache_unlock(flags);
-    d = way_to(b);
-    if (!d) {
-        return 0;
-    }
-    if (d->holder == caller_pid()) {
-        return -EIO;
-    }
-    if (wait_other(d)) {
-        return 1;
-    }
-    rc = write_one(d, d->order == BCACHE_ORDER_FIRST ? 0 : unflushed_flags(dev));
-    return rc < 0 ? rc : 1;
+    turns_end(&turns);
+    return rc;
 }
 
 int bcache_sync_block_ready(block_device_t *dev, uint64_t blk)
@@ -5497,16 +5975,18 @@ static int slot_put(struct bbuf *t, uint8_t *page, uint32_t flags, const struct 
  * Write, each after what it waits for and without the disk's flush, the
  * blocks that must reach the device before the held `t`'s write in part
  * for `keep`, whose owners `s` gives (`slot_way`), with the request flags
- * `way`. A block another process holds lets `t` go and is given in `busy`
- * for the caller's wait, since its holder may wait for `t`. `wb_lock` is
- * held.
+ * `way`. A block another process holds lets `t` go and is given in
+ * `turns->met` for the caller's wait, since its holder may wait for `t`, and
+ * the way grows no longer than the caller's `turns` let it (`way_turns`).
+ * `wb_lock` is held.
  *
  * @return 0 with none left, `t` still held; SLOT_AGAIN after letting `t`
  *         go for a wait; or -errno, `t` still held.
  */
 static int slot_clear(struct bbuf *t, uint64_t keep, const struct slot_shape *s, uint32_t way,
-                      struct buffer_wait *busy)
+                      struct sync_turns *turns)
 {
+    struct buffer_wait *busy = &turns->met;
     struct sync_scope one;
     uint64_t end;
     struct bbuf *d;
@@ -5520,9 +6000,7 @@ static int slot_clear(struct bbuf *t, uint64_t keep, const struct slot_shape *s,
             uint64_t cpus = 0;
 
             unhold_wake(t, &cpus);
-            d->waiters++;
-            busy->buf = d;
-            busy->releases = d->releases;
+            met_note(d, busy);
             cache_unlock(lf);
             sched_kick_cpus(cpus);
             return SLOT_AGAIN;
@@ -5535,8 +6013,11 @@ static int slot_clear(struct bbuf *t, uint64_t keep, const struct slot_shape *s,
         busy->releases = 0;
         k_memset(&one, 0, sizeof(one));
         one.owner = d->owner;
-        rc = follows(d) || !d->owner ? write_one_met(d, way, busy)
-                                     : write_run_met(d, &end, way, &one, busy);
+        if (way_grown(turns, d)) {
+            way_turns(turns, slot_before(t, keep, s->first, s->count), d);
+        }
+        rc = follows(d) || !d->owner ? write_one_met(d, way, busy, 0)
+                                     : write_run_met(d, &end, way, &one, busy, 0);
         if (rc == 1) {
             let_go(t);
             return SLOT_AGAIN;
@@ -5559,7 +6040,7 @@ static int slot_clear(struct bbuf *t, uint64_t keep, const struct slot_shape *s,
  *         written, when `t` cannot be written so; SLOT_AGAIN after letting
  *         `t` go for a wait; or the -errno of a failed write.
  */
-static int slot_held(struct bbuf *t, uint64_t keep, uint8_t *page, struct buffer_wait *busy)
+static int slot_held(struct bbuf *t, uint64_t keep, uint8_t *page, struct sync_turns *turns)
 {
     block_device_t *dev = t->dev;
     uint32_t way = unflushed_flags(dev), carried;
@@ -5579,7 +6060,7 @@ static int slot_held(struct bbuf *t, uint64_t keep, uint8_t *page, struct buffer
         let_go(t);
         return 0;
     }
-    rc = slot_clear(t, keep, &s, way, busy);
+    rc = slot_clear(t, keep, &s, way, turns);
     if (rc == SLOT_AGAIN) {
         return rc;
     }
@@ -5608,10 +6089,12 @@ static int slot_held(struct bbuf *t, uint64_t keep, uint8_t *page, struct buffer
     return rc;
 }
 
-/** `bcache_sync_slot` under `wb_lock`. */
+/** `bcache_sync_slot` under `wb_lock`. A block another process holds, `blk` or
+ * one that must go before it, is waited for in turn (`turns_wait`): `blk` until
+ * its readers have gone too, as `try_hold` asks. */
 static int slot_write(block_device_t *dev, uint64_t blk, uint64_t keep)
 {
-    struct buffer_wait busy;
+    struct sync_turns turns;
     uint8_t *page;
     int rc;
 
@@ -5625,6 +6108,7 @@ static int slot_write(block_device_t *dev, uint64_t blk, uint64_t keep)
     if (!page) {
         return 1;
     }
+    turns_init(&turns);
     for (;;) {
         uint32_t lf = cache_lock();
         struct bbuf *t = index_find(dev, blk);
@@ -5634,8 +6118,10 @@ static int slot_write(block_device_t *dev, uint64_t blk, uint64_t keep)
             rc = 0;
             break;
         }
-        if ((t->holder != -1 && t->holder != caller_pid()) || shared(t)) {
-            wait_unheld(t, lf);
+        if ((barred(t) && t->holder != caller_pid()) || turns_due(&turns, t)) {
+            met_note(t, &turns.met);
+            cache_unlock(lf);
+            turns_wait(&turns, blk, 1);
             continue;
         }
         cache_unlock(lf);
@@ -5643,12 +6129,13 @@ static int slot_write(block_device_t *dev, uint64_t blk, uint64_t keep)
         if (!try_hold(t)) {
             continue;
         }
-        rc = slot_held(t, keep, page, &busy);
+        rc = slot_held(t, keep, page, &turns);
         if (rc != SLOT_AGAIN) {
             break;
         }
-        (void)met_wait(&busy, 0);
+        turns_wait(&turns, blk, 0);
     }
+    turns_end(&turns);
     kfree_pages(page, 1);
     return rc;
 }
@@ -5685,13 +6172,14 @@ void bcache_sync_slots(block_device_t *dev, uint32_t bytes)
  *
  * The try sleeps with `wb_lock` let go, even one that writes nothing, and
  * the device may go meanwhile, which empties `b`. So the caller looks at `b`
- * again after each. `wb_lock` is held, and no buffer.
+ * again after each. The caller's `turns` end before a try, which asks for turns
+ * of its own. `wb_lock` is held, and no buffer.
  *
  * @return 0 when `b` keeps no such wait, with no sleep; 1 after a try, with
  *         `*from` 0 when the wait is met, or else past the wait whose block
  *         cannot be written so; or the -errno of a failed write.
  */
-static int slot_waits(const struct bbuf *b, uint32_t *from)
+static int slot_waits(const struct bbuf *b, uint32_t *from, struct sync_turns *turns)
 {
     uint32_t i;
 
@@ -5703,6 +6191,7 @@ static int slot_waits(const struct bbuf *b, uint32_t *from)
         if (!v || v != w.t || !block_last(v)) {
             continue;
         }
+        turns_end(turns);
         rc = slot_write(w.dev, w.blk, w.owner);
         *from = rc > 0 ? i + 1 : 0;
         return rc < 0 ? rc : 1;
@@ -5717,7 +6206,8 @@ static int slot_waits(const struct bbuf *b, uint32_t *from)
 
 /* A block that waits is held while what it waits for is written
  * (`write_follower`), so a steady writer cannot keep the call: what the
- * block waits for stops growing. A wait for another holder looks again. A
+ * block waits for stops growing. Another holder, of the block or of one it
+ * waits for, is waited for in turn (`turns_wait`), and the call looks again. A
  * `quiet` call writes a `first` without the disk's flush too. An order on
  * an owner's part of a block is met first by a write of that block in part
  * (`slot_waits`), so that a directory's block whose new name waits for
@@ -5725,10 +6215,12 @@ static int slot_waits(const struct bbuf *b, uint32_t *from)
  * name. */
 static int sync_block(block_device_t *dev, uint64_t blk, int quiet)
 {
+    struct sync_turns turns;
     int rc = 1, parts = 0;
     uint32_t from = 0;
 
     wb_take();
+    turns_init(&turns);
     while (rc > 0) {
         uint32_t flags = cache_lock();
         struct bbuf *b = index_find(dev, blk);
@@ -5738,18 +6230,26 @@ static int sync_block(block_device_t *dev, uint64_t blk, int quiet)
             rc = 0;
             break;
         }
-        if (b->holder != -1 && b->holder != caller_pid()) {
-            wait_unheld(b, flags);
+        turns.met.buf = 0;
+        if ((b->holder != -1 && b->holder != caller_pid()) || turns_due(&turns, b)) {
+            met_note(b, &turns.met);
+            cache_unlock(flags);
+            turns_wait(&turns, blk, 0);
             continue;
         }
         cache_unlock(flags);
         check_sync_holds(b, dev);
-        if (parts < SLOT_TRIES && (rc = slot_waits(b, &from)) != 0) {
+        if (parts < SLOT_TRIES && (rc = slot_waits(b, &from, &turns)) != 0) {
             parts += from == 0;
             continue;
         }
-        rc = write_one(b, quiet || b->order != BCACHE_ORDER_FIRST ? unflushed_flags(dev) : 0);
+        rc = write_one_met(b, quiet || b->order != BCACHE_ORDER_FIRST ? unflushed_flags(dev) : 0,
+                           &turns.met, &turns);
+        if (rc == 1) {
+            turns_wait(&turns, blk, 0);
+        }
     }
+    turns_end(&turns);
     wb_give();
     return rc;
 }

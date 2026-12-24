@@ -29,6 +29,8 @@
  *
  * A held buffer is busy: a second process that asks for it sleeps on the
  * buffer's queue and is woken at release, as Linux's `lock_buffer` sleeps.
+ * One that finds it taken again when it wakes takes it in turn before those
+ * who come later (bcache.c, The turns).
  * Any number of readers may instead share a cached one and read it in place
  * (`bcache_share`), where Linux's hold its page by a count; it is then busy
  * to whoever would change it.
@@ -70,6 +72,7 @@
 #define BCACHE_ORDER_AFTER   2
 
 struct dirty_list;
+struct buffer_wait;
 
 struct bbuf {
     struct bbuf *next;   /* the cache's list of buffers */
@@ -92,7 +95,10 @@ struct bbuf {
                                  * marked for the last (bcache.c, `shared`) */
     uint64_t releases;          /* holds ended, under cache_spin; kept across reuse */
     uint32_t stamp;             /* last release, for least-recently-released */
-    int waiters;                /* processes waiting for the hold to end, woken or not */
+    int waiters;                /* processes waiting for the hold to end or for a turn,
+                                 * woken or not */
+    struct buffer_wait *turns;  /* the last on its queue of turns (bcache.c, The turns),
+                                 * or NULL */
     int write_failed;           /* its last write failed: not a victim until one succeeds;
                                  * clear while clean */
     int order;                  /* BCACHE_ORDER_FIRST, BCACHE_ORDER_AFTER or 0 */
@@ -715,8 +721,9 @@ int bcache_copy_cached(block_device_t *dev, uint64_t blk, uint32_t offset, void 
                        uint32_t count);
 
 /** Whether `dev`'s block `blk` is in the cache and held, by a write, a fill
- * or a caller, so that a `bcache_get` of it would sleep until the holder
- * lets it go, the length of a disk request when that is a write or a fill. */
+ * or a caller, or another's turn has come to it, so that a `bcache_get` of it
+ * would sleep until that ends, the length of a disk request when that is a
+ * write or a fill. */
 int bcache_busy(block_device_t *dev, uint64_t blk);
 
 /** Whether a get of `dev`'s block `blk` would find it in the cache and wait
@@ -724,17 +731,19 @@ int bcache_busy(block_device_t *dev, uint64_t blk);
 int bcache_ready(block_device_t *dev, uint64_t blk);
 
 /**
- * Sleep until nobody holds `dev`'s block `blk`, or at once when the cache
- * lacks it; nothing is read. For a caller about to take a lock under which
- * it would otherwise wait on the holder's disk request. The caller holds no
- * buffer, and may find the block held again by the time it looks.
+ * Sleep until the hold another process has on `dev`'s block `blk`, or its turn
+ * there, ends; not at all when nobody has the block or the cache lacks it.
+ * Nothing is read. For a caller about to take a lock under which it would
+ * otherwise wait on the holder's disk request. The caller holds no buffer, and
+ * may find the block held again by the time it looks: one that tries again
+ * bounds its tries, and then waits in a get, which has its turn.
  */
 void bcache_wait_unheld(block_device_t *dev, uint64_t blk);
 
 /** `bcache_wait_unheld` whose wait SIGKILL ends, pending for the calling
- * thread or its process, as Linux's killable waits end: 0 once nobody holds
- * the block, or -EINTR, also before any wait, at SIGKILL pending while
- * another holds it. */
+ * thread or its process, as Linux's killable waits end: 0 once the hold has
+ * ended, or -EINTR with SIGKILL pending after the wait, or before it while
+ * another has the block. */
 int bcache_wait_unheld_killable(block_device_t *dev, uint64_t blk);
 
 /** `bcache_sync` without the disk's flush: every write is answered and has
