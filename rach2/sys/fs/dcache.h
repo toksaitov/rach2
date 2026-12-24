@@ -29,13 +29,13 @@ struct walk_seen;
  *
  * Each chain of names has a count of the changes of the names that hash to
  * it, in the cache or not (`struct walk_count` in walkseq.h), which a mutator
- * moves around the whole of its change (`dcache_change_begin`). A walk
- * without the big lock notes the count of each name it comes through and
- * asks at its end whether all stand (`dcache_seen`, `dcache_seen_still`), as
- * Linux's compares each dentry's sequence, so a change of another name does
- * not send it to the lock but for one name in some thousands, which shares
- * the chain. A lookup that sleeps while a mutator of its name runs keeps its
- * answer out of the cache by the same count (`dcache_lookup`).
+ * moves around the whole of its change (`dcache_change_begin`). A cached walk
+ * (`vfs_resolve_cached`) notes the count of each name it comes through and asks
+ * at its end whether all stand (`dcache_seen`, `dcache_seen_still`), as Linux's
+ * compares each dentry's sequence, so a change of another name does not send it
+ * to the full walk but for one name in some thousands, which shares the chain.
+ * A lookup that sleeps while a mutator of its name runs keeps its answer out of
+ * the cache by the same count (`dcache_lookup`).
  *
  * The names of a type of VFS_NAMES_ASKED are never here: each is asked of the
  * type, and a change of one moves the count of its directory, the chain of the
@@ -119,16 +119,16 @@ int dcache_step_rcu(struct vfs_mount *mnt, void *dir, const char *name, uint32_t
 
 /**
  * The answer of the cache alone for `name` in the directory `dir` of `mnt`,
- * a mount's base, in the caller's RCU read section, without the big lock: 0
- * with the node in `*node`, which only the section keeps until the caller
- * takes a hold (`hold_unless_gone` in vfs.h), -ENOENT for a negative entry,
- * -EAGAIN when the cache has no entry, the type keeps no names there, or the
- * name is "." or "..", or -EBUSY when the name could not be noted in `s`,
- * which it is first, as `dcache_seen` notes it. After -EAGAIN for a name the
- * cache may keep, `s` so tells of a change since for an answer of the type
- * too. Nothing need hold `dir`. The answer is not counted
- * (`dcache_count_hits`). Takes no lock and does not sleep. With NULL for `s`
- * nothing is noted, for a caller whose lock of `dir` keeps its names.
+ * a mount's base, in the caller's RCU read section: 0 with the node in `*node`,
+ * which only the section keeps until the caller takes a hold
+ * (`hold_unless_gone` in vfs.h), -ENOENT for a negative entry, -EAGAIN when the
+ * cache has no entry, the type keeps no names there, or the name is "." or
+ * "..", or -EBUSY when the name could not be noted in `s`, which it is first,
+ * as `dcache_seen` notes it. After -EAGAIN for a name the cache may keep, `s`
+ * so tells of a change since for an answer of the type too. Nothing need hold
+ * `dir`. The answer is not counted (`dcache_count_hits`). Takes no lock and
+ * does not sleep. With NULL for `s` nothing is noted, for a caller whose lock
+ * of `dir` keeps its names.
  */
 int dcache_lookup_rcu(struct vfs_mount *mnt, void *dir, const char *name, void **node,
                       struct walk_seen *s);
@@ -136,11 +136,11 @@ int dcache_lookup_rcu(struct vfs_mount *mnt, void *dir, const char *name, void *
 /**
  * Begin a change of the name `name` in `dir`, NULL for the root, of `mnt`, a
  * mount's base, before the type's call that makes it, and end it after the
- * cache and the records of open files (name.h) have the change: every walk
- * without the big lock that comes through the name between the two, or came
- * through it before the first and has not ended, goes to the lock. A change
- * of two names begins both before the type changes either. Changes may
- * overlap. Neither takes the big lock or sleeps.
+ * cache and the records of open files (name.h) have the change: every cached
+ * walk that comes through the name between the two, or came through it before
+ * the first and has not ended, goes to the full walk. A change of two names
+ * begins both before the type changes either. Changes may overlap. Neither
+ * sleeps.
  */
 void dcache_change_begin(const struct vfs_mount *mnt, const void *dir, const char *name);
 void dcache_change_end(const struct vfs_mount *mnt, const void *dir, const char *name);
@@ -156,8 +156,8 @@ int dcache_seen(struct walk_seen *s, const struct vfs_mount *mnt, const void *di
 int dcache_seen_still(const struct walk_seen *s);
 
 /** Count `n` answers of `dcache_lookup_rcu` as hits, once the walk that
- * asked has used them, so that a walk begun again under the big lock
- * counts each name once. */
+ * asked has used them, so that a walk begun again as a full one counts each
+ * name once. */
 void dcache_count_hits(uint32_t n);
 
 /**
@@ -173,8 +173,8 @@ int dcache_lookup_cached(struct vfs_mount *mnt, void *dir, const char *name, voi
  * positive entry has it, into `name` of `cap` bytes with its NUL: the
  * name's length, or -ENOENT when the cache has no such entry or the name
  * does not fit. The name is a current one, since every mutator changes its
- * names here too; a node with several names gives any one of them. Does
- * not sleep, and may run without the big lock.
+ * names here too; a node with several names gives any one of them. Does not
+ * sleep.
  */
 int dcache_name_of(const struct vfs_mount *mnt, const void *dir, const void *node, char *name,
                    uint32_t cap);
@@ -183,8 +183,7 @@ int dcache_name_of(const struct vfs_mount *mnt, const void *dir, const void *nod
  * The directory the directory `node` of `mnt`, a mount's base, is in, into
  * `*dir` with a hold, and its name there into `name`, as `dcache_name_of`
  * gives it: the name's length, or -ENOENT with nothing held. A directory has
- * one name, so its entry says both, as Linux's dentry does. Does not sleep,
- * and may run without the big lock.
+ * one name, so its entry says both, as Linux's dentry does. Does not sleep.
  */
 int dcache_parent_of(const struct vfs_mount *mnt, const void *node, void **dir, char *name,
                      uint32_t cap);

@@ -176,10 +176,9 @@ typedef struct audio_driver {
     /*
      * The stream operations: all seven, or all NULL in a driver that has no
      * streams. Each runs in process context, and none may be called from
-     * `transfer` or `period`. None needs the big lock; the five that open,
-     * set up, start, stop or close a stream may sleep, and the caller makes
-     * them, and `start`, `stop` and `write`, one at a time on one device, as
-     * vchan.c does under its mutex.
+     * `transfer` or `period`. The five that open, set up, start, stop or close
+     * a stream may sleep, and the caller makes them, and `start`, `stop` and
+     * `write`, one at a time on one device, as vchan.c does under its mutex.
      */
 
     /* Take the stream's direction for `s`, which stays the caller's until

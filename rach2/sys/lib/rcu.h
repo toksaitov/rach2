@@ -68,10 +68,10 @@ struct rcu_head {
  * Call `func(head)` once a grace period has passed after this call, on this
  * processor: in its thread for them, or, when more than 10,000 wait there, in
  * a thread that queued one, at its return to user mode (`rcu_relieve`). Either
- * is process context, without the big lock and with no other lock held; `func`
- * must not sleep. Callbacks queued on one processor run in the order they were
- * queued. May be called with interrupts off, from an interrupt, and under any
- * spinlock that the scheduler's locks are taken under; it allocates nothing.
+ * is process context with no lock held; `func` must not sleep. Callbacks queued
+ * on one processor run in the order they were queued. May be called with
+ * interrupts off, from an interrupt, and under any spinlock that the
+ * scheduler's locks are taken under; it allocates nothing.
  */
 void call_rcu(struct rcu_head *head, void (*func)(struct rcu_head *head));
 

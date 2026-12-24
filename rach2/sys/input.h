@@ -29,7 +29,7 @@
  * gone to the event device and into the console's queue, so events reach their
  * consumers one at a time and in order. The console's keyboard takes the keys
  * from that queue on one processor at a time, the reporter's own unless another
- * is at it (`input_console_serve`). None of it takes the big lock.
+ * is at it (`input_console_serve`).
  */
 
 struct evdev;

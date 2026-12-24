@@ -620,15 +620,14 @@ int apic_hr_entry(uint32_t vector)
  * HR_HOLD_OFF_MAX_NS, so that the interrupted code runs before the next.
  * Otherwise ticks slower than their period, as they are while the host
  * takes the processor away again and again, follow each other with nothing
- * between them: code that holds the big lock where it turns interrupts on,
- * as a switch's tail does, never moves on, and every other processor waits
- * for the lock. Linux's hrtimer_interrupt runs its expired timers again
- * twice when it finds the next expiry passed, and then holds its device off
- * in the same way (kernel/time/hrtimer.c:1891-1937, 6.12.115); new times
- * asked do not program the device earlier meanwhile (hrtimer.c:686). The
- * hold-off lasts until the device fires at its end, or the tick stops for
- * an idle wait; the interrupt the device raised before it, still pending,
- * serves nothing (`apic_hr_entry`). Interrupts are off.
+ * between them, and the code they interrupt never moves on. Linux's
+ * hrtimer_interrupt runs its expired timers again twice when it finds the next
+ * expiry passed, and then holds its device off in the same way
+ * (kernel/time/hrtimer.c:1891-1937, 6.12.115); new times asked do not program
+ * the device earlier meanwhile (hrtimer.c:686). The hold-off lasts until the
+ * device fires at its end, or the tick stops for an idle wait; the interrupt
+ * the device raised before it, still pending, serves nothing (`apic_hr_entry`).
+ * Interrupts are off.
  */
 void apic_hr_leave(uint32_t vector)
 {

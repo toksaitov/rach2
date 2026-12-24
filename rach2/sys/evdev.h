@@ -497,7 +497,7 @@ int evdev_present(int n);
  * from the heap, in `e->priv`. devfs calls it before it binds the
  * descriptor to the operations below, and frees the descriptor when it
  * fails. Returns 0, -ENODEV for a device that is not registered, or
- * -ENOMEM. Neither this nor any call on the open takes the big lock.
+ * -ENOMEM.
  */
 int32_t evdev_open(fd_entry_t *e, int n);
 

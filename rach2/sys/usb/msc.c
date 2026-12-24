@@ -290,8 +290,8 @@ static struct msc_device sticks[MSC_MAX_DEVICES];
  * `intake`, and by which of the two its record may go, `closing`,
  * `slot_closed` and `disk_released`, with the taking and the clearing of the
  * record itself; the rest of a record is the passes' alone. Taken with
- * interrupts off, by a submitter with the big lock or without it, and nothing
- * is taken inside it. Outside the record, which `k_memset` clears. */
+ * interrupts off, and nothing is taken inside it. Outside the record, which
+ * `k_memset` clears. */
 static struct spinlock msc_lock = SPINLOCK_INIT_NAMED("msc_lock");
 
 /* The tag of the last command sent to any stick. Tags go up across every
@@ -1941,11 +1941,10 @@ static void queue_drain(struct msc_device *m, int status)
 
 /**
  * Hand request `r`, a flush or not, to the stick behind `device`, from any
- * processor, with the big lock or without it: it goes into the stick's
- * intake under `msc_lock`, and the USB thread is woken, whose next
- * pass admits it (`msc_admit`) and serves the stick, as Linux's
- * `queuecommand` only wakes the control thread that runs the transport
- * (drivers/usb/storage/scsiglue.c:388-391).
+ * processor: it goes into the stick's intake under `msc_lock`, and the USB
+ * thread is woken, whose next pass admits it (`msc_admit`) and serves the
+ * stick, as Linux's `queuecommand` only wakes the control thread that runs the
+ * transport (drivers/usb/storage/scsiglue.c:388-391).
  *
  * The block layer has already put the write's bytes in the request's own
  * page and will take a read's out of it, so this only has to move them. A

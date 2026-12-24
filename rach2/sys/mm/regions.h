@@ -37,9 +37,8 @@ struct mm *regions_begin(void);
  * counts against the page tables first (`paging_rss_check`). */
 void regions_end(struct mm *mm);
 
-/** Have the caches give frames back before a call maps memory, under the big
- * lock, which they need and which is taken only when memory is short
- * (`mem_balance_due`), and before the regions' lock is taken, since a
+/** Have the caches give frames back before a call maps memory, when memory is
+ * short (`mem_balance_due`), and before the regions' lock is taken, since a
  * write back may wait for a file, whose lock comes first (`mem_balance`). */
 void regions_balance(void);
 

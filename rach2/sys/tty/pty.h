@@ -28,11 +28,10 @@
  * every tty service (termios, winsize, ISIG, sessions/job-control) on its
  * struct tty.
  *
- * Both ends are read, written and polled without the big lock. The slave's
- * lock (`tty_lock`) is the pair's: over the ring, its counts, the packet
- * status, `k_held` and the master's `m_writing` and `m_stopped`. A read holds
- * its end's mutex, `m_read` or `s_read`, across its copies and its wait, as
- * Linux's n_tty_read holds atomic_read_lock, so that two reads of one end do
+ * The slave's lock (`tty_lock`) is the pair's: over the ring, its counts, the
+ * packet status, `k_held` and the master's `m_writing` and `m_stopped`. A read
+ * holds its end's mutex, `m_read` or `s_read`, across its copies and its wait,
+ * as Linux's n_tty_read holds atomic_read_lock, so that two reads of one end do
  * not share a line or a piece of output.
  *
  * The opens, the last closes and the list of the pairs are under `tty_mutex`

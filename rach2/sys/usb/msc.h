@@ -10,8 +10,8 @@
  * Nothing here waits. The block layer's sleeping side waits on the request,
  * not on this driver. The core's calls, from attach to the completions, run
  * in a pass; the disk layer's in its own thread, and the block device's
- * submit and flush in the caller's process, beside a pass. No call needs the
- * big lock: what more than the passes changes has a lock of the driver's.
+ * submit and flush in the caller's process, beside a pass. What more than the
+ * passes changes has a lock of the driver's.
  */
 #ifndef _USB_MSC_H_
 #define _USB_MSC_H_

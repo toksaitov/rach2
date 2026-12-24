@@ -415,15 +415,15 @@ void ip_loop_init(void);
  * thread's return to user mode (WORK_LOOP), the idle wait or the backlog's
  * own timer, which runs at the first tick after a datagram was put on it.
  *
- * Called with interrupts off and outside every bracket (net.h), with the
- * big lock or without it, since it delivers in brackets of its own. The
- * callers are a timer's function, the idle wait, the return to user mode
- * of a thread that put a datagram on the backlog (`syscall_loop_drain`) and a
- * thread's end, once its descriptors are closed. Returns 1 once it has
- * drained, or 0 when the backlog is empty or another processor drains it,
- * which then delivers what is there or leaves it as above. A thread's return
- * and its end wait for that processor, spinning, until it has delivered what
- * was on the backlog when they came, and drain themselves what it leaves.
+ * Called with interrupts off and outside every bracket (net.h), since it
+ * delivers in brackets of its own. The callers are a timer's function, the idle
+ * wait, the return to user mode of a thread that put a datagram on the backlog
+ * (`syscall_loop_drain`) and a thread's end, once its descriptors are closed.
+ * Returns 1 once it has drained, or 0 when the backlog is empty or another
+ * processor drains it, which then delivers what is there or leaves it as above.
+ * A thread's return and its end wait for that processor, spinning, until it has
+ * delivered what was on the backlog when they came, and drain themselves what
+ * it leaves.
  */
 int ip_loop_drain_from(int from);
 
