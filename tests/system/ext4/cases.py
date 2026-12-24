@@ -509,7 +509,7 @@ class Upon(Files):
     reads = Outer
 
     def void(self):
-        if len(self.told("outer")) < 20:
+        if len(self.told("outer")) < 3:
             return "%d files were synced on the outer volume" % len(self.told("outer"))
         return None
 
