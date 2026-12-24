@@ -18,7 +18,7 @@
  * - A volume that no step changed mounts, and every call on it succeeds; the
  *   transaction in its log is replayed.
  * - After an unmount that succeeded the volume asks for no replay and its log
- *   is empty, and it mounts again.
+ *   is empty, and it mounts again as it was mounted.
  * - What the disk held after the write the input names, as at a loss of power,
  *   mounts again when no step changed the volume, and stops nothing otherwise.
  *
@@ -577,7 +577,8 @@ static void volume_work(void)
 }
 
 /** Judge the volume after an unmount that succeeded, of a mount by `how` that
- * had written. */
+ * may write. One that was mounted to read alone is mounted so again, since more
+ * is asked of a volume to be written: the orphan file, for one. */
 static void judge(uint32_t how)
 {
     const uint8_t *log = fs_image + log_at * SIZE;
@@ -589,7 +590,8 @@ static void judge(uint32_t how)
         broken("the log is not empty after an unmount");
     }
     fail_at = stop_at = 0;
-    if (volume_mount(fs_image, how & M_TYPE, "") != 0) {
+    how &= volume.flags & VFS_MS_RDONLY ? M_TYPE | M_RO : M_TYPE;
+    if (volume_mount(fs_image, how, "") != 0) {
         broken("a volume does not mount after its unmount");
     }
     (void)went(volume_unmount(), "the second unmount fails");
