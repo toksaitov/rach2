@@ -129,6 +129,13 @@ void jbd2_commit_ask(struct jbd2 *j, uint32_t tid)
     }
 }
 
+void jbd2_abort(struct jbd2 *j, int error)
+{
+    if (j->error == 0) {
+        j->error = error;
+    }
+}
+
 /* ---- the disk and the cache ---- */
 
 #define BUFFERS 10u
@@ -328,7 +335,7 @@ static void cache_write(uint32_t n)
     uint32_t go = dirt[n] & ~b->kept, s;
     struct jbd2_block *jb, *beside;
 
-    if (go == 0 || J.error != 0) {
+    if (go == 0) {
         return;
     }
     for (s = 0; s < BCACHE_BLOCK_BYTES / SECTOR; s++) {
@@ -992,20 +999,56 @@ static void abort_row(void)
     CHECK(change(&h, 0, 0) == 0 && change(&h, 1, 0) == 0 && release(&h, 2) == 0 &&
               release(&h, 4) == 0,
           "a change refused");
-    J.error = -EIO; /* as `jbd2_abort` does */
-    memcpy(before, disk, sizeof(before));
+    jbd2_abort(&J, -EIO);
     CHECK(change(&h, 5, 0) == -EIO && change(&h, 1, 0) == -EIO && release(&h, 6) == -EIO,
           "a change after an abort");
     CHECK(jbd2_extend(&h, 1, 0) == -EIO && jbd2_start(&J, &late, 1, 0) == -EIO && !late.tx,
           "room after an abort");
     jbd2_stop(&h);
     CHECK(J.running->handles == 0, "a handle left open");
+    for (i = 0; i < BUFFERS; i++) {
+        cache_write(i); /* what is committed may go to its place still */
+    }
+    memcpy(before, disk, sizeof(before));
     drop_all();
     for (i = 0; i < BUFFERS; i++) {
         cache_write(i);
     }
     CHECK(memcmp(before, disk, sizeof(before)) == 0, "a write in place after an abort");
     cut();
+}
+
+/** Blocks changed without leave, one that no transaction has and one that is
+ * committed and not in its place: the journal is aborted, and neither goes
+ * anywhere. */
+static void leave_row(void)
+{
+    static uint8_t before[BUFFERS][BCACHE_BLOCK_BYTES];
+    struct jbd2_handle h;
+    struct bbuf *b;
+    uint32_t i;
+
+    row = "leave";
+    begin(1024, 1024, 1024, 8);
+    change_one(4);
+    (void)commit();
+    start(&h, 2, 0);
+    CHECK(change(&h, 0, 0) == 0, "a change refused");
+    memcpy(before, disk, sizeof(before));
+    for (i = 3; i <= 4; i++) {
+        b = bcache_get(&device, i / 4);
+        fill(memory[i / 4] + i % 4 * 1024, 1024);
+        jbd2_dirty(&h, b, i % 4 * 1024, 1024);
+        bcache_release(b);
+    }
+    CHECK(J.error == -EUCLEAN, "a change without leave, and no abort");
+    jbd2_stop(&h);
+    for (i = 0; i < BUFFERS; i++) {
+        cache_write(i);
+    }
+    CHECK(memcmp(before, disk, sizeof(before)) == 0, "bytes without leave in their place");
+    cut();
+    drop_all();
 }
 
 /** The heap refuses at each place that asks it, and nothing has changed. */
@@ -1320,6 +1363,7 @@ int main(int argc, char **argv)
         untaken_row();
         reserve_row();
         abort_row();
+        leave_row();
         memory_row();
         race_row();
         table_row();

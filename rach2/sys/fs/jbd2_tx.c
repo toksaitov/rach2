@@ -561,7 +561,8 @@ int jbd2_access(struct jbd2_handle *h, struct bbuf *b, uint32_t at, uint32_t len
 
 /* The whole block is kept, whatever part of it changed: it is logged whole. An
  * aborted journal keeps it too, since the bytes have changed by now. The hold
- * of `b` is enough to read its record, which only a holder changes. */
+ * of `b` is enough to read its record, which only a holder changes. A block
+ * that no transaction has could never be let go, so it is not kept. */
 void jbd2_dirty(struct jbd2_handle *h, struct bbuf *b, uint32_t at, uint32_t len)
 {
     uint32_t first = at & ~(h->j->block_size - 1u);
@@ -570,6 +571,9 @@ void jbd2_dirty(struct jbd2_handle *h, struct bbuf *b, uint32_t at, uint32_t len
     (void)len;
     if (!jb || !block_joined(h, jb)) {
         handle_fault(h, "a block changed without leave");
+        jbd2_abort(h->j, -EUCLEAN);
+        bcache_journal_drop(b, first, h->j->block_size);
+        return;
     }
     bcache_journal_hold(b, first, h->j->block_size);
 }
