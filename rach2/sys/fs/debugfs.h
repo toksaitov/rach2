@@ -26,8 +26,9 @@ typedef int32_t (*debugfs_open_fn)(fd_entry_t *e, int flags);
  * A text file's hooks, Linux's seq_file with a write. `show` writes the
  * text of the registrant's `data` into the `cap` bytes at `buf`, as far as
  * they go, and returns the whole text's length, or -errno, which the read
- * returns; it is called with NULL and 0 to size the text, then again, and
- * does not sleep. A read from offset 0 makes the text anew, as seq_read
+ * returns; it is called with NULL and 0 to size the text, then again, one
+ * reader of an open at a time, and may sleep for a lock of the data's. A
+ * read from offset 0 makes the text anew, as seq_read
  * does. `store` takes a write of `len` bytes from the user's `buf` and
  * returns `len` or -errno; it may sleep. A file without `store` answers a
  * write with EINVAL.
