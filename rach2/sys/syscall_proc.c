@@ -3210,7 +3210,7 @@ static int fork_mm(process_t *child, struct mm *mm, uint32_t flags)
     mmap_write_lock_child(copy);
     mm_note_anon(mm, 0, ~(uintptr_t)0);
     failed = fork_commit_check(&mm->vm) != 0 || paging_fork_copy(mm, copy->dir) != 0 ||
-             vm_copy(&copy->vm, &mm->vm) != 0 || paging_spaces_fork(copy) != 0;
+             vm_copy(&copy->vm, &mm->vm) != 0 || paging_spaces_fork(copy, mm) != 0;
     if (!failed) {
         mm_copy_info(copy, mm);
         failed = arch_mm_copy(copy, mm) != 0;

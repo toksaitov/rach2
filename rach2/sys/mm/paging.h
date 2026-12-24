@@ -246,16 +246,16 @@ struct vm_spaces;
 int paging_fork_copy(struct mm *from, page_dir_t *child);
 
 /**
- * Add the child `child` of a fork, whose regions are made, to the list of
- * spaces (`struct vm_spaces`, vm.h) of each device object its regions map
- * that keeps one, and to the write-back list of each file they map that
- * keeps one (`wb_spaces`), since the fork gave it the entries of the
- * parent's pages (`paging_fork_copy`), writable ones among them. The
- * caller holds the parent's regions' lock to write, under which a zap of
- * such an object or a write-back's walk, which walks the parent, waits for
- * the fork and then finds the child on the list. 0, or -ENOMEM. May sleep.
+ * Add the child `child` of a fork of `parent`, whose regions are made, to the
+ * list of spaces (`struct vm_spaces`, vm.h) of each device object its regions
+ * map that keeps one, and of each file they map that keeps one, for its
+ * write-back (`wb_spaces`) or its truncation (`cut_spaces`), since the fork
+ * gave it the entries of the parent's pages (`paging_fork_copy`), writable
+ * ones among them. The caller holds the parent's regions' lock to write, for
+ * which a walk of the list waits at the parent; it then finds the child too,
+ * whose place on the list is after the parent's. 0, or -ENOMEM. May sleep.
  */
-int paging_spaces_fork(struct mm *child);
+int paging_spaces_fork(struct mm *child, const struct mm *parent);
 
 /**
  * Build the frame table and the kernel's directory, turn translation on and
