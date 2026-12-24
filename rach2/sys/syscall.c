@@ -4825,6 +4825,29 @@ static void unlock_file_calls(void)
 }
 
 /**
+ * Mark the calls on extended attributes and file handles, native and i386: each
+ * takes the big lock only to walk while a KRFFS is mounted (`xattr_locked`,
+ * `stat_of_call`), and open_by_handle_at also for an open that open(2) would
+ * make under it (`handle_open`). An attribute is read under its type's own lock
+ * and changed under the file's as well (`xattr_change`).
+ */
+static void unlock_attribute_calls(void)
+{
+    static const syscall_fn_t calls[] = {
+        sys_setxattr,          sys_lsetxattr,         sys_fsetxattr,    sys_getxattr,
+        sys_lgetxattr,         sys_fgetxattr,         sys_listxattr,    sys_llistxattr,
+        sys_flistxattr,        sys_removexattr,       sys_lremovexattr, sys_fremovexattr,
+        sys_name_to_handle_at, sys_open_by_handle_at,
+    };
+    uint32_t i;
+
+    for (i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
+        syscall_unlock(SYSCALL_ABI_NATIVE, calls[i]);
+        syscall_unlock(SYSCALL_ABI_IA32, calls[i]);
+    }
+}
+
+/**
  * Mark the epoll calls to run without the big lock, native and i386: a
  * wait scans its set under the set's own lock and takes the big lock only
  * for a set that watches a descriptor whose poll needs it, or another set
@@ -4968,6 +4991,7 @@ void init_syscall(void)
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_ia32_clone);
 #endif
     unlock_file_calls();
+    unlock_attribute_calls();
     syscall_epoll_unlock();
     syscall_socket_unlock();
     syscall_mm_unlock();
