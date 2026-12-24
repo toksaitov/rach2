@@ -15,7 +15,7 @@ Inside the kernel, `open` calls `fifo_attach`, and an open of `/proc/PID/fd/N` `
 
 ## Design
 
-The Unix socket layer, pipes and FIFOs run under their own locks, below. The other IPC layers retain the big kernel lock (`proc/smp.h`). A path that gives up a lock to sleep judges its condition again after the sleep.
+Every IPC layer runs under locks of its own, below. A FIFO's calls but poll, and what a Unix socket needs of another layer, still take the big lock (`proc/smp.h`). A path that gives up a lock to sleep judges its condition again after the sleep.
 
 ### Pipes
 
