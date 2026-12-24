@@ -181,21 +181,25 @@ struct unix_msg {
     struct unix_msg *next;
     uint32_t len;
     uint32_t off;
-    uint32_t charge; /* what it holds of its queue's `rq_charge`, in bytes */
+    uint32_t charge; /* what it holds of its queue's `rq_charge`, in bytes,
+                        0 until it is queued */
     int64_t tsec;    /* when it was sent, by `rtc_realtime`: seconds */
     int32_t tnsec;   /* and nanoseconds */
     struct unix_cred cred;
     struct unix_name from;
     struct unix_flight flight;
+    struct unix_sock *sender; /* a datagram's, with a reference until the
+                                 message is freed (`sender_put`), or NULL */
     uint8_t *data;
 };
 
 /*
  * A socket. `refs` counts the descriptors' side, one reference however many
  * descriptors share it, which a connection has from its making and keeps on
- * the accept queue; each socket connected to this one; and each call that
- * uses it by a search of the tables or as a peer. The references change
- * atomically, and the last put frees the record.
+ * the accept queue; each socket connected to this one; each datagram it sent
+ * that is not yet freed; and each call that uses it by a search of the tables
+ * or as a peer. The references change atomically, and the last put frees the
+ * record.
  *
  * A socket is in `sock_table` while its descriptors' side lasts, and in
  * `name_table` from its bind too: `unix_release` takes it off both before it
@@ -251,6 +255,8 @@ struct unix_sock {
     struct unix_sock *listener; /* until its accept, the listener it is
                                    queued on; under queue_lock once joined */
     uint32_t sndbuf;            /* bytes */
+    volatile unsigned int sent; /* a datagram socket's: the `charge` of what
+                                   it has on queues, changed atomically */
     uint32_t rcvbuf;
     uint64_t rcvtimeo; /* ticks, 0 for none, UNIX_TIMEO_NOW for no wait */
     uint64_t sndtimeo;
@@ -1131,14 +1137,41 @@ static void reap_circles(void)
 }
 
 /**
- * Free the message `m`, which is off its queue, and close the descriptors
- * sent with it (`reap`). Those not yet closed stay where
- * `unix_inflight_holds` finds them until the last is closed. A message off
- * the registry never had descriptors, or a receive took them, and is freed
- * at once.
+ * Tell the pollers of the sender of the datagram `m`, which is being freed,
+ * of room, and put the sender; nothing for a message of another type. Linux
+ * charges a datagram to its sender's buffer, and its `sock_wfree` calls
+ * `unix_write_space` when the message is freed, whether it was received,
+ * dropped with its queue or refused by a full one (af_unix.c:597-613 in
+ * 6.18). So a sender that names its receiver, whom no queue knows, learns of
+ * room at an edge-triggered epoll. It is told only while what it has on queues
+ * is at most a quarter of its buffer, as by Linux's `unix_writable`: one that
+ * filled a queue itself would otherwise have each refusal for an edge, and
+ * send again at once. A thread asleep on the sender's queue waits for data,
+ * and sleeps on. No spinlock is held.
+ */
+static void sender_put(struct unix_msg *m)
+{
+    struct unix_sock *s = m->sender;
+
+    if (s) {
+        m->sender = NULL;
+        if (count_add(&s->sent, 0u - m->charge) - m->charge <= s->sndbuf / 4u) {
+            wq_wake_pollers(&s->wq, WQ_ROOM);
+        }
+        unix_put(s);
+    }
+}
+
+/**
+ * Free the message `m`, which is off its queue, with its hold of its sender
+ * (`sender_put`), and close the descriptors sent with it (`reap`). Those not
+ * yet closed stay where `unix_inflight_holds` finds them until the last is
+ * closed. A message off the registry never had descriptors, or a receive took
+ * them, and is freed at once.
  */
 static void msg_free(struct unix_msg *m)
 {
+    sender_put(m);
     if (m->flight.pprev) {
         reap(m);
     } else {
@@ -1190,8 +1223,9 @@ static int queue_full(const struct unix_sock *s)
 }
 
 /** Append `m`, with its descriptors attached, to `s`'s receive queue,
- * charging it its record, bytes and descriptor array. queue_lock is held;
- * the caller wakes data waiters once it releases the socket locks. */
+ * charging it, and the sender of a datagram, its record, bytes and descriptor
+ * array. queue_lock is held; the caller wakes data waiters once it releases
+ * the socket locks. */
 static void enqueue(struct unix_sock *s, struct unix_msg *m)
 {
     m->charge = (uint32_t)sizeof(*m) + m->len + m->flight.nfds * (uint32_t)sizeof(fd_entry_t);
@@ -1205,6 +1239,9 @@ static void enqueue(struct unix_sock *s, struct unix_msg *m)
     s->rq_bytes += m->len;
     s->rq_charge += m->charge;
     s->rq_count++;
+    if (m->sender) {
+        (void)count_add(&m->sender->sent, m->charge);
+    }
 }
 
 /**
@@ -2905,8 +2942,8 @@ static void release_out(struct unix_out *out)
 }
 
 /** A message of `len` bytes of the caller's buffers from `skip` bytes in,
- * with the sender's name and credentials, or NULL with -ENOBUFS or -EFAULT
- * in `*err`. */
+ * with the sender's name and credentials and for a datagram a reference to
+ * the sender, or NULL with -ENOBUFS or -EFAULT in `*err`. */
 static struct unix_msg *build(struct unix_sock *s, const struct kernel_iovec *iov, uint32_t iovlen,
                               uint32_t skip, uint32_t len, const struct unix_out *out, int32_t *err)
 {
@@ -2931,6 +2968,10 @@ static struct unix_msg *build(struct unix_sock *s, const struct kernel_iovec *io
 
         m->from = s->name;
         spin_unlock_irqrestore(&s->state_lock, flags);
+    }
+    if (s->type == SOCK_DGRAM) {
+        unix_get(s);
+        m->sender = s;
     }
     {
         int64_t sec, nsec;
