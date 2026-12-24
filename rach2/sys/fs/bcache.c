@@ -3939,6 +3939,7 @@ static void key_held(struct bbuf *b, block_device_t *dev, uint64_t blk)
     set_clean(b);
     b->order = 0;
     b->discard = 0;
+    b->checked = 0;
     hold(b);
     b->bytes = block_bytes(dev, blk);
 }
@@ -5536,6 +5537,16 @@ void bcache_sync_owners(block_device_t *dev,
     dev->sync_owners = owners;
     cache_unlock(flags);
     wb_give();
+}
+
+int bcache_journal(block_device_t *dev,
+                   void (*wrote)(void *arg, uint64_t blk, uint32_t sectors, uint64_t version,
+                                 int rc),
+                   void *arg)
+{
+    (void)dev;
+    (void)arg;
+    return wrote ? -EOPNOTSUPP : 0;
 }
 
 int bcache_sync_unflushed(block_device_t *dev)

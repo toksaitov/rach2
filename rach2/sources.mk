@@ -73,6 +73,8 @@ C_SRC_SHARED = kernel.c \
     sys/block/lagctl.c \
     sys/fs/bcache.c \
     sys/fs/writeback.c \
+    sys/fs/jbd2_tx.c \
+    sys/fs/jbd2_commit.c \
     sys/fs/vfs.c \
     sys/fs/fsize.c \
     sys/fs/vfs_ns.c \
@@ -101,9 +103,11 @@ C_SRC_SHARED = kernel.c \
     sys/fs/ext2_meta.c \
     sys/fs/ext2_names.c \
     sys/fs/ext2_order.c \
+    sys/fs/ext2_orphan.c \
     sys/fs/ext2_path.c \
     sys/fs/ext2_super.c \
     sys/fs/ext2_sync.c \
+    sys/fs/ext2_tx.c \
     sys/fs/ext2_xattr_ops.c \
     sys/fs/ext2xattr.c \
     sys/fs/ext2_acl.c \

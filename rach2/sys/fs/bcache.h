@@ -132,6 +132,15 @@ struct bbuf {
     struct bcache_waits *waits; /* the orders it waits for, or NULL */
     uint32_t seen;              /* the last look along a block's way that met
                                  * it (bcache.c, `way_level`) */
+    uint32_t kept;              /* the sectors, a bit each from the lowest, that
+                                 * the device's journal keeps from their places
+                                 * (`bcache_journal_hold`) */
+    uint32_t checked;           /* the sectors whose content the file system has
+                                 * found sound since they were read, for its
+                                 * use; clear in a buffer just given a block */
+    void *journal;              /* the journal's record of its blocks, for
+                                 * its use; while it is set the buffer keeps
+                                 * its block */
     wait_queue_t wq;            /* who waits for the hold to end */
     struct bbuf *hold_next;     /* the next buffer its holder holds */
     struct bbuf *lru_prev;      /* the keyed buffers in release order, oldest first */
@@ -754,6 +763,51 @@ int bcache_wait_unheld_killable(block_device_t *dev, uint64_t blk);
  * writes may still be in its own cache until the caller's next
  * `block_flush`, a `bcache_sync` or a `bcache_write`. */
 int bcache_sync_unflushed(block_device_t *dev);
+
+/*
+ * A device with a journal (jbd2.h). A block that a transaction has changed goes
+ * to its place only after that transaction's commit, by whichever path the
+ * cache writes: a sync, a run of neighbours, an eviction, a shrink, reclaim.
+ * The unit is the sector, since a buffer may hold blocks of 1 KiB of which some
+ * may go and some may not: a write of a buffer leaves out the sectors in
+ * `kept`, and the buffer stays dirty for them.
+ *
+ * What the journal hands over it asks back by the version of the bytes, the
+ * count of marks at their last change (`bcache_marks`): a write that ends late
+ * names an older version, and says nothing of the bytes there now.
+ *
+ * Every call but `bcache_journal` names a range [`at`, `at` + `len`) of whole
+ * sectors.
+ */
+
+/**
+ * Name the journal of `dev`: from now on `wrote` is called with `arg` after
+ * each write of a buffer of the device to its place, with the buffer's block,
+ * the sectors written, the version they had when the write began and 0 or the
+ * write's -errno. It runs under the cache's write lock and must not sleep. NULL
+ * ends it, once no sector of the device is kept. 0, or -EOPNOTSUPP while the
+ * cache cannot keep a journal's rules.
+ */
+int bcache_journal(block_device_t *dev,
+                   void (*wrote)(void *arg, uint64_t blk, uint32_t sectors, uint64_t version,
+                                 int rc),
+                   void *arg);
+
+/** Keep a range of the held buffer `b`, just changed in a transaction, from its
+ * place until `bcache_journal_let`. The buffer is neither evicted nor given
+ * back meanwhile. The writes of older bytes there are over, since a write holds
+ * the buffer. */
+void bcache_journal_hold(struct bbuf *b, uint32_t at, uint32_t len);
+
+/** The commit of a range of `b` is on the medium, and no younger transaction
+ * has changed it: mark it dirty and let any path write it. The version it has
+ * from now on, which a later `wrote` names. The caller has kept `b` by its
+ * record in `journal`, and holds it. */
+uint64_t bcache_journal_let(struct bbuf *b, uint32_t at, uint32_t len);
+
+/** A range of the held buffer `b` belongs to a block that was freed: its bytes
+ * go nowhere, not in place either, though the rest of the buffer may. */
+void bcache_journal_drop(struct bbuf *b, uint32_t at, uint32_t len);
 
 /**
  * Drop `dev`'s buffers at unmount and clear its failed-write mark. -EBUSY,
