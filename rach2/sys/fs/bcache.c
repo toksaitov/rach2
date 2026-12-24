@@ -5549,6 +5549,38 @@ int bcache_journal(block_device_t *dev,
     return wrote ? -EOPNOTSUPP : 0;
 }
 
+/** What the three calls below do while `bcache_journal` takes no journal, since
+ * only a journal's transactions make them. */
+static void journal_absent(void)
+{
+    k_panic("bcache: journal: a range kept for a device that has none");
+}
+
+void bcache_journal_hold(struct bbuf *b, uint32_t at, uint32_t len)
+{
+    (void)b;
+    (void)at;
+    (void)len;
+    journal_absent();
+}
+
+uint64_t bcache_journal_let(struct bbuf *b, uint32_t at, uint32_t len)
+{
+    (void)b;
+    (void)at;
+    (void)len;
+    journal_absent();
+    return 0;
+}
+
+void bcache_journal_drop(struct bbuf *b, uint32_t at, uint32_t len)
+{
+    (void)b;
+    (void)at;
+    (void)len;
+    journal_absent();
+}
+
 int bcache_sync_unflushed(block_device_t *dev)
 {
     return sync_device(dev, 0, 0);
