@@ -95,7 +95,7 @@ struct vfs_mount {
     int outwaited; /* a lazy unmount waits for its operations no more */
     int hidden;    /* 1 out of the caller's view, 2 out of every view */
     int goes;      /* a copy in another namespace that an unmount takes along */
-    uint32_t seq;
+    uint32_t seq, taken_by;
     struct vfs_mount *bind_of;
 };
 struct vfs_ref {
@@ -449,10 +449,19 @@ static void filemap_unmount(struct vfs_mount *m)
     fm_last = m;
 }
 
-/** Let a loop device set to clear itself go; no loop device is mounted. */
+/* The calls of `loop_unmounted`, and those out of place: each comes once the
+ * mount has given up its claim and its device, and before it leaves its
+ * slot. */
+static int loop_frees, loop_misplaced;
+
+/** Let a loop device set to clear itself go. */
 static void loop_unmounted(struct block_device *d)
 {
-    (void)d;
+    const struct vfs_mount *m = &records[d - disks];
+
+    if (m->state != VFS_UNMOUNTING || m->dev || claims == 0)
+        loop_misplaced++;
+    loop_frees++;
 }
 
 /** Whether the caller's mount namespace sees `m`. */
@@ -471,7 +480,7 @@ static void vfs_mount_unsee(struct vfs_mount *m)
     m->hidden = 2;
 }
 /** The mount whose file system `m` shows. */
-static const struct vfs_mount *vfs_mount_base(const struct vfs_mount *m)
+static struct vfs_mount *mount_base(struct vfs_mount *m)
 {
     return m->bind_of ? m->bind_of : m;
 }
@@ -479,13 +488,6 @@ static const struct vfs_mount *vfs_mount_base(const struct vfs_mount *m)
 static struct vfs_mount *mount_slot(int i)
 {
     return i < 0 || i >= mount_slots ? NULL : mounts[i];
-}
-/** The mount in the slot `i`, or NULL. */
-static struct vfs_mount *vfs_mount_at(int i)
-{
-    struct vfs_mount *m = mount_slot(i);
-
-    return m && m->state != VFS_FREE ? m : NULL;
 }
 /** The slot of `m`, or -1. */
 static int vfs_mount_index(const struct vfs_mount *m)
@@ -658,6 +660,9 @@ static void wq_wake_all(int *q)
     (void)q;
 }
 
+/* The number of the last unmount. */
+static uint32_t unmount_number;
+
 static int unmount_mount(struct vfs_mount *m, int spread);
 static int detached_free(const struct vfs_mount *m);
 static int reap_pass(void);
@@ -731,6 +736,7 @@ static void setup(void)
     walk_node = NULL;
     fm_unmounts = fm_misplaced = 0;
     fm_last = NULL;
+    loop_frees = loop_misplaced = 0;
     begins = 0;
     flusher_comes = 0;
     ended = NULL;
@@ -764,6 +770,8 @@ static void child_cases(void)
           "live child flushes without another ancestor lookup");
     check(fm_unmounts == 1 && fm_last == &records[4] && !fm_misplaced,
           "live child ends its files' pages once nothing holds it, before its sync");
+    check(loop_frees == 1 && !loop_misplaced,
+          "live child lets a loop device go once its device is free, before it leaves its slot");
     lookup_error = 0;
     check(vfs_do_umount("/mnt/a", 0) == 0 && records[0].refs == 0 && claims == 2 && syncs == 1 &&
               flushes == 1,
@@ -952,6 +960,6 @@ int main(void)
     volume_cases();
     if (failures)
         return 1;
-    puts("vfs-unmount: result: 34 checks passed");
+    puts("vfs-unmount: result: 35 checks passed");
     return 0;
 }
