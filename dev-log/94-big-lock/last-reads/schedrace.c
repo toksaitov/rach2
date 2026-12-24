@@ -8,7 +8,7 @@
  * priority of its waiter, whose policy changes as it begins to wait, or while
  * others' do. affinity: of two masks set at once one stays, and the thread runs
  * where it says. walk: the priority calls over a user's processes beside forks
- * and ends. `rounds=N` on the kernel's line changes the length, `only=NAME`
+ * and ends. It needs four processors. `rounds=N` on the kernel's line changes the length, `only=NAME`
  * runs one.
  */
 #define _GNU_SOURCE

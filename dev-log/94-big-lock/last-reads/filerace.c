@@ -360,7 +360,7 @@ static void *read_ends(void *arg)
     long n, i, seq, id;
 
     (void)arg;
-    for (i = 0; i < 20L * rounds; i++) {
+    for (i = 0; i < 20L * rounds || taken == 0; i++) {
         n = read(one_fd, rec, sizeof(rec) - 1);
         if (n > 0 && parse(rec, n, &seq, &id)) {
             if (seq - first_seq != id - first_id) wrong("a record's number", seq - first_seq, id - first_id);
