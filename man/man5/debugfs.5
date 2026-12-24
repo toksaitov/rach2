@@ -143,6 +143,7 @@ request by its number in hex, with any count:
 kind number calls wall_us holds held_us wait_us
 syscall 16 1200 5400 1200 3100 900
 vector 32 800 0 800 120 40
+ia32 54 300 900 300 700 100
 take 1 0 0 700 9800 2100
 slept 0 0 0 450 6300 1300
 kthread 118 0 0 400 900 300 ki915
@@ -203,6 +204,8 @@ or
 .Ql vector 0
 as well, so the lines of the file, the
 .Ql slept
+and
+.Ql ia32
 lines aside, never count one hold twice.
 The processors' idle tasks count together, as one line named
 .Ql idle .
@@ -221,6 +224,15 @@ guest, after another processor's claim or at a processor's start, and those
 of a thread that ends, whose call is over by then.
 A system call numbered 512 or more counts as 512, a call of the i386 ABI
 under its own number.
+On x86-64 an
+.Ql ia32
+line gives the part of the
+.Ql syscall
+line of its number that came through the i386 ABI, whose number names
+another call there: 220 is i386's
+.Xr getdents64 2
+and x86-64's
+.Xr semtimedop 2 .
 The times are microseconds, and 0 without an invariant time-stamp counter.
 An
 .Xr ioctl 2
