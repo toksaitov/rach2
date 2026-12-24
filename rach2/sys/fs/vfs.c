@@ -13280,8 +13280,8 @@ static void volume_settle(uint32_t nr)
         if (m->state != VFS_UNMOUNTING && vfs_mount_visits(m) == 0) {
             (void)unmount_mount(m, 0);
             vfs_tree_lock();
-        } else if (!volume_wait(m)) {
-            mount_base(m)->taken_by = 0;
+        } else if (!volume_wait(m) && mount_base(m)->taken_by == nr) {
+            mount_base(m)->taken_by = 0; /* no later unmount has taken it */
         }
     }
     vfs_tree_unlock();
