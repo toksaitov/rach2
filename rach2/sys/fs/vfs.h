@@ -661,22 +661,26 @@ struct vfs_type {
     int file_locked;
     /* Nonzero for a type whose `lookup`, `read`, `readdir`, `readlink`,
      * `getattr`, `path`, `open`, `release`, `hold` and `put` run without the
-     * big lock on a node the caller holds, into kernel buffers, each taking the
-     * lock itself for a step that needs it, as Linux's ext2 reads under the
-     * inode's own lock alone; the file calls then run without it on the type's
-     * regular files, directories and links, and a walk looks a name up for the
-     * first time without it. A type that sets it sets `name_cache`. One that
+     * big lock on a node the caller holds, into kernel buffers, and whose
+     * `statfs` runs without it, each taking the lock itself for a step that
+     * needs it, as Linux's ext2 reads under the inode's own lock alone; the
+     * file calls and statfs then run without it on the type's regular files,
+     * directories and links, and a walk looks a name up for the first time
+     * without it. A type that sets it sets `name_cache`. One that
      * does not set `file_locked`, the overlay, makes its changes under the big
      * lock and the mount's namespace lock, and keeps them from its own readers
      * itself. */
     int reads_unlocked;
     /* Nonzero for a type whose `write`, `truncate`, `fallocate`, `fsync`
-     * and `fdatasync` of a regular file run without the big lock under the
-     * file's own lock (`lock_node`), as Linux's ext2 writes under the
-     * inode's `i_rwsem`, each taking the big lock itself for a step that
-     * needs it; write, pwrite64, writev, ftruncate, fallocate, fsync and
-     * fdatasync then run without it on the type's regular files. A type
-     * that sets it sets `reads_unlocked`. */
+     * and `fdatasync` of a regular file, and whose `setattr` of any file, run
+     * without the big lock under the file's own lock (`lock_node`), as Linux's
+     * ext2 writes under the inode's `i_rwsem`, each taking the big lock itself
+     * for a step that needs it; write, pwrite64, writev, truncate, ftruncate,
+     * fallocate, fsync and fdatasync then run without it on the type's regular
+     * files, and the calls that change attributes on all its files. Its
+     * `getattr` and `walk_attrs` give the mode, the owner and the group as one
+     * change left them, whatever runs beside them. A type that sets it sets
+     * `reads_unlocked`. */
     int writes_unlocked;
     /* Nonzero for a type whose directory cursor is a byte of the directory,
      * which its `readdir` moves to the next record's start when a seek or a

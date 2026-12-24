@@ -678,7 +678,8 @@ static void writeback_fetch(struct ext2_mount *em, struct ext2_node *n, uint64_t
  * one takes any one piece. The
  * check that the user's pages are present and the commit that copies them
  * run under the big lock, taken for them when the caller lacks it, since
- * every change that takes a page away holds it (`vm_resident`). 0, or
+ * every change that takes a page away holds it (`vm_resident`); the kernel's
+ * own memory, a `fallocate`'s zeros, needs neither. 0, or
  * -errno, -EAGAIN for a block the cache lacks under a plan.
  */
 static int writeback_try(struct ext2_mount *em, struct ext2_node *n, uint64_t offset,
@@ -711,7 +712,7 @@ static int writeback_try(struct ext2_mount *em, struct ext2_node *n, uint64_t of
         rc = -EROFS;
         goto fail;
     }
-    big = ext2_big_enter();
+    big = (uintptr_t)src >= USER_ADDR_MIN && (uintptr_t)src < USER_ADDR_MAX ? ext2_big_enter() : 0;
     if (!vm_resident((uintptr_t)src, len, 0)) {
         ext2_big_exit(big);
         rc = -EFAULT;

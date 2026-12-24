@@ -872,6 +872,18 @@ int fd_mount_readonly_begin(struct vfs_mount *mnt, int alone);
  * flags say whether it is read-only. */
 void fd_mount_readonly_end(struct vfs_mount *mnt);
 
+/** Count a writer of `mnt`, which the caller holds, for a change that no
+ * description makes, a file's mode or owner among them, until
+ * `fd_mount_write_end`, as Linux's `mnt_want_write` does (fs/namespace.c): a
+ * remount read-only is refused meanwhile, so that none ends before a change it
+ * should have kept out. 0, or -EROFS through a mount that is read-only or that
+ * a remount is making so. Takes the lock of the descriptions and does not
+ * sleep. */
+int fd_mount_write_begin(struct vfs_mount *mnt);
+
+/** End what `fd_mount_write_begin` began on `mnt`. */
+void fd_mount_write_end(struct vfs_mount *mnt);
+
 /** Give back the reservation `ofd` holds, if any. The big kernel lock is
  * required. */
 void fd_ofd_access_drop(struct open_file *ofd);
