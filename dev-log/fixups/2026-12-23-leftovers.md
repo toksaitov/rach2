@@ -103,7 +103,7 @@ The format did not change, and neither did the drivers of the built-in disks in 
 
 ## Faults repaired
 
-The faults a user or an administrator could meet. The records and pages have the rest. A star marks one that an earlier install of this fix-up had brought; the others are older, unless the row says that nobody looked.
+The faults a user or an administrator could meet. The records and pages have the rest. A star marks one that an earlier install of this fix-up had brought; the others are older.
 
 Memory, files and disks:
 
@@ -142,15 +142,16 @@ Stops and waits without an end:
 |---|---|---|
 | Two renames of directories at once locked each other out until a restart | `5eda8a9004`, `88e887f373` | second |
 | A pulled stick stopped the machine | `f9b24f2dd`, `03cfecf4c` | fifth |
-| A controller that did not answer held every program up for half a second | `afdb46250` | fifth |
+| An embedded controller that did not answer held every program up for half a second | `afdb46250` | fifth |
 | A client of a TCP listener that was opened again waited for ever | `12d28935b` | ninth |
 | `strace -f -p` of a thread that was ending stopped the kernel | `b16d77947` | tenth |
 | A signal to a process was lost while another of its threads ran a new program | `de5411d66`, `a30f05c8a` | eleventh |
 | A program that starts and ends threads quickly got `ENOMEM` from `clone` | `715057d47` | twelfth |
 | * Each open of a device or of a file of `/sys` lost 512 bytes of the heap, until the machine hung. The twelfth and the thirteenth have it | `6db14d872` | fourteenth |
 | * A connection of the bus stood still, and a restart took 175 s. The thirteenth alone has it | `18bd2ac75` | fourteenth |
-| Each end of a child of a process with a `chroot` damaged the kernel's heap. The eighteenth has it; since when was not looked | `cd84e70f9` | nineteenth |
+| * Each end of a child of a process with a `chroot` damaged the kernel's heap. The tenth to the eighteenth have it | `cd84e70f9` | nineteenth |
 | A thread that waits for a child, a shared futex whose page had been to swap, and the waiter of an io_uring whose thread had ended slept for ever | `06d8873ce`, `10e838c7a`, `5289095f2` | nineteenth |
+| A release of the graphics card beside the close of a buffer stopped the kernel; forced on the fake card, not met | `8eb392dcc` | nineteenth |
 | * A read of a wired card's counts beside its unbind called address 0. The eighteenth has it | `c24fe8b716` | nineteenth |
 | A power off waited for ever for a lock that a stopped processor held; forced, not met | `b043fff30b` | nineteenth |
 
