@@ -73,6 +73,7 @@ void ext2_em_locks_init(struct ext2_mount *em)
     ext2_lock_layer(&em->super, em->lockdep_depth, super_layer);
 #endif
     ext2_orphans_init(em);
+    ext2_log_init(em);
     spin_lock_init(&em->count_lock, "ext2 counts");
     spin_lock_init(&em->held_lock, "ext2 held blocks");
     spin_lock_init(&em->admit_lock, "ext2 admission");

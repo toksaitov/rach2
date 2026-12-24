@@ -33,6 +33,8 @@ under ERRORS says.
 The supported types are
 .Ql vfat ,
 .Ql exfat ,
+.Ql ext4 ,
+.Ql ext3 ,
 .Ql ext2 ,
 .Ql krffs ,
 .Ql tmpfs ,
@@ -157,8 +159,8 @@ A final
 .Pa /proc/PID/fd/N
 link supplies the node and mount held by the descriptor.
 The mount must be visible in the caller's mount namespace.
-On ext2 it makes the mount read-only, synced and marked clean as an
-unmount leaves it, or writable, checked as a writable mount is; tmpfs,
+On ext2, ext3 and ext4 it makes the mount read-only, synced and marked clean
+as an unmount leaves it, or writable, as a mount to write is made; tmpfs,
 proc, sysfs, devpts and devtmpfs
 change between the two at once; every other type refuses a change
 between them with
@@ -168,7 +170,7 @@ A mount is not made read-only while a description is open on it for
 writing, one a shared mapping alone holds among them, or a swap file is on
 through it
 .Pq Xr swapon 2 ,
-or on ext2 while a file removed from it is open,
+or on ext2, ext3 and ext4 while a file removed from it is open,
 .Er EBUSY ,
 and an open for writing during the change is
 .Er EROFS ,
@@ -178,8 +180,10 @@ to the files, as Linux syncs the file system first; a write that fails is
 the call's error, and the mount stays writable with the pages kept for a
 later write.
 A mount is not made writable on a device that refuses writes or has failed
-one, or on ext2 when the volume has a feature the driver reads but does
-not write, which mounted it read-only, or when the volume's check stops,
+one, or on ext2, ext3 and ext4 when the volume has a feature the driver
+reads but does not write, which mounted it read-only, when the volume's
+check stops, or when it was mounted with
+.Ql noload ,
 .Er EROFS .
 A remount that adds
 .Dv MS_SYNCHRONOUS
@@ -637,16 +641,69 @@ describes; the silent flag and the file system's own options are not
 shown.
 KRFFS, mqueue and pstore ignore the option string; FAT32, exFAT,
 tmpfs and debugfs parse it.
-ext2 takes
+ext2, ext3 and ext4 take
 .Ql errors=continue ,
 .Ql errors=remount-ro
 or
 .Ql errors=panic ,
-which overrides the volume's own policy, and ignores the rest; another
-value of
+which overrides the volume's own policy;
+.Ql noload
+or
+.Ql norecovery ,
+at a mount alone, below; and
+.Ql data=ordered .
+They ignore the rest.
+Another value of
 .Ql errors=
+or
+.Ql data=
 is
 .Er EINVAL .
+.Ss The types ext2, ext3 and ext4
+One driver has the three, and the type says which volumes it takes.
+.Ql ext2
+writes a volume without a journal, and mounts one with a journal read-only
+when nothing in it waits for a replay.
+.Ql ext3
+takes a volume with a journal and refuses one without.
+.Ql ext4
+takes both.
+A volume with a feature the type lacks is refused with the feature's name in
+the kernel's log, or, when the feature only matters to who writes, taken for
+.Dv MS_RDONLY .
+.Pp
+A journal that holds changes is replayed first, for a mount with
+.Dv MS_RDONLY
+too, so such a mount may write to its device.
+On a device that takes no write the mount is
+.Er EROFS .
+To look at a volume without a change to it, mount it with
+.Dv MS_RDONLY
+and
+.Ql noload ,
+which leaves the journal alone; what the journal holds is then missing from
+the files seen, and the mount cannot be made writable.
+.Ql noload
+without
+.Dv MS_RDONLY
+is
+.Er EINVAL
+on a volume with changes to replay, and else mounts it read-only.
+.Pp
+A file's new data is on the disk before the commit that names its blocks,
+which Linux calls
+.Ql data=ordered .
+There is no other order:
+.Ql data=journal
+and
+.Ql data=writeback
+are refused, and a volume whose superblock asks for one of them is mounted
+.Ql ordered .
+.Pp
+After a failed write of the journal, or an error under
+.Ql errors=remount-ro ,
+nothing more is written to the volume, not by calls under way either, and an
+unmount alone ends that; the next mount replays what was committed.
 .Ss Dirty-volume checks
 Before a writable mount, FAT32 checks a dirty volume with limits of
 32 directory levels including the root and 16 surplus tails.
@@ -671,8 +728,8 @@ turns read-only through every mount of it until the next mount repairs it,
 as ext4 does after an error, with each mount's own flag left as it was,
 and its dirty flag stays set.
 .Pp
-An ext2 volume with its valid bit clear or error bit set is checked
-before a writable mount or remount.
+An ext2 volume, or another without a journal, with its valid bit clear or
+error bit set is checked before a writable mount or remount.
 A check that ends repairs the bits of blocks and inodes files still name,
 clears an entry naming an unused inode and sets an entry's type to its
 inode's, as
@@ -695,6 +752,8 @@ A fault an ext2 mount meets later sets the error bit on a writable
 mount and then, as Linux's
 .Ql errors=
 says, continues, makes the mount read-only, or stops the kernel.
+A volume that asks for the last itself, in its superblock, is obeyed only
+on a disk that is not removable, and else made read-only.
 A mount made read-only by a fault admits no new change and allocates
 nothing; the operations already under way finish or undo their changes,
 the file data it accepted before is written, and a remount writable
@@ -819,6 +878,7 @@ A writeback or flush that fails after preparation puts back what
 preparation wrote.
 Either way the volume stays marked for a check: an ext2 volume keeps its
 valid bit clear, and a KRFFS, FAT32 or exFAT volume its dirty flag.
+A volume with a journal stays marked for a replay.
 .Pp
 A FAT32 or exFAT mount made read-only by a failed write can be unmounted
 once its references are released.
@@ -892,8 +952,10 @@ mountable node or on a mount outside the caller's mount namespace,
 the source of a type with a device is not a supported block
 device, the unmount target is not a mount root, or a lazy unmount names
 the root of the mount table.
-A constructor also returns this error for invalid options or volume
-structure it cannot accept.
+A constructor also returns this error for invalid options, a volume
+structure or a feature it cannot accept, and a volume without a journal
+mounted as
+.Ql ext3 .
 .It Bq Er EIO
 Path lookup or file-system I/O failed, or the backing device was removed.
 .It Bq Er ELOOP
@@ -953,9 +1015,12 @@ and
 never to clear one the mount has, as Linux locks the flags of the mounts
 a user namespace inherits.
 .It Bq Er EROFS
+The journal of an ext3 or ext4 volume holds changes to replay, and the device
+takes no write.
 A remount tried to make writable a file system whose device refuses
-writes or has failed a write, an ext2 volume mounted read-only for a
-feature the driver does not write.
+writes or has failed a write, or an ext2, ext3 or ext4 volume mounted with
+.Ql noload
+or read-only for a feature the driver does not write.
 .It Bq Er ESRCH
 There is no current process.
 .El

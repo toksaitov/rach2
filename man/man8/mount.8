@@ -82,6 +82,13 @@ A loop device attached with
 .Fl r
 is mounted read-only regardless of the requested options.
 .Pp
+A mount of an ext3 or ext4 volume that was not unmounted replays its journal
+first, and so writes to the device, with
+.Fl o Cm ro
+too.
+.Fl o Cm ro,noload
+looks at a volume and changes nothing.
+.Pp
 The kernel honours or records only
 .Ql ro ,
 .Ql nosuid ,
@@ -96,7 +103,7 @@ flags.
 .Ql remount
 changes those flags on a mount, as
 .Xr mount 2
-describes: ext2 and tmpfs change between
+describes: ext2, ext3, ext4 and tmpfs change between
 .Ql ro
 and
 .Ql rw ,

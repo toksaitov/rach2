@@ -82,6 +82,7 @@
 #include "../rtc.h"
 #include "../timer.h"
 #include "bcache.h"
+#include "ext2_journal.h"
 #include "ext2_orphan.h"
 #include "ext4_csum.h"
 #include "ext4_extents.h"
@@ -106,11 +107,14 @@
 #define EXT2_COMPAT_HAS_JOURNAL  0x0004u
 #define EXT2_COMPAT_RESIZE_INODE 0x0010u
 #define EXT2_COMPAT_DIR_INDEX    0x0020u
+#define EXT2_COMPAT_ORPHAN_FILE  0x1000u
 #define EXT2_RO_SPARSE_SUPER     0x0001u
 #define EXT2_RO_LARGE_FILE       0x0002u
 #define EXT2_RO_DIR_NLINK        0x0020u
 #define EXT2_RO_EXTRA_ISIZE      0x0040u
+#define EXT2_RO_ORPHAN_PRESENT   0x10000u /* the orphan file may have an orphan */
 #define EXT2_INCOMPAT_FILETYPE   0x0002u
+#define EXT2_INCOMPAT_RECOVER    0x0004u /* needs_recovery: the journal is not empty */
 
 #define EXT2_VALID_FS 0x0001u
 #define EXT2_ERROR_FS 0x0002u
@@ -661,8 +665,9 @@ struct ext2_mount {
     /* EXT2_MODE_RO, EXT2_MODE_RW or EXT2_MODE_STOPPED, asked only through
      * the predicates `ext2_admits`, `ext2_allocates`, `ext2_writes` and
      * `ext2_keeps_state`, and changed only by the mount, `ext2_mark_error`,
-     * `finish_writes` and `remount_writable`, each under `em->super`. Read
-     * without a lock, as one word. */
+     * `finish_writes` and `remount_writable`, each under `em->super`, and on a
+     * volume with a journal also by its abort, each under `em->count_lock`.
+     * Read without a lock, as one word. */
     int mode;
     /* Set while a writable mount or remount checks and opens the volume,
      * before the mode is EXT2_MODE_RW: the only time a mount that is not
@@ -693,6 +698,7 @@ struct ext2_mount {
      * with it a change of metadata is made in a handle (`ext2_tx_begin`) and
      * reaches its place after its commit. */
     struct jbd2 *journal;
+    struct ext2_log log;
     /* What the parts of ext4 keep of the mount, each in the header of its own
      * file. */
     struct ext2_orphans orphans;
@@ -1059,6 +1065,7 @@ uint32_t ext2_alloc_hint(struct ext2_mount *em);
 uint32_t ext2_generation_next(struct ext2_mount *em);
 uint32_t ext2_state_change(struct ext2_mount *em, uint32_t set, uint32_t clear);
 uint32_t ext2_feature_add(struct ext2_mount *em, uint32_t *word, uint32_t bits);
+uint32_t ext2_feature_drop(struct ext2_mount *em, uint32_t *word, uint32_t bits);
 int ext2_em_strict(const struct ext2_mount *em);
 int ext2_em_sync(struct ext2_mount *em);
 int ext2_failed(const struct ext2_mount *em);

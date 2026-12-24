@@ -67,6 +67,12 @@ int work_cancel(struct work *work)
     return 1;
 }
 
+/** `work_cancel`: no work runs while the test's one thread asks. */
+int work_cancel_wait(struct work *work)
+{
+    return work_cancel(work);
+}
+
 /** Whether `work` waits. */
 int work_pending(struct work *work)
 {

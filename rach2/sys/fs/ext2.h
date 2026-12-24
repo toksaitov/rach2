@@ -1,31 +1,47 @@
 #ifndef _EXT2_H_
 #define _EXT2_H_
 
-/* The ext2 file system, the type `ext2` of mount(2) and of the disk root. */
+/* The ext2, ext3 and ext4 file systems, the types of mount(2) and of the disk
+ * root by those names. */
 
 #include "vfs.h"
 
 /**
- * The type `ext2`, read and written through the buffer cache;
- * ext2.Readme.md has the contract in full.
+ * The types `ext2`, `ext3` and `ext4`, three names of one driver, which reads
+ * and writes the volume through the buffer cache; ext2.Readme.md has the
+ * contract in full. As on Linux the name says which features are taken. `ext2`
+ * writes a volume without a journal and only reads one that has a journal with
+ * nothing to replay; `ext3` takes a volume with a journal alone; `ext4` takes
+ * the volumes of both, and whatever of its own features the driver knows.
  *
- * The constructor takes the option `errors=continue`, `errors=remount-ro`
- * or `errors=panic`, which overrides the superblock's s_errors, ignores
- * the others, and reads three mount flags: VFS_MS_RDONLY, and
- * VFS_MS_SYNCHRONOUS and VFS_MS_DIRSYNC, either of which puts each
- * metadata write on the medium before the next. It returns -EINVAL, with
- * the record `ext2: refused: WHAT`, for a volume whose superblock, features
- * or group descriptors it does not take, whose root inode is not a
- * directory, or for another value of `errors=`; -EIO when the device fails
- * a read, and -ENOMEM. It mounts read-only, with the reason recorded, a
- * volume with an unknown read-only-compatible feature or with blocks below
- * 4096 bytes; a remount to writable of such a volume is -EROFS. A writable
- * mount or remount of a volume whose valid bit is clear or whose error bit
- * is set checks the volume first and is writable whatever the check finds,
- * as Linux's: a fault sets the error bit, and a check stopped at a limit of
- * its own leaves the volume unchecked, its valid bit clear at unmount. A
- * fault met at run time sets the error bit and then continues, makes the
- * mount read-only or stops the kernel, as `errors=` says.
+ * The constructor takes these options and ignores the others:
+ * `errors=continue`, `errors=remount-ro` or `errors=panic`, which overrides the
+ * superblock's s_errors, of which a panic counts only on a disk that is not
+ * removable; `noload`, or `norecovery`, which leaves the journal alone and the
+ * mount read-only for good; and `data=ordered`, the one order of a file's data
+ * there is. It reads three mount flags: VFS_MS_RDONLY, and VFS_MS_SYNCHRONOUS
+ * and VFS_MS_DIRSYNC, either of which puts each metadata write on the medium
+ * before the next.
+ *
+ * A journal that holds changes is replayed first, for a read-only mount too. A
+ * volume with a journal is then written through it alone, and one without is
+ * checked when its valid bit is clear or its error bit is set, and is writable
+ * whatever the check finds, as Linux's: a fault sets the error bit, and a check
+ * stopped at a limit of its own leaves the volume unchecked, its valid bit
+ * clear at unmount. A fault met at run time sets the error bit and then
+ * continues, makes the mount read-only or stops the kernel, as `errors=` says.
+ *
+ * Errors: -EINVAL, with the record `ext2: refused: WHAT`, for a volume whose
+ * superblock, features or group descriptors it does not take, whose root inode
+ * is not a directory, for `noload` on a mount to write of a volume to replay,
+ * or for another value of `errors=` or `data=`; -EROFS for a journal to replay
+ * on a device that takes no write; -EIO when the device fails a read or a
+ * write; the errors of a replay (`jbd2_recover`), logged with the reason; and
+ * -ENOMEM. It mounts read-only, with the reason recorded, a volume with an
+ * unknown read-only-compatible feature, one without a journal that has blocks
+ * below 4096 bytes, one whose journal cannot be used, and one with a journal
+ * whose valid bit is clear. A remount to writable of a volume that its features
+ * or its journal keep read-only is -EROFS.
  *
  * `file_locked` is set: the operations lock each inode on its own
  * (`node_lock`), the mount's allocator apart, and the VFS
@@ -34,10 +50,6 @@
  * the operations it leaves out `lookup_rest`, `pin` and `unpin`.
  */
 extern const struct vfs_type vfs_ext2_type;
-
-/** The types `ext3` and `ext4` of the same driver, with the same constructor
- * and operations: a volume mounts as any of the three, and its features alone
- * say what is done with it. */
 extern const struct vfs_type vfs_ext3_type;
 extern const struct vfs_type vfs_ext4_type;
 

@@ -9437,16 +9437,16 @@ int vfs_root_over_image(const struct vfs_type *type, struct block_device *dev, c
 /* mount(2) and umount2(2). */
 
 /* The built-in types of `mount_types`. */
-#define VFS_BUILTIN_TYPES 10
+#define VFS_BUILTIN_TYPES 12
 
 /* The types mount(2) finds by name, in the order /proc/filesystems lists
  * them: the built-in ones, then those registered (`vfs_register_type`). The
  * root's adapter, proc and /dev's type are not here: `mount_type_named`
  * takes the names proc and devtmpfs itself. */
 static const struct vfs_type *mount_types[VFS_BUILTIN_TYPES + VFS_REGISTERED_TYPES] = {
-    &vfs_vfat_type,  &vfs_exfat_type,  &vfs_ext2_type,    &vfs_krffs_volume_type,
-    &vfs_tmpfs_type, &vfs_mqueue_type, &vfs_debugfs_type, &vfs_pstore_type,
-    &vfs_sysfs_type, &vfs_devpts_type};
+    &vfs_vfat_type,    &vfs_exfat_type,        &vfs_ext4_type,  &vfs_ext3_type,
+    &vfs_ext2_type,    &vfs_krffs_volume_type, &vfs_tmpfs_type, &vfs_mqueue_type,
+    &vfs_debugfs_type, &vfs_pstore_type,       &vfs_sysfs_type, &vfs_devpts_type};
 
 /* The entries of `mount_types` in use. */
 static int mount_type_count = VFS_BUILTIN_TYPES;

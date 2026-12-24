@@ -273,7 +273,8 @@ static uint32_t journal_newest(struct jbd2 *j)
     return tid;
 }
 
-/** Commit all that has changed on the volume of `em`, which has a journal, and
+/** Commit all that has changed on the volume of `em`, whose journal is open and
+ * stays so, by the caller's admission or its hold (`ext2_journal_hold`), and
  * wait. The caller has no handle and no buffer. 0, or the error that aborted
  * the journal. */
 int ext2_commit_all(struct ext2_mount *em)
@@ -296,24 +297,38 @@ static int commit_flushes(struct jbd2 *j, uint32_t tid)
     return will;
 }
 
+/** The newest transaction of the journal of `em` (`journal_newest`), or 0 with
+ * none open. */
+static uint32_t mount_newest(struct ext2_mount *em)
+{
+    struct jbd2 *j = ext2_journal_hold(em);
+    uint32_t tid = j ? journal_newest(j) : 0;
+
+    if (j) {
+        ext2_journal_let(em);
+    }
+    return tid;
+}
+
 /**
  * The transaction an `fsync` of `n` waits for, or an `fdatasync` with
  * `data_only`: the last that changed the inode, or its size or map
  * (`ext2_tx_note`). A node keeps no such note from before it was loaded, nor a
  * directory one of its names, so either waits for all there is, and a file has
  * its note from then on, as Linux's `ext4_iget` gives an inode the running
- * transaction's ID.
+ * transaction's ID. The journal is not held while the node's lock is waited
+ * for: a change that comes between has a note of its own.
  */
 static uint32_t node_tid(struct ext2_mount *em, struct ext2_node *n, int data_only)
 {
     uint32_t tid = data_only ? n->datasync_tid : n->sync_tid;
 
     if ((n->mode & S_IFMT_) != S_IFREG_) {
-        return journal_newest(em->journal);
+        return mount_newest(em);
     }
     if (tid == 0) {
+        tid = mount_newest(em);
         ext2_node_lock(n);
-        tid = journal_newest(em->journal);
         n->sync_tid = n->sync_tid ? n->sync_tid : tid;
         n->datasync_tid = n->datasync_tid ? n->datasync_tid : tid;
         tid = data_only ? n->datasync_tid : n->sync_tid;
@@ -331,15 +346,20 @@ static uint32_t node_tid(struct ext2_mount *em, struct ext2_node *n, int data_on
  * them, which the journal of a volume on a loop device over this file stands
  * on. The mapped pages of the file are in the cache already (`vfs_fsync`'s
  * callers). The caller has no handle and no buffer; it may hold `n`'s lock,
- * since no commit takes one. 0, or the error that aborted the journal, or
- * -errno.
+ * since no commit takes one. Once the journal has ended, with the mount's
+ * writing, everything is on the medium. 0, or the error that aborted the
+ * journal, or -errno.
  */
 int ext2_node_commit(struct ext2_mount *em, struct ext2_node *n, int data_only)
 {
-    struct jbd2 *j = em->journal;
     uint32_t tid = node_tid(em, n, data_only);
-    int rc = *(const volatile int *)&j->error, flushes;
+    struct jbd2 *j = ext2_journal_hold(em);
+    int rc, flushes;
 
+    if (!j) {
+        return em->mnt->write_error;
+    }
+    rc = *(const volatile int *)&j->error;
     if (rc == 0 && (n->mode & S_IFMT_) == S_IFREG_) {
         rc = ext2_commit_data(em, n->ino, 0, ~(uint64_t)0);
     }
@@ -347,7 +367,11 @@ int ext2_node_commit(struct ext2_mount *em, struct ext2_node *n, int data_only)
     if (rc == 0) {
         rc = ext2_tx_wait(em, tid);
     }
-    return rc == 0 && !flushes ? bcache_flush(em->dev) : rc;
+    if (rc == 0 && !flushes) {
+        rc = bcache_flush(em->dev);
+    }
+    ext2_journal_let(em);
+    return rc;
 }
 
 /**
@@ -357,16 +381,22 @@ int ext2_node_commit(struct ext2_mount *em, struct ext2_node *n, int data_only)
  * the device, and then all that has changed committed. The data goes first so
  * that the commit, which other writers wait for, has little of it left. The
  * superblock's counts are written at the unmount alone, since the journal's own
- * mark says that the volume needs its recovery. 0 or -errno.
+ * mark says that the volume needs its recovery. The journal is held from the
+ * stores on, which wait for admission: one that has ended meanwhile, with the
+ * mount's writing, left everything on the medium. 0 or -errno.
  */
 static int sync_logged(struct ext2_mount *em, int *settle, int owner)
 {
-    struct jbd2 *j = em->journal;
+    struct jbd2 *j;
     int rc, flushes;
 
     ext2_em_reap(em);
     if (ext2_writes(em)) {
         *settle = ext2_nodes_settle(em, owner);
+    }
+    j = ext2_journal_hold(em);
+    if (!j) {
+        return em->mnt->write_error;
     }
     rc = *(const volatile int *)&j->error;
     if (rc == 0) {
@@ -379,6 +409,7 @@ static int sync_logged(struct ext2_mount *em, int *settle, int owner)
     if (rc == 0 && !flushes) {
         rc = bcache_flush(em->dev);
     }
+    ext2_journal_let(em);
     return rc;
 }
 
@@ -433,7 +464,7 @@ int ext2_sync_volume(struct vfs_mount *mnt, int *settle, int owner)
     int rc;
 
     *settle = 0;
-    if (em->journal) {
+    if (em->log.used || em->journal) {
         rc = sync_logged(em, settle, owner);
         return rc != 0 ? ext2_writeback_error(em, rc) : 0;
     }
@@ -972,7 +1003,7 @@ static int file_sync(struct vfs_mount *mnt, void *handle, int data_only)
         rc = ext2_writeback_error(em, rc);
     } else if (n && ext2_writes(em) && (rc = ext2_node_write_marked(em, n)) != 0) {
         return rc;
-    } else if (em->journal) {
+    } else if (em->log.used || em->journal) {
         rc = n ? ext2_node_commit(em, n, data_only) : ext2_sync(mnt);
         rc = rc != 0 ? ext2_writeback_error(em, rc) : 0;
     } else if (!n || (n->mode & S_IFMT_) != S_IFREG_ || !ext2_admits(em)) {

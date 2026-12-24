@@ -778,12 +778,14 @@ fail:
  * Record a failure `rc` of the batch: the first one's errno kept for the
  * mount's life, the error bit set in memory, the mount made read-only, its
  * `write_error` set when it has none, and the failure recorded for each
- * description's next fsync and syncfs to report (`vfs_wb_err_set`). A memory
- * refusal alone is returned without recording a failure. Returns `rc`.
+ * description's next fsync and syncfs to report (`vfs_wb_err_set`). An open
+ * journal is aborted, so that no later commit has what the failure left out. A
+ * memory refusal alone is returned without recording a failure. Returns `rc`.
  */
 int ext2_writeback_error(struct ext2_mount *em, int rc)
 {
     struct ext2_writeback *wb = em->wb;
+    struct jbd2 *j;
 
     if (rc == -ENOMEM && !(em->dev->flags & (BLOCK_GONE | BLOCK_WRITE_FAILED))) {
         return rc;
@@ -801,6 +803,11 @@ int ext2_writeback_error(struct ext2_mount *em, int rc)
         klog(KLOG_WARN, "ext2", "writeback: error %d: remounting read-only", -rc);
     }
     vfs_wb_err_set(em->mnt, rc);
+    j = ext2_journal_try(em);
+    if (j) {
+        jbd2_abort(j, rc);
+        ext2_journal_let(em);
+    }
     return rc;
 }
 

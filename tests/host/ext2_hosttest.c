@@ -17,6 +17,8 @@
  * host-deps: rach2/sys/fs/ext2_map.c rach2/sys/fs/ext2_meta.c
  * host-deps: rach2/sys/fs/ext2_names.c rach2/sys/fs/ext2_order.c
  * host-deps: rach2/sys/fs/ext2_path.c rach2/sys/fs/ext2_super.c
+ * host-deps: rach2/sys/fs/ext2_journal.c rach2/sys/fs/jbd2_recover.c
+ * host-deps: tests/host/compat/disks_one.c tests/host/compat/work_none.c
  * host-deps: rach2/sys/fs/ext2_sync.c rach2/sys/fs/ext2_xattr_ops.c
  * host-deps: rach2/sys/fs/ext2_tx.c rach2/sys/fs/ext2_orphan.c
  * host-deps: rach2/sys/fs/crc32c.c
@@ -56,6 +58,7 @@
  * The test includes no hosted header: the kernel headers define the
  * fixed-width types, and the C library calls it makes are declared below.
  */
+#include "../../rach2/sys/block/disk.h"
 #include "../../rach2/sys/fs/ext2.h"
 #include "../../rach2/sys/fs/ext2xattr.h"
 #include "../../rach2/sys/fs/bcache.h"
@@ -101,6 +104,9 @@ extern void free(void *p);
 extern int park_run(void (*fn)(void));
 extern int park_resume(void);
 extern void park(void);
+
+/* compat/disks_one.c: the disk the volume is on. */
+extern struct disk disks_one;
 
 #define SEEK_SET_ 0
 
@@ -1113,18 +1119,21 @@ static void held_ops_init(void)
 /* The kind of the mount's rename lock, as nodelock.c names it. */
 static struct sleep_lock_record rename_record = SLEEP_LOCK_RECORD("rename");
 
+/* The type by whose name the volume is mounted. */
+static const struct vfs_type *mounted_as = &vfs_ext2_type;
+
 /** Mount the device with `flags` and the option string `options` on a
  * cleared `mnt`, its rename lock free; the mount's result. */
 static int mount_options(uint32_t flags, const char *options)
 {
     __builtin_memset(&mnt, 0, sizeof(mnt));
-    mnt.type = &vfs_ext2_type;
+    mnt.type = mounted_as;
     mnt.dev = &dev;
     mnt.flags = flags;
     mnt.source = "test";
     mnt.ns.holder = -1;
     sleep_lock_init(&mnt.rename, &rename_record, 0);
-    return vfs_ext2_type.mount(&mnt, &dev, flags, options);
+    return mounted_as->mount(&mnt, &dev, flags, options);
 }
 
 /** Mount the device with `flags` and no options; the mount's result. */
@@ -1646,12 +1655,41 @@ static void poke(const char *img, long at, const unsigned char *bytes, unsigned 
     fclose(f);
 }
 
+/** Mount a plain volume at `img` by each of the driver's three types: `ext2`
+ * and `ext4` write it, and `ext3` refuses it for want of a journal. */
+static void type_rows(const char *img)
+{
+    static const struct vfs_type *const types[] = {&vfs_ext2_type, &vfs_ext3_type, &vfs_ext4_type};
+    uint64_t bytes = build_image(img, 4096, 128, PROFILE, 16, "tree");
+    int i, rc;
+
+    for (i = 0; i < 3; i++) {
+        use_image(img, bytes);
+        last_warn[0] = 0;
+        mounted_as = types[i];
+        rc = mount_flags(0);
+        mounted_as = &vfs_ext2_type;
+        if (i == 1) {
+            check(rc == -EINVAL && streq(last_warn, "refused: ext3 without a journal"),
+                  "a plain volume is no ext3");
+        } else {
+            check(rc == 0 && !(mnt.flags & VFS_MS_RDONLY) && !last_warn[0],
+                  i ? "a plain volume mounts as ext4 to write" : "and as ext2");
+        }
+        if (rc == 0) {
+            unmount_image();
+        }
+    }
+}
+
 /**
  * Damage a fresh volume for each row and require the mount, read or lookup
  * to fail, or the mount to go read-only, with the reason named in the log:
  *
- * - an unknown read-only-compatible feature mounts read-only; an unknown
- *   incompatible feature fails the mount;
+ * - a volume without a journal mounts as ext2 and as ext4, and not as ext3;
+ * - a read-only-compatible feature that the type lacks refuses a mount to
+ *   write, and as ext4 has it mounted read-only; an incompatible feature fails
+ *   the mount;
  * - a file whose size debugfs sets past 4 GiB stats with that size and
  *   the sectors it holds, and opens;
  * - a block pointer past the volume, into the group descriptors or into the
@@ -1679,9 +1717,10 @@ static void refusal_rows(void)
     unsigned char b[4];
     uint64_t bytes;
     void *n;
-    int err;
+    int err, rc;
     char linkbuf[300];
 
+    type_rows(img);
     bytes = build_image(img, 4096, 128, PROFILE, 16, "tree");
     b[0] = 0x42;
     b[1] = 0;
@@ -1689,15 +1728,23 @@ static void refusal_rows(void)
     b[3] = 0;
     poke(img, 1024 + 96, b, 4);
     use_image(img, bytes);
-    check(mount_image() == -EINVAL &&
-              memcmp(last_warn, "refused: incompatible feature 0x40", 34) == 0,
-          "an unknown incompatible feature refuses the mount by name");
+    check(mount_image() == -EINVAL && streq(last_warn, "refused: features ext2 lacks: extent"),
+          "an incompatible feature ext2 lacks refuses the mount by name");
 
     bytes = build_image(img, 4096, 128, PROFILE, 16, "tree");
     b[0] = 0x0b; /* sparse_super, large_file and huge_file */
     poke(img, 1024 + 100, b, 4);
     use_image(img, bytes);
-    check(mount_image() == 0 && (mnt.flags & VFS_MS_RDONLY) != 0 &&
+    check(mount_flags(0) == -EINVAL && streq(last_warn, "refused: features ext2 lacks: huge_file"),
+          "a read-only-compatible feature ext2 lacks refuses a mount to write by name");
+    use_image(img, bytes);
+    check(mount_flags(VFS_MS_RDONLY) == 0, "and is no hindrance to a mount to read");
+    unmount_image();
+    use_image(img, bytes);
+    mounted_as = &vfs_ext4_type;
+    rc = mount_flags(0);
+    mounted_as = &vfs_ext2_type;
+    check(rc == 0 && (mnt.flags & VFS_MS_RDONLY) != 0 &&
               memcmp(last_warn, "mounted read-only: unknown read-only", 36) == 0,
           "an unknown read-only-compatible feature mounts read-only by name");
     unmount_image();
@@ -8971,7 +9018,8 @@ static void policy_row(const char *img, int errors, const char *options, int rea
  * - `errors=remount-ro` makes the mount read-only at once, by name, with
  *   the error bit on the disk, and the unmount keeps it;
  * - s_errors 2, remount-ro, does the same with no option, and s_errors 3,
- *   panic, is overridden by `errors=continue`;
+ *   panic, is overridden by `errors=continue`, and is remount-ro on a disk
+ *   that is removable;
  * - a remount with `errors=remount-ro` on a mount whose error bit a first
  *   fault set makes the next fault remount it read-only: the policy
  *   applies whatever the bit was;
@@ -9012,6 +9060,9 @@ static void error_policy_rows(void)
         "under errors=remount-ro a fault writes the error bit and makes the mount read-only");
     policy_row(img, 2, "", 1, "s_errors 2 makes a fault remount read-only with no option");
     policy_row(img, 3, "errors=continue", 0, "errors=continue overrides s_errors 3, panic");
+    disks_one.removable = 1;
+    policy_row(img, 3, "", 1, "s_errors 3 of a removable disk is remount-ro");
+    disks_one.removable = 0;
     use_image(img, policy_image(img, 1));
     last_warn[0] = 0;
     rc = mount_options(rw_flags, "errors=never");

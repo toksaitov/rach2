@@ -5,7 +5,9 @@
  */
 
 #include "ext2_internal.h"
+#include "../block/disk.h"
 #include "dcache.h"
+#include "extsuper.h"
 
 /** Change the free block count by `delta` and, when `hint` is not 0, make it
  * the allocation hint, under `em->count_lock`. The caller holds the lock of
@@ -86,16 +88,29 @@ uint32_t ext2_state_change(struct ext2_mount *em, uint32_t set, uint32_t clear)
     return v;
 }
 
-/** Add the bits `bits` to the feature word `word`, `em->compat` or
- * `em->ro_compat`, in one step; returns the new word. Bits are only ever
- * added while mounted, so a write of an older value is overtaken by the
- * write of the newer one that follows it. */
+/** Add the bits `bits` to the feature word `word`, `em->compat`,
+ * `em->incompat` or `em->ro_compat`, in one step; returns the new word. Bits
+ * are only ever added while writers are in, so a write of an older value is
+ * overtaken by the write of the newer one that follows it. */
 uint32_t ext2_feature_add(struct ext2_mount *em, uint32_t *word, uint32_t bits)
 {
     uint32_t flags = spin_lock_irqsave(&em->count_lock);
     uint32_t v;
 
     *word |= bits;
+    v = *word;
+    spin_unlock_irqrestore(&em->count_lock, flags);
+    return v;
+}
+
+/** Take the bits `bits` from the feature word `word`, as `ext2_feature_add`
+ * adds them, on a mount with no writer; returns the new word. */
+uint32_t ext2_feature_drop(struct ext2_mount *em, uint32_t *word, uint32_t bits)
+{
+    uint32_t flags = spin_lock_irqsave(&em->count_lock);
+    uint32_t v;
+
+    *word &= ~bits;
     v = *word;
     spin_unlock_irqrestore(&em->count_lock, flags);
     return v;
@@ -142,8 +157,32 @@ int ext2_statfs(struct vfs_mount *mnt, struct vfs_statfs *st)
 }
 
 /**
+ * `finish_writes` on a volume with a journal: everything synced, then the
+ * journal's last commit and its end, and only then the marks of a volume in use
+ * cleared and the mount read-only, also for an unmount (`ext2_log_end`). A
+ * node whose store failed leaves the error bit, and orphans that are still
+ * open stay on the volume for the next mount. 0, or the error after which the
+ * volume is left to a replay and the mount has failed.
+ */
+static int finish_logged(struct vfs_mount *mnt, int owner)
+{
+    struct ext2_mount *em = ext2_em_of(mnt);
+    int settle, rc = ext2_sync_volume(mnt, &settle, owner);
+
+    if (rc != 0 || em->mode != EXT2_MODE_RW) {
+        return rc;
+    }
+    if (settle != 0) {
+        (void)ext2_state_change(em, EXT2_ERROR_FS, 0);
+    }
+    rc = ext2_log_end(em);
+    return rc != 0 ? ext2_writeback_error(em, rc) : 0;
+}
+
+/**
  * The end of a writable mount's writes, for an unmount and, with `readonly`
- * set, a remount read-only: `ext2_sync_volume`, by the gate's owner when
+ * set, a remount read-only, on a volume with a journal by `finish_logged` and
+ * else as follows: `ext2_sync_volume`, by the gate's owner when
  * `owner` is set, as a remount and a shutdown are, which leaves no final put
  * undone and stores every marked node, and then, on a mount that keeps its
  * superblock's state (`ext2_keeps_state`), the valid bit set again when this
@@ -172,10 +211,13 @@ int ext2_statfs(struct vfs_mount *mnt, struct vfs_statfs *st)
 static int finish_writes(struct vfs_mount *mnt, int readonly, int owner)
 {
     struct ext2_mount *em = ext2_em_of(mnt);
-    int settle, rc = ext2_sync_volume(mnt, &settle, owner);
     uint32_t state, flags;
-    int again;
+    int settle, rc, again;
 
+    if (em->log.used) {
+        return finish_logged(mnt, owner);
+    }
+    rc = ext2_sync_volume(mnt, &settle, owner);
     if (rc != 0 || em->mode != EXT2_MODE_RW) {
         return rc;
     }
@@ -218,8 +260,9 @@ static int finish_writes(struct vfs_mount *mnt, int readonly, int owner)
 }
 
 /** The `prepare_unmount` of `vfs_ops`: `finish_writes` by a caller that does
- * not own the gate, the mount left writable for `ext2_abort_unmount`. 0, or
- * -errno. */
+ * not own the gate. The mount is left writable for `ext2_abort_unmount`, but
+ * for one with a journal, which only reads from here on, all it had on the
+ * medium. 0, or -errno. */
 int ext2_prepare_unmount(struct vfs_mount *mnt)
 {
     return finish_writes(mnt, 0, 0);
@@ -270,44 +313,65 @@ static int option_is(const char *key, const char *end, const char *word)
     return key == end && *word == '\0';
 }
 
-/**
- * Read `errors=` of `options`, mount(2)'s data or NULL, into `*errors`,
- * left as it is when the option is absent, as Linux's `parse_options`
- * overrides the disk's s_errors (fs/ext2/super.c:523-532); the last one
- * given counts, and other options are ignored. 0, or -EINVAL with the
- * record `ext2: refused: errors=` for a value other than `continue`,
- * `remount-ro` and `panic`.
- */
-static int errors_option(const char *options, int *errors)
+/* What the options of a mount or a remount say. */
+struct ext2_asked {
+    int errors; /* EXT2_ERRORS_, or 0 for none given */
+    int noload; /* `noload`, or `norecovery`, its other name */
+};
+
+/** Read the option of the text from `key` to `end` into `asked`: 0, or
+ * -EINVAL, logged, for a value that is not taken. */
+static int option_read(const char *key, const char *end, struct ext2_asked *asked)
 {
-    const char *p = options ? options : "";
-
-    while (*p) {
-        const char *key = p, *value, *end;
-
-        while (*p && *p != ',') {
-            p++;
-        }
-        end = p;
-        if (*p == ',') {
-            p++;
-        }
-        if (end - key < 7 || !option_is(key, key + 7, "errors=")) {
-            continue;
-        }
-        value = key + 7;
-        if (option_is(value, end, "continue")) {
-            *errors = EXT2_ERRORS_CONTINUE;
-        } else if (option_is(value, end, "remount-ro")) {
-            *errors = EXT2_ERRORS_RO;
-        } else if (option_is(value, end, "panic")) {
-            *errors = EXT2_ERRORS_PANIC;
+    if (option_is(key, end, "noload") || option_is(key, end, "norecovery")) {
+        asked->noload = 1;
+    } else if (end - key >= 7 && option_is(key, key + 7, "errors=")) {
+        if (option_is(key + 7, end, "continue")) {
+            asked->errors = EXT2_ERRORS_CONTINUE;
+        } else if (option_is(key + 7, end, "remount-ro")) {
+            asked->errors = EXT2_ERRORS_RO;
+        } else if (option_is(key + 7, end, "panic")) {
+            asked->errors = EXT2_ERRORS_PANIC;
         } else {
             klog(KLOG_WARN, "ext2", "refused: errors=");
             return -EINVAL;
         }
+    } else if (end - key >= 5 && option_is(key, key + 5, "data=") &&
+               !option_is(key + 5, end, "ordered")) {
+        klog(KLOG_WARN, "ext2", "refused: %s: only data=ordered is kept",
+             option_is(key + 5, end, "journal")     ? "data=journal"
+             : option_is(key + 5, end, "writeback") ? "data=writeback"
+                                                    : "data=");
+        return -EINVAL;
     }
     return 0;
+}
+
+/**
+ * Read `options`, mount(2)'s data or NULL, into `asked`: `errors=`, which
+ * overrides the disk's s_errors as in Linux's `parse_options`
+ * (fs/ext2/super.c:523-532), `noload`, and `data=`, of which `ordered` alone is
+ * taken; the last one given counts, and other options are ignored. 0, or
+ * -EINVAL, logged.
+ */
+static int options_read(const char *options, struct ext2_asked *asked)
+{
+    const char *p = options ? options : "";
+    int rc = 0;
+
+    asked->errors = asked->noload = 0;
+    while (rc == 0 && *p) {
+        const char *key = p;
+
+        while (*p && *p != ',') {
+            p++;
+        }
+        rc = option_read(key, p, asked);
+        if (*p == ',') {
+            p++;
+        }
+    }
+    return rc;
 }
 
 /** The number of an inode in memory that has no name left and is freed at its
@@ -363,6 +427,44 @@ static int nodes_unstored(struct ext2_mount *em)
     return ino ? -EIO : 0;
 }
 
+static int volume_again(struct ext2_mount *em, const char **why);
+static int mode_logged(struct ext2_mount *em, int writable, const char **why);
+
+/**
+ * `remount_writable` on a volume with a journal: what e2fsck may have changed
+ * on the read-only mount is read again (`volume_again`), the journal found and
+ * made empty, and the mount opened as a new one is (`mode_logged`). A mount
+ * whose journal was aborted has failed (`ext2_failed`), and an unmount alone
+ * ends that, as in Linux. 0; -EROFS, with the reason logged, for a volume that
+ * is to be read only; or -errno.
+ */
+static int remount_logged(struct ext2_mount *em)
+{
+    const char *why = 0;
+    uint32_t flags;
+    int rc;
+
+    if (em->readonly_why || ext2_failed(em)) {
+        return -EROFS;
+    }
+    rc = volume_again(em, &why);
+    if (rc == 0) {
+        rc = ext2_log_load(em, JBD2_WIPE);
+    }
+    if (rc == 0) {
+        rc = mode_logged(em, 1, &why);
+    }
+    if (rc == 0) {
+        flags = spin_lock_irqsave(&em->count_lock);
+        em->mode = EXT2_MODE_RW;
+        spin_unlock_irqrestore(&em->count_lock, flags);
+    } else if (rc > 0) {
+        klog(KLOG_WARN, "ext2", "remount: stays read-only: %s", why);
+        rc = -EROFS;
+    }
+    return rc;
+}
+
 /**
  * Make a read-only mount writable, or one a fault stopped (EXT2_MODE_STOPPED),
  * whose operations under way `ext2_em_close` waited for: the only way a stop
@@ -391,12 +493,16 @@ static int nodes_unstored(struct ext2_mount *em)
  * admits no change and allocates nothing, and the final puts are held back
  * until the caller opens the mount again (`ext2_em_hold`), so no writer,
  * allocation or free of an inode changes what it reads. The batch is set up
- * under `em->batch`, and the state written under `em->super`.
+ * under `em->batch`, and the state written under `em->super`. A volume with a
+ * journal goes by `remount_logged` instead.
  */
 static int remount_writable(struct ext2_mount *em)
 {
     int rc = 0;
 
+    if (em->log.used) {
+        return remount_logged(em);
+    }
     if (em->readonly_why || ext2_failed(em)) {
         return -EROFS;
     }
@@ -477,12 +583,12 @@ static int remount_strictness(struct vfs_mount *mnt, struct ext2_mount *em, uint
  * The `remount` of `vfs_ops`: make the mount read-only or writable, by
  * VFS_MS_RDONLY in `flags`, give it the `sync` and `dirsync` of `flags`
  * (`remount_strictness`), and take `errors=` of `options`
- * (`errors_option`) once that succeeds, as Linux's `ext2_remount` sets the
+ * (`options_read`) once that succeeds, as Linux's `ext2_remount` sets the
  * options it parsed at its end; a remount that keeps the mount as it is
- * changes only the policy, and other options are ignored. -EINVAL for a
- * bad `errors=`, before anything changes. The final puts a check held back
- * are reaped once the mount is open again, and the last closes that found the
- * gate closed stored. Admission is closed first, so
+ * changes only the policy, and other options are ignored, `noload` too, which
+ * counts at a mount. -EINVAL for a bad option, before anything changes. The
+ * final puts a check held back are reaped once the mount is open again, and the
+ * last closes that found the gate closed stored. Admission is closed first, so
  * that no writer is inside while the mount changes and new ones wait
  * (`ext2_em_close`), and so is a second remount, which then reads the policy
  * this one left: a remount without `errors=` keeps the policy in force
@@ -504,8 +610,8 @@ static int remount_strictness(struct vfs_mount *mnt, struct ext2_mount *em, uint
 int ext2_remount(struct vfs_mount *mnt, uint32_t flags, const char *options)
 {
     struct ext2_mount *em = ext2_em_of(mnt);
-    int errors = 0;
-    int rc = errors_option(options, &errors);
+    struct ext2_asked asked;
+    int rc = options_read(options, &asked);
 
     if (rc != 0) {
         return rc;
@@ -523,8 +629,8 @@ int ext2_remount(struct vfs_mount *mnt, uint32_t flags, const char *options)
     if (rc == 0) {
         rc = remount_strictness(mnt, em, flags);
     }
-    if (rc == 0 && errors != 0) {
-        em->errors = errors;
+    if (rc == 0 && asked.errors != 0) {
+        em->errors = asked.errors;
     }
     ext2_em_open(em);
     ext2_em_reap(em);
@@ -585,7 +691,8 @@ static uint32_t removed_wait(struct ext2_mount *em, uint64_t deadline)
  * valid bit stays clear on the medium, where a writable mount put it, and the
  * next mount checks the volume. A removed file still open (`removed_wait`),
  * whose inode only its last put frees, is -EBUSY too, after a sync: marked
- * valid, the volume would keep that inode for good.
+ * valid, the volume would keep that inode for good. With a journal the volume
+ * has a note of it, and the next mount frees it.
  */
 int ext2_shutdown(struct vfs_mount *mnt, uint64_t deadline)
 {
@@ -599,7 +706,10 @@ int ext2_shutdown(struct vfs_mount *mnt, uint64_t deadline)
         return -EBUSY;
     }
     ino = ext2_writes(em) ? removed_wait(em, deadline) : 0;
-    if (ino) {
+    if (ino && em->log.used) {
+        klog(KLOG_INFO, "ext2", "shutdown: inode %d removed but open: left to the next mount",
+             (int)ino);
+    } else if (ino) {
         klog(KLOG_WARN, "ext2", "shutdown: inode %d removed but open; the volume stays unclean",
              (int)ino);
         rc = ext2_sync_by(mnt, 1);
@@ -706,10 +816,26 @@ static int table_owners(void *arg, uint64_t blk, uint64_t *first, uint64_t *coun
     return 1;
 }
 
-/** The `unmount` of `vfs_ops`: the mount's nodes, batch, descriptors and
- * record freed; a batch still pending on a removed device is recorded as a
- * failure first. The mount is asked whether the device has gone, since a
- * pulled stick's own device says so before its view does (`usbdisk_left`). */
+/** Give back the record `em` with all it has: its journal, nodes, orphans,
+ * batch and descriptors. */
+static void record_free(struct ext2_mount *em)
+{
+    ext2_log_drop(em);
+    ext2_nodes_free(em);
+    ext2_newdirs_free(em);
+    ext2_orphan_close(em);
+    ext2_held_end(em);
+    ext2_writeback_free(em->wb);
+    kfree(em->gd);
+    kfree(em);
+}
+
+/** The `unmount` of `vfs_ops`: the mount's record freed with all it has; a
+ * batch still pending on a removed device is recorded as a failure first. The
+ * mount is asked whether the device has gone, since a pulled stick's own device
+ * says so before its view does (`usbdisk_left`). A journal that is open still,
+ * since `ext2_prepare_unmount` failed or was not asked, is left to a replay
+ * (`ext2_log_drop`). */
 void ext2_unmount(struct vfs_mount *mnt)
 {
     struct ext2_mount *em = ext2_em_of(mnt);
@@ -718,13 +844,8 @@ void ext2_unmount(struct vfs_mount *mnt)
     if (vfs_mount_gone(mnt) && em->wb && em->wb->count) {
         (void)ext2_writeback_error(em, -EIO);
     }
-    ext2_nodes_free(em);
-    ext2_newdirs_free(em);
-    ext2_held_end(em);
     mnt->priv = 0;
-    ext2_writeback_free(em->wb);
-    kfree(em->gd);
-    kfree(em);
+    record_free(em);
 }
 
 /**
@@ -780,11 +901,16 @@ int ext2_allocates(const struct ext2_mount *em)
 /** Whether the mount writes, to finish, roll back, reclaim or drain what is
  * under way: EXT2_MODE_RW and EXT2_MODE_STOPPED, as Linux's ext2 writes
  * under SB_RDONLY (fs/ext2/inode.c:71-111), and EXT2_MODE_RO only while it
- * opens (`em->opening`); never once failed. */
+ * opens (`em->opening`); never once failed. A stopped mount with a journal
+ * writes nothing: what is under way there is not committed, and the replay
+ * finds the volume as the last commit left it. */
 int ext2_writes(const struct ext2_mount *em)
 {
     if (ext2_failed(em)) {
         return 0;
+    }
+    if (em->mode == EXT2_MODE_STOPPED && em->log.used) {
+        return em->opening;
     }
     return em->mode != EXT2_MODE_RO || em->opening;
 }
@@ -824,6 +950,43 @@ int ext2_assert_writable(struct vfs_mount *mnt, struct ext2_mount *em)
 static int sb_write(struct ext2_mount *em, int sync);
 
 /**
+ * `ext2_mark_error` on a volume with a journal, as Linux's `ext4_handle_error`:
+ * the error bit is in memory already, and nothing is waited for, since the
+ * caller may hold a buffer or have a handle open. EXT2_ERRORS_CONTINUE has the
+ * superblock stored in a handle of its own by a thread. EXT2_ERRORS_RO aborts
+ * the journal, so that no change under way reaches the volume; its error goes
+ * into the journal's superblock, and the next mount puts it into the volume's.
+ * EXT2_ERRORS_PANIC stops the kernel. With no journal open the bit stays in
+ * memory for the store at its end, if one is under way.
+ */
+static void mark_error_logged(struct ext2_mount *em)
+{
+    struct jbd2 *j = ext2_journal_try(em);
+    uint32_t flags = spin_lock_irqsave(&em->count_lock);
+    int stop = em->mode == EXT2_MODE_RW && em->errors == EXT2_ERRORS_RO;
+
+    if (stop) {
+        em->mode = EXT2_MODE_STOPPED;
+    }
+    spin_unlock_irqrestore(&em->count_lock, flags);
+    if (em->errors == EXT2_ERRORS_PANIC) {
+        k_panic("ext2: panic from previous error");
+    }
+    if (stop) {
+        (void)vfs_mount_stop(em->mnt, 0);
+        klog(KLOG_CRIT, "ext2", "error: remounting read-only");
+    }
+    if (j && stop) {
+        jbd2_abort(j, -EIO);
+    } else if (j) {
+        (void)work_queue(work_shared, &em->log.error_work);
+    }
+    if (j) {
+        ext2_journal_let(em);
+    }
+}
+
+/**
  * Report a fault of the volume met at run time, once the caller has logged
  * it, as Linux's `ext2_error` does (fs/ext2/super.c:49-80), each time it is
  * met, whatever the state was before. The error bit is set in memory under
@@ -847,13 +1010,17 @@ static int sb_write(struct ext2_mount *em, int sync);
  * and checks the volume, ends the stop (`remount_writable`); the batch's
  * writes accepted before are drained by the flusher, a sync or that
  * remount; and EXT2_ERRORS_PANIC stops the kernel, on any mount. The caller
- * holds no buffer.
+ * holds no buffer. On a volume with a journal `mark_error_logged` does it.
  */
 void ext2_mark_error(struct ext2_mount *em)
 {
     int stop;
 
     (void)ext2_state_change(em, EXT2_ERROR_FS, 0);
+    if (em->log.used) {
+        mark_error_logged(em);
+        return;
+    }
     ext2_super_lock(em);
     if (ext2_keeps_state(em) && sb_write(em, WRITE_DURABLE | WRITE_KIND(READ_QUIET)) != 0) {
         klog(KLOG_WARN, "ext2", "superblock cannot be stored: the error stays in memory");
@@ -885,6 +1052,39 @@ int ext2_super_get(struct ext2_mount *em, int use, struct ext2_meta *m, uint8_t 
     return rc;
 }
 
+/**
+ * Store what the mount keeps of the superblock of a volume with a journal, the
+ * free counts, the state and the features, in one hold of its block: in the
+ * caller's handle, or with no journal open on the medium, the disk flushed. The
+ * other fields stay as the block has them, the head of the list of orphans
+ * among them, which changes under such a hold (ext2_orphan.c). 0 or -errno.
+ */
+static int sb_put(struct ext2_mount *em)
+{
+    struct ext2_meta m;
+    uint32_t flags;
+    uint8_t *sb;
+    int rc = ext2_super_get(em, META_CHANGE, &m, &sb);
+
+    if (rc != 0) {
+        return rc;
+    }
+    flags = spin_lock_irqsave(&em->count_lock);
+    LE32_PUT(sb + 12, (uint32_t)em->free_blocks);
+    LE32_PUT(sb + 16, (uint32_t)em->free_inodes);
+    LE16_PUT(sb + 58, em->state);
+    LE32_PUT(sb + EXTSUPER_COMPAT, em->compat);
+    LE32_PUT(sb + EXTSUPER_INCOMPAT, em->incompat);
+    LE32_PUT(sb + EXTSUPER_RO_COMPAT, em->ro_compat);
+    spin_unlock_irqrestore(&em->count_lock, flags);
+    rc = ext2_meta_put(&m, 1);
+    if (rc == 0 && !em->journal) {
+        rc = bcache_sync(em->dev);
+        rc = rc == 0 ? bcache_flush(em->dev) : rc;
+    }
+    return rc;
+}
+
 /** Write the superblock's free counts and its state as `ext2_write_bytes` does
  * with `sync`, whose `WRITE_KIND` names the rule of a failed read of the
  * block, under `em->super`, read in one step under `em->count_lock` after it
@@ -910,10 +1110,10 @@ static int sb_write(struct ext2_mount *em, int sync)
 }
 
 /** Write the superblock's free counts and its state to the medium, on any
- * mount; 0, or -errno. */
+ * mount, or while a journal is open into the caller's handle; 0, or -errno. */
 int ext2_sb_store(struct ext2_mount *em)
 {
-    return sb_write(em, WRITE_DURABLE | WRITE_KIND(READ_SUPER));
+    return em->log.used ? sb_put(em) : sb_write(em, WRITE_DURABLE | WRITE_KIND(READ_SUPER));
 }
 
 /** Leave the superblock's free counts and its state dirty in the cache, for
@@ -959,15 +1159,31 @@ uint64_t ext2_file_limit(uint32_t block_shift)
     return res << block_shift;
 }
 
+/** Whether the volume of `em` is on a disk that stays in the machine, whose
+ * superblock may ask for a panic: a stick, or an image behind a loop device,
+ * may come from anybody, and its owner must not stop the kernel with it. */
+static int disk_stays(const struct ext2_mount *em)
+{
+    uint32_t flags = disks_lock();
+    const struct disk *d = disk_of(em->dev);
+    int stays = d && !d->removable;
+
+    disks_unlock(flags);
+    return stays;
+}
+
 /** Take the superblock `sb`'s state into `em`, and its s_errors as the
  * error policy unless `errors=` set one: an unknown value is remount-ro, as
- * Linux's `ext2_fill_super` takes it (fs/ext2/super.c:898-903). */
+ * Linux's `ext2_fill_super` takes it (fs/ext2/super.c:898-903), and so is a
+ * panic asked for by a disk that may go (`disk_stays`). */
 static void state_take(struct ext2_mount *em, const uint8_t *sb)
 {
     uint32_t v = ext2_le16(sb + 60);
 
     em->state = ext2_le16(sb + 58);
-    em->disk_errors = v == EXT2_ERRORS_PANIC || v == EXT2_ERRORS_CONTINUE ? (int)v : EXT2_ERRORS_RO;
+    em->disk_errors = v == EXT2_ERRORS_CONTINUE || (v == EXT2_ERRORS_PANIC && disk_stays(em))
+                          ? (int)v
+                          : EXT2_ERRORS_RO;
     if (em->errors == 0) {
         em->errors = em->disk_errors;
     }
@@ -981,95 +1197,57 @@ static int refuse(const char *field)
     return -EINVAL;
 }
 
-/**
- * Set the mode of the mount `mnt` of `em`, asked for with `flags`, once the
- * volume is read: read-only when `flags` or the features ask it, the
- * latter by the reason `readonly_why`, which is logged, or when the check
- * of a volume not cleanly unmounted stops (`ext2_check_volume`), and
- * writable otherwise. A mount the driver makes read-only has VFS_MS_RDONLY
- * set in `mnt->flags`. 0, or the check's -errno.
- */
-static int mount_mode(struct ext2_mount *em, struct vfs_mount *mnt, uint32_t flags,
-                      const char *readonly_why)
+/** Refuse a volume with features that the type it is mounted as lacks, or for
+ * ext4 this kernel, the bits `incompat` and `ro_compat` of the superblock `sb`,
+ * logged by their names. Returns -EINVAL. */
+static int refuse_features(const struct ext2_mount *em, const uint8_t *sb, uint32_t incompat,
+                           uint32_t ro_compat)
 {
-    int writable = !readonly_why && !(flags & VFS_MS_RDONLY);
-    int rc;
+    const struct vfs_type *type = em->mnt->type;
+    uint8_t only[EXTSUPER_RO_COMPAT + 4];
+    char names[EXTSUPER_FEATURES_MAX];
 
-    if (writable && (!(em->state & EXT2_VALID_FS) || (em->state & EXT2_ERROR_FS))) {
-        rc = ext2_check_volume(em);
-        if (rc < 0) {
-            return rc;
-        }
-        writable = rc == 0;
-    }
-    em->mode = writable ? EXT2_MODE_RW : EXT2_MODE_RO;
-    em->readonly_why = readonly_why;
-    if (readonly_why) {
-        klog(KLOG_WARN, "ext2", "mounted read-only: %s", readonly_why);
-    }
-    if (!writable) {
-        mnt->flags |= VFS_MS_RDONLY;
-    }
-    return 0;
+    k_memcpy(only, sb, sizeof(only));
+    LE32_PUT(only + EXTSUPER_COMPAT, 0);
+    LE32_PUT(only + EXTSUPER_INCOMPAT, incompat);
+    LE32_PUT(only + EXTSUPER_RO_COMPAT, ro_compat);
+    extsuper_features(only, names);
+    klog(KLOG_WARN, "ext2", "refused: %s: %s",
+         type == &vfs_ext2_type   ? "features ext2 lacks"
+         : type == &vfs_ext3_type ? "features ext3 lacks"
+                                  : "features not supported",
+         names);
+    return -EINVAL;
 }
 
 /**
- * The constructor's work on the record `em`, which `ext2_mount` frees, with
- * its nodes, batch and descriptors, when this fails: the volume checked
- * field by field before anything is published, the superblock's magic,
- * revision, sizes and counts, the features against the three sets, the
- * descriptors against the volume, and the root inode; then, for a writable
- * mount, the check of a volume not cleanly unmounted, which leaves the mount
- * read-only when it stops (`ext2_check_volume`), and the batch. Returns
- * 0 with `mnt->priv` and `mnt->root` set and the record `ext2: mounted:
- * ...`, or the errors `vfs_ext2_type` lists in ext2.h.
- *
- * A group count whose descriptor table, 32 bytes a group, would overflow
- * the size asked of the heap or not fit the volume fails the mount, since the
- * product would wrap and the checks after it read past what was allocated.
- * Each group's two bitmaps and inode table must lie in that group, past its
- * superblock copy and descriptors when it has them, and apart from each
- * other; that is where `ext2_data_block_ok` looks for them.
+ * Take the sizes, the counts and the features of the superblock `sb`, and the
+ * place of the group descriptors, into `em`, each checked against the others
+ * and the device. 0, or -EINVAL, logged.
  */
-static int ext2_mount_on(struct ext2_mount *em, struct vfs_mount *mnt, block_device_t *dev,
-                         uint32_t flags)
+static int geometry_take(struct ext2_mount *em, const uint8_t *sb)
 {
-    uint8_t sb[1024];
-    uint32_t log_size, rev, unknown;
-    const char *readonly_why = 0;
-    struct ext2_node *root;
-    uint32_t g;
-    int rc;
+    uint32_t log_size = ext2_le32(sb + 24), rev = ext2_le32(sb + 76);
 
-    em->dev = dev;
-    em->mnt = mnt;
-    em->next_generation = ext2_now_seconds() << 8;
-    rc = ext2_read_bytes(em, READ_QUIET, 0, 1024, sb, sizeof(sb));
-    if (rc != 0) {
-        return rc;
-    }
     if (ext2_le16(sb + 56) != EXT2_SUPER_MAGIC) {
         return refuse("magic");
     }
-    rev = ext2_le32(sb + 76);
     if (rev > 1) {
         return refuse("revision");
     }
-    log_size = ext2_le32(sb + 24);
     if (log_size > 2) {
         return refuse("block size");
     }
     em->block_size = 1024u << log_size;
     em->block_shift = 10 + log_size;
     em->file_limit = ext2_file_limit(em->block_shift);
-    mnt->max_bytes = em->file_limit;
+    em->reserved_gdt = 0;
     em->inodes = ext2_le32(sb + 0);
     em->blocks = ext2_le32(sb + 4);
     em->r_blocks = ext2_le32(sb + 8);
     em->first_data = ext2_le32(sb + 20);
     em->bpg = ext2_le32(sb + 32);
     em->ipg = ext2_le32(sb + 40);
-    state_take(em, sb);
     if (rev == 0) {
         em->inode_size = 128;
         em->first_ino = 11;
@@ -1077,9 +1255,9 @@ static int ext2_mount_on(struct ext2_mount *em, struct vfs_mount *mnt, block_dev
     } else {
         em->first_ino = ext2_le32(sb + 84);
         em->inode_size = ext2_le16(sb + 88);
-        em->compat = ext2_le32(sb + 92);
-        em->incompat = ext2_le32(sb + 96);
-        em->ro_compat = ext2_le32(sb + 100);
+        em->compat = ext2_le32(sb + EXTSUPER_COMPAT);
+        em->incompat = ext2_le32(sb + EXTSUPER_INCOMPAT);
+        em->ro_compat = ext2_le32(sb + EXTSUPER_RO_COMPAT);
         ext4_hash_seed_read(&em->hash, sb);
         if (em->compat & EXT2_COMPAT_RESIZE_INODE) {
             em->reserved_gdt = ext2_le16(sb + 206);
@@ -1096,7 +1274,8 @@ static int ext2_mount_on(struct ext2_mount *em, struct vfs_mount *mnt, block_dev
         em->first_ino > em->inodes) {
         return refuse("counts");
     }
-    if ((uint64_t)em->blocks * em->block_size > dev->sector_count * (uint64_t)dev->sector_size) {
+    if ((uint64_t)em->blocks * em->block_size >
+        em->dev->sector_count * (uint64_t)em->dev->sector_size) {
         return refuse("block count past the device");
     }
     em->groups = (em->blocks - em->first_data + em->bpg - 1) / em->bpg;
@@ -1106,82 +1285,406 @@ static int ext2_mount_on(struct ext2_mount *em, struct vfs_mount *mnt, block_dev
     if ((uint64_t)em->first_data + 1 + ext2_gd_blocks(em) + em->reserved_gdt > em->blocks) {
         return refuse("descriptor table past the volume");
     }
-    unknown = em->incompat & ~EXT2_INCOMPAT_FILETYPE;
-    if (unknown != 0) {
-        klog(KLOG_WARN, "ext2", "refused: incompatible feature 0x%x", (int)unknown);
+    return 0;
+}
+
+/**
+ * Judge the features of the superblock `sb` for the type of the mount, asked
+ * for with `flags`, and set whether it goes by the volume's journal
+ * (`em->log.used`). As in Linux, ext3 is a volume with a journal, and a type is
+ * refused a volume with features it lacks, but may read one with those that a
+ * reader need not know; and `noload` alone does not hide that a journal waits
+ * for its replay (`jbd2_mount_choice`). `*why` is a reason for which the volume
+ * is only read, or left as it is. 0, or -EINVAL, logged.
+ */
+static int features_judge(struct ext2_mount *em, const uint8_t *sb, uint32_t flags,
+                          const char **why)
+{
+    int plain = em->mnt->type == &vfs_ext2_type, third = em->mnt->type == &vfs_ext3_type;
+    int logged = (em->compat & EXT2_COMPAT_HAS_JOURNAL) != 0;
+    uint32_t incompat =
+        em->incompat & ~(EXT2_INCOMPAT_FILETYPE | (plain ? 0u : EXT2_INCOMPAT_RECOVER));
+    uint32_t ro_compat = em->ro_compat & ~((uint32_t)EXTSUPER_RO_EXT2 |
+                                           (logged && !plain ? EXT2_RO_ORPHAN_PRESENT : 0u));
+
+    if (incompat != 0) {
+        return refuse_features(em, sb, incompat, 0);
+    }
+    if (ro_compat != 0 && (plain || third) && !(flags & VFS_MS_RDONLY)) {
+        return refuse_features(em, sb, 0, ro_compat);
+    }
+    if (!logged && third) {
+        return refuse("ext3 without a journal");
+    }
+    if (!logged && (em->incompat & EXT2_INCOMPAT_RECOVER)) {
+        return refuse("a journal to replay and no journal");
+    }
+    if (em->log.noload && jbd2_mount_choice((em->incompat & EXT2_INCOMPAT_RECOVER) != 0,
+                                            (flags & VFS_MS_RDONLY) != 0, 0, 1) < 0) {
+        return refuse("noload without ro, and a journal to replay");
+    }
+    em->log.used = logged && !plain && !em->log.noload;
+    if (ro_compat != 0) {
+        *why = "unknown read-only-compatible feature";
+    } else if (logged && plain) {
+        *why = "it has a journal, which ext2 does not write: mount it as ext3 or ext4";
+    } else if (logged && em->log.noload) {
+        *why = "noload";
+    } else if (!logged && em->block_size != 4096) {
+        *why = "a block size below 4096 cannot be written in order";
+    }
+    return 0;
+}
+
+/** Take the extra bytes of a new inode from the superblock `sb`: a new large
+ * inode covers every extra field, or more where the superblock wants more; with
+ * `extra_isize` every inode has at least the superblock's minimum. One that
+ * does not fit is a reason, in `*why`, to only read the volume. */
+static void extra_take(struct ext2_mount *em, const uint8_t *sb, const char **why)
+{
+    uint32_t room = em->inode_size - EXT2_GOOD_OLD, min = 0, want = 0;
+
+    if (room == 0) {
+        return;
+    }
+    if (em->ro_compat & EXT2_RO_EXTRA_ISIZE) {
+        min = ext2_le16(sb + 348);
+        want = ext2_le16(sb + 350);
+    }
+    em->new_extra = EXT2_EXTRA_NEW;
+    if (want > em->new_extra && !(want & 3u) && want <= room) {
+        em->new_extra = want;
+    }
+    if ((min & 3u) || min > room) {
+        *why = "the minimum extra inode size does not fit the inode";
+    } else if (min > em->new_extra) {
+        em->new_extra = min;
+    }
+}
+
+/**
+ * Judge the descriptor of group `g`. Its two bitmaps and its inode table must
+ * lie in that group, past its superblock copy and descriptors when it has them,
+ * and apart from each other; that is where `ext2_data_block_ok` looks for them.
+ * Its free counts are against the group's own size, since the last group is
+ * often short. 0, or -EINVAL, logged.
+ */
+static int group_judge(const struct ext2_mount *em, uint32_t g)
+{
+    const uint8_t *gd = em->gd + g * 32;
+    uint32_t bb = ext2_le32(gd + 0), ib = ext2_le32(gd + 4), it = ext2_le32(gd + 8);
+    uint32_t start = em->first_data + g * em->bpg, lo = start, hi = start + em->bpg;
+    uint32_t tables = ext2_inode_table_blocks(em);
+
+    if (hi > em->blocks) {
+        hi = em->blocks;
+    }
+    if (ext2_has_super(em, g)) {
+        lo += 1 + ext2_gd_blocks(em);
+    }
+    if (bb < lo || bb >= hi || ib < lo || ib >= hi || it < lo || tables == 0 ||
+        (uint64_t)it + tables > hi || bb == ib || (bb >= it && bb < it + tables) ||
+        (ib >= it && ib < it + tables)) {
+        klog(KLOG_WARN, "ext2",
+             "refused: group %d: bitmaps at %d and %d, table at %d, "
+             "in blocks %d to %d",
+             (int)g, (int)bb, (int)ib, (int)it, (int)lo, (int)hi);
         return -EINVAL;
     }
-    /* A new large inode covers every extra field, or more where the
-     * superblock wants more; with `extra_isize` every inode has at least
-     * the superblock's minimum. */
-    if (em->inode_size > EXT2_GOOD_OLD) {
-        uint32_t room = em->inode_size - EXT2_GOOD_OLD;
-        uint32_t min = (em->ro_compat & EXT2_RO_EXTRA_ISIZE) ? ext2_le16(sb + 348) : 0;
-        uint32_t want = (em->ro_compat & EXT2_RO_EXTRA_ISIZE) ? ext2_le16(sb + 350) : 0;
+    if (ext2_le16(gd + 12) > hi - start ||
+        ext2_le16(gd + 14) > (g == em->groups - 1 ? em->inodes - g * em->ipg : em->ipg)) {
+        return refuse("group free count");
+    }
+    return 0;
+}
 
-        em->new_extra = EXT2_EXTRA_NEW;
-        if (want > em->new_extra && !(want & 3u) && want <= room) {
-            em->new_extra = want;
-        }
-        if ((min & 3u) || min > room) {
-            readonly_why = "the minimum extra inode size does not fit the inode";
-        } else if (min > em->new_extra) {
-            em->new_extra = min;
-        }
-    }
-    unknown = em->ro_compat & ~(EXT2_RO_SPARSE_SUPER | EXT2_RO_LARGE_FILE | EXT2_RO_EXTRA_ISIZE);
-    if (unknown != 0) {
-        readonly_why = "unknown read-only-compatible feature";
-    } else if (!readonly_why && em->block_size != 4096) {
-        readonly_why = "a block size below 4096 cannot be written in order";
-    }
+/**
+ * Read the group descriptors into `em->gd`, judge each and sum their free
+ * counts. A group count whose descriptor table, 32 bytes a group, would
+ * overflow the size asked of the heap or not fit the volume is refused, since
+ * the product would wrap and the checks after it read past what was allocated.
+ * 0 or -errno.
+ */
+static int groups_read(struct ext2_mount *em)
+{
+    uint32_t g;
+    int rc;
+
     if (em->groups == 0 || em->groups > 0xFFFFFFFFu / 33 || em->blocks <= em->first_data ||
         (em->groups * 32 + em->block_size - 1) / em->block_size > em->blocks - em->first_data - 1) {
         klog(KLOG_WARN, "ext2", "refused: %d groups do not fit a table on %d blocks",
              (int)em->groups, (int)em->blocks);
         return -EINVAL;
     }
+    kfree(em->gd);
     em->gd = kzalloc(em->groups * 33); /* and a byte per group (`bitmap_check`) */
     if (!em->gd) {
         return -ENOMEM;
     }
     rc = ext2_read_bytes(em, READ_QUIET, 0, (uint64_t)(em->first_data + 1) * em->block_size, em->gd,
                          em->groups * 32);
+    em->free_blocks = em->free_inodes = 0;
+    for (g = 0; rc == 0 && g < em->groups; g++) {
+        rc = group_judge(em, g);
+        em->free_blocks += ext2_le16(em->gd + g * 32 + 12);
+        em->free_inodes += ext2_le16(em->gd + g * 32 + 14);
+    }
+    return rc;
+}
+
+/**
+ * Read the superblock and the group descriptors into `em`, for a mount asked
+ * for with `flags`, each field checked before anything uses it. It may be asked
+ * again, after a replay. 0, with a reason for which the volume is only read in
+ * `*why`, or NULL; or -errno, and -EINVAL for what is damaged or not supported,
+ * logged.
+ */
+static int volume_read(struct ext2_mount *em, uint32_t flags, const char **why)
+{
+    uint8_t sb[1024];
+    int rc = ext2_read_bytes(em, READ_QUIET, 0, 1024, sb, sizeof(sb));
+
+    *why = 0;
+    if (rc == 0) {
+        rc = geometry_take(em, sb);
+    }
+    if (rc == 0) {
+        state_take(em, sb);
+        rc = features_judge(em, sb, flags, why);
+    }
+    if (rc == 0) {
+        extra_take(em, sb, why);
+        rc = groups_read(em);
+    }
+    return rc;
+}
+
+/** Whether `a` and `b`, two readings of one volume, have the same sizes, the
+ * same tables and the same blocks for them. */
+static int volume_same(const struct ext2_mount *a, const struct ext2_mount *b)
+{
+    uint32_t g, i;
+
+    if (a->blocks != b->blocks || a->inodes != b->inodes || a->block_size != b->block_size ||
+        a->bpg != b->bpg || a->ipg != b->ipg || a->inode_size != b->inode_size ||
+        a->first_data != b->first_data || a->groups != b->groups || a->log.used != b->log.used) {
+        return 0;
+    }
+    for (g = 0; g < a->groups; g++) {
+        for (i = 0; i < 12; i += 4) {
+            if (ext2_le32(a->gd + g * 32 + i) != ext2_le32(b->gd + g * 32 + i)) {
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+/**
+ * Read again what a volume with a journal has of its state, its features and
+ * its free counts, for a mount that has only read it and is to write: an
+ * `e2fsck` of a root mounted read-only may have changed them. The volume is
+ * read into a record of its own, since readers use the one there is. 0, with a
+ * reason to go on reading only in `*why`, or NULL; -EUCLEAN, logged, for
+ * another volume than the one that was mounted, or one with a journal to
+ * replay, which cannot be done under the nodes in memory; or -errno.
+ */
+static int volume_again(struct ext2_mount *em, const char **why)
+{
+    struct ext2_mount *now = kzalloc(sizeof(*now));
+    int rc;
+
+    if (!now) {
+        return -ENOMEM;
+    }
+    ext2_em_locks_init(now);
+    now->dev = em->dev;
+    now->mnt = em->mnt;
+    now->errors = em->errors;
+    rc = volume_read(now, 0, why);
+    if (rc == 0 && (!volume_same(em, now) || (now->incompat & EXT2_INCOMPAT_RECOVER))) {
+        klog(KLOG_WARN, "ext2", "remount: the volume changed since it was mounted");
+        rc = -EUCLEAN;
+    }
+    if (rc == 0) {
+        em->state = now->state;
+        em->compat = now->compat;
+        em->incompat = now->incompat;
+        em->ro_compat = now->ro_compat;
+        em->free_blocks = now->free_blocks;
+        em->free_inodes = now->free_inodes;
+        k_memcpy(em->gd, now->gd, em->groups * 33);
+    }
+    kfree(now->gd);
+    kfree(now);
+    return rc;
+}
+
+/**
+ * Do about the journal of the volume just read into `em` what Linux does at a
+ * mount asked for with `flags` (`jbd2_mount_choice`): a journal that is not
+ * empty is replayed, for a read-only mount too, and the volume then read again
+ * from the disk alone, since what the cache has of it is older. A journal that
+ * cannot be used is a reason to only read the volume, in `*why`, unless it
+ * holds changes that the volume lacks. 0; -EROFS, logged, for one to replay on
+ * a device that takes no write; or -errno.
+ */
+static int journal_mount(struct ext2_mount *em, uint32_t flags, const char **why)
+{
+    int how = jbd2_mount_choice((em->incompat & EXT2_INCOMPAT_RECOVER) != 0,
+                                (flags & VFS_MS_RDONLY) || *why,
+                                (em->dev->flags & BLOCK_READ_ONLY) != 0, 0);
+    int rc, given;
+
+    if (how == -EROFS) {
+        klog(KLOG_WARN, "ext2",
+             "refused: a journal to replay on a device that takes no write: try ro,noload");
+    }
+    if (how <= 0) {
+        return how;
+    }
+    rc = ext2_log_load(em, how);
+    if (how != JBD2_REPLAY) {
+        *why = rc != 0 ? "its journal cannot be used" : *why;
+        return rc == -ENOMEM ? rc : 0;
+    }
     if (rc != 0) {
         return rc;
     }
-    em->free_blocks = 0;
-    em->free_inodes = 0;
-    for (g = 0; g < em->groups; g++) {
-        const uint8_t *gd = em->gd + g * 32;
-        uint32_t bb = ext2_le32(gd + 0), ib = ext2_le32(gd + 4), it = ext2_le32(gd + 8);
-        uint32_t lo = em->first_data + g * em->bpg;
-        uint32_t hi = lo + em->bpg;
-        uint32_t tables = ext2_inode_table_blocks(em);
-
-        if (hi > em->blocks) {
-            hi = em->blocks;
-        }
-        if (ext2_has_super(em, g)) {
-            lo += 1 + ext2_gd_blocks(em);
-        }
-        if (bb < lo || bb >= hi || ib < lo || ib >= hi || it < lo || tables == 0 ||
-            (uint64_t)it + tables > hi || bb == ib || (bb >= it && bb < it + tables) ||
-            (ib >= it && ib < it + tables)) {
-            klog(KLOG_WARN, "ext2",
-                 "refused: group %d: bitmaps at %d and %d, table at %d, "
-                 "in blocks %d to %d",
-                 (int)g, (int)bb, (int)ib, (int)it, (int)lo, (int)hi);
-            return -EINVAL;
-        }
-        /* Against the group's own size: the last group is often short. */
-        if (ext2_le16(gd + 12) > hi - (em->first_data + g * em->bpg) ||
-            ext2_le16(gd + 14) > (g == em->groups - 1 ? em->inodes - g * em->ipg : em->ipg)) {
-            return refuse("group free count");
-        }
-        em->free_blocks += ext2_le16(gd + 12);
-        em->free_inodes += ext2_le16(gd + 14);
+    given = bcache_drop(em->dev);
+    if (given != 0) {
+        klog(KLOG_WARN, "ext2", "journal: %d blocks another wrote during the replay are lost",
+             given);
     }
+    return volume_read(em, flags, why);
+}
+
+/** Log a volume whose superblock asks for another order of its files' data than
+ * the one there is: Linux takes the default mode of tune2fs(8) from it. */
+static void data_mode_note(struct ext2_mount *em)
+{
+    struct ext2_meta m;
+    uint8_t *sb;
+    uint32_t mode;
+
+    if (ext2_super_get(em, META_READ, &m, &sb) != 0) {
+        return;
+    }
+    mode = ext2_le32(sb + 256) & 0x60u; /* s_default_mount_opts, EXT4_DEFM_JMODE */
+    (void)ext2_meta_put(&m, 0);
+    if (mode == 0x20u || mode == 0x60u) {
+        klog(KLOG_INFO, "ext2", "the superblock asks for data=%s: mounted data=ordered",
+             mode == 0x20u ? "journal" : "writeback");
+    }
+}
+
+/**
+ * Bring a volume with a journal, which `ext2_log_load` has made empty where
+ * that was due, to the mode it is mounted in: with `writable` the journal
+ * opened, the orphans ended and the marks set (`ext2_log_begin`), and else,
+ * after a replay, the marks cleared. The volume is not checked, since a replay
+ * leaves it whole. One with an error is written all the same, as in Linux, and
+ * one whose valid bit is clear, which a journal never needs, is left to
+ * `e2fsck`. No writer is in. 0 for a mount that may write now; 1 for one that
+ * only reads, with a reason in `*why` when it was to write; or -errno.
+ */
+static int mode_logged(struct ext2_mount *em, int writable, const char **why)
+{
+    int rc = 1, left;
+
+    data_mode_note(em);
+    if ((em->state & EXT2_ERROR_FS) || em->log.error != 0) {
+        klog(KLOG_WARN, "ext2", "the volume has errors: run e2fsck");
+    }
+    if (writable && !(em->state & EXT2_VALID_FS)) {
+        *why = "it was not unmounted before it had its journal: run e2fsck";
+    } else if (writable) {
+        em->opening = 1;
+        rc = ext2_log_begin(em, why);
+        em->opening = 0;
+    }
+    if (rc > 0 && (em->incompat & EXT2_INCOMPAT_RECOVER)) {
+        left = ext2_log_leave(em);
+        rc = left != 0 ? left : rc;
+    }
+    return rc;
+}
+
+/** `mode_logged` for a volume without a journal: with `writable` one not
+ * cleanly unmounted is checked, and unless that stops (`ext2_check_volume`) the
+ * batch set up. The same answers. */
+static int mode_plain(struct ext2_mount *em, int writable)
+{
+    int rc = writable ? 0 : 1;
+
+    if (writable && (!(em->state & EXT2_VALID_FS) || (em->state & EXT2_ERROR_FS))) {
+        rc = ext2_check_volume(em);
+    }
+    if (rc == 0) {
+        rc = ext2_writeback_init(em);
+        em->valid_cleared = rc == 0;
+    }
+    return rc;
+}
+
+/**
+ * Set the mode of the mount `mnt` of `em`, asked for with `flags`, once the
+ * volume is read: read-only when `flags` or the volume ask it, the latter by
+ * the reason `why`, which is logged, or when its opening finds a reason, and
+ * writable otherwise. A mount the driver makes read-only has VFS_MS_RDONLY
+ * set in `mnt->flags`. 0 or -errno.
+ */
+static int mount_mode(struct ext2_mount *em, struct vfs_mount *mnt, uint32_t flags, const char *why)
+{
+    int writable = !why && !(flags & VFS_MS_RDONLY);
+    int rc;
+
+    em->readonly_why = why;
+    rc = em->log.used ? mode_logged(em, writable, &why) : mode_plain(em, writable);
+    if (rc < 0) {
+        return rc;
+    }
+    em->mode = rc == 0 ? EXT2_MODE_RW : EXT2_MODE_RO;
+    if (why) {
+        klog(KLOG_WARN, "ext2", "mounted read-only: %s", why);
+    }
+    if (rc != 0) {
+        mnt->flags |= VFS_MS_RDONLY;
+    }
+    return 0;
+}
+
+/**
+ * The constructor's work on the record `em`, which `ext2_mount` frees, with all
+ * it has, when this fails: the volume read and checked (`volume_read`), its
+ * journal replayed where that is due (`journal_mount`), the root inode loaded,
+ * and the mode set, for a writable mount with the check of a volume not cleanly
+ * unmounted or the opening of its journal (`mount_mode`). Returns 0 with
+ * `mnt->priv` and `mnt->root` set and the record `ext2: mounted: ...`, or the
+ * errors `vfs_ext2_type` lists in ext2.h.
+ */
+static int ext2_mount_on(struct ext2_mount *em, struct vfs_mount *mnt, block_device_t *dev,
+                         uint32_t flags)
+{
+    const char *why;
+    struct ext2_node *root;
+    int rc;
+
+    em->dev = dev;
+    em->mnt = mnt;
+    em->next_generation = ext2_now_seconds() << 8;
+    if (dev->flags & BLOCK_READ_ONLY) {
+        flags |= VFS_MS_RDONLY;
+    }
+    rc = volume_read(em, flags, &why);
+    if (rc == 0 && em->log.used) {
+        rc = journal_mount(em, flags, &why);
+    }
+    if (rc != 0) {
+        return rc;
+    }
+    mnt->max_bytes = em->file_limit;
+    em->alloc_hint = em->first_data;
     root = ext2_node_for(em, EXT2_ROOT_INO, &rc);
     if (!root) {
         return rc == -ESTALE ? refuse("the root inode is freed") : rc;
@@ -1190,21 +1693,13 @@ static int ext2_mount_on(struct ext2_mount *em, struct vfs_mount *mnt, block_dev
         ext2_node_drop(em, root); /* not ext2_put: the mount is not on `mnt` yet */
         return refuse("root inode");
     }
-    rc = mount_mode(em, mnt, flags, readonly_why);
+    mnt->priv = em; /* the last put of an orphan asks for it */
+    rc = mount_mode(em, mnt, flags, why);
     if (rc != 0) {
+        mnt->priv = 0;
         ext2_node_drop(em, root);
         return rc;
     }
-    em->alloc_hint = em->first_data;
-    if (em->mode == EXT2_MODE_RW) {
-        rc = ext2_writeback_init(em);
-        if (rc != 0) {
-            ext2_node_drop(em, root);
-            return rc;
-        }
-        em->valid_cleared = 1;
-    }
-    mnt->priv = em;
     mnt->root = root;
     mnt->sb_renames = em->journal ? VFS_RENAMES_WHOLE : VFS_RENAMES_PLAIN;
     klog(KLOG_INFO, "ext2", "mounted: %d blocks of %d, %d inodes, %d groups%s", (int)em->blocks,
@@ -1213,7 +1708,7 @@ static int ext2_mount_on(struct ext2_mount *em, struct vfs_mount *mnt, block_dev
     return 0;
 }
 
-/** Emit the active ext2 error policy. */
+/** Emit the active error policy, and `norecovery`, as Linux names `noload`. */
 static void ext2_options(const struct vfs_mount *mnt, vfs_option_emit emit, void *out)
 {
     const struct ext2_mount *em = mnt->priv;
@@ -1225,15 +1720,20 @@ static void ext2_options(const struct vfs_mount *mnt, vfs_option_emit emit, void
     } else if (em->disk_errors != EXT2_ERRORS_RO) {
         emit(out, "errors=remount-ro", 0, VFS_OPT_WORD);
     }
+    if (em->log.noload) {
+        emit(out, "norecovery", 0, VFS_OPT_WORD);
+    }
 }
 
-/** The constructor of `vfs_ext2_type`, whose contract is in ext2.h: the
- * record from the heap, its policy set by `errors=` of `options` when they
- * have it (`errors_option`), given to `ext2_mount_on` and freed, with its
- * nodes, batch and descriptors, when that fails. */
+/** The constructor of `vfs_ext2_type`, `vfs_ext3_type` and `vfs_ext4_type`,
+ * whose contract is in ext2.h: the record from the heap, with what `options`
+ * say (`options_read`), given to `ext2_mount_on` and freed with all it has when
+ * that fails. The orders the cache keeps between the blocks of a volume are for
+ * one without a journal, whose commits are whole or absent. */
 int ext2_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags, const char *options)
 {
     struct ext2_mount *em = kzalloc(sizeof(*em));
+    struct ext2_asked asked;
     int rc;
 
     if (!em) {
@@ -1243,21 +1743,22 @@ int ext2_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags, const
     em->lockdep_depth = block_depth(dev);
 #endif
     ext2_em_locks_init(em);
-    rc = errors_option(options, &em->errors);
+    em->dev = dev;
+    em->mnt = mnt;
+    rc = options_read(options, &asked);
     if (rc == 0) {
+        em->errors = asked.errors;
+        em->log.noload = asked.noload;
         rc = ext2_mount_on(em, mnt, dev, flags);
     }
     if (rc != 0) {
-        ext2_nodes_free(em);
-        ext2_writeback_free(em->wb);
-        kfree(em->gd);
-        kfree(em);
+        record_free(em);
     } else {
         mnt->show_options = ext2_options;
         /* A rename's or a removal's write of its directory waits for the
          * disk with the directories locked; no other walk waits for it. */
         mnt->names_after_call = 1;
-        if (em->block_size == BCACHE_BLOCK_BYTES) {
+        if (em->block_size == BCACHE_BLOCK_BYTES && !em->log.used) {
             bcache_sync_last(dev, block_in_table, table_names, em);
             bcache_sync_owners(dev, table_owners);
             bcache_sync_slots(dev, em->inode_size);
