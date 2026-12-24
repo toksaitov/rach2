@@ -347,13 +347,6 @@ static int type_unlocked(const struct vfs_type *t)
     (void)t;
     return 0;
 }
-/** Every bind holds its root itself. */
-static int base_keeps(const struct vfs_mount *m, const void *node)
-{
-    (void)m;
-    (void)node;
-    return 0;
-}
 /** Count the namespace lock taken. */
 static void vfs_ns_lock(struct vfs_mount *m)
 {

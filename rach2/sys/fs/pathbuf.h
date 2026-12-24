@@ -147,8 +147,7 @@ int proc_root_name_of(const struct process *p, char *buf, uint32_t cap);
  * `proc_dir_of` with a hold on the node and a count on the mount, taken under
  * the two locks, as Linux's get_task_root and get_task_pwd take a reference
  * to the path (fs/proc/base.c). The caller gives a pair whose mount is not
- * NULL back with `vfs_desc_close`. The big lock is taken where the node's hold
- * needs it (`vfs_try_hold`), so no spinlock may be held.
+ * NULL back with `vfs_desc_close`.
  */
 int proc_dir_hold(const struct process *p, int root, struct vfs_ref *out);
 
