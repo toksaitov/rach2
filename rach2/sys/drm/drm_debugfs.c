@@ -654,6 +654,7 @@ static int32_t crc_control_show(void *data, char *buf, uint32_t cap)
 {
     struct drm_crtc *crtc = (struct drm_crtc *)data;
     const char *const *sources;
+    char chosen[sizeof(crtc->crc.source)];
     uint32_t count = 0, values, i;
     struct emit e;
 
@@ -663,9 +664,10 @@ static int32_t crc_control_show(void *data, char *buf, uint32_t cap)
     if (!crtc->funcs || !crtc->funcs->get_crc_sources) {
         return 0;
     }
+    drm_crtc_crc_source(crtc, chosen);
     sources = crtc->funcs->get_crc_sources(crtc, &count);
     if (count == 0 || !sources) {
-        emit_str(&e, crtc->crc.source);
+        emit_str(&e, chosen);
         emit_str(&e, "*\n");
         return emit_end(&e);
     }
@@ -673,7 +675,7 @@ static int32_t crc_control_show(void *data, char *buf, uint32_t cap)
         if (crtc->funcs->verify_crc_source &&
             crtc->funcs->verify_crc_source(crtc, sources[i], &values) == 0) {
             emit_str(&e, sources[i]);
-            emit_str(&e, same(sources[i], crtc->crc.source) ? "*\n" : "\n");
+            emit_str(&e, same(sources[i], chosen) ? "*\n" : "\n");
         }
     }
     return emit_end(&e);
