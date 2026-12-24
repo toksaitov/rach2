@@ -40,9 +40,9 @@
  * wakes its wait, which discards it before it sleeps again; the discard
  * rearms the process's timers under timerfd's lock, while another
  * processor's timer interrupt posts the timer's SIGUSR1. A wait that
- * discarded the signal under the signal lock without the big lock met the
- * post, which holds the timer lock and takes the signal lock, and the two
- * processors spun for ever; the run's own bound reports such a hang.
+ * discarded the signal under the signal lock alone met the post, which holds
+ * the timer lock and takes the signal lock, and the two processors spun for
+ * ever; the run's own bound reports such a hang.
  *
  * Fourth, with SIGALRM blocked, the real-time timer is set STOP_ROUNDS times
  * to a random time of up to STOP_US microseconds and stopped at another of up

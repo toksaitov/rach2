@@ -220,26 +220,6 @@ static const struct row rows[] = {
     {"getcwd reports /vp/d", "getcwd", 0},
     {"a relative open in the working directory", "relative-open", 0},
     {"chdir back to the root", "relative-open", 0},
-    {"chdir to /vp/d for the lock rows", "cwd-unlocked", STATFS_MAGIC_EXT2},
-    {"read /sys/kernel/debug/bkl/calls", "cwd-unlocked", STATFS_MAGIC_EXT2},
-    {"fstatat of a name relative to the working directory", "cwd-unlocked", STATFS_MAGIC_EXT2},
-    {"a name relative to the working directory takes no hold of the big lock", "cwd-unlocked",
-     STATFS_MAGIC_EXT2},
-    {"mount a tmpfs elsewhere", "cwd-unlocked", STATFS_MAGIC_EXT2},
-    {"the relative names after a mount take no hold of the big lock", "cwd-unlocked",
-     STATFS_MAGIC_EXT2},
-    {"unmount the tmpfs elsewhere", "cwd-unlocked", STATFS_MAGIC_EXT2},
-    {"chdir back to the root after the lock rows", "cwd-unlocked", STATFS_MAGIC_EXT2},
-    {"make, link, rename and remove names for the lock row", "names-unlocked", STATFS_MAGIC_EXT2},
-    {"an open that makes its file takes no hold of the big lock", "names-unlocked",
-     STATFS_MAGIC_EXT2},
-    {"the close of a new file takes no hold of the big lock", "names-unlocked", STATFS_MAGIC_EXT2},
-    {"a link takes no hold of the big lock", "names-unlocked", STATFS_MAGIC_EXT2},
-    {"a rename of a file takes no hold of the big lock", "names-unlocked", STATFS_MAGIC_EXT2},
-    {"a symlink takes no hold of the big lock", "names-unlocked", STATFS_MAGIC_EXT2},
-    {"a mkdir takes no hold of the big lock", "names-unlocked", STATFS_MAGIC_EXT2},
-    {"an unlink of one of two names takes no hold of the big lock", "names-unlocked",
-     STATFS_MAGIC_EXT2},
     {"the files of the shared-record rows", "unlocked-shared", STATFS_MAGIC_EXT2},
     {"the child of the shared-record rows", "unlocked-shared", STATFS_MAGIC_EXT2},
     {"arm the walk gate", "unlocked-shared", STATFS_MAGIC_EXT2},
@@ -247,13 +227,13 @@ static const struct row rows[] = {
     {"the child's walk stops at the walk gate", "unlocked-shared", STATFS_MAGIC_EXT2},
     {"chroot while the child's walk is stopped", "unlocked-shared", STATFS_MAGIC_EXT2},
     {"release the walk gate", "unlocked-shared", STATFS_MAGIC_EXT2},
-    {"a walk without the big lock that a chroot of a thread sharing the record came between "
-     "goes again in the new root",
+    {"a cached walk that a chroot of a thread sharing the record came between goes again in the "
+     "new root",
      "unlocked-shared", STATFS_MAGIC_EXT2},
     {"back to the old root after the shared-record chroot", "unlocked-shared", STATFS_MAGIC_EXT2},
     {"chdir while the child's walk is stopped", "unlocked-shared", STATFS_MAGIC_EXT2},
-    {"a walk without the big lock that a chdir of a thread sharing the record came between "
-     "goes again from the new directory",
+    {"a cached walk that a chdir of a thread sharing the record came between goes again from the "
+     "new directory",
      "unlocked-shared", STATFS_MAGIC_EXT2},
     {"the walk gate counts the one walk given up", "unlocked-shared", STATFS_MAGIC_EXT2},
     {"stop the walk gate", "unlocked-shared", STATFS_MAGIC_EXT2},
@@ -274,16 +254,14 @@ static const struct row rows[] = {
      "again in the new root",
      "shared-points", STATFS_MAGIC_EXT2},
     {"a change elsewhere while the child's walk is stopped", "shared-links", STATFS_MAGIC_EXT2},
-    {"a walk of 40 links that the walk without the big lock gives up reaches its "
-     "file",
-     "shared-links", STATFS_MAGIC_EXT2},
-    {"a walk of 41 links that the walk without the big lock gives up is ELOOP", "shared-links",
+    {"a walk of 40 links that the cached walk gives up reaches its file", "shared-links",
      STATFS_MAGIC_EXT2},
-    {"a walk of 40 links, a jump through /proc among them, that the walk without the big lock "
-     "gives up reaches its file",
+    {"a walk of 41 links that the cached walk gives up is ELOOP", "shared-links",
+     STATFS_MAGIC_EXT2},
+    {"a walk of 40 links, a jump through /proc among them, that the cached walk gives up reaches "
+     "its file",
      "shared-links", STATFS_MAGIC_EXT2},
-    {"a walk of 41 links, a jump through /proc among them, that the walk without the big lock "
-     "gives up is ELOOP",
+    {"a walk of 41 links, a jump through /proc among them, that the cached walk gives up is ELOOP",
      "shared-links", STATFS_MAGIC_EXT2},
     {"remove the files of the shared-record rows", "shared-links", STATFS_MAGIC_EXT2},
     {"a handle of an unlinked ext2 file whose inode a new file took is ESTALE", "handle-ext2",
@@ -302,15 +280,14 @@ static const struct row rows[] = {
      "walk-restart", STATFS_MAGIC_EXT2},
     {"an unlink that a rename came between after its walk runs again and removes the new name",
      "walk-handoff", STATFS_MAGIC_EXT2},
-    {"a walk without the big lock of a cached name finishes there", "walk-width",
+    {"a cached walk of a cached name finishes there", "walk-width", STATFS_MAGIC_EXT2},
+    {"a cached walk under which the sequence moved by 2^32 goes again as a full walk", "walk-width",
      STATFS_MAGIC_EXT2},
-    {"a walk without the big lock under which the sequence moved by 2^32 goes again under the "
-     "big lock",
-     "walk-width", STATFS_MAGIC_EXT2},
     {"a walk waits while one of two overlapping changes is under way and goes on once both end",
      "walk-overlap", STATFS_MAGIC_EXT2},
     {"a hand-back at the root of /proc that uses up nothing is EIO once", "walk-fault",
      STATFS_MAGIC_EXT2},
+    {"a lookup that reads the disk finishes in the cached walk", "walk-cold", STATFS_MAGIC_EXT2},
     {"a lookup that reads the disk, which a rename comes between while it loads the inode, opens "
      "the new name's file",
      "walk-cold", STATFS_MAGIC_EXT2},
@@ -377,12 +354,6 @@ static const struct row rows[] = {
 /* The root magic once `root_magic` has read it, and 0 before. */
 static unsigned root_seen;
 
-/* Whether the working directory's lock rows count the big lock's holds
- * (`cwd_unlocked_rows`): on an ext2 root, but not for an i386 probe on the
- * x86-64 kernel, whose fstatat64 runs under the big lock by the i386 table.
- * `start` sets it, with the branch it reports. */
-static int locks_counted;
-
 /** Whether the strings `a` and `b` are equal. */
 static int same(const char *a, const char *b)
 {
@@ -412,7 +383,6 @@ static void report_rows(const char *why)
     }
     for (i = 0; i < NROWS; i++) {
         if ((rows[i].root != 0 && rows[i].root != root_seen) ||
-            (!locks_counted && same(rows[i].id, "cwd-unlocked")) ||
             (last != 0 && same(last, rows[i].id))) {
             continue;
         }
@@ -523,209 +493,6 @@ static unsigned st_field(int off)
 
     __builtin_memcpy(&v, stbuf + off, 4);
     return v;
-}
-
-/* The fstatat calls of each round of `cwd_unlocked_rows`. */
-#define CWD_ROUNDS 64
-
-/** The holds of the big lock that system call `nr` began, by its line
- * "syscall NR calls wall_us holds ..." in debugfs's bkl/calls, 0 when it has
- * none. */
-static unsigned call_holds(int nr)
-{
-    static char text[16384];
-    char want[16] = "syscall ";
-    int fd = syscall3(SYS_OPEN, (long)"/sys/kernel/debug/bkl/calls", O_RDONLY, 0);
-    int n, got = 0, i, k = 8, field;
-    const char *p;
-    unsigned value = 0;
-
-    if (fd < 0) {
-        fail("read /sys/kernel/debug/bkl/calls");
-    }
-    do {
-        n = syscall3(SYS_READ, fd, (long)(text + got), (int)sizeof(text) - 1 - got);
-        got += n > 0 ? n : 0;
-    } while (n > 0 && got < (int)sizeof(text) - 1);
-    syscall1(SYS_CLOSE, fd);
-    if (n < 0 || got == (int)sizeof(text) - 1) {
-        fail("read /sys/kernel/debug/bkl/calls");
-    }
-    text[got] = '\0';
-    if (nr >= 100) {
-        want[k++] = (char)('0' + nr / 100);
-    }
-    if (nr >= 10) {
-        want[k++] = (char)('0' + nr / 10 % 10);
-    }
-    want[k++] = (char)('0' + nr % 10);
-    want[k++] = ' ';
-    want[k] = '\0';
-    for (p = text; *p; p++) {
-        for (i = 0; want[i] && p[i] == want[i]; i++) {
-        }
-        if (!want[i] && (p == text || p[-1] == '\n')) {
-            break;
-        }
-    }
-    if (!*p) {
-        return 0;
-    }
-    p += k;
-    for (field = 0; field < 3; field++) {
-        if (*p < '0' || *p > '9') {
-            fail("read /sys/kernel/debug/bkl/calls");
-        }
-        value = 0;
-        while (*p >= '0' && *p <= '9') {
-            value = value * 10 + (unsigned)(*p++ - '0');
-        }
-        while (*p == ' ') {
-            p++;
-        }
-    }
-    return value;
-}
-
-/** `rounds` fstatat calls of the name f relative to the working directory,
- * failing at the first that does not answer 0. */
-static void stat_relative(int rounds)
-{
-    int i;
-
-    for (i = 0; i < rounds; i++) {
-        if (syscall4(SYS_FSTATAT, AT_FDCWD, (long)"f", (long)stbuf, 0) != 0) {
-            fail("fstatat of a name relative to the working directory");
-        }
-    }
-}
-
-/** Undo what `cwd_unlocked_rows` made, for `fail`: the tmpfs on /vp/m, its
- * directory and the working directory. */
-static void cwd_unlocked_undo(void)
-{
-    syscall2(SYS_UMOUNT2, (long)"/vp/m", MNT_DETACH);
-    syscall1(SYS_RMDIR, (long)"/vp/m");
-    syscall1(SYS_CHDIR, (long)"/");
-}
-
-/**
- * On an ext2 root, whose names the name cache keeps, a name relative to the
- * working directory /vp/d takes no hold of the big lock, by bkl/calls's
- * count for fstatat: its walk starts at the directory the process holds and
- * the cache finishes it without the lock. A tmpfs mounted on /vp/m moves the
- * walk sequence, and the names after it take no hold either, since a walk
- * from a held directory has no path above it to check. A root of another
- * type, `magic`, has no such rows, and neither has a probe whose holds are
- * not counted (`locks_counted`). A failure undoes what the rows made
- * (`cwd_unlocked_undo`).
- */
-static void cwd_unlocked_rows(unsigned magic)
-{
-    unsigned before, after;
-
-    if (magic != STATFS_MAGIC_EXT2 || !locks_counted) {
-        return;
-    }
-    fail_undo = cwd_unlocked_undo;
-    if (syscall1(SYS_CHDIR, (long)"/vp/d") != 0) {
-        fail("chdir to /vp/d for the lock rows");
-    }
-    stat_relative(1);
-    before = call_holds(SYS_FSTATAT);
-    stat_relative(CWD_ROUNDS);
-    after = call_holds(SYS_FSTATAT);
-    if (after != before) {
-        fail("a name relative to the working directory takes no hold of the big lock");
-    }
-    if (syscall2(SYS_MKDIR, (long)"/vp/m", 0755) != 0 ||
-        syscall5(SYS_MOUNT, (long)"none", (long)"/vp/m", (long)"tmpfs", 0, 0) != 0) {
-        fail("mount a tmpfs elsewhere");
-    }
-    before = call_holds(SYS_FSTATAT);
-    stat_relative(CWD_ROUNDS);
-    after = call_holds(SYS_FSTATAT);
-    if (after != before) {
-        fail("the relative names after a mount take no hold of the big lock");
-    }
-    if (syscall2(SYS_UMOUNT2, (long)"/vp/m", 0) != 0 || syscall1(SYS_RMDIR, (long)"/vp/m") != 0) {
-        fail("unmount the tmpfs elsewhere");
-    }
-    if (syscall1(SYS_CHDIR, (long)"/") != 0) {
-        fail("chdir back to the root after the lock rows");
-    }
-    fail_undo = 0;
-}
-
-/* The rounds of `names_change_round` that `names_unlocked_row` counts for
- * each call. */
-#define NAMES_ROUNDS 4
-
-/** Make a file n in the working directory /vp/d, link it to l, rename it to r,
- * link to that by the symbolic link s, make the directory k, and remove them
- * all, or fail: l, one of the file's two names, by unlink, and the last names
- * by unlinkat, whose holds are counted apart. */
-static void names_change_round(void)
-{
-    int fd = syscall3(SYS_OPEN, (long)"n", O_WRONLY | O_CREAT | O_EXCL, 0644);
-
-    if (fd < 0 || syscall1(SYS_CLOSE, fd) != 0 || syscall2(SYS_LINK, (long)"n", (long)"l") != 0 ||
-        syscall2(SYS_RENAME, (long)"n", (long)"r") != 0 ||
-        syscall2(SYS_SYMLINK, (long)"r", (long)"s") != 0 ||
-        syscall2(SYS_MKDIR, (long)"k", 0755) != 0 || syscall1(SYS_UNLINK, (long)"l") != 0 ||
-        syscall3(SYS_UNLINKAT, AT_FDCWD, (long)"s", 0) != 0 ||
-        syscall3(SYS_UNLINKAT, AT_FDCWD, (long)"r", 0) != 0 ||
-        syscall1(SYS_RMDIR, (long)"k") != 0) {
-        fail("make, link, rename and remove names for the lock row");
-    }
-}
-
-/**
- * On an ext2 root an open that makes its file, a link, a rename of a file, a
- * symlink, a mkdir and an unlink of one of a file's names take no hold of the
- * big lock, by bkl/calls's counts, once a round has brought the directory
- * into the name cache. A reading of the counts is an open and a close under
- * the lock itself, so what two readings with nothing between them differ by
- * is what one adds. An rmdir takes the lock, for its look at the processes'
- * roots, and the unlink of a last name may, for the pages a shared mapping
- * left (`ext2_put`); neither is judged. The conditions are
- * `cwd_unlocked_rows`'s.
- */
-static void names_unlocked_row(unsigned magic)
-{
-    static const struct {
-        int nr;
-        const char *why;
-    } calls[] = {{SYS_OPEN, "an open that makes its file takes no hold of the big lock"},
-                 {SYS_CLOSE, "the close of a new file takes no hold of the big lock"},
-                 {SYS_LINK, "a link takes no hold of the big lock"},
-                 {SYS_RENAME, "a rename of a file takes no hold of the big lock"},
-                 {SYS_SYMLINK, "a symlink takes no hold of the big lock"},
-                 {SYS_MKDIR, "a mkdir takes no hold of the big lock"},
-                 {SYS_UNLINK, "an unlink of one of two names takes no hold of the big lock"}};
-    unsigned first, before, i;
-    int k;
-
-    if (magic != STATFS_MAGIC_EXT2 || !locks_counted) {
-        return;
-    }
-    if (syscall1(SYS_CHDIR, (long)"/vp/d") != 0) {
-        fail("make, link, rename and remove names for the lock row");
-    }
-    names_change_round();
-    for (i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
-        first = call_holds(calls[i].nr);
-        before = call_holds(calls[i].nr);
-        for (k = 0; k < NAMES_ROUNDS; k++) {
-            names_change_round();
-        }
-        if (call_holds(calls[i].nr) - before != before - first) {
-            fail(calls[i].why);
-        }
-    }
-    if (syscall1(SYS_CHDIR, (long)"/") != 0) {
-        fail("make, link, rename and remove names for the lock row");
-    }
 }
 
 /* The walk gate of debugfs (debugfs.5), which stops a chosen thread at a
@@ -920,14 +687,13 @@ static void shared_file(const char *path, const char *text, int n, const char *w
 
 static unsigned shared_ino;     /* the inode the child must open */
 static const char *shared_path; /* the path the child opens */
-static int shared_cached = -1;  /* the links the walk without the big lock
-                                   must follow, or -1 for any */
+static int shared_cached = -1;  /* the links the cached walk must follow, or -1 for any */
 
 /** The child of a shared-record row: on its go from `in`, open `shared_path`
  * relative to the working directory, with O_CREAT and O_DIRECT when `full`,
- * which are made under the big lock whatever the name cache has, and exit with
- * the count it reads, 97 for ELOOP, 98 for a file other than `shared_ino`, or
- * 100 and more. */
+ * which a full walk makes whatever the name cache has, and exit with the count
+ * it reads, 97 for ELOOP, 98 for a file other than `shared_ino`, or 100 and
+ * more. */
 static void shared_child_run(int in, int full)
 {
     char byte, got[8];
@@ -976,15 +742,14 @@ static int shared_change(int change)
 
 /**
  * Run one shared-record row: a child that shares the working directory and the
- * root (CLONE_FS) opens `shared_path` from the working directory /vp/s/a,
- * under the big lock when `full`; the walk gate stops the child at `event`;
- * the parent makes the change `change` (`shared_change`) and lets the walk go
- * on. The child must exit with `want`, a count of bytes it read from
- * `shared_ino` or 97 for ELOOP, and the gate must count the walk's restart,
- * for `count` "restart", or the one walk without the big lock given up, for
- * "miss", and the links that walk followed, when `shared_cached` is not -1;
- * else the row fails `why`. Returns with the root and the working directory
- * /vp/s/a as before.
+ * root (CLONE_FS) opens `shared_path` from the working directory /vp/s/a, by a
+ * full walk when `full`; the walk gate stops the child at `event`; the parent
+ * makes the change `change` (`shared_change`) and lets the walk go on. The
+ * child must exit with `want`, a count of bytes it read from `shared_ino` or 97
+ * for ELOOP, and the gate must count the walk's restart, for `count` "restart",
+ * or the one cached walk given up, for "miss", and the links that walk
+ * followed, when `shared_cached` is not -1; else the row fails `why`. Returns
+ * with the root and the working directory /vp/s/a as before.
  */
 static void shared_run(const char *event, int full, int change, int want, const char *count,
                        const char *why)
@@ -1051,24 +816,23 @@ static void shared_run(const char *event, int full, int change, int want, const 
 
 /**
  * One shared-record row: the walk gate stops the child's walk of f where it
- * has taken its start and the walk sequence, the walk without the big lock
- * (`unlocked`), or with `full` the walk under it of g, which only /vp/s/b
- * holds, for an open that would make g (`full`); the parent chroots to
- * /vp/s/b, which moves the shared working directory there too, or with `cd`
- * changes to it. The walk goes again from the new directory, whose f or g
- * holds 3 bytes and is the file the child must open, by its inode: under the
- * big lock, and the gate counts that one walk given up, or for the walk under
- * it from its start, and the gate counts the restart. Read past the change,
- * the old directory's pair would give f's 2 bytes, or make an empty g of
- * another inode.
+ * has taken its start and the walk sequence, the cached walk (`unlocked`), or
+ * with `full` the full walk of g, which only /vp/s/b holds, for an open that
+ * would make g (`full`); the parent chroots to /vp/s/b, which moves the shared
+ * working directory there too, or with `cd` changes to it. The walk goes again
+ * from the new directory, whose f or g holds 3 bytes and is the file the child
+ * must open, by its inode: as a full walk, and the gate counts the one walk
+ * given up, or for the full walk from its start, and the gate counts the
+ * restart. Read past the change, the old directory's pair would give f's 2
+ * bytes, or make an empty g of another inode.
  */
 static void shared_row(int cd, int full)
 {
     static const char *const whys[4] = {
-        "a walk without the big lock that a chroot of a thread sharing the record came between "
-        "goes again in the new root",
-        "a walk without the big lock that a chdir of a thread sharing the record came between "
-        "goes again from the new directory",
+        "a cached walk that a chroot of a thread sharing the record came between goes again in "
+        "the new root",
+        "a cached walk that a chdir of a thread sharing the record came between goes again from "
+        "the new directory",
         "a walk that a chroot of a thread sharing the record came between starts again in "
         "the new root",
         "a walk that a chdir of a thread sharing the record came between starts again from "
@@ -1084,16 +848,16 @@ static void shared_row(int cd, int full)
 }
 
 /**
- * The shared-record rows at the later points of a walk that may take the big
- * lock: a chroot to /vp/s/b by the thread sharing the record, while the walk
- * gate holds the child's walk at a `..` (`dotdot`), of ../b/f, after it has
- * read the absolute link l (`follow`), and at its end before its last check
- * (`done`), of g, sends the walk round from its start, in the new root and
- * from the new working directory, its root: ../b/f and l, which is /vp/s/b/l
- * there, a link to /b/f, then reach /vp/s/b/b/f, 4 bytes, and g reaches
- * /vp/s/b/g, 3 bytes. Each is the walk of an open that would make its file.
- * Read on from the old root and directory, the first would reach /vp/s/b/f, 3
- * bytes, and the others would make an empty /vp/s/b/b/g and /vp/s/a/g.
+ * The shared-record rows at the later points of a full walk: a chroot to
+ * /vp/s/b by the thread sharing the record, while the walk gate holds the
+ * child's walk at a `..` (`dotdot`), of ../b/f, after it has read the absolute
+ * link l (`follow`), and at its end before its last check (`done`), of g, sends
+ * the walk round from its start, in the new root and from the new working
+ * directory, its root: ../b/f and l, which is /vp/s/b/l there, a link to /b/f,
+ * then reach /vp/s/b/b/f, 4 bytes, and g reaches /vp/s/b/g, 3 bytes. Each is
+ * the walk of an open that would make its file. Read on from the old root and
+ * directory, the first would reach /vp/s/b/f, 3 bytes, and the others would
+ * make an empty /vp/s/b/b/g and /vp/s/a/g.
  */
 static void shared_point_rows(void)
 {
@@ -1129,8 +893,8 @@ static void shared_point_rows(void)
 }
 
 /** Make the link `path` to `target`, in the working directory /vp/s/a, and
- * walk it once, so that the names and targets of its chain are in memory
- * for the walk without the big lock, or fail. */
+ * walk it once, so that the names and targets of its chain are in memory for
+ * the cached walk, or fail. */
 static void shared_link_warm(const char *target, const char *path)
 {
     long fd;
@@ -1147,9 +911,9 @@ static void shared_link_warm(const char *target, const char *path)
 }
 
 /** One row of `shared_links_row`: the child opens `path`, the walk gate
- * stops it once the walk without the big lock has followed the chain's
- * first link, and the parent makes and removes /vp/s/z; the walk must end
- * with `want` (`shared_run`) once it has followed `cached` links there. */
+ * stops it once the cached walk has followed the chain's first link, and the
+ * parent makes and removes /vp/s/z; the walk must end with `want`
+ * (`shared_run`) once it has followed `cached` links there. */
 static void shared_links_run(const char *path, int cached, int want, const char *why)
 {
     shared_path = path;
@@ -1159,20 +923,19 @@ static void shared_links_run(const char *path, int cached, int want, const char 
 }
 
 /**
- * A walk of a chain of links that the walk without the big lock begins and the
- * walk under the big lock ends has 40 links in all, not 40 in each nor 40
- * after the hand-over: k1 to k41 in /vp/s/a, each a link to the next and k41
- * to f; m39 to /proc/self/cwd/k6 and m40 to /proc/self/cwd/k5, jumps through
- * /proc, whose links only a walk under the big lock takes; and p40 to m39, p41
- * to m40. Each chain is walked once first, so that its names and targets are
- * in memory. The walk gate stops the child's walk of k2, k1, p40 and p41 once
- * the walk without the big lock has followed the first link (`cached`), while
- * the parent makes and removes /vp/s/z elsewhere; that walk goes on, follows
- * the links it can, and gives the path up: at its end, since the sequence
- * moved, after 40 links for k2; at the 41st for k1; and at /proc after p40 or
- * p41 and the m link for the p chains. k2 reaches f's 2 bytes through 40
- * links, and p40 through p40, m39, /proc/self, the jump through cwd and 36
- * more; k1 and p41, a link more each, are ELOOP.
+ * A walk of a chain of links that the cached walk begins and the full walk ends
+ * has 40 links in all, not 40 in each nor 40 after the hand-over: k1 to k41 in
+ * /vp/s/a, each a link to the next and k41 to f; m39 to /proc/self/cwd/k6 and
+ * m40 to /proc/self/cwd/k5, jumps through /proc, whose links only a full walk
+ * takes; and p40 to m39, p41 to m40. Each chain is walked once first, so that
+ * its names and targets are in memory. The walk gate stops the child's walk of
+ * k2, k1, p40 and p41 once the cached walk has followed the first link
+ * (`cached`), while the parent makes and removes /vp/s/z elsewhere; that walk
+ * goes on, follows the links it can, and gives the path up: at its end, since
+ * the sequence moved, after 40 links for k2; at the 41st for k1; and at /proc
+ * after p40 or p41 and the m link for the p chains. k2 reaches f's 2 bytes
+ * through 40 links, and p40 through p40, m39, /proc/self, the jump through cwd
+ * and 36 more; k1 and p41, a link more each, are ELOOP.
  */
 static void shared_links_row(void)
 {
@@ -1197,27 +960,24 @@ static void shared_links_row(void)
     shared_link_warm("m39", "p40");
     shared_link_warm("m40", "p41");
     shared_links_run("k2", 40, 2,
-                     "a walk of 40 links that the walk without the big lock gives up "
-                     "reaches its file");
-    shared_links_run("k1", 40, 97,
-                     "a walk of 41 links that the walk without the big lock gives up "
-                     "is ELOOP");
+                     "a walk of 40 links that the cached walk gives up reaches its file");
+    shared_links_run("k1", 40, 97, "a walk of 41 links that the cached walk gives up is ELOOP");
     shared_links_run("p40", 2, 2,
-                     "a walk of 40 links, a jump through /proc among them, that the walk without "
-                     "the big lock gives up reaches its file");
+                     "a walk of 40 links, a jump through /proc among them, that the cached walk "
+                     "gives up reaches its file");
     shared_links_run("p41", 2, 97,
-                     "a walk of 41 links, a jump through /proc among them, that the walk without "
-                     "the big lock gives up is ELOOP");
+                     "a walk of 41 links, a jump through /proc among them, that the cached walk "
+                     "gives up is ELOOP");
 }
 
 /**
- * On an ext2 root, whose names a walk without the big lock finishes, a chroot
- * and a chdir by a thread that shares the record (CLONE_FS) between the start
- * of such a walk and its end send the walk again, under the big lock, and the
- * walk under the big lock again from its start (`shared_row`), as Linux's walk
- * restarts when `fs->seq` or the mount sequence moved (fs/namei.c
- * `try_to_unlazy` in 6.12). A root of another type, `magic`, has no such rows.
- * A failure undoes what the rows made (`shared_undo`).
+ * On an ext2 root, whose names a cached walk finishes, a chroot and a chdir by
+ * a thread that shares the record (CLONE_FS) between the start of such a walk
+ * and its end send the walk again, as a full walk, and the full walk again from
+ * its start (`shared_row`), as Linux's walk restarts when `fs->seq` or the
+ * mount sequence moved (fs/namei.c `try_to_unlazy` in 6.12). A root of another
+ * type, `magic`, has no such rows. A failure undoes what the rows made
+ * (`shared_undo`).
  */
 static void shared_rows(unsigned magic)
 {
@@ -1242,7 +1002,11 @@ static void shared_rows(unsigned magic)
     if (shared_root < 0 || syscall1(SYS_CHDIR, (long)"/vp/s/a") != 0) {
         fail("the files of the shared-record rows");
     }
-    stat_relative(2);
+    /* The name f is in the name cache from here on. */
+    if (syscall4(SYS_FSTATAT, AT_FDCWD, (long)"f", (long)stbuf, 0) != 0 ||
+        syscall4(SYS_FSTATAT, AT_FDCWD, (long)"f", (long)stbuf, 0) != 0) {
+        fail("the files of the shared-record rows");
+    }
     shared_row(0, 0);
     shared_row(1, 0);
     shared_row(0, 1);
@@ -1767,15 +1531,15 @@ static void gated_swap(void)
  * A walk that a change comes between at a sleep starts again from its root, as
  * Linux's does when its sequences fail (fs/namei.c `try_to_unlazy` in 6.12).
  * The gate stops a child's O_CREAT open of ../x/f, whose `..`, which stays at
- * the child's root, only a walk under the big lock takes for a creation, where
- * the lookup of x may sleep, as one of ext2 does when it reads the directory
- * from the disk, and the parent swaps x and y: the walk goes again and reads
- * the 3 bytes of the new x's f, where going on in the directory it held would
- * read the 2 of the old. Then the gate stops an O_CREAT open of m/f, with a
- * tmpfs over m, where the walk has entered the tmpfs and waits for its
- * namespace lock, and the parent detaches the tmpfs: the walk goes again and
- * opens the 3 bytes of the f the tmpfs covered, where going on would make an
- * empty f in the detached tmpfs. The gate counts the restarts.
+ * the child's root, only a full walk takes for a creation, where the lookup of
+ * x may sleep, as one of ext2 does when it reads the directory from the disk,
+ * and the parent swaps x and y: the walk goes again and reads the 3 bytes of
+ * the new x's f, where going on in the directory it held would read the 2 of
+ * the old. Then the gate stops an O_CREAT open of m/f, with a tmpfs over m,
+ * where the walk has entered the tmpfs and waits for its namespace lock, and
+ * the parent detaches the tmpfs: the walk goes again and opens the 3 bytes of
+ * the f the tmpfs covered, where going on would make an empty f in the detached
+ * tmpfs. The gate counts the restarts.
  */
 static void gated_restart_rows(void)
 {
@@ -1829,21 +1593,21 @@ static void gated_handoff_row(void)
 
 /**
  * The walk sequence is compared in 64 bits. A child's read-only open of
- * y/f, whose names the cache holds, finishes without the big lock (`miss`
- * 0); stopped before that walk, while the parent moves the sequence by
- * 2^32 (`advance`), which a 32-bit compare would not see, it misses once
- * and goes again under the big lock.
+ * y/f, whose names the cache holds, finishes in the cached walk (`miss` 0);
+ * stopped before that walk, while the parent moves the sequence by 2^32
+ * (`advance`), which a 32-bit compare would not see, it misses once and goes
+ * again as a full walk.
  */
 static void gated_width_row(void)
 {
-    int pid = gated_start("a walk without the big lock of a cached name finishes there", "y/f",
-                          GATED_READ, "count", 0);
+    int pid =
+        gated_start("a cached walk of a cached name finishes there", "y/f", GATED_READ, "count", 0);
 
     if (gated_end(pid) != 3 || gate_count("miss") != 0) {
         fail(gated_why);
     }
-    pid = gated_start("a walk without the big lock under which the sequence moved by 2^32 goes "
-                      "again under the big lock",
+    pid = gated_start("a cached walk under which the sequence moved by 2^32 goes again as a full "
+                      "walk",
                       "y/f", GATED_READ, "unlocked", 0);
     gate_write("advance", gated_why);
     if (gated_end(pid) != 3 || gate_count("miss") != 1) {
@@ -1936,22 +1700,22 @@ static int file_holds(const char *path, const char *text, int n)
 /**
  * A lookup that reads the disk, which the gate's `cold` forces by writing
  * every dirty block and dropping the root's names and the clean blocks, needs
- * no big lock: an open of x/f finishes there (`miss` 0). It sleeps in ext2's
- * load of the inode it found with the directory's lock let go (`load`). The
- * gate stops a child's open of x/f there, with x/f "xx" and y/f "yyy", and the
- * parent swaps x and y: the walk gives up for the one under the big lock
- * (`miss` 1), and the open reaches the new x's f, by its inode and its bytes,
- * where going on would open the old. An open with O_TRUNC, which walks under
- * the big lock, starts again there (`restart`), empties the new x's f and
- * leaves the old one's bytes. A cold lookup whose read the gate fails
- * (`ioerr`) is EIO, makes nothing, and leaves the directory to the next walk.
- * The gate counts the reads of the disk.
+ * no full walk: an open of x/f finishes in the cached one (`miss` 0). It sleeps
+ * in ext2's load of the inode it found with the directory's lock let go
+ * (`load`). The gate stops a child's open of x/f there, with x/f "xx" and y/f
+ * "yyy", and the parent swaps x and y: the cached walk gives up for the full
+ * one (`miss` 1), and the open reaches the new x's f, by its inode and its
+ * bytes, where going on would open the old. An open with O_TRUNC, which takes a
+ * full walk, starts again there (`restart`), empties the new x's f and leaves
+ * the old one's bytes. A cold lookup whose read the gate fails (`ioerr`) is
+ * EIO, makes nothing, and leaves the directory to the next walk. The gate
+ * counts the reads of the disk.
  */
 static void gated_cold_rows(void)
 {
     int pid;
 
-    gated_why = gate_why = "a lookup that reads the disk finishes without the big lock";
+    gated_why = gate_why = "a lookup that reads the disk finishes in the cached walk";
     shared_file("/vp/g/x/f", "xx", 2, gated_why);
     gated_ino = 0;
     gated_text = "xx";
@@ -2971,16 +2735,13 @@ static void attr_rows(unsigned magic)
     }
 }
 
-/** The rows of walks, by the root `magic` names: on ext2 the holds of a walk
- * without the big lock (`cwd_unlocked_rows`), the changes that send it again
- * (`shared_rows`), and the changes that send a walk or a call again while the
- * walk gate stops it (`gated_rows`); on KRFFS a removal and a move between a
- * call's walk and its change (`keep_rows`), the attributes of cut headers
- * (`attr_rows`) and a climb of stacked mounts (`climb_row`). */
-static void unlocked_rows(unsigned magic)
+/** The rows of walks, by the root `magic` names: on ext2 the changes that send
+ * a cached walk again (`shared_rows`), and the changes that send a walk or a
+ * call again while the walk gate stops it (`gated_rows`); on KRFFS a removal
+ * and a move between a call's walk and its change (`keep_rows`), the attributes
+ * of cut headers (`attr_rows`) and a climb of stacked mounts (`climb_row`). */
+static void walk_rows(unsigned magic)
 {
-    cwd_unlocked_rows(magic);
-    names_unlocked_row(magic);
     shared_rows(magic);
     handle_rows(magic);
     gated_rows(magic);
@@ -3164,9 +2925,8 @@ int stat_marked_file_dotdot(void)
 }
 
 /** Keep the arguments of the initial stack `sp` (probe_args.h), begin the
- * report with the branches of the architecture, the root type and the
- * counted locks (`locks_counted`), and return the root type's magic
- * (`root_magic`). */
+ * report with the branches of the architecture, and the root type, and return
+ * the root type's magic (`root_magic`). */
 static unsigned start(unsigned long *sp)
 {
     probe_args((int)sp[0], (char **)(sp + 1));
@@ -3178,12 +2938,6 @@ static unsigned start(unsigned long *sp)
 #endif
     root_seen = root_magic();
     report_branch("root", root_seen == STATFS_MAGIC_KRFFS ? "krffs" : "ext2");
-#if defined __x86_64__
-    locks_counted = root_seen == STATFS_MAGIC_EXT2;
-#else
-    locks_counted = root_seen == STATFS_MAGIC_EXT2 && !probe_kernel_wide();
-#endif
-    report_branch("locks", locks_counted ? "counted" : "uncounted");
     return root_seen;
 }
 
@@ -3211,11 +2965,10 @@ PROBE_SP_ENTRY;
  * Make /vp/d/f and run the rows in order, failing at the first with its
  * name: what a path answers, open and openat, the description across unlink
  * and rename, offsets and sizes, a relocated file, directories, attributes,
- * the hard link and the blocks, statfs and the working directory, with, on
- * an ext2 root, the big lock a name relative to it takes; then remove what
- * it made. A relocated file keeps every description: a second
- * description on a file that grows past a neighbour made right after it,
- * so that it cannot grow in place, reads the grown size and the moved bytes.
+ * the hard link and the blocks, statfs and the working directory; then remove
+ * what it made. A relocated file keeps every description: a second description
+ * on a file that grows past a neighbour made right after it, so that it cannot
+ * grow in place, reads the grown size and the moved bytes.
  */
 void probe_main(unsigned long *sp)
 {
@@ -3480,7 +3233,7 @@ void probe_main(unsigned long *sp)
     if (syscall1(SYS_CHDIR, (long)"/") != 0) {
         fail("chdir back to the root");
     }
-    unlocked_rows(magic);
+    walk_rows(magic);
 
     if (syscall1(SYS_SYNC, 0) != 0) {
         fail("sync");
