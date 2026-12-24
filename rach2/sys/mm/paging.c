@@ -70,7 +70,7 @@ static uintptr_t rmap_frame(pte_t e);
 static uintptr_t user_frame(int anon);
 static int rmap_list(const vma_t *r, uintptr_t phys);
 static int rmap_kind_list(const vma_t *r, int kind);
-static int spaces_join(struct mm *mm, const struct vm_file *f);
+static int spaces_join(struct mm *mm, const struct vm_file *f, const struct mm *parent);
 
 /* Where the next scan of the window for a free frame starts: no frame of
  * the window from `_user_frames_start` up to it is free. A scan from the
@@ -1167,7 +1167,7 @@ static int shared_fault(struct mm *mm, const vma_t *vma, uintptr_t addr, int wri
     int got = 0, rc = 1;
 
     vm_file_get(f);
-    if (joins && spaces_join(mm, f) != 0) {
+    if (joins && spaces_join(mm, f, NULL) != 0) {
         vm_file_put(f);
         table_refused();
         return 0;
@@ -1237,7 +1237,7 @@ static int shared_mkwrite(struct mm *mm, const vma_t *vma, uintptr_t addr)
     pte_t *e, before;
     int bkl, got, rc = 1;
 
-    if (spaces_join(mm, f) != 0) {
+    if (spaces_join(mm, f, NULL) != 0) {
         table_refused();
         return 0;
     }
@@ -1319,11 +1319,12 @@ static struct mm *spaces_take(struct vm_spaces *s, uint32_t i)
 
 /**
  * Put `mm` at a free place of the list `s`, whose lock is held, unless it is
- * on it: 1 when it is there now, 0 when the array has no room. A space
- * whose last user has gone is taken off instead and returned in `*gone`,
- * for the caller to let go of and look again.
+ * on it: 1 when it is there now, 0 when the array has no room. The place is
+ * after that of `parent`, a space that is being forked into `mm`, or any with
+ * NULL. A space whose last user has gone is taken off instead and returned in
+ * `*gone`, for the caller to let go of and look again.
  */
-static int spaces_put(struct vm_spaces *s, struct mm *mm, struct mm **gone)
+static int spaces_put(struct vm_spaces *s, struct mm *mm, const struct mm *parent, struct mm **gone)
 {
     uint32_t i, at = s->count;
     int on = 0;
@@ -1337,6 +1338,8 @@ static int spaces_put(struct vm_spaces *s, struct mm *mm, struct mm **gone)
             return 0;
         } else if (s->mm[i] == mm) {
             on = 1;
+        } else if (s->mm[i] == parent) {
+            at = s->count;
         }
     }
     if (on) {
@@ -1357,9 +1360,10 @@ static int spaces_put(struct vm_spaces *s, struct mm *mm, struct mm **gone)
  * Add `mm` to the list `s` of a device object's or a file's spaces (vm.h)
  * unless it is on it, taking off the spaces whose last user has gone: 0, or
  * -ENOMEM when the list could not grow. The array grows by a new one, which the
- * allocation may sleep for, so the list is read again after it.
+ * allocation may sleep for, so the list is read again after it. `parent` is as
+ * in `spaces_put`.
  */
-static int spaces_add(struct vm_spaces *s, struct mm *mm)
+static int spaces_add(struct vm_spaces *s, struct mm *mm, const struct mm *parent)
 {
     struct mm **room = NULL, **old, *gone;
     uint32_t flags, cap = 0;
@@ -1377,7 +1381,7 @@ static int spaces_add(struct vm_spaces *s, struct mm *mm)
             s->cap = cap;
             room = NULL;
         }
-        on = spaces_put(s, mm, &gone);
+        on = spaces_put(s, mm, parent, &gone);
         cap = s->cap ? 2u * s->cap : 4u;
         spin_unlock_irqrestore(&s->lock, flags);
         kfree(old);
@@ -1401,18 +1405,19 @@ static int spaces_add(struct vm_spaces *s, struct mm *mm)
 /** Add `mm` to the list of spaces the region's file `f` keeps: a device
  * object's (`vm_device_spaces`), a disk file's for its write-back
  * (`wb_spaces`) or a file in memory's for its truncation (`cut_spaces`),
- * none of which keeps another. The caller holds `mm`'s
- * regions' lock, which it lets go only after it has read the space's count
- * of zaps, so that a walk that takes the space off the list, under that
- * lock too, moves the count of a fault that met it there. 0, or -ENOMEM. */
-static int spaces_join(struct mm *mm, const struct vm_file *f)
+ * none of which keeps another; after the place of `parent`, unless it is NULL
+ * (`spaces_put`). The caller holds `mm`'s regions' lock, which it lets go only
+ * after it has read the space's count of zaps, so that a walk that takes the
+ * space off the list, under that lock too, moves the count of a fault that met
+ * it there. 0, or -ENOMEM. */
+static int spaces_join(struct mm *mm, const struct vm_file *f, const struct mm *parent)
 {
     struct vm_spaces *s = vm_device_spaces(f);
 
     if (!s && f) {
         s = f->cut_spaces ? f->cut_spaces : f->wb_spaces;
     }
-    return s ? spaces_add(s, mm) : 0;
+    return s ? spaces_add(s, mm, parent) : 0;
 }
 
 void paging_spaces_free(struct vm_spaces *s)
@@ -1428,12 +1433,12 @@ void paging_spaces_free(struct vm_spaces *s)
     s->cap = 0;
 }
 
-int paging_spaces_fork(struct mm *child)
+int paging_spaces_fork(struct mm *child, const struct mm *parent)
 {
     const vma_t *r;
 
     for (r = vm_first(&child->vm); r; r = vm_next(r)) {
-        if (spaces_join(child, r->file) != 0) {
+        if (spaces_join(child, r->file, parent) != 0) {
             return -ENOMEM;
         }
     }
@@ -1534,7 +1539,7 @@ static int device_fault(struct mm *mm, const vma_t *vma, uintptr_t addr)
     uintptr_t phys = 0;
     int got, bkl, rc;
 
-    if (spaces_join(mm, f) != 0) {
+    if (spaces_join(mm, f, NULL) != 0) {
         table_refused();
         return 0;
     }
@@ -6621,7 +6626,10 @@ void paging_zap_device(const void *obj, uint32_t pgoff, uint32_t count)
  * (`spaces_take`), and one that joins behind the walk does so before it asks
  * the object for a page or the file for a mark (`spaces_join`), which waits for
  * the caller's lock, or looks at a size the caller set before, and then finds
- * what the change left. Each is changed under its regions' lock held to write,
+ * what the change left. The child of a fork joins with entries it has already,
+ * at a place after its parent's, for whose lock this waits until the child is
+ * there (`paging_spaces_fork`), so a walk that finds the parent's entries finds
+ * the child's too. Each is changed under its regions' lock held to write,
  * as `zap_lock` takes it, and leaves the list under that lock when no region of
  * it keeps the list or its last user has gone. A fault that let the lock go
  * before the walk took it met the space on the list, and the count of zaps,
@@ -7203,9 +7211,10 @@ static int fork_copy_page(struct flush_batch *b, struct fork_run *f, pte_t *e, u
  * table's copy and not for the whole. The regions' lock, held to write, keeps
  * the parent's regions, tables and entries as they are meanwhile: a fault, a
  * change of the regions, a second fork and swapoff wait for it, as does a walk
- * that takes a device's or a truncated file's pages back (`zap_lock`), which
- * then starts again and finds the child; reclaim and khugepaged pass over a
- * space whose lock is held, but for the accessed bits, which a scan may clear.
+ * that takes a device's or a truncated file's pages back, which then finds the
+ * child, behind the parent on a list of spaces (`walk_listed`) or as it starts
+ * again (`zap_lock`); reclaim and khugepaged pass over a space whose lock is
+ * held, but for the accessed bits, which a scan may clear.
  * Reclaim, which finds the child's entries through the reverse map, passes
  * over the child as well, whose lock the caller holds until its regions are
  * there (`fork_mm`). A translation of a page made read-only may serve stores

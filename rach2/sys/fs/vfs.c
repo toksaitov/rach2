@@ -6325,15 +6325,16 @@ static int names_kind(struct vfs_mount *mnt, int kind)
  * Begin the same change for every other walk, with the walk sequence: before
  * the type's call, `first`, and after it on a mount that sets
  * `names_after_call`, FUSE's, overlay's, ext2's and tmpfs's, whose calls may
- * wait for a process, a layer, the disk or a lock of a file while every walk of
- * a path would wait for the change. The change then brackets only the VFS's own
- * records, which it updates after the call, and a walk that spans the call sees
- * the sequence move; during the call the directories' locks, which the caller
- * holds and the type's lookups take, keep a lookup there from its intermediate
- * states. Each wrapper calls it once with `first` set and once without, and
- * ends the change with `names_end`; `kind` is WALK_COUNTED or WALK_RENAME. The
- * names of KRFFS have no counts, and a walk without the big lock crosses the
- * boot root by them (`cached_hop`), so any change of one is of WALK_PLACES.
+ * wait for a process, a layer or the disk, or give way as they free a file's
+ * pages, while every walk of a path would wait for the change. The change
+ * then brackets only the VFS's own records, which it updates after the call,
+ * and a walk that spans the call sees the sequence move; during the call the
+ * directories' locks, which the caller holds and the type's lookups take,
+ * keep a lookup there from its intermediate states. Each wrapper calls it
+ * once with `first` set and once without, and ends the change with
+ * `names_end`; `kind` is WALK_COUNTED or WALK_RENAME. The names of KRFFS have
+ * no counts, and a walk without the big lock crosses the boot root by them
+ * (`cached_hop`), so any change of one is of WALK_PLACES.
  */
 static void names_begin(struct vfs_mount *mnt, int first, int kind)
 {
