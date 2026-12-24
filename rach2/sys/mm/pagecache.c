@@ -105,6 +105,7 @@ static unsigned long vm_dirty_bytes;
 #include "../proc/process.h"
 #include "../proc/sched.h"
 #include "../proc/smp.h"
+#include "../timer.h"
 
 #define PC_PAGE_SIZE  PAGE_SIZE
 
@@ -1155,6 +1156,35 @@ static int pc_released_since(void *arg)
 void pc_wait_release(uint32_t seen)
 {
     (void)wq_wait_event_nointr(&pc_release_wq, pc_released_since, &seen);
+}
+#endif
+
+#ifndef PAGECACHE_HOSTTEST
+/** A wait for a release that ends: the count read before it, and the tick of
+ * its end. */
+struct pc_release_wait {
+    uint32_t seen;
+    uint64_t until;
+};
+
+/** The condition of `pc_wait_release_until`. */
+static int pc_released_or_late(void *arg)
+{
+    const struct pc_release_wait *w = (const struct pc_release_wait *)arg;
+
+    return pc_waited_releases != w->seen || tick_count() >= w->until;
+}
+
+int pc_wait_release_until(uint32_t seen, uint64_t until)
+{
+    struct pc_release_wait w;
+
+    w.seen = seen;
+    w.until = until;
+    current_proc->wakeup_tick = until;
+    (void)wq_wait_event_nointr(&pc_release_wq, pc_released_or_late, &w);
+    current_proc->wakeup_tick = 0;
+    return pc_waited_releases != seen ? 0 : -1;
 }
 #endif
 
