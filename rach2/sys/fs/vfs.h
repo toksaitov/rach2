@@ -1897,6 +1897,13 @@ int vfs_file_locked(const struct vfs_mount *mnt);
  * a directory checks it again under the lock.
  */
 void vfs_node_lock(const struct vfs_ref *ref);
+/**
+ * `vfs_node_lock` for a caller that changes the file without asking the
+ * program that serves it, as a write does into the pages of FUSE's writeback
+ * cache or into a backing file: 0 with the lock, or -EINTR without it, when
+ * SIGKILL ended the wait (`vfs_ns_lock`). `vfs_node_unlock` follows either.
+ */
+int vfs_node_lock_killable(const struct vfs_ref *ref);
 /** Give back one take of the lock `vfs_node_lock` took for `ref`. */
 void vfs_node_unlock(const struct vfs_ref *ref);
 
