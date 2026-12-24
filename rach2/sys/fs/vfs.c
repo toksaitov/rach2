@@ -226,7 +226,8 @@ static void mount_table_init(void)
 const char vfs_text_none[] = "";
 const char vfs_text_root[] = "/";
 
-/* A record's string on the heap; the record has the address of `s`. */
+/* A record's string on the heap; the record has the address of `s`. Every
+ * string `vfs_text_free` may meet is in one, since it finds `rcu` before it. */
 struct vfs_text {
     struct rcu_head rcu; /* first, so that the callback's head is the block */
     char s[1];
@@ -6516,6 +6517,7 @@ int vfs_device_holds(block_device_t *dev)
     int i;
     int held = 0;
 
+    rcu_read_lock();
     for (i = 0; i < vfs_mount_slots(); i++) {
         const struct vfs_mount *m = vfs_mount_at(i);
 
@@ -6523,6 +6525,7 @@ int vfs_device_holds(block_device_t *dev)
             held += 1 + (int)vfs_mount_refs(m) + (int)vfs_mount_visits(m);
         }
     }
+    rcu_read_unlock();
     return held;
 }
 
@@ -9099,7 +9102,7 @@ int vfs_synth_is_root(const struct vfs_mount *mnt, const void *node)
  * system is, an entry made under /dev as the lookup takes it (`synth_made`).
  * The walk's record of a place reached through a link to an object, such as
  * /proc/PID/root, names some other place. It takes the big lock, which guards
- * the disks of /sys and the devices of /dev, unless the caller has it.
+ * the devices of /dev, unless the caller has it.
  */
 static int synth_names(struct vfs_mount *mnt, const void *node, const char *inner)
 {
@@ -9596,26 +9599,19 @@ static int proc_lookup_name(struct vfs_mount *mnt, void *dir, const char *name, 
 }
 
 /** The `lookup_name` of sysfs, `synth_name_at`, with a link's text kept in its
- * node (`synth_target`), under the big lock only in a directory of the disks. A
- * name below a directory whose own may not be kept is not kept either. */
+ * node (`synth_target`). A name below a directory whose own may not be kept is
+ * not kept either. */
 static int sysfs_lookup_name(struct vfs_mount *mnt, void *dir, const char *name, void **node)
 {
     const struct synth_node *at = dir;
-    int big = SYSFS_IS_LOCKED(at->vp.sysent), rc;
+    int rc = synth_name_at(mnt, dir, name, node);
     struct synth_node *n;
 
-    if (big) {
-        bkl_enter();
-    }
-    rc = synth_name_at(mnt, dir, name, node);
     if (rc == 0) {
         n = *node;
         n->once = at->once || !synth_names_stand(&at->vp);
         synth_target(n);
         rc = n->once ? VFS_NAME_ONCE : 0;
-    }
-    if (big) {
-        bkl_exit();
     }
     return rc;
 }
@@ -14734,7 +14730,8 @@ static int dir_big(const struct vfs_mount *mnt)
 int vfs_dirs_copy(struct fs_struct *to, struct fs_struct *from)
 {
     uint32_t path_room = 0, name_room = 0, path, name, flags;
-    char *text = NULL, *root = NULL;
+    struct vfs_text *root = NULL;
+    char *text = NULL;
     int rc = 0;
 
     for (;;) {
@@ -14750,7 +14747,7 @@ int vfs_dirs_copy(struct fs_struct *to, struct fs_struct *from)
         path_room = path;
         name_room = name;
         text = path ? kmalloc(path) : NULL;
-        root = name ? kmalloc(name) : NULL;
+        root = name ? kmalloc(VFS_TEXT_AT + name) : NULL;
         if ((path && !text) || (name && !root)) {
             kfree(text);
             kfree(root);
@@ -14774,8 +14771,8 @@ int vfs_dirs_copy(struct fs_struct *to, struct fs_struct *from)
             text = NULL;
         }
         if (name) {
-            k_memcpy(root, from->root_name, name);
-            to->root_name = root;
+            k_memcpy(root->s, from->root_name, name);
+            to->root_name = root->s;
             root = NULL;
         }
     }

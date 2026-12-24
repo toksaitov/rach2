@@ -267,6 +267,12 @@ struct disk *disk_register(block_device_t *dev, const char *transport, int locat
     return d;
 }
 
+/** Hide the disk that has gone, as the registry does. */
+void disk_withdraw(struct disk *d)
+{
+    d->present = 0;
+}
+
 void disk_release(struct disk *d)
 {
     d->released = 1;

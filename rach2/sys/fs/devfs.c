@@ -561,9 +561,11 @@ static int32_t dev_bootpart_read(fd_entry_t *e, char __user *buf, uint32_t count
 #define DISK_NODE_WINDOWS (DISK_PARTS + 1)
 #define DISK_MINOR_BASE   64
 
+/* A node of a disk, one of the table of the disks (../block/disk.h): a change
+ * holds the big lock and `disks_lock`, and a reader either. */
 struct disk_node {
     struct devfs_entry entry; /* first, so an entry pointer is the node */
-    char name[16];
+    char name[DEVFS_DISK_NAME_MAX];
     struct disk *disk;
     int part; /* 0 for the whole disk, else the 1-based partition */
     /* Another device over the node's sectors whose transfers /proc/diskstats
@@ -572,6 +574,7 @@ struct disk_node {
     const struct block_device *alias;
 };
 
+/* Each disk's nodes are together, the whole disk's first. */
 static struct disk_node disk_nodes[DISK_MAX * DISK_NODE_WINDOWS];
 static int disk_node_count;
 #define DISK_NODES_CAP ((int)(sizeof(disk_nodes) / sizeof(disk_nodes[0])))
@@ -584,6 +587,8 @@ static int disk_node_count;
  * record while it is registered and NULL after. The slots form one list in
  * the order they were made, which is their index's; a new one is linked at
  * the tail only once it is filled, so a walk of the list needs no lock.
+ * What a slot says, its name, its numbers and its node, changes under the big
+ * lock and `reg_lock`, and is read whole under either.
  */
 struct reg_slot {
     struct devfs_entry entry; /* first, so an entry pointer is the slot */
@@ -601,6 +606,8 @@ static struct reg_slot *reg_head;              /* the first slot made, or NULL *
 static struct reg_slot **reg_tail = &reg_head; /* where the next one is linked */
 static int reg_slot_count;                     /* slots made */
 static int reg_slot_free;                      /* slots made whose node is gone */
+/* Over what the slots say, a leaf. */
+static struct spinlock reg_lock = SPINLOCK_INIT_NAMED("devfs_reg");
 
 /*
  * The devices root gave an owner, group or mode (`devfs_setattr`), as udev
@@ -2306,111 +2313,93 @@ static int name_eq(const char *a, const char *b)
     return *a == *b;
 }
 
-/** Whether disk node `j` exists right now: its window is published. */
+/** Whether disk node `j` exists right now: its window is published. Under the
+ * big lock or `disks_lock`. */
 static int disk_node_present(int j)
 {
     return j >= 0 && j < disk_node_count && disk_nodes[j].disk->present &&
            disk_node_window(&disk_nodes[j])->present;
 }
 
-int devfs_disk_node_at(int i, const char **name, uint32_t *major, uint32_t *minor,
-                       const struct block_device **dev, const struct block_device **alias)
+/** The entry of the table named `name`, whether or not its device is present,
+ * or NULL. */
+static const struct devfs_entry *table_find(const char *name)
 {
-    const struct disk_node *node;
-    int k;
-
-    if (i >= disk_node_count && i < disk_node_count + LOOP_DEVICES) {
-        *dev = loop_attached_at(i - disk_node_count);
-        for (k = 0; k < DEVFS_NDEV && devfs_loop_index(&dev_table[k]) != i - disk_node_count; k++) {
-        }
-        if (!*dev || k == DEVFS_NDEV) {
-            return 0;
-        }
-        *name = dev_table[k].name;
-        *major = dev_table[k].major;
-        *minor = dev_table[k].minor;
-        *alias = 0;
-        return 1;
-    }
-    if (i < 0 || i >= disk_node_count) {
-        return -1;
-    }
-    node = &disk_nodes[i];
-    if (node->part == 0 ? !node->disk->present : !disk_node_present(i)) {
-        return 0;
-    }
-    *name = node->name;
-    *major = node->entry.major;
-    *minor = node->entry.minor;
-    *dev = node->part == 0 ? node->disk->dev : &node->disk->views[node->part - 1].part.device;
-    *alias = node->alias;
-    return 1;
-}
-
-static const struct devfs_entry *devfs_find(const char *name);
-
-/* The big lock guards the nodes of the disks and the ones drivers make. */
-int devfs_numbers(const char *path, uint32_t *major, uint32_t *minor)
-{
-    const struct devfs_entry *dev;
-    int big;
-
-    if (path[0] != '/' || path[1] != 'd' || path[2] != 'e' || path[3] != 'v' || path[4] != '/') {
-        return 0;
-    }
-    big = !devfs_name_fixed(path + 5) && !bkl_held();
-    if (big) {
-        bkl_enter();
-    }
-    dev = devfs_find(path + 5);
-    if (dev) {
-        *major = dev->major;
-        *minor = dev->minor;
-    }
-    if (big) {
-        bkl_exit();
-    }
-    return dev != NULL;
-}
-
-void devfs_each_char(void (*fn)(const char *name, uint32_t major, uint32_t minor, void *arg),
-                     void *arg)
-{
-    const struct reg_slot *slot;
-    int i;
-
-    for (i = 0; i < DEVFS_NDEV; i++) {
-        if (devfs_type_bits(&dev_table[i]) == 0020000u && devfs_entry_present(&dev_table[i])) {
-            fn(dev_table[i].name, dev_table[i].major, dev_table[i].minor, arg);
-        }
-    }
-    for (slot = reg_head; slot; slot = slot->next) {
-        if (devfs_entry_present(&slot->entry) && !slot->alias) {
-            fn(slot->name, slot->entry.major, slot->entry.minor, arg);
-        }
-    }
-}
-
-void devfs_owner_forget(const char *name)
-{
-    const struct reg_slot *slot;
     int i;
 
     for (i = 0; i < DEVFS_NDEV; i++) {
         if (name_eq(dev_table[i].name, name)) {
-            owned_drop(&dev_table[i]);
+            return &dev_table[i];
         }
     }
-    for (i = 0; i < disk_node_count; i++) {
-        if (name_eq(disk_nodes[i].name, name)) {
-            owned_drop(&disk_nodes[i].entry);
+    return NULL;
+}
+
+/** The entry of the table that is loop device `j`, or NULL for none. */
+static const struct devfs_entry *loop_entry(int j)
+{
+    int k;
+
+    for (k = 0; j >= 0 && k < DEVFS_NDEV; k++) {
+        if (devfs_loop_index(&dev_table[k]) == j) {
+            return &dev_table[k];
         }
     }
-    for (slot = reg_head; slot; slot = slot->next) {
-        if (name_eq(slot->name, name)) {
-            owned_drop(&slot->entry);
-        }
+    return NULL;
+}
+
+/** Whether `name` is the `len` bytes at `text`. */
+static int name_is(const char *name, const char *text, int len)
+{
+    int k;
+
+    for (k = 0; k < len && name[k] == text[k]; k++) {
     }
+    return k == len && name[k] == '\0';
+}
+
+/** Whether disk node `i` has a row now and is one of those `of` asks for, as
+ * `devfs_disk_find` says. A whole disk has a row while the disk is there,
+ * whether or not its window is published. Under `disks_lock`. */
+static int disk_node_among(int i, int of)
+{
+    const struct disk_node *node = &disk_nodes[i];
+
+    if (node->part == 0 ? !node->disk->present : !disk_node_present(i)) {
+        return 0;
+    }
+    if (of < 0) {
+        return of == DEVFS_DISKS_ALL || node->part == 0;
+    }
+    return node->part != 0 && devfs_disk_whole(i) == of;
+}
+
+/** Loop device `j`'s row: 1, or 0 with nothing attached to it. */
+static int loop_disk_row(int j, struct devfs_disk_row *row)
+{
+    const struct devfs_entry *dev = loop_entry(j);
+
+    if (!dev || !loop_counts(j, &row->sectors, &row->stats)) {
+        return 0;
+    }
+    k_strncpy(row->name, dev->name, sizeof(row->name) - 1);
+    row->major = dev->major;
+    row->minor = dev->minor;
+    row->whole = DISK_NODES_CAP + j;
+    return 1;
+}
+
+/** Add to `sum` the transfers `more` counts. */
+static void stats_add(struct block_stats *sum, const struct block_stats *more)
+{
+    sum->reads += more->reads;
+    sum->read_sectors += more->read_sectors;
+    sum->read_ms += more->read_ms;
+    sum->writes += more->writes;
+    sum->write_sectors += more->write_sectors;
+    sum->write_ms += more->write_ms;
+    sum->in_flight += more->in_flight;
+    sum->busy_ms += more->busy_ms;
 }
 
 /** The most bytes one discard gives disk `d`'s device, as `block_discard`
@@ -2425,47 +2414,266 @@ static uint64_t disk_discard_bytes(struct disk *d)
     return (uint64_t)s->max_discard * BLOCK_SECTOR_SIZE;
 }
 
-int devfs_disk_row(int i, struct devfs_disk_row *row)
+/** The row of disk node `i`, which has one now, into `row`. Under
+ * `disks_lock`. */
+static void disk_node_row(int i, struct devfs_disk_row *row)
 {
-    const struct block_device *dev, *alias;
-    const struct disk_node *node;
+    const struct disk_node *node = &disk_nodes[i];
+    const struct disk *d = node->disk;
+    const struct disk_window *view = node->part != 0 ? disk_node_window(node) : NULL;
+    const struct block_device *dev = view ? &view->part.device : d->dev;
     const char *p;
-    int got = devfs_disk_node_at(i, &row->name, &row->major, &row->minor, &dev, &alias);
 
-    if (got <= 0) {
-        return got;
-    }
-    if (i >= disk_node_count) {
-        row->whole = i;
-        row->partno = 0;
-        row->start = 0;
-        row->sectors = block_sectors(dev);
-        row->removable = 0;
-        row->model = "";
-        row->serial = "";
-        row->discard_bytes = 0;
-        return 1;
-    }
-    node = &disk_nodes[i];
-    for (row->whole = i; row->whole > 0 && disk_nodes[row->whole].disk == node->disk &&
-                         disk_nodes[row->whole].part != 0;
-         row->whole--) {
-    }
-    row->partno = 0;
-    for (p = node->name; node->part != 0 && *p; p++) {
+    k_memcpy(row->name, node->name, sizeof(row->name));
+    row->major = node->entry.major;
+    row->minor = node->entry.minor;
+    row->whole = devfs_disk_whole(i);
+    for (p = node->name; view && *p; p++) {
         row->partno = *p >= '0' && *p <= '9' ? row->partno * 10 + (*p - '0') : 0;
     }
-    row->start = node->part != 0 ? node->disk->views[node->part - 1].part.start_lba : 0;
-    row->sectors = dev ? block_sectors(dev) : 0;
-    row->removable = node->disk->removable;
-    row->model = node->disk->model;
-    row->serial = node->disk->serial;
+    row->start = view ? view->part.start_lba : 0;
+    row->sectors = block_sectors(dev);
+    row->removable = d->removable;
+    k_memcpy(row->model, d->model, sizeof(row->model));
+    k_memcpy(row->serial, d->serial, sizeof(row->serial));
     row->discard_bytes = disk_discard_bytes(node->disk);
+    row->stats = dev->stats;
+    if (node->alias) {
+        stats_add(&row->stats, &node->alias->stats);
+    }
+}
+
+int devfs_disk_row(int i, struct devfs_disk_row *row)
+{
+    uint32_t flags;
+    int there;
+
+    if (i < 0 || i >= DISK_NODES_CAP + LOOP_DEVICES) {
+        return -1;
+    }
+    k_memset(row, 0, sizeof(*row));
+    if (i >= DISK_NODES_CAP) {
+        return loop_disk_row(i - DISK_NODES_CAP, row);
+    }
+    flags = disks_lock();
+    there = i < disk_node_count && disk_node_among(i, DEVFS_DISKS_ALL);
+    if (there) {
+        disk_node_row(i, row);
+    }
+    disks_unlock(flags);
+    return there;
+}
+
+int devfs_disk_nth(int of, int n, struct devfs_disk_row *row)
+{
+    uint32_t flags;
+    int i, found = -1;
+
+    k_memset(row, 0, sizeof(*row));
+    flags = disks_lock();
+    for (i = 0; found < 0 && i < disk_node_count; i++) {
+        if (disk_node_among(i, of) && n-- == 0) {
+            disk_node_row(i, row);
+            found = i;
+        }
+    }
+    disks_unlock(flags);
+    for (i = 0; found < 0 && of < 0 && i < LOOP_DEVICES; i++) {
+        if (loop_attached_at(i) && n-- == 0 && loop_disk_row(i, row)) {
+            found = DISK_NODES_CAP + i;
+        }
+    }
+    return found;
+}
+
+int devfs_disk_find(const char *name, int len, int of)
+{
+    const struct devfs_entry *dev;
+    uint32_t flags = disks_lock();
+    int i, found = -1;
+
+    for (i = 0; found < 0 && i < disk_node_count; i++) {
+        if (name_is(disk_nodes[i].name, name, len) && disk_node_among(i, of)) {
+            found = i;
+        }
+    }
+    disks_unlock(flags);
+    for (i = 0; found < 0 && of < 0 && i < LOOP_DEVICES; i++) {
+        dev = loop_attached_at(i) ? loop_entry(i) : NULL;
+        if (dev && name_is(dev->name, name, len)) {
+            found = DISK_NODES_CAP + i;
+        }
+    }
+    return found;
+}
+
+int devfs_disk_numbered(uint32_t major, uint32_t minor)
+{
+    const struct devfs_entry *dev;
+    uint32_t flags = disks_lock();
+    int i, found = -1;
+
+    for (i = 0; found < 0 && i < disk_node_count; i++) {
+        dev = &disk_nodes[i].entry;
+        if (dev->major == major && dev->minor == minor && disk_node_among(i, DEVFS_DISKS_ALL)) {
+            found = i;
+        }
+    }
+    disks_unlock(flags);
+    for (i = 0; found < 0 && i < LOOP_DEVICES; i++) {
+        dev = loop_attached_at(i) ? loop_entry(i) : NULL;
+        if (dev && dev->major == major && dev->minor == minor) {
+            found = DISK_NODES_CAP + i;
+        }
+    }
+    return found;
+}
+
+int devfs_disk_whole(int i)
+{
+    if (i >= 0 && i < *(volatile int *)&disk_node_count) {
+        return i - i % DISK_NODE_WINDOWS;
+    }
+    return devfs_disk_loop(i) >= 0 ? i : -1;
+}
+
+void devfs_disk_name(int i, char name[DEVFS_DISK_NAME_MAX])
+{
+    const struct devfs_entry *loop = loop_entry(devfs_disk_loop(i));
+    uint32_t flags;
+
+    k_memset(name, 0, DEVFS_DISK_NAME_MAX);
+    if (loop) {
+        k_strncpy(name, loop->name, DEVFS_DISK_NAME_MAX - 1);
+        return;
+    }
+    flags = disks_lock();
+    if (i >= 0 && i < disk_node_count) {
+        k_memcpy(name, disk_nodes[i].name, DEVFS_DISK_NAME_MAX);
+    }
+    disks_unlock(flags);
+}
+
+int devfs_disk_loop(int i)
+{
+    int j = i - DISK_NODES_CAP;
+
+    return j >= 0 && j < LOOP_DEVICES ? j : -1;
+}
+
+/** The numbers of the disk node `name` in /dev, present now, into `*major` and
+ * `*minor`: 1; or 0, also for a name of another device. */
+static int disk_name_numbers(const char *name, uint32_t *major, uint32_t *minor)
+{
+    uint32_t flags = disks_lock();
+    int i, there = 0;
+
+    for (i = 0; !there && i < disk_node_count; i++) {
+        if (name_eq(disk_nodes[i].name, name) && disk_node_present(i)) {
+            *major = disk_nodes[i].entry.major;
+            *minor = disk_nodes[i].entry.minor;
+            there = 1;
+        }
+    }
+    disks_unlock(flags);
+    return there;
+}
+
+/** `disk_name_numbers`, of a node a driver has registered. */
+static int reg_name_numbers(const char *name, uint32_t *major, uint32_t *minor)
+{
+    uint32_t flags = spin_lock_irqsave(&reg_lock);
+    const struct reg_slot *slot;
+
+    for (slot = reg_head; slot; slot = slot->next) {
+        if (slot->node && name_eq(slot->name, name)) {
+            *major = slot->entry.major;
+            *minor = slot->entry.minor;
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&reg_lock, flags);
+    return slot != NULL;
+}
+
+int devfs_numbers(const char *path, uint32_t *major, uint32_t *minor)
+{
+    const struct devfs_entry *dev;
+
+    if (path[0] != '/' || path[1] != 'd' || path[2] != 'e' || path[3] != 'v' || path[4] != '/') {
+        return 0;
+    }
+    dev = table_find(path + 5);
+    if (!dev) {
+        return disk_name_numbers(path + 5, major, minor) ||
+               reg_name_numbers(path + 5, major, minor);
+    }
+    if (!devfs_entry_present(dev)) {
+        return 0;
+    }
+    *major = dev->major;
+    *minor = dev->minor;
     return 1;
+}
+
+void devfs_each_char(void (*fn)(const char *name, uint32_t major, uint32_t minor, void *arg),
+                     void *arg)
+{
+    const struct reg_slot *slot;
+    char name[DEVFS_NODE_NAME_MAX];
+    uint32_t major, minor, flags;
+    int i, there;
+
+    for (i = 0; i < DEVFS_NDEV; i++) {
+        if (devfs_type_bits(&dev_table[i]) == 0020000u && devfs_entry_present(&dev_table[i])) {
+            fn(dev_table[i].name, dev_table[i].major, dev_table[i].minor, arg);
+        }
+    }
+    for (slot = reg_head; slot; slot = slot->next) {
+        flags = spin_lock_irqsave(&reg_lock);
+        there = slot->node && !slot->alias;
+        major = slot->entry.major;
+        minor = slot->entry.minor;
+        k_memcpy(name, slot->name, sizeof(name));
+        spin_unlock_irqrestore(&reg_lock, flags);
+        if (there) {
+            fn(name, major, minor, arg);
+        }
+    }
+}
+
+void devfs_owner_forget(const char *name)
+{
+    const struct reg_slot *slot;
+    uint32_t flags;
+    int i, same;
+
+    for (i = 0; i < DEVFS_NDEV; i++) {
+        if (name_eq(dev_table[i].name, name)) {
+            owned_drop(&dev_table[i]);
+        }
+    }
+    for (i = 0; i < DISK_NODES_CAP; i++) {
+        flags = disks_lock();
+        same = i < disk_node_count && name_eq(disk_nodes[i].name, name);
+        disks_unlock(flags);
+        if (same) {
+            owned_drop(&disk_nodes[i].entry);
+        }
+    }
+    for (slot = reg_head; slot; slot = slot->next) {
+        flags = spin_lock_irqsave(&reg_lock);
+        same = name_eq(slot->name, name);
+        spin_unlock_irqrestore(&reg_lock, flags);
+        if (same) {
+            owned_drop(&slot->entry);
+        }
+    }
 }
 
 void devfs_window_alias(const struct block_device *view, const struct block_device *alias)
 {
+    uint32_t flags = disks_lock();
     int i;
 
     for (i = 0; i < disk_node_count; i++) {
@@ -2473,6 +2681,7 @@ void devfs_window_alias(const struct block_device *view, const struct block_devi
             disk_nodes[i].alias = alias;
         }
     }
+    disks_unlock(flags);
 }
 
 /** The inode `stat` and the listing agree on: the table's entries first,
@@ -2491,20 +2700,6 @@ static uint32_t entry_ino(const struct devfs_entry *dev)
         return DEVFS_INO_SLOT_BASE + (uint32_t)slot->index;
     }
     return DEVFS_INO(dev - dev_table);
-}
-
-/** The entry of the table named `name`, whether or not its device is present,
- * or NULL. */
-static const struct devfs_entry *table_find(const char *name)
-{
-    int i;
-
-    for (i = 0; i < DEVFS_NDEV; i++) {
-        if (name_eq(dev_table[i].name, name)) {
-            return &dev_table[i];
-        }
-    }
-    return NULL;
 }
 
 int devfs_name_fixed(const char *name)
@@ -2588,13 +2783,15 @@ static void disk_node_name(struct disk_node *node, int number, int m)
 
 void devfs_disk_nodes(struct disk *d)
 {
+    uint32_t flags;
     int k;
 
-    if (disk_node_count + DISK_NODE_WINDOWS > (int)(sizeof(disk_nodes) / sizeof(disk_nodes[0]))) {
+    if (disk_node_count + DISK_NODE_WINDOWS > DISK_NODES_CAP) {
         klog(KLOG_WARN, "devfs", "disk%d: no nodes: the table is full", d->number);
         return;
     }
     vfs_seq_begin_as(WALK_TABLES);
+    flags = disks_lock();
     for (k = 0; k < DISK_NODE_WINDOWS; k++) {
         struct disk_node *node = &disk_nodes[disk_node_count++];
 
@@ -2607,14 +2804,17 @@ void devfs_disk_nodes(struct disk *d)
         node->entry.mode = 0400;
         node->entry.ops = &diskwin_ops;
     }
+    disks_unlock(flags);
     vfs_seq_end_as(WALK_TABLES);
 }
 
 void devfs_disk_part_nodes(struct disk *d)
 {
+    uint32_t flags;
     int j, k;
 
     vfs_seq_begin_as(WALK_TABLES);
+    flags = disks_lock();
     for (j = 0; j < disk_node_count; j++) {
         struct disk_node *node = &disk_nodes[j];
 
@@ -2624,6 +2824,7 @@ void devfs_disk_part_nodes(struct disk *d)
         k = node->part - 1;
         disk_node_name(node, d->number, k < d->table.count ? d->table.parts[k].number : node->part);
     }
+    disks_unlock(flags);
     vfs_seq_end_as(WALK_TABLES);
 }
 
@@ -2637,7 +2838,7 @@ void devfs_disk_part_nodes(struct disk *d)
  * EBUSY, and so does a write-capable open of a raw window over it; while
  * such a descriptor is open, a claim on its range answers EBUSY. The table
  * and the single-writer rule above both decide who may write a range of
- * sectors.
+ * sectors. It is a part of the table of the disks (../block/disk.h).
  */
 struct claim {
     int used;
@@ -2659,9 +2860,9 @@ static int ranges_cross(block_device_t *a, uint64_t af, uint64_t al, block_devic
 
 int devfs_claim(block_device_t *backing, uint64_t first, uint64_t last)
 {
-    int i;
-
     struct disk *d = disk_of(backing);
+    uint32_t flags;
+    int i;
 
     if (d && d->writer_held && first <= d->writer_last && d->writer_first <= last) {
         return -EBUSY;
@@ -2674,10 +2875,12 @@ int devfs_claim(block_device_t *backing, uint64_t first, uint64_t last)
     }
     for (i = 0; i < DEVFS_CLAIMS; i++) {
         if (!claims[i].used) {
+            flags = disks_lock();
             claims[i].used = 1;
             claims[i].backing = backing;
             claims[i].first = first;
             claims[i].last = last;
+            disks_unlock(flags);
             return i;
         }
     }
@@ -2686,8 +2889,12 @@ int devfs_claim(block_device_t *backing, uint64_t first, uint64_t last)
 
 void devfs_release_claim(int claim)
 {
+    uint32_t flags;
+
     if (claim >= 0 && claim < DEVFS_CLAIMS) {
+        flags = disks_lock();
         claims[claim].used = 0;
+        disks_unlock(flags);
     }
 }
 
@@ -3355,6 +3562,7 @@ static struct reg_slot *reg_slot_take(const char *name)
 int32_t devfs_node_register(struct devfs_node *node)
 {
     struct reg_slot *slot;
+    uint32_t flags;
 
     if (!node->name || !reg_name_ok(node->name)) {
         return -EINVAL;
@@ -3367,6 +3575,7 @@ int32_t devfs_node_register(struct devfs_node *node)
         return reg_slot_count < DEVFS_SLOTS_MAX ? -ENOMEM : -ENOSPC;
     }
     vfs_seq_begin_as(WALK_TABLES);
+    flags = spin_lock_irqsave(&reg_lock);
     k_strncpy(slot->name, node->name, sizeof(slot->name) - 1);
     slot->name[sizeof(slot->name) - 1] = '\0';
     slot->entry.name = slot->name;
@@ -3377,6 +3586,7 @@ int32_t devfs_node_register(struct devfs_node *node)
     slot->entry.ops = node->ops;
     slot->alias = node->alias;
     slot->node = node;
+    spin_unlock_irqrestore(&reg_lock, flags);
     reg_slot_free--;
     owned_drop(&slot->entry);
     vfs_seq_end_as(WALK_TABLES);
@@ -3387,11 +3597,14 @@ int32_t devfs_node_register(struct devfs_node *node)
 void devfs_node_unregister(struct devfs_node *node)
 {
     struct reg_slot *slot;
+    uint32_t flags;
 
     vfs_seq_begin_as(WALK_TABLES);
     for (slot = reg_head; slot; slot = slot->next) {
         if (slot->node == node) {
+            flags = spin_lock_irqsave(&reg_lock);
             slot->node = NULL;
+            spin_unlock_irqrestore(&reg_lock, flags);
             reg_slot_free++;
             owned_drop(&slot->entry);
         }
@@ -3578,16 +3791,17 @@ int32_t devfs_setattr(const char *name, uint32_t mode, uint32_t uid, uint32_t gi
 
 void devfs_disk_withdraw(void)
 {
+    uint32_t flags = disks_lock();
+    struct disk *d;
     int i;
 
     for (i = 0; i < disk_count(); i++) {
-        struct disk *d = disk_at(i);
-
-        /* A released slot is still counted and has no record. */
-        if (d) {
+        d = disk_at(i);
+        if (d) { /* a released slot is still counted and has no record */
             d->whole.present = 0;
         }
     }
+    disks_unlock(flags);
     sysfs_dev_kick();
 }
 
@@ -3603,7 +3817,7 @@ void devfs_disk_withdraw(void)
  */
 void devfs_disk_publish(struct disk *d)
 {
-    uint32_t flags = 0;
+    uint32_t flags = 0, table;
 
     if (!d || block_sectors(d->dev) == 0) {
         klog(KLOG_DEBUG, "devfs", "no whole-disk window to publish");
@@ -3612,8 +3826,10 @@ void devfs_disk_publish(struct disk *d)
     if (d->size_lock) {
         flags = spin_lock_irqsave(d->size_lock);
     }
+    table = disks_lock();
     block_partition_init(&d->whole.part, d->dev, 0, block_sectors(d->dev));
     d->whole.present = 1;
+    disks_unlock(table);
     if (d->size_lock) {
         spin_unlock_irqrestore(d->size_lock, flags);
     }
