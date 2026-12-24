@@ -12052,25 +12052,22 @@ long sys_munlockall(isr_params_t *params)
     return 0;
 }
 
-/* The pages mincore looks at in one hold of the regions' lock. */
-#define MINCORE_BATCH 64u
-
 /**
  * mincore takes a page-aligned address, a length and a byte for each page,
  * which gets 1 when the page is in memory and 0 when it has not been brought in
- * yet. -EINVAL for an address not page-aligned, -ENOMEM for a range with a gap,
- * -EFAULT. The page tables are read under the regions' lock, which keeps them
- * from a munmap of another thread, and the bytes are copied out with it let go,
- * as Linux's do_mincore, so a range unmapped meanwhile is a gap.
+ * yet. The page tables, which stay as long as the address space, are read for
+ * some pages at a time in a read hold of the regions' lock, so that an unmap
+ * comes before them all or after, and the bytes stored outside it, as Linux's
+ * fills a page of bytes at a time (mm/mincore.c).
+ * -EINVAL for an address not page-aligned, -ENOMEM for a range with a gap,
+ * -EFAULT.
  */
 long sys_mincore(isr_params_t *params)
 {
     uintptr_t addr = SC_ARG(params, 0);
-    uintptr_t out = SC_ARG(params, 2);
-    uintptr_t start, end, covered;
-    uint8_t in[MINCORE_BATCH];
-    struct mm *mm;
-    uint32_t i, n;
+    uint8_t in[256];
+    uintptr_t pages, n;
+    uintptr_t i, j, start, end, covered;
     int32_t rc;
 
     if (!current_proc || !current_proc->mm) {
@@ -12083,31 +12080,23 @@ long sys_mincore(isr_params_t *params)
     if (rc != 0) {
         return rc;
     }
-    mm = current_proc->mm;
-    mmap_read_lock(mm);
-    covered = vm_covered(&mm->vm, start, end);
-    mmap_unlock(mm);
+    mmap_read_lock(current_proc->mm);
+    covered = vm_covered(&current_proc->mm->vm, start, end);
+    mmap_unlock(current_proc->mm);
     if (covered != end - start) {
         return -ENOMEM;
     }
-    for (; start < end; start += n * PAGE_SIZE, out += n) {
-        n = MINCORE_BATCH;
-        if ((end - start) / PAGE_SIZE < n) {
-            n = (uint32_t)((end - start) / PAGE_SIZE);
+    pages = (SC_ARG(params, 1) + PAGE_SIZE - 1) / PAGE_SIZE;
+    for (i = 0; i < pages; i += n) {
+        n = pages - i < sizeof(in) ? pages - i : sizeof(in);
+        mmap_read_lock(current_proc->mm);
+        for (j = 0; j < n; j++) {
+            in[j] = paging_user_phys(current_proc->page_dir, addr + (i + j) * PAGE_SIZE) != 0;
         }
-        mmap_read_lock(mm);
-        covered = vm_covered(&mm->vm, start, start + n * PAGE_SIZE);
-        for (i = 0; i < n; i++) {
-            in[i] = paging_user_phys(mm->dir, start + i * PAGE_SIZE) != 0;
-        }
-        mmap_unlock(mm);
-        if (covered != n * PAGE_SIZE) {
-            return -ENOMEM;
-        }
-        if (copy_to_user((void __user *)out, in, n) != 0) {
+        mmap_unlock(current_proc->mm);
+        if (copy_to_user((void __user *)(SC_ARG(params, 2) + i), in, n) != 0) {
             return -EFAULT;
         }
-        sched_give_way();
     }
     return 0;
 }

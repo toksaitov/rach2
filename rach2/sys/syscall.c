@@ -27,7 +27,8 @@
 #include "proc/futex.h"
 #include "proc/tgroup.h"
 #include "proc/ptrace.h"
-#include "proc/process_vm.h"
+#include "proc/kcmp.h"
+#include "proc/membarrier.h"
 #include "proc/pidfd.h"
 #include "proc/process_vm.h"
 #include "proc/rseq.h"
@@ -4329,7 +4330,7 @@ static void syscall_ask_unlock(void)
 }
 
 /**
- * Mark the calls on memory to run without the big lock, native and i386, as
+ * Mark the mmap family to run without the big lock, native and i386, as
  * Linux's take mmap_lock alone: each holds its address space's regions'
  * lock to write across its change (`regions_begin`, mm/regions.h) and
  * takes the big lock only around the steps that reach what has no lock of
@@ -4337,12 +4338,11 @@ static void syscall_ask_unlock(void)
  * it, the change notice and the release of files; its balance and populate
  * run with neither. msync changes no region: it writes under the files' locks
  * (`filemap_msync`). The memory policies are the thread's, the regions' and the
- * files' in memory, whose list has a lock of its own (mm/mempolicy.c). The
- * calls that read or move another process's pages hold its space and take that
- * space's regions' lock (proc/process_vm.c), and swapon and swapoff have a
- * mutex and take the big lock for a path and the device tree (mm/swapfile.c).
- * The i386 table's own mmap and mmap2 are marked as it is filled
- * (`ia32_syscall_init`).
+ * files' in memory, whose list has a lock of its own (mm/mempolicy.c), and
+ * migrate_pages and move_pages hold the space of the process they name. swapon
+ * and swapoff have a mutex and take the big lock for a path and the device tree
+ * (mm/swapfile.c). The i386 table's own mmap and mmap2 are marked as it is
+ * filled (`ia32_syscall_init`).
  */
 static void syscall_mm_unlock(void)
 {
@@ -4353,29 +4353,25 @@ static void syscall_mm_unlock(void)
         sys_munmap,
         sys_mprotect,
         sys_pkey_mprotect,
-        sys_pkey_alloc,
-        sys_pkey_free,
         sys_mremap,
         sys_madvise,
-        sys_mseal,
-        sys_map_shadow_stack,
-        sys_mincore,
         sys_mlock,
         sys_munlock,
         sys_mlock2,
         sys_mlockall,
         sys_munlockall,
         sys_msync,
+        sys_mincore,
+        sys_mseal,
+        sys_pkey_alloc,
+        sys_pkey_free,
+        sys_map_shadow_stack,
         sys_mbind,
         sys_set_mempolicy,
         sys_set_mempolicy_home_node,
         sys_get_mempolicy,
         sys_migrate_pages,
         sys_move_pages,
-        sys_process_vm_readv,
-        sys_process_vm_writev,
-        sys_process_madvise,
-        sys_process_mrelease,
         sys_swapon,
         sys_swapoff,
     };
@@ -4779,7 +4775,8 @@ static void _syscall_handler(isr_params_t *params)
  * forms, statfs, and an open with O_TMPFILE walk to their file or directory the
  * same way (`file_walk`), and they and their forms with a descriptor take it
  * for a file whose type changes it, or counts its blocks, under it
- * (`fd_attr_lock`, `mnt_writes_unlocked`, `statfs_of_mount`).
+ * (`fd_attr_lock`, `mnt_writes_unlocked`, `statfs_of_mount`). ustat takes it
+ * to ask a type without `reads_unlocked` for its counts (`ksys_ustat_counts`).
  * chdir, fchdir and chroot take it for a directory of a type that has its nodes
  * under it, /dev, /proc and /sys among them, and to store a directory that
  * several threads share (`chdir_unlocked`, `dirs_enter`).

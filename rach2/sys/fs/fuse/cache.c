@@ -11,7 +11,6 @@
 #include "../../mm/paging.h"
 #include "../../mm/pressure.h"
 #include "../../mm/usercopy.h"
-#include "../../proc/smp.h"
 #include "../../rtc.h"
 
 /* The longest validity counted, in seconds, about 126 years; a longer one
@@ -1074,29 +1073,20 @@ int32_t fuse_cache_read(struct fuse_file *f, void *buf, uint32_t count, uint64_t
  * for reclaim. A dirty page, or one being sent, is never dropped; when
  * clean ones do not give enough, the writers write theirs back
  * (`fuse_cache_over`), since a write to the daemon from reclaim could wait
- * on the daemon's own allocation. The pages are under the big lock, which this
- * takes when there are any. Does not sleep. */
+ * on the daemon's own allocation. Does not sleep: the pages of a connection
+ * that another thread is at work on stay. */
 static uint32_t cache_shrink(struct mem_shrinker *s, uint32_t want, int may_sleep)
 {
-    struct fuse_page *p, *newer;
-    uint32_t freed = 0;
+    uint32_t freed;
 
     (void)s;
-    if (!may_sleep || !page_oldest) {
+    if (!may_sleep) {
         return 0;
     }
-    bkl_enter();
-    for (p = page_oldest; freed < want && p; p = newer) {
-        newer = p->newer;
-        if (page_clean(p)) {
-            page_free(p);
-            freed++;
-        }
-    }
+    freed = pages_take(want);
     if (freed < want && page_dirty_total) {
         page_pressed = 1;
     }
-    bkl_exit();
     return freed;
 }
 
