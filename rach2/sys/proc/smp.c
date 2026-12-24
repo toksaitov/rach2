@@ -520,14 +520,14 @@ static int hold_key(const struct percpu *cpu)
     return BKL_ENTRY_SYSCALLS + (int)(cpu->bkl_vector & 0xffu);
 }
 
-/** The count of the holds of the kernel thread `cpu` runs, its slot taken
- * at its first hold, or NULL when the thread is no kernel thread or every
+/** The count of the holds of the kernel thread that took `cpu`'s hold, its slot
+ * taken at its first hold, or NULL when the thread is no kernel thread or every
  * slot is another's. The processors' idle tasks share one slot, whose key
  * is `cpu_table`. A record used again by another thread is told apart by
  * its pid. The big lock is held. */
 static struct bkl_call_count *thread_count(const struct percpu *cpu)
 {
-    const struct process *p = cpu->current;
+    const struct process *p = cpu->bkl_taker;
     struct bkl_thread_count *spare = NULL, *t;
     const void *key;
     int i;
@@ -2159,6 +2159,7 @@ static void bkl_mark_hold(struct percpu *cpu)
     cpu->bkl_nr = -1;
     cpu->bkl_ioctl = 0;
     cpu->bkl_unfiltered = !filter_wants(p);
+    cpu->bkl_taker = p;
     if (bkl_tracing) {
         cpu->bkl_trace_tid = p ? p->pid : 0;
     }
