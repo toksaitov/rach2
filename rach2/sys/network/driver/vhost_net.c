@@ -733,19 +733,6 @@ static int vn_kick(struct eventfd_hook *h)
     return 1;
 }
 
-/** The kick's eventfd closed for the last time: the ring has none. The
- * ring holds the kick's descriptor, so only a close of that, after the
- * hook has gone, could come here. Under the big lock. */
-static void vn_kick_hangup(struct eventfd_hook *h)
-{
-    struct vn_vq *q = (struct vn_vq *)h;
-
-    if (q->kick) {
-        eventfd_put(q->kick);
-        q->kick = 0;
-    }
-}
-
 /**
  * Ask the guest for no more kicks on the receive ring while it has buffers,
  * as Linux's handle_rx keeps the ring's notifications off: a kick of it
@@ -1310,9 +1297,10 @@ static int32_t vn_set_fd(struct vnet *n, struct eventfd **slot, int32_t fd)
 /**
  * VHOST_SET_VRING_KICK: hook the eventfd of `fd`, holding its descriptor,
  * both taken from one lookup, or none with -1, and then let the old kick
- * go. 0, or eventfd_get's
- * -EBADF or -EINVAL with the old kick kept. Under the big lock; the
- * release of the old descriptor may sleep.
+ * go. The descriptor held keeps the eventfd from its last close, so the hook
+ * needs no hangup and is on the list until it is taken off here. 0, or
+ * eventfd_get's -EBADF or -EINVAL with the old kick kept. Under the big lock;
+ * the release of the old descriptor may sleep.
  */
 static int32_t vn_set_kick(struct vn_vq *q, int32_t fd)
 {
@@ -1332,8 +1320,8 @@ static int32_t vn_set_kick(struct vn_vq *q, int32_t fd)
         file = *e;
         fd_ofd_ref(file.ofd);
     }
-    if (old && !eventfd_hook_remove(old, &q->hook, NULL)) {
-        old = 0; /* the hangup let it go */
+    if (old) {
+        (void)eventfd_hook_remove(old, &q->hook, NULL);
     }
     if (had) {
         oldfile = q->kickfile;
@@ -1345,7 +1333,7 @@ static int32_t vn_set_kick(struct vn_vq *q, int32_t fd)
         q->kickfile = file;
         q->has_kickfile = 1;
         q->hook.signal = vn_kick;
-        q->hook.hangup = vn_kick_hangup;
+        q->hook.hangup = 0;
         q->hook.next = 0;
         if (eventfd_hook_add(ev, &q->hook) == 1) {
             vn_wake(q);

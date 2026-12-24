@@ -246,14 +246,12 @@ static short eventfd_poll(fd_entry_t *e, short events, struct wait_queue **wq)
 }
 
 /**
- * The last close of an eventfd, which runs without the big lock: the
- * counter is marked closed, which stops every add, and when hooks are on
- * it, the big lock is taken and each leaves the list in its own hold of the
- * counter's lock and is told (`eventfd_hook`), its hangup read while it is
- * still on the list. A remover, under the big lock, so finds its hook on
- * the list or finds it handed to its hangup, never one taken off and not
- * yet told, even across a hangup that sleeps and lets the big lock go.
- * Then the description's reference goes.
+ * The last close of an eventfd: the counter is marked closed, which stops
+ * every add, and each hook leaves the list in its own hold of the counter's
+ * lock and is told (`eventfd_hook`) once that is let go, since a hangup may
+ * sleep. Its hangup is read while the hook is on the list: once off it, a
+ * hook with none is its remover's to free, and any other its hangup's. Then
+ * the description's reference goes.
  */
 static void eventfd_close(fd_entry_t *e)
 {
@@ -261,20 +259,10 @@ static void eventfd_close(fd_entry_t *e)
     void (*hangup)(struct eventfd_hook *);
     struct eventfd_hook *h;
     uint32_t flags;
-    int hooked;
 
-    flags = spin_lock_irqsave(&ev->lock);
-    ev->closed = 1;
-    hooked = ev->hooks != NULL;
-    spin_unlock_irqrestore(&ev->lock, flags);
-    if (!hooked) {
-        e->priv = NULL;
-        eventfd_put(ev);
-        return;
-    }
-    bkl_enter();
     for (;;) {
         flags = spin_lock_irqsave(&ev->lock);
+        ev->closed = 1;
         h = ev->hooks;
         hangup = NULL;
         if (h) {
@@ -290,7 +278,6 @@ static void eventfd_close(fd_entry_t *e)
             hangup(h);
         }
     }
-    bkl_exit();
     e->priv = NULL;
     eventfd_put(ev);
 }

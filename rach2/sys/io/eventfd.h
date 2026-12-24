@@ -27,9 +27,8 @@ struct fd_entry;
  * each rise, by a program's write or the kernel's `eventfd_signal`, and of
  * the last close of the descriptor. The counter and the hooks have a
  * spinlock, so `eventfd_signal` may be called from an interrupt handler,
- * and so do the references, which `eventfd_get` and `eventfd_put` take and
- * drop with or without the big lock; adding and removing a hook is done
- * under it.
+ * and `eventfd_get`, `eventfd_put` and the adding and removing of a hook
+ * need no other. The holder keeps two calls about one hook apart.
  */
 struct eventfd_hook {
     /* The counter rose: called with the counter's lock held and
@@ -38,9 +37,9 @@ struct eventfd_hook {
      * counter, as a read would, Linux's eventfd_ctx_do_read in irqfd's
      * wakeup, or 0 to leave it. */
     int (*signal)(struct eventfd_hook *h);
-    /* The last descriptor closed: called once, under the big lock, which
-     * the close takes for it, after the hook has left the counter's list;
-     * NULL for none. It may sleep. */
+    /* The last descriptor closed: called once, by the close, after the
+     * hook has left the counter's list, with no lock held; NULL for none.
+     * It may sleep. The record stays until it has run. */
     void (*hangup)(struct eventfd_hook *h);
     struct eventfd_hook *next; /* the counter's list */
 };
@@ -74,7 +73,9 @@ void eventfd_signal_except(struct eventfd *ev, const struct eventfd_hook *skip);
 int eventfd_hook_add(struct eventfd *ev, struct eventfd_hook *h);
 
 /** Take `h` off the counter's list: 1 when it was on it, 0 when it was
- * not, as after the last close, whose hangup of `h` then runs or has run.
+ * not, as after the last close, whose hangup of `h` then has run, runs, or
+ * is about to on another processor, so that a holder that frees the record
+ * waits for it or leaves the record to it.
  * The counter's value, taken as a read would, goes into `*cnt` unless
  * NULL, as Linux's eventfd_ctx_remove_wait_queue. */
 int eventfd_hook_remove(struct eventfd *ev, struct eventfd_hook *h, uint64_t *cnt);
