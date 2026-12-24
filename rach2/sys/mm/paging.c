@@ -504,6 +504,7 @@ static volatile unsigned int late_batches;
 static int cow_fault(struct mm *mm, uintptr_t addr);
 static int page_private(struct mm *mm, uintptr_t addr, int writable);
 static uint32_t frame_maps(uintptr_t frame);
+static int frame_hold(uintptr_t frame, uint32_t n);
 static int frame_get(uintptr_t phys);
 static uint32_t refs_word(uintptr_t frame);
 static void frame_unref_run(const uintptr_t *phys, uint32_t n);
@@ -517,6 +518,19 @@ static pte_t *user_pte(page_dir_t *dir, uintptr_t addr)
     pte_t *table = mmu_user_table(dir, addr, 0);
 
     return table ? &table[MMU_INDEX(addr)] : NULL;
+}
+
+/** The entry of `dir` for the user address `addr`, read once, or 0 where
+ * there is no table. The regions' lock held to read does not keep it: a
+ * fault, a zap and reclaim change it under the page-table lock. So a caller
+ * without that lock has the entry of a moment that may have passed, and one
+ * that uses the frame takes a hold of it under the lock (`access_hold`,
+ * `pin_page`, `cow_source_get`). */
+static pte_t user_entry(page_dir_t *dir, uintptr_t addr)
+{
+    const volatile pte_t *e = user_pte(dir, addr);
+
+    return e ? *e : 0;
 }
 
 /** The kernel directory's entry for the kernel address `addr`, or NULL. */
@@ -534,9 +548,7 @@ static pte_t *kernel_pte(uintptr_t addr)
  */
 static int pte_writable(page_dir_t *dir, uintptr_t addr)
 {
-    pte_t *e = user_pte(dir, addr);
-
-    return e && (*e & (PTE_P | PTE_W)) == (PTE_P | PTE_W);
+    return (user_entry(dir, addr) & (PTE_P | PTE_W)) == (PTE_P | PTE_W);
 }
 
 /**
@@ -547,9 +559,9 @@ static int pte_writable(page_dir_t *dir, uintptr_t addr)
  */
 static int pte_present(page_dir_t *dir, uintptr_t addr)
 {
-    pte_t *e = user_pte(dir, addr);
+    pte_t e = user_entry(dir, addr);
 
-    return e && PTE_MAPPED(*e);
+    return PTE_MAPPED(e);
 }
 
 /** Count a page fault the current thread took, a major one when `major`
@@ -1221,17 +1233,19 @@ static int shared_fault(struct mm *mm, const vma_t *vma, uintptr_t addr, int wri
  * wp_page_shared call page_mkwrite before they make the entry writable
  * (mm/memory.c). `mkwrite` may sleep, so it runs as `shared_fault`'s
  * share does, with the file and frame held and the region looked up again
- * after; an entry changed meanwhile is left as it is and the access runs
- * again, and so is one of a space whose count of zaps a write-back's walk
- * moved since the mark (`paging_wrprotect_spaces`), which the walk moves
- * under the page-table lock and this reads under it, so that no entry is
- * made writable after a write-back cleared the mark. The space joins the
- * file's write-back list (`spaces_join`) before the mark, so that the walk
- * meets it. No flush follows: a
- * processor that kept the read-only entry faults on it, which drops it, and
- * finds the page writable. 1 with the page writable, 0 when the file could
- * not mark it, the list could not grow or the lock could not be let go, -1
- * to resolve again.
+ * after. The entry is read and its frame held in one hold of the page-table
+ * lock: the page is read-only and clean, and reclaim, which the regions' lock
+ * held to read does not keep away, may take it and give its frame to another
+ * page until then. An entry changed meanwhile is left as it is and the
+ * access runs again, and so is one of a space whose count of zaps a
+ * write-back's walk moved since the mark (`paging_wrprotect_spaces`), which
+ * the walk moves under the page-table lock and this reads under it, so that
+ * no entry is made writable after a write-back cleared the mark. The space
+ * joins the file's write-back list (`spaces_join`) before the mark, so that
+ * the walk meets it. No flush follows: a processor that kept the read-only
+ * entry faults on it, which drops it, and finds the page writable. 1 with
+ * the page writable, 0 when the file could not mark it, the list could not
+ * grow or the lock could not be let go, -1 to resolve again.
  */
 static int shared_mkwrite(struct mm *mm, const vma_t *vma, uintptr_t addr)
 {
@@ -1246,12 +1260,13 @@ static int shared_mkwrite(struct mm *mm, const vma_t *vma, uintptr_t addr)
         table_refused();
         return 0;
     }
-    e = user_pte(mm->dir, page);
-    if (!e || !(*e & PTE_P)) {
-        return -1; /* a cut took it meanwhile: fault it in again */
+    lock = mm_ptl_lock(mm);
+    before = user_entry(mm->dir, page);
+    got = (before & PTE_P) ? frame_get(PTE_ADDR(before)) : -1;
+    mm_ptl_unlock(mm, lock);
+    if (got <= 0) {
+        return got; /* -1: a cut or reclaim took it: fault it in again */
     }
-    before = *e;
-    frame_ref(PTE_ADDR(before));
     vm_file_get(f);
     if (!callback_begin(mm, f, &bkl)) {
         vm_file_put(f);
@@ -2824,6 +2839,7 @@ static int vm_resolve_once(struct mm *mm, uintptr_t addr, int write, uintptr_t a
     vm_space_t *vm = &mm->vm;
     vma_t *vma = vm_find(vm, addr);
     uintptr_t page = addr & ~(PAGE_SIZE - 1);
+    pte_t e;
     int rc;
 
     if (vma && region_allows(mm, vma, addr, write) && pte_present(dir, addr) &&
@@ -2846,12 +2862,11 @@ static int vm_resolve_once(struct mm *mm, uintptr_t addr, int write, uintptr_t a
     if (!access_legal(mm, vma, addr, write, force)) {
         return 0;
     }
-    if (!pte_present(dir, addr)) {
-        pte_t *e = user_pte(dir, addr);
-
-        if (e && PTE_IS_SWAP(*e)) {
-            return swap_fault(mm, vma, addr, write, *e);
-        }
+    e = user_entry(dir, addr);
+    if (PTE_IS_SWAP(e)) {
+        return swap_fault(mm, vma, addr, write, e);
+    }
+    if (!PTE_MAPPED(e)) {
         return back_missing(mm, vma, addr, write);
     }
     if (!write || pte_writable(dir, addr)) {
@@ -3115,7 +3130,7 @@ int vm_populate(uintptr_t start, uintptr_t end)
  * VM_READ. */
 static int pin_read_allows(struct mm *mm, const vma_t *vma, uintptr_t page, int slow)
 {
-    pte_t *e;
+    pte_t e;
 
     if (VM_READABLE(vma->prot)) {
         return 1;
@@ -3123,8 +3138,8 @@ static int pin_read_allows(struct mm *mm, const vma_t *vma, uintptr_t page, int 
     if (slow) {
         return 0;
     }
-    e = user_pte(mm->dir, page);
-    return e && (*e & PTE_P) && !PTE_IS_ZERO(*e);
+    e = user_entry(mm->dir, page);
+    return (e & PTE_P) && !PTE_IS_ZERO(e);
 }
 
 /** Whether the region allows the access of a pin with `flags`, PIN_WRITE
@@ -3166,76 +3181,129 @@ static int pin_resolve(struct mm *mm, uintptr_t page, int write, uintptr_t as_li
 }
 
 /**
- * Each page is brought in as a fault would, which may sleep; once every
- * page is in, the range is checked again with nothing that sleeps, as
- * `vm_prefault_range` does, and brought in again when a page went. From
- * then on nothing sleeps: a private page shared with another address space,
- * by a fork or as a file's page, is given a frame of its own with its
- * rights (`page_private`), so that a later write by the process reaches the
- * frame the device has, as Linux unshares a page it pins, and the frame is
- * pinned. With PIN_IO in `flags`, device pages outside the allocator are
- * kept without pins; `ram_pages` counts only the RAM frames that were pinned.
- * The caller holds `mm`'s regions' lock to read, once, so that a page's
- * fill may let it go; no fault can change a pinned page afterwards, since
- * each is writable or of its own frame.
+ * Whether the frame of the present entry `pte` of the region `vma` is the
+ * page a store through another mapping of it, a device's or the kernel's,
+ * may reach: any page of a shared region, and of a private one a page that
+ * is this address space's alone, neither copy-on-write nor marked as zeros
+ * (`page_private`). The caller holds the page-table lock when it acts on the
+ * answer.
+ */
+static int entry_own(const vma_t *vma, pte_t pte)
+{
+    return vma->type == VM_SHARED ||
+           (!(pte & (PTE_COW | PTE_ZEROFILL)) &&
+            ((pte & PTE_W) || frame_maps(PTE_ADDR(pte) / PAGE_SIZE) <= 1));
+}
+
+/**
+ * Pin the present page of `mm` at `page` as `flags` ask, into `*frame`, which
+ * has the frame an earlier look pinned there, or 0. A private page shared
+ * with another address space, by a fork or as a file's page, is first given
+ * a frame of its own with its rights (`page_private`), so that a later write
+ * by the process reaches the frame the device has, as Linux unshares a page
+ * it pins. The entry is read and its frame pinned in one hold of the
+ * page-table lock: reclaim takes a page under that lock and leaves a pinned
+ * one (`paging_swap_entry`, `take_file_entry`), so the pin has the page the
+ * process has, as Linux's follow_page_pte takes its pin under the lock
+ * (mm/gup.c). A frame pinned before that the entry no longer names is let
+ * go. A device page, which PIN_IO allows, is kept without a pin. Nothing
+ * sleeps. 0; -EAGAIN when the page has gone, or a store may no longer reach
+ * it, and it is to be resolved again; -EFAULT for a page the region or the
+ * pin refuses, or -ENOMEM.
+ */
+static int pin_page(struct mm *mm, uintptr_t page, uint32_t flags, uintptr_t *frame)
+{
+    const vma_t *vma = vm_find(&mm->vm, page);
+    uintptr_t had = *frame, phys;
+    uint32_t lock;
+    pte_t e;
+    int rc = 0, io;
+
+    if (!pin_allows(mm, page, flags)) {
+        return -EFAULT;
+    }
+    io = (vma->prot & VM_PROT_IO) != 0;
+    if (!io) {
+        paging_entry_clear(mm, page, PTE_ZEROFILL);
+        e = user_entry(mm->dir, page);
+        if (PTE_MAPPED(e) && !entry_own(vma, e)) {
+            rc = page_private(mm, page, (vma->prot & VM_PROT_WRITE) != 0);
+            if (rc != 0) {
+                return rc;
+            }
+        }
+    }
+    lock = mm_ptl_lock(mm);
+    e = user_entry(mm->dir, page);
+    phys = PTE_ADDR(e);
+    if (!PTE_MAPPED(e) || ((flags & PIN_WRITE) && !(e & PTE_W)) || (!io && !entry_own(vma, e))) {
+        rc = -EAGAIN;
+    } else if (io && !paging_frame_is_device(phys)) {
+        rc = -EFAULT;
+    } else if (phys != had && !io && frame_pin(phys) != 0) {
+        rc = -ENOMEM;
+    } else {
+        *frame = phys;
+    }
+    mm_ptl_unlock(mm, lock);
+    if (rc == 0 && had != 0 && had != phys) {
+        frame_unpin(had);
+    }
+    return rc;
+}
+
+/**
+ * Each page is brought in as a fault would, which may sleep, and once every
+ * page has been, each is pinned with nothing that sleeps (`pin_page`), so
+ * that a change of the regions made while a fill had let their lock go is
+ * seen. A page that reclaim took in between is brought in again while the
+ * others keep their pins, so that each round leaves less to do however short
+ * memory is, and a round that finds every page pinned ends the work. With
+ * PIN_IO in `flags`, device pages outside the allocator are kept without
+ * pins; `ram_pages` counts only the RAM frames that were pinned. The caller
+ * holds `mm`'s regions' lock to read, once, so that a page's fill may let it
+ * go; no fault can change a pinned page afterwards, since each is writable
+ * or of its own frame.
  */
 static int pin_range(struct mm *mm, uintptr_t start, uintptr_t end, uint32_t flags,
                      uintptr_t *frames, uint32_t *ram_pages)
 {
     uintptr_t as_limit = current_proc ? current_proc->rlim[RLIM_AS].cur : RLIM_INFINITY;
     uintptr_t page;
-    uint32_t i = 0, ram = 0;
-    int write = (flags & PIN_WRITE) != 0;
-    int rc = -ENOMEM;
+    uint32_t i, n = 0, ram = 0;
+    int again, rc = 0;
 
+    for (page = start; page < end; page += PAGE_SIZE) {
+        frames[n++] = 0;
+    }
     do {
-        for (page = start; page < end; page += PAGE_SIZE) {
+        again = 0;
+        for (i = 0; i < n && rc == 0; i++) {
+            page = start + (uintptr_t)i * PAGE_SIZE;
             if (!pin_allows(mm, page, flags)) {
-                return -EFAULT;
-            }
-            rc = pin_resolve(mm, page, write, as_limit);
-            if (rc != 0) {
-                return pin_allows(mm, page, flags) ? rc : -EFAULT;
-            }
-        }
-    } while (!range_ready(mm, start, end, write));
-    rc = -ENOMEM;
-    for (page = start; page < end; page += PAGE_SIZE, i++) {
-        const vma_t *vma = vm_find(&mm->vm, page);
-        pte_t *e = user_pte(mm->dir, page);
-
-        if (!pin_allows(mm, page, flags)) {
-            break;
-        }
-        if (vma->prot & VM_PROT_IO) {
-            uintptr_t phys = PTE_ADDR(*e);
-
-            if (!paging_frame_is_device(phys)) {
                 rc = -EFAULT;
                 break;
             }
-            frames[i] = phys;
-            continue;
+            rc = pin_resolve(mm, page, (flags & PIN_WRITE) != 0, as_limit);
+            if (rc != 0 && !pin_allows(mm, page, flags)) {
+                rc = -EFAULT;
+            }
         }
-        paging_entry_clear(mm, page, PTE_ZEROFILL);
-        if (vma->type != VM_SHARED &&
-            ((*e & PTE_COW) || frame_maps(PTE_ADDR(*e) / PAGE_SIZE) > 1) &&
-            page_private(mm, page, (vma->prot & VM_PROT_WRITE) != 0) != 0) {
-            break;
+        for (i = 0; i < n && rc == 0; i++) {
+            rc = pin_page(mm, start + (uintptr_t)i * PAGE_SIZE, flags, &frames[i]);
+            if (rc == -EAGAIN) {
+                again = 1;
+                rc = 0;
+            }
         }
-        frames[i] = PTE_ADDR(*user_pte(mm->dir, page));
-        if (frame_pin(frames[i]) != 0) {
-            break;
+    } while (again && rc == 0);
+    for (i = 0; i < n; i++) {
+        if (rc != 0 && frames[i] != 0) {
+            frame_unpin(frames[i]); /* which leaves a device page alone */
         }
-        ram++;
+        ram += !paging_frame_is_device(frames[i]);
     }
-    if (page >= end) {
-        *ram_pages = ram;
-        return 0;
-    }
-    while (i--) {
-        frame_unpin(frames[i]);
-    }
+    *ram_pages = ram;
     return rc;
 }
 
@@ -3576,8 +3644,10 @@ static int cow_fault(struct mm *mm, uintptr_t addr)
  * mark. The entry is replaced in two phases, as `cow_fault` replaces it, with a
  * reference on the shared frame across the copy (`cow_source_get`), and the
  * change is made again when the entry changed meanwhile. The caller balanced
- * memory first, so nothing here sleeps. 0, or -1 when the page is not present
- * or no frame could be had or copied.
+ * memory first, so nothing here sleeps. 0; -EAGAIN when the page is not
+ * present, and the caller resolves it again, since reclaim may have taken it
+ * from under a caller that saw it; or -ENOMEM when no frame could be had or
+ * copied.
  */
 static int page_private(struct mm *mm, uintptr_t addr, int writable)
 {
@@ -3598,15 +3668,16 @@ static int page_private(struct mm *mm, uintptr_t addr, int writable)
 #endif
     for (;;) {
         e = user_pte(dir, addr);
-        if (!e || !PTE_MAPPED(pte = *e)) {
-            return -1;
+        pte = user_entry(dir, addr);
+        if (!e || !PTE_MAPPED(pte)) {
+            return -EAGAIN;
         }
         if ((pte & PTE_COW) && writable) {
             rc = cow_fault(mm, addr);
             if (rc < 0) {
                 continue;
             }
-            return rc ? 0 : -1;
+            return rc ? 0 : -ENOMEM;
         }
         old_phys = PTE_ADDR(pte);
         new_phys = old_phys;
@@ -3618,18 +3689,18 @@ static int page_private(struct mm *mm, uintptr_t addr, int writable)
                 continue;
             }
             if (rc == 0) {
-                return -1;
+                return -ENOMEM;
             }
             new_phys = alloc_user_frame();
             if (new_phys == 0) {
                 frame_unref(old_phys);
-                return -1;
+                return -ENOMEM;
             }
             rc = paging_copy_frame(new_phys, old_phys);
             frame_unref(old_phys);
             if (rc != 0) {
                 free_frame(new_phys);
-                return -1;
+                return -ENOMEM;
             }
         }
         if (page_change_begin(mm, &c, new_phys != old_phys ? MMN_COW : 0, addr) == 0) {
@@ -3691,13 +3762,17 @@ static int access_device(const vma_t *vma, uintptr_t addr, uint8_t *p, uint32_t 
 /**
  * Prepare a kernel store to `vma` at `addr`: copy a private page or mark
  * the shared file's held frame. 1 permits the store, 0 refuses it, and -1
- * asks the caller to resolve again after a change across the callback.
- * Called with the regions' read lock, which a callback may let go.
+ * asks the caller to resolve again after a change across the callback, or
+ * when reclaim took the page. Called with the regions' read lock, which a
+ * callback may let go.
  */
 static int access_write(struct mm *mm, const vma_t *vma, uintptr_t addr)
 {
+    int rc;
+
     if (vma->type != VM_SHARED) {
-        return page_private(mm, addr, (vma->prot & VM_PROT_WRITE) != 0) == 0;
+        rc = page_private(mm, addr, (vma->prot & VM_PROT_WRITE) != 0);
+        return rc == 0 ? 1 : rc == -EAGAIN ? -1 : 0;
     }
     if (!(vma->prot & VM_PROT_WRITE)) {
         return 0;
@@ -3714,47 +3789,120 @@ static int access_refused(const struct mm *mm, const vma_t *vma, uintptr_t addr,
            (vma->prot & (VM_PROT_SECRET | VM_PROT_VVAR)) || vm_guarded(&mm->vm, addr);
 }
 
-/** Copy `len` bytes between `p` and the present page at `addr` of `mm`,
- * into the page when `write`. 0, or -ENOMEM when no temporary mapping was
- * free. */
-static int access_copy(struct mm *mm, uintptr_t addr, uint8_t *p, uint32_t len, int write)
+/**
+ * Hold the frame of the present page at `addr` of `mm`, in the region `vma`,
+ * in `*phys` across a copy through a mapping of the kernel's own, which the
+ * regions' lock held to read does not keep from reclaim: the entry is read
+ * and the frame held in one hold of the page-table lock, under which
+ * reclaim takes a page. A read takes a reference (`cow_source_get`): the
+ * page may go meanwhile, and its frame keeps the bytes it had. A `write`
+ * takes a pin, which keeps the page in its entry (`paging_swap_entry`,
+ * `take_file_entry`): beside a reference alone the page could be written to
+ * swap before the store, and the frame then dropped with the store in it. A
+ * write-back of a file that meets the pin writes the page again
+ * (`dshare_write_word`), as Linux's ptrace marks the page dirty after its
+ * store (set_page_dirty_lock in __access_remote_vm). 0, for the caller to
+ * let go with `access_drop`; -EAGAIN when the page has gone, or the store
+ * may no longer reach it (`access_write`), and it is to be resolved again;
+ * or -ENOMEM when the frame has no room for one more hold.
+ */
+static int access_hold(struct mm *mm, const vma_t *vma, uintptr_t addr, int write, uintptr_t *phys)
 {
-    uint8_t *map = kmap_temp(paging_user_phys(mm->dir, addr) & ~(uintptr_t)(PAGE_SIZE - 1));
+    uint32_t lock = mm_ptl_lock(mm);
+    pte_t e = user_entry(mm->dir, addr);
+    int rc = 0;
 
-    if (!map) {
-        return -ENOMEM;
+    *phys = PTE_ADDR(e);
+    if (!PTE_MAPPED(e) || (write && (!entry_own(vma, e) || (vma->type == VM_SHARED && vma->file &&
+                                                            vma->file->mkwrite && !(e & PTE_W))))) {
+        rc = -EAGAIN;
+    } else if (!paging_frame_is_device(*phys) &&
+               !frame_hold(*phys / PAGE_SIZE, write ? FRAME_PIN_BIAS : 1u)) {
+        rc = -ENOMEM;
     }
-    if (write) {
-        k_memcpy(map + (addr & (PAGE_SIZE - 1)), p, len);
-    } else {
-        k_memcpy(p, map + (addr & (PAGE_SIZE - 1)), len);
-    }
-    kunmap_temp(map);
-    return 0;
+    mm_ptl_unlock(mm, lock);
+    return rc;
 }
 
-/** One page's part of `paging_access`: `len` bytes at `addr`, within one
- * page, to or from `p`, a write when `flags` has PAGING_ACCESS_WRITE; 0,
- * -EIO or -ENOMEM as `paging_access` says. A device region's bytes go
- * through `access_device`, and a region of memfd_secret and the vDSO's data
- * page are -EIO, as Linux's get_user_pages refuses both. A region with no
- * access is -EIO unless `flags` has PAGING_ACCESS_FORCE: then a read of a
- * page of private anonymous memory that has none gives zeros, as Linux's
- * zero page does, and any other page is backed with a PROT_NONE entry
- * (`vm_resolve_forced`). The resolution and, for a write, the balance of
- * memory before a copy may sleep with `mm`'s regions' lock let go, so the
- * region is looked up again after them, and the page must still be present
- * in a region that allows some access, or with the force any. A shared
- * file's frame is held and validated by `mkwrite` before every kernel
- * store, even when the entry already allows writes, so writeback includes
- * the copied bytes. -EINTR when SIGKILL ended a take of the lock again
- * within a killable access, which left the lock let go (`access_lost`). */
+/** Let go of what `access_hold` took, which leaves a frame the allocator
+ * does not count alone. */
+static void access_drop(uintptr_t phys, int write)
+{
+    if (write) {
+        frame_unpin(phys);
+    } else {
+        frame_unref(phys);
+    }
+}
+
+/** Copy `len` bytes between `p` and the present page at `addr` of `mm`, in
+ * the region `vma`, into the page when `write`. 0; -EAGAIN when the page is
+ * to be resolved again (`access_hold`); or -ENOMEM when no temporary mapping
+ * was free. */
+static int access_copy(struct mm *mm, const vma_t *vma, uintptr_t addr, uint8_t *p, uint32_t len,
+                       int write)
+{
+    uintptr_t phys;
+    uint8_t *map;
+    int rc = access_hold(mm, vma, addr, write, &phys);
+
+    if (rc != 0) {
+        return rc;
+    }
+    map = kmap_temp(phys);
+    if (!map) {
+        rc = -ENOMEM;
+    } else {
+        if (write) {
+            k_memcpy(map + (addr & (PAGE_SIZE - 1)), p, len);
+        } else {
+            k_memcpy(p, map + (addr & (PAGE_SIZE - 1)), len);
+        }
+        kunmap_temp(map);
+    }
+    access_drop(phys, write);
+    return rc;
+}
+
+/** Bring in the missing page at `addr` of `mm`, in the region `vma`, for a
+ * read, by force in a region with no access (`vm_resolve_forced`). The
+ * regions' lock may be let go and taken again. 0; -EIO when the page cannot
+ * be had; or -EINTR, with the lock let go, when SIGKILL ended a take of it
+ * (`access_lost`). */
+static int access_bring(struct mm *mm, const vma_t *vma, uintptr_t addr)
+{
+    int rc = PROT_NO_ACCESS(vma->prot) ? vm_resolve_forced(mm, addr)
+                                       : vm_resolve_in(mm, addr, 0, (uintptr_t)RLIM_INFINITY);
+
+    if (access_lost()) {
+        return -EINTR;
+    }
+    return rc ? 0 : -EIO;
+}
+
+/** One page's part of `paging_access`: `len` bytes at `addr`, within one page,
+ * to or from `p`, a write when `flags` has PAGING_ACCESS_WRITE; 0, -EIO or
+ * -ENOMEM as `paging_access` says. A device region's bytes go through
+ * `access_device`, and a region of memfd_secret and the vDSO's data page are
+ * -EIO, as Linux's get_user_pages refuses both. A region with no access is
+ * -EIO unless `flags` has PAGING_ACCESS_FORCE: then a read of a page of
+ * private anonymous memory that has none, in memory or in swap, gives zeros,
+ * as Linux's zero page does, and any other page is backed with a PROT_NONE
+ * entry (`vm_resolve_forced`). The resolution and, for a write, the balance
+ * of memory before a copy, made once, may sleep with `mm`'s regions' lock let
+ * go, so the region is looked up again after them, and must still allow some
+ * access, or with the force any. A page that reclaim takes at any moment
+ * before the copy holds its frame is resolved again. A shared file's frame is
+ * held and validated by `mkwrite` before every kernel store, even when the
+ * entry already allows writes, so writeback includes the copied bytes. -EINTR
+ * when SIGKILL ended a take of the lock again within a killable access, which
+ * left the lock let go (`access_lost`). */
 static int access_page(struct mm *mm, uintptr_t addr, uint8_t *p, uint32_t len, int flags)
 {
     const vma_t *vma;
     int write = (flags & PAGING_ACCESS_WRITE) != 0;
     int force = (flags & PAGING_ACCESS_FORCE) != 0;
-    int rc;
+    int rc, balanced = 0;
 
 retry:
     vma = vm_find(&mm->vm, addr);
@@ -3768,25 +3916,24 @@ retry:
         return -EIO;
     }
     if (!pte_present(mm->dir, addr)) {
-        if (PROT_NO_ACCESS(vma->prot) && !write && !vma->file) {
+        if (PROT_NO_ACCESS(vma->prot) && !write && !vma->file &&
+            !paging_user_backed(mm->dir, addr)) {
             k_memset(p, 0, len);
             return 0;
         }
-        rc = PROT_NO_ACCESS(vma->prot) ? vm_resolve_forced(mm, addr)
-                                       : vm_resolve_in(mm, addr, 0, (uintptr_t)RLIM_INFINITY);
-        if (access_lost()) {
+        rc = access_bring(mm, vma, addr);
+        if (rc != 0) {
+            return rc;
+        }
+    }
+    if (write && !balanced && mem_short() && mmap_may_drop(mm)) {
+        balanced = 1;
+        if (balance_unlocked(mm) != 0) {
             return -EINTR;
         }
-        if (!rc) {
-            return -EIO;
-        }
-    }
-    if (write && mem_short() && mmap_may_drop(mm) && balance_unlocked(mm) != 0) {
-        return -EINTR;
     }
     vma = vm_find(&mm->vm, addr);
-    if (access_refused(mm, vma, addr, force) || (vma->prot & VM_PROT_IO) ||
-        !pte_present(mm->dir, addr)) {
+    if (access_refused(mm, vma, addr, force) || (vma->prot & VM_PROT_IO)) {
         return -EIO;
     }
     if (write) {
@@ -3800,8 +3947,16 @@ retry:
         if (rc == 0) {
             return -EIO;
         }
+        vma = vm_find(&mm->vm, addr);
+        if (!vma) {
+            goto retry;
+        }
     }
-    return access_copy(mm, addr, p, len, write);
+    rc = access_copy(mm, vma, addr, p, len, write);
+    if (rc == -EAGAIN) {
+        goto retry;
+    }
+    return rc;
 }
 
 int paging_access(struct mm *mm, uintptr_t addr, void *buf, uint32_t len, int flags)
@@ -5511,12 +5666,16 @@ uint64_t paging_user_ram_frames(struct mm *mm, uintptr_t va, uint64_t n, uintptr
 
 uintptr_t paging_user_phys(page_dir_t *dir, uintptr_t va)
 {
-    pte_t *e = user_pte(dir, va);
+    pte_t e = user_entry(dir, va);
 
-    if (!e || !PTE_MAPPED(*e)) {
-        return 0;
-    }
-    return PTE_ADDR(*e) | (va & (PAGE_SIZE - 1));
+    return PTE_MAPPED(e) ? PTE_ADDR(e) | (va & (PAGE_SIZE - 1)) : 0;
+}
+
+int paging_user_backed(page_dir_t *dir, uintptr_t va)
+{
+    pte_t e = user_entry(dir, va);
+
+    return PTE_MAPPED(e) || PTE_IS_SWAP(e);
 }
 
 /**
@@ -5539,15 +5698,15 @@ static pte_t *user_span(page_dir_t *dir, uintptr_t va, uintptr_t end, uintptr_t 
 
 int paging_user_page(page_dir_t *dir, uintptr_t va)
 {
-    pte_t *e = user_pte(dir, va);
+    pte_t e = user_entry(dir, va);
 
-    if (!e || !PTE_MAPPED(*e)) {
+    if (!PTE_MAPPED(e)) {
         return PAGING_PAGE_NONE;
     }
-    if (PTE_IS_ZERO(*e)) {
+    if (PTE_IS_ZERO(e)) {
         return PAGING_PAGE_ZERO;
     }
-    if (paging_frame_is_device(PTE_ADDR(*e))) {
+    if (paging_frame_is_device(PTE_ADDR(e))) {
         return PAGING_PAGE_DEVICE;
     }
     return PAGING_PAGE_FRAME;
@@ -5696,9 +5855,9 @@ static int swap_unuse_page(struct mm *mm, uintptr_t va, int area)
     int rc = -1, balanced = 0;
 
     while (rc < 0 && !access_lost()) {
-        const pte_t *e = user_pte(mm->dir, va);
+        pte_t e = user_entry(mm->dir, va);
 
-        if (!e || !PTE_IS_SWAP(*e) || SWAP_AREA_OF(swap_slot_of(*e)) != area) {
+        if (!PTE_IS_SWAP(e) || SWAP_AREA_OF(swap_slot_of(e)) != area) {
             return 1;
         }
         rc = vm_resolve_once(mm, va, 0, (uintptr_t)RLIM_INFINITY, &balanced, 1);
