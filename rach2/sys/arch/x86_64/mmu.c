@@ -817,9 +817,10 @@ void free_page_directory(page_dir_t *dir)
                 }
             }
             if (pdpt[i3] & PDPT_KEEPS) {
-                frame_unref(PTE_ADDR(pdpt[i3]) + PAGE_SIZE);
+                free_frame_pair(PTE_ADDR(pdpt[i3]));
+            } else {
+                frame_unref(PTE_ADDR(pdpt[i3]));
             }
-            frame_unref(PTE_ADDR(pdpt[i3]));
             sched_give_way();
         }
         frame_unref(PTE_ADDR(dir->entries[i4]));
