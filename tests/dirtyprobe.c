@@ -6,12 +6,11 @@
  * lives only on the root node, which nobody can exec and whose mode the
  * fixed-identity paths never expose, so the collision is safe as long as
  * nothing writes the root's mode. The set-id clear of chown would write it:
- * chown("/") reaches `krffs_chown_node` with the root node, since the empty
- * name resolves to the mounted root, and every chown that succeeds plans a
- * clear (`vfs_chown_plan`). `krffs_chown_node` shows the plan the root as a
- * directory by node identity and not by `KRFFS_IS_DIR`, because `mkfs`
- * stamps the root a bare 0755 with no type bits, so the directory test
- * reads false on it, and a directory keeps its set-id bits.
+ * chown("/") plans a clear as every chown that succeeds does
+ * (`vfs_chown_plan`), over the mode that stat reports. That mode has S_IFDIR,
+ * though `mkfs` stamps the root a bare 0755 with no type bits, so the plan is a
+ * directory's, which keeps its set-id bits; and `kv_setattr` (krffsmount.c)
+ * stores no mode in the root node, whatever it is asked.
  *
  * The RAM image never sets the flag, and stat reports the root with a fixed
  * `S_IFDIR | 0755`, so neither can show a cleared flag. The probe runs on a
@@ -37,10 +36,8 @@
  *   write() on a descriptor
  *   opened on "/"               -EBADF, a directory descriptor has no write
  *
- * `fchmod` and `fchown` on that descriptor are left out: a descriptor on the
- * root has a NULL node, so neither reaches `krffs_chmod_node` or
- * `krffs_chown_node`, and a change through either is -EROFS from
- * `vfs_setattr`, since the KRFFS root has no setattr.
+ * `fchmod` and `fchown` on that descriptor are left out: they change the same
+ * node by the same call as the paths do.
  *
  * Prints "DIRTYPROBE OK" and exits 0 when every answer is as listed;
  * otherwise it prints "DIRTYPROBE FAIL: ", the step and the answer it got,

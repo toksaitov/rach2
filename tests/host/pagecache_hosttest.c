@@ -560,6 +560,7 @@ static void test_sync_wait(void)
         if (row == 4) {
             fake_write_pause = release_during_pass;
         }
+        pc_host_sleeps = 1;
         CHECK(pc_sync_wait() == (failed ? PC_SYNC_FAILED : 0));
         CHECK(!pc_slots[0].pinned && !pc_slots[0].waited);
         CHECK(sync_blocks == (row == 0 || row == 2 || row == 3 ? 1u : 0u));
@@ -586,7 +587,32 @@ static void test_sync_wait(void)
             CHECK(!pc_slots[1].dirty);
             CHECK(fake_disk[2][0] == 0xE1u);
         }
+        pc_host_sleeps = 0;
     }
+}
+
+/** A read of a page whose only slot another writes back: a caller that may
+ * sleep waits for the write to end, writes the page dirtied meanwhile back
+ * itself, and takes the slot; one that may not finds none. */
+static void test_slot_wait(void)
+{
+    init_pagecache();
+    pc_set_backing(fake_read, fake_write, 0, FAKE_PAGES * PC_PAGE_SIZE);
+    CHECK(pc_set_capacity(1) == 0);
+    sync_blocks = 0;
+    sync_heal = 0;
+    fake_write_pause = 0;
+    sync_caller.waiter.proc = &sync_caller;
+    sync_caller.state = PROC_RUNNING;
+    current_proc = &sync_caller;
+    touch(0, 0, 0);
+    pc_slots[0].pinned = 1;
+    CHECK(pc_fault(PCWIN_BASE + 5u * PC_PAGE_SIZE, 0) == 0 && sync_blocks == 0);
+    pc_host_sleeps = 1;
+    CHECK(pc_fault(PCWIN_BASE + 5u * PC_PAGE_SIZE, 0) != 0 && sync_blocks == 1);
+    pc_host_sleeps = 0;
+    CHECK(pc_test_page(0) == 0 && pc_test_page(5u * PC_PAGE_SIZE) != 0);
+    CHECK(fake_disk[0][0] == 0xE2u && !pc_slots[0].pinned);
 }
 
 #include "block/block.h"
@@ -809,7 +835,7 @@ static void disk_recovery_rows(void)
  *   the capacity fallen to one, slots 1 to 3 would be out of its reach and
  *   never written.
  * - `test_sleeping_writeback`, `test_failure_hook`, and with
- *   PAGECACHE_SYNC_HOSTTEST `test_sync_wait`.
+ *   PAGECACHE_SYNC_HOSTTEST `test_sync_wait` and `test_slot_wait`.
  */
 static int page_rows(void)
 {
@@ -909,6 +935,7 @@ static int page_rows(void)
     test_copies();
 #ifdef PAGECACHE_SYNC_HOSTTEST
     test_sync_wait();
+    test_slot_wait();
     disk_recovery_rows();
 #endif
 #ifdef _WIN32

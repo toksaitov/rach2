@@ -1026,12 +1026,9 @@ static void ino_lifetime_rows(void)
     check(krffs_mkdir_at(&mount, "/tmp", 0755, 0, 0) == 0, "inode fixture directory");
     for (i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
         uint64_t at = krffs_walk(&mount, paths[i]);
-        krffs_node_t *node = krffs_resolve(paths[i]);
 
         check(at == 0 && krffs_head(&mount, at, &root) == 0 && krffs_node_ino(&root) == 1,
               "root inode is 1 through offset paths");
-        check(node == krffs_fs->node && krffs_node_ino(node) == 1,
-              "root inode is 1 through pointer paths");
     }
     check(krffs_create_at(&mount, "/tmp/one") == 0 && krffs_create_at(&mount, "/tmp/two") == 0,
           "inode fixture siblings");
@@ -3510,7 +3507,7 @@ static void boot_scan_failure_rows(void)
     for (rows = 0; rows < 2; rows++) {
         make_image(disk_image, DISK_IMAGE_SIZE);
         if (init_krffs_disk_root(disk_image, DISK_IMAGE_SIZE, 512, NULL, &backend) != 0 ||
-            krffs_create("/a") != 0) {
+            krffs_create_at(&krffs_root_mount, "/a") != 0) {
             check(0, "boot scan rows: a disk root over a backend that can fail, and a file");
             return;
         }
@@ -3524,11 +3521,11 @@ static void boot_scan_failure_rows(void)
             read_fails_at = node + KRFFS_FIELD_TYPE;
         }
         check(krffs_reap_orphans() == 0 && krffs_root_has_orphans() && krffs_root_halted() &&
-                  krffs_root_check_owed() && krffs_create("/b") != 0,
+                  krffs_root_check_owed() && krffs_create_at(&krffs_root_mount, "/b") != 0,
               rows == 0 ? "a boot scan whose orphan free fails counts it and halts the root"
                         : "a boot scan a header read stops counts the orphan and halts the root");
-        check(rows == 0 || krffs_node_head((krffs_node_t *)(disk_image + node), &head) != 0,
-              "a header the pointer interface cannot read answers the failure");
+        check(rows == 0 || krffs_head(&krffs_root_mount, node, &head) != 0,
+              "a header that cannot be read answers the failure");
         refused_offset = (uint64_t)-1;
         read_fails_at = (uint64_t)-1;
     }
@@ -3543,19 +3540,18 @@ static void boot_scan_failure_rows(void)
     dir = krffs_walk(&krffs_root_mount, "/d");
     node = krffs_walk(&krffs_root_mount, "/d/f");
     read_fails_at = node + KRFFS_FIELD_NAME;
-    check(krffs_child_err((krffs_node_t *)(disk_image + dir), "g", &err) == NULL && err == -EIO,
+    check(krffs_child_at_err(&krffs_root_mount, dir, "g", &err) == KRFFS_NO_NODE && err == -EIO,
           "a lookup that cannot read a name in the directory answers EIO, not ENOENT");
-    check(krffs_resolve_err("/d/g", &err) == NULL && err == -EIO, "and so does a walk of the path");
-    check(krffs_node_path((krffs_node_t *)(disk_image + node), path, sizeof(path)) == -EIO,
+    check(krffs_walk_err(&krffs_root_mount, "/d/g", &err) == KRFFS_NO_NODE && err == -EIO,
+          "and so does a walk of the path");
+    check(krffs_node_path_at(&krffs_root_mount, node, path, sizeof(path)) == -EIO,
           "and the path of the file whose name cannot be read");
     read_fails_at = dir + KRFFS_FIELD_NAME;
-    check(krffs_parent_node_err((krffs_node_t *)(disk_image + node), &err) == NULL && err == -EIO,
+    check(krffs_parent_offset_err(&krffs_root_mount, node, &err) == KRFFS_NO_NODE && err == -EIO,
           "a lookup of `..` that cannot read the directory's name answers EIO, not the root");
     read_fails_at = (uint64_t)-1;
-    check(krffs_child_err((krffs_node_t *)(disk_image + dir), "g", &err) == NULL &&
-              err == -ENOENT &&
-              krffs_parent_node_err((krffs_node_t *)(disk_image + node), &err) ==
-                  (krffs_node_t *)(disk_image + dir) &&
+    check(krffs_child_at_err(&krffs_root_mount, dir, "g", &err) == KRFFS_NO_NODE &&
+              err == -ENOENT && krffs_parent_offset_err(&krffs_root_mount, node, &err) == dir &&
               err == 0,
           "and once the reads succeed, a missing name is ENOENT and `..` the directory");
 
@@ -4125,8 +4121,8 @@ static void header_failure_rows(void)
               krffs_orphan_at(&krffs_root_mount, node) == 0,
           "mount root and orphan its file");
     read_fails_at = node + KRFFS_FIELD_TYPE;
-    krffs_remove_reserved_node(krffs_fs, krffs_node_of(node));
-    check(krffs_root_halted() && krffs_root_check_owed() && krffs_root_has_orphans(),
+    check(krffs_root_reap(node) != 0 && krffs_root_halted() && krffs_root_check_owed() &&
+              krffs_root_has_orphans(),
           "the last holder's failed reap leaves a halted dirty root");
     read_fails_at = (uint64_t)-1;
 }

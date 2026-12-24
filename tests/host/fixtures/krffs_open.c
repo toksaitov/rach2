@@ -1,14 +1,12 @@
 /**
- * Open mounted KRFFS at the flush that publishes a relocated node, walk a
- * model type's paths by the walk that takes no big lock and by the one that
- * may, and change a model ext2 file through the VFS by an open handle that is
- * not its node.
+ * Open files of a mounted KRFFS by path, walk a model type's paths, count a
+ * mount's operations, and change a model ext2 file through the VFS by an open
+ * handle that is not its node.
  *
  * The rule of mk/host-fixtures.mk extracts complete resolver and open
  * functions unchanged, with the namespace lock and the sleeping lock of
- * fs/sleeplock.c under it.
- * The block model and allocator are shared with krffsmount_hosttest.c.
- * Host threads switch only at the publication flush and namespace-lock wait.
+ * fs/sleeplock.c under it. The block model and allocator are shared with
+ * krffsmount_hosttest.c.
  */
 #define KRFFS_OPEN_TEST 1
 #define main            krffsmount_baseline_main
@@ -30,9 +28,6 @@
 #include "../fs_caps_first.h"
 
 extern void exit(int status);
-extern void open_thread_start(void (*fn)(void));
-extern void open_thread_wait(void);
-extern void open_thread_finish(void);
 
 static struct vfs_mount *mount_table[2];
 static struct vfs_mount **mounts = mount_table;
@@ -42,14 +37,9 @@ static int mount_slots = 1;
  * size that differs from this one does not compile. */
 #define MOUNT_HASH 1024u
 static struct vfs_mount *mount_hash[MOUNT_HASH];
-static struct cred root_cred; /* root's, for both processes */
-static process_t writer, reader;
-static fd_table_t reader_files;
+static struct cred root_cred; /* root's, for the one process */
+static process_t writer;
 static struct fs_struct dirs;
-/* The opener's descriptor, the flush hook's count of the open it started,
- * the namespace-lock waits, and the open flags and whether the open starts
- * before the copy is published. */
-static int opened_fd, publication_seen, lock_waits, opening_flags, before_publication;
 
 #define VFS_IS_DIR(mode) (((mode) & 0170000u) == 0040000u)
 
@@ -317,28 +307,17 @@ uint32_t block_flags(block_device_t *dev)
     return dev->flags;
 }
 
-/* Whether the opener sleeps in the namespace lock's wait, for `wq_active`;
- * changed only across a hand-off of the threads' mutex
- * (krffs_open_threads.c). */
-static int opener_asleep;
-
-/** The namespace-lock wait: check that the opener is the waiter, count the
- * wait, and suspend the opener until the writer has finished its
- * relocation, when the lock must be free. */
+/** End the run: the test's one thread waits for a lock that it holds itself,
+ * which nothing can end. */
 int wq_wait_event_nointr(wait_queue_t *wq, wq_cond_fn cond, void *arg)
 {
     (void)wq;
-    check(current_proc == &reader, "only opener waits for namespace lock");
-    lock_waits++;
-    opener_asleep = 1;
-    open_thread_wait();
-    opener_asleep = 0;
-    check(cond(arg), "writer releases namespace lock before opener resumes");
+    (void)cond;
+    (void)arg;
+    printf("krffs-open: fail: a wait that nothing can end\n");
+    exit(2);
     return 0;
 }
-
-/* kernel.lock_stat, off as at boot: the extracted lock times no hold. */
-int sleep_lock_stat;
 
 /** The killable wait of the sleeping lock, which no row takes: a call
  * fails the run. */
@@ -352,13 +331,12 @@ int wq_wait_event_killable(wait_queue_t *wq, wq_cond_fn cond, void *arg, const c
     return 0;
 }
 
-/** Whether a thread sleeps in a lock's wait: the opener, from its wait for
- * the namespace lock until the writer resumes it. krffsmount_hosttest.c
- * leaves its own out for this one. */
+/** No thread sleeps in a lock's wait. krffsmount_hosttest.c leaves its own
+ * out for this one. */
 int wq_active(const wait_queue_t *wq)
 {
     (void)wq;
-    return opener_asleep;
+    return 0;
 }
 
 struct synth_tail;
@@ -468,6 +446,7 @@ static int walk_to_object(const struct vpath *vp, int rc, int parent, int flags)
 struct walk_name {
     char *buf;
     int len;
+    int anchored;
 };
 
 /** The resolver's step through a /proc link to its object, which no row's
@@ -645,9 +624,6 @@ void vfs_tree_lock(void)
 /** Nothing to give back (`vfs_tree_lock`). */
 void vfs_tree_unlock(void)
 {}
-
-/* The lock over the sleeping locks' records, which sleeplock.c defines. */
-static struct spinlock records_lock = SPINLOCK_INIT;
 
 /* The protection of /proc/sys/fs that a final link meets, at its default,
  * and the debugfs type, which no row opens. */
@@ -884,22 +860,45 @@ static void fixture_name_put(struct vfs_name *name)
     }
 }
 
-/* A waiter of the sleeping lock always sleeps here: the threads take turns,
- * so a holder never runs beside it (proc/sched.h). */
-static int sched_spin_on(const struct process *owner, int cpu)
+/** A waiter of the sleeping lock always sleeps here: the test's one thread
+ * never runs beside a holder (proc/sched.h). */
+int sched_spin_on(const struct process *owner, int cpu)
 {
     (void)owner;
     (void)cpu;
     return 0;
 }
 
-/* The walk's memory of the boot root's names, `hop_memos`, is a static array,
- * which the extractor does not copy: this storage stands in for it, checked
- * below to be large enough. */
-static uint64_t fixture_hop_store[64];
-#define hop_memos ((struct hop_memo *)fixture_hop_store)
-
 static int cached_cross(struct vfs_ref *cur, int held);
+static int walk_landed(struct walk *w);
+static int walk_from_table(struct walk *w, const struct vfs_ref *start);
+
+/** Every node of a table here is a directory that anyone may search. */
+static int synth_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
+{
+    (void)mnt;
+    (void)node;
+    k_memset(st, 0, sizeof(*st));
+    st->mode = 0040555u;
+    st->nlink = 1;
+    return 0;
+}
+
+/** No walk of a row starts at a table's directory it may not stand on. */
+static int table_dir_path(const struct vfs_ref *at, char *out)
+{
+    (void)at;
+    (void)out;
+    return -ENOENT;
+}
+
+/** The same. */
+static int table_dir_is(const struct vfs_ref *at, void *node)
+{
+    (void)at;
+    (void)node;
+    return 0;
+}
 
 /* The waiters for a mount's operations and the clock: no row unmounts. */
 #define TICK_HZ 250u
@@ -918,19 +917,11 @@ static void drain_wake(wait_queue_t *wq)
 
 /* The kernel keeps slot 0's record apart from the table, which may move. */
 #define root_record (mounts[0])
-static int walk_keep_take(const struct vfs_ref *ref, int locked, struct walk_seen *seen);
 
 /** Both fixture processes make system calls; neither is a kernel thread. */
 int proc_is_kthread(const process_t *p)
 {
     (void)p;
-    return 0;
-}
-
-/** The fixture keeps no walk's answer for the rest of a call
- * (`walk_keep_take`), so no thread needs a spare keep. */
-static int walk_keep_spare(void)
-{
     return 0;
 }
 
@@ -978,21 +969,13 @@ static int32_t write_bounced(struct vfs_mount *mnt, void *handle, const uint8_t 
     return -EIO;
 }
 
+/* krffsmount.c has two functions of these names. */
+#define names_begin vfs_names_begin
+#define names_end   vfs_names_end
 #include "vfs_open.inc"
 #undef vfs_name_put
-#undef hop_memos
-
-typedef char
-    fixture_hop_fits[sizeof(fixture_hop_store) >= sizeof(struct hop_memo) * HOP_MEMOS ? 1 : -1];
-
-/** The walk's last check alone: the fixture keeps no walk's answer for the
- * rest of a call. */
-static int walk_keep_take(const struct vfs_ref *ref, int locked, struct walk_seen *seen)
-{
-    (void)ref;
-    (void)locked;
-    return walk_answer(seen) ? 0 : WALK_AGAIN;
-}
+#undef names_begin
+#undef names_end
 
 /** No thread keeps a walk's answer, so the mark of its keeps is NULL. */
 const void *vfs_walk_keeps_mark(void)
@@ -1307,12 +1290,6 @@ static void ext2_handles(void)
           "both ext2 opens are released");
 }
 
-/** All fixture files use the mounted KRFFS adapter. */
-static int mnt_is_root(const struct vfs_mount *mnt)
-{
-    return mnt->type == &vfs_krffs_type;
-}
-
 /** No fixture node belongs to a synthetic file system. */
 const struct vpath *vfs_synth_vpath(struct vfs_mount *mnt, void *node)
 {
@@ -1374,15 +1351,6 @@ static int32_t cred_access_attrs(const struct vfs_ref *r, const struct vfs_stat 
     return 0;
 }
 
-/** The memory-root permission branch is outside these rows. */
-static int32_t cred_access_node(const krffs_node_t *node, int want, int real)
-{
-    (void)node;
-    (void)want;
-    (void)real;
-    return 0;
-}
-
 /** The fixture has no set-id file to clear before truncation. */
 static int write_kill_setid(struct open_file *ofd)
 {
@@ -1390,23 +1358,11 @@ static int write_kill_setid(struct open_file *ofd)
     return 0;
 }
 
-/** Reject creation through the memory-root adapter. */
-static int krffs_stamp_new_node(krffs_node_t *node, const krffs_node_t *parent, uint32_t mode)
+/** No mount of a row is served by a program. */
+int vfs_served(const struct vfs_mount *mnt)
 {
-    (void)node;
-    (void)parent;
-    (void)mode;
-    check(0, "unexpected memory-root creation");
-    return -EIO;
-}
-
-/** Reject an unexpected memory-root open. */
-static int open_root_node(struct vfs_ref *ref, int flags)
-{
-    (void)ref;
-    (void)flags;
-    check(0, "unexpected memory-root open");
-    return -EIO;
+    (void)mnt;
+    return 0;
 }
 
 /** No synthetic link is opened in these rows. */
@@ -1525,8 +1481,21 @@ static void synth_mount_record(int fd, const struct vfs_ref *ref, const struct v
     check(0, "unexpected synthetic mount record");
 }
 
+/** No row holds an instance of devpts. */
+void pts_drop(int id)
+{
+    (void)id;
+}
+
+/** No row opens a file whose open needs the big lock. */
+static int synth_open_big(const struct vpath *vp)
+{
+    (void)vp;
+    return 0;
+}
+
 /** No row opens a file of debugfs. */
-static int32_t debugfs_bind(void *node, fd_entry_t *e, int flags)
+int32_t debugfs_bind(void *node, fd_entry_t *e, int flags)
 {
     (void)node;
     (void)e;
@@ -1585,138 +1554,6 @@ static int32_t handle_check(struct vfs_ref *ref, const struct handle_want *want)
     return want ? -ESTALE : 0;
 }
 
-/** Run the real open path in the second process. */
-static void open_published(void)
-{
-    opened_fd = do_open("target", opening_flags, 0644, NULL);
-}
-
-/**
- * The flush hook: start the open in the reader at the first flush where the
- * name still finds the original node (`before_publication`) or first finds
- * the copy, then remove the hook. The open runs on its own thread until it
- * waits for the namespace lock.
- */
-static void publication_flush(void)
-{
-    uint64_t found = krffs_child_at(&vol_of(&mount)->fs, 0, "target");
-    krffs_node_t old;
-
-    if (found == KRFFS_NO_NODE || (before_publication ? found != offset_of(&mount, original)
-                                                      : found >= offset_of(&mount, original))) {
-        return;
-    }
-    check(krffs_head(&vol_of(&mount)->fs, offset_of(&mount, original), &old) == 0 &&
-              old.type == KRFFS_RESERVED_NODE,
-          "open starts before old node is freed");
-    flush_hook = NULL;
-    publication_seen++;
-    current_proc = &reader;
-    open_thread_start(open_published);
-    current_proc = &writer;
-}
-
-/**
- * Relocate an open file while a second process opens it with `flags` at
- * the publication flush, or before it when `before` is set, and require
- * both opens to survive a second move and reuse of the first copy. A row
- * that never reaches the flush ends the test with status 2.
- */
-static void publication_open(int flags, int before)
-{
-    void *hole, *moved, *reused;
-    struct open_file *first, *second;
-    int fd, reuse;
-    char byte;
-
-    k_memset(&writer, 0, sizeof(writer));
-    k_memset(&reader, 0, sizeof(reader));
-    writer.cred = reader.cred = &root_cred;
-    writer.pid = 1;
-    reader.pid = 2;
-    writer.rlim[RLIM_NOFILE].cur = FD_TABLE_LIMIT;
-    reader.rlim[RLIM_NOFILE].cur = FD_TABLE_LIMIT;
-    current_proc = &writer;
-    setup();
-    writer.fds = &table;
-    writer.fs = &dirs;
-    reader.fds = &reader_files;
-    reader.fs = &dirs;
-    check(fd_table_init(reader.fds) == 0, "reader descriptor table");
-    mount_table[0] = &mount;
-    mount.state = VFS_ACTIVE;
-    mount.ns.holder = -1;
-    hole = create("hole");
-    fd = do_open("hole", 2, 0, NULL);
-    check(fd >= 0, "open free-extent fixture");
-    k_memset(payload, 'H', 4096);
-    check(kv_write(&mount, fd_slot(writer.fds, fd)->ofd->fhandle, payload, 4096, 0) == 4096,
-          "size free-extent fixture");
-    fd_free(writer.fds, fd);
-    create("separator");
-    original = create("target");
-    fd = do_open("target", 2, 0, NULL);
-    check(fd >= 0, "open original target");
-    first = fd_slot(writer.fds, fd)->ofd;
-    check(kv_write(&mount, first->fhandle, "A", 1, 0) == 1, "seed concurrent target");
-    create("blocker");
-    vfs_ns_lock(&mount);
-    check(kv_unlink(&mount, mount.root, "hole") == 0, "free earlier extent");
-    vfs_ns_unlock(&mount);
-    opening_flags = flags;
-    before_publication = before;
-    opened_fd = -1;
-    publication_seen = lock_waits = 0;
-    flush_hook = publication_flush;
-    k_memset(payload, 'B', 4096);
-    check(kv_write(&mount, first->fhandle, payload, 4096, 0) == 4096,
-          "relocate into earlier extent");
-    check(publication_seen == 1,
-          before ? "open injected before publication" : "open injected at publication flush");
-    if (!publication_seen) {
-        exit(2);
-    }
-    current_proc = &reader;
-    open_thread_finish();
-    current_proc = &writer;
-    check(opened_fd >= 0, "publication open succeeds");
-    if (opened_fd < 0) {
-        exit(2);
-    }
-    second = fd_slot(reader.fds, opened_fd)->ofd;
-    check(first->vnode == hole, "first relocation uses earlier free extent");
-    check(handle_node(&mount, first->fhandle) == first->vnode,
-          "a mounted KRFFS open record gives the node where the file now is");
-    loop_table[0].mnt = &mount;
-    loop_table[0].base = &mount;
-    loop_table[0].node = first->vnode;
-    check(vfs_truncate(&mount, first->fhandle, 0, 1) == -EBUSY,
-          "a truncation of a mounted KRFFS loop's backing file by its open record is EBUSY");
-    k_memset(&loop_table[0], 0, sizeof(loop_table[0]));
-    moved = first->vnode;
-    k_memset(payload, 'C', sizeof(payload));
-    check(kv_write(&mount, first->fhandle, payload, sizeof(payload), 0) == sizeof(payload),
-          "relocate again after publication open");
-    check(first->vnode != moved, "second relocation changes offset");
-    reused = create("reuse-copy");
-    check(reused == moved, "first copy offset reused");
-    reuse = do_open("reuse-copy", 2, 0, NULL);
-    check(reuse >= 0, "open reused copy offset");
-    check(kv_write(&mount, fd_slot(writer.fds, reuse)->ofd->fhandle, "R", 1, 0) == 1,
-          "write reused copy offset");
-    check(kv_read(&mount, first->fhandle, &byte, 1, 0) == 1 && byte == 'C',
-          "original open follows second move despite copy reuse");
-    check(kv_read(&mount, second->fhandle, &byte, 1, 0) == 1 && byte == 'C',
-          "concurrent open follows second move despite copy reuse");
-    check(first->fhandle == second->fhandle && lock_waits == 1,
-          "publication open waits and shares one open record");
-    fd_free(reader.fds, opened_fd);
-    fd_table_free(reader.fds);
-    teardown();
-    check(vfs_mount_refs(&mount) == 0 && vfs_mount_visits(&mount) == 0 && mount.ns.depth == 0,
-          "open releases every mount reference and lock");
-}
-
 /** Put `m` where a walk looks for it, as the kernel's mount does: in its
  * parent's list of children, and on the chain of its parent and the node it
  * covers unless it is nameless. */
@@ -1734,8 +1571,10 @@ static void mount_attach(struct vfs_mount *m)
     }
 }
 
-/** Check lock transfer across covered mounts and cleanup on open errors. */
-static void locked_walks(void)
+/** Open and create files of a mounted KRFFS by path, below a covering mount
+ * and with every error of an open, each of which leaves no reference and no
+ * lock. */
+static void path_opens(void)
 {
     struct vfs_mount child;
     struct vfs_ref ref;
@@ -1743,6 +1582,8 @@ static void locked_walks(void)
     int fd;
 
     current_proc = &writer;
+    writer.cred = &root_cred;
+    writer.pid = 1;
     writer.rlim[RLIM_NOFILE].cur = FD_TABLE_LIMIT;
     setup();
     writer.fds = &table;
@@ -1780,22 +1621,19 @@ static void locked_walks(void)
     mount_table[1] = &child;
     mount_slots = 2;
     mount_attach(&child);
-    check(vfs_resolve(NULL, "covered/created", VFS_WALK_LOCK, &ref, NULL, 0) == 0 &&
-              ref.mnt == &child && child.ns.depth == 1 && mount.ns.depth == 0,
-          "covered mount receives the resolution lock");
-    vfs_ns_unlock(ref.mnt);
+    check(vfs_resolve(NULL, "covered/created", 0, &ref, NULL, 0) == 0 && ref.mnt == &child,
+          "a walk goes on in the covering mount");
     vfs_ref_release(&ref);
-    check(vfs_resolve(NULL, "covered/../created", VFS_WALK_LOCK, &ref, NULL, 0) == 0 &&
-              ref.mnt == &mount && mount.ns.depth == 1 && child.ns.depth == 0,
-          "parent climb transfers the resolution lock");
-    vfs_ns_unlock(ref.mnt);
+    check(vfs_resolve(NULL, "covered/../created", 0, &ref, NULL, 0) == 0 && ref.mnt == &mount,
+          "a parent step climbs back to the covered mount");
     vfs_ref_release(&ref);
-    check(vfs_resolve(NULL, "covered/absent", VFS_WALK_LOCK, &ref, NULL, 0) == -ENOENT &&
-              mount.ns.depth == 0 && child.ns.depth == 0 && vfs_mount_visits(&child) == 0,
-          "failed walk releases the child mount lock and reference");
+    check(vfs_resolve(NULL, "covered/absent", 0, &ref, NULL, 0) == -ENOENT && mount.ns.depth == 0 &&
+              child.ns.depth == 0 && vfs_mount_visits(&child) == 0,
+          "a failed walk leaves no lock and no reference");
     mount_slots = 1;
     mount.children = NULL;
     k_memset(mount_hash, 0, sizeof(mount_hash));
+    kv_put(&mount, covered);
     teardown();
     check(vfs_mount_visits(&mount) == 0 && mount.ns.depth == 0,
           "failed opens release all references");
@@ -2111,21 +1949,19 @@ static void departed_proc_walks(void)
         return;
     }
     proc_live = 0;
-    rc = vfs_resolve(&start, ".", VFS_WALK_LOCK, &found, NULL, 0);
+    rc = vfs_resolve(&start, ".", 0, &found, NULL, 0);
     check(!rc && found.node == &ns, "dot stays on the held namespace inode");
     if (!rc) {
-        vfs_walk_unlock(found.mnt);
         vfs_ref_release(&found);
     }
-    rc = vfs_resolve(&start, "./..", VFS_WALK_LOCK, &found, NULL, 0);
+    rc = vfs_resolve(&start, "./..", 0, &found, NULL, 0);
     check(!rc && found.node == &pid, "parent selects the original process inode");
     if (!rc) {
-        vfs_walk_unlock(found.mnt);
         vfs_ref_release(&found);
     }
-    check(vfs_resolve(&start, "../.", VFS_WALK_LOCK, &found, NULL, 0) == -ESRCH,
+    check(vfs_resolve(&start, "../.", 0, &found, NULL, 0) == -ESRCH,
           "a second component checks search on the departed parent");
-    check(vfs_resolve(&start, "mnt", VFS_WALK_LOCK, &found, NULL, 0) == -ENOENT,
+    check(vfs_resolve(&start, "mnt", 0, &found, NULL, 0) == -ENOENT,
           "a child lookup cannot enter the replacement task");
     {
         struct vfs_scope scope = {.anchor = start, .anchor_real = "/proc/7/ns", .anchor_len = 10};
@@ -2207,19 +2043,14 @@ void socket_ref(struct socket *sock)
     (void)sock;
 }
 
-/** Run the opens at relocation publication, then the locked walks once
- * those pass: 0 when every row passes, 1 otherwise. */
+/** Run every row, the later ones only once those before pass: 0 when every row
+ * passes, 1 otherwise. */
 int main(void)
 {
     loops = loop_table;
     departed_proc_walks();
     visits();
-    publication_open(0, 0);
-    publication_open(O_CREAT, 0);
-    publication_open(0, 1);
-    if (!failures) {
-        locked_walks();
-    }
+    path_opens();
     if (!failures) {
         cached_walks();
     }
@@ -2227,8 +2058,7 @@ int main(void)
         ext2_handles();
     }
     if (!failures) {
-        printf("krffs-open: result: pass: publication open, offset reuse, walks and "
-               "ext2 handles\n");
+        printf("krffs-open: result: pass: opens, walks and ext2 handles\n");
     }
     return failures != 0;
 }

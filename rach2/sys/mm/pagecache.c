@@ -63,14 +63,13 @@ static void pc_copy_bytes(void *to, const void *from, uint32_t size)
     }
 }
 
-/** Whether a wait may sleep: only where a model scheduler runs the test. */
+/* Whether the caller may sleep, which a row over a model scheduler sets. */
+static int pc_host_sleeps;
+
+/** Whether a wait may sleep (`pc_host_sleeps`). */
 static int pc_may_sleep(void)
 {
-#ifdef PAGECACHE_HOST_WAIT
-    return 1;
-#else
-    return 0;
-#endif
+    return pc_host_sleeps;
 }
 
 /** Nothing to do between two looks at a page: a host test has no other
