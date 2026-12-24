@@ -349,13 +349,12 @@ int vfs_stamp_failed(void);
  * (`vfs_resolve_cached`) reaches the second, the third and the last, and a full
  * walk the rest: an attempt begins, with its start taken; a cached walk has
  * taken its start and sequence and not yet walked; it gave up; the walk has
- * looked a name up and not yet used the answer; it is about to take the
- * namespace lock of the mount it ends on; it found that something it had read
- * has changed and starts again; a call that changes what its walk found has its
- * walk's answer and has not yet taken the locks of its change; such a call
- * found the sequence moved once it had them and starts again; a walk sleeps
- * until no change is under way; ext2 is about to load an inode that no node in
- * memory has, with no node's lock held and its record not yet published
+ * looked a name up and not yet used the answer; it found that something it had
+ * read has changed and starts again; a call that changes what its walk found
+ * has its walk's answer and has not yet taken the locks of its change; such a
+ * call found the sequence moved once it had them and starts again; a walk
+ * sleeps until no change is under way; ext2 is about to load an inode that no
+ * node in memory has, with no node's lock held and its record not yet published
  * (`node_for`); the block cache is about to read a block from its device
  * (`fill_victim`), which a test only counts, since the reader may hold a
  * directory's lock; an open that creates has found its name missing and is
@@ -370,20 +369,19 @@ int vfs_stamp_failed(void);
 #define WALK_GATE_UNLOCKED 1
 #define WALK_GATE_MISS     2
 #define WALK_GATE_LOOKUP   3
-#define WALK_GATE_NSLOCK   4
-#define WALK_GATE_RESTART  5
-#define WALK_GATE_HANDOFF  6
-#define WALK_GATE_RETRY    7
-#define WALK_GATE_WAIT     8
-#define WALK_GATE_LOAD     9
-#define WALK_GATE_READ     10
-#define WALK_GATE_LINK     11
-#define WALK_GATE_EFFECT   12
-#define WALK_GATE_DOTDOT   13
-#define WALK_GATE_FOLLOW   14
-#define WALK_GATE_DONE     15
-#define WALK_GATE_CACHED   16
-#define WALK_GATE_EVENTS   17
+#define WALK_GATE_RESTART  4
+#define WALK_GATE_HANDOFF  5
+#define WALK_GATE_RETRY    6
+#define WALK_GATE_WAIT     7
+#define WALK_GATE_LOAD     8
+#define WALK_GATE_READ     9
+#define WALK_GATE_LINK     10
+#define WALK_GATE_EFFECT   11
+#define WALK_GATE_DOTDOT   12
+#define WALK_GATE_FOLLOW   13
+#define WALK_GATE_DONE     14
+#define WALK_GATE_CACHED   15
+#define WALK_GATE_EVENTS   16
 
 /**
  * Count `event` for the thread the walk gate is armed for, and stop it at

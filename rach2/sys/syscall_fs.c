@@ -6619,7 +6619,7 @@ long sys_pivot_root(isr_params_t *params)
 /**
  * Who may remove the name `leaf` from the directory `parent`: from a sticky
  * directory the entry's owner, the directory's owner, or a privileged caller
- * (`cred_sticky_ok`), and from any other whoever may write it, which the caller
+ * (CAP_FOWNER), and from any other whoever may write it, which the caller
  * has just checked under the directory's lock (`dir_recheck`). A name the
  * directory does not have passes, since no one owns it. Returns 0, -EPERM, or
  * the type's error.
@@ -8577,7 +8577,7 @@ static int fd_change_lock(int fd)
  * where it needs it (`fd_ofd_unref`). Without the big lock the slot is
  * cleared before the description ends, as Linux takes a file out of
  * the table before its `fput`, since a walk of the table under its lock
- * reads the description of every entry (`fd_ofd_holders`).
+ * reads the description of every entry.
  */
 static void fd_teardown(fd_table_t *table, int fd, fd_entry_t *e)
 {

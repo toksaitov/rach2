@@ -673,32 +673,6 @@ Another text fails with
 and a read or a write with
 .Er ENODEV
 when the machine has no disk 0.
-.It Pa vfs/bind_trace
-Mode 0600; a Rach2 file with no Linux counterpart, for the mount suite's
-rows on a bind whose source moves while it waits.
-A write of
-.Ql arm
-empties the trace and starts it, and
-.Ql off
-empties and stops it; another text fails with
-.Er EINVAL .
-While it runs, the kernel records each bind's copy of the node of a
-descriptor that names its source, its hold on the source, each check of
-the source's type and path, and each move of a KRFFS node by a write that
-grows its file, 64 events at most.
-Reads a line
-.Ql SEQ KIND PID A B
-for each event in order, SEQ counting from 0, where KIND is
-.Ql copy ,
-.Ql hold
-or
-.Ql judge
-with the node in A and 0 in B, or
-.Ql move
-from the node A to B, and PID is the process that made the call; then
-.Ql lost N ,
-the events past the 64.
-A node of a mounted KRFFS volume is its inode number.
 .It Pa vfs/walk_gate
 Mode 0600; a Rach2 file with no Linux counterpart, with which the suites'
 rows on path lookup change the tree at a known point of a walk.
@@ -708,16 +682,14 @@ counts from zero the walk events the thread PID reaches, and stops it in
 the kernel the first time it reaches EVENT, or nowhere for
 .Ql count :
 .Ql full ,
-where a walk that may take the big lock begins, its start taken;
+where an attempt of a walk begins, its start taken;
 .Ql unlocked ,
-where a walk that never takes the big lock has taken its start and the walk
-sequence;
+where a call's first, single attempt, which asks its own path's counts alone,
+has taken its start and those counts;
 .Ql miss ,
-where such a walk gives up, and the call takes the big lock;
+where that attempt gives up, and the call walks the whole path;
 .Ql lookup ,
 after a walk's lookup of a name, where a lookup that reads the disk sleeps;
-.Ql nslock ,
-where a walk is about to take the namespace lock of the mount it ends on;
 .Ql restart ,
 where a walk that found the tree changed since it began starts again;
 .Ql handoff ,
@@ -734,9 +706,6 @@ directory's lock let go;
 .Ql read ,
 where the block cache is about to read a block from its device, which a
 test only counts, since the reader may hold a directory's lock;
-.Ql kept ,
-where a call has let go of its walk's namespace lock and still uses what
-the walk found, which the walk keeps until the call ends;
 .Ql link ,
 where an open that creates has found its name missing and is about to
 look for a link there to create through;
@@ -745,7 +714,7 @@ where a change reaches the file system, which a test only counts: a
 creation, a removal, a rename, a truncation, a change of attributes, or
 the publication of a mount or a bind;
 .Ql dotdot ,
-where a walk that may take the big lock is about to take a
+where a walk other than that attempt is about to take a
 .Ql .. ;
 .Ql follow ,
 where such a walk has read a symbolic link's absolute target and not yet
@@ -753,8 +722,8 @@ moved to the root;
 .Ql done ,
 where such a walk has reached its end and not yet made its last check; or
 .Ql cached ,
-where a walk that never takes the big lock has followed a symbolic link and
-not yet taken the next name.
+where that attempt has followed a symbolic link and not yet taken the next
+name.
 .Ql release
 lets the stopped thread go on, as a signal does.
 .Ql begin
@@ -786,15 +755,11 @@ and the changes the gate holds.
 Reads one line:
 .Ql pid P stop EVENT waiting W ,
 the count of each event by its name in the order above, then
-.Ql tokens T active A keep K ,
+.Ql tokens T active A ,
 EVENT being
 .Ql -
 once the stop is used or released, W 1 while the thread sleeps there, T
-the changes the gate holds open, A all those under way, and K where the
-newest walk keep of the thread P lies in its KRFFS, the boot root or a
-mounted volume, its last published offset plus 1, or 0 for none.
-A relocation under way publishes the new offset once the move has ended,
-and two file systems can give one value.
+the changes the gate holds open, and A all those under way.
 Another text fails with
 .Er EINVAL .
 .It Pa sched/base_slice_ns

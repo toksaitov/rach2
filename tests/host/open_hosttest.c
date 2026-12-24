@@ -568,22 +568,6 @@ int path_buf_set_dir(char *buf, struct vfs_mount *mnt, void *node, const char *b
     return mnt && vfs_proc_dir_owner(&ref) != NULL;
 }
 
-/** No path page of the model keeps a walk's start. */
-int path_bufs_hold(const struct vfs_mount *mnt, const void *node)
-{
-    (void)mnt;
-    (void)node;
-    return 0;
-}
-
-/** No walk of the model holds a directory. */
-int vfs_walk_holds(const struct vfs_mount *mnt, const void *node)
-{
-    (void)mnt;
-    (void)node;
-    return 0;
-}
-
 /** The working directory's start, which the model's mounts never cover. */
 int path_buf_set_cwd(char *buf, const struct vfs_ref *at, const char *cwd)
 {
@@ -1025,24 +1009,6 @@ static uint8_t mapped_disk[2 * PAGE_SIZE];
  * as another thread of the caller may store into it then. */
 static int mapped_reads, mapped_read_fails;
 static char *mapped_caller;
-
-/** The node a walk's keep has now: no walk keeps one here. */
-void vfs_ref_now(struct vfs_ref *ref)
-{
-    (void)ref;
-}
-
-/** The newest walk keep, for a call that runs an attempt again: none here. */
-const void *vfs_walk_keeps_mark(void)
-{
-    return NULL;
-}
-
-/** Give back the keeps since `mark`: no walk keeps one here. */
-void vfs_walk_keeps_back(const void *mark)
-{
-    (void)mark;
-}
 
 /** Report an accessible regular file with set-id bits, or in the chdir row a
  * directory. The read may sleep for the disk, and the call queued for the row
@@ -2976,15 +2942,6 @@ int vfs_leaf_named(struct vfs_mount *mnt, const void *node, const char *name)
     if (mnt == &fl_mount) {
         fl_note("M");
     }
-    return 0;
-}
-
-/** No row's directory is a process's root. */
-int vfs_leaf_root(struct vfs_mount *mnt, void *node, const char *name)
-{
-    (void)mnt;
-    (void)node;
-    (void)name;
     return 0;
 }
 

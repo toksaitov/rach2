@@ -379,7 +379,7 @@ $(CASE_DIR)/heaproom/tree.disk: tests/system/suites.mk $(MKMBR) \
 # could not address. It is that large on purpose: a few gigabytes would be
 # satisfied by an implementation that kept 33 bits, and it is attached over
 # AHCI because the ATA driver's 28-bit LBA stops at 128 GiB.
-# `tests/run fdlock`: pending KRFFS relocation, orphan truncation, and
+# `tests/run fdlock`: a lock on a KRFFS file that moves, orphan truncation and
 # concurrent raw offsets. Both boots keep the guest's flushes from the host
 # (cache=unsafe), for the reasons tests/system/Readme.md gives.
 # Its cases are tests/cases/guest.fdlock.json, with no target here.

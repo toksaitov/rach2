@@ -368,9 +368,8 @@ as on Linux.
 makes all three kinds.
 .Ss Descriptors and close
 An ordinary open starts at offset zero with a new open file description.
-On mounted KRFFS, opening a pathname during file relocation waits
-for the move to finish before registering the open handle.
-The handle follows later relocations, including after reuse of an old extent.
+On KRFFS a write that grows a file may move it on the medium, and every
+descriptor of the file follows it.
 Descriptors are allocated from the lowest available number.
 The process's table starts with 16 entries and grows up to 1024,
 subject to its descriptor resource limit.
@@ -610,10 +609,8 @@ among them, is not opened, a
 file takes no snapshot, and a mounted file system counts no open and no
 release for the descriptor.
 The descriptor keeps its file as an open descriptor does.
-A mounted KRFFS volume, which keeps a node only while it is open,
-counts a pin for the descriptor instead: an unlink, or a rename over the
-file, leaves the file without a name until the descriptor's last close,
-and
+An unlink, or a rename over the file, leaves the file without a name until
+the descriptor's last close; on KRFFS
 .Xr rmdir 2
 of a directory it refers to returns
 .Er EBUSY .
@@ -858,8 +855,7 @@ or truncation with
 .Dv O_TRUNC .
 .It Bq Er EROFS
 Creation or truncation requires a write on a read-only mount, write
-access was requested on a read-only mount (the KRFFS boot root alone is
-exempt), creation was requested in a synthetic namespace, or a required
+access was requested on a read-only mount, creation was requested in a synthetic namespace, or a required
 write operation is not implemented.
 .It Bq Er ESRCH
 .Fn close
