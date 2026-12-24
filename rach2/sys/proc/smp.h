@@ -341,6 +341,11 @@ void bkl_entry_pop(const struct bkl_entry_saved *saved);
  */
 int isr_call_entry(const struct process *p, uint32_t *cmd);
 
+/** Whether the system call that thread `p` is in, if any, came through the
+ * i386 ABI of an x86-64 kernel, by its frame; 0 for a kernel thread and on
+ * i686. Defined by the architecture (arch/x86/isr.c). */
+int isr_call_compat(const struct process *p);
+
 /** Return the slot of ioctl request `cmd` plus one, for `smp_call_end`, 0
  * when every slot holds another request, and charge the hold under way on
  * this processor to the request as well as to the call when the processor
@@ -350,12 +355,13 @@ int isr_call_entry(const struct process *p, uint32_t *cmd);
 int bkl_note_ioctl(uint32_t cmd);
 
 /** Count the system call `nr` that ends now on this processor's counts,
- * which a read of bkl/calls sums, and, for `ioctl` above 0, the same under
- * that request's slot: with the cycle account on (`sched_cycle_account`),
+ * which a read of bkl/calls sums, and the same again as an i386 call on
+ * x86-64 for `compat` set and, for `ioctl` above 0, under that request's
+ * slot: with the cycle account on (`sched_cycle_account`),
  * its time too, from `start`, the cycle count before its entry chose the
  * big lock, to now, which includes any wait for the lock and its sleeps; a
  * `start` of 0 counts the call alone. Interrupts are off. */
-void smp_call_end(uint32_t nr, int ioctl, uint64_t start);
+void smp_call_end(uint32_t nr, int compat, int ioctl, uint64_t start);
 
 /** Count a sample of the kernel's time from the tick, which found this
  * processor in kernel mode at `pc`, with the frame pointer `fp`, which gives

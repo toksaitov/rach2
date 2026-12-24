@@ -11,8 +11,10 @@
 #include "../klog.h"
 #include "../lib/kerrno.h"
 #include "../lib/kstd.h"
+#include "../lib/spinlock.h"
 #include "../mm/kheap.h"
 #include "../mm/usercopy.h"
+#include "../proc/mutex.h"
 #include "../proc/wait_queue.h"
 #include "../syscall.h"
 #include "../syscall_internal.h"
@@ -31,22 +33,48 @@
 #define SEEK_TO_DATA 3
 
 /* An open's place: the byte its next record begins at, as `klog_written`
- * counts, and that record's sequence number. */
+ * counts, and that record's sequence number, a pair under `kmsg_lock`. One
+ * read of an open at a time has `reading`, its wait too, so that two never
+ * give one record twice, as Linux's `user->lock` keeps them apart; a seek does
+ * not wait for it. */
 struct kmsg_place {
-    uint32_t at;
+    struct mutex reading;
+    volatile uint32_t at;
     uint32_t seq;
 };
 
 static wait_queue_t kmsg_wq;
 
-/* How many opens there are, and how much the log had when the readers were
- * last woken. */
-static uint32_t kmsg_opens;
+/* The places of the opens, and how many there are; a leaf. */
+static struct spinlock kmsg_lock = SPINLOCK_INIT_NAMED("kmsg");
+static volatile uint32_t kmsg_opens;
+
+/* How much the log had when the readers were last woken. */
 static volatile uint32_t kmsg_told;
+
+/** Put the place `p` at `at`, whose record's number is `seq`. */
+static void place_set(struct kmsg_place *p, uint32_t at, uint32_t seq)
+{
+    uint32_t flags = spin_lock_irqsave(&kmsg_lock);
+
+    p->at = at;
+    p->seq = seq;
+    spin_unlock_irqrestore(&kmsg_lock, flags);
+}
+
+/** Count one open more or less, by `by`. */
+static void opens_add(int by)
+{
+    uint32_t flags = spin_lock_irqsave(&kmsg_lock);
+
+    kmsg_opens += (uint32_t)by;
+    spin_unlock_irqrestore(&kmsg_lock, flags);
+}
 
 int32_t kmsg_open(fd_entry_t *e, int flags)
 {
     struct kmsg_place *p;
+    uint32_t at, seq;
 
     if ((flags & 3) != 1 && !syslog_allowed()) {
         return -EPERM;
@@ -55,9 +83,11 @@ int32_t kmsg_open(fd_entry_t *e, int flags)
     if (!p) {
         return -ENOMEM;
     }
-    klog_seek(klog_written() - klog_len(), &p->at, &p->seq);
+    mutex_init(&p->reading, "kmsg_read");
+    klog_seek(klog_written() - klog_len(), &at, &seq);
+    place_set(p, at, seq);
     e->priv = p;
-    kmsg_opens++;
+    opens_add(1);
     return 0;
 }
 
@@ -66,7 +96,7 @@ void kmsg_close(fd_entry_t *e)
     if (e->priv) {
         kfree(e->priv);
         e->priv = NULL;
-        kmsg_opens--;
+        opens_add(-1);
     }
 }
 
@@ -146,42 +176,57 @@ static int kmsg_more(void *arg)
     return ((struct kmsg_place *)arg)->at != klog_written();
 }
 
-int32_t kmsg_read(fd_entry_t *e, char __user *buf, uint32_t count)
+/** `kmsg_read` for the reader that has `p->reading`. */
+static int32_t place_read(struct kmsg_place *p, int nonblock, char __user *buf, uint32_t count)
 {
-    struct kmsg_place *p = (struct kmsg_place *)e->priv;
-    struct kmsg_place next;
     char rec[KLOG_RECORD_MAX];
     char *out;
-    uint32_t n;
+    uint32_t n, at, seq, was, flags;
     int len;
 
     while (!kmsg_more(p)) {
-        if (e->ofd->status_flags & OFD_NONBLOCK) {
+        if (nonblock) {
             return -EAGAIN;
         }
         if (wq_wait_event_as(&kmsg_wq, kmsg_more, p, "devkmsg_read") < 0) {
             return -EINTR;
         }
     }
-    next = *p;
-    len = klog_record(rec, &next.at, &next.seq);
+    flags = spin_lock_irqsave(&kmsg_lock);
+    at = p->at;
+    was = seq = p->seq;
+    spin_unlock_irqrestore(&kmsg_lock, flags);
+    len = klog_record(rec, &at, &seq);
     if (len <= 0) {
-        *p = next;
+        place_set(p, at, seq);
         return len == 0 ? -EAGAIN : -EPIPE;
     }
     out = (char *)kmalloc(KMSG_READ_MAX);
     if (!out) {
         return -ENOMEM;
     }
-    n = kmsg_format(out, rec, (uint32_t)len, p->seq);
+    n = kmsg_format(out, rec, (uint32_t)len, was);
     if (n > count) {
         kfree(out);
         return -EINVAL;
     }
-    *p = next;
+    place_set(p, at, seq);
     len = copy_to_user(buf, out, n) != 0 ? -EFAULT : (int)n;
     kfree(out);
     return len;
+}
+
+int32_t kmsg_read(fd_entry_t *e, char __user *buf, uint32_t count)
+{
+    struct kmsg_place *p = (struct kmsg_place *)e->priv;
+    int32_t rc = mutex_lock_interruptible(&p->reading);
+
+    if (rc != 0) {
+        return rc;
+    }
+    rc = place_read(p, (e->ofd->status_flags & OFD_NONBLOCK) != 0, buf, count);
+    mutex_unlock(&p->reading);
+    return rc;
 }
 
 /** Read the priority `<N>` that may begin the text at `*text`, and leave
@@ -256,23 +301,23 @@ int32_t kmsg_write(fd_entry_t *e, const char __user *buf, uint32_t count)
 
 short kmsg_poll(fd_entry_t *e, short events, struct wait_queue **wq)
 {
-    const struct kmsg_place *p = (const struct kmsg_place *)e->priv;
+    uint32_t at = ((const struct kmsg_place *)e->priv)->at;
     short got = POLLOUT;
 
     if (wq) {
         *wq = &kmsg_wq;
     }
-    if (p->at != klog_written()) {
+    if (at != klog_written()) {
         got |= POLLIN;
     }
     got &= events;
-    return (short)(klog_clamp(p->at) != p->at ? got | POLLERR | (events & POLLPRI) : got);
+    return (short)(klog_clamp(at) != at ? got | POLLERR | (events & POLLPRI) : got);
 }
 
 int64_t kmsg_llseek(fd_entry_t *e, int64_t offset, int whence)
 {
     struct kmsg_place *p = (struct kmsg_place *)e->priv;
-    uint32_t to;
+    uint32_t to, at, seq;
 
     if (offset != 0) {
         return -ESPIPE;
@@ -290,7 +335,8 @@ int64_t kmsg_llseek(fd_entry_t *e, int64_t offset, int whence)
     default:
         return -EINVAL;
     }
-    klog_seek(to, &p->at, &p->seq);
+    klog_seek(to, &at, &seq);
+    place_set(p, at, seq);
     return 0;
 }
 

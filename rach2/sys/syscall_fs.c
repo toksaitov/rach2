@@ -509,9 +509,7 @@ static int fd_close_locks(const fd_entry_t *e, int installed)
         rc = fd_close_flush(e);
     }
     if (e->ops == &mq_ops) {
-        bkl_enter();
         mq_flush(e);
-        bkl_exit();
     }
     if (!locks)
         return rc;
@@ -1779,6 +1777,7 @@ static int32_t write_check(const fd_entry_t *entry)
 static int size_guarded(struct vfs_mount *mnt, void *node);
 static int ofd_append_only(const struct open_file *ofd);
 static int fd_change_lock(int fd);
+static int fd_leaves_first(const fd_entry_t *e);
 static int rw_call_lock(const fd_entry_t *e, uint32_t free);
 
 /**
@@ -2224,39 +2223,16 @@ static long writev(fd_entry_t *entry, uintptr_t iov_user, int iovcnt)
     return writev_elements(entry, iov_user, iovcnt, (uint32_t)wanted);
 }
 
-/**
- * The big lock for readv or writev of the descriptor `e`, held for the call
- * (`fd_get`): none for a pipe end, a Unix socket (`file_ops_lock`) or a socket
- * `fd_net_unlocked` admits, whose operations run without it, or for an end of
- * a pseudo-terminal or a file of /proc or /sys whose mode has the bit `free`,
- * FD_MODE_READ_FREE or FD_MODE_WRITE_FREE (`rw_call_lock`), as read and write
- * of one do, and taken for every other descriptor, whose vector paths still
- * need it. Returns whether it was taken, for `file_ops_unlock`.
- */
-static int vec_call_lock(fd_entry_t *e, uint32_t free)
-{
-    if (fd_net_unlocked(e)) {
-        return 0;
-    }
-    if (e && (pipe_is(e) || e->type == FD_TYPE_UNIX)) {
-        return file_ops_lock(e);
-    }
-    if (pty_slave_tty(e) || pty_master_link(e) || (e && e->type == FD_TYPE_PROC)) {
-        return rw_call_lock(e, free);
-    }
-    bkl_enter();
-    return 1;
-}
-
 /** writev(2): the descriptor, vector and count in the caller's registers,
- * under the big lock unless `vec_call_lock` leaves it out or it is a file whose
- * writes run without it (`file_vfs_writes_unlocked`). The descriptor is looked
- * up once, so that a dup2 by another sharer of the table cannot put a file
- * that needs the lock in its place after that choice. */
+ * under the big lock where a write(2) of the descriptor takes it
+ * (`rw_call_lock`), as Linux's vfs_writev takes no lock that vfs_write does
+ * not. The descriptor is looked up once, so that a dup2 by another sharer of
+ * the table cannot put a file that needs the lock in its place after that
+ * choice. */
 long sys_writev(isr_params_t *params)
 {
     fd_entry_t *e = current_proc ? fd_get(current_proc->fds, (int)SC_ARG(params, 0)) : NULL;
-    int big = file_vfs_writes_unlocked(e) ? 0 : vec_call_lock(e, FD_MODE_WRITE_FREE);
+    int big = rw_call_lock(e, FD_MODE_WRITE_FREE);
     long rc = writev(e, SC_ARG(params, 1), (int)SC_ARG(params, 2));
 
     file_ops_unlock(big);
@@ -3703,7 +3679,7 @@ static int32_t name_change_from_user(int dirfd, const char __user *upath, name_c
                                      int32_t (*locked)(const char *path, int end, const void *arg),
                                      const void *arg)
 {
-    char *raw, *path;
+    char *raw = NULL, *path;
     int32_t rc = upath ? user_text(upath, &raw) : -EFAULT;
     int end, big;
 
@@ -4604,7 +4580,8 @@ void *fd_kept_node(const struct fd_kept *kept, const struct vfs_mount *mnt, void
  * The copy leaves the list under the root's namespace lock, as every holder
  * that `fd_node_holders` finds in a list of its own does, and the orphan's
  * check runs under the same hold; the rest of the release, which may close
- * the description, runs after it.
+ * the description, runs after it. The big lock is taken as a close takes it
+ * (`fd_leaves_first`).
  */
 void fd_unkeep(struct fd_kept *kept)
 {
@@ -4616,7 +4593,7 @@ void fd_unkeep(struct fd_kept *kept)
     if (!kept) {
         return;
     }
-    big = big_take();
+    big = fd_leaves_first(&kept->e) ? 0 : big_take();
     locked = fd_release_lock(&kept->e);
     flags = spin_lock_irqsave(&fd_kept_lock);
     for (link = &fd_kept_list; *link != kept; link = &(*link)->next) {
@@ -7513,7 +7490,7 @@ static void open_record_parent(struct open_file *ofd, const char *name)
     char *page = NULL, *copy;
     char leaf[VFS_NAME_MAX + 1];
     struct vfs_mount *mnt;
-    uint64_t dir_ino, ino;
+    uint64_t dir_ino = 0, ino;
     uint32_t len;
     int rc, big;
 
@@ -7713,7 +7690,7 @@ static int32_t attr_change_unlocked(int dirfd, char *raw, int follow, attr_chang
 static int32_t attr_change_from_user(int dirfd, const char __user *upath, int follow,
                                      attr_change_t change, attr_locked_t locked, const void *arg)
 {
-    char *raw, *path;
+    char *raw = NULL, *path;
     int32_t rc = upath ? user_text(upath, &raw) : -EFAULT;
     int dir, big;
 
@@ -9884,8 +9861,10 @@ int fs_clone_request(uint32_t request)
 
 int fs_ioctl_none(const fd_entry_t *entry, uint32_t request)
 {
-    return !entry->ops && (entry->type == FD_TYPE_FILE || entry->type == FD_TYPE_DIR) &&
-           request != FS_IOC_GETFLAGS && request != FS_IOC_SETFLAGS &&
+    int plain = entry->type == FD_TYPE_PROC || entry->type == FD_TYPE_SYNTH_DIR ||
+                (!entry->ops && (entry->type == FD_TYPE_FILE || entry->type == FD_TYPE_DIR));
+
+    return plain && request != FS_IOC_GETFLAGS && request != FS_IOC_SETFLAGS &&
            request != FS_IOC_GETVERSION && !fs_clone_request(request);
 }
 
@@ -10713,11 +10692,12 @@ static long lseek_call(isr_params_t *params, fd_entry_t *entry)
  * that a seek from its end, to its data or to a hole asks, is read as fstat
  * reads it (`file_attrs_unlocked`), the description's lock over its offset;
  * a directory that `file_vfs_unlocked` admits, whose listing its type reads
- * under the directory's lock; a device whose every seek is to 0; and any
- * descriptor the call refuses without looking at its object, an O_PATH one,
- * a pipe, a socket or a terminal among them. Another device, the
- * framebuffer, a /dev or /proc listing and every other seek of a file or a
- * directory take it.
+ * under the directory's lock; a file or a directory of /proc, /sys or /dev,
+ * whose seek changes the offset alone, under the description's lock
+ * (`seek_listing`); a device whose every seek is to 0; and any descriptor the
+ * call refuses without looking at its object, an O_PATH one, a pipe, a socket
+ * or a terminal among them. Another device, the framebuffer and every other
+ * seek of a file or a directory take it.
  */
 static int seek_unlocked(fd_entry_t *e, int whence)
 {
@@ -10736,8 +10716,7 @@ static int seek_unlocked(fd_entry_t *e, int whence)
     if (e->type == FD_TYPE_DEVICE) {
         return devfs_lseek_zero(e);
     }
-    return e->type != FD_TYPE_FRAMEBUFFER && e->type != FD_TYPE_SYNTH_DIR &&
-           e->type != FD_TYPE_PROC;
+    return e->type != FD_TYPE_FRAMEBUFFER;
 }
 
 /** lseek(2): `lseek_call`, under the big lock for a descriptor that
@@ -11378,11 +11357,14 @@ long sys_read(isr_params_t *params)
  * cannot write, or the read's own.
  *
  * Readiness is asked of the object behind the descriptor: its vtable
- * answers `poll`. No other process can take the bytes of a device between the
- * question and the read: the call holds the big lock, the switch an
- * interrupt asks for waits for the system call's exit, and an interrupt
- * only adds bytes. A file of /proc or /sys, which is read without the big
- * lock, never waits for bytes. Any other descriptor is read by `read_entry`.
+ * answers `poll`. No other process can take the bytes of a device that is read
+ * under the big lock between the question and the read: the call holds that
+ * lock, the switch an interrupt asks for waits for the system call's exit, and
+ * an interrupt only adds bytes. A file of /proc or /sys never waits for bytes.
+ * An object read without the big lock, an eventfd or an input device, can lose
+ * its bytes to another reader there, and a blocking read then waits for the
+ * next, as Linux's do_loop_readv_writev, which asks nothing, waits in every
+ * later element. Any other descriptor is read by `read_entry`.
  *
  * A terminal answers 0 whatever it has. Its read returns one line, and a
  * second line in the next buffer would answer a question the reader did not
@@ -11743,12 +11725,12 @@ static long readv(fd_entry_t *entry, uintptr_t iov_user, int iovcnt)
 }
 
 /** readv(2): the descriptor, vector and count in the caller's registers,
- * under the big lock unless `vec_call_lock` leaves it out. The descriptor is
- * looked up once, as `sys_writev` does. */
+ * under the big lock where a read(2) of the descriptor takes it
+ * (`rw_call_lock`). The descriptor is looked up once, as `sys_writev` does. */
 long sys_readv(isr_params_t *params)
 {
     fd_entry_t *e = current_proc ? fd_get(current_proc->fds, (int)SC_ARG(params, 0)) : NULL;
-    int big = vec_call_lock(e, FD_MODE_READ_FREE);
+    int big = rw_call_lock(e, FD_MODE_READ_FREE);
     long rc = readv(e, SC_ARG(params, 1), (int)SC_ARG(params, 2));
 
     file_ops_unlock(big);
@@ -12439,7 +12421,7 @@ static int32_t dir_from_user(const char __user *upath,
                              int32_t (*locked)(char *path))
 {
     struct file_walk w;
-    char *raw, *path;
+    char *raw = NULL, *path;
     int32_t rc = upath ? user_text(upath, &raw) : -EFAULT;
     int tries, big;
 
@@ -15271,7 +15253,7 @@ static int32_t statfs_unlocked(const char *raw, struct user_statfs __user *out)
 
 long ksys_statfs(const char __user *upath, struct user_statfs __user *out)
 {
-    char *raw, *path;
+    char *raw = NULL, *path;
     int dir, big;
     int32_t rc = upath ? user_text(upath, &raw) : -EFAULT;
 
@@ -16136,11 +16118,10 @@ static int mount_root_is(struct vfs_mount *m, uint64_t ino)
  * descriptor's directory (`walk_text_begin`), as Linux's `vfs_statx`
  * walks a path under RCU first (fs/namei.c:2651-2653). `*root`, unless `root`
  * is NULL, takes whether the file is the root of its mount, as
- * `stat_mount_root` gives it. A file of /proc or /dev is one only on a bind
- * mount, since the root of any other mount of theirs is a directory, and is
- * then left to `stat_mount_root`, as is one whose description records no
- * mount. 0, a negative errno, or CALL_LOCKED with nothing done but `*kst`
- * written, for `stat_at` under the big lock.
+ * `stat_mount_root` gives it: a node of /proc, /sys or /dev is judged by its
+ * class (`vfs_synth_is_root`), and a description of one that keeps no node
+ * is left to `stat_mount_root`. 0, a negative errno, or CALL_LOCKED with
+ * nothing done but `*kst` written, for `stat_at` under the big lock.
  */
 static int32_t stat_at_unlocked(int dirfd, const char *raw, int flags, struct kstat *kst, int *root)
 {
@@ -16161,9 +16142,10 @@ static int32_t stat_at_unlocked(int dirfd, const char *raw, int flags, struct ks
         }
         if (file_attrs_unlocked(entry)) {
             *root = mount_root_is(entry->ofd->vmnt, kst->st_ino);
-        } else if (kst->st_mnt_id == 0 ||
-                   (entry->ofd && entry->ofd->synth_mnt && !entry->ofd->synth_mnt->bind_of)) {
+        } else if (kst->st_mnt_id == 0) {
             *root = 0;
+        } else if (entry->ofd && entry->ofd->synth_mnt) {
+            *root = vfs_synth_is_root(entry->ofd->synth_mnt, entry->ofd->synth_node);
         } else {
             return CALL_LOCKED;
         }
@@ -16207,7 +16189,7 @@ static int32_t stat_cached_path(struct unlocked_path *up, int dir, int follow, s
     }
     if (rc == 0 && root) {
         *root = big     ? stat_mount_root(kst)
-                : synth ? ref.node == ref.mnt->root
+                : synth ? vfs_synth_is_root(ref.mnt, ref.node)
                         : mount_root_is(ref.mnt, kst->st_ino);
     }
     attrs_release(&ref, big);
@@ -18947,7 +18929,7 @@ static int32_t truncate_unlocked(const char *raw, long long length)
  * (`truncate_path`), both from one copy of the path. 0 or a negative errno. */
 long ksys_truncate(const char __user *upath, long long length)
 {
-    char *raw, *path;
+    char *raw = NULL, *path;
     int dir, big;
     int32_t rc;
 
@@ -19141,6 +19123,7 @@ static int32_t link_in(const struct vfs_ref *src, const struct name_walk *to, co
     if (rc != 0) {
         return rc;
     }
+    st.mode = 0;
     if (parent->mnt != src->mnt) {
         rc = -EXDEV;
     } else if (vfs_synth_vpath(src->mnt, src->node) || mnt_is_root(src->mnt)) {
@@ -20316,19 +20299,32 @@ static long iov_at(int fd, uintptr_t iov_user, int iovcnt, long long pos, int wr
     return iov_at_move(fd, iov_user, iovcnt, pos, write, wanted);
 }
 
+/** `iov_at` with the arguments of preadv or, with `write`, pwritev in
+ * `params`, under the big lock where a pread64 or a pwrite64 of the descriptor
+ * takes it (`rw_call_lock`). The later lookups of the call find the entry this
+ * one holds (`fd_get`). */
+static long piov(isr_params_t *params, int write)
+{
+    fd_entry_t *e = current_proc ? fd_get(current_proc->fds, (int)SC_ARG(params, 0)) : NULL;
+    int big = rw_call_lock(e, write ? FD_MODE_WRITE_FREE : FD_MODE_READ_FREE);
+    long rc = iov_at((int)SC_ARG(params, 0), SC_ARG(params, 1), (int)SC_ARG(params, 2),
+                     pos_from_hilo(SC_ARG(params, 4), SC_ARG(params, 3)), write);
+
+    file_ops_unlock(big);
+    return rc;
+}
+
 /** preadv(2): the descriptor, the vector, its count and the position as two
  * registers, low first. */
 long sys_preadv(isr_params_t *params)
 {
-    return iov_at((int)SC_ARG(params, 0), SC_ARG(params, 1), (int)SC_ARG(params, 2),
-                  pos_from_hilo(SC_ARG(params, 4), SC_ARG(params, 3)), 0);
+    return piov(params, 0);
 }
 
 /** pwritev(2): preadv's arguments, the vector written from. */
 long sys_pwritev(isr_params_t *params)
 {
-    return iov_at((int)SC_ARG(params, 0), SC_ARG(params, 1), (int)SC_ARG(params, 2),
-                  pos_from_hilo(SC_ARG(params, 4), SC_ARG(params, 3)), 1);
+    return piov(params, 1);
 }
 
 /** Bring in the buffers of an imported vector before taking file locks, for
@@ -20673,21 +20669,11 @@ static long iov_file_read(fd_entry_t *entry, uintptr_t addr, int count, long lon
     return rc;
 }
 
-int32_t fd_ring_rw(fd_entry_t *e, uintptr_t addr, uint32_t count, int64_t pos, int write,
-                   int vector)
+/** The transfer of `fd_ring_rw`, judged and under the big lock where the file
+ * needs it. */
+static int32_t ring_rw(fd_entry_t *e, uintptr_t addr, uint32_t count, int64_t pos, int write,
+                       int vector)
 {
-    int32_t rc;
-
-    if (pos < -1) {
-        return -EINVAL;
-    }
-    rc = write ? write_allowed(e) : read_allowed(e);
-    if (rc != 0) {
-        return rc;
-    }
-    if (!iov_mount_file(e)) {
-        return -EOPNOTSUPP;
-    }
     if (vector) {
         if (count > IOV_MAX_LOCAL) {
             return -EINVAL;
@@ -20703,15 +20689,43 @@ int32_t fd_ring_rw(fd_entry_t *e, uintptr_t addr, uint32_t count, int64_t pos, i
                  : read_entry(e, (char __user *)addr, count);
 }
 
+int32_t fd_ring_rw(fd_entry_t *e, uintptr_t addr, uint32_t count, int64_t pos, int write,
+                   int vector)
+{
+    int32_t rc;
+    int big;
+
+    if (pos < -1) {
+        return -EINVAL;
+    }
+    rc = write ? write_allowed(e) : read_allowed(e);
+    if (rc != 0) {
+        return rc;
+    }
+    if (!iov_mount_file(e)) {
+        return -EOPNOTSUPP;
+    }
+    big = rw_call_lock(e, write ? FD_MODE_WRITE_FREE : FD_MODE_READ_FREE);
+    rc = ring_rw(e, addr, count, pos, write, vector);
+    file_ops_unlock(big);
+    return rc;
+}
+
 int32_t fd_ring_sync(fd_entry_t *e, int data)
 {
+    int32_t rc;
+    int big;
+
     if (!e || (e->flags & FD_FLAG_PATH)) {
         return -EBADF;
     }
     if (!iov_mount_file(e)) {
         return -EINVAL;
     }
-    return (int32_t)sync_entry(e, data ? vfs_fdatasync : vfs_fsync);
+    big = file_vfs_writes_unlocked(e) ? 0 : big_take();
+    rc = (int32_t)sync_entry(e, data ? vfs_fdatasync : vfs_fsync);
+    big_give(big);
+    return rc;
 }
 
 /* Linux 6.12's per-call read/write flags; NOWAIT and ATOMIC are unsupported. */
@@ -20792,9 +20806,10 @@ static long rwv2_import(struct kernel_iovec *iov, uintptr_t addr, int count)
 /** Transfer the copied vector at `addr`, opened to the user-copy checks,
  * using the held descriptor `entry` and the arguments of `params`:
  * APPEND ignores the position, NOAPPEND overrides O_APPEND for this call,
- * -1 uses the shared position, and a
- * positive write with SYNC or DSYNC flushes the
- * description the call holds. Returns the byte count or -errno. */
+ * -1 uses the shared position, and a positive write with SYNC or DSYNC
+ * flushes the description the call holds, under the big lock but for a file
+ * whose type syncs it without (`file_vfs_writes_unlocked`), as fsync does.
+ * Returns the byte count or -errno. */
 static long rwv2_transfer(isr_params_t *params, fd_entry_t *entry, uintptr_t addr, int count,
                           int write)
 {
@@ -20812,8 +20827,10 @@ static long rwv2_transfer(isr_params_t *params, fd_entry_t *entry, uintptr_t add
         rc = iov_at(fd, addr, count, pos, write);
     }
     if (rc > 0 && write && entry && (flags & (RWF_DSYNC | RWF_SYNC))) {
+        int big = file_vfs_writes_unlocked(entry) ? 0 : big_take();
         long synced = sync_entry(entry, (flags & RWF_SYNC) ? vfs_fsync : vfs_fdatasync);
 
+        big_give(big);
         if (synced < 0) {
             return synced;
         }
@@ -20832,7 +20849,9 @@ static long rwv2_transfer(isr_params_t *params, fd_entry_t *entry, uintptr_t add
  * Linux 6.12's kiocb_set_rw_flags orders them. A data page is faulted in
  * only afterward. The vector is kept in the caller's layout and opened to
  * the shared readv/writev paths, so each reads the same copy across
- * sleeping I/O.
+ * sleeping I/O. The transfer takes the big lock where a read or a write of the
+ * descriptor does (`rw_call_lock`); the checks before it read what the call
+ * holds or its own copy.
  * The other arguments and errors are preadv's and pwritev's.
  */
 static long rwv2(isr_params_t *params, int write)
@@ -20843,6 +20862,7 @@ static long rwv2(isr_params_t *params, int write)
     struct kernel_iovec local[8], *iov = local;
     fd_entry_t *entry = NULL;
     long rc = rwv2_entry(fd, pos, write, &entry);
+    int big;
 
     if (rc != 0) {
         return rc;
@@ -20882,9 +20902,11 @@ static long rwv2(isr_params_t *params, int write)
         rc = -EPERM;
         goto out;
     }
+    big = rw_call_lock(entry, write ? FD_MODE_WRITE_FREE : FD_MODE_READ_FREE);
     user_window_open(iov, (uint32_t)((size_t)count * sizeof(*iov)));
     rc = rwv2_transfer(params, entry, (uintptr_t)iov, count, write);
     user_window_close();
+    file_ops_unlock(big);
 out:
     if (iov != local) {
         kfree(iov);

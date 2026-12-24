@@ -35,6 +35,7 @@
  * host-deps: tests/host/compat/tasklist_none.c
  * host-deps: tests/host/compat/cred_first.c
  * host-deps: tests/host/compat/netdev_stats_host.c
+ * host-deps: tests/host/compat/net_beside_none.c
  * host-deps: tests/host/compat/wq_none.c
  * host-cflags: -Wno-int-to-pointer-cast -Wno-pointer-to-int-cast
  * host-cflags: -DTICK_HZ=1000
@@ -471,6 +472,44 @@ struct netdev *netdev_at(int n)
 struct netdev *netdev_seen_at(int n)
 {
     return netdev_at(n);
+}
+
+/** The model's interface when `index` is its own, else NULL. */
+struct netdev *netdev_seen_by_index(int index)
+{
+    return iface && iface->index == index ? iface : 0;
+}
+
+/** The same, held: the model's interface lasts as long as its row. */
+struct netdev *netdev_index_get(int index)
+{
+    return netdev_seen_by_index(index);
+}
+
+/** Every interface held: the model's one, or none. */
+int netdev_seen_hold(struct netdev *all[NETDEV_SLOTS])
+{
+    all[0] = iface;
+    return netdev_count();
+}
+
+/** Nothing, as the holds took nothing. */
+void netdev_put(struct netdev *nd)
+{
+    (void)nd;
+}
+
+/** The interface's name, which no other thread changes here. */
+void netdev_name_copy(const struct netdev *nd, char out[NETDEV_NAME_SIZE])
+{
+    k_memcpy(out, nd->name, NETDEV_NAME_SIZE);
+}
+
+/** Zeros: the model's card counts nothing of its own. */
+void netdev_counters(const struct netdev *nd, struct netdev_counters *out)
+{
+    (void)nd;
+    k_memset(out, 0, sizeof(*out));
 }
 
 /** Whether the interface's link is up: no driver here says. */

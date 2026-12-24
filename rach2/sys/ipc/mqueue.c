@@ -18,6 +18,11 @@
  * files of a directory, as Linux's /dev/mqueue does: a file's attributes are
  * its queue's, reading it gives the queue's status line, and unlinking it is
  * mq_unlink.
+ *
+ * Each queue has a spinlock over all of it that changes, as Linux's
+ * `info->lock` (ipc/mqueue.c), and one lock is over the names and the
+ * directories, `mq_names`. A reference is counted by itself. No copy to or
+ * from a user's memory, no allocation and no wake is made under either.
  */
 
 #include "ipc32.h"
@@ -43,6 +48,8 @@
 #include "../lib/kerrno.h"
 #include "../lib/ksignal.h"
 #include "../lib/kstring.h"
+#include "../lib/refcount.h"
+#include "../lib/spinlock.h"
 #include "../rtc.h"
 #include "../timer.h"
 #include "../syscall.h"
@@ -79,7 +86,8 @@ struct mq_msg {
     uint32_t len;
 };
 
-/* The directory shared by a namespace's private and visible mounts. */
+/* The directory shared by a namespace's private and visible mounts, under
+ * `mq_names`. */
 struct mq_root {
     uint32_t mode, uid, gid;
     unsigned int queues; /* includes open unlinked queues */
@@ -90,19 +98,22 @@ struct mq_root {
 };
 
 /* A queue. `refs` counts its name's reference, each description's, each
- * waiter's and each open of its file; `head` is its messages, highest
+ * call's and each open of its file; `head` is its messages, highest
  * priority first. `gen` rises at every change, which a sleeper compares
  * (`struct mq_wait`). A registered notification is `notify_how`,
- * SIGEV_SIGNAL or SIGEV_NONE, with its signal and value. */
+ * SIGEV_SIGNAL or SIGEV_NONE, with its signal and value. The name, the mounts,
+ * the number and the limits `maxmsg` and `msgsize` stay as they are made,
+ * `next` and `unlinked` are under `mq_names`, and the rest is under `lock`. */
 struct mqueue {
+    struct spinlock lock;
+    volatile unsigned int refs;
     struct mqueue *next;   /* the list of named queues */
     char *name;            /* kept after mq_unlink for the /proc links */
     int unlinked;          /* the name has left the list */
     struct mq_root *root;  /* retained while this queue lives */
     struct vfs_mount *mnt; /* the private mount where its name was created */
+    uint32_t ino;          /* its file's number in the mqueue file system */
     uint32_t size;         /* stat size, independent of the status text */
-    uint32_t refs;
-    uint32_t ino; /* its file's number in the mqueue file system */
     /* Its file's access, modification and change times: of its making, then
      * of its last message sent or received, or what a setattr stored. */
     int64_t atime_s, atime_ns, mtime_s, mtime_ns, ctime_s, ctime_ns;
@@ -124,11 +135,15 @@ struct mq_attr {
     long reserved[4];
 };
 
-/* The named queues and the next inode number, 1 being the root's. */
+/* The named queues and the next inode number, 1 being the root's, and the lock
+ * over them and over every directory, a leaf. A name comes and goes under the
+ * lock of its mount's namespace as well (`vfs_ns_lock`). */
 static struct mqueue *queues;
 static uint32_t next_ino = 2;
+static struct spinlock mq_names = SPINLOCK_INIT_NAMED("mq_names");
 
-/** Set the access, modification and change times of `q`'s file to now. */
+/** Set the access, modification and change times of `q`'s file to now. `q` is
+ * locked. */
 static void mq_touch(struct mqueue *q)
 {
     get_current_time(&q->ctime_s, &q->ctime_ns);
@@ -139,7 +154,11 @@ static void mq_touch(struct mqueue *q)
 /** Drop a reference to `q`, freeing it and its messages with the last. */
 static void mq_put(struct mqueue *q)
 {
-    if (--q->refs != 0) {
+    struct mq_root *r = q->root;
+    uint32_t flags;
+    int last;
+
+    if (!ref_put(&q->refs)) {
         return;
     }
     while (q->head) {
@@ -148,8 +167,11 @@ static void mq_put(struct mqueue *q)
         q->head = m->next;
         kfree(m);
     }
-    if (--q->root->queues == 0 && !q->root->mounted) {
-        kfree(q->root);
+    flags = spin_lock_irqsave(&mq_names);
+    last = --r->queues == 0 && !r->mounted;
+    spin_unlock_irqrestore(&mq_names, flags);
+    if (last) {
+        kfree(r);
     }
     kfree(q->name);
     kfree(q);
@@ -165,20 +187,25 @@ static int name_is(const char *a, const char *b)
     return *a == *b;
 }
 
-/** Find a queue by name on the namespace's private mount. */
+/** Find a queue by name on the namespace's private mount, with a reference for
+ * the caller, or NULL. */
 static struct mqueue *mq_find(const struct vfs_mount *mnt, const char *name)
 {
-    struct mqueue *q;
+    uint32_t flags = spin_lock_irqsave(&mq_names);
+    struct mqueue *q = queues;
 
-    for (q = queues; q; q = q->next) {
-        if (q->mnt == mnt && name_is(q->name, name)) {
-            return q;
-        }
+    while (q && (q->mnt != mnt || !name_is(q->name, name))) {
+        q = q->next;
     }
-    return NULL;
+    if (q) {
+        ref_get(&q->refs);
+    }
+    spin_unlock_irqrestore(&mq_names, flags);
+    return q;
 }
 
-/** Stamp all three directory times after a change of names. */
+/** Stamp all three directory times after a change of names, under
+ * `mq_names`. */
 static void mq_root_stamp(struct mq_root *r)
 {
     get_current_time(&r->ctime_s, &r->ctime_ns);
@@ -186,21 +213,49 @@ static void mq_root_stamp(struct mq_root *r)
     r->atime_ns = r->mtime_ns = r->ctime_ns;
 }
 
-/** Take `q`'s name away: out of the list, the reference the name held
- * dropped. The string stays for the descriptors' /proc links. */
+/** Take `q`'s name away, once: out of the list, the reference the name held
+ * dropped. The string stays for the descriptors' /proc links. The caller has a
+ * reference of its own. */
 static void mq_unname(struct mqueue *q)
 {
+    uint32_t flags = spin_lock_irqsave(&mq_names);
     struct mqueue **link = &queues;
-    struct mq_root *r = q->mnt->root;
+    int named = !q->unlinked;
 
-    while (*link != q) {
-        link = &(*link)->next;
+    if (named) {
+        while (*link != q) {
+            link = &(*link)->next;
+        }
+        *link = q->next;
+        q->root->entries--;
+        mq_root_stamp(q->root);
+        q->unlinked = 1;
     }
-    *link = q->next;
-    r->entries--;
-    mq_root_stamp(r);
-    q->unlinked = 1;
-    mq_put(q);
+    spin_unlock_irqrestore(&mq_names, flags);
+    if (named) {
+        mq_put(q);
+    }
+}
+
+/** Whether the caller may use `q` as the access bits `want` ask, by the owner
+ * and the mode one change left. */
+static int mq_may(struct mqueue *q, uint32_t want)
+{
+    uint32_t flags = spin_lock_irqsave(&q->lock);
+    uint32_t uid = q->uid, gid = q->gid, mode = q->mode;
+
+    spin_unlock_irqrestore(&q->lock, flags);
+    return inode_may_access(uid, gid, mode, want, 0);
+}
+
+/** `mq_may` of the directory `r`. */
+static int mq_root_may(const struct mq_root *r, uint32_t want)
+{
+    uint32_t flags = spin_lock_irqsave(&mq_names);
+    uint32_t uid = r->uid, gid = r->gid, mode = r->mode;
+
+    spin_unlock_irqrestore(&mq_names, flags);
+    return inode_may_access(uid, gid, 0040000u | mode, want, 0);
 }
 
 static int32_t mq_read(fd_entry_t *e, char __user *buf, uint32_t count);
@@ -236,8 +291,15 @@ static int32_t mq_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
     return -ENOTTY;
 }
 
-const struct file_ops mq_ops = {mq_read, NULL, mq_poll, mq_ioctl,
-                                NULL,    NULL, NULL,    FILE_OPS_POSITIONED};
+const struct file_ops mq_ops = {mq_read,
+                                NULL,
+                                mq_poll,
+                                mq_ioctl,
+                                NULL,
+                                NULL,
+                                NULL,
+                                FILE_OPS_POSITIONED | FILE_OPS_UNLOCKED | FILE_OPS_POLL_UNLOCKED |
+                                    FILE_OPS_READS_UNLOCKED};
 
 /** The queue the caller's descriptor `fd` is open on, with the descriptor
  * in `*ep`, or NULL when `fd` is no queue's. */
@@ -259,12 +321,13 @@ static struct mqueue *mq_of(int fd, fd_entry_t **ep)
  * newline are written, then a NUL, so `out` needs `cap` + 1 bytes; returns
  * the length without the NUL.
  */
-static int mq_status(const struct mqueue *q, char *out, int cap)
+static int mq_status(struct mqueue *q, char *out, int cap)
 {
     static const char *const keys[] = {"QSIZE:", " NOTIFY:", " SIGNO:", " NOTIFY_PID:"};
     static const int widths[] = {10, 5, 5, 6};
     uint32_t vals[4];
     const struct mq_msg *m;
+    uint32_t flags = spin_lock_irqsave(&q->lock);
     int i, n = 0;
 
     vals[0] = 0;
@@ -274,6 +337,7 @@ static int mq_status(const struct mqueue *q, char *out, int cap)
     vals[1] = q->notify_tgid ? (uint32_t)q->notify_how : 0u;
     vals[2] = q->notify_tgid && q->notify_how == SIGEV_SIGNAL ? (uint32_t)q->notify_signo : 0u;
     vals[3] = q->notify_tgid;
+    spin_unlock_irqrestore(&q->lock, flags);
     for (i = 0; i < 4; i++) {
         char digits[12];
         int d = 0, w;
@@ -317,9 +381,12 @@ static int32_t mq_read(fd_entry_t *e, char __user *buf, uint32_t count)
         return -EFAULT;
     }
     if (count) {
+        uint32_t flags = spin_lock_irqsave(&q->lock);
+
         get_current_time(&q->ctime_s, &q->ctime_ns);
         q->atime_s = q->ctime_s;
         q->atime_ns = q->ctime_ns;
+        spin_unlock_irqrestore(&q->lock, flags);
     }
     e->ofd->offset += count;
     return (int32_t)count;
@@ -331,25 +398,37 @@ static short mq_poll(fd_entry_t *e, short events, struct wait_queue **wq)
 {
     struct mqueue *q = e->ofd->vnode;
     short ready = 0;
+    int32_t curmsgs;
 
     if (wq) {
         *wq = &q->wq;
     }
-    if (q->curmsgs > 0) {
+    curmsgs = *(const volatile int32_t *)&q->curmsgs;
+    if (curmsgs > 0) {
         ready |= POLLIN;
     }
-    if (q->curmsgs < q->maxmsg) {
+    if (curmsgs < q->maxmsg) {
         ready |= POLLOUT;
     }
     return (short)(ready & events);
 }
 
+/** Take the calling process's registration for the next message of `q` away,
+ * when it has one. */
+static void mq_forget(struct mqueue *q)
+{
+    uint32_t flags = spin_lock_irqsave(&q->lock);
+
+    if (q->notify_tgid == current_proc->tgid) {
+        q->notify_tgid = 0;
+    }
+    spin_unlock_irqrestore(&q->lock, flags);
+}
+
 void mq_flush(const fd_entry_t *e)
 {
-    struct mqueue *q = e->ofd->vnode;
-
-    if (current_proc && q->notify_tgid == current_proc->tgid) {
-        q->notify_tgid = 0;
+    if (current_proc) {
+        mq_forget(e->ofd->vnode);
     }
 }
 
@@ -416,21 +495,25 @@ static int32_t mq_new_attr(const struct mq_attr *a, int32_t *maxmsg, int32_t *ms
 }
 
 /** A new queue `name` in `*out`, the caller's, with the bits of `mode` its
- * umask leaves, entered in the list with the reference its name holds.
- * Returns 0, the refusals of `mq_new_attr`, -ENOSPC past MQ_QUEUES queues
- * for an unprivileged caller, or -ENOMEM. */
+ * umask leaves, entered in the list with the reference its name holds and one
+ * for the caller, who has the lock of the namespace of `mnt`, so that no other
+ * makes the same name. Returns 0, the refusals of `mq_new_attr`, -ENOSPC past
+ * MQ_QUEUES queues for an unprivileged caller, or -ENOMEM. */
 static int32_t mq_create(struct vfs_mount *mnt, const char *name, uint32_t mode,
                          const struct mq_attr *attr, struct mqueue **out)
 {
     struct mqueue *q;
     struct mq_root *root = mnt->root;
     int32_t maxmsg, msgsize;
+    uint32_t flags = spin_lock_irqsave(&mq_names);
+    int live = root->namespace_live, full = root->queues >= MQ_QUEUES;
     int32_t rc;
 
-    if (!root->namespace_live) {
+    spin_unlock_irqrestore(&mq_names, flags);
+    if (!live) {
         return -EACCES;
     }
-    if (root->queues >= MQ_QUEUES && !proc_capable(current_proc, CAP_SYS_RESOURCE)) {
+    if (full && !proc_capable(current_proc, CAP_SYS_RESOURCE)) {
         return -ENOSPC;
     }
     rc = mq_new_attr(attr, &maxmsg, &msgsize);
@@ -449,8 +532,8 @@ static int32_t mq_create(struct vfs_mount *mnt, const char *name, uint32_t mode,
     q->mnt = mnt;
     q->root = root;
     q->size = 80;
-    q->refs = 1;
-    q->ino = next_ino++;
+    q->refs = 2;
+    spin_lock_init(&q->lock, "mqueue");
     mq_touch(q);
     q->uid = current_fsuid();
     q->gid = current_fsgid();
@@ -458,11 +541,14 @@ static int32_t mq_create(struct vfs_mount *mnt, const char *name, uint32_t mode,
     q->maxmsg = maxmsg;
     q->msgsize = msgsize;
     wait_queue_init(&q->wq);
+    flags = spin_lock_irqsave(&mq_names);
+    q->ino = next_ino++;
     q->next = queues;
     queues = q;
     root->queues++;
     root->entries++;
     mq_root_stamp(root);
+    spin_unlock_irqrestore(&mq_names, flags);
     *out = q;
     return 0;
 }
@@ -498,7 +584,7 @@ static int mq_lookup_allowed(const struct mq_root *r, const char *name)
             return -EACCES;
         }
     }
-    if (!inode_may_access(r->uid, r->gid, 0040000u | r->mode, 1, 0)) {
+    if (!mq_root_may(r, 1)) {
         return -EACCES;
     }
     return n > MQ_NAME_MAX ? -ENAMETOOLONG : 0;
@@ -526,7 +612,7 @@ static int32_t mq_install(int fd, struct mqueue *q, uint32_t oflag)
     if (rc != 0) {
         return rc;
     }
-    q->refs++; /* the vnode held by the open file description */
+    ref_get(&q->refs); /* the vnode held by the open file description */
     vfs_desc_open(file.mnt);
     e->ofd->vmnt = file.mnt;
     e->ofd->vnode = q;
@@ -567,7 +653,7 @@ static int mq_open_named(const char *name, uint32_t oflag, uint32_t mode,
         rc = -ENOENT;
     } else if (!q && vfs_mount_rdonly(mnt)) {
         rc = -EROFS;
-    } else if (!q && !inode_may_access(r->uid, r->gid, 0040000u | r->mode, 3, 0)) {
+    } else if (!q && !mq_root_may(r, 3)) {
         rc = -EACCES;
     } else if (!q) {
         vfs_seq_begin();
@@ -579,11 +665,14 @@ static int mq_open_named(const char *name, uint32_t oflag, uint32_t mode,
         rc = -EINVAL;
     } else if (acc != 0 && vfs_sb_rdonly(mnt)) {
         rc = -EROFS;
-    } else if (!inode_may_access(q->uid, q->gid, q->mode, acc == 0 ? 4u : acc == 1 ? 2u : 6u, 0)) {
+    } else if (!mq_may(q, acc == 0 ? 4u : acc == 1 ? 2u : 6u)) {
         rc = -EACCES;
     }
     if (rc == 0) {
         rc = mq_install(fd, q, oflag);
+    }
+    if (q) {
+        mq_put(q);
     }
     vfs_ns_unlock(mnt);
     if (rc < 0) {
@@ -729,7 +818,8 @@ static int mq_wait_done(void *arg)
 }
 
 /**
- * Sleep on `q` for what `w` waits for: 0 for a change, -ETIMEDOUT at the
+ * Sleep on `q`, held and not locked, for what `w` waits for, a change from the
+ * count `w->from` read under the lock: 0 for a change, -ETIMEDOUT at the
  * deadline, -EINTR for a signal, also one pending at the deadline, as
  * Linux's wq_sleep tests signal_pending before the timeout (ipc/mqueue.c).
  * A step of the real-time clock, a setting or a leap second, wakes the
@@ -754,7 +844,6 @@ static int32_t mq_sleep(struct mqueue *q, struct mq_wait *w)
 {
     int rc, fired, fresh = 1;
 
-    w->from = q->gen;
     for (;;) {
         if (w->timed && w->steps != rtc_step_count()) {
             mq_count(w);
@@ -835,33 +924,65 @@ static int32_t mq_deadline(const void __user *uts, int wide, struct mq_wait *w)
     return 0;
 }
 
-/** Post the queue's notification, when a message has come to it empty and
- * no receiver waits for it: the signal its process asked for, with
- * SI_MESGQ, its value and the sender; the registration goes either way. */
-static void mq_notify_now(struct mqueue *q)
+/** `mq_sleep` for a caller that has the lock of `q`, with `*flags`, which it
+ * lets go for the sleep and takes back. */
+static int32_t mq_wait_change(struct mqueue *q, struct mq_wait *w, uint32_t *flags)
+{
+    int32_t rc;
+
+    w->from = q->gen;
+    spin_unlock_irqrestore(&q->lock, *flags);
+    rc = mq_sleep(q, w);
+    *flags = spin_lock_irqsave(&q->lock);
+    return rc;
+}
+
+/* A registration taken from its queue: the process, 0 for none, and the signal
+ * and the value it asked for, a signal of 0 for SIGEV_NONE. */
+struct mq_notice {
+    uint32_t tgid;
+    int signo;
+    uintptr_t value;
+};
+
+/** Take the registration of `q`, locked, into `n`, when a message has come to
+ * it empty and no receiver waits for it. */
+static void mq_notice_take(struct mqueue *q, struct mq_notice *n)
+{
+    n->tgid = 0;
+    if (q->notify_tgid && q->curmsgs == 1 && q->receivers == 0) {
+        n->tgid = q->notify_tgid;
+        n->signo = q->notify_how == SIGEV_SIGNAL ? q->notify_signo : 0;
+        n->value = q->notify_value;
+        q->notify_tgid = 0;
+    }
+}
+
+/** Post the notice `n`: the signal its process asked for, with SI_MESGQ, its
+ * value and the sender. No lock of a queue is held. */
+static void mq_notice_post(const struct mq_notice *n)
 {
     process_t *p;
     struct k_siginfo info;
 
-    if (!q->notify_tgid || q->curmsgs != 1 || q->receivers != 0) {
+    if (!n->tgid || !n->signo) {
         return;
     }
     rcu_read_lock();
-    p = get_process(q->notify_tgid);
-    if (p && q->notify_how == SIGEV_SIGNAL) {
+    p = get_process(n->tgid);
+    if (p) {
         k_memset(&info, 0, sizeof(info));
         info.code = SI_MESGQ;
         info.pid = pid_seen_by(p, current_proc->tgid);
         info.uid = ns_uid_from_kernel(proc_userns(p), current_proc->cred->ruid);
-        info.value = q->notify_value;
-        info.status = (int32_t)q->notify_value;
-        signal_post_info(p, q->notify_signo, &info);
+        info.value = n->value;
+        info.status = (int32_t)n->value;
+        signal_post_info(p, n->signo, &info);
     }
     rcu_read_unlock();
-    q->notify_tgid = 0;
 }
 
-/** Put `m` in `q` after every message of its priority or a higher one,
+/** Put `m` in `q`, locked, after every message of its priority or a higher one,
  * and set the queue file's times to now, as Linux's mq_timedsend does. */
 static void mq_enqueue(struct mqueue *q, struct mq_msg *m)
 {
@@ -891,7 +1012,9 @@ static int32_t mq_send(int fd, const void __user *umsg, uint32_t len, uint32_t p
     struct mq_wait w;
     fd_entry_t *e;
     struct mqueue *q = mq_of(fd, &e);
+    struct mq_notice note;
     struct mq_msg *m;
+    uint32_t flags;
     int32_t rc;
 
     if (!q || !(e->flags & FD_FLAG_WRITE)) {
@@ -918,14 +1041,19 @@ static int32_t mq_send(int fd, const void __user *umsg, uint32_t len, uint32_t p
     m->prio = prio;
     m->len = len;
     w.q = q;
-    q->refs++;
+    ref_get(&q->refs);
+    flags = spin_lock_irqsave(&q->lock);
     while (rc == 0 && q->curmsgs >= q->maxmsg) {
-        rc = (e->ofd->status_flags & OFD_NONBLOCK) ? -EAGAIN : mq_sleep(q, &w);
+        rc = (e->ofd->status_flags & OFD_NONBLOCK) ? -EAGAIN : mq_wait_change(q, &w, &flags);
     }
     if (rc == 0) {
         mq_enqueue(q, m);
-        mq_notify_now(q);
+        mq_notice_take(q, &note);
         q->gen++;
+    }
+    spin_unlock_irqrestore(&q->lock, flags);
+    if (rc == 0) {
+        mq_notice_post(&note);
         wq_wake_all(&q->wq);
     } else {
         kfree(m);
@@ -939,8 +1067,10 @@ static int32_t mq_send(int fd, const void __user *umsg, uint32_t len, uint32_t p
  * the highest priority's oldest, into `umsg`, and its priority into `uprio`
  * unless NULL, waiting while the queue is empty as `mq_send` waits while it
  * is full. EBADF for a descriptor not open for reading, EMSGSIZE for a
- * buffer smaller than the queue's message size, EFAULT with the message
- * left queued. Returns the message's length.
+ * buffer smaller than the queue's message size, and EFAULT for one that cannot
+ * be written, with the message taken all the same, since the copy comes after
+ * the queue is let go, as in Linux's do_mq_timedreceive. Returns the message's
+ * length.
  */
 static int32_t mq_receive(int fd, void __user *umsg, uint32_t len, void __user *uprio,
                           const void __user *uts, int wide)
@@ -948,7 +1078,8 @@ static int32_t mq_receive(int fd, void __user *umsg, uint32_t len, void __user *
     struct mq_wait w;
     fd_entry_t *e;
     struct mqueue *q = mq_of(fd, &e);
-    struct mq_msg *m;
+    struct mq_msg *m = NULL;
+    uint32_t flags;
     int32_t rc;
 
     if (!q || !(e->flags & FD_FLAG_READ)) {
@@ -962,28 +1093,32 @@ static int32_t mq_receive(int fd, void __user *umsg, uint32_t len, void __user *
         return rc;
     }
     w.q = q;
-    q->refs++;
+    ref_get(&q->refs);
+    flags = spin_lock_irqsave(&q->lock);
     while (rc == 0 && !q->head) {
         if (e->ofd->status_flags & OFD_NONBLOCK) {
             rc = -EAGAIN;
             break;
         }
         q->receivers++;
-        rc = mq_sleep(q, &w);
+        rc = mq_wait_change(q, &w, &flags);
         q->receivers--;
     }
-    m = rc == 0 ? q->head : NULL;
-    if (m && (copy_to_user(umsg, m + 1, m->len) != 0 ||
-              (uprio && copy_to_user(uprio, &m->prio, sizeof(m->prio)) != 0))) {
-        rc = -EFAULT;
-    } else if (m) {
+    if (rc == 0) {
+        m = q->head;
         q->head = m->next;
         q->curmsgs--;
         mq_touch(q);
-        rc = (int32_t)m->len;
-        kfree(m);
         q->gen++;
+    }
+    spin_unlock_irqrestore(&q->lock, flags);
+    if (m) {
         wq_wake_all(&q->wq);
+        rc = copy_to_user(umsg, m + 1, m->len) != 0 ||
+                     (uprio && copy_to_user(uprio, &m->prio, sizeof(m->prio)) != 0)
+                 ? -EFAULT
+                 : (int32_t)m->len;
+        kfree(m);
     }
     mq_put(q);
     return rc;
@@ -1051,14 +1186,14 @@ long sys_mq_notify(struct isr_params *params)
     } ev32; /* an i386 call's, compat_sigevent's */
     fd_entry_t *e;
     struct mqueue *q = mq_of((int)SC_ARG(params, 0), &e);
+    uint32_t flags;
+    int32_t rc = 0;
 
     if (!q) {
         return -EBADF;
     }
     if (!SC_ARG(params, 1)) {
-        if (q->notify_tgid == current_proc->tgid) {
-            q->notify_tgid = 0;
-        }
+        mq_forget(q);
         return 0;
     }
     if (mq_compat()) {
@@ -1075,14 +1210,17 @@ long sys_mq_notify(struct isr_params *params)
         (ev.notify == SIGEV_SIGNAL && (ev.signo < 1 || ev.signo > KSIG_MAX))) {
         return -EINVAL;
     }
+    flags = spin_lock_irqsave(&q->lock);
     if (q->notify_tgid) {
-        return -EBUSY;
+        rc = -EBUSY;
+    } else {
+        q->notify_tgid = current_proc->tgid;
+        q->notify_how = ev.notify;
+        q->notify_signo = ev.signo;
+        q->notify_value = ev.value;
     }
-    q->notify_tgid = current_proc->tgid;
-    q->notify_how = ev.notify;
-    q->notify_signo = ev.signo;
-    q->notify_value = ev.value;
-    return 0;
+    spin_unlock_irqrestore(&q->lock, flags);
+    return rc;
 }
 
 /**
@@ -1117,7 +1255,7 @@ long sys_mq_getsetattr(struct isr_params *params)
         old.flags = (e->ofd->status_flags & OFD_NONBLOCK) ? O_NONBLOCK : 0;
         old.maxmsg = q->maxmsg;
         old.msgsize = q->msgsize;
-        old.curmsgs = q->curmsgs;
+        old.curmsgs = *(const volatile int32_t *)&q->curmsgs;
         if (mq_attr_put((void __user *)SC_ARG(params, 2), &old) != 0) {
             return -EFAULT;
         }
@@ -1131,12 +1269,15 @@ long sys_mq_getsetattr(struct isr_params *params)
 void mq_ns_gone(const struct ipcns *ns)
 {
     struct mq_root *r;
+    uint32_t flags;
 
     if (!ns->mq) {
         return;
     }
     r = ns->mq->root;
+    flags = spin_lock_irqsave(&mq_names);
     r->namespace_live = 0;
+    spin_unlock_irqrestore(&mq_names, flags);
     if (vfs_mount_put(ns->mq)) {
         vfs_reap_detached();
     }
@@ -1186,7 +1327,6 @@ static int mqfs_lookup(struct vfs_mount *mnt, void *dir, const char *name, void 
     if (!q) {
         return -ENOENT;
     }
-    q->refs++;
     *node = q;
     return 0;
 }
@@ -1196,7 +1336,7 @@ static void mqfs_hold(struct vfs_mount *mnt, void *node)
 {
     (void)mnt;
     if (node != mnt->root) {
-        ((struct mqueue *)node)->refs++;
+        ref_get(&((struct mqueue *)node)->refs);
     }
 }
 
@@ -1214,12 +1354,14 @@ static void mqfs_put(struct vfs_mount *mnt, void *node)
  * independent of its messages and of the status line returned by read. */
 static int mqfs_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
 {
-    const struct mqueue *q = (const struct mqueue *)node;
+    struct mqueue *q = (struct mqueue *)node;
+    uint32_t flags;
 
     k_memset(st, 0, sizeof(*st));
     if (node == mnt->root) {
         const struct mq_root *r = mnt->root;
 
+        flags = spin_lock_irqsave(&mq_names);
         st->mode = MQFS_S_IFDIR | r->mode;
         st->nlink = 2;
         st->ino = 1;
@@ -1232,8 +1374,10 @@ static int mqfs_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
         st->mtime_nsec = r->mtime_ns;
         st->ctime_sec = r->ctime_s;
         st->ctime_nsec = r->ctime_ns;
+        spin_unlock_irqrestore(&mq_names, flags);
         return 0;
     }
+    flags = spin_lock_irqsave(&q->lock);
     st->mode = MQFS_S_IFREG | q->mode;
     st->nlink = q->unlinked ? 0u : 1u;
     st->uid = q->uid;
@@ -1246,6 +1390,7 @@ static int mqfs_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
     st->mtime_nsec = q->mtime_ns;
     st->ctime_sec = q->ctime_s;
     st->ctime_nsec = q->ctime_ns;
+    spin_unlock_irqrestore(&q->lock, flags);
     return 0;
 }
 
@@ -1260,7 +1405,8 @@ static int mqfs_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
  */
 static int mqfs_setattr(struct vfs_mount *mnt, void *node, int what, const struct vfs_stat *st)
 {
-    uint32_t *mode, *uid, *gid;
+    struct spinlock *lock;
+    uint32_t *mode, *uid, *gid, flags;
     int64_t *at_s, *at_ns, *mt_s, *mt_ns, *ct_s, *ct_ns;
 
     if (what & VFS_SET_FLAGS) {
@@ -1272,6 +1418,7 @@ static int mqfs_setattr(struct vfs_mount *mnt, void *node, int what, const struc
     if (node == mnt->root) {
         struct mq_root *r = mnt->root;
 
+        lock = &mq_names;
         mode = &r->mode;
         uid = &r->uid;
         gid = &r->gid;
@@ -1284,6 +1431,7 @@ static int mqfs_setattr(struct vfs_mount *mnt, void *node, int what, const struc
     } else {
         struct mqueue *q = (struct mqueue *)node;
 
+        lock = &q->lock;
         mode = &q->mode;
         uid = &q->uid;
         gid = &q->gid;
@@ -1294,6 +1442,7 @@ static int mqfs_setattr(struct vfs_mount *mnt, void *node, int what, const struc
         ct_s = &q->ctime_s;
         ct_ns = &q->ctime_ns;
     }
+    flags = spin_lock_irqsave(lock);
     if (what & VFS_SET_MODE) {
         *mode = st->mode & 07777u;
     }
@@ -1312,6 +1461,7 @@ static int mqfs_setattr(struct vfs_mount *mnt, void *node, int what, const struc
         *mt_ns = st->mtime_nsec;
     }
     get_current_time(ct_s, ct_ns);
+    spin_unlock_irqrestore(lock, flags);
     return 0;
 }
 
@@ -1324,11 +1474,13 @@ static int mqfs_create(struct vfs_mount *mnt, void *dir, const char *name, uint3
 
     if (dir && dir != mnt->root)
         return -ENOTDIR;
-    if (mq_find(mnt, name))
+    q = mq_find(mnt, name);
+    if (q) {
+        mq_put(q);
         return -EEXIST;
+    }
     rc = mq_create(mnt, name, mode, NULL, &q);
     if (rc == 0) {
-        q->refs++;
         *node = q;
     }
     return rc;
@@ -1347,6 +1499,7 @@ static int mqfs_open(struct vfs_mount *mnt, void *node, int flags, void **handle
 static int mqfs_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int stamp_times)
 {
     struct mqueue *q = handle;
+    uint32_t flags;
 
     if (handle == mnt->root) {
         return -EISDIR;
@@ -1354,12 +1507,14 @@ static int mqfs_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int
     if (size > 0x7FFFFFFFu) {
         return -EFBIG;
     }
+    flags = spin_lock_irqsave(&q->lock);
     q->size = (uint32_t)size;
     if (stamp_times) {
         get_current_time(&q->ctime_s, &q->ctime_ns);
         q->mtime_s = q->ctime_s;
         q->mtime_ns = q->ctime_ns;
     }
+    spin_unlock_irqrestore(&q->lock, flags);
     return 0;
 }
 
@@ -1381,7 +1536,7 @@ static int32_t mqfs_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_
     if (handle == mnt->root) {
         return -EISDIR;
     }
-    n = mq_status((const struct mqueue *)handle, text, (int)sizeof(text));
+    n = mq_status((struct mqueue *)handle, text, (int)sizeof(text) - 1);
     if (offset >= (uint64_t)n) {
         return 0;
     }
@@ -1399,7 +1554,7 @@ static int mqfs_readdir(struct vfs_mount *mnt, void *handle, uint32_t *cursor,
                         struct vfs_dirent *ent)
 {
     struct mqueue *q;
-    uint32_t i = 2;
+    uint32_t i = 2, flags;
 
     if (handle != mnt->root) {
         return -ENOTDIR;
@@ -1414,17 +1569,41 @@ static int mqfs_readdir(struct vfs_mount *mnt, void *handle, uint32_t *cursor,
         (*cursor)++;
         return 1;
     }
+    flags = spin_lock_irqsave(&mq_names);
     for (q = queues; q; q = q->next) {
-        if (q->mnt != mnt) {
-            continue;
-        }
-        if (i++ == *cursor) {
+        if (q->mnt == mnt && i++ == *cursor) {
             k_strncpy(ent->name, q->name, VFS_NAME_MAX);
             ent->ino = q->ino;
             ent->type = VFS_DT_REG;
             (*cursor)++;
-            return 1;
+            break;
         }
+    }
+    spin_unlock_irqrestore(&mq_names, flags);
+    return q != NULL;
+}
+
+/** Whether the caller may take the name of `q` from the directory `r`: 0,
+ * -EACCES without the right to write and search it, or -EPERM for another's
+ * queue in a sticky one that is not the caller's either. */
+static int mq_unlink_allowed(const struct mq_root *r, struct mqueue *q)
+{
+    uint32_t uid = current_fsuid(), flags, root_uid, root_mode, q_uid, q_gid;
+
+    if (!mq_root_may(r, 3)) {
+        return -EACCES;
+    }
+    flags = spin_lock_irqsave(&mq_names);
+    root_uid = r->uid;
+    root_mode = r->mode;
+    spin_unlock_irqrestore(&mq_names, flags);
+    flags = spin_lock_irqsave(&q->lock);
+    q_uid = q->uid;
+    q_gid = q->gid;
+    spin_unlock_irqrestore(&q->lock, flags);
+    if ((root_mode & 01000u) && uid != root_uid && uid != q_uid &&
+        !inode_capable(q_uid, q_gid, CAP_FOWNER)) {
+        return -EPERM;
     }
     return 0;
 }
@@ -1434,7 +1613,6 @@ static int mqfs_unlink(struct vfs_mount *mnt, void *dir, const char *name)
 {
     struct mqueue *q;
     const struct mq_root *r = mnt->root;
-    uint32_t uid = current_fsuid();
     int rc;
 
     if (dir && dir != mnt->root) {
@@ -1448,15 +1626,12 @@ static int mqfs_unlink(struct vfs_mount *mnt, void *dir, const char *name)
     if (!q) {
         return -ENOENT;
     }
-    if (!inode_may_access(r->uid, r->gid, 0040000u | r->mode, 3, 0)) {
-        return -EACCES;
+    rc = mq_unlink_allowed(r, q);
+    if (rc == 0) {
+        mq_unname(q);
     }
-    if ((r->mode & 01000u) && uid != r->uid && uid != q->uid &&
-        !inode_capable(q->uid, q->gid, CAP_FOWNER)) {
-        return -EPERM;
-    }
-    mq_unname(q);
-    return 0;
+    mq_put(q);
+    return rc;
 }
 
 /** The statfs of a mount: Linux's magic, a block of 4096 bytes, and the
@@ -1530,19 +1705,27 @@ static int mqfs_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags
 /** Free the names and directory of a private mount after its last hold. */
 static void mqfs_unmount(struct vfs_mount *mnt)
 {
-    struct mqueue *q = queues;
+    struct mqueue *q;
     struct mq_root *r = mnt->root;
+    uint32_t flags;
+    int last;
 
-    while (q) {
-        struct mqueue *next = q->next;
-
-        if (q->mnt == mnt) {
-            mq_unname(q);
+    for (;;) {
+        flags = spin_lock_irqsave(&mq_names);
+        for (q = queues; q && q->mnt != mnt; q = q->next) {
         }
-        q = next;
+        if (!q) {
+            break;
+        }
+        ref_get(&q->refs);
+        spin_unlock_irqrestore(&mq_names, flags);
+        mq_unname(q);
+        mq_put(q);
     }
     r->mounted = 0;
-    if (r->queues == 0) {
+    last = r->queues == 0;
+    spin_unlock_irqrestore(&mq_names, flags);
+    if (last) {
         kfree(r);
     }
 }
@@ -1634,4 +1817,4 @@ static const struct vfs_ops mqfs_ops = {
 };
 
 const struct vfs_type vfs_mqueue_type = {"mqueue", mqfs_mount,      &mqfs_ops,   0, 1, 0, 0, 0, 0,
-                                         0,        VFS_DIRECT_NONE, mqfs_option, 0, 0};
+                                         0,        VFS_DIRECT_NONE, mqfs_option, 1, 0};

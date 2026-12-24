@@ -17,8 +17,9 @@ struct fuse_uring {
     unsigned int registered; /* queues with registered entries */
 };
 
-/** Return the ring state held by the connection. All operations below
- * hold the big kernel lock. */
+/** Return the ring state held by the connection. All operations below hold the
+ * big kernel lock, but for the last three, which a ring or its worker calls
+ * without it and which take it when a ring has an entry. */
 struct fuse_uring *fuse_conn_uring(struct fuse_conn *fc);
 
 /** Report whether `fc` has negotiated the ring transport, or a negative

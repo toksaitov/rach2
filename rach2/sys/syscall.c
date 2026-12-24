@@ -3513,7 +3513,7 @@ long sys_sysinfo(isr_params_t *params)
         u.si.mem_unit = 1;
     }
     u.si.totalram = (unsigned long)(ram * (PAGE_SIZE / u.si.mem_unit));
-    u.si.freeram = (unsigned long)((uint64_t)frame_free_count() * (PAGE_SIZE / u.si.mem_unit));
+    u.si.freeram = (unsigned long)((uint64_t)frame_free_total() * (PAGE_SIZE / u.si.mem_unit));
     u.si.sharedram = 0;
     u.si.bufferram = (unsigned long)((uint64_t)bcache_resident() * (PAGE_SIZE / u.si.mem_unit));
     u.si.totalswap = (unsigned long)(swap.total * (PAGE_SIZE / u.si.mem_unit));
@@ -4277,6 +4277,88 @@ static void syscall_limits_unlock(void)
 }
 
 /**
+ * Mark the calls that read or set a thread's scheduling to run without the big
+ * lock, native and i386, as Linux's run under the thread's lock and its run
+ * queue's: the policy, its parameters and the nice value are judged with no
+ * lock and stored in one hold of the two (`sched_change`, `sched_set_nice`),
+ * with a priority-inheriting futex told after (`futex_pi_base_changed`), and
+ * the processors a thread may run on likewise (`sched_set_affinity`).
+ * setpriority, getpriority and the two calls of the I/O priority walk the
+ * processes under the list lock. The i386 nice and the i386 form of
+ * sched_rr_get_interval are marked as their table is filled
+ * (`ia32_syscall_init`).
+ */
+static void syscall_sched_unlock(void)
+{
+    static syscall_fn_t const calls[] = {
+        sys_sched_yield,
+        sys_sched_getaffinity,
+        sys_sched_setaffinity,
+        sys_sched_setscheduler,
+        sys_sched_getscheduler,
+        sys_sched_setparam,
+        sys_sched_getparam,
+        sys_sched_setattr,
+        sys_sched_getattr,
+        sys_sched_get_priority_max,
+        sys_sched_get_priority_min,
+        sys_sched_rr_get_interval,
+        sys_getpriority,
+        sys_setpriority,
+        sys_ioprio_get,
+        sys_ioprio_set,
+    };
+    uint32_t i;
+
+    for (i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
+        syscall_unlock(SYSCALL_ABI_NATIVE, calls[i]);
+        syscall_unlock(SYSCALL_ABI_IA32, calls[i]);
+    }
+}
+
+/**
+ * Mark the calls on System V's objects and on POSIX message queues to run
+ * without the big lock, native and i386, ipc(2) among them. Linux's run under
+ * `ids->rwsem` to make and remove an object and under the object's own lock to
+ * use one (ipc/util.c): the tables have a mutex and each object a lock
+ * (ipc/sysv.c), and a segment is mapped and unmapped under its space's lock, as
+ * mmap and munmap map a file. A POSIX queue has a lock of its own, and mq_open
+ * and mq_unlink take the lock of the queues' directory (ipc/mqueue.c).
+ */
+static void syscall_ipc_unlock(void)
+{
+    static syscall_fn_t const calls[] = {
+        sys_ipc,
+        sys_semget,
+        sys_semop,
+        sys_semctl,
+        sys_semtimedop_time64,
+        sys_shmget,
+        sys_shmctl,
+        sys_shmat,
+        sys_shmdt,
+        sys_msgget,
+        sys_msgsnd,
+        sys_msgrcv,
+        sys_msgctl,
+        sys_mq_open,
+        sys_mq_unlink,
+        sys_mq_timedsend,
+        sys_mq_timedreceive,
+        sys_mq_timedsend_time64,
+        sys_mq_timedreceive_time64,
+        sys_mq_notify,
+        sys_mq_getsetattr,
+    };
+    uint32_t i;
+
+    for (i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
+        syscall_unlock(SYSCALL_ABI_NATIVE, calls[i]);
+        syscall_unlock(SYSCALL_ABI_IA32, calls[i]);
+    }
+}
+
+/**
  * Mark the futex calls to run without the big lock, native and i386, as
  * Linux's futexes have their bucket locks alone: each names its futex and
  * reads its word under the address space's regions' lock and the bucket's
@@ -4473,10 +4555,10 @@ static void _syscall_handler(isr_params_t *params)
  * run a descriptor's operations without the big lock only for a type that
  * declares FILE_OPS_UNLOCKED (`fd_call_lock`, `file_ops_lock`), and fstat for a
  * socket and for most files of /proc and devices as well (`fstat_unlocked`),
- * and readv and writev for a pipe end, a Unix socket or an end of a
- * pseudo-terminal (`vec_call_lock`), and each of them for a socket of the
- * network (`fd_net_unlocked`) and, but for close, for a file or directory of a
- * type that sets `reads_unlocked` (`file_vfs_unlocked`); getdents64 lists such
+ * and each of them for a socket of the network (`fd_net_unlocked`) and, but for
+ * close, for a file or directory of a type that sets `reads_unlocked`
+ * (`file_vfs_unlocked`); readv, writev, preadv, pwritev and their second forms
+ * take it where read and write do (`rw_call_lock`); getdents64 lists such
  * a directory, fstatat, newfstatat and statx stat a path the name cache
  * finishes or a descriptor fstat admits (`stat_at_unlocked`), and open,
  * openat and openat2 without a RESOLVE_ flag make a read-only descriptor of
@@ -4519,30 +4601,82 @@ static void _syscall_handler(isr_params_t *params)
 static void unlock_file_calls(void)
 {
     static const syscall_fn_t calls[] = {
-        sys_read,         sys_write,      sys_pread64,
-        sys_pwrite64,     sys_ioctl,      sys_fstat64,
-        sys_close,        sys_poll,       sys_ppoll,
-        sys_fstatat64,    sys_getdents64, sys_open,
-        sys_openat,       sys_readv,      sys_writev,
-        sys_flock,        sys_fcntl64,    sys_lseek,
-        sys__llseek,      sys_access,     sys_faccessat,
-        sys_faccessat2,   sys_readlink,   sys_readlinkat,
-        sys_ftruncate,    sys_fallocate,  sys_fsync,
-        sys_fdatasync,    sys_splice,     sys_tee,
-        sys_stat64,       sys_lstat64,    sys_statx,
-        sys_mkdir,        sys_mkdirat,    sys_rmdir,
-        sys_unlink,       sys_unlinkat,   sys_symlink,
-        sys_symlinkat,    sys_link,       sys_linkat,
-        sys_rename,       sys_renameat,   sys_renameat2,
-        sys_select,       sys__newselect, sys_pselect6,
-        sys_chmod,        sys_fchmod,     sys_fchmodat,
-        sys_fchmodat2,    sys_chown,      sys_lchown,
-        sys_fchown,       sys_fchownat,   sys_truncate,
-        sys_utimensat,    sys_statfs,     sys_fstatfs,
-        sys_statfs64,     sys_fstatfs64,  sys_utimensat_time64,
-        sys_mknod,        sys_mknodat,    sys_memfd_create,
-        sys_memfd_secret, sys_openat2,    sys_chdir,
-        sys_fchdir,       sys_chroot,     sys_sendfile,
+        sys_read,
+        sys_write,
+        sys_pread64,
+        sys_pwrite64,
+        sys_ioctl,
+        sys_fstat64,
+        sys_close,
+        sys_poll,
+        sys_ppoll,
+        sys_fstatat64,
+        sys_getdents64,
+        sys_open,
+        sys_openat,
+        sys_readv,
+        sys_writev,
+        sys_preadv,
+        sys_pwritev,
+        sys_preadv2,
+        sys_pwritev2,
+        sys_flock,
+        sys_fcntl64,
+        sys_lseek,
+        sys__llseek,
+        sys_access,
+        sys_faccessat,
+        sys_faccessat2,
+        sys_readlink,
+        sys_readlinkat,
+        sys_ftruncate,
+        sys_fallocate,
+        sys_fsync,
+        sys_fdatasync,
+        sys_splice,
+        sys_tee,
+        sys_stat64,
+        sys_lstat64,
+        sys_statx,
+        sys_mkdir,
+        sys_mkdirat,
+        sys_rmdir,
+        sys_unlink,
+        sys_unlinkat,
+        sys_symlink,
+        sys_symlinkat,
+        sys_link,
+        sys_linkat,
+        sys_rename,
+        sys_renameat,
+        sys_renameat2,
+        sys_select,
+        sys__newselect,
+        sys_pselect6,
+        sys_chmod,
+        sys_fchmod,
+        sys_fchmodat,
+        sys_fchmodat2,
+        sys_chown,
+        sys_lchown,
+        sys_fchown,
+        sys_fchownat,
+        sys_truncate,
+        sys_utimensat,
+        sys_statfs,
+        sys_fstatfs,
+        sys_statfs64,
+        sys_fstatfs64,
+        sys_utimensat_time64,
+        sys_mknod,
+        sys_mknodat,
+        sys_memfd_create,
+        sys_memfd_secret,
+        sys_openat2,
+        sys_chdir,
+        sys_fchdir,
+        sys_chroot,
+        sys_sendfile,
         sys_sendfile32,
     };
     uint32_t i;
@@ -4657,13 +4791,8 @@ void init_syscall(void)
     }
     ia32_syscall_init(_ia32_syscall_table);
 #endif
-    /* The calls that take no lock but the scheduler's. */
-    syscall_unlock(SYSCALL_ABI_NATIVE, sys_sched_yield);
-    syscall_unlock(SYSCALL_ABI_IA32, sys_sched_yield);
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_getrusage);
     syscall_unlock(SYSCALL_ABI_IA32, sys_getrusage);
-    syscall_unlock(SYSCALL_ABI_NATIVE, sys_sched_getaffinity);
-    syscall_unlock(SYSCALL_ABI_IA32, sys_sched_getaffinity);
     /* An end takes the big lock in the parts that need it
      * (`proc_exit_cleanup`). */
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_exit);
@@ -4706,6 +4835,8 @@ void init_syscall(void)
     syscall_own_unlock();
     syscall_futex_unlock();
     syscall_ids_unlock();
+    syscall_sched_unlock();
+    syscall_ipc_unlock();
     syscall_ns_unlock();
     syscall_limits_unlock();
     syscall_signal_unlock();

@@ -26,7 +26,8 @@
  * 32 bits is taken whole and a count of semaphore operations past it is
  * E2BIG, neither cut to its low word; and a thousand segments of 16 TiB,
  * too large for tmpfs, are each ENOMEM and leave the kernel's heap as it
- * was, so a failed one gives back the node of its file.
+ * was, so a failed one gives back the node of its file, which tmpfs frees
+ * after a grace period.
  *
  * A semop, a semtimedop, a msgsnd to a full queue and a msgrcv from an empty
  * one, through musl and on i686 also through the direct calls, each wait
@@ -246,12 +247,13 @@ static unsigned long heap_used(void)
 
 /**
  * Check on x86-64 that a thousand segments too large for tmpfs each fail with
- * ENOMEM and leave the kernel's heap as it was. Returns 0, or 1 once the
- * failure is reported.
+ * ENOMEM and leave the kernel's heap as it was, once the grace period after
+ * which tmpfs frees their nodes is over; a leak's wait never ends. Returns 0,
+ * or 1 once the failure is reported.
  */
 static int oversized_rows(void)
 {
-    unsigned long before = heap_used(), after;
+    unsigned long before = heap_used();
     int i;
 
     for (i = 0; i < 1000; i++) {
@@ -260,11 +262,14 @@ static int oversized_rows(void)
         }
     }
     held();
-    after = heap_used();
-    if (!probe_native() && (before == 0 || after > before + 4096)) {
-        return fail("a thousand refused segments leave the kernel's heap as it was");
-    }
     if (!probe_native()) {
+        if (before == 0) {
+            return fail("/proc/meminfo gives the kernel's heap");
+        }
+        while (heap_used() > before + 4096) {
+            /* interval: the heap is read again every 10 ms */
+            usleep(10000);
+        }
         held();
     }
     return 0;

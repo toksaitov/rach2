@@ -10,9 +10,11 @@
 #include "../lib/kint.h"
 #include "../irq.h"
 
-/** Recompute PI donations after a base priority change, under the big lock
- * and no futex bucket's lock. */
-void futex_pi_recalculate(void);
+/** Pass on a thread's new base priority, already stored, to the owners of the
+ * priority-inheriting futexes it waits for, and rebuild what it was given.
+ * Takes the big lock, which the PI states have, only while one exists. The
+ * caller holds no futex bucket's lock and no scheduler's. */
+void futex_pi_base_changed(void);
 
 /**
  * futex takes uaddr, op, val, timeout, uaddr2 and val3. WAIT and WAKE,

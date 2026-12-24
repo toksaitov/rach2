@@ -986,17 +986,6 @@ void sched_fork(process_t *child, process_t *parent)
     sched_thread_unlock(child, flags);
 }
 
-void sched_set_slice(process_t *p, uint64_t ns)
-{
-    uint32_t flags = sched_thread_lock(p);
-
-    if (p->se.cfs_rq) {
-        (void)sched_clock_task(p->cpu);
-        fair_set_slice(p, ns);
-    }
-    sched_thread_unlock(p, flags);
-}
-
 static int sched_may_run(const process_t *p, int cpu);
 
 /** Find the highest-priority eligible RT thread; equal priorities keep
@@ -1898,11 +1887,12 @@ static int sched_idle_policy_leave(process_t *p, int c, int fair)
     return p->state == PROC_READY ? 1 : 0;
 }
 
-void sched_set_priority(process_t *p, int policy, unsigned int rt_priority,
-                        unsigned int pi_priority, int32_t nice)
+/** Do `sched_set_priority` with the thread's lock and the run queues' held.
+ * Returns the processor to interrupt once they are let go, or -1. */
+static int sched_priority_locked(process_t *p, int policy, unsigned int rt_priority,
+                                 unsigned int pi_priority, int32_t nice)
 {
-    uint32_t flags = sched_thread_lock(p);
-    int c = p->cpu, back = 0, kick;
+    int c = p->cpu, back = 0;
     int fair = rt_priority == 0 && pi_priority == 0;
 
     (void)sched_clock_task(c);
@@ -1921,11 +1911,72 @@ void sched_set_priority(process_t *p, int policy, unsigned int rt_priority,
         fair_server_track(c, sched_fair_runnable(c));
         fair_set_next(p);
     }
-    kick = sched_changed_locked(p);
+    return sched_changed_locked(p);
+}
+
+/** Let go of the locks of a change of `p`, and interrupt the processor `kick`
+ * unless it is -1. */
+static void sched_change_end(process_t *p, uint32_t flags, int kick)
+{
     sched_thread_unlock(p, flags);
     if (kick >= 0) {
         smp_kick(kick);
     }
+}
+
+void sched_set_priority(process_t *p, int policy, unsigned int rt_priority,
+                        unsigned int pi_priority, int32_t nice)
+{
+    uint32_t flags = sched_thread_lock(p);
+
+    sched_change_end(p, flags, sched_priority_locked(p, policy, rt_priority, pi_priority, nice));
+}
+
+void sched_set_nice(process_t *p, int32_t nice)
+{
+    uint32_t flags = sched_thread_lock(p);
+
+    sched_change_end(
+        p, flags, sched_priority_locked(p, p->sched_policy, p->rt_priority, p->pi_priority, nice));
+}
+
+void sched_set_inherited(process_t *p, unsigned int prio)
+{
+    uint32_t flags = sched_thread_lock(p);
+
+    sched_change_end(p, flags,
+                     sched_priority_locked(p, p->sched_policy, p->rt_priority, prio, p->nice));
+}
+
+int sched_change(process_t *p, const struct sched_change *to)
+{
+    uint32_t flags = sched_thread_lock(p);
+    int32_t nice = p->nice;
+    int kick = -1;
+
+    if (to->from >= 0 && p->sched_policy != to->from) {
+        sched_thread_unlock(p, flags);
+        return 0;
+    }
+    p->sched_reset = (uint8_t)to->reset;
+    if (!to->keep) {
+        if (to->policy == SCHED_OTHER || to->policy == SCHED_BATCH) {
+            nice = to->nice;
+            p->sched_slice = to->slice;
+            if (p->se.cfs_rq) {
+                (void)sched_clock_task(p->cpu);
+                fair_set_slice(p, to->slice);
+            }
+        }
+        kick = sched_priority_locked(p, to->policy, to->rt_priority, p->pi_priority, nice);
+        if (to->policy == SCHED_FIFO || to->policy == SCHED_RR) {
+            p->timer_slack_ns = 0;
+        } else if (p->timer_slack_ns == 0) {
+            p->timer_slack_ns = p->default_timer_slack_ns;
+        }
+    }
+    sched_change_end(p, flags, kick);
+    return 1;
 }
 
 /**
@@ -2955,12 +3006,7 @@ uint64_t sched_rr_interval_ns(const process_t *p)
 
 uint64_t sched_slice_ns(const process_t *p)
 {
-    uint64_t slice;
-    uint32_t flags = spin_lock_irqsave(&sched_lock);
-
-    slice = p->se.cfs_rq ? p->se.slice : p->sched_slice ? p->sched_slice : sysctl_sched_base_slice;
-    spin_unlock_irqrestore(&sched_lock, flags);
-    return slice;
+    return p->se.cfs_rq ? p->se.slice : p->sched_slice ? p->sched_slice : sysctl_sched_base_slice;
 }
 
 void sched_rt_bandwidth(int *period_us, int *runtime_us)

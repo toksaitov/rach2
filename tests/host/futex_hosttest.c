@@ -479,22 +479,28 @@ void sched_priority_changed(process_t *p)
     (void)p;
 }
 
+/** The exchange behind `sched_mb`, the barrier between a stored priority and
+ * the look at the PI states: one thread here, so a plain swap. */
+unsigned int arch_atomic_xchg(volatile unsigned int *p, unsigned int value)
+{
+    unsigned int was = *p;
+
+    *p = value;
+    return was;
+}
+
 /* The thread whose lowest inherited priority a PI row watches, or NULL. */
 static process_t *prio_watch;
 static unsigned int prio_watch_low;
 
-/** Give `p` its policy, priorities and nice value, which this model keeps
- * on no queue, and note the lowest inherited priority `prio_watch` gets. */
-void sched_set_priority(process_t *p, int policy, unsigned int rt_priority,
-                        unsigned int pi_priority, int32_t nice)
+/** Give `p` its inherited priority, which this model keeps on no queue, and
+ * note the lowest one `prio_watch` gets. */
+void sched_set_inherited(process_t *p, unsigned int prio)
 {
-    if (p == prio_watch && pi_priority < prio_watch_low) {
-        prio_watch_low = pi_priority;
+    if (p == prio_watch && prio < prio_watch_low) {
+        prio_watch_low = prio;
     }
-    p->sched_policy = (uint8_t)policy;
-    p->rt_priority = (uint8_t)rt_priority;
-    p->pi_priority = (uint8_t)pi_priority;
-    p->nice = nice;
+    p->pi_priority = (uint8_t)prio;
 }
 
 /** Move the lag rows' clocks on until the monotonic clock reads `ns`. */

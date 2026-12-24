@@ -3728,7 +3728,7 @@ static int walk_hops(const struct walk *w, const struct vfs_ref *root)
 static int walk_hop(struct walk *w, struct vfs_mount *root)
 {
     const char *p = w->p;
-    struct vfs_ref next;
+    struct vfs_ref next = {NULL, NULL};
     int rc = walk_take_holds(w, NULL, 0); /* `walk_seen_still` is asked at the end */
 
     while (*p == '/') {
@@ -4504,7 +4504,7 @@ static int walk_past_file(struct walk *w)
 static int walk_step(struct walk *w)
 {
     char *comp = w->comp;
-    void *found;
+    void *found = NULL;
     int len, rc = walk_search(w);
 
     if (rc != 0) {
@@ -8905,6 +8905,21 @@ static int synth_place(struct vfs_mount *mnt, const char *inner, char *out, uint
     return 0;
 }
 
+/** Whether the classes `a` and `b` name one node of a synthetic file
+ * system. */
+static int synth_same(const struct vpath *a, const struct vpath *b)
+{
+    return a->kind == b->kind && a->pid == b->pid && a->tid == b->tid && a->procfd == b->procfd &&
+           a->procfile == b->procfile && a->pts_index == b->pts_index && a->sysent == b->sysent &&
+           a->syskey == b->syskey && streq(a->name, b->name);
+}
+
+int vfs_synth_is_root(const struct vfs_mount *mnt, const void *node)
+{
+    return node == mnt->root || synth_same(&((const struct synth_node *)node)->vp,
+                                           &((const struct synth_node *)mnt->root)->vp);
+}
+
 /**
  * Whether the place `inner` within the synthetic file system of `mnt`, as
  * `synth_place` takes it, is classified as the node `node` of that file
@@ -8930,9 +8945,7 @@ static int synth_names(struct vfs_mount *mnt, const void *node, const char *inne
     synth_at(vfs_synth_view(mnt), path, &b);
     synth_made(path, &b);
     node_unlock(big);
-    return a->kind == b.kind && a->pid == b.pid && a->tid == b.tid && a->procfd == b.procfd &&
-           a->procfile == b.procfile && a->pts_index == b.pts_index && a->sysent == b.sysent &&
-           a->syskey == b.syskey && streq(a->name, b.name);
+    return synth_same(a, &b);
 }
 
 /**
@@ -11408,7 +11421,7 @@ int vfs_fs_make(const char *type, const char *source, uint32_t flags, const char
 {
     char top[] = "/";
     struct mount_ask ask;
-    struct vfs_mount *m;
+    struct vfs_mount *m = NULL;
     int big, rc;
 
     ask.type = mount_type_named(type);

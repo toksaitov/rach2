@@ -934,7 +934,7 @@ static __inline__ void syscall_run(isr_params_t *params, uint64_t start)
 {
     process_t *p = current_proc;
     uint32_t nr = (uint32_t)SC_NR(params);
-    int ioctl = 0;
+    int ioctl = 0, compat = SC_COMPAT(params);
 
     if (syscall_entry_locked(params)) {
         bkl_enter();
@@ -948,7 +948,7 @@ static __inline__ void syscall_run(isr_params_t *params, uint64_t start)
         }
         _isr_handlers[SYSCALL_ENTRY][0](params);
     }
-    smp_call_end(nr, ioctl, start);
+    smp_call_end(nr, compat, ioctl, start);
 }
 
 /**
@@ -1033,6 +1033,11 @@ int isr_call_entry(const process_t *p, uint32_t *cmd)
         return BKL_PROFILE_IOCTL;
     }
     return nr < BKL_ENTRY_SYSCALLS ? (int)nr : BKL_KEY_BIGCALL;
+}
+
+int isr_call_compat(const process_t *p)
+{
+    return !p->kthread_entry && p->in_syscall && SC_COMPAT(proc_user_frame(p));
 }
 
 /**
