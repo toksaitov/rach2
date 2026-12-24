@@ -147,7 +147,8 @@ static uint32_t roll(uint32_t n)
 
 static struct tgroup group;
 static const struct cred root_cred = {.refs = 1, .id = 1};
-static process_t proc = {.tg = &group, .cred = &root_cred};
+static struct fs_struct proc_fs; /* a creation takes its umask, 0 */
+static process_t proc = {.tg = &group, .cred = &root_cred, .fs = &proc_fs};
 struct percpu cpu_table[NR_CPUS] = {{.current = &proc}};
 
 /* The records since the last mount, a line each, as many as fit. */

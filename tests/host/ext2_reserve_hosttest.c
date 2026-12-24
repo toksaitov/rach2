@@ -86,7 +86,8 @@ static uint8_t descriptors[33], payload[8192], result[8192];
 /* The process's thread group, whose pending signals a killable wait reads. */
 static struct tgroup group;
 static struct cred process_cred;
-static process_t process = {.tg = &group, .cred = &process_cred};
+static struct fs_struct process_fs; /* a creation takes its umask, 0 */
+static process_t process = {.tg = &group, .cred = &process_cred, .fs = &process_fs};
 struct percpu cpu_table[NR_CPUS] = {{.current = &process}};
 static int failures, writes;
 

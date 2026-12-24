@@ -103,7 +103,8 @@ static void check(int ok, const char *fmt, ...)
 
 static struct tgroup group;
 static const struct cred root_cred = {.refs = 1, .id = 1};
-static process_t proc = {.tg = &group, .cred = &root_cred};
+static struct fs_struct proc_fs; /* a creation takes its umask, 0 */
+static process_t proc = {.tg = &group, .cred = &root_cred, .fs = &proc_fs};
 struct percpu cpu_table[NR_CPUS] = {{.current = &proc}};
 
 /* The records since a row last emptied them. */
@@ -922,10 +923,10 @@ static void volume_make(uint32_t bs, const char *features, int mib, int tree)
                           names,
                           "-E",
                           "lazy_itable_init=0,root_owner=0:0",
+                          tree ? "-d" : "-q",
+                          tree ? fix_path("tree") : "-q",
                           path,
                           size,
-                          tree ? "-d" : 0,
-                          fix_path("tree"),
                           0};
 
     snprintf(block, sizeof(block), "%u", bs);

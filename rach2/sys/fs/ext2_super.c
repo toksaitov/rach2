@@ -1757,6 +1757,7 @@ int ext2_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags, const
         record_free(em);
     } else {
         mnt->show_options = ext2_options;
+        mnt->sb_posixacl = 1; /* as Linux without `noacl` */
         /* A rename's or a removal's write of its directory waits for the
          * disk with the directories locked; no other walk waits for it. */
         mnt->names_after_call = 1;
