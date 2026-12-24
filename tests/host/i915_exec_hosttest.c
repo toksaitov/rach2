@@ -39,8 +39,9 @@
  * and the heap's blocks of such calls each waited for (84-157); and the
  * retire worker's pass that only tries the GEM lock, with the call
  * retiring its own engine (84-164); and timeout expiry serialized with
- * the submission that can retire its wait records (84-164a); and a submit
- * fence whose request reaches the chip while the call records its wait.
+ * the submission that can retire its wait records (84-164a); a submit
+ * fence whose request reaches the chip while the call records its wait; and
+ * another program's first batch during the default state's recording.
  *
  * Returns 0 when every row passes, 1 otherwise.
  */
@@ -200,12 +201,20 @@ static int release_in_delay = -1;
  * request completes during submission, after request creation. */
 static int release_on_submit = -1;
 
+/* Run at the next delay, once a row arms it. */
+static void (*delay_once)(void);
+
 void i915_delay_us(struct i915_hw *hw, uint32_t us)
 {
     int i = release_in_delay;
+    void (*fn)(void) = delay_once;
 
     (void)hw;
     now_ns += (int64_t)us * 1000;
+    if (fn) {
+        delay_once = 0;
+        fn();
+    }
     if (i >= 0) {
         release_in_delay = -1;
         ring_release(i);
@@ -1744,6 +1753,46 @@ static void long_lri(void)
     idle();
 }
 
+/* The batch of the caller that runs while another call sleeps. */
+static uint32_t reclaim_batch;
+
+/* Whether the other program's batch had to wait for the recording's end. */
+static int record_kept_out;
+
+/** Another program's first batch while the default state is recorded: kept out
+ * by the GEM lock, or run, as the chip then goes on. */
+static void record_other(void)
+{
+    record_kept_out = !mutex_trylock(&dev_a->gem.lock);
+    if (!record_kept_out) {
+        mutex_unlock(&dev_a->gem.lock);
+        (void)exec1(reclaim_batch, I915_EXEC_RENDER);
+    }
+    ring_release(I915_RCS0);
+}
+
+/**
+ * The first batch after the bind records the default state, and another
+ * program's that comes while the chip works on the recording waits for its
+ * end, so that no context's image is made from none.
+ */
+static void recording(void)
+{
+    int vector = dev_a->msi_vector;
+
+    reclaim_batch = batch_end();
+    dev_a->msi_vector = -1;
+    ring_hold(I915_RCS0);
+    delay_once = record_other;
+    CHECK(!dev_a->gt.default_state && exec1(reclaim_batch, I915_EXEC_RENDER) == 0 && !delay_once,
+          "recording: the first batch, on a chip that takes its time");
+    dev_a->msi_vector = vector;
+    CHECK(record_kept_out && dev_a->gt.default_state,
+          "recording: another program's first batch waits for the default state");
+    idle();
+    close_handle(&file_a, reclaim_batch);
+}
+
 /** Run the request, submission and ring-model rows. */
 /* ---- RPS's waitboost and interactive mode, which the driver calls ---- */
 
@@ -2224,8 +2273,8 @@ static void retire_in_caller(void)
     close_handle(&file_a, b);
 }
 
-/* The batch and mapping of the caller that runs during reclaim. */
-static uint32_t reclaim_batch, reclaim_page;
+/* The mapping of the caller that runs during reclaim. */
+static uint32_t reclaim_page;
 static vma_t reclaim_map;
 
 /** Another caller's submission and mapping fault while reclaim sleeps. */
@@ -2428,6 +2477,7 @@ int main(int argc, char **argv)
         printf("%s: %s\n", MODEL_TEST, failures ? "failed" : "ok");
         return failures != 0;
     }
+    recording();
     long_lri();
     rings();
     /* The PPGTT's tables, made as buffers are bound, stay with the rings,

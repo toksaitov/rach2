@@ -52,7 +52,7 @@
 /* How long the default state's recording may take, Linux's
  * I915_GEM_IDLE_TIMEOUT (HZ / 5), and how often a waiter reads the
  * breadcrumb itself, as Linux's retire worker runs, once a second. */
-#define I915_RECORD_TIMEOUT_NS 200000000ll
+#define I915_RECORD_TIMEOUT_US 200000u
 #define I915_WAIT_SLICE_NS     1000000000ll
 
 /* How long a wait polls a request the chip runs before it asks for the
@@ -1828,7 +1828,11 @@ int32_t i915_request_wait(struct i915_request *rq, uint32_t flags, int64_t timeo
  * start wrote to the registers (CACHE_MODE_0_GEN7's RC op flush off,
  * CACHE_MODE_1's pixel subspan collect optimization off), the switch to
  * the GT's own context saves its image, and the image is kept as the
- * state every new context starts from.
+ * state every new context starts from. The breadcrumb is polled and the GEM
+ * lock held throughout, so that no other program's first request comes
+ * between and starts from no state, as Linux records before a program can
+ * open the device; the recording needs neither the heartbeat's reset, since
+ * one that does not finish wedges the GPU, nor another's retirement.
  * Linux also runs the null render state batch before the switch, which
  * this driver does not make. 0, -ENOMEM, or -EIO when the chip did not
  * finish in time.
@@ -1869,7 +1873,8 @@ static int32_t record_defaults(struct drm_i915_private *i915)
         err = i915_request_add(flush);
     }
     if (err == 0) {
-        err = i915_request_wait(flush, 0, I915_RECORD_TIMEOUT_NS) < 0 ? -EIO : 0;
+        request_poll(flush, I915_RECORD_TIMEOUT_US);
+        err = i915_request_completed(flush) ? 0 : -EIO;
     }
     if (err == 0) {
         i915->gt.default_state =
@@ -1918,7 +1923,6 @@ static int32_t gt_contexts_init(struct drm_i915_private *i915)
         }
         e->irq_notify = i915_request_signal;
     }
-    gt->ctx_ready = 1;
     err = record_defaults(i915);
     if (err < 0) {
         gt->wedged = 1;
@@ -1927,6 +1931,7 @@ static int32_t gt_contexts_init(struct drm_i915_private *i915)
              (int)err);
         return -EIO;
     }
+    gt->ctx_ready = 1;
     return 0;
 }
 

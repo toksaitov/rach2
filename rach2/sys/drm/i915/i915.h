@@ -43,7 +43,8 @@
  * it go for the sleep and takes it back after (`i915_gem_lock_drop`), so
  * that what a waiter waits on, the heartbeat's reset among it, never waits on
  * the waiter; so a holder looks
- * again after a wait at what it found before. Reclaim only tries it, as
+ * again after a wait at what it found before. The default state's recording
+ * alone polls with it held (`gt_contexts_init`). Reclaim only tries it, as
  * Linux's shrinker only tries its locks. A caller preparing a shmem pin
  * before touching bindings or domains may also let it go during direct
  * reclaim; its object reference keeps the object alive, and after the
