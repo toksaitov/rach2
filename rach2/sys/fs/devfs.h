@@ -88,8 +88,9 @@ int devfs_open(const char *name, int flags);
 int devfs_name_fixed(const char *name);
 
 /** Whether an open of the device `name` needs no big lock either: /dev/null,
- * zero, full, random and urandom, which keep no state of an open. The device
- * policy judges under a lock of its own. Any context. */
+ * zero, full, random and urandom, which keep no state of an open, and the
+ * terminals, console, tty and ptmx, which have locks of their own (tty.h). The
+ * device policy judges under a lock of its own. Any context. */
 int devfs_opens_unlocked(const char *name);
 
 /**

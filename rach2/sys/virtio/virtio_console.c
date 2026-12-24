@@ -1600,13 +1600,19 @@ static int32_t vcon_vport_open(struct devfs_node *node, struct fd_entry *e, int 
     return 0;
 }
 
+/** The device number of the hvc terminal of `p`, major << 8 | minor. */
+static uint32_t vcon_hvc_dev(const struct vcon_port *p)
+{
+    return ((uint32_t)VIRTIO_CONSOLE_HVC_MAJOR << 8) | (uint32_t)p->hvc;
+}
+
 /** The open of an hvc node: the slave of the port's terminal, -ENXIO once
  * the terminal has gone. */
 static int32_t vcon_hvc_open(struct devfs_node *node, struct fd_entry *e, int flags)
 {
     struct vcon_port *p = (struct vcon_port *)node->priv;
 
-    return p->tty ? pty_kernel_slave_open(p->tty, e, flags) : -ENXIO;
+    return p->tty ? pty_kernel_slave_open(vcon_hvc_dev(p), e, flags) : -ENXIO;
 }
 
 /** The record of a wake of an hvc terminal's master queue: its slave has
@@ -1656,10 +1662,8 @@ static void vcon_node_set(struct vcon_port *p, struct vcon_node *node,
 /** Make `p`'s hvc terminal, the pair whose master the driver holds. */
 static void vcon_tty_open(struct vcon_port *p)
 {
-    uint32_t dev = ((uint32_t)VIRTIO_CONSOLE_HVC_MAJOR << 8) | (uint32_t)p->hvc;
-
     p->hold = (unsigned char *)kmalloc(VCON_HOLD);
-    p->tty = p->hold ? pty_kernel_make(dev, vcon_hvc_names[p->hvc]) : NULL;
+    p->tty = p->hold ? pty_kernel_make(vcon_hvc_dev(p), vcon_hvc_names[p->hvc]) : NULL;
     if (!p->tty) {
         kfree(p->hold);
         p->hold = 0;
@@ -1676,7 +1680,8 @@ static void vcon_tty_open(struct vcon_port *p)
 }
 
 /** Let go of `p`'s hvc terminal, as Linux's hvc_remove: its session is
- * hung up, and the pair goes once its last slave description closes. */
+ * hung up, and the pair goes once its last slave description closes. That step
+ * may sleep, so `p` is first left with no terminal. */
 static void vcon_tty_close(struct vcon_port *p)
 {
     struct pty *t = p->tty;
@@ -1684,10 +1689,10 @@ static void vcon_tty_close(struct vcon_port *p)
     wq_entry_remove(&p->tty_wait);
     p->tty = 0;
     vcon_rx_drop(p);
-    pty_kernel_close(t);
     kfree(p->hold);
     p->hold = 0;
     p->hold_n = 0;
+    pty_kernel_close(t);
 }
 
 /** Write `p`'s name below /dev/virtio-ports into `link`, which has

@@ -8724,10 +8724,12 @@ static void synth_put(struct vfs_mount *mnt, void *node)
  */
 static int synth_past_present(const struct vpath *vp)
 {
+    struct pts_node pt;
+
     if (vp->pid != 0 && procfs_resolve_id(vp) < 0) {
         return 0;
     }
-    if (vp->pts_index >= 0 && !pts_node_at(vp->pts_index)) {
+    if (vp->pts_index >= 0 && !pts_node_read(vp->pts_index, &pt)) {
         return 0;
     }
     if (vp->name[0] != '\0' && devfs_stat(vp->name, 0, 0, 0) != 0) {
@@ -9765,7 +9767,7 @@ static int synth_dir_kind(int kind)
  * node and for a device that has gone. */
 static int synth_dev_getattr(const struct vpath *vp, struct vfs_stat *st)
 {
-    const struct pts_node *pt;
+    struct pts_node pt;
     struct pts_numbers n;
     uint32_t ino = 0;
 
@@ -9788,13 +9790,12 @@ static int synth_dev_getattr(const struct vpath *vp, struct vfs_stat *st)
         }
         break;
     case VNODE_PTS:
-        pt = pts_node_at(vp->pts_index);
-        if (!pt) {
+        if (!pts_node_read(vp->pts_index, &pt)) {
             return 0;
         }
-        st->mode = 0020000u | (uint32_t)(pt->mode & 0777u);
-        st->uid = pt->uid;
-        st->gid = pt->gid;
+        st->mode = 0020000u | (uint32_t)(pt.mode & 0777u);
+        st->uid = pt.uid;
+        st->gid = pt.gid;
         pts_numbers_of(vp->pts_index, &n);
         st->rdev = n.rdev;
         ino = n.ino;
@@ -10303,7 +10304,10 @@ static int sysfs_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flag
 /** The options of a mount of devpts, for the mount tables. */
 static void devpts_show(const struct vfs_mount *mnt, vfs_option_emit emit, void *out)
 {
-    devpts_options_emit(pts_options_of(vfs_synth_view(mnt)->pts), emit, out);
+    struct pts_options o;
+
+    pts_options_of(vfs_synth_view(mnt)->pts, &o);
+    devpts_options_emit(&o, emit, out);
 }
 
 /** The constructor of a mount of devpts: a new instance with the options
@@ -11784,6 +11788,7 @@ int vfs_pts_beside(const struct vfs_ref *dir)
     }
     if (mount_base(at.mnt)->type == &vfs_devpts_type && at.node == at.mnt->root) {
         id = vfs_synth_view(at.mnt)->pts;
+        pts_hold(id);
     }
     vfs_ref_release(&at);
     return id;

@@ -17,7 +17,7 @@
  * host-deps: tests/host/compat/psi_none.c
  * host-deps: tests/host/compat/tasklist_none.c
  * host-deps: tests/host/compat/dir_held_host.c
- * host-deps: tests/host/compat/devkick_none.c
+ * host-deps: tests/host/compat/devkick_none.c tests/host/compat/mutex_none.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
  *
  * The rows check:
@@ -863,6 +863,24 @@ void pts_numbers_of(int index, struct pts_numbers *out)
     check(0, "unexpected terminal lookup");
 }
 
+/** Fail the row: no row looks up a terminal: 0. */
+int pts_node_read(int index, struct pts_node *out)
+{
+    (void)index;
+    (void)out;
+    check(0, "unexpected terminal lookup");
+    return 0;
+}
+
+/* The terminals' lock, which a chmod of a slave's node would take. */
+struct mutex tty_mutex;
+
+/** No instance of devpts to let go. */
+void pts_drop(int id)
+{
+    (void)id;
+}
+
 /** The device of /dev, the only devpts there is. */
 uint32_t pts_dev(int id)
 {
@@ -904,10 +922,11 @@ void vfs_name_dir(const struct vfs_name *name, struct vfs_ref *dir)
 }
 
 /** Fail the row: no row opens a terminal. */
-int pty_open_slave(int index, int flags)
+int pty_open_slave(int index, int flags, int want)
 {
     (void)index;
     (void)flags;
+    (void)want;
     check(0, "unexpected terminal open");
     return -ENXIO;
 }
@@ -6912,7 +6931,7 @@ static void protected_creates(void)
     vfs_protected_fifos = 1;
 }
 
-/** A device's ioctl needs no inode lock; its last release still does. */
+/** Neither a device's ioctl nor its last release needs its inode's lock. */
 static void ioctl_entry_lock(void)
 {
     static const struct file_ops unlocked_ops = {.flags = FILE_OPS_UNLOCKED};
@@ -6927,7 +6946,7 @@ static void ioctl_entry_lock(void)
     entry.ops = &unlocked_ops;
     ofd.dev_mnt = &mount;
     check(file_ioctl_unlocked(&entry), "a marked device ioctl ignores its retained inode");
-    check(!file_ops_unlocked(&entry), "a device inode's last release stays locked");
+    check(file_ops_unlocked(&entry), "a marked device's last release ignores its retained inode");
     entry.ops = &locked_ops;
     check(!file_ioctl_unlocked(&entry), "an unmarked device ioctl stays locked");
     entry.ops = NULL;
