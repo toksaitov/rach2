@@ -191,22 +191,16 @@ static int way_words(struct ext4_htree_way *way, uint32_t block, uint32_t at, ui
 }
 
 /** Take index block `block` for step `level` of the way, at its first entry,
- * when its count and its room are right and no step above is the same block. 0,
- * EXT4_HTREE_DAMAGED or -errno. */
+ * when its count and its room are right. 0, EXT4_HTREE_DAMAGED or -errno. */
 static int step_open(struct ext4_htree_way *way, uint32_t level, uint32_t block)
 {
     struct ext4_htree_step *step = &way->step[level];
-    uint32_t word[2], i;
+    uint32_t word[2];
     int rc;
 
     step->block = block;
     step->first = level == 0 ? ROOT_ENTRIES : NODE_ENTRIES;
     step->at = 0;
-    for (i = 0; i < level; i++) {
-        if (way->step[i].block == block) {
-            return index_bad(way, "a block of its index is below itself");
-        }
-    }
     if (level > 0) {
         rc = way_words(way, block, 0, word);
         if (rc != 0) {
@@ -229,12 +223,14 @@ static int step_open(struct ext4_htree_way *way, uint32_t level, uint32_t block)
     return 0;
 }
 
-/** Read the entry that `step` stands at: its hash, which the first has none of,
- * and the block it names. 0, EXT4_HTREE_DAMAGED or -errno. */
-static int step_entry(struct ext4_htree_way *way, const struct ext4_htree_step *step,
-                      uint32_t *hash, uint32_t *block)
+/** Read the entry that step `level` stands at: its hash, which the first has
+ * none of, and the block it names, which is neither that step's nor one above
+ * it: an index block reads as an empty block of names, and a new name would be
+ * written over it. 0, EXT4_HTREE_DAMAGED or -errno. */
+static int step_entry(struct ext4_htree_way *way, uint32_t level, uint32_t *hash, uint32_t *block)
 {
-    uint32_t word[2];
+    const struct ext4_htree_step *step = &way->step[level];
+    uint32_t word[2], i;
     int rc = way_words(way, step->block, step->first + step->at * ENTRY, word);
 
     if (rc != 0) {
@@ -244,6 +240,11 @@ static int step_entry(struct ext4_htree_way *way, const struct ext4_htree_step *
     *block = word[1] & ENTRY_BLOCK;
     if (*block == 0 || *block >= (uint32_t)(way->d->size >> way->em->block_shift)) {
         return index_bad(way, "its index names a block past its end");
+    }
+    for (i = 0; i <= level; i++) {
+        if (way->step[i].block == *block) {
+            return index_bad(way, "a block of its index is below itself");
+        }
     }
     return 0;
 }
@@ -312,7 +313,7 @@ static int way_down(struct ext4_htree_way *way, uint32_t major)
             rc = step_seek(way, &way->step[level], major);
         }
         if (rc == 0) {
-            rc = step_entry(way, &way->step[level], &hash, &block);
+            rc = step_entry(way, level, &hash, &block);
         }
         if (way->step[level].at > 0) {
             way->low = hash & ~1u;
@@ -361,11 +362,11 @@ int ext4_htree_next(struct ext4_htree_way *way, uint32_t *from)
         return 0;
     }
     way->step[level - 1].at++;
-    rc = step_entry(way, &way->step[level - 1], from, &block);
+    rc = step_entry(way, level - 1, from, &block);
     for (; level < way->depth && rc == 0; level++) {
         rc = step_open(way, level, block);
         if (rc == 0) {
-            rc = step_entry(way, &way->step[level], &hash, &block);
+            rc = step_entry(way, level, &hash, &block);
         }
     }
     if (rc != 0) {
