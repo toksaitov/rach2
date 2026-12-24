@@ -2491,7 +2491,7 @@ static int dshare_write_all(int wait)
         made = ds->made;
         if (!refused) {
             (void)dshare_sync(ds, 0, 0xFFFFFFFFu, NULL, 0);
-            vfs_leave(ds->mnt);
+            vfs_leave_own(ds->mnt);
         }
         dshare_unref(ds);
         if (refused && end.mnt) {

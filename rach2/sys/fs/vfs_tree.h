@@ -165,11 +165,6 @@ int vfs_tree_unbindable(const struct vfs_mount *m);
  * it. */
 uint32_t vfs_mount_users(const struct vfs_mount *m);
 
-/** How many of the references on `m` are no users': those of its picks
- * (`vfs_fs_pick`), of the mounts on it and of its binds. They change under the
- * tree lock alone, which the caller has, while a user may come at any time. */
-uint32_t vfs_mount_others(const struct vfs_mount *m);
-
 /** Whether an unmount of `m` is refused: something uses it or a mount is on
  * it, or, with `spread`, something uses a copy of it that would go with
  * it. */

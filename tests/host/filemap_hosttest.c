@@ -793,6 +793,12 @@ int vfs_enter(struct vfs_mount *mnt)
     return 0;
 }
 
+/** Leave `mnt`, which `vfs_enter_sync` entered. */
+void vfs_leave_own(struct vfs_mount *mnt)
+{
+    vfs_leave(mnt);
+}
+
 /* The looks that an unmount refuses (`vfs_enter_sync`), and the waits for its
  * end. */
 static int unmount_refuses, unmount_waits;
