@@ -18,6 +18,7 @@
 #include "../network/driver/netdev.h"
 #include "../network/net.h"
 #include "../network/wireless/wiphy.h"
+#include "../proc/mutex.h"
 #include "../proc/process.h"
 #include "../proc/sched.h"
 #include "../proc/smp.h"
@@ -95,12 +96,23 @@ static struct fixed_dev *fixed;
 static int fixed_count, fixed_cap;
 
 /* kueventd's wait, and whether a kick came since its last pass began, an
- * atomic exchange on both sides; and whether a pass is under way and whether
- * another was asked for during it, under the big lock. */
+ * atomic exchange on both sides. */
 static wait_queue_t kick_wait;
 static volatile unsigned int kicked;
-static int syncing, again;
 static process_t *thread;
+
+/* Held by the pass under way, over the records of the devices published. It
+ * is taken inside a description's lock, by a loop device's ioctl, and outside
+ * the uevents' mutex. */
+static struct mutex sync_mutex = {0,
+                                  -1,
+                                  0,
+                                  {0}
+#ifdef RACH2_LOCKDEP
+                                  ,
+                                  LOCKDEP_MAP_STATIC("sysfs_sync")
+#endif
+};
 
 /* What a show or a render writes: the bytes so far, which may pass `cap`,
  * so that the caller learns how many it needs. */
@@ -521,7 +533,8 @@ static uint32_t fixed_own_vars(int kind, char *buf, uint32_t cap)
  * directory's `uevent` file gives them: an interface's name and index,
  * after DEVTYPE=wlan for a radio's; a disk node's numbers, name and type and
  * a partition's number; a radio switch's (`rfkill_show`); and the clock's
- * and a backlight's (`fixed_own_vars`).
+ * and a backlight's (`fixed_own_vars`). An interface or a disk node that has
+ * gone meanwhile keeps the variables it had, for its "remove".
  */
 static void fixed_vars(struct fixed_dev *f)
 {
@@ -531,8 +544,12 @@ static void fixed_vars(struct fixed_dev *f)
     int32_t n;
     int wlan;
 
+    if (f->kind == FIXED_NET ? !fixed_net(f->key, name, &wlan)
+                             : f->kind == FIXED_BLOCK && devfs_disk_row(f->key, &row) != 1) {
+        return;
+    }
     emit_init(&e, f->vars, FIXED_VARS_MAX);
-    if (f->kind == FIXED_NET && fixed_net(f->key, name, &wlan)) {
+    if (f->kind == FIXED_NET) {
         if (wlan) {
             emit_str(&e, "DEVTYPE=wlan\n");
         }
@@ -541,7 +558,7 @@ static void fixed_vars(struct fixed_dev *f)
         emit_str(&e, "\nIFINDEX=");
         emit_u32(&e, (uint32_t)f->key);
         emit_str(&e, "\n");
-    } else if (f->kind == FIXED_BLOCK && devfs_disk_row(f->key, &row) == 1) {
+    } else if (f->kind == FIXED_BLOCK) {
         emit_str(&e, "MAJOR=");
         emit_u32(&e, row.major);
         emit_str(&e, "\nMINOR=");
@@ -571,16 +588,11 @@ static void fixed_send(const struct fixed_dev *f, const char *action, const char
 }
 
 /** `uevent` of the clock and of a backlight, which synthfs.c's directories
- * lack; `arg` is the kind. The clock's numbers are read under the big lock. */
+ * lack; `arg` is the kind. */
 static int32_t show_fixed_uevent(void *obj, int arg, char *buf, uint32_t cap)
 {
-    uint32_t n;
-
     (void)obj;
-    bkl_enter();
-    n = fixed_own_vars(arg, buf, cap);
-    bkl_exit();
-    return (int32_t)n;
+    return (int32_t)fixed_own_vars(arg, buf, cap);
 }
 
 /** `dev` of the clock: the numbers of /dev/rtc0. */
@@ -628,7 +640,7 @@ static int fixed_class(int kind)
  */
 static void fixed_make(struct fixed_dev *f, int anchor)
 {
-    static const struct sysfs_attr rtc_dev = {"dev", 0444u, show_rtc_dev, NULL};
+    static const struct sysfs_attr rtc_dev = {"dev", 0444u | SYSFS_SHOW_FREE, show_rtc_dev, NULL};
     int cls = fixed_class(f->kind), want = 0, n;
     char devno[16];
     uint32_t major, minor;
@@ -690,10 +702,14 @@ static int fixed_grow(void)
 }
 
 /** Publish the fixed device `key` of `node` of `kind`, whose identity is
- * `id` and size `sectors`: its record, its entries and its "add". */
+ * `id` and size `sectors`: its record, its entries and its "add". Nothing for
+ * one that went, or changed its name, before its path and variables were
+ * written: that woke kueventd, whose next pass sees what is there then. */
 static void fixed_publish(int kind, int node, int key, const char *id, uint64_t sectors)
 {
     struct fixed_dev *f;
+    char now[FIXED_ID_MAX];
+    uint64_t size;
     int anchor = sysfs_anchor(node, key);
 
     if (anchor <= 0 || fixed_grow() != 0) {
@@ -709,6 +725,11 @@ static void fixed_publish(int kind, int node, int key, const char *id, uint64_t 
     f->sectors = sectors;
     synth_sys_path(node, key, f->path, FIXED_PATH_MAX);
     fixed_vars(f);
+    if (!fixed_now(kind, node, key, now, &size) || !same_text(now, id)) {
+        fixed_count--;
+        sysfs_anchor_release(node, key);
+        return;
+    }
     fixed_make(f, anchor);
     fixed_send(f, "add", NULL);
 }
@@ -832,20 +853,10 @@ static void fixed_sync(void)
 
 void sysfs_dev_sync(void)
 {
-    bkl_enter();
-    if (syncing) {
-        again = 1;
-        bkl_exit();
-        return;
-    }
-    syncing = 1;
-    do {
-        again = 0;
-        chr_sync();
-        fixed_sync();
-    } while (again);
-    syncing = 0;
-    bkl_exit();
+    mutex_lock(&sync_mutex);
+    chr_sync();
+    fixed_sync();
+    mutex_unlock(&sync_mutex);
 }
 
 void sysfs_dev_kick(void)
@@ -863,8 +874,8 @@ static int kick_due(void *arg)
     return kicked != 0;
 }
 
-/** kueventd: a pass, which takes the big lock, then a sleep until a kick. The
- * kick is taken back before each pass, so that one during it brings another. */
+/** kueventd: a pass, then a sleep until a kick. The kick is taken back before
+ * each pass, so that one during it brings another. */
 static void kueventd_main(void)
 {
     arch_irq_enable();
