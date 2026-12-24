@@ -890,21 +890,15 @@ static int32_t store_type(void *obj, int arg, const char *buf, uint32_t len)
     return keep ? (int32_t)len : -EINVAL;
 }
 
-static const struct sysfs_attr attr_type = {"type", 0644u | SYSFS_SHOW_FREE | SYSFS_STORE_FREE,
-                                            show_type, store_type};
-static const struct sysfs_attr attr_resv = {"reserved_regions", 0444u | SYSFS_SHOW_FREE, show_resv,
-                                            NULL};
-static const struct sysfs_attr attr_override = {
-    "driver_override", 0644u | SYSFS_SHOW_FREE | SYSFS_STORE_FREE, show_override, store_override};
-static const struct sysfs_attr attr_bind = {"bind", 0200u | SYSFS_STORE_FREE, NULL, store_bind};
-static const struct sysfs_attr attr_unbind = {"unbind", 0200u | SYSFS_STORE_FREE, NULL,
-                                              store_unbind};
-static const struct sysfs_attr attr_new_id = {"new_id", 0200u | SYSFS_STORE_FREE, NULL,
-                                              store_new_id};
-static const struct sysfs_attr attr_remove_id = {"remove_id", 0200u | SYSFS_STORE_FREE, NULL,
-                                                 store_remove_id};
-static const struct sysfs_attr attr_probe = {"drivers_probe", 0200u | SYSFS_STORE_FREE, NULL,
-                                             store_probe};
+static const struct sysfs_attr attr_type = {"type", 0644u, show_type, store_type};
+static const struct sysfs_attr attr_resv = {"reserved_regions", 0444u, show_resv, NULL};
+static const struct sysfs_attr attr_override = {"driver_override", 0644u, show_override,
+                                                store_override};
+static const struct sysfs_attr attr_bind = {"bind", 0200u, NULL, store_bind};
+static const struct sysfs_attr attr_unbind = {"unbind", 0200u, NULL, store_unbind};
+static const struct sysfs_attr attr_new_id = {"new_id", 0200u, NULL, store_new_id};
+static const struct sysfs_attr attr_remove_id = {"remove_id", 0200u, NULL, store_remove_id};
+static const struct sysfs_attr attr_probe = {"drivers_probe", 0200u, NULL, store_probe};
 
 /**
  * Add VFIO's entries to /sys: /sys/kernel/iommu_groups/N with its type,

@@ -2936,7 +2936,7 @@ static int add_port_files(int dir, int port)
 
     for (i = 0; i < PORT_FILES; i++) {
         attr.name = port_files[i];
-        attr.mode = 0644u | SYSFS_SHOW_FREE | SYSFS_STORE_OWN;
+        attr.mode = 0644u | SYSFS_STORE_OWN;
         attr.show = show_port;
         attr.store = store_port;
         h = sysfs_add_attr(dir, &attr, 0, port * 8 + i);

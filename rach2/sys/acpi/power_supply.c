@@ -1194,14 +1194,14 @@ static void psy_begin(const struct psy_ops *o)
     for (u = 0; u < 2; u++) {
         for (k = 0; k < BA_COUNT; k++) {
             battery_attrs[u][k].name = battery_names[u][k];
-            battery_attrs[u][k].mode = 0444u | SYSFS_SHOW_FREE;
+            battery_attrs[u][k].mode = 0444u;
             battery_attrs[u][k].show = battery_show;
             battery_attrs[u][k].store = NULL;
         }
     }
     for (k = 0; k < AA_COUNT; k++) {
         adapter_attrs[k].name = adapter_names[k];
-        adapter_attrs[k].mode = 0444u | SYSFS_SHOW_FREE;
+        adapter_attrs[k].mode = 0444u;
         adapter_attrs[k].show = adapter_show;
         adapter_attrs[k].store = NULL;
     }

@@ -11,7 +11,6 @@
 #include "../mm/kheap.h"
 #include "../network/socket/netlink.h"
 #include "../proc/mutex.h"
-#include "../proc/smp.h"
 #include "../proc/wait_queue.h"
 #include "synthfs.h"
 #include "walkseq.h"
@@ -42,7 +41,7 @@ struct sysfs_node {
     int arg;
     int target;              /* a link's: the handle of its directory */
     int uevent;              /* 1: a `uevent` file, whose writes send uevents */
-    int active;              /* the calls of a `show` or a `store` marked free under way */
+    int active;              /* the calls of its `show` and `store` a removal waits for */
     struct sysfs_node *gone; /* the next of a removal's list, off the table */
 };
 
@@ -402,8 +401,7 @@ static int add_attr(int parent, const struct sysfs_attr *attr, void *obj, int ar
     if (rc < 0) {
         return rc;
     }
-    n->mode = attr->mode &
-              (0777u | SYSFS_SHOW_FREE | SYSFS_STORE_FREE | SYSFS_SHOW_OWN | SYSFS_STORE_OWN);
+    n->mode = attr->mode & (0777u | SYSFS_SHOW_OWN | SYSFS_STORE_OWN);
     n->show = attr->show;
     n->store = attr->store;
     n->obj = obj;
@@ -422,7 +420,7 @@ int sysfs_add_uevent(int dir, sysfs_show_t show, void *obj, int arg)
     struct sysfs_attr attr;
 
     attr.name = "uevent";
-    attr.mode = 0644u | SYSFS_SHOW_FREE;
+    attr.mode = 0644u;
     attr.show = show;
     attr.store = NULL;
     return add_attr(dir, &attr, obj, arg, 1);
@@ -697,11 +695,9 @@ int sysfs_node_writable(int handle)
 
 /** Begin a call of the `show` or the `store` of `handle`, copied to `*n`
  * with its entry: the entry, which a removal waits for until `call_end`, or
- * NULL for one that is gone or that lacks the mark `free`, SYSFS_SHOW_FREE or
- * SYSFS_STORE_FREE. A call with no mark runs under the big lock, which keeps
- * the removals of its driver away until it sleeps, and one marked
- * SYSFS_SHOW_OWN or SYSFS_STORE_OWN under its driver's own lock. */
-static struct sysfs_node *call_begin(int handle, struct sysfs_node *n, uint32_t free)
+ * NULL for one that is gone or that has the mark `own`, SYSFS_SHOW_OWN or
+ * SYSFS_STORE_OWN, whose calls run under its driver's lock. */
+static struct sysfs_node *call_begin(int handle, struct sysfs_node *n, uint32_t own)
 {
     uint32_t flags = spin_lock_irqsave(&table_lock);
     struct sysfs_node *live = node_of(handle);
@@ -711,7 +707,7 @@ static struct sysfs_node *call_begin(int handle, struct sysfs_node *n, uint32_t 
     } else {
         k_memset(n, 0, sizeof(*n));
     }
-    if (live && (live->mode & free)) {
+    if (live && !(live->mode & own)) {
         live->active++;
     } else {
         live = NULL;
@@ -741,20 +737,11 @@ int32_t sysfs_node_show(int handle, char *buf, uint32_t cap)
 {
     struct sysfs_node n, *live;
     int32_t rc;
-    int big;
 
-    (void)node_copy(handle, &n);
-    big = n.show && !(n.mode & (SYSFS_SHOW_FREE | SYSFS_SHOW_OWN)) && !bkl_held();
-    if (big) {
-        bkl_enter();
-    }
-    live = call_begin(handle, &n, SYSFS_SHOW_FREE);
+    live = call_begin(handle, &n, SYSFS_SHOW_OWN);
     rc = n.kind != SYSFS_NODE_ATTR ? -ENOENT : n.show ? n.show(n.obj, n.arg, buf, cap) : -EACCES;
     if (live) {
         call_end(live);
-    }
-    if (big) {
-        bkl_exit();
     }
     return rc;
 }
@@ -763,22 +750,14 @@ int32_t sysfs_node_store(int handle, const char *buf, uint32_t len)
 {
     struct sysfs_node n, *live;
     int32_t rc;
-    int big;
 
     if (node_copy(handle, &n) && n.uevent) {
         return sysfs_uevent_write(sysfs_node_parent(handle), buf, len);
     }
-    big = n.store && !(n.mode & (SYSFS_STORE_FREE | SYSFS_STORE_OWN)) && !bkl_held();
-    if (big) {
-        bkl_enter();
-    }
-    live = call_begin(handle, &n, SYSFS_STORE_FREE);
+    live = call_begin(handle, &n, SYSFS_STORE_OWN);
     rc = n.kind != SYSFS_NODE_ATTR ? -ENOENT : n.store ? n.store(n.obj, n.arg, buf, len) : -EACCES;
     if (live) {
         call_end(live);
-    }
-    if (big) {
-        bkl_exit();
     }
     return rc;
 }
