@@ -5,6 +5,7 @@ The file system layer is the part of the kernel between the system calls on file
 * [vfs.Readme.md](vfs.Readme.md): the mount table, the operations every type provides, `mount(2)` and `umount2(2)`, binds, the resolver, a process's root and working directory, claims on a disk's sectors, and the buffer cache.
 * [krffs.Readme.md](krffs.Readme.md): KRFFS, the root of the RAM images, which the boot line or `mount(2)` can also place on a disk partition.
 * [ext2.Readme.md](ext2.Readme.md), [fat32.Readme.md](fat32.Readme.md) (the type `vfat`) and [exfat.Readme.md](exfat.Readme.md): the disk formats of other systems.
+* [jbd2.Readme.md](jbd2.Readme.md): the journal of ext3 and ext4, and its replay at a mount.
 * [tmpfs.Readme.md](tmpfs.Readme.md): tmpfs, `/dev/shm`, and the files of `memfd_create(2)`.
 * [synthfs.Readme.md](synthfs.Readme.md): `/dev`, the raw disk windows, `/proc` and `/sys`.
 * [debugfs.Readme.md](debugfs.Readme.md): debugfs at `/sys/kernel/debug`, the files the kernel's subsystems register for test programs.

@@ -1581,7 +1581,7 @@ static void choice_rows(void)
 /* An ext2, ext3 or ext4 volume, as far as its journal's inode. */
 struct ext {
     struct jbd2_volume vol;
-    uint8_t inode[128]; /* */
+    uint8_t inode[128]; /* the first 128 bytes of the journal's inode */
     uint8_t *block;     /* room for a block of the map */
 };
 
