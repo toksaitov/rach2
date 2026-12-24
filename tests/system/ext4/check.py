@@ -108,8 +108,11 @@ SHAPE = {"memory": 256, "cpus": 2, "mib": VOLUME_MIB, "git": 0, "strict": 0, "ol
 STRICT = "nodelalloc,dioread_lock"
 OLD = (b"the bytes of a file that was removed long ago\n" * 90)[:4096]
 
+OPS = "cut.load=ops cut.procs=4 cut.ops=300 cut.fill0=300 cut.fill1=600"
+
 # Each load: the kernel's words for it and its shape where it differs from
-# SHAPE. A case is one of them on ext3 or on ext4.
+# SHAPE. A case is one of them on ext3 or on ext4; those of OURS are Rach2's
+# alone.
 LOADS = {
     "tree": ("cut.n=1000 cut.rounds=2 cut.every=50", {}),
     "moves": ("cut.moves=180", {}),
@@ -118,7 +121,7 @@ LOADS = {
     "runtime": ("cut.runtime=4", {"cuts": 6000}),
     "again": ("cut.again=40", {}),
     "saves": ("cut.saves=300", {"strict": 1}),
-    "ops": ("cut.load=ops cut.procs=4 cut.ops=300 cut.fill0=300 cut.fill1=600", {}),
+    "ops": (OPS, {}),
     "commits": ("cut.commits=12", {"git": 32, "strict": 1}),
     "packs": ("cut.commits=12 cut.packed", {"git": 32, "strict": 1}),
     # Those of forced.c.
@@ -137,8 +140,11 @@ LOADS = {
     "first": ("cut.load=first", {}),
     # Those of saves.c.
     "last": ("cut.load=last cut.rounds=5", {"strict": 1}),
-    "upon": ("cut.load=upon", {"inner": 20, "memory": 96, "cuts": 300}),
+    "upon": ("cut.load=upon cut.spare=1024 cut.taken=1000", {"inner": 20, "memory": 96, "cuts": 300}),
+    # Those of ops.c with memory short.
+    "ops-pressure": (OPS + " cut.spare=1024 cut.taken=1000 cut.flusher", {"memory": 96}),
 }
+OURS = ("upon", "ops-pressure")
 # The loads that force the faults of `faults`, each with those it forces.
 FAULTY = {"revoke": ("revoke",), "full": ("commit", "flush1", "flush2")}
 # The kinds of a request that FS-fails-KIND fails, each with the number of
@@ -459,9 +465,9 @@ def room(name, jobs):
 
 def names():
     """Every case, in order."""
-    both = [load for load in LOADS if not LOADS[load][1].get("inner")] + ["faults"]
+    both = [load for load in LOADS if load not in OURS] + ["faults"]
     own = ["%s-%s" % (fs, load) for load in both for fs in ("ext3", "ext4")]
-    broken = ["upon", "mounts"] + ["fails-" + kind for kind in FAILS]
+    broken = list(OURS) + ["mounts"] + ["fails-" + kind for kind in FAILS]
     ours = ["rach2-%s-%s" % (fs, load) for load in broken for fs in ("ext3", "ext4")]
     return own + ["%s-turns" % fs for fs in FEATURES] + ["rach2-" + name for name in own] + ours
 

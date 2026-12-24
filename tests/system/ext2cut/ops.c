@@ -17,7 +17,6 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1278,24 +1277,6 @@ static void worker(long seed, long p, long n)
     _exit(0);
 }
 
-/** Touch `mib` MiB of memory, let it go and take it again, until killed,
- * so that the cache gives buffers back and writes dirty ones to do so. */
-static void hog(long mib)
-{
-    size_t size = (size_t)mib << 20, at;
-    char *p;
-
-    for (;;) {
-        p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (p != MAP_FAILED) {
-            for (at = 0; at < size; at += 4096)
-                p[at] = 1;
-            munmap(p, size);
-        }
-        usleep(20000);
-    }
-}
-
 /** Write `value` to the file of /proc/sys `p`. */
 void sysctl(const char *p, const char *value)
 {
@@ -2019,14 +2000,15 @@ void renames_load(void)
  * each, drawn from `cut.seed=`, on two shared directories, /v/s0 and /v/s1,
  * filled first with `cut.fill0=` and `cut.fill1=` names of one file so that
  * each spans blocks, and one directory each. `cut.leave=` KiB leaves the
- * volume nearly full; `cut.hog=` MiB of memory taken and given back without
- * end, and `cut.flusher`, which has the flusher write back every 50 ms,
- * make the cache write by itself. `cut.only=` narrows the operations to
- * those it names. `cut.coda` ends the load with `coda`.
+ * volume nearly full; a hog that leaves `cut.spare=` KiB of memory available,
+ * and `cut.flusher`, which has the flusher write back every 50 ms, make the
+ * cache write by itself, and the load fails when the kernel took fewer than
+ * `cut.taken=` pages back for it. `cut.only=` narrows the operations to those
+ * it names. `cut.coda` ends the load with `coda`.
  */
 void ops_load(void)
 {
-    long seed = opt("cut.seed=", 6315), n = opt("cut.ops=", 300), hogmib = opt("cut.hog=", 0);
+    long seed = opt("cut.seed=", 6315), n = opt("cut.ops=", 300), spare = opt("cut.spare=", 0);
     long leave = opt("cut.leave=", -1), p, a, i;
     pid_t hogger = -1, pid;
     char q[64];
@@ -2062,11 +2044,11 @@ void ops_load(void)
     }
     sync();
     say("ext2cut: ready\n");
-    if (hogmib > 0) {
+    if (spare > 0) {
         hogger = fork();
         require(hogger >= 0, "fork");
         if (hogger == 0)
-            hog(hogmib);
+            press(spare);
     }
     for (p = 0; p < procs; p++) {
         pid = fork();
@@ -2083,8 +2065,10 @@ void ops_load(void)
         }
         require(WIFEXITED(status) && WEXITSTATUS(status) == 0, "a process of the load");
     }
-    if (hogger > 0)
-        require(kill(hogger, SIGKILL) == 0 && waitpid(hogger, NULL, 0) == hogger, "end the hog");
+    if (hogger > 0) {
+        end_process(hogger, "end the hog");
+        was_short();
+    }
     if (strstr(cmdline, "cut.coda") != NULL)
         coda(seed);
     say("ext2cut: ops done\n");

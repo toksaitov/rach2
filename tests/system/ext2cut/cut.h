@@ -7,6 +7,8 @@
 #ifndef EXT2CUT_CUT_H
 #define EXT2CUT_CUT_H
 
+#include <sys/types.h>
+
 #define VOLUME "/v"
 /* The unit of a file's digest, whatever the volume's block. */
 #define CHUNK  4096
@@ -30,6 +32,8 @@ void dir_move(const char *from, const char *to);
 void removing(const char *path);
 void move_end(unsigned i, long size);
 void sysctl(const char *p, const char *value);
+void press(long leave) __attribute__((noreturn));
+void was_short(void);
 unsigned long digest(int fd, long long size, const long long *chunks, int n);
 unsigned long crc32(unsigned long crc, const void *buf, unsigned long len);
 long chance(long n);
@@ -41,6 +45,7 @@ void value_of(char *buf, unsigned id, long len);
 void sync_path(const char *p);
 void fill_to(long long room);
 int forced_load(const char *name);
+void end_process(pid_t pid, const char *what);
 int question(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void first_load(void);
 void broken_load(void);

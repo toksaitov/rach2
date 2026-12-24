@@ -158,12 +158,6 @@ static pid_t syncs(void)
     return pid;
 }
 
-/** End the process `pid` of `syncs`. */
-static void quiet(pid_t pid)
-{
-    require(kill(pid, SIGKILL) == 0 && waitpid(pid, NULL, 0) == pid, "end the syncs");
-}
-
 static const char *const KIND[] = {"directory", "map", "attribute", "link"};
 #define KINDS (sizeof(KIND) / sizeof(KIND[0]))
 
@@ -386,13 +380,13 @@ static void half_load(void)
         change(path(id));
         pid = syncs();
         require(ftruncate(fd, (long long)SCATTERED / 2 * STRIDE * CHUNK + RECORD) == 0, path(id));
-        quiet(pid);
+        end_process(pid, "end the syncs");
         require(fsync(fd) == 0, path(id));
         told(id, fd, STRIDE);
         change(path(id));
         pid = syncs();
         require(ftruncate(fd, 0) == 0, path(id));
-        quiet(pid);
+        end_process(pid, "end the syncs");
         require(close(fd) == 0, path(id));
     }
 }
@@ -485,7 +479,7 @@ static void tail_load(void)
             keep(next, fd);
         require(close(fd) == 0, path(next));
     }
-    quiet(pid);
+    end_process(pid, "end the syncs");
 }
 
 /**
@@ -513,7 +507,7 @@ static void rest_load(void)
             keep(next, fd);
         require(close(fd) == 0, path(next));
     }
-    quiet(pid);
+    end_process(pid, "end the syncs");
 }
 
 /**
@@ -802,8 +796,8 @@ static void locks_load(void)
                 late_call(op, fd);
         }
         require(prctl(PR_SET_NAME, "locks") == 0, "a name of a process");
-        quiet(holder);
-        quiet(pid);
+        end_process(holder, "end the syncs");
+        end_process(pid, "end the syncs");
     }
     say("ext2cut: did locks end\n");
     require(close(fd) == 0 && close(other) == 0, "close the files");
