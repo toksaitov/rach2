@@ -603,6 +603,26 @@ int sysfs_node_nth(int dir, int n)
     return h;
 }
 
+int sysfs_node_entry(int dir, int n, struct sysfs_entry *out)
+{
+    uint32_t flags = spin_lock_irqsave(&table_lock);
+    const struct sysfs_node *d = node_of(dir);
+    int slot = is_dir(d) ? d->first : -1, h = 0;
+
+    out->count = is_dir(d) ? d->count : 0;
+    while (slot >= 0 && n > 0) {
+        slot = nodes[slot]->next;
+        n--;
+    }
+    if (slot >= 0) {
+        h = handle_of(slot);
+        out->kind = nodes[slot]->kind;
+        k_memcpy(out->name, nodes[slot]->name, SYSFS_NAME_MAX);
+    }
+    spin_unlock_irqrestore(&table_lock, flags);
+    return h;
+}
+
 void sysfs_node_name(int handle, char out[SYSFS_NAME_MAX])
 {
     struct sysfs_node n;
