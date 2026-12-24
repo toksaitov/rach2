@@ -575,8 +575,9 @@ static enum duty duty_next(const struct jbd2 *j)
 }
 
 /** Write the error of the abort into the journal's superblock, whose tail
- * stays, so that the next mount and `e2fsck` find it. The disk may refuse this
- * too. */
+ * stays, so that the next mount and `e2fsck` find it. The abort has halted the
+ * cache, which flushes nothing from then on, so the flush behind the note is
+ * the disk's own. The disk may refuse this too. */
 static void error_note(struct jbd2 *j)
 {
     struct jbd2_commit *c = j->commit;
@@ -586,7 +587,7 @@ static void error_note(struct jbd2 *j)
     be32_put(c->raw + JBD2_S_ERRNO, (uint32_t)j->error);
     rc = jbd2_super_write(j, c->super.sequence, c->super.start);
     if (rc == 0) {
-        rc = bcache_flush(j->dev);
+        rc = block_flush(j->dev);
     }
     klog(KLOG_ERR, "jbd2", "aborted: error %d, %s", j->error,
          rc == 0 ? "noted in the journal" : "which the journal could not note");

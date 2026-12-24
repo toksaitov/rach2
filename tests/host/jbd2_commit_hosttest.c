@@ -842,7 +842,8 @@ int block_request_flags(block_device_t *dev, int write, uint64_t lba, uint32_t n
     return disk_write(v, (uint32_t)lba, n, 0xffffffffu, buf);
 }
 
-int bcache_flush(block_device_t *dev)
+/* The flush of the disk itself, which no halt of the cache's writes stops. */
+int block_flush(block_device_t *dev)
 {
     struct vol *v = vol_of(dev);
     enum flush kind = v->j->committing ? (v->last == JBD2_COMMIT ? FLUSH_COMMIT : FLUSH_LOG)
@@ -863,6 +864,11 @@ int bcache_flush(block_device_t *dev)
     event_over(v);
     yield();
     return rc == 0 && v->under ? jbd2_sync(v->under->j) : rc;
+}
+
+int bcache_flush(block_device_t *dev)
+{
+    return vol_of(dev)->halted ? -EIO : block_flush(dev);
 }
 
 /* ---- the cache ---- */
