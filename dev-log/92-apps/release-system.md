@@ -566,6 +566,24 @@ On 2026-12-24 `run.sh` ran in the UEFI guest, all in memory, and passed, from th
 
 The 19 power cuts and `try` and `untry` with these values did not run, nor `run.sh` on the LENOVO.
 
+## The eighteenth install
+
+Task 6899 built the system of 1772d1a36, the closed head of `later/eighteenth`, with the seventeenth install as what it replaces. Its changes are the kernel's, host tests and pages of the manual. One of them, `mk/host-fixtures.mk`, is among the files the remote desktop's server is built with, so the system has a path of its own with no change made for that.
+
+| | |
+|---|---|
+| System | `/nix/store/847qziigfndb8k3ja6cvigjm2wcjcysb-nixos-system-rach2-27.05pre-git` |
+| Kernel, x86-64 | `b0e3150867926fbd4b6fdb624ad2f49efea931025ee6ce465ecd8da3d3f62280` |
+| Store paths that `k5hvs62b` lacks | 20: an export of 24,909,808 bytes, 94,252 KiB and 19,941 inodes on the data partition |
+
+No program changes: `rach2-rdp` has a new path with the old one's files, byte for byte, and what names it has a new path for that. The verbs of run.sh are the seventh install's. The way back is `k5hvs62b` with `26902403799b`, and what `undo` needs goes to `/data/nixos/fixup-5abdd7f231-18/`. The first check of `trial` expects the sixteenth's system, `j94qqmww`, as the fallback of the record.
+
+`try` and `untry` are for a kernel alone on the eighteenth system. They use its twin, `/nix/store/sf8pj2nwvw5y920d0hi7jgrvqdai6drg-nixos-system-rach2-27.05pre-git`, built with one empty line more in `nix/Readme.md`: 5 paths that `847qziig` lacks, an export of 10,941,936 bytes, 13,488 KiB and 1,084 inodes.
+
+In both exports each path comes after those it names.
+
+The 19 power cuts and `try` and `untry` with these values did not run, nor `run.sh` on the LENOVO.
+
 ## The lock's trial
 
 [lockcheck.py](release-system/lockcheck.py) locks a remote desktop on a machine reached by SSH, in an account and by a listener that it makes and removes, and has clients of other sizes see the prompt. Its header has the steps and the status of each end. On the LENOVO, just before the release, it is one command from the testing host, which makes the client, takes the LENOVO's lock and starts only on the kernel and the system that the script names:
