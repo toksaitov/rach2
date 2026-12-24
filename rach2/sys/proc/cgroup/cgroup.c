@@ -103,7 +103,9 @@ struct cgroup *cgroup_root(void)
 
 struct cgroup *cgroup_member(const struct process *thread)
 {
-    return thread && thread->cgroups ? thread->cgroups->group : &root;
+    const struct css_set *set = thread ? rcu_dereference(struct css_set, thread->cgroups) : NULL;
+
+    return set ? set->group : &root;
 }
 
 struct cgroup *cgroup_parent(const struct cgroup *group)

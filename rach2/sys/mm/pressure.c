@@ -15,6 +15,7 @@
 #include "../klog.h"
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
+#include "../lib/spinlock.h"
 #include "../proc/ns.h"
 #include "../proc/process.h"
 #include "../proc/sched.h"
@@ -230,14 +231,20 @@ static volatile int kswapd_busy;
  * tick, the low watermark while it looks once a second. Written with an
  * exchange, read under the frames' lock. */
 static void watch_run(void);
-static struct bkl_timer watch = BKL_TIMER_INIT(watch_run, BKL_TICK_LOAD);
+static struct bkl_timer watch = OWN_TIMER_INIT(watch_run, BKL_TICK_LOAD);
 volatile uint32_t mem_watch_below;
+
+/* The lock of the rules by which a shortage of memory ends a process, which the
+ * watch judges in its timer beside the threads that reclaim: the row of direct
+ * reclaims without progress, the sustained stall and swap nearly full. Under it
+ * the counts of the page lists and of the caches are read. */
+static struct spinlock rules_lock = SPINLOCK_INIT_NAMED("mem_rules");
 
 /* The turns kswapd has taken since boot, for /proc/vmstat's pageoutrun;
  * the direct reclaims in a row that made no progress, a row the free count's
  * return ends (`short_over`), the pages of the working set read back in the
  * row that its reclaims have not made up for (`direct_progress`), and the
- * tick the first of them ran at;
+ * tick the first of them ran at, these three under `rules_lock`;
  * the entries direct reclaim and kswapd have looked at; and the direct
  * reclaims that waited for kswapd. */
 static uint64_t kswapds;
@@ -256,8 +263,9 @@ static uint64_t scanned_direct, scanned_kswapd, throttles;
  * the rule has held since the tick `stall_since_tick`, the working set read
  * back by then, and whether no frame was left to come back to throughout; what
  * the reading that made a victim due found, for the log, and its rule,
- * OOM_STALL or OOM_SWAP; and whether one is due. Under the big lock, but for
- * `stall_bare`, which `mem_frames_ran_out` sets in any context. */
+ * OOM_STALL or OOM_SWAP; and whether one is due. Under `rules_lock`, but for
+ * `stall_bare`, which `mem_frames_ran_out` sets in any context, and the first
+ * look at `stall_due`. */
 static uint64_t stall_read_at, stall_last, stall_out;
 static int stall_short, stall_scant;
 static volatile int stall_bare;
@@ -270,11 +278,11 @@ static int due_starved, due_reason;
 static volatile int stall_due;
 /* Whether the rule of swap nearly full may make a victim due, from a
  * reading that found swap under its limit to the next victim it chooses.
- * Under the big lock. */
+ * Under `rules_lock`. */
 static int swap_armed = 1;
 /* The pages sent out, each once, and the anonymous pages read back by the
- * last reading, for the test of progress (`stall_progress`). Under the big
- * lock. */
+ * last reading, for the test of progress (`stall_progress`). Under
+ * `rules_lock`. */
 static uint64_t stall_sent, stall_sent_back;
 
 /* The refusals logged in the window that began at `refuse_start`, and
@@ -296,7 +304,7 @@ static volatile uint32_t frames_kept_until;
 
 /* The reserve's ranking (`rank_note`): the number of its current second,
  * from 1 so that a new space's 0 never matches, and the tick of its last
- * reading. Under the big lock, but read by any thread that takes a frame. */
+ * reading. The watch's, but read by any thread that takes a frame. */
 static volatile uint32_t rank_second = 1;
 static uint64_t rank_read_at;
 
@@ -1700,7 +1708,7 @@ static void kswapd_note(size_t free)
  * pages left (`mem_reclaim_tiny`), with the frames the row owes the working
  * set above it, or at the low one. A thrash of the last few file pages lifts it
  * to min for a moment with each page reclaim takes, until the page is read
- * back. The big lock is held where a row owes any. */
+ * back. Under `rules_lock`. */
 static int short_over(size_t free)
 {
     if (free < wmark_min) {
@@ -1709,7 +1717,7 @@ static int short_over(size_t free)
     return free >= wmark_low || free >= wmark_min + direct_owed || !mem_reclaim_tiny();
 }
 
-/** End the row of direct reclaims without progress. */
+/** End the row of direct reclaims without progress. Under `rules_lock`. */
 static void row_end(void)
 {
     direct_failures = 0;
@@ -1719,7 +1727,8 @@ static void row_end(void)
 /** End the row of direct reclaims without progress when the free count is
  * back (`short_over`), or has stood at the min watermark or above for
  * OOM_STALL_TICKS, so that a shortage does not inherit an earlier one's
- * failures and their first tick. The watch's. */
+ * failures and their first tick. The watch's, which looks at the row without
+ * the lock first, since there is none on a machine with memory to spare. */
 static void short_note(size_t free)
 {
     static uint64_t under; /* the last look that found it under min */
@@ -1727,8 +1736,12 @@ static void short_note(size_t free)
 
     if (free < wmark_min) {
         under = now;
-    } else if (short_over(free) || now - under >= OOM_STALL_TICKS) {
-        row_end();
+    } else if (direct_failures != 0 || direct_owed != 0) {
+        spin_lock(&rules_lock);
+        if (short_over(free) || now - under >= OOM_STALL_TICKS) {
+            row_end();
+        }
+        spin_unlock(&rules_lock);
     }
 }
 
@@ -1740,7 +1753,7 @@ static void short_note(size_t free)
  * of the last STALL_WINDOW had the working set left without a frame, the
  * last such second being `bare`. `sent` falls back for a moment by the pages
  * the pool is writing to their slots, which the pool counts at their load
- * and the writer at their write. The watch's, under the big lock. */
+ * and the writer at their write. The watch's, under `rules_lock`. */
 static int stall_progress(uint64_t now, uint64_t sent, uint64_t back, uint64_t bare)
 {
     uint64_t sent0 = stall_sent, back0 = stall_sent_back;
@@ -1788,7 +1801,7 @@ static void stall_wake(void)
 
 /** Judge the rule of swap nearly full at the reading of `now`, with swap's
  * counts in `swapped`, as SWAP_FULL_TENTHS says: 1 when it made a victim
- * due, which ends the reading. The watch's, under the big lock. */
+ * due, which ends the reading. The watch's, under `rules_lock`. */
 static int swap_note(uint64_t now, const struct swap_counts *swapped)
 {
     uint64_t used = swapped->total - swapped->free;
@@ -1808,71 +1821,61 @@ static int swap_note(uint64_t now, const struct swap_counts *swapped)
     return 1;
 }
 
+/* What the rules judge once a second (`stall_note`), read before `rules_lock`
+ * is taken. */
+struct stall_reading {
+    uint32_t full;              /* memory's full pressure over ten seconds, per cent */
+    uint64_t read;              /* the pages of the working set read back */
+    uint64_t sent;              /* the pages sent out for swap, each once */
+    struct swap_counts swapped; /* swap's counts, the pool's stores among those
+                                 * sent out */
+    struct zswap_counts pooled; /* the pool's */
+};
+
 /**
- * Judge the rule of a sustained stall at a look of the watch, as pressure.h
- * says of `mem_watch_low`. The
- * pressure is read once a second, and the rule's time starts again at a
- * reading that finds the pressure under STALL_FULL_PCT, or no look that
- * found memory short, or neither sign of the working set thrown out, within
- * the last STALL_WINDOW, or a second of progress (`stall_progress`); it
- * starts only at a reading that finds a sign of its own second, so that a
- * load that held the pressure past the limit while it wrote memory out
- * does not bring its time to a stall that follows. The pressure is the
- * time some processor was full of the stall (`psi_mem_full_avg10`), as the
- * stalled unit's own pressure counts it, whatever the other processors
- * ran: the machine's figure, which weighs each processor's share, stays at
- * half or under on two processors while kswapd waits for the big lock
- * beside a thread that stalls throughout.
- * The free count under the min watermark with nothing sent to swap, or a
- * user page that found no frame at all, stands for the working set thrown
- * out though little of it is read back: the faults that would read it wait
- * for frames, and the few that reclaim gives each second, writing a few
- * pages to swap, end every row of direct reclaims without progress before
- * it is long enough to choose a victim (`direct_reclaim`). A second with no
- * frame keeps the rule's time but does not start it, which a load that
- * spends the reserve as it fills memory would otherwise do before any of
- * the working set is thrown out. A victim due wakes kswapd, whatever its
- * failures, to end it (`stall_act`). A victim chosen for the machine's
- * shortage for any reason starts the rule's time again (`oom_kill`): the
- * averages hold for some seconds the stall its end relieved, and the rule
- * ended a second program a few seconds after reclaim's victim of no
- * progress. A reading that finds swap nearly full and memory short in its
- * second makes a victim due at once instead, as SWAP_FULL_TENTHS says, which
- * no later reading of the stall cancels.
+ * Judge the rule of a sustained stall at the reading `r` of the tick `now`, as
+ * pressure.h says of `mem_watch_low`. The pressure is read once a second, and
+ * the rule's time starts again at a reading that finds the pressure under
+ * STALL_FULL_PCT, or no look that found memory short, or neither sign of the
+ * working set thrown out, within the last STALL_WINDOW, or a second of progress
+ * (`stall_progress`); it starts only at a reading that finds a sign of its own
+ * second, so that a load that held the pressure past the limit while it wrote
+ * memory out does not bring its time to a stall that follows. The pressure is
+ * the time some processor was full of the stall (`psi_mem_full_avg10`), as the
+ * stalled unit's own pressure counts it, whatever the other processors ran: the
+ * machine's figure, which weighs each processor's share, stays at half or under
+ * on two processors while kswapd waits for the big lock beside a thread that
+ * stalls throughout. The free count under the min watermark with nothing sent
+ * to swap, or a user page that found no frame at all, stands for the working
+ * set thrown out though little of it is read back: the faults that would read
+ * it wait for frames, and the few that reclaim gives each second, writing a few
+ * pages to swap, end every row of direct reclaims without progress before it is
+ * long enough to choose a victim (`direct_reclaim`). A second with no frame
+ * keeps the rule's time but does not start it, which a load that spends the
+ * reserve as it fills memory would otherwise do before any of the working set
+ * is thrown out. A victim due wakes kswapd, whatever its failures, to end it
+ * (`stall_act`). A victim chosen for the machine's shortage for any reason
+ * starts the rule's time again (`oom_kill`): the averages hold for some seconds
+ * the stall its end relieved, and the rule ended a second program a few seconds
+ * after reclaim's victim of no progress. A reading that finds swap nearly full
+ * and memory short in its second makes a victim due at once instead, as
+ * SWAP_FULL_TENTHS says, which no later reading of the stall cancels. The
+ * watch's, under `rules_lock`.
  */
-static void stall_note(size_t free)
+static void stall_judge(uint64_t now, const struct stall_reading *r)
 {
-    uint64_t now = tick_count(), read, sent, part, sign, bare;
-    struct swap_counts swapped;
-    struct zswap_counts pooled;
-    uint32_t full;
+    uint64_t read = r->read, part, sign, bare;
     int fresh, progress;
 
-    if (free < wmark_low || (kswapd_busy && free < wmark_high)) {
-        stall_short = 1;
-    }
-    if (free < wmark_min) {
-        stall_scant = 1;
-    }
-    if (now - stall_read_at < TICK_HZ) {
-        return;
-    }
-    stall_read_at = now;
-    full = psi_mem_full_avg10();
-    read = working_set_read_back();
-    swap_counts(&swapped);
-    zswap_counts(&pooled);
-    sent = swapped.pswpout + pooled.zswpout - pooled.zswpwb;
-    swapped.pswpout += pooled.zswpout;
-    stall_mark(now, read, swapped.pswpout);
+    stall_mark(now, read, r->swapped.pswpout);
     fresh = stall_back_at == now || stall_scant_at == now;
     bare = stall_scant_at > stall_bare_at ? stall_scant_at : stall_bare_at;
     sign = stall_back_at > bare ? stall_back_at : bare;
-    progress = stall_progress(now, sent, swapped.pswpin + pooled.zswpin, bare);
-    if (swap_note(now, &swapped)) {
+    progress = stall_progress(now, r->sent, r->swapped.pswpin + r->pooled.zswpin, bare);
+    if (swap_note(now, &r->swapped)) {
         return;
     }
-    if (full < STALL_FULL_PCT || now - stall_short_at >= STALL_WINDOW ||
+    if (r->full < STALL_FULL_PCT || now - stall_short_at >= STALL_WINDOW ||
         now - sign >= STALL_WINDOW || progress || (!stall_held && !fresh)) {
         stall_held = 0;
         if (due_reason == OOM_STALL) {
@@ -1896,11 +1899,49 @@ static void stall_note(size_t free)
         return;
     }
     due_reason = OOM_STALL;
-    due_full = full;
+    due_full = r->full;
     due_ticks = (uint32_t)(now - stall_since_tick);
     due_refaults = read - stall_base;
     due_starved = stall_starved;
     stall_wake();
+}
+
+/** Note what the free count `free` says of the second under way, and judge the
+ * rules once it is over (`stall_judge`). The watch's. */
+static void stall_note(size_t free)
+{
+    uint64_t now = tick_count();
+    struct stall_reading r;
+
+    if (free < wmark_low || (kswapd_busy && free < wmark_high)) {
+        stall_short = 1;
+    }
+    if (free < wmark_min) {
+        stall_scant = 1;
+    }
+    if (now - stall_read_at < TICK_HZ) {
+        return;
+    }
+    stall_read_at = now;
+    r.full = psi_mem_full_avg10();
+    r.read = working_set_read_back();
+    swap_counts(&r.swapped);
+    zswap_counts(&r.pooled);
+    r.sent = r.swapped.pswpout + r.pooled.zswpout - r.pooled.zswpwb;
+    r.swapped.pswpout += r.pooled.zswpout;
+    spin_lock(&rules_lock);
+    stall_judge(now, &r);
+    spin_unlock(&rules_lock);
+}
+
+/** Start the stall rule's time again, with no victim due. */
+static void stall_restart(void)
+{
+    uint32_t flags = spin_lock_irqsave(&rules_lock);
+
+    stall_held = 0;
+    stall_due = 0;
+    spin_unlock_irqrestore(&rules_lock, flags);
 }
 
 /** Whether the ranking of the second `second` takes the space `mm` of `p`,
@@ -1967,12 +2008,12 @@ static void rank_note(void)
     rank_second = second + 1u;
 }
 
-/** Look at the free count for the rules that a shortage of memory starts,
- * the function of `watch`, and ask for the next look: at the next tick while
- * the free count is under the high watermark or a row of direct reclaims
- * without progress is open, after HEAP_TICKS while the kernel heap is short,
- * and in a second otherwise. The free count, and the heap's room when it was
- * found, are read again once the limit of `mem_watch_low` stands, so that a
+/** Look at the free count for the rules that a shortage of memory starts, the
+ * function of `watch`, with interrupts off, and ask for the next look: at the
+ * next tick while the free count is under the high watermark or a row of direct
+ * reclaims without progress is open, after HEAP_TICKS while the kernel heap is
+ * short, and in a second otherwise. The free count, and the heap's room when it
+ * was found, are read again once the limit of `mem_watch_low` stands, so that a
  * frame or a page of the heap taken before it is not missed. */
 static void watch_run(void)
 {
@@ -2016,38 +2057,48 @@ void mem_watch_low(void)
  */
 static void stall_act(void)
 {
-    int taken = !bkl_held();
+    uint64_t used, total, refaults;
+    uint32_t full, ticks, flags;
+    int taken = !bkl_held(), due, reason, starved;
 
     if (taken) {
         bkl_enter();
     }
+    flags = spin_lock_irqsave(&rules_lock);
     if (stall_due && frame_free_count() >= wmark_high) {
         stall_due = 0;
         if (due_reason == OOM_SWAP) {
             swap_armed = 1;
         }
     }
-    if (stall_due && !mem_oom_dying_in(NULL, NULL)) {
-        if (due_reason == OOM_SWAP) {
+    due = stall_due;
+    reason = due_reason;
+    used = due_swap_used;
+    total = due_swap_total;
+    full = due_full;
+    ticks = due_ticks;
+    refaults = due_refaults;
+    starved = due_starved;
+    spin_unlock_irqrestore(&rules_lock, flags);
+    if (due && !mem_oom_dying_in(NULL, NULL)) {
+        if (reason == OOM_SWAP) {
             klog(KLOG_WARN, "memory",
                  "oom: swap: %lu of %lu MiB used, %ld frames free, the low mark %ld",
-                 (unsigned long)(due_swap_used >> (20 - PAGE_SHIFT)),
-                 (unsigned long)(due_swap_total >> (20 - PAGE_SHIFT)), (long)frame_free_count(),
+                 (unsigned long)(used >> (20 - PAGE_SHIFT)),
+                 (unsigned long)(total >> (20 - PAGE_SHIFT)), (long)frame_free_count(),
                  (long)wmark_low);
         } else {
             klog(KLOG_WARN, "memory",
                  "oom: stall: full %d%% over 10 s, held %d s, %lu pages of the working set "
                  "read back, %ld frames free, the %s mark %ld",
-                 (int)due_full, (int)(due_ticks / TICK_HZ), (unsigned long)due_refaults,
-                 (long)frame_free_count(), due_starved ? "min" : "low",
-                 (long)(due_starved ? wmark_min : wmark_low));
+                 (int)full, (int)(ticks / TICK_HZ), (unsigned long)refaults,
+                 (long)frame_free_count(), starved ? "min" : "low",
+                 (long)(starved ? wmark_min : wmark_low));
         }
-        if (mem_oom_kill_in(due_reason, NULL, NULL, NULL) == 0) {
-            klog(KLOG_WARN, "memory", "oom: %s: no process may be ended",
-                 oom_reason_names[due_reason]);
+        if (mem_oom_kill_in(reason, NULL, NULL, NULL) == 0) {
+            klog(KLOG_WARN, "memory", "oom: %s: no process may be ended", oom_reason_names[reason]);
         }
-        stall_due = 0;
-        stall_held = 0;
+        stall_restart();
     }
     if (taken) {
         bkl_exit();
@@ -2091,7 +2142,7 @@ static void balance_kill(int reason)
  * back showed progress whenever a reclaim ran twice between two reads. What
  * is owed stays under RECLAIM_BATCH, so that a whole batch with nothing read
  * back is progress whatever came before it. With more pages to reclaim each
- * reclaim is judged alone, and a row that owes any ends. Under the big lock.
+ * reclaim is judged alone, and a row that owes any ends. Under `rules_lock`.
  */
 static int direct_progress(uint32_t got, uint64_t churn, int tiny)
 {
@@ -2149,9 +2200,9 @@ static int direct_progress(uint32_t got, uint64_t churn, int tiny)
  */
 static int direct_reclaim(void)
 {
-    uint32_t got;
+    uint32_t got, flags;
     uint64_t churn;
-    int taken = !bkl_held(), progress, tiny;
+    int taken = !bkl_held(), tiny, over = 0, worn;
 
     if (taken) {
         bkl_enter();
@@ -2167,29 +2218,34 @@ static int direct_reclaim(void)
     got = reclaim_to(wmark_high, RECLAIM_BATCH, DIRECT_SCAN, 0);
     direct_active--;
     churn = reclaim_churn(&direct_refaults);
-    tiny = mem_reclaim_tiny();
-    progress = direct_progress(got, churn, tiny);
     if (taken) {
         bkl_exit();
     }
-    if (progress || short_over(frame_free_count())) {
-        row_end();
-        return 0;
-    }
-    if (frame_free_count() + reclaimable_frames() < wmark_min) {
-        row_end();
-        return 1;
-    }
-    if (direct_failures++ == 0) {
+    tiny = mem_reclaim_tiny();
+    flags = spin_lock_irqsave(&rules_lock);
+    if (direct_progress(got, churn, tiny) || short_over(frame_free_count())) {
+        over = 1;
+    } else if (frame_free_count() + reclaimable_frames() < wmark_min) {
+        over = -1;
+    } else if (direct_failures++ == 0) {
         stall_since = tick_count();
     }
-    reclaim_throttle(THROTTLE_TICKS, 0);
-    if (direct_failures < RECLAIM_RETRIES || tick_count() - stall_since < OOM_STALL_TICKS ||
-        short_over(frame_free_count()) || (!mem_kswapd_failed() && !tiny)) {
-        return 0;
+    if (over != 0) {
+        row_end();
     }
-    row_end();
-    return 1;
+    spin_unlock_irqrestore(&rules_lock, flags);
+    if (over != 0) {
+        return over < 0;
+    }
+    reclaim_throttle(THROTTLE_TICKS, 0);
+    flags = spin_lock_irqsave(&rules_lock);
+    worn = direct_failures >= RECLAIM_RETRIES && tick_count() - stall_since >= OOM_STALL_TICKS &&
+           !short_over(frame_free_count()) && (mem_kswapd_failed() || tiny);
+    if (worn) {
+        row_end();
+    }
+    spin_unlock_irqrestore(&rules_lock, flags);
+    return worn;
 }
 
 /** Whether the caller may take from the reserve without reclaiming first
@@ -2674,9 +2730,7 @@ static void oom_kill(const struct oom_choice *c, int reason)
     oom_kills++;
     oom_kills_by[reason]++;
     if (reason != OOM_MEMORY_MAX) {
-        /* The stall rule's time starts again (`stall_note`). */
-        stall_held = 0;
-        stall_due = 0;
+        stall_restart();
     }
     info.code = SI_KERNEL;
     klog(KLOG_WARN, "memory",

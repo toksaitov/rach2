@@ -86,11 +86,12 @@ int psi_memsleep_enter(void);
 void psi_memsleep_leave(int token);
 
 /** A cgroup's record of pressure, which its group keeps in `psi` and
- * frees with `psi_group_free`: NULL when the heap has no room. The big
- * lock is held. */
+ * frees with `psi_group_free`: NULL when the heap has no room. Takes a
+ * spinlock. */
 void *psi_group_new(void);
 
-/** Free the record `psi_group_new` gave. The big lock is held. */
+/** Free the record `psi_group_new` gave, once a grace period of RCU has passed
+ * since a thread was in its group. */
 void psi_group_free(void *group);
 
 /** Write the text of resource `res` that /proc/pressure shows, or, for a
