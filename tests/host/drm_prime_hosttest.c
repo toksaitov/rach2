@@ -802,18 +802,18 @@ static void failures_and_flags(void)
     CHECK(!exporter.objects && !importer.objects, "failure paths leave no objects");
 }
 
-static int hook_fd, hook_entered;
-static uint32_t raced_handle;
+/* The runs of `locked_import`, and those that found the file's lock held. */
+static int hook_runs, hook_locked;
 
-/** Simulate another import completing while the first hook sleeps. */
-static struct drm_gem_object *racing_import(struct drm_device *dev, struct dma_buf *buf,
+/** A driver's import, which may sleep: note whether `c` holds its
+ * `prime_lock`, which keeps every other import of the file out meanwhile. */
+static struct drm_gem_object *locked_import(struct drm_device *dev, struct dma_buf *buf,
                                             int32_t *err)
 {
     struct drm_gem_shmem_object *s;
-    if (!hook_entered) {
-        hook_entered = 1;
-        raced_handle = import_fd(&c, hook_fd);
-    }
+
+    hook_runs++;
+    hook_locked += mutex_held(&c.prime_lock);
     s = drm_gem_shmem_create(dev, buf->size, 0);
     if (!s) {
         *err = -ENOMEM;
@@ -822,7 +822,6 @@ static struct drm_gem_object *racing_import(struct drm_device *dev, struct dma_b
     return &s->base;
 }
 
-/** A sleeping driver import must recheck the file's cache before publishing. */
 static int unmappable_freed;
 
 /** The free of an object without `mmap`. */
@@ -855,26 +854,30 @@ static void unmappable(void)
           "the object freed with its handle");
 }
 
-/** An import whose driver hook sleeps while another import of the same
- * buffer publishes its handle: the first gets that handle, and its own
- * object is freed with its reference on the buffer. */
-static void concurrent_import(void)
+/** Two imports of one buffer by one file: the driver's hook, which may
+ * sleep, runs under the file's lock from the look for a handle to its
+ * making, so the second import finds the first's handle, and one object is
+ * made. */
+static void one_import(void)
 {
     struct drm_driver custom = driver;
     uint32_t source, handle;
+    int fd;
+
     new_object(&source);
-    custom.gem_prime_import = racing_import;
+    custom.gem_prime_import = locked_import;
     importer.driver = &custom;
-    hook_fd = export_fd(&a, source, DRM_RDWR);
-    handle = import_fd(&c, hook_fd);
-    CHECK(handle == raced_handle && drm_handle_next(&c.objects, 1) == handle &&
-              !drm_handle_next(&c.objects, handle + 1),
-          "concurrent import returns the handle already published");
-    CHECK(importer.objects && !importer.objects->dev_next,
-          "discarded concurrent object releases its buffer reference");
+    fd = export_fd(&a, source, DRM_RDWR);
+    handle = import_fd(&c, fd);
+    CHECK(hook_runs == 1 && hook_locked == 1 && !mutex_held(&c.prime_lock),
+          "the driver's import runs under the file's lock, which the call gives back");
+    CHECK(import_fd(&c, fd) == handle && hook_runs == 1 &&
+              drm_handle_next(&c.objects, 1) == handle && !drm_handle_next(&c.objects, handle + 1),
+          "a second import returns the handle already made");
+    CHECK(importer.objects && !importer.objects->dev_next, "one object is made for the buffer");
     drm_gem_release(&a);
     drm_gem_release(&c);
-    fd_free(&table, hook_fd);
+    fd_free(&table, fd);
     importer.driver = &driver;
 }
 
@@ -1101,7 +1104,7 @@ int main(void)
     caches();
     udmabuf_import();
     failures_and_flags();
-    concurrent_import();
+    one_import();
     cache_by_id();
     cache_growth();
     unmappable();

@@ -101,7 +101,7 @@ static int timer_on[2], timer_starts[2], timer_stops[2], enable_rc;
 static int force_calls, conn1_no_edid;
 static uint32_t shown[64];
 static int nshown;
-static const char *crc_running;
+static char crc_running[32]; /* its name, as the hook had it; "" for none */
 static uint32_t crc_frame;
 
 /* A sw_sync timeline the next wait advances by one, as a producer that
@@ -206,7 +206,10 @@ static int32_t crc_verify(struct drm_crtc *c, const char *name, uint32_t *values
 static int32_t crc_set(struct drm_crtc *c, const char *name)
 {
     (void)c;
-    crc_running = name;
+    crc_running[0] = '\0';
+    if (name) {
+        k_memcpy(crc_running, name, k_strlen(name) + 1u);
+    }
     crc_frame = 0;
     return 0;
 }
@@ -277,7 +280,7 @@ static void tick(void)
     int i;
 
     model_now_ns += FRAME_NS;
-    if (crc_running) {
+    if (crc_running[0]) {
         crcs[0] = 0xabc0u + crc_frame;
         crcs[1] = 0xdef0u + crc_frame;
         (void)drm_crtc_add_crc_entry(&crtc[0], 1, ++crc_frame, crcs);
@@ -1253,7 +1256,7 @@ static void row_crc(void)
               k_strlen(crtc[0].crc.source) == 6,
           "plane1, its newline dropped");
     CHECK(drm_crtc_crc_set_source(&crtc[0], "", 0) == 0, "an empty write changes nothing");
-    CHECK(drm_crtc_crc_open(&crtc[0]) == 0 && crc_running == crtc[0].crc.source &&
+    CHECK(drm_crtc_crc_open(&crtc[0]) == 0 && memcmp(crc_running, "plane1", 7) == 0 &&
               crtc[0].crc.values == 2,
           "crc/data's open starts plane1");
     CHECK(drm_crtc_crc_open(&crtc[0]) == -EBUSY, "a second open: EBUSY");
@@ -1277,7 +1280,8 @@ static void row_crc(void)
     CHECK(crtc[0].crc.overflow && add_frameless() == -ENOBUFS,
           "past 127 waiting entries one is dropped");
     drm_crtc_crc_release(&crtc[0]);
-    CHECK(!crc_running && !crtc[0].crc.entries && !crtc[0].crc.opened, "release stops the source");
+    CHECK(!crc_running[0] && !crtc[0].crc.entries && !crtc[0].crc.opened,
+          "release stops the source");
     tick();
     CHECK(drm_crtc_crc_read(&crtc[0], line, sizeof(line), 1) == -EAGAIN,
           "nothing comes after the release");
