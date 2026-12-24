@@ -90,13 +90,13 @@ static int cpufreq_policy(int dir, int cpu)
     static const struct {
         struct sysfs_attr attr;
         int file;
-    } files[] = {{{"affected_cpus", 0444u | SYSFS_SHOW_FREE, cpufreq_show, NULL}, FILE_CPU},
-                 {{"cpuinfo_max_freq", 0444u | SYSFS_SHOW_FREE, cpufreq_show, NULL}, FILE_MAX},
-                 {{"cpuinfo_min_freq", 0444u | SYSFS_SHOW_FREE, cpufreq_show, NULL}, FILE_MIN},
-                 {{"related_cpus", 0444u | SYSFS_SHOW_FREE, cpufreq_show, NULL}, FILE_CPU},
-                 {{"scaling_cur_freq", 0444u | SYSFS_SHOW_FREE, cpufreq_show, NULL}, FILE_CUR},
-                 {{"scaling_max_freq", 0444u | SYSFS_SHOW_FREE, cpufreq_show, NULL}, FILE_MAX},
-                 {{"scaling_min_freq", 0444u | SYSFS_SHOW_FREE, cpufreq_show, NULL}, FILE_MIN}};
+    } files[] = {{{"affected_cpus", 0444u, cpufreq_show, NULL}, FILE_CPU},
+                 {{"cpuinfo_max_freq", 0444u, cpufreq_show, NULL}, FILE_MAX},
+                 {{"cpuinfo_min_freq", 0444u, cpufreq_show, NULL}, FILE_MIN},
+                 {{"related_cpus", 0444u, cpufreq_show, NULL}, FILE_CPU},
+                 {{"scaling_cur_freq", 0444u, cpufreq_show, NULL}, FILE_CUR},
+                 {{"scaling_max_freq", 0444u, cpufreq_show, NULL}, FILE_MAX},
+                 {{"scaling_min_freq", 0444u, cpufreq_show, NULL}, FILE_MIN}};
     char name[SYSFS_NAME_MAX];
     int policy, rc;
     unsigned int i;
