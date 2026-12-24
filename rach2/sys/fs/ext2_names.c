@@ -328,6 +328,15 @@ static void new_drop(struct ext2_new *w)
     w->n = 0;
 }
 
+/** Give the new inode `n`, which will have blocks, an empty extent tree on a
+ * volume of ext4, as Linux's `__ext4_new_inode` does. */
+static void new_tree(const struct ext2_mount *em, struct ext2_node *n)
+{
+    if (em->journal && (em->incompat & EXT4_INCOMPAT_EXTENTS)) {
+        ext4_extent_init(n);
+    }
+}
+
 /**
  * Make the inode that `new_ready` left in `*w`, in the directory `dir`:
  * allocated and written initialised, in the caller's handle on a volume with a
@@ -390,6 +399,9 @@ static int new_make(struct ext2_mount *em, const struct ext2_node *dir, int stor
                           ext2_time_fit(n, EXT2_CRTIME_EXTRA + 4, n->ctime.sec, n->ctime.nsec));
         }
         EXT2_NODE_SET(n, generation, ext2_generation_next(em));
+        if (is_dir || (w->mode & S_IFMT_) == S_IFREG_) {
+            new_tree(em, n);
+        }
         rc = store ? ext2_inode_write(em, n, 1, WRITE_THROUGH)
                    : ext2_write_bytes(em, ext2_inode_offset(em, n->ino), 0, em->inode_size,
                                       WRITE_THROUGH | WRITE_KIND(READ_SLOT));
@@ -1257,6 +1269,7 @@ int ext2_symlink(struct vfs_mount *mnt, void *dir, const char *name, const char 
         uint32_t b;
         int fresh;
 
+        new_tree(em, w.n);
         rc = ext2_map_alloc(em, w.n, 0, &b, &fresh);
         if (rc == 0) {
             rc = ext2_shared_block_new(em, (uint64_t)b * em->block_size, target, tlen, DIR_ORDER);
