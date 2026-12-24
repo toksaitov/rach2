@@ -7022,18 +7022,22 @@ static void renamed_left(const struct vfs_ref *opar, const char *oldname,
     name_left(mnt, npar->node, newname, known ? h->from : NULL, known);
 }
 
+int vfs_renames_flags(const struct vfs_mount *mnt)
+{
+    return mnt->type->ops->rename_flags && vfs_mount_base(mnt)->sb_renames != VFS_RENAMES_PLAIN;
+}
+
 /**
- * The rename of `vfs_rename` and `vfs_rename_flags`: with `flags` 0 the
- * type's `rename`, and otherwise its `rename_flags`, which a type without
- * answers with -EINVAL after the read-only mount's -EROFS and the flags'
- * -EPERM, as Linux makes those checks before the file system sees the
- * flags. Under
- * VFS_RENAME_EXCHANGE nothing is replaced: both names keep their entries in
- * the name cache's eyes and the records of open files swap names
- * (`vfs_name_exchange`), and inotify is told of two moves, each with its
- * own cookie, as Linux's `vfs_rename` calls `fsnotify_move` once for each
- * name (fs/namei.c in 6.12). The whiteout of VFS_RENAME_WHITEOUT is told of
- * no creation, as Linux's tmpfs makes it without one.
+ * The rename of `vfs_rename` and `vfs_rename_flags`: with `flags` 0 the type's
+ * `rename`, and otherwise its `rename_flags`, which a mount without
+ * (`vfs_renames_flags`) answers with -EINVAL after the read-only mount's -EROFS
+ * and the flags' -EPERM, as Linux makes those checks before the file system
+ * sees the flags. Under VFS_RENAME_EXCHANGE nothing is replaced: both names
+ * keep their entries in the name cache's eyes and the records of open files
+ * swap names (`vfs_name_exchange`), and inotify is told of two moves, each with
+ * its own cookie, as Linux's `vfs_rename` calls `fsnotify_move` once for each
+ * name (fs/namei.c in 6.12). The whiteout of VFS_RENAME_WHITEOUT is told of no
+ * creation, as Linux's tmpfs makes it without one.
  */
 static int rename_names(const struct vfs_ref *opar, const char *oldname, const struct vfs_ref *npar,
                         const char *newname, uint32_t flags, struct vfs_rename_hold *h)
@@ -7057,7 +7061,7 @@ static int rename_names(const struct vfs_ref *opar, const char *oldname, const s
     if (rename_guarded(mnt, olddir, oldname, newdir, newname)) {
         return -EPERM;
     }
-    if (flags && !mnt->type->ops->rename_flags) {
+    if (flags && !vfs_renames_flags(mnt)) {
         return -EINVAL;
     }
     watched = inotify_watches && watched_entry(mnt, olddir, oldname, &moved) == 0 &&

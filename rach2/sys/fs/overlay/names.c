@@ -14,13 +14,21 @@ static const char *pending_attr(const struct ovl_fs *fs)
     return fs->userxattr ? "user.overlay.rach2.whiteout" : "trusted.overlay.rach2.whiteout";
 }
 
+/** Whether no file system of `mnt`'s type ever bears the attribute, since each
+ * takes a whiteout in the rename itself. An ext4 volume may, though its own
+ * renames leave none: its files may be copies of an ext2 volume's. */
+static int marks_never(const struct vfs_mount *mnt)
+{
+    return vfs_renames_flags(mnt) && vfs_mount_base(mnt)->sb_renames != VFS_RENAMES_WHOLE;
+}
+
 int ovl_pending_name(const struct ovl_fs *fs, unsigned level, void *dir, char *name)
 {
     struct vfs_xattr arg = {VFS_XATTR_GET, NULL, NULL, VFS_NAME_MAX, 0};
     int rc, i;
 
     name[0] = 0;
-    if (!dir || fs->layer[level].mnt->type->ops->rename_flags) {
+    if (!dir || marks_never(fs->layer[level].mnt)) {
         return 0;
     }
     arg.name = pending_attr(fs);
@@ -209,7 +217,7 @@ static int move_over_whiteout(struct ovl_fs *fs, const struct vfs_ref *dir, cons
 {
     int rc;
 
-    if (dir->mnt->type->ops->rename_flags) {
+    if (vfs_renames_flags(dir->mnt)) {
         struct vfs_ref olddir;
 
         olddir.mnt = dir->mnt;
@@ -580,7 +588,7 @@ static int hide_dir(struct ovl_fs *fs, const struct vfs_ref *dir, const char *na
 {
     int rc;
 
-    if (dir->mnt->type->ops->rename_flags) {
+    if (vfs_renames_flags(dir->mnt)) {
         return hide_lower(fs, dir, name, 1);
     }
     rc = mark_pending(fs, dir->node, name);
@@ -756,10 +764,9 @@ struct ovl_rename {
 };
 
 /** Move the upper entry of the renamed node to its new place. A file system
- * that can leaves the whiteout in the same step. One that cannot answers
- * -EINVAL with nothing changed, as ext2 does on a volume without a journal, and
- * the whiteout is then made after the move, noted before it (`mark_pending`).
- * Under `fs->tree`, held to write. */
+ * that can (`vfs_renames_flags`) leaves the whiteout in the same step. On any
+ * other the whiteout is made after the move, noted before it
+ * (`mark_pending`). Under `fs->tree`, held to write. */
 static int move_upper(struct ovl_fs *fs, const struct ovl_rename *r)
 {
     const struct ovl_node *n = r->node;
@@ -779,11 +786,8 @@ static int move_upper(struct ovl_fs *fs, const struct ovl_rename *r)
             return rc;
         }
     }
-    if (r->whiteout && dest.mnt->type->ops->rename_flags) {
-        rc = ovl_move(fs, from, n->name, dest.node, r->name, VFS_RENAME_WHITEOUT);
-        if (rc != -EINVAL) {
-            return rc;
-        }
+    if (r->whiteout && vfs_renames_flags(dest.mnt)) {
+        return ovl_move(fs, from, n->name, dest.node, r->name, VFS_RENAME_WHITEOUT);
     }
     if (r->whiteout) {
         rc = mark_pending(fs, from, n->name);

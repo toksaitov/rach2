@@ -1191,6 +1191,7 @@ static int ext2_mount_on(struct ext2_mount *em, struct vfs_mount *mnt, block_dev
     }
     mnt->priv = em;
     mnt->root = root;
+    mnt->sb_renames = em->journal ? VFS_RENAMES_WHOLE : VFS_RENAMES_PLAIN;
     klog(KLOG_INFO, "ext2", "mounted: %d blocks of %d, %d inodes, %d groups%s", (int)em->blocks,
          (int)em->block_size, (int)em->inodes, (int)em->groups,
          em->mode == EXT2_MODE_RW ? "" : ", read-only");
