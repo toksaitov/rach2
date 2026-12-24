@@ -1406,6 +1406,27 @@ static void model_move(uint32_t slot, uint32_t dci, const uint32_t *t, uint32_t 
     medium_at += bytes;
 }
 
+/** Walk from block `t`, where `slot`'s `dci` ring stands, to the last block of
+ * its transfer, Links followed, and return that block. */
+static const uint32_t *model_td_end(uint32_t slot, uint32_t dci, const uint32_t *t)
+{
+    while (t[3] & TRB_CHAIN) {
+        model_ep_advance(slot, dci);
+        t = &hc->slots[slot].ring[dci][model_ep_dequeue[slot][dci] * TRB_WORDS];
+        if (((t[3] >> TRB_TYPE_SHIFT) & TRB_TYPE_MASK) == TRB_TYPE_LINK) {
+            model_ep_dequeue[slot][dci] = 0;
+            if (t[3] & TRB_TOGGLE) {
+                model_ep_cycle[slot][dci] ^= TRB_CYCLE;
+            }
+            t = &hc->slots[slot].ring[dci][0];
+        }
+        if (model_fetched_n < 64) {
+            model_fetched[model_fetched_n++] = t;
+        }
+    }
+    return t;
+}
+
 /**
  * Run `slot`'s `dci` ring when its doorbell is rung, as a controller does:
  * take each valid block, Links followed, until the ring is empty or the
@@ -1466,28 +1487,15 @@ static void endpoint_doorbell(uint32_t slot, uint32_t dci)
                 break;
             }
             if (short_at == model_td_pos) {
-                const uint32_t *last = t;
+                const uint32_t *last;
 
                 short_at = 0;
                 model_move(slot, dci, t, bytes > short_left ? bytes - short_left : 0);
                 if (t[3] & (TRB_ISP | TRB_IOC)) {
                     post_transfer(TRB_COMPLETION_SHORT, short_left, slot, dci, t);
                 }
-                while (last[3] & TRB_CHAIN) {
-                    model_ep_advance(slot, dci);
-                    last = &hc->slots[slot].ring[dci][model_ep_dequeue[slot][dci] * TRB_WORDS];
-                    if (((last[3] >> TRB_TYPE_SHIFT) & TRB_TYPE_MASK) == TRB_TYPE_LINK) {
-                        model_ep_dequeue[slot][dci] = 0;
-                        if (last[3] & TRB_TOGGLE) {
-                            model_ep_cycle[slot][dci] ^= TRB_CYCLE;
-                        }
-                        last = &hc->slots[slot].ring[dci][0];
-                    }
-                    if (model_fetched_n < 64) {
-                        model_fetched[model_fetched_n++] = last;
-                    }
-                }
-                if (terminal_after_short && (last[3] & TRB_IOC)) {
+                last = model_td_end(slot, dci, t);
+                if (terminal_after_short && last != t && (last[3] & TRB_IOC)) {
                     post_transfer(TRB_COMPLETION_SHORT, last[2] & 0x1FFFFu, slot, dci, last);
                 }
                 model_td_pos = 0;
@@ -2519,8 +2527,10 @@ static void check_port_scan(void)
  * holds is refused before publication. A transfer started three blocks
  * before the ring's end crosses a Link that has the chain bit. A short packet
  * on the third block gives one completion, short by the bytes not moved, and
- * the transfer is retired by the last block's event, or, with no such event
- * as QEMU does, when it is stopped and dequeued. A failure on the second
+ * retires the transfer, with an event for its last block or, as QEMU does,
+ * without; that event ends no other transfer, the blocks after the short one
+ * are not written over while the controller may read them, and a control
+ * transfer waits for its status stage instead. A failure on the second
  * block counts the bytes through the block before plus the failing block's
  * own, halts the endpoint, and keeps the transfer until the reset and the
  * dequeue are answered. A failed translation and a third transfer with no
@@ -3205,6 +3215,226 @@ static int iso_main(const char *arg)
     }
     printf("xhci_hosttest: %d failures\n", fails);
     return 1;
+}
+
+/** Describe in `t` a bulk IN transfer of `length` bytes at `buffer` under
+ * `generation`, and give it to device one's endpoint 3. */
+static int bulk_in(struct usb_transfer *t, uint8_t *buffer, uint32_t length, uint32_t generation)
+{
+    t->setup = 0;
+    t->buffer = buffer;
+    t->length = length;
+    t->direction = USB_DIR_IN;
+    t->generation = generation;
+    return xhci_submit(hc, 1, 3, t);
+}
+
+/** Whether the next completion is that of `generation`, ended as `status` with
+ * `moved` bytes. */
+static int bulk_ended(uint32_t generation, int status, uint32_t moved)
+{
+    struct usb_completion c;
+
+    return xhci_poll(hc, &c) == 1 && c.generation == generation && c.status == status &&
+           c.length - c.residual == moved;
+}
+
+/** Two transfers in flight, every one short at another of its five blocks, for
+ * eight laps of the ring, with an event for each one's last block and without:
+ * each is reported in its turn with its own bytes, and leaves its record free
+ * for the next, as a camera on a bulk endpoint needs. */
+static void short_stream_row(void)
+{
+    struct usb_completion c;
+    struct usb_transfer t;
+    int twice;
+
+    for (twice = 0; twice < 2; twice++) {
+        uint32_t n, taken = 0, ended = 0, whole = 0;
+
+        bulk_pair_up();
+        terminal_after_short = twice;
+        for (n = 0; n < 400; n += 2) {
+            uint32_t i, moved[2];
+
+            medium_at = 0;
+            for (i = 0; i < 2; i++) {
+                uint32_t at = (n / 2 + i) % 5;
+
+                short_at = (int)at + 1;
+                short_left = 1000;
+                moved[i] = (at == 0 ? 2048u : at == 4 ? 16384u : 2048u + at * 4096u) - 1000u;
+                taken += bulk_in(&t, big + 2048 + i * 32768, 16384, 0x1000 + n + i) == 0;
+            }
+            short_at = 0;
+            xhci_events(hc);
+            for (i = 0; i < 2; i++) {
+                ended += (uint32_t)bulk_ended(0x1000 + n + i, USB_XFER_SHORT, moved[i]);
+                whole += (uint32_t)landed(big + 2048 + i * 32768, moved[i], i ? moved[0] : 0);
+            }
+        }
+        CHECK("short stream: 400 short transfers are each taken", taken == 400);
+        CHECK("short stream: and reported in turn with their own bytes", ended == 400);
+        CHECK("short stream: which landed where they belong", whole == 400);
+        CHECK("short stream: a last block's event ends nothing more",
+              xhci_poll(hc, &c) == 0 && xhci_dropped_events(hc, 1) == 0);
+    }
+}
+
+/** A transfer of 129 blocks retired by a short packet in its second, with one
+ * behind it, and a third that would be written over the first's later blocks:
+ * refused until the controller is past them, which the last one's event says,
+ * the event of the transfer behind it, or a stop. */
+static void short_tail_row(void)
+{
+    struct usb_completion c;
+    struct usb_transfer t;
+    int how;
+
+    for (how = 0; how < 3; how++) {
+        bulk_pair_up();
+        transfer_answers = 0; /* the row posts the events */
+        CHECK("short tail: a transfer of 129 blocks is queued, and one behind it",
+              bulk_in(&t, big + 2048, 524288, 0x201) == 0 && bulk_in(&t, big, 16384, 0x202) == 0);
+        post_transfer(TRB_COMPLETION_SHORT, 96, 1, 3, block(3, 1));
+        xhci_events(hc);
+        CHECK("short tail: the first is reported short",
+              bulk_ended(0x201, USB_XFER_SHORT, 2048 + 4000) && xhci_poll(hc, &c) == 0);
+        CHECK("short tail: a third is not written over the blocks after the short one",
+              bulk_in(&t, big + 2048, 524288, 0x203) != 0 && hc->slots[1].enqueue[3] == 133);
+        if (how == 0) {
+            post_transfer(TRB_COMPLETION_SHORT, 2048, 1, 3, block(3, 128));
+            xhci_events(hc);
+            CHECK("short tail: the last block's event reports nothing", xhci_poll(hc, &c) == 0);
+            CHECK("short tail: and is not the next transfer's",
+                  xhci_td_retired(hc, 1, 0x202) == 0 && xhci_dropped_events(hc, 1) == 0);
+        } else if (how == 1) {
+            post_transfer(TRB_COMPLETION_SUCCESS, 0, 1, 3, block(3, 132));
+            xhci_events(hc);
+            CHECK("short tail: the next transfer is reported whole",
+                  bulk_ended(0x202, USB_XFER_OK, 16384));
+        } else {
+            post_transfer(TRB_COMPLETION_STOPPED_SHORT, 0, 1, 3, block(3, 128));
+            xhci_events(hc);
+            CHECK("short tail: a stop there reports nothing and drops nothing",
+                  xhci_poll(hc, &c) == 0 && xhci_dropped_events(hc, 1) == 0 &&
+                      xhci_endpoint_state(hc, 1, 3) == XHCI_EP_STOPPED);
+            CHECK("short tail: and leaves the next transfer the controller's",
+                  xhci_td_retired(hc, 1, 0x202) == 0);
+            xhci_endpoint_retire_all(hc, 1, 3);
+        }
+        CHECK("short tail: the third is then taken", bulk_in(&t, big + 2048, 524288, 0x203) == 0);
+        transfer_answers = 1;
+    }
+}
+
+/** A short packet with a stall behind it, and one whose last event comes after
+ * the device has gone. */
+static void short_end_row(void)
+{
+    struct usb_command_result result;
+    struct usb_completion c;
+    struct usb_transfer t;
+    const uint32_t *last;
+
+    bulk_pair_up();
+    terminal_after_short = 0;
+    short_at = 2;
+    short_left = 96;
+    CHECK("short end: a transfer that ends short is queued", bulk_in(&t, big, 16384, 0x211) == 0);
+    fail_at = 2;
+    fail_code = TRB_COMPLETION_STALL;
+    fail_left = 4096;
+    CHECK("short end: and one that stalls", bulk_in(&t, big + 32768, 16384, 0x212) == 0);
+    xhci_events(hc);
+    CHECK("short end: the first is reported short", bulk_ended(0x211, USB_XFER_SHORT, 8096));
+    CHECK("short end: the second stalled", bulk_ended(0x212, USB_XFER_STALLED, 4096));
+    CHECK("short end: the first is retired and the second is not",
+          xhci_td_retired(hc, 1, 0x211) == 1 && xhci_td_retired(hc, 1, 0x212) == 0);
+    CHECK("short end: the halted endpoint takes nothing", bulk_in(&t, big, 16384, 0x213) != 0);
+
+    bulk_pair_up();
+    transfer_answers = 0;
+    CHECK("short end: a transfer is queued", bulk_in(&t, big, 16384, 0x214) == 0);
+    last = block(3, 3);
+    post_transfer(TRB_COMPLETION_SHORT, 96, 1, 3, block(3, 1));
+    post_transfer(TRB_COMPLETION_SHORT, 4096, 1, 3, last);
+    CHECK("short end: the device goes with both events waiting", xhci_device_close(hc, 1) == 0);
+    xhci_events(hc);
+    CHECK("short end: the short is reported once",
+          bulk_ended(0x214, USB_XFER_SHORT, 8096) && xhci_poll(hc, &c) == 0);
+    CHECK("short end: the slot is given back", xhci_command_done(hc, &result) == 1);
+    xhci_device_closed(hc, 1);
+    transfer_answers = 1;
+}
+
+/** A control transfer whose data stage ends short in the second of its three
+ * blocks, with an event for the stage's last block and without: reported by
+ * the status stage's event alone, short by what did not come. */
+static void short_control_row(void)
+{
+    static uint8_t setup[8] = {0x80, 6, 0, 2, 0, 0, 0x88, 0x13};
+    struct usb_completion c;
+    struct usb_transfer t;
+    int twice;
+
+    for (twice = 0; twice < 2; twice++) {
+        uint32_t e;
+
+        bulk_pair_up();
+        transfer_answers = 0;
+        e = hc->slots[1].enqueue[1];
+        t.setup = setup;
+        t.buffer = big + 4000;
+        t.length = 5000;
+        t.direction = USB_DIR_IN;
+        t.generation = 0x221;
+        CHECK("short control: a transfer of three data blocks is queued",
+              xhci_submit(hc, 1, 1, &t) == 0 && hc->slots[1].enqueue[1] == e + 5);
+        post_transfer(TRB_COMPLETION_SHORT, 96, 1, 1, block(1, e + 2));
+        if (twice) {
+            post_transfer(TRB_COMPLETION_SHORT, 808, 1, 1, block(1, e + 3));
+        }
+        xhci_events(hc);
+        CHECK("short control: it waits for its status stage",
+              xhci_poll(hc, &c) == 0 && xhci_td_retired(hc, 1, 0x221) == 0);
+        post_transfer(TRB_COMPLETION_SUCCESS, 0, 1, 1, block(1, e + 4));
+        xhci_events(hc);
+        CHECK("short control: whose event reports it short",
+              bulk_ended(0x221, USB_XFER_SHORT, 96 + 4000));
+        CHECK("short control: and retires it", xhci_td_retired(hc, 1, 0x221) == 1 &&
+                                                   xhci_poll(hc, &c) == 0 &&
+                                                   xhci_dropped_events(hc, 1) == 0);
+        transfer_answers = 1;
+    }
+}
+
+/** Check a short packet before a transfer's last block, on a controller that
+ * posts an event for that block and on one that does not. */
+static void short_rows(void)
+{
+    struct usb_transfer t;
+    struct usb_completion c;
+    int twice;
+
+    for (twice = 0; twice < 2; twice++) {
+        bulk_pair_up();
+        terminal_after_short = twice;
+        short_at = 3;
+        short_left = 1000;
+        CHECK("a transfer is queued", bulk_in(&t, big + 2048, 32768, 0x104) == 0);
+        CHECK("and held", xhci_td_hold(hc, 1, 0x104) == 0);
+        xhci_events(hc);
+        CHECK("the short is reported once, short by the bytes not moved",
+              bulk_ended(0x104, USB_XFER_SHORT, 2048 + 4096 + 3096) && xhci_poll(hc, &c) == 0);
+        CHECK("and the transfer is retired, whether or not its last block has an event",
+              xhci_td_retired(hc, 1, 0x104) == 1 && xhci_dropped_events(hc, 1) == 0);
+        xhci_td_release(hc, 1, 0x104);
+    }
+    short_stream_row();
+    short_tail_row();
+    short_end_row();
+    short_control_row();
 }
 
 /**
@@ -4673,63 +4903,7 @@ int main(int argc, char **argv)
         CHECK("with its bytes after the first's", landed(big + 16384, 16384, 16384));
     }
 
-    /* A short packet on the third block, with and without the last event. */
-    {
-        struct usb_transfer transfer;
-        struct usb_completion completion;
-        struct usb_command_result result;
-
-        bulk_pair_up();
-        transfer.setup = 0;
-        transfer.buffer = big + 2048;
-        transfer.length = 32768;
-        transfer.direction = USB_DIR_IN;
-        transfer.generation = 0x104;
-        short_at = 3;
-        short_left = 1000;
-        terminal_after_short = 1;
-        CHECK("a transfer is queued", xhci_submit(hc, 1, 3, &transfer) == 0);
-        CHECK("and held", xhci_td_hold(hc, 1, 0x104) == 0);
-        xhci_events(hc);
-        CHECK("the short is reported once",
-              xhci_poll(hc, &completion) == 1 && xhci_poll(hc, &completion) == 0);
-        CHECK("as short by the bytes not moved",
-              completion.status == USB_XFER_SHORT &&
-                  completion.residual == 32768 - (2048 + 4096 + 3096));
-        CHECK("and the transfer is retired by the last block's event",
-              xhci_td_retired(hc, 1, 0x104) == 1);
-        xhci_td_release(hc, 1, 0x104);
-
-        transfer.generation = 0x105;
-        short_at = 3;
-        short_left = 1000;
-        terminal_after_short = 0;
-        CHECK("a transfer is queued on a controller that posts no last event",
-              xhci_submit(hc, 1, 3, &transfer) == 0);
-        CHECK("and held", xhci_td_hold(hc, 1, 0x105) == 0);
-        xhci_events(hc);
-        CHECK("the short is reported",
-              xhci_poll(hc, &completion) == 1 && completion.status == USB_XFER_SHORT);
-        CHECK("and the transfer is not retired", xhci_td_retired(hc, 1, 0x105) == 0);
-        CHECK("Stop Endpoint is issued", xhci_endpoint_stop(hc, 1, 3) == 0);
-        xhci_events(hc);
-        CHECK("and answered", xhci_command_done(hc, &result) == 1 && result.status == USB_XFER_OK);
-        CHECK("still not retired", xhci_td_retired(hc, 1, 0x105) == 0);
-        CHECK("Set TR Dequeue is issued at the enqueue pointer",
-              xhci_endpoint_dequeue_here(hc, 1, 3) == 0);
-        xhci_events(hc);
-        CHECK("and answered", xhci_command_done(hc, &result) == 1 && result.status == USB_XFER_OK);
-        xhci_endpoint_retire_all(hc, 1, 3);
-        CHECK("and the transfer is retired by the two", xhci_td_retired(hc, 1, 0x105) == 1);
-        xhci_td_release(hc, 1, 0x105);
-        transfer.generation = 0x106;
-        CHECK("a transfer after the stop is queued", xhci_submit(hc, 1, 3, &transfer) == 0);
-        xhci_events(hc);
-        CHECK("and completes whole", xhci_poll(hc, &completion) == 1 &&
-                                         completion.status == USB_XFER_OK &&
-                                         completion.generation == 0x106);
-    }
-
+    short_rows();
     halt_rows();
 
     /* A failed translation, and a third transfer with no record free. */

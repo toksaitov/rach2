@@ -627,8 +627,10 @@ int xhci_endpoints_reconfigure(struct xhci_ctrl *hc, int device, const int *drop
 int xhci_poll(struct xhci_ctrl *hc, struct usb_completion *out);
 
 /** Whether the transfer submitted under `generation` on `device` is retired,
- * so no block of it can be fetched again: 1 or 0, or -1 when the driver has
- * no record of that transfer. */
+ * so the controller moves no more of its bytes and its buffer is the
+ * caller's: 1 or 0, or -1 when the driver has no record of that transfer. A
+ * transfer that ended well, whole or short, is retired when it is reported;
+ * one that failed, once its endpoint has been quiesced. */
 int xhci_td_retired(struct xhci_ctrl *hc, int device, uint32_t generation);
 
 /** Hold the record of the transfer just submitted under `generation`, so

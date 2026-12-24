@@ -176,11 +176,12 @@ struct xhci_bounce {
 /*
  * One transfer the controller was given: which ring entries it occupies,
  * what each moves, and what the events said about it so far. The record
- * outlives the transfer: it is `retired` once no block of it can be fetched
- * again, which an event for its last block says, or a stop, a reset with a
- * dequeue, or a completed Disable Slot; and a retired record is free for a
- * new submission unless its caller holds it, which a caller that checks its
- * transfers after their events does until it lets the record go.
+ * outlives the transfer: it is `retired` once the controller moves no more of
+ * its bytes, which an event for its last block says, or a short packet, a
+ * stop, a reset with a dequeue, or a completed Disable Slot; and a retired
+ * record is free for a new submission unless its caller holds it, which a
+ * caller that checks its transfers after their events does until it lets the
+ * record go.
  */
 struct xhci_td {
     int used;
@@ -283,6 +284,12 @@ struct xhci_slot {
     struct xhci_ep_kind kind[XHCI_MAX_DCI];
     uint8_t skip[XHCI_MAX_DCI];
     uint32_t order[XHCI_MAX_DCI];
+    /* The blocks of the bulk or interrupt transfer a short packet retired
+     * last that the controller may still walk, moving nothing: the ring index
+     * of the block the packet ended in, plus one, 0 for none, and that of the
+     * transfer's last block, whose event may still come (`tail_begin`). */
+    uint16_t tail[XHCI_MAX_DCI];
+    uint16_t tail_last[XHCI_MAX_DCI];
 };
 
 /*
@@ -537,6 +544,8 @@ static struct xhci_td *td_at(struct xhci_slot *s, uint32_t dci, uint32_t at, uin
 static int ring_index_of(const struct xhci_slot *s, uint32_t dci, uint64_t addr, uint32_t *at);
 static struct xhci_td *td_of_event(struct xhci_slot *s, uint32_t dci, const uint32_t *trb,
                                    uint32_t *k);
+static void tail_begin(struct xhci_slot *s, uint32_t dci, const struct xhci_td *t, uint32_t k);
+static int tail_ends(struct xhci_slot *s, uint32_t dci, const uint32_t *trb);
 static void iso_event(struct xhci_ctrl *hc, int device, uint32_t dci, const uint32_t *trb);
 static void completion_post(struct xhci_ctrl *hc, const struct usb_completion *c);
 static void late_free(struct xhci_ctrl *hc);
@@ -1732,6 +1741,14 @@ static uint32_t event_is_activity(const uint32_t *trb)
            (code != TRB_COMPLETION_SUCCESS && code != TRB_COMPLETION_SHORT);
 }
 
+/** Whether completion `code` is one of the three a Stop Endpoint gives the
+ * transfer it stops. */
+static int code_stopped(uint32_t code)
+{
+    return code == TRB_COMPLETION_STOPPED || code == TRB_COMPLETION_STOPPED_LEN ||
+           code == TRB_COMPLETION_STOPPED_SHORT;
+}
+
 /**
  * Take one event and act on it.
  *
@@ -1750,18 +1767,21 @@ static uint32_t event_is_activity(const uint32_t *trb)
  * has, is stale and dropped, the second counted: reporting it would let a
  * slot handed to the next device be advanced by the last one's transfer. The
  * event the driver's own Stop Endpoint causes, for the block the endpoint was
- * on, marks the endpoint stopped and retires and delivers nothing, and its
- * length is not a residual; the stop command's completion is what the
- * quiesce waits for. The bytes an IN transfer moved through pages of the DMA
- * pool are copied back before its completion is queued.
+ * on, a retired transfer's or none's as well, marks the endpoint stopped and
+ * retires and delivers nothing, and its length is not a residual; the stop
+ * command's completion is what the quiesce waits for. The bytes an IN
+ * transfer moved through pages of the DMA pool are copied back before its
+ * completion is queued.
  *
- * An event for a transfer's last block retires it: no block of it can be
- * fetched again (4.10.1.1.2). One for a control transfer's data stage, or for
- * a chained block that completed whole, records what moved and waits for the
- * last block's event. A short packet mid-transfer is reported at once, so the
- * layer above can go on, while the transfer stays the controller's until the
- * event for its last block, which a conforming controller posts and QEMU does
- * not, or until a stop.
+ * An event for a transfer's last block retires it, and so does a short packet
+ * before the last block of a bulk or interrupt transfer, as Linux's
+ * `finish_td` gives the transfer back there: the controller moves no more of
+ * its bytes and goes on to the next transfer (4.10.1.1). A conforming
+ * controller posts a second event on the way, for the last block, and QEMU
+ * does not; it is passed over (`tail_ends`). An event for a control
+ * transfer's data stage, a short packet's among them, or for a chained block
+ * that completed whole, records what moved and waits for the last block's
+ * event, which for a control transfer is the status stage's and always comes.
  *
  * A failure on the bus (a stall, a transaction, babble or split error) halts
  * the endpoint; one the controller found in the block itself puts it in the
@@ -1843,20 +1863,23 @@ static void event_dispatch(struct xhci_ctrl *hc, const uint32_t *trb)
             iso_event(hc, device, dci, trb);
             return;
         }
+        if (code_stopped(code)) {
+            s->ep_state[dci] = XHCI_EP_STOPPED;
+            return;
+        }
+        if (tail_ends(s, dci, trb)) {
+            return;
+        }
         t = td_of_event(s, dci, trb, &k);
         if (!t) {
             s->dropped_events++;
             return;
         }
+        s->tail[dci] = 0; /* events come in the ring's order */
         last = k + 1 == t->count;
         through = 0;
         for (n = 0; n <= k; n++) {
             through += t->len[n];
-        }
-        if (code == TRB_COMPLETION_STOPPED || code == TRB_COMPLETION_STOPPED_LEN ||
-            code == TRB_COMPLETION_STOPPED_SHORT) {
-            s->ep_state[dci] = XHCI_EP_STOPPED;
-            return;
         }
         if (code == TRB_COMPLETION_SUCCESS || code == TRB_COMPLETION_SHORT) {
             if (t->outcome < 0) {
@@ -1874,6 +1897,9 @@ static void event_dispatch(struct xhci_ctrl *hc, const uint32_t *trb)
                 }
             } else if (t->control || code == TRB_COMPLETION_SUCCESS) {
                 return;
+            } else {
+                t->retired = 1;
+                tail_begin(s, dci, t, k);
             }
         } else {
             uint32_t before = through - t->len[k];
@@ -2614,7 +2640,8 @@ static int ring_index_of(const struct xhci_slot *s, uint32_t dci, uint64_t addr,
     return -1;
 }
 
-/** Zero every page of `dci`'s ring and start it again at index 0, cycle 1. */
+/** Zero every page of `dci`'s ring and start it again at index 0, cycle 1,
+ * with no transfer's end left on it. */
 static void ring_clear(struct xhci_slot *s, uint32_t dci)
 {
     uint32_t n, i;
@@ -2628,6 +2655,7 @@ static void ring_clear(struct xhci_slot *s, uint32_t dci)
     }
     s->enqueue[dci] = 0;
     s->cycle[dci] = TRB_CYCLE;
+    s->tail[dci] = 0;
 }
 
 /** How many records endpoint `dci` has, or would have once taken. */
@@ -3333,17 +3361,51 @@ static struct xhci_td *td_of_event(struct xhci_slot *s, uint32_t dci, const uint
     return td_at(s, dci, at, k);
 }
 
-/** Whether ring index `at` of `dci` belongs to an outstanding transfer. */
+/**
+ * A short packet in block `k` of `t`, not its last, has retired the transfer:
+ * keep its blocks from `k` on from a new transfer (`ring_room`) until the
+ * controller is past them, which the last one's event says, or any event for
+ * a later transfer, or a stop with its dequeue. The controller still reads
+ * them to find the transfer's end, and would stop at one written over, whose
+ * cycle bit is the next lap's; and the last one's event names a block no
+ * other transfer has. One tail an endpoint is enough, since the event that
+ * begins one is past the tail before it.
+ */
+static void tail_begin(struct xhci_slot *s, uint32_t dci, const struct xhci_td *t, uint32_t k)
+{
+    s->tail[dci] = (uint16_t)(t->idx[k] + 1u);
+    s->tail_last[dci] = (uint16_t)t->idx[t->count - 1u];
+}
+
+/** Whether transfer event `trb` of `dci` is the one for the last block of the
+ * transfer a short packet retired, which ends its tail and says nothing
+ * more. */
+static int tail_ends(struct xhci_slot *s, uint32_t dci, const uint32_t *trb)
+{
+    uint32_t at;
+
+    if (!s->tail[dci] ||
+        ring_index_of(s, dci, (uint64_t)trb[0] | ((uint64_t)trb[1] << 32), &at) != 0 ||
+        at != s->tail_last[dci]) {
+        return 0;
+    }
+    s->tail[dci] = 0;
+    return 1;
+}
+
+/** Whether ring index `at` of `dci` belongs to an outstanding transfer or
+ * begins the tail of a retired one, which a walk forward from the enqueue
+ * pointer meets before the rest of it. */
 static int td_holds(struct xhci_slot *s, uint32_t dci, uint32_t at)
 {
     uint32_t k;
 
-    return td_at(s, dci, at, &k) != 0;
+    return s->tail[dci] == at + 1u || td_at(s, dci, at, &k) != 0;
 }
 
 /** Whether `dci`'s ring has room from where the next block goes for
  * `blocks` blocks and the Link after them, none of them a block of a
- * transfer still outstanding. */
+ * transfer still outstanding or of a retired one's tail. */
 static int ring_room(struct xhci_slot *s, uint32_t dci, uint32_t blocks)
 {
     uint32_t at = s->enqueue[dci];
@@ -3773,17 +3835,17 @@ static int iso_ends(const struct xhci_td *t, uint32_t k, uint32_t code)
  * last block would never be free again under QEMU. A real controller's second
  * event then names a retired record's last block and is passed over, as Linux
  * passes over such a spurious event, or, once the record has been given again
- * at new blocks, names none and is counted dropped. The record is reported
- * once each of its packets has an outcome. The Stopped event of a Stop Endpoint
- * marks the endpoint stopped and records nothing more.
+ * at new blocks, names none and is counted dropped; it never names a later
+ * transfer's, since the ring is longer than its records can fill. The record is
+ * reported once each of its packets has an outcome. The Stopped event of a Stop
+ * Endpoint marks the endpoint stopped and records nothing more.
  */
 static void iso_event(struct xhci_ctrl *hc, int device, uint32_t dci, const uint32_t *trb)
 {
     struct xhci_slot *s = &hc->slots[device];
     uint32_t code = (trb[2] >> TRB_COMPLETION_SHIFT) & 0xFFu;
     uint32_t residual = trb[2] & 0xFFFFFFu;
-    int stopped = code == TRB_COMPLETION_STOPPED || code == TRB_COMPLETION_STOPPED_LEN ||
-                  code == TRB_COMPLETION_STOPPED_SHORT;
+    int stopped = code_stopped(code);
     struct usb_iso_packet *pk;
     uint32_t k = 0, n, p, within = 0;
     struct xhci_td *t = td_of_event(s, dci, trb, &k);
@@ -4450,6 +4512,7 @@ static void endpoint_retire_all(struct xhci_ctrl *hc, int device, int endpoint)
             r[i].retired = 1;
         }
     }
+    hc->slots[device].tail[endpoint] = 0;
     hc->slots[device].ep_state[endpoint] = XHCI_EP_STOPPED;
 }
 

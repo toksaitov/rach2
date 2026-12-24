@@ -83,9 +83,10 @@ struct usb_endpoint {
  * One transfer. A control transfer has its eight setup bytes and, when it has
  * a data stage, a buffer; every other kind has a buffer alone. The buffer is
  * the caller's and must stay valid until the transfer is retired
- * (`xhci_td_retired`), which may be after its completion: the controller
- * reads and writes it in place, except a piece that a controller limited to
- * 32-bit addresses cannot reach, which moves through a page of the DMA pool.
+ * (`xhci_td_retired`), which for one that failed is after its completion: the
+ * controller reads and writes it in place, except a piece that a controller
+ * limited to 32-bit addresses cannot reach, which moves through a page of the
+ * DMA pool.
  */
 struct usb_transfer {
     const uint8_t *setup; /* eight bytes, or NULL for a non-control transfer */

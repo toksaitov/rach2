@@ -697,13 +697,12 @@ static void step_command_done(struct msc_device *m);
  * Complete the request in flight with `status` once its data transfer is
  * retired, and first send REQUEST SENSE when `then_sense`.
  *
- * A transfer is retired when the controller driver says so; a short one
- * on a controller that posts no event for its last block, QEMU's, is
- * retired by a stop and a dequeue of its endpoint, which `step_finish`
- * runs. Until then nothing is completed and no command starts, so the
- * request's pages and the stick's record are never reused while the
- * controller can reach them. The stick is refused when the controller
- * driver has no record of the transfer.
+ * A transfer is retired when the controller driver says so: one that ended
+ * well, short or whole, by its own event, and one that failed by a quiesce
+ * of its endpoint, which `step_finish` runs. Until then nothing is completed
+ * and no command starts, so the request's pages and the stick's record are
+ * never reused while the controller can reach them. The stick is refused
+ * when the controller driver has no record of the transfer.
  */
 static void serve_finish(struct msc_device *m, int status, int then_sense)
 {
