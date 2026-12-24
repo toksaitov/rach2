@@ -81,6 +81,7 @@ What the [twelfth install](2026-12-24-twelfth.md) owed is still owed.
 
 ## Found and not repaired here
 
+* **A restart or a power-off can take 175 s in place of 2,** and a sign-in can stand still. Since `c47c26293` a sender's epoll is no longer told of a message received, which `dbus-broker` waits for ([unix-sockets.md](../94-big-lock/unix-sockets.md)). The fourteenth takes the commit back.
 * **A file moved to another volume could be lost by a power cut,** since the removal could reach its disk half a minute before the copy reached the other. The fourteenth repairs it.
 * One start of Steam writes 68 MiB until its window, where Linux's ext4 with its journal writes 12 (loop v, #6897 at 05:41). The fourteenth takes it to 37.
 * `open`, `chdir`, `statfs` and `openat2` of `/dev/null/..` answer with the directory, and a link whose text ends in a slash opens the plain file it names. Linux says `ENOTDIR` to both.
