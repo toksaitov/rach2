@@ -43,7 +43,9 @@ struct fuse_dev {
 /** The connection the descriptor `e` of /dev/fuse serves. */
 static struct fuse_conn *dev_conn(const fd_entry_t *e)
 {
-    return ((const struct fuse_dev *)e->priv)->fc;
+    const struct fuse_dev *d = e->priv;
+
+    return *(struct fuse_conn *const volatile *)&d->fc;
 }
 
 /** A read may proceed when the transport has work or has shut down. */
@@ -280,14 +282,19 @@ struct fuse_conn *fuse_device_conn(int fd)
     return fuse_device_entry_conn(fd_get(current_proc->fds, fd));
 }
 
+/** The description's connection is read once, since a clone may give it
+ * another meanwhile (`device_clone`); the one before stays until the close. */
 struct fuse_conn *fuse_device_entry_conn(const struct fd_entry *e)
 {
+    struct fuse_conn *fc;
+
     if (!fuse_device_is(e) ||
         (e->flags & (FD_FLAG_READ | FD_FLAG_WRITE)) != (FD_FLAG_READ | FD_FLAG_WRITE)) {
         return NULL;
     }
-    fuse_conn_get(dev_conn(e));
-    return dev_conn(e);
+    fc = dev_conn(e);
+    fuse_conn_get(fc);
+    return fc;
 }
 
 int32_t fuse_device_writev(struct fd_entry *e, const struct kernel_iovec *iov, int count,
