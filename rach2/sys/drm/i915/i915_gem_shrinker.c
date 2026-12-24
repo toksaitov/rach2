@@ -198,8 +198,8 @@ uint32_t i915_gem_shrink(struct drm_i915_private *i915, uint32_t want)
     return i915_gem_shrink_flags(i915, want, I915_SHRINK_BOUND | I915_SHRINK_UNBOUND);
 }
 
-/** The shrinker's `scan`, which reclaim calls under the big kernel lock:
- * the objects on `gem.freed` undone first, in place of Linux's free
+/** The shrinker's `scan`, which takes the big kernel lock for the device's
+ * records: the objects on `gem.freed` undone first, in place of Linux's free
  * worker, which runs beside the holder (gem/i915_gem_object.c:471-472),
  * since Linux's shrinker skips every object whose last reference has gone
  * (gem/i915_gem_shrinker.c:212-213), then the pool's idle shadows dropped,
@@ -231,8 +231,10 @@ static uint32_t i915_gem_shrinker_scan(struct mem_shrinker *s, struct mem_shrink
     if (!sc->may_sleep) {
         return 0;
     }
+    bkl_enter();
     if (!mutex_held(&i915->gem.lock)) {
         if (!mutex_trylock(&i915->gem.lock)) {
+            bkl_exit();
             return 0;
         }
         taken = 1;
@@ -273,6 +275,7 @@ static uint32_t i915_gem_shrinker_scan(struct mem_shrinker *s, struct mem_shrink
         i915->gem.no_yield = no_yield;
         i915_gem_unlock_atomic(i915, taken);
     }
+    bkl_exit();
     return got;
 }
 
@@ -318,10 +321,15 @@ uint32_t i915_gem_shrink_last(struct drm_i915_private *i915)
     return got;
 }
 
-/** The shrinker's `last`. */
+/** The shrinker's `last`, under the big kernel lock as its `scan`. */
 static uint32_t i915_gem_shrinker_last(struct mem_shrinker *s)
 {
-    return i915_gem_shrink_last(((struct i915_shrinker *)s)->i915);
+    uint32_t got;
+
+    bkl_enter();
+    got = i915_gem_shrink_last(((struct i915_shrinker *)s)->i915);
+    bkl_exit();
+    return got;
 }
 
 void i915_gem_shrinker_register(struct drm_i915_private *i915)

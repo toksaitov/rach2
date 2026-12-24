@@ -610,9 +610,11 @@ static int dcache_step_rcu(struct vfs_mount *mnt, void *dir, const char *name, u
 }
 
 /** Every name may be noted, and none is. */
-static int dcache_seen(struct walk_seen *s, const void *dir, const char *name)
+static int dcache_seen(struct walk_seen *s, const struct vfs_mount *mnt, const void *dir,
+                       const char *name)
 {
     (void)s;
+    (void)mnt;
     (void)dir;
     (void)name;
     return 1;

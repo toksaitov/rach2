@@ -235,7 +235,7 @@ static long sys_mknod(isr_params_t *params);
 static long sys_mknodat(isr_params_t *params);
 static long sys_name_to_handle_at(isr_params_t *params);
 static long sys_open_by_handle_at(isr_params_t *params);
-static int32_t fd_stat_ids(int pid, int fd, uint32_t *mnt_id, uint64_t *ino);
+static int32_t fd_stat_ids(struct fd_entry *copy, uint32_t *mnt_id, uint64_t *ino);
 static int32_t fs_socket_bind(const char *path, uint32_t mode, struct vfs_ref *ref, uint32_t *ino);
 static void fs_socket_unbind(struct vfs_ref *ref);
 static int32_t fs_socket_lookup(const char *path, struct vfs_ref *ref, uint32_t *ino);
@@ -662,6 +662,38 @@ int path_buf_take_cwd(char *buf, char *cwd)
 {
     proc_cwd_read(current_proc, cwd);
     path_buf_set_cwd(buf);
+    return 0;
+}
+
+/** A path in one of the model's pages is walked under the big lock. */
+int path_buf_start(const char *path, struct vfs_ref *start, const char **rest)
+{
+    int i;
+
+    (void)start;
+    (void)rest;
+    for (i = 0; i < 4; i++) {
+        if (path == path_pages[i]) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/** Whether `path` names the directory it starts from, as fs/vfs.c does. */
+int vfs_path_names_start(const char *path)
+{
+    while (*path == '/') {
+        path++;
+    }
+    return *path == '\0';
+}
+
+/** No directory of the model loses its name. */
+int vfs_dir_removed(const struct vfs_mount *mnt, const void *dir)
+{
+    (void)mnt;
+    (void)dir;
     return 0;
 }
 
@@ -1537,9 +1569,10 @@ int walk_seen_raced(struct walk_seen *s)
 }
 
 /** See `vfs_walk_begin`: a walk notes every name. */
-int dcache_seen(struct walk_seen *s, const void *dir, const char *name)
+int dcache_seen(struct walk_seen *s, const struct vfs_mount *on, const void *dir, const char *name)
 {
     (void)s;
+    (void)on;
     (void)dir;
     (void)name;
     return 1;
@@ -6052,6 +6085,13 @@ void sleep_lock_give(struct sleep_lock *l)
 {
     check(l == &fl_mount.rename, "the rename lock is the mount's");
     fl_note("r");
+}
+
+/** No row asks for a lock it has taken. */
+int sleep_lock_held(const struct sleep_lock *l)
+{
+    (void)l;
+    return 0;
 }
 
 /** The model's locks need no setting up. */

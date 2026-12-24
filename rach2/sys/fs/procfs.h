@@ -87,7 +87,7 @@ int procfs_may_read_as(int pid, int use_real);
 int procfs_same_group(int pid);
 
 /** Return the kernel PID retained by an open proc inode, or -1 after
- * that PID lifetime ends. The caller holds the big lock. */
+ * that PID lifetime ends. The process may end once it is given. */
 int procfs_held_pid(const struct synth_owner *own);
 
 struct synth_dir;
@@ -321,7 +321,7 @@ int procfs_own_fd_ref(int fd, struct vfs_ref *out, char *path, int how, struct f
  * view `v`, among those the caller sees there, one for each thread group;
  * `*number` is set to its number. -1 past the last. A listing goes on from
  * the number after the one it gave, so a process that ends meanwhile moves
- * no other, as with Linux's `next_tgid`. The caller holds the big lock. */
+ * no other, as with Linux's `next_tgid`. */
 int procfs_next_pid(uint32_t *number, const struct synth_view *v);
 
 /*
@@ -429,10 +429,9 @@ uint32_t procfs_ino_busdir(void);
  * /sys, which fstat and fstatfs report as sysfs's. */
 int procfs_fd_is_sys(struct fd_entry *e);
 
-/** Whether `e` is of type FD_TYPE_PROC and an fstat of it needs no big
+/** Whether `e` is of type FD_TYPE_PROC, an fstat of which needs no big
  * lock: its inode number, mode and owner are words of the open's record and
- * of tables that are constant or have a lock of their own. A file of
- * /proc/asound looks its mode up among what the big lock guards. */
+ * of tables that are constant or have a lock of their own. */
 int procfs_fd_stat_unlocked(const struct fd_entry *e);
 
 /** The inode of the /sys directory `node`, with its device `key`, when

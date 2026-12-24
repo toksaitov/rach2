@@ -18,6 +18,7 @@
 #include "../lib/aes.h"
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
+#include "../lib/rcu.h"
 #include "../lib/spinlock.h"
 #include "../proc/process.h"
 #include "../proc/sched.h"
@@ -481,7 +482,7 @@ uint64_t swap_area_lba(const struct swap_area *a, uint32_t page)
 /** Decrypt in place with the key `xts` the page that frame `phys` read from
  * sector `lba`. Sleeps for nothing. The frame is mapped with `kmap_cpu`, as
  * `write_run` maps it, since a sweep of `kmap_temp`'s slots waits for every
- * processor's answer with the big lock held. */
+ * processor's answer. */
 static void page_decrypt(const struct aes_xts *xts, uint64_t lba, uintptr_t phys)
 {
     uint32_t flags;
@@ -1462,7 +1463,7 @@ int swap_setup(void)
     _bucket_mask = buckets - 1u;
     _cache_frames = frames;
     _writer = writer;
-    _cache_slot = slots; /* last: `swap_cache_has` looks at it */
+    rcu_assign_pointer(_cache_slot, slots); /* last: `swap_cache_has` looks at it */
 
     (void)shmem_swap_setup(frames); /* which logs a failure: shmem stays in memory */
     return 0;
@@ -1495,11 +1496,12 @@ void swap_area_publish(int index)
 
     swap_areas[index].flags = SWAP_AREA_USED | SWAP_AREA_WRITE;
     _active++;
-    spin_unlock_irqrestore(&swap_lock, flags);
     lru_set_anon_reclaim(swap_reclaim);
+    spin_unlock_irqrestore(&swap_lock, flags);
 }
 
-/** Set whether the area at `index` takes pages. */
+/** Set whether the area at `index` takes pages, and in the same step whether
+ * reclaim may send any page to swap, which a swapon decides beside this. */
 static void area_write(int index, int write)
 {
     uint32_t flags = spin_lock_irqsave(&swap_lock);
@@ -1512,8 +1514,8 @@ static void area_write(int index, int write)
         a->flags &= ~SWAP_AREA_WRITE;
         _active--;
     }
-    spin_unlock_irqrestore(&swap_lock, flags);
     lru_set_anon_reclaim(_active ? swap_reclaim : NULL);
+    spin_unlock_irqrestore(&swap_lock, flags);
 }
 
 /** The slots of the area at `index` still in use. */
@@ -1545,7 +1547,7 @@ static void area_flush_cache(int index)
 
 /* The mark of the last pass of any swapoff (`struct space_walk`), counted
  * across calls so that one call's marks never pass a space over in the
- * next; swapon's mutex keeps one call at a time. */
+ * next; swapoff's mutex keeps one call at a time. */
 static uint32_t _drain_mark;
 
 int swap_area_drain(int index)
@@ -1599,8 +1601,14 @@ int swap_area_drain(int index)
 void swap_area_forget(int index)
 {
     uint32_t flags = spin_lock_irqsave(&swap_lock);
+    int i, prio = swap_areas[index].prio;
 
     swap_areas[index].flags = 0;
     zswap_area_off(index);
+    for (i = 0; prio < 0 && i < SWAP_AREAS; i++) {
+        if ((swap_areas[i].flags & SWAP_AREA_USED) && swap_areas[i].prio < prio) {
+            swap_areas[i].prio++;
+        }
+    }
     spin_unlock_irqrestore(&swap_lock, flags);
 }

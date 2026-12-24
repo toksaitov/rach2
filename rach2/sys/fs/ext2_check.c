@@ -181,8 +181,6 @@ static int check_killed(void)
  */
 static int check_memory_wait(uint32_t frames, int *said)
 {
-    int big;
-
     if (check_killed()) {
         return -EINTR;
     }
@@ -195,10 +193,8 @@ static int check_memory_wait(uint32_t frames, int *said)
         *said = 1;
     }
     if (!current_proc || !current_proc->reclaiming) {
-        big = ext2_big_enter();
         mem_balance();
         (void)mem_reclaim_room(frames);
-        ext2_big_exit(big);
     }
     sched_give_way();
     return check_killed() ? -EINTR : 0;

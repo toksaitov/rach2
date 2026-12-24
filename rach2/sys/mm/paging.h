@@ -570,7 +570,10 @@ void paging_spaces_free(struct vm_spaces *s);
  * as a device object's or a truncated file's pages are taken back. Each
  * space is changed under its regions' lock held to write, which the walk
  * may wait for; a space the caller holds to read only is changed as it
- * stands. The caller holds the big lock, which the process list needs.
+ * stands. The caller has already made the object or the file refuse the
+ * pages, as for `paging_zap_spaces`. One whose object keeps its pages back by
+ * the big lock alone holds that lock, and the walk's last pass is then whole
+ * under it.
  */
 void paging_zap_where(int (*match)(const struct vma *r, void *arg, uintptr_t *lo, uintptr_t *hi),
                       void *arg);
@@ -1180,7 +1183,7 @@ struct mm;
  * `*left`. 0 when taken; RMAP_KEEP or RMAP_LOCKED (rmap.h) when the entry
  * stays; RMAP_BUSY for a space being freed; -1 when the entry names another
  * frame, whose record is then taken out. The caller holds the regions' lock
- * to read and the big lock, and holds no page-table lock.
+ * to read, and holds no page-table lock.
  */
 int paging_take_clean(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *left);
 
@@ -1224,9 +1227,9 @@ int paging_swap_entry(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *lef
  * frame could be had, or -EIO when a read failed. A page unmapped, reaped or
  * read back while a read let the regions' lock go needs nothing more, and
  * one that could not be read back for another reason is passed over for
- * swapoff's next pass. Takes the regions' lock to read, and lets the big
- * lock go after every 16 pages read back and every 16 leaf tables searched
- * (`bkl_mem_break`); sleeps.
+ * swapoff's next pass. Takes the regions' lock to read, and gives way to other
+ * threads after every 16 pages read back and every 16 leaf tables searched;
+ * sleeps.
  */
 int paging_swap_unuse(struct mm *mm, int area);
 
@@ -1256,10 +1259,9 @@ uint32_t paging_unref_left(uintptr_t phys);
  * The entries reclaim took from their address spaces with their
  * translations left on other processors, as Linux's tlbflush_unmap_batch
  * gathers the unmaps of try_to_unmap (TTU_BATCH_FLUSH, mm/rmap.c), so that
- * one flush serves them all and its wait runs without the big lock: the
- * scan of the page lists opens one for each call and flushes it every few
- * pages (`lru_shrink`). A take of a reclaim whose thread has one open
- * clears the entry, drops its translation on this
+ * one flush serves them all: the scan of the page lists opens one for each
+ * call and flushes it every few pages (`lru_shrink`). A take of a reclaim
+ * whose thread has one open clears the entry, drops its translation on this
  * processor, and leaves the entry's reference of the frame to the batch
  * instead of dropping it; a frame whose other references are gone is
  * counted reclaimed then, and goes back to the pool only at the flush.
@@ -1292,7 +1294,7 @@ struct unmap_batch {
 
 /** Note that every processor has dropped the translations of the takes of
  * `b`, so that a change of a space's entries flushes nothing for them any
- * more. Under the big lock. */
+ * more. */
 void unmap_batch_flushed(struct unmap_batch *b);
 
 /** Whether the running thread's batch has room for the unmap of one more

@@ -3496,10 +3496,9 @@ static int resolve_attrs(struct unlocked_path *up, int flags, struct vfs_ref *ou
  * Whether the attributes of the synthetic node `vp`, the access to it and its
  * target are read under the big lock, a final link followed when `follow`:
  * those of a device of /dev that comes and goes (`devfs_name_fixed`), of a
- * pseudo-terminal, of a disk in /sys and of a vector's or a sound card's file,
- * whose tables that lock guards, and of the object a descriptor's or a
- * namespace's link is followed to. The others are constants, or are read from a
- * process or a table under its own locks.
+ * pseudo-terminal and of a disk in /sys, whose tables that lock guards, and of
+ * the object a descriptor's or a namespace's link is followed to. The others
+ * are constants, or are read from a process or a table under its own locks.
  */
 static int synth_attrs_big(const struct vpath *vp, int follow)
 {
@@ -3509,10 +3508,6 @@ static int synth_attrs_big(const struct vpath *vp, int follow)
     case VNODE_DEV_SUBDIR:
     case VNODE_PTS:
     case VNODE_PTS_DIR:
-    case VNODE_PROC_IRQ_DIR:
-    case VNODE_PROC_IRQ_FILE:
-    case VNODE_PROC_ASOUND_DIR:
-    case VNODE_PROC_ASOUND:
         return 1;
     case VNODE_SYS_DIR:
     case VNODE_SYS_LINK:
@@ -4351,9 +4346,8 @@ static int inode_read_only(struct vfs_mount *mnt, uint32_t mode, int want)
            (vfs_sb_rdonly(mnt) || halted_root_mount(mnt));
 }
 
-/** Apply inode permission checks to the attributes already read from `r`. */
-static int32_t cred_access_attrs(const struct vfs_ref *r, const struct vfs_stat *st, int want,
-                                 int use_real)
+int32_t cred_access_attrs(const struct vfs_ref *r, const struct vfs_stat *st, int want,
+                          int use_real)
 {
     if (inode_read_only(r->mnt, st->mode, want))
         return -EROFS;
@@ -8104,21 +8098,18 @@ static int32_t open_name_unlocked(struct open_file *ofd, const struct vfs_mount 
 /**
  * Whether the open of the synthetic node `vp` with `flags` runs under the big
  * lock: of one whose attributes do (`synth_attrs_big`), a followed descriptor's
- * or namespace's link among them, for writing, which may start a device, and of
- * a file whose open or text needs that lock (`procfs_open_big`). The open of a
- * device that keeps nothing (`devfs_opens_unlocked`) never does, nor that of a
- * file of /proc/sys, which asks only who the caller is, for writing too.
+ * or namespace's link among them, and of a file whose open needs that lock
+ * (`procfs_open_big`). The open of a device that keeps nothing
+ * (`devfs_opens_unlocked`) never does, nor that of another file of /proc or
+ * /sys, for writing too, which asks who the caller is and makes a record of its
+ * own.
  */
-static int synth_open_big(const struct vpath *vp, int flags)
+static int synth_open_big(const struct vpath *vp)
 {
     if (vp->kind == VNODE_DEV) {
         return vp->view.pts || !devfs_opens_unlocked(vp->name);
     }
-    if (vp->kind == VNODE_PROC_SYS_FILE) {
-        return 0;
-    }
-    return (flags & (O_ACCMODE | O_CREAT | O_TRUNC)) || synth_attrs_big(vp, 1) ||
-           (!synth_kind_is_dir(vp->kind) && procfs_open_big(vp));
+    return synth_attrs_big(vp, 1) || (!synth_kind_is_dir(vp->kind) && procfs_open_big(vp));
 }
 
 /**
@@ -8135,7 +8126,7 @@ static int32_t open_cached_table(struct vfs_ref *ref, char *path, int flags, str
     struct vpath vp = *vfs_synth_vpath(ref->mnt, ref->node);
     const char *name = path_name(path);
     struct vfs_stamp first;
-    int permanent = mount_permanent_at(ref->mnt), big = synth_open_big(&vp, flags);
+    int permanent = mount_permanent_at(ref->mnt), big = synth_open_big(&vp);
     int32_t rc;
 
     vfs_stamp_init(&first, seen->seq, 1);
@@ -12991,11 +12982,14 @@ long sys_swapon(isr_params_t *params)
     int flags = (int)SC_ARG(params, 1);
     char *path;
     int32_t rc;
+    int big;
 
     if (!proc_capable(current_proc, CAP_SYS_ADMIN)) {
         return -EPERM;
     }
+    big = big_take(); /* the working directory's path */
     rc = path_from_user(AT_FDCWD, upath, &path);
+    big_give(big);
     if (rc != 0) {
         return rc;
     }
@@ -13014,11 +13008,14 @@ long sys_swapoff(isr_params_t *params)
     const char __user *upath = (const char __user *)SC_ARG(params, 0);
     char *path;
     int32_t rc;
+    int big;
 
     if (!proc_capable(current_proc, CAP_SYS_ADMIN)) {
         return -EPERM;
     }
+    big = big_take(); /* the working directory's path */
     rc = path_from_user(AT_FDCWD, upath, &path);
+    big_give(big);
     if (rc != 0) {
         return rc;
     }
@@ -13371,27 +13368,11 @@ static int32_t krffs_fill_stat64(struct kstat *kst, krffs_node_t *node)
  * sys_fstat64. */
 static int32_t fstat_getattr(fd_entry_t *e, struct kstat *kst);
 
-/**
- * The entry is copied with what a descriptor in flight holds
- * (`fd_peek_hold`), kept for the length of the stat and given back after it:
- * the process may close the descriptor meanwhile, a file's getattr may sleep,
- * and the last close of a pipe, or of another kind `file_ops_unlocked` admits,
- * frees what it names without the big lock.
- */
-int32_t fd_stat_ids(int pid, int fd, uint32_t *mnt_id, uint64_t *ino)
+int32_t fd_stat_ids(struct fd_entry *copy, uint32_t *mnt_id, uint64_t *ino)
 {
-    process_t *p = get_process_ref((uint32_t)pid);
     struct kstat kst;
-    fd_entry_t e;
-    int32_t rc;
+    int32_t rc = fstat_getattr(copy, &kst);
 
-    rc = p ? fd_peek_hold(p, fd, &e) : -ENOENT;
-    proc_ref_put(p);
-    if (rc != 0) {
-        return -ENOENT;
-    }
-    rc = fstat_getattr(&e, &kst);
-    fd_peek_drop(&e);
     if (rc == 0) {
         *mnt_id = kst.st_mnt_id;
         *ino = kst.st_ino;
@@ -14044,7 +14025,8 @@ static int synth_is_block(const struct vpath *vp)
  * `follow`, so /proc/self and a descriptor's link to a directory are
  * directories only when followed; a node of the KRFFS root by its mode and
  * the root itself by its identity; and a node of a mounted type by its
- * attributes.
+ * attributes. The caller need not hold the big lock, which is taken for a node
+ * whose attributes need it.
  */
 static int32_t ref_dir_check(const struct vfs_ref *r, int follow)
 {
@@ -14052,20 +14034,24 @@ static int32_t ref_dir_check(const struct vfs_ref *r, int follow)
     struct kstat kst;
     struct vfs_stat vst;
     int32_t rc;
+    int big, dir;
 
+    if (vp && vfs_proc_dir_owner(r)) {
+        return 0;
+    }
+    big = (vp ? synth_attrs_big(vp, follow) : !vfs_attrs_unlocked(r->mnt)) ? big_take() : 0;
     if (vp) {
-        if (vfs_proc_dir_owner(r))
-            return 0;
         rc = synth_stat(vp, &kst, follow);
-        return rc != 0 ? rc : ((kst.st_mode & S_IFMT) == S_IFDIR ? 0 : -ENOTDIR);
+        dir = rc == 0 && (kst.st_mode & S_IFMT) == S_IFDIR;
+    } else if (mnt_is_root(r->mnt)) {
+        dir = krffs_node_is_dir(r->node);
+        rc = dir < 0 ? -EIO : 0;
+    } else {
+        rc = vfs_getattr(r->mnt, r->node, &vst);
+        dir = rc == 0 && (vst.mode & S_IFMT) == S_IFDIR;
     }
-    if (mnt_is_root(r->mnt)) {
-        int dir = krffs_node_is_dir(r->node);
-
-        return dir < 0 ? -EIO : dir ? 0 : -ENOTDIR;
-    }
-    rc = vfs_getattr(r->mnt, r->node, &vst);
-    return rc != 0 ? rc : ((vst.mode & S_IFMT) == S_IFDIR ? 0 : -ENOTDIR);
+    big_give(big);
+    return rc != 0 ? rc : dir ? 0 : -ENOTDIR;
 }
 
 /**
