@@ -155,8 +155,9 @@ struct sysfs_pci_ident;
 #define DRIVER_GEM_GPUVA        (1u << 8)
 #define DRIVER_CURSOR_HOTSPOT   (1u << 9)
 /* Rach2's: the driver's display hooks take only their own locks and the
- * device's `mode_lock`, so the KMS rows marked DRM_UNLOCKED run without the
- * big lock on its device (DRM_KMS). Linux has no big lock to leave. */
+ * device's `mode_lock`, and its buffers' `close` and `free` only their own, so
+ * the rows marked DRM_UNLOCKED and DRM_KMS run without the big lock on its
+ * device. Linux has no big lock to leave. */
 #define DRIVER_KMS_UNLOCKED     (1u << 31)
 
 /* The bus of a device, by libdrm's DRM_BUS_* numbers. virtio-gpu is on the
@@ -262,8 +263,9 @@ typedef int32_t (*drm_ioctl_t)(struct drm_device *dev, void *data, struct drm_fi
  * `mode_lock` across the handler, for a row that reads or changes the mode
  * objects, their table or their committed states, as Linux's handlers take
  * mode_config.mutex and the modeset locks themselves; DRM_KMS marks a row
- * that reaches the driver's display hooks, whose DRM_UNLOCKED holds only on
- * a device with DRIVER_KMS_UNLOCKED. */
+ * that reaches the driver's display hooks or the free of a buffer, GEM_CLOSE's
+ * and DESTROY_DUMB's, whose DRM_UNLOCKED holds only on a device with
+ * DRIVER_KMS_UNLOCKED. */
 #define DRM_AUTH         (1u << 0)
 #define DRM_MASTER       (1u << 1)
 #define DRM_ROOT_ONLY    (1u << 2)
