@@ -22,6 +22,7 @@
 
 typedef struct block_device block_device_t;
 
+struct bbuf;
 struct block_request;
 
 /* The device completes a transfer by polling and may be used with interrupts
@@ -212,6 +213,15 @@ struct block_device {
     /* Byte offset of sector zero within a sector of the backing medium.
      * Zero for a disk, or fixed for the lifetime of a view or attachment. */
     uint32_t sector_phase;
+    /* The journal of the mounted volume, as the buffer cache knows it
+     * (`bcache_journal`): what it calls after each write of a block to its
+     * place, or NULL for a device without one, and the argument; the next
+     * device that has a journal; and the most blocks one call of the volume
+     * changes (`bcache_journal_room`). Under both of the cache's locks. */
+    void (*journal_wrote)(void *arg, struct bbuf *b, uint32_t sectors, uint64_t version, int rc);
+    void *journal_arg;
+    block_device_t *journal_next;
+    uint32_t journal_largest;
 };
 
 /**

@@ -176,6 +176,11 @@
           "source": "scenario"
         },
         {
+          "assertion_id": "bcache_journal",
+          "checks": "tests/host/bcache_journal_hosttest.c compiles with its host-deps sources under ASan and UBSan and exits 0",
+          "source": "scenario"
+        },
+        {
           "assertion_id": "bcache_lock",
           "checks": "tests/host/bcache_lock_hosttest.c compiles with its host-deps sources under ASan and UBSan and exits 0",
           "source": "scenario"

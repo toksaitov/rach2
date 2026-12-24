@@ -17,8 +17,11 @@
  * service point, and taken again after, so a step between two sleeps sees the
  * lists whole and the code after a sleep looks again. A field a holder of
  * `cache_spin` alone reads, a buffer's dirty bit, failed write and level, a
- * device's `BLOCK_WRITE_FAILED` and `BLOCK_WRITES_HALTED` and the blocks it
- * writes last, changes under both locks. Linux's `mark_buffer_dirty` takes no
+ * device's `BLOCK_WRITE_FAILED`, its journal and the blocks it writes last,
+ * changes under both locks. `BLOCK_WRITES_HALTED` changes under `cache_spin`,
+ * since a journal that a failed write aborts sets it under `wb_lock`, and so do
+ * the sectors a journal keeps (`kept`), which only a buffer's holder or the
+ * loss of its device changes. Linux's `mark_buffer_dirty` takes no
  * global lock either: it sets the buffer's bit, the folio's under the mapping's
  * `i_pages` lock, and the inode's place on the writeback list under
  * `wb->list_lock` (fs/buffer.c:1179-1210, mm/page-writeback.c:2789-2802,
@@ -59,6 +62,7 @@ struct dirty_list {
 static int version_done(const struct bbuf *v);
 static int block_last(const struct bbuf *b);
 static void version_free(struct bbuf *v);
+static int pinned(const struct bbuf *b);
 
 /* The cache's spinlock, as the comment at the top of the file says. */
 static struct spinlock cache_spin = SPINLOCK_INIT_NAMED("bcache");
@@ -135,6 +139,8 @@ static struct dirty_list firsts;  /* the dirty buffers of the first class */
 static struct dirty_list kin_shared;
 static struct dirty_list kin_owned[KIN_BUCKETS];
 static uint32_t ndirty;           /* how many */
+static uint32_t nkept;            /* the buffers with sectors a journal keeps */
+static block_device_t *journals;  /* the devices with a journal */
 static uint64_t marks;            /* counts the dirty marks, for `dirtied` and `touched` */
 static struct bbuf *kernel_held;  /* held with no process current */
 static block_device_t *ahead_dev; /* the device and block a sequential reader */
@@ -202,15 +208,16 @@ static uint32_t bcache_limit(void)
 }
 
 /** The buffers the cache keeps from a heap that is short: half its limit,
- * or the dirty ones and an eighth of the limit beside them when that is
- * more, as it can be with `vm_dirty_ratio` past 37, and never fewer than
- * BCACHE_MIN_BUFFERS. Clean ones are so left among those kept. A cache of
- * dirty buffers alone stops: a miss under a file system's locks writes one
- * back, and on the root image's loop device that write takes the lock of
- * the image's file, whose holder may be waiting for a buffer too. */
+ * or the dirty ones, those a journal keeps and an eighth of the limit beside
+ * them when that is more, as it can be with `vm_dirty_ratio` past 37 or a
+ * large transaction, and never fewer than BCACHE_MIN_BUFFERS. Clean ones are
+ * so left among those kept. A cache of dirty buffers alone stops: a miss under
+ * a file system's locks writes one back, and on the root image's loop device
+ * that write takes the lock of the image's file, whose holder may be waiting
+ * for a buffer too. */
 static uint32_t heap_floor(void)
 {
-    uint32_t limit = bcache_limit(), kept = limit / 2u, clean = ndirty + limit / 8u;
+    uint32_t limit = bcache_limit(), kept = limit / 2u, clean = ndirty + nkept + limit / 8u;
 
     kept = kept < clean ? clean : kept;
     return kept < BCACHE_MIN_BUFFERS ? BCACHE_MIN_BUFFERS : kept;
@@ -427,13 +434,18 @@ static void index_add(struct bbuf *b)
 }
 
 /** Take `b` out of the index before its device is cleared; an empty
- * buffer is in no bucket. */
+ * buffer is in no bucket. Every way to another block leads here, so one that a
+ * journal has a part of (`pinned`) stops the machine: its record would name the
+ * other block, and its bytes would be lost. */
 static void index_del(struct bbuf *b)
 {
     struct bbuf **link;
 
     if (!b->dev) {
         return;
+    }
+    if (pinned(b)) {
+        k_panic("bcache: journal: a buffer is taken from the transaction that has it");
     }
     for (link = bucket_head(b->dev, b->blk); *link; link = &(*link)->hnext) {
         stat_visits++;
@@ -705,9 +717,78 @@ static void set_clean(struct bbuf *b)
     b->entry = 0;
     b->only = 0;
     b->need = 0;
+    b->mixed = 0;
+    b->owed = 0;
     waits_clear(b);
     ndirty--;
     dirty_unlink(b);
+}
+
+/*
+ * The sectors of a buffer whose device has a journal (bcache.h): `kept`, which
+ * no write takes, and `owed`, which one may take now. They have none in common,
+ * and the buffer is dirty while it has any of the second. Only its holder
+ * changes them, or the loss of its device, so a write, which holds the buffer,
+ * finds at its end those it began with.
+ */
+
+/** The sectors `b` has bytes for: eight, or fewer in a device's last block. */
+static uint32_t valid_sectors(const struct bbuf *b)
+{
+    return (1u << (b->bytes / BLOCK_SECTOR_SIZE)) - 1u;
+}
+
+/** Whether a journal needs `b` to stay with its block: it keeps sectors of it,
+ * or has a record there. A holder alone changes that, so one that nobody holds
+ * stays so while `cache_spin` is held. */
+static int pinned(const struct bbuf *b)
+{
+    return b->journal != 0 || b->kept != 0;
+}
+
+/** Whether a journal keeps `b` from whoever looks for a buffer to take: a clean
+ * one that is `pinned`, and a dirty one that a write would leave with sectors
+ * kept. A dirty one with a record alone may be written, which can end the
+ * record. */
+static int journal_bars(const struct bbuf *b)
+{
+    return b->dirty ? b->kept != 0 : pinned(b);
+}
+
+/** Mark `sectors` of `b` changed, and `b` dirty, unless its device's journal
+ * keeps all of them; `wb_lock` and `cache_spin` are held. On a device without a
+ * journal the whole buffer is dirty. */
+static void sectors_dirty(struct bbuf *b, uint32_t sectors)
+{
+    if (b->dev->journal_wrote || b->owed) {
+        b->owed |= sectors & valid_sectors(b) & ~b->kept;
+        if (!b->owed) {
+            b->touched = ++marks;
+            return;
+        }
+    }
+    set_dirty(b);
+}
+
+/** Take `sectors` of `b` off those to be written, and `b`'s dirty mark when
+ * none is left; `cache_spin` is held, and `wb_lock` too when `b` is dirty. */
+static void sectors_clean(struct bbuf *b, uint32_t sectors)
+{
+    if (b->dirty && b->owed) {
+        b->owed &= ~sectors;
+        if (!b->owed) {
+            set_clean(b);
+            b->order = 0;
+        }
+    }
+}
+
+/** Let the journal keep the sectors `kept` of `b` and no other; `cache_spin`
+ * is held. */
+static void sectors_keep(struct bbuf *b, uint32_t kept)
+{
+    nkept += (kept != 0) - (b->kept != 0);
+    b->kept = kept;
 }
 
 /** Take `b` off the index and the release order, keyed to nothing, and put
@@ -1059,11 +1140,12 @@ static int barred(struct bbuf *b)
 }
 
 /** Count in `fit_gos` that `b`, let go or at the end of a turn, may be a
- * miss's again, when it is not kept for a fill and is clean or dirty with a
- * write that is not barred, and count the change; `cache_spin` is held. */
+ * miss's again, when it is not kept for a fill or by a journal and is clean or
+ * dirty with a write that is not barred, and count the change; `cache_spin` is
+ * held. */
 static void fit_go(const struct bbuf *b)
 {
-    if (b != fill_keep && (!b->dirty || !write_barred(b))) {
+    if (b != fill_keep && !journal_bars(b) && (!b->dirty || !write_barred(b))) {
         fit_gos++;
     }
     stat_ready++;
@@ -1197,6 +1279,13 @@ static void check_hold_rules(block_device_t *dev, uint64_t blk)
  * holds while that one waits for this one. Its own chain is what it may
  * write: a volume on a loop device evicting the device's own buffers is the
  * ordinary case, and the ordering rules cover it.
+ *
+ * A thread that commits a journal, or has a handle open on one, counts as the
+ * holder of a file lock its whole time (`file_locks`, process.h). The write of
+ * a device that stands on that volume may open a handle there, which waits for
+ * the commit, and so for this thread. The thread of the journal above writes
+ * its own device's blocks here (`filling`), whose handles below wait for the
+ * commit below and for nothing of its own.
  */
 static int victim_may_be_written(block_device_t *victim, block_device_t *filling)
 {
@@ -1350,6 +1439,10 @@ static void wait_unheld(struct bbuf *b, uint32_t flags)
  * * Whoever has a block, by a hold or a turn, takes no sleeping lock of its
  *   volume, only those of a volume below a loop device, so that a caller may
  *   wait here with any it has.
+ * * A journal's commit takes each block of its transaction by a get, and so has
+ *   its turn at a bitmap that every allocation changes. Whoever has the block
+ *   waits for no commit, since a handle is opened and a commit waited for with
+ *   no buffer held (jbd2.h).
  */
 
 /* The waits for a block's holders after which a get asks for a turn: Linux's
@@ -2598,7 +2691,7 @@ static void let_go(struct bbuf *b)
     int done;
 
     unhold_wake(b, &cpus);
-    if (b->discard && !shared(b)) {
+    if (b->discard && !pinned(b) && !shared(b)) {
         make_empty(b);
     }
     done = version_done(b);
@@ -2692,6 +2785,67 @@ static void images_written(struct bbuf *b, const struct bbuf *t, uint32_t flags)
     }
 }
 
+/** The end of a write of the `sectors` of `b`, whose device has a journal, as
+ * they stood at the mark `version`, with `rc`: those written are owed no more,
+ * unless `b` was marked since, and then they go again; and the journal is told
+ * (`bcache_journal`), while the writer holds `b` still. A buffer marked since
+ * goes dirty anew, so that a sync leaves it to the next. `wb_lock` is held. */
+static void sectors_written(struct bbuf *b, uint32_t sectors, uint64_t version, int rc)
+{
+    block_device_t *dev = b->dev;
+
+    if (rc == 0) {
+        uint32_t lf = cache_lock();
+
+        if (b->touched == version) {
+            sectors_clean(b, sectors);
+        } else if (b->dirty) {
+            dirty_unlink(b);
+            b->dirtied = b->touched;
+            dirty_link(b);
+        }
+        write_gen++;
+        cache_unlock(lf);
+    }
+    if (dev->journal_wrote) {
+        dev->journal_wrote(dev->journal_arg, b, sectors, version, rc);
+    }
+}
+
+/** `write_buffer_flags` for `b` of a device with a journal: the sectors `owed`
+ * alone, in a request for each stretch of them, the disk's flush, when `flags`
+ * asks for one, with the last. */
+static int write_owed(struct bbuf *b, uint32_t flags)
+{
+    uint32_t sectors = b->owed, left = sectors;
+    uint64_t version = b->touched, lba = b->blk * BCACHE_BLOCK_SECTORS;
+    int held = wb_out(), rc = 0;
+
+    while (rc == 0 && left) {
+        uint32_t at = 0, n = 1;
+
+        while (!(left & (1u << at))) {
+            at++;
+        }
+        while (left & (1u << (at + n))) {
+            n++;
+        }
+        left &= ~(((1u << n) - 1u) << at);
+        rc = block_request_flags(b->dev, 1, lba + at, n, b->data + at * BLOCK_SECTOR_SIZE,
+                                 left ? flags | unflushed_flags(b->dev) : flags);
+    }
+    wb_back(held);
+    if (rc == 0) {
+        count_written(b->dev, &b, 1, flags);
+    } else {
+        klog(KLOG_WARN, "bcache", "write: sector %d failed (%d), kept dirty", (int)lba, rc);
+        write_failed_mark(b->dev, b);
+        vfs_device_failed(b->dev, lba, rc);
+    }
+    sectors_written(b, sectors, version, rc);
+    return rc;
+}
+
 /**
  * Write the buffer `b`, which the caller holds, to the device with the
  * request `flags`, with `wb_lock` given up for the request. The bytes of an
@@ -2701,7 +2855,8 @@ static void images_written(struct bbuf *b, const struct bbuf *t, uint32_t flags)
  * before the end. The disk may as well have kept the last of several writes
  * in a row alone, since no flush went between them. A failure is recorded
  * against the device, through `vfs_device_failed`, and leaves the buffers
- * dirty and `b` and the one written marked failed.
+ * dirty and `b` and the one written marked failed. A buffer some of whose
+ * sectors a journal may keep goes without those (`write_owed`).
  */
 static int write_buffer_flags(struct bbuf *b, uint32_t flags)
 {
@@ -2711,6 +2866,9 @@ static int write_buffer_flags(struct bbuf *b, uint32_t flags)
 
     if (b->dev->flags & BLOCK_WRITES_HALTED) {
         return -EIO;
+    }
+    if (b->owed) {
+        return write_owed(b, flags);
     }
     t = newest_ready(b, &took);
     held = wb_out();
@@ -3110,6 +3268,8 @@ static int run_stage_busy; /* under `cache_spin`, as `run_stage`'s first set */
  * are not on its stack, where 256 pointers took 2 KiB of a frame that a
  * write-back through a loop device has twice for each device on the stack. */
 static struct bbuf *run_held[RUN_BLOCKS];
+/* The version each had when its bytes were copied (`sectors_written`). */
+static uint64_t run_versions[RUN_BLOCKS];
 
 /** Give the staging buffer back for the next run. */
 static void stage_free(void)
@@ -3124,13 +3284,39 @@ static void stage_free(void)
  * every device, mm/backing-dev.c:1037). */
 #define READ_RUN_BLOCKS (131072u / BCACHE_BLOCK_BYTES)
 
+/** Whether a write of the dirty `b` leaves out sectors of it, since a journal
+ * keeps them or they are not changed: it then goes alone. */
+static int goes_in_part(const struct bbuf *b)
+{
+    return b->owed && b->owed != valid_sectors(b);
+}
+
+/** Whether the dirty `b` has data of `owner`, alone or beside others'. */
+static int owned_by(const struct bbuf *b, uint64_t owner)
+{
+    return b->owner == owner || b->mixed;
+}
+
+/** Whether a run from `first` takes `b`, a later block of its device, beside
+ * it, as `run_gather` says. `cache_spin` is held. */
+static int run_takes(struct bbuf *first, struct bbuf *b, const struct sync_scope *scope)
+{
+    if (!b->dirty || b->holder != -1 || b->order != first->order || goes_in_part(b)) {
+        return 0;
+    }
+    if ((scope->owner && !owned_by(b, scope->owner)) || sync_leaves(b, scope)) {
+        return 0;
+    }
+    return follows(b) == follows(first) && !(follows(b) && way_to(b));
+}
+
 /**
  * Gather the blocks a run from `first` writes (`write_run`): `first`, then
  * the dirty, unheld blocks after it that `scope` takes, of its place in the
- * order and its kind, as far as one request moves and half the cache, while
- * the staging buffer is free and nobody holds `first`. Returns how many, at
- * least 1; a run of two or more is in `run_held`, held whole, and has the
- * staging buffer, all in one step under `cache_spin`, so that no reader
+ * order and its kind and dirty as a whole, as far as one request moves and half
+ * the cache, while the staging buffer is free and nobody holds `first`. Returns
+ * how many, at least 1; a run of two or more is in `run_held`, held whole, and
+ * has the staging buffer, all in one step under `cache_spin`, so that no reader
  * takes one of its blocks between the look and the hold. A run of one
  * leaves `run_held` alone, since a write nested in another run's request,
  * as a loop device's is, finds the staging buffer taken and writes alone.
@@ -3153,15 +3339,14 @@ static int run_gather(struct bbuf *first, const struct sync_scope *scope)
     if (!run_stage && most > 1 && !run_stage_busy) {
         run_stage = kalloc_pages_try(RUN_BLOCKS * BCACHE_BLOCK_BYTES / PAGE_SIZE, 0);
     }
-    if (run_stage_busy || first->holder != -1 || (follows(first) && way_to(first))) {
+    if (run_stage_busy || first->holder != -1 || goes_in_part(first) ||
+        (follows(first) && way_to(first))) {
         most = 1;
     }
     while ((uint32_t)n < most && run_stage && last->bytes == BCACHE_BLOCK_BYTES) {
         struct bbuf *b = index_find(dev, first->blk + (uint64_t)n);
 
-        if (!b || !b->dirty || b->holder != -1 || b->order != first->order ||
-            (scope->owner && b->owner != scope->owner) || sync_leaves(b, scope) ||
-            follows(b) != follows(first) || (follows(b) && way_to(b))) {
+        if (!b || !run_takes(first, b, scope)) {
             break;
         }
         run_held[0] = first;
@@ -3239,6 +3424,7 @@ static int write_run_met(struct bbuf *first, uint64_t *last, uint32_t flags,
     for (i = 0; i < n; i++) {
         k_memcpy(run_stage + bytes, run[i]->data, run[i]->bytes);
         bytes += run[i]->bytes;
+        run_versions[i] = run[i]->touched;
     }
     held = wb_out();
     rc = block_request_flags(dev, 1, first->blk * BCACHE_BLOCK_SECTORS, bytes / BLOCK_SECTOR_SIZE,
@@ -3257,6 +3443,12 @@ static int write_run_met(struct bbuf *first, uint64_t *last, uint32_t flags,
     }
     if (rc == 0) {
         count_written(dev, run, n, flags);
+    }
+    if (dev->journal_wrote) {
+        for (i = 0; i < n; i++) {
+            sectors_written(run[i], valid_sectors(run[i]), run_versions[i], rc);
+        }
+    } else if (rc == 0) {
         written_clean(run, n); /* before the let_go: a fill may take a buffer once let go */
     }
     *last = run[n - 1]->blk;
@@ -3303,12 +3495,12 @@ struct first_ask {
 
 /**
  * Whether a miss for a block of `filling` may take `b`. Not one that is held
- * or kept for a fill, nor a dirty one when `clean` asks for a clean one, or
- * whose last write failed, whose write the caller may not make
- * (`victim_may_be_written`), a block that names others and waits for one
- * (`way_to`), or an `after` whose device has a `first` that cannot be
- * written now. `cache_spin` is held, and `wb_lock` too unless `clean` is
- * set.
+ * or kept for a fill or by a journal (`journal_bars`), nor a dirty one when
+ * `clean` asks for a clean one, or whose last write failed, whose write the
+ * caller may not make (`victim_may_be_written`), a block that names others and
+ * waits for one (`way_to`), or an `after` whose device has a `first` that
+ * cannot be written now. `cache_spin` is held, and `wb_lock` too unless `clean`
+ * is set.
  *
  * When `b` waits for an image of a block (`version`) that a miss may write
  * now, and `image` is not NULL, the image is given in `*image`: images are
@@ -3321,7 +3513,7 @@ static int victim_fit(struct bbuf *b, block_device_t *filling, struct first_ask 
 {
     struct bbuf *d;
 
-    if (b == fill_keep || barred(b)) {
+    if (b == fill_keep || journal_bars(b) || barred(b)) {
         return 0;
     }
     if (!b->dirty) {
@@ -3477,9 +3669,10 @@ static struct bbuf *victim_any(block_device_t *filling, struct victim_search *s,
 
 /**
  * A dirty buffer another caller holds, or has its turn at, whose release can
- * let reclaim proceed, or NULL. Failed writes and devices this miss may not
- * write are left. The buffer must follow every buffer the caller holds in the
- * hold order, so waiting cannot make a cycle with its holder. The caller holds
+ * let reclaim proceed, or NULL. Failed writes, devices this miss may not
+ * write and buffers a journal keeps are left. The buffer must follow every
+ * buffer the caller holds in the hold order, so waiting cannot make a cycle
+ * with its holder. The caller holds
  * `wb_lock` and `cache_spin`, taken with `*flags`; the walk gives the
  * spinlock up every WALK_BATCH buffers. A returned buffer stays so under
  * that lock until the caller files its wait with `wait_unheld`.
@@ -3492,8 +3685,9 @@ static struct bbuf *victim_busy(block_device_t *filling, uint32_t *flags)
 
     for (b = bufs; b; b = bufs_next(b, &n, flags)) {
         stat_visits++;
-        if (!b->dirty || b->holder == caller_pid() || (b->holder == -1 && !turn_of_other(b)) ||
-            write_barred(b) || !victim_may_be_written(b->dev, filling)) {
+        if (!b->dirty || b->kept || b->holder == caller_pid() ||
+            (b->holder == -1 && !turn_of_other(b)) || write_barred(b) ||
+            !victim_may_be_written(b->dev, filling)) {
             continue;
         }
         for (held = *held_list(); held; held = held->hold_next) {
@@ -3562,10 +3756,11 @@ static void search_pause(struct victim_search *s, uint32_t flags)
 /**
  * A victim a miss may take without `wb_lock`: an empty buffer, a new one while
  * the cache is under its limit, or the least recently released clean buffer
- * among the first CLEAN_LOOK of the release order that nobody holds and no fill
- * keeps; NULL otherwise, for the search under `wb_lock`, which writes a dirty
- * one. A buffer nobody holds stays clean while `cache_spin` is held, since only
- * a holder marks one dirty. `cache_spin` is held.
+ * among the first CLEAN_LOOK of the release order that nobody holds and neither
+ * a fill nor a journal keeps; NULL otherwise, for the search under `wb_lock`,
+ * which writes a dirty one. A buffer nobody holds stays clean while
+ * `cache_spin` is held, since only a holder marks one dirty. `cache_spin` is
+ * held.
  */
 static struct bbuf *victim_clean(void)
 {
@@ -3580,7 +3775,7 @@ static struct bbuf *victim_clean(void)
     }
     for (b = lru_head; b && n < CLEAN_LOOK; b = b->lru_next, n++) {
         stat_visits++;
-        if (b != fill_keep && !b->dirty && !barred(b)) {
+        if (b != fill_keep && !b->dirty && !pinned(b) && !barred(b)) {
             return b;
         }
     }
@@ -3654,7 +3849,7 @@ void bcache_forget(block_device_t *dev, uint64_t blk)
     uint32_t flags = cache_lock();
     struct bbuf *b = index_find(dev, blk);
 
-    if (b && !b->dirty && !taken(b)) {
+    if (b && !b->dirty && !pinned(b) && !taken(b)) {
         make_empty(b);
     }
     cache_unlock(flags);
@@ -3664,7 +3859,7 @@ int bcache_state(block_device_t *dev, uint64_t blk)
 {
     uint32_t flags = cache_lock();
     struct bbuf *b = index_find(dev, blk);
-    int state = b == 0 ? 0 : b->dirty ? 2 : 1;
+    int state = b == 0 ? 0 : b->dirty || b->kept ? 2 : 1;
 
     cache_unlock(flags);
     return state;
@@ -4247,7 +4442,7 @@ static int fill_run(block_device_t *dev, uint64_t blk)
     was = fill_keep;
     fill_keep = 0;
     kept = index_find(dev, blk);
-    if (was && kept == was && kept->holder == -1 && !kept->dirty) {
+    if (was && kept == was && kept->holder == -1 && !kept->dirty && !pinned(kept)) {
         fit_gos++;
     }
     run_stage_busy = 0;
@@ -4272,7 +4467,8 @@ static int fill_run_checked(block_device_t *dev, uint64_t blk)
  * list. A discarded buffer is emptied, which drops a dirty one's mark and
  * so takes `wb_lock` first; while the caller holds the buffer only its own
  * mark makes it dirty, so a look under `cache_spin` that finds it clean
- * holds. */
+ * holds. One that a journal has a record in waits for the release after the
+ * record's end. */
 void bcache_release(struct bbuf *b)
 {
     uint64_t cpus = 0;
@@ -4293,7 +4489,7 @@ again:
     }
     unhold_wake(b, &cpus);
     b->stamp = ++clock_stamp;
-    if (b->discard) {
+    if (b->discard && !pinned(b)) {
         make_empty(b);
     } else if (b->dev) {
         lru_del(b);
@@ -4362,8 +4558,8 @@ void bcache_unshare(struct bbuf *b)
         b->releases++;
         stat_ready++;
         if (b->holder == -1) {
-            fit_gos++;
-            if (b->discard && !b->dirty) {
+            fit_gos += !journal_bars(b);
+            if (b->discard && !b->dirty && !pinned(b)) {
                 make_empty(b);
             }
         }
@@ -4375,19 +4571,34 @@ void bcache_unshare(struct bbuf *b)
     sched_kick_cpus(cpus);
 }
 
+/** Wake the flusher after a mark: for the first dirty buffer of a clean cache
+ * (`first`), so that its readings of the marks start then, and past the
+ * background threshold, as Linux's `balance_dirty_pages` starts background
+ * writeback. `wb_lock` is held. */
+static void mark_kick(int first)
+{
+    if (flusher_kick && (first || bcache_dirty_level() > 0)) {
+        flusher_kick();
+    }
+}
+
+/* The sectors of a mark of the whole buffer, however many it has. */
+#define WHOLE_BUFFER 0xFFFFFFFFu
+
 /**
- * Mark the held buffer `b` dirty, and with `tag` set give it `owner` and
- * `level` (`bcache_dirty_owned`, `bcache_dirty_pointer`), in one step under
- * `cache_spin` with `wb_lock` taken, which the caller then holds and gives
- * back. The flusher is woken by the first dirty buffer of a clean cache,
- * so that its readings of the marks start then, and past the background
- * threshold, as Linux's `balance_dirty_pages` starts background writeback.
- * Returns 1, or panics when the caller does not hold `b`.
+ * Mark `sectors` of the held buffer `b` dirty, and with `tag` set give it
+ * `owner` and `level` (`bcache_dirty_owned`, `bcache_dirty_pointer`), in one
+ * step under `cache_spin` with `wb_lock` taken, which the caller then holds and
+ * gives back. A part marked beside another owner's makes the buffer several
+ * files' (`bcache_dirty_part`). The flusher is woken as `mark_kick` says.
+ * Returns 1, or 0 without the lock for a buffer that a journal keeps from any
+ * write, which has no place on the dirty lists; panics when the caller does not
+ * hold `b`.
  */
-static int mark(struct bbuf *b, int tag, uint64_t owner, int level)
+static int mark(struct bbuf *b, uint32_t sectors, int tag, uint64_t owner, int level)
 {
     uint32_t flags;
-    int first;
+    int first, was;
 
     if (!b || b->holder != caller_pid()) {
         k_panic("bcache: hold rule: a dirty mark by a process that does not hold the buffer");
@@ -4396,25 +4607,30 @@ static int mark(struct bbuf *b, int tag, uint64_t owner, int level)
     wb_take();
     flags = cache_lock();
     first = ndirty == 0;
-    set_dirty(b);
+    was = b->dirty;
+    sectors_dirty(b, sectors);
+    if (!b->dirty) {
+        cache_unlock(flags);
+        wb_give();
+        return 0;
+    }
     first = first && ndirty > 0;
     if (tag) {
-        b->owner = owner;
+        b->mixed = was && (b->mixed || b->owner != owner) && (valid_sectors(b) & ~sectors) != 0;
+        b->owner = b->mixed ? 0 : owner;
         b->level = level;
         b->entry = 0;
         b->only = 0;
         kin_update(b);
     }
     cache_unlock(flags);
-    if (flusher_kick && (first || bcache_dirty_level() > 0)) {
-        flusher_kick();
-    }
+    mark_kick(first);
     return 1;
 }
 
 void bcache_dirty(struct bbuf *b)
 {
-    if (mark(b, 0, 0, 0)) {
+    if (mark(b, WHOLE_BUFFER, 0, 0, 0)) {
         wb_give();
     }
 }
@@ -4424,7 +4640,11 @@ void bcache_dirty(struct bbuf *b)
  * list, whose walk may be long, needs no `cache_spin`. */
 void bcache_dirty_ordered(struct bbuf *b, int order)
 {
-    if (!mark(b, 0, 0, 0)) {
+    if (!mark(b, WHOLE_BUFFER, 0, 0, 0)) {
+        return;
+    }
+    if (b->dev->journal_wrote) {
+        wb_give();
         return;
     }
     if ((b->order == BCACHE_ORDER_FIRST) == (order == BCACHE_ORDER_FIRST)) {
@@ -4440,14 +4660,40 @@ void bcache_dirty_ordered(struct bbuf *b, int order)
 
 void bcache_dirty_owned(struct bbuf *b, uint64_t owner)
 {
-    if (mark(b, 1, owner, 0)) {
+    if (mark(b, WHOLE_BUFFER, 1, owner, 0)) {
+        wb_give();
+    }
+}
+
+/** The sectors in the bytes [`at`, `at` + `len`) of `b`, a bit each. Panics
+ * when the caller does not hold `b`, or the range is not one of whole sectors
+ * of its block. */
+static uint32_t sector_range(const struct bbuf *b, uint32_t at, uint32_t len)
+{
+    if (!b || b->holder != caller_pid()) {
+        k_panic("bcache: hold rule: a range named by a process that does not hold the buffer");
+        return 0;
+    }
+    if (len == 0 || (at | len) % BLOCK_SECTOR_SIZE != 0 || at > b->bytes || len > b->bytes - at) {
+        k_panic("bcache: journal: a range that is not whole sectors of the block");
+        return 0;
+    }
+    return ((1u << (len / BLOCK_SECTOR_SIZE)) - 1u) << (at / BLOCK_SECTOR_SIZE);
+}
+
+void bcache_dirty_part(struct bbuf *b, uint32_t at, uint32_t len, uint64_t owner)
+{
+    uint32_t sectors = sector_range(b, at, len);
+
+    b->checked &= ~sectors;
+    if (mark(b, sectors, 1, owner, 0)) {
         wb_give();
     }
 }
 
 void bcache_dirty_pointer(struct bbuf *b, uint64_t owner, int level)
 {
-    if (mark(b, 1, owner, level)) {
+    if (mark(b, WHOLE_BUFFER, 1, owner, level)) {
         wb_give();
     }
 }
@@ -4456,7 +4702,7 @@ void bcache_dirty_pointer(struct bbuf *b, uint64_t owner, int level)
  * `cache_spin` alone does not read it. */
 void bcache_dirty_entry(struct bbuf *b)
 {
-    if (!mark(b, 0, 0, 0)) {
+    if (!mark(b, WHOLE_BUFFER, 0, 0, 0)) {
         return;
     }
     b->entry = 1;
@@ -4525,6 +4771,9 @@ static int order_open(struct bbuf *t, block_device_t *dev, uint64_t blk, uint64_
  * is kept too, with no buffer: the changes after it still wait for it, met,
  * so that `bcache_sync_waiting` finds them, as an fsync of a new file whose
  * inode another file's fsync wrote must still write its name.
+ *
+ * A device with a journal keeps no order, since a commit is whole or absent,
+ * and an image, which goes to its place alone, would pass by the journal.
  */
 static int order_take(block_device_t *dev, uint64_t blk, uint64_t owner)
 {
@@ -4534,6 +4783,9 @@ static int order_take(block_device_t *dev, uint64_t blk, uint64_t owner)
     uint32_t flags, i;
     int rc = 0;
 
+    if (dev->journal_wrote) {
+        return 0;
+    }
     if (!p) {
         return -ENOSPC;
     }
@@ -4888,7 +5140,7 @@ int bcache_change(struct bbuf *b)
 
 /** The two writes through, `bcache_write` and `bcache_write_unflushed`: a
  * held buffer, with the request `flags`, under `wb_lock`, which the request
- * gives up. */
+ * gives up. -EBUSY for one a journal keeps whole. */
 static int write_held(struct bbuf *b, uint32_t flags)
 {
     uint32_t spin;
@@ -4904,9 +5156,9 @@ static int write_held(struct bbuf *b, uint32_t flags)
         return -EROFS;
     }
     spin = cache_lock();
-    set_dirty(b);
+    sectors_dirty(b, WHOLE_BUFFER);
     cache_unlock(spin);
-    rc = write_buffer_flags(b, flags);
+    rc = b->dirty ? write_buffer_flags(b, flags) : -EBUSY;
     wb_give();
     return rc;
 }
@@ -5001,7 +5253,7 @@ static int sync_wants(const struct bbuf *b, int pass, const struct sync_scope *s
 {
     return b->dirty && (pass != 0 || b->order == BCACHE_ORDER_FIRST) &&
            (pass != 1 || !follows(b)) && (!scope->since || b->dirtied <= scope->since) &&
-           (!scope->owner || b->owner == scope->owner) &&
+           (!scope->owner || owned_by(b, scope->owner)) &&
            (!scope->only || (b->only && b->blk != scope->but)) && !sync_leaves(b, scope);
 }
 
@@ -5388,7 +5640,7 @@ static int sync_batches(block_device_t *dev, int pass, struct sync_scope *scope,
     }
 }
 
-/** The dirty buffers of `owner`, of any device. */
+/** The dirty buffers with data of `owner`, of any device. */
 static uint32_t owned_dirty(uint64_t owner)
 {
     const struct bbuf *b;
@@ -5398,7 +5650,7 @@ static uint32_t owned_dirty(uint64_t owner)
     for (list = 0; list < 2; list++) {
         for (b = list ? dirties.head : firsts.head; b; b = b->dirty_next) {
             stat_visits++;
-            if (b->owner == owner) {
+            if (owned_by(b, owner)) {
                 n++;
             }
         }
@@ -5539,46 +5791,245 @@ void bcache_sync_owners(block_device_t *dev,
     wb_give();
 }
 
+/** Name the journal of `dev`, for `bcache_journal`: a buffer dirty already owes
+ * all its sectors from now on. An image has a place of its own in the order of
+ * the writes, which a journal does not see, so none may be left. `wb_lock` is
+ * held, which keeps every mark and every start of a write out. */
+static int journal_begin(block_device_t *dev,
+                         void (*wrote)(void *arg, struct bbuf *b, uint32_t sectors,
+                                       uint64_t version, int rc),
+                         void *arg)
+{
+    uint32_t flags = cache_lock(), n = 0;
+    int rc = dev->journal_wrote ? -EBUSY : 0;
+    struct bbuf *b;
+
+    for (b = bufs; b && rc == 0; b = bufs_next(b, &n, &flags)) {
+        stat_visits++;
+        if (b->dev != dev) {
+            continue;
+        }
+        if (b->older) {
+            rc = -EBUSY;
+        } else if (b->dirty) {
+            b->owed = valid_sectors(b);
+        }
+    }
+    if (rc == 0) {
+        dev->journal_wrote = wrote;
+        dev->journal_arg = arg;
+        dev->journal_next = journals;
+        journals = dev;
+    }
+    cache_unlock(flags);
+    return rc;
+}
+
+/** End the journal of `dev`, for `bcache_journal`. A buffer it still keeps, a
+ * defect of the journal, is emptied, or marked to be at its release: its bytes
+ * are in no transaction, and the device has older ones. `wb_lock` is held. */
+static void journal_end(block_device_t *dev)
+{
+    uint32_t flags = cache_lock(), n = 0;
+    block_device_t **link = &journals;
+    struct bbuf *b;
+    int lost = 0;
+
+    for (b = bufs; b; b = bufs_next(b, &n, &flags)) {
+        stat_visits++;
+        if (b->dev != dev || !pinned(b)) {
+            continue;
+        }
+        lost++;
+        b->journal = 0;
+        b->checked = 0;
+        sectors_keep(b, 0);
+        if (b->dirty) {
+            continue;
+        }
+        if (taken(b)) {
+            b->discard = 1;
+        } else {
+            make_empty(b);
+        }
+    }
+    while (*link && *link != dev) {
+        link = &(*link)->journal_next;
+    }
+    if (*link) {
+        *link = dev->journal_next;
+    }
+    dev->journal_wrote = 0;
+    dev->journal_arg = 0;
+    dev->journal_next = 0;
+    dev->journal_largest = 0;
+    cache_unlock(flags);
+    if (lost) {
+        klog(KLOG_ERR, "bcache", "journal: ended with %d buffers in it, given up", lost);
+    }
+}
+
+/* Set under both locks, as `bcache_sync_last` sets its callbacks, so that no
+ * write's end still calls the journal once the caller has ended it. */
 int bcache_journal(block_device_t *dev,
                    void (*wrote)(void *arg, struct bbuf *b, uint32_t sectors, uint64_t version,
                                  int rc),
                    void *arg)
 {
-    (void)dev;
-    (void)arg;
-    return wrote ? -EOPNOTSUPP : 0;
+    int rc = 0;
+
+    wb_take();
+    if (wrote) {
+        rc = journal_begin(dev, wrote, arg);
+    } else {
+        journal_end(dev);
+    }
+    wb_give();
+    return rc;
 }
 
-/** What the three calls below do while `bcache_journal` takes no journal, since
- * only a journal's transactions make them. */
-static void journal_absent(void)
+/** Panic when `b` is of a device without a journal, whose transactions alone
+ * keep a range of a buffer and let it go. */
+static void journal_needed(const struct bbuf *b)
 {
-    k_panic("bcache: journal: a range kept for a device that has none");
+    if (!b->dev->journal_wrote) {
+        k_panic("bcache: journal: a range kept for a device that has none");
+    }
 }
 
+/* A block changes many times in a transaction, and is kept from the first on:
+ * the caller's hold is enough to see that. The dirty lists, and so `wb_lock`,
+ * are asked only for a buffer that is dirty, which only its holder makes it. A
+ * buffer whose device has gone has no place to be kept from. */
 void bcache_journal_hold(struct bbuf *b, uint32_t at, uint32_t len)
 {
-    (void)b;
-    (void)at;
-    (void)len;
-    journal_absent();
+    uint32_t sectors = sector_range(b, at, len), flags;
+    int wb = b->dirty;
+
+    journal_needed(b);
+    if ((b->kept & sectors) == sectors) {
+        return;
+    }
+    if (wb) {
+        wb_take();
+    }
+    flags = cache_lock();
+    if (!b->discard) {
+        sectors_keep(b, b->kept | sectors);
+        sectors_clean(b, sectors);
+    }
+    cache_unlock(flags);
+    if (wb) {
+        wb_give();
+    }
 }
 
 uint64_t bcache_journal_let(struct bbuf *b, uint32_t at, uint32_t len)
 {
-    (void)b;
-    (void)at;
-    (void)len;
-    journal_absent();
-    return 0;
+    uint32_t sectors = sector_range(b, at, len), flags;
+    uint64_t version;
+    int first;
+
+    journal_needed(b);
+    wb_take();
+    flags = cache_lock();
+    first = ndirty == 0;
+    sectors_keep(b, b->kept & ~sectors);
+    if (b->discard) {
+        b->touched = ++marks;
+    } else {
+        sectors_dirty(b, sectors);
+    }
+    first = first && ndirty > 0;
+    version = b->touched;
+    cache_unlock(flags);
+    mark_kick(first);
+    wb_give();
+    return version;
 }
 
 void bcache_journal_drop(struct bbuf *b, uint32_t at, uint32_t len)
 {
-    (void)b;
-    (void)at;
-    (void)len;
-    journal_absent();
+    uint32_t sectors = sector_range(b, at, len), flags;
+    int wb = b->dirty;
+
+    if (wb) {
+        wb_take();
+    }
+    flags = cache_lock();
+    sectors_keep(b, b->kept & ~sectors);
+    sectors_clean(b, sectors);
+    b->checked &= ~sectors;
+    cache_unlock(flags);
+    if (wb) {
+        wb_give();
+    }
+}
+
+/** The part of the cache each of `n` journals may keep: half of it, shared by
+ * them all, and by two at least. */
+static uint32_t journal_part(uint32_t n)
+{
+    return bcache_limit() / 2u / (n < 2 ? 2 : n);
+}
+
+uint32_t bcache_journal_share(void)
+{
+    uint32_t flags = cache_lock(), n = 0;
+    const block_device_t *d;
+
+    for (d = journals; d; d = d->journal_next) {
+        n++;
+    }
+    cache_unlock(flags);
+    return journal_part(n);
+}
+
+int bcache_journal_room(block_device_t *dev, uint32_t largest, uint32_t *share)
+{
+    uint32_t flags = cache_lock(), n = 1, most = largest;
+    const block_device_t *d;
+    int rc = 0;
+
+    for (d = journals; d; d = d->journal_next) {
+        if (d != dev) {
+            n++;
+            most = d->journal_largest > most ? d->journal_largest : most;
+        }
+    }
+    *share = journal_part(n);
+    if (*share / BCACHE_JOURNAL_CALLS < most) {
+        rc = -ENOSPC;
+    } else {
+        dev->journal_largest = largest;
+    }
+    cache_unlock(flags);
+    return rc;
+}
+
+void bcache_journal_check(block_device_t *dev, uint64_t lba, uint64_t count)
+{
+    uint64_t blk = lba / BCACHE_BLOCK_SECTORS, end = lba + count;
+    uint32_t flags;
+
+    if (!dev->journal_wrote) {
+        return;
+    }
+    flags = cache_lock();
+    for (; blk * BCACHE_BLOCK_SECTORS < end; blk++) {
+        const struct bbuf *b = index_find(dev, blk);
+        uint64_t first = blk * BCACHE_BLOCK_SECTORS;
+        uint32_t i;
+
+        for (i = 0; b && i < BCACHE_BLOCK_SECTORS; i++) {
+            if ((b->kept & (1u << i)) && first + i >= lba && first + i < end) {
+                klog(KLOG_CRIT, "bcache", "journal: sector %lu of %lu written before its commit",
+                     (unsigned long)(first + i), (unsigned long)dev->sector_count);
+                k_panic("bcache: journal: a write of a sector that a transaction keeps");
+            }
+        }
+    }
+    cache_unlock(flags);
 }
 
 int bcache_sync_unflushed(block_device_t *dev)
@@ -5631,17 +6082,15 @@ static int sync_device(block_device_t *dev, int durable, uint64_t since)
     return rc;
 }
 
-/* Set under both locks, as the failed-write mark is: a release reads it
- * under `cache_spin` (`write_barred`), a sync under `wb_lock`. */
+/* Set under `cache_spin` alone, since the caller may have `wb_lock`: a walk of
+ * the dirty lists that chose a buffer before the halt is refused its write
+ * (`write_buffer_flags`). */
 void bcache_halt_writes(block_device_t *dev)
 {
-    uint32_t flags;
+    uint32_t flags = cache_lock();
 
-    wb_take();
-    flags = cache_lock();
     dev->flags |= BLOCK_WRITES_HALTED;
     cache_unlock(flags);
-    wb_give();
 }
 
 /** Serialize the recovery interval with the failed-write mark and syncs. */
@@ -6168,7 +6617,7 @@ static int slot_write(block_device_t *dev, uint64_t blk, uint64_t keep)
     if (dev->flags & BLOCK_WRITES_HALTED) {
         return -EIO;
     }
-    if (!dev->sync_slot) {
+    if (!dev->sync_slot || dev->journal_wrote) {
         return 1;
     }
     page = kalloc_pages_try(1, 0);
@@ -6422,7 +6871,8 @@ void bcache_device_gone(block_device_t *dev)
         }
         (void)versions_drop(b, &reap);
         set_clean(b);
-        if (taken(b)) {
+        sectors_keep(b, 0);
+        if (pinned(b) || taken(b)) {
             b->discard = 1;
             continue;
         }
@@ -6519,7 +6969,8 @@ static int shrink_written(struct bbuf *b, int wrote)
         }
         return done;
     }
-    if (!wrote || b->dirty || b->holder != -1 || b->waiters > 0 || !b->dev || b->readers != 0) {
+    if (!wrote || b->dirty || b->holder != -1 || b->waiters > 0 || !b->dev || b->readers != 0 ||
+        pinned(b)) {
         cache_unlock(flags);
         return 0;
     }
@@ -6598,9 +7049,9 @@ static uint32_t scan_empties(uint32_t want, uint32_t scan, uint32_t *got, uint32
 }
 
 /** The walk of the release order for `bcache_scan`, oldest first: frees
- * clean buffers nobody holds or waits for, as `scan_empties` frees the
- * empties. It ends where the buffer it goes on from left the order while
- * `cache_spin` was let go. */
+ * clean buffers nobody holds or waits for and no journal keeps, as
+ * `scan_empties` frees the empties. It ends where the buffer it goes on from
+ * left the order while `cache_spin` was let go. */
 static uint32_t scan_clean(uint32_t want, uint32_t scan, uint32_t *got, uint32_t *seen,
                            struct bbuf **reap, uint32_t flags)
 {
@@ -6611,7 +7062,7 @@ static uint32_t scan_clean(uint32_t want, uint32_t scan, uint32_t *got, uint32_t
         next = b->lru_next;
         stat_visits++;
         (*seen)++;
-        if (!b->dirty && b->holder == -1 && b->waiters == 0 && b->readers == 0) {
+        if (!b->dirty && b->holder == -1 && b->waiters == 0 && b->readers == 0 && !pinned(b)) {
             buffer_unlink(b, reap);
             (*got)++;
         }
@@ -6812,11 +7263,12 @@ int bcache_drop(block_device_t *dev)
             continue;
         }
         dropped += versions_drop(b, &reap);
-        if (b->dirty) {
+        if (b->dirty || b->kept) {
             dropped++;
             set_clean(b);
+            sectors_keep(b, 0);
         }
-        if (taken(b)) {
+        if (pinned(b) || taken(b)) {
             b->discard = 1;
             continue;
         }
@@ -6847,7 +7299,7 @@ int bcache_invalidate(block_device_t *dev)
 
     for (b = bufs; b; b = bufs_next(b, &n, &flags)) {
         stat_visits++;
-        if (b->dev == dev && (b->holder != -1 || b->readers != 0 || b->dirty)) {
+        if (b->dev == dev && (b->holder != -1 || b->readers != 0 || b->dirty || pinned(b))) {
             cache_unlock(flags);
             return -EBUSY;
         }
@@ -6859,7 +7311,7 @@ int bcache_invalidate(block_device_t *dev)
         }
         if (taken(b)) {
             b->discard = 1;
-        } else if (!b->dirty) {
+        } else if (!b->dirty && !pinned(b)) {
             make_empty(b);
         }
     }
