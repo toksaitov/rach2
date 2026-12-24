@@ -23,6 +23,7 @@
 #include "../arch/arch.h"
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
+#include "../lib/spinlock.h"
 #include "../syscall.h"
 
 /* The flags of get_mempolicy: the node of a page or of the next interleave,
@@ -198,22 +199,26 @@ static int policy_new(int mode, uint16_t flags, const unsigned long *nodes, stru
     return 0;
 }
 
-const struct vm_policy *mempolicy_at(const vma_t *vma, uintptr_t addr)
+struct vm_policy *mempolicy_at(const vma_t *vma, uintptr_t addr)
 {
-    const struct shmem *sh = filemap_in_memory(vma->file) ? filemap_shmem(vma->file) : NULL;
+    struct shmem *sh = filemap_in_memory(vma->file) ? filemap_shmem(vma->file) : NULL;
     const struct shmem_policy *n;
-    uint32_t pgoff;
+    struct vm_policy *pol = NULL;
+    uint32_t pgoff, flags;
 
     if (!sh) {
-        return vma->policy;
+        return vm_policy_get(vma->policy);
     }
     pgoff = vma->pgoff + (uint32_t)((addr - vma->start) / PAGE_SIZE);
+    flags = spin_lock_irqsave(&sh->policy_lock);
     for (n = sh->policies; n && n->start <= pgoff; n = n->next) {
         if (pgoff < n->end) {
-            return &n->pol;
+            pol = vm_policy_get(n->pol);
+            break;
         }
     }
-    return NULL;
+    spin_unlock_irqrestore(&sh->policy_lock, flags);
+    return pol;
 }
 
 /**
@@ -222,13 +227,16 @@ const struct vm_policy *mempolicy_at(const vma_t *vma, uintptr_t addr)
  * covers go, those it cuts are trimmed, and one that holds it is split in
  * two around it. `spare` holds two records the caller allocated, which the
  * new record and a split's second half are taken from, so that nothing
- * here fails; a record taken leaves NULL in its place.
+ * here fails; a record taken leaves NULL in its place. The change is one
+ * hold of the file's `policy_lock`, since two processes that map the file
+ * may bind it at once, and what it drops is freed after.
  */
-static void shared_set(struct shmem *sh, uint32_t start, uint32_t end, const struct vm_policy *pol,
+static void shared_set(struct shmem *sh, uint32_t start, uint32_t end, struct vm_policy *pol,
                        struct shmem_policy **spare)
 {
+    struct shmem_policy *n, *gone = NULL;
+    uint32_t flags = spin_lock_irqsave(&sh->policy_lock);
     struct shmem_policy **link = &sh->policies;
-    struct shmem_policy *n;
 
     while (*link && (*link)->end <= start) {
         link = &(*link)->next;
@@ -238,6 +246,7 @@ static void shared_set(struct shmem *sh, uint32_t start, uint32_t end, const str
         if (n->end > end) {
             *spare[1] = *n;
             spare[1]->start = end;
+            (void)vm_policy_get(spare[1]->pol);
             n->next = spare[1];
             spare[1] = NULL;
         }
@@ -250,16 +259,23 @@ static void shared_set(struct shmem *sh, uint32_t start, uint32_t end, const str
             break;
         }
         *link = n->next;
-        kfree(n);
+        n->next = gone;
+        gone = n;
     }
     if (pol) {
         n = spare[0];
         spare[0] = NULL;
         n->start = start;
         n->end = end;
-        n->pol = *pol;
+        n->pol = vm_policy_get(pol);
         n->next = *link;
         *link = n;
+    }
+    spin_unlock_irqrestore(&sh->policy_lock, flags);
+    while ((n = gone) != NULL) {
+        gone = n->next;
+        vm_policy_put(n->pol);
+        kfree(n);
     }
 }
 
@@ -601,6 +617,7 @@ long sys_get_mempolicy(isr_params_t *params)
     uintptr_t addr = SC_ARG(params, 3);
     unsigned long flags = SC_ARG(params, 4);
     const struct vm_policy *pol = current_proc->mempolicy;
+    struct vm_policy *at = NULL;
     const vma_t *vma;
     unsigned long nodes = 1u;
     int32_t pval = 0;
@@ -621,9 +638,11 @@ long sys_get_mempolicy(isr_params_t *params)
         mmap_read_lock(current_proc->mm);
         vma = vm_find(&current_proc->mm->vm, addr);
         if (vma) {
-            policy_report(mempolicy_at(vma, addr), &pval, &nodes);
+            at = mempolicy_at(vma, addr);
+            policy_report(at, &pval, &nodes);
         }
         mmap_unlock(current_proc->mm);
+        vm_policy_put(at);
         if (!vma) {
             return -EFAULT;
         }
@@ -681,6 +700,7 @@ long sys_migrate_pages(isr_params_t *params)
     unsigned long maxnode = SC_ARG(params, 1);
     unsigned long old[VM_NODES_WORDS], new[VM_NODES_WORDS];
     process_t *t = NULL;
+    struct mm *mm;
     int other, rc;
     uint32_t i;
 
@@ -704,7 +724,9 @@ long sys_migrate_pages(isr_params_t *params)
     if ((t && !may_inspect(t)) || (other && !proc_capable(current_proc, CAP_SYS_NICE))) {
         rc = -EPERM;
     } else {
-        rc = (new[0] & 1ul) && (t ? t : current_proc)->mm ? 0 : -EINVAL;
+        mm = proc_get_mm(t ? t : current_proc);
+        rc = (new[0] & 1ul) && mm ? 0 : -EINVAL;
+        mm_put(mm);
     }
     proc_ref_put(t);
     return rc;

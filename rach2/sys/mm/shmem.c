@@ -65,6 +65,7 @@ static void count_add(size_t *p, long delta)
 void shmem_init(struct shmem *sh)
 {
     spin_lock_init(&sh->lock, "shmem");
+    spin_lock_init(&sh->policy_lock, "shmem_policy");
     vm_spaces_init(&sh->spaces);
 }
 
@@ -1190,6 +1191,7 @@ static void free_all(struct shmem *sh, int give_way)
     kfree(dir);
     while ((n = sh->policies) != NULL) {
         sh->policies = n->next;
+        vm_policy_put(n->pol);
         kfree(n);
     }
     vm_commit_add(-(long)sh->commit);

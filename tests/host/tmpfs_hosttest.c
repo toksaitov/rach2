@@ -108,6 +108,12 @@ void vm_commit_add(long pages)
     (void)pages;
 }
 
+/** Let a policy of a file's pages go: no call here gives one. */
+void vm_policy_put(struct vm_policy *p)
+{
+    (void)p;
+}
+
 /** The kernel's id of a user of the caller's namespace, which maps all. */
 int64_t uid_named(uint32_t id)
 {

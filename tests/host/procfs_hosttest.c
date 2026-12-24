@@ -3724,7 +3724,7 @@ struct vm_policy *vm_policy_get(struct vm_policy *p)
 }
 
 /** No region of the numa_maps row has a policy of its own. */
-const struct vm_policy *mempolicy_at(const vma_t *vma, uintptr_t addr)
+struct vm_policy *mempolicy_at(const vma_t *vma, uintptr_t addr)
 {
     (void)vma;
     (void)addr;

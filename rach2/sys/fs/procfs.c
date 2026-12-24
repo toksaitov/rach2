@@ -3343,7 +3343,7 @@ static int procfs_gen_numa_maps(struct procfs_text *t, process_t *p)
     own = vm_policy_get(p->mempolicy);
     task_unlock(p, flags);
     for (r = vm_first(&mm->vm); r; r = vm_next(r)) {
-        const struct vm_policy *pol = mempolicy_at(r, r->start);
+        struct vm_policy *pol = mempolicy_at(r, r->start);
         int of_file = r->file || r->type == VM_CODE || r->type == VM_DATA;
         struct paging_frame_counts counts;
         unsigned long frames, dirty, anon;
@@ -3351,6 +3351,7 @@ static int procfs_gen_numa_maps(struct procfs_text *t, process_t *p)
         ap_xlow(t, r->start, 8);
         ap_ch(t, ' ');
         ap_numa_policy(t, pol ? pol : own);
+        vm_policy_put(pol);
         ap_numa_place(t, mm, r, &names);
         paging_user_frames(mm->dir, r->start, r->end, &counts);
         frames = counts.frames;

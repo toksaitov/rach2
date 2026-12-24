@@ -27,6 +27,7 @@
 #include "proc/futex.h"
 #include "proc/tgroup.h"
 #include "proc/ptrace.h"
+#include "proc/process_vm.h"
 #include "proc/pidfd.h"
 #include "proc/seccomp.h"
 #include "proc/smp.h"
@@ -56,6 +57,7 @@
 #include "fs/vfs.h"
 #include "block/virtio_blk.h"
 #include "fs/procfs.h"
+#include "mm/mempolicy.h"
 #include "mm/paging.h"
 #include "mm/pressure.h"
 #include "mm/swap.h"
@@ -4170,22 +4172,55 @@ static void syscall_own_unlock(void)
 }
 
 /**
- * Mark the mmap family to run without the big lock, native and i386, as
+ * Mark the calls on memory to run without the big lock, native and i386, as
  * Linux's take mmap_lock alone: each holds its address space's regions'
  * lock to write across its change (`regions_begin`, mm/regions.h) and
  * takes the big lock only around the steps that reach what has no lock of
  * its own, the change of entries that takes a page away or a right from
  * it, the change notice and the release of files; its balance and populate
  * run with neither. msync changes no region: it writes under the files' locks
- * (`filemap_msync`). The i386 table's own mmap and mmap2 are marked as it is
- * filled (`ia32_syscall_init`).
+ * (`filemap_msync`). The memory policies are the thread's, the regions' and the
+ * files' in memory, whose list has a lock of its own (mm/mempolicy.c). The
+ * calls that read or move another process's pages hold its space and take that
+ * space's regions' lock (proc/process_vm.c), and swapon and swapoff have a
+ * mutex and take the big lock for a path and the device tree (mm/swapfile.c).
+ * The i386 table's own mmap and mmap2 are marked as it is filled
+ * (`ia32_syscall_init`).
  */
 static void syscall_mm_unlock(void)
 {
     static syscall_fn_t const calls[] = {
-        sys_brk,           sys_mmap,     sys_mmap2,      sys_munmap, sys_mprotect,
-        sys_pkey_mprotect, sys_mremap,   sys_madvise,    sys_mlock,  sys_munlock,
-        sys_mlock2,        sys_mlockall, sys_munlockall, sys_msync,
+        sys_brk,
+        sys_mmap,
+        sys_mmap2,
+        sys_munmap,
+        sys_mprotect,
+        sys_pkey_mprotect,
+        sys_pkey_alloc,
+        sys_pkey_free,
+        sys_mremap,
+        sys_madvise,
+        sys_mseal,
+        sys_map_shadow_stack,
+        sys_mincore,
+        sys_mlock,
+        sys_munlock,
+        sys_mlock2,
+        sys_mlockall,
+        sys_munlockall,
+        sys_msync,
+        sys_mbind,
+        sys_set_mempolicy,
+        sys_set_mempolicy_home_node,
+        sys_get_mempolicy,
+        sys_migrate_pages,
+        sys_move_pages,
+        sys_process_vm_readv,
+        sys_process_vm_writev,
+        sys_process_madvise,
+        sys_process_mrelease,
+        sys_swapon,
+        sys_swapoff,
     };
     uint32_t i;
 
