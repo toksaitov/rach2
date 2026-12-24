@@ -451,7 +451,7 @@ static int map_zero(struct ext2_mount *em, uint32_t owner, uint32_t b, int level
     if (em->dev->flags & BLOCK_WRITE_FAILED) {
         return -EROFS;
     }
-    rc = ext2_write_owned(em, owner, off, 0, em->block_size, 0);
+    rc = ext2_write_owned(em, owner, off, 0, em->block_size, level ? WRITE_KIND(READ_MAP) : 0);
     for (blk = off >> BCACHE_BLOCK_SHIFT;
          rc == 0 && blk <= (off + em->block_size - 1) >> BCACHE_BLOCK_SHIFT; blk++) {
         rc = bcache_sync_block(em->dev, blk);
@@ -676,4 +676,70 @@ int ext2_fallocate(struct vfs_mount *mnt, void *handle, uint32_t mode, uint64_t 
     ext2_node_unlock(n);
     kfree(zero);
     return rc;
+}
+
+/* ---- the map of a file, by pointers or by extents ---- */
+
+/**
+ * The run of `n`'s blocks that begins at its block `index`, at most `most`
+ * long, into `run`; a shorter one than the file has is no sign that it ends
+ * there. `how` says what is done where the file has no block (EXT2_MAP_): with
+ * EXT2_MAP_TAKE and EXT2_MAP_RESERVE blocks are taken and the file's map
+ * changed, in the caller's handle, with `n->blocks` raised and the inode left
+ * for the caller to store (`ext2_inode_store`). For blocks it took,
+ * EXT2_RUN_NEW, the caller writes the whole of each, zeros where it has no
+ * data, and says so by `ext2_tx_data` before its handle ends. EXT2_MAP_WRITTEN
+ * is called when the run's data is on the disk.
+ *
+ * Whoever reads a file by its map gives zeros for a run without a block and for
+ * an unwritten one, and never reads the disk there.
+ *
+ * The caller holds `n`'s lock, alone for any `how` but EXT2_MAP_FIND. A file
+ * with pointers has no unwritten blocks, so EXT2_MAP_RESERVE and
+ * EXT2_MAP_WRITTEN are -EOPNOTSUPP there. 0; -EFBIG past the map's reach;
+ * -ENOSPC; -EAGAIN under a plan; or -errno.
+ */
+int ext2_map(struct ext2_mount *em, struct ext2_node *n, uint32_t index, uint32_t most, int how,
+             struct ext2_run *run)
+{
+    uint32_t b, next;
+    int fresh = 0, rc;
+
+    if (how != EXT2_MAP_FIND && how != EXT2_MAP_TAKE) {
+        return -EOPNOTSUPP;
+    }
+    if (how == EXT2_MAP_TAKE) {
+        rc = ext2_map_alloc(em, n, index, &b, &fresh);
+    } else {
+        rc = ext2_block_at(em, n, index, &b);
+    }
+    if (rc != 0) {
+        return rc;
+    }
+    run->phys = b;
+    run->count = 1;
+    run->state = (b == 0 ? EXT2_RUN_HOLE : 0) | (fresh ? EXT2_RUN_NEW : 0);
+    while (!fresh && run->count < most && index + run->count > index) {
+        if (ext2_block_at(em, n, index + run->count, &next) != 0 ||
+            next != (b == 0 ? 0 : b + run->count)) {
+            break;
+        }
+        run->count++;
+    }
+    return 0;
+}
+
+/**
+ * Take the blocks [`from`, `to`) out of `n`'s map and release them, `to` of ~0
+ * for the file's end, in the caller's handle or, when that has no room for all,
+ * in handles of its own (`ext2_tx_more`) with the file on the orphan list
+ * between them. Data of a transaction that commits is waited for first, since
+ * its commit names the blocks. The caller holds `n`'s lock and has set the size
+ * or knows the range to be inside it. A file with pointers gives up blocks from
+ * its end alone, so any other range is -EOPNOTSUPP there, as `fallocate`
+ * answers for a hole. 0 or -errno.
+ */
+int ext2_unmap(struct ext2_mount *em, struct ext2_node *n, uint32_t from, uint32_t to)
+{
+    return to == 0xFFFFFFFFu ? ext2_punch(em, n, from) : -EOPNOTSUPP;
 }

@@ -1321,6 +1321,47 @@ int ext2_punch_free(struct ext2_mount *em, struct ext2_node *n, struct punch_lis
     return kept > 0 ? 0 : punch_free_now(em, n, list);
 }
 
+/**
+ * Release the `count` blocks from `blk` on, which nothing names any more in the
+ * caller's handle: the one release of a file's, a directory's and a map's
+ * blocks. With `meta` they held metadata, and the journal forgets them first
+ * (`ext2_tx_forget`). `n` is the inode they belonged to, or NULL. With a
+ * journal no allocator gives a released block out again before the handle's
+ * transaction has committed, since until then a stop brings back the file that
+ * had it; without one the order is the cache's (`ext2_punch_free`). The caller
+ * holds no group's lock and no buffer. 0 or -errno.
+ */
+int ext2_block_free(struct ext2_mount *em, struct ext2_node *n, ext2_blk_t blk, uint32_t count,
+                    int meta)
+{
+    uint32_t some[16];
+    struct punch_list list;
+    int rc = 0;
+
+    list.blocks = some;
+    list.cap = 16;
+    while (rc == 0 && count > 0) {
+        list.count = 0;
+        while (rc == 0 && count > 0 && list.count < list.cap) {
+            rc = meta ? ext2_tx_forget(em, blk) : 0;
+            if (rc == 0) {
+                rc = ext2_blk32(blk, &some[list.count]);
+            }
+            if (rc == 0) {
+                list.count++;
+                blk++;
+                count--;
+            }
+        }
+        if (list.count > 0) {
+            int err = ext2_punch_free(em, n, &list);
+
+            rc = rc != 0 ? rc : err;
+        }
+    }
+    return rc;
+}
+
 /** Fetch the block of the volume that holds group `g`'s descriptor, which
  * `ext2_gd_store` writes in part and so reads first. */
 void ext2_gd_fetch(struct ext2_mount *em, uint32_t g)

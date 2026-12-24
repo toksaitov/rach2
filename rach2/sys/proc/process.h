@@ -250,7 +250,8 @@ struct wq_waiter {
     uint32_t kinds;
 };
 
-struct bbuf; /* the buffer cache's buffer, bcache.h */
+struct bbuf;    /* the buffer cache's buffer, bcache.h */
+struct ext2_tx; /* a handle on a journal, fs/ext2_internal.h */
 
 /* The most orders one operation of a file system keeps at once
  * (`bcache_order_after`). */
@@ -985,6 +986,10 @@ struct process {
      * two groups of one mount run at once. */
     void *fs_plan;
     uint32_t fs_missed;
+    /* The handles this thread has open on the journals of ext3 and ext4
+     * mounts, the innermost first, one a mount, each on the stack of the call
+     * that opened it (fs/ext2_tx.c), as Linux keeps `journal_info`. */
+    struct ext2_tx *fs_tx;
     /* The loop devices' transfers this thread runs in its own call
      * (block/loop.c), each a write the device owes the cache above it: while
      * above 0, a file system under the device finishes a write that a pending

@@ -83,6 +83,7 @@
 #include "../timer.h"
 #include "bcache.h"
 #include "fatcommon.h"
+#include "jbd2.h"
 #include "sleeplock.h"
 
 #define EXT2_SUPER_MAGIC 0xEF53u
@@ -170,6 +171,38 @@
 #define EXT2_MODE_RO      0
 #define EXT2_MODE_RW      1
 #define EXT2_MODE_STOPPED 2
+
+/* The number of a block of the volume. ext2 and ext3 have 32 bits of it and
+ * ext4 48; whatever takes a number from the disk or gives one to a field of 32
+ * bits does it by `ext2_blk32`. */
+typedef uint64_t ext2_blk_t;
+
+/* A handle on the mount's journal, on the stack of the operation that opened it
+ * (`ext2_tx_begin`). `em` is NULL when there is nothing to end: on a volume
+ * without a journal, and in a handle that joined another. */
+struct ext2_tx {
+    struct ext2_mount *em;
+    struct ext2_tx *joined; /* the caller's handle this one shares, or NULL */
+    struct ext2_tx *outer;  /* the caller's next handle, on another mount, or NULL */
+    struct jbd2_handle handle;
+};
+
+/* A run of a file's blocks, as `ext2_map` gives it. */
+struct ext2_run {
+    ext2_blk_t phys; /* its first block on the volume, or 0 for a hole */
+    uint32_t count;  /* its blocks, which follow each other in the file, and on the
+                      * volume but for a hole */
+    int state;       /* the EXT2_RUN_ bits */
+};
+#define EXT2_RUN_HOLE      1 /* no block: reads as zeros */
+#define EXT2_RUN_UNWRITTEN 2 /* blocks the file has and nobody wrote: read as zeros */
+#define EXT2_RUN_NEW       4 /* taken by this call: what they hold is another's */
+
+/* What `ext2_map` does where the file has no block. */
+#define EXT2_MAP_FIND    0 /* say so */
+#define EXT2_MAP_TAKE    1 /* take blocks for data the caller writes */
+#define EXT2_MAP_RESERVE 2 /* take blocks and leave them unwritten, for fallocate */
+#define EXT2_MAP_WRITTEN 3 /* the data is on the disk: unwritten blocks become written */
 
 /* The bitmaps of a group, by the byte of its descriptor that names each. */
 #define EXT2_BLOCK_BITMAP 0
@@ -391,6 +424,10 @@ struct ext2_node {
      * the node lock. */
     uint64_t named_at;
     int made_here;
+    /* The transactions that last changed the inode, and that last changed its
+     * size or map, on a volume with a journal (`ext2_tx_note`): what `fsync`
+     * and `fdatasync` wait for. Under the node lock. */
+    uint32_t sync_tid, datasync_tid;
     struct ext2_handle file_handle; /* shared by opens of a non-directory */
 };
 
@@ -609,7 +646,12 @@ struct ext2_mount {
     /* Why the volume may only be read, which a remount cannot change, or
      * NULL for a volume read-only because it was asked to be. */
     const char *readonly_why;
-    /* The file-write batch, set up when the mount becomes writable. */
+    /* The journal of ext3 and ext4, open while the mount is writable, or NULL:
+     * with it a change of metadata is made in a handle (`ext2_tx_begin`) and
+     * reaches its place after its commit. */
+    struct jbd2 *journal;
+    /* The file-write batch, set up when a mount without a journal becomes
+     * writable. */
     struct ext2_writeback *wb;
     uint32_t alloc_hint; /* the block after the last one given out */
     /* The group descriptors, `groups * 32` bytes from the heap, and after
@@ -871,6 +913,44 @@ struct ext2_room {
  * the old name can still be proven unwritten (`rename_file`). */
 #define DIR_MOVE  3
 
+/*
+ * One load and one store for each kind of metadata block (`ext2_meta_get`,
+ * `ext2_meta_put`), so that a block a stranger's disk gives is checked at one
+ * place before anyone reads it, its checksum is made at one place, and the
+ * journal is asked at one place. The checks and the checksums are the rows of
+ * `meta_rules` in ext2_meta.c, each a function of the file that owns the kind.
+ */
+#define META_SUPER        0 /* the superblock's block; its bytes are at 1024 of the volume */
+#define META_DESC         1 /* a block of group descriptors */
+#define META_BLOCK_BITMAP 2
+#define META_INODE_BITMAP 3
+#define META_INODE        4 /* a block of an inode table */
+#define META_DIR          5 /* a directory's block, of entries or of its index */
+#define META_ATTR         6
+#define META_POINTERS     7  /* an indirect block */
+#define META_EXTENT       8  /* a block of an extent tree */
+#define META_ORPHAN       9  /* a block of the orphan file */
+#define META_LINK         10 /* the target of a long symbolic link */
+#define META_KINDS        11
+
+/* What the caller of `ext2_meta_get` does with the block. */
+#define META_READ   0 /* reads it */
+#define META_CHANGE 1 /* changes it, in its handle */
+#define META_NEW    2 /* fills it: just taken in its handle, given as zeros */
+
+/* One block of metadata held in the cache, from `ext2_meta_get` to
+ * `ext2_meta_put`. */
+struct ext2_meta {
+    struct ext2_mount *em;
+    int kind;       /* META_ */
+    int use;        /* META_READ, META_CHANGE or META_NEW */
+    uint32_t ino;   /* the inode it belongs to, or its group for a bitmap, or 0 */
+    ext2_blk_t blk; /* its number */
+    uint8_t *data;  /* its bytes, `em->block_size` of them */
+    struct bbuf *b; /* the buffer they are in */
+    uint32_t at;    /* and where there */
+};
+
 /* A shutdown's wait on the mount `em`, which ends at the tick `deadline`
    whatever else holds. */
 struct em_deadline {
@@ -983,7 +1063,26 @@ int ext2_inode_times_later(struct ext2_mount *em, struct ext2_node *d);
 void ext2_block_fetch(struct ext2_mount *em, uint64_t at);
 int ext2_release_inode(struct ext2_mount *em, struct ext2_node *n);
 
+/* ext2_tx.c: handles on the journal; without one each does nothing */
+int ext2_tx_begin(struct ext2_mount *em, struct ext2_tx *tx, uint32_t blocks, uint32_t revokes);
+int ext2_tx_more(struct ext2_mount *em, uint32_t blocks, uint32_t revokes);
+void ext2_tx_end(struct ext2_tx *tx);
+int ext2_tx_access(struct ext2_mount *em, struct bbuf *b, uint32_t at, uint32_t len, int fresh);
+int ext2_tx_dirty(struct ext2_mount *em, struct bbuf *b, uint32_t at, uint32_t len);
+int ext2_tx_forget(struct ext2_mount *em, ext2_blk_t blk);
+int ext2_tx_data(struct ext2_mount *em, const struct ext2_node *n, uint64_t from, uint64_t len);
+void ext2_tx_note(struct ext2_mount *em, struct ext2_node *n, int data);
+int ext2_tx_wait(struct ext2_mount *em, uint32_t tid);
+
+/* ext2_orphan.c */
+int ext2_orphan_add(struct ext2_mount *em, struct ext2_node *n);
+int ext2_orphan_del(struct ext2_mount *em, struct ext2_node *n);
+
 /* ext2_meta.c */
+int ext2_blk32(ext2_blk_t blk, uint32_t *out);
+int ext2_meta_get(struct ext2_mount *em, int kind, uint32_t ino, ext2_blk_t blk, int use,
+                  struct ext2_meta *m);
+int ext2_meta_put(struct ext2_meta *m, int changed);
 int ext2_device_lost(const struct ext2_mount *em);
 void ext2_plan_begin(struct ext2_mount *em, int tries);
 uint32_t ext2_plan_end(struct ext2_mount *em);
@@ -1020,6 +1119,9 @@ int ext2_write_unnamed(struct ext2_mount *em, uint64_t off, const void *src, uin
                        uint64_t dirtied);
 
 /* ext2_map.c */
+int ext2_map(struct ext2_mount *em, struct ext2_node *n, uint32_t index, uint32_t most, int how,
+             struct ext2_run *run);
+int ext2_unmap(struct ext2_mount *em, struct ext2_node *n, uint32_t from, uint32_t to);
 int ext2_block_at(struct ext2_mount *em, const struct ext2_node *n, uint32_t index, uint32_t *out);
 uint32_t ext2_pointer_levels(const struct ext2_mount *em, uint32_t index);
 int ext2_punch(struct ext2_mount *em, struct ext2_node *n, uint32_t keep);
@@ -1057,13 +1159,21 @@ int ext2_em_close_until(struct ext2_mount *em, uint64_t deadline);
 void ext2_em_open(struct ext2_mount *em);
 void ext2_em_finish_node(struct ext2_mount *em, struct ext2_node *n);
 
-/* ext2_dir.c */
+/*
+ * ext2_dir.c. A name's entry is found (`ext2_dir_find`, `ext2_dir_find_room`),
+ * put in (`ext2_dir_add`), taken out (`ext2_dir_remove_at` in ext2_order.c) and
+ * listed (`ext2_dir_next`) by these alone, whether the directory has an index
+ * or not: a place in it, `at`, is a byte of the directory in both, and a
+ * position of a listing is whatever `ext2_dir_next` gave.
+ */
 void ext2_dir_changed(struct ext2_node *d);
 void ext2_window_open(struct ext2_window *w, int how);
 void ext2_window_close(struct ext2_window *w);
 int ext2_dir_scan_in(struct ext2_mount *em, const struct ext2_node *d, struct ext2_window *w,
                      uint32_t *cursor, struct ext2_scan *sc, uint32_t wanted);
 int ext2_dir_scan(struct ext2_mount *em, const struct ext2_node *d, uint32_t *cursor,
+                  struct ext2_scan *sc);
+int ext2_dir_next(struct ext2_mount *em, const struct ext2_node *d, uint64_t *pos,
                   struct ext2_scan *sc);
 int ext2_dir_damaged(struct ext2_mount *em, uint32_t ino, const char *why);
 int ext2_names_equal(const char *a, const char *b);
@@ -1174,6 +1284,8 @@ int ext2_bitmap_turn(struct ext2_mount *em, uint32_t g);
 void ext2_group_fetch(struct ext2_mount *em, uint32_t hint);
 int ext2_alloc_block(struct ext2_mount *em, uint32_t hint, uint32_t *out);
 void ext2_block_unwind(struct ext2_mount *em, uint32_t b);
+int ext2_block_free(struct ext2_mount *em, struct ext2_node *n, ext2_blk_t blk, uint32_t count,
+                    int meta);
 int ext2_punch_free(struct ext2_mount *em, struct ext2_node *n, struct punch_list *list);
 int ext2_late_free(struct ext2_mount *em);
 int ext2_blocks_fit(struct ext2_mount *em, uint64_t need);

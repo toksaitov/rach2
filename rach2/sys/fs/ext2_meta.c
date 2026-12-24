@@ -417,38 +417,14 @@ int ext2_data_block_ok(const struct ext2_mount *em, uint32_t b)
     return 1;
 }
 
-/**
- * Copy `len` bytes from `src`, or zeros for NULL, to byte offset `off` of the
- * volume, written the way `sync` says (WRITE_THROUGH and the rest), or left
- * dirty with 0, tagged as a block of inode `owner` alone when that is nonzero
- * (`bcache_dirty_owned`), for a data or pointer block of a file, and as shared
- * otherwise, which clears a tag a freed block kept. A pointer block that gains
- * a pointer has its level added to `sync` (`WRITE_LEVEL`), so that it is not
- * written before what it names. A whole block is not read first, since nothing
- * of it survives. A block the file-write batch has an image of gets the bytes
- * in its image too, in the same step as the buffer, so that the drain, which
- * copies the image over the cache's block, keeps them: an inode stored into a
- * table block the batch holds, a bit beside the batch's reservations, a
- * descriptor or the superblock's counts. The buffer is held across both copies,
- * as the batch holds it to list an image and the drain to copy one over the
- * block, so a reader that holds the buffer or copies under the batch's spinlock
- * sees each write whole; the cache's write lock keeps the marks and writes
- * (bcache.h). A block of an inode table, or of a directory's entries or a
- * symlink's target, waits from the change on for the orders the caller's
- * operation keeps (`bcache_change`, `bcache_order_after`), a failure of which
- * is -ENOMEM before a byte changes; and a directory's block is marked as
- * entries (`bcache_dirty_entry`), which only an order waits for. This is the
- * write funnel: a mount that does not write (`ext2_writes`), read-only outside
- * the check and the opening of a writable mount or remount, or failed, writes
- * nothing: -EROFS, logged as `ext2: write refused: the mount is read-only:
- * block B`. A part of a block the cache lacks is read first, the only read a
- * write makes, under the kind `sync` names (`WRITE_KIND`): a failed read is
- * logged and reported as the read primitive's of that kind is (`read_failed`),
- * and -EIO. Its zone was checked by the read of the same block that gave the
- * caller what it writes. A cache with no buffer to give is waited for
- * (`ext2_cache_get`), so that memory short fails no write, and is -ENOMEM,
- * unreported, only for a caller that may not sleep. 0, or -errno.
- */
+/** Whether what `ext2_write_owned` writes for `owner` is a file's data, which
+ * no journal keeps: a block of a file, neither one of pointers nor one of
+ * attributes. */
+static int file_data(uint32_t owner, int level, int kind)
+{
+    return owner != 0 && level == 0 && (kind == READ_DATA || kind == READ_QUIET);
+}
+
 /**
  * Write through or mark dirty the held buffer `b`, just changed by
  * `ext2_write_owned` for `owner`, as the way `sync` (WRITE_WAY's bits), the
@@ -506,11 +482,50 @@ static int durable_write(struct ext2_mount *em, uint64_t blk)
     return rc == 0 ? bcache_flush(em->dev) : rc;
 }
 
+/**
+ * Copy `len` bytes from `src`, or zeros for NULL, to byte offset `off` of the
+ * volume, written the way `sync` says (WRITE_THROUGH and the rest), or left
+ * dirty with 0, tagged as a block of inode `owner` alone when that is nonzero
+ * (`bcache_dirty_owned`), for a data or pointer block of a file, and as shared
+ * otherwise, which clears a tag a freed block kept. A pointer block that gains
+ * a pointer has its level added to `sync` (`WRITE_LEVEL`), so that it is not
+ * written before what it names. A whole block is not read first, since nothing
+ * of it survives. A block the file-write batch has an image of gets the bytes
+ * in its image too, in the same step as the buffer, so that the drain, which
+ * copies the image over the cache's block, keeps them: an inode stored into a
+ * table block the batch holds, a bit beside the batch's reservations, a
+ * descriptor or the superblock's counts. The buffer is held across both copies,
+ * as the batch holds it to list an image and the drain to copy one over the
+ * block, so a reader that holds the buffer or copies under the batch's spinlock
+ * sees each write whole; the cache's write lock keeps the marks and writes
+ * (bcache.h). A block of an inode table, or of a directory's entries or a
+ * symlink's target, waits from the change on for the orders the caller's
+ * operation keeps (`bcache_change`, `bcache_order_after`), a failure of which
+ * is -ENOMEM before a byte changes; and a directory's block is marked as
+ * entries (`bcache_dirty_entry`), which only an order waits for. This is the
+ * write funnel: a mount that does not write (`ext2_writes`), read-only outside
+ * the check and the opening of a writable mount or remount, or failed, writes
+ * nothing: -EROFS, logged as `ext2: write refused: the mount is read-only:
+ * block B`. A part of a block the cache lacks is read first, the only read a
+ * write makes, under the kind `sync` names (`WRITE_KIND`): a failed read is
+ * logged and reported as the read primitive's of that kind is (`read_failed`),
+ * and -EIO. Its zone was checked by the read of the same block that gave the
+ * caller what it writes. A cache with no buffer to give is waited for
+ * (`ext2_cache_get`), so that memory short fails no write, and is -ENOMEM,
+ * unreported, only for a caller that may not sleep.
+ *
+ * On a volume with a journal the change is made in the caller's handle: leave
+ * is asked before the first byte (`ext2_tx_access`), and the block goes to its
+ * place after the commit, whatever `sync` says of an order. A file's data
+ * (`file_data`) goes by the cache alone, and the caller has the commit wait for
+ * it (`ext2_tx_data`). 0, or -errno.
+ */
 int ext2_write_owned(struct ext2_mount *em, uint32_t owner, uint64_t off, const void *src,
                      uint32_t len, int sync)
 {
     const uint8_t *in = src;
     int level = (sync >> 4) & 15, kind = (sync >> 8) & 15;
+    int logged = em->journal && !file_data(owner, level, kind);
     int rc = 0;
 
     if (!ext2_writes(em)) {
@@ -541,12 +556,14 @@ int ext2_write_owned(struct ext2_mount *em, uint32_t owner, uint64_t off, const 
             rc = -EIO;
             break;
         }
-        if (owner == 0 && (kind == READ_SLOT || kind == READ_DATA) && level == 0) {
+        if (logged) {
+            rc = ext2_tx_access(em, b, at, take, 0);
+        } else if (owner == 0 && (kind == READ_SLOT || kind == READ_DATA) && level == 0) {
             rc = bcache_change(b);
-            if (rc != 0) {
-                bcache_release(b);
-                break;
-            }
+        }
+        if (rc != 0) {
+            bcache_release(b);
+            break;
         }
         if (in) {
             k_memcpy(b->data + at, in, take);
@@ -555,8 +572,11 @@ int ext2_write_owned(struct ext2_mount *em, uint32_t owner, uint64_t off, const 
             k_memset(b->data + at, 0, take);
         }
         (void)ext2_writeback_copy(em, (uint32_t)blk, at, b->data + at, take, 1);
-        later = sync == WRITE_DURABLE && !ext2_em_strict(em);
-        rc = write_mark(em, b, owner, sync, level, kind);
+        later = sync == WRITE_DURABLE && !logged && !ext2_em_strict(em);
+        rc = logged ? 0 : write_mark(em, b, owner, sync, level, kind);
+        if (logged) {
+            (void)ext2_tx_dirty(em, b, at, take);
+        }
         bcache_release(b);
         if (rc == 0 && later) {
             rc = durable_write(em, blk);
@@ -583,7 +603,8 @@ static int name_unhad(const struct bbuf *b, uint64_t dirtied)
  * that no write of it comes between. The look comes before the caller's orders
  * go into the block, which a clean one would keep, and again after, since they
  * may leave an image that holds a name. 0; 1 with nothing written, when the
- * device may have the name or the block cannot be read; or -errno.
+ * device may have the name, the block cannot be read, or a journal keeps the
+ * names of an operation together; or -errno.
  */
 int ext2_write_unnamed(struct ext2_mount *em, uint64_t off, const void *src, uint32_t len,
                        uint64_t dirtied)
@@ -593,7 +614,7 @@ int ext2_write_unnamed(struct ext2_mount *em, uint64_t off, const void *src, uin
     struct bbuf *b;
     int rc = 0;
 
-    if (!ext2_writes(em) || ext2_em_strict(em)) {
+    if (!ext2_writes(em) || ext2_em_strict(em) || em->journal) {
         return 1;
     }
     b = ext2_cache_get(em, blk, 0, &rc);
@@ -618,4 +639,165 @@ int ext2_write_unnamed(struct ext2_mount *em, uint64_t off, const void *src, uin
 int ext2_write_bytes(struct ext2_mount *em, uint64_t off, const void *src, uint32_t len, int sync)
 {
     return ext2_write_owned(em, 0, off, src, len, sync);
+}
+
+/* ---- one load and one store for each kind of block ---- */
+
+/** Block number `blk` as the 32 bits of an ext2 pointer into `*out`: 0, or
+ * -EFBIG for one past them, which no field of that size may be given. */
+int ext2_blk32(ext2_blk_t blk, uint32_t *out)
+{
+    if (blk > 0xFFFFFFFFu) {
+        return -EFBIG;
+    }
+    *out = (uint32_t)blk;
+    return 0;
+}
+
+/*
+ * What the load and the store of each kind do (META_ in ext2_internal.h): the
+ * rules of the read primitive it is read under; the check of its content, 0 or
+ * -EIO with the damage logged and reported, made once for each time the block
+ * comes from the disk; and what is written into it before it goes to the disk,
+ * its checksum. NULL is none. A check reads the block at `m->data` alone, calls
+ * nothing that takes a buffer, and ends without help from the disk's numbers.
+ */
+static const struct meta_rule {
+    int read;
+    int (*check)(const struct ext2_meta *m);
+    void (*seal)(struct ext2_meta *m);
+} meta_rules[META_KINDS] = {
+
+    {READ_SUPER, 0, 0},  /* META_SUPER */
+    {READ_DESC, 0, 0},   /* META_DESC */
+    {READ_BITMAP, 0, 0}, /* META_BLOCK_BITMAP */
+    {READ_BITMAP, 0, 0}, /* META_INODE_BITMAP */
+    {READ_SLOT, 0, 0},   /* META_INODE */
+    {READ_DATA, 0, 0},   /* META_DIR */
+    {READ_ATTR, 0, 0},   /* META_ATTR */
+    {READ_MAP, 0, 0},    /* META_POINTERS */
+    {READ_MAP, 0, 0},    /* META_EXTENT */
+    {READ_MAP, 0, 0},    /* META_ORPHAN */
+    {READ_DATA, 0, 0},   /* META_LINK */
+};
+
+/** The bits of `bbuf.checked` for the block `m` has in its buffer. */
+static uint32_t meta_sectors(const struct ext2_meta *m)
+{
+    uint32_t count = m->em->block_size / BLOCK_SECTOR_SIZE;
+
+    return ((1u << count) - 1u) << (m->at / BLOCK_SECTOR_SIZE);
+}
+
+/** Make the block of `m`, held, ready for its use: sound, by its kind's check
+ * when it was not checked since it was read, and with the journal's leave when
+ * the caller changes it. 0 or -errno. */
+static int meta_ready(struct ext2_meta *m)
+{
+    const struct meta_rule *rule = &meta_rules[m->kind];
+    uint32_t size = m->em->block_size;
+    int rc = 0;
+
+    if (m->at + size > m->b->bytes) {
+        return -EIO;
+    }
+    if (m->use != META_NEW && !(m->b->checked & meta_sectors(m))) {
+        rc = rule->check ? rule->check(m) : 0;
+    }
+    if (rc == 0 && m->use != META_READ) {
+        rc = ext2_tx_access(m->em, m->b, m->at, size, m->use == META_NEW);
+    }
+    if (rc == 0 && m->use != META_READ && !m->em->journal && rule->read != READ_BITMAP) {
+        rc = bcache_change(m->b);
+    }
+    if (rc == 0) {
+        m->b->checked |= meta_sectors(m);
+    }
+    return rc;
+}
+
+/**
+ * Hold block `blk` of the volume, metadata of kind `kind` that belongs to inode
+ * `ino`, or for a bitmap to group `ino`, for `use`, into `m`: read and checked
+ * by its kind's rules (`meta_rules`), or zeroed for META_NEW, and for a change
+ * with the leave of the caller's handle (`ext2_tx_access`), so that the caller
+ * may store in `m->data` at once. `ext2_meta_put` gives it back.
+ *
+ * The holds are the cache's: at most BCACHE_HOLD_MAX buffers, each of a higher
+ * block than those held already, and two blocks of 1 KiB may lie in one buffer.
+ * So whoever needs two blocks copies one and puts it back. No handle is opened
+ * and no commit waited for with a block held.
+ *
+ * A mount without a journal keeps images of table blocks, bitmaps, descriptors
+ * and pointer blocks in its file-write batch, which `ext2_read_bytes` and
+ * `ext2_write_owned` see and this does not: there it serves the other kinds,
+ * and answers -EIO for a block with such an image. 0; -EROFS for a change on a
+ * mount that does not write; -EIO for a failed read or damage, reported by the
+ * kind's rules; -EAGAIN under a plan (`ext2_plan_begin`); or -errno.
+ */
+int ext2_meta_get(struct ext2_mount *em, int kind, uint32_t ino, ext2_blk_t blk, int use,
+                  struct ext2_meta *m)
+{
+    uint64_t off = (uint64_t)blk << em->block_shift;
+    uint64_t cached = off >> BCACHE_BLOCK_SHIFT;
+    int rc = 0;
+
+    if (use != META_READ && !ext2_writes(em)) {
+        klog(KLOG_WARN, "ext2", "write refused: the mount is read-only: block %d", (int)blk);
+        return -EROFS;
+    }
+    if (ext2_writeback_has(em, (uint32_t)cached)) {
+        klog(KLOG_WARN, "ext2", "block %d is in the write batch", (int)blk);
+        return -EIO;
+    }
+    m->em = em;
+    m->kind = kind;
+    m->use = use;
+    m->ino = ino;
+    m->blk = blk;
+    m->at = (uint32_t)off & (BCACHE_BLOCK_BYTES - 1);
+    if (use == META_NEW) {
+        m->b = ext2_cache_get(em, cached, em->block_size == BCACHE_BLOCK_BYTES, &rc);
+    } else {
+        m->b = ext2_block_get(em, meta_rules[kind].read, ino, cached, &rc);
+    }
+    if (!m->b) {
+        return rc;
+    }
+    m->data = m->b->data + m->at;
+    rc = meta_ready(m);
+    if (rc != 0) {
+        bcache_release(m->b);
+        m->b = 0;
+        return rc;
+    }
+    if (use == META_NEW) {
+        k_memset(m->data, 0, em->block_size);
+    }
+    return 0;
+}
+
+/**
+ * Give back the block of `m`. With `changed` its checksum is made and it goes
+ * to the disk with the caller's transaction (`ext2_tx_dirty`), or on a mount
+ * without a journal as `ext2_write_bytes` would write it with WRITE_THROUGH. A
+ * block taken for META_CHANGE and not changed is given back with 0. 0, or the
+ * -errno of a write through.
+ */
+int ext2_meta_put(struct ext2_meta *m, int changed)
+{
+    struct ext2_mount *em = m->em;
+    int rc = 0;
+
+    if (changed) {
+        if (meta_rules[m->kind].seal) {
+            meta_rules[m->kind].seal(m);
+        }
+        if (!ext2_tx_dirty(em, m->b, m->at, em->block_size)) {
+            rc = write_mark(em, m->b, 0, WRITE_THROUGH, 0, meta_rules[m->kind].read);
+        }
+    }
+    bcache_release(m->b);
+    m->b = 0;
+    return rc;
 }

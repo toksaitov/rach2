@@ -12,6 +12,8 @@
  * fuzz-deps: rach2/sys/fs/ext2_names.c rach2/sys/fs/ext2_order.c
  * fuzz-deps: rach2/sys/fs/ext2_path.c rach2/sys/fs/ext2_super.c
  * fuzz-deps: rach2/sys/fs/ext2_sync.c rach2/sys/fs/ext2_xattr_ops.c
+ * fuzz-deps: rach2/sys/fs/ext2_tx.c rach2/sys/fs/ext2_orphan.c
+ * fuzz-deps: rach2/sys/fs/jbd2_tx.c rach2/sys/fs/jbd2_commit.c
  * fuzz-deps: rach2/sys/fs/posixacl.c
  * fuzz-deps: tests/host/compat/ids_root.c tests/host/compat/walkseq_host.c
  * fuzz-deps: tests/host/compat/buffer_kernel.c

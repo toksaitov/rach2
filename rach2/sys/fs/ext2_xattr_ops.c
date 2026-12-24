@@ -75,7 +75,7 @@ static int attr_inplace(struct vfs_mount *mnt, struct ext2_node *n, const uint8_
         rc = attr_feature(em);
     if (!rc)
         rc = ext2_write_owned(em, n->ino, (uint64_t)n->file_acl * em->block_size, raw,
-                              em->block_size, WRITE_DURABLE);
+                              em->block_size, WRITE_DURABLE | WRITE_KIND(READ_ATTR));
     if (!rc) {
         ext2_stamp(n, T_CTIME);
         rc = ext2_inode_write(em, n, 0, WRITE_DURABLE);
@@ -116,7 +116,7 @@ static int attr_replace(struct vfs_mount *mnt, struct ext2_node *n, const uint8_
         rc = ext2_em_write_out(mnt);
     if (!rc && nonempty)
         rc = ext2_write_owned(em, n->ino, (uint64_t)fresh * em->block_size, raw, em->block_size,
-                              WRITE_DURABLE);
+                              WRITE_DURABLE | WRITE_KIND(READ_ATTR));
     if (!rc && nonempty)
         rc = attr_feature(em);
     if (rc) {
