@@ -124,9 +124,9 @@ int smp_cpu_count(void);
  */
 int smp_serialized(void);
 
-/** Answer the requests other processors left this one: stop for good, drop
- * a translation or every one, give up a page directory for the kernel's,
- * or run a function (`smp_call`). Called with interrupts off. */
+/** Answer the requests other processors left this one: stop for good in a
+ * panic, drop a translation or every one, give up a page directory for the
+ * kernel's, or run a function (`smp_call`). Called with interrupts off. */
 void smp_service(void);
 
 /** The interprocessor interrupt's handler, which the platform runs without
