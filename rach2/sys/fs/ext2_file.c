@@ -1438,13 +1438,16 @@ static int node_write_ready(struct ext2_mount *em, struct ext2_node *n, int *who
  * that block is written, with a hold on each node: its shared and own
  * blocks are written here, or, while another call writes them, waited for.
  *
- * Every round that sleeps starts over until the batch is empty, no
- * neighbour has a list and the cache finds no dependency or wait for
- * `table` (`bcache_sync_block_ready`). Writers can still change it before
- * `bcache_sync_block`, which checks dependencies again with the buffer
- * held until its write ends. A
- * failure on the mount, here or in a call this one waited for, is returned
- * first: the block would publish a pointer to what failed.
+ * A round that writes starts over, as one that waits for another call's
+ * writes does, until the batch is empty, no neighbour has a list and the cache
+ * finds nothing that `table` waits for (`bcache_sync_block_ready`). That call
+ * may itself wait for a holder of `table` or of a block on its way, and end
+ * the rounds with no look at the neighbours after the wait. Writers can change
+ * `table` in that wait, and after the last round too, which is safe:
+ * `bcache_sync_block` asks for what the block waits for again, with the buffer
+ * held until its write ends. A failure on the mount, here or in a call this one
+ * waited for, is returned first: the block would publish a pointer to what
+ * failed.
  *
  * A neighbour's block is tagged only when it is a regular file's, so
  * another kind of file sets `*whole`. So do a list that overflowed, a list

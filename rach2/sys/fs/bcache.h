@@ -649,10 +649,13 @@ int bcache_sync_waiting(block_device_t *dev, uint64_t blk);
  * must check something in the same step as that call takes the block: it
  * writes what the block waits for, one write a call.
  *
- * @return 0 when a `bcache_sync_block` now takes the block without a sleep
- *         and holds it until its write ends, or finds nothing to write; 1
- *         after a wait or a write, which slept, so that the caller checks
- *         again and calls this again; or the -errno of a failed write.
+ * @return 0 when the block is clean or waits for nothing, which the call may
+ *         have found after a wait for a holder of the block or of one it
+ *         waited for: what the caller checked before may have changed, and
+ *         `bcache_sync_block` looks again for what the block waits for, with
+ *         the block held until its write ends; 1 after a write, so that the
+ *         caller checks again and calls this again; or the -errno of a failed
+ *         write.
  */
 int bcache_sync_block_ready(block_device_t *dev, uint64_t blk);
 
