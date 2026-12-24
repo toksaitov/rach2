@@ -31,12 +31,9 @@ void regions_end(struct mm *mm)
 
 void regions_balance(void)
 {
-    if (!mem_balance_due()) {
-        return;
+    if (mem_balance_due()) {
+        mem_balance();
     }
-    bkl_enter();
-    mem_balance();
-    bkl_exit();
 }
 
 /** The anonymous mark is taken while the pages still show it

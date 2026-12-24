@@ -60,6 +60,7 @@
 #include "fs/vfs.h"
 #include "block/virtio_blk.h"
 #include "fs/procfs.h"
+#include "mm/mempolicy.h"
 #include "mm/paging.h"
 #include "mm/pressure.h"
 #include "mm/swap.h"
@@ -4151,15 +4152,13 @@ static void syscall_call_end(process_t *p)
  */
 static int syscall_refused_wait(process_t *p, long ret)
 {
-    int relock, again;
+    int again;
 
     if (ret != -ENOMEM || !p->call_refused || signal_kill_pending()) {
         return 0;
     }
     syscall_call_end(p);
-    relock = syscall_relock();
     again = mem_call_wait();
-    syscall_relock_end(relock);
     p->restart_kind = RESTART_SYS;
     p->restart_due = 0;
     return again;
@@ -4327,7 +4326,11 @@ static void syscall_ask_unlock(void)
  * its own, the change of entries that takes a page away or a right from
  * it, the change notice and the release of files; its balance and populate
  * run with neither. msync changes no region: it writes under the files' locks
- * (`filemap_msync`). The i386 table's own mmap and mmap2 are marked as it is
+ * (`filemap_msync`). The memory policies are the thread's, the regions' and the
+ * files' in memory, whose list has a lock of its own (mm/mempolicy.c), and
+ * migrate_pages and move_pages hold the space of the process they name. swapon
+ * and swapoff have a mutex and take the big lock for a path and the device tree
+ * (mm/swapfile.c). The i386 table's own mmap and mmap2 are marked as it is
  * filled (`ia32_syscall_init`).
  */
 static void syscall_mm_unlock(void)
@@ -4352,6 +4355,14 @@ static void syscall_mm_unlock(void)
         sys_pkey_alloc,
         sys_pkey_free,
         sys_map_shadow_stack,
+        sys_mbind,
+        sys_set_mempolicy,
+        sys_set_mempolicy_home_node,
+        sys_get_mempolicy,
+        sys_migrate_pages,
+        sys_move_pages,
+        sys_swapon,
+        sys_swapoff,
     };
     uint32_t i;
 
@@ -4753,10 +4764,8 @@ static void _syscall_handler(isr_params_t *params)
  * forms, statfs, and an open with O_TMPFILE walk to their file or directory the
  * same way (`file_walk`), and they and their forms with a descriptor take it
  * for a file whose type changes it, or counts its blocks, under it
- * (`fd_attr_lock`, `mnt_writes_unlocked`, `statfs_of_mount`), and a truncation
- * to unmap the pages of a disk file past its new end (`filemap_shmem_cut`).
- * ustat takes it to ask a type without `reads_unlocked` for its counts
- * (`ksys_ustat_counts`).
+ * (`fd_attr_lock`, `mnt_writes_unlocked`, `statfs_of_mount`). ustat takes it
+ * to ask a type without `reads_unlocked` for its counts (`ksys_ustat_counts`).
  * chdir, fchdir and chroot take it for a directory of a type that has its nodes
  * under it, /dev, /proc and /sys among them, and to store a directory that
  * several threads share (`chdir_unlocked`, `dirs_enter`).

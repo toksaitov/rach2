@@ -70,8 +70,8 @@ int zswap_enabled(void);
  * when the pool keeps it; -EAGAIN when the pool is off; -ENOSPC when it is
  * full; -E2BIG when the page compresses too little; -ENOMEM when no frame,
  * record or index page can be had. The caller holds the frame, which no
- * entry maps writable, and no lock but the big lock. Any context but an
- * interrupt; does not sleep.
+ * entry maps writable, and no lock. Any context but an interrupt; does not
+ * sleep.
  */
 int zswap_store(swap_slot_t s, uintptr_t phys);
 

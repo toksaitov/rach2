@@ -198,7 +198,7 @@ static void hint_counts(void *d, const char *name)
     dcache_change_end(&mnt, d, "another");
     check(dcache_seen_still(&seen), "nor once it has ended");
     dcache_change_begin(&mnt, d, name);
-    during = dcache_seen_still(&seen) || dcache_seen(&seen, d, name);
+    during = dcache_seen_still(&seen) || dcache_seen(&seen, &mnt, d, name);
     rc = dcache_lookup_rcu(&mnt, d, name, &found, &seen);
     during |= rc != -EBUSY && rc != -EAGAIN;
     dcache_forget(&mnt, d, name);

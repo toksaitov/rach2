@@ -140,7 +140,7 @@ int filemap_disk_pages(const struct vm_file *f);
  * (`mem_reclaim_tiny`), so that the rules that choose a victim see no more
  * than before on a machine with more to reclaim. Returns what `rmap_unmap`
  * returns, with `*freed` 1 when the frame went back to the allocator, or -1
- * for a frame that is neither. Under the big lock, from a thread that holds
+ * for a frame that is neither. From a thread that holds
  * no page-table lock; nothing here sleeps, and a mapping whose last region
  * goes meanwhile is left to kmmput (`mm_file_put_async`).
  */
@@ -236,8 +236,7 @@ int32_t filemap_read_resident(const struct open_file *ofd, uint64_t off, char __
  * taken out of them too, private copies among them. The caller holds the
  * file's lock, under which a fault looks for a page, so that none brings one
  * in again; on a type without one, FAT32 or exFAT, it holds the big lock,
- * which their faults take. A length with no page past it in memory, as a
- * growth of the file has, needs no big lock (`filemap_shmem_cut`). */
+ * which their faults take. */
 void filemap_file_truncated(const struct vfs_mount *mnt, uint64_t ino, uint64_t size);
 
 /** For fsync of the file `ofd` is open on, write the file's dirty pages
@@ -318,11 +317,9 @@ struct vm_file *filemap_anon_shared(void);
  * maps them, in every address space, for a truncation that is about to free
  * them: a later access to one faults and maps the page the memory has then,
  * as it would after a first touch. For a file in memory the walk goes by the
- * file's own list of address spaces (`paging_cut_spaces`) and needs no big
- * lock, and the caller has set the size, past which no fault finds a page.
- * For a disk file it goes by every process (`paging_zap_where`), under the
- * big lock, which it takes after the file's lock when the caller lacks it.
- * Sleeps.
+ * file's own list of address spaces (`paging_cut_spaces`), and for a disk
+ * file by every process (`paging_zap_where`). The caller has set the size,
+ * past which no fault finds a page. It needs no big lock. Sleeps.
  */
 void filemap_shmem_cut(struct shmem *sh, uint32_t first);
 

@@ -12,6 +12,7 @@
  * host-deps: tests/host/compat/commit_none.c
  * host-deps: tests/host/compat/swap_none.c
  * host-deps: tests/host/compat/psi_none.c
+ * host-deps: tests/host/compat/mutex_none.c tests/host/compat/rcu_none.c
  * host-deps: tests/host/compat/tasklist_none.c
  * host-deps: tests/host/compat/space_walk_host.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
@@ -296,6 +297,16 @@ int wq_wait_event_killable(wait_queue_t *wq, wq_cond_fn cond, void *arg, const c
     (void)cond;
     (void)arg;
     (void)name;
+    return 0;
+}
+
+/** No wait: the model runs one thread, so a shrinker has no other user. */
+int wq_wait_event_nointr(wait_queue_t *wq, wq_cond_fn cond, void *arg)
+{
+    (void)wq;
+    if (!cond(arg)) {
+        __builtin_trap();
+    }
     return 0;
 }
 
@@ -631,12 +642,12 @@ struct holder {
     uintptr_t frames[256];
     uint32_t held;
     uint32_t asked, last_want;
-    int last_sleep, once;
+    int last_sleep;
 };
 
 static struct holder sh1, sh2;
 
-/** Free up to `want` frames of those held; with `once`, unregister. */
+/** Free up to `want` frames of those held. */
 static uint32_t shrink(struct mem_shrinker *s, uint32_t want, int may_sleep)
 {
     struct holder *h = (struct holder *)s;
@@ -648,9 +659,6 @@ static uint32_t shrink(struct mem_shrinker *s, uint32_t want, int may_sleep)
     while (n < want && h->held > 0) {
         free_frame(h->frames[--h->held]);
         n++;
-    }
-    if (h->once) {
-        mem_shrinker_unregister(s);
     }
     return n;
 }
@@ -717,7 +725,6 @@ static void shrinker_rows(void)
     }
     hold(&sh1, 200);
     hold(&sh2, 8);
-    sh2.once = 1;
     n = drain(taken, FRAMES);
     irq_on = 0;
     sh1.asked = sh2.asked = 0;
@@ -727,10 +734,12 @@ static void shrinker_rows(void)
     for (i = 0; i < n; i++) {
         free_frame(taken[i]);
     }
+    mem_shrinker_unregister(&sh2.s);
     n = drain(taken, FRAMES);
     sh1.asked = sh2.asked = 0;
     mem_balance();
-    check(sh2.asked == 0 && sh1.asked >= 1, "a shrinker that unregistered itself is asked no more");
+    check(sh2.asked == 0 && sh1.asked >= 1,
+          "the first of two on the list, once unregistered, is asked no more, and the other is");
     for (i = 0; i < n; i++) {
         free_frame(taken[i]);
     }
@@ -1067,6 +1076,21 @@ static int pages_map(struct pages_file *pf, uintptr_t at)
            resolve_held(&mm_b, at + P, 0, ~(uintptr_t)0) == 1;
 }
 
+/** One choice of a victim anywhere, as `mem_balance` makes it, with the
+ * victim's group in `*group`: `mem_oom_kill_in`'s answer, or -1 when the
+ * choice waits for an earlier victim's pages. */
+static int choice(int *group)
+{
+    int rc;
+
+    if (!mem_oom_begin(NULL, NULL)) {
+        return -1;
+    }
+    rc = mem_oom_kill_in(OOM_NO_PROGRESS, NULL, NULL, group);
+    mem_oom_end();
+    return rc;
+}
+
 /**
  * The killer ends B, whose space holds a written private region, a memfd
  * mapped shared and a disk file mapped shared. B lets the space go, but a
@@ -1078,9 +1102,8 @@ static int pages_map(struct pages_file *pf, uintptr_t at)
  */
 static void reap_rows(void)
 {
-    const struct process *victim = NULL;
     uintptr_t priv;
-    int rc;
+    int rc, group = -1;
 
     model_shmem = &memfd.vf;
     check(vm_insert(&mm_b.vm, VO, VO + 2 * P, RW, VM_ANON) == 0 &&
@@ -1097,12 +1120,12 @@ static void reap_rows(void)
     proc_b.tgid = 2;
     proc_b.state = PROC_READY;
     oom_target = &proc_b;
-    rc = mem_oom_kill_in(OOM_NO_PROGRESS, NULL, NULL, &victim);
-    check(rc == 2 && victim == &proc_b && mm_b.oom_victim && oom_signals == 1, "the killer ends B");
+    rc = choice(&group);
+    check(rc == 1 && group == 0 && mm_b.oom_victim && oom_signals == 1, "the killer ends B");
 
     proc_b.mm = NULL;
-    rc = mem_oom_kill_in(OOM_NO_PROGRESS, NULL, NULL, &victim);
-    check(rc == 1 && mm_b.reaped && !mmap_held(&mm_b, 0),
+    rc = choice(&group);
+    check(rc == -1 && mm_b.reaped && !mmap_held(&mm_b, 0),
           "once B has let its space go to a reader, the next choice reaps the space and waits");
     check(vm_find(&mm_b.vm, VO) != NULL && pte_of(&dir_b, VO) == 0 && frame_word(priv) == 0u,
           "the private page is freed and its region stays");
@@ -1113,7 +1136,7 @@ static void reap_rows(void)
               disk.released == 0 && frame_word(disk.frames[0]) == 2u,
           "the disk file's region stays, with its pages");
 
-    rc = mem_oom_kill_in(OOM_NO_PROGRESS, NULL, NULL, &victim);
+    rc = choice(&group);
     check(rc == 0 && oom_signals == 1,
           "the reaped space is waited for no more, and no other process is ended");
     oom_target = NULL;

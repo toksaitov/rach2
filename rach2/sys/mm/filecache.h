@@ -217,7 +217,7 @@ uint32_t filecache_shrink(uint32_t want);
  * first, passing over a page within its group's memory.low
  * (`mem_frame_protected`): reclaim's batch. Adds the pages it looked at to
  * `*scanned`, and sets `*same` when it looked at every page the cache held.
- * Under the big lock; interrupts are let in between batches.
+ * Interrupts are let in between batches.
  */
 uint32_t filecache_scan(uint32_t want, uint32_t scan, uint32_t *scanned, int *same);
 
