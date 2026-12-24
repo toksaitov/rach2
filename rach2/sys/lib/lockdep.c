@@ -1024,9 +1024,10 @@ static unsigned char held_flags(int how, int irq)
 /**
  * The lock is noted as held once checked, so a lock that deadlocks is
  * reported before the wait; a report does not stop the take. A trylock never
- * waits, so that one of a sleeping lock is right under a spinlock too and adds
- * no order (`check_wait_context`, lockdep.c:4887, and `validate_chain`, 3903,
- * in 6.18).
+ * waits, so that one of a sleeping lock is right under a spinlock too, adds
+ * no order, and one in an interrupt is no use there: the interrupted holder
+ * makes it fail (`check_wait_context`, lockdep.c:4887, `validate_chain`, 3903,
+ * and `mark_usage`, 4646, in 6.18).
  */
 void lockdep_acquire(struct lockdep_map *map, unsigned int subclass, int how, uintptr_t ip)
 {
@@ -1036,7 +1037,7 @@ void lockdep_acquire(struct lockdep_map *map, unsigned int subclass, int how, ui
     struct percpu *cpu;
     uint32_t flags, h1, h2;
     unsigned int c, want;
-    int on = kirq_enabled(), irq, n;
+    int on = kirq_enabled(), irq, n, waits = how != LOCKDEP_TRY && how != LOCKDEP_SLEEP_TRY;
 
     if (!ld_enter(&flags)) {
         return;
@@ -1068,10 +1069,10 @@ void lockdep_acquire(struct lockdep_map *map, unsigned int subclass, int how, ui
         ld_check_sleep(cpu, c, ip, on, irq);
         raw_spin_unlock(&graph_lock);
     }
-    want = (irq ? LD_USED_IRQ : 0u) | (on ? LD_ON_IRQ : 0u);
+    want = (irq && waits ? LD_USED_IRQ : 0u) | (on ? LD_ON_IRQ : 0u);
     if ((classes[c].usage & want) != want) {
         raw_spin_lock(&graph_lock);
-        if (irq) {
+        if (irq && waits) {
             ld_mark(c, LD_USED_IRQ, ip);
         }
         if (on) {
@@ -1079,7 +1080,7 @@ void lockdep_acquire(struct lockdep_map *map, unsigned int subclass, int how, ui
         }
         raw_spin_unlock(&graph_lock);
     }
-    if (how != LOCKDEP_TRY && how != LOCKDEP_SLEEP_TRY) {
+    if (waits) {
         list = lists[arch_cpu_id()];
         n = ld_context(cpu, how, irq, list);
         ld_chain_key(list, n, c, irq, &h1, &h2);

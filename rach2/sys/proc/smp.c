@@ -365,6 +365,10 @@ static struct spinlock ipi_lock = SPINLOCK_INIT_NAMED("ipi_lock");
 /* The processors online, the boot processor counted (`smp_cpu_count`). */
 static int cpus_online = 1;
 
+/* 1 once the started processors may take interrupts and work
+ * (`smp_let_go`). */
+static volatile unsigned int cpus_let_go;
+
 /* The shootdowns that reached another processor, the interrupts they sent,
  * and the processors they left to the hypervisor's flush (`smp_tlb_count`);
  * written under `ipi_lock`. */
@@ -2890,12 +2894,12 @@ static process_t *smp_idle_task(int cpu)
 /**
  * A started processor's first C, on its idle task's stack with interrupts
  * off: it is online at once, so that the boot processor goes on to the next,
- * and takes work once it has had the big lock, which the boot holds until it
- * enters the first program, and let it go again, since the idle task holds
- * none. One that comes after the boot gave up waiting
- * for it finds its `admit` CPU_REFUSED (`smp_start`) and stops: online and
- * uncounted, it would miss the shootdowns, which are skipped while one
- * processor is counted.
+ * and takes interrupts and work once the boot has made every processor's
+ * state (`smp_let_go`), answering the others' requests meanwhile, as Linux's
+ * cpuhp_ap_sync_alive has it wait for the boot (kernel/cpu.c:387-403). One that
+ * comes after the boot gave up waiting for it finds its `admit` CPU_REFUSED
+ * (`smp_start`) and stops: online and uncounted, it would miss the
+ * shootdowns, which are skipped while one processor is counted.
  */
 static void smp_cpu_main(int cpu)
 {
@@ -2910,9 +2914,16 @@ static void smp_cpu_main(int cpu)
     sched_account_start();
     self->online = 1;
     sched_cache_join(cpuinfo_llc_shared(cpu), cpuinfo_siblings(cpu, CPUINFO_CORE));
-    bkl_take(1);
-    (void)bkl_drop();
+    while (!cpus_let_go) {
+        smp_service();
+        arch_relax();
+    }
     sched_idle_loop();
+}
+
+void smp_let_go(void)
+{
+    (void)arch_atomic_xchg(&cpus_let_go, 1u);
 }
 
 /* How long the boot waits for a started processor to be online, in
