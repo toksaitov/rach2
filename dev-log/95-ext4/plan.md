@@ -381,6 +381,17 @@ A mount of an installed volume that names `ext2` is refused once the volume is e
 | Recovery | `init` mounts the volume of a root image to check the image, `utils/init.c:2054` |
 | The installer and the release | six mounts in `utils/rach2-install`, two in `tools/flow/nixstage.sh`, one in `tools/lenovo/debian-ref/bootpart.sh`. The installer's looks at partitions (`:2155`, `:2757`, `:3198`) become `ro,noload`: without it they would replay, and so write, a volume of another system |
 
+The search at a2368cd0a8, by stream J, found these besides:
+
+| Volume | Where |
+|---|---|
+| `/data` and the root image, read by a check of the release | `nix/boot/release_check.py:809` and `:811`, `nix/boot/beside_check.py:222` |
+| A volume that util-linux's `mkfs` and `fsck` are given | they run `mkfs.TYPE` and `fsck.TYPE`, and `blkid` calls our ext2 volumes ext4, since they have `extra_isize`. The GNU root had the names of ext2 alone, `vendor/gnu/install_root.sh:632` |
+| The features of the volumes we make | written out in `tools/image/mkext2.sh`, `nix/boot/mkroot.sh`, `nix/guest-store/mkstore.sh`, `tests/system/systemd/mkdisk.sh` and `nix/boot/check.py`. They are in one file now, `tools/image/extprofile.sh`, for each of the three types |
+| A volume that a bench makes itself, always ext2 | `tools/lenovo/memaccept/guest.sh:136`, `bed/nctx/fallback.py:116`, `tools/etude/native_prepare_image.c:336`, and the suites' own disks. They name what they have made, and stay |
+
+A list in place of a type, `ext4,ext3,ext2`, is what a shell script and an fstab say. `auto` would have util-linux's `mount` ask `blkid`, and a kernel without ext4 refuse our ext2 volumes.
+
 **Comparing the type is the quieter fault,** since nothing is refused:
 
 * The kernel has 13 comparisons with `vfs_ext2_type`: the page cache, the lookup of names, the overlay, which would refuse its layers, and `syscall_fs.c` and `syscall_proc.c`. Hour zero makes them one function.
