@@ -14,8 +14,8 @@
  * fuzz-deps: rach2/sys/fs/ext2_sync.c rach2/sys/fs/ext2_xattr_ops.c
  * fuzz-deps: rach2/sys/fs/ext2_tx.c rach2/sys/fs/ext2_orphan.c
  * fuzz-deps: rach2/sys/fs/crc32c.c
- * fuzz-deps: rach2/sys/fs/jbd2_tx.c rach2/sys/fs/jbd2_commit.c
- * fuzz-deps: rach2/sys/fs/jbd2_revoke.c rach2/sys/fs/jbd2_checkpoint.c
+ * fuzz-deps: rach2/sys/fs/jbd2_tx.c rach2/sys/fs/jbd2_revoke.c
+ * fuzz-deps: tests/host/compat/jbd2_commit_none.c
  * fuzz-deps: rach2/sys/fs/ext4_extents.c rach2/sys/fs/ext4_htree.c
  * fuzz-deps: rach2/sys/fs/ext4_hash.c rach2/sys/fs/ext4_csum.c
  * fuzz-deps: rach2/sys/fs/posixacl.c
