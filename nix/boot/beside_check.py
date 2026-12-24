@@ -219,7 +219,8 @@ def walk(r, opts):
     r.send(open(check.BOOTCTL, "rb").read(), NEW + "/bootctl")
     r.send(open(rc.KERNEL, "rb").read(), "/dev/shm/kernel")
     print("    old root: " + r.must("chmod 755 %s/bootctl; uname -a; grep -c ' /data ' /proc/mounts || "
-                                    "mount -t ext2 /dev/disk0p5 /data; grep ' /data ' /proc/mounts" % NEW))
+                                    "mount -t ext4,ext3,ext2 /dev/disk0p5 /data; grep ' /data ' "
+                                    "/proc/mounts" % NEW))
     if "--long" in opts:
         r.send(open(REPO + "/tools/flow/bootwords.sh", "rb").read(), "/dev/shm/bootwords.sh")
         print("    " + r.must("sh -s /dev/disk0p1 '%s' < /dev/shm/bootwords.sh" % LONG))

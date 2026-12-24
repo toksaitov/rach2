@@ -66,7 +66,7 @@ nix-release: nix-root
 
 # NIX_CASES names some of the cases; all of them run without it.
 nix-boot-check: nix-x86_64 nix-init busybox utils rach2 $(E2FSCK_BIN) \
-                $(IMAGES_DIR)/installer-test.disk
+                $(IMAGES_DIR)/installer-test.disk $(INSTALLER_EXTS)
 	python3 -I nix/boot/check.py $(NIX_CASES)
 
 # The release's step that installs the system, on a disk of the same kind.
