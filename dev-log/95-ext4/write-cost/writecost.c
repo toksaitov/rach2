@@ -13,7 +13,9 @@
  * 3,000 bytes; `over`, 20,000 writes of 4 KiB at random in a synced file of 64
  * MiB: the microseconds of a write and the milliseconds of the sync behind them
  * all; `sync`, 300 writes of 100 bytes with an fsync each: the median, the
- * ninth of ten and the longest in microseconds. `beside` is the same with a
+ * ninth of ten and the longest in microseconds, and the disk's writes and
+ * sectors for one; `pair`, the same with 100 bytes appended to another file
+ * before each, which nobody syncs. `beside` is the same with a
  * pause of 20 ms between two, while a process copies: the count comes first, and
  * the copy's seconds last. The machine powers off at the end.
  */
@@ -163,14 +165,38 @@ static void spread(const char *name, long round, int n, double copy)
            name, round, n, times[n / 2], times[n * 9 / 10], times[n - 1], copy);
 }
 
-static void each(long round)
+/** The writes the disk has ended and the sectors they had. */
+static void disk_counts(long out[2])
 {
-    int fd = make("/mnt/each", O_TRUNC), i;
+    char text[8192], *p;
+    int fd = open("/proc/diskstats", O_RDONLY);
+    ssize_t n = fd >= 0 ? read(fd, text, sizeof(text) - 1) : -1;
 
-    for (i = 0; i < 300; i++)
-        times[i] = synced(fd);
-    spread("sync", round, i, 0);
+    need(n > 0, "/proc/diskstats");
     close(fd);
+    text[n] = 0;
+    p = strstr(text, " vda ");
+    p = p ? p : strstr(text, " disk0 ");
+    need(p && sscanf(p, " %*s %*s %*s %*s %*s %ld %*s %ld", &out[0], &out[1]) == 2, "the disk's line");
+}
+
+static void each(long round, int pair)
+{
+    int fd = make("/mnt/each", O_TRUNC), other = make("/mnt/other", O_TRUNC), i;
+    long from[2], to[2];
+
+    disk_counts(from);
+    for (i = 0; i < 300; i++) {
+        need(!pair || write(other, block, 100) == 100, "other");
+        times[i] = synced(fd);
+    }
+    disk_counts(to);
+    spread(pair ? "pair" : "sync", round, i, 0);
+    printf("writecost: result: %s %ld writes %.1f sectors %.1f\n", pair ? "pair" : "sync", round,
+           (double)(to[0] - from[0]) / i, (double)(to[1] - from[1]) / i);
+    close(other);
+    close(fd);
+    sync();
 }
 
 static void copying(long mib)
@@ -242,7 +268,8 @@ int main(void)
         append(i);
         files(i);
         over(i);
-        each(i);
+        each(i, 0);
+        each(i, 1);
     }
     if (word("wc.copy=", 4096) > 0)
         beside(word("wc.copy=", 4096));
