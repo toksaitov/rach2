@@ -1,6 +1,6 @@
 # FAT, exFAT, the overlay, FUSE and the mount calls in steps without the big lock
 
-Task #6939, step 94-9.9 of [the plan](plan.md) but for KRFFS, and the calls that step 94-9.8 left. The code is on `later/lock-out` and on `later/other-volumes`, 691a40aad9, and not installed. It was written over the eighteenth system, 1772d1a360, up to 6ca92f298f, and joined there with the other parts ([below](#on-laterlock-out)). The chat has read FAT and exFAT (13f021083b, 3cb8ce58dd); the overlay, FUSE and the join nobody else has. The base of the counts is 6e28cf0549, and Linux's lines are 6.18.67's.
+Task #6939, step 94-9.9 of [the plan](plan.md) but for KRFFS, and the calls that step 94-9.8 left. The code is on `later/lock-out` and on `later/other-volumes`, 691a40aad9, and not installed. It was written over the eighteenth system, 1772d1a360, up to 6ca92f298f, and then joined with the other parts ([below](#on-laterlock-out)). The chat has read FAT and exFAT (13f021083b, 3cb8ce58dd); the overlay, FUSE and the join nobody else has. The base of the counts is 6e28cf0549, and Linux's lines are 6.18.67's.
 
 * **No call on a file or a name of these four takes the big lock.** On the base each took it 1 to 21 times, but for the overlay's reads.
 * **A slow stick holds up nobody else.** An open of `/proc/self/maps` waited up to 1.0 s beside a FAT stick that takes 200 ms for a request, and up to 2.4 s beside an exFAT one. Now it takes 0.2 ms at most in the same guest, and nothing else there more than 1.2.
