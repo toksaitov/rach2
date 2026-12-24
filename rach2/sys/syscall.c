@@ -4176,6 +4176,26 @@ static void syscall_mm_unlock(void)
 }
 
 /**
+ * Mark the calls that change what is mounted where, and those that make or join
+ * a namespace, to run without the big lock, native and i386, as Linux's run
+ * under `namespace_sem`: the tree of mounts has a lock of its own
+ * (`vfs_tree_lock`) and a namespace a count, and a file system, an interface or
+ * a queue that needs the big lock takes it for its part. The i386 umount, which
+ * calls umount2's, is marked as its table is filled (`ia32_syscall_init`).
+ */
+static void syscall_ns_unlock(void)
+{
+    static syscall_fn_t const calls[] = {sys_mount, sys_umount2, sys_pivot_root, sys_unshare,
+                                         sys_setns};
+    uint32_t i;
+
+    for (i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
+        syscall_unlock(SYSCALL_ABI_NATIVE, calls[i]);
+        syscall_unlock(SYSCALL_ABI_IA32, calls[i]);
+    }
+}
+
+/**
  * Mark the calls that read or change the caller's identity to run without the
  * big lock, native and i386, as Linux's read the task's own fields and its
  * credentials under RCU: getpid, gettid, getppid and getpgrp read the thread's
@@ -4656,6 +4676,7 @@ void init_syscall(void)
     syscall_own_unlock();
     syscall_futex_unlock();
     syscall_ids_unlock();
+    syscall_ns_unlock();
     syscall_limits_unlock();
     syscall_signal_unlock();
 
