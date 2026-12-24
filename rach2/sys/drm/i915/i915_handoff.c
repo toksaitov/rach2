@@ -201,8 +201,8 @@ static int deadline_passed(void *arg)
     return rtc_ticks_now() >= *(const uint64_t *)arg;
 }
 
-/** Wait `ms` milliseconds at least: a process sleeps to the tick after,
- * giving up the big lock, and anything else spins. */
+/** Wait `ms` milliseconds at least: a process sleeps to the tick after, and
+ * anything else spins. */
 static void handoff_msleep(unsigned int ms)
 {
     static wait_queue_t sleepers;

@@ -1855,9 +1855,9 @@ static int32_t crtc_pipe_show(void *data, char *buf, uint32_t cap)
 }
 
 /** crtc-N/i915_current_bpc, Linux's i915_current_bpc_show: the pipe's bits
- * a colour in its configuration. Linux reads it under the commit lock; a
- * show may not sleep, so this reads it under the big kernel lock alone,
- * and a commit asleep in its middle may show the depth before or after. */
+ * a colour in its configuration. Linux reads it under the commit lock; this
+ * reads the one word under none, so a commit under way may show the depth
+ * before or after. */
 static int32_t crtc_bpc_show(void *data, char *buf, uint32_t cap)
 {
     struct intel_crtc *c = (struct intel_crtc *)data;

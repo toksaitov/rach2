@@ -16,7 +16,6 @@
 #include "../../lib/kirq.h"
 #include "../../proc/percpu.h"
 #include "../../proc/sched.h"
-#include "../../proc/smp.h"
 #include "../../rtc.h"
 
 /* Linux's bounds: the switch of the CD clock's source, 1 us; LCPLL's lock
@@ -395,40 +394,13 @@ static int32_t sleep_ready(struct drm_i915_private *i915)
     return why ? refuse(i915, why) : 0;
 }
 
-/** Drop the inherited big-lock depth before a hardware wait. */
-static int rpm_big_drop(void)
-{
-#ifndef RACH2_HOSTTEST
-    uint32_t flags = kirq_save();
-    int depth = bkl_drop();
-
-    kirq_restore(flags);
-    return depth;
-#else
-    return 0;
-#endif
-}
-
-/** Restore the big-lock depth after a hardware wait. */
-static void rpm_big_take(int depth)
-{
-#ifndef RACH2_HOSTTEST
-    uint32_t flags = kirq_save();
-
-    bkl_take(depth);
-    kirq_restore(flags);
-#else
-    (void)depth;
-#endif
-}
-
 /**
  * Before a sleep, the checks of `sleep_ready`, then Linux's
  * i915_gem_runtime_suspend: every program's GTT map revoked, so that its
  * next access faults and wakes the device, since the aperture is gone in
- * D3hot. Under the big lock; the GEM lock only tried, as the worker runs
- * beside its holders. 0, -EBUSY when the hardware is not ready or another
- * thread holds the GEM lock.
+ * D3hot. The GEM lock is only tried, as the work runs beside its holders. 0,
+ * -EBUSY when the hardware is not ready or another thread holds the GEM
+ * lock.
  */
 static int32_t rpm_prepare(void *owner)
 {
@@ -463,14 +435,12 @@ static int32_t rpm_prepare(void *owner)
  * interrupts off and a handler on another processor finished, as Linux's
  * intel_runtime_pm_disable_interrupts, package C8 allowed, D3hot, every
  * access refused (`hw.asleep`), and the connectors polled. The runtime PM
- * state holds off synchronous getters while the hardware changes without
- * the big lock.
+ * state holds off synchronous getters while the hardware changes.
  */
 static int32_t rpm_suspend(void *owner)
 {
     struct drm_i915_private *i915 = rpm_i915(owner);
     int32_t err;
-    int depth;
 
     if (i915->rpm.faults != i915->rpm.faults_seen) {
         return -EAGAIN;
@@ -485,13 +455,11 @@ static int32_t rpm_suspend(void *owner)
     i915->rpm.refused = NULL;
     i915_irq_suspend(i915);
     i915_irq_sync(i915);
-    depth = rpm_big_drop();
     pc8_enable(i915);
     d3_enter(i915);
     i915->hw.asleep_logged = 0;
     i915->hw.asleep = 1;
     intel_hotplug_suspend(i915);
-    rpm_big_take(depth);
     return 0;
 }
 
@@ -504,17 +472,14 @@ static int32_t rpm_suspend(void *owner)
 static int32_t rpm_resume(void *owner)
 {
     struct drm_i915_private *i915 = rpm_i915(owner);
-    int depth;
 
     i915->hw.asleep = 0;
     if (i915->hw.asleep_accesses != 0 && i915->hw.asleep_logged) {
         klog(KLOG_ERR, "i915", "runtime pm: %u accesses while suspended, the last of 0x%x",
              (unsigned)i915->hw.asleep_accesses, (unsigned)i915->hw.asleep_reg);
     }
-    depth = rpm_big_drop();
     d3_leave(i915);
     pc8_disable(i915);
-    rpm_big_take(depth);
     i915_irq_resume(i915);
     i915_gem_restore_fences(i915);
     intel_hotplug_resume(i915);
@@ -532,8 +497,7 @@ static void rpm_schedule(void *owner, uint32_t ms)
 static const struct pm_runtime_ops i915_rpm_ops = {rpm_prepare, rpm_suspend, rpm_resume,
                                                    rpm_schedule};
 
-/** Start the suspend under the big lock, with the device held by
- * the work. The hardware waits run after dropping the lock. */
+/** Start the suspend, with the device's record held by the work. */
 static void rpm_work(struct drm_work *work)
 {
     pm_runtime_idle(&to_i915(work->dev)->rpm.core);
