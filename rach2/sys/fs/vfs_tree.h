@@ -71,7 +71,7 @@ void vfs_place_put(struct vfs_ref *was);
 struct vfs_mount *vfs_mount_chain(const struct vfs_mount *parent, const void *covered);
 
 /** Give `m` the place `path`, which it takes over, as one step for a walk
- * without the big lock. */
+ * with neither lock. Under the tree lock, or at boot. */
 void vfs_mount_place_set(struct vfs_mount *m, const char *path);
 
 /** The id of the one mount namespace that sees `m`, or -1 for a mount none
