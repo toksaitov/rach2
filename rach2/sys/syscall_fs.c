@@ -9445,7 +9445,8 @@ static int sync_all(const struct vfs_mount *asked)
  * (`filemap_sync_all`), every active mount's `sync` runs and the buffer
  * cache writes its dirty buffers (`vfs_sync_all`), then every dirty page of
  * the disk-backed window goes back via `pc_sync_wait`, which waits for the
- * writes in flight (and does nothing when KRFFS is the RAM module). Like
+ * writes in flight (and does nothing when KRFFS is the RAM module). A mount
+ * whose unmount writes is waited for, and written here if it stays. Like
  * Linux's sync(2), it returns 0 even if a write-back failed; a page whose
  * write failed stays dirty for a later call, a failed flush of the disk's
  * cache is made again by the next sync, and a mount whose device failed a
