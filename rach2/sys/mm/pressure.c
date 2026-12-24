@@ -2018,11 +2018,12 @@ void mem_watch_low(void)
  * what the rule read first. While an earlier victim's pages are still to come
  * back, the choice waits for them (`mem_oom_dying_in`). A victim, or none that
  * may be ended, starts the rule's time again, so that the next waits for
- * another STALL_TICKS. With the free count at the high watermark or above, the
- * shortage the rule read is over, and no victim is chosen; the rule stays
- * held, or swap's armed, for the next reading to judge, as systemd-oomd ends
- * no unit whose memory nothing reclaims: the averages hold a stall for some
- * seconds after its end, and the loads that brought it may have ended already.
+ * another STALL_TICKS. With the free count at the high watermark or above once
+ * the processors' lists are given back, the shortage the rule read is over, and
+ * no victim is chosen; the rule stays held, or swap's armed, for the next
+ * reading to judge, as systemd-oomd ends no unit whose memory nothing reclaims:
+ * the averages hold a stall for some seconds after its end, and the loads that
+ * brought it may have ended already.
  */
 static void stall_act(void)
 {
@@ -2030,6 +2031,9 @@ static void stall_act(void)
 
     if (taken) {
         bkl_enter();
+    }
+    if (stall_due) {
+        (void)paging_lists_drain();
     }
     if (stall_due && frame_free_count() >= wmark_high) {
         stall_due = 0;
@@ -2156,6 +2160,10 @@ static int direct_progress(uint32_t got, uint64_t churn, int tiny)
  * reserve, the caches gave it a few frames a batch for 20 s, which kept its
  * failures at 0 and every program waiting until the rule of a sustained
  * stall chose the runaway.
+ *
+ * The free count leaves out the frames on the processors' lists, so a reclaim
+ * without progress gives those back before it is judged, as Linux's drains
+ * them before it tries the allocation again (mm/page_alloc.c:4522).
  */
 static int direct_reclaim(void)
 {
@@ -2181,6 +2189,9 @@ static int direct_reclaim(void)
     progress = direct_progress(got, churn, tiny);
     if (taken) {
         bkl_exit();
+    }
+    if (!progress && !short_over(frame_free_count())) {
+        (void)paging_lists_drain();
     }
     if (progress || short_over(frame_free_count())) {
         row_end();
