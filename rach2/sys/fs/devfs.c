@@ -232,14 +232,6 @@ static int32_t dev_notty_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
     return -ENOTTY;
 }
 
-/* A device whose open and every call run without the big lock, under locks of
- * its own or none. */
-#define DEV_FREE (FILE_OPS_UNLOCKED | FILE_OPS_POLL_UNLOCKED | FILE_OPS_OPENS_UNLOCKED)
-/* The same for a device whose reads and writes move the description's offset,
- * which each holds for its length (`devfs_fd_moves_offset`). */
-#define DEV_PLACED \
-    (DEV_FREE | FILE_OPS_READS_UNLOCKED | FILE_OPS_WRITES_UNLOCKED | FILE_OPS_ENDS_UNLOCKED)
-
 /*
  * A device of the table: its name under /dev, the major and minor numbers
  * stat reports for it, and the operations an open binds to a descriptor;
@@ -1262,8 +1254,7 @@ static int32_t loopctl_write(fd_entry_t *entry, const char __user *buffer, uint3
  * and what a node says and who holds it is under the lock of the disks' table
  * or of the loop devices. */
 static const struct file_ops loop_ops = {
-    loop_node_read, loop_node_write, dev_poll, loop_node_ioctl, loop_node_close, NULL,
-    NULL,           DEV_PLACED};
+    loop_node_read, loop_node_write, dev_poll, loop_node_ioctl, loop_node_close, NULL, NULL, 0};
 
 /** write of /dev/framefail: the count its first 16 bytes begin with arms
  * the test switch of the frame allocator (`paging_framefail_arm`). Returns
@@ -1294,7 +1285,7 @@ static int32_t framefail_write(fd_entry_t *entry, const char __user *buffer, uin
 }
 
 static const struct file_ops framefail_ops = {
-    dev_eof_read, framefail_write, dev_poll, dev_notty_ioctl, NULL, NULL, NULL, DEV_FREE};
+    dev_eof_read, framefail_write, dev_poll, dev_notty_ioctl, NULL, NULL, NULL, 0};
 
 /** LOOP_CTL_GET_FREE, LOOP_CTL_ADD and LOOP_CTL_REMOVE, which losetup and
  * mount make before they attach a file (`loop_control_ioctl`); -ENOTTY for
@@ -1306,7 +1297,7 @@ static int32_t loopctl_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
 }
 
 static const struct file_ops loopctl_ops = {dev_eof_read, loopctl_write, dev_poll, loopctl_ioctl,
-                                            NULL,         NULL,          NULL,     DEV_FREE};
+                                            NULL,         NULL,          NULL,     0};
 
 /* /dev/mem's size: the physical addresses 32 bits reach; and the first
  * megabyte, which it reaches whoever owns it, firmware's tables among it. */
@@ -1433,23 +1424,22 @@ static int32_t dev_mem_mmap(fd_entry_t *e, struct vma *vma)
     return vm_device_map(vma, &dev_mem_vm_ops, NULL, VM_PROT_UC);
 }
 
-static const struct file_ops mem_ops = {
-    dev_mem_read, dev_mem_write, dev_poll, dev_ioctl,
-    NULL,         dev_mem_mmap,  NULL,     DEV_PLACED | FILE_OPS_MMAP_UNLOCKED};
+static const struct file_ops mem_ops = {dev_mem_read, dev_mem_write, dev_poll, dev_ioctl,
+                                        NULL,         dev_mem_mmap,  NULL,     0};
 
 /* /dev/null, /dev/zero and /dev/full read, write, poll and answer an ioctl
  * from no state but the caller's buffer, and /dev/random and /dev/urandom
- * read the generator under its own lock (lib/krandom.c), so their calls run
- * without the big lock, as Linux's drivers/char/mem.c takes no lock for the
- * first and random.c the generator's alone for the others. */
+ * read the generator under its own lock (lib/krandom.c), as Linux's
+ * drivers/char/mem.c takes no lock for the first and random.c the generator's
+ * alone for the others. */
 static const struct file_ops null_ops = {dev_eof_read, dev_sink_write, dev_poll, dev_notty_ioctl,
-                                         NULL,         NULL,           NULL,     DEV_FREE};
+                                         NULL,         NULL,           NULL,     0};
 static const struct file_ops zero_ops = {dev_zero_read, dev_sink_write, dev_poll, dev_notty_ioctl,
-                                         NULL,          NULL,           NULL,     DEV_FREE};
+                                         NULL,          NULL,           NULL,     0};
 static const struct file_ops full_ops = {dev_zero_read, dev_full_write, dev_poll, dev_notty_ioctl,
-                                         NULL,          NULL,           NULL,     DEV_FREE};
+                                         NULL,          NULL,           NULL,     0};
 static const struct file_ops rand_ops = {dev_rand_read, dev_sink_write, dev_poll, dev_notty_ioctl,
-                                         NULL,          NULL,           NULL,     DEV_FREE};
+                                         NULL,          NULL,           NULL,     0};
 
 /**
  * read of /dev/bootlog: the kernel's records in its ring, from the boot and
@@ -1549,8 +1539,7 @@ static int32_t dev_screenlog_write(fd_entry_t *e, const char __user *buf, uint32
 }
 
 static const struct file_ops screenlog_ops = {
-    dev_screenlog_read, dev_screenlog_write, dev_poll, dev_notty_ioctl, NULL, NULL, NULL,
-    DEV_PLACED};
+    dev_screenlog_read, dev_screenlog_write, dev_poll, dev_notty_ioctl, NULL, NULL, NULL, 0};
 
 /*
  * /dev/rtc0: the CMOS clock, which `hwclock` reads and sets through Linux's
@@ -2088,37 +2077,34 @@ static int32_t dev_rtc_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
 }
 
 static const struct file_ops rtc_ops = {dev_rtc_read, dev_rtc_write, dev_rtc_poll, dev_rtc_ioctl,
-                                        NULL,         NULL,          NULL,         DEV_FREE};
+                                        NULL,         NULL,          NULL,         0};
 
 /* The event devices' operations are evdev.c's, under its locks alone, the
  * mixer's mixer.c's and the audio device's dsp.c's. */
 static const struct file_ops evdev_ops = {evdev_read,  evdev_write, evdev_poll, evdev_ioctl,
-                                          evdev_close, NULL,        NULL,       DEV_FREE};
+                                          evdev_close, NULL,        NULL,       0};
 /* /dev/wsim: the medium of a software radio (wsim(4)). */
 static const struct file_ops wsim_ops = {wsim_read,  wsim_write, wsim_poll, wsim_ioctl,
-                                         wsim_close, NULL,       NULL,      DEV_FREE};
-static const struct file_ops mixer_ops = {NULL, NULL, dev_poll, mixer_ioctl,
-                                          NULL, NULL, NULL,     DEV_FREE};
-/* A poll for input starts the capture, which may sleep, so the table does not
- * say FILE_OPS_POLL_UNLOCKED. */
-static const struct file_ops dsp_ops = {
-    dspdev_read,  dspdev_write, dspdev_poll, dspdev_ioctl,
-    dspdev_close, NULL,         NULL,        FILE_OPS_UNLOCKED | FILE_OPS_OPENS_UNLOCKED};
+                                         wsim_close, NULL,       NULL,      0};
+static const struct file_ops mixer_ops = {NULL, NULL, dev_poll, mixer_ioctl, NULL, NULL, NULL, 0};
+/* A poll for input starts the capture, which may sleep. */
+static const struct file_ops dsp_ops = {dspdev_read,  dspdev_write, dspdev_poll, dspdev_ioctl,
+                                        dspdev_close, NULL,         NULL,        0};
 /* /dev/rfkill's are rfkill.c's. */
 static const struct file_ops rfkill_ops = {rfkill_read,  rfkill_write, rfkill_poll, rfkill_ioctl,
-                                           rfkill_close, NULL,         NULL,        DEV_FREE};
+                                           rfkill_close, NULL,         NULL,        0};
 
 static const struct file_ops grubcore_ops = {
-    dev_grubcore_read, dev_grubcore_write, dev_poll, dev_ioctl, raw_close, NULL, NULL, DEV_PLACED};
+    dev_grubcore_read, dev_grubcore_write, dev_poll, dev_ioctl, raw_close, NULL, NULL, 0};
 static const struct file_ops bootpart_ops = {
-    dev_bootpart_read, dev_bootpart_write, dev_poll, dev_ioctl, raw_close, NULL, NULL, DEV_PLACED};
+    dev_bootpart_read, dev_bootpart_write, dev_poll, dev_ioctl, raw_close, NULL, NULL, 0};
 /* /dev/kmsg's are kmsg.c's. */
 static const struct file_ops kmsg_ops = {kmsg_read,  kmsg_write, kmsg_poll,   kmsg_ioctl,
-                                         kmsg_close, NULL,       kmsg_llseek, DEV_FREE};
+                                         kmsg_close, NULL,       kmsg_llseek, 0};
 static const struct file_ops bootlog_ops = {
-    dev_bootlog_read, dev_sink_write, dev_poll, dev_notty_ioctl, NULL, NULL, NULL, DEV_PLACED};
+    dev_bootlog_read, dev_sink_write, dev_poll, dev_notty_ioctl, NULL, NULL, NULL, 0};
 static const struct file_ops diskwin_ops = {dev_disk_read, dev_disk_write, dev_poll, dev_ioctl,
-                                            raw_close,     NULL,           NULL,     DEV_PLACED};
+                                            raw_close,     NULL,           NULL,     0};
 
 /** Whether `dev` is a raw window a write may reach, for the writer
  * reservation: the whole disks and the two boot windows in every build, the
@@ -2800,23 +2786,6 @@ static int dev_find(const char *name, struct dev_found *f)
     }
     spin_unlock_irqrestore(&reg_lock, f->flags);
     return 0;
-}
-
-int devfs_opens_unlocked(const char *name)
-{
-    const struct devfs_entry *dev = table_find(name);
-    struct dev_found f;
-    int unlocked;
-
-    if (dev) {
-        return !dev->ops || (dev->ops->flags & FILE_OPS_OPENS_UNLOCKED) != 0;
-    }
-    if (!dev_find(name, &f)) {
-        return 0;
-    }
-    unlocked = f.lock == DEV_DISK || !f.dev->ops || (f.dev->ops->flags & FILE_OPS_OPENS_UNLOCKED);
-    dev_found_end(&f);
-    return unlocked;
 }
 
 /** The device number of `major` and `minor` as Linux's new_encode_dev

@@ -57,11 +57,9 @@ static uint32_t root_phase(struct vfs_mount *mnt, void *node, void *handle)
 }
 
 static const struct vfs_ops root_ops = {.phase = root_phase};
-const struct vfs_type vfs_krffs_type = {
-    "krffs", 0, &root_ops, .reads_unlocked = 1, .writes_unlocked = 1, .ends_unlocked = 1};
+const struct vfs_type vfs_krffs_type = {"krffs", 0, &root_ops};
 /* Mounted KRFFS, `mount(2)`'s type, apart from the boot root's. */
-const struct vfs_type vfs_krffs_volume_type = {
-    "krffs", 0, &root_ops, .reads_unlocked = 1, .writes_unlocked = 1, .ends_unlocked = 1};
+const struct vfs_type vfs_krffs_volume_type = {"krffs", 0, &root_ops};
 /* A type that keeps its files in whole blocks, as ext2 does. */
 static const struct vfs_ops block_ops = {0};
 static const struct vfs_type block_type = {"ext2", 0, &block_ops};

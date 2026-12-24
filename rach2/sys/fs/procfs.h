@@ -423,11 +423,6 @@ uint32_t procfs_ino_busdir(void);
  * /sys, which fstat and fstatfs report as sysfs's. */
 int procfs_fd_is_sys(struct fd_entry *e);
 
-/** Whether `e` is of type FD_TYPE_PROC, an fstat of which takes no lock: its
- * inode number, mode and owner are words of the open's record and of tables
- * that are constant or have a lock of their own. */
-int procfs_fd_stat_unlocked(const struct fd_entry *e);
-
 /** The inode of the /sys directory `node`, with its device `key`, when
  * `file` is 0, and of its attribute `file` - 1 when `file` is positive; a
  * PCI function or a USB device has its uevent as `file` 1 and its link as

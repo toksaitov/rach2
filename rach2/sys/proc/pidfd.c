@@ -166,9 +166,8 @@ static void pidfd_close(fd_entry_t *e)
     e->priv = NULL;
 }
 
-static const struct file_ops pidfd_ops = {
-    pidfd_read,  pidfd_write, pidfd_poll, NULL,
-    pidfd_close, NULL,        NULL,       FILE_OPS_UNLOCKED | FILE_OPS_POLL_UNLOCKED};
+static const struct file_ops pidfd_ops = {pidfd_read,  pidfd_write, pidfd_poll, NULL,
+                                          pidfd_close, NULL,        NULL,       0};
 
 struct pidfd *pidfd_new(process_t *p, int thread)
 {

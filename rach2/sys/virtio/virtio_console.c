@@ -1755,15 +1755,8 @@ static void vcon_vport_close(fd_entry_t *e)
     }
 }
 
-static const struct file_ops vcon_vport_ops = {vcon_vport_read,
-                                               vcon_vport_write,
-                                               vcon_vport_poll,
-                                               NULL,
-                                               vcon_vport_close,
-                                               NULL,
-                                               NULL,
-                                               FILE_OPS_UNLOCKED | FILE_OPS_POLL_UNLOCKED |
-                                                   FILE_OPS_OPENS_UNLOCKED};
+static const struct file_ops vcon_vport_ops = {
+    vcon_vport_read, vcon_vport_write, vcon_vport_poll, NULL, vcon_vport_close, NULL, NULL, 0};
 
 /**
  * The open of a vport's node, as Linux's port_fops_open: -ENXIO for a

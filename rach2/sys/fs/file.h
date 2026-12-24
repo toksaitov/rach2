@@ -20,8 +20,11 @@ struct vma;
  * Any operation may be NULL: a read or write then fails with EBADF, an ioctl
  * with ENOTTY, a poll falls back to the dispatch on the type, and a close
  * has nothing to release; an mmap fails with ENODEV. The seek calls try
- * `llseek`
- * before dispatching on the descriptor type (sys/fs/Readme.md).
+ * `llseek` before dispatching on the descriptor type (sys/fs/Readme.md).
+ *
+ * The caller holds no lock: every operation may run on any processor beside
+ * any other of the same object, so each takes the locks of what it uses, as
+ * Linux's file operations do.
  */
 struct file_ops {
     /* Read up to count bytes into the user buffer; bytes read (>=0) or
@@ -56,32 +59,9 @@ struct file_ops {
      * -EINVAL for a negative result or an unknown `whence`, -ESPIPE for an
      * object with no position. */
     int64_t (*llseek)(fd_entry_t *e, int64_t offset, int whence);
-    /* FILE_OPS_* below; 0 for a table that leaves them out. */
+    /* FILE_OPS_POSITIONED or 0. */
     uint32_t flags;
 };
-
-/*
- * The operations are called without the big lock: `read`, `write`, `poll`,
- * `ioctl`, `close` and `llseek` of a descriptor of this table run on any
- * processor beside any other call, under the object's own locks, and so
- * does the release of its last descriptor when its description names no
- * file. The system calls take the big lock around them for every table
- * without it (`file_ops_lock`); an ioctl and a seek use the flag alone, even
- * when the description retains the inode of a device or of a file of debugfs
- * (`file_ioctl_unlocked`, `file_seek_unlocked`). Linux's `unlocked_ioctl` once
- * replaced `ioctl` under the BKL one driver at a time.
- */
-#define FILE_OPS_UNLOCKED 1u
-
-/*
- * The `poll` operation alone is called without the big lock, the others
- * with it: it names its queue and reads the object's state without the
- * lock, each word once, or under a spinlock of the object's, and takes no
- * sleeping lock, as Linux's pipe_poll and eventfd_poll read their state
- * after poll_wait (fs/pipe.c:656-705, fs/eventfd.c:118-174). poll, ppoll,
- * select and epoll_wait then scan the descriptor without the big lock.
- */
-#define FILE_OPS_POLL_UNLOCKED 2u
 
 /*
  * The `read` and `write` operations work at the description's offset and
@@ -91,57 +71,7 @@ struct file_ops {
  * An object without the flag that has no other way to an offset is a
  * stream, which pread64 refuses with ESPIPE.
  */
-#define FILE_OPS_POSITIONED 4u
-
-/*
- * The `mmap` operation is called without the big lock, and takes it itself
- * for a device that needs it: it finds its object and gives the region a
- * reference to it under the object's own locks, as Linux's file operations'
- * mmap runs under the caller's mmap_lock alone. Its descriptors are a node
- * of /dev or an anonymous object, whose names need no lock
- * (`procfs_object_path`).
- */
-#define FILE_OPS_MMAP_UNLOCKED 8u
-
-/*
- * The `close` operation alone is called without the big lock, the others
- * with it, and takes it itself for a step that needs it: an open file of
- * /proc or /sys frees a record and a text of its own, which nothing else
- * reaches once its last descriptor has gone.
- */
-#define FILE_OPS_ENDS_UNLOCKED 16u
-
-/*
- * The `read` operation is called without the big lock, by read, readv and
- * pread64, and `ioctl` with it: a file of /proc or /sys makes its text under
- * the lock of its own record. The description is held across a read that moves
- * its offset, as for every object with an offset.
- */
-#define FILE_OPS_READS_UNLOCKED 32u
-
-/*
- * The `write` operation is called without the big lock, by write, writev and
- * pwrite64, and takes it itself where its data needs it, as a file of
- * /proc/sys does (`procfs_sysctl_write`).
- */
-#define FILE_OPS_WRITES_UNLOCKED 64u
-
-/*
- * The open of a device of /dev with this table is made without the big lock:
- * the `open` of a node that a driver registers (`struct devfs_node`) takes its
- * references under the driver's own locks, and the node's withdrawal waits for
- * it; that of a device of the built-in table (`devfs_open_state`) has locks of
- * its own or keeps nothing.
- */
-#define FILE_OPS_OPENS_UNLOCKED 128u
-
-/** Whether a poll of `e` may run without the big lock, as that of every open
- * descriptor may. */
-int file_poll_unlocked(const fd_entry_t *e);
-
-/** Whether `e` is the console or its ioctl dispatcher sets FILE_OPS_UNLOCKED. A
- * held device node's retained inode and offset need no lock for an ioctl. */
-int file_ioctl_unlocked(const fd_entry_t *e);
+#define FILE_OPS_POSITIONED 1u
 
 /** Whether `entry` is a file or a directory, /proc's, /sys's and /dev's
  * directories among them, whose type has no request of its own, and `request`

@@ -693,15 +693,14 @@ static void forcewake_user_close(fd_entry_t *e)
     e->priv = NULL;
 }
 
-static const struct file_ops forcewake_user_ops = {
-    NULL, NULL, NULL, NULL, forcewake_user_close, NULL, NULL, DEBUGFS_OPS_UNLOCKED};
+static const struct file_ops forcewake_user_ops = {NULL, NULL, NULL, NULL, forcewake_user_close,
+                                                   NULL, NULL, 0};
 
-static const struct file_ops error_state_ops = {state_read,   error_state_write,   NULL,
-                                                NULL,         state_close,         NULL,
-                                                state_llseek, DEBUGFS_OPS_UNLOCKED};
+static const struct file_ops error_state_ops = {
+    state_read, error_state_write, NULL, NULL, state_close, NULL, state_llseek, 0};
 
 static const struct file_ops gpu_info_ops = {state_read,  NULL, NULL,         NULL,
-                                             state_close, NULL, state_llseek, DEBUGFS_OPS_UNLOCKED};
+                                             state_close, NULL, state_llseek, 0};
 
 /**
  * Open i915_error_state or, with `fresh`, i915_gpu_info: the text of the
@@ -1679,8 +1678,8 @@ static int32_t fifo_underrun_status_open(fd_entry_t *e, int flags)
     return display_status_open(e, I915_STATUS_FIFO);
 }
 
-static const struct file_ops display_status_ops = {
-    state_read, NULL, NULL, NULL, state_close, NULL, state_llseek, DEBUGFS_OPS_UNLOCKED};
+static const struct file_ops display_status_ops = {state_read,  NULL, NULL,         NULL,
+                                                   state_close, NULL, state_llseek, 0};
 
 /** Register the read-only display snapshots under the DRM device. */
 static int32_t display_status_register(struct drm_i915_private *i915, char *path, uint32_t cap)

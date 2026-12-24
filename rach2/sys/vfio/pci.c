@@ -49,9 +49,8 @@ static int32_t device_mmap(fd_entry_t *e, struct vma *vma);
 static int64_t device_llseek(fd_entry_t *e, int64_t offset, int whence);
 static void device_release(struct vfio_device *d);
 
-static const struct file_ops device_ops = {
-    device_read,  device_write, NULL,          device_ioctl,
-    device_close, device_mmap,  device_llseek, FILE_OPS_UNLOCKED | FILE_OPS_MMAP_UNLOCKED};
+static const struct file_ops device_ops = {device_read,  device_write, NULL,          device_ioctl,
+                                           device_close, device_mmap,  device_llseek, 0};
 
 int vfio_device_file_is_valid(const struct fd_entry *e)
 {

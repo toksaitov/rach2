@@ -170,8 +170,7 @@ static struct spinlock ep_files_lock = SPINLOCK_INIT_NAMED("ep_files_lock");
 static short epoll_poll(fd_entry_t *e, short events, struct wait_queue **wq);
 static void epoll_close(fd_entry_t *e);
 
-static const struct file_ops epoll_ops = {NULL,        NULL, epoll_poll, NULL,
-                                          epoll_close, NULL, NULL,       FILE_OPS_UNLOCKED};
+static const struct file_ops epoll_ops = {NULL, NULL, epoll_poll, NULL, epoll_close, NULL, NULL, 0};
 
 /** Whether the descriptor `e` is an epoll set. */
 static int is_set(const fd_entry_t *e)
