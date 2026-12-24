@@ -1016,11 +1016,23 @@ struct buffer_wait {
                  * readers too; clear for a write-out */
 };
 
-/** The turn `b`'s queue has come to, or NULL with none asked for;
- * `cache_spin` is held. */
+/** The turn `b`'s queue has come to, or NULL with none asked for at the block
+ * `b` has now: a turn left from an earlier block of the buffer is passed over,
+ * so that it keeps nobody from this one. `cache_spin` is held. */
 static struct buffer_wait *turn_first(const struct bbuf *b)
 {
-    return b->turns ? b->turns->next : 0;
+    struct buffer_wait *turn = b->turns;
+
+    if (!turn) {
+        return 0;
+    }
+    do {
+        turn = turn->next;
+        if (turn->dev == b->dev && turn->blk == b->blk) {
+            return turn;
+        }
+    } while (turn != b->turns);
+    return 0;
 }
 
 /** Whether the turn at `b` is another process's; `cache_spin` is held. */
@@ -1303,7 +1315,10 @@ static void wait_unheld(struct bbuf *b, uint32_t flags)
  * its buffer for another block, and neither a write-out nor, while one holds
  * the block, a reader: a block is written once for each time it went dirty,
  * and nobody dirties it meanwhile. What is written, and in which order, is
- * decided as without the turn.
+ * decided as without the turn. A turn is at a block and not at its buffer,
+ * which its owner's own miss may give another block meanwhile, as a write
+ * through a loop device does, or a device that goes may empty: such a turn
+ * keeps nobody out (`turn_first`).
  *
  * What a block waits for (`way_to`) may be changed as fast as it is written,
  * too: an `after` waits for a table block, which others give new blocks to name

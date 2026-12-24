@@ -1162,6 +1162,66 @@ static void rival_way_row(int after)
     bcache_sync_last(&disk, 0, 0, 0);
 }
 
+/**
+ * Leave the caller's turn at a block it wrote, and have its own miss take the
+ * buffer for another block. The turn must keep nobody from the new block, which
+ * another process looks for without a wait, since a turn that did would make it
+ * wait for an owner that knows nothing of it.
+ */
+static void left_turn_row(void)
+{
+    process_t *was = thread_proc;
+    struct buffer_wait turn;
+    struct bbuf *b, *left;
+    uint32_t flags, written = 0;
+    unsigned i;
+
+    CHECK(bcache_invalidate(&disk) == 0, "the left turn starts with no disk buffers");
+    (void)bcache_shrink(100000, 0, &written);
+    bcache_set_limit(BCACHE_MIN_BUFFERS);
+    left = bcache_get_blank(&disk, 20);
+    CHECK(left != 0, "the turn's owner gets its block");
+    if (!left) {
+        return;
+    }
+    bcache_dirty(left);
+    bcache_release(left);
+    wb_take();
+    flags = cache_lock();
+    turn_ask(&turn, left, 0);
+    cache_unlock(flags);
+    CHECK(write_one(left, 0) == 0 && !left->dirty, "the owner writes its block");
+    wb_give();
+    for (i = 1; i < bcache_capacity(); i++) {
+        b = bcache_get_blank(&disk, 100 + i);
+        CHECK(b != 0, "the left turn's row fills the cache");
+        if (b) {
+            bcache_release(b);
+        }
+    }
+    b = bcache_get_blank(&disk, 30);
+    CHECK(b == left && b->blk == 30, "the owner's miss takes the buffer with its turn");
+    if (b) {
+        bcache_release(b);
+    }
+    rival.pid = 60;
+    thread_proc = &rival;
+    i = bcache_busy(&disk, 30) != 0;
+    CHECK(!i, "a turn left at an earlier block keeps nobody from the buffer's new one");
+    if (!i) {
+        b = bcache_get(&disk, 30);
+        CHECK(b == left, "and another process has the new block at once");
+        if (b) {
+            bcache_release(b);
+        }
+    }
+    thread_proc = was;
+    turn_end(&turn);
+    CHECK(left->turns == 0 && left->waiters == 0, "the turn's end leaves the buffer as it was");
+    printf("bcache_lock_hosttest: left turn: the new block %s\n", i ? "barred" : "free");
+    bcache_set_limit(48);
+}
+
 int main(void)
 {
     static const int dirty_and_sync[6] = {ROLE_WRITER, ROLE_WRITER, ROLE_WRITER,
@@ -1191,6 +1251,7 @@ int main(void)
     rival_row(2);
     rival_way_row(0);
     rival_way_row(1);
+    left_turn_row();
     CHECK(bcache_invalidate(&disk) == 0, "the rival's rows leave no disk buffers");
     __builtin_memset(image, 0, sizeof(image));
     bcache_sync_last(&disk, yield_last, 0, 0);
