@@ -1,0 +1,31 @@
+#!/bin/busybox sh
+# guest-init: /init of the guest that trial.sh gives the graphics card to. It
+# prints the ids and the class of the function at 00:02.0 and one register of
+# its first BAR, then `GPUTRIAL OK` when that register answered, and powers off.
+#
+# trial.reg=OFFSET on the kernel's line names the register, 0 without it. A
+# function that is gone reads all ones, and one that is off zero.
+b=/bin/busybox
+$b mount -t proc proc /proc
+$b mount -t sysfs sysfs /sys
+$b mount -t devtmpfs devtmpfs /dev
+reg=$($b sed -n 's/.*trial\.reg=\([^ ]*\).*/\1/p' /proc/cmdline)
+d=/sys/bus/pci/devices/0000:00:02.0
+if [ -d "$d" ]; then
+    echo "guest: function: vendor $($b cat $d/vendor), device $($b cat $d/device), class $($b cat $d/class)"
+    # The first line of `resource` is BAR 0: its start, its end and its flags.
+    set -- $($b head -n 1 $d/resource)
+    if [ $(($3 & 0x200)) != 0 ] && echo 1 > $d/enable; then
+        value=$($b devmem "$($b printf '0x%x' $(($1 + ${reg:-0})))" 32)
+        echo "guest: register: ${reg:-0} of the BAR at $1 reads $value"
+        case $value in
+            '' | 0x00000000 | 0xFFFFFFFF) ;;
+            *) echo 'GPUTRIAL OK' ;;
+        esac
+    else
+        echo "guest: register: no memory BAR: $*"
+    fi
+else
+    echo 'guest: function: none at 00:02.0'
+fi
+$b poweroff -f
