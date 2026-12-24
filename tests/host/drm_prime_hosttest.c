@@ -318,53 +318,6 @@ uintptr_t shmem_map_page(struct shmem *sh, uint32_t page)
     return 0;
 }
 
-/** Pin a page for udmabuf, with a reference of the pin's. */
-int frame_pin(uintptr_t phys)
-{
-    unsigned i;
-    for (i = 0; i < 64; i++) {
-        if (frames[i].phys == phys) {
-            frames[i].refs++;
-            pins++;
-            return 0;
-        }
-    }
-    CHECK(0, "pin known frame");
-    return -1;
-}
-
-/** Take a pin back, with its reference. */
-void frame_unpin(uintptr_t phys)
-{
-    pins--;
-    (void)frame_unref(phys);
-}
-
-/** Nothing: the model's pages need no lock. */
-void shmem_init(struct shmem *sh)
-{
-    (void)sh;
-}
-
-/** The size, which nothing changes beside the reader here. */
-uint64_t shmem_size(const struct shmem *sh)
-{
-    return sh->size;
-}
-
-/** Count a writable mapping, which no seal of the model refuses. */
-int shmem_map_writable(struct shmem *sh)
-{
-    sh->writable++;
-    return 0;
-}
-
-/** Take the count of `shmem_map_writable` back. */
-void shmem_unmap_writable(struct shmem *sh)
-{
-    sh->writable--;
-}
-
 /** Release shmem's pages; an udmabuf pin can keep their bytes alive. */
 void shmem_free(struct shmem *sh)
 {

@@ -346,13 +346,7 @@ void shmem_init(struct shmem *sh)
 /** The frame of a page: an address inside the host buffer, as a number. */
 uintptr_t shmem_resident(struct shmem *sh, uint32_t pgoff)
 {
-    (void)sh;
-}
-
-/** The frame of a page: an address inside the host buffer, as a number. */
-uintptr_t shmem_resident(struct shmem *sh, uint32_t pgoff)
-{
-    uint8_t *b = shm_bytes(sh, 0);
+    uint8_t *b = shm_bytes((struct shmem *)(uintptr_t)sh, 0);
 
     return b ? (uintptr_t)(b + ((uintptr_t)pgoff << PAGE_SHIFT)) : 0;
 }
