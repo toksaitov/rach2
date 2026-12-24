@@ -589,6 +589,7 @@ struct reg_slot {
     struct devfs_entry entry; /* first, so an entry pointer is the slot */
     char name[DEVFS_NODE_NAME_MAX];
     struct devfs_node *node;
+    int alias;             /* the node's `alias`, kept for a walk with no lock */
     struct reg_slot *next; /* the slot made after this one, or NULL */
     int index;             /* the slot's place in the list, from 0 */
 };
@@ -2385,9 +2386,7 @@ void devfs_each_char(void (*fn)(const char *name, uint32_t major, uint32_t minor
         }
     }
     for (slot = reg_head; slot; slot = slot->next) {
-        const struct devfs_node *node = slot->node;
-
-        if (node && !node->alias) {
+        if (devfs_entry_present(&slot->entry) && !slot->alias) {
             fn(slot->name, slot->entry.major, slot->entry.minor, arg);
         }
     }
@@ -3072,8 +3071,7 @@ const char *devfs_name_of(int block, uint32_t rdev)
     for (slot = block ? NULL : reg_head; slot; slot = slot->next) {
         const struct devfs_entry *dev = &slot->entry;
 
-        if (devfs_entry_present(dev) && !slot->node->alias &&
-            devno(dev->major, dev->minor) == rdev) {
+        if (devfs_entry_present(dev) && !slot->alias && devno(dev->major, dev->minor) == rdev) {
             return slot->name;
         }
     }
@@ -3368,6 +3366,7 @@ int32_t devfs_node_register(struct devfs_node *node)
     slot->entry.lseek_zero = 0;
     slot->entry.mode = (uint16_t)(node->mode & 0777u);
     slot->entry.ops = node->ops;
+    slot->alias = node->alias;
     slot->node = node;
     reg_slot_free--;
     owned_drop(&slot->entry);

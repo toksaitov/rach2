@@ -9,7 +9,7 @@
  * host-deps: rach2/sys/cmdline.c rach2/sys/lib/kstring.c
  * host-deps: rach2/sys/lib/kstd.c
  * host-deps: rach2/sys/lib/kctypes.c rach2/sys/proc/suspend.c
- * host-deps: tests/host/compat/atomic_host.c
+ * host-deps: tests/host/compat/atomic_host.c tests/host/compat/mutex_none.c
  */
 #include "ath9k_model.h"
 #include "network/wireless/wiphy.h"

@@ -10,6 +10,7 @@
 #include "../lib/spinlock.h"
 #include "../mm/kheap.h"
 #include "../network/socket/netlink.h"
+#include "../proc/mutex.h"
 #include "../proc/smp.h"
 #include "../proc/wait_queue.h"
 #include "synthfs.h"
@@ -92,9 +93,19 @@ static struct pci_bound pci_bounds[SYSFS_PCI_BOUND_MAX];
  * from ACTION to SEQNUM; its header, ACTION@DEVPATH, is apart. */
 #define UEVENT_MAX 2048u
 
-/* The number of the last uevent sent, a word that changes under the big lock,
- * under which uevents are sent, so that they go out in its order. */
+/* The number of the last uevent sent, and the mutex it changes under, held to
+ * the end of the uevent's sending, so that they go out in its order, as with
+ * Linux's `uevent_sock_mutex`. */
 static uint32_t uevent_seqnum;
+static struct mutex uevent_mutex = {0,
+                                    -1,
+                                    0,
+                                    {0}
+#ifdef RACH2_LOCKDEP
+                                    ,
+                                    LOCKDEP_MAP_STATIC("uevent_mutex")
+#endif
+};
 
 /** The entry of `handle`, or NULL when it is gone or never was. This and the
  * helpers below it run under `table_lock`. */
@@ -1178,17 +1189,17 @@ int32_t sysfs_uevent_path(const char *path, const char *subsystem, const char *a
     if (vars) {
         ue_lines(&m, vars, vars_len);
     }
+    mutex_lock(&uevent_mutex);
     ue_str(&m, "SEQNUM=");
     ue_u32(&m, uevent_seqnum + 1);
     ue_put(&m, "", 1);
-    if (m.full) {
-        kfree(m.buf);
-        return -E2BIG;
+    if (!m.full) {
+        uevent_seqnum++;
+        netlink_uevent((const uint8_t *)m.buf, m.len);
     }
-    uevent_seqnum++;
-    netlink_uevent((const uint8_t *)m.buf, m.len);
+    mutex_unlock(&uevent_mutex);
     kfree(m.buf);
-    return 0;
+    return m.full ? -E2BIG : 0;
 }
 
 int32_t sysfs_uevent(int dir, const char *action, const char *env)
