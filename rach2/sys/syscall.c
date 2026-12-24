@@ -3668,14 +3668,25 @@ static uint32_t syslog_unread(void)
     return n;
 }
 
-/** `klog_read_from` under `syslog_lock`, for `at` the shared reader's place:
- * of two readers at once each takes other bytes. */
-static uint32_t syslog_take(char *buf, uint32_t cap, uint32_t *at)
+/** `klog_read_from` under `syslog_lock`, for `at` the shared reader's place,
+ * and only up to the last record that ends in the `cap` bytes, so that of two
+ * readers at once each takes other records, whole ones, as Linux's
+ * syslog_print. The part of a record that is longer than `cap` is given, or
+ * with `whole` nothing. */
+static uint32_t syslog_take(char *buf, uint32_t cap, uint32_t *at, int whole)
 {
-    uint32_t n;
+    uint32_t n, end;
 
     mutex_lock(&syslog_lock);
     n = klog_read_from(buf, cap, at);
+    if (n == cap) {
+        for (end = n; end > 0 && buf[end - 1] != '\n'; end--) {
+        }
+        if (end > 0 || whole) {
+            *at -= n - end;
+            n = end;
+        }
+    }
     mutex_unlock(&syslog_lock);
     return n;
 }
@@ -3683,18 +3694,20 @@ static uint32_t syslog_take(char *buf, uint32_t cap, uint32_t *at)
 /**
  * Copy the ring from the byte `*at` to the caller's `ubuf`, at most `len`
  * bytes, moving `*at` past what was copied, through a buffer on the stack so
- * the ring is never held across the copy. Returns the bytes copied, or
- * -EFAULT when none could be.
+ * the ring is never held across the copy. A record that no longer fits after
+ * others is left. Returns the bytes copied, or -EFAULT when none could be.
  */
 static int32_t syslog_copy(char __user *ubuf, uint32_t len, uint32_t *at)
 {
     char chunk[256];
-    uint32_t done = 0, n;
+    uint32_t done = 0, n, cap;
 
-    while (
-        done < len &&
-        (n = syslog_take(chunk, len - done < sizeof(chunk) ? len - done : (uint32_t)sizeof(chunk),
-                         at)) > 0) {
+    while (done < len) {
+        cap = len - done < sizeof(chunk) ? len - done : (uint32_t)sizeof(chunk);
+        n = syslog_take(chunk, cap, at, done > 0 && cap < sizeof(chunk));
+        if (n == 0) {
+            break;
+        }
         if (copy_to_user(ubuf + done, chunk, n) != 0) {
             return done > 0 ? (int32_t)done : -EFAULT;
         }
