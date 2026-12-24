@@ -1674,8 +1674,10 @@ static void pts_close(fd_entry_t *e)
 }
 
 static const struct file_ops pts_ops = {
-    pts_read,  pts_write, pts_poll, NULL,
-    pts_close, NULL,      NULL,     FILE_OPS_UNLOCKED | FILE_OPS_POLL_UNLOCKED};
+    pts_read,  pts_write,
+    pts_poll,  NULL,
+    pts_close, NULL,
+    NULL,      FILE_OPS_UNLOCKED | FILE_OPS_POLL_UNLOCKED | FILE_OPS_OPENS_UNLOCKED};
 
 /* open paths */
 
