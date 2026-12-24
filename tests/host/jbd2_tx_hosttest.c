@@ -1027,6 +1027,16 @@ static void drop_all(void)
 static struct ext2_mount em;
 static struct ext2_tx tx;
 
+/* The block of that mount that is its inode table, or 0 for none. */
+static uint32_t table;
+
+/** The driver's look whether a pointer may name block `b`. */
+int ext2_data_block_ok(const struct ext2_mount *m, uint32_t b)
+{
+    (void)m;
+    return b != 0 && b != table && b < BLOCKS;
+}
+
 /** Ask for `blocks` and `revokes` in the driver's handle: the answer must be
  * `want`, and the handle then have them, or stay as it was with `want`
  * negative. */
@@ -1127,6 +1137,30 @@ static void again_fault_row(void)
     closed_look("an abort");
     CHECK(ext2_tx_forget(&em, 1) == -EIO, "a change after it");
     drop_all();
+}
+
+/** The release of a removed directory whose damaged pointer names a block of
+ * the inode table, or none of the volume's: the table keeps what other files
+ * have changed there, in the log and in this handle, and gets no revoke. */
+static void damaged_row(void)
+{
+    row = "damaged";
+    begin(1024, 4096, 40, 8);
+    table = 2;
+    change_one(table);
+    CHECK(commit(), "nothing to commit");
+    ext2_start(&tx, 4, 2);
+    CHECK(change(&tx.handle, table, 0) == 0, "a change refused");
+    CHECK(ext2_tx_forget(&em, table) == 0, "a table's number fails the release");
+    CHECK(ext2_tx_forget(&em, BLOCKS) == 0, "a number past the end fails the release");
+    CHECK(ext2_tx_forget(&em, (ext2_blk_t)1 << 32) == -EFBIG, "a number past 32 bits");
+    CHECK(tx.handle.revokes == 2 && J.running->nrevokes == 0, "a revoke of it");
+    CHECK(ext2_tx_forget(&em, 5) == 0 && J.running->nrevokes == 1, "a good number not forgotten");
+    live.use[5] = FREE;
+    free_tid[5] = J.running->tid;
+    ext2_tx_end(&tx);
+    end();
+    table = 0;
 }
 
 /** An abort with a handle open, one transaction in the log and one that
@@ -1515,6 +1549,7 @@ int main(int argc, char **argv)
         reserve_row();
         again_row();
         again_fault_row();
+        damaged_row();
         abort_row();
         leave_row();
         memory_row();
