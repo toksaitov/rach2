@@ -246,33 +246,39 @@ struct filemap {
  * first, which a system call walks to ask whether a file is mapped
  * (`filemap_holds`, `filemap_memory_shared_writable`). A mapping leaves it
  * through its own link (`pprev`) without a walk, as Linux takes a region off
- * its file's i_mmap tree without a search, since an exit releases each of
- * its mappings in one hold of the big lock. Under the big lock. */
+ * its file's i_mmap tree without a search. Under `maps_lock`, a spinlock
+ * under which nothing is taken. */
 static struct filemap *maps;
+static struct spinlock maps_lock = SPINLOCK_INIT_NAMED("filemap.maps");
 
-/** Put `m` at the head of `maps`, under the big lock. */
+/** Put `m` at the head of `maps`. */
 static void maps_add(struct filemap *m)
 {
+    uint32_t flags = spin_lock_irqsave(&maps_lock);
+
     m->next = maps;
     if (maps) {
         maps->pprev = &m->next;
     }
     maps = m;
     m->pprev = &maps;
+    spin_unlock_irqrestore(&maps_lock, flags);
 }
 
-/** Take `m` off `maps`, if it is on it, under the big lock. */
+/** Take `m` off `maps`, if it is on it. */
 static void maps_del(struct filemap *m)
 {
-    if (!m->pprev) {
-        return;
+    uint32_t flags = spin_lock_irqsave(&maps_lock);
+
+    if (m->pprev) {
+        *m->pprev = m->next;
+        if (m->next) {
+            m->next->pprev = m->pprev;
+        }
+        m->next = NULL;
+        m->pprev = NULL;
     }
-    *m->pprev = m->next;
-    if (m->next) {
-        m->next->pprev = m->pprev;
-    }
-    m->next = NULL;
-    m->pprev = NULL;
+    spin_unlock_irqrestore(&maps_lock, flags);
 }
 
 /* The disk files shared mappings hold pages of, in buckets by inode
@@ -2002,6 +2008,8 @@ int filemap_memory_shared_writable(const struct vfs_mount *mnt, void *node)
     const struct shmem *sh;
     const struct filemap *m;
     struct vfs_ref real;
+    uint32_t flags;
+    int held = 0;
 
     if (overlay_shown(mnt, node, &real)) {
         mnt = real.mnt;
@@ -2013,12 +2021,12 @@ int filemap_memory_shared_writable(const struct vfs_mount *mnt, void *node)
     if (tmpfs_seals(node) & TMPFS_SEAL_SHRINK) {
         return 1;
     }
-    for (m = maps; m; m = m->next) {
-        if (m->sh == sh && m->shared && (m->entry.flags & FD_FLAG_WRITE)) {
-            return 1;
-        }
+    flags = spin_lock_irqsave(&maps_lock);
+    for (m = maps; m && !held; m = m->next) {
+        held = m->sh == sh && m->shared && (m->entry.flags & FD_FLAG_WRITE);
     }
-    return 0;
+    spin_unlock_irqrestore(&maps_lock, flags);
+    return held;
 }
 
 int filemap_disk_stores(const struct vfs_mount *mnt, uint64_t ino)
@@ -2479,11 +2487,12 @@ void filemap_shmem_cut(struct shmem *sh, uint32_t first)
 int filemap_holds(const void *node)
 {
     const struct filemap *m;
+    uint32_t flags = spin_lock_irqsave(&maps_lock);
+    int held = 0;
 
-    for (m = maps; m; m = m->next) {
-        if (node && filemap_node(m) == node) {
-            return 1;
-        }
+    for (m = maps; m && node && !held; m = m->next) {
+        held = filemap_node(m) == node;
     }
-    return 0;
+    spin_unlock_irqrestore(&maps_lock, flags);
+    return held;
 }
