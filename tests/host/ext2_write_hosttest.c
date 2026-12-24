@@ -3,7 +3,6 @@
  * volume with a journal (rach2/sys/fs/ext2_file.c, ext2_sync.c and ext2_map.c),
  * under the ext2 driver and the buffer cache, on volumes of ext3 that the
  * host's mke2fs makes.
- *
  * host-tools: mke2fs e2fsck
  * host-deps: tests/host/compat/command_host.c tests/host/compat/fixdir_host.c
  * host-deps: tools/etude/capture.c tools/etude/posix/exec.c
@@ -49,8 +48,9 @@
  * file that was synced is there as it was written, and `e2fsck` finds nothing
  * wrong with the volume but orphans that a cut left.
  *
- * The groups run alone with --NAME-only: life, beside, fault, full, sync, place
- * and stop. The test includes no hosted header, as ext2_hosttest.c does not.
+ * The groups run alone with --NAME-only: life, beside, shared, uncut, fault,
+ * full, wide, sync, place and stop. The test includes no hosted header, as
+ * ext2_hosttest.c does not.
  */
 #include "../../rach2/sys/fs/ext2_internal.h"
 #include "../../rach2/sys/fs/jbd2.h"
@@ -240,6 +240,7 @@ static uint64_t disk_bytes;
 static uint8_t unflushed[1 << 14];
 static long writes, flushes;
 static int free_unread; /* a read with a sector that still holds OLD fails */
+static int unread;      /* every read fails */
 
 #define OLD 0xEE
 
@@ -249,7 +250,7 @@ static int disk_read(block_device_t *d, uint64_t lba, uint32_t count, void *buf)
     uint32_t i;
 
     (void)d;
-    if ((lba + count) * 512 > disk_bytes) {
+    if (unread || (lba + count) * 512 > disk_bytes) {
         return -EIO;
     }
     for (i = 0; free_unread && i < count; i++) {
@@ -457,9 +458,11 @@ static struct jbd2 journal;
 static struct jbd2_tx running_tx, closed_tx;
 
 static long handles, commits, waits;
-static int lacked;            /* blocks changed without room or a handle */
-static uint32_t widest;       /* the most blocks one handle changed */
-static int more_says;         /* `ext2_tx_more`: 0 yes, 1 no, 2 each by turns */
+static int lacked;      /* blocks changed without room or a handle */
+static uint32_t widest; /* the most blocks one handle changed */
+/* What `ext2_tx_more` answers: 0 yes, 1 no, 2 each by turns; and but for 0
+ * `ext2_tx_room` ends the handle and opens the next. */
+static int more_says;
 static int commit_each;       /* a commit after so many handles, 0 for none */
 static int sound_each;        /* e2fsck after so many commits, 0 for none */
 static void (*between)(void); /* the row's work inside a commit, before the data */
@@ -606,6 +609,9 @@ int ext2_tx_begin(struct ext2_mount *m, struct ext2_tx *t, uint32_t blocks, uint
     if (journal.error) {
         return journal.error;
     }
+    if (h.depth == 0 && running_tx.nblocks > bcache_journal_share() / 2) {
+        commit_judged();
+    }
     if (h.depth++ == 0) {
         h.room = blocks;
         h.used = 0;
@@ -634,9 +640,17 @@ int ext2_tx_more(struct ext2_mount *m, uint32_t blocks, uint32_t revokes)
 int ext2_tx_room(struct ext2_mount *m, uint32_t blocks, uint32_t revokes)
 {
     (void)revokes;
-    if (m->journal && h.room - h.used < blocks) {
-        h.room = h.used + blocks;
+    if (!m->journal || h.room - h.used >= blocks) {
+        return 0;
     }
+    if (more_says && h.depth == 1) {
+        h.depth = 0;
+        handle_end();
+        h.depth = 1;
+        h.room = blocks;
+        return journal.error ? journal.error : 1;
+    }
+    h.room = h.used + blocks;
     return 0;
 }
 
@@ -941,12 +955,12 @@ static void free_fill(uint8_t *v)
     }
 }
 
-/** A volume of `mib` MiB of the tree, with blocks of `block` bytes. It becomes
- * the size of the disk. */
-static uint8_t *volume_make(int block, int mib)
+/** A volume of `mib` MiB of the tree, with blocks of `block` bytes in groups of
+ * `group`. It becomes the size of the disk. */
+static uint8_t *volume_grouped(int block, int group, int mib)
 {
     const char *path = fix_path("made.img");
-    char bs[16], size[16], out[2048];
+    char bs[16], in_group[16], size[16], out[2048];
     const char *argv[] = {host_tool_path("mke2fs"),
                           "-q",
                           "-F",
@@ -954,6 +968,10 @@ static uint8_t *volume_make(int block, int mib)
                           "ext3",
                           "-b",
                           bs,
+                          "-O",
+                          "^resize_inode",
+                          "-g",
+                          in_group,
                           "-I",
                           "256",
                           "-N",
@@ -968,6 +986,7 @@ static uint8_t *volume_make(int block, int mib)
     uint8_t *v;
 
     snprintf(bs, sizeof(bs), "%d", block);
+    snprintf(in_group, sizeof(in_group), "%d", group);
     snprintf(size, sizeof(size), "%dM", mib);
     remove(path);
     if (host_command(argv, 0, 0, out, sizeof(out)) != 0) {
@@ -982,6 +1001,12 @@ static uint8_t *volume_make(int block, int mib)
     medium = memory(disk_bytes);
     dev.sector_count = disk_bytes / 512;
     return v;
+}
+
+/** `volume_grouped` in the largest groups. */
+static uint8_t *volume_make(int block, int mib)
+{
+    return volume_grouped(block, block * 8, mib);
 }
 
 static struct vfs_mount mnt;
@@ -1109,6 +1134,9 @@ static int file_write(struct file *f, uint32_t at, uint32_t len)
 {
     int rc = OPS->write(&mnt, f->open, user, len, at);
 
+    if (rc > 0 && at + (uint32_t)rc > FILE_MOST) {
+        k_panic("a file longer than the test's copy of it");
+    }
     if (rc > 0) {
         memcpy(f->now + at, user, (unsigned long)rc);
         f->size = at + (uint32_t)rc > f->size ? at + (uint32_t)rc : f->size;
@@ -1278,6 +1306,72 @@ static void beside_rows(void)
     }
 }
 
+/** Write over the second of the files that share their buffers, inside the
+ * commit of the first one's data. */
+static void shared_over(void)
+{
+    user_fill(20000);
+    beside_rc = file_write(&files[5], 0, 20000);
+}
+
+/** Two files whose blocks of 1 KiB lie by turns in the same buffers: the sync
+ * of the first puts its data on the medium, whoever wrote there last, and so
+ * does a commit that has its new blocks. */
+static void shared_rows(void)
+{
+    uint8_t *made = volume_make(1024, 24);
+    int i, rc = 0;
+
+    volume_mount(made, "shared");
+    for (i = 0; i < 20; i++) {
+        user_fill(1024);
+        rc |= file_write(&files[0], (uint32_t)i * 1024, 1024) != 1024;
+        user_fill(1024);
+        rc |= file_write(&files[5], (uint32_t)i * 1024, 1024) != 1024;
+    }
+    between = shared_over;
+    commit_judged();
+    check(rc == 0 && beside_rc == 20000, "the writes: %d", beside_rc);
+    check(file_equal(medium, &files[0]), "the first file's commit");
+    check(OPS->sync(&mnt) == 0, "a sync");
+    user_fill(20000);
+    check(file_write(&files[0], 0, 20000) == 20000, "an overwrite");
+    shared_over();
+    check(OPS->fsync(&mnt, files[0].open) == 0 && file_equal(medium, &files[0]),
+          "the first file's fsync");
+    volume_unmount();
+    free(made);
+}
+
+/** A cut whose pointer blocks cannot be read keeps its new size, and what it
+ * left past the end does not come back when the file grows. */
+static void uncut_rows(void)
+{
+    static const int blocks[] = {4096, 1024};
+    int k, rc;
+
+    for (k = 0; k < 4; k++) {
+        uint8_t *made = volume_make(blocks[k / 2], 24);
+        struct file *f = &files[4];
+
+        volume_mount(made, "uncut");
+        unread = 1;
+        rc = OPS->truncate(&mnt, f->open, 5000, 1);
+        unread = 0;
+        check(rc == -EIO && f->n->size == 5000, "a cut that fails: %d, size %d", rc,
+              (int)f->n->size);
+        memset(f->now + 5000, 0, f->size - 5000);
+        f->size = 5000;
+        commit_judged();
+        sound(medium, "after a cut that failed");
+        user_fill(10);
+        rc = k % 2 ? file_truncate(f, 600000) : file_write(f, 600000, 10) - 10;
+        check(rc == 0 && file_reads(f), "what the cut left is in the file again: %d", rc);
+        volume_unmount();
+        free(made);
+    }
+}
+
 /** Page faults inside a write: into a hole and at the end of a file, with a
  * page that leaves between the look and the copy, or is not the program's. */
 static void fault_rows(void)
@@ -1389,6 +1483,39 @@ static void full_rows(void)
         volume_unmount();
         free(made);
     }
+}
+
+/** A write to free blocks that lie by themselves in many groups, whose handle
+ * outgrows its first room, or ends where it gets no more. */
+static void wide_rows(void)
+{
+    static const int large[] = {2, 4, 5};
+    uint8_t *made = volume_grouped(1024, 256, 10);
+    int k, i, rc;
+
+    for (k = 0; k < 2; k++) {
+        volume_mount(made, "wide");
+        rc = 1;
+        for (i = 0; rc > 0; i++) {
+            struct file *f = &files[large[i % 3]];
+
+            user_fill(15 * 1024);
+            rc = file_write(&files[0], files[0].size, 1024);
+            rc = rc > 0 ? file_write(f, f->size, 15 * 1024) : rc;
+        }
+        check(rc == -ENOSPC, "the volume did not fill: %d", rc);
+        check(file_truncate(&files[0], 0) == 0, "the cut");
+        commit_each = 1;
+        more_says = k;
+        widest = 0;
+        user_fill(400 * 1024);
+        rc = file_write(&files[1], files[1].size, 400 * 1024);
+        check(rc == 400 * 1024, "the write: %d", rc);
+        check(k ? widest <= EXT2_MAP_ROOM + 3 : widest > EXT2_MAP_ROOM + 3, "the widest handle: %u",
+              widest);
+        volume_unmount();
+    }
+    free(made);
 }
 
 /** What each sync waits for, and what the disk is asked. */
@@ -1505,20 +1632,27 @@ int main(int argc, char **argv)
     static const struct {
         const char *name;
         void (*run)(void);
-    } groups[] = {{"--life-only", life_rows},   {"--beside-only", beside_rows},
-                  {"--fault-only", fault_rows}, {"--full-only", full_rows},
-                  {"--sync-only", sync_rows},   {"--place-only", place_rows},
-                  {"--stop-only", stop_rows}};
-    unsigned i;
+    } groups[] = {{"--life-only", life_rows},     {"--beside-only", beside_rows},
+                  {"--shared-only", shared_rows}, {"--uncut-only", uncut_rows},
+                  {"--wide-only", wide_rows},     {"--fault-only", fault_rows},
+                  {"--full-only", full_rows},     {"--sync-only", sync_rows},
+                  {"--place-only", place_rows},   {"--stop-only", stop_rows}};
+    unsigned i, ran = 0;
 
     host_command_server();
     setenv("E2FSPROGS_FAKE_TIME", "1000000000", 1);
     blockmax_flush_hook = disk_flush;
+    bcache_set_limit(1024);
     tree_make();
     for (i = 0; i < sizeof(groups) / sizeof(groups[0]); i++) {
         if (argc < 2 || strcmp(argv[1], groups[i].name) == 0) {
             groups[i].run();
+            ran++;
         }
+    }
+    if (ran == 0) {
+        printf("ext2_write_hosttest: usage: ext2_write_hosttest [--NAME-only]\n");
+        return 2;
     }
     check(argc > 1 || (widest > 8 && waits > 20), "the widest handle: %u, %ld waits", widest,
           waits);
