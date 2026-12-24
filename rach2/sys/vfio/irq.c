@@ -314,7 +314,6 @@ static int32_t intx_enable(struct vfio_device *d, int32_t fd)
         return r;
     }
     register_isr_handler((uint8_t)IRQ_VECTOR(d->pci.irq), intx_isr, "vfio-intx");
-    isr_register_flags((uint8_t)IRQ_VECTOR(d->pci.irq), intx_isr, ISR_UNLOCKED);
     flags = spin_lock_irqsave(&d->irqlock);
     d->irq_type = VFIO_PCI_INTX_IRQ_INDEX;
     d->intx_masked = d->vcmd_intx != 0; /* as Linux's vfio_intx_enable */
@@ -454,7 +453,6 @@ static int32_t msi_set_vector(struct vfio_device *d, unsigned int i, int32_t fd)
     vector_irq[v] = q;
     register_isr_handler((uint8_t)v, msi_isr,
                          d->irq_type == VFIO_PCI_MSIX_IRQ_INDEX ? "vfio-msix" : "vfio-msi");
-    isr_register_flags((uint8_t)v, msi_isr, ISR_UNLOCKED);
     r = msi_program(d, i);
     if (r != 0) {
         vector_drop(q);

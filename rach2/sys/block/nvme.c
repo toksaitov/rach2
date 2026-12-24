@@ -1952,7 +1952,6 @@ static void nvme_start_one(struct nvme_ctrl *c)
         return;
     }
     register_isr_handler((uint8_t)vector, nvme_handler, "nvme");
-    isr_register_flags((uint8_t)vector, nvme_handler, ISR_UNLOCKED);
     c->vector = vector;
     if (nvme_msix(c, (uint8_t)vector) != 0) {
         kind = "msi";

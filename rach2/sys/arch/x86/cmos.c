@@ -553,7 +553,6 @@ int rtc_alarm_ack(void)
 void rtc_alarm_attach(isr_handler_t handler)
 {
     register_isr_handler((uint8_t)IRQ_VECTOR(RTC_IRQ), handler, "rtc");
-    isr_register_flags((uint8_t)IRQ_VECTOR(RTC_IRQ), handler, ISR_UNLOCKED);
     pic_unmask_irq(2);
 }
 

@@ -19,9 +19,8 @@
 #
 # Vector 8 (#DF), the double fault, has no stub: its gate is a task gate,
 # and the processor starts isr_double_fault (isr.c) on a stack of its own.
-# Vectors 2 (NMI) and 18 (#MC) take isr_paranoid_handler, which enters the
-# kernel without the big lock: they arrive at any instruction, even between
-# the exchange that takes the lock and the count of its depth.
+# Vectors 2 (NMI) and 18 (#MC) take isr_paranoid_handler, whose handlers wait
+# for no lock: they arrive at any instruction, inside a spinlock's hold too.
 
 .text
 
@@ -295,8 +294,7 @@ isr_common_handler:
 # The return through the frame at the stack pointer, where a forked child's
 # first switch also comes after its tail. isr_leave (isr.c)
 # delivers a pending signal on a return to user mode, which may rewrite the
-# frame or end the thread, and gives back the big lock the entry took; then
-# the segment registers the entry saved, the TLS selector in gs among them,
+# frame or end the thread; then the segment registers the entry saved, the TLS selector in gs among them,
 # are loaded again, and iret restores IF from the saved EFLAGS.
 .globl isr_return
 isr_return:
@@ -1407,8 +1405,8 @@ isr_msi_stubs:
 isr_msi_stubs_end:
 
 
-# The local vectors, which the processor's own APIC raises and which run
-# without the big lock (isr_local_router, isr.c): the interprocessor interrupt,
+# The local vectors, which the processor's own APIC raises
+# (isr_local_router, isr.c): the interprocessor interrupt,
 # IPI_VECTOR (lapic.h), and the spurious vector, 255, raised when an interrupt
 # the APIC was about to deliver went away, which needs no end-of-interrupt and
 # has no device behind it.

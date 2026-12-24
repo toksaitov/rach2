@@ -483,7 +483,6 @@ void init_paging(struct frame_map *map)
     frame_index_build();
 
     register_isr_handler(PAGE_FAULT_VECTOR, &_page_fault_handler, "page fault");
-    exception_unlock(PAGE_FAULT_VECTOR);
     mmu_start();
 
     mmu_heap_ready();

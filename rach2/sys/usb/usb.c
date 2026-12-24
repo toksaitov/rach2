@@ -880,7 +880,6 @@ static void usb_interrupts_start(void)
 
         if (isr_msi_ready() && (vector = isr_alloc_vector()) >= 0) {
             register_isr_handler((uint8_t)vector, usb_msi_handler, "xhci");
-            isr_register_flags((uint8_t)vector, usb_msi_handler, ISR_UNLOCKED);
             if (xhci_interrupts_enable(hc, (uint8_t)vector) == 0) {
                 interrupts_started = 1;
                 interrupt_sources[n].msi_vector = vector;
@@ -892,7 +891,6 @@ static void usb_interrupts_start(void)
         irq = xhci_line_irq(hc);
         if (irq > 0) {
             register_isr_handler((uint8_t)IRQ_VECTOR(irq), usb_msi_handler, "xhci");
-            isr_register_flags((uint8_t)IRQ_VECTOR(irq), usb_msi_handler, ISR_UNLOCKED);
             if (xhci_interrupts_enable_line(hc) == irq) {
                 interrupts_started = 1;
                 interrupt_sources[n].line_irq = irq;

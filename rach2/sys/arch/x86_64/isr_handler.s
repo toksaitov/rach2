@@ -288,8 +288,8 @@ ret_from_fork:
 # The common entry of the exceptions and the interrupts, all but the four
 # exceptions on interrupt stacks and the local vectors: swap GS for an entry
 # from user mode, save the registers, route the vector (x86_64_route,
-# idt.c), deliver any signal pending for a return to user mode and give back
-# the big lock the router took (isr_leave, isr.c), and return.
+# idt.c), deliver any signal pending for a return to user mode (isr_leave,
+# isr.c), and return.
 .globl isr_common_handler
 isr_common_handler:
     testb $3, 24(%rsp)
@@ -1659,8 +1659,8 @@ isr_msi_stubs:
 .globl isr_msi_stubs_end
 isr_msi_stubs_end:
 
-# The local vectors, which the processor's own APIC raises and which run
-# without the big lock (isr_local_router, isr.c): the interprocessor
+# The local vectors, which the processor's own APIC raises
+# (isr_local_router, isr.c): the interprocessor
 # interrupt, IPI_VECTOR (lapic.h), and the spurious vector, 255.
 
 .globl ipi_isr

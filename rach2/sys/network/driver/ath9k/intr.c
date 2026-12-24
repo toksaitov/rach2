@@ -144,7 +144,6 @@ int ath9k_intr_attach(struct ath9k *ah)
     }
     msi_card = ah;
     register_isr_handler((uint8_t)vector, ath9k_msi, "ath9k");
-    isr_register_flags((uint8_t)vector, ath9k_msi, ISR_UNLOCKED);
     if (pci_msi_enable(&ah->bus.dev, (uint8_t)vector) != 0) {
         isr_free_vector(vector);
         msi_card = 0;

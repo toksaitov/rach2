@@ -628,7 +628,6 @@ static int e1000_init(struct netdev *nd, int nth)
     pci_enable_bus_master(&e->pci);
 
     register_isr_handler((uint8_t)IRQ_VECTOR(e->pci.irq), e1000_irq, "e1000");
-    isr_register_flags((uint8_t)IRQ_VECTOR(e->pci.irq), e1000_irq, ISR_UNLOCKED);
 
     io->w32(e, E1000_RCTL,
             E1000_RCTL_EN | E1000_RCTL_BAM | E1000_RCTL_MPE | E1000_RCTL_SZ_2048 |

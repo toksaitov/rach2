@@ -530,7 +530,6 @@ static int sb16_init(void)
     }
 
     register_isr_handler(SB16_IRQ_VECTOR, sb16_irq_handler, "sb16");
-    isr_register_flags(SB16_IRQ_VECTOR, sb16_irq_handler, ISR_UNLOCKED);
 
     mixer_write(MIXER_RESET, 0);
 
