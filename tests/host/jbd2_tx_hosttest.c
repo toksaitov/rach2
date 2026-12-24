@@ -144,6 +144,13 @@ int jbd2_commit_wait(struct jbd2 *j, uint32_t tid)
     return j->error;
 }
 
+/* The test's thread makes its turns inside a wait. */
+int jbd2_turn_here(struct jbd2 *j)
+{
+    (void)j;
+    return 0;
+}
+
 void jbd2_abort(struct jbd2 *j, int error)
 {
     if (j->error == 0) {

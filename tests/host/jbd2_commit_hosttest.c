@@ -971,7 +971,7 @@ void bcache_journal_drop(struct bbuf *b, uint32_t at, uint32_t len)
     vol_of(b->dev)->dirt[b - vol_of(b->dev)->bufs] &= ~sectors(at, len);
 }
 
-static int no_journal; /* the cache refuses one */
+static int no_journal; /* the device has one */
 
 int bcache_journal(block_device_t *dev,
                    void (*wrote)(void *arg, struct bbuf *b, uint32_t sectors, uint64_t version,
@@ -986,7 +986,7 @@ int bcache_journal(block_device_t *dev,
               "buffer %u has a record, or sectors kept, without a journal", i);
     }
     if (no_journal) {
-        return -EOPNOTSUPP;
+        return -EBUSY;
     }
     v->wrote = wrote;
     v->arg = arg;
@@ -1805,7 +1805,7 @@ static void open_row(void)
     CHECK(mount(v, f) == -EOPNOTSUPP, "blocks of 8 KiB");
     v->size = 1024;
     no_journal = 1;
-    CHECK(mount(v, f) == -EOPNOTSUPP, "a cache that keeps no journal");
+    CHECK(mount(v, f) == -EBUSY, "a device that has a journal");
     no_journal = 0;
     for (i = 0; i < 9; i++) {
         kheap_host_pages_left = i;
