@@ -53,6 +53,7 @@
 #include "sys/proc/sched.h"
 #include "sys/proc/sched_debug.h"
 #include "sys/proc/smp.h"
+#include "sys/proc/callstat.h"
 #include "sys/proc/suspend.h"
 #include "sys/proc/work.h"
 #include "sys/power.h"
@@ -4756,12 +4757,10 @@ static void start_network(void)
     (void)ath9k_probe();
 }
 
-/* debugfs's big-lock counts, profile, long holds and the tick's parts, each
- * zeroed by a write (proc/smp.c). */
-static const struct debugfs_text_ops bkl_calls_ops = {smp_calls_show, smp_calls_store};
-static const struct debugfs_text_ops bkl_profile_ops = {smp_profile_show, smp_profile_store};
-static const struct debugfs_text_ops bkl_long_ops = {smp_long_show, smp_long_store};
-static const struct debugfs_text_ops bkl_trace_ops = {smp_trace_show, smp_trace_store};
+/* debugfs's counts of the kernel's entries and the profile of its time, each
+ * zeroed by a write (proc/callstat.c). */
+static const struct debugfs_text_ops calls_ops = {callstat_calls_show, callstat_calls_store};
+static const struct debugfs_text_ops profile_ops = {callstat_profile_show, callstat_profile_store};
 /* debugfs's cputime_test, the faults the CPU-time rows of the suites force
  * (io/timerfd.c). */
 static const struct debugfs_text_ops cputime_test_ops = {ptimer_test_show, ptimer_test_store};
@@ -4778,10 +4777,9 @@ static const struct debugfs_text_ops lockdep_inject_ops = {lockdep_inject_show,
  * (`virtio_net_cpus_started`) and each mount a line of visits for each
  * (`vfs_cpus_started`), and start the lockup detectors on all of them
  * (`watchdog_init`), the grace-period thread (`rcu_init`), the flusher
- * (`writeback_init`) and khugepaged (`thp_init`), then register bkl/calls,
- * bkl/profile, bkl/long, bkl/trace, cputime_test, the scheduler's
- * files (`sched_debugfs_init`), the lag device's block/lag
- * (`block_lag_ctl_init`), vfs/bind_trace, vfs/walk_gate
+ * (`writeback_init`) and khugepaged (`thp_init`), then register calls,
+ * profile, cputime_test, the scheduler's files (`sched_debugfs_init`), the
+ * lag device's block/lag (`block_lag_ctl_init`), vfs/bind_trace, vfs/walk_gate
  * (`walk_gate_init`) and, with the checker, lockdep/inject in debugfs;
  * a failure there is logged. The vDSO's clock comes next (`vclock_start`),
  * and the processors take interrupts and work once all of it is made
@@ -4798,11 +4796,9 @@ static void start_processors(void)
     rcu_init();
     writeback_init();
     thp_init();
-    if (debugfs_create_text("bkl/calls", 0644u, &bkl_calls_ops, NULL) != 0 ||
-        debugfs_create_text("bkl/profile", 0644u, &bkl_profile_ops, NULL) != 0 ||
-        debugfs_create_text("bkl/long", 0644u, &bkl_long_ops, NULL) != 0 ||
-        debugfs_create_text("bkl/trace", 0600u, &bkl_trace_ops, NULL) != 0) {
-        klog(KLOG_WARN, "bkl", "debugfs: files not registered");
+    if (debugfs_create_text("calls", 0644u, &calls_ops, NULL) != 0 ||
+        debugfs_create_text("profile", 0644u, &profile_ops, NULL) != 0) {
+        klog(KLOG_WARN, "callstat", "debugfs: files not registered");
     }
     if (debugfs_create_text("cputime_test", 0600u, &cputime_test_ops, NULL) != 0) {
         klog(KLOG_WARN, "cputime", "debugfs: cputime_test not registered");

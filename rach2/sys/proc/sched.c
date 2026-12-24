@@ -31,6 +31,7 @@
 #include "../mm/pressure.h"
 #include "../mm/psi.h"
 #include "smp.h"
+#include "callstat.h"
 #include "../usb/usb.h"
 #include "../network/ip/ip.h"
 
@@ -644,7 +645,7 @@ static void sched_wait_begin(process_t *p)
         p->run_queued = 1;
         p->queued_ns = sched_rq_clock(p->cpu);
     }
-    waketime_state(p, 1, p->cpu);
+    waketime_state(p, 1);
 }
 
 /** Link a noncurrent ready real-time thread once on its processor's list,
@@ -758,7 +759,7 @@ static void sched_enqueue(process_t *p, int why, int head)
             fair_server_track(p->cpu, sched_fair_runnable(p->cpu));
         }
         sched_hold(p);
-        waketime_state(p, 1, p->cpu);
+        waketime_state(p, 1);
         return;
     }
     sched_entity_init(p);
@@ -1636,17 +1637,13 @@ static void sched_ttwu_stat(process_t *p, int cpu, int wf)
 static int sched_ready_queue(process_t *p, int wf)
 {
     int target, from = p->cpu, why = wf & FAIR_WF_FORK ? FAIR_ENQ_NEW : FAIR_ENQ_WAKE;
-    int waking = p->state != PROC_READY && p->state != PROC_RUNNING;
 
-    if (waking && cpu_table[p->cpu].current != p) {
-        bkl_trace_sched(BKL_TRACE_WAKE, p->pid, 0);
-    }
     sched_remove(p);
     p->state = PROC_READY;
     proc_timer_update(p);
     if (cpu_table[p->cpu].current == p) {
         sched_ttwu_stat(p, p->cpu, wf);
-        waketime_state(p, 2, p->cpu);
+        waketime_state(p, 2);
         return cpu_table[p->cpu].idle && _sched_enabled ? -1 : p->cpu;
     }
     (void)sched_clock_task(p->cpu);
@@ -2440,7 +2437,7 @@ static void sched_stay(process_t *old, int me)
         fair_put_prev(old);
     }
     fair_server_spend(me);
-    waketime_state(old, old->state == PROC_RUNNING ? 2 : 3, me);
+    waketime_state(old, old->state == PROC_RUNNING ? 2 : 3);
 }
 
 /** Make the fair class's current thread on processor `me` follow the
@@ -2497,7 +2494,7 @@ static void sched_switch_out(struct percpu *cpu, process_t *old, process_t *next
         } else {
             old->nvcsw++;
         }
-        bkl_note_switch(old, next, yielded);
+        callstat_switch(old, next, yielded);
         if (old->sched_out) {
             old->sched_out(old->sched_out_arg, old->state == PROC_READY);
         }
@@ -2509,7 +2506,7 @@ static void sched_switch_out(struct percpu *cpu, process_t *old, process_t *next
             sched_wait_begin(old);
         }
     } else {
-        waketime_state(old, 3, me);
+        waketime_state(old, 3);
     }
     rseq_preempt(old);
 }
@@ -2745,7 +2742,7 @@ void schedule(void)
     sched_follow(me, next);
     sched_remove(next);
     sched_arrive(next, me);
-    waketime_state(next, 2, me);
+    waketime_state(next, 2);
     usb_stamp_dispatch(next->pid);
     next->woken = 0;
     if (next == old) {
@@ -2781,7 +2778,6 @@ void schedule(void)
     if (next != cpu->idle) {
         cpu->slice_event = sched_slice_event(me, next, &cpu->slice_due);
     }
-    bkl_trace_sched(BKL_TRACE_SELECT, next->pid, old->pid);
     psi_sched_note(old);
     spin_unlock(&sched_lock);
     if (old == cpu->idle) {
@@ -2862,10 +2858,7 @@ void schedule_tail(void)
         sched_slice_rearm();
     }
     if (self->bkl_depth > 0 && cpu->bkl_depth == 0) {
-        bkl_take_as(self->bkl_depth, BKL_KEY_SWITCH);
-    }
-    if (prev) {
-        bkl_trace_sched(BKL_TRACE_RUN, self->pid, 0);
+        bkl_take(self->bkl_depth);
     }
 }
 
@@ -4018,7 +4011,7 @@ void idle_wait_irq_off(void)
     } else {
         idle_kicked_window();
     }
-    bkl_take_as(depth, BKL_KEY_IDLE);
+    bkl_take(depth);
     this_cpu()->idle_wait = 0;
 }
 
@@ -4045,7 +4038,7 @@ void idle_wait_irq_on(void)
     depth = bkl_drop();
     idle_halt(0);
     this_cpu()->idle_end_cycles = arch_cycles();
-    bkl_take_as(depth, BKL_KEY_IDLE);
+    bkl_take(depth);
     this_cpu()->idle_wait = 0;
     kirq_restore(flags);
 }

@@ -2330,48 +2330,6 @@ static int take_allowed(const vma_t *r, uintptr_t phys, pte_t old, int kind)
     return !r->file->share && r->type != VM_SHARED && !(old & PTE_DIRTY);
 }
 
-/** Name `site` as the work under way of the caller's reclaim, when it
- * reclaims, so that mem_lock tells an unmap's wait for a page table lock or
- * for the other processors' flush from the rest of it. Returns the name for
- * `take_unscope` to put back. */
-static const char *take_scope(const char *site)
-{
-    const char *outer = current_proc ? current_proc->bkl_mem_site[BKL_MEM_RECLAIM] : NULL;
-
-    if (outer) {
-        (void)bkl_mem_scope(BKL_MEM_RECLAIM, site);
-    }
-    return outer;
-}
-
-/** Put back the reclaim's name that `take_scope` returned. */
-static void take_unscope(const char *outer)
-{
-    if (outer) {
-        (void)bkl_mem_scope(BKL_MEM_RECLAIM, outer);
-    }
-}
-
-/** Lock `mm`'s page tables, the wait named `ptl` in a reclaim. */
-static uint32_t take_lock(struct mm *mm)
-{
-    const char *outer = take_scope("ptl");
-    uint32_t lock = mm_ptl_lock(mm);
-
-    take_unscope(outer);
-    return lock;
-}
-
-/** Flush the page `va` of `dir` that an unmap took, named `flush` in a
- * reclaim. */
-static void take_flush(const page_dir_t *dir, uintptr_t va)
-{
-    const char *outer = take_scope("flush");
-
-    paging_flush_dir(dir, va);
-    take_unscope(outer);
-}
-
 /** The references of the frame at `phys` that the running thread's unmap
  * batch holds. */
 static uint32_t batch_held(uintptr_t phys)
@@ -2491,7 +2449,7 @@ static int take_file_entry(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t
         return RMAP_BUSY;
     }
     r = vm_find(&mm->vm, va);
-    lock = take_lock(mm);
+    lock = mm_ptl_lock(mm);
     e = user_pte(dir, va);
     old = e ? *e : 0;
     if (rmap_frame(old) != phys) {
@@ -2526,7 +2484,7 @@ static int take_file_entry(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t
         return 0;
     }
     if (old & PTE_P) {
-        take_flush(dir, va);
+        paging_flush_dir(dir, va);
     }
     *left = paging_unref_left(phys);
     return 0;
@@ -2565,7 +2523,7 @@ int paging_swap_entry(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *lef
         return RMAP_BUSY;
     }
     r = vm_find(&mm->vm, va);
-    lock = take_lock(mm);
+    lock = mm_ptl_lock(mm);
     e = user_pte(dir, va);
     old = e ? *e : 0;
     if (rmap_frame(old) != phys) {
@@ -2616,7 +2574,7 @@ int paging_swap_entry(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *lef
         return 0;
     }
     if (old & PTE_P) {
-        take_flush(dir, va);
+        paging_flush_dir(dir, va);
     }
     *left = paging_unref_left(phys);
     return 0;
@@ -6863,9 +6821,9 @@ struct zap {
 
 /**
  * Mark the entries of [`z->at`, `z->end`) that hold a page as going, for
- * `unmap_user_range_as`, until `most` entries have been visited, counted as
- * `ZAP_BATCH` counts them, or to the end for `most` 0, and leave `z->at`
- * where the walk stopped, at a leaf table's boundary or the end. Each
+ * `unmap_user_range_as`, until `ZAP_BATCH` entries have been visited, and
+ * leave `z->at` where the walk stopped, at a leaf table's boundary or the
+ * end. Each
  * present page is added to `z->b`, and the span of the pages marked to
  * [`z->lo`, `z->hi`). A swap entry gives its slot back at once: the frame
  * it had goes only after the flush of the batch that took it, and a
@@ -6873,13 +6831,13 @@ struct zap {
  * `batch_late` after this.
  * The caller holds the space's lock as `unmap_user_range_as` says.
  */
-static void zap_mark(struct zap *z, uint32_t most)
+static void zap_mark(struct zap *z)
 {
     page_dir_t *dir = z->mm->dir;
     uintptr_t addr, next;
     uint32_t visited = 0;
 
-    for (addr = z->at; addr < z->end && (most == 0 || visited < most); addr = next) {
+    for (addr = z->at; addr < z->end && visited < ZAP_BATCH; addr = next) {
         pte_t *table = user_span(dir, addr, z->end, &next);
         long gone[MM_RSS_KINDS] = {0, 0, 0};
         long swapped = 0;
@@ -6925,7 +6883,7 @@ static void zap_mark(struct zap *z, uint32_t most)
 
 /** Clear each entry of [lo, hi) of `dir` that `zap_mark` marked going and
  * drop its frame's reference, once its translation has been flushed
- * everywhere. Without the big lock. */
+ * everywhere. */
 static void zap_free(page_dir_t *dir, uintptr_t lo, uintptr_t hi)
 {
     uintptr_t addr, next, gone[RMAP_RUN];
@@ -6962,14 +6920,12 @@ static void zap_free(page_dir_t *dir, uintptr_t lo, uintptr_t hi)
  * the space is no thread's, so no fault installs an entry meanwhile, or
  * holds it to read for a zap (`paging_zap_spaces`); a walk under the lock to
  * read takes a marked entry for one not present, and reclaim takes none.
- * The walk itself needs no big lock, as Linux's zap runs under mmap_lock and
- * the page tables' locks alone (mm/memory.c): a page may go in the middle of
+ * The walk runs under those locks alone, as Linux's zap runs under mmap_lock
+ * and the page tables' locks (mm/memory.c): a page may go in the middle of
  * any copy the kernel makes of it, which then ends there (usercopy.h). A
  * batch is `ZAP_BATCH` entries, after which the walk flushes, frees and
  * gives way to the tick's switch (`sched_give_way`) before the next, as
- * Linux's zap_pte_range flushes and frees each full gather; for a caller
- * that holds the big lock the whole range is one batch, which lets the lock
- * go nowhere, as `paging_zap_where` needs its pass whole. Each table's
+ * Linux's zap_pte_range flushes and frees each full gather. Each table's
  * entries are marked under the page-table lock, which a fault of a space
  * held to read changes an entry and its count under (`rss_change`), and
  * each page goes, under that lock, from the count of the kind its region
@@ -6979,7 +6935,6 @@ static void zap_free(page_dir_t *dir, uintptr_t lo, uintptr_t hi)
 void unmap_user_range_as(struct mm *mm, uintptr_t start, uintptr_t end, const struct vma *like)
 {
     struct zap z;
-    uint32_t most;
 
     if (!mm || !mm->dir) {
         return;
@@ -6989,12 +6944,11 @@ void unmap_user_range_as(struct mm *mm, uintptr_t start, uintptr_t end, const st
     z.hint = NULL;
     z.at = start;
     z.end = end;
-    most = bkl_held() ? 0 : ZAP_BATCH;
     do {
         z.lo = end;
         z.hi = start;
         batch_start(&z.b, mm->dir);
-        zap_mark(&z, most);
+        zap_mark(&z);
         batch_late(&z.b, mm);
         batch_flush(&z.b);
         zap_free(mm->dir, z.lo, z.hi);
@@ -7010,29 +6964,17 @@ void unmap_user_range(struct mm *mm, uintptr_t start, uintptr_t end)
 }
 
 /**
- * Write-lock `mm`, a space with a user, for `walk_where`: 1 when it is held to
- * write now, by this call or already by the caller, or when the caller holds it
- * only to read, which a zap cannot wait for, and the space is zapped as it
- * stands; 0 when the lock had to be waited for under the big lock, which the
- * wait lets go, so that the walk starts again. `*taken` says whether this call
- * took a hold to give back.
+ * Write-lock `mm`, a space with a user, for `paging_zap_where`, unless the
+ * caller holds its regions' lock already: to write, or only to read, which a
+ * zap cannot wait for, so that the space is zapped as it stands. Returns
+ * whether this call took a hold to give back.
  */
-static int zap_lock(struct mm *mm, int *taken)
+static int zap_lock(struct mm *mm)
 {
-    *taken = 0;
     if (mmap_held(mm, 0)) {
-        return 1;
+        return 0;
     }
-    if (!mmap_write_trylock(mm)) {
-        int again = bkl_held();
-
-        mmap_write_lock(mm);
-        if (again) {
-            mmap_unlock(mm);
-            return 0;
-        }
-    }
-    *taken = 1;
+    mmap_write_lock(mm);
     return 1;
 }
 
@@ -7052,26 +6994,6 @@ static uint32_t walk_number(volatile unsigned int *last)
 
 /* The number of the last walk of `paging_zap_where` (`walk_number`). */
 static volatile unsigned int zap_walks;
-
-/* The longest a walk of address spaces holds the big lock across its waits
- * for their regions' locks before it lets the lock go, in microseconds, as
- * the kernel's other long walks bound their holds (`pressure.c`,
- * `i915_gem_shrinker.c`). */
-#define WALK_SLICE_US 2000u
-
-/**
- * Let the big lock go, once the walk has held it WALK_SLICE_US, before a
- * walk of spaces starts again after a wait for a space's regions' lock: a
- * wait that finds the lock free by the time it takes it does not sleep
- * (`zap_lock`), so a walk among spaces whose faults keep taking their locks
- * to read could start again and again under one hold of the big lock.
- */
-static void walk_again(void)
-{
-    if (bkl_hold_us() >= WALK_SLICE_US) {
-        bkl_mem_break();
-    }
-}
 
 /**
  * Take write access from every present entry of [start, end) of `mm`, for
@@ -7109,7 +7031,7 @@ static void wrprotect_user_range(struct mm *mm, struct flush_batch *b, uintptr_t
 }
 
 /**
- * Change each region of `mm` that `match` picks, for `walk_where`,
+ * Change each region of `mm` that `match` picks, for `paging_zap_where`,
  * `paging_zap_spaces` and `paging_wrprotect_spaces`: unmap
  * it for MMN_TRUNCATE, once its private copies have given it an anonymous
  * identity (`mm_note_anon`), which Linux's region keeps after truncation,
@@ -7158,63 +7080,40 @@ static void walk_space(struct mm *mm,
     }
 }
 
-/**
- * The walk of `paging_zap_where`.
- *
+/*
  * Each thread of a process has its own record on the process list and the
- * address space of its process; a walk changes each space once, the first
+ * address space of its process; the walk changes each space once, the first
  * time it meets it, and passes it for the threads after, as Linux's
  * unmap_mapping_range visits each region that maps the object once
  * (mm/memory.c:3755-3774): QEMU's space, which a VM's threads share, would
- * otherwise be walked region by region for each of its dozen threads at
- * each revoke of a blob. Each space is changed under its regions' lock held to
- * write (`zap_lock`), and its count of zaps moves, so that a fault that let
- * the lock go across a file's or a device's operation maps no page taken back
- * meanwhile.
+ * otherwise be walked region by region for each of its dozen threads. Each
+ * space is changed under its regions' lock held to write (`zap_lock`), and its
+ * count of zaps moves, so that a fault that let the lock go across a file's or
+ * a device's operation maps no page taken back meanwhile.
  *
- * Without the big lock one pass is enough, since the caller's object gives
- * none of the pages any more. A child whose fork copied entries the walk had
- * still to take is met after its parent: its record joined the end of the
- * process list before the copy began, and its space is there before the
- * parent's lock goes (`fork_mm`), for which the walk waited. A program that
- * execs has a new space, without such entries.
- *
- * Under the big lock, by which some devices' objects keep a page from being
- * given, a walk that waited for a regions' lock starts again from the first
- * record with a new number and changes every space again, since the big lock
- * may have been free during the wait, and is let go before it once the walk
- * has held it 2 ms (`walk_again`), and a thread of a space already changed may
- * have faulted the object back in; only the last pass, which waits for
- * nothing, runs whole under the big lock, as Linux's unmap_mapping_pages holds
- * i_mmap_rwsem across its whole walk (mm/memory.c:3822-3838).
+ * One pass is enough, since the caller's object gives none of the pages any
+ * more. A child whose fork copied entries the walk had still to take is met
+ * after its parent: its record joined the end of the process list before the
+ * copy began, and its space is there before the parent's lock goes
+ * (`fork_mm`), for which the walk waited. A program that execs has a new
+ * space, without such entries.
  */
-static void walk_where(int (*match)(const struct vma *r, void *arg, uintptr_t *lo, uintptr_t *hi),
-                       void *arg)
+void paging_zap_where(int (*match)(const struct vma *r, void *arg, uintptr_t *lo, uintptr_t *hi),
+                      void *arg)
 {
     struct space_walk w;
     struct mm *mm;
     int taken;
 
-again:
     space_walk_begin(&w, offsetof(struct mm, zap_walk), walk_number(&zap_walks), mm_put_async);
     while ((mm = space_walk_next(&w)) != NULL) {
-        if (!zap_lock(mm, &taken)) {
-            space_walk_end(&w);
-            walk_again();
-            goto again;
-        }
+        taken = zap_lock(mm);
         paging_zap_note(mm);
         walk_space(mm, match, arg, MMN_TRUNCATE);
         if (taken) {
             mmap_unlock(mm);
         }
     }
-}
-
-void paging_zap_where(int (*match)(const struct vma *r, void *arg, uintptr_t *lo, uintptr_t *hi),
-                      void *arg)
-{
-    walk_where(match, arg);
 }
 
 /** The part of the region `r` that maps the pages `first` to `end - 1` of

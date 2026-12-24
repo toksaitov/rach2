@@ -477,11 +477,10 @@ struct process {
      * handler that switches away is left only when the process it
      * interrupted runs again. */
     uint32_t irq_depth;
-    /* The innermost entry under way on this process's stack, which a sample
-     * of debugfs's bkl/profile names (`bkl_entry_push` in smp.c): its key
-     * plus one, 0 for none, and its ioctl request for BKL_PROFILE_IOCTL. */
-    uint32_t bkl_entry;
-    uint32_t bkl_cmd;
+    /* The innermost interrupt or exception under way on this process's stack,
+     * its vector plus one, 0 for none, which a sample of debugfs's profile
+     * names (`callstat_enter`). */
+    uint32_t entry_vector;
     /* The resource limits `prlimit64` keeps, by the RLIM_ slots: threads of
      * the real user, open descriptors, and in bytes the address space, the
      * stack, a core file, a file written and memory locked; soft and hard,
@@ -492,7 +491,6 @@ struct process {
      * the reserve. */
     uint32_t reclaiming;
     struct mem_low_state reclaim_low;
-    const char *bkl_mem_site[3]; /* each BKL_MEM_ kind's work under way, across sleeps */
     /* The depth of swapoff's reading back of an area's pages the thread is
      * in (`swap_area_drain`): meanwhile its frames come from above the
      * reserve, as an unprivileged process's do, and its reclaim chooses no
@@ -1151,9 +1149,8 @@ static __inline__ void task_unlock(const process_t *p, uint32_t flags)
 }
 
 /* `in_syscall` in a system call's body, from the dispatcher's entry to its
- * exit (`_syscall_handler`); other work that a timer must not preempt sets
- * 1. A hold of the big lock begun in a call that runs without it is
- * charged to the call by this (`bkl_mark_hold`). */
+ * exit (`_syscall_handler`), by which a sample of debugfs's profile names the
+ * call; other work that a timer must not preempt sets 1. */
 #define PROC_IN_CALL 2u
 
 /*

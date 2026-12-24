@@ -25,31 +25,13 @@ uint32_t waketime_clock(void)
     return (uint32_t)sec * 1000000u + (uint32_t)ns / 1000u;
 }
 
-uint32_t waketime_lock_waits(int cpu, uint32_t now)
-{
-    const struct percpu *c = &cpu_table[cpu];
-    uint32_t us = c->wake_bkl_total;
-
-    if (c->wake_bkl_waiting) {
-        uint32_t elapsed = now - c->wake_bkl_start;
-
-        if ((int32_t)elapsed > 0) {
-            us += elapsed;
-        }
-    }
-    return us;
-}
-
 /** Account the current stage through `now`, then begin the next at it. */
 static void account(struct wake_record *w, uint32_t now)
 {
     uint32_t elapsed = now - w->since;
 
     if (w->phase == 1) {
-        uint32_t locked = waketime_lock_waits(w->cpu, now) - w->queue_bkl;
-
         w->part[WAKE_QUEUE] += elapsed;
-        w->part[WAKE_QUEUE_BKL] += locked < elapsed ? locked : elapsed;
     } else if (w->phase == 2) {
         w->part[WAKE_RETURN] += elapsed;
     } else if (w->phase == 3) {
@@ -69,26 +51,20 @@ static int wake_starts(const process_t *p)
 }
 
 /** Start `p`'s timed wake `late` microseconds after its deadline, split by
- * this processor's last timer interrupt into the interrupt's delay, its wait
- * for the big lock and the timer's work since (`_irq_router`). */
+ * this processor's last timer interrupt into the interrupt's delay and the
+ * timer's work since (`_irq_router`). */
 static void wake_start(process_t *p, uint32_t late)
 {
     struct wake_record *w = &p->wake_time;
-    struct percpu *cpu = this_cpu();
     uint32_t now = waketime_clock();
-    uint32_t before_lock = now - cpu->wake_irq_locked;
-    uint32_t before_irq = now - cpu->wake_irq_start;
+    uint32_t before_irq = now - this_cpu()->wake_irq_start;
 
-    if (before_lock > late) {
-        before_lock = late;
-    }
     if (before_irq > late) {
         before_irq = late;
     }
     k_memset(w->part, 0, sizeof(w->part));
     w->part[WAKE_IRQ] = late - before_irq;
-    w->part[WAKE_TIMER_BKL] = before_irq - before_lock;
-    w->part[WAKE_TIMER] = before_lock;
+    w->part[WAKE_TIMER] = before_irq;
     w->phase = 4;
     w->since = now;
     proc_work_set(p, WORK_WAKETIME);
@@ -138,40 +114,21 @@ void waketime_expire_late(process_t *p, int64_t late_ns)
     wake_start(p, late_ns < 0 ? 0u : ns_to_us((uint64_t)late_ns));
 }
 
-/** Move an active wake to a queued, running or blocked stage under the big
- * lock, with interrupts off; `cpu` is the queue's CPU for phase 1. */
-void waketime_state(process_t *p, unsigned int phase, int cpu)
+/** Move an active wake to a queued, running or blocked stage under the run
+ * queues' lock. */
+void waketime_state(process_t *p, unsigned int phase)
 {
     struct wake_record *w = &p->wake_time;
-    uint32_t now;
 
     if (!w->phase) {
         return;
     }
-    now = waketime_clock();
-    account(w, now);
+    account(w, waketime_clock());
     w->phase = phase;
-    w->cpu = cpu;
-    if (phase == 1) {
-        w->queue_bkl = waketime_lock_waits(cpu, now);
-    }
-}
-
-/** Charge `waited` microseconds to the current running wake after taking
- * the big lock, with interrupts off. A switch may have begun this stage. */
-void waketime_lock(uint32_t waited, uint32_t now)
-{
-    process_t *p = current_proc;
-
-    if (p && p->wake_time.phase == 2) {
-        uint32_t elapsed = now - p->wake_time.since;
-
-        p->wake_time.part[WAKE_RETURN_BKL] += waited < elapsed ? waited : elapsed;
-    }
 }
 
 /** Finish the current thread's active wake before restoring user registers,
- * with the big lock held and interrupts off. */
+ * with interrupts off. */
 void waketime_return(void)
 {
     struct wake_record *w;
@@ -186,10 +143,8 @@ void waketime_return(void)
     for (i = 0; i < WAKE_FIELDS; i++) {
         w->last[i] = w->part[i];
         w->sum[i] += w->part[i];
-        if (i < WAKE_QUEUE_BKL) {
-            total += w->part[i];
-            worst += w->worst[i];
-        }
+        total += w->part[i];
+        worst += w->worst[i];
     }
     if (total >= worst) {
         k_memcpy(w->worst, w->part, sizeof(w->worst));

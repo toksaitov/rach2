@@ -575,11 +575,7 @@ static int swap_read_slot(swap_slot_t s, uintptr_t phys)
 
 int swap_read(swap_slot_t s, uintptr_t phys)
 {
-    const char *previous = bkl_mem_scope(BKL_MEM_SWAP, "read");
-    int rc = swap_read_slot(s, phys);
-
-    (void)bkl_mem_scope(BKL_MEM_SWAP, previous);
-    return rc;
+    return swap_read_slot(s, phys);
 }
 
 int swap_take(swap_slot_t s, uintptr_t phys)
@@ -795,11 +791,7 @@ int swap_cache_add(uintptr_t phys, swap_slot_t *s, int batched)
 
 int swap_reclaim(uintptr_t phys, int *freed)
 {
-    const char *previous = bkl_mem_scope(BKL_MEM_SWAP, "reclaim");
-    int rc = swap_reclaim_frame(phys, freed);
-
-    (void)bkl_mem_scope(BKL_MEM_SWAP, previous);
-    return rc;
+    return swap_reclaim_frame(phys, freed);
 }
 
 /**
@@ -818,13 +810,11 @@ uint32_t swap_unmap_flushed(uintptr_t phys, int unmapped)
 {
     uint32_t f = (uint32_t)(phys / PAGE_SIZE), flags, freed = 0;
     int anon = paging_frame_anon(phys), drop = 0;
-    const char *previous;
     swap_slot_t s;
 
     if (!_cache_slot || f >= _cache_frames) {
         return 0;
     }
-    previous = bkl_mem_scope(BKL_MEM_SWAP, "reclaim");
     flags = spin_lock_irqsave(&swap_lock);
     s = _cache_slot[f];
     if (s) {
@@ -846,7 +836,6 @@ uint32_t swap_unmap_flushed(uintptr_t phys, int unmapped)
         (void)swap_cache_exclusive(phys);
     }
     writer_kick();
-    (void)bkl_mem_scope(BKL_MEM_SWAP, previous);
     return freed;
 }
 
@@ -1554,7 +1543,6 @@ int swap_area_drain(int index)
 {
     uint32_t pass = 0;
     int rc = 0;
-    const char *previous = bkl_mem_scope(BKL_MEM_SWAP, "swapoff");
 
     area_write(index, 0);
     current_proc->swapoff++; /* no reserve and no victim for the pages read back */
@@ -1594,7 +1582,6 @@ int swap_area_drain(int index)
     if (rc != 0) {
         area_write(index, 1);
     }
-    (void)bkl_mem_scope(BKL_MEM_SWAP, previous);
     return rc;
 }
 

@@ -17,6 +17,7 @@
 #include "../../proc/process.h"
 #include "../../proc/sched.h"
 #include "../../proc/smp.h"
+#include "../../proc/callstat.h"
 #include "../../vdso.h"
 
 #if RACH2_IA32
@@ -511,7 +512,7 @@ uintptr_t ia32_vdso_sigreturn(int rt)
  * takes SIGSEGV.
  *
  * The call takes the big lock, or runs without it, and counts in debugfs's
- * bkl/calls, as an `int $0x80` does (`isr_syscall_at`). The read of EBP
+ * calls, as an `int $0x80` does (`isr_syscall_at`). The read of EBP
  * from the stack comes before the call's entry, with interrupts off as at
  * the entry, and inside the call's time when the cycle account is on; a
  * read that fails pushes a frame record of no lock for the return and
@@ -545,7 +546,7 @@ int ia32_fast_syscall(isr_params_t *p, int sysenter)
         current_proc->orig_nr = (int32_t)(uint32_t)p->rax;
         p->rax = (uint64_t)(int64_t)-EFAULT;
         bkl_frame_push(0);
-        smp_call_end((uint32_t)current_proc->orig_nr, 1, 0, start);
+        callstat_call((uint32_t)current_proc->orig_nr, 1, 0, start);
     } else {
         p->rbp = ebp;
         isr_syscall_at(p, start);

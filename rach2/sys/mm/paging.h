@@ -571,9 +571,7 @@ void paging_spaces_free(struct vm_spaces *s);
  * space is changed under its regions' lock held to write, which the walk
  * may wait for; a space the caller holds to read only is changed as it
  * stands. The caller has already made the object or the file refuse the
- * pages, as for `paging_zap_spaces`. One whose object keeps its pages back by
- * the big lock alone holds that lock, and the walk's last pass is then whole
- * under it.
+ * pages, as for `paging_zap_spaces`.
  */
 void paging_zap_where(int (*match)(const struct vma *r, void *arg, uintptr_t *lo, uintptr_t *hi),
                       void *arg);
