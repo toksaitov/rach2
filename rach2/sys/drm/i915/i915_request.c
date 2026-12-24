@@ -97,9 +97,15 @@ int i915_request_started(const struct i915_request *rq)
 static struct spinlock submit_lock = SPINLOCK_INIT_NAMED("submit_lock");
 
 /* The devices whose requests may wait for fences, by their GT's
- * `submit_next`; and whether an engine has a request to give the chip,
- * which the worker waits for. */
-static struct drm_i915_private *submit_devices;
+ * `submit_next`, and the one the worker is at in a walk of them, NULL between
+ * walks: both under `submit_lock`. A device that leaves goes off the list and
+ * waits on `submit_left` until the worker is at it no more, as Linux's
+ * intel_gt_driver_remove flushes the GT's work; `submit_leaving` counts those
+ * that wait. And whether an engine has a request to give the chip, which the
+ * worker waits for. */
+static struct drm_i915_private *submit_devices, *submit_at;
+static uint32_t submit_leaving;
+static wait_queue_t submit_left;
 static volatile int submit_kicked;
 static wait_queue_t submit_wait;
 
@@ -109,6 +115,27 @@ static wait_queue_t submit_wait;
  * taken under `submit_lock`, so that the worker's read and clear are one
  * step, as Linux's engine_retire takes its queue with xchg. */
 static volatile int retire_kicked;
+
+/**
+ * Step the worker's walk of the devices from `at`, or begin it from NULL: the
+ * next device, which stays whole until the step from it, or NULL at the end. A
+ * device that left the list during the worker's visit ends the walk, and its
+ * leaving starts another (`i915_requests_leave`). For the worker alone, or a
+ * host test in its place.
+ */
+static struct drm_i915_private *submit_step(struct drm_i915_private *at)
+{
+    uint32_t flags = spin_lock_irqsave(&submit_lock);
+    uint32_t leaving = submit_leaving;
+
+    at = at ? at->gt.submit_next : submit_devices;
+    submit_at = at;
+    spin_unlock_irqrestore(&submit_lock, flags);
+    if (leaving) {
+        wq_wake_all(&submit_left);
+    }
+    return at;
+}
 
 static void retire_work(void);
 static int32_t request_new(struct intel_context *ce, size_t room, struct i915_request **out);
@@ -241,7 +268,7 @@ static void awaits_expire(uint64_t now)
     flags = spin_lock_irqsave(&submit_lock);
     await_next = 0;
     spin_unlock_irqrestore(&submit_lock, flags);
-    for (i915 = submit_devices; i915; i915 = i915->gt.submit_next) {
+    for (i915 = submit_step(NULL); i915; i915 = submit_step(i915)) {
         if (!i915_gem_trylock(i915, &taken)) {
             await_schedule(now + 1u);
             continue;
@@ -314,15 +341,20 @@ static void trace_request(struct i915_request *rq, enum drm_frame_event event)
  * engine's lock, held throughout, so that the worker and an add on
  * another processor give the chip their requests one after the other and
  * RING_TAIL never moves back, as Linux's i915_request_submit holds the
- * engine's sched_engine lock (i915_request.c:604-612, 697-707).
+ * engine's sched_engine lock (i915_request.c:604-612, 697-707). While a reset
+ * holds submissions back (`i915_submit_hold`) the requests stay queued.
  */
 static void engine_submit(struct drm_i915_private *i915, struct i915_engine *e)
 {
     struct i915_request *first, *last = 0, *rq;
     struct i915_await *w, *next;
-    uint32_t elock = spin_lock_irqsave(&e->lock);
-    uint32_t flags = spin_lock_irqsave(&submit_lock);
+    uint32_t elock = spin_lock_irqsave(&e->lock), flags;
 
+    if (i915->gt.submit_held) {
+        spin_unlock_irqrestore(&e->lock, elock);
+        return;
+    }
+    flags = spin_lock_irqsave(&submit_lock);
     first = e->queued;
     while ((rq = e->queued) != 0 && rq->awaits == 0) {
         rq->submitted = 1;
@@ -368,6 +400,45 @@ static void engine_submit(struct drm_i915_private *i915, struct i915_engine *e)
     spin_unlock_irqrestore(&e->lock, elock);
 }
 
+void i915_submit_hold(struct drm_i915_private *i915)
+{
+    uint32_t flags;
+    int i;
+
+    lockdep_assert_held(&i915->gem.lock);
+    if (i915->gt.submit_held++ != 0) {
+        return;
+    }
+    /* A submission that read the count before holds its engine's lock. */
+    for (i = 0; i < I915_NUM_ENGINES; i++) {
+        flags = spin_lock_irqsave(&i915->gt.engine[i].lock);
+        spin_unlock_irqrestore(&i915->gt.engine[i].lock, flags);
+    }
+}
+
+void i915_submit_release(struct drm_i915_private *i915)
+{
+    uint32_t flags;
+    int i, kick = 0;
+
+    lockdep_assert_held(&i915->gem.lock);
+    if (--i915->gt.submit_held != 0) {
+        return;
+    }
+    flags = spin_lock_irqsave(&submit_lock);
+    for (i = 0; i < I915_NUM_ENGINES; i++) {
+        if (i915->gt.engine[i].queued) {
+            i915->gt.engine[i].kick = 1;
+            submit_kicked = 1;
+            kick = 1;
+        }
+    }
+    spin_unlock_irqrestore(&submit_lock, flags);
+    if (kick) {
+        wq_wake_all(&submit_wait);
+    }
+}
+
 int i915_submit_work(void)
 {
     struct drm_i915_private *i915;
@@ -379,7 +450,7 @@ int i915_submit_work(void)
     if (at != 0 && rtc_ticks_now() >= at) {
         awaits_expire(rtc_ticks_now());
     }
-    for (i915 = submit_devices; i915; i915 = i915->gt.submit_next) {
+    for (i915 = submit_step(NULL); i915; i915 = submit_step(i915)) {
         for (i = 0; i < I915_NUM_ENGINES; i++) {
             struct i915_engine *e = &i915->gt.engine[i];
 
@@ -416,7 +487,7 @@ static uint64_t hangcheck_deadline(void)
     struct drm_i915_private *i915;
     uint64_t at = 0, await = await_deadline();
 
-    for (i915 = submit_devices; i915; i915 = i915->gt.submit_next) {
+    for (i915 = submit_step(NULL); i915; i915 = submit_step(i915)) {
         if (i915->gt.awake && !i915->gt.wedged && i915->gt.hc_next != 0 &&
             (at == 0 || i915->gt.hc_next < at)) {
             at = i915->gt.hc_next;
@@ -452,21 +523,20 @@ static int submit_ready(void *arg)
 /**
  * The submission worker, ki915: sleep in an idle wait until a fence a request
  * waited for signals or the next heartbeat of an unparked GT is due, then give
- * the chip what is ready and beat, holding the big lock but while it sleeps
- * and for its retire passes (`retire_work`). The heartbeat is the driver's
- * hang detection, as Linux's heartbeat worker is (i915_hangcheck.c). Like
- * every kernel thread, it is not switched by the tick (`no_tick_switch`,
- * which `setup_process_stack` sets), so it gives way only where it sleeps and
- * between passes, as a kworker of Linux without full preemption gives way
- * only between works (process_one_work's cond_resched,
- * kernel/workqueue.c:3298-3299 in 6.12.115).
+ * the chip what is ready and beat. It runs without the big lock: the list of
+ * devices has `submit_lock`, a submission its engine's lock, and a retire pass
+ * and a beat the GEM lock. The heartbeat is the driver's hang detection, as
+ * Linux's heartbeat worker is (i915_hangcheck.c). Like every kernel thread, it
+ * is not switched by the tick (`no_tick_switch`, which `setup_process_stack`
+ * sets), so it gives way only where it sleeps and between passes, as a kworker
+ * of Linux without full preemption gives way only between works
+ * (process_one_work's cond_resched, kernel/workqueue.c:3298-3299 in 6.12.115).
  */
 static void submit_thread_main(void)
 {
     struct drm_i915_private *i915;
 
     arch_irq_enable();
-    bkl_enter();
     for (;;) {
         sched_service_point();
         submit_deadline = hangcheck_deadline();
@@ -475,7 +545,7 @@ static void submit_thread_main(void)
         current_proc->wakeup_tick = 0;
         hangcheck_kicked = 0;
         (void)i915_submit_work();
-        for (i915 = submit_devices; i915; i915 = i915->gt.submit_next) {
+        for (i915 = submit_step(NULL); i915; i915 = submit_step(i915)) {
             (void)i915_hangcheck(i915);
         }
     }
@@ -559,20 +629,33 @@ static int submit_worker_started(void)
 }
 #endif
 
-/** Put the device on the worker's list, once. */
+/** Put the device on the worker's list, once, unless it is leaving. */
 static void submit_device_add(struct drm_i915_private *i915)
 {
-    if (!i915->gt.submit_listed) {
+    uint32_t flags = spin_lock_irqsave(&submit_lock);
+
+    if (!i915->gt.submit_listed && !i915->gt.submit_gone) {
         i915->gt.submit_listed = 1;
         i915->gt.submit_next = submit_devices;
         submit_devices = i915;
     }
+    spin_unlock_irqrestore(&submit_lock, flags);
 }
 
-/** Take the device off the worker's list. */
-static void submit_device_remove(struct drm_i915_private *i915)
+/** Whether the worker is not at the device `arg`, which left the list. */
+static int submit_away(void *arg)
+{
+    uint32_t flags = spin_lock_irqsave(&submit_lock);
+    int away = submit_at != arg;
+
+    spin_unlock_irqrestore(&submit_lock, flags);
+    return away;
+}
+
+void i915_requests_leave(struct drm_i915_private *i915)
 {
     struct drm_i915_private **link;
+    uint32_t flags = spin_lock_irqsave(&submit_lock);
 
     for (link = &submit_devices; *link; link = &(*link)->gt.submit_next) {
         if (*link == i915) {
@@ -580,8 +663,19 @@ static void submit_device_remove(struct drm_i915_private *i915)
             break;
         }
     }
+    i915->gt.submit_gone = 1;
     i915->gt.submit_listed = 0;
     i915->gt.submit_next = 0;
+    submit_leaving++;
+    spin_unlock_irqrestore(&submit_lock, flags);
+    (void)wq_wait_event_idle(&submit_left, submit_away, i915);
+    /* A walk that ended at the device passed over those behind it. */
+    flags = spin_lock_irqsave(&submit_lock);
+    submit_leaving--;
+    submit_kicked = 1;
+    retire_kicked = 1;
+    spin_unlock_irqrestore(&submit_lock, flags);
+    wq_wake_all(&submit_wait);
 }
 
 /** A new record of what `rq` waits for, on its list and counted; NULL
@@ -996,40 +1090,6 @@ static void engine_retire(struct drm_i915_private *i915, struct i915_engine *e, 
     }
 }
 
-#ifndef RACH2_HOSTTEST
-/** Let go of the big lock, which the worker holds as kernel code does, for
- * its retire pass: the depth for `retire_big_take`. */
-static int retire_big_drop(void)
-{
-    uint32_t flags = kirq_save();
-    int depth = bkl_drop();
-
-    kirq_restore(flags);
-    return depth;
-}
-
-/** Take the big lock back at `depth` after the retire pass. */
-static void retire_big_take(int depth)
-{
-    uint32_t flags = kirq_save();
-
-    bkl_take(depth);
-    kirq_restore(flags);
-}
-#else
-/** The host tests have no big lock. */
-static int retire_big_drop(void)
-{
-    return 0;
-}
-
-/** The host tests have no big lock. */
-static void retire_big_take(int depth)
-{
-    (void)depth;
-}
-#endif
-
 /**
  * Switch the idle engine `e` to the GT's own context before the GT parks,
  * as Linux's switch_to_kernel_context in __engine_park
@@ -1134,22 +1194,18 @@ static void retire_park(struct drm_i915_private *i915, int held, int park, int w
  * their bindings. For the worker (`worker`) the lock is only tried, and
  * the pass skipped, returning 0, when another thread holds it, as Linux's
  * retire worker does with each timeline's mutex (gt/intel_gt_requests.c:
- * 77-80, 144-145); and the worker's big lock goes while the GEM lock is
- * held, which keeps the device on the worker's list meanwhile, since its
- * unplug takes the GEM lock. Returns 1 when the pass ran.
+ * 77-80, 144-145). Returns 1 when the pass ran.
  */
 static int retire_pass(struct drm_i915_private *i915, int park, int worker)
 {
     struct i915_gt *gt = &i915->gt;
     uint32_t flags;
-    int i, held = 0, taken, depth = 0;
+    int i, held = 0, taken;
 
     if (!worker) {
         taken = i915_gem_lock(i915);
     } else if (!i915_gem_trylock(i915, &taken)) {
         return 0;
-    } else {
-        depth = retire_big_drop();
     }
     for (i = 0; park && i < I915_NUM_ENGINES; i++) {
         struct i915_engine *e = &gt->engine[i];
@@ -1175,9 +1231,6 @@ static int retire_pass(struct drm_i915_private *i915, int park, int worker)
         /* Under the lock, so that a shadow's last put joins `gem.freed`
          * and the worker never waits for the lock in its free. */
         i915_gem_pool_trim(i915, I915_POOL_STALE);
-    }
-    if (worker) {
-        retire_big_take(depth);
     }
     i915_gem_unlock(i915, taken);
     return 1;
@@ -1216,12 +1269,10 @@ void i915_request_retire_engine(struct i915_request *rq)
  * holds it, as Linux's worker only tries each timeline's mutex: a holder
  * that builds a request retires the engine itself, at the request's
  * creation and after its add, and what no holder retires waits for the
- * next pass, within two seconds. A pass runs without the big lock, which
- * nothing in a retire needs, as EXECBUFFER2's retires run without it: what
- * it changes is the GEM lock's and the engines' locks', and the one free
- * that reaches state of the big lock's, an import's exporter on a device
- * without DRIVER_KMS_UNLOCKED, takes it there (drm_prime.c). In the
- * worker, or a host test's call of `i915_submit_work`.
+ * next pass, within two seconds. What a pass changes is the GEM lock's and
+ * the engines' locks', and the one free that reaches state of the big lock's,
+ * an import's exporter on a device without DRIVER_KMS_UNLOCKED, takes it there
+ * (drm_prime.c). In the worker, or a host test's call of `i915_submit_work`.
  */
 static void retire_work(void)
 {
@@ -1236,7 +1287,7 @@ static void retire_work(void)
     kicked = retire_kicked;
     retire_kicked = 0;
     spin_unlock_irqrestore(&submit_lock, flags);
-    for (i915 = submit_devices; i915; i915 = i915->gt.submit_next) {
+    for (i915 = submit_step(NULL); i915; i915 = submit_step(i915)) {
         if (!i915->gt.awake) {
             continue;
         }
@@ -2016,7 +2067,6 @@ void i915_requests_unplug(struct drm_i915_private *i915)
 
     gt->wedged = 1;
     gt->wedged_terminal = 1;
-    submit_device_remove(i915);
     for (i = 0; i < I915_NUM_ENGINES; i++) {
         struct i915_engine *e = &gt->engine[i];
 
@@ -2044,8 +2094,9 @@ void i915_requests_unplug(struct drm_i915_private *i915)
  * never given, newest first, so that each puts back what the one before it
  * left, and the ring's tail to the end of what the chip was given: the
  * reset that ends a wedge starts the ring with nothing stale after it, and
- * `last_ce` is again the state the chip holds. Under the big kernel lock,
- * with the GPU wedged, so that nothing is submitted meanwhile.
+ * `last_ce` is again the state the chip holds. Under the GEM lock, with the
+ * GPU wedged and submissions held back (`i915_submit_hold`), so that nothing
+ * is submitted meanwhile.
  */
 static void engine_cancel_queued(struct i915_engine *e)
 {
