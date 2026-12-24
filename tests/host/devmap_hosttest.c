@@ -160,12 +160,6 @@ int mmu_huge_usable(void)
     return 1;
 }
 
-/** 0: nothing is kept back. */
-size_t mem_reserve_frames(void)
-{
-    return 0;
-}
-
 /** Nothing: no shrinker is asked. */
 void mem_shrinker_register(struct mem_shrinker *s)
 {

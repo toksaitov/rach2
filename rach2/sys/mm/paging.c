@@ -4734,11 +4734,26 @@ static struct spinlock frame_lock = SPINLOCK_INIT_NAMED("frame_lock");
  * `alloc_kernel_frame` looks. `lock` is taken with interrupts off, by its
  * processor and by whoever empties the lists of all (`paging_lists_drain`),
  * and before `frame_lock`.
+ *
+ * `pair` keeps two consecutive frames whole, the page directories of x86-64
+ * (`free_frame_pair`), as Linux keeps lists of the orders above 0. A fork
+ * takes a pair for each, and one whose halves went back as single frames
+ * would have to be sought again in the pool, past every single free frame
+ * below it.
  */
-#define FRAME_LIST_MOST ((PAGE_SIZE - 128u) / sizeof(uint32_t))
+#if MMU_HUGE
+#define FRAME_LIST_PAIRS 32u
+#else
+#define FRAME_LIST_PAIRS 0u
+#endif
+#define FRAME_LIST_MOST ((PAGE_SIZE - 128u) / sizeof(uint32_t) - FRAME_LIST_PAIRS)
 struct frame_list {
     struct spinlock lock;
     uint32_t count;
+#if MMU_HUGE
+    uint32_t pairs;
+    uint32_t pair[FRAME_LIST_PAIRS]; /* the first frame of each, the last freed last */
+#endif
     uint32_t frame[FRAME_LIST_MOST]; /* the last freed last */
 };
 typedef char frame_list_fits[sizeof(struct frame_list) <= PAGE_SIZE ? 1 : -1];
@@ -4748,7 +4763,8 @@ static struct frame_list *_frame_lists[NR_CPUS];
 static uint32_t _list_batch; /* Linux's pcp->batch */
 static uint32_t _list_high;  /* and its pcp->high_min */
 #if MMU_HUGE
-static uint32_t _frees; /* frames the pool got back, for `alloc_huge_frames` */
+static uint32_t _list_pairs; /* the most pairs on a list: a batch, FRAME_LIST_PAIRS at most */
+static uint32_t _frees;      /* frames the pool got back, for `alloc_huge_frames` */
 #endif
 
 int paging_charge_start(void)
@@ -4972,6 +4988,24 @@ static void list_give(struct frame_list *l, uint32_t n)
     k_memmove(l->frame, l->frame + n, l->count * sizeof(l->frame[0]));
 }
 
+#if MMU_HUGE
+/** Give the `n` pairs that lay longest on the list `l`, whose lock is held,
+ * back to the pool. */
+static void pairs_give(struct frame_list *l, uint32_t n)
+{
+    uint32_t i;
+
+    spin_lock(&frame_lock);
+    for (i = 0; i < n; i++) {
+        pool_put(l->pair[i]);
+        pool_put(l->pair[i] + 1u);
+    }
+    spin_unlock(&frame_lock);
+    l->pairs -= n;
+    k_memmove(l->pair, l->pair + n, l->pairs * sizeof(l->pair[0]));
+}
+#endif
+
 /** A frame from the running processor's list, filled first when it is empty;
  * `_frames_number` when it has none or the pool has no frame above the
  * window. */
@@ -4995,17 +5029,12 @@ static uintptr_t list_take(void)
     return frame;
 }
 
-/**
- * Free the `n` frames `frame`, whose last references `frame_drop` took: each
- * goes from its group's charge and from what the page lists know of it, and
- * then onto the running processor's list, or to the pool when it lies in the
- * window or the processor has no list. Any context.
- */
-static void frames_free(const uintptr_t *frame, uint32_t n)
+/** Take the `n` frames `frame`, whose last references `frame_drop` took, from
+ * their groups' charges and from what the page lists know of them. */
+static void frames_forget(const uintptr_t *frame, uint32_t n)
 {
-    struct frame_list *l;
-    uint32_t i, flags, limit, pages = 0;
-    int id = 0, held = 0;
+    uint32_t i, pages = 0;
+    int id = 0;
 
     for (i = 0; i < n; i++) {
         lru_freed(frame[i] * PAGE_SIZE);
@@ -5020,6 +5049,20 @@ static void frames_free(const uintptr_t *frame, uint32_t n)
         }
     }
     mem_uncharge(id, pages);
+}
+
+/**
+ * Free the `n` frames `frame`, whose last references `frame_drop` took
+ * (`frames_forget`): each goes onto the running processor's list, or to the
+ * pool when it lies in the window or the processor has no list. Any context.
+ */
+static void frames_free(const uintptr_t *frame, uint32_t n)
+{
+    struct frame_list *l;
+    uint32_t i, flags, limit;
+    int held = 0;
+
+    frames_forget(frame, n);
     flags = kirq_save();
     l = _frame_lists[arch_cpu_id()];
     for (i = 0; i < n; i++) {
@@ -5050,6 +5093,17 @@ static void frames_free(const uintptr_t *frame, uint32_t n)
     kirq_restore(flags);
 }
 
+/** The frames on the list `l`, a count at one moment without its lock. */
+static uint32_t list_frames(const struct frame_list *l)
+{
+    uint32_t n = *(const volatile uint32_t *)&l->count;
+
+#if MMU_HUGE
+    n += 2u * *(const volatile uint32_t *)&l->pairs;
+#endif
+    return n;
+}
+
 uint32_t paging_lists_drain(void)
 {
     uint32_t c, flags, got = 0;
@@ -5057,12 +5111,15 @@ uint32_t paging_lists_drain(void)
     for (c = 0; c < NR_CPUS; c++) {
         struct frame_list *l = _frame_lists[c];
 
-        if (!l || *(const volatile uint32_t *)&l->count == 0) {
+        if (!l || list_frames(l) == 0) {
             continue;
         }
         flags = spin_lock_irqsave(&l->lock);
-        got += l->count;
+        got += list_frames(l);
         list_give(l, l->count);
+#if MMU_HUGE
+        pairs_give(l, l->pairs);
+#endif
         spin_unlock_irqrestore(&l->lock, flags);
     }
     return got;
@@ -5090,6 +5147,9 @@ void paging_lists_start(void)
     high = (mem_wmark_low() - mem_reserve_frames()) / (size_t)(cpus > 0 ? cpus : 1);
     high = high > 4u * _list_batch ? high : 4u * _list_batch;
     _list_high = high < FRAME_LIST_MOST ? (uint32_t)high : (uint32_t)FRAME_LIST_MOST;
+#if MMU_HUGE
+    _list_pairs = _list_batch < FRAME_LIST_PAIRS ? _list_batch : FRAME_LIST_PAIRS;
+#endif
     for (c = 0; c < NR_CPUS; c++) {
         struct frame_list *l = cpu_table[c].online ? kalloc_pages(1, NULL) : NULL;
 
@@ -5201,6 +5261,64 @@ static uintptr_t pool_take_run(uint32_t count)
     return frame;
 }
 
+#if MMU_HUGE
+/** Take the lowest pairs above the window onto the list `l`, which has none,
+ * half of what it may keep, in one walk of the pool, the lowest on top. The
+ * list's lock is held. */
+static void pairs_fill(struct frame_list *l)
+{
+    uint32_t i, n, want = (_list_pairs + 1u) / 2u;
+    uintptr_t at;
+
+    spin_lock(&frame_lock);
+    at = _next_free_upper;
+    for (n = 0; n < want; n++) {
+        at = frame_run_free(at, _frames_number, 2);
+        if (at >= _frames_number) {
+            break;
+        }
+        for (i = 0; i < 2u; i++) {
+            pool_take(at + i);
+            _frames[at + i] = FRAME_LISTED;
+        }
+        l->pair[want - 1u - n] = (uint32_t)at;
+        at += 2u;
+    }
+    spin_unlock(&frame_lock);
+    for (i = 0; n < want && i < n; i++) {
+        l->pair[i] = l->pair[want - n + i];
+    }
+    l->pairs = n;
+}
+
+/** The first of two consecutive frames from the running processor's list,
+ * each with one reference; `_frames_number` when it has no list or the pool
+ * has no such run above its hint. */
+static uintptr_t pair_take(void)
+{
+    uintptr_t frame = _frames_number, i;
+    uint32_t flags = kirq_save();
+    struct frame_list *l = _frame_lists[arch_cpu_id()];
+
+    if (l) {
+        spin_lock(&l->lock);
+        if (l->pairs == 0) {
+            pairs_fill(l);
+        }
+        if (l->pairs != 0) {
+            frame = l->pair[--l->pairs];
+        }
+        spin_unlock(&l->lock);
+    }
+    kirq_restore(flags);
+    for (i = 0; frame < _frames_number && i < 2u; i++) {
+        (void)anon_mark(frame + i, 0);
+        _frames[frame + i] = 1;
+    }
+    return frame;
+}
+#endif
+
 /** A frame on a processor's list breaks the run it lies in, so the lists are
  * emptied before a run is given up. */
 uintptr_t alloc_frames(uint32_t count)
@@ -5211,6 +5329,14 @@ uintptr_t alloc_frames(uint32_t count)
     if (count == 0 || framefail_now() || !mem_may_take(0)) {
         return 0;
     }
+#if MMU_HUGE
+    if (count == 2) {
+        frame = pair_take();
+        if (frame < _frames_number) {
+            return frame * PAGE_SIZE;
+        }
+    }
+#endif
     do {
         frame = pool_take_run(count);
     } while (frame >= _frames_number && lists_gave(&last));
@@ -5872,7 +5998,7 @@ size_t frame_free_total(void)
 
     for (c = 0; c < NR_CPUS; c++) {
         if (_frame_lists[c]) {
-            n += *(const volatile uint32_t *)&_frame_lists[c]->count;
+            n += list_frames(_frame_lists[c]);
         }
     }
     return n;
@@ -6306,6 +6432,43 @@ uint32_t frame_unref(uintptr_t phys)
     return left;
 }
 
+#if MMU_HUGE
+/** A pair one of whose frames is still held, or that lies in the window,
+ * goes back a frame at a time. */
+void free_frame_pair(uintptr_t phys)
+{
+    struct frame_list *l;
+    uintptr_t frame[2];
+    uint32_t flags;
+    int last[2], i, kept = 0;
+
+    for (i = 0; i < 2; i++) {
+        frame[i] = phys / PAGE_SIZE + (uintptr_t)i;
+        (void)frame_drop(frame[i], 1, &last[i]);
+    }
+    if (last[0] && last[1] && frame[0] >= _window_frames) {
+        flags = kirq_save();
+        l = _frame_lists[arch_cpu_id()];
+        if (l) {
+            frames_forget(frame, 2);
+            spin_lock(&l->lock);
+            if (l->pairs >= _list_pairs) {
+                pairs_give(l, (_list_pairs + 1u) / 2u);
+            }
+            l->pair[l->pairs++] = (uint32_t)frame[0];
+            spin_unlock(&l->lock);
+            kept = 1;
+        }
+        kirq_restore(flags);
+    }
+    for (i = 0; !kept && i < 2; i++) {
+        if (last[i]) {
+            frames_free(&frame[i], 1);
+        }
+    }
+}
+#endif
+
 /** `frame_unref` of the `n` frames `phys`, at most RMAP_RUN, which frees
  * those whose last reference it was together, as Linux's folios_put does. */
 static void frame_unref_run(const uintptr_t *phys, uint32_t n)
@@ -6636,7 +6799,9 @@ static void zap_free(page_dir_t *dir, uintptr_t lo, uintptr_t hi)
             }
         }
     }
-    frame_unref_run(gone, n);
+    if (n != 0) {
+        frame_unref_run(gone, n);
+    }
 }
 
 /**
