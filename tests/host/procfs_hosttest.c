@@ -184,11 +184,12 @@ int devfs_disk_row(int index, struct devfs_disk_row *row)
 }
 
 /** No loop device has a backing file. */
-const char *loop_backing(int index, int *autoclear)
+int loop_backing(int index, char path[LOOP_PATH_MAX], int *autoclear)
 {
     (void)index;
+    (void)path;
     *autoclear = 0;
-    return NULL;
+    return 0;
 }
 
 /** No radio is registered. */

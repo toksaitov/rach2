@@ -33,14 +33,10 @@
 #define DISK_MAX   8
 #define DISK_PARTS PART_MAX
 
-/* IDENTIFY string fields, in characters, as ATA lays them out. */
-#define DISK_MODEL_CHARS    40 /* words 27-46 */
+/* IDENTIFY's other string fields, in characters, as ATA lays them out; the
+ * model's is DISK_MODEL_CHARS (block.h). */
 #define DISK_SERIAL_CHARS   20 /* words 10-19 */
 #define DISK_FIRMWARE_CHARS 8  /* words 23-26 */
-/* A stick's unit serial page can be longer than IDENTIFY's field; one
- * that does not fit here is not published, since a prefix of a serial does
- * not identify a disk. */
-#define DISK_SERIAL_MAX     63
 
 /** A raw window: a partition view and whether its node exists now. */
 struct disk_window {
