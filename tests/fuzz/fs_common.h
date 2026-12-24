@@ -14,8 +14,9 @@
 #include "../../rach2/sys/lib/kerrno.h"
 #include "../../rach2/sys/proc/process.h"
 
-/* The one process, current on the one processor. */
-process_t proc_a;
+/* The one process, root without a capability, current on the one processor. */
+static const struct cred proc_a_cred = {.refs = 1, .id = 1};
+process_t proc_a = {.cred = &proc_a_cred};
 struct percpu cpu_table[NR_CPUS] = {{&proc_a}};
 
 /** A kernel panic: trap, so that the fuzzer reports the input. */
