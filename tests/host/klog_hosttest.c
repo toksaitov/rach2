@@ -28,9 +28,10 @@
  * has no interrupts to land in the middle, so the count is what stands in for
  * the case that cannot be staged here.
  *
- * `host_cpu` is the processor a call runs on, and processor 0 holds the big
- * lock (`smp_serialized`), so a row makes a record on processor 1 to have it
- * kept for later, as a record made in an NMI or without the big lock is.
+ * `host_cpu` is the processor a call runs on, and processor 0 may write a
+ * record out at once wherever it is made (`smp_serialized`), so a row makes a
+ * record on processor 1 to have it kept for later, as one made in an NMI or
+ * with interrupts off is.
  */
 
 /* The kernel headers define the fixed-width types themselves, so nothing
@@ -263,8 +264,8 @@ uint64_t tick_count(void)
     return kernel_ticks;
 }
 
-/** Processor 0 holds the big lock: its records are written at once, and
- * another's are kept for later. */
+/** Processor 0's records are written at once, as those of a processor that is
+ * the only one started or in a panic, and another's are kept for later. */
 int smp_serialized(void)
 {
     return host_cpu == 0;
@@ -814,8 +815,8 @@ static void panic_burst_rows(void)
 }
 
 /**
- * The records kept for later, made in an NMI or by a processor without the
- * big lock: they reach the ring and the destinations in the order they were
+ * The records kept for later, made in an NMI or with interrupts off: they
+ * reach the ring and the destinations in the order they were
  * made, ahead of a record made after them, inside another record's delivery
  * too; and a slot a stopped processor left part built holds back the
  * records after it until a panic skips it.
@@ -824,12 +825,12 @@ static void kept_rows(void)
 {
     char text[CAP];
 
-    /* Kept on one processor, then a record of the holder's. */
+    /* Kept on one processor, then a record that goes out at once. */
     reset();
     host_cpu = 1;
     klog(KLOG_ERR, "watchdog", "first: kept");
     klog(KLOG_ERR, "watchdog", "second: kept");
-    CHECK("a record without the big lock does not reach the ring", klog_len() == 0);
+    CHECK("a record made with interrupts off does not reach the ring", klog_len() == 0);
     CHECK("and is kept", klog_kept());
     host_cpu = 0;
     klog(KLOG_INFO, "holder", "next: a record of the holder's");
@@ -914,7 +915,7 @@ static void kept_beside_rows(void)
     CHECK("and every one reaches the ring once",
           count_lines(text) == KLOG_DEFER_MAX + 2 && !klog_kept());
 
-    /* A record of the big lock's holder while processor 1 writes. */
+    /* A record of processor 0 while processor 1 writes. */
     reset();
     klog_owner = 2;
     klog_users = 1;

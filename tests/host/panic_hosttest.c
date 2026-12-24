@@ -138,7 +138,7 @@ unsigned int arch_atomic_xchg(volatile unsigned int *p, unsigned int value)
     return was;
 }
 
-/** One processor, which holds the big lock: no record is kept for later. */
+/** One processor, the only one started: no record is kept for later. */
 int smp_serialized(void)
 {
     return 1;

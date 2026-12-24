@@ -231,6 +231,11 @@
           "source": "scenario"
         },
         {
+          "assertion_id": "callstat",
+          "checks": "tests/host/callstat_hosttest.c compiles with its host-deps sources under ASan and UBSan and exits 0",
+          "source": "scenario"
+        },
+        {
           "assertion_id": "clockref",
           "checks": "tests/host/clockref_hosttest.c compiles with its host-deps sources under ASan and UBSan and exits 0",
           "source": "scenario"
