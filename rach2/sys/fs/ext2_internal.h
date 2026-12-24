@@ -32,10 +32,10 @@
  * `state_lock`; an inode is found, held, loaded, ended and freed under them
  * and without the big lock (`ext2_node_for`, `ext2_put`).
  *
- * The big lock covers what is the VFS's or another part's: a mount's flags
- * and `write_error` and the record of a removed file's shared mappings
- * (`ext2_put`), for which it is taken here (`ext2_big_enter`). The cache's
- * writes have a lock of their own (bcache.h). A reader may run without it:
+ * Nothing here takes the big lock. A mount's flags and `write_error` are the
+ * VFS's and change by its calls (`vfs_mount_stop`), the record of a removed
+ * file's shared mappings has a lock of its own (`ext2_put`), and so have the
+ * cache's writes (bcache.h). A reader may run without it:
  * `lookup`, `read`, `readdir`, `getattr`, `open`, `release`, `hold` and `put`
  * of a node the caller holds (the type sets `reads_unlocked`), which sees a
  * change of the mode, the owner and the group whole (`ext2_node_rights_set`).
@@ -929,8 +929,6 @@ void ext2_node_nlink_set(struct ext2_node *n, uint32_t nlink);
 void ext2_stamp(struct ext2_node *n, int which);
 void ext2_stamp_batch(struct ext2_node *n, int which);
 int ext2_em_strict(const struct ext2_mount *em);
-int ext2_big_enter(void);
-void ext2_big_exit(int taken);
 int ext2_em_sync(struct ext2_mount *em);
 void ext2_em_balance(struct ext2_mount *em);
 void ext2_node_share(struct ext2_mount *em, struct ext2_node *n, uint32_t block);

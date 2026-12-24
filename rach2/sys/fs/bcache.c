@@ -1749,22 +1749,14 @@ static int sync_leaves(const struct bbuf *b, const struct sync_scope *scope)
 
 /**
  * Record a failed write or flush of `dev` at sector `lba` against its mounts,
- * which go read-only (`vfs_device_failed`). Their records change under the
- * big lock, which a caller without it takes here, with `wb_lock` given up
- * meanwhile, since the big lock comes before it in the order.
+ * which go read-only (`vfs_device_failed`), with `wb_lock` given up meanwhile,
+ * since the end of the change may sleep in a write-back a file system put off.
  */
 static void device_failed(block_device_t *dev, uint64_t lba, int rc)
 {
     int held = wb_out();
-    int big = !bkl_held();
 
-    if (big) {
-        bkl_enter();
-    }
     vfs_device_failed(dev, lba, rc);
-    if (big) {
-        bkl_exit();
-    }
     wb_back(held);
 }
 

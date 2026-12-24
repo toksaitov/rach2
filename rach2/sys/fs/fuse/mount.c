@@ -473,9 +473,9 @@ static struct vfs_ops fuse_ops;
 static const struct vfs_type fuse_type = {
     "fuse",         fuse_mount,  &fuse_ops,       0, 1, VFS_NAMES_ASKED, 0, 1, 1, 0,
     VFS_DIRECT_ANY, fuse_option, VFS_ENDS_MOUNTS, 1};
-static const struct vfs_type fuseblk_type = {"fuseblk",       fuse_mount,  &fuse_ops, 0, 0,
-                                             VFS_NAMES_ASKED, 0,           1,         1, 0,
-                                             VFS_DIRECT_ANY,  fuse_option, 1,         1};
+static const struct vfs_type fuseblk_type = {
+    "fuseblk",      fuse_mount,  &fuse_ops,       0, 0, VFS_NAMES_ASKED, 0, 1, 1, 0,
+    VFS_DIRECT_ANY, fuse_option, VFS_ENDS_MOUNTS, 1};
 
 const struct vfs_ops *fuse_mount_ops(void)
 {

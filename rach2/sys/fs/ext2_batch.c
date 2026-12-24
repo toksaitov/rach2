@@ -778,15 +778,12 @@ fail:
  * Record a failure `rc` of the batch: the first one's errno kept for the
  * mount's life, the error bit set in memory, the mount made read-only, its
  * `write_error` set when it has none, and the failure recorded for each
- * description's next fsync and syncfs to report (`vfs_wb_err_set`). The
- * mount's flags and `write_error` are the VFS's, which the big lock keeps,
- * so it is taken for them. A memory refusal alone is returned without
- * recording a failure. Returns `rc`.
+ * description's next fsync and syncfs to report (`vfs_wb_err_set`). A memory
+ * refusal alone is returned without recording a failure. Returns `rc`.
  */
 int ext2_writeback_error(struct ext2_mount *em, int rc)
 {
     struct ext2_writeback *wb = em->wb;
-    int big;
 
     if (rc == -ENOMEM && !(em->dev->flags & (BLOCK_GONE | BLOCK_WRITE_FAILED))) {
         return rc;
@@ -800,16 +797,10 @@ int ext2_writeback_error(struct ext2_mount *em, int rc)
         spin_unlock_irqrestore(&wb->lock, flags);
     }
     (void)ext2_state_change(em, EXT2_ERROR_FS, 0);
-    big = ext2_big_enter();
-    if (!(em->mnt->flags & VFS_MS_RDONLY)) {
+    if (vfs_mount_stop(em->mnt, rc)) {
         klog(KLOG_WARN, "ext2", "writeback: error %d: remounting read-only", -rc);
     }
-    em->mnt->flags |= VFS_MS_RDONLY;
-    if (!em->mnt->write_error) {
-        em->mnt->write_error = rc;
-    }
     vfs_wb_err_set(em->mnt, rc);
-    ext2_big_exit(big);
     return rc;
 }
 

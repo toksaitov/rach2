@@ -7080,13 +7080,10 @@ static int32_t remount_call(const isr_params_t *params, uint32_t flags)
         n = mount_path(SC_ARG(params, 1), &tpath, NULL);
     }
     if (n == 0) {
-        int big = flags & MS_BIND ? 0 : big_take();
-
         n = remount_at(
             tpath, atime_flags(flags & ~(uint32_t)(MS_REMOUNT | MS_BIND | MS_REC)),
             (flags & MS_BIND) != 0, data,
             !(flags & (VFS_MS_NOATIME | VFS_MS_NODIRATIME | VFS_MS_RELATIME | MS_STRICTATIME)));
-        big_give(big);
         path_buf_put(tpath);
     }
     kfree(data);

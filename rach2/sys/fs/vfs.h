@@ -712,10 +712,9 @@ struct vfs_type {
      * each taking it itself for a step that needs it, as the last hold on an
      * ext2 file with no name does. A close of a descriptor on the type, or on
      * a node of it, then takes the lock only there. A type that sets
-     * `reads_unlocked` sets it. VFS_ENDS_MOUNTS for a type whose `mount` and
-     * `unmount` run without it too: what its mounts share has a lock of its
-     * own. A type of a disk has not that value, since the table of the disks is
-     * under the big lock. */
+     * `reads_unlocked` sets it. VFS_ENDS_MOUNTS for a type whose `mount`,
+     * `prepare_unmount`, `shutdown` and `unmount` run without it too: what its
+     * mounts share has a lock of its own. */
     int ends_unlocked;
 #define VFS_ENDS_MOUNTS 2
     /* Nonzero for a type whose `read` and `write` move the bytes of a
@@ -890,8 +889,13 @@ struct vfs_mount {
     uint64_t max_bytes;
     /* The error of the first failed write, 0 for none: the latch that
      * keeps the mount read-only for the rest of its life, which a remount
-     * read-write refuses. A sync reports errors through `wb_err`. */
+     * read-write refuses. A sync reports errors through `wb_err`. Set under
+     * the table's lock with the flag (`vfs_mount_stop`). */
     int write_error;
+    /* On a base mount, how often a fault made it read-only (`vfs_mount_stop`),
+     * by which a remount finds one that came while it ran. Under the table's
+     * lock, as every change of `flags` once the mount is made. */
+    uint32_t stops;
     /* Set while a remount makes this mount read-only, from the check for
      * writers on (`fd_mount_readonly_begin`) to the flag's change: an open
      * for writing is refused with EROFS meanwhile (`fd_ofd_access`), as
@@ -2408,9 +2412,25 @@ int vfs_remount_walked(struct vfs_mount *m, uint32_t flags, const char *options,
  * device records this one once for the syncs to report (`vfs_wb_err_set`),
  * however many binds show it, so that a sync between two records does not
  * report one failure twice. The buffer cache calls it for a failed write or
- * flush (`bcache_flush`) and for a device that has gone. Under the big lock.
+ * flush (`bcache_flush`) and for a device that has gone. It finds the mounts in
+ * a read section of RCU, and may sleep at its end (`vfs_seq_end`).
  */
 void vfs_device_failed(block_device_t *dev, uint64_t lba, int rc);
+
+/** Change the flags `mask` of the mount `m` to those of `flags`, in one step
+ * beside every other change of them. Does not sleep. */
+void vfs_mount_flags_set(struct vfs_mount *m, uint32_t mask, uint32_t flags);
+
+/** Have a fault make the file system of the base mount `base` read-only, as
+ * Linux sets SB_RDONLY, and keep `error`, a negative errno, as its first failed
+ * write, or 0 for a fault that failed none. A remount under way does not undo
+ * it. Returns whether the file system was writable. Does not sleep. */
+int vfs_mount_stop(struct vfs_mount *base, int error);
+
+/** Whether mounts of `type` are made, shut down and unmounted without the big
+ * lock: those of the types that are all in memory and of a type that says so
+ * (VFS_ENDS_MOUNTS). */
+int vfs_type_unlocked(const struct vfs_type *type);
 
 /**
  * The file system `base` shows halted after an error its own check must

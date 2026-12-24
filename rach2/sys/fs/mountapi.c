@@ -482,11 +482,10 @@ static int config_create(struct fs_context *fc)
 }
 
 /** FSCONFIG_CMD_RECONFIGURE: change the file system as the context says. One
- * that was picked needs the privilege a remount does. The change runs under the
- * big lock, as that of mount(2) with MS_REMOUNT does. */
+ * that was picked needs the privilege a remount does. */
 static int config_change(struct fs_context *fc)
 {
-    int big, rc;
+    int rc;
 
     if (fc->phase != FS_RECONF_PARAMS) {
         return -EBUSY;
@@ -494,14 +493,7 @@ static int config_change(struct fs_context *fc)
     if (fc->picked ? !cred_privileged() : !mount_privileged(fc->type)) {
         return -EPERM;
     }
-    big = !bkl_held();
-    if (big) {
-        bkl_enter();
-    }
     rc = vfs_fs_reconfigure(fc->base, fc->flags, fc->mask, fc->options);
-    if (big) {
-        bkl_exit();
-    }
     if (rc != 0) {
         fc->phase = FS_FAILED;
         return rc;

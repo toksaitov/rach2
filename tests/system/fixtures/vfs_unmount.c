@@ -251,7 +251,7 @@ static int vfs_getattr(struct vfs_mount *m, void *node, struct vfs_stat *st)
     return 0;
 }
 /** `vfs_getattr`, which needs no big lock here. */
-static int getattr_any(struct vfs_mount *m, void *node, struct vfs_stat *st)
+static int vfs_getattr_any(struct vfs_mount *m, void *node, struct vfs_stat *st)
 {
     return vfs_getattr(m, node, st);
 }
@@ -342,9 +342,21 @@ static int type_moves(const struct vfs_type *t)
     return 0;
 }
 /** Every type here has pages of files. */
-static int type_unlocked(const struct vfs_type *t)
+static int type_in_memory(const struct vfs_type *t)
 {
     (void)t;
+    return 0;
+}
+/** No volume here is held up by a mount whose server is gone. */
+static struct vfs_mount *volume_to_write(uint32_t nr)
+{
+    (void)nr;
+    return NULL;
+}
+/** Nothing is left to write: `volume_to_write` gives no volume. */
+static int mount_write(struct vfs_mount *m)
+{
+    (void)m;
     return 0;
 }
 /** Count the namespace lock taken. */

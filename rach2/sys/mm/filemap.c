@@ -2400,8 +2400,7 @@ struct dshare_walk {
  * bucket since. A record in a bucket keeps its base mount's file system in
  * use, and an unmount takes the last out before the mount's own record goes,
  * a grace period later: so a caller that does not know the mount for one that
- * stays enters it in the RCU read section of this call, or under the big
- * lock, under which an unmount decides. */
+ * stays enters it in the RCU read section of this call. */
 static struct dshare *dshare_walk_next(struct dshare_walk *w)
 {
     struct dshare *ds = NULL;
@@ -2426,7 +2425,6 @@ int filemap_sync_mount(struct vfs_mount *mnt)
     struct dshare *ds;
     int rc = 0;
 
-    bkl_assert_held();
     while ((ds = dshare_walk_next(&w)) != NULL) {
         if (ds->mnt == mnt) {
             int err = dshare_sync(ds, 0, 0xFFFFFFFFu, NULL, 0);
@@ -2525,8 +2523,7 @@ int filemap_writeback_all(void)
  * unmount has drained those. Called by the unmount after its operations
  * drained and before the file system is written; no step of the unmount
  * after this one can fail and return the mount to active (`unmount_mount`),
- * so the dropped stores never belong to a live mount. Under the big lock,
- * and this may sleep.
+ * so the dropped stores never belong to a live mount. May sleep.
  */
 void filemap_unmount(struct vfs_mount *mnt)
 {

@@ -2386,22 +2386,27 @@ static struct vfs_mount *image_host;
  * Write out the file system of mount `m` and mark it unmounted cleanly, for
  * a power off: its type's `shutdown`, which waits SHUTDOWN_WRITERS_MS at
  * most for the writers inside, or else its namespace lock, taken and never
- * given back, and `prepare_unmount`. Under the big lock, as a volume's
- * unmount. May sleep. @return 1 when it was marked clean.
+ * given back, and `prepare_unmount`. Under the big lock for a type whose
+ * unmount needs it (`vfs_type_unlocked`), KRFFS. May sleep. @return 1 when it
+ * was marked clean.
  */
 static int shutdown_mount(struct vfs_mount *m)
 {
     const struct vfs_ops *ops = m->type->ops;
-    int clean;
+    int clean, big = !vfs_type_unlocked(m->type);
 
-    bkl_enter();
+    if (big) {
+        bkl_enter();
+    }
     if (ops->shutdown) {
         clean = ops->shutdown(m, tick_count() + MS_TO_TICKS(SHUTDOWN_WRITERS_MS)) == 0;
     } else {
         vfs_ns_lock(m);
         clean = !ops->prepare_unmount || ops->prepare_unmount(m) == 0;
     }
-    bkl_exit();
+    if (big) {
+        bkl_exit();
+    }
     return clean;
 }
 
@@ -2515,15 +2520,18 @@ static void shutdown_others(uint64_t deadline)
  * it waits for, and only that process can let it go: a shutdown that waited for
  * it with scheduling off would wait for ever on an idle machine.
  *
- * The big lock is taken next and kept to the end, since it is what guards the
- * page cache of a KRFFS root and the consoles. Scheduling is disabled then, so
- * that nothing else runs on this processor: the timer does not switch away
- * from a system call (`in_syscall`), and `sched_disable` covers the debug shell
- * and the kernel threads, where it would. Between the unmount
+ * The big lock is taken next and kept to the end for the two things that only
+ * it guards, the page cache of a KRFFS root and the ports of a virtio console,
+ * on a machine that has one of them; the USB stack, netconsole, the cards and
+ * the virtio disks have locks of their own. It is taken while the scheduler
+ * runs, since a holder that waits would never let it go after. Scheduling is
+ * disabled then, so that nothing else runs on this processor: the timer does
+ * not switch away from a system call (`in_syscall`), and `sched_disable` covers
+ * the debug shell and the kernel threads, where it would. Between the unmount
  * and `sched_disable` only the wait for the USB thread's pass to end sleeps
- * (`usb_thread_park`), after which nothing serves a stick; without a root on
- * a disk to unmount, the page cache is flushed before it as well, so that
- * what a stick is still owed reaches it.
+ * (`usb_thread_park`), after which nothing serves a stick; without a root on a
+ * disk to unmount, the page cache is flushed before it as well, so that what a
+ * stick is still owed reaches it.
  *
  * A KRFFS root on a disk is flushed and its dirty-mount flag cleared
  * (`krffs_disk_mark_clean`), and the clean-unmount line is printed only when
@@ -2583,7 +2591,9 @@ void kernel_shutdown(int how)
                  image_host->source);
         }
     }
-    bkl_enter();
+    if (!root || virtio_console_present()) {
+        bkl_enter();
+    }
     if (!_krffs_on_disk && !root) {
         (void)pc_sync();
     }
