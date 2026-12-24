@@ -245,7 +245,7 @@ static struct spinlock lock_s = SPINLOCK_INIT_NAMED("lock_s");
 static struct spinlock lock_t1 = SPINLOCK_INIT_NAMED("lock_t1");
 static struct spinlock lock_t2 = SPINLOCK_INIT_NAMED("lock_t2");
 static struct lockdep_key mutex_key;
-static struct lockdep_map mutex_m;
+static struct lockdep_map mutex_m, mutex_n;
 
 /** Take `first` and then `second`, and let both go. */
 static void nest(struct spinlock *first, struct spinlock *second)
@@ -366,6 +366,9 @@ static void row_sleep(void)
     lockdep_release(&mutex_m, 0x1004u);
     check(said("sleeping lock mutex_m at 0x1000 under spinlock lock_s at "),
           "a sleeping lock under a spinlock is reported");
+    lockdep_acquire(&mutex_n, 0, LOCKDEP_SLEEP_TRY, 0x1100u);
+    lockdep_release(&mutex_n, 0x1104u);
+    check(!said("sleeping lock mutex_n"), "a trylock of one that succeeds is not");
     lockdep_bkl_acquire(0x2000u);
     check(said("big lock at 0x2000 under spinlock lock_s at "),
           "the big lock under a spinlock is reported");
@@ -627,6 +630,7 @@ static void row_inject(void)
 int main(void)
 {
     lockdep_init_map(&mutex_m, "mutex_m", &mutex_key);
+    lockdep_init_map(&mutex_n, "mutex_n", &mutex_key);
     row_ab_ba();
     row_three();
     row_irq();

@@ -66,9 +66,10 @@ struct lockdep_held {
 };
 
 /* How `lockdep_acquire` takes the lock. */
-#define LOCKDEP_SPIN     0 /* a spinlock, waited for */
-#define LOCKDEP_TRY      1 /* a spinlock taken by a trylock that succeeded */
-#define LOCKDEP_SLEEPING 2 /* a sleeping lock: a mutex, rwsem or sleep_lock */
+#define LOCKDEP_SPIN      0 /* a spinlock, waited for */
+#define LOCKDEP_TRY       1 /* a spinlock taken by a trylock that succeeded */
+#define LOCKDEP_SLEEPING  2 /* a sleeping lock: a mutex, rwsem or sleep_lock */
+#define LOCKDEP_SLEEP_TRY 3 /* a sleeping lock taken by a trylock that succeeded */
 
 #ifdef RACH2_LOCKDEP
 
