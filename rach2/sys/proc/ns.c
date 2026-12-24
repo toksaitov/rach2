@@ -222,21 +222,23 @@ static void pidns_free_rcu(struct rcu_head *head)
     kfree(ns);
 }
 
-/** The end of the network or IPC namespace `c`, which lets go of its objects
- * under the big lock: the interfaces and the queues need it. */
+/** The end of the network or IPC namespace `c`, which lets go of its objects:
+ * the interfaces under the network's own locks, the queues under the big lock,
+ * which they need. */
 static void objects_gone(struct ns_common *c)
 {
-    int big = !bkl_held();
+    int big;
 
-    if (big) {
-        bkl_enter();
-    }
     if (c->kind == NS_NET) {
         net_ns_gone((struct netns *)c);
         kfree(((struct netns *)c)->lo);
-    } else {
-        ipc_ns_gone((struct ipcns *)c);
+        return;
     }
+    big = !bkl_held();
+    if (big) {
+        bkl_enter();
+    }
+    ipc_ns_gone((struct ipcns *)c);
     if (big) {
         bkl_exit();
     }
