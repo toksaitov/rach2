@@ -157,7 +157,7 @@ Other checks:
 
 ## What is left
 
-For #6943, by name:
+For #6943, by name; all of it but `/dev/dri` and the disks is done, and [its page](last-places.md) has it:
 
 * the texts of `/proc` that `procfs_plain[]` marks `big` (disks, partitions, `diskstats`, `vmstat`, `locks`, USB, loop devices, `devices`), with `swaps`, `asound`, `irq` and `fdinfo`; the texts and attributes of block devices and `rtc0` in `/sys`, and `resourceN` of a PCI function;
 * the listing and the attributes of `/dev` and of `/dev/dri`, which are most of the `statx` and `fstat` left in a start, the write, open and close of `/dev/kmsg`, and the seeks of the framebuffer and the raw disks;
