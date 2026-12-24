@@ -24,12 +24,10 @@
  * `wb->list_lock` (fs/buffer.c:1179-1210, mm/page-writeback.c:2789-2802,
  * fs/fs-writeback.c:2654), and writeback lets `list_lock` go around each
  * inode's write (fs/fs-writeback.c:2003-2016). The block layer's requests need
- * no lock of the cache's: a miss reads with neither. A sync and a reserve let a
- * caller's big lock go for their length (`big_out`), since their walks of the
- * dirty lists, under `wb_lock`, can take tens of milliseconds between two
- * requests. A holder marks its buffer dirty only under `wb_lock` and
- * `cache_spin`, so a buffer that no one holds keeps its dirty bit while either
- * is held, and a dirty one keeps its key while `wb_lock` is.
+ * no lock of the cache's: a miss reads with neither. A holder marks its buffer
+ * dirty only under `wb_lock` and `cache_spin`, so a buffer that no one holds
+ * keeps its dirty bit while either is held, and a dirty one keeps its key while
+ * `wb_lock` is.
  */
 
 #include "bcache.h"
@@ -123,58 +121,6 @@ static void wb_back(int held)
         mutex_lock(&wb_lock);
     }
 }
-
-#ifndef RACH2_HOSTTEST
-/**
- * Let go of the big lock, whatever its depth, for a sync or a reserve,
- * which needs none and can walk every dirty buffer between two of its
- * requests, tens of milliseconds with a gigabyte dirty: the depth the
- * caller held, for `big_back`, 0 for none. A request sleeps, which lets the
- * lock go in any case, so the caller keeps nothing across the call that the
- * lock alone guards. Linux's writeback walks its lists under locks of their
- * own and none of the whole kernel's.
- */
-static int big_out(void)
-{
-    uint32_t flags;
-    int depth;
-
-    if (!bkl_held()) {
-        return 0;
-    }
-    flags = kirq_save();
-    depth = bkl_drop();
-    kirq_restore(flags);
-    return depth;
-}
-
-/** Take the big lock back at the depth `big_out` let go, after `wb_lock`
- * is given back, since the big lock comes first in the order. */
-static void big_back(int depth)
-{
-    uint32_t flags;
-
-    if (depth == 0) {
-        return;
-    }
-    flags = kirq_save();
-    bkl_take(depth);
-    kirq_restore(flags);
-}
-#else
-/** The host tests' stubs stand for a caller that holds the big lock
- * throughout and cannot let it go at a depth: the cache keeps it. */
-static int big_out(void)
-{
-    return 0;
-}
-
-/** Nothing to take back in a host test. */
-static void big_back(int depth)
-{
-    (void)depth;
-}
-#endif
 
 static struct bbuf *bufs;     /* every buffer, newest first, linked both ways */
 static uint32_t nbufs;        /* how many */
@@ -3178,12 +3124,11 @@ static int victim_retry(block_device_t *filling, struct victim_search *s, uint32
 }
 
 /** Let `cache_spin`, taken with `flags`, go between two batches of a victim
- * search, and at a turn's end give way (`victim_any`): pass `wb_lock`, and
- * the big lock where the caller holds it, to a processor waiting for them
- * and take the switch the tick asked for, unless the caller runs with
- * interrupts off, as a fault on a mapping inside a call with interrupts off
- * reads its block in place (`filemap_read`), and must not sleep. Linux's
- * cond_resched does nothing then (`__cond_resched`,
+ * search, and at a turn's end give way (`victim_any`): pass `wb_lock` to a
+ * processor waiting for it and take the switch the tick asked for, unless the
+ * caller runs with interrupts off, as a fault on a mapping inside a call with
+ * interrupts off reads its block in place (`filemap_read`), and must not sleep.
+ * Linux's cond_resched does nothing then (`__cond_resched`,
  * kernel/sched/core.c:7287-7292). */
 static void search_pause(struct victim_search *s, uint32_t flags)
 {
@@ -3203,15 +3148,14 @@ static void search_pause(struct victim_search *s, uint32_t flags)
 #define CLEAN_LOOK 32
 
 /**
- * A victim a miss may take without `wb_lock`: an empty buffer, a new one
- * while the cache is under its limit, or, with `look` set, the least
- * recently released clean buffer among the first CLEAN_LOOK of the release
- * order that nobody holds and no fill keeps; NULL otherwise, for the search
- * under `wb_lock`, which writes a dirty one. A buffer nobody holds stays
- * clean while `cache_spin` is held, since only a holder marks one dirty.
- * `cache_spin` is held.
+ * A victim a miss may take without `wb_lock`: an empty buffer, a new one while
+ * the cache is under its limit, or the least recently released clean buffer
+ * among the first CLEAN_LOOK of the release order that nobody holds and no fill
+ * keeps; NULL otherwise, for the search under `wb_lock`, which writes a dirty
+ * one. A buffer nobody holds stays clean while `cache_spin` is held, since only
+ * a holder marks one dirty. `cache_spin` is held.
  */
-static struct bbuf *victim_clean(int look)
+static struct bbuf *victim_clean(void)
 {
     struct bbuf *b = take_empty();
     int n = 0;
@@ -3219,7 +3163,7 @@ static struct bbuf *victim_clean(int look)
     if (!b && may_grow()) {
         b = buffer_new();
     }
-    if (b || !look) {
+    if (b) {
         return b;
     }
     for (b = lru_head; b && n < CLEAN_LOOK; b = b->lru_next, n++) {
@@ -3641,20 +3585,17 @@ static struct bbuf *fill_victim(block_device_t *dev, uint64_t blk, struct bbuf *
  * read. On failure `*error` is -ENOMEM for a cache with no buffer to
  * give, or -EIO for a failed or out-of-range read.
  *
- * A hit and a miss that finds a clean victim near the head of the release
- * order (`victim_clean`) take `cache_spin` alone, so a caller reads a cached
- * block, and fills one that the cache can make room for with no write, with
- * no other lock (`device_read`), as Linux's `__getblk_slow`
- * (fs/buffer.c:1117) needs no global lock. A miss that finds no clean
- * victim there takes `wb_lock` for the search, whose writes of a dirty
- * victim keep the order the dirty marks give, and lets it go before the
- * read. A caller with the big lock goes to that search at once, as it
- * always has, past the empties and the room under the limit. Each turn of
- * the search ends by giving way, which lets `wb_lock` go to a processor
- * waiting for it (`search_pause`), as a sleep does. A caller with
- * interrupts off, which may not sleep for `wb_lock`, searches for a clean
- * buffer alone and fails when there is none, as Linux reads nothing in a
- * fault taken with page faults off (`faulthandler_disabled`,
+ * A hit and a miss that finds a clean victim near the head of the release order
+ * (`victim_clean`) take `cache_spin` alone, so a caller reads a cached block,
+ * and fills one that the cache can make room for with no write, with no other
+ * lock (`device_read`), as Linux's `__getblk_slow` (fs/buffer.c:1117) needs no
+ * global lock. A miss that finds no clean victim there takes `wb_lock` for the
+ * search, whose writes of a dirty victim keep the order the dirty marks give,
+ * and lets it go before the read. Each turn of the search ends by giving way,
+ * which lets `wb_lock` go to a processor waiting for it (`search_pause`), as a
+ * sleep does. A caller with interrupts off, which may not sleep for `wb_lock`,
+ * searches for a clean buffer alone and fails when there is none, as Linux
+ * reads nothing in a fault taken with page faults off (`faulthandler_disabled`,
  * arch/x86/mm/fault.c:1270-1273).
  */
 static struct bbuf *get(block_device_t *dev, uint64_t blk, int blank, int *fresh, int *error)
@@ -3702,7 +3643,7 @@ again:
         goto again;
     }
     if (!wb && !search.clean) {
-        victim = victim_clean(!bkl_held());
+        victim = victim_clean();
         if (!victim) {
             cache_unlock(flags);
             wb_take();
@@ -5139,13 +5080,12 @@ static int sync_device(block_device_t *dev, int durable, uint64_t since)
 {
     int through = (block_flags(dev) & BLOCK_WRITE_THROUGH) != 0;
     struct sync_scope scope;
-    int rc, flushed, big;
+    int rc, flushed;
 
     if (dev->flags & BLOCK_WRITES_HALTED) {
         return -EIO;
     }
     k_memset(&scope, 0, sizeof(scope));
-    big = big_out();
     wb_take();
     scope.since = since && since < marks ? since : marks;
     scope.flags = unflushed_flags(dev);
@@ -5162,7 +5102,6 @@ static int sync_device(block_device_t *dev, int durable, uint64_t since)
         flushed = bcache_flush(dev);
         rc = rc != 0 ? rc : flushed;
     }
-    big_back(big);
     return rc;
 }
 
@@ -5204,14 +5143,12 @@ void bcache_recovering(block_device_t *dev, int active)
 int bcache_sync_owned(block_device_t *dev, uint64_t owner)
 {
     struct sync_scope scope;
-
-    int rc, big;
+    int rc;
 
     if (dev->flags & BLOCK_WRITES_HALTED) {
         return -EIO;
     }
     k_memset(&scope, 0, sizeof(scope));
-    big = big_out();
     wb_take();
     scope.owner = owner;
     scope.since = marks;
@@ -5219,7 +5156,6 @@ int bcache_sync_owned(block_device_t *dev, uint64_t owner)
     scope.levels = SYNC_LEVELS;
     rc = sync_passes(dev, &scope);
     wb_give();
-    big_back(big);
     return rc;
 }
 
@@ -5228,13 +5164,12 @@ int bcache_sync_owned(block_device_t *dev, uint64_t owner)
 int bcache_sync_only(block_device_t *dev, uint64_t upto, uint64_t but)
 {
     struct sync_scope scope;
-    int rc, big;
+    int rc;
 
     if (dev->flags & BLOCK_WRITES_HALTED) {
         return -EIO;
     }
     k_memset(&scope, 0, sizeof(scope));
-    big = big_out();
     wb_take();
     scope.only = 1;
     scope.but = but;
@@ -5245,7 +5180,6 @@ int bcache_sync_only(block_device_t *dev, uint64_t upto, uint64_t but)
     rc = sync_pass(dev, 2, &scope);
     wb_give();
     rc = rc != 0 ? rc : bcache_flush(dev);
-    big_back(big);
     return rc;
 }
 
@@ -6258,7 +6192,6 @@ uint32_t bcache_reserve(block_device_t *dev, uint32_t n)
     uint32_t ready = 0;
     int budget = (int)want * 2;
     const struct sync_scope reclaim = {0, 0, 0, 0, 0, 0, 1, 0, 0, 0};
-    int big = big_out();
 
     wb_take();
     for (;;) {
@@ -6289,7 +6222,6 @@ uint32_t bcache_reserve(block_device_t *dev, uint32_t n)
         }
     }
     wb_give();
-    big_back(big);
     return ready;
 }
 

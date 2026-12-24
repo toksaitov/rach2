@@ -173,23 +173,15 @@ void vfs_seq_begin(void)
     vfs_seq_begin_as(WALK_PLACES);
 }
 
-/** Run the write-back a file system put off to the end of the calling
- * thread's changes (`fs_writeback` in process.h), with the big lock let go
- * when the thread holds it, since a write-back sleeps for the disk and a
- * walk of a path waits for no lock of its own. May sleep. */
+/** Run the write-back a file system put off to the end of the calling thread's
+ * changes (`fs_writeback` in process.h), so that no walk of a path waits for
+ * the disk. Sleeps. */
 static void seq_writeback(void)
 {
     block_device_t *dev = (block_device_t *)current_proc->fs_writeback;
-    int big = bkl_held();
 
     current_proc->fs_writeback = NULL;
-    if (big) {
-        bkl_exit();
-    }
     (void)bcache_writeback(dev, bcache_marks());
-    if (big) {
-        bkl_enter();
-    }
 }
 
 /** May sleep (`seq_writeback`). */
