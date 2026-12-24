@@ -149,6 +149,14 @@ void kirq_restore(uint32_t flags)
  * and its last gives it back, and the nested ones only count. */
 static int rw_downs, rw_ups, rw_trylock_refuse;
 
+/** Nothing: no test takes the lock of an LDT. */
+void mutex_init_key(struct mutex *m, const char *name, const struct lockdep_key *key)
+{
+    (void)m;
+    (void)name;
+    (void)key;
+}
+
 /** Count the rwsem's making. */
 void rwsem_init_key(struct rwsem *s, const char *name, const struct lockdep_key *key)
 {

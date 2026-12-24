@@ -27,8 +27,11 @@
 #include "proc/futex.h"
 #include "proc/tgroup.h"
 #include "proc/ptrace.h"
-#include "proc/process_vm.h"
+#include "proc/kcmp.h"
+#include "proc/membarrier.h"
 #include "proc/pidfd.h"
+#include "proc/process_vm.h"
+#include "proc/rseq.h"
 #include "proc/seccomp.h"
 #include "proc/smp.h"
 #include "proc/ns.h"
@@ -876,27 +879,22 @@ static int syscall_relock(void);
 static void syscall_relock_end(int relock);
 
 /**
- * Read clock `clk` into `*out` from a call that may run without the big
- * lock: real time and the clocks since boot have locks of their own
- * (clock.c), while a CPU clock finds its process and sums its threads,
- * which the big lock guards, so it is resolved and read under that lock.
+ * Read clock `clk` into `*out`: real time and the clocks since boot under
+ * locks of their own (clock.c), and a CPU clock by its process, held, whose
+ * threads' times are summed under the lock the ticks and the ends of threads
+ * add under (`ptimer_times_lock`), as Linux's thread_group_cputime sums them
+ * under the group's stats_lock (kernel/sched/cputime.c).
  * @return 0, or `clock_resolve`'s error.
  */
 static int32_t clock_get(int32_t clk, struct kernel_timespec64 *out)
 {
     struct kclock c;
-    int relock = 0;
-    int32_t rc;
+    int32_t rc = clock_resolve(clk, &c);
 
-    if (clk < 0 || clk == CLOCK_PROCESS_CPUTIME_ID || clk == CLOCK_THREAD_CPUTIME_ID) {
-        relock = syscall_relock();
-    }
-    rc = clock_resolve(clk, &c);
     if (rc == 0) {
         clock_read(&c, out);
         clock_drop(&c);
     }
-    syscall_relock_end(relock);
     return rc;
 }
 
@@ -1124,13 +1122,25 @@ static void timex_put(uint8_t *b, int wide, int field, int64_t v)
 /* The ticks between two copies of the time to the CMOS clock. */
 #define NTP_RTC_TICKS (11u * 60u * TICK_HZ)
 
+/* The lock of the copies of the time to the CMOS clock (`ntp_rtc_sync`),
+ * held while one is written. */
+static struct mutex ntp_rtc_lock = {0,
+                                    -1,
+                                    0,
+                                    {0}
+#ifdef RACH2_LOCKDEP
+                                    ,
+                                    LOCKDEP_MAP_STATIC("ntp_rtc_lock")
+#endif
+};
+
 /**
  * Copy the time to the CMOS clock after a change an NTP daemon made while
  * the clock is synchronized, its status `status` without STA_UNSYNC, at
  * most once in 11 minutes, as Linux's 11-minute mode does, so that the
  * next boot starts from the time the daemon kept and not from the CMOS
  * clock's own drift. Rounded to the nearest second, since the CMOS clock
- * keeps no fraction.
+ * keeps no fraction. Of two changes at once one makes the copy.
  */
 static void ntp_rtc_sync(int32_t status)
 {
@@ -1138,20 +1148,24 @@ static void ntp_rtc_sync(int32_t status)
     int64_t sec, nsec;
     rtc_time_t t;
 
-    if ((status & STA_UNSYNC) || (last != 0 && tick_count() + 1u - last < NTP_RTC_TICKS)) {
+    if (status & STA_UNSYNC) {
         return;
     }
-    rtc_realtime(&sec, &nsec);
-    if (nsec >= 500000000) {
-        sec++;
+    mutex_lock(&ntp_rtc_lock);
+    if (last == 0 || tick_count() + 1u - last >= NTP_RTC_TICKS) {
+        rtc_realtime(&sec, &nsec);
+        if (nsec >= 500000000) {
+            sec++;
+        }
+        /* The CMOS clock's century is 2000 to 2099. */
+        if (sec >= 946684800 && sec <= 4102444799LL) {
+            rtc_time_of_seconds(sec, &t);
+            if (rtc_write_clock(&t) == 0) {
+                last = tick_count() + 1u;
+            }
+        }
     }
-    if (sec < 946684800 || sec > 4102444799LL) {
-        return; /* the CMOS clock's century: 2000 to 2099 */
-    }
-    rtc_time_of_seconds(sec, &t);
-    if (rtc_write_clock(&t) == 0) {
-        last = tick_count() + 1u;
-    }
+    mutex_unlock(&ntp_rtc_lock);
 }
 
 /* Whether a struct timex of longs, which adjtimex and clock_adjtime take,
@@ -1262,11 +1276,12 @@ long sys_clock_adjtime64(isr_params_t *params)
  * it comes alone and is not UTC, moves real time on by its minutes, as
  * Linux's timekeeping_warp_clock takes a machine's clock kept in local time
  * to UTC (kernel/time/timekeeping.c:1452-1462), which is how BusyBox's and
- * util-linux's hwclock tell the kernel of such a clock.
+ * util-linux's hwclock tell the kernel of such a clock. Of two first zones at
+ * once one moves the time.
  */
 long sys_settimeofday(isr_params_t *params)
 {
-    static int tz_set_before;
+    static volatile unsigned int tz_set_before;
     const void __user *utv = (const void __user *)SC_ARG(params, 0);
     const void __user *utz = (const void __user *)SC_ARG(params, 1);
     struct kernel_timeval tv;
@@ -1298,11 +1313,8 @@ long sys_settimeofday(isr_params_t *params)
         sys_tz.tz_minuteswest = tz.tz_minuteswest;
         sys_tz.tz_dsttime = tz.tz_dsttime;
         vclock_set_tz(tz.tz_minuteswest, tz.tz_dsttime);
-        if (!tz_set_before) {
-            tz_set_before = 1;
-            if (!utv && tz.tz_minuteswest != 0) {
-                rtc_shift_realtime((int64_t)tz.tz_minuteswest * 60, 0);
-            }
+        if (arch_atomic_xchg(&tz_set_before, 1) == 0 && !utv && tz.tz_minuteswest != 0) {
+            rtc_shift_realtime((int64_t)tz.tz_minuteswest * 60, 0);
         }
     }
     if (!utv) {
@@ -1979,15 +1991,13 @@ long sys_nanosleep(isr_params_t *params)
 /**
  * clock_nanosleep on the CPU clock `clk`, for `req` or, when `absolute`, until
  * the clock reads it. It finds the clock's process and sums its threads at
- * each turn, which the big lock guards, so it holds that lock but for the
- * sleep itself, as `clock_get` does for a reading. 0, -EINVAL for a clock of
- * no process, -EINTR or -EFAULT.
+ * each turn, as `clock_get` does for a reading, and holds nothing over the
+ * sleep. 0, -EINVAL for a clock of no process, -EINTR or -EFAULT.
  */
 static int32_t clock_nanosleep_cpu(int32_t clk, int absolute, const struct kernel_timespec *req,
                                    uintptr_t urem, int wide)
 {
     struct kclock c;
-    int relock = syscall_relock();
     int32_t rc = clock_resolve(clk, &c);
 
     if (rc == 0) {
@@ -2005,7 +2015,6 @@ static int32_t clock_nanosleep_cpu(int32_t clk, int absolute, const struct kerne
             }
         }
     }
-    syscall_relock_end(relock);
     return rc;
 }
 
@@ -3631,26 +3640,75 @@ static void uname_field(char *dst, const char *src)
 
 /* Where syslog(2)'s reader goes on from, the one place every reader shares,
  * as Linux's syslog_seq; where a read of the whole ring begins after a
- * clear; and the screen's level CONSOLE_OFF put aside, -1 for none. */
+ * clear; and the screen's level CONSOLE_OFF put aside, -1 for none. They
+ * change under `syslog_lock`, as Linux's syslog_seq under the lock of that
+ * name, which no user copy and no wait for a record is made under. */
+static struct mutex syslog_lock = {0,
+                                   -1,
+                                   0,
+                                   {0}
+#ifdef RACH2_LOCKDEP
+                                   ,
+                                   LOCKDEP_MAP_STATIC("syslog_lock")
+#endif
+};
 static uint32_t syslog_read_at;
 static uint32_t syslog_clear_at;
 static int syslog_saved_level = -1;
 
+/** The bytes of the ring the shared reader has not taken, once its place is
+ * moved past those the ring has lost. */
+static uint32_t syslog_unread(void)
+{
+    uint32_t n;
+
+    mutex_lock(&syslog_lock);
+    syslog_read_at = klog_clamp(syslog_read_at);
+    n = klog_written() - syslog_read_at;
+    mutex_unlock(&syslog_lock);
+    return n;
+}
+
+/** `klog_read_from` under `syslog_lock`, for `at` the shared reader's place,
+ * and only up to the last record that ends in the `cap` bytes, so that of two
+ * readers at once each takes other records, whole ones, as Linux's
+ * syslog_print. The part of a record that is longer than `cap` is given, or
+ * with `whole` nothing. */
+static uint32_t syslog_take(char *buf, uint32_t cap, uint32_t *at, int whole)
+{
+    uint32_t n, end;
+
+    mutex_lock(&syslog_lock);
+    n = klog_read_from(buf, cap, at);
+    if (n == cap) {
+        for (end = n; end > 0 && buf[end - 1] != '\n'; end--) {
+        }
+        if (end > 0 || whole) {
+            *at -= n - end;
+            n = end;
+        }
+    }
+    mutex_unlock(&syslog_lock);
+    return n;
+}
+
 /**
  * Copy the ring from the byte `*at` to the caller's `ubuf`, at most `len`
  * bytes, moving `*at` past what was copied, through a buffer on the stack so
- * the ring is never held across the copy. Returns the bytes copied, or
- * -EFAULT when none could be.
+ * the ring is never held across the copy. A record that no longer fits after
+ * others is left. Returns the bytes copied, or -EFAULT when none could be.
  */
 static int32_t syslog_copy(char __user *ubuf, uint32_t len, uint32_t *at)
 {
     char chunk[256];
-    uint32_t done = 0, n;
+    uint32_t done = 0, n, cap;
 
-    while (done < len &&
-           (n = klog_read_from(chunk,
-                               len - done < sizeof(chunk) ? len - done : (uint32_t)sizeof(chunk),
-                               at)) > 0) {
+    while (done < len) {
+        cap = len - done < sizeof(chunk) ? len - done : (uint32_t)sizeof(chunk);
+        n = syslog_take(chunk, cap, at, done > 0 && cap < sizeof(chunk));
+        if (n == 0) {
+            break;
+        }
         if (copy_to_user(ubuf + done, chunk, n) != 0) {
             return done > 0 ? (int32_t)done : -EFAULT;
         }
@@ -3681,28 +3739,59 @@ int syslog_allowed(void)
     return proc_capable(current_proc, CAP_SYSLOG) || proc_privileged(current_proc);
 }
 
+/** Have a read of the whole ring begin at the byte `at`, unless a clear has
+ * it begin after that already. */
+static void syslog_clear(uint32_t at)
+{
+    mutex_lock(&syslog_lock);
+    if ((int32_t)(at - klog_clamp(syslog_clear_at)) > 0) {
+        syslog_clear_at = at;
+    }
+    mutex_unlock(&syslog_lock);
+}
+
+/** Turn the screen down to the critical records, its level put aside, or
+ * with `on` back to the level put aside, if one is. */
+static void syslog_console(int on)
+{
+    mutex_lock(&syslog_lock);
+    if (on) {
+        if (syslog_saved_level >= 0) {
+            klog_set_screen_level(syslog_saved_level);
+            syslog_saved_level = -1;
+        }
+    } else {
+        if (syslog_saved_level < 0) {
+            syslog_saved_level = klog_screen_level();
+        }
+        klog_set_screen_level(KLOG_CRIT);
+    }
+    mutex_unlock(&syslog_lock);
+}
+
 uint32_t syslog_cleared(void)
 {
     return syslog_clear_at;
 }
 
 /**
- * syslog, which glibc calls klogctl: the kernel's ring as BusyBox's klogd
- * and util-linux's dmesg read it. Its arguments are the action, the buffer
- * and its length. READ waits for records past the shared reader's
- * place and takes them; READ_ALL gives the last records that fit since the
- * last CLEAR, and READ_CLEAR clears after; SIZE_UNREAD and SIZE_BUFFER are
- * the bytes the reader has not taken and the ring's size; CONSOLE_LEVEL sets
- * the lowest priority the screen shows to one less than the length, as
- * Linux's console_loglevel shows what is more urgent than it, CONSOLE_OFF
- * turns the screen down to the critical records and CONSOLE_ON back. CLOSE
- * and OPEN do nothing. Every action but those two needs a privileged caller,
- * as Linux with dmesg_restrict has it, since the ring is /dev/bootlog's,
- * which is root's. EINVAL for another action, a negative length or a level
- * out of 1 to 8, EINTR when a signal ends READ's wait.
+ * syslog, which glibc calls klogctl: the kernel's ring as BusyBox's klogd and
+ * util-linux's dmesg read it. Its arguments are the action, the buffer and its
+ * length. READ waits for records past the shared reader's place and takes them;
+ * READ_ALL gives the last records that fit since the last CLEAR, and READ_CLEAR
+ * clears up to the last it gave; SIZE_UNREAD and SIZE_BUFFER are the bytes the
+ * reader has not taken and the ring's size; CONSOLE_LEVEL sets the lowest
+ * priority the screen shows to one less than the length, as Linux's
+ * console_loglevel shows what is more urgent than it, CONSOLE_OFF turns the
+ * screen down to the critical records and CONSOLE_ON back. CLOSE and OPEN do
+ * nothing. Every action but those two needs a privileged caller, as Linux with
+ * dmesg_restrict has it, since the ring is /dev/bootlog's, which is root's.
+ * EINVAL for another action, a negative length or a level out of 1 to 8, EINTR
+ * when a signal ends READ's wait.
  *
  * The ring wakes no one, since records come from any context, so READ looks
- * again every tenth of a second.
+ * again every tenth of a second, and once more when another reader took the
+ * records it woke for.
  */
 long sys_syslog(isr_params_t *params)
 {
@@ -3729,12 +3818,15 @@ long sys_syslog(isr_params_t *params)
         if (len == 0) {
             return 0;
         }
-        while ((syslog_read_at = klog_clamp(syslog_read_at)) == klog_written()) {
-            if (sleep_until(tick_count() + MS_TO_TICKS(100), 0, "syslog_print") != 0) {
-                return -EINTR;
+        do {
+            while (syslog_unread() == 0) {
+                if (sleep_until(tick_count() + MS_TO_TICKS(100), 0, "syslog_print") != 0) {
+                    return -EINTR;
+                }
             }
-        }
-        return syslog_copy(ubuf, (uint32_t)len, &syslog_read_at);
+            rc = syslog_copy(ubuf, (uint32_t)len, &syslog_read_at);
+        } while (rc == 0);
+        return rc;
     case SYSLOG_ACTION_READ_ALL:
     case SYSLOG_ACTION_READ_CLEAR:
         if (len < 0) {
@@ -3743,33 +3835,27 @@ long sys_syslog(isr_params_t *params)
         at = syslog_tail(syslog_clear_at, (uint32_t)len);
         rc = syslog_copy(ubuf, (uint32_t)len, &at);
         if (rc >= 0 && action == SYSLOG_ACTION_READ_CLEAR) {
-            syslog_clear_at = klog_written();
+            syslog_clear(at);
         }
         return rc;
     case SYSLOG_ACTION_CLEAR:
-        syslog_clear_at = klog_written();
+        syslog_clear(klog_written());
         return 0;
     case SYSLOG_ACTION_CONSOLE_OFF:
-        if (syslog_saved_level < 0) {
-            syslog_saved_level = klog_screen_level();
-        }
-        klog_set_screen_level(KLOG_CRIT);
-        return 0;
     case SYSLOG_ACTION_CONSOLE_ON:
-        if (syslog_saved_level >= 0) {
-            klog_set_screen_level(syslog_saved_level);
-            syslog_saved_level = -1;
-        }
+        syslog_console(action == SYSLOG_ACTION_CONSOLE_ON);
         return 0;
     case SYSLOG_ACTION_CONSOLE_LEVEL:
         if (len < 1 || len > 8) {
             return -EINVAL;
         }
+        mutex_lock(&syslog_lock);
         klog_set_screen_level(len - 1);
         syslog_saved_level = -1;
+        mutex_unlock(&syslog_lock);
         return 0;
     case SYSLOG_ACTION_SIZE_UNREAD:
-        return (int32_t)(klog_written() - klog_clamp(syslog_read_at));
+        return (int32_t)syslog_unread();
     default:
         return KLOG_RING_SIZE;
     }
@@ -4090,25 +4176,28 @@ void syscall_loop_drain(void)
  * and that set or ask a timer of one, to run without the big lock, native and
  * i386, as Linux reads its timekeeper under a sequence count alone:
  * clock_gettime and clock_gettime64, gettimeofday and time read clock.c's
- * clocks, each under that clock's own lock or sequence count, and take the big
- * lock only for a CPU clock (`clock_get`); gettimeofday reads the time zone
- * without a lock, as Linux's does. A reading that falls back from the vDSO to
- * the HPET is an exit to the hypervisor of some microseconds, which no other
- * processor's call then waits for. nanosleep and clock_nanosleep sleep on those
- * clocks, and the thread's wait is under its own lock and the signal
- * state's, as Linux's do_nanosleep takes no lock but its timer's and the run
- * queue's (kernel/time/hrtimer.c), so a thread that wakes goes on without
- * waiting for the big lock; a sleep on a CPU clock takes it
- * (`clock_nanosleep_cpu`). timerfd_settime and timerfd_gettime hold the
- * descriptor and take the timers' lock (io/timerfd.c), as Linux's take the
- * timer's wait-queue lock (fs/timerfd.c). setitimer, getitimer and alarm take
- * the lock of the real-time timers (`proc_alarm_set_ns`) or that of the
- * process's processor time (`itimer_set`), as Linux's do_setitimer takes the
- * process's siglock (kernel/time/itimer.c); the leader whose timer they set
- * stays while the calling thread runs, since an exec takes its place only once
- * the process's other threads have ended (`exec_take_leader`). The i386 forms
- * with their own timespec and timeval are marked as their table is filled
- * (`ia32_syscall_init`).
+ * clocks, each under that clock's own lock or sequence count; gettimeofday
+ * reads the time zone without a lock, as Linux's does. A reading that falls
+ * back from the vDSO to the HPET is an exit to the hypervisor of some
+ * microseconds, which no other processor's call then waits for. A CPU clock and
+ * times sum the times of threads under the lock those are charged under
+ * (`clock_get`). nanosleep and clock_nanosleep sleep on those clocks, and the
+ * thread's wait is under its own lock and the signal state's, as Linux's
+ * do_nanosleep takes no lock but its timer's and the run queue's
+ * (kernel/time/hrtimer.c), so a thread that wakes goes on without waiting for
+ * the big lock. Setting the time or its rate is under real time's lock
+ * (`rtc_set_realtime`, `rtc_adjtimex`), and the timers and sleeps a step moves
+ * are told under theirs. The process's POSIX timers are found and changed in
+ * one hold of the timers' lock (io/timerfd.c). timerfd_settime and
+ * timerfd_gettime hold the descriptor and take the timers' lock (io/timerfd.c),
+ * as Linux's take the timer's wait-queue lock (fs/timerfd.c). setitimer,
+ * getitimer and alarm take the lock of the real-time timers
+ * (`proc_alarm_set_ns`) or that of the process's processor time (`itimer_set`),
+ * as Linux's do_setitimer takes the process's siglock (kernel/time/itimer.c);
+ * the leader whose timer they set stays while the calling thread runs, since an
+ * exec takes its place only once the process's other threads have ended
+ * (`exec_take_leader`). The i386 forms with their own timespec and timeval are
+ * marked as their table is filled (`ia32_syscall_init`).
  */
 static void syscall_clock_unlock(void)
 {
@@ -4126,6 +4215,24 @@ static void syscall_clock_unlock(void)
         sys_setitimer,
         sys_getitimer,
         sys_alarm,
+        sys_clock_getres,
+        sys_clock_getres_time64,
+        sys_times,
+        sys_clock_settime,
+        sys_clock_settime64,
+        sys_clock_adjtime,
+        sys_clock_adjtime64,
+        sys_adjtimex,
+        sys_settimeofday,
+        sys_stime,
+        sys_timerfd_create,
+        sys_timer_create,
+        sys_timer_settime,
+        sys_timer_settime64,
+        sys_timer_gettime,
+        sys_timer_gettime64,
+        sys_timer_getoverrun,
+        sys_timer_delete,
     };
     uint32_t i;
 
@@ -4172,7 +4279,49 @@ static void syscall_own_unlock(void)
 }
 
 /**
- * Mark the calls on memory to run without the big lock, native and i386, as
+ * Mark the calls that ask about the system or the caller, and those that reach
+ * another process through its own locks, to run without the big lock, native
+ * and i386. uname, sethostname and setdomainname copy the names of the UTS
+ * namespace under its lock, sysinfo reads counters, syslog has a lock of its
+ * own (`syslog_lock`), and sysfs lists types that never change. getcpu, rseq
+ * and restart_syscall touch the calling thread alone, and membarrier the
+ * processors under the lock of the interrupts it sends them (`smp_barrier`).
+ * kcmp, get_robust_list, pidfd_getfd, process_vm_readv and process_vm_writev,
+ * process_madvise and process_mrelease hold the process they name and judge the
+ * caller's rights with it kept from an exec, as Linux's do under
+ * exec_update_lock.
+ */
+static void syscall_ask_unlock(void)
+{
+    static syscall_fn_t const calls[] = {
+        sys_uname,
+        sys_sethostname,
+        sys_setdomainname,
+        sys_sysinfo,
+        sys_syslog,
+        sys_sysfs,
+        sys_getcpu,
+        sys_rseq,
+        sys_restart_syscall,
+        sys_membarrier,
+        sys_kcmp,
+        sys_get_robust_list,
+        sys_pidfd_getfd,
+        sys_process_vm_readv,
+        sys_process_vm_writev,
+        sys_process_madvise,
+        sys_process_mrelease,
+    };
+    uint32_t i;
+
+    for (i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
+        syscall_unlock(SYSCALL_ABI_NATIVE, calls[i]);
+        syscall_unlock(SYSCALL_ABI_IA32, calls[i]);
+    }
+}
+
+/**
+ * Mark the mmap family to run without the big lock, native and i386, as
  * Linux's take mmap_lock alone: each holds its address space's regions'
  * lock to write across its change (`regions_begin`, mm/regions.h) and
  * takes the big lock only around the steps that reach what has no lock of
@@ -4180,12 +4329,11 @@ static void syscall_own_unlock(void)
  * it, the change notice and the release of files; its balance and populate
  * run with neither. msync changes no region: it writes under the files' locks
  * (`filemap_msync`). The memory policies are the thread's, the regions' and the
- * files' in memory, whose list has a lock of its own (mm/mempolicy.c). The
- * calls that read or move another process's pages hold its space and take that
- * space's regions' lock (proc/process_vm.c), and swapon and swapoff have a
- * mutex and take the big lock for a path and the device tree (mm/swapfile.c).
- * The i386 table's own mmap and mmap2 are marked as it is filled
- * (`ia32_syscall_init`).
+ * files' in memory, whose list has a lock of its own (mm/mempolicy.c), and
+ * migrate_pages and move_pages hold the space of the process they name. swapon
+ * and swapoff have a mutex and take the big lock for a path and the device tree
+ * (mm/swapfile.c). The i386 table's own mmap and mmap2 are marked as it is
+ * filled (`ia32_syscall_init`).
  */
 static void syscall_mm_unlock(void)
 {
@@ -4196,29 +4344,25 @@ static void syscall_mm_unlock(void)
         sys_munmap,
         sys_mprotect,
         sys_pkey_mprotect,
-        sys_pkey_alloc,
-        sys_pkey_free,
         sys_mremap,
         sys_madvise,
-        sys_mseal,
-        sys_map_shadow_stack,
-        sys_mincore,
         sys_mlock,
         sys_munlock,
         sys_mlock2,
         sys_mlockall,
         sys_munlockall,
         sys_msync,
+        sys_mincore,
+        sys_mseal,
+        sys_pkey_alloc,
+        sys_pkey_free,
+        sys_map_shadow_stack,
         sys_mbind,
         sys_set_mempolicy,
         sys_set_mempolicy_home_node,
         sys_get_mempolicy,
         sys_migrate_pages,
         sys_move_pages,
-        sys_process_vm_readv,
-        sys_process_vm_writev,
-        sys_process_madvise,
-        sys_process_mrelease,
         sys_swapon,
         sys_swapoff,
     };
@@ -4616,7 +4760,7 @@ static void _syscall_handler(isr_params_t *params)
  * mkdir, rmdir, unlink, symlink, link, rename, mknod and their forms with a
  * descriptor, and an open that makes its file, take it only for a name whose
  * directory the walk without it does not find or that is on a type without
- * `file_locked` (`name_walk`), and mknod to ask the device policy about a
+ * `writes_unlocked` (`name_walk`), and mknod to ask the device policy about a
  * device (`mknod_policy`); memfd_create and memfd_secret make their file on a
  * tmpfs, which never needs it; chmod, chown, utimensat and truncate with their
  * forms, statfs, and an open with O_TMPFILE walk to their file or directory the
@@ -4869,6 +5013,7 @@ void init_syscall(void)
     syscall_mm_unlock();
     syscall_clock_unlock();
     syscall_own_unlock();
+    syscall_ask_unlock();
     syscall_futex_unlock();
     syscall_ids_unlock();
     syscall_sched_unlock();

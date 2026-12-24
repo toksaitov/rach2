@@ -35,7 +35,7 @@ static int wb_idle(void *argument)
 void fuse_wb_lock(struct fuse_node *n)
 {
     while (n->wb_busy) {
-        wq_wait_event_nointr(&n->fs->wb_wait, wb_idle, n);
+        fuse_conn_wait(n->fs->conn, &n->fs->wb_wait, wb_idle, n, FUSE_WAIT_WRITEBACK, NULL);
     }
     n->wb_busy = 1;
 }
@@ -226,7 +226,7 @@ int fuse_writeback_all(struct fuse_fs *fs)
         /* A new node goes at the head of its bucket, and a held one stays
          * in it, so the walk meets each node there when it began once. */
         if ((n = fs->nodes[i]) != NULL) {
-            n->refs++;
+            fuse_hold(NULL, n);
         }
         while (n) {
             if (n->dirty_count || n->wb_busy || n->times_dirty) {
@@ -234,7 +234,7 @@ int fuse_writeback_all(struct fuse_fs *fs)
                 rc = rc ? rc : one;
             }
             if ((next = n->next) != NULL) {
-                next->refs++;
+                fuse_hold(NULL, next);
             }
             fuse_put(NULL, n);
             n = next;
@@ -306,6 +306,23 @@ static int32_t wb_page(struct fuse_file *f, uint32_t index, uint32_t in, const c
     return rc < 0 ? rc : (int32_t)part;
 }
 
+/** Copy `part` bytes of `src`, a user address when `user`, which is read
+ * with the lock of `fc` let go, into `chunk`: the bytes copied. */
+static uint32_t chunk_in(struct fuse_conn *fc, char *chunk, const char *src, uint32_t part,
+                         int user)
+{
+    int depth;
+
+    if (!user) {
+        k_memcpy(chunk, src, part);
+        return part;
+    }
+    depth = fuse_conn_pause(fc);
+    part -= (uint32_t)copy_from_user_left(chunk, (const char __user *)src, part);
+    fuse_conn_resume(fc, depth);
+    return part;
+}
+
 int32_t fuse_wb_write(struct fuse_file *f, const void *buf, uint32_t count, uint64_t offset)
 {
     struct fuse_node *n = f->node;
@@ -319,25 +336,21 @@ int32_t fuse_wb_write(struct fuse_file *f, const void *buf, uint32_t count, uint
     }
     while (done < count) {
         uint64_t at = offset + done;
-        uint32_t in = (uint32_t)at & FUSE_PAGE_MASK, part = FUSE_PAGE - in, left = 0;
+        uint32_t in = (uint32_t)at & FUSE_PAGE_MASK, part = FUSE_PAGE - in, want;
 
         if (count - done < part) {
             part = count - done;
         }
+        want = part;
         if (at / FUSE_PAGE > 0xffffffffull) {
             rc = fuse_write_through(f, (const char *)buf + done, count - done, at);
             done += rc > 0 ? (uint32_t)rc : 0u;
             break;
         }
-        if (user) {
-            left = (uint32_t)copy_from_user_left(chunk, (const char __user *)buf + done, part);
-            part -= left;
-            if (!part) {
-                rc = -EFAULT;
-                break;
-            }
-        } else {
-            k_memcpy(chunk, (const char *)buf + done, part);
+        part = chunk_in(n->fs->conn, chunk, (const char *)buf + done, want, user);
+        if (!part) {
+            rc = -EFAULT;
+            break;
         }
         rc = wb_page(f, (uint32_t)(at / FUSE_PAGE), in, chunk, part, &base);
         if (rc <= 0) {
@@ -347,7 +360,7 @@ int32_t fuse_wb_write(struct fuse_file *f, const void *buf, uint32_t count, uint
         if (at + (uint32_t)rc > n->attr.size) {
             n->attr.size = at + (uint32_t)rc;
         }
-        if ((uint32_t)rc < part || left) {
+        if ((uint32_t)rc < want) {
             break;
         }
     }

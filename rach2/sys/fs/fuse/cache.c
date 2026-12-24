@@ -5,11 +5,12 @@
 
 #include "../../lib/kerrno.h"
 #include "../../lib/kstring.h"
+#include "../../lib/rcu.h"
+#include "../../lib/spinlock.h"
 #include "../../mm/kheap.h"
 #include "../../mm/paging.h"
 #include "../../mm/pressure.h"
 #include "../../mm/usercopy.h"
-#include "../../proc/smp.h"
 #include "../../rtc.h"
 
 /* The longest validity counted, in seconds, about 126 years; a longer one
@@ -242,6 +243,13 @@ void fuse_names_drop_dir(struct fuse_node *dir)
 
 /* ---- The cache of pages ---- */
 
+/* The table, the order of use and the totals below are every mount's, under
+ * `page_lock`, which is taken last and held for no sleep. A page joins them
+ * and leaves them under its connection's lock too, so that whoever holds that
+ * lock may use a page of the connection that it found with `page_lock` let
+ * go; the node's list and the marks of a page are under it alone. */
+static struct spinlock page_lock = SPINLOCK_INIT_NAMED("fuse_pages");
+
 /* One page of a regular file in a frame of its own. */
 struct fuse_page {
     struct fuse_page *next;                  /* the bucket */
@@ -290,20 +298,24 @@ static struct fuse_page **page_bucket(const struct fuse_node *n, uint32_t index)
     return &page_table[(h ^ (h >> 16)) & (FUSE_PAGE_BUCKETS - 1u)];
 }
 
-/** Page `index` of `n` if it is kept, or NULL. */
+/** Page `index` of `n` if it is kept, or NULL. Under the connection's lock,
+ * which keeps the page. */
 static struct fuse_page *page_find(const struct fuse_node *n, uint32_t index)
 {
     struct fuse_page *p;
+    uint32_t flags;
 
     if (!page_table || !n->pages) {
         return NULL;
     }
+    flags = spin_lock_irqsave(&page_lock);
     for (p = *page_bucket(n, index); p && (p->node != n || p->index != index); p = p->next) {
     }
+    spin_unlock_irqrestore(&page_lock, flags);
     return p;
 }
 
-/** Take `p` out of the order of use. */
+/** Take `p` out of the order of use. Under `page_lock`. */
 static void page_unuse(struct fuse_page *p)
 {
     if (p->older) {
@@ -318,7 +330,7 @@ static void page_unuse(struct fuse_page *p)
     }
 }
 
-/** Put `p` at the newest end of the order of use. */
+/** Put `p` at the newest end of the order of use. Under `page_lock`. */
 static void page_use(struct fuse_page *p)
 {
     p->older = page_newest;
@@ -331,9 +343,19 @@ static void page_use(struct fuse_page *p)
     page_newest = p;
 }
 
-/** Drop the page `p` and give its frame back, or leave it to a reader that
- * holds a reference on it. */
-static void page_free(struct fuse_page *p)
+/** The page `p`, just read or written, is the most recently used one. */
+static void page_used(struct fuse_page *p)
+{
+    uint32_t flags = spin_lock_irqsave(&page_lock);
+
+    page_unuse(p);
+    page_use(p);
+    spin_unlock_irqrestore(&page_lock, flags);
+}
+
+/** Take the page `p` out of the table, its node's list and the order of use.
+ * Under the connection's lock and `page_lock`. */
+static void page_unlink(struct fuse_page *p)
 {
     struct fuse_page **at = page_bucket(p->node, p->index);
 
@@ -352,8 +374,24 @@ static void page_free(struct fuse_page *p)
     }
     p->node->page_count--;
     page_total--;
+}
+
+/** Free the record of the unlinked page `p` and give its frame back, or
+ * leave it to a reader that holds a reference on it. */
+static void page_release(struct fuse_page *p)
+{
     free_frame(p->phys);
     kfree(p);
+}
+
+/** Drop the page `p`, under the connection's lock. */
+static void page_free(struct fuse_page *p)
+{
+    uint32_t flags = spin_lock_irqsave(&page_lock);
+
+    page_unlink(p);
+    spin_unlock_irqrestore(&page_lock, flags);
+    page_release(p);
 }
 
 /** Whether the daemon has the bytes of `p`, so that the page may go. */
@@ -362,19 +400,71 @@ static int page_clean(const struct fuse_page *p)
     return !p->dirty && !p->sending;
 }
 
-/** The least recently used clean page, or NULL. */
-static struct fuse_page *page_oldest_clean(void)
-{
-    struct fuse_page *p;
+/* The most pages one hold of `page_lock` looks at for reclaim. */
+#define FUSE_TAKE_LOOKS 64u
 
-    for (p = page_oldest; p && !page_clean(p); p = p->newer) {
+/**
+ * Unlink up to `want` clean pages from the least recently used up, looking at
+ * FUSE_TAKE_LOOKS at most, and put them on `*list`, linked by `next`: their
+ * count. A page that is not clean, or whose connection another thread is at
+ * work on, goes to the newest end, so that the next turn looks further. A page
+ * in the table keeps its node, and the node its mount and the connection
+ * whose record a read section keeps after that (`fuse_conn_put`), so that its
+ * lock may be let go here. */
+static uint32_t pages_unlink(uint32_t want, struct fuse_page **list)
+{
+    struct fuse_page *p, *newer;
+    struct fuse_conn *fc;
+    uint32_t flags, looked, taken = 0;
+
+    rcu_read_lock();
+    flags = spin_lock_irqsave(&page_lock);
+    for (p = page_oldest, looked = 0; p && taken < want && looked < FUSE_TAKE_LOOKS; looked++) {
+        newer = p->newer;
+        fc = p->node->fs->conn;
+        if (page_clean(p) && fuse_conn_enter_now(fc)) {
+            if (page_clean(p)) {
+                page_unlink(p);
+                p->next = *list;
+                *list = p;
+                taken++;
+            }
+            fuse_conn_leave(fc);
+        } else {
+            page_unuse(p);
+            page_use(p);
+        }
+        p = newer;
     }
-    return p;
+    spin_unlock_irqrestore(&page_lock, flags);
+    rcu_read_unlock();
+    return taken;
+}
+
+/** Drop up to `want` of the least recently used clean pages of every mount,
+ * after a look at each page once at most: their count. A thread that holds a
+ * connection's lock may lose pages of that connection. */
+static uint32_t pages_take(uint32_t want)
+{
+    uint32_t taken = 0, looks = page_total / FUSE_TAKE_LOOKS + 1u;
+    struct fuse_page *list, *p;
+
+    for (; taken < want && looks; looks--) {
+        list = NULL;
+        taken += pages_unlink(want - taken, &list);
+        while ((p = list) != NULL) {
+            list = p->next;
+            page_release(p);
+        }
+    }
+    return taken;
 }
 
 /** Mark the page `p` dirty, or clean for `dirty` 0. */
 static void page_mark(struct fuse_page *p, int dirty)
 {
+    uint32_t flags = spin_lock_irqsave(&page_lock);
+
     if (p->dirty != dirty) {
         p->dirty = dirty;
         p->node->dirty_count += dirty ? 1u : (uint32_t)-1;
@@ -383,6 +473,7 @@ static void page_mark(struct fuse_page *p, int dirty)
     if (!page_dirty_total) {
         page_pressed = 0;
     }
+    spin_unlock_irqrestore(&page_lock, flags);
 }
 
 /** Copy `len` bytes from `src` into the frame `phys` at `at`, clearing the
@@ -399,6 +490,52 @@ static void frame_fill(uintptr_t phys, uint32_t at, const void *src, uint32_t le
     kunmap_cpu(va, flags);
 }
 
+/** Make the table of pages, for the first page any mount keeps: 1, or 0
+ * without memory for it. */
+static int table_made(void)
+{
+    struct fuse_page **table;
+    uint32_t flags;
+
+    if (page_table) {
+        return 1;
+    }
+    table = kzalloc(FUSE_PAGE_BUCKETS * sizeof(*table));
+    if (!table) {
+        return 0;
+    }
+    flags = spin_lock_irqsave(&page_lock);
+    if (!page_table) {
+        page_table = table;
+        table = NULL;
+    }
+    spin_unlock_irqrestore(&page_lock, flags);
+    kfree(table);
+    return 1;
+}
+
+/** Put the new page `p` in the table, its node's list and the order of
+ * use. */
+static void page_link(struct fuse_page *p)
+{
+    struct fuse_node *n = p->node;
+    uint32_t flags = spin_lock_irqsave(&page_lock);
+    struct fuse_page **at = page_bucket(n, p->index);
+
+    p->next = *at;
+    *at = p;
+    p->sibling = n->pages;
+    p->sibling_at = &n->pages;
+    if (n->pages) {
+        n->pages->sibling_at = &p->sibling;
+    }
+    n->pages = p;
+    page_use(p);
+    n->page_count++;
+    page_total++;
+    spin_unlock_irqrestore(&page_lock, flags);
+}
+
 /**
  * Keep `len` bytes of `src` as page `index` of `n`, the rest of the page
  * zero, replacing a page kept already: the page, or NULL when memory or the
@@ -409,23 +546,19 @@ static void frame_fill(uintptr_t phys, uint32_t at, const void *src, uint32_t le
 static struct fuse_page *page_keep(struct fuse_node *n, uint32_t index, const void *src,
                                    uint32_t len)
 {
-    struct fuse_page *p = page_find(n, index), **at;
+    struct fuse_page *p = page_find(n, index);
     uintptr_t phys;
 
     if (p) {
-        page_unuse(p);
-        page_use(p);
+        page_used(p);
         frame_fill(p->phys, 0, src, len, 1);
         return p;
     }
-    if (!page_table) {
-        page_table = kzalloc(FUSE_PAGE_BUCKETS * sizeof(*page_table));
-        if (!page_table) {
-            return NULL;
-        }
+    if (!table_made()) {
+        return NULL;
     }
-    if (page_total >= pages_most() && (p = page_oldest_clean()) != NULL) {
-        page_free(p);
+    if (page_total >= pages_most()) {
+        (void)pages_take(1);
     }
     phys = alloc_frame();
     if (!phys) {
@@ -440,18 +573,7 @@ static struct fuse_page *page_keep(struct fuse_node *n, uint32_t index, const vo
     p->node = n;
     p->index = index;
     p->phys = phys;
-    at = page_bucket(n, index);
-    p->next = *at;
-    *at = p;
-    p->sibling = n->pages;
-    p->sibling_at = &n->pages;
-    if (n->pages) {
-        n->pages->sibling_at = &p->sibling;
-    }
-    n->pages = p;
-    page_use(p);
-    n->page_count++;
-    page_total++;
+    page_link(p);
     return p;
 }
 
@@ -515,8 +637,7 @@ int fuse_cache_dirty(struct fuse_node *n, uint32_t index, uint32_t at, const voi
             return -ENOMEM;
         }
     } else {
-        page_unuse(p);
-        page_use(p);
+        page_used(p);
     }
     frame_fill(p->phys, at, src, len, 0);
     page_mark(p, 1);
@@ -613,15 +734,18 @@ int fuse_cache_over(void)
 /**
  * Copy `len` bytes at `at` of the kept page `p` to `dst`, a user address
  * when `user`: the bytes copied, fewer only at a fault. The frame is held
- * across the user copy, which may sleep while reclaim or an invalidation
- * drops the page; `p` is not used once the copy begins.
+ * across the user copy, which may sleep, with the connection's lock let go,
+ * while reclaim or an invalidation drops the page; `p` is not used once the
+ * copy begins.
  */
 static uint32_t page_copy_out(const struct fuse_page *p, uint32_t at, char *dst, uint32_t len,
                               int user)
 {
+    struct fuse_conn *fc = p->node->fs->conn;
     uintptr_t phys = p->phys;
     char chunk[256];
     uint32_t done = 0, flags;
+    int depth;
     char *va;
 
     if (!user) {
@@ -631,6 +755,7 @@ static uint32_t page_copy_out(const struct fuse_page *p, uint32_t at, char *dst,
         return len;
     }
     frame_ref(phys);
+    depth = fuse_conn_pause(fc);
     while (done < len) {
         uint32_t n = len - done < sizeof(chunk) ? len - done : (uint32_t)sizeof(chunk);
 
@@ -644,6 +769,7 @@ static uint32_t page_copy_out(const struct fuse_page *p, uint32_t at, char *dst,
         }
     }
     free_frame(phys);
+    fuse_conn_resume(fc, depth);
     return done;
 }
 
@@ -751,23 +877,27 @@ int32_t fuse_direct_read(struct fuse_file *f, void *buf, uint32_t count, uint64_
     return read_spans(f, offset, buf, count, user, &short_read);
 }
 
-/** Put `len` zeros at `dst`, a user address when `user`: 0, or -EFAULT. */
-static int zeros_out(char *dst, uint32_t len, int user)
+/** Put `len` zeros at `dst`, a user address when `user`, which is written
+ * with the lock of `fc` let go: 0, or -EFAULT. */
+static int zeros_out(struct fuse_conn *fc, char *dst, uint32_t len, int user)
 {
     static const char zeros[256];
     uint32_t done, part;
+    int depth, rc = 0;
 
     if (!user) {
         k_memset(dst, 0, len);
         return 0;
     }
-    for (done = 0; done < len; done += part) {
+    depth = fuse_conn_pause(fc);
+    for (done = 0; done < len && rc == 0; done += part) {
         part = len - done < sizeof(zeros) ? len - done : (uint32_t)sizeof(zeros);
         if (copy_to_user_left((char __user *)dst + done, zeros, part) != 0) {
-            return -EFAULT;
+            rc = -EFAULT;
         }
     }
-    return 0;
+    fuse_conn_resume(fc, depth);
+    return rc;
 }
 
 /** The part of `cache_fill` without heap for the pages: up to `want` bytes
@@ -785,10 +915,27 @@ static int32_t fill_direct(struct fuse_file *f, uint64_t pos, uint32_t want, uin
     if (got < 0 || !short_read || !fuse_wb_on(f->node)) {
         return got;
     }
-    if (zeros_out(dst + got, want - (uint32_t)got, user) != 0) {
+    if (zeros_out(f->node->fs->conn, dst + got, want - (uint32_t)got, user) != 0) {
         return got ? got : -EFAULT;
     }
     return (int32_t)want;
+}
+
+/** Copy `len` bytes of the kernel buffer `src` to `dst`, a user address when
+ * `user`, which is written with the lock of `fc` let go: the bytes copied, or
+ * -EFAULT for none. */
+static int32_t bytes_out(struct fuse_conn *fc, char *dst, const char *src, int32_t len, int user)
+{
+    int depth;
+
+    if (!user) {
+        k_memcpy(dst, src, (uint32_t)len);
+        return len;
+    }
+    depth = fuse_conn_pause(fc);
+    len -= (int32_t)copy_to_user_left((char __user *)dst, src, (uint32_t)len);
+    fuse_conn_resume(fc, depth);
+    return len ? len : -EFAULT;
 }
 
 /**
@@ -864,14 +1011,7 @@ static int32_t cache_fill(struct fuse_file *f, uint32_t first, uint32_t in, uint
         copied = n->attr.size > pos + in ? (int32_t)(n->attr.size - pos - in) : 0;
     }
     if (copied > 0) {
-        if (user) {
-            copied -= (int32_t)copy_to_user_left((char __user *)dst, bounce + in, (uint32_t)copied);
-            if (copied == 0) {
-                copied = -EFAULT;
-            }
-        } else {
-            k_memcpy(dst, bounce + in, (uint32_t)copied);
-        }
+        copied = bytes_out(n->fs->conn, dst, bounce + in, copied, user);
     }
     kfree(bounce);
     return copied;
@@ -907,8 +1047,7 @@ int32_t fuse_cache_read(struct fuse_file *f, void *buf, uint32_t count, uint64_t
         } else if ((p = page_find(n, (uint32_t)(at / FUSE_PAGE))) != NULL) {
             uint32_t part = want < FUSE_PAGE - in ? want : FUSE_PAGE - in;
 
-            page_unuse(p);
-            page_use(p);
+            page_used(p);
             got = (int32_t)page_copy_out(p, in, (char *)buf + done, part, user);
             if (got < (int32_t)part) {
                 done += (uint32_t)got;
@@ -934,29 +1073,20 @@ int32_t fuse_cache_read(struct fuse_file *f, void *buf, uint32_t count, uint64_t
  * for reclaim. A dirty page, or one being sent, is never dropped; when
  * clean ones do not give enough, the writers write theirs back
  * (`fuse_cache_over`), since a write to the daemon from reclaim could wait
- * on the daemon's own allocation. The pages are under the big lock, which this
- * takes when there are any. Does not sleep. */
+ * on the daemon's own allocation. Does not sleep: the pages of a connection
+ * that another thread is at work on stay. */
 static uint32_t cache_shrink(struct mem_shrinker *s, uint32_t want, int may_sleep)
 {
-    struct fuse_page *p, *newer;
-    uint32_t freed = 0;
+    uint32_t freed;
 
     (void)s;
-    if (!may_sleep || !page_oldest) {
+    if (!may_sleep) {
         return 0;
     }
-    bkl_enter();
-    for (p = page_oldest; freed < want && p; p = newer) {
-        newer = p->newer;
-        if (page_clean(p)) {
-            page_free(p);
-            freed++;
-        }
-    }
+    freed = pages_take(want);
     if (freed < want && page_dirty_total) {
         page_pressed = 1;
     }
-    bkl_exit();
     return freed;
 }
 
@@ -1159,7 +1289,8 @@ int fuse_dir_lock(struct fuse_node *n)
         return 0;
     }
     while (n->dir_busy) {
-        if (wq_wait_event_killable(&n->fs->dirs, dir_free, n, "fuse_dir_lock") != 0) {
+        if (fuse_conn_wait(n->fs->conn, &n->fs->dirs, dir_free, n, FUSE_WAIT_KILL,
+                           "fuse_dir_lock") != 0) {
             return -EINTR;
         }
     }

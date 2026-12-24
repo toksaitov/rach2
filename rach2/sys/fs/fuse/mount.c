@@ -168,10 +168,14 @@ static int daemon_judges(struct vfs_mount *mnt, void *node, int want, int use_re
 {
     const struct fuse_fs *fs = mnt->priv;
 
+    int rc = 0;
+
     if (fuse_conn_flags(fs->conn, 0) & FUSE_POSIX_ACL) {
-        return fuse_may_access(mnt, node, want, use_real);
+        fuse_conn_enter(fs->conn);
+        rc = fuse_may_access(mnt, node, want, use_real);
+        fuse_conn_leave(fs->conn);
     }
-    return 0;
+    return rc;
 }
 
 /** Export the mount owner and permission policy in the mount tables. */
@@ -293,7 +297,7 @@ static int fuse_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags
     mnt->priv = fs;
     mnt->show_options = show_options;
     mnt->nodev_sync = VFS_NODEV_SYNCFS;
-    mnt->names_after_call = 1;
+    mnt->names_after_call = VFS_NAMES_SERVED;
     mnt->sb_posixacl = 1;
     fuse_conn_set_notify(fs->conn, fuse_notify, fs);
     if (!fs->default_permissions) {
@@ -340,7 +344,7 @@ int fuse_mount_conn(struct vfs_mount *mnt, struct fuse_conn *fc)
     }
     mnt->priv = fs;
     mnt->nodev_sync = VFS_NODEV_SYNC;
-    mnt->names_after_call = 1;
+    mnt->names_after_call = VFS_NAMES_SERVED;
     mnt->sb_posixacl = 1;
     fuse_conn_set_notify(fc, fuse_notify, fs);
     return 0;
@@ -368,7 +372,9 @@ static void fuse_unmount(struct vfs_mount *mnt)
     struct fuse_args args = {0};
 
     fuse_conn_set_notify(fs->conn, NULL, NULL);
+    fuse_conn_enter(fs->conn);
     fuse_names_drop(fs);
+    fuse_conn_leave(fs->conn);
     if (fs->destroy && fuse_conn_minor(fs->conn) != 0) {
         args.wait = FUSE_WAIT_KILL;
         fuse_call(fs->conn, FUSE_DESTROY, 0, &args);
@@ -380,7 +386,7 @@ static void fuse_unmount(struct vfs_mount *mnt)
 }
 
 /** Obtain file-system statistics without exposing fields past the reply. */
-static int fuse_statfs(struct vfs_mount *mnt, struct vfs_statfs *st)
+int fuse_statfs(struct vfs_mount *mnt, struct vfs_statfs *st)
 {
     struct fuse_fs *fs = mnt->priv;
     struct fuse_statfs_out out;
@@ -415,7 +421,7 @@ static int fuse_statfs(struct vfs_mount *mnt, struct vfs_statfs *st)
  * sync(2) of every user would otherwise wait for any user's daemon, so
  * sync(2) leaves a `fuse` mount out and syncfs(2) of one of its files comes
  * here (`nodev_sync`). Other writes reach the daemon before they return. */
-static int fuse_sync(struct vfs_mount *mnt)
+int fuse_sync(struct vfs_mount *mnt)
 {
     struct fuse_fs *fs = mnt->priv;
     uint64_t in = 0;
@@ -458,11 +464,17 @@ static int fuse_option(const char *key, const char *value)
     return mount_option(&o, text, text + n);
 }
 
+/* The types' calls run without the big lock, under the connection's own
+ * (ops.c). The names are the daemon's, which the cache of cache.c keeps for as
+ * long as it says, so the VFS keeps none and asks for each. A change of names
+ * takes the mount's namespace lock, and a write no lock of the VFS. */
 static struct vfs_ops fuse_ops;
-static const struct vfs_type fuse_type = {"fuse", fuse_mount,     &fuse_ops,   0, 1, 0, 0, 0, 0,
-                                          0,      VFS_DIRECT_ANY, fuse_option, 0, 1};
-static const struct vfs_type fuseblk_type = {
-    "fuseblk", fuse_mount, &fuse_ops, 0, 0, 0, 0, 0, 0, 0, VFS_DIRECT_ANY, fuse_option, 0, 1};
+static const struct vfs_type fuse_type = {"fuse",          fuse_mount,  &fuse_ops, 0, 1,
+                                          VFS_NAMES_ASKED, 0,           1,         1, 0,
+                                          VFS_DIRECT_ANY,  fuse_option, 1,         1};
+static const struct vfs_type fuseblk_type = {"fuseblk",       fuse_mount,  &fuse_ops, 0, 0,
+                                             VFS_NAMES_ASKED, 0,           1,         1, 0,
+                                             VFS_DIRECT_ANY,  fuse_option, 1,         1};
 
 const struct vfs_ops *fuse_mount_ops(void)
 {
@@ -478,42 +490,9 @@ int fuse_mount_register(void)
 {
     int rc;
 
-    fuse_ops.lookup = fuse_lookup;
-    fuse_ops.hold = fuse_hold;
-    fuse_ops.put = fuse_put;
-    fuse_ops.getattr = fuse_getattr;
-    fuse_ops.setattr = fuse_setattr;
-    fuse_ops.open = fuse_open;
-    fuse_ops.release = fuse_release;
-    fuse_ops.read = fuse_read;
-    fuse_ops.write = fuse_write;
-    fuse_ops.truncate = fuse_truncate;
-    fuse_ops.open_cut = fuse_open_cut;
-    fuse_ops.fsync = fuse_fsync;
-    fuse_ops.readdir = fuse_readdir;
-    fuse_ops.create = fuse_create;
-    fuse_ops.unlink = fuse_unlink;
-    fuse_ops.mkdir = fuse_mkdir;
-    fuse_ops.rmdir = fuse_rmdir;
-    fuse_ops.rename = fuse_rename;
-    fuse_ops.link = fuse_link;
-    fuse_ops.readlink = fuse_readlink;
-    fuse_ops.statfs = fuse_statfs;
-    fuse_ops.sync = fuse_sync;
+    fuse_ops_fill(&fuse_ops);
     fuse_ops.unmount = fuse_unmount;
-    fuse_ops.path = fuse_path;
-    fuse_ops.symlink = fuse_symlink;
-    fuse_ops.mknod = fuse_mknod;
-    fuse_ops.fdatasync = fuse_fdatasync;
-    fuse_ops.handle_node = fuse_handle_node;
-    fuse_ops.rename_flags = fuse_rename_flags;
-    fuse_ops.flush = fuse_flush;
-    fuse_ops.map = fuse_map;
     fuse_ops.umount_begin = fuse_umount_begin;
-    fuse_ops.fallocate = fuse_fallocate;
-    fuse_ops.create_open = fuse_create_open;
-    fuse_ops.xattr = fuse_xattr;
-    fuse_ops.check_acl = fuse_check_acl;
     fuse_cache_register();
     rc = vfs_register_type(&fuse_type);
     return rc ? rc : vfs_register_type(&fuseblk_type);

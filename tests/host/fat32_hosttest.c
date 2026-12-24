@@ -19,6 +19,7 @@
  * host-deps: tests/host/compat/bkl_held.c
  * host-deps: tests/host/compat/mutex_none.c tests/host/compat/kirq_on.c
  * host-deps: tests/host/compat/psi_none.c tests/host/compat/atomic_host.c
+ * host-deps: tests/host/compat/sleeplock_none.c tests/host/compat/rcu_none.c
  * host-first: its interruption matrices walk every write and barrier
  *
  * The volumes are mkfatfixture's, built here on first use the way the bootctl
@@ -59,6 +60,9 @@ extern int fclose(void *f);
 #define IMG_BYTES (8192u * 512u)
 
 /* ---- stubs for what the driver and the cache reach outside themselves ---- */
+
+/* The takes of sleeping locks not given back (compat/sleeplock_none.c). */
+extern int sleep_locks_held;
 
 process_t proc_a;
 struct percpu cpu_table[NR_CPUS] = {{.current = &proc_a}};
@@ -2634,6 +2638,80 @@ static void synced_rows_left(void)
     }
 }
 
+/** A directory removed while a node holds it: its name goes and its clusters
+ * stay until the last put, meanwhile nothing is found, listed or made in it,
+ * and its `..` is the directory it was in. */
+static void held_dir_row(void)
+{
+    struct vfs_statfs sf, sf2;
+    struct vfs_dirent de;
+    uint32_t cursor = 0;
+    void *d, *up = 0, *n = 0;
+    int err, back;
+
+    check(OPS->mkdir(&mnt, mnt.root, "HELD", 0755) == 0, "a directory to hold");
+    d = walk("/HELD", &err);
+    check(d && OPS->statfs(&mnt, &sf) == 0 && OPS->rmdir(&mnt, mnt.root, "HELD") == 0,
+          "rmdir of a held directory");
+    check(walk("/HELD", &err) == 0 && err == -ENOENT, "which no lookup finds");
+    check(OPS->statfs(&mnt, &sf2) == 0 && sf2.bfree == sf.bfree,
+          "its cluster stays until the last put");
+    if (!d) {
+        return;
+    }
+    check(OPS->lookup(&mnt, d, "X", &n) == -ENOENT &&
+              OPS->readdir(&mnt, d, &cursor, &de) == -ENOENT,
+          "nothing is found or listed in a removed directory");
+    check(OPS->create(&mnt, d, "X", 0644, &n) == -ENOENT &&
+              OPS->mkdir(&mnt, d, "Y", 0755) == -ENOENT,
+          "and nothing is made there");
+    check(OPS->lookup(&mnt, d, "..", &up) == 0 && up == mnt.root, "its .. is where it was");
+    if (up) {
+        OPS->put(&mnt, up);
+    }
+    OPS->put(&mnt, d);
+    back = OPS->statfs(&mnt, &sf2) == 0 && sf2.bfree == sf.bfree + 1;
+    check(back, "and its cluster goes at the last put");
+    check_consistent("the volume is consistent after the removed directory's last put", 1);
+}
+
+/** A directory whose node a child's `..` made: a change of its attributes
+ * reaches its own entry, not the child's cluster. */
+static void dotdot_node_row(void)
+{
+    struct vfs_stat st;
+    void *d, *up = 0;
+    int err, ok;
+
+    check(OPS->mkdir(&mnt, mnt.root, "UPPER", 0755) == 0, "a directory with a child");
+    d = walk("/UPPER", &err);
+    check(d && OPS->mkdir(&mnt, d, "LOWER", 0755) == 0, "the child");
+    if (d) {
+        OPS->put(&mnt, d);
+    }
+    d = walk("/UPPER/LOWER", &err);
+    check(d && OPS->lookup(&mnt, d, "..", &up) == 0, "the parent by the child's ..");
+    if (d) {
+        OPS->put(&mnt, d);
+    }
+    __builtin_memset(&st, 0, sizeof(st));
+    st.mode = 0555;
+    check(up && OPS->setattr(&mnt, up, VFS_SET_MODE, &st) == 0, "a chmod of that parent");
+    if (up) {
+        OPS->put(&mnt, up);
+    }
+    d = walk("/UPPER", &err);
+    ok = d && OPS->getattr(&mnt, d, &st) == 0 && (st.mode & 0222) == 0;
+    check(ok, "is in the parent's own entry");
+    st.mode = 0755;
+    check(d && OPS->setattr(&mnt, d, VFS_SET_MODE, &st) == 0 && OPS->rmdir(&mnt, d, "LOWER") == 0,
+          "the child goes");
+    if (d) {
+        OPS->put(&mnt, d);
+    }
+    check(OPS->rmdir(&mnt, mnt.root, "UPPER") == 0, "and the parent");
+}
+
 /**
  * On the `--junk` volume, run every sequence in turn with the volume
  * consistent after each, and check what they left; then an unlinked open
@@ -2788,13 +2866,8 @@ static void write_rows(void)
     }
     check_consistent("the volume is consistent after the replacing rename", 1);
 
-    check(OPS->mkdir(&mnt, mnt.root, "HELD", 0755) == 0, "a directory to hold");
-    d = walk("/HELD", &err);
-    check(d && OPS->rmdir(&mnt, mnt.root, "HELD") == -EBUSY, "rmdir of a held directory is EBUSY");
-    if (d) {
-        OPS->put(&mnt, d);
-    }
-    check(OPS->rmdir(&mnt, mnt.root, "HELD") == 0, "and succeeds once it is put");
+    held_dir_row();
+    dotdot_node_row();
     check(OPS->rmdir(&mnt, mnt.root, "BOOT") == -ENOTEMPTY,
           "rmdir of a full directory is ENOTEMPTY");
 
@@ -3595,6 +3668,7 @@ int main(int argc, char **argv)
     neighbour_rows();
     join_rows();
     mkdir_fail_row();
+    check(sleep_locks_held == 0, "every lock is given back");
     if (fails == 0) {
         printf("fat32_hosttest: OK\n");
         fix_passed();

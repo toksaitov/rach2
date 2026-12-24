@@ -171,8 +171,9 @@ struct mm {
     uint32_t dumpable;
     /* The membarrier(2) commands the space registered for, as
      * MEMBARRIER_STATE_ bits (proc/membarrier.h); 0 for a new space and
-     * for an image an exec builds, and a fork's copy takes them. */
-    uint32_t membarrier;
+     * for an image an exec builds, and a fork's copy takes them. Changed by
+     * an atomic operation alone. */
+    volatile unsigned int membarrier;
     /* Whether PR_SET_THP_DISABLE turned huge pages off in the space
      * (thp.h): 0 for a new space; a fork's copy and an exec's new image
      * take it, as Linux's MMF_DISABLE_THP is in MMF_INIT_MASK. */
@@ -197,7 +198,10 @@ struct mm {
      * thread of the space loads (arch/x86_64/ldt.c), from the heap; NULL
      * for none, and always on i686. A fork's copy has a copy of it
      * (`arch_mm_copy`), and the last user's put frees it
-     * (`arch_mm_release`). */
+     * (`arch_mm_release`). `ldt_lock` covers its making and its entries,
+     * as Linux's ldt_usr_sem, and is taken after the regions' lock, with no
+     * user copy under it. The pointer, set once, is read without it. */
+    struct mutex ldt_lock;
     void *ldt;
     uint32_t ldt_entries; /* the entries up to the highest written */
     /* The present user pages of the page tables, VmRSS, by their kind

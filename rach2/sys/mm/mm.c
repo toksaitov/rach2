@@ -73,6 +73,7 @@ struct mm *mm_new(void)
     spin_lock_init(&mm->ptl, "mm_ptl");
     spin_lock_init(&mm->cow_lock, "mm_cow_lock");
     rwsem_init(&mm->mmap_lock, "mmap_lock");
+    mutex_init(&mm->ldt_lock, "ldt_lock");
     mm->users = 1;
     mm->holds = 1;
     mm->dumpable = 1;

@@ -185,8 +185,8 @@ struct setting {
  * Their lock covers the three lists, each timer's count, arming and
  * cancellation, and each process's list of POSIX timers, against the timers'
  * interrupts and the ticks of every processor, which post a POSIX timer's
- * signal under it; it is taken with interrupts off, after the big lock and the
- * list of processes' lock, and before the signals' lock, under which a timer's
+ * signal under it; it is taken with interrupts off, after the list of
+ * processes' lock, and before the signals' lock, under which a timer's
  * signal is posted, taken and discarded (`ptimer_hold`), the clock's own lock,
  * the lock of a processor's tree of timers and the locks of the wait queues and
  * the run queues a firing takes.
@@ -293,7 +293,8 @@ static void ktimer_free(struct ktimer *t)
 }
 
 static int ptimer_fire(struct ktimer *t, uint64_t fresh);
-static void ptimer_free(struct ktimer **link, int keep);
+static void ptimer_free(struct ktimer **link, int keep, uint32_t irq);
+static struct ktimer **ptimer_link(int id);
 static void timer_unlock(uint32_t irq);
 /** `n` divided by `d`, which is not 0, with the remainder in `*rem` when it
  * is not NULL; the freestanding kernel has no `__udivdi3`. */
@@ -1081,14 +1082,22 @@ static void setting_locked(struct ktimer *t, struct setting *s)
     }
 }
 
-/** `setting_locked` in a hold of `timer_lock` of its own. The caller of a
- * POSIX timer's holds the big lock. */
-static void current_setting(struct ktimer *t, struct setting *s)
+/** `setting_locked`, in a hold of `timer_lock` of its own, of the timerfd `t`,
+ * which the caller's descriptor holds, or for `t` NULL of the calling
+ * process's POSIX timer `id`, looked up in the same hold. 0, or -EINVAL for
+ * an id the process has no timer of. */
+static int32_t current_setting(struct ktimer *t, int id, struct setting *s)
 {
     uint32_t irq = spin_lock_irqsave(&timer_lock);
 
-    setting_locked(t, s);
+    if (!t) {
+        t = *ptimer_link(id);
+    }
+    if (t) {
+        setting_locked(t, s);
+    }
     timer_unlock(irq);
+    return t ? 0 : -EINVAL;
 }
 
 /** `sec` seconds and `nsec` nanoseconds, neither negative, as nanoseconds,
@@ -1163,16 +1172,20 @@ static void test_arm_wait(uint64_t now, struct arm_test *a)
     }
 }
 
-/** Count in `test_arm_landed` a setting of `t` whose wait `test_arm_wait`
- * held a tick in, when the clock read after the arming is past `before`,
- * the sample the timer was armed from: the tick held between that sample
- * and the arming was charged to the timer's clock. Takes `timer_lock`. */
-static void test_arm_check(const struct ktimer *t, uint64_t before)
+/** Count in `test_arm_landed` a setting of the calling process's POSIX timer
+ * `id` whose wait `test_arm_wait` held a tick in, when the clock read after
+ * the arming is past `before`, the sample the timer was armed from: the tick
+ * held between that sample and the arming was charged to the timer's clock.
+ * Takes `timer_lock`, which the caller let go so that the tick came, and
+ * looks the timer up again, since another thread may have deleted it. */
+static void test_arm_check(int id, uint64_t before)
 {
     uint32_t irq = spin_lock_irqsave(&timer_lock);
+    const struct ktimer *t = *ptimer_link(id);
     uint64_t now;
 
-    if (clock_cpu_sample(t->cpu_tg, t->cpu_tid, t->cpu_serial, t->cpu_thread, t->cpu_user, &now) ==
+    if (t && t->cpu_tg &&
+        clock_cpu_sample(t->cpu_tg, t->cpu_tid, t->cpu_serial, t->cpu_thread, t->cpu_user, &now) ==
             0 &&
         now > before) {
         test_arm_landed++;
@@ -1189,9 +1202,9 @@ static void test_arm_check(const struct ktimer *t, uint64_t before)
  * for every setting, a disarming one too, as Linux's posix_cpu_timer_set
  * samples the timer's own task and fails when that has been reaped
  * (kernel/time/posix-cpu-timers.c:719-751). 0, or -ESRCH for a timer whose
- * thread or process has been reaped. The caller holds the big lock and
- * `timer_lock`, which the tick adds to the clock under (`ptimer_cpu_tick`),
- * so that no tick comes between the reading and the arming. A setting that
+ * thread or process has been reaped. The caller holds `timer_lock`, which
+ * the tick adds to the clock under (`ptimer_cpu_tick`), so that no tick
+ * comes between the reading and the arming. A setting that
  * arms the timer while debugfs's cputime_test asks waits right after the
  * reading (`test_arm_wait`), which fills `*a`; `a->waited` is 0 otherwise.
  */
@@ -1401,9 +1414,12 @@ static int32_t put_setting(uintptr_t u, int wide, const struct setting *s)
  * armed when the write of the old setting fails. The old setting is read and
  * the new one made in one hold of `timer_lock`, as Linux's do_timerfd_settime
  * does both under ctx->wqh.lock, so that of two settings at once one reports
- * the other. The caller of a POSIX timer's holds the big lock. */
-static int32_t set_and_report(struct ktimer *t, int flags, uintptr_t want_u, uintptr_t old_u,
-                              int wide)
+ * the other. A POSIX timer is `t` NULL and its `id`, looked up in that same
+ * hold, once the setting is read, since the read may sleep and another thread
+ * delete the timer meanwhile, as Linux reads the setting before its
+ * lock_timer: -EINVAL for an id the process has no timer of. */
+static int32_t set_and_report(struct ktimer *t, int id, int flags, uintptr_t want_u,
+                              uintptr_t old_u, int wide)
 {
     struct arm_test test = {0, 0};
     struct setting now, want;
@@ -1414,11 +1430,18 @@ static int32_t set_and_report(struct ktimer *t, int flags, uintptr_t want_u, uin
         return rc;
     }
     irq = spin_lock_irqsave(&timer_lock);
+    if (!t) {
+        t = *ptimer_link(id);
+    }
+    if (!t) {
+        timer_unlock(irq);
+        return -EINVAL;
+    }
     setting_locked(t, &now);
     rc = arm_locked(t, flags, &want, &test);
     timer_unlock(irq);
     if (test.waited) {
-        test_arm_check(t, test.before);
+        test_arm_check(id, test.before);
     }
     if (rc == 0 && old_u) {
         rc = put_setting(old_u, wide, &now);
@@ -1440,7 +1463,7 @@ static int32_t settime(struct isr_params *params, int wide)
     if (flags & ~(TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET)) {
         return -EINVAL;
     }
-    return set_and_report(t, flags, SC_ARG(params, 2), SC_ARG(params, 3), wide);
+    return set_and_report(t, 0, flags, SC_ARG(params, 2), SC_ARG(params, 3), wide);
 }
 
 /** The body of timerfd_gettime, of the time64 call when `wide`; returns as
@@ -1454,7 +1477,7 @@ static int32_t gettime(struct isr_params *params, int wide)
     if (!t) {
         return err;
     }
-    current_setting(t, &now);
+    (void)current_setting(t, 0, &now);
     return put_setting(SC_ARG(params, 1), wide, &now);
 }
 
@@ -1938,15 +1961,17 @@ static int free_id(const struct tgroup *tg)
     return id;
 }
 
-/** The calling process's POSIX timer `id`, or NULL. */
-static struct ktimer *ptimer_of(int id)
+/** The link to the calling process's POSIX timer `id` in the list of them, or
+ * to NULL at the list's end. The caller holds `timer_lock`, under which the
+ * timer and the link stay. */
+static struct ktimer **ptimer_link(int id)
 {
-    struct ktimer *t = current_proc->tg->timers;
+    struct ktimer **link = &current_proc->tg->timers;
 
-    while (t && t->id != id) {
-        t = t->in_group;
+    while (*link && (*link)->id != id) {
+        link = &(*link)->in_group;
     }
-    return t;
+    return link;
 }
 
 /** Take the target of the clock `clock` into `t`: none for real time and time
@@ -2053,25 +2078,22 @@ long sys_timer_create(struct isr_params *params)
  * `sys_timer_settime` does. */
 static int32_t ptimer_settime(struct isr_params *params, int wide)
 {
-    struct ktimer *t = ptimer_of((int)SC_ARG(params, 0));
-
-    if (!t || ((int)SC_ARG(params, 1) & ~TIMER_ABSTIME) || SC_ARG(params, 2) == 0) {
+    if (((int)SC_ARG(params, 1) & ~TIMER_ABSTIME) || SC_ARG(params, 2) == 0) {
         return -EINVAL;
     }
-    return set_and_report(t, (int)SC_ARG(params, 1), SC_ARG(params, 2), SC_ARG(params, 3), wide);
+    return set_and_report(NULL, (int)SC_ARG(params, 0), (int)SC_ARG(params, 1), SC_ARG(params, 2),
+                          SC_ARG(params, 3), wide);
 }
 
 /** The body of timer_gettime, of the time64 call when `wide`; returns as
  * `sys_timer_gettime` does. */
 static int32_t ptimer_gettime(struct isr_params *params, int wide)
 {
-    struct ktimer *t = ptimer_of((int)SC_ARG(params, 0));
     struct setting now;
 
-    if (!t) {
+    if (current_setting(NULL, (int)SC_ARG(params, 0), &now) != 0) {
         return -EINVAL;
     }
-    current_setting(t, &now);
     return put_setting(SC_ARG(params, 1), wide, &now);
 }
 
@@ -2097,9 +2119,12 @@ long sys_timer_gettime64(struct isr_params *params)
 
 long sys_timer_getoverrun(struct isr_params *params)
 {
-    struct ktimer *t = ptimer_of((int)SC_ARG(params, 0));
+    uint32_t irq = spin_lock_irqsave(&timer_lock);
+    const struct ktimer *t = *ptimer_link((int)SC_ARG(params, 0));
+    int32_t n = t ? (int32_t)t->overrun : -EINVAL;
 
-    return t ? (int32_t)t->overrun : -EINVAL;
+    spin_unlock_irqrestore(&timer_lock, irq);
+    return n;
 }
 
 /**
@@ -2112,22 +2137,15 @@ long sys_timer_getoverrun(struct isr_params *params)
  * be delivered (kernel/signal.c:1961-1984). The notification keeps only its own
  * overrun, since no delivery forwards a deleted timer. Without `keep`, at an
  * exec, whose signals of the timers go, and when the last thread has ended, the
- * notification is dropped. The caller holds the big lock, which keeps two calls
- * on one list apart, or is the last thread of the process and keeps nothing. A
- * signal sent to that thread meanwhile may discard a deleted timer, so the list
- * is read under `timer_lock`, and nothing is done when it is empty by then.
+ * notification is dropped. The caller found `link` in this hold of
+ * `timer_lock`, which this lets go with the interrupt flag `irq`, so that of
+ * two deletions at once one finds the timer.
  */
-static void ptimer_free(struct ktimer **link, int keep)
+static void ptimer_free(struct ktimer **link, int keep, uint32_t irq)
 {
-    uint32_t irq = spin_lock_irqsave(&timer_lock);
     struct ktimer *t = *link;
-    struct tgroup *cpu_tg;
+    struct tgroup *cpu_tg = t->cpu_tg;
 
-    if (!t) {
-        timer_unlock(irq);
-        return;
-    }
-    cpu_tg = t->cpu_tg;
     disarm(t);
     *link = t->in_group;
     t->cpu_tg = NULL;
@@ -2145,25 +2163,30 @@ static void ptimer_free(struct ktimer **link, int keep)
 
 long sys_timer_delete(struct isr_params *params)
 {
-    struct ktimer **link = &current_proc->tg->timers;
+    uint32_t irq = spin_lock_irqsave(&timer_lock);
+    struct ktimer **link = ptimer_link((int)SC_ARG(params, 0));
 
-    while (*link && (*link)->id != (int)SC_ARG(params, 0)) {
-        link = &(*link)->in_group;
-    }
     if (!*link) {
+        timer_unlock(irq);
         return -EINVAL;
     }
-    ptimer_free(link, 1);
+    ptimer_free(link, 1, irq);
     return 0;
 }
 
+/** A signal sent to the process meanwhile may discard a deleted timer, so
+ * both lists are looked at anew in each hold of `timer_lock`. */
 void ptimer_delete_all(struct tgroup *tg)
 {
-    while (tg->timers) {
-        ptimer_free(&tg->timers, 0);
-    }
-    while (tg->timers_gone) {
-        ptimer_free(&tg->timers_gone, 0);
+    for (;;) {
+        uint32_t irq = spin_lock_irqsave(&timer_lock);
+        struct ktimer **link = tg->timers ? &tg->timers : &tg->timers_gone;
+
+        if (!*link) {
+            timer_unlock(irq);
+            return;
+        }
+        ptimer_free(link, 0, irq);
     }
 }
 

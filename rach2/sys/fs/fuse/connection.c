@@ -3,11 +3,15 @@
 #include "connection.h"
 #include "uring.h"
 
+#include "../sleeplock.h"
 #include "../../lib/kerrno.h"
 #include "../../lib/kstring.h"
+#include "../../lib/rcu.h"
+#include "../../lib/refcount.h"
 #include "../../mm/kheap.h"
 #include "../../mm/usercopy.h"
 #include "../../proc/ns.h"
+#include "../../proc/smp.h"
 #include "../../proc/tgroup.h"
 #include "../../proc/wait_queue.h"
 
@@ -29,7 +33,9 @@
 
 enum fuse_state { FUSE_NEW, FUSE_NEGOTIATING, FUSE_READY, FUSE_DEAD };
 
-enum fuse_request_state { FUSE_QUEUED, FUSE_DELIVERING, FUSE_DELIVERED, FUSE_DONE };
+/* FUSE_FILED, 0, for a request in the queue that is not offered yet (`offer`),
+ * which its maker sees alone, under the connection's lock. */
+enum fuse_request_state { FUSE_FILED, FUSE_QUEUED, FUSE_DELIVERING, FUSE_DELIVERED, FUSE_DONE };
 
 struct fuse_request {
     struct fuse_request *next;
@@ -59,8 +65,14 @@ struct fuse_request {
 #define FUSE_SPARE_REPLY 128u
 
 struct fuse_conn {
-    uint32_t refs;
-    uint32_t devices; /* open descriptions of /dev/fuse that serve it */
+    struct rcu_head rcu; /* first, for the free after a grace period */
+    /* What is below but `refs` and `devices`, and everything the file system
+     * over the connection keeps (fusefs.h), changes under it. A wait for the
+     * daemon lets it go (`fuse_conn_wait`), and so does a copy to or from
+     * user memory (`fuse_conn_pause`), whose fault may ask a daemon. */
+    struct sleep_lock lock;
+    volatile unsigned int refs;
+    volatile unsigned int devices; /* open descriptions of /dev/fuse that serve it */
     enum fuse_state state;
     int error; /* negative errno of the ended connection */
     uint32_t minor;
@@ -81,6 +93,9 @@ struct fuse_conn {
     int spare_busy;
     int init_retried;
     uint32_t count;
+    /* The queued requests that a read of the device would get, for a poll
+     * and a reader's wait, which take no lock (`request_set`). */
+    volatile uint32_t readable;
     uint32_t limit, congestion;
     uint64_t unique;
     struct userns *userns;
@@ -95,6 +110,45 @@ struct fuse_conn {
     fuse_notify_fn notify; /* the mount's, for a notification it acts on */
     void *notify_argument;
 };
+
+static struct sleep_lock_record conn_locks = SLEEP_LOCK_RECORD("fuse_connection");
+
+void fuse_conn_enter(struct fuse_conn *fc)
+{
+    sleep_lock_take(&fc->lock);
+}
+
+void fuse_conn_leave(struct fuse_conn *fc)
+{
+    sleep_lock_give(&fc->lock);
+}
+
+int fuse_conn_enter_now(struct fuse_conn *fc)
+{
+    if (sleep_lock_held(&fc->lock)) {
+        sleep_lock_take(&fc->lock);
+        return 1;
+    }
+    return sleep_lock_try(&fc->lock);
+}
+
+int fuse_conn_pause(struct fuse_conn *fc)
+{
+    int depth = 0;
+
+    while (sleep_lock_held(&fc->lock)) {
+        sleep_lock_give(&fc->lock);
+        depth++;
+    }
+    return depth;
+}
+
+void fuse_conn_resume(struct fuse_conn *fc, int depth)
+{
+    while (depth-- > 0) {
+        sleep_lock_take(&fc->lock);
+    }
+}
 
 /** Return the current thread's identity in the transport's PID namespace. */
 static uint32_t wire_pid(const struct fuse_conn *fc)
@@ -131,26 +185,62 @@ static void request_put(struct fuse_request *r)
     kfree(r);
 }
 
+/** Whether a read of the device may take `r`. */
+static uint32_t device_may_take(const struct fuse_request *r)
+{
+    return r->state == FUSE_QUEUED && !r->ring_qid;
+}
+
+/** Give the queued request `r` the state `state` and the ring's queue `qid`,
+ * 0 for the device, and keep the count of those a device read may take. */
+static void request_set(struct fuse_conn *fc, struct fuse_request *r, enum fuse_request_state state,
+                        unsigned int qid)
+{
+    uint32_t was = device_may_take(r);
+
+    r->state = state;
+    r->ring_qid = qid;
+    fc->readable += device_may_take(r) - was;
+}
+
 /** Return the first request the transport has yet to receive. */
 static struct fuse_request *first_queued(const struct fuse_conn *fc)
 {
     struct fuse_request *r;
 
-    for (r = fc->first; r && (r->state != FUSE_QUEUED || r->ring_qid); r = r->next) {
+    for (r = fc->first; r && !device_may_take(r); r = r->next) {
     }
     return r;
 }
 
-/** Wake a device reader, and tell a transport that has a worker of its own. */
-static void kick_transport(struct fuse_conn *fc, struct fuse_request *r)
+/** Give the new request `r` to the ring of a connection that has one, when an
+ * entry of the ring can carry it: 1, or 0 for one that is for the device. The
+ * ring works under the big lock, as io_uring does. */
+static int ring_send(struct fuse_conn *fc, struct fuse_request *r)
 {
-    if (r && !r->noreply && (fc->flags2 & FUSE_OVER_IO_URING)) {
-        r->ring_qid = fuse_uring_route(fc, &r->in, r->first_arg, r->max, &r->op_size);
-        if (r->ring_qid) {
-            fuse_uring_dispatch(fc, r->ring_qid - 1u);
-            return;
-        }
+    unsigned int qid;
+
+    bkl_enter();
+    qid = fuse_uring_route(fc, &r->in, r->first_arg, r->max, &r->op_size);
+    if (qid) {
+        request_set(fc, r, FUSE_QUEUED, qid);
+        fuse_uring_dispatch(fc, qid - 1u);
     }
+    bkl_exit();
+    return qid != 0;
+}
+
+/** Offer the queued request `r` to the daemon, new or with more in it: by the
+ * ring, when `ring` allows it and the connection's can carry it, or else on the
+ * device, whose reader is woken, or whose worker is told. Until then neither
+ * may take it, so that a poll of the device, which takes no lock, never finds
+ * a request that goes to the ring. */
+static void offer(struct fuse_conn *fc, struct fuse_request *r, int ring)
+{
+    if (ring && (fc->flags2 & FUSE_OVER_IO_URING) && ring_send(fc, r)) {
+        return;
+    }
+    request_set(fc, r, FUSE_QUEUED, 0);
     wq_wake(&fc->device, WQ_DATA);
     if (fc->kick) {
         fc->kick(fc->argument);
@@ -158,8 +248,8 @@ static void kick_transport(struct fuse_conn *fc, struct fuse_request *r)
 }
 
 /** Put the request `r`, zeroed but for its reply's room, with its wire body
- * at the end of the queue, which takes the initial reference. The identity
- * field is shared by both architectures. */
+ * at the end of the queue, which takes the initial reference, for the caller to
+ * offer (`offer`). The identity field is shared by both architectures. */
 static void queue_request(struct fuse_conn *fc, struct fuse_request *r, uint32_t op, uint64_t node,
                           const struct fuse_args *args)
 {
@@ -167,6 +257,7 @@ static void queue_request(struct fuse_conn *fc, struct fuse_request *r, uint32_t
     uint32_t data_len = args->data_len;
     char *wire;
 
+    sleep_lock_assert(&fc->lock, "fuse: a request queued outside its connection's lock");
     r->refs = 1;
     r->first_arg = len;
     r->in.len = sizeof(r->in) + len + data_len;
@@ -261,7 +352,7 @@ static struct fuse_request *enqueue_spare(struct fuse_conn *fc, uint32_t op, uin
         return NULL;
     }
     while (!spare_free(fc)) {
-        wq_wait_event_nointr(&fc->clients, spare_free, fc);
+        fuse_conn_wait(fc, &fc->clients, spare_free, fc, FUSE_WAIT_WRITEBACK, NULL);
     }
     if (fc->state == FUSE_DEAD) {
         return NULL;
@@ -280,13 +371,14 @@ static void complete(struct fuse_conn *fc, struct fuse_request *r, int result)
 {
     void (*done)(void *argument) = r->done;
 
+    sleep_lock_assert(&fc->lock, "fuse: a request ended outside its connection's lock");
     *r->link = r->next;
     if (r->next) {
         r->next->link = r->link;
     } else {
         fc->tail = r->link;
     }
-    r->state = FUSE_DONE;
+    request_set(fc, r, FUSE_DONE, r->ring_qid);
     r->result = result;
     fc->count--;
     r->done = NULL;
@@ -311,7 +403,11 @@ static void abort_with(struct fuse_conn *fc, int error)
     while (fc->first) {
         complete(fc, fc->first, -ECONNABORTED);
     }
-    fuse_uring_abort(fc);
+    if (fc->flags2 & FUSE_OVER_IO_URING) {
+        bkl_enter();
+        fuse_uring_abort(fc);
+        bkl_exit();
+    }
     wq_wake(&fc->device, WQ_HANGUP);
     wq_wake_all(&fc->clients);
     if (fc->kick) {
@@ -324,6 +420,7 @@ struct fuse_conn *fuse_conn_new(void (*kick)(void *), void *argument)
     struct fuse_conn *fc = kzalloc(sizeof(*fc));
 
     if (fc) {
+        sleep_lock_init(&fc->lock, &conn_locks, SLEEP_LOCK_FILE);
         fc->refs = 1;
         fc->pages_limit = FUSE_MAX_MAX_PAGES;
         fc->limit = FUSE_REQUEST_LIMIT;
@@ -342,17 +439,17 @@ struct fuse_conn *fuse_conn_new(void (*kick)(void *), void *argument)
 
 void fuse_conn_get(struct fuse_conn *fc)
 {
-    fc->refs++;
+    ref_get(&fc->refs);
 }
 
 void fuse_conn_device_add(struct fuse_conn *fc)
 {
-    fc->devices++;
+    ref_get(&fc->devices);
 }
 
 uint32_t fuse_conn_device_drop(struct fuse_conn *fc)
 {
-    return --fc->devices;
+    return ref_add(&fc->devices, ~0u) - 1u;
 }
 
 int fuse_conn_unused(const struct fuse_conn *fc)
@@ -360,9 +457,16 @@ int fuse_conn_unused(const struct fuse_conn *fc)
     return fc->state == FUSE_NEW && fc->refs == 1 && fc->devices == 1;
 }
 
+/** Free the connection whose record is at `head`, once no reader of the
+ * cache of pages can be at its lock (`cache_shrink`). */
+static void conn_free(struct rcu_head *head)
+{
+    kfree(head);
+}
+
 void fuse_conn_put(struct fuse_conn *fc)
 {
-    if (--fc->refs == 0) {
+    if (ref_put(&fc->refs)) {
         fuse_backing_table_free(fc->backing);
         kfree(fc->spare);
         wq_wake_free(&fc->device);
@@ -372,7 +476,7 @@ void fuse_conn_put(struct fuse_conn *fc)
         if (fc->pidns) {
             ns_put(&fc->pidns->c);
         }
-        kfree(fc);
+        call_rcu(&fc->rcu, conn_free);
     }
 }
 
@@ -381,6 +485,7 @@ static int queue_init(struct fuse_conn *fc, int extended)
 {
     struct fuse_init_in in;
     struct fuse_args args = {0};
+    struct fuse_request *r;
 
     k_memset(&in, 0, sizeof(in));
     in.major = FUSE_MAJOR;
@@ -390,10 +495,11 @@ static int queue_init(struct fuse_conn *fc, int extended)
     in.flags2 = extended ? FUSE_OFFERED2 | (fc->devices ? FUSE_OVER_IO_URING : 0) : 0;
     args.in = &in;
     args.len = extended ? sizeof(in) : 16u;
-    if (!enqueue(fc, FUSE_INIT, 0, &args)) {
+    r = enqueue(fc, FUSE_INIT, 0, &args);
+    if (!r) {
         return -ENOMEM;
     }
-    kick_transport(fc, NULL);
+    offer(fc, r, 0);
     return 0;
 }
 
@@ -401,20 +507,26 @@ int fuse_conn_start(struct fuse_conn *fc)
 {
     int rc;
 
+    fuse_conn_enter(fc);
     if (fc->state != FUSE_NEW) {
-        return fc->state == FUSE_DEAD ? fc->error : -EBUSY;
+        rc = fc->state == FUSE_DEAD ? fc->error : -EBUSY;
+        fuse_conn_leave(fc);
+        return rc;
     }
     fc->state = FUSE_NEGOTIATING;
     rc = queue_init(fc, 1);
     if (rc != 0) {
         abort_with(fc, rc);
     }
+    fuse_conn_leave(fc);
     return rc;
 }
 
 void fuse_conn_abort(struct fuse_conn *fc)
 {
+    fuse_conn_enter(fc);
     abort_with(fc, -ENOTCONN);
+    fuse_conn_leave(fc);
 }
 
 struct wait_queue *fuse_conn_queue(struct fuse_conn *fc)
@@ -430,11 +542,12 @@ int fuse_conn_readable(struct fuse_conn *fc)
     if (fc->state == FUSE_DEAD) {
         return -ENODEV;
     }
-    return first_queued(fc) != NULL;
+    return fc->readable != 0;
 }
 
-int fuse_dequeue(struct fuse_conn *fc, uint32_t room, const struct fuse_in **message,
-                 struct fuse_request **request)
+/** `fuse_dequeue` with the connection's lock held. */
+static int dequeue(struct fuse_conn *fc, uint32_t room, const struct fuse_in **message,
+                   struct fuse_request **request)
 {
     struct fuse_request *r;
     int rc = fuse_conn_readable(fc);
@@ -451,15 +564,27 @@ int fuse_dequeue(struct fuse_conn *fc, uint32_t room, const struct fuse_in **mes
         }
         return -EMSGSIZE;
     }
-    r->state = FUSE_DELIVERING;
+    request_set(fc, r, FUSE_DELIVERING, 0);
     r->refs++;
     *message = &r->in;
     *request = r;
     return (int)r->in.len;
 }
 
+int fuse_dequeue(struct fuse_conn *fc, uint32_t room, const struct fuse_in **message,
+                 struct fuse_request **request)
+{
+    int rc;
+
+    fuse_conn_enter(fc);
+    rc = dequeue(fc, room, message, request);
+    fuse_conn_leave(fc);
+    return rc;
+}
+
 void fuse_delivered(struct fuse_conn *fc, struct fuse_request *r, int error)
 {
+    fuse_conn_enter(fc);
     if (r->state == FUSE_DELIVERING) {
         if (error && r->in.opcode == FUSE_INIT) {
             abort_with(fc, -EPROTO);
@@ -470,6 +595,7 @@ void fuse_delivered(struct fuse_conn *fc, struct fuse_request *r, int error)
         }
     }
     request_put(r);
+    fuse_conn_leave(fc);
 }
 
 /** Find an outstanding request that takes a reply by its wire identity. A
@@ -521,7 +647,7 @@ void fuse_conn_uring_fallback(struct fuse_conn *fc, unsigned int qid)
 
     for (r = fc->first; r; r = r->next) {
         if (r->state == FUSE_QUEUED && r->ring_qid == qid + 1u) {
-            r->ring_qid = 0;
+            request_set(fc, r, FUSE_QUEUED, 0);
             wake = 1;
         }
     }
@@ -649,7 +775,7 @@ static void interrupt_request(struct fuse_conn *fc, uint64_t unique)
 
     if (r) {
         r->interrupted = unique;
-        kick_transport(fc, NULL);
+        offer(fc, r, 0);
     }
 }
 
@@ -755,7 +881,8 @@ static int answer(struct fuse_conn *fc, struct fuse_request *r, const struct fus
     return 0;
 }
 
-int fuse_reply(struct fuse_conn *fc, const struct fuse_out *out, const void *body, uint32_t len)
+/** `fuse_reply` with the connection's lock held. */
+static int reply(struct fuse_conn *fc, const struct fuse_out *out, const void *body, uint32_t len)
 {
     struct fuse_request *r;
 
@@ -776,6 +903,16 @@ int fuse_reply(struct fuse_conn *fc, const struct fuse_out *out, const void *bod
         return -ENOENT;
     }
     return answer(fc, r, out, body, len);
+}
+
+int fuse_reply(struct fuse_conn *fc, const struct fuse_out *out, const void *body, uint32_t len)
+{
+    int rc;
+
+    fuse_conn_enter(fc);
+    rc = reply(fc, out, body, len);
+    fuse_conn_leave(fc);
+    return rc;
 }
 
 void fuse_conn_uring_reply(struct fuse_conn *fc, uint64_t id, const struct fuse_out *out,
@@ -860,8 +997,51 @@ void **fuse_conn_backing(struct fuse_conn *fc)
 
 void fuse_conn_set_notify(struct fuse_conn *fc, fuse_notify_fn fn, void *argument)
 {
+    fuse_conn_enter(fc);
     fc->notify = fn;
     fc->notify_argument = argument;
+    fuse_conn_leave(fc);
+}
+
+/** Whether SIGKILL is pending for the current thread or its process. */
+static int killed(void)
+{
+    return ((current_proc->sig_pending | current_proc->tg->pending) & KSIG_BIT(SIGKILL)) != 0;
+}
+
+/* A wait of `fuse_conn_wait` that SIGKILL ends. */
+struct killable_wait {
+    int (*cond)(void *argument);
+    void *argument;
+};
+
+/** Whether the wait `argument` has what it waits for, or its thread is
+ * killed. */
+static int met_or_killed(void *argument)
+{
+    const struct killable_wait *w = argument;
+
+    return w->cond(w->argument) || killed();
+}
+
+int fuse_conn_wait(struct fuse_conn *fc, struct wait_queue *wq, int (*cond)(void *argument),
+                   void *argument, enum fuse_wait how, const char *name)
+{
+    int depth = fuse_conn_pause(fc), rc = 0;
+    struct killable_wait w;
+
+    if (how == FUSE_WAIT_SIGNAL) {
+        rc = wq_wait_event_as(wq, cond, argument, name);
+    } else if (how == FUSE_WAIT_KILL) {
+        w.cond = cond;
+        w.argument = argument;
+        wq_wait_event_killable(wq, met_or_killed, &w, name);
+        rc = cond(argument) ? 0 : -EINTR;
+    } else {
+        rc = wq_wait_event_nointr(wq, cond, argument);
+    }
+    fuse_conn_resume(fc, depth);
+    return rc;
 }
 
 /** Whether the daemon has answered INIT or the connection has ended. */
@@ -874,12 +1054,14 @@ static int init_done(void *argument)
 
 int fuse_conn_ready(struct fuse_conn *fc)
 {
-    int rc;
+    int rc = 0;
 
     if (fc->state == FUSE_NEW) {
         return -ENOTCONN;
     }
-    rc = wq_wait_event_as(&fc->clients, init_done, fc, "fuse_wait_init");
+    if (!init_done(fc)) {
+        rc = fuse_conn_wait(fc, &fc->clients, init_done, fc, FUSE_WAIT_SIGNAL, "fuse_wait_init");
+    }
     return rc ? rc : fc->error;
 }
 
@@ -891,29 +1073,15 @@ static int request_room(void *argument)
     return fc->state == FUSE_DEAD || fc->count < fc->limit;
 }
 
-/** Whether SIGKILL is pending for the current thread or its process. */
-static int killed(void)
-{
-    return ((current_proc->sig_pending | current_proc->tg->pending) & KSIG_BIT(SIGKILL)) != 0;
-}
-
-/** The same for a wait that SIGKILL ends. */
-static int request_room_or_killed(void *argument)
-{
-    return request_room(argument) || killed();
-}
-
 /** Wait for room for one more request, as `how` says: 0 or -EINTR. */
 static int room_wait(struct fuse_conn *fc, enum fuse_wait how)
 {
-    if (how == FUSE_WAIT_SIGNAL) {
-        return wq_wait_event_as(&fc->clients, request_room, fc, "fuse_wait_room");
+    int rc = 0;
+
+    while (rc == 0 && !request_room(fc)) {
+        rc = fuse_conn_wait(fc, &fc->clients, request_room, fc, how, "fuse_wait_room");
     }
-    if (how == FUSE_WAIT_KILL) {
-        wq_wait_event_killable(&fc->clients, request_room_or_killed, fc, "fuse_wait_room");
-        return request_room(fc) ? 0 : -EINTR;
-    }
-    return wq_wait_event_nointr(&fc->clients, request_room, fc);
+    return rc;
 }
 
 /** Whether the request has a result. */
@@ -924,31 +1092,20 @@ static int request_done(void *argument)
     return r->state == FUSE_DONE;
 }
 
-/** A sent request can wait for the daemon after interruption, but the
- * client's death ends the wait even if the daemon gives no reply. */
-static int request_done_or_killed(void *argument)
-{
-    return request_done(argument) || killed();
-}
-
 /** Wait first for a reply or signal. Once the daemon has the request, send
- * INTERRUPT and wait for its answer to the original request or SIGKILL. A
+ * INTERRUPT and wait for its answer to the original request or SIGKILL, so
+ * that the client's death ends the wait even if the daemon gives no reply. A
  * request that waits otherwise (`enum fuse_wait`) has no INTERRUPT. */
 static int request_wait(struct fuse_conn *fc, struct fuse_request *r, enum fuse_wait how)
 {
     int rc = 0;
 
-    if (how == FUSE_WAIT_WRITEBACK) {
-        wq_wait_event_nointr(&fc->clients, request_done, r);
-    } else if (how == FUSE_WAIT_KILL) {
-        wq_wait_event_killable(&fc->clients, request_done_or_killed, r, "request_wait_answer");
-    } else {
-        rc = wq_wait_event_as(&fc->clients, request_done, r, "request_wait_answer");
+    if (r->state != FUSE_DONE) {
+        rc = fuse_conn_wait(fc, &fc->clients, request_done, r, how, "request_wait_answer");
     }
-
-    if (rc != 0 && r->state != FUSE_DONE && r->state != FUSE_QUEUED) {
+    if (how == FUSE_WAIT_SIGNAL && rc != 0 && r->state != FUSE_DONE && r->state != FUSE_QUEUED) {
         interrupt_request(fc, r->in.unique);
-        wq_wait_event_killable(&fc->clients, request_done_or_killed, r, "request_wait_answer");
+        fuse_conn_wait(fc, &fc->clients, request_done, r, FUSE_WAIT_KILL, "request_wait_answer");
     }
     if (r->state != FUSE_DONE) {
         end_interrupt(fc, r->in.unique, 1);
@@ -957,8 +1114,11 @@ static int request_wait(struct fuse_conn *fc, struct fuse_request *r, enum fuse_
     return r->result;
 }
 
-int fuse_submit(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct fuse_args *args,
-                struct fuse_request **request)
+/** `fuse_submit` with the connection's lock held. A killed thread asks for
+ * nothing more, but for a write-back: it may have come here past a wait for
+ * a lock of the VFS that its end cut short (`vfs_node_lock`). */
+static int submit(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct fuse_args *args,
+                  struct fuse_request **request)
 {
     struct fuse_request *r;
     int rc = fuse_conn_ready(fc);
@@ -969,6 +1129,9 @@ int fuse_submit(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct f
     if (args->min > args->max || args->max > FUSE_MESSAGE_MAX - sizeof(struct fuse_out) ||
         (args->max && !args->out)) {
         return -EINVAL;
+    }
+    if (args->wait != FUSE_WAIT_WRITEBACK && killed()) {
+        return -EINTR;
     }
     rc = room_wait(fc, args->wait);
     if (rc || fc->error) {
@@ -984,25 +1147,49 @@ int fuse_submit(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct f
     r->min = args->min;
     r->max = args->max;
     r->refs++;
-    kick_transport(fc, r);
+    offer(fc, r, 1);
     *request = r;
     return 0;
 }
 
+int fuse_submit(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct fuse_args *args,
+                struct fuse_request **request)
+{
+    int rc;
+
+    fuse_conn_enter(fc);
+    rc = submit(fc, op, node, args, request);
+    fuse_conn_leave(fc);
+    return rc;
+}
+
+/** Copy the `rc` bytes of the reply of `r`, which has ended, to the user
+ * address `to`, with the connection's lock let go: the bytes copied, or
+ * -EFAULT for none. */
+static int reply_to_user(struct fuse_conn *fc, const struct fuse_request *r, void *to, int rc)
+{
+    int depth = fuse_conn_pause(fc);
+    uint32_t left = (uint32_t)copy_to_user_left((void __user *)to, r->reply, (uint32_t)rc);
+
+    fuse_conn_resume(fc, depth);
+    return left == (uint32_t)rc ? -EFAULT : rc - (int)left;
+}
+
 int fuse_finish(struct fuse_conn *fc, struct fuse_request *r, const struct fuse_args *args)
 {
-    int rc = request_wait(fc, r, args ? args->wait : FUSE_WAIT_SIGNAL);
+    int rc;
 
+    fuse_conn_enter(fc);
+    rc = request_wait(fc, r, args ? args->wait : FUSE_WAIT_SIGNAL);
     if (rc > 0 && args) {
         if (args->out_user) {
-            uint32_t left =
-                (uint32_t)copy_to_user_left((void __user *)args->out, r->reply, (uint32_t)rc);
-            rc = left == (uint32_t)rc ? -EFAULT : rc - (int)left;
+            rc = reply_to_user(fc, r, args->out, rc);
         } else {
             k_memcpy(args->out, r->reply, (uint32_t)rc);
         }
     }
     request_put(r);
+    fuse_conn_leave(fc);
     return rc;
 }
 
@@ -1014,8 +1201,9 @@ int fuse_call(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct fus
     return rc ? rc : fuse_finish(fc, r, args);
 }
 
-int fuse_send_as(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct fuse_args *args,
-                 uint64_t unique)
+/** `fuse_send_as` with the connection's lock held. */
+static int send_as(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct fuse_args *args,
+                   uint64_t unique)
 {
     struct fuse_request *r;
 
@@ -1030,12 +1218,25 @@ int fuse_send_as(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct 
         r->in.unique = unique;
     }
     r->noreply = 1;
-    kick_transport(fc, NULL);
+    offer(fc, r, 0);
     return 0;
 }
 
-int fuse_send_background(struct fuse_conn *fc, uint32_t op, uint64_t node,
-                         const struct fuse_args *args, void (*done)(void *argument), void *argument)
+int fuse_send_as(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct fuse_args *args,
+                 uint64_t unique)
+{
+    int rc;
+
+    fuse_conn_enter(fc);
+    rc = send_as(fc, op, node, args, unique);
+    fuse_conn_leave(fc);
+    return rc;
+}
+
+/** `fuse_send_background` with the connection's lock held. */
+static int send_background(struct fuse_conn *fc, uint32_t op, uint64_t node,
+                           const struct fuse_args *args, void (*done)(void *argument),
+                           void *argument)
 {
     struct fuse_request *r;
 
@@ -1050,8 +1251,19 @@ int fuse_send_background(struct fuse_conn *fc, uint32_t op, uint64_t node,
     r->max = args->max;
     r->done = done;
     r->done_argument = argument;
-    kick_transport(fc, r);
+    offer(fc, r, 1);
     return 0;
+}
+
+int fuse_send_background(struct fuse_conn *fc, uint32_t op, uint64_t node,
+                         const struct fuse_args *args, void (*done)(void *argument), void *argument)
+{
+    int rc;
+
+    fuse_conn_enter(fc);
+    rc = send_background(fc, op, node, args, done, argument);
+    fuse_conn_leave(fc);
+    return rc;
 }
 
 int fuse_send(struct fuse_conn *fc, uint32_t op, uint64_t node, const void *in, uint32_t len)
@@ -1086,7 +1298,8 @@ static struct fuse_request *queued_forget(const struct fuse_conn *fc)
     return batch;
 }
 
-int fuse_forget(struct fuse_conn *fc, uint64_t node, uint64_t count)
+/** `fuse_forget` with the connection's lock held. */
+static int forget(struct fuse_conn *fc, uint64_t node, uint64_t count)
 {
     struct fuse_forget_body *body;
     struct fuse_args args = {0};
@@ -1115,8 +1328,18 @@ int fuse_forget(struct fuse_conn *fc, uint64_t node, uint64_t count)
     body->items[i].node = node;
     body->items[i].count = count;
     r->in.len += sizeof(body->items[0]);
-    kick_transport(fc, NULL);
+    offer(fc, r, 0);
     return 0;
+}
+
+int fuse_forget(struct fuse_conn *fc, uint64_t node, uint64_t count)
+{
+    int rc;
+
+    fuse_conn_enter(fc);
+    rc = forget(fc, node, count);
+    fuse_conn_leave(fc);
+    return rc;
 }
 
 uint32_t fuse_conn_waiting(const struct fuse_conn *fc)
@@ -1131,7 +1354,9 @@ uint32_t fuse_conn_limit(const struct fuse_conn *fc, int threshold)
 
 int fuse_conn_set_limit(struct fuse_conn *fc, int threshold, uint32_t value)
 {
+    fuse_conn_enter(fc);
     if (!value || value > FUSE_REQUEST_LIMIT || (threshold && value > fc->limit)) {
+        fuse_conn_leave(fc);
         return -EINVAL;
     }
     if (threshold) {
@@ -1143,5 +1368,6 @@ int fuse_conn_set_limit(struct fuse_conn *fc, int threshold, uint32_t value)
         }
         wq_wake_all(&fc->clients);
     }
+    fuse_conn_leave(fc);
     return 0;
 }

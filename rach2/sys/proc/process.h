@@ -783,12 +783,14 @@ struct process {
      * critical section, RSEQ_EVENT_ bits, set since a return to user mode
      * last took them; and whether the next return to user mode must look
      * at the area. A fork passes the registration on, a thread and an exec
-     * start without one. */
+     * start without one. The thread itself writes the first three;
+     * another's membarrier(2) sets an event and then the notice, whenever
+     * the thread's return takes the notice and then the events. */
     uintptr_t rseq;
     uint32_t rseq_len;
     uint32_t rseq_sig;
-    uint32_t rseq_event;
-    uint32_t rseq_notify;
+    volatile unsigned int rseq_event;
+    volatile uint32_t rseq_notify;
     /* Base policy and real-time priority, 1 to 99 for FIFO/RR, otherwise 0.
      * Inherited priority is separate so queries and fork see the base. */
     uint8_t sched_policy;
@@ -1448,10 +1450,10 @@ void proc_free_parts(process_t *p);
 void free_process(process_t *proc);
 
 /** Free the record of the thread `p`, which has ended and which no wait
- * reports any more, as Linux's release_task does: a thread that does not
- * lead its process leaves its counts to it (`proc_thread_fold`), and when it
- * was the last beside a leader that had ended before it, the end of the
- * whole process is told now, to the leader's tracer or its parent. The
+ * reports any more, as Linux's release_task does: the thread leaves its
+ * counts to its process (`proc_thread_fold`), and when it was the last
+ * beside a leader that had ended before it, the end of the whole process is
+ * told now, to the leader's tracer or its parent. The
  * caller has taken `p` off the zombies by marking it PROC_UNUSED, so that
  * nobody else frees it, and holds no spinlock. Defined in exit.c. */
 void proc_release(process_t *p);

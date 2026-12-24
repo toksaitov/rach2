@@ -9,6 +9,10 @@
  * a file system that has no mount yet is a base no namespace sees
  * (`vfs_fs_make`), and a mount or a tree that has no place is in a mount
  * namespace of its own, which its descriptor holds (`mntns_detached`).
+ *
+ * The calls run without the big lock. A context has a lock of its own, and
+ * what is mounted where changes under the locks of vfs.c, which takes the big
+ * lock for a type that is made, changed or ended under it.
  */
 
 #include "vfs.h"
@@ -160,15 +164,18 @@ static int context_refuse(struct fs_context *fc, const char *what, const char *k
     return -EINVAL;
 }
 
-/** A read of a context takes its message, whole: -ENODATA for none and
- * -EMSGSIZE for a buffer it does not fit. */
+/** A read of a context takes its message, whole: -ENODATA for none,
+ * -EMSGSIZE for a buffer it does not fit, and -EINTR for a caller killed while
+ * another call works on the context. */
 static int32_t context_read(fd_entry_t *e, char __user *buf, uint32_t count)
 {
     struct fs_context *fc = e->priv;
     uint32_t n;
-    int32_t rc;
+    int32_t rc = sleep_lock_take_killable(&fc->lock);
 
-    sleep_lock_take(&fc->lock);
+    if (rc != 0) {
+        return rc;
+    }
     n = (uint32_t)k_strlen(fc->log);
     rc = n == 0 ? -ENODATA : n > count ? -EMSGSIZE : (int32_t)n;
     if (rc > 0) {
@@ -245,9 +252,12 @@ static long context_install(struct fs_context *fc, int cloexec)
 
 /** Take the context of the caller's descriptor `fd` for one call, into
  * `*fc`, locked, with the description held in `held` for `context_give`. 0,
- * -EBADF, or -EINVAL for a descriptor of something else. */
+ * -EBADF, -EINVAL for a descriptor of something else, or -EINTR for a caller
+ * killed while another call works on it. */
 static int context_take(int fd, fd_entry_t *held, struct fs_context **fc)
 {
+    int rc;
+
     if (fd_peek_hold(current_proc, fd, held) != 0) {
         return -EBADF;
     }
@@ -256,8 +266,11 @@ static int context_take(int fd, fd_entry_t *held, struct fs_context **fc)
         return -EINVAL;
     }
     *fc = held->priv;
-    sleep_lock_take(&(*fc)->lock);
-    return 0;
+    rc = sleep_lock_take_killable(&(*fc)->lock);
+    if (rc != 0) {
+        fd_peek_drop(held);
+    }
+    return rc;
 }
 
 /** Give back what `context_take` took. */
@@ -609,7 +622,9 @@ static int attr_atime(uint32_t attr, uint32_t *flags)
 /** Open the root of `m`, the mount `made` of the detached namespace `ns`,
  * O_PATH, with the namespace given to the description; with `rc`, the error
  * of the mount's making, or on one here, the namespace ends and the mount
- * with it. */
+ * with it. A close by another thread meanwhile ends the description only at
+ * the end of this call, which holds the number it allocated (`fd_alloc`), and
+ * finds the namespace there. */
 static long tree_install(struct mntns *ns, struct vfs_mount *m, int rc, int cloexec)
 {
     if (rc == 0) {

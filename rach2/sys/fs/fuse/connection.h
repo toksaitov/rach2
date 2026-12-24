@@ -6,6 +6,35 @@
 #include "protocol.h"
 
 struct userns;
+struct wait_queue;
+
+/**
+ * Take the connection's lock, and give one take of it back. It is one lock
+ * for the queue of requests and for all that a file system keeps over the
+ * connection: its nodes, names, attributes and the marks of its pages. Its
+ * holder takes it again without a wait, and every call below but the reads of
+ * a value INIT settled takes it itself. A thread that holds it may sleep for
+ * memory or for the big lock, and never waits with it for the daemon, for a
+ * fault or for another file system, so that a wait for it is short. It is
+ * taken after the VFS's locks of a mount or a node, and before a spinlock.
+ */
+void fuse_conn_enter(struct fuse_conn *fc);
+void fuse_conn_leave(struct fuse_conn *fc);
+
+/** Take the lock without a wait, for reclaim: 1, or 0 when another thread
+ * holds it. Must not sleep; the caller keeps the connection's record by a
+ * reference or a read section of RCU. */
+int fuse_conn_enter_now(struct fuse_conn *fc);
+
+/**
+ * Give back every take the calling thread has of the lock, and return their
+ * count, 0 for a caller without it; `fuse_conn_resume` takes it as often
+ * again. Around a copy to or from user memory, whose fault may need the
+ * daemon, and around the work of another file system. What the lock covers
+ * may have changed in between.
+ */
+int fuse_conn_pause(struct fuse_conn *fc);
+void fuse_conn_resume(struct fuse_conn *fc, int depth);
 
 /** The wire user namespace of fc, kept by the caller's connection reference. */
 struct userns *fuse_conn_userns(const struct fuse_conn *fc);
@@ -32,7 +61,7 @@ uint32_t fuse_conn_stack_depth(const struct fuse_conn *fc);
 
 /** Where the connection keeps its table of backing files for passthrough
  * (passthrough.c), NULL until the first is registered; its last put frees
- * the table (`fuse_backing_table_free`). Under the big lock. */
+ * the table (`fuse_backing_table_free`). Under the connection's lock. */
 void **fuse_conn_backing(struct fuse_conn *fc);
 
 /** Give back every backing file of the table `table`, NULL for none, as the
@@ -42,8 +71,8 @@ void fuse_backing_table_free(void *table);
 /**
  * What a mount does with a notification of kind `code`, whose record of
  * `len` bytes `body` holds, checked whole (`fuse_reply`): 0, or a negative
- * errno, which the daemon's write returns. Called under the big lock from
- * the daemon's write; it must not sleep.
+ * errno, which the daemon's write returns. Called under the connection's lock
+ * from the daemon's write; it must not wait for the daemon.
  */
 typedef int (*fuse_notify_fn)(void *argument, int code, const void *body, uint32_t len);
 
@@ -82,6 +111,16 @@ enum fuse_wait {
  * sent with no heap at all: a page. */
 #define FUSE_SPARE_DATA 4096u
 
+/**
+ * Wait on `wq` until `cond(argument)`, which reads the connection's state
+ * without its lock, as `how` says, with the lock let go meanwhile
+ * (`fuse_conn_pause`): 0, or -EINTR. Another thread may have changed the
+ * state by the time the lock is held again, so a caller that needs it as it
+ * was asks once more. `name` is the wait's for /proc/PID/wchan.
+ */
+int fuse_conn_wait(struct fuse_conn *fc, struct wait_queue *wq, int (*cond)(void *argument),
+                   void *argument, enum fuse_wait how, const char *name);
+
 struct fuse_args {
     const void *in;
     uint32_t len;
@@ -100,7 +139,9 @@ struct fuse_args {
 
 /** Send a request with up to two kernel buffers and wait for its reply.
  * The request holds no pointer to the input buffers while it waits. A
- * success is the number of bytes filled in out, between min and max. */
+ * success is the number of bytes filled in out, between min and max. A
+ * killed thread's request is -EINTR and not sent, but for a write-back's.
+ * The lock is let go while it waits (`fuse_conn_wait`). */
 int fuse_call(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct fuse_args *args);
 
 /**

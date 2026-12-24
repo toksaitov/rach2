@@ -159,12 +159,8 @@ so no rename there replaces a directory, one in use or not.
 Ext2, FAT32, and exFAT can rename directories.
 When one of them replaces a different directory, the destination must be
 empty.
-On FAT32 and exFAT it must also not be in use, as their
-.Xr rmdir 2
-requires: a directory a descriptor or a working directory refers to
-returns
-.Er EBUSY ,
-where Linux replaces it; ext2 replaces it, as Linux does.
+One in use, which a descriptor or a working directory refers to, is
+replaced, as on Linux.
 A directory cannot be moved into itself or below itself.
 A directory and a nondirectory cannot replace each other.
 .Pp
@@ -280,8 +276,7 @@ mount point, either path is the root or has
 .Pa \&.
 or
 .Pa \&..
-as its last component, or on FAT32 or exFAT a destination
-directory is in use: a descriptor or a working directory refers to it.
+as its last component.
 On the KRFFS boot root, a different destination file backs an attached
 loop device.
 .It Er EFAULT

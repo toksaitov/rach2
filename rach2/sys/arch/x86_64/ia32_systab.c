@@ -235,6 +235,45 @@ static void ia32_unlock_clock_calls(void)
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_timerfd_settime32);
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_timerfd_settime64);
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_timerfd_gettime32);
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_clock_getres_time32);
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_times);
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_clock_settime32);
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_clock_settime64);
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_settimeofday);
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_timer_create);
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_timer_settime32);
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_timer_settime64);
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_timer_gettime32);
+}
+
+/** Mark the i386 uname, its older form and sysinfo, which copy what the
+ * native ones do in a layout of their own, to run without the big lock
+ * (`syscall_ask_unlock` in syscall.c), modify_ldt, whose table has a lock in
+ * its address space (ldt.c), and the calls that only answer that the kernel has
+ * none of them. */
+static void ia32_unlock_ask_calls(void)
+{
+    static syscall_fn_t const none[] = {
+        compat_sys_arch_prctl,
+        compat_sys_io_setup,
+        compat_sys_io_getevents_time32,
+        compat_sys_io_submit,
+        compat_sys_fanotify_mark,
+        compat_sys_io_pgetevents,
+        compat_sys_io_pgetevents_time64,
+        compat_sys_kexec_load,
+        compat_sys_keyctl,
+    };
+    uint32_t i;
+
+    for (i = 0; i < sizeof(none) / sizeof(none[0]); i++) {
+        syscall_unlock(SYSCALL_ABI_IA32, none[i]);
+    }
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_uname);
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_olduname);
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_sysinfo);
+    syscall_unlock(SYSCALL_ABI_NATIVE, sys_modify_ldt);
+    syscall_unlock(SYSCALL_ABI_IA32, sys_modify_ldt);
 }
 
 /** Mark the i386 scheduling calls with a form of their own to run without the
@@ -255,6 +294,7 @@ static void ia32_unlock_calls(void)
     ia32_unlock_id_calls();
     ia32_unlock_signal_calls();
     ia32_unlock_clock_calls();
+    ia32_unlock_ask_calls();
     ia32_unlock_sched_calls();
 }
 
