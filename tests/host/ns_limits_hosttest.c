@@ -149,6 +149,10 @@ void vfs_mount_leave(struct vfs_mount *m, int slave)
     (void)slave;
 }
 
+/** vfs_prop.c's; no row has a mount that a pivot_root hid. */
+void vfs_hidden_loosen(void)
+{}
+
 /** vfs.c's clone, as far as the views go: a record in the first free slot
  * past the permanent ones, being made, seen by `id` alone, with the flags of
  * `c`. */
