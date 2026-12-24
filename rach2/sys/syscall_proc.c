@@ -11788,6 +11788,7 @@ long sys_sched_getaffinity(isr_params_t *params)
     unsigned long bytes = cpu_mask_bytes();
     process_t *p;
     uint64_t mask;
+    uint32_t flags;
 
     if (len < bytes || (len & (cpu_mask_unit() - 1u)) != 0) {
         return -EINVAL;
@@ -11796,7 +11797,9 @@ long sys_sched_getaffinity(isr_params_t *params)
     if (!p) {
         return -ESRCH;
     }
+    flags = spin_lock_irqsave(&p->pi_lock);
     mask = p->affinity & cpu_online_mask();
+    spin_unlock_irqrestore(&p->pi_lock, flags);
     proc_ref_put(p);
     if (copy_to_user((void __user *)SC_ARG(params, 2), &mask, bytes) != 0) {
         return -EFAULT;
