@@ -13,7 +13,8 @@
  * host-deps: rach2/sys/fs/sleeplock.c rach2/sys/fs/ext2xattr.c
  * host-deps: rach2/sys/fs/jbd2_tx.c rach2/sys/fs/jbd2_revoke.c
  * host-deps: tests/host/compat/jbd2_commit_none.c
- * host-deps: rach2/sys/fs/crc32c.c
+ * host-deps: rach2/sys/fs/crc32c.c rach2/sys/fs/jbd2_recover.c
+ * host-deps: tests/host/compat/disks_one.c tests/host/compat/work_none.c
  * host-deps: tests/host/compat/spin_none.c tests/host/compat/spinlock_host.c
  * host-deps: tests/host/compat/atomic_host.c
  * host-deps: tests/host/compat/fsize_none.c tests/host/compat/ids_root.c
@@ -43,6 +44,7 @@ static unsigned int row_xchg(volatile unsigned int *p, unsigned int value);
 #define arch_atomic_xchg row_xchg
 #include "fs/ext2_inode.c"
 #undef arch_atomic_xchg
+#include "fs/ext2_journal.c"
 #include "fs/ext2_map.c"
 #include "fs/ext2_meta.c"
 #include "fs/ext2_names.c"
@@ -198,6 +200,15 @@ void kfree_pages(void *p, uint32_t count)
 {
     (void)count;
     free(p);
+}
+
+/** Panic: a replay's tables, and no volume here has a journal. */
+void *kalloc_pages_try(uint32_t count, uintptr_t *phys)
+{
+    (void)count;
+    (void)phys;
+    k_panic("unexpected replay");
+    return 0;
 }
 
 /** Panic: the mount's check, whose workspace this is, is outside the rows. */
@@ -541,7 +552,7 @@ void bcache_forget(block_device_t *dev, uint64_t blk)
     (void)blk;
 }
 
-/** Fail the test: no volume here has a journal, whose calls the four are. */
+/** Fail the test: no volume here has a journal, whose calls the next are. */
 void bcache_journal_hold(struct bbuf *b, uint32_t at, uint32_t len)
 {
     (void)b;
@@ -567,6 +578,24 @@ void bcache_journal_drop(struct bbuf *b, uint32_t at, uint32_t len)
 uint32_t bcache_journal_share(void)
 {
     check(0, "no journal asks for its share");
+    return 0;
+}
+
+/** As `bcache_journal_hold`. */
+int bcache_journal_room(block_device_t *dev, uint32_t largest, uint32_t *share)
+{
+    (void)dev;
+    (void)largest;
+    *share = 0;
+    check(0, "no journal asks for room");
+    return -ENOSPC;
+}
+
+/** As `bcache_journal_hold`. */
+int bcache_drop(block_device_t *dev)
+{
+    (void)dev;
+    check(0, "no journal has the cache dropped");
     return 0;
 }
 
@@ -976,6 +1005,26 @@ int block_flush(block_device_t *dev)
 {
     (void)dev;
     return 0;
+}
+
+/** Fail the test: only a replay goes past the cache. */
+int block_request(block_device_t *dev, int write, uint64_t lba, uint32_t count, void *data)
+{
+    (void)dev;
+    (void)write;
+    (void)lba;
+    (void)count;
+    (void)data;
+    check(0, "no replay reads the device");
+    return -EIO;
+}
+
+/** As `block_request`. */
+int block_request_flags(block_device_t *dev, int write, uint64_t lba, uint32_t count, void *data,
+                        uint32_t flags)
+{
+    (void)flags;
+    return block_request(dev, write, lba, count, data);
 }
 
 /** Flush the model's device, whose writes are already durable. */

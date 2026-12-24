@@ -47,7 +47,7 @@ On it a person can:
 
 * Log in on the console or over SSH ([`rach2(7)`](man/man7/rach2.7), [`dropbear(8)`](man/man8/dropbear.8)).
 * Compile C programs on the machine, and rebuild the kernel from its sources in `/src` ([`tcc(1)`](man/man1/tcc.1), [`make(1)`](man/man1/make.1)).
-* Mount ext2, FAT32, exFAT and KRFFS, its own file system, from disks, USB sticks and image files ([`mount(8)`](man/man8/mount.8), [`loopctl(8)`](man/man8/loopctl.8)).
+* Mount ext2, ext3, FAT32, exFAT and KRFFS, its own file system, from disks, USB sticks and image files ([`mount(8)`](man/man8/mount.8), [`loopctl(8)`](man/man8/loopctl.8)).
 * Use the network: DHCP, `ping` and HTTP ([`rach2/sys/network/`](rach2/sys/network/Readme.md)).
 * Read the manual on the machine with `man` ([`man(1)`](man/man1/man.1)).
 * Play Doom with sound, given its game data file ([`doom(1)`](man/man1/doom.1)).
@@ -85,7 +85,7 @@ Windows programs run through Wine and GE-Proton, on x86-64. On a 2014 budget lap
 
 ## The kernel
 
-The kernel, in [`rach2/`](rach2/Readme.md), is freestanding C89 for i686 and x86-64. It is cross-built with GCC, and it rebuilds on Rach2 itself with TinyCC. Its file systems are ext2, FAT32, exFAT and KRFFS, its own; its network has IPv4 and IPv6; its graphics are DRM drivers, which Mesa's unchanged drivers use from user space.
+The kernel, in [`rach2/`](rach2/Readme.md), is freestanding C89 for i686 and x86-64. It is cross-built with GCC, and it rebuilds on Rach2 itself with TinyCC. Its file systems are ext2, ext3, FAT32, exFAT and KRFFS, its own; its network has IPv4 and IPv6; its graphics are DRM drivers, which Mesa's unchanged drivers use from user space.
 
 ### System call interface
 

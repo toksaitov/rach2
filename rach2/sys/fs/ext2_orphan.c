@@ -13,8 +13,6 @@
 #define SB_ORPHAN_FILE 640
 #define INODE_DTIME    20
 
-#define COMPAT_ORPHAN_FILE 0x1000u
-
 /* A block of the orphan file ends with its magic and its checksum. */
 #define ORPHAN_MAGIC 0x0B10CA04u
 #define ORPHAN_TAIL  8u
@@ -612,7 +610,7 @@ int ext2_orphan_open(struct ext2_mount *em)
     all->journal_ino = ext2_le32(sb + SB_JOURNAL_INO);
     file = ext2_le32(sb + SB_ORPHAN_FILE);
     (void)ext2_meta_put(&m, 0);
-    if (!(em->compat & COMPAT_ORPHAN_FILE)) {
+    if (!(em->compat & EXT2_COMPAT_ORPHAN_FILE)) {
         return 0;
     }
     n = ext2_node_make(em);

@@ -27,6 +27,8 @@
  * fuzz-deps: rach2/sys/fs/ext2_map.c rach2/sys/fs/ext2_meta.c
  * fuzz-deps: rach2/sys/fs/ext2_names.c rach2/sys/fs/ext2_order.c
  * fuzz-deps: rach2/sys/fs/ext2_path.c rach2/sys/fs/ext2_super.c
+ * fuzz-deps: rach2/sys/fs/ext2_journal.c rach2/sys/fs/jbd2_recover.c
+ * fuzz-deps: tests/host/compat/disks_one.c tests/host/compat/work_none.c
  * fuzz-deps: rach2/sys/fs/ext2_sync.c rach2/sys/fs/ext2_xattr_ops.c
  * fuzz-deps: rach2/sys/fs/ext2_orphan.c rach2/sys/fs/crc32c.c
  * fuzz-deps: rach2/sys/fs/ext4_extents.c rach2/sys/fs/ext4_htree.c
@@ -670,10 +672,10 @@ static int volume_mount(const uint8_t *v, int sums, int end)
     memset(&volume, 0, sizeof(volume));
     memset(&tx, 0, sizeof(tx));
     handles = 0;
-    volume.type = &vfs_ext2_type;
+    volume.type = &vfs_ext4_type;
     volume.dev = &fs_dev;
     volume.ns.holder = -1;
-    if (vfs_ext2_type.mount(&volume, &fs_dev, 0, "errors=continue") != 0) {
+    if (vfs_ext4_type.mount(&volume, &fs_dev, 0, "errors=continue") != 0) {
         return 1;
     }
     em = volume.priv;

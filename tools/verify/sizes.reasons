@@ -115,8 +115,6 @@ rach2/sys/fs/exfat.c:set_read lines 139 one file system operation over the on-di
 rach2/sys/fs/exfat.c:upcase_check complexity 28 one file system operation over the on-disk format, each step a rule of the format
 
 rach2/sys/fs/ext2_check.c:check_level params 8 the parameters are one level's cursor in a recursive walk
-rach2/sys/fs/ext2_super.c:ext2_mount_on complexity 73 one file system operation over the on-disk format, each step a rule of the format
-rach2/sys/fs/ext2_super.c:ext2_mount_on lines 184 one file system operation over the on-disk format, each step a rule of the format
 
 rach2/sys/fs/fat32.c:fat_check_volume lines 104 one file system operation over the on-disk format, each step a rule of the format
 rach2/sys/fs/fat32.c:fat_mount_on complexity 43 one file system operation over the on-disk format, each step a rule of the format

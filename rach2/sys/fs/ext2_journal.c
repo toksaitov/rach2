@@ -1,0 +1,483 @@
+/*
+ * ext2_journal.c: the journal of a mounted volume: where it lies, its replay at
+ * a mount, the marks in the superblock that ask the next mount for one, its
+ * opening and its end.
+ */
+
+#include "ext2_internal.h"
+
+/* The superblock's number of the journal's inode, 0 for a journal on a device
+ * of its own. */
+#define SB_JOURNAL_INO 224
+
+/* ---- who holds the journal open ---- */
+
+/** The wait condition of `ext2_journal_hold`: the journal of the mount `arg` is
+ * not being closed, read as one word. */
+static int log_settled(void *arg)
+{
+    return !((const volatile struct ext2_mount *)arg)->log.ending;
+}
+
+/** The wait condition of `log_take`: nobody holds the journal of the mount
+ * `arg`, read as one word. */
+static int log_unheld(void *arg)
+{
+    return ((const volatile struct ext2_mount *)arg)->log.users == 0;
+}
+
+struct jbd2 *ext2_journal_try(struct ext2_mount *em)
+{
+    uint32_t flags = spin_lock_irqsave(&em->admit_lock);
+    struct jbd2 *j = em->log.ending ? 0 : em->journal;
+
+    if (j) {
+        em->log.users++;
+    }
+    spin_unlock_irqrestore(&em->admit_lock, flags);
+    return j;
+}
+
+struct jbd2 *ext2_journal_hold(struct ext2_mount *em)
+{
+    struct jbd2 *j;
+
+    do {
+        while (!log_settled(em)) {
+            wq_wait_event_nointr(&em->node_wq, log_settled, em);
+        }
+        j = ext2_journal_try(em);
+    } while (!j && !log_settled(em));
+    return j;
+}
+
+void ext2_journal_let(struct ext2_mount *em)
+{
+    uint32_t flags = spin_lock_irqsave(&em->admit_lock);
+    int last = --em->log.users == 0 && em->log.ending;
+
+    spin_unlock_irqrestore(&em->admit_lock, flags);
+    if (last) {
+        wq_wake_all(&em->node_wq);
+    }
+}
+
+/** Take the journal from the mount to close it, once nobody holds it, or NULL
+ * when none is open. Who asks for it from now on waits for `log_ended`. */
+static struct jbd2 *log_take(struct ext2_mount *em)
+{
+    uint32_t flags = spin_lock_irqsave(&em->admit_lock);
+    struct jbd2 *j;
+
+    em->log.ending = 1;
+    spin_unlock_irqrestore(&em->admit_lock, flags);
+    while (!log_unheld(em)) {
+        wq_wait_event_nointr(&em->node_wq, log_unheld, em);
+    }
+    flags = spin_lock_irqsave(&em->admit_lock);
+    j = em->journal;
+    em->journal = 0;
+    spin_unlock_irqrestore(&em->admit_lock, flags);
+    return j;
+}
+
+/** The journal `log_take` took is closed, and the superblock says so. */
+static void log_ended(struct ext2_mount *em)
+{
+    uint32_t flags = spin_lock_irqsave(&em->admit_lock);
+
+    em->log.ending = 0;
+    spin_unlock_irqrestore(&em->admit_lock, flags);
+    wq_wake_all(&em->node_wq);
+}
+
+/* ---- where it lies, and its replay ---- */
+
+/* The inode that holds the journal, for the calls of `struct jbd2_inode`. */
+struct log_file {
+    struct ext2_mount *em;
+    const struct ext2_node *n;
+};
+
+/** The `map` of `struct jbd2_inode`: the run of the file `arg` at `block`. */
+static int log_map(void *arg, uint32_t block, uint64_t *phys, uint32_t *count)
+{
+    const struct log_file *file = arg;
+    struct ext2_run run;
+    int rc = ext2_map_find(file->em, file->n, block, *count, &run);
+
+    if (rc != 0) {
+        return rc;
+    }
+    *phys = run.phys;
+    *count = run.count;
+    return run.state & EXT2_RUN_HOLE        ? JBD2_MAP_HOLE
+           : run.state & EXT2_RUN_UNWRITTEN ? JBD2_MAP_UNWRITTEN
+                                            : 0;
+}
+
+/** The `owned` of `struct jbd2_inode`: whether a table of the volume lies in
+ * the `count` blocks from `phys` on, all below 2^32. */
+static int log_owned(void *arg, uint64_t phys, uint32_t count)
+{
+    const struct log_file *file = arg;
+    uint32_t i;
+
+    for (i = 0; i < count; i++) {
+        if (!ext2_data_block_ok(file->em, (uint32_t)phys + i)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/** The `read` of `struct jbd2_volume`, past the cache. */
+static int past_read(void *arg, uint64_t blk, uint32_t count, uint8_t *to)
+{
+    const struct ext2_mount *em = arg;
+    uint32_t shift = em->block_shift - 9;
+
+    return block_request(em->dev, 0, blk << shift, count << shift, to);
+}
+
+/** The `write` of `struct jbd2_volume`, past the cache. The block layer copies
+ * from the buffer alone, whose type has no const. */
+static int past_write(void *arg, uint64_t blk, const uint8_t *from)
+{
+    const struct ext2_mount *em = arg;
+    uint32_t shift = em->block_shift - 9;
+
+    return block_request_flags(em->dev, 1, blk << shift, 1u << shift, (void *)(uintptr_t)from,
+                               BLOCK_REQ_NOFLUSH);
+}
+
+/** The `flush` of `struct jbd2_volume`. */
+static int past_flush(void *arg)
+{
+    return block_flush(((const struct ext2_mount *)arg)->dev);
+}
+
+/** Find where the journal of `vol`, the volume of `em`, lies, into
+ * `em->log.place`. 0, or -errno with the reason in `*why`. */
+static int log_find(struct ext2_mount *em, const struct jbd2_volume *vol, const char **why)
+{
+    struct jbd2_inode ino;
+    struct log_file file;
+    struct ext2_node *n;
+    struct ext2_meta m;
+    uint8_t *sb;
+    uint32_t number;
+    int rc = ext2_super_get(em, META_READ, &m, &sb);
+
+    *why = "its inode cannot be read";
+    if (rc != 0) {
+        return rc;
+    }
+    number = ext2_le32(sb + SB_JOURNAL_INO);
+    (void)ext2_meta_put(&m, 0);
+    if (number == 0) {
+        *why = "it is on a device of its own";
+        return -EINVAL;
+    }
+    n = ext2_node_make(em);
+    if (!n) {
+        return -ENOMEM;
+    }
+    ext2_node_lock(n);
+    rc = ext2_inode_check_load(em, number, n);
+    if (rc == 0) {
+        file.em = em;
+        file.n = n;
+        ino.arg = &file;
+        ino.map = log_map;
+        ino.owned = log_owned;
+        ino.size = n->size;
+        ino.mode = n->mode;
+        ino.links = n->nlink;
+        ino.flags = n->flags;
+        rc = jbd2_log_open(&em->log.place, vol, &ino, why);
+    }
+    ext2_node_unlock(n);
+    kfree(n);
+    return rc;
+}
+
+int ext2_log_load(struct ext2_mount *em, int how)
+{
+    struct jbd2_recovery found;
+    struct jbd2_volume vol;
+    const char *why;
+    int rc;
+
+    vol.arg = em;
+    vol.read = past_read;
+    vol.write = past_write;
+    vol.flush = past_flush;
+    vol.first = em->first_data;
+    vol.blocks = em->blocks;
+    vol.block_size = em->block_size;
+    vol.pages = EXT2_LOG_PAGES;
+    jbd2_log_close(&em->log.place);
+    rc = log_find(em, &vol, &why);
+    if (rc == 0) {
+        why = "the cache cannot be written before it";
+        rc = bcache_sync(em->dev);
+    }
+    if (rc == 0) {
+        k_memset(&found, 0, sizeof(found));
+        rc = jbd2_recover(&vol, &em->log.place, how, &found);
+        why = found.why ? found.why : "a read or a write failed";
+    }
+    if (rc != 0) {
+        klog(KLOG_ERR, "ext2", "journal: cannot be used: %s (%d)", why, rc);
+        jbd2_log_close(&em->log.place);
+        return rc;
+    }
+    em->log.next = found.sequence;
+    em->log.error = (int)found.error;
+    if (how == JBD2_REPLAY) {
+        klog(KLOG_INFO, "ext2", "journal: replayed: %u transactions, %u blocks, %u revoked",
+             (unsigned)found.transactions, (unsigned)found.written, (unsigned)found.revoked);
+    }
+    if (found.error != 0) {
+        klog(KLOG_WARN, "ext2", "journal: an earlier mount stopped with error %d", em->log.error);
+    }
+    return 0;
+}
+
+/* ---- the marks of a volume in use ---- */
+
+/** Put the error the journal had from an earlier mount in the volume's state,
+ * for the next store of the superblock. */
+static void error_take(struct ext2_mount *em)
+{
+    if (em->log.error != 0) {
+        (void)ext2_state_change(em, EXT2_ERROR_FS, 0);
+    }
+}
+
+/** Mark the volume as one that a stop leaves to a replay, on the medium, before
+ * the journal opens. 0 or -errno. */
+static int marks_set(struct ext2_mount *em)
+{
+    (void)ext2_feature_add(em, &em->incompat, EXT2_INCOMPAT_RECOVER);
+    if (em->compat & EXT2_COMPAT_ORPHAN_FILE) {
+        (void)ext2_feature_add(em, &em->ro_compat, EXT2_RO_ORPHAN_PRESENT);
+    }
+    return ext2_sb_store(em);
+}
+
+/**
+ * Clear the marks on the medium, `orphan_present` for an `empty` orphan file
+ * alone, with the counts and the state, and end EXT2_MODE_RW. No journal is
+ * open. An error met during the store sets its bit in memory
+ * (`ext2_mark_error`), so the superblock is stored again until the state has
+ * not changed meanwhile, and the mode ends in the same step as that look. 0 or
+ * -errno.
+ */
+static int marks_clear(struct ext2_mount *em, int empty)
+{
+    int was = em->opening, again, rc;
+
+    (void)ext2_feature_drop(em, &em->incompat, EXT2_INCOMPAT_RECOVER);
+    if (empty) {
+        (void)ext2_feature_drop(em, &em->ro_compat, EXT2_RO_ORPHAN_PRESENT);
+    }
+    em->opening = 1;
+    do {
+        uint32_t state = *(const volatile uint32_t *)&em->state, flags;
+
+        rc = ext2_sb_store(em);
+        flags = spin_lock_irqsave(&em->count_lock);
+        again = rc == 0 && em->state != state;
+        if (!again && em->mode == EXT2_MODE_RW) {
+            em->mode = EXT2_MODE_RO;
+        }
+        spin_unlock_irqrestore(&em->count_lock, flags);
+    } while (again);
+    em->opening = was;
+    return rc;
+}
+
+int ext2_log_leave(struct ext2_mount *em)
+{
+    int empty = 1, rc;
+
+    error_take(em);
+    if (em->ro_compat & EXT2_RO_ORPHAN_PRESENT) {
+        empty = ext2_orphan_open(em) == 0 && ext2_orphan_file_empty(em);
+    }
+    rc = marks_clear(em, empty);
+    ext2_orphan_close(em);
+    jbd2_log_close(&em->log.place);
+    return rc;
+}
+
+/* ---- what the journal asks of the mount ---- */
+
+/** The `committed` of `struct jbd2_ops`: the blocks freed in transaction `tid`
+ * may be given out. */
+static void log_committed(void *arg, uint32_t tid)
+{
+    ext2_held_drop(arg, tid);
+}
+
+/** The `aborted` of `struct jbd2_ops`: nothing of the volume is written in its
+ * place any more, so the mount has failed for good (`ext2_failed`), and an
+ * unmount alone ends that. Takes spinlocks, since a failed write aborts the
+ * journal under the cache's locks. */
+static void log_aborted(void *arg, int error)
+{
+    struct ext2_mount *em = arg;
+    uint32_t flags = spin_lock_irqsave(&em->count_lock);
+
+    em->state |= EXT2_ERROR_FS;
+    if (em->mode == EXT2_MODE_RW) {
+        em->mode = EXT2_MODE_STOPPED;
+    }
+    spin_unlock_irqrestore(&em->count_lock, flags);
+    if (vfs_mount_stop(em->mnt, error)) {
+        klog(KLOG_CRIT, "ext2", "journal: aborted: error %d: remounting read-only", -error);
+    }
+    vfs_wb_err_set(em->mnt, error);
+}
+
+/** Store the superblock with its error bit in a handle of its own, for
+ * `ext2_mark_error`, whose caller may hold a buffer or have a handle open. One
+ * that finds the journal at its end leaves the bit to the store there. */
+static void error_store(struct work *work)
+{
+    struct ext2_log *log =
+        (struct ext2_log *)(void *)((char *)work - offsetof(struct ext2_log, error_work));
+    struct ext2_mount *em =
+        (struct ext2_mount *)(void *)((char *)log - offsetof(struct ext2_mount, log));
+    struct ext2_tx tx;
+    int rc;
+
+    if (!ext2_journal_try(em)) {
+        return;
+    }
+    rc = ext2_tx_begin(em, &tx, 1, 0);
+    if (rc == 0) {
+        rc = ext2_sb_store(em);
+        ext2_tx_end(&tx);
+    }
+    if (rc != 0) {
+        klog(KLOG_WARN, "ext2", "superblock cannot be stored: the error stays in memory");
+    }
+    ext2_journal_let(em);
+}
+
+void ext2_log_init(struct ext2_mount *em)
+{
+    work_init(&em->log.error_work, error_store);
+}
+
+/* ---- its opening and its end ---- */
+
+/** Open the journal at `em->log.place`, which may keep `share` buffers. 0 or
+ * -errno, logged. */
+static int log_open(struct ext2_mount *em, uint32_t share)
+{
+    static const struct jbd2_ops ops = {ext2_commit_data, log_committed, log_aborted};
+    struct jbd2_setup setup;
+    struct jbd2 *j;
+    uint32_t flags;
+    int rc;
+
+    setup.dev = em->dev;
+    setup.log = &em->log.place;
+    setup.ops = &ops;
+    setup.arg = em;
+    setup.block_size = em->block_size;
+    setup.sequence = em->log.next;
+    setup.share = share;
+    setup.sums = em->csum.on;
+    rc = jbd2_open(&setup, &j);
+    if (rc != 0) {
+        klog(KLOG_ERR, "ext2", "journal: cannot be opened (%d)", rc);
+        return rc;
+    }
+    flags = spin_lock_irqsave(&em->admit_lock);
+    em->journal = j;
+    spin_unlock_irqrestore(&em->admit_lock, flags);
+    return 0;
+}
+
+/** End the orphans with the journal open. Under EXT2_ERRORS_RO a mount that
+ * meets damage here does not begin to write. The answers of
+ * `ext2_log_begin`. */
+static int log_orphans(struct ext2_mount *em, const char **why)
+{
+    uint32_t state = em->state;
+    int rc = ext2_orphan_end(em), end;
+
+    ext2_em_reap(em);
+    if (rc == 0 && (em->state & ~state & EXT2_ERROR_FS) && em->errors == EXT2_ERRORS_RO) {
+        *why = "damage was met at the end of its orphans";
+        rc = 1;
+    }
+    if (rc != 0) {
+        end = ext2_log_end(em);
+        rc = end != 0 && rc > 0 ? end : rc;
+    }
+    return rc;
+}
+
+int ext2_log_begin(struct ext2_mount *em, const char **why)
+{
+    uint32_t share;
+    int rc = ext2_orphan_open(em);
+
+    error_take(em);
+    if (rc == 0 && bcache_journal_room(em->dev, EXT2_LOG_CALL, &share) != 0) {
+        *why = "the cache has no room for its journal";
+        rc = 1;
+    }
+    if (rc == 0) {
+        rc = marks_set(em);
+    }
+    if (rc == 0) {
+        rc = log_open(em, share);
+        if (rc != 0) {
+            (void)marks_clear(em, ext2_orphan_file_empty(em));
+        }
+    }
+    if (rc != 0) {
+        ext2_orphan_close(em);
+        jbd2_log_close(&em->log.place);
+        return rc;
+    }
+    return log_orphans(em, why);
+}
+
+int ext2_log_end(struct ext2_mount *em)
+{
+    int empty = ext2_orphan_file_empty(em);
+    struct jbd2 *j = log_take(em);
+    int rc = j ? jbd2_close(j) : 0;
+
+    (void)work_cancel_wait(&em->log.error_work);
+    if (rc == 0) {
+        rc = marks_clear(em, empty);
+    }
+    ext2_orphan_close(em);
+    ext2_held_end(em);
+    log_ended(em);
+    return rc;
+}
+
+/* The unmount has dropped the cache's blocks before this, and with them the
+ * mark of a halted device, which the abort sets again. */
+void ext2_log_drop(struct ext2_mount *em)
+{
+    struct jbd2 *j = log_take(em);
+
+    if (j) {
+        jbd2_abort(j, -EIO);
+        (void)jbd2_close(j);
+        (void)bcache_drop(em->dev);
+    }
+    (void)work_cancel_wait(&em->log.error_work);
+    jbd2_log_close(&em->log.place);
+}

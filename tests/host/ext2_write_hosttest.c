@@ -16,6 +16,8 @@
  * host-deps: rach2/sys/fs/ext2_map.c rach2/sys/fs/ext2_meta.c
  * host-deps: rach2/sys/fs/ext2_names.c rach2/sys/fs/ext2_order.c
  * host-deps: rach2/sys/fs/ext2_path.c rach2/sys/fs/ext2_super.c
+ * host-deps: rach2/sys/fs/ext2_journal.c rach2/sys/fs/jbd2_recover.c
+ * host-deps: tests/host/compat/disks_one.c tests/host/compat/work_none.c
  * host-deps: rach2/sys/fs/ext2_sync.c rach2/sys/fs/ext2_xattr_ops.c
  * host-deps: rach2/sys/fs/ext2_orphan.c rach2/sys/fs/crc32c.c
  * host-deps: rach2/sys/fs/ext4_extents.c rach2/sys/fs/ext4_htree.c
@@ -777,9 +779,31 @@ int ext2_tx_wait(struct ext2_mount *m, uint32_t tid)
     return journal.error;
 }
 
+uint32_t ext2_tx_tid(const struct ext2_mount *m)
+{
+    return m->journal && h.depth > 0 ? running_tx.tid : 0;
+}
+
 void jbd2_abort(struct jbd2 *j, int error)
 {
     j->error = j->error ? j->error : error;
+}
+
+/** Not reached: the driver mounts a volume without a journal. */
+int jbd2_open(const struct jbd2_setup *setup, struct jbd2 **out)
+{
+    (void)setup;
+    (void)out;
+    k_panic("a journal opened");
+    return -EIO;
+}
+
+/** Not reached, as `jbd2_open`. */
+int jbd2_close(struct jbd2 *j)
+{
+    (void)j;
+    k_panic("a journal closed");
+    return -EIO;
 }
 
 /* ---- the pages a program has mapped ---- */

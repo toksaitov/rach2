@@ -92,12 +92,12 @@ and
 which upstream gives 1 KiB blocks, keep 4 KiB blocks here for the same
 reason.
 .Pp
-The kernel mounts read-only a volume with a block size below 4096 or a
-read-only-compatible feature it does not know, and refuses one with an
-incompatible feature other than
+The kernel refuses a volume with an incompatible feature other than
 .Ql filetype .
-It ignores compatible features, as Linux's ext2 does, so it mounts a
-volume with
+One with a read-only-compatible feature it does not know it mounts read-only,
+and a volume without a journal with a block size below 4096 too.
+It ignores compatible features but the journal's, as Linux's ext2 does, so it
+mounts a volume with
 .Ql dir_index
 writable and clears a directory's
 .Dv EXT2_INDEX_FL
@@ -107,11 +107,16 @@ before the first change of its entries, leaving
 to build the index again.
 So
 .Fl t Cm ext4
-makes a volume this kernel does not mount, and
+makes a volume this kernel does not mount.
 .Fl j
 or
 .Fl t Cm ext3
-one whose journal it neither replays nor writes.
+makes one that it mounts writable as
+.Ql ext3
+or
+.Ql ext4 ,
+in any block size, and writes through the journal; see
+.Xr mount 2 .
 .Pp
 The kernel has no discard request and no
 .Pa /sys/fs/ext4 ,
@@ -243,6 +248,7 @@ makes one and checks it with the host's
 and
 .Ic dumpe2fs .
 .Sh SEE ALSO
+.Xr mount 2 ,
 .Xr e2fsck 8 ,
 .Xr loopctl 8 ,
 .Xr mount 8 ,
