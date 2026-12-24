@@ -2092,8 +2092,8 @@ static void startup_run(int vcpu)
     CHECK(r == -EOPNOTSUPP && entries_made == 1,
           "KVM_RUN reaches the backend, whose refusal QEMU reports");
     CHECK(bkl_depth == 0 && irq_on, "KVM_RUN returns with interrupts on and no big lock held");
-    /* The entry took the big lock for its tracer, seccomp, a held
-     * descriptor or USB work: the run lets it go and takes it back. */
+    /* The entry took the big lock for a held descriptor or USB work: the
+     * run lets it go and takes it back. */
     bkl_depth = 2;
     entries_made = 0;
     r = fdio(vcpu, KVM_RUN, 0);

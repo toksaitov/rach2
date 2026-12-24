@@ -12481,12 +12481,12 @@ static void prctl_set_slack(unsigned long ns)
  * past 64, a dumpable value other than 0 and 1, or arguments not as above;
  * -EFAULT for a pointer that cannot be read or written.
  *
- * An option reads or stores a word or the name of the calling thread, its
- * process or its address space, which other threads read as Linux's do, or
- * replaces the thread's own credentials. The caller holds the big lock for
- * PR_SET_SECCOMP.
+ * It runs without the big lock: an option reads or stores a word or the name of
+ * the calling thread, its process or its address space, which other threads
+ * read as Linux's do, replaces the thread's own credentials, or changes its
+ * filters under the signal state's lock.
  */
-static long prctl_do(isr_params_t *params)
+long sys_prctl(isr_params_t *params)
 {
     uintptr_t arg2 = SC_ARG(params, 1);
     unsigned long rest = SC_ARG(params, 2) | SC_ARG(params, 3) | SC_ARG(params, 4);
@@ -12581,25 +12581,6 @@ static long prctl_do(isr_params_t *params)
     default:
         return -EINVAL;
     }
-}
-
-/** prctl(2), whose options `prctl_do` carries out: a thread that names
- * itself or its memory (PR_SET_NAME, PR_SET_VMA, which is -EINVAL here), as a
- * browser's do at each start, waits for no other processor's call. A filter's
- * making holds the big lock, as seccomp(2)'s does. */
-long sys_prctl(isr_params_t *params)
-{
-    int big = SC_ARG(params, 0) == PR_SET_SECCOMP;
-    long rc;
-
-    if (big) {
-        bkl_enter();
-    }
-    rc = prctl_do(params);
-    if (big) {
-        bkl_exit();
-    }
-    return rc;
 }
 
 /* The versions of capget's and capset's header: the first has one word of
