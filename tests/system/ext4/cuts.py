@@ -86,8 +86,11 @@ PIECE = 1 << 20
 # The fields of the volume's superblock and of the journal's that two replays
 # may leave with different values, by name, as (offset, bytes). The mark of an
 # orphan file in use, the third byte of s_feature_ro_compat, goes with e2fsck.
-FREE = {"s_wtime": (48, 4), "orphan_present": (102, 1), "s_kbytes_written": (376, 8),
-        "s_wtime_hi": (628, 1), "s_checksum": (1020, 4)}
+# debugfs puts the time of the last check before that of the last mount, which
+# Rach2 does not write.
+FREE = {"s_wtime": (48, 4), "s_lastcheck": (64, 4), "orphan_present": (102, 1),
+        "s_kbytes_written": (376, 8), "s_wtime_hi": (628, 1), "s_lastcheck_hi": (631, 1),
+        "s_checksum": (1020, 4)}
 FREE_JOURNAL = {"s_sequence": (24, 4), "s_start": (28, 4), "s_head": (88, 4),
                 "s_checksum": (252, 4)}
 # The fields of the volume's superblock that drivers and replays write beside

@@ -196,6 +196,7 @@ static void drop(size_t kind, unsigned id)
  * a transaction writes one, the next frees it, and the third gives it to a
  * file, which takes every free block, is filled and synced. Then the file goes
  * and directories take the same blocks, so that they are metadata again.
+ * `cut.kinds=` names the kinds by the bits of a number, all four without it.
  */
 static void revoke_load(void)
 {
@@ -212,6 +213,8 @@ static void revoke_load(void)
     fill_to(ROOM);
     sync();
     for (kind = 0; kind < KINDS; kind++) {
+        if ((opt("cut.kinds=", 15) >> kind & 1) == 0)
+            continue;
         say("ext2cut: did revoke %s\n", KIND[kind]);
         id = next++;
         build(kind, id);

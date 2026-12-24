@@ -94,8 +94,10 @@ class Reader(replay.Reader):
     commit does not wait for the data of such blocks, though it has their
     size."""
 
-    def __init__(self, img, vol, group=replay.GROUP, moved=frozenset(), linux=False, late=False):
+    def __init__(self, img, vol, group=replay.GROUP, moved=frozenset(), linux=False, late=False,
+                 zeroed=False):
         super().__init__(img, vol, group, moved)
+        self.zeroed = zeroed
         self.linux = linux
         self.late = late
 
@@ -215,7 +217,7 @@ class Reader(replay.Reader):
                 continue
             for n, b in self.mapped(node[3], size).items():
                 block = self.block(b)
-                if block.count(0) == len(block):
+                if not self.zeroed and block.count(0) == len(block):
                     self.faults.append("%s, inode %d: block %d of the volume, its block %d, holds "
                                        "zeros that nothing wrote" % (p, child, b, n))
         return found
