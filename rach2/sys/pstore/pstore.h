@@ -63,8 +63,9 @@ int pstore_panic_dump(void);
 /**
  * Erase record `id` of `type` from its zone, for an unlink of its file, as
  * ramoops_pstore_erase: the zone emptied, and the console zone too, which
- * then holds this boot's log, as on Linux. The caller has taken the file off
- * the list, so that no other call erases the record.
+ * then holds this boot's log, as on Linux, between two records of the log and
+ * never within one. The caller has taken the file off the list, so that no
+ * other call erases the record.
  */
 void ramoops_erase(int type, uint32_t id);
 

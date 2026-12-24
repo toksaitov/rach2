@@ -47,7 +47,12 @@ static struct prz *dprzs; /* the dmesg zones */
 static uint32_t max_dump_cnt, dump_write_cnt;
 static struct prz cprz; /* the console zone */
 static int console_on;  /* the console zone takes the log */
-static int dumped;      /* the panic's dump is written */
+/* Held, with interrupts off, by the processor that writes a record of the log
+ * to the console zone or empties it: each changes the header's start and size
+ * by two stores, and a record between the two of the other left a header that
+ * the next boot drops. */
+static volatile unsigned int zone_lock;
+static int dumped; /* the panic's dump is written */
 
 /**
  * Read the option `ramoops.NAME` into `*value` when the line has it, as
@@ -398,13 +403,41 @@ int ramoops_ready(void)
     return ready;
 }
 
+/** Take `zone_lock`, with interrupts off: 1 when taken; 0 when a panic finds
+ * it held by a processor it has stopped, and goes on without it. Nothing that
+ * holds it logs, and an NMI keeps its records for later, so no processor waits
+ * for itself. */
+static int console_get(void)
+{
+    while (arch_atomic_xchg(&zone_lock, 1u) != 0u) {
+        if (k_panicking()) {
+            return 0;
+        }
+        arch_relax();
+    }
+    return 1;
+}
+
+/** Let `zone_lock` go when `console_get` returned 1 in `took`. */
+static void console_put(int took)
+{
+    if (took) {
+        k_barrier();
+        zone_lock = 0;
+    }
+}
+
 void pstore_console_write(const char *text, uint32_t n)
 {
+    int took;
+
     if (!console_on) {
         return;
     }
+    took = console_get();
     prz_write(&cprz, text, n);
     arch_dma_fence();
+    console_put(took);
 }
 
 /** Append the decimal digits of `v`, at least `width` of them, to `buf` at
@@ -489,8 +522,10 @@ void ramoops_erase(int type, uint32_t id)
         prz_zap(&dprzs[id]);
     } else if (type == PSTORE_TYPE_CONSOLE && console_size != 0) {
         uint32_t flags = kirq_save();
+        int took = console_get();
 
         prz_zap(&cprz);
+        console_put(took);
         kirq_restore(flags);
     }
 }
