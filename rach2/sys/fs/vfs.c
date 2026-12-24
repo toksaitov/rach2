@@ -6395,12 +6395,25 @@ void vfs_writeback_aged(struct vfs_mount *mnt, uint64_t born)
     spin_unlock_irqrestore(&aged_lock, flags);
 }
 
-/** `vfs_getattr` for a caller that may lack the big lock, which it takes on a
- * type whose attributes are not read without it: one that is neither
- * `vfs_attrs_unlocked` nor of tables (`walk_by_table`), such as /proc. */
+/** Whether the attributes of `node` of `mnt` follow from its class alone
+ * (`synth_getattr`): a node of /sys, or a directory of /dev. Those of a device,
+ * of a terminal and of an entry made under /dev are in tables that the big lock
+ * guards. */
+static int attrs_by_class(struct vfs_mount *mnt, void *node)
+{
+    const struct vpath *vp = walk_by_table(mnt) ? vfs_synth_vpath(mnt, node) : NULL;
+
+    return vp &&
+           (vp->kind == VNODE_SYS_DIR || vp->kind == VNODE_SYS_FILE || vp->kind == VNODE_SYS_LINK ||
+            vp->kind == VNODE_DEV_DIR || vp->kind == VNODE_DEV_SUBDIR);
+}
+
+/** `vfs_getattr` for a caller that may lack the big lock, which it takes for a
+ * node whose attributes are not read without it: one of a type that is not
+ * `vfs_attrs_unlocked`, such as /proc, unless `attrs_by_class`. */
 static int getattr_any(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
 {
-    int big = !vfs_attrs_unlocked(mnt) && !walk_by_table(mnt) && !bkl_held();
+    int big = !vfs_attrs_unlocked(mnt) && !attrs_by_class(mnt, node) && !bkl_held();
     int rc;
 
     if (big) {
@@ -8592,19 +8605,26 @@ static int synth_place(struct vfs_mount *mnt, const char *inner, char *out, uint
  * `synth_place` takes it, is classified as the node `node` of that file
  * system is, an entry made under /dev as the lookup takes it (`synth_made`).
  * The walk's record of a place reached through a link to an object, such as
- * /proc/PID/root, names some other place.
+ * /proc/PID/root, names some other place. It takes the big lock, which guards
+ * the table of /sys and the entries made under /dev, unless the caller has it.
  */
 static int synth_names(struct vfs_mount *mnt, const void *node, const char *inner)
 {
     const struct vpath *a = &((const struct synth_node *)node)->vp;
     char path[SYNTH_PLACE_MAX];
     struct vpath b;
+    int big;
 
     if (synth_place(mnt, inner, path, sizeof(path)) != 0) {
         return 0;
     }
+    big = !bkl_held();
+    if (big) {
+        bkl_enter();
+    }
     synth_at(vfs_synth_view(mnt), path, &b);
     synth_made(path, &b);
+    node_unlock(big);
     return a->kind == b.kind && a->pid == b.pid && a->tid == b.tid && a->procfd == b.procfd &&
            a->procfile == b.procfile && a->pts_index == b.pts_index && a->sysent == b.sysent &&
            a->syskey == b.syskey && streq(a->name, b.name);
@@ -11792,13 +11812,17 @@ static int bind_place(const struct bind_ask *ask, int gone, struct vfs_mount **m
 
 /** Give the bind `m`, a record of `ask`, the mounts below its source with
  * `rec`, and make the whole active, at the same place wherever the target's
- * mounts are passed on (`vfs_tree_join`). Under the tree lock. */
+ * mounts are passed on (`vfs_tree_join`). EINVAL when a lazy unmount took the
+ * mount it is on out of sight since the record was made in another hold
+ * (`bind_in_two`), as `vfs_tree_attach` answers. Under the tree lock. */
 static int bind_join(const struct bind_ask *ask, struct vfs_mount *m)
 {
     const struct vfs_mount *skip = ask->pivot ? ask->pivot->nref.mnt : NULL;
     int rc = 0;
 
-    if (ask->rec) {
+    if (m->parent && vfs_mount_unseen(m->parent)) {
+        rc = -EINVAL;
+    } else if (ask->rec) {
         rc = vfs_tree_bind(m, ask->sref->mnt, ask->bp->full, skip, skip != NULL);
     }
     if (rc != 0) {
