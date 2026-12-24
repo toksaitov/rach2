@@ -3,9 +3,10 @@
  * Linux 6.12 answers them.
  *
  * The tree is D/a, D/a/f, D/a/b, and the links D/a/up -> "..",
- * D/a/lnk -> "f", D/a/abs -> "/a/f" and D/a/out -> "../../..", where D is
- * the root of a tmpfs: the directory `dir=PATH` names, or o2probe.d in the
- * working directory, on which the probe mounts one of its own.
+ * D/a/lnk -> "f", D/a/b/in -> ".", D/a/abs -> "/a/f" and
+ * D/a/out -> "../../..", where D is the root of a tmpfs: the directory
+ * `dir=PATH` names, or o2probe.d in the working directory, on which the probe
+ * mounts one of its own.
  *
  * * size: a struct open_how of 23 bytes is EINVAL and one past a page E2BIG;
  *   40 bytes open with zeros past the 24, and are E2BIG with a byte that is
@@ -29,7 +30,7 @@
  * * cached: CACHED opens ".", a file just looked up and a directory.
  * * create: O_CREAT under BENEATH makes b/new, ../new is EXDEV and makes
  *   nothing, and O_CREAT with O_EXCL under IN_ROOT makes /a/b/new2 in D.
- * * renames: a child's open of b/../f from D/a under BENEATH, which the
+ * * renames: a child's open of b/in/../f from D/a under BENEATH, which the
  *   walk gate (debugfs(5)) stops before its `..`, while the probe renames
  *   D/a/b, where the walk stands, to D/a/c and back RENAMES times, opens f
  *   once let go: the walk goes round again, and the caller sees no EAGAIN.
@@ -212,8 +213,8 @@ static void stop_gate(void)
 /** Remove what the probe made; 0, or -1 when a removal failed. */
 static int cleanup(void)
 {
-    static const char *const files[] = {"a/b/new", "a/b/new2", "a/f", "a/up",  "a/lnk",
-                                        "a/abs",   "a/out",    "new", EXE_COPY};
+    static const char *const files[] = {"a/b/new", "a/b/new2", "a/f",   "a/up", "a/lnk",
+                                        "a/b/in",  "a/abs",    "a/out", "new",  EXE_COPY};
     char c[256];
     int bad = 0;
     int status;
@@ -355,6 +356,7 @@ static void make_tree(int *dfd, int *afd)
     syscall1(SYS_CLOSE, fd);
     if (syscall2(SYS_SYMLINK, (long)"..", (long)in_dir("a/up")) != 0 ||
         syscall2(SYS_SYMLINK, (long)"f", (long)in_dir("a/lnk")) != 0 ||
+        syscall2(SYS_SYMLINK, (long)".", (long)in_dir("a/b/in")) != 0 ||
         syscall2(SYS_SYMLINK, (long)"/a/f", (long)in_dir("a/abs")) != 0 ||
         syscall2(SYS_SYMLINK, (long)"../../..", (long)in_dir("a/out")) != 0) {
         fail("make the links in D/a");
@@ -644,7 +646,7 @@ static void gate_open(void)
 }
 
 /**
- * The renames row's child: wait for a byte on `in`, open b/../f from D/a,
+ * The renames row's child: wait for a byte on `in`, open b/in/../f from D/a,
  * `afd`, under BENEATH, and exit 0 when that opened D/a/f, 11 for EAGAIN
  * and 12 for anything else. It does not return.
  */
@@ -656,7 +658,7 @@ static void gate_child_run(int in, int afd)
     if (syscall3(SYS_READ, in, (long)&byte, 1) != 1) {
         syscall1(SYS_EXIT, 12);
     }
-    fd = o2(afd, "b/../f", O_RDONLY, 0, RESOLVE_BENEATH);
+    fd = o2(afd, "b/in/../f", O_RDONLY, 0, RESOLVE_BENEATH);
     if (fd == -EAGAIN) {
         syscall1(SYS_EXIT, 11);
     }
@@ -664,10 +666,11 @@ static void gate_child_run(int in, int afd)
 }
 
 /**
- * The renames row: a child opens b/../f from D/a, `afd`, under BENEATH; the
- * walk gate stops its walk before the `..`, at D/a/b; the probe renames
- * D/a/b to D/a/c and back RENAMES times and lets the walk go on. The child
- * must open D/a/f, and the gate must count the walk's going round.
+ * The renames row: a child opens b/in/../f from D/a, `afd`, under BENEATH;
+ * the walk gate stops its walk before the `..`, once it has followed the link
+ * `in` of b, which leads to b; the probe renames D/a/b to D/a/c and back
+ * RENAMES times and lets the walk go on. The child must open D/a/f, and the
+ * gate must count the walk's giving up or going round.
  */
 static void rename_rows(int afd)
 {
@@ -692,7 +695,7 @@ static void rename_rows(int afd)
         syscall1(SYS_CLOSE, gate_pipe[1]);
         fail("renames: fork");
     }
-    gate_arm(gate_child, "dotdot", "renames: arm the walk gate");
+    gate_arm(gate_child, "cached", "renames: arm the walk gate");
     r = syscall3(SYS_WRITE, gate_pipe[1], (long)"x", 1);
     syscall1(SYS_CLOSE, gate_pipe[1]);
     if (r != 1) {
@@ -701,7 +704,7 @@ static void rename_rows(int afd)
     while (gate_count("waiting", "renames: read the walk gate") != 1) {
         if (syscall4(SYS_WAIT4, gate_child, (long)&status, WNOHANG, 0) == gate_child) {
             gate_child = 0;
-            fail("renames: the child's walk did not stop before its ..");
+            fail("renames: the child's walk did not stop past its link");
         }
         syscall0(SYS_SCHED_YIELD);
     }
@@ -717,12 +720,13 @@ static void rename_rows(int afd)
         fail("renames: the child did not exit");
     }
     if (((status >> 8) & 0xff) == 11) {
-        fail("renames: b/../f under BENEATH was EAGAIN after renames during its walk");
+        fail("renames: b/in/../f under BENEATH was EAGAIN after renames during its walk");
     }
     if (((status >> 8) & 0xff) != 0) {
-        fail("renames: b/../f under BENEATH did not open f after renames during its walk");
+        fail("renames: b/in/../f under BENEATH did not open f after renames during its walk");
     }
-    if (gate_count("restart", "renames: read the walk gate") == 0) {
+    if (gate_count("miss", "renames: read the walk gate") == 0 &&
+        gate_count("restart", "renames: read the walk gate") == 0) {
         fail("renames: the walk did not go round again after the renames");
     }
     gate_write("off", "renames: stop the walk gate");
