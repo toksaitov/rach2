@@ -528,7 +528,7 @@ The 19 power cuts and `try` and `untry` with these values did not run. The manag
 
 ## The sixteenth install
 
-Task 6899 built the system of 095674e07, the closed head of `later/sixteenth`, with the fifteenth install as what it replaces. The LENOVO does not have it yet. Its changes are the kernel's and the pages of three system calls, which are not among the system's sources, so one sentence of `nix/Readme.md` gives it a path of its own: c82012160, the head below it, gives the fifteenth's.
+Task 6899 built the system of 095674e07, the closed head of `later/sixteenth`, with the fifteenth install as what it replaces. The LENOVO has it since 08:38 on 24 December 2026, as [its record](../fixups/2026-12-24-sixteenth.md) says. Its changes are the kernel's and the pages of three system calls, which are not among the system's sources, so one sentence of `nix/Readme.md` gives it a path of its own: c82012160, the head below it, gives the fifteenth's.
 
 | | |
 |---|---|
@@ -544,7 +544,7 @@ In both exports each path comes after those it names.
 
 On 2026-12-24 `run.sh` ran in the UEFI guest, all in memory, and passed, from the fifteenth's system with the fourteenth's as the fallback of the record: `load` in 3 s, `trial` in 40 s, `commit` in 164 s and `back` in 31 s. Power cuts ran on the same host beside it, so these are not the install's own times: 40 s of the 51 that `commit` took more than in the fifteenth's walk are one `e2fsck` in the guest. `commit` ended with `volumes`, `e2fsck` found nothing on either volume, and after `back` the slots, the menu, the profile and the record were as before. The four stops that are timed took 0.8 to 1.1 s, and none waited for a unit. 20,000 opens each of seven paths left at most 256 bytes more of the kernel's heap in use.
 
-The 19 power cuts and `try` and `untry` with these values did not run, and `run.sh` has not run with them on the LENOVO.
+The 19 power cuts and `try` and `untry` with these values did not run. The manager ran `run.sh` with them on the LENOVO.
 
 ## The lock's trial
 
