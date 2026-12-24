@@ -100,11 +100,11 @@ static struct input_sys records[EVDEV_MAX];
  * so whoever holds this one may wait for them. */
 static struct mutex sync_lock;
 
-/** Take `sync_lock`. The i8042's mouse is bound before the first thread, with
- * interrupts off, where nobody else has it and no taker may sleep. */
+/** Take `sync_lock`. The boot binds the i8042's mouse with interrupts off,
+ * where nobody else has it and a taker may not sleep. */
 static void sync_take(void)
 {
-    if (current_proc || !mutex_trylock(&sync_lock)) {
+    if (kirq_enabled() || !mutex_trylock(&sync_lock)) {
         mutex_lock(&sync_lock);
     }
 }
