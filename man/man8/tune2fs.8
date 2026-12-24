@@ -61,12 +61,15 @@ to find whether the volume is mounted.
 The kernel mounts read-only a volume with a read-only-compatible feature
 it does not know, refuses one with an incompatible feature other than
 .Ql filetype ,
-and ignores compatible features but the journal's; see
+and ignores compatible features but the journal's and, with a journal,
+.Ql dir_index ;
+see
 .Xr mke2fs 8 .
 So
 .Fl O Cm dir_index
-leaves a volume the kernel mounts writable, which clears a directory's
-index flag at the first change of its entries;
+leaves a volume the kernel mounts writable: with a journal it keeps the
+indexes of the directories, and without one it clears a directory's index flag
+at the first change of its entries;
 .Fl j
 one it mounts writable as
 .Ql ext3
