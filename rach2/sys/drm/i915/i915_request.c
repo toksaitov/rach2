@@ -255,9 +255,9 @@ static void request_expire(struct i915_request *rq, uint64_t now)
 
 /** End the waits for other drivers' fences of every queued request whose
  * deadline `now` has passed, then set `await_next` from the waits left.
- * Under the big kernel lock, which keeps the device list. Each device's
- * GEM lock protects its queue and wait records against caller retirement;
- * a held lock leaves that device for a retry on the next tick. */
+ * `submit_step` keeps each device while it is visited. Its GEM lock protects
+ * its queue and wait records against caller retirement; a held lock leaves
+ * that device for a retry on the next tick. */
 static void awaits_expire(uint64_t now)
 {
     struct drm_i915_private *i915;
@@ -875,8 +875,10 @@ static int i915_fence_signaled(struct dma_fence *fence)
  * I915_FENCE_FLAG_SIGNAL clear; otherwise 1, the request marked
  * `signaling` for the interrupt. Called with interrupts masked, as every
  * `enable_signaling` is, and takes no lock, since a fence's callback may
- * ask for another request's signal with the engine's lock held; every
- * kernel path runs under the big lock.
+ * ask for another request's signal with the engine's lock held. A mark set
+ * as the request completes on another processor may come too late, which
+ * delays only the engine's retirement, to the next pass: the interrupt
+ * signals the fence with the mark or without.
  */
 static int i915_fence_enable_signaling(struct dma_fence *fence)
 {
