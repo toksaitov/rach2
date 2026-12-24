@@ -119,6 +119,8 @@ In 5 and 6 the program makes reclaim's take of an entry by hand, through the fun
 
 Reclaim takes the regions' lock to read, so a holder of that lock to read no longer keeps it away as the big lock did. Five places read a page's entry, or its absence, and used the frame after. The entry is now read and the frame held in one hold of the page-table lock (`pin_page`, `access_hold`, `shared_mkwrite`). [frames.py](reclaim/frames.py) puts a pause into each window that ends once the page has gone, and `race.old=N` gives the old code of a row back. [frames.c](reclaim/frames.c) ran on x86-64, i686 and the lock checker's kernel, the old code of row 5 on x86-64 alone.
 
+The installed version has the third of them too, the store to a page of a mapped file, since a page fault there runs without the big lock. With pauses, 7b77a0d6d2 lost the reference in four runs of five, and each time 1 to 5 pages of another program were wrong and once 2,031 of the file's 2,048. With the repair, 99a4a2c3a5, four runs had nothing wrong.
+
 | | Place | The old code | Now |
 |---:|---|---|---|
 | 1 | a buffer io_uring registers (`pin_range`) | 24 to 32 of some 300 refused; in two runs of four 1 and 2 pages without what the device read | none refused, none wrong |
@@ -161,4 +163,4 @@ On the lock checker's kernel `mmap`, `munmap`, `madvise` and the calls on keys c
 
 ## Running it
 
-`sh dev-log/94-big-lock/reclaim/races.sh TREE` builds the three kernels of the clean tree TREE with the holds and forces the races; `HELD=1` keeps the kernels, and `ROWS="0 13"` picks rows, 0 being all with their protection. [guest.sh](reclaim/guest.sh) runs one program on one kernel. `W` is a directory in memory and `BUILT` a tree with musl and the KRFFS tools. `DISK=96 APPEND=race.old=3 sh dev-log/94-big-lock/reclaim/guest.sh hold 64 frames 3` runs a row of frames.c on the kernel `$W/k/hold64`, built from a copy that frames.py has changed.
+`sh dev-log/94-big-lock/reclaim/races.sh TREE` builds the three kernels of the clean tree TREE with the holds and forces the races; `HELD=1` keeps the kernels, and `ROWS="0 13"` picks rows, 0 being all with their protection. [guest.sh](reclaim/guest.sh) runs one program on one kernel. `W` is a directory in memory and `BUILT` a tree with musl and the KRFFS tools. `DISK=96 APPEND=race.old=3 sh dev-log/94-big-lock/reclaim/guest.sh hold 64 frames 3` runs a row of frames.c on the kernel `$W/k/hold64`, built from a copy that frames.py has changed. [mkwrite.py](reclaim/mkwrite.py) puts the pauses of row 3 into a copy of the installed version, `later/eighteenth-heap`.
