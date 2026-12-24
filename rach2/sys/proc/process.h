@@ -2274,12 +2274,12 @@ int signal_return_work(const struct isr_params *tf);
 extern void switch_context(process_t *old, process_t *new_proc);
 
 /** Lay out a new thread's kernel stack for its first switch, which returns
- * into `entry_point` holding the big lock at depth 1. */
+ * into `entry_point` with interrupts off and without the big lock. */
 void setup_process_stack(process_t *proc, void (*entry_point)(void));
 
-/** A kernel thread named `name` that begins at `entry`, holding the big lock
- * once (`setup_process_stack`), made ready; NULL when no record or stack
- * can be had. */
+/** A kernel thread named `name` that begins at `entry`, with interrupts off
+ * and without the big lock (`setup_process_stack`), made ready; NULL when no
+ * record or stack can be had. */
 process_t *kthread_create(const char *name, void (*entry)(void));
 
 /** `kthread_create` for a thread that finds `data` in its record's

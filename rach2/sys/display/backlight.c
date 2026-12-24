@@ -5,6 +5,7 @@
 
 #include "backlight.h"
 
+#include "../fs/sysfs_dev.h"
 #include "../klog.h"
 #include "../lib/kdef.h"
 #include "../lib/kerrno.h"
@@ -86,6 +87,7 @@ int backlight_register(const char *name, int max, const struct backlight_ops *op
     b->power = BACKLIGHT_ON;
     i = nlights++;
     spin_unlock_irqrestore(&lock, flags);
+    sysfs_dev_kick();
     return i;
 }
 

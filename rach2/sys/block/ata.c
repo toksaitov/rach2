@@ -783,8 +783,8 @@ static void ata_irq(isr_params_t *params)
  * with sleepers counts toward `disk-wait-ticks` of `/proc/disk` here, since
  * this driver's transfers take no request of the block layer, which counts
  * the ticks its requests wait. Both count the ticks since the channel's
- * last count (`seen`), since the boot processor's tick does not call this
- * on every tick (`timer_lock_take`, kernel.c) and leaves a channel whose
+ * last count (`seen`), since the boot processor's tick calls this only while
+ * a transfer waits (`timer_own_work`, kernel.c) and leaves a channel whose
  * lock is held to the next call, but no more than have passed since the
  * channel's sleepers began (`sleep_from`); the last sleeper to wake counts
  * the ticks since that count (`ata_count_rest`).

@@ -33,6 +33,7 @@
 #include "loop.h"
 #include "../fs/bcache.h"
 #include "../fs/devfs.h"
+#include "../fs/sysfs_dev.h"
 #include "../fs/vfs.h"
 #include "../klog.h"
 #include "../lib/kerrno.h"
@@ -41,6 +42,7 @@
 #include "../proc/mutex.h"
 #include "../proc/process.h"
 #include "../proc/sched.h"
+#include "../proc/smp.h"
 #include "../proc/wait_queue.h"
 #include "../timer.h"
 #include "../udelay.h"
@@ -339,6 +341,7 @@ static void close_down(int n)
 
     if (d) {
         d->present = 0;
+        sysfs_dev_kick();
         for (k = -1; k < d->table.count; k++) {
             loop_device_gone(view_of(d, k));
             bcache_device_gone(view_of(d, k));
@@ -457,6 +460,7 @@ static void storage_main(void)
     uint64_t deadline;
 
     arch_irq_enable();
+    bkl_enter();
     for (;;) {
         current_proc->in_syscall = 1;
         sched_mb();

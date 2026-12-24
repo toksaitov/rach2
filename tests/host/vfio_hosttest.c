@@ -940,6 +940,14 @@ void isr_free_vector(int vector)
     handlers[vector] = NULL;
 }
 
+/** Nothing: how the handler runs is not looked at. */
+void isr_register_flags(uint8_t vector, isr_handler_t handler, unsigned int flags)
+{
+    (void)vector;
+    (void)handler;
+    (void)flags;
+}
+
 void register_isr_handler(uint8_t vector, isr_handler_t handler, const char *name)
 {
     (void)name;

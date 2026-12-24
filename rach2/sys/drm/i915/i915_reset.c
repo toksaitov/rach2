@@ -192,6 +192,7 @@ int32_t i915_reset_engine(struct drm_i915_private *i915, struct i915_engine *e, 
     if (i915_forcewake_get(i915) < 0) {
         return -EIO;
     }
+    i915_submit_hold(i915);
     i915_ring_reset_prepare(i915, e);
     klog(KLOG_INFO, "i915", "reset: %s for %s", e->name, msg);
     i915->gt.reset_engine_count[i915_engine_uabi_class(e)]++;
@@ -205,6 +206,7 @@ int32_t i915_reset_engine(struct drm_i915_private *i915, struct i915_engine *e, 
          * Linux's intel_engine_cancel_stop_cs. */
         i915_write(&i915->hw, RING_MI_MODE(e->mmio_base), I915_MASKED_DISABLE(STOP_RING));
     }
+    i915_submit_release(i915);
     i915_forcewake_put(i915);
     return err;
 }
@@ -216,6 +218,7 @@ void i915_gt_set_wedged(struct drm_i915_private *i915)
 
     klog(KLOG_ERR, "i915", "reset: wedged: the GPU takes no work until a reset succeeds");
     gt->wedged = 1;
+    i915_submit_hold(i915);
     fw = i915_forcewake_get(i915) == 0;
     for (i = 0; i < I915_NUM_ENGINES; i++) {
         if (gt->engine[i].running) {
@@ -226,6 +229,7 @@ void i915_gt_set_wedged(struct drm_i915_private *i915)
         i915_forcewake_put(i915);
     }
     i915_requests_cancel(i915);
+    i915_submit_release(i915);
 }
 
 /**
@@ -284,11 +288,13 @@ int32_t i915_gt_quiesce(struct drm_i915_private *i915)
     if (i915_forcewake_get(i915) < 0) {
         return -EIO;
     }
+    i915_submit_hold(i915);
     err = gt_stop_and_reset(i915);
     i915_forcewake_put(i915);
     if (err < 0) {
         i915_gt_set_wedged(i915);
     }
+    i915_submit_release(i915);
     return err;
 }
 
@@ -314,6 +320,7 @@ void i915_reset_gt(struct drm_i915_private *i915, uint32_t stalled_mask, const c
         i915_gt_set_wedged(i915);
         return;
     }
+    i915_submit_hold(i915);
     fw = i915_forcewake_get(i915) == 0;
     err = gt_stop_and_reset(i915);
     if (err == 0) {
@@ -340,6 +347,7 @@ void i915_reset_gt(struct drm_i915_private *i915, uint32_t stalled_mask, const c
     if (err < 0) {
         i915_gt_set_wedged(i915);
     }
+    i915_submit_release(i915);
 }
 
 void i915_handle_error(struct drm_i915_private *i915, uint32_t engine_mask, const char *msg)

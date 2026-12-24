@@ -1880,7 +1880,7 @@ void proc_set_comm(process_t *p, const char *path)
 }
 
 /** A kernel thread's first code after its first switch: the switch's tail,
- * which takes the big lock at the thread's depth, then its entry. */
+ * then its entry. */
 static void kthread_start(void)
 {
     schedule_tail();
@@ -1890,19 +1890,20 @@ static void kthread_start(void)
 /**
  * The architecture lays the stack out as its `switch_context` finds it
  * (`arch_context_init`), returning first to `kthread_start`, which runs the
- * switch's tail and then `entry_point`. The thread begins holding the big
- * lock once, as a forked child does: the tail takes it at that depth.
+ * switch's tail and then `entry_point`. The thread begins without the big
+ * lock; one whose work still needs it takes it first and keeps it, but while
+ * it sleeps.
  *
  * The thread defers the tick's switch to its sleeps and service points
  * (`no_tick_switch`), as a Linux kernel thread does without
- * CONFIG_PREEMPTION: an interrupt in the middle of its work would otherwise
- * switch it with state that only the big lock guards half changed, and the
- * switch lets the lock go.
+ * CONFIG_PREEMPTION: an interrupt in the middle of the work of one that
+ * holds the big lock would otherwise switch it with state that only that lock
+ * guards half changed, and the switch lets the lock go.
  */
 void setup_process_stack(process_t *proc, void (*entry_point)(void))
 {
     proc->no_tick_switch = 1;
-    proc->bkl_depth = 1;
+    proc->bkl_depth = 0;
     proc->bkl_frames = 0;
     proc->kthread_entry = entry_point;
     arch_context_init(proc, kthread_start);

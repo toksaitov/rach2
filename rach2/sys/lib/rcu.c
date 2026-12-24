@@ -350,27 +350,25 @@ static void gp_sleep_tick(wq_cond_fn due)
 }
 
 /**
- * The grace-period thread, Linux's `rcu_gp_kthread`
- * (kernel/rcu/tree.c:2229): sleep until a callback is queued, begin a grace
- * period at the next tick, look at each tick whether it has ended, and run its
- * callbacks. The wait for the tick gathers the callbacks of a program that
- * makes and removes files, one or two a call, which would otherwise wake the
- * thread for each, as Linux's `call_rcu` leaves the start of a grace period to
- * the tick (`rcu_sched_clock_irq`, kernel/rcu/tree.c:2654); a callback of
- * `call_rcu_hurry` ends the wait. The thread
- * gives up the big lock it starts with, since no step needs it. Its own
- * sleeps are its processor's quiescent states, and so is the point just
- * after it begins a grace period: the thread is in no read section, and no
- * other thread can be in one on its processor, since none is switched out
- * inside one. With one processor online, or the others idle, the grace
- * period then ends at once, as Linux's `rcu_blocking_is_gp` takes the
- * caller's own context for the grace period on one processor.
+ * The grace-period thread, Linux's `rcu_gp_kthread` (kernel/rcu/tree.c:2229):
+ * sleep until a callback is queued, begin a grace period at the next tick, look
+ * at each tick whether it has ended, and run its callbacks. The wait for the
+ * tick gathers the callbacks of a program that makes and removes files, one or
+ * two a call, which would otherwise wake the thread for each, as Linux's
+ * `call_rcu` leaves the start of a grace period to the tick
+ * (`rcu_sched_clock_irq`, kernel/rcu/tree.c:2654); a callback of
+ * `call_rcu_hurry` ends the wait. No step needs the big lock. Its own sleeps
+ * are its processor's quiescent states, and so is the point just after it
+ * begins a grace period: the thread is in no read section, and no other thread
+ * can be in one on its processor, since none is switched out inside one. With
+ * one processor online, or the others idle, the grace period then ends at once,
+ * as Linux's `rcu_blocking_is_gp` takes the caller's own context for the grace
+ * period on one processor.
  */
 static void gp_main(void)
 {
     uint32_t flags;
 
-    bkl_exit();
     arch_irq_enable();
     for (;;) {
         (void)arch_atomic_xchg(&gp_asleep, 1);

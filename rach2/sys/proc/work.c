@@ -560,7 +560,6 @@ static void worker_main(void)
     if (me->queue->flags & WORKQ_HIGH) {
         sched_set_nice(current_proc, WORK_NICE);
     }
-    bkl_exit();
     arch_irq_enable();
     for (;;) {
         (void)wq_wait_event_idle(&me->queue->wait, worker_wanted, me->queue);

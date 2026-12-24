@@ -602,6 +602,35 @@ struct vfs_mount *vfs_mount_at(int idx)
     return m && m->state != VFS_FREE ? m : NULL;
 }
 
+/** The mount whose file system `m` shows, as `vfs_mount_base` gives it, for
+ * the callers that change it. */
+static struct vfs_mount *mount_base(struct vfs_mount *m)
+{
+    struct vfs_mount *of = rcu_dereference(struct vfs_mount, m->bind_of);
+
+    return of ? of : m;
+}
+
+void vfs_type_visit(const struct vfs_type *type, void (*visit)(struct vfs_mount *mnt, void *arg),
+                    void *arg)
+{
+    struct vfs_mount *m;
+    uint32_t flags;
+    int i, more = 1;
+
+    for (i = 0; more; i++) {
+        rcu_read_lock();
+        flags = spin_lock_irqsave(&mount_table_lock);
+        more = i < mount_slots;
+        m = more ? mounts[i] : NULL;
+        spin_unlock_irqrestore(&mount_table_lock, flags);
+        if (m && m->state != VFS_FREE && m->type == type && mount_base(m) == m) {
+            visit(m, arg);
+        }
+        rcu_read_unlock();
+    }
+}
+
 int vfs_mount_index(const struct vfs_mount *m)
 {
     uint32_t flags = spin_lock_irqsave(&mount_table_lock);
@@ -629,15 +658,6 @@ int vfs_mount_gone(const struct vfs_mount *mnt)
     block_device_t *dev = rcu_dereference(block_device_t, mnt->dev);
 
     return dev && ((dev->flags | block_flags(dev)) & BLOCK_GONE);
-}
-
-/** The mount whose file system `m` shows, as `vfs_mount_base` gives it, for
- * the callers that change it. */
-static struct vfs_mount *mount_base(struct vfs_mount *m)
-{
-    struct vfs_mount *of = rcu_dereference(struct vfs_mount, m->bind_of);
-
-    return of ? of : m;
 }
 
 void vfs_mount_place_set(struct vfs_mount *m, const char *path)
@@ -6490,24 +6510,65 @@ int vfs_given_write(const struct vfs_mount *mnt)
     return rc;
 }
 
+/**
+ * Enter the mount in slot `i` for the flusher: `*m` set to it, or to NULL for
+ * a slot whose mount has nothing of its own to write, a bind, one with no
+ * device and one whose device has gone among them, or is not active. 1, or 0
+ * past the table's end. The big lock need not be held. The slot is read and
+ * the mount entered in one RCU read section, so that
+ * its record, freed a grace period after it leaves the table
+ * (`mount_release`), is there until the visit keeps it, as Linux takes a
+ * superblock off its list and a hold of it under `sb_lock`
+ * (`iterate_supers`, fs/super.c).
+ */
+static int writeback_enter(int i, struct vfs_mount **m)
+{
+    int more;
+
+    rcu_read_lock();
+    more = i < vfs_mount_slots();
+    *m = more ? mount_slot(i) : NULL;
+    if (*m && ((*m)->state != VFS_ACTIVE || !(*m)->dev || (*m)->bind_of || vfs_mount_gone(*m) ||
+               vfs_enter(*m) != 0)) {
+        *m = NULL;
+    }
+    rcu_read_unlock();
+    return more;
+}
+
+/** The type's `writeback` of the entered mount `m`, 0 for a type with none,
+ * under the big lock for a type whose files are not written without it. */
+static int type_writeback(struct vfs_mount *m, uint64_t before)
+{
+    int rc, big;
+
+    if (!m->type->ops->writeback) {
+        return 0;
+    }
+    big = !m->type->writes_unlocked && !bkl_held();
+    if (big) {
+        bkl_enter();
+    }
+    rc = m->type->ops->writeback(m, before);
+    if (big) {
+        bkl_exit();
+    }
+    return rc;
+}
+
 void vfs_writeback_all(uint64_t before, uint64_t since)
 {
+    struct vfs_mount *m;
     int i;
 
-    for (i = 0; i < vfs_mount_slots(); i++) {
-        struct vfs_mount *m = mount_slot(i);
-
-        if (!m || m->state != VFS_ACTIVE || !m->dev || m->bind_of || vfs_mount_gone(m) ||
-            vfs_enter(m) != 0) {
+    for (i = 0; writeback_enter(i, &m); i++) {
+        if (!m) {
             continue;
         }
         if (aged_take(m, before)) { /* before the writes, so an age kept meanwhile stays */
-            if (m->type->ops->writeback) {
-                (void)m->type->ops->writeback(m, ~(uint64_t)0);
-            }
+            (void)type_writeback(m, ~(uint64_t)0);
             (void)bcache_writeback(m->dev, bcache_marks());
-        } else if (before != 0 && m->type->ops->writeback &&
-                   m->type->ops->writeback(m, before) > 0) {
+        } else if (before != 0 && type_writeback(m, before) > 0) {
             (void)bcache_writeback(m->dev, bcache_marks());
         } else {
             (void)bcache_writeback(m->dev, since);

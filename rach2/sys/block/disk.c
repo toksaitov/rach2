@@ -5,6 +5,7 @@
 
 #include "disk.h"
 #include "diskinfo.h"
+#include "../fs/sysfs_dev.h"
 #include "../klog.h"
 #include "../fs/bcache.h"
 #include "../fs/devfs.h"
@@ -147,6 +148,7 @@ void disk_release(struct disk *d)
     }
     d->opens = 0;
     d->writer_held = 0;
+    sysfs_dev_kick();
 }
 
 const char *disk_table_name(const struct disk *d)
@@ -231,6 +233,7 @@ static void set_table(struct disk *d, block_device_t *backing)
         d->views[i].present = 1;
     }
     devfs_disk_part_nodes(d);
+    sysfs_dev_kick();
 }
 
 /**
@@ -260,6 +263,7 @@ int disk_scan_by(struct disk *d, block_device_t *backing, part_read_fn read)
     scan_busy = 0;
     wq_wake_all(&scan_wq);
     if (rc != 0) {
+        sysfs_dev_kick(); /* the partitions it had are gone */
         klog(KLOG_WARN, "disk", "disk%d: the first sector could not be read", d->number);
         return -EIO;
     }

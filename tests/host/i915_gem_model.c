@@ -1034,6 +1034,12 @@ int wq_wait_event_nointr(wait_queue_t *wq, wq_cond_fn cond, void *arg)
     return wq_wait_event(wq, cond, arg);
 }
 
+/** The same in the kernel's own threads. */
+int wq_wait_event_idle(wait_queue_t *wq, wq_cond_fn cond, void *arg)
+{
+    return wq_wait_event_nointr(wq, cond, arg);
+}
+
 int fd_alloc(fd_table_t *t)
 {
     int i;

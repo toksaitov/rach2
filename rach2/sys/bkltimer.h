@@ -1,7 +1,8 @@
 /*
- * bkltimer.h: a timer (hrtimer.h) whose function runs under a lock, for
- * periodic work whose state that lock guards: the big lock, for work that has
- * none of its own yet, or the network's (`NET_TIMER_INIT`, network/net.h).
+ * bkltimer.h: a timer (hrtimer.h) for periodic work, charged to a row of
+ * `bkl/tick`, whose function runs under the lock that guards the work's state:
+ * the big lock, for work that has none of its own yet, the network's
+ * (`NET_TIMER_INIT`, network/net.h), or none, for work that takes its own.
  */
 #ifndef _BKLTIMER_H_
 #define _BKLTIMER_H_
@@ -12,9 +13,9 @@
 /* Such a timer, a static record: nobody frees it. */
 struct bkl_timer {
     struct hrtimer timer;
-    void (*run)(void);           /* the work, with the timer's lock held and
-                                  * interrupts off; it may start its own timer
-                                  * again */
+    void (*run)(void);           /* the work, with the timer's lock held, if it
+                                  * has one, and interrupts off; it may start
+                                  * its own timer again */
     int row;                     /* the row of `bkl/tick` its time is charged to */
     unsigned int tries;          /* the tries for the lock that failed, in a row; the
                                   * function's own */
@@ -30,6 +31,16 @@ struct bkl_timer {
 /** The value of a timer that is not started and runs `run` under the big
  * lock, charged to `row`. */
 #define BKL_TIMER_INIT(run, row) {HRTIMER_INIT(bkl_timer_event), (run), (row), 0, 0, 0, 0, 0, 0}
+
+/** The value of a timer that is not started and runs `run` with no lock held,
+ * charged to `row`. It is started by `bkl_timer_in`, `bkl_timer_tick` and
+ * `bkl_timer_at` alone, from any context, since no lock guards what the other
+ * calls keep in the record. It never runs on two processors at once
+ * (`hrtimer_start`). */
+#define OWN_TIMER_INIT(run, row) {HRTIMER_INIT(own_timer_event), (run), (row), 0, 0, 0, 0, 0, 0}
+
+/** The function of a timer whose work takes its own locks. */
+void own_timer_event(struct hrtimer *timer);
 
 /** The function of every timer of the big lock: take the lock and run the
  * work, or try again a millisecond later when another processor holds it. The

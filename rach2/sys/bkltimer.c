@@ -1,5 +1,6 @@
 /*
- * bkltimer.c: timers whose functions run under the big lock (bkltimer.h).
+ * bkltimer.c: timers whose functions run under the big lock, and those whose
+ * functions take locks of their own (bkltimer.h).
  */
 
 #include "bkltimer.h"
@@ -140,6 +141,15 @@ void bkl_timer_event(struct hrtimer *timer)
     if (nested) {
         (void)bkl_tick_charge_held(BKL_TICK_NESTED, start);
     }
+}
+
+void own_timer_event(struct hrtimer *timer)
+{
+    struct bkl_timer *t = rb_entry(timer, struct bkl_timer, timer);
+    uint64_t start = arch_cycles();
+
+    t->run();
+    (void)bkl_tick_charge(t->row, start);
 }
 
 void bkl_timer_in(struct bkl_timer *t, uint32_t ticks)

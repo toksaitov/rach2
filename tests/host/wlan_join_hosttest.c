@@ -43,6 +43,7 @@
  * and for the medium by reading and writing records of /dev/wsim.
  * host-deps: rach2/sys/tick.c
  * host-deps: rach2/sys/lib/crc32.c
+ * host-deps: tests/host/compat/devkick_none.c
  * host-deps: tests/host/compat/rcu_none.c
  * host-cflags: -DTICK_HZ=1000
  */

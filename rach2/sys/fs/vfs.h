@@ -1433,6 +1433,13 @@ int vfs_mount_within(const struct vfs_mount *c, const struct vfs_mount *top);
  * it begins an operation (`vfs_enter`) before it sleeps. */
 struct vfs_mount *vfs_mount_at(int idx);
 
+/** Call `visit` with `arg` for each file system of `type` that is mounted,
+ * once, whatever binds show it. The big lock need not be held. `visit` runs in
+ * a read section of RCU, which keeps the mount's record, and must not sleep; a
+ * mount made or taken away meanwhile is visited or not. */
+void vfs_type_visit(const struct vfs_type *type, void (*visit)(struct vfs_mount *mnt, void *arg),
+                    void *arg);
+
 /** The slot of mount `m` in the table, read under the table's lock, so a
  * caller without the tree lock may ask; -1 when `m` has none. */
 int vfs_mount_index(const struct vfs_mount *m);
@@ -2395,7 +2402,8 @@ int vfs_sync_all(const struct vfs_mount *asked);
  * type moved something into the cache, as Linux writes all of an expired
  * inode's pages; a mount whose `aged` is at or before a nonzero `before`
  * is written whole, its `aged` cleared first; no flush. A failure is
- * recorded as the type and the cache record it. */
+ * recorded as the type and the cache record it. The big lock need not be
+ * held; a type whose files need it for a write is given it. */
 void vfs_writeback_all(uint64_t before, uint64_t since);
 
 /** Note that the calling program has just named or closed a file on the base

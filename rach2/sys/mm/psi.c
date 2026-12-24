@@ -8,6 +8,7 @@
 #include "kheap.h"
 #include "../bkltimer.h"
 #include "../fs/procfs.h"
+#include "../lib/rcu.h"
 #include "../lib/spinlock.h"
 #include "../proc/cgroup/tree.h"
 #include "../proc/percpu.h"
@@ -54,8 +55,10 @@ struct psi_avgs {
  * stalled; `mem` stalled on memory; `io` waited for a disk; `queued` were
  * ready to run and `oncpu` of them ran; `work` were ready and not stalled
  * on memory. The shares of each state, set from them, hold until the next
- * change. All under the big lock, which the tick holds and every change of
- * the groups and of their members takes.
+ * change. All under `groups_lock`, which Linux has in two, a group's
+ * `avgs_lock` and the sequence count of its per-processor times. A group's
+ * record is reached through a thread's group in a read section of RCU, a grace
+ * period after which it is freed (cgroup/tree.h).
  */
 struct psi_group {
     struct psi_group *next; /* on `groups` */
@@ -75,6 +78,9 @@ struct psi_group {
 
 static struct spinlock psi_lock = SPINLOCK_INIT_NAMED("psi");
 
+/* The groups' lock, taken before the run queues' and before `psi_lock`. */
+static struct spinlock groups_lock = SPINLOCK_INIT_NAMED("psi_groups");
+
 /* The threads stalled on memory that neither wait for a disk nor sleep,
  * and so run; those that wait for one, a refault's read; those that sleep,
  * a throttle's wait; and every thread waiting for a disk, the second among
@@ -91,7 +97,7 @@ static uint32_t mem_woken, mem_woken_lim;
 /* The processors that spun for the big lock over the last sample's time,
  * rounded, and the waits for it that every processor had made and the clock
  * at that sample (`psi_spin_sample`). `spinning` is under `psi_lock`; the
- * others are the sample's. */
+ * others are the sample's, under `groups_lock`. */
 static uint32_t spinning, spin_total, spin_clock;
 
 /* The processors in each state, of `of` that have a thread to run or one
@@ -125,8 +131,8 @@ static int clock_started;
 static struct psi_avgs sys, any;
 static uint64_t counted_at;
 
-/* Every group's record and the number of the last sample of them. Under the
- * big lock. */
+/* Every group's record and the number of the last sample of them. Under
+ * `groups_lock`. */
 static struct psi_group *groups;
 static uint32_t group_gen;
 
@@ -140,7 +146,7 @@ static process_t *marked;
  * state holds. Linux's psi_avgs_work stops as well once a period had no work
  * (kernel/sched/psi.c). Under `psi_lock`. */
 static void psi_sample(void);
-static struct bkl_timer sampler = BKL_TIMER_INIT(psi_sample, BKL_TICK_LOAD);
+static struct bkl_timer sampler = OWN_TIMER_INIT(psi_sample, BKL_TICK_LOAD);
 static enum { SAMPLER_OFF, SAMPLER_LAST, SAMPLER_ON } sampling;
 
 /** The smaller of `a` and `b`. */
@@ -642,18 +648,19 @@ static void psi_group_add(struct psi_group *g, uint32_t bits, int off)
 }
 
 /** Add thread `p`'s state to the counts of its group and of each group
- * above it that has a record, and keep what was counted in `p`. */
+ * above it that has a record, and keep what was counted in `p`. Under
+ * `groups_lock`, in a read section of RCU. */
 static void psi_group_count(process_t *p)
 {
-    struct cgroup *c;
+    struct cgroup *c = cgroup_member(p);
 
     p->psi_group_bits = psi_group_bits(p);
     p->psi_group_gen = group_gen;
-    p->psi_group_in = cgroup_member(p);
+    p->psi_group_in = c;
     if (p->psi_group_bits == 0) {
         return;
     }
-    for (c = cgroup_member(p); c; c = c->parent) {
+    for (; c; c = c->parent) {
         if (c->psi) {
             psi_group_add((struct psi_group *)c->psi, p->psi_group_bits, 0);
         }
@@ -668,23 +675,24 @@ static void psi_group_share(struct psi_group *g, uint32_t cpus);
  * shares it had, take off what the thread counted for and put on what it
  * counts for now. The other threads stay as the last sample found them. A
  * stall shorter than the samples' period otherwise fell between two of
- * them and counted nothing in the group, and so did most of one that held
- * the big lock on another processor, since the sample needs the lock:
- * memory.high's reclaim showed no stall in its group's memory.pressure.
- * The groups are under the big lock; a change made without it is left to
- * the next sample. What the thread counted for is taken off only when this
- * period's sample, or a change since, counted it in the same group.
+ * them and counted nothing in the group: memory.high's reclaim showed no
+ * stall in its group's memory.pressure. What the thread counted for is taken
+ * off only when this period's sample, or a change since, counted it in the
+ * same group. The look at `groups` without the lock only saves a machine
+ * without groups the rest.
  */
 static void psi_group_stall(uint64_t now)
 {
     process_t *p = current_proc;
     struct cgroup *c, *in;
     struct psi_group *g;
-    uint32_t cpus, bits, was;
+    uint32_t cpus, bits, was, flags;
 
-    if (!groups || proc_is_kthread(p) || !bkl_held()) {
+    if (!groups || proc_is_kthread(p)) {
         return;
     }
+    flags = spin_lock_irqsave(&groups_lock);
+    rcu_read_lock();
     in = cgroup_member(p);
     bits = psi_group_bits(p);
     was = p->psi_group_gen == group_gen && p->psi_group_in == in ? p->psi_group_bits : 0u;
@@ -705,6 +713,8 @@ static void psi_group_stall(uint64_t now)
         psi_group_add(g, bits, 0);
         psi_group_share(g, cpus);
     }
+    rcu_read_unlock();
+    spin_unlock_irqrestore(&groups_lock, flags);
 }
 
 /** Set a group's shares from its counts, as `psi_share` sets the
@@ -736,11 +746,11 @@ static void psi_group_see(process_t *p)
  * found them, sample the threads again when some state holds, `held`, and
  * have no state hold otherwise, and fold the groups' averages when it is
  * time. Only a thread that is ready, runs or is marked counts for anything
- * (`psi_group_bits`), so the others are not looked at, however many sleep. The
- * big lock is held. */
+ * (`psi_group_bits`), so the others are not looked at, however many sleep.
+ * Under `groups_lock`. */
 static void psi_groups_sample(uint64_t now, int held)
 {
-    uint32_t cpus = (uint32_t)smp_cpu_count(), flags;
+    uint32_t cpus = (uint32_t)smp_cpu_count();
     struct psi_group *g;
     process_t *p;
 
@@ -756,12 +766,14 @@ static void psi_groups_sample(uint64_t now, int held)
         g->nonidle = g->mem = g->io = g->queued = g->oncpu = g->work = 0;
     }
     if (held) {
+        rcu_read_lock();
         sched_each_active(psi_group_see);
-        flags = spin_lock_irqsave(&psi_lock);
+        spin_lock(&psi_lock);
         for (p = marked; p; p = p->psi_next) {
             psi_group_see(p);
         }
-        spin_unlock_irqrestore(&psi_lock, flags);
+        spin_unlock(&psi_lock);
+        rcu_read_unlock();
     }
     for (g = groups; g; g = g->next) {
         psi_group_share(g, cpus);
@@ -776,8 +788,9 @@ static void psi_groups_sample(uint64_t now, int held)
  * Linux, having no big lock, would have it asleep on a lock of its own,
  * and a stall whose holder reclaims under the big lock otherwise counted
  * the threads queued behind it as work. Every slot is read, since a
- * processor that did not start leaves a gap, and its slot reads 0. The big
- * lock is held, so that no wait ends while it reads them.
+ * processor that did not start leaves a gap, and its slot reads 0. A wait that
+ * ends between two reads of its slot may be missed or counted twice, which the
+ * next sample puts right. Under `groups_lock`.
  */
 static uint32_t psi_spin_sample(uint32_t cpus)
 {
@@ -800,17 +813,19 @@ static uint32_t psi_spin_sample(uint32_t cpus)
  * Count the time since the last change, read again how many threads are
  * ready and how many processors spun for the big lock, fold the averages
  * when it is time, and sample the groups' threads: the function of `sampler`,
- * with the big lock held. It asks for the next sample while a state of stall
+ * with interrupts off. It asks for the next sample while a state of stall
  * holds; when none does it runs once more, past the end of the averages'
  * period, so that the last stall is folded in the period it was in.
  */
 static void psi_sample(void)
 {
-    uint32_t spun = psi_spin_sample((uint32_t)smp_cpu_count()), flags;
+    uint32_t spun;
     uint64_t now;
     int held;
 
-    flags = spin_lock_irqsave(&psi_lock);
+    spin_lock(&groups_lock);
+    spun = psi_spin_sample((uint32_t)smp_cpu_count());
+    spin_lock(&psi_lock);
     spinning = spun;
     psi_update();
     now = counted_at;
@@ -824,8 +839,9 @@ static void psi_sample(void)
             bkl_timer_in(&sampler, PSI_FREQ + 1u);
         }
     }
-    spin_unlock_irqrestore(&psi_lock, flags);
+    spin_unlock(&psi_lock);
     psi_groups_sample(now, held);
+    spin_unlock(&groups_lock);
 }
 
 uint32_t psi_mem_full_avg10(void)
@@ -842,11 +858,16 @@ uint32_t psi_mem_full_avg10(void)
 void *psi_group_new(void)
 {
     struct psi_group *g = kzalloc(sizeof(*g));
+    uint32_t flags;
 
     if (g) {
+        flags = spin_lock_irqsave(&groups_lock);
+        spin_lock(&psi_lock);
         g->at = counted_at;
+        spin_unlock(&psi_lock);
         g->next = groups;
         groups = g;
+        spin_unlock_irqrestore(&groups_lock, flags);
     }
     return g;
 }
@@ -854,14 +875,15 @@ void *psi_group_new(void)
 void psi_group_free(void *state)
 {
     struct psi_group **at;
+    uint32_t flags = spin_lock_irqsave(&groups_lock);
 
-    for (at = &groups; *at; at = &(*at)->next) {
-        if (*at == state) {
-            *at = ((struct psi_group *)state)->next;
-            kfree(state);
-            return;
-        }
+    for (at = &groups; *at && *at != state; at = &(*at)->next) {
     }
+    if (*at) {
+        *at = ((struct psi_group *)state)->next;
+    }
+    spin_unlock_irqrestore(&groups_lock, flags);
+    kfree(state);
 }
 
 /** Write `n` in decimal at `*at`, moving it on. */
@@ -898,11 +920,14 @@ uint32_t psi_text(void *group, int res, char *buf)
     char *at = buf;
     int full, w;
 
-    flags = spin_lock_irqsave(&psi_lock);
+    flags = spin_lock_irqsave(g ? &groups_lock : &psi_lock);
+    if (g) {
+        spin_lock(&psi_lock);
+    }
     psi_update();
     now = counted_at;
     if (g) {
-        spin_unlock_irqrestore(&psi_lock, flags);
+        spin_unlock(&psi_lock);
         if (now > g->at) {
             psi_add(&g->avgs, g->share, g->share_of, now - g->at);
             g->at = now;
@@ -915,9 +940,7 @@ uint32_t psi_text(void *group, int res, char *buf)
         }
         sum[full] = a->total[res * 2 + full];
     }
-    if (!g) {
-        spin_unlock_irqrestore(&psi_lock, flags);
-    }
+    spin_unlock_irqrestore(g ? &groups_lock : &psi_lock, flags);
     for (full = 0; full < 2; full++) {
         psi_put_str(&at, full ? "full" : "some");
         for (w = 0; w < 3; w++) {

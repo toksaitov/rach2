@@ -25,6 +25,7 @@
 #include "../mm/usercopy.h"
 #include "../proc/process.h"
 #include "../proc/sched.h"
+#include "../proc/smp.h"
 #include "../proc/wait_queue.h"
 #include "../timer.h"
 
@@ -1564,6 +1565,7 @@ static void vshm_main(void)
     int32_t rc;
 
     arch_irq_enable();
+    bkl_enter();
     for (;;) {
         sched_service_point();
         vs = vshm_cur;
@@ -1626,6 +1628,7 @@ static void vshm_irq_main(void)
     uint32_t flags;
 
     arch_irq_enable();
+    bkl_enter();
     for (;;) {
         sched_service_point();
         (void)wq_wait_event_idle(&vshm_irq_wq, vshm_irq_woken, NULL);

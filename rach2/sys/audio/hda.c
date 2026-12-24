@@ -4567,24 +4567,22 @@ static int hda_service_asked(void *arg)
  * copies into the ring with them on (hda_service_stream). The services take
  * the stream lock only around the stream's position and period state.
  *
- * The thread gives up the big lock it starts with, as Linux's interrupt
- * threads and workers hold no global lock, and holds the stream mutex for
- * each service, so that no operation of hda_driver, each of which takes the
- * mutex, runs in the middle of one, on this processor or another; the
- * position and delay readers take the stream lock instead. As a kernel
- * thread, khda is not switched by an interrupt (`no_tick_switch`), which
- * only asks for a switch (sched_preempt), and it takes the switch asked for
- * at the service point after each service, with the mutex given back
- * (sched_service_point), as Linux's worker calls cond_resched between works
- * (kernel/workqueue.c:3290-3299). The scheduler counts the thread's time in
- * /proc/PID/schedstat.
+ * The thread takes no big lock, as Linux's interrupt threads and workers hold
+ * no global lock, and holds the stream mutex for each service, so that no
+ * operation of hda_driver, each of which takes the mutex, runs in the middle of
+ * one, on this processor or another; the position and delay readers take the
+ * stream lock instead. As a kernel thread, khda is not switched by an interrupt
+ * (`no_tick_switch`), which only asks for a switch (sched_preempt), and it
+ * takes the switch asked for at the service point after each service, with the
+ * mutex given back (sched_service_point), as Linux's worker calls cond_resched
+ * between works (kernel/workqueue.c:3290-3299). The scheduler counts the
+ * thread's time in /proc/PID/schedstat.
  */
 static void hda_service_thread(void)
 {
     uint32_t flags, wanted;
     uint64_t start, elapsed;
 
-    bkl_exit();
     arch_irq_enable();
     for (;;) {
         (void)wq_wait_event_idle(&service_wq, hda_service_asked, NULL);

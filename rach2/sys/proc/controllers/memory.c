@@ -18,6 +18,7 @@
 #include "../../timer.h"
 #include "../process.h"
 #include "../sched.h"
+#include "../smp.h"
 #include "../tgroup.h"
 #include "../wait_queue.h"
 
@@ -162,8 +163,8 @@ static void events_kick(void)
     }
 }
 
-/** Free the records of removed groups that hold no charge, with the big
- * lock held. */
+/** Free the records of removed groups that hold no charge. Each leaves the
+ * table of ids under `memcg_lock`, under which alone an id is looked up. */
 static void reap(void)
 {
     uint32_t i, flags;
@@ -340,9 +341,11 @@ static int mc_group_of(const struct process *p)
 /**
  * Tell the watchers of each memory.events and memory.events.local whose
  * counts changed since they were last told (`mark_changed`), an inotify
- * modification each, as Linux's cgroup_file_notify. With the big lock held,
- * which keeps a record's group while its watchers are told; a removed
- * group's record is passed over.
+ * modification each, as Linux's cgroup_file_notify. A record's group is held
+ * while its watchers are told, with a reference taken under `memcg_lock`, as
+ * Linux's css_tryget takes one; a group whose last reference went is passed
+ * over. With the big lock or without it, and with no lock of the
+ * controller's.
  */
 static void events_flush(void)
 {
@@ -360,7 +363,7 @@ static void events_flush(void)
             changed_list = m->changed_next;
             bits = m->changed;
             m->changed = 0;
-            group = m->group;
+            group = m->group && cgroup_get_live(m->group) ? m->group : NULL;
         }
         spin_unlock_irqrestore(&memcg_lock, flags);
         if (!m) {
@@ -371,6 +374,9 @@ static void events_flush(void)
         }
         if (group && (bits & CH_LOCAL)) {
             cgroup2_file_changed(group, local_file);
+        }
+        if (group) {
+            cgroup_put(group);
         }
     }
 }
@@ -383,9 +389,9 @@ static int notify_due(void *arg)
     return changed_list != NULL;
 }
 
-/** The thread that tells the watchers of the events that charges count
- * without the big lock, which it holds, as Linux defers cgroup_file_notify's
- * work to kernfs_notify_workfn. */
+/** The thread that tells the watchers of the events that charges count, as
+ * Linux defers cgroup_file_notify's work to kernfs_notify_workfn. It takes no
+ * big lock. */
 static void notify_main(void)
 {
     arch_irq_enable();

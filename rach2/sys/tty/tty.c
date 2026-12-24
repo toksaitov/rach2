@@ -1677,13 +1677,14 @@ static process_t *echo_thread;
 
 /** The echo thread, kconsoled: sleep until a hangup is asked for, which it
  * makes, or echo is held and output runs, then write a batch of it,
- * holding the big lock as kernel code does, with a service point after
+ * holding the big lock but while it sleeps, with a service point after
  * each batch, as Linux's worker calls cond_resched between works; the
  * wait's predicate tests output's flow and the echo held, which a hangup
  * discards, again after each. */
 static void kconsoled(void)
 {
     arch_irq_enable();
+    bkl_enter();
     for (;;) {
         (void)wq_wait_event_idle(&echo_wq, console_echo_due, NULL);
         if (console_hangup_due) {
