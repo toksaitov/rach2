@@ -1787,8 +1787,7 @@ static int rw_call_lock(const fd_entry_t *e, uint32_t free);
  * mappings lose pages past the new end (`filemap_file_truncated`), under the
  * file's lock on a type whose changes take it (`file_lock`), so that no
  * write-back of a mapped page past the new end comes between the two and no
- * fault brings one in again; the pages are cut under the big lock, taken when
- * the caller lacks it, as is inotify's report. A length that grows the file
+ * fault brings one in again. A length that grows the file
  * past the caller's RLIMIT_FSIZE is -EFBIG with SIGXFSZ, judged under the same
  * locks (`fsize_growth_refused`), and on FAT32 and exFAT under the namespace
  * lock (`size_ns_lock`); a shrink is never refused. 0 or a negative errno.
@@ -1797,7 +1796,7 @@ static long ftruncate_fd(int fd, long long length)
 {
     fd_entry_t *entry;
     struct vfs_ref file;
-    int own, ns, big = 0;
+    int own, ns;
     int rc, kill = 0;
 
     if (!current_proc) {
@@ -1839,8 +1838,7 @@ static long ftruncate_fd(int fd, long long length)
         kill = write_kill_setid(entry->ofd);
     }
     size_ns_unlock(entry->ofd, ns);
-    if (rc == 0 && own && filemap_disk_mapped(entry->ofd->vmnt, entry->ofd->ino)) {
-        big = big_take();
+    if (rc == 0 && own) {
         filemap_file_truncated(entry->ofd->vmnt, entry->ofd->ino, (uint64_t)length);
     }
     file_unlock(&file, own);
@@ -1851,7 +1849,6 @@ static long ftruncate_fd(int fd, long long length)
         }
         desc_told(entry->ofd, IN_MODIFY);
     }
-    big_give(big);
     return rc != 0 ? rc : kill;
 }
 
