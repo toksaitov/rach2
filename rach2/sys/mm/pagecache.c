@@ -41,19 +41,41 @@ static void pc_platform_unmap(uintptr_t va)
     (void)va;
 }
 
-/** Nothing to exclude: a host test has one thread. */
-static uint32_t pc_enter(int *bkl)
+/** Nothing to exclude: a host test has one thread. The interrupt flags. */
+static uint32_t pc_platform_lock(void)
 {
-    *bkl = 0;
     return 0;
 }
 
 /** Undo nothing. */
-static void pc_leave(uint32_t flags, int bkl)
+static void pc_platform_unlock(uint32_t flags)
 {
     (void)flags;
-    (void)bkl;
 }
+
+/** Copy the `size` bytes at `from` to `to`, which do not overlap. */
+static void pc_copy_bytes(void *to, const void *from, uint32_t size)
+{
+    uint32_t i;
+
+    for (i = 0; i < size; ++i) {
+        ((uint8_t *)to)[i] = ((const uint8_t *)from)[i];
+    }
+}
+
+/* Whether the caller may sleep, which a row over a model scheduler sets. */
+static int pc_host_sleeps;
+
+/** Whether a wait may sleep (`pc_host_sleeps`). */
+static int pc_may_sleep(void)
+{
+    return pc_host_sleeps;
+}
+
+/** Nothing to do between two looks at a page: a host test has no other
+ * processor that fills one. */
+static void pc_platform_relax(void)
+{}
 
 #ifndef PAGECACHE_HOST_WAIT
 /** Wake nothing: a host test without PAGECACHE_HOST_WAIT has no queue for
@@ -76,8 +98,12 @@ static unsigned long vm_dirty_bytes;
 #include "../fs/bcache.h"
 #include "../klog.h"
 #include "../lib/kirq.h"
+#include "../lib/kstring.h"
+#include "../lib/spinlock.h"
 #include "../panic.h"
 #include "../pci.h"
+#include "../proc/process.h"
+#include "../proc/sched.h"
 #include "../proc/smp.h"
 
 #define PC_PAGE_SIZE  PAGE_SIZE
@@ -101,27 +127,45 @@ static void pc_platform_unmap(uintptr_t va)
     unmap_kernel_frame(va);
 }
 
-/** Exclude every other caller as a window fault does: interrupts off, then
- * the big lock unless the thread holds it, which `*bkl` says. The interrupt
- * flags before, for `pc_leave`. */
-static uint32_t pc_enter(int *bkl)
-{
-    uint32_t flags = kirq_save();
+/* The lock over the slots, the hash, the clock and every count and mark below.
+ * It is taken with interrupts off, since a window fault comes with them off,
+ * and let go for every read, write and flush of the backing, for the failure
+ * hook and to take a frame: what a slot has under way then is kept by its pin.
+ * Under it only a translation is dropped, a frame freed and a waiter woken. */
+static struct spinlock pc_lock = SPINLOCK_INIT_NAMED("pc_lock");
 
-    *bkl = !bkl_held();
-    if (*bkl) {
-        bkl_enter();
-    }
-    return flags;
+/** Take the cache's lock: the interrupt flags before. */
+static uint32_t pc_platform_lock(void)
+{
+    return spin_lock_irqsave(&pc_lock);
 }
 
-/** Give back what `pc_enter` took. */
-static void pc_leave(uint32_t flags, int bkl)
+/** Let the cache's lock go. */
+static void pc_platform_unlock(uint32_t flags)
 {
-    if (bkl) {
-        bkl_exit();
-    }
-    kirq_restore(flags);
+    spin_unlock_irqrestore(&pc_lock, flags);
+}
+
+/** Copy the `size` bytes at `from` to `to`, which do not overlap. */
+static void pc_copy_bytes(void *to, const void *from, uint32_t size)
+{
+    k_memcpy(to, from, size);
+}
+
+/** Whether a wait may sleep: interrupts on, inside a system call, and the
+ * scheduler running, as the disk drivers ask (`ahci_can_sleep`). Asked without
+ * the cache's lock. */
+static int pc_may_sleep(void)
+{
+    return kirq_enabled() && proc_in_syscall() && sched_is_enabled();
+}
+
+/** Between two looks at a page that another processor fills: answer what the
+ * others ask of this one, which may have its interrupts off. */
+static void pc_platform_relax(void)
+{
+    smp_service();
+    arch_relax();
 }
 
 #endif
@@ -142,6 +186,33 @@ static void pc_platform_released(void)
 }
 #endif
 
+/* One caller's hold of the cache's lock, which the calls it is passed to may
+ * let go and take again: the interrupt flags to put back, and whether the
+ * caller may sleep, asked before the lock was taken. */
+struct pc_hold {
+    uint32_t flags;
+    int sleeps;
+};
+
+/** Take the cache's lock for a caller that let it go. */
+static void pc_retake(struct pc_hold *h)
+{
+    h->flags = pc_platform_lock();
+}
+
+/** Take the cache's lock for the caller whose hold is `h`. */
+static void pc_enter(struct pc_hold *h)
+{
+    h->sleeps = pc_may_sleep();
+    pc_retake(h);
+}
+
+/** Let the cache's lock go. */
+static void pc_leave(const struct pc_hold *h)
+{
+    pc_platform_unlock(h->flags);
+}
+
 /* The hash maps a page number to its slot for O(1) lookup; it is twice the
  * slot count, so PC_SLOTS must be a power of two. An entry is a slot's
  * index, PC_HASH_EMPTY, or PC_HASH_DELETED for a removed one. */
@@ -149,11 +220,13 @@ static void pc_platform_released(void)
 #define PC_HASH_EMPTY   (-1)
 #define PC_HASH_DELETED (-2)
 
-/* One slot of the cache: its backing offset, its frame, and the clock and
- * dirty state. `page` is where the backing reads and writes the bytes (the
- * kernel's address of the frame, `phys_to_virt` of it, or a static page on
- * the host); `phys` is the frame to map at the window address, 0 while the
- * slot has none. */
+/* One slot of the cache: its backing offset, its frame, and the clock and dirty
+ * state, all under `pc_lock`. The bytes of the page are read and stored under
+ * it too, but for a fill, a write of the page alone from its frame, and a
+ * program of the kernel that reaches the page through the window. `page` is
+ * where the backing reads and writes the bytes (the kernel's address of the
+ * frame, `phys_to_virt` of it, or a static page on the host); `phys` is the
+ * frame to map at the window address, 0 while the slot has none. */
 struct pc_entry {
     uint32_t disk_off;
     uintptr_t phys;
@@ -162,12 +235,22 @@ struct pc_entry {
     uint8_t dirty;    /* written since its last writeback */
     uint8_t accessed; /* touched since the clock hand last passed */
     uint8_t pinned;   /* a fill or a writeback is in flight */
-    uint8_t waited;   /* a sync passed it pinned and waits for its release */
-    uint8_t held;     /* a store (`pc_copy_in`) brought it in and copies next */
+    uint8_t filling;  /* a fill of `disk_off`: PC_FILL_POLLS or PC_FILL_SLEEPS */
+    uint8_t waited;   /* somebody met it pinned and waits for its release */
+    uint8_t mapped;   /* in the window: PC_MAP_READ or PC_MAP_WRITE, 0 for not */
+    uint32_t held;    /* stores (`pc_copy_in`) that brought it in and copy next */
     /* The pass whose write of the page failed, 0 for none: that pass's
      * other runs leave it out, and a sync's pass tries it once. */
     uint32_t failed_pass;
 };
+
+/* Whether a fill's read may sleep, which says how to wait for its end. */
+#define PC_FILL_POLLS  1u
+#define PC_FILL_SLEEPS 2u
+
+/* How a fault left the page in the window. The copies map nothing. */
+#define PC_MAP_READ  1u
+#define PC_MAP_WRITE 2u
 
 static struct pc_entry pc_slots[PC_SLOTS];
 static int32_t pc_hash[PC_HASH_SIZE];
@@ -208,8 +291,8 @@ static uint8_t pc_run_buf[PC_RUN_PAGES * PC_PAGE_SIZE] __attribute__((aligned(40
 static int pc_run_busy;
 static uint32_t pc_resident_frames; /* slots holding a frame */
 static uint32_t pc_freeable;        /* pins let go and pages cleaned */
-/* The releases of pins a sync passed (`waited`), which `pc_sync_wait` waits
- * on; it wraps. */
+/* The releases of pins somebody waits for (`waited`), which `pc_sync_wait` and
+ * a fill's waiters wait on; it wraps. */
 static volatile uint32_t pc_waited_releases;
 
 /* Whether a slot has a frame: on the host every slot has its buffer from
@@ -221,17 +304,20 @@ static volatile uint32_t pc_waited_releases;
 #endif
 
 /**
- * Give slot `e` a frame if it has none: 1 when it has one, 0 when none can
- * be had or the free frames are the reserve's.
+ * Give slot `e`, which the caller has pinned, a frame if it has none: 1 when it
+ * has one, 0 when none can be had or the free frames are the reserve's. The
+ * cache's lock, held by `h`, is let go for the allocation, whose reclaim
+ * may come back to the cache (`pc_shrink`).
  *
  * A slot's frame comes when the slot is first filled and goes when reclaim
  * takes it, so the cache has what it uses and no more. The frame is of the
  * DMA pool, since a disk's backing may give its address to the device. On
  * the host every slot has its buffer from the start.
  */
-static int pc_slot_storage(struct pc_entry *e)
+static int pc_slot_storage(struct pc_entry *e, struct pc_hold *h)
 {
 #ifdef PAGECACHE_HOSTTEST
+    (void)h;
     return e->page != 0;
 #else
     void *frame;
@@ -239,10 +325,9 @@ static int pc_slot_storage(struct pc_entry *e)
     if (e->phys) {
         return 1;
     }
-    if (!mem_may_take(0)) {
-        return 0;
-    }
-    frame = alloc_kernel_frame();
+    pc_leave(h);
+    frame = mem_may_take(0) ? alloc_kernel_frame() : NULL;
+    pc_retake(h);
     if (!frame) {
         return 0;
     }
@@ -326,6 +411,27 @@ static uint32_t pc_new_pass(void)
     return ++pc_pass;
 }
 
+/** Map the page of `e` at its window address, writable when `writable` says,
+ * unless it is so already. */
+static void pc_map(struct pc_entry *e, int writable)
+{
+    uint8_t want = writable ? PC_MAP_WRITE : PC_MAP_READ;
+
+    if (e->mapped != want) {
+        pc_platform_map(PCWIN_BASE + e->disk_off, e->phys, writable);
+        e->mapped = want;
+    }
+}
+
+/** Take the page of `e` out of the window, if a fault mapped it. */
+static void pc_unmap(struct pc_entry *e)
+{
+    if (e->mapped) {
+        pc_platform_unmap(PCWIN_BASE + e->disk_off);
+        e->mapped = 0;
+    }
+}
+
 /** Mark the page of `e` dirty and count it; a page that goes dirty at or
  * past the background threshold wakes the flusher. Interrupts may be off. */
 static void pc_mark_dirty(struct pc_entry *e)
@@ -356,8 +462,16 @@ static uint32_t pc_page_of(uint32_t disk_off)
     return disk_off / PC_PAGE_SIZE;
 }
 
+/** Whether the hash leads to slot `e`: it holds a page, or one is being read
+ * into it. */
+static int pc_hashed(const struct pc_entry *e)
+{
+    return e->valid || e->filling;
+}
+
 /**
- * Rebuild the lookup hash from the valid slots, clearing every tombstone.
+ * Rebuild the lookup hash from the slots it leads to (`pc_hashed`), clearing
+ * every tombstone.
  * The table has more entries than there are slots, so an empty one is
  * found within the table's length.
  */
@@ -371,7 +485,7 @@ static void pc_hash_rebuild(void)
     pc_tombs = 0;
 
     for (i = 0; i < PC_SLOTS; ++i) {
-        if (pc_slots[i].valid) {
+        if (pc_hashed(&pc_slots[i])) {
             uint32_t h = pc_page_of(pc_slots[i].disk_off) & (PC_HASH_SIZE - 1u);
             uint32_t probes = 0;
 
@@ -387,7 +501,8 @@ static void pc_hash_rebuild(void)
 }
 
 /**
- * The slot that caches `disk_off`'s page, or -1 on a miss.
+ * The slot that caches `disk_off`'s page or is being filled with it, or -1 on a
+ * miss.
  */
 static int32_t pc_hash_find(uint32_t disk_off)
 {
@@ -397,7 +512,7 @@ static int32_t pc_hash_find(uint32_t disk_off)
 
     while (pc_hash[h] != PC_HASH_EMPTY && probes < PC_HASH_SIZE) {
         int32_t s = pc_hash[h];
-        if (s >= 0 && pc_slots[s].valid && pc_page_of(pc_slots[s].disk_off) == page) {
+        if (s >= 0 && pc_hashed(&pc_slots[s]) && pc_page_of(pc_slots[s].disk_off) == page) {
             return s;
         }
         h = (h + 1u) & (PC_HASH_SIZE - 1u);
@@ -452,9 +567,10 @@ static void pc_hash_remove(uint32_t disk_off)
 }
 
 /**
- * Let go of the pin of `e`. When a sync passed the slot while it was pinned,
- * the release is counted and the syncs that wait for it are woken
- * (`pc_wait_release`); other releases wake nobody.
+ * Let go of the pin of `e`. When somebody met the slot pinned and waits, a
+ * sync, a caller that wants the page being read into it or one that found no
+ * slot, the release is counted and the waiters are woken (`pc_wait_release`);
+ * other releases wake nobody.
  */
 static void pc_unpin(struct pc_entry *e)
 {
@@ -464,6 +580,23 @@ static void pc_unpin(struct pc_entry *e)
         e->waited = 0;
         ++pc_waited_releases;
         pc_platform_released();
+    }
+}
+
+/** Tell the failure hook of `rc`, the error of a write or a flush, or keep it
+ * for the hook to come (`pc_on_failure`). Without the cache's lock. */
+static void pc_tell_failure(int rc)
+{
+    void (*failed)(int);
+    uint32_t flags = pc_platform_lock();
+
+    failed = pc_failed;
+    if (!failed) {
+        pc_unclaimed = rc;
+    }
+    pc_platform_unlock(flags);
+    if (failed) {
+        failed(rc);
     }
 }
 
@@ -505,8 +638,8 @@ static uint32_t pc_gather(struct pc_entry *e, struct pc_entry **run, uint32_t pa
 
 /**
  * Write the resident page of `e` back if it is dirty, with the slot pinned
- * meanwhile: 0 when it is clean or written, -1 when the slot is pinned or
- * the write fails, which leaves the page dirty.
+ * meanwhile: the pages written, 0 when it is clean, or -1 when the slot is
+ * pinned or the write fails, which leaves the page dirty.
  *
  * The dirty pages beside it on the backing go in the same write, up to
  * PC_RUN_PAGES (`pc_gather`), as Linux's writeback puts a file's contiguous
@@ -516,23 +649,23 @@ static uint32_t pc_gather(struct pc_entry *e, struct pc_entry **run, uint32_t pa
  * page is copied into `pc_run_buf` while no other writeback has it, and a
  * page alone is written from its frame.
  *
- * The pins are tested before the dirty marks, since a write in flight
- * clears the mark for its length. A system call switches processes only
- * when it yields or sleeps, and a page fault runs with interrupts off, so
- * the pins are taken before another caller can enter. The backing's write
- * may sleep with the pins held.
+ * The caller holds the cache's lock by `h`. The pins are taken, the
+ * marks cleared and the run copied in one hold of it, and it is let go for the
+ * write, which may sleep with the pins held. The pins are tested before the
+ * dirty marks, since a write in flight clears the mark for its length.
  *
- * Each page is mapped read-only and its mark cleared before it is copied
- * and written, so a store meanwhile faults and marks the page dirty again,
- * and a successful write leaves that mark set. A write that fails leaves
- * every page of the run dirty and marked as failed in `pass`, the caller's
- * from `pc_new_pass`.
+ * A page that the window shows is mapped read-only and its mark cleared before
+ * it is copied and written, so a store meanwhile, by a fault or a copy, marks
+ * the page dirty again, and a successful write leaves that mark set. A write
+ * that fails leaves every page of the run dirty and marked as failed in `pass`,
+ * the caller's from `pc_new_pass`, and the hook is told before the pins go, so
+ * that whoever waited for the write finds its failure recorded.
  */
-static int pc_writeback(struct pc_entry *e, uint32_t pass)
+static int32_t pc_writeback(struct pc_entry *e, uint32_t pass, struct pc_hold *h)
 {
     struct pc_entry *run[PC_RUN_PAGES];
     const void *from;
-    uint32_t n = 1, i;
+    uint32_t n = 1, i, at;
     int rc, copied = 0;
 
     if (e->pinned) {
@@ -548,7 +681,9 @@ static int pc_writeback(struct pc_entry *e, uint32_t pass)
     }
     for (i = 0; i < n; ++i) {
         run[i]->pinned = 1;
-        pc_platform_map(PCWIN_BASE + run[i]->disk_off, run[i]->phys, 0);
+        if (run[i]->mapped) {
+            pc_map(run[i], 0);
+        }
         pc_mark_clean(run[i]);
     }
     from = e->page;
@@ -556,36 +691,30 @@ static int pc_writeback(struct pc_entry *e, uint32_t pass)
         pc_run_busy = 1;
         copied = 1;
         for (i = 0; i < n; ++i) {
-            const uint8_t *src = (const uint8_t *)run[i]->page;
-            uint8_t *dst = pc_run_buf + i * PC_PAGE_SIZE;
-            uint32_t j;
-
-            for (j = 0; j < PC_PAGE_SIZE; ++j) {
-                dst[j] = src[j];
-            }
+            pc_copy_bytes(pc_run_buf + i * PC_PAGE_SIZE, run[i]->page, PC_PAGE_SIZE);
         }
         from = pc_run_buf;
     }
-    rc = pc_write(run[0]->disk_off, from, n);
+    at = run[0]->disk_off;
+    pc_leave(h);
+    rc = pc_write(at, from, n);
+    if (rc != 0) {
+        klog(KLOG_ERR, "pagecache",
+             "writeback failed at disk offset 0x%X, %u page(s); the pages stay dirty", at, n);
+        pc_tell_failure(rc);
+    }
+    pc_retake(h);
     pc_flush_pending = 1; /* a failed write may also have cached some sectors */
     if (copied) {
         pc_run_busy = 0;
     }
     if (rc != 0) {
-        klog(KLOG_ERR, "pagecache",
-             "writeback failed at disk offset 0x%X, %u page(s); the pages stay dirty",
-             run[0]->disk_off, n);
         for (i = 0; i < n; ++i) {
             if (!run[i]->dirty) {
                 run[i]->dirty = 1;
                 ++pc_dirty_pages;
             }
             run[i]->failed_pass = pass;
-        }
-        if (pc_failed) {
-            pc_failed(rc);
-        } else {
-            pc_unclaimed = rc;
         }
     } else {
         pc_writebacks += n;
@@ -596,7 +725,7 @@ static int pc_writeback(struct pc_entry *e, uint32_t pass)
     for (i = 0; i < n; ++i) {
         pc_unpin(run[i]);
     }
-    return rc != 0 ? -1 : 0;
+    return rc != 0 ? -1 : (int32_t)n;
 }
 
 /**
@@ -604,22 +733,23 @@ static int pc_writeback(struct pc_entry *e, uint32_t pass)
  * `pass`, and then unmap it and empty the slot, which keeps its frame.
  * Returns 0 when the slot is emptied or was empty, and -1, with the page
  * kept, when the slot is pinned or held for a store (`pc_copy_in`), the
- * writeback fails, or a store dirtied the page again during the write.
+ * writeback fails, or a store dirtied the page again or came to hold it during
+ * the write. The cache's lock, held by `h`, is let go for the write.
  *
  * The slot is emptied before its hash entry is removed, since the removal
  * may rebuild the hash from the valid slots.
  */
-static int pc_evict(uint32_t slot, uint32_t pass)
+static int pc_evict(uint32_t slot, uint32_t pass, struct pc_hold *h)
 {
     struct pc_entry *e = &pc_slots[slot];
 
     if (!e->valid) {
         return 0;
     }
-    if (e->held || pc_writeback(e, pass) != 0 || e->dirty) {
+    if (e->held || pc_writeback(e, pass, h) < 0 || e->dirty || e->held) {
         return -1;
     }
-    pc_platform_unmap(PCWIN_BASE + e->disk_off);
+    pc_unmap(e);
     e->valid = 0;
     pc_hash_remove(e->disk_off);
     ++pc_evicts;
@@ -627,43 +757,79 @@ static int pc_evict(uint32_t slot, uint32_t pass)
     return 0;
 }
 
-/**
- * A slot to fill, never a pinned one: an empty slot within the live
- * capacity that has a frame, else one a frame can be had for, else the
- * clock's victim, written back first. When no frame can be had, a resident
- * page gives way. The clock passes a slot reclaim emptied of its frame, and
- * a victim whose writeback fails is left dirty and passed, so a clean
- * victim is still found; -1 only when no victim could be emptied.
- *
- * The clock's first two sweeps pass dirty pages, the first clearing the
- * marks of use, so that a clean page not used since is taken before any
- * dirty one, and a dirty one only when the sweeps found none: a fault runs
- * with interrupts off, and a writeback there holds the processor for the
- * disk's write, as Linux's direct reclaim leaves dirty file pages
- * to the flusher (mm/vmscan.c, `shrink_folio_list`). The flusher keeps the
- * dirty pages near the background threshold (`pc_write_background`), and a
- * writer keeps them under the dirty limit (`pc_balance_dirty`).
- */
-static int32_t pc_get_slot(void)
+/** Mark that somebody waits for the pin of `e` to go, and return the count that
+ * its release moves (`pc_wait_release`). */
+static uint32_t pc_await(struct pc_entry *e)
 {
-    uint32_t i;
+    e->waited = 1;
+    return pc_waited_releases;
+}
+
+/** Sleep, with the cache's lock let go, until the count of awaited releases
+ * moves from `seen`: 0, or -1 at once for a caller that may not sleep. */
+static int pc_sleep_release(uint32_t seen, struct pc_hold *h)
+{
+    if (!h->sleeps) {
+        return -1;
+    }
+    pc_leave(h);
+#if !defined(PAGECACHE_HOSTTEST) || defined(PAGECACHE_HOST_WAIT)
+    pc_wait_release(seen);
+#else
+    (void)seen;
+#endif
+    pc_retake(h);
+    return 0;
+}
+
+/** Wait for the release of a pinned slot, one of the live capacity, whose
+ * holder may leave it empty or its page clean: 0 once one was let go, at once
+ * when none is pinned any more, or -1 for a caller that may not sleep. */
+static int pc_await_slot(struct pc_hold *h)
+{
+    uint32_t i, seen = 0;
+    int pinned = 0;
+
+    for (i = 0; i < pc_capacity; ++i) {
+        if (pc_slots[i].pinned) {
+            seen = pc_await(&pc_slots[i]);
+            pinned = 1;
+        }
+    }
+    return pinned ? pc_sleep_release(seen, h) : 0;
+}
+
+/**
+ * The clock's victim, emptied, with the page it had written back first if need
+ * be: its index, or -1 when none could be emptied, with `*pinned` saying
+ * whether a slot was passed for its pin. The clock passes a slot reclaim
+ * emptied of its frame, and a victim whose writeback fails is left dirty and
+ * passed, so a clean victim is still found. The cache's lock, held by `h`, is
+ * let go for a write.
+ *
+ * The clock's first two sweeps pass dirty pages, the first clearing the marks
+ * of use, so that a clean page not used since is taken before any dirty one,
+ * and a dirty one only when the sweeps found none: the caller waits for the
+ * disk's write, and a fault polls for it with interrupts off, as Linux's direct
+ * reclaim leaves dirty file pages to the flusher (mm/vmscan.c,
+ * `shrink_folio_list`). The flusher keeps the dirty pages near the background
+ * threshold (`pc_write_background`), and a writer keeps them under the dirty
+ * limit (`pc_balance_dirty`).
+ */
+static int32_t pc_clock_victim(int *pinned, struct pc_hold *h)
+{
     uint32_t scanned, pass = 0;
 
-    for (i = 0; i < pc_capacity; ++i) {
-        if (!pc_slots[i].valid && !pc_slots[i].pinned && PC_HAS_STORAGE(&pc_slots[i])) {
-            return (int32_t)i;
-        }
-    }
-    for (i = 0; i < pc_capacity; ++i) {
-        if (!pc_slots[i].valid && !pc_slots[i].pinned && pc_slot_storage(&pc_slots[i])) {
-            return (int32_t)i;
-        }
-    }
-
+    *pinned = 0;
     for (scanned = 0; scanned < pc_capacity * 4u; ++scanned) {
         uint32_t v = pc_clock;
+
         pc_clock = (pc_clock + 1u) % pc_capacity;
-        if (pc_slots[v].pinned || !PC_HAS_STORAGE(&pc_slots[v])) {
+        if (pc_slots[v].pinned) {
+            *pinned = 1;
+            continue;
+        }
+        if (!PC_HAS_STORAGE(&pc_slots[v])) {
             continue;
         }
         if (pc_slots[v].accessed) {
@@ -676,48 +842,101 @@ static int32_t pc_get_slot(void)
         if (pc_slots[v].dirty && pass == 0) {
             pass = pc_new_pass();
         }
-        if (pc_evict(v, pass) == 0) {
+        if (pc_evict(v, pass, h) == 0) {
             return (int32_t)v;
         }
     }
-
     return -1;
 }
 
 /**
- * Bring the page at `disk_off`, page-aligned and inside the backed size, into
- * a slot: the slot's index, or -1 when no slot can be had or the read fails,
- * which leaves nothing resident. The page is mapped read-only for a read, or
- * writable and marked dirty for a `write`; a hit that is a `write` marks it
- * dirty and maps it writable, a fault's only work on a resident page, since
- * a resident page is mapped read-only until written. Interrupts are off and
- * the caller holds the big lock, so no other caller enters until it returns.
+ * A slot to fill, empty, with a frame, and pinned for the caller, never one
+ * that was pinned: an empty slot within the live capacity that has a frame,
+ * else one a frame can be had for, else the clock's victim (`pc_clock_victim`).
+ * When no frame can be had, a resident page gives way. -1 only when no victim
+ * could be emptied; while others have every slot pinned the caller waits for
+ * one, if it may sleep. The cache's lock, held by `h`, may be let go, so that
+ * the caller looks again for the page it wants.
  */
-static int32_t pc_bring(uint32_t disk_off, int write)
+static int32_t pc_get_slot(struct pc_hold *h)
 {
-    uintptr_t page_va = PCWIN_BASE + disk_off;
-    int32_t slot;
-    struct pc_entry *e;
+    int32_t slot, empty = -1;
+    uint32_t i;
+    int pinned;
 
-    slot = pc_hash_find(disk_off);
-    if (slot >= 0) {
-        e = &pc_slots[slot];
-        e->accessed = 1;
-        if (write) {
-            pc_mark_dirty(e);
-            pc_platform_map(page_va, e->phys, 1);
+    for (i = 0; i < pc_capacity; ++i) {
+        if (pc_slots[i].valid || pc_slots[i].pinned) {
+            continue;
         }
-        return slot;
+        if (PC_HAS_STORAGE(&pc_slots[i])) {
+            pc_slots[i].pinned = 1;
+            return (int32_t)i;
+        }
+        if (empty < 0) {
+            empty = (int32_t)i;
+        }
     }
+    if (empty >= 0) {
+        pc_slots[empty].pinned = 1;
+        if (pc_slot_storage(&pc_slots[empty], h)) {
+            return empty;
+        }
+        pc_unpin(&pc_slots[empty]);
+    }
+    do {
+        slot = pc_clock_victim(&pinned, h);
+        if (slot >= 0) {
+            pc_slots[slot].pinned = 1;
+            return slot;
+        }
+    } while (pinned && pc_await_slot(h) == 0);
+    return -1;
+}
 
-    slot = pc_get_slot();
-    if (slot < 0) {
+/**
+ * Wait for the end of the fill of `e`, with the cache's lock, held by
+ * `h`, let go meanwhile: 0, for the caller to look for its page again. A
+ * caller that may sleep sleeps. One that may not, a window fault above all,
+ * looks again after a moment when the fill polls for its read, since it then
+ * ends on its own processor, and is -1 when the fill sleeps, since it may need
+ * this one.
+ */
+static int pc_await_fill(struct pc_entry *e, struct pc_hold *h)
+{
+    int polls = e->filling == PC_FILL_POLLS;
+
+    if (pc_sleep_release(pc_await(e), h) == 0) {
+        return 0;
+    }
+    if (!polls) {
         return -1;
     }
-    e = &pc_slots[slot];
-    e->pinned = 1;
+    pc_leave(h);
+    pc_platform_relax();
+    pc_retake(h);
+    return 0;
+}
+
+/**
+ * Read the page at `disk_off` into the slot `e`, empty and pinned by the
+ * caller, and let the pin go: 0, or -1 when the read fails, which leaves the
+ * slot empty. The hash leads to the slot from the start, so that whoever wants
+ * the page meanwhile waits for this read and starts none (`pc_await_fill`). The
+ * cache's lock, held by `h`, is let go for the read.
+ */
+static int pc_fill(struct pc_entry *e, uint32_t disk_off, struct pc_hold *h)
+{
+    int rc;
+
     e->disk_off = disk_off;
-    if (pc_read(disk_off, e->page) != 0) {
+    e->filling = h->sleeps ? PC_FILL_SLEEPS : PC_FILL_POLLS;
+    pc_hash_insert(disk_off, (uint32_t)(e - pc_slots));
+    pc_leave(h);
+    rc = pc_read(disk_off, e->page);
+    pc_retake(h);
+    e->filling = 0;
+    if (rc != 0) {
+        pc_hash_remove(disk_off);
         pc_unpin(e);
         return -1;
     }
@@ -725,20 +944,52 @@ static int32_t pc_bring(uint32_t disk_off, int write)
     e->dirty = 0;
     e->accessed = 1;
     e->failed_pass = 0;
-    if (write) {
-        pc_mark_dirty(e);
-    }
-    pc_hash_insert(disk_off, (uint32_t)slot);
-    pc_platform_map(page_va, e->phys, write ? 1 : 0);
     pc_unpin(e);
     ++pc_reads;
+    return 0;
+}
 
-    return slot;
+/**
+ * Bring the page at `disk_off`, page-aligned and inside the backed size, into
+ * a slot: the slot's index, or -1 when no slot can be had or the read fails,
+ * which leaves nothing resident. The caller holds the cache's lock by
+ * `h`, and holds it again at the return, the page resident; it is let go
+ * for a read, for a write of the page that gives way and for a wait for
+ * another's read of this page.
+ */
+static int32_t pc_bring(uint32_t disk_off, struct pc_hold *h)
+{
+    int32_t slot;
+
+    for (;;) {
+        slot = pc_hash_find(disk_off);
+        if (slot >= 0 && pc_slots[slot].filling) {
+            if (pc_await_fill(&pc_slots[slot], h) != 0) {
+                return -1;
+            }
+            continue;
+        }
+        if (slot >= 0) {
+            pc_slots[slot].accessed = 1;
+            return slot;
+        }
+        slot = pc_get_slot(h);
+        if (slot < 0) {
+            return -1;
+        }
+        if (pc_hash_find(disk_off) >= 0) {
+            pc_unpin(&pc_slots[slot]); /* another brought the page meanwhile */
+            continue;
+        }
+        return pc_fill(&pc_slots[slot], disk_off, h) == 0 ? slot : -1;
+    }
 }
 
 int pc_fault(uintptr_t fault_address, int write)
 {
     uintptr_t page_va = fault_address & ~(uintptr_t)(PC_PAGE_SIZE - 1u);
+    struct pc_hold h;
+    int32_t slot;
 
     if (!pc_read || page_va < PCWIN_BASE) {
         return 0;
@@ -746,7 +997,16 @@ int pc_fault(uintptr_t fault_address, int write)
     if (page_va - PCWIN_BASE >= pc_fs_size) {
         return 0;
     }
-    return pc_bring((uint32_t)(page_va - PCWIN_BASE), write) >= 0;
+    pc_enter(&h);
+    slot = pc_bring((uint32_t)(page_va - PCWIN_BASE), &h);
+    if (slot >= 0) {
+        if (write) {
+            pc_mark_dirty(&pc_slots[slot]);
+        }
+        pc_map(&pc_slots[slot], write || pc_slots[slot].mapped == PC_MAP_WRITE);
+    }
+    pc_leave(&h);
+    return slot >= 0;
 }
 
 /** Pages a store holds at once (`pc_copy_in`): a field that crosses an edge. */
@@ -756,12 +1016,11 @@ int pc_fault(uintptr_t fault_address, int write)
  * Copy `size` bytes at byte `off` of the backing, in pieces, through the
  * slots that hold them (`pc_bring`): into `to` for a read, or out of `from`
  * into the slots' frames, marked dirty, for a write; the other is NULL. Each
- * piece is brought in and copied with interrupts off and the big lock held,
- * as a window fault is served. A read goes a page at a time, so that it
- * needs one slot, as a fault does. A write's piece is at most PC_COPY_HOLD
- * pages, every one brought in, held so that no slot search takes one for
- * the next, before it copies a byte, so that a page that cannot be read or
- * given a slot leaves the piece as it was. Returns 0,
+ * piece is brought in first and then copied in one hold of the cache's lock. A
+ * read goes a page at a time, so that it needs one slot, as a fault does. A
+ * write's piece is at most PC_COPY_HOLD pages, every one brought in, held so
+ * that nobody takes one for the next, before it copies a byte, so that a page
+ * that cannot be read or given a slot leaves the piece as it was. Returns 0,
  * or -1 with no backing, for a range past the backed size, or when a page
  * cannot be read or given a slot; the pieces before it are copied.
  */
@@ -777,44 +1036,35 @@ static int pc_copy(uint32_t off, uint8_t *to, const uint8_t *from, uint32_t size
         uint32_t n = span < size ? span : size;
         uint32_t pages = (off - first + n + PC_PAGE_SIZE - 1u) / PC_PAGE_SIZE;
         int32_t slots[PC_COPY_HOLD];
-        uint32_t i, k, at;
-        int bkl, failed = 0;
-        uint32_t flags = pc_enter(&bkl);
+        uint32_t k, got, at;
+        struct pc_hold h;
 
-        for (k = 0; k < pages; ++k) {
-            slots[k] = pc_bring(first + k * PC_PAGE_SIZE, 0);
-            if (slots[k] < 0) {
-                failed = 1;
+        pc_enter(&h);
+        for (got = 0; got < pages; ++got) {
+            slots[got] = pc_bring(first + got * PC_PAGE_SIZE, &h);
+            if (slots[got] < 0) {
                 break;
             }
-            pc_slots[slots[k]].held = 1;
+            pc_slots[slots[got]].held++;
         }
-        for (i = 0; i < k; ++i) {
-            pc_slots[slots[i]].held = 0;
+        for (k = 0; k < got; ++k) {
+            pc_slots[slots[k]].held--;
         }
-        if (failed || (halted && halted())) {
-            pc_leave(flags, bkl);
+        if (got < pages || (halted && halted())) {
+            pc_leave(&h);
             return -1;
         }
         at = off - first;
         for (k = 0; k < pages; ++k) {
-            uint8_t *frame;
+            uint8_t *frame = (uint8_t *)pc_slots[slots[k]].page + at;
             uint32_t m = PC_PAGE_SIZE - at < n ? PC_PAGE_SIZE - at : n;
 
             if (from) {
-                (void)pc_bring(first + k * PC_PAGE_SIZE, 1); /* a hit: dirty, writable */
-            }
-            frame = (uint8_t *)pc_slots[slots[k]].page + at;
-            for (i = 0; i < m; ++i) {
-                if (from) {
-                    frame[i] = from[i];
-                } else {
-                    to[i] = frame[i];
-                }
-            }
-            if (from) {
+                pc_mark_dirty(&pc_slots[slots[k]]);
+                pc_copy_bytes(frame, from, m);
                 from += m;
             } else {
+                pc_copy_bytes(to, frame, m);
                 to += m;
             }
             off += m;
@@ -822,7 +1072,7 @@ static int pc_copy(uint32_t off, uint8_t *to, const uint8_t *from, uint32_t size
             n -= m;
             at = 0;
         }
-        pc_leave(flags, bkl);
+        pc_leave(&h);
     }
     return 0;
 }
@@ -850,9 +1100,12 @@ uint32_t pc_changes(void)
 
 uint32_t pc_shrink(uint32_t want, int can_write, uint32_t *written)
 {
-    uint32_t got = 0, id = pc_new_pass();
+    struct pc_hold h;
+    uint32_t got = 0, id;
     int pass;
 
+    pc_enter(&h);
+    id = pc_new_pass();
     for (pass = 0; pass < (can_write ? 2 : 1) && got < want; ++pass) {
         uint32_t i;
 
@@ -868,13 +1121,14 @@ uint32_t pc_shrink(uint32_t want, int can_write, uint32_t *written)
             if (e->valid && e->dirty) {
                 ++(*written);
             }
-            if (e->valid && pc_evict(i, id) != 0) {
+            if (e->valid && pc_evict(i, id, &h) != 0) {
                 continue;
             }
             pc_slot_release(e);
             ++got;
         }
     }
+    pc_leave(&h);
     return got;
 }
 
@@ -935,18 +1189,22 @@ void pc_set_flusher(void (*kick)(void))
  */
 static uint32_t pc_write_down(uint32_t target)
 {
-    uint32_t i, written = 0, before, pass = pc_new_pass();
+    struct pc_hold h;
+    uint32_t i, written = 0, pass;
+    int32_t wrote;
 
+    pc_enter(&h);
+    pass = pc_new_pass();
     for (i = 0; i < PC_SLOTS && pc_dirty_pages >= target; ++i) {
         struct pc_entry *e = &pc_slots[i];
 
         if (!e->valid || !e->dirty || e->pinned || e->failed_pass == pass) {
             continue;
         }
-        before = pc_writebacks;
-        (void)pc_writeback(e, pass);
-        written += pc_writebacks - before;
+        wrote = pc_writeback(e, pass, &h);
+        written += wrote > 0 ? (uint32_t)wrote : 0;
     }
+    pc_leave(&h);
     return written;
 }
 
@@ -971,32 +1229,34 @@ uint32_t pc_balance_dirty(void)
 
 /**
  * Flush the backing if a write may still be in its cache. Clear the pending
- * mark at the start, so a write that ends during the flush sets it for a
- * later pass. Each overlapping caller issues its own flush, since the one
- * in flight may fail. The big lock protects the bookkeeping and may be let
- * go inside the backing call. Returns 0, or -1 on failure, which restores
- * the mark and tells the failure hook without changing the pages' dirty
- * marks.
+ * mark at the start, so a write that ends during the flush sets it for a later
+ * pass. Each overlapping caller issues its own flush, since the one in flight
+ * may fail. The caller does not hold the cache's lock. Returns 0, or -1 on
+ * failure, which restores the mark and tells the failure hook without changing
+ * the pages' dirty marks.
  */
 static int pc_flush_backing(void)
 {
+    uint32_t flags = pc_platform_lock();
     int rc;
 
     if (!pc_flush || (!pc_flush_pending && !pc_flushing)) {
+        pc_platform_unlock(flags);
         return 0;
     }
     pc_flush_pending = 0;
     ++pc_flushing;
+    pc_platform_unlock(flags);
     rc = pc_flush();
+    flags = pc_platform_lock();
     --pc_flushing;
     if (rc != 0) {
         pc_flush_pending = 1;
+    }
+    pc_platform_unlock(flags);
+    if (rc != 0) {
         klog(KLOG_ERR, "pagecache", "flush failed (%d); the writes before it may be lost", rc);
-        if (pc_failed) {
-            pc_failed(rc);
-        } else {
-            pc_unclaimed = rc;
-        }
+        pc_tell_failure(rc);
         return -1;
     }
     return 0;
@@ -1015,21 +1275,25 @@ static int pc_flush_backing(void)
  */
 int pc_sync(void)
 {
-    uint32_t i, pass = pc_new_pass();
+    struct pc_hold h;
+    uint32_t i, pass;
     int result = 0;
 
+    pc_enter(&h);
+    pass = pc_new_pass();
     for (i = 0; i < PC_SLOTS; ++i) {
         struct pc_entry *e = &pc_slots[i];
         if (!e->valid || e->failed_pass == pass) {
             continue;
         }
         if (e->pinned) {
-            e->waited = 1;
+            (void)pc_await(e);
             result |= PC_SYNC_BUSY;
-        } else if (pc_writeback(e, pass) != 0) {
+        } else if (pc_writeback(e, pass, &h) < 0) {
             result |= PC_SYNC_FAILED;
         }
     }
+    pc_leave(&h);
     if (pc_flush_backing() != 0) {
         result |= PC_SYNC_FAILED;
     }
@@ -1038,10 +1302,16 @@ int pc_sync(void)
 
 void pc_on_failure(void (*failed)(int rc))
 {
+    uint32_t flags = pc_platform_lock();
+    int unclaimed = failed ? pc_unclaimed : 0;
+
     pc_failed = failed;
-    if (failed && pc_unclaimed != 0) {
-        failed(pc_unclaimed);
+    if (failed) {
         pc_unclaimed = 0;
+    }
+    pc_platform_unlock(flags);
+    if (unclaimed != 0) {
+        failed(unclaimed);
     }
 }
 
@@ -1051,11 +1321,11 @@ void pc_on_failure(void (*failed)(int rc))
  * file system's last partial page is a full page there. */
 void pc_set_backing(pc_read_fn read, pc_write_fn write, pc_flush_fn flush, uint32_t fs_size)
 {
-    uint32_t i;
+    uint32_t i, flags = pc_platform_lock();
 
     for (i = 0; i < PC_SLOTS; ++i) {
         if (pc_slots[i].valid) {
-            pc_platform_unmap(PCWIN_BASE + pc_slots[i].disk_off);
+            pc_unmap(&pc_slots[i]);
             pc_slots[i].valid = 0;
             pc_slots[i].dirty = 0;
             pc_slots[i].accessed = 0;
@@ -1075,14 +1345,17 @@ void pc_set_backing(pc_read_fn read, pc_write_fn write, pc_flush_fn flush, uint3
         fs_size = pc_window_span;
     }
     pc_fs_size = (fs_size + (PC_PAGE_SIZE - 1u)) & ~(PC_PAGE_SIZE - 1u);
+    pc_platform_unlock(flags);
 }
 
 int pc_set_capacity(uint32_t slots)
 {
-    uint32_t i, pass = pc_new_pass();
-    uint32_t stuck = 0;
+    struct pc_hold h;
+    uint32_t i, pass, stuck = 0;
     int rc = 0;
 
+    pc_enter(&h);
+    pass = pc_new_pass();
     if (slots < 1u) {
         slots = 1u;
     }
@@ -1090,7 +1363,7 @@ int pc_set_capacity(uint32_t slots)
         slots = PC_SLOTS;
     }
     for (i = slots; i < PC_SLOTS; ++i) {
-        if (pc_slots[i].valid && pc_evict(i, pass) != 0) {
+        if (pc_slots[i].valid && pc_evict(i, pass, &h) != 0) {
             stuck = i + 1;
             rc = -1;
         }
@@ -1100,6 +1373,7 @@ int pc_set_capacity(uint32_t slots)
     }
     pc_capacity = slots;
     pc_clock = 0;
+    pc_leave(&h);
     return rc;
 }
 
@@ -1138,6 +1412,8 @@ void init_pagecache(void)
         pc_slots[i].dirty = 0;
         pc_slots[i].accessed = 0;
         pc_slots[i].pinned = 0;
+        pc_slots[i].filling = 0;
+        pc_slots[i].mapped = 0;
         pc_slots[i].waited = 0;
         pc_slots[i].held = 0;
         pc_slots[i].failed_pass = 0;
@@ -1232,6 +1508,8 @@ void init_pagecache(void)
         pc_slots[i].dirty = 0;
         pc_slots[i].accessed = 0;
         pc_slots[i].pinned = 0;
+        pc_slots[i].filling = 0;
+        pc_slots[i].mapped = 0;
         pc_slots[i].waited = 0;
         pc_slots[i].held = 0;
         pc_slots[i].failed_pass = 0;

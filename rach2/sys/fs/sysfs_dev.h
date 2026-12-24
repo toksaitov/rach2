@@ -27,7 +27,7 @@
  * `subsystem` link it lacks, and a backlight and the clock their `uevent`,
  * by which udev's enumerator and libudev tell the subsystem of a device.
  * A pass also runs in the caller on `sysfs_dev_sync`. Passes run one at a time,
- * under a mutex, and need no big lock.
+ * under a mutex.
  */
 
 /** Make the first pass and start kueventd. Once, at boot, after the drivers

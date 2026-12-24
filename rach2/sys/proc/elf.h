@@ -224,15 +224,10 @@ struct vm_file; /* mm/vm.h */
  * Byte-range reader for the segment loader: copy `count` bytes from source
  * offset `off` into `dst`. Returns the bytes copied, fewer than `count` only
  * at the end of the file, or a negative value when the read failed. execve
- * reads through the VFS, and the boot from a KRFFS file or through the
- * root's mount (kernel.c), so the file is never read into one buffer.
+ * and the boot (kernel.c) read through the VFS, so the file is never read into
+ * one buffer.
  */
 typedef int (*elf_read_fn)(void *ctx, void *dst, uint32_t count, uint32_t off);
-
-/** The context of a reader of a program on the KRFFS root: its name. */
-struct exec_krffs_ctx {
-    const char *name;
-};
 
 /* Maximum PT_LOAD segments recorded per image. */
 #define ELF_MAX_SEGS 8

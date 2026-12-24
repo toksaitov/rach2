@@ -938,10 +938,9 @@ int sysfs_net_slot(int slot, char *name);
 int sysfs_net_pci_key(int index);
 
 /** The disk nodes' part, in procfs.c, each node known by its index in
- * devfs's table, which is one node's for good (`devfs_disk_row`). None of it
- * needs the big lock. The node named by the `len` bytes at `name`, a whole
- * disk's when `disk` is -1 and else a partition of the disk whose node is
- * `disk`, or -1. */
+ * devfs's table, which is one node's for good (`devfs_disk_row`). The node
+ * named by the `len` bytes at `name`, a whole disk's when `disk` is -1 and else
+ * a partition of the disk whose node is `disk`, or -1. */
 int sysfs_block_find(const char *name, int len, int disk);
 
 /** The node of the numbers MAJOR:MINOR the `len` bytes at `name` give, or

@@ -27,11 +27,9 @@ struct vfs_name {
  *
  * A list's links and the `refs` of the records on it are under its lock, a
  * spinlock taken with interrupts off and held only while they change or
- * the list is searched, so that an open or the last close of an ext2 file
- * makes or ends its record without the big lock, and those in different
- * directories do not wait for each other. A record's directory, leaf and
- * `deleted` change under the locks of the list it leaves and the one it goes
- * to, as a rename on ext2 changes them without the big lock, and are read
+ * the list is searched, so that opens and last closes in different directories
+ * do not wait for each other. A record's directory, leaf and `deleted` change
+ * under the locks of the list it leaves and the one it goes to, and are read
  * under its list's (`name_lock`, `name_read`); its mount stays.
  */
 struct name_list {
@@ -564,20 +562,4 @@ void vfs_name_exchange(struct vfs_mount *mnt, void *from, const char *old, void 
     dirs_unlock(from, to, flags);
     names_left(mnt, from, out);
     names_left(mnt, to, back);
-}
-
-void vfs_name_repoint(struct vfs_mount *mnt, const void *from, void *to)
-{
-    struct vfs_name *name, *next;
-    uint32_t flags = dirs_lock(from, to);
-
-    for (name = name_list(from)->first; name; name = next) {
-        next = name->next;
-        if (name->parent.mnt == mnt && name->parent.node == from) {
-            name_list_remove(name);
-            name->parent.node = to;
-            name_list_add(name);
-        }
-    }
-    dirs_unlock(from, to, flags);
 }

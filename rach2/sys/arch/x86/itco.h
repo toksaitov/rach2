@@ -2,7 +2,7 @@
 #ifndef _ITCO_H_
 #define _ITCO_H_
 
-/** Probe once after board_init and paging, under the big lock. Register
+/** Probe once after board_init and paging, in the boot's thread. Register
  * /dev/watchdog only when the chipset and its registers answer: halted, or
  * running for the kernel to feed when firmware left it so or the line has
  * `rach2.itco.arm`. A timer feeds it then until a program opens the device,
@@ -16,7 +16,7 @@ void itco_init(void);
  * watchdog was registered or the thread runs. */
 void itco_thread_start(void);
 
-/** Halt a registered watchdog for an orderly stop, under the big lock. */
+/** Halt a registered watchdog for an orderly stop. */
 void itco_shutdown(void);
 
 #endif

@@ -74,10 +74,6 @@ int loop_detach(int index);
  * for each open on a type with a `handle_node`. */
 int loop_backs(struct vfs_mount *mnt, void *node);
 
-/** Follow a node the file system moved, for `vfs_repoint`, which owns that
- * sweep. */
-void loop_repoint(struct vfs_mount *mnt, const void *from, void *to);
-
 /**
  * Take down every loop device standing on `device`, which has gone: nothing
  * can reach its file again, so the loop device is marked `BLOCK_GONE` with
@@ -121,7 +117,8 @@ int loop_counts(int index, uint64_t *sectors, struct block_stats *stats);
  * N PATH`, `attach - PATH` for the first free device, either with `ro`
  * before the number, or `detach N`. PATH is absolute. Answers what
  * `loop_attach` or `loop_detach` answers, or `EINVAL` for a line that is not
- * a command.
+ * a command. Called without the big lock, which it takes for the attachment or
+ * the detachment.
  */
 int loop_control_write(const char *buffer, uint32_t count);
 
@@ -182,7 +179,8 @@ int loop_attach_file(int index, const struct open_file *ofd, const char *path, i
 int32_t loop_ioctl(int index, int privileged, uint32_t request, uintptr_t arg);
 
 /** LOOP_CTL_GET_FREE, LOOP_CTL_ADD and LOOP_CTL_REMOVE on /dev/loop-control;
- * `ENOTTY` for another request. */
+ * `ENOTTY` for another request. A device it gives as free may be taken before
+ * the caller attaches a file to it, as on Linux. Needs no big lock. */
 int32_t loop_control_ioctl(uint32_t request, uintptr_t arg);
 
 /** A description of device `index`'s node was opened, or its last

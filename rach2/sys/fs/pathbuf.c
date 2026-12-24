@@ -225,26 +225,6 @@ int path_buf_cwd_retake(const char *path)
     return 0;
 }
 
-int path_bufs_hold(const struct vfs_mount *mnt, const void *node)
-{
-    uint32_t flags = tasklist_read_lock();
-    const process_t *pr;
-    int i, held = 0;
-
-    proc_for_each(pr)
-    {
-        for (i = 0; pr->paths_on_mounts && i < PATH_BUFS && !held; i++) {
-            held = pr->path_mount[i] && pr->path_node[i] == node &&
-                   vfs_mount_base(pr->path_mount[i]) == vfs_mount_base(mnt);
-        }
-        if (held) {
-            break;
-        }
-    }
-    tasklist_read_unlock(flags);
-    return held;
-}
-
 void path_buf_set_mount(char *buf, struct vfs_mount *mnt)
 {
     path_buf_set_dir(buf, mnt, NULL, NULL);

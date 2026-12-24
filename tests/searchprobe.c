@@ -72,7 +72,7 @@
  * After the denied child the parent checks that nothing the child tried was
  * done: the created names absent, the removed ones present, the chmod'd
  * file's mode unchanged. That catches a refusal reported after the work was
- * done, as an unchecked `krffs_create` under a checked `open` would be. Each
+ * done, as a file made before its directory's modes are asked would be. Each
  * rename has a source of its own, so that an absent destination cannot mean
  * that an earlier case took the source away. linkat has no such check: the
  * file system has no hard links, so the link could not have been made, and

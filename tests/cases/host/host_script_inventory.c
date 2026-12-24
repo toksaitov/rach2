@@ -4,8 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-static const char *kernel[] = {"chown",     "krffs_open", "krffs_root_lock", "krffs_stat",
-                               "pagecache", "kstack",     "endothers",       NULL};
+static const char *kernel[] = {"chown", "krffs_open", "pagecache", "kstack", "endothers", NULL};
 
 static const char *image[] = {"mkext2_overlay", "krffs_tools",      "install_accounts",
                               "tooling_image",  "collection_tools", NULL};

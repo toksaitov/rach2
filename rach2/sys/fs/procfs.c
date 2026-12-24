@@ -59,6 +59,7 @@
 #include "file.h"
 #include "devfs.h"
 #include "krffs.h"
+#include "krffsmount.h"
 #include "../usb/core.h"
 #include "../pci.h"
 #include "../audio/audio_proc.h"
@@ -373,10 +374,10 @@ struct procfs_file {
 };
 
 /* The operations of a file of /proc or /sys run without the big lock: the read
- * makes its text under the record's lock and takes the big lock itself for a
- * text that needs it (`procfs_text_big`), the poll reads words, and the write
- * takes the locks of what it changes, and the big lock itself for the few
- * attributes of /sys that need it (`sysattr_store_big`). */
+ * makes its text under the record's lock, the poll reads words, and the write
+ * takes the locks of what it changes. An attribute that a driver registered
+ * takes the big lock itself unless it is marked (`sysfs_node_show`,
+ * `sysfs_node_store`). */
 #define PROC_FREE                                                                  \
     (FILE_OPS_READS_UNLOCKED | FILE_OPS_WRITES_UNLOCKED | FILE_OPS_POLL_UNLOCKED | \
      FILE_OPS_ENDS_UNLOCKED)
@@ -1391,44 +1392,10 @@ int procfs_exe_file(int pid, struct vfs_ref *out, struct vfs_name **entry, int u
     return rc;
 }
 
-/** The node of the program's file `ofd` describes when that is a file of
- * the KRFFS root, whose node has a path of its own; NULL otherwise. */
-static krffs_node_t *exe_root_node(const struct open_file *ofd)
-{
-    if (!ofd || ofd->vmnt != vfs_root_mount() || ofd->vmnt->type != &vfs_krffs_type ||
-        ofd->vnode == krffs_fs->node) {
-        return NULL;
-    }
-    return ofd->vnode;
-}
-
-/** The present path of `node`, a file of the KRFFS root that has a name, in
- * a buffer from the heap the caller frees; NULL when no path resolves back
- * to it, or the heap has no room, and NULL with `*err` -EIO when a read
- * that the path or its walk back needs fails. */
-static char *exe_present_path(krffs_node_t *node, int *err)
-{
-    char *path = kmalloc(VFS_PATH_MAX);
-    int rc;
-
-    if (!path) {
-        return NULL;
-    }
-    rc = krffs_node_path(node, path, VFS_PATH_MAX);
-    if (rc == 0 && krffs_resolve_err(path, &rc) == node) {
-        return path;
-    }
-    if (rc == -EIO) {
-        *err = -EIO;
-    }
-    kfree(path);
-    return NULL;
-}
-
-/** Take the big lock to read the path or the attributes of a node of the
- * mount `mnt`, or of the KRFFS root for NULL, unless the caller holds it or
- * the type reads both under locks of its own (`reads_unlocked`), as ext2.
- * Returns whether it was taken, for `path_unlock`. */
+/** Take the big lock to read the path or the attributes of a node of the mount
+ * `mnt`, or of none for NULL, unless the caller holds it or the type reads both
+ * under locks of its own (`reads_unlocked`). Returns whether it was taken, for
+ * `path_unlock`. */
 static int path_lock(const struct vfs_mount *mnt)
 {
     if (bkl_held() || (mnt && vfs_mount_base(mnt)->type->reads_unlocked)) {
@@ -1532,13 +1499,11 @@ static void exe_relative(char *path)
  * (`path_ns_lock`), and those of a type whose names need it the big lock
  * (`path_lock`).
  * The description is released before the reader's root is read.
- * NULL with `*err` -EIO when a header or a path of the KRFFS root, or the
- * path, the held name's path or the attributes of another type, cannot be
- * read, which the reader answers, never a recorded name in its place;
- * `*err` is 0 otherwise. */
+ * NULL with `*err` -EIO when the path, the held name's path or the attributes
+ * cannot be read, which the reader answers, never a recorded name in its
+ * place; `*err` is 0 otherwise. */
 static char *exe_file_path(struct open_file *file, int *deleted, int *err)
 {
-    krffs_node_t *node;
     struct vfs_stat st;
     char *path = NULL;
     int rc, lock_mount, big;
@@ -1551,18 +1516,7 @@ static char *exe_file_path(struct open_file *file, int *deleted, int *err)
     fd_ofd_ref(file);
     big = path_lock(file->vmnt);
     lock_mount = path_ns_lock(file->vmnt, file->name != NULL);
-    node = exe_root_node(file);
-    if (node) {
-        krffs_node_t head;
-
-        if (krffs_node_head(node, &head) != 0) {
-            *err = -EIO;
-        } else if (head.name[0] == '\0') {
-            *deleted = 1;
-        } else {
-            path = exe_present_path(node, err);
-        }
-    } else if (file->name) {
+    if (file->name) {
         *deleted = vfs_name_deleted(file->name);
         path = kmalloc(VFS_PATH_MAX);
         if (path &&
@@ -4141,28 +4095,6 @@ static void opened_target(struct procfs_text *t, const struct open_file *file)
     kfree(path);
 }
 
-/** Append the path of the live KRFFS node `node` to `t`, or "/" for one that
- * its path does not lead to (`procfs_file_target`). */
-static void krffs_target(struct procfs_text *t, krffs_node_t *node)
-{
-    char *path = kmalloc(VFS_PATH_MAX);
-    int rc;
-
-    if (!path) {
-        t->nomem = 1;
-        return;
-    }
-    rc = krffs_node_path(node, path, VFS_PATH_MAX);
-    if (rc == 0 && krffs_resolve_err(path, &rc) == node) {
-        ap_str(t, path);
-    } else if (rc == -EIO) {
-        t->err = -EIO;
-    } else {
-        ap_ch(t, '/');
-    }
-    kfree(path);
-}
-
 /** Append the present path of the file or directory of `file`, of a mount or
  * NULL, to `t`, or what stands for it (`procfs_file_target`). */
 static void vfs_target(struct procfs_text *t, struct open_file *file)
@@ -4196,17 +4128,13 @@ static void vfs_target(struct procfs_text *t, struct open_file *file)
 
 /**
  * Append the /proc/<pid>/fd/<fd> target of a file or directory descriptor to
- * `t`: the absolute path of a KRFFS node, "/memfd:NAME (deleted)" for a memfd
- * and "/secretmem (deleted)" for a file of memfd_secret as Linux shows them,
- * the present path of a node of another type, and "/" for the root directory, a
- * stale descriptor or a path the heap had no room to record. A KRFFS path is
- * rebuilt, in a heap buffer of VFS_PATH_MAX bytes, only from a node still live
- * and reachable, since the node of a stale descriptor, unlinked or relocated,
- * may be on the free list; a heap with no room for the buffer sets `t`'s
- * `nomem`. A header or a path that cannot be read sets `t`'s `err` to -EIO,
- * which the reader answers in place of "/" or a recorded path.
+ * `t`: "/memfd:NAME (deleted)" for a memfd and "/secretmem (deleted)" for a
+ * file of memfd_secret as Linux shows them, the present path of any other, and
+ * "/" for a path the heap had no room to record. A path that cannot be read
+ * sets `t`'s `err` to -EIO, which the reader answers in place of "/" or a
+ * recorded path.
  *
- * The present path of a node of a mounted type is what Linux's `d_path` gives:
+ * The present path of a node is what Linux's `d_path` gives:
  * the entry the file was opened by as renames have moved it, or a directory's
  * path as the type rebuilds it, from the reader's root, with " (deleted)" once
  * the entry is gone (`exe_file_path`). A type that keeps neither gives the path
@@ -4216,20 +4144,13 @@ static void vfs_target(struct procfs_text *t, struct open_file *file)
 static void procfs_file_target(struct procfs_text *t, const fd_entry_t *e)
 {
     struct open_file *file = e->ofd;
-    krffs_node_t head;
     int big;
 
-    if (queue_target(t, e) || (!e->node && memfd_target(t, e))) {
+    if (queue_target(t, e) || memfd_target(t, e)) {
         return;
     }
-    big = path_lock(e->node || !file ? NULL : file->vmnt);
-    if (e->node && krffs_node_head(e->node, &head) != 0) {
-        t->err = -EIO;
-    } else if (e->node && head.type == KRFFS_RESERVED_NODE) {
-        krffs_target(t, e->node);
-    } else {
-        vfs_target(t, file);
-    }
+    big = path_lock(file ? file->vmnt : NULL);
+    vfs_target(t, file);
     path_unlock(big);
 }
 
@@ -9292,6 +9213,7 @@ static int32_t khugepaged_store(int attr, char *text, uint32_t count)
 static int procfs_gen_sysattr(struct procfs_text *t, int node, int attr)
 {
     rtc_time_t now;
+    int64_t alarm;
 
     if (!sysfs_attr(node, attr)) {
         return -ENOENT;
@@ -9348,8 +9270,9 @@ static int procfs_gen_sysattr(struct procfs_text *t, int node, int attr)
         return t->len;
     }
     if (attr == 5) {
-        if (devfs_rtc_wakealarm() >= 0) {
-            ap_u32(t, (uint32_t)devfs_rtc_wakealarm());
+        alarm = devfs_rtc_wakealarm();
+        if (alarm >= 0) {
+            ap_u32(t, (uint32_t)alarm);
             ap_ch(t, '\n');
         }
         return t->len;
@@ -9976,20 +9899,6 @@ static int procfs_gen_regattr(struct procfs_text *t, int handle)
         }
         want = got;
     }
-}
-
-/**
- * Whether the text of the /sys file `attr` of the node `node` is made under
- * the big lock: the wake alarm of the clock, a word beside a record. One a
- * driver registered takes it itself (`sysfs_node_show`). The others are words
- * and constants, or have a lock of their own: the disks, the PCI functions, the
- * radio switches, the backlights and the clock's registers a spinlock, a USB
- * device its mutex, a radio its section of RCU; an interface is held
- * (`netdev_index_get`).
- */
-static int sysfs_text_big(int node, int attr)
-{
-    return node == SYSFS_RTC0 && attr == 5;
 }
 
 /**
@@ -10946,7 +10855,6 @@ static int procfs_open_mem(const struct vpath *vp, int pid, int flags)
     f->mm = mm;
     e = fd_slot(current_proc->fds, fd);
     e->type = FD_TYPE_PROC;
-    e->node = NULL;
     e->sock = NULL;
     e->ops = &procfs_mem_ops;
     e->priv = f;
@@ -10962,12 +10870,6 @@ static int procfs_open_mem(const struct vpath *vp, int pid, int flags)
     return fd;
 }
 
-/**
- * Render /proc/audio, whose text `audio_proc_text` writes from one snapshot:
- * its length, or -1 with `nomem` set when the heap has no room. The text
- * published is as long as the pass that wrote it said, and a pass that
- * needed more room than the snapshot's first measure runs again with it.
- */
 /**
  * Render the file of /proc/asound numbered `file` (audio/asound.h): the
  * cards, a card's id, or one of the HDMI card's ELD files. -ENOENT for a
@@ -10994,6 +10896,12 @@ static int procfs_gen_asound(struct procfs_text *t, int file)
     return t->len;
 }
 
+/**
+ * Render /proc/audio, whose text `audio_proc_text` writes from one snapshot:
+ * its length, or -1 with `nomem` set when the heap has no room. The text
+ * published is as long as the pass that wrote it said, and a pass that
+ * needed more room than the snapshot's first measure runs again with it.
+ */
 static int procfs_gen_audio(struct procfs_text *t)
 {
     static struct mutex report = PROCFS_MUTEX("audio_report");
@@ -11851,7 +11759,6 @@ static int procfs_open_idmap(const struct vpath *vp, int file, int pid, int flag
     }
     e = fd_slot(current_proc->fds, fd);
     e->type = FD_TYPE_PROC;
-    e->node = NULL;
     e->sock = NULL;
     e->ops = file == SYNTH_PROC_COMM        ? &procfs_comm_ops
              : file == SYNTH_PROC_SCHED     ? &procfs_sched_ops
@@ -11911,7 +11818,6 @@ static int procfs_open_oom(const struct vpath *vp, int pid, int flags)
     }
     e = fd_slot(current_proc->fds, fd);
     e->type = FD_TYPE_PROC;
-    e->node = NULL;
     e->sock = NULL;
     e->ops = &procfs_oom_ops;
     e->priv = f;
@@ -13212,11 +13118,8 @@ static int32_t procfs_sysattr_read(fd_entry_t *e, char __user *buf, uint32_t cou
     uint32_t off = e->ofd->offset > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)e->ofd->offset;
     struct procfs_text t;
     uint32_t n = 0;
-    int len, big = sysfs_text_big(f->origin_task >> 8, f->origin_task & 255) && !bkl_held();
+    int len;
 
-    if (big) {
-        bkl_enter();
-    }
     procfs_text_init(&t);
     len = f->origin_task >> 8 == SYSFS_BACKLIGHT
               ? procfs_gen_backlight(&t, f->origin_pid, f->origin_task & 255)
@@ -13225,9 +13128,6 @@ static int32_t procfs_sysattr_read(fd_entry_t *e, char __user *buf, uint32_t cou
           : f->origin_task >> 8 == SYSFS_REG
               ? procfs_gen_regattr(&t, f->origin_pid)
               : procfs_gen_sysattr(&t, f->origin_task >> 8, f->origin_task & 255);
-    if (big) {
-        bkl_exit();
-    }
     if (len < 0 || t.nomem) {
         kfree(t.buf);
         return len < 0 ? len : -ENOMEM;
@@ -13435,16 +13335,6 @@ static int32_t procfs_sysattr_store(const struct procfs_file *f, char *text, uin
     return rc != 0 ? rc : (int32_t)count;
 }
 
-/** Whether the store of an attribute of the /sys directory `node` runs under
- * the big lock: a radio switch's and the clock's alarm. The others are words,
- * or have a lock of their own, as the table of the disks, which a disk's
- * uevent reads; one a driver registered takes the big lock itself unless it
- * is marked (`sysfs_node_store`). */
-static int sysattr_store_big(int node)
-{
-    return node == SYSFS_RFKILL || node == SYSFS_RTC0;
-}
-
 /**
  * Write a writable /sys attribute, as Linux's kernfs writes a sysfs file:
  * the first PAGE_SIZE bytes at most of the `count` at `buf` go to the
@@ -13460,7 +13350,6 @@ static int32_t procfs_sysattr_write(fd_entry_t *e, const char __user *buf, uint3
     const struct procfs_file *f = (const struct procfs_file *)e->priv;
     char *text;
     int32_t rc;
-    int big;
 
     if (count == 0) {
         return 0;
@@ -13476,14 +13365,7 @@ static int32_t procfs_sysattr_write(fd_entry_t *e, const char __user *buf, uint3
         rc = -EFAULT;
     } else {
         text[count] = '\0';
-        big = sysattr_store_big(f->origin_task >> 8) && !bkl_held();
-        if (big) {
-            bkl_enter();
-        }
         rc = procfs_sysattr_store(f, text, count);
-        if (big) {
-            bkl_exit();
-        }
     }
     kfree(text);
     if (rc > 0) {
@@ -13536,7 +13418,6 @@ static int procfs_open_sysattr(int node, int key, int attr, int flags)
     }
     e = fd_slot(current_proc->fds, fd);
     e->type = FD_TYPE_PROC;
-    e->node = NULL;
     e->sock = NULL;
     e->ops = &procfs_sysattr_ops;
     e->priv = f;
@@ -13597,7 +13478,7 @@ static const struct file_ops procfs_acpicall_ops = {procfs_acpicall_read,
                                                     procfs_close,
                                                     NULL,
                                                     NULL,
-                                                    FILE_OPS_ENDS_UNLOCKED};
+                                                    PROC_FREE};
 
 /* The bytes a write open of an ELD file takes, as Linux's
  * snd_info_text_entry_write takes at most 16 KiB. */
@@ -13715,7 +13596,6 @@ static int procfs_open_asound(int file, int flags)
     }
     e = fd_slot(current_proc->fds, fd);
     e->type = FD_TYPE_PROC;
-    e->node = NULL;
     e->sock = NULL;
     e->ops = &procfs_asound_ops;
     e->priv = f;
@@ -13757,7 +13637,6 @@ static int procfs_open_acpicall(int flags)
     }
     e = fd_slot(current_proc->fds, fd);
     e->type = FD_TYPE_PROC;
-    e->node = NULL;
     e->sock = NULL;
     e->ops = &procfs_acpicall_ops;
     e->priv = f;
@@ -13893,7 +13772,6 @@ static int procfs_open_irq(const struct vpath *vp, int flags)
     }
     e = fd_slot(current_proc->fds, fd);
     e->type = FD_TYPE_PROC;
-    e->node = NULL;
     e->sock = NULL;
     e->ops = &procfs_irq_ops;
     e->priv = f;
@@ -13952,7 +13830,6 @@ static int procfs_open_sysctl(int entry, int flags)
     }
     e = fd_slot(current_proc->fds, fd);
     e->type = FD_TYPE_PROC;
-    e->node = NULL;
     e->sock = NULL;
     e->ops = &procfs_sysctl_ops;
     e->priv = f;
@@ -14341,43 +14218,10 @@ static int procfs_plain_row(int kind)
 }
 
 /**
- * Whether the text of the file `vp` is made under the big lock: a /sys file by
- * `sysfs_text_big`. The files of the whole system in `procfs_plain` need none.
- * Those of /proc/net are copied under the network's locks, a radio's counts in
- * a section of RCU, those of System V IPC, of /proc/bus/input, of the swap
- * areas and of the sound cards under locks of their own. The files of a process
- * are made with the process held, under its own locks, a descriptor's with what
- * it names held, and the lock checker's under the checker's.
- */
-static int procfs_text_big(const struct vpath *vp)
-{
-    if (procfs_plain_row(vp->kind) >= 0) {
-        return 0;
-    }
-    switch (vp->kind) {
-    case VNODE_PROC_CMDLINE:
-    case VNODE_PROC_VERSION:
-    case VNODE_PROC_LOCKDEP:
-    case VNODE_PROC_LOCKDEP_STATS:
-    case VNODE_PROC_BUS_INPUT:
-    case VNODE_PROC_AUDIO:
-    case VNODE_PROC_ASOUND:
-    case VNODE_PROC_SYSVIPC:
-    case VNODE_PROC_SWAPS:
-    case VNODE_PROC_NET_TCP:
-    case VNODE_PROC_NET_FILE:
-    case VNODE_PROC_SYS_FILE:
-        return 0;
-    case VNODE_SYS_FILE:
-        return sysfs_text_big(vp->sysent, vp->procfile);
-    default:
-        return !procfs_needs_pid(vp->kind);
-    }
-}
-
-/**
  * Write into `t` the text of the /proc or /sys file `vp` names, the process
- * or thread `pid` as `procfs_resolve_id` gave it for a file of a process.
+ * or thread `pid` as `procfs_resolve_id` gave it for a file of a process. The
+ * big lock is not held: what a text is made of are words, or has a lock of its
+ * own, and a process is held.
  * `*key` gets what the descriptor's `origin_pid` keeps when it is not `pid`:
  * the entry of a /proc/sys file, or the key of a /sys file. Returns the
  * text's length, -EOVERFLOW for a /proc/disk past its bound, or a negative
@@ -14432,18 +14276,14 @@ static int procfs_gen_text(struct procfs_text *t, const struct vpath *vp, int pi
  * Render the file `vp` names into `t`, as `procfs_gen_text` does, which this
  * starts, or a table of mounts for its `view`: its length, with the text in
  * `t->buf` for the caller to free, or a negative error with nothing to free,
- * -ENOMEM when the heap ran out. It takes the big lock for a text
- * `procfs_text_big` names, and for a table of mounts the lock of their tree.
+ * -ENOMEM when the heap ran out. It takes the lock of the mounts' tree for a
+ * table of mounts.
  */
 static int procfs_render(struct procfs_text *t, const struct vpath *vp, int pid, int *key,
                          const struct mount_view *view)
 {
-    int big = !view && procfs_text_big(vp) && !bkl_held();
     int len;
 
-    if (big) {
-        bkl_enter();
-    }
     procfs_text_init(t);
     if (view) {
         vfs_tree_lock();
@@ -14453,9 +14293,6 @@ static int procfs_render(struct procfs_text *t, const struct vpath *vp, int pid,
         vfs_tree_unlock();
     } else {
         len = procfs_gen_text(t, vp, pid, key);
-    }
-    if (big) {
-        bkl_exit();
     }
     /* -1 from a generator that ran out of heap is not -EPERM. */
     if (len < 0 || t->nomem) {
@@ -14669,11 +14506,6 @@ static int procfs_open_text(struct procfs_file *f, const struct vpath *vp, int p
     return 0;
 }
 
-int procfs_open_big(const struct vpath *vp)
-{
-    return vp->kind == VNODE_PROC_ACPI_CALL;
-}
-
 /**
  * The checks of the flags are in the order that gives the errno of a
  * regular file that exists: O_CREAT with O_EXCL is -EEXIST first, then
@@ -14736,7 +14568,6 @@ int procfs_open(const struct vpath *vp, int flags)
     }
     e = fd_slot(current_proc->fds, fd);
     e->type = FD_TYPE_PROC;
-    e->node = NULL;
     e->sock = NULL;
     e->ops = procfs_is_strings(vp) ? &procfs_strings_ops : &procfs_file_ops;
     e->priv = f;

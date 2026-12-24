@@ -17,16 +17,16 @@ void vfs_names_init(void);
  * Types without counted node holds retain their existing per-node paths;
  * those types have no hard links. Return 0, or -ENOMEM. */
 int vfs_name_capture(const struct vfs_ref *parent, const char *leaf, struct vfs_name **out);
-/* `vfs_name_capture` for a walk without the big lock, which has noted the name
- * in `seen` (walkseq.h) among what it has read: -EAGAIN, with nothing kept,
- * when any of it has changed since, which the walk may have raced. */
+/* `vfs_name_capture` for a cached walk, which has noted the name in `seen`
+ * (walkseq.h) among what it has read: -EAGAIN, with nothing kept, when any of
+ * it has changed since, which the walk may have raced. */
 int vfs_name_capture_at(const struct vfs_ref *parent, const char *leaf, struct walk_seen *seen,
                         struct vfs_name **out);
 /* Bracket a change of a name that no count of its own tells the walks of, a
  * name of the KRFFS boot root, with the walk sequence and the places'
- * (`vfs_seq_begin`), so that a record captured without the big lock across it
- * is refused (`vfs_name_capture_at`). Any context but an interrupt handler;
- * may nest. */
+ * (`vfs_seq_begin`), so that a record captured by a cached walk across it is
+ * refused (`vfs_name_capture_at`). Any context but an interrupt handler; may
+ * nest. */
 void vfs_name_change_begin(void);
 void vfs_name_change_end(void);
 /** Admit an unlink, rmdir or rename before it takes its inode locks. On a
@@ -70,6 +70,5 @@ void vfs_name_exchange(struct vfs_mount *mnt, void *from, const char *old, void 
  * already deleted, as Linux's d_path shows such a file "/dir/#ino
  * (deleted)". Return 0, or -ENOMEM. */
 int vfs_name_capture_deleted(const struct vfs_ref *parent, const char *leaf, struct vfs_name **out);
-void vfs_name_repoint(struct vfs_mount *mnt, const void *from, void *to);
 
 #endif /* _VFS_NAME_H_ */

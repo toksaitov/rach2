@@ -32,7 +32,7 @@ struct wsim_pending {
 /* One radio. The first fields do not change once it is registered; the rest
  * is shared by the station's worker, which tunes it and sends, and the medium's
  * calls, under `lock`, a spinlock taken before those of the station's queues
- * (radio.h). `wsim_radios` and who may take a radio are under the big lock. */
+ * (radio.h). */
 struct wsim {
     struct wlan_radio radio;
     struct wlan *wlan; /* the registry's record, from registration */
@@ -54,6 +54,10 @@ struct wsim {
 
 static const struct wsim_station *wsim_station;
 static struct wsim *wsim_radios[WSIM_MAX_RADIOS];
+/* Over `wsim_radios` and over an open's look for a radio with its take of it,
+ * as Linux's hwsim_radio_lock; taken before a radio's lock. A radio in the
+ * table stays until its medium closes, and a boot radio for good. */
+static struct spinlock wsim_table_lock = SPINLOCK_INIT_NAMED("wsim_table_lock");
 
 /* Rates in 100 kbit/s: DSSS and CCK, then OFDM, as 2.4 GHz radios list them. */
 static const uint16_t wsim_rates[] = {10, 20, 55, 110, 60, 90, 120, 180, 240, 360, 480, 540};
@@ -397,13 +401,34 @@ static int wsim_get_tsf(struct wlan_radio *radio, uint64_t *tsf)
 static const struct wlan_radio_ops wsim_ops = {
     wsim_start, wsim_stop, wsim_config, wsim_tx, 0, 0, 0, 0, 0, wsim_get_tsf, 0};
 
+/** Enter `w` in the table as radio `index`, or as the lowest free number for
+ * -1, or take radio `index` out for a NULL `w`: 0, or -ENOSPC with no number
+ * free. */
+static int wsim_enter(struct wsim *w, int index)
+{
+    uint32_t irq = spin_lock_irqsave(&wsim_table_lock);
+
+    if (index < 0) {
+        for (index = 0; index < WSIM_MAX_RADIOS && wsim_radios[index]; index++) {
+        }
+    }
+    if (index < WSIM_MAX_RADIOS) {
+        if (w) {
+            w->index = (unsigned)index;
+        }
+        wsim_radios[index] = w;
+    }
+    spin_unlock_irqrestore(&wsim_table_lock, irq);
+    return index < WSIM_MAX_RADIOS ? 0 : -ENOSPC;
+}
+
 /**
- * Make radio `index`, register it and enter it in the table, held, so that
- * no open takes it while registration sleeps; `wsim_attach` lets go of the
- * radios it makes. Returns 0 and *out, or a negative errno with nothing
- * made.
+ * Make radio `index`, or the lowest free one for -1, enter it in the table and
+ * register it, held, so that no open takes it while registration sleeps;
+ * `wsim_attach` lets go of the radios it makes. Returns 0 and *out, or a
+ * negative errno with nothing made.
  */
-static int wsim_make(unsigned index, unsigned boot, struct wsim **out)
+static int wsim_make(int index, unsigned boot, struct wsim **out)
 {
     struct wsim *w = (struct wsim *)kzalloc(sizeof(*w));
     struct wlan_band *band;
@@ -413,7 +438,6 @@ static int wsim_make(unsigned index, unsigned boot, struct wsim **out)
     if (!w) {
         return -ENOMEM;
     }
-    w->index = index;
     w->boot = boot;
     w->held = 1; /* until a boot radio is registered */
     spin_lock_init(&w->lock, "wsim");
@@ -425,7 +449,6 @@ static int wsim_make(unsigned index, unsigned boot, struct wsim **out)
     w->radio.mac[0] = 0x02;
     w->radio.mac[1] = 0x77;
     w->radio.mac[2] = 0x73;
-    w->radio.mac[5] = (uint8_t)index;
     band = &w->radio.band;
     for (i = 0; i < 14; i++) {
         band->channels[i].number = (uint8_t)(i + 1);
@@ -444,10 +467,15 @@ static int wsim_make(unsigned index, unsigned boot, struct wsim **out)
     band->mcs[12] = 0x01;   /* the transmit set is the receive set */
     w->radio.country[0] = '0';
     w->radio.country[1] = '0';
-    wsim_radios[index] = w;
+    rc = wsim_enter(w, index);
+    if (rc != 0) {
+        kfree(w);
+        return rc;
+    }
+    w->radio.mac[5] = (uint8_t)w->index;
     rc = wsim_station->register_radio(&w->radio, &w->wlan);
     if (rc != 0) {
-        wsim_radios[index] = 0;
+        (void)wsim_enter(0, (int)w->index);
         kfree(w);
         return rc;
     }
@@ -472,7 +500,7 @@ int wsim_attach(const struct wsim_station *station)
     }
     for (i = 0; i < n; i++) {
         struct wsim *w;
-        int rc = wsim_make(i, 1, &w);
+        int rc = wsim_make((int)i, 1, &w);
 
         if (rc != 0) {
             klog(KLOG_WARN, "wsim", "wsim%u: not registered: error %d", i, rc);
@@ -502,25 +530,23 @@ static void wsim_hold(struct wsim *w, unsigned held)
 int32_t wsim_open(fd_entry_t *e)
 {
     struct wsim *w = 0;
+    uint32_t irq;
     unsigned i;
-    int unused = -1, rc;
+    int rc;
 
     if (!wsim_station) {
         return -ENODEV;
     }
+    irq = spin_lock_irqsave(&wsim_table_lock);
     for (i = 0; i < WSIM_MAX_RADIOS && !w; i++) {
         if (wsim_radios[i] && wsim_radios[i]->boot && !wsim_radios[i]->held) {
             w = wsim_radios[i];
             wsim_hold(w, 1);
-        } else if (!wsim_radios[i] && unused < 0) {
-            unused = (int)i;
         }
     }
+    spin_unlock_irqrestore(&wsim_table_lock, irq);
     if (!w) {
-        if (unused < 0) {
-            return -ENOSPC;
-        }
-        rc = wsim_make((unsigned)unused, 0, &w);
+        rc = wsim_make(-1, 0, &w);
         if (rc != 0) {
             return rc;
         }
@@ -786,6 +812,6 @@ void wsim_close(fd_entry_t *e)
         return;
     }
     wsim_station->unregister_radio(w->wlan);
-    wsim_radios[w->index] = 0;
+    (void)wsim_enter(0, (int)w->index);
     kfree(w);
 }

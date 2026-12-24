@@ -94,11 +94,11 @@ int devfs_open(const char *name, int flags);
  * system opens: -ENXIO when there is none. */
 int devfs_open_number(int block, uint32_t rdev, int flags);
 
-/** Whether an open of the device `name` needs no big lock either: /dev/null,
- * zero, full, random and urandom, which keep no state of an open, and the
- * terminals, console, tty and ptmx, the event devices, and the nodes marked
- * FILE_OPS_OPENS_UNLOCKED, which have locks of their own (tty.h, evdev.h,
- * file.h). The device policy judges under a lock of its own. Any context. */
+/** Whether an open of the device `name` needs no big lock: a terminal's,
+ * console, tty and ptmx (tty.h), and that of a device whose operations are
+ * marked FILE_OPS_OPENS_UNLOCKED (file.h), which is every one but the disks,
+ * the loop devices and the boot windows. The device policy judges under a lock
+ * of its own. Any context. */
 int devfs_opens_unlocked(const char *name);
 
 /**

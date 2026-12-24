@@ -1993,8 +1993,8 @@ void ps2mouse_unlock(uint32_t flags)
     spin_unlock_irqrestore(&serio_lock, flags);
 }
 
-/** The IRQ 12 handler, which runs without the big lock (ISR_UNLOCKED), under
- * the port's own, as Linux's serio_interrupt. */
+/** The IRQ 12 handler, which runs under the port's own lock, as Linux's
+ * serio_interrupt. */
 static void mouse_irq_handler(isr_params_t *params)
 {
     uint32_t flags = ps2mouse_lock();

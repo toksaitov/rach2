@@ -110,7 +110,7 @@ static uint32_t *_frame_group_bits;
 static uint8_t *_frame_group_free;
 static int _frame_index_ready;
 /* rach2.framefail: the allocation that fails on purpose, counted down. */
-static uint32_t _framefail_left;
+static volatile uint32_t _framefail_left;
 static int _framefail_on = -1; /* -1 until the boot line is read */
 
 /** Whether this allocation is the one armed to fail: one made in a system
@@ -118,14 +118,22 @@ static int _framefail_on = -1; /* -1 until the boot line is read */
  * 0. A fault from user mode (`in_fault`) marks itself as in a call too, so
  * that it may sleep (`fault_resolve`), and is not counted: a count a fork
  * did not spend would otherwise end the parent or the child at its first
- * write. */
+ * write. Allocations on two processors each take one of the count. */
 static int framefail_now(void)
 {
+    uint32_t left;
+
     if (_framefail_left == 0 || !current_proc || !current_proc->in_syscall ||
         current_proc->in_fault) {
         return 0;
     }
-    if (--_framefail_left != 0) {
+    do {
+        left = _framefail_left;
+        if (left == 0) {
+            return 0;
+        }
+    } while (arch_atomic_cmpxchg(&_framefail_left, left, left - 1u) != left);
+    if (left != 1u) {
         return 0;
     }
     klog(KLOG_WARN, "vm", "frame allocation failed on purpose (rach2.framefail)");
@@ -4278,7 +4286,7 @@ static int user_fault_done(isr_params_t *params, uintptr_t addr, int write, int 
 static void page_fault(isr_params_t *params, uintptr_t fault_address)
 {
     int write, user_mode, have_user_proc, in_user_range, pid, key = -1;
-    int resolved, mapped = 0, bkl;
+    int mapped = 0;
 
     write = FAULT_WRITE(params);
     user_mode = FAULT_USER(params);
@@ -4296,15 +4304,7 @@ static void page_fault(isr_params_t *params, uintptr_t fault_address)
             note_fault(params, fault_address);
             k_panic("pagecache: window fault with no current process");
         }
-        bkl = !bkl_held();
-        if (bkl) {
-            bkl_enter();
-        }
-        resolved = pc_fault(fault_address, write);
-        if (bkl) {
-            bkl_exit();
-        }
-        if (resolved) {
+        if (pc_fault(fault_address, write)) {
             return;
         }
         note_fault(params, fault_address);

@@ -150,8 +150,9 @@ void proc_files_put(process_t *p)
     p->work |= WORK_LOOP;
 }
 
-/** The keeps of the thread's walks: the child's walks keep none. */
-void vfs_walk_keeps_end(void)
+/** The end of the calls' holds on the files a KRFFS lost meanwhile: the child
+ * has none. */
+void vfs_call_end(void)
 {}
 
 /** The working directory and the root go together, with the record they

@@ -1064,8 +1064,11 @@ const struct boot_framebuffer *fbcon_boot_screen(void)
 }
 
 /* What the console was told, in order: 'r' a device registered, 'g' the
- * loader's framebuffer gone, 'u' a device left, 'h' its outputs changed. */
+ * loader's framebuffer gone, 'u' its device left, 'U' the same with the
+ * commit lock held, which comes after the console's own, 'h' its outputs
+ * changed. */
 static char console_calls[64];
+static struct drm_device *console_dev; /* the device the console is on, or NULL */
 
 /** Note a call of the console's. */
 static void console_note(char c)
@@ -1079,20 +1082,27 @@ static void console_note(char c)
 
 void drm_client_dev_register(struct drm_device *dev)
 {
-    (void)dev;
-    console_note('r');
+    if (!console_dev) {
+        console_dev = dev;
+        console_note('r');
+    }
 }
 
+/** As drm_client.c's: a device the console is not on, or has left, changes
+ * nothing. */
 void drm_client_dev_unregister(struct drm_device *dev)
 {
-    (void)dev;
-    console_note('u');
+    if (dev == console_dev) {
+        console_dev = NULL;
+        console_note(mutex_held(&dev->mode_lock) ? 'U' : 'u');
+    }
 }
 
 void drm_client_dev_hotplug(struct drm_device *dev)
 {
-    (void)dev;
-    console_note('h');
+    if (dev == console_dev) {
+        console_note('h');
+    }
 }
 
 void drm_client_boot_screen_gone(void)
@@ -2533,7 +2543,8 @@ static void row_release_lit(int k)
 /**
  * A window of the aperture taken while the release's commit runs, from a
  * panel a master lit: EBUSY after the commit, the GPU not reset, the driver
- * bound with its display off, RC6 and RPS on again and the console told.
+ * bound with its display off, RC6 and RPS on again, and the console, which
+ * had left the device before the commit, back on it.
  */
 static void row_held_late(void)
 {
@@ -2553,9 +2564,9 @@ static void row_held_late(void)
               !mark.gdrst && i915->rc6.enabled && i915->rps.enabled,
           "held late: RC6 and RPS off before the commit and on again after the refusal, the GPU "
           "not reset");
-    CHECK(bound_i915() == i915 && sys_bound() && display_off() && strcmp(console_calls, "h") == 0 &&
-              logged("handoff: " CHIP ": not released: error"),
-          "held late: the driver bound, the display off, the console told");
+    CHECK(bound_i915() == i915 && sys_bound() && display_off() &&
+              strcmp(console_calls, "urh") == 0 && logged("handoff: " CHIP ": not released: error"),
+          "held late: the driver bound, the display off, the console back on the device");
     CHECK(resets == before && !pci_mark.bm_off && owner,
           "held late: bus mastering on, the function not reset");
 }
@@ -2563,7 +2574,7 @@ static void row_held_late(void)
 /**
  * A GPU that will not reset: the release fails with the reset's error and
  * the driver stays bound, RPS's frequency to start from kept, the display
- * off, the GPU wedged and the console told to look again.
+ * off, the GPU wedged and the console back on the device.
  */
 static void row_stuck(void)
 {
@@ -2586,8 +2597,9 @@ static void row_stuck(void)
           "and its last step as the park left them");
     CHECK(bound_i915() == i915 && sys_bound() && owner && msi_on() && vectors_live == 1 &&
               (command() & PCI_CMD_BUS_MASTER) && i915 && i915->gt.wedged && display_off() &&
-              strcmp(console_calls, "h") == 0 && logged("handoff: " CHIP ": not released: error"),
-          "stuck: the driver bound, the GPU wedged, the display off, the console told");
+              strcmp(console_calls, "urh") == 0 && logged("handoff: " CHIP ": not released: error"),
+          "stuck: the driver bound, the GPU wedged, the display off, the console back on the "
+          "device");
     CHECK(resets == before, "stuck: the function not reset");
 }
 

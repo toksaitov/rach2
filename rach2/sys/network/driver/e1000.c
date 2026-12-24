@@ -838,7 +838,7 @@ static void e1000_rx(struct e1000 *e)
  * kind, so every card that is up is asked, and one with nothing pending costs
  * a register read. The interrupt router ends the interrupt at its
  * controller, so this handler sends no end of interrupt. It takes `net_lock`
- * alone (ISR_UNLOCKED), a bracket for each card.
+ * alone, a bracket for each card.
  */
 static void e1000_irq(isr_params_t *params)
 {

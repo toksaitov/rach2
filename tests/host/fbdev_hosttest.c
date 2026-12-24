@@ -5,6 +5,7 @@
  * owners, their events and restoration across exec and signal teardown.
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
+ * host-deps: tests/host/compat/mutex_none.c
  *
  * `display/fbdev.c` is included whole. A user pointer is an offset into the
  * array `user`, which every copy checks; the display is two arrays, mode
@@ -268,10 +269,18 @@ void fb_set_palette(const uint8_t *data)
     palettes++;
 }
 
-/** Count a present of mode 13h's picture. */
+/** Count a present of mode 13h's picture, under the console's lock. */
 void fb_present(void)
 {
+    CHECK(locked == 1, "the picture is drawn under the console's lock");
     presents++;
+}
+
+/** Count a write's present by the picture's last line. */
+void fb_present_lines(uint32_t first, uint32_t count)
+{
+    CHECK(locked == 1, "a write's lines are drawn under the console's lock");
+    presents += first + count == 200;
 }
 
 /** Take the mode in force again on a new screen: nothing in the model,

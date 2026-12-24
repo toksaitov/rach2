@@ -5,8 +5,7 @@
  * A key or a mouse move only records the tick it came at and asks for an
  * unblank, since it arrives in an interrupt handler and repainting the
  * screen takes milliseconds; a timer does the blank and the unblank, under
- * the console's lock, as a byte written to the screen is. No part of it takes
- * the big lock.
+ * the console's lock, as a byte written to the screen is.
  */
 
 #include "blank.h"

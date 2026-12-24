@@ -12,7 +12,7 @@
 #include "../serial.h"
 #include "../irq.h"
 #include "../lib/kerrno.h"
-#include "../lib/kirq.h"
+#include "../lib/spinlock.h"
 
 #define SB16_BASE      0x220
 #define SB16_IRQ       5
@@ -39,6 +39,16 @@ static bool stream_configured = false;
 static uint32_t stream_frames = 0; /* frames played since stream_start, wrapping */
 static uint32_t stream_last = 0;   /* last DMA position, in frames */
 static uint32_t stream_given = 0;  /* position after the last frame in DMA */
+
+/* Over the card's registers, the DMA controller's and all of the state here
+ * that the interrupt reads or writes: the interrupt holds this for its whole
+ * service, the stream's `transfer` and `period` among it, so that once a stop
+ * has held it no callback follows. The operations that start, stop or configure
+ * playback come one at a time from their caller (vchan.c's mutex) and hold it
+ * for each sequence of commands, as Linux's sb16_main.c holds `reg_lock` over a
+ * prepare's and a trigger's, and its `mixer_lock` over a register's index and
+ * value. The locks of the mix come after it. */
+static struct spinlock sb16_lock = SPINLOCK_INIT_NAMED("sb16_lock");
 
 static void sb16_halt(void);
 
@@ -294,7 +304,8 @@ static bool dsp_reset(void)
  * Write `value` to mixer register `reg`.
  *
  * The mixer is a register file behind an address/data port pair: latch the
- * register index, settle, then write the datum.
+ * register index, settle, then write the datum. `sb16_lock` is held, or the
+ * boot has the card alone.
  */
 static void mixer_write(uint8_t reg, uint8_t value)
 {
@@ -370,7 +381,7 @@ static int sb16_playing_half(void)
 }
 
 /**
- * Read and accumulate the stream's DMA position in frames; interrupts off.
+ * Read and accumulate the stream's DMA position in frames; `sb16_lock` held.
  * The count cannot reveal a whole revolution between readings.
  */
 static uint32_t sb16_stream_progress(void)
@@ -390,13 +401,11 @@ static uint32_t sb16_stream_progress(void)
 }
 
 /**
- * Fill one DMA half from its owner; callbacks run with interrupts off.
+ * Fill one DMA half from its owner; `sb16_lock` is held, with interrupts off.
  * A stream's caller fills every byte, using silence when it has no data.
  */
 static void sb16_fill(uint8_t *buffer)
 {
-    uint32_t flags = kirq_save();
-
     if (play_stream) {
         play_stream->transfer(play_stream, buffer, period_bytes);
         stream_given += period_bytes / ((is_16bit ? 2u : 1u) * (current_channels == 2 ? 2u : 1u));
@@ -405,7 +414,6 @@ static void sb16_fill(uint8_t *buffer)
     } else {
         ring_read_to_buffer(buffer, period_bytes);
     }
-    kirq_restore(flags);
 }
 
 /**
@@ -426,11 +434,11 @@ static void sb16_fill(uint8_t *buffer)
  * already, so that half is heard twice, and the refills stay in step. An
  * interrupt that finds the DMA still in the half of the last refill refills
  * the other half again, and the frames of the last refill are not played.
+ * `sb16_lock` is held.
  */
-static void sb16_irq_handler(isr_params_t *params)
+static void sb16_service(void)
 {
     uint8_t *fill_buffer;
-    (void)params;
 
     if (is_16bit) {
         inb(sb16_base + SB16_INT_ACK_16BIT);
@@ -460,6 +468,16 @@ static void sb16_irq_handler(isr_params_t *params)
         if (play_stream->period)
             play_stream->period(play_stream);
     }
+}
+
+/** The card's interrupt: `sb16_service` under the driver's lock. */
+static void sb16_irq_handler(isr_params_t *params)
+{
+    uint32_t flags = spin_lock_irqsave(&sb16_lock);
+
+    (void)params;
+    sb16_service();
+    spin_unlock_irqrestore(&sb16_lock, flags);
 }
 
 bool sb16_probe(uint16_t base)
@@ -512,6 +530,7 @@ static int sb16_init(void)
     }
 
     register_isr_handler(SB16_IRQ_VECTOR, sb16_irq_handler, "sb16");
+    isr_register_flags(SB16_IRQ_VECTOR, sb16_irq_handler, ISR_UNLOCKED);
 
     mixer_write(MIXER_RESET, 0);
 
@@ -557,19 +576,21 @@ static void sb16_shutdown(void)
 static int sb16_begin(uint32_t sample_rate, audio_format_t format, int channels,
                       uint32_t requested_period)
 {
+    uint32_t flags;
+
     if (playing) {
         sb16_halt();
     }
-
-    current_sample_rate = sample_rate;
-    current_format = format;
-    current_channels = channels;
-    is_16bit = (format == AUDIO_S16LE);
-
     if (sample_rate < 5000 || sample_rate > 44100) {
         klog(KLOG_WARN, "sb16", "refused: sample rate %d", sample_rate);
         return -EINVAL;
     }
+
+    flags = spin_lock_irqsave(&sb16_lock);
+    current_sample_rate = sample_rate;
+    current_format = format;
+    current_channels = channels;
+    is_16bit = (format == AUDIO_S16LE);
 
     period_bytes = SB16_PERIOD_FRAMES * ((sample_rate + 11024) / 11025) * (is_16bit ? 2u : 1u) *
                    (channels == 2 ? 2u : 1u);
@@ -600,12 +621,14 @@ static int sb16_begin(uint32_t sample_rate, audio_format_t format, int channels,
     if (!sb16_start_auto_init()) {
         goto fail;
     }
+    spin_unlock_irqrestore(&sb16_lock, flags);
 
     return 0;
 
 fail:
     playing = false;
     dma_stop(is_16bit ? SB16_DMA_16BIT : SB16_DMA_8BIT);
+    spin_unlock_irqrestore(&sb16_lock, flags);
     dsp_reset();
     return -EIO;
 }
@@ -619,17 +642,16 @@ fail:
  */
 static void sb16_halt(void)
 {
-    uint32_t flags = kirq_save();
+    uint32_t flags = spin_lock_irqsave(&sb16_lock);
 
     if (!playing) {
-        kirq_restore(flags);
+        spin_unlock_irqrestore(&sb16_lock, flags);
         return;
     }
 
     if (play_stream)
         sb16_stream_progress();
     playing = false;
-    kirq_restore(flags);
 
     if (is_16bit) {
         dsp_write(DSP_EXIT_16BIT);
@@ -645,6 +667,7 @@ static void sb16_halt(void)
 
     underrun_count = 0;
     underrun_samples = 0;
+    spin_unlock_irqrestore(&sb16_lock, flags);
 }
 
 /** Start console playback, or -EBUSY while a stream owns the device. */
@@ -668,7 +691,7 @@ uint32_t sb16_delay_frames(void)
     uint32_t flags, ahead = 0;
     int left;
 
-    flags = kirq_save();
+    flags = spin_lock_irqsave(&sb16_lock);
     if (playing) {
         left = dma_remaining(is_16bit ? SB16_DMA_16BIT : SB16_DMA_8BIT);
         if (left >= 1 && (uint32_t)left <= total) {
@@ -678,7 +701,7 @@ uint32_t sb16_delay_frames(void)
         }
         ahead += user_callback ? 0 : ring_available();
     }
-    kirq_restore(flags);
+    spin_unlock_irqrestore(&sb16_lock, flags);
     return ahead / frame;
 }
 
@@ -734,6 +757,7 @@ static int sb16_volume = 100;
  */
 static void sb16_set_volume(int volume)
 {
+    uint32_t flags;
     uint8_t val;
 
     if (volume < 0)
@@ -741,12 +765,14 @@ static void sb16_set_volume(int volume)
     if (volume > 100)
         volume = 100;
 
-    sb16_volume = volume;
     val = (uint8_t)((volume * 255) / 100);
 
     val = (uint8_t)((val & 0xF0) | ((val >> 4) & 0x0F));
+    flags = spin_lock_irqsave(&sb16_lock);
+    sb16_volume = volume;
     mixer_write(MIXER_MASTER_VOL, val);
     mixer_write(MIXER_VOICE_VOL, val);
+    spin_unlock_irqrestore(&sb16_lock, flags);
 }
 
 /** The level `sb16_set_volume` last set, which the mixer keeps across a
@@ -766,9 +792,9 @@ static int sb16_stream_open(audio_stream_t *s)
         return -ENODEV;
     if (play_stream || playing)
         return -EBUSY;
-    play_stream = s;
     stream_configured = false;
     stream_frames = stream_last = stream_given = 0;
+    play_stream = s; /* stopped, so the interrupt does not look at it */
     return 0;
 }
 
@@ -837,12 +863,12 @@ static void sb16_stream_close(audio_stream_t *s)
 /** Read the owner's frames played, moving within a period; safe in a wait. */
 static uint32_t sb16_stream_position(audio_stream_t *s)
 {
-    uint32_t flags = kirq_save();
+    uint32_t flags = spin_lock_irqsave(&sb16_lock);
     uint32_t frames = 0;
 
     if (s && s == play_stream)
         frames = playing ? sb16_stream_progress() : stream_frames;
-    kirq_restore(flags);
+    spin_unlock_irqrestore(&sb16_lock, flags);
     return frames;
 }
 
@@ -856,13 +882,13 @@ static uint32_t sb16_stream_delay(audio_stream_t *s)
 
     if (!s)
         return sb16_delay_frames();
-    flags = kirq_save();
+    flags = spin_lock_irqsave(&sb16_lock);
     if (s == play_stream && playing) {
         pos = sb16_stream_progress();
         if ((int32_t)(stream_given - pos) > 0)
             frames = stream_given - pos;
     }
-    kirq_restore(flags);
+    spin_unlock_irqrestore(&sb16_lock, flags);
     return frames;
 }
 

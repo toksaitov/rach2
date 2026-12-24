@@ -3055,8 +3055,8 @@ static int32_t console_audio_write(uintptr_t arg)
 }
 
 /**
- * The AUDIO_* requests on the active driver, under the big lock, which the
- * drivers' starts and stops need. Those other than AUDIO_GET_INFO are -ENODEV
+ * The AUDIO_* requests on the active driver, whose operations take its own
+ * locks. Those other than AUDIO_GET_INFO are -ENODEV
  * with no driver, and AUDIO_START and AUDIO_WRITE return the driver's -errno.
  * AUDIO_WRITE copies the caller's samples before calling the driver, whose
  * write may hold a spinlock. Any other request is -ENOTTY.
@@ -3128,8 +3128,6 @@ static int audio_request(uint32_t request)
  */
 static int32_t console_ioctl(uint32_t request, uintptr_t arg)
 {
-    int32_t rc;
-
     if (request == TIOCLINUX) {
         return console_tioclinux(arg);
     }
@@ -3147,10 +3145,7 @@ static int32_t console_ioctl(uint32_t request, uintptr_t arg)
         return 0;
     }
     if (audio_request(request)) {
-        bkl_enter();
-        rc = console_audio_ioctl(request, arg);
-        bkl_exit();
-        return rc;
+        return console_audio_ioctl(request, arg);
     }
     return kd_ioctl(request, arg);
 }
@@ -4132,14 +4127,13 @@ static void syscall_holds_release(const process_t *p)
 }
 
 /** End what the call of thread `p`, the current one, kept for its length:
- * the descriptors it held (`syscall_holds_release`), its walks' keeps, the
- * detached mounts it left to reap and the changes of names its walks kept
- * back. */
+ * the descriptors it held (`syscall_holds_release`), the detached mounts it
+ * left to reap and the changes of names its walks kept back. */
 static void syscall_call_end(process_t *p)
 {
     syscall_holds_release(p);
-    if (p->walk_keeps || p->mounts_due || p->walk_crowd) {
-        vfs_walk_keeps_end();
+    if (p->mounts_due || p->walk_crowd) {
+        vfs_call_end();
     }
 }
 
@@ -4256,10 +4250,9 @@ static void syscall_clock_unlock(void)
  * pipe on the list of pipes and inotify_init on that of the instances under the
  * list's lock, which inotify_add_watch, whose walk needs no other
  * (`sys_inotify_add_watch`), and inotify_rm_watch take too, and pidfd_open on
- * its process's under the group's (`ref_named`). dup, dup2 and dup3 take the
- * big lock themselves for a file of the KRFFS root (`dup_big`). A program's
- * threads make hundreds of these calls as they start, and on Linux none of them
- * waits for another processor's call.
+ * its process's under the group's (`ref_named`). A program's threads make
+ * hundreds of these calls as they start, and on Linux none of them waits for
+ * another processor's call.
  */
 static void syscall_own_unlock(void)
 {
@@ -4745,47 +4738,40 @@ static void _syscall_handler(isr_params_t *params)
  * socket and for most files of /proc and devices as well (`fstat_unlocked`),
  * and each of them for a socket of the network (`fd_net_unlocked`) and, but for
  * close, for a file or directory of a type that sets `reads_unlocked`
- * (`file_vfs_unlocked`); readv, writev, preadv, pwritev and their second forms
- * take it where read and write do (`rw_call_lock`); getdents64 lists such a
- * directory, fstatat, newfstatat and statx stat a path the name cache finishes
- * or a descriptor fstat admits (`stat_at_unlocked`), and access, faccessat and
- * faccessat2 check a path the name cache finishes (`access_unlocked`), and
- * readlink and readlinkat read a link it finds (`readlink_unlocked`), each
- * taking the big lock for anything else; poll, ppoll, select and pselect6 scan
- * their descriptors the same way and sleep without it; flock and fcntl's lock
- * commands take the advisory locks' own lock (fs/lock.c), and the big lock only
- * for a file keyed by its node (`fd_locks_by_node`), and fcntl takes it for the
- * commands `fcntl_big` names; lseek and _llseek take it for a descriptor
- * `seek_unlocked` does not admit; write, pwrite64 and writev write a regular
- * file of a type that sets `writes_unlocked` without it
- * (`file_vfs_writes_unlocked`), and ftruncate and fallocate run without it for
- * such a file alone (`fd_change_lock`); sync, syncfs, fsync, fdatasync and
- * sync_file_range take it for a KRFFS alone (`sync_entry`, `mount_write`,
- * `pc_sync_wait`); splice between two pipes, tee and vmsplice need only the
- * pipes' locks, and splice, sendfile and copy_file_range take the big lock only
- * where a read of the one end or a write of the other would (`copy_lock`);
- * fadvise64 and readahead never take it, and cachestat only to judge a caller
- * that has the file open for reading alone, where faccessat2 of the descriptor
- * would (`access_fd_unlocked`); close_range closes as close does; mkdir, rmdir,
- * unlink, symlink, link, rename, mknod and their forms with a descriptor,
- * chmod, chown, utimensat and truncate, and the making of a unix socket's file,
- * take it only for a name that one walk without it does not finish while a
- * KRFFS is mounted (`vfs_names_lock`), and so do open, openat and openat2,
- * which take it besides for a device whose own open needs it, the framebuffer,
- * the mouse and a file of debugfs (`synth_open_big`, `fd_open_big`);
- * memfd_create and memfd_secret make their file on a tmpfs, which never needs
- * it; statfs and the calls that change attributes by a descriptor take it for a
- * file whose type changes it, or counts its blocks, under it (`fd_attr_lock`,
- * `statfs_of_mount`). ustat takes it to ask a type without `reads_unlocked` for
- * its counts (`ksys_ustat_counts`). chdir, chroot and inotify_add_watch take it
- * as the calls on names do, while a KRFFS is mounted (`dir_from_user`), and
- * fchdir and a watch through a descriptor's link for a file of a KRFFS; the
- * store of the directory takes none, whoever shares the record. Every other
- * step those calls make takes the locks of what it touches; the user-memory
- * copies take the big lock until address spaces have locks of their own. The
- * forms of an architecture's own, i686's split offsets and the i386 calls of
- * x86-64, are marked as its tables are filled (`arch_syscall_init`,
- * `ia32_syscall_init`).
+ * (`file_vfs_unlocked`), as every type of a disk does; readv, writev, preadv,
+ * pwritev and their second forms take it where read and write do
+ * (`rw_call_lock`); getdents64 lists such a directory, and fstatat, newfstatat,
+ * statx, access, faccessat, faccessat2, readlink and readlinkat take it for no
+ * path, whatever a first walk leaves to a second (`stat_at_unlocked`,
+ * `access_unlocked`, `readlink_unlocked`), and for a descriptor as fstat does;
+ * poll, ppoll, select and pselect6 scan their descriptors the same way and
+ * sleep without it; flock and fcntl's lock commands take the advisory locks'
+ * own lock (fs/lock.c), and fcntl takes the big lock for the commands
+ * `fcntl_big` names; lseek and _llseek take it for a descriptor `seek_unlocked`
+ * does not admit; write, pwrite64, writev, ftruncate and fallocate run without
+ * it for a regular file of a type that sets `writes_unlocked`
+ * (`file_vfs_writes_unlocked`, `fd_change_lock`); sync, syncfs, fsync,
+ * fdatasync and sync_file_range never take it; splice between two pipes, tee
+ * and vmsplice need only the pipes' locks, and splice, sendfile and
+ * copy_file_range take the big lock only where a read of the one end or a write
+ * of the other would (`copy_lock`); fadvise64 and readahead never take it, and
+ * cachestat only to judge a caller that has the file open for reading alone,
+ * where faccessat2 of the descriptor would (`access_fd_unlocked`); close_range
+ * closes as close does; mkdir, rmdir, unlink, symlink, link, rename, mknod and
+ * their forms with a descriptor, chmod, chown, utimensat and truncate, the
+ * making of a unix socket's file, chdir, fchdir, chroot and inotify_add_watch
+ * take the locks of the types whose names they walk or change; open, openat and
+ * openat2 take the big lock for a device whose own open needs it, the
+ * framebuffer, the mouse and a file of debugfs (`synth_open_big`,
+ * `fd_open_big`); memfd_create and memfd_secret make their file on a tmpfs,
+ * which never needs it; statfs, the calls that change attributes by a
+ * descriptor and ustat take it for a file whose type changes it, or counts its
+ * blocks, under it (`fd_attr_lock`, `statfs_of_mount`, `ksys_ustat_counts`),
+ * which no type of a disk does. Every other step those calls make takes the
+ * locks of what it touches; the user-memory copies take the big lock until
+ * address spaces have locks of their own. The forms of an architecture's own,
+ * i686's split offsets and the i386 calls of x86-64, are marked as its tables
+ * are filled (`arch_syscall_init`, `ia32_syscall_init`).
  */
 static void unlock_file_calls(void)
 {
@@ -4822,11 +4808,10 @@ static void unlock_file_calls(void)
 }
 
 /**
- * Mark the calls on extended attributes and file handles, native and i386: each
- * takes the big lock only to walk while a KRFFS is mounted (`xattr_locked`,
- * `stat_of_call`), and open_by_handle_at also for an open that open(2) would
- * make under it (`handle_open`). An attribute is read under its type's own lock
- * and changed under the file's as well (`xattr_change`).
+ * Mark the calls on extended attributes and file handles, native and i386:
+ * open_by_handle_at takes the big lock for an open that open(2) would make
+ * under it (`handle_open`), and the others never. An attribute is read under
+ * its type's own lock and changed under the file's as well (`xattr_change`).
  */
 static void unlock_attribute_calls(void)
 {

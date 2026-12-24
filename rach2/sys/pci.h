@@ -628,7 +628,7 @@ struct pci_window {
  * (`mmio_map`). Returns the window's kernel address, or 0 for no memory
  * BAR, an empty range, a range past `w->bar_size` when it is set, an
  * address an entry cannot hold, 4 GiB and up on i686, or no free run of
- * the region. Under the big kernel lock.
+ * the region.
  */
 uintptr_t pci_bar_map(const pci_device_t *dev, int i, uint64_t offset, size_t size, pte_t cache,
                       struct pci_window *w);
@@ -642,8 +642,8 @@ void pci_bar_unmap(struct pci_window *w);
  * kernel's drivers, recorded as PCI_OWNER_KERNEL when one first turns on a
  * function's decoding, bus mastering, line or messages through this file,
  * or a driver that claims it by name, as vfio-pci does. A function is
- * named by its bus and devfn, device << 3 | function. Called under the big
- * kernel lock.
+ * named by its bus and devfn, device << 3 | function. The calls take a lock of
+ * their own.
  */
 #define PCI_OWNER_KERNEL "kernel"
 

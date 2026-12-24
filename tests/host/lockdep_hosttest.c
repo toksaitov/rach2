@@ -11,17 +11,17 @@
  * report path collects each record's text, which the rows read.
  *
  * The rows: two locks taken in both orders, reported once, with the order
- * taken first; a cycle of three locks, with the two orders before it; a
- * lock taken in an interrupt and elsewhere with interrupts on, by the take
- * and by interrupts coming on while it is held; an order from a lock taken
- * in an interrupt to one held with interrupts on; a sleep and a sleeping
- * lock under a spinlock, and a sleep with interrupts off; both in an RCU
- * read section, and neither after it; the big lock
- * under a spinlock; two locks of one class taken at once, and by
- * subclass in the right order and in the wrong one; a trylock, which adds
- * no order; a lock never initialised, a release of a lock not held and a
- * failed assertion; /proc/lockdep's and /proc/lockdep_stats's text; and
- * last, the class pool filled, which stops the checker with one report.
+ * taken first; a cycle of three locks, with the two orders before it; a lock
+ * taken in an interrupt and elsewhere with interrupts on, by the take and by
+ * interrupts coming on while it is held; an order from a lock taken in an
+ * interrupt to one held with interrupts on; a sleep and a sleeping lock under
+ * a spinlock, and a sleep with interrupts off; both in an RCU read section,
+ * and neither after it; the big lock under a spinlock; two locks of one class
+ * taken at once, and by subclass in the right order and in the wrong one; a
+ * trylock, which adds no order and in an interrupt is no use there; a lock
+ * never initialised, a release of a lock not held and a failed assertion;
+ * /proc/lockdep's and /proc/lockdep_stats's text; and last, the class pool
+ * filled, which stops the checker with one report.
  */
 
 #include <setjmp.h>
@@ -245,7 +245,7 @@ static struct spinlock lock_s = SPINLOCK_INIT_NAMED("lock_s");
 static struct spinlock lock_t1 = SPINLOCK_INIT_NAMED("lock_t1");
 static struct spinlock lock_t2 = SPINLOCK_INIT_NAMED("lock_t2");
 static struct lockdep_key mutex_key;
-static struct lockdep_map mutex_m, mutex_n;
+static struct lockdep_map mutex_m, mutex_n, mutex_t;
 
 /** Take `first` and then `second`, and let both go. */
 static void nest(struct spinlock *first, struct spinlock *second)
@@ -440,6 +440,15 @@ static void row_trylock(void)
     spin_unlock(&lock_t1);
     nest(&lock_t2, &lock_t1);
     check(records == 0, "a trylock adds no order");
+    irq_depth = 1;
+    lockdep_acquire(&mutex_t, 0, LOCKDEP_SLEEP_TRY, 0x5000u);
+    lockdep_release(&mutex_t, 0x5004u);
+    irq_depth = 0;
+    irqs_on = 1;
+    lockdep_acquire(&mutex_t, 0, LOCKDEP_SLEEPING, 0x5100u);
+    lockdep_release(&mutex_t, 0x5104u);
+    irqs_on = 0;
+    check(records == 0, "a trylock in an interrupt is no use there of a lock held with them on");
 }
 
 /** A lock never initialised, a release of a lock not held, and the
@@ -631,6 +640,7 @@ int main(void)
 {
     lockdep_init_map(&mutex_m, "mutex_m", &mutex_key);
     lockdep_init_map(&mutex_n, "mutex_n", &mutex_key);
+    lockdep_init_map(&mutex_t, "mutex_t", &mutex_key);
     row_ab_ba();
     row_three();
     row_irq();

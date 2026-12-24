@@ -247,7 +247,7 @@ struct filemap {
 
 /* Every mapping of a file that is neither on a disk, whose record counts its
  * own, nor in memory, whose table does, newest first, which a system call
- * walks to ask whether a file is mapped (`filemap_holds`). A mapping leaves it
+ * walks to ask whether a file is mapped (`maps_cut`). A mapping leaves it
  * through its own link (`pprev`) without a walk, as Linux takes a region off
  * its file's i_mmap tree without a search. Under `maps_lock`, a spinlock
  * under which nothing is taken. */
@@ -358,20 +358,19 @@ static int32_t filemap_read(struct filemap *m, uint8_t *page, uint32_t pgoff)
     return got;
 }
 
-/** Whether no cache keeps the pages of the private mapping `m`'s file, the
- * boot root's among them: a page the mapping lost to reclaim is read from
- * the file again, and this file, not the file cache, tells the refault
- * history of both. `*key` is then the first word of its pages' names there
- * (`lru_remember`): the boot root's node, or the mount and inode number. */
+/** Whether no cache keeps the pages of the private mapping `m`'s file: a
+ * page the mapping lost to reclaim is read from the file again, and this
+ * file, not the file cache, tells the refault history of both. `*key` is
+ * then the first word of its pages' names there (`lru_remember`): the mount
+ * and inode number. */
 static int fill_uncached(const struct filemap *m, uint32_t *key)
 {
     const struct open_file *ofd = m->real->ofd;
-    const void *node = fd_root_node(m->real);
 
-    if (!node && (!ofd || !ofd->vmnt || filecache_keeps_type(ofd->vmnt))) {
+    if (!ofd || !ofd->vmnt || filecache_keeps_type(ofd->vmnt)) {
         return 0;
     }
-    *key = node ? lru_file_key(node, 0) : lru_file_key(vfs_mount_base(ofd->vmnt), ofd->ino);
+    *key = lru_file_key(vfs_mount_base(ofd->vmnt), ofd->ino);
     return 1;
 }
 
@@ -462,13 +461,6 @@ static uint32_t filemap_around(struct vm_file *f, uint32_t first, uint32_t count
         lent++;
     }
     return lent;
-}
-
-/** The KRFFS boot-root node the mapping's file is now, including through a
- * bind mount, or NULL for a file of another type. */
-static void *filemap_node(const struct filemap *m)
-{
-    return fd_root_node(&m->entry);
 }
 
 /** The index in `dshares` of the bucket of inode number `ino`. */
@@ -1649,24 +1641,17 @@ static void record_free(struct rcu_head *head)
 
 /**
  * Let go of the mapping `f` with the last region that maps it, and of the
- * copy of the descriptor it keeps, as a close of the descriptor would. A
- * mapping of a file of the KRFFS root is one of the file's holders, which
- * `filemap_holds` finds on the list of mappings, and it leaves the list only
- * once the root's namespace lock is held (`fd_release_lock`): a release of
- * the file's last descriptor elsewhere counts it until then, and the count
- * and any reclaim of the file its own release makes come in the same hold.
+ * copy of the descriptor it keeps, as a close of the descriptor would.
  * Shared anonymous memory's own pages go last, giving way every leaf
  * (`shmem_free_yielding`): its last region is gone by then, and the release
  * runs from `mm_reap`, which holds no regions' lock and whose callers let it
  * sleep in a write-back. The record goes after a grace period then, since
- * reclaim may still look at its table. A mapping of a file in memory, that
- * memory among them, and of a disk file is released without the big lock
- * (`ends_unlocked`), but for what the last hold of its description needs
- * (`fd_release_backing`), and any other under it.
+ * reclaim may still look at its table. The release takes the big lock only
+ * for what the last hold of its description needs (`fd_release_backing`).
  *
  * The last writable shared mapping of a disk file to go (`writers`) writes
- * its dirty pages back first, in the one pass (`dshare_pass`), before it
- * takes that lock. The mapping always goes. When pages are still dirty
+ * its dirty pages back first, in the one pass (`dshare_pass`). The mapping
+ * always goes. When pages are still dirty
  * after it, which the bits decide and not the pass's answer, since another
  * thread may store into a page between the pass's write of it and its end,
  * the record keeps its own writer (`wr_handle`) and a later pass writes
@@ -1678,7 +1663,6 @@ static void filemap_release(struct vm_file *f)
 {
     struct filemap *m = (struct filemap *)f;
     struct dshare *ds = m->ds;
-    struct vfs_mount *locked;
     uint32_t flags;
 
     if (ds) {
@@ -1703,17 +1687,12 @@ static void filemap_release(struct vm_file *f)
         dshare_settle(ds);
         dshare_put(ds);
     }
-    locked = m->entry.ofd ? fd_release_lock(&m->entry) : NULL;
     maps_del(m);
     if (m->sh && !ds) {
         shmem_map_count(m->sh, 0);
     }
     if (m->entry.ofd) {
-        m->entry.node = filemap_node(m);
         fd_release_backing(&m->entry);
-    }
-    if (locked) {
-        vfs_ns_unlock(locked);
     }
     kfree(m->vf.path);
     if (m->sh == &m->own) {
@@ -1727,22 +1706,21 @@ static void filemap_release(struct vm_file *f)
 /**
  * Whether the faults of a mapping of the file `e` is open on may read it
  * without the big lock (`struct vm_file`'s `unlocked`): a regular file of a
- * type that reads without it, ext2 (`reads_unlocked`), reached through no
- * device or synthetic node and not the KRFFS root's, whose fill and share
- * then take only the file's lock, the file cache's and the block layer's,
- * as `file_vfs_unlocked` admits a read(2) of it.
+ * type that reads without it (`reads_unlocked`), reached through no device or
+ * synthetic node, whose fill and share then take only the type's locks, the
+ * file cache's and the block layer's, as `file_vfs_unlocked` admits a read(2)
+ * of it.
  */
 static int filemap_reads_unlocked(const fd_entry_t *e)
 {
     const struct open_file *ofd = e->ofd;
     const struct vfs_type *t;
 
-    if (e->type != FD_TYPE_FILE || e->node || !ofd || !ofd->vmnt || ofd->dev_mnt ||
-        ofd->synth_mnt) {
+    if (e->type != FD_TYPE_FILE || !ofd || !ofd->vmnt || ofd->dev_mnt || ofd->synth_mnt) {
         return 0;
     }
     t = vfs_mount_base(ofd->vmnt)->type;
-    return t && t->reads_unlocked && !t->ns_serialised;
+    return t && t->reads_unlocked;
 }
 
 /**
@@ -1801,6 +1779,7 @@ static struct filemap *filemap_make(const fd_entry_t *e)
     m->vf.release = filemap_release;
     m->vf.same = filemap_same;
     m->vf.unlocked = filemap_reads_unlocked(filemap_mapped(e));
+    m->vf.ends_unlocked = 1;
     m->entry = *e;
     m->entry.flags &= ~(uint32_t)FD_FLAG_CLOEXEC;
     fd_ofd_ref(m->entry.ofd);
@@ -1869,7 +1848,6 @@ static struct vm_file *filemap_memory(const fd_entry_t *e, struct shmem *sh, int
     m->vf.share = filemap_share;
     m->vf.around = filemap_around;
     m->vf.unlocked = 1;
-    m->vf.ends_unlocked = 1;
     m->vf.cut_spaces = &sh->spaces;
     return &m->vf;
 }
@@ -1990,7 +1968,6 @@ static struct vm_file *filemap_disk_map(const fd_entry_t *e, int shared)
     m->shared = shared;
     m->file.mnt = file->vmnt;
     m->file.node = file->vnode;
-    m->vf.ends_unlocked = 1;
     m->vf.fill = NULL;
     m->vf.share = filemap_share_disk;
     m->vf.around = filemap_around_disk;
@@ -2607,17 +2584,4 @@ void filemap_shmem_cut(struct shmem *sh, uint32_t first)
     c.sh = sh;
     c.first = first;
     paging_zap_where(shmem_cut_match, &c);
-}
-
-int filemap_holds(const void *node)
-{
-    const struct filemap *m;
-    uint32_t flags = spin_lock_irqsave(&maps_lock);
-    int held = 0;
-
-    for (m = maps; m && node && !held; m = m->next) {
-        held = filemap_node(m) == node;
-    }
-    spin_unlock_irqrestore(&maps_lock, flags);
-    return held;
 }

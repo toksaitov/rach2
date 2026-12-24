@@ -36,7 +36,7 @@ int suspend_lets_run(const struct process *p);
  * once, when it is made, and never ends. */
 void suspend_keep(const struct process *p);
 
-/** A wake event: a suspend in force ends. Any context, without the big lock. */
+/** A wake event: a suspend in force ends. Any context. */
 void suspend_wake(void);
 
 #endif /* _SUSPEND_H_ */

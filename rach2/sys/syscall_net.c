@@ -786,7 +786,6 @@ static int32_t do_socket(int domain, int type, int protocol)
     entry = fd_slot(current_proc->fds, fd);
     entry->type = FD_TYPE_SOCKET;
     entry->sock = sock;
-    entry->node = NULL;
     entry->ofd->offset = 0;
     entry->flags = FD_FLAG_READ | FD_FLAG_WRITE;
     return fd;
@@ -852,8 +851,7 @@ static int sock_reaches(const struct socket *sock, net_addr_t a, int up)
 }
 
 /** Whether `sock` may bind the address `ip`: any, or one its namespace has
- * (`net_addr_local_in`), a raw socket's in the scope it names. The caller need
- * not have the big lock. */
+ * (`net_addr_local_in`), a raw socket's in the scope it names. */
 static int sock_may_bind(const struct socket *sock, net_addr_t ip)
 {
     uint32_t flags;
@@ -1594,8 +1592,8 @@ static int32_t netlink_addr_to_user(const uint8_t *nl, uintptr_t sa_ptr, uintptr
 }
 
 /** The SIGPIPE of a stream send that failed with EPIPE: SI_USER, from the
- * sender, to its thread, as Linux's sk_stream_error raises it. The caller
- * need not have the big lock, and does not have the socket. */
+ * sender, to its thread, as Linux's sk_stream_error raises it. The caller does
+ * not have the socket. */
 static void stream_sigpipe(void)
 {
     struct k_siginfo info;
@@ -2323,7 +2321,6 @@ static int32_t do_accept(fd_entry_t *entry, uintptr_t sa_ptr, uintptr_t salen_pt
     }
     new_entry = fd_slot(current_proc->fds, new_fd);
     new_entry->sock = conn_sock;
-    new_entry->node = NULL;
     new_entry->ofd->offset = 0;
     new_entry->flags = FD_FLAG_READ | FD_FLAG_WRITE;
     sock_fd_flags(new_entry, flags);

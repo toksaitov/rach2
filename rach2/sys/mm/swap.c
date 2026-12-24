@@ -1350,11 +1350,11 @@ static int writer_pass(void)
  * The writer's thread: passes while they write or free frames, then a
  * wait for a kick or a second, after which it looks again, for frames the
  * reverse map queued without a kick and for writes that failed, so that a
- * disk that refuses every write is asked once a second. It never takes the
- * big lock: `swap_lock` guards the cache and the ring, the pool has its own,
- * the jobs and the buffer are the writer's alone, and an area stays while a
- * frame of it is in the cache, as each is until its write is settled, which
- * swapoff waits for (`swap_area_drain`).
+ * disk that refuses every write is asked once a second. `swap_lock` guards the
+ * cache and the ring, the pool has its own, the jobs and the buffer are the
+ * writer's alone, and an area stays while a frame of it is in the cache, as
+ * each is until its write is settled, which swapoff waits for
+ * (`swap_area_drain`).
  *
  * It is marked as inside a call while it passes, as the flusher is
  * (fs/writeback.c), so that a disk sleeps it for each answer: outside a

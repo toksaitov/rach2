@@ -127,9 +127,6 @@ struct fs_struct {
     int in_exec;
 };
 
-/* The references a thread's walks register at once (`walk_holds` below). */
-#define WALK_HOLDS 8
-
 /* Policy: the pages one process's system calls may copy paths into at once
  * (fs/pathbuf.c); the deepest call takes seven. */
 #define PATH_BUFS 8
@@ -421,23 +418,9 @@ struct process {
     int walk_moved;     /* a stamp the thread asked of no longer held (`vfs_stamp_failed`) */
     uint32_t walk_lost; /* how many of its stamps in a row no longer held (`vfs_seq_lost`) */
     int walk_crowd;     /* its call keeps the changes of names back (`vfs_seq_lost_end`) */
-    int walk_free;      /* its call uses names without the big lock (`vfs_names_lock`) */
     /* The stamp a backend's open checks before its effects, set by the
      * call around the open and NULL otherwise (`vfs_consume_still`). */
     const struct vfs_stamp *walk_consume;
-    /* Where the walks of this thread under the big lock stand while they may
-     * sleep, each NULL or a pointer into the walk's frame, which a KRFFS
-     * relocation moves (`vfs_repoint`) and whose directories a removal finds
-     * in use (`vfs_walk_holds`). */
-    struct vfs_ref *walk_holds[WALK_HOLDS];
-    /* The answers of this thread's walks on a KRFFS, kept until its system
-     * call ends (`struct walk_keep` in vfs.c, `vfs_walk_keeps_end`). */
-    struct walk_keep *walk_keeps;
-    /* The keep the thread's next walk takes its answer's keep from, which
-     * the walk allocates before it finds anything, so that no sleep comes
-     * between its last check and the hold (`walk_keep_take` in vfs.c);
-     * freed with the keeps. */
-    struct walk_keep *walk_spare;
     /* The operations on mounts the thread has begun and not ended
      * (`vfs_enter`), and whether it has left detached mounts for the end of
      * its call to reap, since a thread on a mount would wait there for itself
@@ -2000,8 +1983,8 @@ uintptr_t exec_stack_span(uintptr_t top, uintptr_t mmap_base, uintptr_t bottom, 
 
 /**
  * Make `*map` a private mapping of the regular file at `ref`, whose
- * attributes on a mount other than the KRFFS root are `vst`, for
- * `elf_load_image_at` to map the program's segments by, as execve does.
+ * attributes are `vst`, for `elf_load_image_at` to map the program's segments
+ * by, as execve does.
  * `*map`, NULL on the call, stays NULL for a file that is not regular,
  * whose segments the loader copies. The caller puts the mapping
  * (`vm_file_put`). 0, -ENOMEM or the open's error. Defined in

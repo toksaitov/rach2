@@ -709,9 +709,9 @@ static void kbd_run(void)
  * `byte_at_work`, or while `kbd.apart` is set to `byte_apart`, here or on the
  * processor that moves the driver on already.
  *
- * Runs in interrupt context (ISR_UNLOCKED), with an arbitrary process's page
- * directory loaded, so it translates through the kernel's own directory around
- * the work, which may touch kernel data the interrupted one does not map.
+ * Runs in interrupt context, with an arbitrary process's page directory loaded,
+ * so it translates through the kernel's own directory around the work, which
+ * may touch kernel data the interrupted one does not map.
  */
 static void kbd_irq(isr_params_t *params)
 {

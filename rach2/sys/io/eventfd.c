@@ -32,9 +32,8 @@
  * The counter. `lock` is over `count` and `hooks`, which a kernel signal
  * from an interrupt handler changes and walks, `closed`, and `refs`, which
  * counts the open description, until its last close, and each kernel
- * holder: the descriptor's calls and its last close run without the big
- * lock (FILE_OPS_UNLOCKED), beside holders that take and drop references
- * with or without it, as Linux's eventfd_ctx keeps a kref.
+ * holder: the descriptor's calls and its last close run beside holders that
+ * take and drop references, as Linux's eventfd_ctx keeps a kref.
  */
 struct eventfd {
     struct anon_obj anon;
@@ -214,10 +213,9 @@ static int32_t eventfd_write(fd_entry_t *e, const char __user *buf, uint32_t cou
 
 /** poll of an eventfd: POLLIN while the counter is not zero, POLLOUT
  * while it is below EFD_MAX and POLLERR at 0xFFFFFFFFFFFFFFFF, which only
- * a kernel signal reaches, among `events`, and its wait queue. It runs
- * without the big lock (FILE_OPS_POLL_UNLOCKED) and reads the counter under
- * the counter's lock, since a 64-bit word is two loads on i686, where
- * Linux's eventfd_poll reads it once after poll_wait (fs/eventfd.c:
+ * a kernel signal reaches, among `events`, and its wait queue. It reads the
+ * counter under the counter's lock, since a 64-bit word is two loads on i686,
+ * where Linux's eventfd_poll reads it once after poll_wait (fs/eventfd.c:
  * 118-174). */
 static short eventfd_poll(fd_entry_t *e, short events, struct wait_queue **wq)
 {
@@ -281,11 +279,10 @@ static void eventfd_close(fd_entry_t *e)
     eventfd_put(ev);
 }
 
-/* Every operation runs without the big lock, under the counter's lock and
- * its wait queue's, as Linux's eventfd_read, eventfd_write and
- * eventfd_release take only ctx->wqh.lock (fs/eventfd.c:109-116, 214-280):
- * a write that ends another thread's epoll wait takes no lock of the whole
- * kernel. */
+/* Every operation runs under the counter's lock and its wait queue's, as
+ * Linux's eventfd_read, eventfd_write and eventfd_release take only
+ * ctx->wqh.lock (fs/eventfd.c:109-116, 214-280): a write that ends another
+ * thread's epoll wait takes no lock of the whole kernel. */
 static const struct file_ops eventfd_ops = {
     eventfd_read,  eventfd_write, eventfd_poll, NULL,
     eventfd_close, NULL,          NULL,         FILE_OPS_UNLOCKED | FILE_OPS_POLL_UNLOCKED};

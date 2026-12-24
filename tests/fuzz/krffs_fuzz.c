@@ -128,6 +128,8 @@ int LLVMFuzzerTestOneInput(const unsigned char *data, unsigned long size)
     mount.withdrawn = 0;
     mount.on_halt = 0;
     mount.on_move = 0;
+    mount.ring = 0;
+    mount.owner = 0;
     for (i = 0; i < 64; i++) {
         uint64_t node;
         unsigned j;

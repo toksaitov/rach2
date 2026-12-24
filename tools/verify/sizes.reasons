@@ -229,8 +229,6 @@ rach2/sys/arch/x86/cmos.c:rtc_decode complexity 31 a parser over an external for
 
 
 
-rach2/sys/syscall_fs.c:fstat_fill_attrs complexity 40 one system call's contract, its checks in the order the manual page lists the errors
-rach2/sys/syscall_fs.c:rename_root_names params 7 the parameters are one rename's two ends, its flags, its trailing slashes and the stamp of its walks, as do_rename has them
 rach2/sys/syscall_fs.c:rename_mounted_names params 7 the parameters are one rename's two ends, its flags, its trailing slashes and the stamp of its walks, as do_rename has them
 rach2/sys/syscall_fs.c:open_unlocked_by params 7 the parameters are one open's, with the file a handle names and the descriptor its caller may keep; a struct for them would be filled and unpacked once
 rach2/sys/syscall_fs.c:readv_dgram params 7 the parameters are the parts of one receive's answer; a struct for them would be filled and unpacked once
@@ -438,7 +436,6 @@ tests/host/libtsm_probes_hosttest.c:on_draw params 10 the parameters are those o
 tests/host/libtsm_width_hosttest.c:draw_cell params 10 the parameters are those of libtsm's tsm_screen_draw_cb, which the library calls
 
 tests/host/lock_hosttest.c:as params 7 the parameters are the arguments of one call the test makes, passed through
-tests/host/lock_hosttest.c:as_on params 8 the parameters are the arguments of one call the test makes, passed through
 
 tests/host/mbinfo_hosttest.c:row_framebuffers complexity 31 a test's rows, each a case, read as one table
 tests/host/mbinfo_hosttest.c:row_framebuffers lines 143 a test's rows, each a case, read as one table

@@ -41,10 +41,9 @@ int usb_init(void);
 /**
  * Start the USB thread, kusbd, which alone serves the stack from then on: the
  * controllers' interrupts wake it to drain their event rings and to step the
- * devices, with interrupts on and without the big lock. It also starts
- * `usb-storage`, which makes disks of the sticks (usbdisk.h). Called once init
- * has its pid, as the other kernel threads are, under the big lock; does
- * nothing when no controller came up or the threads run.
+ * devices, with interrupts on. It also starts `usb-storage`, which makes disks
+ * of the sticks (usbdisk.h). Called once init has its pid, as the other kernel
+ * threads are; does nothing when no controller came up or the threads run.
  */
 void usb_thread_start(void);
 
@@ -58,8 +57,7 @@ void usb_thread_park(void);
 
 /**
  * Ask the USB thread for a pass, for work an interrupt does not announce: a
- * request handed to a stick or a class driver's request. From any context,
- * with or without the big lock.
+ * request handed to a stick or a class driver's request. From any context.
  */
 void usb_kick(void);
 
@@ -85,9 +83,9 @@ void usb_serve_idle(void);
  * stepped.
  *
  * Called from each tick of the boot processor and from its services' timer,
- * with interrupts off and without the big lock, and looks at the controllers
- * once in IDLE_LOOK_TICKS; does nothing before `usb_init` has brought a
- * controller up, after `usb_stop`, or while the thread polls or has work.
+ * with interrupts off, and looks at the controllers once in IDLE_LOOK_TICKS;
+ * does nothing before `usb_init` has brought a controller up, after `usb_stop`,
+ * or while the thread polls or has work.
  */
 void usb_poll(void);
 

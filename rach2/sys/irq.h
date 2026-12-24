@@ -52,8 +52,7 @@ void register_isr_handler(uint8_t vector, isr_handler_t handler, const char *nam
 void isr_register_flags(uint8_t vector, isr_handler_t handler, unsigned int flags);
 
 /** Mark every handler on the chain of exception `vector`, below 32,
- * ISR_UNLOCKED, as `isr_register_flags` does: the page fault's, once the
- * fault takes its own locks. */
+ * ISR_UNLOCKED, as `isr_register_flags` does. */
 void exception_unlock(uint8_t vector);
 
 /** Replace a vector's entire chain with a single `handler` named `name`,

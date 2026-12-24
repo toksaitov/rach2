@@ -1129,15 +1129,11 @@ uint32_t unix_inode(const fd_entry_t *e)
 }
 
 /* The model KRFFS root of the exe rows, another mount, the program's file
- * and its description, and the path the root gives the program's node now,
- * NULL for none. */
-krffs_file_system_t *krffs_fs;
-const struct vfs_type vfs_krffs_type = {"krffs", 0, 0, 1, 0};
+ * and its description, and the path the file has now, NULL for none. */
+const struct vfs_type vfs_krffs_type = {"krffs", 0, 0, 0};
 static struct vfs_mount root_mount, other_mount;
-static krffs_file_system_t root_fs;
-static krffs_node_t root_dir, program;
+static char root_dir, program; /* only their addresses matter */
 static struct open_file exe_ofd;
-static const char *program_path;
 static const char *mounted_path;
 static const char *reader_root;
 static int file_holds, mount_locks;
@@ -1181,7 +1177,7 @@ static int entry_lookup(struct vfs_mount *mnt, void *parent, const char *leaf, v
 
 static const struct vfs_ops entry_ops = {
     .lookup = entry_lookup, .hold = entry_hold, .put = entry_put};
-static const struct vfs_type entry_type = {"entries", NULL, &entry_ops, 1, 0};
+static const struct vfs_type entry_type = {"entries", NULL, &entry_ops, 0};
 static char exec_path[] = "/tmp/a";
 /* The path a description was opened by, and the text it keeps it in. */
 static const char named_path[] = "/srv/named";
@@ -1493,45 +1489,6 @@ void vfs_desc_close(struct vfs_mount *mnt, void *node, void *handle)
     parent.node = node;
     vfs_ref_put(&parent);
     mnt->visits_shared.given++;
-}
-
-/** The path the root gives `node`: `program_path` for the program. Returns
- *  0, or -1 for another node, for a program with no name, and when `size`
- *  does not hold the path. */
-int krffs_node_path(krffs_node_t *node, char *buf, uint32_t size)
-{
-    uint32_t n = program_path ? (uint32_t)k_strlen(program_path) : 0;
-
-    if (node != &program || !program_path || n + 1 > size) {
-        return -1;
-    }
-    k_memcpy(buf, program_path, n + 1);
-    return 0;
-}
-
-/** The header of `node`, a node in this file's memory: a copy, 0. */
-int krffs_node_head(const krffs_node_t *node, krffs_node_t *out)
-{
-    *out = *node;
-    return 0;
-}
-
-/** The node at `path`: the program at `program_path`, and NULL for any
- *  other path. */
-krffs_node_t *krffs_resolve(const char *path)
-{
-    return program_path && __builtin_strcmp(path, program_path) == 0 ? &program : NULL;
-}
-
-/** `krffs_resolve`, with `*err` 0 when found and -ENOENT when not. */
-krffs_node_t *krffs_resolve_err(const char *path, int *err)
-{
-    krffs_node_t *node = krffs_resolve(path);
-
-    if (err) {
-        *err = node ? 0 : -ENOENT;
-    }
-    return node;
 }
 
 const struct vfs_type vfs_tmpfs_type = {.nodev = 1};
@@ -2854,8 +2811,6 @@ static void exe_links(void)
     uint32_t refs;
     char buf[64];
 
-    krffs_fs = &root_fs;
-    root_fs.node = &root_dir;
     root_mount.type = &vfs_krffs_type;
     k_memset(&space, 0, sizeof(space));
     space.users = 1;
@@ -2864,8 +2819,7 @@ static void exe_links(void)
     space.exe_file = &exe_ofd;
     exe_ofd.vmnt = &root_mount;
     exe_ofd.vnode = &program;
-    k_strncpy((char *)program.name, "b", sizeof(program.name));
-    program_path = "/tmp/b";
+    mounted_path = "/tmp/b";
     process.mm = &space;
     check(procfs_readlink_exe(7, buf, (int)sizeof(buf)) == 6 &&
               __builtin_memcmp(buf, "/tmp/b", 6) == 0,
@@ -2877,8 +2831,7 @@ static void exe_links(void)
           "the resolver goes on from the program's file itself");
     check(mount_refs(&root_mount) == refs + 1, "the file's mount comes counted for the resolver");
     vfs_desc_close(ref.mnt, ref.node, NULL);
-    program.name[0] = '\0';
-    program_path = NULL;
+    mounted_path = NULL;
     check(procfs_readlink_exe(7, buf, (int)sizeof(buf)) == 16 &&
               __builtin_memcmp(buf, "/tmp/a (deleted)", 16) == 0,
           "a program whose name is gone reads as its exec's path, deleted");
@@ -2897,7 +2850,6 @@ static void exe_links(void)
               __builtin_memcmp(buf, "/tmp/a (deleted)", 16) == 0,
           "an unlinked mounted file keeps its saved name and deleted mark");
     process.mm = NULL;
-    krffs_fs = NULL;
 }
 
 /** Read a real held-name record through procfs, including its deleted mark. */
@@ -3326,14 +3278,11 @@ static void maps_names_row(void)
     static struct vm_file shared_file;
 
     k_memset(&space, 0, sizeof(space));
-    krffs_fs = &root_fs;
-    root_fs.node = &root_dir;
     root_mount.type = &vfs_krffs_type;
     k_memset(&exe_ofd, 0, sizeof(exe_ofd));
     exe_ofd.vmnt = &root_mount;
     exe_ofd.vnode = &program;
-    k_strncpy((char *)program.name, "b", sizeof(program.name));
-    program_path = "/tmp/b";
+    mounted_path = "/tmp/b";
     space.exe_file = &exe_ofd;
     space.users = 1;
     space.holds = 1;
@@ -3379,8 +3328,7 @@ static void maps_names_row(void)
               mount_locks == 0,
           "and every reference taken goes back");
     kfree(t.buf);
-    program.name[0] = '\0';
-    program_path = NULL;
+    mounted_path = NULL;
     procfs_text_init(&t);
     check(pid_text(&t, 7, SYNTH_PROC_MAPS, 0) > 0 && !t.nomem &&
               text_has(t.buf, t.len, " /tmp/a (deleted)\n40000000"),
@@ -3389,7 +3337,6 @@ static void maps_names_row(void)
           "and the second reading gives back what it took");
     kfree(t.buf);
     exe_ofd = saved_ofd;
-    krffs_fs = NULL;
     process.mm = saved_mm;
     k_memset(&space, 0, sizeof(space));
 }

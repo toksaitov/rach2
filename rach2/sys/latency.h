@@ -9,12 +9,12 @@
 
 /*
  * Four are kept, each a maximum in microseconds from `timer_now_us`: the gap
- * between two timer passes, which a tick delayed by interrupts held off or by a
- * wait for the big lock makes long; a block request from its taking to its
- * completion; a caller's wait for the request limit before it could take one;
- * and a console line from the moment it became readable to the moment a reader
- * had it. `/proc/stat` prints them as `latency_timer_us`, `latency_disk_us`,
- * `latency_diskwait_us` and `latency_console_us`.
+ * between two timer passes, which a tick delayed by interrupts held off makes
+ * long; a block request from its taking to its completion; a caller's wait for
+ * the request limit before it could take one; and a console line from the
+ * moment it became readable to the moment a reader had it. `/proc/stat` prints
+ * them as `latency_timer_us`, `latency_disk_us`, `latency_diskwait_us` and
+ * `latency_console_us`.
  */
 
 #define LAT_TIMER     0

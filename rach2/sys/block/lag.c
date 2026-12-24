@@ -21,9 +21,9 @@
  * Its control file, /sys/kernel/debug/block/lag (lagctl.c), changes the lag,
  * holds the answers and fails the transfers it chooses while the system
  * runs.
- * The block layer calls it without the big lock: its queue, its clock and
- * its counts are under `lag_lock`, and the transfer it runs at submit calls
- * the disk's polled functions, which take the disk's own locks.
+ * Its queue, its clock and its counts are under `lag_lock`, and the transfer it
+ * runs at submit calls the disk's polled functions, which take the disk's own
+ * locks.
  */
 
 #include "../idle_timer.h"
@@ -81,11 +81,11 @@ static block_device_t dead_device; /* rach2.blockdead=P: the partition's own dev
 static uint64_t dead_start;        /* where that partition starts, or 0 for none */
 static int dead_set;
 
-/** The lag clock as it stands now: `lag_ticks` and the ticks `kernel_ticks`
- * has counted since the tick's last call, which a boot processor's tick
- * that found the big lock held left out; `lag_ticks` alone while a fixture
- * holds the queue, since the tick then does not advance it. `lag_lock` is
- * held, which the tick takes to change both. */
+/** The lag clock as it stands now: `lag_ticks` and the ticks `kernel_ticks` has
+ * counted since the tick's last call, which another processor counts when the
+ * boot processor's tick is late; `lag_ticks` alone while a fixture holds the
+ * queue, since the tick then does not advance it. `lag_lock` is held, which the
+ * tick takes to change both. */
 static uint32_t lag_clock(void)
 {
     return lag_held ? lag_ticks : lag_ticks + ((uint32_t)kernel_ticks - lag_seen);

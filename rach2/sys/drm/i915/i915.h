@@ -50,15 +50,13 @@
  * wait the pages and madvise state are looked up again. The engines'
  * requests, rings and submission are under each engine's `lock`.
  *
- * The driver runs without the big lock, which it takes only to leave the
- * memory notifier's list. The order, outermost first: a DRM
- * device's `mode_lock`; a file's context list lock (`struct i915_file`); the
- * GEM lock, then the other locks of objects, which may sleep; a reservation's
- * lock; then the locks of the hardware, which a holder takes with interrupts
- * off and never sleeps under: an engine's lock, the frequency lock of RPS, then
- * the register lock of forcewake and of any read and write the interrupt
- * handler also makes, then the interrupt mask's. The interrupt handler takes
- * only the hardware locks.
+ * The order of the locks, outermost first: a DRM device's `mode_lock`; a file's
+ * context list lock (`struct i915_file`); the GEM lock, then the other locks of
+ * objects, which may sleep; a reservation's lock; then the locks of the
+ * hardware, which a holder takes with interrupts off and never sleeps under: an
+ * engine's lock, the frequency lock of RPS, then the register lock of forcewake
+ * and of any read and write the interrupt handler also makes, then the
+ * interrupt mask's. The interrupt handler takes only the hardware locks.
  *
  * Interrupts. Every source is masked and its enable cleared before the
  * device's message is enabled, and a source is unmasked only once the
@@ -2157,10 +2155,9 @@ void i915_irq_handle(struct drm_i915_private *i915);
 
 /**
  * Wait until no handler of `i915`'s message runs on another processor,
- * Linux's synchronize_irq: the message's handler runs without the big
- * lock, so a teardown that clears a hook or frees what a handler reaches
- * waits here after it has made the handler stop reaching it. Process
- * context.
+ * Linux's synchronize_irq: a teardown that clears a hook or frees what a
+ * handler reaches waits here after it has made the handler stop reaching it.
+ * Process context.
  */
 void i915_irq_sync(struct drm_i915_private *i915);
 
@@ -4272,9 +4269,8 @@ uint32_t i915_tiled_offset(uint32_t tiling, uint32_t stride, uint32_t swizzle, u
  * Contexts, requests and parameters (i915_gem_context.c, i915_request.c,
  * i915_getparam.c), after Linux 6.12's gem/i915_gem_context.c,
  * gt/intel_context.c, i915_request.c, gt/intel_ring_submission.c,
- * i915_getparam.c and i915_query.c. Every call is made under the big
- * kernel lock; those that wait may sleep, and the lock is let go while
- * they do.
+ * i915_getparam.c and i915_query.c. A call takes the locks the head of this
+ * file names; one that waits may sleep, and lets the GEM lock go while it does.
  */
 
 struct i915_gem_context;
@@ -4690,11 +4686,10 @@ int32_t i915_gt_wait_for_idle(struct drm_i915_private *i915, int intr);
  */
 struct i915_request *i915_request_throttle_target(struct intel_context *ce, int64_t before);
 
-/** Give the chip each request whose last fence signalled outside the big
- * kernel lock, on every device, then run the retire worker's pass where it
- * is due or a last request signalled to a listener: the submission
- * worker's work, which a host test calls itself. Returns the engines it
- * moved. */
+/** Give the chip each request whose last fence has signalled since the last
+ * call, on every device, then run the retire worker's pass where it is due or a
+ * last request signalled to a listener: the submission worker's work, which a
+ * host test calls itself. Returns the engines it moved. */
 int i915_submit_work(void);
 
 /** Retire every request whose breadcrumb the chip has written, oldest

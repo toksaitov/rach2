@@ -185,12 +185,11 @@ int sched_wake_blocked(process_t *p);
 /**
  * Make `p` ready as `sched_make_ready` does if it is stopped, testing the
  * state under the thread's own lock, as Linux's `signal_wake_up_state` wakes
- * a TASK_WAKEKILL sleeper through `try_to_wake_up`'s test: a SIGKILL posted
- * without the big lock may end a stop at the same moment as a holder of it,
- * a SIGCONT, an attach or a tracer's request, and one of them makes the
- * thread ready. A thread in any other state is left as it is. Interrupts may
- * be on or off; the caller holds no spinlock that comes after the threads'
- * own.
+ * a TASK_WAKEKILL sleeper through `try_to_wake_up`'s test: a SIGKILL may end a
+ * stop at the same moment as a SIGCONT, an attach or a tracer's request, and
+ * one of them makes the thread ready. A thread in any other state is left as it
+ * is. Interrupts may be on or off; the caller holds no spinlock that comes
+ * after the threads' own.
  */
 void sched_wake_stopped(process_t *p);
 
@@ -531,12 +530,12 @@ void sched_hold_waits(int hold);
 
 /** Give `child`, a thread fork or clone has just made from `parent` and
  * placed on `child->cpu`, its scheduling group and its fair entity, once
- * the fork can no longer fail and before the child is made ready. The big
- * lock is held; sched_lock is not. */
+ * the fork can no longer fail and before the child is made ready. The caller
+ * does not hold sched_lock. */
 void sched_fork(process_t *child, process_t *parent);
 
 /** Read selection attempts (index 0) or ready entries examined (1), modulo
- * 2^32. Other indices return zero. The caller holds the big lock. */
+ * 2^32. Other indices return zero. */
 uint32_t sched_work_count(unsigned int index);
 
 /*
@@ -629,12 +628,11 @@ void sched_cpu_ticks(int c, uint64_t *user, uint64_t *busy, uint64_t *idle, uint
  * and charge each busy one to the current process as user time
  * when `user` is set and as system time when it is not, and to its
  * process's virtual, profiling and POSIX CPU-time timers, whose signals it
- * leaves for a holder of the big lock to post; with the cycle account on
- * (`sched_cycle_account`), a tick found in user mode that was due, at `due`
- * on the monotonic clock, before the processor's last return to user mode
- * is charged as system time, and `due` is 0 when the timer keeps no such
- * time. Called by each processor's timer tick alone, without the big lock
- * and with interrupts off. */
+ * posts; with the cycle account on (`sched_cycle_account`), a tick found in
+ * user mode that was due, at `due` on the monotonic clock, before the
+ * processor's last return to user mode is charged as system time, and `due` is
+ * 0 when the timer keeps no such time. Called by each processor's timer tick
+ * alone, with interrupts off. */
 void sched_account_tick(int user, int64_t due);
 
 /* Nonzero for the cycle account, `rach2.cycleaccount` on the command line:

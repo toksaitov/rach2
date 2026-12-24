@@ -356,7 +356,9 @@ static void wlan_rfkill_apply(struct wlan_work *work)
 }
 
 /** The switch's soft block, from /dev/rfkill or sysfs; the worker applies
- * it. Process context under the big lock, which orders two of them. */
+ * it. Process context under the mutex of the switches, which orders two of
+ * them; the station's lock is not taken, since a radio registers its switch
+ * with that lock held. */
 static int wlan_rfkill_set_block(void *data, int blocked)
 {
     struct wlan *wlan = data;
@@ -433,8 +435,21 @@ static int radio_valid(const struct wlan_radio *radio)
     return radio_name_valid(radio->name) && band_valid(&radio->band);
 }
 
-/** `wlan_register_radio` under the configuration's lock and the station's. */
-static int radio_add(struct wlan_radio *radio, struct wlan **out)
+/** Undo the registration of `wlan` that failed with `rc`, whose switch is
+ * withdrawn: a write of /dev/rfkill may have queued its records already, so the
+ * station, marked as going, is the caller's to free once it has given up the
+ * lock that they take. */
+static int radio_fail(struct wlan *wlan, struct wlan **failed, int rc)
+{
+    wlan->removing = 1;
+    rfkill_unregister(wlan->rfkill);
+    *failed = wlan;
+    return rc;
+}
+
+/** `wlan_register_radio` under the configuration's lock and the station's.
+ * `*failed` is a station for the caller to free (`radio_fail`), or NULL. */
+static int radio_add(struct wlan_radio *radio, struct wlan **out, struct wlan **failed)
 {
     struct wlan *wlan;
     unsigned i, slot;
@@ -471,40 +486,37 @@ static int radio_add(struct wlan_radio *radio, struct wlan **out)
     }
     k_memcpy(phy, "phy", 3);
     k_itoa((int)next_phy, phy + 3, 4, 10, 0);
+    /* A write of /dev/rfkill may ask for a block as soon as the switch is
+     * registered: its records are ready, and its word stands. */
+    for (i = 0; i < 2; ++i) {
+        wlan->rfkill_work[i].wlan = wlan;
+        wlan->rfkill_work[i].run = wlan_rfkill_apply;
+    }
+    wlan->soft_blocked = WLAN_SOFT_UNSET;
     rc = rfkill_register(phy, RFKILL_TYPE_WLAN, (int)next_phy, &wlan_rfkill_ops, wlan,
                          &wlan->rfkill);
     if (rc < 0) {
         kfree(wlan);
         return rc;
     }
-    for (i = 0; i < 2; ++i) {
-        wlan->rfkill_work[i].wlan = wlan;
-        wlan->rfkill_work[i].run = wlan_rfkill_apply;
-    }
-    wlan->soft_blocked = (unsigned)rfkill_soft_blocked(wlan->rfkill);
+    (void)arch_atomic_cmpxchg(&wlan->soft_blocked, WLAN_SOFT_UNSET,
+                              (uint32_t)rfkill_soft_blocked(wlan->rfkill));
     wlan->blocked = wlan->soft_blocked;
     wlan_bss_init(&wlan->bss_table);
     wlan_scan_attach(&wlan->scan, wlan, wlan_event, radio, &wlan->band, &wlan->bss_table);
     rc = wlan_data_attach(wlan, wlan_event);
-    if (rc < 0) {
-        rfkill_unregister(wlan->rfkill);
-        kfree(wlan);
-        return rc;
-    }
+    if (rc < 0)
+        return radio_fail(wlan, failed, rc);
     rc = wlan_sta_attach(wlan);
     if (rc < 0) {
         wlan_data_detach(wlan);
-        rfkill_unregister(wlan->rfkill);
-        kfree(wlan);
-        return rc;
+        return radio_fail(wlan, failed, rc);
     }
     rc = netdev_register(&wlan->netdev);
     if (rc < 0) {
         wlan_sta_detach(wlan);
         wlan_data_detach(wlan);
-        rfkill_unregister(wlan->rfkill);
-        kfree(wlan);
-        return rc;
+        return radio_fail(wlan, failed, rc);
     }
     radio->index = next_phy++;
     radio->wlan = wlan;
@@ -516,13 +528,19 @@ static int radio_add(struct wlan_radio *radio, struct wlan **out)
 /** Validate and register a borrowed radio, leaving it down on success. */
 int wlan_register_radio(struct wlan_radio *radio, struct wlan **out)
 {
+    struct wlan *failed = 0;
     int rc;
 
     net_config_lock();
     wlan_lock();
-    rc = radio_add(radio, out);
+    rc = radio_add(radio, out, &failed);
     wlan_unlock();
     net_config_unlock();
+    if (failed) {
+        wlan_cancel_work(&failed->rfkill_work[0]);
+        wlan_cancel_work(&failed->rfkill_work[1]);
+        kfree(failed);
+    }
     return rc;
 }
 

@@ -246,11 +246,11 @@ struct kvm_tdp_format {
 
 /*
  * The operations of a processor's backend, svm.c or vmx.c, which the
- * kernel picks at boot by `probe`. Each runs with interrupts on unless it
- * says otherwise. None is called under the big lock: `vm_init` runs under
- * `kvm_backend_lock`, one VM's at a time, `probe`, `vm_free`, `vcpu_init`,
- * `vcpu_free`, `check_extension` and `tsc_scaling` under no lock, and the
- * rest in the thread that holds the vCPU (`mutex`).
+ * kernel picks at boot by `probe`. Each runs with interrupts on unless it says
+ * otherwise. `vm_init` runs under `kvm_backend_lock`, one VM's at a time,
+ * `probe`, `vm_free`, `vcpu_init`, `vcpu_free`, `check_extension` and
+ * `tsc_scaling` under no lock, and the rest in the thread that holds the vCPU
+ * (`mutex`).
  *
  * `probe` answers whether the processor has the extension and the firmware
  * leaves it usable: 1 or 0. `vm_init` and `vm_free` make and free the

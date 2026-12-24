@@ -46,17 +46,16 @@
  * the owner's command had ended before the drive went idle, and the owner
  * finds the drive idle again when it wakes.
  *
- * No big lock is taken. Each channel's registers and state are under its
- * own spinlock, as libata's port is under `ap->lock` (drivers/ata/
- * libata-core.c:5567), taken with interrupts off: the owner, the callers
- * of every processor and the interrupt and the tick meet there. A data port
- * sequence waits for the idle drive without it, checks the drive is idle
- * again under it and holds it from there to its last sector, as libata's
- * PIO lets the lock go while BSY persists and moves a sector under it
- * (libata-sff.c:1210-1250), so no other caller's command can land in its
- * data phase; an owner holds it to program and start its command
- * (libata-core.c:5063, issued under the lock) and for each read of the
- * status, and sleeps without it.
+ * Each channel's registers and state are under its own spinlock, as libata's
+ * port is under `ap->lock` (drivers/ata/libata-core.c:5567), taken with
+ * interrupts off: the owner, the callers of every processor and the interrupt
+ * and the tick meet there. A data port sequence waits for the idle drive
+ * without it, checks the drive is idle again under it and holds it from there
+ * to its last sector, as libata's PIO lets the lock go while BSY persists and
+ * moves a sector under it (libata-sff.c:1210-1250), so no other caller's
+ * command can land in its data phase; an owner holds it to program and start
+ * its command (libata-core.c:5063, issued under the lock) and for each read of
+ * the status, and sleeps without it.
  *
  * A wait for the drive sleeps when it can and polls when it must. From a
  * system call, with interrupts on, the caller reads the status register a
@@ -483,9 +482,9 @@ static void ata_release(struct ata_channel *ch)
 
 /**
  * The clock of channel `ch` as it stands now: its `ticks` and the ticks
- * `kernel_ticks` has counted since `ata_tick` last counted them, which a
- * boot processor's tick that found the big lock or this lock held left
- * out. The channel's lock is held, which the tick takes to change both.
+ * `kernel_ticks` has counted since `ata_tick` last counted them, which a tick
+ * that found this lock held left out. The channel's lock is held, which the
+ * tick takes to change both.
  */
 static uint32_t ata_clock(const struct ata_channel *ch)
 {
@@ -757,13 +756,12 @@ static int ata_lock_idle(struct ata_channel *ch, uint32_t *flags)
 }
 
 /**
- * The channel's interrupt, which runs without the big lock (ISR_UNLOCKED),
- * as libata's `__ata_sff_interrupt` runs under the host's lock alone
- * (drivers/ata/libata-sff.c:1461-1471): reading the status register clears
- * the drive's interrupt request, and the sleepers re-read it themselves.
- * The status is read only when the channel's lock is free: a holder is
- * reading it already, in a data port sequence that may last seconds, and
- * the interrupt does not wait for that.
+ * The channel's interrupt, which runs as libata's `__ata_sff_interrupt` runs
+ * under the host's lock alone (drivers/ata/libata-sff.c:1461-1471): reading the
+ * status register clears the drive's interrupt request, and the sleepers
+ * re-read it themselves. The status is read only when the channel's lock is
+ * free: a holder is reading it already, in a data port sequence that may last
+ * seconds, and the interrupt does not wait for that.
  */
 static void ata_irq(isr_params_t *params)
 {

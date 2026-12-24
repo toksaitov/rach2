@@ -1441,8 +1441,8 @@ int devbpf_sock_filter(int fd, struct sock_fprog_k **out)
  * bpf(2): the commands a cgroup's device rules and packet filters need, as
  * Docker's runc and systemd give them, and a socket's filter, as
  * NetworkManager's n-acd gives it; every other command, and every other
- * program type, is EINVAL, as on a kernel built without them. It runs without
- * the big lock: a descriptor holds its program or map to the end of the call.
+ * program type, is EINVAL, as on a kernel built without them. A descriptor
+ * holds its program or map to the end of the call.
  */
 static long sys_bpf(isr_params_t *params)
 {

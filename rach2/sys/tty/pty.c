@@ -1724,7 +1724,6 @@ int pty_open_master(int pts, int flags)
     }
     e = fd_slot(current_proc->fds, fd);
     e->type = FD_TYPE_PTM;
-    e->node = NULL;
     e->sock = NULL;
     e->ops = &ptm_ops;
     e->priv = p;
@@ -1860,7 +1859,6 @@ static int pty_open_ask(const struct pts_ask *ask, int flags)
     }
     e = fd_slot(current_proc->fds, fd);
     e->type = FD_TYPE_PTS;
-    e->node = NULL;
     e->sock = NULL;
     e->ops = &pts_ops;
     if ((flags & 3) == 1) {

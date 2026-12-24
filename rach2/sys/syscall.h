@@ -99,37 +99,6 @@ void syscall_loop_drain(void);
  */
 long ioctl_fd(int fd, uint32_t request, uintptr_t arg);
 
-struct krffs_node;
-
-/**
- * Whether anything holds the KRFFS root node `node`: a descriptor, an end of a
- * FIFO, a descriptor in flight, a file mapping or the address space of a
- * program (`fd_node_holders`).
- *
- * The debug shell removes and renames through the file system directly, below
- * the system call layer, which keeps the rule that a held node is orphaned and
- * not freed, so it asks here and keeps no copy of the rule.
- */
-int fs_node_is_held(const struct krffs_node *node);
-
-/**
- * Move every reference to the KRFFS root node `from` to `to`, where the file
- * now is; nothing when `from` is NULL or is `to`. The debug shell writes
- * through the file system directly, and a write that grows a file past its
- * extent relocates it. The sweep over descriptors, descriptions, working
- * directories and roots, mounts, loop devices and locks is the VFS's
- * (`vfs_repoint`), the one place that knows every kind of holder.
- */
-void fs_node_moved(const struct krffs_node *from, struct krffs_node *to);
-
-/**
- * Free `node` of the KRFFS root, the root of a bind just unmounted, when it
- * has lost its name and nothing else holds it (`fd_node_holders`), as the
- * release of a file's last descriptor frees one. Takes the root's namespace
- * lock, which the caller may hold. May sleep.
- */
-void fs_bind_root_gone(struct krffs_node *node);
-
 struct fd_entry;
 /** The mount id and the inode number fstat gives the descriptor whose copy
  * `copy`, made by `fd_peek_hold`, the caller has, for its process's
@@ -165,11 +134,9 @@ struct vfs_mount;
 /**
  * Keep a copy of descriptor `fd` of `p`, as `fd_peek_hold` takes one, for
  * a mount operation that follows /proc/PID/fd/N to what the descriptor
- * names, until the operation ends: the copy holds the description, so a
- * mounted KRFFS volume keeps the node's open record or pin, and the KRFFS
- * root counts the copy among the node's holders (`fd_node_holders`), so
- * neither frees a node that loses its name meanwhile, as Linux's
- * `proc_fd_link` keeps the file's path. Return the record and its copy in
+ * names, until the operation ends: the copy holds the description, and with
+ * it the file, whose name may go meanwhile, as Linux's `proc_fd_link` keeps
+ * the file's path. Return the record and its copy in
  * `*entry`, or NULL with `*err` -ENOMEM or -EBADF. Release with `fd_unkeep`.
  */
 struct fd_kept *fd_keep(const struct process *p, int fd, struct fd_entry **entry, int *err);
@@ -179,17 +146,8 @@ struct fd_kept *fd_keep(const struct process *p, int fd, struct fd_entry **entry
  * back. */
 struct fd_kept *fd_keep_copy(struct fd_entry *copy, struct fd_entry **entry);
 
-/**
- * The node of `mnt` that the description `kept` holds names now, or `node`
- * when it names none there: a KRFFS relocation moves the description's node
- * (`vfs_repoint`) but not a copy taken from it before. Under the namespace
- * lock of `mnt`, which a relocation holds.
- */
-void *fd_kept_node(const struct fd_kept *kept, const struct vfs_mount *mnt, void *node);
-
-/** Let go of what `fd_keep` kept, and free the node of the KRFFS root it
- * held if it was the last holder of a node with no name. NULL is nothing.
- * May sleep; the caller holds no namespace lock. */
+/** Let go of what `fd_keep` kept. NULL is nothing. May sleep; the caller
+ * holds no namespace lock. */
 void fd_unkeep(struct fd_kept *kept);
 
 /** Transfer through an io_uring request's held file. `pos` is -1 for the

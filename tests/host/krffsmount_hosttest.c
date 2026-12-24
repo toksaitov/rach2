@@ -1,9 +1,10 @@
 /*
  * krffsmount_hosttest.c: the mounted KRFFS volume, rach2/sys/fs/krffsmount.c
- * over rach2/sys/fs/krffs.c, with the descriptor table of fd.c: relocation,
- * O_PATH pins, writeback errors, the order of the clean flag, and the error
- * a failed creation returns, a directory whose identifier another directory
- * has among them, and an fsync that writes one file.
+ * over rach2/sys/fs/krffs.c, with the descriptor table of fd.c: the one record
+ * of a node somebody holds, a read beside moves of its file, a directory
+ * removed under a walk, O_PATH pins, writeback errors, the order of the clean
+ * flag, and the error a failed creation returns, a directory whose identifier
+ * another directory has among them, and an fsync that writes one file.
  *
  * host-deps: tests/host/compat/socket_none.c
  * host-deps: tests/host/compat/vfs_name_none.c
@@ -13,11 +14,14 @@
  * host-deps: tests/host/compat/bkl_none.c tests/host/compat/rcu_none.c
  * host-deps: tests/host/compat/atomic_host.c
  * host-deps: tests/host/compat/walkseq_host.c
+ * host-deps: rach2/sys/fs/sleeplock.c tests/host/compat/spin_none.c
  * host-deps: tests/host/compat/dir_held_host.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
  *
  * `vfs_ns_lock` runs the operation queued in `waiting` before it gives the
- * caller the lock, as another process would run while the caller slept.
+ * caller the lock, as another process would run while the caller slept, and
+ * `bcache_get` the one in `copying` at the first block asked for without the
+ * lock of the headers, as another would while a read copies its bytes.
  * `cached`, `device` and `medium` model the buffer cache, the device's write
  * cache and the bytes that survive a power loss.
  *
@@ -34,6 +38,7 @@
 extern int printf(const char *format, ...);
 extern void *calloc(unsigned long count, unsigned long size);
 extern void free(void *ptr);
+extern void exit(int status);
 
 #define IMAGE_BYTES  65536u
 #define IMAGE_BLOCKS (IMAGE_BYTES / BCACHE_BLOCK_BYTES)
@@ -45,6 +50,7 @@ static block_device_t disk;
 static fd_table_t table;
 static struct open_file *descs[3];
 static void (*waiting)(void);
+static void (*copying)(void);
 /* The faults a row sets: `sync_error` and `flush_error` fail every sync or
    flush, `fail_flush_at` the flush of that count, and `fail_after_move` the
    first sync after the moved file's old node is free, counted in
@@ -58,12 +64,11 @@ static int refuse_skip; /* matching gets before the one to fail */
 /* Blocks copied from the cache to the device cache, by any of the syncs. */
 static int block_writes;
 static void (*flush_hook)(void);
-static struct krffs_open *close_at_unlink;
-static void *original;
+static struct krffs_inode *close_at_unlink;
+static uint64_t original; /* where the moved or removed file was at first */
 static char payload[8192];
 struct percpu cpu_table[NR_CPUS];
 process_t *proc_list;
-const struct vfs_type vfs_krffs_type = {0};
 
 /** Count and print a failed row. */
 static void check(int ok, const char *what)
@@ -126,44 +131,59 @@ void vfs_ns_lock(struct vfs_mount *mnt)
 {
     void (*run)(void) = waiting;
 
-    (void)mnt;
     waiting = NULL;
     if (run) {
         run();
     }
+    sleep_lock_take(&mnt->ns);
     depth++;
 }
 
 /** Require balanced mount locking. */
 void vfs_ns_unlock(struct vfs_mount *mnt)
 {
-    (void)mnt;
     check(depth > 0, "balanced mount lock");
     depth--;
+    sleep_lock_give(&mnt->ns);
 }
 
 #endif
 
-/**
- * Repoint the descriptions from `from` to `to` with fd.c's
- * `fd_ofd_repoint`, and require the mount lock held.
- */
-void vfs_repoint(struct vfs_mount *mnt, const void *from, void *to)
+/** The boot root's page cache, which no row has: nothing to write. */
+int pc_sync_wait(void)
 {
-    check(depth > 0 || mnt->ns.depth > 0, "relocation holds mount lock");
-    fd_ofd_repoint(mnt, from, to);
+    check(0, "unexpected sync of the page cache");
+    return 0;
 }
 
-/** No walk of the single-threaded test holds a directory. */
-int vfs_walk_holds(const struct vfs_mount *mnt, const void *node)
+/** The same. */
+uint32_t pc_balance_dirty(void)
+{
+    check(0, "unexpected write to the page cache");
+    return 0;
+}
+
+/** The same. */
+void pc_on_failure(void (*failed)(int rc))
+{
+    (void)failed;
+}
+
+/** The same: the page cache alone records an error here. */
+void vfs_wb_err_set(struct vfs_mount *mnt, int err)
 {
     (void)mnt;
-    (void)node;
-    return 0;
+    (void)err;
 }
 
 /* How many times the volume reported a halt. */
 static int halts;
+
+/** The flags of a mount in one step (vfs.c), on one thread here. */
+void vfs_mount_flags_set(struct vfs_mount *m, uint32_t mask, uint32_t flags)
+{
+    m->flags = (m->flags & ~mask) | (flags & mask);
+}
 
 /** Turn the halted mount read-only, as vfs.c turns it and its binds. */
 void vfs_mount_halted(struct vfs_mount *base)
@@ -179,11 +199,12 @@ void vfs_tree_closed(struct mntns *ns)
 }
 
 #ifndef KRFFS_OPEN_TEST
-/** Release the mounted open record at the description's last close. */
+/** Release the open and the hold of the node at the description's last
+ * close. */
 void vfs_desc_close(struct vfs_mount *mnt, void *node, void *handle)
 {
-    (void)node;
     kv_release(mnt, handle);
+    kv_put(mnt, node);
 }
 
 #endif
@@ -221,21 +242,67 @@ int wq_wait_event(wait_queue_t *wq, wq_cond_fn cond, void *arg)
 }
 
 #ifndef KRFFS_OPEN_TEST
-/** Count a failed row, since no row waits on a description, and return 0. */
+/** End the run: the test's one thread waits for a lock or a description that
+ * it holds itself, which nothing can end. */
 int wq_wait_event_nointr(wait_queue_t *wq, wq_cond_fn cond, void *arg)
 {
     (void)wq;
     (void)cond;
     (void)arg;
-    check(0, "unexpected description wait");
+    printf("krffsmount-hosttest: fail: a wait that nothing can end\n");
+    exit(1);
+}
+
+/** The same. */
+int wq_wait_event_killable(wait_queue_t *wq, wq_cond_fn cond, void *arg, const char *wchan)
+{
+    (void)wchan;
+    return wq_wait_event_nointr(wq, cond, arg);
+}
+
+/** A broken rule of a sleeping lock ends the run. */
+void k_panic(const char *message)
+{
+    printf("krffsmount-hosttest: panic: %s\n", message);
+    exit(1);
+}
+
+/** The clock of the sleeping locks, which stands: no hold is timed. */
+uint32_t timer_now_us(void)
+{
     return 0;
+}
+
+/** The cycle counter, which stands too. */
+uint64_t arch_cycles(void)
+{
+    return 0;
+}
+
+/** A cycle is a microsecond here. */
+uint64_t timer_cycles_us(uint64_t cycles)
+{
+    return cycles;
+}
+
+/** The one processor agrees with itself. */
+int timer_cycles_agree(void)
+{
+    return 1;
 }
 
 #endif
 
-/** Return one model cache block. */
+/** Return one model cache block, after the operation queued in `copying` when
+ * the caller has not the lock of the volume's headers. */
 struct bbuf *bcache_get(block_device_t *dev, uint64_t blk)
 {
+    void (*run)(void) = copying;
+
+    if (run && vol_of(&mount)->ring.state == SLEEP_LOCK_FREE) {
+        copying = NULL;
+        run();
+    }
     check(dev == &disk && blk < IMAGE_BLOCKS, "cache block in volume");
     if (reclaim_error && --reclaim_error == 0) {
         dev->flags |= BLOCK_WRITE_FAILED;
@@ -256,10 +323,10 @@ void bcache_release(struct bbuf *b)
 {
     (void)b;
     if (close_at_unlink && !cached[close_at_unlink->offset + KRFFS_FIELD_NAME]) {
-        struct krffs_open *o = close_at_unlink;
+        struct krffs_inode *n = close_at_unlink;
 
         close_at_unlink = NULL;
-        kv_release(&mount, o);
+        kv_release(&mount, n);
     }
 }
 
@@ -352,8 +419,7 @@ int bcache_sync_unflushed(block_device_t *dev)
     if (writes_halted || (dev->flags & BLOCK_WRITES_HALTED)) {
         return -EIO;
     }
-    if (fail_after_move &&
-        ((krffs_node_t *)(cached + offset_of(&mount, original)))->type == KRFFS_FREE_NODE &&
+    if (fail_after_move && ((krffs_node_t *)(cached + original))->type == KRFFS_FREE_NODE &&
         ++syncs_after_free == 1) {
         fail_after_move = 0;
         return -EIO;
@@ -449,7 +515,7 @@ static void setup_on_phase(uint32_t phase)
     k_memset(buffers, 0, sizeof(buffers));
     depth = sync_error = flush_error = check_clean_order = clean_writes = 0;
     writes_halted = 0;
-    waiting = NULL;
+    waiting = copying = NULL;
     flush_hook = NULL;
     fail_flush_at = 0;
     refuse_block = -1;
@@ -473,6 +539,7 @@ static void setup_on_phase(uint32_t phase)
     disk.sector_phase = phase;
     disk.sector_count = IMAGE_BYTES / BLOCK_SECTOR_SIZE;
     mount.type = &vfs_krffs_volume_type;
+    sleep_lock_init(&mount.ns, NULL, SLEEP_LOCK_NS);
     check(krffs_volume_mount(&mount, &disk, 0, NULL) == 0, "mount fixture");
     check(fd_table_init(&table) == 0, "descriptor table");
     sync_calls = flush_calls = 0;
@@ -482,6 +549,15 @@ static void setup_on_phase(uint32_t phase)
 static void setup(void)
 {
     setup_on_phase(0);
+}
+
+/** Whether the root directory alone has a record: the last hold of any other
+ * node freed its own. */
+static int records_gone(void)
+{
+    const struct krffs_inode *n = vol_of(&mount)->nodes;
+
+    return n == mount.root && !n->next && n->refs == 1;
 }
 
 /** Close every description and release the mount. */
@@ -495,24 +571,42 @@ static void teardown(void)
         }
     }
     fd_table_free(&table);
-    check(vol_of(&mount)->opens == NULL, "last close frees open records");
+    check(records_gone(), "the last holds free the records");
     check(depth == 0, "all mount locks released");
     kv_unmount(&mount);
 }
 
-/** Create a fixture file while holding the namespace lock. */
-static void *create(const char *name)
+/** Where the node of the record `node` is now. */
+static uint64_t place_of(const void *node)
 {
-    void *node = NULL;
+    return ((const struct krffs_inode *)node)->offset;
+}
+
+/** Create a fixture file, which nobody holds: its place. */
+static uint64_t create(const char *name)
+{
+    uint64_t at = KRFFS_NO_NODE;
+    void *node;
 
     vfs_ns_lock(&mount);
     check(kv_create(&mount, mount.root, name, 0644, &node) == 0, "create fixture file");
+    at = place_of(node);
+    kv_put(&mount, node);
     vfs_ns_unlock(&mount);
+    return at;
+}
+
+/** The node of `name` in the volume's root, held. */
+static void *look_up(const char *name)
+{
+    void *node = NULL;
+
+    check(kv_lookup(&mount, mount.root, name, &node) == 0, "look up a fixture name");
     return node;
 }
 
-/** Open a separate description of a fixture node. */
-static int open_node(void *node)
+/** Open a description of `name` in the volume's root, "." for the root. */
+static int open_name(const char *name)
 {
     int fd = fd_alloc(&table);
     struct open_file *ofd;
@@ -520,35 +614,63 @@ static int open_node(void *node)
     check(fd >= 0, "allocate fixture description");
     ofd = fd_slot(&table, fd)->ofd;
     ofd->vmnt = &mount;
-    ofd->vnode = node;
-    check(kv_open(&mount, node, 2, &ofd->fhandle) == 0, "open fixture node");
+    ofd->vnode = look_up(name);
+    check(kv_open(&mount, ofd->vnode, 2, &ofd->fhandle) == 0, "open fixture node");
     return fd;
 }
 
+/** Open `name` in the volume's root with no description: the handle, for
+ * `kv_release`. */
+static void *open_handle(const char *name)
+{
+    void *node = look_up(name);
+    void *handle = NULL;
+
+    check(kv_open(&mount, node, 2, &handle) == 0, "open a fixture handle");
+    kv_put(&mount, node);
+    return handle;
+}
+
+/** Create a fixture file and open it. */
+static int open_new(const char *name)
+{
+    create(name);
+    return open_name(name);
+}
+
+/** Remove `name` from the volume's root under the mount's lock, as
+ * `do_unlink` calls the type. */
+static int unlink_name(const char *name)
+{
+    int rc;
+
+    vfs_ns_lock(&mount);
+    rc = kv_unlink(&mount, mount.root, name);
+    vfs_ns_unlock(&mount);
+    return rc;
+}
+
 /**
- * Write 4096 bytes to the target, which moves it from its first offset, A,
- * to a new one, B; create a file that takes offset A and open it; and create
- * a file after the target, so that it cannot grow in place again.
+ * Write 4096 bytes to the target, which moves it from its first place, A, to a
+ * new one, B; create a file that takes place A and open it; and create a file
+ * after the target, so that it cannot grow in place again.
  */
 static void first_move(void)
 {
-    void *reused;
-
     k_memset(payload, 'B', 4096);
     check(kv_write(&mount, descs[0]->fhandle, payload, 4096, 0) == 4096, "first relocation");
-    check(descs[0]->vnode != original, "first relocation changes offset");
-    reused = create("reuse");
-    check(reused == original, "old offset reused by another file");
-    reuse_fd = open_node(reused);
+    check(place_of(descs[0]->vnode) != original, "first relocation changes the place");
+    check(create("reuse") == original, "the old place is another file's");
+    reuse_fd = open_name("reuse");
     check(kv_write(&mount, fd_slot(&table, reuse_fd)->ofd->fhandle, "R", 1, 0) == 1,
-          "write reused node");
+          "write the file at the old place");
     create("block-b");
 }
 
 /**
  * Queue `first_move` to run when this call takes the lock, then write 8192
  * bytes or, with `truncating`, truncate to 8192, through the second
- * description, which still has offset A.
+ * description: the file is at place B by the time the call has the lock.
  */
 static void second_move(void)
 {
@@ -566,44 +688,110 @@ static void second_move(void)
 }
 
 /**
- * Check that the descriptions of a file follow it through two moves while
- * another file takes its old offset. A read through the third description
- * waits while `second_move` and `first_move` run, and must read the file's
- * bytes at its new place, as must a saved handle; every description is
- * repointed, the length is the second move's, and the file at the old
- * offset keeps its own bytes. With `truncate`, the second move is a
- * truncate.
+ * Check that a file keeps its one record through two moves while another file
+ * takes its first place. A read through the third description has the file's
+ * place and goes to copy its byte when `second_move` and `first_move` run, so
+ * that the byte at that place is the other file's: it must read again at the
+ * file's new place. The length is the second move's, and the file at the old
+ * place keeps its own bytes. With `truncate`, the second move is a truncate.
  */
 static void relocation(int truncate)
 {
     struct vfs_stat st;
     char byte = 0;
-    void *current, *held;
+    void *current;
     int i;
 
     setup();
     original = create("target");
     for (i = 0; i < 3; i++) {
-        descs[i] = fd_slot(&table, open_node(original))->ofd;
+        descs[i] = fd_slot(&table, open_name("target"))->ofd;
     }
     check(kv_write(&mount, descs[0]->fhandle, "A", 1, 0) == 1, "seed target");
     create("block-a");
-    held = descs[2]->fhandle;
     truncating = truncate;
-    waiting = second_move;
+    copying = second_move;
+    check(kv_read(&mount, descs[2]->fhandle, &byte, 1, 0) == 1 && byte == 'B' && !copying,
+          "a read whose file moved while it copied reads the file where it is now");
     check(kv_read(&mount, descs[2]->fhandle, &byte, 1, 0) == 1 && byte == 'B',
-          "waiting read follows two moves despite offset reuse");
-    check(kv_read(&mount, held, &byte, 1, 0) == 1 && byte == 'B',
-          "saved open handle survives successive calls and relocations");
-    check(kv_lookup(&mount, mount.root, "target", &current) == 0, "lookup moved target");
+          "an open handle serves later calls after two moves");
+    current = look_up("target");
     for (i = 0; i < 3; i++) {
-        check(descs[i]->vnode == current && handle_of(follow_moves(descs[i]->fhandle)) == current,
-              "every description repointed from resolved offset");
+        check(descs[i]->vnode == current && descs[i]->fhandle == current,
+              "a lookup finds the record that every description has");
     }
-    check(kv_getattr(&mount, current, &st) == 0 && st.size == sizeof(payload),
+    check(kv_getattr(&mount, current, &st) == 0 && st.size == sizeof(payload) &&
+              place_of(current) != original,
           "second relocation updates target length");
+    kv_put(&mount, current);
     check(kv_read(&mount, fd_slot(&table, reuse_fd)->ofd->fhandle, &byte, 1, 0) == 1 && byte == 'R',
-          "reused offset retains its own bytes");
+          "the file at the old place keeps its own bytes");
+    teardown();
+}
+
+/**
+ * A listing whose last entry was removed, and its room given to another file,
+ * goes on with the names after it and gives none twice: the place it stopped
+ * at is no node's any more, but bytes of that file.
+ */
+static void listing_after_removal(void)
+{
+    struct vfs_dirent ent;
+    uint32_t cursor = 0;
+    void *handle;
+    int fd;
+
+    setup();
+    create("a");
+    create("b");
+    create("c");
+    fd = open_name(".");
+    handle = fd_slot(&table, fd)->ofd->fhandle;
+    check(kv_readdir(&mount, handle, &cursor, &ent) == 1 && ent.name[0] == 'a' &&
+              kv_readdir(&mount, handle, &cursor, &ent) == 1 && ent.name[0] == 'b',
+          "listing row: the first two names");
+    check(unlink_name("b") == 0 && unlink_name("a") == 0, "listing row: remove both");
+    fd = open_new("x");
+    k_memset(payload, 'x', sizeof(payload));
+    check(kv_write(&mount, fd_slot(&table, fd)->ofd->fhandle, payload, sizeof(krffs_node_t), 0) ==
+                  (int)sizeof(krffs_node_t) &&
+              place_of(fd_slot(&table, fd)->ofd->vnode) + sizeof(krffs_node_t) == cursor - 1,
+          "listing row: another file's bytes are where b was");
+    check(kv_readdir(&mount, handle, &cursor, &ent) == 1 && ent.name[0] == 'c' &&
+              kv_readdir(&mount, handle, &cursor, &ent) == 0,
+          "a listing goes on after the names removed under it");
+    teardown();
+}
+
+/**
+ * A directory that only a walk holds goes with its rmdir, and the walk then
+ * finds nothing in it and makes nothing there, though the next node made has
+ * its place.
+ */
+static void removed_under_walk(void)
+{
+    struct vfs_stat st;
+    void *dir, *node;
+    uint64_t at;
+
+    setup();
+    vfs_ns_lock(&mount);
+    check(kv_mkdir(&mount, mount.root, "gone", 0755) == 0, "a directory is made");
+    dir = look_up("gone");
+    at = place_of(dir);
+    check(kv_rmdir(&mount, mount.root, "gone") == 0, "an rmdir passes a walk's hold");
+    vfs_ns_unlock(&mount);
+    check(create("next") == at, "the next node made has the directory's place");
+    vfs_ns_lock(&mount);
+    check(kv_lookup(&mount, dir, "x", &node) == -ENOENT &&
+              kv_lookup(&mount, dir, "..", &node) == -ENOENT &&
+              kv_create(&mount, dir, "x", 0644, &node) == -ENOENT &&
+              kv_open(&mount, dir, 0, &node) == -ENOENT && kv_getattr(&mount, dir, &st) == -ENOENT,
+          "a walk finds and makes nothing in a removed directory");
+    vfs_ns_unlock(&mount);
+    kv_put(&mount, dir);
+    check(place_of(look_up("next")) == at, "the last put of a removed directory frees no node");
+    kv_put(&mount, vol_of(&mount)->nodes);
     teardown();
 }
 
@@ -616,7 +804,7 @@ static void directory(void)
 
     setup();
     create("entry");
-    fd = open_node(mount.root);
+    fd = open_name(".");
     check(kv_readdir(&mount, fd_slot(&table, fd)->ofd->fhandle, &cursor, &ent) == 1 &&
               !__builtin_memcmp(ent.name, "entry", 6),
           "directory read resolves its open handle");
@@ -627,42 +815,41 @@ static void directory(void)
 
 /**
  * Pin a file for an O_PATH description, which opens nothing, unlink it and
- * create another: the pinned node keeps its offset and its attributes, and
+ * create another: the pinned node keeps its place and its attributes, and
  * the last close frees the record and the node.
  */
 static void pinned(void)
 {
     struct open_file *ofd;
     struct vfs_stat st;
-    void *node;
+    uint64_t at;
     int fd;
 
     setup();
-    fd = open_node(create("kept"));
+    fd = open_new("kept");
     check(kv_write(&mount, fd_slot(&table, fd)->ofd->fhandle, "K", 1, 0) == 1, "seed pinned file");
     fd_free(&table, fd);
-    check(kv_lookup(&mount, mount.root, "kept", &node) == 0, "look up pinned file");
     fd = fd_alloc(&table);
     ofd = fd_slot(&table, fd)->ofd;
     ofd->vmnt = &mount;
-    ofd->vnode = node;
-    vfs_ns_lock(&mount);
-    check(mount.type->ops->pin(&mount, node, &ofd->pin) == 0, "pin the looked-up node");
-    check(kv_unlink(&mount, mount.root, "kept") == 0, "unlink pinned file");
-    vfs_ns_unlock(&mount);
-    check(create("other") != node, "pinned node keeps its offset");
-    check(kv_getattr(&mount, node, &st) == 0 && st.size == 1, "pinned node keeps its attributes");
+    ofd->vnode = look_up("kept");
+    at = place_of(ofd->vnode);
+    check(kv_pin(&mount, ofd->vnode, &ofd->pin) == 0, "pin the looked-up node");
+    check(unlink_name("kept") == 0, "unlink pinned file");
+    check(create("other") != at, "pinned node keeps its place");
+    check(kv_getattr(&mount, ofd->vnode, &st) == 0 && st.size == 1,
+          "pinned node keeps its attributes");
     fd_free(&table, fd);
-    check(vol_of(&mount)->opens == NULL, "last pin frees the record");
-    check(create("again") == node, "last pin frees the unlinked node");
+    check(records_gone(), "last pin frees the record");
+    check(create("again") == at, "last pin frees the unlinked node");
     teardown();
 }
 
 /**
  * Fail the first sync after a grow has moved the target and stored its old
  * node's type as free. A write counts the bytes in the live copy, and a
- * truncate returns EIO. Both leave a stamped copy on disk with every open
- * description pointing to it.
+ * truncate returns EIO. Both leave a stamped copy on disk, where the record of
+ * every open description is.
  */
 static void failed_relocation(int truncate)
 {
@@ -673,7 +860,7 @@ static void failed_relocation(int truncate)
     setup();
     original = create("target");
     for (i = 0; i < 3; i++) {
-        descs[i] = fd_slot(&table, open_node(original))->ofd;
+        descs[i] = fd_slot(&table, open_name("target"))->ofd;
     }
     check(kv_write(&mount, descs[0]->fhandle, "A", 1, 0) == 1, "seed failed relocation");
     create("block-a");
@@ -684,9 +871,9 @@ static void failed_relocation(int truncate)
                   : kv_write(&mount, descs[0]->fhandle, payload, sizeof(payload), 0);
     check(rc == (truncate ? -EIO : (int)sizeof(payload)) && syncs_after_free == 1,
           "a failed removal sync counts a visible write and fails a truncate");
-    check(kv_lookup(&mount, mount.root, "target", &current) == 0 && current != original,
-          "failed operation retains relocated node");
-    copy = (krffs_node_t *)(medium + offset_of(&mount, current));
+    current = look_up("target");
+    check(place_of(current) != original, "failed operation retains relocated node");
+    copy = (krffs_node_t *)(medium + place_of(current));
     check(copy->type == KRFFS_RESERVED_NODE && copy->modification_time.seconds == clock_seconds &&
               copy->attribute_change_time.seconds == clock_seconds,
           "both timestamps reached the medium with the published copy");
@@ -699,9 +886,10 @@ static void failed_relocation(int truncate)
               "the relocated node holds what the operation wrote");
     }
     for (i = 0; i < 3; i++) {
-        check(descs[i]->vnode == current && handle_of(follow_moves(descs[i]->fhandle)) == current,
-              "failed relocation repoints every description");
+        check(descs[i]->vnode == current,
+              "after a failed relocation a lookup finds the record of every description");
     }
+    kv_put(&mount, current);
     teardown();
 }
 
@@ -725,7 +913,7 @@ static void durability(void)
         if (mode == 1) {
             flush_error = 1;
             check(kv_prepare_unmount(&mount) == -EIO, "unmount returns pre-clear flush error");
-            check(krffs_is_dirty(&vol_of(&mount)->fs), "failed pre-clear flush retains dirty flag");
+            check(krffs_is_dirty(vol_of(&mount)->fs), "failed pre-clear flush retains dirty flag");
             check(clean_writes == 0, "failed pre-clear flush never writes clean flag");
         } else if (mode == 2 || mode == 3) {
             mount.flags |= VFS_MS_RDONLY;
@@ -739,7 +927,7 @@ static void durability(void)
                   "read-only sync retries successfully");
             check(!buffers[IMAGE_BLOCKS - 1].dirty && device[IMAGE_BYTES - 1] == 0x5a,
                   "read-only sync writes pending bytes");
-            check(kv_prepare_unmount(&mount) == 0 && krffs_is_dirty(&vol_of(&mount)->fs),
+            check(kv_prepare_unmount(&mount) == 0 && krffs_is_dirty(vol_of(&mount)->fs),
                   "read-only unmount retains dirty flag");
         } else {
             check(kv_prepare_unmount(&mount) == 0, "clean unmount succeeds");
@@ -764,8 +952,7 @@ static void failed_clean_flush(void)
     int fd;
 
     setup();
-    node = create("retained");
-    fd = open_node(node);
+    fd = open_new("retained");
     handle = fd_slot(&table, fd)->ofd->fhandle;
     check(kv_write(&mount, handle, "D", 1, 0) == 1, "seed clean-flush fixture");
     fd_free(&table, fd);
@@ -781,7 +968,7 @@ static void failed_clean_flush(void)
           "failed clean-flag flush leaves device cache clean");
     fail_flush_at = 0;
     check((mount.flags & VFS_MS_RDONLY) != 0, "failed clean-flag flush makes mount read-only");
-    fd = open_node(node);
+    fd = open_name("retained");
     handle = fd_slot(&table, fd)->ofd->fhandle;
     check(kv_read(&mount, handle, &byte, 1, 0) == 1 && byte == 'D',
           "read after failed clean-flag flush succeeds");
@@ -814,7 +1001,7 @@ static void creation_errors(void)
           "a creation whose sync the medium refuses is EIO");
     vfs_ns_unlock(&mount);
     sync_error = 0;
-    fd = open_node(create("big"));
+    fd = open_new("big");
     check(kv_truncate(&mount, fd_slot(&table, fd)->ofd->fhandle,
                       IMAGE_BYTES - 2 * sizeof(krffs_node_t) - 100, 1) == 0,
           "a file grows to fill the volume");
@@ -841,7 +1028,7 @@ static void owner_across(void)
     int fd;
 
     setup();
-    fd = open_node(create("spacer"));
+    fd = open_new("spacer");
     check(kv_truncate(&mount, fd_slot(&table, fd)->ofd->fhandle, 3826 - 2 * sizeof(krffs_node_t),
                       1) == 0,
           "a spacer places the next node");
@@ -849,7 +1036,7 @@ static void owner_across(void)
     current_proc = &maker;
     vfs_ns_lock(&mount);
     check(kv_mknod(&mount, mount.root, "fifo", KRFFS_S_IFIFO | 0600, 0, &node) == 0 &&
-              offset_of(&mount, node) == 3826,
+              place_of(node) == 3826,
           "a FIFO is made across the block");
     vfs_ns_unlock(&mount);
     current_proc = NULL;
@@ -864,6 +1051,7 @@ static void owner_across(void)
     check(kv_setattr(&mount, node, VFS_SET_UID, &st) == 0 && kv_getattr(&mount, node, &st) == 0 &&
               st.uid == 0x01020305u,
           "a chown of the byte before the boundary is stored");
+    kv_put(&mount, node);
     teardown();
 }
 
@@ -898,17 +1086,21 @@ static void setgid_group(void)
     check(kv_getattr(&mount, node, &st) == 0 && st.uid == 1000 && st.gid == 4242 &&
               !(st.mode & 02000u),
           "a file made in a set-group-ID directory has its group");
+    kv_put(&mount, node);
     vfs_ns_lock(&mount);
     check(kv_mkdir(&mount, dir, "d", 0755) == 0 && kv_lookup(&mount, dir, "d", &node) == 0,
           "a directory is made in it");
     vfs_ns_unlock(&mount);
     check(kv_getattr(&mount, node, &st) == 0 && st.gid == 4242 && (st.mode & 02000u),
           "a directory made in a set-group-ID directory has its group and the bit");
+    kv_put(&mount, node);
+    kv_put(&mount, dir);
     vfs_ns_lock(&mount);
     check(kv_create(&mount, mount.root, "plain", 0644, &node) == 0, "a file is made in the root");
     vfs_ns_unlock(&mount);
     check(kv_getattr(&mount, node, &st) == 0 && st.gid == 1000,
           "a file made elsewhere has its maker's group");
+    kv_put(&mount, node);
     current_proc = NULL;
     teardown();
 }
@@ -946,35 +1138,36 @@ static int remove_dir(const char *name)
 }
 
 /**
- * A directory that is a process's working directory stays, with EBUSY. The
- * process record keeps the directory by the mount and the node's handle and
- * takes no hold, since the volume counts none, so a directory removed under
- * it would give its place to the next node made while the record still
- * points to it: once the process has left, the rmdir removes the directory and
- * the next node made takes that place.
+ * A directory that is a process's working directory stays, with EBUSY: the
+ * process holds the node, as a walk does, but by the mount and the node of its
+ * record the volume finds that it is in use. Once the process has left, the
+ * rmdir removes the directory and the next node made takes its place.
  */
 static void working_directory(void)
 {
     static process_t walker;
     static struct fs_struct walker_fs;
     void *dir;
+    uint64_t at;
 
     setup();
     vfs_ns_lock(&mount);
     check(kv_mkdir(&mount, mount.root, "work", 0755) == 0, "a directory is made");
     vfs_ns_unlock(&mount);
-    check(kv_lookup(&mount, mount.root, "work", &dir) == 0, "look up the directory");
+    dir = look_up("work");
+    at = place_of(dir);
     create("after");
     walker.fs = &walker_fs;
     walker_fs.cwd_mnt = &mount;
     walker_fs.cwd_node = dir;
     proc_list = &walker;
     check(remove_dir("work") == -EBUSY, "an rmdir of a process's working directory is EBUSY");
-    check(create("next") != dir, "a working directory keeps its place");
+    check(create("next") != at, "a working directory keeps its place");
     walker_fs.cwd_mnt = NULL;
     walker_fs.cwd_node = NULL;
+    kv_put(&mount, dir);
     check(remove_dir("work") == 0, "an rmdir of the directory the process left removes it");
-    check(create("again") == dir, "the next node made takes the removed directory's place");
+    check(create("again") == at, "the next node made takes the removed directory's place");
     proc_list = NULL;
     teardown();
 }
@@ -1000,7 +1193,6 @@ static int rename_name(const char *from, const char *to)
  */
 static void refusals(void)
 {
-    void *file;
     void *found;
     void *handle;
 
@@ -1008,21 +1200,19 @@ static void refusals(void)
     vfs_ns_lock(&mount);
     check(kv_mkdir(&mount, mount.root, "dir", 0755) == 0, "a directory is made");
     vfs_ns_unlock(&mount);
-    file = create("file");
-    vfs_ns_lock(&mount);
-    check(kv_unlink(&mount, mount.root, "absent") == -ENOENT,
-          "an unlink of a missing name is ENOENT");
-    check(kv_unlink(&mount, mount.root, "dir") == -EISDIR, "an unlink of a directory is EISDIR");
-    vfs_ns_unlock(&mount);
+    create("file");
+    check(unlink_name("absent") == -ENOENT, "an unlink of a missing name is ENOENT");
+    check(unlink_name("dir") == -EISDIR, "an unlink of a directory is EISDIR");
     check(remove_dir("absent") == -ENOENT, "an rmdir of a missing name is ENOENT");
     check(remove_dir("file") == -ENOTDIR, "an rmdir of a file is ENOTDIR");
     check(rename_name("absent", "new") == -ENOENT, "a rename of a missing name is ENOENT");
     check(rename_name("dir", "new") == -EPERM, "a rename of a directory is EPERM");
     check(rename_name("file", "dir") == -EISDIR, "a rename over a directory is EISDIR");
-    check(kv_open(&mount, file, 2, &handle) == 0, "open the file");
+    handle = open_handle("file");
     check(rename_name("file", "file") == 0, "a rename of an open file to its own name is 0");
-    check(kv_lookup(&mount, mount.root, "file", &found) == 0 && found == file,
-          "and the file keeps its name");
+    found = look_up("file");
+    check(found == handle, "and the file keeps its name");
+    kv_put(&mount, found);
     kv_release(&mount, handle);
     teardown();
 }
@@ -1034,21 +1224,23 @@ static void refusals(void)
  */
 static void refused_rename_keeps_destination(void)
 {
-    void *found;
+    void *src;
+    void *dst;
     void *handle;
 
     setup();
     create("src");
-    check(kv_open(&mount, create("dst"), 2, &handle) == 0, "refused rename: open the destination");
-    vol_of(&mount)->fs.unsettled = 1;
+    create("dst");
+    handle = open_handle("dst");
+    vol_of(&mount)->fs->unsettled = 1;
     sync_error = 1;
     check(rename_name("src", "dst") == -EIO, "a rename the core refuses answers EIO");
     sync_error = 0;
-    vfs_ns_lock(&mount);
-    check(kv_lookup(&mount, mount.root, "dst", &found) == 0 &&
-              kv_lookup(&mount, mount.root, "src", &found) == 0,
-          "and both names are still there");
-    vfs_ns_unlock(&mount);
+    src = look_up("src");
+    dst = look_up("dst");
+    check(src && src != dst && dst == handle, "and both names are still there");
+    kv_put(&mount, src);
+    kv_put(&mount, dst);
     kv_release(&mount, handle);
     teardown();
 }
@@ -1062,18 +1254,14 @@ static void refused_rename_keeps_destination(void)
  */
 static void halted_refusals(void)
 {
-    void *file;
     void *handle;
     void *found;
 
     setup();
-    file = create("file");
-    check(kv_open(&mount, file, 2, &handle) == 0, "halted: open the file");
-    vol_of(&mount)->fs.halted = 1;
-    vfs_ns_lock(&mount);
-    check(kv_unlink(&mount, mount.root, "file") == -EROFS,
-          "a halted mount refuses an unlink of an open file");
-    vfs_ns_unlock(&mount);
+    create("file");
+    handle = open_handle("file");
+    vol_of(&mount)->fs->halted = 1;
+    check(unlink_name("file") == -EROFS, "a halted mount refuses an unlink of an open file");
     check(rename_name("file", "other") == -EROFS, "and a rename");
     check(kv_fsync(&mount, handle) == -EIO, "and answers EIO to an fsync");
     vfs_ns_lock(&mount);
@@ -1081,12 +1269,12 @@ static void halted_refusals(void)
           "and answers EROFS to a device node before EPERM");
     vfs_ns_unlock(&mount);
     halts = 0;
-    vol_of(&mount)->fs.on_halt(&vol_of(&mount)->fs);
+    vol_of(&mount)->fs->on_halt(vol_of(&mount)->fs);
     check(halts == 1 && (mount.flags & VFS_MS_RDONLY) && writes_halted,
           "a halt turns the mounts that show the volume read-only and halts its writes");
     check(kv_sync(&mount) == -EIO, "and the volume writes nothing back");
     mount.flags &= ~(uint32_t)VFS_MS_RDONLY;
-    vol_of(&mount)->fs.halted = 0;
+    vol_of(&mount)->fs->halted = 0;
     writes_halted = 0;
     kv_release(&mount, handle);
     teardown();
@@ -1099,16 +1287,14 @@ static void halted_refusals(void)
  */
 static void phase_reported(void)
 {
-    void *file;
     void *handle;
     uint64_t at;
 
     setup_on_phase(100);
-    file = create("file");
-    check(kv_open(&mount, file, 2, &handle) == 0, "phase: open the file");
-    at = ((struct krffs_open *)handle)->offset;
-    check(vol_of(&mount)->fs.sector_phase == 100, "the volume takes its device's phase");
-    check(krffs_volume_ops.phase(&mount, file, handle) ==
+    at = create("file");
+    handle = open_handle("file");
+    check(vol_of(&mount)->fs->sector_phase == 100, "the volume takes its device's phase");
+    check(krffs_volume_ops.phase(&mount, handle, handle) ==
               (uint32_t)((100 + at + sizeof(krffs_node_t)) % 512),
           "and a file's phase adds the node's offset and its header");
     kv_release(&mount, handle);
@@ -1137,13 +1323,11 @@ static void owned_fsync(void)
     int fd_one, fd_other;
 
     setup();
-    one = create("one");
-    fd_one = open_node(one);
+    fd_one = open_new("one");
     k_memset(payload, 'O', sizeof(payload));
     check(kv_write(&mount, fd_slot(&table, fd_one)->ofd->fhandle, payload, 4096, 0) == 4096,
           "fsync row: seed one");
-    other = create("other");
-    fd_other = open_node(other);
+    fd_other = open_new("other");
     for (i = 0; i < 4; i++) {
         check(kv_write(&mount, fd_slot(&table, fd_other)->ofd->fhandle, payload, sizeof(payload),
                        i * sizeof(payload)) == (int)sizeof(payload),
@@ -1151,10 +1335,9 @@ static void owned_fsync(void)
     }
     one = fd_slot(&table, fd_one)->ofd->vnode;
     other = fd_slot(&table, fd_other)->ofd->vnode;
-    check(block_of(offset_of(&mount, one) + sizeof(krffs_node_t) - 1) <
-              block_of(offset_of(&mount, other)),
+    check(block_of(place_of(one) + sizeof(krffs_node_t) - 1) < block_of(place_of(other)),
           "fsync row: one's header shares no block with other");
-    first = block_of(offset_of(&mount, other) + sizeof(krffs_node_t)) + 1;
+    first = block_of(place_of(other) + sizeof(krffs_node_t)) + 1;
     check(kv_truncate(&mount, fd_slot(&table, fd_one)->ofd->fhandle, 4096, 1) == 0,
           "fsync row: stamp one at its current length");
     st.mode = 0600;
@@ -1162,12 +1345,12 @@ static void owned_fsync(void)
     for (i = first; i < first + 8; i++) {
         buffers[i].dirty = 1;
     }
-    check(buffers[block_of(offset_of(&mount, one))].dirty, "truncate leaves one's header dirty");
+    check(buffers[block_of(place_of(one))].dirty, "truncate leaves one's header dirty");
     block_writes = 0;
     check(kv_fsync(&mount, fd_slot(&table, fd_one)->ofd->fhandle) == 0, "fsync of one succeeds");
-    check(block_writes == 1 && !buffers[block_of(offset_of(&mount, one))].dirty,
+    check(block_writes == 1 && !buffers[block_of(place_of(one))].dirty,
           "fsync of one writes its header block alone");
-    check(buffers[block_of(offset_of(&mount, other))].dirty, "fsync of one leaves other's header");
+    check(buffers[block_of(place_of(other))].dirty, "fsync of one leaves other's header");
     for (i = first; i < first + 8; i++) {
         check(buffers[i].dirty, "fsync of one leaves other's data blocks");
     }
@@ -1187,42 +1370,43 @@ static void owned_fsync(void)
 static void owned_across_move(void)
 {
     struct vfs_stat st;
-    void *bystander;
+    struct open_file *bystander;
     uint64_t at, link;
     int fd, fd_tail, fd_fill;
 
     setup();
-    bystander = create("bystander");
-    fd = open_node(create("target"));
+    bystander = fd_slot(&table, open_new("bystander"))->ofd;
+    fd = open_new("target");
     k_memset(payload, 'M', sizeof(payload));
     check(kv_write(&mount, fd_slot(&table, fd)->ofd->fhandle, payload, 4000, 0) == 4000,
           "move row: seed target");
     create("wall");
     check(kv_write(&mount, fd_slot(&table, fd)->ofd->fhandle, payload, 4096, 2 * 4096) == 4096,
           "move row: grow target to 3 blocks");
-    at = offset_of(&mount, fd_slot(&table, fd)->ofd->vnode);
+    at = place_of(fd_slot(&table, fd)->ofd->vnode);
     check(at > 4096, "move row: target moved past the first block");
-    fd_fill = open_node(create("filler"));
+    fd_fill = open_new("filler");
     check(kv_truncate(&mount, fd_slot(&table, fd_fill)->ofd->fhandle, 4000, 1) == 0,
           "move row: filler takes the old place");
-    fd_tail = open_node(create("tail"));
-    link = offset_of(&mount, fd_slot(&table, fd_tail)->ofd->vnode);
+    fd_tail = open_new("tail");
+    link = place_of(fd_slot(&table, fd_tail)->ofd->vnode);
     check(link == at + sizeof(krffs_node_t) + 3 * 4096, "move row: tail follows target");
     check(kv_truncate(&mount, fd_slot(&table, fd)->ofd->fhandle, 100, 1) == 0 &&
-              offset_of(&mount, fd_slot(&table, fd)->ofd->vnode) == at,
+              place_of(fd_slot(&table, fd)->ofd->vnode) == at,
           "move row: shrink in place");
     check(buffers[block_of(link)].dirty &&
               buffers[block_of(link)].owner == owner_of(fd_slot(&table, fd)->ofd->fhandle),
           "shrink tags tail's backward link with target's record");
     st.mode = 0600;
-    check(kv_setattr(&mount, bystander, VFS_SET_MODE, &st) == 0, "move row: chmod bystander");
-    check(block_of(offset_of(&mount, bystander)) != block_of(at) &&
-              block_of(offset_of(&mount, bystander)) != block_of(link),
+    check(kv_setattr(&mount, bystander->vnode, VFS_SET_MODE, &st) == 0,
+          "move row: chmod bystander");
+    check(block_of(place_of(bystander->vnode)) != block_of(at) &&
+              block_of(place_of(bystander->vnode)) != block_of(link),
           "move row: bystander's header is in a block of its own");
     check(kv_fsync(&mount, fd_slot(&table, fd)->ofd->fhandle) == 0, "move row: fsync of target");
     check(!buffers[block_of(at)].dirty && !buffers[block_of(link)].dirty,
           "fsync after a move writes the new header and the tagged link");
-    check(buffers[block_of(offset_of(&mount, bystander))].dirty,
+    check(buffers[block_of(place_of(bystander->vnode))].dirty,
           "fsync after a move leaves an unrelated header");
     teardown();
 }
@@ -1239,21 +1423,19 @@ static void owned_across_move(void)
  */
 static void shrink_link(int reopen)
 {
-    void *a, *other;
     uint64_t at, link;
-    struct krffs_open *was;
+    struct krffs_inode *was;
     int fd_a, fd_b;
 
     setup();
-    a = create("a");
-    fd_a = open_node(a);
+    fd_a = open_new("a");
     k_memset(payload, 'S', sizeof(payload));
     check(kv_write(&mount, fd_slot(&table, fd_a)->ofd->fhandle, payload, 4000, 0) == 4000,
           "link row: seed a");
-    fd_b = open_node(create("b"));
-    other = create("other");
-    at = offset_of(&mount, fd_slot(&table, fd_a)->ofd->vnode);
-    link = offset_of(&mount, fd_slot(&table, fd_b)->ofd->vnode) + KRFFS_FIELD_PREVIOUS;
+    fd_b = open_new("b");
+    create("other");
+    at = place_of(fd_slot(&table, fd_a)->ofd->vnode);
+    link = place_of(fd_slot(&table, fd_b)->ofd->vnode) + KRFFS_FIELD_PREVIOUS;
     check(link - KRFFS_FIELD_PREVIOUS == at + sizeof(krffs_node_t) + 4000, "link row: b follows a");
     check(block_of(link) != block_of(at) &&
               block_of(link) != block_of(at + sizeof(krffs_node_t) - 1),
@@ -1270,8 +1452,8 @@ static void shrink_link(int reopen)
               "link row: a truncate of b to its size retags the link as b's");
     } else {
         fd_free(&table, fd_a);
-        open_node(other);
-        fd_a = open_node(a);
+        open_name("other");
+        fd_a = open_name("a");
         if (fd_slot(&table, fd_a)->ofd->fhandle == was) {
             /* The allocator gave the old record back: the tag still holds. */
             teardown();
@@ -1301,14 +1483,14 @@ static void failed_link(void)
     void *handle;
 
     setup();
-    fd = open_node(create("a"));
+    fd = open_new("a");
     handle = fd_slot(&table, fd)->ofd->fhandle;
     k_memset(payload, 'a', sizeof(payload));
     check(kv_write(&mount, handle, payload, 3048, 0) == 3048, "split link: seed a");
-    a = follow_moves(handle);
-    b = offset_of(&mount, create("b"));
+    a = place_of(handle);
+    b = create("b");
     check(b + KRFFS_FIELD_PREVIOUS == BCACHE_BLOCK_BYTES - 1, "split link: b crosses a block");
-    fs = &vol_of(&mount)->fs;
+    fs = vol_of(&mount)->fs;
     flush_calls = 0;
     flush_hook = refuse_link_block;
     check(kv_truncate(&mount, handle, 100, 1) == 0 && fs->stale_links, "split link: write failed");
@@ -1323,7 +1505,7 @@ static void failed_link(void)
     k_memcpy(cached, medium, IMAGE_BYTES);
     check(krffs_volume_mount(&mount, &disk, 0, NULL) == 0, "split link: dirty volume remounts");
     if (mount.priv) {
-        check(krffs_chain_is_valid(&vol_of(&mount)->fs), "split link: remount rebuilt the link");
+        check(krffs_chain_is_valid(vol_of(&mount)->fs), "split link: remount rebuilt the link");
         kv_unmount(&mount);
     }
 }
@@ -1338,12 +1520,12 @@ static void failed_shrink_flush(void)
     void *handle;
 
     setup();
-    fd = open_node(create("a"));
+    fd = open_new("a");
     handle = fd_slot(&table, fd)->ofd->fhandle;
     k_memset(payload, 'a', sizeof(payload));
     check(kv_write(&mount, handle, payload, 4096, 0) == 4096, "shrink flush: seed a");
-    at = follow_moves(handle);
-    fs = &vol_of(&mount)->fs;
+    at = place_of(handle);
+    fs = vol_of(&mount)->fs;
     flush_calls = 0;
     fail_flush_at = 2;
     check(kv_truncate(&mount, handle, 100, 1) == -EIO && flush_calls == 2,
@@ -1403,17 +1585,15 @@ static void sector_merge(void)
     place(2234, KRFFS_RESERVED_NODE, 766, 511, "kept");
     place(3000, KRFFS_FREE_NODE, IMAGE_BYTES - 3000, 766, NULL);
     ((krffs_node_t *)cached)->mode = 0755;
-    check(mount_cached(0) == 0 && vol_of(&mount)->fs.sector == BLOCK_SECTOR_SIZE,
+    check(mount_cached(0) == 0 && vol_of(&mount)->fs->sector == BLOCK_SECTOR_SIZE,
           "sector merge: the volume takes the device's sector");
     if (!mount.priv) {
         return;
     }
-    vfs_ns_lock(&mount);
-    rc = kv_unlink(&mount, mount.root, "victim");
-    vfs_ns_unlock(&mount);
-    check(rc == 0 && krffs_head(&vol_of(&mount)->fs, 698, &head) == 0 &&
+    rc = unlink_name("victim");
+    check(rc == 0 && krffs_head(vol_of(&mount)->fs, 698, &head) == 0 &&
               head.type == KRFFS_FREE_NODE && head.size == 0x401 &&
-              krffs_chain_is_valid(&vol_of(&mount)->fs),
+              krffs_chain_is_valid(vol_of(&mount)->fs),
           "sector merge: a merge whose size crosses a sector inside a block is not made");
     kv_unmount(&mount);
 }
@@ -1522,7 +1702,7 @@ static void loop_sector_phase(void)
     if (!mount.priv) {
         return;
     }
-    fs = &vol_of(&mount)->fs;
+    fs = vol_of(&mount)->fs;
     check(fs->sector_phase == phase, "loop phase: the inner mount takes the device phase");
     check(krffs_length_steps(fs, 992, 0x401, 0x600, &mid) == 0 && mid == 0x501,
           "loop phase: a length straddling the physical boundary takes a safe middle step");
@@ -1532,7 +1712,7 @@ static void loop_sector_phase(void)
 
     vfs_ns_lock(&mount);
     rc = kv_create(&mount, mount.root, (const char *)phase_created_name, 0644, &created);
-    check(rc == 0 && created == handle_of(LOOP_CREATE),
+    check(rc == 0 && place_of(created) == LOOP_CREATE,
           "loop phase: create the name across a physical sector boundary");
     rc = kv_unlink(&mount, mount.root, "victim");
     check(rc == 0 && krffs_head(fs, LOOP_VICTIM, &head) == 0 && head.type == KRFFS_FREE_NODE &&
@@ -1542,6 +1722,7 @@ static void loop_sector_phase(void)
     check(rc == 0 && phase_name_writes == 3,
           "loop phase: rename writes three pieces across sector and cache boundaries");
     vfs_ns_unlock(&mount);
+    kv_put(&mount, created);
     flush_hook = NULL;
     check(krffs_chain_is_valid(fs), "loop phase: the live ring is valid");
     kv_unmount(&mount);
@@ -1585,8 +1766,8 @@ static void owed_check(void)
             return;
         }
         if (pass == 0) {
-            check(vol_of(&mount)->writable && !vol_of(&mount)->fs.check_owed &&
-                      krffs_chain_is_valid(&vol_of(&mount)->fs) &&
+            check(vol_of(&mount)->writable && !vol_of(&mount)->fs->check_owed &&
+                      krffs_chain_is_valid(vol_of(&mount)->fs) &&
                       ((krffs_node_t *)(medium + sizeof(krffs_node_t) + (NAMES - 1) * node))
                               ->name[0] == '\0',
                   "many names: its links are rebuilt and its repeated name found in passes");
@@ -1595,7 +1776,7 @@ static void owed_check(void)
                   "and its dirty flag is cleared at unmount");
         } else {
             check(!vol_of(&mount)->writable && (mount.flags & VFS_MS_RDONLY) &&
-                      vol_of(&mount)->fs.check_owed && krffs_chain_is_valid(&vol_of(&mount)->fs),
+                      vol_of(&mount)->fs->check_owed && krffs_chain_is_valid(vol_of(&mount)->fs),
                   "owed check: its links are rebuilt, the check of names is owed and the mount "
                   "is read-only");
             check(kv_prepare_unmount(&mount) == 0 &&
@@ -1636,7 +1817,7 @@ static void full_group(void)
     }
     first = (krffs_node_t *)(medium + sizeof(krffs_node_t));
     second = (krffs_node_t *)(medium + sizeof(krffs_node_t) + node);
-    check(!vol_of(&mount)->fs.check_owed && (first->name[0] == '\0') != (second->name[0] == '\0'),
+    check(!vol_of(&mount)->fs->check_owed && (first->name[0] == '\0') != (second->name[0] == '\0'),
           "full group: the repeated name that fills the index is resolved, and no check is owed");
     kv_unmount(&mount);
 }
@@ -1651,7 +1832,7 @@ static void owned_after_failure(void)
     int fd;
 
     setup();
-    fd = open_node(create("lone"));
+    fd = open_new("lone");
     check(kv_write(&mount, fd_slot(&table, fd)->ofd->fhandle, "x", 1, 0) == 1, "failure row: seed");
     buffers[IMAGE_BLOCKS - 1].dirty = 1;
     mount.flags |= VFS_MS_RDONLY;
@@ -1731,17 +1912,16 @@ int vfs_mount_rdonly(const struct vfs_mount *m)
 static void stamp_fetch_failure(int skip)
 {
     struct vfs_stat st;
-    void *node, *handle;
+    void *handle;
     uint64_t at;
     int64_t before = clock_seconds;
 
     setup();
-    node = create("file");
-    handle = fd_slot(&table, open_node(node))->ofd->fhandle;
+    handle = fd_slot(&table, open_new("file"))->ofd->fhandle;
     k_memset(payload, 'a', sizeof(payload));
     check(kv_write(&mount, handle, payload, sizeof(payload), 0) == (int)sizeof(payload),
           "stamp row: seed two blocks");
-    at = follow_moves(handle);
+    at = place_of(handle);
     refuse_block = (int)block_of(at);
     refuse_skip = skip; /* the header read and, for ctime, the mtime store */
     clock_seconds++;
@@ -1749,7 +1929,7 @@ static void stamp_fetch_failure(int skip)
     check(kv_write(&mount, handle, payload, BCACHE_BLOCK_BYTES, BCACHE_BLOCK_BYTES) == -EIO &&
               refuse_block == -1,
           "the overwrite reports the one failed timestamp fetch");
-    check(kv_getattr(&mount, handle_of(at), &st) == 0 && st.size == sizeof(payload) &&
+    check(kv_getattr(&mount, handle, &st) == 0 && st.size == sizeof(payload) &&
               st.mtime_sec == (skip == 1 ? before : clock_seconds) && st.ctime_sec == before,
           "only timestamps stored before the failure changed");
     k_memset(payload, 'a', sizeof(payload));
@@ -1782,16 +1962,14 @@ static void split_stamp(uint32_t field, int truncate)
     const char *expected = truncate ? "abcdef" : "abXdef";
     struct open_file *file;
     const krffs_node_t *head;
-    void *node;
     int fd, rc;
 
     setup();
-    fd = open_node(create("spacer"));
+    fd = open_new("spacer");
     check(kv_truncate(&mount, fd_slot(&table, fd)->ofd->fhandle, at - 2 * sizeof(*head), 1) == 0,
           "place the next node at the timestamp boundary");
-    file = fd_slot(&table, open_node(create("edge")))->ofd;
-    check(kv_write(&mount, file->fhandle, "abcdef", 6, 0) == 6 &&
-              offset_of(&mount, file->vnode) == at,
+    file = fd_slot(&table, open_new("edge"))->ofd;
+    check(kv_write(&mount, file->fhandle, "abcdef", 6, 0) == 6 && place_of(file->vnode) == at,
           "seed a file with seconds and nanoseconds on opposite blocks");
     clock_seconds++;
     equal_truncate_times(file);
@@ -1799,7 +1977,7 @@ static void split_stamp(uint32_t field, int truncate)
     refuse_skip = 1; /* fetch the header, then fail the split field's fetch */
     rc = truncate ? kv_truncate(&mount, file->fhandle, 2, 1)
                   : kv_write(&mount, file->fhandle, "Y", 1, 2);
-    check(rc == -EIO && refuse_block == -1 && offset_of(&mount, file->vnode) == at,
+    check(rc == -EIO && refuse_block == -1 && place_of(file->vnode) == at,
           "a failed fetch stops the operation on the original node");
     head = (const krffs_node_t *)(medium + at);
     check(kv_fsync(&mount, file->fhandle) == 0 && bcache_flush(&disk) == 0 &&
@@ -1809,11 +1987,10 @@ static void split_stamp(uint32_t field, int truncate)
     clock_nanoseconds = 1;
     rc = truncate ? kv_truncate(&mount, file->fhandle, 6, 1)
                   : kv_write(&mount, file->fhandle, "X", 1, 2);
-    check(rc == (truncate ? 0 : 1) && kv_lookup(&mount, mount.root, "edge", &node) == 0 &&
-              file->vnode == node && offset_of(&mount, node) != at &&
-              follow_moves(file->fhandle) == offset_of(&mount, node),
+    check(rc == (truncate ? 0 : 1) && place_of(file->vnode) != at &&
+              krffs_walk(vol_of(&mount)->fs, "/edge") == place_of(file->vnode),
           "the open file and its name reach the relocated node");
-    head = (const krffs_node_t *)(medium + offset_of(&mount, file->vnode));
+    head = (const krffs_node_t *)(medium + place_of(file->vnode));
     check(kv_fsync(&mount, file->fhandle) == 0 && bcache_flush(&disk) == 0 &&
               head->type == KRFFS_RESERVED_NODE && head->data_size == 6 &&
               !__builtin_memcmp(head + 1, expected, 6),
@@ -1850,7 +2027,7 @@ static void split_length_failure(void)
 {
     const uint32_t at = BCACHE_BLOCK_BYTES - KRFFS_FIELD_DATA_SIZE - 4;
     krffs_node_t *head;
-    struct krffs_open *o;
+    void *o;
     char back[512];
     int rc;
 
@@ -1860,7 +2037,7 @@ static void split_length_failure(void)
     head = (krffs_node_t *)(cached + at);
     head->data_size = 256;
     check(mount_cached(0) == 0, "mount for split length");
-    check(kv_open(&mount, handle_of(at), 0, (void **)&o) == 0, "open at block edge");
+    o = open_handle("edge");
     k_memset(payload, 'x', 256);
     flush_hook = refuse_length_end;
     rc = kv_write(&mount, o, payload, 256, 256);
@@ -1957,25 +2134,25 @@ static void refused_chain_rows(void)
 /** Fail the free at the last close of an unlinked file. */
 static void last_close_failure(void)
 {
-    void *node, *handle;
+    void *handle;
     struct krffs_volume *vol;
 
     setup();
-    node = create("open");
+    create("open");
     vol = vol_of(&mount);
-    check(kv_open(&mount, node, 0, &handle) == 0 && kv_unlink(&mount, mount.root, "open") == 0,
-          "unlink while open");
+    handle = open_handle("open");
+    check(unlink_name("open") == 0, "unlink while open");
     refuse_block = 0;
     kv_release(&mount, handle);
-    check(vol->fs.halted && vol->fs.check_owed && writes_halted && !vol->opens,
+    check(vol->fs->halted && vol->fs->check_owed && writes_halted && records_gone(),
           "a last close that cannot read the orphan halts its volume");
     teardown();
 }
 
-/** Fail the reap when the last close lands during unlink or replacement. */
+/** Fail the reap when the last close lands during unlink or replacement, which
+ * then frees the node itself: the name is gone, and the volume stops. */
 static void close_during_unlink_row(int replace)
 {
-    void *handle;
     int rc;
 
     setup();
@@ -1983,12 +2160,11 @@ static void close_during_unlink_row(int replace)
         create("new");
     }
     original = create("old");
-    check(kv_open(&mount, original, 0, &handle) == 0, "open the name being removed");
-    close_at_unlink = handle;
+    close_at_unlink = open_handle("old");
     fail_after_move = 1;
-    rc = replace ? kv_rename(&mount, mount.root, "new", mount.root, "old")
-                 : kv_unlink(&mount, mount.root, "old");
-    check(!close_at_unlink && rc == -EIO && vol_of(&mount)->fs.halted && writes_halted,
+    rc = replace ? rename_name("new", "old") : unlink_name("old");
+    check(!close_at_unlink && rc == 0 && vol_of(&mount)->fs->halted && writes_halted &&
+              records_gone(),
           "a failed reap after a concurrent last close stops the volume");
     teardown();
 }
@@ -2007,17 +2183,16 @@ static void repair_flush_row(void)
 /** Fail reclaim while fetching the victim header at the last close. */
 static void reclaim_during_reap(void)
 {
-    void *node, *handle;
+    void *handle;
     krffs_node_t *h;
 
     setup();
-    node = create("held");
-    h = (krffs_node_t *)(cached + offset_of(&mount, node));
-    check(kv_open(&mount, node, 0, &handle) == 0 && kv_unlink(&mount, mount.root, "held") == 0,
-          "hold an unlinked node");
+    h = (krffs_node_t *)(cached + create("held"));
+    handle = open_handle("held");
+    check(unlink_name("held") == 0, "hold an unlinked node");
     reclaim_error = 1;
     kv_release(&mount, handle);
-    check(!reclaim_error && !recovery_active && vol_of(&mount)->fs.halted &&
+    check(!reclaim_error && !recovery_active && vol_of(&mount)->fs->halted &&
               h->type == KRFFS_RESERVED_NODE,
           "a failed cache victim halts the reap even when the requested block is supplied");
     teardown();
@@ -2060,15 +2235,15 @@ static void volume_failure_rows(void)
 }
 
 /**
- * Run every row: relocation by a write and by a truncate, a directory read,
- * an O_PATH pin, a failed relocation of each kind, the unmount's order of
- * writes, a failed clean flush, the errors of a creation, an owner across a
- * block, a taken identifier, a working directory, the refusals of unlink,
- * rename and rmdir, the group of a node made in a set-group-ID
- * directory, and an fsync that writes one file, across a move, with the
- * link a shrink leaves after its tag is lost, and after a failed write, and
- * the dirty flag an owed check of names keeps.
- * Returns 1 when a row failed, else 0.
+ * Run every row: relocation by a write and by a truncate, a directory read, a
+ * listing beside removals, a directory removed under a walk, an O_PATH pin, a
+ * failed relocation of each kind, the unmount's order of writes, a failed clean
+ * flush, the errors of a creation, an owner across a block, a taken identifier,
+ * a working directory, the refusals of unlink, rename and rmdir, the group of a
+ * node made in a set-group-ID directory, and an fsync that writes one file,
+ * across a move, with the link a shrink leaves after its tag is lost, and after
+ * a failed write, and the dirty flag an owed check of names keeps. Returns 1
+ * when a row failed, else 0.
  */
 int main(int argc, char **argv)
 {
@@ -2095,6 +2270,8 @@ int main(int argc, char **argv)
     relocation(0);
     relocation(1);
     directory();
+    listing_after_removal();
+    removed_under_walk();
     pinned();
     failed_relocation(0);
     failed_relocation(1);

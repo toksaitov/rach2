@@ -95,15 +95,14 @@ struct vkms_scene {
  * to fall (`flush_wait`), and the composer thread for it to fall with a
  * request pending (`composer_wait`).
  *
- * The timer runs in an interrupt without the big lock, as Linux's hrtimer
- * callback does, so two spinlocks guard what it shares. `timer_lock` guards
- * `timer_on`, `period_ns`, `next_ns`, `overruns` and `skipped`, orders the
- * timer's starts and stops, and is taken last, since the core calls
- * `enable_vblank`, `disable_vblank` and `get_vblank_timestamp` under its
- * `vbl_lock`. `lock`, Linux's vkms_output.lock, guards `scene`,
- * `composer_enabled`, the request, `crc_next`, `crc_missed`, `catchups`
- * and `composing`. Neither is held across the core's vblank handling,
- * which may turn the timer off.
+ * The timer runs in an interrupt, as Linux's hrtimer callback does, so two
+ * spinlocks guard what it shares. `timer_lock` guards `timer_on`, `period_ns`,
+ * `next_ns`, `overruns` and `skipped`, orders the timer's starts and stops, and
+ * is taken last, since the core calls `enable_vblank`, `disable_vblank` and
+ * `get_vblank_timestamp` under its `vbl_lock`. `lock`, Linux's
+ * vkms_output.lock, guards `scene`, `composer_enabled`, the request,
+ * `crc_next`, `crc_missed`, `catchups` and `composing`. Neither is held across
+ * the core's vblank handling, which may turn the timer off.
  */
 struct vkms_device {
     struct drm_device drm;

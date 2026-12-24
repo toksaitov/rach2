@@ -523,16 +523,16 @@ static int submit_ready(void *arg)
 /**
  * The submission worker, ki915: sleep in an idle wait until a fence a request
  * waited for signals or the next heartbeat of an unparked GT is due, then give
- * the chip what is ready and beat. It runs without the big lock: the list of
- * devices has `submit_lock`, a submission its engine's lock, and a retire pass
- * and a beat the GEM lock, which they only try, since a device that leaves may
- * wait for the worker with that lock held (`i915_requests_leave`). The
- * heartbeat is the driver's hang detection, as Linux's heartbeat worker is
- * (i915_hangcheck.c). Like every kernel thread, it is not switched by the tick
- * (`no_tick_switch`, which `setup_process_stack` sets), so it gives way only
- * where it sleeps and between passes, as a kworker of Linux without full
- * preemption gives way only between works (process_one_work's cond_resched,
- * kernel/workqueue.c:3298-3299 in 6.12.115).
+ * the chip what is ready and beat. The list of devices has `submit_lock`, a
+ * submission its engine's lock, and a retire pass and a beat the GEM lock,
+ * which they only try, since a device that leaves may wait for the worker with
+ * that lock held (`i915_requests_leave`). The heartbeat is the driver's hang
+ * detection, as Linux's heartbeat worker is (i915_hangcheck.c). Like every
+ * kernel thread, it is not switched by the tick (`no_tick_switch`, which
+ * `setup_process_stack` sets), so it gives way only where it sleeps and between
+ * passes, as a kworker of Linux without full preemption gives way only between
+ * works (process_one_work's cond_resched, kernel/workqueue.c:3298-3299 in
+ * 6.12.115).
  */
 static void submit_thread_main(void)
 {

@@ -59,10 +59,9 @@
  *
  * The node locks, `em->batch`, the groups' locks and `em->super` count in
  * their holder's `file_locks` (process.h), so that reclaim under any of them
- * does not enter a file system. The type record sets `file_locked` and leaves
- * `ns_serialised` clear, so the mount's namespace lock covers nothing here: a
- * slow request on one file holds up only the callers that need that file's
- * lock.
+ * does not enter a file system. The type record sets `file_locked`, so the
+ * mount's namespace lock covers nothing here: a slow request on one file holds
+ * up only the callers that need that file's lock.
  */
 
 #ifndef _EXT2_INTERNAL_H_

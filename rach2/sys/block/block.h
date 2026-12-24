@@ -87,16 +87,10 @@ struct block_request;
  * interrupts off and without the scheduler running. `drvdata` is the
  * driver's private pointer.
  *
- * Every driver serializes on locks of its own, as Linux's drivers do on
- * theirs (libata's `ap->lock`, drivers/ata/libata-core.c:5567). The block
- * layer takes no big lock, and a driver's functions may be called with it
- * or without it: a buffer-cache write holds it, a miss need not. The AHCI,
- * NVMe and ATA drivers need none; USB storage takes it, only when it is
- * free, to start a submitted request (usb/msc.c), and a loop device takes
- * it for the file system its file is on, unless the caller holds it or the
- * file system reads without it (loop.c). A driver completes its requests
- * from an interrupt or a pump that takes only its own locks, or the USB
- * stack's.
+ * Every driver serializes on locks of its own, as Linux's drivers do on theirs
+ * (libata's `ap->lock`, drivers/ata/libata-core.c:5567). A driver completes its
+ * requests from an interrupt or a pump that takes only its own locks, or the
+ * USB stack's.
  */
 struct block_device {
     uint32_t sector_size; /* always BLOCK_SECTOR_SIZE */
@@ -116,10 +110,9 @@ struct block_device {
     /* Start one request and return; the device reports the end through
      * `block_request_complete`, from whatever context it completes in. Only a
      * device without `BLOCK_FAULT_SAFE` has one. It is called with
-     * interrupts on and no spinlock held, without the big lock unless the
-     * caller holds it; the driver keeps its queue under its own lock, and
-     * completes the request under that lock or after it, as Linux's
-     * `ata_qc_complete` runs under `ap->lock`
+     * interrupts on and no spinlock held; the driver keeps its queue under its
+     * own lock, and completes the request under that lock or after it, as
+     * Linux's `ata_qc_complete` runs under `ap->lock`
      * (drivers/ata/libata-core.c:4915-4927). */
     int (*submit)(block_device_t *device, struct block_request *request);
     /* Put what the device holds in a cache of its own on the medium, and
