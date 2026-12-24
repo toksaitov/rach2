@@ -445,7 +445,7 @@ static void run_case(int files, int directory, int has_parent, int32_t status, i
     with_parent = has_parent;
     closed = cwd_released = root_released = adopted = notified = switches = vfork_released = 0;
     thread_released = ref_gets = dropped = loop_drained = irq_off = 0;
-    session_ended = ns_exited = unlisted = lock_dropped = others_ended = 0;
+    session_ended = ns_exited = unlisted = others_ended = 0;
     child.pid = 42;
     child.tgid = 42;
     child.tg = &child_group;
