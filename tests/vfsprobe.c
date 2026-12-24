@@ -353,12 +353,11 @@ static const struct row rows[] = {
     {"a bind that a rename came between after its walks runs again and covers the new name",
      "walk-handoffs", STATFS_MAGIC_EXT2},
     {"remove the files of the gated rows", "walk-handoffs", STATFS_MAGIC_EXT2},
-    {"an rmdir of a directory a stopped chdir keeps is EBUSY, and the chdir enters it",
+    {"an rmdir of a directory that a stopped chmod's walk found succeeds, and the chmod is ENOENT",
      "krffs-keep", STATFS_MAGIC_KRFFS},
-    {"a keep of a file that moves follows it, and its end frees the moved file alone",
+    {"a chmod of a file that moves after its walk sets the moved file's mode and no other's",
      "krffs-relocate", STATFS_MAGIC_KRFFS},
-    {"a keep of a file that moves follows it, and its end after a failed call frees the moved "
-     "file alone",
+    {"a chmod of a file that moves and is unlinked after its walk changes no other file",
      "krffs-relocate", STATFS_MAGIC_KRFFS},
     {"remove the files of the keep rows", "krffs-relocate", STATFS_MAGIC_KRFFS},
     {"utimensat, chown, chmod and a write work on a KRFFS file and directory whose header a "
@@ -2297,14 +2296,12 @@ static void gated_rows(unsigned magic)
     fail_undo = 0;
 }
 
-/* The child of a KRFFS keep row, whose call the gate stops, or 0, and the
- * second child, whose keep shows where the new file lies. */
-static int keep_child[2];
+/* The child of a KRFFS keep row, whose chmod the gate stops, or 0. */
+static int keep_child;
 
-/* What the keep row under way has read, which `keep_fail` prints: the
- * places the gate's `keep` gave for g, for the moved g and for h, 0 before
- * they are read, and the root's free KiB before the row. */
-static unsigned keep_was, keep_moved, keep_reused, keep_room;
+/* The root's free KiB before the keep row under way, which `keep_fail`
+ * prints. */
+static unsigned keep_room;
 
 /** Write `text` and then `n` in `base`, 8 or 10, to standard output. */
 static void put_number(const char *text, unsigned n, unsigned base)
@@ -2326,9 +2323,8 @@ static void put_number(const char *text, unsigned n, unsigned base)
 /**
  * Print on one line a check of a keep row that failed, as its subject `who`
  * and its text `what`, the value `got` it read, in `base`, 0 for none, and
- * what the row has read so far, then `tail`: "vfsprobe: keep row: WHO WHAT:
- * GOT; g at P, moved to P, h at P; free KiB before NTAIL". An errno is given
- * as its positive number.
+ * the root's room before the row, then `tail`: "vfsprobe: keep row: WHO WHAT:
+ * GOT; free KiB before NTAIL". An errno is given as its positive number.
  */
 static void keep_line(const char *who, const char *what, unsigned got, unsigned base,
                       const char *tail)
@@ -2340,9 +2336,6 @@ static void keep_line(const char *who, const char *what, unsigned got, unsigned 
     if (base != 0) {
         put_number(": ", got, base);
     }
-    put_number("; g at ", keep_was, 10);
-    put_number(", moved to ", keep_moved, 10);
-    put_number(", h at ", keep_reused, 10);
     put_number("; free KiB before ", keep_room, 10);
     puts(tail);
 }
@@ -2356,19 +2349,17 @@ static void keep_fail(const char *who, const char *what, unsigned got, unsigned 
     fail(why);
 }
 
-/** Undo what `keep_rows` made, for `fail`: the gate, the children, and the
+/** Undo what `keep_rows` made, for `fail`: the gate, the child, and the
  * files and directories under /vp/k. */
 static void keep_undo(void)
 {
-    int st, i;
+    int st;
 
     syscall3(SYS_WRITE, gate_wfd, (long)"off", 3);
-    for (i = 0; i < 2; i++) {
-        if (keep_child[i] > 0) {
-            syscall2(SYS_KILL, keep_child[i], 9);
-            syscall4(SYS_WAIT4, keep_child[i], (long)&st, 0, 0);
-            keep_child[i] = 0;
-        }
+    if (keep_child > 0) {
+        syscall2(SYS_KILL, keep_child, 9);
+        syscall4(SYS_WAIT4, keep_child, (long)&st, 0, 0);
+        keep_child = 0;
     }
     syscall1(SYS_CLOSE, gate_wfd);
     syscall1(SYS_CLOSE, gate_rfd);
@@ -2381,62 +2372,29 @@ static void keep_undo(void)
     gate_why = "read the walk gate";
 }
 
-/* What the child of a keep row does (`keep_start`). */
-#define KEEP_CHDIR   0 /* chdir to /vp/k/d, and getcwd must name it */
-#define KEEP_CHMOD   1 /* chmod /vp/k/g to 0600 */
-#define KEEP_NOTDIR  2 /* open /vp/k/g with O_DIRECTORY, which is ENOTDIR */
-#define KEEP_CHMOD_H 3 /* chmod /vp/k/h to 0640 */
-
-/* The tries of a relocation row whose checks of the whole root another
+/* The tries of a relocation row, whose check of the root's room another
  * process's file may upset (`keep_relocate_row`). */
 #define KEEP_TRIES 3
 
-/** The call of the child of a keep row, `how`: 0 when it answers what the
- * row expects, or 100 and the errno, 99 for another answer. */
-static int keep_call(int how)
+/** Fail the keep row `why` for its child, which ended with the wait status
+ * `st`: before its call stopped at the gate when `early`, or else with a
+ * status other than the one the row expects. */
+static void keep_status_fail(int st, int early, const char *why)
 {
-    char cwd[16] = {0};
-    int rc;
-
-    switch (how) {
-    case KEEP_CHDIR:
-        rc = syscall1(SYS_CHDIR, (long)"/vp/k/d");
-        if (rc == 0 &&
-            (syscall2(SYS_GETCWD, (long)cwd, sizeof(cwd)) != 8 || !same(cwd, "/vp/k/d"))) {
-            return 99;
-        }
-        return rc < 0 ? 100 - rc : 0;
-    case KEEP_CHMOD:
-        rc = syscall2(SYS_CHMOD, (long)"/vp/k/g", 0600);
-        return rc < 0 ? 100 - rc : 0;
-    case KEEP_NOTDIR:
-        rc = syscall3(SYS_OPEN, (long)"/vp/k/g", O_RDONLY | O_DIRECTORY, 0);
-        return rc == -ENOTDIR ? 0 : rc < 0 ? 100 - rc : 99;
-    default:
-        rc = syscall2(SYS_CHMOD, (long)"/vp/k/h", 0640);
-        return rc < 0 ? 100 - rc : 0;
-    }
-}
-
-/** Fail the keep row `why` for its child `i`, which ended with the wait
- * status `st`: before its call stopped at the gate when `early`, or else
- * with a status other than 0, which `keep_call` gives. */
-static void keep_status_fail(int i, int st, int early, const char *why)
-{
-    static const char *const who[2] = {"child 0", "child 1"};
-
     if ((st & 0x7f) != 0) {
-        keep_fail(who[i], early ? "was killed before its stop by signal" : "was killed by signal",
+        keep_fail("the child",
+                  early ? "was killed before its stop by signal" : "was killed by signal",
                   (unsigned)(st & 0x7f), 10, why);
     }
-    keep_fail(who[i], early ? "exited before its stop with status" : "exited with status",
+    keep_fail("the child", early ? "exited before its stop with status" : "exited with status",
               (unsigned)(st >> 8 & 0xff), 10, why);
 }
 
-/** Start the child `i` of a keep row, which makes the call `how` and stops
- * at the gate where it has let go of its walk's lock (`kept`), and wait
- * until it is there; fail `why` when it ends first. */
-static void keep_start(int i, int how, const char *why)
+/** Start the child of a keep row, which changes the mode of `path` to 0600
+ * and exits with the errno of that, or 0, and wait until the gate has stopped
+ * it where it has its walk's answer and not yet the locks of its change
+ * (`handoff`); fail `why` when it ends first. */
+static void keep_start(const char *path, const char *why)
 {
     char byte = 0;
     int pid, st, rc;
@@ -2446,45 +2404,43 @@ static void keep_start(int i, int how, const char *why)
     }
     pid = syscall0(SYS_FORK);
     if (pid == 0) {
-        sys_exit(syscall3(SYS_READ, shared_pipe[0], (long)&byte, 1) != 1 ? 100 : keep_call(how));
+        sys_exit(syscall3(SYS_READ, shared_pipe[0], (long)&byte, 1) != 1
+                     ? 200
+                     : -(int)syscall2(SYS_CHMOD, (long)path, 0600));
     }
     if (pid < 0) {
         keep_fail("fork", "fails with errno", (unsigned)-pid, 10, why);
     }
-    keep_child[i] = pid;
-    gate_arm(pid, "kept", why);
+    keep_child = pid;
+    gate_arm(pid, "handoff", why);
     if (syscall3(SYS_WRITE, shared_pipe[1], (long)&byte, 1) != 1) {
-        keep_fail("pipe", "takes no byte, child", (unsigned)i, 10, why);
+        keep_fail("pipe", "takes no byte, child", 0, 10, why);
     }
     syscall1(SYS_CLOSE, shared_pipe[0]);
     syscall1(SYS_CLOSE, shared_pipe[1]);
     shared_pipe[0] = shared_pipe[1] = -1;
-    while (gate_count("kept") == 0) {
+    while (gate_count("handoff") == 0) {
         if (syscall4(SYS_WAIT4, pid, (long)&st, WNOHANG, 0) == pid) {
-            keep_child[i] = 0;
-            keep_status_fail(i, st, 1, why);
+            keep_child = 0;
+            keep_status_fail(st, 1, why);
         }
         syscall0(SYS_SCHED_YIELD);
     }
 }
 
-/** Let the children of a keep row go on and reap them: 0 when each that
- * was started exited 0, or fail `why`. */
-static void keep_end(const char *why)
+/** Let the child of a keep row go on and reap it, which must exit with the
+ * errno `want`, or 0; else fail `why`. */
+static void keep_end(int want, const char *why)
 {
-    int st, i, rc;
+    int st, rc;
 
     gate_write("release", why);
-    for (i = 0; i < 2; i++) {
-        if (keep_child[i] > 0) {
-            if ((rc = syscall4(SYS_WAIT4, keep_child[i], (long)&st, 0, 0)) != keep_child[i]) {
-                keep_fail("wait4", "fails with errno", (unsigned)-rc, 10, why);
-            }
-            keep_child[i] = 0;
-            if (st != 0) {
-                keep_status_fail(i, st, 0, why);
-            }
-        }
+    if ((rc = syscall4(SYS_WAIT4, keep_child, (long)&st, 0, 0)) != keep_child) {
+        keep_fail("wait4", "fails with errno", (unsigned)-rc, 10, why);
+    }
+    keep_child = 0;
+    if (st != want << 8) {
+        keep_status_fail(st, 0, why);
     }
     gate_write("off", why);
 }
@@ -2591,7 +2547,7 @@ static void keep_file(const char *path, const char *text, int n, const char *why
 }
 
 /** Close `watch`, which `keep_watch` made, once it has heard one change
- * of attributes for g and one for h, and remove g, which has mode 0600; or
+ * of attributes for g and none for h, and remove g, which has mode 0600; or
  * fail `why`. */
 static void keep_watched(int watch, const char *why)
 {
@@ -2602,112 +2558,95 @@ static void keep_watched(int watch, const char *why)
     if (g != 1) {
         keep_fail("the watch", "hears changes of attributes for g", (unsigned)g, 10, why);
     }
-    if (h != 1) {
+    if (h != 0) {
         keep_fail("the watch", "hears changes of attributes for h", (unsigned)h, 10, why);
     }
     keep_mode("/vp/k/g", 0600, why);
     keep_unlink("/vp/k/g", why);
 }
 
-/**
- * A file of the KRFFS root that a stopped call's walk keeps, by `how`, a
- * chmod that succeeds or an open that fails: the probe grows the file past
- * its neighbour, made right after it and larger, so that no earlier room
- * takes it and the file cannot grow in place, which moves the file, and
- * the gate's `keep` follows it; and makes a file of the old size, which
- * takes the old place, as a second stopped call's keep shows. Once the
- * calls end, the new file holds its bytes and the mode its call set, and
- * once the files are removed the root has the room it had: the keep freed
- * the moved file and nothing at its old place.
- *
- * The chmod is stopped where it has let go of its walk's lock and still
- * uses its answer, to tell inotify (`attr_told`), which reads the
- * attributes of the file it kept: a watch of the directory hears one change
- * of attributes for g, which it hears only when that read reaches the moved
- * g and not the new file at g's old place, and one for h, from h's own
- * chmod; g has the mode the chmod set. A change of a file on the KRFFS root
- * comes under the namespace lock its walk returns with, which a relocation
- * takes too, so the use after the lock is let go is the part of a call that
- * a relocation can come before. The failing open's file is unlinked while
- * it is kept, which leaves it nameless until the keep ends and frees it.
- *
- * h's place and the root's free KiB are the two checks that another
- * process's file on the root also changes: etude-guest appends the probe's
- * own output to its state on the same root when it gets the processor,
- * which can fall inside the row. When only these fail, the row prints them
- * and answers 1 to be run again, or fails at the `last` try; every other
- * check fails the row at once. 0 once every check passed.
- */
-static int keep_relocate_row(int how, int last)
+/** Add `n` bytes of `bytes` to the end of g of a keep row, or fail the row
+ * `why`. */
+static void keep_append(const char *bytes, int n, const char *why)
 {
-    const char *why = how == KEEP_CHMOD ? "a keep of a file that moves follows it, and its end "
-                                          "frees the moved file alone"
-                                        : "a keep of a file that moves follows it, and its end "
-                                          "after a failed call frees the moved file alone";
+    int fd = syscall3(SYS_OPEN, (long)"/vp/k/g", O_WRONLY | O_APPEND, 0);
+    int rc;
+
+    if (fd < 0) {
+        keep_fail("/vp/k/g", "does not open to append, errno", (unsigned)-fd, 10, why);
+    }
+    rc = syscall3(SYS_WRITE, fd, (long)bytes, n);
+    syscall1(SYS_CLOSE, fd);
+    if (rc != n) {
+        keep_fail("/vp/k/g", "takes an append of", rc < 0 ? 0u : (unsigned)rc, 10, why);
+    }
+}
+
+/**
+ * A file of the KRFFS root that moves between a chmod's walk and its change:
+ * the gate stops the chmod of g in between (`handoff`); the probe grows g
+ * past its neighbour, made right after it and larger, so that no earlier
+ * room takes it and the file cannot grow in place, which moves it, and
+ * makes h of g's old size, which takes the first room that fits, the old
+ * place. The chmod must reach the moved g: g has its mode, and h, which
+ * lies where the walk found g, keeps its bytes and its own mode, and a watch
+ * of the directory hears one change of attributes for g and none for h. With
+ * `gone`, g is unlinked too before h is made, and the chmod changes the
+ * nameless file, which the call holds. Once the files are removed the root has
+ * the room it had: the end of that hold freed the moved file once and nothing
+ * at its old place.
+ *
+ * The root's free KiB is the one check that another process's file on the
+ * root also changes: etude-guest appends the probe's own output to its state
+ * on the same root when it gets the processor, which can fall inside the row.
+ * When only it fails, the row prints it and answers 1 to be run again, or
+ * fails at the `last` try; every other check fails the row at once. 0 once
+ * every check passed.
+ */
+static int keep_relocate_row(int gone, int last)
+{
+    const char *why =
+        gone ? "a chmod of a file that moves and is unlinked after its walk changes no other file"
+             : "a chmod of a file that moves after its walk sets the moved file's mode and no "
+               "other's";
     static char bytes[1536];
     unsigned now;
-    int fd, i, rc, watch = -1;
+    int i, rc, watch = -1;
 
     gate_why = why;
-    keep_was = keep_moved = keep_reused = 0;
     for (i = 0; i < (int)sizeof(bytes); i++) {
         bytes[i] = (char)('a' + i % 26);
     }
     keep_room = root_bfree(why);
     keep_file("/vp/k/g", bytes, 512, why);
     keep_file("/vp/k/n", bytes, 1024, why);
-    if (how == KEEP_CHMOD) {
+    if (!gone) {
         watch = keep_watch(why);
     }
-    keep_start(0, how, why);
-    keep_was = gate_count("keep");
-    if (keep_was == 0) {
-        keep_fail("child 0", "keeps no file, at place", 0, 10, why);
-    }
-    fd = syscall3(SYS_OPEN, (long)"/vp/k/g", O_WRONLY | O_APPEND, 0);
-    if (fd < 0) {
-        keep_fail("/vp/k/g", "does not open to append, errno", (unsigned)-fd, 10, why);
-    }
-    rc = syscall3(SYS_WRITE, fd, (long)bytes, (int)sizeof(bytes));
-    syscall1(SYS_CLOSE, fd);
-    if (rc != (int)sizeof(bytes)) {
-        keep_fail("/vp/k/g", "takes an append of", rc < 0 ? 0u : (unsigned)rc, 10, why);
-    }
-    keep_moved = gate_count("keep");
-    if (keep_moved == 0 || keep_moved == keep_was) {
-        keep_fail("child 0", "does not follow the moved g, at place", keep_moved, 10, why);
-    }
-    if (how == KEEP_NOTDIR) {
+    keep_start("/vp/k/g", why);
+    keep_append(bytes, (int)sizeof(bytes), why);
+    if (gone) {
         keep_unlink("/vp/k/g", why);
     }
     keep_file("/vp/k/h", bytes + 7, 512, why);
-    keep_start(1, KEEP_CHMOD_H, why);
-    keep_reused = gate_count("keep");
-    keep_end(why);
-    if (how == KEEP_CHMOD) {
+    keep_end(0, why);
+    if (!gone) {
         keep_watched(watch, why);
     }
     if (!file_holds("/vp/k/h", bytes + 7, 512)) {
         keep_fail("/vp/k/h", "does not hold the 512 bytes written to it", 0, 0, why);
     }
-    keep_mode("/vp/k/h", 0640, why);
+    keep_mode("/vp/k/h", 0644, why);
     if ((rc = xstat("/vp/k/g")) != -ENOENT) {
         keep_fail("/vp/k/g", "is not gone after its unlink, errno", (unsigned)-rc, 10, why);
     }
     keep_unlink("/vp/k/h", why);
     keep_unlink("/vp/k/n", why);
     now = root_bfree(why);
-    if (keep_reused == keep_was && now == keep_room) {
+    if (now == keep_room) {
         return 0;
     }
-    if (keep_reused != keep_was) {
-        keep_line("h", "is not at g's first place", keep_reused, 10,
-                  last ? "" : "; the row runs again");
-    }
-    if (now != keep_room) {
-        keep_line("/", "has free KiB other than before", now, 10,
-                  last ? "" : "; the row runs again");
-    }
+    keep_line("/", "has free KiB other than before", now, 10, last ? "" : "; the row runs again");
     if (last) {
         fail(why);
     }
@@ -2716,18 +2655,18 @@ static int keep_relocate_row(int how, int last)
 
 /**
  * On a KRFFS root, which moves a file that grows and gives its old place to
- * the next file made, the answer a call's walk found is kept until the call
- * ends (`struct walk_keep` in vfs.c), past the point where the call lets go
- * of its walk's lock, where the gate stops it (`kept`): an rmdir of the
- * directory a stopped chdir keeps is EBUSY, and the chdir then enters it;
- * and a kept file follows a move (`keep_relocate_row`), in at most
- * KEEP_TRIES tries of each kind. A root of another type, `magic`, has no
- * such rows. A failure undoes them (`keep_undo`).
+ * the next file made, a walk's answer is the file and not its place, and is
+ * no use of a directory that an rmdir refuses: the walk gate stops a chmod
+ * between its walk and its change (`keep_start`), the directory it found is
+ * removed, and the chmod is ENOENT; and a file it found moves
+ * (`keep_relocate_row`), in at most KEEP_TRIES tries of each kind. A root of
+ * another type, `magic`, has no such rows. A failure undoes them
+ * (`keep_undo`).
  */
 static void keep_rows(unsigned magic)
 {
-    const char *why = "an rmdir of a directory a stopped chdir keeps is EBUSY, and the chdir "
-                      "enters it";
+    const char *why = "an rmdir of a directory that a stopped chmod's walk found succeeds, and the "
+                      "chmod is ENOENT";
     int i;
 
     if (magic != STATFS_MAGIC_KRFFS) {
@@ -2744,17 +2683,14 @@ static void keep_rows(unsigned magic)
     if (gate_wfd < 0 || gate_rfd < 0) {
         fail(why);
     }
-    keep_start(0, KEEP_CHDIR, why);
-    if (syscall1(SYS_RMDIR, (long)"/vp/k/d") != -EBUSY) {
-        fail(why);
-    }
-    keep_end(why);
+    keep_start("/vp/k/d", why);
     if (syscall1(SYS_RMDIR, (long)"/vp/k/d") != 0) {
         fail(why);
     }
-    for (i = 1; keep_relocate_row(KEEP_CHMOD, i == KEEP_TRIES); i++) {
+    keep_end(ENOENT, why);
+    for (i = 1; keep_relocate_row(0, i == KEEP_TRIES); i++) {
     }
-    for (i = 1; keep_relocate_row(KEEP_NOTDIR, i == KEEP_TRIES); i++) {
+    for (i = 1; keep_relocate_row(1, i == KEEP_TRIES); i++) {
     }
     keep_undo();
     if (xstat("/vp/k") != -ENOENT) {
@@ -3035,12 +2971,12 @@ static void attr_rows(unsigned magic)
     }
 }
 
-/** The rows of walks, by the root `magic` names: on ext2 the holds of a
- * walk without the big lock (`cwd_unlocked_rows`), the changes that send
- * it again (`shared_rows`), and the changes that send a walk or a call again
- * while the walk gate stops it (`gated_rows`); on KRFFS the keeps of a
- * call's walk (`keep_rows`), the attributes of cut headers (`attr_rows`) and
- * a climb of stacked mounts (`climb_row`). */
+/** The rows of walks, by the root `magic` names: on ext2 the holds of a walk
+ * without the big lock (`cwd_unlocked_rows`), the changes that send it again
+ * (`shared_rows`), and the changes that send a walk or a call again while the
+ * walk gate stops it (`gated_rows`); on KRFFS a removal and a move between a
+ * call's walk and its change (`keep_rows`), the attributes of cut headers
+ * (`attr_rows`) and a climb of stacked mounts (`climb_row`). */
 static void unlocked_rows(unsigned magic)
 {
     cwd_unlocked_rows(magic);
