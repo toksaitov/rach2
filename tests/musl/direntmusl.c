@@ -1304,7 +1304,7 @@ static int openat2_path(const char *path, int flags)
 
     memset(&how, 0, sizeof(how));
     how.flags = (unsigned long long)(unsigned)flags;
-    how.mode = flags & O_CREAT ? 0644 : 0;
+    how.mode = (flags & O_CREAT) ? 0644 : 0;
     return (int)syscall(NR_OPENAT2, AT_FDCWD, path, &how, sizeof(how));
 }
 
@@ -1887,12 +1887,9 @@ static int own_rows(int given, int *links)
  */
 static int ended_listed(void)
 {
-    union {
-        long align;
-        char bytes[64];
-    } record;
+    char record[64];
     static const int ends[] = {0, 2, 3, 1, 4};
-    const char *name = record.bytes + 19;
+    const char *name = record + 19;
     int id[5], i, times = 0, third = 0;
     int fd = open("/proc", O_RDONLY | O_DIRECTORY);
 
@@ -1904,12 +1901,12 @@ static int ended_listed(void)
             }
         }
     }
-    while (!third && syscall(SYS_getdents64, fd, record.bytes, 40) > 0) {
+    while (!third && syscall(SYS_getdents64, fd, record, 40) > 0) {
         third = atoi(name) == id[2];
     }
     for (i = 0; i < 5; i++) {
         if (i == 3) {
-            while (syscall(SYS_getdents64, fd, record.bytes, 40) > 0) {
+            while (syscall(SYS_getdents64, fd, record, 40) > 0) {
                 times += atoi(name) == id[4];
             }
         }
