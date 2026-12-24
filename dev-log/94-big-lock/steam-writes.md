@@ -104,7 +104,7 @@ Linux counts its flush as a write of no sectors too.
 
 ### Built on `later/removals-alone`
 
-33e5507c0 over the thirteenth system, 24 December, in no version. It is the way of `task/6897-old-names`, by the loop that wrote that, without chapter 2's branch. The removal of a name waits in memory, and the inode's lower count or its free waits behind it (`removal_keep`). An `fsync`, a free that takes no order, a new name in the same block or the write-back puts it on the disk.
+33e5507c0 over the thirteenth system, 24 December; the owner has said yes to it, and it is in `later/fourteenth` with two repairs of `later/removals-alone-read`, 46d3dbf83. It is the way of `task/6897-old-names`, by the loop that wrote that, without chapter 2's branch. The removal of a name waits in memory, and the inode's lower count or its free waits behind it (`removal_keep`). An `fsync`, a free that takes no order, a new name in the same block or the write-back puts it on the disk.
 
 **The start of Steam,** once each, the disk in memory:
 
@@ -121,6 +121,8 @@ Linux counts its flush as a write of no sectors too.
 * **Checked, once each:** 16 cases of `ext2cut` pass, 99,720 cuts. `packs` fails, at least 24 of 3,680, as without the branch. 20 cuts of `gitlike.c`, all whole. The host tests `ext2`, `bcache` and `ext2_reserve`. The lock checker's kernel under `names-mix`, `locks` and `runtime`. The case `again` ran without its mount after every cut.
 * **The reader found two faults,** repaired on `later/removals-alone-read` 46d3dbf83, which is the branch to take. An `fsync` that ended beside a removal on another processor forgot that one, and the next `fsync` left its name on the disk. And a removal in a second block of a directory wrote the first again, with names given there meanwhile ahead of older ones. A row of the host test forces each. `runtime`, `commits`, `again`, `saves-copy`, `moves`, `tree` and `names-mix` pass on it. `later/sync-set` has both faults still.
 * **Not checked:** the LENOVO, and i686 beyond the link.
+
+A listing beside a kept removal shows the directory as the call left it, since the removal changes the cached block under the directory's lock and only its write waits. `listrace.c` judges it: two programs list a directory while two others make and remove its files, one syncs and one changes sizes and modes by path. On the fourteenth joined with `later/file-attributes`, whose calls change sizes and modes without the big lock, 47 million names were judged beside 3,800 removals: none was missed, seen after its removal or seen twice. With a fault planted by the word `early` it sees 157,123.
 
 ## 2. An `fdatasync` writes the whole device after any file was closed unsynced
 
@@ -139,7 +141,7 @@ Linux counts its flush as a write of no sectors too.
 
 ### Built on `later/sync-own-file`
 
-[Issue #6926](https://github.com/toksaitov/rach2/issues/6926), 24 December, over 220d4bf83, with the power cuts of `later/cuts-in-memory`. It is in no version. `later/sync-set` 6063e3b7f joins it with chapter 1's removals, over the repair of the rename; the removals alone are on [`later/removals-alone`](#built-on-laterremovals-alone). The owner decides on each. There are two steps: b15f4dbc8, the sync of a file writes that file only, and de5cc2618, the sync of a directory writes that directory only.
+[Issue #6926](https://github.com/toksaitov/rach2/issues/6926), 24 December, over 220d4bf83, with the power cuts of `later/cuts-in-memory`. It is in no version, by the owner's decision of the same day, since a file that is safe today could be lost by it. `later/sync-set` 6063e3b7f joins it with chapter 1's removals, over the repair of the rename; the removals alone are on [`later/removals-alone`](#built-on-laterremovals-alone). The owner decides on each. There are two steps: b15f4dbc8, the sync of a file writes that file only, and de5cc2618, the sync of a directory writes that directory only.
 
 **What the proposal above lacked:**
 
@@ -327,12 +329,14 @@ The waits are the pressure figures of one start. They are bounds and not a forec
 * On the LENOVO, Linux ran with its home below a tmpfs, so what its own disk waits would be there is not measured.
 * What a flush costs on the LENOVO. The trace on the machine itself was not run.
 * i686.
+* How a block of the cache should pass to who waits for it. While one program changes sizes without a pause, some 100,000 times a second, a `creat`, `sync` or `fsync` on the same volume can wait for seconds, on the thirteenth as well: `bcache_wait_unheld` and `sync_batches` wait until they find a block that nobody holds, and the other program holds it again first. With 0.2 ms between the changes the longest sync was 0.34 s. Ending the first of the two waits with its present holder did not help alone.
 
 ## Making it again
 
 * `sh steam-writes/syncs.sh PROGRAM OUT KERNEL [MODULES]` runs `syncs.c`, a minute for each kernel; `timers-graphics/build.sh` builds it. The steps on files opened again, on new directories and on the sync of a directory came with chapter 2's branch and are in its table alone.
 * `sh steam-writes/gitcut.sh PROGRAM KERNEL WORDS [MODULES]` ends a guest behind the calls of `gitlike.c`, a commit, a copy or a move, at once or ten seconds later, and prints what its disks hold; `FS=ext4` takes Linux to ext4, and `TWO=vfat` or `TWO=exfat` makes the second disk a stick's.
 * `sh steam-writes/movecut.sh PROGRAM KERNEL WORD [SECONDS]` ends a guest behind the 4,000 moves of `movevol.c`, beside unmounts of their target.
+* `sh steam-writes/listrace.sh PROGRAM KERNEL [WORDS]` runs `listrace.c` as init, a quarter of a minute, and checks the volume.
 * `python3 steam-writes/lxcut.py ext4|ext2 [packed]` runs the commits of ext2cut with a real git on Linux, `gitload.c`, and judges the disk after every write, half a minute.
 * `trace.patch` goes on 39723e030. It adds `wtrace` to debugfs, a record of each request and sync with the program and the functions that led to it, and holds the counts of [rename-wait](../92-apps/rename-wait.md).
 * `steam-writes/start.sh` records one start in a guest of `../92-apps/rename-wait/guest.sh`. `requests.py` reads the record of ours and `lintrace.py` that of Linux. Only a test account's home was used. The script joins the two that made these records, one for each kernel, and was not run in this form.
