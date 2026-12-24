@@ -6845,11 +6845,12 @@ static int join_cwd_unlocked(char *pathbuf, int len, int *dir)
 }
 
 /**
- * `path_from_user_dir` from the working directory for the calls that change
- * what is mounted where, which run without the big lock: they take it here for
- * the few paths `join_cwd_unlocked` leaves.
+ * `path_from_user_dir` for the calls that change what is mounted where, which
+ * run without the big lock: they take it here for a path from the directory of
+ * a descriptor and for the few from the working directory that
+ * `join_cwd_unlocked` leaves.
  */
-static int32_t mount_path(uintptr_t upath, char **out, int *dir)
+static int32_t mount_path_at(int dirfd, uintptr_t upath, char **out, int *dir)
 {
     char *buf = path_buf_get();
     int len, r, big;
@@ -6859,12 +6860,12 @@ static int32_t mount_path(uintptr_t upath, char **out, int *dir)
     }
     len = strncpy_from_user(buf, (const char __user *)upath, VFS_PATH_MAX);
     if (len <= 0 || buf[0] == '/') {
-        r = len < 0 ? len : join_path_at(buf, VFS_PATH_MAX, AT_FDCWD, len, dir);
+        r = len < 0 ? len : join_path_at(buf, VFS_PATH_MAX, dirfd, len, dir);
     } else {
-        r = join_cwd_unlocked(buf, len, dir);
+        r = dirfd == AT_FDCWD ? join_cwd_unlocked(buf, len, dir) : CALL_LOCKED;
         if (r == CALL_LOCKED) {
             big = big_take();
-            r = join_path_at(buf, VFS_PATH_MAX, AT_FDCWD, len, dir);
+            r = join_path_at(buf, VFS_PATH_MAX, dirfd, len, dir);
             big_give(big);
         }
     }
@@ -6874,6 +6875,12 @@ static int32_t mount_path(uintptr_t upath, char **out, int *dir)
     }
     *out = buf;
     return 0;
+}
+
+/** `mount_path_at` from the working directory. */
+static int32_t mount_path(uintptr_t upath, char **out, int *dir)
+{
+    return mount_path_at(AT_FDCWD, upath, out, dir);
 }
 
 #define MS_REC 0x00004000u
@@ -8641,7 +8648,7 @@ static int32_t openat2_dir(int dirfd, char *out, int *outside)
 int32_t mount_place_from_user(int dirfd, const char __user *upath, int how, struct vfs_place *at,
                               char **page)
 {
-    int outside, rc = 0;
+    int outside, big, rc = 0;
     char first = '\0';
 
     at->path = NULL;
@@ -8652,10 +8659,12 @@ int32_t mount_place_from_user(int dirfd, const char __user *upath, int how, stru
         return -EFAULT;
     }
     if (first || !(how & PLACE_EMPTY)) {
-        rc = path_from_user(dirfd, upath, page);
+        rc = mount_path_at(dirfd, (uintptr_t)upath, page, NULL);
     } else if (dirfd == AT_FDCWD) {
         *page = path_buf_get();
+        big = big_take();
         rc = *page ? openat2_dir(dirfd, *page, &outside) : -ENOMEM;
+        big_give(big);
         if (rc != 0) {
             path_buf_put(*page);
             *page = NULL;
@@ -8665,7 +8674,8 @@ int32_t mount_place_from_user(int dirfd, const char __user *upath, int how, stru
     return rc;
 }
 
-int32_t mount_place_open(const struct vfs_place *at, int flags)
+/** `mount_place_open`, under the big lock. */
+static int32_t place_open_big(const struct vfs_place *at, int flags)
 {
     struct vpath vp;
 
@@ -8681,6 +8691,15 @@ int32_t mount_place_open(const struct vfs_place *at, int flags)
     vp.pid = SYNTH_PID_SELF;
     vp.procfd = at->fd;
     return proc_fd_open_path(&vp, flags);
+}
+
+int32_t mount_place_open(const struct vfs_place *at, int flags)
+{
+    int big = big_take();
+    int32_t rc = place_open_big(at, flags);
+
+    big_give(big);
+    return rc;
 }
 
 /**
@@ -14478,23 +14497,30 @@ static int32_t synth_path_install(struct vfs_ref *ref, const struct vpath *vp, c
 
 int32_t mount_open_root(struct vfs_mount *m, int flags)
 {
-    const struct vpath *vp;
+    const struct vpath *vp = vfs_synth_vpath(m, m->root);
     struct vfs_ref ref;
     int32_t rc = vfs_enter(m);
+    int big = 0;
 
     if (rc != 0) {
         return rc;
+    }
+    if (vp ? synth_attrs_big(vp, 0) : !m->type->ends_unlocked) {
+        big = big_take();
     }
     vfs_ns_lock(m);
     ref.mnt = m;
     ref.node = m->root;
     vfs_ref_hold(&ref);
-    vp = vfs_synth_vpath(m, m->root);
     if (!vp) {
         rc = path_install(&ref, NULL, "", flags | O_PATH);
     }
     vfs_ns_unlock(m);
-    return vp ? synth_path_install(&ref, vp, "", flags | O_PATH | O_NOFOLLOW) : rc;
+    if (vp) {
+        rc = synth_path_install(&ref, vp, "", flags | O_PATH | O_NOFOLLOW);
+    }
+    big_give(big);
+    return rc;
 }
 
 /**
