@@ -1578,6 +1578,14 @@ void vfs_leave(struct vfs_mount *mnt)
     leaves++;
 }
 
+/** The tree lock, which a look at a mount by its number takes: no other call
+ * runs meanwhile, and the table here does not change. */
+void vfs_tree_lock(void)
+{}
+
+void vfs_tree_unlock(void)
+{}
+
 /** Not reached: no description here has a detached tree of mounts. */
 void vfs_tree_closed(struct mntns *ns)
 {
