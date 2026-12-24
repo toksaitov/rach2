@@ -677,8 +677,9 @@ static const struct meta_rule {
     {READ_ATTR, 0, 0},   /* META_ATTR */
     {READ_MAP, 0, 0},    /* META_POINTERS */
     {READ_MAP, 0, 0},    /* META_EXTENT */
-    {READ_MAP, 0, 0},    /* META_ORPHAN */
-    {READ_DATA, 0, 0},   /* META_LINK */
+    /* META_ORPHAN */
+    {READ_MAP, ext2_orphan_check, ext2_orphan_seal},
+    {READ_DATA, 0, 0}, /* META_LINK */
 };
 
 /** The bits of `bbuf.checked` for the block `m` has in its buffer. */

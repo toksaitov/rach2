@@ -72,6 +72,7 @@ void ext2_em_locks_init(struct ext2_mount *em)
 #ifdef RACH2_LOCKDEP
     ext2_lock_layer(&em->super, em->lockdep_depth, super_layer);
 #endif
+    ext2_orphans_init(em);
     spin_lock_init(&em->count_lock, "ext2 counts");
     spin_lock_init(&em->admit_lock, "ext2 admission");
     spin_lock_init(&em->table_lock, "ext2 node table");

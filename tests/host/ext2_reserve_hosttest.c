@@ -13,6 +13,7 @@
  * host-deps: rach2/sys/fs/sleeplock.c rach2/sys/fs/ext2xattr.c
  * host-deps: rach2/sys/fs/jbd2_tx.c rach2/sys/fs/jbd2_commit.c
  * host-deps: rach2/sys/fs/jbd2_revoke.c rach2/sys/fs/jbd2_checkpoint.c
+ * host-deps: rach2/sys/fs/crc32c.c
  * host-deps: tests/host/compat/spin_none.c tests/host/compat/spinlock_host.c
  * host-deps: tests/host/compat/atomic_host.c
  * host-deps: tests/host/compat/fsize_none.c tests/host/compat/ids_root.c
