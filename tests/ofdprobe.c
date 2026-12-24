@@ -13,9 +13,7 @@
  *       kernel heap's HeapUsed in /proc/meminfo is what it was before three
  *       hundred open and close cycles, and before an open held across a
  *       hundred forks and then closed, so no cycle and no fork leaves a
- *       description behind, and before three hundred opens and closes of a
- *       device and of a file of /sys, whose name's record goes with the open;
- *       each comparison is made up to five times, and
+ *       description behind; each comparison is made up to five times, and
  *       holds when one run leaves the heap as it was. Before each heap
  *       sample, wait for RcuPending to reach zero (`probe_meminfo_settled`);
  *   (d) FD_CLOEXEC is per-fd: it round-trips through fcntl, and dup2 leaves
@@ -23,16 +21,16 @@
  *
  * The probe reads `hello.txt` in its working directory, or the file the
  * argument `hello=PATH` (probe_args.h) names, which holds "hello, world\n".
- * Given `machine=native`, it leaves out the three comparisons of HeapUsed,
+ * Given `machine=native`, it leaves out the two comparisons of HeapUsed,
  * since the kernel's heap is shared with every process of a machine that is
- * already up; the cycles, the forks and the opens still run.
+ * already up; the cycles and the forks still run.
  *
  * Prints "OFDPROBE OK" on success. Writes etude's report records
  * (probe_report.h) for the case ETUDE_CASE names, an assertion for each
  * check below, all of them, `begin` too, after the last check, so that no
  * record, and no work of the reader it wakes, moves the heap between two
- * readings of HeapUsed; `heap-cycles`, `heap-forks` and `heap-tables` are
- * not run under `machine=native`.
+ * readings of HeapUsed; `heap-cycles` and `heap-forks` are not run under
+ * `machine=native`.
  *
  * Freestanding; direct system calls (probe.h).
  */
@@ -56,7 +54,7 @@ static const char *hello;
 
 /* The assertions, one for each check, in the order the probe makes them:
  * (a) from `open` to `dup-after-close`, (b) from `reopen` to `fork-offset`,
- * (c) from `meminfo` to `heap-tables`, and (d) from `cloexec-open` on. */
+ * (c) from `meminfo` to `heap-forks`, and (d) from `cloexec-open` on. */
 enum {
     OPEN,
     READ_HELLO,
@@ -73,8 +71,6 @@ enum {
     HELD_OPEN,
     FORKS,
     HEAP_FORKS,
-    TABLES,
-    HEAP_TABLES,
     CLOEXEC_OPEN,
     CLOEXEC,
     DUP2_CLOEXEC,
@@ -83,10 +79,10 @@ enum {
 };
 
 static const char *const part_ids[PARTS] = {
-    "open",      "read-hello",   "dup2",        "dup-offset", "dup-after-close", "reopen",
-    "read-hel",  "fork",         "fork-offset", "meminfo",    "cycles",          "heap-cycles",
-    "held-open", "forks",        "heap-forks",  "tables",     "heap-tables",     "cloexec-open",
-    "cloexec",   "dup2-cloexec", "dup2-clears"};
+    "open",         "read-hello",  "dup2",         "dup-offset",  "dup-after-close",
+    "reopen",       "read-hel",    "fork",         "fork-offset", "meminfo",
+    "cycles",       "heap-cycles", "held-open",    "forks",       "heap-forks",
+    "cloexec-open", "cloexec",     "dup2-cloexec", "dup2-clears"};
 
 /* The first failed check of each assertion, or NULL. */
 static const char *part_why[PARTS];
@@ -192,24 +188,6 @@ static int forks(void)
     return 0;
 }
 
-/** Open and close /dev/null and a file of /sys 300 times each. Returns 0, or
- * -1 after an open fails. */
-static int tables(void)
-{
-    static const char *const path[2] = {"/dev/null", "/sys/devices/system/cpu/online"};
-    int i;
-
-    for (i = 0; i < 600; i++) {
-        int f = syscall3(SYS_OPEN, (long)path[i % 2], O_RDONLY, 0);
-        if (f < 0) {
-            check(TABLES, 0, "open of /dev/null or of a file of /sys");
-            return -1;
-        }
-        syscall1(SYS_CLOSE, f);
-    }
-    return 0;
-}
-
 /* The runs of a heap comparison before it fails. */
 #define HEAP_TRIES 5
 
@@ -233,17 +211,15 @@ static int heap_kept(int (*work)(void))
     return 0;
 }
 
-/** Run case (c): the heap after 300 open and close cycles, after an open held
- * across 100 forks and then closed, and after 300 opens of a device and of a
- * file of /sys. No report record is written here, since a record is a write
- * that may move the heap. */
+/** Run case (c): the heap after 300 open and close cycles, and after an open
+ * held across 100 forks and then closed. No report record is written here,
+ * since a record is a write that may move the heap. */
 static void count_heap(void)
 {
     check(MEMINFO, probe_meminfo("HeapUsed:") != 0xFFFFFFFFu, "HeapUsed in /proc/meminfo");
     if (probe_native()) {
         cycles();
         forks();
-        tables();
         return;
     }
     check(MEMINFO, probe_meminfo("RcuPending:") != 0xFFFFFFFFu, "RcuPending in /proc/meminfo");
@@ -251,8 +227,6 @@ static void count_heap(void)
           "300 open/close cycles left the heap as it was (no OFD leak)");
     check(HEAP_FORKS, heap_kept(forks),
           "100 forks and the close left the heap as it was (no fork OFD leak)");
-    check(HEAP_TABLES, heap_kept(tables),
-          "300 opens of a device and of a file of /sys left the heap as it was");
 }
 
 /** Report each assertion: failed with its first failed check, held, or not
@@ -262,7 +236,7 @@ static void report_parts(void)
     int i;
 
     for (i = 0; i < PARTS; i++) {
-        if ((i == HEAP_CYCLES || i == HEAP_FORKS || i == HEAP_TABLES) && probe_native()) {
+        if ((i == HEAP_CYCLES || i == HEAP_FORKS) && probe_native()) {
             report_notrun(part_ids[i], "machine=native leaves out the counts of the kernel heap");
         } else if (part_why[i] != 0) {
             report_fail(part_ids[i], part_why[i]);

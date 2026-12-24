@@ -50,7 +50,8 @@
  * getsockopt of SO_PEERPIDFD reserves its descriptor as accept does, and one
  * whose copy fails leaves neither it nor the pidfd. A datagram send that finds
  * its peer's queue full and does not wait, or waits no longer, has the next
- * receive wake the sender's pollers once, though none of them polled. Each
+ * receive wake the sender's pollers once, though none of them polled. A receive
+ * wakes the sender for room only when it found the queue full. Each
  * row ends with nothing allocated. A pipe's sleeping lock is the kernel's
  * (`fs/sleeplock.c`). The sibling runs as the row's own process, which that
  * lock takes for its holder, so a sibling would take a pipe's lock that the
@@ -2632,43 +2633,32 @@ static void timeo_row(void)
     sndtimeo_lookup_row();
 }
 
-/* The wakes for room an epoll registration of a row has been told of. */
-static uint32_t edges;
-
-/** The wake function of a registration that watches for room, as epoll's
- * puts it on the ready list for the kinds its events watch. */
-static int edge_wake(struct wq_waiter *w, uint32_t kinds, unsigned int nest, uint64_t *cpus)
+/** A receive wakes the sender for room only when it found the queue full:
+ * at one byte queued it wakes nobody, at a queue sent full it does. */
+static void crossing_row(int type)
 {
-    (void)w;
-    (void)nest;
-    (void)cpus;
-    edges += (kinds & WQ_ROOM) != 0;
-    return 1;
-}
-
-/** An edge-triggered epoll on the sending end is told of room at each receive
- * of a small message, with SIOCOUTQ at 0 by then, though the queue was never
- * full, as on Linux: dbus-broker sends nothing after a message with
- * descriptors before that. */
-static void edge_row(int type)
-{
-    static struct wq_waiter reg;
-    int i;
+    struct unix_sock *s;
+    uint32_t before;
+    int n = 0;
 
     setup();
-    check(pair(type) == 0, "edge: a pair");
-    k_memset(&reg, 0, sizeof(reg));
-    reg.func = edge_wake;
-    edges = 0;
-    wq_entry_add(&sock_of(fd_at(1))->wq, &reg);
-    for (i = 1; i <= 3; i++) {
-        check(send_text(1, "ab") == 2 && edges == (uint32_t)i - 1u, "edge: a send gives none");
-        check(unix_recvfrom(fd_at(0), AT(3, 0), 2, MSG_DONTWAIT, 0, 0) == 2 &&
-                  sock_of(fd_at(0))->rq_bytes == 0 && edges == (uint32_t)i,
-              "each receive of a small message gives the sender's epoll one edge for room");
+    check(pair(type) == 0 && send_text(1, "a") == 1, "crossing: a pair with a byte queued");
+    s = sock_of(fd_at(1));
+    before = s->wq.wakes[1];
+    check(unix_recvfrom(fd_at(0), AT(3, 0), 1, MSG_DONTWAIT, 0, 0) == 1 && s->wq.wakes[1] == before,
+          "a receive from a queue that is not full wakes nobody for room");
+    sock_of(fd_at(0))->rcvbuf = 2048;
+    while (n < 4096 && unix_sendto(fd_at(1), AT(4, 0), 1, MSG_DONTWAIT, 0, 0) == 1) {
+        n++;
     }
-    wq_entry_remove(&reg);
-    end_row("edge");
+    check(n > 1 && n < 4096 && s->wq.wakes[1] == before, "crossing: the queue is sent full");
+    check(unix_recvfrom(fd_at(0), AT(3, 0), 1, MSG_DONTWAIT, 0, 0) == 1 &&
+              s->wq.wakes[1] == before + 1u,
+          "a receive from a full queue wakes the sender for room, once");
+    check(unix_recvfrom(fd_at(0), AT(3, 0), 1, MSG_DONTWAIT, 0, 0) == 1 &&
+              s->wq.wakes[1] == before + 1u,
+          "and the next receive wakes nobody");
+    end_row("crossing");
 }
 
 /** Set up the process and its shared table, and run every row; 0 when
@@ -2734,8 +2724,8 @@ int main(int argc, char **argv)
     timeo_row();
     room_row(0);
     room_row(1);
-    edge_row(SOCK_STREAM);
-    edge_row(SOCK_SEQPACKET);
+    crossing_row(SOCK_STREAM);
+    crossing_row(SOCK_SEQPACKET);
     dprintf(1, "unix-hosttest: result: %s: %d failures\n", failures ? "fail" : "pass", failures);
     return failures ? 1 : 0;
 }

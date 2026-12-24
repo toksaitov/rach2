@@ -661,11 +661,12 @@ struct vfs_type {
     int file_locked;
     /* Nonzero for a type whose `lookup`, `read`, `readdir`, `readlink`,
      * `getattr`, `path`, `open`, `release`, `hold` and `put` run without the
-     * big lock on a node the caller holds, into kernel buffers, each taking the
-     * lock itself for a step that needs it, as Linux's ext2 reads under the
-     * inode's own lock alone; the file calls then run without it on the type's
-     * regular files, directories and links, and a walk looks a name up for the
-     * first time without it. A type that sets it sets `name_cache`. One that
+     * big lock on a node the caller holds, into kernel buffers, and whose
+     * `statfs` runs without it, each taking the lock itself for a step that
+     * needs it, as Linux's ext2 reads under the inode's own lock alone; the
+     * file calls and statfs then run without it on the type's regular files,
+     * directories and links, and a walk looks a name up for the first time
+     * without it. A type that sets it sets `name_cache`. One that
      * does not set `file_locked`, the overlay, makes its changes under the big
      * lock and the mount's namespace lock, and keeps them from its own readers
      * itself. */
