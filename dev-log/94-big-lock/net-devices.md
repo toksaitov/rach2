@@ -33,7 +33,7 @@ A list that netlink gives in several messages is read under the mutex a bracket 
 
 ## Copies between descriptors
 
-`splice` and `sendfile` took the big lock for a socket. They now ask of each end what `read` and `write` ask (`copy_lock`, `syscall_fs.c`). `/dev/fuse` still takes it, and so does `copy_file_range`.
+`splice` and `sendfile` took the big lock for a socket. They now ask of each end what `read` and `write` ask (`copy_lock`, `syscall_fs.c`). `/dev/fuse` still took it then, and so did `copy_file_range`; both have left it since ([copies.md](copies.md)).
 
 A copy wrote to the number of its descriptor and looked that up anew for each piece. Beside a `dup2`, the rest of a copy could go to another file. It writes now to the descriptor the call began with, as Linux does.
 

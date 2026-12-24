@@ -184,7 +184,7 @@ With the silent server, which never answers a CREATE, three programs worked on b
 ## What still takes the big lock
 
 * The making and the end of a FAT, an exFAT and a `fuseblk`, for the table of the disks (#6948). Their waits for the disk give it back.
-* The pages in memory of the files of an overlay or a FUSE at its end (`filemap_unmount`), and `splice` of `/dev/fuse`, whose own functions need no big lock: the calls of the page cache (#6949).
+* The pages in memory of the files of an overlay or a FUSE at its end (`filemap_unmount`), a step of the end of a mount (#6954). `splice` of `/dev/fuse` has left it since ([copies.md](copies.md)).
 * FUSE's ring, whose buffers are pinned pages: the pins and their withdrawal, `mm/pin.c` and `mm/notify.c` (#6941, #6942).
 * The files of fusectl, whose list has a lock of its own and whose type lacks the marks, which #6944 does away with.
 * A reconfiguration of a mount (`config_change`) and a remount, which no card names yet.
