@@ -66,7 +66,7 @@ The line's handler is on the device's platform line from the first time it is us
 
 ### Locks
 
-VFIO runs without the big lock, under Linux's own locks (6.18), in this order:
+VFIO runs under Linux's own locks (6.18), in this order:
 
 | Lock | What it guards | Linux's |
 | --- | --- | --- |
