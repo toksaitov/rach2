@@ -4760,16 +4760,18 @@ static void _syscall_handler(isr_params_t *params)
  * (`fd_locks_by_node`), and fcntl takes it for the commands `fcntl_big` names;
  * lseek and _llseek take it for a descriptor `seek_unlocked` does not admit;
  * write, pwrite64 and writev write a regular file of a type that sets
- * `writes_unlocked` without it (`file_vfs_writes_unlocked`), and ftruncate,
- * fallocate, fsync and fdatasync run without it for such a file alone
- * (`fd_change_lock`); splice between two pipes and tee need only the pipes'
- * locks, and splice and sendfile take the big lock only where a read of the one
- * end or a write of the other would (`copy_lock`); mkdir, rmdir, unlink,
- * symlink, link, rename, mknod and their forms with a descriptor, chmod, chown,
- * utimensat and truncate, and the making of a unix socket's file, take it only
- * for a name that one walk without it does not finish while a KRFFS is mounted
- * (`vfs_names_lock`), and an open that makes its file for a name that such a
- * walk does not finish or on a type without `writes_unlocked` (`name_walk`);
+ * `writes_unlocked` without it (`file_vfs_writes_unlocked`), and ftruncate and
+ * fallocate run without it for such a file alone (`fd_change_lock`); sync,
+ * syncfs, fsync, fdatasync and sync_file_range take it for a KRFFS alone
+ * (`sync_entry`, `vfs_type_sync`, `pc_sync_wait`); splice between two pipes and
+ * tee need only the pipes' locks, and splice and sendfile take the big lock
+ * only where a read of the one end or a write of the other would (`copy_lock`);
+ * mkdir, rmdir, unlink, symlink, link, rename, mknod and their forms with a
+ * descriptor, chmod, chown, utimensat and truncate, and the making of a unix
+ * socket's file, take it only for a name that one walk without it does not
+ * finish while a KRFFS is mounted (`vfs_names_lock`), and an open that makes
+ * its file for a name that such a walk does not finish or on a type without
+ * `writes_unlocked` (`name_walk`);
  * memfd_create and memfd_secret make their file on a tmpfs, which never needs
  * it; statfs and an open with O_TMPFILE walk to their file or directory the
  * same way (`file_walk`), and statfs and the calls that change attributes by a
@@ -4807,7 +4809,8 @@ static void unlock_file_calls(void)
         sys_fstatfs,    sys_statfs64,   sys_fstatfs64,    sys_utimensat_time64,
         sys_mknod,      sys_mknodat,    sys_memfd_create, sys_memfd_secret,
         sys_openat2,    sys_chdir,      sys_fchdir,       sys_chroot,
-        sys_sendfile,   sys_sendfile32, sys_ustat,
+        sys_sendfile,   sys_sendfile32, sys_ustat,        sys_sync,
+        sys_syncfs,
     };
     uint32_t i;
 
