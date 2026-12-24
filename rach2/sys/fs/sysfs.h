@@ -206,6 +206,17 @@ int sysfs_node_child(int dir, const char *name, int len);
 int sysfs_node_count(int dir);
 int sysfs_node_nth(int dir, int n);
 
+/* An entry of a directory as one look at the table finds it. */
+struct sysfs_entry {
+    int count; /* the entries of the directory */
+    int kind;  /* SYSFS_NODE_* */
+    char name[SYSFS_NAME_MAX];
+};
+
+/** The `n`th entry below `dir`, from 0, for a listing beside removals: its
+ * handle, with `*out` whole; or 0 past the last, with the count alone. */
+int sysfs_node_entry(int dir, int n, struct sysfs_entry *out);
+
 /** Copy the name of `handle` to `out`, or "" for an anchor or one that is
  * gone. */
 void sysfs_node_name(int handle, char out[SYSFS_NAME_MAX]);
