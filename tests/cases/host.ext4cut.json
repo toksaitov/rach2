@@ -1,0 +1,630 @@
+{
+  "schema_version": 1,
+  "family_id": "host.ext4cut",
+  "summary": "what a power cut leaves of a volume with a journal, cut from QEMU's log of a load's writes and flushes, replayed by Rach2, by e2fsprogs and by Linux, and held against the transactions the disk had whole",
+  "cases": [
+    {
+      "case_id": "host.ext4cut.tree",
+      "behavior": "a thousand directories with a small file each are made and removed, some of them synced, on ext3 and on ext4 written by Linux",
+      "units": ["ext3", "ext4", "rach2/sys/fs/jbd2_recover.c", "tests/host/jbd2_recover_hosttest.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext2cut/load.c"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["ext4cut", "tree"], "inputs": {}, "repetitions": 1, "seed": 6988},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "e2fsck", "debugfs", "dumpe2fs"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and the judge's processes and removes its directory on every exit but a failure, whose directory the program keeps with the log, the volumes and the console"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "check.py passes: for ext3 and then for ext4, the log of the writes and flushes replays onto the volume it started from to the one the guest left, which e2fsck -fn finds clean; and at each of up to 2000 cuts drawn by the seed 6988, which keep every write before the last flush and any part of those after it, the replays by e2fsprogs and by Rach2, whose program is that of its host test, agree but for the fields of the superblocks that cuts.py names, the metadata is block by block that of the last transaction whose commit is on the disk, e2fsck -f then ends the listed orphans and finds nothing else, every file synced before the cut is there with its bytes, no file holds another's bytes, one cut in 50 mounted by Linux gives the same files, and a replay cut in its turn ends in the same volume", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [
+        {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
+      ],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 5368709120, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
+        {"name": "replay", "node": "ext4/replay", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.ext4cut.moves",
+      "behavior": "synced files are moved by rename and by link into directories made a moment before, on ext3 and on ext4 written by Linux",
+      "units": ["ext3", "ext4", "rach2/sys/fs/jbd2_recover.c", "tests/host/jbd2_recover_hosttest.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext2cut/load.c"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["ext4cut", "moves"], "inputs": {}, "repetitions": 1, "seed": 6988},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "e2fsck", "debugfs", "dumpe2fs"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and the judge's processes and removes its directory on every exit but a failure, whose directory the program keeps with the log, the volumes and the console"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "check.py passes: for ext3 and then for ext4, the log of the writes and flushes replays onto the volume it started from to the one the guest left, which e2fsck -fn finds clean; and at each of up to 2000 cuts drawn by the seed 6988, which keep every write before the last flush and any part of those after it, the replays by e2fsprogs and by Rach2, whose program is that of its host test, agree but for the fields of the superblocks that cuts.py names, the metadata is block by block that of the last transaction whose commit is on the disk, e2fsck -f then ends the listed orphans and finds nothing else, every file synced before the cut is there with its bytes, no file holds another's bytes, one cut in 50 mounted by Linux gives the same files, and a replay cut in its turn ends in the same volume", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [
+        {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
+      ],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 5368709120, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
+        {"name": "replay", "node": "ext4/replay", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.ext4cut.places",
+      "behavior": "six hundred synced files are renamed into forty directories, on ext3 and on ext4 written by Linux",
+      "units": ["ext3", "ext4", "rach2/sys/fs/jbd2_recover.c", "tests/host/jbd2_recover_hosttest.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext2cut/load.c"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["ext4cut", "places"], "inputs": {}, "repetitions": 1, "seed": 6988},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "e2fsck", "debugfs", "dumpe2fs"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and the judge's processes and removes its directory on every exit but a failure, whose directory the program keeps with the log, the volumes and the console"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "check.py passes: for ext3 and then for ext4, the log of the writes and flushes replays onto the volume it started from to the one the guest left, which e2fsck -fn finds clean; and at each of up to 2000 cuts drawn by the seed 6988, which keep every write before the last flush and any part of those after it, the replays by e2fsprogs and by Rach2, whose program is that of its host test, agree but for the fields of the superblocks that cuts.py names, the metadata is block by block that of the last transaction whose commit is on the disk, e2fsck -f then ends the listed orphans and finds nothing else, every file synced before the cut is there with its bytes, no file holds another's bytes, one cut in 50 mounted by Linux gives the same files, and a replay cut in its turn ends in the same volume", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [
+        {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
+      ],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 5368709120, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
+        {"name": "replay", "node": "ext4/replay", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.ext4cut.closed",
+      "behavior": "files are written and closed with no sync, then opened again and synced alone, on ext3 and on ext4 written by Linux",
+      "units": ["ext3", "ext4", "rach2/sys/fs/jbd2_recover.c", "tests/host/jbd2_recover_hosttest.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext2cut/load.c"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["ext4cut", "closed"], "inputs": {}, "repetitions": 1, "seed": 6988},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "e2fsck", "debugfs", "dumpe2fs"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and the judge's processes and removes its directory on every exit but a failure, whose directory the program keeps with the log, the volumes and the console"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "check.py passes: for ext3 and then for ext4, the log of the writes and flushes replays onto the volume it started from to the one the guest left, which e2fsck -fn finds clean; and at each of up to 2000 cuts drawn by the seed 6988, which keep every write before the last flush and any part of those after it, the replays by e2fsprogs and by Rach2, whose program is that of its host test, agree but for the fields of the superblocks that cuts.py names, the metadata is block by block that of the last transaction whose commit is on the disk, e2fsck -f then ends the listed orphans and finds nothing else, every file synced before the cut is there with its bytes, no file holds another's bytes, one cut in 50 mounted by Linux gives the same files, and a replay cut in its turn ends in the same volume", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [
+        {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
+      ],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 5368709120, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
+        {"name": "replay", "node": "ext4/replay", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.ext4cut.runtime",
+      "behavior": "synced files are linked into a new copy of a runtime, whose names are then removed or renamed beside another process's syncs, on ext3 and on ext4 written by Linux",
+      "units": ["ext3", "ext4", "rach2/sys/fs/jbd2_recover.c", "tests/host/jbd2_recover_hosttest.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext2cut/load.c"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["ext4cut", "runtime"], "inputs": {}, "repetitions": 1, "seed": 6988},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "e2fsck", "debugfs", "dumpe2fs"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and the judge's processes and removes its directory on every exit but a failure, whose directory the program keeps with the log, the volumes and the console"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "check.py passes: for ext3 and then for ext4, the log of the writes and flushes replays onto the volume it started from to the one the guest left, which e2fsck -fn finds clean; and at each of up to 2000 cuts drawn by the seed 6988, which keep every write before the last flush and any part of those after it, the replays by e2fsprogs and by Rach2, whose program is that of its host test, agree but for the fields of the superblocks that cuts.py names, the metadata is block by block that of the last transaction whose commit is on the disk, e2fsck -f then ends the listed orphans and finds nothing else, every file synced before the cut is there with its bytes, no file holds another's bytes, one cut in 50 mounted by Linux gives the same files, and a replay cut in its turn ends in the same volume", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [
+        {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
+      ],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 5368709120, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
+        {"name": "replay", "node": "ext4/replay", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.ext4cut.again",
+      "behavior": "names of synced files and of directories are removed and given again, on ext3 and on ext4 written by Linux",
+      "units": ["ext3", "ext4", "rach2/sys/fs/jbd2_recover.c", "tests/host/jbd2_recover_hosttest.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext2cut/load.c"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["ext4cut", "again"], "inputs": {}, "repetitions": 1, "seed": 6988},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "e2fsck", "debugfs", "dumpe2fs"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and the judge's processes and removes its directory on every exit but a failure, whose directory the program keeps with the log, the volumes and the console"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "check.py passes: for ext3 and then for ext4, the log of the writes and flushes replays onto the volume it started from to the one the guest left, which e2fsck -fn finds clean; and at each of up to 2000 cuts drawn by the seed 6988, which keep every write before the last flush and any part of those after it, the replays by e2fsprogs and by Rach2, whose program is that of its host test, agree but for the fields of the superblocks that cuts.py names, the metadata is block by block that of the last transaction whose commit is on the disk, e2fsck -f then ends the listed orphans and finds nothing else, every file synced before the cut is there with its bytes, no file holds another's bytes, one cut in 50 mounted by Linux gives the same files, and a replay cut in its turn ends in the same volume", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [
+        {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
+      ],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 5368709120, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
+        {"name": "replay", "node": "ext4/replay", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.ext4cut.saves",
+      "behavior": "synced files are saved three times each by a new file renamed over them, on ext3 and on ext4 written by Linux",
+      "units": ["ext3", "ext4", "rach2/sys/fs/jbd2_recover.c", "tests/host/jbd2_recover_hosttest.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext2cut/load.c"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["ext4cut", "saves"], "inputs": {}, "repetitions": 1, "seed": 6988},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "e2fsck", "debugfs", "dumpe2fs"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and the judge's processes and removes its directory on every exit but a failure, whose directory the program keeps with the log, the volumes and the console"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "check.py passes: for ext3 and then for ext4, the log of the writes and flushes replays onto the volume it started from to the one the guest left, which e2fsck -fn finds clean; and at each of up to 2000 cuts drawn by the seed 6988, which keep every write before the last flush and any part of those after it, the replays by e2fsprogs and by Rach2, whose program is that of its host test, agree but for the fields of the superblocks that cuts.py names, the metadata is block by block that of the last transaction whose commit is on the disk, e2fsck -f then ends the listed orphans and finds nothing else, every file synced before the cut is there with its bytes, no file holds another's bytes, one cut in 50 mounted by Linux gives the same files, and a replay cut in its turn ends in the same volume; and each saved file holds one of its generations whole", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [
+        {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
+      ],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 5368709120, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
+        {"name": "replay", "node": "ext4/replay", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.ext4cut.ops",
+      "behavior": "four processes do every operation that changes a file, a name or an attribute, on ext3 and on ext4 written by Linux",
+      "units": ["ext3", "ext4", "rach2/sys/fs/jbd2_recover.c", "tests/host/jbd2_recover_hosttest.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext2cut/ops.c"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["ext4cut", "ops"], "inputs": {}, "repetitions": 1, "seed": 6988},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "e2fsck", "debugfs", "dumpe2fs"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and the judge's processes and removes its directory on every exit but a failure, whose directory the program keeps with the log, the volumes and the console"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "check.py passes: for ext3 and then for ext4, the log of the writes and flushes replays onto the volume it started from to the one the guest left, which e2fsck -fn finds clean; and at each of up to 2000 cuts drawn by the seed 6988, which keep every write before the last flush and any part of those after it, the replays by e2fsprogs and by Rach2, whose program is that of its host test, agree but for the fields of the superblocks that cuts.py names, the metadata is block by block that of the last transaction whose commit is on the disk, e2fsck -f then ends the listed orphans and finds nothing else, every file synced before the cut is there with its bytes, no file holds another's bytes, one cut in 50 mounted by Linux gives the same files, and a replay cut in its turn ends in the same volume", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [
+        {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
+      ],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 5368709120, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
+        {"name": "replay", "node": "ext4/replay", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.ext4cut.commits",
+      "behavior": "the host's git, which syncs nothing, makes twelve commits, each followed by nothing, another program's fdatasync, a sync or the write-back, on ext3 and on ext4 written by Linux",
+      "units": ["ext3", "ext4", "rach2/sys/fs/jbd2_recover.c", "tests/host/jbd2_recover_hosttest.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext2cut/load.c"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["ext4cut", "commits"], "inputs": {}, "repetitions": 1, "seed": 6988},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "e2fsck", "debugfs", "dumpe2fs", "git"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and the judge's processes and removes its directory on every exit but a failure, whose directory the program keeps with the log, the volumes and the console"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "check.py passes: for ext3 and then for ext4, the log of the writes and flushes replays onto the volume it started from to the one the guest left, which e2fsck -fn finds clean; and at each of up to 2000 cuts drawn by the seed 6988, which keep every write before the last flush and any part of those after it, the replays by e2fsprogs and by Rach2, whose program is that of its host test, agree but for the fields of the superblocks that cuts.py names, the metadata is block by block that of the last transaction whose commit is on the disk, e2fsck -f then ends the listed orphans and finds nothing else, every file synced before the cut is there with its bytes, no file holds another's bytes, one cut in 50 mounted by Linux gives the same files, and a replay cut in its turn ends in the same volume; and the branch leads to a commit that is whole, none before the last that a sync covered", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [
+        {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
+      ],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 5368709120, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
+        {"name": "replay", "node": "ext4/replay", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.ext4cut.packs",
+      "behavior": "the same commits are made on a branch that git gc or git pack-refs has packed, so that each makes the branch's name anew, on ext3 and on ext4 written by Linux",
+      "units": ["ext3", "ext4", "rach2/sys/fs/jbd2_recover.c", "tests/host/jbd2_recover_hosttest.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext2cut/load.c"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["ext4cut", "packs"], "inputs": {}, "repetitions": 1, "seed": 6988},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "e2fsck", "debugfs", "dumpe2fs", "git"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and the judge's processes and removes its directory on every exit but a failure, whose directory the program keeps with the log, the volumes and the console"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "check.py passes: for ext3 and then for ext4, the log of the writes and flushes replays onto the volume it started from to the one the guest left, which e2fsck -fn finds clean; and at each of up to 2000 cuts drawn by the seed 6988, which keep every write before the last flush and any part of those after it, the replays by e2fsprogs and by Rach2, whose program is that of its host test, agree but for the fields of the superblocks that cuts.py names, the metadata is block by block that of the last transaction whose commit is on the disk, e2fsck -f then ends the listed orphans and finds nothing else, every file synced before the cut is there with its bytes, no file holds another's bytes, one cut in 50 mounted by Linux gives the same files, and a replay cut in its turn ends in the same volume; and the branch leads to a commit that is whole, none before the last that a sync covered", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [
+        {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
+      ],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 5368709120, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
+        {"name": "replay", "node": "ext4/replay", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.ext4cut.revoke",
+      "behavior": "a block of each kind of metadata, a directory's, a map's, an attribute's and a long link's, is written by one transaction, freed by the next, given to a file that is synced, and made metadata again, on ext3 and on ext4 written by Linux",
+      "units": ["ext3", "ext4", "rach2/sys/fs/jbd2_recover.c", "tests/host/jbd2_recover_hosttest.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext4/forced.c"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["ext4cut", "revoke"], "inputs": {}, "repetitions": 1, "seed": 6988},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "e2fsck", "debugfs", "dumpe2fs"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and the judge's processes and removes its directory on every exit but a failure, whose directory the program keeps with the log, the volumes and the console"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "check.py passes: for ext3 and then for ext4, the log of the writes and flushes replays onto the volume it started from to the one the guest left, which e2fsck -fn finds clean; and at each of up to 2000 cuts drawn by the seed 6988, which keep every write before the last flush and any part of those after it, the replays by e2fsprogs and by Rach2, whose program is that of its host test, agree but for the fields of the superblocks that cuts.py names, the metadata is block by block that of the last transaction whose commit is on the disk, e2fsck -f then ends the listed orphans and finds nothing else, every file synced before the cut is there with its bytes, no file holds another's bytes, one cut in 50 mounted by Linux gives the same files, and a replay cut in its turn ends in the same volume; a cut fell behind each such file's sync while the old bytes were in the journal", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [
+        {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
+      ],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 5368709120, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
+        {"name": "replay", "node": "ext4/replay", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.ext4cut.full",
+      "behavior": "three hundred small syncs and thirteen transactions near the largest fill the journal, which goes round, on ext3 and on ext4 written by Linux",
+      "units": ["ext3", "ext4", "rach2/sys/fs/jbd2_recover.c", "tests/host/jbd2_recover_hosttest.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext4/forced.c"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["ext4cut", "full"], "inputs": {}, "repetitions": 1, "seed": 6988},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "e2fsck", "debugfs", "dumpe2fs"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and the judge's processes and removes its directory on every exit but a failure, whose directory the program keeps with the log, the volumes and the console"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "check.py passes: for ext3 and then for ext4, the log of the writes and flushes replays onto the volume it started from to the one the guest left, which e2fsck -fn finds clean; and at each of up to 2000 cuts drawn by the seed 6988, which keep every write before the last flush and any part of those after it, the replays by e2fsprogs and by Rach2, whose program is that of its host test, agree but for the fields of the superblocks that cuts.py names, the metadata is block by block that of the last transaction whose commit is on the disk, e2fsck -f then ends the listed orphans and finds nothing else, every file synced before the cut is there with its bytes, no file holds another's bytes, one cut in 50 mounted by Linux gives the same files, and a replay cut in its turn ends in the same volume; the journal went round twice, and a transaction wrote over the oldest right after the tail had moved", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [
+        {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
+      ],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 5368709120, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
+        {"name": "replay", "node": "ext4/replay", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.ext4cut.largest",
+      "behavior": "a thousand directories are changed three times with no sync, so that the journal ends each transaction at its largest, on ext3 and on ext4 written by Linux",
+      "units": ["ext3", "ext4", "rach2/sys/fs/jbd2_recover.c", "tests/host/jbd2_recover_hosttest.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext4/forced.c"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["ext4cut", "largest"], "inputs": {}, "repetitions": 1, "seed": 6988},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "e2fsck", "debugfs", "dumpe2fs"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and the judge's processes and removes its directory on every exit but a failure, whose directory the program keeps with the log, the volumes and the console"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "check.py passes: for ext3 and then for ext4, the log of the writes and flushes replays onto the volume it started from to the one the guest left, which e2fsck -fn finds clean; and at each of up to 2000 cuts drawn by the seed 6988, which keep every write before the last flush and any part of those after it, the replays by e2fsprogs and by Rach2, whose program is that of its host test, agree but for the fields of the superblocks that cuts.py names, the metadata is block by block that of the last transaction whose commit is on the disk, e2fsck -f then ends the listed orphans and finds nothing else, every file synced before the cut is there with its bytes, no file holds another's bytes, one cut in 50 mounted by Linux gives the same files, and a replay cut in its turn ends in the same volume; a transaction had a fifth of the journal", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [
+        {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
+      ],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 5368709120, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
+        {"name": "replay", "node": "ext4/replay", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.ext4cut.held",
+      "behavior": "files, directories and files without a name are removed while open, synced, written on and closed, on ext3 and on ext4 written by Linux",
+      "units": ["ext3", "ext4", "rach2/sys/fs/jbd2_recover.c", "tests/host/jbd2_recover_hosttest.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext4/forced.c"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["ext4cut", "held"], "inputs": {}, "repetitions": 1, "seed": 6988},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "e2fsck", "debugfs", "dumpe2fs"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and the judge's processes and removes its directory on every exit but a failure, whose directory the program keeps with the log, the volumes and the console"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "check.py passes: for ext3 and then for ext4, the log of the writes and flushes replays onto the volume it started from to the one the guest left, which e2fsck -fn finds clean; and at each of up to 2000 cuts drawn by the seed 6988, which keep every write before the last flush and any part of those after it, the replays by e2fsprogs and by Rach2, whose program is that of its host test, agree but for the fields of the superblocks that cuts.py names, the metadata is block by block that of the last transaction whose commit is on the disk, e2fsck -f then ends the listed orphans and finds nothing else, every file synced before the cut is there with its bytes, no file holds another's bytes, one cut in 50 mounted by Linux gives the same files, and a replay cut in its turn ends in the same volume; a cut fell while such a thing was held, and none whose removal was synced is there", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [
+        {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
+      ],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 5368709120, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
+        {"name": "replay", "node": "ext4/replay", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.ext4cut.half",
+      "behavior": "a file of thousands of extents or pointer blocks is cut to a half and to nothing beside a process that syncs, on ext3 and on ext4 written by Linux",
+      "units": ["ext3", "ext4", "rach2/sys/fs/jbd2_recover.c", "tests/host/jbd2_recover_hosttest.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext4/forced.c"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["ext4cut", "half"], "inputs": {}, "repetitions": 1, "seed": 6988},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "e2fsck", "debugfs", "dumpe2fs"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and the judge's processes and removes its directory on every exit but a failure, whose directory the program keeps with the log, the volumes and the console"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "check.py passes: for ext3 and then for ext4, the log of the writes and flushes replays onto the volume it started from to the one the guest left, which e2fsck -fn finds clean; and at each of up to 2000 cuts drawn by the seed 6988, which keep every write before the last flush and any part of those after it, the replays by e2fsprogs and by Rach2, whose program is that of its host test, agree but for the fields of the superblocks that cuts.py names, the metadata is block by block that of the last transaction whose commit is on the disk, e2fsck -f then ends the listed orphans and finds nothing else, every file synced before the cut is there with its bytes, no file holds another's bytes, one cut in 50 mounted by Linux gives the same files, and a replay cut in its turn ends in the same volume; a cut fell inside such a truncation, which Linux or e2fsck then ends", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [
+        {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
+      ],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 5368709120, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
+        {"name": "replay", "node": "ext4/replay", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.ext4cut.beside",
+      "behavior": "small files are synced while another process copies 16 MiB, on ext3 and on ext4 written by Linux",
+      "units": ["ext3", "ext4", "rach2/sys/fs/jbd2_recover.c", "tests/host/jbd2_recover_hosttest.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext4/forced.c"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["ext4cut", "beside"], "inputs": {}, "repetitions": 1, "seed": 6988},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "e2fsck", "debugfs", "dumpe2fs"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and the judge's processes and removes its directory on every exit but a failure, whose directory the program keeps with the log, the volumes and the console"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "check.py passes: for ext3 and then for ext4, the log of the writes and flushes replays onto the volume it started from to the one the guest left, which e2fsck -fn finds clean; and at each of up to 2000 cuts drawn by the seed 6988, which keep every write before the last flush and any part of those after it, the replays by e2fsprogs and by Rach2, whose program is that of its host test, agree but for the fields of the superblocks that cuts.py names, the metadata is block by block that of the last transaction whose commit is on the disk, e2fsck -f then ends the listed orphans and finds nothing else, every file synced before the cut is there with its bytes, no file holds another's bytes, one cut in 50 mounted by Linux gives the same files, and a replay cut in its turn ends in the same volume; files were synced while the copy was being written", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [
+        {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
+      ],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 5368709120, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
+        {"name": "replay", "node": "ext4/replay", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.ext4cut.tail",
+      "behavior": "on a disk full of old bytes, files are cut inside a block and made longer again beside a commit, on ext3 and on ext4 written by Linux",
+      "units": ["ext3", "ext4", "rach2/sys/fs/jbd2_recover.c", "tests/host/jbd2_recover_hosttest.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext4/forced.c"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["ext4cut", "tail"], "inputs": {}, "repetitions": 1, "seed": 6988},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "e2fsck", "debugfs", "dumpe2fs"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and the judge's processes and removes its directory on every exit but a failure, whose directory the program keeps with the log, the volumes and the console"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "check.py passes: for ext3 and then for ext4, the log of the writes and flushes replays onto the volume it started from to the one the guest left, which e2fsck -fn finds clean; and at each of up to 2000 cuts drawn by the seed 6988, which keep every write before the last flush and any part of those after it, the replays by e2fsprogs and by Rach2, whose program is that of its host test, agree but for the fields of the superblocks that cuts.py names, the metadata is block by block that of the last transaction whose commit is on the disk, e2fsck -f then ends the listed orphans and finds nothing else, every file synced before the cut is there with its bytes, no file holds another's bytes, one cut in 50 mounted by Linux gives the same files, and a replay cut in its turn ends in the same volume; commits fell between the two lengths, and no file shows an old byte", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [
+        {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
+      ],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 5368709120, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
+        {"name": "replay", "node": "ext4/replay", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.ext4cut.rest",
+      "behavior": "on a disk full of old bytes, a part of a reserved block is written, on ext3 and on ext4 written by Linux",
+      "units": ["ext3", "ext4", "rach2/sys/fs/jbd2_recover.c", "tests/host/jbd2_recover_hosttest.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext4/forced.c"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["ext4cut", "rest"], "inputs": {}, "repetitions": 1, "seed": 6988},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "e2fsck", "debugfs", "dumpe2fs"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and the judge's processes and removes its directory on every exit but a failure, whose directory the program keeps with the log, the volumes and the console"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "check.py passes: for ext3 and then for ext4, the log of the writes and flushes replays onto the volume it started from to the one the guest left, which e2fsck -fn finds clean; and at each of up to 2000 cuts drawn by the seed 6988, which keep every write before the last flush and any part of those after it, the replays by e2fsprogs and by Rach2, whose program is that of its host test, agree but for the fields of the superblocks that cuts.py names, the metadata is block by block that of the last transaction whose commit is on the disk, e2fsck -f then ends the listed orphans and finds nothing else, every file synced before the cut is there with its bytes, no file holds another's bytes, one cut in 50 mounted by Linux gives the same files, and a replay cut in its turn ends in the same volume; the written part was split from the reserved rest, and no file shows an old byte", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [
+        {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
+      ],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 5368709120, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
+        {"name": "replay", "node": "ext4/replay", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.ext4cut.marks",
+      "behavior": "the volume is mounted, given a first commit, remounted read-only and writable, and unmounted, five times, on ext3 and on ext4 written by Linux",
+      "units": ["ext3", "ext4", "rach2/sys/fs/jbd2_recover.c", "tests/host/jbd2_recover_hosttest.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext4/forced.c"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["ext4cut", "marks"], "inputs": {}, "repetitions": 1, "seed": 6988},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "e2fsck", "debugfs", "dumpe2fs"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and the judge's processes and removes its directory on every exit but a failure, whose directory the program keeps with the log, the volumes and the console"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "check.py passes: for ext3 and then for ext4, the log of the writes and flushes replays onto the volume it started from to the one the guest left, which e2fsck -fn finds clean; and at each of up to 2000 cuts drawn by the seed 6988, which keep every write before the last flush and any part of those after it, the replays by e2fsprogs and by Rach2, whose program is that of its host test, agree but for the fields of the superblocks that cuts.py names, the metadata is block by block that of the last transaction whose commit is on the disk, e2fsck -f then ends the listed orphans and finds nothing else, every file synced before the cut is there with its bytes, no file holds another's bytes, one cut in 50 mounted by Linux gives the same files, and a replay cut in its turn ends in the same volume; the mark of a journal to replay changed at each step, and it is never missing while the journal holds a transaction", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [
+        {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
+      ],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 5368709120, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
+        {"name": "replay", "node": "ext4/replay", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.ext4cut.calls",
+      "behavior": "one process makes five hundred calls that change names, lengths and modes, with a sync now and then, on ext3 and on ext4 written by Linux",
+      "units": ["ext3", "ext4", "rach2/sys/fs/jbd2_recover.c", "tests/host/jbd2_recover_hosttest.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext4/forced.c"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["ext4cut", "calls"], "inputs": {}, "repetitions": 1, "seed": 6988},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "e2fsck", "debugfs", "dumpe2fs"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and the judge's processes and removes its directory on every exit but a failure, whose directory the program keeps with the log, the volumes and the console"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "check.py passes: for ext3 and then for ext4, the log of the writes and flushes replays onto the volume it started from to the one the guest left, which e2fsck -fn finds clean; and at each of up to 2000 cuts drawn by the seed 6988, which keep every write before the last flush and any part of those after it, the replays by e2fsprogs and by Rach2, whose program is that of its host test, agree but for the fields of the superblocks that cuts.py names, the metadata is block by block that of the last transaction whose commit is on the disk, e2fsck -f then ends the listed orphans and finds nothing else, every file synced before the cut is there with its bytes, no file holds another's bytes, one cut in 50 mounted by Linux gives the same files, and a replay cut in its turn ends in the same volume; and the names, lengths and modes are those after some call, none before the last one a sync answered for", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [
+        {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
+      ],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 5368709120, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
+        {"name": "replay", "node": "ext4/replay", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.ext4cut.locks",
+      "behavior": "a file's or directory's lock is wanted inside a transaction, in each of the 14 ways a call enters the driver, beside a process that holds it and one that has the journal commit, on ext3 and on ext4 written by Linux",
+      "units": ["ext3", "ext4", "rach2/sys/fs/jbd2_recover.c", "tests/host/jbd2_recover_hosttest.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext4/forced.c"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["ext4cut", "locks"], "inputs": {}, "repetitions": 1, "seed": 6988},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "e2fsck", "debugfs", "dumpe2fs"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and the judge's processes and removes its directory on every exit but a failure, whose directory the program keeps with the log, the volumes and the console"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "check.py passes: for ext3 and then for ext4, the log of the writes and flushes replays onto the volume it started from to the one the guest left, which e2fsck -fn finds clean; and at each of up to 2000 cuts drawn by the seed 6988, which keep every write before the last flush and any part of those after it, the replays by e2fsprogs and by Rach2, whose program is that of its host test, agree but for the fields of the superblocks that cuts.py names, the metadata is block by block that of the last transaction whose commit is on the disk, e2fsck -f then ends the listed orphans and finds nothing else, every file synced before the cut is there with its bytes, no file holds another's bytes, one cut in 50 mounted by Linux gives the same files, and a replay cut in its turn ends in the same volume; every call ended, and commits fell beside each", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [
+        {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
+      ],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 5368709120, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
+        {"name": "replay", "node": "ext4/replay", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.ext4cut.faults",
+      "behavior": "the logs of revoke and full, on ext3 and on ext4, are judged as they are and with one fault built into the disk or the model of the replay, journal.py: a revoke ignored, the last transaction taken without its commit block, and each of a checkpoint's two flushes lost",
+      "units": ["ext3", "ext4", "rach2/sys/fs/jbd2_recover.c", "tests/host/jbd2_recover_hosttest.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext4/forced.c"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["ext4cut", "faults"], "inputs": {}, "repetitions": 1, "seed": 6988},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "e2fsck", "debugfs", "dumpe2fs"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and the judge's processes and removes its directory on every exit but a failure, whose directory the program keeps with the log, the volumes and the console"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "check.py passes: each log passes with no fault, and with each of the four faults the judge fails", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [
+        {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
+      ],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 5368709120, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
+        {"name": "replay", "node": "ext4/replay", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.ext4cut.ext2-turns",
+      "behavior": "Linux and Rach2 write one ext2 volume in turn, five times each: files, a directory of many names, symbolic links and attributes, each turn changing what the one before made",
+      "units": ["ext2", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_dir.c", "tests/system/ext4/check.py", "tests/system/ext4/volume.py", "tests/system/ext4/forced.c"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["ext4cut", "ext2-turns"], "inputs": {}, "repetitions": 1, "seed": 6988},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "e2fsck", "debugfs", "dumpe2fs"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and the judge's processes and removes its directory on every exit but a failure, whose directory the program keeps with the log, the volumes and the console"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "check.py passes: each system finds every file, name, link and attribute of the turns before it as they were left, and after each turn e2fsck -fn finds the volume clean and every file the guests named has its size and its digest", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [
+        {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
+      ],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 600000000, "ceiling_us": 1800000000}, "gap": {"floor_us": 1000000, "initial_us": 600000000, "ceiling_us": 1800000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 1073741824, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "linux-guest", "node": "ext4/linux/initrd", "per_architecture": true},
+        {"name": "replay", "node": "ext4/replay", "per_architecture": true},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    }
+  ]
+}

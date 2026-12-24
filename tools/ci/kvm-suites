@@ -45,6 +45,8 @@
 # The ext2cut suite logs a guest's writes and judges its volume cut at some
 # thousands of places; five of its fifteen cases took 567 s under TCG, and the
 # loads were proved under KVM on both architectures (issues 6317, 6319, 6327).
+# So does ext4cut, whose guest is Debian's Linux and whose judge boots one more
+# for each eight of the cuts it samples.
 # The other suites of milestone 92 that boot Rach2 in QEMU, cgroup2, devbpf,
 # fuse, containers, overlay, uring, virtiofs, nix-init, tailscale, stall,
 # mempressure and ahcisafe, run under KVM as its plan says
@@ -196,6 +198,7 @@ installed-tailscale
 installed-desktop
 installed-rdp
 ext2cut
+ext4cut
 cgroup2
 devbpf
 fuse

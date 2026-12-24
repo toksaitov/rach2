@@ -41,6 +41,7 @@ static const struct script {
     {"installed-rdp", "tests/system/rdp/clients/check.py", "build/nix/rdp", "rdp-installed"},
     {"virtiofs", "tests/system/virtiofs/run.sh", NULL, "virtiofs"},
     {"ext2cut", "tests/system/ext2cut/check.py", NULL, "ext2cut"},
+    {"ext4cut", "tests/system/ext4/check.py", NULL, "ext4"},
     {"ahcisafe", "tests/system/ahcisafe/check.py", NULL, "ahcisafe"},
 };
 
