@@ -4259,7 +4259,7 @@ static int walk_tables(const struct walk *w)
            walk_by_table(w->cur.mnt);
 }
 
-static void synth_walk_mode(const void *node, struct vfs_stat *st);
+static int synth_walk_mode(struct vfs_mount *mnt, void *node, struct vfs_stat *st);
 
 /**
  * Go on from `found`, the node of the name `comp` that the walk looked up
@@ -4281,11 +4281,8 @@ static int walk_found(struct walk *w, const char *comp, void *found)
         rest++;
     }
     if (ops->readlink && ops->getattr) {
-        if (walk_tables(w)) {
-            synth_walk_mode(found, &st);
-        } else {
-            rc = walk_attrs(w->cur.mnt, found, &st);
-        }
+        rc = walk_tables(w) ? synth_walk_mode(w->cur.mnt, found, &st)
+                            : walk_attrs(w->cur.mnt, found, &st);
         known = &st;
         if (rc == 0 && (st.mode & VFS_S_IFMT) == VFS_S_IFLNK &&
             (*rest || !(w->flags & VFS_WALK_NOFOLLOW))) {
@@ -6520,6 +6517,7 @@ int vfs_device_holds(block_device_t *dev)
     int i;
     int held = 0;
 
+    rcu_read_lock();
     for (i = 0; i < vfs_mount_slots(); i++) {
         const struct vfs_mount *m = vfs_mount_at(i);
 
@@ -6527,6 +6525,7 @@ int vfs_device_holds(block_device_t *dev)
             held += 1 + (int)vfs_mount_refs(m) + (int)vfs_mount_visits(m);
         }
     }
+    rcu_read_unlock();
     return held;
 }
 
@@ -6810,22 +6809,23 @@ void vfs_writeback_aged(struct vfs_mount *mnt, uint64_t born)
 }
 
 /** Whether the attributes of `node` of `mnt` follow from its class alone
- * (`synth_getattr`): a node of /sys, or a directory of /dev. Those of a device,
- * of a terminal and of an entry made under /dev are in tables that the big lock
- * guards. */
+ * (`synth_getattr`), a node of /sys, a directory of /dev or a device that is
+ * always there (`devfs_name_fixed`), or are read under the lock of their own
+ * table, an entry's made under /dev. Those of another device and of a terminal
+ * are in tables that the big lock guards. */
 static int attrs_by_class(struct vfs_mount *mnt, void *node)
 {
     const struct vpath *vp = walk_by_table(mnt) ? vfs_synth_vpath(mnt, node) : NULL;
 
-    return vp &&
-           (vp->kind == VNODE_SYS_DIR || vp->kind == VNODE_SYS_FILE || vp->kind == VNODE_SYS_LINK ||
-            vp->kind == VNODE_DEV_DIR || vp->kind == VNODE_DEV_SUBDIR);
+    return vp && (vp->kind == VNODE_SYS_DIR || vp->kind == VNODE_SYS_FILE ||
+                  vp->kind == VNODE_SYS_LINK || vp->kind == VNODE_DEV_DIR ||
+                  vp->kind == VNODE_DEV_SUBDIR || vp->kind == VNODE_DEV_MADE ||
+                  (vp->kind == VNODE_DEV && !vp->view.pts && devfs_name_fixed(vp->name)));
 }
 
-/** `vfs_getattr` for a caller that may lack the big lock, which it takes for a
- * node whose attributes are not read without it: one of a type that is not
- * `vfs_attrs_unlocked`, such as /proc, unless `attrs_by_class`. */
-static int getattr_any(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
+/** The lock is taken for a node of a type that is not `vfs_attrs_unlocked`,
+ * such as /proc, unless `attrs_by_class`. */
+int vfs_getattr_any(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
 {
     int big = !vfs_attrs_unlocked(mnt) && !attrs_by_class(mnt, node) && !bkl_held();
     int rc;
@@ -8517,8 +8517,9 @@ struct synth_node {
 
 /** A new node of the classification `vp`, with one hold, in `*node`: 0, or
  * -ENOMEM, with a record in the kernel log, when the heap has no room, or
- * -ENOENT for a directory of a process that has ended since `vp` was made: a
- * node that kept no owner would pass to the next process with the number. */
+ * -ENOENT for a directory of a process that has ended since `vp` was made, as a
+ * node that kept no owner would pass to the next process with the number, or
+ * for an entry made under /dev and removed since, which the node holds. */
 static int synth_take(const struct vpath *vp, void **node)
 {
     int task = synth_dir_of_proc(vp->kind);
@@ -8529,6 +8530,10 @@ static int synth_take(const struct vpath *vp, void **node)
         return -ENOMEM;
     }
     n->vp = *vp;
+    if (vp->kind == VNODE_DEV_MADE && devtree_hold(vp->syskey) != 0) {
+        kfree(n);
+        return -ENOENT;
+    }
     if (task && !synth_self_link(vp)) {
         struct synth_owner *own = (struct synth_owner *)(n + 1);
 
@@ -8627,6 +8632,9 @@ static void synth_put(struct vfs_mount *mnt, void *node)
         if (synth_dir_of_proc(n->vp.kind)) {
             procfs_owner_drop((struct synth_owner *)(n + 1));
         }
+        if (n->vp.kind == VNODE_DEV_MADE) {
+            devtree_put(n->vp.syskey);
+        }
         if (n->parent)
             synth_put(mnt, n->parent);
         if (n->pidns || n->pts) {
@@ -8648,10 +8656,12 @@ static void synth_put(struct vfs_mount *mnt, void *node)
  */
 static int synth_past_present(const struct vpath *vp)
 {
+    struct pts_node pt;
+
     if (vp->pid != 0 && procfs_resolve_id(vp) < 0) {
         return 0;
     }
-    if (vp->pts_index >= 0 && !pts_node_at(vp->pts_index)) {
+    if (vp->pts_index >= 0 && !pts_node_read(vp->pts_index, &pt)) {
         return 0;
     }
     if (vp->name[0] != '\0' && devfs_stat(vp->name, 0, 0, 0) != 0) {
@@ -8803,16 +8813,44 @@ static int synth_link_part(const struct synth_view *view, char *full, uint32_t o
                   !(vp.kind == VNODE_DEV_MADE && devtree_is_dir(vp.syskey) == 0))) {
         return 0;
     }
-    return synth_take(&vp, node) != 0 ? -ENOMEM : VFS_LINK;
+    rc = synth_take(&vp, node);
+    return rc != 0 ? rc : VFS_LINK;
 }
 
-/** Search a proc descriptor directory before looking up any child. */
-static int synth_search(const struct synth_view *view, char *full, uint32_t len, int use_real)
+/** The attributes of the entry `id` root made under /dev that the walk uses,
+ * into `st`, which is zeroed: 0, or -ENOENT for one that is gone. */
+static int made_getattr(int id, struct vfs_stat *st)
 {
+    struct devtree_attr a;
+
+    if (devtree_attr(id, &a) != 0) {
+        return -ENOENT;
+    }
+    st->mode = a.mode;
+    st->nlink = a.nlink;
+    st->uid = a.uid;
+    st->gid = a.gid;
+    return 0;
+}
+
+/** Whether the caller may search the directory of `mnt` at the first `len`
+ * bytes of `full` for the next name, where its class does not say yes: 0 or a
+ * negative errno. A process's descriptor directory and one made under /dev
+ * are such. */
+static int synth_search(struct vfs_mount *mnt, char *full, uint32_t len, int use_real)
+{
+    struct vfs_stat st;
     struct vpath vp;
+    int rc;
 
     full[len] = '\0';
-    synth_at(view, full, &vp);
+    synth_at(vfs_synth_view(mnt), full, &vp);
+    synth_made(full, &vp);
+    if (vp.kind == VNODE_DEV_MADE) {
+        k_memset(&st, 0, sizeof(st));
+        rc = made_getattr(vp.syskey, &st);
+        return rc != 0 || !current_proc ? rc : vfs_may_access(mnt, mnt->root, &st, 1, use_real);
+    }
     if (vp.kind != VNODE_PROC_FD_DIR && vp.kind != VNODE_PROC_FDINFO_DIR) {
         return 0;
     }
@@ -8947,7 +8985,7 @@ static int synth_rest(struct vfs_mount *mnt, const char *prefix, const struct sy
         if (len == 0) {
             break;
         }
-        kind = synth_search(view, full, out, tail->use_real);
+        kind = synth_search(mnt, full, out, tail->use_real);
         if (kind != 0) {
             goto done;
         }
@@ -9064,7 +9102,7 @@ int vfs_synth_is_root(const struct vfs_mount *mnt, const void *node)
  * system is, an entry made under /dev as the lookup takes it (`synth_made`).
  * The walk's record of a place reached through a link to an object, such as
  * /proc/PID/root, names some other place. It takes the big lock, which guards
- * the table of /sys and the entries made under /dev, unless the caller has it.
+ * the devices of /dev, unless the caller has it.
  */
 static int synth_names(struct vfs_mount *mnt, const void *node, const char *inner)
 {
@@ -9308,10 +9346,9 @@ static int named_covers(const struct vfs_mount *mnt, const char *path)
  * Put in `out`, a path page, the path of the directory `at` of a table below
  * the root of its mount, both held by the caller, with no slash before it, for
  * a walk that comes down to the directory by it (`walk_from_table`). 0; or
- * -ENOENT for a directory that is gone, one the mount does not show, one made
- * under /dev or a card's of /proc/asound, whose names the big lock guards, and
- * one that a mount made since covers, which such a walk would enter. It does
- * not sleep.
+ * -ENOENT for a directory that is gone, one the mount does not show, a card's
+ * of /proc/asound, whose names the big lock guards, and one that a mount made
+ * since covers, which such a walk would enter. It does not sleep.
  */
 static int table_dir_path(const struct vfs_ref *at, char *out)
 {
@@ -9320,7 +9357,7 @@ static int table_dir_path(const struct vfs_ref *at, char *out)
     char prefix[SYNTH_PLACE_MAX];
     uint32_t n = 0;
 
-    if (vp->kind == VNODE_DEV_MADE || vp->kind == VNODE_PROC_ASOUND_DIR ||
+    if (vp->kind == VNODE_PROC_ASOUND_DIR ||
         synth_place(mnt, mnt->bind_of ? mnt->bind_root : "", prefix, sizeof(prefix)) != 0 ||
         synth_held_gone(at, vp)) {
         return -ENOENT;
@@ -9356,7 +9393,8 @@ static int table_dir_is(const struct vfs_ref *at, void *node)
 static int synth_names_stand(const struct vpath *dir)
 {
     if (dir->kind != VNODE_SYS_DIR) {
-        return dir->kind == VNODE_DEV_DIR || dir->kind == VNODE_DEV_SUBDIR;
+        return dir->kind == VNODE_DEV_DIR || dir->kind == VNODE_DEV_SUBDIR ||
+               dir->kind == VNODE_DEV_MADE;
     }
     switch (dir->sysent) {
     case SYSFS_ROOT:
@@ -9388,23 +9426,27 @@ static int synth_names_stand(const struct vpath *dir)
 }
 
 /** Whether a walk without the big lock may have a node of class `vp`: a
- * directory, a file or a link of /sys, or a device or a directory of /dev. The
- * links of /dev to a process's descriptors, the terminals and what root made
- * there are looked up under it. */
+ * directory, a file or a link of /sys, or a device or a directory of /dev or
+ * what root made there. The links of /dev to a process's descriptors and the
+ * terminals are looked up under it. */
 static int synth_walk_kind(const struct vpath *vp)
 {
     return vp->kind == VNODE_SYS_DIR || vp->kind == VNODE_SYS_FILE || vp->kind == VNODE_SYS_LINK ||
-           vp->kind == VNODE_DEV || vp->kind == VNODE_DEV_DIR || vp->kind == VNODE_DEV_SUBDIR;
+           vp->kind == VNODE_DEV || vp->kind == VNODE_DEV_DIR || vp->kind == VNODE_DEV_SUBDIR ||
+           vp->kind == VNODE_DEV_MADE;
 }
 
-/** Keep in the node `n` the text of the link of /sys it is, for the walks that
- * follow it, which stands while no table changes, as the node's name does.
- * Without memory, or for a device that is not there, the link is read
- * under the big lock. */
+/** Keep in the node `n` the text of the link of /sys, or made under /dev, it
+ * is, for the walks that follow it, which stands while no table changes, as the
+ * node's name does. Without memory, or for a device or a link that is not
+ * there, the link is read under the big lock. */
 static void synth_target(struct synth_node *n)
 {
-    char *text = n->vp.kind == VNODE_SYS_LINK ? path_buf_get() : NULL;
-    int len = text ? synth_sys_readlink(&n->vp, text, VFS_PATH_MAX - 1) : -1;
+    int made = n->vp.kind == VNODE_DEV_MADE;
+    char *text = made || n->vp.kind == VNODE_SYS_LINK ? path_buf_get() : NULL;
+    int len = !text  ? -1
+              : made ? devtree_readlink(n->vp.syskey, text, VFS_PATH_MAX - 1)
+                     : synth_sys_readlink(&n->vp, text, VFS_PATH_MAX - 1);
 
     if (len > 0 && len < VFS_PATH_MAX && (n->target = kmalloc((uint32_t)len + 1)) != NULL) {
         k_memcpy(n->target, text, (uint32_t)len);
@@ -9557,26 +9599,19 @@ static int proc_lookup_name(struct vfs_mount *mnt, void *dir, const char *name, 
 }
 
 /** The `lookup_name` of sysfs, `synth_name_at`, with a link's text kept in its
- * node (`synth_target`), under the big lock only in a directory of the disks. A
- * name below a directory whose own may not be kept is not kept either. */
+ * node (`synth_target`). A name below a directory whose own may not be kept is
+ * not kept either. */
 static int sysfs_lookup_name(struct vfs_mount *mnt, void *dir, const char *name, void **node)
 {
     const struct synth_node *at = dir;
-    int big = SYSFS_IS_LOCKED(at->vp.sysent), rc;
+    int rc = synth_name_at(mnt, dir, name, node);
     struct synth_node *n;
 
-    if (big) {
-        bkl_enter();
-    }
-    rc = synth_name_at(mnt, dir, name, node);
     if (rc == 0) {
         n = *node;
         n->once = at->once || !synth_names_stand(&at->vp);
         synth_target(n);
         rc = n->once ? VFS_NAME_ONCE : 0;
-    }
-    if (big) {
-        bkl_exit();
     }
     return rc;
 }
@@ -9602,21 +9637,27 @@ static int synth_readlink_cached(struct vfs_mount *mnt, void *node, char *buf, u
     return (int)len;
 }
 
-/** What a walk by the tables asks of the node `node` of proc, sysfs or
+/** What a walk by the tables asks of the node `node` of `mnt`, a proc, sysfs or
  * devtmpfs: whether it is a directory or a link the walk follows, by its class
- * alone. A link of /proc to an object that comes here is the end of the path
+ * alone, or by its own attributes for an entry made under /dev, whose owner
+ * the rule for links in a sticky directory asks for: 0, or -ENOENT for one that
+ * is gone. A link of /proc to an object that comes here is the end of the path
  * (`walk_leaves_link`). */
-static void synth_walk_mode(const void *node, struct vfs_stat *st)
+static int synth_walk_mode(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
 {
     const struct vpath *vp = &((const struct synth_node *)node)->vp;
     int link = vp->kind == VNODE_SYS_LINK || synth_self_link(vp) || vp->kind == VNODE_PROC_EXE ||
                vp->kind == VNODE_PROC_CWD || vp->kind == VNODE_PROC_ROOT;
 
+    if (vp->kind == VNODE_DEV_MADE) {
+        return synth_getattr(mnt, node, st);
+    }
     k_memset(st, 0, sizeof(*st));
     st->mode = link                                                        ? VFS_S_IFLNK | 0777u
                : vp->kind == VNODE_DEV_DIR || vp->kind == VNODE_DEV_SUBDIR ? VFS_S_IFDIR | 0755u
                : synth_dir_kind(vp->kind)                                  ? VFS_S_IFDIR | 0555u
                                                                            : VFS_S_IFREG | 0444u;
+    return 0;
 }
 
 /**
@@ -9667,7 +9708,7 @@ static int synth_dir_kind(int kind)
  * node and for a device that has gone. */
 static int synth_dev_getattr(const struct vpath *vp, struct vfs_stat *st)
 {
-    const struct pts_node *pt;
+    struct pts_node pt;
     struct pts_numbers n;
     uint32_t ino = 0;
 
@@ -9690,13 +9731,12 @@ static int synth_dev_getattr(const struct vpath *vp, struct vfs_stat *st)
         }
         break;
     case VNODE_PTS:
-        pt = pts_node_at(vp->pts_index);
-        if (!pt) {
+        if (!pts_node_read(vp->pts_index, &pt)) {
             return 0;
         }
-        st->mode = 0020000u | (uint32_t)(pt->mode & 0777u);
-        st->uid = pt->uid;
-        st->gid = pt->gid;
+        st->mode = 0020000u | (uint32_t)(pt.mode & 0777u);
+        st->uid = pt.uid;
+        st->gid = pt.gid;
         pts_numbers_of(vp->pts_index, &n);
         st->rdev = n.rdev;
         ino = n.ino;
@@ -9726,16 +9766,7 @@ static int synth_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
     (void)mnt;
     k_memset(st, 0, sizeof(*st));
     if (kind == VNODE_DEV_MADE) {
-        struct devtree_attr a;
-
-        if (devtree_attr(sn->vp.syskey, &a) != 0) {
-            return -ENOENT;
-        }
-        st->mode = a.mode;
-        st->nlink = a.nlink;
-        st->uid = a.uid;
-        st->gid = a.gid;
-        return 0;
+        return made_getattr(sn->vp.syskey, st);
     }
     if (synth_dev_getattr(&sn->vp, st)) {
         return 0;
@@ -10211,7 +10242,10 @@ static int sysfs_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flag
 /** The options of a mount of devpts, for the mount tables. */
 static void devpts_show(const struct vfs_mount *mnt, vfs_option_emit emit, void *out)
 {
-    devpts_options_emit(pts_options_of(vfs_synth_view(mnt)->pts), emit, out);
+    struct pts_options o;
+
+    pts_options_of(vfs_synth_view(mnt)->pts, &o);
+    devpts_options_emit(&o, emit, out);
 }
 
 /** The constructor of a mount of devpts: a new instance with the options
@@ -11005,7 +11039,7 @@ static int target_check(struct vfs_ref *tref, char *canon, int dir, const char *
     *nameless = tref->mnt->type->ops->lookup_rest != 0 && !at_root;
     if (*nameless && !synth_child(tref->mnt, tref->node, real)) {
         rc = -EINVAL;
-    } else if ((rc = getattr_any(tref->mnt, tref->node, &st)) == 0 &&
+    } else if ((rc = vfs_getattr_any(tref->mnt, tref->node, &st)) == 0 &&
                !VFS_IS_DIR(st.mode) != !dir) {
         rc = -ENOTDIR;
     }
@@ -11692,6 +11726,7 @@ int vfs_pts_beside(const struct vfs_ref *dir)
     }
     if (mount_base(at.mnt)->type == &vfs_devpts_type && at.node == at.mnt->root) {
         id = vfs_synth_view(at.mnt)->pts;
+        pts_hold(id);
     }
     vfs_ref_release(&at);
     return id;
@@ -11868,7 +11903,7 @@ static int source_is_dir(const struct vfs_ref *sref, const struct vpath *vp, int
         *dir = 1;
         return 0;
     }
-    rc = getattr_any(sref->mnt, sref->node, &st);
+    rc = vfs_getattr_any(sref->mnt, sref->node, &st);
     if (rc == 0) {
         *dir = VFS_IS_DIR(st.mode);
     }
@@ -13004,7 +13039,7 @@ static int move_refs(const struct vfs_ref *sref, struct vfs_ref *tref, const cha
     struct vfs_ref old;
     int nameless, gone, rc;
 
-    rc = sref->node != sref->mnt->root ? -EINVAL : getattr_any(sref->mnt, sref->node, &dir);
+    rc = sref->node != sref->mnt->root ? -EINVAL : vfs_getattr_any(sref->mnt, sref->node, &dir);
     if (rc != 0) {
         vfs_ref_release(tref);
         return rc;
@@ -13306,7 +13341,7 @@ static int unmount_found(struct vfs_ref *tref, int dir, struct vfs_mount **out, 
     int rc = 0;
 
     if (dir && tref->node != tref->mnt->root) {
-        rc = getattr_any(tref->mnt, tref->node, &st);
+        rc = vfs_getattr_any(tref->mnt, tref->node, &st);
         if (rc == 0 && !VFS_IS_DIR(st.mode)) {
             rc = -ENOTDIR;
         }
@@ -14025,7 +14060,7 @@ static void mount_put_reap(struct vfs_mount *mnt)
 static int pivot_prepare(struct pivot_ask *pv, char *opath)
 {
     struct vfs_stat st;
-    int rc = getattr_any(pv->oref.mnt, pv->oref.node, &st);
+    int rc = vfs_getattr_any(pv->oref.mnt, pv->oref.node, &st);
 
     if (rc == 0 && !VFS_IS_DIR(st.mode)) {
         rc = -ENOTDIR;

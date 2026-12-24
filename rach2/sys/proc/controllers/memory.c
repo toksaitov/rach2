@@ -76,8 +76,8 @@
  * pages. `memcg_lock` covers `usage`, `peak` and the events, which a charge
  * changes without the big lock, and the stores of the limits, which a charge
  * reads under it and which i686 stores a half at a time, and `group`'s
- * clearing, so that a group is there while a charge reads it; the big lock
- * covers the rest.
+ * clearing, so that a group is there while a charge reads it. `oom_group` is
+ * one word, and the rest stays as the record was made.
  */
 struct memcg {
     struct memcg *parent;
@@ -495,8 +495,7 @@ static int mc_group_of(const struct process *p)
  * modification each, as Linux's cgroup_file_notify. A record's group is held
  * while its watchers are told, with a reference taken under `memcg_lock`, as
  * Linux's css_tryget takes one; a group whose last reference went is passed
- * over. With the big lock or without it, and with no lock of the
- * controller's.
+ * over. The caller has no lock of the controller's.
  */
 static void events_flush(void)
 {

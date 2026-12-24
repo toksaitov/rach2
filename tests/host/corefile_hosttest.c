@@ -1475,6 +1475,20 @@ struct pts_node *pts_node_at(int index)
     return NULL;
 }
 
+/** No pseudo-terminal: 0. */
+int pts_node_read(int index, struct pts_node *out)
+{
+    (void)index;
+    (void)out;
+    return 0;
+}
+
+/** No instance of devpts to let go. */
+void pts_drop(int id)
+{
+    (void)id;
+}
+
 /** No pseudo-terminal. */
 void pts_numbers_of(int index, struct pts_numbers *out)
 {
@@ -1513,10 +1527,11 @@ int vfs_pts_beside(const struct vfs_ref *dir)
 }
 
 /** No pseudo-terminal: -ENXIO. */
-int pty_open_slave(int index, int flags)
+int pty_open_slave(int index, int flags, int want)
 {
     (void)index;
     (void)flags;
+    (void)want;
     return -ENXIO;
 }
 
@@ -3004,6 +3019,25 @@ const struct vfs_mount *vfs_mount_base(const struct vfs_mount *m)
 int vfs_attrs_unlocked(const struct vfs_mount *m)
 {
     return m->type->reads_unlocked;
+}
+
+/** The walk of a call on attributes, which no row makes: a miss. */
+int vfs_resolve_attrs(const struct vfs_ref *start, struct walk_seen *seen, const char *path,
+                      int flags, struct vfs_ref *out, int *big)
+{
+    (void)start;
+    (void)seen;
+    (void)path;
+    (void)flags;
+    (void)out;
+    *big = 0;
+    return VFS_CACHED_MISS;
+}
+
+/** The namespace lock such a walk may leave: none is left here. */
+void vfs_attrs_unlock(struct vfs_mount *mnt)
+{
+    (void)mnt;
 }
 
 /** vfs.c's: the type's pin of `node`; a mount is its own base here. */

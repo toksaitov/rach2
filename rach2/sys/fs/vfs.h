@@ -1654,8 +1654,8 @@ const struct vfs_type *vfs_type_at(int idx);
 
 /** The instance of devpts (pty.h) mounted at `pts` in the directory `dir`,
  * which an open of a ptmx there takes its pair from, as Linux's `path_pts`
- * finds it; or 0, the system's, when none is. Not under a mount's lock: the
- * walk may sleep. */
+ * finds it, held once for the caller, who drops it (`pts_drop`); or 0, the
+ * system's, when none is. Not under a mount's lock: the walk may sleep. */
 int vfs_pts_beside(const struct vfs_ref *dir);
 
 /** The node of the slave numbered `number` in the devpts whose ptmx a
@@ -2469,7 +2469,8 @@ int vfs_fsync_error(struct vfs_mount *mnt, uint32_t *seen);
  * one for each of its references (`refs`) and operations in flight. An
  * unmount waits out the operations and answers EBUSY while anything else
  * refers to the mount. Zero when nothing is mounted from the device, which
- * the stick and loop drivers wait for before they free one.
+ * the stick and loop drivers wait for before they free one. The count is exact
+ * under the big lock.
  */
 int vfs_device_holds(block_device_t *dev);
 
@@ -2652,6 +2653,9 @@ int vfs_fsync(struct vfs_mount *mnt, void *handle, uint32_t *seen);
 int vfs_fdatasync(struct vfs_mount *mnt, void *handle, uint32_t *seen);
 /** The type's getattr, or -EINVAL for a type without one. */
 int vfs_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st);
+/** `vfs_getattr` for a caller that may lack the big lock, which it takes for a
+ * node whose attributes are not read without it. May sleep. */
+int vfs_getattr_any(struct vfs_mount *mnt, void *node, struct vfs_stat *st);
 /** The type's setattr of the fields `what` gives: 0, -EBUSY for a size
  * change of a file that backs a loop device, whose length is the device's,
  * -EROFS for a type without `setattr`, -EPERM for a change other than of the

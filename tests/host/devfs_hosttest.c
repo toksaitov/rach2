@@ -236,6 +236,27 @@ block_device_t *loop_attached_at(int index)
     return 0;
 }
 
+/** No loop device has counts, since none is attached. */
+int loop_counts(int index, uint64_t *sectors, struct block_stats *stats)
+{
+    (void)index;
+    (void)sectors;
+    (void)stats;
+    return 0;
+}
+
+/** The lock of the table of the disks, which one thread needs none of. */
+uint32_t disks_lock(void)
+{
+    return 0;
+}
+
+/** Nothing to give back. */
+void disks_unlock(uint32_t flags)
+{
+    (void)flags;
+}
+
 /** A loop node has no device: -ENXIO. */
 block_device_t *loop_node_device(int index, int write, int32_t *err)
 {
@@ -1388,17 +1409,19 @@ int paging_framefail_arm(uint32_t count)
 }
 
 /** An open of a pty slave, which no row makes. */
-int pty_open_slave(int index, int flags)
+int pty_open_slave(int index, int flags, int want)
 {
     (void)index;
     (void)flags;
+    (void)want;
     return unexpected();
 }
 
-/** The pty of a session's controlling terminal, which no row looks up. */
-int pty_session_slave(int sid)
+/** An open of a session's controlling terminal, which no row makes. */
+int pty_open_session_slave(int sid, int flags)
 {
     (void)sid;
+    (void)flags;
     return unexpected();
 }
 

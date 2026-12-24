@@ -11,6 +11,7 @@
 #include "../lib/spinlock.h"
 #include "../mm/kheap.h"
 #include "../mm/usercopy.h"
+#include "../proc/smp.h"
 
 /* The most GSIs KVM_CAP_SPLIT_IRQCHIP may reserve for the caller's I/O
  * APIC, Linux's MAX_NR_RESERVED_IOAPIC_PINS. */
@@ -357,18 +358,22 @@ static void irqfd_lower(struct irq_vm *iv, struct irqfd *f)
 }
 
 /** The irqfd's eventfd closed for the last time: the irqfd goes, as
- * Linux's irqfd_deactivate on EPOLLHUP. Under the big lock. */
+ * Linux's irqfd_deactivate on EPOLLHUP. It takes the big lock, under which
+ * `irqfd_free` leaves the record to it, so that `vm` is either the machine,
+ * which still lists the record, or NULL. */
 static void irqfd_hangup(struct eventfd_hook *h)
 {
     struct irqfd *f = (struct irqfd *)h;
     uint32_t flags;
 
+    bkl_enter();
     if (f->vm) {
         flags = kvm_chip_lock(f->vm);
         irqfd_unlink(irq_of(f->vm), f);
         irqfd_lower(irq_of(f->vm), f);
         kvm_chip_unlock(f->vm, flags);
     }
+    bkl_exit();
     if (f->resample) {
         eventfd_put(f->resample);
     }

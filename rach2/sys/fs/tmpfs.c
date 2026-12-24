@@ -10,6 +10,7 @@
 
 #include "../arch/arch.h"
 #include "../irq.h"
+#include "../io/inotify.h"
 #include "fd.h"
 #include "krffs.h"
 #include "permission.h"
@@ -536,13 +537,19 @@ static int node_drop(struct tmpfs_node *n)
  * way every leaf (`shmem_free_yielding`): no mapping reaches them, since a
  * mapping holds its file. May sleep, and may run under the locks of other
  * nodes; a caller that changes two names puts the node they leave once both
- * are in place, since that may take long.
+ * are in place, since that may take long. The watches a freed node still has
+ * end, those of a watch added while its last name went, on the mount `mnt`,
+ * NULL for a caller that takes a name away, which tells them itself
+ * (`vfs_unlink`).
  */
-static void node_put(struct tmpfs_node *n)
+static void node_put(struct vfs_mount *mnt, struct tmpfs_node *n)
 {
     while (n && node_drop(n)) {
         struct tmpfs_node *up = is_dir(n) && n->parent != n ? n->parent : NULL;
 
+        if (mnt && inotify_mount_watched(mnt)) {
+            inotify_gone(mnt, n->ino);
+        }
         shmem_free_yielding(&n->data);
         if (n->secret) {
             secret_put(n->secret);
@@ -736,7 +743,7 @@ static void link_entry(struct tmpfs_node *d, struct tmpfs_dirent *e, struct tmpf
     }
     spin_unlock_irqrestore(&d->tm->walk, flags);
     hash_in(e);
-    node_put(was);
+    node_put(NULL, was);
     stamp(d, STAMP_M | STAMP_C);
 }
 
@@ -934,8 +941,7 @@ static int tmpfs_put_unless_last(struct vfs_mount *mnt, void *node)
 /** The `put` of tmpfs (`node_put`). */
 static void tmpfs_put(struct vfs_mount *mnt, void *node)
 {
-    (void)mnt;
-    node_put((struct tmpfs_node *)node);
+    node_put(mnt, (struct tmpfs_node *)node);
 }
 
 /** The `walk_attrs` of tmpfs, for a walk's questions of a node's type and of
@@ -1458,7 +1464,7 @@ static int tmpfs_unlink(struct vfs_mount *mnt, void *dir, const char *name)
     if (is_dir(e->node)) {
         return -EISDIR;
     }
-    node_put(remove_entry(d, e, 0));
+    node_put(NULL, remove_entry(d, e, 0));
     return 0;
 }
 
@@ -1517,7 +1523,7 @@ static int tmpfs_rmdir(struct vfs_mount *mnt, void *dir, const char *name)
     if (full) {
         return -ENOTEMPTY;
     }
-    node_put(n);
+    node_put(NULL, n);
     return 0;
 }
 
@@ -1602,7 +1608,7 @@ static int tmpfs_rename(struct vfs_mount *mnt, void *olddir, const char *oldname
     struct tmpfs_node *replaced;
     int rc = move_name(mnt, olddir, oldname, newdir, newname, &replaced);
 
-    node_put(replaced);
+    node_put(NULL, replaced);
     return rc;
 }
 
@@ -1720,7 +1726,7 @@ static int tmpfs_rename_flags(struct vfs_mount *mnt, void *olddir, const char *o
         return rc;
     }
     link_entry(od, e, w, 0);
-    node_put(replaced);
+    node_put(NULL, replaced);
     return 0;
 }
 
@@ -1958,7 +1964,7 @@ static void free_tree(struct tmpfs_node *top)
         (void)remove_entry(d, d->entries, 0);
         sleep_lock_give(&d->lock);
         n->refs = 1;
-        node_put(n);
+        node_put(NULL, n);
     }
 }
 
@@ -1978,7 +1984,7 @@ static void tmpfs_unmount(struct vfs_mount *mnt)
     free_tree(tm->root);
     tm->root->refs = 1;
     tm->root->links = 0;
-    node_put(tm->root);
+    node_put(NULL, tm->root);
     call_rcu(&tm->rcu, state_memory_free);
     mnt->priv = NULL;
     mnt->root = NULL;

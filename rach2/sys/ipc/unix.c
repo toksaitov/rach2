@@ -751,8 +751,8 @@ static void own_cred(struct unix_cred *c, int effective)
 
 /** The caller as the peer of a socket, with one reference, the caller's;
  * NULL when the heap has no room. Made before the sockets' locks are taken,
- * as Linux's prepare_peercred (net/unix/af_unix.c:756), since a hold on the
- * process may take the big lock. */
+ * since it comes from the heap, as Linux's prepare_peercred
+ * (net/unix/af_unix.c:756). */
 static struct unix_peerid *peerid_new(void)
 {
     struct unix_peerid *id = kmalloc(sizeof(*id));
@@ -786,21 +786,13 @@ static void peerid_put(struct unix_peerid *id)
 }
 
 /** Credentials of kernel ids as the current process sees them in its user
- * and PID namespaces. */
+ * and PID namespaces, under no lock: a pid is looked up under RCU, and the
+ * map of a namespace's ids stays as its one write made it. */
 static struct unix_cred cred_seen(struct unix_cred c)
 {
-    int locked =
-        proc_pidns(current_proc) != &init_pidns || proc_userns(current_proc) != &init_userns;
-
-    if (locked) {
-        bkl_enter();
-    }
     c.pid = pid_seen(c.pid);
     c.uid = uid_seen(c.uid);
     c.gid = gid_seen(c.gid);
-    if (locked) {
-        bkl_exit();
-    }
     return c;
 }
 
@@ -858,13 +850,14 @@ static void flight_sync(fd_entry_t *e)
  * (`fd_release_lock`): a release of the file's last descriptor elsewhere
  * counts this one until then, and the count and any reclaim of the file its
  * own close makes come in the same hold. The big lock comes before that one,
- * for a file, whose node a write moves under it (`flight_sync`), and for the
- * end of a FIFO, whose release takes it (`fd_release_backing`). Any other
- * needs nothing. Returns whether the big lock was taken. May sleep.
+ * for a file or a directory, whose node a write moves under it
+ * (`flight_sync`), and for the end of a FIFO of that root, whose orphan the
+ * release may free (`fd_orphanable`). Any other needs nothing. Returns whether
+ * the big lock was taken. May sleep.
  */
 static int flight_moving(const fd_entry_t *e, struct vfs_mount **locked)
 {
-    int big = e->node != NULL || (e->type == FD_TYPE_PIPE && e->ofd && e->ofd->vmnt);
+    int big = e->node != NULL || fd_orphanable(e);
 
     if (big) {
         bkl_enter();
@@ -2646,9 +2639,7 @@ static int32_t peerpidfd_get(struct unix_sock *s, int32_t given, uintptr_t val, 
         peerid_put(id);
         return fd;
     }
-    bkl_enter();
     pf = pidfd_of_ref(&id->proc);
-    bkl_exit();
     peerid_put(id);
     if (!pf) {
         fd_free(table(), fd);
@@ -2657,9 +2648,7 @@ static int32_t peerpidfd_get(struct unix_sock *s, int32_t given, uintptr_t val, 
     if (copy_to_user((void __user *)val, &fd, n) != 0 ||
         copy_to_user((void __user *)len_ptr, &n, sizeof(n)) != 0) {
         fd_free(table(), fd);
-        bkl_enter();
         pidfd_free(pf);
-        bkl_exit();
         return -EFAULT;
     }
     pidfd_install(pf, fd, 0);

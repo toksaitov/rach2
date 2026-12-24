@@ -2723,12 +2723,34 @@ static int32_t tty_set_winsize(struct tty *t, uintptr_t arg)
     return 0;
 }
 
-/** TIOCSPGRP: give the foreground of `t` to the group whose number is the
- * int at `arg` (`tty_session_ioctl`). */
+/** Give the foreground of `t` to the group the caller names `named`, by the
+ * rules `tty_session_ioctl` gives: 0 or its error. Under `tty_mutex`, so that
+ * the terminal is still the caller's session's when it is given. */
+static int32_t tty_give_foreground(struct tty *t, uint32_t named)
+{
+    uint64_t serial;
+    int pgrp;
+
+    if (!tty_is_ctty(t, current_proc)) {
+        return -ENOTTY;
+    }
+    pgrp = (int)pid_named(named);
+    if (!tty_pid_exists((uint32_t)pgrp)) {
+        return -ESRCH;
+    }
+    if (tty_pgrp_session((uint32_t)pgrp, &serial) != (uint32_t)t->sid) {
+        return -EPERM;
+    }
+    tty_set_foreground(t, pgrp, serial);
+    return 0;
+}
+
+/** TIOCSPGRP: `tty_give_foreground` for the group whose number is the int at
+ * `arg`. */
 static int32_t tty_set_pgrp(struct tty *t, uintptr_t arg)
 {
+    int32_t rc;
     int pgrp;
-    uint64_t serial;
 
     if (!arg) {
         return -EFAULT;
@@ -2739,18 +2761,48 @@ static int32_t tty_set_pgrp(struct tty *t, uintptr_t arg)
     if (pgrp < 0) {
         return -EINVAL;
     }
+    mutex_lock(&tty_mutex);
+    rc = tty_give_foreground(t, (uint32_t)pgrp);
+    mutex_unlock(&tty_mutex);
+    return rc;
+}
+
+/** TIOCSCTTY: make `t` the controlling terminal of the caller's session
+ * (`tty_session_ioctl`). The look at whose `t` is and the claim are one hold of
+ * `tty_mutex`, or two leaders could both find it free. */
+static int32_t tty_claim(struct tty *t)
+{
+    int32_t rc = 0;
+
+    if ((int)current_proc->sid != (int)current_proc->tgid) {
+        return -EPERM; /* not a session leader */
+    }
+    mutex_lock(&tty_mutex);
+    if (t->sid != 0 && t->sid != (int)current_proc->sid) {
+        rc = -EPERM; /* owned by another session */
+    } else {
+        tty_make_sole_ctty(t, (int)current_proc->sid, (int)current_proc->pgid,
+                           current_proc->pgrp_serial);
+    }
+    mutex_unlock(&tty_mutex);
+    return rc;
+}
+
+/** TIOCNOTTY: take `t` from the caller (`tty_session_ioctl`). */
+static int32_t tty_leave(struct tty *t)
+{
+    int32_t rc = 0;
+
+    mutex_lock(&tty_mutex);
     if (!tty_is_ctty(t, current_proc)) {
-        return -ENOTTY;
+        rc = -ENOTTY;
+    } else if (current_proc->sid == current_proc->tgid) {
+        tty_disassociate(t, 0);
+    } else {
+        current_proc->tg->tty_detached = 1;
     }
-    pgrp = (int)pid_named((uint32_t)pgrp);
-    if (!tty_pid_exists((uint32_t)pgrp)) {
-        return -ESRCH;
-    }
-    if (tty_pgrp_session((uint32_t)pgrp, &serial) != (uint32_t)t->sid) {
-        return -EPERM;
-    }
-    tty_set_foreground(t, pgrp, serial);
-    return 0;
+    mutex_unlock(&tty_mutex);
+    return rc;
 }
 
 /**
@@ -2787,17 +2839,17 @@ static int32_t tty_set_pgrp(struct tty *t, uintptr_t arg)
  */
 static int32_t tty_session_ioctl(struct tty *t, uint32_t request, uintptr_t arg, int *handled)
 {
-    int ours = tty_is_ctty(t, current_proc);
-    int id;
+    int id, sid;
 
     *handled = 1;
     switch (request) {
     case TIOCGPGRP:
     case TIOCGSID:
-        if (!ours) {
+        sid = tty_session_of(t);
+        if (sid == 0 || !tty_is_ctty(t, current_proc)) {
             return -ENOTTY;
         }
-        id = request == TIOCGSID ? (int)pid_seen((uint32_t)t->sid) : (int)tty_fg_seen(t);
+        id = request == TIOCGSID ? (int)pid_seen((uint32_t)sid) : (int)tty_fg_seen(t);
         if (!arg || copy_to_user((void __user *)arg, &id, sizeof(id)) != 0) {
             return -EFAULT;
         }
@@ -2807,26 +2859,10 @@ static int32_t tty_session_ioctl(struct tty *t, uint32_t request, uintptr_t arg,
         return tty_set_pgrp(t, arg);
 
     case TIOCSCTTY:
-        if ((int)current_proc->sid != (int)current_proc->tgid) {
-            return -EPERM; /* not a session leader */
-        }
-        if (t->sid != 0 && t->sid != (int)current_proc->sid) {
-            return -EPERM; /* owned by another session */
-        }
-        tty_make_sole_ctty(t, (int)current_proc->sid, (int)current_proc->pgid,
-                           current_proc->pgrp_serial);
-        return 0;
+        return tty_claim(t);
 
     case TIOCNOTTY:
-        if (!ours) {
-            return -ENOTTY;
-        }
-        if (current_proc->sid == current_proc->tgid) {
-            tty_disassociate(t, 0);
-        } else {
-            current_proc->tg->tty_detached = 1;
-        }
-        return 0;
+        return tty_leave(t);
 
     default:
         *handled = 0;
@@ -3121,10 +3157,12 @@ long sys_vhangup(isr_params_t *params)
     if (current_proc->cred->userns || !cap_holds(current_proc, CAP_SYS_TTY_CONFIG)) {
         return -EPERM;
     }
+    mutex_lock(&tty_mutex);
     t = tty_session_tty((int)current_proc->sid);
     if (t && tty_is_ctty(t, current_proc)) {
         tty_vhangup(t);
     }
+    mutex_unlock(&tty_mutex);
     return 0;
 }
 
@@ -3161,11 +3199,11 @@ long sys_vhangup(isr_params_t *params)
  *
  * A type whose ioctl runs without the big lock (`file_ioctl_unlocked`) has
  * every request but those three go to its own `ioctl` without it, as
- * Linux's `unlocked_ioctl`, but for FICLONE and FICLONERANGE
- * (`ioctl_unlocked`), and the requests of a socket's own and of the interfaces
- * run without it as well (`socket_ioctl`). A pseudo-terminal's go
- * through the whole list, without the big lock where the pair's is enough
- * (`pty_ioctl`). Those three need no big lock either, nor does a request that
+ * Linux's `unlocked_ioctl` (`ioctl_unlocked`), and the requests of a socket's
+ * own and of the interfaces run without it as well (`socket_ioctl`). A
+ * pseudo-terminal's go through the whole list (`ioctl_in_turn`), under the
+ * locks of terminals alone. Those three need no big lock either, nor does a
+ * request that
  * no file system answers on a file or a directory (`fs_ioctl_none`), such as
  * the TCGETS by which a C library asks of each file it opens whether it is a
  * terminal. Every other type's requests run under the big lock.
@@ -3208,9 +3246,9 @@ static int32_t pty_master_mode_ioctl(fd_entry_t *entry, uint32_t request, uintpt
 }
 
 /** The requests of `ioctl_fd` after FIOCLEX, FIONCLEX and FIONBIO, on
- * `entry`, an open descriptor of the caller's, under the big lock, but for
- * those of a pseudo-terminal that need none (`pty_request_free`). */
-static long ioctl_locked(fd_entry_t *entry, uint32_t request, uintptr_t arg)
+ * `entry`, an open descriptor of the caller's, each asked of in the order
+ * `sys_ioctl` gives: under the big lock, but for a pseudo-terminal's. */
+static long ioctl_in_turn(fd_entry_t *entry, uint32_t request, uintptr_t arg)
 {
     if (fd_tty_hung(entry)) {
         return request == TIOCSPGRP ? -ENOTTY : -EIO;
@@ -3264,68 +3302,17 @@ static long ioctl_locked(fd_entry_t *entry, uint32_t request, uintptr_t arg)
 }
 
 /**
- * Whether `request` on an end of a pseudo-terminal needs the pair's lock alone
- * (pty.h): the settings, the counts of the bytes queued, the flushes, output's
- * flow and the window size, which Linux serves under the terminal's own locks
- * too (drivers/tty/tty_ioctl.c, 333-351, 453, 948-961 in 6.18). What the others
- * reach, the sessions, the foreground groups, the opens and the numbers of
- * the pairs, is the big lock's.
- */
-static int pty_request_free(uint32_t request)
-{
-    switch (request) {
-    case TCGETS:
-    case TCSETS:
-    case TCSETSW:
-    case TCSETSF:
-    case TCGETA:
-    case TCSETA:
-    case TCSETAW:
-    case TCSETAF:
-    case TCGETS2:
-    case TCSETS2:
-    case TCSETSW2:
-    case TCSETSF2:
-    case TCFLSH:
-    case TCXONC:
-    case FIONREAD:
-    case TIOCOUTQ:
-    case TIOCGWINSZ:
-    case TIOCSWINSZ:
-        return 1;
-    default:
-        return 0;
-    }
-}
-
-/** The requests on `entry`, an end of a pseudo-terminal, as `ioctl_locked`
- * answers them, under the big lock but for those `pty_request_free` names. */
-static long pty_ioctl(fd_entry_t *entry, uint32_t request, uintptr_t arg)
-{
-    int big = !pty_request_free(request);
-    long rc;
-
-    if (big) {
-        bkl_enter();
-    }
-    rc = ioctl_locked(entry, request, arg);
-    if (big) {
-        bkl_exit();
-    }
-    return rc;
-}
-
-/**
  * The requests of `ioctl_fd` after FIOCLEX, FIONCLEX and FIONBIO on
  * `entry`, whose type's ioctl runs without the big lock
- * (`file_ioctl_unlocked`): an end of a pseudo-terminal's are `pty_ioctl`'s,
- * and any other's go in Linux's order: FICLONE and FICLONERANGE,
- * which `do_vfs_ioctl` answers for a descriptor of any type
- * (fs/ioctl.c); the type's own ioctl; and for a Unix socket a
- * request that ioctl does not answer goes to the interface requests
- * (`netif_ioctl`), as `sock_do_ioctl` passes it to `dev_ioctl`
+ * (`file_ioctl_unlocked`): an end of a pseudo-terminal's are
+ * `ioctl_in_turn`'s, and any other's go in Linux's order: FICLONE and
+ * FICLONERANGE, which `do_vfs_ioctl` answers for a descriptor of any type
+ * (fs/ioctl.c), and refuses here without a look at a file, since no file of
+ * a file system has operations of its own; the type's own ioctl; and for a
+ * Unix socket a request that ioctl does not answer goes to the interface
+ * requests (`netif_ioctl`), as `sock_do_ioctl` passes it to `dev_ioctl`
  * (net/socket.c), which musl's if_nametoindex reaches through
- * an AF_UNIX socket. The first takes the big lock.
+ * an AF_UNIX socket.
  */
 static long ioctl_unlocked(fd_entry_t *entry, uint32_t request, uintptr_t arg)
 {
@@ -3333,12 +3320,10 @@ static long ioctl_unlocked(fd_entry_t *entry, uint32_t request, uintptr_t arg)
     long rc;
 
     if (pty_slave_tty(entry) || pty_master_link(entry)) {
-        return pty_ioctl(entry, request, arg);
+        return ioctl_in_turn(entry, request, arg);
     }
-    if (fs_clone_request(request)) {
-        bkl_enter();
-        rc = fs_clone_ioctl(entry, request, arg, &handled);
-        bkl_exit();
+    rc = fs_clone_ioctl(entry, request, arg, &handled);
+    if (handled) {
         return rc;
     }
     rc = entry->ops->ioctl ? entry->ops->ioctl(entry, request, arg) : -ENOTTY;
@@ -3403,7 +3388,7 @@ long ioctl_fd(int fd_num, uint32_t request, uintptr_t arg)
         }
     }
     bkl_enter();
-    rc = ioctl_locked(entry, request, arg);
+    rc = ioctl_in_turn(entry, request, arg);
     bkl_exit();
     return rc;
 }
@@ -4249,7 +4234,8 @@ static void syscall_clock_unlock(void)
  * copy a descriptor. Each fills a record and a description of its own in a
  * slot it reserved under the descriptor table's lock: eventfd, epoll_create
  * and signalfd nothing more, pipe on the list of pipes and inotify_init on
- * that of the instances under the list's lock, which inotify_rm_watch takes
+ * that of the instances under the list's lock, which inotify_add_watch, whose
+ * walk needs no other (`sys_inotify_add_watch`), and inotify_rm_watch take
  * too, and pidfd_open on its process's under the group's (`ref_named`). dup,
  * dup2 and dup3 take the big lock themselves for a file of the KRFFS root
  * (`dup_big`). A program's threads make hundreds of these calls as
@@ -4258,15 +4244,25 @@ static void syscall_clock_unlock(void)
 static void syscall_own_unlock(void)
 {
     static syscall_fn_t const calls[] = {
-        sys_getrandom,     sys_getcwd,
-        sys_prctl,         sys_eventfd,
-        sys_eventfd2,      sys_epoll_create,
-        sys_epoll_create1, sys_pipe,
-        sys_pipe2,         sys_signalfd,
-        sys_signalfd4,     sys_inotify_init,
-        sys_inotify_init1, sys_inotify_rm_watch,
-        sys_pidfd_open,    sys_dup,
-        sys_dup2,          sys_dup3,
+        sys_getrandom,
+        sys_getcwd,
+        sys_prctl,
+        sys_eventfd,
+        sys_eventfd2,
+        sys_epoll_create,
+        sys_epoll_create1,
+        sys_pipe,
+        sys_pipe2,
+        sys_signalfd,
+        sys_signalfd4,
+        sys_inotify_init,
+        sys_inotify_init1,
+        sys_inotify_add_watch,
+        sys_inotify_rm_watch,
+        sys_pidfd_open,
+        sys_dup,
+        sys_dup2,
+        sys_dup3,
     };
     uint32_t i;
 

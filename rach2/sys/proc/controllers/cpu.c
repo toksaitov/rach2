@@ -13,6 +13,7 @@
 #include "../autogroup.h"
 #include "../cgroup/tree.h"
 #include "../fair.h"
+#include "../mutex.h"
 #include "../process.h"
 #include "../sched.h"
 #include "../tgroup.h"
@@ -32,9 +33,9 @@
 #define CPU_QUOTA_MIN  1000u
 
 /*
- * A group's share and cap. The big lock covers the settings; `sched_lock`
- * covers the cap and the period's account, which the scheduler charges and a
- * throttled thread reads.
+ * A group's share and cap. `shares_mutex` covers the weight and the idleness,
+ * which a reader takes a word at a time; `sched_lock` covers the cap and the
+ * period's account, which the scheduler charges and a throttled thread reads.
  */
 struct cpu_state {
     struct task_group *tg; /* the scheduler's group, NULL at the root */
@@ -57,6 +58,11 @@ static const struct cgroup_controller cpu_controller;
 
 /* The threads that wait out their group's period (`cpu_park`). */
 static wait_queue_t throttle_wq;
+
+/* Held to set a group's weight or idleness and the share the two give its
+ * scheduler's group, as Linux's shares_mutex (kernel/sched/fair.c), so that the
+ * share is that of the last of two writes. Taken before `css_set_lock`. */
+static struct mutex shares_mutex;
 
 /** A group's state. */
 static struct cpu_state *cpu_of(const struct cgroup *group)
@@ -337,14 +343,18 @@ static int32_t weight_read(struct cgroup *group, void *state, void *buf, uint32_
     return (int32_t)t.used;
 }
 
-/** Give the scheduler's group of `group` the share its weight, or its
- * idleness, calls for, as Linux's sched_group_set_shares and
- * sched_group_set_idle, and move the threads below it to their groups. */
-static void cpu_apply(struct cgroup *group, struct cpu_state *s)
+/** Set `*setting`, the weight or the idleness of `s`, the state of `group`, to
+ * `v`, give the scheduler's group the share the two call for, as Linux's
+ * sched_group_set_shares and sched_group_set_idle, and move the threads below
+ * it to their groups. */
+static void cpu_apply(struct cgroup *group, struct cpu_state *s, uint32_t *setting, uint32_t v)
 {
+    mutex_lock(&shares_mutex);
+    *setting = v;
     if (s->tg) {
         tg_set_shares(s->tg, s->idle ? CPU_IDLE_SHARES : (s->weight * NICE_0_LOAD + 50u) / 100u);
     }
+    mutex_unlock(&shares_mutex);
     cpu_resync(group);
 }
 
@@ -358,8 +368,7 @@ static int32_t weight_write(struct cgroup *group, void *state, const void *buf, 
     if (!cgroup_parent(group) || k_strtoll(buf, count, &v) || v < 1 || v > CPU_WEIGHT_MAX) {
         return -EINVAL;
     }
-    s->weight = (uint32_t)v;
-    cpu_apply(group, s);
+    cpu_apply(group, s, &s->weight, (uint32_t)v);
     return (int32_t)count;
 }
 
@@ -411,8 +420,7 @@ static int32_t nice_write(struct cgroup *group, void *state, const void *buf, ui
         return -EINVAL;
     }
     w = (uint32_t)((sched_prio_to_weight[v + 20] * 100u + NICE_0_LOAD / 2u) / NICE_0_LOAD);
-    s->weight = w < 1u ? 1u : w;
-    cpu_apply(group, s);
+    cpu_apply(group, s, &s->weight, w < 1u ? 1u : w);
     return (int32_t)count;
 }
 
@@ -438,8 +446,7 @@ static int32_t idle_write(struct cgroup *group, void *state, const void *buf, ui
     if (!cgroup_parent(group) || k_strtoll(buf, count, &v) || v < 0 || v > 1) {
         return -EINVAL;
     }
-    s->idle = (uint32_t)v;
-    cpu_apply(group, s);
+    cpu_apply(group, s, &s->idle, (uint32_t)v);
     return (int32_t)count;
 }
 
@@ -581,5 +588,6 @@ int cpu_bandwidth_stat(struct cgroup *group, uint32_t *periods, uint32_t *thrott
 int cpu_register(void)
 {
     wait_queue_init_named(&throttle_wq, "throttle_wq");
+    mutex_init(&shares_mutex, "shares_mutex");
     return cgroup_register(&cpu_controller);
 }

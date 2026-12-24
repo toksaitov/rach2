@@ -13,6 +13,7 @@
 #include "../../lib/kstring.h"
 #include "../../lib/rcu.h"
 #include "../../lib/refcount.h"
+#include "../../lib/spinlock.h"
 #include "../../mm/kheap.h"
 #include "../../panic.h"
 #include "../../proc/process.h"
@@ -45,6 +46,13 @@ static const struct {
 
 static struct vfs_ops cg2_ops;
 static int nsdelegate;
+
+/* Held to change a node's mode and owners, which several mounts reach, and the
+ * changes so far, twice, odd while one is under way, for a reader without the
+ * lock (`cgroup2_attrs`), as Linux's kernfs keeps an inode's under
+ * `kernfs_iattr_rwsem`. */
+static struct spinlock attr_lock = SPINLOCK_INIT_NAMED("cgroup2_attrs");
+static volatile uint32_t attr_moves;
 
 /** Return the controller file at index i, or NULL beyond the file table. */
 static const struct cgroup_file *controller_file(unsigned int i,
@@ -256,11 +264,23 @@ static void cg2_walk_attrs(void *vnode, struct vfs_stat *st)
 
 void cgroup2_attrs(const struct cgroup_node *node, struct vfs_stat *st)
 {
+    const volatile struct cgroup_node *now = node;
+    uint32_t moves;
+
     k_memset(st, 0, sizeof(*st));
     st->ino = node_ino(node->group, node->file);
-    st->mode = node->mode;
-    st->uid = node->uid;
-    st->gid = node->gid;
+    for (;;) {
+        moves = attr_moves;
+        k_barrier();
+        st->mode = now->mode;
+        st->uid = now->uid;
+        st->gid = now->gid;
+        k_barrier();
+        if (!(moves & 1u) && attr_moves == moves) {
+            break;
+        }
+        arch_relax();
+    }
     if (!node->group->removed) {
         st->nlink = node->file ? 1 : 2 + node->group->subdirs;
     }
@@ -278,6 +298,7 @@ static int cg2_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
 static int cg2_setattr(struct vfs_mount *mnt, void *vnode, int what, const struct vfs_stat *st)
 {
     struct cgroup_node *node = vnode;
+    uint32_t flags;
 
     (void)mnt;
     if (node->group->removed) {
@@ -286,6 +307,9 @@ static int cg2_setattr(struct vfs_mount *mnt, void *vnode, int what, const struc
     if ((what & VFS_SET_FLAGS) || ((what & VFS_SET_SIZE) && st->size != 0)) {
         return -EINVAL;
     }
+    flags = spin_lock_irqsave(&attr_lock);
+    attr_moves++;
+    k_barrier();
     if (what & VFS_SET_MODE) {
         node->mode = (node->mode & S_IFMT) | (st->mode & 07777u);
     }
@@ -295,6 +319,9 @@ static int cg2_setattr(struct vfs_mount *mnt, void *vnode, int what, const struc
     if (what & VFS_SET_GID) {
         node->gid = st->gid;
     }
+    k_barrier();
+    attr_moves++;
+    spin_unlock_irqrestore(&attr_lock, flags);
     return 0;
 }
 
@@ -580,18 +607,20 @@ static int cg2_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags,
 {
     struct cgroup *group = cgroup_ns_root(current_proc);
     int opt = cg2_options(options);
-    int rc;
+    int rc = 0;
 
     (void)dev;
     (void)flags;
     if (opt < 0 || group->removed) {
         return opt < 0 ? opt : -ENOENT;
     }
+    cgroup_lock();
     if (!group->nodes) {
         rc = make_nodes(group, 0755, 0, 0);
-        if (rc) {
-            return rc;
-        }
+    }
+    cgroup_unlock();
+    if (rc) {
+        return rc;
     }
     if (opt && !cgroup_private_root(current_proc)) {
         nsdelegate = 1;
@@ -629,7 +658,7 @@ static int cg2_option(const char *key, const char *value)
     return !value && cg2_options(key) > 0 ? 0 : -EINVAL;
 }
 
-static const struct vfs_type cg2_type = {"cgroup2", cg2_mount,       &cg2_ops,   0, 1, 0, 0, 1, 0,
+static const struct vfs_type cg2_type = {"cgroup2", cg2_mount,       &cg2_ops,   0, 1, 0, 0, 1, 1,
                                          0,         VFS_DIRECT_NONE, cg2_option, 1, 0};
 
 /** Tell the watchers of the inode `*ino` on one mount that it changed. */
@@ -646,23 +675,21 @@ static void population_changed(struct cgroup *group)
     vfs_type_visit(&cg2_type, ino_changed, &ino);
 }
 
+/** Discard the watches on one mount of the control files of the group `arg`. */
+static void files_gone_from(struct vfs_mount *mnt, void *arg)
+{
+    const struct cgroup_controller *c;
+    unsigned int file = 1;
+
+    for (; file < CG2_CONTROLLER_FILE || controller_file(file - CG2_CONTROLLER_FILE, &c); file++) {
+        inotify_gone(mnt, node_ino(arg, file));
+    }
+}
+
 /** Discard watches on control files that disappeared with their group. */
 static void files_gone(struct cgroup *group)
 {
-    const struct cgroup_controller *c;
-    int i;
-
-    for (i = 0; i < vfs_mount_slots(); i++) {
-        struct vfs_mount *mnt = vfs_mount_at(i);
-        unsigned int file = 1;
-
-        if (mnt && mnt->type == &cg2_type && vfs_mount_base(mnt) == mnt) {
-            for (; file < CG2_CONTROLLER_FILE || controller_file(file - CG2_CONTROLLER_FILE, &c);
-                 file++) {
-                inotify_gone(mnt, node_ino(group, file));
-            }
-        }
-    }
+    vfs_type_visit(&cg2_type, files_gone_from, group);
 }
 
 /** `cgroup_clone_into` under `cgroup_mutex`. */

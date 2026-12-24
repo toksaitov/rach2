@@ -494,24 +494,28 @@ static void proc_end_others(void)
     }
 }
 
-/** The three parts change nothing when the process has none of them: only a
- * session's leader has a terminal to give up, and only a machine with a
- * framebuffer taken has an owner to look for, so any other process takes no big
- * lock here. The console goes first of the terminals, since its interrupt-side
- * drain (sys/tty/tty.c) would keep taking COM1's bytes for the ending session,
- * a ^C among them, that the kernel's debug shell should read. */
+/** Only a machine with a framebuffer taken has an owner of it to look for,
+ * under the big lock, and only a session's leader has a terminal to give up,
+ * under `tty_mutex`. The console goes first of the terminals, since its
+ * interrupt-side drain (sys/tty/tty.c) would keep taking COM1's bytes for the
+ * ending session, a ^C among them, that the kernel's debug shell should
+ * read. */
 void proc_session_end(void)
 {
-    if (current_proc->sid != current_proc->tgid && !fb_taken()) {
+    if (fb_taken()) {
+        bkl_enter();
+        fb_release_if_owner(current_proc->tgid);
+        bkl_exit();
+    }
+    if (current_proc->sid != current_proc->tgid) {
         return;
     }
-    bkl_enter();
-    fb_release_if_owner(current_proc->tgid);
+    mutex_lock(&tty_mutex);
     if (tty_console_owned_by_leader((int)current_proc->sid, (int)current_proc->tgid)) {
         tty_vhangup_session(&console_tty);
     }
     pty_release_leader((int)current_proc->sid, (int)current_proc->tgid);
-    bkl_exit();
+    mutex_unlock(&tty_mutex);
 }
 
 /**
@@ -4615,10 +4619,12 @@ static int wait_scan(int idtype, uint32_t id, int options, struct wait_report *o
  * Without WNOHANG the caller then sleeps on its process's child queue, which
  * an exit, a stop or a continue wakes, until a child has an event or a
  * signal interrupts, as Linux's do_wait sleeps on `wait_chldexit`. The
- * caller joins the queue, with a record on its stack, and is marked
- * PROC_BLOCKED before it looks at the children and tests `signal_pending`,
- * so a wake or a signal posted after the look finds it blocked and makes
- * it ready.
+ * caller is marked PROC_BLOCKED and then joins the queue, with a record on its
+ * stack, before it looks at the children and tests `signal_pending`, so a wake
+ * or a signal posted after the look finds it blocked and makes it ready. The
+ * mark comes first, since a wake takes the record off the queue: one for the
+ * child of another thread that waits, between the join and the mark, would
+ * leave this thread blocked on no queue.
  *
  * Returns the pid; 0 with WNOHANG when a selected child has nothing to
  * report; -ECHILD when no child is selected; or -EINTR when a signal the
@@ -4642,10 +4648,10 @@ static int32_t wait_find(int idtype, uint32_t id, int options, struct wait_repor
     for (;;) {
         if (waits) {
             flags = kirq_save();
-            wq_poll_add(chld, &self); /* once more after a wake, which took it off */
-            kirq_restore(flags);
             current_proc->wchan = "do_wait";
             sched_set_current_state(PROC_BLOCKED);
+            wq_poll_add(chld, &self); /* once more after a wake, which took it off */
+            kirq_restore(flags);
         }
         have_child = 0;
         rc = wait_scan(idtype, id, options, out, &have_child) ? (int32_t)out->pid : 0;

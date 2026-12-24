@@ -438,13 +438,20 @@ void pty_kernel_sent(struct pty *p, uint32_t n)
     (void)n;
 }
 
-/** Count an open of the slave. */
-int32_t pty_kernel_slave_open(struct pty *p, struct fd_entry *e, int flags)
+/** Count an open of the slave of the live pair numbered `dev`. */
+int32_t pty_kernel_slave_open(uint32_t dev, struct fd_entry *e, int flags)
 {
+    int i;
+
     (void)e;
     (void)flags;
-    mpty(p)->opens++;
-    return 0;
+    for (i = 0; i < 4; i++) {
+        if (ptys[i].made && ptys[i].dev == dev) {
+            ptys[i].opens++;
+            return 0;
+        }
+    }
+    return -ENXIO;
 }
 
 /** The slave's operations, which no row calls. */
