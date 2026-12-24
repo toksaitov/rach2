@@ -12,7 +12,6 @@
 #include "../klog.h"
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
-#include "../proc/smp.h"
 
 /*
  * The entries of one registered device, by its card index. Each is a
@@ -32,9 +31,15 @@ struct drm_sysfs_dev {
     int class_conn[DRM_MAX_CONNECTORS];
 };
 
-/* Under the big lock, as /sys's own table: each call here that changes or
- * reads an entry takes it, but for the two that a registration and an
- * unplug make with it held (drm.c). */
+/* What adds the entries of a device or a connector and what removes them, one
+ * at a time, since two devices may share a `drm` directory. No show and no
+ * store takes it, since a removal waits for them with it held; an unplug may
+ * bring the commit lock and the GEM lock with it (`handoff_release`). */
+#ifdef RACH2_LOCKDEP
+static struct mutex entries_lock = {0, -1, 0, {0}, LOCKDEP_MAP_STATIC("drm_sysfs_lock")};
+#else
+static struct mutex entries_lock = {0, -1, 0, {0}};
+#endif
 static struct drm_sysfs_dev sysdevs[DRM_MAX_DEVICES];
 
 /* What a show writes: the bytes so far, which may pass `cap`, so that the
@@ -403,7 +408,11 @@ static int device_parent(struct drm_sysfs_dev *sd)
     return dir;
 }
 
-int32_t drm_sysfs_register(struct drm_device *dev)
+static int32_t connector_add(struct drm_connector *connector);
+static void entries_drop(struct drm_device *dev);
+
+/** `drm_sysfs_register` under `entries_lock`. */
+static int32_t entries_add(struct drm_device *dev)
 {
     struct drm_sysfs_dev *sd = sysdev_of(dev);
     int parent, h;
@@ -425,14 +434,14 @@ int32_t drm_sysfs_register(struct drm_device *dev)
     }
     h = sd->drm > 0 ? add_node(sd, parent, NODE_CARD, &sd->class_card, &sd->char_card) : sd->drm;
     if (h < 0) {
-        drm_sysfs_unregister(dev);
+        entries_drop(dev);
         return h;
     }
     sd->card = h;
     if (drm_core_check_feature(dev, DRIVER_RENDER)) {
         h = add_node(sd, parent, NODE_RENDER, &sd->class_render, &sd->char_render);
         if (h < 0) {
-            drm_sysfs_unregister(dev);
+            entries_drop(dev);
             return h;
         }
         sd->render = h;
@@ -445,7 +454,7 @@ int32_t drm_sysfs_register(struct drm_device *dev)
         sysfs_uevent(sd->render, "add", NULL);
     }
     for (i = 0; i < dev->mode_config.num_connector && i < DRM_MAX_CONNECTORS; i++) {
-        h = drm_sysfs_connector_add(dev->mode_config.connectors[i]);
+        h = connector_add(dev->mode_config.connectors[i]);
         if (h < 0) {
             klog(KLOG_WARN, "drm", "sysfs: %s: error %d", dev->mode_config.connectors[i]->name,
                  (int)h);
@@ -454,8 +463,18 @@ int32_t drm_sysfs_register(struct drm_device *dev)
     return 0;
 }
 
-/** `drm_sysfs_connector_add` under the big lock. */
-static int32_t connector_add_locked(struct drm_connector *connector)
+int32_t drm_sysfs_register(struct drm_device *dev)
+{
+    int32_t rc;
+
+    mutex_lock(&entries_lock);
+    rc = entries_add(dev);
+    mutex_unlock(&entries_lock);
+    return rc;
+}
+
+/** `drm_sysfs_connector_add` under `entries_lock`. */
+static int32_t connector_add(struct drm_connector *connector)
 {
     static const struct sysfs_attr attrs[] = {
         {"status", 0644u | SYSFS_SHOW_FREE, show_connector, store_connector_status},
@@ -516,14 +535,14 @@ int32_t drm_sysfs_connector_add(struct drm_connector *connector)
 {
     int32_t rc;
 
-    bkl_enter();
-    rc = connector_add_locked(connector);
-    bkl_exit();
+    mutex_lock(&entries_lock);
+    rc = connector_add(connector);
+    mutex_unlock(&entries_lock);
     return rc;
 }
 
-/** `drm_sysfs_connector_remove` under the big lock. */
-static void connector_remove_locked(struct drm_connector *connector)
+/** `drm_sysfs_connector_remove` under `entries_lock`. */
+static void connector_remove(struct drm_connector *connector)
 {
     struct drm_sysfs_dev *sd = connector ? sysdev_of(connector->dev) : NULL;
     uint32_t at = connector ? connector->index : DRM_MAX_CONNECTORS;
@@ -540,12 +559,13 @@ static void connector_remove_locked(struct drm_connector *connector)
 
 void drm_sysfs_connector_remove(struct drm_connector *connector)
 {
-    bkl_enter();
-    connector_remove_locked(connector);
-    bkl_exit();
+    mutex_lock(&entries_lock);
+    connector_remove(connector);
+    mutex_unlock(&entries_lock);
 }
 
-void drm_sysfs_unregister(struct drm_device *dev)
+/** `drm_sysfs_unregister` under `entries_lock`. */
+static void entries_drop(struct drm_device *dev)
 {
     struct drm_sysfs_dev *sd = sysdev_of(dev);
     uint32_t i;
@@ -586,6 +606,13 @@ void drm_sysfs_unregister(struct drm_device *dev)
     k_memset(sd, 0, sizeof(*sd));
 }
 
+void drm_sysfs_unregister(struct drm_device *dev)
+{
+    mutex_lock(&entries_lock);
+    entries_drop(dev);
+    mutex_unlock(&entries_lock);
+}
+
 int drm_sysfs_card_dir(const struct drm_device *dev)
 {
     struct drm_sysfs_dev *sd = sysdev_of(dev);
@@ -604,16 +631,15 @@ int drm_sysfs_connector_dir(const struct drm_connector *connector)
 }
 
 /** Send the uevent `change` of `dev`'s card with the lines `env`; nothing
- * for a device without its entries in /sys. */
+ * for a device without its entries in /sys. Without `entries_lock`, since a
+ * store sends one; the handle of a card that goes meanwhile names nothing. */
 static void card_change(struct drm_device *dev, const char *env)
 {
-    struct drm_sysfs_dev *sd = sysdev_of(dev);
+    int card = drm_sysfs_card_dir(dev);
 
-    bkl_enter();
-    if (sd && sd->dev == dev && sd->card) {
-        sysfs_uevent(sd->card, "change", env);
+    if (card) {
+        sysfs_uevent(card, "change", env);
     }
-    bkl_exit();
 }
 
 void drm_kms_hotplug_event(struct drm_device *dev)

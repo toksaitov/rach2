@@ -2116,9 +2116,7 @@ void v4l2_start(void)
         return;
     }
     v4l2_sync();
-    bkl_enter();
     v4l2_thread = kthread_create("kvideod", v4l2_main);
-    bkl_exit();
     if (!v4l2_thread) {
         klog(KLOG_ERR, "v4l2", "kvideod: refused: no record or stack for it");
     }
