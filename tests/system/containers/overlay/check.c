@@ -63,7 +63,20 @@ static void absent(const char *name)
     require(lstat(name, &st) < 0 && errno == ENOENT, "name hidden");
 }
 
-static int disk;
+/* The type of the file system on the disk that has the layers, or NULL when
+ * they are on tmpfs. */
+static const char *disk;
+
+/** Mount the disk with the layers, as ext3 when it has a journal, which ext3
+ * alone asks for and ext2 does not write. */
+static void mount_disk(void)
+{
+    disk = "ext3";
+    if (mount("/dev/disk0", "/back", disk, 0, NULL) < 0) {
+        disk = "ext2";
+        require(mount("/dev/disk0", "/back", disk, 0, NULL) == 0, "mount backing disk");
+    }
+}
 
 /** Mount the writable view with its upper and work on the same file system. */
 static void mount_view(void)
@@ -118,10 +131,9 @@ static void prepare(void)
 {
     struct stat st;
 
-    disk = stat("/dev/disk0", &st) == 0;
     require(mkdir("/back", 0755) == 0 && mkdir("/merged", 0755) == 0, "make mount points");
-    if (disk) {
-        require(mount("/dev/disk0", "/back", "ext2", 0, NULL) == 0, "mount ext2 backing");
+    if (stat("/dev/disk0", &st) == 0) {
+        mount_disk();
     } else {
         require(mount("tmpfs", "/back", "tmpfs", 0, "size=2m") == 0, "mount tmpfs backing");
     }
@@ -374,8 +386,8 @@ static void names(void)
     absent("/merged/sub/other");
     require(umount("/merged") == 0, "unmount overlay");
     if (disk) {
-        require(umount("/back") == 0 && mount("/dev/disk0", "/back", "ext2", 0, NULL) == 0,
-                "remount ext2 backing");
+        require(umount("/back") == 0, "unmount backing disk");
+        mount_disk();
     }
     mount_view();
     absent("/merged/move");
@@ -398,7 +410,7 @@ static void pending_whiteout(void)
 
     make_file("/back/near/pending", "lower");
     require(setxattr("/back/upper", "trusted.overlay.rach2.whiteout", "pending", 7, 0) == 0,
-            "leave pending whiteout on ext2");
+            "leave pending whiteout on the disk");
     require(mount("overlay", "/merged", "overlay", MS_RDONLY, "lowerdir=/back/upper:/back/near") ==
                 0,
             "use a layer with a pending whiteout as a lower");
@@ -413,7 +425,7 @@ static void pending_whiteout(void)
     require(mkdir("/merged/pending", 0755) == 0, "replace a pending whiteout with a directory");
     require(rmdir("/merged/pending") == 0 && umount("/merged") == 0,
             "remove the replacement directory");
-    puts("overlay: pending whiteout recovered on ext2");
+    printf("overlay: pending whiteout recovered on %s\n", disk);
 }
 
 /** Run the layer, copy-up, and namespace checks, then stop the machine; or,
