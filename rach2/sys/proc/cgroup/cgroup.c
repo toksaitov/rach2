@@ -134,6 +134,11 @@ void cgroup_get(struct cgroup *group)
     }
 }
 
+int cgroup_get_live(struct cgroup *group)
+{
+    return group == &root || ref_get_live(&group->refs);
+}
+
 void cgroup_put(struct cgroup *group)
 {
     uint32_t flags;
@@ -161,7 +166,7 @@ static void state_drop(struct cgroup *group, unsigned int index)
 }
 
 /** Free a group that nothing refers to, its first `states` controllers'
- * states with it. With the big lock held. */
+ * states with it. */
 static void group_free(struct cgroup *group, unsigned int states)
 {
     while (states != 0) {
@@ -175,7 +180,8 @@ static void group_free(struct cgroup *group, unsigned int states)
 /** Free the groups whose last reference went, a grace period after they are
  * found, as Linux's css_release_work_fn and css_free_rwork_fn: each stops
  * counting as dying in those above it, and drops its reference to its
- * parent. */
+ * parent. The grace period covers a reader under the big lock too, which like
+ * one in a read section of RCU keeps what it found only until it sleeps. */
 static void dead_pass(void)
 {
     struct cgroup *group, *next, *above;
@@ -213,7 +219,8 @@ void cgroup_events_mark(struct cgroup *group)
     }
 }
 
-/** Tell the watchers of the groups noted so far, with the big lock held. */
+/** Tell the watchers of the groups noted so far, each kept by the reference
+ * it was noted with. */
 static void events_flush(void)
 {
     struct cgroup *group;
@@ -257,12 +264,12 @@ static int work_due(void *arg)
     return changed_groups != NULL || dead_groups != NULL;
 }
 
-/** The hierarchy's thread, which holds the big lock but while it sleeps, as
- * Linux's cgroup_destroy_wq and kernfs_notify's work. */
+/** The hierarchy's thread, as Linux's cgroup_destroy_wq and kernfs_notify's
+ * work. It runs without the big lock: a change it tells of has a reference to
+ * its group, and a group it frees has none left. */
 static void work_main(void)
 {
     arch_irq_enable();
-    bkl_enter();
     for (;;) {
         (void)wq_wait_event_idle(&work_wq, work_due, NULL);
         events_flush();
