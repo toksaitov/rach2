@@ -853,22 +853,41 @@ static uint32_t map_at(const struct map *map, uint32_t index, int *state)
     return 0;
 }
 
-/* A change: `how` of EXT2_MAP_ or, for the release, -1, of [`from`, `to`), and
- * what came of it. */
+/* A change of a file's blocks [`from`, `to`), and what came of it: `how` is one
+ * of EXT2_MAP_, EXT4_MAP_ZERO or one of these. */
+#define RELEASE  (-1)
+#define COLLAPSE 5 /* what is behind the range takes its place */
+#define INSERT   6 /* a hole as long as the range is put before it */
+
 struct change {
     int how, rc;
     uint32_t from, to;
     struct ext2_run run;
 };
 
+/** The block of the file that block `index` was before the move `c`, or END for
+ * none. */
+static uint32_t moved_from(const struct change *c, uint32_t index)
+{
+    uint32_t by = c->to - c->from;
+
+    if (c->rc != 0 || c->how < COLLAPSE || index < c->from) {
+        return index;
+    }
+    if (c->how == COLLAPSE) {
+        return index < END - by ? index + by : END;
+    }
+    return index < c->to ? END : index - by;
+}
+
 /** Judge block `index` after the change `c`, by the maps before and after. */
 static void change_at(const struct map *was, const struct map *is, const struct change *c,
                       uint32_t index)
 {
     int had, has;
-    uint32_t before = map_at(was, index, &had), after = map_at(is, index, &has);
+    uint32_t before = map_at(was, moved_from(c, index), &had), after = map_at(is, index, &has);
 
-    if (index - c->from < c->to - c->from) {
+    if (c->how < COLLAPSE && index - c->from < c->to - c->from) {
         if (c->how < 0 && (c->rc == 0 || has == EXT2_RUN_HOLE)) {
             before = 0;
             had = EXT2_RUN_HOLE;
@@ -877,9 +896,11 @@ static void change_at(const struct map *was, const struct map *is, const struct 
                 broken("a block is taken where the file had one");
             }
             before = (uint32_t)c->run.phys + (index - c->from);
-            had = c->how == EXT2_MAP_RESERVE ? EXT2_RUN_UNWRITTEN : 0;
+            had = c->how == EXT2_MAP_TAKE ? 0 : EXT2_RUN_UNWRITTEN;
         } else if (c->rc == 0 && c->how == EXT2_MAP_WRITTEN && had == EXT2_RUN_UNWRITTEN) {
             had = 0;
+        } else if (c->rc == 0 && c->how == EXT4_MAP_ZERO) {
+            had = EXT2_RUN_UNWRITTEN;
         }
     }
     if (before != after || had != has) {
@@ -888,7 +909,7 @@ static void change_at(const struct map *was, const struct map *is, const struct 
 }
 
 /** Judge the change `c` by the maps before and after it, at and around each end
- * of an extent and of the change. */
+ * of an extent, also where a move takes it, and of the change. */
 static void change_judge(const struct map *was, const struct map *is, const struct change *c)
 {
     const struct map *map = was;
@@ -902,6 +923,11 @@ static void change_judge(const struct map *was, const struct map *is, const stru
             change_at(was, is, c, at - 1);
             change_at(was, is, c, end - 1);
             change_at(was, is, c, end);
+            if (c->how >= COLLAPSE) {
+                change_at(was, is, c,
+                          c->how == INSERT ? end - 1 + (c->to - c->from)
+                                           : end - 1 - (c->to - c->from));
+            }
         }
     }
     change_at(was, is, c, c->from);
@@ -924,8 +950,8 @@ static void found_after(struct ext2_node *n, const struct map *is, uint32_t inde
     }
 }
 
-/** Make the change `c` of `n`, in a handle of its own but for a release, which
- * has its own ones, and set what came of it. */
+/** Make the change `c` of `n`, in a handle of its own but for a release and a
+ * move, which have their own ones, and set what came of it. */
 static void change_make(struct ext2_node *n, struct change *c)
 {
     struct ext2_tx t;
@@ -935,8 +961,15 @@ static void change_make(struct ext2_node *n, struct change *c)
         c->rc = ext2_unmap(em, n, c->from, c->to);
         return;
     }
+    if (c->how >= COLLAPSE) {
+        c->rc = ext4_extent_shift(em, n, c->how == COLLAPSE ? c->to : c->from, c->to - c->from,
+                                  c->how == COLLAPSE);
+        return;
+    }
     (void)ext2_tx_begin(em, &t, EXT2_MAP_ROOM + 2, 0);
-    c->rc = ext2_map(em, n, c->from, c->to - c->from, c->how, &c->run);
+    c->rc = c->how == EXT4_MAP_ZERO
+                ? ext4_extent_map(em, n, c->from, c->to - c->from, c->how, &c->run)
+                : ext2_map(em, n, c->from, c->to - c->from, c->how, &c->run);
     if (c->rc == 0 && (c->run.count == 0 || c->run.count > c->to - c->from)) {
         broken("a change of no block, or of more than were asked for");
     }
@@ -971,11 +1004,31 @@ static void whole_after(struct ext2_node *n, const struct map *was, const struct
     }
 }
 
+/** Have the file `n` as `fallocate` has it before the change `c`: one with a
+ * tree, and before a move long enough, with the range that a collapse takes out
+ * released. Whether the change may be made. */
+static int range_ready(struct ext2_node *n, const struct change *c)
+{
+    uint64_t bytes = (uint64_t)(c->to - c->from) * SIZE;
+
+    handles = 0;
+    if (!ext4_has_tree(em, n) || c->how == EXT4_MAP_ZERO) {
+        return ext4_has_tree(em, n);
+    }
+    if (c->from >= c->to || n->size > (uint64_t)END * SIZE) {
+        return 0;
+    }
+    if (n->size < bytes) {
+        ext2_node_size_set(n, bytes);
+    }
+    return c->how == INSERT || ext2_unmap(em, n, c->from, c->to) == 0;
+}
+
 /** Change a file as the input says, and judge it when it was whole. */
 static void change(void)
 {
     static struct map was;
-    uint32_t f = take() % POINTERS, op = take(), blocks;
+    uint32_t which = take(), f = which % POINTERS, op = take(), blocks;
     struct ext2_node *n;
     struct change c;
     int rc, whole;
@@ -985,11 +1038,16 @@ static void change(void)
         return;
     }
     ext2_node_lock(n);
-    whole = ext4_has_tree(em, n) && map_read(n->ino, &was);
-    c.how = (int)(op % 5) - 1;
+    c.how = which >= 0xC0 ? EXT4_MAP_ZERO + (int)(op % 3) : (int)(op % 5) - 1;
     c.from = number();
     c.to = c.from + number() % (op & 0x80 ? 200 : 6) + 1;
     c.to = c.to < c.from || (op & 0x40) ? END : c.to;
+    if (c.how >= EXT4_MAP_ZERO && !range_ready(n, &c)) {
+        ext2_node_unlock(n);
+        ext2_put(&volume, n);
+        return;
+    }
+    whole = ext4_has_tree(em, n) && map_read(n->ino, &was);
     blocks = n->blocks;
     if (op & 0x20) { /* with the last run of the file kept */
         (void)ext2_map_find(em, n, c.from, 1, &c.run);
@@ -998,7 +1056,8 @@ static void change(void)
     if (n->fenced) {
         broken("a change stopped half way, and the journal did not fail");
     }
-    if (c.rc != 0 && c.rc != -EIO && c.rc != -ENOSPC && c.rc != -EFBIG && c.rc != -EOPNOTSUPP) {
+    if (c.rc != 0 && c.rc != -EIO && c.rc != -ENOSPC && c.rc != -EFBIG && c.rc != -EOPNOTSUPP &&
+        (c.rc != -EINVAL || c.how != INSERT)) {
         broken("a change fails, for no damage and with room");
     }
     if (whole) {
