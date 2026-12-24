@@ -773,7 +773,8 @@ struct process {
     /* The memory policy set_mempolicy gave the thread (mm/mempolicy.c),
      * with a reference, or NULL for the default. A fork and a new thread
      * take the caller's (`fork_ids`), an exec keeps it, and the thread's
-     * end drops it (`mm_drop`). */
+     * end drops it (`mm_drop`). Changed under `task_lock`, which numa_maps
+     * takes to read another thread's. */
     struct vm_policy *mempolicy;
     /* rseq(2) (rseq.c): the address of the area the thread registered, 0
      * for none, its length and its signature; the events that abort a

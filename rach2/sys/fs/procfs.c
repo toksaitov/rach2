@@ -3321,6 +3321,7 @@ static int procfs_gen_numa_maps(struct procfs_text *t, process_t *p)
 {
     struct maps_names names;
     struct vm_policy *own;
+    uint32_t flags;
     int rc;
     struct mm *mm;
     const vma_t *r;
@@ -3335,7 +3336,9 @@ static int procfs_gen_numa_maps(struct procfs_text *t, process_t *p)
         maps_names_free(&names);
         return -EINTR;
     }
-    own = p->state != PROC_UNUSED ? vm_policy_get(p->mempolicy) : NULL;
+    flags = task_lock(p);
+    own = vm_policy_get(p->mempolicy);
+    task_unlock(p, flags);
     for (r = vm_first(&mm->vm); r; r = vm_next(r)) {
         const struct vm_policy *pol = mempolicy_at(r, r->start);
         int of_file = r->file || r->type == VM_CODE || r->type == VM_DATA;
@@ -14284,8 +14287,9 @@ static int procfs_plain_row(int kind)
  * the whole system by its row of `procfs_plain`, a /proc/sys file by
  * `sysctl_text_big`, a /sys file by `sysfs_text_big`, and a process's fdinfo,
  * which reads the object of another process's descriptor. The files of
- * /proc/net past the first, the swap areas, System V IPC and the devices'
- * files have their tables under it too. The other files of a process are
+ * /proc/net past the first, the swap areas, System V IPC and the sound
+ * devices' files have their tables under it too, and those of /proc/bus/input
+ * under a lock of their own. The other files of a process are
  * made with the process held, under its own locks, and the lock checker's
  * under the checker's.
  */
@@ -14301,6 +14305,7 @@ static int procfs_text_big(const struct vpath *vp)
     case VNODE_PROC_VERSION:
     case VNODE_PROC_LOCKDEP:
     case VNODE_PROC_LOCKDEP_STATS:
+    case VNODE_PROC_BUS_INPUT:
         return 0;
     case VNODE_PROC_SYS_FILE:
         return sysctl_text_big(vp->sysent);

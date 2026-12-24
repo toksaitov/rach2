@@ -965,9 +965,13 @@ struct mm *proc_set_mm(struct process *p, struct mm *mm)
 void mm_drop(struct process *p)
 {
     struct mm *mm = p->mm;
+    struct vm_policy *policy;
+    uint32_t flags = task_lock(p);
 
-    vm_policy_put(p->mempolicy);
+    policy = p->mempolicy;
     p->mempolicy = NULL;
+    task_unlock(p, flags);
+    vm_policy_put(policy);
     if (!mm) {
         return;
     }
