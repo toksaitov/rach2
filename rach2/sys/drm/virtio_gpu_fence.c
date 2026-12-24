@@ -205,7 +205,7 @@ static int32_t reset_write(fd_entry_t *e, const char __user *buf, uint32_t count
 }
 
 static const struct file_ops reset_ops = {NULL,        reset_write, NULL, NULL,
-                                          reset_close, NULL,        NULL, 0};
+                                          reset_close, NULL,        NULL, DEBUGFS_OPS_UNLOCKED};
 
 /** Hold the device's answers while the descriptor is open, as
  * `vgpu_answers_held` says; refused once the device has died. */
@@ -239,7 +239,8 @@ static void hold_close(fd_entry_t *e)
     drm_dev_put(&vg->drm);
 }
 
-static const struct file_ops hold_ops = {NULL, NULL, NULL, NULL, hold_close, NULL, NULL, 0};
+static const struct file_ops hold_ops = {NULL,       NULL, NULL, NULL,
+                                         hold_close, NULL, NULL, DEBUGFS_OPS_UNLOCKED};
 
 /** Append the decimal `n` and then `end` to the text at `buf`, of `cap`
  * bytes, whose length is `len`, as far as they go; the new length. */
