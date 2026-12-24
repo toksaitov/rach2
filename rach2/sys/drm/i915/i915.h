@@ -4750,8 +4750,9 @@ void i915_requests_cancel(struct drm_i915_private *i915);
  * Hang detection, reset and the error state (i915_hangcheck.c,
  * i915_reset.c, i915_gpu_error.c), after Linux 6.12's
  * gt/intel_engine_heartbeat.c, gt/intel_reset.c, gt/intel_ring_submission.c
- * and i915_gpu_error.c on Haswell. Every call is made under the big kernel
- * lock, in process context.
+ * and i915_gpu_error.c on Haswell. Every call is made in process context, and
+ * each that beats, resets or captures under the GEM lock, which
+ * `i915_hangcheck` takes itself.
  */
 
 /* Linux's heartbeat interval (CONFIG_DRM_I915_HEARTBEAT_INTERVAL), in ms. */
