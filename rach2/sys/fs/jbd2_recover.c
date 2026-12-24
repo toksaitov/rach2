@@ -521,7 +521,7 @@ struct replay {
     uint32_t length;
     uint8_t *head;             /* a copy of the descriptor being read */
     uint8_t *window;           /* blocks of the log read ahead */
-    uint32_t window_pages;     /* */
+    uint32_t window_pages;     /* its size, for kfree_pages */
     uint32_t window_most;      /* the blocks it has room for */
     uint32_t held_at, held;    /* the position and the count it holds */
     struct jbd2_table revokes; /* `block` is the transaction, from 0 */

@@ -177,7 +177,7 @@ struct jbd2_super {
     uint32_t start;     /* where it begins, or 0 */
     uint32_t error;     /* s_errno: why an earlier mount stopped the journal */
     uint32_t compat;    /* 0 in version 1, as the next */
-    uint32_t incompat;  /* */
+    uint32_t incompat;  /* JBD2_INCOMPAT_* */
     uint32_t seed;      /* the CRC-32C of the UUID, with checksums 2 and 3 */
     uint32_t tag_bytes; /* the bytes of a tag, a UUID after it not counted */
     uint32_t tail;      /* the bytes a checksum takes at the end of a block */
