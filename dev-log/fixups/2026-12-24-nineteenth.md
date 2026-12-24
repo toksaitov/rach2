@@ -7,9 +7,10 @@ It is not installed yet, and this head has not run on the LENOVO.
 ## Commits and digests
 
 * BASE is `1772d1a36`, the eighteenth install. Master is `767e3375c`, the same tree.
-* `8eb392dcc`, the head of `later/lock-out`, is the commit to install, by the manager's comment on #6966 at 20:51.
-* Its kernels, linked alone from the committed tree: x86-64 `d9b13848b15e32d185c3e2eff2ff77f4d4304607cd157fd8a9d490f0a6fda93d`, 5,089,136 bytes, and i686 `781c88fd7b4d3632deb597765164003d854ca2882bd0f3f1f107afc72dc48169`, 4,546,292 bytes.
-* Its system is built by #6966. The way back is `847qziigfndb8k3ja6cvigjm2wcjcysb` with kernel `b0e315086792`; the records for `undo` go to `/data/nixos/fixup-5abdd7f231-19/`.
+* `9efd40750`, the head of `later/lock-out`, is the commit to install.
+* Its kernels, linked alone from the committed tree: x86-64 `51cadebec94301e589e162612149bfddb244f297684c0cff81dea09d69abaf2c`, 5,089,136 bytes, and i686 `72159323650017d7076456a436576b4651d6e048cec96187f1e5b992c50d4c10`. They name `c24fe8b71689`, the last commit that changed their sources.
+* Its system: `/nix/store/z3c1raabk9dqpi1n2382h5nan0kqhl4d-nixos-system-rach2-27.05pre-git`. It differs from the eighteenth's in 24 paths, which require 95,672 KiB and 20,108 inodes; labwc and the RDP server were built again with the same files. The export is 25,803,352 bytes, SHA-256 `d3fa62eb9927b903d88b889092935ddb1547f796820fa6a9f981b4f9a31b9ef0`.
+* The way back is `847qziigfndb8k3ja6cvigjm2wcjcysb` with kernel `b0e315086792`; the records for `undo` go to `/data/nixos/fixup-5abdd7f231-19/`.
 
 ## The seventeenth and the eighteenth install
 
@@ -22,7 +23,7 @@ It is not installed yet, and this head has not run on the LENOVO.
 | System | `k5hvs62b` | `847qziig` |
 | Commits, and merges beside them | 38, 8 | 66, 23 |
 
-[release-system.md](../92-apps/release-system.md) has the whole digests, the exports and the walk of each installation in a guest. The journals, `seventeenth.md` and `eighteenth.md`, come with task 6899. By the manager's comments on #6899 at 10:53 and 12:08, no unit failed after either install.
+[release-system.md](../92-apps/release-system.md) has the whole digests, the exports and the walk of each installation in a guest. Their journals are [seventeenth.md](../94-big-lock/seventeenth.md) and [eighteenth.md](../94-big-lock/eighteenth.md). By the manager's comments on #6899 at 10:53 and 12:08, no unit failed after either install.
 
 * **The seventeenth** takes the mounts, the namespaces and the files of `/proc`, `/sys`, `/dev` and the control groups out of the big lock ([mounts.md](../94-big-lock/mounts.md), [proc-files.md](../94-big-lock/proc-files.md)).
 * **The eighteenth** does the same for the kernel's threads, the timers, `openat2` and the network's interfaces, and gives each processor its own lists of free pages ([kernel-threads.md](../94-big-lock/kernel-threads.md), [net-devices.md](../94-big-lock/net-devices.md), [page-lists.md](../94-big-lock/page-lists.md)).
@@ -49,7 +50,7 @@ The first three rows compare the seventeenth with `8fabc7a4a`, the last two the 
 
 ## Changes
 
-From the eighteenth to `8eb392dcc` there are 338 commits, and 133 merges that join their branches. The figure of races in the table is of those that were forced, once with the protection and once without. Where nothing else is said they ran on x86-64, i686 and the lock checker's kernel.
+From the eighteenth to `9efd40750` there are 340 commits, and 133 merges that join their branches. The figure of races in the table is of those that were forced, once with the protection and once without. Where nothing else is said they ran on x86-64, i686 and the lock checker's kernel.
 
 | Part | Card | Page | Races |
 |---|---|---|---|
@@ -77,7 +78,7 @@ From the eighteenth to `8eb392dcc` there are 338 commits, and 133 merges that jo
 
 #6956 brought the tests, the tools, the Readmes and the manual to it. In debugfs `bkl/` is gone, and `calls` and `profile` are what is left of it.
 
-**What it gave,** in guests: a start of the desktop took the lock 66,558 times at `cb4c4828b`, early in this work. At `d2eb39ca8`, just before the end, it took it 197 times, and now there is none. Under a shortage of memory with swap the lock had been held for 3.4 s of 4 (#6940). No start of a program was timed on the LENOVO with the whole of it.
+**What it gave,** in guests: a start of the desktop took the lock 66,558 times at `cb4c4828b`, early in this work. At `d2eb39ca8`, just before the end, it took it 197 times, and now there is none. Under a shortage of memory with swap the lock had been held for 3.4 s of 4 (#6940). The [record of the whole fix-up](2026-12-23-leftovers.md#what-a-user-meets) has the starts of programs on the LENOVO beside Linux's.
 
 ### What reaches a disk
 
@@ -90,7 +91,7 @@ The requests to the disk, by kind, place and length in order, were recorded on t
 * **FAT and exFAT** let a directory be removed while a program holds it, as on Linux. Its clusters go at the last close.
 * **A KRFFS root on a disk** keeps writers out before it is marked clean, and stays marked in use when a write does not end within 10 s, `c106b7a10` and `c0f38404d`. The bytes and their order are the same. An installed system does not start from one.
 
-## Older faults repaired
+## Faults repaired
 
 The installed eighteenth has these, by the pages and the comments of the cards. Forced means that the old code was seen to fail.
 
@@ -117,6 +118,7 @@ Programs that wait or stop:
 * **A request of an io_uring outlived its thread,** and its waiter stood for ever, `5289095f2`.
 * **`umount` or a remount was refused as busy for a file nobody had open,** `19c61ca8c`.
 * **The release of the graphics card could write through a map that was gone,** which stops the kernel, `8eb392dcc`: forced on the fake card alone.
+* **A read of a wired card's counts beside its unbind called address 0,** `c24fe8b71`: forced, the three kernels stop within 0.5 s without it, and with it none does in 200 rounds each ([net-devices.md](../94-big-lock/net-devices.md)). The eighteenth brought this one, with `3f5abbbb6`, and master `767e3375c` has it.
 
 Each page has the rest under its faults. Those of the new code that its readers found before the join are there too.
 
@@ -124,7 +126,8 @@ Each page has the rest under its faults. Those of the new code that its readers 
 
 In QEMU on the testing host, with the disks in memory, each once unless a line says otherwise.
 
-* **`8eb392dcc`:** the kernels for x86-64 and i686 link. The release of the graphics card beside a `GEM_CLOSE`, on the fake card: a page fault in the kernel without the repair, none with it, on the three kernels.
+* **`9efd40750`:** the kernels for x86-64, i686 and the lock checker link. The installation was walked whole by UEFI in a guest, from the eighteenth's system: `load` 4 s, `trial` 23 s, `commit` 106 s, `back` 23 s. `e2fsck` found nothing on either volume, and after `back` the slots, the menu, the profile, the record and `grub.cfg` were as before. The check that gives the graphics card to a small guest once and takes it back passes with the fake chip (loops s and d, #6966 and #6965).
+* **`8eb392dcc`:** the release of the graphics card beside a `GEM_CLOSE`, on the fake card: a page fault in the kernel without the repair, none with it, on the three kernels.
 * **`334f344b5`,** over which `8eb392dcc` changes `i915_handoff.c`, one Readme and three host tests:
   * `runtime` of ext2cut, x86-64: passes, 6,010 power cuts, 1,252 of them after each write.
   * The lock checker's kernel over the whole system: 0 reports. On x86-64 the installed desktop with a login, its usual programs, 15 types of file system, three KVM programs and a power off; on i686 the small system with a login on the console and over SSH, TinyCC, some 30 programs and the same types.
@@ -139,26 +142,30 @@ Second readers of the last part, by eye:
 |---|---|
 | The scheduler, the entries, the timers | loop m, no fault, #6961 |
 | `mm/`, `procfs.c`, `ahci.c` | loop s, no fault, #6962 |
-| The drivers | loop v, one fault, repaired in `8eb392dcc`; the reading goes on, #6963 |
+| The drivers | loop v, one fault, repaired in `8eb392dcc`, #6963 |
+| `netdev.c`, rtl8168, ath9k and the wireless stack, most files whole | loop m, one fault, repaired in `c24fe8b71`, #6967 |
+| The network calls and the network below them, but for `netconsole.c` and the packet programs' maps | loop a, no fault that stops the kernel, #6968 |
+| `ipc/` and `io/`, io_uring among them | loop v, no fault, #6969 |
 | The commits on the way to a disk | the manager and the chat, by the comments on #6934, #6944, #6947 and #6954 |
 
 ## Not checked, owed to the next end
 
 * The suites as a whole, `tests/run style` and the review by Codex. None ran, by the rule for a fix-up.
 * 125 of the 376 host tests. Loop d gives one pass of them two minutes and advises it before the trial (#6956 at 20:49).
-* **The trial of this head on the LENOVO.** KVM on an Intel processor and a real function given to a guest have run nowhere with this code. `trial.sh` above is for the first, [lenovo.sh](../94-big-lock/graphics/lenovo.sh) for the screen and the camera, and #6965 prepares the hand-over of the graphics card.
+* **The trial of this head on the LENOVO.** KVM on an Intel processor and a real function given to a guest have run nowhere with this code. `trial.sh` above is for the first, [lenovo.sh](../94-big-lock/graphics/lenovo.sh) for the screen and the camera, and `tests/assign/trial/trial.sh` for the hand-over of the graphics card.
 * A real stick, a real swap area on a disk that fails, and virtiofs, which is only compiled.
-* A second reader for the table of the disks, the overlay, FUSE, System V and io_uring.
+* A second reader for the table of the disks, the overlay and FUSE.
 * `mapped` of ext2cut on the eighteenth and on this head.
-* The 19 power cuts of the installation, by the owner's order, and `try` and `untry` with the values of the seventeenth, the eighteenth and this one.
+* The 19 power cuts of the installation, and `try` and `untry` with the values of the seventeenth, the eighteenth and this one.
 
 What the [sixteenth install](2026-12-24-sixteenth.md) owed is still owed.
 
 ## Found and not repaired here
 
-* **A guest on the testing host stopped twice on 23 December,** and nobody knows why, #6923. The hang of the kernel's own shell (#6960) does not explain it.
+* **A guest on the testing host stopped twice on 23 December,** and nobody knows why, #6923. Neither the hang of the kernel's own shell (#6960) nor the one at a power off that `b043fff30` repairs ([power-off-stop.md](../94-big-lock/power-off-stop.md)) explains it.
 * **A USB camera that streams over a bulk endpoint stops** at its start or after a few frames, on the kernels before too ([graphics.md](../94-big-lock/graphics.md)).
 * **After an unmount that answered 0 beside a program's long operation,** the disk is let go of only at the next change of the mounts. A `sync` asleep in a FUSE mount whose server is gone holds a plain `umount` of it for good ([places.md](../94-big-lock/places.md), Known corners).
 * **An unlink of the console's file in pstore beside a record of the log** can leave that boot's record garbled or empty (loop d, #6956 at 20:49).
 * **An append to a passthrough file of FUSE** goes to the size the server answers, where Linux takes the end of the file itself (#6948).
+* **By reading alone, none seen:** four places in the drivers (#6963), a record freed twice when a software radio of root's goes during its CONNECT (#6967), and an `epoll_wait` with a timeout of 0 that can answer 0 beside another thread (#6969).
 * **`sched_lock` is one lock for the run queues of all processors.** It is step 94-11 of the [plan](../94-big-lock/plan.md).

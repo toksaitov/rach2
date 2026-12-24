@@ -15,7 +15,7 @@ By the manager's comments on #6899 and #6929 at 07:52 and 07:53, both volumes we
 
 ## Changes
 
-The install has 30 commits, and 14 merges that join their branches. The journal, `dev-log/94-big-lock/fifteenth.md`, comes with task 6899.
+The install has 30 commits, and 14 merges that join their branches. The journal is [fifteenth.md](../94-big-lock/fifteenth.md).
 
 * **Attributes and memory** (`later/file-attributes-read`): a file's mode, owner, times and size change without the big lock on ext2, and the memory of a process is unmapped, protected and moved without it.
 * **One write for a block** (`later/newest-image-row`): a block that others waited for is written once, with its newest state. This changes what is written to a disk: fewer writes of the same bytes, in the same order of what a power cut may find.
@@ -65,7 +65,7 @@ A second reader read each part, by the comments of 24 December on #6899, #6897, 
 ## Not checked, owed to the next end
 
 * The suites as a whole, the whole host tests, `tests/run style` and the review by Codex. None ran, by the rule for a fix-up.
-* The 19 power cuts of the installation, by the owner's order.
+* The 19 power cuts of the installation.
 * `try` and `untry` with these values.
 
 What the [fourteenth install](2026-12-24-fourteenth.md) owed is still owed.

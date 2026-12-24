@@ -15,11 +15,11 @@ By the manager's comment on #6899 at 07:10, both volumes were clean after the in
 
 ## Changes
 
-The install has 53 commits, and 24 merges that join their branches. Of these, 13 and 5 came after the thirteenth, whose record has the others, and of its changes the wake for room only at a full queue, `c47c26293`, is taken back. The journal, `dev-log/94-big-lock/fourteenth.md`, comes with task 6899.
+The install has 53 commits, and 24 merges that join their branches. Of these, 13 and 5 came after the thirteenth, whose record has the others, and of its changes the wake for room only at a full queue, `c47c26293`, is taken back. The journal is [fourteenth.md](../94-big-lock/fourteenth.md).
 
 * **The bus** (`18bd2ac75`): a receive on a Unix socket wakes the sender for room each time again, and not only at a full queue.
 * **The record of a name** (`6db14d872`): an open of a device or of a file of `/sys` gives it back.
-* **Removals** (`later/removals-alone-read`): the removal of a name waits in the cache until an `fsync`, a free that needs it on the disk or the write-back. This changes what is written to a disk, and when: it writes later. After a power cut a removed file may be back, whole, for up to 35 s after its removal. The owner said yes to it at 05:38.
+* **Removals** (`later/removals-alone-read`): the removal of a name waits in the cache until an `fsync`, a free that needs it on the disk or the write-back. This changes what is written to a disk, and when: it writes later. After a power cut a removed file may be back, whole, for up to 35 s after its removal. It was approved at 05:38.
 * **Moves between volumes** (`later/move-between-volumes`): the removal of the source waits until the files its session put on another volume are on that one's medium. This writes earlier.
 * **`/sys`** (`later/sysfs-lists`): each directory has a list of its entries, and the answers of CPUID and the sizes of the cards' memory are kept from the start.
 * `28883a4b9` is a sentence of `nix/Readme.md` that gives the system a path of its own. Four commits put process files back to master's, or are tests and text.
@@ -58,7 +58,7 @@ A second reader read each part, by the comments of 24 December on #6899, #6897 a
 ## Not checked, owed to the next end
 
 * The suites as a whole, the whole host tests, `tests/run style` and the review by Codex. None ran, by the rule for a fix-up.
-* The 19 power cuts of the installation, by the owner's order.
+* The 19 power cuts of the installation.
 * `try` and `untry` with these values.
 
 What the [thirteenth install](2026-12-24-thirteenth.md) owed is still owed.

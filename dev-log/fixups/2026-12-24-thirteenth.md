@@ -18,7 +18,7 @@ By the manager's comment on #6899 at 05:46, both volumes were clean after the in
 The install has 40 commits, and 19 merges that join their branches:
 
 * **Files closed before a removal** (`later/twelfth-closed-bytes`): before the last name of a file goes, the files closed since the last such removal are written, each alone, and with more than eight of them the whole device. This is the one part that changes what is written to a disk, and when: it writes earlier.
-* **Overlays** (`later/overlay-join`): names, pages and listings of an overlay come from memory. In a guest a `stat` below one took 939 ns in place of 5,038, and the start of a program 43 us in place of 91 (`dev-log/94-big-lock/overlay.md`, which comes with task 6921).
+* **Overlays** (`later/overlay-join`): names, pages and listings of an overlay come from memory. In a guest a `stat` below one took 939 ns in place of 5,038, and the start of a program 43 us in place of 91 ([overlay.md](../94-big-lock/overlay.md)).
 * **Signals, ids and limits** (`later/signals`): their delivery and their calls take no big lock, on x86-64, on i686 and for i386 programs ([signals.md](../94-big-lock/signals.md)).
 * **Unix sockets** (`later/unix-calls`): a receive wakes the senders only when the queue was full.
 * **Netlink** (`later/net-join-ports`): a socket is made, bound, read, polled and closed without the big lock.
@@ -74,7 +74,7 @@ A second reader read each part, by the comments of 24 December on #6899, #6897, 
 ## Not checked, owed to the next end
 
 * The suites as a whole, the whole host tests, `tests/run style` and the review by Codex. None ran, by the rule for a fix-up.
-* The 19 power cuts of the installation, by the owner's order.
+* The 19 power cuts of the installation.
 * `try` and `untry` with these values.
 
 What the [twelfth install](2026-12-24-twelfth.md) owed is still owed.

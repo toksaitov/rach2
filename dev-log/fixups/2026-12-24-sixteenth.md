@@ -15,7 +15,7 @@ By the manager's comment on #6899 at 08:38, both volumes were clean after the in
 
 ## Changes
 
-The install has 14 commits, and 9 merges that join their branches. The journal, `dev-log/94-big-lock/sixteenth.md`, comes with task 6899. Nothing here changes what is written to a disk, or when.
+The install has 14 commits, and 9 merges that join their branches. The journal is [sixteenth.md](../94-big-lock/sixteenth.md). Nothing here changes what is written to a disk, or when.
 
 * **`msync`** (`later/mappings`, `f33b3454d`) runs without the big lock.
 * **Files in memory** (`later/memory-files`): `O_TMPFILE`, `linkat` by a descriptor, the bind and connect of a Unix socket by a path, and what inotify is told of a tmpfs's directories.
@@ -45,7 +45,7 @@ Loop s read each part as its second reader, by the comments of 24 December on #6
 ## Not checked, owed to the next end
 
 * The suites as a whole, the whole host tests, `tests/run style` and the review by Codex. None ran, by the rule for a fix-up.
-* The 19 power cuts of the installation, by the owner's order.
+* The 19 power cuts of the installation.
 * `try` and `untry` with these values.
 
 What the [fifteenth install](2026-12-24-fifteenth.md) owed is still owed.
