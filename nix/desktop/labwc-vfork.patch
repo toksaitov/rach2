@@ -2,10 +2,10 @@ Rach2's change to labwc 0.20.2: labwc starts a program with vfork() in place
 of fork(), for a key binding, a menu, its autostart, the session's primary
 client, a prompt, a pipe menu and its error window.
 
-A fork copies the page tables of all of labwc's memory. Rach2 does that in one
-hold of its big lock, so on a slow processor each press of a volume key, which
-starts pactl, interrupted the sound that played. A vfork child runs on labwc's
-memory, and nothing is copied; labwc waits until the program has replaced it.
+A fork copies the page tables of all of labwc's memory, and labwc, which draws
+the desktop, waits for that at each press of a volume key, which starts pactl.
+A vfork child runs on labwc's memory, and nothing is copied; labwc waits until
+the program has replaced it.
 
 The program gets what it got before: a session of its own, whose leader is a
 process between it and labwc that ends at once, so that the program is no child
