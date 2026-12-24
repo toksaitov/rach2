@@ -7,6 +7,9 @@
 #   virtio.c     -device virtio-vga-gl -display egl-headless
 #   camera.c     "rach2.vtest=1"; the USB camera through camera.sh
 #   chroot-exit.c nothing
+#   replug.c     "rach2.vtest=1" -device virtio-gpu-pci -device virtio-gpu-pci
+#   errstate.c   "rach2.i915fake" -device edu
+#   opens.c      "rach2.vkms rach2.vtest=1"
 #
 # "only=ROW,..." runs those rows alone. On a kernel of the lock checker built with
 # off.patch, "norace=NAME" switches off the locks whose names begin with NAME.

@@ -1,6 +1,6 @@
 # Graphics and the cameras without the big lock
 
-Task #6941, step 94-9.11 of [the plan](plan.md). The code is on `later/lock-out`, 65e71d3397, and not installed. It was written over the eighteenth system from 5877dfae50. The base of the figures here is 1772d1a360, and nobody else has read the code. Linux's lines are 6.18.67's.
+Task #6941, step 94-9.11 of [the plan](plan.md). The code is on `later/lock-out`, 65e71d3397, with [the last holds](#the-last-holds) at cfd1f417f3, and not installed. It was written over the eighteenth system from 5877dfae50. The base of the figures here is 1772d1a360, and nobody else has read the code. Linux's lines are 6.18.67's.
 
 * **A program that draws no longer takes the big lock.** In 5 s of a desktop with a terminal that draws, the calls on the graphics card took it 3,098 times and had it for 50 ms. Now they take it once, for 1 us.
 * **The graphics card's own threads do not take it at all.** The virtio GPU's thread and the two that finish the flips took it 3,622 times in the same 5 s, had it for 67 ms and waited 59 ms for it.
@@ -118,18 +118,46 @@ With the locks every row is 0 wrong, and the lock checker reports nothing. The l
 
 **A torn frame of the emulated camera is QEMU's.** Its USB redirection drops packets when its queue is full. One came on i686, and one of 659 on the base.
 
+## The last holds
+
+Once `/dev`, `/sys`, debugfs and the making of a thread had locks of their own, the holds that the graphics and the cameras took for them could go. The code is cfd1f417f3 on `later/lock-out`.
+
+| 1,000 opens of | Holds at 10c272d229 | Now |
+|---|---:|---:|
+| `/dev/dri/card0`, vkms | 1,000 | 0 |
+| `/dev/dri/card1`, vgem | 1,000 | 0 |
+| `/dev/dri/renderD129`, vgem | 1,000 | 0 |
+| `/dev/video0`, the test camera | 1,000 | 0 |
+
+A node says that its open needs no big lock by `FILE_OPS_OPENS_UNLOCKED` (`rach2/sys/fs/file.h`). The nodes of i915's AUX channels have the mark too. The mark goes with the lock, in #6944.
+
+What changed beside the holds:
+
+* `drm_sysfs_lock` orders the making and the removal of a card's entries in `/sys`.
+* A virtio GPU sends its uevent `bind` before a loss of the device can unplug it. The big lock had kept the two apart.
+* A camera's uevents go by the path kept in its record. The USB interface may leave `/sys` in the middle of one, and the uevent then had no `SUBSYSTEM`.
+* An AUX channel's record is filled before its node is registered. An open between the two got `ENODEV`.
+* **i915's kept error state could be freed under its reader.** A write to `i915_error_state` in debugfs freed it at once, also while an open of that file or a read of `/sys/class/drm/card0/error` still made its text from it. Its readers are counted now. The fault was found by reading. [errstate.c](graphics/errstate.c) on the fake i915 did not force it in 10 s on the old kernel.
+
+[replug.c](graphics/replug.c) unbinds and binds two virtio GPUs beside readers of `/sys/class/drm`, opens of `/dev/dri` and pulls of the test camera, for 12 s:
+
+| | Cycles | With `bind`, `unbind`, `add` and `remove` | Pulls of the camera | Failures |
+|---|---:|---:|---:|---:|
+| x86-64 | 160 | 160 | 2,702 | 0 |
+| i686 | 166 | 166 | 2,926 | 0 |
+| x86-64 with the lock checker | 162 | 162 | 2,912 | 0, no report |
+
+The rows `role` and `lease` of [core.c](graphics/core.c) and all rows of [camera.c](graphics/camera.c), with the test camera and with the USB camera, passed on the same three kernels. [errstate.c](graphics/errstate.c) passed on the three before the last merge, which changed nothing it runs.
+
 ## What still takes the lock
 
 | Place | Whose |
 |---|---|
-| an open of any node of `/dev`, the one inside `CREATE_LEASE` among them; the making and removal of a card's and a camera's nodes, their entries in `/sys` and their events | the device tree, #6944 |
-| a USB keyboard or mouse that comes or goes, and the sync of their entries in `/sys` | #6944 |
-| the console's blank timer when a master gives the screen back | #6944 |
-| the start of a driver's thread, for the list of processes | #6944 |
-| a virtio GPU's set-up, its stop and its unplug, for the transport and the nodes | #6944 |
-| the call of `/dev/udmabuf`, and a read of a debugfs text whose maker needs it | #6944 |
+| a write of a connector's `status` in `/sys`, and of `bind` and `unbind` of i915 | `/sys`, #6944 |
 | i915's list with the memory notifier (`i915_gem_userptr_release`) | #6942 |
 | the maps of the shared-memory transport (`vs_map_pages`, `vs_map_free`) and its thread, but while it answers completions | KVM, #6942 |
+
+**The `status` of a connector must not get the mark `SYSFS_STORE_FREE` as it is.** The removal of a marked entry waits for its writes. The hand-over of the Intel card to a virtual machine removes the entries with the mode lock held, and the write waits for that lock in its step for the console (`drm_client_dev_hotplug`). The two would wait for each other. Whoever ends the big lock has to let the write give up once the device is unplugged, as the reads do (`drm_modeset_lock_plugged`).
 
 ## Not checked
 
