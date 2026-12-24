@@ -940,9 +940,8 @@ static void timerfd_close(fd_entry_t *e)
 /* Every operation runs under the timers' lock and the wait queue's, as Linux's
  * timerfd_read and timerfd_release take only ctx->wqh.lock
  * (fs/timerfd.c:235-247, 265-322). */
-static const struct file_ops timerfd_ops = {
-    timerfd_read,  NULL, timerfd_poll, NULL,
-    timerfd_close, NULL, NULL,         FILE_OPS_UNLOCKED | FILE_OPS_POLL_UNLOCKED};
+static const struct file_ops timerfd_ops = {timerfd_read,  NULL, timerfd_poll, NULL,
+                                            timerfd_close, NULL, NULL,         0};
 
 /** The timer of the caller's descriptor `fd`, which the call holds to its end
  * (`fd_get`), or NULL with -EBADF in `*err` when `fd` is not open and -EINVAL

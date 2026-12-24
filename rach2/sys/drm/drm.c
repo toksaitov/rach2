@@ -919,16 +919,8 @@ static int32_t drm_node_mmap(fd_entry_t *e, struct vma *vma)
     return drm_gem_mmap((struct drm_file *)e->priv, vma);
 }
 
-static const struct file_ops drm_fops = {drm_read,
-                                         NULL,
-                                         drm_poll,
-                                         drm_node_ioctl,
-                                         drm_node_close,
-                                         drm_node_mmap,
-                                         NULL,
-                                         FILE_OPS_UNLOCKED | FILE_OPS_POLL_UNLOCKED |
-                                             FILE_OPS_MMAP_UNLOCKED | FILE_OPS_ENDS_UNLOCKED |
-                                             FILE_OPS_OPENS_UNLOCKED};
+static const struct file_ops drm_fops = {drm_read,       NULL,          drm_poll, drm_node_ioctl,
+                                         drm_node_close, drm_node_mmap, NULL,     0};
 
 /** Whether the held descriptor belongs to this DRM core's node operations. */
 int drm_is_file(const fd_entry_t *entry)

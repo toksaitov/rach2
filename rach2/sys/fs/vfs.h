@@ -228,6 +228,15 @@ struct vfs_cachestat;
  * working directories, process roots and covering mounts keep theirs for as
  * long as they refer to it. For a type with empty `hold` and `put` the
  * pointers may be NULL.
+ *
+ * `lookup`, `read`, `readdir`, `readlink`, `getattr`, `path`, `open`,
+ * `release`, `hold`, `put` and `statfs` run beside any other call with no lock
+ * of the caller's but where they say so, each taking the locks of what it
+ * reads. A change of a file or of a name runs under the locks of its nodes
+ * (`lock_node`), or on a type without them under the mount's namespace lock,
+ * and such a type keeps it from its own readers itself; the synthetic types
+ * have locks of their own for it. `getattr` and `walk_attrs` give the mode, the
+ * owner and the group as one change left them, whatever runs beside them.
  */
 struct vfs_ops {
     /* One name in one directory, `..` included; `dir` NULL is the mount
@@ -431,8 +440,8 @@ struct vfs_ops {
      * the node's lock is let go around a fault on the writer's buffer. A fault
      * on a mapping of a file takes that file's node lock and never a write
      * lock, so a writer that holds one may fault. The holder takes it again by
-     * depth. A type that sets `writes_unlocked` has it. NULL for any other
-     * type, whose description lock and namespace lock order its writes. */
+     * depth. NULL for a type whose writes the description's lock and the
+     * namespace lock keep in order. */
     void (*lock_write)(struct vfs_mount *mnt, void *node);
     void (*unlock_write)(struct vfs_mount *mnt, void *node);
     /* renameat2(2) with VFS_RENAME_EXCHANGE, which swaps the names
@@ -566,9 +575,8 @@ struct vfs_ops {
      * keep for as long as no table of /proc, /sys or /dev changes
      * (`vfs_tables_still`); VFS_NAME_ONCE with one it may not keep; -ENOENT; or
      * -EAGAIN for a name that `lookup_rest` must take, a place with a mount on
-     * it in /dev among them. Called without that lock, which it takes only for
-     * a table that has no lock of its own, and may sleep. NULL for any other
-     * type. */
+     * it in /dev among them. Called with no lock, and may sleep. NULL for any
+     * other type. */
     int (*lookup_name)(struct vfs_mount *mnt, void *dir, const char *name, void **node);
     /* Put on the medium every file named or closed on the mount so far that it
      * may lack, with its bytes and its path, before a removal on another
@@ -661,30 +669,6 @@ struct vfs_type {
      * changes, so that a slow request for one file stops only that file's
      * users. */
     int file_locked;
-    /* Nonzero for a type whose `lookup`, `read`, `readdir`, `readlink`,
-     * `getattr`, `path`, `open`, `release`, `hold` and `put` run without the
-     * big lock on a node the caller holds, and whose `statfs` runs without
-     * it, each taking the lock itself for a step that needs it, as Linux's
-     * ext2 reads under the inode's own lock alone; the file calls and statfs
-     * then run without it on the type's regular files, directories and links,
-     * and a walk looks a name up for the first time without it. A type that
-     * sets it sets `name_cache` or has `lookup_rcu`. One that does not set
-     * `file_locked` makes its changes under the mount's namespace lock and
-     * keeps them from its own readers itself. */
-    int reads_unlocked;
-    /* Nonzero for a type whose `write`, `truncate`, `fallocate`, `fsync`
-     * and `fdatasync` of a regular file, and whose `setattr` of any file, run
-     * without the big lock under the file's own lock (`lock_node`), or on a
-     * type without `file_locked` the mount's namespace lock, as Linux's
-     * ext2 writes under the inode's `i_rwsem`, each taking the big lock itself
-     * for a step that needs it, and whose operations that change a name run
-     * so too; write, pwrite64, writev, truncate, ftruncate,
-     * fallocate, fsync and fdatasync then run without it on the type's regular
-     * files, and the calls that change attributes or names on all its files.
-     * Its `getattr` and `walk_attrs` give the mode, the owner and the group as
-     * one change left them, whatever runs beside them. A type that sets it sets
-     * `reads_unlocked`. */
-    int writes_unlocked;
     /* Nonzero for a type whose directory cursor is a byte of the directory,
      * which its `readdir` moves to the next record's start when a seek or a
      * change of the directory leaves it elsewhere: lseek(2) takes any place
@@ -699,15 +683,6 @@ struct vfs_type {
      * or NULL for a bare one: 0 or -EINVAL, which fsconfig(2) answers at
      * once. NULL for a type that judges its options at the mount alone. */
     int (*option)(const char *key, const char *value);
-    /* Nonzero for a type whose `release` and `put` run without the big lock,
-     * each taking it itself for a step that needs it, as the last hold on an
-     * ext2 file with no name does. A close of a descriptor on the type, or on
-     * a node of it, then takes the lock only there. A type that sets
-     * `reads_unlocked` sets it. VFS_ENDS_MOUNTS for a type whose `mount`,
-     * `prepare_unmount`, `shutdown` and `unmount` run without it too: what its
-     * mounts share has a lock of its own. */
-    int ends_unlocked;
-#define VFS_ENDS_MOUNTS 2
     /* Nonzero for a type whose `read` and `write` move the bytes of a
      * buffer in the caller's memory by the copies of usercopy.h
      * (`copy_to_buffer`), or hand it on to another type's through
@@ -1532,12 +1507,6 @@ int vfs_mount_gone(const struct vfs_mount *mnt);
  * from, or `m` itself. A file is the same file by its inode number on the
  * base mount through every mount that shows it. */
 const struct vfs_mount *vfs_mount_base(const struct vfs_mount *m);
-
-/** Whether the attributes of a held node of `m`, its permission and the
- * target of a link are read with neither the big lock nor the mount's
- * namespace lock: on a type that sets `reads_unlocked` or has `lookup_rcu`,
- * the two that `vfs_resolve_cached` ends on. */
-int vfs_attrs_unlocked(const struct vfs_mount *m);
 
 /** The flags of the mount `m` alone, Linux's `mnt_flags`: a bind's own, or
  * a base's with VFS_MS_RDONLY from its `mnt_rdonly`, not from its file

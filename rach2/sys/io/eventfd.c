@@ -283,9 +283,8 @@ static void eventfd_close(fd_entry_t *e)
  * Linux's eventfd_read, eventfd_write and eventfd_release take only
  * ctx->wqh.lock (fs/eventfd.c:109-116, 214-280): a write that ends another
  * thread's epoll wait takes no lock of the whole kernel. */
-static const struct file_ops eventfd_ops = {
-    eventfd_read,  eventfd_write, eventfd_poll, NULL,
-    eventfd_close, NULL,          NULL,         FILE_OPS_UNLOCKED | FILE_OPS_POLL_UNLOCKED};
+static const struct file_ops eventfd_ops = {eventfd_read,  eventfd_write, eventfd_poll, NULL,
+                                            eventfd_close, NULL,          NULL,         0};
 
 /** A new eventfd with the counter `count` and the flags `flags`, and a
  * descriptor of the caller's on it: the descriptor, -EINVAL for another

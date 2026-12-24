@@ -1316,9 +1316,8 @@ static void ptm_close(fd_entry_t *e)
     }
 }
 
-static const struct file_ops ptm_ops = {
-    ptm_read,  ptm_write, ptm_poll, ptm_ioctl,
-    ptm_close, NULL,      NULL,     FILE_OPS_UNLOCKED | FILE_OPS_POLL_UNLOCKED};
+static const struct file_ops ptm_ops = {ptm_read,  ptm_write, ptm_poll, ptm_ioctl,
+                                        ptm_close, NULL,      NULL,     0};
 
 /* the slave end */
 
@@ -1673,11 +1672,8 @@ static void pts_close(fd_entry_t *e)
     mutex_unlock(&tty_mutex);
 }
 
-static const struct file_ops pts_ops = {
-    pts_read,  pts_write,
-    pts_poll,  NULL,
-    pts_close, NULL,
-    NULL,      FILE_OPS_UNLOCKED | FILE_OPS_POLL_UNLOCKED | FILE_OPS_OPENS_UNLOCKED};
+static const struct file_ops pts_ops = {pts_read,  pts_write, pts_poll, NULL,
+                                        pts_close, NULL,      NULL,     0};
 
 /* open paths */
 

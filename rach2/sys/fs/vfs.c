@@ -640,13 +640,6 @@ const struct vfs_mount *vfs_mount_base(const struct vfs_mount *m)
     return of ? of : m;
 }
 
-int vfs_attrs_unlocked(const struct vfs_mount *m)
-{
-    const struct vfs_type *t = vfs_mount_base(m)->type;
-
-    return t->reads_unlocked || t->ops->lookup_rcu != NULL;
-}
-
 void vfs_mount_watches(const struct vfs_mount *m, int delta)
 {
     uint32_t flags = spin_lock_irqsave(&mount_table_lock);
@@ -8788,17 +8781,16 @@ static int sysfs_option(const char *key, const char *value)
 
 /* /dev's type, by Linux's name for it, which the mount tables show: systemd
  * reads it there to judge whether udev's events will come. */
-const struct vfs_type vfs_devfs_type = {"devtmpfs", devfs_mount,     &devfs_vops,     1, 1, 0, 0, 0,
-                                        0,          VFS_DIRECT_NONE, devtmpfs_option, 1, 0};
-const struct vfs_type vfs_devpts_type = {"devpts", devpts_mount,    &devfs_vops,   1, 0, 0, 0, 0,
-                                         0,        VFS_DIRECT_NONE, devpts_option, 1, 0};
-const struct vfs_type vfs_procfs_type = {"proc", procfs_mount,    &procfs_vops, 1, 1, 0, 0, 0,
-                                         0,      VFS_DIRECT_NONE, proc_option,  1, 0};
-const struct vfs_type vfs_sysfs_type = {"sysfs", sysfs_mount,     &sysfs_vops,  1, 1, 0, 0, 0,
-                                        0,       VFS_DIRECT_NONE, sysfs_option, 1, 0};
+const struct vfs_type vfs_devfs_type = {"devtmpfs", devfs_mount,     &devfs_vops,     1, 1, 0,
+                                        0,          VFS_DIRECT_NONE, devtmpfs_option, 0};
+const struct vfs_type vfs_devpts_type = {"devpts", devpts_mount,    &devfs_vops,   1, 0, 0,
+                                         0,        VFS_DIRECT_NONE, devpts_option, 0};
+const struct vfs_type vfs_procfs_type = {"proc", procfs_mount,    &procfs_vops, 1, 1, 0,
+                                         0,      VFS_DIRECT_NONE, proc_option,  0};
+const struct vfs_type vfs_sysfs_type = {"sysfs", sysfs_mount,     &sysfs_vops,  1, 1, 0,
+                                        0,       VFS_DIRECT_NONE, sysfs_option, 0};
 const struct vfs_type vfs_debugfs_type = {
-    "debugfs", debugfs_mount, &debugfs_vops, 1, 0, 0, 1, 1, 0, VFS_DIRECT_NONE, 0, VFS_ENDS_MOUNTS,
-    0};
+    "debugfs", debugfs_mount, &debugfs_vops, 1, 0, 0, 0, VFS_DIRECT_NONE, 0, 0};
 
 const struct vpath *vfs_synth_vpath(struct vfs_mount *mnt, void *node)
 {

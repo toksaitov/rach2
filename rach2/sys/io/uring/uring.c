@@ -280,9 +280,8 @@ static void uring_close(fd_entry_t *e)
     uring_put(ring);
 }
 
-static const struct file_ops uring_ops = {
-    NULL,        NULL,       uring_poll, NULL,
-    uring_close, uring_mmap, NULL,       FILE_OPS_UNLOCKED | FILE_OPS_MMAP_UNLOCKED};
+static const struct file_ops uring_ops = {NULL,        NULL,       uring_poll, NULL,
+                                          uring_close, uring_mmap, NULL,       0};
 
 /** Round a nonzero, bounded queue size to a power of two. */
 static uint32_t queue_size(uint32_t n)

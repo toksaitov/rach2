@@ -361,10 +361,8 @@ static void map_close(fd_entry_t *e)
     }
 }
 
-static const struct file_ops prog_ops = {NULL,       NULL, NULL, NULL,
-                                         prog_close, NULL, NULL, FILE_OPS_UNLOCKED};
-static const struct file_ops map_ops = {NULL,      NULL, NULL, NULL,
-                                        map_close, NULL, NULL, FILE_OPS_UNLOCKED};
+static const struct file_ops prog_ops = {NULL, NULL, NULL, NULL, prog_close, NULL, NULL, 0};
+static const struct file_ops map_ops = {NULL, NULL, NULL, NULL, map_close, NULL, NULL, 0};
 
 /** Open a new descriptor of `object`, a program or a map whose operations
  * are `ops`, for the caller, read-write and close-on-exec as Linux's

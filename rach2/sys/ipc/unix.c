@@ -321,7 +321,7 @@ static void unix_close(fd_entry_t *e);
 static int full_wake(struct wq_waiter *w, uint32_t kinds, unsigned int nest, uint64_t *cpus);
 
 static const struct file_ops unix_ops = {unix_read,  unix_write, unix_poll, unix_ioctl,
-                                         unix_close, NULL,       NULL,      FILE_OPS_UNLOCKED};
+                                         unix_close, NULL,       NULL,      0};
 
 /* Order: bindlock or iolock, the lock of one bucket, state_lock (two by
  * address), queue_lock, flight_lock, wait queues. No spinlock spans a user

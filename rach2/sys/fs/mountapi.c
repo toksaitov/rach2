@@ -207,7 +207,7 @@ static void context_close(fd_entry_t *e)
 }
 
 static const struct file_ops context_ops = {context_read,  NULL, NULL, NULL,
-                                            context_close, NULL, NULL, FILE_OPS_UNLOCKED};
+                                            context_close, NULL, NULL, 0};
 
 /** A context of the type `type`, waiting in `phase`; NULL when the heap has
  * no room. */
