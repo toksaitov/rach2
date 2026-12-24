@@ -32,8 +32,8 @@ struct sock_fprog_k;
 
 /* What bpf(2) gives an eBPF filter (devbpf.h): its answer on a datagram,
  * as `sock_filter_run` gives it; one more socket that shares it, which an
- * interrupt may add; and the end of a socket's share, which frees the
- * filter and drops its reference to the program with the last. */
+ * interrupt may add; and the end of a socket's share, in any context, which
+ * frees the filter and drops its reference to the program with the last. */
 struct sock_filter_ops {
     uint32_t (*run)(const struct sock_fprog_k *f, const struct sock_filter_pkt *pkt);
     void (*hold)(struct sock_fprog_k *f);
@@ -41,12 +41,13 @@ struct sock_filter_ops {
 };
 
 /* A filter, from the heap: an eBPF program, `ebpf` with its `ops`, shared
- * by `shares` sockets, or with `ops` NULL a checked classic one of a socket
- * of its own, `len` instructions in `insns`. */
+ * by `shares` sockets, an atomic count (refcount.h), or with `ops` NULL a
+ * checked classic one of a socket of its own, `len` instructions in
+ * `insns`. */
 struct sock_fprog_k {
     const struct sock_filter_ops *ops;
     void *ebpf;
-    uint32_t shares;
+    volatile unsigned int shares;
     uint32_t len;
     struct sock_filter_insn insns[1];
 };

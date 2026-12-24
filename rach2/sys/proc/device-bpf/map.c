@@ -6,6 +6,7 @@
 
 #include "../../lib/kerrno.h"
 #include "../../lib/kstring.h"
+#include "../../lib/refcount.h"
 #include "../../lib/spinlock.h"
 #include "../../mm/kheap.h"
 
@@ -180,7 +181,7 @@ static struct devbpf_prefix **prefix_place(struct devbpf_map *map, uint32_t bits
  * the node it meets when neither is a prefix of the other. Returns the node
  * left over for the caller to free: `node` itself when its prefix was
  * there, whose value is then replaced, else `join` when it was not needed,
- * else NULL. Under `devbpf_lock` or the big lock.
+ * else NULL. Under `devbpf_lock`.
  */
 static struct devbpf_prefix *prefix_put(struct devbpf_map *map, struct devbpf_prefix *node,
                                         struct devbpf_prefix *join)
@@ -223,7 +224,8 @@ static int update_allowed(uint32_t flags, int present)
 }
 
 /** `devbpf_map_set` of a trie. The two nodes it may need are made first, so
- * that the trie changes in one step. */
+ * that the look at the prefix and the change are one hold of the lock, as
+ * Linux's trie_update_elem has them. */
 static int prefix_set(struct devbpf_map *map, const uint8_t *key, const void *value, uint32_t flags)
 {
     struct devbpf_prefix **at, *node, *join, *left;
@@ -234,15 +236,6 @@ static int prefix_set(struct devbpf_map *map, const uint8_t *key, const void *va
     if (bits > (map->key_size - 4u) * 8u) {
         return -EINVAL;
     }
-    at = prefix_place(map, bits, key + 4, &shared);
-    present = *at && (*at)->bits == bits && shared == bits && !(*at)->joins;
-    rc = update_allowed(flags, present);
-    if (rc) {
-        return rc;
-    }
-    if (!present && map->count >= map->max_entries) {
-        return -ENOSPC;
-    }
     node = prefix_make(map, bits, key + 4, value);
     join = prefix_make(map, 0, key + 4, NULL);
     if (!node || !join) {
@@ -251,37 +244,42 @@ static int prefix_set(struct devbpf_map *map, const uint8_t *key, const void *va
         return -ENOMEM;
     }
     irq = devbpf_lock();
-    left = prefix_put(map, node, join);
+    at = prefix_place(map, bits, key + 4, &shared);
+    present = *at && (*at)->bits == bits && shared == bits && !(*at)->joins;
+    rc = update_allowed(flags, present);
+    if (rc == 0 && !present && map->count >= map->max_entries) {
+        rc = -ENOSPC;
+    }
+    left = rc ? node : prefix_put(map, node, join);
     devbpf_unlock(irq);
     if (left == node) {
         kfree(join);
     }
     kfree(left);
-    return 0;
+    return rc;
 }
 
 /** `devbpf_map_set` of a hash: a key it has takes the new value, and a new
- * key the entry after the last. */
+ * key the entry after the last. The search and the change are one hold of the
+ * lock, as Linux's htab_map_update_elem has them under its bucket's. */
 static int hash_set(struct devbpf_map *map, const uint8_t *key, const void *value, uint32_t flags)
 {
+    uint32_t irq = devbpf_lock();
     uint8_t *at = hash_entry(map, key);
-    uint32_t irq;
     int rc = update_allowed(flags, at != NULL);
 
-    if (rc) {
-        return rc;
+    if (rc == 0 && !at && map->count >= map->max_entries) {
+        rc = -E2BIG;
     }
-    if (!at && map->count >= map->max_entries) {
-        return -E2BIG;
-    }
-    irq = devbpf_lock();
-    if (!at) {
+    if (rc == 0 && !at) {
         at = map->values + map->count++ * map->stride;
         k_memcpy(at, key, map->key_size);
     }
-    k_memcpy(at + map->key_room, value, map->value_size);
+    if (rc == 0) {
+        k_memcpy(at + map->key_room, value, map->value_size);
+    }
     devbpf_unlock(irq);
-    return 0;
+    return rc;
 }
 
 int devbpf_map_set(struct devbpf_map *map, const void *key, const void *value, uint32_t flags)
@@ -318,15 +316,14 @@ int devbpf_map_delete(struct devbpf_map *map, const void *key)
     if (map->type != DEVBPF_MAP_HASH) {
         return map->type == DEVBPF_MAP_ARRAY ? -EINVAL : -EOPNOTSUPP;
     }
-    at = hash_entry(map, key);
-    if (!at) {
-        return -ENOENT;
-    }
     irq = devbpf_lock();
-    map->count--;
-    k_memmove(at, map->values + map->count * map->stride, map->stride);
+    at = hash_entry(map, key);
+    if (at) {
+        map->count--;
+        k_memmove(at, map->values + map->count * map->stride, map->stride);
+    }
     devbpf_unlock(irq);
-    return 0;
+    return at ? 0 : -ENOENT;
 }
 
 /** Whether a map of `type` may have a key of `key_size` bytes and be made
@@ -401,7 +398,7 @@ static void prefix_free_all(struct devbpf_map *map)
 
 void devbpf_map_put(struct devbpf_map *map)
 {
-    if (--map->refs != 0) {
+    if (!ref_put(&map->refs)) {
         return;
     }
     prefix_free_all(map);

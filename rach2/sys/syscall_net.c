@@ -4227,18 +4227,6 @@ static int32_t raw_option_get(struct socket *sock, int optname, uint8_t *out)
 }
 
 /**
- * Whether the option `optname` of `level` reaches what the big lock guards: the
- * eBPF program of a descriptor, which SO_ATTACH_BPF takes a reference to
- * (`devbpf_sock_filter`). The others are words of the socket and of its
- * connection, which the call that has the socket reads and sets, or are found
- * and changed in a bracket: an interface, a filter, a group and an address.
- */
-static int option_needs_big(int level, int optname)
-{
-    return level == SOL_SOCKET && optname == SO_ATTACH_BPF;
-}
-
-/**
  * setsockopt(2) on `sock`, which the caller has (`socket_lock`), as
  * `do_setsockopt` says, with `val` the caller's int, or byte at SOL_IP.
  */
@@ -4312,7 +4300,7 @@ static int32_t do_setsockopt(fd_entry_t *entry, int level, int optname, uintptr_
 {
     struct socket *sock;
     int32_t rc;
-    int val = 0, big = option_needs_big(level, optname);
+    int val = 0;
 
     if (!entry || entry->type != FD_TYPE_SOCKET || !entry->sock) {
         return not_a_socket(entry);
@@ -4335,13 +4323,7 @@ static int32_t do_setsockopt(fd_entry_t *entry, int level, int optname, uintptr_
         val = byte;
     }
     socket_lock(sock);
-    if (big) {
-        bkl_enter();
-    }
     rc = sock_option_set(sock, level, optname, optval_ptr, optlen, val);
-    if (big) {
-        bkl_exit();
-    }
     socket_unlock(sock);
     return rc;
 }
@@ -4465,7 +4447,6 @@ static int32_t do_getsockopt(fd_entry_t *entry, int level, int optname, uintptr_
 {
     struct socket *sock;
     int32_t len, r;
-    int big = option_needs_big(level, optname);
 
     if (!entry || entry->type != FD_TYPE_SOCKET || !entry->sock) {
         return not_a_socket(entry);
@@ -4478,13 +4459,7 @@ static int32_t do_getsockopt(fd_entry_t *entry, int level, int optname, uintptr_
         return -EINVAL;
     }
     socket_lock(sock);
-    if (big) {
-        bkl_enter();
-    }
     r = sock_option_get(sock, level, optname, optval_ptr, optlen_ptr, len);
-    if (big) {
-        bkl_exit();
-    }
     socket_unlock(sock);
     return r;
 }
