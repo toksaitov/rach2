@@ -2760,7 +2760,7 @@ make_data() { # make_data N START
         say "/dev/disk$1p6 has its file system already"
         return 0
     fi
-    say "making the data partition's file system, ${data_type:-ext2}, on /dev/disk$1p6"
+    say "making the data partition's file system on /dev/disk$1p6, ${data_type:-ext2}"
     mke2fs -q -t "${data_type:-ext2}" -T huge -L "Rach2 data" "/dev/disk$1p6" ||
         die "the data partition's file system was not made on /dev/disk$1p6"
 }
