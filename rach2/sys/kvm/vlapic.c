@@ -1712,10 +1712,10 @@ static int wake_cond(void *arg)
     return l->wake_tick && tick_count() >= l->wake_tick;
 }
 
-/** Convert a raw guest-timer expiry to this wait's monotonic deadline.
- * Pair raw reads around the monotonic sample so a host stop between reads
- * cannot add its whole duration to the wait. No spinlock or big lock is
- * held; a deadline beyond signed nanoseconds keeps its coarse fallback. */
+/** Convert a raw guest-timer expiry to this wait's monotonic deadline. Pair
+ * raw reads around the monotonic sample so a host stop between reads cannot
+ * add its whole duration to the wait. No spinlock is held; a deadline beyond
+ * signed nanoseconds keeps its coarse fallback. */
 int64_t kvm_timer_deadline(uint64_t next)
 {
     uint64_t before, after, gap, best = ~(uint64_t)0, middle = 0, span;
@@ -1752,8 +1752,7 @@ static int signalled(void)
 
 /** Wait, interruptibly, until the vCPU `v` has an event or its timer's
  * fine deadline or fallback tick comes: 0, or -EINTR when the thread's
- * signal-work flag is set. The
- * caller holds no big lock, so the wait reads the flag alone, as Linux's
+ * signal-work flag is set. The wait reads the flag alone, as Linux's
  * kvm_vcpu_check_block (virt/kvm/kvm_main.c:3729-3747). On -EINTR the
  * caller ends KVM_RUN with KVM_EXIT_INTR, as Linux's vcpu_run takes the
  * signal after vcpu_block in kvm_handle_signal_exit

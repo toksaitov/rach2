@@ -111,8 +111,8 @@ struct xen_port {
 /*
  * xen.c's share of a VM. `lock` is over all of it and over every vCPU's
  * areas, shadow and poll, as Linux's xen_lock and the caches' locks; it is
- * taken under a vCPU's mutex and the big lock, and is held across copies to
- * guest memory, which take the slots' readers' lock and the regions' lock.
+ * taken under a vCPU's mutex, and is held across copies to guest memory,
+ * which take the slots' readers' lock and the regions' lock.
  * `long_mode` and `upcall_vector` are also read without it, a word that a
  * change under it leaves whole.
  */
@@ -1880,7 +1880,7 @@ static int32_t info_set(struct kvm_vcpu *v, const struct kvm_xen_vcpu_attr *a)
 }
 
 /** KVM_XEN_VCPU_SET_ATTR, as Linux's kvm_xen_vcpu_set_attr. Under the
- * vCPU's mutex and the big lock. */
+ * vCPU's mutex. */
 static int32_t vcpu_set_attr(struct kvm_vcpu *v, const struct kvm_xen_vcpu_attr *a)
 {
     struct xen_vm *x = xvm(v->vm);
@@ -2092,10 +2092,14 @@ int kvm_xen_vcpu_init(struct kvm_vcpu *v)
     if (!xv) {
         return -ENOMEM;
     }
-    xv->vcpu_id = v->index;
     xv->rs_skew = (int64_t)(kvm_clock_ns(v->vm) - kvm_host_ns());
     v->xen = xv;
     return 0;
+}
+
+void kvm_xen_vcpu_place(struct kvm_vcpu *v)
+{
+    xvc(v)->vcpu_id = v->index;
 }
 
 void kvm_xen_vcpu_free(struct kvm_vcpu *v)

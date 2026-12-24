@@ -7,6 +7,7 @@
 #include "../lib/kerrno.h"
 #include "../mm/kheap.h"
 #include "../mm/usercopy.h"
+#include "../proc/mutex.h"
 #include "../proc/process.h"
 #include "../syscall_internal.h"
 #include "../vfio/vfio.h"
@@ -19,16 +20,9 @@ struct bridge_file {
 struct bridge {
     struct anon_obj anon;
     struct kvm_vm *vm;
+    struct mutex lock; /* over `files` and the VM's count of them, Linux's kv->lock */
     struct bridge_file *files;
-    wait_queue_t wq;
-    int busy; /* serializes changes across a file release that sleeps */
 };
-
-/** Whether the bridge has no attribute operation in progress. */
-static int bridge_idle(void *arg)
-{
-    return !((struct bridge *)arg)->busy;
-}
 
 /** Drop the saved file reference; its last close can sleep. */
 static void bridge_file_put(struct bridge_file *f)
@@ -37,9 +31,11 @@ static void bridge_file_put(struct bridge_file *f)
     kfree(f);
 }
 
-/** Add or remove `fd`, with the bridge held. VFIO does not enforce cache
- * coherence, so any member requires guest PAT memory types in KVM. */
-static int32_t bridge_file_set(struct bridge *b, uint64_t attr, int fd)
+/** Add or remove `fd`, under the bridge's lock; a file removed goes into
+ * `*gone`, for the caller to put once it has let the lock go. VFIO does not
+ * enforce cache coherence, so any member requires guest PAT memory types in
+ * KVM. */
+static int32_t bridge_file_set(struct bridge *b, uint64_t attr, int fd, struct bridge_file **gone)
 {
     fd_entry_t *e = fd_get(current_proc->fds, fd);
     struct bridge_file *f, **at;
@@ -58,7 +54,7 @@ static int32_t bridge_file_set(struct bridge *b, uint64_t attr, int fd)
             return -ENOENT;
         }
         *at = f->next;
-        bridge_file_put(f);
+        *gone = f;
         if (!b->files) {
             kvm_tdp_noncoherent(b->vm, 0);
         }
@@ -84,6 +80,7 @@ static int32_t bridge_file_set(struct bridge *b, uint64_t attr, int fd)
 static int32_t bridge_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
 {
     struct bridge *b = (struct bridge *)e->priv;
+    struct bridge_file *gone = NULL;
     struct kvm_device_attr a;
     int32_t fd, r;
 
@@ -109,17 +106,17 @@ static int32_t bridge_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
     if (copy_from_user(&fd, (const void __user *)(uintptr_t)a.addr, sizeof(fd))) {
         return -EFAULT;
     }
-    while (b->busy) {
-        wq_wait_event_nointr(&b->wq, bridge_idle, b);
+    mutex_lock(&b->lock);
+    r = bridge_file_set(b, a.attr, fd, &gone);
+    mutex_unlock(&b->lock);
+    if (gone) {
+        bridge_file_put(gone);
     }
-    b->busy = 1;
-    r = bridge_file_set(b, a.attr, fd);
-    b->busy = 0;
-    wq_wake(&b->wq, WQ_DATA);
     return r;
 }
 
-/** Release the bridge and each held file before dropping its VM reference. */
+/** Release the bridge and each held file before dropping its VM reference;
+ * the VM may have another bridge from the moment it has none. */
 static void bridge_close(fd_entry_t *e)
 {
     struct bridge *b = (struct bridge *)e->priv;
@@ -134,14 +131,16 @@ static void bridge_close(fd_entry_t *e)
     if (assigned) {
         kvm_tdp_noncoherent(vm, 0);
     }
+    mutex_lock(&vm->lock);
     vm->vfio = NULL;
+    mutex_unlock(&vm->lock);
     e->priv = NULL;
     kfree(b);
     kvm_vm_put(vm);
 }
 
 static const struct file_ops bridge_ops = {NULL,         NULL, NULL, bridge_ioctl,
-                                           bridge_close, NULL, NULL, 0};
+                                           bridge_close, NULL, NULL, FILE_OPS_UNLOCKED};
 
 int32_t kvm_vfio_create(struct kvm_vm *vm, uintptr_t arg)
 {
@@ -159,9 +158,6 @@ int32_t kvm_vfio_create(struct kvm_vm *vm, uintptr_t arg)
     if (d.flags & KVM_CREATE_DEVICE_TEST) {
         return copy_to_user((void __user *)arg, &d, sizeof(d)) ? -EFAULT : 0;
     }
-    if (vm->vfio) {
-        return -EBUSY;
-    }
     b = kzalloc(sizeof(*b));
     if (!b) {
         return -ENOMEM;
@@ -173,7 +169,16 @@ int32_t kvm_vfio_create(struct kvm_vm *vm, uintptr_t arg)
     }
     b->anon.name = "kvm-vfio";
     b->vm = vm;
+    mutex_init(&b->lock, "kvm_vfio");
+    mutex_lock(&vm->lock);
+    if (vm->vfio) {
+        mutex_unlock(&vm->lock);
+        fd_free(current_proc->fds, fd);
+        kfree(b);
+        return -EBUSY;
+    }
     vm->vfio = b;
+    mutex_unlock(&vm->lock);
     kvm_vm_get(vm);
     d.fd = (uint32_t)fd;
     if (copy_to_user((void __user *)arg, &d, sizeof(d))) {

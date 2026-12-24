@@ -21,8 +21,8 @@ struct kvm_cpuid_entry2;
 struct kvm_enable_cap;
 
 /* A vCPU's counters and last-branch records. The ioctl lock owns them,
- * including during an entry without the big lock. Only prepare reads the
- * VM's filter, under the big lock; the backend uses the resulting run masks
+ * including during an entry. Only prepare reads the VM's filter, in a
+ * section of the VM's readers; the backend uses the resulting run masks
  * until the next exit. */
 struct kvm_pmu {
     uint64_t counter[KVM_PMU_GP_MAX], eventsel[KVM_PMU_GP_MAX];
@@ -105,7 +105,7 @@ int kvm_pmu_rdpmc(struct kvm_vcpu *v);
 void kvm_pmu_retired(struct kvm_vcpu *v);
 
 /** Replace the VM's event filter from the caller. Return 0, -EFAULT,
- * -EINVAL, -E2BIG for more than 300 events, or -ENOMEM. Under the big lock. */
+ * -EINVAL, -E2BIG for more than 300 events, or -ENOMEM. */
 int32_t kvm_pmu_filter(struct kvm_vm *vm, uintptr_t arg);
 
 /** Enable or disable the PMU before any vCPU exists, as KVM_ENABLE_CAP
@@ -135,10 +135,9 @@ int kvm_pmu_debugctl(struct kvm_vcpu *v, int write, uint64_t *value, int host);
  * the host's FREEZE_WHILE_SMM, which the guest never reads (vmx.c). */
 uint64_t kvm_pmu_vmcs_debugctl(const struct kvm_vcpu *v);
 
-/** Load/stop AMD's physical counters with interrupts off, outside the
- * big lock. Selectors use GuestOnly and never enable a physical PMI; a
- * counter the host has enabled is left alone, and each guest counter runs
- * on one its event may use. */
+/** Load/stop AMD's physical counters with interrupts off. Selectors use
+ * GuestOnly and never enable a physical PMI; a counter the host has enabled
+ * is left alone, and each guest counter runs on one its event may use. */
 void kvm_pmu_svm_enter(struct kvm_vcpu *v);
 void kvm_pmu_svm_exit(struct kvm_vcpu *v);
 

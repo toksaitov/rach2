@@ -9,26 +9,26 @@
  * of the object behind the pages, and the end of the address space.
  *
  * The record is the caller's, embedded in its own, so a registration cannot
- * fail. A registration and its end are made under the big kernel lock and
- * the address space's page-table lock, so that a holder of either may walk
- * the list. The calls are made under the big lock, which the drivers' own
- * records need: `mmn_notify` takes it when its caller runs without it, and
- * only for a change that meets a range (`mmn_meets`), so that a process
- * with a range of a driver's changes the rest of its memory without that
- * lock. A callback must not sleep or give way (`sched_give_way`), since its
- * callers hold the big lock across it.
+ * fail. The list is under the address space's page-table lock, which no call
+ * is made under: a range counts the calls of it that run, as Linux's notifiers
+ * are called in a read section of SRCU (mm/mmu_notifier.c), and
+ * `mmn_unregister` waits until none does, after which its owner may free the
+ * record. A caller of `mmn_unregister` therefore holds no lock that a callback
+ * waits for. The calls are made without the big lock, and two threads may
+ * call one range at once, so a driver keeps its records under a lock of its
+ * own. A callback must not sleep or give way (`sched_give_way`), since a
+ * thread that unregisters the range spins until it returns.
  * A change made under the regions' lock held to write, an unmap, a change
  * of protection, a move or a drop, calls before its entries change: a
  * driver that reads entries holds the regions' lock to read (`pin_user`,
  * KVM's fault, i915's userptr, `kvm_gpamap_new`), which keeps such a change
  * out from its notice to its last entry, and with it a range registered in
  * between. A fault that changes a page already present, a copy-on-write
- * break, holds the big lock from the call to the change of the entry
- * whenever a range meets the page, so that a driver that reads an
- * entry under the big lock and maps what it found sees the page before the
- * change or hears of it after; and it counts itself under way from before
- * the call to after the change (`mmn_change_begin`), as a truncation's cut
- * does, for a driver that reads entries without the big lock.
+ * break, holds that lock to read as the driver does, and so does a
+ * truncation's cut in one case: such a change counts itself under way from
+ * before the call to after the change (`mmn_change_begin`), and a driver that
+ * reads an entry and maps what it found asks for the counts under the lock
+ * its callback takes.
  */
 #ifndef _NOTIFY_H_
 #define _NOTIFY_H_
@@ -45,13 +45,13 @@ struct mmn_range;
 #define MMN_COW      3 /* a private page was given a new frame, a copy of the old */
 #define MMN_DROP     4 /* madvise let the pages go; the next touch backs them anew */
 #define MMN_TRUNCATE 5 /* the file or device object behind the pages took them back */
-#define MMN_RELEASE  6 /* the address space ends; the range is unregistered first */
+#define MMN_RELEASE  6 /* the address space ends; the range hears of nothing after */
 
 /*
  * What a registered range does. `invalidate` is called before the pages of
  * [start, end), the part of the range the event touches, change: the driver
  * stops the device's use of them and forgets their frames. It must not
- * sleep, and may unregister its own range, and no other.
+ * sleep, and may take its own range off the list with `mmn_leave`.
  */
 struct mmn_ops {
     void (*invalidate)(struct mmn_range *r, int event, uintptr_t start, uintptr_t end);
@@ -63,17 +63,22 @@ struct mmn_ops {
  * driver that wants to know only when the address space ends. `seq` counts
  * the invalidations the range has had, as the sequence of Linux's interval
  * notifier: a driver reads it before it looks the pages up and again before
- * it uses what it found, and looks again when the two differ.
+ * it uses what it found, and looks again when the two differ. `state`, `calls`
+ * and the links are under the space's page-table lock.
  */
 struct mmn_range {
-    struct mm *mm; /* NULL when the range is not registered */
+    /* The space, whose record the range holds (`mm_hold`), from the
+     * registration to `mmn_unregister`; NULL otherwise. */
+    struct mm *mm;
     uintptr_t start;
     uintptr_t end;
     const struct mmn_ops *ops;
     void *owner;              /* the driver's, for `invalidate` */
     struct mmn_range *next;   /* the next range of `mm` */
     struct mmn_range **pprev; /* the link that points at this range */
-    uint32_t seq;
+    volatile uint32_t seq;
+    volatile uint32_t state; /* on the list, going or off it; notify.c's */
+    uint32_t calls;          /* the calls of `invalidate` that run */
 };
 
 /** Register `r` on [start, end) of `mm`, with `ops` and `owner`; `r` must
@@ -81,19 +86,34 @@ struct mmn_range {
 void mmn_register(struct mm *mm, struct mmn_range *r, uintptr_t start, uintptr_t end,
                   const struct mmn_ops *ops, void *owner);
 
-/** Take `r` off its address space's list; nothing for a range that is not
- * registered, which includes one MMN_RELEASE took off. */
+/**
+ * Take `r` off its address space's list, wait until no call of it runs, and
+ * let go of the space's record; nothing for a range that is not registered.
+ * The owner calls it before it frees the record, also after `mmn_leave` or
+ * MMN_RELEASE took the range off, never from the range's own callback, and
+ * without a lock that the callback waits for. Does not sleep.
+ */
 void mmn_unregister(struct mmn_range *r);
 
+/** Tell `r` of no more changes, from its own callback: it leaves the list
+ * when the last call of it that runs has returned. Its owner still calls
+ * `mmn_unregister`. */
+void mmn_leave(struct mmn_range *r);
+
+/** Whether `r` is still told of changes: 0 once it is unregistered, has left
+ * the list by `mmn_leave`, or its address space has ended. */
+int mmn_live(const struct mmn_range *r);
+
 /** Whether a registered range of `mm` meets [start, end). The caller holds
- * the big lock or `mm`'s page-table lock. */
+ * `mm`'s page-table lock. */
 int mmn_meets(const struct mm *mm, uintptr_t start, uintptr_t end);
 
 /**
  * Tell each range of `mm` that meets [start, end) of the event `event`, one
  * of MMN_UNMAP to MMN_TRUNCATE, with the part they share. Nothing for a
  * NULL `mm` or an empty range. The memory manager calls it before the
- * change, with the regions or the page tables still as they were.
+ * change, with the regions or the page tables still as they were and under no
+ * spinlock.
  */
 void mmn_notify(struct mm *mm, int event, uintptr_t start, uintptr_t end);
 
@@ -103,10 +123,11 @@ void mmn_notify(struct mm *mm, int event, uintptr_t start, uintptr_t end);
  * mmu_invalidate_in_progress; `mmn_change_end` after the new entries. Only
  * a change made under `mmap_lock` held to read calls it; one under the
  * write lock is not counted. A driver that reads an entry and maps it
- * elsewhere without the big lock therefore reads `mm->changes` first,
- * holds the lock to read from its read of the entry to its map, and maps
- * nothing while `changing` is not 0 or `changes` has moved. Any context;
- * atomic.
+ * elsewhere therefore reads `mm->changes` first, holds the lock to read from
+ * its read of the entry to its map, and maps nothing while `changing` is not
+ * 0 or `changes` has moved, which it asks under the lock that its callback
+ * takes, so that a change that begins after the question finds the map. Any
+ * context; atomic.
  */
 void mmn_change_begin(struct mm *mm);
 
@@ -117,9 +138,10 @@ void mmn_change_begin(struct mm *mm);
 void mmn_change_end(struct mm *mm);
 
 /**
- * Unregister every range of `mm` and call each with MMN_RELEASE and its
- * whole range, for the last put of the address space, before its pages go.
- * A callback may unregister its range again, which does nothing.
+ * Take every range of `mm` off the list and call each with MMN_RELEASE and
+ * its whole range, for the last put of the address space, before its pages go.
+ * Returns once no call of a range of `mm` runs. Each owner still calls
+ * `mmn_unregister` before it frees its record.
  */
 void mmn_release(struct mm *mm);
 

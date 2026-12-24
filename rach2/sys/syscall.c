@@ -4751,13 +4751,12 @@ static void _syscall_handler(isr_params_t *params)
  * and each of them for a socket of the network (`fd_net_unlocked`) and, but for
  * close, for a file or directory of a type that sets `reads_unlocked`
  * (`file_vfs_unlocked`); readv, writev, preadv, pwritev and their second forms
- * take it where read and write do (`rw_call_lock`); getdents64 lists such
- * a directory, fstatat, newfstatat and statx stat a path the name cache
- * finishes or a descriptor fstat admits (`stat_at_unlocked`), and open,
- * openat and openat2 without a RESOLVE_ flag make a read-only descriptor of
- * such a file (`open_unlocked`), as openat2 does with one
- * (`openat2_unlocked`), and
- * access, faccessat and faccessat2 check a path the name cache finishes
+ * take it where read and write do (`rw_call_lock`); getdents64 lists such a
+ * directory, fstatat, newfstatat and statx stat a path the name cache finishes
+ * or a descriptor fstat admits (`stat_at_unlocked`), and open, openat and
+ * openat2 without a RESOLVE_ flag make a read-only descriptor of such a file
+ * (`open_unlocked`), as openat2 does with one (`openat2_unlocked`), and access,
+ * faccessat and faccessat2 check a path the name cache finishes
  * (`access_unlocked`), and readlink and readlinkat read a link it finds
  * (`readlink_unlocked`), each taking the big lock for anything else; poll,
  * ppoll, select and pselect6 scan their descriptors the same way and sleep
@@ -4770,27 +4769,26 @@ static void _syscall_handler(isr_params_t *params)
  * fallocate, fsync and fdatasync run without it for such a file alone
  * (`fd_change_lock`); splice between two pipes and tee need only the pipes'
  * locks, and splice and sendfile take the big lock only where a read of the one
- * end or a write of the other would (`copy_lock`);
- * mkdir, rmdir, unlink, symlink, link, rename, mknod and their forms with a
- * descriptor, and an open that makes its file, take it only for a name whose
- * directory the walk without it does not find or that is on a type without
- * `writes_unlocked` (`name_walk`), and mknod to ask the device policy about a
- * device (`mknod_policy`); memfd_create and memfd_secret make their file on a
- * tmpfs, which never needs it; chmod, chown, utimensat and truncate with their
- * forms, statfs, and an open with O_TMPFILE walk to their file or directory the
- * same way (`file_walk`), and they and their forms with a descriptor take it
- * for a file whose type changes it, or counts its blocks, under it
- * (`fd_attr_lock`, `mnt_writes_unlocked`, `statfs_of_mount`). ustat takes it
- * to ask a type without `reads_unlocked` for its counts (`ksys_ustat_counts`).
- * chdir, fchdir and chroot take it for a directory of a type that has its nodes
- * under it, /dev, /proc and /sys among them, and for what changes elsewhere
- * keep them from finishing without it (`chdir_unlocked`); the store of the
- * directory takes none, whoever shares the record.
- * Every other step those calls make takes the locks of what it touches; the
- * user-memory copies take the big lock until address spaces have locks of their
- * own. The forms of an architecture's own, i686's split offsets and the i386
- * calls of x86-64, are marked as its tables are filled (`arch_syscall_init`,
- * `ia32_syscall_init`).
+ * end or a write of the other would (`copy_lock`); mkdir, rmdir, unlink,
+ * symlink, link, rename, mknod and their forms with a descriptor, chmod, chown,
+ * utimensat and truncate, and the making of a unix socket's file, take it only
+ * for a name that one walk without it does not finish while a KRFFS is mounted
+ * (`vfs_names_lock`), and an open that makes its file for a name that such a
+ * walk does not finish or on a type without `writes_unlocked` (`name_walk`);
+ * memfd_create and memfd_secret make their file on a tmpfs, which never needs
+ * it; statfs and an open with O_TMPFILE walk to their file or directory the
+ * same way (`file_walk`), and statfs and the calls that change attributes by a
+ * descriptor take it for a file whose type changes it, or counts its blocks,
+ * under it (`fd_attr_lock`, `statfs_of_mount`). ustat takes it to ask a type
+ * without `reads_unlocked` for its counts (`ksys_ustat_counts`). chdir, fchdir
+ * and chroot take it for a directory of a type that has its nodes under it,
+ * /dev, /proc and /sys among them, and for what changes elsewhere keep them
+ * from finishing without it (`chdir_unlocked`); the store of the directory
+ * takes none, whoever shares the record. Every other step those calls make
+ * takes the locks of what it touches; the user-memory copies take the big lock
+ * until address spaces have locks of their own. The forms of an architecture's
+ * own, i686's split offsets and the i386 calls of x86-64, are marked as its
+ * tables are filled (`arch_syscall_init`, `ia32_syscall_init`).
  */
 static void unlock_file_calls(void)
 {

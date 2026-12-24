@@ -9,12 +9,16 @@
 
 #include "kvm.h"
 
+#include "../arch/arch.h"
 #include "../klog.h"
 #include "../lib/kerrno.h"
+#include "../lib/spinlock.h"
 #include "../mm/kheap.h"
 #include "../mm/mm.h"
 #include "../mm/notify.h"
 #include "../mm/paging.h"
+#include "../proc/mutex.h"
+#include "../proc/smp.h"
 
 /* A part of a map that one slot holds: `pages` guest frames from `gfn`, at
  * `hva` in the caller's memory. */
@@ -24,17 +28,26 @@ struct gpamap_run {
     uint64_t hva;
 };
 
+/* A map's life: being made, given out, taken back. */
+#define MAP_NEW  0
+#define MAP_LIVE 1
+#define MAP_GONE 2
+
 /*
  * A map. `note` covers the caller's addresses from the lowest of its runs
  * to the end of the highest, and its `invalidate` takes the map back when a
- * change there meets a run. `vm` is NULL once the map is taken back, and
- * `kvm_gpamap_frame` answers 0; the record and its references to the
- * frames stay its owner's until `kvm_gpamap_free`.
+ * change there meets a run. `state`, `calls` and the VM's list, where a map
+ * is while it is live, are under `maps_lock`, and the rest does not change
+ * once the map is live. Whoever takes a live map back does it once, and
+ * counts itself in `calls` until its `revoke` returns, which the owner's
+ * `kvm_gpamap_free` waits for.
  */
 struct kvm_gpamap {
-    struct mmn_range note; /* first, so that the range is the record */
-    struct kvm_vm *vm;
+    struct mmn_range note;   /* first, so that the range is the record */
+    struct kvm_vm *vm;       /* read only while the map is live */
     struct kvm_gpamap *next; /* the VM's maps, from vm->gpamap */
+    volatile uint32_t state; /* MAP_* */
+    volatile uint32_t calls; /* the calls of `revoke` that run outside the notice */
     void (*revoke)(void *owner);
     void *owner;
     uint64_t pages;
@@ -43,8 +56,14 @@ struct kvm_gpamap {
     struct gpamap_run *runs;
 };
 
-/** Take `m` off its VM's list. */
-static void unlink_map(struct kvm_gpamap *m)
+/* Over every VM's list of maps and each map's state: one lock, since a map
+ * may be freed after its VM. It is held for a few stores, with interrupts
+ * off, and no call is made under it. */
+static struct spinlock maps_lock = SPINLOCK_INIT_NAMED("kvm_gpamaps");
+
+/** Take the live map `m` off its VM's list and out of use. Under
+ * `maps_lock`. */
+static void map_end(struct kvm_gpamap *m)
 {
     struct kvm_gpamap **p;
 
@@ -55,30 +74,22 @@ static void unlink_map(struct kvm_gpamap *m)
         }
     }
     m->next = NULL;
+    m->state = MAP_GONE;
 }
 
-/**
- * Take `m` back, once: off the VM's list and the notice, so that no frame
- * is given out again, then its owner's `revoke` when `tell` is set. The
- * frames stay held until `kvm_gpamap_free`, since a fault in a program's
- * mapping of them may have read a frame before the revoke and map it
- * after, and the owner's revoke runs inside a change notice, which must not
- * sleep and so cannot wait for that fault. Linux's udmabuf holds its pages
- * the same way: udmabuf_create pins them (drivers/dma-buf/udmabuf.c:401,
- * memfd_pin_folios at :304) and only the buffer's release unpins them
- * (release_udmabuf, :191-199, unpin_all_folios at :163-174).
- */
-static void take_back(struct kvm_gpamap *m, int tell)
+/** Call the `revoke` of `m`, which the caller took out of use and counted in
+ * `calls` under one hold of `maps_lock`, and count the call off: `m` may be
+ * freed from then on. */
+static void map_revoke(struct kvm_gpamap *m)
 {
-    if (!m->vm) {
-        return;
-    }
-    unlink_map(m);
-    m->vm = NULL;
-    mmn_unregister(&m->note);
-    if (tell && m->revoke) {
+    uint32_t flags;
+
+    if (m->revoke) {
         m->revoke(m->owner);
     }
+    flags = spin_lock_irqsave(&maps_lock);
+    m->calls--;
+    spin_unlock_irqrestore(&maps_lock, flags);
 }
 
 /** Whether a run of `m` lies in the caller's [start, end). */
@@ -96,15 +107,53 @@ static int meets_hva(const struct kvm_gpamap *m, uintptr_t start, uintptr_t end)
     return 0;
 }
 
-/** The change notice of a map's range: any change to a page a run holds,
+/** Whether a run of `m` holds a guest frame of the `npages` from `gfn`. */
+static int meets_gfn(const struct kvm_gpamap *m, uint64_t gfn, uint64_t npages)
+{
+    uint32_t i;
+
+    for (i = 0; i < m->nruns; i++) {
+        if (m->runs[i].gfn < gfn + npages && gfn < m->runs[i].gfn + m->runs[i].pages) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/**
+ * The change notice of a map's range: any change to a page a run holds,
  * an unmap, a protection change, a copy-on-write break, a drop or a
- * truncation, or the end of the address space, takes the map back. */
+ * truncation, or the end of the address space, takes the map back. A map
+ * still being made sees the change by the space's counts instead
+ * (`map_fill`).
+ *
+ * The frames stay held until `kvm_gpamap_free`, since a fault in a program's
+ * mapping of them may have read a frame before the revoke and map it
+ * after, and the owner's revoke runs inside a change notice, which must not
+ * sleep and so cannot wait for that fault. Linux's udmabuf holds its pages
+ * the same way: udmabuf_create pins them (drivers/dma-buf/udmabuf.c:401,
+ * memfd_pin_folios at :304) and only the buffer's release unpins them
+ * (release_udmabuf, :191-199, unpin_all_folios at :163-174).
+ */
 static void map_invalidate(struct mmn_range *r, int event, uintptr_t start, uintptr_t end)
 {
     struct kvm_gpamap *m = (struct kvm_gpamap *)r;
+    uint32_t flags;
+    int took;
 
-    if (event == MMN_RELEASE || meets_hva(m, start, end)) {
-        take_back(m, 1);
+    if (event != MMN_RELEASE && !meets_hva(m, start, end)) {
+        return;
+    }
+    flags = spin_lock_irqsave(&maps_lock);
+    took = m->state == MAP_LIVE;
+    if (took) {
+        map_end(m);
+        m->calls++;
+    }
+    spin_unlock_irqrestore(&maps_lock, flags);
+    if (took) {
+        mmn_leave(r);
+        map_revoke(m);
     }
 }
 
@@ -167,16 +216,13 @@ static void page_refused(struct mm *mm, uint64_t gfn, uintptr_t hva)
          r ? (unsigned)r->prot : 0u, r ? (int)r->type : -1);
 }
 
-/** Fill `m`'s parts and frames from the runs `count_parts` passed, taking
- * nothing yet, each part's frames read in one walk of the caller's tables
- * (`paging_user_ram_frames`): 0, or -EFAULT for a page that is not
- * ordinary RAM. */
-static int fill_parts(struct kvm_gpamap *m, struct kvm_vm *vm, const struct kvm_gpa_run *runs,
+/** Fill `m`'s parts from the runs `count_parts` passed. Under the VM's
+ * `slots_lock`, since `count_parts`. */
+static void cut_parts(struct kvm_gpamap *m, struct kvm_vm *vm, const struct kvm_gpa_run *runs,
                       uint32_t n)
 {
-    struct mm *mm = kvm_vm_mm(vm);
     struct kvm_slot_view v;
-    uint64_t gfn, left, take, got, page = 0;
+    uint64_t gfn, left, take;
     uint32_t i, k = 0;
 
     for (i = 0; i < n; i++) {
@@ -190,14 +236,40 @@ static int fill_parts(struct kvm_gpamap *m, struct kvm_vm *vm, const struct kvm_
             m->runs[k].pages = take;
             m->runs[k].hva = v.hva;
             k++;
-            got = paging_user_ram_frames(mm, (uintptr_t)v.hva, take, &m->frames[page]);
-            if (got != take) {
-                page_refused(mm, gfn + got, (uintptr_t)v.hva + (uintptr_t)got * 4096u);
-                return -EFAULT;
-            }
-            page += take;
             gfn += take;
             left -= take;
+        }
+    }
+}
+
+/** Let go of the first `n` of `m`'s frames. */
+static void drop_frames(struct kvm_gpamap *m, uint64_t n)
+{
+    uint64_t i;
+
+    for (i = 0; i < n; i++) {
+        frame_unref(m->frames[i]);
+    }
+}
+
+/** Read `m`'s frames from the maker's tables, each part's in one walk, with
+ * a reference to each (`paging_user_ram_frames`): 0, or -EFAULT for a page
+ * that is not ordinary RAM, with none held. Under the regions' lock of `mm`
+ * held to read. */
+static int read_frames(struct kvm_gpamap *m, struct mm *mm)
+{
+    const struct gpamap_run *r;
+    uint64_t got, page = 0;
+    uint32_t k;
+
+    for (k = 0; k < m->nruns; k++) {
+        r = &m->runs[k];
+        got = paging_user_ram_frames(mm, (uintptr_t)r->hva, r->pages, &m->frames[page]);
+        page += got;
+        if (got != r->pages) {
+            page_refused(mm, r->gfn + got, (uintptr_t)r->hva + (uintptr_t)got * 4096u);
+            drop_frames(m, page);
+            return -EFAULT;
         }
     }
     return 0;
@@ -218,119 +290,181 @@ static void hva_bounds(const struct kvm_gpamap *m, uintptr_t *lo, uintptr_t *hi)
     }
 }
 
+/** Free the record of `m`, which is off the notice and has no frame. */
+static void map_kfree(struct kvm_gpamap *m)
+{
+    kfree(m->frames);
+    kfree(m->runs);
+    kfree(m);
+}
+
+/**
+ * Read the frames of `m`, whose range is on the notice of `mm`, and put it on
+ * its VM's list, live, in `*out`: 0; -EFAULT for a page refused; or -EAGAIN
+ * when a page of `mm` changed meanwhile. A change by a holder of the regions'
+ * lock to write is kept out by the lock held here to read. One by a holder
+ * to read counts itself from before its notice to after its entry
+ * (`mmn_change_begin`), and the question asked under `maps_lock` finds it
+ * under way or finished; one that begins after the question calls the
+ * notice after it too, and finds the map live.
+ */
+static int map_fill(struct kvm_gpamap *m, struct mm *mm, struct kvm_gpamap **out)
+{
+    uint32_t changes = mm->changes, flags;
+    int rc;
+
+    k_barrier();
+    mmap_read_lock(mm);
+    rc = read_frames(m, mm);
+    if (rc == 0) {
+        flags = spin_lock_irqsave(&maps_lock);
+        if (mm->changing || mm->changes != changes) {
+            rc = -EAGAIN;
+        } else {
+            m->next = (struct kvm_gpamap *)m->vm->gpamap;
+            m->vm->gpamap = m;
+            *out = m;
+            m->state = MAP_LIVE;
+        }
+        spin_unlock_irqrestore(&maps_lock, flags);
+    }
+    mmap_unlock(mm);
+    if (rc == -EAGAIN) {
+        drop_frames(m, m->pages);
+        arch_relax();
+    }
+    return rc;
+}
+
+/** Make the map `m`, whose VM and owner are set, in the slots as they are and
+ * give it out in `*out`: 0, or `kvm_gpamap_new`'s error with nothing held but
+ * the record's memory. Under the VM's `slots_lock`, with the maker's space
+ * `mm` held as a user. */
+static int map_make(struct kvm_gpamap *m, struct mm *mm, const struct kvm_gpa_run *runs, uint32_t n,
+                    struct kvm_gpamap **out)
+{
+    uintptr_t lo, hi;
+    int rc = count_parts(m->vm, runs, n, &m->pages, &m->nruns);
+
+    if (rc != 0) {
+        return rc;
+    }
+    m->frames = kzalloc((size_t)m->pages * sizeof(*m->frames));
+    m->runs = kzalloc((size_t)m->nruns * sizeof(*m->runs));
+    if (!m->frames || !m->runs) {
+        return -ENOMEM;
+    }
+    cut_parts(m, m->vm, runs, n);
+    hva_bounds(m, &lo, &hi);
+    kvm_count(KVM_COUNT_GPA_MAP, 1);
+    kvm_count(KVM_COUNT_GPA_MAP_PAGE, (int)m->pages);
+    mmn_register(mm, &m->note, lo, hi, &map_ops, m);
+    do {
+        rc = map_fill(m, mm, out);
+    } while (rc == -EAGAIN);
+    if (rc != 0) {
+        mmn_unregister(&m->note);
+        kvm_count(KVM_COUNT_GPA_MAP_PAGE, -(int)m->pages);
+        kvm_count(KVM_COUNT_GPA_MAP, -1);
+    }
+    return rc;
+}
+
 int kvm_gpamap_new(struct kvm_vm *vm, const struct kvm_gpa_run *runs, uint32_t n,
                    void (*revoke)(void *owner), void *owner, struct kvm_gpamap **out)
 {
     struct mm *mm = kvm_vm_mm(vm);
     struct kvm_gpamap *m;
-    uintptr_t lo, hi;
-    uint64_t i, pages;
-    uint32_t parts;
     int rc;
 
     *out = NULL;
     if (n == 0) {
         return -EINVAL;
     }
-    if (!mm || !mm->dir) {
-        return -EFAULT;
-    }
-    rc = count_parts(vm, runs, n, &pages, &parts);
-    if (rc != 0) {
-        return rc;
-    }
     m = kzalloc(sizeof(*m));
     if (!m) {
         return -ENOMEM;
     }
-    m->frames = kzalloc((size_t)pages * sizeof(*m->frames));
-    m->runs = kzalloc((size_t)parts * sizeof(*m->runs));
-    if (!m->frames || !m->runs) {
-        kfree(m->frames);
-        kfree(m->runs);
-        kfree(m);
-        return -ENOMEM;
-    }
-    m->nruns = parts;
-    m->pages = pages;
-    rc = mmap_read_trylock(mm) ? fill_parts(m, vm, runs, n) : -EAGAIN;
-    if (rc == 0) {
-        for (i = 0; i < pages; i++) {
-            frame_ref(m->frames[i]);
-        }
-        hva_bounds(m, &lo, &hi);
-        mmn_register(mm, &m->note, lo, hi, &map_ops, m);
-    }
-    if (rc != -EAGAIN) {
-        mmap_unlock(mm);
-    }
-    if (rc != 0) {
-        kfree(m->frames);
-        kfree(m->runs);
-        kfree(m);
-    }
-    if (rc == -EAGAIN) {
-        kvm_vm_get(vm); /* the VM keeps `mm` while the wait lets the big lock go */
-        mmap_read_lock(mm);
-        mmap_unlock(mm);
-        kvm_vm_put(vm);
-    }
-    if (rc != 0) {
-        return rc;
-    }
     m->vm = vm;
     m->revoke = revoke;
     m->owner = owner;
-    m->next = (struct kvm_gpamap *)vm->gpamap;
-    vm->gpamap = m;
-    kvm_count(KVM_COUNT_GPA_MAP, 1);
-    kvm_count(KVM_COUNT_GPA_MAP_PAGE, (int)pages);
-    *out = m;
-    return 0;
+    if (!mm || !mm_get_live(mm)) {
+        map_kfree(m);
+        return -EFAULT;
+    }
+    mutex_lock(&vm->slots_lock);
+    rc = map_make(m, mm, runs, n, out);
+    mutex_unlock(&vm->slots_lock);
+    mm_put_async(mm); /* the last user's end calls `revoke`, whose locks the caller may hold */
+    if (rc != 0) {
+        map_kfree(m);
+    }
+    return rc;
 }
 
 uintptr_t kvm_gpamap_frame(const struct kvm_gpamap *m, uint64_t i)
 {
-    return m && m->vm && i < m->pages ? m->frames[i] : 0;
+    return m && m->state == MAP_LIVE && i < m->pages ? m->frames[i] : 0;
 }
 
 void kvm_gpamap_free(struct kvm_gpamap *m)
 {
-    uint64_t i;
+    uint32_t flags, calls;
 
     if (!m) {
         return;
     }
-    take_back(m, 0);
-    for (i = 0; i < m->pages; i++) {
-        frame_unref(m->frames[i]);
+    flags = spin_lock_irqsave(&maps_lock);
+    if (m->state == MAP_LIVE) {
+        map_end(m);
     }
+    spin_unlock_irqrestore(&maps_lock, flags);
+    mmn_unregister(&m->note);
+    do {
+        flags = spin_lock_irqsave(&maps_lock);
+        calls = m->calls;
+        spin_unlock_irqrestore(&maps_lock, flags);
+        if (calls != 0) {
+            smp_service();
+            arch_relax();
+        }
+    } while (calls != 0);
+    drop_frames(m, m->pages);
     kvm_count(KVM_COUNT_GPA_MAP_PAGE, -(int)m->pages);
     kvm_count(KVM_COUNT_GPA_MAP, -1);
-    kfree(m->frames);
-    kfree(m->runs);
-    kfree(m);
+    map_kfree(m);
+}
+
+/** Take back the maps of `vm` with a page in the `npages` frames from `gfn`,
+ * or with `npages` 0 every map, one at a time from the list's head, since
+ * the list may change while a `revoke` runs. */
+static void take_back(struct kvm_vm *vm, uint64_t gfn, uint64_t npages)
+{
+    struct kvm_gpamap *m;
+    uint32_t flags;
+
+    do {
+        flags = spin_lock_irqsave(&maps_lock);
+        for (m = (struct kvm_gpamap *)vm->gpamap; m && npages && !meets_gfn(m, gfn, npages);
+             m = m->next) {
+        }
+        if (m) {
+            map_end(m);
+            m->calls++;
+        }
+        spin_unlock_irqrestore(&maps_lock, flags);
+        if (m) {
+            map_revoke(m);
+        }
+    } while (m);
 }
 
 void kvm_gpamap_zap(struct kvm_vm *vm, uint64_t gfn, uint64_t npages)
 {
-    struct kvm_gpamap *m = (struct kvm_gpamap *)vm->gpamap, *next;
-    uint32_t i;
-
-    for (; m; m = next) {
-        next = m->next;
-        for (i = 0; i < m->nruns; i++) {
-            if (m->runs[i].gfn < gfn + npages && gfn < m->runs[i].gfn + m->runs[i].pages) {
-                take_back(m, 1);
-                break;
-            }
-        }
-    }
+    take_back(vm, gfn, npages);
 }
 
 void kvm_gpamap_vm_end(struct kvm_vm *vm)
 {
-    while (vm->gpamap) {
-        take_back((struct kvm_gpamap *)vm->gpamap, 1);
-    }
+    take_back(vm, 0, 0);
 }

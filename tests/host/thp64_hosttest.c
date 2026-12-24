@@ -10,6 +10,7 @@
  * host-deps: tests/host/compat/commit_none.c
  * host-deps: tests/host/compat/swap_none.c
  * host-deps: tests/host/compat/space_walk_host.c
+ * host-deps: tests/host/compat/relax_none.c tests/host/compat/kirq_on.c
  * host-cflags: -DRACH2_HOST_X86_64
  *
  * mm_model.h includes paging.c whole over a model of the page tables whose

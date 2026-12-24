@@ -1,5 +1,5 @@
 /* Check guest PMUs against Intel and AMD register models.
- * host-deps: tests/host/compat/spinlock_host.c
+ * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/mutex_none.c
  * host-cflags: -DRACH2_HOST_X86_64 -DRACH2_HOST_CPU
  */
 #include "kvm/pmu.c"
@@ -398,6 +398,7 @@ static void filters(void)
     k_memset(&f, 0, sizeof(f));
     k_memset(&cap, 0, sizeof(cap));
     vm.nr_vcpus = 2;
+    vm.nr_created = 2;
     vm.vcpus[0] = &v;
     vm.vcpus[1] = &other;
     v.pmu.eventsel[0] = 0x2C0u | EV_ENABLE | EV_OS;
@@ -433,6 +434,7 @@ static void filters(void)
           "event-copy fault returns the allocation");
     CHECK(kvm_pmu_enable(&vm, &cap) == -EINVAL, "PMU capability precedes all vCPUs");
     vm.nr_vcpus = 0;
+    vm.nr_created = 0;
     cap.args[0] = KVM_PMU_CAP_DISABLE;
     CHECK(kvm_pmu_enable(&vm, &cap) == 0, "caller disables PMU");
     kvm_pmu_refresh(&v);

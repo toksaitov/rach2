@@ -3,6 +3,9 @@
  * over a model of the VM's slots and of its maker's memory.
  *
  * host-deps: tests/host/compat/atomic_host.c
+ * host-deps: tests/host/compat/kirq_on.c tests/host/compat/mutex_none.c
+ * host-deps: tests/host/compat/spinlock_host.c
+ * host-deps: tests/host/compat/mm_hold_none.c
  * host-cflags: -DRACH2_HOST_X86_64 -DRACH2_HOST_CPU
  *
  * gpamap.c and the change notice's mm/notify.c are the kernel's, included
@@ -15,18 +18,18 @@
  * to each frame in the runs' order and counting its maps and pages; the
  * refusals, an empty, unaligned, too wide or too large run, a page in no
  * slot, in a read-only slot or not shareable, and every page of a maker
- * whose address space has ended, each with nothing held and no range on
- * the notice; a change of the maker's memory past the map's range or
- * inside it between the runs leaving the map, and one that meets a run
- * taking it back through the owner's revoke once, its frames answering 0
- * and every reference kept, counted, until the owner's free; the end of
- * the maker's memory, a slot's change over a run and the VM's end each
+ * whose address space has ended, each with nothing held, no range on the
+ * notice and the maker's space let go; a change of the maker's memory past
+ * the map's range or inside it between the runs leaving the map, and one that
+ * meets a run taking it back through the owner's revoke once, its frames
+ * answering 0 and every reference kept, counted, until the owner's free; the
+ * end of the maker's memory, a slot's change over a run and the VM's end each
  * taking maps back with their references kept; a free without a revoke,
- * after which nothing is held; and a map that finds the maker's regions'
- * lock held to write by another thread, which waits for it with the VM
- * held, holds nothing and answers -EAGAIN, and called again maps. The
- * maker's tables are walked and the range registered only under that lock
- * held to read, which every row checks.
+ * after which nothing is held; and a change of the maker's memory that
+ * begins or ends while the frames are read, for which the map drops what it
+ * read and reads again. The frames are read with the maker's regions' lock
+ * held to read, under the VM's lock of its slots, which every row checks, and
+ * both are free when the call returns.
  */
 #include "kvm/gpamap.c"
 #include "mm/notify.c"
@@ -82,10 +85,14 @@ static int refs[MEM_PAGES];
 static struct mm maker;
 static char maker_dir; /* stands for the maker's page directory */
 
-/* The maker's regions' lock: the reads this thread holds, whether another
- * thread holds it to write until this one waits for it, the waits, and
- * the VM's references, taken across a wait. */
-static int maker_reads, maker_written, maker_waits, vm_refs;
+/* The maker's regions' lock: the reads this thread holds; the uses of its
+ * space; and the walks of its tables. In `walk_changes`, how the walk to come
+ * meets a change by a thread that holds the lock to read, as a copy-on-write
+ * break does: CHANGE_ENDS during it, or CHANGE_BEGINS and is still under way
+ * after it, until the pause before the next walk. */
+enum { CHANGE_NONE, CHANGE_ENDS, CHANGE_BEGINS };
+static int maker_reads, maker_users, maker_walks, walk_changes;
+static struct kvm_vm *slots_of; /* the VM whose slots' lock a walk needs */
 
 /** Return NULL because the model records frames without page tables. */
 pte_t *mmu_user_table(page_dir_t *dir, uintptr_t va, int create)
@@ -112,28 +119,10 @@ void klog(int level, const char *subsystem, const char *format, ...)
     (void)format;
 }
 
-/** Take `mm`'s regions' lock to read if that needs no wait: refused while
- * the other thread holds the maker's to write. */
-int mmap_read_trylock(struct mm *mm)
-{
-    CHECK(mm == &maker, "only the maker's regions' lock is taken");
-    if (maker_written) {
-        return 0;
-    }
-    maker_reads++;
-    return 1;
-}
-
-/** Take `mm`'s regions' lock to read: the wait for the other thread's write
- * hold ends with its release, during which the VM must be held. */
+/** Take `mm`'s regions' lock to read, with its space in use. */
 void mmap_read_lock(struct mm *mm)
 {
-    CHECK(mm == &maker, "only the maker's regions' lock is taken");
-    if (maker_written) {
-        CHECK(vm_refs > 0, "the VM held across the wait for the maker's lock");
-        maker_waits++;
-        maker_written = 0;
-    }
+    CHECK(mm == &maker && maker_users > 0, "the lock of the maker's regions, its space in use");
     maker_reads++;
 }
 
@@ -144,34 +133,49 @@ void mmap_unlock(struct mm *mm)
     maker_reads--;
 }
 
-/** Count a reference to the VM. */
-void kvm_vm_get(struct kvm_vm *vm)
+/** Use the maker's space unless it has ended. */
+int mm_get_live(struct mm *mm)
 {
-    (void)vm;
-    vm_refs++;
+    CHECK(mm == &maker, "only the maker's space is used");
+    if (!mm->dir) {
+        return 0;
+    }
+    maker_users++;
+    return 1;
 }
 
-/** Drop a reference to the VM. */
-void kvm_vm_put(struct kvm_vm *vm)
+/** End a use of the maker's space, with the locks it was used under free. */
+void mm_put_async(struct mm *mm)
 {
-    (void)vm;
-    CHECK(vm_refs > 0, "a reference to the VM dropped that was taken");
-    vm_refs--;
+    CHECK(mm == &maker && maker_users > 0 && maker_reads == 0 &&
+              (!slots_of || !mutex_held(&slots_of->slots_lock)),
+          "a use of the maker's space ends once, with no lock held");
+    maker_users--;
 }
 
-/** 1: the test runs as the one thread, which holds the big lock. */
-int bkl_held(void)
+/** The interrupt flag, which nothing here reads. */
+uint32_t kirq_save(void)
 {
     return 1;
 }
 
-/** Nothing: the test runs under the big lock throughout. */
-void bkl_enter(void)
+/** Nothing, as `kirq_save`. */
+void kirq_restore(uint32_t flags)
+{
+    (void)flags;
+}
+
+/** Nothing: no other processor asks this one for work. */
+void smp_service(void)
 {}
 
-/** Nothing, as `bkl_enter`. */
-void bkl_exit(void)
-{}
+/** The pause before the frames are read again: the change under way ends. */
+void arch_relax(void)
+{
+    if (maker.changing) {
+        mmn_change_end(&maker);
+    }
+}
 
 /** Take `mm`'s page-table lock, around the notice list's changes: the
  * test has one thread, so a held lock is the same path twice. */
@@ -207,14 +211,25 @@ static int frame_page(uintptr_t phys)
 uint64_t paging_user_ram_frames(struct mm *mm, uintptr_t va, uint64_t n, uintptr_t *frames)
 {
     uint64_t got;
+    int change = walk_changes;
 
-    CHECK(maker_reads > 0, "the maker's tables walked under its regions' lock");
+    CHECK(maker_reads > 0 && slots_of && mutex_held(&slots_of->slots_lock),
+          "the maker's tables walked under its regions' lock and the slots'");
+    maker_walks++;
+    walk_changes = CHANGE_NONE;
+    if (change != CHANGE_NONE) {
+        mmn_change_begin(&maker);
+    }
+    if (change == CHANGE_ENDS) {
+        mmn_change_end(&maker);
+    }
     for (got = 0; got < n; got++, va += 4096u) {
         if (mm != &maker || va < MEM_BASE || va >= MEM_BASE + MEM_PAGES * 4096u ||
             !mem_frame[(va - MEM_BASE) / 4096u]) {
             break;
         }
         frames[got] = mem_frame[(va - MEM_BASE) / 4096u];
+        frame_ref(frames[got]);
     }
     return got;
 }
@@ -338,6 +353,8 @@ static void reset(struct kvm_vm *vm)
     revokes = 0;
     seen = NULL;
     vm->gpamap = NULL;
+    slots_of = vm;
+    maker_walks = 0;
     maker.dir = (struct page_dir *)(void *)&maker_dir;
 }
 
@@ -422,10 +439,12 @@ static void refusal_rows(struct kvm_vm *vm)
     CHECK(make(vm, &live_run, 1, "a", &m) == 0, "a map of the run the next row refuses");
     kvm_gpamap_free(m);
     maker.dir = NULL; /* mm_put's mark of an address space that has ended */
+    maker_walks = 0;
     r = make(vm, &live_run, 1, "a", &m);
     CHECK(r == -EFAULT && m == NULL, "a page of a maker whose address space has ended");
-    CHECK(held() == 0 && maker.notify == NULL && live == 0 && vm->gpamap == NULL,
-          "nothing held and no range on the notice after it");
+    CHECK(held() == 0 && maker.notify == NULL && live == 0 && vm->gpamap == NULL &&
+              maker_walks == 0,
+          "nothing held, no range on the notice and no table read after it");
     reset(vm);
 }
 
@@ -478,39 +497,36 @@ static void vm_rows(struct kvm_vm *vm)
               kvm_gpamap_frame(ma, 0) == mem_frame[17],
           "a slot's change takes back the map over it alone");
     kvm_gpamap_vm_end(vm);
-    CHECK(revokes == 2 && seen[0] == 'a' && held() == 2 && vm->gpamap == NULL &&
-              maker.notify == NULL,
+    CHECK(revokes == 2 && seen[0] == 'a' && held() == 2 && vm->gpamap == NULL,
           "the VM's end takes back every map, their references kept");
     kvm_gpamap_free(ma);
     kvm_gpamap_free(mb);
     kvm_gpamap_free(NULL);
-    CHECK(live == 0 && revokes == 2 && held() == 0,
-          "every record and reference freed, with no revoke more");
+    CHECK(live == 0 && revokes == 2 && held() == 0 && maker.notify == NULL,
+          "every record and reference freed and the ranges off the notice, with no revoke more");
 }
 
-/** A map that finds the maker's regions' lock held to write waits for it
- * with the VM held and asks to be called again, holding nothing; the call
- * again maps, and every hold of the lock is given back. */
-static void wait_rows(struct kvm_vm *vm)
+/** A change of the maker's memory by a thread that holds the regions' lock to
+ * read, which meets the walk of the tables: the map gives back the frames it
+ * read, whose pages may be others now, and reads them again. */
+static void change_rows(struct kvm_vm *vm)
 {
     static const struct kvm_gpa_run run = {0x101000, 2};
     struct kvm_gpamap *m = NULL;
     int before = live;
 
     reset(vm);
-    maker_written = 1;
-    maker_waits = 0;
-    CHECK(make(vm, &run, 1, "w", &m) == -EAGAIN && m == NULL,
-          "a map that waited for the maker's lock asks to be called again");
-    CHECK(maker_waits == 1 && maker_reads == 0 && vm_refs == 0,
-          "the wait held the VM and gave back the lock and the VM");
-    CHECK(held() == 0 && maker.notify == NULL && live == before,
-          "the map that waited holds no frame, no range and no record");
-    CHECK(make(vm, &run, 1, "w", &m) == 0 && m != NULL && held() == 2 && maker.notify == &m->note &&
-              maker_reads == 0,
-          "called again it maps, its lock given back");
+    walk_changes = CHANGE_ENDS;
+    CHECK(make(vm, &run, 1, "w", &m) == 0 && maker_walks == 2 && held() == 2,
+          "a change that ended during the walk has the frames read again, each held once");
     kvm_gpamap_free(m);
-    CHECK(held() == 0 && live == before, "the map freed");
+    walk_changes = CHANGE_BEGINS;
+    maker_walks = 0;
+    CHECK(make(vm, &run, 1, "w", &m) == 0 && maker_walks == 2 && held() == 2 && !maker.changing,
+          "a change still under way after the walk has them read again once it ends");
+    kvm_gpamap_free(m);
+    CHECK(held() == 0 && live == before && maker.notify == NULL && revokes == 0,
+          "the maps freed, no revoke called");
 }
 
 int main(void)
@@ -524,8 +540,9 @@ int main(void)
     refusal_rows(vm);
     notice_rows(vm);
     vm_rows(vm);
-    wait_rows(vm);
-    CHECK(maker_reads == 0, "every hold of the maker's regions' lock given back");
+    change_rows(vm);
+    CHECK(maker_reads == 0 && maker_users == 0 && !mutex_held(&vm->slots_lock),
+          "every hold of the maker's regions' lock and use of its space given back");
     free(vm);
     if (failures) {
         printf("kvm-gpamap-hosttest: %d failure(s)\n", failures);

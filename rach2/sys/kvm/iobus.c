@@ -4,9 +4,9 @@
  * guest's write to a port or an MMIO address that an ioeventfd names signals
  * its eventfd, one inside a coalesced zone is queued on the VM's ring, and
  * either goes no further, so the guest enters again without a trip to the
- * caller. The VM's ioctls change the bus under the big lock and its own
- * lock; a vCPU's write reads it under its lock alone, as Linux's buses are
- * read under kvm->srcu.
+ * caller. The VM's ioctls change the bus under the VM's `slots_lock`, as
+ * Linux's do, and the bus's own lock; a vCPU's write reads it under the
+ * bus's lock alone, as Linux's buses are read under kvm->srcu.
  */
 
 #include "kvm.h"
@@ -50,7 +50,9 @@ struct zone {
 
 /* iobus.c's share of a VM. `nzones` counts each bus's zones, which an
  * ioeventfd's add is refused beside at MAX_BUS_DEVS, as Linux's is. `lock`
- * is over the lists and the ring's writes, taken before an eventfd's. */
+ * is over the lists and the ring's writes, taken before an eventfd's; a
+ * change of the lists is under the VM's `slots_lock` too, which alone lets
+ * them be read. */
 struct iobus {
     struct ioeventfd *list;
     struct zone *zones;
@@ -59,7 +61,8 @@ struct iobus {
 };
 
 /** The VM's bus, made at first need, or NULL when memory is short. The
- * record is whole before a vCPU's write can find it. */
+ * record is whole before a vCPU's write can find it. Under the VM's
+ * `slots_lock`. */
 static struct iobus *bus_get(struct kvm_vm *vm)
 {
     struct iobus *b;
@@ -100,7 +103,7 @@ static int collide(const struct ioeventfd *p, const struct ioeventfd *q)
 /** KVM_IOEVENTFD's assign, as Linux's kvm_assign_ioeventfd. 0; -EINVAL
  * for a length not 0, 1, 2, 4 or 8, a range that wraps, an unknown flag or
  * DATAMATCH with length 0; -EEXIST for a collision; -ENOSPC for a full
- * bus; eventfd_get's error; -ENOMEM. */
+ * bus; eventfd_get's error; -ENOMEM. Under the VM's `slots_lock`. */
 static int32_t assign(struct kvm_vm *vm, const struct kvm_ioeventfd *a)
 {
     struct iobus *b;
@@ -164,7 +167,7 @@ static int32_t assign(struct kvm_vm *vm, const struct kvm_ioeventfd *a)
 
 /** KVM_IOEVENTFD's deassign, as Linux's kvm_deassign_ioeventfd: the one
  * ioeventfd of this eventfd, bus, address, length and match. 0; -ENOENT
- * for none; eventfd_get's error. */
+ * for none; eventfd_get's error. Under the VM's `slots_lock`. */
 static int32_t deassign(struct kvm_vm *vm, const struct kvm_ioeventfd *a)
 {
     struct iobus *b = (struct iobus *)vm->iobus;
@@ -214,7 +217,7 @@ static int zone_holds(const struct zone *z, uint64_t addr, uint32_t len)
 
 /** KVM_REGISTER_COALESCED_MMIO, as Linux's
  * kvm_vm_ioctl_register_coalesced_mmio. 0; -EINVAL for a `pio` not 0 or 1;
- * -ENOSPC for a full bus; -ENOMEM. */
+ * -ENOSPC for a full bus; -ENOMEM. Under the VM's `slots_lock`. */
 static int32_t zone_add(struct kvm_vm *vm, const struct kvm_coalesced_mmio_zone *a)
 {
     struct iobus *b;
@@ -247,7 +250,7 @@ static int32_t zone_add(struct kvm_vm *vm, const struct kvm_coalesced_mmio_zone 
 /** KVM_UNREGISTER_COALESCED_MMIO, as Linux's
  * kvm_vm_ioctl_unregister_coalesced_mmio: every zone of this bus that holds
  * the whole range goes, and none is no error. 0; -EINVAL for a `pio` not 0
- * or 1. */
+ * or 1. Under the VM's `slots_lock`. */
 static int32_t zone_remove(struct kvm_vm *vm, const struct kvm_coalesced_mmio_zone *a)
 {
     struct iobus *b = (struct iobus *)vm->iobus;
@@ -287,12 +290,16 @@ int32_t kvm_iobus_ioctl(struct kvm_vm *vm, uint32_t request, uintptr_t arg)
 {
     struct kvm_coalesced_mmio_zone z;
     struct kvm_ioeventfd a;
+    int32_t r;
 
     if (request == KVM_REGISTER_COALESCED_MMIO || request == KVM_UNREGISTER_COALESCED_MMIO) {
         if (copy_from_user(&z, (const void __user *)arg, sizeof(z)) != 0) {
             return -EFAULT;
         }
-        return request == KVM_REGISTER_COALESCED_MMIO ? zone_add(vm, &z) : zone_remove(vm, &z);
+        mutex_lock(&vm->slots_lock);
+        r = request == KVM_REGISTER_COALESCED_MMIO ? zone_add(vm, &z) : zone_remove(vm, &z);
+        mutex_unlock(&vm->slots_lock);
+        return r;
     }
     if (request != KVM_IOEVENTFD) {
         return -ENOTTY;
@@ -300,10 +307,10 @@ int32_t kvm_iobus_ioctl(struct kvm_vm *vm, uint32_t request, uintptr_t arg)
     if (copy_from_user(&a, (const void __user *)arg, sizeof(a)) != 0) {
         return -EFAULT;
     }
-    if (a.flags & KVM_IOEVENTFD_FLAG_DEASSIGN) {
-        return deassign(vm, &a);
-    }
-    return assign(vm, &a);
+    mutex_lock(&vm->slots_lock);
+    r = (a.flags & KVM_IOEVENTFD_FLAG_DEASSIGN) ? deassign(vm, &a) : assign(vm, &a);
+    mutex_unlock(&vm->slots_lock);
+    return r;
 }
 
 /** The ioeventfd on bus `bus` a write of `len` bytes of `data` at `addr`
@@ -425,15 +432,18 @@ int32_t kvm_iobus_check_extension(long cap)
 
 int kvm_iobus_has_eventfd(struct kvm_vm *vm, const struct eventfd *ev)
 {
-    const struct iobus *b = (const struct iobus *)vm->iobus;
+    struct iobus *b = (struct iobus *)vm->iobus;
     const struct ioeventfd *p;
+    uint32_t flags;
 
-    for (p = b ? b->list : NULL; p; p = p->next) {
-        if (p->ev == ev) {
-            return 1;
-        }
+    if (!b) {
+        return 0;
     }
-    return 0;
+    flags = spin_lock_irqsave(&b->lock);
+    for (p = b->list; p && p->ev != ev; p = p->next) {
+    }
+    spin_unlock_irqrestore(&b->lock, flags);
+    return p != NULL;
 }
 
 void kvm_iobus_free(struct kvm_vm *vm)

@@ -1160,9 +1160,11 @@ int32_t kvm_pmu_filter(struct kvm_vm *vm, uintptr_t arg)
     }
     /* The swap and the free after it, as Linux's rcu_replace_pointer and
      * synchronize_srcu_expedited (arch/x86/kvm/pmu.c:1023-1035). */
+    mutex_lock(&vm->lock);
     old = vm->pmu_filter;
     k_barrier(); /* the filter whole before a reader can load it */
     vm->pmu_filter = f;
+    mutex_unlock(&vm->lock);
     for (i = 0; i < vm->nr_vcpus; i++) {
         kvm_vcpu_kick(vm->vcpus[i], KVM_REQ_PMU);
     }
@@ -1173,7 +1175,7 @@ int32_t kvm_pmu_filter(struct kvm_vm *vm, uintptr_t arg)
 
 int32_t kvm_pmu_enable(struct kvm_vm *vm, const struct kvm_enable_cap *cap)
 {
-    if (cap->flags || (cap->args[0] & ~(uint64_t)KVM_PMU_CAP_DISABLE) || vm->nr_vcpus) {
+    if (cap->flags || (cap->args[0] & ~(uint64_t)KVM_PMU_CAP_DISABLE) || vm->nr_created) {
         return -EINVAL;
     }
     vm->pmu_disabled = (cap->args[0] & KVM_PMU_CAP_DISABLE) != 0;

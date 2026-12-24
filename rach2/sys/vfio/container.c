@@ -31,8 +31,8 @@
 static int32_t container_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg);
 static void container_close(fd_entry_t *e);
 
-const struct file_ops vfio_container_ops = {NULL, NULL, NULL, container_ioctl, container_close,
-                                            NULL, NULL, 0};
+const struct file_ops vfio_container_ops = {
+    NULL, NULL, NULL, container_ioctl, container_close, NULL, NULL, FILE_OPS_UNLOCKED};
 
 /** An open of /dev/vfio/vfio: a new container with no group and no IOMMU
  * driver set, the descriptor's object. */
@@ -45,7 +45,8 @@ int32_t vfio_container_open(struct devfs_node *node, struct fd_entry *e, int fla
     if (c == NULL) {
         return -ENOMEM;
     }
-    c->fd_open = 1;
+    c->refs = 1;
+    mutex_init(&c->lock, "vfio_container");
     e->priv = c;
     return 0;
 }
@@ -56,7 +57,8 @@ static uint8_t devfn_of(const struct vfio_device *d)
     return (uint8_t)(d->pci.device << 3 | d->pci.function);
 }
 
-/** Take the devices of `g` back from the container's domain. */
+/** Take the devices of `g` back from the container's domain, under the
+ * container's lock. */
 static void group_detach_devices(struct vfio_container *c, struct vfio_group *g)
 {
     int i;
@@ -70,10 +72,11 @@ static void group_detach_devices(struct vfio_container *c, struct vfio_group *g)
         iommu_detach(c->domain, d->pci.bus, devfn_of(d));
     }
     g->attached = 0;
+    vfio_count(VFIO_COUNT_GROUPS, -1);
 }
 
-/** Give every device of `g` to the container's domain: 0, or the first
- * error of `iommu_attach` with none of them given. */
+/** Give every device of `g` to the container's domain, under the container's
+ * lock: 0, or the first error of `iommu_attach` with none of them given. */
 static int group_attach_devices(struct vfio_container *c, struct vfio_group *g)
 {
     int i, j, r;
@@ -92,14 +95,35 @@ static int group_attach_devices(struct vfio_container *c, struct vfio_group *g)
         }
     }
     g->attached = 1;
+    vfio_count(VFIO_COUNT_GROUPS, 1);
     return 0;
 }
 
+/** Mark the pages of `dma` taken back, and count them no more: 1, or 0 when
+ * they were already. No page of it is mapped after that (`dma_map_pages`), so
+ * whoever marked it unmaps its IOVA next. Any context. */
+static int dma_take(struct vfio_dma *dma)
+{
+    uint32_t flags = spin_lock_irqsave(&dma->lock);
+    int ram, taken = !dma->gone;
+
+    dma->gone = 1;
+    if (dma->counted) {
+        dma->counted = 0;
+        ram = (int)pin_ram_count(dma->pin);
+        vfio_count(VFIO_COUNT_RAM, -ram);
+        vfio_count(VFIO_COUNT_IO_PAGES, ram - (int)pin_count(dma->pin));
+    }
+    spin_unlock_irqrestore(&dma->lock, flags);
+    return taken;
+}
+
 /** Remove the mapping `dma` from the domain and from `c`'s list, unpin
- * its pages and free it. Does not sleep, so that a walk of the list or a
- * release of the container stays whole under the big kernel lock, as
- * Linux's Type1 holds iommu->lock across its unpin: a mapping file the pin
- * held waits for `mm_reap`, which the operation runs at its end. */
+ * its pages and free it, under `c`'s lock, as Linux's Type1 holds iommu->lock
+ * across its unpin. Does not sleep: a mapping file the pin held waits for
+ * `mm_reap`, which the operation runs at its end, with no lock held. A call of
+ * the memory manager's that takes the pages back meanwhile has ended when
+ * `unpin` returns, so that the domain may go next. */
 static void dma_remove(struct vfio_container *c, struct vfio_dma *dma)
 {
     struct vfio_dma **pp;
@@ -110,18 +134,17 @@ static void dma_remove(struct vfio_container *c, struct vfio_dma *dma)
             break;
         }
     }
-    if (dma->pin != NULL && pin_live(dma->pin)) {
+    if (dma_take(dma)) {
         (void)iommu_unmap(c->domain, dma->iova, dma->size);
     }
-    if (dma->pin != NULL) {
-        unpin(dma->pin);
-    }
+    unpin(dma->pin);
     c->ndma--;
+    vfio_count(VFIO_COUNT_DMAS, -1);
     kfree(dma);
 }
 
 /** Drop the Type1 driver of `c`, as Linux's release of it: every mapping,
- * and the domain, which no device is in any longer. */
+ * and the domain, which no device is in any longer. Under `c`'s lock. */
 static void type1_release(struct vfio_container *c)
 {
     while (c->dmas != NULL) {
@@ -134,38 +157,38 @@ static void type1_release(struct vfio_container *c)
     c->iommu_type = 0;
 }
 
-/** Free `c` once its descriptor is closed and no group is in it. */
-static void container_maybe_free(struct vfio_container *c)
+/** Drop a reference to `c`, with its lock not held. The last frees it: the
+ * driver went with the last group, whose reference was one. */
+static void container_put(struct vfio_container *c)
 {
-    if (c->fd_open || c->groups != NULL) {
-        return;
+    if (ref_put(&c->refs)) {
+        kfree(c);
     }
-    type1_release(c);
-    kfree(c);
 }
 
-/** Put `g` in `c`, its devices in the domain if the driver is set. 0, or
- * the error of the attach. */
+/** Put `g` in `c`, whose descriptor the caller holds, its devices in the
+ * domain if the driver is set, under `g`'s lock. 0, or the error of the
+ * attach. */
 int vfio_container_attach(struct vfio_container *c, struct vfio_group *g)
 {
     int r;
 
-    if (c->iommu_type != 0) {
-        r = group_attach_devices(c, g);
-        if (r != 0) {
-            return r;
-        }
+    mutex_lock(&c->lock);
+    r = c->iommu_type != 0 ? group_attach_devices(c, g) : 0;
+    if (r == 0) {
+        ref_get(&c->refs);
+        g->container = c;
+        g->next_in_container = c->groups;
+        c->groups = g;
     }
-    g->container = c;
-    g->next_in_container = c->groups;
-    c->groups = g;
-    return 0;
+    mutex_unlock(&c->lock);
+    return r;
 }
 
-/** Take `g` out of its container. The last group out releases the driver,
- * as on Linux, and frees a container whose descriptor is closed. The
- * mapped files the pins held are released last, once nothing here uses
- * the container. */
+/** Take `g` out of its container, if it is in one, under `g`'s lock. The last
+ * group out releases the driver, as on Linux, and frees a container whose
+ * descriptor is closed. The caller runs `mm_reap` once it holds no lock, for
+ * the mapped files the pins held. */
 void vfio_container_detach(struct vfio_group *g)
 {
     struct vfio_container *c = g->container;
@@ -174,6 +197,7 @@ void vfio_container_detach(struct vfio_group *g)
     if (c == NULL) {
         return;
     }
+    mutex_lock(&c->lock);
     group_detach_devices(c, g);
     for (pp = &c->groups; *pp != NULL; pp = &(*pp)->next_in_container) {
         if (*pp == g) {
@@ -186,8 +210,8 @@ void vfio_container_detach(struct vfio_group *g)
     if (c->groups == NULL) {
         type1_release(c);
     }
-    container_maybe_free(c);
-    mm_reap();
+    mutex_unlock(&c->lock);
+    container_put(c);
 }
 
 /** The last close of a container's descriptor; the groups in it keep it. */
@@ -197,9 +221,7 @@ static void container_close(fd_entry_t *e)
 
     e->priv = NULL;
     if (c != NULL) {
-        c->fd_open = 0;
-        container_maybe_free(c);
-        mm_reap();
+        container_put(c);
     }
 }
 
@@ -219,13 +241,13 @@ int vfio_container_check_extension(const struct vfio_container *c, uintptr_t ext
 }
 
 /**
- * VFIO_SET_IOMMU: set the Type1 driver, version 1 or 2, giving the devices
- * of every group in `c` to a new domain. -EINVAL with no group or another
- * type, -EBUSY once set, -EPERM on a host without interrupt remapping
- * unless the boot line allows it, as Linux's allow_unsafe_interrupts,
- * -ENOMEM, or the attach's error.
+ * VFIO_SET_IOMMU: set the Type1 driver, version 1 or 2, giving the devices of
+ * every group in `c` to a new domain, under `c`'s lock. -EINVAL with no group
+ * or another type, -EBUSY once set, -EPERM on a host without interrupt
+ * remapping unless the boot line allows it, as Linux's
+ * allow_unsafe_interrupts, -ENOMEM, or the attach's error.
  */
-static int32_t set_iommu(struct vfio_container *c, uintptr_t type)
+static int32_t set_iommu_locked(struct vfio_container *c, uintptr_t type)
 {
     struct vfio_group *g, *h;
     int r;
@@ -261,6 +283,17 @@ static int32_t set_iommu(struct vfio_container *c, uintptr_t type)
     }
     c->iommu_type = (int)type;
     return 0;
+}
+
+/** VFIO_SET_IOMMU: `set_iommu_locked` in a hold of `c`'s lock. */
+static int32_t set_iommu(struct vfio_container *c, uintptr_t type)
+{
+    int32_t r;
+
+    mutex_lock(&c->lock);
+    r = set_iommu_locked(c, type);
+    mutex_unlock(&c->lock);
+    return r;
 }
 
 /** Take [start, end] out of the `n` sorted ranges of `out`, which may grow
@@ -300,7 +333,7 @@ static int exclude(struct vfio_iova_range *out, int n, int max, uint64_t start, 
  * The IOVA ranges of `c`'s domain a mapping may use, as Linux's Type1
  * keeps them: the domain's addresses less the reserved regions of every
  * device in the container but the relaxable ones, sorted, in `out`, up
- * to `max`. Their count.
+ * to `max`. Their count. Under `c`'s lock, with the driver set.
  */
 static int iova_ranges(const struct vfio_container *c, struct vfio_iova_range *out, int max)
 {
@@ -343,7 +376,8 @@ static int iova_valid(const struct vfio_container *c, uint64_t iova, uint64_t la
  * VFIO_IOMMU_GET_INFO, as Linux's Type1 answers it: the page sizes, and
  * with room for them the capabilities, the valid IOVA ranges and the
  * mappings still available, each at an 8-byte boundary. With too little
- * room for the capabilities, `argsz` says how much they need.
+ * room for the capabilities, `argsz` says how much they need. -EINVAL once
+ * the last group has gone and the driver with it.
  */
 static int32_t get_info(struct vfio_container *c, uintptr_t arg)
 {
@@ -352,7 +386,7 @@ static int32_t get_info(struct vfio_container *c, uintptr_t arg)
     struct vfio_iommu_type1_info_dma_avail avail;
     struct vfio_iova_range r[IOVA_RANGES_MAX];
     uint32_t minsz = offsetof(struct vfio_iommu_type1_info, cap_offset);
-    uint32_t iova_size, avail_size, at;
+    uint32_t iova_size, avail_size, at, ndma;
     int n;
 
     if (copy_from_user(&info, (const void __user *)arg, minsz) != 0) {
@@ -369,7 +403,13 @@ static int32_t get_info(struct vfio_container *c, uintptr_t arg)
     info.cap_offset = 0;
     info.pad = 0;
     if (minsz == sizeof(info)) {
-        n = iova_ranges(c, r, IOVA_RANGES_MAX);
+        mutex_lock(&c->lock);
+        n = c->iommu_type != 0 ? iova_ranges(c, r, IOVA_RANGES_MAX) : -1;
+        ndma = c->ndma;
+        mutex_unlock(&c->lock);
+        if (n < 0) {
+            return -EINVAL;
+        }
         iova_size = (uint32_t)(sizeof(cap) + (uint32_t)n * sizeof(r[0]));
         avail_size = (uint32_t)((sizeof(avail) + 7u) & ~7u);
         info.flags |= VFIO_IOMMU_INFO_CAPS;
@@ -385,7 +425,7 @@ static int32_t get_info(struct vfio_container *c, uintptr_t arg)
             k_memset(&avail, 0, sizeof(avail));
             avail.header.id = VFIO_IOMMU_TYPE1_INFO_DMA_AVAIL;
             avail.header.version = 1;
-            avail.avail = VFIO_DMA_MAX - c->ndma;
+            avail.avail = VFIO_DMA_MAX - ndma;
             if (copy_to_user((void __user *)(arg + at), &cap, sizeof(cap)) != 0 ||
                 copy_to_user((void __user *)(arg + at + sizeof(cap)), r,
                              (uint32_t)n * sizeof(r[0])) != 0 ||
@@ -407,12 +447,15 @@ static int32_t get_info(struct vfio_container *c, uintptr_t arg)
  * invalidation reaches the domain while the device runs, as Linux's type1,
  * which takes them in vfio_iommu_type1_detach_group (vfio_iommu_type1.c:2455,
  * :2508 in 6.12.115), called from vfio_group_detach_container
- * (container.c:480) after the device's release. */
+ * (container.c:480) after the device's release. It takes no lock that sleeps
+ * and may run on any processor beside the container's calls: the mapping, its
+ * container and the domain stay until the `unpin` of `dma_remove`, which waits
+ * for it, and pages not yet mapped when it comes never are. */
 static void dma_released(struct pin *pin, void *owner)
 {
     struct vfio_dma *dma = (struct vfio_dma *)owner;
 
-    if (dma->container->domain != NULL) {
+    if (dma_take(dma)) {
         klog(KLOG_INFO, "vfio", "dma: taken back: 0x%lx, %lu pages, %lu of them RAM",
              (unsigned long)dma->iova, (unsigned long)pin_count(pin),
              (unsigned long)pin_ram_count(pin));
@@ -425,55 +468,87 @@ static void dma_released(struct pin *pin, void *owner)
  * mappings of RAM its domain no longer maps to their pinned frames, the
  * first of them, and the DMA faults counted so far. A device of `c` that
  * still runs has had its reads and writes of such a page blocked since it
- * went. Called at the release of the device NAME, before its reset, with
- * the big kernel lock held; reads the domain's tables page by page and
- * takes no lock, since nothing maps or unmaps in `c` meanwhile.
+ * went. Called at the release of the device NAME, before its reset. It holds
+ * `c`'s lock, under which nothing maps in `c`, and reads the domain's tables
+ * page by page; a mapping whose pages are taken back meanwhile is not counted.
  */
-void vfio_container_audit(const struct vfio_container *c, const char *name)
+void vfio_container_audit(struct vfio_container *c, const char *name)
 {
     const struct vfio_dma *dma;
-    unsigned long pages = 0, lost = 0;
-    uint64_t first = 0, iova;
+    unsigned long pages = 0, lost = 0, missing;
+    uint64_t first = 0, at = 0, iova;
     uint32_t i, n;
 
-    if (c == NULL || c->domain == NULL) {
+    if (c == NULL) {
+        return;
+    }
+    mutex_lock(&c->lock);
+    if (c->domain == NULL) {
+        mutex_unlock(&c->lock);
         return;
     }
     for (dma = c->dmas; dma != NULL; dma = dma->next) {
-        if (dma->pin == NULL || !pin_live(dma->pin) ||
-            pin_ram_count(dma->pin) != pin_count(dma->pin)) {
+        if (pin_ram_count(dma->pin) != pin_count(dma->pin)) {
             continue;
         }
         n = pin_count(dma->pin);
+        missing = 0;
         for (i = 0; i < n; i++) {
             iova = dma->iova + (uint64_t)i * PAGE_4K;
             if (iommu_iova_to_phys(c->domain, iova) != (uint64_t)pin_phys(dma->pin, i) &&
-                lost++ == 0) {
-                first = iova;
+                missing++ == 0) {
+                at = iova;
             }
         }
+        if (dma->gone) {
+            continue;
+        }
+        if (lost == 0) {
+            first = at;
+        }
+        lost += missing;
         pages += n;
     }
+    mutex_unlock(&c->lock);
     klog(lost != 0 ? KLOG_WARN : KLOG_INFO, "vfio",
          "release: %s: %lu of %lu pages of RAM out of the domain, the first at 0x%lx; %lu DMA "
          "faults",
          name, lost, pages, (unsigned long)first, iommu_dma_faults());
 }
 
-/** Map the pinned pages of `dma` at its IOVA, each run of physically
- * contiguous pages at once: 0, or the error with nothing mapped. */
+/**
+ * Map the pinned pages of `dma` at its IOVA, each run of physically
+ * contiguous pages at once, and count them: 0, or the error with nothing
+ * mapped. Each run is mapped in a hold of the mapping's lock that finds the
+ * pages not taken back, so that `dma_released`, which marks them taken back
+ * under it, unmaps every run mapped before and none is mapped after; the
+ * mapping is then one whose pages went, as if they had just after the call.
+ */
 static int dma_map_pages(struct vfio_container *c, struct vfio_dma *dma)
 {
-    uint32_t pages = pin_count(dma->pin), i = 0, run;
+    uint32_t pages = pin_count(dma->pin), ram = pin_ram_count(dma->pin), i = 0, run, flags;
     uint64_t phys;
-    int r;
+    int r, gone;
 
     while (i < pages) {
         phys = pin_phys(dma->pin, i);
         for (run = 1; i + run < pages && pin_phys(dma->pin, i + run) == phys + run * PAGE_4K;
              run++) {
         }
-        r = iommu_map(c->domain, dma->iova + (uint64_t)i * PAGE_4K, phys, run * PAGE_4K, dma->prot);
+        flags = spin_lock_irqsave(&dma->lock);
+        gone = dma->gone;
+        r = gone ? 0
+                 : iommu_map(c->domain, dma->iova + (uint64_t)i * PAGE_4K, phys, run * PAGE_4K,
+                             dma->prot);
+        if (r == 0 && !gone && i + run == pages) {
+            dma->counted = 1;
+            vfio_count(VFIO_COUNT_RAM, (int)ram);
+            vfio_count(VFIO_COUNT_IO_PAGES, (int)(pages - ram));
+        }
+        spin_unlock_irqrestore(&dma->lock, flags);
+        if (gone) {
+            return 0;
+        }
         if (r != 0) {
             if (i != 0) {
                 (void)iommu_unmap(c->domain, dma->iova, (uint64_t)i * PAGE_4K);
@@ -485,13 +560,17 @@ static int dma_map_pages(struct vfio_container *c, struct vfio_dma *dma)
     return 0;
 }
 
-/** The checks of a MAP_DMA that need no pages, in Linux's order. 0 or the
- * errno. */
+/** The checks of a MAP_DMA that need no pages, in Linux's order, under `c`'s
+ * lock. 0 or the errno, -EINVAL once the driver has gone with the last
+ * group. */
 static int32_t map_check(const struct vfio_container *c, const struct vfio_iommu_type1_dma_map *m)
 {
     const struct vfio_dma *dma;
     uint64_t last = m->iova + m->size - 1;
 
+    if (c->iommu_type == 0) {
+        return -EINVAL;
+    }
     if ((m->flags & ~(VFIO_DMA_MAP_FLAG_READ | VFIO_DMA_MAP_FLAG_WRITE)) != 0) {
         return -EINVAL;
     }
@@ -517,15 +596,57 @@ static int32_t map_check(const struct vfio_container *c, const struct vfio_iommu
     return 0;
 }
 
+/** Pin and map what `m` asks for, whose checks have passed, and put the
+ * mapping in `c`'s list, under `c`'s lock. 0, or the errno with nothing
+ * kept. */
+static int32_t dma_add(struct vfio_container *c, const struct vfio_iommu_type1_dma_map *m)
+{
+    struct vfio_dma *dma = (struct vfio_dma *)kzalloc(sizeof(*dma)), **pp;
+    int32_t r;
+
+    if (dma == NULL) {
+        return -ENOMEM;
+    }
+    spin_lock_init(&dma->lock, "vfio_dma");
+    dma->iova = m->iova;
+    dma->size = m->size;
+    dma->vaddr = m->vaddr;
+    dma->prot = ((m->flags & VFIO_DMA_MAP_FLAG_READ) ? IOMMU_READ : 0) |
+                ((m->flags & VFIO_DMA_MAP_FLAG_WRITE) ? IOMMU_WRITE : 0);
+    dma->container = c;
+    dma->holder.release = dma_released;
+    dma->holder.owner = dma;
+    dma->holder.flags = PIN_KEEP_PAST_END;
+    r = pin_user(vfio_hw_mm(), (uintptr_t)m->vaddr, (uintptr_t)m->size,
+                 PIN_IO | PIN_SLOW | PIN_LONGTERM |
+                     ((m->flags & VFIO_DMA_MAP_FLAG_WRITE) ? PIN_WRITE : 0u),
+                 &dma->holder, &dma->pin);
+    if (r == 0) {
+        r = dma_map_pages(c, dma);
+        if (r != 0) {
+            unpin(dma->pin);
+        }
+    }
+    if (r != 0) {
+        kfree(dma);
+        return r;
+    }
+    for (pp = &c->dmas; *pp != NULL && (*pp)->iova < dma->iova; pp = &(*pp)->next) {
+    }
+    dma->next = *pp;
+    *pp = dma;
+    c->ndma++;
+    vfio_count(VFIO_COUNT_DMAS, 1);
+    return 0;
+}
+
 /** VFIO_IOMMU_MAP_DMA: pin the caller's [vaddr, vaddr + size) and map it at
- * [iova, iova + size) with the access the flags give. The pin may sleep,
- * and another thread may meanwhile map the same IOVA or take the last
- * group out, which releases the driver, so the checks run again after it,
- * as Linux's Type1 makes them all under iommu->lock. */
+ * [iova, iova + size) with the access the flags give, the checks, the pin,
+ * which may sleep, and the mapping in one hold of the container's lock, as
+ * Linux's Type1 makes them all under iommu->lock. */
 static int32_t map_dma(struct vfio_container *c, uintptr_t arg)
 {
     struct vfio_iommu_type1_dma_map m;
-    struct vfio_dma *dma, **pp;
     int32_t r;
 
     if (copy_from_user(&m, (const void __user *)arg, sizeof(m)) != 0) {
@@ -534,46 +655,31 @@ static int32_t map_dma(struct vfio_container *c, uintptr_t arg)
     if (m.argsz < sizeof(m)) {
         return -EINVAL;
     }
+    mutex_lock(&c->lock);
     r = map_check(c, &m);
-    if (r != 0) {
-        return r;
-    }
-    dma = (struct vfio_dma *)kzalloc(sizeof(*dma));
-    if (dma == NULL) {
-        return -ENOMEM;
-    }
-    dma->iova = m.iova;
-    dma->size = m.size;
-    dma->vaddr = m.vaddr;
-    dma->prot = ((m.flags & VFIO_DMA_MAP_FLAG_READ) ? IOMMU_READ : 0) |
-                ((m.flags & VFIO_DMA_MAP_FLAG_WRITE) ? IOMMU_WRITE : 0);
-    dma->container = c;
-    dma->holder.release = dma_released;
-    dma->holder.owner = dma;
-    dma->holder.flags = PIN_KEEP_PAST_END;
-    r = pin_user(vfio_hw_mm(), (uintptr_t)m.vaddr, (uintptr_t)m.size,
-                 PIN_IO | PIN_SLOW | PIN_LONGTERM |
-                     ((m.flags & VFIO_DMA_MAP_FLAG_WRITE) ? PIN_WRITE : 0u),
-                 &dma->holder, &dma->pin);
     if (r == 0) {
-        r = c->iommu_type == 0 ? -EINVAL : map_check(c, &m);
-        if (r == 0) {
-            r = dma_map_pages(c, dma);
-        }
-        if (r != 0) {
-            unpin(dma->pin);
-        }
+        r = dma_add(c, &m);
     }
+    mutex_unlock(&c->lock);
     if (r != 0) {
-        kfree(dma);
         mm_reap();
-        return r;
     }
-    for (pp = &c->dmas; *pp != NULL && (*pp)->iova < dma->iova; pp = &(*pp)->next) {
+    return r;
+}
+
+/** Whether an unmap of [first, last] would split a mapping of `c`, which
+ * version 2 of the driver refuses. Under `c`'s lock. */
+static int unmap_splits(const struct vfio_container *c, uint64_t first, uint64_t last)
+{
+    const struct vfio_dma *dma;
+
+    for (dma = c->dmas; dma != NULL; dma = dma->next) {
+        uint64_t dlast = dma->iova + dma->size - 1;
+
+        if ((dma->iova < first && dlast >= first) || (dma->iova <= last && dlast > last)) {
+            return 1;
+        }
     }
-    dma->next = *pp;
-    *pp = dma;
-    c->ndma++;
     return 0;
 }
 
@@ -582,6 +688,7 @@ static int32_t map_dma(struct vfio_container *c, uintptr_t arg)
  * VFIO_DMA_UNMAP_FLAG_ALL every one, and write the bytes removed in `size`.
  * Version 2 refuses with -EINVAL a range that would split a mapping;
  * version 1 removes each mapping the range touches whole, as Linux's.
+ * -EINVAL once the driver has gone with the last group.
  */
 static int32_t unmap_dma(struct vfio_container *c, uintptr_t arg)
 {
@@ -603,14 +710,11 @@ static int32_t unmap_dma(struct vfio_container *c, uintptr_t arg)
         return -EINVAL;
     }
     last = all ? ~0ull : u.iova + u.size - 1;
-    if (c->iommu_type == VFIO_TYPE1v2_IOMMU && !all) {
-        for (dma = c->dmas; dma != NULL; dma = dma->next) {
-            uint64_t dlast = dma->iova + dma->size - 1;
-
-            if ((dma->iova < u.iova && dlast >= u.iova) || (dma->iova <= last && dlast > last)) {
-                return -EINVAL;
-            }
-        }
+    mutex_lock(&c->lock);
+    if (c->iommu_type == 0 ||
+        (c->iommu_type == VFIO_TYPE1v2_IOMMU && !all && unmap_splits(c, u.iova, last))) {
+        mutex_unlock(&c->lock);
+        return -EINVAL;
     }
     for (dma = c->dmas; dma != NULL; dma = next) {
         next = dma->next;
@@ -619,6 +723,7 @@ static int32_t unmap_dma(struct vfio_container *c, uintptr_t arg)
             dma_remove(c, dma);
         }
     }
+    mutex_unlock(&c->lock);
     mm_reap();
     u.size = done;
     return copy_to_user((void __user *)arg, &u, sizeof(u)) != 0 ? -EFAULT : 0;

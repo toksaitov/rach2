@@ -47,7 +47,8 @@ struct vfs_xattr;
  * whether the calling process may have `access`, DEVFS_ACC_ bits, to the
  * device `major`:`minor`, a block device when `block` is nonzero and a
  * character device otherwise. Returns 0, or -EPERM to refuse. It runs in
- * the caller's context with the big lock held, and may not sleep.
+ * the caller's context, takes the locks of what it reads itself, and may not
+ * sleep.
  */
 typedef int (*devfs_policy_fn)(int block, uint32_t major, uint32_t minor, unsigned access);
 
@@ -162,11 +163,14 @@ int devfs_fd_stat_unlocked(const struct fd_entry *e);
  * and the group `gid`, each left as it is when (uint32_t)-1, as udev sets
  * the nodes of Linux's devtmpfs; `devfs_stat`, `devfs_owner` and the check
  * of an open read them, and a node registered anew starts again as root's
- * with its driver's mode. The caller has checked the caller's right.
- * Returns 0, -ENOENT for no such device, or -ENOSPC when DEVFS_OWNED_MAX
- * devices have attributes already.
+ * with its driver's mode. The caller has judged its right by the owner `ouid`
+ * and the group `ogid` that `devfs_owner` gave it, and the look at them and
+ * the store are one step. Returns 0, -EAGAIN when the device has another owner
+ * or group by now, for the caller to judge again, -ENOENT for no such device,
+ * or -ENOSPC when DEVFS_OWNED_MAX devices have attributes already.
  */
-int32_t devfs_setattr(const char *name, uint32_t mode, uint32_t uid, uint32_t gid);
+int32_t devfs_setattr(const char *name, uint32_t ouid, uint32_t ogid, uint32_t mode, uint32_t uid,
+                      uint32_t gid);
 
 struct disk;
 struct part_table;

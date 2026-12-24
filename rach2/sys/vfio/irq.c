@@ -3,7 +3,9 @@
  * Linux's vfio_pci_intrs.c gives them: the line, masked by Interrupt
  * Disable at each interrupt until the owner unmasks it; MSI; MSI-X entry
  * by entry, each through its remapping entry when the host remaps; and the
- * error and request eventfds, which this kernel never signals.
+ * error and request eventfds, which this kernel never signals. What an owner
+ * sets up is under the device's `igate`, and what the line's handler changes
+ * under its `irqlock` (vfio.h), as Linux has them.
  */
 
 #include "vfio.h"
@@ -26,11 +28,6 @@
 
 /* The interrupt each message vector VFIO took is for, or NULL. */
 static struct vfio_irq *vector_irq[256];
-
-/* The platform lines VFIO's line handler is on; it is never taken off,
- * since a line's chain keeps its handlers, and passes over a line that no
- * device of VFIO's has now. */
-static unsigned char line_hooked[256];
 
 /* An unmask eventfd's hook, which unmasks the line when the owner writes
  * the eventfd, Linux's virqfd for INTx. */
@@ -71,7 +68,7 @@ static int32_t fd_at(const uint8_t *data, uint32_t i)
     return fd;
 }
 
-/** Write the command word for the line's state now. */
+/** Write the command word for the line's state now, under `irqlock`. */
 static void intx_apply(struct vfio_device *d)
 {
     uint16_t cmd = pci_read_config16(DEV(d), PCI_COMMAND);
@@ -79,15 +76,52 @@ static void intx_apply(struct vfio_device *d)
     pci_write_config16(DEV(d), PCI_COMMAND, vfio_config_command(d, cmd));
 }
 
+/** Make `type`, VFIO_PCI_*_IRQ_INDEX or -1, the kind of interrupt `d` has, with
+ * the line masked by VFIO when `masked`, and write the command word for it.
+ * Under `igate`. */
+static void type_set(struct vfio_device *d, int type, int masked)
+{
+    uint32_t flags = spin_lock_irqsave(&d->irqlock);
+
+    d->irq_type = type;
+    d->intx_masked = masked;
+    intx_apply(d);
+    spin_unlock_irqrestore(&d->irqlock, flags);
+}
+
+/** Mask the line unless it is masked or not the device's interrupt, under
+ * `igate`. */
+static void intx_mask(struct vfio_device *d)
+{
+    uint32_t flags = spin_lock_irqsave(&d->irqlock);
+
+    if (d->irq_type == VFIO_PCI_INTX_IRQ_INDEX && !d->intx_masked) {
+        d->intx_masked = 1;
+        intx_apply(d);
+    }
+    spin_unlock_irqrestore(&d->irqlock, flags);
+}
+
 /** Notify the owner of an INTx interrupt without feeding it back to this
  * device's unmask hook when both roles name the same counter; nothing while
  * the owner's Interrupt Disable is set, as Linux's vfio_send_intx_eventfd
- * with virq_disabled. */
+ * with virq_disabled. Under `igate`, or from the line's handler, for which an
+ * eventfd and a hook taken out stay until it has returned (`line_sync`); the
+ * signal is made without `irqlock`, as Linux's. */
 static void intx_notify(const struct vfio_device *d)
 {
-    if (d->intx.trigger != NULL && !d->vcmd_intx) {
-        eventfd_signal_except(d->intx.trigger, d->unmask_hook);
+    struct eventfd *ev = d->intx.trigger;
+
+    if (ev != NULL && !d->vcmd_intx) {
+        eventfd_signal_except(ev, d->unmask_hook);
     }
+}
+
+/** Wait until no handler of `d`'s line that began before the call runs, as
+ * Linux's synchronize_irq. */
+static void line_sync(const struct vfio_device *d)
+{
+    isr_vector_sync(IRQ_VECTOR(d->pci.irq));
 }
 
 /** A message's interrupt: its eventfd's signal, under the eventfd's own lock
@@ -108,23 +142,31 @@ static void msi_isr(isr_params_t *params)
  * A platform line's interrupt: each device of VFIO's on the line whose
  * line is asserted and not masked is masked by Interrupt Disable and its
  * eventfd signalled, as Linux's vfio_intx_handler with
- * pci_check_and_mask_intx. The owner unmasks it once it has served it.
+ * pci_check_and_mask_intx. The owner unmasks it once it has served it. It
+ * runs without the big lock (ISR_UNLOCKED), the test and the mask in one hold
+ * of the device's `irqlock`.
  */
 static void intx_isr(isr_params_t *params)
 {
     unsigned int line = (unsigned int)params->vector - IRQ_VECTOR(0);
-    int i;
+    uint32_t flags;
+    int i, asserted;
 
     for (i = 0; i < vfio_ndevices; i++) {
         struct vfio_device *d = &vfio_devices[i];
 
-        if (d->refs == 0 || d->irq_type != VFIO_PCI_INTX_IRQ_INDEX || d->pci.irq != line ||
-            d->intx_masked || d->power_low || d->resetting) {
+        if (d->irq_type != VFIO_PCI_INTX_IRQ_INDEX || d->pci.irq != line) {
             continue;
         }
-        if (pci_read_config16(DEV(d), PCI_STATUS) & STATUS_INTX) {
+        flags = spin_lock_irqsave(&d->irqlock);
+        asserted = d->irq_type == VFIO_PCI_INTX_IRQ_INDEX && !d->intx_masked && !d->power_low &&
+                   !d->resetting && (pci_read_config16(DEV(d), PCI_STATUS) & STATUS_INTX) != 0;
+        if (asserted) {
             d->intx_masked = 1;
             intx_apply(d);
+        }
+        spin_unlock_irqrestore(&d->irqlock, flags);
+        if (asserted) {
             intx_notify(d);
         }
     }
@@ -133,75 +175,67 @@ static void intx_isr(isr_params_t *params)
 /** Unmask the line, unless the device still asserts it: then it stays
  * masked and the eventfd is signalled again, as Linux's
  * __vfio_pci_intx_unmask. Nothing while the owner's Interrupt Disable is
- * set, which keeps the mask until it is clear. */
+ * set, which keeps the mask until it is clear. Under `igate`. */
 static void intx_unmask(struct vfio_device *d)
 {
-    if (d->irq_type != VFIO_PCI_INTX_IRQ_INDEX || !d->intx_masked || d->vcmd_intx) {
-        return;
+    uint32_t flags = spin_lock_irqsave(&d->irqlock);
+    int again = 0;
+
+    if (d->irq_type == VFIO_PCI_INTX_IRQ_INDEX && d->intx_masked && !d->vcmd_intx) {
+        again = (pci_read_config16(DEV(d), PCI_STATUS) & STATUS_INTX) != 0;
+        if (!again) {
+            d->intx_masked = 0;
+            intx_apply(d);
+        }
     }
-    if (pci_read_config16(DEV(d), PCI_STATUS) & STATUS_INTX) {
+    spin_unlock_irqrestore(&d->irqlock, flags);
+    if (again) {
         intx_notify(d);
-        return;
     }
-    d->intx_masked = 0;
-    intx_apply(d);
 }
 
-/** Queue an unmask under the eventfd's spinlock and take the counter.
- * The worker owns the device state and signals outside that lock. */
+/** Queue an unmask under the eventfd's spinlock and take the counter. The
+ * work (`vfio_irq_unmask_work`) signals outside that lock. */
 static int unmask_signal(struct eventfd_hook *h)
 {
     struct vfio_device *d = ((struct unmask_hook *)h)->d;
 
     if (arch_atomic_xchg(&d->unmask_pending, 1) == 0) {
-        vfio_hw_irq_wake();
+        (void)work_queue(work_shared, &d->unmask_work);
     }
     return 1;
 }
 
-int vfio_irq_pending(void *arg)
+/** Serve the unmask request of an eventfd, as the thread of Linux's virqfd
+ * does, unless the eventfd was dropped since (`unmask_drop`). */
+void vfio_irq_unmask_work(struct work *work)
 {
-    int i;
+    struct vfio_device *d =
+        (struct vfio_device *)(void *)((char *)work - offsetof(struct vfio_device, unmask_work));
 
-    (void)arg;
-    for (i = 0; i < vfio_ndevices; i++) {
-        if (vfio_devices[i].unmask_pending) {
-            return 1;
-        }
+    mutex_lock(&d->igate);
+    if (arch_atomic_xchg(&d->unmask_pending, 0)) {
+        intx_unmask(d);
     }
-    return 0;
+    mutex_unlock(&d->igate);
 }
 
-void vfio_irq_work(void)
-{
-    int i;
-
-    for (i = 0; i < vfio_ndevices; i++) {
-        struct vfio_device *d = &vfio_devices[i];
-
-        if (!d->unmask_pending) {
-            continue;
-        }
-        mutex_lock(&d->state_lock);
-        if (arch_atomic_xchg(&d->unmask_pending, 0)) {
-            intx_unmask(d);
-        }
-        mutex_unlock(&d->state_lock);
-    }
-}
-
-/** Drop the unmask eventfd, if any. */
+/** Drop the unmask eventfd, if any, and a request of it not yet served, under
+ * `igate`. */
 static void unmask_drop(struct vfio_device *d)
 {
+    struct eventfd_hook *hook = d->unmask_hook;
+
     if (d->intx_unmask == NULL) {
         return;
     }
-    (void)eventfd_hook_remove(d->intx_unmask, d->unmask_hook, NULL);
+    (void)eventfd_hook_remove(d->intx_unmask, hook, NULL);
     (void)arch_atomic_xchg(&d->unmask_pending, 0);
     eventfd_put(d->intx_unmask);
-    kfree(d->unmask_hook);
     d->intx_unmask = NULL;
     d->unmask_hook = NULL;
+    line_sync(d);
+    kfree(hook);
 }
 
 /** Make the eventfd `fd` the line's unmask eventfd, or with -1 drop it. */
@@ -217,11 +251,6 @@ static int32_t unmask_set(struct vfio_device *d, int32_t fd)
     }
     ev = eventfd_get(fd, &err);
     if (ev == NULL) {
-        return err;
-    }
-    err = vfio_hw_irq_start();
-    if (err != 0) {
-        eventfd_put(ev);
         return err;
     }
     u = (struct unmask_hook *)kzalloc(sizeof(*u));
@@ -241,9 +270,9 @@ static int32_t unmask_set(struct vfio_device *d, int32_t fd)
 
 /** Replace the eventfd `*slot` by the one of `fd`, or with -1 by none.
  * Publish the new target before dropping the one an ISR could see: `vector`
- * is the message vector whose handler reads the slot without the big lock,
- * which is waited for before the old one goes, or -1 for a slot read under
- * it or by no handler. */
+ * is the vector, a message's or the line's, whose handler reads the slot,
+ * which is waited for before the old one goes, or -1 for a slot no handler
+ * reads. Under `igate`. */
 static int32_t trigger_set(struct eventfd **slot, int32_t fd, int vector)
 {
     struct eventfd *ev = NULL;
@@ -266,48 +295,60 @@ static int32_t trigger_set(struct eventfd **slot, int32_t fd, int vector)
     return 0;
 }
 
-/** Stop the line: its eventfds dropped and Interrupt Disable on. */
+/** Stop the line: Interrupt Disable on and its eventfds dropped. */
 static void intx_disable(struct vfio_device *d)
 {
+    type_set(d, -1, 0);
     unmask_drop(d);
-    (void)trigger_set(&d->intx.trigger, -1, -1);
-    d->irq_type = -1;
-    d->intx_masked = 0;
-    intx_apply(d);
+    (void)trigger_set(&d->intx.trigger, -1, IRQ_VECTOR(d->pci.irq));
 }
 
-/** Take the line with the eventfd `fd`: 0 or the errno. */
+/** Take the line with the eventfd `fd`: 0 or the errno. The handler is never
+ * taken off the line, since a line's chain keeps its handlers, and passes over
+ * a line that no device of VFIO's has now; a second registration of it changes
+ * nothing. */
 static int32_t intx_enable(struct vfio_device *d, int32_t fd)
 {
     int32_t r = trigger_set(&d->intx.trigger, fd, -1);
+    uint32_t flags;
 
     if (r != 0) {
         return r;
     }
-    if (!line_hooked[d->pci.irq]) {
-        register_isr_handler((uint8_t)IRQ_VECTOR(d->pci.irq), intx_isr, "vfio-intx");
-        line_hooked[d->pci.irq] = 1;
-    }
+    register_isr_handler((uint8_t)IRQ_VECTOR(d->pci.irq), intx_isr, "vfio-intx");
+    isr_register_flags((uint8_t)IRQ_VECTOR(d->pci.irq), intx_isr, ISR_UNLOCKED);
+    flags = spin_lock_irqsave(&d->irqlock);
     d->irq_type = VFIO_PCI_INTX_IRQ_INDEX;
     d->intx_masked = d->vcmd_intx != 0; /* as Linux's vfio_intx_enable */
     intx_apply(d);
+    spin_unlock_irqrestore(&d->irqlock, flags);
     return 0;
 }
 
 /**
- * The owner changed its Interrupt Disable bit, now `d->vcmd_intx`, as
- * Linux's vfio_basic_config_write: set, the line is masked until the bit is
- * clear again; clear, it is unmasked, or signalled again while the device
- * still asserts it. The caller holds the state lock.
+ * The owner wrote its Interrupt Disable bit, `off`, as Linux's
+ * vfio_basic_config_write: newly set, the line is masked until the bit is
+ * clear again; newly clear, it is unmasked, or signalled again while the
+ * device still asserts it. It takes `igate`, as Linux's vfio_pci_intx_mask and
+ * vfio_pci_intx_unmask do.
  */
-void vfio_irq_intx_owner(struct vfio_device *d)
+void vfio_irq_intx_owner(struct vfio_device *d, uint16_t off)
 {
-    if (!d->vcmd_intx) {
+    uint32_t flags;
+    uint16_t was;
+
+    mutex_lock(&d->igate);
+    flags = spin_lock_irqsave(&d->irqlock);
+    was = d->vcmd_intx;
+    d->vcmd_intx = off;
+    intx_apply(d);
+    spin_unlock_irqrestore(&d->irqlock, flags);
+    if (off && !was) {
+        intx_mask(d);
+    } else if (!off && was) {
         intx_unmask(d);
-    } else if (d->irq_type == VFIO_PCI_INTX_IRQ_INDEX && !d->intx_masked) {
-        d->intx_masked = 1;
-        intx_apply(d);
     }
+    mutex_unlock(&d->igate);
 }
 
 /** Give back the vector of the interrupt `q`, whose message the caller has
@@ -325,22 +366,19 @@ static void vector_drop(struct vfio_irq *q)
 }
 
 /** Turn memory decoding on, for a write of the MSI-X table: the command
- * word as it was, for `memory_restore`. */
-static uint16_t memory_on(struct vfio_device *d)
+ * word as it was, for `memory_restore`. `memory_lock` is held to write from
+ * before the call to after that one. */
+static uint16_t memory_force(struct vfio_device *d)
 {
-    uint16_t cmd = pci_read_config16(DEV(d), PCI_COMMAND);
-
-    if (!(cmd & CMD_MEMORY)) {
-        pci_write_config16(DEV(d), PCI_COMMAND, (uint16_t)(cmd | CMD_MEMORY));
-    }
-    return cmd;
+    return vfio_command_change(d, 0, CMD_MEMORY);
 }
 
-/** Put back the command word `memory_on` returned, if decoding was off. */
+/** Turn memory decoding off again if it was in `cmd`, which `memory_force`
+ * returned. */
 static void memory_restore(struct vfio_device *d, uint16_t cmd)
 {
     if (!(cmd & CMD_MEMORY)) {
-        pci_write_config16(DEV(d), PCI_COMMAND, cmd);
+        (void)vfio_command_change(d, CMD_MEMORY, 0);
     }
 }
 
@@ -355,14 +393,17 @@ static uintptr_t msix_table(const struct vfio_device *d)
 static void msi_disable(struct vfio_device *d)
 {
     unsigned int i;
-    uint16_t cmd = memory_on(d);
+    uint16_t cmd;
 
+    down_write(&d->memory_lock);
+    cmd = memory_force(d);
     if (d->irq_type == VFIO_PCI_MSIX_IRQ_INDEX) {
         pci_msix_disable(&d->pci);
     } else {
         pci_msi_disable(&d->pci);
     }
     memory_restore(d, cmd);
+    up_write(&d->memory_lock);
     for (i = 0; i < d->nmsi; i++) {
         vector_drop(&d->msi[i]);
     }
@@ -370,8 +411,7 @@ static void msi_disable(struct vfio_device *d)
     d->msi = NULL;
     d->nmsi = 0;
     pci_bar_unmap(&d->msix_win);
-    d->irq_type = -1;
-    intx_apply(d);
+    type_set(d, -1, 0);
 }
 
 /** Program entry or message `i` with its vector, as the hardware needs it
@@ -449,8 +489,7 @@ static int32_t msi_enable(struct vfio_device *d, int msix)
         d->msi[i].vector = -1;
     }
     d->nmsi = n;
-    d->irq_type = msix ? VFIO_PCI_MSIX_IRQ_INDEX : VFIO_PCI_MSI_IRQ_INDEX;
-    intx_apply(d);
+    type_set(d, msix ? VFIO_PCI_MSIX_IRQ_INDEX : VFIO_PCI_MSI_IRQ_INDEX, 0);
     if (msix) {
         d->msix_win.bar_size = d->bar_size[d->msix_bar];
         if (pci_bar_map(&d->pci, d->msix_bar, off, len, PTE_NOCACHE, &d->msix_win) == 0 ||
@@ -462,13 +501,18 @@ static int32_t msi_enable(struct vfio_device *d, int msix)
     return 0;
 }
 
-/** The eventfds `fds` for interrupts [start, start + count) of a kind on. */
+/** The eventfds `fds` for interrupts [start, start + count) of a kind on,
+ * with `memory_lock` held to write for the table, as Linux's
+ * vfio_pci_memory_lock_and_enable. */
 static int32_t msi_set_block(struct vfio_device *d, uint32_t start, uint32_t count,
                              const uint8_t *fds)
 {
-    uint16_t cmd = memory_on(d);
+    uint16_t cmd;
     int32_t r = 0;
     uint32_t i;
+
+    down_write(&d->memory_lock);
+    cmd = memory_force(d);
 
     for (i = 0; i < count && r == 0; i++) {
         r = msi_set_vector(d, start + i, fd_at(fds, i));
@@ -477,6 +521,7 @@ static int32_t msi_set_block(struct vfio_device *d, uint32_t start, uint32_t cou
         pci_msix_unmask(&d->pci);
     }
     memory_restore(d, cmd);
+    up_write(&d->memory_lock);
     return r;
 }
 
@@ -547,9 +592,8 @@ static int32_t intx_mask_unmask(struct vfio_device *d, const struct vfio_irq_set
     }
     if (on && unmask) {
         intx_unmask(d);
-    } else if (on && !d->intx_masked) {
-        d->intx_masked = 1;
-        intx_apply(d);
+    } else if (on) {
+        intx_mask(d);
     }
     return 0;
 }
@@ -571,7 +615,7 @@ static int32_t intx_trigger(struct vfio_device *d, const struct vfio_irq_set *h,
         int32_t fd = fd_at(data, 0);
 
         if (is_intx) {
-            return trigger_set(&d->intx.trigger, fd, -1);
+            return trigger_set(&d->intx.trigger, fd, IRQ_VECTOR(d->pci.irq));
         }
         return fd < 0 ? 0 : intx_enable(d, fd);
     }
@@ -628,7 +672,7 @@ static int32_t irq_dispatch(struct vfio_device *d, const struct vfio_irq_set *h,
 /**
  * VFIO_DEVICE_SET_IRQS: the header checked as Linux's
  * vfio_set_irqs_validate_and_prepare checks it, its data copied in, and
- * its action done.
+ * its action done under `igate`.
  */
 int32_t vfio_irq_set(struct vfio_device *d, uintptr_t arg)
 {
@@ -672,17 +716,18 @@ int32_t vfio_irq_set(struct vfio_device *d, uintptr_t arg)
             return -EFAULT;
         }
     }
-    mutex_lock(&d->state_lock);
+    mutex_lock(&d->igate);
     r = irq_dispatch(d, &h, data);
-    mutex_unlock(&d->state_lock);
+    mutex_unlock(&d->igate);
     kfree(data);
     return r;
 }
 
-/** Stop every interrupt of the device and drop every eventfd: at the
- * device's release and before a reset. */
+/** Stop every interrupt of the device and drop every eventfd, under `igate`:
+ * at the device's release, before its reset. */
 void vfio_irq_disable(struct vfio_device *d)
 {
+    mutex_lock(&d->igate);
     if (d->irq_type == VFIO_PCI_INTX_IRQ_INDEX) {
         intx_disable(d);
     } else if (d->irq_type == VFIO_PCI_MSI_IRQ_INDEX || d->irq_type == VFIO_PCI_MSIX_IRQ_INDEX) {
@@ -690,10 +735,13 @@ void vfio_irq_disable(struct vfio_device *d)
     }
     (void)trigger_set(&d->err_trigger, -1, -1);
     (void)trigger_set(&d->req_trigger, -1, -1);
+    mutex_unlock(&d->igate);
 }
 
 /** Program the interrupts again after a reset or D3hot, as Linux's
- * pci_restore_msi_state. The caller holds the state lock. */
+ * pci_restore_msi_state. The caller holds `igate` and, to write,
+ * `memory_lock`. Each path writes the command word for the line's state now
+ * (`vfio_command_change`), which the reset or the state put back undid. */
 void vfio_irq_restore(struct vfio_device *d)
 {
     uint16_t cmd;
@@ -701,14 +749,13 @@ void vfio_irq_restore(struct vfio_device *d)
     int msix = d->irq_type == VFIO_PCI_MSIX_IRQ_INDEX;
 
     if (d->irq_type != VFIO_PCI_MSI_IRQ_INDEX && !msix) {
-        intx_apply(d);
+        (void)vfio_command_change(d, 0, 0);
         return;
     }
-    cmd = memory_on(d);
+    cmd = memory_force(d);
     if (msix && pci_msix_hold(&d->pci) != 0) {
         klog(KLOG_WARN, "vfio", "reset: %s: MSI-X lost", d->name);
         memory_restore(d, cmd);
-        intx_apply(d);
         return;
     }
     for (i = 0; i < d->nmsi; i++) {
@@ -726,5 +773,4 @@ void vfio_irq_restore(struct vfio_device *d)
         pci_msix_unmask(&d->pci);
     }
     memory_restore(d, cmd);
-    intx_apply(d);
 }

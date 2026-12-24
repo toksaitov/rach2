@@ -204,3 +204,9 @@ void kvm_xen_vcpu_free(struct kvm_vcpu *v)
 {
     (void)v;
 }
+
+/** No record for another thread to find. */
+void kvm_xen_vcpu_place(struct kvm_vcpu *v)
+{
+    (void)v;
+}

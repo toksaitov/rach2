@@ -1,7 +1,7 @@
 /*
  * kvm.c: /dev/kvm and the VM descriptor, the system and VM ioctls of
- * Linux's KVM API 12, and the answers of KVM_CHECK_EXTENSION. The VM's
- * ioctls run under the big lock.
+ * Linux's KVM API 12, and the answers of KVM_CHECK_EXTENSION. Each ioctl
+ * takes the VM's own locks for what it changes (`struct kvm_vm`).
  */
 
 #include "kvm.h"
@@ -17,6 +17,7 @@
 #include "../lib/kerrno.h"
 #include "../lib/kstd.h"
 #include "../lib/kstring.h"
+#include "../lib/refcount.h"
 #include "../mm/kheap.h"
 #include "../mm/mm.h"
 #include "../mm/usercopy.h"
@@ -39,6 +40,17 @@
 
 const struct kvm_backend *kvm_backend;
 
+/* Held across the backend's `vm_init`, which makes what every VM shares. */
+static struct mutex kvm_backend_lock = {0,
+                                        -1,
+                                        0,
+                                        {0}
+#ifdef RACH2_LOCKDEP
+                                        ,
+                                        LOCKDEP_MAP_STATIC("kvm_backend")
+#endif
+};
+
 /*
  * A VM's record, the VM itself with the address space of the process that
  * made it, whose record it holds (`mm_hold`): Linux answers EIO to an ioctl
@@ -51,13 +63,15 @@ struct kvm_vm_rec {
     uint32_t nr_mmu_pages;
 };
 
-/* The live resources, under `resources_lock`, since a vCPU's run counts
- * the tables it makes without the big lock. */
+/* The live resources, under `resources_lock`. */
 static uint32_t live_resources[KVM_COUNT_TOTAL];
 static struct spinlock resources_lock = SPINLOCK_INIT_NAMED("kvm_resources");
 
-/* The live VMs, newest first, linked by `next_vm`. */
+/* The live VMs, newest first, linked by `next_vm`, under `vms_lock`, as
+ * Linux's vm_list is under kvm_lock. A VM leaves the list before it is
+ * freed, so one found there under the lock has its record and its bus. */
 static struct kvm_vm *live_vms;
+static struct spinlock vms_lock = SPINLOCK_INIT_NAMED("kvm_vms");
 
 /** Count a resource at allocation or final release. Any context. */
 void kvm_count(enum kvm_resource resource, int change)
@@ -109,35 +123,58 @@ uint64_t kvm_host_ns(void)
 
 void kvm_vm_get(struct kvm_vm *vm)
 {
-    vm->refs++;
+    ref_get(&vm->refs);
 }
 
+/** A VM whose last reference has gone is still on the list until its end
+ * takes it off, and is passed over. */
 struct kvm_vm *kvm_vm_by_eventfd(const struct eventfd *ev)
 {
+    uint32_t flags = spin_lock_irqsave(&vms_lock);
     struct kvm_vm *vm;
 
     for (vm = live_vms; vm; vm = vm->next_vm) {
-        if (kvm_iobus_has_eventfd(vm, ev)) {
-            return vm;
+        if (kvm_iobus_has_eventfd(vm, ev) && ref_get_live(&vm->refs)) {
+            break;
         }
     }
-    return NULL;
+    spin_unlock_irqrestore(&vms_lock, flags);
+    return vm;
 }
 
-void kvm_vm_put(struct kvm_vm *vm)
+/** Put the new VM `vm` on the list of the live ones. */
+static void vm_list(struct kvm_vm *vm)
 {
-    struct kvm_vm **p;
-    uint32_t i;
+    uint32_t flags = spin_lock_irqsave(&vms_lock);
 
-    if (--vm->refs != 0) {
-        return;
-    }
+    vm->next_vm = live_vms;
+    live_vms = vm;
+    spin_unlock_irqrestore(&vms_lock, flags);
+}
+
+/** Take `vm` off the list; nothing for one whose creation failed. */
+static void vm_unlist(struct kvm_vm *vm)
+{
+    uint32_t flags = spin_lock_irqsave(&vms_lock);
+    struct kvm_vm **p;
+
     for (p = &live_vms; *p; p = &(*p)->next_vm) {
         if (*p == vm) {
             *p = vm->next_vm;
             break;
         }
     }
+    spin_unlock_irqrestore(&vms_lock, flags);
+}
+
+void kvm_vm_put(struct kvm_vm *vm)
+{
+    uint32_t i;
+
+    if (!ref_put(&vm->refs)) {
+        return;
+    }
+    vm_unlist(vm);
     /* The maps of guest pages into programs first, which reach the slots. */
     kvm_gpamap_vm_end(vm);
     /* The irqfds first, whose hooks reach the vCPUs' APICs. */
@@ -410,7 +447,8 @@ static int32_t get_supported_cpuid(uintptr_t arg, int emulated)
 static int32_t vm_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg);
 static void vm_close(fd_entry_t *e);
 
-static const struct file_ops vm_ops = {NULL, NULL, NULL, vm_ioctl, vm_close, NULL, NULL, 0};
+static const struct file_ops vm_ops = {NULL,     NULL, NULL, vm_ioctl,
+                                       vm_close, NULL, NULL, FILE_OPS_UNLOCKED};
 
 /** KVM_CREATE_VM of the machine type `type`, which on x86 is 0: a VM and
  * a descriptor of the caller's on it, "anon_inode:kvm-vm", read-write and
@@ -436,6 +474,8 @@ static int32_t create_vm(uintptr_t type)
     vm->anon.name = "kvm-vm";
     kvm_stats_id(vm->stats_id, NULL);
     vm->refs = 1;
+    mutex_init(&vm->lock, "kvm_vm");
+    mutex_init(&vm->slots_lock, "kvm_slots");
     spin_lock_init(&vm->mmu_lock, "kvm_mmu");
     spin_lock_init(&vm->clock_lock, "kvm_clock");
     vm->ident_addr = KVM_IDENT_ADDR_DEFAULT;
@@ -456,7 +496,9 @@ static int32_t create_vm(uintptr_t type)
         r = kvm_tdp_init(vm);
     }
     if (r == 0 && kvm_backend->vm_init) {
+        mutex_lock(&kvm_backend_lock);
         r = kvm_backend->vm_init(vm);
+        mutex_unlock(&kvm_backend_lock);
     }
     if (r == 0) {
         kvm_exitstat_cpus();
@@ -471,8 +513,7 @@ static int32_t create_vm(uintptr_t type)
         kvm_vm_put(vm);
         return r;
     }
-    vm->next_vm = live_vms;
-    live_vms = vm;
+    vm_list(vm);
     e = fd_slot(current_proc->fds, fd);
     e->type = FD_TYPE_ANON;
     e->ops = &vm_ops;
@@ -503,10 +544,27 @@ static int32_t dev_attr(uintptr_t arg, int get)
     return 0;
 }
 
-/** The ioctls of /dev/kvm that `dev_ioctl` runs under the big lock. */
-static int32_t dev_ioctl_locked(uint32_t request, uintptr_t arg)
+/**
+ * The ioctls of /dev/kvm, called without the big lock (FILE_OPS_UNLOCKED),
+ * as Linux's kvm_dev_ioctl takes none (virt/kvm/kvm_main.c). All but
+ * KVM_CREATE_VM are answered from what is fixed once KVM is up: constants,
+ * the backend and its capabilities, the host's CPUID and the processor
+ * count, and the host's XCR0 that `kvm_xcr0_supported` keeps.
+ */
+static int32_t dev_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
 {
+    uint64_t mce = KVM_MCE_CAP_SUPPORTED;
+
+    (void)e;
     switch (request) {
+    case KVM_GET_API_VERSION:
+        return arg ? -EINVAL : KVM_API_VERSION;
+    case KVM_CHECK_EXTENSION:
+        return kvm_check_extension(NULL, (long)arg);
+    case KVM_GET_VCPU_MMAP_SIZE:
+        return arg ? -EINVAL : (int32_t)(KVM_MMAP_PAGES * 4096u);
+    case KVM_X86_GET_MCE_CAP_SUPPORTED:
+        return copy_to_user((void __user *)arg, &mce, sizeof(mce)) ? -EFAULT : 0;
     case KVM_CREATE_VM:
         return create_vm(arg);
     case KVM_GET_MSR_INDEX_LIST:
@@ -531,51 +589,20 @@ static int32_t dev_ioctl_locked(uint32_t request, uintptr_t arg)
 }
 
 /**
- * The ioctls of /dev/kvm, called without the big lock (FILE_OPS_UNLOCKED),
- * as Linux's kvm_dev_ioctl takes none (virt/kvm/kvm_main.c). The version,
- * KVM_CHECK_EXTENSION, the run mapping's size and the MCE capabilities are
- * answered from what is fixed once KVM is up: constants, the backend and
- * its capabilities, the host's CPUID and the processor count, and the
- * host's XCR0 that `kvm_xcr0_supported` keeps. Every other request runs
- * under the big lock (`dev_ioctl_locked`).
- */
-static int32_t dev_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
-{
-    uint64_t mce = KVM_MCE_CAP_SUPPORTED;
-    int32_t r;
-
-    (void)e;
-    switch (request) {
-    case KVM_GET_API_VERSION:
-        return arg ? -EINVAL : KVM_API_VERSION;
-    case KVM_CHECK_EXTENSION:
-        return kvm_check_extension(NULL, (long)arg);
-    case KVM_GET_VCPU_MMAP_SIZE:
-        return arg ? -EINVAL : (int32_t)(KVM_MMAP_PAGES * 4096u);
-    case KVM_X86_GET_MCE_CAP_SUPPORTED:
-        return copy_to_user((void __user *)arg, &mce, sizeof(mce)) ? -EFAULT : 0;
-    default:
-        bkl_enter();
-        r = dev_ioctl_locked(request, arg);
-        bkl_exit();
-        return r;
-    }
-}
-
-/**
  * KVM_CAP_VM_DISABLE_NX_HUGE_PAGES, as Linux 6.12's x86.c: -EPERM for a
  * caller without CAP_SYS_BOOT in the first user namespace, since a guest
  * that meets the iTLB multihit erratum stops the whole machine; then
  * -EINVAL for an argument other than 0 or a VM with a vCPU. The VM keeps
  * nothing: tdp.c maps every leaf executable, a 2 MiB one too, and so has
- * no split of an executed large page for the capability to turn off.
+ * no split of an executed large page for the capability to turn off. Under
+ * the VM's `lock`.
  */
 static int32_t disable_nx_huge_pages(struct kvm_vm *vm, const struct kvm_enable_cap *cap)
 {
     if (!current_proc || current_proc->cred->userns || !cap_holds(current_proc, CAP_SYS_BOOT)) {
         return -EPERM;
     }
-    if (cap->args[0] || vm->nr_vcpus) {
+    if (cap->args[0] || vm->nr_created) {
         return -EINVAL;
     }
     return 0;
@@ -615,107 +642,114 @@ static int32_t enable_halt_poll(struct kvm_vm *vm, const struct kvm_enable_cap *
  * KVM_CAP_HALT_POLL, the VM's bound on halt polling in ns in place of
  * `halt_poll_ns`, at any time, -EINVAL for one past 32 bits.
  * -EINVAL for a flag or any other capability, as Linux answers one it does
- * not enable; -EFAULT for a bad pointer.
+ * not enable. Under the VM's `lock`.
  */
-static int32_t vm_enable_cap(struct kvm_vm *vm, uintptr_t arg)
+static int32_t enable_cap_locked(struct kvm_vm *vm, const struct kvm_enable_cap *cap)
 {
-    struct kvm_enable_cap cap;
-
-    if (copy_from_user(&cap, (const void __user *)arg, sizeof(cap)) != 0) {
-        return -EFAULT;
-    }
-    if (cap.flags) {
+    if (cap->flags) {
         return -EINVAL;
     }
-    if (cap.cap == KVM_CAP_SPLIT_IRQCHIP) {
-        return kvm_irq_enable_split(vm, &cap);
-    }
-    if (cap.cap == KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2) {
-        return kvm_dirty_enable_manual(vm, &cap);
-    }
-    if (cap.cap == KVM_CAP_DIRTY_LOG_RING || cap.cap == KVM_CAP_DIRTY_LOG_RING_ACQ_REL) {
-        return kvm_dirty_enable_ring(vm, &cap);
-    }
-    if (cap.cap == KVM_CAP_PMU_CAPABILITY) {
-        return kvm_pmu_enable(vm, &cap);
-    }
-    if (cap.cap == KVM_CAP_X86_DISABLE_EXITS) {
-        if (cap.args[0] & ~(uint64_t)KVM_X86_DISABLE_VALID_EXITS) {
+    switch (cap->cap) {
+    case KVM_CAP_SPLIT_IRQCHIP:
+        return kvm_irq_enable_split(vm, cap);
+    case KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2:
+        return kvm_dirty_enable_manual(vm, cap);
+    case KVM_CAP_DIRTY_LOG_RING:
+    case KVM_CAP_DIRTY_LOG_RING_ACQ_REL:
+        return kvm_dirty_enable_ring(vm, cap);
+    case KVM_CAP_PMU_CAPABILITY:
+        return kvm_pmu_enable(vm, cap);
+    case KVM_CAP_X86_DISABLE_EXITS:
+        if (cap->args[0] & ~(uint64_t)KVM_X86_DISABLE_VALID_EXITS) {
             return -EINVAL;
         }
-        vm->disable_exits |= (uint32_t)cap.args[0];
+        vm->disable_exits |= (uint32_t)cap->args[0];
         return 0;
-    }
-    switch (cap.cap) {
     case KVM_CAP_DISABLE_QUIRKS2:
-        if (cap.args[0] & ~(uint64_t)quirks_supported()) {
+        if (cap->args[0] & ~(uint64_t)quirks_supported()) {
             return -EINVAL;
         }
         /* fall through */
     case KVM_CAP_DISABLE_QUIRKS:
-        vm->disabled_quirks |= (uint32_t)cap.args[0] & quirks_supported();
+        vm->disabled_quirks |= (uint32_t)cap->args[0] & quirks_supported();
         return 0;
     case KVM_CAP_MAX_VCPU_ID:
         /* Once, before the first vCPU, and never below the boot vCPU's
          * id; the same bound again is taken. */
-        if (cap.args[0] > KVM_MAX_VCPU_IDS || vm->boot_cpu_id > cap.args[0]) {
+        if (cap->args[0] > KVM_MAX_VCPU_IDS || vm->boot_cpu_id > cap->args[0]) {
             return -EINVAL;
         }
-        if (vm->max_vcpu_ids == cap.args[0]) {
+        if (vm->max_vcpu_ids == cap->args[0]) {
             return 0;
         }
         if (vm->max_vcpu_ids) {
             return -EINVAL;
         }
-        vm->max_vcpu_ids = (uint32_t)cap.args[0];
+        vm->max_vcpu_ids = (uint32_t)cap->args[0];
         return 0;
     case KVM_CAP_EXIT_ON_EMULATION_FAILURE:
-        if (cap.args[0] & ~1ull) {
+        if (cap->args[0] & ~1ull) {
             return -EINVAL;
         }
-        vm->exit_on_emulation_error = (int)cap.args[0];
+        vm->exit_on_emulation_error = (int)cap->args[0];
         return 0;
     case KVM_CAP_MSR_PLATFORM_INFO:
-        vm->platform_info_hidden = cap.args[0] == 0;
+        vm->platform_info_hidden = cap->args[0] == 0;
         return 0;
     case KVM_CAP_X86_USER_SPACE_MSR:
-        if (cap.args[0] & ~(uint64_t)KVM_MSR_EXIT_REASON_VALID_MASK) {
+        if (cap->args[0] & ~(uint64_t)KVM_MSR_EXIT_REASON_VALID_MASK) {
             return -EINVAL;
         }
-        vm->user_space_msr = (uint32_t)cap.args[0];
+        vm->user_space_msr = (uint32_t)cap->args[0];
         return 0;
     case KVM_CAP_X2APIC_API:
-        if (cap.args[0] & ~(uint64_t)KVM_X2APIC_API_VALID_FLAGS) {
+        if (cap->args[0] & ~(uint64_t)KVM_X2APIC_API_VALID_FLAGS) {
             return -EINVAL;
         }
-        if (cap.args[0] & KVM_X2APIC_API_USE_32BIT_IDS) {
+        if (cap->args[0] & KVM_X2APIC_API_USE_32BIT_IDS) {
             vm->x2apic_format = 1;
         }
-        if (cap.args[0] & KVM_X2APIC_API_DISABLE_BROADCAST_QUIRK) {
+        if (cap->args[0] & KVM_X2APIC_API_DISABLE_BROADCAST_QUIRK) {
             vm->x2apic_no_broadcast = 1;
         }
         return 0;
     case KVM_CAP_VM_DISABLE_NX_HUGE_PAGES:
-        return disable_nx_huge_pages(vm, &cap);
+        return disable_nx_huge_pages(vm, cap);
     case KVM_CAP_HALT_POLL:
-        return enable_halt_poll(vm, &cap);
+        return enable_halt_poll(vm, cap);
     case KVM_CAP_X86_APIC_BUS_CYCLES_NS:
         /* A count of 2^32 - 1 at TDCR's divisor 128 must fit 64 bits of
          * ns, as Linux guards its tmict_to_ns. */
-        if (cap.args[0] == 0 || cap.args[0] > ~0ull / (0xFFFFFFFFull * 128u)) {
+        if (cap->args[0] == 0 || cap->args[0] > ~0ull / (0xFFFFFFFFull * 128u)) {
             return -EINVAL;
         }
         if (vm->irqchip == KVM_IRQCHIP_NONE) {
             return -ENXIO;
         }
-        if (vm->nr_vcpus) {
+        if (vm->nr_created) {
             return -EINVAL;
         }
-        vm->apic_bus_ns = cap.args[0];
+        vm->apic_bus_ns = cap->args[0];
         return 0;
     default:
         return -EINVAL;
     }
+}
+
+/** KVM_ENABLE_CAP of a VM: `enable_cap_locked`'s answer, or -EFAULT for a
+ * bad pointer. */
+static int32_t vm_enable_cap(struct kvm_vm *vm, uintptr_t arg)
+{
+    struct kvm_enable_cap cap;
+    int32_t r;
+
+    if (copy_from_user(&cap, (const void __user *)arg, sizeof(cap)) != 0) {
+        return -EFAULT;
+    }
+    mutex_lock(&vm->lock);
+    r = enable_cap_locked(vm, &cap);
+    mutex_unlock(&vm->lock);
+    return r;
 }
 
 /** KVM_SET_IDENTITY_MAP_ADDR, as Linux's: the guest-physical address,
@@ -724,15 +758,36 @@ static int32_t vm_enable_cap(struct kvm_vm *vm, uintptr_t arg)
 static int32_t vm_set_ident(struct kvm_vm *vm, uintptr_t arg)
 {
     uint64_t addr;
+    int32_t r = -EBUSY;
 
     if (copy_from_user(&addr, (const void __user *)arg, sizeof(addr)) != 0) {
         return -EFAULT;
     }
-    if (vm->nr_vcpus) {
-        return -EBUSY;
+    mutex_lock(&vm->lock);
+    if (!vm->nr_created) {
+        vm->ident_addr = addr;
+        r = 0;
     }
-    vm->ident_addr = addr;
-    return 0;
+    mutex_unlock(&vm->lock);
+    return r;
+}
+
+/** KVM_SET_BOOT_CPU_ID, as Linux's: the id of the VM's boot vCPU. 0; -EBUSY
+ * once the VM has a vCPU; -EINVAL for an id no vCPU may have. */
+static int32_t vm_set_boot_cpu(struct kvm_vm *vm, uintptr_t id)
+{
+    int32_t r = 0;
+
+    mutex_lock(&vm->lock);
+    if (vm->nr_created) {
+        r = -EBUSY;
+    } else if (id > KVM_MAX_VCPU_IDS || (vm->max_vcpu_ids && id > vm->max_vcpu_ids)) {
+        r = -EINVAL;
+    } else {
+        vm->boot_cpu_id = (uint32_t)id;
+    }
+    mutex_unlock(&vm->lock);
+    return r;
 }
 
 /** KVM_SET_TSC_KHZ of a VM, as Linux's: the rate its later vCPUs start
@@ -757,6 +812,7 @@ static int32_t vm_set_region(struct kvm_vm *vm, uint32_t request, uintptr_t arg)
 {
     struct kvm_userspace_memory_region2 region2;
     uint32_t size = sizeof(region2);
+    int32_t r;
 
     if (request == KVM_SET_USER_MEMORY_REGION) {
         size = sizeof(region2.region);
@@ -764,7 +820,10 @@ static int32_t vm_set_region(struct kvm_vm *vm, uint32_t request, uintptr_t arg)
     if (copy_from_user(&region2, (const void __user *)arg, size) != 0) {
         return -EFAULT;
     }
-    return kvm_slots_set(vm, &region2.region);
+    mutex_lock(&vm->slots_lock);
+    r = kvm_slots_set(vm, &region2.region);
+    mutex_unlock(&vm->slots_lock);
+    return r;
 }
 
 /** The ioctls of a VM; -EIO from an address space other than its maker's. */
@@ -822,14 +881,7 @@ static int32_t vm_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
     case KVM_SET_CLOCK:
         return kvm_clock_set(vm, arg);
     case KVM_SET_BOOT_CPU_ID:
-        if (vm->nr_vcpus) {
-            return -EBUSY;
-        }
-        if (arg > KVM_MAX_VCPU_IDS || (vm->max_vcpu_ids && arg > vm->max_vcpu_ids)) {
-            return -EINVAL;
-        }
-        vm->boot_cpu_id = (uint32_t)arg;
-        return 0;
+        return vm_set_boot_cpu(vm, arg);
     case KVM_ENABLE_CAP:
         return vm_enable_cap(vm, arg);
     case KVM_SET_PMU_EVENT_FILTER:
