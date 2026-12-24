@@ -18,7 +18,7 @@
 #include "ip6/ip6.h"
 #include "ip6/nd6.h"
 #include "ip6/route6.h"
-#include "../bkltimer.h"
+#include "../svctimer.h"
 #include "../cmdline.h"
 #include "../klog.h"
 #include "../lib/kerrno.h"
@@ -1001,7 +1001,7 @@ uint64_t netconf_expire_addresses(uint64_t now)
 }
 
 static void lifetimes_run(void);
-static struct bkl_timer lifetimes = NET_TIMER_INIT(lifetimes_run, BKL_TICK_NETLINK);
+static struct svc_timer lifetimes = NET_TIMER_INIT(lifetimes_run);
 
 /** End the lifetimes that are over, and wait for the next. */
 static void lifetimes_run(void)
@@ -1009,13 +1009,13 @@ static void lifetimes_run(void)
     uint64_t next = netconf_expire_addresses(tick_count());
 
     if (next != 0) {
-        bkl_timer_tick(&lifetimes, next);
+        svc_timer_tick(&lifetimes, next);
     }
 }
 
 void netconf_lifetimes_start(void)
 {
-    bkl_timer_in(&lifetimes, 1);
+    svc_timer_in(&lifetimes, 1);
 }
 
 /** Set the first IPv4 address with its ioctl default mask or an explicit mask.

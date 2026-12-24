@@ -50,7 +50,7 @@
  * the controller after that, the mouse's, unbinds the keyboard.
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
- * host-deps: tests/host/compat/bkltimer_host.c
+ * host-deps: tests/host/compat/svctimer_host.c
  * host-deps: tests/host/compat/spinlock_host.c
  * host-cflags: -DTICK_HZ=1000
  *
@@ -60,7 +60,7 @@
 
 #include "arch/x86/i8042.c"
 #include "arch/x86/ps2kbd.c"
-#include "compat/bkltimer_host.h"
+#include "compat/svctimer_host.h"
 
 int printf(const char *format, ...);
 
@@ -450,7 +450,7 @@ static int tick_at(uint32_t ticks)
 
     model_status = 0;
     kernel_ticks = ticks;
-    (void)bkl_timers_pass();
+    (void)svc_timers_pass();
     return n_data_writes - before;
 }
 
@@ -545,7 +545,7 @@ static void leds_rows(void)
     model_status = PS2_STATUS_INPUT_FULL;
     kernel_ticks = T(400);
     k = n_data_writes;
-    CHECK("the timer runs for the LEDs' change", bkl_timers_pass() == 1);
+    CHECK("the timer runs for the LEDs' change", svc_timers_pass() == 1);
     CHECK("nothing written into a full buffer", n_data_writes == k);
     CHECK("written once it empties", tick_at(T(401)) == 1 && last_write() == 0xED);
     kernel_ticks = T(402);
@@ -686,7 +686,7 @@ static int tick_full(uint32_t ticks)
 
     model_status = PS2_STATUS_INPUT_FULL;
     kernel_ticks = ticks;
-    (void)bkl_timers_pass();
+    (void)svc_timers_pass();
     return n_data_writes - before;
 }
 

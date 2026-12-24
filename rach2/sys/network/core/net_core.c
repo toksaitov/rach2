@@ -436,26 +436,19 @@ void net_assert_link(void)
 /** Run the work of `timer`, whose bracket the caller entered with `flags`, end
  * it and deliver what it sent. The wait for the bracket is as long as another
  * processor's, which does not sleep, so the work runs at its time. */
-static void net_timer_run(struct hrtimer *timer, uint32_t flags, uint64_t start)
+static void net_timer_run(struct hrtimer *timer, uint32_t flags)
 {
-    struct bkl_timer *t = rb_entry(timer, struct bkl_timer, timer);
-
-    bkl_timer_work(t);
+    svc_timer_work(rb_entry(timer, struct svc_timer, timer));
     net_unlock(flags);
     (void)ip_loop_drain_from(IP_LOOP_FROM_TIMER);
-    (void)bkl_tick_charge(t->row, start);
 }
 
 void net_timer_event(struct hrtimer *timer)
 {
-    uint64_t start = arch_cycles();
-
-    net_timer_run(timer, net_lock(), start);
+    net_timer_run(timer, net_lock());
 }
 
 void net_timer_event_beside(struct hrtimer *timer)
 {
-    uint64_t start = arch_cycles();
-
-    net_timer_run(timer, net_enter(), start);
+    net_timer_run(timer, net_enter());
 }

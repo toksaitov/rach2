@@ -77,7 +77,7 @@
  * checksum over the pseudo-header, 0xffff in place of 0.
  */
 
-#include "../bkltimer.h"
+#include "../svctimer.h"
 #include "../klog.h"
 #include "../panic.h"
 #include "../timer.h"
@@ -161,7 +161,7 @@ static int nc_waits;
 /* How often `nc_timer` tries a drain while a sender starts. */
 #define NC_START_POLL_MS 10
 static void nc_start_run(void);
-static struct bkl_timer nc_timer = OWN_TIMER_INIT(nc_start_run, BKL_TICK_NETCONSOLE);
+static struct svc_timer nc_timer = SVC_TIMER_INIT(nc_start_run);
 
 /**
  * A sender's start, as `nc_link_ready` follows it: the wait for carrier, then
@@ -510,7 +510,7 @@ static void nc_begin(struct nc_start *s)
 {
     s->begun = tick_count() + 1;
     s->up = 0;
-    bkl_timer_in(&nc_timer, MS_TO_TICKS(NC_START_POLL_MS));
+    svc_timer_in(&nc_timer, MS_TO_TICKS(NC_START_POLL_MS));
 }
 
 /**
@@ -581,7 +581,7 @@ static int nc_enter(uint32_t *flags)
         return 1;
     }
     nc_busy = 1;
-    bkl_timer_in(&nc_timer, 1);
+    svc_timer_in(&nc_timer, 1);
     return 0;
 }
 
@@ -1180,7 +1180,7 @@ static int nc_starting(void)
 static void nc_start_run(void)
 {
     if (!klog_try_hold()) {
-        bkl_timer_in(&nc_timer, 1);
+        svc_timer_in(&nc_timer, 1);
         return;
     }
     if ((nc_starting() || nc_busy) && !nc_sending) {
@@ -1188,7 +1188,7 @@ static void nc_start_run(void)
         netconsole_flush();
     }
     if (nc_starting()) {
-        bkl_timer_in(&nc_timer, MS_TO_TICKS(NC_START_POLL_MS));
+        svc_timer_in(&nc_timer, MS_TO_TICKS(NC_START_POLL_MS));
     }
     klog_let_go();
 }

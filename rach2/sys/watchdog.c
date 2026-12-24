@@ -945,7 +945,7 @@ void watchdog_wait(void)
     w->in_wait = 1;
     w->wait_tsc = now;
     watchdog_enable(w, e);
-    if (this_cpu()->wake_bkl_waiting) {
+    if (this_cpu()->bkl_waiting) {
         update_touch_ts(w);
         watchdog_hardlockup_kick(w, e);
         if (klog_kept()) {

@@ -2,7 +2,7 @@
 #define _NET_H_
 
 #include "../arch/arch.h"
-#include "../bkltimer.h"
+#include "../svctimer.h"
 #include "../lib/kint.h"
 
 /*
@@ -323,15 +323,13 @@ void net_timer_event(struct hrtimer *timer);
 void net_timer_event_beside(struct hrtimer *timer);
 
 /** The value of a timer that is not started and runs `run` in a `net_lock`
- * bracket, charged to `row` of `bkl/tick`: a `struct bkl_timer` (../bkltimer.h)
- * whose lock is that bracket, so that its starts, but `bkl_timer_at` and the
- * others of any context, are made inside one, or in `net_enter`'s under the
- * lock of what the timer serves.
+ * bracket: a `struct svc_timer` (../svctimer.h) whose lock is that bracket, so
+ * that its starts, but `svc_timer_at` and the others of any context, are made
+ * inside one, or in `net_enter`'s under the lock of what the timer serves.
  */
-#define NET_TIMER_INIT(run, row) {HRTIMER_INIT(net_timer_event), (run), (row), 0, 0, 0}
+#define NET_TIMER_INIT(run) {HRTIMER_INIT(net_timer_event), (run), 0, 0, 0}
 
 /** `NET_TIMER_INIT` for work done in a `net_enter` bracket. */
-#define NET_TIMER_BESIDE_INIT(run, row) \
-    {HRTIMER_INIT(net_timer_event_beside), (run), (row), 0, 0, 0}
+#define NET_TIMER_BESIDE_INIT(run) {HRTIMER_INIT(net_timer_event_beside), (run), 0, 0, 0}
 
 #endif /* _NET_H_ */

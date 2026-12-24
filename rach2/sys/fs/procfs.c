@@ -5117,54 +5117,6 @@ static void procfs_wlan_refused(struct procfs_text *t)
     ap_u32(t, far);
 }
 
-/* The entries `procfs_entry_holds` lists, the longest first. */
-#define PROCFS_HOLD_ENTRIES 16
-
-/** Append to `t` the `bkl_hold_entry` lines: the entries that held the big
- * lock longest since boot, as many as `PROCFS_HOLD_ENTRIES`, each with its
- * kind, its number, its holds and their sum in microseconds. */
-static void procfs_entry_holds(struct procfs_text *t)
-{
-    unsigned char shown[(BKL_ENTRY_KEYS + 7) / 8]; /* a bit for each key */
-    uint64_t us, best_us;
-    uint32_t holds, best_holds = 0;
-    int n, key, best;
-
-    k_memset(shown, 0, sizeof(shown));
-    for (n = 0; n < PROCFS_HOLD_ENTRIES; n++) {
-        best = -1;
-        best_us = 0;
-        for (key = 0; key < BKL_ENTRY_KEYS; key++) {
-            smp_entry_hold(key, &us, &holds);
-            if (!(shown[key / 8] >> (key % 8) & 1) && holds != 0 && (best < 0 || us > best_us)) {
-                best = key;
-                best_us = us;
-                best_holds = holds;
-            }
-        }
-        if (best < 0) {
-            break;
-        }
-        shown[best / 8] |= (unsigned char)(1u << (best % 8));
-        ap_str(t, "\nbkl_hold_entry ");
-        if (best < BKL_ENTRY_SYSCALLS) {
-            ap_str(t, "syscall ");
-            ap_u32(t, (uint32_t)best);
-        } else if (best < BKL_KEY_BIGCALL) {
-            ap_str(t, "vector ");
-            ap_u32(t, (uint32_t)(best - BKL_ENTRY_SYSCALLS));
-        } else if (best == BKL_KEY_BIGCALL) {
-            ap_str(t, "syscall -1");
-        } else {
-            ap_str(t, best == BKL_KEY_IDLE ? "take 0" : "take 1");
-        }
-        ap_ch(t, ' ');
-        ap_u32(t, best_holds);
-        ap_ch(t, ' ');
-        ap_u64(t, best_us);
-    }
-}
-
 /** Append live KVM objects on x86-64, each count one word, and the work KVM
  * did for guests without an exit to their callers. */
 static void procfs_kvm_counts(struct procfs_text *t)
@@ -5239,54 +5191,10 @@ static void procfs_assignment_counts(struct procfs_text *t)
 #endif
 }
 
-/** Append a big-lock hold's entry as its vector and system call number, -1
- * for none, or as `take 0` or `take 1` for a take after an idle wait or a
- * switch, as bkl/calls names it. */
-static void procfs_hold_entry(struct procfs_text *t, uint32_t vector, int32_t nr)
-{
-    if (nr == BKL_NR_IDLE || nr == BKL_NR_SWITCH) {
-        ap_str(t, nr == BKL_NR_IDLE ? "take 0" : "take 1");
-        return;
-    }
-    ap_u32(t, vector);
-    ap_ch(t, ' ');
-    if (nr < 0) {
-        ap_str(t, "-1");
-    } else {
-        ap_u32(t, (uint32_t)nr);
-    }
-}
-
-/** Append the retained holds completed during the longest big-lock wait. */
-static void procfs_wait_holds(struct procfs_text *t, uint32_t holds)
-{
-    uint32_t i, vector;
-    uint64_t us;
-    int32_t nr;
-
-    for (i = 0; i < holds && i < BKL_WAIT_HOLDS; i++) {
-        smp_wait_hold(i, &us, &vector, &nr);
-        ap_str(t, "\nbkl_wait_max_hold ");
-        procfs_hold_entry(t, vector, nr);
-        ap_ch(t, ' ');
-        ap_u64(t, us);
-    }
-}
-
 /** The counts of the kernel's own work for `/proc/stat`, from
- * `process_pid_steps` to the last `bkl_hold_entry`, each on a line of
- * its own. */
+ * `process_pid_steps` to `vdso_tsc`, each on a line of its own. */
 static void procfs_work_counts(struct procfs_text *t)
 {
-    uint64_t total, longest, held, age;
-    uint32_t vector, holds;
-    int32_t nr;
-    uintptr_t pc[BKL_SAMPLE_PCS];
-    int i, m;
-
-    smp_wait_stats(&total, &longest, &holds);
-    smp_hold_stats(&held, &vector, &nr);
-    smp_hold_sample(&age, pc);
     ap_str(t, "process_pid_steps ");
     ap_u32(t, proc_work_count(0));
     ap_str(t, "\nprocess_uid_steps ");
@@ -5309,36 +5217,6 @@ static void procfs_work_counts(struct procfs_text *t)
     ap_u32(t, clock_calls());
     ap_str(t, "\nvdso_tsc ");
     ap_u32(t, (uint32_t)vclock_running());
-    ap_str(t, "\nbkl_wait_us ");
-    ap_u64(t, total);
-    ap_str(t, "\nbkl_wait_max_us ");
-    ap_u64(t, longest);
-    ap_str(t, "\nbkl_wait_max_holds ");
-    ap_u32(t, holds);
-    procfs_wait_holds(t, holds);
-    ap_str(t, "\nbkl_hold_max_us ");
-    ap_u64(t, held);
-    ap_str(t, "\nbkl_hold_max_entry ");
-    procfs_hold_entry(t, vector, nr);
-    ap_str(t, "\nbkl_hold_sample_us ");
-    ap_u64(t, age);
-    ap_str(t, "\nbkl_hold_sample_pc");
-    for (i = 0; i < BKL_SAMPLE_PCS && pc[i]; i++) {
-        ap_ch(t, ' ');
-        ap_xlow(t, (unsigned long)pc[i], 1);
-    }
-    for (m = 0; m < BKL_SAMPLE_MARKS; m++) {
-        smp_hold_early(m, &age, pc);
-        ap_str(t, "\nbkl_hold_max_mark ");
-        ap_u32(t, 1u << m);
-        ap_ch(t, ' ');
-        ap_u64(t, age);
-        for (i = 0; i < BKL_SAMPLE_PCS && pc[i]; i++) {
-            ap_ch(t, ' ');
-            ap_xlow(t, (unsigned long)pc[i], 1);
-        }
-    }
-    procfs_entry_holds(t);
     ap_ch(t, '\n');
 }
 

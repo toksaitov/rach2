@@ -13,7 +13,7 @@
  * host-deps: rach2/sys/network/driver/ath9k/recover.c
  * host-deps: rach2/sys/network/driver/ath9k/ampdu.c
  * host-deps: tests/host/ath9k_model.c rach2/sys/lib/kstring.c
- * host-deps: rach2/sys/lib/kctypes.c tests/host/compat/bkltimer_host.c
+ * host-deps: rach2/sys/lib/kctypes.c tests/host/compat/svctimer_host.c
  * host-deps: tests/host/compat/spinlock_host.c
  *
  * The test stands in for the parts it does not link: hw.c's reset gives
@@ -31,7 +31,7 @@
  * host-cflags: -DTICK_HZ=1000
  */
 #include "ath9k_model.h"
-#include "compat/bkltimer_host.h"
+#include "compat/svctimer_host.h"
 #include "irq.h"
 #include "lib/kerrno.h"
 #include "lib/kstring.h"
@@ -1833,7 +1833,7 @@ static void test_attach(void)
 static int looks_after(unsigned n)
 {
     now_tick += n;
-    return bkl_timers_pass();
+    return svc_timers_pass();
 }
 
 /**
@@ -1852,7 +1852,7 @@ static void test_looks(void)
 
     ath9k_mac_intr_disable(&ah);
     now_tick += WAIT - now_tick % WAIT;
-    (void)bkl_timers_pass();
+    (void)svc_timers_pass();
     CHECK(looks_after(WAIT) == 0);
     setup(1);
     len = beacon(f, 60);

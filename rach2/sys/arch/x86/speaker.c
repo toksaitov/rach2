@@ -138,7 +138,6 @@ void speaker_tone(uint32_t divisor, uint32_t ms)
  */
 static void speaker_event(struct hrtimer *timer)
 {
-    uint64_t start = arch_cycles();
     int64_t now = rtc_monotonic_ns();
     uint32_t flags = spin_lock_irqsave(&speaker_lock);
 
@@ -159,7 +158,6 @@ static void speaker_event(struct hrtimer *timer)
         }
     }
     spin_unlock_irqrestore(&speaker_lock, flags);
-    (void)bkl_tick_charge(BKL_TICK_SPEAKER, start);
 }
 
 void speaker_set_beep(int (*fn)(uint32_t hz, int tick))

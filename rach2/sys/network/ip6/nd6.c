@@ -4,7 +4,7 @@
  * describes them.
  */
 
-#include "../../bkltimer.h"
+#include "../../svctimer.h"
 #include "../../lib/kerrno.h"
 #include "../../lib/kstring.h"
 #include "../../lib/krandom.h"
@@ -208,8 +208,8 @@ static uint32_t rand_count;
  * a driver starts at a change of a card's link, where `net_lock` need not be
  * held. Both run the same pass over all that waits. */
 static void nd6_pass(void);
-static struct bkl_timer nd6_timer = NET_TIMER_INIT(nd6_pass, BKL_TICK_IP6);
-static struct bkl_timer nd6_link_timer = NET_TIMER_INIT(nd6_pass, BKL_TICK_IP6);
+static struct svc_timer nd6_timer = NET_TIMER_INIT(nd6_pass);
+static struct svc_timer nd6_link_timer = NET_TIMER_INIT(nd6_pass);
 
 /* The most ticks ahead a deadline is given to the timer, which counts the low
  * half of the ticks; the pass that comes early names it again. */
@@ -265,7 +265,7 @@ void nd6_by(uint32_t tick)
 {
     uint32_t lock = net_link_enter();
 
-    bkl_timer_by(&nd6_timer, tick);
+    svc_timer_by(&nd6_timer, tick);
     net_link_leave(lock);
 }
 
@@ -278,7 +278,7 @@ void nd6_by_count(uint64_t tick)
 
 void nd6_link_changed(void)
 {
-    bkl_timer_tick(&nd6_link_timer, tick_count() + 1);
+    svc_timer_tick(&nd6_link_timer, tick_count() + 1);
 }
 
 /** The base reachable time of `ni` drawn again between half and one and a

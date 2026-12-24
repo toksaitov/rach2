@@ -1,7 +1,7 @@
 /* The shared boot (`kernel_main`), the mount of the root, the kernel debug
  * shell, and the end of a process by a signal and of the machine. */
 
-#include "sys/bkltimer.h"
+#include "sys/svctimer.h"
 #include "sys/idle_timer.h"
 #include "sys/arch/arch.h"
 #include "kernel.h"
@@ -53,6 +53,7 @@
 #include "sys/proc/sched.h"
 #include "sys/proc/sched_debug.h"
 #include "sys/proc/smp.h"
+#include "sys/proc/callstat.h"
 #include "sys/proc/suspend.h"
 #include "sys/proc/work.h"
 #include "sys/power.h"
@@ -325,7 +326,6 @@ static void timer_clock_pass(void)
 {
     int64_t length = rtc_tick_length();
     uint32_t seconds;
-    uint64_t t = arch_cycles();
 
     tick_write_begin();
     seconds = rtc_tick_advance(timer_tick_clock(), length);
@@ -334,11 +334,8 @@ static void timer_clock_pass(void)
     if (seconds != 0) {
         rtc_seconds(seconds);
     }
-    t = bkl_tick_charge(BKL_TICK_COUNT, t);
     vclock_tick();
-    t = bkl_tick_charge(BKL_TICK_VDSO, t);
     latency_tick();
-    (void)bkl_tick_charge(BKL_TICK_GAP, t);
 }
 
 /* Each processor's timer for an interrupt that somebody wants there and that
@@ -435,53 +432,42 @@ static void timer_clock_try(int late)
 }
 
 /**
- * The boot processor's periodic work that takes only locks of its own, from the
- * cycle count `t`, each charged to its row: the lag device's answers under its
- * lock, the block requests' deadlines under the pool's lock, the ATA drives,
- * while a transfer waits, which a lost interrupt would leave waiting, under
- * their channels' locks, and the look for what a lost interrupt of a USB
- * controller left under the controllers' locks. No big lock is wanted and
- * interrupts are off. Returns the cycle count at its end.
+ * The boot processor's periodic work, each part under a lock of its own: the
+ * lag device's answers under its lock, the block requests' deadlines under the
+ * pool's lock, the ATA drives, while a transfer waits, which a lost interrupt
+ * would leave waiting, under their channels' locks, and the look for what a
+ * lost interrupt of a USB controller left under the controllers' locks.
+ * Interrupts are off.
  */
-static uint64_t timer_own_work(uint64_t t)
+static void timer_own_work(void)
 {
     block_lag_tick();
-    t = bkl_tick_charge(BKL_TICK_BLOCK_LAG, t);
     block_request_tick();
-    t = bkl_tick_charge(BKL_TICK_BLOCK_REQUEST, t);
     if (ata_idle_ticks() <= 1u) {
         platform_tick();
-        t = bkl_tick_charge(BKL_TICK_PLATFORM, t);
     }
     usb_poll();
-    return bkl_tick_charge(BKL_TICK_USB, t);
 }
 
 /** Sample the load averages, the function of the load's timer, which waits
  * for the next sample. It takes no lock. */
 static void timer_load_event(struct hrtimer *timer)
 {
-    uint64_t start = arch_cycles();
-
     hrtimer_start_range(timer, timer_tick_at(tick_count() + sched_load_tick()), TICK_NS);
-    (void)bkl_tick_charge(BKL_TICK_LOAD, start);
 }
 
 static struct hrtimer load_timer = HRTIMER_INIT(timer_load_event);
 
-/** Write out the log records that were kept where they were made, from the
- * cycle count `t`, charged to their row: every processor's tick does, and an
- * idle one's last step before its wait, so that a record is a tick late at
- * most whoever is stuck. While another processor writes records, they are left
- * to that one or to the next tick. Interrupts are off. Returns the cycle count
- * at its end. */
-static uint64_t timer_log_work(uint64_t t)
+/** Write out the log records that were kept where they were made: every
+ * processor's tick does, and an idle one's last step before its wait, so that a
+ * record is a tick late at most whoever is stuck. While another processor
+ * writes records, they are left to that one or to the next tick. Interrupts are
+ * off. */
+static void timer_log_work(void)
 {
     if (klog_kept()) {
         klog_flush();
-        t = bkl_tick_charge(BKL_TICK_KLOG, t);
     }
-    return t;
 }
 
 /* When the boot processor next serves those services while its tick is
@@ -581,17 +567,13 @@ static uint32_t timer_service_ticks(void)
 }
 
 /** Ask the services when they are next due and start the boot processor's
- * timer for then, charged to the row `rearm`. That processor's, with
- * interrupts off. */
+ * timer for then. That processor's, with interrupts off. */
 static void timer_service_rearm(void)
 {
-    uint64_t t = arch_cycles();
-
     spin_lock(&service_lock);
     timer_service_target(timer_service_ticks());
     spin_unlock(&service_lock);
     timer_service_install();
-    (void)bkl_tick_charge(BKL_TICK_REARM, t);
 }
 
 /** As `timer_service_rearm`, from the boot processor's tick: while its ticks
@@ -608,7 +590,6 @@ static void timer_service_tick(void)
  * function of `service_timer`. Interrupts are off and no lock is held. */
 static void timer_service_event(struct hrtimer *timer)
 {
-    uint64_t start = arch_cycles();
     int poll;
 
     (void)timer;
@@ -617,9 +598,9 @@ static void timer_service_event(struct hrtimer *timer)
         timer_service_install();
         return;
     }
-    (void)timer_log_work(timer_own_work(start));
+    timer_own_work();
+    timer_log_work();
     timer_service_rearm();
-    (void)bkl_tick_charge(BKL_TICK_SERVICE, start);
 }
 
 /** Start the timer for the time another processor gave; unrelated kicks leave
@@ -649,7 +630,7 @@ int timer_idle_prepare(void)
 {
     int64_t deadline;
 
-    (void)timer_log_work(arch_cycles());
+    timer_log_work();
     kmsg_tick();
     if (timer_idle_woken()) {
         return 0;
@@ -751,41 +732,32 @@ void timer_idle_work(void)
  * unless inside klog (`klog_inside`), in a record, a console write or a
  * console byte, as process 0 is while the debug shell prints a line; such a
  * thread gives way at a later tick.
- *
- * Each part's time is charged to its row of `bkl/tick` (`bkl_tick_charge`).
  */
 static void timer_handler(isr_params_t *params)
 {
     int boot = arch_cpu_id() == 0;
-    uint64_t t = arch_cycles();
 
     if (boot) {
         timer_clock_try(0);
-        t = bkl_tick_charge(BKL_TICK_CLOCK, t);
     }
     sched_account_tick(FRAME_USER(params) != 0, timer_tick_due());
     rcu_tick(FRAME_USER(params) != 0);
-    t = bkl_tick_charge(BKL_TICK_ACCOUNT, t);
     if (!boot && timer_pass_late()) {
         timer_clock_try(1);
-        t = bkl_tick_charge(BKL_TICK_CLOCK, t);
     }
     vclock_watch_cpu();
     if (boot) {
-        t = timer_own_work(t);
+        timer_own_work();
     }
 
-    (void)timer_log_work(t);
+    timer_log_work();
     if (boot) {
         timer_service_tick();
     } else if (cpu_table[0].tick_stopped) {
         timer_idle_notify();
     }
-    t = arch_cycles();
     kmsg_tick();
-    t = bkl_tick_charge(BKL_TICK_SPEAKER, t);
     sched_tick();
-    (void)bkl_tick_charge(BKL_TICK_SCHED, t);
 }
 
 /**
@@ -4909,13 +4881,10 @@ static void start_network(void)
     (void)ath9k_probe();
 }
 
-/* debugfs's big-lock counts, profile, long holds and the tick's parts, each
- * zeroed by a write (proc/smp.c). */
-static const struct debugfs_text_ops bkl_calls_ops = {smp_calls_show, smp_calls_store};
-static const struct debugfs_text_ops bkl_profile_ops = {smp_profile_show, smp_profile_store};
-static const struct debugfs_text_ops bkl_long_ops = {smp_long_show, smp_long_store};
-static const struct debugfs_text_ops bkl_tick_ops = {smp_tick_show, smp_tick_store};
-static const struct debugfs_text_ops bkl_trace_ops = {smp_trace_show, smp_trace_store};
+/* debugfs's counts of the kernel's entries and the profile of its time, each
+ * zeroed by a write (proc/callstat.c). */
+static const struct debugfs_text_ops calls_ops = {callstat_calls_show, callstat_calls_store};
+static const struct debugfs_text_ops profile_ops = {callstat_profile_show, callstat_profile_store};
 /* debugfs's cputime_test, the faults the CPU-time rows of the suites force
  * (io/timerfd.c). */
 static const struct debugfs_text_ops cputime_test_ops = {ptimer_test_show, ptimer_test_store};
@@ -4932,13 +4901,13 @@ static const struct debugfs_text_ops lockdep_inject_ops = {lockdep_inject_show,
  * (`virtio_net_cpus_started`) and each mount a line of visits for each
  * (`vfs_cpus_started`), and start the lockup detectors on all of them
  * (`watchdog_init`), the grace-period thread (`rcu_init`), the flusher
- * (`writeback_init`) and khugepaged (`thp_init`), then register bkl/calls,
- * bkl/profile, bkl/long, bkl/tick, bkl/trace, cputime_test, the scheduler's
- * files (`sched_debugfs_init`), the lag device's block/lag
- * (`block_lag_ctl_init`), vfs/walk_gate (`walk_gate_init`) and, with the
- * checker, lockdep/inject in debugfs; a failure there is logged. The vDSO's
- * clock comes next (`vclock_start`), and the processors take interrupts and
- * work once all of it is made (`smp_let_go`). */
+ * (`writeback_init`) and khugepaged (`thp_init`), then register calls,
+ * profile, cputime_test, the scheduler's files (`sched_debugfs_init`), the
+ * lag device's block/lag (`block_lag_ctl_init`), vfs/walk_gate
+ * (`walk_gate_init`) and, with the checker, lockdep/inject in debugfs; a
+ * failure there is logged. The vDSO's clock comes next (`vclock_start`), and
+ * the processors take interrupts and work once all of it is made
+ * (`smp_let_go`). */
 static void start_processors(void)
 {
     smp_start();
@@ -4951,12 +4920,9 @@ static void start_processors(void)
     rcu_init();
     writeback_init();
     thp_init();
-    if (debugfs_create_text("bkl/calls", 0644u, &bkl_calls_ops, NULL) != 0 ||
-        debugfs_create_text("bkl/profile", 0644u, &bkl_profile_ops, NULL) != 0 ||
-        debugfs_create_text("bkl/long", 0644u, &bkl_long_ops, NULL) != 0 ||
-        debugfs_create_text("bkl/tick", 0644u, &bkl_tick_ops, NULL) != 0 ||
-        debugfs_create_text("bkl/trace", 0600u, &bkl_trace_ops, NULL) != 0) {
-        klog(KLOG_WARN, "bkl", "debugfs: files not registered");
+    if (debugfs_create_text("calls", 0644u, &calls_ops, NULL) != 0 ||
+        debugfs_create_text("profile", 0644u, &profile_ops, NULL) != 0) {
+        klog(KLOG_WARN, "callstat", "debugfs: files not registered");
     }
     if (debugfs_create_text("cputime_test", 0600u, &cputime_test_ops, NULL) != 0) {
         klog(KLOG_WARN, "cputime", "debugfs: cputime_test not registered");

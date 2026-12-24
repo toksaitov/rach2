@@ -914,7 +914,7 @@ static volatile uint32_t look_turn;
  * ring in memory and four times a second its root ports (`xhci_look`), finds
  * what a lost interrupt left; anything else is the thread's, which polls for
  * itself while something moves. The looks fall on the tick counts that
- * IDLE_LOOK_TICKS divides, as `bkl_timer_look`'s do, so that an idle processor
+ * IDLE_LOOK_TICKS divides, as `svc_timer_look`'s do, so that an idle processor
  * wakes once for the looks at all its devices.
  */
 void usb_poll(void)

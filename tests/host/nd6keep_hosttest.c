@@ -7,7 +7,7 @@
  * host-deps: rach2/sys/cmdline.c rach2/sys/tick.c rach2/sys/lib/kstd.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: rach2/sys/lib/ksha256.c
- * host-deps: tests/host/compat/kheap_host.c tests/host/compat/bkltimer_host.c
+ * host-deps: tests/host/compat/kheap_host.c tests/host/compat/svctimer_host.c
  * host-deps: tests/host/compat/ip_tx_none.c tests/host/compat/net_beside_none.c
  * host-deps: tests/host/compat/net_config_none.c
  *
@@ -17,7 +17,7 @@
  * here as a count that does not return.
  */
 #include "../../rach2/sys/network/ip6/nd6.c"
-#include "compat/bkltimer_host.h"
+#include "compat/svctimer_host.h"
 
 extern int printf(const char *format, ...);
 
@@ -538,7 +538,7 @@ static int run_for(uint32_t ticks)
 
     while (ticks-- != 0) {
         kernel_ticks++;
-        passes += bkl_timers_pass();
+        passes += svc_timers_pass();
     }
     return passes;
 }
@@ -546,7 +546,7 @@ static int run_for(uint32_t ticks)
 /** Whether a timer of neighbour discovery is started. */
 static int timed(void)
 {
-    return bkl_timer_left(&nd6_timer) >= 0 || bkl_timer_left(&nd6_link_timer) >= 0;
+    return svc_timer_left(&nd6_timer) >= 0 || svc_timer_left(&nd6_link_timer) >= 0;
 }
 
 /**

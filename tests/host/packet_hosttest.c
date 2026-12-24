@@ -3,7 +3,7 @@
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c rach2/sys/arch/x86/pit.c
- * host-deps: tests/host/compat/bkltimer_host.c
+ * host-deps: tests/host/compat/svctimer_host.c
  * host-deps: tests/host/compat/kirq_none.c tests/host/compat/spinlock_host.c
  * host-deps: rach2/sys/network/net_hook.c rach2/sys/network/socket/address.c
  * host-deps: rach2/sys/network/ip6/addr6.c
@@ -72,7 +72,7 @@ extern int memcmp(const void *a, const void *b, unsigned long n);
 #include "../../rach2/sys/arch/x86/kcpu.h"
 #include "../../rach2/sys/cmdline.h"
 #include "../../rach2/sys/vdso.h"
-#include "compat/bkltimer_host.h"
+#include "compat/svctimer_host.h"
 #include "compat/hrtimer_host.h"
 
 /* ---- what the layers under the parsers record ---- */
@@ -822,7 +822,7 @@ static void loop_drain_net(void)
 /** Mark the interface up and zero the counts of the layers above. */
 static void reset(void)
 {
-    bkl_host_net_drain = loop_drain_net;
+    svc_host_net_drain = loop_drain_net;
     the_iface.up = 1;
     the_iface.mtu = 1500;
     to_arp = to_icmp = to_udp = to_tcp = to_raw = to_packet = to_ip6 = 0;
@@ -1134,7 +1134,7 @@ static void hold_ticks(uint32_t n)
 {
     while (n-- > 0) {
         kernel_ticks++;
-        (void)bkl_timers_pass();
+        (void)svc_timers_pass();
     }
 }
 
@@ -2144,9 +2144,9 @@ int main(void)
     CHECK("fragments that overlap give the datagram up",
           to_udp == 0 && net_mib.ip_reasm_fails == 1);
     kernel_ticks += (uint64_t)IP_FRAG_TIMEOUT_SECONDS * TICK_HZ + 1u;
-    CHECK("the reassembly's timer is due", bkl_timer_left(&ip_frag_timer) == 0);
-    (void)bkl_timers_pass();
-    CHECK("and is not started again", bkl_timer_left(&ip_frag_timer) == -1);
+    CHECK("the reassembly's timer is due", svc_timer_left(&ip_frag_timer) == 0);
+    (void)svc_timers_pass();
+    CHECK("and is not started again", svc_timer_left(&ip_frag_timer) == -1);
     for (i = 0; i < IP_FRAG_QUEUES && !ip_frag_queues[i].used; i++) {
     }
     CHECK("and its queue is freed, uncounted, when its time is out",

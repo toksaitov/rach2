@@ -4,14 +4,14 @@
  * once, but not at every packet, when the table is full; and what two packets
  * that meet in it get.
  *
- * host-deps: tests/host/compat/kheap_host.c tests/host/compat/bkltimer_host.c
+ * host-deps: tests/host/compat/kheap_host.c tests/host/compat/svctimer_host.c
  * host-deps: tests/host/compat/net_beside_none.c tests/host/compat/rcu_none.c
  * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/kirq_none.c
  * host-deps: rach2/sys/tick.c rach2/sys/network/ip6/addr6.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  */
 #include "../../rach2/sys/network/conntrack/conntrack.c"
-#include "compat/bkltimer_host.h"
+#include "compat/svctimer_host.h"
 
 extern int printf(const char *format, ...);
 
@@ -165,7 +165,7 @@ static int run_for(unsigned ticks)
 
     while (ticks-- != 0) {
         kernel_ticks++;
-        n += bkl_timers_pass();
+        n += svc_timers_pass();
     }
     return n;
 }
@@ -176,21 +176,21 @@ static void swept(void)
 {
     unsigned i;
 
-    CHECK(bkl_timer_left(&sweeper) == -1, "no timer runs for an empty table");
+    CHECK(svc_timer_left(&sweeper) == -1, "no timer runs for an empty table");
     for (i = 0; i < 500; i++) {
         (void)enter(0, i, i % 2 != 0 ? kernel_ticks + 10 : kernel_ticks + 20 * TICK_HZ);
     }
-    CHECK(count == 500 && bkl_timer_left(&sweeper) == TICK_HZ, "the first flow starts the timer");
+    CHECK(count == 500 && svc_timer_left(&sweeper) == TICK_HZ, "the first flow starts the timer");
     CHECK(run_for(4 * TICK_HZ) == 4, "the timer runs once a second");
     CHECK(count == 250, "the ended flows are gone after four seconds, and no other");
     (void)run_for(21 * TICK_HZ);
     CHECK(count == 0 && domains == NULL, "the rest goes when it has ended");
-    CHECK(bkl_timer_left(&sweeper) == -1 && run_for(4 * TICK_HZ) == 0,
+    CHECK(svc_timer_left(&sweeper) == -1 && run_for(4 * TICK_HZ) == 0,
           "the timer stops with the last flow");
     (void)enter(0, 1, kernel_ticks + 10);
-    CHECK(bkl_timer_left(&sweeper) == TICK_HZ, "the next flow starts it again");
+    CHECK(svc_timer_left(&sweeper) == TICK_HZ, "the next flow starts it again");
     ct_ns_gone(SPACE(0));
-    CHECK(count == 0 && run_for(TICK_HZ) == 1 && bkl_timer_left(&sweeper) == -1,
+    CHECK(count == 0 && run_for(TICK_HZ) == 1 && svc_timer_left(&sweeper) == -1,
           "a namespace that goes takes its flows, and the timer finds none");
 }
 

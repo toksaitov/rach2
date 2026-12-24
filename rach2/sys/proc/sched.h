@@ -639,8 +639,8 @@ void sched_account_tick(int user, int64_t due);
  * each entry from user mode and each return to it reads the cycle count
  * (`entry_cycles`, `user_cycles`), so that a tick held while interrupts
  * were off is charged where it was due (`sched_account_tick`), and each
- * system call's time counts in bkl/calls (`smp_call_end`). Off, a tick is
- * charged to the mode it finds, as Linux's tick accounting does, and the
+ * system call's time counts in debugfs's calls (`callstat_call`). Off, a tick
+ * is charged to the mode it finds, as Linux's tick accounting does, and the
  * entry and return read no clock. Set once at boot. */
 extern int sched_cycle_account;
 

@@ -316,13 +316,6 @@ uint64_t arch_cycles(void)
     return 0;
 }
 
-/** No time is charged. */
-uint64_t bkl_tick_charge(int part, uint64_t start)
-{
-    (void)part;
-    return start;
-}
-
 void wait_queue_init(wait_queue_t *wq)
 {
     (void)wq;

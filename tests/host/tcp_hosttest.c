@@ -23,7 +23,7 @@
  * The file is included, not linked, so each case can put the table back to its
  * initial state; the kernel has one boot per run and needs no such thing.
  * host-deps: rach2/sys/tick.c
- * host-deps: rach2/sys/lib/rbtree.c tests/host/compat/bkltimer_host.c
+ * host-deps: rach2/sys/lib/rbtree.c tests/host/compat/svctimer_host.c
  * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/atomic_host.c
  * host-deps: rach2/sys/network/net_hook.c tests/host/compat/net_beside_none.c
  */
@@ -353,7 +353,7 @@ uint32_t krandom_u32(void)
     return 0x52414348u;
 }
 
-#include "compat/bkltimer_host.h"
+#include "compat/svctimer_host.h"
 #include "compat/tcp_net.h"
 
 static unsigned loop_drains; /* the drains of the loopback after a timer's work */
@@ -1126,14 +1126,14 @@ static void sack_refused_row(void)
           n_segs == 0 && ip_tx_refuse == 0 && conn->tx_refused == refused_was + 1 &&
               conn->sack_recovery && conn->fast_pending == 1 && conn->retx_nxt == s0 + TCP_MSS);
     kernel_ticks++;
-    bkl_timers_pass();
+    svc_timers_pass();
     CHECK("the tick sends the first hole once, its 600 bytes alone, and then the second",
           n_segs == 2 && read32be(segs[0].data + 4) == s0 + TCP_MSS &&
               segs[0].len == TCP_HDR_SIZE + 600 && read32be(segs[1].data + 4) == s0 + 4 * TCP_MSS &&
               segs[1].len == TCP_HDR_SIZE + TCP_MSS);
     CHECK("each counted once", conn->fast_pending == 0 && net_mib.tcp_fast_retrans == fast_was + 2);
     kernel_ticks++;
-    bkl_timers_pass();
+    svc_timers_pass();
     CHECK("and the next tick sends neither again", n_segs == 2);
     reset_all();
 }
@@ -1484,11 +1484,11 @@ static void time_wait_rows(void)
 
     while ((uint32_t)kernel_ticks - start < TCP_MS(60000) - 1u) {
         kernel_ticks++;
-        bkl_timers_pass();
+        svc_timers_pass();
     }
     CHECK("the block is still in TIME_WAIT a tick before 60 s", tw_first == tw && tw_count == 1);
     kernel_ticks++;
-    bkl_timers_pass();
+    svc_timers_pass();
     CHECK("and is freed at 60 s", tw_first == 0 && tw_count == 0 && tcbs == 0);
     CHECK("which gives its port back to a bind", tcp_free_port() == lport);
     hold_ports(RANGE_LOW, RANGE_HIGH, 2, 0);
@@ -1529,7 +1529,7 @@ static void time_wait_more_rows(void)
          net_mib.tcp_time_wait_overflow == overflows + 1;
     CHECK("with the table full the next connection skips TIME_WAIT, counted", ok);
     kernel_ticks++;
-    bkl_timers_pass();
+    svc_timers_pass();
     CHECK("and is freed at the next tick", tcbs == tw && tw->next == 0 && tw_count == 1);
     tw_max = 0;
     reset_all();
@@ -1708,7 +1708,7 @@ static unsigned tick_until_sent(unsigned before, unsigned most)
 
     for (j = 0; j < most && n_segs == before; j++) {
         kernel_ticks++;
-        bkl_timers_pass();
+        svc_timers_pass();
     }
     return j;
 }
@@ -1730,7 +1730,7 @@ static int passes_for(unsigned ticks)
 
     while (ticks-- > 0) {
         kernel_ticks++;
-        n += bkl_timers_pass();
+        n += svc_timers_pass();
     }
     return n;
 }
@@ -1757,7 +1757,7 @@ static void timer_rows(void)
     CHECK("two connections cost a run each of the timer after their handshakes at most",
           passes_for(60 * TICK_HZ) <= 2);
     CHECK("and with nothing to wait for it is off",
-          bkl_timer_left(&tcp_timer) < 0 && !tcp_first_wait && !a->timed && !b->timed);
+          svc_timer_left(&tcp_timer) < 0 && !tcp_first_wait && !a->timed && !b->timed);
 
     a->rto = 2 * TCP_RTO_MIN;
     b->rto = TCP_RTO_MIN;
@@ -1773,7 +1773,7 @@ static void timer_rows(void)
 
     a->rto = TCP_RTO_MIN;
     drains = loop_drains;
-    bkl_host_net_drain = count_drain;
+    svc_host_net_drain = count_drain;
     for (i = 0; i < (int)(4 * TCP_RTO_MIN); i++) {
         (void)tcp_send(&sa, bytes, 100);
         runs += passes_for(1);
@@ -1782,7 +1782,7 @@ static void timer_rows(void)
     CHECK("data acknowledged in time brings one run a timeout", runs <= 5 && a->retransmits == 1);
     CHECK("each run delivers what it sent over the loopback",
           loop_drains - drains == (unsigned)runs);
-    bkl_host_net_drain = NULL;
+    svc_host_net_drain = NULL;
     reset_all();
     CHECK("a block freed while it waits is gone from the timer",
           !tcp_first_wait && !tcp_waits.rb_node && passes_for(TICK_HZ) <= 1);
@@ -1903,7 +1903,7 @@ static void timer_limit_rows(void)
     rx(149, lport, peer_seq, conn->snd_nxt, (uint8_t)(F_FIN | F_ACK), 65535, (const char *)0, 0);
     (void)passes_for(5 * TICK_HZ);
     CHECK("a socket holds a block in TIME_WAIT with the timer off",
-          conn->state == TCP_TIME_WAIT && bkl_timer_left(&tcp_timer) < 0);
+          conn->state == TCP_TIME_WAIT && svc_timer_left(&tcp_timer) < 0);
     tcp_close(&sock);
     (void)passes_for(TCP_2MSL_TICKS - 5 * TICK_HZ - 1);
     CHECK("its TIME_WAIT lasts 60 s from the FIN", tcbs == conn);
@@ -1972,7 +1972,7 @@ static void keepalive_timer_rows(void)
     n_segs = 0;
     (void)passes_for(20 * TICK_HZ);
     CHECK("without the option no probe goes, and the timer is off",
-          n_segs == 0 && bkl_timer_left(&tcp_timer) < 0);
+          n_segs == 0 && svc_timer_left(&tcp_timer) < 0);
     reset_all();
 }
 
@@ -2003,7 +2003,7 @@ static void keepalive_rows(void)
           tick_until_sent(0, 3 * TICK_HZ) == 3 * TICK_HZ);
     keep_alive(&sock);
     kernel_ticks++;
-    bkl_timers_pass();
+    svc_timers_pass();
     CHECK("the first probe goes after TCP_KEEPIDLE",
           tick_until_sent(0, 3 * TICK_HZ) == 2 * TICK_HZ && n_segs == 1);
     CHECK("one old byte at snd_una less one", segs[0].len == TCP_HDR_SIZE + 1 &&
@@ -2048,7 +2048,7 @@ static void skipped_tick_rows(void)
     n_segs = 0;
     while (n_segs == 0 && calls < 2 * TCP_RTO_MAX) {
         kernel_ticks += 4;
-        bkl_timers_pass();
+        svc_timers_pass();
         calls++;
     }
     CHECK("calls four ticks apart send it again within four ticks after the timeout",
@@ -2100,7 +2100,7 @@ static unsigned tick_until_closed(struct tcb *conn, uint16_t port, uint16_t lpor
     for (j = 0; j < most && conn->state == TCP_ESTABLISHED; j++) {
         before = n_segs;
         kernel_ticks++;
-        bkl_timers_pass();
+        svc_timers_pass();
         if (answer && n_segs != before && conn->state == TCP_ESTABLISHED) {
             rx(port, lport, peer_seq, conn->snd_una, F_ACK, 0, (const char *)0, 0);
         }
@@ -2179,7 +2179,7 @@ static void zero_window_rows(void)
     first = (uint32_t)kernel_ticks;
     while (n_segs == 0 && calls < 2 * TCP_RTO_MAX) {
         kernel_ticks += 4;
-        bkl_timers_pass();
+        svc_timers_pass();
         calls++;
     }
     CHECK("calls four ticks apart send the first probe within four ticks of its deadline",
@@ -2299,7 +2299,7 @@ static void first_probe_rows(void)
     CHECK("first probe: 100 bytes go at 0", tcp_send(&sock, bytes, 100) == 100 && n_segs == 1);
     while (kernel_ticks - first < TCP_MS(4900)) {
         kernel_ticks++;
-        bkl_timers_pass();
+        svc_timers_pass();
     }
     conn->rto = TCP_MS(1000);
     rx(113, lport, peer_seq, conn->snd_una + 50u, F_ACK, 0, (const char *)0, 0);
@@ -2308,7 +2308,7 @@ static void first_probe_rows(void)
     n_segs = 0;
     while (conn->state == TCP_ESTABLISHED && n_segs == 0 && kernel_ticks - first < TCP_MS(7000)) {
         kernel_ticks++;
-        bkl_timers_pass();
+        svc_timers_pass();
     }
     CHECK("the first probe, at 5.9 s, gives the connection up, counting from the send at 0",
           conn->state == TCP_CLOSED && conn->so_error == ETIMEDOUT && n_segs <= 1 &&
@@ -2323,12 +2323,12 @@ static void first_probe_rows(void)
     CHECK("first probe: 50 bytes go at 0", tcp_send(&sock, bytes, 50) == 50 && n_segs == 1);
     while (kernel_ticks - first < TCP_MS(4000)) {
         kernel_ticks++;
-        bkl_timers_pass();
+        svc_timers_pass();
     }
     CHECK("and 50 more at 4 s", tcp_send(&sock, bytes, 50) == 50 && n_segs == 2);
     while (kernel_ticks - first < TCP_MS(4900)) {
         kernel_ticks++;
-        bkl_timers_pass();
+        svc_timers_pass();
     }
     conn->rto = TCP_MS(1000);
     conn->rtt_start = 0; /* no round-trip sample, so the timeout stays 1 s */
@@ -2336,7 +2336,7 @@ static void first_probe_rows(void)
     n_segs = 0;
     while (conn->state == TCP_ESTABLISHED && n_segs == 0 && kernel_ticks - first < TCP_MS(7000)) {
         kernel_ticks++;
-        bkl_timers_pass();
+        svc_timers_pass();
     }
     CHECK(
         "when the data left was sent at 4 s the first probe goes at 5.9 s and the connection stays",
@@ -2501,7 +2501,7 @@ static void keepalive_refused_rows(void)
     una = conn->snd_una;
     keep_alive(&sock);
     kernel_ticks++;
-    bkl_timers_pass();
+    svc_timers_pass();
     n_segs = 0;
     (void)tick_until_sent(0, 3 * TICK_HZ);
     CHECK("the first probe goes", n_segs == 1 && conn->ka_probes == 1);
@@ -2528,7 +2528,7 @@ static void keepalive_refused_rows(void)
             rx(116, lport, peer_seq, conn->iss - 1u, F_ACK, 65535, (const char *)0, 0);
             rx(116, lport, peer_seq, una - 1u, F_ACK, 65535, (const char *)0, 0);
         }
-        bkl_timers_pass();
+        svc_timers_pass();
     }
     CHECK("segments with no acceptable acknowledgement answer no probe: reset 3 s after the first",
           conn->state == TCP_CLOSED && conn->so_error == ETIMEDOUT &&
@@ -2610,7 +2610,7 @@ static void sent_history_rows(void)
 
         while (kernel_ticks - first < at) {
             kernel_ticks++;
-            bkl_timers_pass();
+            svc_timers_pass();
         }
         ok &= tcp_send(&sock, bytes, 5) == 5;
     }
@@ -2618,7 +2618,7 @@ static void sent_history_rows(void)
           ok && n_segs == 17 && conn->sent_runs == 17 && conn->sent_more != 0);
     while (kernel_ticks - first < TCP_MS(4900)) {
         kernel_ticks++;
-        bkl_timers_pass();
+        svc_timers_pass();
     }
     conn->rto = TCP_MS(1000);
     conn->rtt_start = 0; /* no round-trip sample, so the timeout stays 1 s */
@@ -2629,7 +2629,7 @@ static void sent_history_rows(void)
     n_segs = 0;
     while (conn->state == TCP_ESTABLISHED && n_segs == 0 && kernel_ticks - first < TCP_MS(7000)) {
         kernel_ticks++;
-        bkl_timers_pass();
+        svc_timers_pass();
     }
     CHECK("the first probe, at 5.9 s, gives the connection up, counting from the send at 0.75 s",
           conn->state == TCP_CLOSED && conn->so_error == ETIMEDOUT &&
@@ -2752,7 +2752,7 @@ static void sent_refused_rows(void)
     for (k = 0; k < 15; k++) {
         while (kernel_ticks - first < TCP_MS(50) * k) {
             kernel_ticks++;
-            bkl_timers_pass();
+            svc_timers_pass();
         }
         ok &= tcp_send(&sock, bytes, 5) == 5;
     }
@@ -2760,25 +2760,25 @@ static void sent_refused_rows(void)
           ok && n_segs == 15 && conn->sent_runs == 15 && conn->sent_more == 0);
     while (kernel_ticks - first < TCP_MS(750)) {
         kernel_ticks++;
-        bkl_timers_pass();
+        svc_timers_pass();
     }
     kheap_host_largest = 1;
     CHECK("a sixteenth send, with the heap refusing the history, is queued and not sent",
           tcp_send(&sock, bytes, 5) == 5 && n_segs == 15 && conn->sent_runs == 15);
     while (kernel_ticks - first < TCP_MS(2000)) {
         kernel_ticks++;
-        bkl_timers_pass();
+        svc_timers_pass();
     }
     CHECK("and waits while the heap refuses", n_segs == 15 && conn->snd_nxt - conn->snd_una == 75u);
     kheap_host_largest = 0;
     kernel_ticks++;
-    bkl_timers_pass();
+    svc_timers_pass();
     CHECK("it goes at the next tick once the heap gives the array, as a run of its own",
           n_segs == 16 && conn->sent_runs == 16 && conn->sent_more != 0 &&
               conn->snd_nxt - conn->snd_una == 80u);
     while (kernel_ticks - first < TCP_MS(4900)) {
         kernel_ticks++;
-        bkl_timers_pass();
+        svc_timers_pass();
     }
     conn->rto = TCP_MS(1000);
     conn->rtt_start = 0; /* no round-trip sample, so the timeout stays 1 s */
@@ -2788,7 +2788,7 @@ static void sent_refused_rows(void)
     n_segs = 0;
     while (conn->state == TCP_ESTABLISHED && n_segs == 0 && kernel_ticks - first < TCP_MS(7000)) {
         kernel_ticks++;
-        bkl_timers_pass();
+        svc_timers_pass();
     }
     CHECK("the first probe, at 5.9 s, gives the connection up, counting from the send at 0.7 s",
           conn->state == TCP_CLOSED && conn->so_error == ETIMEDOUT &&
@@ -2818,7 +2818,7 @@ static void overlap_fin_rows(void)
     una = conn->snd_una;
     keep_alive(&sock);
     kernel_ticks++;
-    bkl_timers_pass();
+    svc_timers_pass();
     n_segs = 0;
     (void)tick_until_sent(0, 3 * TICK_HZ);
     CHECK("the first probe goes", n_segs == 1 && conn->ka_probes == 1);
@@ -2931,7 +2931,7 @@ static void giveup_rows(void)
     CHECK("the first timeout gives nothing up", n_segs == 1 && conn->state == TCP_ESTABLISHED);
     while (conn->state == TCP_ESTABLISHED && kernel_ticks - first < 2000u * TICK_HZ) {
         kernel_ticks++;
-        bkl_timers_pass();
+        svc_timers_pass();
     }
     CHECK("the connection lasts Linux's 924.6 s from the first timeout",
           kernel_ticks - first >= TCP_MS(924600) &&
@@ -2948,7 +2948,7 @@ static void giveup_rows(void)
     first = (uint32_t)kernel_ticks;
     while (conn->state == TCP_ESTABLISHED && kernel_ticks - first < 60u * TICK_HZ) {
         kernel_ticks++;
-        bkl_timers_pass();
+        svc_timers_pass();
     }
     CHECK("TCP_USER_TIMEOUT ends it five seconds after the first timeout",
           conn->state == TCP_CLOSED && kernel_ticks - first >= TCP_MS(5000) &&
@@ -2971,7 +2971,7 @@ static void giveup_rows(void)
               conn->recovering == TCP_RECOVER_FAST && conn->rto_backoff == 0);
     while (conn->state == TCP_ESTABLISHED && kernel_ticks - first < 60u * TICK_HZ) {
         kernel_ticks++;
-        bkl_timers_pass();
+        svc_timers_pass();
     }
     CHECK("a peer gone silent after them is given up five seconds after the fast retransmission",
           conn->state == TCP_CLOSED && conn->so_error == ETIMEDOUT &&
@@ -2984,14 +2984,14 @@ static void giveup_rows(void)
     CHECK("data is taken with the link down", tcp_send(&sock, bytes, 100) == 100 && n_segs == 0);
     for (j = 0; j < 60u * TICK_HZ; j++) {
         kernel_ticks++;
-        bkl_timers_pass();
+        svc_timers_pass();
     }
     CHECK("a minute of refusals with the link down ends nothing",
           conn->state == TCP_ESTABLISHED && conn->send_head == conn->send_ack);
     link_down = 0;
     ip_tx_refuse = 0;
     kernel_ticks++;
-    bkl_timers_pass();
+    svc_timers_pass();
     CHECK("and the data goes when the link is back",
           n_segs == 1 && conn->send_head == conn->send_tail);
 }
@@ -3182,7 +3182,7 @@ static unsigned ticks_until_sent(unsigned most)
 
     while (n_segs == before && k < most) {
         kernel_ticks++;
-        bkl_timers_pass();
+        svc_timers_pass();
         k++;
     }
     return k;
@@ -3321,7 +3321,7 @@ static void delack_rows(void)
     n_segs = 0;
     rx_data(conn, 120, lport, &peer_seq, F_ACK, TCP_MSS);
     CHECK("the timer waits for a held acknowledgement's deadline at the latest",
-          bkl_timer_left(&tcp_timer) >= 0 && bkl_timer_left(&tcp_timer) <= TCP_DELACK_TICKS);
+          svc_timer_left(&tcp_timer) >= 0 && svc_timer_left(&tcp_timer) <= TCP_DELACK_TICKS);
     CHECK("a lone segment's acknowledgement goes out at its deadline",
           ticks_until_sent(10u * TCP_DELACK_TICKS) == TCP_DELACK_TICKS && n_segs == 1 &&
               last_ack() == peer_seq && conn->delack_due == 0);
@@ -3976,7 +3976,7 @@ int main(void)
         CHECK("and nothing is counted as sent", n_segs == 0 && conn->send_head == conn->send_ack);
         CHECK("and the refusal is counted", conn->tx_refused == 1);
         kernel_ticks++;
-        bkl_timers_pass();
+        svc_timers_pass();
         CHECK("the tick sends what the driver refused",
               n_segs == 3 && conn->send_head == conn->send_ack + 3000);
         rx((uint16_t)82, lport, peer_seq, conn->snd_nxt, F_ACK, 65535, (const char *)0, 0);
@@ -4009,7 +4009,7 @@ int main(void)
         CHECK("data is taken while the driver refuses for good", tcp_send(&sock, big, 100) == 100);
         for (j = 0; j < TCP_REFUSE_GIVEUP_TICKS + 2 && conn->state == TCP_ESTABLISHED; j++) {
             kernel_ticks++;
-            bkl_timers_pass();
+            svc_timers_pass();
         }
         CHECK("the connection is given up after the bound",
               conn->state == TCP_CLOSED && cb_fin == 1 && j > TCP_REFUSE_GIVEUP_TICKS);
@@ -4073,7 +4073,7 @@ int main(void)
         CHECK("then the peer closes its window over the refused segment", conns[5]->snd_wnd == 0);
         for (j = 0; j < TCP_REFUSE_GIVEUP_TICKS + 10; j++) {
             kernel_ticks++;
-            bkl_timers_pass();
+            svc_timers_pass();
         }
         CHECK("a zero window is not a refusal: the connection is kept",
               conns[5]->state == TCP_ESTABLISHED);
@@ -4095,9 +4095,9 @@ int main(void)
         CHECK("the oldest connection's data is refused once",
               tcp_send(&socks[0], bytes, 100) == 100 && n_segs == 0);
         kernel_ticks++;
-        bkl_timers_pass();
+        svc_timers_pass();
         kernel_ticks++;
-        bkl_timers_pass();
+        svc_timers_pass();
         CHECK("and the rotation pumps it past the five held ones",
               n_segs == 1 && conns[0]->send_head == conns[0]->send_tail);
     }
@@ -4126,7 +4126,7 @@ int main(void)
         n_segs = 0;
         while (n_segs == 0 && ticks < 2 * TCP_RTO_MAX) {
             kernel_ticks++;
-            bkl_timers_pass();
+            svc_timers_pass();
             ticks++;
         }
         CHECK("the timer fired after the timeout", ticks == rto_before);
@@ -4296,7 +4296,7 @@ int main(void)
         n_segs = 0;
         while (n_segs == 0 && ticks < 2 * TCP_RTO_MAX) {
             kernel_ticks++;
-            bkl_timers_pass();
+            svc_timers_pass();
             ticks++;
         }
         CHECK("the timeout sends the oldest segment again, not the FIN",
@@ -4309,7 +4309,7 @@ int main(void)
               n_segs == 0 && conn->tx_refused == 1 && conn->recovering == TCP_RECOVER_RTO);
         n_segs = 0;
         kernel_ticks++;
-        bkl_timers_pass();
+        svc_timers_pass();
         CHECK("and the tick sends the two the grown window allows",
               n_segs == 2 && read32be(segs[0].data + 4) == lost_from + TCP_MSS &&
                   read32be(segs[1].data + 4) == lost_from + 2 * TCP_MSS);
@@ -4341,7 +4341,7 @@ int main(void)
         n_segs = 0;
         while (n_segs == 0 && ticks < 2 * TCP_RTO_MAX) {
             kernel_ticks++;
-            bkl_timers_pass();
+            svc_timers_pass();
             ticks++;
         }
         CHECK("the timeout sends the oldest segment again", n_segs == 1);
@@ -4352,7 +4352,7 @@ int main(void)
         CHECK("and starts the probe timer", conn->zwp_due != 0);
         while (n_segs == 0 && ticks < 4 * TCP_RTO_MAX) {
             kernel_ticks++;
-            bkl_timers_pass();
+            svc_timers_pass();
             ticks++;
         }
         CHECK("the timeout probes with the oldest segment unacknowledged",
@@ -4368,9 +4368,9 @@ int main(void)
               conn->state == TCP_CLOSED && conn->recovering == 0);
         n_segs = 0;
         kernel_ticks++;
-        bkl_timers_pass();
+        svc_timers_pass();
         kernel_ticks++;
-        bkl_timers_pass();
+        svc_timers_pass();
         CHECK("and the tick sends nothing for it", n_segs == 0);
         (void)lost_to;
     }
@@ -4399,7 +4399,7 @@ int main(void)
         CHECK("the third duplicate's resend is refused and owed",
               n_segs == 0 && conn->fast_pending == 1 && conn->recovering == TCP_RECOVER_FAST);
         kernel_ticks++;
-        bkl_timers_pass();
+        svc_timers_pass();
         CHECK("the tick sends the hole",
               n_segs == 1 && read32be(segs[0].data + 4) == hole && conn->fast_pending == 0);
         rx(89, lport, peer_seq, sent_end, F_ACK, 65535, (const char *)0, 0);
@@ -4428,7 +4428,7 @@ int main(void)
         n_segs = 0;
         while (n_segs == 0 && ticks < 2 * TCP_RTO_MAX) {
             kernel_ticks++;
-            bkl_timers_pass();
+            svc_timers_pass();
             ticks++;
         }
         CHECK("the timeout sends the oldest segment again", n_segs == 1);
@@ -4483,7 +4483,7 @@ int main(void)
 
             for (tries = 0; tries < 400u * TICK_HZ && conn->state != TCP_CLOSED; tries++) {
                 kernel_ticks++;
-                bkl_timers_pass();
+                svc_timers_pass();
                 if (n_segs != before) {
                     if (last_at != 0 && n_gaps < 8) {
                         gaps[n_gaps++] = tries - last_at;

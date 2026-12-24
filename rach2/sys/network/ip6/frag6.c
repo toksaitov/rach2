@@ -3,7 +3,7 @@
  * fragments received and the fragmenting of a datagram past its path MTU.
  */
 
-#include "../../bkltimer.h"
+#include "../../svctimer.h"
 #include "../net.h"
 #include "../../lib/kerrno.h"
 #include "../../lib/kstring.h"
@@ -55,7 +55,7 @@ static struct frag6_queue frag6_queues[FRAG6_QUEUES];
 
 /* The timer that gives reassemblies up, started for the first to do so. */
 static void frag6_expire(void);
-static struct bkl_timer frag6_timer = NET_TIMER_INIT(frag6_expire, BKL_TICK_IP6);
+static struct svc_timer frag6_timer = NET_TIMER_INIT(frag6_expire);
 
 /* The bytes of the heap every queue holds, at most FRAG6_MEM_MAX. */
 static uint32_t frag6_mem;
@@ -150,7 +150,7 @@ static struct frag6_queue *frag6_queue_of(struct netdev *nd, const uint8_t *src,
     k_memcpy(q->src, src, IP6_ADDR_LEN);
     k_memcpy(q->dst, dst, IP6_ADDR_LEN);
     q->expires = (uint32_t)kernel_ticks + FRAG6_TIMEOUT_SECONDS * TICK_HZ;
-    bkl_timer_by(&frag6_timer, q->expires);
+    svc_timer_by(&frag6_timer, q->expires);
     q->total = 0;
     return q;
 }
@@ -466,7 +466,7 @@ static void frag6_expire(void)
             continue;
         }
         if ((int32_t)((uint32_t)kernel_ticks - q->expires) < 0) {
-            bkl_timer_by(&frag6_timer, q->expires);
+            svc_timer_by(&frag6_timer, q->expires);
             continue;
         }
         if (!q->dead) {
