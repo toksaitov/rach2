@@ -1527,7 +1527,7 @@ static void pi_wait_init(struct futex_q *q, struct futex_pi_wait *pw)
  */
 static int pi_fixup(uintptr_t addr, struct futex_pi *pi)
 {
-    uint32_t word, seen, flags;
+    uint32_t word, seen = 0, flags;
     uint32_t value =
         pid_seen_by(current_proc, current_proc->pid) | FUTEX_WAITERS | FUTEX_OWNER_DIED;
     struct mm *mm = current_proc->mm;
