@@ -62,7 +62,7 @@ Huge pages still hold a neighbour up, and not by the big lock: in 3,000 turns si
 | Its pages given back | 49.0 | 53.1 |
 | `mlock` | 14.5 | 16.6 |
 
-**The next locks.** The slower rows wait elsewhere. With four processes that map, touch and unmap 16 anonymous pages, 47% of 3,284 samples of the processors stood in or under a wait or an atomic step, and most of these at three locks that the whole machine shares: the frame allocator's (`user_frame`), that of the reverse map's records (`recs_alloc`, `recs_free`) and that of the page lists (`lru_add_run`, `lru_del`). So four take twice as long as one, before and now, where on Linux they take the same. Linux gives each processor lists of free pages (`struct per_cpu_pages`, include/linux/mmzone.h:744) and batches of pages for its lists (`struct cpu_fbatches`, mm/swap.c:50). No step of the plan has this yet.
+**The next locks.** The slower rows wait elsewhere. With four processes that map, touch and unmap 16 anonymous pages, 47% of 3,284 samples of the processors stood in or under a wait or an atomic step, and most of these at three locks that the whole machine shares: the frame allocator's (`user_frame`), that of the reverse map's records (`recs_alloc`, `recs_free`) and that of the page lists (`lru_add_run`, `lru_del`). So four take twice as long as one, before and now, where on Linux they take the same. Linux gives each processor lists of free pages (`struct per_cpu_pages`, include/linux/mmzone.h:744) and batches of pages for its lists (`struct cpu_fbatches`, mm/swap.c:50). Both are #6933's, on `later/page-lists`, with the figures after them in [page-lists.md](page-lists.md).
 
 What a start of Steam gains is not measured; the manager reads it at a trial start on the LENOVO.
 
@@ -161,7 +161,7 @@ Not checked:
 
 Left open, older than this work and found by reading:
 
-* A truncation that finds none of the file's pages in memory does not look for a program's private copies past the new end, which stay readable. Linux takes them too (`unmap_mapping_range`, mm/truncate.c:799).
+* A truncation of a file on the RAM root, which keeps no record of its pages, does not look for a program's private copies past the new end, which stay readable. Linux takes them too (`unmap_mapping_range`, mm/truncate.c:799). Repaired in af1eda3b31 on `later/page-lists`. This page first named every file with none of its pages in memory; a file on a disk or in a tmpfs has its copies taken ([copies.c](page-lists/copies.c)).
 * A `write` to a file of an overlay answers 0, not a count, when the first page of the buffer leaves memory between the call's entry and the copy.
 
 ## Joining it
