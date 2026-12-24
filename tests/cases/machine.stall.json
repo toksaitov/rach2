@@ -238,7 +238,7 @@
     },
     {
       "case_id": "machine.stall.usb",
-      "behavior": "The capacity case with a USB keyboard and a USB stick on qemu-xhci: the scenario presses a key every 100 ms through QMP while the load reads the stick around the cache; the kernel ends the holder alone while sshd answers every probe, and keys come and the stick is read in the baseline and the hold with no read failing; each press's delay, the stick's longest read and the USB pump's longest hold of the big lock are printed",
+      "behavior": "The capacity case with a USB keyboard and a USB stick on qemu-xhci: the scenario presses a key every 100 ms through QMP while the load reads the stick around the cache; the kernel ends the holder alone while sshd answers every probe, and keys come and the stick is read in the baseline and the hold with no read failing; each press's delay, the stick's longest read and the USB thread's longest pass are printed",
       "units": [
         "tests/kvm/stall-load.c",
         "tests/kvm/stall-load-init.sh",

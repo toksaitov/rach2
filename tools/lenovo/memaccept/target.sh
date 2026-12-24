@@ -8,7 +8,6 @@
 #   sh target.sh DIR stall [SHARE]
 #   sh target.sh DIR exhaust ROUNDS
 #   sh target.sh DIR data
-#   sh target.sh DIR lock
 #   sh target.sh DIR client SECONDS
 #   sh target.sh DIR enrol ACCOUNT PORT < PASSWORD
 #   sh target.sh DIR clock ACCOUNT
@@ -29,7 +28,7 @@
 # FIGURES` as its last line, judged by what the kernel counts and logs, never
 # by the clock: kills from the kernel's log, which the case copies from
 # /dev/kmsg while it runs, deaths from wait(2), swap from /proc/meminfo and
-# /proc/swaps, pages from their contents, the lock from debugfs. FIGURES end
+# /proc/swaps, pages from their contents. FIGURES end
 # with what the kernel counted over the case: memory's stall time from
 # /proc/pressure/memory and /proc/vmstat's counts of reclaim, swap and kills.
 # accept.sh adds the probes from outside.
@@ -63,10 +62,6 @@
 #             every area away with every page back intact, and swapon puts
 #             the areas back with their priorities, as the case's exit does
 #             when it is stopped between the two.
-#   lock      5: the longest hold of the big lock that included reclaim or
-#             swap since the boot, from /sys/kernel/debug/mem_lock, at most
-#             16 ms; a row with no hold passes, since neither takes the lock.
-#             Its kernel's counts are those since the boot.
 #   client    6: Steam's client, started once on an empty home with the
 #             machine's network, for at most SECONDS: the client must reach
 #             its sign-in window and then hold a TCP connection over the
@@ -99,7 +94,6 @@
 
 PATH=/run/wrappers/bin:/run/current-system/sw/bin:/bin:/sbin:/usr/bin:/usr/sbin:$PATH
 export PATH
-LIMIT_US=16000 # case 5's bound on a hold of the big lock
 TITLES='licen[cs]e|activat|sign.?in|log.?in|password|agreement|terms of|subscription|purchase'
 
 say() { echo "memaccept: $*"; }
@@ -575,7 +569,6 @@ do_setup()
     killers=$(for k in systemd-oomd earlyoom nohang; do pgrep -x "$k" > /dev/null && printf ' %s' "$k"; done)
     say "setup: killers in user space:${killers:- none}"
     say "setup: kernel's counts: $(counted '' "$(counters)")"
-    [ -r /sys/kernel/debug/mem_lock ] && sed 's/^/memaccept: setup: mem_lock: /' /sys/kernel/debug/mem_lock
     [ "$(meminfo SwapTotal)" -gt 0 ] || say "setup: warning: no swap is on"
 }
 
@@ -1146,46 +1139,6 @@ do_data()
     verdict "$why" "$figures"
 }
 
-# ------------------------------------------------------------- case 5 ----
-
-# bkl: the big lock's longest wait and hold since the boot, from /proc/stat,
-# or that the kernel has none, as Linux has none.
-bkl()
-{
-    grep -E '^bkl_(wait_us|wait_max_us|hold_max_us|hold_max_entry) ' /proc/stat | tr '\n' ' ' | grep . ||
-        echo "no big lock in /proc/stat"
-}
-
-do_lock()
-{
-    begin 5 lock
-    # The kernel's counts since the boot, the whole run's on a machine that
-    # booted for it.
-    COUNTS0=''
-    f=/sys/kernel/debug/mem_lock
-    if [ ! -r $f ]; then
-        verdict "no $f: this kernel does not measure the big lock's holds in reclaim and swap" "$(bkl)"
-        return 0
-    fi
-    # The header names the columns; read work, holds, max_us and the place.
-    rows=$(awk 'NR == 1 { for (i = 1; i <= NF; i++) c[$i] = i; next }
-        { site = c["longest_site"] ? $c["longest_site"] : $c["last_site"]
-          print $c["work"], $c["holds"], $c["max_us"], site }' $f)
-    why='' figures=''
-    for k in reclaim swap; do
-        # shellcheck disable=SC2046 # the row's fields are words
-        set -- $(echo "$rows" | awk -v k=$k '$1 == k')
-        if [ $# -lt 3 ]; then
-            why="${why:+$why; }no row for $k"
-            continue
-        fi
-        figures="${figures:+$figures; }$k: $2 holds, longest $3 us at $4"
-        [ "$2" -eq 0 ] || [ "$3" -gt 0 ] || why="${why:+$why; }$k's holds read 0 us: the kernel has no clock for them"
-        [ "$3" -le $LIMIT_US ] || why="${why:+$why; }$k held the big lock $3 us, over $LIMIT_US"
-    done
-    verdict "$why" "$figures; $(bkl)"
-}
-
 # ------------------------------------------------------- remote desktop ----
 
 # The run's listener is the service UNIT and keeps its sessions' sockets in
@@ -1446,7 +1399,6 @@ case $CASE in
     stall) do_stall "$@" ;;
     exhaust) do_exhaust "$@" ;;
     data) do_data ;;
-    lock) do_lock ;;
     client) do_client "$@" ;;
     enrol) do_enrol "$@" ;;
     clock) do_clock "$@" ;;

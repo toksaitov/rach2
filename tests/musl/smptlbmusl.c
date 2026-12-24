@@ -25,12 +25,11 @@
  * last try met it too, the flush left to KVM counts for the interrupt.
  *
  * With three processors or more, a holder on processor 1 forks a process of
- * 64 MiB of pages over and over, a copy the big lock covers whole, while a
- * waiter on processor 2 sleeps 200 times on a futex with a 2 ms timeout and
- * reads a timerfd of 2 ms 200 times. Each wait must end by its timeout, and
- * the run prints `timer_passes_late`, the passes other processors made, and
- * the most a wait overran its deadline, which are the machine's and not
- * judged.
+ * 64 MiB of pages over and over, a long copy in one call, while a waiter on
+ * processor 2 sleeps 200 times on a futex with a 2 ms timeout and reads a
+ * timerfd of 2 ms 200 times. Each wait must end by its timeout, and the run
+ * prints `timer_passes_late`, the passes other processors made, and the most a
+ * wait overran its deadline, which are the machine's and not judged.
  *
  * With two processors or more, a child's thread spins on processor 1 while
  * debugfs's cputime_test has set its user time 25 ticks short of 2^32 ticks

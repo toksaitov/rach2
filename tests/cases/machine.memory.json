@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "family_id": "machine.memory",
-  "summary": "The kernel's account of physical memory at three sizes, allocation failures and recovery under pressure, 2 GiB let go and unmapped without a long hold of the big lock, string routines swept, a machine too small refused, and kernel stacks run out",
+  "summary": "The kernel's account of physical memory at three sizes, allocation failures and recovery under pressure, 2 GiB let go and unmapped, string routines swept, a machine too small refused, and kernel stacks run out",
   "cases": [
     {
       "case_id": "machine.memory.size-64",
@@ -181,7 +181,7 @@
     },
     {
       "case_id": "machine.memory.zap-4096",
-      "behavior": "In 4096 MiB on two processors a process writes 2048 MiB of anonymous pages, lets them go with one madvise(MADV_DONTNEED) and finds them zero, writes them again and unmaps them with one munmap, while another process times each uname, a call that takes the big lock; each zap takes the big lock in batches by the kernel's count of its holds, holds it 16 ms or more never by the kernel's record of long holds where holds are timed, and gives back the frames of its range",
+      "behavior": "In 4096 MiB on two processors a process writes 2048 MiB of anonymous pages, lets them go with one madvise(MADV_DONTNEED) and finds them zero, writes them again and unmaps them with one munmap; each of the two calls gives back the frames of its range",
       "units": ["memory", "memprobe"],
       "domain": "machine",
       "architectures": ["i686"],
@@ -196,7 +196,7 @@
       ],
       "assertions": [
         {"assertion_id": "exit", "checks": "memprobe zap 2048 returns to the debug shell with status 0, by the kernel's record of its exit", "source": "scenario"},
-        {"assertion_id": "said-ok", "checks": "memprobe says MEMPROBE OK and never MEMPROBE FAIL: its pages read zero after MADV_DONTNEED, madvise and munmap each took the big lock at least once for each 16 MiB by bkl/calls, where the holds are timed no record of bkl/long is a hold of 16 ms or more charged to either, and each gave back the frames of its range", "source": "scenario"}
+        {"assertion_id": "said-ok", "checks": "memprobe says MEMPROBE OK and never MEMPROBE FAIL: its pages read zero after MADV_DONTNEED, and madvise and munmap each gave back the frames of its range", "source": "scenario"}
       ],
       "branches": [],
       "termination": {"end": "exited", "value": 0},
@@ -211,7 +211,7 @@
         {"name": "memory_scenario", "node": "tests/cases/machine/memory_scenario", "per_architecture": false}
       ],
       "timing": [],
-      "native": {"plan": "none", "class": "firmware", "reason": "the probe zaps 2 GiB in a machine of exactly 4096 MiB and empties the kernel's record of long holds, which a machine already up keeps for its own work"}
+      "native": {"plan": "none", "class": "firmware", "reason": "the probe zaps 2 GiB in a machine of exactly 4096 MiB"}
     },
     {
       "case_id": "machine.memory.framefail-64",

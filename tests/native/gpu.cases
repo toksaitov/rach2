@@ -327,8 +327,8 @@ case display/weston alone log -- native/display.sh weston
 # The native games' fixed replays, once each with Mesa's shader cache
 # empty, on the desktop's session on the panel with sound at volume 1,
 # judged against the mean of Linux's two runs (80-7b,
-# tests/system/games/lenovo.sh). The two 64-bit cases also print 84's
-# big-lock counter deltas with the GPU minimum at 1000 MHz, which the
+# tests/system/games/lenovo.sh). The two 64-bit cases also print the ratio
+# of system to user time with the GPU minimum at 1000 MHz, which the
 # gpumin fixture writes back once the case has ended, a forced stop
 # included; the i386 game is not judged.
 case games/supertuxkart alone log gpumin \

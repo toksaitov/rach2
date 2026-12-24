@@ -7,10 +7,10 @@
  * rounds of the writeback mount, with half as many on the `dirsync` mount
  * after it.
  *
- * The free of a file gives up the big lock at its service points: every
- * 1024 pointers its walk reads and after every round of 512 blocks. A sync
- * gives it up in the sort of a large batch. The program makes those points
- * happen with everything else at once, on the same groups, in one directory:
+ * The free of a file gives way at its service points: every 1024 pointers its
+ * walk reads and after every round of 512 blocks. A sync gives way in the sort
+ * of a large batch. The program makes those points happen with everything else
+ * at once, on the same groups, in one directory:
  *
  * `sparse`, two processes: a file of 6 GiB with a block in each 4 MiB, so
  * that the walk reads a whole pointer block for each; removed open, cut in
