@@ -1064,6 +1064,36 @@ int vfs_umount_busy(const struct vfs_mount *m, int spread)
     return 0;
 }
 
+/** A copy with mounts on it stays, whoever uses it. Each is shut by a full
+ * barrier before its operations are counted, as `vfs_enter` counts one before
+ * it reads `shut`. */
+struct vfs_mount *vfs_copies_shut(const struct vfs_mount *m)
+{
+    struct vfs_mount *q, *over, *on = NULL;
+    int i = 0;
+
+    while ((q = spot_next(m, &i)) != NULL) {
+        if (!has_mounts(q, &over)) {
+            arch_atomic_xchg(&q->shut, 1);
+            on = on || vfs_mount_visits(q) == 0 ? on : q;
+        }
+    }
+    return on;
+}
+
+void vfs_copies_open(void)
+{
+    int i;
+
+    for (i = 0; i < vfs_mount_slots(); i++) {
+        struct vfs_mount *q = vfs_mount_at(i);
+
+        if (q && q->shut) {
+            arch_atomic_xchg(&q->shut, 0);
+        }
+    }
+}
+
 void vfs_umount_mark(struct vfs_mount *m)
 {
     m->mark = MARK_GOES;

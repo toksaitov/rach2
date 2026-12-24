@@ -826,6 +826,11 @@ struct vfs_mount {
      * half of the tick it began at (`vfs_enter`). Under the tree lock. */
     int draining;
     uint32_t drain_since;
+    /* While an unmount decides whether this mount goes with the one it was
+     * asked for, a copy of that one, nobody enters it (`vfs_enter`). Set and
+     * cleared in one hold of the tree lock, so that nobody who has the lock
+     * finds it set (`vfs_copies_shut`). */
+    unsigned int shut;
     /* A lazy unmount has waited its second for the operations on this
      * mount to end (`reap_waiting`). Under the tree lock. */
     int outwaited;
