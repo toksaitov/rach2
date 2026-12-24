@@ -93,10 +93,9 @@ With every walk forced into its last try (`k10big` of [hook10.py](places/hook10.
 None loses data.
 
 * A mount hidden by `pivot_root` keeps a parent that is a bind while some namespace still sees that file system.
-* After an unmount that answered 0 beside a program's long operation, the disk is let go of only at the next change of mounts.
 * The mounts of a namespace that ended stay connected to one another.
 * `getcwd` after a lazy unmount still answers the old path. A process that unshares or forks its directories in the moment a mount moves may keep the old text until its next `chdir`.
-* A `sync` asleep in a dead FUSE mount holds a plain `umount` of it for good, also when binds keep it. An `umount` of a mount that five threads keep busy may wait for 2 s.
+* An `umount` of the only mount of a FUSE file system is `EBUSY` after 2 s beside a `sync` that its server leaves unanswered, where Linux waits without end. One of a mount that five threads keep busy may wait for 2 s.
 * `absent/..` below `/proc`, `/sys` or `/dev` still gives the directory in a call's second try, which joins the path as text, and `ENOENT` in the first. A call comes to its second try there only after it lost eight times.
 * Three renames within microseconds can deceive the second try of a call below an interface's directory.
 * An open of a file of `/proc` is checked by number before its process is kept.

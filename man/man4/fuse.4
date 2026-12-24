@@ -361,7 +361,8 @@ and the daemon's next read with
 The mount stays until it is unmounted; an unmount while a file is open on it
 is
 .Er EBUSY ,
-as for any other mount.
+as for any other mount, and so is one beside a sync that the daemon leaves
+unanswered for two seconds, unless a bind keeps the file system.
 The unmount of a
 .Cm fuseblk
 mount sends

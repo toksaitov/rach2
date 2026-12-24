@@ -770,6 +770,10 @@ It waits for what the kernel itself writes there however long the device
 takes.
 A program's call on the mount that has not finished after two seconds, as
 one that waits for the answer of a server that is gone, makes it busy.
+So does a sync that waits as long for the server of the file system
+.Pq Xr fuse 4 ,
+where Linux waits for it without end, unless another mount keeps the file
+system: then the unmount does not wait for the sync.
 An open file description, working directory, root directory set by
 .Xr chroot 2 ,
 program a process runs, or child mount in any process then makes it busy.
@@ -797,6 +801,11 @@ may then be pulled out.
 With an open file on it the volume stays in use, and
 .Dv MNT_DETACH
 returns at once.
+A program's call that is still on the volume after a second or two keeps it in
+the same way.
+.Fn umount2
+then returns 0, and the volume is written and its device free when that call
+ends.
 A mount that was on the volume and has been detached does not keep it, however
 busy that mount is.
 .Pp

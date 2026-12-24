@@ -219,7 +219,28 @@ db89c1dbd, by loop d, counts the kernel's own operations apart from those of pro
 
 The other side of the rule was forced with loop d's program, which holds the flusher, a `sync`, or another thread's end of the disk or of its copy for 3 s, and a `sync` on a mount still in view. The guest is killed at the answer. In 20 rows and the 4 of `order.c`, plain and lazy, on x86-64 and i686, the file was whole and the volume clean.
 
-**What is left.** After such a 0 the disk ends at the next change of the mounts once the program has gone, and on Linux at the program's end; `later/umount-outlasted` has a beginning of that. A `sync` asleep in a FUSE mount whose server is gone counts as the kernel's own, so `umount2` of that mount waits for good.
+**What was left** at bdadfd8c1: after such a 0 the disk ended only at the next change of the mounts, and a `sync` asleep in a FUSE mount whose server is gone counted as the kernel's own, so that `umount2` of that mount waited for good. 03df35fb75 ends both.
+
+* **The disk goes with the last call on it.** An unmount that gives up its wait marks the mount. Whoever leaves a marked mount last has it unmounted, a program at the end of its system call, as Linux's `mntput_no_expire` does by `task_work_add`. The mark is counted before the visits are read once more, and a leave counts itself before it looks for the mark, so one of the two always sees the other. What is written, and in which order, is the same unmount's as before; only its moment is new.
+* **What of a `sync` waits for a server on Linux** (6.18.67, read). A plain `fuse` mount's waits for nothing, since every FUSE superblock has `SB_I_NO_DATA_INTEGRITY`. On `fuseblk` and virtiofs `fuse_sync_fs` waits for the WRITEs in flight and then for the answer to SYNCFS. The answer or the end of the connection ends the wait, and SIGKILL only until the server has read the request. The `sync` holds `s_umount` and no mount: an `umount` that a bind outlives answers 0 at once, and the last one waits behind it without end.
+* **Ours** passes the `sync` by in the first case too. In the second it waits for two seconds and answers `EBUSY`, so that a server that is gone holds nobody, and a 0 still says that the volume is written.
+
+[asleep.c](mounts/asleep.c) forces each case, with a FUSE server of its own that keeps back one kind of answer, on kernels with the edit of [asleep.py](mounts/asleep.py). Once each, f2f595948a on x86-64 and the repair on x86-64, i686 and the lock checker's kernel, which reported nothing:
+
+| Case | Before | With the repair |
+|---|---|---|
+| a rename into FUSE, or one that is killed, after `umount -l` | the disk is not free 3 s after the call's end | free after 3 to 8 ms |
+| the same, the disk's last bind unmounted meanwhile | not free after 3 s | free after 4 ms |
+| the last file closed while the flusher is on the disk | not free after 3 s | free once the flusher has left |
+| the call ends as the unmount gives up | free after 0.3 s | free after 0.3 s |
+| a file of 4 MiB, the guest killed 0.3 s after the call's end | file empty, volume not clean | file whole, volume clean |
+| `umount` beside a `sync`, the only mount | no answer in 6 s | `EBUSY` after 2.0 s, and 0 once the server has answered |
+| the same, a bind stays | no answer in 6 s | 0 at once |
+| then the bind | 0 at once, the first still waiting | `EBUSY` after 2.0 s; `umount -l` 0 after 1.0 s |
+| the same, a program's look-up there too | `EBUSY` after 2.0 s | the same |
+| `umount -f` beside a `sync` | 0 at once | the same |
+
+The `sync` of these rows asks a `fuseblk` server for SYNCFS by the edit alone, as Linux's does; ours sends it for virtiofs only. A `syncfs` on a plain `fuse` mount with a bind needs no edit: no answer in 6 s before, 0 at once with the repair.
 
 ## The walks by rule in the eighteenth
 
@@ -258,4 +279,4 @@ All were so on the fourteenth. None stops a program we know, and none has a task
 
 ## Running the programs
 
-Build each with [build.sh](unix-sockets/build.sh). [guest.sh](mounts/guest.sh) runs one as process 1 of a guest on a kernel of ours, with a small ext2 image `img` beside it for the rows of a volume, and [linux.sh](mounts/linux.sh) does the same on a Linux kernel, by way of [lx.c](mounts/lx.c). With `QUIET=1` and the word `tofile=1` the answers go to a file on the guest's disk, since the serial port is slow and changes the times. For a race, run `windows.py` in a clean checkout, build, and start `race.c`, or `undecided.c` for `race.decide`, with the words that its head names. For a `sync` beside an unmount, run `syncgate.py` in place of `windows.py`, and then `syncgate_guest.py`. For two unmounts of one disk, run `holds.py`, build, and start `order.c` with `INIT=order cut.sh KERNEL vt=order LOG`. `undecided.c` takes its directories from the root, or with `on=tmpfs` from a tmpfs; `opened.c`, `syncgate.c`, `child.c`, `order.c` and `block.c` need a second disk with an empty ext2, which is `/dev/disk1`, and `cut.sh` makes one.
+Build each with [build.sh](unix-sockets/build.sh). [guest.sh](mounts/guest.sh) runs one as process 1 of a guest on a kernel of ours, with a small ext2 image `img` beside it for the rows of a volume, and [linux.sh](mounts/linux.sh) does the same on a Linux kernel, by way of [lx.c](mounts/lx.c). With `QUIET=1` and the word `tofile=1` the answers go to a file on the guest's disk, since the serial port is slow and changes the times. [asleep.sh](mounts/asleep.sh) runs `asleep.c`, whose head names its rows and their words. For a race, run `windows.py` in a clean checkout, build, and start `race.c`, or `undecided.c` for `race.decide`, with the words that its head names. For a `sync` beside an unmount, run `syncgate.py` in place of `windows.py`, and then `syncgate_guest.py`. For two unmounts of one disk, run `holds.py`, build, and start `order.c` with `INIT=order cut.sh KERNEL vt=order LOG`. `undecided.c` takes its directories from the root, or with `on=tmpfs` from a tmpfs; `opened.c`, `syncgate.c`, `child.c`, `order.c` and `block.c` need a second disk with an empty ext2, which is `/dev/disk1`, and `cut.sh` makes one.
