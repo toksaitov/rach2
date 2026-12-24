@@ -1,8 +1,9 @@
-"""syncgate_guest.py KERNEL PROGRAM [QEMU]: the six guests of ../mounts.md's sync beside an unmount.
+"""syncgate_guest.py KERNEL PROGRAM [QEMU]: the twelve guests of ../mounts.md's sync beside an unmount.
 
 KERNEL has syncgate.py's edit, and PROGRAM is syncgate.c, built by
 ../unix-sockets/build.sh. Each hold runs beside a sync and beside a power off,
-two guests at a time, all in /tmp. A line for each says how many of the new
+each without and with a copy of the mount in another namespace, three guests at
+a time, all in /tmp. A line for each says how many of the new
 bytes of each file the medium has. The volume's writes are logged by QEMU's
 blklogwrites, and only those that a flush follows count as on the medium.
 """
@@ -42,5 +43,5 @@ def one(words):
         return '%-22s new bytes a %s b %s c %s of 65536; volume %s; %s; writes after the last flush %d%s' % (words, new('a'), new('b'), new('c'), fs, ', '.join(see), len(w) - last, ' ' + '; '.join(bad) if bad else '')
     except Exception as e: return '%s: %r' % (words, e)
     finally: shutil.rmtree(d, ignore_errors=True)
-with ThreadPoolExecutor(2) as x:
-    for l in x.map(one, [g + o for o in ('', ' off') for g in ('race.hold', 'race.decide', 'race.write')]): print(os.path.basename(k), l, flush=True)
+with ThreadPoolExecutor(3) as x:
+    for l in x.map(one, [g + c + o for c in ('', ' copy') for o in ('', ' off') for g in ('race.hold', 'race.decide', 'race.write')]): print(os.path.basename(k), l, flush=True)

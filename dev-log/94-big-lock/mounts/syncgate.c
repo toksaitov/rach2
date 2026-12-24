@@ -3,11 +3,15 @@
  * ones in memory: `a` by a write, `b` and `c` by a shared mapping that has
  * ended, whose release wrote `b` into the cache and could not write `c`. A
  * child unmounts the volume while the thread `cutter` calls sync(2), at whose
- * return the machine stops, or with the word `off` powers off. What of the
- * new bytes the disk then has, syncgate_guest.py reads. */
+ * return the machine stops, or with the word `off` powers off. With the word
+ * `copy` a process in another namespace has a copy of the mount, which goes
+ * with it, and opens a file there without a pause, and the unmount is tried
+ * until it finds none open. What of the new bytes the disk then has,
+ * syncgate_guest.py reads. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <sched.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -47,22 +51,43 @@ static void store(const char *name, const char *as)
     if (munmap(p, SIZE) || close(fd)) die(name);
 }
 
+/* Open a file of the copy again and again, and say through `fd` that the copy
+ * is there. */
+static void copy(int fd)
+{
+    int f;
+
+    if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_SLAVE, NULL)) die("copy");
+    if ((f = open("/m/a", O_RDONLY)) < 0 || close(f) || write(fd, "", 1) != 1) die("copy's file");
+    for (;;) {
+        if ((f = open("/m/a", O_RDONLY)) >= 0) close(f);
+    }
+}
+
 int main(void)
 {
+    int up[2];
     char line[1000] = "";
     FILE *f;
 
     setvbuf(stdout, NULL, _IOLBF, 0);
     mkdir("/proc", 0755), mkdir("/m", 0755);
+    if (mount(NULL, "/", NULL, MS_REC | MS_SHARED, NULL)) die("shared");
     if (mount("proc", "/proc", "proc", 0, NULL) || mount("/dev/disk1", "/m", "ext2", 0, NULL)) die("mount");
     if ((f = fopen("/proc/cmdline", "r")) && fgets(line, sizeof(line), f)) fclose(f);
     put("/m/a", 'o'), put("/m/b", 'o'), put("/m/c", 'o');
     sync();
+    if (strstr(line, " copy")) {
+        if (pipe(up)) die("pipe");
+        if (!fork()) copy(up[1]);
+        if (read(up[0], line + sizeof(line) - 1, 1) != 1) die("copy");
+    }
     put("/m/a", 'N'), store("/m/b", "other"), store("/m/c", "storer");
     if (!fork()) {
         prctl(PR_SET_NAME, "other");
-        errno = 0;
-        umount("/m");
+        do {
+            errno = 0;
+        } while (umount("/m") && errno == EBUSY && strstr(line, " copy"));
         printf("the unmount: %s\n", strerror(errno));
         for (;;) pause();
     }

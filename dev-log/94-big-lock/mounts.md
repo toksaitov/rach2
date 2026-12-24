@@ -169,6 +169,8 @@ Loop d's program, two seconds a row: three processes open the root of a disk's v
 
 `opened.c`, `undecided.c` and `syncgate.c` gave what they gave before, on 5c358cd65.
 
+`syncgate_guest.py` has the six rows of the `sync` and the power off with a copy too: a process in another namespace, which receives from the first, opens a file of the copy without a pause, and the unmount is tried again while the answer is `EBUSY`. On 5c358cd65, x86-64, once each, all new bytes of the three files were on the medium in the six rows, with the unmount held when the `sync` or the power off came.
+
 **What is left, by reading.** An unmount of a volume with copies opens the mount again once it is out of view, and the reaper then ends the copies and the volume. A `sync` or the flusher that enters in between is waited for one second, after which `umount` answers 0 while the volume is still written. Two unmounts at the same moment, of a mount and of its copy, decide apart from each other. A mount made on a peer of a mount that drains does not reach that one if it then stays.
 
 ## The checks
