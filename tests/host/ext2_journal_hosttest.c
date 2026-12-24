@@ -707,13 +707,9 @@ static const char *name_of(int number)
     return name;
 }
 
-/* The room of a handle around a change of one name. */
-#define NAME_ROOM 60
-
 /** Create file `number`, open. What the call answers. */
 static int file_create(struct file *f, int number)
 {
-    struct ext2_tx tx;
     int rc;
 
     f->number = number;
@@ -721,11 +717,7 @@ static int file_create(struct file *f, int number)
     known[number].may = 1;
     promise();
     OPS->lock_node(&mnt, mnt.root);
-    rc = ext2_tx_begin(em, &tx, NAME_ROOM, 0);
-    if (rc == 0) {
-        rc = OPS->create(&mnt, mnt.root, name_of(number), 0600, &f->node);
-        ext2_tx_end(&tx);
-    }
+    rc = OPS->create(&mnt, mnt.root, name_of(number), 0600, &f->node);
     OPS->unlock_node(&mnt, mnt.root);
     if (rc == 0) {
         rc = OPS->open(&mnt, f->node, 0, &f->open);
@@ -782,7 +774,6 @@ static void file_close(struct file *f)
  * handle. What the calls answer. */
 static int file_remove(int number)
 {
-    struct ext2_tx tx;
     void *node;
     int rc = OPS->lookup(&mnt, mnt.root, name_of(number), &node);
 
@@ -793,13 +784,7 @@ static int file_remove(int number)
     promise();
     OPS->lock_node(&mnt, mnt.root);
     OPS->lock_node(&mnt, node);
-    rc = ext2_tx_begin(em, &tx, NAME_ROOM, 0);
-    if (rc == 0) {
-        rc = OPS->unlink(&mnt, mnt.root, name_of(number));
-        rc = rc == 0 ? ext2_orphan_add(em, node) : rc;
-        rc = rc == 0 ? ext2_inode_store(em, node) : rc;
-        ext2_tx_end(&tx);
-    }
+    rc = OPS->unlink(&mnt, mnt.root, name_of(number));
     OPS->unlock_node(&mnt, node);
     OPS->unlock_node(&mnt, mnt.root);
     OPS->put(&mnt, node);

@@ -413,6 +413,9 @@ static void tx_end_all(void)
     tx_compare();
     tx_serial++;
     tx.used = tx.forgot = 0;
+    if (em) {
+        ext2_held_drop(em, tx_serial);
+    }
     tx_ended += changed != 0;
     if (changed && shots_of && tx_ended % shots_of == 0 && shot_count < SHOTS) {
         shots[shot_count].used = changed;
@@ -560,6 +563,12 @@ void ext2_tx_note(struct ext2_mount *em, struct ext2_node *n, int data)
         n->sync_tid = tx_serial + 1;
         n->datasync_tid = data ? n->sync_tid : n->datasync_tid;
     }
+}
+
+/** A handle is a transaction of its own, whose number its end gives. */
+uint32_t ext2_tx_tid(const struct ext2_mount *em)
+{
+    return em->journal ? tx_serial + 1 : 0;
 }
 
 /** A wait inside a handle would be for that handle's own end, and one for a
@@ -829,9 +838,9 @@ int volume_mount(const uint8_t *v, int end)
     }
     memset(&mnt, 0, sizeof(mnt));
     memset(&tx, 0, sizeof(tx));
-    mnt.type = &vfs_ext2_type;
+    mnt.type = &vfs_ext4_type;
     mnt.dev = &dev;
-    rc = vfs_ext2_type.mount(&mnt, &dev, 0, "errors=continue");
+    rc = vfs_ext4_type.mount(&mnt, &dev, 0, "errors=continue");
     if (rc != 0) {
         printf("ext2_volume_host: a volume did not mount: %d\n%s", rc, records);
         exit(1);
