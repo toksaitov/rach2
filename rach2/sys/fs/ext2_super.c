@@ -1066,6 +1066,7 @@ static int ext2_mount_on(struct ext2_mount *em, struct vfs_mount *mnt, block_dev
         em->compat = ext2_le32(sb + 92);
         em->incompat = ext2_le32(sb + 96);
         em->ro_compat = ext2_le32(sb + 100);
+        ext4_hash_seed_read(&em->hash, sb);
         if (em->compat & EXT2_COMPAT_RESIZE_INODE) {
             em->reserved_gdt = ext2_le16(sb + 206);
         }

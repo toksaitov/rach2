@@ -28,6 +28,17 @@ static int too_large(unsigned long n)
     return kheap_host_largest != 0 && n > kheap_host_largest;
 }
 
+/* The call of `kmalloc` or `kzalloc` that fails: 1 for the next one, counted
+ * down at each, or 0 for none. A test that raises it by one each time makes
+ * every allocation of a series fail once. */
+long kheap_host_fail_in;
+
+/** Whether an allocation of `n` bytes fails: too large, or its turn. */
+static int refused(unsigned long n)
+{
+    return (kheap_host_fail_in > 0 && --kheap_host_fail_in == 0) || too_large(n);
+}
+
 /* The blocks `kmalloc` and `kzalloc` have granted that `kfree` has not
  * taken back: a row that reads it before and after a series of calls sees
  * whether the code under test freed what it allocated. */
@@ -36,7 +47,7 @@ long kheap_host_blocks;
 /** `malloc`, or NULL for 0 bytes or a size over the limit. */
 void *kmalloc(size_t size)
 {
-    void *p = size && !too_large(size) ? malloc(size) : NULL;
+    void *p = size && !refused(size) ? malloc(size) : NULL;
 
     kheap_host_blocks += p != NULL;
     return p;
@@ -45,7 +56,7 @@ void *kmalloc(size_t size)
 /** `calloc`, or NULL for 0 bytes or a size over the limit. */
 void *kzalloc(size_t size)
 {
-    void *p = size && !too_large(size) ? calloc(1, size) : NULL;
+    void *p = size && !refused(size) ? calloc(1, size) : NULL;
 
     kheap_host_blocks += p != NULL;
     return p;

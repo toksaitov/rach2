@@ -103,7 +103,9 @@
 #define EXT2_FL_USER_MODIFIABLE 0x000380FFu
 #define EXT2_INDEX_FL           0x00001000u /* a hashed index lies behind the entries */
 
+#define EXT2_COMPAT_HAS_JOURNAL  0x0004u
 #define EXT2_COMPAT_RESIZE_INODE 0x0010u
+#define EXT2_COMPAT_DIR_INDEX    0x0020u
 #define EXT2_RO_SPARSE_SUPER     0x0001u
 #define EXT2_RO_LARGE_FILE       0x0002u
 #define EXT2_RO_DIR_NLINK        0x0020u
@@ -453,8 +455,9 @@ struct ext2_node {
 /* A directory open's cursor and version, under the node's lock. */
 struct ext2_dir_handle {
     struct ext2_handle file;
-    uint32_t cursor;      /* the last position returned, or ~0u before the first read */
-    uint64_t dir_version; /* the directory version at that position */
+    uint32_t cursor;            /* the last position returned, or ~0u before the first read */
+    uint64_t dir_version;       /* the directory version at that position */
+    struct ext4_dir_list *list; /* a listing in the order of the hashes, or NULL */
 };
 
 /* `ext2_write_bytes`'s ways to write on a mount with `sync` or `dirsync`
@@ -1106,6 +1109,7 @@ int ext2_orphan_del(struct ext2_mount *em, struct ext2_node *n);
 
 /* ext2_meta.c */
 int ext2_blk32(ext2_blk_t blk, uint32_t *out);
+int ext2_meta_sound(const struct ext2_mount *em, const struct bbuf *b, uint32_t at, int kind);
 int ext2_meta_get(struct ext2_mount *em, int kind, uint32_t ino, ext2_blk_t blk, int use,
                   struct ext2_meta *m);
 int ext2_meta_get_node(struct ext2_mount *em, int kind, const struct ext2_node *n, ext2_blk_t blk,
