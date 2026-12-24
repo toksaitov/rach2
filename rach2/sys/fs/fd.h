@@ -79,7 +79,7 @@ int32_t fd_files_creators(char *buf, uint32_t cap);
 typedef enum {
     FD_TYPE_NONE,        /* Slot is free, or reserved when `ofd` is set */
     FD_TYPE_CONSOLE,     /* The kernel console */
-    FD_TYPE_FILE,        /* File of a mounted file system or the KRFFS root */
+    FD_TYPE_FILE,        /* File of a mounted file system */
     FD_TYPE_DIR,         /* Directory, for getdents64 */
     FD_TYPE_FRAMEBUFFER, /* The framebuffer, opened by the name "fb" */
     FD_TYPE_MOUSE,       /* The mouse, PS/2 or USB, opened by the name "mouse" */
@@ -128,7 +128,6 @@ typedef enum {
     (((uint32_t)(f) & (OFD_APPEND | OFD_NONBLOCK)) | \
      (((uint32_t)(f) & (OFD_SYNC & ~OFD_DSYNC)) ? OFD_SYNC : ((uint32_t)(f) & OFD_DSYNC)))
 
-struct krffs_node;
 struct socket;
 struct file_ops;
 struct vfs_mount;
@@ -238,10 +237,9 @@ struct open_file {
     void *synth_node; /* the held node on synth_mnt */
     void *vnode;
     void *fhandle;
-    /* With `vmnt`, the inode number the file had when it was opened, or for
-     * a FIFO of the KRFFS root its node's address: the key a FIFO's pipe is
-     * found by, and the file's locks on a type other than KRFFS, FAT32 and
-     * exFAT, whose locks are found by `vnode` instead. */
+    /* With `vmnt`, the inode number the file had when it was opened: the key
+     * a FIFO's pipe is found by, and the file's locks, on a type other than
+     * KRFFS, FAT32 and exFAT, which find both by `vnode` instead. */
     uint64_t ino;
     /* The description lock: read, write, lseek, getdents64 and ftruncate
      * hold the description for the length of the operation, so a sharer
@@ -250,11 +248,11 @@ struct open_file {
      * alone. The lock's wait queue is in the description's record in fd.c,
      * and the lock is taken by an atomic exchange (`fd_ofd_lock`). */
     int busy;
-    /* For a file of a mount other than the KRFFS root, the path it was
-     * opened by, held, or NULL when the heap had no room for it: what the
-     * `*at` calls resolve a relative name against when the directory's type
-     * has no `path` operation, answering ENAMETOOLONG for NULL, and what
-     * `/proc/PID/fd` reports for a file whose directory is gone. */
+    /* For a file of a mount, the path it was opened by, held, or NULL when the
+     * heap had no room for it: what the `*at` calls resolve a relative name
+     * against when the directory's type has no `path` operation, answering
+     * ENAMETOOLONG for NULL, and what `/proc/PID/fd` reports for a file whose
+     * directory is gone. */
     struct open_text *opened;
     /* The selected regular-file entry, shared by fork and descriptor exec.
      * Its parent and mount stay held until the description's last unref. */
@@ -328,7 +326,6 @@ struct devfs_entry;
 
 typedef struct fd_entry {
     fd_type_t type;
-    struct krffs_node *node;       /* FILE or DIR of the KRFFS root, not "/" */
     struct socket *sock;           /* For a SOCKET */
     struct open_file *ofd;         /* Shared open file description */
     const struct file_ops *ops;    /* Operations of the object; NULL: by `type` */
@@ -884,34 +881,20 @@ int fd_mount_write_begin(struct vfs_mount *mnt);
 /** End what `fd_mount_write_begin` began on `mnt`. */
 void fd_mount_write_end(struct vfs_mount *mnt);
 
-/** Give back the reservation `ofd` holds, if any. The big kernel lock is
- * required. */
+/** Give back the reservation `ofd` holds, if any. Takes the lock of the
+ * reservations and does not sleep. */
 void fd_ofd_access_drop(struct open_file *ofd);
 
-/** Take or release the description lock (see `busy` above), and with
- * it, taken after it and released before it, the namespace lock of the
- * description's mount when its type serialises every use. The waits
- * sleep and a signal does not end them; the lock is held for one file
+/** Take or release the description lock (see `busy` above). The wait
+ * sleeps and a signal does not end it; the lock is held for one file
  * operation. */
 void fd_ofd_lock(struct open_file *ofd);
 void fd_ofd_unlock(struct open_file *ofd);
-
-/** Repoint the node of every description of `mnt` that names `from` at
- * `to`, with its reservation, and the handle too on a mounted KRFFS volume,
- * after a growing write moved a KRFFS node. Called by `vfs_repoint`, which
- * sweeps every holder. */
-void fd_ofd_repoint(struct vfs_mount *mnt, const void *from, void *to);
 
 /** Whether a description of (`mnt`, `node`) is inside an operation now, as
  * a write or a truncation is for the length of its call: what an attachment
  * of the file asks before it takes the file. */
 int fd_node_busy(struct vfs_mount *mnt, void *node);
-
-/** How many descriptions of (`mnt`, `node`) there are, `going` counted only
- * when it keeps a reference besides the one its release drops: the holders
- * of a KRFFS root node that no descriptor's `node` names, a FIFO's ends
- * among them, wherever their descriptors are. */
-int fd_ofd_holders(const struct vfs_mount *mnt, const void *node, const struct open_file *going);
 
 /** 1 if `fd` is open and not closing, 0 otherwise. */
 int fd_is_valid(fd_table_t *table, int fd);
@@ -923,9 +906,5 @@ int fd_is_valid(fd_table_t *table, int fd);
  * release of such a copy does not. Takes the table's lock.
  */
 int fd_in_table(fd_table_t *table, const fd_entry_t *e);
-
-/** Repoint the `node` of every entry of the table of `p` that names `from` at
- * `to`, after a growing write moved a KRFFS node (`vfs_repoint`). */
-void fd_table_repoint(const struct process *p, const void *from, void *to);
 
 #endif /* _FD_H_ */

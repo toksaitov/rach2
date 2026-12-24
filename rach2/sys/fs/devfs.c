@@ -3269,7 +3269,6 @@ static int open_dev(const struct devfs_entry *dev, int flags)
     }
 
     e = fd_slot(current_proc->fds, fd);
-    e->node = NULL;
     e->sock = NULL;
     e->ofd->offset = 0;
     {

@@ -486,7 +486,6 @@ static int32_t install_fd(fd_entry_t *src)
     dst = fd_slot(current_proc->fds, fd);
     fd_ofd_unref(dst->ofd);
     dst->type = src->type;
-    dst->node = src->node;
     dst->sock = src->sock;
     dst->ops = src->ops;
     dst->priv = src->priv;

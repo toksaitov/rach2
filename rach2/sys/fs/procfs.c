@@ -59,6 +59,7 @@
 #include "file.h"
 #include "devfs.h"
 #include "krffs.h"
+#include "krffsmount.h"
 #include "../usb/core.h"
 #include "../pci.h"
 #include "../audio/audio_proc.h"
@@ -1391,44 +1392,10 @@ int procfs_exe_file(int pid, struct vfs_ref *out, struct vfs_name **entry, int u
     return rc;
 }
 
-/** The node of the program's file `ofd` describes when that is a file of
- * the KRFFS root, whose node has a path of its own; NULL otherwise. */
-static krffs_node_t *exe_root_node(const struct open_file *ofd)
-{
-    if (!ofd || ofd->vmnt != vfs_root_mount() || ofd->vmnt->type != &vfs_krffs_type ||
-        ofd->vnode == krffs_fs->node) {
-        return NULL;
-    }
-    return ofd->vnode;
-}
-
-/** The present path of `node`, a file of the KRFFS root that has a name, in
- * a buffer from the heap the caller frees; NULL when no path resolves back
- * to it, or the heap has no room, and NULL with `*err` -EIO when a read
- * that the path or its walk back needs fails. */
-static char *exe_present_path(krffs_node_t *node, int *err)
-{
-    char *path = kmalloc(VFS_PATH_MAX);
-    int rc;
-
-    if (!path) {
-        return NULL;
-    }
-    rc = krffs_node_path(node, path, VFS_PATH_MAX);
-    if (rc == 0 && krffs_resolve_err(path, &rc) == node) {
-        return path;
-    }
-    if (rc == -EIO) {
-        *err = -EIO;
-    }
-    kfree(path);
-    return NULL;
-}
-
-/** Take the big lock to read the path or the attributes of a node of the
- * mount `mnt`, or of the KRFFS root for NULL, unless the caller holds it or
- * the type reads both under locks of its own (`reads_unlocked`), as ext2.
- * Returns whether it was taken, for `path_unlock`. */
+/** Take the big lock to read the path or the attributes of a node of the mount
+ * `mnt`, or of none for NULL, unless the caller holds it or the type reads both
+ * under locks of its own (`reads_unlocked`). Returns whether it was taken, for
+ * `path_unlock`. */
 static int path_lock(const struct vfs_mount *mnt)
 {
     if (bkl_held() || (mnt && vfs_mount_base(mnt)->type->reads_unlocked)) {
@@ -1532,13 +1499,11 @@ static void exe_relative(char *path)
  * (`path_ns_lock`), and those of a type whose names need it the big lock
  * (`path_lock`).
  * The description is released before the reader's root is read.
- * NULL with `*err` -EIO when a header or a path of the KRFFS root, or the
- * path, the held name's path or the attributes of another type, cannot be
- * read, which the reader answers, never a recorded name in its place;
- * `*err` is 0 otherwise. */
+ * NULL with `*err` -EIO when the path, the held name's path or the attributes
+ * cannot be read, which the reader answers, never a recorded name in its
+ * place; `*err` is 0 otherwise. */
 static char *exe_file_path(struct open_file *file, int *deleted, int *err)
 {
-    krffs_node_t *node;
     struct vfs_stat st;
     char *path = NULL;
     int rc, lock_mount, big;
@@ -1551,18 +1516,7 @@ static char *exe_file_path(struct open_file *file, int *deleted, int *err)
     fd_ofd_ref(file);
     big = path_lock(file->vmnt);
     lock_mount = path_ns_lock(file->vmnt, file->name != NULL);
-    node = exe_root_node(file);
-    if (node) {
-        krffs_node_t head;
-
-        if (krffs_node_head(node, &head) != 0) {
-            *err = -EIO;
-        } else if (head.name[0] == '\0') {
-            *deleted = 1;
-        } else {
-            path = exe_present_path(node, err);
-        }
-    } else if (file->name) {
+    if (file->name) {
         *deleted = vfs_name_deleted(file->name);
         path = kmalloc(VFS_PATH_MAX);
         if (path &&
@@ -4141,28 +4095,6 @@ static void opened_target(struct procfs_text *t, const struct open_file *file)
     kfree(path);
 }
 
-/** Append the path of the live KRFFS node `node` to `t`, or "/" for one that
- * its path does not lead to (`procfs_file_target`). */
-static void krffs_target(struct procfs_text *t, krffs_node_t *node)
-{
-    char *path = kmalloc(VFS_PATH_MAX);
-    int rc;
-
-    if (!path) {
-        t->nomem = 1;
-        return;
-    }
-    rc = krffs_node_path(node, path, VFS_PATH_MAX);
-    if (rc == 0 && krffs_resolve_err(path, &rc) == node) {
-        ap_str(t, path);
-    } else if (rc == -EIO) {
-        t->err = -EIO;
-    } else {
-        ap_ch(t, '/');
-    }
-    kfree(path);
-}
-
 /** Append the present path of the file or directory of `file`, of a mount or
  * NULL, to `t`, or what stands for it (`procfs_file_target`). */
 static void vfs_target(struct procfs_text *t, struct open_file *file)
@@ -4196,17 +4128,13 @@ static void vfs_target(struct procfs_text *t, struct open_file *file)
 
 /**
  * Append the /proc/<pid>/fd/<fd> target of a file or directory descriptor to
- * `t`: the absolute path of a KRFFS node, "/memfd:NAME (deleted)" for a memfd
- * and "/secretmem (deleted)" for a file of memfd_secret as Linux shows them,
- * the present path of a node of another type, and "/" for the root directory, a
- * stale descriptor or a path the heap had no room to record. A KRFFS path is
- * rebuilt, in a heap buffer of VFS_PATH_MAX bytes, only from a node still live
- * and reachable, since the node of a stale descriptor, unlinked or relocated,
- * may be on the free list; a heap with no room for the buffer sets `t`'s
- * `nomem`. A header or a path that cannot be read sets `t`'s `err` to -EIO,
- * which the reader answers in place of "/" or a recorded path.
+ * `t`: "/memfd:NAME (deleted)" for a memfd and "/secretmem (deleted)" for a
+ * file of memfd_secret as Linux shows them, the present path of any other, and
+ * "/" for a path the heap had no room to record. A path that cannot be read
+ * sets `t`'s `err` to -EIO, which the reader answers in place of "/" or a
+ * recorded path.
  *
- * The present path of a node of a mounted type is what Linux's `d_path` gives:
+ * The present path of a node is what Linux's `d_path` gives:
  * the entry the file was opened by as renames have moved it, or a directory's
  * path as the type rebuilds it, from the reader's root, with " (deleted)" once
  * the entry is gone (`exe_file_path`). A type that keeps neither gives the path
@@ -4216,20 +4144,13 @@ static void vfs_target(struct procfs_text *t, struct open_file *file)
 static void procfs_file_target(struct procfs_text *t, const fd_entry_t *e)
 {
     struct open_file *file = e->ofd;
-    krffs_node_t head;
     int big;
 
-    if (queue_target(t, e) || (!e->node && memfd_target(t, e))) {
+    if (queue_target(t, e) || memfd_target(t, e)) {
         return;
     }
-    big = path_lock(e->node || !file ? NULL : file->vmnt);
-    if (e->node && krffs_node_head(e->node, &head) != 0) {
-        t->err = -EIO;
-    } else if (e->node && head.type == KRFFS_RESERVED_NODE) {
-        krffs_target(t, e->node);
-    } else {
-        vfs_target(t, file);
-    }
+    big = path_lock(file ? file->vmnt : NULL);
+    vfs_target(t, file);
     path_unlock(big);
 }
 
@@ -10948,7 +10869,6 @@ static int procfs_open_mem(const struct vpath *vp, int pid, int flags)
     f->mm = mm;
     e = fd_slot(current_proc->fds, fd);
     e->type = FD_TYPE_PROC;
-    e->node = NULL;
     e->sock = NULL;
     e->ops = &procfs_mem_ops;
     e->priv = f;
@@ -11853,7 +11773,6 @@ static int procfs_open_idmap(const struct vpath *vp, int file, int pid, int flag
     }
     e = fd_slot(current_proc->fds, fd);
     e->type = FD_TYPE_PROC;
-    e->node = NULL;
     e->sock = NULL;
     e->ops = file == SYNTH_PROC_COMM        ? &procfs_comm_ops
              : file == SYNTH_PROC_SCHED     ? &procfs_sched_ops
@@ -11913,7 +11832,6 @@ static int procfs_open_oom(const struct vpath *vp, int pid, int flags)
     }
     e = fd_slot(current_proc->fds, fd);
     e->type = FD_TYPE_PROC;
-    e->node = NULL;
     e->sock = NULL;
     e->ops = &procfs_oom_ops;
     e->priv = f;
@@ -13538,7 +13456,6 @@ static int procfs_open_sysattr(int node, int key, int attr, int flags)
     }
     e = fd_slot(current_proc->fds, fd);
     e->type = FD_TYPE_PROC;
-    e->node = NULL;
     e->sock = NULL;
     e->ops = &procfs_sysattr_ops;
     e->priv = f;
@@ -13717,7 +13634,6 @@ static int procfs_open_asound(int file, int flags)
     }
     e = fd_slot(current_proc->fds, fd);
     e->type = FD_TYPE_PROC;
-    e->node = NULL;
     e->sock = NULL;
     e->ops = &procfs_asound_ops;
     e->priv = f;
@@ -13759,7 +13675,6 @@ static int procfs_open_acpicall(int flags)
     }
     e = fd_slot(current_proc->fds, fd);
     e->type = FD_TYPE_PROC;
-    e->node = NULL;
     e->sock = NULL;
     e->ops = &procfs_acpicall_ops;
     e->priv = f;
@@ -13895,7 +13810,6 @@ static int procfs_open_irq(const struct vpath *vp, int flags)
     }
     e = fd_slot(current_proc->fds, fd);
     e->type = FD_TYPE_PROC;
-    e->node = NULL;
     e->sock = NULL;
     e->ops = &procfs_irq_ops;
     e->priv = f;
@@ -13954,7 +13868,6 @@ static int procfs_open_sysctl(int entry, int flags)
     }
     e = fd_slot(current_proc->fds, fd);
     e->type = FD_TYPE_PROC;
-    e->node = NULL;
     e->sock = NULL;
     e->ops = &procfs_sysctl_ops;
     e->priv = f;
@@ -14738,7 +14651,6 @@ int procfs_open(const struct vpath *vp, int flags)
     }
     e = fd_slot(current_proc->fds, fd);
     e->type = FD_TYPE_PROC;
-    e->node = NULL;
     e->sock = NULL;
     e->ops = procfs_is_strings(vp) ? &procfs_strings_ops : &procfs_file_ops;
     e->priv = f;

@@ -39,24 +39,15 @@ struct lock_wait {
     uintptr_t blocker;
 };
 
-/* The key of a wait under way, a copy of the caller's on the waiter's stack
- * for the length of the wait, so that a file that moves while its locks are
- * waited for takes the wait's key with its locks (lock_repoint). */
-struct lock_waiting {
-    struct lock_waiting *next;
-    struct lock_key key;
-};
-
 static struct file_lock *locks;
 static struct lock_wait *waits;
-static struct lock_waiting *waiting_keys;
 static wait_queue_t lock_wq;
 
-/* The lock over `locks`, `waits` and `waiting_keys`, one for every file, in
- * the place of Linux's per-file `flc_lock` and its `blocked_lock_lock` over
- * the waits (fs/locks.c:170, 967). Taken with interrupts off, since a
- * wait's condition runs with them off; nothing is taken under it, and the
- * records it lets go are freed and the waiters woken once it is let go. */
+/* The lock over `locks` and `waits`, one for every file, in the place of
+ * Linux's per-file `flc_lock` and its `blocked_lock_lock` over the waits
+ * (fs/locks.c:170, 967). Taken with interrupts off, since a wait's condition
+ * runs with them off; nothing is taken under it, and the records it lets go are
+ * freed and the waiters woken once it is let go. */
 static struct spinlock flc_lock = SPINLOCK_INIT_NAMED("flc_lock");
 
 /** Mark the owner of a lock before the lock is set, the description `ofd` or
@@ -329,27 +320,6 @@ static void wait_remove(const struct lock_wait *me)
     }
 }
 
-/** Put `w`, the key of a wait about to sleep, where lock_repoint finds it;
- * waiting_remove takes it away when the wait is over. */
-static void waiting_add(struct lock_waiting *w)
-{
-    w->next = waiting_keys;
-    waiting_keys = w;
-}
-
-/** Take `w` off the list of wait keys, if it is there. */
-static void waiting_remove(const struct lock_waiting *w)
-{
-    struct lock_waiting **link = &waiting_keys;
-
-    while (*link && *link != w) {
-        link = &(*link)->next;
-    }
-    if (*link) {
-        *link = w->next;
-    }
-}
-
 /* A wait for a record lock: what it asks for, its record in the list of
  * waits, and whether it ended by closing a cycle. */
 struct record_wait {
@@ -389,14 +359,13 @@ static int record_ready(void *arg)
     return ready;
 }
 
-/** Take `me` and `held`, the records of a wait that is over, off their
- * lists, under `flc_lock`. */
-static void wait_done(const struct lock_wait *me, const struct lock_waiting *held)
+/** Take `me`, the record of a wait that is over, off its list, under
+ * `flc_lock`. */
+static void wait_done(const struct lock_wait *me)
 {
     uint32_t flags = spin_lock_irqsave(&flc_lock);
 
     wait_remove(me);
-    waiting_remove(held);
     spin_unlock_irqrestore(&flc_lock, flags);
 }
 
@@ -411,7 +380,6 @@ int32_t lock_record(const struct lock_key *key, struct open_file *ofd, int cmd,
     struct record_want want;
     struct record_wait waiting;
     struct lock_wait me;
-    struct lock_waiting held;
     struct file_lock *spare[RECORD_SPARES];
     struct file_lock *dead = NULL;
     struct file_lock *c;
@@ -423,8 +391,7 @@ int32_t lock_record(const struct lock_key *key, struct open_file *ofd, int cmd,
         req->start > req->end) {
         return -EINVAL;
     }
-    held.key = *key;
-    want.key = &held.key;
+    want.key = key;
     want.kind = ofd ? LK_OFD : LK_POSIX;
     want.owner = ofd ? (uintptr_t)ofd : posix_owner();
     want.type = req->type;
@@ -476,20 +443,18 @@ int32_t lock_record(const struct lock_key *key, struct open_file *ofd, int cmd,
         if (!filed) {
             me.next = waits;
             waits = &me;
-            waiting_add(&held);
             filed = 1;
         }
         spin_unlock_irqrestore(&flc_lock, flags);
         rc = wq_wait_event(&lock_wq, record_ready, &waiting);
         if (waiting.deadlock || rc < 0) {
-            wait_done(&me, &held);
+            wait_done(&me);
             free_dead(spare[0], spare[1]);
             return waiting.deadlock ? -EDEADLK : -EINTR;
         }
     }
     if (filed) {
         wait_remove(&me);
-        waiting_remove(&held);
     }
     record_apply(&want, pid, spare, &dead);
     spin_unlock_irqrestore(&flc_lock, flags);
@@ -559,24 +524,21 @@ static int flock_own(const struct flock_want *w, struct file_lock **dead, int *w
 /**
  * flock(2)'s lock of `ofd` on `key`, as lock.h describes it.
  *
- * The description's lock of the type asked for is kept as it is, and one of
- * the other type is let go first, so a conversion is not atomic, as in
- * Linux. Both are looked for again after every wait: the threads that share
- * a description may wait for one lock together, and the first to wake takes
- * it for the description, so the others find it there and take no second
- * lock that one LOCK_UN would leave behind. They are looked for by a copy
- * of `key`, which a file that moves during the wait moves with its locks.
- * The new lock's record is made before anything changes, as Linux's
- * flock_lock_inode makes it (fs/locks.c:1091-1095), and the lock is set
- * under the hold of `flc_lock` in which no conflict was found.
+ * The description's lock of the type asked for is kept as it is, and one of the
+ * other type is let go first, so a conversion is not atomic, as in Linux. Both
+ * are looked for again after every wait: the threads that share a description
+ * may wait for one lock together, and the first to wake takes it for the
+ * description, so the others find it there and take no second lock that one
+ * LOCK_UN would leave behind. The new lock's record is made before anything
+ * changes, as Linux's flock_lock_inode makes it (fs/locks.c:1091-1095), and the
+ * lock is set under the hold of `flc_lock` in which no conflict was found.
  */
 int32_t lock_flock(const struct lock_key *key, struct open_file *ofd, int op)
 {
     struct flock_want want;
-    struct lock_waiting held;
     struct file_lock *l, *spare = NULL, *dead = NULL;
     int nb = (op & LOCK_NB) != 0;
-    int rc, woke = 0, filed = 0;
+    int rc, woke = 0;
     uint32_t flags;
 
     op &= ~LOCK_NB;
@@ -596,15 +558,11 @@ int32_t lock_flock(const struct lock_key *key, struct open_file *ofd, int op)
         }
         lock_mark(ofd);
     }
-    held.key = *key;
-    want.key = &held.key;
+    want.key = key;
     want.ofd = ofd;
     for (;;) {
         flags = spin_lock_irqsave(&flc_lock);
         if (flock_own(&want, &dead, &woke)) {
-            if (filed) {
-                waiting_remove(&held);
-            }
             spin_unlock_irqrestore(&flc_lock, flags);
             free_dead(dead, spare);
             return 0;
@@ -620,10 +578,6 @@ int32_t lock_flock(const struct lock_key *key, struct open_file *ofd, int op)
             free_dead(dead, spare);
             return -EAGAIN;
         }
-        if (!filed) {
-            waiting_add(&held);
-            filed = 1;
-        }
         spin_unlock_irqrestore(&flc_lock, flags);
         if (woke) {
             wq_wake_all(&lock_wq);
@@ -631,20 +585,14 @@ int32_t lock_flock(const struct lock_key *key, struct open_file *ofd, int op)
         }
         rc = wq_wait_event(&lock_wq, flock_free, &want);
         if (rc < 0) {
-            flags = spin_lock_irqsave(&flc_lock);
-            waiting_remove(&held);
-            spin_unlock_irqrestore(&flc_lock, flags);
             free_dead(dead, spare);
             return -EINTR;
         }
     }
-    if (filed) {
-        waiting_remove(&held);
-    }
     if (want.type != F_UNLCK) {
         l = spare;
         spare = NULL;
-        l->key = held.key;
+        l->key = *key;
         l->kind = LK_FLOCK;
         l->owner = (uintptr_t)ofd;
         l->pid = current_proc->tgid;
@@ -684,25 +632,6 @@ void lock_close(const struct lock_key *key)
         wq_wake_all(&lock_wq);
         free_dead(dead, NULL);
     }
-}
-
-void lock_repoint(const void *mnt, uint64_t from, uint64_t to)
-{
-    struct file_lock *l;
-    struct lock_waiting *w;
-    uint32_t flags = spin_lock_irqsave(&flc_lock);
-
-    for (l = locks; l; l = l->next) {
-        if (l->key.mnt == mnt && l->key.ino == from) {
-            l->key.ino = to;
-        }
-    }
-    for (w = waiting_keys; w; w = w->next) {
-        if (w->key.mnt == mnt && w->key.ino == from) {
-            w->key.ino = to;
-        }
-    }
-    spin_unlock_irqrestore(&flc_lock, flags);
 }
 
 void lock_ofd_gone(const struct open_file *ofd)

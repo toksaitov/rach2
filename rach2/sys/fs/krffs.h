@@ -206,8 +206,10 @@ typedef struct krffs_mount {
     /* A failed repair or publication stopped the mount. Every write and
      * barrier fails until the next mount. */
     int halted;
-    /* That copy's offset, which lookups and listings pass over, or 0, the
-     * root's, which is no copy. */
+    /* The offset of a copy that is not the file's node, which lookups and
+     * listings pass over: a move's from its publication until the old node's
+     * type is stored as free, and the one a halted mount could not withdraw.
+     * 0, the root's, for none. */
     uint64_t withdrawn;
     /* Nodes without a name this mount made and has not freed or named
      * since: those it took the name off for a holder (`krffs_orphan_at`),
@@ -218,12 +220,20 @@ typedef struct krffs_mount {
     /* Called once when the mount halts, for its owner to turn the mounts
      * that show it read-only; NULL for none. */
     void (*on_halt)(struct krffs_mount *mount);
-    /* Called as a node's move begins, with `to` KRFFS_NO_NODE, and as it
-     * ends, whatever the answer, with `to` the node's place then, `from`
-     * itself when it stayed: for the owner to begin a change of what paths
-     * name before the node moves and end it once every holder has the new
-     * place. NULL for none. */
+    /* Called with the ring held alone when the bytes the node at `from` had
+     * may become another's: with `to` its new place in the hold that frees
+     * the old one, and with `to` `from` once a shorter length is stored, before
+     * a byte past it is written. For the owner to point the node's record at
+     * `to` and to have a read that began before made again. NULL for none. */
     void (*on_move)(struct krffs_mount *mount, uint64_t from, uint64_t to);
+    /* Take the ring alone (`take` 1) or give it back (0), for a mount whose
+     * readers run beside its changes: every store of a header is made so, in
+     * a hold of its own or in one the caller has, and a reader shares the ring
+     * from the first header it reads to the last. It nests, and may sleep. A
+     * file's bytes are written without it. NULL for a mount whose caller lets
+     * no reader in beside a change. */
+    void (*ring)(struct krffs_mount *mount, int take);
+    void *owner; /* the owner's, for the three calls above */
 } krffs_mount_t;
 
 /** The sector phase of the first data byte of the file at `offset`. */
@@ -277,12 +287,13 @@ typedef struct krffs_brief {
  * These address nodes by their offset from the first byte of the region and
  * reach the medium through the mount's backend, so one implementation
  * serves the boot root in memory and a volume on a device. `KRFFS_NO_NODE`
- * is the answer that is no node, and offset 0 is always the root. None of
- * them takes a lock. Two calls that change one mount's image must not run
- * at once, and the adapters in vfs.c and krffsmount.c make such calls under
- * the mount's namespace lock. On a volume a call may sleep in the buffer
- * cache. The pointer interface below is the boot root's, and it is these
- * with the conversion done for it.
+ * is the answer that is no node, and offset 0 is always the root. Two calls
+ * that change one mount's image must not run at once, and krffsmount.c makes
+ * such calls under the mount's namespace lock. A change takes the ring alone
+ * for each header it stores (`ring` in krffs_mount_t); a call that only reads
+ * takes nothing, and its caller shares the ring, or has the lock the changes
+ * are made under. A call may sleep in the backend. The pointer interface below
+ * is the boot root's, and it is these with the conversion done for it.
  */
 
 /**
@@ -364,6 +375,23 @@ typedef struct krffs_attrs {
  * the owner and mode bytes sleeps in barriers.
  */
 int krffs_set_attrs_at(krffs_mount_t *mount, uint64_t offset, int what, const krffs_attrs_t *set);
+
+/**
+ * `krffs_set_attrs_at` as the boot root stores them: the mode, which a caller
+ * leaves out for the root node, the uid, the gid, the access and the
+ * modification time, and then the change time, each one store wherever its
+ * bytes lie. 0, or -1 for a header that cannot be read and at the first store
+ * that fails, with those before it made: set-id bits a call clears are gone
+ * before the owner changes.
+ */
+int krffs_store_attrs_at(krffs_mount_t *mount, uint64_t offset, int what, const krffs_attrs_t *set);
+
+/**
+ * Give the node at `offset`, which the boot root has just made as root's, the
+ * uid, the gid and the mode bits of `set`, in that order and with no new change
+ * time. 0, or -1 as in `krffs_store_attrs_at`.
+ */
+int krffs_set_new_owner(krffs_mount_t *mount, uint64_t offset, const krffs_attrs_t *set);
 
 /**
  * The most nodes the region can hold, which bounds every walk: its size in
@@ -450,6 +478,17 @@ int krffs_node_path_at(krffs_mount_t *mount, uint64_t offset, char *buf, uint32_
 int krffs_read_at(krffs_mount_t *mount, uint64_t node, char *buffer, uint32_t size, uint32_t at);
 
 /**
+ * The two halves of `krffs_read_at`, for a reader that shares the ring for the
+ * first alone. `krffs_reach_at` answers how many of `size` bytes, `at` bytes
+ * in, the header of the node at `node` counts, 0 at or past the end, or -1 as
+ * `krffs_read_at` does. `krffs_bytes_at` then copies them: 0, or -1 for a read
+ * that failed. What it copied is the file's only when the node neither moved
+ * nor was cut meanwhile (`on_move`).
+ */
+int krffs_reach_at(krffs_mount_t *mount, uint64_t node, uint32_t size, uint32_t at);
+int krffs_bytes_at(krffs_mount_t *mount, uint64_t node, char *buffer, uint32_t size, uint32_t at);
+
+/**
  * Write `size` bytes from `buffer` into the data of the reserved node at
  * `*node`, `at` bytes in, growing the node when the data would pass its
  * room.
@@ -458,8 +497,8 @@ int krffs_read_at(krffs_mount_t *mount, uint64_t node, char *buffer, uint32_t si
  * cannot grow in place, its new length has no safe store order, or either
  * timestamp would change bytes in two cache blocks. The copy includes the
  * bytes before and after an overwrite and is published with its final
- * length before the old node is freed. On return, the caller repoints
- * holders to `*node` even on error. The bytes between the old end of the
+ * length before the old node is freed. `*node` is the node's place on
+ * return, on an error too. The bytes between the old end of the
  * data and `at` are zeroed, since they hold whatever the free space held,
  * and they and the bytes written reach the medium before `data_size` is
  * raised to count them, by `krffs_store_length`. Set the modification and
@@ -649,8 +688,8 @@ int krffs_readdir_at(krffs_mount_t *mount, const char *path, uint32_t index, cha
  */
 int krffs_orphan_at(krffs_mount_t *mount, uint64_t offset);
 
-/** Whether the node at `offset` is the copy a halted mount could not
- * withdraw (`withdrawn`), which lookups and listings pass over. */
+/** Whether the node at `offset` is a copy that is not the file's node
+ * (`withdrawn`), which lookups and listings pass over. */
 int krffs_hidden(krffs_mount_t *mount, uint64_t offset);
 
 /**
@@ -787,14 +826,14 @@ void krffs_root_halt(void);
 /** Whether writes on the disk root are part of a last-holder removal. */
 int krffs_root_reaping(void);
 
-/** Set the boot root's `on_halt`, which its VFS mount gives to turn the
- * mounts that show it read-only. */
-void krffs_root_on_halt(void (*fn)(krffs_mount_t *mount));
+/** The boot root's region, for its VFS mount (krffsmount.c), which sets `owner`
+ * and the calls that go with it; NULL before `init_krffs` or
+ * `init_krffs_disk_root` succeeds. */
+krffs_mount_t *krffs_root_region(void);
 
-/** Set the boot root's `on_move` to call `fn` by nodes, `to` NULL as the
- * move begins, which its VFS mount gives to bracket a move and point the
- * node's holders at its new place; NULL for none. */
-void krffs_root_on_move(void (*fn)(krffs_node_t *from, krffs_node_t *to));
+/** `krffs_reap_at` on the boot root, for the last holder of the node at
+ * `offset`; `krffs_root_reaping` answers 1 meanwhile. */
+int krffs_root_reap(uint64_t offset);
 
 /**
  * 1 when the boot root has made a node without a name and not freed or
