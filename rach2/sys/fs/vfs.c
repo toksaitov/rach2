@@ -9233,7 +9233,8 @@ static int synth_held_same(const struct vfs_ref *cur, const struct vpath *vp, co
  * device's key, a network interface's index and a process's kept owner, is
  * never given to another, and a device's name stays its own while it is
  * there, so a directory there both times with the same path had that path
- * all through, and no other directory could have it meanwhile.
+ * all through, and no other directory could have it meanwhile. An interface
+ * alone may be renamed, away and back between the two checks at worst.
  */
 static int synth_lookup_at(const struct vfs_ref *cur, struct synth_tail *tail, void **node,
                            const char **left)
