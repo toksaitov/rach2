@@ -119,11 +119,12 @@ and opened by its present path, from the caller's root, with
 checks; a file renamed since the handle was made is found under its new
 name.
 The file the open's walk reaches must be on the same file system and
-have the handle's inode and generation, or the call fails with
-.Er ESTALE ,
-as when another file took the path between the search and the open.
+have the handle's inode and generation.
 That is checked before the file is opened: a FIFO, a device or a
 truncation is never reached through another file.
+When a rename came between the search and the open, the file is searched for
+again, up to eight times; a file that is gone is
+.Er ESTALE .
 .Dv O_TRUNC
 cuts the file as
 .Xr open 2
