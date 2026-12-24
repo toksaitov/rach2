@@ -12,6 +12,7 @@
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: rach2/sys/fs/sleeplock.c rach2/sys/fs/ext2xattr.c
  * host-deps: rach2/sys/fs/jbd2_tx.c rach2/sys/fs/jbd2_commit.c
+ * host-deps: rach2/sys/fs/jbd2_revoke.c rach2/sys/fs/jbd2_checkpoint.c
  * host-deps: tests/host/compat/spin_none.c tests/host/compat/spinlock_host.c
  * host-deps: tests/host/compat/atomic_host.c
  * host-deps: tests/host/compat/fsize_none.c tests/host/compat/ids_root.c
@@ -49,6 +50,10 @@ static unsigned int row_xchg(volatile unsigned int *p, unsigned int value);
 #include "fs/ext2_sync.c"
 #include "fs/ext2_tx.c"
 #include "fs/ext2_orphan.c"
+#include "fs/ext4_csum.c"
+#include "fs/ext4_extents.c"
+#include "fs/ext4_hash.c"
+#include "fs/ext4_htree.c"
 #include "fs/ext2_xattr_ops.c"
 #include "fs/ext2_acl.c"
 #include "fs/posixacl.c"

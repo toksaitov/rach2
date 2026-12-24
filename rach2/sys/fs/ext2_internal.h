@@ -82,6 +82,10 @@
 #include "../rtc.h"
 #include "../timer.h"
 #include "bcache.h"
+#include "ext2_orphan.h"
+#include "ext4_csum.h"
+#include "ext4_extents.h"
+#include "ext4_htree.h"
 #include "fatcommon.h"
 #include "jbd2.h"
 #include "sleeplock.h"
@@ -428,6 +432,7 @@ struct ext2_node {
      * size or map, on a volume with a journal (`ext2_tx_note`): what `fsync`
      * and `fdatasync` wait for. Under the node lock. */
     uint32_t sync_tid, datasync_tid;
+    struct ext4_extent_cache extent;
     struct ext2_handle file_handle; /* shared by opens of a non-directory */
 };
 
@@ -650,6 +655,11 @@ struct ext2_mount {
      * with it a change of metadata is made in a handle (`ext2_tx_begin`) and
      * reaches its place after its commit. */
     struct jbd2 *journal;
+    /* What the parts of ext4 keep of the mount, each in the header of its own
+     * file. */
+    struct ext2_orphans orphans;
+    struct ext4_csum_seed csum;
+    struct ext4_hash_seed hash;
     /* The file-write batch, set up when a mount without a journal becomes
      * writable. */
     struct ext2_writeback *wb;
