@@ -98,7 +98,9 @@ entry rewritten; as on Linux, a crash between the two entries' writes
 leaves both naming one file for
 .Xr fsck 8
 to find.
-ext2 refuses both with
+ext2 takes both on a volume with a journal, as Linux's ext4 does: a crash
+leaves the names as they were or as they should be.
+Without a journal it refuses both with
 .Er EINVAL
 once both names are found and checked, as Linux's ext2 does; so do
 KRFFS, exFAT, FAT32 for
@@ -304,7 +306,10 @@ exFAT.
 .It Er ELOOP
 Path resolution would follow more than 40 symbolic links.
 .It Er EMLINK
-An ext2 directory move would exceed the new parent's limit of 65000 links.
+An ext2 directory move would exceed the new parent's limit of 65000 links,
+which an indexed directory of a volume with the feature
+.Ql dir_nlink
+does not have.
 .It Er ENAMETOOLONG
 A path, component, or symbolic-link expansion is too long, or on exFAT
 the new name's entries and the source's benign secondary entries would

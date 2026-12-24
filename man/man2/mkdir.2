@@ -241,7 +241,9 @@ read or written.
 .It Bq Er ELOOP
 Path resolution would follow more than 40 symbolic links.
 .It Bq Er EMLINK
-The ext2 parent already has 65000 links.
+The ext2 parent already has 65000 links, and is not an indexed directory
+of a volume with the feature
+.Ql dir_nlink .
 .It Bq Er ENAMETOOLONG
 A path, component, reconstructed parent path, or symbolic-link
 expansion is too long.

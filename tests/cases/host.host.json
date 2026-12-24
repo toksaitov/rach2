@@ -521,6 +521,11 @@
           "source": "scenario"
         },
         {
+          "assertion_id": "ext2_names",
+          "checks": "tests/host/ext2_names_hosttest.c compiles with its host-deps sources under ASan and UBSan and exits 0",
+          "source": "scenario"
+        },
+        {
           "assertion_id": "ext2_orphan",
           "checks": "tests/host/ext2_orphan_hosttest.c compiles with its host-deps sources under ASan and UBSan and exits 0",
           "source": "scenario"
