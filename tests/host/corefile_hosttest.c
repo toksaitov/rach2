@@ -1388,9 +1388,12 @@ int devfs_owner(const char *name, uint32_t *uid, uint32_t *gid)
 }
 
 /** No row changes a device: -ENOENT. */
-int32_t devfs_setattr(const char *name, uint32_t mode, uint32_t uid, uint32_t gid)
+int32_t devfs_setattr(const char *name, uint32_t ouid, uint32_t ogid, uint32_t mode, uint32_t uid,
+                      uint32_t gid)
 {
     (void)name;
+    (void)ouid;
+    (void)ogid;
     (void)mode;
     (void)uid;
     (void)gid;
