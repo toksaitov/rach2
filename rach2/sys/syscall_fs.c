@@ -7283,8 +7283,8 @@ static int named_parent(const char *name, const struct vfs_mount *mnt, uint64_t 
  * Record in `ofd`, for inotify, the directory the file opened is in and its
  * name there: those of the entry the open's walk recorded (`vfs_name_entry`),
  * so that a file opened through a symbolic link reports to the directory it
- * is in, as Linux's dentry has its parent; a directory's from the name cache
- * (`vfs_dir_entry`), whatever name it was opened by; or for any other
+ * is in, as Linux's dentry has its parent; a directory's from the name cache or
+ * its tmpfs (`vfs_dir_entry`), whatever name it was opened by; or for any other
  * description those of the open's `name`, or with NULL those of the path the
  * description has recorded, when they are the file opened (`named_parent`),
  * which walks the path under the big lock. The first two need it only where the
@@ -7308,7 +7308,7 @@ static void open_record_parent(struct open_file *ofd, const char *name)
     rc = ofd->name                            ? vfs_name_entry(ofd->name, mnt, &dir_ino, leaf)
          : (ofd->watch_flags & OFD_WATCH_DIR) ? vfs_dir_entry(mnt, ofd->vnode, &dir_ino, leaf)
                                               : -1;
-    if (rc != 0 && !ofd->name) {
+    if (rc < 0 && !ofd->name) {
         name = name ? name : opened_name(ofd, &page);
         big = big_take();
         rc = named_parent(name, mnt, ino, leaf, &dir_ino);
