@@ -1029,6 +1029,13 @@ void vfs_node_lock(const struct vfs_ref *ref)
     vfs_ns_lock(ref->mnt);
 }
 
+/** `vfs_node_lock` on a model with no served file system: always taken. */
+int vfs_node_lock_killable(const struct vfs_ref *ref)
+{
+    vfs_node_lock(ref);
+    return 0;
+}
+
 /** Give back a take of `vfs_node_lock`. */
 void vfs_node_unlock(const struct vfs_ref *ref)
 {

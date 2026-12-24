@@ -1375,8 +1375,10 @@ static int halted_root_mount(struct vfs_mount *mnt)
  * only the writes through that description, so an append there, and a
  * write to a file shared mappings hold, takes the mount's namespace lock
  * (`vfs_node_lock`) from before the size is read to after the bytes are
- * written: another open's append then waits and finds the new end. The
- * type's own write takes the same lock again, which its holder may.
+ * written: another open's append then waits and finds the new end. A caller
+ * that SIGKILL kept from the lock writes nothing (-EINTR), since the end it
+ * read could be another's by the time its bytes come there. The type's own
+ * write takes the same lock again, which its holder may.
  */
 static int32_t file_write_locked(fd_entry_t *entry, const char __user *buf, uint32_t count,
                                  const uint64_t *at, struct file_write_state *state)
@@ -1387,8 +1389,8 @@ static int32_t file_write_locked(fd_entry_t *entry, const char __user *buf, uint
     uint64_t pos, start;
     int32_t written;
 
-    if (held) {
-        vfs_node_lock(&state->file);
+    if (held && vfs_node_lock_killable(&state->file) != 0) {
+        return -EINTR;
     }
     pos = at ? *at : ofd->offset;
     if (append) {
@@ -20762,12 +20764,14 @@ static long iov_file_write(fd_entry_t *entry, uintptr_t addr, int count, long lo
     fd_ofd_lock(ofd);
     state.own = file_lock(ofd, &state.file);
     if (!state.own) {
-        vfs_node_lock(&state.file);
+        rc = vfs_node_lock_killable(&state.file);
     }
     state.append = append;
     state.lo = ~(uint64_t)0;
     state.hi = 0;
-    rc = iov_file_refused(entry, iov, count, pos, wanted);
+    if (rc == 0) {
+        rc = iov_file_refused(entry, iov, count, pos, wanted);
+    }
     if (rc == 0) {
         rc = iov_seal_grow(ofd, pos == -1 ? ofd->offset : (uint64_t)pos, wanted, append, &room);
     }
@@ -23681,11 +23685,14 @@ static int32_t core_file_put(void *ctx, const void *buf, uint32_t len)
         file.mnt = cf->ofd->vmnt;
         file.node = cf->ofd->vnode;
         vfs_write_lock(&file);
-        vfs_node_lock(&file);
-        if (loop_backs(cf->ofd->vmnt, cf->ofd->vnode)) {
+        n = vfs_node_lock_killable(&file);
+        if (n == 0 && loop_backs(cf->ofd->vmnt, cf->ofd->vnode)) {
+            n = -EBUSY;
+        }
+        if (n != 0) {
             vfs_node_unlock(&file);
             vfs_write_unlock(&file);
-            return -EBUSY;
+            return n;
         }
         n = vfs_write(cf->ofd->vmnt, cf->ofd->fhandle, buf, len, cf->pos);
         if (n > 0) {

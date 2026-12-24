@@ -14,6 +14,12 @@ void vfs_node_lock(const struct vfs_ref *ref)
     vfs_ns_lock(ref->mnt);
 }
 
+int vfs_node_lock_killable(const struct vfs_ref *ref)
+{
+    vfs_ns_lock(ref->mnt);
+    return 0;
+}
+
 void vfs_node_unlock(const struct vfs_ref *ref)
 {
     vfs_ns_unlock(ref->mnt);
