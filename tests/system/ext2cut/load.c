@@ -10,9 +10,10 @@
  * inode table block; or, with cut.load=ops,
  * the operations of ops.c by several processes, or its loads of truncates
  * beside new directories and of renames in one directory block, or that of
- * maps.c, of stores through shared mappings; or, with
- * `cut.check`, the mount of a volume a cut left, which the kernel checks, and
- * its fill.
+ * maps.c, of stores through shared mappings, or one of ../ext4/forced.c, which
+ * force the rare cases of a journal; or, with `cut.check`, the mount of a
+ * volume a cut left, which the kernel checks, and its fill. With `cut.linux`
+ * the kernel is Linux, for the ext4cut suite.
  */
 
 #define _GNU_SOURCE

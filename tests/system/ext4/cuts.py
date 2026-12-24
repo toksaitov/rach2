@@ -531,8 +531,8 @@ class Judge:
 def half_cut(reader, ino):
     """Whether orphan `ino` is a file with a name that a truncation was taking
     the end from and whose extents fill blocks of their own. e2fsprogs 1.47.4
-    frees such a block twice and then stops (dev-log/95-ext4/upstream.md), so
-    the truncation is Linux's to end."""
+    stops at such a block once it has freed it, when there are several
+    (dev-log/95-ext4/upstream.md), so the truncation is Linux's to end."""
     _, _, links, ptrs, _, _ = reader.inode(ino)
     return links != 0 and isinstance(ptrs, volume.Extents) and ptrs[1] >> 16 != 0
 
@@ -762,7 +762,7 @@ def main(argv):
             SILENCE = None
         else:
             args = []
-    if len(args) != 1:
+    if len(args) != 1 or program and fault in ("revoke", "commit"):
         print("usage: cuts.py [--seed S] [--jobs N] [--cuts N] [--most M] [--replay PROGRAM]\n"
               "               [--fault FAULT] [--linux KERNEL INITRD] [--patient] DIR",
               file=sys.stderr)
