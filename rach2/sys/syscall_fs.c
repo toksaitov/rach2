@@ -12710,6 +12710,24 @@ static int32_t fchdir_locked(fd_entry_t *entry)
     return rc;
 }
 
+/** The second try of fchdir on `entry`, under the big lock (`fchdir_locked`):
+ * the directory is stored only while the stamp taken before its path is made
+ * holds (`cwd_enter`), so that a mount that moves meanwhile, whose move finds
+ * the caller elsewhere, leaves no old path; otherwise the call runs again. */
+static int32_t fchdir_again(fd_entry_t *entry)
+{
+    struct vfs_stamp st;
+    uint64_t seq;
+    int32_t rc;
+
+    vfs_seq_wait(&seq);
+    vfs_stamp_init(&st, seq, 1);
+    current_proc->walk_consume = &st;
+    rc = fchdir_locked(entry);
+    current_proc->walk_consume = NULL;
+    return rc == CALL_AGAIN ? vfs_call_again() : rc;
+}
+
 /**
  * fchdir(2): make the directory the descriptor in argument 0 is open on the
  * working directory; 0 or a negative errno, -EBADF for a descriptor that is
@@ -12749,7 +12767,7 @@ long sys_fchdir(isr_params_t *params)
     rc = fchdir_unlocked(entry);
     if (rc == CALL_LOCKED) {
         big = big_take();
-        rc = fchdir_locked(entry);
+        rc = fchdir_again(entry);
         big_give(big);
     }
     return rc;
