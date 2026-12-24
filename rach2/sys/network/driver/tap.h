@@ -122,8 +122,9 @@ struct tap_backend {
      * interrupts off; it does not sleep. */
     int (*rx)(struct tap_backend *b, const uint8_t *frame, uint16_t len);
     /* The interface's descriptor closed, or its network namespace ended; the
-     * backend has been let go. Under the configuration's lock; it takes
-     * spinlocks alone. */
+     * backend has been let go. Called under the configuration's lock and with
+     * the ring's lock held and interrupts off, as `rx` is, so that it has
+     * ended once a `tap_backend_set` returns; it takes spinlocks alone. */
     void (*gone)(struct tap_backend *b);
 };
 
