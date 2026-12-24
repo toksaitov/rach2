@@ -365,7 +365,9 @@ struct vfs_ops {
     int (*shutdown)(struct vfs_mount *mnt, uint64_t deadline);
     /* Extended attributes in kernel buffers: GET/LIST return bytes, SET/REMOVE
      * return 0, or -errno. Size zero queries length. The caller checks access
-     * and holds the node lock; flags are Linux's CREATE=1 and REPLACE=2. */
+     * and holds the node lock for SET/REMOVE; GET/LIST run with no lock of the
+     * caller's, beside a change, under a lock of the type's own. Flags are
+     * Linux's CREATE=1 and REPLACE=2. */
     int (*xattr)(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg);
     /* Count the inclusive range of 4096-byte pages [first, last], clipped
      * to the file's size, into the zeroed `cs`. The caller holds the
@@ -2983,9 +2985,11 @@ struct vfs_mount *vfs_memfd_mount(void);
 int vfs_may_access(struct vfs_mount *mnt, void *node, const struct vfs_stat *st, int want,
                    int use_real);
 
-/** Extended attributes on a held node, in kernel buffers. The caller holds
- * the node lock and checks permission; unsupported types list empty and
- * return -EOPNOTSUPP otherwise. Enforces read-only and inode flags. */
+/** Extended attributes on a held node, in kernel buffers. The caller checks
+ * permission, and holds the node lock for a change; a GET or a LIST needs no
+ * lock, as Linux's `__vfs_getxattr` takes none (fs/xattr.c in 6.18).
+ * Unsupported types list empty and return -EOPNOTSUPP otherwise. Enforces
+ * read-only and inode flags. Needs no big lock. */
 int vfs_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg);
 
 #endif /* _VFS_H_ */
