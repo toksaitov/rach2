@@ -9,10 +9,12 @@
  * host-deps: tests/host/compat/devkick_none.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
  *
- * The test includes the kernel's krffs.c and loop.c. The KRFFS core moves
- * the file while the attachment waits for a modelled namespace lock, which
- * moves a modelled walk sequence, so that the attachment walks again; VFS
- * dispatch, description counts and cache I/O are stubs.
+ * The test includes the kernel's krffs.c and loop.c. A file is known by a
+ * record (`struct file_record`), as krffsmount.c keeps one, whose place the
+ * KRFFS core changes when a write moves the file, while the attachment waits
+ * for a modelled namespace lock too. A row that changes what a path names moves
+ * a modelled walk sequence, so that the attachment walks again; VFS dispatch,
+ * description counts and cache I/O are stubs.
  */
 #include "fs/krffs.c"
 #include "block/loop.c"
@@ -38,25 +40,36 @@ void kfree(void *p)
 static uint8_t image[IMAGE_BYTES];
 static struct vfs_mount mount, other_mount;
 static block_device_t disk;
+/* A file as a mount's operations are given it, whatever the place its node has
+   in the image now. */
+struct file_record {
+    uint64_t at;
+};
+static struct file_record records[3];
+static uint32_t record_count;
+
 /** The phase of a file in the fixture's production boot image. */
 static uint32_t root_phase(struct vfs_mount *mnt, void *node, void *handle)
 {
     (void)mnt;
     (void)handle;
-    return krffs_node_phase(node);
+    return krffs_file_phase(krffs_root_region(), ((struct file_record *)node)->at);
 }
 
 static const struct vfs_ops root_ops = {.phase = root_phase};
-const struct vfs_type vfs_krffs_type = {"krffs", 0, &root_ops};
+const struct vfs_type vfs_krffs_type = {
+    "krffs", 0, &root_ops, .reads_unlocked = 1, .writes_unlocked = 1, .ends_unlocked = 1};
 /* Mounted KRFFS, `mount(2)`'s type, apart from the boot root's. */
-const struct vfs_type vfs_krffs_volume_type = {"krffs", 0, &root_ops};
+const struct vfs_type vfs_krffs_volume_type = {
+    "krffs", 0, &root_ops, .reads_unlocked = 1, .writes_unlocked = 1, .ends_unlocked = 1};
 /* A type that keeps its files in whole blocks, as ext2 does. */
 static const struct vfs_ops block_ops = {0};
 static const struct vfs_type block_type = {"ext2", 0, &block_ops};
 /* No processor runs a thread: the rows call no transfer, whose count of
  * loop transfers is the only reader of `current_proc` here. */
 struct percpu cpu_table[NR_CPUS];
-static krffs_node_t *original, *relocated;
+static struct file_record *image_file;
+static uint64_t original;
 /* What runs while the attachment waits for the namespace lock. */
 static void (*waiting)(void);
 /* The failed checks, the namespace lock's depth, the open handles, the
@@ -136,6 +149,25 @@ void vfs_ns_unlock(struct vfs_mount *mnt)
     depth--;
 }
 
+/** The record of the file at `path`, which the production KRFFS walker finds,
+ * made at its first lookup; NULL for none. */
+static struct file_record *record_of(const char *path)
+{
+    uint64_t at = krffs_walk(krffs_root_region(), path);
+    uint32_t i;
+
+    if (at == KRFFS_NO_NODE) {
+        return NULL;
+    }
+    for (i = 0; i < record_count; i++) {
+        if (records[i].at == at) {
+            return &records[i];
+        }
+    }
+    records[record_count].at = at;
+    return &records[record_count++];
+}
+
 /** Resolve through the production KRFFS path walker. */
 int vfs_resolve(const struct vfs_ref *start, const char *path, int flags, struct vfs_ref *out,
                 char *leaf, uint32_t cap)
@@ -148,7 +180,7 @@ int vfs_resolve(const struct vfs_ref *start, const char *path, int flags, struct
     if (missing) {
         return -ENOENT;
     }
-    out->node = krffs_resolve(path);
+    out->node = record_of(path);
     out->mnt = switch_mount ? &other_mount : &mount;
     if (!out->node) {
         return -ENOENT;
@@ -172,18 +204,6 @@ void vfs_ref_hold(const struct vfs_ref *ref)
     check(0, "no row attaches a loop device by descriptor");
 }
 
-/** The newest walk keep, for a call that runs an attempt again: none here. */
-const void *vfs_walk_keeps_mark(void)
-{
-    return NULL;
-}
-
-/** Give back the keeps since `mark`: no walk keeps one here. */
-void vfs_walk_keeps_back(const void *mark)
-{
-    (void)mark;
-}
-
 /** Release a resolver's active operation. */
 void vfs_ref_release(struct vfs_ref *ref)
 {
@@ -199,20 +219,23 @@ void vfs_leave(struct vfs_mount *mnt)
     active--;
 }
 
-/** Read root-node attributes as the VFS root adapter does. */
+/** Read a file's attributes from its node's header. */
 int vfs_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
 {
-    krffs_node_t *n = node;
+    krffs_node_t head;
 
     (void)mnt;
     k_memset(st, 0, sizeof(*st));
-    st->mode = KRFFS_IS_DIR(n->mode) ? 0040000u : 0100000u;
-    st->size = n->data_size;
+    if (krffs_head(krffs_root_region(), ((struct file_record *)node)->at, &head) != 0) {
+        return -EIO;
+    }
+    st->mode = KRFFS_IS_DIR(head.mode) ? 0040000u : 0100000u;
+    st->size = head.data_size;
     return 0;
 }
 
-/** Open a node, whose handle is its node pointer as on the KRFFS root;
- *  fails with `open_error` when it is set. */
+/** Open a file, whose handle is its record too; fails with `open_error` when it
+ * is set. */
 int vfs_open_node(struct vfs_mount *mnt, void *node, int flags, void **handle)
 {
     (void)mnt;
@@ -258,24 +281,23 @@ void vfs_desc_close(struct vfs_mount *mnt, void *node, void *handle)
     refs--;
 }
 
-/** Read through the production root interface. */
+/** Read through the production interface. */
 int32_t vfs_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t count, uint64_t offset)
 {
     (void)mnt;
-    return krffs_read_node(handle, buf, count, (uint32_t)offset);
+    return krffs_read_at(krffs_root_region(), ((struct file_record *)handle)->at, buf, count,
+                         (uint32_t)offset);
 }
 
-/** Write through the production root interface. */
+/** Write through the production interface, which keeps the record at the place
+ * the file has. */
 int32_t vfs_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t count,
                   uint64_t offset)
 {
-    krffs_node_t *node = handle;
-    int rc = krffs_write_node(&node, buf, count, (uint32_t)offset);
+    struct file_record *f = handle;
 
-    if (node != handle) {
-        loop_repoint(mnt, handle, node);
-    }
-    return rc;
+    (void)mnt;
+    return krffs_write_at(krffs_root_region(), &f->at, buf, count, (uint32_t)offset);
 }
 
 /** Sync the backing file and return `sync_error`; with `map_in_sync` the
@@ -410,7 +432,6 @@ static void reset(void)
 {
     krffs_node_t *root = (krffs_node_t *)image;
     krffs_node_t *free_node = (krffs_node_t *)(image + sizeof(*root));
-    krffs_node_t *blocker;
 
     k_memset(image, 0, sizeof(image));
     k_memset(loops, 0, sizeof(loops));
@@ -425,11 +446,13 @@ static void reset(void)
     k_memset(payload, 0x31, sizeof(payload));
     k_memset(replacement, 0x72, sizeof(replacement));
     check(krffs_create("/image") == 0, "create the backing file");
-    original = krffs_resolve("/image");
-    check(krffs_write_node(&original, payload, 512, 0) == 512, "write the backing file");
+    record_count = 0;
+    image_file = record_of("/image");
+    check(vfs_write(&mount, image_file, payload, 512, 0) == 512, "write the backing file");
+    original = image_file->at;
     check(krffs_create("/blocker") == 0, "create the adjacent file");
-    blocker = krffs_resolve("/blocker");
-    check(krffs_write_node(&blocker, replacement, 512, 0) == 512, "write the adjacent file");
+    check(vfs_write(&mount, record_of("/blocker"), replacement, 512, 0) == 512,
+          "write the adjacent file");
     mount.type = &vfs_krffs_type;
     mount.dev = &disk;
     depth = opened = refs = active = busy = resolves = 0;
@@ -440,12 +463,10 @@ static void reset(void)
 /** Complete relocation while attachment waits, then release the writer. */
 static void move_file(void)
 {
-    relocated = original;
-    seq_now++;
-    check(krffs_write_node(&relocated, payload, sizeof(payload), 0) == sizeof(payload) &&
-              relocated != original && original->type == KRFFS_FREE_NODE,
+    check(vfs_write(&mount, image_file, payload, sizeof(payload), 0) == sizeof(payload) &&
+              image_file->at != original &&
+              ((krffs_node_t *)(image + original))->type == KRFFS_FREE_NODE,
           "writer relocates and frees the old extent during lock wait");
-    loop_repoint(&mount, original, relocated);
     busy = 0;
     vfs_ns_unlock(&mount);
 }
@@ -453,7 +474,7 @@ static void move_file(void)
 /** Reuse the freed location and require loop I/O to retain the image. */
 static void relocation_row(void)
 {
-    krffs_node_t *reused;
+    struct file_record *reused;
     block_device_t *loop;
     int rc;
 
@@ -462,11 +483,11 @@ static void relocation_row(void)
     waiting = move_file;
     rc = loop_attach(0, "/image", 1);
     check(rc == 0, "attachment succeeds after the writer completes");
-    check(resolves == 2 && loops[0].node == relocated && loops[0].handle == relocated,
-          "attachment publishes the relocated node and handle");
+    check(resolves == 1 && loops[0].node == image_file && loops[0].handle == image_file,
+          "attachment keeps the file it found, whose move changes no name");
     check(krffs_create("/replacement") == 0, "reuse the released extent");
-    reused = krffs_resolve("/replacement");
-    check(krffs_write_node(&reused, replacement, 512, 0) == 512 && reused == original,
+    reused = record_of("/replacement");
+    check(vfs_write(&mount, reused, replacement, 512, 0) == 512 && reused->at == original,
           "another file occupies the old backing location");
     loop = loop_attached_at(0);
     check(loop && loop->sector_count == sizeof(payload) / 512,
@@ -477,11 +498,11 @@ static void relocation_row(void)
     check(loop && loop->write(loop, 0, 1, output) == 0, "loop writes the relocated image");
     bkl_host_free = 1;
     bkl_host_takes = 0;
-    check(loop && loop->write(loop, 0, 1, output) == 0 && bkl_host_takes == 1 && !bkl_held() &&
+    check(loop && loop->write(loop, 0, 1, output) == 0 && bkl_host_takes == 0 && !bkl_held() &&
               loops[0].in_flight == 0,
-          "a write from a caller without the big lock takes it for the file system alone");
+          "a write from a caller without the big lock takes it for nothing");
     bkl_host_free = 0;
-    check(krffs_read_node(reused, output, 512, 0) == 512 && memcmp(output, replacement, 512) == 0,
+    check(vfs_read(&mount, reused, output, 512, 0) == 512 && memcmp(output, replacement, 512) == 0,
           "loop write preserves the replacement file");
     check(loop_detach(0) == 0 && !depth && !opened && !refs && !active,
           "detach releases the relocated attachment");
@@ -506,7 +527,7 @@ static void phase_row(void)
     waiting = move_file;
     check(loop_attach(0, "/image", 1) == 0, "phase: attach the relocated file");
     loop = loop_attached_at(0);
-    phase = ((uint32_t)((uint8_t *)relocated - image) + sizeof(*relocated)) % BLOCK_SECTOR_SIZE;
+    phase = (uint32_t)(image_file->at + sizeof(krffs_node_t)) % BLOCK_SECTOR_SIZE;
     check(phase != 0 && loop && loop->sector_phase == phase,
           "phase: publish the relocated data's offset within the disk sector");
     check(loop_detach(0) == 0, "phase: detach the disk image");
