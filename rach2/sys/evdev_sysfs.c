@@ -100,6 +100,15 @@ static struct input_sys records[EVDEV_MAX];
  * so whoever holds this one may wait for them. */
 static struct mutex sync_lock;
 
+/** Take `sync_lock`. The i8042's mouse is bound before the first thread, with
+ * interrupts off, where nobody else has it and no taker may sleep. */
+static void sync_take(void)
+{
+    if (current_proc || !mutex_trylock(&sync_lock)) {
+        mutex_lock(&sync_lock);
+    }
+}
+
 /* The N of the next inputN. */
 static uint32_t next_number;
 
@@ -1255,7 +1264,7 @@ void evdev_sysfs_serio_remove(int port)
     if (port < 0 || port >= SERIO_PORTS) {
         return;
     }
-    mutex_lock(&sync_lock);
+    sync_take();
     if (port == 1) {
         remove_port(EVDEV_SERIO_PASS_THROUGH);
     }
@@ -1296,7 +1305,7 @@ void evdev_sysfs_serio_add(int port)
     if (port < 0 || port >= SERIO_PORTS) {
         return;
     }
-    mutex_lock(&sync_lock);
+    sync_take();
     serio_wanted[port] = 1;
     make_wanted_ports();
     mutex_unlock(&sync_lock);
@@ -1307,7 +1316,7 @@ void evdev_sysfs_serio_driver(int port, int (*add)(int dir))
     if (port < 0 || port >= SERIO_PORTS) {
         return;
     }
-    mutex_lock(&sync_lock);
+    sync_take();
     serio_driver[port] = add;
     /* A directory made later takes them as it is made. */
     if (sysfs_node_kind(parents.serio[port]) == SYSFS_NODE_DIR) {
@@ -1324,7 +1333,7 @@ void evdev_sysfs_serio_files(int port, int (*add)(int dir))
     if (port < 0 || port >= SERIO_PORTS) {
         return;
     }
-    mutex_lock(&sync_lock);
+    sync_take();
     serio_files[port] = add;
     /* A directory made later takes them as it is made. */
     if (sysfs_node_kind(parents.serio[port]) == SYSFS_NODE_DIR) {
@@ -1343,7 +1352,7 @@ void evdev_sysfs_sync(void)
     uint32_t best, failed;
     int n, next, rc;
 
-    mutex_lock(&sync_lock);
+    sync_take();
     (void)class_dir();
     for (n = 0; n < EVDEV_MAX; n++) {
         if (!records[n].gen) {
@@ -1442,7 +1451,7 @@ uint32_t evdev_proc_text(int file, char *buf, uint32_t cap)
         emit_str(&e, "\n");
         return e.len;
     }
-    mutex_lock(&sync_lock);
+    sync_take();
     /* The records by their inputN, which grows with each publication, as
      * Linux's list of devices grows at its tail. */
     for (;;) {
