@@ -494,14 +494,13 @@ static void gp_sleep_tick(wq_cond_fn due)
  * program that makes and removes files, one or two a call, which would
  * otherwise wake the thread for each, as Linux's `call_rcu` leaves the start
  * of a grace period to the tick (`rcu_sched_clock_irq`,
- * kernel/rcu/tree.c:2654); a callback of `call_rcu_hurry` ends the wait. The
- * thread gives up the big lock it starts with, since no step needs it. Its own
- * sleeps are its processor's quiescent states, and so is the point just after
- * it begins a grace period: the thread is in no read section, and no other
- * thread can be in one on its processor, since none is switched out inside
- * one. With one processor online, or the others idle, the grace period then
- * ends at once, as Linux's `rcu_blocking_is_gp` takes the caller's own context
- * for the grace period on one processor.
+ * kernel/rcu/tree.c:2654); a callback of `call_rcu_hurry` ends the wait. No
+ * step needs the big lock. Its own sleeps are its processor's quiescent states,
+ * and so is the point just after it begins a grace period: the thread is in no
+ * read section, and no other thread can be in one on its processor, since none
+ * is switched out inside one. With one processor online, or the others idle,
+ * the grace period then ends at once, as Linux's `rcu_blocking_is_gp` takes the
+ * caller's own context for the grace period on one processor.
  */
 static void gp_main(void)
 {
@@ -536,14 +535,12 @@ static int batch_ready(void *arg)
 /**
  * A processor's own thread, which runs the callbacks queued there, as Linux's
  * `rcuc/N` does where its softirq does not (`rcu_cpu_kthread`,
- * kernel/rcu/tree.c). It lets others in after each batch, and gives up the
- * big lock it starts with.
+ * kernel/rcu/tree.c). It lets others in after each batch.
  */
 static void batch_main(void)
 {
     struct rcu_cpu *r = current_proc->kthread_data;
 
-    bkl_exit();
     arch_irq_enable();
     for (;;) {
         (void)wq_wait_event_idle(&r->wq, batch_ready, r);

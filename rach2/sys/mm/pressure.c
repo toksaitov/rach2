@@ -2083,6 +2083,7 @@ static void stall_act(void)
     if (stall_due) {
         (void)paging_lists_drain();
     }
+    flags = spin_lock_irqsave(&rules_lock);
     if (stall_due && frame_free_count() >= wmark_high) {
         stall_due = 0;
         if (due_reason == OOM_SWAP) {
@@ -2243,18 +2244,16 @@ static int direct_reclaim(void)
     if (taken) {
         bkl_exit();
     }
-    if (!progress && !short_over(frame_free_count())) {
+    tiny = mem_reclaim_tiny();
+    if ((tiny || got <= churn) && !short_over(frame_free_count())) {
         (void)paging_lists_drain();
     }
-    if (progress || short_over(frame_free_count())) {
-        row_end();
-        return 0;
-    }
-    if (frame_free_count() + reclaimable_frames() < wmark_min) {
-        row_end();
-        return 1;
-    }
-    if (direct_failures++ == 0) {
+    flags = spin_lock_irqsave(&rules_lock);
+    if (direct_progress(got, churn, tiny) || short_over(frame_free_count())) {
+        over = 1;
+    } else if (frame_free_count() + reclaimable_frames() < wmark_min) {
+        over = -1;
+    } else if (direct_failures++ == 0) {
         stall_since = tick_count();
     }
     if (over != 0) {
