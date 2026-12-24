@@ -4358,7 +4358,7 @@ static void shell_mv(const char *args)
 static int32_t shell_replace(const struct vfs_ref *file, const char *data, uint32_t len)
 {
     struct vfs_stat st;
-    void *handle;
+    void *handle = NULL;
     int32_t rc = vfs_getattr(file->mnt, file->node, &st);
 
     if (rc == 0 && shell_is_dir(&st)) {
