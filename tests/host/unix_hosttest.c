@@ -2643,6 +2643,45 @@ static void timeo_row(void)
     sndtimeo_lookup_row();
 }
 
+/* The wakes for room an epoll registration of a row has been told of. */
+static uint32_t edges;
+
+/** The wake function of a registration that watches for room, as epoll's
+ * puts it on the ready list for the kinds its events watch. */
+static int edge_wake(struct wq_waiter *w, uint32_t kinds, unsigned int nest, uint64_t *cpus)
+{
+    (void)w;
+    (void)nest;
+    (void)cpus;
+    edges += (kinds & WQ_ROOM) != 0;
+    return 1;
+}
+
+/** An edge-triggered epoll on the sending end is told of room at each receive
+ * of a small message, with SIOCOUTQ at 0 by then, though the queue was never
+ * full, as on Linux: dbus-broker sends nothing after a message with
+ * descriptors before that. */
+static void edge_row(int type)
+{
+    static struct wq_waiter reg;
+    int i;
+
+    setup();
+    check(pair(type) == 0, "edge: a pair");
+    k_memset(&reg, 0, sizeof(reg));
+    reg.func = edge_wake;
+    edges = 0;
+    wq_entry_add(&sock_of(fd_at(1))->wq, &reg);
+    for (i = 1; i <= 3; i++) {
+        check(send_text(1, "ab") == 2 && edges == (uint32_t)i - 1u, "edge: a send gives none");
+        check(unix_recvfrom(fd_at(0), AT(3, 0), 2, MSG_DONTWAIT, 0, 0) == 2 &&
+                  sock_of(fd_at(0))->rq_bytes == 0 && edges == (uint32_t)i,
+              "each receive of a small message gives the sender's epoll one edge for room");
+    }
+    wq_entry_remove(&reg);
+    end_row("edge");
+}
+
 /** A receive wakes the sender's pollers for room at each message it takes
  * whole, though the queue was never full, once SIOCOUTQ would say 0, and the
  * senders asleep on the receiver's queue only when it found that full. A part
@@ -2749,6 +2788,8 @@ int main(int argc, char **argv)
     timeo_row();
     room_row(0);
     room_row(1);
+    edge_row(SOCK_STREAM);
+    edge_row(SOCK_SEQPACKET);
     crossing_row(SOCK_STREAM);
     crossing_row(SOCK_SEQPACKET);
     dprintf(1, "unix-hosttest: result: %s: %d failures\n", failures ? "fail" : "pass", failures);
