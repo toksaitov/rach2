@@ -3518,19 +3518,19 @@ static int name_walk_try(int dirfd, char *raw, int text, struct name_walk *w)
 }
 
 /**
- * Walk to the directory of the last name of `raw`, a path copied once from
- * the caller (`user_text`) and relative to `dirfd`, for a call that changes
- * that name, without the big lock, as Linux's `filename_parentat` walks there
- * under RCU first (fs/namei.c in 6.12): 0 with what it found in `*w`, for
- * `name_walk_end`. `raw` is as it was again when this returns. The directory
- * is on a type whose files have locks of their own (`file_locked`), ext2, whose
- * changes need no big lock, or on a tmpfs, for whose change the caller takes it
+ * Walk to the directory of the last name of `raw`, a path copied once from the
+ * caller (`user_text`) and relative to `dirfd`, for a call that changes that
+ * name, without the big lock, as Linux's `filename_parentat` walks there under
+ * RCU first (fs/namei.c in 6.12): 0 with what it found in `*w`, for
+ * `name_walk_end`. `raw` is as it was again when this returns. The directory is
+ * on a type whose files have locks of their own (`file_locked`), whose changes
+ * need no big lock, or on an overlay, for whose change the caller takes it
  * (`name_big_take`). With `text` the whole path comes too, and the directory is
  * on the first alone. A negative errno, the walk's -ENOENT among them;
- * CALL_AGAIN when a change on its own path came meanwhile
- * (`walk_seen_raced`), for another try; or CALL_LOCKED for a path the walk
- * does not finish without the big lock, a last name of "." or "..", and
- * another type, each of which the call takes under that lock.
+ * CALL_AGAIN when a change on its own path came meanwhile (`walk_seen_raced`),
+ * for another try; or CALL_LOCKED for a path the walk does not finish without
+ * the big lock, a last name of "." or "..", and another type, each of which the
+ * call takes under that lock.
  */
 static int name_walk(int dirfd, char *raw, int text, struct name_walk *w)
 {
@@ -3547,7 +3547,7 @@ static void name_walk_end(struct name_walk *w)
 }
 
 /** Take the big lock for a change of the name `w` found when its type needs
- * it: a tmpfs, whose directories have no locks of their own. What `big_take`
+ * it: an overlay, whose directories have no locks of their own. What `big_take`
  * says, for `big_give`. */
 static int name_big_take(const struct name_walk *w)
 {
@@ -3730,6 +3730,15 @@ static int path_starts(const char *s, const char *prefix)
     return *prefix == '\0';
 }
 
+/** Whether a part of `name`, a path without its leading slash, may be a link of
+ * /proc or /dev to a process's object (`path_object_link`): a path below either
+ * but /dev/shm, which has none. */
+static int name_has_objects(const char *name)
+{
+    return path_starts(name, "proc/") ||
+           (path_starts(name, "dev/") && !path_starts(name, "dev/shm/"));
+}
+
 /**
  * The length of the first part of the absolute path `path` that names a
  * link the walk follows to its object, /proc/PID/fd/N, cwd or root, or
@@ -3851,8 +3860,7 @@ static void ofd_record_path(struct open_file *ofd, const char *name)
     char *full = NULL;
     uint32_t len = (uint32_t)k_strlen(name);
 
-    if ((path_starts(name, "proc/") || path_starts(name, "dev/")) && len + 2 <= VFS_PATH_MAX &&
-        (full = path_buf_get()) != NULL) {
+    if (name_has_objects(name) && len + 2 <= VFS_PATH_MAX && (full = path_buf_get()) != NULL) {
         full[0] = '/';
         k_memcpy(full + 1, name, len + 1);
         path_expand_links(full);
@@ -7465,7 +7473,7 @@ typedef int32_t (*attr_locked_t)(const char *path, int dir, int follow, const vo
  * walk takes no big lock (`file_walk`), walking again while changes on its path
  * come between its walk and its lock. The change runs under the file's own
  * lock, as Linux's `notify_change` runs under the inode's `i_rwsem`
- * (fs/attr.c), and under the big lock too on a type that needs it, tmpfs. Its
+ * (fs/attr.c), and under the big lock too on a type that needs it. Its
  * answer, or CALL_LOCKED with nothing changed, for the call that walks under
  * the lock.
  */
@@ -7677,21 +7685,19 @@ static int open_cached_check(const struct vfs_ref *ref, const struct vfs_name *e
 }
 
 /** Whether an open of `name`, a path without its leading slash, needs the big
- * lock whatever the walk finds: a legacy device's name, and a path below
- * /proc or /dev, whose links `ofd_record_path` replaces. */
+ * lock whatever the walk finds: a legacy device's name, and a path whose links
+ * `ofd_record_path` replaces. */
 static int name_opens_locked(const char *name)
 {
-    return device_name(name, "fb") || device_name(name, "mouse") || path_starts(name, "proc/") ||
-           path_starts(name, "dev/");
+    return device_name(name, "fb") || device_name(name, "mouse") || name_has_objects(name);
 }
 
 /** Whether an open of the name `name` goes to the big lock before its walk:
- * those of `name_opens_locked`, a file of /dev/shm among them, but for any
- * other name of /dev, whose device the walk finds without the lock
- * (`open_cached_table`). */
+ * those of `name_opens_locked` but for a name of /dev, whose device the walk
+ * finds without the lock (`open_cached_table`). */
 static int name_walks_locked(const char *name)
 {
-    return name_opens_locked(name) && (!path_starts(name, "dev/") || path_starts(name, "dev/shm/"));
+    return name_opens_locked(name) && !path_starts(name, "dev/");
 }
 
 /** Whether `raw` is names with one slash between each two, none of them "." or
@@ -20454,14 +20460,19 @@ static int32_t fcntl_lock(fd_entry_t *entry, int cmd, uintptr_t arg)
  * every other tmpfs file starts with F_SEAL_SEAL alone, which refuses more.
  * A descriptor of anything else, a file of memfd_secret among them, is
  * EINVAL; adding needs a descriptor open
- * for writing (EPERM), then `arg` must be seals (EINVAL) and the file not
- * sealed against sealing (EPERM), in Linux's order. F_SEAL_WRITE does not
- * wait for writable shared mappings to go, as Linux's does, and is not
- * refused with EBUSY while one exists. Returns the seals for F_GET_SEALS,
- * 0 for F_ADD_SEALS, or a negative errno.
+ * for writing (EPERM), then `arg` must be seals (EINVAL), the file not
+ * sealed against sealing (EPERM), and for F_SEAL_WRITE no shared mapping there
+ * that may be written (EBUSY), in Linux's order. The seals are added under the
+ * locks of a write (`file_lock`), so that a write is whole before the seal or
+ * refused after it. Returns the seals for F_GET_SEALS, 0 for F_ADD_SEALS, or a
+ * negative errno.
  */
 static int32_t fcntl_seals(const fd_entry_t *entry, int cmd, uint32_t arg)
 {
+    struct vfs_ref file;
+    int32_t rc;
+    int own;
+
     if (entry->type != FD_TYPE_FILE || !entry->ofd || !entry->ofd->vmnt ||
         entry->ofd->vmnt->type != &vfs_tmpfs_type || tmpfs_secret(entry->ofd->vnode)) {
         return -EINVAL;
@@ -20472,7 +20483,10 @@ static int32_t fcntl_seals(const fd_entry_t *entry, int cmd, uint32_t arg)
     if (!(entry->flags & FD_FLAG_WRITE)) {
         return -EPERM;
     }
-    return tmpfs_add_seals(entry->ofd->vnode, arg);
+    own = file_lock(entry->ofd, &file);
+    rc = tmpfs_add_seals(entry->ofd->vnode, arg);
+    file_unlock(&file, own);
+    return rc;
 }
 
 /* memfd_create's flags. */
@@ -21902,10 +21916,11 @@ enum {
  * changes the description in one atomic step, F_DUPFD and F_DUPFD_CLOEXEC
  * take a slot and publish it under the table's lock with a reference on the
  * description, the record locks have their own (`fcntl_lock`), and
- * F_GETPIPE_SZ reads a word. The big lock is still taken for F_SETFL on a
- * file whose attributes need it, which `ofd_append_only` reads, for a
- * duplicate of a file of the KRFFS root, whose holders it counts, and for the
- * seals and F_SETPIPE_SZ, which charge and change what it guards.
+ * F_GETPIPE_SZ reads a word; the seals are a file's own, under its locks
+ * (`fcntl_seals`). The big lock is still taken for F_SETFL on a file whose
+ * attributes need it, which `ofd_append_only` reads, for a duplicate of a file
+ * of the KRFFS root, whose holders it counts, and for F_SETPIPE_SZ, which
+ * charges what it guards.
  */
 static int fcntl_big(const fd_entry_t *entry, int cmd)
 {
@@ -21915,8 +21930,6 @@ static int fcntl_big(const fd_entry_t *entry, int cmd)
     case F_DUPFD:
     case F_DUPFD_CLOEXEC:
         return dup_big(entry);
-    case F_ADD_SEALS:
-    case F_GET_SEALS:
     case F_SETPIPE_SZ:
         return 1;
     default:
@@ -22840,47 +22853,110 @@ static int32_t mknod_kind(uint32_t mode)
  * device 0:0, an overlay's whiteout, which Linux lets anyone who may write
  * the directory make (`vfs_mknod`, fs/namei.c in 6.12); -EPERM for a caller
  * without CAP_MKNOD; otherwise the answer of the device policy
- * (`devfs_check`), such as a container's rules, for DEVFS_ACC_MKNOD.
+ * (`devfs_check`), such as a container's rules, for DEVFS_ACC_MKNOD, which
+ * runs under the big lock.
  */
 static int32_t mknod_policy(uint32_t type, uint32_t dev)
 {
+    int32_t rc;
+    int big;
+
     if ((type != S_IFCHR && type != S_IFBLK) || (type == S_IFCHR && dev == 0)) {
         return 0;
     }
     if (!proc_capable(current_proc, CAP_MKNOD)) {
         return -EPERM;
     }
-    return devfs_check(type == S_IFBLK, (dev >> 8) & 0xFFFu,
-                       (dev & 0xFFu) | ((dev >> 12) & 0xFFF00u), DEVFS_ACC_MKNOD);
+    big = big_take();
+    rc = devfs_check(type == S_IFBLK, (dev >> 8) & 0xFFFu, (dev & 0xFFu) | ((dev >> 12) & 0xFFF00u),
+                     DEVFS_ACC_MKNOD);
+    big_give(big);
+    return rc;
+}
+
+/* What mknod(2) and mknodat(2) ask of a new node: its S_IF type and permission
+ * bits, and a device's number, Linux's 32-bit encoding, which is the kernel's
+ * own. */
+struct mknod_arg {
+    uint32_t mode;
+    uint32_t dev;
+};
+
+/**
+ * Make the node `leaf` in the held directory `parent`, the last name of
+ * `path`, which only a directory of /dev, /proc or /sys asks for: the body of
+ * `do_mknod` and of a mknod without the big lock, with a `struct mknod_arg` at
+ * `arg`, whose kind `mknod_kind` has passed, a regular file for no type bits.
+ * Returns 0, CALL_AGAIN, or a negative errno.
+ *
+ * The refusals come in Linux's order: a path that named a directory by its
+ * end, `end`, as `make_dir_end` answers it, a name that exists (EEXIST, a
+ * symbolic link included, `new_name_taken`), then /dev, /proc and /sys, where
+ * nothing is made (EROFS), a read-only mount, the write permission on the
+ * directory, a device node made by a caller without CAP_MKNOD (EPERM), and last
+ * the device policy's refusal of it (`mknod_policy`). A file system that cannot
+ * keep the kind answers EPERM. Under the directory's lock the call checks that
+ * nothing has changed what a path names since its walk, of stamp `st`
+ * (`walk_handoff`).
+ */
+static int32_t mknod_in(const struct vfs_ref *parent, const char *leaf, const char *path, int end,
+                        const void *arg, const struct vfs_stamp *st)
+{
+    const struct mknod_arg *a = arg;
+    struct vfs_ref child;
+    int32_t rc = make_dir_end(parent, leaf, end, path);
+
+    if (rc == 0) {
+        rc = new_name_taken(parent, leaf, path);
+    }
+    if (rc != 0) {
+        return rc;
+    }
+    if (vfs_synth_vpath(parent->mnt, parent->node)) {
+        return -EROFS;
+    }
+    if (mnt_is_root(parent->mnt)) {
+        rc = cred_access_node((krffs_node_t *)parent->node, CRED_W, 0);
+    } else if (vfs_mount_rdonly(parent->mnt)) {
+        rc = -EROFS;
+    } else {
+        rc = cred_access_ref(parent, CRED_W, 0);
+    }
+    if (rc == 0) {
+        rc = mknod_policy(a->mode & S_IFMT, a->dev);
+    }
+    if (rc != 0) {
+        return rc;
+    }
+    child.mnt = parent->mnt;
+    child.node = NULL;
+    rc = dir_lock(parent, leaf, RECHECK_WRITE | RECHECK_NEW, st);
+    if (rc == 0) {
+        rc = walk_handoff(st);
+    }
+    if (rc == 0) {
+        rc = node_make(parent, leaf, a->mode, a->dev, NULL, &child.node);
+    }
+    vfs_node_unlock(parent);
+    if (rc == 0) {
+        vfs_ref_put(&child);
+    }
+    return rc;
 }
 
 /**
- * Make the node `path` names, an absolute canonical path, of a kind
- * `mknod_kind` has passed: the core of mknod(2) and mknodat(2). Returns 0
- * or a negative errno.
- *
- * The kind is the S_IF type bits of `mode`, a regular file for none; `dev`
- * is a device's number as the call takes it, Linux's 32-bit encoding, which
- * is the kernel's own. The refusals after the kind's and the path's come in
- * Linux's order: the root (EEXIST, `new_name_parent`), a path that named a
- * directory by its end, `end`, as `make_dir_end` answers it, a name that
- * exists (EEXIST, a symbolic link included, `new_name_taken`), then /dev,
- * /proc and /sys, where nothing is made (EROFS), a read-only mount, the
- * write permission on the directory, a device node made by a caller without
- * CAP_MKNOD (EPERM), and last the device policy's refusal of it
- * (`mknod_policy`). A file system that cannot keep the kind
- * answers EPERM. Under the directory's lock the call checks that nothing has
- * changed what a path names since its walk (`walk_handoff`), and runs again
- * from the walk when something has.
+ * Make the node `path` names, an absolute canonical path that ended as `end`
+ * says: the core of mknod(2) and mknodat(2) under the big lock, with
+ * `mknod_in`'s `arg`. Returns 0 or a negative errno: the root is EEXIST
+ * (`new_name_parent`), and the rest is `mknod_in`'s. The call runs again from
+ * the walk when what the walk found has changed.
  */
-static int32_t do_mknod(const char *path, uint32_t mode, uint32_t dev, int end)
+static int32_t do_mknod(const char *path, int end, const void *arg)
 {
     const void *keeps;
-    uint32_t type = mode & S_IFMT;
     struct vfs_ref parent;
     struct vfs_stamp st;
     char leaf[VFS_NAME_MAX + 1];
-    void *made = NULL;
     int32_t rc;
 
     keeps = vfs_walk_keeps_mark();
@@ -22891,41 +22967,7 @@ again:
         return rc;
     }
     walk_taken(&st, parent.mnt);
-    rc = make_dir_end(&parent, leaf, end, path);
-    if (rc == 0) {
-        rc = new_name_taken(&parent, leaf, path);
-    }
-    if (rc != 0) {
-        vfs_ref_release(&parent);
-        return rc;
-    }
-    if (vfs_synth_vpath(parent.mnt, parent.node)) {
-        vfs_ref_release(&parent);
-        return -EROFS;
-    }
-    if (mnt_is_root(parent.mnt)) {
-        rc = cred_access_node((krffs_node_t *)parent.node, CRED_W, 0);
-    } else if (vfs_mount_rdonly(parent.mnt)) {
-        rc = -EROFS;
-    } else {
-        rc = cred_access_ref(&parent, CRED_W, 0);
-    }
-    if (rc == 0) {
-        rc = mknod_policy(type, dev);
-    }
-    if (rc == 0) {
-        rc = dir_lock(&parent, leaf, RECHECK_WRITE | RECHECK_NEW, &st);
-        if (rc == 0) {
-            rc = walk_handoff(&st);
-        }
-        if (rc == 0) {
-            rc = node_make(&parent, leaf, mode, dev, NULL, &made);
-        }
-        vfs_node_unlock(&parent);
-        if (rc == 0 && parent.mnt->type->ops->put) {
-            parent.mnt->type->ops->put(parent.mnt, made);
-        }
-    }
+    rc = mknod_in(&parent, leaf, path, end, arg, &st);
     vfs_ref_release(&parent);
     if (rc == CALL_AGAIN) {
         goto again;
@@ -22933,36 +22975,33 @@ again:
     return rc;
 }
 
-/**
- * mknod(2): the path, resolved from the working directory, the mode and the
- * device number. The kind in the mode is checked before the path is read
- * (`mknod_kind`); then -EFAULT for a NULL path, the copy's errors, or
- * `do_mknod`'s answer.
- */
-long sys_mknod(isr_params_t *params)
+/** mknod(2) and mknodat(2) after their arguments: the kind in `mode` is
+ * checked before the path is read (`mknod_kind`); then -EFAULT for a NULL path,
+ * the copy's errors, or `mknod_in`'s answer, without the big lock where it can
+ * be had (`name_change_from_user`). */
+static int32_t mknod_from_user(int dirfd, const char __user *upath, uint32_t mode, uint32_t dev)
 {
-    const char __user *upath = (const char __user *)SC_ARG(params, 0);
-    char *path;
-    int end;
+    struct mknod_arg arg;
     int32_t rc;
 
     if (!current_proc) {
         return -EFAULT;
     }
-    rc = mknod_kind((uint32_t)SC_ARG(params, 1));
+    rc = mknod_kind(mode);
     if (rc != 0) {
         return rc;
     }
-    if (!upath) {
-        return -EFAULT;
-    }
-    rc = path_from_user_dir(AT_FDCWD, upath, &path, &end);
-    if (rc != 0) {
-        return rc;
-    }
-    rc = do_mknod(path, (uint32_t)SC_ARG(params, 1), (uint32_t)SC_ARG(params, 2), end);
-    path_buf_put(path);
-    return rc;
+    arg.mode = mode;
+    arg.dev = dev;
+    return name_change_from_user(dirfd, upath, mknod_in, do_mknod, &arg);
+}
+
+/** mknod(2): the path, resolved from the working directory, the mode and the
+ * device number (`mknod_from_user`). */
+long sys_mknod(isr_params_t *params)
+{
+    return mknod_from_user(AT_FDCWD, (const char __user *)SC_ARG(params, 0),
+                           (uint32_t)SC_ARG(params, 1), (uint32_t)SC_ARG(params, 2));
 }
 
 /** mknodat(2): the directory descriptor, the path, the mode and the device
@@ -22970,28 +23009,8 @@ long sys_mknod(isr_params_t *params)
  * resolves it. */
 long sys_mknodat(isr_params_t *params)
 {
-    const char __user *upath = (const char __user *)SC_ARG(params, 1);
-    char *path;
-    int end;
-    int32_t rc;
-
-    if (!current_proc) {
-        return -EFAULT;
-    }
-    rc = mknod_kind((uint32_t)SC_ARG(params, 2));
-    if (rc != 0) {
-        return rc;
-    }
-    if (!upath) {
-        return -EFAULT;
-    }
-    rc = path_from_user_dir((int)SC_ARG(params, 0), upath, &path, &end);
-    if (rc != 0) {
-        return rc;
-    }
-    rc = do_mknod(path, (uint32_t)SC_ARG(params, 2), (uint32_t)SC_ARG(params, 3), end);
-    path_buf_put(path);
-    return rc;
+    return mknod_from_user((int)SC_ARG(params, 0), (const char __user *)SC_ARG(params, 1),
+                           (uint32_t)SC_ARG(params, 2), (uint32_t)SC_ARG(params, 3));
 }
 
 /**

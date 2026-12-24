@@ -193,6 +193,10 @@ static const char *log_path(const char *path)
  * record stays for good. */
 static struct vfs_mount *root_record;
 
+/* The record of the tmpfs of memfd_create (`vfs_memfd_mount`), for the same
+ * reader: set once at the boot. */
+static struct vfs_mount *memfd_record;
+
 /** Clear the record `m` of the mount numbered `id`, new from the heap or
  * whose strings are no one's. */
 static void mount_clear(struct vfs_mount *m, uint32_t id)
@@ -2502,11 +2506,11 @@ static int cached_end_ok(const struct vfs_mount *mnt, int flags, int record)
 
 /** Whether a walk for a file's attributes (`vfs_resolve_attrs`) that ends on
  * `mnt` leaves the namespace lock with its caller: on a type whose attributes
- * are read under it, KRFFS and its boot root among them, and not on tmpfs,
- * whose own locks serve, nor on /sys and /dev, whose nodes never change. */
+ * are read under it, KRFFS and its boot root among them, and not on /sys and
+ * /dev, whose nodes never change. */
 static int attrs_ns_locked(const struct vfs_mount *mnt)
 {
-    return mnt->type->ns_serialised && !mnt->type->ops->lookup_rcu && !walk_by_table(mnt);
+    return mnt->type->ns_serialised && !walk_by_table(mnt);
 }
 
 void vfs_attrs_unlock(struct vfs_mount *mnt)
@@ -9155,6 +9159,7 @@ static void install_permanent(void)
     mounts[3]->flags = VFS_MS_NOSUID | VFS_MS_NODEV;
     install(4, &vfs_tmpfs_type, "", "", 0, "mode=0555,size=0,nr_inodes=0");
     mounts[4]->flags = VFS_MS_NOSUID | VFS_MS_NODEV;
+    rcu_assign_pointer(memfd_record, mounts[4]);
     install(5, &vfs_sysfs_type, "/sys", "sysfs", mounts[0], 0);
     mounts[5]->flags = VFS_MS_NOSUID | VFS_MS_NODEV | VFS_MS_NOEXEC;
     install(6, &vfs_mqueue_type, "/dev/mqueue", "mqueue", mounts[1], 0);
@@ -9165,7 +9170,7 @@ static void install_permanent(void)
 
 struct vfs_mount *vfs_memfd_mount(void)
 {
-    return mounts[4];
+    return memfd_record;
 }
 
 static int root_installed;
