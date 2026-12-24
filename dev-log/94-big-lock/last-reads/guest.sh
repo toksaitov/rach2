@@ -6,7 +6,8 @@
 # KRFFS image, and /dev/disk0 an empty ext2 of 64 MiB. TREE is a built tree, for
 # its musl and its KRFFS tools, and SRC the one whose tests ipc.c, uringt.c and
 # fusering.c are, that of the kernel; WORDS, CPUS and LIMIT set the kernel's line, the
-# processors and the seconds a guest may take.
+# processors and the seconds a guest may take, DEVICES more of QEMU's words, and
+# BESIDE a program of Python that runs beside each guest with its QMP socket.
 S=$(cd "$(dirname "$0")" && pwd)
 W=${W:-/tmp/last-reads}
 P=${PROGS:-$S}
@@ -42,14 +43,16 @@ run() {
     dep) k=dep ;;
     esac
     rm -f "$o.disk" && truncate -s 64M "$o.disk" && "$MKE2FS" -q -t ext2 -b 4096 -F "$o.disk"
+    qmp=
+    [ -z "$BESIDE" ] || { qmp="-qmp unix:$o.qmp,server=on,wait=off"; python3 -I "$BESIDE" "$o.qmp" & }
     # shellcheck disable=SC2086
     timeout "${LIMIT:-80}" $q -nodefaults -accel kvm -cpu max -smp "${CPUS:-4}" -m "${MEM:-512}" \
         -kernel "$W/k/$tag$k" -append "$WORDS" -initrd "$W/r/$prog-$bits.root" \
-        -drive "file=$o.disk,format=raw,if=virtio,cache=unsafe" $DEVICES \
+        -drive "file=$o.disk,format=raw,if=virtio,cache=unsafe" $DEVICES $qmp \
         -vga none -display none -serial "file:$o.log" -no-reboot < /dev/null > "$o.qemu" 2>&1 ||
         echo "guest: $prog on $tag, $1: qemu ended $?"
     tr -d '\r' < "$o.log" | grep -aE "^($prog|site|row|races)|panic:|lockdep:|BUG" > "$o"
-    rm -f "$o.disk"
+    rm -f "$o.disk" "$o.qmp"
 }
 
 compile 64 & a=$!
