@@ -17,6 +17,8 @@
  * host-deps: rach2/sys/fs/ext2_map.c rach2/sys/fs/ext2_meta.c
  * host-deps: rach2/sys/fs/ext2_names.c rach2/sys/fs/ext2_order.c
  * host-deps: rach2/sys/fs/ext2_path.c rach2/sys/fs/ext2_super.c
+ * host-deps: rach2/sys/fs/ext2_journal.c rach2/sys/fs/jbd2_recover.c
+ * host-deps: tests/host/compat/disks_one.c tests/host/compat/work_none.c
  * host-deps: rach2/sys/fs/ext2_sync.c rach2/sys/fs/ext2_xattr_ops.c
  * host-deps: rach2/sys/fs/ext2_orphan.c rach2/sys/fs/crc32c.c
  * host-deps: rach2/sys/fs/ext4_extents.c rach2/sys/fs/ext4_htree.c

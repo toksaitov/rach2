@@ -16,6 +16,8 @@
  * host-deps: rach2/sys/fs/ext2_map.c rach2/sys/fs/ext2_meta.c
  * host-deps: rach2/sys/fs/ext2_names.c rach2/sys/fs/ext2_order.c
  * host-deps: rach2/sys/fs/ext2_path.c rach2/sys/fs/ext2_super.c
+ * host-deps: rach2/sys/fs/ext2_journal.c rach2/sys/fs/jbd2_recover.c
+ * host-deps: tests/host/compat/disks_one.c tests/host/compat/work_none.c
  * host-deps: rach2/sys/fs/ext2_sync.c rach2/sys/fs/ext2_xattr_ops.c
  * host-deps: rach2/sys/fs/ext2_orphan.c rach2/sys/fs/crc32c.c
  * host-deps: rach2/sys/fs/ext4_extents.c rach2/sys/fs/ext4_htree.c
@@ -302,6 +304,7 @@ void ext2_tx_end(struct ext2_tx *t)
     if (t->em && --h.depth == 0) {
         proc.fs_tx = 0;
         handle_end();
+        ext2_held_drop(t->em, 1);
     }
     t->em = 0;
 }
@@ -377,6 +380,13 @@ void ext2_tx_note(struct ext2_mount *m, struct ext2_node *n, int data)
     (void)m;
     (void)n;
     (void)data;
+}
+
+/** Each handle's changes are whole at its end, so all have one number. */
+uint32_t ext2_tx_tid(const struct ext2_mount *m)
+{
+    (void)m;
+    return 1;
 }
 
 int ext2_tx_wait(struct ext2_mount *m, uint32_t tid)

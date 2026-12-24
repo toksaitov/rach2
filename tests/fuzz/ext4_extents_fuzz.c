@@ -26,6 +26,8 @@
  * fuzz-deps: rach2/sys/fs/ext2_map.c rach2/sys/fs/ext2_meta.c
  * fuzz-deps: rach2/sys/fs/ext2_names.c rach2/sys/fs/ext2_order.c
  * fuzz-deps: rach2/sys/fs/ext2_path.c rach2/sys/fs/ext2_super.c
+ * fuzz-deps: rach2/sys/fs/ext2_journal.c rach2/sys/fs/jbd2_recover.c
+ * fuzz-deps: tests/host/compat/disks_one.c tests/host/compat/work_none.c
  * fuzz-deps: rach2/sys/fs/ext2_sync.c rach2/sys/fs/ext2_xattr_ops.c
  * fuzz-deps: rach2/sys/fs/ext2_orphan.c rach2/sys/fs/crc32c.c
  * fuzz-deps: tests/host/compat/jbd2_abort_host.c
