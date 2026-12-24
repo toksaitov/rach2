@@ -1,6 +1,6 @@
 /* Check the KVM VFIO bridge's descriptor ownership and DMA cache policy.
  * host-cflags: -DRACH2_HOST_X86_64 -DRACH2_HOST_CPU
- * host-deps: tests/host/compat/fd_flat.c
+ * host-deps: tests/host/compat/fd_flat.c tests/host/compat/mutex_none.c
  */
 #include "kvm/vfio.c"
 
@@ -9,11 +9,12 @@ extern void *malloc(unsigned long n);
 extern void free(void *p);
 
 static int failures, live, fail_alloc, fail_fd, fail_out, caller_ok = 1;
-static int releases, coherency_on, coherency_off, waits;
+static int releases, coherency_on, coherency_off;
 static fd_entry_t entries[16];
 static struct open_file descriptions[16];
 static fd_table_t table = {.chunks = {entries}, .cap = 16, .refs = 1, .lock = SPINLOCK_INIT};
 static process_t caller;
+static struct bridge *bridge_now; /* the VM's bridge while it is open */
 struct percpu cpu_table[NR_CPUS] = {{.current = &caller}};
 unsigned int host_cpu;
 
@@ -178,26 +179,11 @@ int vfio_file_is_valid(const struct fd_entry *e)
     return e->priv == (void *)1 || e->priv == (void *)2;
 }
 
-/** Finish the preceding operation when a caller must wait for it. */
-int wq_wait_event_nointr(wait_queue_t *wq, wq_cond_fn cond, void *arg)
-{
-    (void)wq;
-    waits++;
-    CHECK(!cond(arg));
-    ((struct bridge *)arg)->busy = 0;
-    return 0;
-}
-
-/** The wake has no sleeping thread in this model. */
-void wq_wake(wait_queue_t *wq, uint32_t kinds)
-{
-    (void)wq;
-    CHECK(kinds == WQ_DATA);
-}
-
-/** Count a VFIO backing object's final release. */
+/** Count a VFIO backing object's final release, which may sleep and so is
+ * made without the bridge's lock. */
 static void source_close(fd_entry_t *e)
 {
+    CHECK(!bridge_now || !mutex_held(&bridge_now->lock));
     CHECK(e->ofd->refcount == 1);
     releases++;
 }
@@ -298,8 +284,8 @@ int main(void)
     fail_alloc = 1;
     CHECK(attr_set(b, group, KVM_DEV_VFIO_FILE_ADD) == -ENOMEM &&
           descriptions[group].refcount == 1);
-    ((struct bridge *)vm.vfio)->busy = 1;
-    CHECK(attr_set(b, group, KVM_DEV_VFIO_FILE_ADD) == 0 && waits == 1);
+    bridge_now = (struct bridge *)vm.vfio;
+    CHECK(attr_set(b, group, KVM_DEV_VFIO_FILE_ADD) == 0 && !mutex_held(&bridge_now->lock));
     CHECK(descriptions[group].refcount == 2 && coherency_on == 1 && vm.noncoherent == 1);
     alias = fd_alloc(&table);
     fd_ofd_unref(entries[alias].ofd);
@@ -317,7 +303,8 @@ int main(void)
     close_fd(device);
     CHECK(releases == 1);
     kvm_vm_put(&vm);
-    CHECK(vm.refs == 1);
+    CHECK(vm.refs == 1 && !mutex_held(&bridge_now->lock));
+    bridge_now = NULL;
     close_fd(b);
     CHECK(releases == 2 && vm.refs == 0 && !vm.vfio && !vm.noncoherent && coherency_off == 2 &&
           live == 0);

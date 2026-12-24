@@ -30,9 +30,11 @@
  * the processor to the image, the exits to the caller and their completion,
  * HvSignalEvent over KVM_HYPERV_EVENTFD, the extended and debug hypercalls;
  * the IPI and TLB flush hypercalls with simple and sparse sets; each entry
- * point that KVM_RUN calls without the big lock taking it once, around the
- * work it covers, and giving it back, checked apart; and every allocation
- * and eventfd reference given back.
+ * point that KVM_RUN calls, checked apart: the MSRs and the TSC page take the
+ * partition's lock at most once and give it back, and the hypercalls, their
+ * completion and the timers take none; a connection signalled inside a read
+ * section and dropped only after a wait for them; and every allocation and
+ * eventfd reference given back.
  */
 #include "kvm/hyperv.c"
 
@@ -55,51 +57,81 @@ static process_t caller;
 struct percpu cpu_table[NR_CPUS] = {{.current = &caller}};
 unsigned int host_cpu;
 
-/* The entry points that take the big lock around hyperv.c's state, each
- * checked apart: a call begins and ends with the lock free and takes it at
- * most once (`ep_takes`), and the work the lock covers, the stubs that call
- * `ep_work`, runs at depth 1. `ep_bad` counts the breaches. */
+/* The entry points that KVM_RUN calls, each checked apart: a call begins and
+ * ends with the partition's lock free and takes it at most once (`ep_takes`),
+ * which only the MSRs and the TSC page need. `ep_bad` counts the breaches,
+ * among them an access of the TSC page without the lock. */
 enum { EP_MSR, EP_HCALL, EP_COMPLETE, EP_PREPARE, EP_STIMERS, EP_N };
-static int bkl_depth, bkl_takes, ep_now = -1, ep_start;
-static int ep_takes[EP_N], ep_work_runs[EP_N], ep_bad[EP_N];
+static int pv_depth, pv_takes, ep_now = -1, ep_start;
+static int ep_takes[EP_N], ep_bad[EP_N];
 
-/** Take the big lock for `v`'s exit: one level deeper. */
-void kvm_bkl_enter(struct kvm_vcpu *v)
+/* The read sections open now, the waits for them to end, and the signals of
+ * a connection made outside one. */
+static int srcu_readers, srcu_waits, bare_signals;
+
+/** Make a partition's lock free. */
+void mutex_init_key(struct mutex *m, const char *name, const struct lockdep_key *key)
 {
-    (void)v;
-    bkl_depth++;
-    bkl_takes++;
+    (void)name;
+    (void)key;
+    m->owner = 0;
 }
 
-/** Give back one level of the big lock. */
-void bkl_exit(void)
+/** Take a partition's lock, which the one thread there is must not hold. */
+void mutex_lock(struct mutex *m)
 {
-    bkl_depth--;
+    CHECK(m->owner == 0, "a partition's lock is taken only while it is free");
+    m->owner = 1;
+    pv_depth++;
+    pv_takes++;
 }
 
-/** Note that the entry point running, if any, has reached work its lock
- * covers. */
-static void ep_work(void)
+/** Give a partition's lock back. */
+void mutex_unlock(struct mutex *m)
 {
-    if (ep_now >= 0) {
-        ep_work_runs[ep_now]++;
-        ep_bad[ep_now] += bkl_depth != 1;
-    }
+    CHECK(m->owner == 1, "a partition's lock is given back only while it is held");
+    m->owner = 0;
+    pv_depth--;
 }
 
-/** Begin a call of the entry point `ep`, with the big lock free. */
+/** Begin a read section. */
+uint32_t kvm_srcu_read_lock(struct kvm_vm *vm)
+{
+    (void)vm;
+    srcu_readers++;
+    return 1;
+}
+
+/** End the read section `idx` names. */
+void kvm_srcu_read_unlock(struct kvm_vm *vm, uint32_t idx)
+{
+    (void)vm;
+    CHECK(srcu_readers > 0 && idx == 1, "a read section ends once");
+    srcu_readers--;
+}
+
+/** Wait for the read sections, of which the one thread there is has none; it
+ * holds no lock that a reader could want. */
+void kvm_srcu_synchronize(struct kvm_vm *vm)
+{
+    (void)vm;
+    CHECK(srcu_readers == 0 && pv_depth == 0, "the wait for the readers holds nothing");
+    srcu_waits++;
+}
+
+/** Begin a call of the entry point `ep`, with the partition's lock free. */
 static void ep_begin(int ep)
 {
-    ep_bad[ep] += bkl_depth != 0;
+    ep_bad[ep] += pv_depth != 0;
     ep_now = ep;
-    ep_start = bkl_takes;
+    ep_start = pv_takes;
 }
 
 /** End the call `ep_begin` began: the lock free again, taken at most once. */
 static void ep_end(void)
 {
-    ep_bad[ep_now] += bkl_depth != 0 || bkl_takes - ep_start > 1;
-    ep_takes[ep_now] += bkl_takes - ep_start;
+    ep_bad[ep_now] += pv_depth != 0 || srcu_readers != 0 || pv_takes - ep_start > 1;
+    ep_takes[ep_now] += pv_takes - ep_start;
     ep_now = -1;
 }
 
@@ -247,7 +279,9 @@ static uint8_t mem[MEM_BYTES];
 int kvm_guest_phys_rw(struct kvm_vcpu *v, uint64_t gpa, void *buf, uint32_t n, int write)
 {
     (void)v;
-    ep_work();
+    if (ep_now == EP_PREPARE) {
+        ep_bad[ep_now] += pv_depth != 1; /* it writes the TSC page alone */
+    }
     if (gpa >= MEM_BYTES || n > MEM_BYTES - gpa) {
         return 1;
     }
@@ -279,7 +313,6 @@ void kvm_queue_exception(struct kvm_vcpu *v, uint8_t nr, int has_error, uint32_t
     (void)v;
     (void)has_error;
     (void)error;
-    ep_work();
     if (nr == 6) {
         ud_queued++;
     }
@@ -287,7 +320,6 @@ void kvm_queue_exception(struct kvm_vcpu *v, uint8_t nr, int has_error, uint32_t
 
 void kvm_emul_skip(struct kvm_vcpu *v, uint32_t len)
 {
-    ep_work();
     v->regs.rip += len;
 }
 
@@ -312,13 +344,11 @@ void kvm_vcpu_fpu_sync(struct kvm_vcpu *v)
 
 void kvm_vcpu_kick(struct kvm_vcpu *v, uint32_t request)
 {
-    ep_work();
     v->requests |= request;
 }
 
 int kvm_vcpu_test_clear(struct kvm_vcpu *v, uint32_t request)
 {
-    ep_work();
     int set = (v->requests & request) != 0;
 
     v->requests &= ~request;
@@ -339,7 +369,6 @@ static uint64_t apic_value;
 
 int kvm_lapic_set_irq(struct kvm_vcpu *v, uint32_t vector)
 {
-    ep_work();
     if (no_apic) {
         return -1;
     }
@@ -351,7 +380,6 @@ int kvm_lapic_set_irq(struct kvm_vcpu *v, uint32_t vector)
 int kvm_lapic_hv_msr(struct kvm_vcpu *v, uint32_t reg, int write, uint64_t *value)
 {
     (void)v;
-    ep_work();
     apic_reg = reg;
     apic_write = write;
     if (write) {
@@ -392,19 +420,32 @@ struct eventfd *eventfd_get(int fd, int32_t *err)
     return &evs[fd];
 }
 
+/* The waits for the readers (`srcu_waits`) before the last put. */
+static int put_waits;
+
 void eventfd_put(struct eventfd *ev)
 {
+    put_waits = srcu_waits;
     ev->refs--;
 }
 
 void eventfd_signal(struct eventfd *ev)
 {
-    ep_work();
+    bare_signals += srcu_readers != 1;
     ev->signals++;
 }
 
 /* The entry points, each called through a wrapper of the records above;
  * the names below stand for the wrappers in the rows. */
+
+/** Say that the kvmclock moved, as pvclock.c does, and have `v` look, as
+ * KVM_RUN's KVM_REQ_CLOCK_UPDATE does. */
+static void clock_moved(struct kvm_vcpu *v)
+{
+    v->vm->hv_clock_moved = 1;
+    kvm_hv_clock_update(v);
+    CHECK(!v->vm->hv_clock_moved, "the look takes the clock's move");
+}
 
 /** `kvm_hv_msr`, recorded as EP_MSR. */
 static int msr_entry(struct kvm_vcpu *v, uint32_t index, int write, uint64_t *value, int host)
@@ -726,14 +767,14 @@ static void tsc_master_rows(struct kvm_vcpu *v)
     int r;
 
     master_on = 0;
-    kvm_hv_clock_changed(&vm);
-    CHECK(kvm_hv_prepare(v) == 0 && h->tsc_status == TSC_BROKEN && mem32(0x4000) == 0,
+    clock_moved(v);
+    CHECK(h->tsc_status == TSC_BROKEN && mem32(0x4000) == 0,
           "without the master clock the page is left at sequence 0, as Linux's");
     CHECK(rd(v, HV_MSR_TIME_REF_COUNT, 0, &r) == (mono_ns + 123456789u) / 100u,
           "and the counter is the kvmclock's");
     master_on = 1;
-    kvm_hv_clock_changed(&vm);
-    CHECK(h->tsc_status == TSC_BROKEN && kvm_hv_prepare(v) == 0 && mem32(0x4000) == 0,
+    clock_moved(v);
+    CHECK(h->tsc_status == TSC_BROKEN && mem32(0x4000) == 0,
           "the master clock back leaves the page broken, as Linux's");
     CHECK(wr(v, HV_MSR_REFERENCE_TSC, 0x4001, 0) == 0 && kvm_hv_prepare(v) == 0 &&
               h->tsc_status == TSC_SET && mem32(0x4000) == 1,
@@ -770,17 +811,18 @@ static void tsc_rows(struct kvm_vcpu *v)
     CHECK(ref + 2u >= want && ref <= want + 1u &&
               ref == mul_hi(guest_tsc(v), scale) + mem64(0x4010),
           "the counter follows the TSC page a second later");
-    kvm_hv_clock_changed(&vm);
-    CHECK(h->tsc_status == TSC_HOST_CHANGED && kvm_hv_prepare(v) == 0 && mem32(0x4000) == 2,
+    vm.hv_clock_moved = 1;
+    CHECK(kvm_hv_prepare(v) == 0 && h->tsc_status == TSC_SET && !vm.hv_clock_moved &&
+              mem32(0x4000) == 2,
           "a change of the clock writes the page again, sequence 2");
     tsc_master_rows(v);
     k_memset(mem + 0x4000, 0xFF, 4);
-    kvm_hv_clock_changed(&vm);
-    kvm_hv_prepare(v);
+    clock_moved(v);
     CHECK(mem32(0x4000) == 1, "the sequence skips 0xFFFFFFFF and 0");
     wr(v, HV_MSR_TSC_EMULATION_CTL, 1, 0);
-    kvm_hv_clock_changed(&vm);
-    CHECK(h->tsc_status == TSC_SET, "no rewrite while the guest emulates the TSC");
+    clock_moved(v);
+    CHECK(h->tsc_status == TSC_SET && mem32(0x4000) == 1,
+          "no rewrite while the guest emulates the TSC");
     wr(v, HV_MSR_TSC_EMULATION_CTL, 0, 0);
     CHECK(wr(v, HV_MSR_REFERENCE_TSC, 0x20001, 0) == 0 && kvm_hv_prepare(v) == 0 &&
               h->tsc_status == TSC_BROKEN,
@@ -1276,7 +1318,10 @@ static void event_rows(struct kvm_vcpu *v)
           "HvSignalEvent with a rep");
     ef.flags = KVM_HYPERV_EVENTFD_DEASSIGN;
     ef.conn_id = 7;
-    CHECK(kvm_hv_eventfd(&vm, (uintptr_t)&ef) == 0 && evs[1].refs == 0, "connection 7 deassigned");
+    srcu_waits = 0;
+    CHECK(kvm_hv_eventfd(&vm, (uintptr_t)&ef) == 0 && evs[1].refs == 0 && srcu_waits == 1 &&
+              put_waits == 1,
+          "connection 7 deassigned, its eventfd dropped after the wait for the readers");
 }
 
 /** The extended and debug hypercalls on `v`, then each hypercall denied
@@ -1596,16 +1641,14 @@ int main(void)
     hcall_rows();
     ipi_rows();
     flush_rows();
-    CHECK(ep_takes[EP_MSR] && ep_work_runs[EP_MSR] && !ep_bad[EP_MSR],
-          "kvm_hv_msr takes the big lock once around its state and gives it back");
-    CHECK(ep_takes[EP_HCALL] && ep_work_runs[EP_HCALL] && !ep_bad[EP_HCALL],
-          "kvm_hv_hypercall takes the big lock once around its state and gives it back");
-    CHECK(ep_takes[EP_COMPLETE] && ep_work_runs[EP_COMPLETE] && !ep_bad[EP_COMPLETE],
-          "kvm_hv_complete takes the big lock once around its state and gives it back");
-    CHECK(ep_takes[EP_PREPARE] && ep_work_runs[EP_PREPARE] && !ep_bad[EP_PREPARE],
-          "kvm_hv_prepare takes the big lock once around its state and gives it back");
-    CHECK(ep_takes[EP_STIMERS] && ep_work_runs[EP_STIMERS] && !ep_bad[EP_STIMERS],
-          "kvm_hv_stimers takes the big lock once around its state and gives it back");
+    CHECK(ep_takes[EP_MSR] && !ep_bad[EP_MSR],
+          "kvm_hv_msr takes the partition's lock at most once and gives it back");
+    CHECK(ep_takes[EP_PREPARE] && !ep_bad[EP_PREPARE],
+          "kvm_hv_prepare writes the TSC page under the partition's lock, taken at most once");
+    CHECK(!ep_takes[EP_HCALL] && !ep_bad[EP_HCALL], "kvm_hv_hypercall takes no lock");
+    CHECK(!ep_takes[EP_COMPLETE] && !ep_bad[EP_COMPLETE], "kvm_hv_complete takes no lock");
+    CHECK(!ep_takes[EP_STIMERS] && !ep_bad[EP_STIMERS], "kvm_hv_stimers takes no lock");
+    CHECK(!bare_signals, "a connection's eventfd is signalled inside a read section");
     printf("kvm-hyperv-hosttest: result: %s: %d failures\n", failures ? "fail" : "pass", failures);
     return failures ? 1 : 0;
 }

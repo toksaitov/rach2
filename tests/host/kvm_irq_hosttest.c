@@ -4,7 +4,7 @@
  * kernel's eventfd, ioeventfds, the PIC, IOAPIC and PIT.
  * --irqchip-only runs the full-controller rows alone.
  *
- * host-deps: tests/host/compat/spinlock_host.c
+ * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/mutex_none.c
  * host-deps: tests/host/compat/kvm_xen_none.c
  * host-cflags: -DRACH2_HOST_X86_64 -DRACH2_HOST_CPU
  *
@@ -357,6 +357,22 @@ static struct kvm_vcpu *poll_vcpu;
 static uint64_t wait_wake_ns, poll_event_ns, relaxes, blocking_seen;
 static int poll_crowd, event_before_wait;
 
+/* The hook whose hangup another processor's close is about to run, or NULL. */
+static struct eventfd_hook *hangup_due;
+static void irqfd_hangup(struct eventfd_hook *h);
+
+/** Let the other processors run while this one waits for them: the close's
+ * hangup. */
+void smp_service(void)
+{
+    struct eventfd_hook *h = hangup_due;
+
+    hangup_due = NULL;
+    if (h) {
+        irqfd_hangup(h);
+    }
+}
+
 /** The poll's pause, which moves the model's clock on. */
 void arch_relax(void)
 {
@@ -632,6 +648,7 @@ static void vm_make(int full)
         CHECK(kvm_lapic_create(v) == 0, "a vCPU's local APIC");
         vm.vcpus[i] = v;
         vm.nr_vcpus++;
+        vm.nr_created++;
         vcpu[i] = v;
     }
 }
@@ -1737,7 +1754,6 @@ static void irqfd_rows(void)
 {
     struct kvm_irqfd a;
     struct eventfd *ev;
-    struct irqfd *f;
     int before = live;
 
     rt.h.nr = 1;
@@ -1780,13 +1796,14 @@ static void irqfd_rows(void)
 
     ev = efd_open(&efd_entry);
     kvm_irq_ioctl(&vm, KVM_IRQFD, (uintptr_t)&a);
-    f = irq_of(&vm)->irqfds;
-    /* A close that detached the hooks, its hangup of this one yet to run
-     * after another hangup slept. */
+    /* A close that detached the hooks, its hangup of this one yet to run on
+     * another processor. */
+    hangup_due = &irq_of(&vm)->irqfds->hook;
     ev->closed = 1;
     ev->hooks = NULL;
     kvm_irq_free(&vm);
-    CHECK(f->vm == NULL && ev->refs == 2, "the VM's end leaves a detached irqfd to its hangup");
+    CHECK(!hangup_due && ev->refs == 1,
+          "the VM's end waits for the hangup of a detached irqfd, then lets go of its eventfd");
     {
         struct kvm_enable_cap cap;
 
@@ -1794,14 +1811,14 @@ static void irqfd_rows(void)
         cap.args[0] = 24;
         vm.irqchip = KVM_IRQCHIP_NONE;
         vm.nr_vcpus = 0;
+        vm.nr_created = 0;
         kvm_irq_enable_split(&vm, &cap);
         vm.nr_vcpus = NVCPU;
+        vm.nr_created = NVCPU;
     }
     before = live;
-    irqfd_hangup(&f->hook);
-    CHECK(ev->refs == 1, "whose hangup lets go of the eventfd");
     eventfd_close(&efd_entry);
-    CHECK(live == before - 2, "the hangup frees the detached irqfd");
+    CHECK(live == before - 1, "the close frees the eventfd, which the irqfd held no more");
 }
 
 /* The ioeventfd ioeventfd_rows asks for. */
@@ -2444,7 +2461,7 @@ static void full_irqchip_rows(void)
           "PIT creation needs the full controller");
     CHECK(kvm_irq_ioctl(&empty, KVM_GET_IRQCHIP, (uintptr_t)&chip) == -ENXIO,
           "state ioctls need the full controller");
-    empty.nr_vcpus = 1;
+    empty.nr_created = 1;
     CHECK(kvm_irq_ioctl(&empty, KVM_CREATE_IRQCHIP, 0) == -EINVAL,
           "the full controller must precede the vCPUs");
     vm_make(1);

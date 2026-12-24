@@ -78,15 +78,15 @@ struct kvm_irq_row {
 struct fd_entry;
 
 /** The VM `e` is a descriptor of, with a reference the caller drops by
- * `kvm_vm_irq_done`, or NULL for any other descriptor. Under the big
- * lock. */
+ * `kvm_vm_irq_done`, or NULL for any other descriptor. The caller holds the
+ * descriptor. */
 void *kvm_vm_irq_hold(const struct fd_entry *e);
 
 /** Fill `row` with the first row with a nonzero count of the VM `vm` at or
  * after the position `*pos`, 0 at the start, the pins first, then each
  * vCPU's vectors in order, and move `*pos` past it, so that a walk that
  * sleeps between rows resumes where it stopped and prints no row twice. 1,
- * or 0 past the last. Under the big lock. */
+ * or 0 past the last. */
 int kvm_vm_irq_row(void *vm, uint32_t *pos, struct kvm_irq_row *row);
 
 /** Drop the reference `kvm_vm_irq_hold` took. */

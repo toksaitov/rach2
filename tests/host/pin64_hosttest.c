@@ -10,6 +10,7 @@
  * host-deps: tests/host/compat/mmap_lock_host.c tests/host/compat/atomic_host.c
  * host-deps: tests/host/compat/commit_none.c tests/host/compat/swap_none.c
  * host-deps: tests/host/compat/space_walk_host.c
+ * host-deps: tests/host/compat/relax_none.c tests/host/compat/kirq_on.c
  * host-deps: tests/host/compat/mutex_none.c
  * host-cflags: -DRACH2_HOST_X86_64
  *

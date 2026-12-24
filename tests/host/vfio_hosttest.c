@@ -8,7 +8,7 @@
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kstd.c
  * host-deps: rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/atomic_host.c tests/host/compat/fiber_host.c
- * host-deps: tests/host/compat/bkl_none.c
+ * host-deps: tests/host/compat/work_host.c tests/host/compat/spinlock_host.c
  * host-deps: tests/host/compat/bind_host.c
  * host-cflags: -DRACH2_HOST_X86_64
  *
@@ -49,6 +49,7 @@
 #include "proc/percpu.h"
 #include "proc/process.h"
 #include "compat/fiber_host.h"
+#include "compat/work_host.h"
 
 extern int printf(const char *format, ...);
 
@@ -829,7 +830,6 @@ struct eventfd {
 };
 static struct eventfd evs[8]; /* descriptors 100 to 107, and 1100 to 1107 */
 static int in_eventfd_hook;
-static int irq_wakes;
 
 /** The eventfd of descriptor `fd`; 1100 to 1107 name the same eventfds as
  * 100 to 107, so that a row sees a descriptor above a byte read whole. */
@@ -1182,12 +1182,19 @@ int vm_device_map(vma_t *vma, const struct vm_device_ops *ops, void *obj, uint32
     return 0;
 }
 
-void paging_zap_device(const void *obj, uint32_t pgoff, uint32_t count)
+/** Count a zap of the device's own list of spaces. */
+void paging_zap_spaces(struct vm_spaces *s, const void *obj, uint32_t pgoff, uint32_t count)
 {
-    (void)obj;
+    CHECK(s == &((const struct vfio_device *)obj)->spaces, "a zap walks the device's own spaces");
     zap_pgoff = pgoff;
     zap_count = count;
     zaps++;
+}
+
+/** Nothing: the model's list of spaces has no array. */
+void paging_spaces_free(struct vm_spaces *s)
+{
+    (void)s;
 }
 
 static fd_entry_t fds[64];
@@ -1216,14 +1223,22 @@ void vfio_hw_msleep(unsigned int ms)
     }
 }
 
-int vfio_hw_irq_start(void)
+/** The interrupt flag, which nothing here reads. */
+uint32_t kirq_save(void)
 {
-    return 0;
+    return 1;
 }
 
-void vfio_hw_irq_wake(void)
+/** Nothing, as `kirq_save`. */
+void kirq_restore(uint32_t flags)
 {
-    irq_wakes++;
+    (void)flags;
+}
+
+/** The works' clock, which stands still: VFIO queues none with a time. */
+uint64_t rtc_ticks_now(void)
+{
+    return 0;
 }
 
 void mutex_init_key(struct mutex *m, const char *name, const struct lockdep_key *key)
@@ -1240,7 +1255,7 @@ void mutex_lock(struct mutex *m)
 
     while (m->owner != 0) {
         if (m->owner == owner || fiber_running() < 0) {
-            CHECK(0, "the caller can wait for the device lock");
+            CHECK(0, "the caller can wait for the mutex");
             return;
         }
         fiber_yield();
@@ -1250,8 +1265,51 @@ void mutex_lock(struct mutex *m)
 
 void mutex_unlock(struct mutex *m)
 {
-    CHECK(m->owner == (uintptr_t)(fiber_running() + 2), "the caller holds the device lock");
+    CHECK(m->owner == (uintptr_t)(fiber_running() + 2), "the caller holds the mutex");
     m->owner = 0;
+}
+
+void rwsem_init_key(struct rwsem *s, const char *name, const struct lockdep_key *key)
+{
+    (void)name;
+    (void)key;
+    s->state = 0;
+}
+
+/** Wait until `s` has none of the holds in `mask`, as `mutex_lock` waits. */
+static void rwsem_wait(struct rwsem *s, unsigned int mask)
+{
+    while (s->state & mask) {
+        if (fiber_running() < 0) {
+            CHECK(0, "the caller can wait for the BARs' lock");
+            return;
+        }
+        fiber_yield();
+    }
+}
+
+void down_read(struct rwsem *s)
+{
+    rwsem_wait(s, RWSEM_WRITER);
+    s->state++;
+}
+
+void up_read(struct rwsem *s)
+{
+    CHECK((s->state & RWSEM_READERS) != 0, "a reader's hold of the BARs' lock ends once");
+    s->state--;
+}
+
+void down_write(struct rwsem *s)
+{
+    rwsem_wait(s, RWSEM_WRITER | RWSEM_READERS);
+    s->state = RWSEM_WRITER;
+}
+
+void up_write(struct rwsem *s)
+{
+    CHECK(s->state == RWSEM_WRITER, "a writer's hold of the BARs' lock ends once");
+    s->state = 0;
 }
 
 struct mm *vfio_hw_mm(void)
@@ -1430,7 +1488,7 @@ static void group_rows(void)
     groups = child(sysfs_anchor(SYSFS_KERNEL, 0), "iommu_groups");
     g0 = child(groups, "0");
     CHECK(strcmp(show(child(g0, "type"), buf, sizeof(buf)), "identity\n") == 0, "type");
-    CHECK(snodes[child(g0, "type")].attr->mode == 0644u, "type is 0644, as Linux's");
+    CHECK((snodes[child(g0, "type")].attr->mode & 0777u) == 0644u, "type is 0644, as Linux's");
     CHECK(store(child(g0, "type"), "identity\n") == 9 && store(child(g0, "type"), "auto") == 4,
           "a group with no driver takes identity and auto, which keep its domain");
     CHECK(store(child(g0, "type"), "DMA") == -EINVAL &&
@@ -1523,27 +1581,19 @@ static void binding_rows(void)
 static int container, group0, device;
 
 static struct vfio_iommu_type1_dma_map raced = {sizeof(raced), 1, 0x400000, 0x400000, 0x1000};
-static int32_t raced_r; /* map_same_iova's result */
-static int32_t unset_r; /* unset_last_group's result */
-static int unset_reaps; /* reaps when unset_last_group returned */
+static int32_t raced_r[2]; /* each caller's result of `map_raced` */
+static int32_t unset_r;    /* `unset_last_group`'s */
 
-/** Another thread's MAP_DMA of `raced`'s IOVA while a pin sleeps. Linux's
- * vfio_dma_do_map holds iommu->lock from its overlap check through its pin
- * (vfio_iommu_type1.c:1572, :1589, :1655), so there the second map waits;
- * Rach2's pin sleeps without the big kernel lock, so MAP_DMA checks again. */
-static void map_same_iova(void)
+/** MAP_DMA of `raced`, whose IOVA the other caller asks for too. */
+static void map_raced(void)
 {
-    raced_r = ioc(container, VFIO_IOMMU_MAP_DMA, (uintptr_t)&raced);
+    raced_r[fiber_running()] = ioc(container, VFIO_IOMMU_MAP_DMA, (uintptr_t)&raced);
 }
 
-/** Another thread's UNSET_CONTAINER of the last group while a pin sleeps.
- * Linux's detach waits for the map on iommu->lock (vfio_iommu_type1.c:2464),
- * and the unpin of every mapping follows (:2508); here MAP_DMA finds the
- * driver gone after its pin. */
+/** UNSET_CONTAINER of the last group. */
 static void unset_last_group(void)
 {
     unset_r = ioc(group0, VFIO_GROUP_UNSET_CONTAINER, 0);
-    unset_reaps = reaps;
 }
 
 /** The container and group ioctls up to SET_IOMMU. */
@@ -1626,7 +1676,6 @@ static void dma_rows(void)
     int32_t fd = container;
 
     pin_gap = 2;
-    reaps = 0;
     CHECK(ioc(container, VFIO_IOMMU_MAP_DMA, (uintptr_t)&map) == 0 && nmaps == 2 &&
               maps[0].iova == 0x100000 && maps[0].size == 0x2000 &&
               maps[0].phys == 0x200010000ull && maps[1].iova == 0x102000 &&
@@ -1650,6 +1699,7 @@ static void dma_rows(void)
           "v2 refuses to split a mapping");
     um.iova = 0x100000;
     um.size = 0x4000;
+    reaps = 0;
     CHECK(ioc(container, VFIO_IOMMU_UNMAP_DMA, (uintptr_t)&um) == 0 && um.size == 0x4000 &&
               unmaps == 1 && pins == 0 && reaps == 1 && reap_pins == 0,
           "UNMAP_DMA removes the mapping, unpins it, and then releases the pin's files");
@@ -1671,21 +1721,27 @@ static void dma_rows(void)
           "a group that is not viable is refused");
 }
 
-/** A MAP_DMA of the IOVA that another thread maps while the pin sleeps. */
+/** Two callers' MAP_DMA of one IOVA, the first one's pin asleep: the second
+ * waits for the container's lock, as on Linux, whose vfio_dma_do_map holds
+ * iommu->lock from its overlap check through its pin
+ * (vfio_iommu_type1.c:1572, :1589, :1655), and then finds the IOVA mapped. */
 static void dma_race_rows(void)
 {
     struct vfio_iommu_type1_dma_unmap um = {sizeof(um), VFIO_DMA_UNMAP_FLAG_ALL, 0, 0};
     struct vfio_container *c = (struct vfio_container *)fds[container].priv;
 
     reaps = 0;
-    pin_hook = map_same_iova;
-    CHECK(ioc(container, VFIO_IOMMU_MAP_DMA, (uintptr_t)&raced) == -EEXIST && raced_r == 0 &&
-              c->ndma == 1 && pins == 1 && reaps == 1,
-          "a MAP_DMA whose pin slept checks the IOVA again and fails, as Linux's checks it "
-          "under the lock its pin holds");
+    pin_hook = fiber_yield;
+    raced_r[0] = raced_r[1] = 1;
+    CHECK(fiber_start(0, map_raced) == 0 && pins == 1, "a MAP_DMA's pin sleeps");
+    CHECK(fiber_start(1, map_raced) == 0 && raced_r[1] == 1 && pins == 1,
+          "another of the same IOVA waits for it, with nothing pinned");
+    CHECK(fiber_resume(0) == 1 && raced_r[0] == 0 && c->ndma == 1, "the first is made");
+    CHECK(fiber_resume(1) == 1 && raced_r[1] == -EEXIST && c->ndma == 1 && pins == 1,
+          "the second then finds the IOVA mapped");
     CHECK(ioc(container, VFIO_IOMMU_UNMAP_DMA, (uintptr_t)&um) == 0 && um.size == 0x1000 &&
               pins == 0 && c->ndma == 0,
-          "the map made meanwhile stays until its unmap");
+          "the first stays until its unmap");
 }
 
 /* ---- the device ---- */
@@ -2091,7 +2147,7 @@ static void intx_owner_rows(void)
     CHECK(pwrite_at(device, cmd, &w, 2) == 2 && (m->cfg[5] & 0x04) && evs[0].count == 6,
           "the owner's Interrupt Disable keeps the line masked");
     eventfd_signal(&evs[1]);
-    vfio_irq_work();
+    works_pass();
     CHECK((m->cfg[5] & 0x04) && evs[0].count == 6,
           "an unmask while it is set keeps the mask and signals nothing");
     CHECK(set_irqs(device, NONE_TRIGGER, 0, 0, 1, NULL) == 0 && evs[0].count == 6,
@@ -2101,7 +2157,7 @@ static void intx_owner_rows(void)
           "clearing it while the line is asserted keeps the mask and signals again");
     m->cfg[6] &= (uint8_t)~0x08;
     eventfd_signal(&evs[1]);
-    vfio_irq_work();
+    works_pass();
     CHECK((m->cfg[5] & 0x04) == 0, "and the owner's unmask then lifts the mask");
     w = 0x0406;
     (void)pwrite_at(device, cmd, &w, 2);
@@ -2116,7 +2172,7 @@ static void intx_rows(void)
     int32_t fd = 100, un = 1101;
     struct fn *m = &fns[1];
     uint16_t w = 0x0006;
-    int wakes = irq_wakes;
+    const struct vfio_device *d = vdev("0000:00:02.0");
 
     (void)pwrite_at(device, (7ull << 40) + 4, &w, 2); /* the owner's INTx on */
     CHECK(set_irqs(device, EVENTFD_TRIGGER, 5, 0, 1, &fd) == -EINVAL, "no sixth kind");
@@ -2159,15 +2215,14 @@ static void intx_rows(void)
     raise(IRQ_VECTOR(11));
     eventfd_signal(&evs[1]);
     eventfd_signal(&evs[1]);
-    CHECK((m->cfg[5] & 0x04) && evs[0].count == 3 && evs[1].count == 0 && vfio_irq_pending(NULL) &&
-              irq_wakes == wakes + 1,
+    CHECK((m->cfg[5] & 0x04) && evs[0].count == 3 && evs[1].count == 0 && d->unmask_pending,
           "an asserted line's unmask requests coalesce before delivery");
-    vfio_irq_work();
+    works_pass();
     CHECK((m->cfg[5] & 0x04) && evs[0].count == 4 && evs[1].count == 0,
           "the worker keeps the asserted line masked and signals again");
     m->cfg[6] &= (uint8_t)~0x08;
     eventfd_signal(&evs[1]);
-    vfio_irq_work();
+    works_pass();
     CHECK((m->cfg[5] & 0x04) == 0 && evs[1].count == 0, "the worker unmasks the idle line");
     CHECK(set_irqs(device, NONE_TRIGGER, 0, 0, 1, NULL) == 0 && evs[0].count == 5,
           "a trigger without data signals the eventfd");
@@ -2175,11 +2230,13 @@ static void intx_rows(void)
     CHECK(set_irqs(device, EVENTFD_TRIGGER, VFIO_PCI_MSI_IRQ_INDEX, 0, 1, &fd) == -EINVAL,
           "MSI while the line is on is refused");
     eventfd_signal(&evs[1]);
-    CHECK(vfio_irq_pending(NULL), "an unmask is queued before the line is turned off");
+    CHECK(d->unmask_pending, "an unmask is queued before the line is turned off");
     CHECK(set_irqs(device, NONE_TRIGGER, 0, 0, 0, NULL) == 0 && evs[0].refs == 0 &&
               evs[1].refs == 0 && (m->cfg[5] & 0x04),
           "no data and no count turns the line off");
-    CHECK(!vfio_irq_pending(NULL), "turning the line off clears pending work");
+    CHECK(!d->unmask_pending, "turning the line off clears the unmask");
+    works_pass();
+    CHECK((m->cfg[5] & 0x04) && evs[0].count == 7, "whose work then finds nothing to do");
 }
 
 /** MSI, and VFIO_DEVICE_RESET with it on. */
@@ -2347,7 +2404,6 @@ static void msix_rows(void)
  * and container after it. */
 static void release_rows(void)
 {
-    struct vfio_iommu_type1_dma_map map = {sizeof(map), 3, 0x10000, 0x100000, 0x4000};
     struct vfio_device *d = vdev("0000:00:02.0");
     int32_t fd = 1106;
     uint16_t d3 = 0x0003; /* the power state D3hot */
@@ -2364,22 +2420,27 @@ static void release_rows(void)
     CHECK(ioc(group0, VFIO_GROUP_UNSET_CONTAINER, 0) == -EBUSY,
           "the group stays in its container while the device is held");
     mapped_ops->put(d);
+    CHECK(d->refs == 1 && fns[1].resets == 2,
+          "the mapping's last reference is left to a work, since an unmap holds its space's lock");
+    works_pass();
     CHECK(d->refs == 0 && fns[1].resets == 3 && fns[1].cfg[0x0C] == 0 && evs[6].refs == 0,
           "the last reference resets the device and puts its state back");
     CHECK((fns[1].cfg[0xD4] & 3) == 0 && get32(fns[1].cfg + 0x18) == 0xE0000004u,
           "in D0 first, as Linux's vfio_pci_core_disable");
     reaps = 0;
-    pin_hook = unset_last_group;
-    CHECK(ioc(container, VFIO_IOMMU_MAP_DMA, (uintptr_t)&map) == -EINVAL && unset_r == 0 &&
-              pins == 0,
-          "a MAP_DMA whose pin slept past the last group's going out fails and unpins");
-    CHECK(detaches == 3 && domains == 0, "the last group out releases the driver and its domain");
-    CHECK(unset_reaps == 1 && reaps == 2 && reap_pins == 0,
-          "the detach and the failed map each release the pins' files at their end");
+    pin_hook = fiber_yield;
+    unset_r = 1;
+    CHECK(fiber_start(0, map_raced) == 0 && fiber_start(1, unset_last_group) == 0 && unset_r == 1 &&
+              domains == 1,
+          "the last group's going out waits for a MAP_DMA whose pin sleeps");
+    CHECK(fiber_resume(0) == 1 && raced_r[0] == 0 && pins == 1, "the mapping is made");
+    CHECK(fiber_resume(1) == 1 && unset_r == 0 && pins == 0 && detaches == 3 && domains == 0,
+          "the last group out then releases the driver, its domain and the mapping");
+    CHECK(reaps == 1 && reap_pins == 0, "and the pin's files at its end");
+    CHECK(ioc(container, VFIO_IOMMU_MAP_DMA, (uintptr_t)&raced) == -EINVAL && pins == 0,
+          "a MAP_DMA after it finds no driver");
     closefd(group0);
-    reaps = 0;
     closefd(container);
-    CHECK(reaps == 1, "the container's close releases the pins' files at its end");
     CHECK(slept != 0, "the resets waited through VFIO's sleep");
 }
 

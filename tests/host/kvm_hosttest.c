@@ -244,6 +244,16 @@ int fd_alloc(fd_table_t *t)
     return -EMFILE;
 }
 
+int fd_free(fd_table_t *t, int fd)
+{
+    (void)t;
+    if (fd < 0 || fd >= 64 || !reserved[fd]) {
+        return -1;
+    }
+    reserved[fd] = 0;
+    return 0;
+}
+
 /* The node registered, and the model's holds of the address spaces. */
 static struct devfs_node *registered;
 static int holds;
@@ -524,15 +534,9 @@ static void clock_pass(uint64_t ns)
  * lock, as the system call layer calls an unlocked file's operations. */
 static int bkl_depth, irq_on = 1, kicked = -1, sig_pending;
 
-/* The TSC cycles the next take of the big lock waits, as another holder
- * would make it wait. */
-static uint64_t bkl_wait;
-
-/** Take the big lock: one level deeper, after `bkl_wait` cycles. */
+/** Take the big lock: one level deeper. */
 void bkl_enter(void)
 {
-    tsc += bkl_wait;
-    bkl_wait = 0;
     bkl_depth++;
 }
 
@@ -4787,8 +4791,8 @@ static void selftest_rows(void)
  * fit or its headings are not those of the backend named `backend`. */
 static const char *exit_stats(char *buf, int32_t cap, const char *backend)
 {
-    static const char columns[] = "code exits kernel user wait_cycles handle_cycles "
-                                  "prepare_cycles entry_cycles run_cycles exit_cycles fast name\n";
+    static const char columns[] = "code exits kernel user handle_cycles prepare_cycles "
+                                  "entry_cycles run_cycles exit_cycles fast name\n";
     int32_t n = exitstat_ops_kept->show(exitstat_data_kept, buf, (uint32_t)cap - 1u);
     char *p;
     unsigned long len = 0;
@@ -4823,15 +4827,11 @@ static int32_t exit_stats_write(const char *text)
 }
 
 /** Count `x`'s exit, by `x->hw_exit`, closing the account before it at
- * `entry` and opening its own at `left`, whose handling then waits for the
- * big lock through kvm_bkl_enter until `held`. */
-static void exit_with_wait(struct kvm_vcpu *x, uint64_t entry, uint64_t left, uint64_t held)
+ * `entry` and opening its own at `left`, which the clock then reads. */
+static void exit_counted(struct kvm_vcpu *x, uint64_t entry, uint64_t left)
 {
     kvm_exitstat_exit(x, entry, left);
     tsc = left;
-    bkl_wait = held - left;
-    kvm_bkl_enter(x);
-    bkl_exit();
 }
 
 /** kvm/exit_stats on its own: the refused writes, the clear, VMX's rows,
@@ -4858,27 +4858,26 @@ static void exitstat_alone_rows(void)
     x.xs_row = -1;
     host_cpu = 0;
     x.hw_exit = 30;
-    exit_with_wait(&x, 100, 200, 250);
+    exit_counted(&x, 100, 200);
     host_cpu = 1;
     x.hw_exit = 0x80000021u;
-    exit_with_wait(&x, 400, 500, 520);
+    exit_counted(&x, 400, 500);
     x.hw_exit = 0x1234;
-    exit_with_wait(&x, 600, 700, 710);
+    exit_counted(&x, 600, 700);
     tsc = 1000;
     kvm_exitstat_done(&x);
     tsc = 2000;
     kvm_exitstat_done(&x);
     t = exit_stats(buf, sizeof(buf), "vmx");
-    CHECK(t && strcmp(t, "0x1e 1 1 0 50 150 0 0 0 0 0 IO_INSTRUCTION\n"
-                         "0x0 1 0 1 10 290 0 0 0 0 0 other\n"
-                         "0x80000000 1 1 0 20 80 0 0 0 0 0 FAILED_VMENTRY\n") == 0,
-          "VMX's rows: each exit's wait for the big lock, its handling to the next entry or to "
-          "KVM_RUN's "
-          "return, a failed entry under bit 31 and a reason past the table in other, "
-          "summed over the processors that opened and closed the accounts");
+    CHECK(t && strcmp(t, "0x1e 1 1 0 200 0 0 0 0 0 IO_INSTRUCTION\n"
+                         "0x0 1 0 1 300 0 0 0 0 0 other\n"
+                         "0x80000000 1 1 0 100 0 0 0 0 0 FAILED_VMENTRY\n") == 0,
+          "VMX's rows: each exit's handling to the next entry or to KVM_RUN's return, a failed "
+          "entry under bit 31 and a reason past the table in other, summed over the processors "
+          "that opened and closed the accounts");
     host_cpu = 2;
     x.hw_exit = 10;
-    exit_with_wait(&x, 3000, 3100, 3200);
+    exit_counted(&x, 3000, 3100);
     CHECK(x.xs_row == -1, "an exit on a processor with no rows opens no account");
     CHECK(exit_stats_write("0") == 1, "a write of 0 without a newline");
     t = exit_stats(buf, sizeof(buf), "vmx");
@@ -4887,25 +4886,25 @@ static void exitstat_alone_rows(void)
     kvm_backend = &kvm_svm;
     host_cpu = 0;
     x.hw_exit = 0x400;
-    exit_with_wait(&x, 0, 10, 15);
+    exit_counted(&x, 0, 10);
     x.hw_exit = 0x403;
-    exit_with_wait(&x, 20, 30, 31);
+    exit_counted(&x, 20, 30);
     x.hw_exit = 0xFFFFFFFFu;
-    exit_with_wait(&x, 40, 50, 52);
+    exit_counted(&x, 40, 50);
     x.hw_exit = 0xB0;
-    exit_with_wait(&x, 60, 70, 73);
+    exit_counted(&x, 60, 70);
     x.hw_exit = 0x410;
-    exit_with_wait(&x, 80, 90, 94);
+    exit_counted(&x, 80, 90);
     x.hw_exit = 0xAF;
-    exit_with_wait(&x, 100, 110, 115);
+    exit_counted(&x, 100, 110);
     tsc = 125;
     kvm_exitstat_done(&x);
     t = exit_stats(buf, sizeof(buf), "svm");
-    CHECK(t && strcmp(t, "0xaf 1 0 1 5 10 0 0 0 0 0 0xaf\n"
-                         "0x400 1 1 0 5 5 0 0 0 0 0 npf\n"
-                         "0x403 1 1 0 1 9 0 0 0 0 0 vmgexit\n"
-                         "0x0 2 2 0 7 13 0 0 0 0 0 other\n"
-                         "0xffffffff 1 1 0 2 8 0 0 0 0 0 invalid_guest_state\n") == 0,
+    CHECK(t && strcmp(t, "0xaf 1 0 1 15 0 0 0 0 0 0xaf\n"
+                         "0x400 1 1 0 10 0 0 0 0 0 npf\n"
+                         "0x403 1 1 0 10 0 0 0 0 0 vmgexit\n"
+                         "0x0 2 2 0 20 0 0 0 0 0 other\n"
+                         "0xffffffff 1 1 0 10 0 0 0 0 0 invalid_guest_state\n") == 0,
           "SVM's rows: a code Linux does not name, NPF and VMGEXIT from 0x400, 0xb0 and "
           "0x410 in other, and a failed entry");
     exit_stats_write("0");
@@ -4919,7 +4918,7 @@ static void exitstat_alone_rows(void)
  * top after an exit to the next entry, counted only for an exit the kernel
  * handled, and the exits the fast path took. The marks of three CPUID
  * exits, the second taken by the fast path, and KVM_RUN's return give the
- * line's eleven numbers. */
+ * line's ten numbers. */
 static void exitstat_part_rows(void)
 {
     static char buf[2048];
@@ -4934,7 +4933,7 @@ static void exitstat_part_rows(void)
     x.hw_exit = 10;
     x.xs_in = 120;
     x.xs_out = 180;
-    exit_with_wait(&x, 100, 200, 250);
+    exit_counted(&x, 100, 200);
     CHECK(x.xs_in == 0 && x.xs_out == 0, "an exit's count takes the backend's marks");
     tsc = 300;
     kvm_exitstat_prepare(&x);
@@ -4943,11 +4942,11 @@ static void exitstat_part_rows(void)
     CHECK(x.xs_prep == 300, "the preparation starts at the loop's first pass after the exit");
     x.xs_in = 420;
     x.xs_out = 470;
-    exit_with_wait(&x, 400, 500, 530);
+    exit_counted(&x, 400, 500);
     kvm_exitstat_fast(&x);
     x.xs_in = 650;
     x.xs_out = 640;
-    exit_with_wait(&x, 600, 700, 710);
+    exit_counted(&x, 600, 700);
     tsc = 750;
     kvm_exitstat_prepare(&x);
     tsc = 800;
@@ -4955,19 +4954,17 @@ static void exitstat_part_rows(void)
     CHECK(x.xs_prep == 0 && x.xs_row == -1,
           "KVM_RUN's return ends the account and its preparation");
     t = exit_stats(buf, sizeof(buf), "vmx");
-    CHECK(t && strcmp(t, "0xa 3 2 1 90 310 100 40 110 50 1 CPUID\n") == 0,
+    CHECK(t && strcmp(t, "0xa 3 2 1 400 100 40 110 50 1 CPUID\n") == 0,
           "CPUID's line: three exits, two handled in the kernel and one that ended KVM_RUN, "
-          "the waits, the handling, the one preparation that ran to an entry, the entry, "
+          "the handling, the one preparation that ran to an entry, the entry, "
           "run and exit of the two runs whose marks are in order, and the one fast exit");
     exit_stats_write("0");
     tsc = tsc_was;
 }
 
 /** kvm/exit_stats's PREPARE, the part of HANDLE from the run loop's first
- * pass after an exit: without a wait for the big lock inside it, which
- * counts in WAIT as HANDLE's does, and 0, never a wrap, for a preparation
- * that ends on a processor whose TSC reads lower than the one where it
- * began. */
+ * pass after an exit: 0, never a wrap, for a preparation that ends on a
+ * processor whose TSC reads lower than the one where it began. */
 static void exitstat_prep_rows(void)
 {
     static char buf[2048];
@@ -4980,28 +4977,24 @@ static void exitstat_prep_rows(void)
     x.xs_row = -1;
     host_cpu = 0;
     x.hw_exit = 10;
-    exit_with_wait(&x, 0, 100, 100);
+    exit_counted(&x, 0, 100);
     tsc = 120;
     kvm_exitstat_prepare(&x);
-    tsc = 130;
-    bkl_wait = 100;
-    kvm_bkl_enter(&x);
-    bkl_exit();
     x.hw_exit = 12;
-    exit_with_wait(&x, 240, 300, 300);
+    exit_counted(&x, 240, 300);
     tsc = 400;
     kvm_exitstat_prepare(&x);
     host_cpu = 1;
     x.hw_exit = 1;
-    exit_with_wait(&x, 350, 360, 360);
+    exit_counted(&x, 350, 360);
     tsc = 370;
     kvm_exitstat_done(&x);
     t = exit_stats(buf, sizeof(buf), "vmx");
-    CHECK(t && strcmp(t, "0x1 1 0 1 0 10 0 0 0 0 0 EXTERNAL_INTERRUPT\n"
-                         "0xa 1 1 0 100 40 20 0 0 0 0 CPUID\n"
-                         "0xc 1 1 0 0 50 0 0 0 0 0 HLT\n") == 0,
-          "PREPARE leaves out a wait inside it, as HANDLE does, and counts 0 for a span "
-          "that ends on a processor whose TSC reads lower");
+    CHECK(t && strcmp(t, "0x1 1 0 1 10 0 0 0 0 0 EXTERNAL_INTERRUPT\n"
+                         "0xa 1 1 0 140 120 0 0 0 0 CPUID\n"
+                         "0xc 1 1 0 50 0 0 0 0 0 HLT\n") == 0,
+          "PREPARE runs from the loop's first pass to the entry, and counts 0 for a span that "
+          "ends on a processor whose TSC reads lower");
     exit_stats_write("0");
     host_cpu = 0;
     tsc = tsc_was;
@@ -5030,8 +5023,8 @@ static void exitstat_run_rows(int fd)
     CHECK(fdio(fd, KVM_RUN, 0) == 0 && run->exit_reason == KVM_EXIT_HLT,
           "an interrupt's exit, then a HLT for the caller");
     t = exit_stats(buf, sizeof(buf), "vmx");
-    CHECK(t && strcmp(t, "0x1 1 1 0 0 0 0 0 0 0 0 EXTERNAL_INTERRUPT\n"
-                         "0xc 1 0 1 0 0 0 0 0 0 0 HLT\n") == 0,
+    CHECK(t && strcmp(t, "0x1 1 1 0 0 0 0 0 0 0 EXTERNAL_INTERRUPT\n"
+                         "0xc 1 0 1 0 0 0 0 0 0 HLT\n") == 0,
           "the interrupt's exit counts in kernel, the HLT's in user");
 
     exit_stats_write("0");
@@ -5045,7 +5038,7 @@ static void exitstat_run_rows(int fd)
               entries_made == 1 && !late_request,
           "a request that comes after the loop's look ends KVM_RUN at the entry");
     t = exit_stats(buf, sizeof(buf), "vmx");
-    CHECK(t && strcmp(t, "0x1 1 0 1 0 0 0 0 0 0 0 EXTERNAL_INTERRUPT\n") == 0,
+    CHECK(t && strcmp(t, "0x1 1 0 1 0 0 0 0 0 0 EXTERNAL_INTERRUPT\n") == 0,
           "and the exit before it counts in user, with no entry after it");
 
     exit_stats_write("0");
@@ -5058,7 +5051,7 @@ static void exitstat_run_rows(int fd)
     CHECK(fdio(fd, KVM_RUN, 0) == -EOPNOTSUPP && entries_made == 2,
           "the backend refuses the entry after an exit the kernel handled");
     t = exit_stats(buf, sizeof(buf), "vmx");
-    CHECK(t && strcmp(t, "0x1 1 0 1 0 0 0 0 0 0 0 EXTERNAL_INTERRUPT\n") == 0,
+    CHECK(t && strcmp(t, "0x1 1 0 1 0 0 0 0 0 0 EXTERNAL_INTERRUPT\n") == 0,
           "and the exit counts in user");
     refuse_at_end = 0;
     exit_stats_write("0");

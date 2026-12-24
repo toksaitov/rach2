@@ -1377,9 +1377,11 @@ int32_t kvm_msr_set_filter(struct kvm_vm *vm, uintptr_t arg)
         filter_free(f);
         return r;
     }
+    mutex_lock(&vm->lock);
     old = (struct msr_filter *)vm->msr_filter;
     k_barrier(); /* the filter whole before a reader can load it */
     vm->msr_filter = f;
+    mutex_unlock(&vm->lock);
     kvm_srcu_synchronize(vm);
     filter_free(old);
     for (i = 0; i < vm->nr_vcpus; i++) {

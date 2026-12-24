@@ -92,7 +92,6 @@ static struct handoff_slot {
 } slots[HANDOFF_DEVICES];
 
 static int sys_dir;       /* /sys/bus/pci/drivers/i915, or 0 */
-static int busy;          /* a release or a bring-up sleeps */
 static int release_event; /* the unplug of `releasing` left its unbind uevent to the release */
 static struct drm_i915_private *releasing; /* the device a release unplugs, or NULL */
 static int stand_in_level;                 /* the level the stand-in backlight was last given */
@@ -568,8 +567,9 @@ static int32_t handoff_bring_up(const pci_device_t *pdev)
 
 /**
  * /sys/bus/pci/drivers/i915/unbind: release the function named. -ENODEV
- * for a name that is none or a function the driver does not have, -EBUSY
- * while another write of the directory sleeps, or the release's error.
+ * for a name that is none or a function the driver does not have, or the
+ * release's error. It runs whole under `pci_rescan_lock`, as every bind and
+ * unbind does, so that no other of the function goes on beside it.
  */
 static int32_t store_unbind(void *obj, int arg, const char *buf, uint32_t len)
 {
@@ -579,15 +579,13 @@ static int32_t store_unbind(void *obj, int arg, const char *buf, uint32_t len)
 
     (void)obj;
     (void)arg;
-    if (bdf_parse(buf, len, &bus, &devfn) != 0 || (slot = slot_of(bus, devfn)) == 0) {
+    if (bdf_parse(buf, len, &bus, &devfn) != 0) {
         return -ENODEV;
     }
-    if (busy) {
-        return -EBUSY;
-    }
-    busy = 1;
-    err = handoff_release(slot->i915);
-    busy = 0;
+    pci_rescan_lock();
+    slot = slot_of(bus, devfn);
+    err = slot ? handoff_release(slot->i915) : -ENODEV;
+    pci_rescan_unlock();
     return err != 0 ? err : (int32_t)len;
 }
 
@@ -595,8 +593,8 @@ static int32_t store_unbind(void *obj, int arg, const char *buf, uint32_t len)
  * /sys/bus/pci/drivers/i915/bind: bring the function named up. -ENODEV for
  * a name that is none, a function that is not there or one whose
  * driver_override names another driver; -EBUSY for one a driver has, this
- * one among them, or while another write of the directory sleeps; else the
- * bring-up's error.
+ * one among them; else the bring-up's error. Under `pci_rescan_lock`, as
+ * `store_unbind`.
  */
 static int32_t store_bind(void *obj, int arg, const char *buf, uint32_t len)
 {
@@ -606,16 +604,18 @@ static int32_t store_bind(void *obj, int arg, const char *buf, uint32_t len)
 
     (void)obj;
     (void)arg;
-    if (bdf_parse(buf, len, &bus, &devfn) != 0 || !function_find(bus, devfn, &pdev) ||
-        !vfio_override_allows((int)bus << 8 | devfn, "i915")) {
+    if (bdf_parse(buf, len, &bus, &devfn) != 0) {
         return -ENODEV;
     }
-    if (busy || slot_of(bus, devfn) || pci_owner(bus, devfn) != 0) {
-        return -EBUSY;
+    pci_rescan_lock();
+    if (!function_find(bus, devfn, &pdev) || !vfio_override_allows((int)bus << 8 | devfn, "i915")) {
+        err = -ENODEV;
+    } else if (slot_of(bus, devfn) || pci_owner(bus, devfn) != 0) {
+        err = -EBUSY;
+    } else {
+        err = handoff_bring_up(&pdev);
     }
-    busy = 1;
-    err = handoff_bring_up(&pdev);
-    busy = 0;
+    pci_rescan_unlock();
     return err != 0 ? err : (int32_t)len;
 }
 

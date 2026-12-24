@@ -39,7 +39,9 @@
  * a guest's memory by copies through the owner's tables. Its pages are
  * charged to no one, since each is one the address space maps. The end of
  * the address space takes it back as any other.
- * Every call is made under the big kernel lock.
+ * No call needs the big lock. The holder of a pin makes each of its calls by
+ * itself but `pin_phys`, `pin_live` and `pin_count`, which any thread may make
+ * beside them; the changes of the address space come on any processor.
  */
 #ifndef _PIN_H_
 #define _PIN_H_
@@ -81,16 +83,19 @@ struct pin;
  * The holder of a pin, a record of the driver's that lives as long as the
  * pin: `release` is what it does when the memory manager takes the pin's
  * frames back, called with `owner`, and must stop the device's use of
- * every frame before it returns. It is called under the big kernel lock
- * from an unmap or the end of an address space, must not sleep, and must
- * not unpin or pin. A NULL holder, or a NULL `release`, is told nothing.
- * `flags` is 0 or PIN_KEEP_PAST_END.
+ * every frame before it returns. It is called once, without the big lock, by
+ * an unmap or the end of an address space, perhaps before `pin_user` has
+ * returned to the holder, though not before the pin is in `*out`; it must not
+ * sleep, and must not unpin or pin. `unpin` waits for it, so that the holder
+ * calls `unpin` without a lock that `release` takes. A NULL holder, or a
+ * NULL `release`, is told nothing. `flags` is 0 or PIN_KEEP_PAST_END.
  *
  * `forget`, for a pin made with PIN_FOLLOW, is called when `pin_phys` has
  * stopped giving some of the pin's frames, before they go: it returns once
  * every use of a frame `pin_phys` gave before the call has ended, as a
- * reader's lock taken and let go does. It runs under the big kernel lock,
- * from the change, and must not sleep, pin or unpin.
+ * reader's lock taken and let go does. It runs under the pin's own spinlock
+ * with interrupts off, so it takes spinlocks alone, none of which is held
+ * around a call of this header but the three that any thread may make.
  */
 struct pin_holder {
     void (*release)(struct pin *pin, void *owner);
@@ -149,7 +154,8 @@ int pin_frames(struct mm *mm, const uintptr_t *frames, uint32_t count,
 int pin_refill(struct pin *pin, uint32_t i);
 
 /** Drop what `pin` still holds, its frames, its charge and its files, and
- * free the record; NULL is ignored. Does not sleep: a file whose last
+ * free the record, once no call of its holder's `release` or `forget` runs;
+ * NULL is ignored. Does not sleep: a file whose last
  * reference the pin held waits on the list `vm_file_reap` empties, which a
  * holder of PIN_KEEP_PAST_END runs once it no longer uses anything a sleep
  * could let another thread change or free. */

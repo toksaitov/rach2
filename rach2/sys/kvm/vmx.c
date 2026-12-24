@@ -771,14 +771,17 @@ static struct {
     int perf_global;      /* the controls that load IA32_PERF_GLOBAL_CTRL */
 } caps;
 
-/* Each processor's VMXON region, made at the first VM, and whether its
- * IA32_FEATURE_CONTROL is checked. */
+/* Each processor's VMXON region, made at the first VM under
+ * `kvm_backend_lock`, and whether its IA32_FEATURE_CONTROL is checked. */
 static void *vmxon_region[NR_CPUS];
 static uint64_t vmxon_pa[NR_CPUS];
 static int fc_checked[NR_CPUS];
 
-/* The VPIDs in use, 1 to 65535, a bit each; 0 is the host's. */
+/* The VPIDs in use, 1 to 65535, a bit each; 0 is the host's. Under
+ * `vpid_lock`, Linux's vmx_vpid_lock: two vCPUs of one VPID would run on
+ * each other's translations. */
 static uint8_t vpid_used[8192];
+static struct spinlock vpid_lock = SPINLOCK_INIT_NAMED("kvm_vpid");
 
 /* ---- a vCPU's share ---- */
 
@@ -3094,11 +3097,10 @@ static int exit_reason(struct kvm_vcpu *v)
 }
 
 /**
- * The backend's `exit`, without the big lock, with interrupts on: the first
- * failed VMWRITE, INVEPT or INVVPID reported, once, the exit named, and an
- * instruction the kernel stepped under the caller's single step ended as
- * KVM_EXIT_DEBUG with DR6.BS, as Linux's kvm_vcpu_do_singlestep. 0, or
- * -errno to end KVM_RUN.
+ * The backend's `exit`, with interrupts on: the first failed VMWRITE, INVEPT
+ * or INVVPID reported, once, the exit named, and an instruction the kernel
+ * stepped under the caller's single step ended as KVM_EXIT_DEBUG with DR6.BS,
+ * as Linux's kvm_vcpu_do_singlestep. 0, or -errno to end KVM_RUN.
  */
 static int vmx_exit(struct kvm_vcpu *v)
 {
@@ -3355,32 +3357,40 @@ static int32_t vmx_check_extension(long cap)
  * when all are taken. */
 static uint16_t vpid_alloc(void)
 {
-    uint32_t i;
+    uint32_t i, flags;
 
     if (!(caps.proc2 & PROC2_VPID)) {
         return 0;
     }
+    flags = spin_lock_irqsave(&vpid_lock);
     for (i = 1; i < 65536u; i++) {
         if (!(vpid_used[i / 8u] & (1u << (i % 8u)))) {
             vpid_used[i / 8u] |= (uint8_t)(1u << (i % 8u));
-            return (uint16_t)i;
+            break;
         }
     }
-    return 0;
+    spin_unlock_irqrestore(&vpid_lock, flags);
+    return (uint16_t)(i < 65536u ? i : 0u);
 }
 
 /** Give a VPID back. */
 static void vpid_free(uint16_t vpid)
 {
+    uint32_t flags;
+
     if (vpid) {
+        flags = spin_lock_irqsave(&vpid_lock);
         vpid_used[vpid / 8u] &= (uint8_t)~(1u << (vpid % 8u));
+        spin_unlock_irqrestore(&vpid_lock, flags);
     }
 }
 
 /** The backend's share of a new VM: the VMXON regions of the processors,
- * made at the first VM and kept. 0 or -ENOMEM. */
+ * made at the first VM and kept. A region is whole before the array shows
+ * it, since a vCPU of another VM may turn VMX on there. 0 or -ENOMEM. */
 static int vmx_vm_init(struct kvm_vm *vm)
 {
+    void *region;
     uintptr_t pa;
     uint32_t i, ncpu = (uint32_t)smp_cpu_count();
 
@@ -3389,13 +3399,15 @@ static int vmx_vm_init(struct kvm_vm *vm)
         if (vmxon_region[i]) {
             continue;
         }
-        vmxon_region[i] = kalloc_pages(1, &pa);
-        if (!vmxon_region[i]) {
+        region = kalloc_pages(1, &pa);
+        if (!region) {
             return -ENOMEM;
         }
-        k_memset(vmxon_region[i], 0, 4096);
-        *(uint32_t *)vmxon_region[i] = caps.revision;
+        k_memset(region, 0, 4096);
+        *(uint32_t *)region = caps.revision;
         vmxon_pa[i] = pa;
+        k_barrier();
+        vmxon_region[i] = region;
     }
     return 0;
 }

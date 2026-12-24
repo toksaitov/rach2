@@ -240,8 +240,15 @@ static void stats_close(fd_entry_t *e)
     kfree(f);
 }
 
-static const struct file_ops stats_ops = {stats_read,  NULL, NULL,         NULL,
-                                          stats_close, NULL, stats_llseek, 0};
+static const struct file_ops stats_ops = {stats_read,
+                                          NULL,
+                                          NULL,
+                                          NULL,
+                                          stats_close,
+                                          NULL,
+                                          stats_llseek,
+                                          FILE_OPS_POSITIONED | FILE_OPS_UNLOCKED |
+                                              FILE_OPS_READS_UNLOCKED | FILE_OPS_ENDS_UNLOCKED};
 
 int32_t kvm_stats_fd(struct kvm_vm *vm, struct kvm_vcpu *v)
 {

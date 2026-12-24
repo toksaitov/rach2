@@ -12,7 +12,6 @@
 #include "../../mm/pin.h"
 #include "../../mm/usercopy.h"
 #include "../../proc/process.h"
-#include "../../proc/smp.h"
 #include "../../syscall.h"
 #include "../eventfd.h"
 #include "internal.h"
@@ -141,7 +140,7 @@ static int32_t register_files(struct uring_resources *res, uintptr_t arg, uint32
 }
 
 /** Return the pins and their charge once unregister and every active user are
- * done. The pins are the memory's, whose calls the big lock covers. */
+ * done. */
 static void buffers_put(struct uring_buffers *buffers)
 {
     uint32_t i;
@@ -149,11 +148,9 @@ static void buffers_put(struct uring_buffers *buffers)
     if (!buffers || !ref_put(&buffers->refs)) {
         return;
     }
-    bkl_enter();
     for (i = 0; i < buffers->count; i++) {
         unpin(buffers->buffers[i].pin);
     }
-    bkl_exit();
     uring_charge(-(int)buffers->pages);
     kfree(buffers->buffers);
     kfree(buffers);
@@ -171,14 +168,12 @@ static void buffer_gone(struct pin *pin, void *owner)
     spin_unlock_irqrestore(&buf->table->lock, flags);
 }
 
-/** Read a native or compat iovec and pin its writable memory, under the big
- * lock, as every pin is made. */
+/** Read a native or compat iovec and pin its writable memory. */
 static int32_t pin_iovec(struct uring_buffers *table, uint32_t index, uintptr_t arg, int small)
 {
     struct uring_buffer *buf = &table->buffers[index];
     uintptr_t vec[2];
     uint32_t words[2], pages;
-    int32_t rc;
 
     if (small) {
         if (copy_from_user(words, (const void __user *)(arg + index * sizeof(words)),
@@ -207,11 +202,8 @@ static int32_t pin_iovec(struct uring_buffers *table, uint32_t index, uintptr_t 
     buf->table = table;
     buf->holder.release = buffer_gone;
     buf->holder.owner = buf;
-    bkl_enter();
-    rc = pin_user(current_proc->mm, buf->addr, buf->len, PIN_WRITE | PIN_LONGTERM, &buf->holder,
-                  &buf->pin);
-    bkl_exit();
-    return rc;
+    return pin_user(current_proc->mm, buf->addr, buf->len, PIN_WRITE | PIN_LONGTERM, &buf->holder,
+                    &buf->pin);
 }
 
 /** Pin all buffers before publishing a new table. May fault and sleep. */
@@ -560,8 +552,6 @@ static fd_entry_t *file_get(struct uring_resources *res, const struct uring_sqe 
     return entry && !(entry->flags & FD_FLAG_PATH) ? entry : NULL;
 }
 
-/** FUSE's connections and the entries registered with them are the big
- * lock's. */
 int32_t uring_device_cmd(struct uring *ring, struct uring_resources *res,
                          const struct uring_sqe *sqe, const void *command, int *queued)
 {
@@ -574,13 +564,11 @@ int32_t uring_device_cmd(struct uring *ring, struct uring_resources *res,
         return -EBADF;
     }
     rc = -EOPNOTSUPP;
-    bkl_enter();
     fc = fuse_device_entry_conn(entry);
     if (fc) {
         rc = fuse_uring_cmd(fc, ring, sqe, command, queued);
         fuse_conn_put(fc);
     }
-    bkl_exit();
     files_put(files);
     return rc;
 }

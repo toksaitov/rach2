@@ -622,6 +622,14 @@ void pci_unclaim(uint8_t b, uint8_t devfn, const char *who)
     }
 }
 
+/** Nothing: one thread binds and unbinds the model's functions. */
+void pci_rescan_lock(void)
+{}
+
+/** Nothing, as `pci_rescan_lock`. */
+void pci_rescan_unlock(void)
+{}
+
 const char *pci_owner(uint8_t b, uint8_t devfn)
 {
     return is_chip(b, (uint8_t)(devfn >> 3), devfn & 7u) ? owner : 0;

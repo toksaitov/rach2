@@ -247,87 +247,83 @@ struct kvm_tdp_format {
 /*
  * The operations of a processor's backend, svm.c or vmx.c, which the
  * kernel picks at boot by `probe`. Each runs with interrupts on unless it
- * says otherwise: `probe`, `vm_init`, `vm_free`, `vcpu_init`, `vcpu_free`,
- * `check_extension` and `tsc_scaling` under the big lock, and the rest in
- * the thread that holds the vCPU (`mutex`), KVM_RUN's without the big
- * lock.
+ * says otherwise. None is called under the big lock: `vm_init` runs under
+ * `kvm_backend_lock`, one VM's at a time, `probe`, `vm_free`, `vcpu_init`,
+ * `vcpu_free`, `check_extension` and `tsc_scaling` under no lock, and the
+ * rest in the thread that holds the vCPU (`mutex`).
  *
- * `probe` answers whether the processor has the extension and the
- * firmware leaves it usable: 1 or 0. `vm_init` and `vm_free` make and free
- * the backend's share of a VM; `vcpu_init` and `vcpu_free` its share of a
- * vCPU, `vcpu_init` returning 0 or -errno. `enter` runs the guest from the
- * state the vCPU's record and its backend's block hold until the next exit:
- * it is called with interrupts off and without the big lock, takes no
- * lock and does not sleep, and returns with interrupts off, leaving the
- * host's interrupts pending until the loop turns them on, 0, or -errno for
- * an entry it cannot make. Before the entry it clears KVM_REQ_TLB_FLUSH
- * (`kvm_vcpu_test_clear`) and, when it was set, drops the processor's
- * guest-physical translations of the VM, as it does too when it enters on
- * a processor other than the one it last entered on, whose translations
- * may predate a flush; it reads the tables at `kvm_tdp_root`. `exit` then
- * turns that exit into `v->exit`, with interrupts on and without the big
- * lock, and may sleep: 0, or -errno to end
- * KVM_RUN with that error. `complete` gives the backend the answer to the
- * port or MMIO read of `v->exit` before the next entry. `save` writes the
- * parts `parts` of the backend's state into the vCPU's record. `inject`
- * makes the event the record's `events` holds pending for the next entry,
- * so an interrupt, an NMI or an exception reaches the guest at its next
- * instruction boundary; with the local APIC in the kernel and no interrupt
- * in `events`, it also asks `kvm_lapic_pending` for the vector waiting,
- * injects the one `kvm_lapic_ack` gives when the guest can take an
- * interrupt at the entry, recording it in `events.interrupt`, and
- * otherwise arms the processor's interrupt-window exit, which it reports
- * as KVM_X_IRQ_WINDOW. It arms that exit, too, while the caller's run page
- * asks for the window. `inject` also runs after KVM_SET_SREGS, so that a
- * backend whose processor takes PAE's PDPTEs from its own state can read
- * them from guest memory there. A guest's RDMSR and WRMSR of the APIC
- * base, the TSC deadline and the x2APIC registers go to `kvm_lapic_msr`,
- * and a backend that lets the guest write CR8 without an exit gives the
- * value to `kvm_lapic_set_cr8` after each exit and loads `kvm_lapic_cr8`'s
- * before each entry, since CR8 is the APIC's TPR, or has the processor
- * keep TPR in the APIC's register page itself (`kvm_lapic_page`) and
- * calls `kvm_lapic_update_ppr` when the guest lowers TPR below the
- * priority of the highest vector waiting (`kvm_lapic_highest_irr`). A
- * guest's VMCALL or VMMCALL goes to `kvm_hv_hypercall` while
- * `kvm_hv_hypercall_enabled`; the flush KVM_REQ_TLB_FLUSH asks for must
- * drop the guest's own translations as well, since the Hyper-V TLB flush
- * hypercalls ask for it to flush the guest's TLB. `check_extension`
- * answers the capabilities whose truth depends on the processor, such as
- * KVM_CAP_X86_ROBUST_SINGLESTEP: the value KVM_CHECK_EXTENSION gives, 0
- * for none. `tdp` is the format of its guest-physical entries.
- * `tsc_scaling`, NULL for a backend without it, gives the largest ratio
- * the processor scales a guest's TSC by, with the width of its fraction
- * in `*frac_bits`, or 0 when the processor does not scale; a backend that
- * scales loads the vCPU's `tsc_ratio`, or 1 for none, with KVM_PART_TSC.
- * `msr_filter_changed`, which the run loop calls before an entry after
- * KVM_X86_SET_MSR_FILTER replaced the VM's filter (KVM_REQ_MSR_FILTER),
- * and which `vcpu_init` does itself, has the guest's access exit for each
- * MSR the processor lets it reach directly that the filter denies, as
- * Linux's msr_filter_changed; an exit for such an MSR the filter allows
- * came before the change, and the instruction runs again unanswered.
- * `xsaves`, NULL for a backend that cannot give it, is 1 where a guest
- * whose CPUID offers XSAVES may run XSAVES and XRSTORS: VMX's secondary
- * control, or on SVM the host's XSAVES alone, which the guest runs
- * whenever it has XSAVE, as no intercept or control stops it.
- * `put`, NULL for a backend that gives the processor back after each run,
- * gives the host back what `enter` left the guest's from one run to the
- * next, as Linux's kvm_arch_vcpu_put: the run loop calls it with interrupts
- * off at each switch of the vCPU's thread away from its processor, with
- * `fpu` 0, and at KVM_RUN's end, with `fpu` 1, when the floating-point
- * registers go back to the host as well. While they hold the guest's,
- * `save` of KVM_PART_FPU writes them into the image, and a change of the
- * image marks KVM_PART_FPU, so that the next entry loads it.
- * `fast`, NULL for a backend without it, is the exit path's fast path, as
- * Linux's vmx_exit_handlers_fastpath and svm_exit_handlers_fastpath
- * (arch/x86/kvm/vmx/vmx.c:7258-7279, svm/svm.c:4283-4310): called after
- * each `enter` that returned 0, still with interrupts off, it handles the
- * exit `enter` read when it is one of the few it takes, a WRMSR of the TSC
- * deadline and on VMX the preemption timer's expiry, with the local APIC
- * in the kernel, in the way `exit` would, with `v->exit` KVM_X_AGAIN and
- * the event to inject chosen when it delivered one. 1 when it handled the
- * exit, which `exit` must then not see, and 0, with nothing changed, for
- * every other exit. It does not sleep and takes only spinlocks taken with
- * interrupts off: the MSR filter's and those of the APIC's delivery.
+ * `probe` answers whether the processor has the extension and the firmware
+ * leaves it usable: 1 or 0. `vm_init` and `vm_free` make and free the
+ * backend's share of a VM; `vcpu_init` and `vcpu_free` its share of a vCPU,
+ * `vcpu_init` returning 0 or -errno. `enter` runs the guest from the state the
+ * vCPU's record and its backend's block hold until the next exit: it is called
+ * with interrupts off, takes no lock and does not sleep, and returns with
+ * interrupts off, leaving the host's interrupts pending until the loop turns
+ * them on, 0, or -errno for an entry it cannot make. Before the entry it
+ * clears KVM_REQ_TLB_FLUSH (`kvm_vcpu_test_clear`) and, when it was set, drops
+ * the processor's guest-physical translations of the VM, as it does too when
+ * it enters on a processor other than the one it last entered on, whose
+ * translations may predate a flush; it reads the tables at `kvm_tdp_root`.
+ * `exit` then turns that exit into `v->exit`, with interrupts on, and may
+ * sleep: 0, or -errno to end KVM_RUN with that error. `complete` gives the
+ * backend the answer to the port or MMIO read of `v->exit` before the next
+ * entry. `save` writes the parts `parts` of the backend's state into the
+ * vCPU's record. `inject` makes the event the record's `events` holds pending
+ * for the next entry, so an interrupt, an NMI or an exception reaches the
+ * guest at its next instruction boundary; with the local APIC in the kernel
+ * and no interrupt in `events`, it also asks `kvm_lapic_pending` for the
+ * vector waiting, injects the one `kvm_lapic_ack` gives when the guest can
+ * take an interrupt at the entry, recording it in `events.interrupt`, and
+ * otherwise arms the processor's interrupt-window exit, which it reports as
+ * KVM_X_IRQ_WINDOW. It arms that exit, too, while the caller's run page asks
+ * for the window. `inject` also runs after KVM_SET_SREGS, so that a backend
+ * whose processor takes PAE's PDPTEs from its own state can read them from
+ * guest memory there. A guest's RDMSR and WRMSR of the APIC base, the TSC
+ * deadline and the x2APIC registers go to `kvm_lapic_msr`, and a backend that
+ * lets the guest write CR8 without an exit gives the value to
+ * `kvm_lapic_set_cr8` after each exit and loads `kvm_lapic_cr8`'s before each
+ * entry, since CR8 is the APIC's TPR, or has the processor keep TPR in the
+ * APIC's register page itself (`kvm_lapic_page`) and calls
+ * `kvm_lapic_update_ppr` when the guest lowers TPR below the priority of the
+ * highest vector waiting (`kvm_lapic_highest_irr`). A guest's VMCALL or
+ * VMMCALL goes to `kvm_hv_hypercall` while `kvm_hv_hypercall_enabled`; the
+ * flush KVM_REQ_TLB_FLUSH asks for must drop the guest's own translations as
+ * well, since the Hyper-V TLB flush hypercalls ask for it to flush the guest's
+ * TLB. `check_extension` answers the capabilities whose truth depends on the
+ * processor, such as KVM_CAP_X86_ROBUST_SINGLESTEP: the value
+ * KVM_CHECK_EXTENSION gives, 0 for none. `tdp` is the format of its
+ * guest-physical entries. `tsc_scaling`, NULL for a backend without it, gives
+ * the largest ratio the processor scales a guest's TSC by, with the width of
+ * its fraction in `*frac_bits`, or 0 when the processor does not scale; a
+ * backend that scales loads the vCPU's `tsc_ratio`, or 1 for none, with
+ * KVM_PART_TSC. `msr_filter_changed`, which the run loop calls before an entry
+ * after KVM_X86_SET_MSR_FILTER replaced the VM's filter (KVM_REQ_MSR_FILTER),
+ * and which `vcpu_init` does itself, has the guest's access exit for each MSR
+ * the processor lets it reach directly that the filter denies, as Linux's
+ * msr_filter_changed; an exit for such an MSR the filter allows came before
+ * the change, and the instruction runs again unanswered. `xsaves`, NULL for a
+ * backend that cannot give it, is 1 where a guest whose CPUID offers XSAVES
+ * may run XSAVES and XRSTORS: VMX's secondary control, or on SVM the host's
+ * XSAVES alone, which the guest runs whenever it has XSAVE, as no intercept or
+ * control stops it. `put`, NULL for a backend that gives the processor back
+ * after each run, gives the host back what `enter` left the guest's from one
+ * run to the next, as Linux's kvm_arch_vcpu_put: the run loop calls it with
+ * interrupts off at each switch of the vCPU's thread away from its processor,
+ * with `fpu` 0, and at KVM_RUN's end, with `fpu` 1, when the floating-point
+ * registers go back to the host as well. While they hold the guest's, `save`
+ * of KVM_PART_FPU writes them into the image, and a change of the image marks
+ * KVM_PART_FPU, so that the next entry loads it. `fast`, NULL for a backend
+ * without it, is the exit path's fast path, as Linux's
+ * vmx_exit_handlers_fastpath and svm_exit_handlers_fastpath
+ * (arch/x86/kvm/vmx/vmx.c:7258-7279, svm/svm.c:4283-4310): called after each
+ * `enter` that returned 0, still with interrupts off, it handles the exit
+ * `enter` read when it is one of the few it takes, a WRMSR of the TSC deadline
+ * and on VMX the preemption timer's expiry, with the local APIC in the kernel,
+ * in the way `exit` would, with `v->exit` KVM_X_AGAIN and the event to inject
+ * chosen when it delivered one. 1 when it handled the exit, which `exit` must
+ * then not see, and 0, with nothing changed, for every other exit. It does not
+ * sleep and takes only spinlocks taken with interrupts off: the MSR filter's
+ * and those of the APIC's delivery.
  */
 struct kvm_backend {
     const char *name;
@@ -386,14 +382,28 @@ extern unsigned int kvm_halt_poll_ns_grow_start;
 extern unsigned int kvm_halt_poll_ns_shrink;
 
 /*
- * A VM. `refs` counts the VM's descriptors, its vCPUs and the mappings of
- * their run pages; the last `kvm_vm_put` frees it. The vCPUs are in
- * `vcpus`, by the order of their creation, and `nr_vcpus` of them are
- * live; a vCPU is never removed before the VM is freed.
+ * A VM. `refs` counts the VM's descriptors, those of its vCPUs, its
+ * statistics and its bridge, and the mappings of the run pages; the last
+ * `kvm_vm_put` frees it. The vCPUs are in `vcpus`, by the order of their
+ * creation, and `nr_vcpus` of them are live, which grows under `lock` once
+ * the entry is whole, so that a reader without it finds every vCPU below
+ * the count; a vCPU is never removed before the VM is freed. `nr_created`
+ * counts the vCPUs being made too, as Linux's created_vcpus: what is settled
+ * before the first vCPU asks for it under `lock`.
+ *
+ * The locks are Linux's, each over the same state
+ * (Documentation/virt/kvm/locking.rst). `lock` is over the vCPUs' creation,
+ * the choice of the interrupt controller, the capabilities, the filters'
+ * change and the bridge; `slots_lock` over a change of the slots and of the
+ * buses of iobus.c and a reset of the dirty rings. A thread takes `lock`
+ * before `slots_lock`, and may take `slots_lock` under a vCPU's mutex; it
+ * takes a vCPU's mutex under neither.
  */
 struct kvm_vm {
     struct anon_obj anon; /* "kvm-vm", for /proc/PID/fd */
-    uint32_t refs;
+    volatile unsigned int refs;
+    struct mutex lock;
+    struct mutex slots_lock;
     /* Over the slots' trees, their dirty logs, the guest-physical tables
      * and the VM's page counts (slots.c, tdp.c, dirty.c): Linux's mmu_lock.
      * `mmu_seq` counts the zaps, each under the lock, as Linux's
@@ -406,9 +416,9 @@ struct kvm_vm {
      * pvclock_sc: a reader copies the fields out under it. */
     struct spinlock clock_lock;
     /* The kvmclock moved since hyperv.c last looked: its reference TSC
-     * page is written again (`kvm_hv_clock_changed`). Set by pvclock.c,
-     * taken by an exchange under the big lock (`kvm_hv_prepare`,
-     * `kvm_hv_clock_update`). */
+     * page is written again. Set by pvclock.c, whose `clock_lock` is a
+     * spinlock, before it asks for KVM_REQ_CLOCK_UPDATE, and cleared under
+     * hyperv.c's lock (`kvm_hv_clock_update`). */
     volatile uint32_t hv_clock_moved;
     /* The VM's read side, Linux's kvm->srcu (`kvm_srcu_read_lock`), over
      * the slots, `msr_filter` and `pmu_filter`, which a guest's
@@ -423,7 +433,8 @@ struct kvm_vm {
     wait_queue_t srcu_wq;
     struct mutex srcu_gp_lock;
     struct kvm_vcpu *vcpus[KVM_MAX_VCPUS];
-    uint32_t nr_vcpus;
+    volatile uint32_t nr_vcpus;
+    uint32_t nr_created;
     uint64_t tss_addr;    /* KVM_SET_TSS_ADDR */
     uint64_t ident_addr;  /* KVM_SET_IDENTITY_MAP_ADDR; 0xFEFFC000 by default */
     int64_t clock_offset; /* the guest's kvmclock less the host's monotonic ns */
@@ -482,12 +493,12 @@ struct kvm_vm {
     void *pit;                /* i8254.c's, after KVM_CREATE_PIT or PIT2 */
     void *iobus;              /* iobus.c's */
     struct kvm_coalesced_mmio_ring *ring; /* the page of coalesced writes, every vCPU's third */
-    void *vfio;                           /* vfio.c's bridge; holds a VM reference */
-    void *hv;                             /* hyperv.c's */
-    void *xen;                            /* xen.c's */
-    void *pmu_filter;                     /* pmu.c's event filter, read under `srcu_gen` */
-    int pmu_disabled;                     /* KVM_CAP_PMU_CAPABILITY, set before vCPUs exist */
-    void *backend;                        /* the backend's */
+    void *vfio;                  /* vfio.c's bridge, which holds a VM reference; under `lock` */
+    void *hv;                    /* hyperv.c's */
+    void *xen;                   /* xen.c's */
+    void *pmu_filter;            /* pmu.c's event filter, read under `srcu_gen` */
+    int pmu_disabled;            /* KVM_CAP_PMU_CAPABILITY, set before vCPUs exist */
+    void *backend;               /* the backend's */
     void *gpamap;                /* gpamap.c's: the maps of the guest's pages into programs */
     struct kvm_vm *next_vm;      /* kvm.c's list of live VMs */
     uint64_t stat[KVM_VM_STATS]; /* by enum kvm_vm_stat */
@@ -752,19 +763,14 @@ struct kvm_vcpu {
      * `enter` writes: SVM's EXITCODE, low 32 bits, or VMX's exit reason. */
     uint32_t hw_exit;
     /* exitstat.c's account of the exit the kernel handles now: its row, or
-     * -1 for none, the TSC count since which its handling is timed, and
-     * the cycles it has waited for the big lock (`kvm_bkl_enter`). */
+     * -1 for none, and the TSC count since which its handling is timed. */
     int32_t xs_row;
     uint64_t xs_mark;
-    uint64_t xs_wait;
     /* TSC counts, 0 when not taken: the run loop's at its first pass over
      * its top once the last exit is handled (`xs_prep`); the backend's just
      * before the entry instruction of the run that ends in the next exit
      * (`xs_in`) and just after that exit (`xs_out`). */
     uint64_t xs_prep, xs_in, xs_out;
-    /* `xs_wait` when `xs_prep` was taken: the waits after it are the
-     * preparation's, which it does not count, as the handling does not. */
-    uint64_t xs_prep_wait;
 
     /* The steps each vector's interrupts reached, by enum kvm_vec_step,
      * which the VM's fdinfo shows; written by the vCPU's thread and by a
@@ -794,8 +800,8 @@ struct kvm_vcpu {
 void kvm_exitstat_start(void);
 
 /** Make the exit counts of each processor started since; from each VM's
- * creation, with the big lock held. A processor left without them for want
- * of memory is logged, and its exits go uncounted. */
+ * creation. A processor left without them for want of memory is logged, and
+ * its exits go uncounted. */
 void kvm_exitstat_cpus(void);
 
 /**
@@ -822,15 +828,9 @@ void kvm_exitstat_prepare(struct kvm_vcpu *v);
 void kvm_exitstat_fast(struct kvm_vcpu *v);
 
 /** End the account of `v`'s exit, if one is open, as one that ended
- * KVM_RUN. The exit's waits for the big lock go to its row's wait, the
- * rest of its time to its handling. When KVM_RUN returns, in `v`'s
- * thread. */
+ * KVM_RUN, whose time goes to its row's handling. When KVM_RUN returns, in
+ * `v`'s thread. */
 void kvm_exitstat_done(struct kvm_vcpu *v);
-
-/** Take the big lock for a part of KVM_RUN that still needs it, counting
- * the cycles the take waits in the account of `v`'s exit; `v` may be NULL,
- * for a caller outside KVM_RUN. Never under a spinlock. */
-void kvm_bkl_enter(struct kvm_vcpu *v);
 
 /** Whether the caller runs in the address space that made `vm`; Linux
  * answers EIO to an ioctl of a VM or its vCPUs from any other. */
@@ -840,21 +840,18 @@ int kvm_vm_caller_ok(struct kvm_vm *vm);
  * a VM made by the kernel outside any process. */
 struct mm *kvm_vm_mm(struct kvm_vm *vm);
 
-/** Take a reference to `vm`. */
+/** Take a reference to `vm`, for a caller that has one. */
 void kvm_vm_get(struct kvm_vm *vm);
 
-/** Drop a reference to `vm`, freeing it, its vCPUs, its slots and the
- * backend's share with the last one. Under the big lock; no vCPU is in
- * KVM_RUN once the last reference goes, since its descriptor holds one. */
-void kvm_vm_put(struct kvm_vm *vm);
+/* `kvm_vm_put` is in kvm_iface.h. */
 
 /** The value KVM_CHECK_EXTENSION gives for `cap`, of /dev/kvm when `vm` is
  * NULL and of the VM `vm` otherwise; 0 for a capability not offered. */
 int32_t kvm_check_extension(struct kvm_vm *vm, long cap);
 
 /** Create the VFIO bridge of `vm`, from the user kvm_create_device at
- * `arg`: 0 or a negative errno. Called under the big lock after checking
- * the caller's address space. The descriptor holds a VM reference. */
+ * `arg`: 0 or a negative errno. Called after checking the caller's address
+ * space. The descriptor holds a VM reference. */
 int32_t kvm_vfio_create(struct kvm_vm *vm, uintptr_t arg);
 
 /* binstats.c */
@@ -881,7 +878,7 @@ uint64_t kvm_host_ns(void);
 
 /** Convert a raw timer expiry to a monotonic owner event, pairing clock
  * samples and applying their current rate. Zero means no finite event.
- * No spinlock or big lock is held. */
+ * No spinlock is held. */
 int64_t kvm_timer_deadline(uint64_t next);
 
 /* vcpu.c */
@@ -901,8 +898,7 @@ void kvm_vcpu_free(struct kvm_vcpu *v);
  * processor it runs on when it is in the guest there, and nothing more
  * when it is not, since the loop reads `requests` once the vCPU is
  * IN_GUEST, before each entry. The request is set atomically, so an
- * interrupt handler or a holder of any spinlock may kick, without the big
- * lock. */
+ * interrupt handler or a holder of any spinlock may kick. */
 void kvm_vcpu_kick(struct kvm_vcpu *v, uint32_t request);
 
 /** Clear the request `request` of `v` atomically: whether it was set. */
@@ -922,8 +918,7 @@ void kvm_timer_arm(struct kvm_vcpu *v, uint64_t ns);
  * (`kvm_lapic_timer_check`), the PIT's (`kvm_pit_check`) and Hyper-V's
  * synthetic timers' (`kvm_hv_stimers`); ask for the kvmclock once its
  * resync is due (`kvm_clock_next`); and find `timer_ns` again. The run
- * loop's, before each entry and after each halted wait, in `v`'s thread
- * without the big lock.
+ * loop's, before each entry and after each halted wait, in `v`'s thread.
  */
 void kvm_vcpu_timers(struct kvm_vcpu *v);
 
@@ -1160,8 +1155,7 @@ void kvm_msr_free_filter(struct kvm_vm *vm);
 
 /* pvclock.c: the kvmclock, its master clock, the wall clock and the
  * matching of the vCPUs' TSCs, as Linux's x86.c keeps them. Each takes the
- * VM's `clock_lock` for the VM's fields it reads or changes, and runs with
- * or without the big lock. */
+ * VM's `clock_lock` for the VM's fields it reads or changes. */
 
 /** The host's TSC rate as measured, in kHz, which a guest's TSC runs at
  * unless KVM_SET_TSC_KHZ gave it another: 0 when none was measured. */
@@ -1359,7 +1353,8 @@ void kvm_srcu_read_unlock(struct kvm_vm *vm, uint32_t idx);
  * under way, as Linux's synchronize_srcu_expedited: the caller has
  * published the replacement of what it will free. Replacements wait one
  * at a time, under `srcu_gp_lock`, so none waits for a count new readers
- * join. Sleeps, letting the big lock go; not under a spinlock. */
+ * join. Sleeps; not under a spinlock, nor under a lock that a section
+ * takes. */
 void kvm_srcu_synchronize(struct kvm_vm *vm);
 
 /**
@@ -1373,12 +1368,9 @@ void kvm_srcu_synchronize(struct kvm_vm *vm);
  * a slot's address, size or READONLY flag; -EEXIST for a new or moved slot
  * that overlaps another; -ENOMEM.
  *
- * Under the big lock. A move, a change of flags and a deletion sleep: they
- * wait for the sections that may have found the slot as it was
- * (`kvm_srcu_synchronize`), letting the big lock go meanwhile, so the VM's
- * other ioctls, another KVM_SET_USER_MEMORY_REGION among them, may run in
- * the middle of the call. The table is whole each time the lock is let go,
- * and a slot or log is freed only after the wait.
+ * Under the VM's `slots_lock`. A move, a change of flags and a deletion
+ * sleep: they wait for the sections that may have found the slot as it was
+ * (`kvm_srcu_synchronize`), and a slot or log is freed only after the wait.
  */
 int32_t kvm_slots_set(struct kvm_vm *vm, const struct kvm_userspace_memory_region *r);
 
@@ -1461,9 +1453,7 @@ uint64_t kvm_tdp_frames(void);
  * PAT for a device's page and write-back with the guest's PAT ignored for
  * RAM, and as a 2 MiB page where the slot and the caller's pages allow.
  * It takes the address space's regions' lock to read and `mmu_lock`
- * itself, and may be called with or without the big lock: the backends'
- * exits call it without, KVM_PRE_FAULT_MEMORY (`kvm_tdp_pre_fault`) under
- * it. May sleep. 0; 1 for a frame no slot holds or a write to a
+ * itself. May sleep. 0; 1 for a frame no slot holds or a write to a
  * read-only slot, which is MMIO; -EFAULT when the caller's page cannot be
  * had; -ENOMEM.
  */
@@ -1535,7 +1525,7 @@ void kvm_tdp_split_protect_locked(struct kvm_vm *vm, uint64_t gfn, uint64_t npag
  * `vm` (`assigned` 1) or taken from it (0). While one is assigned, RAM is
  * mapped write-back with the guest's PAT in charge, not ignored, as Linux's
  * kvm_arch_register_noncoherent_dma makes it; the first and the last drop
- * every leaf. Under the big lock; takes `mmu_lock`. */
+ * every leaf. Takes `mmu_lock`. */
 void kvm_tdp_noncoherent(struct kvm_vm *vm, int assigned);
 
 /** Take the write right from the 4 KiB leaves of the frames `gfn` + i for
@@ -1554,7 +1544,7 @@ void kvm_tdp_flush(struct kvm_vm *vm);
 
 /** KVM_GET_DIRTY_LOG, KVM_CLEAR_DIRTY_LOG or KVM_RESET_DIRTY_RINGS.
  * A bitmap ioctl is -ENXIO in ring mode. RESET returns the entry count,
- * or -EINVAL without a ring. The VM ioctl holds the big lock. */
+ * or -EINVAL without a ring. */
 int32_t kvm_dirty_ioctl(struct kvm_vm *vm, uint32_t request, uintptr_t arg);
 
 /** KVM_ENABLE_CAP of KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2 on `vm`: 0, or
@@ -1562,7 +1552,8 @@ int32_t kvm_dirty_ioctl(struct kvm_vm *vm, uint32_t request, uintptr_t arg);
 int32_t kvm_dirty_enable_manual(struct kvm_vm *vm, const struct kvm_enable_cap *cap);
 
 /** Enable a dirty ring once, before vCPUs exist: 0, -EINVAL for its
- * flags, size or timing, or -E2BIG above Linux's bound. Under the big lock. */
+ * flags, size or timing, or -E2BIG above Linux's bound. Under the VM's
+ * `lock`. */
 int32_t kvm_dirty_enable_ring(struct kvm_vm *vm, const struct kvm_enable_cap *cap);
 
 /** The vCPU this thread runs in KVM_RUN for `vm`, or NULL outside a run
@@ -1732,8 +1723,9 @@ void kvm_ioapic_state(struct kvm_vm *vm, struct kvm_ioapic_state *state, int set
  * controllers' lock. */
 int kvm_ioapic_io(struct kvm_vm *vm, uint64_t addr, uint32_t size, uint64_t *value, int write);
 
-/** The PIT creation, state and reinjection ioctls: 0 or -errno. Under the
- * big lock; each takes the controllers' lock for its change. */
+/** The PIT creation, state and reinjection ioctls: 0 or -errno. The
+ * creation takes the VM's `lock`, and each the controllers' lock for its
+ * change. */
 int32_t kvm_pit_ioctl(struct kvm_vm *vm, uint32_t request, uintptr_t arg);
 
 /** Read or write a PIT or dummy speaker port: 1 handled, 0 not its port.
@@ -1773,7 +1765,7 @@ int kvm_iobus_write(struct kvm_vcpu *v);
 int32_t kvm_iobus_check_extension(long cap);
 
 /** Whether an ioeventfd of `vm` signals `ev`, for the transport that finds
- * its VM by the doorbell the VM rings. Under the big lock. */
+ * its VM by the doorbell the VM rings. Takes spinlocks alone. */
 int kvm_iobus_has_eventfd(struct kvm_vm *vm, const struct eventfd *ev);
 
 /** Free iobus.c's share of `vm`. */
@@ -1835,12 +1827,11 @@ int kvm_lapic_halt(struct kvm_vcpu *v);
 void kvm_lapic_free(struct kvm_vcpu *v);
 
 /**
- * Deliver `irq` to the local APICs of `vm` it names, from the APIC of
- * `src` for an IPI or from a device for NULL, as Linux's
- * kvm_irq_delivery_to_apic: the count of APICs that took it, or -1 when
- * none was named. Safe without the big lock and with interrupts off,
- * from an irqfd's hook, since it only sets bits atomically, kicks and
- * wakes.
+ * Deliver `irq` to the local APICs of `vm` it names, from the APIC of `src`
+ * for an IPI or from a device for NULL, as Linux's kvm_irq_delivery_to_apic:
+ * the count of APICs that took it, or -1 when none was named. Safe with
+ * interrupts off, from an irqfd's hook, since it only sets bits atomically,
+ * kicks and wakes.
  */
 int kvm_lapic_deliver(struct kvm_vm *vm, struct kvm_vcpu *src, const struct kvm_lapic_irq *irq);
 
@@ -1908,9 +1899,9 @@ int kvm_lapic_mmio(struct kvm_vcpu *v);
  */
 int kvm_lapic_msr(struct kvm_vcpu *v, uint32_t index, int write, uint64_t *value, int host);
 
-/** Deliver a performance-counter overflow through the local LVTPC entry,
- * if it is enabled. Without the big lock, in `v`'s thread
- * (`kvm_pmu_prepare`), never from the backend's entry. */
+/** Deliver a performance-counter overflow through the local LVTPC entry, if
+ * it is enabled. In `v`'s thread (`kvm_pmu_prepare`), never from the
+ * backend's entry. */
 void kvm_lapic_pmi(struct kvm_vcpu *v);
 
 /** Set the APIC base of `v` to `value`, with the checks of Linux's
@@ -2009,10 +2000,9 @@ int kvm_lapic_set_irq(struct kvm_vcpu *v, uint32_t vector);
 int kvm_lapic_hv_msr(struct kvm_vcpu *v, uint32_t reg, int write, uint64_t *value);
 
 /* hyperv.c: Hyper-V's enlightenments, for a vCPU whose CPUID has Hyper-V's
- * interface at leaf 0x40000001. Each runs under the big lock unless it
- * says otherwise; those KVM_RUN calls, `kvm_hv_prepare`, `kvm_hv_stimers`,
- * `kvm_hv_msr`, `kvm_hv_hypercall` and `kvm_hv_complete`, take it
- * themselves (`kvm_bkl_enter`) when there is work. */
+ * interface at leaf 0x40000001. Those that take a vCPU run in its thread
+ * unless they say otherwise, and take hyperv.c's own lock, Linux's hv_lock,
+ * for the partition's state. */
 
 /** The capabilities of hyperv.c: HYPERV, HYPERV_VAPIC, HYPERV_SPIN,
  * HYPERV_TIME, HYPERV_SYNIC, HYPERV_SYNIC2, HYPERV_VP_INDEX,
@@ -2049,8 +2039,7 @@ int kvm_hv_set_cpuid(struct kvm_vcpu *v, const struct kvm_cpuid_entry2 *e, uint3
 int kvm_hv_msr(struct kvm_vcpu *v, uint32_t index, int write, uint64_t *value, int host);
 
 /** Whether `v`'s guest has Hyper-V and has written its guest OS id, so
- * that its hypercalls are Hyper-V's. Without the big lock, in `v`'s
- * thread, from the backends' hypercall exits. */
+ * that its hypercalls are Hyper-V's. Takes no lock. */
 int kvm_hv_hypercall_enabled(const struct kvm_vcpu *v);
 
 /** The guest's hypercall, a VMCALL or VMMCALL of `len` bytes: `v->exit`
@@ -2074,8 +2063,7 @@ int32_t kvm_hv_prepare(struct kvm_vcpu *v);
 /** Write the reference TSC page of `v`'s VM if it waits to be written, as
  * Linux's kvm_guest_time_update does with kvm_hv_setup_tsc_page
  * (arch/x86/kvm/x86.c:2893), for `kvm_clock_prepare` once it takes
- * KVM_REQ_CLOCK_UPDATE. In `v`'s thread; takes the big lock only for the
- * work. */
+ * KVM_REQ_CLOCK_UPDATE. */
 void kvm_hv_clock_update(struct kvm_vcpu *v);
 
 /** Fire `v`'s synthetic timers that are due, delivering their messages or
@@ -2084,37 +2072,27 @@ void kvm_hv_clock_update(struct kvm_vcpu *v);
 void kvm_hv_stimers(struct kvm_vcpu *v);
 
 /** The host's ns at which `v`'s next synthetic timer is due, 1 when one
- * waits to be looked at now, or 0 for none. Without the big lock, in
- * `v`'s thread. */
+ * waits to be looked at now, or 0 for none. */
 uint64_t kvm_hv_stimer_next(const struct kvm_vcpu *v);
 
 /** Whether `vector` of `v` is a SINT's with auto-EOI, which the APIC's
- * acknowledgement takes without putting it in service. Without the big
- * lock, in `v`'s thread. */
+ * acknowledgement takes without putting it in service. */
 int kvm_hv_synic_auto_eoi(struct kvm_vcpu *v, uint32_t vector);
 
 /** An EOI of `vector` of `v`: a timer's message waiting for its SINT's
- * slot is tried again. Without the big lock, in `v`'s thread, whose own
- * `stimer_pending` it changes. */
+ * slot is tried again. */
 void kvm_hv_synic_eoi(struct kvm_vcpu *v, uint32_t vector);
 
 /** Raise SINT `sint` of the vCPU of `vm` whose VP index is `vpidx`, for a
  * KVM_IRQ_ROUTING_HV_SINT route: the APICs that took it, or -1 for no
- * such vCPU, no active SynIC or a masked SINT. Safe without the big lock
- * and with interrupts off. */
+ * such vCPU, no active SynIC or a masked SINT. Safe in any thread and with
+ * interrupts off. */
 int kvm_hv_synic_set_irq(struct kvm_vm *vm, uint32_t vpidx, uint32_t sint);
 
 /** Whether `v`'s guest is to see no invariant TSC, CPUID 0x80000007 EDX
  * bit 8: Hyper-V's invariant TSC control is offered and not yet set.
- * Without the big lock, in `v`'s thread, from the CPUID exit. */
+ * Takes no lock. */
 int kvm_hv_invtsc_suppressed(const struct kvm_vcpu *v);
-
-/** The guest's clock or TSC of `vm` moved: the reference TSC page is
- * written again before the next entry. pvclock.c, which runs without the
- * big lock, sets `hv_clock_moved` instead before it asks for
- * KVM_REQ_CLOCK_UPDATE, which `kvm_hv_prepare` and `kvm_hv_clock_update`
- * take. */
-void kvm_hv_clock_changed(struct kvm_vm *vm);
 
 /** Free hyperv.c's share of `v`. */
 void kvm_hv_vcpu_free(struct kvm_vcpu *v);
@@ -2123,10 +2101,10 @@ void kvm_hv_vcpu_free(struct kvm_vcpu *v);
 void kvm_hv_vm_free(struct kvm_vm *vm);
 
 /* xen.c: Xen's HVM interface, KVM_CAP_XEN_HVM. Its state is under its own
- * mutex, taken below a vCPU's mutex and the big lock and above the slots'
- * readers' lock; every entry point runs in a thread of the VM's process
- * and may sleep, except `kvm_xen_preempted`, `kvm_xen_upcall`,
- * `kvm_xen_wake` and `kvm_xen_next`, which take no lock. */
+ * mutex, taken below a vCPU's mutex and above the slots' readers' lock; every
+ * entry point runs in a thread of the VM's process and may sleep, except
+ * `kvm_xen_preempted`, `kvm_xen_upcall`, `kvm_xen_wake` and `kvm_xen_next`,
+ * which take no lock. */
 
 /** The KVM_XEN_HVM_CONFIG_* bits KVM_CAP_XEN_HVM answers. */
 int32_t kvm_xen_caps(void);
@@ -2155,11 +2133,10 @@ void kvm_xen_complete(struct kvm_vcpu *v);
 int kvm_xen_msr_write(struct kvm_vcpu *v, uint32_t index, uint64_t data);
 
 /** KVM_XEN_HVM_CONFIG, KVM_XEN_HVM_GET_ATTR, KVM_XEN_HVM_SET_ATTR and
- * KVM_XEN_HVM_EVTCHN_SEND, under the big lock. */
+ * KVM_XEN_HVM_EVTCHN_SEND. */
 int32_t kvm_xen_vm_ioctl(struct kvm_vm *vm, uint32_t request, uintptr_t arg);
 
-/** KVM_XEN_VCPU_GET_ATTR and KVM_XEN_VCPU_SET_ATTR, under `v`'s mutex and
- * the big lock. */
+/** KVM_XEN_VCPU_GET_ATTR and KVM_XEN_VCPU_SET_ATTR, under `v`'s mutex. */
 int32_t kvm_xen_vcpu_ioctl(struct kvm_vcpu *v, uint32_t request, uintptr_t arg);
 
 /** Whether a KVM_IRQ_ROUTING_XEN_EVTCHN route may name `port` and
@@ -2238,6 +2215,10 @@ void kvm_xen_vm_free(struct kvm_vm *vm);
 
 /** Make xen.c's share of `v`: 0 or -ENOMEM. */
 int kvm_xen_vcpu_init(struct kvm_vcpu *v);
+
+/** Give `v` its place among the VM's vCPUs as its Xen id, once
+ * `v->index` is settled. */
+void kvm_xen_vcpu_place(struct kvm_vcpu *v);
 
 /** Free xen.c's share of `v`. */
 void kvm_xen_vcpu_free(struct kvm_vcpu *v);
@@ -2457,10 +2438,12 @@ int kvm_task_switch(struct kvm_vcpu *v, uint16_t sel, int reason, int idt_index,
 /* gpamap.c: what the rest of the kernel does not call (kvm_iface.h). */
 
 /** Take back every map of `vm` with a page in the `npages` frames from
- * `gfn`, for a slot over them that moves or goes. Under the big lock. */
+ * `gfn`, for a slot over them that moves or goes. Under the VM's
+ * `slots_lock`. */
 void kvm_gpamap_zap(struct kvm_vm *vm, uint64_t gfn, uint64_t npages);
 
-/** Take back every map of `vm`, at the VM's end. */
+/** Take back every map of `vm`, at the VM's end. Each map stays its
+ * owner's, who may free it after the VM. */
 void kvm_gpamap_vm_end(struct kvm_vm *vm);
 
 #endif /* _KVM_H_ */

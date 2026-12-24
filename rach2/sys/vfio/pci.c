@@ -13,6 +13,7 @@
 #include "../klog.h"
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
+#include "../mm/mm.h"
 #include "../mm/paging.h"
 #include "../mm/usercopy.h"
 #include "../mm/vm.h"
@@ -48,53 +49,74 @@ static int32_t device_mmap(fd_entry_t *e, struct vma *vma);
 static int64_t device_llseek(fd_entry_t *e, int64_t offset, int whence);
 static void device_release(struct vfio_device *d);
 
-static const struct file_ops device_ops = {device_read,  device_write, NULL,          device_ioctl,
-                                           device_close, device_mmap,  device_llseek, 0};
+static const struct file_ops device_ops = {
+    device_read,  device_write, NULL,          device_ioctl,
+    device_close, device_mmap,  device_llseek, FILE_OPS_UNLOCKED | FILE_OPS_MMAP_UNLOCKED};
 
 int vfio_device_file_is_valid(const struct fd_entry *e)
 {
     return e && e->type == FD_TYPE_ANON && e->ops == &device_ops && e->priv;
 }
 
-/** Take a reference to `d`, which holds its group. */
-static void device_get(struct vfio_device *d)
-{
-    d->refs++;
-    vfio_groups[d->group].dev_open++;
-}
-
-/** Drop a reference to `d`; the last releases the device, before its
+/**
+ * Drop a reference to `d`; the last releases the device, before its
  * group may leave its container, so that the reset runs with the device
- * still in its domain. */
+ * still in its domain. The locks are Linux's of vfio_df_group_close, the
+ * group's and then the opens'. An open may have come in while this waited for
+ * them, and the reference is then not the last; under them no other comes,
+ * since a mapping is made through a descriptor, which has one of its own.
+ */
 static void device_put(struct vfio_device *d)
 {
-    if (d->refs == 1) {
-        mutex_lock(&d->state_lock);
-        if (d->refs == 1) {
-            device_release(d);
-        }
-        d->refs--;
-        mutex_unlock(&d->state_lock);
-    } else {
-        /* A BAR mapping can be dropped with the regions lock held. */
-        d->refs--;
+    struct vfio_group *g = &vfio_groups[d->group];
+
+    if (ref_put_unless_last(&d->refs)) {
+        return;
     }
-    vfio_group_put_device(&vfio_groups[d->group]);
+    mutex_lock(&g->lock);
+    mutex_lock(&d->open_lock);
+    if (d->refs == 1) {
+        device_release(d);
+        g->dev_open--;
+        vfio_count(VFIO_COUNT_DEVICES, -1);
+    }
+    (void)ref_put(&d->refs);
+    mutex_unlock(&d->open_lock);
+    vfio_group_drop(g);
+    mutex_unlock(&g->lock);
+    mm_reap();
+}
+
+void vfio_device_put_work(struct work *work)
+{
+    device_put(
+        (struct vfio_device *)(void *)((char *)work - offsetof(struct vfio_device, put_work)));
 }
 
 /**
- * Take the pages of every BAR from each mapping of them, in one walk, as
- * Linux's vfio_pci_zap_bars unmaps BAR 0 to the ROM in one
- * unmap_mapping_range (drivers/vfio/pci/vfio_pci_core.c:1641-1649). Only the
- * walk's last pass, which waits for nothing, runs whole under the big lock
- * (`paging_zap_where`); a walk for each BAR would let an earlier BAR fault
- * back in while a later one's walk waited, and stay mapped across the reset
- * or the end of decoding that follows. The caller sets what `bar_page`
- * refuses before it lets the big lock go.
+ * Take the pages of every BAR from each mapping of them, in one walk of the
+ * spaces that map them, as Linux's vfio_pci_zap_bars unmaps BAR 0 to the ROM
+ * in one unmap_mapping_range (drivers/vfio/pci/vfio_pci_core.c:1641-1649).
+ * The caller holds `memory_lock` to write from before the call until the BARs
+ * have stopped answering, as Linux's
+ * vfio_pci_zap_and_down_write_memory_lock: a fault that asks for a page
+ * meanwhile waits for it in `bar_page` and finds the BAR as the change left
+ * it, and one that had its page before maps nothing after the walk
+ * (`paging_zap_spaces`).
  */
 void vfio_device_zap(struct vfio_device *d)
 {
-    paging_zap_device(d, 0, 6u << VFIO_PCI_PGOFF_SHIFT);
+    paging_zap_spaces(&d->spaces, d, 0, 6u << VFIO_PCI_PGOFF_SHIFT);
+}
+
+/** Set `*flag`, `d`'s `power_low` or `resetting`, to `on`: once back, the
+ * line's handler either has ended or sees it. */
+static void line_flag(struct vfio_device *d, int *flag, int on)
+{
+    uint32_t flags = spin_lock_irqsave(&d->irqlock);
+
+    *flag = on;
+    spin_unlock_irqrestore(&d->irqlock, flags);
 }
 
 /** Whether `d` offers the power state `state`: D0 and D3hot always, D1
@@ -131,11 +153,12 @@ static void pm_settle(int from, int to)
  * are reached (`power_low`) and whether the kept state is still owed: a
  * function that refused D3hot lost nothing, and one that came back to D0
  * from D3hot has that state and its interrupts written back, or else the
- * BARs the bus's walk gave it, as Linux's pci_restore_bars. The state lock
- * is held across the change and its wait. Nothing for a function without
- * a power management capability.
+ * BARs the bus's walk gave it, as Linux's pci_restore_bars. The line's
+ * handler passes over the function until its state is back. Nothing for a
+ * function without a power management capability. `igate` and `memory_lock`,
+ * to write, are held across the change and its wait.
  */
-void vfio_device_power(struct vfio_device *d, int state)
+static void power_set(struct vfio_device *d, int state)
 {
     int now = pci_power_state(&d->pci), got, i;
 
@@ -145,9 +168,9 @@ void vfio_device_power(struct vfio_device *d, int state)
     if (now == state) {
         if (state == PCI_D3HOT && !d->power_low) {
             vfio_device_zap(d); /* it went there without VFIO */
-            d->power_low = 1;
+            line_flag(d, &d->power_low, 1);
         } else if (state != PCI_D3HOT) {
-            d->power_low = 0; /* a reset brought it back without VFIO */
+            line_flag(d, &d->power_low, 0); /* a reset brought it back without VFIO */
         }
         return;
     }
@@ -156,7 +179,7 @@ void vfio_device_power(struct vfio_device *d, int state)
     }
     if (state == PCI_D3HOT) {
         vfio_device_zap(d);
-        d->power_low = 1;
+        line_flag(d, &d->power_low, 1);
         if (d->pm_restore) {
             pci_save_state(&d->pci, &d->pm_saved);
             d->pm_saved_ok = 1;
@@ -165,24 +188,39 @@ void vfio_device_power(struct vfio_device *d, int state)
     (void)pci_set_power_state(&d->pci, state);
     pm_settle(now, state);
     got = pci_power_state(&d->pci);
-    d->power_low = got == PCI_D3HOT;
     if (got != state) {
         klog(KLOG_WARN, "vfio", "power: %s: refused D%d, in D%d", d->name, state, got);
     }
     if (state == PCI_D3HOT && got != PCI_D3HOT) {
         d->pm_saved_ok = 0;
     }
-    if (now == PCI_D3HOT && got == PCI_D0) {
-        if (d->pm_saved_ok) {
-            pci_restore_state(&d->pci, &d->pm_saved);
-            vfio_irq_restore(d);
-            d->pm_saved_ok = 0;
-        } else {
-            for (i = 0; i < 6; i++) {
-                pci_write_config32(DEV(d), (uint8_t)(0x10 + 4 * i), d->pci.bar[i]);
-            }
+    if (now != PCI_D3HOT || got != PCI_D0) {
+        line_flag(d, &d->power_low, got == PCI_D3HOT);
+        return;
+    }
+    if (d->pm_saved_ok) {
+        pci_restore_state(&d->pci, &d->pm_saved);
+    } else {
+        for (i = 0; i < 6; i++) {
+            pci_write_config32(DEV(d), (uint8_t)(0x10 + 4 * i), d->pci.bar[i]);
         }
     }
+    line_flag(d, &d->power_low, 0);
+    if (d->pm_saved_ok) {
+        vfio_irq_restore(d);
+        d->pm_saved_ok = 0;
+    }
+}
+
+/** `power_set` with the locks it needs, as Linux's
+ * vfio_lock_and_set_power_state. */
+void vfio_device_power(struct vfio_device *d, int state)
+{
+    mutex_lock(&d->igate);
+    down_write(&d->memory_lock);
+    power_set(d, state);
+    up_write(&d->memory_lock);
+    mutex_unlock(&d->igate);
 }
 
 /** Whether `d` loses its state in D3hot: a power management capability
@@ -312,6 +350,8 @@ static int intx_mask_supported(const struct vfio_device *d)
  * capabilities and MSI-X table, and for an Intel display its OpRegion;
  * then decoding on and the line off until the owner takes it. 0; -EINVAL
  * for a memory BAR not claimed, before the reset; or the OpRegion's error.
+ * Under `open_lock`, before anything but the power's change can reach what it
+ * sets.
  */
 static int device_enable(struct vfio_device *d)
 {
@@ -354,9 +394,7 @@ static int device_enable(struct vfio_device *d)
     vfio_config_init(d);
     d->cfg_size =
         (d->pcie_cap != 0 && pci_read_config32_ext(DEV(d), 0x100) != 0xFFFFFFFFu) ? 4096u : 256u;
-    pci_write_config16(DEV(d), PCI_COMMAND,
-                       vfio_config_command(d, (uint16_t)(pci_read_config16(DEV(d), PCI_COMMAND) |
-                                                         CMD_MEMORY | CMD_IO)));
+    (void)vfio_command_change(d, 0, CMD_MEMORY | CMD_IO);
     return 0;
 }
 
@@ -365,7 +403,8 @@ static int device_enable(struct vfio_device *d)
  * D0 first, as the owner may have left it in D3hot; every interrupt off,
  * bus mastering off, a reset when one worked at the open, and the state
  * kept then written back; then the identity and the header read back to
- * see the device came back as it was.
+ * see the device came back as it was. Under the group's lock, which keeps the
+ * group in its container, and `open_lock`.
  */
 static void device_release(struct vfio_device *d)
 {
@@ -375,9 +414,7 @@ static void device_release(struct vfio_device *d)
     vfio_container_audit(vfio_groups[d->group].container, d->name);
     vfio_device_power(d, PCI_D0);
     vfio_irq_disable(d);
-    pci_write_config16(
-        DEV(d), PCI_COMMAND,
-        (uint16_t)((pci_read_config16(DEV(d), PCI_COMMAND) & ~CMD_MASTER) | CMD_INTX_OFF));
+    (void)vfio_command_change(d, CMD_MASTER, 0); /* and the line off, no longer its interrupt */
     if (d->reset_works) {
         r = pci_reset_function(&d->pci, vfio_hw_msleep);
     }
@@ -390,34 +427,55 @@ static void device_release(struct vfio_device *d)
         klog(KLOG_WARN, "vfio", "release: %s: reset %d, %d registers differ", d->name, r, bad);
     }
     vfio_igd_free(d);
+    paging_spaces_free(&d->spaces);
 }
 
-/** A descriptor on `d` for the caller, `d` made ready if it is the first. */
+/** A descriptor of the caller's on `d`, which `device_enable` makes ready when
+ * it is the first, as Linux's vfio_df_open: the descriptor or the errno. Under
+ * the group's lock and `open_lock`. */
+static int32_t device_open_locked(struct vfio_device *d)
+{
+    int first = d->refs == 0;
+    int32_t fd = first ? device_enable(d) : 0;
+
+    if (fd != 0) {
+        return fd;
+    }
+    ref_get(&d->refs);
+    fd = vfio_hw_fd_new(&device_ops, d);
+    if (fd < 0) {
+        if (first) {
+            device_release(d);
+        }
+        (void)ref_put(&d->refs);
+    } else if (first) {
+        vfio_groups[d->group].dev_open++;
+        vfio_count(VFIO_COUNT_DEVICES, 1);
+    }
+    return fd;
+}
+
+/** A descriptor on `d` for the caller, `d` made ready if it is the first:
+ * the descriptor, -ENODEV for a function vfio-pci does not have, -EINVAL while
+ * its group is in no container whose IOMMU is set, or the errno. The
+ * container's word is read without its lock: once set, it stays while the
+ * group is in it. */
 int32_t vfio_device_open_fd(struct vfio_device *d)
 {
     struct vfio_group *g = &vfio_groups[d->group];
     int32_t fd;
 
-    mutex_lock(&d->state_lock);
+    mutex_lock(&g->lock);
+    mutex_lock(&d->open_lock);
     if (!d->bound) {
         fd = -ENODEV;
     } else if (g->container == NULL || g->container->iommu_type == 0) {
         fd = -EINVAL;
     } else {
-        device_get(d);
-        fd = d->refs == 1 ? device_enable(d) : 0;
-        if (fd == 0) {
-            fd = vfio_hw_fd_new(&device_ops, d);
-            if (fd < 0 && d->refs == 1) {
-                device_release(d);
-            }
-        }
-        if (fd < 0) {
-            d->refs--;
-            vfio_group_put_device(g);
-        }
+        fd = device_open_locked(d);
     }
-    mutex_unlock(&d->state_lock);
+    mutex_unlock(&d->open_lock);
+    mutex_unlock(&g->lock);
     return fd;
 }
 
@@ -508,6 +566,13 @@ static void mmio_rw(const struct vfio_device *d, int i, uintptr_t va, uint64_t a
     }
 }
 
+/** Whether the memory BARs of `d` answer: memory decoding on and the function
+ * not in D3hot, as Linux's __vfio_pci_memory_enabled. Under `memory_lock`. */
+static int memory_on(const struct vfio_device *d)
+{
+    return !d->power_low && (pci_read_config16(DEV(d), PCI_COMMAND) & CMD_MEMORY) != 0;
+}
+
 /** The port accesses of an I/O BAR, as `mmio_rw` makes them. */
 static void port_rw(uint16_t port, uint8_t *buf, uint32_t len, int write)
 {
@@ -551,7 +616,8 @@ static void port_rw(uint16_t port, uint8_t *buf, uint32_t len, int write)
 
 /** Read or write `len` bytes of BAR `i` at `at`, at most BOUNCE: the
  * bytes moved, -EINVAL past the BAR, -EIO for a memory BAR with memory
- * decoding off or in D3hot. */
+ * decoding off or in D3hot, which `memory_lock`, held to read, keeps as they
+ * are until the access is made, as Linux's vfio_pci_core_do_io_rw. */
 static int32_t bar_rw(struct vfio_device *d, int i, uint64_t at, uint8_t *buf, uint32_t len,
                       int write)
 {
@@ -559,6 +625,7 @@ static int32_t bar_rw(struct vfio_device *d, int i, uint64_t at, uint8_t *buf, u
     struct xfer io;
     uint64_t base;
     uintptr_t va;
+    int32_t r;
 
     if (d->bar_size[i] == 0 || at >= d->bar_size[i]) {
         return -EINVAL;
@@ -570,27 +637,31 @@ static int32_t bar_rw(struct vfio_device *d, int i, uint64_t at, uint8_t *buf, u
         port_rw((uint16_t)(d->bar_phys[i] + at), buf, len, write);
         return (int32_t)len;
     }
-    if (d->power_low || !(pci_read_config16(DEV(d), PCI_COMMAND) & CMD_MEMORY)) {
-        return -EIO;
-    }
     k_memset(&w, 0, sizeof(w));
     w.bar_size = d->bar_size[i];
     base = at & ~(uint64_t)(PAGE - 1);
-    va = pci_bar_map(&d->pci, i, base, (size_t)((at - base + len + PAGE - 1) & ~(PAGE - 1)),
-                     PTE_NOCACHE, &w);
-    if (va == 0) {
-        return -ENOMEM;
-    }
     io.buf = buf;
     io.len = len;
     io.write = write;
-    mmio_rw(d, i, va + (uintptr_t)(at - base), at, &io);
-    pci_bar_unmap(&w);
-    return (int32_t)len;
+    down_read(&d->memory_lock);
+    if (!memory_on(d)) {
+        r = -EIO;
+    } else if ((va = pci_bar_map(&d->pci, i, base,
+                                 (size_t)((at - base + len + PAGE - 1) & ~(PAGE - 1)), PTE_NOCACHE,
+                                 &w)) == 0) {
+        r = -ENOMEM;
+    } else {
+        mmio_rw(d, i, va + (uintptr_t)(at - base), at, &io);
+        pci_bar_unmap(&w);
+        r = (int32_t)len;
+    }
+    up_read(&d->memory_lock);
+    return r;
 }
 
 /** Read `len` bytes of the ROM at `at`, its decoding on meanwhile for a
- * ROM BAR. */
+ * ROM BAR, with `memory_lock` held to write, so that of two reads at once the
+ * second does not take the first's decoding for the owner's. */
 static int32_t rom_read(struct vfio_device *d, uint64_t at, uint8_t *buf, uint32_t len)
 {
     uint32_t rom = 0, base, span;
@@ -604,10 +675,10 @@ static int32_t rom_read(struct vfio_device *d, uint64_t at, uint8_t *buf, uint32
         len = (uint32_t)(d->rom_size - at);
     }
     if (!d->rom_shadow) {
+        down_write(&d->memory_lock);
         rom = pci_read_config32(DEV(d), 0x30);
-        cmd = pci_read_config16(DEV(d), PCI_COMMAND);
         pci_write_config32(DEV(d), 0x30, (uint32_t)d->rom_phys | 1u);
-        pci_write_config16(DEV(d), PCI_COMMAND, (uint16_t)(cmd | CMD_MEMORY));
+        cmd = vfio_command_change(d, 0, CMD_MEMORY);
     }
     base = (uint32_t)at & ~(PAGE - 1);
     span = ((uint32_t)at - base + len + PAGE - 1) & ~(PAGE - 1);
@@ -617,8 +688,11 @@ static int32_t rom_read(struct vfio_device *d, uint64_t at, uint8_t *buf, uint32
         vfio_hw_unmap(va, span);
     }
     if (!d->rom_shadow) {
-        pci_write_config16(DEV(d), PCI_COMMAND, cmd);
+        if (!(cmd & CMD_MEMORY)) {
+            (void)vfio_command_change(d, CMD_MEMORY, 0);
+        }
         pci_write_config32(DEV(d), 0x30, rom);
+        up_write(&d->memory_lock);
     }
     return va != 0 ? (int32_t)len : -ENOMEM;
 }
@@ -645,7 +719,9 @@ static int32_t region_rw(struct vfio_device *d, uint64_t pos, uint8_t *buf, uint
 }
 
 /** A read or write of a device's descriptor at its position, which it
- * moves: the bytes moved, or the first error when none moved. */
+ * moves: the bytes moved, or the first error when none moved. The owner's
+ * memory is copied with no lock held, since it may be a BAR's own mapping,
+ * whose fault takes `memory_lock`. */
 static int32_t device_rw(fd_entry_t *e, uint8_t __user *ubuf, uint32_t count, int write)
 {
     struct vfio_device *d = (struct vfio_device *)e->priv;
@@ -660,9 +736,7 @@ static int32_t device_rw(fd_entry_t *e, uint8_t __user *ubuf, uint32_t count, in
         if (write && copy_from_user(buf, ubuf + done, len) != 0) {
             n = -EFAULT;
         } else {
-            mutex_lock(&d->state_lock);
             n = region_rw(d, pos, buf, len, write);
-            mutex_unlock(&d->state_lock);
         }
         if (n > 0 && !write && copy_to_user(ubuf + done, buf, (uint32_t)n) != 0) {
             n = -EFAULT;
@@ -691,30 +765,47 @@ static int32_t device_write(fd_entry_t *e, const char __user *buf, uint32_t coun
     return device_rw(e, (uint8_t __force __user *)(__force uintptr_t)buf, count, 1);
 }
 
-/** The physical page `pgoff` of a mapping of a BAR, or -1 while the BAR
- * cannot be reached: memory decoding off, D3hot, a reset under way, or
- * past the BAR's end. */
+/** The physical page `pgoff` of a mapping of a BAR, or -1 past the BAR's end
+ * or while the BAR cannot be reached: memory decoding off or D3hot, asked under
+ * `memory_lock`, so that a fault during a reset or a change of the power waits
+ * for its end, as Linux's vfio_pci_mmap_huge_fault. */
 static int bar_page(void *obj, uint32_t pgoff, uintptr_t *phys)
 {
     struct vfio_device *d = (struct vfio_device *)obj;
     uint32_t i = pgoff >> VFIO_PCI_PGOFF_SHIFT;
     uint64_t at = (uint64_t)(pgoff & REGION_PGOFF) * PAGE;
+    int on;
 
-    if (i > 5 || d->bar_size[i] == 0 || d->bar_io[i] || at >= d->bar_size[i] || d->resetting ||
-        d->power_low || !(pci_read_config16(DEV(d), PCI_COMMAND) & CMD_MEMORY)) {
+    if (i > 5 || d->bar_size[i] == 0 || d->bar_io[i] || at >= d->bar_size[i]) {
         return -1;
     }
+    down_read(&d->memory_lock);
+    on = memory_on(d);
+    up_read(&d->memory_lock);
     *phys = (uintptr_t)(d->bar_phys[i] + at);
-    return 0;
+    return on ? 0 : -1;
 }
 
-/** The last mapping of a BAR went: the reference it held. */
+/** The last region of a mapping of a BAR went: drop the reference it held.
+ * The device's last goes by a work, as Linux's fput hands the end of a file to
+ * one: any fault or reclaim may release a region (`mm_reap`), of a thread that
+ * holds a container's lock or a group's, which the device's release takes. */
 static void bar_put(void *obj)
 {
-    device_put((struct vfio_device *)obj);
+    struct vfio_device *d = (struct vfio_device *)obj;
+
+    if (!ref_put_unless_last(&d->refs)) {
+        (void)work_queue(work_shared, &d->put_work);
+    }
 }
 
-static const struct vm_device_ops bar_vm_ops = {bar_page, bar_put, NULL, 0, NULL, 0};
+/** The list of the spaces that may map a BAR of the device `obj`. */
+static struct vm_spaces *bar_spaces(void *obj)
+{
+    return &((struct vfio_device *)obj)->spaces;
+}
+
+static const struct vm_device_ops bar_vm_ops = {bar_page, bar_put, NULL, 0, bar_spaces, 1};
 
 /** mmap of a memory BAR of a page or more, uncached; the mapping holds the
  * device. -EINVAL for another region or a range past the BAR. */
@@ -730,10 +821,10 @@ static int32_t device_mmap(fd_entry_t *e, struct vma *vma)
         at + len > ((d->bar_size[i] + PAGE - 1) & ~(uint64_t)(PAGE - 1))) {
         return -EINVAL;
     }
-    device_get(d);
+    ref_get(&d->refs);
     r = vm_device_map(vma, &bar_vm_ops, d, VM_PROT_UC);
     if (r != 0) {
-        device_put(d);
+        (void)ref_put(&d->refs); /* the caller's descriptor has another */
     }
     return r;
 }
@@ -865,7 +956,8 @@ static int32_t get_irq_info(struct vfio_device *d, uintptr_t arg)
 
 /** VFIO_DEVICE_RESET: the mappings' pages taken, the function put in D0
  * and reset with its state put back, and its interrupts programmed again,
- * as Linux's vfio_pci_core_ioctl_reset. */
+ * as Linux's vfio_pci_ioctl_reset, with `memory_lock` held to write from
+ * before the walk to the end, and `igate` for the interrupts. */
 static int32_t device_reset(struct vfio_device *d)
 {
     int r;
@@ -873,14 +965,16 @@ static int32_t device_reset(struct vfio_device *d)
     if (!d->reset_works) {
         return -EINVAL;
     }
-    mutex_lock(&d->state_lock);
+    mutex_lock(&d->igate);
+    down_write(&d->memory_lock);
     vfio_device_zap(d);
-    d->resetting = 1;
-    vfio_device_power(d, PCI_D0);
+    power_set(d, PCI_D0);
+    line_flag(d, &d->resetting, 1);
     r = pci_reset_function(&d->pci, vfio_hw_msleep);
+    line_flag(d, &d->resetting, 0);
     vfio_irq_restore(d);
-    d->resetting = 0;
-    mutex_unlock(&d->state_lock);
+    up_write(&d->memory_lock);
+    mutex_unlock(&d->igate);
     return r;
 }
 
