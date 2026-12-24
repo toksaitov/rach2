@@ -23368,32 +23368,15 @@ long sys_lstat(isr_params_t *params)
 }
 #endif /* ARCH_WANT_OLD_STAT */
 
-/**
- * creat(2): the path, resolved from the working directory, and the mode.
- * Returns a descriptor open for writing, or a negative errno. The call is
- * open(2) with O_WRONLY, O_CREAT and O_TRUNC, made through the same code
- * (`open_named`), so the -EISDIR for a directory, the root included, the
- * write check, the truncation of an existing file with its set-id clear,
- * and the stamp of a new node are open's.
- */
+/** creat(2) takes a path and a mode: open(2) with O_CREAT, O_WRONLY and
+ * O_TRUNC (`open_from_user`). */
 long sys_creat(isr_params_t *params)
 {
-    const char __user *path = (const char __user *)SC_ARG(params, 0);
-    uint32_t mode = (uint32_t)SC_ARG(params, 1);
-    char *pathbuf;
-    int end;
-    int32_t rc;
-
-    if (!current_proc || !path) {
+    if (!current_proc) {
         return -EFAULT;
     }
-    rc = path_from_user_dir(AT_FDCWD, path, &pathbuf, &end);
-    if (rc != 0) {
-        return rc;
-    }
-    rc = open_named(path_name(pathbuf), 1 /* O_WRONLY */ | O_CREAT | O_TRUNC, mode, end, -1);
-    path_buf_put(pathbuf);
-    return rc;
+    return open_from_user(AT_FDCWD, (const char __user *)SC_ARG(params, 0),
+                          O_CREAT | 1 /* O_WRONLY */ | O_TRUNC, (uint32_t)SC_ARG(params, 1));
 }
 
 /**
