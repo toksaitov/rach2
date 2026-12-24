@@ -1528,8 +1528,8 @@ static const struct {
     int node;    /* whether of the first lower block, not of the root */
     uint32_t at; /* the byte in it */
     uint32_t len, value;
-    int cut;          /* names may go missing: the scan meets the damage too, or no reader
-                       * can see it */
+    int cut;          /* 1: a search may miss names, and a listing leave some out;
+                       * 2: a search may, and a listing gives them all */
     const char *said; /* a part of the record, or NULL for none */
 } damages[] = {
     {"damage: the root's limit", 0, 32, 2, 123, 0, "wrong count"},
@@ -1553,7 +1553,8 @@ static const struct {
     {"damage: a lower block names a block past the end", 1, 12, 4, 60000, 0, "past its end"},
     {"damage: a level too few", 0, 30, 1, 0, 1, 0},
     {"damage: a hash out of order", 1, 40, 4, 0xFFFFFFF0u, 1, 0},
-    {"damage: a lower block names another leaf twice", 1, 20, 4, 3, 1, 0},
+    {"damage: a lower block names a later leaf twice", 1, 20, 4, 3, 2, "not where its index"},
+    {"damage: a lower block names an earlier leaf twice", 1, 52, 4, 3, 2, "not where its index"},
 };
 
 /** Empty the block `i` of the directory `ino` on the disk. */
@@ -1584,6 +1585,26 @@ static void damage_back(void)
     for (i = 0; i < 1000 && ls_read(10) > 0; i++) {
     }
     check(i < 1000 && heard, "a listing goes on after %u calls", i);
+    ext2_release(&mnt, ls.open);
+}
+
+/** A leaf with a second ".", read a name a call: the position after the first
+ * is not 0, from where a listing would begin again for ever. */
+static void damage_dot(void)
+{
+    uint32_t ino = dir_ino, i;
+    uint8_t *e = v_data(ino, rd32(v_data(ino, 0) + 36)) + 8;
+    uint8_t *leaf = v_data(ino, rd32(e + 4));
+
+    leaf[6] = 1;
+    leaf[8] = '.';
+    volume_mount("damage: a second '.'");
+    said = "";
+    ls_open();
+    ls.loose = 1;
+    for (i = 0; i < 4000 && ls_read(1) > 0; i++) {
+    }
+    check(i < 4000 && ls.dots == 3, "a listing goes on after %u calls, with %u dots", i, ls.dots);
     ext2_release(&mnt, ls.open);
 }
 
@@ -1628,14 +1649,22 @@ static void damage_rows(void)
                     break;
                 }
             }
-            check(!damages[r].said || heard, "no record has '%s'", said);
+            check(!damages[r].said || heard || damages[r].cut == 2, "no record has '%s'", said);
             ls_open();
-            ls.loose = damages[r].cut;
+            ls.loose = damages[r].cut == 1;
             for (i = 0; i < 100 && ls_read(100) > 0; i++) {
             }
             check(i < 100, "a listing goes on after %u calls", i);
+            if (damages[r].cut == 2) {
+                check(heard, "no record of a listing has '%s'", said);
+                ls_close();
+                continue;
+            }
             if (damages[r].cut) {
                 ext2_release(&mnt, ls.open);
+                for (i = 0; i < NAMES && given[i] < 2; i++) {
+                }
+                check(i == NAMES, "a listing gives name %u twice", i);
                 continue;
             }
             ls_close();
@@ -1651,6 +1680,9 @@ static void damage_rows(void)
         volume_drop();
         memcpy(disk, made, disk_bytes);
         damage_back();
+        volume_drop();
+        memcpy(disk, made, disk_bytes);
+        damage_dot();
         volume_drop();
         said = "";
         free(made);

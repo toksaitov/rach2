@@ -302,9 +302,10 @@ static int way_root(struct ext4_htree_way *way)
  * EXT4_HTREE_DAMAGED or -errno. */
 static int way_down(struct ext4_htree_way *way, uint32_t major)
 {
-    uint32_t level, hash, block = 0;
+    uint32_t level, hash = 0, block = 0;
     int rc = 0;
 
+    way->low = 0;
     for (level = 0; level < way->depth && rc == 0; level++) {
         rc = step_open(way, level, block);
         if (rc == 0) {
@@ -312,6 +313,9 @@ static int way_down(struct ext4_htree_way *way, uint32_t major)
         }
         if (rc == 0) {
             rc = step_entry(way, &way->step[level], &hash, &block);
+        }
+        if (way->step[level].at > 0) {
+            way->low = hash & ~1u;
         }
     }
     way->leaf = block;
@@ -372,6 +376,7 @@ int ext4_htree_next(struct ext4_htree_way *way, uint32_t *from)
     }
     way->left--;
     way->leaf = block;
+    way->low = *from & ~1u;
     return 1;
 }
 
@@ -789,6 +794,7 @@ int ext4_htree_drop(struct ext2_mount *em, struct ext2_node *d)
 #define ORDER_END    0xFFFFFFFFu /* after every name's */
 #define POSITION_END 0x7FFFFFFFu
 #define BATCH        232u
+#define HASH_ANY     0xFFFFFFFFu
 
 /* What names are sorted by; when all three are equal, by their bytes. */
 struct list_key {
@@ -808,6 +814,8 @@ struct ext4_dir_list {
     uint32_t after;                    /* that of the next one, or ORDER_END */
     uint32_t count, next;              /* the batch's names, and the next to give */
     int read;                          /* there is a batch */
+    int scanned;                       /* the index is damaged: every block is read */
+    uint32_t hash;                     /* the EXT4_HASH_ it goes by, or HASH_ANY yet */
     int given;                         /* a name was given since the last seek: */
     struct list_key last;              /* the last one, */
     char last_name[EXT2_NAME_MAX + 1]; /* which nothing up to is given again */
@@ -821,7 +829,8 @@ struct list_fill {
     const struct ext2_node *d;
     struct ext2_window *w;
     struct ext4_dir_list *list;
-    uint32_t version; /* the EXT4_HASH_ of the directory */
+    uint32_t version;     /* the EXT4_HASH_ of the directory */
+    uint32_t least, most; /* the hashes of the last block's names lie between */
 };
 
 /** The position of the order `order`. */
@@ -920,8 +929,8 @@ static int list_put(const struct list_fill *f, const struct list_key *key, const
 }
 
 /** Take the names of block `block` of the directory that are to come into the
- * batch. 0 or -errno. */
-static int list_block(const struct list_fill *f, uint32_t block)
+ * batch, and note between which hashes all of its names lie. 0 or -errno. */
+static int list_block(struct list_fill *f, uint32_t block)
 {
     struct ext4_dir_list *list = f->list;
     uint32_t at = block << f->em->block_shift, end = at + f->em->block_size, here;
@@ -930,6 +939,8 @@ static int list_block(const struct list_fill *f, uint32_t block)
     struct ext2_scan sc;
     int rc = 0;
 
+    f->least = ORDER_END;
+    f->most = 0;
     while (at < end && rc == 0) {
         here = at;
         rc = ext2_dir_scan_in(f->em, f->d, f->w, &at, &sc, 0);
@@ -948,6 +959,8 @@ static int list_block(const struct list_fill *f, uint32_t block)
             (void)ext4_name_hash(&f->em->hash, f->version, sc.name, sc.name_len, &hash);
             key.order = hash.major + ORDER_DOTS;
             key.minor = hash.minor;
+            f->least = hash.major < f->least ? hash.major : f->least;
+            f->most = hash.major > f->most ? hash.major : f->most;
         }
         key.sum = ext2_name_sum(sc.name);
         if (key.order < list->from) {
@@ -966,14 +979,15 @@ static int list_block(const struct list_fill *f, uint32_t block)
 }
 
 /** Read the batch through the index: the first leaf that has a name to come,
- * and those after it that go on with its last hash. The next batch begins past
- * this one, so that a listing ends whatever the index says. 0,
+ * and those after it that go on with its last hash. The names of each leaf must
+ * lie where the index has them and the next batch past this one, so that a
+ * listing gives no name again and ends whatever the index says. 0,
  * EXT4_HTREE_DAMAGED or -errno. */
 static int list_index(struct list_fill *f)
 {
     struct ext4_dir_list *list = f->list;
     struct ext4_htree_way way;
-    uint32_t hash = list->from < ORDER_DOTS ? 0 : list->from - ORDER_DOTS;
+    uint32_t hash = list->from < ORDER_DOTS ? 0 : list->from - ORDER_DOTS, low, before;
     int rc;
 
     way.em = f->em;
@@ -987,19 +1001,27 @@ static int list_index(struct list_fill *f)
     rc = list->from < ORDER_DOTS ? list_block(f, 0) : 0;
     rc = rc == 0 ? way_down(&way, hash) : rc;
     while (rc == 0) {
+        low = way.low;
+        before = hash;
         rc = list_block(f, way.leaf);
         if (rc == 0) {
             rc = ext4_htree_next(&way, &hash);
         }
-        if (rc != 1) {
+        if (rc != 0 && rc != 1) {
             return rc;
+        }
+        if (rc == 1 && hash < before) {
+            return index_bad(&way, "its index is out of order");
+        }
+        if (f->least < low || (rc == 1 && f->most >= hash)) {
+            return index_bad(&way, "a name is not where its index has it");
+        }
+        if (rc == 0) {
+            return 0;
         }
         rc = 0;
         if (!(hash & 1u) && list->count > 0) {
             hash += ORDER_DOTS;
-            if (hash <= list->from) {
-                return index_bad(&way, "its index is out of order");
-            }
             list->after = hash < list->after ? hash : list->after;
             break;
         }
@@ -1007,8 +1029,9 @@ static int list_index(struct list_fill *f)
     return rc;
 }
 
-/** Read the batch that begins at `list->from`: through the index, or without
- * one that can be used from all the blocks. 0 or -errno. */
+/** Read the batch that begins at `list->from`: through the index, or, without
+ * one that can be used, from all the blocks, as the batches after it then are
+ * too. 0 or -errno. */
 static int list_read(struct list_fill *f)
 {
     struct ext4_dir_list *list = f->list;
@@ -1018,8 +1041,13 @@ static int list_read(struct list_fill *f)
     list->count = 0;
     list->next = 0;
     list->after = ORDER_END;
-    f->version = f->em->hash.version;
-    rc = ext4_dir_indexed(f->em, f->d) ? list_index(f) : EXT4_HTREE_DAMAGED;
+    f->version = list->hash == HASH_ANY ? f->em->hash.version : list->hash;
+    rc = EXT4_HTREE_DAMAGED;
+    if (ext4_dir_indexed(f->em, f->d) && !list->scanned) {
+        rc = list_index(f);
+        list->scanned = rc == EXT4_HTREE_DAMAGED;
+    }
+    list->hash = f->version;
     if (rc == EXT4_HTREE_DAMAGED) {
         list->count = 0;
         list->after = ORDER_END;
@@ -1066,7 +1094,8 @@ int ext4_list_begin(struct ext2_mount *em, struct ext2_dir_handle *h, uint32_t c
     }
     if (fresh || cursor == 0 || h->cursor != cursor) {
         list->from = list_order(cursor);
-        list->read = list->given = 0;
+        list->read = list->given = list->scanned = 0;
+        list->hash = fresh || cursor == 0 ? HASH_ANY : list->hash;
     } else if (list->read && list->version != d->dir_version) {
         if (list->next == list->count) {
             list->from = list->after;
@@ -1081,7 +1110,9 @@ int ext4_list_begin(struct ext2_mount *em, struct ext2_dir_handle *h, uint32_t c
 /** The next name of the listing of `h` in the order of the hashes, read through
  * `w`: 1 with the byte of its entry in `*at` and the position after it in
  * `*next`, 0 at the end, or -errno, with `w->unread` set for a block that could
- * not be read. The name is given once `ext4_list_take` says so. */
+ * not be read. The name is given once `ext4_list_take` says so. The position is
+ * never 0, where a listing starts anew, though a damaged directory may have a
+ * second "." to come. */
 int ext4_list_next(struct ext2_mount *em, struct ext2_dir_handle *h, struct ext2_window *w,
                    uint32_t *at, uint32_t *next)
 {
@@ -1108,6 +1139,7 @@ int ext4_list_next(struct ext2_mount *em, struct ext2_dir_handle *h, struct ext2
     *at = list->name[list->next].at;
     *next = list_position(list->next + 1 < list->count ? list->name[list->next + 1].key.order
                                                        : list->after);
+    *next = *next > 0 ? *next : 1;
     return 1;
 }
 
