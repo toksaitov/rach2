@@ -962,11 +962,13 @@ static int dump_wiphy(struct genl_dump *dump, struct genl_msg *msg)
 static void put_interface(struct genl_msg *msg, const struct sta *s, uint32_t seq)
 {
     struct nl80211_status st;
+    char name[NETDEV_NAME_SIZE];
 
     status_of(s, &st);
+    netdev_name_copy(s->netdev, name);
     genl_msg_begin(msg, &family, NL80211_CMD_NEW_INTERFACE, seq, 0, 0);
     nla_put_u32(msg, NL80211_ATTR_IFINDEX, (uint32_t)s->netdev->index);
-    nla_put_string(msg, NL80211_ATTR_IFNAME, s->netdev->name);
+    nla_put_string(msg, NL80211_ATTR_IFNAME, name);
     nla_put_u32(msg, NL80211_ATTR_IFTYPE, NL80211_IFTYPE_STATION);
     nla_put_u32(msg, NL80211_ATTR_WIPHY, s->radio->index);
     nla_put_u64(msg, NL80211_ATTR_WDEV, wdev_id(s));

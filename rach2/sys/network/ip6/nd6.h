@@ -133,7 +133,8 @@ int nd6_conf_get(int which, int key, int32_t *value);
  * as setting the next advertisement's, where Linux waits for the next, so that
  * start-up need not race the first router. Writing forwarding, disable_ipv6 or
  * use_tempaddr of `all` writes it of `default` and of every interface too.
- * Takes net_lock.
+ * Process context with no lock of the network's; takes the configuration's lock
+ * and net_lock.
  */
 int nd6_conf_set(int which, int key, int32_t value);
 

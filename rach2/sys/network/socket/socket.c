@@ -273,8 +273,8 @@ void net_ns_gone(struct netns *ns)
     ip6_frag_ns_gone(ns);
     ip6_pmtu_ns_gone(ns);
     ct_ns_gone(ns);
-    nft_ns_gone(ns);
     net_unlock(flags);
+    nft_ns_gone(ns);
 }
 
 /** Whether `s` is one of the sockets of `family` and `type` asked for, or

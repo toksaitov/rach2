@@ -1909,12 +1909,17 @@ static int32_t do_ping6(const unsigned long *args)
     uint8_t dst[16];
     uint16_t got = 0;
     uint8_t got_hlim = 0;
-    int rc;
+    uint32_t flags;
+    int rc, known;
 
     if (args[3] < 1 || args[3] > 255) {
         return -EINVAL;
     }
-    if (args[1] && (args[1] > 0x7ffffffful || !net_ns_seen() || !netdev_by_index((int)args[1]))) {
+    flags = net_enter();
+    known = !args[1] ||
+            (args[1] <= 0x7ffffffful && net_ns_seen() && netdev_by_index((int)args[1]) != NULL);
+    net_unlock(flags);
+    if (!known) {
         return -ENODEV;
     }
     if (args[2] != (uint32_t)args[2]) {

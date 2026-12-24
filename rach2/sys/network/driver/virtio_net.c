@@ -831,7 +831,7 @@ static void vnet_down(struct vnet *v)
  * its interface withdrawn from the stack as Linux's unregister_netdev
  * withdraws it (`netdev_withdraw`), and the device given back; the record
  * is then free for the next bind (`virtio_net_bind`). Process context,
- * under the big lock.
+ * under the big lock; takes the configuration's lock.
  */
 static void vnet_removed(struct virtio_dev *d)
 {
@@ -840,6 +840,7 @@ static void vnet_removed(struct virtio_dev *d)
     if (!v || v->vdev != d) {
         return;
     }
+    net_config_lock();
     if (v->up) {
         vnet_down(v);
     }
@@ -855,6 +856,7 @@ static void vnet_removed(struct virtio_dev *d)
     d->priv = 0;
     virtio_driver_unbind(d);
     v->vdev = 0;
+    net_config_unlock();
     virtio_put(d);
 }
 
@@ -1131,7 +1133,9 @@ static int vnet_init(struct netdev *nd, int nth)
     return NETDEV_UP;
 }
 
-int32_t virtio_net_bind(struct virtio_dev *vdev)
+/** `virtio_net_bind` under the configuration's lock, but for the device, which
+ * the caller gives back when this fails. */
+static int bind_locked(struct virtio_dev *vdev)
 {
     const pci_device_t *pci = virtio_pci_function(vdev);
     struct vnet *v = 0;
@@ -1146,7 +1150,6 @@ int32_t virtio_net_bind(struct virtio_dev *vdev)
     if (!v) {
         klog(KLOG_WARN, "virtio_net", "refused: %s: %d devices are driven already", vdev->name,
              VNET_MAX);
-        virtio_put(vdev);
         return -ENOSPC;
     }
     k_memset(v, 0, sizeof(*v));
@@ -1160,7 +1163,6 @@ int32_t virtio_net_bind(struct virtio_dev *vdev)
     rc = netdev_register(nd);
     if (rc != 0) {
         klog(KLOG_WARN, "virtio_net", "refused: %s: no interface: error %d", vdev->name, rc);
-        virtio_put(vdev);
         return rc;
     }
     v->vdev = vdev;
@@ -1169,11 +1171,23 @@ int32_t virtio_net_bind(struct virtio_dev *vdev)
         klog(KLOG_WARN, "virtio_net", "refused: %s: %s", vdev->name, vnet_err);
         netdev_unregister(nd);
         v->vdev = 0;
-        virtio_put(vdev);
         return rc;
     }
     v->nd = nd;
     vdev->removed = vnet_removed;
     klog(KLOG_INFO, "virtio_net", "bound: %s: %s", vdev->name, nd->name);
     return 0;
+}
+
+int32_t virtio_net_bind(struct virtio_dev *vdev)
+{
+    int rc;
+
+    net_config_lock();
+    rc = bind_locked(vdev);
+    net_config_unlock();
+    if (rc != 0) {
+        virtio_put(vdev);
+    }
+    return rc;
 }

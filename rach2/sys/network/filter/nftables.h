@@ -26,15 +26,18 @@ void nft_reply_begin(struct genl_msg *msg, unsigned type, uint8_t family, uint32
 #define NFNL_SUBSYS_NFTABLES 10u
 
 /** Answer one bounded nf_tables query. Mutations require a batch. The
- * caller has checked the sender's network namespace and CAP_NET_ADMIN. */
+ * caller has checked the sender's network namespace and CAP_NET_ADMIN, and has
+ * the lock of the requests (`nfnl_lock`). */
 int nft_request(struct socket *sock, uint32_t port, const uint8_t *req, unsigned len);
 
 /** Apply the bounded messages between BATCH_BEGIN and BATCH_END as one
  * transaction. No change is visible on failure. Returns the result of
- * queueing the acknowledgements for the send. */
+ * queueing the acknowledgements for the send. Called as `nft_request`. */
 int nft_batch(struct socket *sock, uint32_t port, const uint8_t *begin, const uint8_t *end);
 
-/** Free a namespace's ruleset under net_lock before its address is reused. */
+/** Free the ruleset of a namespace that has ended and through which no packet
+ * goes any more, before its address is reused. Process context without
+ * net_lock; takes the lock of the requests. */
 void nft_ns_gone(const struct netns *ns);
 
 /** Register the supported filter chain hooks during component startup. */

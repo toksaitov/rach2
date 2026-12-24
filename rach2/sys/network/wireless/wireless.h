@@ -161,15 +161,16 @@ struct wlan_work {
 /**
  * Register a driver-owned radio and create phyN and wlanN, initially down.
  * Call from process context under the big lock, without net_lock; takes the
- * station's lock. Returns 0 and *out, or -EINVAL/-ENOSPC/-ENOMEM with no
- * registration. Radio storage and its ops remain valid until
- * wlan_unregister_radio returns.
+ * configuration's lock (`net_config_lock`) and in it the station's. Returns 0
+ * and *out, or -EINVAL/-ENOSPC/-ENOMEM with no registration. Radio storage and
+ * its ops remain valid until wlan_unregister_radio returns.
  */
 int wlan_register_radio(struct wlan_radio *radio, struct wlan **out);
 
 /** Stop radio, cancel scans, drain work, status and the interface's requests
- * to go down, and remove interfaces. Process context under the big lock, not
- * the station's, which it takes, and without net_lock; never the wireless
+ * to go down, and remove interfaces, waiting for whoever holds one
+ * (`netdev_hold`). Process context under the big lock, not the station's or the
+ * configuration's, which it takes, and without net_lock; never the wireless
  * worker, whose work it waits for; may sleep. Frees
  * registry-owned wlan only. Driver must prevent new IRQ callbacks before
  * this call returns. */

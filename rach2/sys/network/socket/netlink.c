@@ -453,17 +453,16 @@ void netlink_close(struct socket *sock)
     struct netlink_state *st = state_of(sock);
     struct netlink_state **link = &states;
     uint32_t flags;
-    int big;
 
     if (!st) {
         return;
     }
-    /* A release and the end of a namespace change what the big lock guards. It
-     * is taken before the port is free, so that no request of a socket that is
-     * given the port next comes before the release of this one. */
-    big = st->protocol == NETLINK_GENERIC || proto_of(st->protocol) || st->ns != &init_netns;
-    if (big) {
-        bkl_enter();
+    /* Before the port is free, so that no request of a socket that is given the
+     * port next comes before the release of this one. */
+    if (st->protocol == NETLINK_GENERIC && st->pid) {
+        genl_release(st->pid);
+    } else if (st->pid && proto_of(st->protocol) && proto_of(st->protocol)->release) {
+        proto_of(st->protocol)->release(st->pid);
     }
     flags = net_lock();
     while (*link && *link != st) {
@@ -475,15 +474,7 @@ void netlink_close(struct socket *sock)
     sock->netlink = 0;
     sock->rq.count = 0;
     net_unlock(flags);
-    if (st->protocol == NETLINK_GENERIC && st->pid) {
-        genl_release(st->pid);
-    } else if (st->pid && proto_of(st->protocol) && proto_of(st->protocol)->release) {
-        proto_of(st->protocol)->release(st->pid);
-    }
     ns_put(&st->ns->c);
-    if (big) {
-        bkl_exit();
-    }
     while (st->head) {
         struct nl_dgram *d = st->head;
 
@@ -4184,7 +4175,11 @@ int32_t netlink_send(struct socket *sock, const uint8_t *buf, uint32_t len)
 
 /** Answer the requests in the `len` bytes at `buf`, sent on `sock`, whose state
  * is `st`, bound, in the namespace the caller acts in, as `netlink_send` says.
- * The caller holds the big lock. */
+ * Each of NETLINK_ROUTE's is answered under the configuration's lock, as Linux
+ * answers most under its RTNL: one changes the configuration, or lists a table
+ * of it a bracket at a time, and must find it unchanged in the next. The other
+ * protocols' have locks of their own: a generic family's (`genl_family`),
+ * netfilter's (`nfnl_lock`), and those of the sockets' tables. */
 static int32_t send_in(struct socket *sock, struct netlink_state *st, const uint8_t *buf,
                        uint32_t len)
 {
@@ -4229,7 +4224,9 @@ static int32_t send_in(struct socket *sock, struct netlink_state *st, const uint
         if ((get16(buf + at + 6) & NLM_F_REQUEST) && st->protocol == NETLINK_SOCK_DIAG) {
             diag_answer(b, buf + at, get16(buf + at + 4), get16(buf + at + 6), mlen - NLMSG_HDRLEN);
         } else if (get16(buf + at + 6) & NLM_F_REQUEST) {
+            net_config_lock();
             answer(b, buf + at, get16(buf + at + 4), get16(buf + at + 6), mlen - NLMSG_HDRLEN);
+            net_config_unlock();
         }
         at += (mlen + 3u) & ~3u;
     }
@@ -4239,10 +4236,6 @@ static int32_t send_in(struct socket *sock, struct netlink_state *st, const uint
     return failed ? -ENOMEM : (int32_t)len;
 }
 
-/** The requests are answered under the big lock, as Linux answers most under
- * its RTNL: one changes the configuration, or lists a table of it a bracket at
- * a time, and must find it unchanged in the next. A uevent passed on reads the
- * sockets alone. */
 int32_t netlink_send_to(struct socket *sock, const uint8_t *buf, uint32_t len,
                         const struct nl_dest *dst)
 {
@@ -4255,13 +4248,11 @@ int32_t netlink_send_to(struct socket *sock, const uint8_t *buf, uint32_t len,
         return !dst || (dst->pid == 0 && dst->group == 0) ? (int32_t)len
                                                           : uevent_pass(st, buf, len, dst);
     }
-    bkl_enter();
     lent = net_ns_lend(st->ns);
-    rc = lent < 0 ? lent : send_in(sock, st, buf, len);
-    if (lent > 0) {
+    rc = send_in(sock, st, buf, len);
+    if (lent) {
         net_ns_return();
     }
-    bkl_exit();
     return rc;
 }
 

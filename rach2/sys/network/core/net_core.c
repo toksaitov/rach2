@@ -8,6 +8,7 @@
 #include "../../lib/kirq.h"
 #include "../../lib/spinlock.h"
 #include "../../panic.h"
+#include "../../proc/mutex.h"
 #include "../../proc/percpu.h"
 #include "../../proc/smp.h"
 #include "../../klog.h"
@@ -104,23 +105,24 @@ void write32be(uint8_t *p, uint32_t value)
  */
 int init_network(void)
 {
-    int i;
+    int i, found;
 
     ip_loop_init();
     tcp_init();
     socket_init();
     nd6_init();
 
-    if (!netdev_probe()) {
-        return 0;
+    net_config_lock();
+    found = netdev_probe();
+    if (found) {
+        netconf_publish();
+        netconf_apply_by_mac();
+        for (i = 0; i < netdev_count(); i++) {
+            netconf_set_up(netdev_at(i), 1);
+        }
     }
-    netconf_publish();
-    netconf_apply_by_mac();
-    for (i = 0; i < netdev_count(); i++) {
-        netconf_set_up(netdev_at(i), 1);
-    }
-
-    return 1;
+    net_config_unlock();
+    return found;
 }
 
 const char *net_status(void)
@@ -170,6 +172,37 @@ void net_print_info(void)
     }
     netconsole_print_info();
 }
+
+/* The configuration's lock, Linux's `rtnl_mutex` (net/core/rtnetlink.c). */
+#ifdef RACH2_LOCKDEP
+static struct mutex config_lock = {0, -1, 0, {0}, LOCKDEP_MAP_STATIC("net_config")};
+#else
+static struct mutex config_lock = {0, -1, 0, {0}};
+#endif
+
+void net_config_lock(void)
+{
+    mutex_lock(&config_lock);
+}
+
+int net_config_trylock(void)
+{
+    return mutex_trylock(&config_lock);
+}
+
+void net_config_unlock(void)
+{
+    mutex_unlock(&config_lock);
+}
+
+#ifdef RACH2_LOCKDEP
+void net_assert_config(void)
+{
+    if (!mutex_held(&config_lock) && !k_panicking()) {
+        k_panic("net: a change of the configuration without its lock");
+    }
+}
+#endif
 
 /* A processor's own lock of the stack, which its `net_enter` takes, on a cache
  * line of its own, and whether the processor has ever been in a bracket. The
