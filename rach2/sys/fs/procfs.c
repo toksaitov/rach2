@@ -2054,6 +2054,7 @@ static int fd_ref_of(fd_entry_t *copy, struct vfs_ref *out, char *path, int how,
         if (out->mnt && out->node && fd_mount_taken(out->mnt, how)) {
             rc = vfs_enter_held(out->mnt);
             if (rc == 0) {
+                fd_object(file, out); /* a write may move a KRFFS node meanwhile */
                 vfs_ref_hold(out);
                 if (path) {
                     rc = mount_fd_path(fd, out, path, VFS_PATH_MAX, how == PROCFS_FD_SOURCE);

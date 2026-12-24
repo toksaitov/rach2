@@ -2553,11 +2553,10 @@ static int32_t path_cut_root(char *path, const char *root)
  * its own.
  *
  * The root is held while its path is rebuilt from its volume, which may
- * sleep, as `cwd_global` holds it: a thread that shares the directories
- * (CLONE_FS) may chroot meanwhile and let the old root go. Returns 0; -EBUSY
- * for a root on a mount being unmounted; or the error `vfs_node_path` gives
- * for the root. The caller holds the big lock; `procfs_root_path` is for one
- * that does not.
+ * sleep (`vfs_root_take`): a thread that shares the directories (CLONE_FS) may
+ * chroot meanwhile and let the old root go. Returns 0; -EBUSY for a root on a
+ * mount being unmounted; or the error `vfs_node_path` gives for the root. The
+ * caller holds the big lock; `procfs_root_path` is for one that does not.
  */
 static int32_t root_global(char *root)
 {
@@ -2569,14 +2568,11 @@ static int32_t root_global(char *root)
         root[1] = '\0';
         return 0;
     }
-    r.mnt = current_proc->fs->root_mnt;
-    r.node = current_proc->fs->root_node;
-    if (vfs_enter(r.mnt) != 0) {
-        return -EBUSY;
+    rc = vfs_root_take(&r);
+    if (rc == 0) {
+        rc = vfs_node_path(r.mnt, r.node, root, VFS_PATH_MAX);
+        vfs_ref_release(&r);
     }
-    vfs_ref_hold(&r);
-    rc = vfs_node_path(r.mnt, r.node, root, VFS_PATH_MAX);
-    vfs_ref_release(&r);
     return rc;
 }
 
@@ -9740,18 +9736,14 @@ static int xattr_fd_ref(const fd_entry_t *e, struct vfs_ref *ref)
 
     if (!ofd)
         return 1;
-    if (ofd->vmnt) {
-        ref->mnt = ofd->vmnt;
-        ref->node = ofd->vnode;
-    } else if (ofd->synth_mnt && ofd->synth_mnt->type == &vfs_devfs_type) {
-        ref->mnt = ofd->synth_mnt;
-        ref->node = ofd->synth_node;
-    } else {
+    ref->mnt = ofd->vmnt ? ofd->vmnt : ofd->synth_mnt;
+    if (!ref->mnt || (!ofd->vmnt && ref->mnt->type != &vfs_devfs_type))
         return 1;
-    }
     rc = vfs_enter_held(ref->mnt);
-    if (!rc)
+    if (rc == 0) {
+        ref->node = ofd->vmnt ? ofd->vnode : ofd->synth_node;
         vfs_ref_hold(ref);
+    }
     return rc;
 }
 
@@ -12353,8 +12345,6 @@ static int32_t root_check(const struct vfs_ref *ref)
 static int32_t cwd_global(char *buf)
 {
     uint32_t cl = (uint32_t)k_strlen(proc_cwd(current_proc));
-    struct vfs_ref root;
-    struct vfs_mount *mnt;
     char *rpath;
     uint32_t rl;
     int32_t rc;
@@ -12364,23 +12354,14 @@ static int32_t cwd_global(char *buf)
         k_memmove(buf, buf + 1, cl);
         return 0;
     }
-    root.mnt = current_proc->fs->root_mnt;
-    root.node = current_proc->fs->root_node;
-    if (!root.mnt) {
+    if (!current_proc->fs->root_mnt) {
         return 0;
     }
     rpath = path_buf_get();
     if (!rpath) {
         return -ENOMEM;
     }
-    mnt = root.mnt;
-    if (vfs_enter(mnt) != 0) {
-        path_buf_put(rpath);
-        return -EBUSY;
-    }
-    vfs_ref_hold(&root);
-    rc = vfs_node_path(mnt, root.node, rpath, VFS_PATH_MAX);
-    vfs_ref_release(&root);
+    rc = root_global(rpath);
     if (rc == 0) {
         rl = (uint32_t)k_strlen(rpath);
         if (cl == 1) {
@@ -16002,19 +15983,35 @@ static void statx_from_kstat(struct linux_statx *sx, const struct kstat *st)
     }
 }
 
+/** The mount of the number `id` that `stat` gives, one more than its slot's,
+ * entered for `vfs_leave`; NULL for none or one that cannot be entered. The
+ * tree lock keeps the record meanwhile, and no unmount is deciding under it.
+ * May sleep. */
+static struct vfs_mount *mount_entered(uint32_t id)
+{
+    struct vfs_mount *m;
+
+    vfs_tree_lock();
+    m = id != 0 ? vfs_mount_at((int)id - 1) : NULL;
+    if (m && vfs_enter(m) != 0) {
+        m = NULL;
+    }
+    vfs_tree_unlock();
+    return m;
+}
+
 /** Whether the file of the attributes `st` is the root of the mount it is
  * on, by its inode number, which no other node of the mount has. The mount is
  * the one of its number now: no more than a flag is wrong when it was unmounted
  * since the attributes were read and another has the number. */
 static int stat_mount_root(const struct kstat *st)
 {
-    struct vfs_mount *m;
+    struct vfs_mount *m = mount_entered((uint32_t)st->st_mnt_id);
     struct kstat root;
     struct vfs_ref ref;
     int is = 0;
 
-    m = st->st_mnt_id ? vfs_mount_at((int)st->st_mnt_id - 1) : NULL;
-    if (m && vfs_enter(m) == 0) {
+    if (m) {
         ref.mnt = m;
         ref.node = m->root;
         vfs_ref_hold(&ref);
@@ -16356,7 +16353,7 @@ static int32_t handle_path(struct vfs_mount *m, uint64_t ino, char *path)
     }
     root.mnt = m;
     root.node = m->root;
-    rc = vfs_enter(m) != 0 ? -ESTALE : 0;
+    rc = vfs_enter_held(m) != 0 ? -ESTALE : 0;
     if (rc == 0) {
         vfs_ref_hold(&root);
         rc = vfs_node_path(m, m->root, path, VFS_PATH_MAX);
@@ -16459,10 +16456,7 @@ long sys_open_by_handle_at(isr_params_t *params)
     if (!proc_capable(current_proc, CAP_DAC_READ_SEARCH)) {
         return -EPERM;
     }
-    m = kst.st_mnt_id ? vfs_mount_at((int)kst.st_mnt_id - 1) : NULL;
-    if (m && vfs_enter(m) != 0) {
-        m = NULL;
-    }
+    m = mount_entered((uint32_t)kst.st_mnt_id);
     if (m) {
         vfs_mount_get(m);
         vfs_leave(m);
