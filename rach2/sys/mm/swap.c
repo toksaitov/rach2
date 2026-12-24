@@ -1496,11 +1496,12 @@ void swap_area_publish(int index)
 
     swap_areas[index].flags = SWAP_AREA_USED | SWAP_AREA_WRITE;
     _active++;
-    spin_unlock_irqrestore(&swap_lock, flags);
     lru_set_anon_reclaim(swap_reclaim);
+    spin_unlock_irqrestore(&swap_lock, flags);
 }
 
-/** Set whether the area at `index` takes pages. */
+/** Set whether the area at `index` takes pages, and in the same step whether
+ * reclaim may send any page to swap, which a swapon decides beside this. */
 static void area_write(int index, int write)
 {
     uint32_t flags = spin_lock_irqsave(&swap_lock);
@@ -1513,8 +1514,8 @@ static void area_write(int index, int write)
         a->flags &= ~SWAP_AREA_WRITE;
         _active--;
     }
-    spin_unlock_irqrestore(&swap_lock, flags);
     lru_set_anon_reclaim(_active ? swap_reclaim : NULL);
+    spin_unlock_irqrestore(&swap_lock, flags);
 }
 
 /** The slots of the area at `index` still in use. */
@@ -1546,7 +1547,7 @@ static void area_flush_cache(int index)
 
 /* The mark of the last pass of any swapoff (`struct space_walk`), counted
  * across calls so that one call's marks never pass a space over in the
- * next; swapon's mutex keeps one call at a time. */
+ * next; swapoff's mutex keeps one call at a time. */
 static uint32_t _drain_mark;
 
 int swap_area_drain(int index)
