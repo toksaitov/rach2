@@ -42,7 +42,6 @@
 #include "../proc/mutex.h"
 #include "../proc/process.h"
 #include "../proc/sched.h"
-#include "../proc/smp.h"
 #include "../proc/wait_queue.h"
 #include "../timer.h"
 #include "../udelay.h"
@@ -201,19 +200,14 @@ static block_device_t *view_of(struct disk *d, int k)
     return k < 0 ? &d->whole.part.device : &d->views[k].part.device;
 }
 
-/** What holds the disk `d` by the counts that are kept: its open nodes, the
- * claims on it, its requests, its mounts and their users. */
+/** What holds the disk `d` by the counts that are kept: its open nodes and
+ * the claims on it, then its mounts and their users. */
 static int counted_holds(struct disk *d)
 {
-    int k, held = disk_holds(d), parts;
-    uint32_t flags = disks_lock();
-    block_device_t *dev = d->dev; /* NULL, with no request, once released */
+    int k, held = disk_holds(d), parts = parts_of(d);
 
-    parts = d->table.count;
-    disks_unlock(flags);
-    held += block_device_holds(dev);
     for (k = -1; k < parts; k++) {
-        held += block_device_holds(view_of(d, k)) + vfs_device_holds(view_of(d, k));
+        held += vfs_device_holds(view_of(d, k));
     }
     return held;
 }
@@ -230,6 +224,30 @@ static int buffer_holds(struct disk *d)
     return held;
 }
 
+/** The requests of the disk `d` that its device may still answer. */
+static int request_holds(struct disk *d)
+{
+    int k, held = 0, parts;
+    uint32_t flags = disks_lock();
+    block_device_t *dev = d->dev; /* NULL, with no request, once released */
+
+    parts = d->table.count;
+    disks_unlock(flags);
+    for (k = -1; k < parts; k++) {
+        held += block_device_holds(view_of(d, k));
+    }
+    return held + block_device_holds(dev);
+}
+
+/** Everything that holds the disk `d`, counted in the order of `stick_held`. */
+static int all_holds(struct disk *d)
+{
+    int held = counted_holds(d);
+
+    held += buffer_holds(d);
+    return held + request_holds(d);
+}
+
 int usbdisk_holds(int n)
 {
     struct usbdisk s;
@@ -237,17 +255,25 @@ int usbdisk_holds(int n)
     if (n < 0 || n >= USBDISK_MAX || !stick_look(n, &s) || !s.disk) {
         return 0;
     }
-    return counted_holds(s.disk) + buffer_holds(s.disk);
+    return all_holds(s.disk);
 }
 
-/** Whether anything holds the stick `n`. The cache is asked only when no
- * count holds it: a stick that was pulled while mounted is asked about ten
- * times a second until its mount goes. */
+/**
+ * Whether anything holds the stick `n`, whose nodes are hidden.
+ *
+ * Each kind of holder is looked at only once what could begin it anew was seen
+ * to have ended, as in `vblk_disk_held`: nothing opens or claims a disk
+ * withdrawn, a claim ends after its mount has its record, a buffer is read or
+ * written for one of those, and a request is made for a buffer or an open. So
+ * no holder passes from a count not yet read to one already read. The cache is
+ * asked only when no count before it holds the stick: one that was pulled while
+ * mounted is asked about ten times a second until its mount goes.
+ */
 static int stick_held(int n)
 {
     struct disk *d = sticks[n].disk;
 
-    return d && (counted_holds(d) != 0 || buffer_holds(d) != 0);
+    return d && (counted_holds(d) != 0 || buffer_holds(d) != 0 || request_holds(d) != 0);
 }
 
 /** Whether the caller can sleep for a stick's answer: a thread in a call or
@@ -363,8 +389,7 @@ static void bring_up(int n)
 
 /** The stick has gone: hide its nodes, and tell the loop devices and the
  * buffer cache that each of its views has gone. The cache's write lock may
- * be waited for, and the big lock is let go meanwhile; the disk stays, since
- * only a marked stick is reclaimed. */
+ * be waited for; the disk stays, since only a marked stick is reclaimed. */
 static void close_down(int n)
 {
     struct disk *d = sticks[n].disk;
@@ -482,15 +507,13 @@ static int pass_due(void *arg)
  * arrived or left, and ten a second while a stick that has gone is held.
  *
  * It is marked as inside a call while it passes, as the flusher is
- * (fs/writeback.c), so that a stick sleeps it for each sector of a table,
- * and holds the big lock but where it sleeps.
+ * (fs/writeback.c), so that a stick sleeps it for each sector of a table.
  */
 static void storage_main(void)
 {
     uint64_t deadline;
 
     arch_irq_enable();
-    bkl_enter();
     for (;;) {
         current_proc->in_syscall = 1;
         sched_mb();
@@ -590,7 +613,7 @@ static int stick_line(const struct usbdisk *s, char *out, int size)
     }
     if (s->state == STICK_CLOSING) {
         at = put(out, size, at, " holds ");
-        at = putnum(out, size, at, d ? (uint32_t)(counted_holds(d) + buffer_holds(d)) : 0u);
+        at = putnum(out, size, at, d ? (uint32_t)all_holds(d) : 0u);
     }
     at = put(out, size, at, "\n");
     out[at] = '\0';
