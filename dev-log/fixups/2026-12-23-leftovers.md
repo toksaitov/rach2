@@ -151,7 +151,7 @@ Stops and waits without an end:
 | Each end of a child of a process with a `chroot` damaged the kernel's heap. The eighteenth has it; since when was not looked | `cd84e70f9` | nineteenth |
 | A thread that waits for a child, a shared futex whose page had been to swap, and the waiter of an io_uring whose thread had ended slept for ever | `06d8873ce`, `10e838c7a`, `5289095f2` | nineteenth |
 | * A read of a wired card's counts beside its unbind called address 0. The eighteenth has it | `c24fe8b716` | nineteenth |
-| A power off waited for a lock that a stopped processor held | `b043fff30b` | nineteenth |
+| A power off waited for ever for a lock that a stopped processor held; forced, not met | `b043fff30b` | nineteenth |
 
 ## Checked
 
@@ -168,9 +168,9 @@ On the last head, `9efd40750c`, and those just below it. Between `334f344b5` and
 Over the whole fix-up:
 
 * **Power cuts.** `runtime` of ext2cut passed for every install from the fourth to the nineteenth but the eighth, which changed no write: 6,010 to 6,295 cuts each. The second had 865,772 cuts of all its cases on its kernels, the third 243,869, and the fourteenth's joins 30,291 and 25,783. `mapped`, stores through shared mappings, passed on the fifteenth to the seventeenth.
-* **Races.** From the seventh to the seventeenth each closed head ran 10,145 paths asked beside renames, and names, mounts, timers and sleeps raced, on two or three kernels: nothing wrong but what was then repaired.
-* **The installation.** Each part from the first on was walked in a UEFI guest first. The power cuts at its writes ran on the first to the fifth, 19 of them on the fifth's kernel. Its steps and the choice of what boots have not changed since.
-* **On the LENOVO.** Every part had a trial start before its install, but for the thirteenth and some later closed heads, of which an earlier head was tried. After each install `e2fsck` found both volumes clean and no unit had failed.
+* **Races.** From the ninth to the seventeenth each closed head, or the one just below it, ran 10,145 paths asked beside renames, and from the twelfth on names, mounts, timers and sleeps raced too: 0 wrong and none lost.
+* **The installation.** It was walked in a UEFI guest for each part before the part was installed. The power cuts at its writes ran for the first, the third, the fourth and the fifth, 19 of them on the fifth's kernel. The scripts have since changed in their values and in what is copied, not in the order of the writes that decide what boots.
+* **On the LENOVO.** Up to the ninth the system of each part had a trial start before its install, and from the tenth on an earlier head of it, where its record names one. After the first, the third, the fourth, the ninth to the eleventh, the seventeenth and the eighteenth no unit had failed, and `e2fsck` found both volumes clean after the first, the third to the fifth and the seventh to the eleventh; the other records do not say.
 
 ## Not checked, owed to the next end
 
@@ -178,7 +178,7 @@ Over the whole fix-up:
 * **125 of the 376 host tests** on the last head. One pass takes about two minutes, by loop d's estimate.
 * **The LENOVO with the last head,** beyond what the record of the nineteenth names once it is installed. KVM on an Intel processor and a real function given to a guest have run nowhere with this code.
 * **Memory on the LENOVO.** The long case last passed on the second install's kernel, and so did cases 2 to 5. `mm/` has been rewritten in part since. A limit of a memory group (`memory.high`, `memory.max`) was not loaded with the new reclaim, and no swap area was tried on a disk that fails.
-* **ext2cut's other cases.** Of its 26 cases only `runtime` ran on the last head, and `mapped` ran last on the seventeenth.
+* **ext2cut's other cases.** Of its 23 cases only `runtime` ran on the last head, and `mapped` ran last on the seventeenth.
 * **i686** beyond its races and one pass of the small system under the lock checker.
 * **Real devices on the LENOVO:** a USB stick at all, and one pulled while it is written; the PS/2 keyboard's reconnect; the wireless card under load; the volume keys beside a game's sound; a right and a wrong password in the password dialog, which passed in a guest.
 * **The installation:** its 19 power cuts on any kernel after the fifth's, `try` and `untry` with the values of the seventh and later parts, and `nixcheck.sh` with its `apps` on any system after the second's.
@@ -190,7 +190,7 @@ Over the whole fix-up:
 
 As of `9efd40750c`. The three first ones are the ones to look at.
 
-* **A guest on the testing host stopped twice on 23 December,** at 19:20 and 21:47, and nobody knows why (#6923). The likelier cause is a fault of QEMU 10.2, which can sleep over a request; `b043fff30b` closes the one way that was found in the kernel.
+* **A guest on the testing host stopped twice on 23 December,** at 19:20 and 21:47, and nobody knows why (#6923). The likelier cause is QEMU, which can sleep over a request of its guest; that is not proved. The one hang found in the kernel, at a power off, was forced and is repaired by `b043fff30b`, but neither guest could well reach it ([power-off-stop.md](../94-big-lock/power-off-stop.md)).
 * **A power cut can still take what `git` has just written** in two cases: a program syncs the file it renames and not the others that it names; and a commit after `git gc` or `git pack-refs`, in 24 of 3,680 cuts, all of them while the disk was written (#6926). `later/rename-after-names` repairs the second. It was left out, since each rename to a free name then costs a flush.
 * **A USB camera that streams over a bulk endpoint** stops at its start or after a few frames ([graphics.md](../94-big-lock/graphics.md)).
 
