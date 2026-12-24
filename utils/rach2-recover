@@ -89,7 +89,7 @@ ask_device() { # ask_device PROMPT
 
 # ---- the steps ----
 
-# Asks for a partition and checks its ext2 file system with `e2fsck -f -n`,
+# Asks for a partition and checks its file system with `e2fsck -f -n`,
 # which writes nothing, and says how to repair it when the check finds faults:
 # `-p` mends what a power cut leaves and exits with status 4 on anything else,
 # which only `-y`, yes to every question, mends without a person's answers.

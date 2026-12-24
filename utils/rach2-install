@@ -19,10 +19,10 @@
 # reason, because a person standing at a machine with two disks in it needs
 # to know which one was passed over and for what.
 #
-# Usage: rach2-install [--zone ZONE] [--source DIR]
+# Usage: rach2-install [--zone ZONE] [--data-type TYPE] [--source DIR]
 #        rach2-install [--console term] [--i915] [--zone ZONE]
 #                      [--root-key FILE] --update IMAGE DISK
-#        rach2-install --data DISK SIZE
+#        rach2-install [--data-type TYPE] --data DISK SIZE
 #        rach2-install --slots DISK
 #
 # `--source DIR` takes the image and its manifest from a directory already
@@ -42,20 +42,21 @@
 # kiosk's configuration, its /etc/fstab, the server's host keys, the accounts'
 # own keys and the home directories, root's among them, are copied off the root
 # first and written back afterwards, so a password changed after the install is
-# still the machine's password, a saved network still joins, and an agent
-# signed in there is still signed in. A kept /etc/fstab without a line for
-# /data gains the image's. The image's accounts, groups and group members that the
-# machine lacks are merged into its account files, as merge_accounts says. The
-# root is grown again into its partition. The machine is saved to its recovery
-# system for the whole of the write and the new root is armed for one trial
-# boot, so an update cut off by a power cut, or one that does not come up, costs
-# a reboot into recovery and not a visit to the machine: the update requires a
-# recovery system on the disk that would start, and a copy of the old root on a
-# volume that outlives the cut, before it destroys anything. Kernel slots
-# smaller than the size of this version's slots, which `bootctl status` prints,
-# are grown to it. An MBR disk is converted on the way to boot by UEFI as well,
-# when GRUB's EFI image is beside IMAGE: it keeps its MBR, and its boot
-# partition becomes the EFI system partition.
+# still the machine's password, a saved network still joins, and an agent signed
+# in there is still signed in. A kept /etc/fstab without a line for /data gains
+# the image's, and one that calls the root or the data partition ext2 gives the
+# choice of ext4, ext3 and ext2 to the volume. The image's accounts, groups and
+# group members that the machine lacks are merged into its account files, as
+# merge_accounts says. The root is grown again into its partition. The machine
+# is saved to its recovery system for the whole of the write and the new root is
+# armed for one trial boot, so an update cut off by a power cut, or one that
+# does not come up, costs a reboot into recovery and not a visit to the machine:
+# the update requires a recovery system on the disk that would start, and a copy
+# of the old root on a volume that outlives the cut, before it destroys
+# anything. Kernel slots smaller than the size of this version's slots, which
+# `bootctl status` prints, are grown to it. An MBR disk is converted on the way
+# to boot by UEFI as well, when GRUB's EFI image is beside IMAGE: it keeps its
+# MBR, and its boot partition becomes the EFI system partition.
 #
 # An update gives the boot menu the layout tools/image/mkdisk_grub.sh now
 # writes, with an entry for each desktop the new root offers, unless it has
@@ -80,12 +81,14 @@
 # system builds, and moves its backup to the disk's last sectors, where a
 # reader looks for it on a disk larger than the image. It grows the root to
 # the size asked for, 64 GiB unless another is given, and makes the rest of
-# the disk the data partition, entry 6, an ext2 volume labelled `Rach2 data`
+# the disk the data partition, entry 6, a volume labelled `Rach2 data`
 # for what the machine keeps across updates of its root: games, the disks of
 # virtual machines, caches and the trial roots `bootctl rootimage` boots. An
 # update writes the root's partition, and of the data partition only the
 # directory rach2-update-keep, where it keeps a copy of the old root until
 # it finishes.
+#
+# `--data-type TYPE` makes that volume ext2, as without it, ext3 or ext4.
 #
 # `--data DISK SIZE` makes room for the data partition on a disk installed
 # without one, from the recovery system: it checks the root, shrinks its file
@@ -116,6 +119,11 @@ TARGET_MNT=/mnt/install-root
 RECOVERY_MNT=/mnt/install-recovery
 BOOT_MNT=/mnt/install-boot
 DATA_MNT=/mnt/install-data
+# The types a volume of this system may have, for mount(8), which tries each
+# in turn; the kernel refuses one whose features the volume passes. A mount
+# that only looks at a volume, which may be another system's, adds `noload`:
+# a read-only mount replays a journal, which writes the disk.
+EXT_TYPES=ext4,ext3,ext2
 # The directory at the top of the volume that holds an update's copy of the
 # root's homes and configuration, `keep.tar`, while the root is written.
 KEEP_STORE=rach2-update-keep
@@ -440,6 +448,8 @@ root_key=""
 zone=""
 data_disk=""
 data_size=""
+# The type of the data partition's file system, when this run makes it.
+data_type=""
 slots_disk=""
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -453,6 +463,14 @@ while [ $# -gt 0 ]; do
             data_disk=$2
             data_size=$3
             shift 3
+            ;;
+        --data-type)
+            [ $# -ge 2 ] || die "--data-type takes ext2, ext3 or ext4"
+            case "$2" in
+                ext2 | ext3 | ext4) data_type=$2 ;;
+                *) die "--data-type takes ext2, ext3 or ext4" ;;
+            esac
+            shift 2
             ;;
         --source)
             [ $# -ge 2 ] || die "--source takes a directory"
@@ -488,12 +506,14 @@ while [ $# -gt 0 ]; do
             shift 3
             ;;
         *)
-            die "usage: $ME [--zone ZONE] [--source DIR] | $ME [--console term] [--i915] [--zone ZONE] [--root-key FILE] --update IMAGE DISK | $ME --data DISK SIZE | $ME --slots DISK"
+            die "usage: $ME [--zone ZONE] [--data-type TYPE] [--source DIR] | $ME [--console term] [--i915] [--zone ZONE] [--root-key FILE] --update IMAGE DISK | $ME [--data-type TYPE] --data DISK SIZE | $ME --slots DISK"
             ;;
     esac
 done
 [ -z "$zone" ] || [ -z "$data_disk$slots_disk" ] ||
     die "--zone is for an install or an update"
+[ -z "$data_type" ] || [ -z "$update_image$slots_disk" ] ||
+    die "--data-type is for an install or --data"
 [ -z "$update_console" ] || [ -n "$update_image" ] ||
     die "--console requires --update"
 [ -z "$update_i915" ] || [ -n "$update_image" ] ||
@@ -1157,6 +1177,19 @@ add_lines() {
         printf '\n' >> "$1" || return 1
     fi
     printf '%s\n' "$2" >> "$1"
+}
+
+# old_types FSTAB [lines]: prints the file FSTAB with EXT_TYPES in place of
+# the type ext2 on the lines of the root and the data partition, which the
+# system names by their labels, or with `lines` those lines alone.
+old_types() {
+    awk -v types="$EXT_TYPES" -v lines="${2:-}" '
+        ($1 == "LABEL=rach2" || $1 == "LABEL=Rach2\\040data") && $3 == "ext2" {
+            $3 = types
+            old = 1
+        }
+        !lines || old { print }
+        { old = 0 }' "$1"
 }
 
 # merge_accounts IMAGE DEST SCOPE: merges the account files of the root at
@@ -2143,16 +2176,16 @@ boot_kept() { # boot_kept DISK
     return "$slot_ours"
 }
 
-# Status 0 when DISK, a whole disk, carries a root of this system, an ext2
-# partition with /etc/passwd and /etc/rach2, which no other system writes,
-# or, when none reads, a recovery partition with the recovery kernel and a
-# whole archive of the configuration, which an update takes in the root's
-# place. Status 1 otherwise. Every partition is mounted read-only.
+# Status 0 when DISK, a whole disk, carries a root of this system, an ext2, ext3
+# or ext4 partition with /etc/passwd and /etc/rach2, which no other system
+# writes, or, when none reads, a recovery partition with the recovery kernel and
+# a whole archive of the configuration, which an update takes in the root's
+# place. Status 1 otherwise. No partition is written, and no journal replayed.
 root_owned() { # root_owned DISK
     mkdir -p "$TARGET_MNT" "$RECOVERY_MNT" 2>/dev/null
     for slot_part in 2 3 4; do
         [ -e "${1}p${slot_part}" ] || continue
-        mount -t ext2 -o ro "${1}p${slot_part}" "$TARGET_MNT" 2>/dev/null || continue
+        mount -t "$EXT_TYPES" -o ro,noload "${1}p${slot_part}" "$TARGET_MNT" 2>/dev/null || continue
         mounted_root=$TARGET_MNT
         slot_root=1
         [ ! -f "$TARGET_MNT/etc/passwd" ] || [ ! -d "$TARGET_MNT/etc/rach2" ] || slot_root=0
@@ -2712,12 +2745,12 @@ data_start() { # data_start N ENTRY WANT
 }
 
 # Makes entry 6 of disk N the data partition from sector START to the next
-# partition or the table's end, with `diskctl data`, and its ext2 file system,
-# labelled `Rach2 data`, unless it has one that checks, which a run stopped
-# after mke2fs leaves. Nothing of the disk may be mounted. `-T huge` gives an
-# inode to each 64 KiB, which a volume of large files and caches needs, and
-# keeps the inode tables mke2fs writes to a quarter of its default's. A
-# failure ends the run.
+# partition or the table's end, with `diskctl data`, and its file system, of
+# the type --data-type gives, labelled `Rach2 data`, unless it has one that
+# checks, which a run stopped after mke2fs leaves. Nothing of the disk may be
+# mounted. `-T huge` gives an inode to each 64 KiB, which a volume of large
+# files and caches needs, and keeps the inode tables mke2fs writes to a quarter
+# of its default's. A failure ends the run.
 make_data() { # make_data N START
     diskctl data "/dev/disk$1" "$2" ||
         die "the data partition was not made in /dev/disk$1's table"
@@ -2727,8 +2760,8 @@ make_data() { # make_data N START
         say "/dev/disk$1p6 has its file system already"
         return 0
     fi
-    say "making the data partition's file system on /dev/disk$1p6"
-    mke2fs -q -t ext2 -T huge -L "Rach2 data" "/dev/disk$1p6" ||
+    say "making the data partition's file system, ${data_type:-ext2}, on /dev/disk$1p6"
+    mke2fs -q -t "${data_type:-ext2}" -T huge -L "Rach2 data" "/dev/disk$1p6" ||
         die "the data partition's file system was not made on /dev/disk$1p6"
 }
 
@@ -2754,7 +2787,7 @@ if [ -n "$data_disk" ]; then
     for p in 4 3 2 1; do
         [ -e "${data_disk}p${p}" ] || continue
         mkdir -p "$TARGET_MNT" 2>/dev/null
-        mount -t ext2 -o ro "${data_disk}p${p}" "$TARGET_MNT" 2>/dev/null || continue
+        mount -t "$EXT_TYPES" -o ro,noload "${data_disk}p${p}" "$TARGET_MNT" 2>/dev/null || continue
         mounted_root=$TARGET_MNT
         [ -f "$TARGET_MNT/etc/passwd" ] && [ -d "$TARGET_MNT/etc/rach2" ] && root_entry=$p
         umount "$TARGET_MNT" || die "${data_disk}p${p} would not unmount"
@@ -2898,7 +2931,7 @@ table_root() { # table_root N
 its archive does not say which is the root; nothing was written" ;;
         esac
     fi
-    [ -n "$root_entry" ] || die "/dev/disk$1 has no ext2 partition in its table"
+    [ -n "$root_entry" ] || die "/dev/disk$1 has no root partition in its table"
 }
 
 # Status 0 when FILE is a KRFFS image the kernel's init_krffs would mount
@@ -3012,7 +3045,7 @@ $unwritten" ;;
 # Mounts the volume that keeps an update's copy of the root, entry E of disk
 # N, and sets keep_dir to its rach2-update-keep: the recovery partition,
 # mounted already, or the data partition, mounted at DATA_MNT. A data
-# partition is entry 6 of a GUID table with an ext2 volume labelled `Rach2
+# partition is entry 6 of a GUID table with a volume labelled `Rach2
 # data`, as `--data` and the install make it, so that no other system's
 # volume is written; status 1 for any other entry.
 mount_store() { # mount_store N E
@@ -3021,11 +3054,12 @@ mount_store() { # mount_store N E
         return 0
     fi
     [ "$2" = 6 ] && [ "$(disk_field "$1" 6)" = gpt ] || return 1
-    # ext2 keeps its volume's label, 16 bytes, at byte 1144 of the partition.
+    # ext2, ext3 and ext4 keep the volume's label, 16 bytes, at byte 1144 of
+    # the partition.
     [ "$(dd if="/dev/disk$1p6" bs=1 skip=1144 count=16 2>/dev/null | tr -d '\000')" = "Rach2 data" ] ||
         return 1
     mkdir -p "$DATA_MNT" 2>/dev/null
-    mount -t ext2 "/dev/disk$1p$2" "$DATA_MNT" 2>/dev/null || return 1
+    mount -t "$EXT_TYPES" "/dev/disk$1p$2" "$DATA_MNT" 2>/dev/null || return 1
     mounted_data=$DATA_MNT
     keep_dir="$DATA_MNT/$KEEP_STORE"
 }
@@ -3156,7 +3190,7 @@ only copy of its homes; update $kept_disk again before $update_disk"
     fi
 
     # The disk must be one this system installed, and not another system's that
-    # happens to have an ext2 partition with an `/etc/passwd` in it: the write
+    # happens to have a partition with an `/etc/passwd` in it: the write
     # below replaces a whole partition, and a disk that was never installed
     # from here has no partition this may claim. It is proved before anything
     # of it is mounted writable, since a writable mount of a FAT volume left
@@ -3195,15 +3229,22 @@ $update_disk was not installed from here"
         for p in 4 3 2 1; do
             [ -e "${update_disk}p${p}" ] || continue
             mkdir -p "$TARGET_MNT" 2>/dev/null
-            mount -t ext2 -o ro "${update_disk}p${p}" "$TARGET_MNT" 2>/dev/null || continue
+            mount -t "$EXT_TYPES" -o ro,noload "${update_disk}p${p}" "$TARGET_MNT" 2>/dev/null ||
+                continue
             mounted_root=$TARGET_MNT
-            if [ -f "$TARGET_MNT/etc/passwd" ] && [ -d "$TARGET_MNT/etc/rach2" ]; then
-                root_entry=$p
-                break
-            fi
+            [ ! -f "$TARGET_MNT/etc/passwd" ] || [ ! -d "$TARGET_MNT/etc/rach2" ] || root_entry=$p
             umount "$TARGET_MNT" || die "${update_disk}p${p} would not unmount"
             mounted_root=""
+            [ -z "$root_entry" ] || break
         done
+        # What the update keeps is read with the root's journal replayed, since
+        # a file changed just before a power cut may be in the journal alone.
+        if [ -n "$root_entry" ]; then
+            mount -t "$EXT_TYPES" -o ro "${update_disk}p${root_entry}" "$TARGET_MNT" ||
+                die "${update_disk}p${root_entry}, this system's root, would not mount; check it \
+with e2fsck -f -p ${update_disk}p${root_entry} and run this again; nothing was written"
+            mounted_root=$TARGET_MNT
+        fi
         rm -rf "$keep" "$keep.restore" "$keep.links" || die "an old copy of the configuration could not be removed"
         { mkdir -p "$keep" && chmod 700 "$keep"; } || die "there is nowhere to keep the machine's configuration"
     fi
@@ -3410,9 +3451,9 @@ EOF
 
     # The image is judged before the root it replaces is destroyed. Its hash is
     # taken here, so the readback below compares the disk with what was read
-    # rather than with itself; and the first bytes of an ext2 file system are
-    # read, since an image that is not one would leave a machine with no root
-    # at all and nothing to say why.
+    # rather than with itself; and the magic of an ext2, ext3 or ext4 file
+    # system is read, since an image that is not one would leave a machine with
+    # no root at all and nothing to say why.
     want=$(image_bytes | sha256sum | cut -d' ' -f1) || die "the image could not be read whole"
     case "$want" in
         "" | *[!0-9a-f]*) die "the image could not be read whole" ;;
@@ -3425,7 +3466,7 @@ EOF
     fi
     magic=$(image_bytes 2>/dev/null | dd bs=1 skip=1080 count=2 2>/dev/null | od -An -tx1 | tr -d ' \n')
     [ "$magic" = "53ef" ] ||
-        die "$update_image does not begin with an ext2 file system"
+        die "$update_image does not begin with an ext2, ext3 or ext4 file system"
 
     update_mark="$(basename "$update_image") $bytes"
     begun=""
@@ -3545,7 +3586,7 @@ EOF
     spec=$(disk_identity "$target") || die "the disk's identity could not be read"
     growroot "$spec,$root_entry" || die "the root was not grown into its partition"
 
-    mount -t ext2 "${update_disk}p${root_entry}" "$TARGET_MNT" ||
+    mount -t "$EXT_TYPES" "${update_disk}p${root_entry}" "$TARGET_MNT" ||
         die "the new root would not mount"
     mounted_root=$TARGET_MNT
     say "writing the accounts, the policy and the keys back"
@@ -3592,6 +3633,14 @@ EOF
         cp "$TARGET_MNT/etc/fstab" "$keep/etc/fstab" ||
             die "the copy of the configuration could not be given /etc/fstab"
         say "added the data partition's line to the machine's /etc/fstab"
+    fi
+    # A machine's fstab from before the kernel knew ext3 and ext4 has ext2 for
+    # the system's two volumes, which would refuse one made anew as another.
+    if [ -f "$keep/etc/fstab" ] && [ -n "$(old_types "$TARGET_MNT/etc/fstab" lines)" ]; then
+        { old_types "$TARGET_MNT/etc/fstab" > "$keep/etc/fstab" &&
+            cp "$keep/etc/fstab" "$TARGET_MNT/etc/fstab"; } ||
+            die "the types of the system's volumes could not be changed in /etc/fstab"
+        say "the machine's /etc/fstab leaves the type of the root and the data partition to the volume"
     fi
     # The zone --zone names, or else the machine's own, made again in the new
     # root's database; the copy then holds the zone the root shows, for the
@@ -4229,7 +4278,7 @@ grep "^part $target " /proc/disk | sed 's/^/  /'
 # half done.
 #
 # The root is found rather than assumed: the highest-numbered of entries 1 to
-# 4 that mounts as ext2 and has an `/etc/passwd` is the root both kernel
+# 4 that mounts and has an `/etc/passwd` is the root both kernel
 # entries boot. The recovery system's own image keeps the credentials it was
 # built with, since it is the way back into a machine whose new root will not
 # come up.
@@ -4240,7 +4289,7 @@ find_root() {
     for p in 4 3 2 1; do
         [ -e "/dev/disk${target}p${p}" ] || continue
         mkdir -p "$TARGET_MNT" 2>/dev/null
-        mount -t ext2 "/dev/disk${target}p${p}" "$TARGET_MNT" 2>/dev/null || continue
+        mount -t "$EXT_TYPES" "/dev/disk${target}p${p}" "$TARGET_MNT" 2>/dev/null || continue
         if [ -f "$TARGET_MNT/etc/passwd" ]; then
             echo "$p $TARGET_MNT"
             return 0
@@ -4250,11 +4299,11 @@ find_root() {
     return 1
 }
 
-found_root=$(find_root) || die "the disk carries no ext2 root to write the accounts into"
+found_root=$(find_root) || die "the disk carries no root to write the accounts into"
 root_entry=${found_root%% *}
 root_dir=${found_root#* }
 mounted_root=$root_dir
-say "writing the accounts into the ext2 root at $root_dir"
+say "writing the accounts into the root at $root_dir"
 
 # Prints PASSWORD's SHA-512 crypt hash, the form /etc/shadow holds.
 hash_of() { # hash_of PASSWORD

@@ -1,9 +1,9 @@
-.Dd October 3, 2026
+.Dd December 25, 2026
 .Dt GROWROOT 8
 .Os
 .Sh NAME
 .Nm growroot
-.Nd grow a root partition and its ext2 file system
+.Nd grow a root partition and its ext2, ext3 or ext4 file system
 .Sh SYNOPSIS
 .Nm
 .Ar MBRID=ID,N
@@ -14,8 +14,8 @@
 .Sh DESCRIPTION
 The
 .Nm
-command grows a root partition and its ext2 file system into the free
-space after it.
+command grows a root partition and its ext2, ext3 or ext4 file system into
+the free space after it.
 The operand identifies the disk and the partition as the kernel's
 .Ql rach2.root=
 operand does: an MBR disk by its hexadecimal signature
