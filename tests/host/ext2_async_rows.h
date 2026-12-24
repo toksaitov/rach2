@@ -391,10 +391,11 @@ static int anew_step(void *top, int gone)
  * The writes and flushes of a tree of directories removed and made anew, as a
  * program that builds a container at each start does it: every free of a
  * block and of an inode is kept (`late_keep`), so the bitmaps hold sets alone
- * and no new directory waits for a write of one. The one write is of the block
- * whose old names the new ones take the place of (`entry_place`). Both are
- * printed, as `ext2-flush: result:`. The unmount makes the frees, and e2fsck
- * finds the volume clean.
+ * and no new directory waits for a write of one. The writes are of each
+ * directory's block, which its rmdir writes with the link's name removed
+ * (`removal_settle`), and of the block whose old names the new ones take the
+ * place of (`entry_place`). Both counts are printed, as `ext2-flush: result:`.
+ * The unmount makes the frees, and e2fsck finds the volume clean.
  */
 static void async_anew_flush_row(void)
 {
@@ -415,8 +416,9 @@ static void async_anew_flush_row(void)
         printf("ext2-flush: result: 64 directories removed and made again sent %d flushes and %d "
                "writes\n",
                sent, made);
-        check(rc == 0 && sent == 0 && made <= 1,
-              "and removed and made again with no flush of the disk and one write at most");
+        check(
+            rc == 0 && sent == 0 && made <= ASYNC_ANEW + 1,
+            "and removed and made again with no flush of the disk, a write for each and one more");
         if (top) {
             OPS->put(&mnt, top);
         }
