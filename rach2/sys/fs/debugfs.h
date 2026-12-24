@@ -16,13 +16,6 @@ struct block_device;
 /* The longest name of one file or directory, NUL not counted. */
 #define DEBUGFS_NAME_MAX 63
 
-/* The flags of a registered file's operations: every call on the file, its
- * open and its last close among them, runs without the big lock, beside any
- * other, so the operations take the locks of what they use. */
-#define DEBUGFS_OPS_UNLOCKED                                                  \
-    (FILE_OPS_UNLOCKED | FILE_OPS_READS_UNLOCKED | FILE_OPS_WRITES_UNLOCKED | \
-     FILE_OPS_ENDS_UNLOCKED)
-
 /* What an open of a registered file calls once its descriptor has `ops`
  * and `priv` = the registrant's `data`: it may replace both, and refuses
  * the open with -errno. `flags` are open(2)'s. It may sleep, and after a
@@ -64,7 +57,8 @@ struct debugfs_owner {
  * `open` unless it is NULL. 0; -EINVAL for an empty path, an empty, `.` or
  * `..` component or one past DEBUGFS_NAME_MAX, or NULL `ops`; -EEXIST for a
  * path that is there; -ENOTDIR for a file on the way; or -ENOMEM. Needs no
- * lock of the caller's; does not sleep.
+ * lock of the caller's; does not sleep. `open` and `ops` run beside any other
+ * call on the file, so they take the locks of what they use.
  */
 int32_t debugfs_create_file(const char *path, uint32_t mode, const struct file_ops *ops,
                             debugfs_open_fn open, void *data);

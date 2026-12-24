@@ -386,9 +386,8 @@ static void vcpu_close(fd_entry_t *e)
     e->priv = NULL;
 }
 
-static const struct file_ops vcpu_ops = {
-    NULL,       NULL,      NULL, kvm_vcpu_ioctl,
-    vcpu_close, vcpu_mmap, NULL, FILE_OPS_UNLOCKED | FILE_OPS_MMAP_UNLOCKED};
+static const struct file_ops vcpu_ops = {NULL,       NULL,      NULL, kvm_vcpu_ioctl,
+                                         vcpu_close, vcpu_mmap, NULL, 0};
 
 void kvm_vcpu_free(struct kvm_vcpu *v)
 {

@@ -8155,16 +8155,6 @@ long sys_openat2(isr_params_t *params)
     return rc;
 }
 
-int file_poll_unlocked(const fd_entry_t *e)
-{
-    return e != NULL;
-}
-
-int file_ioctl_unlocked(const fd_entry_t *e)
-{
-    return e && (e->type == FD_TYPE_CONSOLE || (e->ops && (e->ops->flags & FILE_OPS_UNLOCKED)));
-}
-
 /** The mount whose type answers for the attributes of descriptor `e`: that of
  * the regular file or directory of a mounted type that `e` names itself, not as
  * a device or a synthetic node opened through one; or NULL. */

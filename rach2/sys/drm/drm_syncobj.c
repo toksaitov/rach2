@@ -610,8 +610,8 @@ static void syncobj_file_close(fd_entry_t *e)
     }
 }
 
-static const struct file_ops syncobj_file_ops = {
-    NULL, NULL, NULL, NULL, syncobj_file_close, NULL, NULL, FILE_OPS_UNLOCKED};
+static const struct file_ops syncobj_file_ops = {NULL, NULL, NULL, NULL, syncobj_file_close,
+                                                 NULL, NULL, 0};
 
 /** A close-on-exec descriptor of the caller's on `s`, holding a reference
  * of its own, shown as anon_inode:syncobj_file as on Linux: the

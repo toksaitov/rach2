@@ -290,16 +290,8 @@ static int64_t msr_llseek(fd_entry_t *e, int64_t offset, int whence)
     return base + offset < 0 ? -EINVAL : base + offset;
 }
 
-static const struct file_ops msr_fops = {msr_read,
-                                         msr_write,
-                                         NULL,
-                                         msr_ioctl,
-                                         NULL,
-                                         NULL,
-                                         msr_llseek,
-                                         FILE_OPS_POSITIONED | FILE_OPS_UNLOCKED |
-                                             FILE_OPS_READS_UNLOCKED | FILE_OPS_WRITES_UNLOCKED |
-                                             FILE_OPS_ENDS_UNLOCKED | FILE_OPS_OPENS_UNLOCKED};
+static const struct file_ops msr_fops = {msr_read, msr_write, NULL,       msr_ioctl,
+                                         NULL,     NULL,      msr_llseek, FILE_OPS_POSITIONED};
 
 /** Append `s` to `buf` at `*len`, as far as `cap` bytes leave room. */
 static void msr_emit(char *buf, uint32_t cap, uint32_t *len, const char *s)

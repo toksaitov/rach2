@@ -94,13 +94,6 @@ int devfs_open(const char *name, int flags);
  * system opens: -ENXIO when there is none. */
 int devfs_open_number(int block, uint32_t rdev, int flags);
 
-/** Whether an open of the device `name` needs no big lock: a terminal's,
- * console, tty and ptmx (tty.h), a disk's or a partition's (../block/disk.h),
- * and that of a device whose operations are marked FILE_OPS_OPENS_UNLOCKED
- * (file.h), the loop devices and the boot windows among them. The device policy
- * judges under a lock of its own. Any context. */
-int devfs_opens_unlocked(const char *name);
-
 /**
  * The mode, device number and inode of /dev, for an empty `name`, or of the
  * device `name` present now: its type, a block device for a disk node or a
@@ -466,7 +459,8 @@ struct devfs_disk_row {
 };
 
 /** The major and minor numbers of the node at `path`, /dev and its leaf:
- * 1, or 0 for a path that names no node of /dev. */
+ * 1, or 0 for a path that names no node of /dev. The disks and the nodes
+ * drivers register have locks of their own. */
 int devfs_numbers(const char *path, uint32_t *major, uint32_t *minor);
 
 /**
