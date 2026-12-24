@@ -503,7 +503,7 @@ Four of a walk's five restarts stop a whole system. From the first unit stopped 
 
 ## The fifteenth install
 
-Task 6899 built the system of b3ce548b3, the closed head of `later/fifteenth`, with the fourteenth install as what it replaces. The LENOVO does not have it yet. Its changes are the kernel's and one manual page of a device, which is not among the system's sources, so one sentence of `nix/Readme.md` gives it a path of its own: 1f04446ee, the head below it, gives the fourteenth's.
+Task 6899 built the system of b3ce548b3, the closed head of `later/fifteenth`, with the fourteenth install as what it replaces. The LENOVO has it since 07:52 on 24 December 2026, as [its record](../fixups/2026-12-24-fifteenth.md) says. Its changes are the kernel's and one manual page of a device, which is not among the system's sources, so one sentence of `nix/Readme.md` gives it a path of its own: 1f04446ee, the head below it, gives the fourteenth's.
 
 | | |
 |---|---|
@@ -524,7 +524,7 @@ From this install on a walk checks two things more, and fails on either:
 * **A stop of a whole system that takes over 10 s.** The four that are timed took 0.8 to 0.9 s, and none waited for a unit. The restart out of recovery is not timed alone.
 * **Opens that keep the kernel's memory:** `HeapUsed` in `/proc/meminfo`, before and after 20,000 opens each of `/dev/null`, a file of `/sys`, one of `/proc`, `/etc/os-release`, a file of `/tmp`, one of `/dev/shm` and a missing name of `/dev`, may not grow by more than 1 MiB. It grew at none of the seven.
 
-The 19 power cuts and `try` and `untry` with these values did not run, and `run.sh` has not run with them on the LENOVO.
+The 19 power cuts and `try` and `untry` with these values did not run. The manager ran `run.sh` with them on the LENOVO.
 
 ## The lock's trial
 
