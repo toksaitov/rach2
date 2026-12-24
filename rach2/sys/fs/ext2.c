@@ -3138,9 +3138,8 @@ static int remount_writable(struct ext2_mount *em)
  * blocks the order of writing back had it wait for. The flags change before
  * admission opens, so that every writer let in after the remount sees them,
  * and in one step beside the read-only flag a fault sets
- * (`vfs_mount_flags_set`). The caller has
- * closed the mount (`em_close`) and holds no file lock. 0, or the sync's
- * -errno, with the flags as they were.
+ * (`vfs_mount_flags_set`). The caller has closed the mount (`em_close`) and
+ * holds no file lock. 0, or the sync's -errno, with the flags as they were.
  */
 static int remount_strictness(struct vfs_mount *mnt, struct ext2_mount *em, uint32_t flags)
 {
