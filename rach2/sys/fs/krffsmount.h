@@ -7,6 +7,8 @@
  * in memory or behind the page cache (krffs.c).
  */
 
+#include "../lib/kint.h"
+
 struct vfs_type;
 
 /* The type `krffs` of a volume. */
@@ -16,8 +18,9 @@ extern const struct vfs_type vfs_krffs_volume_type;
  * `init_krffs_disk_root` brought its image up. */
 extern const struct vfs_type vfs_krffs_type;
 
-/** Whether another process is inside a change of the boot root, whose namespace
- * lock it holds, for the shutdown, which then leaves the dirty flag set. */
-int krffs_root_busy(void);
+/** Take the namespace lock of the boot root for good, for the shutdown, waiting
+ * until the tick `until` for the change under way: whether it is had, after
+ * which nobody changes the root (`vfs_ns_keep_until`). */
+int krffs_root_keep(uint64_t until);
 
 #endif /* _KRFFSMOUNT_H_ */

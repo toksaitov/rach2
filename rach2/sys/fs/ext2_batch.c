@@ -777,10 +777,9 @@ fail:
 /**
  * Record a failure `rc` of the batch: the first one's errno kept for the
  * mount's life, the error bit set in memory, the mount made read-only, its
- * `write_error` set when it has none (`vfs_mount_failed`), and the failure
- * recorded for each description's next fsync and syncfs to report
- * (`vfs_wb_err_set`). A memory refusal alone is returned without
- * recording a failure. Returns `rc`.
+ * `write_error` set when it has none, and the failure recorded for each
+ * description's next fsync and syncfs to report (`vfs_wb_err_set`). A memory
+ * refusal alone is returned without recording a failure. Returns `rc`.
  */
 int ext2_writeback_error(struct ext2_mount *em, int rc)
 {
@@ -798,7 +797,7 @@ int ext2_writeback_error(struct ext2_mount *em, int rc)
         spin_unlock_irqrestore(&wb->lock, flags);
     }
     (void)ext2_state_change(em, EXT2_ERROR_FS, 0);
-    if (vfs_mount_failed(em->mnt, rc)) {
+    if (vfs_mount_stop(em->mnt, rc)) {
         klog(KLOG_WARN, "ext2", "writeback: error %d: remounting read-only", -rc);
     }
     vfs_wb_err_set(em->mnt, rc);

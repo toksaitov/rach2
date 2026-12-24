@@ -1203,6 +1203,30 @@ void vfs_ns_unlock(struct vfs_mount *mnt)
     }
 }
 
+void vfs_ns_keep(struct vfs_mount *mnt)
+{
+    vfs_ns_lock(mnt);
+#ifdef RACH2_LOCKDEP
+    if (sleep_lock_held(&mount_base(mnt)->ns)) {
+        lockdep_release(&mount_base(mnt)->ns.dep,
+                        (uintptr_t)(const char *)__builtin_return_address(0));
+    }
+#endif
+}
+
+int vfs_ns_keep_until(struct vfs_mount *mnt, uint64_t until)
+{
+    struct sleep_lock *ns = &mount_base(mnt)->ns;
+
+    if (sleep_lock_take_until(ns, until) != 0) {
+        return -EBUSY;
+    }
+#ifdef RACH2_LOCKDEP
+    lockdep_release(&ns->dep, (uintptr_t)(const char *)__builtin_return_address(0));
+#endif
+    return 0;
+}
+
 /* The permission the resolver checks. */
 
 /** Read only the mode, the owner IDs and the flags the walk and a change of a
@@ -5632,36 +5656,22 @@ void vfs_mount_flags_set(struct vfs_mount *m, uint32_t mask, uint32_t flags)
     spin_unlock_irqrestore(&mount_table_lock, irq);
 }
 
-/** `vfs_mount_flags_set` of the file system's flags of the base mount `m` for
- * a remount, which leaves one read-only whose device has failed since the
- * remount asked (`remount_held`). */
-static void mount_super_set(struct vfs_mount *m, uint32_t flags)
+int vfs_mount_stop(struct vfs_mount *base, int error)
 {
-    uint32_t irq = spin_lock_irqsave(&mount_table_lock);
-
-    if (m->write_error) {
-        flags |= VFS_MS_RDONLY;
-    }
-    m->flags = (m->flags & ~VFS_MS_SUPER) | (flags & VFS_MS_SUPER);
-    spin_unlock_irqrestore(&mount_table_lock, irq);
-}
-
-int vfs_mount_failed(struct vfs_mount *m, int rc)
-{
-    struct vfs_mount *base = mount_base(m);
     uint32_t irq = spin_lock_irqsave(&mount_table_lock);
     int wrote = !(base->flags & VFS_MS_RDONLY);
 
-    if (!m->write_error) {
-        m->write_error = rc;
+    base->flags |= VFS_MS_RDONLY;
+    base->stops++;
+    if (!base->write_error) {
+        base->write_error = error;
     }
-    base->flags |= VFS_MS_RDONLY; /* the file system's, as SB_RDONLY */
     spin_unlock_irqrestore(&mount_table_lock, irq);
     return wrote;
 }
 
-/** A mount made on the device meanwhile, a bind, may be passed by. Its base,
- * which it keeps in the table, is not, and has the failure for both. */
+/* A bind is in the table no longer than its base, which records the failure
+ * for both. */
 void vfs_device_failed(block_device_t *dev, uint64_t lba, int rc)
 {
     int i;
@@ -5671,13 +5681,13 @@ void vfs_device_failed(block_device_t *dev, uint64_t lba, int rc)
     for (i = 0; i < vfs_mount_slots(); i++) {
         struct vfs_mount *m = vfs_mount_at(i);
 
-        if (!m || m->dev != dev) {
+        if (!m || rcu_dereference(block_device_t, m->dev) != dev) {
             continue;
         }
-        (void)vfs_mount_failed(m, rc);
-        if (!m->bind_of) {
-            vfs_wb_err_set(m, rc); /* once for a base and its binds */
+        if (mount_base(m) == m) {
+            vfs_wb_err_set(m, rc);
         }
+        (void)vfs_mount_stop(mount_base(m), rc); /* the file system's, as SB_RDONLY */
         klog(KLOG_WARN, "vfs", "read-only: %s: write of sector %d failed (%d)",
              log_path(rcu_dereference(const char, m->covered_path)), (int)lba, rc);
     }
@@ -5690,15 +5700,18 @@ void vfs_mount_halted(struct vfs_mount *base)
     int i;
 
     vfs_seq_begin();
+    rcu_read_lock();
     for (i = 0; i < vfs_mount_slots(); i++) {
         const struct vfs_mount *m = vfs_mount_at(i);
 
         if (!m || vfs_mount_base(m) != base) {
             continue;
         }
-        vfs_mount_flags_set(base, VFS_MS_RDONLY, VFS_MS_RDONLY); /* as SB_RDONLY */
-        klog(KLOG_WARN, "vfs", "read-only: %s: the file system halted", log_path(m->covered_path));
+        (void)vfs_mount_stop(base, 0); /* the file system's, as SB_RDONLY */
+        klog(KLOG_WARN, "vfs", "read-only: %s: the file system halted",
+             log_path(rcu_dereference(const char, m->covered_path)));
     }
+    rcu_read_unlock();
     vfs_seq_end();
 }
 
@@ -9286,16 +9299,33 @@ static void mount_touch(const struct vfs_mount *m)
     vfs_tree_unlock();
 }
 
+/** Store the flags `flags` of a remount as the file system's of the base mount
+ * `m`, which stays read-only when it stopped since `stops` was read
+ * (`vfs_mount_stop`): the type's part of the remount let writers in before, and
+ * a write of theirs may have failed by now. */
+static void remount_store(struct vfs_mount *m, uint32_t flags, uint32_t stops)
+{
+    uint32_t irq = spin_lock_irqsave(&mount_table_lock);
+
+    if (m->stops != stops) {
+        flags |= VFS_MS_RDONLY;
+    }
+    m->flags = (m->flags & ~VFS_MS_SUPER) | (flags & VFS_MS_SUPER);
+    spin_unlock_irqrestore(&mount_table_lock, irq);
+}
+
 /**
  * The body of `vfs_remount`, with the remount held (`vfs_mntns_hold`), so
- * that the flags its checks read stay as they found them through the
- * sleeps before the store: the file system of the base `m` changes, and the
- * attributes of the mount `named`, NULL for a change of no mount.
+ * that no other remount changes the flags its checks read before the store:
+ * the file system of the base `m` changes, and the attributes of the mount
+ * `named`, NULL for a change of no mount. A fault may make `m` read-only
+ * meanwhile, which the store keeps (`remount_store`).
  */
 static int remount_held(struct vfs_mount *m, struct vfs_mount *named, uint32_t flags,
                         const char *options)
 {
-    uint32_t changed = (flags ^ m->flags) & VFS_MS_SUPER;
+    uint32_t stops = *(const volatile uint32_t *)&m->stops; /* before the flags */
+    uint32_t changed = (flags ^ *(const volatile uint32_t *)&m->flags) & VFS_MS_SUPER;
     int rc, closing = (changed & flags & VFS_MS_RDONLY) != 0;
 
     if ((named && named->state != VFS_ACTIVE) || m->state != VFS_ACTIVE) {
@@ -9331,7 +9361,7 @@ static int remount_held(struct vfs_mount *m, struct vfs_mount *named, uint32_t f
         return rc;
     }
     vfs_seq_begin();
-    mount_super_set(m, flags);
+    remount_store(m, flags, stops);
     if (named) {
         set_mount_attrs(named, flags);
     }
@@ -9468,14 +9498,13 @@ void vfs_tree_settle(void)
  * sectors claimed, and `*flags` made read-only for a read-only device
  * (BLOCK_READ_ONLY). A type with no device takes any source string, claims
  * nothing and has a NULL device. Returns 0, or the errno with nothing
- * claimed: that of `devfs_window_of`, or EBUSY for a claimed range. The caller
- * looks for a mount of the device where it takes the slot (`device_mounted`).
+ * claimed, that of `devfs_window_claim`. The caller looks for a mount of the
+ * device where it takes the slot (`device_mounted`), and gives the device back
+ * by `devfs_window_release`.
  */
 static int mount_source(const struct vfs_type *t, const char *source, block_device_t **dev,
                         uint32_t *flags, int *claim)
 {
-    block_device_t *backing;
-    uint64_t first, count;
     int rc;
 
     *dev = 0;
@@ -9483,21 +9512,11 @@ static int mount_source(const struct vfs_type *t, const char *source, block_devi
     if (t->nodev) {
         return 0;
     }
-    rc = devfs_window_of(source, dev, &backing, &first, &count);
-    if (rc != 0) {
-        return rc;
-    }
-    if ((*dev)->flags & BLOCK_READ_ONLY) {
+    rc = devfs_window_claim(source, dev, claim);
+    if (rc == 0 && ((*dev)->flags & BLOCK_READ_ONLY)) {
         *flags |= VFS_MS_RDONLY;
     }
-    if (backing) {
-        rc = devfs_claim(backing, first, first + count - 1);
-        if (rc < 0) {
-            return rc;
-        }
-        *claim = rc;
-    }
-    return 0;
+    return rc;
 }
 
 /** Whether a mount, or one being made, is on `dev`, NULL for none. Under the
@@ -9874,8 +9893,8 @@ struct mount_ask {
     char *canon;
     int sourced;         /* the source has been found and claimed (`mount_claim`) */
     uint32_t flags;      /* read-only for a read-only device (`mount_source`) */
-    block_device_t *dev; /* what the source names, or NULL */
-    int claim;           /* the claim on its sectors until a record has it, or -1 */
+    block_device_t *dev; /* what the source names, until a record has it, or NULL */
+    int claim;           /* the claim on its sectors, as `dev`, or -1 */
     uint32_t making;     /* the mount being made in its way (`covered_already`), or 0 */
 };
 
@@ -9888,9 +9907,8 @@ static int type_in_memory(const struct vfs_type *type)
 }
 
 /** Whether mounts of `type` are made and unmounted without the big lock: those
- * that are all in memory, whose records have locks of their own, and those of a
- * type that says so (VFS_ENDS_MOUNTS), the overlay, FUSE and virtiofs. Every
- * other type's constructor and end run under it, the volumes' above all. */
+ * of the types that are all in memory, whose records have locks of their own,
+ * and of a type that says so (VFS_ENDS_MOUNTS). */
 static int type_unlocked(const struct vfs_type *type)
 {
     return type->ends_unlocked == VFS_ENDS_MOUNTS || type_in_memory(type);
@@ -9933,8 +9951,9 @@ static int mount_sourced(struct mount_ask *ask, struct vfs_mount *parent, void *
         return -ENOMEM;
     }
     m->claim = ask->claim;
-    ask->claim = -1;
     mount_device(m, ask->dev);
+    ask->claim = -1;
+    ask->dev = NULL;
     *made = m;
     return 0;
 }
@@ -9987,7 +10006,7 @@ static int mount_construct(struct vfs_mount *m, uint32_t flags, const char *opti
 
         mount_remove(m);
         mount_refused(dev);
-        devfs_release_claim(claim);
+        devfs_window_release(dev, claim);
         vfs_reap_detached();
         return rc;
     }
@@ -10161,6 +10180,7 @@ int vfs_do_mount(const char *source, const char *target, const char *type, uint3
     ask.canon = pages + VFS_PATH_MAX;
     ask.making = 0;
     ask.sourced = 0;
+    ask.dev = NULL;
     ask.claim = -1;
     big = mount_big(ask.type);
     do {
@@ -10168,7 +10188,7 @@ int vfs_do_mount(const char *source, const char *target, const char *type, uint3
         fd_unkeep(kept);
         kept = NULL;
     } while (rc == 1 && (rc = walk_again(&ask.making, &lost)) == 1);
-    devfs_release_claim(ask.claim);
+    devfs_window_release(ask.dev, ask.claim);
     if (big) {
         bkl_exit();
     }
@@ -10213,7 +10233,7 @@ int vfs_fs_make(const char *type, const char *source, uint32_t flags, const char
         vfs_tree_lock();
         rc = mount_sourced(&ask, NULL, NULL, &m);
         vfs_tree_unlock();
-        devfs_release_claim(ask.claim);
+        devfs_window_release(ask.dev, ask.claim);
     }
     rc = rc != 0 ? rc : mount_construct(m, ask.flags, options);
     if (rc == 0) {
@@ -11570,8 +11590,6 @@ static int umount_walk(struct umount_walk *uw, const char *target, struct vfs_mo
  * or -EBUSY for a mount that another unmount took meanwhile. */
 static int umount_force(struct vfs_mount *m)
 {
-    int big;
-
     if (!m->type->ops->umount_begin) {
         return 0;
     }
@@ -11579,14 +11597,7 @@ static int umount_force(struct vfs_mount *m)
         return -EBUSY;
     }
     vfs_tree_unlock();
-    big = !bkl_held();
-    if (big) {
-        bkl_enter();
-    }
     vfs_umount_begin(m);
-    if (big) {
-        bkl_exit();
-    }
     vfs_tree_lock();
     vfs_leave(m);
     return m->state != VFS_ACTIVE || !vfs_mount_seen(m) ? -EBUSY : 0;
@@ -12559,24 +12570,15 @@ static int unmount_drained(struct vfs_mount *m, int spread)
 /** The end of the unmount of `m`, no bind, after its operations drained and
  * nothing holds it: its file system is written out and ends, as
  * `unmount_mount` says. Under the big lock but for the types of
- * `type_unlocked`, which have no device; the pages in memory of the files of
- * one that is not all in memory go under it. */
+ * `type_unlocked`. */
 static void unmount_whole(struct vfs_mount *m)
 {
     const char *what = "sync";
     block_device_t *dev = m->dev;
-    int rc, claim = m->claim, dropped = 0, big;
+    int rc, claim = m->claim, dropped = 0;
 
     if (!type_in_memory(m->type)) {
-        /* The pages in memory of its files are written, or dropped. */
-        big = !bkl_held();
-        if (big) {
-            bkl_enter();
-        }
-        filemap_unmount(m);
-        if (big) {
-            bkl_exit();
-        }
+        filemap_unmount(m); /* its files' pages in memory are written, or dropped */
     }
     dcache_forget_mount(m);
     vfs_ns_lock(m);
@@ -12603,11 +12605,8 @@ static void unmount_whole(struct vfs_mount *m)
         m->type->ops->unmount(m);
     }
     vfs_ns_unlock(m);
-    devfs_release_claim(claim);
     m->dev = NULL;
-    if (dev) {
-        loop_unmounted(dev); /* its file's disk is free with the slot */
-    }
+    devfs_window_release(dev, claim); /* the disk of a loop device's file is free with the slot */
     mount_remove(m);
 }
 

@@ -1418,9 +1418,17 @@ void watchdog_init(void)
 
 static wait_queue_t test_wait;
 static volatile uint32_t test_request;
-static volatile int test_busy;
+/* 1 while a test sleeps, whose `test_until` no other may set (`test_claim`). */
+static volatile unsigned int test_busy;
 static uint64_t test_until;
 static process_t *test_thread;
+
+/** Take the one sleep a test may have. 0, or -EBUSY while another sleeps; the
+ * caller clears `test_busy` when its sleep ends. */
+static int test_claim(void)
+{
+    return arch_atomic_xchg(&test_busy, 1u) != 0 ? -EBUSY : 0;
+}
 
 /** Whether the test thread's sleep has reached `test_until`. */
 static int test_passed(void *arg)
@@ -1482,17 +1490,17 @@ int watchdog_test(const char *kind, unsigned int seconds)
         kirq_restore(flags);
         return 0;
     }
-    if (!kind_is(kind, "hung") || test_busy) {
+    if (!kind_is(kind, "hung") || test_claim() != 0) {
         return -1;
     }
     if (!test_thread) {
         test_thread = kthread_start("test_lockup", test_lockup_main);
         if (!test_thread) {
+            test_busy = 0;
             return -1;
         }
     }
     test_until = tick_count() + (uint64_t)seconds * TICK_HZ;
-    test_busy = 1;
     test_request++;
     wq_wake_all(&test_wait);
     was_on = sched_is_enabled();
@@ -1514,10 +1522,9 @@ int watchdog_test(const char *kind, unsigned int seconds)
  * -EBUSY while another test sleeps. */
 static int32_t test_sleep_d(unsigned int seconds)
 {
-    if (test_busy) {
+    if (test_claim() != 0) {
         return -EBUSY;
     }
-    test_busy = 1;
     test_until = tick_count() + (uint64_t)seconds * TICK_HZ;
     current_proc->wakeup_tick = test_until;
     (void)wq_wait_event_nointr(&test_wait, test_passed, NULL);

@@ -6,6 +6,7 @@
  * flag, and the error a failed creation returns, a directory whose identifier
  * another directory has among them, and an fsync that writes one file.
  *
+ * host-deps: tests/host/compat/tick_none.c
  * host-deps: tests/host/compat/socket_none.c
  * host-deps: tests/host/compat/vfs_name_none.c
  * host-deps: rach2/sys/fs/fd.c rach2/sys/fs/lock.c rach2/sys/lib/kstring.c
@@ -147,6 +148,14 @@ void vfs_ns_unlock(struct vfs_mount *mnt)
     sleep_lock_give(&mnt->ns);
 }
 
+/** The shutdown's take, which no row makes: the lock, kept. */
+int vfs_ns_keep_until(struct vfs_mount *mnt, uint64_t until)
+{
+    (void)until;
+    vfs_ns_lock(mnt);
+    return 0;
+}
+
 #endif
 
 /** The boot root's page cache, which no row has: nothing to write. */
@@ -183,6 +192,20 @@ static int halts;
 void vfs_mount_flags_set(struct vfs_mount *m, uint32_t mask, uint32_t flags)
 {
     m->flags = (m->flags & ~mask) | (flags & mask);
+}
+
+/** Make the mount read-only for a fault and count it, as the VFS does.
+ * Returns whether it was writable. */
+int vfs_mount_stop(struct vfs_mount *base, int error)
+{
+    int wrote = !(base->flags & VFS_MS_RDONLY);
+
+    base->flags |= VFS_MS_RDONLY;
+    base->stops++;
+    if (!base->write_error) {
+        base->write_error = error;
+    }
+    return wrote;
 }
 
 /** Turn the halted mount read-only, as vfs.c turns it and its binds. */
@@ -967,7 +990,8 @@ static void failed_clean_flush(void)
     check(!(((krffs_node_t *)device)->mode & KRFFS_MODE_DIRTY),
           "failed clean-flag flush leaves device cache clean");
     fail_flush_at = 0;
-    check((mount.flags & VFS_MS_RDONLY) != 0, "failed clean-flag flush makes mount read-only");
+    check((mount.flags & VFS_MS_RDONLY) != 0 && mount.stops == 1,
+          "failed clean-flag flush makes mount read-only, which a remount under way sees");
     fd = open_name("retained");
     handle = fd_slot(&table, fd)->ofd->fhandle;
     check(kv_read(&mount, handle, &byte, 1, 0) == 1 && byte == 'D',

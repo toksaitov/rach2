@@ -378,7 +378,8 @@ void bkl_tick_hold(uintptr_t pc, uintptr_t fp);
  * entry vector, kernel thread and ioctl request with any count, the calls,
  * their time from entry to return, the holds of the big lock charged to it,
  * and their time and their waits for the lock, in microseconds, and a kernel
- * thread's name. The caller holds the big lock. */
+ * thread's name. Takes the big lock, under which holds are counted, unless the
+ * caller holds it. */
 int32_t smp_calls_show(void *data, char *buf, uint32_t cap);
 
 /**
@@ -387,9 +388,9 @@ int32_t smp_calls_show(void *data, char *buf, uint32_t cap);
  * write of `thread TID`, each thread named NAME for `thread NAME`, a name
  * of up to 15 bytes that is not all digits, and every thread for any other
  * write; a name of digits alone is a TID, and -EINVAL past 2147483647.
- * `len`, or -EINVAL for a `thread` write with no name or one too long. The
- * caller holds the big lock, under which holds are counted, and the hold
- * under way, begun before the zeroing, counts in none. Takes the run
+ * `len`, or -EINVAL for a `thread` write with no name or one too long. Takes
+ * the big lock as `smp_calls_show` does, and the hold under way, begun
+ * before the zeroing, counts in none. Takes the run
  * queues' lock, under which switches are noted; the processors' call
  * tallies, which count without either lock, start again at their next
  * count in a new generation.
@@ -411,13 +412,13 @@ void bkl_note_switch(const struct process *old, const struct process *next, int 
  * last 32 holds sampled at 16 ms or older, with the host's steal time and
  * the longest stretch without a tick in each so far, then the profile of
  * the ticks that found such a hold (`bkl_tick_hold`). `buf` and `cap` are
- * as for smp_calls_show; a NULL buffer snapshots both for the output call.
- * The caller holds the big lock. */
+ * as for smp_calls_show, and so is the big lock; a NULL buffer snapshots both
+ * for the output call. */
 int32_t smp_long_show(void *data, char *buf, uint32_t cap);
 
 /** Zero the long-hold ring and its profile, and arm the cycle bound of the
- * holds in memory work (`bkl_mem_scope`); `len`. The caller holds the big
- * lock. */
+ * holds in memory work (`bkl_mem_scope`); `len`. Takes the big lock unless
+ * the caller holds it. */
 int32_t smp_long_store(void *data, const char __user *buf, uint32_t len);
 
 /* The scheduler's events in bkl/trace. */
@@ -430,17 +431,18 @@ int32_t smp_long_store(void *data, const char __user *buf, uint32_t len);
 void bkl_trace_sched(unsigned int kind, uint32_t tid, uint32_t prev);
 
 /** Copy the stopped binary trace, or return -EBUSY while recording.
- * `buf` and `cap` are as for smp_calls_show. The big lock is held. */
+ * `buf`, `cap` and the big lock are as for smp_calls_show. */
 int32_t smp_trace_show(void *data, char *buf, uint32_t cap);
 
 /** Start, stop or clear the trace as debugfs(5) describes. Return `len`
- * or -errno. The big lock is held. */
+ * or -errno. Takes the big lock unless the caller holds it. */
 int32_t smp_trace_store(void *data, const char __user *buf, uint32_t len);
 
 /** Write the profile as debugfs's `bkl/profile` shows it: the samples, those
  * a full table lost, and for each entry, instruction and three callers
  * sampled, its count. No tick samples while the text is written, so that
- * the slots' counts and `lost` sum to `samples`. */
+ * the slots' counts and `lost` sum to `samples`, and one read or zeroing at a
+ * time, under a mutex. */
 int32_t smp_profile_show(void *data, char *buf, uint32_t cap);
 
 /** Zero the profile and choose its mode, and return `len`: whole-kernel
@@ -524,16 +526,16 @@ int32_t smp_tick_show(void *data, char *buf, uint32_t cap);
  * holds the big lock. */
 int32_t smp_tick_store(void *data, const char __user *buf, uint32_t len);
 
-/** Answer the requests other processors left this one: stop for good, drop
- * a translation or every one, give up a page directory for the kernel's,
- * or run a function (`smp_call`). Called with interrupts off. */
+/** Answer the requests other processors left this one: stop for good in a
+ * panic, drop a translation or every one, give up a page directory for the
+ * kernel's, or run a function (`smp_call`). Called with interrupts off. */
 void smp_service(void);
 
 /** The interprocessor interrupt's handler, which the platform runs without
- * the big lock: it answers the requests in this processor's record
- * (`smp_service`), and reads the watched TSC's span where the tick kicked
- * this processor for it (`vclock_watch_cpu`). An interrupt sent only to
- * end an idle halt finds no request. */
+ * the big lock: it takes a stop, answers the requests in this processor's
+ * record (`smp_service`), and reads the watched TSC's span where the tick
+ * kicked this processor for it (`vclock_watch_cpu`). An interrupt sent only
+ * to end an idle halt finds no request. */
 void smp_ipi(void);
 
 /** End an idle wait on processor `cpu`, unless it is this one or not

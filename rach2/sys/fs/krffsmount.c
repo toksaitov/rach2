@@ -596,7 +596,7 @@ static int kv_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **
 {
     struct krffs_volume *vol = vol_of(mnt);
     struct krffs_inode *d = dir ? dir : mnt->root;
-    uint64_t found;
+    uint64_t found = 0;
     int rc = 0;
 
     if (name[0] == '.' && name[1] == '\0') {
@@ -1557,7 +1557,7 @@ static void kv_abort_unmount(struct vfs_mount *mnt)
         bcache_flush(vol->dev) != 0) {
         klog(KLOG_WARN, "krffs",
              "unmount: the volume would not take its dirty flag back: read-only");
-        vfs_mount_flags_set(mnt, VFS_MS_RDONLY, VFS_MS_RDONLY);
+        (void)vfs_mount_stop(mnt, 0);
     }
 }
 
@@ -1601,7 +1601,7 @@ static int kv_prepare_unmount(struct vfs_mount *mnt)
         return 0;
     }
     if (krffs_set_dirty(vol->fs, 0) != 0) {
-        vfs_mount_flags_set(mnt, VFS_MS_RDONLY, VFS_MS_RDONLY);
+        (void)vfs_mount_stop(mnt, 0);
         klog(KLOG_WARN, "krffs", "unmount: clean flag write failed: read-only");
         return -EIO;
     }
@@ -1984,15 +1984,9 @@ static int boot_root_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t 
     return 0;
 }
 
-int krffs_root_busy(void)
+int krffs_root_keep(uint64_t until)
 {
-    const struct process *owner;
-
-    if (!root_volume) {
-        return 0;
-    }
-    owner = root_volume->mnt->ns.owner;
-    return owner != NULL && owner != current_proc;
+    return !root_volume || vfs_ns_keep_until(root_volume->mnt, until) == 0;
 }
 
 const struct vfs_type vfs_krffs_volume_type = {"krffs",
@@ -2006,7 +2000,7 @@ const struct vfs_type vfs_krffs_volume_type = {"krffs",
                                                0,
                                                VFS_DIRECT_ANY,
                                                0,
-                                               1,
+                                               VFS_ENDS_MOUNTS,
                                                0};
 const struct vfs_type vfs_krffs_type = {"krffs",
                                         boot_root_mount,
@@ -2019,5 +2013,5 @@ const struct vfs_type vfs_krffs_type = {"krffs",
                                         0,
                                         VFS_DIRECT_ANY,
                                         0,
-                                        1,
+                                        VFS_ENDS_MOUNTS,
                                         0};

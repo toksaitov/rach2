@@ -333,8 +333,8 @@ void devfs_disk_publish(struct disk *d)
     published++;
 }
 
-/** A disk is claimed while a mount holds it. */
-int devfs_disk_claimed(const struct disk *d)
+/** A disk has a claim while a mount holds it. */
+int devfs_disk_claims(const struct disk *d)
 {
     (void)d;
     return mount_holds != 0;

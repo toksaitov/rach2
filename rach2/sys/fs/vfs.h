@@ -705,10 +705,9 @@ struct vfs_type {
      * each taking it itself for a step that needs it, as the last hold on an
      * ext2 file with no name does. A close of a descriptor on the type, or on
      * a node of it, then takes the lock only there. A type that sets
-     * `reads_unlocked` sets it. VFS_ENDS_MOUNTS for a type whose `mount` and
-     * `unmount` run without it too: what its mounts share has a lock of its
-     * own. A type of a disk has not that value, since the table of the disks is
-     * under the big lock. */
+     * `reads_unlocked` sets it. VFS_ENDS_MOUNTS for a type whose `mount`,
+     * `prepare_unmount`, `shutdown` and `unmount` run without it too: what its
+     * mounts share has a lock of its own. */
     int ends_unlocked;
 #define VFS_ENDS_MOUNTS 2
     /* Nonzero for a type whose `read` and `write` move the bytes of a
@@ -883,10 +882,14 @@ struct vfs_mount {
     uint64_t max_bytes;
     /* The error of the first failed write, 0 for none: the latch that
      * keeps the mount read-only for the rest of its life, which a remount
-     * read-write refuses. A sync reports errors through `wb_err`. Set with
-     * the read-only flag in one step (`vfs_mount_failed`), and read as a word
-     * with no lock. */
+     * read-write refuses. A sync reports errors through `wb_err`. Of a base
+     * mount alone, for its binds too; set in one step with the read-only flag
+     * (`vfs_mount_stop`), and read as a word with no lock. */
     int write_error;
+    /* On a base mount, how often a fault made it read-only (`vfs_mount_stop`),
+     * by which a remount finds one that came while it ran. Under the table's
+     * lock, as every change of `flags` once the mount is made. */
+    uint32_t stops;
     /* Set while a remount makes this mount read-only, from the check for
      * writers on (`fd_mount_readonly_begin`) to the flag's change: an open
      * for writing is refused with EROFS meanwhile (`fd_ofd_access`), as
@@ -1793,6 +1796,21 @@ void vfs_ns_lock(struct vfs_mount *mnt);
  * next waiter in. */
 void vfs_ns_unlock(struct vfs_mount *mnt);
 
+/**
+ * Take the namespace lock of `mnt` as `vfs_ns_lock` does, never to give it
+ * back, for a power off, which takes the locks of all mounts on disks one
+ * after another. The lock checker is told that the lock was given back, since
+ * the next mount's would otherwise look like a second take of it.
+ */
+void vfs_ns_keep(struct vfs_mount *mnt);
+
+/** Take the namespace lock of `mnt` to keep it until the machine stops, for a
+ * shutdown, waiting for it until the tick `until`, not 0: 0 with the lock kept,
+ * which nobody has again, or -EBUSY. The lock checker is told that it was given
+ * back, since the locks a stopping machine takes under it say nothing of
+ * their order elsewhere. */
+int vfs_ns_keep_until(struct vfs_mount *mnt, uint64_t until);
+
 /** Whether a program serves the file system of `mnt`, as FUSE's: a call of its
  * type may wait for ever, and only for SIGKILL, so no lock that others need is
  * held across one. */
@@ -1972,7 +1990,7 @@ int vfs_cover_lock(const struct vfs_ref *tref);
  * for a target path of VFS_COVERED_PATH_MAX bytes or more; EINVAL for a
  * target whose path names some other place of its synthetic type; EBUSY for
  * a target that is covered or is reserved by a mount being made; ENOTDIR
- * for a target that is no directory; the source's errors (`devfs_window_of`)
+ * for a target that is no directory; the source's errors (`devfs_window_claim`)
  * and EBUSY for a claimed range or a device with a mount already; ENOMEM;
  * ENOSPC for a namespace with no room for more mounts; and the
  * constructor's error.
@@ -2298,20 +2316,22 @@ int vfs_remount_walked(struct vfs_mount *m, uint32_t flags, const char *options,
  * however many binds show it, so that a sync between two records does not
  * report one failure twice. The buffer cache calls it for a failed write or
  * flush (`bcache_flush`) and for a device that has gone. It needs no lock, and
- * the caller may hold the cache's.
+ * the caller may hold the cache's: it does not sleep, since the end of its
+ * change (`vfs_seq_end`) writes back only what an outer change of the thread's
+ * put off, and leaves that to the outer one's end.
  */
 void vfs_device_failed(block_device_t *dev, uint64_t lba, int rc);
-
-/** Record in `m` that a write of its file system failed with `rc`: the first
- * such error in `write_error`, and the file system read-only for the rest of
- * its life, in one step beside every other change of the two, a remount's
- * among them. Nonzero when the file system was writable. Does not sleep. */
-int vfs_mount_failed(struct vfs_mount *m, int rc);
 
 /** Change the flags `mask` of `m`, a word that a failed write, a halt, a
  * remount and a fault of the volume each change a part of, to those of `flags`
  * in one step beside every other change of them. Does not sleep. */
 void vfs_mount_flags_set(struct vfs_mount *m, uint32_t mask, uint32_t flags);
+
+/** Have a fault make the file system of the base mount `base` read-only, as
+ * Linux sets SB_RDONLY, and keep `error`, a negative errno, as its first failed
+ * write, or 0 for a fault that failed none. A remount under way does not undo
+ * it. Returns whether the file system was writable. Does not sleep. */
+int vfs_mount_stop(struct vfs_mount *base, int error);
 
 /**
  * The file system `base` shows halted after an error its own check must

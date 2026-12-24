@@ -7,6 +7,7 @@
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/spinlock_host.c
  * host-deps: tests/host/compat/host_threads.c
  * host-deps: tests/host/compat/devkick_none.c
+ * host-deps: tests/host/compat/work_host.c tests/host/compat/mutex_none.c
  * host-cflags: -DRACH2_HOST_CPU -pthread
  *
  * QEMU's virtio-blk answers every request, offers what its options give and
@@ -43,6 +44,7 @@ extern int sched_yield(void);
 
 #include "../../rach2/sys/block/virtio_blk.c"
 #include "compat/host_threads.h"
+#include "compat/work_host.h"
 
 unsigned int host_cpu;
 
@@ -66,6 +68,7 @@ static unsigned long logused;
 static int irq_on = 1;
 static uint32_t delays;
 static int cmdline_poll, policy_ro;
+static uint64_t ticks; /* the clock the driver's work waits by */
 
 /** Append the record to the test's log. */
 void klog(int level, const char *subsystem, const char *format, ...)
@@ -142,6 +145,26 @@ int kirq_enabled(void)
 
 void smp_service(void)
 {}
+
+static int sched_on = 1;
+
+int sched_is_enabled(void)
+{
+    return sched_on;
+}
+
+uint64_t rtc_ticks_now(void)
+{
+    return ticks;
+}
+
+/** Pass the time after which the driver looks at a held disk again, and run
+ * its work if it waits. */
+static void work_later(void)
+{
+    ticks += VBLK_HELD_NS / TICK_NS;
+    works_pass();
+}
 
 int kcmdline_has(const char *flag)
 {
@@ -265,6 +288,14 @@ struct disk *disk_register(block_device_t *dev, const char *transport, int locat
     check(identify[27] == 0x2020 && identify[46] == 0x2020, "the model words are spaces");
     registered++;
     return d;
+}
+
+/* The claims of mounts and areas of swap on the first disk. */
+static int claims;
+
+int disk_holds(const struct disk *d)
+{
+    return d->opens + (d == &disks[0] ? claims : 0);
 }
 
 /** Hide the disk that has gone, as the registry does. */
@@ -911,7 +942,9 @@ static void model_reset(int n)
     host_cpu = 0;
     mounts = 0;
     cached_blocks = 0;
-    vblk_waiting = 0;
+    claims = 0;
+    (void)work_cancel(&vblk_work);
+    vblk_mutex.owner = 0; /* a shutdown keeps it */
     log_clear();
 }
 
@@ -1424,19 +1457,19 @@ static void capacity(void)
     virtio_interrupt_config(&m->dev);
     check(disk0()->sector_count == DISK_SECTORS && m->cap_reads == 0,
           "a transport whose configuration a handler cannot read is not read in the interrupt");
-    virtio_blk_service();
+    works_pass();
     check(disk0()->sector_count == 2 * DISK_SECTORS && whole->sector_count == 2 * DISK_SECTORS &&
               m->cap_reads == 1 && m->uncounted_reads == 0,
-          "the next process to enter the kernel reads it");
-    virtio_blk_service();
-    check(m->cap_reads == 1, "once");
+          "the driver's work reads it");
+    work_later();
+    check(m->cap_reads == 1 && !work_pending(&vblk_work), "once");
 }
 
 /**
  * The removal of the device: what it held fails, everything is given
  * back, and nothing reads the configuration of a device that has gone: not
  * a submit after a change whose read was still due, a polled transfer, nor
- * the process that would have read it.
+ * the work that would have read it.
  */
 static void removal(void)
 {
@@ -1472,17 +1505,16 @@ static void removal(void)
     check(disk0()->submit(disk0(), &r[0]) == -EIO,
           "a submit after the removal fails and reads no configuration");
     check(disk0()->read(disk0(), 0, 1, buf) == -EIO, "and so does a polled read");
-    virtio_blk_service();
+    work_later();
     check(m->cap_reads == 0 && disk0()->sector_count == DISK_SECTORS,
           "the change that was due is never read from the device that has gone");
     disks[0].opens = 0;
 }
 
 /**
- * A disk that is open, mounted or has blocks in the buffer cache when its
- * device is removed stays, answering EIO, and is let go when its last
- * holder is: the old driver looked once, at the removal, and kept such a
- * disk and its record for ever.
+ * A disk that is open, mounted, claimed or has blocks in the buffer cache
+ * when its device is removed stays, answering EIO, and is let go once its last
+ * holder is, by the driver's work, which looks again and again until then.
  */
 static void held_removal(void)
 {
@@ -1490,7 +1522,7 @@ static void held_removal(void)
     struct model *m = &models[0];
     int was, k;
 
-    for (k = 0; k < 3; k++) {
+    for (k = 0; k < 4; k++) {
         model_reset(2);
         ndevs = 1;
         (void)virtio_blk_init();
@@ -1498,6 +1530,7 @@ static void held_removal(void)
         disks[0].opens = k == 0;
         mounts = k == 1;
         cached_blocks = k == 2;
+        claims = k == 3;
         was = released;
         m->dev.removed(&m->dev);
         check(released == was && !disks[0].released && !disks[0].present && vblks[0].used,
@@ -1505,19 +1538,25 @@ static void held_removal(void)
         check(m->puts == 1 && pages_held == 0, "the device itself is given back");
         check(logged("disk0: held"), "the log says the disk is held");
         check(disk0()->read(disk0(), 0, 1, buf) == -EIO, "the held disk answers EIO");
-        virtio_blk_service();
-        check(released == was && vblks[0].used, "while it is held, a process's entry keeps it");
+        work_later();
+        work_later();
+        check(released == was && vblks[0].used && work_pending(&vblk_work),
+              "while it is held, the driver's work keeps it and comes again");
         disks[0].opens = 0;
         mounts = 0;
         cached_blocks = 0;
-        virtio_blk_service();
+        claims = 0;
+        works_pass();
+        check(released == was, "the work comes at its time");
+        work_later();
         check(released == was + 1 && disks[0].released && !vblks[0].used &&
                   logged("disk0: released"),
               k == 0   ? "the close of its last descriptor lets the disk go"
               : k == 1 ? "its unmount lets the disk go"
-                       : "its last cached block lets the disk go");
-        virtio_blk_service();
-        check(released == was + 1, "once");
+              : k == 2 ? "its last cached block lets the disk go"
+                       : "the end of the last claim on it lets the disk go");
+        work_later();
+        check(released == was + 1 && !work_pending(&vblk_work), "once, and the work is over");
         check(probe_fn(&models[1].dev) == 0 && vblks[0].dev == &models[1].dev && disks[0].present &&
                   !disks[0].released,
               "and a device bound later takes the record and the number");
@@ -1639,6 +1678,7 @@ static void shutdown(void)
     check(disk0()->submit(disk0(), &r[0]) == 0 && r[0].state == 0,
           "a durable write is with the device at the stop, its interrupt not yet taken");
     resets = m->resets;
+    virtio_blk_park();
     virtio_blk_shutdown();
     check(r[0].state == 1 && r[0].status == 0 && m->writes == 1 && m->flushes == 1 &&
               m->dirty == 0 && m->disk[24 * 512 + 1] == 2,
@@ -1659,9 +1699,13 @@ static void shutdown(void)
     (void)disk0()->submit(disk0(), &r[0]);
     model_irq(m);
     check(disk0()->unflushed && m->flushes == 0, "a disk is marked unflushed at the stop");
+    vblk_mutex.owner = 1; /* a thread stopped inside a bind */
+    sched_on = 0;
+    virtio_blk_park();
+    sched_on = 1;
     virtio_blk_shutdown();
     check(m->flushes == 1 && m->dirty == 0 && !disk0()->unflushed && m->status == 0,
-          "the shutdown flushes its cache before the reset");
+          "the debug shell's shutdown waits for no thread and flushes its cache before the reset");
 
     model_reset(2);
     (void)virtio_blk_init();

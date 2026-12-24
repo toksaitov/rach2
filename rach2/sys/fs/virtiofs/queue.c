@@ -470,7 +470,6 @@ int virtiofs_up(struct virtiofs *v)
     uint32_t i, flags, chain = 0;
     int rc;
 
-    d->irq_unlocked = 1;
     d->indirect_len = VIRTIOFS_TABLE_LEN;
     d->indirect_tables = VIRTIOFS_TABLES;
     v->done_first = NULL;
