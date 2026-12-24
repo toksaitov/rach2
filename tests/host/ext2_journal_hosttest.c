@@ -471,7 +471,9 @@ static const struct shape shapes[] = {
     {"1 KiB, orphan file", 1024, 8, "^resize_inode,orphan_file", &vfs_ext4_type},
     {"4 KiB, orphan file", 4096, 10, "resize_inode,orphan_file", &vfs_ext3_type},
 };
-#define SHAPES 4
+#define SHAPES 4 /* those with a journal */
+static const struct shape plain[] = {{"4 KiB, no journal", 4096, 10, 0, &vfs_ext2_type},
+                                     {"4 KiB, no journal, as ext4", 4096, 10, 0, &vfs_ext4_type}};
 
 /** Read the file `path` whole into new memory, its length into `*bytes`. */
 static uint8_t *image_read(const char *path, uint64_t *bytes)
@@ -535,19 +537,21 @@ static uint8_t *volume_make(const struct shape *s)
                           "-q",
                           "-F",
                           "-t",
-                          "ext3",
+                          s->features ? "ext3" : "ext2",
                           "-b",
                           bs,
                           "-O",
-                          s->features,
+                          s->features ? s->features : "^resize_inode",
                           "-I",
                           "256",
                           "-N",
                           "128",
                           "-m",
                           "0",
-                          "-J",
-                          s->block == 1024 ? "size=1" : "size=4",
+                          s->features ? "-J" : "-q",
+                          !s->features       ? "-q"
+                          : s->block == 1024 ? "size=1"
+                                             : "size=4",
                           path,
                           size,
                           0};
@@ -1027,12 +1031,17 @@ static void went(int rc, const char *what)
 }
 
 /** The volume's marks and its log on the disk: `open` for a mount that writes,
- * and else for a volume that needs nothing. */
+ * and else for a volume that needs nothing. A volume with no journal has its
+ * valid bit alone. */
 static void marks_judge(int open)
 {
     uint32_t start;
 
     if (tolerant) {
+        return;
+    }
+    if (!(rd32(disk + SB + 92) & 4)) {
+        check((rd16(disk + SB + 58) & 1) != open, "the valid bit is %d", open);
         return;
     }
     start = rd32(v_journal(disk) + 28);
@@ -1124,10 +1133,27 @@ static void life(const struct vfs_type *type)
     }
 }
 
-/** A life on each shape, with a stop at each of its writes. */
+/** A life on each shape, with a stop at each of its writes, and on a volume
+ * with no journal, whose stops are ext2_hosttest.c's, one that ends well. */
 static void life_rows(void)
 {
-    int i;
+    const char *said;
+    int i, rc;
+
+    for (i = 0; i < 2; i++) {
+        uint8_t *made = volume_make(&plain[i]);
+
+        memset(known, 0, sizeof(known));
+        row_begin(made, plain[i].name);
+        recording = 0;
+        life(plain[i].type);
+        said = fsck(disk, "-fn", &rc);
+        check(rc == 0, "e2fsck says %d: %.250s", rc, said);
+        went(volume_mount(plain[i].type, VFS_MS_RDONLY, ""), "a mount to read");
+        files_judge(known, "after it");
+        went(volume_unmount(), "its unmount");
+        free(made);
+    }
 
     for (i = 0; i < SHAPES; i++) {
         uint8_t *made = volume_make(&shapes[i]);

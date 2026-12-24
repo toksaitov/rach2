@@ -1621,7 +1621,9 @@ static int mode_plain(struct ext2_mount *em, int writable)
         rc = ext2_check_volume(em);
     }
     if (rc == 0) {
+        em->opening = 1;
         rc = ext2_writeback_init(em);
+        em->opening = 0;
         em->valid_cleared = rc == 0;
     }
     return rc;
