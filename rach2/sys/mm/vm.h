@@ -260,8 +260,11 @@ struct vm_file {
  * maps the whole object (i915_gem_mman.c:253-295). `spaces`, or NULL, gives
  * the list of the address spaces that may map the object's pages (`struct
  * vm_spaces`), which the object keeps for as long as a region maps it, and
- * whose zaps then walk those spaces alone (`paging_zap_spaces`). Called under
- * the big kernel lock.
+ * whose zaps then walk those spaces alone (`paging_zap_spaces`). They are
+ * called under the big kernel lock, but for `page` and `put` of an object that
+ * sets `unlocked`, whose state is under locks of its own, which `page` takes
+ * itself, as i915's under the GEM lock; `put` is then called with no regions'
+ * lock held (`mm_reap`).
  */
 struct vm_spaces;
 struct vm_device_ops {
@@ -270,6 +273,7 @@ struct vm_device_ops {
     int (*access)(void *obj, uint64_t offset, void *buf, uint32_t len, int write);
     int whole;
     struct vm_spaces *(*spaces)(void *obj);
+    int unlocked;
 };
 
 /*
