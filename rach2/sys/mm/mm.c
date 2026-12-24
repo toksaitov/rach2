@@ -330,7 +330,7 @@ void mm_ptl_unlock(struct mm *mm, uint32_t flags)
 void mm_reap(void)
 {
     struct vm_file *f;
-    int taken;
+    int taken = 0;
 
     if (!vm_file_dead()) {
         return;
@@ -338,15 +338,18 @@ void mm_reap(void)
     if (current_proc && (current_proc->mmap_holds[0].mm || current_proc->mmap_holds[1].mm)) {
         return;
     }
-    while ((f = vm_file_dead_take()) != NULL) {
-        taken = !f->ends_unlocked && !bkl_held();
-        if (taken) {
+    while ((f = vm_file_reap()) != NULL) {
+        if (f->ends_unlocked && taken) {
+            bkl_exit();
+            taken = 0;
+        } else if (!f->ends_unlocked && !bkl_held()) {
             bkl_enter();
+            taken = 1;
         }
         f->release(f);
-        if (taken) {
-            bkl_exit();
-        }
+    }
+    if (taken) {
+        bkl_exit();
     }
 }
 

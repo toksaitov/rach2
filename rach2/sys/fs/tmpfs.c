@@ -338,6 +338,7 @@ static struct tmpfs_node *new_node(struct vfs_mount *mnt, const struct tmpfs_nod
     n->mode = mode;
     n->seals = TMPFS_SEAL_SEAL;
     n->ino = ++tm->next_ino;
+    shmem_init(&n->data);
     n->data.quota = &tm->quota;
     n->data.commit_each = 1;
     shmem_set_swap(&n->data, (mode & T_IFMT) == T_IFREG && !tm->noswap);

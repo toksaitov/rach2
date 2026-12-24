@@ -169,7 +169,11 @@ typedef enum {
  * which keeps the open file; `refs` counts the regions that map it and the
  * faults reading it, each change made in one atomic step, and the last one
  * to go puts the file on the list that `vm_file_reap` empties, under a lock
- * of its own, calling `release`. A private mapping's `fill`
+ * of its own, calling `release`. `regions` counts the regions alone, with the
+ * mapping being made or moved (`vm_file_map`), and the last of those to go
+ * calls `unmapped`, if the owner has one: in the change of the regions
+ * itself, where `release` may wait for a fault or another thread's
+ * `vm_file_reap`. A private mapping's `fill`
  * reads the file's page `pgoff` into the frame `phys`, with zeros past the
  * end of the file: 0 when the file cache had the page, 1 when it was read
  * through the file system, which makes the fault a major one, or -1 when
@@ -216,7 +220,7 @@ struct vm_file {
     int (*device)(struct vm_file *f, uint32_t pgoff, uintptr_t *phys);
     int unlocked;      /* `fill`, `share`, `around` and `device` run without the
                           big lock */
-    int ends_unlocked; /* `release` does (`mm_reap`) */
+    int ends_unlocked; /* `release` runs without the big lock */
     uint32_t (*around)(struct vm_file *f, uint32_t first, uint32_t count, uintptr_t *phys,
                        int hits);
     int (*mkwrite)(struct vm_file *f, uint32_t pgoff, uintptr_t phys);
@@ -233,6 +237,14 @@ struct vm_file {
      * `shared_mkwrite`), and a fork adds the child (`paging_spaces_fork`).
      * NULL for none. */
     struct vm_spaces *wb_spaces;
+    /* The address spaces that may hold any entry of the pages of a file in
+     * memory, which a truncation takes its pages out of
+     * (`paging_cut_spaces`): every fault adds its space before it calls
+     * `share` or `around` (`shared_fault`), and a fork adds the child. NULL
+     * for a file whose cut walks every process. No file has both lists. */
+    struct vm_spaces *cut_spaces;
+    uint32_t regions;                    /* those of `refs` that are regions */
+    void (*unmapped)(struct vm_file *f); /* it takes spinlocks alone; or NULL */
 };
 
 /*
@@ -288,7 +300,9 @@ struct vm_device_ops {
  * space with no region of the object left, and a zap or an add one whose
  * last user has gone. A disk file whose shared mappings' stores it counts
  * keeps one list of the same kind for its write-back (`struct vm_file`'s
- * `wb_spaces`), which a store's fault fills instead of every fault.
+ * `wb_spaces`), which a store's fault fills instead of every fault, and a
+ * file in memory one for its truncation (`cut_spaces`), which every fault
+ * fills.
  *
  * `mm` has room for `cap` spaces, of which the first `count` places hold
  * one or NULL: a space keeps its place while it is on the list, so that a
@@ -297,7 +311,8 @@ struct vm_device_ops {
  * interrupts off. The list says where entries may be and not which pages
  * the object has: the owner's own lock, held across a walk and taken by the
  * object's `page` or the file's `mkwrite`, keeps a page from being given
- * during the walk.
+ * during the walk, and a file in memory gives none past the size its
+ * truncation set before.
  */
 struct mm;
 struct vm_spaces {
@@ -622,6 +637,17 @@ int vm_file_tryget(struct vm_file *f);
  * reap that follows a reading of 0 finds the file there or already taken. */
 void vm_file_put(struct vm_file *f);
 
+/** Take a reference to `f` for a region that maps it, or for the mapping a
+ * call makes or moves; NULL is ignored. A record is made with the first. */
+void vm_file_map(struct vm_file *f);
+
+/** Drop a reference `vm_file_map` took, or a record's first; NULL is
+ * ignored. The last one calls the file's `unmapped`, as Linux takes a
+ * region that goes off its file's count of writable mappings in the unmap
+ * (__remove_shared_vm_struct, mm/vma.c), though a fault still holds the
+ * file. */
+void vm_file_unmap(struct vm_file *f);
+
 /** Whether a file waits for `vm_file_reap`; read without the list's lock,
  * as a hint. */
 int vm_file_dead(void);
@@ -631,14 +657,15 @@ int vm_file_dead(void);
 struct vm_file *vm_file_dead_take(void);
 
 /**
- * Release every file whose last reference went, under the big lock, which the
- * caller holds (`mm_reap` for one that may lack it). A release may sleep while
- * it closes the file, and a region that still named the file would then be
- * copied by a fork, or its pages reached through the page tables, after the
- * file is gone. A caller runs this once the regions it changed and their
- * page tables agree, and never between the two.
+ * Take a file whose last reference went off the list of those, for the
+ * caller to call its `release`, under the big lock unless the file has
+ * `ends_unlocked`; NULL when none waits. `mm_reap` empties the list so. A
+ * release may sleep while it closes the file, and a region that still named
+ * the file would then be copied by a fork, or its pages reached through the
+ * page tables, after the file is gone: a caller releases once the regions it
+ * changed and their page tables agree, and never between the two.
  */
-void vm_file_reap(void);
+struct vm_file *vm_file_reap(void);
 
 /**
  * Take [start, end) out of every region it meets, as munmap does: a region

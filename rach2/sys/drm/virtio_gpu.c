@@ -2365,6 +2365,7 @@ void vgpu_obj_init(struct virtio_gpu_device *vg, struct virtio_gpu_object *bo, u
     vg->resources = bo;
     vgpu_count_objects(1);
     if (!host) {
+        shmem_init(&bo->shmem.pages);
         bo->shmem.pages.size = size;
     }
 }

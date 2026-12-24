@@ -103,6 +103,22 @@ void vm_file_put(struct vm_file *f)
     spin_unlock_irqrestore(&vm_dead_lock, flags);
 }
 
+void vm_file_map(struct vm_file *f)
+{
+    if (f) {
+        (void)ref_add(&f->regions, 1);
+        vm_file_get(f);
+    }
+}
+
+void vm_file_unmap(struct vm_file *f)
+{
+    if (f && ref_add(&f->regions, -1) == 0 && f->unmapped) {
+        f->unmapped(f);
+    }
+    vm_file_put(f);
+}
+
 int vm_file_dead(void)
 {
     return vm_dead != NULL;
@@ -143,23 +159,14 @@ int vm_device_map(vma_t *vma, const struct vm_device_ops *ops, void *obj, uint32
     if (vma->type != VM_SHARED) {
         return -EINVAL;
     }
-    d = kmalloc(sizeof(*d));
+    d = kzalloc(sizeof(*d));
     if (!d) {
         return -ENOMEM;
     }
     d->vf.refs = 1;
-    d->vf.fill = NULL;
-    d->vf.share = NULL;
+    d->vf.regions = 1;
     d->vf.release = vm_device_release;
-    d->vf.path = NULL;
-    d->vf.dead = NULL;
     d->vf.device = vm_device_page;
-    d->vf.unlocked = ops->unlocked;
-    d->vf.ends_unlocked = ops->unlocked;
-    d->vf.around = NULL;
-    d->vf.mkwrite = NULL;
-    d->vf.same = NULL;
-    d->vf.wb_spaces = NULL;
     d->ops = ops;
     d->obj = obj;
     d->spaces = ops->spaces ? ops->spaces(obj) : NULL;
@@ -227,7 +234,7 @@ int vm_policy_equal(const struct vm_policy *a, const struct vm_policy *b)
     return 1;
 }
 
-struct vm_file *vm_file_dead_take(void)
+struct vm_file *vm_file_reap(void)
 {
     uint32_t flags = spin_lock_irqsave(&vm_dead_lock);
     struct vm_file *f = vm_dead;
@@ -238,15 +245,6 @@ struct vm_file *vm_file_dead_take(void)
     }
     spin_unlock_irqrestore(&vm_dead_lock, flags);
     return f;
-}
-
-void vm_file_reap(void)
-{
-    struct vm_file *f;
-
-    while ((f = vm_file_dead_take()) != NULL) {
-        f->release(f);
-    }
 }
 
 vma_t *vm_first(const vm_space_t *vm)
@@ -749,7 +747,7 @@ static vma_t *vm_link(vm_space_t *vm, uintptr_t start, uintptr_t end, uint32_t p
     *link = r;
     vm->count++;
     vm_grew(vm, type, prot, end - start);
-    vm_file_get(file);
+    vm_file_map(file);
     vm_balance(vm, r); /* its neighbour above is an ancestor */
     return r;
 }
@@ -801,7 +799,7 @@ static void vm_delete(vm_space_t *vm, vma_t *r, int hold)
         vm->detached = r;
         vm->held++;
     } else {
-        vm_file_put(r->file);
+        vm_file_unmap(r->file);
         r->next = vm->spare;
         vm->spare = r;
     }
@@ -924,7 +922,7 @@ void vm_release_detached(vm_space_t *vm)
     while ((r = vm->detached) != NULL) {
         vm->detached = r->next;
         vm->held--;
-        vm_file_put(r->file);
+        vm_file_unmap(r->file);
         r->file = NULL;
         r->next = vm->spare;
         vm->spare = r;
@@ -940,7 +938,7 @@ void vm_init(vm_space_t *vm)
     r = vm->first;
     while (r) {
         next = r->next;
-        vm_file_put(r->file);
+        vm_file_unmap(r->file);
         vm_policy_put(r->policy);
         r->policy = NULL;
         r->next = vm->spare;
@@ -1145,7 +1143,7 @@ static void vm_detach_piece(vm_space_t *vm, const vma_t *r, uintptr_t start, uin
     p->policy = NULL;
     p->left = p->right = p->parent = p->prev = NULL;
     p->height = 0;
-    vm_file_get(p->file);
+    vm_file_map(p->file);
     p->next = vm->detached;
     vm->detached = p;
     vm->held++;

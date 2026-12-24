@@ -1146,7 +1146,9 @@ static int store_copy(struct mm *mm, uintptr_t page, uint32_t prot, uintptr_t ph
  * none. A store to a file that counts its stores adds the space to the
  * file's write-back list (`spaces_join`) before `mkwrite` marks the page,
  * so that a write-back's walk (`paging_wrprotect_spaces`) that comes
- * between the mark and the entry moves this space's count of zaps. 1 with
+ * between the mark and the entry moves this space's count of zaps. Any fault
+ * on a file in memory adds the space to the file's list for a truncation
+ * (`cut_spaces`) before it asks for a page. 1 with
  * the page mapped, 0 when no frame, page table or room on the list could be
  * had or the lock could not be let go, -1 to resolve again.
  */
@@ -1160,18 +1162,19 @@ static int shared_fault(struct mm *mm, const vma_t *vma, uintptr_t addr, int wri
     uint32_t seq = mm->zaps;
     uintptr_t phys = 0;
     int notify = !private && (prot & VM_PROT_WRITE) && f->mkwrite;
+    int joins = f->cut_spaces || (notify && write);
     pte_t flags = shared_flags(prot, private, write, notify);
     int got = 0, rc = 1;
 
     vm_file_get(f);
-    if (!write && (got = share_around(mm, page, f, flags, 1)) != 0) {
-        vm_file_put(f);
-        return got > 0;
-    }
-    if (notify && write && spaces_join(mm, f) != 0) {
+    if (joins && spaces_join(mm, f) != 0) {
         vm_file_put(f);
         table_refused();
         return 0;
+    }
+    if (!write && (got = share_around(mm, page, f, flags, 1)) != 0) {
+        vm_file_put(f);
+        return got > 0;
     }
     rc = share_unlocked(mm, f, pgoff, &phys, notify && write, &got);
     if (rc != 0) {
@@ -1192,7 +1195,7 @@ static int shared_fault(struct mm *mm, const vma_t *vma, uintptr_t addr, int wri
     if (rc == 1 && write && private) {
         rc = store_copy(mm, page, prot, phys, seq, got > 0);
     } else if (rc == 1) {
-        rc = install_entry(mm, page, phys, flags, notify && write ? &seq : NULL, 0);
+        rc = install_entry(mm, page, phys, flags, joins ? &seq : NULL, 0);
         if (rc == 0) {
             fault_count(got > 0);
             if (!write) {
@@ -1396,8 +1399,9 @@ static int spaces_add(struct vm_spaces *s, struct mm *mm)
 }
 
 /** Add `mm` to the list of spaces the region's file `f` keeps: a device
- * object's (`vm_device_spaces`) or a disk file's for its write-back
- * (`wb_spaces`), neither of which keeps the other. The caller holds `mm`'s
+ * object's (`vm_device_spaces`), a disk file's for its write-back
+ * (`wb_spaces`) or a file in memory's for its truncation (`cut_spaces`),
+ * none of which keeps another. The caller holds `mm`'s
  * regions' lock, which it lets go only after it has read the space's count
  * of zaps, so that a walk that takes the space off the list, under that
  * lock too, moves the count of a fault that met it there. 0, or -ENOMEM. */
@@ -1406,7 +1410,7 @@ static int spaces_join(struct mm *mm, const struct vm_file *f)
     struct vm_spaces *s = vm_device_spaces(f);
 
     if (!s && f) {
-        s = f->wb_spaces;
+        s = f->cut_spaces ? f->cut_spaces : f->wb_spaces;
     }
     return s ? spaces_add(s, mm) : 0;
 }
@@ -6609,19 +6613,19 @@ void paging_zap_device(const void *obj, uint32_t pgoff, uint32_t count)
 }
 
 /**
- * Change each space on the list `s` once, for `paging_zap_spaces` and
- * `paging_wrprotect_spaces`, as `walk_space` does with `match` and `event`;
- * `*seen`, in `arg`, is what `match` sets when a region of the space keeps
- * the list. No lock is held from one space to the next but the caller's own,
- * and none is needed: a space keeps its place on the list (`spaces_take`),
- * and one that joins behind the walk does so before it asks the object for a
- * page or the file for a mark (`spaces_join`), which waits for the caller's
- * lock and then finds what the change left. Each is changed under its
- * regions' lock held to write, as `zap_lock` takes it, and leaves the list
- * under that lock when no region of it keeps the list or its last user has
- * gone. A fault that let the lock go before the walk took it met the space
- * on the list, and the count of zaps, moved here for each space, has it
- * begin again and join once more.
+ * Change each space on the list `s` once, for `paging_zap_spaces`,
+ * `paging_cut_spaces` and `paging_wrprotect_spaces`, as `walk_space` does with
+ * `match` and `event`; `*seen`, in `arg`, is what `match` sets when a region of
+ * the space keeps the list. No lock is held from one space to the next but the
+ * caller's own, and none is needed: a space keeps its place on the list
+ * (`spaces_take`), and one that joins behind the walk does so before it asks
+ * the object for a page or the file for a mark (`spaces_join`), which waits for
+ * the caller's lock, or looks at a size the caller set before, and then finds
+ * what the change left. Each is changed under its regions' lock held to write,
+ * as `zap_lock` takes it, and leaves the list under that lock when no region of
+ * it keeps the list or its last user has gone. A fault that let the lock go
+ * before the walk took it met the space on the list, and the count of zaps,
+ * moved here for each space, has it begin again and join once more.
  */
 static void walk_listed(struct vm_spaces *s,
                         int (*match)(const struct vma *r, void *arg, uintptr_t *lo, uintptr_t *hi),
@@ -6703,6 +6707,42 @@ void paging_zap_spaces(struct vm_spaces *s, const void *obj, uint32_t pgoff, uin
     l.z.first = pgoff;
     l.z.end = count > 0xFFFFFFFFu - pgoff ? 0xFFFFFFFFu : pgoff + count;
     walk_listed(s, zap_listed_match, &l, &l.seen, MMN_TRUNCATE);
+}
+
+/** What `paging_cut_spaces` unmaps in a space: the pages from `first` on of
+ * the file in memory whose list is `s`; `seen` says a region of it was met. */
+struct cut_listed {
+    const struct vm_spaces *s;
+    uint32_t first;
+    int seen;
+};
+
+/** The `walk_space` match of `paging_cut_spaces`, given a `struct
+ * cut_listed`: the part of the region `r` that maps the cut pages. */
+static int cut_listed_match(const vma_t *r, void *arg, uintptr_t *lo, uintptr_t *hi)
+{
+    struct cut_listed *l = arg;
+    uintptr_t pages = (r->end - r->start) / PAGE_SIZE;
+
+    if (!r->file || r->file->cut_spaces != l->s) {
+        return 0;
+    }
+    l->seen = 1;
+    if (r->pgoff < l->first && pages <= l->first - r->pgoff) {
+        return 0;
+    }
+    *lo = r->pgoff < l->first ? r->start + (uintptr_t)(l->first - r->pgoff) * PAGE_SIZE : r->start;
+    *hi = r->end;
+    return 1;
+}
+
+void paging_cut_spaces(struct vm_spaces *s, uint32_t first)
+{
+    struct cut_listed l;
+
+    l.s = s;
+    l.first = first;
+    walk_listed(s, cut_listed_match, &l, &l.seen, MMN_TRUNCATE);
 }
 
 /** What `paging_wrprotect_spaces` takes write access from in a space: the

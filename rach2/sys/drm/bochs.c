@@ -482,6 +482,7 @@ static int32_t bochs_dumb_create(struct drm_file *file, struct drm_device *dev,
     }
     drm_gem_object_init(dev, &bo->base, size, &bochs_bo_funcs);
     bo->base.map_wc = 1;
+    shmem_init(&bo->pages);
     bo->pages.size = size;
     bo->low = file->console;
     if (bochs_vram_find(b, size, bo->low, &offset) == 0) {

@@ -14,6 +14,7 @@
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
 #include "../mm/kheap.h"
+#include "../mm/mm.h"
 #include "../mm/vm.h"
 #include "../mm/usercopy.h"
 
@@ -98,7 +99,7 @@ static int group_attach_devices(struct vfio_container *c, struct vfio_group *g)
  * its pages and free it. Does not sleep, so that a walk of the list or a
  * release of the container stays whole under the big kernel lock, as
  * Linux's Type1 holds iommu->lock across its unpin: a mapping file the pin
- * held waits for `vm_file_reap`, which the operation runs at its end. */
+ * held waits for `mm_reap`, which the operation runs at its end. */
 static void dma_remove(struct vfio_container *c, struct vfio_dma *dma)
 {
     struct vfio_dma **pp;
@@ -186,7 +187,7 @@ void vfio_container_detach(struct vfio_group *g)
         type1_release(c);
     }
     container_maybe_free(c);
-    vm_file_reap();
+    mm_reap();
 }
 
 /** The last close of a container's descriptor; the groups in it keep it. */
@@ -198,7 +199,7 @@ static void container_close(fd_entry_t *e)
     if (c != NULL) {
         c->fd_open = 0;
         container_maybe_free(c);
-        vm_file_reap();
+        mm_reap();
     }
 }
 
@@ -565,7 +566,7 @@ static int32_t map_dma(struct vfio_container *c, uintptr_t arg)
     }
     if (r != 0) {
         kfree(dma);
-        vm_file_reap();
+        mm_reap();
         return r;
     }
     for (pp = &c->dmas; *pp != NULL && (*pp)->iova < dma->iova; pp = &(*pp)->next) {
@@ -618,7 +619,7 @@ static int32_t unmap_dma(struct vfio_container *c, uintptr_t arg)
             dma_remove(c, dma);
         }
     }
-    vm_file_reap();
+    mm_reap();
     u.size = done;
     return copy_to_user((void __user *)arg, &u, sizeof(u)) != 0 ? -EFAULT : 0;
 }
