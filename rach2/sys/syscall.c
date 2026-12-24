@@ -4507,6 +4507,8 @@ static void _syscall_handler(isr_params_t *params)
  * for a file whose type changes it, or counts its blocks, under it
  * (`fd_attr_lock`, `mnt_writes_unlocked`, `statfs_of_mount`), and a truncation
  * to unmap the pages of a disk file past its new end (`filemap_shmem_cut`).
+ * ustat takes it to ask a type without `reads_unlocked` for its counts
+ * (`ksys_ustat_counts`).
  * chdir, fchdir and chroot take it for a directory of a type that has its nodes
  * under it, /dev, /proc and /sys among them, and to store a directory that
  * several threads share (`chdir_unlocked`, `dirs_enter`).
@@ -4543,7 +4545,7 @@ static void unlock_file_calls(void)
         sys_mknod,        sys_mknodat,    sys_memfd_create,
         sys_memfd_secret, sys_openat2,    sys_chdir,
         sys_fchdir,       sys_chroot,     sys_sendfile,
-        sys_sendfile32,
+        sys_sendfile32,   sys_ustat,
     };
     uint32_t i;
 
