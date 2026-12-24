@@ -93,8 +93,10 @@ static int fb_descendant(uint32_t owner)
 
     rcu_read_lock();
     for (n = 0; p && !found && n < PROC_COUNT_POLICY; n++) {
+        uint32_t parent = p->parent_pid;
+
         found = p->tgid == owner;
-        p = p->parent_pid && p->parent_pid != p->pid ? get_process(p->parent_pid) : NULL;
+        p = parent && parent != p->pid ? get_process(parent) : NULL;
     }
     rcu_read_unlock();
     return found;

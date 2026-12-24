@@ -1300,21 +1300,23 @@ static int tmpfs_fsync(struct vfs_mount *mnt, void *handle)
     return 0;
 }
 
-/** Fill `ent` with the entry at place `at` of the directory `d`: "." or "..",
- * or for a later place that of the name `e`. The lock of `d` keeps the entry
- * and its node, and `walk` the parent, which a rename of `d` may change. */
+/** Fill `ent` with the entry of the name `e` of the directory `d`, or, when `e`
+ * is NULL, with that at place `at`: 0 is "." and 1 is "..". The lock of `d`
+ * keeps the entry and its node, and `walk` the parent, which a rename of `d`
+ * may change. */
 static void entry_fill(struct tmpfs_node *d, uint32_t at, const struct tmpfs_dirent *e,
                        struct vfs_dirent *ent)
 {
+    const char *name = e ? e->name : at == 0 ? "." : "..";
     uint32_t flags = spin_lock_irqsave(&d->tm->walk);
-    const struct tmpfs_node *n = at == 0 ? d : at == 1 ? d->parent : e->node;
+    const struct tmpfs_node *n = e ? e->node : at == 0 ? d : d->parent;
 
     k_memset(ent, 0, sizeof(*ent));
     ent->ino = n->ino;
     ent->is_dir = is_dir(n);
     ent->type = (int)VFS_DT_OF(n->mode);
     spin_unlock_irqrestore(&d->tm->walk, flags);
-    k_strncpy(ent->name, at == 0 ? "." : at == 1 ? ".." : e->name, VFS_NAME_MAX);
+    k_strncpy(ent->name, name, VFS_NAME_MAX);
 }
 
 /**
@@ -2732,7 +2734,7 @@ static int xattr_set(struct tmpfs_node *n, const struct vfs_xattr *arg)
         xa->next = old ? old->next : NULL;
     }
     flags = spin_lock_irqsave(&n->attrs);
-    *link = xa ? xa : old->next;
+    *link = xa ? xa : old ? old->next : NULL;
     spin_unlock_irqrestore(&n->attrs, flags);
     if (old) {
         ispace_give(n->tm, xattr_space(old));
