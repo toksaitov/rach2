@@ -20,6 +20,8 @@
 
 #define __user
 #define EFAULT            14
+#define EOVERFLOW         75
+#define NS_OVERFLOW_ID    65534u
 #define S_IFMT            0170000
 #define S_IFDIR           0040000
 #define ENOTDIR           20
