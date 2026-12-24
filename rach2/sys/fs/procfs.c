@@ -4206,11 +4206,9 @@ static const char *path_seen(const char *path, const char *prefix);
  * reader sees it from its root, and whole when it is outside that root. */
 static void table_path_target(struct procfs_text *t, const char *path)
 {
-    int big = path_lock(NULL); /* a move changes where the root is mounted */
     char *prefix = mount_root_path(current_proc);
     const char *seen = path_seen(path, prefix ? prefix : "");
 
-    path_unlock(big);
     ap_str(t, seen ? seen : path);
     kfree(prefix);
 }
@@ -6044,12 +6042,15 @@ static char *mount_root_path(const process_t *p)
         return prefix;
     }
     if (root.node == root.mnt->root) {
-        k_strncpy(prefix, root.mnt->covered_path, VFS_COVERED_PATH_MAX);
+        rcu_read_lock(); /* a move gives the mount another string */
+        k_strncpy(prefix, rcu_dereference(const char, root.mnt->covered_path),
+                  VFS_COVERED_PATH_MAX);
+        rcu_read_unlock();
         rc = 0;
     } else {
         rc = root_path_of(&root, 0, prefix, VFS_COVERED_PATH_MAX, &gone);
     }
-    vfs_desc_close(root.mnt, root.node, NULL);
+    dir_let_go(&root);
     if (rc != 0 || (prefix[0] == '/' && prefix[1] == '\0')) {
         prefix[0] = '\0';
     }
@@ -6111,9 +6112,7 @@ static int mount_view_new(const process_t *p, struct mount_view **out)
         v->prefix = mount_root_path(p);
         rc = v->prefix ? 0 : -ENOMEM;
     }
-    if (root.mnt) {
-        vfs_desc_close(root.mnt, root.node, NULL);
-    }
+    dir_let_go(&root);
     if (rc != 0) {
         mount_view_free(v);
         return rc;
@@ -10130,29 +10129,10 @@ static int32_t procfs_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
     return -ENOTTY;
 }
 
-/** Let go of the mounts and of the user namespace that the open file `f`
- * keeps, under the big lock. */
-static void procfs_file_unpin(struct procfs_file *f)
-{
-    int big = !bkl_held();
-
-    if (big) {
-        bkl_enter();
-    }
-    mount_view_free(f->view);
-    if (f->userns) {
-        ns_put(&f->userns->c);
-    }
-    if (big) {
-        bkl_exit();
-    }
-}
-
 /** Free the descriptor's record and its text, drop its kept owner
  * (`procfs_owner_drop`), a mem descriptor's hold on its address space and
- * a /proc/sys/user descriptor's on its user namespace; at the
- * description's last close. It takes the big lock, unless the caller holds
- * it, for a table of mounts and a namespace alone. */
+ * a /proc/sys/user descriptor's on its user namespace, and a table's on the
+ * mounts it shows; at the description's last close. */
 static void procfs_close(fd_entry_t *e)
 {
     struct procfs_file *f = (struct procfs_file *)e->priv;
@@ -10160,9 +10140,8 @@ static void procfs_close(fd_entry_t *e)
         procfs_owner_drop(&f->own);
         e->priv = NULL;
         mm_unhold(f->mm);
-        if (f->view || f->userns) {
-            procfs_file_unpin(f);
-        }
+        mount_view_free(f->view);
+        ns_put(f->userns ? &f->userns->c : NULL);
         kfree(f->data);
         kfree(f);
     }
@@ -14369,8 +14348,8 @@ static int procfs_gen_text(struct procfs_text *t, const struct vpath *vp, int pi
  * Render the file `vp` names into `t`, as `procfs_gen_text` does, which this
  * starts, or a table of mounts for its `view`: its length, with the text in
  * `t->buf` for the caller to free, or a negative error with nothing to free,
- * -ENOMEM when the heap ran out. It takes the big lock for a table of mounts
- * and for a text `procfs_text_big` names, and for no other.
+ * -ENOMEM when the heap ran out. It takes the big lock for a text
+ * `procfs_text_big` names, and for a table of mounts the lock of their tree.
  */
 static int procfs_render(struct procfs_text *t, const struct vpath *vp, int pid, int *key,
                          const struct mount_view *view)
@@ -14608,8 +14587,7 @@ static int procfs_open_text(struct procfs_file *f, const struct vpath *vp, int p
 
 int procfs_open_big(const struct vpath *vp)
 {
-    return procfs_is_mounts(vp) || vp->kind == VNODE_PROC_IRQ_FILE ||
-           vp->kind == VNODE_PROC_ACPI_CALL ||
+    return vp->kind == VNODE_PROC_IRQ_FILE || vp->kind == VNODE_PROC_ACPI_CALL ||
            (vp->kind == VNODE_SYS_FILE && vp->sysent == SYSFS_PCI_DEVICE &&
             vp->procfile >= SYSFS_PCI_RESOURCE0);
 }
