@@ -62,6 +62,7 @@ let
       ../../man/man8/rach2-read-ahead.8
       ../../man/man8/tailscaled.8
       ../../rach2/sys/bootline.h
+      ../../rach2/sys/fs/extsuper.h
       ../../tests/fixtures/user-test
       ../../tests/system/rdp/clients/blender.nix
       ../../tests/system/rdp/clients/lock.nix

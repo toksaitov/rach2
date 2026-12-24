@@ -65,7 +65,7 @@
  * because that block has no checksum and GRUB parses it at boot with no
  * recourse if it is malformed.
  *
- * `rootimage` is the trial root: an unreleased system kept as an ext2 image
+ * `rootimage` is the trial root: an unreleased system kept as an image
  * file on a partition, the data partition of an installed machine, booted
  * once with the candidate kernel and `rach2.rootimage=SPEC:/PATH`, so that
  * the installed root is not written to try it. It writes an entry
@@ -133,6 +133,7 @@
 #include <unistd.h>
 
 #include "../rach2/sys/bootline.h"
+#include "../rach2/sys/fs/extsuper.h"
 #include "bootslot.h"
 #include "bootverb.h"
 #include "grubslot.h"
@@ -722,8 +723,8 @@ static int menu_store(void)
     return 0;
 }
 
-/** Whether `s` begins with an ext2 UUID as `blkid` prints it, in lower
- *  case. */
+/** Whether `s` begins with a volume's UUID as `blkid` prints it, in
+ *  lower case. */
 static int uuid_at(const char *s)
 {
     int i;
@@ -1990,7 +1991,7 @@ static int return_changes(struct bootslot_env_change *changes, const char *key, 
  * restarting. */
 #define FSCK_AGAIN_SECONDS 3600
 
-/** Whether `list` is one or more ext2 UUIDs, as `blkid` prints them, in
+/** Whether `list` is one or more volumes' UUIDs, as `blkid` prints them, in
  *  lower case and separated by commas; says why not. */
 static int fsck_list_ok(const char *list)
 {
@@ -2002,7 +2003,7 @@ static int fsck_list_ok(const char *list)
     if (uuid_at(p) && p[UUID_LEN] == '\0') {
         return 1;
     }
-    fprintf(stderr, "bootctl: '%s' is not ext2 UUIDs separated by commas\n", list);
+    fprintf(stderr, "bootctl: '%s' is not UUIDs separated by commas\n", list);
     return 0;
 }
 
@@ -2081,12 +2082,12 @@ static int write_fsck_menu(const char *when, const char *test, const char *set, 
 }
 
 /**
- * Arm one boot of the recovery system that runs `e2fsck -p` on the ext2
- * volumes whose UUIDs `list` names, separated by commas, and then restarts
- * the machine, whose next boot takes the saved default. init runs this on an
- * installed system whose kernel left a volume read-only for e2fsck, since
- * that kernel takes no raw write of a partition and recovery's, with nothing
- * of the disk mounted, does.
+ * Arm one boot of the recovery system that runs `e2fsck -p` on the ext2, ext3
+ * and ext4 volumes whose UUIDs `list` names, separated by commas, and then
+ * restarts the machine, whose next boot takes the saved default. init runs this
+ * on an installed system whose kernel left a volume read-only for e2fsck or
+ * refused it, since that kernel takes no raw write of a partition and
+ * recovery's, with nothing of the disk mounted, does.
  *
  * The entry boots the kernel and RAM image of the recovery partition, entry 2
  * of the boot partition's disk, found by its FAT serial (`recovery_serial`),
@@ -2250,9 +2251,10 @@ static int forget_fsck(void)
  * image. */
 #define DATA_POINT "/data"
 
-/** Read the first sector of the ext2 superblock on the volume or in the file
- *  `path` into `sb`. Returns 1, or 0 when it does not read or is not ext2's. */
-static int ext2_super(const char *path, uint8_t sb[BOOTSLOT_SECTOR])
+/** Read the start of the superblock on the volume or in the file `path` into
+ *  `sb`. Returns 1, or 0 when it does not read or is not of ext2, ext3 or
+ *  ext4. */
+static int volume_super(const char *path, uint8_t sb[EXTSUPER_BYTES])
 {
     int fd = open(path, O_RDONLY);
     ssize_t n;
@@ -2260,26 +2262,9 @@ static int ext2_super(const char *path, uint8_t sb[BOOTSLOT_SECTOR])
     if (fd < 0) {
         return 0;
     }
-    n = lseek(fd, 1024, SEEK_SET) < 0 ? -1 : read(fd, sb, BOOTSLOT_SECTOR);
+    n = lseek(fd, EXTSUPER_AT, SEEK_SET) < 0 ? -1 : read(fd, sb, EXTSUPER_BYTES);
     close(fd);
-    return n == BOOTSLOT_SECTOR && sb[56] == 0x53 && sb[57] == 0xEF;
-}
-
-/** Whether the superblock `sb` has its error bit set (s_state). */
-static int ext2_errors(const uint8_t *sb)
-{
-    return (sb[58] & 2) != 0;
-}
-
-/** Put the UUID of the superblock `sb` in `uuid`, as `blkid` prints it. */
-static void ext2_uuid(const uint8_t *sb, char uuid[UUID_LEN + 1])
-{
-    int i, n = 0;
-
-    for (i = 0; i < 16; i++) {
-        n += sprintf(uuid + n, i == 4 || i == 6 || i == 8 || i == 10 ? "-%02x" : "%02x",
-                     (unsigned)sb[104 + i]); /* s_uuid */
-    }
+    return n == EXTSUPER_BYTES && extsuper_type(sb) != NULL;
 }
 
 /* What this boot's mounts kept for e2fsck. */
@@ -2292,15 +2277,15 @@ struct kept {
 };
 
 /**
- * Judge the mounted ext2 file system of superblock `sb`, shown as `name`,
+ * Judge the mounted file system of superblock `sb`, shown as `name`,
  * and put its UUID in `uuid`. One with no error bit is taken off `k->left`.
  * Returns 1 when recovery is to check it: the bit is set, and no run of the
  * check has ended and left it so.
  */
 static int kept_judge(struct kept *k, const char *name, const uint8_t *sb, char uuid[UUID_LEN + 1])
 {
-    ext2_uuid(sb, uuid);
-    if (!ext2_errors(sb)) {
+    extsuper_uuid(sb, uuid);
+    if ((extsuper_unclean(sb) & EXTSUPER_ERRORS) == 0) {
         list_drop(k->left, uuid);
         return 0;
     }
@@ -2315,33 +2300,33 @@ static int kept_judge(struct kept *k, const char *name, const uint8_t *sb, char 
 }
 
 /**
- * Find in /proc/mounts the ext2 volumes of disks that are mounted writable
- * with their error bit set, and the root image of this boot when its file
- * system is so, into `k`, whose `left` the caller has set. The kernel's
- * check sets the bit before the mount takes a write when it kept orphan
- * inodes, lost blocks or counts for e2fsck, and so does a fault met later.
- * A volume mounted read-only is init's, which restarts for it at once
+ * Find in /proc/mounts the ext2, ext3 and ext4 volumes of disks that are
+ * mounted writable with their error bit set, and the root image of this boot
+ * when its file system is so, into `k`, whose `left` the caller has set. The
+ * kernel's check sets the bit before the mount takes a write when it kept
+ * orphan inodes, lost blocks or counts for e2fsck, and so does a fault met
+ * later. A volume mounted read-only is init's, which restarts for it at once
  * (`cmd_fsck`). A bind mount has its volume's source, so a source may come
  * more than once. The image waits while its volume is one that recovery's
- * check left with faults, since recovery mounts only a mended volume. A
- * volume past the eight of one run waits for the run after it.
+ * check left with faults, since recovery mounts only a mended volume. A volume
+ * past the eight of one run waits for the run after it.
  */
 static void kept_volumes(struct kept *k)
 {
     static const char word[] = "rach2.rootimage=";
     char line[1024], source[64], point[256], type[16], options[16], uuid[UUID_LEN + 1];
     char path[sizeof(DATA_POINT) + ROOT_IMAGE_MAX + 1], seen[LIST_MAX] = "";
-    uint8_t sb[BOOTSLOT_SECTOR];
+    uint8_t sb[EXTSUPER_BYTES];
     const char *p;
     FILE *f = fopen("/proc/mounts", "r");
 
     while (f != NULL && fgets(line, sizeof(line), f) != NULL) {
         if (sscanf(line, "%63s %255s %15s %15s", source, point, type, options) != 4 ||
-            strcmp(type, "ext2") != 0 || strncmp(source, "/dev/disk", 9) != 0 ||
-            strncmp(options, "rw", 2) != 0 || !ext2_super(source, sb)) {
+            !extsuper_named(type) || strncmp(source, "/dev/disk", 9) != 0 ||
+            strncmp(options, "rw", 2) != 0 || !volume_super(source, sb)) {
             continue;
         }
-        ext2_uuid(sb, uuid);
+        extsuper_uuid(sb, uuid);
         if (strcmp(point, DATA_POINT) == 0) {
             strcpy(k->data, uuid);
         }
@@ -2360,7 +2345,7 @@ static void kept_volumes(struct kept *k)
         return;
     }
     snprintf(path, sizeof(path), "%s%.*s", DATA_POINT, (int)strcspn(p + 1, " \t\n"), p + 1);
-    if (ext2_super(path, sb) && kept_judge(k, path, sb, uuid)) {
+    if (volume_super(path, sb) && kept_judge(k, path, sb, uuid)) {
         strcpy(k->image_uuid, uuid);
         strcpy(k->image, path + strlen(DATA_POINT));
         (void)list_add(k->list, sizeof(k->list), k->data);
@@ -2594,14 +2579,20 @@ static int cmd_booted(void)
 /* The program that checks the root image's file system on the fallback. */
 #define E2FSCK_PROGRAM "/sbin/e2fsck"
 
-/** Whether the ext2 file system in the file `path` has its error bit set, as
- *  the kernel leaves one whose check at the mount met a fault; 0 for a file
- *  that does not read or holds no ext2. */
+/**
+ * Whether the file system in the file `path` waits for e2fsck: its error bit
+ * is set, as the kernel leaves one whose check at the mount met a fault, or
+ * its journal is still to be replayed, as it stays when the replay fails. A
+ * cut before the replay leaves the same mark, and the replay e2fsck then does
+ * is the one the kernel would have done. Returns 0 for a file that does not
+ * read or holds no ext2, ext3 or ext4.
+ */
 static int image_damaged(const char *path)
 {
-    uint8_t sb[BOOTSLOT_SECTOR];
+    uint8_t sb[EXTSUPER_BYTES];
 
-    return ext2_super(path, sb) && ext2_errors(sb);
+    return volume_super(path, sb) &&
+           (extsuper_unclean(sb) & (EXTSUPER_ERRORS | EXTSUPER_JOURNAL)) != 0;
 }
 
 /**
@@ -2637,8 +2628,9 @@ static int check_image(const char *path)
  * init runs this on the fallback, after it has found no volume that recovery
  * must check, so the data partition is mounted writable on /data. A cut can
  * leave the image's own file system with a fault the kernel's check stops at,
- * which sets its error bit and mounts it read-only. `e2fsck -p` mends it in
- * the file. It is done REPAIRS_MAX times between two boots that came up,
+ * which sets its error bit and mounts it read-only, or with a journal that
+ * does not replay, which the kernel refuses. `e2fsck -p` mends either in the
+ * file. It is done REPAIRS_MAX times between two boots that came up,
  * whatever checks of the partition came before it: a system that breaks its
  * image at each boot stays on the fallback after the second.
  * Returns 0, or 1 when the machine is to stay, having said why unless the
@@ -2668,7 +2660,7 @@ static int cmd_return(void)
                 "bootctl: return: the root image did not come up, and %s; the fallback stays, and "
                 "`bootctl trial candidate` boots the image once\n",
                 f.repairs >= REPAIRS_MAX ? "it was mended already"
-                                         : "its file system has no error");
+                                         : "its file system waits for no check");
         return 1;
     }
     status = check_image(path);

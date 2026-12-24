@@ -174,7 +174,7 @@ file 0644 /etc/openssl.LICENSE build/vendor/openssl/LICENSE.txt
 dir 0700 /etc/dropbear
 text 0644 /etc/motd Rach2\n\nThe log of this boot is in /dev/bootlog, for root.\nWhat the services print is in /var/log/services.\nType su to become root.\n\n
 text 0644 /etc/hostname rach2\n
-text 0644 /etc/fstab # The root, by the label every Rach2 root has, and the data partition,\n# by its label, which init mounts at boot when the disk has one.\nLABEL=rach2 / ext2 defaults 0 1\nLABEL=Rach2\\040data /data ext2 defaults,nofail 0 2\n
+text 0644 /etc/fstab # The root, by the label every Rach2 root has, and the data partition,\n# by its label, which init mounts at boot when the disk has one. Each is of\n# the type its superblock names.\nLABEL=rach2 / ext4,ext3,ext2 defaults 0 1\nLABEL=Rach2\\040data /data ext4,ext3,ext2 defaults,nofail 0 2\n
 text 0644 /etc/passwd root:x:0:0:root:/root:/bin/sh\ntest:x:1000:1000:test:/home/test:/bin/sh\n
 file 0600 /etc/shadow krffs/shadow
 text 0644 /etc/group root:x:0:\ntest:x:1000:\n

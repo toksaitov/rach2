@@ -1,4 +1,4 @@
-.Dd December 17, 2026
+.Dd December 25, 2026
 .Dt BOOTCTL 8
 .Os
 .Sh NAME
@@ -368,9 +368,9 @@ empty value removes the key.
 .Xr desktopctl 1
 sets it when root sets the kiosk's program.
 .It Cm rootimage Ar SPEC : Ns Ar /PATH
-Boot a root image once: an ext2 file system in the file
+Boot a root image once: a file system in the file
 .Ar PATH
-on the ext2 partition
+on the partition
 .Ar SPEC
 names, the data partition of an installed machine, booted with the
 candidate slot's kernel and
@@ -513,7 +513,7 @@ or
 .Ql rach2.slot=fallback ,
 the command then looks for what the boot's mounts kept for
 .Xr e2fsck 8 :
-each ext2 volume of a partition
+each ext2, ext3 and ext4 volume of a partition
 .Pa /dev/disk Ns Ar N Ns Pa p Ns Ar M
 that
 .Pa /proc/mounts
@@ -597,13 +597,13 @@ It reports:
 .It Cm fsck Ar UUID Ns Op , Ns Ar UUID ...
 Boot the recovery system once to run
 .Ql e2fsck -p
-on the ext2 volumes of those UUIDs, written as
+on the ext2, ext3 and ext4 volumes of those UUIDs, written as
 .Xr blkid 1
 prints them, in lower case and separated by commas, after which it
 restarts the machine and the boot after it takes the saved default.
 .Xr init 8
-runs this command when the kernel left a volume read-only for e2fsck,
-since that kernel takes no raw write of a partition and the recovery
+runs this command when the kernel left a volume read-only for e2fsck or
+refused one whose journal did not replay, since that kernel takes no raw write of a partition and the recovery
 kernel, with nothing of the disk mounted, does.
 The entry boots
 .Pa /boot/recovery
@@ -647,10 +647,11 @@ It acts when the block names an image and has
 .Ql recordfail ,
 the saved default is
 .Ql candidate ,
-no trial is armed, and the ext2 file system in the image, at
+no trial is armed, and the file system in the image, at
 .Pa /data/PATH ,
 has its error bit set, as the kernel leaves one whose check at the mount
-stopped at a fault.
+stopped at a fault, or a journal still to be replayed, as it stays when the
+replay fails.
 It runs
 .Ql /sbin/e2fsck -p
 on the file, and on status 0 or 1 removes the mark.
@@ -665,7 +666,7 @@ Success is reported as:
 .Dl bootctl: return: /data/PATH is mended; the candidate boots it again
 .El
 .Ss Root image
-The candidate can boot a system whose root is an ext2 image on the data
+The candidate can boot a system whose root is an image on the data
 partition, as a NixOS system is installed
 .Pq Xr nix-init 8 ,
 while the fallback keeps the root partition.
@@ -826,7 +827,7 @@ on a candidate with no image reports:
 .Dl bootctl: the candidate has no root image; name one with `bootctl image SPEC:/PATH`
 .Cm return
 says why the fallback stays:
-.Dl bootctl: return: the root image did not come up, and its file system has no error; the fallback stays, and `bootctl trial candidate` boots the image once
+.Dl bootctl: return: the root image did not come up, and its file system waits for no check; the fallback stays, and `bootctl trial candidate` boots the image once
 .Dl bootctl: return: the root image did not come up, and it was mended already; the fallback stays, and `bootctl trial candidate` boots the image once
 .Dl bootctl: return: e2fsck -p of /data/PATH: status N; the fallback stays
 .Pp
