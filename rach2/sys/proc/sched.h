@@ -507,7 +507,8 @@ void sched_forget(process_t *p);
 /** Make `p` this processor's current process without a switch, as the
  * debug shell's process 0 takes back the processor a program it ran ended
  * on, whichever that is: off any ready list, running, and placed on this
- * processor. */
+ * processor. The thread that was current has ended (`proc_exit_cleanup`) and
+ * leaves its queue. */
 void sched_adopt(process_t *p);
 
 /** Take `p`, this processor's current process, off the scheduler without a

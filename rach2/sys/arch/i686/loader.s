@@ -164,16 +164,17 @@ refuse_stop:
     hlt
     jmp refuse_stop
 
-# void arch_enter_user(uintptr_t pc, uintptr_t sp), of ../arch.h: an iret
-# to ring 3 at pc, with the stack pointer sp, IF set in EFLAGS and the user
-# data selector in every data segment register, and every general register
-# but ESP cleared, as x86-64's x86_64_enter_user leaves them; the i386 ABI
-# reads EDX at entry as a function for atexit, which 0 says there is not.
+# void i686_enter_user(uintptr_t pc, uintptr_t sp), for arch_enter_user
+# (context.c): an iret to ring 3 at pc, with the stack pointer sp, IF set in
+# EFLAGS and the user data selector in every data segment register, and every
+# general register but ESP cleared, as x86-64's x86_64_enter_user leaves
+# them; the i386 ABI reads EDX at entry as a function for atexit, which 0
+# says there is not.
 .set USER_CODE_SEG, 0x1B  # GDT entry 3, RPL 3
 .set USER_DATA_SEG, 0x23  # GDT entry 4, RPL 3
 
-.globl arch_enter_user
-arch_enter_user:
+.globl i686_enter_user
+i686_enter_user:
     cli
 
     movl 4(%esp), %ecx     # pc

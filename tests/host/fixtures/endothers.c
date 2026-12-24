@@ -23,7 +23,10 @@
  * process that runs in its address space, which must be sent SIGKILL,
  * waited for and reaped. The fourth has such a process running on another
  * processor, which takes its SIGKILL while init waits for an interrupt
- * (`idle_wait_irq_on`). Each row has both kernel threads.
+ * (`idle_wait_irq_on`). The fifth has init's own first thread, which has left
+ * the count and still ends on the boot stack: it must be waited for until it
+ * is a zombie and has left its processor, sent no signal and not reaped. Each
+ * row has both kernel threads.
  *
  * The same rule extracts `exec_alone` and `exec_one_thread`, the end of the
  * other threads of a process before execve replaces its image, as Linux's
@@ -83,6 +86,7 @@ typedef struct process {
     uint32_t tgid;
     uintptr_t space_root;
     volatile uint32_t in_syscall;
+    unsigned int on_cpu; /* waits for an interrupt until a zombie has left its processor */
     void (*kthread_entry)(void);
     uint64_t sig_pending;
     int signalled;
@@ -197,12 +201,14 @@ static void schedule(void)
 }
 
 /** Wait for an interrupt: a process sent SIGKILL while it runs on another
- * processor takes the signal there, in an interrupt, and ends. */
+ * processor takes the signal there, in an interrupt, and ends; and a zombie
+ * comes a wait closer to its last switch. */
 static void idle_wait_irq_on(void)
 {
     process_t *p;
 
     for (p = proc_list; p; p = p->next) {
+        p->on_cpu -= p->state == PROC_ZOMBIE && p->on_cpu > 0;
         if (p != current_proc && p->state == PROC_RUNNING && p->signalled == SIGKILL) {
             p->state = PROC_ZOMBIE;
             p->space_root = 0;
@@ -267,7 +273,7 @@ static int wq_wait_event_killable(wait_queue_t *wq, wq_cond_fn cond, void *arg, 
 #include "endothers.inc"
 
 static struct tgroup groups[6];
-static process_t init, idle, kthread, marked, ending, unused, running;
+static process_t init, first, idle, kthread, marked, ending, unused, running;
 
 /** What the model's kernel threads run, which only marks them. */
 static void kthread_main(void)
@@ -293,7 +299,7 @@ static void begin(void)
 {
     static const process_t none;
 
-    init = idle = kthread = marked = ending = unused = running = none;
+    init = first = idle = kthread = marked = ending = unused = running = none;
     proc_list = NULL;
     switches = 0;
     add(&idle, 1, 0, 0, 0, PROC_READY);
@@ -383,7 +389,7 @@ static void exec_rows(void)
     check(execs.exec_task == &other, "a second exec leaves exec_task to the first");
 }
 
-/** Run the four rows of an init's end and the exec rows: 0 when every row
+/** Run the five rows of an init's end and the exec rows: 0 when every row
  * passes, 1 otherwise. */
 int main(void)
 {
@@ -416,6 +422,15 @@ int main(void)
     check(running.signalled == SIGKILL && running.released == 1,
           "a process running on another processor takes its SIGKILL while init waits, "
           "and is reaped");
+    kept();
+
+    begin();
+    add(&first, 0, 1, 0, 1, PROC_BLOCKED);
+    first.on_cpu = 2;
+    proc_end_others();
+    check(first.state == PROC_ZOMBIE && first.on_cpu == 0 && switches == 2,
+          "init's first thread is waited for until it has ended and left its processor");
+    check(!first.signalled && !first.released, "init's first thread is sent no signal and stays");
     kept();
 
     exec_rows();
