@@ -2,8 +2,8 @@
 """check.py: run a case of the ext4 suite: power cuts under a writer of ext3
 or ext4, each replayed three ways and judged.
 
-A case boots Linux, or Rach2 with --writer rach2, with the program of the
-ext2cut suite as process 1 and a fresh volume of 64 MiB behind QEMU's
+A case boots Linux, or Rach2 when its name begins with `rach2-`, with the
+program of the ext2cut suite as process 1 and a fresh volume of 64 MiB behind QEMU's
 blklogwrites driver, which logs each write and each flush. The program runs
 one of its loads, names on the console what it has synced and what it is about
 to change, unmounts the volume and powers off. e2fsck -fn must then find the
@@ -15,16 +15,17 @@ smallest, so that a load of a few seconds fills it and goes round it.
 
 Usage: python3 -I tests/system/ext4/check.py --list
        python3 -I tests/system/ext4/check.py [--keep] [--patient]
-           [--writer linux | rach2] [--kernel FILE] [--guest DIR] [--seed S]
-           [--jobs N] [--cuts N] [--replay PROGRAM] [--fault FAULT]
-           [--words WORDS] CASE ...
+           [--kernel FILE] [--guest DIR] [--seed S] [--jobs N] [--cuts N]
+           [--replay PROGRAM] [--fault FAULT] [--words WORDS] CASE ...
 
 A case is FS-LOAD, as ext4-runtime; or FS-faults, which shows that the judge
 finds each of the faults that journal.py and cuts.py can build in: the log of
 the load that forces a fault must pass without it and fail with it; or
 FS-turns, FS being ext2 too, in which Linux and Rach2 write one volume TURNS
 times each, one after the other: each checks what is there before it changes
-it, and after each the host reads every file and e2fsck -fn is clean. A case works in a directory of the host's
+it, and after each the host reads every file and e2fsck -fn is clean. A name
+without its file system, as runtime or rach2-runtime, is the case on ext3 and
+then on ext4. A case works in a directory of the host's
 memory, /dev/shm, as ../ext2cut/check.py does; `room` says how much it may
 take, and a case for which the memory has no room fails before it starts.
 Each case prints `ext4: CASE: pass` or `ext4: CASE: fail: WHY`, and the status
@@ -32,8 +33,8 @@ is 0 when all passed. The directory of a failed case is moved to TMPDIR and
 kept, with the log, the volumes, the notes and the console, from which
 `cuts.py --seed S DIR` cuts again.
 
-It needs `make ARCH=x86_64 build/x86_64/ext4/linux/initrd`, and for the writer
-rach2 and the turns Rach2's kernel, or that of --kernel, and the image of the
+It needs `make ARCH=x86_64 build/x86_64/ext4/linux/initrd`, and where Rach2
+writes Rach2's kernel, or that of --kernel, and the image of the
 ext2cut suite.
 """
 
@@ -164,13 +165,20 @@ def boot(work, how, writer, words, shape):
     return ext2cut.talk(work, argv, how["patient"])
 
 
+def parts(name):
+    """The system that writes in case `name`, its file system and its load."""
+    writer = "rach2" if name.startswith("rach2-") else "linux"
+    fs, load = name[len("rach2-") if writer == "rach2" else 0:].split("-", 1)
+    return writer, fs, load
+
+
 def record(name, work, how):
     """Make the volume of case `name` in `work` and run its load on it."""
-    fs, load = name.split("-", 1)
+    writer, fs, load = parts(name)
     words, own = LOADS[load]
     shape = dict(SHAPE, **own)
     words += " cut.fs=%s cut.seed=%d" % (fs, how["seed"])
-    if how["writer"] == "linux":
+    if writer == "linux":
         words += " quiet cut.linux"
         if shape["strict"] and fs == "ext4":
             words += " cut.opts=" + STRICT
@@ -183,7 +191,7 @@ def record(name, work, how):
     if shape["git"]:
         ext2cut.make_git(os.path.join(work, "git.img"), shape["git"])
     shutil.copyfile(base, os.path.join(work, "disk.img"))
-    said = boot(work, how, how["writer"], words, shape)
+    said = boot(work, how, writer, words, shape)
     asked = re.search(r"\bcut\.load=(\S+)", words)
     if asked and "ext2cut: load " + asked.group(1) not in said:
         raise Failed("the guest did not run the load %s: its image is older than the case"
@@ -221,11 +229,10 @@ def judge(work, how, fault=None):
 def run_faults(name, work, how):
     """Run the case `name` of the built-in faults in the directory `work`;
     raise Failed when one is not found."""
-    fs = name.split("-", 1)[0]
     for load, faults in FAULTY.items():
         part = os.path.join(work, load)
         os.mkdir(part)
-        record("%s-%s" % (fs, load), part, how)
+        record(name[:-len("faults")] + load, part, how)
         for fault in (None,) + faults:
             cuts = min(how["cuts"], FAULT_CUTS) if fault else how["cuts"]
             status, last = judge(part, dict(how, cuts=cuts), fault)
@@ -241,7 +248,7 @@ def run_faults(name, work, how):
 def run_turns(name, work, how):
     """Run the case `name` of the turns in the directory `work`; raise Failed
     on a fault."""
-    fs = name.split("-", 1)[0]
+    fs = parts(name)[1]
     disk = os.path.join(work, "disk.img")
     make_volume(disk, fs, SHAPE)
     files = {}
@@ -295,20 +302,28 @@ def room(name, jobs):
     load and after it and one for what a failure keeps, the log, and for each
     of the `jobs` processes the VOLUMES it works on and those that wait for
     Linux."""
-    mib = dict(SHAPE, **LOADS.get(name.split("-", 1)[1], ("", {}))[1])["mib"]
+    mib = dict(SHAPE, **LOADS.get(parts(name)[2], ("", {}))[1])["mib"]
     return mib * 3 + ext2cut.LOG_MIB + jobs * mib * (VOLUMES + WAITING)
 
 
 def names():
     """Every case, in order."""
-    return ["%s-%s" % (fs, load) for load in list(LOADS) + ["faults"]
-            for fs in ("ext3", "ext4")] + ["%s-turns" % fs for fs in FEATURES]
+    own = ["%s-%s" % (fs, load) for load in list(LOADS) + ["faults"] for fs in ("ext3", "ext4")]
+    return own + ["%s-turns" % fs for fs in FEATURES] + ["rach2-" + name for name in own]
+
+
+def members(name):
+    """The cases that `name` stands for: itself, or itself on ext3 and on
+    ext4; none for a name that is no case's."""
+    ours = "rach2-" if name.startswith("rach2-") else ""
+    both = ["%s%s-%s" % (ours, fs, name[len(ours):]) for fs in ("ext3", "ext4")]
+    return [n for n in ([name] if name in names() else both) if n in names()]
 
 
 def main(argv):
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     signal.signal(signal.SIGHUP, lambda *_: sys.exit(129))
-    how = {"writer": "linux", "kernel": None, "guest": os.path.join(REPO, LINUX), "seed": 6988,
+    how = {"kernel": None, "guest": os.path.join(REPO, LINUX), "seed": 6988,
            "jobs": 4, "cuts": 2000, "replay": None, "fault": None, "words": "", "patient": False}
     keep = False
     args = list(argv)
@@ -325,49 +340,60 @@ def main(argv):
             how[opt] = int(args.pop(0))
         elif opt == "words" and args:
             how["words"] += " " + args.pop(0)
-        elif opt in ("writer", "kernel", "guest", "replay", "fault") and args:
+        elif opt in ("kernel", "guest", "replay", "fault") and args:
             how[opt] = args.pop(0)
         else:
             args = []
-    if not args or any(a not in names() for a in args) or how["writer"] not in ("linux", "rach2"):
-        print("usage: check.py [--keep] [--patient] [--writer linux | rach2] [--kernel FILE]\n"
-              "                [--guest DIR] [--seed S] [--jobs N] [--cuts N] [--replay PROGRAM]\n"
-              "                [--fault FAULT] [--words WORDS] CASE ...", file=sys.stderr)
+    if not args or not all(members(a) for a in args):
+        print("usage: check.py [--keep] [--patient] [--kernel FILE] [--guest DIR] [--seed S]\n"
+              "                [--jobs N] [--cuts N] [--replay PROGRAM] [--fault FAULT]\n"
+              "                [--words WORDS] CASE ...", file=sys.stderr)
         return 2
     how["linux"] = [os.path.join(how["guest"], n) for n in ("vmlinuz", "initrd")]
     how["rach2"] = [how["kernel"] or os.path.join(REPO, RACH2[0]), os.path.join(REPO, RACH2[1])]
-    ours = how["writer"] == "rach2" or any(a.endswith("-turns") for a in args)
+    ours = any(a.startswith("rach2-") or a.endswith("turns") for a in args)
     for path in how["linux"] + (how["rach2"] if ours else []):
         if not os.path.isfile(path):
             print("ext4: fail: %s is not built" % path)
             return 1
     scratch = os.environ.get("TMPDIR") or os.path.join(REPO, "build/tmp")
     os.makedirs(scratch, exist_ok=True)
-    memory = os.path.isdir(replay.MEMORY)
     status = 0
-    for name in args:
-        if memory and ext2cut.free() < room(name, how["jobs"]):
-            print("ext4: %s: fail: %s has room for %d MiB and the case may take %d"
-                  % (name, replay.MEMORY, ext2cut.free(), room(name, how["jobs"])), flush=True)
+    for arg in args:
+        failed = [name for name in members(arg) if not whole_case(name, how, keep, scratch)]
+        if failed:
             status = 1
-            continue
-        work = tempfile.mkdtemp(prefix="rach2-ext4cut.", dir=replay.MEMORY if memory else scratch)
-        try:
-            run_case(name, work, how)
-        except (Failed, OSError, subprocess.CalledProcessError) as why:
-            keep_work(name, work, scratch)
-            print("ext4: %s: fail: %s" % (name, why), flush=True)
-            status = 1
-            continue
-        except BaseException:
-            keep_work(name, work, scratch)
-            raise
-        if keep:
-            keep_work(name, work, scratch)
-        else:
-            shutil.rmtree(work)
-        print("ext4: %s: pass" % name, flush=True)
+        if members(arg) != [arg]:
+            print("ext4: %s: %s" % (arg, "fail: " + ", ".join(failed) if failed else "pass"),
+                  flush=True)
     return status
+
+
+def whole_case(name, how, keep, scratch):
+    """Run case `name` in a directory of its own, print its outcome and return
+    whether it passed. A failed case's directory goes to one of `scratch`, and
+    with `keep` a passed one's too."""
+    memory = os.path.isdir(replay.MEMORY)
+    if memory and ext2cut.free() < room(name, how["jobs"]):
+        print("ext4: %s: fail: %s has room for %d MiB and the case may take %d"
+              % (name, replay.MEMORY, ext2cut.free(), room(name, how["jobs"])), flush=True)
+        return False
+    work = tempfile.mkdtemp(prefix="rach2-ext4cut.", dir=replay.MEMORY if memory else scratch)
+    try:
+        run_case(name, work, how)
+    except (Failed, OSError, subprocess.CalledProcessError) as why:
+        keep_work(name, work, scratch)
+        print("ext4: %s: fail: %s" % (name, why), flush=True)
+        return False
+    except BaseException:
+        keep_work(name, work, scratch)
+        raise
+    if keep:
+        keep_work(name, work, scratch)
+    else:
+        shutil.rmtree(work)
+    print("ext4: %s: pass" % name, flush=True)
+    return True
 
 
 def keep_work(name, work, scratch):

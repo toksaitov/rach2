@@ -526,7 +526,8 @@ def talk(work, argv, patient):
         while True:
             ready, _, _ = select.select([qemu.stdout], [], [], None if patient else SILENCE)
             if not ready:
-                raise Failed("the machine said nothing for %d s" % SILENCE)
+                raise Failed("the machine said nothing for %d s; the last line of its load: %s"
+                             % (SILENCE, said[-1] if said else "none"))
             chunk = os.read(qemu.stdout.fileno(), 65536)
             if not chunk:
                 break
