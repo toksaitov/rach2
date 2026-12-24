@@ -657,6 +657,14 @@ int path_buf_set_cwd(char *buf)
                             proc_cwd(current_proc));
 }
 
+/** The same start with the directory's path, one moment of the one thread. */
+int path_buf_take_cwd(char *buf, char *cwd)
+{
+    proc_cwd_read(current_proc, cwd);
+    path_buf_set_cwd(buf);
+    return 0;
+}
+
 /** Give back a path page `path_buf_get` took. */
 void path_buf_put(char *buf)
 {
