@@ -115,6 +115,22 @@ The i686 kernel gains little there, and not for want of a lock. Each copy betwee
 
 In 5 and 6 the program makes reclaim's take of an entry by hand, through the function that reclaim calls. The thirteenth came with this step: until `swapoff` let the mutex go, a `swapon` could not run beside it.
 
+### A frame used beside reclaim
+
+Reclaim takes the regions' lock to read, so a holder of that lock to read no longer keeps it away as the big lock did. Five places read a page's entry, or its absence, and used the frame after. The entry is now read and the frame held in one hold of the page-table lock (`pin_page`, `access_hold`, `shared_mkwrite`). [frames.py](reclaim/frames.py) puts a pause into each window that ends once the page has gone, and `race.old=N` gives the old code of a row back. [frames.c](reclaim/frames.c) ran on x86-64, i686 and the lock checker's kernel, the old code of row 5 on x86-64 alone.
+
+| | Place | The old code | Now |
+|---:|---|---|---|
+| 1 | a buffer io_uring registers (`pin_range`) | 24 to 32 of some 300 refused; in two runs of four 1 and 2 pages without what the device read | none refused, none wrong |
+| 2 | `process_vm_writev` and `process_vm_readv` (`access_copy`) | 1 to 7 pages wrong in some 200 | none wrong |
+| 3 | a store to a shared file page (`shared_mkwrite`) | a panic on x86-64; 3 and 2 pages of another program wrong on the other two | none wrong |
+| 4 | row 2 with a reference for a store in place of a pin | 1 of 96 pages without its store | |
+| 5 | a page in swap in a core file and in a forced read of a region with no access | 64 of 64 a hole; 64 of 64 zeros | none |
+
+A read takes a reference, as Linux's `FOLL_GET`. A store takes a pin, by row 4: with a reference alone reclaim still takes the entry and writes the page to swap before the store. The kernels without pauses registered 640,000 buffers and wrote 2.2 million pages beside reclaim, and none was wrong.
+
+Row 3 is older than this branch: a page fault ran without the big lock before reclaim did, so 07ca803c20 has it too, by reading.
+
 ## Faults met on the way
 
 * A system call that was refused a frame, and ext2 when it found no buffer, took the big lock for the wait for reclaim alone. They no longer do.
@@ -145,4 +161,4 @@ On the lock checker's kernel `mmap`, `munmap`, `madvise` and the calls on keys c
 
 ## Running it
 
-`sh dev-log/94-big-lock/reclaim/races.sh TREE` builds the three kernels of the clean tree TREE with the holds and forces the races; `HELD=1` keeps the kernels, and `ROWS="0 13"` picks rows, 0 being all with their protection. [guest.sh](reclaim/guest.sh) runs one program on one kernel. `W` is a directory in memory and `BUILT` a tree with musl and the KRFFS tools.
+`sh dev-log/94-big-lock/reclaim/races.sh TREE` builds the three kernels of the clean tree TREE with the holds and forces the races; `HELD=1` keeps the kernels, and `ROWS="0 13"` picks rows, 0 being all with their protection. [guest.sh](reclaim/guest.sh) runs one program on one kernel. `W` is a directory in memory and `BUILT` a tree with musl and the KRFFS tools. `DISK=96 APPEND=race.old=3 sh dev-log/94-big-lock/reclaim/guest.sh hold 64 frames 3` runs a row of frames.c on the kernel `$W/k/hold64`, built from a copy that frames.py has changed.
