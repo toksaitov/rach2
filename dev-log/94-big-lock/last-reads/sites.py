@@ -218,10 +218,10 @@ sub('    if (!cpu->bkl_unfiltered) {\n        bkl_hold_count(','''    {
     }
     if (!cpu->bkl_unfiltered) {
         bkl_hold_count(''')
-sub(r'''        text_dec(&t, snap[row].held);
+sub(r'''        text_dec(&t, timer_cycles_us(snap[row].max));
         text_ch(&t, '\n');
     }
-''',r'''        text_dec(&t, snap[row].held);
+''',r'''        text_dec(&t, timer_cycles_us(snap[row].max));
         text_ch(&t, '\n');
     }
     for (row = 0; row < SITE_SLOTS; row++) {
