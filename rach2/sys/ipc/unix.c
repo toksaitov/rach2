@@ -1208,28 +1208,36 @@ static void enqueue(struct unix_sock *s, struct unix_msg *m)
 }
 
 /**
- * Wake whoever waits for room in `s`'s queue. For a datagram socket those
- * are on `room`: the senders, and the sockets connected to it whose poll
- * found the queue full, as Linux's __unix_dgram_recvmsg wakes `peer_wait`
- * (af_unix.c:2644-2647 in 6.18). A stream or sequenced-packet socket has one
- * peer, which state_lock pins: its senders sleep on `s`'s own queue, where
- * the room changes none of `s`'s own events, and its pollers on its own,
- * where it is room to write. A receive calls this only when it found the
- * queue full: each of those judges the room by `queue_full` under queue_lock,
- * so none of them waits on a queue that was not.
+ * Wake whoever waits for room in `s`'s queue, which was `full`, or from which
+ * a message has gone. For a datagram socket those are on `room`: the senders,
+ * and the sockets connected to it whose poll found the queue full, as Linux's
+ * __unix_dgram_recvmsg wakes `peer_wait` (af_unix.c:2644-2647 in 6.18). A
+ * stream or sequenced-packet socket has one peer, which state_lock pins: its
+ * senders sleep on `s`'s own queue, where the room changes none of `s`'s own
+ * events, and its pollers on its own, where it is room to write. The sleepers
+ * judge the room by `queue_full` under queue_lock, so none of them waits on a
+ * queue that was not. The pollers are told of each message that goes, as
+ * Linux's unix_write_space tells them when an skb is freed (af_unix.c:597-613
+ * in 6.18): a program may wait at an edge-triggered epoll until SIOCOUTQ says
+ * that its peer has read all, as dbus-broker does after each message with
+ * descriptors. No sleeper on the peer's queue waits for this room.
  */
-static void wake_writers(struct unix_sock *s)
+static void wake_writers(struct unix_sock *s, int full)
 {
     uint32_t flags;
 
     if (s->type == SOCK_DGRAM) {
-        wq_wake(&s->room, WQ_ROOM);
+        if (full) {
+            wq_wake(&s->room, WQ_ROOM);
+        }
         return;
     }
-    wq_wake(&s->wq, 0);
+    if (full) {
+        wq_wake(&s->wq, 0);
+    }
     flags = spin_lock_irqsave(&s->state_lock);
     if (s->peer) {
-        wq_wake(&s->peer->wq, WQ_ROOM);
+        wq_wake_pollers(&s->peer->wq, WQ_ROOM);
     }
     spin_unlock_irqrestore(&s->state_lock, flags);
 }
@@ -1310,7 +1318,7 @@ static void purge(struct unix_sock *s)
         head = m->next;
         msg_free(m);
     }
-    wake_writers(s);
+    wake_writers(s, 1);
 }
 
 /** Drop a reference to `s`; the last frees it. `unix_release` has ended it
@@ -2138,7 +2146,7 @@ static int32_t dgram_repeer(struct unix_sock *s, struct unix_sock *target)
         head = m->next;
         msg_free(m);
     }
-    wake_writers(s);
+    wake_writers(s, 1);
     return 0;
 }
 
@@ -2447,7 +2455,7 @@ int32_t unix_shutdown(fd_entry_t *e, int how)
         unix_put(p);
     }
     wq_wake_all(&s->wq);
-    wake_writers(s);
+    wake_writers(s, 1);
     return 0;
 }
 
@@ -2571,7 +2579,7 @@ int32_t unix_setsockopt(fd_entry_t *e, int level, int name, uintptr_t val, uint3
     }
     spin_unlock_irqrestore(&s->state_lock, saved);
     if (name == SO_RCVBUF || name == SO_RCVBUFFORCE) {
-        wake_writers(s);
+        wake_writers(s, 1);
     }
     return rc;
 }
@@ -3392,9 +3400,9 @@ static struct unix_msg *stream_at(struct unix_sock *s, uint32_t copied, int peek
 }
 
 /** Consume `chunk` bytes of the stream message `m` at the head of `s`'s
- * queue, and the message once they are all read, and return whether the queue
- * was full, when the caller wakes who waits for room (`wake_writers`). */
-static int stream_consume(struct unix_sock *s, struct unix_msg *m, uint32_t chunk)
+ * queue, and the message once they are all read, and wake who waits for room
+ * when it is or the queue was full (`wake_writers`). */
+static void stream_consume(struct unix_sock *s, struct unix_msg *m, uint32_t chunk)
 {
     struct unix_msg *dead = NULL;
     uint32_t flags = spin_lock_irqsave(&s->queue_lock);
@@ -3411,7 +3419,9 @@ static int stream_consume(struct unix_sock *s, struct unix_msg *m, uint32_t chun
     if (dead) {
         msg_free(dead);
     }
-    return full;
+    if (dead || full) {
+        wake_writers(s, full);
+    }
 }
 
 /* What a stream receive carries from one look at its socket to the next
@@ -3469,11 +3479,11 @@ static struct unix_msg *stream_look(struct unix_sock *s, struct stream_look *l, 
  * past a change of credentials when they are asked for; the bytes read, or
  * `unix_recvfrom`'s errors before any. The receive lock is held throughout
  * but for a wait for data; a receive that may not wait keeps it then too.
- * A consumption that found the queue full wakes the writers. Each turn looks
- * at the socket once (`stream_look`). The message found stays after the look,
- * since only a holder of the receive lock takes the head off while a call
- * holds the socket. SO_RCVTIMEO is read once, at the first look, and each wait
- * for data has what the waits before it left (af_unix.c:2841-2848).
+ * Each turn looks at the socket once (`stream_look`). The message found stays
+ * after the look, since only a holder of the receive lock takes the head off
+ * while a call holds the socket. SO_RCVTIMEO is read once, at the first look,
+ * and each wait for data has what the waits before it left
+ * (af_unix.c:2841-2848).
  */
 static int32_t recv_stream(struct unix_sock *s, int nonblock, const struct kernel_iovec *iov,
                            uint32_t iovlen, uint32_t total, int flags, struct unix_in *in)
@@ -3531,8 +3541,8 @@ static int32_t recv_stream(struct unix_sock *s, int nonblock, const struct kerne
         }
         copied += chunk;
         had_fds = take_fds(m, in, l.peek);
-        if (!l.peek && stream_consume(s, m, chunk)) {
-            wake_writers(s);
+        if (!l.peek) {
+            stream_consume(s, m, chunk);
         }
         if (had_fds || copied >= total) {
             break;
@@ -3603,9 +3613,7 @@ static int32_t recv_msg(struct unix_sock *s, int nonblock, const struct kernel_i
     recv_unlock(s);
     if (!peek) {
         msg_free(m);
-    }
-    if (full) {
-        wake_writers(s);
+        wake_writers(s, full);
     }
     return rc;
 }

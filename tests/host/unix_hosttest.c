@@ -51,7 +51,8 @@
  * whose copy fails leaves neither it nor the pidfd. A datagram send that finds
  * its peer's queue full and does not wait, or waits no longer, has the next
  * receive wake the sender's pollers once, though none of them polled. A receive
- * wakes the sender for room only when it found the queue full. Each
+ * wakes the sender's pollers for room at each message it takes, and the senders
+ * asleep only when it found the queue full. Each
  * row ends with nothing allocated. A pipe's sleeping lock is the kernel's
  * (`fs/sleeplock.c`). The sibling runs as the row's own process, which that
  * lock takes for its holder, so a sibling would take a pipe's lock that the
@@ -857,6 +858,15 @@ void wq_wake(wait_queue_t *wq, uint32_t kinds)
     if (wq == parked_on) {
         parked_wakes++;
     }
+}
+
+/** A wake of the pollers alone, which the parked sibling sleeps through. */
+void wq_wake_pollers(wait_queue_t *wq, uint32_t kinds)
+{
+    uint32_t wakes = parked_wakes;
+
+    wq_wake(wq, kinds);
+    parked_wakes = wakes;
 }
 
 /** A wake from a record's function, which the model makes as any other. */
@@ -2633,31 +2643,46 @@ static void timeo_row(void)
     sndtimeo_lookup_row();
 }
 
-/** A receive wakes the sender for room only when it found the queue full:
- * at one byte queued it wakes nobody, at a queue sent full it does. */
+/** A receive wakes the sender's pollers for room at each message it takes
+ * whole, though the queue was never full, once SIOCOUTQ would say 0, and the
+ * senders asleep on the receiver's queue only when it found that full. A part
+ * of a stream's message read wakes nobody. */
 static void crossing_row(int type)
 {
-    struct unix_sock *s;
-    uint32_t before;
+    struct unix_sock *s, *r;
+    uint32_t before, asleep;
     int n = 0;
 
     setup();
-    check(pair(type) == 0 && send_text(1, "a") == 1, "crossing: a pair with a byte queued");
+    check(pair(type) == 0 && send_text(1, "ab") == 2, "crossing: a pair with two bytes queued");
     s = sock_of(fd_at(1));
+    r = sock_of(fd_at(0));
     before = s->wq.wakes[1];
-    check(unix_recvfrom(fd_at(0), AT(3, 0), 1, MSG_DONTWAIT, 0, 0) == 1 && s->wq.wakes[1] == before,
-          "a receive from a queue that is not full wakes nobody for room");
-    sock_of(fd_at(0))->rcvbuf = 2048;
+    parked_on = &r->wq;
+    asleep = parked_wakes;
+    if (type == SOCK_STREAM) {
+        check(unix_recvfrom(fd_at(0), AT(3, 0), 1, MSG_DONTWAIT, 0, 0) == 1 &&
+                  s->wq.wakes[1] == before,
+              "a receive of a part of a message wakes nobody for room");
+    }
+    check(unix_recvfrom(fd_at(0), AT(3, 0), 2, MSG_DONTWAIT, 0, 0) > 0 && r->rq_bytes == 0 &&
+              s->wq.wakes[1] == before + 1u,
+          "a receive that takes the message wakes the sender's pollers for room");
+    check(parked_wakes == asleep, "and no sender asleep, since the queue was not full");
+    before = s->wq.wakes[1];
+    r->rcvbuf = 2048;
     while (n < 4096 && unix_sendto(fd_at(1), AT(4, 0), 1, MSG_DONTWAIT, 0, 0) == 1) {
         n++;
     }
     check(n > 1 && n < 4096 && s->wq.wakes[1] == before, "crossing: the queue is sent full");
+    asleep = parked_wakes; /* each send woke that queue for data */
     check(unix_recvfrom(fd_at(0), AT(3, 0), 1, MSG_DONTWAIT, 0, 0) == 1 &&
-              s->wq.wakes[1] == before + 1u,
-          "a receive from a full queue wakes the sender for room, once");
+              s->wq.wakes[1] == before + 1u && parked_wakes == asleep + 1u,
+          "a receive from a full queue wakes the pollers and the senders asleep");
     check(unix_recvfrom(fd_at(0), AT(3, 0), 1, MSG_DONTWAIT, 0, 0) == 1 &&
-              s->wq.wakes[1] == before + 1u,
-          "and the next receive wakes nobody");
+              s->wq.wakes[1] == before + 2u && parked_wakes == asleep + 1u,
+          "and the next receive the pollers alone");
+    parked_on = NULL;
     end_row("crossing");
 }
 
