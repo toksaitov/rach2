@@ -115,9 +115,9 @@ struct evdev *evdev_reserve(void)
     return d;
 }
 
-/** Publish a model event device and add its key set. */
-struct evdev *evdev_register_reserved(struct evdev *d, const char *name, uint16_t bustype,
-                                      uint16_t vendor, uint16_t product, const uint8_t *keys)
+/** Make a model event device in `d` or the next one and add its key set. */
+struct evdev *evdev_make_in(struct evdev *d, const char *name, uint16_t bustype, uint16_t vendor,
+                            uint16_t product, const uint8_t *keys)
 {
     unsigned int i;
 
@@ -137,11 +137,17 @@ struct evdev *evdev_register_reserved(struct evdev *d, const char *name, uint16_
     return d;
 }
 
-/** Register a model event device with key set `keys`. */
-struct evdev *evdev_register(const char *name, uint16_t bustype, uint16_t vendor, uint16_t product,
-                             const uint8_t *keys)
+/** Make a model event device with key set `keys`. */
+struct evdev *evdev_make(const char *name, uint16_t bustype, uint16_t vendor, uint16_t product,
+                         const uint8_t *keys)
 {
-    return evdev_register_reserved(NULL, name, bustype, vendor, product, keys);
+    return evdev_make_in(NULL, name, bustype, vendor, product, keys);
+}
+
+/** Do nothing: a model device is seen once it is made. */
+void evdev_register(struct evdev *d)
+{
+    (void)d;
 }
 
 /** Keep the phys and flags of `dev`. */

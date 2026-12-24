@@ -327,6 +327,7 @@ static int kbd_bind(void)
     }
     input_keyboard_set1_keymap(&ps2_keyboard, keymap);
     evdev_sysfs_serio_unbound(0, 0);
+    evdev_register(ps2_keyboard.dev);
     kbd.unbound = 0;
     return 0;
 }

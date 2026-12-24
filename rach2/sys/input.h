@@ -70,20 +70,21 @@ struct input_keyboard {
 #define INPUT_MOD_SUPER  (INPUT_MOD_METAL | INPUT_MOD_METAR)
 
 /**
- * Attach the keyboard `kb`, zeroed by its driver: register it as an event
- * device that can report every key `set1_keycode` names, with MSC_SCAN,
- * EV_REP and EV_LED. `name` and `phys` are kept by their pointers, and
- * `bustype`, `vendor` and `product` are what EVIOCGID gives. A keyboard with
- * no event device, every node being taken, still types. Any context.
+ * Attach the keyboard `kb`, zeroed by its driver: make it an event device that
+ * can report every key `set1_keycode` names, with MSC_SCAN, EV_REP and EV_LED,
+ * which the driver shows with `evdev_register(kb->dev)` once it has given it
+ * the rest, such as its keymap. `name` and `phys` are kept by their pointers,
+ * and `bustype`, `vendor` and `product` are what EVIOCGID gives. A keyboard
+ * with no event device, every node being taken, still types. Any context.
  */
 void input_keyboard_attach(struct input_keyboard *kb, const char *name, const char *phys,
                            uint16_t bustype, uint16_t vendor, uint16_t product);
 
 /**
  * Attach the keyboard `kb`, zeroed by its driver, as `input_keyboard_attach`
- * does, with the event device `dev` its driver registered and described,
- * whose keys are its own: a USB keyboard's, which its report descriptor
- * names. `dev` may be NULL.
+ * does, with the event device `dev` its driver made and described, whose keys
+ * are its own, a USB keyboard's, which its report descriptor names, and which
+ * the driver registers after. `dev` may be NULL.
  */
 void input_keyboard_attach_dev(struct input_keyboard *kb, struct evdev *dev);
 

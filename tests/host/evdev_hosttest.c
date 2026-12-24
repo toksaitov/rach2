@@ -10,6 +10,7 @@
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/spinlock_host.c
+ * host-deps: tests/host/compat/mutex_none.c
  *
  * The file is included whole. A user pointer is a pointer of the test's,
  * and one below 4096 faults. The clocks are the host's, read through
@@ -303,7 +304,7 @@ static struct evdev *mouse(void)
     struct evdev *dev;
 
     k_memset(keys, 0, sizeof(keys));
-    dev = evdev_register("ImPS/2 Generic Wheel Mouse", EVDEV_BUS_I8042, 2, 5, keys);
+    dev = evdev_make("ImPS/2 Generic Wheel Mouse", EVDEV_BUS_I8042, 2, 5, keys);
     evdev_describe(dev, "isa0060/serio1/input0", 0);
     evdev_set_capability(dev, EV_KEY, BTN_LEFT);
     evdev_set_capability(dev, EV_KEY, BTN_RIGHT);
@@ -311,6 +312,7 @@ static struct evdev *mouse(void)
     evdev_set_capability(dev, EV_REL, REL_Y);
     evdev_set_capability(dev, EV_REL, REL_WHEEL);
     evdev_set_prop(dev, INPUT_PROP_POINTER);
+    evdev_register(dev);
     return dev;
 }
 
@@ -330,11 +332,19 @@ static void reservation_rows(void)
     CHECK("a reservation publishes neither a node nor a change",
           !evdev_present(0) && !evdev_snapshot(0, &d) && evdev_changes() == changes &&
               open_dev(&o, 0) == -ENODEV);
-    other = evdev_register("other", EVDEV_BUS_I8042, 2, 1, keys);
-    CHECK("another registration cannot take the reserved slot", other == &devices[1]);
-    CHECK("the reservation becomes a live device at its original slot",
-          evdev_register_reserved(reserved, "reserved", EVDEV_BUS_I8042, 2, 2, keys) == reserved &&
-              evdev_snapshot(0, &d) && strcmp(d.name, "reserved") == 0);
+    other = evdev_make("other", EVDEV_BUS_I8042, 2, 1, keys);
+    CHECK("another device cannot take the reserved slot", other == &devices[1]);
+    changes = evdev_changes();
+    CHECK("a device made in the reservation has its slot",
+          evdev_make_in(reserved, "reserved", EVDEV_BUS_I8042, 2, 2, keys) == reserved);
+    packet(reserved, EV_KEY, KEY_A, 1);
+    CHECK("and is not seen before it is registered", !evdev_present(0) && !evdev_snapshot(0, &d) &&
+                                                         evdev_changes() == changes &&
+                                                         open_dev(&o, 0) == -ENODEV);
+    evdev_register(reserved);
+    CHECK("its registration shows it", evdev_present(0) && evdev_snapshot(0, &d) &&
+                                           strcmp(d.name, "reserved") == 0 &&
+                                           evdev_changes() == changes + 1);
     evdev_unregister(reserved);
     evdev_unregister(other);
     reserved = evdev_reserve();
@@ -435,8 +445,9 @@ static void text_rows(void)
     k_memset(keys, 0, sizeof(keys));
     k_memset(given, 'n', sizeof(given) - 1);
     given[sizeof(given) - 1] = '\0';
-    dev = evdev_register(given, EVDEV_BUS_USB, 1, 3, keys);
+    dev = evdev_make(given, EVDEV_BUS_USB, 1, 3, keys);
     evdev_describe(dev, "usb-0000:00:14.0-1/input0", 0);
+    evdev_register(dev);
     k_memset(given, 'x', 8);
     open_dev(&a, 0);
     CHECK("a long name is cut to 127 bytes and its terminator",
@@ -687,13 +698,14 @@ static void abs_rows(void)
     uint8_t bits[16];
 
     k_memset(keys, 0, sizeof(keys));
-    dev = evdev_register("pad", EVDEV_BUS_I8042, 2, 7, keys);
+    dev = evdev_make("pad", EVDEV_BUS_I8042, 2, 7, keys);
     evdev_set_abs(dev, ABS_X, 1472, 5472, 4, 0);
     evdev_set_abs_res(dev, ABS_X, 42);
     evdev_set_abs(dev, ABS_Y, 1408, 4448, 4, 0);
     evdev_set_abs(dev, ABS_MT_SLOT, 0, 1, 0, 0);
     evdev_set_abs(dev, ABS_MT_POSITION_X, 1472, 5472, 0, 0);
     evdev_set_prop(dev, INPUT_PROP_BUTTONPAD);
+    evdev_register(dev);
     open_dev(&a, 0);
 
     evdev_ioctl(&a.e, EVIOCGBIT(0, 4), (uintptr_t)bits);
@@ -759,7 +771,7 @@ static void abs_rows(void)
 /** Read independent slot values and the type B stream of a touchscreen. */
 static void multitouch_rows(void)
 {
-    struct evdev *dev = evdev_register("touchscreen", EVDEV_BUS_USB, 1, 1, NULL);
+    struct evdev *dev = evdev_make("touchscreen", EVDEV_BUS_USB, 1, 1, NULL);
     struct opened a;
     int32_t values[26];
     unsigned long props = 0;
@@ -774,6 +786,7 @@ static void multitouch_rows(void)
           evdev_init_slots(dev, 24, INPUT_MT_DIRECT) == 0 &&
               evdev_init_slots(dev, 24, INPUT_MT_DIRECT) == 0 && evdev_init_slots(dev, 0, 0) == 0);
     CHECK("slot count is fixed", evdev_init_slots(dev, 23, 0) == -EINVAL);
+    evdev_register(dev);
     open_dev(&a, 0);
     CHECK("direct touchscreen property",
           evdev_ioctl(&a.e, 0x80004509u | (sizeof(props) << 16), (uintptr_t)&props) >= 0 &&
@@ -900,8 +913,9 @@ static void write_keyboard_rows(void)
 
     k_memset(keys, 0, sizeof(keys));
     keys[KEY_A >> 3] |= (uint8_t)(1u << (KEY_A & 7));
-    kbd = evdev_register("AT Translated Set 2 keyboard", EVDEV_BUS_I8042, 1, 1, keys);
+    kbd = evdev_make("AT Translated Set 2 keyboard", EVDEV_BUS_I8042, 1, 1, keys);
     evdev_describe(kbd, "isa0060/serio0/input0", EVDEV_SCAN | EVDEV_KEYBOARD);
+    evdev_register(kbd);
     open_dev(&a, 0);
     open_dev(&b, 0);
     n_written = 0;
@@ -945,8 +959,9 @@ static void led_rows(void)
     struct evdev *kbd, *pad;
 
     k_memset(keys, 0, sizeof(keys));
-    pad = evdev_register("pad", EVDEV_BUS_USB, 1, 4, keys);
+    pad = evdev_make("pad", EVDEV_BUS_USB, 1, 4, keys);
     evdev_set_capability(pad, EV_REL, REL_X);
+    evdev_register(pad);
     open_dev(&a, 0);
     evdev_ioctl(&a.e, EVIOCGBIT(0, 8), (uintptr_t)bits);
     CHECK("a device with no keys has no EV_KEY", bits[0] == (1u << EV_SYN | 1u << EV_REL));
@@ -954,10 +969,11 @@ static void led_rows(void)
     evdev_unregister(pad);
 
     keys[KEY_A >> 3] |= (uint8_t)(1u << (KEY_A & 7));
-    kbd = evdev_register("Keyboard", EVDEV_BUS_USB, 1, 5, keys);
+    kbd = evdev_make("Keyboard", EVDEV_BUS_USB, 1, 5, keys);
     evdev_describe(kbd, "usb-1/input0", EVDEV_SCAN | EVDEV_KEYBOARD);
     evdev_set_capability(kbd, EV_LED, LED_COMPOSE);
     evdev_set_capability(kbd, EV_LED, LED_MAIL);
+    evdev_register(kbd);
     open_dev(&a, 0);
     open_dev(&b, 0);
     n_written = 0;
@@ -1022,10 +1038,11 @@ static void output_rows(void)
 
     k_memset(keys, 0, sizeof(keys));
     keys[KEY_A >> 3] |= (uint8_t)(1u << (KEY_A & 7));
-    kbd = evdev_register("Keyboard", EVDEV_BUS_HOST, 1, 5, keys);
+    kbd = evdev_make("Keyboard", EVDEV_BUS_HOST, 1, 5, keys);
     evdev_describe(kbd, "virtio0/input0", EVDEV_KEYBOARD);
     evdev_set_capability(kbd, EV_LED, LED_MAIL);
     evdev_set_output(kbd, output_hook, &ctx);
+    evdev_register(kbd);
     hooked = kbd;
     n_output = 0;
     evdev_report_leds(kbd, 1u << LED_CAPSL);
@@ -1123,7 +1140,8 @@ static void keycode_rows(void)
     k_memset(keys, 0, sizeof(keys));
     keys[KEY_A >> 3] |= (uint8_t)(1u << (KEY_A & 7));
     keys[KEY_KP1 >> 3] |= (uint8_t)(1u << (KEY_KP1 & 7));
-    dev = evdev_register("Keypad", EVDEV_BUS_USB, 1, 6, keys);
+    dev = evdev_make("Keypad", EVDEV_BUS_USB, 1, 6, keys);
+    evdev_register(dev);
     open_dev(&a, 0);
     open_dev(&b, 0);
     legacy[0] = 0x11;
@@ -1222,9 +1240,10 @@ static void console_key_rows(void)
     struct opened a;
 
     k_memset(keys, 0, sizeof(keys));
-    power = evdev_register("Power Button", EVDEV_BUS_HOST, 0, 1, keys);
+    power = evdev_make("Power Button", EVDEV_BUS_HOST, 0, 1, keys);
     evdev_describe(power, "LNXPWRBN/button/input0", 0);
     evdev_set_capability(power, EV_KEY, KEY_POWER);
+    evdev_register(power);
     n_console = 0;
     packet(power, EV_KEY, KEY_POWER, 1);
     CHECK("a power button's press reaches the console",
@@ -1248,8 +1267,9 @@ static void console_key_rows(void)
 
     k_memset(keys, 0, sizeof(keys));
     keys[KEY_KP1 >> 3] |= (uint8_t)(1u << (KEY_KP1 & 7));
-    keypad = evdev_register("Keypad", EVDEV_BUS_USB, 1, 2, keys);
+    keypad = evdev_make("Keypad", EVDEV_BUS_USB, 1, 2, keys);
     evdev_describe(keypad, "usb-0000:00:04.0-1/input0", 0);
+    evdev_register(keypad);
     packet(keypad, EV_KEY, KEY_KP1, 1);
     CHECK("a keypad's key reaches the console",
           n_console == 4 && console_code == KEY_KP1 && console_value == 1);

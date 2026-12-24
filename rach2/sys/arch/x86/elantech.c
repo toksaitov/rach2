@@ -696,19 +696,19 @@ static void etd_abs(uint16_t code, uint32_t min, uint32_t max)
 }
 
 /**
- * Register the touchpad's event device with the name, numbers and
+ * Make the touchpad's event device with the name, numbers and
  * capabilities that Linux's psmouse and `elantech_set_input_params` give
  * the pad's version. Returns 0, or -1 when every node is taken or the
  * slots would not set up.
  */
-static int etd_register_pad(void)
+static int etd_make_pad(void)
 {
     const struct elantech_info *info = &etd_info;
     uint8_t keys[EVDEV_KEY_BYTES];
     int buttonpad = info->hw_version >= 3 && etd_is_buttonpad();
 
     k_memset(keys, 0, sizeof(keys));
-    etd_pad = ps2mouse_register("ETPS/2 Elantech Touchpad", PSMOUSE_ELANTECH, keys);
+    etd_pad = ps2mouse_make("ETPS/2 Elantech Touchpad", PSMOUSE_ELANTECH, keys);
     if (!etd_pad) {
         return -1;
     }
@@ -780,12 +780,8 @@ static int etd_register_pad(void)
 static int etd_register_trackpoint(void)
 {
     etd_tp = mouse_register("ETPS/2 Elantech TrackPoint", "isa0060/serio1/input1", EVDEV_BUS_I8042,
-                            PSMOUSE_VENDOR, PSMOUSE_ELANTECH, MOUSE_POINTER);
-    if (!etd_tp) {
-        return -1;
-    }
-    evdev_set_prop(etd_tp, INPUT_PROP_POINTING_STICK);
-    return 0;
+                            PSMOUSE_VENDOR, PSMOUSE_ELANTECH, MOUSE_POINTER | MOUSE_STICK);
+    return etd_tp ? 0 : -1;
 }
 
 /**
@@ -881,12 +877,13 @@ int elantech_init(void)
         klog(KLOG_WARN, "elantech", "register: no event device for the pointing stick");
         goto relative;
     }
-    if (etd_register_pad() < 0) {
+    if (etd_make_pad() < 0) {
         klog(KLOG_WARN, "elantech", "register: no event device for the touchpad");
         goto relative;
     }
     etd_initialize();
     mouse_attach_touchpad(etd_pad);
+    evdev_register(etd_pad);
     etd_pktsize = info->hw_version > 1 ? 6 : 4;
     etd_pktcnt = 0;
     etd_single_finger_reports = 0;

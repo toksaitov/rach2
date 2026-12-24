@@ -130,8 +130,8 @@ static int slot_of(struct evdev *dev)
 }
 
 /** Hand out the next of `evdev_slots`, or NULL when all four are out. */
-struct evdev *evdev_register(const char *name, uint16_t bustype, uint16_t vendor, uint16_t product,
-                             const uint8_t *keys)
+struct evdev *evdev_make(const char *name, uint16_t bustype, uint16_t vendor, uint16_t product,
+                         const uint8_t *keys)
 {
     (void)name;
     (void)bustype;

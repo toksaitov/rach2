@@ -878,14 +878,15 @@ static void start(void)
     }
     keys[BTN_LEFT / 8] |= (uint8_t)(1u << (BTN_LEFT % 8));
     keys[BTN_RIGHT / 8] |= (uint8_t)(1u << (BTN_RIGHT % 8));
-    mouse = evdev_register("fuzz mouse", EVDEV_BUS_I8042, 2, 5, keys);
+    mouse = evdev_make("fuzz mouse", EVDEV_BUS_I8042, 2, 5, keys);
     evdev_set_capability(mouse, EV_REL, REL_X);
     evdev_set_capability(mouse, EV_REL, REL_Y);
     evdev_set_capability(mouse, EV_REL, REL_WHEEL);
     evdev_set_prop(mouse, INPUT_PROP_POINTER);
+    evdev_register(mouse);
     keys[BTN_TOUCH / 8] |= (uint8_t)(1u << (BTN_TOUCH % 8));
     keys[BTN_TOOL_FINGER / 8] |= (uint8_t)(1u << (BTN_TOOL_FINGER % 8));
-    pad = evdev_register("fuzz pad", EVDEV_BUS_I8042, 2, 7, keys);
+    pad = evdev_make("fuzz pad", EVDEV_BUS_I8042, 2, 7, keys);
     evdev_set_abs(pad, ABS_X, 0, 4000, 4, 0);
     evdev_set_abs(pad, ABS_Y, 0, 3000, 4, 0);
     evdev_set_abs(pad, ABS_PRESSURE, 0, 255, 0, 0);
@@ -893,6 +894,7 @@ static void start(void)
     evdev_set_abs(pad, ABS_MT_POSITION_Y, 0, 3000, 0, 0);
     (void)evdev_init_slots(pad, 4, 0);
     evdev_set_prop(pad, INPUT_PROP_BUTTONPAD);
+    evdev_register(pad);
     if (debugfs_mount(&dfs_mnt, NULL, 0, NULL) != 0) {
         fprintf(stderr, "drm-ioctl-fuzz: debugfs did not mount\n");
         abort();
