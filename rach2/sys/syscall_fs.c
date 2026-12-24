@@ -13982,38 +13982,58 @@ static int synth_is_link(const struct vpath *vp)
 }
 
 /**
- * stat64 and lstat64 under the big lock, from the prepared `pathbuf` with
- * directory ending `dir`. A final symbolic link is followed when `follow`;
- * attributes are copied out to `st` with the owner and group the caller's user
- * namespace sees; 0, or a negative errno: -EFAULT for a NULL argument or a bad
- * buffer, the walk's error for a missing name or a directory on the way that
- * is not one or may not be searched, or -ENOTDIR for a path that names a
- * directory by its end, which follows a final link whatever `follow` says, and
- * reaches anything else.
+ * The second try of `stat_user_path`, from the prepared `pathbuf` with
+ * directory ending `dir`: the attributes into `kst`, a final symbolic link
+ * followed when `follow`; 0, or a negative errno: the walk's error for a
+ * missing name or a directory on the way that is not one or may not be
+ * searched, or -ENOTDIR for a path that names a directory by its end, which
+ * follows a final link whatever `follow` says, and reaches anything else.
+ *
+ * The KRFFS root has a fixed identity, inode 1 and mode 0755, and times of
+ * its own, which an entry made in it stamps, so that a program watching the
+ * directory sees the change.
+ *
+ * The walk takes the lock of the mount it ends on, where the type asks for
+ * one, and keeps it until the attributes are read: a node of a mounted
+ * KRFFS volume is its offset, which a growing write that held the lock would
+ * move, and a read at the offset the walk found would report whatever the
+ * volume put there since.
  */
-static int32_t stat64_locked(const char *pathbuf, int dir, struct user_stat __user *st, int follow)
+static int32_t stat64_locked(const char *pathbuf, int dir, int follow, struct kstat *kst)
 {
-    const struct vpath *vp;
-    struct vfs_ref ref;
-    struct kstat kst;
-    int32_t rc;
-
     follow |= dir;
-    k_memset(&kst, 0, sizeof(kst));
-    rc = vfs_resolve(0, pathbuf, follow ? 0 : VFS_WALK_NOFOLLOW, &ref, 0, 0);
-    if (rc != 0) {
-        return rc;
+    k_memset(kst, 0, sizeof(*kst));
+
+    {
+        struct vfs_ref ref;
+        const struct vpath *vp;
+        int rc =
+            vfs_resolve(0, pathbuf, VFS_WALK_LOCK | (follow ? 0 : VFS_WALK_NOFOLLOW), &ref, 0, 0);
+        if (rc != 0) {
+            return rc;
+        }
+        vp = vfs_synth_vpath(ref.mnt, ref.node);
+        if (vp) {
+            rc = synth_stat_ref(&ref, vp, kst, follow);
+        } else if (!mnt_is_root(ref.mnt)) {
+            rc = vfs_fill_stat64(kst, &ref);
+        } else if ((krffs_node_t *)ref.node == krffs_fs->node) {
+            kst->st_mode = S_IFDIR | 0755;
+            kst->st_nlink = 1;
+            kst->st_ino = 1;
+            kst->st_blksize = 4096;
+            rc = stat64_root_times(kst);
+        } else {
+            rc = krffs_fill_stat64(kst, (krffs_node_t *)ref.node);
+        }
+        vfs_walk_unlock(ref.mnt);
+        vfs_ref_release(&ref);
+        if (rc != 0) {
+            return rc;
+        }
     }
-    vp = vfs_synth_vpath(ref.mnt, ref.node);
-    rc = vp ? synth_stat_ref(&ref, vp, &kst, follow) : vfs_fill_stat64(&kst, &ref);
-    vfs_ref_release(&ref);
-    if (rc != 0) {
-        return rc;
-    }
-    if (dir && (kst.st_mode & S_IFMT) != S_IFDIR) {
-        return -ENOTDIR;
-    }
-    return stat64_put(st, &kst);
+
+    return dir && (kst->st_mode & S_IFMT) != S_IFDIR ? -ENOTDIR : 0;
 }
 
 static int32_t stat_at_unlocked(int dirfd, const char *raw, int flags, struct kstat *kst,
@@ -14023,35 +14043,48 @@ static int32_t stat_cached_path(struct unlocked_path *up, int dir, int follow, s
 
 static int stat_mount_root(const struct kstat *st);
 
-/** Stat a path copied once, by the walk without the big lock and, for what
- * that leaves, by the walk of the canonical path under it. */
+/** The attributes of the file at the user's `path` into `kst`, a final symbolic
+ * link followed when `follow`: the path is copied once and walked without the
+ * big lock and, for what that leaves, walked again in its canonical form, under
+ * the big lock while a KRFFS is mounted (`vfs_names_lock`). 0 or a negative
+ * errno. */
+static int32_t stat_user_path(const char __user *path, int follow, struct kstat *kst)
+{
+    char *raw, *full = NULL;
+    int dir = 0, how;
+    int32_t rc = user_text(path, &raw);
+
+    if (rc != 0) {
+        return rc;
+    }
+    rc = bkl_held() ? CALL_LOCKED
+                    : stat_at_unlocked(AT_FDCWD, raw, follow ? 0 : AT_SYMLINK_NOFOLLOW, kst, NULL);
+    if (rc == CALL_LOCKED) {
+        how = vfs_names_lock();
+        rc = path_from_text_dir(AT_FDCWD, raw, &full, &dir);
+        if (rc == 0) {
+            rc = stat64_locked(full, dir, follow, kst);
+        }
+        path_buf_put(full);
+        vfs_names_unlock(how);
+    }
+    path_buf_put(raw);
+    return rc;
+}
+
+/** stat64 and lstat64 of the user's `path` into `st` (`stat_user_path`), with
+ * the owner and group the caller's user namespace sees: 0 or a negative errno,
+ * -EFAULT for a NULL pointer or a copy that fails among them. */
 static int32_t do_stat64(const char __user *path, struct user_stat __user *st, int follow)
 {
     struct kstat kst;
-    char *raw, *full = NULL;
-    int dir = 0;
     int32_t rc;
 
     if (!current_proc || !path || !st) {
         return -EFAULT;
     }
-    rc = user_text(path, &raw);
-    if (rc != 0) {
-        return rc;
-    }
-    rc = bkl_held() ? CALL_LOCKED
-                    : stat_at_unlocked(AT_FDCWD, raw, follow ? 0 : AT_SYMLINK_NOFOLLOW, &kst, NULL);
-    if (rc == CALL_LOCKED) {
-        rc = path_from_text_dir(AT_FDCWD, raw, &full, &dir);
-        if (rc == 0) {
-            rc = stat64_locked(full, dir, st, follow);
-        }
-        path_buf_put(full);
-    } else if (rc == 0) {
-        rc = stat64_put(st, &kst);
-    }
-    path_buf_put(raw);
-    return rc;
+    rc = stat_user_path(path, follow, &kst);
+    return rc != 0 ? rc : stat64_put(st, &kst);
 }
 
 /**
@@ -21763,76 +21796,44 @@ static void stat_times_from_stat64(struct linux_stat *kst, const struct kstat *s
     kst->st_ctime_nsec = s64->st_ctime_nsec;
 }
 
-/** Copy the old stat `kst` out to `st`, or answer -ENOTDIR when the path
- * named a directory by its end (`path_names_dir`) and reached something
- * else, as Linux's walk does. */
-static int32_t old_stat_put(struct linux_stat __user *st, const struct linux_stat *kst, int dir)
+/** Copy `kst` out to the user's old stat `st`, each field cut to the old one's
+ * width, with the owner and group the caller's user namespace sees, as
+ * `stat64_put` does: 0 or -EFAULT. */
+static int32_t old_stat_put(struct linux_stat __user *st, const struct kstat *kst)
 {
-    struct linux_stat seen = *kst;
+    struct linux_stat old;
 
-    if (dir && (kst->st_mode & S_IFMT) != S_IFDIR) {
-        return -ENOTDIR;
-    }
-    seen.st_uid = (unsigned short)uid_seen(kst->st_uid);
-    seen.st_gid = (unsigned short)gid_seen(kst->st_gid);
-    return copy_to_user(st, &seen, sizeof(seen)) != 0 ? -EFAULT : 0;
+    k_memset(&old, 0, sizeof(old));
+    old.st_dev = (unsigned long)kst->st_dev;
+    old.st_ino = (unsigned long)kst->st_ino;
+    old.st_mode = (unsigned short)kst->st_mode;
+    old.st_nlink = (unsigned short)kst->st_nlink;
+    old.st_uid = (unsigned short)uid_seen(kst->st_uid);
+    old.st_gid = (unsigned short)gid_seen(kst->st_gid);
+    old.st_rdev = (unsigned long)kst->st_rdev;
+    old.st_size = (unsigned long)kst->st_size;
+    old.st_blksize = (unsigned long)kst->st_blksize;
+    old.st_blocks = (unsigned long)kst->st_blocks;
+    stat_times_from_stat64(&old, kst);
+    return copy_to_user(st, &old, sizeof(old)) != 0 ? -EFAULT : 0;
 }
 
 /**
- * The core of the old stat(2) and lstat(2): the file the user path `path`
- * names, relative to the working directory, into the old `struct linux_stat`
- * at `st`, a final link followed when `follow` or when the path named a
- * directory by its end. Returns 0 or a negative errno: -EFAULT for a NULL
- * pointer or a copy that fails, -ENOTDIR for a path that named a directory
- * by its end and reached something else, or the walk's errors, -ENOENT,
- * -ENOTDIR and -EACCES among them. The attributes are those the stat64 of the
- * wider calls gives, narrowed; a file of /dev, /proc or /sys has no owner, size
- * or blocks here.
+ * The core of the old stat(2) and lstat(2): the attributes stat64 gives for the
+ * user path `path` (`stat_user_path`), a final link followed when `follow`,
+ * into the old `struct linux_stat` at `st`. Returns 0 or a negative errno:
+ * -EFAULT for a NULL pointer or a copy that fails, or the path's error.
  */
 static int32_t do_old_stat(const char __user *path, struct linux_stat __user *st, int follow)
 {
-    const struct vpath *svp;
-    struct linux_stat kst;
-    struct vfs_ref ref;
-    struct kstat s64;
-    char *pathbuf;
-    int dir = 0;
+    struct kstat kst;
     int32_t rc;
 
     if (!current_proc || !path || !st) {
         return -EFAULT;
     }
-    rc = path_from_user_dir(AT_FDCWD, path, &pathbuf, &dir);
-    if (rc != 0) {
-        return rc;
-    }
-    follow |= dir;
-    rc = vfs_resolve(0, pathbuf, follow ? 0 : VFS_WALK_NOFOLLOW, &ref, 0, 0);
-    path_buf_put(pathbuf);
-    if (rc != 0) {
-        return rc;
-    }
-    svp = vfs_synth_vpath(ref.mnt, ref.node);
-    rc = svp ? synth_stat_ref(&ref, svp, &s64, follow) : vfs_fill_stat64(&s64, &ref);
-    vfs_ref_release(&ref);
-    if (rc != 0) {
-        return rc;
-    }
-    k_memset(&kst, 0, sizeof(kst));
-    kst.st_mode = (unsigned short)s64.st_mode;
-    kst.st_nlink = (unsigned short)s64.st_nlink;
-    kst.st_dev = (unsigned long)s64.st_dev;
-    kst.st_ino = (unsigned long)s64.st_ino;
-    kst.st_rdev = (unsigned long)s64.st_rdev;
-    kst.st_blksize = (unsigned long)s64.st_blksize;
-    if (!svp) {
-        kst.st_uid = (unsigned short)s64.st_uid;
-        kst.st_gid = (unsigned short)s64.st_gid;
-        kst.st_size = (unsigned long)s64.st_size;
-        kst.st_blocks = (unsigned long)s64.st_blocks;
-    }
-    stat_times_from_stat64(&kst, &s64);
-    return old_stat_put(st, &kst, dir);
+    rc = stat_user_path(path, follow, &kst);
+    return rc != 0 ? rc : old_stat_put(st, &kst);
 }
 
 /**

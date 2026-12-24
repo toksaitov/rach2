@@ -88,7 +88,8 @@
 /** Mark i386's own forms of shared calls to run without the big lock, as
  * the shared handlers do (`unlock_file_calls` and `syscall_futex_unlock` in
  * syscall.c): pread64, pwrite64, truncate64, ftruncate64 and fallocate, whose
- * offsets and lengths are split over two registers, and futex_time64, which
+ * offsets and lengths are split over two registers, stat and lstat, which give
+ * what stat64 and lstat64 do in the old structure, and futex_time64, which
  * reads its 64-bit timespec and calls the shared futex handler; the table is
  * filled.
  * set_thread_area runs without it too, since the base it sets is the calling
@@ -101,6 +102,8 @@ static void unlock_split_calls(void)
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_ia32_truncate64);
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_ia32_ftruncate64);
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_ia32_fallocate);
+    syscall_unlock(SYSCALL_ABI_NATIVE, sys_stat);
+    syscall_unlock(SYSCALL_ABI_NATIVE, sys_lstat);
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_ia32_futex_time64);
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_set_thread_area);
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_setfsuid16);
