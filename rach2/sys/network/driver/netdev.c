@@ -926,6 +926,7 @@ void netdev_unregister(struct netdev *nd)
     flags = net_lock();
     unlist(nd);
     net_unlock(flags);
+    sysfs_dev_kick();
     wait_unheld(nd);
 }
 
@@ -984,6 +985,7 @@ void netdev_withdraw(struct netdev *nd)
     unlist(nd);
     nd6_link_changed();
     net_unlock(flags);
+    sysfs_dev_kick();
     wait_unheld(nd);
 }
 

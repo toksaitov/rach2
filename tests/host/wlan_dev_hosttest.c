@@ -24,6 +24,8 @@
  * host-deps: rach2/sys/network/socket/sockfilter.c
  * host-deps: tests/host/compat/nd6_timer_none.c
  * host-deps: tests/host/compat/net_beside_none.c
+ * host-deps: tests/host/compat/devkick_none.c
+ * host-deps: tests/host/compat/rcu_none.c
  * host-deps: tests/host/compat/net_config_none.c
  * host-deps: tests/host/compat/mutex_none.c
  */

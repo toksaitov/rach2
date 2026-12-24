@@ -4541,7 +4541,8 @@ static void unlock_file_calls(void)
         sys_utimensat,    sys_statfs,     sys_fstatfs,
         sys_statfs64,     sys_fstatfs64,  sys_utimensat_time64,
         sys_mknod,        sys_mknodat,    sys_memfd_create,
-        sys_memfd_secret, sys_openat2,    sys_sendfile,
+        sys_memfd_secret, sys_openat2,    sys_chdir,
+        sys_fchdir,       sys_chroot,     sys_sendfile,
         sys_sendfile32,
     };
     uint32_t i;
