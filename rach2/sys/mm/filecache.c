@@ -60,7 +60,6 @@
 #include "../lib/spinlock.h"
 #include "../block/block.h"
 #include "../proc/sched.h"
-#include "../proc/smp.h"
 #include "../proc/wait_queue.h"
 #include "../arch/arch.h"
 #include "../klog.h"

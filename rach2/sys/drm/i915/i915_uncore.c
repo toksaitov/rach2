@@ -12,7 +12,6 @@
 #include "../../klog.h"
 #include "../../rtc.h"
 #include "../../lib/kerrno.h"
-#include "../../proc/smp.h"
 
 /* The bounds of Linux's waits: an acknowledgement of forcewake
  * (FORCEWAKE_ACK_TIMEOUT_MS), the GT's threads leaving C0's sleep, and

@@ -14,7 +14,7 @@
 #include "../lib/lockdep.h"
 #include "../lib/spinlock.h"
 #include "../proc/process.h"
-#include "../proc/smp.h"
+#include "../proc/percpu.h"
 
 /* The locks of the chains, each for runs of RMAP_LOCK_RUN frames, those
  * whose first records lie in one cache line, so that faults on different

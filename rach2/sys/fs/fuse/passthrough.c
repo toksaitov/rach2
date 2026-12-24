@@ -10,7 +10,6 @@
 #include "../../lib/refcount.h"
 #include "../../mm/kheap.h"
 #include "../../proc/process.h"
-#include "../../proc/smp.h"
 
 /* The largest identity before the next wraps to 1, as Linux's
  * `idr_alloc_cyclic` gives them. */

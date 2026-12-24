@@ -53,7 +53,7 @@
 #include "../../mm/paging.h"
 #include "../../mm/usercopy.h"
 #include "../../panic.h"
-#include "../../proc/smp.h"
+#include "../../proc/percpu.h"
 #include "../../timer.h"
 
 /*

@@ -24,7 +24,6 @@
 #include "../lib/spinlock.h"
 #include "../proc/mutex.h"
 #include "../proc/process.h"
-#include "../proc/smp.h"
 #include "../rtc.h"
 
 /* Linux's swap header (include/linux/swap.h, union swap_header): the

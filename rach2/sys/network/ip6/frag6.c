@@ -9,7 +9,6 @@
 #include "../../lib/kstring.h"
 #include "../../lib/krandom.h"
 #include "../../mm/kheap.h"
-#include "../../proc/smp.h"
 #include "../../timer.h"
 #include "ip6.h"
 #include "icmp6.h"

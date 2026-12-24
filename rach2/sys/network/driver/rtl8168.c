@@ -50,7 +50,6 @@
 #include "../../irq.h"
 #include "../../lib/spinlock.h"
 #include "../../panic.h"
-#include "../../proc/smp.h"
 #include "../../proc/sched.h"
 #include "../../proc/wait_queue.h"
 

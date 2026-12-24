@@ -21,7 +21,6 @@
 #include "../../lib/kstring.h"
 #include "../../lib/spinlock.h"
 #include "../../mm/paging.h"
-#include "../../proc/smp.h"
 #include "../../rtc.h"
 #include "../../timer.h"
 

@@ -8,7 +8,6 @@
 #include "../lib/kstring.h"
 #include "../lib/spinlock.h"
 #include "../proc/process.h"
-#include "../proc/smp.h"
 #include "kheap.h"
 
 #define VM_PAGE_MASK  0xFFFu

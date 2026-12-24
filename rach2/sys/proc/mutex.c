@@ -5,7 +5,7 @@
 #include "process.h"
 #include "sched.h"
 #include "tgroup.h"
-#include "smp.h"
+#include "percpu.h"
 #include "../lib/kerrno.h"
 #include "../lib/kirq.h"
 #include "../lib/ksignal.h"

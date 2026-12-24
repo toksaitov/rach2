@@ -16,7 +16,6 @@
 #include "../../mm/usercopy.h"
 #include "../../proc/percpu.h"
 #include "../../proc/process.h"
-#include "../../proc/smp.h"
 
 /* The pins of a userptr object's pages tried before a change to the range
  * during the pin gives -EAGAIN, as Linux's notifier sequence does. */

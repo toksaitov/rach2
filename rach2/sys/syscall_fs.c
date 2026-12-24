@@ -38,7 +38,6 @@
 #include "fs/fd.h"
 #include "fs/debugfs.h"
 #include "fs/file.h"
-#include "proc/smp.h"
 #include "dmabuf/dmabuf.h"
 #include "fs/lock.h"
 #include "fs/pathbuf.h"

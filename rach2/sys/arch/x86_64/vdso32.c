@@ -16,7 +16,6 @@
 #include "../../proc/elf.h"
 #include "../../proc/process.h"
 #include "../../proc/sched.h"
-#include "../../proc/smp.h"
 #include "../../proc/callstat.h"
 #include "../../vdso.h"
 

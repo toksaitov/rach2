@@ -10,7 +10,6 @@
 #include "../../panic.h"
 #include "../../proc/mutex.h"
 #include "../../proc/percpu.h"
-#include "../../proc/smp.h"
 #include "../../klog.h"
 #include "../../lib/kerrno.h"
 #include "../../lib/kstring.h"

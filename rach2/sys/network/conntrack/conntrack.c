@@ -24,7 +24,6 @@
 #include "../../lib/rcu.h"
 #include "../../lib/spinlock.h"
 #include "../../mm/kheap.h"
-#include "../../proc/smp.h"
 #include "../../timer.h"
 
 #define CT_BUCKETS     2048u

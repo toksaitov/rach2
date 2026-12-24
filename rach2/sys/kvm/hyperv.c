@@ -26,7 +26,6 @@
 #include "../mm/usercopy.h"
 #include "../proc/mutex.h"
 #include "../proc/process.h"
-#include "../proc/smp.h"
 #include "../timer.h"
 
 /* The CPUID leaves, by the TLFS's names. */

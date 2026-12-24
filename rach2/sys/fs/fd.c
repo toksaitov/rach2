@@ -1,7 +1,7 @@
 /* File descriptor tables and the open file descriptions they share. */
 #include "fd.h"
 #include "../proc/process.h"
-#include "../proc/smp.h"
+#include "../proc/percpu.h"
 #include "../proc/tgroup.h"
 
 #include "vfs.h"

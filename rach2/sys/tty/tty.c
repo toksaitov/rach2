@@ -16,7 +16,6 @@
 #include "../svctimer.h"
 #include "../proc/tgroup.h"
 #include "../proc/sched.h"
-#include "../proc/smp.h"
 #include "../arch/arch.h"
 #include "../mm/usercopy.h"
 #include "../latency.h"

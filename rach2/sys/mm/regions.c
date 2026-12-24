@@ -10,7 +10,6 @@
 #include "paging.h"
 #include "pressure.h"
 #include "../proc/process.h"
-#include "../proc/smp.h"
 
 struct mm *regions_begin(void)
 {

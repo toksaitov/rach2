@@ -4,7 +4,7 @@
 #include "../lib/spinlock.h"
 #include "wait_queue.h"
 #include "sched.h"
-#include "smp.h"
+#include "percpu.h"
 #include "../lib/kerrno.h"
 
 /* The kinds of wait: one a signal ends, one it does not, one it does not

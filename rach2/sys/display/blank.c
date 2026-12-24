@@ -20,7 +20,6 @@
 #include "../klog.h"
 #include "../lib/spinlock.h"
 #include "../proc/sched.h"
-#include "../proc/smp.h"
 #include "../timer.h"
 #ifndef RACH2_HOSTTEST
 #include "../fs/sysfs.h"
