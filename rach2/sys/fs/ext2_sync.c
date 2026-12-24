@@ -250,9 +250,8 @@ static int late_free_admitted(struct ext2_mount *em, uint64_t before)
  * (mm/filemap.c), so the data of a block that a transaction took is in the
  * cache by then, and no page is looked at here. All of the file's go, not the
  * bytes from `first` to `last` alone, since the cache knows a block's file and
- * not its place there. Where one buffer of the cache has blocks of several
- * files, whose mark is the last writer's, everything dirty on the device goes.
- * Takes no lock of a node. 0 or -errno.
+ * not its place there; a buffer with blocks of several files goes with each of
+ * them (`ext2_data_mark`). Takes no lock of a node. 0 or -errno.
  */
 int ext2_commit_data(void *arg, uint64_t file, uint64_t first, uint64_t last)
 {
@@ -260,8 +259,7 @@ int ext2_commit_data(void *arg, uint64_t file, uint64_t first, uint64_t last)
 
     (void)first;
     (void)last;
-    return em->block_size == BCACHE_BLOCK_BYTES ? bcache_sync_owned(em->dev, file)
-                                                : bcache_sync_unflushed(em->dev);
+    return bcache_sync_owned(em->dev, file);
 }
 
 /** The newest transaction of `j` that a change made before now can be in: the
