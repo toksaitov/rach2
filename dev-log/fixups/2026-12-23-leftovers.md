@@ -6,7 +6,7 @@ No suite and no review has run on any of it, by the rule for a fix-up. The secti
 
 ## The installs
 
-BASE is `c3f9fc4215`, master after the release. From there to `9efd40750c` there are 1,091 commits, and 347 merges that join their branches. Master takes no merge commits, so from the seventh install on it has another commit with the same tree.
+BASE is `c3f9fc4215`, master after the release. From there to `7c843e1bb7` there are 1,092 commits, and 347 merges that join their branches. Master takes no merge commits, so from the seventh install on it has another commit with the same tree.
 
 | Install | On the LENOVO since | Commit | On master | Kernel, x86-64 | System |
 |---|---|---|---|---|---|
@@ -27,7 +27,7 @@ BASE is `c3f9fc4215`, master after the release. From there to `9efd40750c` there
 | [sixteenth](2026-12-24-sixteenth.md) | 08:38 | `095674e075` | `b21c4c1097` | `cff6cd1908d6` | `j94qqmww` |
 | [seventeenth](2026-12-24-nineteenth.md#the-seventeenth-and-the-eighteenth-install) | 10:52 | `5c358cd652` | `b2c8beb03d` | `26902403799b` | `k5hvs62b` |
 | [eighteenth](2026-12-24-nineteenth.md#the-seventeenth-and-the-eighteenth-install) | 12:05 | `1772d1a360` | `767e3375c2` | `b0e315086792` | `847qziig` |
-| [nineteenth](2026-12-24-nineteenth.md) | not installed yet | `9efd40750c` | not on master yet | `51cadebec943` | `z3c1raab` |
+| [nineteenth](2026-12-24-nineteenth.md) | not installed yet | `7c843e1bb7` | not on master yet | `51d73722785a` | `z3c1raab` |
 
 * The sixth was a kernel tried for one start.
 * The fourth and every later part is a kernel alone, but for one program, `rach2-read-ahead`, in the eighth.
@@ -47,7 +47,7 @@ Seconds until a program is drawn on the LENOVO, in a later start and in the firs
 | Chromium | 1.70 | 1.63, 1.56, 1.44, 1.40 | 1.35, 1.20 | 2.96 | 2.9 to 3.0 |
 | Blender | 1.54 | 1.33 | 1.4 | 2.19 | 2.3 |
 
-`8eb392dcc` is the last head but for three lines of a network card's counts and the files of a check. Its figures and Linux's are the manager's on #6971. The third install's are medians taken beside a program that samples the waits, which costs some tenths of a second, so that column shows the size of the change and not its exact amount. Linux had its disk read only and kept what it wrote in memory; Rach2 had the home on the SSD.
+`8eb392dcc` is the last head but for a network card's counts, three calls of the network and the files of a check. Its figures and Linux's are the manager's on #6971. The third install's are medians taken beside a program that samples the waits, which costs some tenths of a second, so that column shows the size of the change and not its exact amount. Linux had its disk read only and kept what it wrote in memory; Rach2 had the home on the SSD. Linux also ran with its guards against processor faults, which Rach2 has none of and whose cost there was not measured. [starts-beside-linux.md](../94-big-lock/starts-beside-linux.md) says what still parts the two.
 
 The rest that a user can see:
 
@@ -157,7 +157,7 @@ Stops and waits without an end:
 
 ## Checked
 
-On the last head, `9efd40750c`, and those just below it. Between `334f344b5` and it only `i915_handoff.c`, `netdev.c`, tests and text change.
+On the last head, `7c843e1bb7`, and those just below it. Between `334f344b5` and it only `i915_handoff.c`, `netdev.c`, `syscall_net.c`, tests and text change.
 
 * The kernels for x86-64, i686 and the lock checker link.
 * `runtime` of ext2cut passes at `334f344b5`, 6,010 power cuts.
@@ -176,7 +176,7 @@ Over the whole fix-up:
 
 ## Not checked, owed to the next end
 
-* **The suites, `tests/run style` and the review by Codex,** for all of `c3f9fc4215..9efd40750c`: 1,314 files, with 146,578 lines added and 77,963 removed, of which `rach2/` has 678 files.
+* **The suites, `tests/run style` and the review by Codex,** for all of `c3f9fc4215..7c843e1bb7`: 1,317 files, with 146,687 lines added and 78,002 removed, of which `rach2/` has 678 files.
 * **125 of the 376 host tests** on the last head. One pass takes about two minutes, by loop d's estimate.
 * **The LENOVO with the last head,** beyond what the record of the nineteenth names once it is installed. KVM on an Intel processor and a real function given to a guest have run nowhere with this code.
 * **Memory on the LENOVO.** The long case last passed on the second install's kernel, and so did cases 2 to 5. `mm/` has been rewritten in part since. A limit of a memory group (`memory.high`, `memory.max`) was not loaded with the new reclaim, and no swap area was tried on a disk that fails.
@@ -190,7 +190,7 @@ Over the whole fix-up:
 
 ## Found and not repaired here
 
-As of `9efd40750c`. The first three matter most.
+As of `7c843e1bb7`. The first three matter most.
 
 * **A guest on the testing host stopped twice on 23 December,** at 19:20 and 21:47, and nobody knows why (#6923). The likelier cause is QEMU, which can sleep over a request of its guest; that is not proved. The one hang found in the kernel, at a power off, was forced and is repaired by `b043fff30b`, but neither guest could well reach it ([power-off-stop.md](../94-big-lock/power-off-stop.md)).
 * **A power cut can still take what `git` has just written** in two cases: a program syncs the file it renames and not the others that it names; and a commit after `git gc` or `git pack-refs`, in 24 of 3,680 cuts, all of them while the disk was written (#6926). `later/rename-after-names` repairs the second. It was left out, since each rename to a free name then costs a flush.

@@ -7,8 +7,8 @@ It is not installed yet, and this head has not run on the LENOVO.
 ## Commits and digests
 
 * BASE is `1772d1a36`, the eighteenth install. Master is `767e3375c`, the same tree.
-* `9efd40750`, the head of `later/lock-out`, is the commit to install.
-* Its kernels, linked alone from the committed tree: x86-64 `51cadebec94301e589e162612149bfddb244f297684c0cff81dea09d69abaf2c`, 5,089,136 bytes, and i686 `72159323650017d7076456a436576b4651d6e048cec96187f1e5b992c50d4c10`. They name `c24fe8b71689`, the last commit that changed their sources.
+* `7c843e1bb7`, the head of `later/lock-out`, is the commit to install.
+* Its kernels, linked alone from the committed tree: x86-64 `51d73722785a127719faacb60b22df034d7d42f2d6cf776b7e657297676ea6bc`, 5,089,136 bytes, and i686 `3e5cdfdf2a36eb0485938139cea94e4d3ac214cdbdfffd061198d4a0efbf035e`. They name `7c843e1bb769`.
 * Its system: `/nix/store/z3c1raabk9dqpi1n2382h5nan0kqhl4d-nixos-system-rach2-27.05pre-git`. It differs from the eighteenth's in 24 paths, which require 95,672 KiB and 20,108 inodes; labwc and the RDP server were built again with the same files. The export is 25,803,352 bytes, SHA-256 `d3fa62eb9927b903d88b889092935ddb1547f796820fa6a9f981b4f9a31b9ef0`.
 * The way back is `847qziigfndb8k3ja6cvigjm2wcjcysb` with kernel `b0e315086792`; the records for `undo` go to `/data/nixos/fixup-5abdd7f231-19/`.
 
@@ -50,7 +50,7 @@ The first three rows compare the seventeenth with `8fabc7a4a`, the last two the 
 
 ## Changes
 
-From the eighteenth to `9efd40750` there are 340 commits, and 133 merges that join their branches. The figure of races in the table is of those that were forced, once with the protection and once without. Where nothing else is said they ran on x86-64, i686 and the lock checker's kernel.
+From the eighteenth to `7c843e1bb` there are 341 commits, and 133 merges that join their branches. The figure of races in the table is of those that were forced, once with the protection and once without. Where nothing else is said they ran on x86-64, i686 and the lock checker's kernel.
 
 | Part | Card | Page | Races |
 |---|---|---|---|
@@ -127,7 +127,7 @@ Each page has the rest under its faults. Those of the new code that its readers 
 
 In QEMU on the testing host, with the disks in memory, each once unless a line says otherwise.
 
-* **`9efd40750`:** the kernels for x86-64, i686 and the lock checker link. The installation was walked whole by UEFI in a guest, from the eighteenth's system: `load` 4 s, `trial` 23 s, `commit` 106 s, `back` 23 s. `e2fsck` found nothing on either volume, and after `back` the slots, the menu, the profile, the record and `grub.cfg` were as before. The check that gives the graphics card to a small guest once and takes it back passes with the fake chip (loops s and d, #6966 and #6965).
+* **`7c843e1bb`:** the kernels for x86-64, i686 and the lock checker link. The installation was walked whole by UEFI in a guest, from the eighteenth's system: `load` 4 s, `trial` 23 s, `commit` 108 s, `back` 23 s. `e2fsck` found nothing on either volume, and after `back` the slots, the menu, the profile, the record and `grub.cfg` were as before. The check that gives the graphics card to a small guest once and takes it back passed with the fake chip at `9efd40750` (loops s and d, #6966 and #6965).
 * **`8eb392dcc`:** the release of the graphics card beside a `GEM_CLOSE`, on the fake card: a page fault in the kernel without the repair, none with it, on the three kernels.
 * **`334f344b5`,** over which `8eb392dcc` changes `i915_handoff.c`, one Readme and three host tests:
   * `runtime` of ext2cut, x86-64: passes, 6,010 power cuts, 1,252 of them after each write.
