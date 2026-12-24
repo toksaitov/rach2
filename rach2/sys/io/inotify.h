@@ -21,9 +21,9 @@
  * seen through a bind mount reaches it. A caller tests `inotify_watches`
  * before it tells of a change, or `inotify_mount_watched` where it knows the
  * mount, and `inotify_desc` tests the latter itself, so a machine with no
- * watch, or none on the file's file system, pays one comparison for each. A
- * caller that runs without the big lock asks `inotify_desc_wanted` first and
- * takes the lock for the report only when a watch may want it.
+ * watch, or none on the file's file system, pays one comparison for each. The
+ * reports take a lock of inotify's own and need no other; the calls that read
+ * and write ask `inotify_desc_wanted` first, which takes none.
  */
 
 struct isr_params;
