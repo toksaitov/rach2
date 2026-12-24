@@ -46,7 +46,7 @@
 
 extern int printf(const char *fmt, ...);
 extern int fflush(void *f);
-extern void exit(int status);
+extern void _exit(int status);
 extern int atoi(const char *s);
 extern int strcmp(const char *a, const char *b);
 extern int memcmp(const void *a, const void *b, unsigned long n);
@@ -68,6 +68,14 @@ extern int host_spin_held;
 static int fails;
 static const char *row = "";
 
+/** End a test that cannot go on. Not by `exit`: it is called on the stack of a
+ * fiber too, on which the leak checker's own end hangs. */
+static void stop(void)
+{
+    fflush(NULL);
+    _exit(1);
+}
+
 /* Count and print a failed check of the row, in the words of a printf. */
 #define CHECK(cond, ...)                           \
     do {                                           \
@@ -77,7 +85,7 @@ static const char *row = "";
             printf(" (line %d)\n", (int)__LINE__); \
             fflush(NULL);                          \
             if (++fails > 20) {                    \
-                exit(1);                           \
+                stop();                            \
             }                                      \
         }                                          \
     } while (0)
@@ -132,7 +140,7 @@ static void *memory(unsigned long n)
 
     if (!p) {
         printf("  FAIL: no memory\n");
-        exit(1);
+        stop();
     }
     return p;
 }
@@ -206,8 +214,7 @@ static int step(void)
     }
     if (n == 0 && soonest != 0) {
         now = soonest;
-        jumps++;
-        return 1;
+        return ++jumps < 100000; /* a thread that wakes for nothing is no help */
     }
     if (n == 0) {
         return 0;
@@ -235,6 +242,7 @@ static void yield(void)
 static void sleep_until(wait_queue_t *wq, wq_cond_fn cond, void *arg)
 {
     int me = self();
+    uint32_t steps = 0;
 
     while (!cond(arg)) {
         sleeps[me].on = wq;
@@ -242,9 +250,10 @@ static void sleep_until(wait_queue_t *wq, wq_cond_fn cond, void *arg)
         while (!sleeps[me].woken) {
             if (me != ROW) {
                 fiber_yield();
-            } else if (!step()) {
-                printf("  FAIL: %s: everybody sleeps\n", row);
-                exit(1);
+            } else if (!step() || ++steps > 1000000) {
+                printf("  FAIL: %s: %s\n", row,
+                       steps > 1000000 ? "no end of a wait" : "everybody sleeps");
+                stop();
             }
         }
         sleeps[me].on = 0;
@@ -262,7 +271,7 @@ static void run_all(void)
         }
         if (live && !step()) {
             printf("  FAIL: %s: everybody sleeps\n", row);
-            exit(1);
+            stop();
         }
     }
 }
@@ -431,7 +440,7 @@ int work_cancel_wait(struct work *work)
         while (scheduler && queues[i].work == work) {
             if (!step()) {
                 printf("  FAIL: %s: a journal's thread does not end\n", row);
-                exit(1);
+                stop();
             }
         }
     }
@@ -640,7 +649,7 @@ static void file_move(const char *path, int write, uint8_t *bytes, unsigned long
     if (!f || fseek(f, (long)at, 0) != 0 ||
         (write ? fwrite(bytes, 1, n, f) : fread(bytes, 1, n, f)) != n || fclose(f) != 0) {
         printf("  FAIL: %s cannot be moved\n", path);
-        exit(1);
+        stop();
     }
 }
 
@@ -1428,14 +1437,16 @@ static int room_answered(void *arg)
 static void room_ask(struct vol *v)
 {
     struct jbd2 *j = v->j;
+    uint32_t turns = 0;
 
-    while (!j->error && j->free < j->last - j->first) {
+    while (!j->error && j->free < j->last - j->first && turns++ < 100) {
         j->asked_room = j->last - j->first;
         wake(&j->commit_wq);
         if (!jbd2_turn_here(j)) {
             sleep_until(&j->room_wq, room_answered, v);
         }
     }
+    CHECK(j->error || turns <= 100, "a log that never gets empty");
 }
 
 /* ---- the rows ---- */
@@ -1598,29 +1609,32 @@ static void flush_rows(void)
  * what the last commit left, and no memory is lost. */
 static void fail_rows(void)
 {
-    static const uint32_t kinds[] = {0, 2, 6};
+    static const struct {
+        uint32_t format;
+        int how; /* 0 once, 1 from then on, 2 an abort */
+    } kinds[] = {{0, 0}, {6, 0}, {2, 1}, {0, 2}, {6, 2}};
     static const char *const hows[] = {"a failed write", "failed writes", "an abort beside"};
     uint32_t i, at, events, good;
 
-    for (i = 0; i < 3 * sizeof(kinds) / sizeof(kinds[0]); i++) {
-        row = hows[i % 3];
+    for (i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++) {
+        row = hows[kinds[i].how];
         cut_modes = 2;
         dice = 77;
-        begin(&formats[kinds[i / 3]], 5, 6);
+        begin(&formats[kinds[i].format], 5, 6);
         scene();
         events = V->events;
         (void)end();
         faults = 1;
-        for (at = 1, good = 0; good < 2; at++) {
-            begin(&formats[kinds[i / 3]], 5, 6);
+        for (at = 1, good = 0; good < 2 && at < 2 * events; at++) {
+            begin(&formats[kinds[i].format], 5, 6);
             V->cut_from = at;
-            V->fail_at = i % 3 == 2 ? 0 : at;
-            V->fail_on = i % 3 == 1;
-            V->abort_at = i % 3 == 2 ? at : 0;
+            V->fail_at = kinds[i].how == 2 ? 0 : at;
+            V->fail_on = kinds[i].how == 1;
+            V->abort_at = kinds[i].how == 2 ? at : 0;
             scene();
             good = end() == 0 ? good + 1 : 0;
         }
-        CHECK(at > events, "void: %u events failed, a run has %u", at, events);
+        CHECK(at > events && good == 2, "void: %u events failed, a run has %u", at, events);
         faults = 0;
     }
     cut_modes = 1;

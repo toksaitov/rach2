@@ -46,11 +46,11 @@ void jbd2_wrote(void *arg, struct bbuf *b, uint32_t sectors, uint64_t version, i
 }
 
 /** Whether the checkpoint of `tx` waits for a block of the held buffer `b` that
- * no younger transaction keeps from its place. After an abort it does not. */
+ * no younger transaction keeps from its place. */
 static int buffer_waits(struct jbd2 *j, const struct bbuf *b, const struct jbd2_tx *tx)
 {
     uint32_t flags = spin_lock_irqsave(&j->lock);
-    const struct jbd2_block *jb = j->error ? 0 : b->journal;
+    const struct jbd2_block *jb = b->journal;
 
     while (jb && !(jb->place_tx == tx && !jb->tx)) {
         jb = jb->beside;
@@ -187,7 +187,6 @@ static int tail_move(struct jbd2 *j)
     struct jbd2_commit *c = j->commit;
     struct jbd2_tx *tx, *next, *end = j->placing;
     uint32_t gain = 0, sequence, flags;
-    uint64_t cpus = 0;
     int rc;
 
     while (end && !tx_waits(j, end)) {
@@ -216,9 +215,7 @@ static int tail_move(struct jbd2 *j)
     j->placing = end;
     j->tail = end ? end->log_first : j->head;
     j->free += gain;
-    wq_wake_all_deferred(&j->room_wq, &cpus);
     spin_unlock_irqrestore(&j->lock, flags);
-    sched_kick_cpus(cpus);
     for (; tx != end; tx = next) {
         next = tx->next;
         c->waiting--;
