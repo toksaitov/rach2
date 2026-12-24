@@ -152,6 +152,18 @@ int disk_count(void)
     return fake_count;
 }
 
+/** The registry's lock, which one thread needs none of. */
+uint32_t disks_lock(void)
+{
+    return 0;
+}
+
+/** Nothing to give back. */
+void disks_unlock(uint32_t flags)
+{
+    (void)flags;
+}
+
 /** Record `n` of the registry, or NULL past its end. */
 struct disk *disk_at(int n)
 {

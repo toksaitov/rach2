@@ -2,7 +2,7 @@
 #define _DEVFS_H_
 
 #include "../lib/kint.h"
-#include "../block/disk.h"
+#include "../block/block.h"
 
 /*
  * devfs: the devices of /dev. A table maps a name ("null", "zero", ...) to a

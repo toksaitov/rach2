@@ -236,6 +236,27 @@ block_device_t *loop_attached_at(int index)
     return 0;
 }
 
+/** No loop device has counts, since none is attached. */
+int loop_counts(int index, uint64_t *sectors, struct block_stats *stats)
+{
+    (void)index;
+    (void)sectors;
+    (void)stats;
+    return 0;
+}
+
+/** The lock of the table of the disks, which one thread needs none of. */
+uint32_t disks_lock(void)
+{
+    return 0;
+}
+
+/** Nothing to give back. */
+void disks_unlock(uint32_t flags)
+{
+    (void)flags;
+}
+
 /** A loop node has no device: -ENXIO. */
 block_device_t *loop_node_device(int index, int write, int32_t *err)
 {
