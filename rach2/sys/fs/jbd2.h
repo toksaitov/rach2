@@ -308,17 +308,26 @@ void jbd2_revoke_free(struct jbd2_tx *tx);
 /** What `jbd2_open` is told of the journal, which a replay has left empty. */
 struct jbd2_setup {
     block_device_t *dev;
-    struct jbd2_log *log; /* the journal's from here on */
+    /* Its caller keeps the record itself for as long as the journal is open;
+     * `jbd2_close` gives back what `jbd2_log_open` took. */
+    struct jbd2_log *log;
     const struct jbd2_ops *ops;
     void *arg;
     uint32_t block_size;
     uint32_t sequence; /* the ID of the next transaction */
     uint32_t share;    /* the buffers of the cache this journal may keep */
+    int sums;          /* the volume's metadata has checksums, and so the log gets
+                        * them, version 3, as Linux's mount sets them */
 };
 
 /** Begin the journal of a volume mounted for writing, with its thread and the
  * pages a commit needs, and name it to the cache (`bcache_journal`). Writes
- * nothing: the superblock's start is set by the first commit. 0 or -errno. */
+ * nothing: the superblock's start is set by the first commit, which also makes
+ * a journal of version 1 one of version 2 and clears the error an earlier mount
+ * left there, so the caller has put that into the volume's superblock before
+ * the first handle opens. 0; -EOPNOTSUPP for blocks of more than 4 KiB, or
+ * while the cache keeps no journal; -EUCLEAN for a journal that is not empty;
+ * or another -errno, and `setup->log` is then still the caller's to close. */
 int jbd2_open(const struct jbd2_setup *setup, struct jbd2 **out);
 
 /** End it: the last commit, every block in its place, a flush, the journal
@@ -336,6 +345,16 @@ int jbd2_commit_wait(struct jbd2 *j, uint32_t tid);
 
 /** Commit all that has changed and wait. 0 or `j->error`. */
 int jbd2_sync(struct jbd2 *j);
+
+/**
+ * Make a turn of the journal's thread in the caller, who waits for one, where
+ * no thread runs: at boot, before the first program, and once the scheduler is
+ * off. Returns whether it did; otherwise the caller sleeps and the thread does
+ * it. When the scheduler went off in the middle of a turn or of a handle nobody
+ * can commit any more, and the journal is aborted. The caller has no handle, no
+ * buffer and no lock of a group.
+ */
+int jbd2_turn_here(struct jbd2 *j);
 
 /**
  * Abort the journal with the negative errno `error`: no handle opens, no byte

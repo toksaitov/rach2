@@ -416,7 +416,9 @@ int jbd2_start(struct jbd2 *j, struct jbd2_handle *h, uint32_t blocks, uint32_t 
         if (w.why == ROOM_FULL) {
             jbd2_commit_ask(j, w.tid);
         }
-        (void)wq_wait_event_nointr(&j->room_wq, start_again, &w);
+        if (!jbd2_turn_here(j)) {
+            (void)wq_wait_event_nointr(&j->room_wq, start_again, &w);
+        }
     }
     kfree(spare);
     if (rc < 0) {

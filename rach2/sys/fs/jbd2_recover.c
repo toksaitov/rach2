@@ -664,9 +664,7 @@ static uint32_t tags_count(const struct replay *r)
 
 /* ---- the first pass: where the log ends ---- */
 
-/** Fill the table of the CRC-32 whose first bit is a byte's highest, Linux's
- * `crc32_be`, which JBD2_COMPAT_CHECKSUM has. */
-static void crc_be_fill(uint32_t *table)
+void jbd2_crc_be_fill(uint32_t *table)
 {
     uint32_t i, c;
     int k;
@@ -680,8 +678,7 @@ static void crc_be_fill(uint32_t *table)
     }
 }
 
-/** Carry that CRC over `len` bytes. */
-static uint32_t crc_be(const uint32_t *table, uint32_t crc, const uint8_t *p, uint32_t len)
+uint32_t jbd2_crc_be(const uint32_t *table, uint32_t crc, const uint8_t *p, uint32_t len)
 {
     while (len-- > 0u) {
         crc = (crc << 8) ^ table[(crc >> 24) ^ *p++];
@@ -696,13 +693,13 @@ static int scan_sum(struct replay *r, uint32_t at, uint32_t count, uint32_t *crc
     uint8_t *block;
     int rc;
 
-    *crc = crc_be(r->crc_table, *crc, r->head, r->vol->block_size);
+    *crc = jbd2_crc_be(r->crc_table, *crc, r->head, r->vol->block_size);
     for (; count > 0 && at < r->length; count--, at++) {
         rc = log_get(r, at, &block);
         if (rc != 0) {
             return rc;
         }
-        *crc = crc_be(r->crc_table, *crc, block, r->vol->block_size);
+        *crc = jbd2_crc_be(r->crc_table, *crc, block, r->vol->block_size);
     }
     return 0;
 }
@@ -1089,7 +1086,7 @@ static int replay_run(struct replay *r, int how)
         if (r->crc_table == NULL) {
             return -ENOMEM;
         }
-        crc_be_fill(r->crc_table);
+        jbd2_crc_be_fill(r->crc_table);
     }
     rc = scan(r);
     if (rc == -EBADMSG && how == JBD2_WIPE) {
