@@ -13423,12 +13423,13 @@ static int32_t procfs_sysattr_store(const struct procfs_file *f, char *text, uin
 }
 
 /** Whether the store of an attribute of the /sys directory `node` runs under
- * the big lock: a registered one's, which a driver gave, a radio switch's and
- * the clock's alarm. The others are words, or have a lock of their own, as the
- * table of the disks, which a disk's uevent reads. */
+ * the big lock: a radio switch's and the clock's alarm. The others are words,
+ * or have a lock of their own, as the table of the disks, which a disk's
+ * uevent reads; one a driver registered takes the big lock itself unless it
+ * is marked (`sysfs_node_store`). */
 static int sysattr_store_big(int node)
 {
-    return node == SYSFS_REG || node == SYSFS_RFKILL || node == SYSFS_RTC0;
+    return node == SYSFS_RFKILL || node == SYSFS_RTC0;
 }
 
 /**

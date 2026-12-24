@@ -992,7 +992,7 @@ void zswap_start(void)
     _ready = 1;
 
     dir = sysfs_module_params("zswap", &made);
-    attr.mode = 0644u | SYSFS_SHOW_FREE;
+    attr.mode = 0644u | SYSFS_SHOW_FREE | SYSFS_STORE_FREE;
     attr.show = param_show;
     attr.store = param_store;
     for (i = 0; dir >= 0 && i < PARAMS; i++) {

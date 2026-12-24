@@ -651,6 +651,23 @@ static int32_t show_override(void *obj, int arg, char *buf, uint32_t cap)
     return (int32_t)e.len;
 }
 
+/** Begin a write that gives a function to a driver, takes it from one or
+ * says which may have it: the lock of a bind, as Linux's holds the device's,
+ * then the big lock, which guards VFIO's records. */
+static void change_begin(void)
+{
+    pci_rescan_lock();
+    bkl_enter();
+}
+
+/** The other half of `change_begin`: `rc`. */
+static int32_t change_end(int32_t rc)
+{
+    bkl_exit();
+    pci_rescan_unlock();
+    return rc;
+}
+
 /** A write of driver_override: the name, less a newline; an empty write
  * clears it. -EINVAL for a name past 31 bytes. */
 static int32_t store_override(void *obj, int arg, const char *buf, uint32_t len)
@@ -665,9 +682,10 @@ static int32_t store_override(void *obj, int arg, const char *buf, uint32_t len)
     if (n >= sizeof(d->override)) {
         return -EINVAL;
     }
+    change_begin();
     k_memcpy(d->override, buf, n);
     d->override[n] = '\0';
-    return (int32_t)len;
+    return change_end((int32_t)len);
 }
 
 /** /sys/bus/pci/drivers/vfio-pci/bind: give the function named to
@@ -680,11 +698,12 @@ static int32_t store_bind(void *obj, int arg, const char *buf, uint32_t len)
 
     (void)obj;
     (void)arg;
-    if (d == NULL || !vfio_matches(d)) {
+    if (d == NULL) {
         return -ENODEV;
     }
-    r = vfio_bind(d);
-    return r != 0 ? r : (int32_t)len;
+    change_begin();
+    r = vfio_matches(d) ? vfio_bind(d) : -ENODEV;
+    return change_end(r != 0 ? r : (int32_t)len);
 }
 
 /** /sys/bus/pci/drivers/vfio-pci/unbind: take the function back. */
@@ -698,8 +717,9 @@ static int32_t store_unbind(void *obj, int arg, const char *buf, uint32_t len)
     if (d == NULL) {
         return -ENODEV;
     }
+    change_begin();
     r = vfio_unbind(d);
-    return r != 0 ? r : (int32_t)len;
+    return change_end(r != 0 ? r : (int32_t)len);
 }
 
 /** /sys/bus/pci/drivers_probe: give the function named, if it has no
@@ -716,15 +736,16 @@ static int32_t store_probe(void *obj, int arg, const char *buf, uint32_t len)
     if (d == NULL) {
         return -ENODEV;
     }
+    change_begin();
     if (d->bound || pci_owner(d->pci.bus, devfn_of(&d->pci)) != NULL) {
-        return (int32_t)len;
+        return change_end((int32_t)len);
     }
     if (vfio_matches(d)) {
         (void)vfio_bind(d);
     } else {
         (void)virtio_pci_bind(d->pci.bus, devfn_of(&d->pci));
     }
-    return (int32_t)len;
+    return change_end((int32_t)len);
 }
 
 /** Read up to two hexadecimal words of `buf` into `w`: their count. */
@@ -764,8 +785,9 @@ static int32_t store_new_id(void *obj, int arg, const char *buf, uint32_t len)
     if (parse_ids(buf, len, w) != 2 || w[0] > 0xFFFFu || w[1] > 0xFFFFu) {
         return -EINVAL;
     }
+    change_begin();
     if (vfio_nids == VFIO_IDS_MAX) {
-        return -ENOSPC;
+        return change_end(-ENOSPC);
     }
     vfio_ids[vfio_nids].vendor = (uint16_t)w[0];
     vfio_ids[vfio_nids].device = (uint16_t)w[1];
@@ -777,7 +799,7 @@ static int32_t store_new_id(void *obj, int arg, const char *buf, uint32_t len)
             (void)vfio_bind(d);
         }
     }
-    return (int32_t)len;
+    return change_end((int32_t)len);
 }
 
 /** remove_id: forget ids that new_id gave. -ENODEV for ids not given. */
@@ -791,13 +813,14 @@ static int32_t store_remove_id(void *obj, int arg, const char *buf, uint32_t len
     if (parse_ids(buf, len, w) != 2) {
         return -EINVAL;
     }
+    change_begin();
     for (i = 0; i < vfio_nids; i++) {
         if (vfio_ids[i].vendor == w[0] && vfio_ids[i].device == w[1]) {
             vfio_ids[i] = vfio_ids[--vfio_nids];
-            return (int32_t)len;
+            return change_end((int32_t)len);
         }
     }
-    return -ENODEV;
+    return change_end(-ENODEV);
 }
 
 /**
@@ -875,21 +898,17 @@ static int32_t store_type(void *obj, int arg, const char *buf, uint32_t len)
 
 static const struct sysfs_attr attr_type = {"type", 0644u, show_type, store_type};
 static const struct sysfs_attr attr_resv = {"reserved_regions", 0444u, show_resv, NULL};
-static const struct sysfs_attr attr_override = {"driver_override", 0644u, show_override,
-                                                store_override};
-static const struct sysfs_attr attr_bind = {"bind", 0200u, NULL, store_bind};
-static const struct sysfs_attr attr_unbind = {"unbind", 0200u, NULL, store_unbind};
-static const struct sysfs_attr attr_new_id = {"new_id", 0200u, NULL, store_new_id};
-static const struct sysfs_attr attr_remove_id = {"remove_id", 0200u, NULL, store_remove_id};
-static const struct sysfs_attr attr_probe = {"drivers_probe", 0200u, NULL, store_probe};
-
-/** The directory `name` below `parent`, made when it is not there yet. */
-static int dir_at(int parent, const char *name)
-{
-    int h = sysfs_node_child(parent, name, (int)k_strlen(name));
-
-    return h > 0 ? h : sysfs_add_dir(parent, name);
-}
+static const struct sysfs_attr attr_override = {"driver_override", 0644u | SYSFS_STORE_FREE,
+                                                show_override, store_override};
+static const struct sysfs_attr attr_bind = {"bind", 0200u | SYSFS_STORE_FREE, NULL, store_bind};
+static const struct sysfs_attr attr_unbind = {"unbind", 0200u | SYSFS_STORE_FREE, NULL,
+                                              store_unbind};
+static const struct sysfs_attr attr_new_id = {"new_id", 0200u | SYSFS_STORE_FREE, NULL,
+                                              store_new_id};
+static const struct sysfs_attr attr_remove_id = {"remove_id", 0200u | SYSFS_STORE_FREE, NULL,
+                                                 store_remove_id};
+static const struct sysfs_attr attr_probe = {"drivers_probe", 0200u | SYSFS_STORE_FREE, NULL,
+                                             store_probe};
 
 /**
  * Add VFIO's entries to /sys: /sys/kernel/iommu_groups/N with its type,
@@ -903,7 +922,7 @@ int vfio_sysfs_start(void)
     char num[12];
     int i, j, devs, pci, bus, drivers;
 
-    sys_groups = dir_at(sysfs_anchor(SYSFS_KERNEL, 0), "iommu_groups");
+    sys_groups = sysfs_dir_at(sysfs_anchor(SYSFS_KERNEL, 0), "iommu_groups");
     if (sys_groups < 0) {
         return sys_groups;
     }
@@ -931,7 +950,7 @@ int vfio_sysfs_start(void)
         }
     }
     bus = sysfs_anchor(SYSFS_BUS_PCI, 0);
-    drivers = dir_at(bus, "drivers");
+    drivers = sysfs_dir_at(bus, "drivers");
     sys_driver = drivers > 0 ? sysfs_add_dir(drivers, VFIO_DRIVER) : drivers;
     if (sys_driver < 0) {
         return sys_driver;
