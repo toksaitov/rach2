@@ -59,10 +59,9 @@ void watchdog_tick(isr_params_t *params);
 
 /**
  * Keep the hard-lockup detector going through a wait with interrupts off,
- * which takes no ticks: a sample period of a wait for the big lock counts
- * as this processor's timer, and the buddy check runs every third period of
- * any wait, so that a processor that locks up holding what the others wait
- * for is reported. Called on each turn of such a wait (`smp_service`);
+ * which takes no ticks: the buddy check runs every third sample period of the
+ * wait, so that a processor that locks up holding what the others wait for is
+ * reported. Called on each turn of such a wait (`smp_service`);
  * cheap on most.
  */
 void watchdog_wait(void);
@@ -72,7 +71,7 @@ void watchdog_wait(void);
  * would run and touch the soft-lockup timestamp. Interrupts are off. */
 void watchdog_sched(void);
 /** Run a watchdog sample due by time from an idle event, with interrupts
- * off before any wait for the big lock. */
+ * off. */
 void watchdog_event(isr_params_t *params);
 /** Return this CPU's absolute monotonic sample deadline in ns, or zero
  * while disabled. Interrupts are off; changed settings get a prompt event. */
