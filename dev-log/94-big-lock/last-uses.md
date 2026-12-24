@@ -51,7 +51,7 @@ Not forced:
 
 ## A fault that was there before
 
-**With `rach2.rescue`, an init with a second thread that ends under the kernel's own shell leaves the machine hung or in a panic,** at the first or second such end. 4c218605cc does the same. In one stopped guest processors waited for each other's threads to leave (`sched_wait_off_cpu`), and process 0 was current on a processor other than the first. The cause is not known. Two repairs did not help and were taken out: a wait for init's first thread to leave its processor, and init's threads bound to processor 0. #6960 has it, and [endsthread.c](last-uses/endsthread.c) brings it back in seconds.
+With `rach2.rescue`, an init with a second thread that ended under the kernel's own shell left the machine hung or in a panic. 4c218605cc did the same. [shell-end.md](shell-end.md) has the cause and the repair (#6960).
 
 ## To run it again
 
