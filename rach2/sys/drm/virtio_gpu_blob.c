@@ -546,7 +546,7 @@ static int32_t pages_gather(struct virtio_gpu_device *vg, struct virtio_gpu_obje
 static int32_t blob_map_pages(struct virtio_gpu_device *vg, struct virtio_gpu_object *bo)
 {
     struct pages_gather g;
-    struct virtio_map *map;
+    struct virtio_map *map = NULL;
     int32_t rc = pages_gather(vg, bo, 0, &g, &bo->host_visible, NULL);
 
     if (rc == -EREMOTEIO) {
@@ -671,7 +671,7 @@ int32_t vgpu_backing_pages(struct virtio_gpu_device *vg, struct virtio_gpu_objec
                            struct virtio_gpu_cmd **ask, uint32_t event)
 {
     struct pages_gather g;
-    struct virtio_map *map;
+    struct virtio_map *map = NULL;
     int held = 0;
     int32_t rc;
 
