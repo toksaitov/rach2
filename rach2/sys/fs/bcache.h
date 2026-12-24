@@ -33,32 +33,25 @@
  * (`bcache_share`), where Linux's hold its page by a count; it is then busy
  * to whoever would change it.
  *
- * Locks: no call needs the big lock. A sync (`bcache_sync`,
- * `bcache_sync_unflushed`, `bcache_writeback`, `bcache_sync_owned`) and a
- * reserve let a caller's big lock go for their length and take it back
- * before they return, as each of their requests' sleeps lets it go, so that
- * their walks of the dirty buffers hold up no caller of the lock. A get that
- * finds its block cached, or a clean buffer to fill, a release, a share, an
- * invalidation and the questions `bcache_cached`, `bcache_state`,
- * `bcache_copy_cached`, `bcache_ready`, `bcache_busy`,
- * `bcache_wait_unheld` and `bcache_wait_unheld_killable` take the cache's
- * spinlock for their bookkeeping. A dirty mark, a write, a sync, a
- * reserve, the writes of a shrink, the removal of a device, the release of
- * a dirty buffer that a removal or an invalidation marked to drop, and a
- * get that searches the cache for a victim, which it may write, take the
- * cache's write lock too, a mutex, which keeps the order the dirty marks
- * give and which each gives up around its requests and waits; a caller may
- * hold buffers and its own sleeping locks when it calls them. A get with
- * interrupts off takes no mutex: it fills a miss only from an empty or a
- * clean buffer. A failed write is recorded against the device's mounts
- * (`vfs_device_failed`) with the write side's lock held where the caller
- * holds it.
- * Deadlock is kept out by two checked rules: a process holds at most
- * `BCACHE_HOLD_MAX` buffers, and while it holds any it may take only a higher
- * block on the same device. A release or a dirty mark by a process that does
- * not hold the buffer is a defect too. `bcache_get`, `bcache_release` and
- * `bcache_dirty` panic on a violation, so a file system that breaks a rule
- * fails in the host test and not on a machine.
+ * Locks: every call takes its own. A get that finds its block cached, or a
+ * clean buffer to fill, a release, a share, an invalidation and the questions
+ * `bcache_cached`, `bcache_state`, `bcache_copy_cached`, `bcache_ready`,
+ * `bcache_busy`, `bcache_wait_unheld` and `bcache_wait_unheld_killable` take
+ * the cache's spinlock for their bookkeeping. A dirty mark, a write, a sync, a
+ * reserve, the writes of a shrink, the removal of a device, the release of a
+ * dirty buffer that a removal or an invalidation marked to drop, and a get that
+ * searches the cache for a victim, which it may write, take the cache's write
+ * lock too, a mutex, which keeps the order the dirty marks give and which each
+ * gives up around its requests and waits; a caller may hold buffers and its own
+ * sleeping locks when it calls them. A get with interrupts off takes no mutex:
+ * it fills a miss only from an empty or a clean buffer. A failed write is
+ * recorded against the device's mounts (`vfs_device_failed`) with the write
+ * side's lock held where the caller holds it. Deadlock is kept out by two
+ * checked rules: a process holds at most `BCACHE_HOLD_MAX` buffers, and while
+ * it holds any it may take only a higher block on the same device. A release or
+ * a dirty mark by a process that does not hold the buffer is a defect too.
+ * `bcache_get`, `bcache_release` and `bcache_dirty` panic on a violation, so a
+ * file system that breaks a rule fails in the host test and not on a machine.
  */
 
 /* Policy: the fewest buffers the cache makes room for, however small the
