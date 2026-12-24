@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """quick.py ARGUMENT ...: volmove itself with pieces of 4 MiB and short waits,
-for cuts.py.
+for cuts.py, or for rehearse.py, with SPARSE=1, as it is but for this: zeros
+that it writes to a file are left out as holes, so that a volume of the real
+size, most of it zeros, fits into memory, and the room is not asked for.
 
 LOSE_DISK=PATH:N takes the external disk away: from the N-th read or write of
 the file PATH on, each fails as those of an unplugged disk do.
 """
 
+import ctypes
 import errno
 import os
 import runpy
@@ -16,13 +19,40 @@ sys.path.insert(0, os.path.dirname(HERE))
 
 from movelib import durable, image, link  # noqa: E402
 
-image.PIECE = 4 << 20
-link.PAUSE = 0.05
-link.SILENCE = 10
+SPARSE = "SPARSE" in os.environ
+if not SPARSE:
+    image.PIECE = 4 << 20
+    link.PAUSE = 0.05
+    link.SILENCE = 10
+
+
+def write_holes(fd, at, data, write=durable.write_at, step=1 << 20):
+    """write_at, but for the zeros: a hole there reads the same."""
+    for n in range(0, len(data), step):
+        part = data[n : n + step]
+        if part.count(0) == len(part):
+            os.ftruncate(fd, max(os.fstat(fd).st_size, at + n + len(part)))
+            punch(fd, at + n, len(part))
+        else:
+            write(fd, at + n, part)
+
+
+def punch(fd, at, count):
+    """Make a hole of a file's range."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.fallocate.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_long, ctypes.c_long)
+    if libc.fallocate(fd, 3, at, count):  # FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE
+        raise OSError(ctypes.get_errno(), "fallocate")
+
+
+if SPARSE:
+    durable.write_at = write_holes
 
 from movelib import steps  # noqa: E402
 
 steps.SPARE = 1 << 20
+if SPARSE:
+    steps.need_room = lambda *_: None
 
 
 def unplug(path, after):
