@@ -166,6 +166,9 @@ musl/vpnmusl
 # Interfaces, addresses, routes and rules of a network namespace's own, a
 # TUN made in one, and interfaces moved between them.
 musl/netnsmusl
+# Raw, ICMP datagram and packet sockets, and the kernel's own echo, in a
+# network namespace beside the first.
+musl/nssockmusl
 # Datagrams of both families forwarded between two TUNs, the forwarding
 # sysctls of a namespace, and the ICMP errors of a datagram that cannot go on.
 musl/fwdmusl

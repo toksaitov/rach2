@@ -29,8 +29,8 @@
  * namespace's socket bound to the same.
  *
  * `ns-ping`: the kernel's own echo, the three operations of ping(2), is
- * ENETUNREACH in the child, to 127.0.0.1 and to ::1 alike, and is answered
- * in the first namespace.
+ * answered in the child, to 127.0.0.1 and to ::1 alike, once its `lo` is up,
+ * and in the first namespace.
  *
  * `ns-move`: RTM_NEWLINK with IFLA_NET_NS_PID moves the first namespace's
  * TUN mv0 into the child, where it is found by name and its index, and with
@@ -502,8 +502,7 @@ static int udp_inject(int fd)
 }
 
 /** Make the three operations of ping(2) to this machine, by 127.0.0.1 and
- * ::1: how many were answered, or -1 when one failed otherwise than with
- * ENETUNREACH, whose errno is left. */
+ * ::1: how many were answered. errno is left of one that failed. */
 static int pings(void)
 {
     static const int ops[] = {SC_PING, SC_PING_DATA, SC_PING6};
@@ -513,11 +512,7 @@ static int pings(void)
 
     args[2][0] = (unsigned long)&in6addr_loopback;
     for (i = 0; i < sizeof(ops) / sizeof(ops[0]); i++) {
-        if (syscall(SYS_PINGCALL, ops[i], args[i]) >= 0) {
-            n++;
-        } else if (errno != ENETUNREACH) {
-            return -1;
-        }
+        n += syscall(SYS_PINGCALL, ops[i], args[i]) >= 0;
     }
     return n;
 }
@@ -663,7 +658,10 @@ static void child(void)
              index);
     }
     wait_go();
-    tell(pings() == 0 ? 0 : "an operation of ping(2) was not ENETUNREACH in the child", index);
+    tell(set_up("lo") == 0 && pings() == 3
+             ? 0
+             : "an operation of ping(2) was not answered over the child's lo",
+         index);
     wait_go();
     child_moves();
     _exit(0);

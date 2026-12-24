@@ -77,6 +77,7 @@ musl/sandboxmusl pivot_root, whose new root is a mount's root, as the test image
 musl/ndwatchmusl router advertisements sent on the card, eth0, and a second ndwatch on it, on a link of its own
 musl/vpnmusl routing rules and routes that take the traffic of the machine by its default route, and twenty TUNs, which a running machine's own connection would cross
 musl/netnsmusl TUNs made and moved in the machine's own namespace, beside the interfaces its connection uses
+musl/nssockmusl a TUN and raw and packet sockets in the machine's own namespace, which would read what its connection carries
 musl/fwdmusl IPv6 forwarding turned on in the machine's own namespace, with routes and TUNs beside the interfaces its connection uses
 musl/vethmusl veth pairs and 10.91.0.0/24 made in the machine's own namespace, beside the interfaces its connection uses
 musl/bridgemusl a bridge, veth pairs and 10.92.0.0/24 made in the machine's own namespace, beside the interfaces its connection uses

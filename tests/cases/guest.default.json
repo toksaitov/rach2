@@ -6227,7 +6227,7 @@
         {"assertion_id": "ns-addr", "checks": "The child gives vpn0 10.77.0.1/24 and sets it up; its address dump has the address and the first namespace's does not.", "source": "program"},
         {"assertion_id": "ns-route", "checks": "The child's routes to 10.78.0.0/16 in its main table and 10.79.0.0/16 in table 52, with a rule of priority 100 to table 52, take vpn0 in ip route get, and ip rule lists the rule between Linux's three; the first namespace has neither route nor rule.", "source": "program"},
         {"assertion_id": "ns-deliver", "checks": "A UDP datagram to 10.77.0.1 written into vpn0 reaches the child's socket bound to any address at its port, and not the first namespace's socket bound to the same.", "source": "program"},
-        {"assertion_id": "ns-ping", "checks": "The three operations of ping(2) to this machine are ENETUNREACH in the child's namespace and are answered in the first.", "source": "program"},
+        {"assertion_id": "ns-ping", "checks": "The three operations of ping(2) to this machine are answered in the child's namespace, once its lo is up, and in the first.", "source": "program"},
         {"assertion_id": "ns-move", "checks": "RTM_NEWLINK with IFLA_NET_NS_PID moves the TUN mv0 into the child, where it keeps its index, and IFLA_NET_NS_FD of the first namespace moves it back; moving lo is EINVAL.", "source": "program"},
         {"assertion_id": "ns-gone", "checks": "When the child ends, mv1, moved into its namespace, and gone0, made there with TUNSETPERSIST, are removed; mv1's descriptor reads EBADFD and the first namespace makes an mv1 again.", "source": "program"}
       ],
@@ -6244,6 +6244,39 @@
       ],
       "timing": [],
       "native": {"plan": "none", "class": "network", "reason": "the probe makes TUNs in the machine's own namespace and moves them, beside the interfaces a running machine's connection uses"}
+    },
+    {
+      "case_id": "guest.default.nssockmusl",
+      "behavior": "A raw, ICMP datagram or packet socket, and the kernel's own echo, sends and receives by the interfaces of its network namespace alone, IPv4 and IPv6, whichever namespace the process that uses it is in.",
+      "units": ["default", "musl/nssockmusl"],
+      "domain": "guest",
+      "architectures": ["i686", "x86_64"],
+      "workload": {"arguments": [], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "c", "tools": [], "features": {}, "qemu": {"kernel": "kernel", "initrd": "test-image", "disks": [], "cpu": "max", "processors": 1, "memory_bytes": 268435456, "firmware": "direct", "devices": ["virtio-net-pci"], "boot_options": []}},
+      "execution": {"program": "nssockmusl", "stdin": null, "role": "ordinary", "privileges": "root for the network namespace, the TUNs and the TAP, and the raw and packet sockets", "isolation": [], "children": "reaped", "cleanup": "the probe's TUNs, TAP and sockets close with it, and its namespace ends with it"},
+      "assertions": [
+        {"assertion_id": "nss-send", "checks": "A raw and an ICMP datagram socket of each family, made in a second namespace, sends an echo request by sendto, sendmsg and once bound, and an ICMP datagram one by write, writev and send once connected; each leaves by that namespace's TUN once and none by the first's, which has the same addresses.", "source": "program"},
+        {"assertion_id": "nss-held", "checks": "The same holds with the process in the first namespace, and the first namespace's sockets used from the second send by the first's TUN alone.", "source": "program"},
+        {"assertion_id": "nss-name", "checks": "A socket of the second namespace cannot bind an address of the first's, connect by its route, or name its interface by SO_BINDTODEVICE, IP_PKTINFO or an index, and names its own from either namespace.", "source": "program"},
+        {"assertion_id": "nss-recv", "checks": "An echo reply of each family written into one namespace's TUN reaches that namespace's raw and ICMP datagram sockets once each and none of the other's, though both hold the same identifiers.", "source": "program"},
+        {"assertion_id": "nss-near", "checks": "An echo request to a neighbour on the second namespace's TAP asks for it there, by ARP and by a neighbour solicitation, and leaves by the TAP once it has answered.", "source": "program"},
+        {"assertion_id": "nss-packet", "checks": "A packet socket of the second namespace binds to and sends by its TAP in every way, sends by its namespace's first interface when it names none, and cannot name the first namespace's TUN; a frame reaches only the packet sockets of the namespace it came in, and /proc/net/packet lists only the reader's.", "source": "program"},
+        {"assertion_id": "nss-ping", "checks": "The operations of ping(2) are answered over the second namespace's lo; in each namespace a ping leaves by that one's TUN alone, is not ended by a matching reply in the other, and is ended by one in its own.", "source": "program"},
+        {"assertion_id": "nss-rights", "checks": "A user without capabilities opens an ICMP datagram socket and gets EPERM for a raw or packet one, also in a user namespace of its own; in a network namespace that one owns it opens each and pings over lo.", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 300000000, "ceiling_us": 900000000}, "gap": {"floor_us": 1000000, "initial_us": 120000000, "ceiling_us": 600000000}, "stages": {"boot": {"floor_us": 1000000, "initial_us": 60000000, "ceiling_us": 300000000}}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 1000, "memory_bytes": 402653184, "disk_bytes": 0, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nssockmusl", "node": "tests/musl/nssockmusl", "per_architecture": true},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "etude-guest", "node": "tools/etude/guest/etude-guest", "per_architecture": true},
+        {"name": "test-image", "node": "images/test.krffs", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "none", "class": "network", "reason": "the probe makes a TUN and raw and packet sockets in the machine's own namespace, which would read what a running machine's connection carries"}
     },
     {
       "case_id": "guest.default.fwdmusl",
