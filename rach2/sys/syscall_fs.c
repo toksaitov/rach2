@@ -509,9 +509,7 @@ static int fd_close_locks(const fd_entry_t *e, int installed)
         rc = fd_close_flush(e);
     }
     if (e->ops == &mq_ops) {
-        bkl_enter();
         mq_flush(e);
-        bkl_exit();
     }
     if (!locks)
         return rc;

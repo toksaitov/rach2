@@ -4317,19 +4317,38 @@ static void syscall_sched_unlock(void)
 }
 
 /**
- * Mark the calls on System V's objects to run without the big lock, native
- * and i386, ipc(2) among them. Linux's run under `ids->rwsem` to make and
- * remove an object and under the object's own lock to use one (ipc/util.c):
- * the tables have a mutex and each object a lock (ipc/sysv.c), and a segment
- * is mapped and unmapped under its space's lock, as mmap and munmap map a
- * file.
+ * Mark the calls on System V's objects and on POSIX message queues to run
+ * without the big lock, native and i386, ipc(2) among them. Linux's run under
+ * `ids->rwsem` to make and remove an object and under the object's own lock to
+ * use one (ipc/util.c): the tables have a mutex and each object a lock
+ * (ipc/sysv.c), and a segment is mapped and unmapped under its space's lock, as
+ * mmap and munmap map a file. A POSIX queue has a lock of its own, and mq_open
+ * and mq_unlink take the lock of the queues' directory (ipc/mqueue.c).
  */
 static void syscall_ipc_unlock(void)
 {
     static syscall_fn_t const calls[] = {
-        sys_ipc,    sys_semget, sys_semop,  sys_semctl, sys_semtimedop_time64,
-        sys_shmget, sys_shmctl, sys_shmat,  sys_shmdt,  sys_msgget,
-        sys_msgsnd, sys_msgrcv, sys_msgctl,
+        sys_ipc,
+        sys_semget,
+        sys_semop,
+        sys_semctl,
+        sys_semtimedop_time64,
+        sys_shmget,
+        sys_shmctl,
+        sys_shmat,
+        sys_shmdt,
+        sys_msgget,
+        sys_msgsnd,
+        sys_msgrcv,
+        sys_msgctl,
+        sys_mq_open,
+        sys_mq_unlink,
+        sys_mq_timedsend,
+        sys_mq_timedreceive,
+        sys_mq_timedsend_time64,
+        sys_mq_timedreceive_time64,
+        sys_mq_notify,
+        sys_mq_getsetattr,
     };
     uint32_t i;
 
