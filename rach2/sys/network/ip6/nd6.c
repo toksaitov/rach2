@@ -461,17 +461,20 @@ static int accepts_ra(const struct nd6_if *ni)
 
 int nd6_conf_get(int which, int key, int32_t *value)
 {
-    struct nd6_conf *c = conf_of(which);
+    const struct nd6_conf *c;
+    uint32_t lock;
 
     if (key < 0 || key >= ND6_CONF_KEYS) {
         return -EINVAL;
     }
-    if (!c) {
-        return -ENODEV;
+    lock = net_enter();
+    c = conf_of(which);
+    if (c) {
+        *value = which >= 1 && key == ND6_MTU ? (int32_t)nd6_link_mtu(netdev_seen_by_index(which))
+                                              : c->v[key];
     }
-    *value = which >= 1 && key == ND6_MTU ? (int32_t)nd6_link_mtu(netdev_seen_by_index(which))
-                                          : c->v[key];
-    return 0;
+    net_unlock(lock);
+    return c ? 0 : -ENODEV;
 }
 
 /** Whether `value` is out of the range Linux's handler of `key` takes, for
@@ -552,10 +555,9 @@ static void if_set(struct netdev *nd, int key, int32_t value)
     nd6_by_count(0);
 }
 
-/** `forwarding` and `disable_ipv6` of `all` are written to every interface
- * of the caller's network namespace and to its `default`, as Linux writes
- * them. */
-int nd6_conf_set(int which, int key, int32_t value)
+/** `nd6_conf_set` for a key there is, with the configuration's lock held, which
+ * keeps the interface and the settings `which` names. */
+static int conf_set(int which, int key, int32_t value)
 {
     const struct netns *here = net_ns_here();
     struct nd6_conf *c = conf_of(which);
@@ -563,9 +565,6 @@ int nd6_conf_set(int which, int key, int32_t value)
     uint32_t lock;
     int i;
 
-    if (key < 0 || key >= ND6_CONF_KEYS) {
-        return -EINVAL;
-    }
     if (!c) {
         return -ENODEV;
     }
@@ -599,39 +598,59 @@ int nd6_conf_set(int which, int key, int32_t value)
     return 0;
 }
 
+/** `forwarding` and `disable_ipv6` of `all` are written to every interface
+ * of the caller's network namespace and to its `default`, as Linux writes
+ * them. */
+int nd6_conf_set(int which, int key, int32_t value)
+{
+    int rc;
+
+    if (key < 0 || key >= ND6_CONF_KEYS) {
+        return -EINVAL;
+    }
+    net_config_lock();
+    rc = conf_set(which, key, value);
+    net_config_unlock();
+    return rc;
+}
+
 int nd6_secret_set(int which, const uint8_t *secret)
 {
-    struct nd6_conf *c = conf_of(which);
+    struct nd6_conf *c;
     uint32_t lock;
 
     if (which == ND6_CONF_ALL) {
         return -EIO;
     }
-    if (!c) {
-        return -ENODEV;
-    }
     lock = net_lock();
-    k_memcpy(c->secret, secret, sizeof(c->secret));
-    c->secret_set = 1;
+    c = conf_of(which);
+    if (c) {
+        k_memcpy(c->secret, secret, sizeof(c->secret));
+        c->secret_set = 1;
+    }
     net_unlock(lock);
-    return 0;
+    return c ? 0 : -ENODEV;
 }
 
 int nd6_secret_get(int which, uint8_t *out)
 {
-    struct nd6_conf *c = conf_of(which);
+    const struct nd6_conf *c;
+    uint32_t lock;
+    int rc = -ENODEV;
 
     if (which == ND6_CONF_ALL) {
         return -EIO;
     }
-    if (!c) {
-        return -ENODEV;
+    lock = net_enter();
+    c = conf_of(which);
+    if (c && c->secret_set) {
+        k_memcpy(out, c->secret, sizeof(c->secret));
+        rc = 0;
+    } else if (c) {
+        rc = -EIO;
     }
-    if (!c->secret_set) {
-        return -EIO;
-    }
-    k_memcpy(out, c->secret, sizeof(c->secret));
-    return 0;
+    net_unlock(lock);
+    return rc;
 }
 
 /* ---- The interface's link values ---- */

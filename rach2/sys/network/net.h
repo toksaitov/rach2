@@ -43,22 +43,27 @@
  * the big lock (../proc/smp.h).
  *
  * What only calls change, the interfaces, addresses, routes and rules among it,
- * they change under the big lock and inside a `net_lock` bracket both, so a
- * reader needs the big lock or a bracket of either kind. What an arrival
- * changes, any reader reads inside a bracket.
+ * they change under the configuration's lock (`net_config_lock`), Linux's
+ * `rtnl_mutex`, and inside a `net_lock` bracket both, so a reader needs that
+ * lock or a bracket of either kind. Whoever has the lock may sleep, and finds
+ * an interface it looked up there until it lets go. What an arrival or a timer
+ * changes too, the addresses and routes of a router's advertisement and the
+ * ends of lifetimes, any reader reads inside a bracket. Whoever must sleep
+ * with an interface and does not want the lock holds the interface by a count
+ * (`netdev_hold`), which its end waits for.
  *
  * All that lies behind a card, the neighbours and the datagrams held for them,
  * the frame being built and the driver's transmit, is for one processor at a
  * time: whoever has the stack to itself, or in `net_enter` whoever has
  * `net_link_lock`. A datagram takes it on its way out to a card.
  *
- * The order of the locks is the big lock, the bracket, a TCP socket's
- * spinlock, `net_link_lock` and then the locks of the tables, of the queues and
- * of the cards. Nobody waits for the big lock, sleeps or copies from or to user
- * memory inside a bracket. Brackets nest on a processor, and most drivers'
- * transmits take one around their descriptors as well. The RTL8168 serializes
- * its descriptors with its own lock, and its deferred poll enters a bracket
- * only around the input of a batch.
+ * The order of the locks is the big lock, the configuration's, the wireless
+ * stations', the bracket, a TCP socket's spinlock, `net_link_lock` and then the
+ * locks of the tables, of the queues and of the cards. Nobody waits for the big
+ * lock, sleeps or copies from or to user memory inside a bracket. Brackets nest
+ * on a processor, and most drivers' transmits take one around their descriptors
+ * as well. The RTL8168 serializes its descriptors with its own lock, and its
+ * deferred poll enters a bracket only around the input of a batch.
  */
 
 /* The address, mask and gateway the first interface takes when the boot
@@ -230,6 +235,32 @@ const char *net_error(void);
  * configuration, then netconsole's state. Called once, at boot, after
  * `init_network` returned 1. */
 void net_print_info(void);
+
+/**
+ * Take the lock of the network's configuration, as Linux's `rtnl_lock`: of the
+ * interfaces' coming and going, their names, namespaces, ports and flags, and
+ * of the addresses, routes, neighbours and rules that a call changes. It
+ * sleeps until the lock is free. The caller is outside every bracket, has no
+ * station's lock (`wlan_lock`), holds no interface by a count, and does not
+ * have the lock already; it copies nothing from or to user memory before it
+ * lets go, since a fault may wait for a program that waits for the lock.
+ */
+void net_config_lock(void);
+
+/** `net_config_lock` if the lock is free: 1, or 0 at once. For the radios'
+ * worker, which whoever has the lock may be waiting for. */
+int net_config_trylock(void);
+
+/** Give the lock back. */
+void net_config_unlock(void);
+
+/** Report, in the lock checker's kernel, a caller without the lock of the
+ * configuration. */
+#ifdef RACH2_LOCKDEP
+void net_assert_config(void);
+#else
+#define net_assert_config() ((void)0)
+#endif
 
 /**
  * Enter a bracket in which this processor has the stack to itself, with

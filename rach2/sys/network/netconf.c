@@ -684,7 +684,7 @@ int netconf4_conf_get(int which, int key, int32_t *value)
     if (key < 0 || key >= NETCONF4_CONF_KEYS) {
         return -EINVAL;
     }
-    lock = net_lock();
+    lock = net_enter();
     c = conf4_which(which);
     if (c) {
         *value = c->v[key];
@@ -711,10 +711,12 @@ int netconf4_conf_set(int which, int key, int32_t value)
     if (key < 0 || key >= NETCONF4_CONF_KEYS) {
         return -EINVAL;
     }
+    net_config_lock();
     lock = net_lock();
     c = conf4_which(which);
     if (!c) {
         net_unlock(lock);
+        net_config_unlock();
         return -ENODEV;
     }
     old = c->v[key];
@@ -740,6 +742,7 @@ int netconf4_conf_set(int which, int key, int32_t value)
         }
     }
     net_unlock(lock);
+    net_config_unlock();
     return 0;
 }
 
@@ -926,6 +929,8 @@ int netconf_add_address(struct netdev *nd, uint32_t ip, uint32_t mask, const uin
     uint32_t flags;
     struct addr4_routes opts = {0};
     int rc;
+
+    net_assert_config();
     if (!ip || !mask_ok(mask))
         return -EINVAL;
     flags = net_lock();
@@ -1020,6 +1025,8 @@ int netconf_set_address(struct netdev *nd, uint32_t ip, uint32_t mask)
     uint32_t lock;
     struct addr4_routes opts;
     int rc = 0;
+
+    net_assert_config();
     if (!nd)
         return -ENODEV;
     if ((ip >> 28) == 14 || !mask_ok(mask))
@@ -1050,6 +1057,8 @@ int netconf_set_netmask(struct netdev *nd, uint32_t mask)
 {
     uint32_t lock, brd;
     int rc = 0;
+
+    net_assert_config();
     if (!nd)
         return -ENODEV;
     lock = net_lock();
@@ -1075,6 +1084,7 @@ int netconf_set_peer(struct netdev *nd, uint32_t peer)
     uint32_t flags = net_lock();
     int rc = 0;
 
+    net_assert_config();
     if (nd->ip == 0) {
         rc = -EADDRNOTAVAIL;
     } else if ((peer >> 28) == 14) {
@@ -1092,6 +1102,8 @@ int netconf_set_broadcast(struct netdev *nd, uint32_t addr)
 {
     uint32_t flags = net_lock();
     int rc = 0;
+
+    net_assert_config();
     if (!nd->ip) {
         net_unlock(flags);
         return -EADDRNOTAVAIL;
@@ -1112,6 +1124,7 @@ int netconf_set_gateway(struct netdev *nd, uint32_t gw)
     uint32_t flags;
     int rc = 0;
 
+    net_assert_config();
     if (!nd) {
         return -ENODEV;
     }
@@ -1294,6 +1307,7 @@ int netconf_set_up(struct netdev *nd, int up)
     int was = nd->up, rc;
     uint32_t flags;
 
+    net_assert_config();
     up = up ? 1 : 0;
     if (up != was && nd->ops && nd->ops->set_up) {
         rc = nd->ops->set_up(nd->dev, up);

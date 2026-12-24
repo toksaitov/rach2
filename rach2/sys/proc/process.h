@@ -1100,6 +1100,10 @@ struct process {
      * WAKE_LIST_END, and NULL on none (`sched_wake_list_add`), Linux's
      * `wake_q`. */
     struct process *volatile wake_next;
+    /* The network namespace lent to the thread for a call (`net_ns_lend`,
+     * network/driver/netdev.h), or NULL: a netlink socket's, while the thread
+     * writes a request on it. Its own to read and change. */
+    struct netns *net_lent;
 #ifdef RACH2_LOCKDEP
     /* The sleeping locks this thread holds, which it keeps across its
      * sleeps, for the lock-order checker (lib/lockdep.c); its spinlocks are

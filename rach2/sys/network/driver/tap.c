@@ -356,7 +356,8 @@ static int tap_link(void *dev, struct netdev_link *out)
 
 static const struct netdev_ops tap_ops = {"tap", 0, tap_tx, 0, tap_link, 0, 0, 0, 0};
 
-/** The interface of that name among this file's, or NULL. */
+/** The interface of that name among this file's, or NULL. Under the
+ * configuration's lock. */
 static struct tap *tap_named(const char *name)
 {
     struct netdev *nd = netdev_by_name(name);
@@ -371,9 +372,9 @@ static struct tap *tap_named(const char *name)
  * cannot give, or `netdev_register`'s error, -ENOSPC once the stack has as
  * many interfaces as it takes. A record keeps its ring once an interface is
  * registered with it, and gives back a ring, or a new record, it made for a
- * registration that failed. It does not sleep, since the heap takes a
- * spinlock and waits for nothing. The interface starts down with no owner
- * or group; a TAP has a random station address with the locally
+ * registration that failed. The caller has the configuration's lock, which
+ * guards the list of records and `used`. The interface starts down with no
+ * owner or group; a TAP has a random station address with the locally
  * administered bit, as Linux gives one, and a TUN, an interface of IP
  * datagrams (`l3`), none.
  */
@@ -444,7 +445,7 @@ static struct tap *tap_make(const char *name, uint16_t type, int32_t *err)
 /**
  * Withdraw the interface of `t` from the stack (`netdev_withdraw`), as the
  * radio layer withdraws its interface (wireless/wiphy.c), and free the
- * record for the next TUNSETIFF.
+ * record for the next TUNSETIFF, which finds nobody holding the interface.
  */
 static void tap_remove(struct tap *t)
 {
@@ -565,6 +566,49 @@ static int32_t tap_pick_name(const char *name, const char *dflt, char *out)
 }
 
 /**
+ * Find or make the interface the `ifreq` `ifr` names, with the flags `flags`,
+ * for an open that has none: the record in `*tp` and 0, or the error
+ * `tap_set_iff` gives. The caller has the configuration's lock, so that the
+ * interface found, or the name found free, is still so when it is attached.
+ */
+static int32_t tap_iff_find(const uint8_t *ifr, uint16_t flags, struct tap **tp)
+{
+    char name[TAP_IFNAME];
+    uint16_t type;
+    int32_t err;
+
+    if (netdev_by_name((const char *)ifr)) {
+        if (flags & TAP_IFF_TUN_EXCL) {
+            return -EBUSY;
+        }
+        *tp = tap_named((const char *)ifr);
+        if (!*tp || !(flags & (*tp)->flags & (TAP_IFF_TUN | TAP_IFF_TAP))) {
+            return -EINVAL;
+        }
+        if (tap_not_capable(*tp)) {
+            return -EPERM;
+        }
+        if (!tap_flags_ok(flags)) {
+            return -EINVAL;
+        }
+        return (*tp)->attached ? -EBUSY : 0;
+    }
+    if (!net_admin()) {
+        return -EPERM;
+    }
+    type = (flags & TAP_IFF_TUN) ? TAP_IFF_TUN : (flags & TAP_IFF_TAP) ? TAP_IFF_TAP : 0;
+    if (!type || !tap_flags_ok(flags)) {
+        return -EINVAL;
+    }
+    err = tap_pick_name((const char *)ifr, type == TAP_IFF_TUN ? "tun%d" : "tap%d", name);
+    if (err != 0) {
+        return err;
+    }
+    *tp = tap_make(name, type, &err);
+    return *tp ? 0 : err;
+}
+
+/**
  * TUNSETIFF: give the descriptor `e` the interface the `ifreq` at `arg`
  * names, as Linux's tun_set_iff, and write its name back, with the flags as
  * the caller gave them. An interface of that name is attached when it is a
@@ -583,20 +627,20 @@ static int32_t tap_pick_name(const char *name, const char *dflt, char *out)
  * `tap_pick_name` refuses; -EINVAL for IFF_MULTI_QUEUE, which this device
  * does not offer; else `tap_make`'s error.
  *
- * The request is copied in first, since the copy may sleep and let
- * another call on a descriptor of the same open run; from the checks to
- * the record's interface nothing sleeps. A record and its ring are made
- * only for a request that passed them, so a refused one takes no memory.
+ * All but the copies is done under the configuration's lock, as Linux's
+ * __tun_chr_ioctl does it under its rtnl_lock, so that two calls, on
+ * descriptors of one open or for one name, come one after the other. A record
+ * and its ring are made only for a request that passed the checks, so a
+ * refused one takes no memory.
  */
 static int32_t tap_set_iff(fd_entry_t *e, uintptr_t arg)
 {
     uint8_t ifr[TAP_IFR_MAX];
-    char name[TAP_IFNAME];
-    struct netdev *nd;
-    struct tap *t;
-    uint16_t flags, type;
+    struct tap_file *file = (struct tap_file *)e->priv;
+    struct tap *t = 0;
+    uint16_t flags;
     uint32_t irq, size = tap_ifr_size();
-    int32_t err;
+    int32_t rc;
 
     k_memset(ifr, 0, sizeof(ifr));
     if (copy_from_user(ifr, (const void __user *)arg, size) != 0) {
@@ -604,56 +648,23 @@ static int32_t tap_set_iff(fd_entry_t *e, uintptr_t arg)
     }
     k_memcpy(&flags, ifr + TAP_IFNAME, 2);
     ifr[TAP_IFNAME - 1] = 0;
-    if (e->priv && ((const struct tap_file *)e->priv)->t) {
-        return -EEXIST;
+    net_config_lock();
+    rc = file && file->t ? -EEXIST : tap_iff_find(ifr, flags, &t);
+    if (rc == 0) {
+        irq = spin_lock_irqsave(&tap_lock);
+        t->head = 0;
+        t->count = 0;
+        t->attached = 1;
+        t->flags = (uint16_t)((t->flags & (TAP_IFF_TUN | TAP_IFF_TAP)) | (flags & TAP_KEPT));
+        spin_unlock_irqrestore(&tap_lock, irq);
+        netdev_carrier_changed(&t->nd);
+        file->t = t;
+        klog(KLOG_INFO, "tap", "%s: attached", t->nd.name);
+        k_memset(ifr, 0, TAP_IFNAME);
+        k_strncpy((char *)ifr, t->nd.name, TAP_IFNAME - 1);
     }
-    nd = netdev_by_name((const char *)ifr);
-    if (nd) {
-        if (flags & TAP_IFF_TUN_EXCL) {
-            return -EBUSY;
-        }
-        t = tap_named((const char *)ifr);
-        if (!t || !(flags & t->flags & (TAP_IFF_TUN | TAP_IFF_TAP))) {
-            return -EINVAL;
-        }
-        if (tap_not_capable(t)) {
-            return -EPERM;
-        }
-        if (!tap_flags_ok(flags)) {
-            return -EINVAL;
-        }
-        if (t->attached) {
-            return -EBUSY;
-        }
-    } else {
-        if (!net_admin()) {
-            return -EPERM;
-        }
-        type = (flags & TAP_IFF_TUN) ? TAP_IFF_TUN : (flags & TAP_IFF_TAP) ? TAP_IFF_TAP : 0;
-        if (!type || !tap_flags_ok(flags)) {
-            return -EINVAL;
-        }
-        err = tap_pick_name((const char *)ifr, type == TAP_IFF_TUN ? "tun%d" : "tap%d", name);
-        if (err != 0) {
-            return err;
-        }
-        t = tap_make(name, type, &err);
-        if (!t) {
-            return err;
-        }
-    }
-    irq = spin_lock_irqsave(&tap_lock);
-    t->head = 0;
-    t->count = 0;
-    t->attached = 1;
-    t->flags = (uint16_t)((t->flags & (TAP_IFF_TUN | TAP_IFF_TAP)) | (flags & TAP_KEPT));
-    spin_unlock_irqrestore(&tap_lock, irq);
-    netdev_carrier_changed(&t->nd);
-    ((struct tap_file *)e->priv)->t = t;
-    klog(KLOG_INFO, "tap", "%s: attached", t->nd.name);
-    k_memset(ifr, 0, TAP_IFNAME);
-    k_strncpy((char *)ifr, t->nd.name, TAP_IFNAME - 1);
-    return copy_to_user((void __user *)arg, ifr, size) != 0 ? -EFAULT : 0;
+    net_config_unlock();
+    return rc != 0 ? rc : copy_to_user((void __user *)arg, ifr, size) != 0 ? -EFAULT : 0;
 }
 
 /** The wait condition of a read: a frame is queued, or the interface left
@@ -1372,7 +1383,8 @@ static int32_t tap_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
  * the interface, if TUNSETIFF gave it one, loses its carrier
  * and its queued frames, a reader that waits is woken, and unless
  * TUNSETPERSIST keeps it the interface is withdrawn. A record whose
- * namespace ended is free for the next TUNSETIFF.
+ * namespace ended is free for the next TUNSETIFF. Under the configuration's
+ * lock, as the end of the namespace is, so that one of the two withdraws it.
  */
 static void tap_close(fd_entry_t *e)
 {
@@ -1385,9 +1397,11 @@ static void tap_close(fd_entry_t *e)
     if (!t) {
         return;
     }
+    net_config_lock();
     if (t->gone) {
         t->gone = 0;
         t->used = 0;
+        net_config_unlock();
         return;
     }
     flags = spin_lock_irqsave(&tap_lock);
@@ -1405,6 +1419,7 @@ static void tap_close(fd_entry_t *e)
     if (!t->persist) {
         tap_remove(t);
     }
+    net_config_unlock();
 }
 
 void tap_ns_gone(const struct netns *ns)

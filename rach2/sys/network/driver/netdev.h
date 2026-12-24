@@ -122,15 +122,15 @@ struct netdev_counters {
  *
  * `counters` fills `*out` with what the card counts and returns 1, or
  * returns 0 when the card did not answer. A driver whose card keeps no
- * such counts leaves it NULL.
+ * such counts leaves it NULL. The caller holds the interface (`netdev_hold`),
+ * is in process context outside every bracket, and may be one of several.
  *
  * `set_up` is told that the interface is being brought up (`up` nonzero) or
- * down, before `nd->up` changes, in process context without `net_lock`; it may
- * sleep. It returns 0, or a negative errno that refuses the change and leaves
- * the interface as it was: -ENODEV when the device was removed while it slept,
- * after which nothing of `nd` may be touched. A card that runs from `init` to
- * `stop` whatever the interface's flags leaves it NULL; a radio starts here,
- * and leaves its network and stops here on the way down.
+ * down, before `nd->up` changes, in process context with the configuration's
+ * lock and without `net_lock`; it may sleep. It returns 0, or a negative errno
+ * that refuses the change and leaves the interface as it was. A card that runs
+ * from `init` to `stop` whatever the interface's flags leaves it NULL; a radio
+ * starts here, and leaves its network and stops here on the way down.
  */
 struct netdev_ops {
     const char *name;
@@ -391,6 +391,9 @@ struct netdev {
      * which a bridge then keeps instead of taking its ports'. A program's
      * MTU comes through `netdev_set_mtu`, which sets `mtu_set`. */
     uint8_t mac_set, mtu_set;
+
+    /* The holds on the interface (`netdev_hold`), an atomic word. */
+    volatile unsigned int holds;
 };
 
 /*
@@ -431,8 +434,8 @@ struct netdev_fdb_row {
  * A kind of link that `ip link add NAME type KIND` makes: a RTM_NEWLINK with
  * NLM_F_CREATE whose IFLA_LINKINFO names the kind in IFLA_INFO_KIND, as
  * Linux's rtnl_link_ops, "veth" and "bridge" among them. The operations run
- * in process context with the caller's privilege checked and net_lock not
- * held, but for `port_rx` and `peer`.
+ * in process context with the caller's privilege checked, the configuration's
+ * lock held and net_lock not, but for `port_rx` and `peer`.
  */
 struct netdev_link_kind {
     const char *kind; /* the IFLA_INFO_KIND string */
@@ -474,7 +477,7 @@ struct netdev_link_kind {
  * address, or a random one with the locally administered bit, as Linux's
  * eth_hw_addr_random gives; then register it (`netdev_register`), down.
  * Returns 0, -EINVAL for a name not a name, -EEXIST for one its namespace
- * has, or `netdev_register`'s error. The caller holds no lock.
+ * has, or `netdev_register`'s error. Called as `netdev_register`.
  */
 int netdev_link_register(struct netdev *nd, const struct netdev_link_kind *kind,
                          const struct netdev_link_args *a);
@@ -490,7 +493,7 @@ int netdev_link_args_up(const struct netdev_link_args *a);
  * another bridge leaves that first. Returns 0; -EOPNOTSUPP for a `master`
  * whose kind takes no ports; -ELOOP for `port` the bridge itself or a
  * bridge; -EINVAL for `lo`, an interface of IP datagrams or one of another
- * namespace; or the kind's error. The caller holds no lock.
+ * namespace; or the kind's error. The caller has the configuration's lock.
  */
 int netdev_set_master(struct netdev *port, struct netdev *master);
 
@@ -553,7 +556,8 @@ int netdev_mtu_ok(const struct netdev *nd, uint32_t mtu);
  * TCP offers and sends segments that fit it. The MTU is the program's
  * (`mtu_set`), and a bridge `nd` is a port of hears of it
  * (`netdev_port_changed`). Takes `net_lock`, so that a frame on its way sees
- * one MTU. Returns 0, or -EINVAL for an MTU out of range.
+ * one MTU. Returns 0, or -EINVAL for an MTU out of range. The caller has the
+ * configuration's lock.
  */
 int netdev_set_mtu(struct netdev *nd, uint32_t mtu);
 
@@ -575,9 +579,9 @@ const struct netns *net_ns_here(void);
  * Lend the network namespace `ns` to the caller until `net_ns_return`, so
  * that what it does meanwhile, `net_ns_here`, `net_ns_seen` and `net_admin`
  * among it, is done in `ns`, as Linux answers a netlink request in its
- * socket's namespace whatever the writer's. Returns 1 when lent, 0 when the
- * caller acts in `ns` already or has no process and nothing was lent, or
- * -EBUSY while sixteen processes each hold one (netif.c).
+ * socket's namespace whatever the writer's. Returns 1 when lent, or 0 when the
+ * caller acts in `ns` already or has no process and nothing was lent. The loan
+ * is in the thread's own record and takes no reference, which the socket has.
  */
 int net_ns_lend(struct netns *ns);
 
@@ -663,6 +667,11 @@ void netdev_stats_read(const struct netdev *nd, struct netdev_stats *out);
  * (`netdev_by_name_in`), or NULL. */
 struct netdev *netdev_by_name(const char *name);
 
+/** Copy the name of `nd` to `out`, whole though a rename comes between. The
+ * caller keeps the interface: by a hold, a bracket, the configuration's lock or
+ * a lock its end waits for. */
+void netdev_name_copy(const struct netdev *nd, char out[NETDEV_NAME_SIZE]);
+
 /** The interface of that name in the network namespace `ns`, NULL for the
  * first, its `lo` among them, or NULL. Names are unique within a
  * namespace, and two namespaces may each have an `eth0`. */
@@ -674,7 +683,9 @@ struct netdev *netdev_by_name_in(const struct netns *ns, const char *name);
  * namespace, as Linux's rtnl_link_get_net finds the target of a move: 0
  * with `*to` set, NULL for the first; -ESRCH for no such process, -EBADF for
  * no such descriptor, -EINVAL for a descriptor open on something else, or
- * -EPERM for a caller without CAP_NET_ADMIN over the namespace.
+ * -EPERM for a caller without CAP_NET_ADMIN over the namespace. The caller has
+ * the configuration's lock, and `*to` is good until it lets go, since the end
+ * of a namespace takes that lock (`netdev_ns_gone`); no reference is given.
  */
 int net_ns_named(int by_fd, uint32_t id, const struct netns **to);
 
@@ -685,7 +696,7 @@ int net_ns_named(int by_fd, uint32_t id, const struct netns **to);
  * belongs to `to` alone, under the index it has. 0, or -EINVAL for a `lo` or
  * an interface marked `ns_local`, which stays, -EEXIST when `to` has an
  * interface of its name, or 0 at once when it is there already. The caller
- * holds no lock.
+ * has the configuration's lock and a reference to `to`.
  */
 int netdev_move(struct netdev *nd, const struct netns *to);
 
@@ -700,7 +711,9 @@ int netdev_move_ok(const struct netdev *nd, const struct netns *to);
  * otherwise, a card under a name of `netdev_name_eth`'s when the first has
  * its own; the routes, rules and IPv4 and IPv6 settings of the namespace go
  * with it (`netdev_route_ns_gone`, `net_rule_ns_gone`, `netconf_ns_gone`,
- * `nd6_ns_gone`). Called from `net_ns_gone`.
+ * `nd6_ns_gone`). Nobody holds one of its interfaces or its `lo` when this
+ * returns. Called from `net_ns_gone`, in process context with no lock of the
+ * network's; takes the configuration's lock.
  */
 void netdev_ns_gone(const struct netns *ns);
 
@@ -1114,8 +1127,9 @@ int netdev_running(const struct netdev *nd);
  * down and keeps its name and index. Its addresses and routes are removed.
  * It drops frames and refuses a request to bring it up. The driver stops
  * the card and releases the PCI function. Return zero on success or
- * -ENODEV for an absent, released or unstoppable card. Called under the
- * big kernel lock with interrupts on. Waits for the card to drain.
+ * -ENODEV for an absent, released or unstoppable card. The caller has the
+ * configuration's lock. Waits for whoever holds the interface, who may be
+ * asking the card, and for the card to drain.
  */
 int netdev_release(struct netdev *nd);
 
@@ -1144,6 +1158,28 @@ void netdev_sys_start(void);
  * nothing for NULL. */
 void netdev_carrier_changed(struct netdev *nd);
 
+/**
+ * Hold `nd`, which the caller found in the bracket it is still in, so that it
+ * and its driver stay past the bracket's end, as Linux's `dev_hold`: its
+ * record is not freed or used again, and its card is not stopped by
+ * `netdev_release`, until `netdev_put`. The interface may leave the list and
+ * change its name, its namespace and its addresses meanwhile. The holder may
+ * sleep, but takes neither the configuration's lock nor the stations', which
+ * the interface's end has while it waits for the hold.
+ */
+void netdev_hold(struct netdev *nd);
+
+/** Give a hold of `netdev_hold` back, as Linux's `dev_put`; nothing of `nd` is
+ * touched after it. Any context that may wake a thread. */
+void netdev_put(struct netdev *nd);
+
+/** The caller's interface `n`, as `netdev_seen_at` gives it, held, or NULL. */
+struct netdev *netdev_seen_get(int n);
+
+/** The caller's interface of index `index`, as `netdev_seen_by_index` gives
+ * it, held, or NULL. */
+struct netdev *netdev_index_get(int index);
+
 /** The interface of index `index`, a card's or `lo`, or NULL. */
 static __inline__ struct netdev *netdev_by_index(int index)
 {
@@ -1168,15 +1204,19 @@ static __inline__ int netdev_slot(const struct netdev *nd)
  * register_netdev, listed after the cards there are: it is given the next
  * index, which no interface had before and none will have again, and a slot
  * of the protocols' tables that no listed interface holds. Its record must
- * stay valid until `netdev_unregister`. 0; -EINVAL for a record without a
- * `tx` or a name, or with a name an interface has; -ENOSPC with NETDEV_MAX
- * interfaces listed. Kernel lock held, no net_lock.
+ * stay valid until `netdev_unregister` returns. 0; -EINVAL for a record
+ * without a `tx` or a name, or with a name an interface has; -ENOSPC with
+ * NETDEV_MAX interfaces listed. The caller has the configuration's lock
+ * (`net_config_lock`) and is outside a bracket.
  */
 int netdev_register(struct netdev *nd);
 /** Take `nd` off the list after its owner has cleared what the stack keeps
  * of it (`netdev_withdraw`): an attached interface, or a card of the probe's,
- * whose record is then never used again. Under net_lock, or the kernel lock
- * with no net_lock; after its driver and its work have stopped. */
+ * whose record is then never used again. No look-up finds it from then on, and
+ * the call returns once nobody holds it (`netdev_hold`), so that its record may
+ * be freed, as Linux's netdev_wait_allrefs waits. After its driver and its work
+ * have stopped; the caller has the configuration's lock and is outside a
+ * bracket, since this sleeps. */
 void netdev_unregister(struct netdev *nd);
 /**
  * Withdraw the card `nd`, as Linux's unregister_netdevice does once its
@@ -1185,8 +1225,8 @@ void netdev_unregister(struct netdev *nd);
  * neighbours and its IPv6 reassemblies, unbind the packet sockets bound to
  * it with ENETDOWN (`packet_dev_gone`), and take it off the list
  * (`netdev_unregister`). The interface is gone for every lookup by name and
- * index; netlink's listeners see the link and its addresses go at their
- * next comparison. Process context, kernel lock held, no net_lock.
+ * index, and nobody holds it; netlink's listeners see the link and its
+ * addresses go at their next comparison. Called as `netdev_unregister`.
  */
 void netdev_withdraw(struct netdev *nd);
 
@@ -1216,7 +1256,7 @@ static __inline__ int netdev_name_ok(const char *name, uint32_t len)
  * IFLA_IFNAME ask, Linux's dev_change_name: 0, also for its own name;
  * -EINVAL for a name `netdev_name_ok` refuses; -EOPNOTSUPP for a `lo`;
  * -EBUSY while the interface is up; -EEXIST for a name another interface
- * the caller sees has. Process context, no net_lock.
+ * the caller sees has. The caller has the configuration's lock.
  */
 int netdev_rename(struct netdev *nd, const char *name, uint32_t len);
 

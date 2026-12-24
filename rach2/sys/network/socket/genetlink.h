@@ -73,7 +73,7 @@ struct genl_ops {
 };
 
 /* Family and all referenced tables remain writable/live until unregister.
- * Dispatch calls handlers in process context under the kernel lock, without
+ * Dispatch calls handlers in process context under the family's lock, without
  * net_lock. Handlers may sleep but must copy a request before queuing work.
  * Registry and delivery helpers below take net_lock internally as needed. */
 struct genl_family {
@@ -89,7 +89,7 @@ struct genl_family {
     unsigned n_groups;
     void *priv; /* family-owned */
     /** Optional: forget what the generic socket of portid left behind, such
-     * as its frame registrations, once it closes. Process context, kernel
+     * as its frame registrations, once it closes. Process context, the family's
      * lock held, no net_lock; must not sleep. */
     void (*release)(uint32_t portid);
     /** Optional, both or neither: take and give back the family's own lock
@@ -128,11 +128,11 @@ struct genl_msg {
 
 /** Register a family and its globally numbered multicast groups.
  * Return 0, -EINVAL, -EEXIST, -ENOSPC or -ENOMEM; failure registers nothing.
- * Process context, kernel lock held, no net_lock; nlctrl is reserved. */
+ * Process context, no net_lock; nlctrl is reserved. */
 int genl_register_family(struct genl_family *family);
 
 /** Stop dispatch and delivery, finish live dumps and remove family/groups.
- * Process context, kernel lock held, no net_lock; may sleep. Storage can be
+ * Process context, no net_lock; may sleep. Storage can be
  * freed on return. Safe for a family that never completed registration. */
 void genl_unregister_family(struct genl_family *family);
 
@@ -170,7 +170,7 @@ int genl_multicast(const struct genl_family *family, unsigned group_index,
 int genl_unicast(const struct genl_family *family, uint32_t portid, const struct genl_msg *msg);
 
 /** Tell every family with a release call that the generic socket of portid
- * has closed. Process context, kernel lock held, no net_lock. */
+ * has closed. Process context, no net_lock. */
 void genl_release(uint32_t portid);
 
 /**
