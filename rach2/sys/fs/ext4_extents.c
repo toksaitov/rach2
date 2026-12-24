@@ -808,8 +808,20 @@ static void tree_keep(struct ext2_node *n, const struct tree_extent *e)
     }
 }
 
+/** Have the leave of the caller's handle for block `blk`, a new one of the
+ * directory `n`, before the tree names it. The caller then holds it for its
+ * names, which only an aborted journal refuses. 0 or -errno. */
+static int tree_leave_names(struct ext2_mount *em, const struct ext2_node *n, uint32_t blk)
+{
+    struct ext2_meta m;
+    int rc = ext2_meta_get_node(em, META_DIR, n, blk, META_NEW, &m);
+
+    return rc != 0 ? rc : ext2_meta_put(&m, 0);
+}
+
 /** Take blocks for the hole of `n` that `run` has from block `index` on, one
- * run in one group, and beside the blocks before it where that is free. */
+ * run in one group, and beside the blocks before it where that is free. A
+ * directory gets one block, with the handle's leave for it. */
 static int tree_take(struct ext2_mount *em, struct ext2_node *n, uint32_t index, int unwritten,
                      struct ext2_run *run)
 {
@@ -817,7 +829,7 @@ static int tree_take(struct ext2_mount *em, struct ext2_node *n, uint32_t index,
     ext2_blk_t goal = 0;
     struct tree_change c;
     struct tree_extent e;
-    int rc = tree_start(&c, em, n, index), got;
+    int rc = tree_start(&c, em, n, index), names = (n->mode & S_IFMT_) == S_IFDIR_, got;
 
     if (rc != 0) {
         return rc;
@@ -829,6 +841,7 @@ static int tree_take(struct ext2_mount *em, struct ext2_node *n, uint32_t index,
         goal = ext2_alloc_hint(em);
     }
     most = most < tree_longest(unwritten) ? most : tree_longest(unwritten);
+    most = names ? 1 : most;
     got = ext2_map_take(em, (uint32_t)goal, 0, most, &first);
     if (got < 0) {
         return got;
@@ -838,7 +851,8 @@ static int tree_take(struct ext2_mount *em, struct ext2_node *n, uint32_t index,
     e.phys = first;
     e.unwritten = unwritten;
     tree_edit_make(&c, &e, 1, 0);
-    rc = tree_change(&c, first + (uint32_t)got);
+    rc = names ? tree_leave_names(em, n, first) : 0;
+    rc = rc == 0 ? tree_change(&c, first + (uint32_t)got) : rc;
     if (rc != 0) {
         while (got > 0) {
             ext2_block_unwind(em, first + (uint32_t)--got);

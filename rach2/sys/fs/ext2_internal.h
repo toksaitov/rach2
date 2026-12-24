@@ -219,9 +219,9 @@ struct ext2_run {
  *      pointers; with fewer new ones, the block that names the first
  *   6  a bitmap and a descriptor's block for each, all in groups of their own
  *   2  the same for the run, which ends at the edge of its group
- *
  * With extents 22: the five blocks of a tree below the inode and as many new
- * ones, 10 for the bitmaps and descriptors of those, and 2 for the run. */
+ * ones, 10 for the bitmaps and descriptors of those, and 2 for the run; and in
+ * a directory the new block itself. */
 #define EXT2_MAP_ROOM 24
 
 /* The bitmaps of a group, by the byte of its descriptor that names each. */

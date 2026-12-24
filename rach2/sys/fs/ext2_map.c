@@ -1065,7 +1065,9 @@ static int map_run(struct ext2_mount *em, struct ext2_node *n, uint32_t index, u
  * for the caller to store (`ext2_inode_store`), after an error too, which may
  * leave a new block of the map in it. For blocks it took,
  * EXT2_RUN_NEW, the caller writes the whole of each, zeros where it has no
- * data, and says so by `ext2_tx_data` before its handle ends. EXT2_MAP_WRITTEN
+ * data, and says so by `ext2_tx_data` before its handle ends. A directory with
+ * a tree gets one block, for which its handle has the leave already, so that
+ * holding it for the names fails with the journal alone. EXT2_MAP_WRITTEN
  * makes unwritten blocks written, once the run's data is on the disk, or in the
  * cache and named by `ext2_tx_data` in the same handle. One call that takes or
  * makes written changes at most EXT2_MAP_ROOM blocks beside the inode's.
