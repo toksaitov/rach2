@@ -1695,40 +1695,48 @@ static int rename_logged(const struct ext2_rename_names *r, int whiteout)
     return rc;
 }
 
+/** Step `step` of the exchange `r`, or with `back` its undoing: 0 and 1 point
+ * the `..` of either directory at its new parent, when the parents differ, and
+ * 2 and 3 the entry of either name at the other's inode. 0 or -errno. */
+static int exchange_step(const struct ext2_rename_names *r, int step, int back)
+{
+    struct ext2_node *moved = step == 0 ? r->n : r->victim;
+    struct ext2_node *to = (step == 0) != back ? r->nd : r->od;
+
+    if (step >= 2) {
+        return step == 2 ? ext2_dir_replace(r->em, r->nd, r->nat, &r->nsc, back ? r->victim : r->n)
+                         : ext2_dir_replace(r->em, r->od, r->oat, &r->osc, back ? r->n : r->victim);
+    }
+    if (r->od == r->nd || !is_dir_node(moved)) {
+        return 0;
+    }
+    return ext2_dir_set_dotdot(r->em, moved, to->ino);
+}
+
 /**
  * Point the entries of the exchange `r` at each other's inodes, in the caller's
- * handle, and `..` of each directory at its new parent when the parents differ.
- * 0; or -errno with everything pointed back.
+ * handle, and `..` of each directory at its new parent when the parents differ
+ * (`exchange_step`). 0; or -errno with everything pointed back, or the volume
+ * marked for e2fsck when that fails too.
  */
 static int exchange_entries(const struct ext2_rename_names *r)
 {
-    struct ext2_mount *em = r->em;
-    int apart = r->od != r->nd, done = 0, rc = 0;
+    int step, rc = 0;
 
-    if (apart && is_dir_node(r->n)) {
-        rc = ext2_dir_set_dotdot(em, r->n, r->nd->ino);
-    }
-    if (rc == 0 && ++done && apart && is_dir_node(r->victim)) {
-        rc = ext2_dir_set_dotdot(em, r->victim, r->od->ino);
-    }
-    if (rc == 0 && ++done) {
-        rc = ext2_dir_replace(em, r->nd, r->nat, &r->nsc, r->n);
-    }
-    if (rc == 0 && ++done) {
-        rc = ext2_dir_replace(em, r->od, r->oat, &r->osc, r->victim);
+    for (step = 0; step < 4; step++) {
+        rc = exchange_step(r, step, 0);
+        if (rc != 0) {
+            break;
+        }
     }
     if (rc == 0) {
         return 0;
     }
-    if (done == 3 && ext2_dir_replace(em, r->nd, r->nat, &r->nsc, r->victim) != 0) {
-        klog(KLOG_CRIT, "ext2", "inode %d: a failed exchange left it two names", (int)r->n->ino);
-        ext2_mark_error(em);
-    }
-    if (done >= 2 && apart && is_dir_node(r->victim)) {
-        (void)ext2_dir_set_dotdot(em, r->victim, r->nd->ino);
-    }
-    if (done >= 1 && apart && is_dir_node(r->n)) {
-        (void)ext2_dir_set_dotdot(em, r->n, r->od->ino);
+    while (step-- > 0) {
+        if (exchange_step(r, step, 1) != 0) {
+            klog(KLOG_CRIT, "ext2", "inode %d: a failed exchange was not undone", (int)r->n->ino);
+            ext2_mark_error(r->em);
+        }
     }
     return rc;
 }
