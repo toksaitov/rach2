@@ -100,6 +100,26 @@ static struct input_sys records[EVDEV_MAX];
  * so whoever holds this one may wait for them. */
 static struct mutex sync_lock;
 
+/** Take `sync_lock`, but not before the scheduler runs, when a mouse's driver
+ * calls with interrupts off and there is no other thread: whether it was taken,
+ * for `sync_leave`. */
+static int sync_enter(void)
+{
+    if (!sched_is_enabled()) {
+        return 0;
+    }
+    mutex_lock(&sync_lock);
+    return 1;
+}
+
+/** Let go of `sync_lock` when `sync_enter` took it. */
+static void sync_leave(int held)
+{
+    if (held) {
+        mutex_unlock(&sync_lock);
+    }
+}
+
 /* The N of the next inputN. */
 static uint32_t next_number;
 
@@ -1252,15 +1272,17 @@ static void remove_port(int port)
 
 void evdev_sysfs_serio_remove(int port)
 {
+    int held;
+
     if (port < 0 || port >= SERIO_PORTS) {
         return;
     }
-    mutex_lock(&sync_lock);
+    held = sync_enter();
     if (port == 1) {
         remove_port(EVDEV_SERIO_PASS_THROUGH);
     }
     remove_port(port);
-    mutex_unlock(&sync_lock);
+    sync_leave(held);
 }
 
 /** Make the ports `evdev_sysfs_serio_add` asked for whose parent is
@@ -1293,21 +1315,25 @@ void evdev_sysfs_serio_unbound(int port, int unbound)
 
 void evdev_sysfs_serio_add(int port)
 {
+    int held;
+
     if (port < 0 || port >= SERIO_PORTS) {
         return;
     }
-    mutex_lock(&sync_lock);
+    held = sync_enter();
     serio_wanted[port] = 1;
     make_wanted_ports();
-    mutex_unlock(&sync_lock);
+    sync_leave(held);
 }
 
 void evdev_sysfs_serio_driver(int port, int (*add)(int dir))
 {
+    int held;
+
     if (port < 0 || port >= SERIO_PORTS) {
         return;
     }
-    mutex_lock(&sync_lock);
+    held = sync_enter();
     serio_driver[port] = add;
     /* A directory made later takes them as it is made. */
     if (sysfs_node_kind(parents.serio[port]) == SYSFS_NODE_DIR) {
@@ -1316,15 +1342,17 @@ void evdev_sysfs_serio_driver(int port, int (*add)(int dir))
             klog(KLOG_WARN, "input", "serio%d: the driver's files were not made", port);
         }
     }
-    mutex_unlock(&sync_lock);
+    sync_leave(held);
 }
 
 void evdev_sysfs_serio_files(int port, int (*add)(int dir))
 {
+    int held;
+
     if (port < 0 || port >= SERIO_PORTS) {
         return;
     }
-    mutex_lock(&sync_lock);
+    held = sync_enter();
     serio_files[port] = add;
     /* A directory made later takes them as it is made. */
     if (sysfs_node_kind(parents.serio[port]) == SYSFS_NODE_DIR) {
@@ -1333,7 +1361,7 @@ void evdev_sysfs_serio_files(int port, int (*add)(int dir))
             klog(KLOG_WARN, "input", "serio%d: the protocol's files were not made", port);
         }
     }
-    mutex_unlock(&sync_lock);
+    sync_leave(held);
 }
 
 void evdev_sysfs_sync(void)
@@ -1341,9 +1369,9 @@ void evdev_sysfs_sync(void)
     struct evdev_desc d;
     uint8_t tried[EVDEV_MAX];
     uint32_t best, failed;
-    int n, next, rc;
+    int n, next, rc, held;
 
-    mutex_lock(&sync_lock);
+    held = sync_enter();
     (void)class_dir();
     for (n = 0; n < EVDEV_MAX; n++) {
         if (!records[n].gen) {
@@ -1384,7 +1412,7 @@ void evdev_sysfs_sync(void)
         records[next].failed = rc < 0 ? d.gen : 0;
     }
     make_wanted_ports();
-    mutex_unlock(&sync_lock);
+    sync_leave(held);
 }
 
 /**
@@ -1433,7 +1461,7 @@ static void emit_proc_device(struct emit *e, const struct input_sys *r)
 uint32_t evdev_proc_text(int file, char *buf, uint32_t cap)
 {
     struct emit e;
-    int n, next, last = -1;
+    int n, next, last = -1, held;
 
     emit_init(&e, buf, cap);
     if (file == EVDEV_PROC_HANDLERS) {
@@ -1442,7 +1470,7 @@ uint32_t evdev_proc_text(int file, char *buf, uint32_t cap)
         emit_str(&e, "\n");
         return e.len;
     }
-    mutex_lock(&sync_lock);
+    held = sync_enter();
     /* The records by their inputN, which grows with each publication, as
      * Linux's list of devices grows at its tail. */
     for (;;) {
@@ -1459,7 +1487,7 @@ uint32_t evdev_proc_text(int file, char *buf, uint32_t cap)
         emit_proc_device(&e, &records[next]);
         last = records[next].number;
     }
-    mutex_unlock(&sync_lock);
+    sync_leave(held);
     return e.len;
 }
 
