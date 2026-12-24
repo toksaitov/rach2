@@ -3327,7 +3327,6 @@ int paging_dma_range(struct mm *mm, uintptr_t start, uintptr_t end, uint32_t fla
  * kept from (`page_change_begin`).
  */
 struct page_change {
-    int bkl;        /* whether the change took the big lock */
     int counted;    /* whether it counts itself under way (`mmn_change_begin`) */
     uint32_t flags; /* the page-table lock's saved flags */
 };
@@ -3336,16 +3335,14 @@ struct page_change {
  * Begin the second phase of a change of the present entry of `mm` at
  * `page`, by a holder of the regions' lock to read: the ranges registered
  * on the space are told of `event` first, unless it is 0, and then the
- * page-table lock is taken. When a range meets the page the big lock is
- * held from the notice to the change (notify.h), so that a driver that
- * reads entries under it sees each page before the change or hears of it
- * after, as Linux's wp_page_copy calls mmu_notifier_invalidate_range_start
- * before it takes the page-table lock (mm/memory.c:3384-3390). A change
- * that gives the page a new frame (`event` set) counts itself under way
- * from before the notice to the end (`mmn_change_begin`), for a driver
- * that reads entries without the big lock. 0; or -1, with nothing held,
- * when a range was registered over the page after the look that found none,
- * and the change is made again.
+ * page-table lock is taken, as Linux's wp_page_copy calls
+ * mmu_notifier_invalidate_range_start before it takes that lock
+ * (mm/memory.c:3384-3390). A change that gives the page a new frame (`event`
+ * set) and that a range meets counts itself under way from before the notice
+ * to the end (`mmn_change_begin`), so that a driver that reads the entry
+ * meanwhile maps nothing. 0; or -1, with nothing held, when a range was
+ * registered over the page after the look that found none, and the change is
+ * made again.
  */
 static int page_change_begin(struct mm *mm, struct page_change *c, int event, uintptr_t page)
 {
@@ -3356,11 +3353,7 @@ static int page_change_begin(struct mm *mm, struct page_change *c, int event, ui
         ranges = mmn_meets(mm, page, page + PAGE_SIZE);
         mm_ptl_unlock(mm, c->flags);
     }
-    c->bkl = ranges && !bkl_held();
     c->counted = ranges && event;
-    if (c->bkl) {
-        bkl_enter();
-    }
     if (c->counted) {
         mmn_change_begin(mm);
         mmn_notify(mm, event, page, page + PAGE_SIZE);
@@ -3379,9 +3372,6 @@ static void page_change_end(struct mm *mm, const struct page_change *c)
     mm_ptl_unlock(mm, c->flags);
     if (c->counted) {
         mmn_change_end(mm);
-    }
-    if (c->bkl) {
-        bkl_exit();
     }
 }
 
