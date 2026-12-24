@@ -205,6 +205,32 @@ static struct pc_entry *slot_of(uint32_t p)
     return s >= 0 ? &pc_slots[s] : &pc_slots[0];
 }
 
+/** Evict page `p`, which must be resident, in a pass of its own, as the clock
+ * does, under the cache's lock: 0, or -1 when it stays. */
+static int evict_page(uint32_t p)
+{
+    struct pc_hold hold;
+    int rc;
+
+    pc_enter(&hold);
+    rc = pc_evict((uint32_t)(slot_of(p) - pc_slots), pc_new_pass(), &hold);
+    pc_leave(&hold);
+    return rc;
+}
+
+/** Write back page `p`, which must be resident, with its run, in a pass of its
+ * own: the pages written, or -1. */
+static int32_t write_back(uint32_t p)
+{
+    struct pc_hold hold;
+    int32_t n;
+
+    pc_enter(&hold);
+    n = pc_writeback(slot_of(p), pc_new_pass(), &hold);
+    pc_leave(&hold);
+    return n;
+}
+
 /** Whether the disk's page `p` holds `marker` at both ends. */
 static int on_disk(uint32_t p, uint8_t marker)
 {
@@ -262,8 +288,7 @@ static void test_evict_middle(void)
     for (p = 20; p < 30; ++p) {
         touch(p, 1, (uint8_t)(0x40u + p));
     }
-    check(pc_evict((uint32_t)(slot_of(25) - pc_slots), pc_new_pass()) == 0,
-          "the eviction succeeds");
+    check(evict_page(25) == 0, "the eviction succeeds");
     check(log_n == 1 && log_first[0] == 20 && log_count[0] == 10,
           "the eviction writes the run from its first dirty page");
     check(pc_test_page(25 * PC_PAGE_SIZE) == 0, "the page evicted is gone");
@@ -355,8 +380,7 @@ static void writeback_during_run(void)
     uint8_t *page;
 
     check(pc_run_busy, "the run's buffer is taken during its write");
-    check(pc_writeback(slot_of(LONE_PAGE), pc_new_pass()) == 0,
-          "a writeback during the run's write succeeds");
+    check(write_back(LONE_PAGE) == 1, "a writeback during the run's write succeeds");
     check(log_n == 2 && log_first[1] == LONE_PAGE && log_count[1] == 1, "it writes its page alone");
     check(log_n == 2 && log_from[1] == pc_test_page(LONE_PAGE * PC_PAGE_SIZE),
           "from the page's own frame");
@@ -382,7 +406,7 @@ static void test_busy_buffer(void)
     }
     touch(LONE_PAGE, 1, 0x77u);
     during_write = writeback_during_run;
-    check(pc_writeback(slot_of(40), pc_new_pass()) == 0, "the run's writeback succeeds");
+    check(write_back(40) == 8, "the run's writeback succeeds");
     check(!pc_run_busy, "the buffer is free after the run");
     check(log_n == 2 && log_first[0] == 40 && log_count[0] == 8, "the run was pages 40 to 47");
     check(on_disk(LONE_PAGE, 0x77u), "the lone page is on the disk");
@@ -578,8 +602,7 @@ static void test_sync_flush(void)
     check(pc_sync() == 0 && log_n == 3 && flushes == 1,
           "a sync with nothing written flushes nothing");
     touch(70, 1, 0x70u);
-    check(pc_evict((uint32_t)(slot_of(70) - pc_slots), pc_new_pass()) == 0 && log_n == 4 &&
-              flushes == 1,
+    check(evict_page(70) == 0 && log_n == 4 && flushes == 1,
           "an eviction writes its page without a flush");
     check(pc_sync() == 0 && log_n == 4 && flushes == 2,
           "the next sync flushes the eviction's write");
@@ -592,12 +615,10 @@ static void test_sync_flush(void)
     check(pc_sync() == 0 && log_n == 5 && flushes == 4, "the next sync flushes again");
 
     touch(90, 1, 0x90u);
-    check(pc_evict((uint32_t)(slot_of(90) - pc_slots), pc_new_pass()) == 0 && flushes == 4,
-          "a second eviction writes without a flush");
+    check(evict_page(90) == 0 && flushes == 4, "a second eviction writes without a flush");
     touch(100, 1, 0xA0u);
     during_write = nested_sync;
-    check(pc_evict((uint32_t)(slot_of(100) - pc_slots), pc_new_pass()) == 0,
-          "the eviction during which another sync runs succeeds");
+    check(evict_page(100) == 0, "the eviction during which another sync runs succeeds");
     check(nested_rc == PC_SYNC_BUSY && nested_flushes == 5,
           "the sync inside the write meets its pin and flushes the write before it");
     check(pc_sync() == 0 && flushes == 6, "the sync after the write flushes it");
@@ -608,8 +629,7 @@ static void test_sync_flush(void)
 static void write_during_flush(void)
 {
     touch(20, 1, 0x20u);
-    check(pc_evict((uint32_t)(slot_of(20) - pc_slots), pc_new_pass()) == 0,
-          "the eviction finishes during the flush");
+    check(evict_page(20) == 0, "the eviction finishes during the flush");
 }
 
 /** A write completed during a flush needs a subsequent flush. */
