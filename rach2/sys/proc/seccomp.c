@@ -136,7 +136,7 @@ struct sock_filter {
  * `prev` it is. A thread's mode and chain change under the signal state's
  * lock (`signal_state_lock`), as Linux's under siglock: an install, a fork's
  * inheritance, a TSYNC and the reap. A reader of another thread's chain
- * takes it too. A thread reads its own chain without it (`seccomp_check`),
+ * takes it too. A thread reads its own chain without it (`seccomp_permit`),
  * as Linux's __seccomp_filter reads current's under no lock: a TSYNC by
  * another thread gives it a chain that holds the one it had
  * (`tsync_blocker`), so no filter it walks is freed before its own reap. */
@@ -434,31 +434,6 @@ static int seccomp_trace(isr_params_t *tf, uint32_t nr, uint32_t data, long *ret
         return 1;
     }
     return seccomp_permit(tf, (uint32_t)self->orig_nr, ret);
-}
-
-int seccomp_check(isr_params_t *tf, uint32_t nr, long *ret)
-{
-    const process_t *self = current_proc;
-    uint32_t action, data;
-
-    if (self->seccomp_mode == SECCOMP_MODE_STRICT) {
-        return strict_allows(tf, nr) ? 1 : -1;
-    }
-    action = chain_action(self, tf, nr);
-    data = action & SECCOMP_RET_DATA;
-    switch (action & SECCOMP_RET_ACTION_FULL) {
-    case SECCOMP_RET_ALLOW:
-    case SECCOMP_RET_LOG:
-        return 1;
-    case SECCOMP_RET_ERRNO:
-        *ret = -(int32_t)(data > MAX_ERRNO ? MAX_ERRNO : data);
-        return 0;
-    case SECCOMP_RET_USER_NOTIF:
-        *ret = -ENOSYS;
-        return 0;
-    default:
-        return -1;
-    }
 }
 
 int seccomp_permit(isr_params_t *tf, uint32_t nr, long *ret)

@@ -1900,6 +1900,14 @@ int usb_core_row(int index, struct usb_sys_row *row)
     return 0;
 }
 
+/** The mouse's key in /sys, and none for any other entry. */
+int usb_core_key(int index)
+{
+    struct usb_sys_row row;
+
+    return usb_core_row(index, &row) == 0 ? sysfs_usb_key(&row) : -1;
+}
+
 /** The mouse's interface 0 as `usb_core_row` gives it, and no other. */
 int usb_core_interface(int index, int ifnum, struct usb_sys_row *row)
 {

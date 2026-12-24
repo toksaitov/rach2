@@ -588,6 +588,11 @@ struct usb_sys_device {
  * context. */
 uint32_t usb_core_generation(int index);
 
+/** The key in /sys (`sysfs_usb_key`) of the running device of table entry
+ * `index`; -1 for an entry that is not one, or whose place has no key. Takes no
+ * lock, so that a path walk may ask in its read section. Any context. */
+int usb_core_key(int index);
+
 /** Fill `out` with the device of table entry `index`, every interface of
  * its configuration among them; 0, or -1 when the entry is not a running
  * device. In process context, outside a pass: the device's mutex is taken, so
