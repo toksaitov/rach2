@@ -53,6 +53,7 @@
 #include "sys/proc/sched.h"
 #include "sys/proc/sched_debug.h"
 #include "sys/proc/smp.h"
+#include "sys/proc/suspend.h"
 #include "sys/proc/work.h"
 #include "sys/power.h"
 #include "sys/evdev.h"
@@ -2445,18 +2446,58 @@ static struct vfs_mount *image_host;
  * Write out the file system of mount `m` and mark it unmounted cleanly, for
  * a power off: its type's `shutdown`, which waits SHUTDOWN_WRITERS_MS at
  * most for the writers inside, or else its namespace lock, taken and never
- * given back, and `prepare_unmount`. May sleep. @return 1 when it was
- * marked clean.
+ * given back, and `prepare_unmount`. Under the big lock, as a volume's
+ * unmount. May sleep. @return 1 when it was marked clean.
  */
 static int shutdown_mount(struct vfs_mount *m)
 {
     const struct vfs_ops *ops = m->type->ops;
+    int clean;
 
+    bkl_enter();
     if (ops->shutdown) {
-        return ops->shutdown(m, tick_count() + MS_TO_TICKS(SHUTDOWN_WRITERS_MS)) == 0;
+        clean = ops->shutdown(m, tick_count() + MS_TO_TICKS(SHUTDOWN_WRITERS_MS)) == 0;
+    } else {
+        vfs_ns_lock(m);
+        clean = !ops->prepare_unmount || ops->prepare_unmount(m) == 0;
     }
-    vfs_ns_lock(m);
-    return !ops->prepare_unmount || ops->prepare_unmount(m) == 0;
+    bkl_exit();
+    return clean;
+}
+
+/**
+ * The newest mount of a disk made before the mount numbered `below`, or NULL;
+ * a bind shows another's file system and is no such mount. Its number goes to
+ * `*seq`. When it is being unmounted, `*ending` is set and its record may go
+ * at any moment. Otherwise it is entered as sync(2) enters it, a visit the
+ * shutdown never ends, so that no unmount that begins later ends the mount
+ * under it.
+ */
+static struct vfs_mount *shutdown_pick(uint32_t below, uint32_t *seq, int *ending)
+{
+    struct vfs_ending end;
+    struct vfs_mount *m, *pick;
+    int i, state, again;
+
+    do {
+        pick = 0;
+        rcu_read_lock();
+        for (i = 1; i < vfs_mount_slots(); i++) {
+            m = vfs_mount_at(i);
+            if (!m || !m->dev || m->bind_of || m->seq >= below || (pick && m->seq < *seq)) {
+                continue;
+            }
+            state = *(volatile int *)&m->state;
+            if (state == VFS_ACTIVE || state == VFS_UNMOUNTING) {
+                *ending = state == VFS_UNMOUNTING;
+                *seq = m->seq;
+                pick = m;
+            }
+        }
+        again = pick && !*ending && vfs_enter_sync(pick, &end) != 0;
+        rcu_read_unlock();
+    } while (again);
+    return pick;
 }
 
 /**
@@ -2468,33 +2509,22 @@ static int shutdown_mount(struct vfs_mount *m)
  * volume that holds the root's image, which goes after the root. Each is logged
  * as `shutdown: SOURCE: unmounted`, or as failed, after which its next mount
  * checks it. One that is being unmounted is waited for until the tick
- * `deadline`, and written if it stays. May sleep.
+ * `deadline`, and written if it stays; past the deadline it is left to its
+ * unmount. May sleep.
  */
 static void shutdown_others(uint64_t deadline)
 {
-    uint32_t below = 0xffffffffu;
-    struct vfs_mount *m, *pick;
-    int i;
+    uint32_t below = 0xffffffffu, seq = 0;
+    struct vfs_mount *pick;
+    int ending = 0;
 
-    for (;;) {
-        pick = 0;
-        for (i = 1; i < vfs_mount_slots(); i++) {
-            m = vfs_mount_at(i);
-            if (m && m->seq < below && (!pick || m->seq > pick->seq)) {
-                pick = m;
-            }
-        }
-        if (!pick) {
-            return;
-        }
-        if (pick->state == VFS_UNMOUNTING && pick->dev && !pick->bind_of &&
-            vfs_unmounts_wait(deadline)) {
+    while ((pick = shutdown_pick(below, &seq, &ending)) != 0) {
+        if (ending && vfs_unmounts_wait(deadline)) {
             continue;
         }
-        below = pick->seq;
-        if (pick->state != VFS_ACTIVE || !pick->dev || pick->bind_of ||
-            (pick->flags & VFS_MS_RDONLY) || pick == vfs_root_mount() || pick == image_host ||
-            vfs_mount_gone(pick)) {
+        below = seq;
+        if (ending || (pick->flags & VFS_MS_RDONLY) || pick == vfs_root_mount() ||
+            pick == image_host || vfs_mount_gone(pick)) {
             continue;
         }
         if (shutdown_mount(pick)) {
@@ -2506,18 +2536,6 @@ static void shutdown_others(uint64_t deadline)
     }
 }
 
-/* Whether a shutdown has begun; a second caller sleeps on `shutdown_wq`,
-   which nothing wakes, until the machine stops. */
-static int shutdown_started;
-static wait_queue_t shutdown_wq;
-
-/** The wait condition of a second shutdown: never true. */
-static int shutdown_never(void *arg)
-{
-    (void)arg;
-    return 0;
-}
-
 /**
  * The one way out of a running Rach2, from the debug shell or from
  * reboot(2).
@@ -2526,8 +2544,8 @@ static int shutdown_never(void *arg)
  * runs the firmware's `\_PTS(5)` there, whose methods may wait on the
  * embedded controller.
  *
- * The first caller goes on, and a second one sleeps for good
- * (`shutdown_started`).
+ * The first caller goes on, and a second one sleeps for good, as a suspend is
+ * refused from here on (`suspend_shut`).
  *
  * An unmount under way is waited for, for SHUTDOWN_WRITERS_MS at most
  * (`vfs_unmounts_wait`), since the machine would otherwise stop in the middle
@@ -2557,10 +2575,11 @@ static int shutdown_never(void *arg)
  * it waits for, and only that process can let it go: a shutdown that waited for
  * it with scheduling off would wait for ever on an idle machine.
  *
- * Scheduling is disabled next, so that a second caller cannot exist: the
- * timer does not switch away from a system call (`in_syscall`),
- * `sched_disable` covers the debug shell and the kernel threads, where it
- * would, and nothing returns from here to enter again. Between the unmount
+ * The big lock is taken next and kept to the end, since it is what guards the
+ * page cache of a KRFFS root and the consoles. Scheduling is disabled then, so
+ * that nothing else runs on this processor: the timer does not switch away
+ * from a system call (`in_syscall`), and `sched_disable` covers the debug shell
+ * and the kernel threads, where it would. Between the unmount
  * and `sched_disable` only the wait for the USB thread's pass to end sleeps
  * (`usb_thread_park`), after which nothing serves a stick; without a root on
  * a disk to unmount, the page cache is flushed before it as well, so that
@@ -2605,12 +2624,7 @@ void kernel_shutdown(int how)
     uint64_t deadline;
     int unmounted = 0, over;
 
-    if (shutdown_started) {
-        for (;;) {
-            (void)wq_wait_event_nointr(&shutdown_wq, shutdown_never, 0);
-        }
-    }
-    shutdown_started = 1;
+    suspend_shut();
     power_prepare(how);
     deadline = tick_count() + MS_TO_TICKS(SHUTDOWN_WRITERS_MS);
     do {
@@ -2629,6 +2643,7 @@ void kernel_shutdown(int how)
                  image_host->source);
         }
     }
+    bkl_enter();
     if (!_krffs_on_disk && !root) {
         (void)pc_sync();
     }
