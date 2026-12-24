@@ -5540,7 +5540,7 @@ void bcache_sync_owners(block_device_t *dev,
 }
 
 int bcache_journal(block_device_t *dev,
-                   void (*wrote)(void *arg, uint64_t blk, uint32_t sectors, uint64_t version,
+                   void (*wrote)(void *arg, struct bbuf *b, uint32_t sectors, uint64_t version,
                                  int rc),
                    void *arg)
 {
