@@ -111,6 +111,9 @@ LOADS = {
 FAULTY = {"revoke": ("revoke",), "full": ("commit", "flush1", "flush2")}
 # The most cuts of a volume with a fault built in, which some dozen show.
 FAULT_CUTS = 300
+# The volumes a process of cuts.py has at once: the cut, its three replays and
+# the end of one that is cut; and those that wait for Linux, its MOUNTS.
+VOLUMES, WAITING = 5, 8
 LINUX = "build/x86_64/ext4/linux"
 RACH2 = ("build/x86_64/rach2/kernel", "build/x86_64/images/ext2cut-test.krffs")
 
@@ -237,10 +240,10 @@ def run_case(name, work, how):
 def room(name, jobs):
     """The most MiB the directory of case `name` takes: the volume before the
     load and after it and one for what a failure keeps, the log, and for each
-    of the `jobs` processes five volumes and those that wait for Linux, which
-    hold what is not zero, a half of each at most."""
+    of the `jobs` processes the VOLUMES it works on and those that wait for
+    Linux."""
     mib = dict(SHAPE, **LOADS.get(name.split("-", 1)[1], ("", {}))[1])["mib"]
-    return mib * 3 + ext2cut.LOG_MIB + jobs * mib * 9
+    return mib * 3 + ext2cut.LOG_MIB + jobs * mib * (VOLUMES + WAITING)
 
 
 def names():
