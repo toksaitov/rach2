@@ -1025,7 +1025,10 @@ int ext2_attr_release(struct ext2_mount *em, uint32_t ino, uint32_t b)
             rc = 0;
         }
     } else if (rc == 0) {
-        rc = block_free(em, b);
+        rc = ext2_tx_forget(em, b);
+        if (rc == 0) {
+            rc = block_free(em, b);
+        }
     }
     ext2_group_unlock(em, g);
     return rc;
@@ -1192,7 +1195,8 @@ static int punch_free_now(struct ext2_mount *em, struct ext2_node *n, struct pun
  * behind every `first` block and a flush (`bit_turn`); Nix writes a byte
  * into each lock file after it removes the name, so each store path it adds
  * frees a block in the group it allocates from. Kept are the frees of a
- * mount that writes back and allocates (`ext2_allocates`), of a list the
+ * mount that writes back and allocates (`ext2_allocates`) and has no journal,
+ * where a block's bit goes in the transaction of its pointer, of a list the
  * room left holds, while the volume has more than EXT2_LATE_ROOM free
  * blocks past the reserved ones. 1 with the list emptied, -1 when the list
  * would fit an empty room, or 0.
@@ -1202,7 +1206,7 @@ static int late_keep(struct ext2_mount *em, struct punch_list *list)
     uint32_t flags, i;
     int kept = 0;
 
-    if (ext2_em_strict(em) || !ext2_allocates(em) || list->count > EXT2_LATE) {
+    if (em->journal || ext2_em_strict(em) || !ext2_allocates(em) || list->count > EXT2_LATE) {
         return 0;
     }
     flags = spin_lock_irqsave(&em->count_lock);

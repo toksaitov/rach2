@@ -19,14 +19,10 @@
 #define ORPHAN_MAGIC 0x0B10CA04u
 #define ORPHAN_TAIL  8u
 
-/* The handle of a cut: the inode's table block, the superblock, some pointer
- * blocks, and a bitmap and a descriptor for a few groups. `ext2_unmap` asks for
- * what a larger file needs. */
-#define CUT_BLOCKS  16
-#define CUT_REVOKES 16
-
-/* The handle that takes the note back after it: the inode's table block, and
- * the superblock, where the store of a file of 2 GiB sets `large_file`. */
+/* The room of a cut's first handle, which stores the inode, and of its last,
+ * which takes the note back: the inode's table block, and the superblock, where
+ * the store of a file of 2 GiB sets `large_file`. */
+#define CUT_BLOCKS     2
 #define CUT_END_BLOCKS (2 + EXT2_ORPHAN_ROOM)
 
 static struct sleep_lock_record orphan_record = SLEEP_LOCK_RECORD("ext2 orphans");
@@ -460,7 +456,7 @@ int ext2_orphan_cut(struct ext2_mount *em, struct ext2_node *n)
 {
     uint64_t keep = n->size >> em->block_shift;
     struct ext2_tx tx;
-    int rc = ext2_tx_begin(em, &tx, CUT_BLOCKS, CUT_REVOKES);
+    int rc = ext2_tx_begin(em, &tx, CUT_BLOCKS, 0);
 
     if (rc != 0) {
         return rc;
@@ -468,14 +464,11 @@ int ext2_orphan_cut(struct ext2_mount *em, struct ext2_node *n)
     keep += ((uint32_t)n->size & (em->block_size - 1)) != 0;
     if (keep < 0xFFFFFFFFu) {
         rc = orphan_tail_zero(em, n);
-        if (rc == 0) {
-            rc = ext2_unmap(em, n, (uint32_t)keep, 0xFFFFFFFFu);
-        }
-        if (rc == 0) {
-            rc = ext2_inode_store(em, n);
-        }
     }
     ext2_tx_end(&tx);
+    if (rc == 0 && keep < 0xFFFFFFFFu) {
+        rc = ext2_unmap(em, n, (uint32_t)keep, 0xFFFFFFFFu);
+    }
     if (rc != 0 || n->nlink == 0) {
         return rc;
     }

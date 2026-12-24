@@ -173,12 +173,11 @@ static uint8_t *slot_of(uint8_t *v, uint32_t ino)
 /* ---- the journal's model, in place of ext2_tx.c ---- */
 
 /* The caller's handle, as in tests/host/ext2_orphan_hosttest.c: how deep it is
- * joined, the blocks it asked room for and those it changed. `loose` is a
- * handle nobody opened, of a file's release, whose own handles come with the
- * driver's; it has room for all. */
+ * joined, the blocks and the releases it asked room for, and the blocks it
+ * changed and the number it released. */
 static struct {
-    int depth, loose;
-    uint32_t room, used;
+    int depth;
+    uint32_t room, used, revokes, forgot;
     uint64_t blocks[BLOCKS];
 } tx;
 
@@ -186,19 +185,12 @@ static uint32_t handles, stop_at;
 static struct ext2_mount *em; /* the mounted volume */
 static struct jbd2 journal;   /* its address alone counts here */
 
-/** The end of a handle: what is changed by now is whole, with the bits of the
- * blocks it freed, which the driver without a journal keeps for later. */
+/** The end of a handle: what is changed by now is whole. */
 static void tx_end_all(void)
 {
     int changed = tx.used != 0;
 
-    tx.depth = 0;
-    tx.loose = 1;
-    if (em && em->lates) {
-        (void)ext2_late_free(em);
-    }
-    tx.loose = 0;
-    tx.used = 0;
+    tx.used = tx.forgot = 0;
     if (changed && ++handles > HANDLES) {
         broken("more handles than the volume names orphans");
     }
@@ -208,25 +200,15 @@ static void tx_end_all(void)
     }
 }
 
-/** End the handle of a release that has returned. */
-static void tx_settle(void)
-{
-    if (tx.loose) {
-        tx_end_all();
-    }
-}
-
 int ext2_tx_begin(struct ext2_mount *mount, struct ext2_tx *t, uint32_t blocks, uint32_t revokes)
 {
-    (void)revokes;
     t->em = 0;
     if (!mount->journal) {
         return 0;
     }
-    tx_settle();
     if (tx.depth++ == 0) {
         tx.room = blocks;
-        tx.used = 0;
+        tx.revokes = revokes;
     }
     t->em = mount;
     return 0;
@@ -235,9 +217,24 @@ int ext2_tx_begin(struct ext2_mount *mount, struct ext2_tx *t, uint32_t blocks, 
 int ext2_tx_more(struct ext2_mount *mount, uint32_t blocks, uint32_t revokes)
 {
     (void)mount;
-    (void)revokes;
     tx.room += blocks;
+    tx.revokes += revokes;
     return 0;
+}
+
+/** Room that the handle has not is never the transaction's to give. */
+int ext2_tx_room(struct ext2_mount *mount, uint32_t blocks, uint32_t revokes)
+{
+    if (!mount->journal || (tx.room - tx.used >= blocks && tx.revokes - tx.forgot >= revokes)) {
+        return 0;
+    }
+    if (tx.depth != 1) {
+        broken("a release in a handle that is shared");
+    }
+    tx_end_all();
+    tx.room = blocks;
+    tx.revokes = revokes;
+    return 1;
 }
 
 void ext2_tx_end(struct ext2_tx *t)
@@ -248,6 +245,7 @@ void ext2_tx_end(struct ext2_tx *t)
     t->em = 0;
 }
 
+/** The superblock alone may change in no handle, for a report of damage. */
 int ext2_tx_access(struct ext2_mount *mount, struct bbuf *b, uint32_t at, uint32_t len, int fresh)
 {
     uint64_t blk = ((uint64_t)b->blk * BCACHE_BLOCK_BYTES + at) / SIZE;
@@ -255,17 +253,17 @@ int ext2_tx_access(struct ext2_mount *mount, struct bbuf *b, uint32_t at, uint32
     uint32_t i;
 
     (void)fresh;
-    if (!mount->journal) {
+    if (!mount->journal || (tx.depth == 0 && last == SB / SIZE)) {
         return 0;
     }
     if (tx.depth == 0) {
-        tx.loose = 1;
+        broken("a change in no handle");
     }
     for (; blk <= last; blk++) {
         for (i = 0; i < tx.used && tx.blocks[i] != blk; i++) {
         }
         if (i == tx.used) {
-            if (tx.used == BLOCKS || (tx.depth && tx.used == tx.room)) {
+            if (tx.used == BLOCKS || tx.used == tx.room) {
                 broken("a handle changes more blocks than it has room for");
             }
             tx.blocks[tx.used++] = blk;
@@ -287,8 +285,10 @@ int ext2_tx_dirty(struct ext2_mount *mount, struct bbuf *b, uint32_t at, uint32_
 
 int ext2_tx_forget(struct ext2_mount *mount, ext2_blk_t blk)
 {
-    (void)mount;
     (void)blk;
+    if (mount->journal && (tx.depth == 0 || tx.forgot++ == tx.revokes)) {
+        broken("a block forgotten in no handle, or past its room");
+    }
     return 0;
 }
 
@@ -679,7 +679,6 @@ static int volume_mount(const uint8_t *v, int sums, int end)
     }
     if (rc == 0 && end) {
         rc = ext2_orphan_end(em);
-        tx_settle();
         if (rc != 0) {
             broken("the end of the orphans fails");
         }

@@ -448,49 +448,35 @@ static uint8_t *disk_copy(void)
 
 #define TX_BLOCKS 256
 
-/* The caller's handle: how deep it is joined, the blocks it asked room for and
- * those it changed. `loose` is a handle nobody opened, of a file's release,
- * whose own handles come with the driver's; it has room for all. */
+/* The caller's handle: how deep it is joined, the blocks and the releases it
+ * asked room for, and the blocks it changed and the number it released. */
 static struct {
-    int depth, loose;
-    uint32_t room, used;
+    int depth;
+    uint32_t room, used, revokes, forgot;
     uint64_t blocks[TX_BLOCKS];
 } tx;
 
-/* The handles ended that changed a block, since a row last set it to 0; the
- * room one lacked; and the copies made at their ends, of one in `shots_of`, or
- * of none for 0. */
-static int tx_ended, tx_short;
+/* The handles ended that changed a block, since a row last set it to 0; those
+ * that asked for too little room, and the changes made in none; the rounds of a
+ * release refused to a handle that is shared; the copies made at the ends of
+ * handles, of one in `shots_of`, or of none for 0. */
+static int tx_ended, tx_short, tx_none, tx_refused;
+static int tx_forgot; /* the blocks released as metadata */
 static int shots_of, shot_count;
 #define SHOTS 512
 static struct shot shots[SHOTS];
 
 static struct ext2_mount *em; /* the mounted volume */
 
-/** The end of a handle: what is changed by now is whole, with the bits of the
- * blocks it freed, which the driver without a journal keeps for later. */
+/** The end of a handle: what is changed by now is whole. */
 static void tx_end_all(void)
 {
     int changed = tx.used != 0;
 
-    tx.depth = 0;
-    tx.loose = 1;
-    if (em && em->lates) {
-        (void)ext2_late_free(em);
-    }
+    tx.used = tx.forgot = 0;
     tx_ended += changed;
     if (changed && shots_of && tx_ended % shots_of == 0 && shot_count < SHOTS) {
         shots[shot_count++].bytes = disk_copy();
-    }
-    tx.loose = 0;
-    tx.used = 0;
-}
-
-/** End the handle of a release that has returned. */
-static void tx_settle(void)
-{
-    if (tx.loose) {
-        tx_end_all();
     }
 }
 
@@ -504,15 +490,13 @@ static void shots_clear(void)
 
 int ext2_tx_begin(struct ext2_mount *em, struct ext2_tx *t, uint32_t blocks, uint32_t revokes)
 {
-    (void)revokes;
     t->em = 0;
     if (!em->journal) {
         return 0;
     }
-    tx_settle();
     if (tx.depth++ == 0) {
         tx.room = blocks;
-        tx.used = 0;
+        tx.revokes = revokes;
     }
     t->em = em;
     return 0;
@@ -521,9 +505,33 @@ int ext2_tx_begin(struct ext2_mount *em, struct ext2_tx *t, uint32_t blocks, uin
 int ext2_tx_more(struct ext2_mount *em, uint32_t blocks, uint32_t revokes)
 {
     (void)em;
-    (void)revokes;
     tx.room += blocks;
+    tx.revokes += revokes;
     return 0;
+}
+
+/** Whether a block of the volume may change in no handle: the superblock's, for
+ * the report of damage that a mount meets, which the driver makes at once. */
+static int tx_outside(uint64_t blk)
+{
+    return blk == 1024 / em->block_size;
+}
+
+/** Room that the handle has not is never the transaction's to give, so that a
+ * release has as many ends as it can. */
+int ext2_tx_room(struct ext2_mount *em, uint32_t blocks, uint32_t revokes)
+{
+    if (!em->journal || (tx.room - tx.used >= blocks && tx.revokes - tx.forgot >= revokes)) {
+        return 0;
+    }
+    if (tx.depth != 1) {
+        tx_refused++;
+        return -EIO;
+    }
+    tx_end_all();
+    tx.room = blocks;
+    tx.revokes = revokes;
+    return 1;
 }
 
 void ext2_tx_end(struct ext2_tx *t)
@@ -537,13 +545,16 @@ void ext2_tx_end(struct ext2_tx *t)
 int ext2_tx_access(struct ext2_mount *em, struct bbuf *b, uint32_t at, uint32_t len, int fresh)
 {
     uint32_t i;
+    int rc;
 
     (void)fresh;
     if (!em->journal) {
         return 0;
     }
     if (tx.depth == 0) {
-        tx.loose = 1;
+        rc = tx_outside(((uint64_t)b->blk * BCACHE_BLOCK_BYTES + at) / em->block_size) ? 0 : -EIO;
+        tx_none += rc != 0;
+        return rc;
     }
     for (; len > 0;) {
         uint32_t take = em->block_size - (at & (em->block_size - 1));
@@ -552,7 +563,7 @@ int ext2_tx_access(struct ext2_mount *em, struct bbuf *b, uint32_t at, uint32_t 
         for (i = 0; i < tx.used && tx.blocks[i] != blk; i++) {
         }
         if (i == tx.used) {
-            if (tx.used == TX_BLOCKS || (tx.depth && tx.used == tx.room)) {
+            if (tx.used == TX_BLOCKS || tx.used == tx.room) {
                 tx_short++;
                 return -ENOSPC;
             }
@@ -578,8 +589,20 @@ int ext2_tx_dirty(struct ext2_mount *em, struct bbuf *b, uint32_t at, uint32_t l
 
 int ext2_tx_forget(struct ext2_mount *em, ext2_blk_t blk)
 {
-    (void)em;
     (void)blk;
+    if (!em->journal) {
+        return 0;
+    }
+    if (tx.depth == 0) {
+        tx_none++;
+        return -EIO;
+    }
+    if (tx.forgot == tx.revokes) {
+        tx_short++;
+        return -ENOSPC;
+    }
+    tx.forgot++;
+    tx_forgot++;
     return 0;
 }
 
@@ -800,11 +823,29 @@ static int sound(uint8_t *v, const char *what)
     return rc == 0;
 }
 
-/* The files of the tree: small ones, one with an indirect block, a hole. */
-#define FILES 24
+/* The files of the tree: small ones, one with an indirect block, a hole. And
+ * the pieces of the wide one, 4 MiB apart, each with a pointer block to itself
+ * for blocks of 1 KiB and of 4 KiB. */
+#define FILES  24
+#define PIECES 60
 
-/** Make the tree the volumes hold: FILES files, `many` empty ones, a link that
- * fits its inode and a long one, a directory. */
+/** Make the wide file of the tree. */
+static void tree_wide(void)
+{
+    void *f = fopen(fix_path("tree/wide"), "wb");
+    int i, ok = f != 0;
+
+    for (i = 0; ok && i < PIECES; i++) {
+        ok = fseek(f, i * 4194304L, 0) == 0 && fwrite("piece", 1, 5, f) == 5;
+    }
+    if (!ok || fclose(f) != 0) {
+        printf("ext2_orphan_hosttest: the wide file was not made\n");
+        exit(1);
+    }
+}
+
+/** Make the tree the volumes hold: FILES files and the wide one, `many` empty
+ * ones, a link that fits its inode and a long one, a directory. */
 static void tree_make(int many)
 {
     static char bytes[200000];
@@ -828,6 +869,7 @@ static void tree_make(int many)
             exit(1);
         }
     }
+    tree_wide();
     memset(target, 'x', sizeof(target));
     target[sizeof(target) - 1] = 0;
     snprintf(path, sizeof(path), "%s/slow", fix_path("tree"));
@@ -841,13 +883,15 @@ static void tree_make(int many)
     }
 }
 
+static int group_blocks; /* of the next volume made, or 0 for all it can have */
+
 /** A volume of `mib` MiB of the tree, with blocks of `block` bytes, the
  * features `features` beside ext3's and an orphan file of `file` blocks. It
  * becomes the size of the disk. */
 static uint8_t *volume_make(int block, const char *features, int file, int mib)
 {
     const char *path = fix_path("made.img");
-    char bs[16], size[16], ext[64], out[2048];
+    char bs[16], size[16], ext[64], per[16], out[2048];
     const char *argv[] = {host_tool_path("mke2fs"),
                           "-q",
                           "-F",
@@ -859,6 +903,8 @@ static uint8_t *volume_make(int block, const char *features, int file, int mib)
                           "256",
                           "-N",
                           "512",
+                          "-g",
+                          per,
                           "-J",
                           block == 1024 ? "size=1" : "size=4",
                           "-O",
@@ -874,6 +920,7 @@ static uint8_t *volume_make(int block, const char *features, int file, int mib)
 
     snprintf(bs, sizeof(bs), "%d", block);
     snprintf(size, sizeof(size), "%dM", mib);
+    snprintf(per, sizeof(per), "%d", group_blocks ? group_blocks : block * 8);
     snprintf(ext, sizeof(ext), "orphan_file_size=%dk", (file ? file : 1) * block / 1024);
     remove(path);
     if (host_command(argv, 0, 0, out, sizeof(out)) != 0) {
@@ -951,7 +998,6 @@ static int volume_mount(const uint8_t *v, int end)
     rc = ext2_orphan_open(em);
     if (rc == 0 && end) {
         rc = ext2_orphan_end(em);
-        tx_settle();
     }
     heap_left = -1;
     reads_left = -1;
@@ -1132,7 +1178,6 @@ static int file_touch(struct file *f)
 static void file_close(struct file *f)
 {
     ext2_put(&mnt, f->n);
-    tx_settle();
     f->n = 0;
     f->is = f->is == F_GONE ? F_FREED : f->is;
 }
@@ -1299,6 +1344,190 @@ static int count_of(const char *text, const char *needle)
     return n;
 }
 
+/** The handles that end the orphans of the volume `v` as in `after`: one for
+ * each, and another for a file with blocks to free. */
+static int handles_of(uint8_t *v, uint8_t *after)
+{
+    uint32_t last = rd32(v + SB), ino;
+    int n = 9 + 8;
+
+    for (ino = 11; ino <= last; ino++) {
+        n += v_taken(v, ino, 0) && rd32(v_inode(v, ino) + 28) != rd32(v_inode(after, ino) + 28);
+    }
+    return n;
+}
+
+/** The end of a truncation in a handle that its caller shares and that has no
+ * room for it: refused, with nothing committed before the caller's own end, and
+ * done by the next call. */
+static void shared_row(const uint8_t *made)
+{
+    struct ext2_tx t;
+    struct file f;
+    int rc = volume_mount(made, 1), listed;
+
+    file_hold(&f, "f7");
+    (void)ext2_tx_begin(em, &t, 8, 2);
+    rc |= file_halve(&f);
+    tx_ended = tx_refused = 0;
+    check(rc == 0 && file_cut(&f) == -EIO && tx_refused == 1 && tx_ended == 0,
+          "a truncation in too small a handle: %d refused, %d ended", tx_refused, tx_ended);
+    ext2_tx_end(&t);
+    check(tx_ended == 1 && named_right(&f, 1, &listed), "its file lost its note");
+    check(file_cut(&f) == 0 && named_right(&f, 1, &listed) && em->orphans.noted == 0,
+          "the truncation again");
+    file_close(&f);
+    volume_unmount();
+    (void)sound(disk, "a truncation in a shared handle");
+}
+
+/** Take a free block of the volume `v`, in its bitmap alone, for e2fsck to
+ * count: its number. It is in the group `g` places before the last one. */
+static uint32_t block_take(uint8_t *v, uint32_t g)
+{
+    uint32_t bs = v_block(v), first = rd32(v + SB + 20), per = rd32(v + SB + 32), i;
+    uint8_t *map;
+
+    g = (rd32(v + SB + 4) - first) / per - 1 - g;
+    map = v + (uint64_t)rd32(v + (uint64_t)(first + 1) * bs + g * 32) * bs;
+    for (i = 0; i < per && (map[i / 8] >> (i % 8) & 1); i++) {
+    }
+    if (i == per) {
+        printf("ext2_orphan_hosttest: group %u is full\n", (unsigned)g);
+        exit(1);
+    }
+    map[i / 8] |= (uint8_t)(1u << (i % 8));
+    return first + g * per + i;
+}
+
+/** Spread the blocks of the file in `slot` over the last 30 groups of `v`, one
+ * after the other, and give it the attribute block `b`, or none for 0. */
+static void scatter(uint8_t *v, uint8_t *slot, uint32_t b)
+{
+    uint32_t bs = v_block(v), i, n = (rd32(slot + 4) + bs - 1) / bs;
+
+    for (i = 0; i < n; i++) {
+        uint32_t to = block_take(v, i % 30);
+
+        memcpy(v + (uint64_t)to * bs, v + (uint64_t)rd32(v_pointer(v, slot, i)) * bs, bs);
+        wr32(v_pointer(v, slot, i), to);
+    }
+    wr32(slot + 104, b);
+}
+
+/** An empty block of attributes that `refs` files share: its number. */
+static uint32_t attributes(uint8_t *v, uint32_t refs)
+{
+    uint32_t b = block_take(v, 30);
+    uint8_t *at = v + (uint64_t)b * v_block(v);
+
+    memset(at, 0, v_block(v));
+    wr32(at, 0xEA020000u);
+    wr32(at + 4, refs);
+    wr32(at + 8, 1);
+    return b;
+}
+
+/** Files whose release takes more than one handle: the wide one, for its
+ * pointer blocks, and with `spread`, on a volume of many groups, two whose
+ * blocks lie in all of them, with a block of attributes each, one of these
+ * shared with a third. Cut in half and freed, by a mount and at work, with a
+ * stop after each handle. `metadata` is the number of pointer, attribute and
+ * link blocks the two passes release. */
+static void long_run(const char *features, int spread, const int metadata[2], const char *what)
+{
+    static const char *const names[] = {"wide", "f1", "f5", "f9", "slow"};
+    static char said[16384];
+    struct file f[5];
+    uint8_t *made, *v;
+    int i, listed, pass, rc, ended;
+
+    group_blocks = spread ? 256 : 0;
+    made = volume_make(spread ? 1024 : 4096, features, 2, 12);
+    group_blocks = 0;
+    if (spread) {
+        uint32_t two = attributes(made, 2);
+
+        for (i = 1; i <= 3; i++) {
+            uint32_t ino;
+
+            (void)volume_mount(made, 1);
+            file_hold(&f[i], names[i]);
+            ino = f[i].n->ino;
+            file_close(&f[i]);
+            volume_unmount();
+            scatter(made, v_inode(made, ino), i == 1 ? attributes(made, 1) : two);
+        }
+        rc = fsck(made, "-fy", said, sizeof(said), 1);
+        check(rc <= 1 && sound(made, what), "%s: the volume was not made: %d", what, rc);
+    }
+    for (pass = 0; pass < 2; pass++) {
+        rc = volume_mount(made, 1);
+        for (i = 0; i < 5; i++) {
+            file_hold(&f[i], names[i]);
+        }
+        rc |= pass ? file_unlink(&f[0]) : file_halve(&f[0]);
+        rc |= file_unlink(&f[1]) | file_halve(&f[2]) | file_unlink(&f[3]) | file_unlink(&f[4]);
+        check(rc == 0 && named_right(f, 5, &listed), "%s: the notes", what);
+        v = disk_copy();
+        tx_ended = tx_forgot = 0;
+        shots_of = 1;
+        rc = pass ? 0 : file_cut(&f[0]);
+        rc |= file_cut(&f[2]);
+        for (i = 0; i < 5; i++) {
+            file_close(&f[i]);
+        }
+        check(rc == 0 && em->orphans.noted == 0, "%s: the end at work: %d", what, rc);
+        check(tx_ended > 2 * 5 && tx_forgot == metadata[pass],
+              "%s: %d handles and %d blocks forgotten at work", what, tx_ended, tx_forgot);
+        ended = tx_ended;
+        volume_unmount();
+        (void)sound(disk, what);
+        recovered(v, what);
+        shots_of = 0;
+        check(tx_ended == 2 * ended && tx_forgot == 2 * metadata[pass],
+              "%s: %d handles and %d blocks forgotten with the mount's", what, tx_ended, tx_forgot);
+        for (i = 0; i < shot_count; i++) {
+            recovered(shots[i].bytes, what);
+        }
+        shots_clear();
+        free(v);
+    }
+    free(made);
+}
+
+/** The same files freed on a volume without a journal, where a release has no
+ * handles and keeps some bits for later. */
+static void plain_row(void)
+{
+    static const char *const names[] = {"wide", "f1", "f3", "f4", "slow"};
+    uint8_t *made = volume_make(4096, "^orphan_file", 0, 12);
+    struct file f[5];
+    int i, rc = volume_mount(made, 1);
+
+    em->journal = 0;
+    for (i = 0; i < 5; i++) {
+        file_hold(&f[i], names[i]);
+        rc |= file_unlink(&f[i]);
+    }
+    for (i = 0; i < 5; i++) {
+        file_close(&f[i]);
+    }
+    volume_unmount();
+    check(rc == 0 && sound(disk, "without a journal"), "a release without a journal: %d", rc);
+    free(made);
+}
+
+/** Releases longer than a handle. */
+static void long_rows(void)
+{
+    static const int one[] = {43, 64}, many[] = {46, 68};
+
+    long_run("^orphan_file", 0, one, "long, the list");
+    long_run("orphan_file,^resize_inode", 1, many, "long, the file");
+    plain_row();
+}
+
 /** A stop after each handle that ends the orphans, and e2fsck's own end of the
  * same ones beside ours. */
 static void cuts_rows(void)
@@ -1324,11 +1553,13 @@ static void cuts_rows(void)
         shots_of = 0;
         check(strstr(records, "orphans: 9 removed, 8 cut to their size, 0 bad") != 0,
               "%s: the record: %.160s", forms[k].what, records);
-        check(shot_count == 9 + 2 * 8, "%s: %d handles", forms[k].what, shot_count);
+        i = handles_of(v, disk);
+        check(shot_count == i, "%s: %d handles, not %d", forms[k].what, shot_count, i);
         for (i = 0; i < shot_count; i++) {
             recovered(shots[i].bytes, "a stop at the end of the orphans");
         }
         shots_clear();
+        shared_row(made);
         own = memory(disk_bytes);
         memcpy(own, v, disk_bytes);
         if (k & 1) {
@@ -1393,14 +1624,16 @@ static void sums_rows(void)
     uint8_t *made = volume_make(4096, "orphan_file,metadata_csum", 2, 12);
     uint8_t *v;
     static char said[16384];
+    struct ext2_tx t;
     struct file f;
     int rc, listed;
 
     rc = volume_mount(made, 1);
     check(rc == 0 && em->orphans.count == 2, "mke2fs's checksums: %d: %s", rc, records);
     file_hold(&f, "f1");
+    (void)ext2_tx_begin(em, &t, 2, 0);
     rc = file_note(&f);
-    tx_settle();
+    ext2_tx_end(&t);
     f.is = F_HALF;
     check(rc == 0 && named_right(&f, 1, &listed) && listed == 0, "a note with a checksum: %d", rc);
     v = disk_copy();
@@ -1828,9 +2061,9 @@ int main(int argc, char **argv)
     static const struct {
         const char *name;
         void (*rows)(void);
-    } groups[] = {{"work", work_rows},    {"cuts", cuts_rows}, {"full", full_rows},
-                  {"sums", sums_rows},    {"list", list_rows}, {"file", file_rows},
-                  {"faults", faults_rows}};
+    } groups[] = {{"work", work_rows}, {"cuts", cuts_rows},    {"long", long_rows},
+                  {"full", full_rows}, {"sums", sums_rows},    {"list", list_rows},
+                  {"file", file_rows}, {"faults", faults_rows}};
     char flag[32];
     unsigned i;
 
@@ -1845,6 +2078,7 @@ int main(int argc, char **argv)
     }
     free(disk);
     check(tx_short == 0, "%d handles had too little room", tx_short);
+    check(tx_none == 0, "%d changes in no handle", tx_none);
     if (fails) {
         printf("ext2_orphan_hosttest: %d rows failed\n", fails);
         return 1;
