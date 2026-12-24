@@ -47,7 +47,8 @@ static const unsigned char ia32_order[IA32_GREGS] = {
 
 /**
  * Write the low halves of `t`'s saved registers in i386's note order.
- * The caller holds the big lock and supplies IA32_GREGS words at `regs`.
+ * The caller supplies IA32_GREGS words at `regs`; `t` is itself, or a thread
+ * that stands still for its core file.
  */
 void ia32_regs_get(const process_t *t, uint32_t *regs)
 {

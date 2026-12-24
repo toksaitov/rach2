@@ -240,8 +240,7 @@ static __inline__ uint64_t block_sectors(const block_device_t *device)
  * Give `device` the size `sectors` for readers of `block_sectors`, with
  * interrupts off, so that no reader in an interrupt of this processor
  * spins on the odd count. Writers of one device are serialized by its
- * driver's lock, or by the big lock where only processes set it; x86 keeps
- * stores in order, so no fence is needed.
+ * driver's lock; x86 keeps stores in order, so no fence is needed.
  */
 static __inline__ void block_set_sectors(block_device_t *device, uint64_t sectors)
 {
@@ -814,7 +813,7 @@ int block_lag_stats(struct block_lag_stats *s);
 /**
  * Under `rach2.blocklag`, register the wrapper's control file,
  * /sys/kernel/debug/block/lag (lagctl.c), and its choice of the transfers
- * to fail; nothing otherwise. The boot calls it once, under the big lock.
+ * to fail; nothing otherwise. The boot calls it once.
  */
 void block_lag_ctl_init(void);
 

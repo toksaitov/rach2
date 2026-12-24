@@ -18,9 +18,8 @@ struct workq;
  *
  * What holds for every work:
  *
- *   - `fn` runs in a thread of the kernel without the big lock, with
- *     interrupts on and no lock held, and may sleep. One that needs the big
- *     lock takes it and gives it back.
+ *   - `fn` runs in a thread of the kernel, with interrupts on and no lock
+ *     held, and may sleep.
  *   - `fn` never runs in two threads at once. A work queued while it runs
  *     runs once more after that.
  *   - `fn` may queue its own work again, and may free the record it is in:
@@ -90,7 +89,7 @@ extern struct workq *const work_shared;
 struct workq *workq_create(const char *name, unsigned int flags);
 
 /** Start the first thread of every queue made so far, once the first program
- * has its pid. The big lock is held. */
+ * has its pid. */
 void work_threads_start(void);
 
 /** Whether the threads run, so that a work queued now is run: from the first
@@ -131,10 +130,9 @@ int work_pending(struct work *work);
  * freed. A queueing meanwhile, `fn`'s own among them, does nothing, so a work
  * that starts itself again stops too.
  *
- * It may sleep, and gives the big lock up while it does, as every sleep, so
- * the caller looks again at what that lock guards. It holds no lock that `fn`
- * takes, which the lock checker reports, whether `fn` runs at that moment or
- * not. `fn` itself does not call it: that is logged, and it does not wait.
+ * It may sleep. The caller holds no lock that `fn` takes, which the lock
+ * checker reports, whether `fn` runs at that moment or not. `fn` itself does
+ * not call it: that is logged, and it does not wait.
  */
 int work_cancel_wait(struct work *work);
 

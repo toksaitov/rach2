@@ -484,8 +484,7 @@ int pci_resource_claimable(uint8_t bus, uint8_t device, uint8_t function, int i)
  * pci_lock_rescan_remove, which a hot plug holds, and in one lock for all
  * functions the lock of a device that Linux's driver core holds while a
  * write to /sys binds or unbinds it. So no function is bound while its card
- * is ejected, and none goes to two drivers. May sleep. A driver that still
- * needs the big lock in its probe or its removal takes it under this one.
+ * is ejected, and none goes to two drivers. May sleep.
  */
 void pci_rescan_lock(void);
 

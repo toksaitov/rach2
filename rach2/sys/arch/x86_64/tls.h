@@ -96,7 +96,7 @@ int tls_entry_set(struct process *t, uint32_t entry, const struct user_desc *u);
 
 /** The base a load of the selector `sel` gives FS or GS in `t`, as Linux's
  * `x86_fsgsbase_read_task` reads it: a TLS or LDT entry's base, else 0.
- * The caller holds the big lock, which protects the table's lifetime. */
+ * The call holds `t`'s address space, with which its table goes (ldt.c). */
 uintptr_t tls_selector_base(const struct process *t, unsigned int sel);
 
 #endif /* _X86_64_TLS_H_ */
