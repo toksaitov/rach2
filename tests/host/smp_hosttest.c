@@ -21,18 +21,20 @@
  * kept it is interrupted and gives it up for the kernel's. A stop asks every
  * other processor and waits a second for one that does not stop, then sends it
  * an NMI, which the real `smp_stop_nmi` takes, run as that processor; each
- * processor that stops, by the interrupt's `smp_service` or by the NMI, runs
- * `k_panic_hook` before it marks itself stopped. A call (`smp_call`) to the
- * caller's own processor runs at once with interrupts off; one to another
- * processor runs in that processor's `smp_service`, whose slot is cleared only
- * after the function returns; and the wait for one ends when the processor goes
- * offline. A wait that spins `RELAX_BOUND` turns of `arch_relax` has lost the
- * test that ends it: the model fails the run and ends the wait, instead of
- * stalling the suite. At boot the wait for a started processor ends at
- * `CPU_ONLINE_WAIT_US`, and a processor that comes after it stops, neither
- * online nor counted. The profiler's sample of a hold of the big lock walks the
- * frames of the interrupted thread's kernel stack and stops at a saved frame
- * pointer above it, the user's value that the outermost kernel frame holds. The
+ * processor that stops, by the interrupt's `smp_ipi` or by the NMI, runs
+ * `k_panic_hook` before it marks itself stopped. A turn of a wait with
+ * interrupts off (`smp_service`) takes a stop in a panic alone. A call
+ * (`smp_call`) to the caller's own processor runs at once with interrupts off;
+ * one to another processor runs in that processor's `smp_service`, whose slot
+ * is cleared only after the function returns; and the wait for one ends when
+ * the processor goes offline. A wait that spins `RELAX_BOUND` turns of
+ * `arch_relax` has lost the test that ends it: the model fails the run and ends
+ * the wait, instead of stalling the suite. At boot the wait for a started
+ * processor ends at `CPU_ONLINE_WAIT_US`, and a processor that comes after it
+ * stops, neither online nor counted. The profiler's sample of a hold of the big
+ * lock walks the frames of the interrupted thread's kernel stack and stops at a
+ * saved frame pointer above it, the user's value that the outermost kernel
+ * frame holds. The
  * big lock's counts: each processor's calls in its own tally, summed by
  * bkl/calls; a hold charged to the entry of a thread that ran without the lock;
  * the takes after an idle wait and a switch under their own keys; each thread's
@@ -165,10 +167,19 @@ static int service(void)
     return 0;
 }
 
-/** No processor has begun a panic here. */
+/** `smp_ipi`, for `run_as`. */
+static int interrupt(void)
+{
+    smp_ipi();
+    return 0;
+}
+
+static int panicking; /* a processor has begun a panic (`row_stop_in_wait`) */
+
+/** Whether a processor has begun a panic. */
 int k_panicking(void)
 {
-    return 0;
+    return panicking;
 }
 
 /** The run queues' lock, which the filter's write takes: the rows run on
@@ -208,7 +219,7 @@ void platform_cpu_nmi(int cpu)
 
 /** Count an interrupt sent to `cpu` and answer its requests at once: a
  * stop, when `takes_stop` says so, and a function to run, by the real
- * `smp_service` run there; a page to drop, and a directory to give up for
+ * `smp_ipi` run there; a page to drop, and a directory to give up for
  * the kernel's, as `smp_service` would. When `goes_offline` says so, the
  * processor goes offline instead and answers nothing. */
 void platform_cpu_ipi(int cpu)
@@ -222,7 +233,7 @@ void platform_cpu_ipi(int cpu)
         return;
     }
     if ((c->stop_request && takes_stop[cpu]) || c->call_fn) {
-        run_as(cpu, service);
+        run_as(cpu, interrupt);
         return;
     }
     if (c->tlb_request) {
@@ -925,6 +936,25 @@ static void row_stop(void)
           "and neither the caller nor the stuck processor runs the hook");
 }
 
+/**
+ * A processor asked to stop while it waits with interrupts off, as for a
+ * spinlock while it holds another, goes on waiting, and stops at a turn of
+ * the wait only once a processor has begun a panic. Processor 3, which
+ * `row_stop` left running with its stop asked, is the one that waits.
+ */
+static void row_stop_in_wait(void)
+{
+    struct percpu *c = &cpu_table[3];
+
+    run_as(3, service);
+    check(c->stop_request && !c->stopped && hooked[3] == 0,
+          "a turn of a wait with interrupts off does not take a power off's stop");
+    panicking = 1;
+    run_as(3, service);
+    panicking = 0;
+    check(c->stopped && hooked[3] == 1 && !hooked_late[3], "and takes a panic's");
+}
+
 /* What the last function `smp_call` ran saw: the processor, its argument,
  * whether interrupts were off and whether its slot still named it, and
  * how many times it ran. */
@@ -1054,6 +1084,7 @@ int main(void)
           "a release leaves processors in other directories alone");
 
     row_stop();
+    row_stop_in_wait();
 
     k_memset(cpu_table, 0, sizeof(cpu_table));
     cpus_online = 1;
