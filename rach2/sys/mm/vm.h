@@ -545,8 +545,9 @@ int vm_insert_like(vm_space_t *vm, uintptr_t start, uintptr_t end, const vma_t *
  * borders it, has the same kind, file, policy and protection but for the
  * access bits, continues its page numbers and has an identity that is not a
  * fork's copy (mm/rmap.c, find_mergeable_anon_vma), and otherwise a new one.
- * The caller holds the regions' lock to write, or holds it to read and
- * changes the space as it stands under the big lock.
+ * The caller holds the regions' lock to write, or to read with the space's
+ * page-table lock, as Linux's takes mm->page_table_lock against the other
+ * threads (mm/rmap.c, __anon_vma_prepare).
  */
 void vm_anon_prepare(vm_space_t *vm, vma_t *r);
 
