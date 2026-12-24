@@ -2329,11 +2329,6 @@ void vfs_mount_flags_set(struct vfs_mount *m, uint32_t mask, uint32_t flags);
  * it. Returns whether the file system was writable. Does not sleep. */
 int vfs_mount_stop(struct vfs_mount *base, int error);
 
-/** Whether mounts of `type` are made, shut down and unmounted without the big
- * lock: those of the types that are all in memory and of a type that says so
- * (VFS_ENDS_MOUNTS). */
-int vfs_type_unlocked(const struct vfs_type *type);
-
 /**
  * The file system `base` shows halted after an error its own check must
  * repair: `base` and every bind of it go read-only for the rest of their
