@@ -19,21 +19,6 @@ void init_syscall(void);
  */
 int in_compat_syscall(void);
 
-/* The ABIs of `syscall_unlock`: the kernel's own table, and on x86-64 the
- * i386 table of a call SC_COMPAT marks. */
-#define SYSCALL_ABI_NATIVE 0
-#define SYSCALL_ABI_IA32   1
-
-/**
- * Run the calls of `abi` that dispatch to `handler` without the big lock,
- * as Linux runs every call: the handler takes the locks of what it touches.
- * Every number the table gives `handler` is marked, so the call is made
- * once the table is filled: in `init_syscall`, or at the end of the
- * architecture's fill (`arch_syscall_init`, `ia32_syscall_init`). A
- * handler on no number, or an ABI this kernel does not have, marks nothing.
- */
-void syscall_unlock(int abi, syscall_fn_t handler);
-
 /*
  * A system call a part of the kernel adds to the tables from its own files
  * (`syscall_register`), in place of a line in each architecture's fill. Its
@@ -51,8 +36,6 @@ struct syscall_def {
      * arguments as every shared handler does and asks `in_compat_syscall`
      * where the two ABIs differ. */
     syscall_fn_t compat;
-    /* Nonzero for a call that runs without the big lock (`syscall_unlock`). */
-    int unlocked;
 };
 
 /**
@@ -65,15 +48,8 @@ struct syscall_def {
  */
 int syscall_register(const struct syscall_def *def);
 
-/**
- * Whether the system call in `params` takes the big lock at its entry: nonzero
- * unless its number has no handler or a marked one (`syscall_unlock`), and the
- * thread has no descriptor holds left from before. A traced thread's call is
- * judged by its number as an untraced one is: its stops take no big lock, and
- * the dispatcher takes it for the handler when the number the tracer leaves at
- * the entry stop needs it, as it does for the number a seccomp filter's
- * SECCOMP_RET_TRACE stop leaves. Interrupts are off.
- */
+/** Whether the system call in `params` takes the big lock at its entry: only
+ * one of no thread, which has no record to note the frame in. */
 int syscall_entry_locked(const isr_params_t *params);
 
 /**
@@ -85,8 +61,7 @@ int syscall_entry_locked(const isr_params_t *params);
  * leaves the rest marked. The backlog is the one the thread's datagrams wait
  * on, though the thread has moved to another processor since; while another
  * processor drains that one, the return waits for it to deliver what is there.
- * It delivers in brackets of its own (net.h) and takes no big lock, so the
- * return waits for no other processor's call. Interrupts are off.
+ * It delivers in brackets of its own (net.h). Interrupts are off.
  */
 void syscall_loop_drain(void);
 
@@ -113,13 +88,12 @@ struct process;
 
 /**
  * A copy of descriptor `fd` of `p`, another process or the caller, into
- * `*out`, taken under its table's lock with what a descriptor in flight
- * holds: a reference to its description and to a socket. The owner
- * may then close the descriptor, with or without the big lock, and what the
- * copy names stays until `fd_peek_drop`, as Linux's /proc holds the file
- * `fget_task` finds (`proc_fd_link`, fs/proc/fd.c:182) or `get_file` takes
- * under `file_lock` (`seq_show`, fs/proc/fd.c:39-46). 0, or -EBADF for a
- * descriptor that is not open, or of a process with no table.
+ * `*out`, taken under its table's lock with what a descriptor in flight holds:
+ * a reference to its description and to a socket. The owner may then close the
+ * descriptor, and what the copy names stays until `fd_peek_drop`, as Linux's
+ * /proc holds the file `fget_task` finds (`proc_fd_link`, fs/proc/fd.c:182) or
+ * `get_file` takes under `file_lock` (`seq_show`, fs/proc/fd.c:39-46). 0, or
+ * -EBADF for a descriptor that is not open, or of a process with no table.
  */
 int fd_peek_hold(const struct process *p, int fd, struct fd_entry *out);
 
@@ -153,13 +127,12 @@ void fd_unkeep(struct fd_kept *kept);
 /** Transfer through an io_uring request's held file. `pos` is -1 for the
  * description's position; `count` names bytes or iovec elements as `vector`
  * says. Returns a byte count or -errno. May sleep. The caller keeps the entry
- * through the call, which takes the big lock where a read or a write of the
- * file does. */
+ * through the call. */
 int32_t fd_ring_rw(struct fd_entry *e, uintptr_t addr, uint32_t count, int64_t pos, int write,
                    int vector);
 
 /** Sync the file of a held io_uring request, by fdatasync when `data` is set.
- * Returns 0 or -errno. May sleep. It takes the big lock where fsync does. */
+ * Returns 0 or -errno. May sleep. */
 int32_t fd_ring_sync(struct fd_entry *e, int data);
 
 struct utsns;

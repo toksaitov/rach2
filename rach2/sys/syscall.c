@@ -21,7 +21,6 @@
 #include "mouse.h"
 #include "proc/process.h"
 #include "proc/sched.h"
-#include "proc/smp.h"
 #include "proc/elf.h"
 #include "proc/uimage.h"
 #include "proc/futex.h"
@@ -33,7 +32,6 @@
 #include "proc/process_vm.h"
 #include "proc/rseq.h"
 #include "proc/seccomp.h"
-#include "proc/smp.h"
 #include "proc/ns.h"
 #include "lib/krandom.h"
 #include "lib/kerrno.h"
@@ -216,26 +214,7 @@ static syscall_fn_t _ia32_syscall_table[IA32_SYSCALL_TABLE_SIZE];
 
 /* The compat ioctl (arch/x86_64/ia32_ioctl.c), which restarts as ioctl does
  * (`syscall_restartable`). */
-long compat_sys_ia32_clone(isr_params_t *params);
 long compat_sys_ioctl(isr_params_t *params);
-
-/* These i386 entries (arch/x86_64/ia32_signal.c) call the native handlers
- * and enter without the big lock as they do (`init_syscall`). */
-long compat_sys_ptrace(isr_params_t *params);
-long compat_sys_execve(isr_params_t *params);
-long compat_sys_execveat(isr_params_t *params);
-long compat_sys_rt_sigprocmask(isr_params_t *params);
-long compat_sys_rt_sigqueueinfo(isr_params_t *params);
-long compat_sys_rt_tgsigqueueinfo(isr_params_t *params);
-/* i386 socketcall uses the same per-family lock dispatch as native calls. */
-long compat_sys_socketcall(isr_params_t *params);
-#endif
-
-/* The numbers of each table whose calls run without the big lock
- * (`syscall_unlock`), a bit each. */
-static uint32_t _syscall_unlocked[(SYSCALL_TABLE_SIZE + 31) / 32];
-#if defined(IA32_SYSCALL_TABLE_SIZE)
-static uint32_t _ia32_syscall_unlocked[(IA32_SYSCALL_TABLE_SIZE + 31) / 32];
 #endif
 
 /** The table the call in `params` is numbered in, and its size in `size`:
@@ -251,30 +230,6 @@ static syscall_fn_t *syscall_table_of(const isr_params_t *params, uint32_t *size
     (void)params;
     *size = SYSCALL_TABLE_SIZE;
     return _syscall_table;
-}
-
-void syscall_unlock(int abi, syscall_fn_t handler)
-{
-    syscall_fn_t *table = _syscall_table;
-    uint32_t *bits = _syscall_unlocked;
-    uint32_t size = SYSCALL_TABLE_SIZE, i;
-
-    if (abi == SYSCALL_ABI_IA32) {
-#if defined(IA32_SYSCALL_TABLE_SIZE)
-        table = _ia32_syscall_table;
-        bits = _ia32_syscall_unlocked;
-        size = IA32_SYSCALL_TABLE_SIZE;
-#else
-        return;
-#endif
-    } else if (abi != SYSCALL_ABI_NATIVE) {
-        return;
-    }
-    for (i = 0; i < size; i++) {
-        if (handler != 0 && table[i] == handler) {
-            bits[i / 32] |= 1u << (i % 32);
-        }
-    }
 }
 
 #if defined(IA32_SYSCALL_TABLE_SIZE)
@@ -308,12 +263,7 @@ int syscall_register(const struct syscall_def *def)
 #if defined(IA32_SYSCALL_TABLE_SIZE)
     rc = nr < 0 && def->nr_i386 < 0 ? -EINVAL : syscall_compat_free(def->nr_i386);
     if (rc == 0 && def->nr_i386 >= 0) {
-        int compat = def->nr_i386;
-
-        _ia32_syscall_table[compat] = def->compat ? def->compat : def->native;
-        if (def->unlocked) {
-            _ia32_syscall_unlocked[compat / 32] |= 1u << (compat % 32);
-        }
+        _ia32_syscall_table[def->nr_i386] = def->compat ? def->compat : def->native;
     }
 #else
     rc = nr < 0 ? -EINVAL : 0;
@@ -323,44 +273,15 @@ int syscall_register(const struct syscall_def *def)
     }
     if (nr >= 0) {
         _syscall_table[nr] = def->native;
-        if (def->unlocked) {
-            _syscall_unlocked[nr / 32] |= 1u << (nr % 32);
-        }
     }
     klog(KLOG_DEBUG, "syscall", "registered: %s", def->name);
     return 0;
 }
 
-/** Whether call number `nr` of the table the call in `params` is numbered
- * in runs under the big lock: nonzero for a handler that is not marked
- * (`syscall_unlock`). A number with no handler, which only answers -ENOSYS,
- * needs no lock, and no row gets one once process 1 runs
- * (`syscall_register`). */
-static int syscall_nr_locked(const isr_params_t *params, uint32_t nr)
-{
-    const syscall_fn_t *table = _syscall_table;
-    const uint32_t *bits = _syscall_unlocked;
-    uint32_t size = SYSCALL_TABLE_SIZE;
-
-    (void)params;
-#if defined(IA32_SYSCALL_TABLE_SIZE)
-    if (SC_COMPAT(params)) {
-        table = _ia32_syscall_table;
-        bits = _ia32_syscall_unlocked;
-        size = IA32_SYSCALL_TABLE_SIZE;
-    }
-#endif
-    return nr < size && !(bits[nr / 32] & (1u << (nr % 32))) && table[nr] != NULL;
-}
-
 int syscall_entry_locked(const isr_params_t *params)
 {
-    const process_t *p = current_proc;
-
-    if (!p || p->fd_holding) {
-        return 1;
-    }
-    return syscall_nr_locked(params, (uint32_t)SC_NR(params));
+    (void)params;
+    return !current_proc;
 }
 
 int in_compat_syscall(void)
@@ -509,8 +430,7 @@ int32_t raw_seek_resolve(uint64_t cur, uint64_t size, long long delta, int whenc
 }
 
 /* The clock calls made, `clock_calls`; a count that wraps, which calls on
- * several processors at once raise without the big lock
- * (`syscall_clock_unlock`). */
+ * several processors at once raise. */
 static volatile unsigned int clock_call_count;
 
 uint32_t clock_calls(void)
@@ -873,9 +793,6 @@ int32_t clock_cpu_sample(const struct tgroup *tg, uint32_t id, uint64_t serial, 
     *ns = (user_only ? user : user + sys) * (uint64_t)TICK_NS;
     return 0;
 }
-
-static int syscall_relock(void);
-static void syscall_relock_end(int relock);
 
 /**
  * Read clock `clk` into `*out`: real time and the clocks since boot under
@@ -3207,17 +3124,14 @@ long sys_vhangup(isr_params_t *params)
  * reopened onto a regular file never reaches the speaker. `ioctl_fd` is the
  * call with its arguments taken out of the frame.
  *
- * A type whose ioctl runs without the big lock (`file_ioctl_unlocked`) has
- * every request but those three go to its own `ioctl` without it, as Linux's
- * `unlocked_ioctl` (`ioctl_unlocked`), and the requests of a socket's own and
- * of the interfaces run without it as well (`socket_ioctl`). The console's and
- * a pseudo-terminal's go through the whole list (`ioctl_in_turn`), under the
- * locks of terminals and of the keyboard alone, but for the AUDIO_* requests,
- * which take the big lock for the driver. Those three need no big lock either,
- * nor does a request that no file system answers on a file or a directory
+ * An object with operations of its own has every request but the first three
+ * go to its `ioctl` (`ioctl_object`), but for a pseudo-terminal's, which go
+ * through the whole list (`ioctl_in_turn`), as the console's and those on a
+ * file do. A request that no file system answers on a file or a directory
  * (`fs_ioctl_none`), such as the TCGETS by which a C library asks of each file
- * it opens whether it is a terminal. Every other type's requests run under the
- * big lock.
+ * it opens whether it is a terminal, is -ENOTTY by the entry alone. No lock is
+ * held around any of them: each takes those of what it changes, as Linux's
+ * `unlocked_ioctl` does.
  */
 long sys_ioctl(isr_params_t *params)
 {
@@ -3258,7 +3172,7 @@ static int32_t pty_master_mode_ioctl(fd_entry_t *entry, uint32_t request, uintpt
 
 /** The requests of `ioctl_fd` after FIOCLEX, FIONCLEX and FIONBIO, on
  * `entry`, an open descriptor of the caller's, each asked of in the order
- * `sys_ioctl` gives: under the big lock, but for a terminal's. */
+ * `sys_ioctl` gives. */
 static long ioctl_in_turn(fd_entry_t *entry, uint32_t request, uintptr_t arg)
 {
     if (fd_tty_hung(entry)) {
@@ -3314,23 +3228,22 @@ static long ioctl_in_turn(fd_entry_t *entry, uint32_t request, uintptr_t arg)
 
 /**
  * The requests of `ioctl_fd` after FIOCLEX, FIONCLEX and FIONBIO on
- * `entry`, whose type's ioctl runs without the big lock
- * (`file_ioctl_unlocked`): the console's and an end of a pseudo-terminal's are
- * `ioctl_in_turn`'s, and any other's go in Linux's order: FICLONE and
- * FICLONERANGE, which `do_vfs_ioctl` answers for a descriptor of any type
- * (fs/ioctl.c), and refuses here without a look at a file, since no file of
- * a file system has operations of its own; the type's own ioctl; and for a
- * Unix socket a request that ioctl does not answer goes to the interface
+ * `entry`, which has operations of its own: those of an end of a
+ * pseudo-terminal are `ioctl_in_turn`'s, and any other's go in Linux's order:
+ * FICLONE and FICLONERANGE, which `do_vfs_ioctl` answers for a descriptor of
+ * any type (fs/ioctl.c), and refuses here without a look at a file, since no
+ * file of a file system has operations of its own; the type's own ioctl; and
+ * for a Unix socket a request that ioctl does not answer goes to the interface
  * requests (`netif_ioctl`), as `sock_do_ioctl` passes it to `dev_ioctl`
- * (net/socket.c), which musl's if_nametoindex reaches through
- * an AF_UNIX socket.
+ * (net/socket.c), which musl's if_nametoindex reaches through an AF_UNIX
+ * socket.
  */
-static long ioctl_unlocked(fd_entry_t *entry, uint32_t request, uintptr_t arg)
+static long ioctl_object(fd_entry_t *entry, uint32_t request, uintptr_t arg)
 {
     int handled = 0;
     long rc;
 
-    if (entry->type == FD_TYPE_CONSOLE || pty_slave_tty(entry) || pty_master_link(entry)) {
+    if (pty_slave_tty(entry) || pty_master_link(entry)) {
         return ioctl_in_turn(entry, request, arg);
     }
     rc = fs_clone_ioctl(entry, request, arg, &handled);
@@ -3347,9 +3260,8 @@ static long ioctl_unlocked(fd_entry_t *entry, uint32_t request, uintptr_t arg)
     return rc;
 }
 
-/** The requests on the socket `sock` that need no big lock, in the order
- * `sys_ioctl` says: the time stamps, the queues and the interfaces. `*handled`
- * is 0 for any other. */
+/** The requests on the socket `sock`, in the order `sys_ioctl` says: the time
+ * stamps, the queues and the interfaces. `*handled` is 0 for any other. */
 static long socket_ioctl(struct socket *sock, uint32_t request, uintptr_t arg, int *handled)
 {
     long rc = socket_gettstamp(sock, request, arg, handled);
@@ -3384,11 +3296,11 @@ long ioctl_fd(int fd_num, uint32_t request, uintptr_t arg)
     if (request == FIONBIO) {
         return fd_ioctl_nbio(entry, arg);
     }
-    if (file_ioctl_unlocked(entry)) {
-        return ioctl_unlocked(entry, request, arg);
-    }
     if (fs_ioctl_none(entry, request)) {
         return -ENOTTY;
+    }
+    if (entry->ops && entry->type != FD_TYPE_CONSOLE) {
+        return ioctl_object(entry, request, arg);
     }
     if (fd_net_unlocked(entry)) {
         int handled;
@@ -3398,10 +3310,7 @@ long ioctl_fd(int fd_num, uint32_t request, uintptr_t arg)
             return rc;
         }
     }
-    bkl_enter();
-    rc = ioctl_in_turn(entry, request, arg);
-    bkl_exit();
-    return rc;
+    return ioctl_in_turn(entry, request, arg);
 }
 
 /**
@@ -4095,29 +4004,9 @@ static void syscall_missing(uint32_t syscall_num, int compat)
     }
 }
 
-/** Take the big lock for a call's work that needs it when the call runs
- * without it; nonzero when this took it, for `syscall_relock_end`. */
-static int syscall_relock(void)
-{
-    if (bkl_held()) {
-        return 0;
-    }
-    bkl_enter();
-    return 1;
-}
-
-/** Give back the lock `syscall_relock` took, when `relock` says it did. */
-static void syscall_relock_end(int relock)
-{
-    if (relock) {
-        bkl_exit();
-    }
-}
-
 /** Let go of the descriptors the call of thread `p`, the current one, held
  * or kept after a dup2 replaced them (`fd_holds_release`), when there are
- * any; each release takes the big lock when its object needs it
- * (`fd_teardown`). */
+ * any. */
 static void syscall_holds_release(const process_t *p)
 {
     if (p->fd_holding || p->fd_gone) {
@@ -4167,410 +4056,6 @@ void syscall_loop_drain(void)
 }
 
 /**
- * Mark the calls that read real time or a clock since boot, that sleep on one
- * and that set or ask a timer of one, to run without the big lock, native and
- * i386, as Linux reads its timekeeper under a sequence count alone:
- * clock_gettime and clock_gettime64, gettimeofday and time read clock.c's
- * clocks, each under that clock's own lock or sequence count; gettimeofday
- * reads the time zone without a lock, as Linux's does. A reading that falls
- * back from the vDSO to the HPET is an exit to the hypervisor of some
- * microseconds, which no other processor's call then waits for. A CPU clock and
- * times sum the times of threads under the lock those are charged under
- * (`clock_get`). nanosleep and clock_nanosleep sleep on those clocks, and the
- * thread's wait is under its own lock and the signal state's, as Linux's
- * do_nanosleep takes no lock but its timer's and the run queue's
- * (kernel/time/hrtimer.c), so a thread that wakes goes on without waiting for
- * the big lock. Setting the time or its rate is under real time's lock
- * (`rtc_set_realtime`, `rtc_adjtimex`), and the timers and sleeps a step moves
- * are told under theirs. The process's POSIX timers are found and changed in
- * one hold of the timers' lock (io/timerfd.c). timerfd_settime and
- * timerfd_gettime hold the descriptor and take the timers' lock (io/timerfd.c),
- * as Linux's take the timer's wait-queue lock (fs/timerfd.c). setitimer,
- * getitimer and alarm take the lock of the real-time timers
- * (`proc_alarm_set_ns`) or that of the process's processor time (`itimer_set`),
- * as Linux's do_setitimer takes the process's siglock (kernel/time/itimer.c);
- * the leader whose timer they set stays while the calling thread runs, since an
- * exec takes its place only once the process's other threads have ended
- * (`exec_take_leader`). The i386 forms with their own timespec and timeval are
- * marked as their table is filled (`ia32_syscall_init`).
- */
-static void syscall_clock_unlock(void)
-{
-    static syscall_fn_t const calls[] = {
-        sys_clock_gettime,
-        sys_clock_gettime64,
-        sys_gettimeofday,
-        sys_time,
-        sys_nanosleep,
-        sys_clock_nanosleep,
-        sys_timerfd_settime,
-        sys_timerfd_gettime,
-        sys_timerfd_settime64,
-        sys_timerfd_gettime64,
-        sys_setitimer,
-        sys_getitimer,
-        sys_alarm,
-        sys_clock_getres,
-        sys_clock_getres_time64,
-        sys_times,
-        sys_clock_settime,
-        sys_clock_settime64,
-        sys_clock_adjtime,
-        sys_clock_adjtime64,
-        sys_adjtimex,
-        sys_settimeofday,
-        sys_stime,
-        sys_timerfd_create,
-        sys_timer_create,
-        sys_timer_settime,
-        sys_timer_settime64,
-        sys_timer_gettime,
-        sys_timer_gettime64,
-        sys_timer_getoverrun,
-        sys_timer_delete,
-    };
-    uint32_t i;
-
-    for (i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
-        syscall_unlock(SYSCALL_ABI_NATIVE, calls[i]);
-        syscall_unlock(SYSCALL_ABI_IA32, calls[i]);
-    }
-}
-
-/**
- * Mark the calls that touch only what has a lock of its own or belongs to
- * the calling thread to run without the big lock, native and i386: getrandom
- * draws under the generator's lock (lib/krandom.c), getcwd copies the path
- * under the working directory's, prctl changes a word of the thread or of its
- * process (`sys_prctl`), and seccomp the filters under the signal state's lock
- * (`filter_attach`, proc/seccomp.c). The others make or copy a descriptor.
- * Each fills a record and a description of its own in a slot it reserved under
- * the descriptor table's lock: eventfd, epoll_create and signalfd nothing more,
- * pipe on the list of pipes and inotify_init on that of the instances under the
- * list's lock, which inotify_add_watch, whose walk needs no other
- * (`sys_inotify_add_watch`), and inotify_rm_watch take too, and pidfd_open on
- * its process's under the group's (`ref_named`). A program's threads make
- * hundreds of these calls as they start, and on Linux none of them waits for
- * another processor's call.
- */
-static void syscall_own_unlock(void)
-{
-    static syscall_fn_t const calls[] = {
-        sys_getrandom,
-        sys_getcwd,
-        sys_prctl,
-        sys_seccomp,
-        sys_eventfd,
-        sys_eventfd2,
-        sys_epoll_create,
-        sys_epoll_create1,
-        sys_pipe,
-        sys_pipe2,
-        sys_signalfd,
-        sys_signalfd4,
-        sys_inotify_init,
-        sys_inotify_init1,
-        sys_inotify_add_watch,
-        sys_inotify_rm_watch,
-        sys_pidfd_open,
-        sys_dup,
-        sys_dup2,
-        sys_dup3,
-    };
-    uint32_t i;
-
-    for (i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
-        syscall_unlock(SYSCALL_ABI_NATIVE, calls[i]);
-        syscall_unlock(SYSCALL_ABI_IA32, calls[i]);
-    }
-}
-
-/**
- * Mark the calls that ask about the system or the caller, and those that reach
- * another process through its own locks, to run without the big lock, native
- * and i386. uname, sethostname and setdomainname copy the names of the UTS
- * namespace under its lock, sysinfo reads counters, syslog has a lock of its
- * own (`syslog_lock`), and sysfs lists types that never change. getcpu, rseq
- * and restart_syscall touch the calling thread alone, and membarrier the
- * processors under the lock of the interrupts it sends them (`smp_barrier`).
- * kcmp, get_robust_list, pidfd_getfd, process_vm_readv and process_vm_writev,
- * process_madvise and process_mrelease hold the process they name and judge the
- * caller's rights with it kept from an exec, as Linux's do under
- * exec_update_lock.
- */
-static void syscall_ask_unlock(void)
-{
-    static syscall_fn_t const calls[] = {
-        sys_uname,
-        sys_sethostname,
-        sys_setdomainname,
-        sys_sysinfo,
-        sys_syslog,
-        sys_sysfs,
-        sys_getcpu,
-        sys_rseq,
-        sys_restart_syscall,
-        sys_membarrier,
-        sys_kcmp,
-        sys_get_robust_list,
-        sys_pidfd_getfd,
-        sys_process_vm_readv,
-        sys_process_vm_writev,
-        sys_process_madvise,
-        sys_process_mrelease,
-    };
-    uint32_t i;
-
-    for (i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
-        syscall_unlock(SYSCALL_ABI_NATIVE, calls[i]);
-        syscall_unlock(SYSCALL_ABI_IA32, calls[i]);
-    }
-}
-
-/**
- * Mark the mmap family to run without the big lock, native and i386, as
- * Linux's take mmap_lock alone: each holds its address space's regions'
- * lock to write across its change (`regions_begin`, mm/regions.h) and
- * takes the big lock only around the steps that reach what has no lock of
- * its own, the change of entries that takes a page away or a right from
- * it, the change notice and the release of files; its balance and populate
- * run with neither. msync changes no region: it writes under the files' locks
- * (`filemap_msync`). The memory policies are the thread's, the regions' and the
- * files' in memory, whose list has a lock of its own (mm/mempolicy.c), and
- * migrate_pages and move_pages hold the space of the process they name. swapon
- * and swapoff have a mutex and take the big lock for a path and the device tree
- * (mm/swapfile.c). The i386 table's own mmap and mmap2 are marked as it is
- * filled (`ia32_syscall_init`).
- */
-static void syscall_mm_unlock(void)
-{
-    static syscall_fn_t const calls[] = {
-        sys_brk,
-        sys_mmap,
-        sys_mmap2,
-        sys_munmap,
-        sys_mprotect,
-        sys_pkey_mprotect,
-        sys_mremap,
-        sys_madvise,
-        sys_mlock,
-        sys_munlock,
-        sys_mlock2,
-        sys_mlockall,
-        sys_munlockall,
-        sys_msync,
-        sys_mincore,
-        sys_mseal,
-        sys_pkey_alloc,
-        sys_pkey_free,
-        sys_map_shadow_stack,
-        sys_mbind,
-        sys_set_mempolicy,
-        sys_set_mempolicy_home_node,
-        sys_get_mempolicy,
-        sys_migrate_pages,
-        sys_move_pages,
-        sys_swapon,
-        sys_swapoff,
-    };
-    uint32_t i;
-
-    for (i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
-        syscall_unlock(SYSCALL_ABI_NATIVE, calls[i]);
-        syscall_unlock(SYSCALL_ABI_IA32, calls[i]);
-    }
-}
-
-/**
- * Mark the calls that change what is mounted where, and those that make or join
- * a namespace, to run without the big lock, native and i386, as Linux's run
- * under `namespace_sem`: the tree of mounts has a lock of its own
- * (`vfs_tree_lock`) and a namespace a count, and a file system, an interface or
- * a queue that needs the big lock takes it for its part. The i386 umount, which
- * calls umount2's, is marked as its table is filled (`ia32_syscall_init`).
- */
-static void syscall_ns_unlock(void)
-{
-    static syscall_fn_t const calls[] = {sys_mount, sys_umount2, sys_pivot_root, sys_unshare,
-                                         sys_setns};
-    uint32_t i;
-
-    for (i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
-        syscall_unlock(SYSCALL_ABI_NATIVE, calls[i]);
-        syscall_unlock(SYSCALL_ABI_IA32, calls[i]);
-    }
-}
-
-/**
- * Mark the calls that read or change the caller's identity to run without the
- * big lock, native and i386, as Linux's read the task's own fields and its
- * credentials under RCU: getpid, gettid, getppid and getpgrp read the thread's
- * record, and set_tid_address writes a word of it that the thread alone reads;
- * getuid, geteuid, getgid, getegid, getresuid, getresgid and getgroups its
- * credentials, which only the thread itself changes; getpgid and getsid the
- * caller's group or session for a pid of 0. Each word is read once, and a word
- * another thread writes under the list lock, the parent's PID at a reparenting
- * or the group a setpgid gives, reads as its old value or its new one, as on
- * Linux. In any namespace the caller's own PID and thread id are numbers of its
- * records (`pid_seen_of`), a user or group id is translated by a map written
- * once (`uid_seen`), and another process is found, and its number translated,
- * in a read section (`proc_named_ref`, `pid_seen_now`).
- *
- * The calls that set ids, groups and capabilities fill a new record of the
- * caller's credentials and put it in place of the old one (`cred_prepare`,
- * `cred_commit`), which other threads read under RCU. setsid and setpgid judge
- * and move the process in one hold of the list lock, and vhangup finds the
- * session's terminal and hangs it up in one hold of `tty_mutex`. The i386 forms
- * with 16-bit ids, which call these, are marked as their table is filled
- * (`ia32_syscall_init`).
- */
-static void syscall_ids_unlock(void)
-{
-    static syscall_fn_t const calls[] = {
-        sys_getpid,    sys_gettid,    sys_getppid,   sys_getpgrp,         sys_getpgid,
-        sys_getsid,    sys_getuid,    sys_geteuid,   sys_getgid,          sys_getegid,
-        sys_getresuid, sys_getresgid, sys_getgroups, sys_set_tid_address, sys_setuid,
-        sys_setgid,    sys_setreuid,  sys_setregid,  sys_setresuid,       sys_setresgid,
-        sys_setfsuid,  sys_setfsgid,  sys_setgroups, sys_capget,          sys_capset,
-        sys_setsid,    sys_setpgid,   sys_vhangup,
-    };
-    uint32_t i;
-
-    for (i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
-        syscall_unlock(SYSCALL_ABI_NATIVE, calls[i]);
-        syscall_unlock(SYSCALL_ABI_IA32, calls[i]);
-    }
-}
-
-/**
- * Mark the calls on the process's limits, its umask and its personality to run
- * without the big lock, native and i386: a limit is read, checked and set in
- * one hold of the list lock (`rlimit_change`), as Linux's do_prlimit does under
- * task_lock, the umask is exchanged, and the personality is a word of the
- * caller's own. The i386 forms with 32-bit limits are marked as their table is
- * filled (`ia32_syscall_init`).
- */
-static void syscall_limits_unlock(void)
-{
-    static syscall_fn_t const calls[] = {
-        sys_getrlimit, sys_old_getrlimit, sys_setrlimit, sys_prlimit64, sys_umask, sys_personality,
-    };
-    uint32_t i;
-
-    for (i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
-        syscall_unlock(SYSCALL_ABI_NATIVE, calls[i]);
-        syscall_unlock(SYSCALL_ABI_IA32, calls[i]);
-    }
-}
-
-/**
- * Mark the calls that read or set a thread's scheduling to run without the big
- * lock, native and i386, as Linux's run under the thread's lock and its run
- * queue's: the policy, its parameters and the nice value are judged with no
- * lock and stored in one hold of the two (`sched_change`, `sched_set_nice`),
- * with the owner of the priority-inheriting futex it waits for told after
- * (`pi_mutex_adjust`), and the processors a thread may run on likewise
- * (`sched_set_affinity`).
- * setpriority, getpriority and the two calls of the I/O priority walk the
- * processes under the list lock. The i386 nice and the i386 form of
- * sched_rr_get_interval are marked as their table is filled
- * (`ia32_syscall_init`).
- */
-static void syscall_sched_unlock(void)
-{
-    static syscall_fn_t const calls[] = {
-        sys_sched_yield,
-        sys_sched_getaffinity,
-        sys_sched_setaffinity,
-        sys_sched_setscheduler,
-        sys_sched_getscheduler,
-        sys_sched_setparam,
-        sys_sched_getparam,
-        sys_sched_setattr,
-        sys_sched_getattr,
-        sys_sched_get_priority_max,
-        sys_sched_get_priority_min,
-        sys_sched_rr_get_interval,
-        sys_getpriority,
-        sys_setpriority,
-        sys_ioprio_get,
-        sys_ioprio_set,
-    };
-    uint32_t i;
-
-    for (i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
-        syscall_unlock(SYSCALL_ABI_NATIVE, calls[i]);
-        syscall_unlock(SYSCALL_ABI_IA32, calls[i]);
-    }
-}
-
-/**
- * Mark the calls on System V's objects and on POSIX message queues to run
- * without the big lock, native and i386, ipc(2) among them. Linux's run under
- * `ids->rwsem` to make and remove an object and under the object's own lock to
- * use one (ipc/util.c): the tables have a mutex and each object a lock
- * (ipc/sysv.c), and a segment is mapped and unmapped under its space's lock, as
- * mmap and munmap map a file. A POSIX queue has a lock of its own, and mq_open
- * and mq_unlink take the lock of the queues' directory (ipc/mqueue.c).
- */
-static void syscall_ipc_unlock(void)
-{
-    static syscall_fn_t const calls[] = {
-        sys_ipc,
-        sys_semget,
-        sys_semop,
-        sys_semctl,
-        sys_semtimedop_time64,
-        sys_shmget,
-        sys_shmctl,
-        sys_shmat,
-        sys_shmdt,
-        sys_msgget,
-        sys_msgsnd,
-        sys_msgrcv,
-        sys_msgctl,
-        sys_mq_open,
-        sys_mq_unlink,
-        sys_mq_timedsend,
-        sys_mq_timedreceive,
-        sys_mq_timedsend_time64,
-        sys_mq_timedreceive_time64,
-        sys_mq_notify,
-        sys_mq_getsetattr,
-    };
-    uint32_t i;
-
-    for (i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
-        syscall_unlock(SYSCALL_ABI_NATIVE, calls[i]);
-        syscall_unlock(SYSCALL_ABI_IA32, calls[i]);
-    }
-}
-
-/**
- * Mark the futex calls to run without the big lock, native and i386, as
- * Linux's futexes have their bucket locks alone: each names its futex and
- * reads its word under the address space's regions' lock and the bucket's
- * spinlock, and the PI operations take the locks of the mutex behind the word
- * and of its threads after them (proc/pi_mutex.h). get_robust_list, which reads
- * another thread's record under RCU, is not marked. The i386 forms with their
- * own timespec are marked as their tables are filled (`arch_syscall_init`,
- * `ia32_syscall_init`).
- */
-static void syscall_futex_unlock(void)
-{
-    static syscall_fn_t const calls[] = {
-        sys_futex,      sys_futex_waitv,   sys_futex_wake,
-        sys_futex_wait, sys_futex_requeue, sys_set_robust_list,
-    };
-    uint32_t i;
-
-    for (i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
-        syscall_unlock(SYSCALL_ABI_NATIVE, calls[i]);
-        syscall_unlock(SYSCALL_ABI_IA32, calls[i]);
-    }
-}
-
-/**
  * The system call entry's handler: dispatch on the call's number.
  *
  * Looks up the number in _syscall_table, or for a call SC_COMPAT marks in
@@ -4614,13 +4099,10 @@ static void syscall_futex_unlock(void)
  * a call that was not interrupted, with no other signal work, reaches the
  * program unchanged, as on Linux.
  *
- * The filters and their actions run without the big lock, and so do a traced
- * thread's stops, which take only the signal state's lock and those of the
- * tracer's notice, as Linux's ptrace_stop runs under the thread's siglock
- * (kernel/signal.c:2233-2382). The tracer may change the number at the entry
- * stop, so the handler runs under the lock when the number it leaves needs it
- * (`syscall_nr_locked`), as Linux's syscall_trace_enter returns the number the
- * call then runs (kernel/entry/common.c:28-75). The entry's work, the tracer's
+ * No lock is held at the entry, whatever the call: each handler takes the locks
+ * of what it touches. A traced thread's stops take only the signal state's lock
+ * and those of the tracer's notice, as Linux's ptrace_stop runs under the
+ * thread's siglock (kernel/signal.c:2233-2382). The entry's work, the tracer's
  * stop and the filters, is behind the thread's WORK_ENTRY bits, and the exit's
  * tracer stop behind WORK_TRACE, so that a call with none tests one word at
  * each end.
@@ -4646,7 +4128,7 @@ static void _syscall_handler(isr_params_t *params)
     syscall_fn_t *table = syscall_table_of(params, &size);
     syscall_fn_t fn = NULL;
     long ret = -ENOSYS;
-    int skip = 0, relock, relock_call = 0;
+    int skip = 0;
 
     if (!p) {
         arch_irq_enable();
@@ -4686,13 +4168,11 @@ static void _syscall_handler(isr_params_t *params)
         }
         p->restart_kind = RESTART_SYS;
         p->restart_due = 0;
-        relock_call = !skip && syscall_nr_locked(params, syscall_num);
     }
     if (skip) {
         ret = (long)SC_RET(params);
     } else {
         do {
-            relock = relock_call ? syscall_relock() : 0;
             p->call_refused = 0;
             if (syscall_num < size && table[syscall_num]) {
                 fn = table[syscall_num];
@@ -4700,7 +4180,6 @@ static void _syscall_handler(isr_params_t *params)
             } else {
                 syscall_missing(syscall_num, SC_COMPAT(params));
             }
-            syscall_relock_end(relock);
         } while (syscall_refused_wait(p, ret));
     }
 
@@ -4722,195 +4201,6 @@ static void _syscall_handler(isr_params_t *params)
     SC_RET(params) = (unsigned long)ret;
 }
 
-/**
- * Mark the file calls that every architecture's table maps to these handlers
- * (`syscall_unlock`): read, write, pread64, pwrite64, ioctl, fstat and close
- * run a descriptor's operations without the big lock only for a type that
- * declares FILE_OPS_UNLOCKED (`fd_call_lock`, `file_ops_lock`), and fstat for a
- * socket and for most files of /proc and devices as well (`fstat_unlocked`),
- * and each of them for a socket of the network (`fd_net_unlocked`) and, but for
- * close, for a file or directory of a type that sets `reads_unlocked`
- * (`file_vfs_unlocked`), as every type of a disk does; readv, writev, preadv,
- * pwritev and their second forms take it where read and write do
- * (`rw_call_lock`); getdents64 lists such a directory, and fstatat, newfstatat,
- * statx, access, faccessat, faccessat2, readlink and readlinkat take it for no
- * path, whatever a first walk leaves to a second (`stat_at_unlocked`,
- * `access_unlocked`, `readlink_unlocked`), and for a descriptor as fstat does;
- * poll, ppoll, select and pselect6 scan their descriptors the same way and
- * sleep without it; flock and fcntl's lock commands take the advisory locks'
- * own lock (fs/lock.c), and fcntl takes the big lock for the commands
- * `fcntl_big` names; lseek and _llseek take it for a descriptor `seek_unlocked`
- * does not admit; write, pwrite64, writev, ftruncate and fallocate run without
- * it for a regular file of a type that sets `writes_unlocked`
- * (`file_vfs_writes_unlocked`, `fd_change_lock`); sync, syncfs, fsync,
- * fdatasync and sync_file_range never take it; splice between two pipes, tee
- * and vmsplice need only the pipes' locks, and splice, sendfile and
- * copy_file_range take the big lock only where a read of the one end or a write
- * of the other would (`copy_lock`); fadvise64 and readahead never take it, and
- * cachestat only to judge a caller that has the file open for reading alone,
- * where faccessat2 of the descriptor would (`access_fd_unlocked`); close_range
- * closes as close does; mkdir, rmdir, unlink, symlink, link, rename, mknod and
- * their forms with a descriptor, chmod, chown, utimensat and truncate, the
- * making of a unix socket's file, chdir, fchdir, chroot and inotify_add_watch
- * take the locks of the types whose names they walk or change; open, openat and
- * openat2 take the big lock for a device whose own open needs it, the
- * framebuffer and the mouse (`synth_open_big`, `fd_open_big`); memfd_create
- * and memfd_secret make their file on a tmpfs, which never needs it; statfs,
- * the calls that change attributes by a descriptor and ustat take it for a
- * file whose type changes it, or counts its
- * blocks, under it (`fd_attr_lock`, `statfs_of_mount`, `ksys_ustat_counts`),
- * which no type of a disk does. Every other step those calls make takes the
- * locks of what it touches; the user-memory copies take the big lock until
- * address spaces have locks of their own. The forms of an architecture's own,
- * i686's split offsets and the i386 calls of x86-64, are marked as its tables
- * are filled (`arch_syscall_init`, `ia32_syscall_init`).
- */
-static void unlock_file_calls(void)
-{
-    static const syscall_fn_t calls[] = {
-        sys_read,        sys_write,      sys_pread64,      sys_pwrite64,
-        sys_ioctl,       sys_fstat64,    sys_close,        sys_poll,
-        sys_ppoll,       sys_fstatat64,  sys_getdents64,   sys_creat,
-        sys_open,        sys_openat,     sys_readv,        sys_writev,
-        sys_preadv,      sys_pwritev,    sys_preadv2,      sys_pwritev2,
-        sys_flock,       sys_fcntl64,    sys_lseek,        sys__llseek,
-        sys_access,      sys_faccessat,  sys_faccessat2,   sys_readlink,
-        sys_readlinkat,  sys_ftruncate,  sys_fallocate,    sys_fsync,
-        sys_fdatasync,   sys_splice,     sys_tee,          sys_stat64,
-        sys_lstat64,     sys_statx,      sys_mkdir,        sys_mkdirat,
-        sys_rmdir,       sys_unlink,     sys_unlinkat,     sys_symlink,
-        sys_symlinkat,   sys_link,       sys_linkat,       sys_rename,
-        sys_renameat,    sys_renameat2,  sys_select,       sys__newselect,
-        sys_pselect6,    sys_chmod,      sys_fchmod,       sys_fchmodat,
-        sys_fchmodat2,   sys_chown,      sys_lchown,       sys_fchown,
-        sys_fchownat,    sys_truncate,   sys_utimensat,    sys_statfs,
-        sys_fstatfs,     sys_statfs64,   sys_fstatfs64,    sys_utimensat_time64,
-        sys_mknod,       sys_mknodat,    sys_memfd_create, sys_memfd_secret,
-        sys_openat2,     sys_chdir,      sys_fchdir,       sys_chroot,
-        sys_sendfile,    sys_sendfile32, sys_ustat,        sys_copy_file_range,
-        sys_vmsplice,    sys_fadvise64,  sys_readahead,    sys_cachestat,
-        sys_close_range, sys_sync,       sys_syncfs,
-    };
-    uint32_t i;
-
-    for (i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
-        syscall_unlock(SYSCALL_ABI_NATIVE, calls[i]);
-        syscall_unlock(SYSCALL_ABI_IA32, calls[i]);
-    }
-}
-
-/**
- * Mark the calls on extended attributes and file handles, native and i386:
- * open_by_handle_at takes the big lock for an open that open(2) would make
- * under it (`handle_open`), and the others never. An attribute is read under
- * its type's own lock and changed under the file's as well (`xattr_change`).
- */
-static void unlock_attribute_calls(void)
-{
-    static const syscall_fn_t calls[] = {
-        sys_setxattr,          sys_lsetxattr,         sys_fsetxattr,    sys_getxattr,
-        sys_lgetxattr,         sys_fgetxattr,         sys_listxattr,    sys_llistxattr,
-        sys_flistxattr,        sys_removexattr,       sys_lremovexattr, sys_fremovexattr,
-        sys_name_to_handle_at, sys_open_by_handle_at,
-    };
-    uint32_t i;
-
-    for (i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
-        syscall_unlock(SYSCALL_ABI_NATIVE, calls[i]);
-        syscall_unlock(SYSCALL_ABI_IA32, calls[i]);
-    }
-}
-
-/**
- * Mark the epoll calls to run without the big lock, native and i386: a
- * wait scans its set under the set's own lock and takes the big lock only
- * for a set that watches a descriptor whose poll needs it, or another set
- * (`scan_set`, io/epoll.c), and a change of a set takes it only to add or
- * remove a set inside another, as Linux's eventpoll has `ep->lock`,
- * `ep->mtx` and `epnested_mutex` (fs/eventpoll.c:314-326, 392). The i386
- * epoll_pwait2 of x86-64, which converts its timespec, is marked as its
- * table is filled (`ia32_syscall_init`).
- */
-static void syscall_epoll_unlock(void)
-{
-    static syscall_fn_t const calls[] = {
-        sys_epoll_wait,
-        sys_epoll_pwait,
-        sys_epoll_pwait2,
-        sys_epoll_ctl,
-    };
-    uint32_t i;
-
-    for (i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
-        syscall_unlock(SYSCALL_ABI_NATIVE, calls[i]);
-        syscall_unlock(SYSCALL_ABI_IA32, calls[i]);
-    }
-}
-
-/**
- * Mark socket entries unlocked: Unix sockets have their own locks and
- * socket_call takes the big lock for the kernel's ping alone. Argument and
- * message-vector conversions touch only the caller's state and use the
- * address space's lock for user copies.
- */
-static void syscall_socket_unlock(void)
-{
-    static syscall_fn_t const calls[] = {
-        sys_socketcall, sys_socket,   sys_socketpair,  sys_bind,           sys_connect,
-        sys_listen,     sys_accept4,  sys_getsockname, sys_getpeername,    sys_sendto,
-        sys_recvfrom,   sys_sendmsg,  sys_recvmsg,     sys_shutdown,       sys_setsockopt,
-        sys_getsockopt, sys_sendmmsg, sys_recvmmsg,    sys_recvmmsg_time64};
-    uint32_t i;
-
-    for (i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
-        syscall_unlock(SYSCALL_ABI_NATIVE, calls[i]);
-        syscall_unlock(SYSCALL_ABI_IA32, calls[i]);
-    }
-#if defined(IA32_SYSCALL_TABLE_SIZE)
-    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_socketcall);
-#endif
-}
-
-/**
- * Mark the signal calls to run without the big lock, native and i386, as
- * Linux's run under RCU and the siglock. kill of one process, tkill, tgkill,
- * rt_sigqueueinfo, rt_tgsigqueueinfo and pidfd_send_signal find the target with
- * a reference (`sig_target`) and post under `sig_lock` (`sig_post_begin`,
- * syscall_proc.c), in every namespace. kill of a process group or of every
- * process walks the list under its lock (`kill_many`). The calls on the
- * caller's own dispositions, mask, pending signals and alternate stack, the
- * waits for a signal and the return from a handler take `sig_lock` where they
- * read or change what a post reads. The i386 calls with structures of their own
- * are marked as their table is filled (`ia32_syscall_init`).
- */
-static void syscall_signal_unlock(void)
-{
-    static syscall_fn_t const calls[] = {
-        sys_kill,
-        sys_tkill,
-        sys_tgkill,
-        sys_rt_sigqueueinfo,
-        sys_rt_tgsigqueueinfo,
-        sys_pidfd_send_signal,
-        sys_rt_sigaction,
-        sys_rt_sigprocmask,
-        sys_sigprocmask,
-        sys_rt_sigpending,
-        sys_rt_sigsuspend,
-        sys_pause,
-        sys_rt_sigtimedwait,
-        sys_sigaltstack,
-        sys_rt_sigreturn,
-        sys_sigreturn,
-    };
-    uint32_t i;
-
-    for (i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
-        syscall_unlock(SYSCALL_ABI_NATIVE, calls[i]);
-        syscall_unlock(SYSCALL_ABI_IA32, calls[i]);
-    }
-}
-
 void init_syscall(void)
 {
     uint32_t i;
@@ -4925,58 +4215,6 @@ void init_syscall(void)
     }
     ia32_syscall_init(_ia32_syscall_table);
 #endif
-    syscall_unlock(SYSCALL_ABI_NATIVE, sys_getrusage);
-    syscall_unlock(SYSCALL_ABI_IA32, sys_getrusage);
-    /* An end takes the big lock in the parts that need it
-     * (`proc_exit_cleanup`). */
-    syscall_unlock(SYSCALL_ABI_NATIVE, sys_exit);
-    syscall_unlock(SYSCALL_ABI_IA32, sys_exit);
-    syscall_unlock(SYSCALL_ABI_NATIVE, sys_exit_group);
-    syscall_unlock(SYSCALL_ABI_IA32, sys_exit_group);
-    /* The waits look, and reap, under the list lock and the signal state's
-     * (`wait_find`). */
-    syscall_unlock(SYSCALL_ABI_NATIVE, sys_wait4);
-    syscall_unlock(SYSCALL_ABI_IA32, sys_wait4);
-    syscall_unlock(SYSCALL_ABI_NATIVE, sys_waitid);
-    syscall_unlock(SYSCALL_ABI_IA32, sys_waitid);
-    syscall_unlock(SYSCALL_ABI_NATIVE, sys_waitpid);
-    syscall_unlock(SYSCALL_ABI_IA32, sys_waitpid);
-    syscall_unlock(SYSCALL_ABI_NATIVE, sys_ptrace);
-    syscall_unlock(SYSCALL_ABI_NATIVE, sys_reboot);
-    syscall_unlock(SYSCALL_ABI_IA32, sys_reboot);
-    /* A fork takes the big lock for a new namespace, a mapped device and a
-     * directory of a type that needs it. */
-    syscall_unlock(SYSCALL_ABI_NATIVE, sys_fork);
-    syscall_unlock(SYSCALL_ABI_IA32, sys_fork);
-    syscall_unlock(SYSCALL_ABI_NATIVE, sys_vfork);
-    syscall_unlock(SYSCALL_ABI_IA32, sys_vfork);
-    syscall_unlock(SYSCALL_ABI_NATIVE, sys_clone);
-    syscall_unlock(SYSCALL_ABI_NATIVE, sys_clone3);
-    syscall_unlock(SYSCALL_ABI_IA32, sys_clone3);
-    /* An execve takes the big lock for a file whose type needs it alone. */
-    syscall_unlock(SYSCALL_ABI_NATIVE, sys_execve);
-    syscall_unlock(SYSCALL_ABI_NATIVE, sys_execveat);
-#if defined(IA32_SYSCALL_TABLE_SIZE)
-    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_execve);
-    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_execveat);
-    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_ptrace);
-    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_ia32_clone);
-#endif
-    unlock_file_calls();
-    unlock_attribute_calls();
-    syscall_epoll_unlock();
-    syscall_socket_unlock();
-    syscall_mm_unlock();
-    syscall_clock_unlock();
-    syscall_own_unlock();
-    syscall_ask_unlock();
-    syscall_futex_unlock();
-    syscall_ids_unlock();
-    syscall_sched_unlock();
-    syscall_ipc_unlock();
-    syscall_ns_unlock();
-    syscall_limits_unlock();
-    syscall_signal_unlock();
 
     _trace_enosys = kcmdline_has("rach2.trace=enosys");
     sched_cycle_account = kcmdline_has("rach2.cycleaccount");
