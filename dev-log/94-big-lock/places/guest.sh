@@ -10,3 +10,4 @@ timeout -s KILL ${LIMIT:-50} qemu-system-$q -nodefaults -display none -accel kvm
   -drive file=$d/disk,format=raw,if=virtio,cache=unsafe -drive file=$d/second,format=raw,if=virtio,cache=unsafe -append "console=ttyS0 loglevel=5 rach2.root=ext2 $4" </dev/null 2>/dev/null || echo "run: qemu ended with $?" >> $3.con
 dd if=$d/disk of=$d/part bs=1M skip=1 status=none; debugfs -R "cat /out" $d/part > $3 2>/dev/null
 echo "$3: $(grep -c . $3) lines, console $(grep -c . $3.con)"; tail -1 $3 | cut -c1-200; grep -vE 'poweroff|^$' $3.con | tail -4
+[ -n "$FSCK" ] && { e2fsck -fn $d/part >$3.fsck 2>&1; echo "root fsck $?"; e2fsck -fn $d/second >>$3.fsck 2>&1; echo "second fsck $?"; }

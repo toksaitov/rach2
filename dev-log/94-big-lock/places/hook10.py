@@ -16,7 +16,7 @@ e('    if (!path || !vfs_root_mounted() || (!start && path_buf_start(path, &held
 e('           ((!w->locked && nodes_big(w->cur.mnt)) || !walk_seen_calm(w->seen));\n','           (k10_stray(w) || !walk_seen_calm(w->seen));\n')
 e('static __inline__ int walk_big_moved(struct walk *w)\n','static int k10_stray(struct walk *w)\n{\n    static unsigned n;\n\n    if (w->locked || !nodes_big(w->cur.mnt)) {\n        return 0;\n    }\n    if ((n++ & 1023) == 0) {\n        klog(KLOG_ERR, "share", "stray %u", n);\n    }\n    return !kcmdline_has("k10stray");\n}\nstatic __inline__ int walk_big_moved(struct walk *w)\n')
 e('    w->locked = mounts_big();\n','    w->locked = mounts_big();\n    if (!w->locked && kcmdline_has("k10win")) {\n        ps2mouse_msleep(1);\n    }\n')
-e('    if (flags & VFS_WALK_LOCK) {\n        vfs_walk_unlock(ref->mnt);\n    }\n    vfs_ref_release(ref);\n    return 1;\n','    {\n        static unsigned n;\n\n        if ((n++ & 63) == 0) {\n            klog(KLOG_ERR, "share", "restart %u", n);\n        }\n    }\n    if (flags & VFS_WALK_LOCK) {\n        vfs_walk_unlock(ref->mnt);\n    }\n    vfs_ref_release(ref);\n    return 1;\n')
+e('    if (flags & VFS_WALK_LOCK) {\n        vfs_walk_unlock(ref->mnt);\n    }\n    vfs_ref_release(ref);\n    return 1;\n','    {\n        static unsigned n;\n\n        if ((++n & 7) == 1) {\n            klog(KLOG_ERR, "share", "restart %u", n);\n        }\n    }\n    if (flags & VFS_WALK_LOCK) {\n        vfs_walk_unlock(ref->mnt);\n    }\n    vfs_ref_release(ref);\n    return 1;\n')
 open(p,'w').write(s)
 p=r+'/rach2/sys/syscall_fs.c'; s=open(p).read()
 i=s.index('#include "'); s=s[:i]+'#include "cmdline.h"\n'+s[i:]
