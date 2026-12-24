@@ -45,6 +45,17 @@
  * UART's transmitter for 87 microseconds, so a batch runs for some 6 ms. */
 #define TTY_ECHO_BATCH  64
 
+/* The class of the order of locks is `tty_mutex` (lib/lockdep.h). */
+struct mutex tty_mutex = {0,
+                          -1,
+                          0,
+                          {0}
+#ifdef RACH2_LOCKDEP
+                          ,
+                          LOCKDEP_MAP_STATIC("tty_mutex")
+#endif
+};
+
 static void console_run(void);
 
 /* What the console has to do that no interrupt of its serial port brings
@@ -332,6 +343,11 @@ void tty_set_session(struct tty *t, int sid, int pgid, uint64_t serial)
 {
     tty_set_owner(t, sid, pgid, serial);
     pid_nums_set(&t->fg_nums, (uint32_t)pgid);
+}
+
+int tty_session_of(const struct tty *t)
+{
+    return *(const volatile int *)&t->sid;
 }
 
 void tty_set_foreground(struct tty *t, int pgid, uint64_t serial)
@@ -1689,7 +1705,9 @@ static void kconsoled(void)
         (void)wq_wait_event_idle(&echo_wq, console_echo_due, NULL);
         if (console_hangup_due) {
             console_hangup_due = 0;
+            mutex_lock(&tty_mutex);
             tty_vhangup(&console_tty);
+            mutex_unlock(&tty_mutex);
         }
         console_echo_work();
     }

@@ -1388,17 +1388,19 @@ int paging_framefail_arm(uint32_t count)
 }
 
 /** An open of a pty slave, which no row makes. */
-int pty_open_slave(int index, int flags)
+int pty_open_slave(int index, int flags, int want)
 {
     (void)index;
     (void)flags;
+    (void)want;
     return unexpected();
 }
 
-/** The pty of a session's controlling terminal, which no row looks up. */
-int pty_session_slave(int sid)
+/** An open of a session's controlling terminal, which no row makes. */
+int pty_open_session_slave(int sid, int flags)
 {
     (void)sid;
+    (void)flags;
     return unexpected();
 }
 

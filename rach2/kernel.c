@@ -1910,8 +1910,10 @@ static void enter_program(struct mm *mm, const char *name, uintptr_t entry, uint
     }
 
     if (!init_is_starting) {
+        mutex_lock(&tty_mutex);
         tty_set_session(&console_tty, (int)user_proc->sid, (int)user_proc->pgid,
                         user_proc->pgrp_serial);
+        mutex_unlock(&tty_mutex);
     }
 
     switch_page_directory(mm->dir);
@@ -4593,14 +4595,21 @@ static void shell_run(const char *cmd)
  * The exit paths (sys_exit, terminate_current_process) call this with
  * interrupts off, before they enable them and jump here, so a keyboard IRQ in
  * the jump window cannot observe stale state; shell_loop calls it again on
- * entry as the catch-all for boot and any path that did not.
+ * entry as the catch-all for boot and any path that did not. No thread runs
+ * beside the shell, so one that ended the system with `tty_mutex` held never
+ * gives it back: the release goes on without it.
  */
 void shell_reset_input(void)
 {
+    int held = mutex_trylock(&tty_mutex);
+
     cmd_pos = 0;
     cmd_ready = false;
     stdin_waiting_proc = NULL;
     tty_set_session(&console_tty, 0, 0, 0);
+    if (held) {
+        mutex_unlock(&tty_mutex);
+    }
 }
 
 /**

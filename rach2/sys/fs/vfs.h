@@ -1654,8 +1654,8 @@ const struct vfs_type *vfs_type_at(int idx);
 
 /** The instance of devpts (pty.h) mounted at `pts` in the directory `dir`,
  * which an open of a ptmx there takes its pair from, as Linux's `path_pts`
- * finds it; or 0, the system's, when none is. Not under a mount's lock: the
- * walk may sleep. */
+ * finds it, held once for the caller, who drops it (`pts_drop`); or 0, the
+ * system's, when none is. Not under a mount's lock: the walk may sleep. */
 int vfs_pts_beside(const struct vfs_ref *dir);
 
 /** The node of the slave numbered `number` in the devpts whose ptmx a
