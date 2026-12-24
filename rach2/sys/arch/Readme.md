@@ -34,7 +34,7 @@
 `arch.h` declares the functions, which each architecture defines:
 
 * The processor's primitives, in `x86/cpu.c` for both: interrupts on and off, the idle wait, the stop, the spin hint, the atomic exchange and compare-exchange that the spinlocks are made of, the page table root and the TLB, the fault address, the cycle counter, `RDRAND` and `RDSEED`, the word copy and fill of `k_memcpy` and `k_memset`, the cache write-back and fence of a device's DMA, and `arch_run_on_stack`.
-* A thread's frames, in `context.c`: a new thread's first switch (`arch_context_init`), a fork's child's (`arch_fork_frame`), an exec's frame (`arch_exec_frame`), the check of the offsets the switch reads (`arch_context_check`), and the entry to user mode (`arch_enter_user`, in `loader.s` on i686).
+* A thread's frames, in `context.c`: a new thread's first switch (`arch_context_init`), a fork's child's (`arch_fork_frame`), an exec's frame (`arch_exec_frame`), the check of the offsets the switch reads (`arch_context_check`), and the entry to user mode (`arch_enter_user`), which makes the thread's kernel stack the processor's, since no switch to the thread did.
 * The thread pointer, in `tls.c`; the system call table, `arch_syscall_init` in `systab.c`.
 * ptrace and core files, in `ptrace.c`: the registers, the single step, the architecture's own requests (`arch_ptrace`), the register sets of `PTRACE_GETREGSET` and a core file's floating-point notes; and the hardware breakpoints (`arch_debug_switch`), in `x86/debugreg.c`.
 * The debug shell's `usermode` payload, `arch_user_test_code` in `usertest.c`: code that writes `Hello from ring 3!` and exits, by `int 0x80` on i686 and by `syscall` on x86-64.

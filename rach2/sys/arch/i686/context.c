@@ -5,6 +5,7 @@
  */
 
 #include "../arch.h"
+#include "tss.h"
 
 #include "../../mm/paging.h"
 #include "../../proc/process.h"
@@ -147,4 +148,20 @@ void arch_exec_frame(isr_params_t *p, uintptr_t entry, uintptr_t sp)
     p->fs = 0x23;
     p->es = 0x23;
     p->ds = 0x23;
+}
+
+/** Return to ring 3 at `pc` with the stack pointer `sp` (loader.s). */
+extern void i686_enter_user(uintptr_t pc, uintptr_t sp) K_NORETURN;
+
+/**
+ * The thread entering user mode here was not switched to, so its kernel stack
+ * is loaded here, as `switch_context` would load it. The TSS still names that
+ * of the last thread switched to, which may have ended, its stack given back.
+ */
+void arch_enter_user(uintptr_t pc, uintptr_t sp)
+{
+    if (current_proc) {
+        tss_set_kernel_stack(current_proc->kernel_stack);
+    }
+    i686_enter_user(pc, sp);
 }
