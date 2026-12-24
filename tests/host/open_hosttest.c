@@ -2295,14 +2295,6 @@ int devfs_opens_unlocked(const char *name)
     return 0;
 }
 
-/** Fail the row: no row walks to a file of /proc without the big lock. */
-int procfs_open_big(const struct vpath *vp)
-{
-    (void)vp;
-    check(0, "unexpected question about a /proc file");
-    return 1;
-}
-
 /** Fail the row, for the same reason. */
 int synth_sys_of_interfaces(int entry)
 {

@@ -7212,18 +7212,14 @@ static int32_t open_name_unlocked(struct open_file *ofd, const struct vfs_mount 
 /**
  * Whether the open of the synthetic node `vp` runs under the big lock: that of
  * a device but one that keeps nothing or has locks of its own
- * (`devfs_opens_unlocked`), and of a file that `procfs_open_big` names. No
- * other file of /proc or /sys does, for writing too, whose open asks who the
- * caller is and makes a record of its own; nor a link of a descriptor, whose
- * open takes the lock for what the descriptor is open on (`fd_open_big`), nor
- * of a namespace, which is held by a count.
+ * (`devfs_opens_unlocked`). No file of /proc or /sys does, for writing too,
+ * whose open asks who the caller is and makes a record of its own; nor a link
+ * of a descriptor, whose open takes the lock for what the descriptor is open on
+ * (`fd_open_big`), nor of a namespace, which is held by a count.
  */
 static int synth_open_big(const struct vpath *vp)
 {
-    if (vp->kind == VNODE_DEV) {
-        return !devfs_opens_unlocked(vp->name);
-    }
-    return !synth_kind_is_dir(vp->kind) && procfs_open_big(vp);
+    return vp->kind == VNODE_DEV && !devfs_opens_unlocked(vp->name);
 }
 
 /**

@@ -1241,13 +1241,6 @@ int devfs_opens_unlocked(const char *name)
     return 0;
 }
 
-/** Nor is a file of /proc. */
-int procfs_open_big(const struct vpath *vp)
-{
-    (void)vp;
-    return 0;
-}
-
 /** No row opens a /dev name: -ENOENT. */
 int devfs_open(const char *name, int flags)
 {
