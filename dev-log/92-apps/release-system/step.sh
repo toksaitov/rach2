@@ -10,6 +10,7 @@
 #        step.sh tried NEW RUNNING FALLBACK
 #        step.sh untry INSTALLED
 #        step.sh judge RUNS FALLBACK
+#        step.sh added NEW
 #        step.sh back OLD NEW
 #        step.sh ready OLD INSTALLED NEW KERNEL SHA256 PREVIOUS
 #        step.sh keep INSTALLED DIR
@@ -52,6 +53,10 @@
 #          try's lines out of the menu.
 # judge    waits for this boot's checks, prints them and the records, and ends
 #          with 1 unless RUNS runs, passed, and has FALLBACK behind it.
+# added    reads alone: ends with 1 unless the links of NEW by which Unity's
+#          packages find VS Code and Rider lead to what the packages read, and
+#          the lock screen has the wallpaper's place in the desktop's settings
+#          and the pictures of the system's own. It starts none of the programs.
 # back     has the next boot start OLD, the fallback once NEW has passed. A NEW
 #          that failed its checks has gone back by itself.
 #
@@ -122,6 +127,8 @@ bootctl=$(command -v rach2-bootctl || echo bootctl)
 if [ -d /run ]; then scratch=/run; else scratch=/tmp; fi
 begin='# step.sh try: begin'
 end='# step.sh try: end'
+# The desktop's settings for an account that has chosen no wallpaper.
+wallpapers=/etc/xdg/rach2-xfce/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml
 
 fail()
 {
@@ -471,6 +478,13 @@ unmarked()
     rach2-bootctl status | grep -qx 'bootctl: recordfail: absent' || fail "this boot has not passed its checks"
 }
 
+# version FILE: the version that a program's own JSON file names.
+version()
+{
+    python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["version"])' "$1" ||
+        fail "$1 names no version"
+}
+
 # profile PATH: make PATH the system profile, as a release does.
 profile()
 {
@@ -658,6 +672,35 @@ case "$verb $#" in
         [ "$(record fallback)" = "$2" ] || fail "the fallback is $(record fallback)"
         [ "$(record candidate)" = none ] || fail "a candidate is left: $(record candidate)"
         [ -z "$(systemctl --failed --no-legend --plain)" ] || fail "a unit failed"
+        ;;
+    "added 1")
+        for l in /usr/local/bin/code /snap/rider/current; do
+            to=$(sed -n "s|^'L+' '$l' .* ||p" "$1"/etc/tmpfiles.d/rach2-*.conf)
+            [ -n "$to" ] || fail "$1 names no link $l"
+            [ "$(readlink $l)" = "$to" ] || fail "$l is no link to $to"
+        done
+        code=$(readlink /usr/local/bin/code)
+        [ -x "$code" ] || fail "$code starts nothing"
+        n=$(version "${code%/bin/code}/resources/app/package.json")
+        echo "step: /usr/local/bin/code: VS Code $n"
+        rider=/snap/rider/current/bin/rider.sh
+        [ -f $rider ] && [ ! -L $rider ] && [ -x "$(sed -n 's/^exec \([^ ]*\) .*/\1/p' $rider)" ] ||
+            fail "$rider is no program that starts Rider"
+        n=$(version /snap/rider/current/product-info.json)
+        dlls=$(find /snap/rider/current/plugins/rider-unity/EditorPlugin/ \
+            -name 'JetBrains.Rider.Unity.Editor.Plugin.*.dll' -size +0 | wc -l)
+        [ "$dlls" -gt 0 ] || fail "Rider has no plugin for Unity's editor"
+        echo "step: /snap/rider/current: Rider $n, and $dlls plugins for Unity's editor"
+        saver=$(readlink -f "$1/sw/bin/xfce4-screensaver")
+        grep -aqF -e --backdrop= "${saver%/*}/.xfce4-screensaver-wrapped" ||
+            fail "$saver does not tell the lock screen the wallpaper's place"
+        # shellcheck disable=SC2046 # the names of our pictures have no blanks
+        set -- $(sed -n 's/.* name="last-image" .* value="\([^"]*\)".*/\1/p' $wallpapers | sort -u)
+        [ $# -gt 0 ] || fail "$wallpapers names no picture"
+        for p in "$@" /usr/share/backgrounds/xfce/rach2-6-hills.jpg; do
+            [ -s "$p" ] || fail "the picture $p is not there"
+        done
+        echo "step: the lock screen: the desktop's wallpaper, by default $*"
         ;;
     "back 2")
         alone

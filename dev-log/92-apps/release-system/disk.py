@@ -8,9 +8,9 @@ owner.nix. The disk is DIR/installed.disk, an installed machine as
 tests/fixtures/user-test/disk.py makes one, with OLD on it, started once,
 healthy and committed, and nothing of NEW. The store of the data partition
 leaves out the paths of LEFT_OUT, 28 GB of programs that only their own menu
-entries start, so that the disk takes 12 GB and not 42; Nix's database there
-names them all the same, as `nix-store --verify` would tell. DIR/left-out lists
-them.
+entries start, so that the disk takes 12 GB and not 42, but for the files of
+KEPT, which step.sh's `added` reads; Nix's database there names them all the
+same, as `nix-store --verify` would tell. DIR/left-out lists them.
 
 owner.nix lets in the machine's own key and the team's, so the root image has
 the clone's key krffs/rach2_demo_ed25519 in /root/.ssh/authorized_keys, where
@@ -39,6 +39,9 @@ KEY = os.path.join(REPO, "krffs/rach2_demo_ed25519")
 LEFT_OUT = re.compile(
     r"-(rider|clion|idea|chatgpt|blender|vscode|libreoffice|claude-desktop)-[0-9][^/]*-upstream$"
     r"|-ge-proton-[0-9-]+$|-dotnet-sdk-[0-9.]+$")
+# The files of VS Code and Rider that Unity's packages read.
+KEPT = ("usr/share/code/resources/app/package.json", "product-info.json", "build.txt",
+        "plugins/rider-unity/EditorPlugin")
 SPARE_MIB = 3072
 SWAP_MIB = 1024
 
@@ -60,6 +63,10 @@ def store(data, old, top):
     names = "\0".join(p for p in paths if p not in left).encode()
     subprocess.run(["xargs", "-0", "-P", "8", "-n", "40", "cp", "-a", "--no-preserve=ownership",
                     "-t", os.path.join(data, "nix/store")], input=names, check=True)
+    for name in (p + "/" + kept for p in left if re.search("-(rider|vscode)-", p) for kept in KEPT):
+        if os.path.exists(name):
+            os.makedirs(data + os.path.dirname(name), exist_ok=True)
+            subprocess.run(["cp", "-a", "--no-preserve=ownership", name, data + name], check=True)
     os.chmod(os.path.join(data, "nix/store"), 0o1775)
     dump = subprocess.run(["nix-store", "--dump-db", *paths], check=True, capture_output=True)
     subprocess.run(["nix-store", "--store", "local?root=" + data, "--load-db"],

@@ -1,6 +1,6 @@
 #!/bin/sh
 #
-# run.sh: the nineteenth install on the LENOVO in its verbs, by install.sh,
+# run.sh: the twentieth install on the LENOVO in its verbs, by install.sh,
 # trykernel.sh and step.sh beside it, which hold the values and the steps, and
 # after it the starts of one kernel alone on the system that it left.
 #
@@ -40,7 +40,7 @@ cd "$(dirname "$0")"
 wsl=${WSL:-WSL}
 lenovo=${LENOVO:-LENOVO}
 # The files on the testing host: the kernel, and the export of each system.
-FILES=/tmp/rach2-6966-system
+FILES=/tmp/rach2-6993-system
 
 fail()
 {
@@ -83,13 +83,13 @@ load()
 
 case ${1:-} in
     load | trial | commit | back | try)
-        [ -n "$new" ] || fail "the nineteenth install has no system yet" ;;
+        [ -n "$new" ] || fail "the twentieth install has no system yet" ;;
 esac
 
 export NEW_KERNEL="$want"
 case "${1:-} $#" in
     "try 3")
-        load "$twin" d6e9be2e31562482c812da99fb9bdd80c12133b0af7c504709dd9896b4c56ef8 5 13476 1084
+        load "$twin" 6936991356cb72c846d297a5f4bce02151a27b95a2981fa6bb6f7084ecf878ad 5 13520 1090
         sh trykernel.sh before "$file" "$2"
         sh trykernel.sh install "$file" "$2"
         sh trykernel.sh check trial ;;
@@ -98,7 +98,7 @@ case "${1:-} $#" in
         sh trykernel.sh check old
         sh trykernel.sh undo ;;
     "load 1")
-        load "$new" d3fa62eb9927b903d88b889092935ddb1547f796820fa6a9f981b4f9a31b9ef0 24 95672 20108 ;;
+        load "$new" d8960a012673c869018231333b8ca79ba9384e113f3e5136c5f02686bb1f062b 32 103008 20519 ;;
     "trial 2")
         sh install.sh before "$file" "$2"
         sh install.sh install "$file" "$2"
