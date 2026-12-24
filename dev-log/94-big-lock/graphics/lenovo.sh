@@ -64,7 +64,9 @@ else
 fi
 
 dmesg | grep -v -x -F -f "$t/before" |
-    grep -i 'BUG\|panic\|lockup\|GPU HANG\|i915.*error\|uvc.*error\|refused' >"$t/log"
+    grep -i -e 'BUG\|panic\|lockup\|GPU HANG\|refused\|i915.*error\|uvc.*error\|v4l2.*error' \
+        -e 'i915.*\(hangcheck\|wedged\|underrun\|crossed\|no vblank\|timeout\|timed out\)' \
+        >"$t/log"
 sed 's/^/lenovo: log: /' "$t/log"
 [ -s "$t/log" ] && bad="$bad the kernel's log has the lines above;"
 [ -z "$bad" ] && echo "lenovo: result: pass" || echo "lenovo: result: fail:$bad"
