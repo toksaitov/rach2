@@ -17071,9 +17071,10 @@ static int32_t handle_mount(int dirfd, struct vfs_mount **m)
  * Open the file `want` names on the mount `m`, which the caller holds, by the
  * path `handle_path` finds for it, with `flags`: without the big lock where
  * open(2) needs none (`open_unlocked_by`), and else under it (`do_open`). A
- * file that the path no longer reaches is looked for again when a name has
- * changed since its search began, since Linux opens the inode itself; one that
- * is gone is not found then. The descriptor or a negative errno.
+ * file that the search did not find, or that its path no longer reaches, is
+ * looked for again when a name has changed since the search began, since Linux
+ * opens the inode itself; one that is gone is not found then. The descriptor or
+ * a negative errno.
  */
 static int32_t handle_open(struct vfs_mount *m, int flags, const struct handle_want *want)
 {
@@ -17089,7 +17090,7 @@ static int32_t handle_open(struct vfs_mount *m, int flags, const struct handle_w
         calm = vfs_seq_read(&seq);
         rc = handle_path(m, want->ino, path);
         if (rc != 0) {
-            break;
+            continue;
         }
         walk_gate(WALK_GATE_HANDOFF);
         rc = bkl_held() ? CALL_LOCKED : open_unlocked_by(AT_FDCWD, path, flags, 0, 1, want, NULL);
