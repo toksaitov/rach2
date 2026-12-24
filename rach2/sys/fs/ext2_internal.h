@@ -106,6 +106,7 @@
 #define EXT2_COMPAT_RESIZE_INODE 0x0010u
 #define EXT2_RO_SPARSE_SUPER     0x0001u
 #define EXT2_RO_LARGE_FILE       0x0002u
+#define EXT2_RO_DIR_NLINK        0x0020u
 #define EXT2_RO_EXTRA_ISIZE      0x0040u
 #define EXT2_INCOMPAT_FILETYPE   0x0002u
 
@@ -1252,6 +1253,8 @@ int ext2_link(struct vfs_mount *mnt, void *dir, const char *name, void *node);
 int ext2_symlink(struct vfs_mount *mnt, void *dir, const char *name, const char *target);
 int ext2_rename(struct vfs_mount *mnt, void *olddir, const char *oldname, void *newdir,
                 const char *newname);
+int ext2_rename_flags(struct vfs_mount *mnt, void *olddir, const char *oldname, void *newdir,
+                      const char *newname, uint32_t flags);
 
 /* ext2_path.c */
 void ext2_dir_moved(struct ext2_mount *em);

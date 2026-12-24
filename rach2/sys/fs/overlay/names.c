@@ -755,14 +755,17 @@ struct ovl_rename {
     int directory;
 };
 
-/** Move the upper entry of the renamed node to its new place. Under
- * `fs->tree`, held to write. */
+/** Move the upper entry of the renamed node to its new place. A file system
+ * that can leaves the whiteout in the same step. One that cannot answers
+ * -EINVAL with nothing changed, as ext2 does on a volume without a journal, and
+ * the whiteout is then made after the move, noted before it (`mark_pending`).
+ * Under `fs->tree`, held to write. */
 static int move_upper(struct ovl_fs *fs, const struct ovl_rename *r)
 {
     const struct ovl_node *n = r->node;
     struct vfs_ref dest;
     void *from = n->parent->real[0], *target;
-    int pending, rc;
+    int rc;
 
     dest.mnt = fs->work.mnt;
     dest.node = r->to->real[0];
@@ -776,16 +779,20 @@ static int move_upper(struct ovl_fs *fs, const struct ovl_rename *r)
             return rc;
         }
     }
-    pending = r->whiteout && !dest.mnt->type->ops->rename_flags;
-    if (pending) {
+    if (r->whiteout && dest.mnt->type->ops->rename_flags) {
+        rc = ovl_move(fs, from, n->name, dest.node, r->name, VFS_RENAME_WHITEOUT);
+        if (rc != -EINVAL) {
+            return rc;
+        }
+    }
+    if (r->whiteout) {
         rc = mark_pending(fs, from, n->name);
         if (rc) {
             return rc;
         }
     }
-    rc = ovl_move(fs, from, n->name, dest.node, r->name,
-                  r->whiteout && !pending ? VFS_RENAME_WHITEOUT : 0);
-    if (pending) {
+    rc = ovl_move(fs, from, n->name, dest.node, r->name, 0);
+    if (r->whiteout) {
         (void)settle_pending(fs, from);
     }
     return rc;
