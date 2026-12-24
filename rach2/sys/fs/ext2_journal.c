@@ -451,7 +451,7 @@ static int log_orphans(struct ext2_mount *em, const char **why)
 
 int ext2_log_begin(struct ext2_mount *em, const char **why)
 {
-    uint32_t share;
+    uint32_t share = 0;
     int rc = ext2_orphan_open(em);
 
     error_take(em);
