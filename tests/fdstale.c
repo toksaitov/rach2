@@ -64,7 +64,7 @@
  * without closing proves release_fd_table reaches the same release sys_close
  * does.
  *
- * Relocation is forced, not guessed at. krffs_resize_reserved_node
+ * Relocation is forced, not guessed at. krffs_resize_at
  * extends a node in place when the node that follows it is free and at least
  * `difference` bytes, and moves the file otherwise, so the trigger is the
  * neighbour and never a byte count. Two empty files created back to back put a

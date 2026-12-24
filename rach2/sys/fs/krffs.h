@@ -3,8 +3,8 @@
 
 /*
  * KRFFS, the K&R first-fit file system: the node format, the offset
- * interface that works on any mount through a backend, and the boot root's
- * pointer interface over its mapped image.
+ * interface that works on any mount through a backend, and the mount of the
+ * boot root.
  */
 
 #include "../lib/kint.h"
@@ -292,8 +292,7 @@ typedef struct krffs_brief {
  * such calls under the mount's namespace lock. A change takes the ring alone
  * for each header it stores (`ring` in krffs_mount_t); a call that only reads
  * takes nothing, and its caller shares the ring, or has the lock the changes
- * are made under. A call may sleep in the backend. The pointer interface below
- * is the boot root's, and it is these with the conversion done for it.
+ * are made under. A call may sleep in the backend.
  */
 
 /**
@@ -707,6 +706,10 @@ int krffs_hidden(krffs_mount_t *mount, uint64_t offset);
  */
 uint32_t krffs_reap_orphans_at(krffs_mount_t *mount);
 
+/* What `krffs_stamp_at` writes: data changed, or only the node's attributes. */
+#define KRFFS_STAMP_DATA 1
+#define KRFFS_STAMP_ATTR 2
+
 /**
  * Stamp the node at `offset` with the current real time: the modification
  * and change times for `what` KRFFS_STAMP_DATA, what a write does, and the
@@ -883,19 +886,6 @@ int krffs_repair_at(krffs_mount_t *mount, uint32_t *links, uint32_t *orphans, ui
  */
 uint32_t krffs_free_at(krffs_mount_t *mount);
 
-/*
- * The pointer interface of the boot root.
- *
- * The descriptor table, the system call layer and the boot code keep
- * `krffs_node_t` pointers into the root's mapped image, so these take and
- * answer with pointers and call the offset interface above on the root's
- * mount. A pointer outside the image is no node. A pointer is a name for a
- * node and is never read through: its fields are read with
- * `krffs_node_head` and stored with the setters, so that a read the disk
- * fails is an error and not a fault in the window. None of them takes a
- * lock of its own.
- */
-
 /* The boot root, or NULL before `init_krffs` succeeds. */
 extern krffs_file_system_t *krffs_fs;
 
@@ -908,146 +898,18 @@ extern void (*krffs_throttle)(void);
 #define KRFFS_THROTTLE_BYTES (128u * 1024u)
 
 /**
- * The node after `node` in the ring of `fs`, the root after the last, read
- * through the pointer: for an image wholly in memory, as the host tools
- * keep one, and never for the boot root, whose walks use `krffs_next_node`.
- *
- * A node smaller than its own header, which fails the mount's check,
- * answers the root, so a walk that stops at `fs->node` ends instead of
- * looping or reading out of bounds. NULL for a null argument.
- */
-krffs_node_t *krffs_get_next_node(krffs_file_system_t *fs, krffs_node_t *node);
-
-/**
- * `node` folded back into the region of `fs` by one region size when it
- * lies past either end of it; NULL for a null argument.
- */
-krffs_node_t *krffs_wrap_node_position(krffs_file_system_t *fs, krffs_node_t *node);
-
-/**
- * Copy the header of `node`, a node of the boot root, into `out`: 0, or -1
- * before the mount, for a pointer outside the image, or for a read that
- * fails, which a system call answers with EIO. On a disk root the header's
- * page may have to be read from the disk, and the pointer itself is read
- * only through here: a fault in the window whose read fails would panic.
- */
-int krffs_node_head(const krffs_node_t *node, krffs_node_t *out);
-
-/** Whether `node` of the boot root is a directory: 1 for the root, whose
- * stored mode has no type bits, and for a directory, 0 for any other node,
- * and -1 when its header cannot be read. */
-int krffs_node_is_dir(const krffs_node_t *node);
-
-/** `krffs_node_ino` of `node`, a node of the boot root, whose header is read
- * with `krffs_node_head`: 1 for the root, and 0, which no node has, when the
- * header cannot be read. */
-uint64_t krffs_ino_of(const krffs_node_t *node);
-
-/** The offset of `node` in the boot root's image, or KRFFS_NO_NODE for
- * NULL, before the mount, or for a pointer outside the image. */
-uint64_t krffs_node_place(const krffs_node_t *node);
-
-/**
- * The node after `node`, whose header is `head`, in the boot root's ring:
- * the root after the last, and for a size smaller than a header, so a walk
- * that stops at the root ends. The root for a pointer outside the image,
- * NULL before the mount.
- */
-krffs_node_t *krffs_next_node(const krffs_node_t *node, const krffs_node_t *head);
-
-/**
- * Store a field of `node`, a node of the boot root, through its backend, as
- * the system call layer changes a file's attributes: the whole `mode`, type
- * bits included, which the caller keeps; `uid`, `gid` or both, as the
- * KRFFS_SET_UID and KRFFS_SET_GID bits of `which` select; or the time at
- * `field`, KRFFS_FIELD_ATIME, KRFFS_FIELD_MTIME or KRFFS_FIELD_CTIME. Each
- * is one store, as the root's attribute changes are, and is not held to the
- * rule of a field that publishes a change (`krffs_put`). 0, or -1 before the
- * mount, for a pointer outside the image, for the root's mode, which holds
- * the dirty flag, on a halted root, or when the store fails, a page that
- * cannot be read in included.
- */
-int krffs_node_set_mode(krffs_node_t *node, uint16_t mode);
-int krffs_node_set_owner(krffs_node_t *node, uint32_t uid, uint32_t gid, int which);
-int krffs_node_set_time(krffs_node_t *node, uint32_t field, int64_t seconds, int64_t nanoseconds);
-
-/**
- * The child of `dir` named `name`, one step of a walk, for the VFS lookup.
- * `dir` NULL or the root node is the root directory; `name` is one
- * component of at least one byte. NULL when absent, when `dir` is no
- * directory, before the mount, or when a read fails, which `*err`, when
- * not NULL, tells apart: 0 when found, -ENOENT, or -EIO for a read that
- * failed before the child was found (`krffs_child_at_err`).
- */
-krffs_node_t *krffs_child_err(krffs_node_t *dir, const char *name, int *err);
-
-/** `krffs_child_err` for a caller that needs no error. */
-krffs_node_t *krffs_child(krffs_node_t *dir, const char *name);
-
-/**
- * The boot root's lookup count, which moves once a write that can change
- * what a lookup finds is made, read whole for a caller without the big
- * lock: one that read it under the big lock before a `krffs_child_err` and
- * reads the same count later knows that no such write has been made since,
- * though one may be under way. The count is 64 bits and never comes round
- * again. The VFS walk sequence covers a change of a name under way. Any
- * context; takes a spinlock that is last in the lock order.
- */
-uint64_t krffs_names_stamp(void);
-
-/**
- * Resolve `path` to its node, the root node for "/", as `krffs_walk` does.
- * NULL before the mount, or for a missing component or one before the last
- * that is not a directory, or a read that fails, which `*err`, when not
- * NULL, tells apart as `krffs_walk_err` does: 0 when found, -ENOENT,
- * -ENOTDIR or -EIO. Callers read the node's header for its type
- * (`krffs_node_head`).
- */
-krffs_node_t *krffs_resolve_err(const char *path, int *err);
-
-/** `krffs_resolve_err` for a caller that needs no error. */
-krffs_node_t *krffs_resolve(const char *path);
-
-/**
  * `krffs_reap_orphans_at` on the boot root, which the disk root runs at
  * every mount, before any descriptor exists. Returns the count, 0 before
  * the mount.
  */
 uint32_t krffs_reap_orphans(void);
 
-/**
- * `krffs_orphan_at` on the boot root: take `node` out of the namespace
- * without freeing it, for a file somebody still holds. A null `node`, the
- * root and a pointer outside the image are left alone. The release of the
- * last holder frees it (syscall_fs.c). 0, or -1 when the name was not
- * taken off: before the mount, for a null `node`, on a halted root or a
- * write that failed.
- */
-int krffs_orphan_node(krffs_node_t *node);
-
-/**
- * Take the name off `node`, which somebody still holds, and stamp the
- * modification and change times of the directory it left.
- *
- * The stamp is here rather than at the two callers, the `unlink` path of
- * the system call layer and the debug shell's `rm`, so that neither can
- * leave it out: removing a name changes the directory whether or not the
- * file it named goes with it. Returns `krffs_orphan_node`'s answer.
- */
-int krffs_unlink_held(krffs_node_t *node);
-
-/** Build the absolute, canonical path of `node` into buf: 0; -EIO for a
- * read that fails; -1 before the mount, for a null or foreign `node`, or
- * when it does not fit (`krffs_node_path_at`). */
-int krffs_node_path(krffs_node_t *node, char *buf, uint32_t size);
-
 /* The errors of the offset interface, negative so that a byte count is
  * never one. A write returns the bytes written, `KRFFS_EBAD` for an
  * argument it cannot use or a write of the medium that failed, or
  * `KRFFS_ENOSPACE` when the file had to grow and the file system had no
- * room. The two are
- * separate because the second is an ordinary full disk, which a program is
- * expected to handle. */
+ * room. The two are separate because the second is an ordinary full disk,
+ * which a program is expected to handle. */
 #define KRFFS_EBAD     (-1)
 #define KRFFS_ENOSPACE (-2)
 /* What a creation answers, beside those two, when a read, a write or a sync
@@ -1058,135 +920,6 @@ int krffs_node_path(krffs_node_t *node, char *buf, uint32_t size);
  * have one hash, and a name the format cannot hold beside the other is
  * neither a full volume nor a failing one. */
 #define KRFFS_ETAKEN   (-4)
-
-/**
- * `krffs_read_at` on a node of the boot root, for a caller that has the
- * node and so need not resolve a path again. -1 for a null argument.
- */
-int krffs_read_node(krffs_node_t *node, char *buffer, uint32_t size, uint32_t offset);
-
-/**
- * `krffs_write_at` on a node of the boot root. `*nodep` is updated when a
- * grow moves the node. KRFFS_EBAD before the mount or for a null argument.
- */
-int krffs_write_node(krffs_node_t **nodep, const char *buffer, uint32_t size, uint32_t offset);
-
-/**
- * `krffs_truncate_node_at` on a node of the boot root. `*nodep` is where
- * the node is afterwards, NULL when a failed move freed it. KRFFS_EBAD
- * before the mount or for a null argument.
- */
-int krffs_truncate_node(krffs_node_t **nodep, uint32_t new_size, int stamp_times);
-
-/* Read operations by path. */
-
-/**
- * 0 when `path` names a node of the boot root other than the root and not
- * a directory; -1 otherwise, or before the mount. It keeps no state: a
- * descriptor resolves and keeps the node itself.
- */
-int krffs_open(const char *path);
-
-/**
- * `krffs_read_node` on the node `path` names; -1 for the root, a
- * directory, a missing path, a null `buffer`, or before the mount.
- */
-int krffs_read(const char *path, char *buffer, uint32_t size, uint32_t offset);
-
-/** The `data_size` of the node `path` names, 0 for the root, a missing
- * path, or before the mount. */
-uint32_t krffs_get_file_size(const char *path);
-
-/* Write operations by path. */
-/* What krffs_stamp writes: data changed, or only the node's attributes. */
-#define KRFFS_STAMP_DATA 1
-#define KRFFS_STAMP_ATTR 2
-
-/** `krffs_stamp_at` on a node of the boot root; a null `node` is left
- * alone. */
-void krffs_stamp(krffs_node_t *node, int what);
-
-/**
- * The directory `node` of the boot root is in, the root node for the root
- * directory. NULL before the mount, for a null `node`, and where
- * `krffs_parent_offset_err` finds no directory, with `*err`, when not NULL,
- * -EIO for a read that failed and 0 otherwise.
- */
-krffs_node_t *krffs_parent_node_err(krffs_node_t *node, int *err);
-
-/** `krffs_parent_node_err` for a caller that needs no error. */
-krffs_node_t *krffs_parent_node(krffs_node_t *node);
-
-/** `krffs_create_at` on the boot root; -1 before the mount. */
-int krffs_create(const char *path);
-
-/** `krffs_create_node_at` on the boot root, owned by root; -1 before the
- * mount. */
-int krffs_create_node(const char *path, uint16_t mode);
-
-/**
- * `krffs_write_node` on the node `path` names; -1 for the root, a
- * directory, a missing path, a null `buffer`, or before the mount. A move
- * of the node is not reported.
- */
-int krffs_write(const char *path, const char *buffer, uint32_t size, uint32_t offset);
-
-/**
- * `krffs_truncate_at` on the boot root, with only 0 or -1 for an answer.
- * A descriptor's truncation uses `krffs_truncate_node`, which also reports
- * a move.
- */
-int krffs_truncate(const char *path, uint32_t new_size);
-
-/** `krffs_unlink_at` on the boot root; -1 before the mount. */
-int krffs_unlink(const char *path);
-
-/** `krffs_rename_at` on the boot root; -1 before the mount. */
-int krffs_rename(const char *old_path, const char *new_path);
-
-/**
- * `krffs_rename_err` on the boot root, for a caller with holders: a
- * destination `held` says is held keeps its node without a name. 0, or -1,
- * also before the mount.
- */
-int krffs_rename_node(const char *old_path, const char *new_path,
-                      int (*held)(const krffs_node_t *node));
-
-/**
- * Where a sector of the medium falls in the boot root's file `node`: how
- * many bytes into a sector its first data byte lies, the phase a loop
- * device over the file reports (`krffs_mount_t`'s `phase`). The image
- * starts on a sector.
- */
-uint32_t krffs_node_phase(const krffs_node_t *node);
-
-/* Directory operations: create, remove (must be empty), and enumerate
- * children. */
-
-/** `krffs_mkdir_at` on the boot root, mode 0755 owned by root; -1 before the
- * mount. */
-int krffs_mkdir(const char *path);
-
-/** `krffs_rmdir_at` on the boot root; -1 before the mount. */
-int krffs_rmdir(const char *path);
-
-/** `krffs_readdir_at` on the boot root; -1 before the mount. */
-int krffs_readdir(const char *path, uint32_t index, char *name_out, uint32_t buf_size,
-                  int *is_dir_out);
-
-/**
- * `krffs_resize_at` on the boot root; NULL before the mount, when `fs` is
- * not `krffs_fs`, for a null `node`, or when the resize fails.
- */
-krffs_node_t *krffs_resize_reserved_node(krffs_file_system_t *fs, krffs_node_t *node,
-                                         uint64_t size);
-
-/**
- * `krffs_remove_at` on the boot root, whose answer is not reported;
- * nothing before the mount, when `fs` is not `krffs_fs` or when `node` is
- * NULL.
- */
-void krffs_remove_reserved_node(krffs_file_system_t *fs, krffs_node_t *node);
 
 /**
  * Bernstein's DJB hash of the NUL-terminated `str`, `h = h * 33 ^ c` from
@@ -1247,12 +980,5 @@ const char *krffs_mount_source(void);
 
 /** The options `krffs_set_mount` recorded, "ro" before it. */
 const char *krffs_mount_options(void);
-
-/** Bytes the boot root's region holds, for `statfs`; zero before a mount. */
-uint32_t krffs_total_bytes(void);
-
-/** Bytes still free in the boot root's region (`krffs_free_at`), for
- * `statfs`; zero before a mount. */
-uint32_t krffs_free_bytes(void);
 
 #endif /* _KRFFS_H_ */

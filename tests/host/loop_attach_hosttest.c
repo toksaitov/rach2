@@ -445,12 +445,12 @@ static void reset(void)
     check(init_krffs(image, sizeof(image)) == 0, "initialize the KRFFS root");
     k_memset(payload, 0x31, sizeof(payload));
     k_memset(replacement, 0x72, sizeof(replacement));
-    check(krffs_create("/image") == 0, "create the backing file");
+    check(krffs_create_at(&krffs_root_mount, "/image") == 0, "create the backing file");
     record_count = 0;
     image_file = record_of("/image");
     check(vfs_write(&mount, image_file, payload, 512, 0) == 512, "write the backing file");
     original = image_file->at;
-    check(krffs_create("/blocker") == 0, "create the adjacent file");
+    check(krffs_create_at(&krffs_root_mount, "/blocker") == 0, "create the adjacent file");
     check(vfs_write(&mount, record_of("/blocker"), replacement, 512, 0) == 512,
           "write the adjacent file");
     mount.type = &vfs_krffs_type;
@@ -485,7 +485,7 @@ static void relocation_row(void)
     check(rc == 0, "attachment succeeds after the writer completes");
     check(resolves == 1 && loops[0].node == image_file && loops[0].handle == image_file,
           "attachment keeps the file it found, whose move changes no name");
-    check(krffs_create("/replacement") == 0, "reuse the released extent");
+    check(krffs_create_at(&krffs_root_mount, "/replacement") == 0, "reuse the released extent");
     reused = record_of("/replacement");
     check(vfs_write(&mount, reused, replacement, 512, 0) == 512 && reused->at == original,
           "another file occupies the old backing location");
