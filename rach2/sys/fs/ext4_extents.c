@@ -572,10 +572,26 @@ static int tree_block_take(struct tree_change *c, uint32_t hint)
     return 0;
 }
 
+/** Have the handle's leave for the block that has the inode of `n`, whose root
+ * leads to the nodes a change writes: a read of it that failed once they are
+ * written would leave them in the handle without the root. 0 or -errno. */
+static int inode_leave(struct ext2_mount *em, const struct ext2_node *n)
+{
+    struct ext2_meta m;
+    uint64_t at;
+    int rc = ext2_slot_at(em, READ_SLOT, n->ino, &at);
+
+    if (rc == 0) {
+        rc = ext2_meta_get(em, META_INODE, n->ino, at >> em->block_shift, META_CHANGE, &m);
+    }
+    return rc != 0 ? rc : ext2_meta_put(&m, 0);
+}
+
 /** Have all that the change `c` needs before its first byte changes: the blocks
  * of its new nodes, from `hint` on, and the handle's leave for every block it
- * writes, which keeps the block in the cache. 0; -EFBIG for a tree of too many
- * levels; or -errno, with nothing changed and nothing kept. */
+ * writes and for the inode's, which keeps the block in the cache. 0; -EFBIG for
+ * a tree of too many levels; or -errno, with nothing changed and nothing kept.
+ */
 static int tree_prepare(struct tree_change *c, uint32_t hint)
 {
     const struct tree_path *path = &c->path;
@@ -593,6 +609,7 @@ static int tree_prepare(struct tree_change *c, uint32_t hint)
         c->copy = kmalloc(c->em->block_size);
         rc = c->copy ? 0 : -ENOMEM;
     }
+    rc = rc == 0 ? inode_leave(c->em, c->n) : rc;
     for (level = path->depth; rc == 0 && level > 0 && level >= top; level--) {
         rc = tree_leave(c, path->step[level].blk, META_CHANGE);
     }
@@ -1108,7 +1125,8 @@ static int tree_narrow(struct ext2_mount *em, struct ext2_node *n)
     if (tree_height(p) == 0 || tree_count(p) != 1) {
         return 0;
     }
-    rc = tree_get(em, n, blk, META_READ, &m);
+    rc = inode_leave(em, n);
+    rc = rc == 0 ? tree_get(em, n, blk, META_READ, &m) : rc;
     if (rc != 0) {
         return rc;
     }
@@ -1316,14 +1334,13 @@ static int shift_walk(struct tree_shift *s, uint32_t *leaves, int what)
 
 /** Move the leaves of `s` that the caller's handle has room for, all of them or
  * none, and store the inode, whose size changes by `s->by` blocks with the
- * first leaf that moves up or the last that moves down. Its first store has the
- * handle's leave for its block before a leaf changes. 0 or -errno. */
+ * first leaf that moves up or the last that moves down. 0 or -errno. */
 static int shift_round(struct tree_shift *s)
 {
     uint64_t bytes = (uint64_t)s->by << s->em->block_shift;
     struct tree_shift ahead = *s;
     uint32_t leaves = ~0u;
-    int first = !s->down && s->at == TREE_END - 1, rc = ext2_inode_store(s->em, s->n);
+    int first = !s->down && s->at == TREE_END - 1, rc = inode_leave(s->em, s->n);
 
     rc = rc == 0 ? shift_walk(&ahead, &leaves, SHIFT_LEAVE) : rc;
     if (rc < 0) {
