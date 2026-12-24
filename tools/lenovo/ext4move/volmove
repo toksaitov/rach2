@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""volmove: move a volume between a partition of a machine in recovery and a
+file here, piece by piece, over ssh, and go on after any cut.
+
+Usage: volmove [-n NOTES] [-p VOLPEER] [-g SECONDS] [-r ROOM] COMMAND ...
+
+NOTES is a directory on this computer's own disk, the current one by default,
+that holds the file `target` and what volmove notes: out.record, in.record and
+back.record, how far each move is, and old.seal and new.seal, what each volume
+is. VOLPEER is the program for the machine, NOTES/volpeer by default, and ROOM
+the directory there that holds it, /dev/shm. -g gives up when the machine has
+not answered for so long; without it volmove tries for ever. Readme.md beside
+this file has the order of the commands.
+
+  look                    what /proc/disk there says, to write `target` from
+  boot                    what the machine starts next; refused unless recovery
+  boot recovery           make recovery the saved default, with nothing armed
+  out IMAGE               the partition into IMAGE, and a second read of it
+  seal old|new IMAGE      read IMAGE whole and note what it is
+  copy IMAGE COPY         old's used blocks, compressed, into COPY, compared
+  uncopy COPY IMAGE       the volume again from COPY alone; free blocks are zeros
+  sum                     whether the partition still has the sum of `out`
+  in IMAGE                the volume in IMAGE, sealed as new, into the partition
+  back [-u] IMAGE         the volume in IMAGE, sealed as old, into it again; -u
+                          leaves the free blocks as they are
+
+Exits 0 when the step has ended, 1 when it was stopped and the same command
+goes on from there, 2 for a wrong command line, and 3 when it was refused, with
+nothing written for it.
+"""
+
+import argparse
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+
+from movelib import pack, steps  # noqa: E402
+from movelib.durable import Stopped  # noqa: E402
+from movelib.extfs import Refused  # noqa: E402
+from movelib.image import Seal  # noqa: E402
+from movelib.link import Machine, Progress, keep_awake, load_target  # noqa: E402
+
+
+def arguments():
+    """The command line, judged."""
+    parser = argparse.ArgumentParser(usage=__doc__, add_help=False)
+    parser.add_argument("-n", dest="notes", default=".")
+    parser.add_argument("-p", dest="peer")
+    parser.add_argument("-g", dest="patience", type=int)
+    parser.add_argument("-r", dest="room", default="/dev/shm")
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("look", add_help=False)
+    commands.add_parser("sum", add_help=False)
+    sub = commands.add_parser("boot", add_help=False)
+    sub.add_argument("entry", nargs="?", choices=["recovery"])
+    for name in ("out", "in", "back"):
+        sub = commands.add_parser(name, add_help=False)
+        sub.add_argument("image")
+    sub.add_argument("-u", dest="used_only", action="store_true")
+    sub = commands.add_parser("seal", add_help=False)
+    sub.add_argument("which", choices=["old", "new"])
+    sub.add_argument("image")
+    for name, first, second in (("copy", "image", "copy"), ("uncopy", "copy", "image")):
+        sub = commands.add_parser(name, add_help=False)
+        sub.add_argument(first)
+        sub.add_argument(second)
+    return parser.parse_args()
+
+
+def boot(machine, entry):
+    """Say, and with an entry set, what the machine starts next."""
+    if entry:
+        for command in ("bootctl env saved_entry recovery", "bootctl cancel"):
+            status, _ = machine.run(command)
+            if status != 0:
+                raise Stopped(f"`{command}` there ended with status {status}")
+    steps.judge_boot(machine)
+    return "every start of the machine leads to recovery"
+
+
+def with_machine(args, notes, progress):
+    """The commands that need the machine; returns what to say at the end."""
+    target = load_target(notes("target"))
+    machine = Machine(target, args.peer or notes("volpeer"), args.room, progress, args.patience)
+    try:
+        if args.command == "look":
+            return machine.run("cat /proc/disk")[1]
+        if args.command == "boot":
+            return boot(machine, args.entry)
+        if args.command == "out":
+            path = notes("out.record")
+            return f"out whole: {steps.move_out(machine, target, args.image, path, progress)}"
+        if args.command == "sum":
+            return f"the partition has the sum {steps.judge_again(machine, target, notes, progress)}"
+        if args.command == "in":
+            steps.move_in(machine, target, args.image, notes, progress)
+            return "in: the new volume is whole on the partition"
+        steps.move_back(machine, target, args.image, notes, progress, args.used_only)
+        return "back: the old volume is whole on the partition"
+    finally:
+        machine.drop()
+
+
+def run(args):
+    """Do one command; returns what to say at its end."""
+    progress = Progress()
+    keep_awake()
+
+    def notes(name):
+        return os.path.join(args.notes, name)
+
+    if args.command == "seal":
+        seal = steps.seal_image(args.image, notes(f"{args.which}.seal"), progress)
+        return f"sealed: {seal.sum}"
+    if args.command == "copy":
+        seal = Seal.load(notes("old.seal"), args.image)
+        steps.need_room(args.copy, seal.head["used"] * 4096, "the second copy")
+        return f"the copy is whole: {pack.make_copy(args.image, seal, args.copy, progress)} bytes"
+    if args.command == "uncopy":
+        pack.open_copy(args.copy, args.image, progress)
+        return f"{args.image} has every used block of the copy"
+    return with_machine(args, notes, progress)
+
+
+def main():
+    args = arguments()
+    try:
+        print(f"volmove: {run(args)}")
+        return 0
+    except Refused as e:
+        print(f"volmove: refused: {e}", file=sys.stderr)
+        return 3
+    except Stopped as e:
+        print(f"volmove: stopped: {e}; the same command goes on from here", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
