@@ -16,17 +16,13 @@
 #include "../lib/kstring.h"
 #include "../mm/kheap.h"
 #include "../network/driver/netdev.h"
+#include "../network/net.h"
 #include "../network/wireless/wiphy.h"
 #include "../proc/process.h"
 #include "../proc/sched.h"
 #include "../proc/smp.h"
 #include "../proc/wait_queue.h"
 #include "../rfkill.h"
-#include "../timer.h"
-
-/* How often kueventd compares, in milliseconds, as often as netlink
- * compares the interfaces for its listeners. */
-#define PASS_MS 100
 
 /* The classes of character devices, in the order of `class_names`. */
 #define CLASS_TTY   0
@@ -98,11 +94,11 @@ struct fixed_dev {
 static struct fixed_dev *fixed;
 static int fixed_count, fixed_cap;
 
-/* kueventd's wait, the count of kicks it sleeps until the next of, and
- * whether a pass is under way and whether another was asked for during it,
- * under the big lock. */
+/* kueventd's wait, and whether a kick came since its last pass began, an
+ * atomic exchange on both sides; and whether a pass is under way and whether
+ * another was asked for during it, under the big lock. */
 static wait_queue_t kick_wait;
-static volatile uint32_t kicks;
+static volatile unsigned int kicked;
 static int syncing, again;
 static process_t *thread;
 
@@ -409,6 +405,36 @@ static int rtc_numbers(uint32_t *major, uint32_t *minor)
     return devfs_numbers("/dev/rtc0", major, minor);
 }
 
+/** Copy the name of the interface of index `index` and whether it is a
+ * radio's, in one bracket: 1, or 0 when there is none. */
+static int fixed_net(int index, char name[NETDEV_NAME_SIZE], int *wlan)
+{
+    uint32_t flags = net_enter();
+    const struct netdev *nd = netdev_by_index(index);
+
+    if (nd) {
+        k_memcpy(name, nd->name, NETDEV_NAME_SIZE);
+        *wlan = wlan_netdev_is(nd);
+    }
+    net_unlock(flags);
+    return nd != NULL;
+}
+
+/** The indexes of the interfaces of every network namespace to `out`, in one
+ * bracket: their number. */
+static int fixed_nets(int out[NETDEV_SLOTS])
+{
+    uint32_t flags = net_enter();
+    const struct netdev *nd;
+    int n;
+
+    for (n = 0; n < NETDEV_SLOTS && (nd = netdev_at(n)) != NULL; n++) {
+        out[n] = nd->index;
+    }
+    net_unlock(flags);
+    return n;
+}
+
 /**
  * Whether the fixed device `key` of `node` of `kind` is there now: 1 with
  * what makes it the same device in `id` of FIXED_ID_MAX bytes and a disk's
@@ -417,20 +443,20 @@ static int rtc_numbers(uint32_t *major, uint32_t *minor)
 static int fixed_now(int kind, int node, int key, char *id, uint64_t *sectors)
 {
     struct devfs_disk_row row;
-    const struct netdev *nd;
+    char room[NETDEV_NAME_SIZE];
     const char *name;
     struct emit e;
     uint32_t major, minor;
+    int wlan;
 
     emit_init(&e, id, FIXED_ID_MAX - 1);
     *sectors = 0;
     switch (kind) {
     case FIXED_NET:
-        nd = netdev_by_index(key);
-        if (!nd) {
+        if (!fixed_net(key, room, &wlan)) {
             return 0;
         }
-        emit_str(&e, nd->name);
+        emit_str(&e, room);
         break;
     case FIXED_BLOCK:
         if (devfs_disk_row(key, &row) != 1 || (row.whole == key) != (node == SYSFS_BLOCK_DISK)) {
@@ -500,17 +526,18 @@ static uint32_t fixed_own_vars(int kind, char *buf, uint32_t cap)
 static void fixed_vars(struct fixed_dev *f)
 {
     struct devfs_disk_row row;
-    const struct netdev *nd;
+    char name[NETDEV_NAME_SIZE];
     struct emit e;
     int32_t n;
+    int wlan;
 
     emit_init(&e, f->vars, FIXED_VARS_MAX);
-    if (f->kind == FIXED_NET && (nd = netdev_by_index(f->key)) != NULL) {
-        if (wlan_netdev_is(nd)) {
+    if (f->kind == FIXED_NET && fixed_net(f->key, name, &wlan)) {
+        if (wlan) {
             emit_str(&e, "DEVTYPE=wlan\n");
         }
         emit_str(&e, "INTERFACE=");
-        emit_str(&e, nd->name);
+        emit_str(&e, name);
         emit_str(&e, "\nIFINDEX=");
         emit_u32(&e, (uint32_t)f->key);
         emit_str(&e, "\n");
@@ -765,10 +792,10 @@ static void fixed_offer(int kind, int node, int key)
 static void fixed_sync(void)
 {
     struct devfs_disk_row row;
-    const struct netdev *nd;
+    int nets[NETDEV_SLOTS];
     char id[FIXED_ID_MAX];
     uint64_t sectors;
-    int i, rc;
+    int i, n, rc;
 
     for (i = fixed_count - 1; i >= 0; i--) {
         struct fixed_dev *f = &fixed[i];
@@ -786,8 +813,9 @@ static void fixed_sync(void)
         }
     }
     fixed_offer(FIXED_RTC, SYSFS_RTC0, 0);
-    for (i = 0; (nd = netdev_at(i)) != NULL; i++) {
-        fixed_offer(FIXED_NET, SYSFS_NET_IF, nd->index);
+    n = fixed_nets(nets);
+    for (i = 0; i < n; i++) {
+        fixed_offer(FIXED_NET, SYSFS_NET_IF, nets[i]);
     }
     for (i = 0; (rc = devfs_disk_row(i, &row)) >= 0; i++) {
         if (rc == 1) {
@@ -822,45 +850,29 @@ void sysfs_dev_sync(void)
 
 void sysfs_dev_kick(void)
 {
-    kicks++;
+    (void)arch_atomic_xchg(&kicked, 1);
     if (thread) {
         wq_wake_all(&kick_wait);
     }
 }
 
-/* kueventd's sleep: the count of kicks when it began and the tick it ends
- * at. */
-struct kick_arg {
-    uint32_t kicks;
-    uint64_t due;
-};
-
-/** Whether kueventd's sleep, its `struct kick_arg`, is over. */
+/** Whether kueventd's sleep is over. */
 static int kick_due(void *arg)
 {
-    const struct kick_arg *a = (const struct kick_arg *)arg;
-
-    return kicks != a->kicks || tick_count() >= a->due;
+    (void)arg;
+    return kicked != 0;
 }
 
-/** kueventd: a pass, then a sleep of PASS_MS or until a kick. The count of
- * kicks is read before each pass, so a kick during one brings another. */
+/** kueventd: a pass, which takes the big lock, then a sleep until a kick. The
+ * kick is taken back before each pass, so that one during it brings another. */
 static void kueventd_main(void)
 {
-    struct kick_arg a;
-    uint32_t flags;
-
     arch_irq_enable();
     for (;;) {
-        a.kicks = kicks;
+        (void)arch_atomic_xchg(&kicked, 0);
         sysfs_dev_sync();
         sched_service_point();
-        flags = kirq_save();
-        a.due = tick_count() + ((uint64_t)PASS_MS * TICK_HZ + 999u) / 1000u;
-        current_proc->wakeup_tick = a.due;
-        kirq_restore(flags);
-        (void)wq_wait_event_idle(&kick_wait, kick_due, &a);
-        current_proc->wakeup_tick = 0;
+        (void)wq_wait_event_idle(&kick_wait, kick_due, NULL);
     }
 }
 

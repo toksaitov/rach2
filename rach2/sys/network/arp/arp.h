@@ -2,6 +2,9 @@
 #define _ARP_H_
 
 #include "../../lib/kint.h"
+#include "../driver/netdev_max.h"
+
+struct netns;
 
 /*
  * arp: the Address Resolution Protocol. A frame is addressed to a station
@@ -92,10 +95,12 @@ int arp_request(struct netdev *nd, uint32_t target_ip);
 struct arp_row {
     uint32_t ip;
     uint8_t mac[6];
-    /* The name of the interface the mapping was learned on, which is the
-     * column `arp` prints last, or "" for none. It points into the
-     * interface's record, which lasts as long as the kernel. */
-    const char *iface;
+    /* The interface the mapping was learned on: its index, or 0 for none, its
+     * network namespace, NULL for the first and only to be compared, and its
+     * name then, which is the column `arp` prints last. */
+    int ifindex;
+    const struct netns *ns;
+    char iface[NETDEV_NAME_SIZE];
     /* Whether it was set by hand as permanent. */
     int permanent;
 };

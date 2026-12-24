@@ -11,6 +11,7 @@
  * host-deps: rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/spinlock_host.c
  * host-deps: tests/host/compat/kirq_none.c
+ * host-deps: tests/host/compat/net_config_none.c
  *
  * The interface's `tx` is called as the stack calls it, and the frames it
  * takes are read back through the descriptor's `read`; a descriptor is an

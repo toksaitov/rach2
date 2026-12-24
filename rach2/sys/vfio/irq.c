@@ -90,13 +90,17 @@ static void intx_notify(const struct vfio_device *d)
     }
 }
 
-/** A message's interrupt: its eventfd's signal. */
+/** A message's interrupt: its eventfd's signal, under the eventfd's own lock
+ * and without the big lock (ISR_UNLOCKED), as Linux's vfio_msihandler. The
+ * interrupt's record, and an eventfd taken out of it, stay until this has
+ * returned (`trigger_set`, `vector_drop`). */
 static void msi_isr(isr_params_t *params)
 {
     struct vfio_irq *q = vector_irq[params->vector & 0xFFu];
+    struct eventfd *ev = q != NULL ? q->trigger : NULL;
 
-    if (q != NULL && q->trigger != NULL) {
-        eventfd_signal(q->trigger);
+    if (ev != NULL) {
+        eventfd_signal(ev);
     }
 }
 
@@ -236,8 +240,11 @@ static int32_t unmask_set(struct vfio_device *d, int32_t fd)
 }
 
 /** Replace the eventfd `*slot` by the one of `fd`, or with -1 by none.
- * Publish the new target before dropping the one an ISR could see. */
-static int32_t trigger_set(struct eventfd **slot, int32_t fd)
+ * Publish the new target before dropping the one an ISR could see: `vector`
+ * is the message vector whose handler reads the slot without the big lock,
+ * which is waited for before the old one goes, or -1 for a slot read under
+ * it or by no handler. */
+static int32_t trigger_set(struct eventfd **slot, int32_t fd, int vector)
 {
     struct eventfd *ev = NULL;
     struct eventfd *old = *slot;
@@ -251,6 +258,9 @@ static int32_t trigger_set(struct eventfd **slot, int32_t fd)
     }
     *slot = ev;
     if (old != NULL) {
+        if (vector >= 0) {
+            isr_vector_sync(vector);
+        }
         eventfd_put(old);
     }
     return 0;
@@ -260,7 +270,7 @@ static int32_t trigger_set(struct eventfd **slot, int32_t fd)
 static void intx_disable(struct vfio_device *d)
 {
     unmask_drop(d);
-    (void)trigger_set(&d->intx.trigger, -1);
+    (void)trigger_set(&d->intx.trigger, -1, -1);
     d->irq_type = -1;
     d->intx_masked = 0;
     intx_apply(d);
@@ -269,7 +279,7 @@ static void intx_disable(struct vfio_device *d)
 /** Take the line with the eventfd `fd`: 0 or the errno. */
 static int32_t intx_enable(struct vfio_device *d, int32_t fd)
 {
-    int32_t r = trigger_set(&d->intx.trigger, fd);
+    int32_t r = trigger_set(&d->intx.trigger, fd, -1);
 
     if (r != 0) {
         return r;
@@ -311,7 +321,7 @@ static void vector_drop(struct vfio_irq *q)
         isr_free_vector(q->vector);
     }
     q->vector = -1;
-    (void)trigger_set(&q->trigger, -1);
+    (void)trigger_set(&q->trigger, -1, -1);
 }
 
 /** Turn memory decoding on, for a write of the MSI-X table: the command
@@ -393,19 +403,20 @@ static int32_t msi_set_vector(struct vfio_device *d, unsigned int i, int32_t fd)
         vector_drop(q);
         return 0;
     }
-    r = trigger_set(&q->trigger, fd);
+    r = trigger_set(&q->trigger, fd, q->vector);
     if (r != 0 || q->vector >= 0) {
         return r;
     }
     v = isr_alloc_vector();
     if (v < 0) {
-        (void)trigger_set(&q->trigger, -1);
+        (void)trigger_set(&q->trigger, -1, -1);
         return -ENOSPC;
     }
     q->vector = v;
     vector_irq[v] = q;
     register_isr_handler((uint8_t)v, msi_isr,
                          d->irq_type == VFIO_PCI_MSIX_IRQ_INDEX ? "vfio-msix" : "vfio-msi");
+    isr_register_flags((uint8_t)v, msi_isr, ISR_UNLOCKED);
     r = msi_program(d, i);
     if (r != 0) {
         vector_drop(q);
@@ -560,7 +571,7 @@ static int32_t intx_trigger(struct vfio_device *d, const struct vfio_irq_set *h,
         int32_t fd = fd_at(data, 0);
 
         if (is_intx) {
-            return trigger_set(&d->intx.trigger, fd);
+            return trigger_set(&d->intx.trigger, fd, -1);
         }
         return fd < 0 ? 0 : intx_enable(d, fd);
     }
@@ -578,10 +589,10 @@ static int32_t single_trigger(struct eventfd **slot, const struct vfio_irq_set *
                               const uint8_t *data)
 {
     if (h->flags & VFIO_IRQ_SET_DATA_EVENTFD) {
-        return h->count == 1 ? trigger_set(slot, fd_at(data, 0)) : -EINVAL;
+        return h->count == 1 ? trigger_set(slot, fd_at(data, 0), -1) : -EINVAL;
     }
     if (h->count == 0 && (h->flags & VFIO_IRQ_SET_DATA_NONE)) {
-        return trigger_set(slot, -1);
+        return trigger_set(slot, -1, -1);
     }
     if (h->count == 1 && *slot != NULL && ((h->flags & VFIO_IRQ_SET_DATA_NONE) || data[0])) {
         eventfd_signal(*slot);
@@ -677,8 +688,8 @@ void vfio_irq_disable(struct vfio_device *d)
     } else if (d->irq_type == VFIO_PCI_MSI_IRQ_INDEX || d->irq_type == VFIO_PCI_MSIX_IRQ_INDEX) {
         msi_disable(d);
     }
-    (void)trigger_set(&d->err_trigger, -1);
-    (void)trigger_set(&d->req_trigger, -1);
+    (void)trigger_set(&d->err_trigger, -1, -1);
+    (void)trigger_set(&d->req_trigger, -1, -1);
 }
 
 /** Program the interrupts again after a reset or D3hot, as Linux's

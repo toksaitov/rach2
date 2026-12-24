@@ -428,13 +428,24 @@ const char *proc_cwd(const struct process *p)
     return fs_cwd(p->fs);
 }
 
+uint32_t fs_dirs_read(struct fs_struct *fs, char *path, struct vfs_ref *root)
+{
+    uint32_t flags = spin_lock_irqsave(&fs->lock);
+    const char *cwd = fs_cwd(fs);
+    uint32_t moves = fs->dirs.moves;
+
+    k_memcpy(path, cwd, k_strlen(cwd) + 1);
+    if (root) {
+        root->mnt = fs->root_mnt;
+        root->node = fs->root_node;
+    }
+    spin_unlock_irqrestore(&fs->lock, flags);
+    return moves;
+}
+
 void proc_cwd_read(const struct process *p, char *out)
 {
-    uint32_t flags = spin_lock_irqsave(&p->fs->lock);
-    const char *cwd = proc_cwd(p);
-
-    k_memcpy(out, cwd, k_strlen(cwd) + 1);
-    spin_unlock_irqrestore(&p->fs->lock, flags);
+    (void)fs_dirs_read(p->fs, out, NULL);
 }
 
 int proc_dir_of(const struct process *p, int root, struct vfs_ref *out)
@@ -535,45 +546,6 @@ int proc_umask_of(const struct process *p)
 
     task_unlock(p, flags);
     return mask;
-}
-
-/**
- * Store the working directory's path: in the record when it fits `cwd`,
- * which almost every path does, and in a string from the heap when it is
- * longer. The new copy is made before the old one is freed, so `path` may
- * point at either, and the switch is made under the `fs_struct`'s lock, so
- * that `proc_cwd_read` reads one path or the other whole.
- */
-int fs_cwd_set(struct fs_struct *fs, const char *path)
-{
-    uint32_t len = (uint32_t)k_strlen(path);
-    char *heap = NULL, *old;
-    uint32_t flags;
-
-    if (len + 1 > VFS_PATH_MAX) {
-        return -ENAMETOOLONG;
-    }
-    if (len + 1 > sizeof(fs->cwd)) {
-        heap = kmalloc(len + 1);
-        if (!heap) {
-            return -ENOMEM;
-        }
-        k_memcpy(heap, path, len + 1);
-    }
-    flags = spin_lock_irqsave(&fs->lock);
-    if (!heap) {
-        k_memmove(fs->cwd, path, len + 1);
-    }
-    old = fs->cwd_long;
-    fs->cwd_long = heap;
-    spin_unlock_irqrestore(&fs->lock, flags);
-    kfree(old);
-    return 0;
-}
-
-int proc_cwd_set(struct process *p, const char *path)
-{
-    return fs_cwd_set(p->fs, path);
 }
 
 void path_bufs_free(struct process *p)

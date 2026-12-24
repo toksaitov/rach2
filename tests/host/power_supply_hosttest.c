@@ -5,6 +5,8 @@
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/bkl_none.c
+ * host-deps: tests/host/compat/kirq_none.c
+ * host-deps: tests/host/compat/spinlock_host.c
  *
  * `power_supply.c` is included whole, under RACH2_HOSTTEST, which leaves out
  * its ACPICA glue. The rows check the decoding of _BIF, _BIX and _BST as

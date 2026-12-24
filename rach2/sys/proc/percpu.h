@@ -135,6 +135,8 @@ struct percpu {
     int bkl_ioctl;                      /* its ioctl request's slot plus one, or 0 */
     int32_t bkl_slept;                  /* a switch take's system call or -1 (`bkl_take_as`) */
     uint32_t bkl_trace_tid;             /* thread that took the hold, before any switch */
+    const struct process *bkl_taker;    /* and its record, or NULL for none: a switch ends
+                                         * the hold after `current` moved on */
     int bkl_unfiltered;                 /* its hold is not the thread bkl/calls counts alone */
     volatile uint32_t wake_bkl_start;   /* current lock wait's clock, microseconds */
     volatile uint32_t wake_bkl_waiting; /* published after start, cleared under the lock */

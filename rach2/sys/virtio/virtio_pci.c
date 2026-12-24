@@ -19,6 +19,7 @@
 #include "../lib/spinlock.h"
 #include "../mm/kheap.h"
 #include "../mm/paging.h"
+#include "../proc/smp.h"
 
 /* The vendor of every virtio-pci function, and its device ids (virtio 1.2,
  * 4.1.2): 0x1040 plus the device type for a device of virtio 1.x alone,
@@ -170,7 +171,8 @@ static int vp_probed; /* whether `virtio_pci_probe` has run */
 static struct vp_slot vp_slots[VP_SLOTS];
 
 /* The slots' owners and counts, which a handler without the big lock reads
- * while vp_msix_free, under it, gives a slot back. */
+ * while vp_msix_free, under it, gives a slot back, and the links of `vp_list`,
+ * which the INTx line's handler follows (`vp_line_inflight`). */
 static struct spinlock vp_slots_lock = SPINLOCK_INIT_NAMED("virtio_slots_lock");
 
 /** The record behind `d`. */
@@ -561,17 +563,67 @@ static const isr_handler_t vp_slot_handler[VP_SLOTS] = {
     vp_slot16, vp_slot17, vp_slot18, vp_slot19, vp_slot20, vp_slot21, vp_slot22, vp_slot23,
     vp_slot24, vp_slot25, vp_slot26, vp_slot27, vp_slot28, vp_slot29, vp_slot30, vp_slot31};
 
-/** The INTx line, which several devices may share: each device on it reads
- * its ISR status, which says whether it raised the line and why. */
+/* The runs of `vp_intx` under way on every processor, under `vp_slots_lock`:
+ * a device that leaves the line, and one that leaves `vp_list`, waits until
+ * there is none (`vp_line_wait`). */
+static uint32_t vp_line_inflight;
+
+/** Wait until no `vp_intx` runs that may have seen a device before the caller
+ * took it off the line or the list, as Linux's free_irq waits for the
+ * handlers in flight (`synchronize_irq`, kernel/irq/manage.c). A handler
+ * takes the big lock before it counts itself, so the caller may hold it. */
+static void vp_line_wait(void)
+{
+    uint32_t flags, n;
+
+    do {
+        flags = spin_lock_irqsave(&vp_slots_lock);
+        n = vp_line_inflight;
+        spin_unlock_irqrestore(&vp_slots_lock, flags);
+    } while (n != 0);
+}
+
+/** Whether a device on the line has a driver whose handlers need the big
+ * lock (`irq_unlocked`). */
+static int vp_line_big(void)
+{
+    const struct virtio_pci *vp;
+    uint32_t flags = spin_lock_irqsave(&vp_slots_lock);
+    int big = 0;
+
+    for (vp = vp_list; vp && !big; vp = vp->next) {
+        big = vp->mode == VP_IRQ_INTX && !vp->dev.irq_unlocked;
+    }
+    spin_unlock_irqrestore(&vp_slots_lock, flags);
+    return big;
+}
+
+/**
+ * The INTx line, which several devices may share: each device on it reads
+ * its ISR status, which says whether it raised the line and why. The handler
+ * runs without the big lock (ISR_UNLOCKED) and takes it only while a device
+ * on the line has a driver that needs it, the console's; a device that joined
+ * the line since and needs it is left to the next interrupt, which its line,
+ * still raised, brings at once.
+ */
 static void vp_intx(isr_params_t *p)
 {
     struct virtio_pci *vp;
+    uint32_t flags;
+    int big = vp_line_big();
 
     (void)p;
-    for (vp = vp_list; vp; vp = vp->next) {
+    if (big) {
+        bkl_enter();
+    }
+    flags = spin_lock_irqsave(&vp_slots_lock);
+    vp_line_inflight++;
+    vp = vp_list;
+    spin_unlock_irqrestore(&vp_slots_lock, flags);
+    for (; vp; vp = vp->next) {
         uint8_t isr;
 
-        if (vp->mode != VP_IRQ_INTX) {
+        if (vp->mode != VP_IRQ_INTX || (!big && !vp->dev.irq_unlocked)) {
             continue;
         }
         isr = vp_isr_status(vp);
@@ -581,6 +633,12 @@ static void vp_intx(isr_params_t *p)
         if (isr & VP_ISR_CONFIG) {
             virtio_interrupt_config(&vp->dev);
         }
+    }
+    flags = spin_lock_irqsave(&vp_slots_lock);
+    vp_line_inflight--;
+    spin_unlock_irqrestore(&vp_slots_lock, flags);
+    if (big) {
+        bkl_exit();
     }
 }
 
@@ -767,6 +825,7 @@ static int vp_irq_setup(struct virtio_dev *d, uint16_t nqueues)
     vp->mode = VP_IRQ_INTX;
     vp->line = vp->pci.irq;
     register_isr_handler((uint8_t)IRQ_VECTOR(vp->line), vp_intx, "virtio");
+    isr_register_flags((uint8_t)IRQ_VECTOR(vp->line), vp_intx, ISR_UNLOCKED);
     vp_intx_disable(vp, 0);
     klog(KLOG_INFO, "virtio", "interrupts: %s: intx line %d", vp->dev.name, vp->line);
     return 0;
@@ -783,8 +842,8 @@ static void vp_irq_start(struct virtio_dev *d)
 }
 
 /** Turn MSI-X off and give back its vectors and slots, or leave the INTx
- * line, whose handler then passes the device over; nothing once the
- * function is unbound, which released them. */
+ * line, whose handler then passes the device over and is waited for; nothing
+ * once the function is unbound, which released them. */
 static void vp_irq_release(struct virtio_dev *d)
 {
     struct virtio_pci *vp = vp_of(d);
@@ -796,6 +855,10 @@ static void vp_irq_release(struct virtio_dev *d)
         vp_msix_free(vp);
     }
     vp_intx_disable(vp, 1);
+    if (vp->mode == VP_IRQ_INTX) {
+        vp->mode = VP_IRQ_NONE;
+        vp_line_wait();
+    }
     vp->mode = VP_IRQ_NONE;
 }
 
@@ -1567,6 +1630,7 @@ static int vp_acknowledge(struct virtio_pci *vp)
 static int vp_probe_one(const pci_device_t *p, struct virtio_pci **out)
 {
     struct virtio_pci *vp, **tail;
+    uint32_t flags;
     int k, key;
 
     vp = (struct virtio_pci *)kzalloc(sizeof(*vp));
@@ -1620,9 +1684,11 @@ static int vp_probe_one(const pci_device_t *p, struct virtio_pci **out)
         return k;
     }
     vp_log_found(vp);
+    flags = spin_lock_irqsave(&vp_slots_lock);
     for (tail = &vp_list; *tail; tail = &(*tail)->next) {
     }
     *tail = vp;
+    spin_unlock_irqrestore(&vp_slots_lock, flags);
     sysfs_pci_uevent(key, "bind");
     if (out) {
         *out = vp;
@@ -1653,6 +1719,7 @@ static int vp_key(const pci_device_t *p)
 static void vp_unbind(struct virtio_pci *vp)
 {
     struct virtio_pci **link;
+    uint32_t flags;
     pci_device_t pdev = vp->pci;
     int key = vp_key(&vp->pci);
 
@@ -1664,12 +1731,15 @@ static void vp_unbind(struct virtio_pci *vp)
         vp_irq_release(&vp->dev);
     }
     virtio_bus_remove(&vp->dev);
+    flags = spin_lock_irqsave(&vp_slots_lock);
     for (link = &vp_list; *link; link = &(*link)->next) {
         if (*link == vp) {
             *link = vp->next;
             break;
         }
     }
+    spin_unlock_irqrestore(&vp_slots_lock, flags);
+    vp_line_wait();
     vp_detach(vp);
     vp->gone = 1;
     sysfs_pci_unbind(key);

@@ -520,14 +520,14 @@ static int hold_key(const struct percpu *cpu)
     return BKL_ENTRY_SYSCALLS + (int)(cpu->bkl_vector & 0xffu);
 }
 
-/** The count of the holds of the kernel thread `cpu` runs, its slot taken
- * at its first hold, or NULL when the thread is no kernel thread or every
+/** The count of the holds of the kernel thread that took `cpu`'s hold, its slot
+ * taken at its first hold, or NULL when the thread is no kernel thread or every
  * slot is another's. The processors' idle tasks share one slot, whose key
  * is `cpu_table`. A record used again by another thread is told apart by
  * its pid. The big lock is held. */
 static struct bkl_call_count *thread_count(const struct percpu *cpu)
 {
-    const struct process *p = cpu->current;
+    const struct process *p = cpu->bkl_taker;
     struct bkl_thread_count *spare = NULL, *t;
     const void *key;
     int i;
@@ -1033,6 +1033,23 @@ uint32_t bkl_hold_us(void)
 
     kirq_restore(flags);
     return us > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)us;
+}
+
+uint32_t bkl_hold_age_ms(void)
+{
+    uint64_t since, us;
+    int i;
+
+    for (i = 0; i < NR_CPUS; i++) {
+        const volatile struct percpu *cpu = &cpu_table[i];
+
+        since = cpu->bkl_since;
+        us = timer_cycles_us(arch_cycles() - since);
+        if (cpu->bkl_depth > 0 && cpu->bkl_since == since && us >> 32 == 0) {
+            return (uint32_t)us / 1000u;
+        }
+    }
+    return 0;
 }
 
 void bkl_spin_begin(struct bkl_spin *s)
@@ -2159,6 +2176,7 @@ static void bkl_mark_hold(struct percpu *cpu)
     cpu->bkl_nr = -1;
     cpu->bkl_ioctl = 0;
     cpu->bkl_unfiltered = !filter_wants(p);
+    cpu->bkl_taker = p;
     if (bkl_tracing) {
         cpu->bkl_trace_tid = p ? p->pid : 0;
     }
@@ -2961,7 +2979,6 @@ void smp_start(void)
         k_panic("smp: no idle task for the boot processor");
     }
     setup_process_stack(cpu_table[0].idle, sched_idle_loop);
-    cpu_table[0].idle->bkl_depth = 0;
     cpu_table[0].online = 1;
     if (kcmdline_option("maxcpus", &max)) {
         limit = (unsigned int)max > NR_CPUS ? NR_CPUS : max < 1 ? 1 : max;

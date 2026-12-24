@@ -602,14 +602,13 @@ static int usb_pass_due(void *arg)
 
 /**
  * The USB thread, kusbd: a pass (`usb_pass`) whenever an interrupt, a request
- * or the timer's look asks for one, and one a millisecond after the last
- * while the stack is not quiet, since a wait of its clocks may end with no
- * interrupt. As Linux's `hub_event` runs on a work queue, it registers the
- * devices that come and takes leave of those that go, which no interrupt and
- * no program's call does. The thread gives up the big lock it starts with and
- * takes it only for the calls that need it (`usb_call_begin`). As a kernel
- * thread it takes the switch the tick asked for at the service point after
- * each pass (`sched_service_point`).
+ * or the timer's look asks for one, and one a millisecond after the last while
+ * the stack is not quiet, since a wait of its clocks may end with no interrupt.
+ * As Linux's `hub_event` runs on a work queue, it registers the devices that
+ * come and takes leave of those that go, which no interrupt and no program's
+ * call does. The thread takes the big lock only for the calls that need it
+ * (`usb_call_begin`). As a kernel thread it takes the switch the tick asked for
+ * at the service point after each pass (`sched_service_point`).
  *
  * The tick beside the time to wake at is the wait's own rule: a sleeper with
  * no tick is on no timer list (`proc_wait_set`).
@@ -618,7 +617,6 @@ static void usb_thread_main(void)
 {
     int64_t at = 0;
 
-    bkl_exit();
     arch_irq_enable();
     for (;;) {
         (void)proc_wait_set(at ? tick_count() + 2u : 0, at, 0, 0);

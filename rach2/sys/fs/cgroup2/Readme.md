@@ -8,7 +8,7 @@ The cgroup2 file system exposes [the unified hierarchy](../../proc/cgroup/Readme
 
 ## Design
 
-Each group has one inode for its directory and one for each control file. The file inodes keep their own modes and owners for delegation. Mounts and binds reference the same groups. A reader of `cgroup.events` sees whether the group or any descendant holds a live thread, and whether the group is frozen, which [the freezer](../../proc/controllers/Readme.md) sets. Each change of either value posts an inotify modification event for every mounted view.
+Each group has one inode for its directory and one for each control file. The file inodes keep their own modes and owners for delegation. Mounts and binds reference the same groups. A reader of `cgroup.events` sees whether the group or any descendant holds a live thread, and whether the group is frozen, which [the freezer](../../proc/controllers/Readme.md) sets. Each change of either value posts an inotify modification event for every mounted view. A walk, a `stat`, a listing and a read take no big lock ([control groups](../../proc/cgroup/Readme.md) names the locks they do take), but for the files `cpu.pressure`, `io.pressure` and `memory.pressure`; a write takes it.
 
 ## Tests
 

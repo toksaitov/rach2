@@ -185,7 +185,9 @@ int vtd_hw_ioapics(uint8_t *ids, int max)
     return n;
 }
 
-/** The fault event's handler, on the vector `vtd_hw_fault_vector` took. */
+/** The fault event's handler, on the vector `vtd_hw_fault_vector` took,
+ * without the big lock (ISR_UNLOCKED): each unit's records are under the
+ * unit's own, as Linux's dmar_fault takes `iommu->register_lock`. */
 static void fault_isr(isr_params_t *p)
 {
     (void)p;
@@ -200,6 +202,7 @@ int vtd_hw_fault_vector(void)
         return -1;
     }
     register_isr_handler((uint8_t)v, fault_isr, "dmar");
+    isr_register_flags((uint8_t)v, fault_isr, ISR_UNLOCKED);
     return v;
 }
 

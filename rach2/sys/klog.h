@@ -115,12 +115,10 @@ void klog_report_end(int how);
 /** Write out the records kept for later, oldest first, when this processor
  * may (`smp_serialized`) and no other is writing them out for it
  * (`klog_flush_stuck`), after the records a delivery the panic stopped left
- * in the queue; inside another record's delivery or a console write, put
- * them in the ring and the queue, ahead of what comes next, for that
- * delivery or write to write out when it ends; outside them, send
- * netconsole the records `klog_flush_stuck` held for it. Nothing
- * otherwise, and nothing, with no interrupt bracket, while none is kept
- * or held. */
+ * in the queue, and send netconsole the records `klog_flush_stuck` held for
+ * it. Those kept after it began are left for the next. Nothing inside another
+ * record's delivery or a console write, whose end does it, nothing otherwise,
+ * and nothing, with no interrupt bracket, while none is kept or held. */
 void klog_flush(void);
 
 /** Whether records are kept for later. */

@@ -99,22 +99,22 @@ struct fs_struct {
     /* The working directory's hold: its mount and node, the node held on a
      * type with `hold`, /dev, /proc and /sys among them, or NULL for the boot
      * root's root directory and a synthetic one entered through a descriptor
-     * that keeps no mount (vfs_cwd_set). A name relative to it is walked from
-     * this pair, and one relative to a NULL pair by its path. */
+     * that keeps no mount (vfs_dirs_store). A name relative to it is walked
+     * from this pair, and one relative to a NULL pair by its path. */
     struct vfs_mount *cwd_mnt;
     void *cwd_node;
     /* The root directory chroot set: its mount and held node, or NULL for
-     * the root of the mount table (vfs_root_set). Absolute paths start there
+     * the root of the mount table (vfs_dirs_store). Absolute paths start there
      * and `..` stops there. */
     struct vfs_mount *root_mnt;
     void *root_node;
     /* The changes of the two directories and the path, under the lock
-     * (`vfs_dirs_change`), for a walk without the big lock. */
+     * (`vfs_dirs_store`), for a walk without the big lock. */
     struct walk_count dirs;
-    /* The path that root had at its chroot, or NULL (vfs_root_name). */
+    /* The path that root had at its chroot, or NULL (vfs_dirs_store). */
     const char *root_name;
-    /* Guards the members above, which change under the big lock and this,
-     * for a walk that reads the root without the big lock (vfs.c). */
+    /* Guards the members above. A thread that shares them with others changes
+     * them under the big lock too, under which those may read them. */
     struct spinlock lock;
     /* File-creation mask (umask(2)), low 9 bits. */
     uint32_t umask;
@@ -1100,6 +1100,10 @@ struct process {
      * WAKE_LIST_END, and NULL on none (`sched_wake_list_add`), Linux's
      * `wake_q`. */
     struct process *volatile wake_next;
+    /* The network namespace lent to the thread for a call (`net_ns_lend`,
+     * network/driver/netdev.h), or NULL: a netlink socket's, while the thread
+     * writes a request on it. Its own to read and change. */
+    struct netns *net_lent;
 #ifdef RACH2_LOCKDEP
     /* The sleeping locks this thread holds, which it keeps across its
      * sleeps, for the lock-order checker (lib/lockdep.c); its spinlocks are
@@ -2274,12 +2278,12 @@ int signal_return_work(const struct isr_params *tf);
 extern void switch_context(process_t *old, process_t *new_proc);
 
 /** Lay out a new thread's kernel stack for its first switch, which returns
- * into `entry_point` holding the big lock at depth 1. */
+ * into `entry_point` with interrupts off and without the big lock. */
 void setup_process_stack(process_t *proc, void (*entry_point)(void));
 
-/** A kernel thread named `name` that begins at `entry`, holding the big lock
- * once (`setup_process_stack`), made ready; NULL when no record or stack
- * can be had. */
+/** A kernel thread named `name` that begins at `entry`, with interrupts off
+ * and without the big lock (`setup_process_stack`), made ready; NULL when no
+ * record or stack can be had. */
 process_t *kthread_create(const char *name, void (*entry)(void));
 
 /** `kthread_create` for a thread that finds `data` in its record's

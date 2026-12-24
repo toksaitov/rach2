@@ -6,6 +6,7 @@
 #include "audio.h"
 #include "vchan.h"
 #include "../cmdline.h"
+#include "../fs/sysfs_dev.h"
 #include "../proc/process.h"
 #include "../platform.h"
 #include "../speaker.h"
@@ -119,6 +120,7 @@ static void audio_choose(audio_driver_t *d)
     speaker_set_beep(d && d->beep && d->beep_level && d->beep_level(-1) >= 0 ? d->beep : NULL);
     vchan_set_loopback(kcmdline_has("rach2.audio.loopback"));
     vchan_dispatch();
+    sysfs_dev_kick(); /* /dev/mixer and /dev/dsp are there with a driver */
 }
 
 void init_audio(void)
@@ -156,6 +158,7 @@ void init_audio(void)
 void audio_set_dispatch(audio_driver_t *d)
 {
     audio = d ? d : audio_hw;
+    sysfs_dev_kick();
 }
 
 const char *audio_get_driver_name(void)

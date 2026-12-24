@@ -1577,7 +1577,6 @@ static int r8168_poll_wanted(void *arg)
 /** Run the driver's deferred work, with a service point between budgets. */
 static void r8168_poll_thread(void)
 {
-    bkl_exit();
     arch_irq_enable();
     for (;;) {
         (void)wq_wait_event_idle(&r8168_wq, r8168_poll_wanted, NULL);

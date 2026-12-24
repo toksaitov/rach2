@@ -17,6 +17,7 @@
 #include "../cmdline.h"
 #include "../fs/bcache.h"
 #include "../fs/devfs.h"
+#include "../fs/sysfs_dev.h"
 #include "../fs/vfs.h"
 #include "../klog.h"
 #include "../latency.h"
@@ -1071,6 +1072,7 @@ static void vblk_config_work(struct vblk *vb)
     if (now != was) {
         klog(KLOG_INFO, "virtio-blk", "%s: capacity: %u MiB, was %u MiB", vb->name,
              (unsigned)(now >> 11), (unsigned)(was >> 11));
+        sysfs_dev_kick();
     }
     vblk_poller_out(vb);
 }
@@ -1323,6 +1325,7 @@ static void vblk_removed(struct virtio_dev *d)
     vblk_kill(vb, "the device was removed");
     if (vb->disk) {
         vb->disk->present = 0;
+        sysfs_dev_kick();
         for (k = -1; k < vb->disk->table.count; k++) {
             block_device_t *view =
                 k < 0 ? &vb->disk->whole.part.device : &vb->disk->views[k].part.device;

@@ -158,6 +158,13 @@ void bkl_exit(void)
     depth--;
 }
 
+/** The rows of `bkl/tick` are not read here. */
+uint64_t bkl_tick_charge(int part, uint64_t start)
+{
+    (void)part;
+    return start;
+}
+
 /** No row is kept. */
 uint64_t bkl_tick_charge_held(int part, uint64_t start)
 {
@@ -422,6 +429,26 @@ static void panics(void)
     bkl_timer_event(&timer.timer);
 }
 
+/** The work of a timer that has a lock of its own. */
+static void own_work(void)
+{
+    CHECK(depth == 0, "and without the big one");
+    ran++;
+}
+
+/** A timer whose work has locks of its own waits for no big lock. */
+static void own(void)
+{
+    static struct bkl_timer mine = OWN_TIMER_INIT(own_work, 0);
+
+    clear();
+    busy = 1;
+    own_timer_event(&mine.timer);
+    CHECK(ran == 1, "a timer with a lock of its own runs at once");
+    CHECK(busy == 1 && starts == 0 && waited == 0, "and never tries the big lock");
+    busy = 0;
+}
+
 /** Run the rows. */
 int main(void)
 {
@@ -432,6 +459,7 @@ int main(void)
     soon();
     looks();
     panics();
+    own();
     printf("bkltimer_hosttest: %s\n", failures ? "FAILED" : "PASS");
     return failures != 0;
 }

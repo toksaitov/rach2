@@ -283,14 +283,15 @@ int netconf_set_up(struct netdev *nd, int up);
 
 /** Read the setting `key` of `which` in the caller's network namespace
  * into `*value`: 0, -EINVAL for an unknown key, or -ENODEV for an interface
- * that does not exist there. Takes net_lock. */
+ * that does not exist there. Takes net_enter. */
 int netconf4_conf_get(int which, int key, int32_t *value);
 
 /** Write the setting `key` of `which` in the caller's network namespace,
  * any int, as Linux's proc_dointvec takes it: 0, -EINVAL or -ENODEV. A
  * write of `all`'s forwarding that changes it writes `default`'s and every
  * interface's of the namespace, as net/ipv4/ip_forward does on Linux, and
- * one of `default`'s writes no interface's. Takes net_lock. */
+ * one of `default`'s writes no interface's. Process context with no lock of the
+ * network's; takes the configuration's lock and net_lock. */
 int netconf4_conf_set(int which, int key, int32_t value);
 
 /** Whether `nd` forwards IPv4, its own forwarding not 0, Linux's

@@ -77,6 +77,12 @@ void net_unlock(uint32_t flags)
     lock_depth = (int)flags;
 }
 
+/** The name of `nd`, which nobody changes meanwhile. */
+void netdev_name_copy(const struct netdev *nd, char out[NETDEV_NAME_SIZE])
+{
+    k_memcpy(out, nd->name, NETDEV_NAME_SIZE);
+}
+
 /** The privilege the current row chose. */
 int net_admin(void)
 {

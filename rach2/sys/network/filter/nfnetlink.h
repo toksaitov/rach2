@@ -21,6 +21,13 @@ unsigned nfnl_word(const uint8_t *data);
 /** Decode an unaligned native-endian dword from a netlink header. */
 uint32_t nfnl_dword(const uint8_t *data);
 
+/** Take, and give back, the lock of the requests, Linux's `nfnl_lock` and
+ * nftables's `commit_mutex` in one: whoever reads a ruleset across a sleep or
+ * replaces one has it. It is a mutex, taken in process context outside every
+ * bracket and before `net_lock`. */
+void nfnl_lock(void);
+void nfnl_unlock(void);
+
 /** Register the transport and its netlink callback at boot. */
 void nfnetlink_start(void);
 

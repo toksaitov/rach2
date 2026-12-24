@@ -101,7 +101,7 @@ int ct_nat_active(void);
 /** Copy the live connections of one namespace and address family.
  * Family -1 takes both. On success the caller owns *rows (NULL for an
  * empty table) and receives its count. Returns -ENOMEM on allocation
- * failure. Process context with the big lock held. */
+ * failure. Process context without net_lock. */
 int ct_snapshot(const struct netns *ns, int family, struct ct_row **rows);
 
 /** Remove one connection matching the directional tuple and *id, or of any

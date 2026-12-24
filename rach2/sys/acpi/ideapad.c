@@ -292,8 +292,8 @@ static int acpi_vpcw(unsigned reg, uint64_t value)
     return vpc_errno(AcpiEvaluateObject(vpc_handle, vpcw, &args, NULL));
 }
 
-/** The pause of `vpc_wait`, without the big lock, as Linux's read_ec_data
- * lets others run between two reads. */
+/** The pause of `vpc_wait`, without the big lock, which rfkill's write has,
+ * as Linux's read_ec_data lets others run between two reads. */
 static void acpi_vpc_delay(uint32_t us)
 {
     int depth = osl_poll_begin();

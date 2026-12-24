@@ -632,18 +632,18 @@ static int cg2_option(const char *key, const char *value)
 static const struct vfs_type cg2_type = {"cgroup2", cg2_mount,       &cg2_ops,   0, 1, 0, 0, 1, 0,
                                          0,         VFS_DIRECT_NONE, cg2_option, 1, 0};
 
+/** Tell the watchers of the inode `*ino` on one mount that it changed. */
+static void ino_changed(struct vfs_mount *mnt, void *ino)
+{
+    inotify_file(mnt, *(const uint64_t *)ino, IN_MODIFY);
+}
+
 /** Notify on each independently mounted view of the changed events inode. */
 static void population_changed(struct cgroup *group)
 {
-    int i;
+    uint64_t ino = node_ino(group, CG2_EVENTS);
 
-    for (i = 0; i < vfs_mount_slots(); i++) {
-        struct vfs_mount *mnt = vfs_mount_at(i);
-
-        if (mnt && mnt->type == &cg2_type && vfs_mount_base(mnt) == mnt) {
-            inotify_file(mnt, node_ino(group, CG2_EVENTS), IN_MODIFY);
-        }
-    }
+    vfs_type_visit(&cg2_type, ino_changed, &ino);
 }
 
 /** Discard watches on control files that disappeared with their group. */
@@ -712,8 +712,8 @@ int cgroup_clone_into(struct process *child, int fd)
 void cgroup2_file_changed(struct cgroup *group, const struct cgroup_file *file)
 {
     const struct cgroup_controller *c;
+    uint64_t ino;
     unsigned int i;
-    int m;
 
     for (i = 0; controller_file(i, &c); i++) {
         if (controller_file(i, &c) == file) {
@@ -723,13 +723,8 @@ void cgroup2_file_changed(struct cgroup *group, const struct cgroup_file *file)
     if (!controller_file(i, &c) || group->removed) {
         return;
     }
-    for (m = 0; m < vfs_mount_slots(); m++) {
-        struct vfs_mount *mnt = vfs_mount_at(m);
-
-        if (mnt && mnt->type == &cg2_type && vfs_mount_base(mnt) == mnt) {
-            inotify_file(mnt, node_ino(group, CG2_CONTROLLER_FILE + i), IN_MODIFY);
-        }
-    }
+    ino = node_ino(group, CG2_CONTROLLER_FILE + i);
+    vfs_type_visit(&cg2_type, ino_changed, &ino);
 }
 
 int cgroup2_fd_group(int fd, struct cgroup **out)

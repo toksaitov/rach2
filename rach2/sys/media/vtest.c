@@ -339,7 +339,6 @@ static void vtest_main(void)
     uint32_t flags;
     int64_t ahead;
 
-    bkl_exit();
     arch_irq_enable();
     for (;;) {
         vt_frame();

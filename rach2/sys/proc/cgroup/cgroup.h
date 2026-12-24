@@ -99,6 +99,11 @@ struct cgroup *cgroup_parent(const struct cgroup *group);
  * or a read section keeps with its last reference not gone. Any context. */
 void cgroup_get(struct cgroup *group);
 
+/** Take a reference to a group found under a lock that keeps its record,
+ * unless its last one has gone, as Linux's css_tryget: 1 when taken, or 0. Any
+ * context. */
+int cgroup_get_live(struct cgroup *group);
+
 /** Drop a reference. The last one leaves the group to the hierarchy's
  * thread, which frees it, as Linux's css_release leaves it to work. Any
  * context, an interrupt among them, with or without the big lock. */

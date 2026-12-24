@@ -210,15 +210,13 @@ static int work_ready(void *arg)
     return due != armed || (due != 0 && due <= tick_count());
 }
 
-/** The thread, kwlan: sleep until the earliest work is due or new work
- * comes, then run what is due, without the big lock a kernel thread starts
- * with. The tick's switch waits for its sleeps and the service point after
- * each work (`wlan_work_run_due`). */
+/** The thread, kwlan: sleep until the earliest work is due or new work comes,
+ * then run what is due, without the big lock. The tick's switch waits for its
+ * sleeps and the service point after each work (`wlan_work_run_due`). */
 static void work_thread(void)
 {
     uint64_t armed;
 
-    bkl_exit();
     arch_irq_enable();
     for (;;) {
         armed = wlan_work_next_due();

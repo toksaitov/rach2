@@ -592,23 +592,26 @@ int synth_sys_count(void);
 #define SYNTH_IPV4_PROMOTE_SECONDARIES   0
 #define SYNTH_IPV4_FORWARDING            1
 #define SYNTH_IPV4_KEYS                  2
+/* The directories of net/ipv6/conf and net/ipv4/conf by number: `all`,
+ * `default`, and past it the slot of an interface (`netdev_slot`). */
+#define SYNTH_CONF_ALL                   0
+#define SYNTH_CONF_DEFAULT               1
 /**
- * Whether `entry` is under net/ipv6/conf: 1 with the name of its directory
- * in `*dir`, `all`, `default` or an interface's, and in `*key` the
- * SYNTH_IPV6_* of its file, or -1 for the directory itself; 0 for any
- * other entry. The directory of a slot that holds no interface the caller
- * sees is named by the empty string and has no parent, and so is not found
- * or listed.
+ * Whether `entry` is under net/ipv6/conf: 1 with the number of its directory
+ * in `*dir`, SYNTH_CONF_ALL, SYNTH_CONF_DEFAULT or that and an interface's
+ * slot, and in `*key` the SYNTH_IPV6_* of its file, or -1 for the directory
+ * itself; 0 for any other entry. The directory of a slot that holds no
+ * interface the caller sees is named by the empty string and has no parent,
+ * and so is not found or listed.
  */
-int synth_sys_ipv6(int entry, const char **dir, int *key);
+int synth_sys_ipv6(int entry, int *dir, int *key);
 /** Whether `entry` is under net/ipv4/conf, as `synth_sys_ipv6` says of
  * net/ipv6/conf, with in `*key` the SYNTH_IPV4_* of its file. */
-int synth_sys_ipv4(int entry, const char **dir, int *key);
+int synth_sys_ipv4(int entry, int *dir, int *key);
 
 /** Whether the /proc/sys entry `entry` is net/ipv6/conf or net/ipv4/conf or
- * below one, whose directories have the names of the interfaces there now,
- * which are read under the big lock. The name of any other entry is a
- * constant. */
+ * below one, whose directories have the names of the interfaces there now. The
+ * name of any other entry is a constant. */
 int synth_sys_of_interfaces(int entry);
 /** Whether a privileged caller may write the file entry `entry`: not
  * nmi_watchdog where the hard-lockup detector cannot run, whose file Linux
@@ -621,15 +624,17 @@ int synth_sys_writable(int entry);
  * file that takes a write and 0444 for the rest. */
 unsigned synth_sys_mode(int entry);
 
-/** The name of the entry `entry`, the last component of its path. */
-const char *synth_sys_name(int entry);
+/** The name of the entry `entry`, the last component of its path: a constant,
+ * or for the directory of an interface its name now, copied to `room`, which is
+ * empty once the caller sees none there. */
+const char *synth_sys_name(int entry, char room[NETDEV_NAME_SIZE]);
 
 /** The entry of the directory `entry` is in, -1 for /proc/sys itself. */
 int synth_sys_parent(int entry);
 
 /** The `n`th entry of the directory `dir` of /proc/sys, from 0, or -1 past the
- * last. Below net/ipv6/conf and net/ipv4/conf the caller holds the big lock
- * (`synth_sys_of_interfaces`). */
+ * last. Below net/ipv6/conf and net/ipv4/conf the interface may be gone when it
+ * is asked for its name (`synth_sys_name`), and the `n`th is another then. */
 int synth_sys_nth(int dir, int n);
 
 /** The text of a file entry, NULL for a directory. */
@@ -882,13 +887,12 @@ const char *sysfs_wlan_driver(int index);
 #define SYSFS_IS_BLOCK(node) \
     (((node) >= SYSFS_BLOCK_DISK && (node) <= SYSFS_BLOCK_DEV) || (node) == SYSFS_BLOCK_LOOP)
 
-/** Whether the names and the attributes in the /sys directory `node` are of
- * the disks or of the interfaces, whose tables the big lock guards. What /sys
- * asks of them takes that lock by itself (`sysfs_block_find`), so this is for a
- * caller that asks several things and takes it once. */
-#define SYSFS_IS_LOCKED(node)                                                            \
-    ((node) == SYSFS_CLASS_NET || (node) == SYSFS_NET_IF || (node) == SYSFS_NET_STATS || \
-     (node) == SYSFS_BLOCK || (node) == SYSFS_DEV_BLOCK || SYSFS_IS_BLOCK(node))
+/** Whether the names and the attributes in the /sys directory `node` are of the
+ * disks, whose table the big lock guards. What /sys asks of them takes that
+ * lock by itself (`sysfs_block_find`), so this is for a caller that asks
+ * several things and takes it once. */
+#define SYSFS_IS_LOCKED(node) \
+    ((node) == SYSFS_BLOCK || (node) == SYSFS_DEV_BLOCK || SYSFS_IS_BLOCK(node))
 
 /** Whether `node` is a directory of the radios or of the radio switches,
  * /sys/class/ieee80211 and /sys/class/rfkill and what lies below them. */
@@ -932,11 +936,10 @@ int sysfs_net_index(const char *name, int len);
  * bytes. */
 void sysfs_net_name(int index, char *out, int cap);
 
-/** The name of the interface the caller sees in the slot `slot`, 1 to
- * SYNTH_IPV6_IFACES (`netdev_slot`), or the empty string when it sees none
- * there. The name is the interface's own, valid while it stays registered, so
- * who reads it holds the big lock. */
-const char *sysfs_net_slot_name(int slot);
+/** The index of the interface the caller sees in the slot `slot`, 1 to
+ * SYNTH_IPV6_IFACES (`netdev_slot`), with its name in `name` when that is not
+ * NULL, or -1 and the empty string when it sees none there. */
+int sysfs_net_slot(int slot, char *name);
 
 /** The PCI key of the card of the interface `index`, or -1. */
 int sysfs_net_pci_key(int index);

@@ -957,7 +957,8 @@ int32_t drm_gem_shmem_dumb_create_wc(struct drm_file *file, struct drm_device *d
  */
 
 /** GEM_CLOSE: drop a handle. EINVAL for no such handle; the pad is not
- * read, as Linux. */
+ * read, as Linux. The table's lock gives the handle to one of two closes at
+ * once, and a lookup beside one a reference before the handle's goes. */
 int32_t drm_gem_close_ioctl(struct drm_device *dev, void *data, struct drm_file *file)
 {
     struct drm_gem_close *args = (struct drm_gem_close *)data;

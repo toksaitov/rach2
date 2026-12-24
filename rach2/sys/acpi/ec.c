@@ -8,7 +8,7 @@
 #include "../klog.h"
 #include "../udelay.h"
 #include "../arch/x86/portio.h"
-#include "../lib/kirq.h"
+#include "../lib/spinlock.h"
 #include "../pci.h"
 #include "../proc/sched.h"
 
@@ -49,8 +49,9 @@ static struct {
     int ports;    /* the I/O resources of _CRS seen: data, then command */
     int has_gpe;  /* _GPE gave a number */
     UINT32 gpe;   /* the GPE of the FADT's blocks that SCI_EVT raises */
-    int queued;   /* a query's work is queued or running */
-    int timeouts; /* the transactions that timed out, the first few logged */
+    int queued;   /* a query's work is queued or running; under `event_lock` */
+    int timeouts; /* the transactions that timed out, the first few logged;
+                   * under `event_lock` */
     char path[EC_PATH_MAX];
 } ec;
 
@@ -63,11 +64,16 @@ static struct {
  * while a slow EC is waited for. It guards the two ports and `ec.io`. */
 static ACPI_SEMAPHORE ec_lock;
 
+/* Over the mark that the queries are queued, which the SCI and kacpid change,
+ * as Linux's `ec->lock` over its EC_FLAGS_QUERY_PENDING. ACPICA's queue is
+ * taken inside it. */
+static struct spinlock event_lock = SPINLOCK_INIT_NAMED("ec_event_lock");
+
 /**
- * Take the EC for one transaction, which runs without the big lock, since
- * each of its steps may wait 500 ms for the EC; Linux's runs under the EC's
- * mutex alone (acpi_ec_transaction, drivers/acpi/ec.c:828). Returns the
- * big lock's depth for `ec_give`.
+ * Take the EC for one transaction, which runs without the big lock even for
+ * a caller that has it, since each of its steps may wait 500 ms for the EC;
+ * Linux's runs under the EC's mutex alone (acpi_ec_transaction,
+ * drivers/acpi/ec.c:828). Returns the big lock's depth for `ec_give`.
  */
 static int ec_take(void)
 {
@@ -75,7 +81,7 @@ static int ec_take(void)
     return osl_poll_begin();
 }
 
-/** Give the EC back, then take the big lock again at `depth`. */
+/** Give the EC back, then take the big lock again at `depth`, if at all. */
 static void ec_give(int depth)
 {
     (void)AcpiOsSignalSemaphore(ec_lock, 1);
@@ -85,7 +91,11 @@ static void ec_give(int depth)
 /** Log a transaction that timed out, the first four times. */
 static void ec_timed_out(const char *what, unsigned address)
 {
-    if (ec.timeouts++ < 4) {
+    uint32_t flags = spin_lock_irqsave(&event_lock);
+    int n = ec.timeouts++;
+
+    spin_unlock_irqrestore(&event_lock, flags);
+    if (n < 4) {
         klog(KLOG_ERR, "acpi", "ec: timeout: %s 0x%02x, status 0x%02x", what, address,
              (unsigned)ec_status(&ec.io));
     }
@@ -135,8 +145,8 @@ static void ec_queries(void *context);
 
 /**
  * Queue the queries when the EC has SCI_EVT set and none are queued, with
- * interrupts off, as the SCI has them, so that the GPE's handler and the
- * end of the work do not both queue it.
+ * `event_lock` held, so that the GPE's handler and the end of the work do not
+ * both queue it, nor each leave it to the other.
  */
 static void ec_queue(void)
 {
@@ -191,7 +201,7 @@ static int ec_run_queries(void)
 
 /**
  * Run the EC's queries, in ACPICA's thread. The flag `queued` is cleared
- * and SCI_EVT looked at once more, with interrupts off: an edge that came
+ * and SCI_EVT looked at once more, both under `event_lock`: an edge that came
  * after the queries' last look found the flag set and queued nothing, so
  * the work queues itself again, behind what else is queued. After a
  * timeout or a query of none it is not, and the EC is asked again on its
@@ -204,12 +214,12 @@ static void ec_queries(void *context)
 
     (void)context;
     more = ec_run_queries();
-    flags = kirq_save();
+    flags = spin_lock_irqsave(&event_lock);
     ec.queued = 0;
     if (more) {
         ec_queue();
     }
-    kirq_restore(flags);
+    spin_unlock_irqrestore(&event_lock, flags);
 }
 
 /**
@@ -220,10 +230,13 @@ static void ec_queries(void *context)
  */
 static UINT32 ec_gpe(ACPI_HANDLE device, UINT32 number, void *context)
 {
+    uint32_t flags = spin_lock_irqsave(&event_lock);
+
     (void)device;
     (void)number;
     (void)context;
     ec_queue();
+    spin_unlock_irqrestore(&event_lock, flags);
     return ACPI_INTERRUPT_HANDLED | ACPI_REENABLE_GPE;
 }
 
@@ -361,7 +374,7 @@ void acpi_ec_start(void)
     }
     klog(KLOG_DEBUG, "acpi", "ec: gpe 0x%x enabled, status 0x%02x", (unsigned)ec.gpe,
          (unsigned)ec_status(&ec.io));
-    flags = kirq_save();
+    flags = spin_lock_irqsave(&event_lock);
     ec_queue();
-    kirq_restore(flags);
+    spin_unlock_irqrestore(&event_lock, flags);
 }

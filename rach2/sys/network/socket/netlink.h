@@ -131,9 +131,8 @@ struct netlink_proto {
 int netlink_register_proto(const struct netlink_proto *proto);
 
 /** Free the state of a netlink socket and what is queued on it, once the
- * family or protocol that keeps something for its port has heard of the close,
- * under the big lock, which this takes. Process context without net_lock; may
- * sleep. */
+ * family or protocol that keeps something for its port has heard of the close.
+ * Process context without net_lock; may sleep. */
 void netlink_close(struct socket *sock);
 
 /** Bind `sock` to the port id `pid` and the multicast `groups`, a bit for
@@ -175,8 +174,7 @@ void netlink_name(struct socket *sock, uint8_t *sa);
 /** Take the netlink messages of `buf`, `len` bytes the caller copied in, and
  * queue the answers of those with NLM_F_REQUEST, made in the network
  * namespace the socket was made in, which it holds while it is open, as on
- * Linux, whatever the writer's (`net_ns_lend`); returns `len`, -ENOMEM, or
- * -EBUSY when that namespace could not be lent.
+ * Linux, whatever the writer's (`net_ns_lend`); returns `len` or -ENOMEM.
  * The messages end at one shorter than a header or longer than the bytes
  * left, and what follows is ignored, as Linux ignores it: iproute2's ip sends
  * a request in a buffer longer than the request, with zeros after it. An
@@ -184,7 +182,8 @@ void netlink_name(struct socket *sock, uint8_t *sa);
  * NETLINK_KOBJECT_UEVENT a datagram to the kernel is dropped. The caller has a
  * reference to the socket but does not have it, since a request may sleep and
  * another thread reads the answers meanwhile, as Linux's netlink_sendmsg takes
- * no lock_sock. Takes the big lock for the requests. */
+ * no lock_sock. The caller has none of the locks a request takes, the
+ * configuration's among them (netlink.c). */
 int32_t netlink_send(struct socket *sock, const uint8_t *buf, uint32_t len);
 
 /* The destination of a datagram a program sends, from its sockaddr_nl:
