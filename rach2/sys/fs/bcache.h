@@ -376,11 +376,12 @@ int bcache_settle(struct bbuf *b, uint64_t dirtied);
  * that carries orders come to a buffer whose bytes another order waits
  * for, the cache keeps those bytes first in an image of the block
  * (`version`), which is written before the buffer and stands for it in the
- * waits, as soft updates roll a block back to what may reach the disk. So
- * no change waits for what it is ordered after, and no two blocks wait for
- * each other: each wait points at bytes that were there before the change
- * that made it, and a buffer that carries a wait takes no new one in the
- * same bytes.
+ * waits, as soft updates roll a block back to what may reach the disk. A
+ * later state of the block that waits for nothing more is written in the
+ * place of those before it, since it holds what they hold. So no change
+ * waits for what it is ordered after, and no two blocks wait for each other:
+ * each wait points at bytes that were there before the change that made it,
+ * and a buffer that carries a wait takes no new one in the same bytes.
  *
  * Only the blocks of the two kinds no rule of the classes waits for may
  * carry orders: a directory's entries (`bcache_dirty_entry`) and the blocks
