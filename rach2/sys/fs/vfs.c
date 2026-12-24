@@ -226,7 +226,8 @@ static void mount_table_init(void)
 const char vfs_text_none[] = "";
 const char vfs_text_root[] = "/";
 
-/* A record's string on the heap; the record has the address of `s`. */
+/* A record's string on the heap; the record has the address of `s`. Every
+ * string `vfs_text_free` may meet is in one, since it finds `rcu` before it. */
 struct vfs_text {
     struct rcu_head rcu; /* first, so that the callback's head is the block */
     char s[1];
@@ -14729,7 +14730,8 @@ static int dir_big(const struct vfs_mount *mnt)
 int vfs_dirs_copy(struct fs_struct *to, struct fs_struct *from)
 {
     uint32_t path_room = 0, name_room = 0, path, name, flags;
-    char *text = NULL, *root = NULL;
+    struct vfs_text *root = NULL;
+    char *text = NULL;
     int rc = 0;
 
     for (;;) {
@@ -14745,7 +14747,7 @@ int vfs_dirs_copy(struct fs_struct *to, struct fs_struct *from)
         path_room = path;
         name_room = name;
         text = path ? kmalloc(path) : NULL;
-        root = name ? kmalloc(name) : NULL;
+        root = name ? kmalloc(VFS_TEXT_AT + name) : NULL;
         if ((path && !text) || (name && !root)) {
             kfree(text);
             kfree(root);
@@ -14769,8 +14771,8 @@ int vfs_dirs_copy(struct fs_struct *to, struct fs_struct *from)
             text = NULL;
         }
         if (name) {
-            k_memcpy(root, from->root_name, name);
-            to->root_name = root;
+            k_memcpy(root->s, from->root_name, name);
+            to->root_name = root->s;
             root = NULL;
         }
     }
