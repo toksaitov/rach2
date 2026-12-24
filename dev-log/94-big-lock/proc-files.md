@@ -142,7 +142,7 @@ Not checked:
 ## What still takes it
 
 * **The disks**: `diskstats`, `partitions`, `swaps`, `/proc/disk`, and their names and files in `/sys`. Their table has no other lock. It belongs to the block layer's step.
-* **The interfaces**: `/sys/class/net/IF` and `/proc/sys/net/*/conf/IF`. A look-up there gives a record that nothing holds, where Linux has `dev_hold`. `/proc/net/dev` asks the cards' drivers; `arp`, `stat/arp_cache` and `wireless` read tables of the same step, 94-7.
+* **The interfaces**: `/sys/class/net/IF` and `/proc/sys/net/*/conf/IF`. A look-up there gives a record that nothing holds, where Linux has `dev_hold`. `/proc/net/dev` asks the cards' drivers; `arp`, `stat/arp_cache` and `wireless` read tables of the same step, 94-7. Done since on `later/net-devices` ([net-devices.md](net-devices.md)).
 * `locks`, `vmstat`, `devices`, `loop`, `usb`, `audio`, `asound`, `sysvipc`, a process's `fdinfo`, the files of a vector in `/proc/irq`, a PCI function's `resourceN` and the listing of its directory, a cgroup's three pressure files, the clock's `wakealarm`, the attributes of a PS/2 port, and any driver's attribute that is not marked `SYSFS_SHOW_FREE`.
 * **A link of `/proc` followed to its object**: a process's `exe`, `cwd` and `root`, and a descriptor's. The walk would have to step to a held object in mid-path without the lock. A `readlink` of one is free. IDEA follows none.
 * **Every write, and every open to write.**

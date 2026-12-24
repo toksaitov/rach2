@@ -392,7 +392,7 @@ SO_MARK and SO_PRIORITY ask for a right in the user namespace that owns the sock
 
 A netlink socket has its lock like any other socket: its making, binding, name, options, receive, poll and close run under that and `net_lock`. A send does not take the socket, as Linux's `netlink_sendmsg` does not, so a thread that waits in a receive holds up no other's request.
 
-The requests themselves stay under the big lock, where Linux has its RTNL. One that changes the configuration must come alone. One that lists a table reads it a bracket at a time, and must find it in the next bracket as it left it. A mutex of the configuration's own would do the same and is a step for later: the ioctls and `/proc` would have to take it too.
+The requests themselves stayed under the big lock, where Linux has its RTNL. One that changes the configuration must come alone. One that lists a table reads it a bracket at a time, and must find it in the next bracket as it left it. A mutex of the configuration's own does the same since `later/net-devices` ([net-devices.md](net-devices.md)), which the ioctls and `/proc` take too.
 
 ### Which runs still hold the lock
 
@@ -426,12 +426,7 @@ The card's lock is proved on the driver's model, by `ath9k_smp_hosttest`: the wo
 
 ## What is left
 
-Under the big lock:
-
-* A netlink request, for the reason above, and the close of a netlink socket that a family of generic netlink or a registered protocol follows, or that is in a network namespace other than the first.
-* `sendfile`, and `splice` between a pipe and a socket.
-* SO_ATTACH_BPF, for the program's reference, and the kernel's own ping.
-* The changes of routes, addresses, interfaces and rules, beside `net_lock`.
+Under the big lock is SO_ATTACH_BPF, for the program's reference. Netlink's requests, `sendfile` and `splice`, the kernel's ping and the changes of routes, addresses, interfaces and rules left it with `later/net-devices` ([net-devices.md](net-devices.md)).
 
 Under `net_lock`, with the stack to one processor and every other packet waiting:
 
