@@ -331,79 +331,92 @@ void diskinfo_publish(void)
     }
 }
 
-const struct diskinfo *diskinfo_get(void)
+void diskinfo_get(struct diskinfo *out)
 {
-    return &info;
+    uint32_t flags = disks_lock();
+
+    *out = info;
+    disks_unlock(flags);
 }
 
 /**
+ * Append the lines of the disk `d` at `*n` in `buf`, of `cap` bytes.
+ *
  * The `identity` line is what a program choosing a disk to write reads: the
  * unit the disk counts in, whether it can be pulled out, whether a mount
  * claims any range of it, and the drive's serial. The serial is last on its
  * line and the model last on the other, since either may contain a space.
+ * They are written in one hold of `disks_lock`, so that all are of one disk.
  */
-int diskinfo_format_disks(char *buf, int cap)
+static void put_disk(char *buf, int *n, int cap, const struct disk *d)
 {
     char guid[37];
-    int n = 0;
-    int i, k;
+    int k;
+
+    put(buf, n, cap, "disk ");
+    put_dec(buf, n, cap, (uint64_t)d->number);
+    put(buf, n, cap, " ");
+    put(buf, n, cap, d->transport);
+    put(buf, n, cap, " ");
+    put_dec(buf, n, cap, (uint64_t)d->location);
+    put(buf, n, cap, " ");
+    put_dec(buf, n, cap, block_sectors(d->dev));
+    put(buf, n, cap,
+        d->table.kind == PART_MBR       ? " mbr "
+        : d->table.kind == PART_GPT     ? " gpt "
+        : d->table.kind == PART_GPT_BAD ? " gpt-bad "
+        : d->table.kind == PART_NONE    ? " none "
+                                        : " unread ");
+    put(buf, n, cap, d->model);
+    put(buf, n, cap, "\nidentity ");
+    put_dec(buf, n, cap, (uint64_t)d->number);
+    put(buf, n, cap, " ");
+    put_dec(buf, n, cap, (uint64_t)d->dev->sector_size);
+    put(buf, n, cap, d->removable ? " removable" : " fixed");
+    put(buf, n, cap, devfs_disk_claimed(d) ? " mounted " : " free ");
+    put(buf, n, cap, d->serial);
+    put(buf, n, cap, "\n");
+    for (k = 0; k < d->table.count; k++) {
+        const struct part_entry *e = &d->table.parts[k];
+
+        put(buf, n, cap, "part ");
+        put_dec(buf, n, cap, (uint64_t)d->number);
+        put(buf, n, cap, " ");
+        put_dec(buf, n, cap, (uint64_t)e->number);
+        put(buf, n, cap, " ");
+        put_dec(buf, n, cap, e->start_lba);
+        put(buf, n, cap, " ");
+        put_dec(buf, n, cap, e->sector_count);
+        put(buf, n, cap, " ");
+        if (d->table.kind == PART_GPT) {
+            part_guid_text(e->guid, guid);
+            put(buf, n, cap, guid);
+        } else {
+            put(buf, n, cap, "mbr:");
+            put_hex(buf, n, cap, (uint32_t)e->mbr_type, 2);
+        }
+        put(buf, n, cap, " ");
+        put(buf, n, cap, e->label);
+        put(buf, n, cap, "\n");
+    }
+}
+
+int diskinfo_format_disks(char *buf, int cap)
+{
+    const struct disk *d;
+    uint32_t flags;
+    int n = 0, i;
 
     if (cap <= 0) {
         return 0;
     }
-    for (i = 0; i < disk_count(); i++) {
-        const struct disk *d = disk_at(i);
-
-        if (!d || !d->present) {
-            continue;
+    for (i = 0; i < DISK_MAX; i++) {
+        flags = disks_lock();
+        d = disk_at(i);
+        if (d && d->present) {
+            put_disk(buf, &n, cap, d);
         }
-        put(buf, &n, cap, "disk ");
-        put_dec(buf, &n, cap, (uint64_t)d->number);
-        put(buf, &n, cap, " ");
-        put(buf, &n, cap, d->transport);
-        put(buf, &n, cap, " ");
-        put_dec(buf, &n, cap, (uint64_t)d->location);
-        put(buf, &n, cap, " ");
-        put_dec(buf, &n, cap, d->dev->sector_count);
-        put(buf, &n, cap,
-            d->table.kind == PART_MBR       ? " mbr "
-            : d->table.kind == PART_GPT     ? " gpt "
-            : d->table.kind == PART_GPT_BAD ? " gpt-bad "
-            : d->table.kind == PART_NONE    ? " none "
-                                            : " unread ");
-        put(buf, &n, cap, d->model);
-        put(buf, &n, cap, "\n");
-        put(buf, &n, cap, "identity ");
-        put_dec(buf, &n, cap, (uint64_t)d->number);
-        put(buf, &n, cap, " ");
-        put_dec(buf, &n, cap, (uint64_t)d->dev->sector_size);
-        put(buf, &n, cap, d->removable ? " removable" : " fixed");
-        put(buf, &n, cap, devfs_disk_claimed(d) ? " mounted " : " free ");
-        put(buf, &n, cap, d->serial);
-        put(buf, &n, cap, "\n");
-        for (k = 0; k < d->table.count; k++) {
-            const struct part_entry *e = &d->table.parts[k];
-
-            put(buf, &n, cap, "part ");
-            put_dec(buf, &n, cap, (uint64_t)d->number);
-            put(buf, &n, cap, " ");
-            put_dec(buf, &n, cap, (uint64_t)e->number);
-            put(buf, &n, cap, " ");
-            put_dec(buf, &n, cap, e->start_lba);
-            put(buf, &n, cap, " ");
-            put_dec(buf, &n, cap, e->sector_count);
-            put(buf, &n, cap, " ");
-            if (d->table.kind == PART_GPT) {
-                part_guid_text(e->guid, guid);
-                put(buf, &n, cap, guid);
-            } else {
-                put(buf, &n, cap, "mbr:");
-                put_hex(buf, &n, cap, (uint32_t)e->mbr_type, 2);
-            }
-            put(buf, &n, cap, " ");
-            put(buf, &n, cap, e->label);
-            put(buf, &n, cap, "\n");
-        }
+        disks_unlock(flags);
     }
     buf[n] = '\0';
     return n;

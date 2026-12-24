@@ -14,6 +14,13 @@
  * The raw writer's reservation is per disk: a reflash of one disk does not
  * lock out a kernel install on another, and the two boot windows of the
  * boot disk are under that disk's reservation.
+ *
+ * The table of the disks is these records with their windows, the nodes devfs
+ * names the windows by, the loop devices' apart, and the claims of the mounts
+ * (../fs/devfs.h). A change of it holds the big lock and `disks_lock`; a
+ * reader holds either. A record is one of a fixed array and a driver keeps its
+ * device's record for good, so what a reader copied stays readable when the
+ * disk goes, and only the lock says of which disk it is.
  */
 
 #ifndef _DISK_H_
@@ -26,14 +33,10 @@
 #define DISK_MAX   8
 #define DISK_PARTS PART_MAX
 
-/* IDENTIFY string fields, in characters, as ATA lays them out. */
-#define DISK_MODEL_CHARS    40 /* words 27-46 */
+/* IDENTIFY's other string fields, in characters, as ATA lays them out; the
+ * model's is DISK_MODEL_CHARS (block.h). */
 #define DISK_SERIAL_CHARS   20 /* words 10-19 */
 #define DISK_FIRMWARE_CHARS 8  /* words 23-26 */
-/* A stick's unit serial page can be longer than IDENTIFY's field; one
- * that does not fit here is not published, since a prefix of a serial does
- * not identify a disk. */
-#define DISK_SERIAL_MAX     63
 
 /** A raw window: a partition view and whether its node exists now. */
 struct disk_window {
@@ -42,6 +45,13 @@ struct disk_window {
 };
 
 struct spinlock;
+
+/** What a stick's INQUIRY says of it, which stands for the IDENTIFY words a
+ * stick has none of. */
+struct disk_stick {
+    const char *vendor, *product; /* the model, joined by a space */
+    const char *serial;           /* at most DISK_SERIAL_MAX characters of it are kept */
+};
 
 /** A registered disk, its partition table and the raw windows over it. */
 struct disk {
@@ -88,26 +98,45 @@ struct disk *disk_register(block_device_t *dev, const char *transport, int locat
                            const volatile uint16_t *identify);
 
 /**
- * Give `d` a model string that came from somewhere other than IDENTIFY: a
- * stick's INQUIRY vendor and product, joined by a space.
+ * Register the stick at `location` as `disk_register` does a disk, removable
+ * and with the names `stick` gives, or with none for NULL. They are set with
+ * the rest of the record, so that no reader finds a stick that says it is a
+ * fixed disk.
  */
-void disk_set_model(struct disk *d, const char *vendor, const char *product);
+struct disk *disk_register_stick(block_device_t *dev, int location, const struct disk_stick *stick);
+
+/** `d` has gone: hide its nodes, and wake kueventd to tell. The record stays
+ * while something holds the disk (`disk_release`). */
+void disk_withdraw(struct disk *d);
 
 /**
  * Let go of `d`: a disk that has gone and that nothing holds. Its number is
  * free for the next disk registered; its nodes stay made and are named
- * again for that disk.
+ * again for that disk. No reader of the table reaches the driver's device
+ * through the record after this returns.
  */
 void disk_release(struct disk *d);
+
+/**
+ * Take the lock of the table of the disks, with interrupts off, and return
+ * the flags `disks_unlock` puts back. It is a leaf: nothing under it sleeps,
+ * logs or takes another lock. A disk's `size_lock` is taken before it.
+ */
+uint32_t disks_lock(void);
+
+/** Give back what `disks_lock` took. */
+void disks_unlock(uint32_t flags);
 
 /** The table's kind as words: `mbr`, `gpt`, `gpt-bad`, `one volume`,
  * `none` or `unread`. */
 const char *disk_table_name(const struct disk *d);
 
-/** Disk `n`, or NULL when there is none; a released disk is NULL too. */
+/** Disk `n`, or NULL when there is none; a released disk is NULL too. Under
+ * the big lock or `disks_lock`, as is every use of what it returns. */
 struct disk *disk_at(int n);
 
-/** The disk whose medium `dev` is or stands on, or NULL. */
+/** The disk whose medium `dev` is or stands on, or NULL. Under the big lock
+ * or `disks_lock`. */
 struct disk *disk_of(block_device_t *dev);
 
 /** How many disks are registered. */
@@ -122,7 +151,8 @@ int disk_count(void);
  * bring their disks up, before the scheduler, and sleeps on a device that
  * sleeps when a process calls it later. One scan runs at a time; a second
  * caller sleeps until the first is done. The cached blocks of the old views
- * are dropped first.
+ * are dropped first. While the disk is read it has no table and no
+ * partitions, and then the whole table at once.
  *
  * @return 0, or `-EIO` when the first sector would not read, which leaves the
  *         disk with no partitions and its views withdrawn.
@@ -140,7 +170,9 @@ int disk_scan_by(struct disk *d, block_device_t *backing, part_read_fn read);
  * Refused with `-EBUSY` while a range of the disk is claimed by a mount or a
  * node of the disk is open by anyone but the caller, because a view that
  * moved under a mount would corrupt its file system; the caller holds one
- * descriptor, the whole-disk node it asked through.
+ * descriptor, the whole-disk node it asked through. A scan under way is
+ * waited for before the disk is judged, since a view it published may have
+ * been mounted meanwhile.
  *
  * @return 0 after the scan, or `-EIO` when the first sector would not read,
  *         which leaves the disk with no partitions and its views withdrawn: a

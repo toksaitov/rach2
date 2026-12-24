@@ -12,7 +12,6 @@
 #include "../../proc/ns.h"
 #include "../../proc/process.h"
 #include "../../proc/sched.h"
-#include "../../proc/smp.h"
 #include "../../proc/tgroup.h"
 #include "../../syscall_internal.h"
 #include "../../timer.h"
@@ -114,20 +113,13 @@ static uint64_t usage_usec(const struct cgroup *group)
     return tick_div64(cgroup_cpu_ns(group), 1000u, NULL);
 }
 
-/** The lines of a pressure file. A group's record is counted under the big
- * lock (mm/psi.c), and the machine's under a lock of its own. */
+/** The lines of a pressure file, a group's of its record, which stays while
+ * the caller holds the group, and the machine's at the root. */
 static void pressure_put(struct read_text *out, const struct cgroup *group, int res)
 {
     char text[PSI_TEXT_MAX];
-    int big = group->parent && !bkl_held();
 
-    if (big) {
-        bkl_enter();
-    }
     (void)psi_text(group->parent ? group->psi : NULL, res, text);
-    if (big) {
-        bkl_exit();
-    }
     text_put(out, text);
 }
 

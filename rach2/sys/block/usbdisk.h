@@ -83,7 +83,7 @@ uint32_t usbdisk_teardowns(void);
  * record `n`: the node name, what it says it is, its size in sectors, its
  * partitions, its state, its flushes, and its holds while it closes. Returns
  * the length, or 0 when there is no stick with that record, the class
- * driver's slot is free, or `size` is under 64.
+ * driver's slot is free, or `size` is under 64. Needs no big lock.
  */
 int usbdisk_describe(int n, char *out, int size);
 

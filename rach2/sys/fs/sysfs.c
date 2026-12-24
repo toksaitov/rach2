@@ -49,9 +49,9 @@ struct sysfs_node {
 /* Guards the table: the entries and all they hold, the slots, the anchors'
  * lists, and the PCI functions reported and bound, as
  * Linux's kernfs_rwsem and kernfs_idr_lock guard kernfs's. No call is made
- * under it but the heap's kfree, and it is the last lock taken. The table's
- * changes run under the big lock besides, one at a time; its readers need
- * this one alone. */
+ * under it but the heap's kfree, and it is the last lock taken. A driver's
+ * changes run under the big lock besides, one at a time, and kueventd's under
+ * its own mutex (sysfs_dev.c); the readers need this one alone. */
 static struct spinlock table_lock = SPINLOCK_INIT_NAMED("sysfs");
 
 /* The removed entries whose `show` is still under way, each freed by the last
@@ -697,8 +697,8 @@ int sysfs_node_writable(int handle)
 
 /** Begin a call of the `show` of `handle`, copied to `*n` with its entry:
  * the entry, which a removal waits for until `show_end`, or NULL for one that
- * is gone or whose `show` runs under the big lock, which keeps every removal
- * away until it sleeps. */
+ * is gone or whose `show` runs under the big lock, which keeps a driver's
+ * removals away until it sleeps; kueventd's own entries have none of those. */
 static struct sysfs_node *show_begin(int handle, struct sysfs_node *n)
 {
     uint32_t flags = spin_lock_irqsave(&table_lock);

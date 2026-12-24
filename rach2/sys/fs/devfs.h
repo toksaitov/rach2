@@ -2,6 +2,7 @@
 #define _DEVFS_H_
 
 #include "../lib/kint.h"
+#include "../block/block.h"
 
 /*
  * devfs: the devices of /dev. A table maps a name ("null", "zero", ...) to a
@@ -87,8 +88,9 @@ int devfs_open(const char *name, int flags);
 int devfs_name_fixed(const char *name);
 
 /** Whether an open of the device `name` needs no big lock either: /dev/null,
- * zero, full, random and urandom, which keep no state of an open. The device
- * policy judges under a lock of its own. Any context. */
+ * zero, full, random and urandom, which keep no state of an open, and the
+ * terminals, console, tty and ptmx, which have locks of their own (tty.h). The
+ * device policy judges under a lock of its own. Any context. */
 int devfs_opens_unlocked(const char *name);
 
 /**
@@ -184,7 +186,8 @@ void devfs_disk_nodes(struct disk *d);
  */
 void devfs_disk_part_nodes(struct disk *d);
 
-/** Whether a mount holds a claim on any range of `d`. */
+/** Whether a mount holds a claim on any range of `d`. Under the big lock or
+ * `disks_lock`. */
 int devfs_disk_claimed(const struct disk *d);
 
 /**
@@ -431,33 +434,41 @@ void devfs_node_unregister(struct devfs_node *node);
 
 struct block_device;
 
-/* A disk node as /sys/block shows it: its name and numbers, the index of its
- * disk's whole node, its partition's number, 0 for a whole disk, its first
- * sector and its size in sectors, whether its disk is a removable stick,
- * and that disk's model and serial number. */
+/* The room of a disk node's name, with its NUL. */
+#define DEVFS_DISK_NAME_MAX 16
+
+/* A disk node as /sys and /proc show it, copied whole from the table of the
+ * disks (../block/disk.h): its name and numbers, the index of its disk's whole
+ * node, its partition's number, 0 for a whole disk, its first sector and its
+ * size in sectors, whether its disk is a removable stick, that disk's model
+ * and serial number, and the counts of its transfers. A whole disk's counts
+ * are of every transfer to it, a partition's its view's with those of the
+ * node's alias (`devfs_window_alias`). */
 struct devfs_disk_row {
-    const char *name;
+    char name[DEVFS_DISK_NAME_MAX];
     uint32_t major, minor;
     int whole;
     int partno;
     uint64_t start, sectors;
     int removable;
-    const char *model, *serial;
+    char model[DISK_MODEL_CHARS + 1], serial[DISK_SERIAL_MAX + 1];
     uint64_t discard_bytes; /* the most bytes one BLKDISCARD gives the
                                device at once; 0 when it takes none */
+    struct block_stats stats;
 };
 
 /** The major and minor numbers of the node at `path`, /dev and its leaf:
- * 1, or 0 for a path that names no node of /dev. */
+ * 1, or 0 for a path that names no node of /dev. Needs no big lock: the disks
+ * and the nodes drivers register have locks of their own. */
 int devfs_numbers(const char *path, uint32_t *major, uint32_t *minor);
 
 /**
  * Call `fn` with the path below /dev and the numbers of each character
  * device present, the table's and then the registry's in the order their
  * slots were made, leaving out aliases, as kueventd lists them
- * (sysfs_dev.h). `name` lasts until the device is unregistered. A device that
- * comes or goes meanwhile may be missed or listed, since the lists are walked
- * with no lock.
+ * (sysfs_dev.h). `name` lasts for the call of `fn`, which runs under no lock of
+ * devfs. A device that comes or goes meanwhile may be missed or listed. Needs
+ * no big lock.
  */
 void devfs_each_char(void (*fn)(const char *name, uint32_t major, uint32_t minor, void *arg),
                      void *arg);
@@ -467,22 +478,46 @@ void devfs_each_char(void (*fn)(const char *name, uint32_t major, uint32_t minor
  * that goes; nothing for a device that has none. */
 void devfs_owner_forget(const char *name);
 
-/** Disk node `i` as `devfs_disk_node_at` finds it, into `row`: 1, or 0 or
- * -1 as `devfs_disk_node_at` answers. */
+/**
+ * Disk node `i` of the table, copied into `row`: 1; 0 for a partition not
+ * published now, a disk that is gone, or an index no node has yet; -1 past the
+ * table. A whole disk has its row whether or not its node is published. After
+ * the disk nodes come the four loop devices, each a whole disk with no
+ * partitions while a file is attached to it, as Linux lists them. An index
+ * names one node of one disk number, or one loop device, for good; the disk
+ * that has the number may go and another take it between two calls. Needs no
+ * big lock, as the calls below.
+ */
 int devfs_disk_row(int i, struct devfs_disk_row *row);
 
-/**
- * Disk node `i` of the table, for /proc/diskstats: 1 with its name, its
- * device numbers, the device whose counts are its own, the disk's for a
- * whole disk and the partition view's for a partition, and the alias whose
- * counts are added to them, or NULL; 0 for a partition not published now,
- * or a disk that is gone; -1 past the table. A whole disk has its line
- * whether or not its node is published. After the disk nodes come the four
- * loop devices, each a whole disk with no partitions while a file is
- * attached to it, as Linux lists them.
- */
-int devfs_disk_node_at(int i, const char **name, uint32_t *major, uint32_t *minor,
-                       const struct block_device **dev, const struct block_device **alias);
+/* Which disk nodes a call asks for, beside the index of a whole disk's node,
+ * which asks for that disk's partitions. */
+#define DEVFS_DISKS_WHOLE (-1)
+#define DEVFS_DISKS_ALL   (-2)
+
+/** The index of the disk node named by the `len` bytes at `name` that has a row
+ * now, among those `of` asks for, or -1. */
+int devfs_disk_find(const char *name, int len, int of);
+
+/** The index of the disk node of those numbers that has a row now, or -1. */
+int devfs_disk_numbered(uint32_t major, uint32_t minor);
+
+/** The `n`th, from 0, of the disk nodes that have a row now, among those `of`
+ * asks for: its index, with its row in `row`, or -1 past the last. */
+int devfs_disk_nth(int of, int n, struct devfs_disk_row *row);
+
+/** The number of the loop device whose index among the disk nodes is `i`, or
+ * -1. */
+int devfs_disk_loop(int i);
+
+/** The index of the whole disk's node beside node `i`, itself for a whole disk
+ * or a loop device, present or not, or -1 for an index no node has. */
+int devfs_disk_whole(int i);
+
+/** The name of node `i`, present or not, into `name`, or "" for an index no
+ * node has. A path made with the name of a disk that has gone names nothing,
+ * where one without it would name the directory above. */
+void devfs_disk_name(int i, char name[DEVFS_DISK_NAME_MAX]);
 
 /**
  * Count the transfers of `alias`, a device over the same sectors as the

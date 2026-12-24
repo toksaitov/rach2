@@ -100,7 +100,8 @@ int diskinfo_u64_dec(char *out, int cap, uint64_t v);
  */
 int diskinfo_format(const struct diskinfo *d, char *buf, int cap);
 
-/** Keep what disk 0's IDENTIFY reported. The registry calls it. */
+/** Keep what disk 0's IDENTIFY reported. The registry calls it, under
+ * `disks_lock` (disk.h). */
 void diskinfo_record_identify(const char *driver, int port, const volatile uint16_t *id,
                               uint64_t sectors);
 
@@ -109,8 +110,9 @@ void diskinfo_record_identify(const char *driver, int port, const volatile uint1
  * `disk N TRANSPORT LOCATION SECTORS TABLE MODEL`, a line
  * `identity N SECTOR_SIZE removable|fixed mounted|free SERIAL`, then one line
  * `part N M START COUNT ID LABEL` per partition, where ID is the partition's
- * GUID on a GPT and `mbr:` and the type byte on an MBR. Truncates and
- * always terminates. Returns the number of characters written.
+ * GUID on a GPT and `mbr:` and the type byte on an MBR. The lines of one disk
+ * are written in one hold of `disks_lock` (disk.h). Truncates and always
+ * terminates. Returns the number of characters written.
  */
 int diskinfo_format_disks(char *buf, int cap);
 
@@ -146,7 +148,8 @@ int diskinfo_probe(int mounted);
  */
 void diskinfo_publish(void);
 
-/** The record, whatever state it is in. Never NULL. */
-const struct diskinfo *diskinfo_get(void);
+/** Copy the record into `*out`, whatever state it is in. Takes `disks_lock`
+ * (disk.h), so it needs no big lock. */
+void diskinfo_get(struct diskinfo *out);
 
 #endif /* _DISKINFO_H_ */

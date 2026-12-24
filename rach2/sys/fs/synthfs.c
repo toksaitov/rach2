@@ -2101,8 +2101,9 @@ static int synth_classify_block_dir(const struct comp *c, int n, int key, struct
 
 /** Classify the components `c` of `n`, at least one, below a directory that has
  * an entry for each disk: by its name in /sys/block, or with `dev` by its
- * MAJOR:MINOR in /sys/dev/block. The caller holds the big lock, so that the
- * name, the key and what is below it are of one disk. */
+ * MAJOR:MINOR in /sys/dev/block. A key is one disk number's node for good, so
+ * the name and what is below it are of one directory, though the disk of that
+ * number may go meanwhile. */
 static int synth_classify_sys_disk(const struct comp *c, int n, int dev, struct vpath *vp)
 {
     int key = dev ? sysfs_block_devno(c[0].s, c[0].len) : sysfs_block_find(c[0].s, c[0].len, -1);
@@ -2142,10 +2143,7 @@ static int synth_classify_sys_block(const struct comp *c, int n, int dev, struct
         vp->sysent = dev ? SYSFS_DEV_BLOCK : SYSFS_BLOCK;
         return vp->kind;
     }
-    bkl_enter();
-    synth_classify_sys_disk(c, n, dev, vp);
-    bkl_exit();
-    return vp->kind;
+    return synth_classify_sys_disk(c, n, dev, vp);
 }
 
 /** Classify the components `c` of `n` in the directory of radio switch

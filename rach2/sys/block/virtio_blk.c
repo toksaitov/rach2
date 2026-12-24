@@ -1324,8 +1324,7 @@ static void vblk_removed(struct virtio_dev *d)
     }
     vblk_kill(vb, "the device was removed");
     if (vb->disk) {
-        vb->disk->present = 0;
-        sysfs_dev_kick();
+        disk_withdraw(vb->disk);
         for (k = -1; k < vb->disk->table.count; k++) {
             block_device_t *view =
                 k < 0 ? &vb->disk->whole.part.device : &vb->disk->views[k].part.device;
