@@ -1522,6 +1522,8 @@ static void seek_rows(void)
     volume_drop();
 }
 
+#define OWN 0xFFFFFFFEu /* the number of the block that the change is in */
+
 /* A change of a sound index on the disk. */
 static const struct {
     const char *name;
@@ -1551,6 +1553,7 @@ static const struct {
     {"damage: a lower count past the limit", 1, 10, 2, 128, 0, "wrong count"},
     {"damage: a lower block names the root", 1, 12, 4, 0, 0, "past its end"},
     {"damage: a lower block names a block past the end", 1, 12, 4, 60000, 0, "past its end"},
+    {"damage: a lower block names itself for a leaf", 1, 20, 4, OWN, 0, "below itself"},
     {"damage: a level too few", 0, 30, 1, 0, 1, 0},
     {"damage: a hash out of order", 1, 40, 4, 0xFFFFFFF0u, 1, 0},
     {"damage: a lower block names a later leaf twice", 1, 20, 4, 3, 2, "not where its index"},
@@ -1625,14 +1628,16 @@ static void damage_rows(void)
         memcpy(made, disk, disk_bytes);
         volume_mount("damage: none");
         for (r = 0; r < sizeof(damages) / sizeof(damages[0]); r++) {
-            uint32_t ino = dir_ino;
+            uint32_t ino = dir_ino, block, value = damages[r].value;
             uint8_t *b;
 
             volume_drop();
             memcpy(disk, made, disk_bytes);
-            b = v_data(ino, damages[r].node ? rd32(v_data(ino, 0) + 36) : 0) + damages[r].at;
+            block = damages[r].node ? rd32(v_data(ino, 0) + 36) : 0;
+            value = value == OWN ? block : value;
+            b = v_data(ino, block) + damages[r].at;
             for (i = 0; i < damages[r].len; i++) {
-                b[i] = (uint8_t)(damages[r].value >> 8 * i);
+                b[i] = (uint8_t)(value >> 8 * i);
             }
             volume_mount(damages[r].name);
             for (i = 0; i < 3000; i++) {
