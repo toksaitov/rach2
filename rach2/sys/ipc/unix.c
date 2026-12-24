@@ -10,7 +10,6 @@
 #include "../fs/vfs.h"
 #include "../proc/process.h"
 #include "../proc/mutex.h"
-#include "../proc/smp.h"
 #include "../lib/kirq.h"
 #include "../proc/ns.h"
 #include "../proc/pidfd.h"
@@ -3687,39 +3686,23 @@ int32_t unix_readv(fd_entry_t *e, const struct kernel_iovec *iov, int count, uin
 {
     struct unix_in in;
     int32_t rc;
-    uint32_t saved = kirq_save();
-    int depth = bkl_drop();
-
-    kirq_restore(saved);
 
     k_memset(&in, 0, sizeof(in));
     rc = recv_core(e, iov, (uint32_t)count, total, 0, &in);
     release_in(&in);
-    saved = kirq_save();
-    bkl_take(depth);
-    kirq_restore(saved);
     return rc;
 }
 
 /** Send the imported vector as one socket write, preserving a datagram's
  * boundary and committing each stream piece only after every element of
  * that piece has been copied, as Linux's sock_write_iter (net/socket.c:
- * 1132-1149 in 6.12). The descriptor is held; no big lock is held on return
- * unless the caller held it on entry. */
+ * 1132-1149 in 6.12). The descriptor is held. */
 int32_t unix_writev(fd_entry_t *e, const struct kernel_iovec *iov, int count, uint32_t total)
 {
     struct unix_out out;
-    int32_t rc;
-    uint32_t saved = kirq_save();
-    int depth = bkl_drop();
 
-    kirq_restore(saved);
     k_memset(&out, 0, sizeof(out));
-    rc = send_core(e, iov, (uint32_t)count, total, NULL, &out, 0);
-    saved = kirq_save();
-    bkl_take(depth);
-    kirq_restore(saved);
-    return rc;
+    return send_core(e, iov, (uint32_t)count, total, NULL, &out, 0);
 }
 
 /** The caller's iovec array in `*iov`, copied in in its layout and checked
@@ -3839,31 +3822,13 @@ int32_t unix_recvmsg(fd_entry_t *e, uintptr_t msg, int flags)
 /** read(2) of a socket: a receive with no flags (`unix_recvfrom`). */
 static int32_t unix_read(fd_entry_t *e, char __user *buf, uint32_t count)
 {
-    uint32_t saved = kirq_save();
-    int depth = bkl_drop();
-    int32_t rc;
-
-    kirq_restore(saved);
-    rc = unix_recvfrom(e, (__force uintptr_t)buf, count, 0, 0, 0);
-    saved = kirq_save();
-    bkl_take(depth);
-    kirq_restore(saved);
-    return rc;
+    return unix_recvfrom(e, (__force uintptr_t)buf, count, 0, 0, 0);
 }
 
 /** write(2) of a socket: a send with no flags (`unix_sendto`). */
 static int32_t unix_write(fd_entry_t *e, const char __user *buf, uint32_t count)
 {
-    uint32_t saved = kirq_save();
-    int depth = bkl_drop();
-    int32_t rc;
-
-    kirq_restore(saved);
-    rc = unix_sendto(e, (__force uintptr_t)buf, count, 0, 0, 0);
-    saved = kirq_save();
-    bkl_take(depth);
-    kirq_restore(saved);
-    return rc;
+    return unix_sendto(e, (__force uintptr_t)buf, count, 0, 0, 0);
 }
 
 /** One look at whether a send from `s` to its peer `p` would not wait: `p`
