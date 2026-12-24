@@ -917,12 +917,18 @@ void sched_forget(process_t *p)
  * hold of the task's lock and the run queue's that makes it the queue's
  * current (kernel/sched/core.c:7782-7786). An ordinary `p` becomes the fair
  * class's current thread here, in place of the one that was.
+ *
+ * The thread that was current has ended, and makes no last switch that would
+ * take it off its fair queue (`sched_prepare_old`), so it leaves the queue
+ * here. Left there, it would be selected later, its record freed, and the
+ * switch to it would wait without end for its `on_cpu`, which only a switch
+ * away from it clears.
  */
 void sched_adopt(process_t *p)
 {
     uint32_t flags = sched_thread_lock(p);
     int me = (int)arch_cpu_id();
-    process_t *was = fair_rqs[me].curr;
+    process_t *was = cpu_table[me].current;
 
     if (p->se.on_rq) {
         (void)sched_clock_task(p->cpu);
@@ -930,7 +936,10 @@ void sched_adopt(process_t *p)
     (void)sched_dequeue(p, FAIR_DEQ_MOVE);
     (void)sched_clock_task(me);
     if (was && was != p) {
-        fair_put_prev(was);
+        (void)sched_dequeue(was, FAIR_DEQ_FORCED);
+        if (fair_rqs[me].curr == was) {
+            fair_put_prev(was);
+        }
     }
     sched_move(p, me);
     p->state = PROC_RUNNING;
