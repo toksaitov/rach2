@@ -28,7 +28,6 @@
 #include "../rtc.h"
 #include "../udelay.h"
 #include "../block/usbdisk.h"
-#include "../proc/smp.h"
 #include "core.h"
 #include "hcd.h"
 #include "msc.h"
@@ -201,17 +200,12 @@ static int interrupts_started;
 
 /* The passes' figures for debugfs's usb/pump, in microseconds of
  * `timer_now_us`, the longest times of which a write there sets back to zero:
- * the passes; the longest step of the devices; the longest hold of the big
- * lock by one of a pass's calls that take it (`usb_call_begin`) and the
- * longest wait for it before one; the longest from an interrupt handler's
- * entry to the end of the pass that served it; and when the call under way
- * got the lock. They change under `usb_pass_mutex`. */
+ * the passes; the longest step of the devices; and the longest from an
+ * interrupt handler's entry to the end of the pass that served it. They change
+ * under `usb_pass_mutex`. */
 static uint32_t pump_passes;
 static uint32_t pump_step_max;
-static uint32_t pump_hold_max;
-static uint32_t pump_wait_max;
 static uint32_t pump_delay_max;
-static uint32_t pump_call_at;
 
 /** Let time pass at boot, serving the stack each millisecond, since no
  * thread does so before init's first exec. */
@@ -467,21 +461,6 @@ static void pump_longest(uint32_t *longest, uint32_t us)
     }
 }
 
-void usb_call_begin(void)
-{
-    uint32_t asked = timer_now_us();
-
-    bkl_enter();
-    pump_call_at = timer_now_us();
-    pump_longest(&pump_wait_max, pump_call_at - asked);
-}
-
-void usb_call_end(void)
-{
-    pump_longest(&pump_hold_max, timer_now_us() - pump_call_at);
-    bkl_exit();
-}
-
 /**
  * One pass over the stack: take what was asked for since the last (`usb_ask`),
  * advance every controller's clock and drain its event ring, and step the
@@ -489,9 +468,8 @@ void usb_call_end(void)
  * class drivers. The caller holds `usb_pass_mutex`, holds no other lock and
  * has interrupts on, and they stay on: a spinlock's hold alone turns them off.
  *
- * A pass takes the big lock only to add an input device or take one away
- * (`usb_call_begin`), so a stick, a hub, a camera, a keyboard or a mouse is
- * served however long another processor holds it.
+ * A pass never takes the big lock, so a stick, a hub, a camera, a keyboard or a
+ * mouse is served, and comes and goes, however long another processor holds it.
  *
  * A pass that took events no interrupt was raised for counts as a fallback:
  * none asked for the pass, no acknowledgement waited for its drains, and none
@@ -605,9 +583,9 @@ static int usb_pass_due(void *arg)
  * the stack is not quiet, since a wait of its clocks may end with no interrupt.
  * As Linux's `hub_event` runs on a work queue, it registers the devices that
  * come and takes leave of those that go, which no interrupt and no program's
- * call does. The thread takes the big lock only for the calls that need it
- * (`usb_call_begin`). As a kernel thread it takes the switch the tick asked for
- * at the service point after each pass (`sched_service_point`).
+ * call does. The thread never takes the big lock. As a kernel thread it takes
+ * the switch the tick asked for at the service point after each pass
+ * (`sched_service_point`).
  *
  * The tick beside the time to wake at is the wait's own rule: a sleeper with
  * no tick is on no timer list (`proc_wait_set`).
@@ -753,8 +731,6 @@ static int32_t pump_show(void *data, char *buf, uint32_t cap)
     at = put_figure(buf, cap, at, "interrupts", usb_messages);
     at = put_figure(buf, cap, at, "passes", pump_passes);
     at = put_figure(buf, cap, at, "step_max_us", pump_step_max);
-    at = put_figure(buf, cap, at, "hold_max_us", pump_hold_max);
-    at = put_figure(buf, cap, at, "wait_max_us", pump_wait_max);
     at = put_figure(buf, cap, at, "delay_max_us", pump_delay_max);
     return (int32_t)at;
 }
@@ -767,8 +743,6 @@ static int32_t pump_store(void *data, const char __user *buf, uint32_t len)
     (void)buf;
     mutex_lock(&usb_pass_mutex);
     pump_step_max = 0;
-    pump_hold_max = 0;
-    pump_wait_max = 0;
     pump_delay_max = 0;
     mutex_unlock(&usb_pass_mutex);
     return (int32_t)len;

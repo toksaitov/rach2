@@ -774,7 +774,7 @@ int synaptics_sysfs_add(int dir)
         return 0;
     }
     attr.name = "disable_gesture";
-    attr.mode = 0644u;
+    attr.mode = 0644u | SYSFS_SHOW_FREE | SYSFS_STORE_OWN;
     attr.show = show_disable_gesture;
     attr.store = store_disable_gesture;
     h = sysfs_add_attr(dir, &attr, (void *)(uintptr_t)generation, 0);

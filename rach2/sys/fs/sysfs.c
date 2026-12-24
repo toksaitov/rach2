@@ -35,7 +35,7 @@ struct sysfs_node {
     int next;  /* the slot after it on its directory's list or its anchors' one, or -1 */
     char name[SYSFS_NAME_MAX];
     int node, key; /* an anchor's */
-    uint32_t mode; /* an attribute's permission bits and SYSFS_SHOW_FREE */
+    uint32_t mode; /* an attribute's permission bits and its marks, SYSFS_* */
     sysfs_show_t show;
     sysfs_store_t store;
     void *obj;
@@ -402,7 +402,8 @@ static int add_attr(int parent, const struct sysfs_attr *attr, void *obj, int ar
     if (rc < 0) {
         return rc;
     }
-    n->mode = attr->mode & (0777u | SYSFS_SHOW_FREE | SYSFS_STORE_FREE);
+    n->mode = attr->mode &
+              (0777u | SYSFS_SHOW_FREE | SYSFS_STORE_FREE | SYSFS_SHOW_OWN | SYSFS_STORE_OWN);
     n->show = attr->show;
     n->store = attr->store;
     n->obj = obj;
@@ -697,8 +698,9 @@ int sysfs_node_writable(int handle)
 /** Begin a call of the `show` or the `store` of `handle`, copied to `*n`
  * with its entry: the entry, which a removal waits for until `call_end`, or
  * NULL for one that is gone or that lacks the mark `free`, SYSFS_SHOW_FREE or
- * SYSFS_STORE_FREE. A call without its mark runs under the big lock, which
- * keeps the removals of its driver away until it sleeps. */
+ * SYSFS_STORE_FREE. A call with no mark runs under the big lock, which keeps
+ * the removals of its driver away until it sleeps, and one marked
+ * SYSFS_SHOW_OWN or SYSFS_STORE_OWN under its driver's own lock. */
 static struct sysfs_node *call_begin(int handle, struct sysfs_node *n, uint32_t free)
 {
     uint32_t flags = spin_lock_irqsave(&table_lock);
@@ -742,7 +744,7 @@ int32_t sysfs_node_show(int handle, char *buf, uint32_t cap)
     int big;
 
     (void)node_copy(handle, &n);
-    big = n.show && !(n.mode & SYSFS_SHOW_FREE) && !bkl_held();
+    big = n.show && !(n.mode & (SYSFS_SHOW_FREE | SYSFS_SHOW_OWN)) && !bkl_held();
     if (big) {
         bkl_enter();
     }
@@ -766,7 +768,7 @@ int32_t sysfs_node_store(int handle, const char *buf, uint32_t len)
     if (node_copy(handle, &n) && n.uevent) {
         return sysfs_uevent_write(sysfs_node_parent(handle), buf, len);
     }
-    big = n.store && !(n.mode & SYSFS_STORE_FREE) && !bkl_held();
+    big = n.store && !(n.mode & (SYSFS_STORE_FREE | SYSFS_STORE_OWN)) && !bkl_held();
     if (big) {
         bkl_enter();
     }

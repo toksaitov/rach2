@@ -49,26 +49,6 @@ static uint32_t last_scan;
 void usb_stamp_wake(void)
 {}
 
-/* Whether the driver is inside a call that has the big lock
- * (`usb_call_begin`), and how often it broke the rule: a call begun inside
- * another, an input device added or taken away outside one, or a report given
- * inside one. */
-static int call_open, calls_wrong;
-
-/** Begin a call that has the big lock. */
-void usb_call_begin(void)
-{
-    calls_wrong += call_open;
-    call_open = 1;
-}
-
-/** End it. */
-void usb_call_end(void)
-{
-    calls_wrong += !call_open;
-    call_open = 0;
-}
-
 /** Nothing: a keyboard's `leds` hook, which no row's input layer calls. */
 void usb_kick(void)
 {}
@@ -92,7 +72,6 @@ void input_key_event(struct input_keyboard *kb, uint32_t scan, unsigned int keyc
     unsigned code = keycode - KEY_BASE;
     uint8_t bit = (uint8_t)(1u << (keycode & 7));
 
-    calls_wrong += call_open && scan != 0; /* 0 from a detach alone */
     last_scan = scan;
     if (keycode == 0) {
         return;
@@ -117,7 +96,6 @@ void input_keyboard_detach(struct input_keyboard *kb)
 {
     unsigned code;
 
-    calls_wrong += !call_open;
     for (code = 1; code < INPUT_KEY_BYTES * 8; code++) {
         if (kb->down[code >> 3] & (1u << (code & 7))) {
             input_key_event(kb, 0, code, 0);
@@ -161,7 +139,6 @@ static void copy_string(char *to, const char *from, unsigned size)
 struct evdev *mouse_register(const char *name, const char *phys, uint16_t bustype, uint16_t vendor,
                              uint16_t product, unsigned int caps)
 {
-    calls_wrong += !call_open;
     mouse_registrations++;
     copy_string(mouse_name, name, sizeof(mouse_name));
     copy_string(mouse_phys, phys, sizeof(mouse_phys));
@@ -175,7 +152,6 @@ struct evdev *mouse_register(const char *name, const char *phys, uint16_t bustyp
 /** Record the last mouse packet, and count the reports. */
 void mouse_report(struct evdev *dev, unsigned int buttons, int dx, int dy, int wheel, int hwheel)
 {
-    calls_wrong += call_open;
     mouse_dev = dev;
     mouse_dx = dx;
     mouse_dy = dy;
@@ -339,7 +315,6 @@ void hidinput_mt_feature_answer(struct hid_dev *hid, const uint8_t *data, int le
 /** Answer `model_inputs`, keeping the name and phys the driver gave. */
 int hidinput_connect(struct hid_dev *hid)
 {
-    calls_wrong += !call_open;
     copy_string(model_name, hid->name, sizeof(model_name));
     copy_string(model_phys, hid->phys, sizeof(model_phys));
     copy_string(model_uniq, hid->uniq, sizeof(model_uniq));
@@ -352,7 +327,6 @@ int hidinput_connect(struct hid_dev *hid)
 void hidinput_disconnect(struct hid_dev *hid)
 {
     (void)hid;
-    calls_wrong += !call_open;
     model_disconnects++;
 }
 
@@ -360,7 +334,6 @@ void hidinput_disconnect(struct hid_dev *hid)
 void hid_input_report(struct hid_dev *hid, const uint8_t *data, uint32_t size)
 {
     (void)data;
-    calls_wrong += call_open;
     model_reports++;
     model_report_size = size;
     copy_string(model_report_phys, hid->phys, sizeof(model_report_phys));
@@ -885,9 +858,6 @@ int main(void)
     report_rows();
 
     two_interface_rows();
-
-    CHECK("an input device comes and goes under the big lock, and a report does without it",
-          calls_wrong == 0 && !call_open);
 
     if (fails == 0) {
         printf("hid_hosttest: OK\n");

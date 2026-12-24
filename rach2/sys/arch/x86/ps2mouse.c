@@ -73,7 +73,6 @@
 #include "../../proc/percpu.h"
 #include "../../proc/process.h"
 #include "../../proc/sched.h"
-#include "../../proc/smp.h"
 #endif
 
 /* 8042 Controller Commands (write to 0x64) */
@@ -374,24 +373,6 @@ static unsigned int guest_proto_gen;
    controller that is not answering. */
 #define PS2_DRAIN_LIMIT 4096
 
-/**
- * Inside a run of commands, let another processor that waits for the big
- * lock have it, so that the run's waits for the mouse stop no other kernel
- * work: an interrupt handler there runs, the keyboard's among them.
- */
-static void wait_turn(void)
-{
-#ifndef RACH2_HOSTTEST
-    uint32_t flags;
-
-    if (cmd_busy) {
-        flags = kirq_save();
-        bkl_yield();
-        kirq_restore(flags);
-    }
-#endif
-}
-
 /*
  * How long the device's reply to a byte may take, in microseconds, as
  * Linux's ps2_command waits for it: the ACK of a byte, and of the reset's
@@ -470,9 +451,7 @@ static uint32_t reply_delay(uint32_t usec)
  * Wait until the 8042 output buffer has a byte from the mouse, ready to
  * read, for at most `limit_us`, as Linux's ps2_command sleeps on the
  * interrupt for it: the status is read, then read again after
- * `reply_step`. Inside a run of commands a step of a tick sleeps, and a
- * shorter one lets another processor have the big lock first
- * (`wait_turn`).
+ * `reply_step`. Inside a run of commands a step of a tick sleeps.
  *
  * The time waited is the clock's, or, where that is less, what the delays
  * over which the clock stood still measured (`k_udelay_measured`): a clock
@@ -523,7 +502,6 @@ static int ps2_wait_mouse_output(uint32_t limit_us)
             continue;
         }
 #endif
-        wait_turn();
         slept = reply_delay(step);
     }
 }
@@ -2317,7 +2295,7 @@ const struct ps2io *ps2mouse_guest_change_begin(void)
         (void)deactivate(&ps2mouse_aux);
         return &ps2mouse_aux;
     }
-    if (!guest.active) {
+    if (!guest.active || guest.protocol != PROTO_TRACKPOINT) {
         ps2mouse_cmd_end();
         return NULL;
     }
@@ -2949,7 +2927,8 @@ static int32_t store_port(void *obj, int arg, const char *buf, uint32_t len)
     return rc < 0 ? rc : (int32_t)len;
 }
 
-/** Add the files of the port `port` below its directory `dir`. */
+/** Add the files of the port `port` below its directory `dir`. A write begins
+ * a run of commands, inside which a change of the port removes them. */
 static int add_port_files(int dir, int port)
 {
     struct sysfs_attr attr;
@@ -2957,7 +2936,7 @@ static int add_port_files(int dir, int port)
 
     for (i = 0; i < PORT_FILES; i++) {
         attr.name = port_files[i];
-        attr.mode = 0644u;
+        attr.mode = 0644u | SYSFS_SHOW_FREE | SYSFS_STORE_OWN;
         attr.show = show_port;
         attr.store = store_port;
         h = sysfs_add_attr(dir, &attr, 0, port * 8 + i);
@@ -3006,17 +2985,16 @@ void ps2mouse_msleep(unsigned int ms)
 }
 
 #ifndef RACH2_HOSTTEST
-/** The worker, kpsmoused: sleep until the handler asks for a reconnect or
- * a resync, then do it, holding the big lock but while it sleeps; a
- * reconnect first, which makes a resync due before it needless. The tick's
- * switch waits for its sleeps and the service point after each pass, which
- * the wait does not give when the next request came during the pass, as
+/** The worker, kpsmoused: sleep until the handler asks for a reconnect or a
+ * resync, then do it, in a run of commands, which keeps the runs of the port's
+ * files out; a reconnect first, which makes a resync due before it needless.
+ * The tick's switch waits for its sleeps and the service point after each pass,
+ * which the wait does not give when the next request came during the pass, as
  * Linux's worker calls cond_resched between works
  * (kernel/workqueue.c:3290-3299). */
 static void psmoused(void)
 {
     arch_irq_enable();
-    bkl_enter();
     for (;;) {
         (void)wq_wait_event_idle(&reconnect_wq, wanted, NULL);
         if (reconnect_wanted & (RECONNECT_PORT | RECONNECT_GUEST)) {

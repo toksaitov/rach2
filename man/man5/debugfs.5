@@ -998,16 +998,11 @@ the controllers' interrupts taken;
 the passes made;
 .Ql step_max_us ,
 the longest a pass took to step the devices after its drain, with
-interrupts on and without the big lock;
-.Ql hold_max_us ,
-the longest a pass held the big lock, which it takes to add an input
-device or take one away;
-.Ql wait_max_us ,
-the longest a pass waited for the big lock before that; and
+interrupts on; and
 .Ql delay_max_us ,
 the longest from the interrupt handler's entry to the end of the pass
 that served it.
-A write of anything sets the four longest times back to zero.
+A write of anything sets the two longest times back to zero.
 .It Pa exits
 Mode 0444, on a PC booted with
 .Ql rach2.exits ,

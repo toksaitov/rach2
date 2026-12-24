@@ -418,7 +418,7 @@ int trackpoint_sysfs_add(int dir)
             continue;
         }
         attr.name = attrs[i].name;
-        attr.mode = 0644u;
+        attr.mode = 0644u | SYSFS_SHOW_FREE | SYSFS_STORE_OWN;
         attr.show = show_attr;
         attr.store = store_attr;
         h = sysfs_add_attr(dir, &attr, 0, i);

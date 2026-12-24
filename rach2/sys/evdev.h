@@ -609,8 +609,8 @@ struct wait_queue *evdev_change_queue(void);
  * and parents, and send their "add" uevents, in the order the devices
  * registered; send "remove" for each device that has gone and take its
  * entries away; and renew the description, its key capabilities among
- * them, that the files of each device still here show. Under the big lock, in
- * process context, since sysfs.h's entries take heap. Defined in
+ * them, that the files of each device still here show. In process context: it
+ * sleeps for heap, for another sync and for the files being read. Defined in
  * evdev_sysfs.c.
  */
 void evdev_sysfs_sync(void);
@@ -643,8 +643,8 @@ void evdev_sysfs_serio_firmware_id(int port, const char *id);
  * Remove serio port `port`, its bus link, files and callbacks, after its
  * event devices have been unregistered. Withdraw their published entries
  * first, then send the port's remove uevent. Removing serio1 also removes
- * its pass-through port. A later registration makes the port again. Under
- * the big lock, in process context, as `evdev_sysfs_sync`.
+ * its pass-through port. A later registration makes the port again. In process
+ * context, as `evdev_sysfs_sync`.
  */
 void evdev_sysfs_serio_remove(int port);
 
@@ -672,9 +672,9 @@ void evdev_sysfs_serio_unbound(int port, int unbound);
  * Make serio port `port` with no event device below it, as Linux's serio
  * core registers a port before any driver binds: at once when its parent,
  * serio1 for the pass-through port, is in /sys, else at the sync that
- * makes the parent. It stays until `evdev_sysfs_serio_remove`. Under the
- * big lock, in process context, as `evdev_sysfs_sync`, or before /sys is
- * started. Defined in evdev_sysfs.c.
+ * makes the parent. It stays until `evdev_sysfs_serio_remove`. In process
+ * context, as `evdev_sysfs_sync`, or before /sys is started. Defined in
+ * evdev_sysfs.c.
  */
 void evdev_sysfs_serio_add(int port);
 
@@ -685,8 +685,8 @@ void evdev_sysfs_serio_add(int port);
  * port it binds and removes them when it unbinds: `add` gets the directory
  * and returns 0 or -errno. NULL for none, as the driver unbinds. Before
  * /sys makes the directory, the call only keeps `add` for it; after, it
- * removes the files the last `add` made and calls `add` at once, under the
- * big lock in process context. Defined in evdev_sysfs.c.
+ * removes the files the last `add` made and calls `add` at once, in process
+ * context. Defined in evdev_sysfs.c.
  */
 void evdev_sysfs_serio_driver(int port, int (*add)(int dir));
 
@@ -698,7 +698,8 @@ void evdev_sysfs_serio_driver(int port, int (*add)(int dir));
  * binds, as the bring-up or a reconnect finds it or a write to `protocol`
  * sets it. Before /sys makes the directory, the call only keeps `add` for
  * it; after, it removes the files the last `add` made and calls `add` at
- * once, under the big lock in process context. Defined in evdev_sysfs.c.
+ * once, in process context, which waits for no call of a file marked
+ * SYSFS_SHOW_OWN or SYSFS_STORE_OWN (sysfs.h). Defined in evdev_sysfs.c.
  */
 void evdev_sysfs_serio_files(int port, int (*add)(int dir));
 
