@@ -4879,33 +4879,18 @@ uint32_t procfs_ino_node(const struct vpath *vp, int id)
  */
 static int procfs_gen_diskstats(struct procfs_text *t)
 {
-    const block_device_t *dev, *alias;
-    const char *name;
-    uint32_t major, minor;
+    struct devfs_disk_row row;
+    const struct block_stats *s = &row.stats;
     int i, got;
 
-    for (i = 0; (got = devfs_disk_node_at(i, &name, &major, &minor, &dev, &alias)) >= 0; i++) {
-        struct block_stats sum;
-        const struct block_stats *s = &sum;
-
+    for (i = 0; (got = devfs_disk_row(i, &row)) >= 0; i++) {
         if (got == 0) {
             continue;
         }
-        sum = dev->stats;
-        if (alias) {
-            sum.reads += alias->stats.reads;
-            sum.read_sectors += alias->stats.read_sectors;
-            sum.read_ms += alias->stats.read_ms;
-            sum.writes += alias->stats.writes;
-            sum.write_sectors += alias->stats.write_sectors;
-            sum.write_ms += alias->stats.write_ms;
-            sum.in_flight += alias->stats.in_flight;
-            sum.busy_ms += alias->stats.busy_ms;
-        }
-        ap_u32_width(t, major, 4);
-        ap_u32_width(t, minor, 8);
+        ap_u32_width(t, row.major, 4);
+        ap_u32_width(t, row.minor, 8);
         ap_ch(t, ' ');
-        ap_str(t, name);
+        ap_str(t, row.name);
         ap_ch(t, ' ');
         ap_u32(t, s->reads);
         ap_str(t, " 0 ");
@@ -4937,30 +4922,19 @@ static int procfs_gen_diskstats(struct procfs_text *t)
  */
 static int procfs_gen_partitions(struct procfs_text *t)
 {
-    const block_device_t *dev, *alias;
-    const char *name;
-    uint32_t major, minor;
+    struct devfs_disk_row row;
     int i, got;
 
     ap_str(t, "major minor  #blocks  name\n\n");
-    for (i = 0; (got = devfs_disk_node_at(i, &name, &major, &minor, &dev, &alias)) >= 0; i++) {
-        uint64_t kib = dev ? dev->sector_count : 0;
-        uint32_t size = dev ? dev->sector_size : 0;
-
+    for (i = 0; (got = devfs_disk_row(i, &row)) >= 0; i++) {
         if (got == 0) {
             continue;
         }
-        for (; size > 1024; size >>= 1) {
-            kib <<= 1;
-        }
-        for (; size != 0 && size < 1024; size <<= 1) {
-            kib >>= 1;
-        }
-        ap_u32_width(t, major, 4);
-        ap_u32_width(t, minor, 9);
-        ap_u64_width(t, kib, 11);
+        ap_u32_width(t, row.major, 4);
+        ap_u32_width(t, row.minor, 9);
+        ap_u64_width(t, row.sectors >> 1, 11); /* 512-byte sectors */
         ap_ch(t, ' ');
-        ap_str(t, name);
+        ap_str(t, row.name);
         ap_ch(t, '\n');
     }
     return t->nomem ? -1 : t->len;
@@ -5925,8 +5899,7 @@ static void gen_reclaim(struct procfs_text *t, const struct lru_counts *lru)
  * allocations refused with no victim (`mem_pressure_counts`); and last the
  * events of transparent huge pages the kernel counts (thp.h), in Linux's
  * order. A counter Linux has and the kernel does not keep is not listed,
- * and procps reads it as 0. Each count is read by itself, and the disks' under
- * the big lock, which guards their table.
+ * and procps reads it as 0. Each count is read by itself.
  */
 static int procfs_gen_vmstat(struct procfs_text *t)
 {
@@ -5944,25 +5917,17 @@ static int procfs_gen_vmstat(struct procfs_text *t)
                       {"thp_zero_page_alloc_failed", THP_ZERO_PAGE_ALLOC_FAILED}};
     size_t free_frames = frame_free_total();
     uint32_t file_pages = bcache_resident() + pc_resident() + filecache_pages();
-    uint32_t in = 0, out = 0, major, minor;
+    uint32_t in = 0, out = 0;
     struct lru_counts lru;
     struct swap_counts swap;
     struct zswap_counts zswap;
-    const block_device_t *dev, *alias;
-    const char *name;
-    int i, got;
+    struct devfs_disk_row row;
+    int i;
 
-    bkl_enter();
-    for (i = 0; (got = devfs_disk_node_at(i, &name, &major, &minor, &dev, &alias)) >= 0; i++) {
-        struct devfs_disk_row row;
-
-        if (got == 0 || devfs_disk_row(i, &row) <= 0 || row.partno != 0) {
-            continue;
-        }
-        in += dev->stats.read_sectors / 2u + (alias ? alias->stats.read_sectors / 2u : 0);
-        out += dev->stats.write_sectors / 2u + (alias ? alias->stats.write_sectors / 2u : 0);
+    for (i = 0; devfs_disk_nth(DEVFS_DISKS_WHOLE, i, &row) >= 0; i++) {
+        in += row.stats.read_sectors / 2u;
+        out += row.stats.write_sectors / 2u;
     }
-    bkl_exit();
     lru_counts(&lru);
     swap_counts(&swap);
     zswap_counts(&zswap);
@@ -6037,8 +6002,7 @@ static int procfs_gen_vmstat(struct procfs_text *t)
  * neither listed nor busy. Counted first, a reading without the `busy` line
  * lists every device that was running when it began, since a device not in
  * progress then needs several passes of the thread before it runs. The sticks
- * that are disks are read under the big lock, which `usb-storage` holds over
- * its table of them.
+ * that are disks are each copied under a lock of their own.
  */
 static int procfs_gen_usb(struct procfs_text *t)
 {
@@ -6054,7 +6018,6 @@ static int procfs_gen_usb(struct procfs_text *t)
             ap_ch(t, line[j]);
         }
     }
-    bkl_enter();
     for (i = 0; i < USBDISK_MAX; i++) {
         int n = usbdisk_describe(i, line, (int)sizeof(line));
         int j;
@@ -6070,7 +6033,6 @@ static int procfs_gen_usb(struct procfs_text *t)
         ap_u32(t, usbdisk_teardowns());
         ap_str(t, " reclaimed\n");
     }
-    bkl_exit();
     if (busy > 0) {
         ap_str(t, "busy ");
         ap_u32(t, (uint32_t)busy);
@@ -8536,29 +8498,13 @@ int sysfs_device_key(int node, int n)
 
 int sysfs_block_find(const char *name, int len, int disk)
 {
-    struct devfs_disk_row row;
-    int i, k, got, found = -1;
-
-    bkl_enter();
-    for (i = 0; found < 0 && (got = devfs_disk_row(i, &row)) >= 0; i++) {
-        if (got == 0 || (disk < 0 ? row.partno != 0 : row.partno == 0 || row.whole != disk)) {
-            continue;
-        }
-        for (k = 0; k < len && row.name[k] == name[k]; k++) {
-        }
-        if (k == len && row.name[k] == '\0') {
-            found = i;
-        }
-    }
-    bkl_exit();
-    return found;
+    return devfs_disk_find(name, len, disk);
 }
 
 int sysfs_block_devno(const char *name, int len)
 {
-    struct devfs_disk_row row;
     uint32_t major = 0, minor = 0, *at = &major;
-    int i, got, found = -1;
+    int i;
 
     for (i = 0; i < len; i++) {
         if (name[i] == ':' && at == &major && i > 0) {
@@ -8569,29 +8515,18 @@ int sysfs_block_devno(const char *name, int len)
             return -1;
         }
     }
-    if (at != &minor) {
-        return -1;
-    }
-    bkl_enter();
-    for (i = 0; found < 0 && (got = devfs_disk_row(i, &row)) >= 0; i++) {
-        if (got == 1 && row.major == major && row.minor == minor) {
-            found = i;
-        }
-    }
-    bkl_exit();
-    return found;
+    return at == &minor ? devfs_disk_numbered(major, minor) : -1;
 }
 
 void sysfs_block_name(int key, char *out, int cap)
 {
-    struct devfs_disk_row row;
+    char name[DEVFS_DISK_NAME_MAX];
     int k;
 
-    bkl_enter();
-    for (k = 0; devfs_disk_row(key, &row) == 1 && row.name[k] && k < cap - 1; k++) {
-        out[k] = row.name[k];
+    devfs_disk_name(key, name);
+    for (k = 0; k < cap - 1 && name[k] != '\0'; k++) {
+        out[k] = name[k];
     }
-    bkl_exit();
     if (cap > 0) {
         out[k] = '\0';
     }
@@ -8599,40 +8534,14 @@ void sysfs_block_name(int key, char *out, int cap)
 
 int sysfs_block_whole(int key)
 {
-    struct devfs_disk_row row;
-    int whole;
-
-    bkl_enter();
-    whole = devfs_disk_row(key, &row) == 1 ? row.whole : -1;
-    bkl_exit();
-    return whole;
-}
-
-/** `sysfs_block_loop` under the big lock. */
-static int block_loop_of(int key)
-{
-    struct devfs_disk_row row;
-    const char *p;
-    int index = 0, autoclear;
-
-    if (devfs_disk_row(key, &row) != 1 || row.partno || row.name[0] != 'l' || row.name[1] != 'o' ||
-        row.name[2] != 'o' || row.name[3] != 'p' || !row.name[4]) {
-        return -1;
-    }
-    for (p = row.name + 4; *p >= '0' && *p <= '9' && index < 1000; p++) {
-        index = index * 10 + (*p - '0');
-    }
-    return !*p && loop_backing(index, &autoclear) ? index : -1;
+    return devfs_disk_whole(key);
 }
 
 int sysfs_block_loop(int key)
 {
-    int index;
+    int index = devfs_disk_loop(key), autoclear;
 
-    bkl_enter();
-    index = block_loop_of(key);
-    bkl_exit();
-    return index;
+    return index >= 0 && loop_backing(index, NULL, &autoclear) ? index : -1;
 }
 
 /** Whether the strings `a` and `b` are the same. */
@@ -8651,11 +8560,14 @@ static int same_word(const char *a, const char *b)
  * have. */
 static void ap_loopattr(struct procfs_text *t, int key, const char *name)
 {
+    char path[LOOP_PATH_MAX];
     int autoclear = 0;
-    const char *path = loop_backing(sysfs_block_loop(key), &autoclear);
 
+    if (!loop_backing(devfs_disk_loop(key), path, &autoclear)) {
+        path[0] = '\0';
+    }
     if (same_word(name, "backing_file")) {
-        ap_str(t, path ? path : "");
+        ap_str(t, path);
     } else {
         ap_u32(t, same_word(name, "autoclear") ? (uint32_t)autoclear : 0u);
     }
@@ -8839,13 +8751,9 @@ const char *sysfs_wlan_driver(int index)
 static int sysfs_block_exists(int node, int key)
 {
     struct devfs_disk_row row;
-    int there;
 
-    bkl_enter();
-    there = devfs_disk_row(key, &row) == 1 && (node == SYSFS_BLOCK_PART) == (row.partno != 0) &&
-            (node != SYSFS_BLOCK_LOOP || block_loop_of(key) >= 0);
-    bkl_exit();
-    return there;
+    return devfs_disk_row(key, &row) == 1 && (node == SYSFS_BLOCK_PART) == (row.partno != 0) &&
+           (node != SYSFS_BLOCK_LOOP || sysfs_block_loop(key) >= 0);
 }
 
 /** Whether the interface of index `index` is there. */
@@ -10059,16 +9967,16 @@ static int procfs_gen_regattr(struct procfs_text *t, int handle)
 
 /**
  * Whether the text of the /sys file `attr` of the node `node` is made under
- * the big lock: an attribute of a disk, whose table it guards, and the wake
- * alarm of the clock, a word beside a record. One a driver registered takes it
- * itself (`sysfs_node_show`). The others are words and constants, or have a
- * lock of their own: the PCI functions, the radio switches, the backlights and
- * the clock's registers a spinlock, a USB device its mutex, a radio its section
- * of RCU; an interface is held (`netdev_index_get`).
+ * the big lock: the wake alarm of the clock, a word beside a record. One a
+ * driver registered takes it itself (`sysfs_node_show`). The others are words
+ * and constants, or have a lock of their own: the disks, the PCI functions, the
+ * radio switches, the backlights and the clock's registers a spinlock, a USB
+ * device its mutex, a radio its section of RCU; an interface is held
+ * (`netdev_index_get`).
  */
 static int sysfs_text_big(int node, int attr)
 {
-    return SYSFS_IS_BLOCK(node) || (node == SYSFS_RTC0 && attr == 5);
+    return node == SYSFS_RTC0 && attr == 5;
 }
 
 /**
@@ -13515,12 +13423,12 @@ static int32_t procfs_sysattr_store(const struct procfs_file *f, char *text, uin
 }
 
 /** Whether the store of an attribute of the /sys directory `node` runs under
- * the big lock: a registered one's, which a driver gave, a disk's uevent, whose
- * variables are read from the disks' table, a radio switch's and the clock's
- * alarm. The others are words, or have a lock of their own. */
+ * the big lock: a registered one's, which a driver gave, a radio switch's and
+ * the clock's alarm. The others are words, or have a lock of their own, as the
+ * table of the disks, which a disk's uevent reads. */
 static int sysattr_store_big(int node)
 {
-    return node == SYSFS_REG || SYSFS_IS_BLOCK(node) || node == SYSFS_RFKILL || node == SYSFS_RTC0;
+    return node == SYSFS_REG || node == SYSFS_RFKILL || node == SYSFS_RTC0;
 }
 
 /**
@@ -14239,12 +14147,14 @@ static int procfs_gen_pid_file(struct procfs_text *t, int pid, const struct vpat
  * or -EOVERFLOW for a text that filled the bound. */
 static int procfs_gen_disk(struct procfs_text *t)
 {
+    struct diskinfo record;
     int len;
 
     if (procfs_text_room(t, PROCFS_MAX_DISK) != 0) {
         return 0;
     }
-    len = diskinfo_format(diskinfo_get(), t->buf, PROCFS_MAX_DISK);
+    diskinfo_get(&record);
+    len = diskinfo_format(&record, t->buf, PROCFS_MAX_DISK);
     len += diskinfo_format_disks(t->buf + len, PROCFS_MAX_DISK - len);
     if (len >= PROCFS_MAX_DISK - 1) {
         klog(KLOG_ERR, "procfs", "/proc/disk: text exceeds its %d-byte bound, refusing",
@@ -14372,38 +14282,36 @@ static int procfs_gen_pressure_cpu(struct procfs_text *t)
 }
 
 /* The files of the whole system whose text a generator makes from nothing but
- * `t`, by the kind of their node, and whether it runs under the big lock: for
- * the disks and the loop devices, whose tables that lock guards. The other
- * texts are counts, each read by itself, or are copied under a lock of their
- * data's own. */
+ * `t`, by the kind of their node. None needs the big lock: the texts are
+ * counts, each read by itself, or are copied under a lock of their data's
+ * own. */
 static const struct {
     int kind;
     int (*gen)(struct procfs_text *t);
-    int big;
-} procfs_plain[] = {{VNODE_PROC_DISK, procfs_gen_disk, 1},
-                    {VNODE_PROC_NET_DEV, procfs_gen_netdev, 0},
-                    {VNODE_PROC_UPTIME, procfs_gen_uptime, 0},
-                    {VNODE_PROC_STAT_SYS, procfs_gen_statsys, 0},
-                    {VNODE_PROC_MEMINFO, procfs_gen_meminfo, 0},
-                    {VNODE_PROC_LOADAVG, procfs_gen_loadavg, 0},
-                    {VNODE_PROC_DISKSTATS, procfs_gen_diskstats, 1},
-                    {VNODE_PROC_PARTITIONS, procfs_gen_partitions, 1},
-                    {VNODE_PROC_VMSTAT, procfs_gen_vmstat, 0},
-                    {VNODE_PROC_SLABINFO, procfs_gen_slabinfo, 0},
-                    {VNODE_PROC_LOCKS, procfs_gen_locks, 0},
-                    {VNODE_PROC_FS_LOCKWAIT, procfs_gen_lockwait, 0},
-                    {VNODE_PROC_PRESSURE_IO, procfs_gen_pressure_io, 0},
-                    {VNODE_PROC_PRESSURE_MEM, procfs_gen_pressure_mem, 0},
-                    {VNODE_PROC_PRESSURE_CPU, procfs_gen_pressure_cpu, 0},
-                    {VNODE_PROC_CPUINFO, procfs_gen_cpuinfo, 0},
-                    {VNODE_PROC_USB, procfs_gen_usb, 0},
-                    {VNODE_PROC_LOOP, procfs_gen_loop, 1},
-                    {VNODE_PROC_INTERRUPTS, procfs_gen_interrupts, 0},
-                    {VNODE_PROC_CONSOLE, procfs_gen_console, 0},
-                    {VNODE_PROC_FILESYSTEMS, procfs_gen_filesystems, 0},
-                    {VNODE_PROC_DEVICES, procfs_gen_devices, 0},
-                    {VNODE_PROC_NET_ROUTE, procfs_gen_netroute, 0},
-                    {VNODE_PROC_NET_ARP, procfs_gen_netarp, 0}};
+} procfs_plain[] = {{VNODE_PROC_DISK, procfs_gen_disk},
+                    {VNODE_PROC_NET_DEV, procfs_gen_netdev},
+                    {VNODE_PROC_UPTIME, procfs_gen_uptime},
+                    {VNODE_PROC_STAT_SYS, procfs_gen_statsys},
+                    {VNODE_PROC_MEMINFO, procfs_gen_meminfo},
+                    {VNODE_PROC_LOADAVG, procfs_gen_loadavg},
+                    {VNODE_PROC_DISKSTATS, procfs_gen_diskstats},
+                    {VNODE_PROC_PARTITIONS, procfs_gen_partitions},
+                    {VNODE_PROC_VMSTAT, procfs_gen_vmstat},
+                    {VNODE_PROC_SLABINFO, procfs_gen_slabinfo},
+                    {VNODE_PROC_LOCKS, procfs_gen_locks},
+                    {VNODE_PROC_FS_LOCKWAIT, procfs_gen_lockwait},
+                    {VNODE_PROC_PRESSURE_IO, procfs_gen_pressure_io},
+                    {VNODE_PROC_PRESSURE_MEM, procfs_gen_pressure_mem},
+                    {VNODE_PROC_PRESSURE_CPU, procfs_gen_pressure_cpu},
+                    {VNODE_PROC_CPUINFO, procfs_gen_cpuinfo},
+                    {VNODE_PROC_USB, procfs_gen_usb},
+                    {VNODE_PROC_LOOP, procfs_gen_loop},
+                    {VNODE_PROC_INTERRUPTS, procfs_gen_interrupts},
+                    {VNODE_PROC_CONSOLE, procfs_gen_console},
+                    {VNODE_PROC_FILESYSTEMS, procfs_gen_filesystems},
+                    {VNODE_PROC_DEVICES, procfs_gen_devices},
+                    {VNODE_PROC_NET_ROUTE, procfs_gen_netroute},
+                    {VNODE_PROC_NET_ARP, procfs_gen_netarp}};
 
 /** The row of `procfs_plain` for a node of `kind`, or -1. */
 static int procfs_plain_row(int kind)
@@ -14419,21 +14327,19 @@ static int procfs_plain_row(int kind)
 }
 
 /**
- * Whether the text of the file `vp` is made under the big lock: a file of the
- * whole system by its row of `procfs_plain`, a /sys file by `sysfs_text_big`,
- * and the swap areas, whose table is that lock's. Those of /proc/net are copied
- * under the network's locks, a radio's counts in a section of RCU, those of
- * System V IPC, of /proc/bus/input and of the sound cards under locks of their
- * own. The files of a process are made with the process held, under its own
- * locks, a descriptor's with what it names held, and the lock checker's under
- * the checker's.
+ * Whether the text of the file `vp` is made under the big lock: a /sys file by
+ * `sysfs_text_big`, and the swap areas, whose table is that lock's. The files
+ * of the whole system in `procfs_plain` need none. Those of /proc/net are
+ * copied under the network's locks, a radio's counts in a section of RCU, those
+ * of System V IPC, of /proc/bus/input and of the sound cards under locks of
+ * their own. The files of a process are made with the process held, under its
+ * own locks, a descriptor's with what it names held, and the lock checker's
+ * under the checker's.
  */
 static int procfs_text_big(const struct vpath *vp)
 {
-    int row = procfs_plain_row(vp->kind);
-
-    if (row >= 0) {
-        return procfs_plain[row].big;
+    if (procfs_plain_row(vp->kind) >= 0) {
+        return 0;
     }
     switch (vp->kind) {
     case VNODE_PROC_CMDLINE:

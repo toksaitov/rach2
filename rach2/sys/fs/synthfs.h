@@ -887,13 +887,6 @@ const char *sysfs_wlan_driver(int index);
 #define SYSFS_IS_BLOCK(node) \
     (((node) >= SYSFS_BLOCK_DISK && (node) <= SYSFS_BLOCK_DEV) || (node) == SYSFS_BLOCK_LOOP)
 
-/** Whether the names and the attributes in the /sys directory `node` are of the
- * disks, whose table the big lock guards. What /sys asks of them takes that
- * lock by itself (`sysfs_block_find`), so this is for a caller that asks
- * several things and takes it once. */
-#define SYSFS_IS_LOCKED(node) \
-    ((node) == SYSFS_BLOCK || (node) == SYSFS_DEV_BLOCK || SYSFS_IS_BLOCK(node))
-
 /** Whether `node` is a directory of the radios or of the radio switches,
  * /sys/class/ieee80211 and /sys/class/rfkill and what lies below them. */
 #define SYSFS_IS_RADIO(node) ((node) >= SYSFS_CLASS_IEEE80211 && (node) <= SYSFS_RFKILL)
@@ -945,7 +938,8 @@ int sysfs_net_slot(int slot, char *name);
 int sysfs_net_pci_key(int index);
 
 /** The disk nodes' part, in procfs.c, each node known by its index in
- * devfs's table: the node named by the `len` bytes at `name`, a whole
+ * devfs's table, which is one node's for good (`devfs_disk_row`). None of it
+ * needs the big lock. The node named by the `len` bytes at `name`, a whole
  * disk's when `disk` is -1 and else a partition of the disk whose node is
  * `disk`, or -1. */
 int sysfs_block_find(const char *name, int len, int disk);
@@ -954,11 +948,12 @@ int sysfs_block_find(const char *name, int len, int disk);
  * -1. */
 int sysfs_block_devno(const char *name, int len);
 
-/** The name of the node `key`, NUL-terminated, into `out` of `cap` bytes. */
+/** The name of the node `key`, present or not, NUL-terminated, into `out` of
+ * `cap` bytes. */
 void sysfs_block_name(int key, char *out, int cap);
 
 /** The index of the whole disk the node `key` is on, itself for a whole
- * disk, or -1 for none. */
+ * disk, present or not, or -1 for none. */
 int sysfs_block_whole(int key);
 
 /** The loop device the disk node `key` is while a file backs it, or -1:

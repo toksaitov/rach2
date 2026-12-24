@@ -2469,7 +2469,8 @@ int vfs_fsync_error(struct vfs_mount *mnt, uint32_t *seen);
  * one for each of its references (`refs`) and operations in flight. An
  * unmount waits out the operations and answers EBUSY while anything else
  * refers to the mount. Zero when nothing is mounted from the device, which
- * the stick and loop drivers wait for before they free one.
+ * the stick and loop drivers wait for before they free one. The count is exact
+ * under the big lock.
  */
 int vfs_device_holds(block_device_t *dev);
 

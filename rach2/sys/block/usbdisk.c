@@ -33,7 +33,6 @@
 #include "loop.h"
 #include "../fs/bcache.h"
 #include "../fs/devfs.h"
-#include "../fs/sysfs_dev.h"
 #include "../fs/vfs.h"
 #include "../klog.h"
 #include "../lib/kerrno.h"
@@ -61,8 +60,8 @@
 #define STICK_CLOSING  4 /* gone; the holds are being waited out */
 
 /* The step takes a free record and marks one closing; every other change is
- * a pass's. Both change `state`, `slot` and `lun` under `usbdisk_lock`; the
- * rest is the pass's alone. */
+ * a pass's. Both change `state`, `slot`, `lun` and `disk` under `usbdisk_lock`,
+ * under which /proc/usb copies them; `marked` is the pass's alone. */
 struct usbdisk {
     int state;
     int slot;   /* the class driver's slot */
@@ -159,6 +158,7 @@ uint32_t usbdisk_teardowns(void)
 
 int usbdisk_free(void)
 {
+    uint32_t flags = spin_lock_irqsave(&usbdisk_lock);
     int n;
     int free_records = 0;
 
@@ -167,7 +167,28 @@ int usbdisk_free(void)
             free_records++;
         }
     }
+    spin_unlock_irqrestore(&usbdisk_lock, flags);
     return free_records;
+}
+
+/** Copy the record `n` into `*out`: 1, or 0 when it is free. */
+static int stick_look(int n, struct usbdisk *out)
+{
+    uint32_t flags = spin_lock_irqsave(&usbdisk_lock);
+
+    *out = sticks[n];
+    spin_unlock_irqrestore(&usbdisk_lock, flags);
+    return out->state != STICK_NONE;
+}
+
+/** How many partitions the disk `d` has. */
+static int parts_of(const struct disk *d)
+{
+    uint32_t flags = disks_lock();
+    int count = d->table.count;
+
+    disks_unlock(flags);
+    return count;
 }
 
 /** The view `k` of the disk `d`: a partition's, or the whole disk's for -1. */
@@ -180,9 +201,13 @@ static block_device_t *view_of(struct disk *d, int k)
  * requests, its mounts and their users. */
 static int counted_holds(struct disk *d)
 {
-    int k, held = d->opens + block_device_holds(d->dev);
+    uint32_t flags = disks_lock();
+    block_device_t *dev = d->dev; /* NULL once the disk is released */
+    int k, held = d->opens, parts = d->table.count;
 
-    for (k = -1; k < d->table.count; k++) {
+    disks_unlock(flags);
+    held += dev ? block_device_holds(dev) : 0;
+    for (k = -1; k < parts; k++) {
         held += block_device_holds(view_of(d, k)) + vfs_device_holds(view_of(d, k));
     }
     return held;
@@ -192,9 +217,9 @@ static int counted_holds(struct disk *d)
  * the whole cache for each view finds. */
 static int buffer_holds(struct disk *d)
 {
-    int k, held = 0;
+    int k, held = 0, parts = parts_of(d);
 
-    for (k = -1; k < d->table.count; k++) {
+    for (k = -1; k < parts; k++) {
         held += bcache_device_holds(view_of(d, k));
     }
     return held;
@@ -202,10 +227,12 @@ static int buffer_holds(struct disk *d)
 
 int usbdisk_holds(int n)
 {
-    if (n < 0 || n >= USBDISK_MAX || sticks[n].state == STICK_NONE || !sticks[n].disk) {
+    struct usbdisk s;
+
+    if (n < 0 || n >= USBDISK_MAX || !stick_look(n, &s) || !s.disk) {
         return 0;
     }
-    return counted_holds(sticks[n].disk) + buffer_holds(sticks[n].disk);
+    return counted_holds(s.disk) + buffer_holds(s.disk);
 }
 
 /** Whether anything holds the stick `n`. The cache is asked only when no
@@ -295,29 +322,28 @@ static void bring_up(int n)
     struct usbdisk *s = &sticks[n];
     block_device_t *dev = msc_lun_device(s->slot, s->lun);
     struct msc_ident ident;
+    struct disk_stick stick;
     struct disk *d;
+    uint32_t flags;
+    int named;
 
     if (dev == 0) {
         (void)move_on(n, STICK_ARRIVED, STICK_CLOSING);
         return;
     }
-    d = disk_register(dev, "usb", s->slot * MSC_MAX_LUNS + s->lun, 0);
+    named = msc_lun_ident(s->slot, s->lun, &ident) == 0;
+    stick.vendor = ident.vendor;
+    stick.product = ident.product;
+    stick.serial = ident.serial;
+    d = disk_register_stick(dev, s->slot * MSC_MAX_LUNS + s->lun, named ? &stick : 0);
     if (d == 0) {
         klog(KLOG_WARN, "usbdisk", "slot %d lun %d: the registry is full", s->slot, s->lun);
         (void)move_on(n, STICK_ARRIVED, STICK_CLOSING);
         return;
     }
-    if (msc_lun_ident(s->slot, s->lun, &ident) == 0) {
-        int i;
-
-        disk_set_model(d, ident.vendor, ident.product);
-        for (i = 0; i < DISK_SERIAL_MAX && ident.serial[i]; i++) {
-            d->serial[i] = ident.serial[i];
-        }
-        d->serial[i] = '\0';
-    }
-    d->removable = 1;
+    flags = spin_lock_irqsave(&usbdisk_lock);
     s->disk = d;
+    spin_unlock_irqrestore(&usbdisk_lock, flags);
     if (!move_on(n, STICK_ARRIVED, STICK_SCANNING)) {
         return;
     }
@@ -340,8 +366,7 @@ static void close_down(int n)
     int k;
 
     if (d) {
-        d->present = 0;
-        sysfs_dev_kick();
+        disk_withdraw(d);
         for (k = -1; k < d->table.count; k++) {
             loop_device_gone(view_of(d, k));
             bcache_device_gone(view_of(d, k));
@@ -523,22 +548,17 @@ static int putnum(char *out, int size, int at, uint32_t value)
     return at;
 }
 
-int usbdisk_describe(int n, char *out, int size)
+/** The line of /proc/usb for the record `s`, a copy, as `usbdisk_describe`
+ * gives it. */
+static int stick_line(const struct usbdisk *s, char *out, int size)
 {
     struct msc_ident ident;
-    struct disk *d;
+    struct disk *d = s->disk;
     int at = 0;
 
-    if (n < 0 || n >= USBDISK_MAX || out == 0 || size < 64) {
+    if (msc_lun_ident(s->slot, s->lun, &ident) != 0) {
         return 0;
     }
-    if (sticks[n].state == STICK_NONE) {
-        return 0;
-    }
-    if (msc_lun_ident(sticks[n].slot, sticks[n].lun, &ident) != 0) {
-        return 0;
-    }
-    d = sticks[n].disk;
     at = put(out, size, at, "disk");
     if (d) {
         at = putnum(out, size, at, (uint32_t)d->number);
@@ -552,22 +572,41 @@ int usbdisk_describe(int n, char *out, int size)
     at = put(out, size, at, " ");
     at = put_sectors(out, size, at, ident.blocks);
     at = put(out, size, at, " sectors ");
-    at = putnum(out, size, at, d ? (uint32_t)d->table.count : 0u);
+    at = putnum(out, size, at, d ? (uint32_t)parts_of(d) : 0u);
     at = put(out, size, at, " parts ");
     at = put(out, size, at,
-             sticks[n].state == STICK_CLOSING ? "closing"
-             : sticks[n].state == STICK_LIVE  ? "ready"
-                                              : "reading");
+             s->state == STICK_CLOSING ? "closing"
+             : s->state == STICK_LIVE  ? "ready"
+                                       : "reading");
     at = put(out, size, at, " flushes ");
     at = putnum(out, size, at, ident.flushes);
     if (ident.write_protect) {
         at = put(out, size, at, " ro");
     }
-    if (sticks[n].state == STICK_CLOSING) {
+    if (s->state == STICK_CLOSING) {
         at = put(out, size, at, " holds ");
-        at = putnum(out, size, at, (uint32_t)usbdisk_holds(n));
+        at = putnum(out, size, at, d ? (uint32_t)(counted_holds(d) + buffer_holds(d)) : 0u);
     }
     at = put(out, size, at, "\n");
     out[at] = '\0';
     return at;
+}
+
+/** The line is made again when the record changed meanwhile, so that it is
+ * never of two sticks. */
+int usbdisk_describe(int n, char *out, int size)
+{
+    struct usbdisk s, now;
+    int len, there;
+
+    if (n < 0 || n >= USBDISK_MAX || out == 0 || size < 64) {
+        return 0;
+    }
+    there = stick_look(n, &now);
+    do {
+        s = now;
+        len = there ? stick_line(&s, out, size) : 0;
+        there = stick_look(n, &now);
+    } while (now.state != s.state || now.disk != s.disk || now.slot != s.slot || now.lun != s.lun);
+    return len;
 }
