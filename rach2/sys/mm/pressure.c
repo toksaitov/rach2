@@ -1657,16 +1657,18 @@ static int kswapd_due(void *arg)
  * kswapd0: sleep until woken, then give frames back up to the high
  * watermark, RECLAIM_BATCH at a time with the big lock let go between, as
  * Linux's kswapd balances a node from the low watermark up to the high one
- * (balance_pgdat, mm/vmscan.c). The thread is marked inside a call, as the
+ * (balance_pgdat, mm/vmscan.c). It begins and sleeps without the big lock,
+ * which the reclaim and the choice of a victim take for the caches and the
+ * shrinkers that have none of their own, so a wake that finds nothing to do
+ * takes none. The thread is marked inside a call, as the
  * writeback flusher is, so that the writes reclaim starts may sleep. Each
  * productive batch wakes the throttled allocators.
  */
 static void kswapd_main(void)
 {
-    uint32_t got;
+    uint32_t got, failures;
 
     arch_irq_enable();
-    bkl_enter();
     for (;;) {
         (void)wq_wait_event_idle(&kswapd_wq, kswapd_due, NULL);
         kswapd_woken = 0;
@@ -1677,13 +1679,15 @@ static void kswapd_main(void)
         heap_balance();
         (void)reclaim_churn(&kswapd_refaults);
         kswapd_busy = 1;
+        failures = kswapd_failures;
         got = reclaim_to(wmark_high, 0xFFFFFFFFu, KSWAPD_SCAN, 1);
         kswapd_busy = 0;
         current_proc->in_syscall = 0;
         kswapds++;
         if ((got == 0 || got <= reclaim_churn(&kswapd_refaults)) &&
             frame_free_count() < wmark_low) {
-            kswapd_failures++;
+            /* Nothing when a direct reclaim's progress cleared it meanwhile. */
+            (void)arch_atomic_cmpxchg(&kswapd_failures, failures, failures + 1u);
         } else {
             kswapd_failures = 0;
         }
