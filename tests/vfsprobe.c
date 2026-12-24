@@ -275,7 +275,7 @@ static const struct row rows[] = {
     {"the files of the gated rows", "walk-restart", STATFS_MAGIC_EXT2},
     {"a walk that a rename came between at a lookup's sleep starts again and opens the new name",
      "walk-restart", STATFS_MAGIC_EXT2},
-    {"a walk that an unmount came between at a mount's lock starts again and opens the covered "
+    {"a walk that an unmount came between at its end starts again and opens the covered "
      "name",
      "walk-restart", STATFS_MAGIC_EXT2},
     {"an unlink that a rename came between after its walk runs again and removes the new name",
@@ -1531,15 +1531,15 @@ static void gated_swap(void)
  * A walk that a change comes between at a sleep starts again from its root, as
  * Linux's does when its sequences fail (fs/namei.c `try_to_unlazy` in 6.12).
  * The gate stops a child's O_CREAT open of ../x/f, whose `..`, which stays at
- * the child's root, only a full walk takes for a creation, where the lookup of
- * x may sleep, as one of ext2 does when it reads the directory from the disk,
- * and the parent swaps x and y: the walk goes again and reads the 3 bytes of
- * the new x's f, where going on in the directory it held would read the 2 of
- * the old. Then the gate stops an O_CREAT open of m/f, with a tmpfs over m,
- * where the walk has entered the tmpfs and waits for its namespace lock, and
- * the parent detaches the tmpfs: the walk goes again and opens the 3 bytes of
- * the f the tmpfs covered, where going on would make an empty f in the detached
- * tmpfs. The gate counts the restarts.
+ * the child's root, only a whole walk takes for a creation, where
+ * the lookup of x may sleep, as one of ext2 does when it reads the directory
+ * from the disk, and the parent swaps x and y: the walk goes again and reads
+ * the 3 bytes of the new x's f, where going on in the directory it held would
+ * read the 2 of the old. Then the gate stops an O_CREAT open of ../m/f, with a
+ * tmpfs over m, where the walk has entered the tmpfs and ended there and not
+ * yet made its last check, and the parent detaches the tmpfs: the walk goes
+ * again and opens the 3 bytes of the f the tmpfs covered, where going on would
+ * make an empty f in the detached tmpfs. The gate counts the restarts.
  */
 static void gated_restart_rows(void)
 {
@@ -1552,13 +1552,13 @@ static void gated_restart_rows(void)
     if (gated_end(pid) != 3 || gate_count("restart") == 0) {
         fail(gated_why);
     }
-    gated_why = "a walk that an unmount came between at a mount's lock starts again and opens "
+    gated_why = "a walk that an unmount came between at its end starts again and opens "
                 "the covered name";
     if (syscall5(SYS_MOUNT, (long)"none", (long)"/vp/g/m", (long)"tmpfs", 0, 0) != 0) {
         gated_fail("mount a tmpfs over /vp/g/m");
     }
     gated_mounted = 1;
-    pid = gated_start(gated_why, "m/f", GATED_CREATE, "nslock", 0);
+    pid = gated_start(gated_why, "../m/f", GATED_CREATE, "done", 0);
     if (syscall2(SYS_UMOUNT2, (long)"/vp/g/m", MNT_DETACH) != 0) {
         gated_fail("detach the tmpfs while the child's walk is stopped");
     }
