@@ -43,13 +43,26 @@ static void mb_here(void)
     (void)arch_atomic_xchg(&word, 0);
 }
 
+/** Add `bits` to what the caller's address space registered for, whose other
+ * threads may add theirs at the same time, as Linux's atomic_or on
+ * membarrier_state. */
+static void mb_state_add(unsigned int bits)
+{
+    volatile unsigned int *state = &current_proc->mm->membarrier;
+    unsigned int old;
+
+    do {
+        old = *state;
+    } while (arch_atomic_cmpxchg(state, old, old | bits) != old);
+}
+
 /**
  * Whether processor `c` runs a thread that has an address space, `mm` when
  * it is not NULL, or one registered for the global barrier with `global`.
  * With `abort` the thread's rseq section is aborted as well. The read
  * section keeps the record, and `task_lock` the address space, which a
- * thread that ends gives up under it without the big lock; a processor that
- * switches meanwhile passes a full barrier by that.
+ * thread that ends gives up under it; a processor that switches meanwhile
+ * passes a full barrier by that (`schedule`).
  */
 static int mb_runs(int c, const struct mm *mm, int global, int abort)
 {
@@ -147,7 +160,6 @@ static long mb_private(int kind, int cpu_id)
  * bits, and PRIVATE_EXPEDITED's without its _READY for the other kinds. */
 static long mb_register_private(int kind)
 {
-    struct mm *mm = current_proc->mm;
     uint32_t set = MEMBARRIER_STATE_PRIVATE_EXPEDITED;
     uint32_t ready = MEMBARRIER_STATE_PRIVATE_EXPEDITED_READY;
 
@@ -158,7 +170,7 @@ static long mb_register_private(int kind)
         set |= MEMBARRIER_STATE_PRIVATE_EXPEDITED_RSEQ;
         ready = MEMBARRIER_STATE_PRIVATE_EXPEDITED_RSEQ_READY;
     }
-    mm->membarrier |= set | ready;
+    mb_state_add(set | ready);
     return 0;
 }
 
@@ -189,11 +201,12 @@ static long mb_registrations(void)
 }
 
 /**
- * GLOBAL waits for every processor running a thread to pass a barrier, as
- * Linux's synchronize_rcu waits for each to pass a quiescent state; a
- * processor in the kernel or idle passes one when it next takes the big
- * lock, which the caller holds. GLOBAL_EXPEDITED reaches only the
- * processors running a registered address space.
+ * GLOBAL waits for every processor running a thread that has an address space
+ * to pass a barrier, as Linux's synchronize_rcu waits for each to pass a
+ * quiescent state; one that is idle or runs a kernel thread passes one when
+ * it switches to a thread with an address space (`schedule`).
+ * GLOBAL_EXPEDITED reaches only the processors running a registered address
+ * space. The barriers of two callers follow each other (`smp_barrier`).
  */
 long sys_membarrier(isr_params_t *params)
 {
@@ -224,8 +237,7 @@ long sys_membarrier(isr_params_t *params)
         }
         return 0;
     case MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED:
-        current_proc->mm->membarrier |=
-            MEMBARRIER_STATE_GLOBAL_EXPEDITED | MEMBARRIER_STATE_GLOBAL_EXPEDITED_READY;
+        mb_state_add(MEMBARRIER_STATE_GLOBAL_EXPEDITED | MEMBARRIER_STATE_GLOBAL_EXPEDITED_READY);
         return 0;
     case MEMBARRIER_CMD_PRIVATE_EXPEDITED:
         return mb_private(MB_PLAIN, cpu_id);

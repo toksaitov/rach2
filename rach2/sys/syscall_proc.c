@@ -12037,14 +12037,18 @@ long sys_munlockall(isr_params_t *params)
 /**
  * mincore takes a page-aligned address, a length and a byte for each page,
  * which gets 1 when the page is in memory and 0 when it has not been brought in
- * yet. -EINVAL for an address not page-aligned, -ENOMEM for a range with a gap,
+ * yet. The page tables are read in a read hold of the regions' lock for some
+ * pages at a time, under which no unmap frees one, and their bytes stored
+ * outside it, as Linux's fills a page of them at a time (mm/mincore.c).
+ * -EINVAL for an address not page-aligned, -ENOMEM for a range with a gap,
  * -EFAULT.
  */
 long sys_mincore(isr_params_t *params)
 {
     uintptr_t addr = SC_ARG(params, 0);
-    uintptr_t pages;
-    uintptr_t i, start, end, covered;
+    uint8_t in[256];
+    uintptr_t pages, n;
+    uintptr_t i, j, start, end, covered;
     int32_t rc;
 
     if (!current_proc || !current_proc->mm) {
@@ -12064,10 +12068,14 @@ long sys_mincore(isr_params_t *params)
         return -ENOMEM;
     }
     pages = (SC_ARG(params, 1) + PAGE_SIZE - 1) / PAGE_SIZE;
-    for (i = 0; i < pages; i++) {
-        uint8_t in = paging_user_phys(current_proc->page_dir, addr + i * PAGE_SIZE) != 0;
-
-        if (copy_to_user((void __user *)(SC_ARG(params, 2) + i), &in, 1) != 0) {
+    for (i = 0; i < pages; i += n) {
+        n = pages - i < sizeof(in) ? pages - i : sizeof(in);
+        mmap_read_lock(current_proc->mm);
+        for (j = 0; j < n; j++) {
+            in[j] = paging_user_phys(current_proc->page_dir, addr + (i + j) * PAGE_SIZE) != 0;
+        }
+        mmap_unlock(current_proc->mm);
+        if (copy_to_user((void __user *)(SC_ARG(params, 2) + i), in, n) != 0) {
             return -EFAULT;
         }
     }

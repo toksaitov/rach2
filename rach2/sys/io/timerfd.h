@@ -79,9 +79,9 @@ long sys_timer_create(struct isr_params *params);
 /** timer_settime(2) takes the id, the flags, of which TIMER_ABSTIME is the
  * one, the address of the new struct itimerspec and the address for the old
  * one, or 0, and sets the timer as timerfd_settime does. The expirations of
- * the old setting that no holder of the big lock has signalled yet are
- * signalled first, as Linux signals the first at its expiry and stops the
- * timer until that signal is delivered (kernel/time/posix-timers.c:318-377):
+ * the old setting that have not been signalled yet are signalled first, as
+ * Linux signals the first at its expiry and stops the timer until that signal
+ * is delivered (kernel/time/posix-timers.c:318-377):
  * the first of them, the setting's first expiration or one after the setting's
  * signal was taken, is posted, or counts with the timer's notification already
  * pending or waiting. The rest, and the old setting's later expirations, are
@@ -107,11 +107,11 @@ long sys_timer_gettime64(struct isr_params *params);
 long sys_timer_getoverrun(struct isr_params *params);
 
 /** timer_delete(2) takes the id and deletes the timer, first signalling the
- * expirations no holder of the big lock has signalled yet, as timer_settime
- * does, the setting's first or one after its signal was taken. Its
- * notification that waits for another sender's signal of its number is posted
- * once that signal is taken, with its own overrun. Returns 0, or -EINVAL for
- * an id the process does not have. */
+ * expirations that have not been signalled yet, as timer_settime does, the
+ * setting's first or one after its signal was taken. Its notification that
+ * waits for another sender's signal of its number is posted once that signal is
+ * taken, with its own overrun. Returns 0, or -EINVAL for an id the process does
+ * not have. */
 long sys_timer_delete(struct isr_params *params);
 
 /** Delete the POSIX timers of `tg` when its last thread ends, and the
