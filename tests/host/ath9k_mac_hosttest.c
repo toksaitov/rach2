@@ -337,12 +337,19 @@ void ath9k_ant_rx(struct ath9k *ah, const struct ar9003_rxs *rxs)
 }
 
 static unsigned cal_starts;
+static void (*cal_start_once)(void); /* run by the next start, then forgotten */
 
-/** calib.c's start, which a reset that recovers calls on a started radio. */
+/** calib.c's start, which a reset that recovers calls on a started radio,
+ * once the chip's interrupts are on again. */
 void ath9k_cal_start(struct ath9k *ah)
 {
+    void (*once)(void) = cal_start_once;
+
     (void)ah;
     cal_starts++;
+    cal_start_once = 0;
+    if (once)
+        once();
 }
 
 static int hw_reset_rc;
@@ -1606,6 +1613,32 @@ static void recover_fatal(const struct wlan_key *ccmp, int slot, uint32_t mac1)
     CHECK(ah.stats.beacon_miss == 1 && ah.stats.rx_overrun == 1);
 }
 
+/** A fatal PCIe error's interrupt. */
+static void fatal_interrupt(void)
+{
+    sync_cause = AR_INTR_SYNC_HOST1_FATAL;
+    interrupt();
+}
+
+/** A fatal error in the last moment of a reset, whose interrupts are on and
+ * whose work still runs, brings a reset of its own; and so does one in the
+ * last moment of that. */
+static void recover_fatal_again(const struct wlan_key *ccmp, int slot, uint32_t mac1)
+{
+    unsigned before = hw_resets, fatal = ah.stats.resets[ATH9K_RESET_FATAL], i;
+
+    fatal_interrupt();
+    for (i = 1; i <= 2; i++) {
+        cal_start_once = fatal_interrupt;
+        CHECK(ah.recover.pending && run_work() >= 1 && !cal_start_once);
+        CHECK(ah.recover.pending && hw_resets == before + i);
+        CHECK(ath9k_model_peek(&model, AR_IER) == AR_IER_DISABLE);
+    }
+    CHECK(run_work() >= 1 && hw_resets == before + 3 && !ah.recover.pending);
+    CHECK(ah.stats.resets[ATH9K_RESET_FATAL] == fatal + 3);
+    check_restored(ccmp, slot, mac1);
+}
+
 /** A message sent before a disable that arrives after it, in the reset
  * or retune that followed, touches nothing; the cause waits for the
  * enable, and a served message enables the interrupts again. */
@@ -1746,6 +1779,7 @@ static void test_recover(void)
     recover_tx_hang(&ccmp, slot, mac1);
     recover_rx_stall(&ccmp, slot, mac1);
     recover_fatal(&ccmp, slot, mac1);
+    recover_fatal_again(&ccmp, slot, mac1);
     recover_late_message();
     if (msi_handler)
         recover_msi_storms();

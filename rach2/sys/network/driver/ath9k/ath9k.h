@@ -885,9 +885,10 @@ struct ath9k_keys {
     unsigned dying; /* the entries in ATH9K_KEY_DYING */
 };
 
-/* A record of the periodic hang check. A record cannot be queued while its
- * callback runs, so each run queues the other of two. */
-struct ath9k_check_work {
+/* A record of the periodic hang check, or of a reset asked for. A record
+ * cannot be queued while its callback runs, so each kind has two, queued in
+ * turn. */
+struct ath9k_recover_work {
     struct wlan_work work;
     struct ath9k *ah;
 };
@@ -895,19 +896,20 @@ struct ath9k_check_work {
 /* recover.c's: what the hang checks compare between runs, and the reset
  * the interrupt handler asks the worker for. */
 struct ath9k_recover {
-    uint64_t window;                 /* the tick the receive window began */
-    uint32_t rx_active;              /* services that found receive work in it */
-    uint32_t bb_status;              /* AR_PHY_WATCHDOG_STATUS at the last watchdog */
-    uint8_t resetting;               /* a reset is running; interrupts are ignored */
-    uint8_t failures;                /* resets in a row that failed, a
-                                      * config's among them; the chip is
-                                      * off while it is nonzero */
-    uint8_t running;                 /* the hang check is queued */
-    uint8_t pending;                 /* reset_work is queued for `reason` */
-    uint8_t reason;                  /* enum ath9k_reset_reason */
-    uint8_t next_work;               /* the record the next check is queued on */
-    struct ath9k_check_work work[2]; /* the periodic hang check */
-    struct wlan_work reset_work;
+    uint64_t window;                   /* the tick the receive window began */
+    uint32_t rx_active;                /* services that found receive work in it */
+    uint32_t bb_status;                /* AR_PHY_WATCHDOG_STATUS at the last watchdog */
+    uint8_t resetting;                 /* a reset is running; interrupts are ignored */
+    uint8_t failures;                  /* resets in a row that failed, a
+                                        * config's among them; the chip is
+                                        * off while it is nonzero */
+    uint8_t running;                   /* the hang check is queued */
+    uint8_t pending;                   /* a record of reset_work is queued for `reason` */
+    uint8_t reason;                    /* enum ath9k_reset_reason */
+    uint8_t next_work;                 /* the record the next check is queued on */
+    uint8_t next_reset;                /* the record the next reset is queued on */
+    struct ath9k_recover_work work[2]; /* the periodic hang check */
+    struct ath9k_recover_work reset_work[2];
 };
 
 /* antenna.c's: LNA combining and diversity (ath9k.h's ath_ant_comb). */

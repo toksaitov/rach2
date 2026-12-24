@@ -37,9 +37,6 @@ static const char *const reason_name[ATH9K_RESET_REASONS] = {
     "fatal",    "bb-watchdog", "bb-hang",  "mac-hang", "tx-hang",
     "rx-stall", "calibration", "tx-error", "channel"};
 
-/** The card whose recover.`member` is `w`. */
-#define CARD_OF(w, member) ((struct ath9k *)(void *)((char *)(w) - offsetof(struct ath9k, member)))
-
 /**
  * Arm the baseband watchdog, as ar9003_hw_bb_watchdog_config does: an
  * interrupt, not a reset of its own, after BB_WATCHDOG_MS in one state
@@ -157,7 +154,7 @@ int ath9k_reset(struct ath9k *ah, enum ath9k_reset_reason why)
 /** The worker's side of ath9k_reset_schedule. */
 static void reset_run(struct wlan_work *w)
 {
-    struct ath9k *ah = CARD_OF(w, recover.reset_work);
+    struct ath9k *ah = ((struct ath9k_recover_work *)(void *)w)->ah;
     uint32_t flags = spin_lock_irqsave(&ah->lock);
     enum ath9k_reset_reason why = (enum ath9k_reset_reason)ah->recover.reason;
 
@@ -170,19 +167,26 @@ static void reset_run(struct wlan_work *w)
 /**
  * Turn the chip's interrupts off and queue a reset for `why` on the
  * worker, as ath9k_queue_reset does; a reset already queued keeps its
- * reason. The looks serve nothing until it has run.
+ * reason. The looks serve nothing until it has run. It goes on the record
+ * not queued last, since a reset enables the interrupts before its own
+ * callback ends and the worker refuses the record whose callback runs, where
+ * Linux's work queue runs it again; one refused would leave them off.
  */
 void ath9k_reset_schedule(struct ath9k *ah, enum ath9k_reset_reason why)
 {
+    struct ath9k_recover_work *w = &ah->recover.reset_work[ah->recover.next_reset];
+
     lockdep_assert_held(&ah->lock);
     ath9k_mac_intr_disable(ah);
     if (ah->recover.pending)
         return;
     ah->recover.pending = 1;
     ah->recover.reason = (uint8_t)why;
-    ah->recover.reset_work.wlan = ah->radio.wlan;
-    ah->recover.reset_work.run = reset_run;
-    if (wlan_queue_work(&ah->recover.reset_work, 0) != 0)
+    ah->recover.next_reset ^= 1;
+    w->ah = ah;
+    w->work.wlan = ah->radio.wlan;
+    w->work.run = reset_run;
+    if (wlan_queue_work(&w->work, 0) != 0)
         ah->recover.pending = 0;
 }
 
@@ -267,7 +271,7 @@ int ath9k_hang_check(struct ath9k *ah)
  * last, since the worker refuses the record whose callback runs. */
 static void check_queue(struct ath9k *ah)
 {
-    struct ath9k_check_work *w = &ah->recover.work[ah->recover.next_work];
+    struct ath9k_recover_work *w = &ah->recover.work[ah->recover.next_work];
 
     ah->recover.next_work ^= 1;
     (void)wlan_queue_work(&w->work, tick_count() + MS_TO_TICKS(ATH9K_HANG_MS));
@@ -280,7 +284,7 @@ static void check_queue(struct ath9k *ah)
  */
 static void check_run(struct wlan_work *w)
 {
-    struct ath9k *ah = ((struct ath9k_check_work *)(void *)w)->ah;
+    struct ath9k *ah = ((struct ath9k_recover_work *)(void *)w)->ah;
 
     if (!ah->recover.running)
         return;
@@ -314,7 +318,8 @@ void ath9k_recover_stop(struct ath9k *ah)
     ah->recover.running = 0;
     wlan_cancel_work(&ah->recover.work[0].work);
     wlan_cancel_work(&ah->recover.work[1].work);
-    wlan_cancel_work(&ah->recover.reset_work);
+    wlan_cancel_work(&ah->recover.reset_work[0].work);
+    wlan_cancel_work(&ah->recover.reset_work[1].work);
     wlan_cancel_work(&ah->ampdu.stop_work);
     flags = spin_lock_irqsave(&ah->lock);
     ah->ampdu.ending = 0;
