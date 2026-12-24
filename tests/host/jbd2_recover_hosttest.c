@@ -60,7 +60,6 @@ extern char *strstr(const char *s, const char *needle);
 extern int memcmp(const void *a, const void *b, unsigned long n);
 extern void *memset(void *s, int c, unsigned long n);
 extern void *memcpy(void *to, const void *from, unsigned long n);
-extern void *malloc(unsigned long n);
 extern void *calloc(unsigned long count, unsigned long size);
 extern void free(void *p);
 
@@ -108,6 +107,18 @@ static void big_put(uint8_t *p, int n, uint64_t v)
         p[n] = (uint8_t)v;
         v >>= 8;
     }
+}
+
+/** `n` bytes of zeros; without them the program ends. */
+static void *memory(uint64_t n)
+{
+    void *p = calloc(1, n);
+
+    if (!p) {
+        printf("  FAIL: no memory\n");
+        exit(1);
+    }
+    return p;
 }
 
 /** The number in the `n` bytes at `p`, the highest first. */
@@ -253,13 +264,9 @@ static void disk_make(struct disk *d, uint64_t blocks, uint32_t size)
     memset(d, 0, sizeof *d);
     d->size = size;
     d->blocks = blocks;
-    d->bytes = calloc(blocks, size);
-    d->medium = calloc(blocks, size);
-    d->waiting = calloc(blocks, 1);
-    if (!d->bytes || !d->medium || !d->waiting) {
-        printf("  FAIL: no memory for a disk\n");
-        exit(1);
-    }
+    d->bytes = memory(blocks * size);
+    d->medium = memory(blocks * size);
+    d->waiting = memory(blocks);
 }
 
 /** Give its memory back. */
@@ -463,18 +470,17 @@ static void inode_rows(void)
     uint64_t phys, i;
     uint32_t run;
 
-    inode_row("sound", &ino, 0, NULL);
-    p.most = 1;
-    inode_row("a block at a time", &ino, 0, NULL);
-    p.most = 0;
-#define WITH(what, change, why)                 \
-    do {                                        \
-        other = ino;                            \
-        q = p;                                  \
-        other.arg = &q;                         \
-        change;                                 \
-        inode_row(what, &other, -EUCLEAN, why); \
+#define TRY(what, change, rc, why)        \
+    do {                                  \
+        other = ino;                      \
+        q = p;                            \
+        other.arg = &q;                   \
+        change;                           \
+        inode_row(what, &other, rc, why); \
     } while (0)
+#define WITH(what, change, why) TRY(what, change, -EUCLEAN, why)
+    inode_row("sound", &ino, 0, NULL);
+    TRY("a block at a time", q.most = 1, 0, NULL);
     WITH("a directory", other.mode = 0040700, "regular");
     WITH("mode 0", other.mode = 0, "regular");
     WITH("no link", other.links = 0, "removed");
@@ -490,16 +496,11 @@ static void inode_rows(void)
     WITH("a run past the volume", q.piece[3].phys = 8192 - 923, "outside");
     WITH("a run far past it", q.piece[3].phys = ~(uint64_t)0 - 3, "outside");
     WITH("the volume's table", q.owned = 699, "tables");
+    WITH("a block twice", q.piece[3].phys = 699, "twice");
+    WITH("the last block over a run's first", q.piece[3].phys = 2077, "twice");
+    TRY("a run right before another", q.piece[3].phys = 2076, 0, NULL);
 #undef WITH
-    q = p;
-    q.piece[3].phys = 699;
-    other = ino;
-    other.arg = &q;
-    inode_row("a block twice", &other, -EUCLEAN, "twice");
-    q.piece[3].phys = 2077;
-    inode_row("the last block over a run's first", &other, -EUCLEAN, "twice");
-    q.piece[3].phys = 2076;
-    inode_row("a run right before another", &other, 0, NULL);
+#undef TRY
 
     disk_make(&d, 8192, 1024);
     vol = disk_volume(&d);
@@ -523,13 +524,11 @@ static void inode_rows(void)
     /* Every second block of the volume: 1,024 runs in 4 leaves for each
      * table, which with their pages of pointers need 6 pages each. */
     {
-        static struct {
-            uint32_t step;
-        } comb = {2};
+        uint32_t step = 2;
         extern int comb_map(void *arg, uint32_t block, uint64_t *phys, uint32_t *count);
 
         other = ino;
-        other.arg = &comb;
+        other.arg = &step;
         other.map = comb_map;
         other.owned = NULL;
         other.size = 1024 * 1024;
@@ -668,7 +667,7 @@ static uint8_t *maker_next(struct maker *m, uint32_t type, uint64_t target)
 /** The bytes of a checksum at the end of a record. */
 static uint32_t tail(const struct format *f)
 {
-    return f->incompat & (JBD2_INCOMPAT_CSUM_V2 | JBD2_INCOMPAT_CSUM_V3) ? 4 : 0;
+    return (f->incompat & (JBD2_INCOMPAT_CSUM_V2 | JBD2_INCOMPAT_CSUM_V3)) ? 4 : 0;
 }
 
 /** Set the checksum of a descriptor or a revoke block. */
@@ -717,12 +716,8 @@ static void maker_begin(struct maker *m, const struct format *f, uint32_t start,
     memset(m, 0, sizeof *m);
     free(volume);
     free(want);
-    m->volume = malloc(bytes);
-    m->want = malloc(bytes);
-    if (!m->volume || !m->want) {
-        printf("  FAIL: no memory for a journal\n");
-        exit(1);
-    }
+    m->volume = memory(bytes);
+    m->want = memory(bytes);
     for (i = 0; i < bytes; i += 4) {
         uint32_t word = (uint32_t)i * 2654435761u ^ sequence;
 
@@ -787,7 +782,7 @@ static void maker_blocks(struct maker *m, const uint64_t *blk, uint32_t count, i
 
     big_put(sequence, 4, m->sequence + m->n);
     for (i = 0; i < count; i++) {
-        bytes = malloc(size);
+        bytes = memory(size);
         for (words = 0; words < size; words += 4) {
             big_put(bytes + words, 4, words < 64 ? roll(~0u) : words * i);
         }
@@ -950,7 +945,7 @@ static int maker_reached(const struct maker *m, uint8_t *bytes, uint32_t sequenc
     uint8_t *super;
 
     free(want);
-    want = malloc((unsigned long)VOLUME * m->f->size);
+    want = memory((unsigned long)VOLUME * m->f->size);
     memcpy(want, m->want, (unsigned long)VOLUME * m->f->size);
     super = journal_block(m, want, 0);
     big_put(super + 24, 4, sequence);
@@ -1064,7 +1059,7 @@ static void fault_rows(void)
     struct jbd2_log log;
     struct disk d;
     long events, at, blocks;
-    int f, rc = 0, memory;
+    int f, rc = 0, heap;
 
     for (f = 1; f < FORMATS - 1; f += 3) {
         disk_make(&d, VOLUME, formats[f].size);
@@ -1075,26 +1070,26 @@ static void fault_rows(void)
         maker_open(m, &log, &vol);
         (void)jbd2_recover(&vol, &log, JBD2_REPLAY, &out);
         events = d.events;
-        for (memory = 0; memory < 2; memory++) {
-            for (at = 1; memory || at <= events; at++) {
+        for (heap = 0; heap < 2; heap++) {
+            for (at = 1; heap || at <= events; at++) {
                 disk_load(&d, m->volume);
-                d.fail_event = memory ? 0 : at;
-                kheap_host_pages_left = memory ? at - 1 : -1;
+                d.fail_event = heap ? 0 : at;
+                kheap_host_pages_left = heap ? at - 1 : -1;
                 blocks = kheap_host_blocks;
                 rc = jbd2_recover(&vol, &log, JBD2_REPLAY, &out);
                 CHECK(kheap_host_blocks == blocks, "%s: fault %ld: memory kept", m->f->name, at);
-                if (memory && kheap_host_pages_left > 0) {
+                if (heap && kheap_host_pages_left > 0) {
                     break;
                 }
                 kheap_host_pages_left = -1;
-                CHECK((memory && rc == 0) || (rc == (memory ? -ENOMEM : -EIO) && out.why),
+                CHECK((heap && rc == 0) || (rc == (heap ? -ENOMEM : -EIO) && out.why),
                       "%s: fault %ld: %d", m->f->name, at, rc);
                 CHECK(rc == 0 || at == events ||
                           memcmp(journal_block(m, d.bytes, 0), journal_block(m, m->volume, 0),
                                  d.size) == 0,
                       "%s: fault %ld: the journal is changed", m->f->name, at);
-                CHECK(!memory || rc == 0 || d.events == 0, "%s: page %ld: %ld writes", m->f->name,
-                      at, d.events);
+                CHECK(!heap || rc == 0 || d.events == 0, "%s: page %ld: %ld writes", m->f->name, at,
+                      d.events);
                 d.fail_event = 0;
                 rc = jbd2_recover(&vol, &log, JBD2_REPLAY, &out);
                 CHECK(rc == 0 && maker_reached(m, d.bytes, m->sequence + m->n + 1),
@@ -1709,7 +1704,7 @@ static int ext_open(struct ext *e, const uint8_t *super, struct jbd2_volume *vol
         vol->blocks |= little(super + 336, 4) << 32;
     }
     e->vol = *vol;
-    e->block = malloc(size);
+    e->block = memory(size);
     at = (vol->first + 1) * size + (uint64_t)((ino - 1) / per_group) * wide;
     if (e->vol.read(e->vol.arg, at / size, 1, e->block)) {
         return -EIO;
@@ -1739,11 +1734,11 @@ static uint8_t *file_read(const char *path, uint64_t *size, uint8_t *kept)
 {
     void *f = fopen(path, "rb");
     uint8_t *bytes = NULL;
-    uint64_t room = *size;
+    uint64_t room = kept ? *size : 0;
 
     if (f && fseek(f, 0, 2) == 0) {
         *size = (uint64_t)ftell(f);
-        bytes = kept && *size == room ? kept : malloc(*size);
+        bytes = kept && *size == room ? kept : memory(*size);
         if (fseek(f, 0, 0) != 0 || fread(bytes, 1, *size, f) != *size) {
             bytes = NULL;
         }
@@ -1861,7 +1856,7 @@ static int judge(const char *what, const uint8_t *image, uint64_t bytes, struct 
         disk_free(&d);
         free(theirs);
         disk_make(&d, bytes >> 10, 1024);
-        theirs = malloc(bytes);
+        theirs = memory(bytes);
         room = bytes;
     }
     d.size = 1024;
@@ -1957,7 +1952,7 @@ static uint8_t *image_make(int i, uint64_t *bytes)
     unsigned long n, line;
     int k;
 
-    bytes_of = malloc(16 * 4096);
+    bytes_of = memory(16 * 4096);
     for (k = 0; k < 16 * 4096; k++) {
         bytes_of[k] = (uint8_t)(roll(256));
     }
@@ -2141,7 +2136,7 @@ static int tool_flush(void *arg)
 static int tool_unmark(struct tool *t)
 {
     uint64_t blk = 1024 / t->size;
-    uint8_t *block = malloc(t->size), *super = block + 1024 % t->size;
+    uint8_t *block = memory(t->size), *super = block + 1024 % t->size;
     int rc = tool_read(t, blk, 1, block);
 
     if (rc == 0) {
