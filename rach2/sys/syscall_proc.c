@@ -3608,8 +3608,6 @@ static int32_t do_fork(isr_params_t *params, const struct fork_req *req)
     child->vfork_waiting = (req->flags & CLONE_VFORK) != 0;
     child->cpu = parent->cpu;
     child->affinity = parent->affinity;
-    child->bkl_depth = 0;
-    child->bkl_frames = 0;
     rc = fork_attach(child, parent, req->flags, &pending, &event);
     if (rc != 0) {
         goto fail_hooks;
