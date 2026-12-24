@@ -208,8 +208,8 @@ void filemap_pin_dirty(struct vm_file *f, uint32_t pgoff);
  * The system calls on a file's descriptors call the four functions below,
  * with `filemap_disk_written` above, so that the file and its resident
  * mapped pages agree.
- * Each does nothing when the file has no resident-page owner, and each but
- * `filemap_file_truncated` may sleep.
+ * Each may sleep, and each but `filemap_file_truncated` does nothing when the
+ * file has no resident-page owner.
  */
 
 /**

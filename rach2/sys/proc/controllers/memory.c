@@ -839,6 +839,9 @@ static int memory_online(struct cgroup *group, void *state)
     }
     ((struct memory_state *)state)->rec = m;
     if (!m->parent) {
+        for (i = 0; i < NR_CPUS; i++) {
+            spin_lock_init(&stocks[i].lock, "memcg_stock");
+        }
         root_rec = m;
     }
     return 0;
