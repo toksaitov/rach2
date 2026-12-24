@@ -13092,7 +13092,7 @@ static int umount_force(struct vfs_mount *m)
     return m->state != VFS_ACTIVE || !vfs_mount_seen(m) ? -EBUSY : 0;
 }
 
-static int unmount_mount(struct vfs_mount *m, int spread);
+static int unmount_mount(struct vfs_mount *m, uint32_t nr);
 static int detached_free(const struct vfs_mount *m);
 
 /* The number of the last umount2(2) that took a mount from view (`taken_by`).
@@ -13100,8 +13100,9 @@ static int detached_free(const struct vfs_mount *m);
 static uint32_t unmount_number;
 
 /** Note that the unmount `nr` takes the mount `m` from view, and so answers for
- * its volume, unless a later one takes another mount of it. A file system on no
- * device is not noted. Under the tree lock. */
+ * its volume, unless another takes a mount of it later. A file system on no
+ * device is not noted. In the hold of the tree lock that takes `m`, since an
+ * unmount that began earlier may take its mount later, after a drain. */
 static void volume_note(struct vfs_mount *m, uint32_t nr)
 {
     struct vfs_mount *base = mount_base(m);
@@ -13233,13 +13234,12 @@ int vfs_do_umount(const char *target, int how)
     } while (rc == 1);
     if (rc == 0) {
         nr = ++unmount_number;
-        volume_note(m, nr);
         rc = m->state != VFS_ACTIVE || !m->parent ? -EBUSY : 0;
         if (rc == 0 && (how & VFS_UMOUNT_FORCE)) {
             rc = umount_force(m);
         }
         if (rc == 0) {
-            rc = unmount_mount(m, 1);
+            rc = unmount_mount(m, nr);
         } else {
             vfs_tree_unlock();
         }
@@ -13874,11 +13874,13 @@ static int unmount_write(struct vfs_mount *m, const char **what)
     return rc;
 }
 
-/** Take `m`, an unmount of which nothing refuses, from view, and with
- * `spread` the mounts that go with it. Under the tree lock. */
-static void unmount_hide(struct vfs_mount *m, int spread)
+/** Take `m`, an unmount of which nothing refuses, from view, and with a number
+ * `nr` the mounts that go with it, for whose volume the unmount `nr` answers
+ * then. Under the tree lock. */
+static void unmount_hide(struct vfs_mount *m, uint32_t nr)
 {
-    if (spread) {
+    if (nr) {
+        volume_note(m, nr);
         vfs_umount_mark(m);
         vfs_umount_take();
     } else if (!vfs_mount_unseen(m)) {
@@ -13989,11 +13991,12 @@ static void unmount_whole(struct vfs_mount *m)
 }
 
 /**
- * Unmount the active mount `m`, as `vfs_do_umount` describes, and with
- * `spread` take the mounts at its place on the mounts that receive from its
- * parent from view too. 0, or -EBUSY for a mount something uses, which
- * stays. The caller found `m` in the hold of the tree lock it calls this with,
- * and this gives the lock back; the caller reaps the detached mounts after a 0.
+ * Unmount the active mount `m`, as `vfs_do_umount` describes, and for the
+ * umount2(2) of the number `nr` take the mounts at its place on the mounts that
+ * receive from its parent from view too; the reaper's `nr` is 0. Returns 0, or
+ * -EBUSY for a mount something uses, which stays. The caller found `m` in the
+ * hold of the tree lock it calls this with, and this gives the lock back; the
+ * caller reaps the detached mounts after a 0.
  *
  * A mount whose file system a bind still shows leaves the view and stays in
  * the table, since the binds have the file system through it, as a Linux
@@ -14021,13 +14024,13 @@ static void unmount_whole(struct vfs_mount *m)
  * dirty and held ones too (`bcache_drop`), and one line logs a failure and
  * what was given up.
  */
-static int unmount_mount(struct vfs_mount *m, int spread)
+static int unmount_mount(struct vfs_mount *m, uint32_t nr)
 {
-    int busy = vfs_umount_busy(m, spread), stays, big;
+    int spread = nr != 0, busy = vfs_umount_busy(m, spread), stays, big;
 
     if (busy || mount_permanent(m)) {
         if (!busy) {
-            unmount_hide(m, spread);
+            unmount_hide(m, nr);
         }
         vfs_tree_unlock();
         return busy ? -EBUSY : 0;
@@ -14038,7 +14041,7 @@ static int unmount_mount(struct vfs_mount *m, int spread)
     unmounts_draining++;
     busy = unmount_drained(m, spread);
     if (!busy) {
-        unmount_hide(m, spread);
+        unmount_hide(m, nr);
     }
     stays = busy || vfs_mount_refs(m) > 0;
     if (stays) {
