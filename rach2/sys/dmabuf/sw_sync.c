@@ -4,6 +4,7 @@
 #include "../mm/usercopy.h"
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
+#include "../proc/mutex.h"
 #include "../timer.h"
 
 /* A point, which carries the name of its timeline, so that the name its
@@ -17,8 +18,9 @@ struct sw_point {
 /* A timeline: its points not yet reached, in the order of their values, and
  * its place on the list of live timelines that sync/info shows, newest
  * last. `name` is the command of the process that opened it, as Linux names
- * it. */
+ * it. `lock` keeps `value` and the points, as Linux's sync_timeline's. */
 struct sw_timeline {
+    struct mutex lock;
     uint64_t context;
     uint32_t value;
     struct sw_point *points;
@@ -26,7 +28,14 @@ struct sw_timeline {
     char name[16];
 };
 
+/* The live timelines and the lock of their list, Linux's
+ * sync_timeline_list_lock, taken before a timeline's own. */
 static struct sw_timeline *timelines;
+#ifdef RACH2_LOCKDEP
+static struct mutex timelines_lock = {0, -1, 0, {0}, LOCKDEP_MAP_STATIC("sw_timelines")};
+#else
+static struct mutex timelines_lock = {0, -1, 0, {0}};
+#endif
 
 /** The software fence driver's name. */
 static const char *sw_driver_name(struct dma_fence *f)
@@ -44,21 +53,33 @@ static const char *sw_timeline_name(struct dma_fence *f)
 static const struct dma_fence_ops sw_ops = {
     sw_driver_name, sw_timeline_name, NULL, NULL, NULL, NULL, 0};
 
-/** Complete every point reached, detaching it before callbacks can run. */
+/** Complete every point reached, detaching it before callbacks can run,
+ * which is after the timeline's lock is let go. The points are in the order
+ * of their values, so those reached are the first; a close takes all. */
 static void sw_advance(struct sw_timeline *t, uint32_t increment, int close)
 {
-    struct sw_point **p = &t->points, *point;
+    struct sw_point **p, *point, *reached;
+    mutex_lock(&t->lock);
     t->value += increment;
-    while ((point = *p) != NULL) {
-        if (close || !dma_fence_seqno_is_later(point->fence.seqno, t->value, &sw_ops)) {
-            *p = point->next;
-            point->next = NULL;
-            if (close)
-                dma_fence_set_error(&point->fence, -ENOENT);
-            dma_fence_signal(&point->fence);
-            dma_fence_put(&point->fence);
-        } else
-            p = &point->next;
+    reached = t->points;
+    for (p = &t->points;
+         *p && (close || !dma_fence_seqno_is_later((*p)->fence.seqno, t->value, &sw_ops));
+         p = &(*p)->next) {
+    }
+    if (p == &t->points) {
+        reached = NULL;
+    } else {
+        t->points = *p;
+        *p = NULL;
+    }
+    mutex_unlock(&t->lock);
+    while ((point = reached) != NULL) {
+        reached = point->next;
+        point->next = NULL;
+        if (close)
+            dma_fence_set_error(&point->fence, -ENOENT);
+        dma_fence_signal(&point->fence);
+        dma_fence_put(&point->fence);
     }
 }
 
@@ -67,10 +88,12 @@ static void sw_close(fd_entry_t *e)
 {
     struct sw_timeline *t = e->priv, **link;
     sw_advance(t, 0, 1);
+    mutex_lock(&timelines_lock);
     for (link = &timelines; *link && *link != t; link = &(*link)->next) {
     }
     if (*link)
         *link = t->next;
+    mutex_unlock(&timelines_lock);
     kfree(t);
     e->priv = NULL;
 }
@@ -130,17 +153,20 @@ static int32_t sw_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
         dma_fence_put(&point->fence);
         return fd;
     }
+    mutex_lock(&t->lock);
     for (link = &t->points;
          *link && !dma_fence_seqno_is_later((*link)->fence.seqno, data.value, &sw_ops);
          link = &(*link)->next) {
     }
     point->next = *link;
     *link = point;
+    mutex_unlock(&t->lock);
     sw_advance(t, 0, 0);
     return 0;
 }
 
-static const struct file_ops sw_file_ops = {NULL, NULL, NULL, sw_ioctl, sw_close, NULL, NULL, 0};
+static const struct file_ops sw_file_ops = {
+    NULL, NULL, NULL, sw_ioctl, sw_close, NULL, NULL, FILE_OPS_UNLOCKED | FILE_OPS_ENDS_UNLOCKED};
 
 /** Give a just-opened debugfs descriptor its own software timeline. */
 int32_t sw_sync_open(fd_entry_t *e)
@@ -148,12 +174,15 @@ int32_t sw_sync_open(fd_entry_t *e)
     struct sw_timeline *t = kzalloc(sizeof(*t)), **link;
     if (!t)
         return -ENOMEM;
+    mutex_init(&t->lock, "sw_timeline");
     t->context = dma_fence_context_alloc(1);
     if (current_proc)
         k_memcpy(t->name, current_proc->comm, sizeof(t->name) - 1);
+    mutex_lock(&timelines_lock);
     for (link = &timelines; *link; link = &(*link)->next) {
     }
     *link = t;
+    mutex_unlock(&timelines_lock);
     e->ops = &sw_file_ops;
     e->priv = t;
     return 0;
@@ -201,7 +230,9 @@ uint32_t sw_sync_info(char *buf, uint32_t cap)
     t.cap = buf ? cap : 0;
     t.len = t.need = 0;
     text_put(&t, "objs:\n--------------\n");
+    mutex_lock(&timelines_lock);
     for (tl = timelines; tl; tl = tl->next) {
+        mutex_lock(&tl->lock);
         text_put(&t, tl->name);
         text_put(&t, ": ");
         text_num(&t, (int32_t)tl->value);
@@ -213,8 +244,10 @@ uint32_t sw_sync_info(char *buf, uint32_t cap)
             text_num(&t, (int32_t)tl->value);
             text_put(&t, "\n");
         }
+        mutex_unlock(&tl->lock);
         text_put(&t, "\n");
     }
+    mutex_unlock(&timelines_lock);
     text_put(&t, "fences:\n--------------\n");
     if (t.cap)
         t.buf[t.len] = '\0';

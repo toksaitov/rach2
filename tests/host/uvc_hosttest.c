@@ -4,6 +4,8 @@
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/kirq_none.c
+ * host-deps: tests/host/compat/mutex_none.c tests/host/compat/spinlock_host.c
+ * host-deps: tests/host/compat/bkl_none.c
  *
  * `uvc.c` is included whole, so a row reaches the camera's record. A
  * function is built from a configuration descriptor as the core builds
@@ -157,6 +159,29 @@ static void put_le(uint8_t *p, int size, int32_t v)
 
 static void unplug(void);
 
+/* The holds of the function's record the driver has taken for its calls that
+ * wait, and not given back. */
+static int function_holds;
+
+/** Hold the function's record: refused once the camera is unplugged. */
+int usb_core_function_get(struct usb_function *function)
+{
+    CHECK("a hold names the function", function == the_function);
+    if (function->gone) {
+        return -ENODEV;
+    }
+    function_holds++;
+    return 0;
+}
+
+/** Give a hold back. */
+void usb_core_function_put(struct usb_function *function)
+{
+    (void)function;
+    CHECK("a hold given back was taken", function_holds > 0);
+    function_holds--;
+}
+
 /** The core's control request, answered by the model at once. */
 int usb_core_control_wait(struct usb_function *function, const uint8_t *setup, uint8_t *buffer,
                           uint32_t length)
@@ -165,6 +190,7 @@ int usb_core_control_wait(struct usb_function *function, const uint8_t *setup, u
     uint8_t request = setup[1];
 
     CHECK("a control request names the function", function == the_function);
+    CHECK("and holds its record", function_holds > 0);
     if (cam_model.requests < MODEL_LOG) {
         k_memcpy(cam_model.setup[cam_model.requests], setup, 8);
     }
@@ -337,6 +363,7 @@ int usb_core_set_interface_wait(struct usb_function *function, int interface, in
     int i, k;
 
     CHECK("a change of setting is the function's", function == the_function);
+    CHECK("and holds its record", function_holds > 0);
     if (function->gone) {
         return -ENODEV;
     }
@@ -689,6 +716,7 @@ static void finish(void)
     if (f) {
         free_function(f);
     }
+    CHECK("every hold of the function's record is given back", function_holds == 0);
     free_buffers();
 }
 

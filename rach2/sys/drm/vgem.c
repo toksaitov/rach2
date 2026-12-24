@@ -31,8 +31,7 @@ struct vgem_fence {
  * An open file's fences, Linux's fence_idr: fence `id` is `fences[id - 1]`,
  * with a reference, until VGEM_FENCE_SIGNAL consumes it and leaves NULL. An
  * id is never given twice, since Linux's idr_replace keeps the slot. `lock`
- * keeps the table, as Linux's fence_mutex, since the two ioctls run without
- * the big lock (DRM_UNLOCKED), as Linux's do.
+ * keeps the table, as Linux's fence_mutex.
  */
 struct vgem_file {
     struct mutex lock;
@@ -276,10 +275,8 @@ static int32_t vgem_dumb_create(struct drm_file *file, struct drm_device *dev,
 }
 
 static const struct drm_ioctl_desc vgem_ioctls[] = {
-    {DRM_IOCTL_VGEM_FENCE_ATTACH, DRM_RENDER_ALLOW | DRM_UNLOCKED, vgem_fence_attach_ioctl,
-     "VGEM_FENCE_ATTACH"},
-    {DRM_IOCTL_VGEM_FENCE_SIGNAL, DRM_RENDER_ALLOW | DRM_UNLOCKED, vgem_fence_signal_ioctl,
-     "VGEM_FENCE_SIGNAL"}};
+    {DRM_IOCTL_VGEM_FENCE_ATTACH, DRM_RENDER_ALLOW, vgem_fence_attach_ioctl, "VGEM_FENCE_ATTACH"},
+    {DRM_IOCTL_VGEM_FENCE_SIGNAL, DRM_RENDER_ALLOW, vgem_fence_signal_ioctl, "VGEM_FENCE_SIGNAL"}};
 
 /** The driver's `release`, after a failed registration. */
 static void vgem_release(struct drm_device *dev)

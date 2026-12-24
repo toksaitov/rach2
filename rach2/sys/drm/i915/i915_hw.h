@@ -29,12 +29,12 @@
  * the caller holds, so its bound is kept short, and a longer wait is a
  * sleep of the caller's between bounded waits.
  *
- * Locking. The calls take no lock of their own. Under the big kernel lock
- * (sys/drm/drm.h) a register access is atomic with respect to the rest of
- * the driver, and an interrupt handler may read and write registers too.
- * A sequence that must not interleave with the handler, a read and a
- * write of one register that the handler also writes, masks the source
- * first or runs with interrupts off.
+ * Locking. The calls take no lock of their own. An access is one read or
+ * write of a register; a sequence of them is its owner's, under the lock
+ * that i915.h gives that part of the driver, and an interrupt handler may
+ * read and write registers too. A sequence that must not interleave with the
+ * handler, a read and a write of one register that the handler also writes,
+ * masks the source first or runs with interrupts off.
  */
 
 struct i915_hw;

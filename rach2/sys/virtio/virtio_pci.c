@@ -1042,8 +1042,9 @@ static void vp_let_go(struct virtio_pci *vp, int *use)
     }
 }
 
-/** The driver has let go of `d`: an unbound record is freed now, a bound
- * one stays on the list for the next driver; `put` of virtio.h. */
+/** The driver has let go of `d`: a record the unbind is done with is freed
+ * now, any other stays for the next driver or the unbind's end; `put` of
+ * virtio.h. Needs no big lock. */
 static void vp_put(struct virtio_dev *d)
 {
     struct virtio_pci *vp = vp_of(d);
@@ -1676,7 +1677,6 @@ static int vp_probe_one(const pci_device_t *p, struct virtio_pci **out)
     vp->bound = 1;
     vp->dev.ops = &vp_ops;
     vp->dev.dma_max = VIRTIO_DMA_ANY;
-    vp->dev.notify_unlocked = 1;
     vp->dev.config_atomic = 1;
     vp->dev.transport = vp;
     vp->dev.id = vp_type(p);
@@ -1737,12 +1737,11 @@ static int vp_key(const pci_device_t *p)
 }
 
 /** Whether the driver of the device type `id` still takes a device and lets
- * go of it under the big lock: the disks', the console's, the vGPU's and the
- * input devices'. */
+ * go of it under the big lock: the disks', the console's and the input
+ * devices'. */
 static int vp_child_big(uint16_t id)
 {
-    return id == VIRTIO_ID_BLOCK || id == VIRTIO_ID_CONSOLE || id == VIRTIO_ID_GPU ||
-           id == VIRTIO_ID_INPUT;
+    return id == VIRTIO_ID_BLOCK || id == VIRTIO_ID_CONSOLE || id == VIRTIO_ID_INPUT;
 }
 
 /**

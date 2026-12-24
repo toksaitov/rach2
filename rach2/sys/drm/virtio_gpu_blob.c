@@ -77,6 +77,7 @@ static int32_t hostmem_place(struct virtio_gpu_device *vg, struct virtio_gpu_obj
     uint64_t size = bo->shmem.base.size, at = 0;
     struct virtio_gpu_object **p;
 
+    mutex_lock(&vg->host_visible_lock);
     for (p = &vg->hostmem_bo; *p; p = &(*p)->hv_next) {
         if ((*p)->hv_offset - at >= size) {
             break;
@@ -84,12 +85,14 @@ static int32_t hostmem_place(struct virtio_gpu_device *vg, struct virtio_gpu_obj
         at = (*p)->hv_offset + (*p)->shmem.base.size;
     }
     if (at > vg->hostmem_len || vg->hostmem_len - at < size) {
+        mutex_unlock(&vg->host_visible_lock);
         return -ENOSPC;
     }
     bo->hv_offset = at;
     bo->hv_next = *p;
     *p = bo;
     bo->host_visible = 1;
+    mutex_unlock(&vg->host_visible_lock);
     return 0;
 }
 
@@ -107,23 +110,24 @@ void vgpu_blob_release(struct virtio_gpu_device *vg, struct virtio_gpu_object *b
     if (!bo->host_visible) {
         return;
     }
+    mutex_lock(&vg->host_visible_lock);
     for (p = &vg->hostmem_bo; *p && *p != bo; p = &(*p)->hv_next) {
     }
     if (*p) {
         *p = bo->hv_next;
     }
     bo->host_visible = 0;
+    mutex_unlock(&vg->host_visible_lock);
 }
 
 /**
  * The zap a revoke queued: take every program's mapping of the blob of
- * `work` away. A driver's work, under the big lock, which its thread
- * took before the work left the queue, so the blob is not yet freed: its
- * free cancels the work under the lock first. The zap may sleep for a
- * space's regions' lock, and the blob's last reference go meanwhile; the
- * walk matches mappings by the object's address, which a new object could
- * take once the blob was freed, so the zap holds a reference to the blob,
- * as Linux's drm_gem_lru_scan holds one across its unlocked body
+ * `work` away. A driver's work, for which the blob's free waits
+ * (`vgpu_blob_pages_drop`), so the blob is here when it starts. The zap may
+ * sleep for a space's regions' lock, and the blob's last reference go
+ * meanwhile; the walk matches mappings by the object's address, which a new
+ * object could take once the blob was freed, so the zap holds a reference to
+ * the blob, as Linux's drm_gem_lru_scan holds one across its unlocked body
  * (drivers/gpu/drm/drm_gem.c:1514-1527), and its put may free the blob. A
  * blob at count 0 has no mapping left, since each held a reference, and
  * its free is under way: it is passed over.
@@ -137,7 +141,8 @@ static void revoked_zap(struct drm_work *work)
     if (!drm_gem_object_get_unless_zero(&bo->shmem.base)) {
         return;
     }
-    paging_zap_device(&bo->shmem.base, 0, (uint32_t)(bo->shmem.base.size >> PAGE_SHIFT));
+    paging_zap_spaces(&bo->shmem.base.spaces, &bo->shmem.base, 0,
+                      (uint32_t)(bo->shmem.base.size >> PAGE_SHIFT));
     drm_gem_object_put(&bo->shmem.base);
 }
 
@@ -153,31 +158,73 @@ static void revoked_zap(struct drm_work *work)
  * every space's regions' lock. The transport keeps its references to the
  * frames until `vgpu_blob_pages_drop` frees the map, so a page mapped before
  * the zap, by a fault that read its frame before the revoke too, is never
- * a frame reused since. Under the big lock; does not sleep.
+ * a frame reused since. A revoke may come before the map it takes back is
+ * the blob's (`pages_publish`), which `revoked` tells. Under the
+ * transport's lock; does not sleep.
  */
 static void pages_revoked(void *owner)
 {
     struct virtio_gpu_object *bo = (struct virtio_gpu_object *)owner;
+    struct virtio_gpu_device *vg = vgpu_device(bo->shmem.base.dev);
+    uint32_t flags = spin_lock_irqsave(&vg->lock);
 
     bo->map_ok = 0;
+    bo->revoked = 1;
+    spin_unlock_irqrestore(&vg->lock, flags);
     bo->revoke_zap.fn = revoked_zap;
     drm_dev_work_later(bo->shmem.base.dev, &bo->revoke_zap);
 }
 
+/** Free `map`, the frames of `bo`'s page list, which nothing reaches any
+ * more. The free ends the transport's revokes, so none queues the work after
+ * the cancel, which waits for one that runs. May sleep. */
+static void pages_free(struct virtio_gpu_device *vg, struct virtio_gpu_object *bo,
+                       struct virtio_map *map)
+{
+    virtio_map_free(vg->vdev, map);
+    (void)drm_dev_work_cancel_sync(&bo->revoke_zap);
+}
+
+/** Make `map` the page list of `bo`, and with `mapped` the one its mappings
+ * show, unless the transport has taken it back already. 0; or -ENODEV, with
+ * the map freed, on a dead device, whose unplug drops each object's map
+ * once. May sleep. */
+static int32_t pages_publish(struct virtio_gpu_device *vg, struct virtio_gpu_object *bo,
+                             struct virtio_map *map, int mapped)
+{
+    uint32_t flags = spin_lock_irqsave(&vg->lock);
+    int dead = vg->dead;
+
+    if (!dead) {
+        bo->pages_map = map;
+        bo->map_ok = mapped && !bo->revoked;
+    }
+    spin_unlock_irqrestore(&vg->lock, flags);
+    if (dead) {
+        pages_free(vg, bo, map);
+    }
+    return dead ? -ENODEV : 0;
+}
+
 void vgpu_blob_pages_drop(struct virtio_gpu_device *vg, struct virtio_gpu_object *bo, int zap)
 {
-    struct virtio_map *map = bo->pages_map;
+    struct virtio_map *map;
+    uint32_t flags = spin_lock_irqsave(&vg->lock);
 
-    (void)drm_dev_work_cancel(&bo->revoke_zap);
+    map = bo->pages_map;
+    bo->pages_map = NULL;
+    if (map) {
+        bo->map_ok = 0;
+    }
+    spin_unlock_irqrestore(&vg->lock, flags);
     if (!map) {
         return;
     }
-    bo->pages_map = NULL;
-    bo->map_ok = 0;
     if (zap) {
-        paging_zap_device(&bo->shmem.base, 0, (uint32_t)(bo->shmem.base.size >> PAGE_SHIFT));
+        paging_zap_spaces(&bo->shmem.base.spaces, &bo->shmem.base, 0,
+                          (uint32_t)(bo->shmem.base.size >> PAGE_SHIFT));
     }
-    virtio_map_free(vg->vdev, map);
+    pages_free(vg, bo, map);
 }
 
 /* A page list as its answers come: the runs so far, which cover the blob's
@@ -330,7 +377,7 @@ static int32_t map_ask_cmd(struct virtio_gpu_device *vg, struct virtio_gpu_objec
             return -ENOMEM;
         }
         big = i == 0 && bytes > VGPU_MAP_INLINE && vgpu_cmd_payload(cmd, 0, bytes, 1) == 0 &&
-              virtqueue_chain_fits(cmd->vq, cmd->segments, cmd->nout, cmd->nin);
+              vgpu_chain_fits(cmd) > 0;
         if (big || bytes <= VGPU_MAP_INLINE || i == 1) {
             break;
         }
@@ -499,19 +546,21 @@ static int32_t pages_gather(struct virtio_gpu_device *vg, struct virtio_gpu_obje
 static int32_t blob_map_pages(struct virtio_gpu_device *vg, struct virtio_gpu_object *bo)
 {
     struct pages_gather g;
+    struct virtio_map *map;
     int32_t rc = pages_gather(vg, bo, 0, &g, &bo->host_visible, NULL);
 
     if (rc == -EREMOTEIO) {
         rc = -EIO;
     }
     if (rc == 0) {
-        rc = virtio_map_pages(vg->vdev, g.runs, g.n, pages_revoked, bo, &bo->pages_map);
+        rc = virtio_map_pages(vg->vdev, g.runs, g.n, pages_revoked, bo, &map);
     }
     if (rc == 0) {
         bo->map_info = g.info & VIRTIO_GPU_MAP_CACHE_MASK;
-        bo->map_ok = 1;
         bo->shmem.base.map_wc = bo->map_info == VIRTIO_GPU_MAP_CACHE_WC;
-    } else if (rc != -EINTR) {
+        rc = pages_publish(vg, bo, map, 1);
+    }
+    if (rc != 0 && rc != -EINTR) {
         klog(KLOG_WARN, "virtio_gpu", "resource %u: refused: its page list: error %d",
              (unsigned)bo->res_id, (int)rc);
     }
@@ -527,7 +576,7 @@ static int32_t blob_map_pages(struct virtio_gpu_device *vg, struct virtio_gpu_ob
  * The driver's work after the transport took back the frames behind
  * an object's backing while the device lived, as when the VM's memory under
  * them changed: the device no longer reads what the object holds, so it is
- * stopped, every pending fence failing (`vgpu_kill`), and unplugged, as the
+ * stopped, every pending fence failing (`vgpu_stop`), and unplugged, as the
  * transport's word that the device has gone does it (`vgpu_removed`). The
  * VM's end takes the maps back before that word comes, and an unplug before
  * the fences fail would wait under the mode lock for a commit's fence that
@@ -548,8 +597,8 @@ static void backing_lost(struct drm_work *work)
     if (!dev->unplugged && !vgpu_device(dev)->dead) {
         klog(KLOG_WARN, "virtio_gpu",
              "resource %u: the VM's pages behind its backing changed; reset", (unsigned)bo->res_id);
-        vgpu_kill(vgpu_device(dev));
-        drm_dev_unplug(dev);
+        vgpu_stop(vgpu_device(dev));
+        vgpu_lost_unplug(vgpu_device(dev));
     }
     drm_gem_object_put(&bo->shmem.base);
 }
@@ -557,7 +606,7 @@ static void backing_lost(struct drm_work *work)
 /** The transport took back the frames of `owner`'s backing: queue
  * `backing_lost`, since the change notice that takes them must not sleep.
  * The object keeps its own references to the frames meanwhile. Under the
- * big lock; does not sleep. */
+ * transport's lock; does not sleep. */
 static void backing_revoked(void *owner)
 {
     struct virtio_gpu_object *bo = (struct virtio_gpu_object *)owner;
@@ -566,17 +615,22 @@ static void backing_revoked(void *owner)
     drm_dev_work_later(bo->shmem.base.dev, &bo->revoke_zap);
 }
 
-/** Make the frames of `bo->pages_map` the object's pages, each with a
+/** Make the frames of `map` the object's pages, each with a
  * reference of the object's own, so that its mappings, its PRIME importers
- * and the kernel reach the device's pages as they reach any object's. 0, or
- * -ENOMEM with no page adopted. */
-static int32_t backing_adopt(struct virtio_gpu_device *vg, struct virtio_gpu_object *bo)
+ * and the kernel reach the device's pages as they reach any object's. 0; or
+ * -ENOMEM, or on a dead device -ENODEV, with no page adopted. Under
+ * `pages_lock`. */
+static int32_t backing_adopt(struct virtio_gpu_device *vg, struct virtio_gpu_object *bo,
+                             struct virtio_map *map)
 {
     uint32_t i, n = (uint32_t)(bo->shmem.base.size >> PAGE_SHIFT);
     uintptr_t frame, got;
 
+    if (vg->dead) {
+        return -ENODEV;
+    }
     for (i = 0; i < n; i++) {
-        frame = virtio_map_frame(vg->vdev, bo->pages_map, i);
+        frame = virtio_map_frame(vg->vdev, map, i);
         if (!frame) {
             break;
         }
@@ -617,6 +671,7 @@ int32_t vgpu_backing_pages(struct virtio_gpu_device *vg, struct virtio_gpu_objec
                            struct virtio_gpu_cmd **ask, uint32_t event)
 {
     struct pages_gather g;
+    struct virtio_map *map;
     int held = 0;
     int32_t rc;
 
@@ -629,18 +684,22 @@ int32_t vgpu_backing_pages(struct virtio_gpu_device *vg, struct virtio_gpu_objec
         return rc;
     }
     if (rc == 0) {
-        rc = virtio_map_pages(vg->vdev, g.runs, g.n, backing_revoked, bo, &bo->pages_map);
+        rc = virtio_map_pages(vg->vdev, g.runs, g.n, backing_revoked, bo, &map);
     }
     if (rc == 0) {
-        rc = backing_adopt(vg, bo);
+        mutex_lock(&bo->pages_lock);
+        rc = backing_adopt(vg, bo, map);
+        mutex_unlock(&bo->pages_lock);
+        if (rc == 0) {
+            rc = pages_publish(vg, bo, map, 0);
+        } else {
+            pages_free(vg, bo, map);
+        }
     }
     bo->vm_pages = rc == 0;
-    if (rc != 0) {
-        vgpu_blob_pages_drop(vg, bo, 0);
-        if (rc != -EINTR) {
-            klog(KLOG_WARN, "virtio_gpu", "resource %u: refused: the VM's backing: error %d",
-                 (unsigned)bo->res_id, (int)rc);
-        }
+    if (rc != 0 && rc != -EINTR) {
+        klog(KLOG_WARN, "virtio_gpu", "resource %u: refused: the VM's backing: error %d",
+             (unsigned)bo->res_id, (int)rc);
     }
     kfree(g.runs);
     return rc;
@@ -671,6 +730,7 @@ static int32_t blob_map(struct virtio_gpu_device *vg, struct virtio_gpu_object *
     struct virtio_gpu_resource_map_blob *req;
     struct virtio_gpu_resp_map_info info;
     struct virtio_gpu_cmd *cmd;
+    uint32_t flags;
     int32_t rc;
 
     if (!vg->has_host_visible) {
@@ -698,8 +758,10 @@ static int32_t blob_map(struct virtio_gpu_device *vg, struct virtio_gpu_object *
     }
     if (rc == 0) {
         bo->map_info = info.map_info & VIRTIO_GPU_MAP_CACHE_MASK;
-        bo->map_ok = 1;
         bo->shmem.base.map_wc = bo->map_info == VIRTIO_GPU_MAP_CACHE_WC;
+        flags = spin_lock_irqsave(&vg->lock);
+        bo->map_ok = 1;
+        spin_unlock_irqrestore(&vg->lock, flags);
     } else if (rc != -ETIMEDOUT && rc != -EINTR) {
         vgpu_blob_release(vg, bo);
     }
@@ -740,15 +802,22 @@ int32_t vgpu_blob_unmap(struct virtio_gpu_device *vg, struct virtio_gpu_object *
 static uintptr_t host_phys(struct virtio_gpu_object *bo, uint32_t pgoff)
 {
     struct virtio_gpu_device *vg = vgpu_device(bo->shmem.base.dev);
+    uintptr_t phys = 0;
+    uint32_t flags;
 
-    if (bo->shmem.base.dev->unplugged || !bo->map_ok ||
-        (uint64_t)pgoff >= bo->shmem.base.size >> PAGE_SHIFT) {
+    if ((uint64_t)pgoff >= bo->shmem.base.size >> PAGE_SHIFT) {
         return 0;
     }
-    if (bo->pages_map) {
-        return virtio_map_frame(vg->vdev, bo->pages_map, pgoff);
+    flags = spin_lock_irqsave(&vg->lock);
+    if (bo->shmem.base.dev->unplugged || !bo->map_ok) {
+        phys = 0;
+    } else if (bo->pages_map) {
+        phys = virtio_map_frame(vg->vdev, bo->pages_map, pgoff);
+    } else {
+        phys = (uintptr_t)(vg->hostmem_addr + bo->hv_offset + ((uint64_t)pgoff << PAGE_SHIFT));
     }
-    return (uintptr_t)(vg->hostmem_addr + bo->hv_offset + ((uint64_t)pgoff << PAGE_SHIFT));
+    spin_unlock_irqrestore(&vg->lock, flags);
+    return phys;
 }
 
 /** A mapping's page of a blob of host memory: its page of the host-visible
@@ -770,7 +839,8 @@ static void host_vm_put(void *obj)
     drm_gem_object_put((struct drm_gem_object *)obj);
 }
 
-static const struct vm_device_ops host_vm_ops = {host_vm_page, host_vm_put, NULL, 1, NULL, 0};
+static const struct vm_device_ops host_vm_ops = {
+    host_vm_page, host_vm_put, NULL, 1, drm_gem_object_spaces, 1};
 
 /**
  * The `mmap` of a blob of host memory, Linux's virtio_gpu_vram_mmap: the
@@ -801,7 +871,7 @@ static int32_t host_mmap(struct drm_gem_object *obj, vma_t *vma)
  * the device's pages, whose taking back would not reach an importer. */
 static uintptr_t host_page(struct drm_gem_object *obj, uint32_t pgoff)
 {
-    if (((struct virtio_gpu_object *)obj)->pages_map) {
+    if (vgpu_device(obj->dev)->host_pages) {
         return 0;
     }
     return host_phys((struct virtio_gpu_object *)obj, pgoff);
@@ -821,9 +891,10 @@ static volatile uint8_t *host_vmap(struct drm_gem_object *obj)
     struct virtio_gpu_device *vg = vgpu_device(obj->dev);
     pte_t cache = 0;
 
-    if (!bo->map_ok || obj->dev->unplugged || bo->pages_map) {
+    if (!bo->map_ok || obj->dev->unplugged || vg->host_pages) {
         return NULL;
     }
+    mutex_lock(&vg->host_visible_lock);
     if (!bo->vmap) {
         if (bo->map_info == VIRTIO_GPU_MAP_CACHE_WC) {
 #ifdef PTE_WC
@@ -836,6 +907,7 @@ static volatile uint8_t *host_vmap(struct drm_gem_object *obj)
         }
         bo->vmap = mmio_map(vg->hostmem_addr + bo->hv_offset, (size_t)obj->size, cache);
     }
+    mutex_unlock(&vg->host_visible_lock);
     return (volatile uint8_t *)bo->vmap;
 }
 

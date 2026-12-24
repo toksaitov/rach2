@@ -16,7 +16,6 @@
 #include "../io/poll.h"
 #include "../klog.h"
 #include "../lib/kerrno.h"
-#include "../lib/kirq.h"
 #include "../lib/kstring.h"
 #include "../lib/spinlock.h"
 #include "../mm/kheap.h"
@@ -34,14 +33,15 @@
 /*
  * Locking. One spinlock, `v4l2_lock`, taken with interrupts off, guards the
  * table of devices, each device's references, its `gone` mark, its stream
- * state and its buffers, and each buffer's pages' references, since a
- * driver takes and hands back buffers from the USB pump, with interrupts
- * off, on any processor. The ioctls, mmap, open and close run under the big
- * lock and, for one device, one at a time under its sleeping `lock`, which
- * is let go while VIDIOC_DQBUF sleeps; a driver's operation is called with
- * that lock held and the spinlock free. kvideod alone publishes and
- * withdraws the nodes, under the big lock, since /sys and /dev take heap
- * and the big lock's order, which the pump may not.
+ * state, its buffers and their owner, and each buffer's pages' references,
+ * since a driver takes and hands back buffers from the USB pump on any
+ * processor. The ioctls, mmap, open and close of one device run one at a
+ * time under its sleeping `lock`, Linux's `video_device.lock` and the
+ * queue's in one, which is let go while VIDIOC_DQBUF sleeps; a driver's
+ * operation is called with that lock held and the spinlock free. A poll and
+ * a fault on a mapped buffer take no sleeping lock. None of these takes the
+ * big lock. kvideod alone publishes and withdraws the nodes, and holds the
+ * big lock for that alone, since the tables of /sys and /dev rest on it.
  */
 
 /* The most video devices at once, their minors 0 to 63, and the most
@@ -125,9 +125,11 @@ struct v4l2_dev {
     struct v4l2_pix_format fmt;
     int fmt_valid;
     uint32_t prio_count[V4L2_PRIORITY_RECORD + 1];
+    uint32_t next_offset;
+
+    /* Written under both `lock` and v4l2_lock, so read under either. */
     struct v4l2_file *owner; /* the file whose buffers the queue has */
     uint32_t nbufs;
-    uint32_t next_offset;
 
     /* Under v4l2_lock. `streaming` is STREAMON's; `started` that the
      * driver's `stream_on` has been called and takes buffers. */
@@ -149,17 +151,7 @@ static struct v4l2_dev *v4l2_table[V4L2_DEVICES_MAX];
 /* Changes kvideod has to make, counted under v4l2_lock, and its queue. */
 static uint32_t v4l2_changes;
 static wait_queue_t v4l2_change_wq;
-static int v4l2_change_wq_ready;
 static process_t *v4l2_thread;
-
-/** Make kvideod's queue usable, once; any context. */
-static void change_wq_ready(void)
-{
-    if (!v4l2_change_wq_ready) {
-        wait_queue_init(&v4l2_change_wq);
-        v4l2_change_wq_ready = 1;
-    }
-}
 
 /** Copy the string `src`, or none when it is NULL, into `dst` of `cap`
  * bytes, padded and ended by NULs. */
@@ -266,7 +258,6 @@ static void kick_worker(void)
 
     v4l2_changes++;
     spin_unlock_irqrestore(&v4l2_lock, flags);
-    change_wq_ready();
     wq_wake_all(&v4l2_change_wq);
 }
 
@@ -436,8 +427,9 @@ static void queue_stop(struct v4l2_dev *dev)
     wq_wake_all(&dev->wq);
 }
 
-/** Free the buffers of `dev`'s queue, whose stream has stopped; a mapping
- * or an export keeps its pages. Under the device's lock. */
+/** Free the buffers of `dev`'s queue, whose stream has stopped, which is
+ * then nobody's; a mapping or an export keeps its pages. Under the device's
+ * lock. */
 static void queue_free(struct v4l2_dev *dev)
 {
     uint32_t i, flags = spin_lock_irqsave(&v4l2_lock);
@@ -449,6 +441,16 @@ static void queue_free(struct v4l2_dev *dev)
     }
     dev->nbufs = 0;
     dev->next_offset = 0;
+    dev->owner = NULL;
+    spin_unlock_irqrestore(&v4l2_lock, flags);
+}
+
+/** Make `f` the owner of `dev`'s queue. Under the device's lock. */
+static void queue_own(struct v4l2_dev *dev, struct v4l2_file *f)
+{
+    uint32_t flags = spin_lock_irqsave(&v4l2_lock);
+
+    dev->owner = f;
     spin_unlock_irqrestore(&v4l2_lock, flags);
 }
 
@@ -666,7 +668,6 @@ static int32_t do_reqbufs(struct v4l2_file *f, struct v4l2_requestbuffers *r)
         return -EBUSY;
     }
     queue_free(dev);
-    dev->owner = NULL;
     if (r->count == 0) {
         return 0;
     }
@@ -678,7 +679,7 @@ static int32_t do_reqbufs(struct v4l2_file *f, struct v4l2_requestbuffers *r)
     if (r->count == 0) {
         return -ENOMEM;
     }
-    dev->owner = f;
+    queue_own(dev, f);
     return 0;
 }
 
@@ -715,7 +716,7 @@ static int32_t do_create_bufs(struct v4l2_file *f, struct v4l2_create_buffers *c
     if (c->count == 0) {
         return -ENOMEM;
     }
-    dev->owner = f;
+    queue_own(dev, f);
     return 0;
 }
 
@@ -883,7 +884,7 @@ static void pages_map_put(void *obj)
     pages_put(obj);
 }
 
-static const struct vm_device_ops pages_vm_ops = {pages_page, pages_map_put, NULL, 1, NULL, 0};
+static const struct vm_device_ops pages_vm_ops = {pages_page, pages_map_put, NULL, 1, NULL, 1};
 
 /** Page `pgoff` of an exported buffer mapped through its DMA-BUF. */
 static int export_vm_page(void *obj, uint32_t pgoff, uintptr_t *phys)
@@ -897,7 +898,7 @@ static void export_vm_put(void *obj)
     dma_buf_put(obj);
 }
 
-static const struct vm_device_ops export_vm_ops = {export_vm_page, export_vm_put, NULL, 1, NULL, 0};
+static const struct vm_device_ops export_vm_ops = {export_vm_page, export_vm_put, NULL, 1, NULL, 1};
 
 /** Map an exported buffer through its DMA-BUF, holding the DMA-BUF. */
 static int32_t export_mmap(struct dma_buf *buf, vma_t *vma)
@@ -1790,7 +1791,6 @@ static void v4l2_close(fd_entry_t *e)
     if (dev->owner == f) {
         queue_stop(dev);
         queue_free(dev);
-        dev->owner = NULL;
     }
     dev->prio_count[f->prio]--;
     mutex_unlock(&dev->lock);
@@ -1799,12 +1799,21 @@ static void v4l2_close(fd_entry_t *e)
     v4l2_put(dev);
 }
 
-static const struct file_ops v4l2_fops = {NULL,       NULL,      v4l2_poll, v4l2_ioctl,
-                                          v4l2_close, v4l2_mmap, NULL,      0};
+static const struct file_ops v4l2_fops = {NULL,
+                                          NULL,
+                                          v4l2_poll,
+                                          v4l2_ioctl,
+                                          v4l2_close,
+                                          v4l2_mmap,
+                                          NULL,
+                                          FILE_OPS_UNLOCKED | FILE_OPS_POLL_UNLOCKED |
+                                              FILE_OPS_MMAP_UNLOCKED | FILE_OPS_ENDS_UNLOCKED};
 
 /** Open a video node: a file with the device's reference and the default
  * priority; the device's format, at its first open, the driver's answer
- * to TRY_FMT of a zeroed one. ENODEV once the device has gone. */
+ * to TRY_FMT of a zeroed one. ENODEV once the device has gone. The caller
+ * found the node under the big lock, which keeps kvideod from withdrawing
+ * it, so the reference is taken before anything here can sleep. */
 static int32_t v4l2_open(struct devfs_node *node, struct fd_entry *e, int flags)
 {
     struct v4l2_dev *dev = node->priv;
@@ -1813,18 +1822,18 @@ static int32_t v4l2_open(struct devfs_node *node, struct fd_entry *e, int flags)
     uint32_t irq;
 
     (void)flags;
-    f = kzalloc(sizeof(*f));
-    if (!f) {
-        return -ENOMEM;
-    }
     irq = spin_lock_irqsave(&v4l2_lock);
     if (dev->gone) {
         spin_unlock_irqrestore(&v4l2_lock, irq);
-        kfree(f);
         return -ENODEV;
     }
     dev->refs++;
     spin_unlock_irqrestore(&v4l2_lock, irq);
+    f = kzalloc(sizeof(*f));
+    if (!f) {
+        v4l2_put(dev);
+        return -ENOMEM;
+    }
     f->dev = dev;
     f->prio = V4L2_PRIORITY_DEFAULT;
     mutex_lock(&dev->lock);
@@ -2026,7 +2035,7 @@ static void unpublish(struct v4l2_dev *dev)
 
 /** Bring /dev and /sys into line with the devices: publish each new one,
  * withdraw each gone one, and drop the table's reference to it, which
- * frees its minor. Under the big lock. */
+ * frees its minor. Takes the big lock to publish and to withdraw. */
 static void v4l2_sync(void)
 {
     struct v4l2_dev *dev;
@@ -2042,7 +2051,9 @@ static void v4l2_sync(void)
             continue;
         }
         if (!gone && dev->published == 0) {
+            bkl_enter();
             rc = publish(dev);
+            bkl_exit();
             dev->published = rc < 0 ? -1 : 1;
             if (rc < 0) {
                 klog(KLOG_WARN, "v4l2", "publish: video%d: error %d", (int)i, (int)rc);
@@ -2055,7 +2066,9 @@ static void v4l2_sync(void)
             continue;
         }
         if (dev->published == 1) {
+            bkl_enter();
             unpublish(dev);
+            bkl_exit();
             klog(KLOG_INFO, "v4l2", "removed: video%d", (int)i);
         }
         dev->published = 0;
@@ -2082,14 +2095,13 @@ static int changed(void *arg)
 }
 
 /** kvideod: sync /dev and /sys with the devices, then sleep in an idle wait
- * until one comes or goes, holding the big lock but while it sleeps. The
- * count is read before each sync, so a change during one brings another. */
+ * until one comes or goes. The count is read before each sync, so a change
+ * during one brings another. */
 static void v4l2_main(void)
 {
     uint32_t seen;
 
     arch_irq_enable();
-    bkl_enter();
     for (;;) {
         seen = changes_now();
         v4l2_sync();
@@ -2098,39 +2110,16 @@ static void v4l2_main(void)
     }
 }
 
-struct process *v4l2_kthread(const char *name, void (*entry)(void))
-{
-    process_t *p;
-    uintptr_t base;
-    uint32_t flags = kirq_save();
-
-    base = kstack_alloc();
-    p = base ? alloc_process() : NULL;
-    if (!p) {
-        if (base) {
-            kstack_free(base + KERNEL_STACK_SIZE);
-        }
-        kirq_restore(flags);
-        klog(KLOG_ERR, "v4l2", "%s: refused: no record or stack for it", name);
-        return NULL;
-    }
-    p->kernel_stack = base + KERNEL_STACK_SIZE;
-    p->space_root = 0;
-    p->page_dir = NULL;
-    p->parent_pid = 0;
-    proc_set_comm(p, name);
-    setup_process_stack(p, entry);
-    sched_make_ready(p);
-    kirq_restore(flags);
-    return p;
-}
-
 void v4l2_start(void)
 {
     if (v4l2_thread) {
         return;
     }
-    change_wq_ready();
     v4l2_sync();
-    v4l2_thread = v4l2_kthread("kvideod", v4l2_main);
+    bkl_enter();
+    v4l2_thread = kthread_create("kvideod", v4l2_main);
+    bkl_exit();
+    if (!v4l2_thread) {
+        klog(KLOG_ERR, "v4l2", "kvideod: refused: no record or stack for it");
+    }
 }

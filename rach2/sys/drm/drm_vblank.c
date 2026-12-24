@@ -1067,7 +1067,7 @@ static uint32_t crc_count(const struct drm_crtc_crc *crc)
 int32_t drm_crtc_crc_set_source(struct drm_crtc *crtc, const char *buf, uint32_t len)
 {
     char source[sizeof(crtc->crc.source)];
-    uint32_t values = 0, n = len;
+    uint32_t values = 0, n = len, flags;
     int32_t rc;
 
     if (len == 0) {
@@ -1092,17 +1092,39 @@ int32_t drm_crtc_crc_set_source(struct drm_crtc *crtc, const char *buf, uint32_t
     if (rc != 0) {
         return rc;
     }
+    flags = spin_lock_irqsave(&crtc->crc.lock);
     if (crtc->crc.opened) {
+        spin_unlock_irqrestore(&crtc->crc.lock, flags);
         return -EBUSY;
     }
     k_memcpy(crtc->crc.source, source, n + 1);
+    spin_unlock_irqrestore(&crtc->crc.lock, flags);
     return (int32_t)len;
+}
+
+void drm_crtc_crc_source(struct drm_crtc *crtc, char *source)
+{
+    uint32_t flags = spin_lock_irqsave(&crtc->crc.lock);
+
+    k_memcpy(source, crtc->crc.source, sizeof(crtc->crc.source));
+    spin_unlock_irqrestore(&crtc->crc.lock, flags);
+}
+
+/** Whether the names `a` and `b` are the same. */
+static int same_source(const char *a, const char *b)
+{
+    while (*a && *a == *b) {
+        a++;
+        b++;
+    }
+    return *a == *b;
 }
 
 int32_t drm_crtc_crc_open(struct drm_crtc *crtc)
 {
     struct drm_crtc_crc *crc = &crtc->crc;
     struct drm_crtc_crc_entry *entries;
+    char source[sizeof(crc->source)];
     uint32_t values = 0, flags;
     int32_t rc;
 
@@ -1120,7 +1142,8 @@ int32_t drm_crtc_crc_open(struct drm_crtc *crtc)
             return rc;
         }
     }
-    rc = crtc->funcs->verify_crc_source(crtc, crc->source, &values);
+    drm_crtc_crc_source(crtc, source);
+    rc = crtc->funcs->verify_crc_source(crtc, source, &values);
     if (rc != 0) {
         return rc;
     }
@@ -1132,7 +1155,9 @@ int32_t drm_crtc_crc_open(struct drm_crtc *crtc)
         return -ENOMEM;
     }
     flags = spin_lock_irqsave(&crc->lock);
-    if (crc->opened) {
+    /* A write to crc/control since the check above leaves the count of
+     * values wrong, so the open answers as if the file were in use. */
+    if (crc->opened || !same_source(crc->source, source)) {
         spin_unlock_irqrestore(&crc->lock, flags);
         kfree(entries);
         return -EBUSY;
@@ -1143,7 +1168,7 @@ int32_t drm_crtc_crc_open(struct drm_crtc *crtc)
     crc->head = crc->tail = 0;
     crc->overflow = 0;
     spin_unlock_irqrestore(&crc->lock, flags);
-    rc = crtc->funcs->set_crc_source(crtc, crc->source);
+    rc = crtc->funcs->set_crc_source(crtc, source);
     if (rc != 0) {
         flags = spin_lock_irqsave(&crc->lock);
         crc->opened = 0;

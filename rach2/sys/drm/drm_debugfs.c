@@ -172,7 +172,8 @@ static void dev_path(char *path, const struct drm_device *dev, const char *rest)
 }
 
 /** Whether the master record of `dev`'s current master has its bus name,
- * which a file under that record set with SET_VERSION. */
+ * which a file under that record set with SET_VERSION. Under
+ * `master_mutex`. */
 static int master_has_busid(const struct drm_device *dev)
 {
     return dev->master && dev->master->set_busid;
@@ -182,16 +183,20 @@ static int master_has_busid(const struct drm_device *dev)
  * master's bus name once SET_VERSION gave it, and the unique name. */
 static int32_t name_show(void *data, char *buf, uint32_t cap)
 {
-    const struct drm_device *dev = (const struct drm_device *)data;
+    struct drm_device *dev = (struct drm_device *)data;
     struct emit e;
+    int busid;
 
+    mutex_lock(&dev->master_mutex);
+    busid = master_has_busid(dev);
+    mutex_unlock(&dev->master_mutex);
     e.buf = buf;
     e.cap = cap;
     e.len = 0;
     emit_str(&e, dev->driver->ident.name);
     emit_str(&e, " dev=");
     emit_str(&e, dir_name(dev));
-    if (master_has_busid(dev)) {
+    if (busid) {
         emit_str(&e, " master=");
         emit_str(&e, dev->unique);
     }
@@ -205,7 +210,7 @@ static int32_t name_show(void *data, char *buf, uint32_t cap)
  * oldest first, with its process, node, roles, uid and magic. */
 static int32_t clients_show(void *data, char *buf, uint32_t cap)
 {
-    const struct drm_device *dev = (const struct drm_device *)data;
+    struct drm_device *dev = (struct drm_device *)data;
     const struct drm_file *f;
     struct emit e;
     uint32_t count = 0, i, k;
@@ -223,6 +228,7 @@ static int32_t clients_show(void *data, char *buf, uint32_t cap)
     emit_str(&e, " ");
     emit_pad(&e, "magic", 10);
     emit_str(&e, "\n");
+    mutex_lock(&dev->filelist_mutex);
     for (f = dev->files; f; f = f->dev_next) {
         count++;
     }
@@ -260,6 +266,7 @@ static int32_t clients_show(void *data, char *buf, uint32_t cap)
         emit_u(&e, f->magic, 10);
         emit_str(&e, "\n");
     }
+    mutex_unlock(&dev->filelist_mutex);
     return emit_end(&e);
 }
 
@@ -647,6 +654,7 @@ static int32_t crc_control_show(void *data, char *buf, uint32_t cap)
 {
     struct drm_crtc *crtc = (struct drm_crtc *)data;
     const char *const *sources;
+    char chosen[sizeof(crtc->crc.source)];
     uint32_t count = 0, values, i;
     struct emit e;
 
@@ -656,9 +664,10 @@ static int32_t crc_control_show(void *data, char *buf, uint32_t cap)
     if (!crtc->funcs || !crtc->funcs->get_crc_sources) {
         return 0;
     }
+    drm_crtc_crc_source(crtc, chosen);
     sources = crtc->funcs->get_crc_sources(crtc, &count);
     if (count == 0 || !sources) {
-        emit_str(&e, crtc->crc.source);
+        emit_str(&e, chosen);
         emit_str(&e, "*\n");
         return emit_end(&e);
     }
@@ -666,7 +675,7 @@ static int32_t crc_control_show(void *data, char *buf, uint32_t cap)
         if (crtc->funcs->verify_crc_source &&
             crtc->funcs->verify_crc_source(crtc, sources[i], &values) == 0) {
             emit_str(&e, sources[i]);
-            emit_str(&e, same(sources[i], crtc->crc.source) ? "*\n" : "\n");
+            emit_str(&e, same(sources[i], chosen) ? "*\n" : "\n");
         }
     }
     return emit_end(&e);
@@ -740,9 +749,7 @@ static int32_t crc_data_read(fd_entry_t *e, char __user *buf, uint32_t count)
 }
 
 /** crc/data's poll, Linux's crtc_crc_poll: POLLIN and POLLRDNORM while an
- * entry waits. It runs without the big lock (FILE_OPS_POLL_UNLOCKED), as
- * Linux's does, so that a reader's poll does not wait for a holder whose
- * virtual processor the host has stopped. */
+ * entry waits. */
 static short crc_data_poll(fd_entry_t *e, short events, struct wait_queue **wq)
 {
     struct drm_crtc *crtc = (struct drm_crtc *)e->priv;
@@ -766,9 +773,12 @@ static int64_t crc_data_llseek(fd_entry_t *e, int64_t offset, int whence)
     return -ESPIPE;
 }
 
+/* The entries are under the ring's lock, so no call needs the big one. */
 static const struct file_ops crc_data_ops = {
-    crc_data_read,  NULL, crc_data_poll,   NULL,
-    crc_data_close, NULL, crc_data_llseek, FILE_OPS_POLL_UNLOCKED};
+    crc_data_read,   NULL,
+    crc_data_poll,   NULL,
+    crc_data_close,  NULL,
+    crc_data_llseek, FILE_OPS_POLL_UNLOCKED | FILE_OPS_READS_UNLOCKED | FILE_OPS_ENDS_UNLOCKED};
 
 /* ------------------------------------------------------------------------
  * A connector's files, Linux's drm_debugfs_connector_add

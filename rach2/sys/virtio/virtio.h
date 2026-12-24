@@ -382,10 +382,6 @@ struct virtio_dev {
     /* The device joins a submission sent in parts (VGS_TF_PARTS), as the
      * transport and the device have agreed; set by the transport. */
     int parts;
-    /* `notify` is one register write that takes no lock and wakes no
-     * thread, so a driver may make it without the big lock; set by the
-     * transport, as virtio-pci sets it. */
-    int notify_unlocked;
     /* The indirect tables each queue set up after this has: descriptors in
      * a table, a power of two from VIRTQ_INDIRECT_LEN to VIRTQ_INDIRECT_MAX,
      * and tables, 1 to VIRTQ_INDIRECT_TABLES; 0 takes VIRTQ_INDIRECT_LEN
@@ -550,7 +546,8 @@ void virtio_backing_release(struct virtio_dev *d, struct shmem *sh);
 int virtio_dma_addr(struct virtio_dev *d, uintptr_t phys, uint64_t *addr);
 
 /** Hold the frames behind runs of the device's memory; see `map_pages`.
- * -ENODEV on a transport without it. Under the big lock; does not sleep. */
+ * -ENODEV on a transport without it. May sleep; `revoke` may run before it
+ * returns. */
 int virtio_map_pages(struct virtio_dev *d, const struct virtio_run *runs, uint32_t n,
                      void (*revoke)(void *owner), void *owner, struct virtio_map **out);
 
@@ -604,7 +601,7 @@ void virtqueue_kick(struct virtqueue *vq);
  * a `done` added, raises an interrupt of its own, with VIRTIO_F_EVENT_IDX
  * through the `used_event` the call writes first, and is left to the next
  * call, so that a device that keeps answering cannot hold the caller, and
- * the big lock, until a whole backlog is drained. Returns the count taken.
+ * the lock it has, until a whole backlog is drained. Returns the count taken.
  */
 int virtqueue_reap(struct virtqueue *vq);
 

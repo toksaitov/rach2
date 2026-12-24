@@ -13,9 +13,9 @@
 #include "../fs/sysfs.h"
 #include "../klog.h"
 #include "../lib/kerrno.h"
-#include "../lib/kirq.h"
 #include "../lib/kstring.h"
 #include "../lib/spinlock.h"
+#include "../proc/mutex.h"
 #include "../proc/process.h"
 #include "../proc/smp.h"
 #include "../proc/wait_queue.h"
@@ -33,11 +33,19 @@
 #define VTEST_BITS   32u
 
 /*
- * The one test device. `vt_lock` guards `dev`, `streaming`, `busy`, `due`
- * and `gen`; the thread fills a buffer with `busy` set, and `stream_off`
- * and an unplug wait for it to clear, so that once they return the thread
- * holds no buffer.
+ * The one test device. `vt_lock` guards `dev`, `streaming`, `busy`,
+ * `sequence`, `next_ns` and `gen`; the thread fills a buffer with `busy`
+ * set, and `stream_off` and an unplug wait for it to clear, so that once
+ * they return the thread holds no buffer. `vt_plug_lock` keeps two writes of
+ * `connected` apart, which plug and unplug the device, and the start of the
+ * thread, which the streams of two devices could ask for at once, one
+ * unplugged and one plugged in after it.
  */
+#ifdef RACH2_LOCKDEP
+static struct mutex vt_plug_lock = {0, -1, 0, {0}, LOCKDEP_MAP_STATIC("vtest_plug_lock")};
+#else
+static struct mutex vt_plug_lock = {0, -1, 0, {0}};
+#endif
 static struct spinlock vt_lock = SPINLOCK_INIT_NAMED("vtest_lock");
 static struct {
     struct v4l2_dev *dev;
@@ -224,6 +232,25 @@ static void vt_stop(void)
 
 static void vtest_main(void);
 
+/** Make the thread, once: whether it is there. */
+static int vt_thread_made(void)
+{
+    int made;
+
+    mutex_lock(&vt_plug_lock);
+    if (!vt.thread) {
+        bkl_enter();
+        vt.thread = kthread_create("kvtestd", vtest_main);
+        bkl_exit();
+        if (!vt.thread) {
+            klog(KLOG_ERR, "vtest", "kvtestd: refused: no record or stack for it");
+        }
+    }
+    made = vt.thread != NULL;
+    mutex_unlock(&vt_plug_lock);
+    return made;
+}
+
 /** Start the frames from sequence 0, a period from now, with the thread
  * made at the first start. 0, or -ENOMEM when it could not be. */
 static int vt_stream_on(void *priv)
@@ -231,11 +258,8 @@ static int vt_stream_on(void *priv)
     uint32_t flags;
 
     (void)priv;
-    if (!vt.thread) {
-        vt.thread = v4l2_kthread("kvtestd", vtest_main);
-        if (!vt.thread) {
-            return -ENOMEM;
-        }
+    if (!vt_thread_made()) {
+        return -ENOMEM;
     }
     flags = spin_lock_irqsave(&vt_lock);
     vt.sequence = 0;
@@ -296,7 +320,7 @@ static int vt_ready(void *arg)
 
 /** Produce the frame that is due, when one is: take a queued buffer, draw
  * it and hand it back, or drop the frame when none is queued; either way
- * the sequence advances. Without the big lock. */
+ * the sequence advances. */
 static void vt_frame(void)
 {
     struct v4l2_kbuf *kb = NULL;
@@ -369,7 +393,8 @@ static int vt_parent(int key)
     return vt.dir;
 }
 
-/** Plug the device in: a new video device. 0, or -ENOMEM. */
+/** Plug the device in: a new video device. 0, or -ENOMEM. Under
+ * `vt_plug_lock`. */
 static int vt_plug(void)
 {
     struct v4l2_dev *dev;
@@ -390,7 +415,7 @@ static int vt_plug(void)
 }
 
 /** Unplug the device: gone for its open files, its frames stopped, and the
- * driver's reference dropped. */
+ * driver's reference dropped. Under `vt_plug_lock`. */
 static void vt_unplug(void)
 {
     struct v4l2_dev *dev = vt.dev;
@@ -433,11 +458,13 @@ static int32_t vt_store(void *obj, int arg, const char *buf, uint32_t len)
     if (len == 0 || (len > 1 && buf[1] != '\n') || (buf[0] != '0' && buf[0] != '1')) {
         return -EINVAL;
     }
+    mutex_lock(&vt_plug_lock);
     if (buf[0] == '0') {
         vt_unplug();
     } else {
         rc = vt_plug();
     }
+    mutex_unlock(&vt_plug_lock);
     return rc < 0 ? rc : (int32_t)len;
 }
 
@@ -468,7 +495,10 @@ void vtest_init(void)
         sysfs_remove(vt.dir);
         vt.dir = 0;
     }
-    if (vt_plug() < 0) {
+    mutex_lock(&vt_plug_lock);
+    h = vt_plug();
+    mutex_unlock(&vt_plug_lock);
+    if (h < 0) {
         klog(KLOG_WARN, "vtest", "refused: no memory");
         return;
     }
