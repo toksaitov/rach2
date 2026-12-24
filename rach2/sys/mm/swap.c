@@ -1354,6 +1354,7 @@ static void writer_main(void)
     unsigned long pflags;
 
     arch_irq_enable();
+    bkl_enter();
     current_proc->reclaiming++; /* its requests may take from the reserve */
     for (;;) {
         _kicked = 0;

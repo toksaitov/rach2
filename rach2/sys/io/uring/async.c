@@ -150,12 +150,14 @@ static void pending_free_list(struct uring_pending *list)
     }
 }
 
-/** Sleep until a target wakes the worker or its oldest timeout expires. */
+/** Complete what is ready, under the big lock, then sleep until a target wakes
+ * the worker or its oldest timeout expires. */
 static void worker_main(void)
 {
     struct poll_deadline next;
     struct uring_pending *gone;
 
+    arch_irq_enable();
     bkl_enter();
     for (;;) {
         arch_atomic_xchg(&due, 0);

@@ -810,7 +810,7 @@ void AcpiOsWaitEventsComplete(void)
 }
 
 /** ACPICA's thread, kacpid: run the queue's work as it comes, holding the
- * big lock as kernel code does, and sleep when there is none in an idle
+ * big lock but while it sleeps, and sleep when there is none in an idle
  * wait, which /proc/stat does not count as blocked; a wait inside a method
  * still counts. The tick's switch waits for its sleeps and the service
  * point after each work (`osl_drain`). Its sleep ends by the tick at the
@@ -821,6 +821,7 @@ static void osl_thread(void)
     uint32_t flags;
 
     arch_irq_enable();
+    bkl_enter();
     for (;;) {
         flags = spin_lock_irqsave(&queue_lock);
         timed_new = 0;

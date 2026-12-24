@@ -492,9 +492,9 @@ static int put_due(void *arg)
 }
 
 /** End the spaces left to kmmput so far, and release the files whose last
- * reference a caller that may not sleep dropped, under the big lock, which the
- * thread began with. It is marked inside a call meanwhile, so that a disk
- * sleeps it for an answer. */
+ * reference a caller that may not sleep dropped, each of which takes the big
+ * lock where it needs it. The thread is marked inside a call meanwhile, so that
+ * a disk sleeps it for an answer. */
 static void put_pass(void)
 {
     uint32_t flags = spin_lock_irqsave(&put_lock);

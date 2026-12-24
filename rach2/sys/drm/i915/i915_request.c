@@ -452,8 +452,8 @@ static int submit_ready(void *arg)
 /**
  * The submission worker, ki915: sleep in an idle wait until a fence a request
  * waited for signals or the next heartbeat of an unparked GT is due, then give
- * the chip what is ready and beat, holding the big lock as kernel code does,
- * but for its retire passes (`retire_work`). The heartbeat is the driver's
+ * the chip what is ready and beat, holding the big lock but while it sleeps
+ * and for its retire passes (`retire_work`). The heartbeat is the driver's
  * hang detection, as Linux's heartbeat worker is (i915_hangcheck.c). Like
  * every kernel thread, it is not switched by the tick (`no_tick_switch`,
  * which `setup_process_stack` sets), so it gives way only where it sleeps and
@@ -466,6 +466,7 @@ static void submit_thread_main(void)
     struct drm_i915_private *i915;
 
     arch_irq_enable();
+    bkl_enter();
     for (;;) {
         sched_service_point();
         submit_deadline = hangcheck_deadline();

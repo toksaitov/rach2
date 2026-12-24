@@ -2952,7 +2952,7 @@ void ps2mouse_msleep(unsigned int ms)
 
 #ifndef RACH2_HOSTTEST
 /** The worker, kpsmoused: sleep until the handler asks for a reconnect or
- * a resync, then do it, holding the big lock as kernel code does; a
+ * a resync, then do it, holding the big lock but while it sleeps; a
  * reconnect first, which makes a resync due before it needless. The tick's
  * switch waits for its sleeps and the service point after each pass, which
  * the wait does not give when the next request came during the pass, as
@@ -2961,6 +2961,7 @@ void ps2mouse_msleep(unsigned int ms)
 static void psmoused(void)
 {
     arch_irq_enable();
+    bkl_enter();
     for (;;) {
         (void)wq_wait_event_idle(&reconnect_wq, wanted, NULL);
         if (reconnect_wanted & (RECONNECT_PORT | RECONNECT_GUEST)) {

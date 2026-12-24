@@ -711,12 +711,13 @@ static int feed_waiting(void *arg)
 }
 
 /** The thread watchdogd: sleep until the timer leaves a feed, then do it,
- * holding the big lock as kernel code does. The tick's switch waits for its
+ * holding the big lock but while it sleeps. The tick's switch waits for its
  * next sleep (`no_tick_switch`), so a feed runs whole under the big lock,
  * and an open never finds one half done. */
 static void itco_feeder(void)
 {
     arch_irq_enable();
+    bkl_enter();
     for (;;) {
         (void)wq_wait_event_idle(&feed_wq, feed_waiting, NULL);
         itco_feed_work(&watchdog);

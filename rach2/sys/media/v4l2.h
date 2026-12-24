@@ -150,9 +150,8 @@ struct process;
 
 /**
  * Start a kernel thread named `name` at `entry`, which never returns, as a
- * video driver's own worker; it begins holding the big lock, as kernel
- * code does. The thread, or NULL, logged, when no record or stack could be
- * had. Process context.
+ * video driver's own worker; it begins without the big lock. The thread, or
+ * NULL, logged, when no record or stack could be had. Process context.
  */
 struct process *v4l2_kthread(const char *name, void (*entry)(void));
 

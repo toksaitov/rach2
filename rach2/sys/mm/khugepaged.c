@@ -28,7 +28,7 @@ void thp_policy_changed(void)
 
 #if MMU_HUGE
 /* The number of khugepaged's pass over the spaces, never 0, which a new
- * space's `thp_pass` holds; under the big lock. */
+ * space's `thp_pass` holds. The thread's own. */
 static uint32_t _pass = 1;
 
 /* khugepaged's sleep: the policy's count when it began and the tick it
@@ -86,6 +86,8 @@ static struct mm *khugepaged_next(void)
  * khugepaged_scan_mm_slot passes over one whose lock it cannot try. It
  * gives way before each space, as Linux's loop does by cond_resched, since
  * with `scan_sleep_millisecs` 0 the thread never sleeps between two wakes.
+ * The process list's lock, a record's and the space's count and regions' lock
+ * are all it needs.
  * 1 when no huge page could be had, or 0.
  */
 static int khugepaged_wake(void)
@@ -96,15 +98,12 @@ static int khugepaged_wake(void)
 
     while (budget > 0 && !nomem) {
         sched_give_way();
-        bkl_enter();
         mm = khugepaged_next();
         if (!mm) {
             _pass = _pass % 0xFFFFFFFFu + 1u; /* 1 to 2^32 - 1: 0 is no pass */
-            bkl_exit();
             thp_note(THP_FULL_SCANS);
             break;
         }
-        bkl_exit();
         if (mmap_write_trylock(mm)) {
             done = thp_scan_mm(mm, budget, _pass, &nomem);
             mmap_unlock(mm);
@@ -113,9 +112,7 @@ static int khugepaged_wake(void)
             mm->thp_next = 0;
             done = 0;
         }
-        bkl_enter();
         mm_put(mm);
-        bkl_exit();
         budget = done >= budget ? 0 : budget - done;
     }
     return nomem;

@@ -802,7 +802,7 @@ static int composer_ready(void *arg)
 }
 
 /** The composer thread, kvkms: sleep in an idle wait until a vblank asks for a
- * frame, then compose it, holding the big lock as kernel code does but for
+ * frame, then compose it, holding the big lock but while it sleeps and for
  * the rows of the frame, which hold none (`vkms_compose`), as Linux's
  * composer holds no global lock. Like every kernel thread, it is not
  * switched by the tick (`no_tick_switch`, which `setup_process_stack` sets),
@@ -816,6 +816,7 @@ static void composer_main(void)
     struct vkms_device *v = vkms_dev;
 
     arch_irq_enable();
+    bkl_enter();
     for (;;) {
         sched_service_point();
         (void)wq_wait_event_idle(&v->composer_wait, composer_ready, v);

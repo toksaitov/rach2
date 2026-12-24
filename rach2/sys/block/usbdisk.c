@@ -41,6 +41,7 @@
 #include "../proc/mutex.h"
 #include "../proc/process.h"
 #include "../proc/sched.h"
+#include "../proc/smp.h"
 #include "../proc/wait_queue.h"
 #include "../timer.h"
 #include "../udelay.h"
@@ -457,6 +458,7 @@ static void storage_main(void)
     uint64_t deadline;
 
     arch_irq_enable();
+    bkl_enter();
     for (;;) {
         current_proc->in_syscall = 1;
         sched_mb();

@@ -20,6 +20,7 @@
 #include "lib/kirq.h"
 #include "proc/process.h"
 #include "proc/sched.h"
+#include "proc/smp.h"
 #include "proc/wait_queue.h"
 #endif
 
@@ -1450,8 +1451,8 @@ static int changed(void *arg)
 }
 
 /** The worker, kinputd: sync /sys with the devices, then sleep in an idle
- * wait until a device comes or goes, holding the big lock as kernel code
- * does. The count is read before each sync, so a change during one brings
+ * wait until a device comes or goes, holding the big lock but while it
+ * sleeps. The count is read before each sync, so a change during one brings
  * another. The tick's switch waits for its sleeps and the service point
  * after each sync, which the wait does not give when a change came during
  * the sync, as Linux's worker calls cond_resched between works
@@ -1461,6 +1462,7 @@ static void sync_thread(void)
     uint32_t seen;
 
     arch_irq_enable();
+    bkl_enter();
     for (;;) {
         seen = changes();
         evdev_sysfs_sync();
