@@ -6,10 +6,10 @@
  * The rules of mk/host-fixtures.mk extract the functions unchanged with
  * extract.c: krffs_stat_types.inc has the stat structures of
  * arch/i686/uabi.h, fs/vfs.h and syscall_fs.c, and krffs_stat_funcs.inc the
- * stat functions of syscall_fs.c, of the wide stat the part under the big
- * lock, and kfs_getattr. This file supplies the user
- * copies, a resolver backed by the KRFFS walk, and the root mount the old
- * stat asks for. It runs krffs_hosttest.c's rows first, and passes only when
+ * stat functions of syscall_fs.c, the walk that both stats share among them,
+ * and kfs_getattr. This file supplies the user copies, a walk without the big
+ * lock that leaves every path to the one under it, and a resolver backed by
+ * the KRFFS walk. It runs krffs_hosttest.c's rows first, and passes only when
  * they pass.
  */
 #define main core_main
@@ -35,19 +35,9 @@
 /* The kernel's interfaces the stat functions call, reduced to one root mount
  * whose walk is krffs_resolve. */
 static int current_proc = 1;
-struct vfs_type {
+struct vfs_mount {
     int unused;
 };
-static const struct vfs_type vfs_krffs_type;
-struct vfs_mount {
-    const struct vfs_type *type;
-};
-static struct vfs_mount root_mount = {.type = &vfs_krffs_type};
-
-static struct vfs_mount *vfs_root_mount(void)
-{
-    return &root_mount;
-}
 struct vfs_ref {
     struct vfs_mount *mnt;
     void *node;
@@ -63,10 +53,10 @@ struct vpath {
 #define AT_FDCWD (-100)
 static char path_page[4096];
 
-static int path_from_user(int dirfd, const char *in, char **out)
+/** Copy the path `in` to the one page, `*out`: 0, or -1 for a longer one. */
+static int user_text(const char *in, char **out)
 {
     unsigned n = k_strlen(in) + 1;
-    (void)dirfd;
     if (n > sizeof(path_page)) {
         return -1;
     }
@@ -76,12 +66,46 @@ static int path_from_user(int dirfd, const char *in, char **out)
 }
 static int path_names_dir(const char *raw, int len);
 
-static int path_from_user_dir(int dirfd, const char *in, char **out, int *dir)
+/** The text is canonical already; `*dir` is whether its end names a
+ * directory. */
+static int path_from_text_dir(int dirfd, char *text, char **out, int *dir)
 {
-    if (dir) {
-        *dir = path_names_dir(in, (int)k_strlen(in));
-    }
-    return path_from_user(dirfd, in, out);
+    (void)dirfd;
+    *dir = path_names_dir(text, (int)k_strlen(text));
+    *out = text;
+    return 0;
+}
+
+#define AT_SYMLINK_NOFOLLOW 0x100
+#define CALL_LOCKED         1
+
+/** The rows call without the big lock. */
+static int bkl_held(void)
+{
+    return 0;
+}
+
+/** The rows run on one thread, so the walk has nothing to lock. */
+static int vfs_names_lock(void)
+{
+    return 0;
+}
+
+/** Give back what `vfs_names_lock` took, nothing. */
+static void vfs_names_unlock(int how)
+{
+    (void)how;
+}
+
+/** Every path goes to the walk under the big lock. */
+static int32_t stat_at_unlocked(int dirfd, const char *raw, int flags, struct kstat *kst, int *root)
+{
+    (void)dirfd;
+    (void)raw;
+    (void)flags;
+    (void)kst;
+    (void)root;
+    return CALL_LOCKED;
 }
 
 static void path_buf_put(char *buf)
@@ -144,11 +168,6 @@ static void stat64_boot_times(struct kstat *s)
     (void)s;
 }
 
-static int names_tree_root(const char *p)
-{
-    return p[0] == '/' && p[1] == '\0';
-}
-
 static uint32_t uid_seen(uint32_t kid)
 {
     return kid;
@@ -174,12 +193,13 @@ int main(void)
     for (i = 0; i < 2; i++) {
         struct linux_stat old;
         struct user_stat wide;
-        struct kstat node;
+        struct kstat node, found;
         struct vfs_stat attr;
         check(do_old_stat(paths[i], &old, 1) == 0 && old.st_ino == 1 &&
                   (old.st_mode & 0170000) == S_IFDIR,
               "root old stat inode is 1");
-        check(stat64_locked(paths[i], 0, &wide, 1) == 0 && wide.st_ino == 1 && wide.__st_ino == 1,
+        check(stat64_locked(paths[i], 0, 1, &found) == 0 && stat64_put(&wide, &found) == 0 &&
+                  wide.st_ino == 1 && wide.__st_ino == 1,
               "root stat64 inode is 1");
         krffs_fill_stat64(&node, krffs_resolve(paths[i]));
         check(node.st_ino == 1, "root node stat64 inode is 1");
