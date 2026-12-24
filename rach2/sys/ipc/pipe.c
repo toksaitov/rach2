@@ -1513,9 +1513,8 @@ static void pipe_close(fd_entry_t *e)
     pipe_info_put(p);
 }
 
-/* Every operation but poll runs under the pipe's own lock without the big
- * lock; poll takes neither. A FIFO's operations but poll keep the big lock
- * (`file_ops_unlocked`). */
+/* Every operation but poll runs under the pipe's own lock, an anonymous
+ * pipe's and a FIFO's alike; poll takes none. */
 static const struct file_ops pipe_ops = {
     pipe_read,  pipe_write, pipe_poll, pipe_ioctl,
     pipe_close, NULL,       NULL,      FILE_OPS_UNLOCKED | FILE_OPS_POLL_UNLOCKED};
