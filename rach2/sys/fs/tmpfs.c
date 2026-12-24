@@ -443,13 +443,34 @@ static void secret_put(struct secret_user *u)
     kfree(u);
 }
 
+/** Free the bytes of the node `n`, which nothing reaches any more: giving way
+ * (`shmem_free_yielding`), and under the big lock, which guards the list of the
+ * tables that may go to swap, the owners of their frames and the counts of
+ * secret memory. A directory has no bytes and is on no list, so the end of a
+ * mount that has directories alone takes no big lock. */
+static void bytes_free(struct tmpfs_node *n)
+{
+    int big = !is_dir(n) && !bkl_held();
+
+    if (big) {
+        bkl_enter();
+    }
+    shmem_free_yielding(&n->data);
+    if (n->secret) {
+        secret_put(n->secret);
+    }
+    if (big) {
+        bkl_exit();
+    }
+}
+
 /**
  * Free a node that nothing holds and no name names, and let go of the hold a
  * directory has on its parent, which may free the parent in turn. A removed
  * directory some process still holds keeps its removed parent this way, so
  * its `..` stays a directory to list and to walk. The climb is a loop, since
  * a chain of removed directories may be as deep as a tree. A file's pages
- * are freed giving way every leaf (`shmem_free_yielding`): no name, hold or
+ * are freed giving way every leaf (`bytes_free`): no name, hold or
  * mapping reaches the node then, since a mapping holds its file, and the
  * parent it holds stays held until the node is gone. A type's unlink and
  * last put may sleep, as ext2's do, so every caller already lets the big
@@ -466,10 +487,7 @@ static void settle(struct tmpfs_node *n)
     while (n && n->refs == 0 && n->links == 0) {
         struct tmpfs_node *up = is_dir(n) && n->parent != n ? n->parent : NULL;
 
-        shmem_free_yielding(&n->data);
-        if (n->secret) {
-            secret_put(n->secret);
-        }
+        bytes_free(n);
         while (n->xattrs) {
             struct tmpfs_xattr *xa = n->xattrs;
 
@@ -499,10 +517,11 @@ static int same_name(const char *a, const char *b)
 
 /** Give the table of names the chains the machine's memory asks for, once, at
  * the first mount, before there is a name; it stays as it is when the heap has
- * no room for more. Under the big lock. */
+ * no room for more. The big lock has another mount wait for the first one's
+ * table, since a name on a chain of the old one would be lost. */
 static void names_init(void)
 {
-    static int done;
+    static volatile int done;
     size_t want = frame_total_count() / NAMES_FRAMES;
     uint32_t size = NAMES_LEAST;
     struct tmpfs_dirent **table;
@@ -510,15 +529,19 @@ static void names_init(void)
     if (done) {
         return;
     }
-    done = 1;
-    while (size < NAMES_MOST && size < want) {
-        size *= 2;
+    bkl_enter();
+    if (!done) {
+        while (size < NAMES_MOST && size < want) {
+            size *= 2;
+        }
+        table = size > NAMES_LEAST ? kzalloc(size * sizeof(*table)) : NULL;
+        if (table) {
+            name_table = table;
+            names_mask = size - 1u;
+        }
+        done = 1;
     }
-    table = size > NAMES_LEAST ? kzalloc(size * sizeof(*table)) : NULL;
-    if (table) {
-        name_table = table;
-        names_mask = size - 1u;
-    }
+    bkl_exit();
 }
 
 /** The hash of the name `name` in the directory `d`. */
