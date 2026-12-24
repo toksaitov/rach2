@@ -478,6 +478,11 @@ krffs_node_t *fd_root_node(const fd_entry_t *e);
  */
 int32_t cred_access_ref(const struct vfs_ref *r, int want, int use_real);
 
+/** `cred_access_ref` over the attributes `st` already read from `r`, for a
+ * caller that goes on with them, as an exec does with the set-id bits. */
+int32_t cred_access_attrs(const struct vfs_ref *r, const struct vfs_stat *st, int want,
+                          int use_real);
+
 /**
  * The permission check of the `want` bits over the KRFFS root node `node`, by
  * the real ids when `use_real` is set (`cred_access_bits`): 0, or -EACCES. The
