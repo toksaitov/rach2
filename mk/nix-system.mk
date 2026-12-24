@@ -87,7 +87,8 @@ nix-release-real-check: nix-x86_64 nix-init busybox utils rach2 $(E2FSCK_BIN) \
 # when Nix has built another generation than the one it holds, or when what
 # starts the generation or makes the disk has changed.
 ifeq ($(ARCH),x86_64)
-NIX_DISK_INPUTS = $(NIXINIT_BIN) nix/boot/mkroot.sh tests/system/systemd/mkdisk.sh
+NIX_DISK_INPUTS = $(NIXINIT_BIN) nix/boot/mkroot.sh tools/image/extprofile.sh \
+                  tests/system/systemd/mkdisk.sh
 $(NIX_CONSOLE).disk: NIX_DISK_MODULES = systemd/console.nix
 $(NIX_CONTAINERS).disk: NIX_DISK_MODULES = systemd/console.nix containers/default.nix \
     containers/fixture.nix

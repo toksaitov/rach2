@@ -27,7 +27,7 @@ The driver takes revision 0 and 1 superblocks, blocks of 1024, 2048 and 4096 byt
 * Compatible features are ignored, as Linux 6.12.115's ext2 ignores them (`fs/ext2/ext2.h:545`, `fs/ext2/super.c:933-946`), `has_journal` among them, so a journal is neither replayed nor written, except that the descriptor blocks `resize_inode` reserves must fit the volume.
 * A block size below 4096 mounts the volume read-only: `bcache_write` writes a whole 4 KiB buffer, and two dependent metadata blocks in one buffer could not be written in order.
 
-`tools/image/mkext2.sh` formats with 4 KiB blocks, 256-byte inodes, `sparse_super`, `large_file`, `extra_isize`, `filetype` and `resize_inode`, and gives every node the date of the checkout's commit as its four times. Images made before it have 128-byte inodes and no `extra_isize`, and mount as before.
+`tools/image/mkext2.sh` formats an ext2 volume with 4 KiB blocks, 256-byte inodes, `sparse_super`, `large_file`, `extra_isize`, `filetype` and `resize_inode`, and gives every node the date of the checkout's commit as its four times. Images made before it have 128-byte inodes and no `extra_isize`, and mount as before.
 
 The constructor fails with `EINVAL`, logged as `ext2: refused: WHAT`, when the magic is not `0xEF53` or the revision or sizes are not those above; the first data block is not 1 at 1 KiB blocks and 0 otherwise; a count is zero, out of range, or more than a bitmap block, the device or the groups hold; the descriptor table does not fit; a group's bitmaps or inode table lie outside it or overlap, or its free count passes its size; or the root inode is not a directory. A volume the driver mounts but does not write is logged as `ext2: mounted read-only: WHY`.
 

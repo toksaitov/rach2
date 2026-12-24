@@ -5,7 +5,9 @@
 # and the kernel mounts the os-real system, an ext2 root on the disk's third
 # partition. Build the disk first with `make os-real-grub-disk`, which names it
 # os-real-grub-with-key.disk in a tree with a recovery key; the script boots
-# whichever of the two names exists, the plain one first.
+# whichever of the two names exists, the plain one first. With ROOT_TYPE=ext3 or
+# ROOT_TYPE=ext4 in the environment it boots the disk that `make` with the same
+# word names, whose root has that type.
 #
 # -serial stdio puts the kernel's COM1 on the terminal; audio and networking
 # come from qemu_devices.sh. SSH is forwarded to host port 2222, so that
@@ -25,11 +27,13 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 NET_HOSTFWD="${NET_HOSTFWD:-hostfwd=tcp::2222-:22}"
 . "$SCRIPT_DIR/qemu_devices.sh"
 
-DISK="$BUILD_DIR/images/os-real-grub.disk"
-[ -f "$DISK" ] || DISK="$BUILD_DIR/images/os-real-grub-with-key.disk"
+TYPE_TAG=""
+[ "${ROOT_TYPE:-ext2}" = ext2 ] || TYPE_TAG="-$ROOT_TYPE"
+DISK="$BUILD_DIR/images/os-real-grub$TYPE_TAG.disk"
+[ -f "$DISK" ] || DISK="$BUILD_DIR/images/os-real-grub$TYPE_TAG-with-key.disk"
 
 if [ ! -f "$DISK" ]; then
-    echo "run: no disk image os-real-grub.disk or os-real-grub-with-key.disk in $BUILD_DIR/images; build one with 'make ${MAKE_ARCH}os-real-grub-disk'" >&2
+    echo "run: no disk image os-real-grub$TYPE_TAG.disk or os-real-grub$TYPE_TAG-with-key.disk in $BUILD_DIR/images; build one with 'make ${MAKE_ARCH}${ROOT_TYPE:+ROOT_TYPE=$ROOT_TYPE }os-real-grub-disk'" >&2
     exit 1
 fi
 

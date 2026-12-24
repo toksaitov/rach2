@@ -30,10 +30,9 @@ for path in "$@"; do
     esac
 done
 
-# The features of the ext2 volumes Rach2's driver writes, as
-# tools/image/mkext2.sh gives them.
-PROFILE=sparse_super,large_file,filetype,^dir_index,resize_inode,^ext_attr,^has_journal
-PROFILE=$PROFILE,^extent,^64bit,^flex_bg,^metadata_csum,^huge_file,^dir_nlink,extra_isize
+# shellcheck source=tools/image/extprofile.sh
+. "$repo/tools/image/extprofile.sh"
+profile=$(ext_profile ext2)
 
 work=
 trap '[ -z "$work" ] || { chmod -R u+w "$work"; rm -rf "$work"; }' EXIT
@@ -53,7 +52,8 @@ kib=$(du -sk "$work/root/nix" | cut -f1)
 kib=$((kib + kib / 4))
 [ "$kib" -ge 32768 ] || kib=32768
 rm -f "$volume"
-unshare -r mke2fs -q -F -t ext2 -b 4096 -I 256 -L "Rach2 store" -O "$PROFILE" \
+# shellcheck disable=SC2086 # the profile is several words
+unshare -r mke2fs -q -F $profile -L "Rach2 store" \
     -E root_owner=0:0 -d "$work/root/nix" "$volume" "${kib}k"
 paths=$(find "$work/root/nix/store" -mindepth 1 -maxdepth 1 ! -name .links | wc -l)
 echo "mkstore: $volume: $paths store paths"

@@ -10,7 +10,7 @@ The scripts in `rach2/` boot the kernel under QEMU: with a RAM root, with a disk
 | --- | --- |
 | `run.sh [IMAGE] [AUDIO]` | `build/rach2/kernel` by `-kernel`, with `build/images/IMAGE.krffs` as its boot module by `-initrd`. With no image the kernel has no root and halts, unless `RESCUE` asks for the debug shell or `DISK` gives it a root. |
 | `run_from_iso.sh IMAGE [AUDIO]` | `build/images/IMAGE.iso` from the CD drive, through GRUB. |
-| `run_from_disk.sh [AUDIO]` | `build/images/os-real-grub.disk`, or `os-real-grub-with-key.disk` in a tree with a recovery key, with no `-kernel`: the firmware runs the disk's boot code and GRUB's BIOS core, which loads the kernel from the boot partition. |
+| `run_from_disk.sh [AUDIO]` | `build/images/os-real-grub.disk`, `os-real-grub-ext3.disk` or `os-real-grub-ext4.disk` as `ROOT_TYPE` says, or its name with `-with-key` in a tree with a recovery key, with no `-kernel`: the firmware runs the disk's boot code and GRUB's BIOS core, which loads the kernel from the boot partition. |
 | `debug.sh [IMAGE] [AUDIO]` | `build/rach2/kernel`, with `build/images/IMAGE.krffs` by `-initrd` as `run.sh` boots it, stopped at its first instruction with a GDB server on port 1234, and GDB attached to `kernel.debug` through `.gdbinit`. With no image it adds `rach2.rescue`, so the kernel reaches the debug shell instead of halting. Run it from `rach2/`. |
 
 `AUDIO` is `speaker`, the default, `sb16` or `hda`. The host's audio backend is CoreAudio on macOS, PulseAudio on Linux when it or PipeWire's server for it is installed, DirectSound on Windows, and SDL otherwise. `grub_install.sh DIR`, run from `rach2/`, copies the i686 kernel and the os-simple image, or the image given in `RACH2_IMAGE`, into an existing GRUB directory; it writes each file whole, since some GRUB builds refuse a sparse file.
@@ -40,6 +40,7 @@ RESCUE=1 ./run.sh               # no root, the kernel debug shell
 | `DISK` | `run.sh` | none | A raw disk image, attached on the IDE bus, and `rach2.fsdisk` added to the command line. |
 | `DISKBUS` | `run.sh` | IDE | `ahci` attaches `DISK` to an ICH9 AHCI controller instead, and adds `rach2.disk=ahci`, which the kernel ignores. |
 | `DISKNOMOUNT` | `run.sh` | none | `1` attaches `DISK` without `rach2.fsdisk`, so that the kernel mounts the module and the debug shell's `disk` reads the disk. |
+| `ROOT_TYPE` | `run_from_disk.sh` | `ext2` | `ext3` or `ext4` boots the disk whose root has that type, which `make os-real-grub-disk ROOT_TYPE=ext4` makes. |
 | `RESCUE` | `run.sh`, `debug.sh` | none | `1` adds `rach2.rescue`. |
 
 ### A disk root
@@ -58,9 +59,10 @@ DISK=../build/images/os-real.disk DISKBUS=ahci ./run.sh
 ```sh
 make os-simple-iso && (cd rach2 && ./run_from_iso.sh os-simple)
 make os-real-grub-disk && (cd rach2 && ./run_from_disk.sh)
+make os-real-grub-disk ROOT_TYPE=ext4 && (cd rach2 && ROOT_TYPE=ext4 ./run_from_disk.sh)
 ```
 
-The GRUB disk has the layout an installed machine has: a GUID table with the boot partition, the recovery partition and the ext2 root ([disk(7)](../man/man7/disk.7)). Its kernels are its own, in the boot partition's slots, so a newer kernel on the host does not reach it until `make os-real-grub-disk` makes the disk again, which discards what was installed on it.
+The GRUB disk has the layout an installed machine has: a GUID table with the boot partition, the recovery partition and the root, ext2 unless `ROOT_TYPE` names another ([disk(7)](../man/man7/disk.7)). Its kernels are its own, in the boot partition's slots, so a newer kernel on the host does not reach it until `make os-real-grub-disk` makes the disk again, which discards what was installed on it.
 
 The stick image, which `make rach2-stick-image` builds, boots through the firmware with no kernel given, as a machine boots from a USB socket:
 

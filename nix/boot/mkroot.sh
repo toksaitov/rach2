@@ -4,7 +4,7 @@
 #
 # Usage: mkroot.sh NIX-INIT GENERATION OUTPUT [SIZE]
 #
-# The image is an ext2 file system with what nix-init(8) needs: itself, the
+# The image is a file system with what nix-init(8) needs: itself, the
 # file NIX-INIT, as /sbin/init; the record /etc/rach2/generation, which names
 # GENERATION, the store path of a generation's top level; and the directories
 # the kernel and nix-init mount on. NixOS's activation writes the rest at the
@@ -17,6 +17,8 @@
 # computer's own, so that an image built on a machine's GNU root, or copied to
 # a machine beside this computer, shows the time it is there. The image has it
 # as NixOS does, /etc/localtime a link to /etc/zoneinfo/ZONE.
+#
+# NIX_ROOT_TYPE is the image's type, ext2 unless it is ext3 or ext4.
 #
 # The image is the state of a machine as well as its first program, so it is
 # built once, for an installation; a switch of generations writes a record in
@@ -69,10 +71,8 @@ case $zone in
         ;;
 esac
 
-# The features of the ext2 volumes Rach2's driver writes, as
-# tools/image/mkext2.sh gives them.
-PROFILE=sparse_super,large_file,filetype,^dir_index,resize_inode,^ext_attr,^has_journal
-PROFILE=$PROFILE,^extent,^64bit,^flex_bg,^metadata_csum,^huge_file,^dir_nlink,extra_isize
+. "$(dirname "$0")/../../tools/image/extprofile.sh"
+profile=$(ext_profile "${NIX_ROOT_TYPE:-ext2}") || exit 2
 
 work=
 trap 'rm -rf ${work:+"$work"} "$out.new"' EXIT
@@ -94,7 +94,8 @@ printf '%s\n' "$generation" > "$work/root/etc/rach2/generation"
 [ -z "$zone" ] || ln -s "/etc/zoneinfo/$zone" "$work/root/etc/localtime"
 
 rm -f "$out.new"
-mke2fs -q -F -t ext2 -b 4096 -I 256 -L rach2-nixos -O "$PROFILE" -E root_owner=0:0 \
+# shellcheck disable=SC2086 # the profile is several words
+mke2fs -q -F $profile -L rach2-nixos -E root_owner=0:0 \
     -d "$work/root" "$out.new" "$size" 2> "$work/log" || {
     cat "$work/log" >&2
     exit 1
