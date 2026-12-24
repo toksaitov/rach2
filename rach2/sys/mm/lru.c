@@ -21,6 +21,7 @@
 #include "../timer.h"
 
 /* A frame's state byte: the list it is on, plus one, or 0 for none, or
+ * LRU_BATCHED while it waits in a processor's batch to join one, or
  * LRU_TAKEN while a scan holds it off every list; Linux's PG_referenced,
  * which the scan of an inactive list sets on a page it keeps; whether
  * the page is swap-backed, which the anonymous lists set and the file
@@ -28,10 +29,14 @@
  * back to a list of its kind; Linux's PG_workingset, set when the page
  * joins an active list and kept until it leaves the lists; on a frame on
  * no list, that it joins an active list with its first entry, since its
- * page came back soon after an eviction (`lru_refault`); and that a file
- * in memory holds it, so that it stays on its list when its last entry
- * goes (`lru_hold`). */
+ * page came back soon after an eviction (`lru_refault`), or was read twice
+ * while it waited in a batch; and that a file in memory holds it, so that
+ * it stays on its list when its last entry goes (`lru_hold`). Every change
+ * is an atomic step (`state_change`), and who may make it goes by what the
+ * byte says: anyone while the frame is on no list, the holder of `lru_lock`
+ * alone once it is on one or a scan's, but for the marks. */
 #define LRU_LIST_MASK  0x07u
+#define LRU_BATCHED    0x06u
 #define LRU_TAKEN      0x07u
 #define LRU_REFERENCED 0x08u
 #define LRU_ANON       0x10u
@@ -132,10 +137,31 @@ static struct lru_shadow *_shadows;
 static uint32_t _shadow_mask;
 static uint32_t _clock;
 
-/* The lists' lock: the links, the states, the lists and the events. Taken
- * last, under a chain's lock (rmap.c) or the frame allocator's lock
- * (`frame_make_anon`), and it takes no other. */
+/* The lists' lock: the links, the lists and the events, and the states of
+ * the frames on a list or a scan's. Taken last, under a batch's lock, and it
+ * takes no other. */
 static struct spinlock lru_lock = SPINLOCK_INIT_NAMED("lru_lock");
+
+/*
+ * The frames a processor mapped first that wait to join their list, Linux's
+ * struct cpu_fbatches (mm/swap.c:50) with the size of its folio_batch, so
+ * that `lru_lock` is taken once for LRU_WAITING of them, and not at all for
+ * one whose last entry goes while it waits. A slot only says where to look:
+ * a frame waits while its state says LRU_BATCHED, whichever batch names it,
+ * and a slot of a frame since gone, or on a list already, is passed over.
+ * `lock` is taken with interrupts off, under a chain's lock (rmap.c) or
+ * none, by its processor and by whoever empties the batches of all
+ * (`lru_drain`). `unmapped` is the processor's part of that event.
+ */
+#define LRU_WAITING 31u
+struct lru_batch {
+    struct spinlock lock;
+    uint32_t count;
+    uint32_t frame[LRU_WAITING];
+    uint64_t unmapped;
+    char rest[64]; /* no line of the next one's */
+};
+static struct lru_batch _batches[NR_CPUS];
 
 static uint32_t lru_shrinker_scan(struct mem_shrinker *s, struct mem_shrink_control *sc);
 
@@ -177,6 +203,7 @@ void lru_init(size_t frames)
     uint32_t state_pages = (uint32_t)((frames + PAGE_SIZE - 1) / PAGE_SIZE);
     struct lru_link *links;
     uint8_t *state;
+    int i;
 
     if (!rmap_ready() || frames / 2u > 0x7FFFFFFFu) {
         klog(KLOG_WARN, "lru", "off: no reverse map");
@@ -197,6 +224,9 @@ void lru_init(size_t frames)
     k_memset(links, 0, (size_t)link_pages * PAGE_SIZE);
     k_memset(state, 0, (size_t)state_pages * PAGE_SIZE);
     shadows_init(frames);
+    for (i = 0; i < NR_CPUS; i++) {
+        spin_lock_init(&_batches[i].lock, "lru_batch");
+    }
     _links = links;
     _frame_count = frames;
     _state = state; /* last: the hooks look at it */
@@ -211,19 +241,62 @@ static uint32_t frame_of(uintptr_t phys)
     return _state && frame > 0 && frame < _frame_count ? (uint32_t)frame : 0;
 }
 
-/** The list frame `f` is on, or -1 for none or a scan's; the lock is held. */
-static int list_of(uint32_t f)
+/** The state of frame `f`, read once. */
+static uint32_t state_of(uint32_t f)
 {
-    uint32_t s = _state[f] & LRU_LIST_MASK;
-
-    return s == 0 || s == LRU_TAKEN ? -1 : (int)s - 1;
+    return *(const volatile uint8_t *)&_state[f];
 }
 
-/** Put frame `f`, on no list, at the head of list `l`; the lock is held. */
-static void link_head(uint32_t f, int l)
+/** Make the state of frame `f` `now` if it is `was`, in one step: 1 when it
+ * was. The step is on the word the byte lies in, whose other bytes are other
+ * frames' and may change meanwhile. */
+static int state_change(uint32_t f, uint32_t was, uint32_t now)
+{
+    volatile unsigned int *word = (volatile unsigned int *)(void *)_state + f / 4u;
+    unsigned int shift = f % 4u * 8u, old;
+
+    do {
+        old = *word;
+        if ((old >> shift & 0xFFu) != was) {
+            return 0;
+        }
+    } while (arch_atomic_cmpxchg(word, old, (old & ~(0xFFu << shift)) | now << shift) != old);
+    return 1;
+}
+
+/** Whether a frame in state `s` is on a list or a scan's, so that only the
+ * holder of `lru_lock` moves it. */
+static int listed(uint32_t s)
+{
+    return (s & LRU_LIST_MASK) != 0 && (s & LRU_LIST_MASK) != LRU_BATCHED;
+}
+
+/** The list a frame in state `s` is on, or -1 for none, a batch or a
+ * scan's. */
+static int list_of(uint32_t s)
+{
+    return listed(s) && (s & LRU_LIST_MASK) != LRU_TAKEN ? (int)(s & LRU_LIST_MASK) - 1 : -1;
+}
+
+/** Put frame `f`, on no list, at the head of list `l`, with the marks `keep`
+ * of those it has and the marks `l` gives it; the lock is held. */
+static void link_head(uint32_t f, int l, uint32_t keep)
 {
     struct lru_list *list = &_lists[l];
+    uint32_t s, now;
 
+    do {
+        s = state_of(f);
+        now = (s & keep & ~LRU_LIST_MASK) | (uint32_t)(l + 1);
+        if (l == LRU_ACTIVE_ANON || l == LRU_ACTIVE_FILE) {
+            now |= LRU_WORKINGSET;
+        }
+        if (l == LRU_INACTIVE_ANON || l == LRU_ACTIVE_ANON) {
+            now |= LRU_ANON;
+        } else if (l != LRU_UNEVICTABLE) {
+            now &= ~LRU_ANON;
+        }
+    } while (!state_change(f, s, now));
     _links[f].prev = 0;
     _links[f].next = list->head;
     if (list->head) {
@@ -233,15 +306,6 @@ static void link_head(uint32_t f, int l)
     }
     list->head = f;
     list->count++;
-    _state[f] = (uint8_t)((_state[f] & ~LRU_LIST_MASK) | (uint32_t)(l + 1));
-    if (l == LRU_ACTIVE_ANON || l == LRU_ACTIVE_FILE) {
-        _state[f] |= LRU_WORKINGSET;
-    }
-    if (l == LRU_INACTIVE_ANON || l == LRU_ACTIVE_ANON) {
-        _state[f] |= LRU_ANON;
-    } else if (l != LRU_UNEVICTABLE) {
-        _state[f] &= (uint8_t)~LRU_ANON;
-    }
 }
 
 /** Take frame `f` off its list `l`, leaving its state; the lock is held. */
@@ -264,17 +328,111 @@ static void unlink(uint32_t f, int l)
     list->count--;
 }
 
-/** `lru_add` for frame `f`; the lock is held. */
-static void add_locked(uint32_t f, int list)
+/** Count `n` more of the event `*e` under the lock. */
+static void count(uint64_t *e, uint32_t n)
 {
-    if ((_state[f] & LRU_LIST_MASK) == 0) {
-        int active = (_state[f] & LRU_ACTIVATE) != 0;
+    uint32_t flags = spin_lock_irqsave(&lru_lock);
 
-        _state[f] &= (uint8_t)(LRU_WORKINGSET | LRU_HELD);
-        if (list == RMAP_ANON) {
-            link_head(f, active ? LRU_ACTIVE_ANON : LRU_INACTIVE_ANON);
+    *e += n;
+    spin_unlock_irqrestore(&lru_lock, flags);
+}
+
+/** The list a frame of the kind `anon` joins, active or not. */
+static int list_for(int anon, int active)
+{
+    return anon ? (active ? LRU_ACTIVE_ANON : LRU_INACTIVE_ANON)
+                : (active ? LRU_ACTIVE_FILE : LRU_INACTIVE_FILE);
+}
+
+/** Put the frames that wait in the batch `b`, whose lock is held, on their
+ * lists, under one hold of `lru_lock`, and leave it empty. The step that
+ * claims a frame for its list is `state_change`'s, since its last entry may
+ * go meanwhile (`lru_leave`), which takes it out of the batch without the
+ * lock. */
+static void batch_settle(struct lru_batch *b)
+{
+    uint32_t i, f, s;
+    int l;
+
+    spin_lock(&lru_lock);
+    for (i = 0; i < b->count; i++) {
+        f = b->frame[i];
+        do {
+            s = state_of(f);
+            l = list_for((s & LRU_ANON) != 0, (s & LRU_ACTIVATE) != 0);
+        } while ((s & LRU_LIST_MASK) == LRU_BATCHED &&
+                 !state_change(f, s, (s & ~(LRU_LIST_MASK | LRU_ACTIVATE)) | (uint32_t)(l + 1)));
+        if ((s & LRU_LIST_MASK) == LRU_BATCHED) {
+            link_head(f, l, ~0u);
+        }
+    }
+    spin_unlock(&lru_lock);
+    b->count = 0;
+}
+
+/**
+ * Have frame `f` wait in the batch `b`, the running processor's, whose lock
+ * is held, with the marks `set`; nothing when it is on a list or waits
+ * already. A frame found on a list may be about to leave it: an unmap that
+ * took its last entry looks at the frame's chain once more under `lru_lock`
+ * (`lru_del_run`), and the caller has put a new entry on the chain before,
+ * so once this has had the lock the unmap either has taken the frame off, and
+ * it joins again, or finds it mapped and leaves it. A frame that a file in
+ * memory holds stays listed and needs no lock.
+ */
+static void batch_add(struct lru_batch *b, uint32_t f, uint32_t set)
+{
+    uint32_t s;
+
+    for (;;) {
+        s = state_of(f);
+        if ((s & LRU_LIST_MASK) == 0) {
+            if (state_change(
+                    f, s, (s & (LRU_WORKINGSET | LRU_HELD | LRU_ACTIVATE)) | set | LRU_BATCHED)) {
+                break;
+            }
+        } else if (!listed(s) || (s & LRU_HELD)) {
+            return;
         } else {
-            link_head(f, active ? LRU_ACTIVE_FILE : LRU_INACTIVE_FILE);
+            spin_lock(&lru_lock);
+            s = state_of(f);
+            spin_unlock(&lru_lock);
+            if (listed(s)) {
+                return;
+            }
+        }
+    }
+    if (b->count == LRU_WAITING) {
+        batch_settle(b);
+    }
+    b->frame[b->count++] = f;
+}
+
+/** Take the slot of frame `f` out of the batch `b`, whose lock is held, when
+ * it has one. */
+static void batch_forget(struct lru_batch *b, uint32_t f)
+{
+    uint32_t i;
+
+    for (i = b->count; i-- > 0;) {
+        if (b->frame[i] == f) {
+            b->frame[i] = b->frame[--b->count];
+            return;
+        }
+    }
+}
+
+void lru_drain(void)
+{
+    uint32_t c, flags;
+
+    for (c = 0; c < NR_CPUS; c++) {
+        struct lru_batch *b = &_batches[c];
+
+        if (*(const volatile uint32_t *)&b->count != 0) {
+            flags = spin_lock_irqsave(&b->lock);
+            batch_settle(b);
+            spin_unlock_irqrestore(&b->lock, flags);
         }
     }
 }
@@ -287,127 +445,184 @@ void lru_add(uintptr_t phys, int list)
 void lru_add_run(const uintptr_t *phys, uint32_t n, int list)
 {
     uint32_t i, f, flags;
+    struct lru_batch *b;
+
+    if (n == 0) {
+        return;
+    }
+    flags = kirq_save();
+    b = &_batches[arch_cpu_id()];
+    spin_lock(&b->lock);
+    for (i = 0; i < n; i++) {
+        f = frame_of(phys[i]);
+        if (f) {
+            batch_add(b, f, list == RMAP_ANON ? LRU_ANON : 0);
+        }
+    }
+    spin_unlock(&b->lock);
+    kirq_restore(flags);
+}
+
+int lru_leave(uintptr_t phys)
+{
+    uint32_t f = frame_of(phys), flags, s;
+    struct lru_batch *b;
+
+    if (!f) {
+        return 0;
+    }
+    flags = kirq_save();
+    b = &_batches[arch_cpu_id()];
+    spin_lock(&b->lock);
+    b->unmapped++;
+    do {
+        s = state_of(f);
+    } while (s != 0 && !(s & LRU_HELD) && !listed(s) && !state_change(f, s, 0));
+    if ((s & LRU_LIST_MASK) == LRU_BATCHED && !(s & LRU_HELD)) {
+        batch_forget(b, f);
+    }
+    spin_unlock(&b->lock);
+    kirq_restore(flags);
+    return listed(s) && !(s & LRU_HELD);
+}
+
+void lru_del_run(const uintptr_t *phys, uint32_t n)
+{
+    uint32_t i, f, s, flags;
 
     if (n == 0) {
         return;
     }
     flags = spin_lock_irqsave(&lru_lock);
     for (i = 0; i < n; i++) {
-        f = frame_of(phys[i]);
-        if (f) {
-            add_locked(f, list);
-        }
+        f = (uint32_t)(phys[i] / PAGE_SIZE);
+        do {
+            s = state_of(f);
+            if (!listed(s) || (s & LRU_HELD) || rmap_mapped(phys[i])) {
+                break;
+            }
+            if (state_change(f, s, 0)) {
+                if (list_of(s) >= 0) {
+                    unlink(f, list_of(s));
+                }
+                break;
+            }
+        } while (1);
     }
-    spin_unlock_irqrestore(&lru_lock, flags);
-}
-
-void lru_del(uintptr_t phys)
-{
-    uint32_t f = frame_of(phys), flags;
-    int l;
-
-    if (!f) {
-        return;
-    }
-    flags = spin_lock_irqsave(&lru_lock);
-    _events.unmapped++;
-    if (_state[f] & LRU_HELD) {
-        spin_unlock_irqrestore(&lru_lock, flags); /* a file in memory keeps it listed */
-        return;
-    }
-    l = list_of(f);
-    if (l >= 0) {
-        unlink(f, l);
-    }
-    _state[f] = 0; /* a scan's frame too: its put back finds it gone */
     spin_unlock_irqrestore(&lru_lock, flags);
 }
 
 void lru_hold(uintptr_t phys)
 {
-    uint32_t f = frame_of(phys), flags;
+    uint32_t f = frame_of(phys), flags, s;
+    struct lru_batch *b;
 
     if (!f) {
         return;
     }
-    flags = spin_lock_irqsave(&lru_lock);
-    _state[f] |= LRU_HELD;
-    if ((_state[f] & LRU_LIST_MASK) == 0) {
-        int active = (_state[f] & LRU_ACTIVATE) != 0;
-
-        _state[f] &= (uint8_t)(LRU_WORKINGSET | LRU_HELD);
-        link_head(f, active ? LRU_ACTIVE_ANON : LRU_INACTIVE_ANON);
+    for (;;) {
+        s = state_of(f);
+        if ((s & LRU_LIST_MASK) == 0) { /* its next look finds the mark */
+            flags = kirq_save();
+            b = &_batches[arch_cpu_id()];
+            spin_lock(&b->lock);
+            batch_add(b, f, LRU_ANON | LRU_HELD);
+            spin_unlock(&b->lock);
+            kirq_restore(flags);
+        } else if ((s & LRU_HELD) || state_change(f, s, s | LRU_HELD)) {
+            return;
+        }
     }
-    spin_unlock_irqrestore(&lru_lock, flags);
 }
 
 void lru_unhold(uintptr_t phys)
 {
-    uint32_t f = frame_of(phys), flags;
+    uint32_t f = frame_of(phys), s;
 
     if (!f) {
         return;
     }
-    flags = spin_lock_irqsave(&lru_lock);
-    _state[f] &= (uint8_t)~LRU_HELD;
-    spin_unlock_irqrestore(&lru_lock, flags);
-    if (rmap_mapcount(phys) == 0) {
-        lru_del(phys);
-    }
+    do {
+        s = state_of(f);
+    } while ((s & LRU_HELD) && !state_change(f, s, s & ~LRU_HELD));
+    rmap_unlist(phys);
 }
 
 void lru_mark_accessed(uintptr_t phys)
 {
-    uint32_t f = frame_of(phys), flags;
+    uint32_t f = frame_of(phys), flags, s;
     int l;
 
     if (!f) {
         return;
     }
+    do {
+        s = state_of(f);
+        if ((s & LRU_LIST_MASK) == 0 || (s & LRU_LIST_MASK) == LRU_TAKEN) {
+            return;
+        }
+    } while (!(s & LRU_REFERENCED) && !state_change(f, s, s | LRU_REFERENCED));
+    l = list_of(s);
+    if (!(s & LRU_REFERENCED) || l == LRU_ACTIVE_ANON || l == LRU_ACTIVE_FILE ||
+        l == LRU_UNEVICTABLE) {
+        return;
+    }
+    if (l < 0) { /* in a batch: it joins the active list from there */
+        if (!(s & LRU_ACTIVATE) &&
+            state_change(f, s, (s & ~LRU_REFERENCED) | LRU_ACTIVATE | LRU_WORKINGSET)) {
+            count(&_events.activate, 1);
+        }
+        return;
+    }
     flags = spin_lock_irqsave(&lru_lock);
-    l = list_of(f);
-    if ((l == LRU_INACTIVE_ANON || l == LRU_INACTIVE_FILE) && (_state[f] & LRU_REFERENCED)) {
+    s = state_of(f);
+    l = list_of(s);
+    if ((l == LRU_INACTIVE_ANON || l == LRU_INACTIVE_FILE) && (s & LRU_REFERENCED)) {
         unlink(f, l);
-        _state[f] &= (uint8_t)~LRU_REFERENCED;
-        link_head(f, l == LRU_INACTIVE_ANON ? LRU_ACTIVE_ANON : LRU_ACTIVE_FILE);
+        link_head(f, list_for(l == LRU_INACTIVE_ANON, 1), ~LRU_REFERENCED);
         _events.activate++;
-    } else if (l >= 0) {
-        _state[f] |= LRU_REFERENCED;
     }
     spin_unlock_irqrestore(&lru_lock, flags);
 }
 
 void lru_freed(uintptr_t phys)
 {
-    uint32_t f = frame_of(phys), flags;
+    uint32_t f = frame_of(phys), s;
 
-    if (!f || _state[f] == 0) {
+    if (!f) {
         return;
     }
-    flags = spin_lock_irqsave(&lru_lock);
-    if ((_state[f] & LRU_LIST_MASK) == 0) {
-        _state[f] = 0;
-    }
-    spin_unlock_irqrestore(&lru_lock, flags);
+    do {
+        s = state_of(f);
+    } while (s != 0 && (s & LRU_LIST_MASK) == 0 && !state_change(f, s, 0));
 }
 
 void lru_make_anon(uintptr_t phys)
 {
-    uint32_t f = frame_of(phys), flags;
+    uint32_t f = frame_of(phys), flags, s;
     int l;
 
     if (!f) {
         return;
     }
-    flags = spin_lock_irqsave(&lru_lock);
-    l = list_of(f);
-    if (l == LRU_INACTIVE_FILE || l == LRU_ACTIVE_FILE) {
-        unlink(f, l);
-        link_head(f, l == LRU_ACTIVE_FILE ? LRU_ACTIVE_ANON : LRU_INACTIVE_ANON);
-    } else if (_state[f] != 0) {
-        _state[f] |= LRU_ANON; /* a scan's, or unevictable: its kind for later */
-    }
-    spin_unlock_irqrestore(&lru_lock, flags);
+    do {
+        s = state_of(f);
+        l = list_of(s);
+        if (s == 0 || (s & LRU_ANON)) {
+            return;
+        }
+        if (l == LRU_INACTIVE_FILE || l == LRU_ACTIVE_FILE) {
+            flags = spin_lock_irqsave(&lru_lock);
+            s = state_of(f);
+            l = list_of(s);
+            if (l == LRU_INACTIVE_FILE || l == LRU_ACTIVE_FILE) {
+                unlink(f, l);
+                link_head(f, list_for(1, l == LRU_ACTIVE_FILE), ~0u);
+            }
+            spin_unlock_irqrestore(&lru_lock, flags);
+            s = 0xFFFFFFFFu; /* no state: look again */
+        }
+    } while (s > 0xFFu || !state_change(f, s, s | LRU_ANON));
 }
 
 void lru_set_anon_reclaim(int (*reclaim)(uintptr_t phys, int *freed))
@@ -444,20 +659,10 @@ static struct lru_shadow *shadow_slot(uint32_t a, uint32_t b, uint32_t *key)
 
 uint32_t lru_shadow_bits(uintptr_t phys)
 {
-    uint32_t f = frame_of(phys), flags, bits = 0;
+    uint32_t f = frame_of(phys), s = f ? state_of(f) : 0;
 
-    if (!f) {
-        return 0;
-    }
-    flags = spin_lock_irqsave(&lru_lock);
-    if (_state[f] & LRU_ANON) {
-        bits |= LRU_SHADOW_ANON;
-    }
-    if (_state[f] & LRU_WORKINGSET) {
-        bits |= LRU_SHADOW_WORKINGSET;
-    }
-    spin_unlock_irqrestore(&lru_lock, flags);
-    return bits;
+    return ((s & LRU_ANON) ? LRU_SHADOW_ANON : 0u) |
+           ((s & LRU_WORKINGSET) ? LRU_SHADOW_WORKINGSET : 0u);
 }
 
 void lru_remember(uint32_t a, uint32_t b, uint32_t bits)
@@ -567,6 +772,27 @@ int lru_refault_recent(uint32_t a, uint32_t b)
     return recent;
 }
 
+/** Have frame `f`, whose page came back soon after an eviction, join an
+ * active list: with its first entry, from its batch, or now when it is on an
+ * inactive one. The lock is held, so that no batch is settled meanwhile. */
+static void activate_locked(uint32_t f)
+{
+    uint32_t s;
+    int l;
+
+    do {
+        s = state_of(f);
+        if (listed(s)) {
+            l = list_of(s);
+            if (l == LRU_INACTIVE_ANON || l == LRU_INACTIVE_FILE) {
+                unlink(f, l);
+                link_head(f, list_for(l == LRU_INACTIVE_ANON, 1), ~0u);
+            }
+            return;
+        }
+    } while (!state_change(f, s, s | LRU_ACTIVATE | LRU_WORKINGSET));
+}
+
 int lru_refault(uint32_t a, uint32_t b, uintptr_t phys)
 {
     struct lru_shadow *e;
@@ -606,14 +832,8 @@ int lru_refault(uint32_t a, uint32_t b, uintptr_t phys)
             }
             note_cost(!anon, 1, 0);
         }
-        if (f && (_state[f] & LRU_LIST_MASK) == 0) {
-            _state[f] = (uint8_t)(LRU_ACTIVATE | LRU_WORKINGSET);
-        } else if (f && list_of(f) == LRU_INACTIVE_ANON) {
-            unlink(f, LRU_INACTIVE_ANON);
-            link_head(f, LRU_ACTIVE_ANON);
-        } else if (f && list_of(f) == LRU_INACTIVE_FILE) {
-            unlink(f, LRU_INACTIVE_FILE);
-            link_head(f, LRU_ACTIVE_FILE);
+        if (f) {
+            activate_locked(f);
         }
     }
     spin_unlock_irqrestore(&lru_lock, flags);
@@ -642,12 +862,14 @@ void lru_refault_run(uint32_t a, uint32_t first, uint32_t which, const uintptr_t
 static uint32_t take_tail(int l, int *referenced)
 {
     uint32_t flags = spin_lock_irqsave(&lru_lock);
-    uint32_t f = _lists[l].tail;
+    uint32_t f = _lists[l].tail, s;
 
     if (f) {
         unlink(f, l);
-        *referenced = (_state[f] & LRU_REFERENCED) != 0;
-        _state[f] = (uint8_t)(LRU_TAKEN | (_state[f] & (LRU_ANON | LRU_WORKINGSET | LRU_HELD)));
+        do {
+            s = state_of(f);
+        } while (!state_change(f, s, LRU_TAKEN | (s & (LRU_ANON | LRU_WORKINGSET | LRU_HELD))));
+        *referenced = (s & LRU_REFERENCED) != 0;
     }
     spin_unlock_irqrestore(&lru_lock, flags);
     return f;
@@ -657,41 +879,36 @@ static uint32_t take_tail(int l, int *referenced)
  * Put frame `f`, which `take_tail` took, where `to` says, on the list of its
  * kind, which may have become anonymous meanwhile (`lru_make_anon`), with
  * the referenced mark when `referenced`; nothing when its last entry went
- * meanwhile (`lru_del`), and a frame since mapped again is on a list
- * already.
+ * meanwhile (`lru_del_run`), and a frame since mapped again is on a list or
+ * in a batch already. A frame that is GONE but was mapped again before the
+ * unmap that emptied its chain had the lock is still the scan's, and joins
+ * its inactive list.
  */
 static void put_back(uint32_t f, int to, int referenced)
 {
-    uint32_t flags = spin_lock_irqsave(&lru_lock);
-    int anon = (_state[f] & LRU_ANON) != 0;
+    uint32_t flags = spin_lock_irqsave(&lru_lock), s, s_new;
     int l;
 
-    if ((_state[f] & LRU_LIST_MASK) == LRU_TAKEN && to != GONE) {
-        if (to == TO_LOCKED) {
-            l = LRU_UNEVICTABLE;
-            _events.culled++;
-        } else if (to == TO_ACTIVE) {
-            l = anon ? LRU_ACTIVE_ANON : LRU_ACTIVE_FILE;
-        } else {
-            l = anon ? LRU_INACTIVE_ANON : LRU_INACTIVE_FILE;
-        }
-        _state[f] &= (uint8_t)(LRU_ANON | LRU_WORKINGSET | LRU_HELD);
-        link_head(f, l);
-        if (referenced) {
-            _state[f] |= LRU_REFERENCED;
-        }
-    } else if ((_state[f] & LRU_LIST_MASK) == LRU_TAKEN) {
-        _state[f] = 0;
+    if (to == GONE && rmap_mapped((uintptr_t)f * PAGE_SIZE)) {
+        to = TO_INACTIVE;
     }
-    spin_unlock_irqrestore(&lru_lock, flags);
-}
-
-/** Count `n` more of the event `*e` under the lock. */
-static void count(uint64_t *e, uint32_t n)
-{
-    uint32_t flags = spin_lock_irqsave(&lru_lock);
-
-    *e += n;
+    do {
+        s = state_of(f);
+        if ((s & LRU_LIST_MASK) != LRU_TAKEN) {
+            spin_unlock_irqrestore(&lru_lock, flags);
+            return;
+        }
+        l = to == TO_LOCKED ? LRU_UNEVICTABLE : list_for((s & LRU_ANON) != 0, to == TO_ACTIVE);
+        s_new = to == GONE ? 0
+                           : (s & (LRU_ANON | LRU_WORKINGSET | LRU_HELD)) | (uint32_t)(l + 1) |
+                                 (referenced ? LRU_REFERENCED : 0u);
+    } while (!state_change(f, s, s_new));
+    if (to != GONE) {
+        link_head(f, l, ~0u);
+    }
+    if (to == TO_LOCKED) {
+        _events.culled++;
+    }
     spin_unlock_irqrestore(&lru_lock, flags);
 }
 
@@ -1041,7 +1258,7 @@ static void rescue(void)
         uint32_t f = _lists[LRU_UNEVICTABLE].tail;
 
         unlink(f, LRU_UNEVICTABLE);
-        link_head(f, (_state[f] & LRU_ANON) ? LRU_INACTIVE_ANON : LRU_INACTIVE_FILE);
+        link_head(f, list_for((state_of(f) & LRU_ANON) != 0, 0), ~0u);
     }
     _events.rescued += i;
     spin_unlock_irqrestore(&lru_lock, flags);
@@ -1102,6 +1319,7 @@ uint32_t lru_shrink(uint32_t want, uint32_t file, uint32_t scan, int give_way, u
         return 0;
     }
     bkl_assert_held();
+    lru_drain();
     flags = spin_lock_irqsave(&lru_lock);
     for (l = 0; l < LRU_LISTS; l++) {
         c.left[l] = _lists[l].count;
@@ -1124,6 +1342,7 @@ uint32_t lru_shrink(uint32_t want, uint32_t file, uint32_t scan, int give_way, u
     }
     if (freed < want && !mem_reclaim_due()) {
         rescue();
+        (void)rmap_drain();
     }
     freed += batch_end(&c.batch);
     *scanned += file_seen + anon_seen;
@@ -1180,6 +1399,7 @@ uint32_t lru_file_share(size_t caches, int equal, size_t *lists)
     }
     free_frames = frame_free_count();
     high = mem_wmark_high();
+    lru_drain();
     flags = spin_lock_irqsave(&lru_lock);
     _cache_pages = caches;
     for (l = 0; l < LRU_LISTS; l++) {
@@ -1232,10 +1452,23 @@ uint32_t lru_file_share(size_t caches, int equal, size_t *lists)
 
 void lru_counts(struct lru_counts *c)
 {
-    uint32_t flags = spin_lock_irqsave(&lru_lock);
+    uint64_t unmapped = 0;
+    uint32_t flags, i;
     int l;
 
+    for (i = 0; i < NR_CPUS; i++) {
+        struct lru_batch *b = &_batches[i];
+
+        if (*(const volatile uint32_t *)&b->count != 0 || b->unmapped != 0) {
+            flags = spin_lock_irqsave(&b->lock);
+            batch_settle(b);
+            unmapped += b->unmapped;
+            spin_unlock_irqrestore(&b->lock, flags);
+        }
+    }
+    flags = spin_lock_irqsave(&lru_lock);
     *c = _events;
+    c->unmapped = unmapped;
     for (l = 0; l < LRU_LISTS; l++) {
         c->pages[l] = _lists[l].count;
     }
