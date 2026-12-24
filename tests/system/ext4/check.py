@@ -24,7 +24,8 @@ finds each of the faults that journal.py and cuts.py can build in: the log of
 the load that forces a fault must pass without it and fail with it; or
 rach2-FS-fails-KIND, in which the disk fails one request of that kind of disk.py's
 under a writer, who must be told, must write nothing in place from then on and
-must keep each file it had synced; or rach2-FS-mounts, in which it fails one request
+must keep each file it had synced, and without its -KIND stands for them all;
+or rach2-FS-mounts, in which it fails one request
 after the other of the mounts of a volume that was cut, and of their ends; or
 FS-turns, FS being ext2 too, in which Linux and Rach2 write one volume TURNS
 times each, one after the other: each checks what is there before it changes
@@ -468,8 +469,11 @@ def names():
 
 
 def members(name):
-    """The cases that `name` stands for: itself, or itself on ext3 and on
-    ext4; none for a name that is no case's."""
+    """The cases that `name` stands for: itself, itself on ext3 and on ext4, or
+    for rach2-FS-fails that case of each kind; none for a name that is no
+    case's."""
+    if name.endswith("-fails"):
+        return [n for n in names() if n.startswith(name + "-")]
     ours = "rach2-" if name.startswith("rach2-") else ""
     both = ["%s%s-%s" % (ours, fs, name[len(ours):]) for fs in ("ext3", "ext4")]
     return [n for n in ([name] if name in names() else both) if n in names()]
