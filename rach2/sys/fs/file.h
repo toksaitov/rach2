@@ -147,6 +147,13 @@ int file_seek_unlocked(const fd_entry_t *e);
  * node's retained inode and offset need no lock for an ioctl. */
 int file_ioctl_unlocked(const fd_entry_t *e);
 
+/** Whether `entry` is a file or a directory, /proc's, /sys's and /dev's
+ * directories among them, whose type has no request of its own, and `request`
+ * none of those `fs_flags_ioctl` and `fs_clone_ioctl` may answer, so that
+ * ioctl(2) is -ENOTTY by the entry alone, as a program that asks each file
+ * whether it is a terminal is told. */
+int fs_ioctl_none(const fd_entry_t *entry, uint32_t request);
+
 /** Whether descriptor `e` names a regular file or a directory of a type
  * that sets `reads_unlocked`, whose reads, listings and attributes run
  * without the big lock (vfs.h). */
