@@ -1,8 +1,8 @@
 """syncgate.py: hold an unmount while sync(2) or a power off comes, for ../mounts.md.
 
-Run it at the top of a clean checkout, build the kernel, and take the edit out
-again with `git checkout rach2`. No branch takes it. The words on the kernel's
-line hold the first unmount for half a second:
+Run it at the top of a clean checkout of 5c358cd65 or later, build the kernel,
+and take the edit out again with `git checkout rach2`. No branch takes it. The
+words on the kernel's line hold the first unmount for half a second:
 
     race.decide   once it lets nobody enter and before it looks whether the
                   mount stays
@@ -74,30 +74,22 @@ void gate_cut(void)
 int vfs_enter(struct vfs_mount *mnt)
 {
 '''),
-('''        arch_atomic_xchg(draining, 0);
-        if (drained(m)) {
-''', '''        arch_atomic_xchg(draining, 0);
-        (void)gate_hold(m, "race.decide", "race.hold");
-        if (drained(m)) {
+('''    on = spread ? vfs_copies_shut(m) : NULL;
+''', '''    on = spread ? vfs_copies_shut(m) : NULL;
+    (void)gate_hold(m, "race.decide", "race.hold");
 '''),
-('''    unmount_drained(m);
-    busy = vfs_umount_busy(m, spread);
-    if (!busy) {
-        unmount_hide(m, spread);
-    }
-    stays = busy || vfs_mount_refs(m) > 0;
-''', '''    unmount_drained(m);
-    if (m->dev && !m->bind_of && kcmdline_has("race.hold")) {
+('''    return vfs_umount_busy(m, spread);
+}
+''', '''    if (m->dev && !m->bind_of && kcmdline_has("race.hold")) {
+        int busy;
+
         vfs_mount_get(m);
-    }
-    busy = vfs_umount_busy(m, spread);
-    if (!busy) {
-        unmount_hide(m, spread);
-    }
-    stays = busy || vfs_mount_refs(m) > 0;
-    if (m->dev && !m->bind_of && kcmdline_has("race.hold")) {
+        busy = vfs_umount_busy(m, spread);
         (void)vfs_mount_put(m);
+        return busy;
     }
+    return vfs_umount_busy(m, spread);
+}
 '''),
 ('''    if (!type_unlocked(m->type)) {
         /* The pages in memory''', '''    (void)gate_hold(m, "race.write", "race.write");

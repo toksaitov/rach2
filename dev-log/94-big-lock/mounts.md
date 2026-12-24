@@ -156,6 +156,21 @@ Loop d found this one as the reader of the two repairs above, and repaired it in
 
 Loop d's own program met it on the sixteenth as well: 5 of 526 unmounts in two runs, and 87 lost paths of 970,174.
 
+**The same with a copy in another namespace.** The manager saw by reading that this repair did not reach a mount that a bind or a copy keeps: such a mount left the view at once, with no wait. On the LENOVO that is the usual case, since its mounts are shared and several services have a namespace of their own that receives from them. 5c358cd65, by loop d, has every unmount but a permanent mount's wait for the operations, on the copies that go with it as well. While it decides, in one hold of the tree lock, nobody enters a copy (`shut`), whose state does not change. A walk that found the mount before it left the view looks once more after it has entered. An operation on a copy, or on a mount with no device that has one, is waited for two seconds at most, and then the answer is `EBUSY`, as Linux's is at once.
+
+Loop d's program, two seconds a row: three processes open the root of a disk's volume while a fourth unmounts it and mounts it again, and a fifth has the namespace that receives. Each cell has the unmounts that answered 0 and those of them after which the volume was still in use. The first two columns are loop d's runs on x86-64, one guest at a time; the others ran three guests side by side.
+
+| Who uses the volume | Sixteenth | 4df834386 | 5c358cd65, x86-64 | i686 | Lock checker's |
+|---|---:|---:|---:|---:|---:|
+| no copy | 334, 9 | 319, 0 | 29, 0 | 54, 0 | 32, 0 |
+| a copy, users on the mount in view | 359, 141 | 369, 192 | 60, 0 | 58, 0 | 26, 0 |
+| a copy, users on the copy | 348, 240 | 377, 215 | 56, 0 | 27, 0 | 38, 0 |
+| a copy, users on both | 354, 235 | 369, 253 | 22, 0 | 52, 0 | 46, 0 |
+
+`opened.c`, `undecided.c` and `syncgate.c` gave what they gave before, on 5c358cd65.
+
+**What is left, by reading.** An unmount of a volume with copies opens the mount again once it is out of view, and the reaper then ends the copies and the volume. A `sync` or the flusher that enters in between is waited for one second, after which `umount` answers 0 while the volume is still written. Two unmounts at the same moment, of a mount and of its copy, decide apart from each other. A mount made on a peer of a mount that drains does not reach that one if it then stays.
+
 ## The checks
 
 * [stress.c](mounts/stress.c), 10 s on four processors: four sandboxes being made, with and without new UTS, IPC, network and PID namespaces, beside walks, mounts at one place, renames above a mount, `setns` into namespaces that end, readers of their tables and a volume's mounts. Once each on the fourteenth, the new x86-64 kernel, the lock checker's and i686: no wrong answer, the table at the end as at the start, no stop, no report of the lock checker.

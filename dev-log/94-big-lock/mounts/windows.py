@@ -16,7 +16,7 @@ there out:
                              and the reference to it
     race.decide              between the moment an unmount lets nobody enter and
                              its look whether the last operation has ended; for
-                             undecided.c, on a kernel before or after e05b1320c
+                             undecided.c, before e05b1320c or after
 
 The first window waits for the unmount itself, 2 ms at most: until it has begun
 at `walk_grab`, and until the tmpfs has ended at `covering_enter`. The others
@@ -68,8 +68,14 @@ void race_hit(const char *what, int n)
 int walk_gate_armed(void)
 ''')])
 V = 'rach2/sys/fs/vfs.c'
+# From 5c358cd65 on, an unmount decides in `unmount_shut` and a walk looks twice.
+later = 'vfs_copies_shut' in open(V).read()
 sub(V, [
 ('#include "walkseq.h"\n', '#include "walkseq.h"\n#include "../udelay.h"\n'),
+('''    on = spread ? vfs_copies_shut(m) : NULL;
+''', '''    on = spread ? vfs_copies_shut(m) : NULL;
+    race_window("race.decide");
+''') if later else
 ('''        arch_atomic_xchg(draining, 0);
         if (drained(m)) {
 ''', '''        arch_atomic_xchg(draining, 0);
@@ -78,9 +84,9 @@ sub(V, [
 '''),
 ('''    *m = mount_covering(mnt, node);
     rc = *m ? vfs_enter(*m) : 0;
-    rcu_read_unlock();''', '''    *m = mount_covering(mnt, node);
+''', '''    *m = mount_covering(mnt, node);
     rc = *m ? race_enter(*m, 0) : 0;
-    rcu_read_unlock();'''),
+'''),
 ('/** The mount covering `node` of `mnt` (`mount_covering`), entered, into `*m`,', '''/* The walks that came to an entry in `covering_enter` and in `walk_grab`, those
  * for which the unmount had begun by then, those of them that were refused, and
  * those that went on. */
