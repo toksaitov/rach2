@@ -249,15 +249,15 @@ static int word_is(const char *s, uint32_t len, const char *w)
  * on, on-digital or off sets what the connector is forced to, and a change,
  * or detect, probes it again under the commit lock, so that its status and
  * modes, and the driver's `force` hook, follow at once; a change is told as
- * a hotplug. -EINVAL for any other word, or -EINTR for a signal while the
- * lock is taken.
+ * a hotplug. -EINVAL for any other word, or -ENODEV once the device is
+ * unplugged, since the unplug may hold the lock while it waits for this
+ * write to end.
  */
 static int32_t store_connector_status(void *obj, int arg, const char *buf, uint32_t len)
 {
     struct drm_connector *c = (struct drm_connector *)obj;
     struct drm_device *dev = c->dev;
     int force, old;
-    int32_t rc;
 
     (void)arg;
     if (word_is(buf, len, "detect")) {
@@ -271,9 +271,8 @@ static int32_t store_connector_status(void *obj, int arg, const char *buf, uint3
     } else {
         return -EINVAL;
     }
-    rc = drm_modeset_lock(dev);
-    if (rc != 0) {
-        return rc;
+    if (drm_modeset_lock_plugged(dev) != 0) {
+        return -ENODEV;
     }
     old = c->force;
     c->force = force;
@@ -477,7 +476,8 @@ int32_t drm_sysfs_register(struct drm_device *dev)
 static int32_t connector_add(struct drm_connector *connector)
 {
     static const struct sysfs_attr attrs[] = {
-        {"status", 0644u | SYSFS_SHOW_FREE, show_connector, store_connector_status},
+        {"status", 0644u | SYSFS_SHOW_FREE | SYSFS_STORE_FREE, show_connector,
+         store_connector_status},
         {"enabled", 0444u | SYSFS_SHOW_FREE, show_connector, NULL},
         {"dpms", 0444u | SYSFS_SHOW_FREE, show_connector, NULL},
         {"modes", 0444u | SYSFS_SHOW_FREE, show_connector, NULL},
