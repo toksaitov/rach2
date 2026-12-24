@@ -47,10 +47,11 @@ No operation on a file in memory takes the big lock: `vfs_tmpfs_type` sets `file
 | Data | Lock | Linux's |
 |---|---|---|
 | a directory's names, and with them that a removed directory gets none | the directory's `lock` | the directory's `i_rwsem` |
-| a file's size, seals, inode flags, extended attributes and `linkable` | the file's `lock` | its `i_rwsem`, and `info->lock` for the flags |
+| a file's size, seals, inode flags and `linkable`, and a change of its extended attributes and ACLs | the file's `lock` | its `i_rwsem`, and `info->lock` for the flags |
 | the order of a file's writes, truncations and `fallocate`s, across a fault of the writer | the file's `write_lock` | its `i_rwsem` |
 | a node's links, its parent, and its first and last hold | the mount's `walk` | `d_lock`, `i_lock` and `rename_lock` |
 | the mode, the owners, the access ACL and the times | the node's `attrs`, and the sequence `moves` | `i_rwsem`, RCU, and a word each for the times |
+| the list of the extended attributes with their values, and the ACLs, for a reader and for the step that changes them | the node's `attrs` | the rwlock of `simple_xattrs`, and RCU for an ACL |
 | the chains of the table of names | `table_lock` for a writer, RCU for a walk | a dentry hash chain's bit lock, RCU |
 | the pages, the size against a fault, the mappings that may write | the lock of `struct shmem` ([memory](../mm/Readme.md)) | `i_pages`, the folio's lock, `i_mmap_writable` |
 | the mount's count of pages | one atomic step | a `percpu_counter` |
@@ -64,7 +65,7 @@ A write runs under the file's two locks and so brings in no page of the caller's
 
 `tmpfs_open` answers `ENXIO` for a device node, since `open(2)` opens the `/dev` device with the node's number before it calls the type. `tmpfs_dir_entry` gives the VFS the directory and the name of a directory, for the report of its open to inotify, from the tree itself. `fsync`, `sync` and the first half of an unmount do nothing and succeed; the unmount then frees the tree in a loop over the parent links (`free_tree`), not by recursion, since a tree may be as deep as a path is long and the kernel stack is 16 KiB. A mount of a tmpfs and its unmount run without the big lock, which they take only to size the table of names, at the first mount (`names_init`).
 
-The big lock is still taken around these files by calls that take it for every file: `copy_file_range`, `msync`, the calls of extended attributes, a `mknod` of a device, `linkat` with `AT_SYMLINK_FOLLOW`, a walk through a link of `/proc/PID/fd`, and an open with `O_DIRECT`.
+The big lock is still taken around these files by calls that take it for every file: `copy_file_range`, `msync`, a `mknod` of a device, `linkat` with `AT_SYMLINK_FOLLOW`, a walk through a link of `/proc/PID/fd`, and an open with `O_DIRECT`.
 
 ### The kernel's two mounts
 
