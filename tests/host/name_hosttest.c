@@ -23,7 +23,7 @@
  * refuses only the walk that has read that count; and that a type without
  * `hold` and `put` gets no record. Others keep a record in each of more
  * directories than the kernel has lists, and check that a rename, a
- * replacement, an exchange, an unlink and a moved node change the records of
+ * replacement, an exchange and an unlink change the records of
  * their own entries and no other; that an exchange keeps the two entries apart
  * when their directories share a list; and that every record of an entry open
  * many times moves, with one hold for each on its new directory and none left
@@ -275,12 +275,7 @@ static void list_rows(void)
     vfs_name_unlink(&held_mnt, dirs[2000], "f");
     CHECK(vfs_name_deleted(kept[9]) && !vfs_name_deleted(kept[7]) && !vfs_name_deleted(twin));
 
-    /* A directory's node that moved takes its records along. */
-    vfs_name_repoint(&held_mnt, dirs[9], &dir_node);
-    CHECK(in_dir(kept[7], &dir_node) && in_dir(twin, &dir_node));
     vfs_name_unlink(&held_mnt, dirs[9], "f");
-    CHECK(!vfs_name_deleted(kept[7]));
-    vfs_name_unlink(&held_mnt, &dir_node, "f");
     CHECK(vfs_name_deleted(kept[7]) && vfs_name_deleted(twin));
     vfs_name_put(twin);
     vfs_name_put(victim);

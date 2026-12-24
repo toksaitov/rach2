@@ -437,7 +437,6 @@ tests/host/libtsm_probes_hosttest.c:on_draw params 10 the parameters are those o
 tests/host/libtsm_width_hosttest.c:draw_cell params 10 the parameters are those of libtsm's tsm_screen_draw_cb, which the library calls
 
 tests/host/lock_hosttest.c:as params 7 the parameters are the arguments of one call the test makes, passed through
-tests/host/lock_hosttest.c:as_on params 8 the parameters are the arguments of one call the test makes, passed through
 
 tests/host/mbinfo_hosttest.c:row_framebuffers complexity 31 a test's rows, each a case, read as one table
 tests/host/mbinfo_hosttest.c:row_framebuffers lines 143 a test's rows, each a case, read as one table

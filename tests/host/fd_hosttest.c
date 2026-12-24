@@ -16,12 +16,8 @@
  * host-cflags: -pthread
  *
  * The heap counts the allocations live in `allocations`; a row that sets
- * `fail_after` to N lets N more succeed and fails every one after. The
- * namespace lock of the model completes a pending move of a node, as a
- * writer that held the lock would, when a description's owner takes it. A
- * handle read before that wait would still name the old node, though
- * `fd_ofd_repoint` has updated the description. The row of the status flags
- * runs two host threads on one description at once.
+ * `fail_after` to N lets N more succeed and fails every one after. The row of
+ * the status flags runs two host threads on one description at once.
  *
  * The atomic exchanges are the test's, over the compiler's builtins, so
  * that the rows of a lookup or a call's end racing another sharer's close,
@@ -102,14 +98,11 @@ uint32_t rtc_step_count(void)
     return 1u;
 }
 
-const struct vfs_type vfs_krffs_type = {0, 0, 0, 0, 0};
-static const struct vfs_type other_type = {0, 0, 0, 0, 0};
 static const struct vfs_type plain_type = {0, 0, 0, 0, 0};
 static const struct vfs_type unlocked_type = {
     .name = "unlocked", .reads_unlocked = 1, .ends_unlocked = 1};
 static struct open_file *reader;
-static int old_node, new_node;
-static int pending, depth, waits, fails;
+static int waits, fails;
 static int fail_after = -1;
 static int allocations;
 
@@ -475,15 +468,14 @@ void wait_queue_init(wait_queue_t *wq)
 }
 
 /**
- * The wait for a busy description: check that it starts busy with no
- * namespace lock held, end the other operation that holds it, as that
- * operation would while the caller sleeps, and count the wait. Returns 0.
+ * The wait for a busy description: check that it starts busy, end the other
+ * operation that holds it, as that operation would while the caller sleeps, and
+ * count the wait. Returns 0.
  */
 int wq_wait_event_nointr(wait_queue_t *wq, wq_cond_fn cond, void *arg)
 {
     (void)wq;
     check(!cond(arg), "description wait starts busy");
-    check(depth == 0, "the description wait holds no namespace lock");
     ((struct open_file *)arg)->busy = 0;
     check(cond(arg), "description wait ends idle");
     waits++;
@@ -525,33 +517,6 @@ void wq_wake_free(wait_queue_t *wq)
     (void)wq;
 }
 
-/**
- * Take the namespace lock, counted in `depth`. A move of the node that is
- * pending is completed first with `fd_ofd_repoint`, as another writer that
- * held the lock would complete it, and counted as a wait.
- */
-void vfs_ns_lock(struct vfs_mount *mnt)
-{
-    if (pending) {
-        check(reader->busy, "the description lock precedes the namespace lock");
-        fd_ofd_repoint(mnt, &old_node, &new_node);
-        pending = 0;
-        waits++;
-    }
-    depth++;
-}
-
-/** Check release order at the outer namespace lock. */
-void vfs_ns_unlock(struct vfs_mount *mnt)
-{
-    (void)mnt;
-    check(depth > 0, "namespace unlock is balanced");
-    if (depth == 1) {
-        check(reader->busy, "the namespace lock is let go before the description lock");
-    }
-    depth--;
-}
-
 /** Not reached: no description here has a detached tree of mounts. */
 void vfs_tree_closed(struct mntns *ns)
 {
@@ -564,17 +529,6 @@ void vfs_desc_close(struct vfs_mount *mnt, void *node, void *handle)
     (void)mnt;
     (void)node;
     (void)handle;
-}
-
-/** An operation of the root's adapter, which takes `handle` by value and
- *  the namespace lock again, recursively: the handle and the description's
- *  node must both be the node after its move. */
-static void operation(struct vfs_mount *mnt, void *handle)
-{
-    vfs_ns_lock(mnt);
-    check(handle == &new_node, "operation receives relocated handle");
-    check(reader->vnode == &new_node, "relocation updates held node");
-    vfs_ns_unlock(mnt);
 }
 
 /** The allocations live beside the ended description fd.c keeps for the
@@ -1842,39 +1796,6 @@ static void allocation_errors(void)
 }
 
 /**
- * Every description of a node holds it, one whose release is under way only
- * while another reference keeps it, and a description of another node or
- * one released holds nothing.
- */
-static void description_holders(void)
-{
-    struct vfs_mount mnt = {0};
-    struct open_file *a = fd_ofd_new();
-    struct open_file *b = fd_ofd_new();
-    struct open_file *other = fd_ofd_new();
-    int node, elsewhere;
-
-    check(a && b && other, "three descriptions");
-    if (!a || !b || !other) {
-        return;
-    }
-    mnt.type = &plain_type;
-    a->vmnt = b->vmnt = other->vmnt = &mnt;
-    a->vnode = b->vnode = &node;
-    other->vnode = &elsewhere;
-    check(fd_ofd_holders(&mnt, &node, NULL) == 2, "every description of the node holds it");
-    check(fd_ofd_holders(&mnt, &node, a) == 1, "a description that is going does not");
-    fd_ofd_ref(a);
-    check(fd_ofd_holders(&mnt, &node, a) == 2, "one that another reference keeps does");
-    fd_ofd_unref(a);
-    fd_ofd_unref(a);
-    fd_ofd_unref(b);
-    fd_ofd_unref(other);
-    check(fd_ofd_holders(&mnt, &node, NULL) == 0 && allocations_held() == 0,
-          "released descriptions hold nothing");
-}
-
-/**
  * The last end of a description on a type that reads without the big lock
  * takes the lock for inotify only when a watch may want its close: not for a
  * watch on another file system, as Linux's fsnotify_sb_has_watchers asks of
@@ -1983,21 +1904,9 @@ void up_read(struct rwsem *s)
 }
 
 /**
- * Run the rows of the functions above, then those of the description lock
- * and the namespace lock on one description:
- *
- * - on the KRFFS root's type the description lock comes first, as Linux's
- *   f_pos_lock comes before i_rwsem, and the namespace lock after it
- *   completes a pending move, which updates the description's node and
- *   handle, so an operation that reads the handle after the locks gets the
- *   moved node; the namespace lock is let go before the description lock;
- * - a description another operation holds is waited for with no namespace
- *   lock held, and a wake follows its release;
- * - on another type whose descriptions take the namespace lock, a move
- *   updates the node and leaves the handle, an open record of the type's
- *   own;
- * - a type that needs no serialising takes no namespace lock, and a
- *   description with no mount takes only its own lock.
+ * Run the rows of the functions above, then those of the description lock on
+ * one description: a description another operation holds is waited for, a wake
+ * follows its release, and a description takes its own lock alone.
  *
  * Returns 0 when every check passed and 1 otherwise.
  */
@@ -2015,7 +1924,6 @@ int main(void)
     table_copies();
     table_takes_socket();
     allocation_errors();
-    description_holders();
     description_watch();
     shared_closes();
     lookup_races_close();
@@ -2035,38 +1943,16 @@ int main(void)
         return 1;
     }
     reader = fd_slot(&table, fd)->ofd;
-    mnt.type = &vfs_krffs_type;
+    mnt.type = &plain_type;
     reader->vmnt = &mnt;
-    reader->vnode = &old_node;
-    reader->fhandle = &old_node;
-    pending = 1;
-    fd_ofd_lock(reader);
-    operation(reader->vmnt, reader->fhandle);
-    fd_ofd_unlock(reader);
-    check(waits == 1 && !pending && depth == 0, "relocation wait completed");
-
     reader->busy = 1;
     fd_ofd_lock(reader);
     fd_ofd_unlock(reader);
-    check(waits == 2 && depth == 0, "shared description wait completed");
-
-    mnt.type = &other_type;
-    reader->vnode = &old_node;
-    reader->fhandle = &old_node;
-    fd_ofd_repoint(&mnt, &old_node, &new_node);
-    check(reader->vnode == &new_node && reader->fhandle == &old_node,
-          "mounted open handle remains stable during node relocation");
-    fd_ofd_lock(reader);
-    check(depth == 1, "other mounted types take the namespace lock after the description lock");
-    fd_ofd_unlock(reader);
-    mnt.type = &plain_type;
-    fd_ofd_lock(reader);
-    check(depth == 0, "a file system that needs no serialising takes no namespace lock");
-    fd_ofd_unlock(reader);
+    check(waits == 1 && !reader->busy, "shared description wait completed");
     reader->vmnt = 0;
     fd_ofd_lock(reader);
     fd_ofd_unlock(reader);
-    check(depth == 0 && !reader->busy, "raw description lock is balanced");
+    check(waits == 1 && !reader->busy, "raw description lock is balanced");
     fd_free(&table, fd);
     fd_table_free(&table);
     if (!fails) {
