@@ -221,6 +221,7 @@ static void i915_unplug(struct drm_device *dev)
 
     intel_audio_deinit(i915);
     i915_rpm_unplug(i915);
+    i915_requests_leave(i915);
     taken = i915_gem_lock(i915);
 
     i915_handoff_unbound(i915);

@@ -516,8 +516,11 @@ struct i915_ppgtt {
  * (i915_hangcheck.c). `error` is the state
  * captured at the first hang, kept until it is cleared (i915_gpu_error.c).
  * `submit_next` links the devices whose requests may wait for fences, for
- * the submission worker, and `submit_listed` says the device is on that
- * list. `ppgtt` is the aliasing PPGTT, made with the rings.
+ * the submission worker, `submit_listed` says the device is on that list,
+ * and `submit_gone` that it left it for good; the three are `submit_lock`'s.
+ * `submit_held` counts the resets that hold the engines' submissions back,
+ * under the GEM lock (`i915_submit_hold`). `ppgtt` is the aliasing PPGTT,
+ * made with the rings.
  * `init_ticks` is the tick at which the GT was made, from which the
  * error state counts its uptime; `awake_ticks` counts the ticks the GT
  * was awake before its last park, and `unpark_ticks` is the tick of its
@@ -551,6 +554,8 @@ struct i915_gt {
     uint64_t retire_next;
     struct i915_gpu_error *error;
     uint8_t submit_listed;
+    uint8_t submit_gone;
+    volatile uint32_t submit_held;
     struct drm_i915_private *submit_next;
     struct i915_ppgtt ppgtt;
     uint64_t init_ticks;
@@ -4710,6 +4715,21 @@ void i915_gt_retire_requests(struct drm_i915_private *i915);
  * all retire, and the GT's own states, scratch page and default state go.
  * Before the rings stop. */
 void i915_requests_unplug(struct drm_i915_private *i915);
+
+/** Take the device off the submission worker's list for good and wait until
+ * the worker has left it, so that its record, registers and engines may go.
+ * Before `i915_requests_unplug`, and without the GEM lock, which the worker's
+ * visit may wait for. May sleep. */
+void i915_requests_leave(struct drm_i915_private *i915);
+
+/** Hold back every submission to the device's engines while a reset reads
+ * what the chip was given and starts the rings again, as Linux's reset_prepare
+ * stops an engine's submission: on return none is under way. Holds nest. The
+ * caller has the GEM lock. */
+void i915_submit_hold(struct drm_i915_private *i915);
+
+/** End a hold; the last one has the worker submit what became ready. */
+void i915_submit_release(struct drm_i915_private *i915);
 
 /** Set the error `err` on the request's fence unless it has signalled or
  * holds a fatal error already, as Linux's i915_request_set_error_once. */
