@@ -1479,12 +1479,6 @@ void paging_zap_spaces(struct vm_spaces *s, const void *obj, uint32_t pgoff, uin
     }
 }
 
-/** The spaces that map an object, as the core's (drm_gem.c). */
-struct vm_spaces *drm_gem_object_spaces(void *obj)
-{
-    return &((struct drm_gem_object *)obj)->spaces;
-}
-
 /** The core's zap of an object's mappings and its importers': the model
  * has no mappings of a process. */
 void drm_gem_object_zap(struct drm_gem_object *obj)
