@@ -40,6 +40,7 @@
 #include "../../lib/refcount.h"
 #include "../../mm/kheap.h"
 #include "../../pci.h"
+#include "../../proc/mutex.h"
 #include "../../proc/percpu.h"
 #include "../../proc/wait_queue.h"
 #include "../../timer.h"
@@ -817,16 +818,36 @@ void netdev_name_copy(const struct netdev *nd, char out[NETDEV_NAME_SIZE])
     net_unlock(flags);
 }
 
-struct netdev *netdev_seen_get(int n)
+int netdev_seen_hold(struct netdev *all[NETDEV_SLOTS])
 {
     uint32_t flags = net_enter();
-    struct netdev *nd = netdev_seen_at(n);
+    int n;
 
-    if (nd) {
-        netdev_hold(nd);
+    for (n = 0; n < NETDEV_SLOTS && (all[n] = netdev_seen_at(n)) != 0; n++) {
+        netdev_hold(all[n]);
     }
     net_unlock(flags);
-    return nd;
+    return n;
+}
+
+/* Held by the one reader of a card's own counts (`netdev_counters`). */
+#ifdef RACH2_LOCKDEP
+static struct mutex counters_lock = {0, -1, 0, {0}, LOCKDEP_MAP_STATIC("netdev_counters")};
+#else
+static struct mutex counters_lock = {0, -1, 0, {0}};
+#endif
+
+void netdev_counters(const struct netdev *nd, struct netdev_counters *out)
+{
+    k_memset(out, 0, sizeof(*out));
+    if (!nd->ops->counters) {
+        return;
+    }
+    mutex_lock(&counters_lock);
+    if (!nd->ops->counters(nd->dev, out)) {
+        k_memset(out, 0, sizeof(*out));
+    }
+    mutex_unlock(&counters_lock);
 }
 
 struct netdev *netdev_index_get(int index)
@@ -935,7 +956,7 @@ static void strip(struct netdev *nd)
     arp_forget_dev(nd);
     count = arp_snapshot(withdraw_arp, ARP_CACHE_SIZE);
     for (n = 0; n < count; ++n) {
-        if (withdraw_arp[n].iface == nd->name) {
+        if (withdraw_arp[n].ifindex == nd->index) {
             (void)arp_forget(nd, withdraw_arp[n].ip);
         }
     }

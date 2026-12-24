@@ -9002,13 +9002,11 @@ static int synth_name_at(struct vfs_mount *mnt, void *dir, const char *name, voi
 }
 
 /** The `lookup_name` of proc, `synth_name_at`, under the big lock only in a
- * directory whose names are read under it, a card of /proc/asound or an
- * interface's settings. */
+ * directory whose names are read under it, a card's of /proc/asound. */
 static int proc_lookup_name(struct vfs_mount *mnt, void *dir, const char *name, void **node)
 {
     const struct vpath *at = &((const struct synth_node *)dir)->vp;
-    int big = at->kind == VNODE_PROC_ASOUND_DIR ||
-              (at->kind == VNODE_PROC_SYS_DIR && synth_sys_of_interfaces(at->sysent));
+    int big = at->kind == VNODE_PROC_ASOUND_DIR;
     int rc;
 
     if (big) {
@@ -9025,9 +9023,8 @@ static int proc_lookup_name(struct vfs_mount *mnt, void *dir, const char *name, 
 }
 
 /** The `lookup_name` of sysfs, `synth_name_at`, with a link's text kept in its
- * node (`synth_target`), under the big lock only in a directory of the disks or
- * the interfaces. A name below a directory whose own may not be kept is not
- * kept either. */
+ * node (`synth_target`), under the big lock only in a directory of the disks. A
+ * name below a directory whose own may not be kept is not kept either. */
 static int sysfs_lookup_name(struct vfs_mount *mnt, void *dir, const char *name, void **node)
 {
     const struct synth_node *at = dir;

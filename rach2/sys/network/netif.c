@@ -761,21 +761,28 @@ static int32_t arp_ioctl(uint32_t request, uintptr_t arg)
     return rc;
 }
 
-/** Put the name and the address of the caller's interface `n` in the ifreq
- * `ifr`: 1, 0 for one with no IPv4 address, or -1 past the last. */
-static int ifconf_row(int n, uint8_t *ifr)
+/** One interface of SIOCGIFCONF's. */
+struct ifconf_row {
+    char name[NETDEV_NAME_SIZE];
+    uint32_t ip;
+};
+
+/** Copy the names and the addresses of the caller's interfaces that have an
+ * IPv4 address to `rows`, in one bracket: their number. */
+static int ifconf_rows(struct ifconf_row rows[NETDEV_SLOTS])
 {
     uint32_t flags = net_enter();
-    const struct netdev *nd = netdev_seen_at(n);
-    int rc = !nd ? -1 : nd->ip != 0;
+    const struct netdev *nd;
+    int i, n = 0;
 
-    if (rc > 0) {
-        k_memset(ifr, 0, IFREQ_LEN);
-        k_memcpy(ifr + IFREQ_NAME, nd->name, k_strlen(nd->name));
-        set_sa(ifr, nd->ip);
+    for (i = 0; n < NETDEV_SLOTS && (nd = netdev_seen_at(i)) != 0; i++) {
+        if (nd->ip != 0) {
+            k_memcpy(rows[n].name, nd->name, NETDEV_NAME_SIZE);
+            rows[n++].ip = nd->ip;
+        }
     }
     net_unlock(flags);
-    return rc;
+    return n;
 }
 
 /**
@@ -783,9 +790,7 @@ static int ifconf_row(int n, uint8_t *ifr)
  * its name and its address, in the buffer of the caller's `struct ifconf`,
  * whose length is set to the bytes filled; with no buffer, the bytes all of
  * them would take, which is how a caller sizes one. An interface the buffer
- * has no room for whole is left out, as on Linux. Each row is of one moment,
- * and an interface that comes or goes between two of them may move the rest by
- * one.
+ * has no room for whole is left out, as on Linux. The rows are of one moment.
  */
 static int32_t ifconf_ioctl(uintptr_t arg)
 {
@@ -793,24 +798,26 @@ static int32_t ifconf_ioctl(uintptr_t arg)
         int len;
         uintptr_t buf;
     } ifc; /* Linux's struct ifconf, in the processor's layout */
+    struct ifconf_row rows[NETDEV_SLOTS];
     uint8_t ifr[IFREQ_LEN];
     uint32_t len, used = 0;
     uintptr_t buf;
-    int i, rc;
+    int i, n;
 
     if (copy_from_user(&ifc, (const void __user *)arg, sizeof(ifc)) != 0) {
         return -EFAULT;
     }
     len = (uint32_t)ifc.len;
     buf = ifc.buf;
-    for (i = 0; (rc = ifconf_row(i, ifr)) >= 0; i++) {
-        if (rc == 0) {
-            continue;
-        }
+    n = ifconf_rows(rows);
+    for (i = 0; i < n; i++) {
         if (buf != 0) {
             if ((int32_t)len < 0 || used + IFREQ_LEN > len) {
                 break;
             }
+            k_memset(ifr, 0, IFREQ_LEN);
+            k_memcpy(ifr + IFREQ_NAME, rows[i].name, k_strlen(rows[i].name));
+            set_sa(ifr, rows[i].ip);
             if (copy_to_user((void __user *)(buf + used), ifr, IFREQ_LEN) != 0) {
                 return -EFAULT;
             }

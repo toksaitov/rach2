@@ -1347,7 +1347,7 @@ static void neigh_dump(struct nl_build *b, const uint8_t *req, uint32_t body)
     const uint8_t *end = ndm + body;
     uint32_t want = body >= 8 ? get32(ndm + 4) : 0;
     uint8_t family = body >= 1 ? ndm[0] : 0;
-    int k, i, m, n = netdev_seen_count();
+    int k, m;
 
     if ((family != 0 && family != AF_INET && family != AF_INET6) ||
         (body >= 11 && (ndm[10] & NTF_PROXY))) {
@@ -1366,12 +1366,9 @@ static void neigh_dump(struct nl_build *b, const uint8_t *req, uint32_t body)
     }
     m = family == AF_INET6 ? 0 : arp_snapshot(rows, ARP_CACHE_SIZE);
     for (k = 0; k < m; k++) {
-        for (i = 0; i < n; i++) {
-            const struct netdev *nd = netdev_seen_at(i);
-
-            if (nd && rows[k].iface == nd->name && (want == 0 || (uint32_t)nd->index == want)) {
-                neigh_msg(b, &rows[k], nd->index);
-            }
+        if ((want == 0 || (uint32_t)rows[k].ifindex == want) &&
+            netdev_seen_by_index(rows[k].ifindex)) {
+            neigh_msg(b, &rows[k], rows[k].ifindex);
         }
     }
     m = family == AF_INET ? 0 : nd6_snapshot(rows6, ND6_CACHE_SIZE);

@@ -113,13 +113,19 @@ struct file_ops {
 
 /*
  * The `read` operation is called without the big lock, by read, readv and
- * pread64, and `write` and `ioctl` with it: a file of /proc or /sys makes its
- * text under the lock of its own record, and takes the big lock itself for a
- * text whose data still needs it (`procfs_text_big`, procfs.c). The
- * description is held across a read that moves its offset, as for every
- * object with an offset.
+ * pread64, and `ioctl` with it: a file of /proc or /sys makes its text under
+ * the lock of its own record, and takes the big lock itself for a text whose
+ * data still needs it (`procfs_text_big`, procfs.c). The description is held
+ * across a read that moves its offset, as for every object with an offset.
  */
 #define FILE_OPS_READS_UNLOCKED 32u
+
+/*
+ * The `write` operation is called without the big lock, by write, writev and
+ * pwrite64, and takes it itself where its data needs it, as a file of
+ * /proc/sys does (`procfs_sysctl_write`).
+ */
+#define FILE_OPS_WRITES_UNLOCKED 64u
 
 /** Whether a call on `e`, and the release of its last descriptor, may run
  * without the big lock: its operations are marked FILE_OPS_UNLOCKED, it is
