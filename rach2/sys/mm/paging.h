@@ -789,10 +789,20 @@ uintptr_t alloc_frame(void);
  * above 0 gives: the physical address of the first, or 0 when no run of
  * `count` is free or under the same refusals as `alloc_frame`. The run is
  * sought in the frame table itself, so it does not depend on the order in
- * which frames were freed. Each frame is given back on its own
- * (`free_frame`). It never sleeps.
+ * which frames were freed; on x86-64 a run of two comes from the running
+ * processor's list first. Each frame is given back on its own
+ * (`free_frame`), or a run of two whole (`free_frame_pair`). It never
+ * sleeps.
  */
 uintptr_t alloc_frames(uint32_t count);
+
+#if MMU_HUGE
+/** Drop one reference of each of the two consecutive frames at `phys`, which
+ * `alloc_frames` gave as a run of two: they stay together on the running
+ * processor's list, for the next such run, when both references were the
+ * last. Any context. */
+void free_frame_pair(uintptr_t phys);
+#endif
 
 /**
  * A free frame wholly below the physical address `limit`, marked used with
