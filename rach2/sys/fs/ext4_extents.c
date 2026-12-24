@@ -679,38 +679,41 @@ static int tree_node_change(struct tree_change *c, int level)
 
     if (left == 0) {
         c->dead[c->gone++] = step->blk;
+        e->at = step[-1].at;
+        e->drop = 1;
+        e->count = 0;
+        return 0;
+    }
+    rc = tree_get(c->em, c->n, step->blk, META_CHANGE, &m);
+    if (rc != 0) {
+        return rc;
+    }
+    if (left <= step->room) {
+        tree_splice(m.data, e);
     } else {
-        rc = tree_get(c->em, c->n, step->blk, META_CHANGE, &m);
-        if (rc != 0) {
-            return rc;
+        cut = left / 2;
+        if (e->at + e->drop == step->count) {
+            cut = left - 1 < step->room ? left - 1 : step->room;
         }
-        if (left <= step->room) {
-            tree_splice(m.data, e);
-        } else {
-            cut = left / 2;
-            if (e->at + e->drop == step->count) {
-                cut = left - 1 < step->room ? left - 1 : step->room;
-            }
-            k_memcpy(c->copy, m.data, c->em->block_size);
-            tree_fill(c, m.data, 0, cut);
-        }
-        first = tree_key(m.data, 0);
-        height = tree_height(m.data);
-        tree_index_put(entry, first, step->blk);
-        rc = ext2_meta_put(&m, 1);
-        if (rc == 0 && cut < left) {
-            rc = tree_node_new(c, height, cut, left, entry + TREE_ENTRY);
-        }
-        if (rc != 0) {
-            return rc;
-        }
-        if (cut == left && first == step->first) {
-            return 1;
-        }
+        k_memcpy(c->copy, m.data, c->em->block_size);
+        tree_fill(c, m.data, 0, cut);
+    }
+    first = tree_key(m.data, 0);
+    height = tree_height(m.data);
+    tree_index_put(entry, first, step->blk);
+    rc = ext2_meta_put(&m, 1);
+    if (rc == 0 && cut < left) {
+        rc = tree_node_new(c, height, cut, left, entry + TREE_ENTRY);
+    }
+    if (rc != 0) {
+        return rc;
+    }
+    if (cut == left && first == step->first) {
+        return 1;
     }
     e->at = step[-1].at;
     e->drop = 1;
-    e->count = left == 0 ? 0 : cut < left ? 2 : 1;
+    e->count = cut < left ? 2 : 1;
     k_memcpy(e->put, entry, e->count * TREE_ENTRY);
     return 0;
 }
@@ -775,7 +778,8 @@ static int tree_change(struct tree_change *c, uint32_t hint)
         return rc;
     }
     ext2_node_blocks_add(c->n, fresh * sectors);
-    for (level = 0, rc = 0; level < c->gone; level++) {
+    rc = 0;
+    for (level = 0; level < c->gone; level++) {
         int err = ext2_block_free(c->em, c->n, c->dead[level], 1, 1);
 
         ext2_node_blocks_sub(c->n, sectors);
