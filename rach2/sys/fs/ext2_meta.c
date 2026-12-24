@@ -208,8 +208,10 @@ static int read_failed(struct ext2_mount *em, int kind, uint32_t ino, uint32_t b
 /**
  * Cache block `blk` of the volume, held, read as a block of kind `kind` of
  * inode `ino`, or of no inode at 0: the kind's rules before and after the
- * read (`read_rules`), then `volume_get`. NULL with `*rc` set: -EIO for a
- * block refused or a failed read, or -EAGAIN under a plan.
+ * read (`read_rules`), then `volume_get`. The rules judge the first of the
+ * volume's blocks in it, which is the caller's on blocks of 4 KiB; whoever has
+ * smaller ones asks `ext2_meta_get`. NULL with `*rc` set: -EIO for a block
+ * refused or a failed read, or -EAGAIN under a plan.
  */
 struct bbuf *ext2_block_get(struct ext2_mount *em, int kind, uint32_t ino, uint64_t blk, int *rc)
 {
@@ -741,7 +743,7 @@ int ext2_meta_get(struct ext2_mount *em, int kind, uint32_t ino, ext2_blk_t blk,
 {
     uint64_t off = (uint64_t)blk << em->block_shift;
     uint64_t cached = off >> BCACHE_BLOCK_SHIFT;
-    int rc = 0;
+    int read = meta_rules[kind].read, rc = 0;
 
     if (use != META_READ && !ext2_writes(em)) {
         klog(KLOG_WARN, "ext2", "write refused: the mount is read-only: block %d", (int)blk);
@@ -760,7 +762,14 @@ int ext2_meta_get(struct ext2_mount *em, int kind, uint32_t ino, ext2_blk_t blk,
     if (use == META_NEW) {
         m->b = ext2_cache_get(em, cached, em->block_size == BCACHE_BLOCK_BYTES, &rc);
     } else {
-        m->b = ext2_block_get(em, meta_rules[kind].read, ino, cached, &rc);
+        m->b = 0;
+        rc = read_before(em, read, ino, (uint32_t)blk);
+        if (rc == 0) {
+            m->b = volume_get(em, cached, &rc);
+            if (!m->b) {
+                (void)read_failed(em, read, ino, (uint32_t)blk, rc);
+            }
+        }
     }
     if (!m->b) {
         return rc;
