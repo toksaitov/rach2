@@ -305,7 +305,7 @@ struct ext2_node *ext2_node_make(struct ext2_mount *em)
  * blocks or a mark of one, or none: a caller that changed `nshared`,
  * `shared_over`, `unlisted`, `lost_list` or `tabled` calls it in the same
  * hold of `em->share_lock`. A node that is in no table is on no list, since
- * its maker may free it at once (`inode_new`). */
+ * its maker may free it at once (`new_begin`). */
 void ext2_node_relist(struct ext2_mount *em, struct ext2_node *n)
 {
     int listed = n->tabled && (n->nshared || n->shared_over || n->unlisted || n->lost_list);
