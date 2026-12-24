@@ -525,28 +525,42 @@ static int submit_ready(void *arg)
  * waited for signals or the next heartbeat of an unparked GT is due, then give
  * the chip what is ready and beat. It runs without the big lock: the list of
  * devices has `submit_lock`, a submission its engine's lock, and a retire pass
- * and a beat the GEM lock. The heartbeat is the driver's hang detection, as
- * Linux's heartbeat worker is (i915_hangcheck.c). Like every kernel thread, it
- * is not switched by the tick (`no_tick_switch`, which `setup_process_stack`
- * sets), so it gives way only where it sleeps and between passes, as a kworker
- * of Linux without full preemption gives way only between works
- * (process_one_work's cond_resched, kernel/workqueue.c:3298-3299 in 6.12.115).
+ * and a beat the GEM lock, which they only try, since a device that leaves may
+ * wait for the worker with that lock held (`i915_requests_leave`). The
+ * heartbeat is the driver's hang detection, as Linux's heartbeat worker is
+ * (i915_hangcheck.c). Like every kernel thread, it is not switched by the tick
+ * (`no_tick_switch`, which `setup_process_stack` sets), so it gives way only
+ * where it sleeps and between passes, as a kworker of Linux without full
+ * preemption gives way only between works (process_one_work's cond_resched,
+ * kernel/workqueue.c:3298-3299 in 6.12.115).
  */
 static void submit_thread_main(void)
 {
     struct drm_i915_private *i915;
+    uint64_t now;
+    int taken;
 
     arch_irq_enable();
     for (;;) {
         sched_service_point();
         submit_deadline = hangcheck_deadline();
+        /* One already past is a pass or a beat that found the GEM lock held:
+         * it is tried again at the next tick. */
+        now = rtc_ticks_now();
+        if (submit_deadline != 0 && submit_deadline <= now) {
+            submit_deadline = now + 1u;
+        }
         current_proc->wakeup_tick = submit_deadline;
         (void)wq_wait_event_idle(&submit_wait, submit_ready, 0);
         current_proc->wakeup_tick = 0;
         hangcheck_kicked = 0;
         (void)i915_submit_work();
         for (i915 = submit_step(NULL); i915; i915 = submit_step(i915)) {
-            (void)i915_hangcheck(i915);
+            if (i915->gt.hc_next != 0 && rtc_ticks_now() >= i915->gt.hc_next &&
+                i915_gem_trylock(i915, &taken)) {
+                (void)i915_hangcheck(i915);
+                i915_gem_unlock(i915, taken);
+            }
         }
     }
 }
