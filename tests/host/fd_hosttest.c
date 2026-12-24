@@ -417,11 +417,15 @@ void lock_ofd_gone(const struct open_file *ofd)
 /** The count of inotify watches, which fd.c reads at a close: none. */
 int inotify_watches;
 
-/** fd.c reports a description's close to inotify, and no row watches. */
+/* The closes fd.c has told inotify of. */
+static int closes_told;
+
+/** fd.c reports a description's close to inotify: count it. */
 void inotify_desc(struct open_file *ofd, uint32_t mask)
 {
     (void)ofd;
     (void)mask;
+    closes_told++;
 }
 
 /* The events the watches of a watched file system ask for, of any file. */
@@ -1796,11 +1800,11 @@ static void allocation_errors(void)
 }
 
 /**
- * The last end of a description on a type that reads without the big lock
- * takes the lock for inotify only when a watch may want its close: not for a
- * watch on another file system, as Linux's fsnotify_sb_has_watchers asks of
- * the file's super block (include/linux/fsnotify.h:34-37, 81), nor for one
- * on its own that asks for other events, the close of a writer among them.
+ * The last end of a description on a type that ends one without the big lock
+ * never takes it, and tells inotify of the close only when a watch may want it:
+ * not for a watch on another file system, as Linux's fsnotify_sb_has_watchers
+ * asks of the file's super block (include/linux/fsnotify.h:34-37, 81), nor for
+ * one on its own that asks for other events, the close of a writer among them.
  */
 static void description_watch(void)
 {
@@ -1808,7 +1812,7 @@ static void description_watch(void)
     struct open_file *a = fd_ofd_new();
     struct open_file *b = fd_ofd_new();
     struct open_file *c = fd_ofd_new();
-    int takes;
+    int takes, told;
 
     check(a && b && c, "three descriptions");
     if (!a || !b || !c) {
@@ -1824,15 +1828,17 @@ static void description_watch(void)
     c->vmnt = &watched;
     c->watch_flags = OFD_WATCH_OPEN | OFD_WATCH_WRITE;
     takes = big_takes;
+    told = closes_told;
     watches_want = IN_CLOSE_WRITE | IN_CLOSE_NOWRITE;
     fd_ofd_unref(a);
-    check(big_takes == takes,
-          "a description ends without the big lock while only another file system is watched");
+    check(closes_told == told,
+          "a description's end is not told while only another file system is watched");
     watches_want = IN_CLOSE_WRITE;
     fd_ofd_unref(b);
-    check(big_takes == takes, "and one no watch asks the close of");
+    check(closes_told == told, "nor one no watch asks the close of");
     fd_ofd_unref(c);
-    check(big_takes == takes + 1, "and one whose close a watch may want takes it");
+    check(closes_told == told + 1, "and one whose close a watch may want is");
+    check(big_takes == takes, "all three without the big lock");
     watches_want = 0;
     check(allocations_held() == 0, "and all three are freed");
 }
