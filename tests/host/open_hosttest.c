@@ -3627,6 +3627,22 @@ int vfs_enter_held(struct vfs_mount *mnt)
     return vfs_enter(mnt);
 }
 
+/** The same for a write of all the mount has; no unmount is in the way. */
+int vfs_enter_sync(struct vfs_mount *mnt, struct vfs_ending *end)
+{
+    end->mnt = NULL;
+    end->slot = -1;
+    return vfs_enter(mnt);
+}
+
+/** No row waits for an unmount. */
+int vfs_ending_wait(struct vfs_ending *end)
+{
+    (void)end;
+    check(0, "no unmount is waited for");
+    return 0;
+}
+
 /* The holds a pass has on the mapped files it writes back (`dshare_pass`),
  * none once the rows are done. */
 static int pass_holds;

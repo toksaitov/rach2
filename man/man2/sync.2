@@ -27,6 +27,9 @@ On a virtiofs share, which has no device, it runs the sync operation too,
 which asks the host's daemon to write its volume back; it leaves out a
 .Cm fuse
 mount, whose daemon may be any user's.
+A mount that is being unmounted is on the device at the return too: the
+call waits until the unmount has written it, and writes it itself if the
+unmount is refused.
 It then writes every dirty page of the disk-backed KRFFS window.
 The page-cache flush does nothing when KRFFS is a direct RAM module.
 .Pp

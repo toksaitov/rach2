@@ -130,6 +130,16 @@ static int flusher_due(void *arg)
     return flusher_gen != a->gen || (a->due != 0 && tick_count() >= a->due);
 }
 
+/** Write the pages that shared mappings stored to. The flusher waits for no
+ * unmount, since one may wait for memory. A mount that an unmount kept from it
+ * has its pages written by that unmount, or, if it stays, at the next turn. */
+static void mapped_pass(void)
+{
+    if (filemap_writeback_all()) {
+        mapped_wanted = 1;
+    }
+}
+
 /**
  * The flusher's loop, Linux's `wb_workfn` with `wb_check_old_data_flush`
  * and `wb_check_background_flush`: at each turn the reading of the marks,
@@ -173,13 +183,13 @@ static void flusher_main(void)
         reading_add(now, bcache_marks());
         if (mapped_wanted) {
             mapped_wanted = 0;
-            filemap_sync_all();
+            mapped_pass();
         }
         if (interval != 0 && now - last_turn >= interval) {
             last_turn = now;
             if (now - last_pages >= period) {
                 last_pages = now;
-                filemap_sync_all();
+                mapped_pass();
                 (void)pc_sync();
             }
             if (period == 0) {

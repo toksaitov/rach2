@@ -37,11 +37,13 @@ keyboard reboot is not implemented.
 Other commands are rejected.
 The three stop commands perform the kernel shutdown procedure and do
 not return.
-It first writes to their files the pages that shared mappings stored
+It first waits for an unmount of a disk that is under way, for ten seconds
+at most.
+It then writes to their files the pages that shared mappings stored
 into, as
 .Xr sync 2
 writes them; a page whose write fails is lost.
-It then writes out each writable file system on a disk, the newest mount
+Last it writes out each writable file system on a disk, the newest mount
 first and the root last, and marks it unmounted cleanly, as an unmount does;
 Linux's
 .Fn reboot

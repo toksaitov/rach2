@@ -2324,9 +2324,9 @@ struct dshare_walk {
  * `dshare_unref`, or NULL at the end. A bucket's records are in falling
  * order of their numbers, so the walk goes on from one that has left its
  * bucket since. The caller holds the big lock from here until it has entered
- * the record's mount or knows it for one that stays: a record in a bucket
- * keeps its base mount's file system in use, and an unmount decides that it
- * is not under that lock. */
+ * the record's mount or knows it for one that stays: an unmount ends the
+ * records of its mount under that lock (`filemap_unmount`) before it frees the
+ * mount. */
 static struct dshare *dshare_walk_next(struct dshare_walk *w)
 {
     struct dshare *ds = NULL;
@@ -2390,19 +2390,46 @@ void filemap_evict_unlinked(struct vfs_mount *mnt, uint64_t ino, void *node)
     dshare_unref(ds);
 }
 
-void filemap_sync_all(void)
+/** Write the marked pages of every record. One whose mount an unmount lets
+ * nobody enter is, with `wait`, looked at again once that unmount has ended,
+ * with neither the record nor any mount held meanwhile, and otherwise passed
+ * over, as it is when a SIGKILL ends the wait. Returns whether one was. */
+static int dshare_write_all(int wait)
 {
     struct dshare_walk w = DSHARE_WALK_ALL;
+    struct vfs_ending end;
     struct dshare *ds;
+    int passed = 0;
 
     bkl_assert_held();
     while ((ds = dshare_walk_next(&w)) != NULL) {
-        if (vfs_enter(ds->mnt) == 0) {
+        uint64_t made = ds->made;
+        int refused = vfs_enter_sync(ds->mnt, &end) != 0;
+
+        if (!refused) {
             (void)dshare_sync(ds, 0, 0xFFFFFFFFu, NULL, 0);
             vfs_leave(ds->mnt);
         }
         dshare_unref(ds);
+        if (refused && end.mnt) {
+            if (wait && vfs_ending_wait(&end) == 0) {
+                w.below = made + 1;
+            } else {
+                passed = 1;
+            }
+        }
     }
+    return passed;
+}
+
+void filemap_sync_all(void)
+{
+    (void)dshare_write_all(1);
+}
+
+int filemap_writeback_all(void)
+{
+    return dshare_write_all(0);
 }
 
 /**
