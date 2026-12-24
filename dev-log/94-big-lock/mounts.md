@@ -186,7 +186,7 @@ A mount on a volume that `umount2` with `MNT_DETACH` has taken from view, and th
 | 139556c83, x86-64 | lost | lost | whole |
 | 139556c83, i686 | lost | not run | not run |
 
-It is not repaired yet.
+The repair, `later/umount-wait` ee30cffc6 by loop d, is not in the eighteenth.
 
 ## Two unmounts of one disk
 
@@ -199,7 +199,27 @@ An unmount waits until the disk is written when nothing keeps it any more. The d
 | c8403d599 | lost, answer after 2.5 s | lost, 2.5 s |
 | 445258f5e | whole and clean, 3.4 s | whole and clean, 3.4 s |
 
-The wait has no limit, so [block.c](mounts/block.c) asks whether a program that sleeps for good can hold `umount2` with `MNT_DETACH`: in the open of a FIFO on the disk, in a connect to a full socket there, and in a look-up, a rename, a link and a bind mount into a FUSE mount on the disk whose server never answers. Each of the seven rows is answered within 1.01 s on 445258f5e, on x86-64, i686 and the lock checker's kernel. The second is the wait for the operations on the FUSE mount, as on the seventeenth.
+## A program that sleeps for good beside an unmount
+
+c8403d599 waits for the operations on the disk without a limit, and an operation of a program may last as long as a server that is gone: a rename from the disk into a FUSE mount whose server never answers holds the disk's mount until the program is killed. So long did `umount2` with `MNT_DETACH` wait, where the seventeenth answered after a second. `umount2` without it waited on the seventeenth as well. On Linux, by reading, each path in use is a hold on its mount: the first answers 0 at once, the second `EBUSY`.
+
+db89c1dbd, by loop d, counts the kernel's own operations apart from those of programs: the flusher's, a `sync`'s, the write of shared mappings and the put of a node that nobody names any more. Those are waited for however long the disk takes. A program's that is there still after two seconds is a user, and the answer is `EBUSY`; after `MNT_DETACH`, or when the last copy has gone, it ends the wait after a second, and the answer is 0. 61931746b takes back only the caller's own number then, since a later unmount of the same disk may have written its own meanwhile.
+
+[block.c](mounts/block.c) has fourteen rows, each with a program that sleeps for good while the disk is unmounted. On bdadfd8c1, once each on x86-64 and i686, no row waits:
+
+| The program sleeps in | `MNT_DETACH` | `umount2` |
+|---|---|---|
+| a rename into a FUSE mount elsewhere | 0 after 2.0 s | `EBUSY` after 2.0 s |
+| a rename into one on the disk | 0 after 1.0 s | `EBUSY` at once |
+| a link or a bind mount into one on the disk | 0 after 1.0 s | not run |
+| a look-up in one on the disk | 0 after 1.0 s | `EBUSY` at once |
+| the open of a FIFO on the disk | 0 at once | `EBUSY` at once |
+| a connect to a full socket there | 0 at once | not run |
+| nothing, a FUSE mount on the disk detached before | 0 at once | 0 at once |
+
+The other side of the rule was forced with loop d's program, which holds the flusher, a `sync`, or another thread's end of the disk or of its copy for 3 s, and a `sync` on a mount still in view. The guest is killed at the answer. In 20 rows and the 4 of `order.c`, plain and lazy, on x86-64 and i686, the file was whole and the volume clean.
+
+**What is left.** After such a 0 the disk ends at the next change of the mounts once the program has gone, and on Linux at the program's end; `later/umount-outlasted` has a beginning of that. A `sync` asleep in a FUSE mount whose server is gone counts as the kernel's own, so `umount2` of that mount waits for good.
 
 ## The walks by rule in the eighteenth
 
