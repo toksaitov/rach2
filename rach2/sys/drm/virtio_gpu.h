@@ -993,7 +993,9 @@ void vgpu_blob_release(struct virtio_gpu_device *vg, struct virtio_gpu_object *b
  * free unmaps nothing (drm_gem.c drm_gem_vm_open, virtgpu_vram.c:6-25).
  * The map comes off the object before the zap, which may sleep, so that no
  * fault maps from it meanwhile and no other drop frees it twice; with `zap`
- * set the caller holds a reference to `bo`, which the sleep could free. */
+ * set the caller holds a reference to `bo`, which the sleep could free. It
+ * waits for a revoke's work that runs on `bo`, so its caller holds no lock
+ * that work takes. */
 void vgpu_blob_pages_drop(struct virtio_gpu_device *vg, struct virtio_gpu_object *bo, int zap);
 /* The most bytes of the answer to an ask for a page list, MAP_BLOB or
  * VGS_CMD_BACKING, in response pages: fifteen pages and the request fit the

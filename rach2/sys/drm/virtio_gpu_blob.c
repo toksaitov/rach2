@@ -117,13 +117,12 @@ void vgpu_blob_release(struct virtio_gpu_device *vg, struct virtio_gpu_object *b
 
 /**
  * The zap a revoke queued: take every program's mapping of the blob of
- * `work` away. A driver's work, under the big lock, which its thread
- * took before the work left the queue, so the blob is not yet freed: its
- * free cancels the work under the lock first. The zap may sleep for a
- * space's regions' lock, and the blob's last reference go meanwhile; the
- * walk matches mappings by the object's address, which a new object could
- * take once the blob was freed, so the zap holds a reference to the blob,
- * as Linux's drm_gem_lru_scan holds one across its unlocked body
+ * `work` away. A driver's work, for which the blob's free waits
+ * (`vgpu_blob_pages_drop`), so the blob is here when it starts. The zap may
+ * sleep for a space's regions' lock, and the blob's last reference go
+ * meanwhile; the walk matches mappings by the object's address, which a new
+ * object could take once the blob was freed, so the zap holds a reference to
+ * the blob, as Linux's drm_gem_lru_scan holds one across its unlocked body
  * (drivers/gpu/drm/drm_gem.c:1514-1527), and its put may free the blob. A
  * blob at count 0 has no mapping left, since each held a reference, and
  * its free is under way: it is passed over.
@@ -153,7 +152,7 @@ static void revoked_zap(struct drm_work *work)
  * every space's regions' lock. The transport keeps its references to the
  * frames until `vgpu_blob_pages_drop` frees the map, so a page mapped before
  * the zap, by a fault that read its frame before the revoke too, is never
- * a frame reused since. Under the big lock; does not sleep.
+ * a frame reused since. Under the transport's lock; does not sleep.
  */
 static void pages_revoked(void *owner)
 {
@@ -166,18 +165,25 @@ static void pages_revoked(void *owner)
 
 void vgpu_blob_pages_drop(struct virtio_gpu_device *vg, struct virtio_gpu_object *bo, int zap)
 {
-    struct virtio_map *map = bo->pages_map;
+    struct virtio_map *map;
+    uint32_t flags = spin_lock_irqsave(&vg->lock);
 
-    (void)drm_dev_work_cancel(&bo->revoke_zap);
+    map = bo->pages_map;
+    bo->pages_map = NULL;
+    if (map) {
+        bo->map_ok = 0;
+    }
+    spin_unlock_irqrestore(&vg->lock, flags);
     if (!map) {
         return;
     }
-    bo->pages_map = NULL;
-    bo->map_ok = 0;
     if (zap) {
         paging_zap_device(&bo->shmem.base, 0, (uint32_t)(bo->shmem.base.size >> PAGE_SHIFT));
     }
+    /* The free ends the transport's revokes, so none queues the work after
+     * the cancel. */
     virtio_map_free(vg->vdev, map);
+    (void)drm_dev_work_cancel_sync(&bo->revoke_zap);
 }
 
 /* A page list as its answers come: the runs so far, which cover the blob's
@@ -557,7 +563,7 @@ static void backing_lost(struct drm_work *work)
 /** The transport took back the frames of `owner`'s backing: queue
  * `backing_lost`, since the change notice that takes them must not sleep.
  * The object keeps its own references to the frames meanwhile. Under the
- * big lock; does not sleep. */
+ * transport's lock; does not sleep. */
 static void backing_revoked(void *owner)
 {
     struct virtio_gpu_object *bo = (struct virtio_gpu_object *)owner;
