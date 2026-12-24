@@ -54,10 +54,30 @@ struct sysfs_pci_ident;
  * under it, so it comes before an address space's `mmap_lock`, as Linux's
  * modeset locks do; nothing takes it under `mmap_lock`.
  *
+ * Four more mutexes keep what the core has beside the display, as Linux's
+ * of the same names do:
+ *   * a file's `prime_lock`, one PRIME call of a file at a time, so that two
+ *     imports of one dma-buf find one handle (drm_prime.c:299, 445). It is
+ *     taken with none of the others held;
+ *   * a device's `master_mutex` over the master role and each file's part in
+ *     it, its record, its magic, its authentication and its bus name
+ *     (drm_device.h:101, drm_auth.c). A change of the role tells the
+ *     listeners under it, so the role waits while the console commits;
+ *   * a device's `lease_mutex`, one CREATE_LEASE at a time from its check
+ *     of the objects to the lessee's place among the files, since the open
+ *     between them takes `master_mutex`, which nobody takes under
+ *     `mode_lock`;
+ *   * a device's `filelist_mutex` over its open files and their count
+ *     (drm_device.h:161). Whoever finds a file on the list holds it while
+ *     they use the file, or another lock that keeps the file. No other of
+ *     these locks is taken under it.
+ *
  * An interrupt handler takes no sleeping lock and may only signal fences,
- * count vblanks and queue events. The order, outermost first, is a
- * device's `mode_lock`, the locks of a driver's buffers (the i915 GEM lock),
- * then the spinlocks below and those a driver keeps for its own hardware.
+ * count vblanks and queue events. The order, outermost first, is a file's
+ * `prime_lock`, a device's `lease_mutex`, its `master_mutex`, its
+ * `mode_lock`, its `filelist_mutex` or the locks of a driver's buffers (the
+ * i915 GEM lock), then the spinlocks below and those a driver keeps for its
+ * own hardware.
  *
  * Spinlocks, as Linux's, keep the structures that DRM_UNLOCKED ioctls and
  * other processors reach whole without the big lock. Each is taken with
@@ -824,6 +844,10 @@ void drm_handles_fini(struct drm_handles *t);
  * lessor's lessees, from 1. The leases are under the device's `mode_lock`;
  * a revoke sets `lease_count` to 0 and leaves the array, which the lessee's
  * own calls may read without that lock, to the file's release.
+ *
+ * The members of the master role, `magic` to `set_busid` and `master_id`,
+ * change under the device's `master_mutex`, and `prime_lock` is held
+ * across each PRIME call of the file.
  */
 struct drm_file {
     struct drm_device *dev;
@@ -849,6 +873,7 @@ struct drm_file {
     uint32_t lease_count; /* how many of them it holds; 0 once revoked */
     int universal_planes, atomic, aspect_ratio, writeback_connectors, stereo_allowed,
         supports_virtualized_cursor_plane;
+    struct mutex prime_lock;     /* one PRIME call at a time */
     struct drm_handles objects;  /* buffer object handles */
     struct drm_handles syncobjs; /* syncobj handles */
     struct drm_framebuffer *fbs; /* framebuffers it made, through `file_next` */
@@ -2179,17 +2204,19 @@ void drm_edid_override_reset(struct drm_connector *connector);
  * for that function in place of its own, as a driver that stands in for
  * another chip sets it before registering (sysfs.h's
  * `sysfs_pci_virtual_add`). `master` is the file that holds the master role,
- * or NULL. `mode_lock`, the commit lock, keeps the mode state, and
- * `object_lock`, `event_lock` and `vbl_lock` keep the objects, the events
- * and the vblanks (the lock rules above).
+ * or NULL. `master_mutex` keeps the role, `filelist_mutex` the files,
+ * `mode_lock`, the commit lock, the mode state, and `object_lock`,
+ * `event_lock` and `vbl_lock` the objects, the events and the vblanks (the
+ * lock rules above). `unplugged` is set once, by an atomic exchange, and
+ * under `mode_lock` on a device with a display.
  */
 struct drm_device {
     const struct drm_driver *driver;
     uint32_t features;
     int index;
-    volatile uint32_t refs; /* changed atomically, as each object holds one */
-    int registered;
-    int unplugged;
+    volatile uint32_t refs;           /* changed atomically, as each object holds one */
+    volatile unsigned int registered; /* its nodes and entries are made */
+    volatile unsigned int unplugged;
     char unique[32];
     const pci_device_t *pci;
     const struct sysfs_pci_ident *pci_ident;
@@ -2197,14 +2224,17 @@ struct drm_device {
      * sysfs.h set by the driver, as virtio-gpu sets its virtio device's;
      * 0 for its PCI function's, or a platform device's without one. */
     int sysfs_parent;
-    struct drm_file *master;
+    struct mutex master_mutex; /* the role, and each file's part in it */
+    struct drm_file *volatile master;
     volatile uint32_t master_record; /* `master`'s `master_id`, 0 for none */
-    /* The lease whose file CREATE_LEASE is opening, under the commit lock,
-     * or NULL; `drm_node_open` gives it to the file its opener opens. */
+    uint32_t next_master_id;         /* the last master record's id */
+    struct mutex lease_mutex;        /* one CREATE_LEASE at a time */
+    struct mutex filelist_mutex;     /* the three members below */
+    /* The lease whose file CREATE_LEASE is opening, or NULL;
+     * `drm_node_open` gives it to the file its opener opens. */
     struct drm_lease_open *lease_open;
     uint32_t open_count;
     struct drm_file *files;         /* its open files, through `dev_next` */
-    uint32_t next_master_id;        /* the last master record's id */
     struct spinlock object_lock;    /* the three lists below and their objects' names */
     struct drm_gem_object *objects; /* its buffer objects, through `dev_next` */
     /* Where the driver's shrinker goes on (`drm_gem_object_resume`), not
@@ -2236,12 +2266,13 @@ struct drm_device {
 void drm_start(void);
 
 /** Fill a new device for `driver`, with one reference, the caller's, and
- * the driver's features; its spinlocks are made and every other member is
+ * the driver's features; its locks are made and every other member is
  * zero, and the driver sets `unique`, `pci` and its own before it registers.
  * Registers nothing. */
 void drm_dev_init(struct drm_device *dev, const struct drm_driver *driver);
-/** Make the spinlocks of a new file's two handle tables, a class for each,
- * as Linux's drm_gem_open and drm_syncobj_open make `table_lock` and
+/** Make a new file's `prime_lock` and the spinlocks of its two handle
+ * tables, a class for each, as Linux's drm_prime_init_file_private,
+ * drm_gem_open and drm_syncobj_open make `prime.lock`, `table_lock` and
  * `syncobj_table_lock`. */
 void drm_file_locks_init(struct drm_file *file);
 /** Register the device under the lowest free card index, with each encoder
@@ -2251,25 +2282,28 @@ void drm_file_locks_init(struct drm_file *file);
  * when the driver left `unique` empty; then make its /sys entries
  * (`drm_sysfs_register`) and tell the console (`drm_client_dev_register`).
  * 0, -ENOSPC past DRM_MAX_DEVICES, or the registry's error, with nothing
- * registered. The index stays the device's until its record is released. */
+ * registered. The index stays the device's until its record is released.
+ * The caller holds none of the device's locks. */
 int32_t drm_dev_register(struct drm_device *dev);
 /** Unplug the device: the device loss above, its /sys entries removed
  * (`drm_sysfs_unregister`). Any later ioctl of its files answers ENODEV;
- * the record stays until its last holder lets go. */
+ * the record stays until its last holder lets go. One call of several does
+ * it and the others return at once, perhaps before it is done. */
 void drm_dev_unplug(struct drm_device *dev);
 /** Zap every program's mapping of `obj` and of each import of its dma-buf
  * on any device that maps the import under its own address, as the shmem
  * helper's import does, so that the next touch of one asks for its page
  * again. i915 maps an import under its mmap-offset records, which this
- * does not reach. Under the big kernel lock; it may sleep for a space's
- * regions' lock (`paging_zap_device`), so the caller holds `obj`. */
+ * does not reach. It may sleep for a space's regions' lock
+ * (`paging_zap_device`), so the caller holds `obj`. */
 void drm_gem_object_zap(struct drm_gem_object *obj);
 /** Take and drop a reference to a device. */
 void drm_dev_get(struct drm_device *dev);
 void drm_dev_put(struct drm_device *dev);
-/** The registered device of card index `index`, or NULL; for debugfs and
- * /sys, which walk the devices by index. */
-struct drm_device *drm_dev_at(int index);
+/** The device of card index `index`, with a reference for the caller, or
+ * NULL when there is none, it is unplugged or its record is being released,
+ * as Linux's drm_minor_acquire. */
+struct drm_device *drm_dev_acquire(int index);
 
 /*
  * A listener of the master role: the console (drm_client.c), which gives
@@ -2278,31 +2312,34 @@ struct drm_device *drm_dev_at(int index);
  * the file that holds the role now or NULL when none does: SET_MASTER,
  * DROP_MASTER, the first open of a card with no master, and the release of
  * the master's file by close, exec or exit, after the file's framebuffers
- * have left the display. It runs in the caller's process context and may
- * sleep, for a commit; the role may change again meanwhile, which runs the
- * listeners again.
+ * have left the display. It runs in the caller's process context under the
+ * device's `master_mutex`, so that the calls come in the order of the
+ * changes, and may sleep.
  */
 struct drm_master_notifier {
     void (*changed)(struct drm_device *dev, struct drm_file *master);
     struct drm_master_notifier *next;
 };
 
-/** Add `n` to the listeners; it stays until removed. */
+/** Add `n` to the listeners, for good: the walks of the list take no lock,
+ * and one under way sees `n` whole or not at all. One caller at a time. */
 void drm_master_notifier_register(struct drm_master_notifier *n);
-/** Take `n` from the listeners; nothing for one not added. */
-void drm_master_notifier_unregister(struct drm_master_notifier *n);
-/** Run every listener for `dev`'s new master `master`, or NULL. */
+/** Run every listener for `dev`'s new master `master`, or NULL. Under the
+ * device's `master_mutex`. */
 void drm_master_changed(struct drm_device *dev, struct drm_file *master);
 
 /** Whether a file of `dev`'s primary node is open, which only such a file
- * can make master. Under the big lock, which keeps the list of files. */
-int drm_primary_open(const struct drm_device *dev);
+ * can make master. Takes `filelist_mutex`; another file may open right
+ * after, but none becomes master while the caller holds `master_mutex`. */
+int drm_primary_open(struct drm_device *dev);
 
 /** Release what `file` holds of the master role as its file is released:
- * its magic, and the role, which the listeners are told of. */
+ * its magic, and the role, which the listeners are told of. Takes
+ * `master_mutex`. */
 void drm_master_release(struct drm_file *file);
 /** Give `file`, just opened on a card, its master record: the role and a
- * record of its own when the device has no master, else the master's. */
+ * record of its own when the device has no master, else the master's.
+ * Under `master_mutex`. */
 void drm_master_open(struct drm_file *file);
 
 /* ------------------------------------------------------------------------
@@ -2519,15 +2556,17 @@ void drm_sysfs_lease_event(struct drm_device *dev);
  */
 
 /** Make the entries of `dev`, whose `index` is set, and send their `add`
- * uevents; called by `drm_dev_register`. 0, or -errno, with nothing left
- * made. */
+ * uevents; called by `drm_dev_register` under the big lock. 0, or -errno,
+ * with nothing left made. */
 int32_t drm_sysfs_register(struct drm_device *dev);
 /** Send the `remove` uevents of `dev` and remove its entries, and the
- * platform device's directory when its registration made it. */
+ * platform device's directory when its registration made it. Under the big
+ * lock. */
 void drm_sysfs_unregister(struct drm_device *dev);
 /** Add the entries of a connector of a registered device, by its `index`,
  * and send its `add`; `drm_sysfs_register` adds those the device has, and
- * a driver calls this for one that comes later. 0, or -errno. */
+ * a driver calls this for one that comes later. 0, or -errno. Takes the big
+ * lock, as the calls below that send an uevent do. */
 int32_t drm_sysfs_connector_add(struct drm_connector *connector);
 /** Remove a connector's entries, after its `remove`. */
 void drm_sysfs_connector_remove(struct drm_connector *connector);
@@ -2551,11 +2590,12 @@ void drm_debugfs_init(void);
  * `encoder-N/bridges` and each connector's `force` and `edid_override`, as
  * the device has them; and the links `dri/N` and `dri/(128 + N)` to it.
  * Every node holds a reference to the device, so its CRTCs and connectors
- * outlive every open of their files. Called by `drm_dev_register`; a
- * failure is logged and leaves the device without files, as debugfs never
- * fails a driver on Linux. */
+ * outlive every open of their files. Called by `drm_dev_register` under the
+ * big lock, which keeps debugfs's names; a failure is logged and leaves the
+ * device without files, as debugfs never fails a driver on Linux. */
 void drm_debugfs_register(struct drm_device *dev);
-/** Take `dev`'s files and links out of debugfs; for `drm_dev_unplug`. */
+/** Take `dev`'s files and links out of debugfs; for `drm_dev_unplug`, under
+ * the big lock. */
 void drm_debugfs_unregister(struct drm_device *dev);
 /** The path from debugfs's root of the file `name` in `dev`'s directory,
  * `dri/DIR/name`, into the `cap` bytes at `path`, cut to fit: where a
@@ -2568,14 +2608,21 @@ void drm_debugfs_path(const struct drm_device *dev, const char *name, char *path
  * The console as a DRM client, in drm_client.c
  */
 
+/* The calls below take the console's own lock, which comes after a device's
+ * `master_mutex` and before its `mode_lock`, so none is made under a
+ * `mode_lock` but `drm_client_dev_unregister` of a device that is not the
+ * console's. */
+
 /** A device registered: the console takes it if it has none, which is how
  * a native driver's device that replaced the firmware's comes to it, and
  * otherwise probes its connectors once, as Linux's fbdev client of each
  * device does. Only a device with mode setting and dumb buffers is taken
- * or probed. May sleep. */
+ * or probed. A master that came before the console gets the screen at once.
+ * May sleep. */
 void drm_client_dev_register(struct drm_device *dev);
 /** A device is going: the console leaves it, and gets the keyboard and
- * /fb back if a master of it held the screen. Does not sleep. */
+ * /fb back if a master of it held the screen. Nothing for a device it does
+ * not have. May sleep. */
 void drm_client_dev_unregister(struct drm_device *dev);
 /** `dev`'s outputs changed: while no master holds the console's device, the
  * console sets its mode again on the outputs connected now, taking the
@@ -2595,7 +2642,7 @@ void drm_client_dev_lastclose(struct drm_device *dev);
  * showed it, which its driver gives to another owner: a console still on
  * it draws nothing from now on, and /fb's native mode has no screen, until
  * a device registers, on which the console then sets its own mode. Nothing
- * for a console on a buffer of its own. Does not sleep. */
+ * for a console on a buffer of its own. May sleep. */
 void drm_client_boot_screen_gone(void);
 
 /* ------------------------------------------------------------------------

@@ -24,6 +24,7 @@
 #include "../lib/kstring.h"
 #include "../mm/kheap.h"
 #include "../mm/paging.h"
+#include "../proc/mutex.h"
 #include "../proc/process.h"
 #include "../proc/sched.h"
 #include "../proc/smp.h"
@@ -77,7 +78,7 @@
  * another of its files, as IGT's kms_flip_event_leak does, and no CRTC
  * changes under it. Taking the screen back runs in the caller's process
  * context and may sleep for the commit, and a new master may come
- * meanwhile, which `gen` tells.
+ * meanwhile, whose hand-over then waits for the console's lock.
  *
  * The return comes in two steps. At the last close of the device's primary
  * node the console lights its outputs at once on its buffer cleared to
@@ -94,6 +95,17 @@
  * of the render node neither waits for the return nor stops it, since it
  * can neither set a mode nor become master: on Linux the console comes
  * back through the virtual terminal whatever render files are open.
+ *
+ * Locking. `con_lock` keeps all of it, as Linux's drm_fb_helper has a mutex
+ * of its own. The order is a device's `master_mutex`, under which a change
+ * of the role hands the screen over, `con_lock`, the device's `mode_lock`,
+ * and then the console's own spinlock. Linux takes the first two the other
+ * way round, since its client does not hear of a new master and asks for
+ * one before each commit (drm_master_internal_acquire). The console looks
+ * for one under `mode_lock` instead: a commit it makes while the device has
+ * none comes before every commit of a master that arrives then, and the
+ * master's call returns once the console has let `con_lock` go and has
+ * handed the screen over.
  */
 
 /* The pixel format of the console's buffer, XRGB8888: red in bits 16 to
@@ -128,13 +140,20 @@ struct con_output {
  * active when the console last looked, at its probe or its placement,
  * which a blank can turn off. `on_buffer` says fbcon draws on that
  * buffer; `lost` that it did on a buffer that went, with its device or out
- * of reach, so that nothing is drawn until another buffer is set. `gen`
- * changes with every change of the master role and every device that comes
- * or goes. `shadow` is what fbcon draws on for a buffer without `vmap`,
+ * of reach, so that nothing is drawn until another buffer is set. `back_at`
+ * is the tick of the console's return that waits, 0 for none.
+ * `shadow` is what fbcon draws on for a buffer without `vmap`,
  * `shadow_bytes` long, or NULL; `next` a shadow of another size that the
  * next attach moves fbcon to, and `spare` one it left, freed once the
- * console's lock is let go.
+ * console's spinlock is let go. All of it is under `con_lock`; the worker's
+ * wait and `drm_client_can_blank` read a word of it without.
  */
+#ifdef RACH2_LOCKDEP
+static struct mutex con_lock = {0, -1, 0, {0}, LOCKDEP_MAP_STATIC("drm_client_lock")};
+#else
+static struct mutex con_lock = {0, -1, 0, {0}};
+#endif
+
 static struct {
     struct drm_device *dev;
     int firmware;
@@ -142,7 +161,7 @@ static struct {
     int lit;
     int on_buffer;
     int lost;
-    uint32_t gen;
+    uint64_t back_at;
     struct drm_file file;
     struct drm_framebuffer *fb;
     struct drm_gem_object *obj;
@@ -551,16 +570,14 @@ static int32_t con_buffer_get(struct drm_device *dev, uint32_t w, uint32_t h,
 }
 
 /** After the commits that lit `fb`: make `fb` and `obj`, which the caller
- * holds, the console's buffer when `err` is 0 and the console still has
- * `dev`, which an unregister in the commits' sleep may have ended; else, or
- * when they are already its buffer, let the caller's references go. */
-static void con_buffer_keep(struct drm_device *dev, int32_t err, struct drm_framebuffer *fb,
-                            struct drm_gem_object *obj)
+ * holds, the console's buffer when `err` is 0; else, or when they are
+ * already its buffer, let the caller's references go. */
+static void con_buffer_keep(int32_t err, struct drm_framebuffer *fb, struct drm_gem_object *obj)
 {
     if (!fb) {
         return;
     }
-    if (err == 0 && con.dev == dev && fb != con.fb) {
+    if (err == 0 && fb != con.fb) {
         drm_framebuffer_put(con.fb);
         drm_gem_object_put(con.obj);
         con.fb = fb;
@@ -601,24 +618,23 @@ static void con_clear(struct drm_gem_object *obj, uint32_t bytes)
 }
 
 /**
- * Light the console's outputs on `dev`, as the comment at the top says, and
+ * Light the console's outputs on `dev`, its device, as the comment at the top
+ * says, and
  * describe where fbcon draws in `*screen` and `*base`: the loader's
  * framebuffer and NULL on the firmware's device, else the console's buffer
  * and the kernel's address of it. With `dark`, the buffer is cleared
  * before it is lit and nothing is described, so that the outputs show
- * black until a later placement gives the buffer to fbcon. `gen` is the
- * console's generation when the caller decided to place it; a master or a
- * device that came while the commit lock was waited for changed it, and
- * the console then commits nothing, as Linux's client holds the master
- * lock across its commit. 0 or -errno: -EAGAIN for a changed generation,
- * -ENODEV for no output, a buffer the kernel cannot reach or a device
- * unregistered during the commits, or the error of the buffer or the
+ * black until a later placement gives the buffer to fbcon. 0 or -errno:
+ * -EAGAIN, with nothing committed, for a master that came before the commit
+ * lock was had, -ENODEV for no output, a buffer the kernel cannot reach or a
+ * device unplugged, or the error of the buffer or the
  * commit. A commit that succeeded lit the console's outputs and turned the
  * rest off; while the console is blank, the worker is then woken and turns
- * them off again. A commit that failed changed no output. May sleep.
+ * them off again. A commit that failed changed no output. Under `con_lock`;
+ * may sleep.
  */
-static int32_t con_place(struct drm_device *dev, uint32_t gen, int dark,
-                         struct boot_framebuffer *screen, volatile uint8_t **base)
+static int32_t con_place(struct drm_device *dev, int dark, struct boot_framebuffer *screen,
+                         volatile uint8_t **base)
 {
     struct con_output outs[DRM_MAX_CRTCS];
     struct drm_framebuffer *fb = NULL;
@@ -628,8 +644,10 @@ static int32_t con_place(struct drm_device *dev, uint32_t gen, int dark,
     int lit = 0;
 
     drm_modeset_lock_nointr(dev);
-    if (con.dev != dev || con.gen != gen || dev->master) {
+    if (dev->master) {
         err = -EAGAIN;
+    } else if (dev->unplugged) {
+        err = -ENODEV;
     } else if (!con.firmware && (n = con_outputs(dev, outs)) == 0) {
         err = -ENODEV;
     }
@@ -644,11 +662,8 @@ static int32_t con_place(struct drm_device *dev, uint32_t gen, int dark,
         err = con_light(dev, outs, n, fb);
         lit = err == 0;
     }
-    con_buffer_keep(dev, err, fb, obj);
-    if (err == 0 && con.dev != dev) {
-        err = -ENODEV; /* unregistered while the commit slept */
-    }
-    if (lit && con.dev == dev) {
+    con_buffer_keep(err, fb, obj);
+    if (lit) {
         /* The console's outputs are lit and every other CRTC is off; a
          * blank that lasts turns them off anew, at once. */
         con.lit = con_any_active(dev);
@@ -681,8 +696,8 @@ static int32_t con_place(struct drm_device *dev, uint32_t gen, int dark,
  * success there, and on a failure back to where it can still draw, the
  * buffer it had or the loader's framebuffer, or nowhere: a buffer that can
  * no longer be mapped is forgotten, and nothing is drawn until a later
- * place succeeds. The caller holds the console's lock. Returns `rc`, or
- * -ENODEV when fbcon refused the screen.
+ * place succeeds. Under `con_lock` and the console's spinlock. Returns `rc`,
+ * or -ENODEV when fbcon refused the screen.
  */
 static int32_t con_attach(int32_t rc, const struct boot_framebuffer *screen, volatile uint8_t *base)
 {
@@ -720,7 +735,8 @@ static int32_t con_attach(int32_t rc, const struct boot_framebuffer *screen, vol
 }
 
 /** Whether a shadow waits for its flushes: the console draws on it and no
- * master holds the device. */
+ * master holds the device. Under `con_lock`, or without it for the
+ * worker's wait, which looks again under it. */
 static int con_shadowed(void)
 {
     return con.dev && con.shadow && con.on_buffer && !con.handed;
@@ -751,7 +767,8 @@ static void con_copy(uint32_t from, uint32_t to)
 
 /** Copy the rows fbcon changed on the shadow into the console's buffer and
  * flush them to the display on a device that needs flushes (`fb_dirty`).
- * Process context; the flush may sleep. */
+ * Under `con_lock`, which keeps the device and the buffer; the flush may
+ * sleep. */
 static void con_flush(void)
 {
     struct drm_framebuffer *fb;
@@ -775,19 +792,11 @@ static void con_flush(void)
     if (!dev->mode_config.fb_dirty) {
         return;
     }
-    drm_dev_get(dev);
-    /* A framebuffer's references and its flush are the mode lock's, which
-     * a commit on another processor may hold without the big lock. */
-    drm_modeset_lock_nointr(dev);
-    drm_framebuffer_get(fb);
     r.x1 = 0;
     r.y1 = (int32_t)top;
     r.x2 = (int32_t)fb->width;
     r.y2 = (int32_t)end;
     (void)drm_framebuffer_dirty(dev, fb, &r);
-    drm_framebuffer_put(fb);
-    drm_modeset_unlock(dev);
-    drm_dev_put(dev);
 }
 
 /** Whether the blank `off`, the console's ask, has work left: an ask
@@ -845,11 +854,11 @@ static int32_t con_crtc_active(struct drm_device *dev, struct drm_crtc *crtc, in
  * Commit each CRTC of `dev` the blank asks for: off, when `off`, each one
  * lit, and on again each one the blank turned off. A CRTC whose commit
  * fails keeps its mark and its state, and the first failure of a run is
- * logged (`*failing`). Stops with no mark kept when the console's device,
- * its generation `gen` or the device's master changed. Under the commit
+ * logged (`*failing`). Stops with no mark kept when the device has a
+ * master or is unplugged. Under `con_lock` and the commit
  * lock; may sleep. Returns whether a commit failed.
  */
-static int con_blank_commits(struct drm_device *dev, int off, uint32_t gen, int *failing)
+static int con_blank_commits(struct drm_device *dev, int off, int *failing)
 {
     struct drm_mode_config *mc = &dev->mode_config;
     int failed = 0;
@@ -859,7 +868,7 @@ static int con_blank_commits(struct drm_device *dev, int off, uint32_t gen, int 
     for (k = 0; k < mc->num_crtc && k < DRM_MAX_CRTCS; k++) {
         struct drm_crtc *crtc = mc->crtcs[k];
 
-        if (con.dev != dev || con.gen != gen || dev->master) {
+        if (dev->master || dev->unplugged) {
             con_blank_crtcs = 0;
             return 0;
         }
@@ -895,14 +904,13 @@ static int con_blank_commits(struct drm_device *dev, int off, uint32_t gen, int 
  * and a blank turns off every CRTC a half-failed wake lit. On the firmware's
  * framebuffer, with no device, or while a master holds the device, only
  * the record changes, and CRTCs that a master or a later placement set
- * are left to them. Process context, the worker's; may sleep.
+ * are left to them. The worker's, under `con_lock`; may sleep.
  */
 static void con_blank_service(void)
 {
     static int failing;
     struct drm_device *dev = con.dev;
     int off = con_blank_asked, failed;
-    uint32_t gen = con.gen;
 
     if (!con_blank_pending(off)) {
         con_blank_retry_ask = -1;
@@ -914,9 +922,8 @@ static void con_blank_service(void)
         con_blank_retry_ask = -1;
         return;
     }
-    drm_dev_get(dev);
     drm_modeset_lock_nointr(dev);
-    failed = con_blank_commits(dev, off, gen, &failing);
+    failed = con_blank_commits(dev, off, &failing);
     if (!off && !failed) {
         con_blank_crtcs = 0;
     }
@@ -929,7 +936,6 @@ static void con_blank_service(void)
         klog(KLOG_INFO, "console", "card%d: display %s for the blank", dev->index,
              off ? "off" : "on");
     }
-    drm_dev_put(dev);
 }
 
 /** The tick at which the worker's wait ends, 0 for none: the try again of
@@ -967,7 +973,6 @@ static void con_thread_main(void)
     uint64_t due;
 
     arch_irq_enable();
-    bkl_enter();
     for (;;) {
         sched_service_point();
         con_deadline = con_shadowed() ? rtc_ticks_now() + MS_TO_TICKS(CON_FLUSH_MS) : 0;
@@ -975,13 +980,16 @@ static void con_thread_main(void)
         current_proc->wakeup_tick = due;
         (void)wq_wait_event_idle(&con_wake, con_flush_ready, &due);
         current_proc->wakeup_tick = 0;
+        mutex_lock(&con_lock);
         con_blank_service();
         con_flush();
+        mutex_unlock(&con_lock);
     }
 }
 
 /** Start the worker once, on the first native device or shadow. A failure
- * is logged, and a shadow is then never shown nor the display blanked. */
+ * is logged, and a shadow is then never shown nor the display blanked.
+ * Under `con_lock`. */
 static void con_worker_start(void)
 {
     process_t *p;
@@ -1018,8 +1026,9 @@ static void con_worker_start(void)
 {}
 #endif
 
-/** After an attach, with the console's lock let go: free the shadows fbcon
- * no longer draws on, and start the worker for one it does. */
+/** After an attach, with the console's spinlock let go: free the shadows
+ * fbcon no longer draws on, and start the worker for one it does. Under
+ * `con_lock`. */
 static void con_settle(void)
 {
     kfree(con.spare);
@@ -1036,7 +1045,8 @@ static void con_settle(void)
  * console, as taking /fb does, so that the backlights light the master's
  * picture, then hand the screen, /fb and the keyboard over, and end a quiet
  * boot, whose history the console, detached, then shows when it takes the
- * screen back. Does not sleep. */
+ * screen back. Under `con_lock`. The blank of the console is still kept by
+ * the big lock, since its timer runs under it. */
 static void con_hand_over(struct drm_device *dev)
 {
     uint32_t flags;
@@ -1045,7 +1055,9 @@ static void con_hand_over(struct drm_device *dev)
         return;
     }
     con.handed = 1;
+    bkl_enter();
     console_unblank_now();
+    bkl_exit();
     flags = console_lock();
     fbcon_detach(0);
     fb_hold();
@@ -1060,18 +1072,20 @@ static void con_hand_over(struct drm_device *dev)
  * to the console's blank again (`console_poke`), before the tick can see
  * the screen as the console's with the old count, then take the screen
  * back on the console's own outputs, /fb and the keyboard. Nothing if a
- * master comes or the device goes while the commit sleeps. */
+ * master comes while the commit sleeps, which the screen stays handed to.
+ * Under `con_lock`. */
 static void con_take_back(struct drm_device *dev)
 {
     struct boot_framebuffer screen;
     volatile uint8_t *base = NULL;
-    uint32_t gen = con.gen, flags;
+    uint32_t flags;
     int32_t rc;
 
-    rc = con_place(dev, gen, 0, &screen, &base);
-    if (con.dev != dev || con.gen != gen) {
+    rc = con_place(dev, 0, &screen, &base);
+    if (dev->master) {
         return;
     }
+    con.back_at = 0;
     con.handed = 0;
     console_poke();
     flags = console_lock();
@@ -1098,14 +1112,16 @@ static void con_take_back(struct drm_device *dev)
  * close or at a hotplug with no master. */
 static void con_master_changed(struct drm_device *dev, struct drm_file *master)
 {
-    if (dev != con.dev) {
+    if (!master) {
         return;
     }
-    con.gen++;
-    if (master) {
+    mutex_lock(&con_lock);
+    if (dev == con.dev) {
+        con.back_at = 0;
         (void)drm_dev_work_cancel(&con_return);
         con_hand_over(dev);
     }
+    mutex_unlock(&con_lock);
 }
 
 /**
@@ -1115,41 +1131,50 @@ static void con_master_changed(struct drm_device *dev, struct drm_file *master)
  * CON_RETURN_MS from now, or at the sooner time a return already waits
  * for. Nothing is queued when a master comes while the commit sleeps. On
  * the firmware's framebuffer, which is the screen itself, the outputs are
- * left as they are until the return. Process context; may sleep.
+ * left as they are until the return. Under `con_lock`; may sleep.
  */
 static void con_return_later(struct drm_device *dev)
 {
     struct boot_framebuffer screen;
     volatile uint8_t *base = NULL;
-    uint32_t gen = con.gen;
 
     if (!con.firmware) {
-        (void)con_place(dev, gen, 1, &screen, &base);
-        if (con.dev != dev || con.gen != gen) {
+        (void)con_place(dev, 1, &screen, &base);
+        if (dev->master) {
             return;
         }
+    }
+    if (con.back_at == 0) {
+        con.back_at = rtc_ticks_now() + MS_TO_TICKS(CON_RETURN_MS);
     }
     drm_dev_work_later_ms(dev, &con_return, CON_RETURN_MS);
 }
 
-/** The console's return, a driver's work, under the big lock: take the
+/** The console's return, a driver's work: take the
  * screen back if the device is still the console's and no master holds it,
  * whatever render files opened meanwhile, since a master's coming calls
- * the return off (`con_master_changed`). May sleep. */
+ * the return off (`con_master_changed`). A run that a master called off
+ * while it waited for `con_lock` finds the return of a later close, whose
+ * time has not come, and leaves it to that one's run. May sleep. */
 static void con_return_work(struct drm_work *work)
 {
     struct drm_device *dev = work->dev;
 
-    if (dev == con.dev && con.handed && !dev->master) {
+    mutex_lock(&con_lock);
+    if (dev == con.dev && con.handed && !dev->master && con.back_at != 0 &&
+        rtc_ticks_now() >= con.back_at) {
         con_take_back(dev);
     }
+    mutex_unlock(&con_lock);
 }
 
 void drm_client_dev_lastclose(struct drm_device *dev)
 {
+    mutex_lock(&con_lock);
     if (dev == con.dev && con.handed && !dev->master) {
         con_return_later(dev);
     }
+    mutex_unlock(&con_lock);
 }
 
 /**
@@ -1181,32 +1206,43 @@ static void con_probe(struct drm_device *dev)
     drm_modeset_unlock(dev);
 }
 
-void drm_client_dev_register(struct drm_device *dev)
+/** Move the console to `dev`, its device, for `what`, the word a failure is
+ * logged with: light the outputs and give fbcon the buffer. Nothing if a
+ * master comes meanwhile, whose arrival hands the screen over. Under
+ * `con_lock`; may sleep. */
+static void con_move(struct drm_device *dev, const char *what)
 {
     struct boot_framebuffer screen;
     volatile uint8_t *base = NULL;
-    uint32_t gen, flags;
-    int32_t rc;
+    uint32_t flags;
+    int32_t rc = con_place(dev, 0, &screen, &base);
 
-    if (!drm_core_check_feature(dev, DRIVER_MODESET) || !dev->driver->dumb_create) {
+    if (dev->master) {
         return;
     }
-    /* Linux gives every such device an fbdev client of its own, whose
-     * first configuration probes the device's connectors; a card the
-     * console does not take is probed here instead, so that its sysfs
-     * `status` says connected before any master asks. */
-    if (con.dev) {
-        drm_modeset_lock_nointr(dev);
-        con_probe_locked(dev);
-        drm_modeset_unlock(dev);
-        return;
+    flags = console_lock();
+    rc = con_attach(rc, &screen, base);
+    fb_screen_moved();
+    console_unlock(flags);
+    con_settle();
+    if (rc != 0) {
+        klog(KLOG_WARN, "console", "card%d: %sscreen not set: error %d", dev->index, what, (int)rc);
     }
+}
+
+/** Make `dev` the console's device, on which it stays on the boot screen, or
+ * lights its own outputs when that has gone, or to whose master, which came
+ * before the console, it hands the screen over. Under `con_lock`; may
+ * sleep. */
+static void con_adopt(struct drm_device *dev)
+{
     if (!con_listening) {
         drm_master_notifier_register(&con_notifier);
         con_listening = 1;
     }
     drm_dev_get(dev);
     k_memset(&con.file, 0, sizeof(con.file));
+    drm_file_locks_init(&con.file);
     con.file.dev = dev;
     con.file.minor_type = DRM_MINOR_PRIMARY;
     con.file.console = 1;
@@ -1215,7 +1251,7 @@ void drm_client_dev_register(struct drm_device *dev)
     con.handed = 0;
     con.lit = 0;
     con.on_buffer = 0;
-    gen = ++con.gen;
+    con.back_at = 0;
     klog(KLOG_INFO, "console", "card%d: %s", dev->index,
          con.firmware ? "the firmware's framebuffer" : "a native display");
     if (!con.firmware) {
@@ -1227,48 +1263,64 @@ void drm_client_dev_register(struct drm_device *dev)
     if (con_blank_asked) {
         wq_wake_all(&con_wake);
     }
-    if (!con.lost) {
+    if (dev->master) {
         con_probe(dev);
+        con_hand_over(dev);
+    } else if (!con.lost) {
+        con_probe(dev);
+    } else {
+        con_move(dev, "");
+    }
+}
+
+void drm_client_dev_register(struct drm_device *dev)
+{
+    int taken;
+
+    if (!drm_core_check_feature(dev, DRIVER_MODESET) || !dev->driver->dumb_create) {
         return;
     }
-    rc = con_place(dev, gen, 0, &screen, &base);
-    if (con.dev != dev || con.gen != gen) {
+    mutex_lock(&con_lock);
+    taken = !con.dev;
+    if (taken) {
+        con_adopt(dev);
+    }
+    mutex_unlock(&con_lock);
+    if (taken) {
         return;
     }
-    flags = console_lock();
-    rc = con_attach(rc, &screen, base);
-    fb_screen_moved();
-    console_unlock(flags);
-    con_settle();
-    if (rc != 0) {
-        klog(KLOG_WARN, "console", "card%d: screen not set: error %d", dev->index, (int)rc);
-    }
+    /* Linux gives every such device an fbdev client of its own, whose
+     * first configuration probes the device's connectors; a card the
+     * console does not take is probed here instead, so that its sysfs
+     * `status` says connected before any master asks. */
+    drm_modeset_lock_nointr(dev);
+    con_probe_locked(dev);
+    drm_modeset_unlock(dev);
 }
 
 void drm_client_boot_screen_gone(void)
 {
     uint32_t flags;
 
-    if (con.on_buffer || con.lost) {
-        return;
+    mutex_lock(&con_lock);
+    if (!con.on_buffer && !con.lost) {
+        flags = console_lock();
+        fbcon_detach(1);
+        con.lost = 1;
+        console_unlock(flags);
+        klog(KLOG_INFO, "console", "the loader's framebuffer has gone with its device");
     }
-    flags = console_lock();
-    fbcon_detach(1);
-    con.lost = 1;
-    console_unlock(flags);
-    klog(KLOG_INFO, "console", "the loader's framebuffer has gone with its device");
+    mutex_unlock(&con_lock);
 }
 
-void drm_client_dev_unregister(struct drm_device *dev)
+/** `drm_client_dev_unregister` of the console's device, under `con_lock`. */
+static void con_leave(struct drm_device *dev)
 {
     int was_handed = con.handed;
     uint32_t flags;
 
-    if (dev != con.dev) {
-        return;
-    }
     (void)drm_dev_work_cancel(&con_return);
-    con.gen++;
+    con.back_at = 0;
     con.handed = 0;
     flags = console_lock();
     if (con.on_buffer) {
@@ -1301,16 +1353,26 @@ void drm_client_dev_unregister(struct drm_device *dev)
     drm_dev_put(dev);
 }
 
-void drm_client_dev_hotplug(struct drm_device *dev)
+/* The first look is without the lock, so that a driver which left the
+ * console earlier may unplug its device under the commit lock: `dev` becomes
+ * the console's only while it registers, and `drm_dev_register` looks for an
+ * unplug after that. */
+void drm_client_dev_unregister(struct drm_device *dev)
 {
-    struct boot_framebuffer screen;
-    volatile uint8_t *base = NULL;
-    uint32_t gen = con.gen, flags;
-    int32_t rc;
-
-    if (dev != con.dev || dev->master) {
+    if (dev != con.dev) {
         return;
     }
+    mutex_lock(&con_lock);
+    if (dev == con.dev) {
+        con_leave(dev);
+    }
+    mutex_unlock(&con_lock);
+}
+
+/** `drm_client_dev_hotplug` of the console's device, which has no master,
+ * under `con_lock`. */
+static void con_hotplug(struct drm_device *dev)
+{
     if (con.handed) {
         /* A program dropped the role and holds the card still; Linux's
          * hotplug handler sets the console's mode once no master holds
@@ -1324,20 +1386,16 @@ void drm_client_dev_hotplug(struct drm_device *dev)
         }
         return;
     }
-    if (con.firmware || !fbcon_active) {
-        return;
+    if (!con.firmware && fbcon_active) {
+        con_move(dev, "hotplug: ");
     }
-    rc = con_place(dev, gen, 0, &screen, &base);
-    if (con.dev != dev || con.gen != gen) {
-        return;
+}
+
+void drm_client_dev_hotplug(struct drm_device *dev)
+{
+    mutex_lock(&con_lock);
+    if (dev == con.dev && !dev->master) {
+        con_hotplug(dev);
     }
-    flags = console_lock();
-    rc = con_attach(rc, &screen, base);
-    fb_screen_moved();
-    console_unlock(flags);
-    con_settle();
-    if (rc != 0) {
-        klog(KLOG_WARN, "console", "card%d: hotplug: screen not set: error %d", dev->index,
-             (int)rc);
-    }
+    mutex_unlock(&con_lock);
 }
