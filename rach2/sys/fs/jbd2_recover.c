@@ -1079,7 +1079,7 @@ static int replay_run(struct replay *r, int how)
         return rc;
     }
     r->out->error = r->super.error;
-    r->out->sequence = r->super.sequence;
+    r->out->sequence = r->super.sequence + 1;
     if (r->super.start == 0) {
         return 0;
     }

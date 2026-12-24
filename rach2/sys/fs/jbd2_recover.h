@@ -222,7 +222,8 @@ struct jbd2_recovery {
     uint32_t written;      /* the blocks written to their places */
     uint32_t revokes;      /* the revokes read */
     uint32_t revoked;      /* the blocks passed over for one */
-    uint32_t sequence;     /* the ID the next transaction gets */
+    uint32_t sequence;     /* the ID the next transaction gets, one behind every
+                              ID the log may hold, of an empty log too */
     uint32_t error;        /* the superblock's s_errno, which stays there */
 };
 
