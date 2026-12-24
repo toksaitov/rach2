@@ -1169,6 +1169,10 @@ void ext2_node_share_group(struct ext2_mount *em, struct ext2_node *n, uint32_t 
 int ext2_node_write_marked(struct ext2_mount *em, struct ext2_node *n);
 int ext2_fsync(struct vfs_mount *mnt, void *handle);
 int ext2_fdatasync(struct vfs_mount *mnt, void *handle);
+int ext2_commit_data(void *arg, uint64_t file, uint64_t first, uint64_t last);
+int ext2_commit_all(struct ext2_mount *em);
+int ext2_node_commit(struct ext2_mount *em, struct ext2_node *n, int data_only);
+int ext2_data_place(struct ext2_mount *em, struct ext2_node *n);
 
 /* ext2_admit.c */
 int ext2_em_admit(struct ext2_mount *em);

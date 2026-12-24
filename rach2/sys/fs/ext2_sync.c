@@ -4,6 +4,8 @@
  */
 
 #include "ext2_internal.h"
+#include "../mm/filemap.h"
+#include "jbd2.h"
 
 /**
  * Empty every node's list of shared blocks for a write of the whole device
@@ -95,6 +97,21 @@ int ext2_node_owes(const struct ext2_node *n)
     return n->unstored || n->fenced;
 }
 
+/** Store the inode of `n`, on a volume with a journal in a handle of its own. 0
+ * or -errno, with the mark kept. */
+static int node_store(struct ext2_mount *em, struct ext2_node *n)
+{
+    struct ext2_tx tx;
+    int rc = ext2_tx_begin(em, &tx, 2, 0);
+
+    if (rc == 0) {
+        rc = ext2_inode_store(em, n);
+        ext2_tx_note(em, n, 1);
+        ext2_tx_end(&tx);
+    }
+    return rc;
+}
+
 /**
  * Store node `n`, which the caller holds, when it has its mark
  * (`n->unstored`) and the mount still writes, under the node's lock and
@@ -116,7 +133,7 @@ int ext2_node_write_marked(struct ext2_mount *em, struct ext2_node *n)
     }
     ext2_em_enter_node(em, n);
     if (ext2_node_owes(n) && ext2_writes(em)) {
-        rc = ext2_inode_store(em, n);
+        rc = node_store(em, n);
     }
     ext2_em_finish_node(em, n);
     return rc;
@@ -133,7 +150,7 @@ int ext2_node_write_marked(struct ext2_mount *em, struct ext2_node *n)
  */
 static int node_store_owned(struct ext2_mount *em, struct ext2_node *n)
 {
-    return ext2_node_owes(n) ? ext2_inode_store(em, n) : 0;
+    return ext2_node_owes(n) ? node_store(em, n) : 0;
 }
 
 /* The nodes `marked_next` passes in one hold of `em->table_lock`, under which
@@ -223,6 +240,168 @@ static int late_free_admitted(struct ext2_mount *em, uint64_t before)
     return rc;
 }
 
+/* ---- a sync on a volume with a journal ---- */
+
+/**
+ * The `data` of `jbd2_ops`, which a commit of the journal of mount `arg` calls
+ * for each file it has new data of: file `file`'s dirty blocks of the cache are
+ * on the device when it returns, without the disk's flush. A store through a
+ * shared mapping takes its block when the page is written to the file
+ * (mm/filemap.c), so the data of a block that a transaction took is in the
+ * cache by then, and no page is looked at here. All of the file's go, not the
+ * bytes from `first` to `last` alone, since the cache knows a block's file and
+ * not its place there. Where one buffer of the cache has blocks of several
+ * files, whose mark is the last writer's, everything dirty on the device goes.
+ * Takes no lock of a node. 0 or -errno.
+ */
+int ext2_commit_data(void *arg, uint64_t file, uint64_t first, uint64_t last)
+{
+    struct ext2_mount *em = arg;
+
+    (void)first;
+    (void)last;
+    return em->block_size == BCACHE_BLOCK_BYTES ? bcache_sync_owned(em->dev, file)
+                                                : bcache_sync_unflushed(em->dev);
+}
+
+/** The newest transaction of `j` that a change made before now can be in: the
+ * running one, or without one the one that commits, or the last committed. */
+static uint32_t journal_newest(struct jbd2 *j)
+{
+    uint32_t flags = spin_lock_irqsave(&j->lock);
+    uint32_t tid = j->running ? j->running->tid : j->committing ? j->committing->tid : j->done_tid;
+
+    spin_unlock_irqrestore(&j->lock, flags);
+    return tid;
+}
+
+/** Commit all that has changed on the volume of `em`, which has a journal, and
+ * wait. The caller has no handle and no buffer. 0, or the error that aborted
+ * the journal. */
+int ext2_commit_all(struct ext2_mount *em)
+{
+    return ext2_tx_wait(em, journal_newest(em->journal));
+}
+
+/** Whether the commit of transaction `tid` is still to flush the disk, and so
+ * puts what the device has answered by now on the medium too: it has blocks to
+ * log and none of them has been sent. */
+static int commit_flushes(struct jbd2 *j, uint32_t tid)
+{
+    uint32_t flags = spin_lock_irqsave(&j->lock);
+    const struct jbd2_tx *tx = j->running && j->running->tid == tid         ? j->running
+                               : j->committing && j->committing->tid == tid ? j->committing
+                                                                            : 0;
+    int will = tx && tx->nblocks > 0 && tx->state < JBD2_TX_LOGGING;
+
+    spin_unlock_irqrestore(&j->lock, flags);
+    return will;
+}
+
+/**
+ * The transaction an `fsync` of `n` waits for, or an `fdatasync` with
+ * `data_only`: the last that changed the inode, or its size or map
+ * (`ext2_tx_note`). A node keeps no such note from before it was loaded, nor a
+ * directory one of its names, so either waits for all there is, and a file has
+ * its note from then on, as Linux's `ext4_iget` gives an inode the running
+ * transaction's ID.
+ */
+static uint32_t node_tid(struct ext2_mount *em, struct ext2_node *n, int data_only)
+{
+    uint32_t tid = data_only ? n->datasync_tid : n->sync_tid;
+
+    if ((n->mode & S_IFMT_) != S_IFREG_) {
+        return journal_newest(em->journal);
+    }
+    if (tid == 0) {
+        ext2_node_lock(n);
+        tid = journal_newest(em->journal);
+        n->sync_tid = n->sync_tid ? n->sync_tid : tid;
+        n->datasync_tid = n->datasync_tid ? n->datasync_tid : tid;
+        tid = data_only ? n->datasync_tid : n->sync_tid;
+        ext2_node_unlock(n);
+    }
+    return tid;
+}
+
+/**
+ * Put what node `n` of a volume with a journal has changed on the medium, as
+ * Linux's `ext4_sync_file`: its data goes to the device, then the transaction
+ * is waited for that has its inode, or for `data_only` its size and map
+ * (`node_tid`). A write over blocks the file had changes neither, and its bytes
+ * wait all the same: the disk is flushed here when no commit does that after
+ * them, which the journal of a volume on a loop device over this file stands
+ * on. The mapped pages of the file are in the cache already (`vfs_fsync`'s
+ * callers). The caller has no handle and no buffer; it may hold `n`'s lock,
+ * since no commit takes one. 0, or the error that aborted the journal, or
+ * -errno.
+ */
+int ext2_node_commit(struct ext2_mount *em, struct ext2_node *n, int data_only)
+{
+    struct jbd2 *j = em->journal;
+    uint32_t tid = node_tid(em, n, data_only);
+    int rc = *(const volatile int *)&j->error, flushes;
+
+    if (rc == 0 && (n->mode & S_IFMT_) == S_IFREG_) {
+        rc = ext2_commit_data(em, n->ino, 0, ~(uint64_t)0);
+    }
+    flushes = commit_flushes(j, tid);
+    if (rc == 0) {
+        rc = ext2_tx_wait(em, tid);
+    }
+    return rc == 0 && !flushes ? bcache_flush(em->dev) : rc;
+}
+
+/**
+ * The work of `sync` on a volume with a journal: the final puts left on
+ * `em->reap` done, every marked node stored, as `ext2_sync_volume` says of
+ * `owner` and `*settle`, the files' data and what older commits left written to
+ * the device, and then all that has changed committed. The data goes first so
+ * that the commit, which other writers wait for, has little of it left. The
+ * superblock's counts are written at the unmount alone, since the journal's own
+ * mark says that the volume needs its recovery. 0 or -errno.
+ */
+static int sync_logged(struct ext2_mount *em, int *settle, int owner)
+{
+    struct jbd2 *j = em->journal;
+    int rc, flushes;
+
+    ext2_em_reap(em);
+    if (ext2_writes(em)) {
+        *settle = ext2_nodes_settle(em, owner);
+    }
+    rc = *(const volatile int *)&j->error;
+    if (rc == 0) {
+        rc = bcache_sync_unflushed(em->dev);
+    }
+    flushes = commit_flushes(j, journal_newest(j));
+    if (rc == 0) {
+        rc = ext2_commit_all(em);
+    }
+    if (rc == 0 && !flushes) {
+        rc = bcache_flush(em->dev);
+    }
+    return rc;
+}
+
+/**
+ * Give the pages of `n` that a store through a shared mapping has changed their
+ * blocks and put their bytes in the cache, each in a handle of its own that
+ * names them for its commit, before a rename puts `n`'s name in place of
+ * another file's: the commit that has the name then has the bytes first, as
+ * Linux's `ext4_alloc_da_blocks` sees to. Waits for no write of them; without
+ * such a page, and on a volume without a journal, it returns at once. The
+ * caller holds no lock of `n` and no handle. 0, or the error of the first page
+ * that could not be written, which the file's next `fsync` reports as well.
+ */
+int ext2_data_place(struct ext2_mount *em, struct ext2_node *n)
+{
+    if (!em->journal || !filemap_disk_stores(em->mnt, n->ino)) {
+        return 0;
+    }
+    return filemap_write_file(em->mnt, n->ino);
+}
+
 /**
  * The work of `sync`: the batch drained, the final puts left on `em->reap`
  * done, the kept frees made (`late_free_admitted`) and every marked node
@@ -245,7 +424,7 @@ static int late_free_admitted(struct ext2_mount *em, uint64_t before)
  * `em->super`, under which that remount ends it, as Linux orders
  * `sync_filesystem` and a remount by `s_umount`. A mount made read-only or
  * stopped meanwhile keeps its superblock as it was written, and no write is
- * refused.
+ * refused. On a volume with a journal `sync_logged` does all of this.
  */
 int ext2_sync_volume(struct vfs_mount *mnt, int *settle, int owner)
 {
@@ -253,6 +432,10 @@ int ext2_sync_volume(struct vfs_mount *mnt, int *settle, int owner)
     int rc;
 
     *settle = 0;
+    if (em->journal) {
+        rc = sync_logged(em, settle, owner);
+        return rc != 0 ? ext2_writeback_error(em, rc) : 0;
+    }
     rc = ext2_writeback_drain(em);
     ext2_em_reap(em);
     if (rc == 0) {
@@ -339,12 +522,13 @@ int ext2_writeback_old(struct vfs_mount *mnt, uint64_t before)
  * write-back is put off to the change's end (`vfs_seq_end`), since
  * every walk of a path waits while one is under way, and a stat of another
  * process waited seconds; ext2's own operations on names run before their
- * change begins (`names_after_call`). The operation that called it is
+ * change begins (`names_after_call`). Inside a handle nothing is written, since
+ * a commit would wait for it. The operation that called it is
  * done in the cache, so a failed write is not its failure; the cache
  * records it against the device, as it records an eviction's. */
 void ext2_em_balance(struct ext2_mount *em)
 {
-    if (ext2_em_strict(em) || !current_proc) {
+    if (ext2_em_strict(em) || !current_proc || current_proc->fs_tx) {
         return;
     }
     if (bcache_dirty_level() < 2) {
@@ -772,7 +956,8 @@ static int node_write_out(struct vfs_mount *mnt, struct ext2_node *n, int data_o
  * does. The look at the neighbours in
  * the node's table block takes the node table's lock (`table_unsynced`). A
  * success notes the changes of the file it covers, those counted before it
- * began (`n->data_synced`).
+ * began (`n->data_synced`). On a volume with a journal the writes of any file
+ * and the wait for its commit are `ext2_node_commit`'s.
  */
 static int file_sync(struct vfs_mount *mnt, void *handle, int data_only)
 {
@@ -786,6 +971,9 @@ static int file_sync(struct vfs_mount *mnt, void *handle, int data_only)
         rc = ext2_writeback_error(em, rc);
     } else if (n && ext2_writes(em) && (rc = ext2_node_write_marked(em, n)) != 0) {
         return rc;
+    } else if (em->journal) {
+        rc = n ? ext2_node_commit(em, n, data_only) : ext2_sync(mnt);
+        rc = rc != 0 ? ext2_writeback_error(em, rc) : 0;
     } else if (!n || (n->mode & S_IFMT_) != S_IFREG_ || !ext2_admits(em)) {
         rc = ext2_em_write_out(mnt);
     } else {

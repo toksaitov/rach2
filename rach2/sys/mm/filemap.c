@@ -2264,7 +2264,12 @@ void filemap_file_truncated(const struct vfs_mount *mnt, uint64_t ino, uint64_t 
 
 int filemap_sync_file(const struct open_file *ofd)
 {
-    struct dshare *ds = dshare_get(ofd->vmnt, ofd->ino);
+    return filemap_write_file(ofd->vmnt, ofd->ino);
+}
+
+int filemap_write_file(const struct vfs_mount *mnt, uint64_t ino)
+{
+    struct dshare *ds = dshare_get(mnt, ino);
     int rc;
 
     if (!ds) {
