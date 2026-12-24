@@ -1,6 +1,6 @@
 # What a file below an overlay costs beside Linux
 
-Steam starts its programs in containers whose files lie on an overlay: the lower layers on the ext2 disk, the changes on a tmpfs. Until now every call on such a file took the big lock and asked the layers anew. This page has the times of the calls on 24 December 2026, what was changed, what was checked and what is left. The code is on `later/overlay-join` 715e12591, over the closed twelfth system, 98295ec1a. A second loop has read it and repaired two faults. It is part of the thirteenth system, `later/thirteenth` 1a37af15f, which is not installed yet, and has not run on the LENOVO. How it works is in [the overlay's Readme](../../rach2/sys/fs/overlay/Readme.md).
+Steam starts its programs in containers whose files lie on an overlay: the lower layers on the ext2 disk, the changes on a tmpfs. Before this work every call on such a file took the big lock and asked the layers anew. This page has the times of the calls on 24 December 2026, what was changed, what was checked and what is left. The code is on `later/overlay-join` 715e12591, over the closed twelfth system, 98295ec1a. A second loop has read it and repaired two faults. It came to the LENOVO with the thirteenth system, whose head 1a37af15f was tried there, and every system since has it. How it works is in [the overlay's Readme](../../rach2/sys/fs/overlay/Readme.md).
 
 ## Where the time went
 
@@ -35,6 +35,18 @@ In a guest of x86-64 with 4 processors, on a busy host, ns for one call, the bes
 With the changes on ext2 as well, `stat` takes 903 ns in place of 5,359, `open` and `close` 1,561 in place of 7,065, and a name of a long listing 62 in place of 12,115. Each of these calls took the big lock once or twice and none takes it now. The start of a program took it 22 times and takes it 4 times, as without an overlay.
 
 At 715e12591, with the repairs of the reading and the closed twelfth, one run gave the same: `stat` 920 ns and 904 without an overlay, `open` and `close` 1,639 and 1,504, a page of a mapping 132 and 136. The start of a program took 41.9 to 45.4 us in twelve more runs, and it takes the big lock 3 times now, with an overlay or without, since the twelfth's `execve` takes it less.
+
+## Steam on the LENOVO
+
+Seconds until Steam is drawn, in a later start without the watcher, by the manager's trial of 1a37af15f, kernel `40fa9b2df15a`, on 24 December 2026 at 05:03 (UTC+6). The start is `run.sh unwatched steam` of `dev-log/92-apps/start-profile`.
+
+| `/data` and `/home` | This system | The seventh | Linux |
+|---|---:|---:|---:|
+| below one overlay, its changes in a tmpfs | 7.21, 7.03 | 11.25, 11.48 | 7.28, 7.40 |
+| no overlay, the home in memory | 7.13, 7.22 | 8.02 | |
+| on the disk, as a user has it | 7.99, 8.09, 7.94 | | |
+
+An overlay costs Steam nothing that two starts can show, and Steam starts below one as fast as on Linux. The first start in the tree took 9.31 s below the overlay and 7.43 with the home in memory. The other five programs started as on the twelfth system, no service failed, and the log was clean.
 
 ## Faults found on the way
 
@@ -72,7 +84,7 @@ Each once on 715e12591, the join with the closed twelfth, on x86-64, on i686 and
 * **The disk gets the same writes in the same order** as from the closed twelfth: 351 writes and 349 flushes of the load `overlay-writes.c`, on x86-64. `e2fsck` finds nothing after it.
 * The host tests `corefile`, `open`, `filemap`, `filecache`, `fd`, `devmap`, `pagecache`, `tmpfs` and `ext2` pass.
 
-**Not checked:** `tests/run overlay`, whose two cases run the same `check.c`; the power cuts of `ext2cut`; the LENOVO; Steam.
+**Not checked:** `tests/run overlay`, whose two cases run the same `check.c`, and the power cuts of `ext2cut` on this join. `runtime` of ext2cut passed on 1a37af15f, 6,218 cuts.
 
 ## What is left as it is
 
@@ -80,7 +92,7 @@ Each once on 715e12591, the join with the closed twelfth, on x86-64, on i686 and
 * A change made in a layer behind a mounted overlay is not seen while the name is in memory. Linux calls the result of such a change undefined.
 * The names of a merged directory are read again for each listing. Linux keeps the merged list until the directory changes.
 * A removal with the changes on ext2 takes 2.0 to 2.4 ms, before the branch too, and 20 us on Linux. The time goes to the flushes that put the whiteout on the disk before the name is gone. They must stay.
-* A change still runs under the big lock and the overlay's namespace lock.
+* The changes of one overlay run one at a time under its namespace lock. They left the big lock with #6939 ([other-volumes.md](other-volumes.md)).
 
 **What `redirect_dir=on` would need.** Today a directory that a lower layer has cannot be renamed: the call answers `EXDEV`, and the program copies the tree. Linux can write the old path into `trusted.overlay.redirect` of the moved directory. For that, a rename of a merged or lower directory would have to write the attribute before the move, each lookup below would have to read it and go on in the lower layers at the path it names, a copy-up would have to follow it, and an overlay mounted without the option would have to refuse such a tree or ignore the attribute as Linux does. No program that the project runs has asked for it.
 
