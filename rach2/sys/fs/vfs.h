@@ -728,8 +728,8 @@ typedef void (*vfs_option_emit)(void *out, const char *name, uint64_t value,
  * each time, as Linux counts a mount's holds for each processor (`mnt_pcp`,
  * fs/mount.h). An operation may leave, and a reference be given back, on
  * another processor than the one it began on, so only the sums over all of
- * them say how many are left (`vfs_mount_visits`, `vfs_mount_refs`). All
- * wrap. */
+ * them say how many are left (`vfs_mount_visits`, `vfs_mount_refs`). The
+ * kernel's own operations are counted apart (`vfs_kernel_enter`). All wrap. */
 struct vfs_visits {
     uint32_t entered;
     uint32_t left;
@@ -737,7 +737,9 @@ struct vfs_visits {
     uint32_t given;
     uint32_t opens;
     uint32_t releases;
-    uint32_t rest[10];
+    uint32_t kernel_entered;
+    uint32_t kernel_left;
+    uint32_t rest[8];
 };
 
 /* One table entry. `covered` is the held node of the directory this mount
@@ -843,6 +845,10 @@ struct vfs_mount {
     /* A lazy unmount has waited its second for the operations on this
      * mount to end (`reap_waiting`). Under the tree lock. */
     int outwaited;
+    /* That wait ended with only a program's operation left on the mount, which
+     * keeps it from then on, and whose call ends it (`op_outlasts` in vfs.c).
+     * Under the tree lock. */
+    int outlasted;
     /* On the base of a file system on a device, the number of the last
      * umount2(2) that took a mount of it from view, which waits for its end
      * when that was the last one (`volume_settle` in vfs.c). Under the tree
@@ -1744,12 +1750,18 @@ struct vfs_ending {
     const struct vfs_mount *mnt;
     int slot;
 };
-/** `vfs_enter` for who is to write all that `mnt` has to its medium. A mount
- * whose unmount waits for its operations is entered however long it has waited,
- * and the unmount then waits for this one too. Otherwise -EBUSY, with
- * `end->mnt` set when an unmount decides or writes, whose end
- * `vfs_ending_wait` waits for, and NULL for a mount that is not active. The
- * caller found `mnt` since it last slept, in the table or by the big lock. */
+/** `vfs_enter` for an operation of the kernel's own, which lasts no longer than
+ * the disk of `mnt` takes and waits for no program and no other mount: a turn
+ * of the flusher, a sync, a put of the name cache. An unmount waits for it
+ * however long it lasts, as Linux's waits for `s_umount`, where a program's
+ * that lasts is a user of the mount. `vfs_kernel_leave` ends it. */
+int vfs_kernel_enter(struct vfs_mount *mnt);
+/** `vfs_kernel_enter` for who is to write all that `mnt` has to its medium. A
+ * mount whose unmount waits for its operations is entered however long it has
+ * waited, and the unmount then waits for this one too. Otherwise -EBUSY, with
+ * `end->mnt` set when an unmount decides or writes, whose end `vfs_ending_wait`
+ * waits for, and NULL for a mount that is not active. The caller found `mnt`
+ * since it last slept, in the table or by the big lock. */
 int vfs_enter_sync(struct vfs_mount *mnt, struct vfs_ending *end);
 /** Wait until the unmount that `vfs_enter_sync` met has ended, with all it had
  * to write on the medium, or lets operations enter: 0, and the caller looks
@@ -1764,6 +1776,9 @@ int vfs_unmounts_wait(uint64_t deadline);
 /** End an operation `vfs_enter` counted, on this processor or another, and
  * wake an unmount that waits for the mount's operations to end. */
 void vfs_leave(struct vfs_mount *mnt);
+/** `vfs_leave` for an operation that `vfs_kernel_enter` or `vfs_enter_sync`
+ * counted. */
+void vfs_kernel_leave(struct vfs_mount *mnt);
 /**
  * The operations in flight on `mnt`. With the big lock held and the mount
  * no longer active, 0 says that none is and that none comes; otherwise none

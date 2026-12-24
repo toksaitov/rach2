@@ -1,6 +1,6 @@
 /**
  * vfs_unmount: the unmount functions of rach2/sys/fs/vfs.c, compiled whole
- * with substitutes for the calls they make, and checked in 34 checks, for
+ * with substitutes for the calls they make, and checked in 44 checks, for
  * the vfs-unmount case of tests/run usbdisk.
  *
  * Preparation copies the functions into unmount.inc. The substitutes for the
@@ -21,7 +21,9 @@
  * it, and the device's buffers dropped. The cases of a volume that copies in
  * another namespace kept check that the unmount ends it itself, once the
  * flusher has left it, and waits for another thread that is ending it or its
- * last copy. The USB disk rows test the same path with a real device.
+ * last copy. An operation of a program's that lasts refuses an unmount, or
+ * keeps a volume out of view until its call ends. The USB disk rows test the
+ * same path with a real device.
  */
 #include <errno.h>
 #include <stddef.h>
@@ -88,7 +90,8 @@ struct vfs_mount {
     struct vfs_mount *parent;
     void *root, *covered;
     const char *covered_path;
-    int state, inprogress, draining, claim;
+    int state, draining, claim;
+    int inprogress, kernel; /* a program's operations on it, and the kernel's own */
     uint32_t refs, drain_since;
     int on_parent;                        /* it counts on its parent */
     int loose;                            /* it has left the view and does not keep its parent */
@@ -97,6 +100,7 @@ struct vfs_mount {
     void *off_node;
     int locked;    /* the caller may not take it off */
     int outwaited; /* a lazy unmount waits for its operations no more */
+    int outlasted; /* and a program's keeps it */
     int hidden;    /* 1 out of the caller's view, 2 out of every view */
     int goes;      /* a copy in another namespace that an unmount takes along */
     uint32_t seq, taken_by;
@@ -254,21 +258,26 @@ static int getattr_any(struct vfs_mount *m, void *node, struct vfs_stat *st)
 {
     return vfs_getattr(m, node, st);
 }
-/** Count an operation on `m`. */
-static void mount_visit(struct vfs_mount *m)
+/** Count an operation on `m`, one of the kernel's own with `kernel`. */
+static void mount_visit(struct vfs_mount *m, int kernel)
 {
-    m->inprogress++;
+    *(kernel ? &m->kernel : &m->inprogress) += 1;
 }
 /** Entering a mount always succeeds. */
 static int vfs_enter(struct vfs_mount *m)
 {
-    mount_visit(m);
+    mount_visit(m, 0);
     return 0;
 }
 /** End an operation on `m`. */
 static void vfs_leave(struct vfs_mount *m)
 {
     m->inprogress--;
+}
+/** End an operation of the kernel's own on `m`. */
+static void vfs_kernel_leave(struct vfs_mount *m)
+{
+    m->kernel--;
 }
 /** Give the caller's root in `r`, and count the hold on it. */
 static int vfs_root_take(struct vfs_ref *r)
@@ -367,11 +376,16 @@ struct drain_wait;
 static struct vfs_mount *waited_for(const struct drain_wait *w);
 static int unmounts_wq;
 
+/* The tick, which moves only while a wait lasts to its end, and whether the
+ * operations of a case outlast the first wait for them. */
+static uint64_t kernel_ticks = 1;
+static int outlast;
+
 /** A wait for the mount of the `struct drain_wait` at `arg`: without the tree
  * lock and not for nothing, or the fixture aborts. It is counted. On
  * `unmounts_wq` another thread ends that mount meanwhile, and lets its base go
  * when it is a bind and its parent when it is a loose mount there; on the other
- * queue the operations on it end. */
+ * queue the operations on it end, or with `outlast` the time does, once. */
 static void wq_wait_event_nointr(int *q, int (*ready)(void *), void *arg)
 {
     struct vfs_mount *m = waited_for(arg);
@@ -388,8 +402,11 @@ static void wq_wait_event_nointr(int *q, int (*ready)(void *), void *arg)
             m->parent->children = NULL;
             m->parent->refs--;
         }
+    } else if (outlast) {
+        kernel_ticks += 1000;
+        outlast = 0;
     } else {
-        m->inprogress = 0;
+        m->inprogress = m->kernel = 0;
     }
     if (!ready(arg))
         abort();
@@ -457,8 +474,8 @@ static struct vfs_mount *fm_last;
  * it came in its place in the unmount. */
 static void filemap_unmount(struct vfs_mount *m)
 {
-    if (m->refs != 0 || m->bind_of || m->state != VFS_UNMOUNTING || m->inprogress != 0 ||
-        locks != 0 || syncs != 0 || prepares != 0)
+    if (m->refs != 0 || m->bind_of || m->state != VFS_UNMOUNTING ||
+        m->inprogress + m->kernel != 0 || locks != 0 || syncs != 0 || prepares != 0)
         fm_misplaced++;
     fm_unmounts++;
     fm_last = m;
@@ -542,9 +559,9 @@ static void vfs_umount_mark(struct vfs_mount *m)
     marked = m;
 }
 
-/* What comes to the volume the moment it has left the view: the flusher, or
- * another thread that ends the mount `ended`; or neither. */
-static int flusher_comes;
+/* What comes to the volume the moment it has left the view: the flusher, a
+ * program's walk, or another thread that ends the mount `ended`; or none. */
+static int flusher_comes, walk_comes;
 static struct vfs_mount *ended;
 
 /** Take the marked mount and its copies that go from view. */
@@ -557,7 +574,8 @@ static void vfs_umount_take(void)
         if (records[i].goes && records[i].bind_of == marked)
             vfs_mount_unsee(&records[i]);
     }
-    marked->inprogress += flusher_comes;
+    marked->kernel += flusher_comes;
+    marked->inprogress += walk_comes;
 }
 
 /** Begin a forced unmount as the type does. */
@@ -666,17 +684,27 @@ static uint32_t unmounts_draining;
 static uint32_t drain_waiters[2];
 static int drain_wq;
 
-/** The place of the waits for `m` in `drain_waiters`: one for all here. */
-static uint32_t drain_slot(const struct vfs_mount *m)
+/* The mounts that a program's operation keeps (`op_outlasts`). */
+static uint32_t mounts_outlasted;
+
+/** The place of the waits for the mount numbered `id` in `drain_waiters`: one
+ * for all here. */
+static uint32_t drain_slot(uint32_t id)
 {
-    (void)m;
+    (void)id;
     return 1;
+}
+
+/** The kernel's own operations in flight on `m`. */
+static uint32_t kernel_visits(const struct vfs_mount *m)
+{
+    return (uint32_t)m->kernel;
 }
 
 /** The operations in flight on `m`, a count of the model's record. */
 static uint32_t vfs_mount_visits(const struct vfs_mount *m)
 {
-    return (uint32_t)m->inprogress;
+    return (uint32_t)(m->inprogress + m->kernel);
 }
 
 /** Add `delta` to the count at `count`; the fixture has one thread. */
@@ -684,9 +712,6 @@ static uint32_t mount_count_add(uint32_t *count, int delta)
 {
     return *count += (uint32_t)delta;
 }
-
-/* The tick an unmount's drain begins at. */
-static const uint64_t kernel_ticks = 1;
 
 /** Wake the waiters on `q`; the fixture has none. */
 static void wq_wake_all(int *q)
@@ -771,7 +796,8 @@ static void setup(void)
     fm_last = NULL;
     loop_frees = loop_misplaced = 0;
     begins = 0;
-    flusher_comes = 0;
+    flusher_comes = walk_comes = outlast = 0;
+    mounts_outlasted = 0;
     ended = NULL;
 }
 
@@ -862,7 +888,7 @@ static void volume_cases(void)
     setup_copy();
     flusher_comes = 1;
     check(vfs_do_umount("/mnt/a/b", 0) == 0 && !records[4].state && syncs == 1 && waits == 1 &&
-              !records[4].inprogress,
+              !records[4].kernel,
           "an unmount waits for the flusher that came since, and ends the volume itself");
     setup_copy();
     ended = &records[4];
@@ -877,6 +903,35 @@ static void volume_cases(void)
     records[4].refs = 2;
     check(vfs_do_umount("/mnt/a/b", 0) == -EBUSY && records[4].state == VFS_ACTIVE && !waits,
           "a volume that a file keeps refuses the unmount");
+}
+
+/** Operations that outlast the first wait for them, a program's and the
+ * kernel's own, on a mount in view and on a volume that has left it. */
+static void lasting_cases(void)
+{
+    setup();
+    records[4].inprogress = outlast = 1;
+    check(vfs_do_umount("/mnt/a/b", 0) == -EBUSY && records[4].state == VFS_ACTIVE && !syncs &&
+              waits == 1 && !records[4].draining && !unmounts_draining,
+          "a program's operation that lasts refuses the unmount");
+    setup();
+    records[4].kernel = outlast = 1;
+    check(vfs_do_umount("/mnt/a/b", 0) == 0 && !records[4].state && syncs == 1 && waits == 2,
+          "one of the kernel's own is waited for however long it lasts");
+    setup_copy();
+    flusher_comes = outlast = 1;
+    check(vfs_do_umount("/mnt/a/b", 0) == 0 && !records[4].state && syncs == 1 && waits == 2,
+          "it waits for the flusher however long that takes");
+    setup_copy();
+    walk_comes = outlast = 1;
+    check(vfs_do_umount("/mnt/a/b", 0) == 0 && records[4].state == VFS_ACTIVE &&
+              records[4].hidden == 2 && records[4].outlasted && mounts_outlasted == 1 && !syncs &&
+              waits == 1,
+          "a program's operation that lasts keeps the volume, out of view");
+    records[4].inprogress = 0;
+    volume_settle(0);
+    check(!records[4].state && syncs == 1 && waits == 1 && !mounts_outlasted,
+          "the call it is of ends the volume at its end");
 }
 
 /** Make the last record a mount that has left the view on the live child, in
@@ -903,7 +958,7 @@ static void loose_cases(void)
               !waits,
           "an unmount ends a volume whose only mount has left the view");
     check(records[5].state == VFS_ACTIVE && !records[5].parent && !records[5].covered &&
-              !records[5].on_parent && records[5].refs == 1 && !records[5].inprogress &&
+              !records[5].on_parent && records[5].refs == 1 && !records[5].kernel &&
               puts_count == 3,
           "that mount stays with its file, on nothing, and its directory is let go of");
     setup_loose();
@@ -1030,9 +1085,10 @@ int main(void)
           "a target named as a directory below a removed device unmounts by its recorded name");
     bind_cases();
     volume_cases();
+    lasting_cases();
     loose_cases();
     if (failures)
         return 1;
-    puts("vfs-unmount: result: 39 checks passed");
+    puts("vfs-unmount: result: 44 checks passed");
     return 0;
 }

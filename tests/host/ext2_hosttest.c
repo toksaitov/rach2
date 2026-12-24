@@ -1139,6 +1139,18 @@ void vfs_leave(struct vfs_mount *m)
     (void)m;
 }
 
+/** Begin an operation of the kernel's own on the model's one mount: 0. */
+int vfs_kernel_enter(struct vfs_mount *m)
+{
+    return vfs_enter(m);
+}
+
+/** End an operation of `vfs_kernel_enter`. */
+void vfs_kernel_leave(struct vfs_mount *m)
+{
+    vfs_leave(m);
+}
+
 /** Drop the root and unmount, when a mount is up. */
 static void unmount_image(void)
 {

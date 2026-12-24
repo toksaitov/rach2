@@ -138,6 +138,10 @@ struct fs_struct {
  * counted as level 0. */
 #define NS_LEVELS 8
 
+/* What a thread leaves for the end of its call (`mounts_due`). */
+#define MOUNTS_DUE_REAP   1
+#define MOUNTS_DUE_VOLUME 2
+
 /* The capabilities, as Linux numbers them, 0 to CAP_LAST_CAP: the first
  * word of each of capget's sets has 0 to 31, the second the nine above. */
 #define CAP_CHOWN              0
@@ -437,9 +441,11 @@ struct process {
      * freed with the keeps. */
     struct walk_keep *walk_spare;
     /* The operations on mounts the thread has begun and not ended
-     * (`vfs_enter`), and whether it has left detached mounts for the end of
-     * its call to reap, since a thread on a mount would wait there for itself
-     * (`reap_after_walks` in vfs.c). */
+     * (`vfs_enter`), and what it has left for the end of its call, since a
+     * thread on a mount would wait there for itself: detached mounts to reap,
+     * MOUNTS_DUE_REAP (`reap_after_walks` in vfs.c), and with
+     * MOUNTS_DUE_VOLUME also volumes to end, whose unmount its operation
+     * outlasted (`outlasted_left`). */
     int32_t mount_ops;
     int mounts_due;
     /* Set once this process has been reported for running out of mappings, so

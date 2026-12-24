@@ -2191,14 +2191,14 @@ static void visits(void)
 
     drain_wakes = 0;
     m.state = VFS_ACTIVE;
-    drain_waiters[drain_slot(&m)] = 1;
+    drain_waiters[drain_slot(m.id)] = 1;
     check(vfs_enter(&other) == 0, "an operation enters another mount");
     vfs_leave(&other);
     check(drain_wakes == 0, "its end wakes no unmount of the first");
     check(vfs_enter(&m) == 0, "one enters the first");
     vfs_leave(&m);
     check(drain_wakes == 1, "whose end wakes it");
-    drain_waiters[drain_slot(&m)] = 0;
+    drain_waiters[drain_slot(m.id)] = 0;
     drain_waiters[0] = 1;
     check(vfs_enter(&other) == 0, "one enters the other again");
     vfs_leave(&other);

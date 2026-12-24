@@ -1667,6 +1667,12 @@ void vfs_leave(struct vfs_mount *mnt)
     leaves++;
 }
 
+/** The same for a mount that `vfs_enter_sync` entered. */
+void vfs_kernel_leave(struct vfs_mount *mnt)
+{
+    vfs_leave(mnt);
+}
+
 /** Not reached: no description here has a detached tree of mounts. */
 void vfs_tree_closed(struct mntns *ns)
 {

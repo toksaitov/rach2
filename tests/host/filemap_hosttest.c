@@ -825,6 +825,12 @@ void vfs_leave(struct vfs_mount *mnt)
     mount_enters--;
 }
 
+/** Leave a mount that `vfs_enter_sync` entered. */
+void vfs_kernel_leave(struct vfs_mount *mnt)
+{
+    vfs_leave(mnt);
+}
+
 /** Whether a record's writer is open now: opens less releases. */
 static int writers_open(void)
 {
