@@ -862,7 +862,7 @@ static int write_killable(void)
  * signal that ends its process puts one for every thread (`sig_group_end`):
  * Linux's `fatal_signal_pending`, which the core file's writer reads too
  * (`core_file_put`). 0 for a caller `write_killable` refuses. */
-static int write_killed(void)
+int ext2_write_killed(void)
 {
     return write_killable() && (current_proc->sig_pending & KSIG_BIT(SIGKILL)) != 0;
 }
@@ -883,7 +883,7 @@ static int batch_take(struct ext2_mount *em)
     if (ext2_batch_lock_killable(em) != 0) {
         return -EINTR;
     }
-    if (write_killed()) {
+    if (ext2_write_killed()) {
         ext2_batch_unlock(em);
         return -EINTR;
     }
@@ -915,7 +915,7 @@ static int drain_busy(struct ext2_mount *em, uint32_t *blk)
  * copy into, waiting for each such block with the lock let go, PLAN_TRIES
  * times before the drain waits under it; a strict mount takes it at once.
  * A `killable` caller, a writer waiting for room, gives up at SIGKILL
- * (`write_killed`): in the lock's line and once it holds the lock
+ * (`ext2_write_killed`): in the lock's line and once it holds the lock
  * (`batch_take`), so after `bcache_reserve`'s writes too, and in the wait
  * for a held block (`bcache_wait_unheld_killable`). 0 with the lock held,
  * the batch emptied by another meanwhile or not, or -EINTR without it.
@@ -1120,7 +1120,7 @@ static int drain_enter(struct ext2_mount *em, int killable)
     if (em->dev->flags & BLOCK_GONE) {
         return ext2_writeback_error(em, -EIO);
     }
-    if (killable && write_killed()) {
+    if (killable && ext2_write_killed()) {
         return -EINTR;
     }
     if (!ext2_em_strict(em)) {
@@ -1375,7 +1375,7 @@ int32_t ext2_writeback_fit(struct ext2_mount *em, struct ext2_node *n, uint64_t 
     int32_t rc;
     int tries, count;
 
-    if (write_killed()) {
+    if (ext2_write_killed()) {
         return -EINTR;
     }
     writeback_fetch(em, n, offset, len);
@@ -1401,7 +1401,7 @@ int32_t ext2_writeback_fit(struct ext2_mount *em, struct ext2_node *n, uint64_t 
         return rc;
     }
     rc = drain_stages(em, held, &count);
-    if (rc == 0 && write_killed()) {
+    if (rc == 0 && ext2_write_killed()) {
         rc = -EINTR;
     } else if (rc == 0) {
         ext2_plan_begin(em, PLAN_TRIES);

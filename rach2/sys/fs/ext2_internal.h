@@ -1331,6 +1331,7 @@ int ext2_batch_pending(const struct ext2_mount *em);
 int ext2_writeback_holds(const struct ext2_mount *em, const struct ext2_node *n);
 int ext2_writeback_keeps(struct ext2_mount *em, const struct ext2_node *n);
 int ext2_writeback_error(struct ext2_mount *em, int rc);
+int ext2_write_killed(void);
 int ext2_writeback_drain(struct ext2_mount *em);
 void ext2_writeback_close(struct ext2_mount *em, const struct ext2_node *node);
 int ext2_writeback_contiguous(struct ext2_mount *em, struct ext2_node *n, uint64_t offset,
