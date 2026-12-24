@@ -82,6 +82,18 @@ void *kmalloc(size_t n)
     return malloc(n);
 }
 
+/** `kmalloc`, zeroed. */
+void *kzalloc(size_t n)
+{
+    uint8_t *p = kmalloc(n);
+    size_t i;
+
+    for (i = 0; p && i < n; i++) {
+        p[i] = 0;
+    }
+    return p;
+}
+
 /** The host's free. */
 void kfree(void *p)
 {

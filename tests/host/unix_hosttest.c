@@ -1196,7 +1196,7 @@ int32_t fs_socket_lookup(const char *path, struct vfs_ref *ref, uint32_t *ino)
 }
 
 /** Let go of the hold `fs_socket_lookup` gave. */
-void vfs_ref_release(struct vfs_ref *ref)
+void fs_socket_release(struct vfs_ref *ref)
 {
     files_found--;
     ref->mnt = NULL;

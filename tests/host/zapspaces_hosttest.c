@@ -174,7 +174,7 @@ static void list_join_rows(void)
 
     mmap_write_lock(&mm_a);
     check(paging_fork_copy(&mm_a, &dir_b) == 0 && vm_copy(&mm_b.vm, &mm_a.vm) == 0 &&
-              paging_spaces_fork(&mm_b) == 0,
+              paging_spaces_fork(&mm_b, &mm_a) == 0,
           "a fork copies A into B");
     mmap_unlock(&mm_a);
     check(obj.spaces.count == 2 && listed(&mm_b) && (pte_of(&dir_b, V0) & PTE_P),

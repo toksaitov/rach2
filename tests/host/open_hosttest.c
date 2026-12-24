@@ -238,6 +238,7 @@ static int32_t fd_stat_ids(int pid, int fd, uint32_t *mnt_id, uint64_t *ino);
 static int32_t fs_socket_bind(const char *path, uint32_t mode, struct vfs_ref *ref, uint32_t *ino);
 static void fs_socket_unbind(struct vfs_ref *ref);
 static int32_t fs_socket_lookup(const char *path, struct vfs_ref *ref, uint32_t *ino);
+static void fs_socket_release(struct vfs_ref *ref);
 static int32_t fs_read_at(fd_entry_t *e, void *buf, uint32_t count, uint64_t off);
 static int loop_attach(int index, const char *path, int writable);
 static int loop_detach(int index);
@@ -250,7 +251,7 @@ static struct vfs_mount *fd_release_lock(const fd_entry_t *e);
 struct vm_file;
 struct shmem;
 static struct vm_file *filemap_new(const fd_entry_t *e);
-static struct vm_file *filemap_shared(const fd_entry_t *e, struct shmem *sh);
+static struct vm_file *filemap_shared(const fd_entry_t *e, struct shmem *sh, int writable);
 static struct vm_file *filemap_anon_shared(void);
 static void filemap_shmem_cut(struct shmem *sh, uint32_t first);
 static int filemap_holds(const void *node);
@@ -1836,7 +1837,7 @@ void *kmalloc(size_t size)
 /** The pages of a shared mapping of a disk file in memory: the
  * resident-read row's two, and none in any other row, whose mappings are
  * private. */
-uintptr_t shmem_resident(const struct shmem *sh, uint32_t pgoff)
+uintptr_t shmem_resident(struct shmem *sh, uint32_t pgoff)
 {
     (void)sh;
     if (resident_row && pgoff < 2) {
@@ -1848,16 +1849,45 @@ uintptr_t shmem_resident(const struct shmem *sh, uint32_t pgoff)
     return 0;
 }
 
-/** `shmem_resident` of each page. */
-uint32_t shmem_resident_run(const struct shmem *sh, uint32_t first, uint32_t count, uintptr_t *phys)
+/** `shmem_resident` of each page, with a reference for the mapping. */
+uint32_t shmem_lend_run(struct shmem *sh, uint32_t first, uint32_t count, int sized,
+                        uintptr_t *phys)
 {
     uint32_t i, have = 0;
 
+    (void)sized;
     for (i = 0; i < count; i++) {
         phys[i] = shmem_resident(sh, first + i);
         have |= (uint32_t)(phys[i] != 0) << i;
     }
+    frame_ref_some(phys, have, 1);
     return have;
+}
+
+/** Nothing: one thread needs no lock of the table's. */
+void shmem_init(struct shmem *sh)
+{
+    (void)sh;
+}
+
+/** Count a mapping that comes, or goes with `on` 0. */
+void shmem_map_count(struct shmem *sh, int on)
+{
+    sh->maps += on ? 1u : 0u - 1u;
+}
+
+/** Take the count of a writable mapping back. */
+void shmem_unmap_writable(struct shmem *sh)
+{
+    sh->writable--;
+}
+
+/** Fail the row: no file in memory is cut. */
+void paging_cut_spaces(struct vm_spaces *s, uint32_t first)
+{
+    (void)s;
+    (void)first;
+    check(0, "unexpected cut of a file in memory");
 }
 
 /** Fail the row: no page joins a shared mapping. */
@@ -2064,10 +2094,11 @@ int shmem_quota_full(const struct shmem *sh)
 }
 
 /** Fail the row: no shared page is mapped. */
-int shmem_get_page(struct shmem *sh, uint32_t pgoff, uintptr_t *phys)
+int shmem_get_page(struct shmem *sh, uint32_t pgoff, int sized, uintptr_t *phys)
 {
     (void)sh;
     (void)pgoff;
+    (void)sized;
     check(0, "unexpected shared page");
     *phys = 0;
     return -ENOMEM;

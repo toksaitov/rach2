@@ -3116,7 +3116,7 @@ struct shmem *filemap_shmem(const struct vm_file *f)
 }
 
 /** Not reached, as `filemap_shmem`. */
-uint64_t shmem_swapped_in(const struct shmem *sh, uint32_t first, uint32_t last)
+uint64_t shmem_swapped_in(struct shmem *sh, uint32_t first, uint32_t last)
 {
     (void)sh;
     (void)first;
