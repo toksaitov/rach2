@@ -1257,14 +1257,10 @@ static int32_t loopctl_write(fd_entry_t *entry, const char __user *buffer, uint3
     return rc < 0 ? (int32_t)rc : (int32_t)count;
 }
 
-/* A disk's window, a loop device's node and the loop devices' control need no
- * big lock: a transfer holds its description, which has the offset, the block
- * layer has locks of its own, and what a node says and who holds it is under
- * the lock of the disks' table or of the loop devices. */
-#define DISK_FREE                                                             \
-    (FILE_OPS_UNLOCKED | FILE_OPS_READS_UNLOCKED | FILE_OPS_WRITES_UNLOCKED | \
-     FILE_OPS_POLL_UNLOCKED | FILE_OPS_ENDS_UNLOCKED)
-
+/* A loop device's node. For it, as for a disk's window below, a transfer holds
+ * its description, which has the offset, the block layer has locks of its own,
+ * and what a node says and who holds it is under the lock of the disks' table
+ * or of the loop devices. */
 static const struct file_ops loop_ops = {
     loop_node_read, loop_node_write, dev_poll, loop_node_ioctl, loop_node_close, NULL,
     NULL,           DISK_FREE};

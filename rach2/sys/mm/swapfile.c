@@ -621,10 +621,8 @@ static int area_of(const struct vfs_ref *ref, const struct vfs_stat *st)
 
 /**
  * Take what `path` names for `sf`, a cleared record, unless an area has it, and
- * give its size in bytes in `*bytes`. The big lock is held for the walk alone,
- * and only while a KRFFS is mounted (`vfs_names_lock`): a file's locks and the
- * disks' table's are their own. 0 or `swap_on`'s errno, with what `sf` took by
- * then for `file_release`.
+ * give its size in bytes in `*bytes`. 0 or `swap_on`'s errno, with what `sf`
+ * took by then for `file_release`.
  */
 static int take_path(struct swap_file *sf, const char *path, uint64_t *bytes)
 {
