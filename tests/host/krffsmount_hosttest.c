@@ -185,6 +185,20 @@ void vfs_mount_flags_set(struct vfs_mount *m, uint32_t mask, uint32_t flags)
     m->flags = (m->flags & ~mask) | (flags & mask);
 }
 
+/** Make the mount read-only for a fault and count it, as the VFS does.
+ * Returns whether it was writable. */
+int vfs_mount_stop(struct vfs_mount *base, int error)
+{
+    int wrote = !(base->flags & VFS_MS_RDONLY);
+
+    base->flags |= VFS_MS_RDONLY;
+    base->stops++;
+    if (!base->write_error) {
+        base->write_error = error;
+    }
+    return wrote;
+}
+
 /** Turn the halted mount read-only, as vfs.c turns it and its binds. */
 void vfs_mount_halted(struct vfs_mount *base)
 {
@@ -967,7 +981,8 @@ static void failed_clean_flush(void)
     check(!(((krffs_node_t *)device)->mode & KRFFS_MODE_DIRTY),
           "failed clean-flag flush leaves device cache clean");
     fail_flush_at = 0;
-    check((mount.flags & VFS_MS_RDONLY) != 0, "failed clean-flag flush makes mount read-only");
+    check((mount.flags & VFS_MS_RDONLY) != 0 && mount.stops == 1,
+          "failed clean-flag flush makes mount read-only, which a remount under way sees");
     fd = open_name("retained");
     handle = fd_slot(&table, fd)->ofd->fhandle;
     check(kv_read(&mount, handle, &byte, 1, 0) == 1 && byte == 'D',
