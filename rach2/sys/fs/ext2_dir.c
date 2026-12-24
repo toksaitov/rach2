@@ -81,25 +81,59 @@ void ext2_window_close(struct ext2_window *w)
     w->copy = 0;
 }
 
+/** Share block `index` of directory `d` in the cache with `w`, when it is
+ * there. On a volume with checksums `*sound` says whether the block is known to
+ * have the right one, and is set when the cache knows it of the block shared;
+ * one it does not know is not shared. 0, or -errno. */
+static int window_share(struct ext2_mount *em, const struct ext2_node *d, struct ext2_window *w,
+                        uint32_t index, int *sound)
+{
+    ext2_blk_t b = 0;
+    int rc = ext2_block_at(em, d, index, &b);
+
+    if (rc != 0 || b == 0) {
+        return rc;
+    }
+    w->shared = ext2_block_share(em, READ_DATA, b, &w->data);
+    if (w->shared && !*sound) {
+        *sound = ext2_meta_sound(em, w->shared, (uint32_t)(w->data - w->shared->data), META_DIR);
+        if (!*sound) {
+            window_leave(w);
+        }
+    }
+    return 0;
+}
+
 /**
  * Move `w` to block `index` of directory `d`: shared in the cache when it is
  * there and the scan may, or else copied when it may, from the heap's page,
- * whose want leaves the scan to read each entry through the cache. 0, or
- * -EIO, with `w->unread` set when the read failed (`ext2_read_data`).
+ * whose want leaves the scan to read each entry through the cache. On a volume
+ * with checksums a block that nobody has checked since it was read is held once
+ * for that (`ext2_dir_hold`). 0, or -EIO, with `w->unread` set when the read
+ * failed (`ext2_read_data`).
  */
 static int window_move(struct ext2_mount *em, const struct ext2_node *d, struct ext2_window *w,
                        uint32_t index)
 {
-    ext2_blk_t b = 0;
-    int rc;
+    struct ext2_meta m;
+    int rc = 0, sound = !em->csum.on;
 
     window_leave(w);
     if (w->how & WINDOW_SHARE) {
-        rc = ext2_block_at(em, d, index, &b);
-        if (rc != 0) {
-            return rc;
+        rc = window_share(em, d, w, index, &sound);
+    }
+    if (rc == 0 && !sound) {
+        rc = ext2_dir_hold(em, d, index, META_READ, &m);
+        if (rc == 0) {
+            rc = ext2_meta_put(&m, 0);
+            sound = 1;
         }
-        w->shared = b ? ext2_block_share(em, READ_DATA, b, &w->data) : 0;
+        if (rc == 0 && (w->how & WINDOW_SHARE)) {
+            rc = window_share(em, d, w, index, &sound);
+        }
+    }
+    if (rc != 0) {
+        return rc;
     }
     if (!w->shared && (w->how & WINDOW_COPY)) {
         if (!w->copy) {
@@ -121,14 +155,14 @@ static int window_move(struct ext2_mount *em, const struct ext2_node *d, struct 
 }
 
 /**
- * Point `*head` at the entry header at `at` in directory `d`: into window
- * `w` when it has the block and the header fits in it, or else into `raw`. A
- * header in the window also has its name there once its lengths have been
- * checked. 0, or -EIO, with `w->unread` set when the read failed
- * (`ext2_read_data`).
+ * Point `*head` at the entry header at `at` in directory `d`, or at the eight
+ * bytes there of its index: into window `w` when it has the block and they fit
+ * in it, or else into `raw`. A header in the window also has its name there
+ * once its lengths have been checked. 0, or -EIO, with `w->unread` set when the
+ * read failed (`ext2_read_data`).
  */
-static int dir_header(struct ext2_mount *em, const struct ext2_node *d, struct ext2_window *w,
-                      uint32_t at, uint8_t raw[8], const uint8_t **head)
+int ext2_dir_word(struct ext2_mount *em, const struct ext2_node *d, struct ext2_window *w,
+                  uint32_t at, uint8_t raw[8], const uint8_t **head)
 {
     int64_t index = (int64_t)(at >> em->block_shift);
     uint32_t in = at & (em->block_size - 1);
@@ -187,7 +221,7 @@ int ext2_dir_scan_in(struct ext2_mount *em, const struct ext2_node *d, struct ex
         return -EIO;
     }
     in = at & (em->block_size - 1);
-    rc = dir_header(em, d, w, at, raw, &head);
+    rc = ext2_dir_word(em, d, w, at, raw, &head);
     if (rc != 0) {
         sc->unread = w->unread;
         return rc;
@@ -277,15 +311,19 @@ int ext2_names_equal(const char *a, const char *b)
 
 /** The record length of an entry with a name of `name_len` bytes: the
  * 8-byte header and the name, rounded up to 4. */
-static uint32_t dirent_len(uint32_t name_len)
+uint32_t ext2_dirent_len(uint32_t name_len)
 {
     return (8 + name_len + 3) & ~3u;
 }
 
-/** The space in an entry that can hold a new name. */
+/** The space in an entry that can hold a new name: none in the tail of a block
+ * of names, an empty record that has the block's checksum (`ext2_dir_seal`). */
 uint32_t ext2_dirent_room(const struct ext2_scan *sc)
 {
-    return sc->rec_len - (sc->ino == 0 ? 0 : dirent_len(sc->name_len));
+    if (sc->ino == 0) {
+        return sc->type == EXT2_FT_TAIL && sc->rec_len == EXT2_TAIL ? 0 : sc->rec_len;
+    }
+    return sc->rec_len - ext2_dirent_len(sc->name_len);
 }
 
 /** Prepare the summaries of `d` under its lock, if the directory is large
@@ -371,7 +409,7 @@ static void dir_hint_fill(const struct ext2_mount *em, struct ext2_dir_hint *h,
 /** Forget the summary of the block at `at` before its bytes can change.
  * The caller holds the directory lock alone, including on the write's error
  * path. */
-static void dir_forget(struct ext2_mount *em, struct ext2_node *d, uint32_t at)
+void ext2_dir_forget(struct ext2_mount *em, struct ext2_node *d, uint32_t at)
 {
     uint32_t index = at >> em->block_shift;
 
@@ -382,7 +420,7 @@ static void dir_forget(struct ext2_mount *em, struct ext2_node *d, uint32_t at)
 
 /** FNV-1a of the name as compared by `ext2_names_equal`, folded for the filter.
  * */
-static uint32_t dir_hash(const char *name)
+uint32_t ext2_name_sum(const char *name)
 {
     uint32_t hash = 2166136261u;
 
@@ -411,7 +449,7 @@ static int dir_maybe_name(const struct ext2_dir_hint *h, uint32_t hash)
 /** Put `name` in the filter of a summary. */
 static void dir_hint_name(struct ext2_dir_hint *h, const char *name)
 {
-    uint32_t hash = dir_hash(name);
+    uint32_t hash = ext2_name_sum(name);
     unsigned int i;
 
     for (i = 0; i < DIR_HINT_HASHES; i++, hash >>= 10) {
@@ -542,24 +580,78 @@ static int dir_block_wanted(const struct ext2_dir_hint *hint, const struct ext2_
 }
 
 /**
+ * Search the indexed directory `d` for the name in `m`, as `dir_search` does,
+ * in the blocks its index gives: the first that may have the name's hash, and
+ * those after it whose names go on with that hash. The room `m->room` asks for
+ * is looked for in the first alone, since a search finds the name from there
+ * on. `.` and `..` are in the root. Return what `dir_find_block` does, or
+ * EXT4_HTREE_DAMAGED, with `m` as it came, for an index that cannot be used.
+ */
+static int dir_search_index(struct ext2_mount *em, struct ext2_node *d, struct ext2_match *m)
+{
+    struct ext4_htree_way way;
+    struct ext2_window w;
+    struct ext2_room *room = m->room;
+    uint32_t from, len = (uint32_t)k_strlen(m->name);
+    int rc;
+
+    ext2_window_open(&w, WINDOW_SHARE | WINDOW_COPY);
+    if (ext2_names_equal(m->name, ".") || ext2_names_equal(m->name, "..")) {
+        rc = dir_find_block(em, d, &w, 0, 0, m);
+        ext2_window_close(&w);
+        return rc;
+    }
+    rc = ext4_htree_find(&way, em, d, &w, m->name, len);
+    while (rc == 0) {
+        rc = dir_find_block(em, d, &w, 0, way.leaf << em->block_shift, m);
+        if (m->room && m->room->found) {
+            m->room->found = EXT2_ROOM_HASHED;
+        }
+        m->room = 0;
+        if (rc != 0) {
+            break;
+        }
+        rc = ext4_htree_next(&way, &from);
+        if (rc != 1 || (from & ~1u) != way.hash.major) {
+            rc = rc == 1 ? 0 : rc;
+            break;
+        }
+        rc = 0;
+    }
+    ext2_window_close(&w);
+    m->room = room;
+    if (rc == EXT4_HTREE_DAMAGED && room) {
+        room->found = 0;
+    }
+    return rc;
+}
+
+/**
  * Search `d` for the name in `m`, and for the first entry with room for the
  * new one `m->room` asks for, starting at block offset `start` and wrapping
  * to it. Return what `dir_find_block` does. Skip only blocks whose complete
  * scan rules both out, and none during a check. A search for room alone ends
- * with it. The caller holds the directory lock, and shares it at most when it
- * asks for no room.
+ * with it. A name is looked for through the directory's index when it has one
+ * that can be used (`dir_search_index`). The caller holds the directory lock,
+ * and shares it at most when it asks for no room.
  */
 static int dir_search(struct ext2_mount *em, struct ext2_node *d, uint32_t start,
                       struct ext2_match *m)
 {
     struct ext2_window w;
-    uint32_t epoch = em->dir_check_epoch;
-    uint32_t count = epoch & 1u ? 0 : dir_hints(em, d);
-    uint32_t limit = (uint32_t)d->size, cursor = start;
+    uint32_t epoch = em->dir_check_epoch, count, limit = (uint32_t)d->size, cursor = start;
     int opened = 0, rc = 0;
 
     m->epoch = epoch;
-    m->hash = count && m->name ? dir_hash(m->name) : 0;
+    if (m->name && ext4_dir_indexed(em, d)) {
+        rc = dir_search_index(em, d, m);
+        if (rc != EXT4_HTREE_DAMAGED) {
+            return rc;
+        }
+        rc = 0;
+    }
+    count = epoch & 1u ? 0 : dir_hints(em, d);
+    m->hash = count && m->name ? ext2_name_sum(m->name) : 0;
     do {
         for (; cursor < limit; cursor += em->block_size) {
             uint32_t index = cursor >> em->block_shift;
@@ -811,27 +903,58 @@ static int dir_realign(struct ext2_mount *em, struct ext2_node *d, uint32_t *cur
 }
 
 /**
- * Begin to list directory `h` at `*cursor`, a byte offset, under a share of its
- * lock, which `list_end` gives back whatever this returns: 0; -ENOENT for a
- * directory removed while held; or -EIO, for a fenced one (`fenced`), or with
- * `*unread` set for a block that cannot be read. A change of the directory
- * since the handle's last entry, or a seek, realigns the cursor from its
- * block's start (`dir_realign`).
+ * Begin to list directory `h` at `*cursor`, under a share of its lock, which
+ * `list_end` gives back whatever this returns: 0; -ENOENT for a directory
+ * removed while held; -EIO, for a fenced one (`fenced`), or with `*unread` set
+ * for a block that cannot be read; or -ENOMEM. The cursor is a byte offset, or
+ * in a listing in the order of the hashes a position of that (`h->list`,
+ * `ext4_list_begin`). A change of the directory since the handle's last entry,
+ * or a seek, realigns a byte offset from its block's start (`dir_realign`).
  */
 static int list_begin(struct ext2_mount *em, struct ext2_dir_handle *h, uint32_t *cursor,
                       int *unread)
 {
     struct ext2_node *d = h->file.node;
+    int rc;
 
     *unread = 0;
     ext2_dir_share(d);
     if (d->fenced || d->unlinked) {
         return d->fenced ? -EIO : -ENOENT;
     }
+    rc = ext4_list_begin(em, h, *cursor);
+    if (rc != 0 || h->list) {
+        return rc;
+    }
     if (h->dir_version != d->dir_version || h->cursor != *cursor) {
         return dir_realign(em, d, cursor, unread);
     }
     return 0;
+}
+
+/** The next entry of the listing of `h` at `*cursor`, as `dir_next` gives it,
+ * in the order of the hashes when `h->list` says so. One of those counts as
+ * given when `ext4_list_take` has its name. */
+static int list_next(struct ext2_mount *em, struct ext2_dir_handle *h, struct ext2_window *w,
+                     uint32_t *cursor, struct vfs_dirent *ent, int *unread)
+{
+    uint32_t at, next;
+    int rc;
+
+    if (!h->list) {
+        return dir_next(em, h->file.node, w, cursor, ent, unread);
+    }
+    w->unread = 0;
+    rc = ext4_list_next(em, h, w, &at, &next);
+    if (rc != 1) {
+        *unread = w->unread;
+        return rc;
+    }
+    rc = dir_next(em, h->file.node, w, &at, ent, unread);
+    if (rc == 1) {
+        *cursor = next;
+    }
+    return rc;
 }
 
 /** End what `list_begin` began with the listing at `cursor` and its result
@@ -857,7 +980,7 @@ static void list_end(struct ext2_mount *em, struct ext2_dir_handle *h, uint32_t 
 
 /**
  * The `readdir` of `vfs_ops`: the next entry with an inode of directory
- * `handle` at `*cursor`, a byte offset, `.` and `..` included. Its type comes
+ * `handle` at `*cursor` (`list_begin`), `.` and `..` included. Its type comes
  * from the entry's file-type byte when the volume has the filetype feature,
  * and from the inode's mode otherwise, which costs a read of the inode. 1
  * with `ent` filled, 0 at the end, -ENOTDIR, or the errors of `list_begin`.
@@ -876,7 +999,10 @@ int ext2_readdir(struct vfs_mount *mnt, void *handle, uint32_t *cursor, struct v
     ext2_window_open(&w, 0);
     rc = list_begin(em, h, cursor, &unread);
     if (rc == 0) {
-        rc = dir_next(em, d, &w, cursor, ent, &unread);
+        rc = list_next(em, h, &w, cursor, ent, &unread);
+        if (rc == 1 && h->list) {
+            ext4_list_take(h->list, ent->name);
+        }
     }
     list_end(em, h, *cursor, rc, unread);
     return rc;
@@ -904,13 +1030,16 @@ int ext2_iterate(struct vfs_mount *mnt, void *handle, uint32_t *cursor, vfs_dire
     while (rc == 0) {
         uint32_t next = *cursor;
 
-        rc = dir_next(em, d, &w, &next, &ent, &unread);
+        rc = list_next(em, h, &w, &next, &ent, &unread);
         if (rc <= 0) {
             break;
         }
         rc = 0;
         if (put(arg, &ent, next)) {
             break;
+        }
+        if (h->list) {
+            ext4_list_take(h->list, ent.name);
         }
         *cursor = next;
     }
@@ -973,7 +1102,9 @@ int ext2_dir_find(struct ext2_mount *em, struct ext2_node *d, const char *name, 
  * first entry with room behind its name. The search starts at the block the
  * last entry went into and wraps around to it, so a directory that grows at its
  * end is not read whole for each name added to it; a block before that one
- * still takes a name before the directory grows. 1 when the name is there; 0
+ * still takes a name before the directory grows. In an indexed directory the
+ * place is in the one block where its index looks for the name first
+ * (EXT2_ROOM_HASHED), or there is none. 1 when the name is there; 0
  * when not, with `room` true until an entry of `d` changes; or
  * -errno. The caller holds the directory's lock, and keeps it to the entry.
  */
@@ -984,7 +1115,7 @@ int ext2_dir_find_room(struct ext2_mount *em, struct ext2_node *d, const char *n
 
     m.name = name;
     m.room = room;
-    room->need = dirent_len(name_len);
+    room->need = ext2_dirent_len(name_len);
     room->found = 0;
     return dir_search(em, d, d->add_from < d->size ? d->add_from : 0, &m);
 }
@@ -1014,7 +1145,7 @@ int ext2_dir_block_at(struct ext2_mount *em, const struct ext2_node *d, uint32_t
 static uint32_t dirent_encode(uint8_t *raw, uint32_t ino, uint32_t rec_len, const char *name,
                               uint32_t name_len, uint32_t type)
 {
-    uint32_t len = dirent_len(name_len);
+    uint32_t len = ext2_dirent_len(name_len);
 
     k_memset(raw, 0, len);
     LE32_PUT(raw, ino);
@@ -1025,50 +1156,187 @@ static uint32_t dirent_encode(uint8_t *raw, uint32_t ino, uint32_t rec_len, cons
     return len;
 }
 
-/** Write the entry naming `ino`, with the record length `rec_len`, at byte
- * `off` of the volume with WRITE_THROUGH; its type byte is `ftype` when the
- * volume has the filetype feature and 0 otherwise. 0, or -errno. */
-static int dirent_write(struct ext2_mount *em, uint64_t off, uint32_t ino, uint32_t rec_len,
-                        const char *name, uint32_t name_len, uint32_t ftype)
+/** Hold block `index` of directory `d` for `use`, as `ext2_meta_get_node` does,
+ * into `m`. One that cannot be read, or whose checksum is wrong, is reported to
+ * the mount's policy. 0, or -errno with nothing held. */
+int ext2_dir_hold(struct ext2_mount *em, const struct ext2_node *d, uint32_t index, int use,
+                  struct ext2_meta *m)
 {
-    uint8_t raw[8 + EXT2_NAME_MAX + 4]; /* the header, the name and its padding */
-    uint32_t type = (em->incompat & EXT2_INCOMPAT_FILETYPE) ? ftype : 0;
-    uint32_t len = dirent_encode(raw, ino, rec_len, name, name_len, type);
+    uint64_t off;
+    int rc = ext2_dir_block_at(em, d, index << em->block_shift, &off);
 
-    return ext2_write_bytes(em, off, raw, len, WRITE_THROUGH | WRITE_KIND(READ_DATA));
+    if (rc != 0) {
+        return rc;
+    }
+    rc = ext2_meta_get_node(em, META_DIR, d, off >> em->block_shift, use, m);
+    if (rc == -EIO) {
+        rc = ext2_dir_damaged(em, d->ino, "a block of it cannot be used");
+    }
+    return rc;
+}
+
+/** Write the `len` bytes at `raw` to byte `off` of the volume, inside one block
+ * of directory `d`: on a volume with a journal in the caller's handle, with the
+ * block's checksum, and without one with WRITE_THROUGH. 0, or -errno. */
+int ext2_dir_write(struct ext2_mount *em, const struct ext2_node *d, uint64_t off, const void *raw,
+                   uint32_t len)
+{
+    struct ext2_meta m;
+    int rc;
+
+    if (!em->journal) {
+        return ext2_write_bytes(em, off, raw, len, WRITE_THROUGH | WRITE_KIND(READ_DATA));
+    }
+    rc = ext2_meta_get_node(em, META_DIR, d, off >> em->block_shift, META_CHANGE, &m);
+    if (rc != 0) {
+        return rc == -EIO ? ext2_dir_damaged(em, d->ino, "a block of it cannot be used") : rc;
+    }
+    k_memcpy(m.data + ((uint32_t)off & (em->block_size - 1)), raw, len);
+    return ext2_meta_put(&m, 1);
+}
+
+/** Take a block for the missing block `index` of directory `d` in the caller's
+ * handle on a volume with a journal, hold it into `m`, and raise `d->blocks`.
+ * 0, or -errno with the block given back, though the inode has to be stored; a
+ * block of a tree, which cannot be, stops the journal. */
+static int dir_take(struct ext2_mount *em, struct ext2_node *d, uint32_t index, struct ext2_meta *m)
+{
+    struct ext2_run run;
+    uint32_t b = 0;
+    int rc, fresh = 0, tree = ext4_has_tree(em, d);
+
+    if (tree) {
+        rc = ext2_map(em, d, index, 1, EXT2_MAP_TAKE, &run);
+        fresh = (run.state & EXT2_RUN_NEW) != 0;
+    } else {
+        rc = ext2_map_alloc(em, d, index, &b, &fresh);
+        run.phys = b;
+    }
+    if (rc == 0 && !fresh) {
+        return ext2_dir_damaged(em, d->ino, "it has a block past its size");
+    }
+    if (rc != 0) {
+        return rc;
+    }
+    rc = ext2_meta_get_node(em, META_DIR, d, run.phys, META_NEW, m);
+    if (rc == 0) {
+        return 0;
+    }
+    if (!tree && index < EXT2_NDIR) {
+        ext2_node_slot_set(d, &d->block[index], 0, 0);
+        ext2_node_blocks_sub(d, em->block_size / 512);
+        ext2_block_unwind(em, b);
+        return rc;
+    }
+    klog(KLOG_CRIT, "ext2", "directory %d: a new block cannot be filled", (int)d->ino);
+    jbd2_abort(em->journal, rc);
+    return rc;
 }
 
 /**
- * Split the entry `old` at `off` for the new entry `entry`, of `len` bytes
- * with the rest of `old`'s record, which goes behind `old`'s name. 0, or
- * -errno.
+ * Put `image`, a whole block, behind the last block of directory `d`, whose
+ * index of it goes to `*index`, and store the inode with the new size, all in
+ * the caller's handle on a volume with a journal. The leave to change the
+ * inode's block is asked first, so that once the block is taken and held
+ * (`dir_take`) nothing fails but the journal. The caller holds the directory's
+ * lock alone. 0; -EFBIG for a directory that would pass 4 GiB less a block;
+ * -ENOSPC; or -errno, with the directory as it was or the journal stopped.
+ */
+int ext2_dir_append(struct ext2_mount *em, struct ext2_node *d, const uint8_t *image,
+                    uint32_t *index)
+{
+    struct ext2_meta m;
+    int rc;
+
+    if (d->size + em->block_size > 0xFFFFFFFFu) {
+        return -EFBIG;
+    }
+    rc = ext2_inode_store(em, d);
+    if (rc != 0) {
+        return rc;
+    }
+    *index = (uint32_t)(d->size >> em->block_shift);
+    rc = dir_take(em, d, *index, &m);
+    if (rc != 0) {
+        (void)ext2_inode_store(em, d);
+        return rc;
+    }
+    k_memcpy(m.data, image, em->block_size);
+    rc = ext2_meta_put(&m, 1);
+    if (rc == 0) {
+        ext2_dir_forget(em, d, *index << em->block_shift);
+        ext2_node_size_set(d, d->size + em->block_size);
+        rc = ext2_inode_store(em, d);
+    }
+    return rc;
+}
+
+/** Make the first block of the new directory `n`, whose parent is inode
+ * `parent`, with `.` and `..`, in the caller's handle on a volume with a
+ * journal. 0, or the errors of `ext2_dir_append` and -ENOMEM. */
+int ext2_dir_make(struct ext2_mount *em, struct ext2_node *n, uint32_t parent)
+{
+    uint32_t type = em->incompat & EXT2_INCOMPAT_FILETYPE ? EXT2_FT_DIR : 0, index;
+    uint8_t *block = kzalloc(em->block_size);
+    int rc;
+
+    if (!block) {
+        return -ENOMEM;
+    }
+    dirent_encode(block, n->ino, ext2_dirent_len(1), ".", 1, type);
+    dirent_encode(block + ext2_dirent_len(1), parent, 0, "..", 2, type);
+    ext2_dir_block_end(em, block, ext2_dirent_len(1));
+    rc = ext2_dir_append(em, n, block, &index);
+    kfree(block);
+    return rc;
+}
+
+/** Write the entry `name` of directory `d`, naming `n`, with the record length
+ * `rec_len`, at byte `off` of the volume (`ext2_dir_write`); its type byte is
+ * that of `n`'s mode when the volume has the filetype feature and 0 otherwise.
+ * 0, or -errno. */
+static int dirent_write(struct ext2_mount *em, const struct ext2_node *d, uint64_t off,
+                        const struct ext2_node *n, uint32_t rec_len, const char *name)
+{
+    uint8_t raw[8 + EXT2_NAME_MAX + 4]; /* the header, the name and its padding */
+    uint32_t type = (em->incompat & EXT2_INCOMPAT_FILETYPE) ? ext2_ftype_of(n->mode) : 0;
+    uint32_t len = dirent_encode(raw, n->ino, rec_len, name, (uint32_t)k_strlen(name), type);
+
+    return ext2_dir_write(em, d, off, raw, len);
+}
+
+/**
+ * Split the entry `old` of directory `d` at `off` for the new entry `entry`, of
+ * `len` bytes with the rest of `old`'s record, which goes behind `old`'s name.
+ * 0, or -errno.
  *
  * A sector is the unit the disk writes whole, so when the two headers and
- * the new name lie in one, one write does both. Otherwise the new entry
+ * the new name lie in one, one write does both; and so does one on a volume
+ * with a journal, whose commit is whole. Otherwise the new entry
  * is written into the slack behind the old name first, where the old
  * record still covers it, and then the old header is shortened to end
  * where the new one begins; a stop between the two leaves the old entry
  * spanning its record and the new one unreachable, which is the volume as
  * it was.
  */
-static int dirent_split(struct ext2_mount *em, uint64_t off, const struct ext2_scan *old,
-                        const uint8_t *entry, uint32_t len)
+static int dirent_split(struct ext2_mount *em, const struct ext2_node *d, uint64_t off,
+                        const struct ext2_scan *old, const uint8_t *entry, uint32_t len)
 {
     uint8_t pair[2 * (8 + EXT2_NAME_MAX + 4)];
-    uint32_t used = dirent_len(old->name_len);
+    uint32_t used = ext2_dirent_len(old->name_len);
     int rc;
 
-    if ((off >> 9) == ((off + used + len - 1) >> 9)) {
+    if (em->journal || (off >> 9) == ((off + used + len - 1) >> 9)) {
         dirent_encode(pair, old->ino, used, old->name, old->name_len, old->type);
         k_memcpy(pair + used, entry, len);
-        return ext2_write_bytes(em, off, pair, used + len, WRITE_THROUGH | WRITE_KIND(READ_DATA));
+        return ext2_dir_write(em, d, off, pair, used + len);
     }
-    rc = ext2_write_bytes(em, off + used, entry, len, WRITE_THROUGH | WRITE_KIND(READ_DATA));
+    rc = ext2_dir_write(em, d, off + used, entry, len);
     if (rc != 0) {
         return rc;
     }
     used = dirent_encode(pair, old->ino, used, old->name, old->name_len, old->type);
-    return ext2_write_bytes(em, off, pair, used, WRITE_THROUGH | WRITE_KIND(READ_DATA));
+    return ext2_dir_write(em, d, off, pair, used);
 }
 
 /**
@@ -1127,7 +1395,9 @@ void ext2_dir_block_note(struct ext2_mount *em, uint64_t off)
  * is -EIO here before any entry is written. 0, or -errno, with the entries
  * untouched.
  *
- * This driver keeps the linear entries only, which an index leaves readable
+ * On a volume with a journal the index of a directory is kept as its entries
+ * change (ext4_htree.c). Without one this driver keeps the linear entries only,
+ * which an index leaves readable
  * as they are: the index root lies in the slack of `..`, and each index
  * block is one empty entry spanning it. An index left set over changed
  * entries would be stale, so the flag goes, as Linux's ext2 drops it on
@@ -1160,7 +1430,7 @@ void ext2_dir_block_note(struct ext2_mount *em, uint64_t off)
  */
 int ext2_dir_settle(struct ext2_mount *em, struct ext2_node *d)
 {
-    int indexed = (d->flags & EXT2_INDEX_FL) != 0;
+    int indexed = (d->flags & EXT2_INDEX_FL) != 0 && !(em->journal && ext4_dir_hashed(em));
     int rc;
 
     if (d->fenced) {
@@ -1169,16 +1439,17 @@ int ext2_dir_settle(struct ext2_mount *em, struct ext2_node *d)
     if (!indexed && !d->unstored) {
         return 0;
     }
-    EXT2_NODE_SET(d, flags, d->flags & ~EXT2_INDEX_FL);
+    if (indexed) {
+        EXT2_NODE_SET(d, flags, d->flags & ~EXT2_INDEX_FL);
+    }
     rc = ext2_inode_store(em, d);
     if (rc == 0) {
         rc = ext2_inode_commit(em, d);
     }
     if (rc != 0) {
         EXT2_NODE_SET(d, flags, d->flags | (indexed ? EXT2_INDEX_FL : 0));
-        return rc;
     }
-    return 0;
+    return rc;
 }
 
 /**
@@ -1204,8 +1475,8 @@ int ext2_name_settle(struct ext2_mount *em, struct ext2_node *d, struct ext2_nod
 }
 
 /**
- * Add `name` naming node `n` of file type `ftype` to directory `d` in a new
- * block at its end, for `ext2_dir_add`, which found no room:
+ * Add `name` naming node `n` to directory `d` in a new block at its end, on a
+ * volume without a journal, for `ext2_dir_add`, which found no room:
  * the block allocated and written with one empty entry spanning it
  * (`ext2_shared_block_new`), chained with `i_blocks` and covered by the size in
  * one store of the inode, and the entry written last. On a mount that writes
@@ -1231,9 +1502,9 @@ int ext2_name_settle(struct ext2_mount *em, struct ext2_node *d, struct ext2_nod
  * blocks its index can need, or -errno.
  */
 static int dir_grow(struct ext2_mount *em, struct ext2_node *d, const char *name,
-                    struct ext2_node *n, uint32_t ftype, int how)
+                    struct ext2_node *n, int how)
 {
-    uint32_t name_len = (uint32_t)k_strlen(name);
+    uint32_t len = ext2_dirent_len((uint32_t)k_strlen(name));
     uint32_t index = (uint32_t)(d->size >> em->block_shift);
     uint32_t b;
     uint64_t off;
@@ -1271,12 +1542,79 @@ static int dir_grow(struct ext2_mount *em, struct ext2_node *d, const char *name
     }
     d->add_from = index << em->block_shift;
     (void)dir_hints(em, d);
-    dir_forget(em, d, d->add_from);
+    ext2_dir_forget(em, d, d->add_from);
     rc = ext2_removal_order(em, d, off);
     if (rc == 0) {
-        rc = dirent_write(em, off, n->ino, em->block_size, name, name_len, ftype);
+        rc = dirent_write(em, d, off, n, em->block_size, name);
     }
-    return rc == 0 ? ext2_name_commit(em, d, n, off, dirent_len(name_len), how) : rc;
+    return rc == 0 ? ext2_name_commit(em, d, n, off, len, how) : rc;
+}
+
+/** Give directory `d` a block of names with nothing in it, in the caller's
+ * handle on a volume with a journal, and `room` its place. 0, or the errors of
+ * `ext2_dir_append` and -ENOMEM. */
+static int room_append(struct ext2_mount *em, struct ext2_node *d, struct ext2_room *room)
+{
+    uint8_t *block = kzalloc(em->block_size);
+    uint32_t index;
+    int rc;
+
+    if (!block) {
+        return -ENOMEM;
+    }
+    ext2_dir_block_end(em, block, 0);
+    rc = ext2_dir_append(em, d, block, &index);
+    kfree(block);
+    if (rc == 0) {
+        k_memset(&room->entry, 0, sizeof(room->entry));
+        room->entry.rec_len = ext2_dir_end(em);
+        room->at = index << em->block_shift;
+        room->found = 1;
+    }
+    return rc;
+}
+
+/**
+ * See that directory `d` has a place for the new name `name`, in the caller's
+ * handle on a volume with a journal: `*room` as the caller found it, or NULL
+ * when nobody looked, and then in `here`, to which `*room` points. An indexed
+ * directory takes a name only where its index looks for it, so a full block
+ * there is split, one step at a time (`ext4_htree_split`); a directory whose
+ * one block is full gets an index; any other one more block. An index that
+ * cannot be used is given up, or the name refused (`ext4_htree_drop`). At most
+ * the index goes, another is made, and both it and the leaf are split. 0;
+ * -EEXIST for a name that is there; -ENOSPC; or -errno.
+ */
+static int room_make(struct ext2_mount *em, struct ext2_node *d, const char *name,
+                     const struct ext2_room **room, struct ext2_room *here)
+{
+    uint32_t len = (uint32_t)k_strlen(name);
+    int step, indexed, rc;
+
+    for (step = 0; step < 6; step++) {
+        indexed = ext4_dir_indexed(em, d);
+        if (!*room) {
+            rc = ext2_dir_find_room(em, d, indexed ? name : NULL, len, here);
+            if (rc != 0) {
+                return rc < 0 ? rc : -EEXIST;
+            }
+            *room = here;
+        }
+        if (indexed ? (*room)->found == EXT2_ROOM_HASHED : (*room)->found) {
+            return 0;
+        }
+        rc = indexed ? ext4_htree_split(em, d, name, len) : ext4_htree_make(em, d);
+        if (rc == EXT4_HTREE_NONE) {
+            *room = here;
+            return room_append(em, d, here);
+        }
+        rc = rc == EXT4_HTREE_DAMAGED ? ext4_htree_drop(em, d) : rc;
+        if (rc != 0) {
+            return rc;
+        }
+        *room = NULL;
+    }
+    return ext2_dir_damaged(em, d->ino, "its index has no room for a name");
 }
 
 /** The byte of the volume of byte `at` of directory `d` into `*off`, for an
@@ -1292,7 +1630,9 @@ static int entry_place(struct ext2_mount *em, struct ext2_node *d, uint32_t at, 
 /**
  * Add `name` naming node `n`, whose mode is set, to directory `d`: in the
  * entry `room` that `ext2_dir_find_room` found for it, whole when it is empty
- * and else split; or, when it found none, in a new block (`dir_grow`). With
+ * and else split; or, when it found none, in a new block (`dir_grow`), or on a
+ * volume with a journal where `room_make` finds or makes it, in the caller's
+ * handle, which has room for EXT2_DIR_ADD_ROOM blocks and `d`'s inode. With
  * `room` NULL the place is looked for here, for a rename, which may have
  * removed an entry of `d` since its search for the name. The entry itself is
  * the last write, and on a mount that writes back is kept as `how` says and
@@ -1304,7 +1644,7 @@ static int entry_place(struct ext2_mount *em, struct ext2_node *d, uint32_t at, 
 int ext2_dir_add(struct ext2_mount *em, struct ext2_node *d, const char *name, struct ext2_node *n,
                  int how, const struct ext2_room *room)
 {
-    uint32_t name_len = (uint32_t)k_strlen(name), ftype = ext2_ftype_of(n->mode);
+    uint32_t name_len = (uint32_t)k_strlen(name);
     const struct ext2_scan *sc;
     struct ext2_room here;
     uint8_t entry[8 + EXT2_NAME_MAX + 4];
@@ -1323,15 +1663,17 @@ int ext2_dir_add(struct ext2_mount *em, struct ext2_node *d, const char *name, s
         return rc;
     }
     ext2_dir_changed(d);
-    if (!room) {
+    if (em->journal) {
+        rc = room_make(em, d, name, &room, &here);
+    } else if (!room) {
         rc = ext2_dir_find_room(em, d, NULL, name_len, &here);
-        if (rc != 0) {
-            return rc;
-        }
         room = &here;
     }
+    if (rc != 0) {
+        return rc;
+    }
     if (!room->found) {
-        return dir_grow(em, d, name, n, ftype, how);
+        return dir_grow(em, d, name, n, how);
     }
     sc = &room->entry;
     rc = entry_place(em, d, room->at, &off);
@@ -1341,11 +1683,11 @@ int ext2_dir_add(struct ext2_mount *em, struct ext2_node *d, const char *name, s
     d->add_from = room->at & ~(em->block_size - 1u);
     dir_hint_added(em, d, room->at, name);
     if (sc->ino == 0) {
-        rc = dirent_write(em, off, n->ino, sc->rec_len, name, name_len, ftype);
+        rc = dirent_write(em, d, off, n, sc->rec_len, name);
     } else {
         used = dirent_encode(entry, n->ino, ext2_dirent_room(sc), name, name_len,
-                             (em->incompat & EXT2_INCOMPAT_FILETYPE) ? ftype : 0);
-        rc = dirent_split(em, off, sc, entry, used);
+                             (em->incompat & EXT2_INCOMPAT_FILETYPE) ? ext2_ftype_of(n->mode) : 0);
+        rc = dirent_split(em, d, off, sc, entry, used);
     }
     return rc == 0 ? ext2_name_commit(em, d, n, off, sc->rec_len, how) : rc;
 }
@@ -1361,7 +1703,7 @@ int ext2_dir_add(struct ext2_mount *em, struct ext2_node *d, const char *name, s
  * (`ext2_name_commit`, `ext2_path_commit`), so none reaches the device on the
  * strength of the one removed. `gone` is as for `ext2_dir_remove_at`. 0; 1 with
  * nothing removed, for `ext2_dir_remove_at`, after `ext2_links_commit` for a
- * file; or
+ * file, always on a volume with a journal, whose commits need no order; or
  * -errno.
  */
 int ext2_dir_remove_new(struct ext2_mount *em, struct ext2_node *d, uint32_t at, uint32_t prev_at,
@@ -1374,7 +1716,7 @@ int ext2_dir_remove_new(struct ext2_mount *em, struct ext2_node *d, uint32_t at,
     uint64_t off;
     int rc;
 
-    if (ext2_dir_block_at(em, d, first ? at : prev_at, &off) != 0 ||
+    if (em->journal || ext2_dir_block_at(em, d, first ? at : prev_at, &off) != 0 ||
         !bcache_entry_noted(em->dev, off >> BCACHE_BLOCK_SHIFT)) {
         return 1;
     }
@@ -1451,9 +1793,9 @@ int ext2_dir_set_dotdot(struct ext2_mount *em, struct ext2_node *d, uint32_t par
                 return rc;
             }
             ext2_dir_changed(d);
-            dir_forget(em, d, here);
+            ext2_dir_forget(em, d, here);
             LE32_PUT(raw, parent);
-            rc = ext2_write_bytes(em, off, raw, 4, WRITE_THROUGH | WRITE_KIND(READ_DATA));
+            rc = ext2_dir_write(em, d, off, raw, 4);
             return rc == 0 ? ext2_dir_commit(em, off, 4, DIR_ORDER) : rc;
         }
     }

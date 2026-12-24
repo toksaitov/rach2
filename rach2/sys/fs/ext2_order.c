@@ -1099,7 +1099,7 @@ static int removal_write(struct ext2_mount *em, struct ext2_node *d, uint32_t at
                          const struct ext2_removal *r)
 {
     ext2_dir_hint_removed(em, d, at, r->room);
-    return ext2_write_bytes(em, r->off, r->raw, r->len, WRITE_THROUGH | WRITE_KIND(READ_DATA));
+    return ext2_dir_write(em, d, r->off, r->raw, r->len);
 }
 
 /** Put on the medium what the removal `r` of the last name of `gone` waits for
@@ -1247,7 +1247,7 @@ int ext2_dir_replace(struct ext2_mount *em, struct ext2_node *d, uint32_t at,
     LE16_PUT(raw + 4, sc->rec_len);
     raw[6] = (uint8_t)sc->name_len;
     raw[7] = (em->incompat & EXT2_INCOMPAT_FILETYPE) ? (uint8_t)ext2_ftype_of(n->mode) : 0;
-    rc = ext2_write_bytes(em, off, raw, 8, WRITE_THROUGH | WRITE_KIND(READ_DATA));
+    rc = ext2_dir_write(em, d, off, raw, 8);
     rc = rc == 0 ? ext2_dir_commit(em, off, 8, DIR_NOW) : rc;
     if (rc == 0 && !ext2_em_strict(em)) {
         name_only(em, d, n, off >> BCACHE_BLOCK_SHIFT, off >> BCACHE_BLOCK_SHIFT);

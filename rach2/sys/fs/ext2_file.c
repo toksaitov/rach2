@@ -53,6 +53,7 @@ void ext2_release(struct vfs_mount *mnt, void *handle)
     ext2_writeback_close(ext2_em_of(mnt), node);
     ext2_closed_note(ext2_em_of(mnt), node);
     if (h != &node->file_handle) {
+        ext4_list_free(((struct ext2_dir_handle *)(void *)h)->list);
         kfree(h);
     }
     ext2_put(mnt, node);

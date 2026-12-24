@@ -210,9 +210,8 @@ struct ext2_new {
  * volume with a journal; none releases a block of metadata. Each block counts
  * once, however often it changes.
  */
-#define NAME_ROOM \
-    (EXT2_MAP_ROOM + 2) /* an entry's block, new at worst, and the directory's inode */
-#define NEW_ROOM  (3 + EXT2_ORPHAN_ROOM) /* a new inode, its bitmap, descriptor and note */
+#define NAME_ROOM (EXT2_DIR_ADD_ROOM + 1) /* a name in a directory, and the directory's inode */
+#define NEW_ROOM  (3 + EXT2_ORPHAN_ROOM)  /* a new inode, its bitmap, descriptor and note */
 #define ACLS_ROOM 4 /* its attribute block, with bitmap and descriptor, and the superblock */
 #define DATA_ROOM 3 /* its first block, with bitmap and descriptor */
 #define LOSE_ROOM (1 + EXT2_ORPHAN_ROOM) /* an inode that loses or gets a name, and its note */

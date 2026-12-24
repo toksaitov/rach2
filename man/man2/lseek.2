@@ -1,4 +1,4 @@
-.Dd November 1, 2026
+.Dd December 25, 2026
 .Dt LSEEK 2
 .Os
 .Sh NAME
@@ -139,7 +139,8 @@ A directory of
 or
 .Pa /proc
 takes the place of any entry through 2147483647.
-A directory of ext2, whose place is a byte of the directory, takes any
+A directory of ext2 or ext3, whose place is a byte of the directory or
+stands for the hash of a name, takes any
 place through the largest offset a file of its volume takes, as on Linux,
 where it is the volume's
 .Va s_maxbytes :
@@ -151,10 +152,17 @@ It takes
 and
 .Dv SEEK_HOLE
 from the directory's size.
-Its listing goes on from the first record that starts at that byte or
+Where the place is a byte, the listing goes on from the first record that
+starts at that byte or
 after it in the same block, so a place a listing gave stays valid after
 entries are removed and their space is reused by another name.
 A place past the directory's end lists nothing.
+On a volume with a journal a directory with an index of hashes, or of one
+block, is listed in the order of the hashes, and a place is a number up to
+2147483647 made of a hash.
+It stays valid whatever is added or removed.
+A seek to it goes on from the first name whose hash gives that place, so a name
+that shares the place with another may be listed again.
 A directory of another file system takes 0 and each place its listing
 gives, which the kernel finds by reading the listing from its start, and
 no other place, since what a place means is the file system's own; Linux

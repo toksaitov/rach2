@@ -707,9 +707,10 @@ static const struct meta_rule {
     {READ_BITMAP, 0, 0}, /* META_BLOCK_BITMAP */
     {READ_BITMAP, 0, 0}, /* META_INODE_BITMAP */
     {READ_SLOT, 0, 0},   /* META_INODE */
-    {READ_DATA, 0, 0},   /* META_DIR */
-    {READ_ATTR, 0, 0},   /* META_ATTR */
-    {READ_MAP, 0, 0},    /* META_POINTERS */
+    /* META_DIR */
+    {READ_DATA, ext2_dir_check, ext2_dir_seal},
+    {READ_ATTR, 0, 0}, /* META_ATTR */
+    {READ_MAP, 0, 0},  /* META_POINTERS */
     /* META_EXTENT */
     {READ_MAP, ext4_extent_check, ext4_extent_seal},
     /* META_ORPHAN */
@@ -721,18 +722,20 @@ static const struct meta_rule {
  * checked as, 4 bits for each KiB from bit 16 on, in those of its first. */
 #define CHECKED_KIND_SHIFT(at) (16u + (at) / 1024u * 4u)
 
-/** Whether the block of `m` was checked as one of its kind since its bytes came
- * from the disk or from another writer. On a damaged volume one block may stand
- * in two maps, and what is sound as one kind says nothing of another. */
-static int meta_checked(const struct ext2_meta *m)
+/** Whether the volume's block at byte `at` of `b`, held or shared, was checked
+ * as one of kind `kind` since its bytes came from the disk or from another
+ * writer. On a damaged volume one block may stand in two maps, and what is
+ * sound as one kind says nothing of another. */
+int ext2_meta_sound(const struct ext2_mount *em, const struct bbuf *b, uint32_t at, int kind)
 {
-    uint32_t bits = checked_sectors(m->at, m->em->block_size);
+    uint32_t bits = checked_sectors(at, em->block_size);
 
-    return (m->b->checked & bits) == bits &&
-           ((m->b->checked >> CHECKED_KIND_SHIFT(m->at)) & 15u) == (uint32_t)m->kind;
+    return (b->checked & bits) == bits &&
+           ((b->checked >> CHECKED_KIND_SHIFT(at)) & 15u) == (uint32_t)kind;
 }
 
-/** Note that the block of `m` is sound as one of its kind (`meta_checked`). */
+/** Note that the block of `m` is sound as one of its kind (`ext2_meta_sound`).
+ */
 static void meta_checked_set(struct ext2_meta *m)
 {
     uint32_t shift = CHECKED_KIND_SHIFT(m->at);
@@ -742,8 +745,8 @@ static void meta_checked_set(struct ext2_meta *m)
 }
 
 /** Make the block of `m`, held, ready for its use: sound, by its kind's check
- * when it was not checked as that kind (`meta_checked`), and with the journal's
- * leave when the caller changes it. 0 or -errno. */
+ * when it was not checked as that kind (`ext2_meta_sound`), and with the
+ * journal's leave when the caller changes it. 0 or -errno. */
 static int meta_ready(struct ext2_meta *m)
 {
     const struct meta_rule *rule = &meta_rules[m->kind];
@@ -753,7 +756,7 @@ static int meta_ready(struct ext2_meta *m)
     if (m->at + size > m->b->bytes) {
         return -EIO;
     }
-    if (m->use != META_NEW && !meta_checked(m)) {
+    if (m->use != META_NEW && !ext2_meta_sound(m->em, m->b, m->at, m->kind)) {
         rc = rule->check ? rule->check(m) : 0;
     }
     if (rc == 0 && m->use != META_READ) {
