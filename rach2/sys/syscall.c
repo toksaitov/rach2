@@ -4774,15 +4774,15 @@ static void _syscall_handler(isr_params_t *params)
  * same way (`file_walk`), and statfs and the calls that change attributes by a
  * descriptor take it for a file whose type changes it, or counts its blocks,
  * under it (`fd_attr_lock`, `statfs_of_mount`). ustat takes it to ask a type
- * without `reads_unlocked` for its counts (`ksys_ustat_counts`). chdir, fchdir
- * and chroot take it for a directory of a type that has its nodes under it,
- * /dev, /proc and /sys among them, and for what changes elsewhere keep them
- * from finishing without it (`chdir_unlocked`); the store of the directory
- * takes none, whoever shares the record. Every other step those calls make
- * takes the locks of what it touches; the user-memory copies take the big lock
- * until address spaces have locks of their own. The forms of an architecture's
- * own, i686's split offsets and the i386 calls of x86-64, are marked as its
- * tables are filled (`arch_syscall_init`, `ia32_syscall_init`).
+ * without `reads_unlocked` for its counts (`ksys_ustat_counts`). chdir, chroot
+ * and inotify_add_watch take it as the calls on names do, while a KRFFS is
+ * mounted (`dir_from_user`), and fchdir and a watch through a descriptor's link
+ * for a file of a KRFFS; the store of the directory takes none, whoever shares
+ * the record. Every other step those calls make takes the locks of what it
+ * touches; the user-memory copies take the big lock until address spaces have
+ * locks of their own. The forms of an architecture's own, i686's split offsets
+ * and the i386 calls of x86-64, are marked as its tables are filled
+ * (`arch_syscall_init`, `ia32_syscall_init`).
  */
 static void unlock_file_calls(void)
 {
