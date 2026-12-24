@@ -120,8 +120,8 @@ dir 0755 /sbin
 file 0755 /sbin/init build/utils/sbin/init-metal
 file 0755 /bin/mke2fs build/vendor/e2fsprogs/mke2fs
 
-# e2fsprogs' checker, resizer and tuner beside mke2fs, as Debian has them
-# in /sbin; the overlay links fsck.ext2 and e2label to them.
+# e2fsprogs' checker, resizer and tuner beside mke2fs, as Debian has them in
+# /sbin; the overlay links fsck.ext2, fsck.ext3, fsck.ext4 and e2label to them.
 file 0755 /sbin/e2fsck build/vendor/e2fsprogs/e2fsck
 # What e2fsck -p may mend after a power cut, beside upstream's list.
 file 0644 /etc/e2fsck.conf vendor/e2fsprogs/e2fsck.conf

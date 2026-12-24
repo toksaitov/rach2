@@ -134,6 +134,8 @@ freeramdisk 1 busybox-util-linux
 fremovexattr 2 getxattr
 fsck 8 busybox-e2fsprogs
 fsck.ext2 8 e2fsck
+fsck.ext3 8 e2fsck
+fsck.ext4 8 e2fsck
 fsck.minix 1 busybox-util-linux
 fsetxattr 2 getxattr
 fstat64 2 stat
@@ -251,6 +253,8 @@ mkdirat 2 mkdir
 mkdosfs 1 busybox-util-linux
 mkfifo 1 busybox-coreutils
 mkfs.ext2 8 mke2fs
+mkfs.ext3 8 mke2fs
+mkfs.ext4 8 mke2fs
 mkfs.minix 1 busybox-util-linux
 mkfs.vfat 1 busybox-util-linux
 mknod 1 busybox-coreutils

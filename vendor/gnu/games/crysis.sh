@@ -117,11 +117,11 @@ if [ "$action" != install ] && [ ! -d "$base/game" ]; then
         "which crysis.sh install makes from GOG's installer"
 fi
 if [ -n "$user_state" ]; then
-    awk '$2 == "/data" && $3 == "ext2" { ok = 1 }
-         END { exit !ok }' /proc/mounts || die '/data must be an ext2 mount'
+    awk '$2 == "/data" && $3 ~ /^ext[234]$/ { ok = 1 }
+         END { exit !ok }' /proc/mounts || die '/data must be a mount of ext2, ext3 or ext4'
 else
-    awk '$2 == "/data" && $3 == "ext2" && $4 ~ /(^|,)rw(,|$)/ { ok = 1 }
-         END { exit !ok }' /proc/mounts || die '/data must be a writable ext2 mount'
+    awk '$2 == "/data" && $3 ~ /^ext[234]$/ && $4 ~ /(^|,)rw(,|$)/ { ok = 1 }
+         END { exit !ok }' /proc/mounts || die '/data must be a writable mount of ext2, ext3 or ext4'
 fi
 assets=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 [ -r "$assets/game.sha256" ] || assets=/usr/share/rach2/crysis
