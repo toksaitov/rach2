@@ -4460,7 +4460,8 @@ static void _syscall_handler(isr_params_t *params)
  * a directory, fstatat, newfstatat and statx stat a path the name cache
  * finishes or a descriptor fstat admits (`stat_at_unlocked`), and open,
  * openat and openat2 without a RESOLVE_ flag make a read-only descriptor of
- * such a file (`open_unlocked`), and
+ * such a file (`open_unlocked`), as openat2 does with one
+ * (`openat2_unlocked`), and
  * access, faccessat and faccessat2 check a path the name cache finishes
  * (`access_unlocked`), and readlink and readlinkat read a link it finds
  * (`readlink_unlocked`), each taking the big lock for anything else; poll,

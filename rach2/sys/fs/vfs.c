@@ -2224,6 +2224,7 @@ static int walk_to_object(const struct vpath *vp, int rc, int parent, int flags)
 struct walk_name {
     char *buf;
     int len;
+    int anchored; /* it starts at a scoped walk's anchor, and not at the root */
 };
 
 /** Start the record `wn` in `buf`, which may be NULL, again at the walk's
@@ -2232,6 +2233,7 @@ static void walk_name_root(struct walk_name *wn, char *buf)
 {
     wn->buf = buf;
     wn->len = buf ? 0 : -1;
+    wn->anchored = 0;
 }
 
 /**
@@ -2447,6 +2449,7 @@ static void walk_name_anchor(struct walk_name *wn, char *buf, const struct walk_
     if (buf && rules && rules->scope) {
         k_memcpy(buf, rules->scope->anchor_real, rules->scope->anchor_len);
         wn->len = (int)rules->scope->anchor_len;
+        wn->anchored = 1;
     }
 }
 
@@ -5023,13 +5026,12 @@ void vfs_cached_release(struct vfs_ref *ref)
 }
 
 /** One attempt at `path`, as `vfs_resolve_cached` says and with its arguments,
- * by the walk `w`, whose `seen`, `cached` and `kept_big` the caller has set. A
- * text too long to go on with after a link is a miss, since it may have
- * slashes and dots that the canonical path has not. */
+ * by the walk `w`, whose `seen`, `cached`, `kept_big`, `leaf` and `record` the
+ * caller has set. A text too long to go on with after a link is a miss, since
+ * it may have slashes and dots that the canonical path has not. */
 static __inline__ int resolve_once(struct walk *w, const struct vfs_ref *start, const char *path,
-                                   int flags, struct vfs_ref *out, struct vfs_name **entry)
+                                   int flags, struct vfs_ref *out)
 {
-    struct walk_record record;
     struct vfs_ref held;
     const char *rest;
     int rc;
@@ -5040,17 +5042,11 @@ static __inline__ int resolve_once(struct walk *w, const struct vfs_ref *start, 
         (current_proc && current_proc->walk_replay)) {
         return VFS_CACHED_MISS;
     }
-    record.real = NULL;
-    record.entry = entry;
-    record.scope = NULL;
-    record.dir = NULL;
     w->flags = flags;
     w->cwd = !start && path[0] != '/';
     w->no_page = 1;
     w->real = (flags & VFS_WALK_REAL_IDS) != 0;
-    w->leaf = NULL;
     w->leafcap = 0;
-    w->record = &record;
     rc = walk_run(w, start, path, 0);
     if (rc == 0) {
         *out = w->cur;
@@ -5058,32 +5054,78 @@ static __inline__ int resolve_once(struct walk *w, const struct vfs_ref *start, 
     return rc == WALK_AGAIN || rc == -ENAMETOOLONG ? VFS_CACHED_MISS : rc;
 }
 
+/** Set the record of a walk of `resolve_once` that follows no rules and keeps
+ * the entry of the last name in `entry`, or with NULL none. */
+static __inline__ void record_entry(struct walk_record *record, struct vfs_name **entry)
+{
+    record->real = NULL;
+    record->entry = entry;
+    record->scope = NULL;
+    record->dir = NULL;
+}
+
 int vfs_resolve_cached(const struct vfs_ref *start, struct walk_seen *seen, const char *path,
                        int flags, struct vfs_ref *out, struct vfs_name **entry)
 {
+    struct walk_record record;
     struct walk w;
 
     if (entry) {
         *entry = NULL;
     }
+    record_entry(&record, entry);
     w.seen = seen;
     w.cached = 1;
     w.kept_big = NULL;
-    return resolve_once(&w, start, path, flags, out, entry);
+    w.leaf = NULL;
+    w.record = &record;
+    return resolve_once(&w, start, path, flags, out);
+}
+
+int vfs_resolve_cached_scoped(const struct vfs_scope *scope, struct walk_seen *seen,
+                              const char *path, int flags, struct vfs_ref *out,
+                              struct vfs_scoped *end)
+{
+    struct walk_record record;
+    struct walk w;
+    int rc;
+
+    if (end->entry) {
+        *end->entry = NULL;
+    }
+    if (end->leaf) {
+        end->leaf[0] = '\0';
+    }
+    record_entry(&record, end->entry);
+    record.real = end->real;
+    record.scope = scope;
+    w.seen = seen;
+    w.cached = 1;
+    w.kept_big = NULL;
+    w.leaf = end->leaf;
+    w.record = &record;
+    rc = resolve_once(&w, &scope->anchor, path, flags, out);
+    if (rc == 0) {
+        end->anchored = w.name.anchored;
+    }
+    return rc == -EAGAIN && !(scope->resolve & VFS_RESOLVE_CACHED) ? VFS_CACHED_MISS : rc;
 }
 
 int vfs_resolve_attrs(const struct vfs_ref *start, struct walk_seen *seen, const char *path,
                       int flags, struct vfs_ref *out, int *big)
 {
+    struct walk_record record;
     struct walk w;
 
     *big = 0;
+    record_entry(&record, NULL);
     w.seen = seen;
     w.cached = 0;
     w.kept_big = big;
+    w.leaf = NULL;
+    w.record = &record;
     return resolve_once(&w, start, path,
-                        (flags & (VFS_WALK_NOFOLLOW | VFS_WALK_REAL_IDS)) | VFS_WALK_TABLES, out,
-                        NULL);
+                        (flags & (VFS_WALK_NOFOLLOW | VFS_WALK_REAL_IDS)) | VFS_WALK_TABLES, out);
 }
 
 int vfs_resolve(const struct vfs_ref *start, const char *path, int flags, struct vfs_ref *out,

@@ -1330,6 +1330,33 @@ struct vfs_found {
 int vfs_resolve_scoped(const struct vfs_scope *scope, const char *path, int flags,
                        struct vfs_ref *out, char *leaf, char *real, struct vfs_found *found);
 
+/* What `vfs_resolve_cached_scoped` tells of its walk beside the node, and where
+ * it puts it. */
+struct vfs_scoped {
+    struct vfs_name **entry; /* for the file's entry, or NULL */
+    char *real;              /* VFS_PATH_MAX bytes for the path the walk took */
+    char *leaf;              /* VFS_NAME_MAX + 1 bytes for a missing name, or NULL */
+    int anchored;            /* `real` starts at the anchor, and not at the caller's root */
+};
+
+/**
+ * `vfs_resolve_scoped` by one attempt that never takes the big lock, as
+ * `vfs_resolve_cached` makes it, with that call's `seen`, `flags`, `out` and
+ * entry and its answers beside those of the rules. The anchor needs no path:
+ * `scope`'s has 0 bytes, and `end->real` takes the path the walk took from the
+ * anchor, or from the caller's root for an absolute path that does not start at
+ * the anchor and after an absolute link that does not, as `end->anchored` says;
+ * it is an empty string for a path that does not fit. An absolute path of a
+ * scope with neither BENEATH nor IN_ROOT needs no anchor, which is then NULLs.
+ * With VFS_WALK_CREATE and `end->leaf` a last name that is not there is 0 too,
+ * with its directory in `out` and the name in `end->leaf`, which is "" on every
+ * other answer. The walk climbs by `..` only to a directory it came down from,
+ * so none above the anchor. An anchor inside /proc, /sys or /dev is a miss.
+ */
+int vfs_resolve_cached_scoped(const struct vfs_scope *scope, struct walk_seen *seen,
+                              const char *path, int flags, struct vfs_ref *out,
+                              struct vfs_scoped *end);
+
 /** Move the walk sequence (`vfs_seq_begin`, walkseq.h) for a change of
  * what a mount namespace sees mounted where: a mount, an unmount, a copy, a
  * hide, a `pivot_root`, or a process joining or leaving a namespace. */
