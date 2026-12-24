@@ -503,7 +503,7 @@ static int cow_fault(struct mm *mm, uintptr_t addr);
 static int page_private(struct mm *mm, uintptr_t addr, int writable);
 static uint32_t frame_maps(uintptr_t frame);
 static int frame_get(uintptr_t phys);
-static uint32_t frame_word(uintptr_t frame);
+static uint32_t refs_word(uintptr_t frame);
 static void frame_unref_run(const uintptr_t *phys, uint32_t n);
 static int install_entry(struct mm *mm, uintptr_t page, uintptr_t phys, pte_t flags,
                          const uint32_t *seq, int ref);
@@ -2230,7 +2230,7 @@ static uintptr_t rmap_frame(pte_t e)
     if (!PTE_MAPPED(e) || !pte_resident(e) || phys == 0 || frame >= _frames_number) {
         return 0;
     }
-    word = frame_word(frame);
+    word = refs_word(frame);
     return word == 0 || word >= FRAME_REF_MAX ? 0 : phys;
 }
 
@@ -2380,7 +2380,7 @@ static int take_defer(const page_dir_t *dir, uintptr_t va, uintptr_t phys, uint3
     if (!b || b->helds == UNMAP_BATCH_HELD || frame >= _frames_number) {
         return 0;
     }
-    refs = frame_word(frame); /* the entry's reference keeps it above 0 */
+    refs = refs_word(frame); /* the entry's reference keeps it above 0 */
     if (refs == 0 || refs >= FRAME_REF_MAX) {
         return 0;
     }
@@ -4795,7 +4795,7 @@ int paging_frames_exhausted(void)
 }
 
 /** The word of `frame`, read once: an atomic step on it goes on from here. */
-static uint32_t frame_word(uintptr_t frame)
+static uint32_t refs_word(uintptr_t frame)
 {
     return *(const volatile uint32_t *)&_frames[frame];
 }
@@ -4846,7 +4846,7 @@ static void frame_take(uintptr_t frame)
 static void frame_make_anon(uintptr_t phys)
 {
     uintptr_t frame = phys / PAGE_SIZE;
-    uint32_t word = frame < _frames_number ? frame_word(frame) : 0;
+    uint32_t word = frame < _frames_number ? refs_word(frame) : 0;
 
     if (word != 0 && word < FRAME_REF_MAX && anon_mark(frame, 1)) {
         lru_make_anon(phys); /* a mapped page made a private copy where it stands */
@@ -5344,7 +5344,7 @@ void free_frame(uintptr_t phys)
 int paging_frame_is_device(uintptr_t phys)
 {
     uintptr_t frame = phys / PAGE_SIZE;
-    uint32_t word = frame < _frames_number ? frame_word(frame) : FRAME_ABSENT;
+    uint32_t word = frame < _frames_number ? refs_word(frame) : FRAME_ABSENT;
 
     return word >= FRAME_REF_MAX && word != FRAME_LISTED;
 }
@@ -6202,7 +6202,7 @@ static int frame_hold(uintptr_t frame, uint32_t n)
         return 0;
     }
     do {
-        was = frame_word(frame);
+        was = refs_word(frame);
         if (was == 0 || was >= FRAME_REF_MAX - n) {
             return 0;
         }
@@ -6227,7 +6227,7 @@ static uint32_t frame_drop(uintptr_t frame, uint32_t n, int *last)
         return 0;
     }
     do {
-        was = frame_word(frame);
+        was = refs_word(frame);
         if (was < n || was >= FRAME_REF_MAX) {
             return was == FRAME_LISTED ? 0 : was;
         }
@@ -6280,7 +6280,7 @@ void frame_unpin(uintptr_t phys)
  * state word. */
 static uint32_t frame_maps(uintptr_t frame)
 {
-    uint32_t word = frame < _frames_number ? frame_word(frame) : FRAME_ABSENT;
+    uint32_t word = frame < _frames_number ? refs_word(frame) : FRAME_ABSENT;
 
     return word >= FRAME_REF_MAX ? 0 : word % FRAME_PIN_BIAS;
 }
@@ -6288,7 +6288,7 @@ static uint32_t frame_maps(uintptr_t frame)
 int frame_pinned(uintptr_t phys)
 {
     uintptr_t frame = phys / PAGE_SIZE;
-    uint32_t word = frame < _frames_number ? frame_word(frame) : 0;
+    uint32_t word = frame < _frames_number ? refs_word(frame) : 0;
 
     return word >= FRAME_PIN_BIAS && word < FRAME_REF_MAX;
 }

@@ -86,6 +86,8 @@ static void proc_set_comm(struct process *p, const char *path);
 static void setup_process_stack(struct process *proc, void (*entry_point)(void));
 static struct process *kthread_create(const char *name, void (*entry)(void));
 static struct process *kthread_create_data(const char *name, void (*entry)(void), void *data);
+static struct process *kthread_create_on_cpu(const char *name, void (*entry)(void), void *data,
+                                             int cpu);
 struct tgroup;
 static struct tgroup *tgroup_new(struct process *leader);
 static void tgroup_put(struct tgroup *tg);
