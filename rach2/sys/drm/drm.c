@@ -149,10 +149,8 @@ void drm_dev_get(struct drm_device *dev)
 }
 
 /* Atomic, as Linux's kref (drm_drv.c:810-829), since a buffer object's
- * last reference, which holds the device, may go on any processor. The
- * driver's `release` then runs with or without the big lock, as after a
- * queued commit's end (`commit_run`), so it reaches only what is the
- * device's own. */
+ * last reference, which holds the device, may go on any processor, so the
+ * driver's `release` reaches only what is the device's own. */
 void drm_dev_put(struct drm_device *dev)
 {
     uint32_t old, flags;
@@ -681,19 +679,15 @@ int drm_primary_open(struct drm_device *dev)
     return found;
 }
 
-/** The close of a node's last descriptor of an open file description,
- * which the descriptor's release calls without the big lock: the release
- * of the file reaches the display, the syncobjs and the driver, and takes
- * it. */
+/** The close of a node's last descriptor of an open file description:
+ * the release of its file. */
 static void drm_node_close(fd_entry_t *e)
 {
     struct drm_file *file = (struct drm_file *)e->priv;
 
     if (file) {
         e->priv = NULL;
-        bkl_enter();
         drm_file_release(file);
-        bkl_exit();
     }
 }
 
@@ -925,33 +919,23 @@ static int32_t drm_node_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
     return drm_ioctl((struct drm_file *)e->priv, request, arg);
 }
 
-/** mmap of a node: a buffer object's pages (`drm_gem_mmap`), under the big
- * lock on a device without DRIVER_KMS_UNLOCKED, which keeps its objects under
- * it. */
+/** mmap of a node: a buffer object's pages (`drm_gem_mmap`). */
 static int32_t drm_node_mmap(fd_entry_t *e, struct vma *vma)
 {
-    struct drm_file *file = (struct drm_file *)e->priv;
-    int big = !drm_core_check_feature(file->dev, DRIVER_KMS_UNLOCKED);
-    int32_t rc;
-
-    if (big) {
-        bkl_enter();
-    }
-    rc = drm_gem_mmap(file, vma);
-    if (big) {
-        bkl_exit();
-    }
-    return rc;
+    return drm_gem_mmap((struct drm_file *)e->priv, vma);
 }
 
-/* read and poll take only the event lock; ioctl takes the big lock for a
- * row without DRM_UNLOCKED, close for the file's release, and mmap for a
- * device that needs it. */
-static const struct file_ops drm_fops = {
-    drm_read,       NULL,
-    drm_poll,       drm_node_ioctl,
-    drm_node_close, drm_node_mmap,
-    NULL,           FILE_OPS_UNLOCKED | FILE_OPS_POLL_UNLOCKED | FILE_OPS_MMAP_UNLOCKED};
+/* No operation needs the big lock, as none of Linux's takes a lock of the
+ * whole kernel. */
+static const struct file_ops drm_fops = {drm_read,
+                                         NULL,
+                                         drm_poll,
+                                         drm_node_ioctl,
+                                         drm_node_close,
+                                         drm_node_mmap,
+                                         NULL,
+                                         FILE_OPS_UNLOCKED | FILE_OPS_POLL_UNLOCKED |
+                                             FILE_OPS_MMAP_UNLOCKED | FILE_OPS_ENDS_UNLOCKED};
 
 /** Whether the held descriptor belongs to this DRM core's node operations. */
 int drm_is_file(const fd_entry_t *entry)
@@ -968,140 +952,99 @@ int drm_is_file(const fd_entry_t *entry)
 /* The core's ioctls, Linux 6.12's drm_ioctls with their flags. A number no
  * row names answers EINVAL. */
 static const struct drm_ioctl_desc drm_ioctls[] = {
-    DRM_IOCTL_DEF(DRM_IOCTL_VERSION, drm_version, DRM_RENDER_ALLOW | DRM_UNLOCKED),
-    DRM_IOCTL_DEF(DRM_IOCTL_GET_UNIQUE, drm_getunique, DRM_UNLOCKED),
-    DRM_IOCTL_DEF(DRM_IOCTL_GET_MAGIC, drm_getmagic, DRM_UNLOCKED),
-    DRM_IOCTL_DEF(DRM_IOCTL_GET_CLIENT, drm_getclient, DRM_UNLOCKED),
-    DRM_IOCTL_DEF(DRM_IOCTL_GET_STATS, drm_getstats, DRM_UNLOCKED),
-    DRM_IOCTL_DEF(DRM_IOCTL_GET_CAP, drm_getcap, DRM_RENDER_ALLOW | DRM_UNLOCKED),
-    DRM_IOCTL_DEF(DRM_IOCTL_SET_CLIENT_CAP, drm_setclientcap, DRM_UNLOCKED),
-    DRM_IOCTL_DEF(DRM_IOCTL_SET_VERSION, drm_setversion, DRM_MASTER | DRM_UNLOCKED),
+    DRM_IOCTL_DEF(DRM_IOCTL_VERSION, drm_version, DRM_RENDER_ALLOW),
+    DRM_IOCTL_DEF(DRM_IOCTL_GET_UNIQUE, drm_getunique, 0),
+    DRM_IOCTL_DEF(DRM_IOCTL_GET_MAGIC, drm_getmagic, 0),
+    DRM_IOCTL_DEF(DRM_IOCTL_GET_CLIENT, drm_getclient, 0),
+    DRM_IOCTL_DEF(DRM_IOCTL_GET_STATS, drm_getstats, 0),
+    DRM_IOCTL_DEF(DRM_IOCTL_GET_CAP, drm_getcap, DRM_RENDER_ALLOW),
+    DRM_IOCTL_DEF(DRM_IOCTL_SET_CLIENT_CAP, drm_setclientcap, 0),
+    DRM_IOCTL_DEF(DRM_IOCTL_SET_VERSION, drm_setversion, DRM_MASTER),
 
-    DRM_IOCTL_DEF(DRM_IOCTL_SET_UNIQUE, drm_invalid_op,
-                  DRM_AUTH | DRM_MASTER | DRM_ROOT_ONLY | DRM_UNLOCKED),
-    DRM_IOCTL_DEF(DRM_IOCTL_BLOCK, drm_noop, DRM_AUTH | DRM_MASTER | DRM_ROOT_ONLY | DRM_UNLOCKED),
-    DRM_IOCTL_DEF(DRM_IOCTL_UNBLOCK, drm_noop,
-                  DRM_AUTH | DRM_MASTER | DRM_ROOT_ONLY | DRM_UNLOCKED),
-    DRM_IOCTL_DEF(DRM_IOCTL_AUTH_MAGIC, drm_authmagic, DRM_MASTER | DRM_UNLOCKED),
+    DRM_IOCTL_DEF(DRM_IOCTL_SET_UNIQUE, drm_invalid_op, DRM_AUTH | DRM_MASTER | DRM_ROOT_ONLY),
+    DRM_IOCTL_DEF(DRM_IOCTL_BLOCK, drm_noop, DRM_AUTH | DRM_MASTER | DRM_ROOT_ONLY),
+    DRM_IOCTL_DEF(DRM_IOCTL_UNBLOCK, drm_noop, DRM_AUTH | DRM_MASTER | DRM_ROOT_ONLY),
+    DRM_IOCTL_DEF(DRM_IOCTL_AUTH_MAGIC, drm_authmagic, DRM_MASTER),
 
-    DRM_IOCTL_DEF(DRM_IOCTL_SET_MASTER, drm_setmaster_ioctl, DRM_UNLOCKED),
-    DRM_IOCTL_DEF(DRM_IOCTL_DROP_MASTER, drm_dropmaster_ioctl, DRM_UNLOCKED),
+    DRM_IOCTL_DEF(DRM_IOCTL_SET_MASTER, drm_setmaster_ioctl, 0),
+    DRM_IOCTL_DEF(DRM_IOCTL_DROP_MASTER, drm_dropmaster_ioctl, 0),
 
-    DRM_IOCTL_DEF(DRM_IOCTL_ADD_DRAW, drm_noop,
-                  DRM_AUTH | DRM_MASTER | DRM_ROOT_ONLY | DRM_UNLOCKED),
-    DRM_IOCTL_DEF(DRM_IOCTL_RM_DRAW, drm_noop,
-                  DRM_AUTH | DRM_MASTER | DRM_ROOT_ONLY | DRM_UNLOCKED),
-    DRM_IOCTL_DEF(DRM_IOCTL_FINISH, drm_noop, DRM_AUTH | DRM_UNLOCKED),
-    DRM_IOCTL_DEF(DRM_IOCTL_WAIT_VBLANK, drm_wait_vblank_ioctl, DRM_UNLOCKED | DRM_KMS),
-    DRM_IOCTL_DEF(DRM_IOCTL_UPDATE_DRAW, drm_noop,
-                  DRM_AUTH | DRM_MASTER | DRM_ROOT_ONLY | DRM_UNLOCKED),
+    DRM_IOCTL_DEF(DRM_IOCTL_ADD_DRAW, drm_noop, DRM_AUTH | DRM_MASTER | DRM_ROOT_ONLY),
+    DRM_IOCTL_DEF(DRM_IOCTL_RM_DRAW, drm_noop, DRM_AUTH | DRM_MASTER | DRM_ROOT_ONLY),
+    DRM_IOCTL_DEF(DRM_IOCTL_FINISH, drm_noop, DRM_AUTH),
+    DRM_IOCTL_DEF(DRM_IOCTL_WAIT_VBLANK, drm_wait_vblank_ioctl, 0),
+    DRM_IOCTL_DEF(DRM_IOCTL_UPDATE_DRAW, drm_noop, DRM_AUTH | DRM_MASTER | DRM_ROOT_ONLY),
 
-    DRM_IOCTL_DEF(DRM_IOCTL_GEM_CLOSE, drm_gem_close_ioctl,
-                  DRM_RENDER_ALLOW | DRM_UNLOCKED | DRM_KMS),
-    DRM_IOCTL_DEF(DRM_IOCTL_GEM_FLINK, drm_gem_flink_ioctl, DRM_AUTH | DRM_UNLOCKED | DRM_KMS),
-    DRM_IOCTL_DEF(DRM_IOCTL_GEM_OPEN, drm_gem_open_ioctl, DRM_AUTH | DRM_UNLOCKED | DRM_KMS),
+    DRM_IOCTL_DEF(DRM_IOCTL_GEM_CLOSE, drm_gem_close_ioctl, DRM_RENDER_ALLOW),
+    DRM_IOCTL_DEF(DRM_IOCTL_GEM_FLINK, drm_gem_flink_ioctl, DRM_AUTH),
+    DRM_IOCTL_DEF(DRM_IOCTL_GEM_OPEN, drm_gem_open_ioctl, DRM_AUTH),
 
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_GETRESOURCES, drm_mode_getresources,
-                  DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_GETRESOURCES, drm_mode_getresources, DRM_MODESET_LOCK),
 
     DRM_IOCTL_DEF(DRM_IOCTL_PRIME_HANDLE_TO_FD, drm_prime_handle_to_fd_ioctl, DRM_RENDER_ALLOW),
     DRM_IOCTL_DEF(DRM_IOCTL_PRIME_FD_TO_HANDLE, drm_prime_fd_to_handle_ioctl, DRM_RENDER_ALLOW),
 
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_GETPLANERESOURCES, drm_mode_getplane_res,
-                  DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_GETCRTC, drm_mode_getcrtc,
-                  DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_SETCRTC, drm_mode_setcrtc,
-                  DRM_MASTER | DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_GETPLANE, drm_mode_getplane,
-                  DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_SETPLANE, drm_mode_setplane,
-                  DRM_MASTER | DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_CURSOR, drm_mode_cursor_ioctl,
-                  DRM_MASTER | DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_GETGAMMA, drm_mode_gamma_get_ioctl,
-                  DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_SETGAMMA, drm_mode_gamma_set_ioctl,
-                  DRM_MASTER | DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_GETENCODER, drm_mode_getencoder,
-                  DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_GETCONNECTOR, drm_mode_getconnector,
-                  DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_ATTACHMODE, drm_noop, DRM_MASTER | DRM_UNLOCKED),
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_DETACHMODE, drm_noop, DRM_MASTER | DRM_UNLOCKED),
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_GETPROPERTY, drm_mode_getproperty_ioctl,
-                  DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_GETPLANERESOURCES, drm_mode_getplane_res, DRM_MODESET_LOCK),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_GETCRTC, drm_mode_getcrtc, DRM_MODESET_LOCK),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_SETCRTC, drm_mode_setcrtc, DRM_MASTER | DRM_MODESET_LOCK),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_GETPLANE, drm_mode_getplane, DRM_MODESET_LOCK),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_SETPLANE, drm_mode_setplane, DRM_MASTER | DRM_MODESET_LOCK),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_CURSOR, drm_mode_cursor_ioctl, DRM_MASTER | DRM_MODESET_LOCK),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_GETGAMMA, drm_mode_gamma_get_ioctl, DRM_MODESET_LOCK),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_SETGAMMA, drm_mode_gamma_set_ioctl, DRM_MASTER | DRM_MODESET_LOCK),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_GETENCODER, drm_mode_getencoder, DRM_MODESET_LOCK),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_GETCONNECTOR, drm_mode_getconnector, DRM_MODESET_LOCK),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_ATTACHMODE, drm_noop, DRM_MASTER),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_DETACHMODE, drm_noop, DRM_MASTER),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_GETPROPERTY, drm_mode_getproperty_ioctl, DRM_MODESET_LOCK),
     DRM_IOCTL_DEF(DRM_IOCTL_MODE_SETPROPERTY, drm_connector_property_set_ioctl,
-                  DRM_MASTER | DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_GETPROPBLOB, drm_mode_getblob_ioctl,
-                  DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_GETFB, drm_mode_getfb, DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_GETFB2, drm_mode_getfb2_ioctl,
-                  DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_ADDFB, drm_mode_addfb_ioctl,
-                  DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_ADDFB2, drm_mode_addfb2_ioctl,
-                  DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_RMFB, drm_mode_rmfb_ioctl,
-                  DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_CLOSEFB, drm_mode_closefb_ioctl,
-                  DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
+                  DRM_MASTER | DRM_MODESET_LOCK),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_GETPROPBLOB, drm_mode_getblob_ioctl, DRM_MODESET_LOCK),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_GETFB, drm_mode_getfb, DRM_MODESET_LOCK),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_GETFB2, drm_mode_getfb2_ioctl, DRM_MODESET_LOCK),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_ADDFB, drm_mode_addfb_ioctl, DRM_MODESET_LOCK),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_ADDFB2, drm_mode_addfb2_ioctl, DRM_MODESET_LOCK),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_RMFB, drm_mode_rmfb_ioctl, DRM_MODESET_LOCK),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_CLOSEFB, drm_mode_closefb_ioctl, DRM_MODESET_LOCK),
     DRM_IOCTL_DEF(DRM_IOCTL_MODE_PAGE_FLIP, drm_mode_page_flip_ioctl,
-                  DRM_MASTER | DRM_UNLOCKED | DRM_KMS | DRM_MODESET_LOCK),
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_DIRTYFB, drm_mode_dirtyfb_ioctl,
-                  DRM_MASTER | DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
+                  DRM_MASTER | DRM_MODESET_LOCK),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_DIRTYFB, drm_mode_dirtyfb_ioctl, DRM_MASTER | DRM_MODESET_LOCK),
     DRM_IOCTL_DEF(DRM_IOCTL_MODE_CREATE_DUMB, drm_mode_create_dumb_ioctl, 0),
     DRM_IOCTL_DEF(DRM_IOCTL_MODE_MAP_DUMB, drm_mode_mmap_dumb_ioctl, 0),
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_DESTROY_DUMB, drm_mode_destroy_dumb_ioctl, DRM_UNLOCKED | DRM_KMS),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_DESTROY_DUMB, drm_mode_destroy_dumb_ioctl, 0),
     DRM_IOCTL_DEF(DRM_IOCTL_MODE_OBJ_GETPROPERTIES, drm_mode_obj_get_properties_ioctl,
-                  DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
+                  DRM_MODESET_LOCK),
     DRM_IOCTL_DEF(DRM_IOCTL_MODE_OBJ_SETPROPERTY, drm_mode_obj_set_property_ioctl,
-                  DRM_MASTER | DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_CURSOR2, drm_mode_cursor2_ioctl,
-                  DRM_MASTER | DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_ATOMIC, drm_mode_atomic_ioctl,
-                  DRM_MASTER | DRM_UNLOCKED | DRM_KMS | DRM_MODESET_LOCK),
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_CREATEPROPBLOB, drm_mode_createblob_ioctl,
-                  DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_DESTROYPROPBLOB, drm_mode_destroyblob_ioctl,
-                  DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
+                  DRM_MASTER | DRM_MODESET_LOCK),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_CURSOR2, drm_mode_cursor2_ioctl, DRM_MASTER | DRM_MODESET_LOCK),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_ATOMIC, drm_mode_atomic_ioctl, DRM_MASTER | DRM_MODESET_LOCK),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_CREATEPROPBLOB, drm_mode_createblob_ioctl, DRM_MODESET_LOCK),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_DESTROYPROPBLOB, drm_mode_destroyblob_ioctl, DRM_MODESET_LOCK),
 
-    DRM_IOCTL_DEF(DRM_IOCTL_SYNCOBJ_CREATE, drm_syncobj_create_ioctl,
-                  DRM_RENDER_ALLOW | DRM_UNLOCKED),
-    DRM_IOCTL_DEF(DRM_IOCTL_SYNCOBJ_DESTROY, drm_syncobj_destroy_ioctl,
-                  DRM_RENDER_ALLOW | DRM_UNLOCKED),
-    DRM_IOCTL_DEF(DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, drm_syncobj_handle_to_fd_ioctl,
-                  DRM_RENDER_ALLOW | DRM_UNLOCKED),
-    DRM_IOCTL_DEF(DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, drm_syncobj_fd_to_handle_ioctl,
-                  DRM_RENDER_ALLOW | DRM_UNLOCKED),
-    DRM_IOCTL_DEF(DRM_IOCTL_SYNCOBJ_TRANSFER, drm_syncobj_transfer_ioctl,
-                  DRM_RENDER_ALLOW | DRM_UNLOCKED),
-    DRM_IOCTL_DEF(DRM_IOCTL_SYNCOBJ_WAIT, drm_syncobj_wait_ioctl, DRM_RENDER_ALLOW | DRM_UNLOCKED),
+    DRM_IOCTL_DEF(DRM_IOCTL_SYNCOBJ_CREATE, drm_syncobj_create_ioctl, DRM_RENDER_ALLOW),
+    DRM_IOCTL_DEF(DRM_IOCTL_SYNCOBJ_DESTROY, drm_syncobj_destroy_ioctl, DRM_RENDER_ALLOW),
+    DRM_IOCTL_DEF(DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, drm_syncobj_handle_to_fd_ioctl, DRM_RENDER_ALLOW),
+    DRM_IOCTL_DEF(DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, drm_syncobj_fd_to_handle_ioctl, DRM_RENDER_ALLOW),
+    DRM_IOCTL_DEF(DRM_IOCTL_SYNCOBJ_TRANSFER, drm_syncobj_transfer_ioctl, DRM_RENDER_ALLOW),
+    DRM_IOCTL_DEF(DRM_IOCTL_SYNCOBJ_WAIT, drm_syncobj_wait_ioctl, DRM_RENDER_ALLOW),
     DRM_IOCTL_DEF(DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, drm_syncobj_timeline_wait_ioctl,
-                  DRM_RENDER_ALLOW | DRM_UNLOCKED),
-    DRM_IOCTL_DEF(DRM_IOCTL_SYNCOBJ_EVENTFD, drm_syncobj_eventfd_ioctl,
-                  DRM_RENDER_ALLOW | DRM_UNLOCKED),
-    DRM_IOCTL_DEF(DRM_IOCTL_SYNCOBJ_RESET, drm_syncobj_reset_ioctl,
-                  DRM_RENDER_ALLOW | DRM_UNLOCKED),
-    DRM_IOCTL_DEF(DRM_IOCTL_SYNCOBJ_SIGNAL, drm_syncobj_signal_ioctl,
-                  DRM_RENDER_ALLOW | DRM_UNLOCKED),
+                  DRM_RENDER_ALLOW),
+    DRM_IOCTL_DEF(DRM_IOCTL_SYNCOBJ_EVENTFD, drm_syncobj_eventfd_ioctl, DRM_RENDER_ALLOW),
+    DRM_IOCTL_DEF(DRM_IOCTL_SYNCOBJ_RESET, drm_syncobj_reset_ioctl, DRM_RENDER_ALLOW),
+    DRM_IOCTL_DEF(DRM_IOCTL_SYNCOBJ_SIGNAL, drm_syncobj_signal_ioctl, DRM_RENDER_ALLOW),
     DRM_IOCTL_DEF(DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL, drm_syncobj_timeline_signal_ioctl,
-                  DRM_RENDER_ALLOW | DRM_UNLOCKED),
-    DRM_IOCTL_DEF(DRM_IOCTL_SYNCOBJ_QUERY, drm_syncobj_query_ioctl,
-                  DRM_RENDER_ALLOW | DRM_UNLOCKED),
-    DRM_IOCTL_DEF(DRM_IOCTL_CRTC_GET_SEQUENCE, drm_crtc_get_sequence_ioctl,
-                  DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
-    DRM_IOCTL_DEF(DRM_IOCTL_CRTC_QUEUE_SEQUENCE, drm_crtc_queue_sequence_ioctl,
-                  DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS),
+                  DRM_RENDER_ALLOW),
+    DRM_IOCTL_DEF(DRM_IOCTL_SYNCOBJ_QUERY, drm_syncobj_query_ioctl, DRM_RENDER_ALLOW),
+    DRM_IOCTL_DEF(DRM_IOCTL_CRTC_GET_SEQUENCE, drm_crtc_get_sequence_ioctl, DRM_MODESET_LOCK),
+    DRM_IOCTL_DEF(DRM_IOCTL_CRTC_QUEUE_SEQUENCE, drm_crtc_queue_sequence_ioctl, DRM_MODESET_LOCK),
     /* CREATE_LEASE takes the commit lock itself, for a part of its work. */
-    DRM_IOCTL_DEF(DRM_IOCTL_MODE_CREATE_LEASE, drm_mode_create_lease_ioctl,
-                  DRM_MASTER | DRM_UNLOCKED),
+    DRM_IOCTL_DEF(DRM_IOCTL_MODE_CREATE_LEASE, drm_mode_create_lease_ioctl, DRM_MASTER),
     DRM_IOCTL_DEF(DRM_IOCTL_MODE_LIST_LESSEES, drm_mode_list_lessees_ioctl,
-                  DRM_MASTER | DRM_MODESET_LOCK | DRM_UNLOCKED),
+                  DRM_MASTER | DRM_MODESET_LOCK),
     DRM_IOCTL_DEF(DRM_IOCTL_MODE_GET_LEASE, drm_mode_get_lease_ioctl,
-                  DRM_MASTER | DRM_MODESET_LOCK | DRM_UNLOCKED),
+                  DRM_MASTER | DRM_MODESET_LOCK),
     DRM_IOCTL_DEF(DRM_IOCTL_MODE_REVOKE_LEASE, drm_mode_revoke_lease_ioctl,
-                  DRM_MASTER | DRM_MODESET_LOCK | DRM_UNLOCKED),
+                  DRM_MASTER | DRM_MODESET_LOCK),
 };
 
 #define DRM_CORE_IOCTLS ((int)(sizeof(drm_ioctls) / sizeof(drm_ioctls[0])))
@@ -1155,33 +1098,18 @@ void drm_dev_pm_put(struct drm_device *dev)
     }
 }
 
-/** Whether `row` needs no big lock on `dev`, as ioctl_call judges it. */
-static int ioctl_unlocked(struct drm_device *dev, const struct drm_ioctl_desc *row)
-{
-    return (row->flags & DRM_UNLOCKED) &&
-           (!(row->flags & DRM_KMS) || drm_core_check_feature(dev, DRIVER_KMS_UNLOCKED));
-}
-
 /**
- * Call `row`'s handler on `kdata` for `file` if the file may call it. Every
- * handler not marked DRM_UNLOCKED runs under the big lock, and so does a
- * DRM_KMS row on a device without DRIVER_KMS_UNLOCKED; an unlocked row takes
- * it for nothing, the question whether the file is master included, so that a
- * compositor's picture waits for no other program. A DRM_MODESET_LOCK row
- * then holds the device's `mode_lock`, taken after the big lock and with
- * a signal ending the wait for it (-EINTR), and finds the device unplugged
- * only while it holds it, so that an unplug waits for it to end.
+ * Call `row`'s handler on `kdata` for `file` if the file may call it. A
+ * DRM_MODESET_LOCK row holds the device's `mode_lock`, a signal ending the
+ * wait for it (-EINTR), and finds the device unplugged only while it holds
+ * it, so that an unplug waits for it to end.
  */
 static int32_t ioctl_call(struct drm_device *dev, const struct drm_ioctl_desc *row, void *kdata,
                           struct drm_file *file)
 {
-    int big = !ioctl_unlocked(dev, row);
     int mode = (row->flags & DRM_MODESET_LOCK) != 0;
     int32_t rc;
 
-    if (big) {
-        bkl_enter();
-    }
     /* Linux's drm_file_update_pid: a file passed on is the user's now,
      * unless it was master, whose owner the master rules keep. */
     if (!file->was_master && current_proc) {
@@ -1198,17 +1126,14 @@ static int32_t ioctl_call(struct drm_device *dev, const struct drm_ioctl_desc *r
             drm_modeset_unlock(dev);
         }
     }
-    if (big) {
-        bkl_exit();
-    }
     return rc;
 }
 
 /**
  * Dispatch `cmd` for the held file, copying its argument at `arg`: 0 or a
- * negative errno. An unlocked row runs without an inherited big lock too,
- * from its argument's copy in through its copy out, restoring the caller's
- * depth on every return.
+ * negative errno. The call runs without an inherited big lock too, from its
+ * argument's copy in through its copy out, restoring the caller's depth on
+ * every return.
  */
 int32_t drm_ioctl(struct drm_file *file, uint32_t cmd, uintptr_t arg)
 {
@@ -1219,7 +1144,7 @@ int32_t drm_ioctl(struct drm_file *file, uint32_t cmd, uintptr_t arg)
     uint32_t irqflags;
     char stack[DRM_IOCTL_STACK];
     char *kdata;
-    int depth = 0;
+    int depth;
     int32_t rc;
 
     if (dev->unplugged) {
@@ -1238,11 +1163,9 @@ int32_t drm_ioctl(struct drm_file *file, uint32_t cmd, uintptr_t arg)
         return -EINVAL;
     }
     /* A traced entry or another kernel caller may still hold the big lock. */
-    if (ioctl_unlocked(dev, row)) {
-        irqflags = kirq_save();
-        depth = bkl_drop();
-        kirq_restore(irqflags);
-    }
+    irqflags = kirq_save();
+    depth = bkl_drop();
+    kirq_restore(irqflags);
     in_size = out_size = UAPI_IOC_SIZE(cmd);
     if (!(UAPI_IOC_DIR(cmd) & UAPI_IOC_DIR(row->cmd) & UAPI_IOC_WRITE)) {
         in_size = 0;

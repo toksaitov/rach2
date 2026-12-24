@@ -1677,8 +1677,8 @@ static int work_fence_progress(struct commit_work *w)
 
 /*
  * The late work: the drivers' works and the hotplug events, which one work of
- * the shared queue runs, one after the other, under the big lock, so that no
- * picture waits for them. `late_at` is the tick it runs at, 0 for at once,
+ * the shared queue runs, one after the other, so that no picture waits for
+ * them. `late_at` is the tick it runs at, 0 for at once,
  * while `late_set`; both are under `work_lock`.
  */
 static void late_run(struct work *work);
@@ -1817,37 +1817,8 @@ static void works_count(int n)
     (void)n;
 }
 
-/** Take the big lock in a work, which runs without it, for code that still
- * needs it, when `needed`. */
-static void worker_bkl_enter(int needed)
-{
-    if (needed) {
-        bkl_enter();
-    }
-}
-
-/** Give back what `worker_bkl_enter` took with the same `needed`. */
-static void worker_bkl_exit(int needed)
-{
-    if (needed) {
-        bkl_exit();
-    }
-}
 #else
-int drm_worker_bkl_takes, drm_works_ran;
-
-/** Count a take a work would make, for the host tests, which have no big
- * lock. */
-static void worker_bkl_enter(int needed)
-{
-    drm_worker_bkl_takes += needed != 0;
-}
-
-/** The host tests have no big lock. */
-static void worker_bkl_exit(int needed)
-{
-    (void)needed;
-}
+int drm_works_ran;
 
 /** Count `n` works, events or tails that ran. */
 static void works_count(int n)
@@ -2069,24 +2040,16 @@ static int commit_due(struct commit_work *w)
  * the same objects has. The thread sleeps in no wait for a fence, whose
  * callback queues the work again.
  *
- * A tail reaches the driver's display hooks, which take only their own locks
- * on a device with DRIVER_KMS_UNLOCKED and need the big lock on any other, as
- * the ATOMIC ioctl's dispatch decides (`ioctl_call`, drm.c). So a nonblocking
- * commit's tail on i915 runs under the device's commit lock alone, as a
- * blocking one does in the ioctl. Like every kernel thread, the queue's is
- * not switched by the tick (`no_tick_switch`): a tail runs here as it runs
- * inline in a system call and gives way only where it sleeps, so a driver's
- * state, such as the transport a virtio-gpu card sits on, never changes
- * under it.
+ * A tail runs under the device's commit lock alone, as a blocking commit's
+ * does in the ioctl, and the driver's display hooks take their own.
  */
 static void commit_run(struct work *work)
 {
     struct commit_work *w =
         (struct commit_work *)(void *)((char *)work - offsetof(struct commit_work, work));
     struct drm_device *dev = w->state.dev;
-    int big = !drm_core_check_feature(dev, DRIVER_KMS_UNLOCKED), last;
+    int last;
 
-    worker_bkl_enter(big);
     drm_modeset_lock_nointr(dev);
     /* A run that began before the tail ended has one more behind it. */
     last = w->done && !work_pending(work);
@@ -2094,7 +2057,6 @@ static void commit_run(struct work *work)
         work_finish(w);
     }
     drm_modeset_unlock(dev);
-    worker_bkl_exit(big);
     if (last) {
         kfree(w);
         drm_dev_put(dev);

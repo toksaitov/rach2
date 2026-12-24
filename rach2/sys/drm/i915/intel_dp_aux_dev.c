@@ -237,8 +237,17 @@ static int64_t aux_llseek(fd_entry_t *e, int64_t offset, int whence)
     return at < 0 || at > size ? -EINVAL : at;
 }
 
-static const struct file_ops aux_fops = {aux_read,  aux_write, NULL,       NULL,
-                                         aux_close, NULL,      aux_llseek, FILE_OPS_POSITIONED};
+/* The transfers run under the device's mode lock, and an open holds the
+ * device, so no call needs the big lock. */
+static const struct file_ops aux_fops = {aux_read,
+                                         aux_write,
+                                         NULL,
+                                         NULL,
+                                         aux_close,
+                                         NULL,
+                                         aux_llseek,
+                                         FILE_OPS_POSITIONED | FILE_OPS_READS_UNLOCKED |
+                                             FILE_OPS_WRITES_UNLOCKED | FILE_OPS_ENDS_UNLOCKED};
 
 /** /sys/class/drm_dp_aux_dev, made on its first use and kept, as Linux's
  * class lives while the DRM helpers do: its handle, or -errno. */

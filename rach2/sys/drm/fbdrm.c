@@ -4,8 +4,7 @@
  * screen the boot record describes, whose dumb buffers are kept in memory
  * and copied to the screen, converted to its format, where they changed,
  * with vblanks from the core's timer (`drm_crtc_vblank_start_timer`).
- * The display's hooks run under the device's commit lock alone
- * (DRIVER_KMS_UNLOCKED), as simpledrm's do under no global lock.
+ * The display's hooks run under the device's commit lock alone.
  */
 
 #include "drm.h"
