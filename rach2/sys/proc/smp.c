@@ -2962,7 +2962,6 @@ void smp_start(void)
         k_panic("smp: no idle task for the boot processor");
     }
     setup_process_stack(cpu_table[0].idle, sched_idle_loop);
-    cpu_table[0].idle->bkl_depth = 0;
     cpu_table[0].online = 1;
     if (kcmdline_option("maxcpus", &max)) {
         limit = (unsigned int)max > NR_CPUS ? NR_CPUS : max < 1 ? 1 : max;

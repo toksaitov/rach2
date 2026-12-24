@@ -15,6 +15,7 @@
 #include "../../mm/kheap.h"
 #include "../../proc/process.h"
 #include "../../proc/sched.h"
+#include "../../proc/smp.h"
 #include "../../virtio/virtio.h"
 
 #define VFS_PAGE 4096u
@@ -383,12 +384,13 @@ static int worker_has_work(void *arg)
 }
 
 /** kvirtiofs: serve each device that has work, holding the big lock from
- * one sleep to the next, as a kernel thread does. */
+ * one sleep to the next. */
 static void worker_main(void)
 {
     struct virtiofs *v;
 
     arch_irq_enable();
+    bkl_enter();
     for (;;) {
         (void)wq_wait_event_idle(&worker_wq, worker_has_work, NULL);
         worker_due = 0;

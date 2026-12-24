@@ -26,6 +26,7 @@
 #include "../proc/mutex.h"
 #include "../proc/process.h"
 #include "../proc/sched.h"
+#include "../proc/smp.h"
 #include "../proc/wait_queue.h"
 #include "../syscall.h"
 #include "../timer.h"
@@ -2081,13 +2082,14 @@ static int changed(void *arg)
 }
 
 /** kvideod: sync /dev and /sys with the devices, then sleep in an idle wait
- * until one comes or goes, holding the big lock as kernel code does. The
+ * until one comes or goes, holding the big lock but while it sleeps. The
  * count is read before each sync, so a change during one brings another. */
 static void v4l2_main(void)
 {
     uint32_t seen;
 
     arch_irq_enable();
+    bkl_enter();
     for (;;) {
         seen = changes_now();
         v4l2_sync();

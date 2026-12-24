@@ -26,6 +26,7 @@
 #include "../mm/paging.h"
 #include "../proc/process.h"
 #include "../proc/sched.h"
+#include "../proc/smp.h"
 #include "../proc/wait_queue.h"
 #include "../rtc.h"
 #include "../timer.h"
@@ -966,6 +967,7 @@ static void con_thread_main(void)
     uint64_t due;
 
     arch_irq_enable();
+    bkl_enter();
     for (;;) {
         sched_service_point();
         con_deadline = con_shadowed() ? rtc_ticks_now() + MS_TO_TICKS(CON_FLUSH_MS) : 0;

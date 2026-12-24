@@ -14,6 +14,7 @@
 #include "../mm/pagecache.h"
 #include "../proc/process.h"
 #include "../proc/sched.h"
+#include "../proc/smp.h"
 #include "../proc/wait_queue.h"
 #include "../timer.h"
 
@@ -172,6 +173,7 @@ static void flusher_main(void)
     struct flusher_wait_arg arg;
 
     arch_irq_enable();
+    bkl_enter();
     for (;;) {
         flusher_busy = 1;
         current_proc->in_syscall = 1;

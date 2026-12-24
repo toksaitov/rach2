@@ -3304,6 +3304,7 @@ static void vgpu_worker(void)
     int i;
 
     arch_irq_enable();
+    bkl_enter();
     for (;;) {
         sched_service_point();
         (void)wq_wait_event_idle(&vgpu_wake, worker_wanted, NULL);

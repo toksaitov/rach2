@@ -27,6 +27,7 @@
 #include "../proc/mutex.h"
 #include "../proc/process.h"
 #include "../proc/sched.h"
+#include "../proc/smp.h"
 #include "../proc/wait_queue.h"
 #include "../tty/pty.h"
 #include "../tty/tty.h"
@@ -2677,10 +2678,11 @@ static int vcon_due(void *arg)
 #ifndef RACH2_HOSTTEST
 /** khvcd: sleep until a device returns a control message, an hvc
  * terminal has bytes to move or a size is owed, then do it, holding the
- * big lock as kernel code does. */
+ * big lock but while it sleeps. */
 static void vcon_thread(void)
 {
     arch_irq_enable();
+    bkl_enter();
     for (;;) {
         (void)wq_wait_event_idle(&vcon_wq, vcon_due, NULL);
         vcon_service();

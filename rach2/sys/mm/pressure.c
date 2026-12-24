@@ -1658,6 +1658,7 @@ static void kswapd_main(void)
     uint32_t got;
 
     arch_irq_enable();
+    bkl_enter();
     for (;;) {
         (void)wq_wait_event_idle(&kswapd_wq, kswapd_due, NULL);
         kswapd_woken = 0;

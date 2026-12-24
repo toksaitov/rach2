@@ -17,6 +17,7 @@
 #include "../proc/percpu.h"
 #include "../proc/process.h"
 #include "../proc/sched.h"
+#include "../proc/smp.h"
 #include "../proc/wait_queue.h"
 #include "../timer.h"
 #include "../udelay.h"
@@ -59,6 +60,7 @@ static process_t *irq_worker;
 static void vfio_irq_thread(void)
 {
     arch_irq_enable();
+    bkl_enter();
     for (;;) {
         (void)wq_wait_event_idle(&irq_wait, vfio_irq_pending, NULL);
         vfio_irq_work();

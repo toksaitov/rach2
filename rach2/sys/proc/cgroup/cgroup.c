@@ -262,6 +262,7 @@ static int work_due(void *arg)
 static void work_main(void)
 {
     arch_irq_enable();
+    bkl_enter();
     for (;;) {
         (void)wq_wait_event_idle(&work_wq, work_due, NULL);
         events_flush();

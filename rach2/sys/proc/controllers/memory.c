@@ -18,6 +18,7 @@
 #include "../../timer.h"
 #include "../process.h"
 #include "../sched.h"
+#include "../smp.h"
 #include "../tgroup.h"
 #include "../wait_queue.h"
 
@@ -389,6 +390,7 @@ static int notify_due(void *arg)
 static void notify_main(void)
 {
     arch_irq_enable();
+    bkl_enter();
     for (;;) {
         (void)wq_wait_event_idle(&notify_wq, notify_due, NULL);
         events_flush();
