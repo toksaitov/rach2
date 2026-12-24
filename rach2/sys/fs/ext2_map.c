@@ -92,8 +92,19 @@ uint32_t ext2_pointer_levels(const struct ext2_mount *em, uint32_t index)
  * by blocks freed, and a sparse tree reads many empty slots for each. */
 #define PUNCH_VISITS 1024
 
-/* `punch_level`'s answer when the list is full: the walk stops, the blocks
- * listed are freed, and it starts again from the end. */
+/* What a round may change under a journal: pointer blocks, block groups, each
+ * with a bitmap and a descriptor, and the blocks of metadata it releases, whose
+ * revokes fit in one block of the log. The handle has room for these, the
+ * inode's table block and the superblock, which a store of the inode or a
+ * report of damage may change. */
+#define PUNCH_SLOTS   24
+#define PUNCH_GROUPS  16
+#define PUNCH_REVOKES 120
+#define PUNCH_ROOM    (2 + PUNCH_SLOTS + 2 * PUNCH_GROUPS)
+
+/* `punch_level`'s answer when the list is full, or the room of the round's
+ * handle: the walk stops, the blocks listed are freed, and it starts again
+ * from the end. */
 #define PUNCH_FULL  1
 /* `punch_level`'s and `punch_refused`'s answer when the slot at `slot_at`
  * could not be cleared, since its pointer block could not be read again:
@@ -109,7 +120,52 @@ struct punch_walk {
     uint32_t keep;
     struct punch_list *list;
     uint32_t visits; /* slots read since the last service point */
+    int meta;        /* the file's own blocks are metadata: a directory, a link */
+    /* Under a journal, what this round has changed. The walk goes from the end
+     * and never comes back to a pointer block, so the last one changed at each
+     * level tells whether the next is new. */
+    uint64_t last[3];
+    uint32_t slots, revokes, ngroups;
+    uint32_t groups[PUNCH_GROUPS];
 };
+
+/** Whether block of `level` in the walk is one the journal forgets before its
+ * release (`ext2_tx_forget`). */
+static int punch_meta(const struct punch_walk *w, int level)
+{
+    return level > 0 || w->meta;
+}
+
+/** Whether the round's handle has room to clear the pointer at byte `slot_at`,
+ * of `level`, or in the inode for 0, and to release the block `b` it names,
+ * or none for 0; what it takes is counted. Always without a journal. */
+static int punch_fits(struct punch_walk *w, uint64_t slot_at, int level, uint32_t b)
+{
+    struct ext2_mount *em = w->em;
+    uint64_t at = slot_at >> em->block_shift;
+    uint32_t g = b != 0 ? (b - em->first_data) / em->bpg : 0, i = 0;
+    int slot = slot_at != 0 && w->last[level] != at;
+
+    if (!em->journal) {
+        return 1;
+    }
+    while (i < w->ngroups && w->groups[i] != g) {
+        i++;
+    }
+    if (w->slots + (uint32_t)slot > PUNCH_SLOTS || (b != 0 && i == PUNCH_GROUPS) ||
+        (b != 0 && punch_meta(w, level) && w->revokes == PUNCH_REVOKES)) {
+        return 0;
+    }
+    if (slot) {
+        w->last[level] = at;
+        w->slots++;
+    }
+    if (b != 0 && i == w->ngroups) {
+        w->groups[w->ngroups++] = g;
+    }
+    w->revokes += b != 0 && punch_meta(w, level);
+    return 1;
+}
 
 /** Clear the pointer at byte `slot_at` of a pointer block of inode `ino`,
  * dirtied `first`: 0, PUNCH_STUCK when the block cannot be read again for the
@@ -139,13 +195,16 @@ static int punch_clear(struct ext2_mount *em, uint32_t ino, uint64_t slot_at)
  * (READ_RECLAIM), is PUNCH_STUCK, for the level above to detach. 0,
  * PUNCH_STUCK, or -errno.
  */
-static int punch_refused(struct punch_walk *w, uint32_t *slot, uint64_t slot_at, int whole,
-                         int *emptied)
+static int punch_refused(struct punch_walk *w, uint32_t *slot, uint64_t slot_at, int level,
+                         int whole, int *emptied)
 {
     int rc;
 
     if (!whole) {
         return -EIO;
+    }
+    if (!punch_fits(w, slot_at, level, 0)) {
+        return PUNCH_FULL;
     }
     rc = slot_at != 0 ? punch_clear(w->em, w->n->ino, slot_at) : 0;
     if (rc != 0) {
@@ -158,28 +217,28 @@ static int punch_refused(struct punch_walk *w, uint32_t *slot, uint64_t slot_at,
 
 /**
  * Clear the pointers of `n`'s blocks from data index `keep` on below the
- * pointer `*slot`, of `level` (0 for a data block) and covering the data
- * from index `base`, from the end, and list each block whose pointer is
- * cleared in `list`. A pointer is cleared at `slot_at` on the volume,
- * dirtied `first`, or for 0 in the inode in memory, which the caller stores;
- * a pointer block whose children are all gone goes the same way. No bit
- * changes here. `*emptied` says whether the pointer is now 0, and
- * `n->blocks` is kept current, each change marking the node
- * (`ext2_node_slot_set`, `ext2_node_blocks_sub`). A slot's read may sleep,
- * so a service point before it asks nothing more of the walk: every removal
- * so far is whole,
- * and the listed blocks stay taken until the round frees them. A pointer
- * block is read by the reclaim reader (`ext2_read_reclaim`), and one out of
- * range or that cannot be read, which it reports, is abandoned
- * (`punch_refused`) and the walk goes on. A pointer block that cannot be
- * read again to clear a slot in it, which the write funnel reports
- * (READ_RECLAIM), cannot lose that slot, so the walk detaches the block
- * itself one level up: the child's PUNCH_STUCK has this level abandon its
- * own block (`punch_refused`), which climbs until a clear succeeds, at the
- * inode at the latest, whose slots are cleared in memory. So a truncate
- * answers 0 only when no pointer at or past `keep` is reachable from the
- * inode. 0, PUNCH_FULL when the list has no room for the next block,
- * PUNCH_STUCK, or -errno.
+ * pointer `*slot`, of `level` (0 for a data block) and covering the data from
+ * index `base`, from the end, and list each block whose pointer is cleared in
+ * `list`. A pointer is cleared at `slot_at` on the volume, dirtied `first`, or
+ * for 0 in the inode in memory, which the caller stores; a pointer block whose
+ * children are all gone goes the same way. No bit changes here. `*emptied` says
+ * whether the pointer is now 0, and `n->blocks` is kept current, each change
+ * marking the node (`ext2_node_slot_set`, `ext2_node_blocks_sub`). A slot's
+ * read may sleep, so a service point before it asks nothing more of the walk:
+ * every removal so far is whole, and the listed blocks stay taken until the
+ * round frees them. A pointer block is read by the reclaim reader
+ * (`ext2_read_reclaim`), and one out of range or that cannot be read, which it
+ * reports, is abandoned (`punch_refused`) and the walk goes on. A pointer block
+ * that cannot be read again to clear a slot in it, which the write funnel
+ * reports (READ_RECLAIM), cannot lose that slot, so the walk detaches the block
+ * itself one level up: the child's PUNCH_STUCK has this level abandon its own
+ * block (`punch_refused`), which climbs until a clear succeeds, at the inode at
+ * the latest, whose slots are cleared in memory. So a truncate answers 0 only
+ * when no pointer at or past `keep` is reachable from the inode. A journal
+ * forgets a block of metadata (`punch_meta`) once its pointer is gone, since a
+ * block it has forgotten may not stay in the map; one it cannot forget for want
+ * of memory stays taken, a lost block. 0, PUNCH_FULL when the list or the
+ * round's handle has no room for the next block, PUNCH_STUCK, or -errno.
  */
 static int punch_level(struct punch_walk *w, uint32_t *slot, uint64_t slot_at, int level,
                        uint32_t base, int *emptied)
@@ -223,7 +282,7 @@ static int punch_level(struct punch_walk *w, uint32_t *slot, uint64_t slot_at, i
             }
             rc = ext2_read_reclaim(em, READ_RECLAIM, n->ino, at, ptr, 4);
             if (rc == 1) {
-                return punch_refused(w, slot, slot_at, base >= keep, emptied);
+                return punch_refused(w, slot, slot_at, level, base >= keep, emptied);
             }
             if (rc != 0) {
                 return rc;
@@ -234,7 +293,7 @@ static int punch_level(struct punch_walk *w, uint32_t *slot, uint64_t slot_at, i
             }
             rc = punch_level(w, &child, at, level - 1, child_base, &gone);
             if (rc == PUNCH_STUCK) {
-                return punch_refused(w, slot, slot_at, base >= keep, emptied);
+                return punch_refused(w, slot, slot_at, level, base >= keep, emptied);
             }
             if (rc != 0) {
                 return rc;
@@ -248,7 +307,7 @@ static int punch_level(struct punch_walk *w, uint32_t *slot, uint64_t slot_at, i
             return 0;
         }
     }
-    if (list->count == list->cap) {
+    if (list->count == list->cap || !punch_fits(w, slot_at, level, b)) {
         return PUNCH_FULL;
     }
     rc = slot_at != 0 ? punch_clear(em, n->ino, slot_at) : 0;
@@ -256,8 +315,12 @@ static int punch_level(struct punch_walk *w, uint32_t *slot, uint64_t slot_at, i
         return rc;
     }
     ext2_node_slot_set(n, slot, slot_at, 0);
-    list->blocks[list->count++] = b;
     ext2_node_blocks_sub(n, sectors);
+    rc = punch_meta(w, level) ? ext2_tx_forget(em, b) : 0;
+    if (rc != 0) {
+        return rc;
+    }
+    list->blocks[list->count++] = b;
     *emptied = 1;
     return 0;
 }
@@ -272,11 +335,12 @@ static int punch_from(struct ext2_mount *em, struct ext2_node *n, uint32_t keep,
     struct punch_walk w;
     int level, i, rc, gone;
 
+    k_memset(&w, 0, sizeof(w));
     w.em = em;
     w.n = n;
     w.keep = keep;
     w.list = list;
-    w.visits = 0;
+    w.meta = (n->mode & S_IFMT_) != S_IFREG_;
     for (level = 3; level >= 1; level--) {
         uint32_t lbase = EXT2_NDIR, lspan = per;
         int l;
@@ -356,11 +420,20 @@ static void punch_settle(struct ext2_mount *em, const struct punch_list *list)
  * trusted; a release and a truncate refuse it first, and this serves any
  * later caller. The caller holds `n`'s lock and not `em->batch`. 0, or
  * -errno.
+ *
+ * With a journal the caller has noted the file as an orphan in a handle that
+ * has ended, and has none open. Each round asks for its room (`ext2_tx_room`),
+ * which may end the handle here and open the next: a stop between two rounds
+ * leaves the file whole and shorter, and the next mount goes on. A round then
+ * also ends when it has changed what it has room for (`punch_fits`). In a
+ * handle of the caller's a release that this has room for is done, and any
+ * other is refused before its next round.
  */
 int ext2_punch(struct ext2_mount *em, struct ext2_node *n, uint32_t keep)
 {
     uint32_t small[PUNCH_SMALL];
     struct punch_list list;
+    struct ext2_tx tx;
     int rc, err;
 
     ext2_assert_node_locked(n);
@@ -378,10 +451,15 @@ int ext2_punch(struct ext2_mount *em, struct ext2_node *n, uint32_t keep)
     if (!list.blocks) {
         list.blocks = small;
     }
+    rc = ext2_tx_begin(em, &tx, PUNCH_ROOM, PUNCH_REVOKES);
     do {
         list.count = 0;
+        rc = rc == 0 || rc == PUNCH_FULL ? ext2_tx_room(em, PUNCH_ROOM, PUNCH_REVOKES) : rc;
+        if (rc < 0) {
+            break;
+        }
         rc = punch_from(em, n, keep, &list);
-        if (list.count == 0) {
+        if (list.count == 0 && rc != PUNCH_FULL) {
             break;
         }
         err = em->dev->flags & BLOCK_WRITE_FAILED ? -EIO : ext2_inode_write(em, n, 0, WRITE_FIRST);
@@ -403,6 +481,7 @@ int ext2_punch(struct ext2_mount *em, struct ext2_node *n, uint32_t keep)
             rc = -EIO;
         }
     } while (rc == PUNCH_FULL);
+    ext2_tx_end(&tx);
     if (list.blocks != small) {
         kfree(list.blocks);
     }
@@ -731,13 +810,12 @@ int ext2_map(struct ext2_mount *em, struct ext2_node *n, uint32_t index, uint32_
 
 /**
  * Take the blocks [`from`, `to`) out of `n`'s map and release them, `to` of ~0
- * for the file's end, in the caller's handle or, when that has no room for all,
- * in handles of its own (`ext2_tx_more`) with the file on the orphan list
- * between them. Data of a transaction that commits is waited for first, since
- * its commit names the blocks. The caller holds `n`'s lock and has set the size
- * or knows the range to be inside it. A file with pointers gives up blocks from
- * its end alone, so any other range is -EOPNOTSUPP there, as `fallocate`
- * answers for a hole. 0 or -errno.
+ * for the file's end, in handles of its own, one after the other. So the caller
+ * has none open, and has noted the file as an orphan in one that ended. It
+ * holds `n`'s lock, has set the size or knows the range to be inside it, and
+ * has waited for data of a transaction that commits, whose commit names the
+ * blocks. A file with pointers gives up blocks from its end alone, so any other
+ * range is -EOPNOTSUPP there, as `fallocate` answers for a hole. 0 or -errno.
  */
 int ext2_unmap(struct ext2_mount *em, struct ext2_node *n, uint32_t from, uint32_t to)
 {

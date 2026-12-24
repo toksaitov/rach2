@@ -1840,6 +1840,46 @@ static void inode_blocks_fetch(struct ext2_mount *em, const struct ext2_node *n)
     }
 }
 
+/* The room of the handle that gives an inode back: its table block, the
+ * superblock, the bitmap and the descriptor of its group, the same two of its
+ * attribute block's group, or that block alone, and what its note takes. */
+#define RELEASE_ROOM (6 + EXT2_ORPHAN_ROOM)
+
+/**
+ * Give back inode `n`, whose blocks are freed, for `ext2_release_inode`, in the
+ * caller's handle: its note as an orphan (`ext2_orphan_del`), its slot, written
+ * zeroed with its deletion time, its attribute block and its bit. A stop leaves
+ * all of them or none, so that no orphan is an inode already free, and no inode
+ * is taken that nothing names. 0, or -errno.
+ */
+static int inode_give(struct ext2_mount *em, struct ext2_node *n, int was_dir)
+{
+    uint8_t raw[128];
+    int rc = ext2_orphan_del(em, n);
+
+    if (rc != 0) {
+        return rc;
+    }
+    k_memset(raw, 0, sizeof(raw));
+    LE32_PUT(raw + 20, ext2_now_seconds()); /* i_dtime */
+    rc = ext2_write_bytes(em, ext2_inode_offset(em, n->ino), raw, sizeof(raw),
+                          (ext2_em_strict(em) ? WRITE_THROUGH : WRITE_FIRST) |
+                              WRITE_KIND(READ_SLOT));
+    if (rc != 0) {
+        return rc;
+    }
+    n->unstored = 0;
+    inode_blocks_fetch(em, n);
+    if (n->file_acl != 0) {
+        rc = ext2_attr_release(em, n->ino, n->file_acl);
+    }
+    if (rc == 0) {
+        n->unlinked = 0;
+        rc = ext2_inode_bit_free(em, n->ino, was_dir);
+    }
+    return rc;
+}
+
 /**
  * Free inode `n`, which has no name and no holder: its write-back error
  * sequence and the watches left on it first (`vfs_ino_forget`), since nothing
@@ -1862,12 +1902,18 @@ static void inode_blocks_fetch(struct ext2_mount *em, const struct ext2_node *n)
  * what it holds taken, so a step returns only a failed write, after which
  * nothing further would land.
  * A fenced node (`n->fenced`) is -EIO before any step on the disk, since its
- * pointers and its attribute block may name another file's blocks. 0, or
- * -errno.
+ * pointers and its attribute block may name another file's blocks.
+ *
+ * With a journal the blocks go in handles of their own (`ext2_punch`) and the
+ * rest in the last one (`inode_give`). So the caller has none open, and the
+ * handle that took the last name, or that made an inode which got none, has
+ * noted it as an orphan. In a handle of the caller's either part is done only
+ * when that has the room. 0, or -errno.
  */
 int ext2_release_inode(struct ext2_mount *em, struct ext2_node *n)
 {
     int was_dir = (n->mode & S_IFMT_) == S_IFDIR_;
+    struct ext2_tx tx;
     int rc;
 
     vfs_ino_forget(em->mnt, n->ino);
@@ -1884,30 +1930,13 @@ int ext2_release_inode(struct ext2_mount *em, struct ext2_node *n)
             return rc;
         }
     }
-    rc = ext2_orphan_del(em, n);
-    if (rc != 0) {
-        return rc;
-    }
-    {
-        uint8_t raw[128];
-
-        k_memset(raw, 0, sizeof(raw));
-        LE32_PUT(raw + 20, ext2_now_seconds()); /* i_dtime */
-        rc = ext2_write_bytes(em, ext2_inode_offset(em, n->ino), raw, sizeof(raw),
-                              (ext2_em_strict(em) ? WRITE_THROUGH : WRITE_FIRST) |
-                                  WRITE_KIND(READ_SLOT));
-    }
-    if (rc != 0) {
-        return rc;
-    }
-    n->unstored = 0;
-    inode_blocks_fetch(em, n);
-    if (n->file_acl != 0) {
-        rc = ext2_attr_release(em, n->ino, n->file_acl);
-    }
+    rc = ext2_tx_begin(em, &tx, RELEASE_ROOM, 1);
     if (rc == 0) {
-        n->unlinked = 0;
-        rc = ext2_inode_bit_free(em, n->ino, was_dir);
+        rc = ext2_tx_room(em, RELEASE_ROOM, 1);
+        if (rc >= 0) {
+            rc = inode_give(em, n, was_dir);
+        }
+        ext2_tx_end(&tx);
     }
     return rc;
 }
