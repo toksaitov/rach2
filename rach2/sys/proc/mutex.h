@@ -7,14 +7,13 @@
 
 /*
  * A mutex has one holder, who may sleep while holding it, and a waiter sleeps
- * until it is free, as Linux's `struct mutex` (kernel/locking/ mutex.c). A
- * rwsem has any number of readers or one writer, as Linux's `struct
- * rw_semaphore` (kernel/locking/rwsem.c). Each keeps its state in an atomic
- * word and its sleepers on a wait queue: a sleeper files itself before it tests
- * the lock (`wq_wait_event_nointr`), and the holder gives the lock up in a full
- * barrier before it looks for sleepers to wake, so no wake is lost. Neither is
- * taken in an interrupt or under a spinlock. A record of zeroes is a free
- * mutex.
+ * until it is free, as Linux's `struct mutex` (kernel/locking/mutex.c). A rwsem
+ * has any number of readers or one writer, as Linux's `struct rw_semaphore`
+ * (kernel/locking/rwsem.c). Each keeps its state in an atomic word and its
+ * sleepers on a wait queue: a sleeper files itself before it tests the lock
+ * (`wq_wait_event_nointr`), and the holder gives the lock up in a full barrier
+ * before it looks for sleepers to wake, so no wake is lost. Neither is taken in
+ * an interrupt or under a spinlock. A record of zeroes is a free mutex.
  */
 /*
  * `owner` is the holder's record, a thread's or a processor's before the
