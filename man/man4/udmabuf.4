@@ -52,6 +52,14 @@ The list holds at most 1024 ranges and the export at most 64 MiB,
 Linux's default bounds.
 The total size must be nonzero.
 .Pp
+While the export lives its pages are pinned, and
+.Dv F_ADD_SEALS
+with
+.Dv F_SEAL_WRITE
+on a source file is
+.Er EBUSY ,
+since a mapping of the export may write them.
+.Pp
 The exported descriptor maps the pinned pages shared.
 Writes through either mapping reach the same pages.
 Closing the source file or the exported descriptor leaves existing
