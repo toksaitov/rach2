@@ -9893,8 +9893,10 @@ static int type_in_memory(const struct vfs_type *type)
            type == &vfs_devfs_type || type == &vfs_devpts_type;
 }
 
-/* The types that are all in memory have records with locks of their own. */
-int vfs_type_unlocked(const struct vfs_type *type)
+/** Whether mounts of `type` are made and unmounted without the big lock: those
+ * of the types that are all in memory, whose records have locks of their own,
+ * and of a type that says so (VFS_ENDS_MOUNTS). */
+static int type_unlocked(const struct vfs_type *type)
 {
     return type->ends_unlocked == VFS_ENDS_MOUNTS || type_in_memory(type);
 }
@@ -9903,7 +9905,7 @@ int vfs_type_unlocked(const struct vfs_type *type)
  * has it or the type does not need it: whether this took it. */
 static int mount_big(const struct vfs_type *type)
 {
-    int big = !bkl_held() && (!vfs_type_unlocked(type) || mounts_big());
+    int big = !bkl_held() && !type_unlocked(type);
 
     if (big) {
         bkl_enter();
@@ -12555,7 +12557,7 @@ static int unmount_drained(struct vfs_mount *m, int spread)
 /** The end of the unmount of `m`, no bind, after its operations drained and
  * nothing holds it: its file system is written out and ends, as
  * `unmount_mount` says. Under the big lock but for the types of
- * `vfs_type_unlocked`. */
+ * `type_unlocked`. */
 static void unmount_whole(struct vfs_mount *m)
 {
     const char *what = "sync";

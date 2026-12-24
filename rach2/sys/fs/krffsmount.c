@@ -1984,9 +1984,9 @@ static int boot_root_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t 
     return 0;
 }
 
-int krffs_root_keep(uint64_t until)
+int krffs_root_keep(void)
 {
-    return !root_volume || vfs_ns_keep_until(root_volume->mnt, until) == 0;
+    return !root_volume || sleep_lock_try(&root_volume->mnt->ns);
 }
 
 const struct vfs_type vfs_krffs_volume_type = {"krffs",
@@ -2000,7 +2000,7 @@ const struct vfs_type vfs_krffs_volume_type = {"krffs",
                                                0,
                                                VFS_DIRECT_ANY,
                                                0,
-                                               1,
+                                               VFS_ENDS_MOUNTS,
                                                0};
 const struct vfs_type vfs_krffs_type = {"krffs",
                                         boot_root_mount,
@@ -2013,5 +2013,5 @@ const struct vfs_type vfs_krffs_type = {"krffs",
                                         0,
                                         VFS_DIRECT_ANY,
                                         0,
-                                        1,
+                                        VFS_ENDS_MOUNTS,
                                         0};
