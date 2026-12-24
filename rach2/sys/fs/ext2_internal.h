@@ -207,7 +207,14 @@ struct ext2_run {
 #define EXT2_MAP_FIND    0 /* say so */
 #define EXT2_MAP_TAKE    1 /* take blocks for data the caller writes */
 #define EXT2_MAP_RESERVE 2 /* take blocks and leave them unwritten, for fallocate */
-#define EXT2_MAP_WRITTEN 3 /* the data is on the disk: unwritten blocks become written */
+#define EXT2_MAP_WRITTEN 3 /* make unwritten blocks written, whose data goes first */
+
+/* The most blocks one `ext2_map` that takes blocks or makes them written
+ * changes in the caller's handle, beside the inode's own: with pointers three
+ * new blocks of them, the one they hang in, and a bitmap and a descriptor for
+ * each new block and for the run; with extents a tree of five levels split
+ * along its whole way, and the same for its new blocks. */
+#define EXT2_MAP_ROOM 24
 
 /* The bitmaps of a group, by the byte of its descriptor that names each. */
 #define EXT2_BLOCK_BITMAP 0
@@ -1133,6 +1140,8 @@ int ext2_write_unnamed(struct ext2_mount *em, uint64_t off, const void *src, uin
                        uint64_t dirtied);
 
 /* ext2_map.c */
+int ext2_map_find(struct ext2_mount *em, const struct ext2_node *n, uint32_t index, uint32_t most,
+                  struct ext2_run *run);
 int ext2_map(struct ext2_mount *em, struct ext2_node *n, uint32_t index, uint32_t most, int how,
              struct ext2_run *run);
 int ext2_unmap(struct ext2_mount *em, struct ext2_node *n, uint32_t from, uint32_t to);
