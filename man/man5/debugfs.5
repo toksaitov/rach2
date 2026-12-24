@@ -217,7 +217,8 @@ counts, beside the divide error, the holds begun in no entry other than
 after a switch: those of a thread in no entry that takes the lock again
 after a run of a
 .Xr kvm 4
-guest, after another processor's claim or at a processor's start.
+guest, after another processor's claim or at a processor's start, and those
+of a thread that ends, whose call is over by then.
 A system call numbered 512 or more counts as 512, a call of the i386 ABI
 under its own number.
 The times are microseconds, and 0 without an invariant time-stamp counter.
