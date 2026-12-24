@@ -2223,6 +2223,40 @@ static void stops_rows(void)
     file_end(n, "after the stops");
 }
 
+/** Take block `index` of the directory `n` with the leave for block `k` that is
+ * new to the handle refused: either nothing is taken, or the block can be held
+ * for its names. Whether there were so many leaves. */
+static int directory_refused(struct ext2_node *n, uint32_t index, int k)
+{
+    uint32_t had = n->blocks, root[15];
+    struct ext2_run run;
+    struct ext2_meta m;
+    struct ext2_tx t;
+    int rc, met;
+
+    memcpy(root, n->block, sizeof(root));
+    (void)ext2_tx_begin(em, &t, EXT2_MAP_ROOM + 2, 0);
+    tx_first = k;
+    rc = ext2_map(em, n, index, 9, EXT2_MAP_TAKE, &run);
+    met = tx_refused;
+    tx_first = met ? -1 : 0; /* the next one new to the handle */
+    tx_refused = 0;
+    if (rc == 0) {
+        rc = ext2_meta_get_node(em, META_DIR, n, run.phys, META_NEW, &m);
+        check(rc == 0 && run.count == 1, "block %u of a directory is taken and not held: %d", index,
+              rc);
+        rc = rc == 0 ? ext2_meta_put(&m, 1) : rc;
+    } else {
+        check(met && n->blocks == had && memcmp(root, n->block, sizeof(root)) == 0,
+              "block %u of a directory is refused, %d, and yet taken", index, rc);
+    }
+    tx_first = -1;
+    tx_refused = 0;
+    check(ext2_inode_store(em, n) == 0, "the directory's inode");
+    ext2_tx_end(&t);
+    return met;
+}
+
 /** A directory's blocks: each is zeroed when it is taken, and the journal
  * forgets each when it goes, and the tree's. */
 static void directory_rows(void)
@@ -2253,6 +2287,11 @@ static void directory_rows(void)
         }
     }
     check(wrong == 0, "%u bytes of a directory's new blocks are another's", wrong);
+    for (i = 0; i < 40; i++) {
+        for (k = 0; directory_refused(n, 2000 + 2 * i, (int)k); k++) {
+        }
+        check(k >= 3, "a directory's block with %u leaves", k);
+    }
     had = n->blocks / 2;
     check(n->block[1] >> 16 > 0, "a directory's tree of no level");
     tx_forgets = 0;
