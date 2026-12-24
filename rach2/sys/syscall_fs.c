@@ -25891,26 +25891,92 @@ static int32_t bind_name_check(const char *path, int end)
     return rc;
 }
 
-/**
- * Make the socket file an AF_UNIX bind names, from the working directory
- * unless the path is absolute (`kernel_path_cwd`). The file is made as
- * O_CREAT with O_EXCL makes one, with the socket type bits; the hold its
- * creation gave is kept for the socket's life, as a working directory keeps
- * its own, and counted on the mount, so an unmount of it is -EBUSY while the
- * socket is bound. A name that exists, or one that names a directory by its
- * end, makes nothing (`bind_name_check`), as on Linux: -ENOENT after a slash
- * for a name nothing has, and -EADDRINUSE, which a name that exists answers,
- * for one that does, for a last "." or "..", and for the root, before a
- * read-only mount's -EROFS. The check's walk and the creation's are one
- * step: the creation checks under its lock that nothing has changed what a
- * path names since the check's walk (`open_create`'s `first`), and both run
- * again when something has.
- */
-int32_t fs_socket_bind(const char *path, uint32_t mode, struct vfs_ref *ref, uint32_t *ino)
+/** What a bind keeps of the socket file `ref` it made: the inode number, into
+ * `*ino`, and a count on the mount, with which its unmount is -EBUSY. 0, or a
+ * negative errno with nothing kept. */
+static int32_t socket_file_keep(const struct vfs_ref *ref, uint32_t *ino)
+{
+    struct vfs_stat st;
+    int rc = vfs_getattr(ref->mnt, ref->node, &st);
+
+    if (rc == 0) {
+        *ino = (uint32_t)st.ino;
+        vfs_mount_get(ref->mnt);
+    }
+    return rc;
+}
+
+/** Make the socket file that `w` names, as `fs_socket_bind` says: 0 with it in
+ * `ref`, a negative errno, CALL_AGAIN when what the walk found changed, or
+ * CALL_LOCKED for a name that is a mount's place or that names a directory by
+ * its end, each with nothing made. */
+static int32_t socket_make_in(const struct name_walk *w, uint32_t mode, struct vfs_ref *ref,
+                              uint32_t *ino)
+{
+    int32_t rc;
+
+    if (w->end || vfs_leaf_named(w->dir.mnt, w->dir.node, w->leaf)) {
+        return CALL_LOCKED;
+    }
+    rc = name_present(w->dir.mnt, w->dir.node, w->leaf);
+    if (rc != 0) {
+        return rc == 1 ? -EEXIST : rc;
+    }
+    walk_gate(WALK_GATE_HANDOFF);
+    ref->mnt = w->dir.mnt;
+    rc = create_in(w, O_EXCL, S_IFSOCK | (mode & 07777u), &ref->node, NULL);
+    if (rc == 0) {
+        rc = socket_file_keep(ref, ino);
+        if (rc != 0) {
+            vfs_ref_put(ref);
+        }
+    }
+    return rc;
+}
+
+/** `fs_socket_bind` for a caller without the big lock, on a type whose files
+ * have locks of their own (`name_walk`): 0, a negative errno, or CALL_LOCKED
+ * with nothing made, for `socket_bind_locked`. */
+static int32_t socket_bind_unlocked(const char *path, uint32_t mode, struct vfs_ref *ref,
+                                    uint32_t *ino)
+{
+    uint32_t len = (uint32_t)k_strlen(path);
+    int32_t rc = CALL_AGAIN;
+    struct name_walk w;
+    int tries, crowd;
+    char *raw;
+
+    if (len >= VFS_PATH_MAX) {
+        return -ENAMETOOLONG;
+    }
+    raw = path_buf_get();
+    if (!raw) {
+        return -ENOMEM;
+    }
+    k_memcpy(raw, path, len + 1u);
+    crowd = crowd_take();
+    for (tries = 0; rc == CALL_AGAIN && tries < NAME_TRIES; tries++) {
+        rc = name_walk(AT_FDCWD, raw, 1, &w);
+        if (rc == 0) {
+            rc = socket_make_in(&w, mode, ref, ino);
+            name_walk_end(&w);
+        }
+    }
+    big_give(crowd);
+    path_buf_put(raw);
+    return rc == CALL_AGAIN ? CALL_LOCKED : rc;
+}
+
+/** `fs_socket_bind` by walks under the big lock. The check's walk and the
+ * creation's are one step: the creation checks under its lock that nothing has
+ * changed what a path names since the check's walk (`open_create`'s `first`),
+ * and both run again when something has. 0, 1 or -EEXIST for a name that
+ * exists, or another negative errno. */
+static int32_t socket_bind_locked(const char *path, uint32_t mode, struct vfs_ref *ref,
+                                  uint32_t *ino)
 {
     const void *keeps;
     char *buf = path_buf_get();
-    struct vfs_stat st;
     struct vfs_stamp first;
     int end;
     int rc;
@@ -25933,10 +25999,8 @@ again:
         }
         if (rc == 0) {
             vfs_walk_unlock(ref->mnt);
-            rc = vfs_getattr(ref->mnt, ref->node, &st);
+            rc = socket_file_keep(ref, ino);
             if (rc == 0) {
-                *ino = (uint32_t)st.ino;
-                vfs_mount_get(ref->mnt);
                 vfs_leave(ref->mnt);
             } else {
                 vfs_ref_release(ref);
@@ -25944,6 +26008,32 @@ again:
         }
     }
     path_buf_put(buf);
+    return rc;
+}
+
+/**
+ * Make the socket file an AF_UNIX bind names, from the working directory
+ * unless the path is absolute. The file is made as O_CREAT with O_EXCL makes
+ * one, with the socket type bits; the hold its creation gave is kept for the
+ * socket's life, as a working directory keeps its own, and counted on the
+ * mount, so an unmount of it is -EBUSY while the socket is bound. A name that
+ * exists, or one that names a directory by its end, makes nothing
+ * (`bind_name_check`), as on Linux: -ENOENT after a slash for a name nothing
+ * has, and -EADDRINUSE, which a name that exists answers, for one that does,
+ * for a last "." or "..", and for the root, before a read-only mount's -EROFS.
+ * It takes the big lock for a path the walk without it does not finish and for
+ * a directory of a type without `file_locked`. May sleep.
+ */
+int32_t fs_socket_bind(const char *path, uint32_t mode, struct vfs_ref *ref, uint32_t *ino)
+{
+    int32_t rc = bkl_held() ? CALL_LOCKED : socket_bind_unlocked(path, mode, ref, ino);
+    int big;
+
+    if (rc == CALL_LOCKED) {
+        big = big_take();
+        rc = socket_bind_locked(path, mode, ref, ino);
+        big_give(big);
+    }
     return (rc == 1 || rc == -EEXIST) ? -EADDRINUSE : rc;
 }
 
@@ -25967,20 +26057,50 @@ void fs_socket_unbind(struct vfs_ref *ref)
     }
 }
 
-/**
- * Find the socket file a connect or a send names, from the working
- * directory unless the path is absolute. A name that names a directory by
- * its end must reach one (`resolve_named`), so a socket file so named is
- * -ENOTDIR, as on Linux. The type is checked before the write permission:
- * a file that is not a socket is -ECONNREFUSED whatever its mode. The walk's
- * hold on the file goes to the caller, as Linux's unix_find_bsd keeps its
- * path until it has searched the table of names (net/unix/af_unix.c:1212-1280
- * in 6.18).
- */
-int32_t fs_socket_lookup(const char *path, struct vfs_ref *ref, uint32_t *ino)
+/** Check the file `ref` that a connect or a send names, whose inode number goes
+ * into `*ino`: the type before the write permission, so that a file that is no
+ * socket is -ECONNREFUSED whatever its mode. 0 or a negative errno. */
+static int32_t socket_file_check(const struct vfs_ref *ref, uint32_t *ino)
+{
+    struct vfs_stat st;
+    int32_t rc = vfs_getattr(ref->mnt, ref->node, &st);
+
+    if (rc == 0 && (st.mode & S_IFMT) != S_IFSOCK) {
+        rc = -ECONNREFUSED;
+    }
+    if (rc == 0) {
+        rc = mnt_is_root(ref->mnt) ? (int32_t)cred_access_node((krffs_node_t *)ref->node, CRED_W, 0)
+                                   : cred_access_ref(ref, CRED_W, 0);
+    }
+    if (rc == 0) {
+        *ino = (uint32_t)st.ino;
+    }
+    return rc;
+}
+
+/** The walk of `fs_socket_lookup` for a caller without the big lock: 0 with the
+ * file held in `ref`, a negative errno, or CALL_LOCKED for a path the walk does
+ * not finish. */
+static int32_t socket_walk_unlocked(const char *path, struct vfs_ref *ref)
+{
+    int32_t rc = CALL_AGAIN;
+    struct file_walk w;
+    int tries;
+
+    for (tries = 0; rc == CALL_AGAIN && tries < NAME_TRIES; tries++) {
+        rc = file_walk(AT_FDCWD, path, 1, 0, &w);
+    }
+    if (rc == 0) {
+        *ref = w.ref;
+    }
+    return rc == CALL_AGAIN ? CALL_LOCKED : rc;
+}
+
+/** The walk of `fs_socket_lookup` under the big lock: 0 with the file held in
+ * `ref`, or a negative errno. */
+static int32_t socket_walk_locked(const char *path, struct vfs_ref *ref)
 {
     char *buf = path_buf_get();
-    struct vfs_stat st;
     int end;
     int rc;
 
@@ -25992,23 +26112,43 @@ int32_t fs_socket_lookup(const char *path, struct vfs_ref *ref, uint32_t *ino)
         rc = resolve_named(buf, 0, end, ref);
     }
     path_buf_put(buf);
-    if (rc != 0) {
-        return rc;
-    }
-    rc = vfs_getattr(ref->mnt, ref->node, &st);
-    if (rc == 0 && (st.mode & S_IFMT) != S_IFSOCK) {
-        rc = -ECONNREFUSED;
+    return rc;
+}
+
+/**
+ * Find the socket file a connect or a send names, from the working
+ * directory unless the path is absolute. A name that names a directory by
+ * its end must reach one, so a socket file so named is -ENOTDIR, as on Linux.
+ * The walk's hold on the file goes to the caller, for `fs_socket_release`, as
+ * Linux's unix_find_bsd keeps its path until it has searched the table of names
+ * (net/unix/af_unix.c:1212-1280 in 6.18). It takes the big lock for a path the
+ * walk without it does not finish. May sleep.
+ */
+int32_t fs_socket_lookup(const char *path, struct vfs_ref *ref, uint32_t *ino)
+{
+    int32_t rc = bkl_held() ? CALL_LOCKED : socket_walk_unlocked(path, ref);
+    int big = 0;
+
+    if (rc == CALL_LOCKED) {
+        big = big_take();
+        rc = socket_walk_locked(path, ref);
     }
     if (rc == 0) {
-        rc = mnt_is_root(ref->mnt) ? (int)cred_access_node((krffs_node_t *)ref->node, CRED_W, 0)
-                                   : (int)cred_access_ref(ref, CRED_W, 0);
+        rc = socket_file_check(ref, ino);
+        if (rc != 0) {
+            fs_socket_release(ref);
+        }
     }
-    if (rc != 0) {
-        vfs_ref_release(ref);
-        return rc;
-    }
-    *ino = (uint32_t)st.ino;
-    return 0;
+    big_give(big);
+    return rc;
+}
+
+void fs_socket_release(struct vfs_ref *ref)
+{
+    int big = vfs_mount_base(ref->mnt)->type->reads_unlocked ? 0 : big_take();
+
+    vfs_ref_release(ref);
+    big_give(big);
 }
 
 /**
