@@ -828,9 +828,7 @@ static uint64_t filecache_source_changes(struct mem_shrinker *s)
 }
 
 /** The disk page cache as a source: a pass short of `want` has looked at
- * each page it holds, and its walk always starts at the first slot. The cache
- * is KRFFS's on a disk and has no lock but the big one, taken here when it
- * holds a page. */
+ * each page it holds, and its walk always starts at the first slot. */
 static uint32_t pagecache_source(struct mem_shrinker *s, struct mem_shrink_control *sc)
 {
     uint32_t held = pc_resident(), freed;
@@ -840,10 +838,7 @@ static uint32_t pagecache_source(struct mem_shrinker *s, struct mem_shrink_contr
     if (held == 0) {
         return 0;
     }
-    bkl_enter();
-    held = pc_resident();
     freed = pc_shrink(sc->want, sc->may_sleep, &sc->written);
-    bkl_exit();
     sc->scanned = freed < sc->want ? held : freed;
     return freed;
 }
