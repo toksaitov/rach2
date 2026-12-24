@@ -371,8 +371,9 @@ struct vfs_ops {
     int (*xattr)(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg);
     /* Count the inclusive range of 4096-byte pages [first, last], clipped
      * to the file's size, into the zeroed `cs`. The caller holds the
-     * description lock. Walk resident entries or allocated map branches,
-     * read no disk block, and offer scheduling during a long walk.
+     * description and no lock, so the count takes the file's own. Walk
+     * resident entries or allocated map branches, read no disk block, and
+     * offer scheduling during a long walk.
      * NULL for a type that keeps no file page in memory. */
     void (*cachestat)(struct vfs_mount *mnt, void *node, uint64_t first, uint64_t last,
                       struct vfs_cachestat *cs);
@@ -2652,8 +2653,9 @@ int32_t vfs_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t
 int vfs_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int stamp_times);
 /** Count into `*cs`, zeroed first, the pages from `first` to `last` of the
  * regular file `node` of `mnt` that are in memory, by the type's
- * `cachestat`, up to the file's size; the caller holds the description's
- * lock. Nothing for a mount that is gone or a type that keeps no page. */
+ * `cachestat`, up to the file's size; the caller has the file open and
+ * holds no lock. Nothing for a mount that is gone or a type that keeps no
+ * page. */
 void vfs_cachestat(struct vfs_mount *mnt, void *node, uint64_t first, uint64_t last,
                    struct vfs_cachestat *cs);
 /** fallocate(2) through an open handle: the type's operation, -EOPNOTSUPP

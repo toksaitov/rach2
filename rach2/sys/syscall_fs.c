@@ -9586,7 +9586,10 @@ void fd_holds_release(void)
  * `first` to `last`, or with CLOSE_RANGE_CLOEXEC marks each close-on-exec
  * instead; CLOSE_RANGE_UNSHARE first gives a caller that shares its table a
  * copy of its own. A number past the table is no descriptor. 0, or -EINVAL for
- * a flag it does not take or `first` past `last`, or -ENOMEM.
+ * a flag it does not take or `first` past `last`, or -ENOMEM. Runs without the
+ * big lock, as close(2) does (`close_fd`): each entry is held from its lookup
+ * (`fd_get`), so that one that another sharer closes or replaces meanwhile
+ * stays until this call ends.
  */
 long sys_close_range(isr_params_t *params)
 {
@@ -9854,6 +9857,11 @@ long sys_readahead(isr_params_t *params)
  * NOREUSE changes nothing, as on Linux, whose flag only its page ageing
  * reads. A file of an overlay passes its advice to the file behind it
  * (`file_cached`), as Linux's `ovl_fadvise` does.
+ *
+ * It takes neither the big lock nor the description's, so that it does not wait
+ * for a read through it: each word of the readahead it stores is read once by a
+ * read (`fc_max_pages`), and the cache, which has pages of ext2 alone, is under
+ * its own lock and the file's.
  */
 long ksys_fadvise64(int fd, long long offset, long long len, uint32_t advice)
 {
@@ -17795,15 +17803,21 @@ static int32_t access_empty(int dirfd, int mode, int flags)
     return do_access(NULL, mode, 0, flags);
 }
 
-/** Whether `access_empty` of `dirfd` needs no big lock: for a descriptor whose
- * attributes, and the access list of its file, are read without it, as in the
- * access of a path to the same file (`access_path`), and for one that is not
- * open. */
+/** Whether `access_fd` of `e` needs no big lock: the attributes, and the access
+ * list of its file, are read without it, as in the access of a path to the same
+ * file (`access_path`). */
+static int access_fd_unlocked(const fd_entry_t *e)
+{
+    return file_attrs_unlocked(e) || synth_fstat_unlocked(e);
+}
+
+/** Whether `access_empty` of `dirfd` needs no big lock: for a descriptor that
+ * `access_fd_unlocked` admits, and for one that is not open. */
 static int access_empty_unlocked(int dirfd)
 {
     const fd_entry_t *e = dirfd == AT_FDCWD ? NULL : fd_get(current_proc->fds, dirfd);
 
-    return e ? file_attrs_unlocked(e) || synth_fstat_unlocked(e) : dirfd != AT_FDCWD;
+    return e ? access_fd_unlocked(e) : dirfd != AT_FDCWD;
 }
 
 /**
@@ -22515,7 +22529,8 @@ static long vmsplice_write(fd_entry_t *e, uintptr_t uiov, int iovcnt, uint32_t w
  * or a buffer of a negative length (`iov_import`, which cuts the total at
  * MAX_RW_COUNT), -EFAULT for a vector or a buffer the caller cannot reach,
  * 0 for buffers of no bytes, -EBADF for a descriptor that is no pipe, or
- * the pipe's error.
+ * the pipe's error. It runs without the big lock, under the pipe's lock and,
+ * for the look at a source page, the lock of the address space's regions.
  */
 long sys_vmsplice(isr_params_t *params)
 {
@@ -22674,43 +22689,24 @@ static int copy_same_file(const fd_entry_t *a, const fd_entry_t *b)
 }
 
 /**
- * copy_file_range(2): copy up to the length in argument 4 from the regular
- * file open on the descriptor in argument 0 to the one in argument 2, with
- * the offsets at the user's addresses in arguments 1 and 3, each moving
- * past what was copied, or the descriptions' offsets where an address is 0,
- * and the flags in argument 5, which must be 0. There is no file system
+ * The body of copy_file_range(2) from the descriptor `in` to `out`, NULL for
+ * one not open: copy up to `len` bytes, with the offsets at the user's
+ * addresses `uoff_in` and `uoff_out`, each moving past what was copied, or the
+ * descriptions' offsets where an address is 0. There is no file system
  * here that shares extents, so every copy is the generic one, through the
  * read and write paths (`copy_from_file`), between any two mounts, as Linux
  * falls back to for a file system without its own. The length is cut at
- * the end of the input.
- *
- * Returns the bytes copied, 0 at or past the end of the input, or a negative
- * errno in Linux's order: -EINVAL for a flag, -EBADF for a descriptor not
- * open, -EISDIR for a directory, -EINVAL for anything else not a regular
- * file, -EBADF for an input not open for reading or an output not open for
- * writing or with O_APPEND, -EFAULT, -EINVAL for an offset below 0,
- * -EOVERFLOW for a range past the largest offset, -EINVAL for ranges of one
- * file that overlap, or the error of the first read or write.
+ * the end of the input. Called with the lock that `copy_lock` takes for the
+ * two. Returns what `sys_copy_file_range` does.
  */
-long sys_copy_file_range(isr_params_t *params)
+static long copy_range(fd_entry_t *in, uintptr_t uoff_in, fd_entry_t *out, uintptr_t uoff_out,
+                       uint32_t len)
 {
-    uintptr_t uoff_in = SC_ARG(params, 1);
-    uintptr_t uoff_out = SC_ARG(params, 3);
-    uint32_t len = USER_RW_LEN(SC_ARG(params, 4));
     struct vfs_stat st;
-    fd_entry_t *in, *out;
     uint64_t pos_in, pos_out;
     int32_t rc;
     char *buf;
 
-    if (SC_ARG(params, 5) != 0) {
-        return -EINVAL;
-    }
-    if (!current_proc) {
-        return -ESRCH;
-    }
-    in = copy_fd((int)SC_ARG(params, 0));
-    out = copy_fd((int)SC_ARG(params, 2));
     if (!in || !out) {
         return -EBADF;
     }
@@ -22762,6 +22758,41 @@ long sys_copy_file_range(isr_params_t *params)
                    copy_pos_done(out, uoff_out, 0, pos_out) != 0)) {
         return -EFAULT;
     }
+    return rc;
+}
+
+/**
+ * copy_file_range(2): copy up to the length in argument 4 from the regular
+ * file open on the descriptor in argument 0 to the one in argument 2, with
+ * the offsets at the user's addresses in arguments 1 and 3 and the flags in
+ * argument 5, which must be 0 (`copy_range`). It takes the big lock where a
+ * read(2) of the one or a write(2) of the other does (`copy_lock`).
+ *
+ * Returns the bytes copied, 0 at or past the end of the input, or a negative
+ * errno in Linux's order: -EINVAL for a flag, -EBADF for a descriptor not
+ * open, -EISDIR for a directory, -EINVAL for anything else not a regular
+ * file, -EBADF for an input not open for reading or an output not open for
+ * writing or with O_APPEND, -EFAULT, -EINVAL for an offset below 0,
+ * -EOVERFLOW for a range past the largest offset, -EINVAL for ranges of one
+ * file that overlap, or the error of the first read or write.
+ */
+long sys_copy_file_range(isr_params_t *params)
+{
+    fd_entry_t *in, *out;
+    int big;
+    long rc;
+
+    if (SC_ARG(params, 5) != 0) {
+        return -EINVAL;
+    }
+    if (!current_proc) {
+        return -ESRCH;
+    }
+    in = copy_fd((int)SC_ARG(params, 0));
+    out = copy_fd((int)SC_ARG(params, 2));
+    big = copy_lock(in, out);
+    rc = copy_range(in, SC_ARG(params, 1), out, SC_ARG(params, 3), USER_RW_LEN(SC_ARG(params, 4)));
+    file_ops_unlock(big);
     return rc;
 }
 
@@ -23045,25 +23076,27 @@ long sys_memfd_secret(isr_params_t *params)
  * by its file-system user id or has privilege over files, as Linux's
  * inode_owner_or_capable judges, or may write it by its mode, as Linux's
  * file_permission judges, which a read-only file system refuses and a
- * mount read-only alone does not.
+ * mount read-only alone does not. Takes the big lock where the access of
+ * the same descriptor does (`access_fd_unlocked`).
  */
 static int cachestat_allowed(fd_entry_t *e)
 {
     struct vfs_mount *m = fd_mount(e);
     struct kstat st;
-    int32_t rc;
+    int big, ok;
 
     if (e->flags & FD_FLAG_WRITE) {
         return 1;
     }
-    if (fstat_fill(e, &st) != 0) {
-        return 0;
+    big = access_fd_unlocked(e) ? 0 : big_take();
+    ok = fstat_fill(e, &st) == 0;
+    if (ok && (uint32_t)st.st_uid != current_fsuid() && !proc_capable(current_proc, CAP_FOWNER)) {
+        int32_t rc = access_fd(e, W_OK, AT_EACCESS, 0);
+
+        ok = rc == 0 || (rc == -EROFS && m && !vfs_sb_rdonly(m) && !halted_root_mount(m));
     }
-    if ((uint32_t)st.st_uid == current_fsuid() || proc_capable(current_proc, CAP_FOWNER)) {
-        return 1;
-    }
-    rc = access_fd(e, W_OK, AT_EACCESS, 0);
-    return rc == 0 || (rc == -EROFS && m && !vfs_sb_rdonly(m) && !halted_root_mount(m));
+    big_give(big);
+    return ok;
 }
 
 /**
@@ -23078,6 +23111,11 @@ static int cachestat_allowed(fd_entry_t *e)
  * descriptor that is not open, or is an O_PATH one, is EBADF; a range that
  * cannot be read EFAULT; a caller `cachestat_allowed` refuses EPERM; flags
  * not 0 EINVAL; a record that cannot be written EFAULT.
+ *
+ * The types that count, ext2 and tmpfs, do so under the file's own lock, and
+ * their node stays the description's while it is open, so the count takes
+ * neither the big lock nor the description's, and does not wait for a read
+ * through it, as Linux's filemap_cachestat walks the file's pages under RCU.
  */
 long sys_cachestat(isr_params_t *params)
 {
@@ -23106,9 +23144,7 @@ long sys_cachestat(isr_params_t *params)
     k_memset(&cs, 0, sizeof(cs));
     if ((e->type == FD_TYPE_FILE || e->type == FD_TYPE_DIR) && e->ofd && e->ofd->vmnt &&
         e->ofd->vnode) {
-        fd_ofd_lock(e->ofd);
         vfs_cachestat(e->ofd->vmnt, e->ofd->vnode, first, last, &cs);
-        fd_ofd_unlock(e->ofd);
     }
     return copy_to_user((void __user *)SC_ARG(params, 2), &cs, sizeof(cs)) != 0 ? -EFAULT : 0;
 }
