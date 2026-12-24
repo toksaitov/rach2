@@ -9651,7 +9651,8 @@ static int sync_all(const struct vfs_mount *asked)
  * (`filemap_sync_all`), every active mount's `sync` runs and the buffer
  * cache writes its dirty buffers (`vfs_sync_all`), then every dirty page of
  * the disk-backed window goes back via `pc_sync_wait`, which waits for the
- * writes in flight (and does nothing when KRFFS is the RAM module). Like
+ * writes in flight (and does nothing when KRFFS is the RAM module). A mount
+ * whose unmount writes is waited for, and written here if it stays. Like
  * Linux's sync(2), it returns 0 even if a write-back failed; a page whose
  * write failed stays dirty for a later call, a failed flush of the disk's
  * cache is made again by the next sync, and a mount whose device failed a
@@ -9945,18 +9946,14 @@ static int xattr_fd_ref(const fd_entry_t *e, struct vfs_ref *ref)
 
     if (!ofd)
         return 1;
-    if (ofd->vmnt) {
-        ref->mnt = ofd->vmnt;
-        ref->node = ofd->vnode;
-    } else if (ofd->synth_mnt && ofd->synth_mnt->type == &vfs_devfs_type) {
-        ref->mnt = ofd->synth_mnt;
-        ref->node = ofd->synth_node;
-    } else {
+    ref->mnt = ofd->vmnt ? ofd->vmnt : ofd->synth_mnt;
+    if (!ref->mnt || (!ofd->vmnt && ref->mnt->type != &vfs_devfs_type))
         return 1;
-    }
     rc = vfs_enter_held(ref->mnt);
-    if (!rc)
+    if (rc == 0) {
+        ref->node = ofd->vmnt ? ofd->vnode : ofd->synth_node;
         vfs_ref_hold(ref);
+    }
     return rc;
 }
 
@@ -16330,19 +16327,35 @@ static void statx_from_kstat(struct linux_statx *sx, const struct kstat *st)
     }
 }
 
+/** The mount of the number `id` that `stat` gives, one more than its slot's,
+ * entered for `vfs_leave`; NULL for none or one that cannot be entered. The
+ * tree lock keeps the record meanwhile, and no unmount is deciding under it.
+ * May sleep. */
+static struct vfs_mount *mount_entered(uint32_t id)
+{
+    struct vfs_mount *m;
+
+    vfs_tree_lock();
+    m = id != 0 ? vfs_mount_at((int)id - 1) : NULL;
+    if (m && vfs_enter(m) != 0) {
+        m = NULL;
+    }
+    vfs_tree_unlock();
+    return m;
+}
+
 /** Whether the file of the attributes `st` is the root of the mount it is
  * on, by its inode number, which no other node of the mount has. The mount is
  * the one of its number now: no more than a flag is wrong when it was unmounted
  * since the attributes were read and another has the number. */
 static int stat_mount_root(const struct kstat *st)
 {
-    struct vfs_mount *m;
+    struct vfs_mount *m = mount_entered((uint32_t)st->st_mnt_id);
     struct kstat root;
     struct vfs_ref ref;
     int is = 0;
 
-    m = st->st_mnt_id ? vfs_mount_at((int)st->st_mnt_id - 1) : NULL;
-    if (m && vfs_enter(m) == 0) {
+    if (m) {
         ref.mnt = m;
         ref.node = m->root;
         vfs_ref_hold(&ref);
@@ -16684,7 +16697,7 @@ static int32_t handle_path(struct vfs_mount *m, uint64_t ino, char *path)
     }
     root.mnt = m;
     root.node = m->root;
-    rc = vfs_enter(m) != 0 ? -ESTALE : 0;
+    rc = vfs_enter_held(m) != 0 ? -ESTALE : 0;
     if (rc == 0) {
         vfs_ref_hold(&root);
         rc = vfs_node_path(m, m->root, path, VFS_PATH_MAX);
@@ -16787,10 +16800,7 @@ long sys_open_by_handle_at(isr_params_t *params)
     if (!proc_capable(current_proc, CAP_DAC_READ_SEARCH)) {
         return -EPERM;
     }
-    m = kst.st_mnt_id ? vfs_mount_at((int)kst.st_mnt_id - 1) : NULL;
-    if (m && vfs_enter(m) != 0) {
-        m = NULL;
-    }
+    m = mount_entered((uint32_t)kst.st_mnt_id);
     if (m) {
         vfs_mount_get(m);
         vfs_leave(m);

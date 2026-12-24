@@ -2103,6 +2103,13 @@ int vfs_enter_held(struct vfs_mount *mnt)
     return -EIO;
 }
 
+/** No row's process has a root of its own to take: -EBUSY. */
+int vfs_root_take(struct vfs_ref *r)
+{
+    (void)r;
+    return -EBUSY;
+}
+
 /** No row asks a node's path: -ENOENT. */
 int vfs_node_path(struct vfs_mount *mnt, void *node, char *out, uint32_t cap)
 {
@@ -2116,13 +2123,6 @@ int vfs_node_path(struct vfs_mount *mnt, void *node, char *out, uint32_t cap)
 int vfs_node_path_unlocked(struct vfs_mount *mnt, void *node, char *out, uint32_t cap)
 {
     return vfs_node_path(mnt, node, out, cap);
-}
-
-/** No row's process has a root of its own to take: -EBUSY. */
-int vfs_root_take(struct vfs_ref *r)
-{
-    (void)r;
-    return -EBUSY;
 }
 
 /** No caller of the model asks for a path with a namespace lock held. */

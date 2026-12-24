@@ -154,9 +154,11 @@ static int mounts_big(void)
  * yet found whether it stays (`unmount_mount`): a mount of theirs is
  * VFS_UNMOUNTING and may yet go back to VFS_ACTIVE. The making of a mount
  * namespace waits on the queue until there are none (`vfs_tree_settle`), and
- * a removal until the unmount of a volume its session gave files to has ended
- * (`vfs_given_write`): an unmount wakes it when it has found that out, and when
- * its record leaves the table. Under the tree lock; a zeroed queue needs no
+ * sync(2), a removal of a file given to another volume and a power off until
+ * the unmount of a mount they are to write has ended (`vfs_ending_wait`,
+ * `vfs_unmounts_wait`): an unmount wakes it when it has found that out, when it
+ * waits for operations again, and when its record leaves the table. Under the
+ * tree lock; a zeroed queue needs no
  * init. A call that found a mount being made in the way of its own waits there
  * too, until that one has its place or is given up (`walk_again`). */
 static uint32_t unmounts_draining;
@@ -1004,6 +1006,82 @@ static int enter_again(const struct vfs_mount *mnt)
     again = vfs_mount_index(mnt) >= 0 && (mnt->state == VFS_ACTIVE || enter_draining(mnt));
     vfs_tree_unlock();
     return again;
+}
+
+/** The visit is counted before the state is read, as in `vfs_enter`, and before
+ * `draining`, which the unmount takes back in one atomic step before it reads
+ * the visits (`unmount_drained`): either this finds that word gone, or the
+ * unmount finds the visit and waits for it. The unmount thus writes nothing
+ * and decides nothing before the caller has left, however long it has waited
+ * already. */
+int vfs_enter_sync(struct vfs_mount *mnt, struct vfs_ending *end)
+{
+    int state;
+
+    mount_visit(mnt);
+    state = *(const volatile int *)&mnt->state;
+    if (state == VFS_ACTIVE ||
+        (state == VFS_UNMOUNTING && *(const volatile int *)&mnt->draining != 0)) {
+        return 0;
+    }
+    vfs_leave(mnt);
+    end->mnt = state == VFS_UNMOUNTING ? mnt : NULL;
+    end->slot = vfs_mount_index(mnt);
+    return -EBUSY;
+}
+
+/** The wait condition for an unmount that lets nobody enter: the mount of the
+ * `struct vfs_ending` at `arg` has left its slot, is active again, or waits
+ * for operations again; or the thread is to end. */
+static int mount_ended(void *arg)
+{
+    const struct vfs_ending *e = arg;
+    const struct vfs_mount *m;
+    int over;
+
+    rcu_read_lock();
+    m = e->slot < 0 ? NULL : mount_slot(e->slot);
+    over = m != e->mnt || *(const volatile int *)&m->state != VFS_UNMOUNTING ||
+           *(const volatile int *)&m->draining != 0;
+    rcu_read_unlock();
+    return over || signal_kill_pending();
+}
+
+int vfs_ending_wait(struct vfs_ending *end)
+{
+    wq_wait_event_killable(&unmounts_wq, mount_ended, end, "vfs_ending_wait");
+    return signal_kill_pending() ? -EINTR : 0;
+}
+
+/** The wait condition of `vfs_unmounts_wait`: the tick at `arg` has come, or no
+ * mount of a disk is being unmounted. */
+static int unmounts_over(void *arg)
+{
+    int i, n, busy = 0;
+
+    if (kernel_ticks >= *(const uint64_t *)arg) {
+        return 1;
+    }
+    rcu_read_lock();
+    n = vfs_mount_slots();
+    for (i = VFS_PERMANENT; i < n && !busy; i++) {
+        const struct vfs_mount *m = mount_slot(i);
+
+        busy = m && m->dev && !m->bind_of && *(const volatile int *)&m->state == VFS_UNMOUNTING;
+    }
+    rcu_read_unlock();
+    return !busy;
+}
+
+int vfs_unmounts_wait(uint64_t deadline)
+{
+    if (!current_proc) {
+        return 0;
+    }
+    current_proc->wakeup_tick = deadline;
+    (void)wq_wait_event_nointr(&unmounts_wq, unmounts_over, &deadline);
+    current_proc->wakeup_tick = 0;
+    return kernel_ticks < deadline;
 }
 
 /* The threads that wait for the operations on a mount to end, and the queue
@@ -6253,20 +6331,35 @@ int vfs_device_holds(block_device_t *dev)
     return held;
 }
 
+/** Whether sync(2) writes the mount `m`, or syncfs(2) of a file of the base
+ * mount `base`. */
+static int sync_writes(const struct vfs_mount *m, const struct vfs_mount *base)
+{
+    if (m->bind_of || vfs_mount_gone(m)) {
+        return 0;
+    }
+    return m->dev || m->nodev_sync == VFS_NODEV_SYNC ||
+           (m == base && m->nodev_sync != VFS_NODEV_NONE);
+}
+
 int vfs_sync_all(const struct vfs_mount *asked)
 {
     const struct vfs_mount *base = asked ? vfs_mount_base(asked) : NULL;
-    int i, rc, answer = 0;
+    struct vfs_ending end;
+    int i = 0, rc, answer = 0;
 
-    for (i = 0; i < vfs_mount_slots(); i++) {
+    while (i < vfs_mount_slots()) {
         struct vfs_mount *m = mount_slot(i);
 
-        if (!m || m->state != VFS_ACTIVE || m->bind_of || vfs_mount_gone(m) ||
-            (!m->dev && m->nodev_sync != VFS_NODEV_SYNC &&
-             (m != base || m->nodev_sync == VFS_NODEV_NONE)) ||
-            vfs_enter(m) != 0) {
+        if (!m || !sync_writes(m, base)) {
+            i++;
             continue;
         }
+        if (vfs_enter_sync(m, &end) != 0) {
+            i += !end.mnt || vfs_ending_wait(&end) != 0;
+            continue;
+        }
+        i++;
         rc = m->type->ops->sync ? m->type->ops->sync(m) : 0;
         if (!m->dev) {
             answer = m == base ? rc : answer;
@@ -6398,25 +6491,11 @@ static int given_write(struct vfs_mount *m, uint32_t bit)
     return rc;
 }
 
-/* A mount in its slot, for the wait for the end of its unmount. */
-struct mount_ending {
-    const struct vfs_mount *m;
-    int slot;
-};
-
-/** The wait condition for an unmount that goes on to write: the mount of `arg`
- * has left its slot, or is active again. */
-static int mount_ended(void *arg)
-{
-    const struct mount_ending *e = arg;
-
-    return mount_slot(e->slot) != e->m || e->m->state != VFS_UNMOUNTING || e->m->draining;
-}
-
 int vfs_given_write(const struct vfs_mount *mnt)
 {
     const struct vfs_mount *base = vfs_mount_base(mnt);
     uint32_t bit = given_bit();
+    struct vfs_ending end;
     int i = 0, err, rc = 0;
 
     bkl_enter();
@@ -6424,14 +6503,13 @@ int vfs_given_write(const struct vfs_mount *mnt)
         struct vfs_mount *m = mount_slot(i);
 
         if (given_other(m, base, bit)) {
-            mount_visit(m);
-            if (m->state == VFS_UNMOUNTING && !m->draining) {
-                struct mount_ending e;
-
-                vfs_leave(m); /* its unmount writes all there is */
-                e.m = m;
-                e.slot = i;
-                wq_wait_event_nointr(&unmounts_wq, mount_ended, &e);
+            if (vfs_enter_sync(m, &end) != 0) {
+                err = end.mnt ? vfs_ending_wait(&end) : 0; /* its unmount writes all there is */
+                if (err != 0) {
+                    rc = err;
+                    break;
+                }
+                i += !end.mnt;
                 continue;
             }
             err = given_write(m, bit);
@@ -13601,6 +13679,7 @@ static void unmount_drained(struct vfs_mount *m)
         }
         arch_atomic_xchg(draining, 1);
         vfs_tree_unlock();
+        wq_wake_all(&unmounts_wq); /* who was refused meanwhile may enter */
         while (!drained(m)) {
             wq_wait_event_nointr(&drain_wq, drained, m);
         }
@@ -13667,7 +13746,9 @@ static void unmount_whole(struct vfs_mount *m)
  * the table, since the binds have the file system through it, as a Linux
  * superblock lives while any mount of it does; the last bind's end lets the
  * reaper at it. A permanent mount stays there too. Neither waits for the
- * operations in progress on it, since nothing is torn down.
+ * operations in progress on it, since nothing is torn down. Any other waits,
+ * also when a user came after the look that found none, so that the answer 0
+ * says that nobody uses the mount.
  *
  * A device that has gone takes nothing, so the sync, the preparation, the
  * writeback and the flush are skipped for it: each would fail, and an
@@ -13690,7 +13771,7 @@ static int unmount_mount(struct vfs_mount *m, int spread)
 {
     int busy = vfs_umount_busy(m, spread), stays, big;
 
-    if (busy || vfs_mount_refs(m) > 0 || mount_permanent(m)) {
+    if (busy || vfs_mount_others(m) > 0 || mount_permanent(m)) {
         if (!busy) {
             unmount_hide(m, spread);
         }

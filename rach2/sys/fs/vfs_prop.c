@@ -954,22 +954,27 @@ void vfs_tree_moved(struct vfs_mount *m, const char *was)
 
 /** A bind is never the base of another, so only a base's binds are
  * searched for in the table. */
-uint32_t vfs_mount_users(const struct vfs_mount *m)
+uint32_t vfs_mount_others(const struct vfs_mount *m)
 {
-    uint32_t n = vfs_mount_refs(m) - m->picks;
+    uint32_t n = m->picks;
     const struct vfs_mount *c;
     int i;
 
     for (c = m->children; c; c = c->sibling) {
-        n -= (uint32_t)(c != m && c->on_parent);
+        n += (uint32_t)(c != m && c->on_parent);
     }
     for (i = 0; !m->bind_of && i < vfs_mount_slots(); i++) {
         c = vfs_mount_at(i);
         if (c && c != m) {
-            n -= (uint32_t)(c->bind_of == m);
+            n += (uint32_t)(c->bind_of == m);
         }
     }
     return n;
+}
+
+uint32_t vfs_mount_users(const struct vfs_mount *m)
+{
+    return vfs_mount_refs(m) - vfs_mount_others(m);
 }
 
 /** Whether a mount in some view is on `m`. With `over`, one over the root

@@ -1712,6 +1712,29 @@ int vfs_enter(struct vfs_mount *mnt);
  * has waited a second for its operations. The caller holds neither the tree
  * lock nor a lock taken after it, nor a spinlock. May sleep. */
 int vfs_enter_held(struct vfs_mount *mnt);
+/* A mount that an unmount lets nobody enter, and its slot in the table, for
+ * `vfs_ending_wait`. `mnt` is only compared, since the record may be freed. */
+struct vfs_ending {
+    const struct vfs_mount *mnt;
+    int slot;
+};
+/** `vfs_enter` for who is to write all that `mnt` has to its medium. A mount
+ * whose unmount waits for its operations is entered however long it has waited,
+ * and the unmount then waits for this one too. Otherwise -EBUSY, with
+ * `end->mnt` set when an unmount decides or writes, whose end
+ * `vfs_ending_wait` waits for, and NULL for a mount that is not active. The
+ * caller found `mnt` since it last slept, in the table or by the big lock. */
+int vfs_enter_sync(struct vfs_mount *mnt, struct vfs_ending *end);
+/** Wait until the unmount that `vfs_enter_sync` met has ended, with all it had
+ * to write on the medium, or lets operations enter: 0, and the caller looks
+ * for the mount again; or -EINTR for a thread that is to end. The unmount may
+ * need any lock, so the caller holds none but the big one, which the sleep
+ * gives back, and is on no mount. */
+int vfs_ending_wait(struct vfs_ending *end);
+/** For a power off, wait until no mount of a disk is being unmounted, until the
+ * tick `deadline` at most. 1, or 0 when that has come. Called as
+ * `vfs_ending_wait` is. */
+int vfs_unmounts_wait(uint64_t deadline);
 /** End an operation `vfs_enter` counted, on this processor or another, and
  * wake an unmount that waits for the mount's operations to end. */
 void vfs_leave(struct vfs_mount *mnt);
@@ -2377,7 +2400,10 @@ int vfs_device_holds(block_device_t *dev);
 /** sync(2)'s half for the mounts: for every active mount, not a bind, with a
  * device that is still there, the type's `sync`, then the cache's dirty
  * buffers of the device and the device's own flush; and for one with no
- * device the type's `sync` when its `nodev_sync` asks for it. `asked` is the
+ * device the type's `sync` when its `nodev_sync` asks for it. A mount whose
+ * unmount writes is waited for (`vfs_ending_wait`), so that what it had is on
+ * the medium at the return, as Linux's sync waits for `s_umount`; only a thread
+ * that is to end waits for none. `asked` is the
  * mount syncfs(2) names, or NULL for sync(2): the answer is what the `sync`
  * of its file system gave when that has no device, and otherwise 0, as a
  * device's failure is recorded for the caller to find. */
