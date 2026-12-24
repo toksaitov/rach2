@@ -5,6 +5,8 @@
 #include "../lib/kerrno.h"
 #include "../lib/kint.h"
 #include "../lib/kstring.h"
+#include "../lib/rcu.h"
+#include "../proc/mutex.h"
 #include "../proc/ns.h"
 #include "../proc/process.h"
 #include "procfs.h"
@@ -14,9 +16,19 @@
 /* A regular file's type bits of a mode, Linux's. */
 #define NSFS_IFREG 0100000u
 
-/* The kernel's one mount of nsfs, which a bind of a namespace shows; made
- * at the first bind and never unmounted. Its own root is no namespace. */
+/* The kernel's one mount of nsfs, which a bind of a namespace shows; made at
+ * the first bind, under `nsfs_making`, and never unmounted. Its own root is no
+ * namespace. */
 static struct vfs_mount *nsfs_kernel;
+static struct mutex nsfs_making = {0,
+                                   -1,
+                                   0,
+                                   {0}
+#ifdef RACH2_LOCKDEP
+                                   ,
+                                   LOCKDEP_MAP_STATIC("nsfs_making")
+#endif
+};
 
 /** A node is the namespace itself, and a hold on it is a reference. */
 static void nsfs_hold(struct vfs_mount *mnt, void *node)
@@ -173,7 +185,29 @@ const struct vfs_type vfs_nsfs_type = {"nsfs", nsfs_mount, &nsfs_ops,       0, 1
 
 int nsfs_is_kernel(const struct vfs_mount *m)
 {
-    return m && m == nsfs_kernel;
+    return m && m == rcu_dereference(struct vfs_mount, nsfs_kernel);
+}
+
+/** The kernel's mount of nsfs, made if there is none yet; NULL when there is no
+ * room for it. May sleep. */
+static struct vfs_mount *nsfs_kernel_get(void)
+{
+    struct vfs_mount *m = rcu_dereference(struct vfs_mount, nsfs_kernel);
+
+    if (m) {
+        return m;
+    }
+    mutex_lock(&nsfs_making);
+    m = nsfs_kernel;
+    if (!m) {
+        m = vfs_kernel_mount(&vfs_nsfs_type, NULL, 0);
+        if (m) {
+            m->source_dev = NSFS_DEV;
+            rcu_assign_pointer(nsfs_kernel, m);
+        }
+    }
+    mutex_unlock(&nsfs_making);
+    return m;
 }
 
 struct ns_common *nsfs_node_ns(void *node)
@@ -185,6 +219,7 @@ int nsfs_source(struct vfs_ref *ref)
 {
     const struct vpath *vp;
     struct ns_common *c = NULL;
+    struct vfs_mount *kernel = NULL;
     int rc;
 
     if (ref->mnt->type != &vfs_procfs_type) {
@@ -200,14 +235,9 @@ int nsfs_source(struct vfs_ref *ref)
         ns_put(c);
         rc = -EINVAL;
     }
-    if (rc == 0 && !nsfs_kernel) {
-        nsfs_kernel = vfs_kernel_mount(&vfs_nsfs_type, NULL, 0);
-        if (nsfs_kernel) {
-            nsfs_kernel->source_dev = NSFS_DEV;
-        } else {
-            ns_put(c);
-            rc = -ENOMEM;
-        }
+    if (rc == 0 && (kernel = nsfs_kernel_get()) == NULL) {
+        ns_put(c);
+        rc = -ENOMEM;
     }
     vfs_ref_release(ref);
     if (rc != 0) {
@@ -215,8 +245,8 @@ int nsfs_source(struct vfs_ref *ref)
         ref->node = NULL;
         return rc;
     }
-    ref->mnt = nsfs_kernel;
+    ref->mnt = kernel;
     ref->node = c;
-    (void)vfs_enter(nsfs_kernel);
+    (void)vfs_enter(kernel);
     return 1;
 }
