@@ -13460,15 +13460,20 @@ static int32_t proc_fd_follow(const struct vpath *vp, fd_entry_t *src, int use_r
     return rc != 0 ? rc : procfs_fd_hold(rpid, vp->procfd, use_real, src);
 }
 
-/** The stat into `kst` of what the /proc/PID/fd/N link `vp` followed names:
- * 0, an error of `proc_fd_follow`, or the one of a mounted type's getattr. */
+/** The stat into `kst` of what the /proc/PID/fd/N link `vp` followed names,
+ * with the big lock where an fstat of it needs that (`fstat_unlocked`): 0, an
+ * error of `proc_fd_follow`, or the one of a mounted type's getattr. */
 static int32_t proc_fd_follow_stat(const struct vpath *vp, struct kstat *kst, int use_real)
 {
     fd_entry_t e;
     int32_t rc = proc_fd_follow(vp, &e, use_real);
 
+    int big;
+
     if (rc == 0) {
+        big = fstat_unlocked(&e) ? 0 : big_take();
         rc = fstat_getattr(&e, kst);
+        big_give(big);
         fd_peek_drop(&e);
     }
     return rc;
@@ -14838,7 +14843,7 @@ static int32_t readlink_path(int dirfd, const char __user *upath, char __user *u
                              uint32_t bufsiz)
 {
     char *path, *raw;
-    int dir, big, below;
+    int dir, how, below;
     int32_t rc;
 
     if (!ubuf || bufsiz == 0) {
@@ -14851,24 +14856,19 @@ static int32_t readlink_path(int dirfd, const char __user *upath, char __user *u
     if (rc != 0) {
         return rc;
     }
-    big = !bkl_held();
     below = text_is_below(raw);
-    rc = big ? readlink_unlocked(dirfd, raw, ubuf, bufsiz) : CALL_LOCKED;
+    rc = bkl_held() ? CALL_LOCKED : readlink_unlocked(dirfd, raw, ubuf, bufsiz);
     if (rc != CALL_LOCKED) {
         path_buf_put(raw);
         return below_stands(dirfd, below, rc);
     }
-    if (big) {
-        bkl_enter();
-    }
+    how = vfs_names_lock();
     rc = path_from_text_dir(dirfd, raw, &path, &dir);
     if (rc == 0) {
         rc = do_readlink(path_name(path), ubuf, bufsiz, dir);
         path_buf_put(path);
     }
-    if (big) {
-        bkl_exit();
-    }
+    vfs_names_unlock(how);
     path_buf_put(raw);
     return below_stands(dirfd, below, rc);
 }
@@ -15068,7 +15068,7 @@ static int32_t do_stat64(const char __user *path, struct user_stat __user *st, i
 {
     struct kstat kst;
     char *raw, *full = NULL;
-    int dir = 0, big;
+    int dir = 0, how;
     int32_t rc;
 
     if (!current_proc || !path || !st) {
@@ -15078,21 +15078,16 @@ static int32_t do_stat64(const char __user *path, struct user_stat __user *st, i
     if (rc != 0) {
         return rc;
     }
-    big = !bkl_held();
-    rc = big ? stat_at_unlocked(AT_FDCWD, raw, follow ? 0 : AT_SYMLINK_NOFOLLOW, &kst, NULL)
-             : CALL_LOCKED;
+    rc = bkl_held() ? CALL_LOCKED
+                    : stat_at_unlocked(AT_FDCWD, raw, follow ? 0 : AT_SYMLINK_NOFOLLOW, &kst, NULL);
     if (rc == CALL_LOCKED) {
-        if (big) {
-            bkl_enter();
-        }
+        how = vfs_names_lock();
         rc = path_from_text_dir(AT_FDCWD, raw, &full, &dir);
         if (rc == 0) {
             rc = stat64_locked(full, dir, st, follow);
         }
         path_buf_put(full);
-        if (big) {
-            bkl_exit();
-        }
+        vfs_names_unlock(how);
     } else if (rc == 0) {
         rc = stat64_put(st, &kst);
     }
@@ -15376,7 +15371,7 @@ static int32_t statfs_unlocked(const char *raw, struct user_statfs __user *out)
 long ksys_statfs(const char __user *upath, struct user_statfs __user *out)
 {
     char *raw = NULL, *path;
-    int dir, big;
+    int dir, how;
     int32_t rc = upath ? user_text(upath, &raw) : -EFAULT;
 
     if (rc != 0) {
@@ -15384,13 +15379,13 @@ long ksys_statfs(const char __user *upath, struct user_statfs __user *out)
     }
     rc = bkl_held() ? CALL_LOCKED : statfs_unlocked(raw, out);
     if (rc == CALL_LOCKED) {
-        big = big_take();
+        how = vfs_names_lock();
         rc = path_from_text_dir(AT_FDCWD, raw, &path, &dir);
         if (rc == 0) {
             rc = statfs_locked(path, dir, out);
             path_buf_put(path);
         }
-        big_give(big);
+        vfs_names_unlock(how);
     }
     path_buf_put(raw);
     return rc;
@@ -16185,13 +16180,19 @@ static int32_t stat_at_text(int dirfd, const char *raw, int flags, struct kstat 
     int follow = !(flags & AT_SYMLINK_NOFOLLOW);
     char *pathbuf;
     int empty = (flags & AT_EMPTY_PATH) && (!raw || raw[0] == '\0');
-    int dir = 0;
+    int dir = 0, big;
     int32_t rc;
 
     if (empty && dirfd != AT_FDCWD) {
         fd_entry_t *entry = fd_get(current_proc->fds, dirfd);
 
-        return entry ? fstat_getattr(entry, kst) : -EBADF;
+        if (!entry) {
+            return -EBADF;
+        }
+        big = fstat_unlocked(entry) ? 0 : big_take();
+        rc = fstat_getattr(entry, kst);
+        big_give(big);
+        return rc;
     }
     if (empty) {
         return fstatat_path(NULL, 1, kst);
@@ -16356,15 +16357,10 @@ long sys_fstatat64(isr_params_t *params)
     rc =
         bkl_held() ? CALL_LOCKED : stat_at_unlocked((int)SC_ARG(params, 0), raw, flags, &kst, NULL);
     if (rc == CALL_LOCKED) {
-        int big = !bkl_held();
+        int how = vfs_names_lock();
 
-        if (big) {
-            bkl_enter();
-        }
         rc = stat_at_text((int)SC_ARG(params, 0), raw, flags, &kst);
-        if (big) {
-            bkl_exit();
-        }
+        vfs_names_unlock(how);
     }
     rc = below_stands((int)SC_ARG(params, 0), text_is_below(raw), rc);
     path_buf_put(raw);
@@ -16552,11 +16548,11 @@ long sys_statx(isr_params_t *params)
     rc = bkl_held() ? CALL_LOCKED
                     : stat_at_unlocked((int)SC_ARG(params, 0), raw, flags, &kst, &root);
     if (rc == CALL_LOCKED) {
-        int big = big_take();
+        int how = vfs_names_lock();
 
         rc = stat_at_text((int)SC_ARG(params, 0), raw, flags, &kst);
         root = rc == 0 && stat_mount_root(&kst);
-        big_give(big);
+        vfs_names_unlock(how);
     }
     rc = below_stands((int)SC_ARG(params, 0), text_is_below(raw), rc);
     path_buf_put(raw);
@@ -17104,13 +17100,16 @@ static int32_t access_found(struct vfs_ref *ref, int mode, int dir, int flags)
     int real = !(flags & AT_EACCESS);
     const struct vpath *vp = vfs_synth_vpath(ref->mnt, ref->node);
     int32_t rc;
+    int big;
 
     if (vp && vp->kind == VNODE_PROC_FD_LINK && (dir || !(flags & AT_SYMLINK_NOFOLLOW))) {
         fd_entry_t src;
 
         rc = proc_fd_follow(vp, &src, real);
         if (rc == 0) {
+            big = fstat_unlocked(&src) ? 0 : big_take();
             rc = access_fd(&src, mode, flags, dir);
+            big_give(big);
             fd_peek_drop(&src);
         }
         return rc;
@@ -17232,7 +17231,7 @@ static int32_t access_unlocked(int dirfd, const char *raw, int mode, int flags)
 static int32_t access_path(int dirfd, const char __user *upath, int mode, int flags)
 {
     char *path, *raw;
-    int dir, big, below;
+    int dir, how, below;
     int32_t rc;
 
     rc = user_text(upath, &raw);
@@ -17242,24 +17241,19 @@ static int32_t access_path(int dirfd, const char __user *upath, int mode, int fl
     if (rc != 0) {
         return rc;
     }
-    big = !bkl_held();
     below = text_is_below(raw);
-    rc = big ? access_unlocked(dirfd, raw, mode, flags) : CALL_LOCKED;
+    rc = bkl_held() ? CALL_LOCKED : access_unlocked(dirfd, raw, mode, flags);
     if (rc != CALL_LOCKED) {
         path_buf_put(raw);
         return below_stands(dirfd, below, rc);
     }
-    if (big) {
-        bkl_enter();
-    }
+    how = vfs_names_lock();
     rc = path_from_text_dir(dirfd, raw, &path, &dir);
     if (rc == 0) {
         rc = do_access(path_name(path), mode, dir, flags);
         path_buf_put(path);
     }
-    if (big) {
-        bkl_exit();
-    }
+    vfs_names_unlock(how);
     path_buf_put(raw);
     return below_stands(dirfd, below, rc);
 }

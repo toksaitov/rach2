@@ -421,6 +421,7 @@ struct process {
     int walk_moved;     /* a stamp the thread asked of no longer held (`vfs_stamp_failed`) */
     uint32_t walk_lost; /* how many of its stamps in a row no longer held (`vfs_seq_lost`) */
     int walk_crowd;     /* its call keeps the changes of names back (`vfs_seq_lost_end`) */
+    int walk_free;      /* its call uses names without the big lock (`vfs_names_lock`) */
     /* The stamp a backend's open checks before its effects, set by the
      * call around the open and NULL otherwise (`vfs_consume_still`). */
     const struct vfs_stamp *walk_consume;
