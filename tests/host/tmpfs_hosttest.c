@@ -739,10 +739,14 @@ static void mapping(void)
     tmpfs_put(&mnt, f);
 }
 
-/** A truncation of memory a mapping maps takes the pages it frees out of
- *  the mapping first, from the first page past the new end, so that after
- *  the file grows again a write and the mapping's next touch meet in one
- *  page. Memory no mapping maps is truncated without the mapping side. */
+/** A truncation of a file in memory takes the pages it frees out of its
+ *  mappings first, from the first page past the new end, so that after the
+ *  file grows again a write and a mapping's next touch meet in one page. It
+ *  asks the mapping side at every shrink, which finds the mappings by the
+ *  file's own list of address spaces, and at no growth, since no fault maps
+ *  a page past the size. A disk file's table may hold a page past the size
+ *  it knows, which a read-around put there, so a mapped one is cut then too,
+ *  and one no mapping maps is not. */
 static void truncation(void)
 {
     void *f = make(NULL, "t", 0644);
@@ -753,7 +757,7 @@ static void truncation(void)
     mapped[0] = shmem_map_page(sh, 0);
     mapped[3] = shmem_map_page(sh, 3);
     cuts = 0;
-    sh->size = 0; /* a disk read-around may not have sampled the size */
+    CHECK(tmpfs_truncate(&mnt, f, 4 * PAGE_SIZE, 1) == 0 && cuts == 0 && mapped[3] != 0);
     CHECK(tmpfs_truncate(&mnt, f, PAGE_SIZE + 1, 1) == 0 && cuts == 1 && cut_first == 2);
     CHECK(mapped[0] != 0 && mapped[3] == 0 && refs[frame_index(mapped[0])] == 2);
     CHECK(tmpfs_truncate(&mnt, f, 0, 1) == 0 && cuts == 2 && cut_first == 0 && mapped[0] == 0);
@@ -762,8 +766,17 @@ static void truncation(void)
     CHECK(mapped[3] != 0 && pool[frame_index(mapped[3])][0] == 'x');
     free_frame(mapped[3]);
     mapped[3] = 0;
+    sh->disk = 1;
+    shmem_size_set(sh, 0);
+    CHECK(shmem_truncate(sh, PAGE_SIZE) == 0 && cuts == 3 && cut_first == 1);
+    CHECK(shmem_resident(sh, 3) == 0 && sh->held == 0);
+    CHECK(shmem_truncate(sh, 2 * PAGE_SIZE) == 0 && cuts == 3);
     sh->maps = 0;
-    CHECK(tmpfs_truncate(&mnt, f, 0, 1) == 0 && cuts == 2);
+    mapped[3] = shmem_map_page(sh, 3);
+    free_frame(mapped[3]);
+    mapped[3] = 0;
+    CHECK(shmem_truncate(sh, 3 * PAGE_SIZE) == 0 && cuts == 3 && sh->held == 0);
+    sh->disk = 0;
     tmpfs_put(&mnt, f);
 }
 
@@ -1276,10 +1289,10 @@ static void find_moved(void)
 
 /**
  * The give-ways of a file's free. A file with a page in each of four
- * leaves gives no way at an unlink while a hold remains, and three, one
- * between each two leaves, at its last put. A rename over such a file
- * gives way three times as it frees it, and at each the moved file is
- * found by its new name.
+ * leaves gives no way at an unlink while a hold remains, and four, one
+ * after each leaf, at its last put. A rename over such a file gives way
+ * four times as it frees it, and at each the moved file is found by its
+ * new name.
  */
 static void give_way_per_leaf(void)
 {
@@ -1290,7 +1303,7 @@ static void give_way_per_leaf(void)
     give_ways = 0;
     CHECK(tmpfs_unlink(&mnt, NULL, "big") == 0 && give_ways == 0);
     tmpfs_put(&mnt, f);
-    CHECK(give_ways == 3 && frames_in_use() == frames);
+    CHECK(give_ways == 4 && frames_in_use() == frames);
 
     tmpfs_put(&mnt, four_leaves("dst"));
     moved = make(NULL, "src", 0644);
@@ -1300,7 +1313,7 @@ static void give_way_per_leaf(void)
     at_give_way = find_moved;
     CHECK(tmpfs_rename(&mnt, NULL, "src", NULL, "dst") == 0);
     at_give_way = NULL;
-    CHECK(give_ways == 3 && moved_found == 3 && frames_in_use() == frames);
+    CHECK(give_ways == 4 && moved_found == 4 && frames_in_use() == frames);
     CHECK(look(NULL, "src") == NULL);
     CHECK(tmpfs_unlink(&mnt, NULL, "dst") == 0);
 }
@@ -1664,7 +1677,8 @@ static void half_a_change(void)
  * alone at each place the judgement lets the change in, and at each place
  * such a change, or one of the mode and the group together, lets the
  * judgement in; and waits when it comes into the middle of a change, both at
- * its first store and at its last.
+ * its first store and at its last, of the change itself and of the one that
+ * then sets the change time.
  */
 static void walk_permission(void)
 {
@@ -1686,7 +1700,7 @@ static void walk_permission(void)
     for (i = 0; i < 4; i++) {
         waited = 0;
         change_list();
-        CHECK(waited == 2);
+        CHECK(waited == 4);
     }
     between = 0;
     half_a_change();
@@ -1699,7 +1713,7 @@ static void walk_permission(void)
     between = judge;
     CHECK(tmpfs_setattr(&mnt, judged, VFS_SET_MODE | VFS_SET_GID, &st) == 0);
     between = 0;
-    CHECK(waited == 2);
+    CHECK(waited == 4);
     CHECK(let == 0);
     tmpfs_put(&mnt, judged);
     CHECK(tmpfs_unlink(&mnt, NULL, "judged") == 0);
