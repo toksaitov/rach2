@@ -1100,12 +1100,11 @@ struct file_range {
 
 /** Give the blocks [`*from`, `to`) of the range's file, as `how` says
  * (EXT2_MAP_RESERVE or EXT4_MAP_ZERO), storage that reads as zeros, one run in
- * a handle, and set `*from` to the first without. Blocks freed since the last
- * commit are given out after it alone, so the first ENOSPC waits for one. 0;
- * -EINTR for a killed caller; -EROFS; or -errno. */
+ * a handle, and set `*from` to the first without. 0; -EINTR for a killed
+ * caller; -EROFS; or -errno. */
 static int range_take(const struct file_range *r, uint32_t *from, uint32_t to, int how)
 {
-    int rc = 0, err, commits = 0;
+    int rc = 0, err, tries = 0;
 
     while (rc == 0 && *from < to) {
         struct ext2_run run;
@@ -1126,9 +1125,7 @@ static int range_take(const struct file_range *r, uint32_t *from, uint32_t to, i
         ext2_tx_note(r->em, r->n, 1);
         ext2_tx_end(&tx);
         rc = rc != 0 ? rc : err;
-        if (rc == -ENOSPC && commits++ == 0) {
-            rc = ext2_commit_all(r->em);
-        }
+        rc = ext2_space_again(r->em, rc, &tries) ? 0 : rc;
         ext2_em_balance(r->em);
         sched_service_point();
     }
@@ -1140,11 +1137,12 @@ static int range_take(const struct file_range *r, uint32_t *from, uint32_t to, i
  * -errno. */
 static int range_drop(const struct file_range *r)
 {
-    int rc = r->first < r->last ? ext4_extent_unmap(r->em, r->n, r->first, r->last) : 0;
+    int rc = 0, tries = 0;
 
-    if (rc == -ENOSPC) {
-        rc = ext2_commit_all(r->em);
-        rc = rc == 0 ? ext4_extent_unmap(r->em, r->n, r->first, r->last) : rc;
+    if (r->first < r->last) {
+        do {
+            rc = ext4_extent_unmap(r->em, r->n, r->first, r->last);
+        } while (ext2_space_again(r->em, rc, &tries));
     }
     return rc;
 }
@@ -1253,7 +1251,7 @@ static int range_collapse(const struct file_range *r)
 static int range_insert(const struct file_range *r)
 {
     uint64_t by = r->end - r->at;
-    int rc;
+    int rc, tries = 0;
 
     if ((((uint32_t)r->at | (uint32_t)r->end) & (r->em->block_size - 1)) != 0) {
         return -EINVAL;
@@ -1265,13 +1263,12 @@ static int range_insert(const struct file_range *r)
         return -EINVAL;
     }
     rc = vfs_newsize_ok(r->n->size, r->n->size + by);
-    if (rc == 0) {
+    if (rc != 0) {
+        return rc;
+    }
+    do {
         rc = ext4_extent_shift(r->em, r->n, r->first, r->last - r->first, 0);
-    }
-    if (rc == -ENOSPC) {
-        rc = ext2_commit_all(r->em);
-        rc = rc == 0 ? ext4_extent_shift(r->em, r->n, r->first, r->last - r->first, 0) : rc;
-    }
+    } while (ext2_space_again(r->em, rc, &tries));
     return rc;
 }
 
