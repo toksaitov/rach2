@@ -2861,9 +2861,8 @@ static int walk_by_table(const struct vfs_mount *mnt)
  * looks names up one at a time, and whose `lookup`, `walk_attrs`, `hold` and
  * `put` run without the big lock (`reads_unlocked`), since the walk calls them
  * without it; or a type that looks a name up for such a walk itself, tmpfs
- * (`lookup_rcu`), or proc, sysfs and devtmpfs (`lookup_name`), where the walk
- * goes on so only for a caller that takes one of their nodes
- * (`walk_tables`). */
+ * (`lookup_rcu`), or sysfs and devtmpfs (`lookup_name`), where the walk goes on
+ * so only as `walk_tables` says. */
 static int walk_cacheable(const struct vfs_mount *mnt)
 {
     const struct vfs_type *t = mnt->type;
@@ -4094,13 +4093,17 @@ static int walk_down(struct walk *w, void *found, int more)
     return rc;
 }
 
-/** Whether the walk looks up the names of the tables of /proc, /sys or /dev it
- * stands on by itself, one at a time and without the big lock (`lookup_name`):
- * for a caller that takes a node of theirs (VFS_WALK_TABLES), until a name
- * sends it to that lock (`walk_step`). */
+/** Whether the walk looks up the names of the tables of /sys or /dev it stands
+ * on by itself, one at a time and without the big lock (`lookup_name`), until a
+ * name sends it to that lock (`walk_step`): for a caller that takes a node of
+ * theirs (VFS_WALK_TABLES), and in a walk that never takes that lock
+ * (`vfs_resolve_cached`), which may go through them to a mount below, as the
+ * path of a file in /dev/shm does, and still ends on none of their nodes for
+ * any other caller (`cached_end_ok`). */
 static int walk_tables(const struct walk *w)
 {
-    return w->mode != WALK_BIG && (w->flags & VFS_WALK_TABLES) && walk_by_table(w->cur.mnt);
+    return w->mode != WALK_BIG && (w->cached || (w->flags & VFS_WALK_TABLES)) &&
+           walk_by_table(w->cur.mnt);
 }
 
 static void synth_walk_mode(const void *node, struct vfs_stat *st);
