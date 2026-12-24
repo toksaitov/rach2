@@ -45,6 +45,8 @@ int question(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void first_load(void);
 void broken_load(void);
 void mounts_load(void);
+void last_load(void);
+void upon_load(void);
 void ops_load(void);
 void truncs_load(void);
 void renames_load(void);
