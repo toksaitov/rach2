@@ -437,10 +437,9 @@ void proc_fs_put(process_t *p)
  * it does not return to user mode. A record a reaper has taken off the
  * zombies is that reaper's to give back.
  *
- * Each turn waits for an interrupt after the switch, with the big lock let
- * go: a leftover running on another processor takes its signal in that
- * processor's interrupt, which needs the lock, and `schedule` returns at
- * once, the lock held, when this processor has nothing else to run.
+ * Each turn waits for an interrupt after the switch: a leftover running on
+ * another processor takes its signal in that processor's interrupt, and
+ * `schedule` returns at once when this processor has nothing else to run.
  */
 static void proc_end_others(void)
 {
@@ -618,9 +617,7 @@ int32_t exit_current(int32_t code)
     exiting_pid = current_proc->tgid;
     is_init = (exiting_pid == init_pid && init_pid != 0);
     if (is_init && debug_shell_is_home && current_proc->tg->live == 1) {
-        bkl_enter();
         proc_end_others();
-        bkl_exit();
     }
     if (!proc_exit_cleanup(code)) {
         proc_task_dead();
