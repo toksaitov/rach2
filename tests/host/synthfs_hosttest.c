@@ -63,11 +63,15 @@ void sysfs_net_name(int index, char *out, int cap)
 
 /** The interface in the slot `slot`: lo, eth0, wlan0 and wlan4 in 1 to 4,
  *  and none in 5. */
-const char *sysfs_net_slot_name(int slot)
+int sysfs_net_slot(int slot, char *name)
 {
     static const char *const names[] = {"", "lo", "eth0", "wlan0", "wlan4", ""};
+    const char *of = slot >= 0 && slot <= 5 ? names[slot] : "";
 
-    return slot >= 0 && slot <= 5 ? names[slot] : "";
+    if (name) {
+        k_memcpy(name, of, k_strlen(of) + 1);
+    }
+    return of[0] ? slot : -1;
 }
 
 /** Every keyed device of /sys is there in these rows. */
@@ -692,8 +696,7 @@ static void ipv6_conf(void)
 {
     struct vpath vp;
     char path[64];
-    const char *dir;
-    int key;
+    int dir, key;
 
     CHECK(synth_classify("proc/sys/net/ipv6/conf/all/forwarding", &vp) == VNODE_PROC_SYS_FILE);
     CHECK(synth_classify("proc/sys/net/ipv6/conf/lo/accept_ra", &vp) == VNODE_PROC_SYS_FILE);
@@ -701,7 +704,8 @@ static void ipv6_conf(void)
     synth_dir_path(VNODE_PROC_SYS_DIR, vp.sysent, 0, path, (int)sizeof(path));
     CHECK(eq(path, "/proc/sys/net/ipv6/conf/wlan4"));
     CHECK(synth_classify("proc/sys/net/ipv6/conf/wlan4/disable_ipv6", &vp) == VNODE_PROC_SYS_FILE &&
-          synth_sys_ipv6(vp.sysent, &dir, &key) && eq(dir, "wlan4") && key == SYNTH_IPV6_DISABLE);
+          synth_sys_ipv6(vp.sysent, &dir, &key) && dir == SYNTH_CONF_DEFAULT + 4 &&
+          key == SYNTH_IPV6_DISABLE);
     CHECK(synth_classify("proc/sys/net/ipv6/conf/wlan1", &vp) == VNODE_ENOENT);
     CHECK(synth_classify("proc/sys/net/ipv6/conf/eth1/autoconf", &vp) == VNODE_ENOENT);
     CHECK(synth_classify("proc/sys/net/ipv6/conf/all/keep_addr_on_down", &vp) ==
@@ -712,11 +716,12 @@ static void ipv6_conf(void)
     CHECK(eq(path, "/proc/sys/net/ipv4/conf/wlan4"));
     CHECK(synth_classify("proc/sys/net/ipv4/conf/default/promote_secondaries", &vp) ==
               VNODE_PROC_SYS_FILE &&
-          synth_sys_ipv4(vp.sysent, &dir, &key) && eq(dir, "default") &&
+          synth_sys_ipv4(vp.sysent, &dir, &key) && dir == SYNTH_CONF_DEFAULT &&
           key == SYNTH_IPV4_PROMOTE_SECONDARIES && !synth_sys_ipv6(vp.sysent, &dir, &key));
     CHECK(synth_classify("proc/sys/net/ipv4/conf/wlan1", &vp) == VNODE_ENOENT);
     CHECK(synth_classify("proc/sys/net/ipv4/conf/lo/forwarding", &vp) == VNODE_PROC_SYS_FILE &&
-          synth_sys_ipv4(vp.sysent, &dir, &key) && eq(dir, "lo") && key == SYNTH_IPV4_FORWARDING);
+          synth_sys_ipv4(vp.sysent, &dir, &key) && dir == SYNTH_CONF_DEFAULT + 1 &&
+          key == SYNTH_IPV4_FORWARDING);
     CHECK(synth_classify("proc/sys/net/ipv4/conf/lo/accept_ra", &vp) == VNODE_ENOENT);
 }
 

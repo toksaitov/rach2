@@ -24,8 +24,8 @@
  * host-deps: rach2/sys/network/socket/sockfilter.c
  * host-deps: tests/host/compat/nd6_timer_none.c
  * host-deps: tests/host/compat/net_beside_none.c
- * host-deps: tests/host/compat/devkick_none.c
- * host-deps: tests/host/compat/rcu_none.c
+ * host-deps: tests/host/compat/net_config_none.c
+ * host-deps: tests/host/compat/mutex_none.c
  */
 #include "network/wireless/wiphy.h"
 #include "network/wireless/data.h"
@@ -137,6 +137,24 @@ uint32_t net_lock(void)
 void net_unlock(uint32_t flags)
 {
     lock_depth = flags;
+}
+
+/** The model's one namespace sees every interface. */
+struct netdev *netdev_seen_at(int n)
+{
+    return netdev_at(n);
+}
+
+/** The model's one namespace sees every interface. */
+struct netdev *netdev_seen_by_index(int index)
+{
+    return netdev_by_index(index);
+}
+
+/** The ticks since the start: none, since no row waits for a time. */
+uint64_t tick_count(void)
+{
+    return 0;
 }
 
 /** The model remains in the first network namespace. */
