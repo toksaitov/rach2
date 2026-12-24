@@ -13141,7 +13141,7 @@ static int umount_force(struct vfs_mount *m)
     return m->state != VFS_ACTIVE || !vfs_mount_seen(m) ? -EBUSY : 0;
 }
 
-static int unmount_mount(struct vfs_mount *m, int spread);
+static int unmount_mount(struct vfs_mount *m, uint32_t nr);
 
 /** How many of the references of `m` are those of mounts on it that have left
  * the view (`loose`). They do not keep it, as on Linux no mount counts on its
@@ -14138,13 +14138,14 @@ static void unmount_whole(struct vfs_mount *m)
 }
 
 /**
- * Unmount the active mount `m`, as `vfs_do_umount` describes, and with
- * `spread` take the mounts at its place on the mounts that receive from its
- * parent from view too. 0, or -EBUSY for a mount something uses, which
- * stays. The mounts still on `m` that have left the view, held by a file or a
- * directory, do not keep it: its end takes them off. The caller found `m` in
- * the hold of the tree lock it calls this with, and this gives the lock back;
- * the caller reaps the detached mounts after a 0.
+ * Unmount the active mount `m`, as `vfs_do_umount` describes, and for the
+ * umount2(2) of the number `nr` take the mounts at its place on the mounts that
+ * receive from its parent from view too; the reaper's `nr` is 0. Returns 0, or
+ * -EBUSY for a mount something uses, which stays. The mounts still on `m` that
+ * have left the view, held by a file or a directory, do not keep it: its end
+ * takes them off. The caller found `m` in the hold of the tree lock it calls
+ * this with, and this gives the lock back; the caller reaps the detached mounts
+ * after a 0.
  *
  * A mount whose file system a bind still shows leaves the view and stays in
  * the table, since the binds have the file system through it, as a Linux
@@ -14174,7 +14175,7 @@ static void unmount_whole(struct vfs_mount *m)
  */
 static int unmount_mount(struct vfs_mount *m, uint32_t nr)
 {
-    int busy = vfs_umount_busy(m, spread), stays, big;
+    int spread = nr != 0, busy = vfs_umount_busy(m, spread), stays, big;
     struct vfs_mount *off = NULL;
 
     if (busy || mount_permanent(m)) {
