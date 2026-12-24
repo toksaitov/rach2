@@ -3512,7 +3512,6 @@ static int synth_attrs_big(const struct vpath *vp, int follow)
     case VNODE_DEV:
         return vp->view.pts || !devfs_name_fixed(vp->name);
     case VNODE_DEV_SUBDIR:
-    case VNODE_DEV_MADE:
     case VNODE_PTS:
     case VNODE_PTS_DIR:
     case VNODE_PROC_IRQ_DIR:
@@ -5036,6 +5035,23 @@ static int32_t ptmx_open(int pts, int flags)
     return rc != 0 ? rc : pty_open_master(pts, flags);
 }
 
+/** Open the directory `vp` made under /dev, which is read by its mode and
+ * owner, once `synth_open_dir` has no other refusal, as Linux's `may_open`
+ * answers -EISDIR before -EACCES. -ENOENT for one that is gone. */
+static int32_t synth_open_made(const struct vpath *vp, int flags)
+{
+    struct devtree_attr a;
+    int32_t rc = 0;
+
+    if (devtree_attr(vp->syskey, &a) != 0 || (a.mode & S_IFMT) != S_IFDIR) {
+        return -ENOENT;
+    }
+    if (!(flags & (O_PATH | O_CREAT)) && open_want(flags) == CRED_R) {
+        rc = cred_access_bits(a.uid, a.gid, a.mode, CRED_R, 0);
+    }
+    return rc != 0 ? rc : synth_open_dir(vp, flags, NULL);
+}
+
 /** Open the synthetic node at `ref`, using `vp` for its kind and device
  * name. Device nodes authorize the open on the mount the walk reached.
  * Returns a descriptor or a negative errno. */
@@ -5112,7 +5128,7 @@ static int32_t synth_open(const struct vfs_ref *ref, const struct vpath *vp, int
     case VNODE_PROC_ACPI_CALL:
         return synth_open_root(vp, flags, 0600u, open_want(flags));
     case VNODE_DEV_MADE:
-        return devtree_is_dir(vp->syskey) == 1 ? synth_open_dir(vp, flags, NULL) : -ENOENT;
+        return synth_open_made(vp, flags);
     case VNODE_ENOTDIR:
         return -ENOTDIR;
     case VNODE_PROC_FD_LINK:
@@ -12129,15 +12145,16 @@ static int32_t synth_dev_make(const struct vfs_ref *parent, const char *leaf, ui
 /**
  * The answer of unlink(2) to `leaf/`, `leaf` an entry root made in the
  * synthetic directory `parent`, for which it removes nothing: -EISDIR for a
- * directory, -ENOTDIR for a link, which Linux judges by the name itself, or
- * -EROFS for a name that is no such entry.
+ * directory, -ENOTDIR for a link, which Linux judges by the name itself,
+ * -EROFS for a name that is no such entry, or -ENOENT for one that is gone.
  */
 static int32_t synth_dev_slash(const struct vfs_ref *parent, const char *leaf)
 {
     int where = synth_dev_parent(parent);
     int id = where == DEVTREE_NONE ? 0 : devtree_child(where, leaf, (uint32_t)k_strlen(leaf));
+    int dir = id ? devtree_is_dir(id) : 0;
 
-    return !id ? -EROFS : devtree_is_dir(id) == 1 ? -EISDIR : -ENOTDIR;
+    return !id ? -EROFS : dir < 0 ? dir : dir ? -EISDIR : -ENOTDIR;
 }
 
 /* renameat2's flags: do not replace the new name, swap the two names, and
@@ -12151,7 +12168,7 @@ static int32_t synth_dev_slash(const struct vfs_ref *parent, const char *leaf)
 #define SLASH_OLD        1
 #define SLASH_NEW        2
 
-static int32_t synth_name_exists(const char *path);
+static int synth_name_fixed(const char *path);
 
 /**
  * Rename `oleaf`, an entry root made in the synthetic directory `opar`, to
@@ -12170,20 +12187,18 @@ static int32_t synth_dev_rename(const struct vfs_ref *opar, const char *oleaf,
                                 uint32_t flags)
 {
     int from = synth_dev_parent(opar), to = synth_dev_parent(npar);
-    int id = from == DEVTREE_NONE ? 0 : devtree_child(from, oleaf, (uint32_t)k_strlen(oleaf));
 
-    if (!id || to == DEVTREE_NONE ||
-        (!devtree_child(to, nleaf, (uint32_t)k_strlen(nleaf)) &&
-         synth_name_exists(new_path) == -EEXIST)) {
+    if (from == DEVTREE_NONE || to == DEVTREE_NONE ||
+        !devtree_child(from, oleaf, (uint32_t)k_strlen(oleaf)) ||
+        (!devtree_child(to, nleaf, (uint32_t)k_strlen(nleaf)) && synth_name_fixed(new_path))) {
         return -EROFS;
     }
     if (flags & (RENAME_EXCHANGE | RENAME_WHITEOUT)) {
         return -EINVAL;
     }
-    if ((flags & RENAME_SLASH) && devtree_is_dir(id) != 1) {
-        return -ENOTDIR;
-    }
-    return devtree_rename(from, oleaf, to, nleaf, (flags & RENAME_NOREPLACE) != 0);
+    return devtree_rename(from, oleaf, to, nleaf,
+                          ((flags & RENAME_NOREPLACE) ? DEVTREE_NOREPLACE : 0) |
+                              ((flags & RENAME_SLASH) ? DEVTREE_DIR : 0));
 }
 
 /**
@@ -14705,7 +14720,7 @@ static int readlink_found(struct vfs_ref *ref, char *link)
     struct vpath vp;
     int n;
 
-    if (!svp || svp->kind == VNODE_DEV_MADE) {
+    if (!svp) {
         n = ops->readlink ? ops->readlink(ref->mnt, ref->node, link, VFS_PATH_MAX) : -EINVAL;
         vfs_ref_release(ref);
     } else {
@@ -14775,6 +14790,8 @@ static int synth_readlink(const struct vpath *vp, char *link)
 
     if (synth_self_link(vp)) {
         n = procfs_readlink_self(vp, link, VFS_PATH_MAX);
+    } else if (kind == VNODE_DEV_MADE) {
+        n = devtree_readlink(vp->syskey, link, VFS_PATH_MAX);
     } else if (kind == VNODE_PROC_FD_LINK) {
         pid = procfs_resolve_id(vp);
         n = pid < 0 ? -ENOENT : procfs_readlink_fd(pid, vp->procfd, link, VFS_PATH_MAX);
@@ -14822,9 +14839,8 @@ static int32_t readlink_put(int n, char *link, char __user *ubuf, uint32_t bufsi
  * Linux's readlinkat walks a path under RCU first and reads an ext2 link under
  * no global lock (fs/stat.c:504-538, fs/namei.c:2651-2653). A link a driver
  * added to /sys is read from its node. The count copied, a negative errno, or
- * CALL_LOCKED with
- * nothing done, for `do_readlink` under the big lock: a path that names a
- * directory by its end among them.
+ * CALL_LOCKED with nothing done, for `do_readlink` under the big lock: a path
+ * that names a directory by its end among them.
  */
 static int32_t readlink_unlocked(int dirfd, const char *raw, char __user *ubuf, uint32_t bufsiz)
 {
@@ -17812,17 +17828,23 @@ static int32_t krffs_chown_node(krffs_node_t *node, uint32_t uid, uint32_t gid, 
 static int32_t chmod_made(int id, uint32_t mode)
 {
     struct devtree_attr a;
+    uint32_t bits;
+    int32_t rc;
 
-    if (devtree_attr(id, &a) != 0) {
-        return -ENOENT;
-    }
-    if (!inode_owner_or_capable(a.uid)) {
-        return -EPERM;
-    }
-    if (!inode_capable(a.uid, a.gid, CAP_FSETID) && !cred_in_group(a.gid)) {
-        mode &= ~02000u;
-    }
-    return devtree_setattr(id, mode & 07777u, (uint32_t)-1, (uint32_t)-1);
+    do {
+        if (devtree_attr(id, &a) != 0) {
+            return -ENOENT;
+        }
+        if (!inode_owner_or_capable(a.uid)) {
+            return -EPERM;
+        }
+        bits = mode & 07777u;
+        if (!inode_capable(a.uid, a.gid, CAP_FSETID) && !cred_in_group(a.gid)) {
+            bits &= ~02000u;
+        }
+        rc = devtree_setattr(id, &a, bits, (uint32_t)-1, (uint32_t)-1);
+    } while (rc == -EAGAIN); /* another call changed what the caller was judged by */
+    return rc;
 }
 
 /**
@@ -17834,11 +17856,17 @@ static int32_t chown_made(int id, uint32_t uid, uint32_t gid)
     struct devtree_attr a;
     int32_t rc;
 
-    if (devtree_attr(id, &a) != 0) {
-        return -ENOENT;
-    }
-    rc = chown_rule(a.uid, a.gid, uid, gid);
-    return rc != 0 ? rc : devtree_setattr(id, (uint32_t)-1, uid, gid);
+    do {
+        if (devtree_attr(id, &a) != 0) {
+            return -ENOENT;
+        }
+        rc = chown_rule(a.uid, a.gid, uid, gid);
+        if (rc != 0) {
+            return rc;
+        }
+        rc = devtree_setattr(id, &a, (uint32_t)-1, uid, gid);
+    } while (rc == -EAGAIN); /* as in `chmod_made` */
+    return rc;
 }
 
 /**
@@ -19190,6 +19218,24 @@ static int32_t synth_name_exists(const char *path)
     rc = vp ? synth_stat(vp, &kst, 0) : 0;
     vfs_ref_release(&ref);
     return rc == -ENOENT ? rc : -EEXIST;
+}
+
+/** Whether the path `path`, a name in a directory of /dev, leads to anything
+ * but an entry root made there, which a rename may replace. */
+static int synth_name_fixed(const char *path)
+{
+    const struct vpath *vp;
+    struct kstat kst;
+    struct vfs_ref ref;
+    int fixed;
+
+    if (vfs_resolve(0, path, VFS_WALK_NOFOLLOW, &ref, 0, 0) != 0) {
+        return 0;
+    }
+    vp = vfs_synth_vpath(ref.mnt, ref.node);
+    fixed = !vp || (vp->kind != VNODE_DEV_MADE && synth_stat(vp, &kst, 0) != -ENOENT);
+    vfs_ref_release(&ref);
+    return fixed;
 }
 
 /**
@@ -26122,37 +26168,43 @@ static int synth_dev_dirent(const struct vfs_mount *dev, int n, char *name, uint
     return 1;
 }
 
+/* Where the entries root made in a directory of /dev begin in its listing, past
+ * any number of those of the tables: the entry of the id N is at
+ * DEV_MADE_AT + N (`devtree_dirent`), so that one removed does not move those
+ * after it. */
+#define DEV_MADE_AT 0x10000
+
+/** Whether the entry of a listing's name is as long as one of devtree's. */
+typedef char dirent_name_fits[SYNTH_DIRENT_NAME >= DEVTREE_NAME ? 1 : -1];
+
 /**
- * The `n`th entry past "." and ".." of the directory of /dev that `sd` is:
- * the root of the devfs mount `dev` (VNODE_DEV_DIR), the directory of its
- * table in `sd->pid` (VNODE_DEV_SUBDIR) or the directory made under /dev
- * that `sd->pid` is (VNODE_DEV_MADE). First the entries `synth_dev_dirent`
- * or `synth_dev_dir_dirent` gives, then those root made there
- * (`devtree_dirent`). 1, or 0 past the last.
+ * The entry at the place `*pos`, past those of "." and "..", or the next one,
+ * of the directory of /dev that `sd` is: the root of the devfs mount `dev`
+ * (VNODE_DEV_DIR), the directory of its table in `sd->pid` (VNODE_DEV_SUBDIR)
+ * or the directory made under /dev that `sd->pid` is (VNODE_DEV_MADE). First
+ * the entries `synth_dev_dirent` or `synth_dev_dir_dirent` gives, then those
+ * root made there. 1 with the entry's place in `*pos`, or 0 past the last.
  */
-static int synth_dev_any_dirent(const struct synth_dir *sd, const struct vfs_mount *dev, int n,
+static int synth_dev_any_dirent(const struct synth_dir *sd, const struct vfs_mount *dev, int *pos,
                                 char *name, uint64_t *ino, uint8_t *dtype)
 {
-    const char *mn;
     uint32_t mino;
     int row = sd->kind == VNODE_DEV_SUBDIR ? sd->pid : -1;
-    int made = sd->kind == VNODE_DEV_MADE ? sd->pid : 0;
-    int table = 0, parent = made > 0 ? made : row >= 0 ? DEVTREE_ROW(row) : DEVTREE_ROOT;
+    int made = sd->kind == VNODE_DEV_MADE, n = *pos - 2, id;
 
-    if (made <= 0) {
-        if (row >= 0 ? synth_dev_dir_dirent(row, n, name, ino, dtype)
-                     : synth_dev_dirent(dev, n, name, ino, dtype)) {
-            return 1;
-        }
-        while (row >= 0 ? synth_dev_dir_dirent(row, table, name, ino, dtype)
-                        : synth_dev_dirent(dev, table, name, ino, dtype)) {
-            table++;
-        }
+    if (!made && n < DEV_MADE_AT &&
+        (row >= 0 ? synth_dev_dir_dirent(row, n, name, ino, dtype)
+                  : synth_dev_dirent(dev, n, name, ino, dtype))) {
+        return 1;
     }
-    if (!devtree_dirent(parent, n - table, &mn, &mino, dtype)) {
+    id = devtree_dirent(made       ? sd->pid
+                        : row >= 0 ? DEVTREE_ROW(row)
+                                   : DEVTREE_ROOT,
+                        n - DEV_MADE_AT, name, &mino, dtype);
+    if (id == 0) {
         return 0;
     }
-    synth_name_put(name, mn);
+    *pos = DEV_MADE_AT + id + 2;
     *ino = mino;
     return 1;
 }
@@ -26329,8 +26381,9 @@ static int synth_small_proc_dirent(const struct synth_dir *sd, int n, char *name
  * `devfs_dirent` gives, with the registry's inodes. `devfs_dirent` skips a
  * device that is absent, so a device after an absent one is still listed,
  * and a directory of the table lists its devices present in the same way.
- * Each directory of /dev lists after these the entries root made in it
- * (`synth_dev_any_dirent`), and a directory root made lists those alone.
+ * Each directory of /dev lists after these the entries root made in it, and
+ * sets `*pos` to the entry's place (`synth_dev_any_dirent`), and a directory
+ * root made lists those alone.
  * `name` has room for SYNTH_DIRENT_NAME bytes.
  * /dev/pts has an entry for each allocated pseudoterminal
  * (`synth_pts_dirent`); /proc/acpi has `call`; a directory of /proc/sys has
@@ -26362,7 +26415,7 @@ static int synth_dirent_at(const struct synth_dir *sd, const struct vfs_mount *d
     n -= 2;
 
     if (kind == VNODE_DEV_DIR || kind == VNODE_DEV_SUBDIR || kind == VNODE_DEV_MADE) {
-        return synth_dev_any_dirent(sd, dev, n, name, ino, dtype);
+        return synth_dev_any_dirent(sd, dev, pos, name, ino, dtype);
     }
     switch (kind) {
     case VNODE_PROC_IRQ_DIR:
@@ -26530,12 +26583,12 @@ static long dirent_put(char *buf, uint32_t count, const struct vfs_dirent *de, u
 /** The devfs mount whose root the synthetic directory `sd` of `ofd` lists:
  * the mount its open by path found, or, for a directory a followed magic
  * link opened, the caller's /dev (the system's or its namespace's copy),
- * which takes a search of the mounts. NULL for a directory outside /dev,
- * whose listing asks for none. */
+ * which takes a search of the mounts. NULL for a directory outside /dev or
+ * made there, whose listing asks for none. */
 static const struct vfs_mount *synth_dev_mount(const struct synth_dir *sd,
                                                const struct open_file *ofd)
 {
-    if (sd->kind != VNODE_DEV_DIR && sd->kind != VNODE_DEV_SUBDIR && sd->kind != VNODE_DEV_MADE) {
+    if (sd->kind != VNODE_DEV_DIR && sd->kind != VNODE_DEV_SUBDIR) {
         return NULL;
     }
     if (ofd && ofd->synth_mnt && ofd->synth_mnt->type == &vfs_devfs_type) {
@@ -26549,14 +26602,13 @@ static const struct vfs_mount *synth_dev_mount(const struct synth_dir *sd,
  * tables that lock guards, as it does those of the vectors, the sound cards and
  * the disks. The others list constants, or a table under a lock of its own: the
  * processes, a process's threads and descriptors, the interfaces, the functions
- * of the PCI bus and what drivers put in /sys.
+ * of the PCI bus, what drivers put in /sys and what root made under /dev.
  */
 static int synth_list_big(const struct synth_dir *sd)
 {
     switch (sd->kind) {
     case VNODE_DEV_DIR:
     case VNODE_DEV_SUBDIR:
-    case VNODE_DEV_MADE:
     case VNODE_PTS_DIR:
     case VNODE_PROC_IRQ_DIR:
     case VNODE_PROC_ASOUND_DIR:
