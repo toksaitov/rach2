@@ -715,6 +715,12 @@ int xhci_endpoints_reconfigure(struct xhci_ctrl *hc, int device, const int *drop
 /* The core's notes to the sysfs publisher. */
 static int sysfs_added, sysfs_removed;
 
+/** The key of a device in /sys, here its root port. */
+int sysfs_usb_key(const struct usb_sys_row *r)
+{
+    return r->ports[0];
+}
+
 /** Count the note. */
 void usb_sysfs_device_add(int index)
 {
