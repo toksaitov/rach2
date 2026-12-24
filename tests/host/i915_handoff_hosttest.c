@@ -62,7 +62,8 @@
  * register written under its lock, the display taken down in Linux's
  * order, the commit lock held from the commit to the unplug against a
  * master's commit that waits on it, the GPU reset under the GEM lock
- * before the rings' pages go back, each ring's status page
+ * before the rings' pages go back, the registers, the GTT and the
+ * aperture unmapped before either lock is given back, each ring's status page
  * masked before its page goes, every interrupt masked and the message
  * off, bus mastering off, the function without an owner, the console told
  * that its screen has gone before it leaves the device, the backlight on a
@@ -1172,6 +1173,8 @@ int32_t drm_dev_register(struct drm_device *dev)
 /* Whether an unplug began since a row cleared it, and whether the GEM
  * lock was held when it began. */
 static int unplug_begun, unplug_gem_held;
+/* The device a release has unplugged and not yet given the GEM lock back of. */
+static struct drm_device *maps_due;
 
 /* A master's commit that waits for the commit lock, which a row sets: an
  * unplug that finds the lock free runs it first, as the waiter would take
@@ -1204,6 +1207,7 @@ void drm_dev_unplug(struct drm_device *dev)
     }
     unplug_begun = 1;
     unplug_gem_held = gem_depth > 0;
+    maps_due = unplug_gem_held ? dev : NULL;
     if (dev->registered) {
         drm_client_dev_unregister(dev);
     }
@@ -1524,12 +1528,15 @@ static int first_access_seen;
  * a take of the GEM lock, where the release could sleep, after the
  * display's commit and before the unplug while the commit lock was free;
  * `rp_unlocked` at a write of GEN6_RP_CONTROL without RPS's frequency
- * lock; `gdrst_unlocked` at the GPU's reset without the GEM lock. */
+ * lock; `gdrst_unlocked` at the GPU's reset without the GEM lock;
+ * `maps_left` when the release gives the GEM lock back after the unplug, to
+ * whoever waits for it, with the registers, the GTT or the aperture still
+ * mapped, and `maps_seen` when it gives it back. */
 static struct {
     uint32_t blc_off, trans_off, ddi_off, panel_off, gdrst, master_off, panel_on;
     uint32_t rc6_off, rps_off, rc6_late;
     uint32_t hwstam[4], hwstam_read[4], hws_gone[4];
-    int slept, rp_unlocked, gdrst_unlocked;
+    int slept, rp_unlocked, gdrst_unlocked, maps_left, maps_seen;
     uint64_t panel_on_us;
 } mark;
 
@@ -1568,10 +1575,19 @@ static void note_gem_take(void)
     }
 }
 
-/** Note the GEM lock given back. */
+/** Note the GEM lock given back, and what a release leaves mapped at its
+ * last giving, when it still holds the device. */
 static void note_gem_give(void)
 {
     gem_depth--;
+    if (maps_due && gem_depth == 0) {
+        const struct drm_i915_private *i915 = to_i915(maps_due);
+
+        mark.maps_seen = 1;
+        mark.maps_left = i915->hw.size != 0 || i915->hw.gtt_entries != 0 ||
+                         i915->gem.aperture.size != 0 || !mutex_held(&maps_due->mode_lock);
+        maps_due = NULL;
+    }
 }
 
 /** Forget the marks and whether an unplug began, watch the GEM lock's
@@ -2240,6 +2256,9 @@ static void row_release(void)
           "and RC6 not asked for after, the commit lock held from the commit to the unplug, the "
           "GPU reset under the GEM lock, every ring's status page writes masked and read back "
           "before its page went");
+    CHECK(mark.maps_seen && !mark.maps_left,
+          "release: the registers, the GTT and the aperture unmapped before the GEM lock and the "
+          "commit lock were given back");
     CHECK(request_unplugs == 1 && gem_unplugs == 1 &&
               i915_model_reset_state(&model)->resets[0] >= 1 && released(),
           "release: the display off, the rings reset before their pages went, interrupts and the "
