@@ -785,6 +785,24 @@ volatile uint32_t mem_watch_below;
 void mem_watch_low(void)
 {}
 
+/** 0: no list for a processor is made here. */
+size_t mem_wmark_low(void)
+{
+    return 0;
+}
+
+/** The same. */
+size_t mem_wmark_high(void)
+{
+    return 0;
+}
+
+/** 0: nothing is kept back. */
+size_t mem_reserve_frames(void)
+{
+    return 0;
+}
+
 /** The min watermark, 0 but in the row that makes memory short, so that the
  * free count is not under it. */
 size_t mem_wmark_min(void)
@@ -1511,7 +1529,7 @@ int main(void)
 
     _frames = calloc(FRAMES, sizeof(uint32_t));
     _frames_number = FRAMES;
-    _frame_anon = calloc((FRAMES + 7u) / 8u, 1);
+    _frame_anon = calloc((FRAMES + 31u) / 32u, sizeof(uint32_t));
     for (i = 0; i < OBJ_PAGES; i++) {
         dev_obj.frame[i] = (uintptr_t)(DEV_FRAME + i) * PAGE_SIZE;
         ram_obj.frame[i] = (uintptr_t)(RAM_FRAME0 + i) * PAGE_SIZE;
