@@ -227,8 +227,7 @@ int procfs_readlink_dir(int pid, int root, char *buf, int cap);
 /** The path of the calling process's root from the root of the mount table,
  * into the VFS_PATH_MAX bytes at `out`: "/" for a process with no root of its
  * own. 0; -EBUSY for a root on a mount being unmounted; or the error
- * `vfs_node_path` gives for the root. Needs no big lock (`root_path_of`). May
- * sleep. */
+ * `vfs_node_path` gives for the root. May sleep. */
 int procfs_root_path(char *out);
 
 /**
@@ -255,11 +254,11 @@ int procfs_ns_hold(int pid, int kind, int use_real, struct ns_common **out);
  * The file /proc/<pid>/exe reaches, which the resolver goes on from: the
  * mount and the node of the program's file the process's address space keeps
  * (`mm_exe_open`), counted and held for the caller, which gives them back with
- * `vfs_desc_close`, since the process's end lets go of the file without the
- * big lock. With `entry`, `*entry` is the entry the same program was selected
- * by, held, or NULL if none is recorded. 0, -ENOENT for no such process or no
- * program, or -EACCES as for the link's text, with nothing held and `*entry`
- * as it was. May sleep.
+ * `vfs_desc_close`, since the process's end may let go of the file at any
+ * moment. With `entry`, `*entry` is the entry the same program was selected by,
+ * held, or NULL if none is recorded. 0, -ENOENT for no such process or no
+ * program, or -EACCES as for the link's text, with nothing held and `*entry` as
+ * it was. May sleep.
  */
 struct vfs_name;
 int procfs_exe_file(int pid, struct vfs_ref *out, struct vfs_name **entry, int use_real);
@@ -391,7 +390,7 @@ uint32_t procfs_mount_id(const struct vfs_mount *m);
 /** The id of the /dev, /proc, /sys or devpts mount a file of device `dev`,
  * DEVFS_FSID, PROCFS_FSID, SYSFS_FSID or an instance's `pts_dev`, is on:
  * `hint`'s when its files are of that device, else the first such mount the
- * caller sees; 0 for another device. With or without the big lock. */
+ * caller sees; 0 for another device. */
 uint32_t procfs_synth_mount_id(uint64_t dev, const struct vfs_mount *hint);
 
 /** The inode of /proc/net/stat. */
@@ -424,9 +423,9 @@ uint32_t procfs_ino_busdir(void);
  * /sys, which fstat and fstatfs report as sysfs's. */
 int procfs_fd_is_sys(struct fd_entry *e);
 
-/** Whether `e` is of type FD_TYPE_PROC, an fstat of which needs no big
- * lock: its inode number, mode and owner are words of the open's record and
- * of tables that are constant or have a lock of their own. */
+/** Whether `e` is of type FD_TYPE_PROC, an fstat of which takes no lock: its
+ * inode number, mode and owner are words of the open's record and of tables
+ * that are constant or have a lock of their own. */
 int procfs_fd_stat_unlocked(const struct fd_entry *e);
 
 /** The inode of the /sys directory `node`, with its device `key`, when

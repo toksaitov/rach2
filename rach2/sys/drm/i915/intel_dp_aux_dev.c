@@ -238,7 +238,7 @@ static int64_t aux_llseek(fd_entry_t *e, int64_t offset, int whence)
 }
 
 /* The transfers run under the device's mode lock, and an open holds the
- * device, so no call needs the big lock. */
+ * device. */
 static const struct file_ops aux_fops = {aux_read,
                                          aux_write,
                                          NULL,

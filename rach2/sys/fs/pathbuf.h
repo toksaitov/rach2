@@ -86,10 +86,10 @@ struct vfs_mount *path_buf_mount(const char **path, void **node);
 
 /**
  * The start the page `path` keeps as a node and a prefix (`path_buf_set_dir`),
- * for a walk without the big lock: 1 with the pair, which the page holds, in
- * `*start` and the path after the prefix, which may be empty, in `*rest`; -1
- * for a page that keeps another start, whose walk is the whole one; or 0 for
- * a path that is no kept page. Nothing here sleeps or takes a lock.
+ * for a cached walk: 1 with the pair, which the page holds, in `*start` and the
+ * path after the prefix, which may be empty, in `*rest`; -1 for a page that
+ * keeps another start, whose walk is a full one; or 0 for a path that is no
+ * kept page. Nothing here sleeps or takes a lock.
  */
 int path_buf_start(const char *path, struct vfs_ref *start, const char **rest);
 
@@ -111,8 +111,8 @@ struct vfs_ref;
  */
 uint32_t fs_dirs_read(struct fs_struct *fs, char *path, struct vfs_ref *root);
 
-/** Copy the working directory's path into `out`, a path page, under the
- * lock of `p`'s `fs_struct`, for a caller without the big lock. */
+/** Copy the working directory's path into `out`, a path page, under the lock of
+ * `p`'s `fs_struct`. */
 void proc_cwd_read(const struct process *p, char *out);
 
 /**
@@ -120,9 +120,8 @@ void proc_cwd_read(const struct process *p, char *out);
  * `root` 0, into `*out`, read under the locks of its record (`task_lock`)
  * and of its `fs_struct`: 0, with a NULL mount for the root of the mount
  * table and for a working directory with a path alone; or -ENOENT for a
- * thread that has none any more. Nothing is held, and the end of `p` lets
- * go of both directories without the big lock, so the node is only compared;
- * the mount stays while the caller does not sleep.
+ * thread that has none any more. Nothing is held, and the end of `p` may let go
+ * of both directories at any moment, so the node is only compared.
  */
 int proc_dir_of(const struct process *p, int root, struct vfs_ref *out);
 

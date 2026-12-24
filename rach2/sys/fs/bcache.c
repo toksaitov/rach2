@@ -5,34 +5,31 @@
  * under memory pressure, least-recently-released replacement, and the two
  * hold rules checked on every acquisition.
  *
- * Two locks guard the state, and neither is the big lock. `cache_spin` covers
- * what a reader touches: the index and each buffer's key, the release order,
- * the empties and the list of all buffers, each buffer's holder, release
- * count, waiters, stamp and discard mark, the start of a share and the end of
- * a marked one (`shared`), and the run state of a fill. It is held only while
- * those change or are read for a decision, never across a request or a wait.
- * `wb_lock`, a mutex, covers the write side: the dirty lists and every field
- * of the order the dirty marks give, and so every dirty mark, write, sync,
- * reserve and eviction of a dirty buffer. It is given up around every sleep, a
- * request, a wait for a buffer, a service point, and taken again after, as the
- * big lock it replaces was given up at each, so a step between two sleeps sees
- * the lists whole and the code after a sleep looks again. A field a holder of
+ * Two locks guard the state. `cache_spin` covers what a reader touches: the
+ * index and each buffer's key, the release order, the empties and the list of
+ * all buffers, each buffer's holder, release count, waiters, stamp and discard
+ * mark, the start of a share and the end of a marked one (`shared`), and the
+ * run state of a fill. It is held only while those change or are read for a
+ * decision, never across a request or a wait. `wb_lock`, a mutex, covers the
+ * write side: the dirty lists and every field of the order the dirty marks
+ * give, and so every dirty mark, write, sync, reserve and eviction of a dirty
+ * buffer. It is given up around every sleep, a request, a wait for a buffer, a
+ * service point, and taken again after, so a step between two sleeps sees the
+ * lists whole and the code after a sleep looks again. A field a holder of
  * `cache_spin` alone reads, a buffer's dirty bit, failed write and level, a
  * device's `BLOCK_WRITE_FAILED` and `BLOCK_WRITES_HALTED` and the blocks it
  * writes last, changes under both locks. Linux's `mark_buffer_dirty` takes no
- * global lock either: it sets the buffer's bit, the folio's under the
- * mapping's `i_pages` lock, and the inode's place on the writeback list under
+ * global lock either: it sets the buffer's bit, the folio's under the mapping's
+ * `i_pages` lock, and the inode's place on the writeback list under
  * `wb->list_lock` (fs/buffer.c:1179-1210, mm/page-writeback.c:2789-2802,
  * fs/fs-writeback.c:2654), and writeback lets `list_lock` go around each
  * inode's write (fs/fs-writeback.c:2003-2016). The block layer's requests need
- * no lock of the cache's: a miss reads with neither, and a driver that needs
- * the big lock, USB storage or loop, takes it itself (block/block.h). A sync
- * and a reserve let a caller's big lock go for their length (`big_out`), since
- * their walks of the dirty lists, under `wb_lock`, can take tens of
- * milliseconds between two requests. A holder marks its buffer dirty only
- * under `wb_lock` and `cache_spin`, so a buffer that no one holds keeps its
- * dirty bit while either is held, and a dirty one keeps its key while
- * `wb_lock` is.
+ * no lock of the cache's: a miss reads with neither. A sync and a reserve let a
+ * caller's big lock go for their length (`big_out`), since their walks of the
+ * dirty lists, under `wb_lock`, can take tens of milliseconds between two
+ * requests. A holder marks its buffer dirty only under `wb_lock` and
+ * `cache_spin`, so a buffer that no one holds keeps its dirty bit while either
+ * is held, and a dirty one keeps its key while `wb_lock` is.
  */
 
 #include "bcache.h"
@@ -108,8 +105,8 @@ static void wb_give(void)
     mutex_unlock(&wb_lock);
 }
 
-/** Give `wb_lock` up for a sleep when the caller holds it, as every sleep
- * gave up the big lock: 1 when it did, for `wb_back`. */
+/** Give `wb_lock` up for a sleep when the caller holds it: 1 when it did, for
+ * `wb_back`. */
 static int wb_out(void)
 {
     if (!mutex_held(&wb_lock)) {
@@ -1108,11 +1105,9 @@ static void unhold_wake(struct bbuf *b, uint64_t *cpus)
 }
 
 /**
- * Read `sectors` sectors of `dev` at `lba` into `buf` for a miss, with or
- * without the big lock: the request waits on its own completion, as Linux's
- * `submit_bio_wait` (block/bio.c:1469-1481), and a driver that needs the big
- * lock, USB storage or loop, takes it itself (block/block.h). 0, or the
- * request's error.
+ * Read `sectors` sectors of `dev` at `lba` into `buf` for a miss: the request
+ * waits on its own completion, as Linux's `submit_bio_wait`
+ * (block/bio.c:1469-1481). 0, or the request's error.
  */
 static int device_read(block_device_t *dev, uint64_t lba, uint32_t sectors, void *buf)
 {
@@ -3783,8 +3778,7 @@ done:
  * cannot evict its first, and the caller's block, the first, is no victim
  * until every block is in; it is not held, since the caller may hold three
  * buffers already and a fourth would leave none for the run's own keying.
- * The staging buffer and the count of writes are taken under `cache_spin`,
- * so a fill runs with or without the big lock.
+ * The staging buffer and the count of writes are taken under `cache_spin`.
  */
 static int fill_run(block_device_t *dev, uint64_t blk)
 {

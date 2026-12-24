@@ -620,7 +620,7 @@ int32_t stream_readv(fd_entry_t *entry, const struct kernel_iovec *iov, uint32_t
  * bytes is a send of none, which a socket that cannot send fails. Returns the
  * bytes sent, or -errno when none was (`socket_tcp_send`); -EPIPE posts
  * SIGPIPE to the calling thread unless `flags` has MSG_NOSIGNAL. Takes the
- * stream's lock, and not the big lock, for the call. May sleep.
+ * stream's lock for the call. May sleep.
  */
 int32_t stream_writev(fd_entry_t *entry, const struct kernel_iovec *iov, uint32_t count, int flags);
 

@@ -839,9 +839,8 @@ static int readable(void *arg)
  * a one-shot timer's read returns its count of one. When a step of the
  * clock back leaves a periodic timer no count, the read returns -EAGAIN for
  * a nonblocking descriptor and 0 otherwise, as Linux's does
- * (fs/timerfd.c:276-279, 315-321). It runs without the big lock. Returns 8,
- * -EINVAL for a buffer under eight bytes, -ECANCELED, -EAGAIN, -EINTR,
- * -EFAULT or 0.
+ * (fs/timerfd.c:276-279, 315-321). Returns 8, -EINVAL for a buffer under eight
+ * bytes, -ECANCELED, -EAGAIN, -EINTR, -EFAULT or 0.
  */
 static int32_t timerfd_read(fd_entry_t *e, char __user *buf, uint32_t count)
 {
@@ -923,9 +922,9 @@ static short timerfd_poll(fd_entry_t *e, short events, struct wait_queue **wq)
     return (short)(ready ? (events & POLLIN) : 0);
 }
 
-/** The last close of a timerfd, without the big lock: the timer is disarmed,
- * taken off `cancelable` and freed. No call on the descriptor is left, since
- * a close waits for the calls that hold it (`fd_get`). */
+/** The last close of a timerfd: the timer is disarmed, taken off `cancelable`
+ * and freed. No call on the descriptor is left, since a close waits for the
+ * calls that hold it (`fd_get`). */
 static void timerfd_close(fd_entry_t *e)
 {
     struct ktimer *t = (struct ktimer *)e->priv;
@@ -938,10 +937,9 @@ static void timerfd_close(fd_entry_t *e)
     e->priv = NULL;
 }
 
-/* Every operation runs without the big lock, under the timers' lock and the
- * wait queue's, as Linux's timerfd_read and timerfd_release take only
- * ctx->wqh.lock (fs/timerfd.c:235-247, 265-322): an event loop takes the
- * expirations of its timer whoever holds the big lock. */
+/* Every operation runs under the timers' lock and the wait queue's, as Linux's
+ * timerfd_read and timerfd_release take only ctx->wqh.lock
+ * (fs/timerfd.c:235-247, 265-322). */
 static const struct file_ops timerfd_ops = {
     timerfd_read,  NULL, timerfd_poll, NULL,
     timerfd_close, NULL, NULL,         FILE_OPS_UNLOCKED | FILE_OPS_POLL_UNLOCKED};
@@ -2202,7 +2200,7 @@ void ptimer_delete_all(struct tgroup *tg)
  * timer it never made; a signal whose siginfo is another sender's stays.
  * The thread's mark of signal work may stay set, as Linux leaves
  * TIF_SIGPENDING, and finds nothing. The sets change under the signal
- * state's lock, which a post without the big lock holds.
+ * state's lock, which a post holds.
  */
 void ptimer_exec(process_t *self)
 {

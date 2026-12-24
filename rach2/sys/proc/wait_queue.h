@@ -107,9 +107,8 @@ void wait_queue_init_key(wait_queue_t *wq, const char *name, const struct lockde
  * sleep. On return the process is off the queue and RUNNING, and the
  * caller's interrupt flag is as it was.
  *
- * A caller may hold the big lock or not, but no spinlock. A signal the
- * process ignores does not end the wait (`signal_pending`), which goes back
- * to sleep.
+ * A caller holds no spinlock. A signal the process ignores does not end the
+ * wait (`signal_pending`), which goes back to sleep.
  *
  * A deadline the caller armed in `wakeup_tick` before the call is armed again
  * before each block, since `signal_post` clears it when it wakes the process.

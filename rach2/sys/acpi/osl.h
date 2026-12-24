@@ -22,12 +22,11 @@ void osl_set_root(uint64_t rsdp);
 void osl_drain(void);
 
 /*
- * A work for ACPICA's thread, which runs it without the big lock, that is
- * queued once however often it is asked
+ * A work for ACPICA's thread that is queued once however often it is asked
  * before it runs, and is never refused, as Linux's work_struct on its
- * workqueue: its `function` with `context`, which the caller sets, and the
- * link and mark osl.c keeps. A driver whose request a full queue must not
- * drop uses one in place of `AcpiOsExecute`.
+ * workqueue: its `function` with `context`, which the caller sets, and the link
+ * and mark osl.c keeps. A driver whose request a full queue must not drop uses
+ * one in place of `AcpiOsExecute`.
  */
 struct osl_work {
     void (*function)(void *context);

@@ -31,9 +31,8 @@
  * Note a key or a mouse move: restart the countdown to the next blank, and
  * unblank the console if it is blank. The keyboard and mouse paths call it
  * for every code and packet (input.c, mouse.c). Any context, an interrupt
- * handler with interrupts off among them, without the big lock; it does not
- * sleep. The unblank
- * itself is a timer's, a tick later at the most.
+ * handler with interrupts off among them; it does not sleep. The unblank itself
+ * is a timer's, a tick later at the most.
  */
 void console_poke(void);
 

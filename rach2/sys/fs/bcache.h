@@ -716,9 +716,8 @@ uint64_t bcache_entry_pending(block_device_t *dev, uint64_t upto, uint64_t *blk)
 
 /** Copy a resident buffer's bytes [offset, offset + count) into `out`
  * without a disk read, a wait or a hold. Return 1, or 0 for an absent,
- * discarded or busy buffer or a range outside its valid bytes. The state
- * check and the copy are one step under the cache's spinlock, so the caller
- * needs no big lock. */
+ * discarded or busy buffer or a range outside its valid bytes. The state check
+ * and the copy are one step under the cache's spinlock. */
 int bcache_copy_cached(block_device_t *dev, uint64_t blk, uint32_t offset, void *out,
                        uint32_t count);
 

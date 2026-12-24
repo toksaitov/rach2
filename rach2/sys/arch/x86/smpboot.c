@@ -317,8 +317,7 @@ int platform_cpu_start(int cpu, uintptr_t stack_top, void (*entry)(int cpu))
  * `ap_alive` releases the boot processor, the two check that their TSCs
  * agree (`tsc_sync_target`), and the shared start (`smp_cpu_main`) runs.
  * The first tick waits for the
- * interrupts the idle loop allows. Nothing here logs, since the big lock is
- * not yet this processor's.
+ * interrupts the idle loop allows. Nothing here logs.
  */
 void x86_ap_entry(int cpu)
 {

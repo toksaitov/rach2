@@ -742,12 +742,11 @@ struct vgpu_pass {
 };
 
 /*
- * A bound device. No part of it needs the big lock: `lock`, a spinlock
- * taken with interrupts off, since a queue's answers come in its interrupt
- * handler, guards every member with no other lock named, the lists of
- * commands and each command's `done`, `waited` and `next`, as Linux's
- * `ctrlq.qlock` and `fence_drv.lock` do. The mutexes, each held across the
- * sleeps of what it guards, are taken in the order
+ * A bound device. `lock`, a spinlock taken with interrupts off, since a queue's
+ * answers come in its interrupt handler, guards every member with no other lock
+ * named, the lists of commands and each command's `done`, `waited` and `next`,
+ * as Linux's `ctrlq.qlock` and `fence_drv.lock` do. The mutexes, each held
+ * across the sleeps of what it guards, are taken in the order
  *
  *     a context's `lock`; `join_lock`; `mode_lock` of the core;
  *     `attach_lock`; `emit_lock`

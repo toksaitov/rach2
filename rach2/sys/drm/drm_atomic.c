@@ -1638,8 +1638,8 @@ static int work_due(const struct commit_work *w, uint64_t now)
 /** Record completion and whether it missed the deadline, then have a thread
  * advance the commit in process context without the signaller's locks.
  * dma_fence_signal runs this with interrupts masked, perhaps under the
- * signaller's locks and without the big lock. The record stays meanwhile,
- * since `work_finish` takes the callback back, which waits for this. */
+ * signaller's locks. The record stays meanwhile, since `work_finish` takes the
+ * callback back, which waits for this. */
 static void work_fence_done(struct dma_fence *fence, struct dma_fence_cb *cb)
 {
     struct commit_fence_cb *fcb = (struct commit_fence_cb *)cb;

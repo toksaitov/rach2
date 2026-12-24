@@ -32,9 +32,9 @@
  * A handler's reap and the timer's poll each run inside a `net_lock` bracket,
  * which is all a handler takes (`irq_lock`), and a send with what lies behind
  * the cards its own (`net_link_enter`), so no queue is reaped by two processors
- * at once and its frames keep their order. The probe, a bind
- * and a stop run under the big kernel lock, and wait for the handlers in
- * `virtio_teardown`, outside every bracket.
+ * at once and its frames keep their order. A bind and a removal run under the
+ * configuration's lock, and a stop waits for the handlers in `virtio_teardown`,
+ * outside every bracket.
  */
 
 #include "virtio_net.h"
@@ -830,8 +830,8 @@ static void vnet_down(struct vnet *v)
  * taken out of the machine, Linux's virtnet_remove. The device is stopped,
  * its interface withdrawn from the stack as Linux's unregister_netdev
  * withdraws it (`netdev_withdraw`), and the device given back; the record
- * is then free for the next bind (`virtio_net_bind`). Process context,
- * under the big lock; takes the configuration's lock.
+ * is then free for the next bind (`virtio_net_bind`). Process context; takes
+ * the configuration's lock.
  */
 static void vnet_removed(struct virtio_dev *d)
 {

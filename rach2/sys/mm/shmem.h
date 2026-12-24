@@ -316,15 +316,13 @@ void shmem_free(struct shmem *sh);
 void shmem_move(struct shmem *to, struct shmem *from);
 
 /**
- * Free as `shmem_free` does, giving way to the tick's switch, and to the big
- * lock's waiters for a caller that has it, after each leaf of SHMEM_LEAF pages
- * (`sched_give_way`), for a caller that may sleep and whose `sh` no other
- * thread reaches. There are
- * three: tmpfs, for a file that has lost its last name and its last hold,
- * `filemap_release`, for shared anonymous memory's own pages once the
- * mapping is off its list and its last region is gone, and the i915
- * object's free by the holder that took the GEM lock, for the free or
- * before it.
+ * Free as `shmem_free` does, giving way to the tick's switch after each leaf of
+ * SHMEM_LEAF pages (`sched_give_way`), for a caller that may sleep and whose
+ * `sh` no other thread reaches. There are three: tmpfs, for a file that has
+ * lost its last name and its last hold, `filemap_release`, for shared anonymous
+ * memory's own pages once the mapping is off its list and its last region is
+ * gone, and the i915 object's free by the holder that took the GEM lock, for
+ * the free or before it.
  */
 void shmem_free_yielding(struct shmem *sh);
 
@@ -341,8 +339,8 @@ void shmem_free_yielding(struct shmem *sh);
  * table or region. The table is found under RCU and its lock is held from the
  * look at the page to the entry's change, across the unmap, so that a fault,
  * a read or a write finds the page or its slot and nothing between, as
- * Linux's reclaim holds the folio's lock across try_to_unmap. Under the big
- * lock, which the unmap needs; nothing here sleeps.
+ * Linux's reclaim holds the folio's lock across try_to_unmap. Nothing here
+ * sleeps.
  */
 int shmem_reclaim(uintptr_t phys, int *freed);
 

@@ -391,7 +391,7 @@ static void hotplug_work_locked(struct drm_work *work)
 /* Under the mode lock, as Linux's i915_hotplug_work_func takes
  * mode_config.mutex (intel_hotplug.c:431-495) and its probes the connection
  * lock: the probes, the connectors' status and the retrains' commits are
- * the mode state, which MODE_ATOMIC changes without the big lock. */
+ * the mode state, which MODE_ATOMIC changes under the same lock. */
 void intel_hotplug_work(struct drm_work *work)
 {
     struct drm_i915_private *i915 = to_i915(work->dev);

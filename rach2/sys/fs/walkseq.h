@@ -1,6 +1,6 @@
 /* The walk sequence: one count of the changes that can change what a path
  * names, which a walk compares to learn whether it raced one, and the counts
- * beside it that tell a walk without the big lock of its own path alone. */
+ * beside it that tell a cached walk of its own path alone. */
 #ifndef _WALKSEQ_H_
 #define _WALKSEQ_H_
 
@@ -52,9 +52,8 @@ void vfs_seq_begin(void);
 
 /** End the change `vfs_seq_begin` began, on every exit path of it, and
  * wake the waiters of `vfs_seq_wait` when it was the last under way. The
- * end of the thread's last change runs the write-back a file system put off
- * to it (`fs_writeback` in process.h), with the big lock let go, and then
- * may sleep. */
+ * end of the thread's last change runs the write-back a file system put off to
+ * it (`fs_writeback` in process.h), and then may sleep. */
 void vfs_seq_end(void);
 
 /* The kinds of change, by the sequences it moves beside the one, each a bit: */
@@ -86,11 +85,11 @@ int vfs_tables_read(uint64_t *seq);
 int vfs_tables_still(uint64_t seq);
 
 /*
- * A count of the changes of one thing a walk without the big lock reads: it
- * moves at the beginning and at the end of each, and `active` is above zero
- * while one is under way, as `vfs_seq_begin` says of the one sequence. Its
- * writers exclude each other; a reader takes no lock. A count comes round
- * again after 2^31 changes of one thing, which no walk lasts.
+ * A count of the changes of one thing a cached walk reads: it moves at the
+ * beginning and at the end of each, and `active` is above zero while one is
+ * under way, as `vfs_seq_begin` says of the one sequence. Its writers exclude
+ * each other; a reader takes no lock. A count comes round again after 2^31
+ * changes of one thing, which no walk lasts.
  */
 struct walk_count {
     uint32_t moves;
@@ -266,10 +265,9 @@ void vfs_seq_give_way(void);
  * before it makes the file (`complete_walk` and `lookup_open`, fs/namei.c
  * in 6.12).
  *
- * A call that changes a name without the big lock has in `path` what its walk
- * read, and in `also` what its second walk or lookup did: its stamp asks of
- * those alone (`walk_seen_still`), so that a change elsewhere does not send
- * it round again.
+ * A call that changes a name has in `path` what its walk read, and in `also`
+ * what its second walk or lookup did: its stamp asks of those alone
+ * (`walk_seen_still`), so that a change elsewhere does not send it round again.
  *
  * A call that changes what is mounted where finds under the tree lock whether
  * the mounts of its walks are still in view and its place still free, so of all
@@ -341,15 +339,15 @@ int vfs_stamp_begin(const struct vfs_stamp *st);
 int vfs_stamp_begin_as(const struct vfs_stamp *st, int kind);
 
 /** Whether the calling thread's last stamp to be asked no longer held, which
- * this clears: its next walk is then the whole one, which waits until no
- * change is under way (`vfs_seq_wait`), since the one attempt would
- * give a stamp that cannot hold while a change elsewhere lasts, and the call
- * would begin again and again. */
+ * this clears: its next walk is then a full one, which waits until no change is
+ * under way (`vfs_seq_wait`), since a cached one would give a stamp that cannot
+ * hold while a change elsewhere lasts, and the call would begin again and
+ * again. */
 int vfs_stamp_failed(void);
 
-/* The events of the walk gate (`walk_gate`), of which the one attempt of a call
- * (`vfs_resolve_cached`) reaches the second, the third and the last, and any
- * other walk the rest: an attempt begins, with its start taken; one attempt has
+/* The events of the walk gate (`walk_gate`), of which a cached walk
+ * (`vfs_resolve_cached`) reaches the second, the third and the last, and a full
+ * walk the rest: an attempt begins, with its start taken; a cached walk has
  * taken its start and sequence and not yet walked; it gave up; the walk has
  * looked a name up and not yet used the answer; it found that something it had
  * read has changed and starts again; a call that changes what its walk found
@@ -365,8 +363,8 @@ int vfs_stamp_failed(void);
  * rename, a truncation, a change of attributes, or the publication of a mount
  * or a bind; the walk is about to take a `..`; it has read a symbolic link's
  * absolute target and not yet moved to the root; it has reached its end and not
- * yet made its last check (`walk_end`); and one attempt has followed a symbolic
- * link and not yet taken the next name (`walk_follow`). */
+ * yet made its last check (`walk_end`); and a cached walk has followed a
+ * symbolic link and not yet taken the next name (`walk_follow`). */
 #define WALK_GATE_FULL     0
 #define WALK_GATE_UNLOCKED 1
 #define WALK_GATE_MISS     2
@@ -391,7 +389,7 @@ int vfs_stamp_failed(void);
  * a signal comes: a test's way to change the tree at a known point of a
  * walk, through /sys/kernel/debug/vfs/walk_gate (`walk_gate_init`), which
  * root alone may open. Anyone else, and an unarmed gate, returns at once.
- * May sleep; with the big lock held or not, and no spinlock.
+ * May sleep, and is called with no spinlock held.
  */
 void walk_gate(int event);
 

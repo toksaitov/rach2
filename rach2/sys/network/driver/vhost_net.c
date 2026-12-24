@@ -105,8 +105,6 @@ struct vn_vq {
  *   lock anew for each frame. Every change of these is made under it, and a
  *   pin's change of a page takes it (`vn_forget`), so it waits for each copy
  *   that may use the page.
- *
- * The requests, the receive path and the thread run without the big lock.
  */
 struct vnet {
     struct tap_backend tb; /* first: the tap's */

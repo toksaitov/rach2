@@ -81,8 +81,7 @@ void sock_lock_init_key(struct sock_lock *l);
 /**
  * Take the socket for a call, sleeping while another call has it; a signal
  * does not end the wait, as in Linux's lock_sock. The caller may sleep,
- * holds no spinlock and does not have the socket already. It may hold the
- * big lock, which a sleep gives up, and may take it while it has the socket.
+ * holds no spinlock and does not have the socket already.
  */
 void sock_lock(struct sock_lock *l);
 

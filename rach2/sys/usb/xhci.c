@@ -310,8 +310,8 @@ struct xhci_ctrl {
      * records and endpoint states, the ports' state and the completions.
      * The interrupt, the timer's look, the USB thread's passes and a class
      * driver's submit meet on it from different processors, and it keeps
-     * them apart, as Linux's `xhci->lock` does. Nothing is called with it
-     * held that takes the big lock or a lock of the core's. */
+     * them apart, as Linux's `xhci->lock` does. Nothing is called with it held
+     * that takes a lock of the core's. */
     struct spinlock lock;
     /* An interrupt was acknowledged and no drain has run since
      * (`xhci_interrupt_note`): the next drain writes the dequeue pointer

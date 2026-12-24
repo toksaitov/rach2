@@ -1041,11 +1041,11 @@ int ext2_readlink(struct vfs_mount *mnt, void *node, char *buf, uint32_t cap)
  * for any other node or a `cap` too small. Whether the link is fast is
  * `fast_target`, decided when the inode was read or the link made, since
  * `ext2_fast_link` reads `blocks` and `file_acl`, which a setxattr changes in
- * two stores under the big lock that this walk does not take. A link's mode,
- * size and target do not change while the node is there, so this takes no
+ * two stores under the node's lock, which this walk does not take. A link's
+ * mode, size and target do not change while the node is there, so this takes no
  * lock and reads nothing but the node, which an RCU read section keeps. A
- * fenced link (`n->fenced`) is -1, which sends the caller to
- * `ext2_readlink`, which refuses it.
+ * fenced link (`n->fenced`) is -1, which sends the caller to `ext2_readlink`,
+ * which refuses it.
  */
 int ext2_readlink_cached(struct vfs_mount *mnt, void *node, char *buf, uint32_t cap)
 {
@@ -3282,13 +3282,13 @@ static int dir_set_dotdot(struct ext2_mount *em, struct ext2_node *d, uint32_t p
  * The caller holds the mount's rename lock, under which no directory
  * changes its parent, and may hold the locks of directories on the way;
  * so the walk reads copies of the inodes and takes no node lock, since one
- * of an ancestor would come after its descendant's, and no big lock. Each
- * read of an inode or of an entry's head copies from the block's buffer
- * while it holds it, or from the batch's image under the batch's spinlock
- * (`ext2_read_bytes`), as each write through the cache copies into both
- * while it holds the buffer (`ext2_write_owned`); so a `..` read while
- * another call adds or removes a name beside it, under that directory's
- * lock alone, is whole, its record length before the change or after.
+ * of an ancestor would come after its descendant's. Each read of an inode or of
+ * an entry's head copies from the block's buffer while it holds it, or from the
+ * batch's image under the batch's spinlock (`ext2_read_bytes`), as each write
+ * through the cache copies into both while it holds the buffer
+ * (`ext2_write_owned`); so a `..` read while another call adds or removes a
+ * name beside it, under that directory's lock alone, is whole, its record
+ * length before the change or after.
  */
 static int is_below(struct ext2_mount *em, uint32_t ino, uint32_t ancestor, int *below)
 {

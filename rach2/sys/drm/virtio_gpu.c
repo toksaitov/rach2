@@ -955,8 +955,7 @@ static void back_refused_unlist(struct virtio_gpu_device *vg, struct virtio_gpu_
  * commands held for the queue go in. The walk covers
  * the fences in flight alone: a walk of every command not yet freed, for
  * each answer, held a processor in this handler for more than 3 s under
- * four dEQP-VK processes on Venus. Handler context, without the big lock on
- * virtio-pci (`irq_unlocked`).
+ * four dEQP-VK processes on Venus. Handler context.
  */
 static void cmd_done(struct virtqueue *vq, void *token, uint32_t len)
 {

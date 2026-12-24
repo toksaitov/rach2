@@ -124,10 +124,9 @@ static void line_sync(const struct vfio_device *d)
     isr_vector_sync(IRQ_VECTOR(d->pci.irq));
 }
 
-/** A message's interrupt: its eventfd's signal, under the eventfd's own lock
- * and without the big lock (ISR_UNLOCKED), as Linux's vfio_msihandler. The
- * interrupt's record, and an eventfd taken out of it, stay until this has
- * returned (`trigger_set`, `vector_drop`). */
+/** A message's interrupt: its eventfd's signal, under the eventfd's own lock,
+ * as Linux's vfio_msihandler. The interrupt's record, and an eventfd taken out
+ * of it, stay until this has returned (`trigger_set`, `vector_drop`). */
 static void msi_isr(isr_params_t *params)
 {
     struct vfio_irq *q = vector_irq[params->vector & 0xFFu];
@@ -142,9 +141,8 @@ static void msi_isr(isr_params_t *params)
  * A platform line's interrupt: each device of VFIO's on the line whose
  * line is asserted and not masked is masked by Interrupt Disable and its
  * eventfd signalled, as Linux's vfio_intx_handler with
- * pci_check_and_mask_intx. The owner unmasks it once it has served it. It
- * runs without the big lock (ISR_UNLOCKED), the test and the mask in one hold
- * of the device's `irqlock`.
+ * pci_check_and_mask_intx. The owner unmasks it once it has served it. The test
+ * and the mask are one hold of the device's `irqlock`.
  */
 static void intx_isr(isr_params_t *params)
 {

@@ -1127,21 +1127,20 @@ static void svm_timer_arm(const struct kvm_vcpu *v)
 }
 
 /**
- * Run the guest until its next exit, with interrupts off and without the big
- * lock: EFER.SVME and the host save area set on this processor at its first
- * run, an ASID of the processor, the VMCB brought up to date, the guest's FPU
- * loaded at the first entry of a KVM_RUN and kept until `svm_put`
- * (`fpu_enter`), its XCR0, debug registers, TSC_AUX and SPEC_CTRL in,
- * VMRUN between VMSAVE and VMLOAD of the host's state with GIF clear; at the
- * exit the host's state back but the FPU's registers, and the exit read. The
- * host's interrupt or NMI that ended the run stays pending through GIF's
- * clear and the restored RFLAGS.IF until the run loop turns
- * interrupts on, as Linux's svm_vcpu_run leaves them; a machine check the run
- * took reaches the host's handler. An entry that injects an event while the NMI
- * window's step is armed ends the step and sends this processor an IPI, so that
- * it exits right after the delivery. While `v->emul.resume` is set no guest
- * runs: the next step of the instruction under way is `exit`'s. 0, or -EIO when
- * SVM cannot be used here.
+ * Run the guest until its next exit, with interrupts off: EFER.SVME and the
+ * host save area set on this processor at its first run, an ASID of the
+ * processor, the VMCB brought up to date, the guest's FPU loaded at the first
+ * entry of a KVM_RUN and kept until `svm_put` (`fpu_enter`), its XCR0, debug
+ * registers, TSC_AUX and SPEC_CTRL in, VMRUN between VMSAVE and VMLOAD of the
+ * host's state with GIF clear; at the exit the host's state back but the FPU's
+ * registers, and the exit read. The host's interrupt or NMI that ended the run
+ * stays pending through GIF's clear and the restored RFLAGS.IF until the run
+ * loop turns interrupts on, as Linux's svm_vcpu_run leaves them; a machine
+ * check the run took reaches the host's handler. An entry that injects an event
+ * while the NMI window's step is armed ends the step and sends this processor
+ * an IPI, so that it exits right after the delivery. While `v->emul.resume` is
+ * set no guest runs: the next step of the instruction under way is `exit`'s. 0,
+ * or -EIO when SVM cannot be used here.
  */
 static int svm_enter(struct kvm_vcpu *v)
 {

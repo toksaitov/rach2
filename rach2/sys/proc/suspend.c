@@ -92,9 +92,9 @@ void suspend_keep(const struct process *p)
     kept = p;
 }
 
-/** A keyboard's report calls it on any processor without the big lock. So
- * `suspend_preparing` is read first, which a suspend clears only once
- * `suspender` is set, and the count is raised by a compare and exchange. */
+/** A keyboard's report calls it on any processor. So `suspend_preparing` is
+ * read first, which a suspend clears only once `suspender` is set, and the
+ * count is raised by a compare and exchange. */
 void suspend_wake(void)
 {
     unsigned int was;

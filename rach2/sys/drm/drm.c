@@ -920,8 +920,6 @@ static int32_t drm_node_mmap(fd_entry_t *e, struct vma *vma)
     return drm_gem_mmap((struct drm_file *)e->priv, vma);
 }
 
-/* No operation needs the big lock, as none of Linux's takes a lock of the
- * whole kernel. */
 static const struct file_ops drm_fops = {drm_read,
                                          NULL,
                                          drm_poll,

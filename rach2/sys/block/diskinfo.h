@@ -149,7 +149,7 @@ int diskinfo_probe(int mounted);
 void diskinfo_publish(void);
 
 /** Copy the record into `*out`, whatever state it is in. Takes `disks_lock`
- * (disk.h), so it needs no big lock. */
+ * (disk.h). */
 void diskinfo_get(struct diskinfo *out);
 
 #endif /* _DISKINFO_H_ */
