@@ -172,7 +172,8 @@ static void dev_path(char *path, const struct drm_device *dev, const char *rest)
 }
 
 /** Whether the master record of `dev`'s current master has its bus name,
- * which a file under that record set with SET_VERSION. */
+ * which a file under that record set with SET_VERSION. Under
+ * `master_mutex`. */
 static int master_has_busid(const struct drm_device *dev)
 {
     return dev->master && dev->master->set_busid;
@@ -182,16 +183,20 @@ static int master_has_busid(const struct drm_device *dev)
  * master's bus name once SET_VERSION gave it, and the unique name. */
 static int32_t name_show(void *data, char *buf, uint32_t cap)
 {
-    const struct drm_device *dev = (const struct drm_device *)data;
+    struct drm_device *dev = (struct drm_device *)data;
     struct emit e;
+    int busid;
 
+    mutex_lock(&dev->master_mutex);
+    busid = master_has_busid(dev);
+    mutex_unlock(&dev->master_mutex);
     e.buf = buf;
     e.cap = cap;
     e.len = 0;
     emit_str(&e, dev->driver->ident.name);
     emit_str(&e, " dev=");
     emit_str(&e, dir_name(dev));
-    if (master_has_busid(dev)) {
+    if (busid) {
         emit_str(&e, " master=");
         emit_str(&e, dev->unique);
     }
@@ -205,7 +210,7 @@ static int32_t name_show(void *data, char *buf, uint32_t cap)
  * oldest first, with its process, node, roles, uid and magic. */
 static int32_t clients_show(void *data, char *buf, uint32_t cap)
 {
-    const struct drm_device *dev = (const struct drm_device *)data;
+    struct drm_device *dev = (struct drm_device *)data;
     const struct drm_file *f;
     struct emit e;
     uint32_t count = 0, i, k;
@@ -223,6 +228,7 @@ static int32_t clients_show(void *data, char *buf, uint32_t cap)
     emit_str(&e, " ");
     emit_pad(&e, "magic", 10);
     emit_str(&e, "\n");
+    mutex_lock(&dev->filelist_mutex);
     for (f = dev->files; f; f = f->dev_next) {
         count++;
     }
@@ -260,6 +266,7 @@ static int32_t clients_show(void *data, char *buf, uint32_t cap)
         emit_u(&e, f->magic, 10);
         emit_str(&e, "\n");
     }
+    mutex_unlock(&dev->filelist_mutex);
     return emit_end(&e);
 }
 

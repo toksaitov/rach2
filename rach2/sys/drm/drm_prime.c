@@ -149,15 +149,51 @@ static struct dma_buf *prime_export(struct drm_gem_object *obj, uint32_t flags, 
     return buf;
 }
 
+/** The dma-buf of the handle `args->handle` of `file`, exported with
+ * `args->flags` and cached on the handle until it closes, with a reference
+ * for the caller; or NULL with `*err` set. Under the file's `prime_lock`. */
+static struct dma_buf *prime_handle_buf(struct drm_file *file, const struct drm_prime_handle *args,
+                                        int32_t *err)
+{
+    struct drm_gem_object *obj = drm_gem_object_lookup(file, args->handle);
+    struct dma_buf *buf;
+
+    if (!obj) {
+        *err = -ENOENT;
+        return NULL;
+    }
+    /* A second turn takes the cache that another export set meanwhile. */
+    while ((buf = drm_handle_prime_get(&file->objects, args->handle)) == NULL) {
+        *err = -EINVAL;
+        buf = obj->no_export ? NULL : prime_export(obj, args->flags, err);
+        if (!buf) {
+            break;
+        }
+        *err = drm_handle_set_prime(&file->objects, args->handle, obj, dma_buf_ref(buf));
+        if (*err == 0) {
+            break;
+        }
+        /* The set's reference, then the caller's; for a new export the
+         * last, whose put releases it. */
+        dma_buf_put(buf);
+        dma_buf_put(buf);
+        buf = NULL;
+        if (*err != -EEXIST) {
+            break;
+        }
+    }
+    drm_gem_object_put(obj);
+    return buf;
+}
+
 /** Export a handle as a dma-buf descriptor, caching its identity until close.
  * Flags accept only DRM_CLOEXEC and DRM_RDWR. Return 0 or -errno: ENOENT
  * also for a handle closed while the export was made. */
 int32_t drm_prime_handle_to_fd_ioctl(struct drm_device *dev, void *data, struct drm_file *file)
 {
     struct drm_prime_handle *args = data;
-    struct drm_gem_object *obj;
     struct dma_buf *buf;
-    int32_t fd, rc;
+    int32_t fd, rc = 0;
 
     if (args->flags & ~(DRM_CLOEXEC | DRM_RDWR)) {
         return -EINVAL;
@@ -165,35 +201,12 @@ int32_t drm_prime_handle_to_fd_ioctl(struct drm_device *dev, void *data, struct 
     if (!drm_core_check_feature(dev, DRIVER_GEM)) {
         return -EOPNOTSUPP;
     }
-    obj = drm_gem_object_lookup(file, args->handle);
-    if (!obj) {
-        return -ENOENT;
+    mutex_lock(&file->prime_lock);
+    buf = prime_handle_buf(file, args, &rc);
+    mutex_unlock(&file->prime_lock);
+    if (!buf) {
+        return rc;
     }
-    /* A second turn takes the cache that another export set meanwhile. */
-    while ((buf = drm_handle_prime_get(&file->objects, args->handle)) == NULL) {
-        if (obj->no_export) {
-            drm_gem_object_put(obj);
-            return -EINVAL;
-        }
-        buf = prime_export(obj, args->flags, &rc);
-        if (!buf) {
-            drm_gem_object_put(obj);
-            return rc;
-        }
-        rc = drm_handle_set_prime(&file->objects, args->handle, obj, dma_buf_ref(buf));
-        if (rc == 0) {
-            break;
-        }
-        /* The set's reference, then the caller's; for a new export the
-         * last, whose put releases it. */
-        dma_buf_put(buf);
-        dma_buf_put(buf);
-        if (rc != -EEXIST) {
-            drm_gem_object_put(obj);
-            return rc;
-        }
-    }
-    drm_gem_object_put(obj);
     fd = dma_buf_fd(buf, args->flags & DRM_CLOEXEC);
     dma_buf_put(buf);
     if (fd < 0) {
@@ -252,16 +265,44 @@ static struct drm_gem_object *prime_import(struct drm_device *dev, struct dma_bu
     return obj;
 }
 
+/** The handle of `file` to `buf`, in `*handle`: the one that has it, else a
+ * new one to an import of it. 0 or -errno. Under the file's `prime_lock`,
+ * so that two imports of one buffer give one handle. */
+static int32_t prime_buf_handle(struct drm_device *dev, struct drm_file *file, struct dma_buf *buf,
+                                uint32_t *handle)
+{
+    struct drm_gem_object *obj;
+    int32_t rc = -EINVAL;
+
+    *handle = prime_cached(file, buf);
+    if (*handle) {
+        return 0;
+    }
+    obj = prime_import(dev, buf, &rc);
+    if (!obj) {
+        return rc;
+    }
+    rc = dev->unplugged ? -ENODEV : drm_gem_handle_create(file, obj, handle);
+    if (rc == 0) {
+        rc = drm_handle_set_prime(&file->objects, *handle, obj, dma_buf_ref(buf));
+        if (rc != 0) {
+            dma_buf_put(buf);
+            drm_gem_handle_delete(file, *handle);
+        }
+    }
+    drm_gem_object_put(obj);
+    return rc;
+}
+
 /** Import a dma-buf into this file, reusing an existing cached handle.
  * Linux ignores flags on import. Return 0, -EBADF for no descriptor,
  * -EINVAL for another descriptor type, or an allocation/import error. */
 int32_t drm_prime_fd_to_handle_ioctl(struct drm_device *dev, void *data, struct drm_file *file)
 {
     struct drm_prime_handle *args = data;
-    struct drm_gem_object *obj;
     struct dma_buf *buf;
     uint32_t handle;
-    int32_t rc = -EINVAL;
+    int32_t rc;
 
     if (!drm_core_check_feature(dev, DRIVER_GEM)) {
         return -EOPNOTSUPP;
@@ -270,38 +311,11 @@ int32_t drm_prime_fd_to_handle_ioctl(struct drm_device *dev, void *data, struct 
     if (!buf) {
         return current_proc && fd_get(current_proc->fds, args->fd) ? -EINVAL : -EBADF;
     }
-    handle = prime_cached(file, buf);
-    if (handle) {
+    mutex_lock(&file->prime_lock);
+    rc = prime_buf_handle(dev, file, buf, &handle);
+    mutex_unlock(&file->prime_lock);
+    if (rc == 0) {
         args->handle = handle;
-        dma_buf_put(buf);
-        return 0;
-    }
-    obj = prime_import(dev, buf, &rc);
-    if (obj) {
-        /* A driver import may sleep while another thread imports this fd. */
-        handle = prime_cached(file, buf);
-        if (handle) {
-            args->handle = handle;
-            drm_gem_object_put(obj);
-            dma_buf_put(buf);
-            return 0;
-        }
-        if (dev->unplugged) {
-            drm_gem_object_put(obj);
-            dma_buf_put(buf);
-            return -ENODEV;
-        }
-        rc = drm_gem_handle_create(file, obj, &handle);
-        if (!rc) {
-            rc = drm_handle_set_prime(&file->objects, handle, obj, dma_buf_ref(buf));
-            if (rc) {
-                dma_buf_put(buf);
-                drm_gem_handle_delete(file, handle);
-            } else {
-                args->handle = handle;
-            }
-        }
-        drm_gem_object_put(obj);
     }
     dma_buf_put(buf);
     return rc;

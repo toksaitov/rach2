@@ -12,6 +12,7 @@
 #include "../klog.h"
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
+#include "../proc/smp.h"
 
 /*
  * The entries of one registered device, by its card index. Each is a
@@ -31,6 +32,9 @@ struct drm_sysfs_dev {
     int class_conn[DRM_MAX_CONNECTORS];
 };
 
+/* Under the big lock, as /sys's own table: each call here that changes or
+ * reads an entry takes it, but for the two that a registration and an
+ * unplug make with it held (drm.c). */
 static struct drm_sysfs_dev sysdevs[DRM_MAX_DEVICES];
 
 /* What a show writes: the bytes so far, which may pass `cap`, so that the
@@ -450,7 +454,8 @@ int32_t drm_sysfs_register(struct drm_device *dev)
     return 0;
 }
 
-int32_t drm_sysfs_connector_add(struct drm_connector *connector)
+/** `drm_sysfs_connector_add` under the big lock. */
+static int32_t connector_add_locked(struct drm_connector *connector)
 {
     static const struct sysfs_attr attrs[] = {
         {"status", 0644u | SYSFS_SHOW_FREE, show_connector, store_connector_status},
@@ -507,7 +512,18 @@ int32_t drm_sysfs_connector_add(struct drm_connector *connector)
     return 0;
 }
 
-void drm_sysfs_connector_remove(struct drm_connector *connector)
+int32_t drm_sysfs_connector_add(struct drm_connector *connector)
+{
+    int32_t rc;
+
+    bkl_enter();
+    rc = connector_add_locked(connector);
+    bkl_exit();
+    return rc;
+}
+
+/** `drm_sysfs_connector_remove` under the big lock. */
+static void connector_remove_locked(struct drm_connector *connector)
 {
     struct drm_sysfs_dev *sd = connector ? sysdev_of(connector->dev) : NULL;
     uint32_t at = connector ? connector->index : DRM_MAX_CONNECTORS;
@@ -520,6 +536,13 @@ void drm_sysfs_connector_remove(struct drm_connector *connector)
     sysfs_remove(sd->conn[at]);
     sd->conn[at] = 0;
     sd->class_conn[at] = 0;
+}
+
+void drm_sysfs_connector_remove(struct drm_connector *connector)
+{
+    bkl_enter();
+    connector_remove_locked(connector);
+    bkl_exit();
 }
 
 void drm_sysfs_unregister(struct drm_device *dev)
@@ -580,34 +603,38 @@ int drm_sysfs_connector_dir(const struct drm_connector *connector)
     return sd->conn[connector->index];
 }
 
-void drm_kms_hotplug_event(struct drm_device *dev)
+/** Send the uevent `change` of `dev`'s card with the lines `env`; nothing
+ * for a device without its entries in /sys. */
+static void card_change(struct drm_device *dev, const char *env)
 {
     struct drm_sysfs_dev *sd = sysdev_of(dev);
 
+    bkl_enter();
     if (sd && sd->dev == dev && sd->card) {
-        sysfs_uevent(sd->card, "change", "HOTPLUG=1\n");
+        sysfs_uevent(sd->card, "change", env);
     }
+    bkl_exit();
+}
+
+void drm_kms_hotplug_event(struct drm_device *dev)
+{
+    card_change(dev, "HOTPLUG=1\n");
     drm_client_dev_hotplug(dev);
 }
 
 void drm_sysfs_lease_event(struct drm_device *dev)
 {
-    struct drm_sysfs_dev *sd = sysdev_of(dev);
-
-    if (sd && sd->dev == dev && sd->card) {
-        sysfs_uevent(sd->card, "change", "LEASE=1\n");
-    }
+    card_change(dev, "LEASE=1\n");
 }
 
 void drm_sysfs_connector_hotplug_event(struct drm_connector *connector)
 {
-    struct drm_sysfs_dev *sd = connector ? sysdev_of(connector->dev) : NULL;
     char env[40];
 
-    if (!sd || sd->dev != connector->dev || !sd->card) {
+    if (!connector) {
         return;
     }
     name_of(env, sizeof(env), "HOTPLUG=1\nCONNECTOR=", connector->base.id);
     k_strncpy(env + k_strlen(env), "\n", 2);
-    sysfs_uevent(sd->card, "change", env);
+    card_change(connector->dev, env);
 }

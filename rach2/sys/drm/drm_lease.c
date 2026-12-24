@@ -14,6 +14,7 @@
 #include "../mm/usercopy.h"
 #include "../proc/percpu.h"
 #include "../proc/process.h"
+#include "../proc/smp.h"
 
 /* Linux's O_CLOEXEC and O_NONBLOCK, the flags CREATE_LEASE takes. */
 #define LEASE_O_CLOEXEC  02000000u
@@ -32,8 +33,8 @@ static int leasable(uint32_t type)
 }
 
 /** The lessee `lessee_id` of the master record `lessor_id` of `dev`, or
- * NULL, as Linux's _drm_find_lessee. Under the big lock, which keeps the
- * device's files. */
+ * NULL, as Linux's _drm_find_lessee. Under `filelist_mutex`, which keeps the
+ * file found. */
 static struct drm_file *find_lessee(struct drm_device *dev, uint32_t lessor_id, uint32_t lessee_id)
 {
     struct drm_file *f;
@@ -47,7 +48,7 @@ static struct drm_file *find_lessee(struct drm_device *dev, uint32_t lessor_id, 
 }
 
 /** Whether a lessee of the record `lessor_id` leases `id`, as Linux's
- * _drm_has_leased. */
+ * _drm_has_leased. Under the commit lock and `filelist_mutex`. */
 static int has_leased(struct drm_device *dev, uint32_t lessor_id, uint32_t id)
 {
     struct drm_file *f;
@@ -138,77 +139,77 @@ static int32_t lease_fill(struct drm_device *dev, struct drm_file *lessor, const
     return 0;
 }
 
-/**
- * CREATE_LEASE, Linux's drm_mode_create_lease_ioctl: lease the objects the
- * caller names to a new file of its card, opened with the caller's access
- * mode and its description's status flags now, and give its descriptor and
- * lessee ID. EINVAL for flags but O_CLOEXEC and
- * O_NONBLOCK, for a lessee's call (no sub-leases) and for a list
- * `lease_fill` refuses; EFAULT, ENOMEM or EOVERFLOW for a list that cannot
- * be copied; EMFILE; EBUSY for an object another lessee of the caller holds.
- * An empty list makes a lessee of nothing. Runs under the big lock and the
- * commit lock, which keep the device's files and the leases.
- */
-int32_t drm_mode_create_lease_ioctl(struct drm_device *dev, void *data, struct drm_file *file)
+/** Copy the caller's list of objects to the heap, in `*out`: 0, or
+ * -EOVERFLOW, -ENOMEM or -EFAULT for a list that cannot be copied. */
+static int32_t ids_copy(const struct drm_mode_create_lease *cl, uint32_t **out)
 {
-    struct drm_mode_create_lease *cl = (struct drm_mode_create_lease *)data;
-    struct drm_lease_open lo;
-    uint32_t *ids, *leases = NULL, n = 0, i, id, flags;
-    uint64_t bytes;
-    char name[24];
-    int32_t rc, fd;
+    uint64_t bytes = (uint64_t)cl->object_count * sizeof(**out);
+    uint32_t *ids;
 
-    if (!drm_core_check_feature(dev, DRIVER_MODESET)) {
-        return -EOPNOTSUPP;
+    if (sizeof(size_t) < 8 && bytes > 0xffffffffu) {
+        return -EOVERFLOW;
     }
-    if (cl->flags & ~(LEASE_O_CLOEXEC | LEASE_O_NONBLOCK)) {
-        return -EINVAL;
+    if (bytes > LEASE_COPY_MAX) {
+        return -ENOMEM;
     }
-    if (file->lessor_id || !current_proc) {
-        return -EINVAL;
+    ids = (uint32_t *)kmalloc((size_t)bytes);
+    if (!ids) {
+        return -ENOMEM;
     }
-    if (cl->object_count) {
-        bytes = (uint64_t)cl->object_count * sizeof(*ids);
-        if (sizeof(size_t) < 8 && bytes > 0xffffffffu) {
-            return -EOVERFLOW;
-        }
-        if (bytes > LEASE_COPY_MAX) {
-            return -ENOMEM;
-        }
-        ids = (uint32_t *)kmalloc((size_t)bytes);
-        if (!ids) {
-            return -ENOMEM;
-        }
-        if (copy_from_user(ids, (const void __user *)(uintptr_t)cl->object_ids, (size_t)bytes) !=
-            0) {
-            kfree(ids);
-            return -EFAULT;
-        }
-        rc = lease_fill(dev, file, ids, cl->object_count, &leases, &n);
+    if (copy_from_user(ids, (const void __user *)(uintptr_t)cl->object_ids, (size_t)bytes) != 0) {
         kfree(ids);
-        if (rc != 0) {
-            return rc;
-        }
+        return -EFAULT;
     }
-    if (!fd_can_alloc(current_proc->fds)) {
-        kfree(leases);
-        return -EMFILE;
+    *out = ids;
+    return 0;
+}
+
+/**
+ * Prepare in `*lo` the lease of the `count` objects `ids` by a lessee of
+ * `file`, with the lowest lessee ID free in the caller's record, as Linux's
+ * idr: 0, the errors of `lease_fill`, -EMFILE, or -EBUSY for an object
+ * another lessee holds. Under the commit lock, which keeps the leases, and
+ * `lease_mutex`, which keeps another lessee from coming until this one is
+ * on the device's list; `lo->leases` is the caller's to free.
+ */
+static int32_t lease_prepare(struct drm_device *dev, struct drm_file *file, const uint32_t *ids,
+                             uint32_t count, struct drm_lease_open *lo)
+{
+    uint32_t i, id;
+    int32_t rc = count ? lease_fill(dev, file, ids, count, &lo->leases, &lo->lease_count) : 0;
+
+    if (rc == 0 && !fd_can_alloc(current_proc->fds)) {
+        rc = -EMFILE;
     }
-    for (i = 0; i < n; i++) {
-        if (has_leased(dev, file->master_id, leases[i])) {
-            kfree(leases);
-            return -EBUSY;
-        }
+    if (rc != 0) {
+        return rc;
     }
-    /* The lowest lessee ID free in the caller's record, as Linux's idr. */
+    mutex_lock(&dev->filelist_mutex);
+    for (i = 0; i < lo->lease_count && rc == 0; i++) {
+        rc = has_leased(dev, file->master_id, lo->leases[i]) ? -EBUSY : 0;
+    }
     for (id = 1; find_lessee(dev, file->master_id, id); id++) {
     }
-    lo.opener = current_proc;
-    lo.lessor_id = file->master_id;
-    lo.lessee_id = id;
-    lo.leases = leases;
-    lo.lease_count = n;
-    lo.file = NULL;
+    mutex_unlock(&dev->filelist_mutex);
+    lo->opener = current_proc;
+    lo->lessor_id = file->master_id;
+    lo->lessee_id = id;
+    return rc;
+}
+
+/**
+ * Open the card of `file` for the lessee `lo`, by the card's name, with the
+ * flags of `cl` and the lessor's: the descriptor or -errno. Under
+ * `lease_mutex` alone, since the open takes `master_mutex`. /dev's names
+ * are still kept by the big lock.
+ */
+static int32_t lessee_open(struct drm_device *dev, struct drm_file *file,
+                           const struct drm_mode_create_lease *cl, struct drm_lease_open *lo)
+{
+    uint32_t i, flags;
+    char name[24];
+    int32_t fd;
+
     k_strncpy(name, "dri/card", sizeof(name)); /* minor_fill's name of the card */
     i = (uint32_t)k_strlen(name);
     if (dev->index >= 10) {
@@ -222,16 +223,71 @@ int32_t drm_mode_create_lease_ioctl(struct drm_device *dev, void *data, struct d
     if (file->ofd) {
         flags |= file->ofd->status_flags & (OFD_APPEND | OFD_NONBLOCK | OFD_SYNC);
     }
-    dev->lease_open = &lo;
+    mutex_lock(&dev->filelist_mutex);
+    dev->lease_open = lo;
+    mutex_unlock(&dev->filelist_mutex);
+    bkl_enter();
     fd = devfs_open(name, (int)flags);
+    bkl_exit();
+    mutex_lock(&dev->filelist_mutex);
     dev->lease_open = NULL;
+    mutex_unlock(&dev->filelist_mutex);
+    return fd;
+}
+
+/**
+ * CREATE_LEASE, Linux's drm_mode_create_lease_ioctl: lease the objects the
+ * caller names to a new file of its card, opened with the caller's access
+ * mode and its description's status flags now, and give its descriptor and
+ * lessee ID. EINVAL for flags but O_CLOEXEC and
+ * O_NONBLOCK, for a lessee's call (no sub-leases) and for a list
+ * `lease_fill` refuses; EFAULT, ENOMEM or EOVERFLOW for a list that cannot
+ * be copied; EMFILE; EBUSY for an object another lessee of the caller holds;
+ * EINTR; ENODEV once unplugged. An empty list makes a lessee of nothing.
+ * Takes `lease_mutex`, and the commit lock for the check of the objects.
+ */
+int32_t drm_mode_create_lease_ioctl(struct drm_device *dev, void *data, struct drm_file *file)
+{
+    struct drm_mode_create_lease *cl = (struct drm_mode_create_lease *)data;
+    struct drm_lease_open lo;
+    uint32_t *ids = NULL;
+    int32_t rc;
+
+    if (!drm_core_check_feature(dev, DRIVER_MODESET)) {
+        return -EOPNOTSUPP;
+    }
+    if (cl->flags & ~(LEASE_O_CLOEXEC | LEASE_O_NONBLOCK)) {
+        return -EINVAL;
+    }
+    if (file->lessor_id || !current_proc) {
+        return -EINVAL;
+    }
+    if (cl->object_count && (rc = ids_copy(cl, &ids)) != 0) {
+        return rc;
+    }
+    k_memset(&lo, 0, sizeof(lo));
+    rc = mutex_lock_interruptible(&dev->lease_mutex);
+    if (rc != 0) {
+        kfree(ids);
+        return rc;
+    }
+    rc = drm_modeset_lock(dev);
+    if (rc == 0) {
+        rc = dev->unplugged ? -ENODEV : lease_prepare(dev, file, ids, cl->object_count, &lo);
+        drm_modeset_unlock(dev);
+    }
+    if (rc == 0) {
+        rc = lessee_open(dev, file, cl, &lo);
+    }
+    mutex_unlock(&dev->lease_mutex);
+    kfree(ids);
     /* The open took the set when it made the lessee. */
     kfree(lo.leases);
-    if (fd < 0) {
-        return fd;
+    if (rc < 0) {
+        return rc;
     }
-    cl->fd = (uint32_t)fd;
-    cl->lessee_id = id;
+    cl->fd = (uint32_t)rc;
+    cl->lessee_id = lo.lessee_id;
     return 0;
 }
 
@@ -245,7 +301,7 @@ int32_t drm_mode_list_lessees_ioctl(struct drm_device *dev, void *data, struct d
 {
     struct drm_mode_list_lessees *arg = (struct drm_mode_list_lessees *)data;
     struct drm_file *f;
-    uint32_t *ids, count = 0, n, at;
+    uint32_t *ids = NULL, count = 0, n, at;
     int32_t rc = 0;
 
     if (arg->pad) {
@@ -254,28 +310,29 @@ int32_t drm_mode_list_lessees_ioctl(struct drm_device *dev, void *data, struct d
     if (!drm_core_check_feature(dev, DRIVER_MODESET)) {
         return -EOPNOTSUPP;
     }
+    mutex_lock(&dev->filelist_mutex);
     for (f = dev->files; f; f = f->dev_next) {
         count += f->lessor_id == file->master_id && f->lease_count != 0;
     }
     n = count < arg->count_lessees ? count : arg->count_lessees;
     if (n) {
         ids = (uint32_t *)kmalloc(n * sizeof(*ids));
-        if (!ids) {
-            return -ENOMEM;
-        }
+        rc = ids ? 0 : -ENOMEM;
         /* The device's list has the newest open first, and the oldest
          * lessee goes first, as on Linux's list of lessees. */
         at = count;
-        for (f = dev->files; f; f = f->dev_next) {
+        for (f = dev->files; f && ids; f = f->dev_next) {
             if (f->lessor_id == file->master_id && f->lease_count != 0 && --at < n) {
                 ids[at] = f->lessee_id;
             }
         }
-        if (copy_to_user((void __user *)(uintptr_t)arg->lessees_ptr, ids, n * sizeof(*ids)) != 0) {
-            rc = -EFAULT;
-        }
-        kfree(ids);
     }
+    mutex_unlock(&dev->filelist_mutex);
+    if (ids &&
+        copy_to_user((void __user *)(uintptr_t)arg->lessees_ptr, ids, n * sizeof(*ids)) != 0) {
+        rc = -EFAULT;
+    }
+    kfree(ids);
     if (rc == 0) {
         arg->count_lessees = count;
     }
@@ -381,19 +438,22 @@ int32_t drm_mode_revoke_lease_ioctl(struct drm_device *dev, void *data, struct d
 {
     struct drm_mode_revoke_lease *arg = (struct drm_mode_revoke_lease *)data;
     struct drm_file *lessee;
+    int32_t rc = 0;
 
     if (!drm_core_check_feature(dev, DRIVER_MODESET)) {
         return -EOPNOTSUPP;
     }
+    mutex_lock(&dev->filelist_mutex);
     lessee = find_lessee(dev, file->lessor_id ? file->lessor_id : file->master_id, arg->lessee_id);
     if (!lessee) {
-        return -ENOENT;
+        rc = -ENOENT;
+    } else if (lessee->lessor_id != file->master_id) {
+        rc = -EACCES;
+    } else {
+        lessee->lease_count = 0;
     }
-    if (lessee->lessor_id != file->master_id) {
-        return -EACCES;
-    }
-    lessee->lease_count = 0;
-    return 0;
+    mutex_unlock(&dev->filelist_mutex);
+    return rc;
 }
 
 void drm_lease_file_release(struct drm_file *file)
@@ -405,8 +465,10 @@ void drm_lease_file_release(struct drm_file *file)
         return;
     }
     if (!file->lessor_id) {
+        mutex_lock(&dev->filelist_mutex);
         for (f = dev->files; f && f->lessor_id != file->master_id; f = f->dev_next) {
         }
+        mutex_unlock(&dev->filelist_mutex);
         if (!f) {
             return;
         }
@@ -424,10 +486,12 @@ void drm_lease_file_release(struct drm_file *file)
     }
     /* The lessees of a record whose maker goes keep nothing, as Linux's
      * drm_lease_revoke of the owner. */
+    mutex_lock(&dev->filelist_mutex);
     for (f = dev->files; f; f = f->dev_next) {
         if (f->lessor_id == file->master_id) {
             f->lease_count = 0;
         }
     }
+    mutex_unlock(&dev->filelist_mutex);
     drm_modeset_unlock(dev);
 }
