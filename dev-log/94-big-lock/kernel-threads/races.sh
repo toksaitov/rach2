@@ -3,20 +3,23 @@
 # init of a q35 guest under KVM with the Intel driver's fake chip at 00:05.0, an
 # ext2 disk, a swap disk and two disks on the virtio INTx line; then what i686
 # and the lock checker's kernel answer otherwise than x86-64. BUILT=1 leaves out
-# the build, ROWS=abc runs those rows alone. TREE_BUILT has the built musl and
-# tools; the logs are $W/r/races-K/text.
+# the build, ROWS=abc runs those rows alone. PROG=buffers runs buffers.c on the
+# kernels TAG64, TAG32 and TAGdep of $W/k, without a build. TREE_BUILT has the
+# built musl and tools; the logs are $W/r/PROG-K/text.
 S=$(cd "$(dirname "$0")" && pwd)
 export W="${W:-/tmp/kernel-threads}"
 T=${TREE_BUILT:?}
-[ -n "$BUILT" ] || sh "$S/build.sh" "$1" hold "$S/hold.py" || exit 1
+P=${PROG:-races}
+KT=${TAG:-hold}
+[ -n "$BUILT$PROG" ] || sh "$S/build.sh" "$1" hold "$S/hold.py" || exit 1
 mkdir -p "$W/g" "$W/r"
 
 # prog BITS CC FLAG MUSL: the static program and a KRFFS root with it
 prog() {
-    o=$W/g/races$1
+    o=$W/g/$P$1
     # shellcheck disable=SC2046
     $2 "$3" -static -nostdlib -nostartfiles -O2 -Wall -isystem "$4/include" -o "$o" \
-        "$4/lib/crt1.o" "$4/lib/crti.o" "$S/races.c" "$4/lib/libc.a" \
+        "$4/lib/crt1.o" "$4/lib/crti.o" "$S/$P.c" "$4/lib/libc.a" \
         $($2 "$3" -print-libgcc-file-name) "$4/lib/crtn.o" || return 1
     printf 'dir 0755 /sbin\ndir 0755 /tmp\nfile 0755 /sbin/init %s\n' "$o" > "$o.list"
     dd if=/dev/zero of="$o.krffs" bs=1M count=8 status=none
@@ -26,7 +29,7 @@ prog() {
 
 # run K KERNEL ROOT QEMU: one guest
 run() {
-    d=$W/r/races-$1
+    d=$W/r/$P-$1
     rm -rf "$d"
     mkdir -p "$d"
     truncate -s 32M "$d/ext2"
@@ -45,16 +48,16 @@ run() {
         -display none -serial "file:$d/log" -no-reboot > "$d/qemu" 2>&1 || echo "races: $1: qemu ended $?"
     tr -d '\r' < "$d/log" > "$d/text"
     rm -f "$d/ext2" "$d/swap" "$d/busy" "$d/idle"
-    sed -n 's/^races: //p; /panic/p; /lockdep: /p' "$d/text" > "$W/races.$1"
+    sed -n 's/^races: //p; /panic/p; /lockdep: /p' "$d/text" > "$W/$P.$1"
 }
 
 prog 64 x86_64-elf-gcc -m64 "$T/build/x86_64/vendor-work/musl/install" || exit 1
 prog 32 i686-elf-gcc -m32 "$T/vendor/musl/install" || exit 1
-run 64 hold64 races64 qemu-system-x86_64 &
-run 32 hold32 races32 qemu-system-i386 &
-run dep holddep races64 qemu-system-x86_64 &
+run 64 ${KT}64 ${P}64 qemu-system-x86_64 &
+run 32 ${KT}32 ${P}32 qemu-system-i386 &
+run dep ${KT}dep ${P}64 qemu-system-x86_64 &
 wait
-cat "$W/races.64"
+cat "$W/$P.64"
 for k in 32 dep; do
-    if diff "$W/races.64" "$W/races.$k"; then echo "$k: the same"; fi
+    if diff "$W/$P.64" "$W/$P.$k"; then echo "$k: the same"; fi
 done
