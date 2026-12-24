@@ -8,6 +8,7 @@
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/spinlock_host.c
  * host-deps: tests/host/compat/bkltimer_host.c
  * host-deps: tests/host/compat/net_beside_none.c
+ * host-deps: tests/host/compat/net_config_none.c
  * host-cflags: -DRACH2_HOST_CPU
  *
  * The model is a virtio network device as virtio 1.2, 5.1 describes one: a

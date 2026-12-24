@@ -68,10 +68,13 @@ void sysfs_net_name(int index, char *out, int cap)
     }
 }
 
-const char *sysfs_net_slot_name(int slot)
+int sysfs_net_slot(int slot, char *name)
 {
     (void)slot;
-    return "";
+    if (name) {
+        name[0] = '\0';
+    }
+    return -1;
 }
 
 int sysfs_net_pci_key(int index)

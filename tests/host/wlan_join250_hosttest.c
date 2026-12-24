@@ -30,6 +30,7 @@
  * host-deps: tests/host/compat/bkl_none.c
  * host-deps: rach2/sys/tick.c
  * host-deps: rach2/sys/lib/crc32.c
+ * host-deps: tests/host/compat/net_config_none.c
  */
 #define main wlan_join_rows
 #include "wlan_join_hosttest.c"

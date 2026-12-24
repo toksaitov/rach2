@@ -7,6 +7,7 @@
  * host-deps: tests/host/compat/ip_tx_none.c
  * host-deps: tests/host/compat/bkltimer_host.c
  * host-deps: tests/host/compat/net_beside_none.c
+ * host-deps: tests/host/compat/net_config_none.c
  */
 #include "../../rach2/sys/network/ip6/nd6.c"
 

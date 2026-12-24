@@ -43,6 +43,7 @@
  * and for the medium by reading and writing records of /dev/wsim.
  * host-deps: rach2/sys/tick.c
  * host-deps: rach2/sys/lib/crc32.c
+ * host-deps: tests/host/compat/net_config_none.c
  * host-cflags: -DTICK_HZ=1000
  */
 #include "../../rach2/sys/network/wireless/nl80211.c"
@@ -127,6 +128,12 @@ void net_unlock(uint32_t flags)
 {
     CHECK(lock_depth == (int)flags + 1);
     lock_depth = (int)flags;
+}
+
+/** The name of `nd`, which nobody changes meanwhile. */
+void netdev_name_copy(const struct netdev *nd, char out[NETDEV_NAME_SIZE])
+{
+    k_memcpy(out, nd->name, NETDEV_NAME_SIZE);
 }
 
 int net_admin(void)

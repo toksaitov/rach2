@@ -13,6 +13,7 @@
  * host-deps: tests/host/compat/bkl_none.c
  * host-deps: tests/host/compat/net_beside_none.c
  * host-deps: tests/host/compat/netdev_stats_host.c
+ * host-deps: tests/host/compat/net_config_none.c
  */
 #include "../../rach2/sys/network/socket/netlink.c"
 #include "compat/bkltimer_host.h"
