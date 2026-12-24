@@ -200,6 +200,12 @@ const char *bkl_mem_scope(int kind, const char *site);
  * calibrated invariant TSC. Any context. */
 uint32_t bkl_hold_us(void);
 
+/** How long the big lock has been held in one go until now, by whichever
+ * processor has it, in milliseconds, 0 when it is free or without a calibrated
+ * invariant TSC, up to 71 minutes: for a watch that must not take the lock to
+ * find it held for good. Any context. */
+uint32_t bkl_hold_age_ms(void);
+
 /* What `bkl_spin_begin` read as a spinlock's wait began. */
 struct bkl_spin {
     uint64_t tsc;    /* the cycle count, 0 when the wait is not counted */

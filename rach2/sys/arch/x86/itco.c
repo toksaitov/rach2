@@ -267,7 +267,7 @@ static uint32_t itco_feed_wait(const struct itco *t, uint32_t passed)
 /** The feed the timer left due, as watchdog_ping_work does it (Linux 6.12,
  * watchdog_dev.c:217 to 227): the timer is fed only if the kernel's feed is
  * still for it, since a program may have opened the device meanwhile. In
- * watchdogd, under the big lock. */
+ * watchdogd. */
 static void itco_feed_work(struct itco *t)
 {
     if (!t->feed_due) {
@@ -347,6 +347,7 @@ static int itco_status(struct itco *t)
 #include "../../klog.h"
 #include "../../lib/kirq.h"
 #include "../../lib/kstd.h"
+#include "../../lib/spinlock.h"
 #include "../../proc/process.h"
 #include "../../proc/sched.h"
 #include "../../proc/smp.h"
@@ -354,7 +355,12 @@ static int itco_status(struct itco *t)
 #include "../../timer.h"
 #include "../arch.h"
 
+/* The one watchdog, with its registers and its countdown, and the lock over
+ * them all, which the device's calls, the feed's timer and watchdogd take for
+ * the few register accesses each makes, as Linux's `wd_data->lock` and the
+ * driver's `io_lock`. An open so never finds a feed half done. */
 static struct itco watchdog;
+static struct spinlock watchdog_lock = SPINLOCK_INIT_NAMED("watchdog_lock");
 static uint32_t feed_seen; /* kernel_ticks at the last countdown advance */
 static uint16_t tco_base;
 static uintptr_t gcs_address;
@@ -367,7 +373,7 @@ static void itco_feed_run(void);
 
 /* The feed's timer: started while the kernel feeds, and so never again once a
  * program has opened the device. */
-static struct bkl_timer feed_timer = BKL_TIMER_INIT(itco_feed_run, BKL_TICK_PLATFORM);
+static struct bkl_timer feed_timer = OWN_TIMER_INIT(itco_feed_run, BKL_TICK_PLATFORM);
 
 /** Read a TCO word at `reg` in the validated I/O window. */
 static uint16_t itco_rd(void *ctx, unsigned reg)
@@ -400,22 +406,33 @@ static void itco_gcs_wr(void *ctx, uint32_t value)
 /** Arm on an exclusive open; 0, -EBUSY, or the start error. */
 static int32_t itco_open(struct devfs_node *node, fd_entry_t *e, int flags)
 {
-    int result;
+    uint32_t held = spin_lock_irqsave(&watchdog_lock);
+    int result = watchdog.opened ? -EBUSY : itco_arm(&watchdog);
 
     (void)node;
     (void)e;
     (void)flags;
-    if (watchdog.opened) {
-        return -EBUSY;
-    }
-    result = itco_arm(&watchdog);
     if (result == 0) {
         watchdog.opened = 1;
         watchdog.magic = 0;
         /* watchdog_dev.c:904: the open deadline is for the first open. */
         watchdog.open_limited = 0;
     }
+    spin_unlock_irqrestore(&watchdog_lock, held);
     return result;
+}
+
+/** Note whether the last write asked for a magic close, and with `feed` feed
+ * the timer. */
+static void itco_wrote(int magic, int feed)
+{
+    uint32_t held = spin_lock_irqsave(&watchdog_lock);
+
+    watchdog.magic = magic;
+    if (feed) {
+        itco_keepalive(&watchdog);
+    }
+    spin_unlock_irqrestore(&watchdog_lock, held);
 }
 
 /** Feed a nonempty write and remember its magic close byte; count or
@@ -424,27 +441,28 @@ static int32_t itco_write(fd_entry_t *e, const char __user *buf, uint32_t count)
 {
     uint32_t done, take, i;
     char bytes[128];
+    int magic = 0;
 
     (void)e;
     if (!count) {
         return 0;
     }
-    watchdog.magic = 0;
     for (done = 0; done < count; done += take) {
         take = count - done;
         if (take > sizeof(bytes)) {
             take = sizeof(bytes);
         }
         if (copy_from_user(bytes, buf + done, take) != 0) {
+            itco_wrote(magic, 0);
             return -EFAULT;
         }
         for (i = 0; i < take; i++) {
             if (bytes[i] == 'V') {
-                watchdog.magic = 1;
+                magic = 1;
             }
         }
     }
-    itco_keepalive(&watchdog);
+    itco_wrote(magic, 1);
     return (int32_t)count;
 }
 
@@ -452,6 +470,8 @@ static int32_t itco_write(fd_entry_t *e, const char __user *buf, uint32_t count)
  * armed, as Linux's watchdog_release does; a halted timer is left alone. */
 static void itco_close(fd_entry_t *e)
 {
+    uint32_t held = spin_lock_irqsave(&watchdog_lock);
+
     (void)e;
     if (watchdog.running && (!watchdog.magic || itco_disarm(&watchdog) != 0)) {
         itco_keepalive(&watchdog);
@@ -462,6 +482,49 @@ static void itco_close(fd_entry_t *e)
     }
     watchdog.opened = 0;
     watchdog.magic = 0;
+    spin_unlock_irqrestore(&watchdog_lock, held);
+}
+
+/** The part of `itco_ioctl` under the watchdog's lock: `request` with the
+ * number `*value` the caller read, or into which its answer goes. 0 with an
+ * answer to give back, 1 for one done with none, or the error. */
+static int itco_command(uint32_t request, int *value)
+{
+    int result = 0;
+
+    switch (request) {
+    case 0x80045701u: /* WDIOC_GETSTATUS */
+        *value = itco_status(&watchdog);
+        break;
+    case 0x80045704u: /* WDIOC_SETOPTIONS */
+        result = -ENOTTY;
+        if (*value & 1) {
+            result = itco_disarm(&watchdog);
+        }
+        if ((*value & 2) && (result == 0 || result == -ENOTTY)) {
+            result = itco_arm(&watchdog);
+        }
+        result = result == 0 ? 1 : result;
+        break;
+    case 0xC0045706u: /* WDIOC_SETTIMEOUT */
+        result = itco_timeout(&watchdog, *value);
+        if (result == 0) {
+            itco_keepalive(&watchdog);
+            *value = watchdog.timeout;
+        }
+        break;
+    case 0x80045705u: /* WDIOC_KEEPALIVE */
+        itco_keepalive(&watchdog);
+        result = 1;
+        break;
+    case 0x80045707u: /* WDIOC_GETTIMEOUT */
+        *value = watchdog.timeout;
+        break;
+    default: /* WDIOC_GETTIMELEFT */
+        *value = itco_timeleft(&watchdog);
+        break;
+    }
+    return result;
 }
 
 /** Linux watchdog ioctls, whose structures contain only 32-bit integers
@@ -475,52 +538,33 @@ static int32_t itco_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
         char identity[32];
     } info = {0x8180u, 2, "iTCO_wdt"};
     int value = 0, result;
+    uint32_t held;
 
     (void)e;
     switch (request) {
     case 0x80285700u: /* WDIOC_GETSUPPORT */
         return copy_to_user((void __user *)arg, &info, sizeof(info)) ? -EFAULT : 0;
-    case 0x80045701u: /* WDIOC_GETSTATUS */
-        value = itco_status(&watchdog);
-        break;
     case 0x80045702u: /* WDIOC_GETBOOTSTATUS: 0, as Linux's iTCO_wdt.c:568 */
-        break;
+        return copy_to_user((void __user *)arg, &value, sizeof(value)) ? -EFAULT : 0;
     case 0x80045704u: /* WDIOC_SETOPTIONS */
     case 0xC0045706u: /* WDIOC_SETTIMEOUT */
         if (copy_from_user(&value, (const void __user *)arg, sizeof(value))) {
             return -EFAULT;
         }
-        if (request == 0x80045704u) {
-            result = -ENOTTY;
-            if (value & 1) {
-                result = itco_disarm(&watchdog);
-                if (result) {
-                    return result;
-                }
-            }
-            if (value & 2) {
-                result = itco_arm(&watchdog);
-            }
-            return result;
-        }
-        result = itco_timeout(&watchdog, value);
-        if (result) {
-            return result;
-        }
-        itco_keepalive(&watchdog);
-        value = watchdog.timeout;
         break;
+    case 0x80045701u: /* WDIOC_GETSTATUS */
     case 0x80045705u: /* WDIOC_KEEPALIVE */
-        itco_keepalive(&watchdog);
-        return 0;
     case 0x80045707u: /* WDIOC_GETTIMEOUT */
-        value = watchdog.timeout;
-        break;
     case 0x8004570Au: /* WDIOC_GETTIMELEFT */
-        value = itco_timeleft(&watchdog);
         break;
     default:
         return -ENOTTY;
+    }
+    held = spin_lock_irqsave(&watchdog_lock);
+    result = itco_command(request, &value);
+    spin_unlock_irqrestore(&watchdog_lock, held);
+    if (result != 0) {
+        return result < 0 ? result : 0;
     }
     return copy_to_user((void __user *)arg, &value, sizeof(value)) ? -EFAULT : 0;
 }
@@ -640,7 +684,8 @@ static void itco_boot_log(const struct itco *t)
 }
 
 /** Start the feed's timer for the countdown's next feed or for the open
- * deadline, if the kernel feeds a registered watchdog. Under the big lock. */
+ * deadline, if the kernel feeds a registered watchdog. With the watchdog's
+ * lock held, or at boot. */
 static void itco_feed_next(void)
 {
     uint32_t wait;
@@ -710,17 +755,25 @@ static int feed_waiting(void *arg)
     return watchdog.feed_due;
 }
 
-/** The thread watchdogd: sleep until the timer leaves a feed, then do it,
- * holding the big lock but while it sleeps. The tick's switch waits for its
- * next sleep (`no_tick_switch`), so a feed runs whole under the big lock,
- * and an open never finds one half done. */
+/** The thread watchdogd: sleep until the timer leaves a feed, then do it
+ * under the watchdog's lock, without the big lock. A feed is left out when the
+ * big lock has been held in one go since about the last one, as by a path that
+ * loops or a deadlock: a kernel that has stopped so is reset, though this
+ * thread runs. */
 static void itco_feeder(void)
 {
+    uint32_t held, age;
+
     arch_irq_enable();
-    bkl_enter();
     for (;;) {
         (void)wq_wait_event_idle(&feed_wq, feed_waiting, NULL);
+        age = bkl_hold_age_ms();
+        held = spin_lock_irqsave(&watchdog_lock);
+        if (age >= (uint32_t)watchdog.timeout * 500u) {
+            watchdog.feed_due = 0;
+        }
         itco_feed_work(&watchdog);
+        spin_unlock_irqrestore(&watchdog_lock, held);
     }
 }
 
@@ -768,6 +821,7 @@ void itco_thread_start(void)
  * `feed_timer`. */
 static void itco_feed_run(void)
 {
+    uint32_t held = spin_lock_irqsave(&watchdog_lock);
     int was = watchdog.feed_due;
     uint32_t now = (uint32_t)kernel_ticks, passed = now - feed_seen;
 
@@ -778,14 +832,18 @@ static void itco_feed_run(void)
         wq_wake_all(&feed_wq);
     }
     itco_feed_next();
+    spin_unlock_irqrestore(&watchdog_lock, held);
 }
 
 void itco_shutdown(void)
 {
+    uint32_t held = spin_lock_irqsave(&watchdog_lock);
+
     if (registered) {
         itco_stop(&watchdog);
         watchdog.running = 0;
         itco_feed_next(); /* a timer that would not halt is fed to the end */
     }
+    spin_unlock_irqrestore(&watchdog_lock, held);
 }
 #endif
