@@ -60,8 +60,7 @@ static struct ath9k *msi_card;
  * at, set before the timer first starts. */
 static void look_run(void);
 static void look_event(struct hrtimer *timer);
-static struct bkl_timer look_timer = {
-    HRTIMER_INIT(look_event), look_run, BKL_TICK_ATH9K, 0, 0, 0, 0, 0, 0};
+static struct bkl_timer look_timer = {HRTIMER_INIT(look_event), look_run, BKL_TICK_ATH9K, 0, 0, 0};
 static struct ath9k *look_card;
 
 /**

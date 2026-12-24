@@ -11,6 +11,7 @@
 #include "../klog.h"
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
+#include "../lib/spinlock.h"
 #include "../mm/kheap.h"
 #include "../proc/wait_queue.h"
 
@@ -84,6 +85,10 @@ static struct usb_entry *entries[USB_MAX_DEVICES];
 /* The generation of the device each entry shows, its interfaces made; 0
  * for none. The passes read it (`usb_sysfs_published`). */
 static volatile uint32_t published[USB_MAX_DEVICES];
+
+/* Held while a sync takes an entry out of `entries`, before it frees it, and
+ * while another reads one (`usb_sysfs_interface`). */
+static struct spinlock entries_lock = SPINLOCK_INIT_NAMED("usb_sysfs");
 
 /* The count of the passes' notes, which kinputd compares. Only a pass changes
  * it, and there is one at a time. */
@@ -495,9 +500,12 @@ static void device_rebind(struct usb_entry *u, const struct usb_sys_device *now)
 static void device_withdraw(int index)
 {
     struct usb_entry *u = entries[index];
+    uint32_t flags = spin_lock_irqsave(&entries_lock);
     int k;
 
     published[index] = 0;
+    entries[index] = 0;
+    spin_unlock_irqrestore(&entries_lock, flags);
     for (k = 0; k < u->dev.interfaces; k++) {
         iface_withdraw(u, k);
     }
@@ -506,7 +514,6 @@ static void device_withdraw(int index)
         sysfs_remove(u->attr[k]);
     }
     sysfs_remove(u->subsystem);
-    entries[index] = 0;
     kfree(u);
 }
 
@@ -630,19 +637,20 @@ int usb_sysfs_published(int index, uint32_t generation)
            published[index] == generation;
 }
 
-int usb_sysfs_interface(int index, int ifnum)
+int usb_sysfs_interface(int index, uint32_t generation, int ifnum)
 {
+    uint32_t flags = spin_lock_irqsave(&entries_lock);
     const struct usb_entry *u;
-    int k;
+    int k, dir = 0;
 
-    if (!usb_sysfs_published(index, usb_core_generation(index))) {
-        return -ENOENT;
-    }
-    u = entries[index];
-    for (k = 0; u && k < u->dev.interfaces; k++) {
-        if (u->dev.interface[k].number == ifnum) {
-            return u->iface[k].dir > 0 ? u->iface[k].dir : -ENOENT;
+    if (usb_sysfs_published(index, generation)) {
+        u = entries[index];
+        for (k = 0; k < u->dev.interfaces && !dir; k++) {
+            if (u->dev.interface[k].number == ifnum) {
+                dir = u->iface[k].dir;
+            }
         }
     }
-    return -ENOENT;
+    spin_unlock_irqrestore(&entries_lock, flags);
+    return dir > 0 ? dir : -ENOENT;
 }

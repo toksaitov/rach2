@@ -70,34 +70,22 @@ static struct {
 } kd_events[MAX_EVENTS];
 static int n_kd;
 
-/* The big lock: whether another processor holds it, how deep this one does,
- * and the times it was waited for. */
-static int bkl_other;
-static int bkl_depth;
-static int bkl_waits;
+/* The turns this processor waited for the one that takes the console's keys. */
+static int taker_waits;
 
-/** Take the lock unless a row has another processor hold it. */
-int bkl_try_enter(void)
+/** The processor a row has take the console's keys takes all that are left, and
+ * ends. */
+static void other_ends(void)
 {
-    if (bkl_other) {
-        return 0;
-    }
-    bkl_depth++;
-    return 1;
+    console_taking = 0;
+    console_take();
 }
 
-/** Take the lock, counting a wait, which ends with the lock free. */
-void bkl_enter(void)
+/** One turn of a wait for that processor, which it ends in. */
+void arch_relax(void)
 {
-    bkl_waits += bkl_other;
-    bkl_other = 0;
-    bkl_depth++;
-}
-
-/** Give one level back. */
-void bkl_exit(void)
-{
-    bkl_depth--;
+    taker_waits++;
+    other_ends();
 }
 
 /* Whether the console's keyboard is in K_OFF, and the keys it counted there. */
@@ -142,8 +130,8 @@ static int slot_of(struct evdev *dev)
 }
 
 /** Hand out the next of `evdev_slots`, or NULL when all four are out. */
-struct evdev *evdev_register(const char *name, uint16_t bustype, uint16_t vendor, uint16_t product,
-                             const uint8_t *keys)
+struct evdev *evdev_make(const char *name, uint16_t bustype, uint16_t vendor, uint16_t product,
+                         const uint8_t *keys)
 {
     (void)name;
     (void)bustype;
@@ -235,16 +223,16 @@ int evdev_grabbed(struct evdev *dev)
 /* A key that comes in the middle of the console's work on another, or 0. */
 static unsigned int key_meanwhile;
 
-/** Record one key event of the console's keyboard, which comes under the big
- * lock and no spinlock, one at a time. */
+/** Record one key event of the console's keyboard, which comes with no spinlock
+ * held, one at a time. */
 void kd_key_event(unsigned int keycode, int value)
 {
     static int inside;
     unsigned int next = key_meanwhile;
 
     CHECK("with interrupts off, which COM1's would enter its terminal by", irq_off);
-    CHECK("the console takes a key under the big lock alone",
-          bkl_depth > 0 && !input_lock.locked && !console_keys_lock.locked);
+    CHECK("the console takes a key with no lock held",
+          !input_lock.locked && !console_keys_lock.locked);
     CHECK("and one at a time", !inside);
     inside = 1;
     if (next) {
@@ -693,49 +681,35 @@ static void test_repeat_off(struct input_keyboard *kb1)
     CHECK("and is stopped at the release", hrtimer_left(&repeat_timer) < 0);
 }
 
-/** Keys that come while another processor holds the big lock: the event device
- * has them at once, and the console takes them in order later, from its timer,
- * before a change of its mode, or from a reporter that waits for the lock once
- * half the queue is full; a key in K_OFF needs none of it. */
+/** Keys that come while another processor takes the console's: the event device
+ * has them at once, and that processor takes them in order, before a change of
+ * the keyboard's mode, or before a reporter that finds half the queue full goes
+ * on; a key in K_OFF needs none of it. */
 static void test_busy(struct input_keyboard *kb1)
 {
     unsigned int i;
 
     clear();
-    bkl_other = 1;
+    taker_waits = 0;
+    console_taking = 1;
     key(kb1, KEY_A, 1);
     key(kb1, KEY_A, 0);
     CHECK("busy: the event device has both events at once", n_ev == 6);
     CHECK("busy: the console has none and nobody waited",
-          n_kd == 0 && n_raw == 0 && bkl_waits == 0 && bkl_depth == 0);
-    CHECK("busy: its timer is started", bkl_timer_left(&console_timer) >= 0);
-    bkl_other = 0;
-    bkl_depth = 1;
-    (void)bkl_timers_pass();
-    bkl_depth = 0;
-    CHECK("busy: the timer gives it both in order",
+          n_kd == 0 && n_raw == 0 && taker_waits == 0);
+    other_ends();
+    CHECK("busy: the processor that takes the keys takes both in order",
           n_kd == 2 && kd_events[0].value == KD_KEY_PRESS && kd_events[1].value == 0 &&
               raw_is("\x1e\x9e"));
 
     clear();
-    bkl_other = 1;
-    key(kb1, KEY_A, 1);
-    bkl_other = 0;
-    key(kb1, KEY_A, 0);
-    CHECK("busy: a later key's reporter gives the earlier first",
-          n_kd == 2 && kd_events[0].value == KD_KEY_PRESS);
-    (void)bkl_timers_pass();
-    CHECK("busy: and the timer then finds nothing", n_kd == 2);
-
-    clear();
-    bkl_other = 1;
+    console_taking = 1;
     key(kb1, KEY_A, 1);
     kd_is_off = 1;
     key(kb1, KEY_A, 0);
     CHECK("busy: a key in K_OFF waits behind an earlier one", n_kd == 0 && n_counted == 0);
     input_console_flush();
-    CHECK("busy: a flush takes both", n_kd == 2 && bkl_waits == 1);
-    bkl_other = 1;
+    CHECK("busy: a flush waits until both are taken", n_kd == 2 && taker_waits == 1);
     key(kb1, KEY_B, 1);
     key(kb1, KEY_B, 0);
     CHECK("busy: with none before it a key in K_OFF is counted at once",
@@ -743,13 +717,14 @@ static void test_busy(struct input_keyboard *kb1)
     kd_is_off = 0;
 
     clear();
-    bkl_waits = 0;
+    taker_waits = 0;
+    console_taking = 1;
     for (i = 0; i < CONSOLE_KEYS / 2; i++) {
-        CHECK("busy: no reporter waits before half the queue", bkl_waits == 0);
+        CHECK("busy: no reporter waits before half the queue", taker_waits == 0);
         key(kb1, KEY_A, (i & 1u) == 0);
     }
     CHECK("busy: one waits then, and no key is lost",
-          bkl_waits == 1 && n_kd == (int)(CONSOLE_KEYS / 2) && console_count == 0);
+          taker_waits == 1 && n_kd == (int)(CONSOLE_KEYS / 2) && console_count == 0);
 
     clear();
     key_meanwhile = KEY_C;

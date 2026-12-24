@@ -140,8 +140,9 @@ struct kbd_repeat {
  * In every mode a press of Esc also has the next tick end a quiet boot
  * (`klog_quiet_ask`).
  *
- * Called under the big lock, in any context, by whoever takes the console's
- * keys (`input_console_serve`), one key at a time; it does not sleep.
+ * Called in any context, with no lock held, by the processor that takes the
+ * console's keys (`input_console_serve`), one key at a time; it does not
+ * sleep.
  */
 void kd_key_event(unsigned int keycode, int value);
 
@@ -149,8 +150,8 @@ void kd_key_event(unsigned int keycode, int value);
  * Take the key event `keycode`, `value` in K_OFF, where it does nothing but
  * change the count of the keyboards that hold the key: 1 when the mode is
  * K_OFF, and 0, with nothing done, in any other, where the event is
- * `kd_key_event`'s. Any context, without the big lock; no key given before may
- * still wait for `kd_key_event`.
+ * `kd_key_event`'s. Any context; no key given before may still wait for
+ * `kd_key_event`.
  */
 int kd_key_off(unsigned int keycode, int value);
 

@@ -1581,9 +1581,8 @@ static int register_input(struct hid_dev *hid, struct hid_input *in)
     unsigned code;
     int lit = 0;
 
-    dev = in->mt_flags
-              ? evdev_reserve()
-              : evdev_register(in->name, EVDEV_BUS_USB, hid->vendor, hid->product, in->keys);
+    dev = in->mt_flags ? evdev_reserve()
+                       : evdev_make(in->name, EVDEV_BUS_USB, hid->vendor, hid->product, in->keys);
     if (!dev) {
         return 0;
     }
@@ -1622,7 +1621,7 @@ static int register_input(struct hid_dev *hid, struct hid_input *in)
             evdev_unregister(dev);
             return 0;
         }
-        evdev_register_reserved(dev, in->name, EVDEV_BUS_USB, hid->vendor, hid->product, in->keys);
+        evdev_make_in(dev, in->name, EVDEV_BUS_USB, hid->vendor, hid->product, in->keys);
         if (in->ev & (1u << EV_REP)) {
             input_keyboard_attach_dev(&in->kb, dev);
         }
@@ -1633,6 +1632,7 @@ static int register_input(struct hid_dev *hid, struct hid_input *in)
         /* An open of `mouse` fails until a mouse of any kind is found. */
         input_mouse_found();
     }
+    evdev_register(dev);
     return 1;
 }
 

@@ -4425,8 +4425,9 @@ static void syscall_ns_unlock(void)
  * The calls that set ids, groups and capabilities fill a new record of the
  * caller's credentials and put it in place of the old one (`cred_prepare`,
  * `cred_commit`), which other threads read under RCU. setsid and setpgid judge
- * and move the process in one hold of the list lock. The i386 forms with 16-bit
- * ids, which call these, are marked as their table is filled
+ * and move the process in one hold of the list lock, and vhangup finds the
+ * session's terminal and hangs it up in one hold of `tty_mutex`. The i386 forms
+ * with 16-bit ids, which call these, are marked as their table is filled
  * (`ia32_syscall_init`).
  */
 static void syscall_ids_unlock(void)
@@ -4437,7 +4438,7 @@ static void syscall_ids_unlock(void)
         sys_getresuid, sys_getresgid, sys_getgroups, sys_set_tid_address, sys_setuid,
         sys_setgid,    sys_setreuid,  sys_setregid,  sys_setresuid,       sys_setresgid,
         sys_setfsuid,  sys_setfsgid,  sys_setgroups, sys_capget,          sys_capset,
-        sys_setsid,    sys_setpgid,
+        sys_setsid,    sys_setpgid,   sys_vhangup,
     };
     uint32_t i;
 

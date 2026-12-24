@@ -28,19 +28,25 @@
  *
  * A `show` runs at each open of its file and at each read from offset 0, a
  * `store` at each write, both under the big lock but for a `show` marked
- * SYSFS_SHOW_FREE, as a uevent's always is, and a `store` marked
- * SYSFS_STORE_FREE. Either may sleep, as a driver's that asks its device
- * does, holding a reference to whatever it uses after the sleep, since the
- * entry may be removed meanwhile; a uevent's `show`, which `sysfs_uevent`
- * calls, must not.
+ * SYSFS_SHOW_FREE, as a uevent's always is, or SYSFS_SHOW_OWN, and a `store`
+ * marked SYSFS_STORE_FREE or SYSFS_STORE_OWN. Either may sleep, as a driver's
+ * that asks its device does, holding a reference to whatever it uses after the
+ * sleep, since the entry may be removed meanwhile; a uevent's `show`, which
+ * `sysfs_uevent` calls, must not.
  *
- * A call so marked runs with no lock, and `sysfs_remove` of its entry waits
+ * A call marked FREE runs with no lock, and `sysfs_remove` of its entry waits
  * until it has returned, as Linux's kernfs_drain waits for the active
  * references of an entry. Whoever removes the entry may so free what the
  * call reads once `sysfs_remove` is back, must hold no lock the call takes,
  * and must not be the call itself; and the call reads only what stays while
  * the entry is there, and what changes meanwhile under a lock or a word at a
  * time. Two writes of one file may run at once.
+ *
+ * A call marked OWN runs with no lock either, and a removal does not wait for
+ * it: the mark is for a driver that removes the entry inside the very lock the
+ * call takes, as psmouse does at a change of protocol. The call takes that lock
+ * and then asks whether what its entry was made for is still there, and reads
+ * nothing before that the driver frees.
  */
 
 #define SYSFS_NODES_MAX 65536 /* entries and anchors at once; the table grows */
@@ -85,9 +91,12 @@ int sysfs_add_dir(int parent, const char *name);
 int sysfs_dir_at(int parent, const char *name);
 
 /* The bits of `mode` in `struct sysfs_attr` above the permission bits: its
- * `show`, or its `store`, needs no big lock, as said above. */
+ * `show`, or its `store`, needs no big lock, and a removal waits for the call,
+ * FREE, or does not, OWN, as said above. */
 #define SYSFS_SHOW_FREE  01000u
 #define SYSFS_STORE_FREE 02000u
+#define SYSFS_SHOW_OWN   04000u
+#define SYSFS_STORE_OWN  010000u
 
 /* An attribute file: its name, its permission bits (0444 to read, 0644 or
  * 0200 when `store` takes writes) with the bits above that hold for it, and

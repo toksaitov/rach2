@@ -1,4 +1,4 @@
-/* The timers that run under a lock (bkltimer.h) for a host test: they
+/* The timers of the kernel's periodic work (bkltimer.h) for a host test: they
  * keep their times on the test's tick count and run when the test makes a
  * pass, so that a part which forgets to start its timer fails the test. */
 #include "bkltimer_host.h"
@@ -28,20 +28,14 @@ static int place(const struct bkl_timer *t)
     return free;
 }
 
-/** Nothing: the test's passes run the timers. */
-void bkl_timer_event(struct hrtimer *timer)
-{
-    (void)timer;
-}
-
-/** Nothing, as `bkl_timer_event`: the mark of a timer whose work has locks of
- * its own. */
+/** Nothing, since the test's passes run the timers: the mark of one whose work
+ * has locks of its own. */
 void own_timer_event(struct hrtimer *timer)
 {
     (void)timer;
 }
 
-/** Nothing, as `bkl_timer_event`: the mark of a timer of the network's. */
+/** Nothing, as `own_timer_event`: the mark of a timer of the network's. */
 void net_timer_event(struct hrtimer *timer)
 {
     (void)timer;
@@ -158,7 +152,7 @@ int bkl_timers_pass(void)
 
         if (t && started[i].at <= now) {
             started[i].timer = NULL;
-            if (t->timer.fn == bkl_timer_event || t->timer.fn == net_timer_event ||
+            if (t->timer.fn == own_timer_event || t->timer.fn == net_timer_event ||
                 t->timer.fn == net_timer_event_beside) {
                 t->run();
             } else {

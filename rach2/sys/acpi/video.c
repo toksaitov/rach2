@@ -329,8 +329,9 @@ static ACPI_STATUS video_found(ACPI_HANDLE handle, UINT32 depth, void *context, 
         keys[output_keys[i].key / 8] |= (uint8_t)(1u << (output_keys[i].key % 8));
     }
     keys[KEY_SWITCHVIDEOMODE / 8] |= (uint8_t)(1u << (KEY_SWITCHVIDEOMODE % 8));
-    bus->dev = evdev_register("Video Bus", EVDEV_BUS_HOST, 0, VIDEO_PRODUCT, keys);
+    bus->dev = evdev_make("Video Bus", EVDEV_BUS_HOST, 0, VIDEO_PRODUCT, keys);
     evdev_describe(bus->dev, "LNXVIDEO/video/input0", 0);
+    evdev_register(bus->dev);
     (void)AcpiInstallNotifyHandler(handle, ACPI_DEVICE_NOTIFY, bus_notify, bus);
     while (ACPI_SUCCESS(AcpiGetNextObject(ACPI_TYPE_DEVICE, handle, child, &child))) {
         if (ACPI_SUCCESS(AcpiInstallNotifyHandler(child, ACPI_DEVICE_NOTIFY, output_notify, bus))) {

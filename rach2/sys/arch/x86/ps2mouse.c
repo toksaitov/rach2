@@ -73,7 +73,6 @@
 #include "../../proc/percpu.h"
 #include "../../proc/process.h"
 #include "../../proc/sched.h"
-#include "../../proc/smp.h"
 #endif
 
 /* 8042 Controller Commands (write to 0x64) */
@@ -374,24 +373,6 @@ static unsigned int guest_proto_gen;
    controller that is not answering. */
 #define PS2_DRAIN_LIMIT 4096
 
-/**
- * Inside a run of commands, let another processor that waits for the big
- * lock have it, so that the run's waits for the mouse stop no other kernel
- * work: an interrupt handler there runs, the keyboard's among them.
- */
-static void wait_turn(void)
-{
-#ifndef RACH2_HOSTTEST
-    uint32_t flags;
-
-    if (cmd_busy) {
-        flags = kirq_save();
-        bkl_yield();
-        kirq_restore(flags);
-    }
-#endif
-}
-
 /*
  * How long the device's reply to a byte may take, in microseconds, as
  * Linux's ps2_command waits for it: the ACK of a byte, and of the reset's
@@ -470,9 +451,7 @@ static uint32_t reply_delay(uint32_t usec)
  * Wait until the 8042 output buffer has a byte from the mouse, ready to
  * read, for at most `limit_us`, as Linux's ps2_command sleeps on the
  * interrupt for it: the status is read, then read again after
- * `reply_step`. Inside a run of commands a step of a tick sleeps, and a
- * shorter one lets another processor have the big lock first
- * (`wait_turn`).
+ * `reply_step`. Inside a run of commands a step of a tick sleeps.
  *
  * The time waited is the clock's, or, where that is less, what the delays
  * over which the clock stood still measured (`k_udelay_measured`): a clock
@@ -523,7 +502,6 @@ static int ps2_wait_mouse_output(uint32_t limit_us)
             continue;
         }
 #endif
-        wait_turn();
         slept = reply_delay(step);
     }
 }
@@ -1289,24 +1267,24 @@ static unsigned int mouse_caps(int type)
     }
 }
 
-/** Register the port's main device, consuming the reservation held by a
- * protocol switch, or allocating at boot or reconnect. */
-struct evdev *ps2mouse_register(const char *name, uint16_t product, const uint8_t *keys)
+/** Make the port's main device, in the reservation held by a protocol switch,
+ * or in one of its own at boot or reconnect. */
+struct evdev *ps2mouse_make(const char *name, uint16_t product, const uint8_t *keys)
 {
     struct evdev *dev = replacement;
 
     replacement = NULL;
-    return evdev_register_reserved(dev, name, EVDEV_BUS_I8042, 0x0002, product, keys);
+    return evdev_make_in(dev, name, EVDEV_BUS_I8042, 0x0002, product, keys);
 }
 
-/** Register a relative device with its protocol's name and capabilities. */
-static struct evdev *register_device(char *name, const char *phys, int type, const char *who)
+/** Make a relative device with its protocol's name and capabilities. */
+static struct evdev *make_device(char *name, const char *phys, int type, const char *who)
 {
     struct evdev *dev;
     uint8_t keys[EVDEV_KEY_BYTES];
 
     k_memset(keys, 0, sizeof(keys));
-    dev = ps2mouse_register(join(name, 64, proto_name(type), who), (uint16_t)type, keys);
+    dev = ps2mouse_make(join(name, 64, proto_name(type), who), (uint16_t)type, keys);
     mouse_configure(dev, phys, mouse_caps(type));
     if (type == PROTO_THINKPS) {
         evdev_set_capability(dev, EV_KEY, BTN_EXTRA);
@@ -1320,7 +1298,7 @@ static struct evdev *register_device(char *name, const char *phys, int type, con
     return dev;
 }
 
-/** Register the event device of the mouse, as `register_device` names it,
+/** Register the event device of the mouse, as `make_device` names it,
  * unless a touchpad's driver has its own: "Synaptics TouchPad", "Elantech
  * Touchpad" or the ALPS pad's model for a touchpad that answered its
  * vendor's knock and was not set up. */
@@ -1337,8 +1315,8 @@ static void register_mouse(void)
         replacement = vmmouse_slot;
         vmmouse_slot = NULL;
         k_memset(keys, 0, sizeof(keys));
-        vmmouse_abs = evdev_register_reserved(absolute_slot, "VirtualPS/2 VMware VMMouse",
-                                              EVDEV_BUS_I8042, 2, PROTO_VMMOUSE, keys);
+        vmmouse_abs = evdev_make_in(absolute_slot, "VirtualPS/2 VMware VMMouse", EVDEV_BUS_I8042, 2,
+                                    PROTO_VMMOUSE, keys);
         evdev_describe(vmmouse_abs, "isa0060/serio1/input1", 0);
         evdev_set_version(vmmouse_abs, (uint16_t)vmmouse_version);
         evdev_set_capability(vmmouse_abs, EV_KEY, BTN_LEFT);
@@ -1346,11 +1324,13 @@ static void register_mouse(void)
         evdev_set_capability(vmmouse_abs, EV_KEY, BTN_MIDDLE);
         evdev_set_abs(vmmouse_abs, ABS_X, 0, VMMOUSE_MAX_AXIS, 0, 0);
         evdev_set_abs(vmmouse_abs, ABS_Y, 0, VMMOUSE_MAX_AXIS, 0, 0);
+        evdev_register(vmmouse_abs);
     }
-    mouse_dev = register_device(aux_devname, "isa0060/serio1/input0", protocol, aux_who);
+    mouse_dev = make_device(aux_devname, "isa0060/serio1/input0", protocol, aux_who);
     if (protocol == PROTO_VMMOUSE) {
         evdev_set_version(mouse_dev, (uint16_t)vmmouse_version);
     }
+    evdev_register(mouse_dev);
 }
 
 /** Release any slots that the chosen protocol did not use. */
@@ -1637,13 +1617,14 @@ static void guest_initialize(const struct ps2io *io)
     (void)io_cmd(io, MOUSE_CMD_SET_SCALE11);
 }
 
-/** Register the guest's event device as `register_device` names it, at
+/** Register the guest's event device as `make_device` names it, at
  * "synaptics-pt/serio0/input0", with its protocol's files on serio2, a
  * TrackPoint's settings or none. */
 static void guest_register(void)
 {
     guest.who = who_default(guest.who, guest.protocol);
-    guest.dev = register_device(guest_devname, GUEST_PHYS, guest.protocol, guest.who);
+    guest.dev = make_device(guest_devname, GUEST_PHYS, guest.protocol, guest.who);
+    evdev_register(guest.dev);
     evdev_sysfs_serio_files(EVDEV_SERIO_PASS_THROUGH,
                             guest.protocol == PROTO_TRACKPOINT ? trackpoint_sysfs_add : NULL);
 }
@@ -2314,7 +2295,7 @@ const struct ps2io *ps2mouse_guest_change_begin(void)
         (void)deactivate(&ps2mouse_aux);
         return &ps2mouse_aux;
     }
-    if (!guest.active) {
+    if (!guest.active || guest.protocol != PROTO_TRACKPOINT) {
         ps2mouse_cmd_end();
         return NULL;
     }
@@ -2946,7 +2927,8 @@ static int32_t store_port(void *obj, int arg, const char *buf, uint32_t len)
     return rc < 0 ? rc : (int32_t)len;
 }
 
-/** Add the files of the port `port` below its directory `dir`. */
+/** Add the files of the port `port` below its directory `dir`. A write begins
+ * a run of commands, inside which a change of the port removes them. */
 static int add_port_files(int dir, int port)
 {
     struct sysfs_attr attr;
@@ -2954,7 +2936,7 @@ static int add_port_files(int dir, int port)
 
     for (i = 0; i < PORT_FILES; i++) {
         attr.name = port_files[i];
-        attr.mode = 0644u;
+        attr.mode = 0644u | SYSFS_SHOW_FREE | SYSFS_STORE_OWN;
         attr.show = show_port;
         attr.store = store_port;
         h = sysfs_add_attr(dir, &attr, 0, port * 8 + i);
@@ -3003,17 +2985,16 @@ void ps2mouse_msleep(unsigned int ms)
 }
 
 #ifndef RACH2_HOSTTEST
-/** The worker, kpsmoused: sleep until the handler asks for a reconnect or
- * a resync, then do it, holding the big lock but while it sleeps; a
- * reconnect first, which makes a resync due before it needless. The tick's
- * switch waits for its sleeps and the service point after each pass, which
- * the wait does not give when the next request came during the pass, as
+/** The worker, kpsmoused: sleep until the handler asks for a reconnect or a
+ * resync, then do it, in a run of commands, which keeps the runs of the port's
+ * files out; a reconnect first, which makes a resync due before it needless.
+ * The tick's switch waits for its sleeps and the service point after each pass,
+ * which the wait does not give when the next request came during the pass, as
  * Linux's worker calls cond_resched between works
  * (kernel/workqueue.c:3290-3299). */
 static void psmoused(void)
 {
     arch_irq_enable();
-    bkl_enter();
     for (;;) {
         (void)wq_wait_event_idle(&reconnect_wq, wanted, NULL);
         if (reconnect_wanted & (RECONNECT_PORT | RECONNECT_GUEST)) {

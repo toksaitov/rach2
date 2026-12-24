@@ -5,8 +5,8 @@
 #include "../../../rach2/sys/bkltimer.h"
 
 /** Run each started timer whose time has come by the tick count, once, and
- * return how many ran: the work alone for a timer of the big lock or the
- * network's, and its function for one of a lock of its own. */
+ * return how many ran: the work alone for a timer of the network's or of
+ * locks of its own (`own_timer_event`), and its function for any other. */
 int bkl_timers_pass(void);
 
 /** The function of a timer of the network's (network/net.h). */

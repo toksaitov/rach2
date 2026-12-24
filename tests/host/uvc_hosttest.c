@@ -5,7 +5,6 @@
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/kirq_none.c
  * host-deps: tests/host/compat/mutex_none.c tests/host/compat/spinlock_host.c
- * host-deps: tests/host/compat/bkl_none.c
  *
  * `uvc.c` is included whole, so a row reaches the camera's record. A
  * function is built from a configuration descriptor as the core builds
@@ -400,9 +399,17 @@ int usb_core_set_interface_wait(struct usb_function *function, int interface, in
 static const struct sysfs_attr *attr_made;
 static int attr_arg, attr_parent;
 
-int usb_sysfs_interface(int index, int ifnum)
+/** The one device there is, as `usb_sysfs_interface` is asked for it. */
+uint32_t usb_core_generation(int index)
 {
     (void)index;
+    return 1;
+}
+
+int usb_sysfs_interface(int index, uint32_t generation, int ifnum)
+{
+    (void)index;
+    (void)generation;
     return 100 + ifnum;
 }
 

@@ -50,7 +50,7 @@
  * the controller after that, the mouse's, unbinds the keyboard.
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
- * host-deps: tests/host/compat/bkltimer_host.c tests/host/compat/bkl_held.c
+ * host-deps: tests/host/compat/bkltimer_host.c
  * host-deps: tests/host/compat/spinlock_host.c
  * host-cflags: -DTICK_HZ=1000
  *
@@ -61,9 +61,6 @@
 #include "arch/x86/i8042.c"
 #include "arch/x86/ps2kbd.c"
 #include "compat/bkltimer_host.h"
-
-/* The big lock's state, in compat/bkl_held.c. */
-extern int bkl_host_free, bkl_host_elsewhere;
 
 int printf(const char *format, ...);
 
@@ -326,11 +323,17 @@ void evdev_sysfs_serio_unbound(int port, int unbound)
     }
 }
 
+/** Do nothing: no row reads whether programs see the keyboard. */
+void evdev_register(struct evdev *dev)
+{
+    (void)dev;
+}
+
 /** Count the detach; the keys released are the input layer's. */
 void input_keyboard_detach(struct input_keyboard *kb)
 {
     kb->dev = NULL;
-    CHECK("the event device goes under the big lock alone", bkl_held() && !kbd_lock.locked);
+    CHECK("the event device goes with no lock held", !kbd_lock.locked);
     detaches++;
 }
 
@@ -360,7 +363,7 @@ static int node;
 void input_keyboard_attach(struct input_keyboard *kb, const char *name, const char *phys,
                            uint16_t bustype, uint16_t vendor, uint16_t product)
 {
-    CHECK("the event device comes under the big lock alone", bkl_held() && !kbd_lock.locked);
+    CHECK("the event device comes with no lock held", !kbd_lock.locked);
     attaches++;
     kb->dev = no_nodes ? NULL : (struct evdev *)(void *)&node;
     (void)name;
@@ -1067,15 +1070,27 @@ static void setup_rows(void)
     boot_again();
 }
 
-/** Have another processor hold the big lock, or have this one hold it. */
-static void lock_elsewhere(int elsewhere)
+/** One turn of a wait for another processor, which no row makes. */
+void arch_relax(void)
 {
-    bkl_host_free = bkl_host_elsewhere = elsewhere;
+    CHECK("nobody waits for the driver", 0);
 }
 
-/** Bytes that come while another processor holds the big lock: a key reaches
- * the decoder at once, and the bytes of a reconnect are kept, and taken in
- * order by the timer once the lock is free. */
+/** The processor a row has move the driver on takes the bytes kept at `ticks`
+ * and ends; return the bytes it wrote. */
+static int mover_ends(uint32_t ticks)
+{
+    int before = n_data_writes;
+
+    model_status = 0;
+    kernel_ticks = ticks;
+    kbd.moving = 0;
+    kbd_apart(0);
+    return n_data_writes - before;
+}
+
+/** Bytes that come while another processor moves the driver on: they are kept,
+ * and taken in order before that one ends. */
 static void lock_rows(void)
 {
     uint32_t t = T(4010);
@@ -1087,31 +1102,26 @@ static void lock_rows(void)
     a = attaches;
     d = detaches;
     keys = 0;
-    lock_elsewhere(1);
-    CHECK("a key waits for no holder of the big lock",
+    CHECK("a key goes to the decoder",
           answer_at(t, 0x1E) == 0 && keys == 1 && last_key == 0x1E && !kbd.apart);
-    CHECK("a BAT is kept for the lock's holder, writing nothing",
+    kbd.moving = 1;
+    CHECK("a BAT is left to the processor that moves the driver on",
           answer_at(t, 0xAA) == 0 && kbd.apart && kbd.due);
     CHECK("and so is a key after it", answer_at(t, 0x30) == 0 && keys == 1 && n_kept == 1);
-    lock_elsewhere(0);
-    CHECK("the timer starts the reconnect and drops the key",
-          tick_at(t + 1) == 1 && last_write() == 0xF2 && keys == 1 && n_kept == 0);
-    lock_elsewhere(1);
+    CHECK("which starts the reconnect and drops the key",
+          mover_ends(t + 1) == 1 && last_write() == 0xF2 && keys == 1 && n_kept == 0);
+    kbd.moving = 1;
     CHECK("the answers are kept too", answers_at(t + 2, id, 3) == 0 && n_kept == 3);
-    lock_elsewhere(0);
-    CHECK("and taken in order", tick_at(t + 3) == 1 && last_write() == 0xF5);
+    CHECK("and taken in order", mover_ends(t + 3) == 1 && last_write() == 0xF5);
     CHECK("RESET_DIS's ACK writes ENABLE", answer_at(t + 4, 0xFA) == 1 && last_write() == 0xF4);
-    lock_elsewhere(1);
+    kbd.moving = 1;
     CHECK("ENABLE's ACK and the keys after it are kept",
           answer_at(t + 5, 0xFA) == 0 && answer_at(t + 5, 0x1E) == 0 &&
               answer_at(t + 5, 0x9E) == 0 && keys == 1);
-    lock_elsewhere(0);
-    (void)tick_at(t + 6);
+    (void)mover_ends(t + 6);
     CHECK("the ACK ends the reconnect and the keys are the decoder's",
           keys == 3 && last_key == 0x9E && !kbd.apart && attaches == a && detaches == d);
-    lock_elsewhere(1);
-    CHECK("whose next key waits for nobody", answer_at(t + 7, 0x1E) == 0 && keys == 4);
-    lock_elsewhere(0);
+    CHECK("whose next key is at once", answer_at(t + 7, 0x1E) == 0 && keys == 4);
     (void)tick_at(t + 7 + GAP);
     (void)answer_at(t + 8 + GAP, 0xFA);
     (void)answer_at(t + 9 + GAP, 0xFA);
@@ -1123,15 +1133,14 @@ static void room_rows(void)
 {
     int i;
 
-    lock_elsewhere(1);
+    kbd.moving = 1;
     (void)answer_at(T(4200), 0xAA);
     for (i = 0; i < KEPT_BYTES + 4; i++) {
         (void)answer_at(T(4200), 0x1E);
     }
     CHECK("the bytes past the room are dropped", n_kept == KEPT_BYTES);
-    lock_elsewhere(0);
     CHECK("and the reconnect goes on",
-          tick_at(T(4201)) == 1 && last_write() == 0xF2 && probe_answered(T(4202)));
+          mover_ends(T(4201)) == 1 && last_write() == 0xF2 && probe_answered(T(4202)));
 }
 
 int main(void)
