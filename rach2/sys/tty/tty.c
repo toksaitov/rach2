@@ -1079,8 +1079,11 @@ static void console_sink(void *ctx, unsigned char c);
 static void console_answer(struct tty *t)
 {
     char buf[K_ANSWER_MAX];
+    unsigned int n = k_take_answer(buf, sizeof(buf));
 
-    tty_input_bytes(t, buf, k_take_answer(buf, sizeof(buf)));
+    if (n != 0) {
+        tty_input_bytes(t, buf, n);
+    }
 }
 
 /** Whether `t`'s sink has room for one byte of output at its largest: two
