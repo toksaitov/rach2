@@ -9,6 +9,7 @@
 
 #define WLAN_MAX_RADIOS NETDEV_CARDS
 #define WLAN_ETH_P_PAE  0x888e
+#define WLAN_SOFT_UNSET 2u /* no soft block read or asked for yet */
 
 struct wlan_request;
 
@@ -30,7 +31,10 @@ struct wlan {
      * queues the other. `resume` restarts the radio when the block lifts. */
     struct rfkill *rfkill;
     struct wlan_work rfkill_work[2];
-    unsigned soft_blocked, resume;
+    /* the switch's soft block, a word `rfkill_ops.set_block` stores, or
+     * WLAN_SOFT_UNSET until the registration has read it */
+    volatile uint32_t soft_blocked;
+    unsigned resume;
     volatile unsigned hw_blocked;
     /* The interface's requests to go down in flight, each on the stack of
      * its caller, who waits for the worker. Removal runs those the worker

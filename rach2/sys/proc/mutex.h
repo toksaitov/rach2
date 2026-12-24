@@ -83,8 +83,10 @@ struct rwsem {
 
 /* Each init site of a mutex or a rwsem is a class of the lock-order
  * checker, named `name`, as Linux's `mutex_init` macro makes one
- * (include/linux/mutex.h). */
+ * (include/linux/mutex.h). A mutex of the kernel's image is initialised with
+ * MUTEX_INIT_NAMED, as Linux's DEFINE_MUTEX, and is a class of its own. */
 #ifdef RACH2_LOCKDEP
+#define MUTEX_INIT_NAMED(name) {0, -1, 0, {0}, LOCKDEP_MAP_STATIC(name)}
 #define mutex_init(m, name)                       \
     do {                                          \
         static struct lockdep_key mutex_key_;     \
@@ -96,8 +98,9 @@ struct rwsem {
         rwsem_init_key((s), (name), &rwsem_key_); \
     } while (0)
 #else
-#define mutex_init(m, name) mutex_init_key((m), (name), 0)
-#define rwsem_init(s, name) rwsem_init_key((s), (name), 0)
+#define MUTEX_INIT_NAMED(name) {0, -1, 0, {0}}
+#define mutex_init(m, name)    mutex_init_key((m), (name), 0)
+#define rwsem_init(s, name)    rwsem_init_key((s), (name), 0)
 #endif
 
 /** Make `m` a free mutex of the checker's class `key`, named `name`;
