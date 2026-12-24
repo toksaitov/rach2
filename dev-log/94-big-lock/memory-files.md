@@ -163,7 +163,7 @@ Not checked:
 
 ## The KRFFS root
 
-Item 3 of the task is not done. An installed system has ext2 as its root, and a start of Chromium opens no file of KRFFS, so its holds cost a desktop nothing. Its nodes also do not stay in place: a change of the tree moves them in a ring, and whoever moves one finds its holders by a walk of every descriptor table, under the big lock and the namespace lock. A lock in each node would have to move with it. So it belongs to the step that takes up KRFFS, FAT and exFAT together, 94-9.9. A call there takes the lock 1 to 5 times now, as before, and `mknod` once more than it did, since it walks without the lock first.
+Item 3 of the task was not done here. It is done since, with step 94-9.9 ([krffs.md](krffs.md)). It was left because an installed system has ext2 as its root, and a start of Chromium opens no file of KRFFS, so its holds cost a desktop nothing. Its nodes also did not stay in place: a change of the tree moved them in a ring, and whoever moved one found its holders by a walk of every descriptor table, under the big lock and the namespace lock, so a lock in each node would have had to move with it. A call there took the lock 1 to 5 times then, as before, and `mknod` once more than it did, since it walked without the lock first.
 
 ## Differences from Linux, for later
 
