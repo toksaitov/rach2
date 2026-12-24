@@ -756,7 +756,7 @@ static int32_t fb_get_info(const fd_entry_t *e, uintptr_t arg)
     return 0;
 }
 
-/** Put the screen of the owner `e` in `mode`, mode 13h or the native one,
+/** Put the screen of the owner on top in `mode`, mode 13h or the native one,
  * unless it is in it: 1 when it changed, 0, or -ENODEV for a native mode the
  * screen cannot have. The caller holds `fb_lock`. */
 static int32_t fb_change_mode(gfx_mode_t mode)
