@@ -57,7 +57,7 @@ For a new chain the checker first looks for the new class among the held locks: 
 
 ### Interrupts
 
-A class gets `LD_USED_IRQ` when taken in an interrupt and `LD_ON_IRQ` when held with interrupts on, either at its take or when `kirq_restore` turns interrupts on under it (`mark_held_locks`, lockdep.c:4344). A class with both is reported. When a class gains `LD_USED_IRQ`, the checker searches the orders from it for a class held with interrupts on, and when it gains `LD_ON_IRQ`, the orders to it for a class used in interrupts (`mark_lock_irq`, lockdep.c:4024). When a new order is added, the checker searches backward from the held class for one used in interrupts and forward from the new class for one held with interrupts on, and reports the pair (`check_usage_backwards` and `check_usage_forwards`, lockdep.c:3966-4021).
+A class gets `LD_USED_IRQ` when taken in an interrupt, but not by a try, which never waits (`mark_usage`, lockdep.c:4646 of 6.18), and `LD_ON_IRQ` when held with interrupts on, either at its take or when `kirq_restore` turns interrupts on under it (`mark_held_locks`, lockdep.c:4344). A class with both is reported. When a class gains `LD_USED_IRQ`, the checker searches the orders from it for a class held with interrupts on, and when it gains `LD_ON_IRQ`, the orders to it for a class used in interrupts (`mark_lock_irq`, lockdep.c:4024). When a new order is added, the checker searches backward from the held class for one used in interrupts and forward from the new class for one held with interrupts on, and reports the pair (`check_usage_backwards` and `check_usage_forwards`, lockdep.c:3966-4021).
 
 ### Storage and reentry
 

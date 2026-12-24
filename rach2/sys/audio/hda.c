@@ -231,9 +231,9 @@ static uint32_t ring_write(const uint8_t *data, uint32_t count)
  * The stream mutex is held by khda for each service and by every operation
  * of hda_driver that changes the device, which are called in process
  * context with no spinlock held, as Linux's PCM operations hold the
- * runtime's buffer_mutex (sound/core/pcm_native.c:715 of 6.12): so the
- * service runs without the big lock and no operation runs in the middle of
- * it (hda_service_thread). It is the lock order's row 8.
+ * runtime's buffer_mutex (sound/core/pcm_native.c:715 of 6.12), so that no
+ * operation runs in the middle of the service (hda_service_thread). It is
+ * the lock order's row 8.
  */
 static struct spinlock stream_lock = SPINLOCK_INIT_NAMED("hda_stream");
 static struct mutex stream_mutex;
@@ -357,13 +357,12 @@ static volatile uint32_t missed_revolutions = 0;
  * polls the jacks from a delayed work and sends the beep's verbs from a work
  * (sound/pci/hda/hda_codec.c:645-659, sound/pci/hda/hda_beep.c:45-51 and
  * 118 of 6.12.115). `service_wanted` holds the HDA_SERVE_ bits asked for
- * since the thread last took them, under the stream lock. The interrupt
- * runs without the big lock, and the thread drops it at its start and
- * serves under the stream mutex; the timer asks without the big lock.
- * service_thread is NULL until the first program has its pid, and always in
- * the host test, where hda_test_threaded stands for it; until then, and
- * while the scheduler is off, the service runs where it is asked for, under
- * the big lock, which the interrupt tries for (hda_service_inline).
+ * since the thread last took them, under the stream lock. The thread serves
+ * under the stream mutex. service_thread is NULL until the first program has
+ * its pid, for good when the boot had no memory for the thread, and always
+ * in the host test, where hda_test_threaded stands for it; while it is, and
+ * while the scheduler is off, the service runs where it is asked for, when
+ * a try takes the stream mutex (hda_service_inline).
  */
 #define HDA_SERVE_CAPTURE   1u
 #define HDA_SERVE_PLAY      2u
@@ -2503,7 +2502,7 @@ static bool hda_irq_early(uint32_t pos, uint32_t period, uint32_t since_us, uint
  * period its boundary begins (hda_irq_early), or to take the boundary
  * behind the position as passed. The service's end puts the driver's timer
  * off to where the next interrupt will be late (hda_serve). While khda does
- * not run, the service runs here under the big lock, when a try takes it
+ * not run, the service runs here, when a try takes the stream mutex
  * (hda_service_inline).
  */
 static void hda_irq_handler(isr_params_t *params)
@@ -4364,23 +4363,19 @@ static bool hda_service_ask(uint32_t wanted)
 }
 
 /** Run the services `wanted` asks for here, while the service's thread
- * does not run them, under the big lock: from the timer or the interrupt,
- * which try for it and, when another processor holds it or an operation is
- * under way (hda_op_begin), leave the marks they set to a later run of the
- * timer. */
+ * does not run them, under the stream mutex: from the timer or the
+ * interrupt, which cannot wait and so try for it, and leave the marks they
+ * set to a later run of the timer when an operation or another service has
+ * it. */
 static void hda_service_inline(uint32_t wanted)
 {
 #ifndef RACH2_HOSTTEST
-    if (!bkl_try_enter()) {
+    if (!mutex_trylock(&stream_mutex)) {
         hda_timer_start();
         return;
     }
-    if (stream_mutex.owner) {
-        hda_timer_start();
-    } else {
-        hda_serve(wanted);
-    }
-    bkl_exit();
+    hda_serve(wanted);
+    mutex_unlock(&stream_mutex);
 #else
     hda_serve(wanted);
 #endif
@@ -4904,9 +4899,9 @@ static uint32_t hda_capture_convert(const audio_stream_t *s, const uint8_t *src)
  * position, cap_next and the counts, and around `period`; each period's
  * conversion and `transfer` run outside them, with interrupts as the caller
  * has them, as hda_service_stream says. Nothing changes the stream while
- * they run: the stream operations wait for the stream mutex that khda
- * holds, or, while khda does not run, for the big lock that the interrupt
- * or the timer holds (hda_op_begin).
+ * they run: the stream operations wait for the stream mutex, which khda
+ * holds or, while khda does not run, the interrupt or the timer
+ * (hda_service_inline).
  */
 static void hda_service_capture(void)
 {
@@ -5943,173 +5938,139 @@ static uint32_t hda_stream_delay(audio_stream_t *s)
  * leaves its verbs to khda (hda_beep).
  */
 
-/**
- * Take the stream mutex for an operation of hda_driver. While khda does not
- * run, which is so for good once khda was refused at the boot or a shutdown
- * has turned the scheduler off, the big lock comes before it, since the
- * timer and the interrupt then run the service under that one
- * (hda_service_inline). A scheduler turned off after the look here is seen
- * by the service, which finds the mutex held: each side's store is before its
- * look, with the mutex's locked instruction or the stream lock's between.
- * Returns whether the big lock was taken, for hda_op_end.
- */
-static int hda_op_begin(void)
-{
-    mutex_lock(&stream_mutex);
-#ifndef RACH2_HOSTTEST
-    if (!hda_service_threaded()) {
-        mutex_unlock(&stream_mutex);
-        bkl_enter();
-        mutex_lock(&stream_mutex);
-        return 1;
-    }
-#endif
-    return 0;
-}
-
-/** Give back what hda_op_begin took, `big` its answer. */
-static void hda_op_end(int big)
-{
-    mutex_unlock(&stream_mutex);
-#ifndef RACH2_HOSTTEST
-    if (big)
-        bkl_exit();
-#else
-    (void)big;
-#endif
-}
-
 /** hda_shutdown under the stream mutex. */
 static void hda_m_shutdown(void)
 {
-    int big = hda_op_begin();
-
+    mutex_lock(&stream_mutex);
     hda_shutdown();
-    hda_op_end(big);
+    mutex_unlock(&stream_mutex);
 }
 
 /** hda_start under the stream mutex. */
 static int hda_m_start(uint32_t sample_rate, audio_format_t format, int channels)
 {
-    int rc, big = hda_op_begin();
+    int rc;
 
+    mutex_lock(&stream_mutex);
     rc = hda_start(sample_rate, format, channels);
-    hda_op_end(big);
+    mutex_unlock(&stream_mutex);
     return rc;
 }
 
 /** hda_stop under the stream mutex. */
 static void hda_m_stop(void)
 {
-    int big = hda_op_begin();
-
+    mutex_lock(&stream_mutex);
     hda_stop();
-    hda_op_end(big);
+    mutex_unlock(&stream_mutex);
 }
 
 /** hda_set_callback under the stream mutex. */
 static void hda_m_set_callback(audio_callback_t fn)
 {
-    int big = hda_op_begin();
-
+    mutex_lock(&stream_mutex);
     hda_set_callback(fn);
-    hda_op_end(big);
+    mutex_unlock(&stream_mutex);
 }
 
 /** hda_write under the stream mutex. */
 static int hda_m_write(const uint8_t *buffer, size_t size)
 {
-    int rc, big = hda_op_begin();
+    int rc;
 
+    mutex_lock(&stream_mutex);
     rc = hda_write(buffer, size);
-    hda_op_end(big);
+    mutex_unlock(&stream_mutex);
     return rc;
 }
 
 /** hda_set_volume under the stream mutex. */
 static void hda_m_set_volume(int volume)
 {
-    int big = hda_op_begin();
-
+    mutex_lock(&stream_mutex);
     hda_set_volume(volume);
-    hda_op_end(big);
+    mutex_unlock(&stream_mutex);
 }
 
 /** hda_stream_open under the stream mutex. */
 static int hda_m_stream_open(audio_stream_t *s)
 {
-    int rc, big = hda_op_begin();
+    int rc;
 
+    mutex_lock(&stream_mutex);
     rc = hda_stream_open(s);
-    hda_op_end(big);
+    mutex_unlock(&stream_mutex);
     return rc;
 }
 
 /** hda_stream_setup under the stream mutex. */
 static int hda_m_stream_setup(audio_stream_t *s)
 {
-    int rc, big = hda_op_begin();
+    int rc;
 
+    mutex_lock(&stream_mutex);
     rc = hda_stream_setup(s);
-    hda_op_end(big);
+    mutex_unlock(&stream_mutex);
     return rc;
 }
 
 /** hda_stream_start under the stream mutex. */
 static int hda_m_stream_start(audio_stream_t *s)
 {
-    int rc, big = hda_op_begin();
+    int rc;
 
+    mutex_lock(&stream_mutex);
     rc = hda_stream_start(s);
-    hda_op_end(big);
+    mutex_unlock(&stream_mutex);
     return rc;
 }
 
 /** hda_stream_stop under the stream mutex. */
 static void hda_m_stream_stop(audio_stream_t *s)
 {
-    int big = hda_op_begin();
-
+    mutex_lock(&stream_mutex);
     hda_stream_stop(s);
-    hda_op_end(big);
+    mutex_unlock(&stream_mutex);
 }
 
 /** hda_stream_close under the stream mutex. */
 static void hda_m_stream_close(audio_stream_t *s)
 {
-    int big = hda_op_begin();
-
+    mutex_lock(&stream_mutex);
     hda_stream_close(s);
-    hda_op_end(big);
+    mutex_unlock(&stream_mutex);
 }
 
 /** hda_input_select under the stream mutex. */
 static int hda_m_input_select(int source)
 {
-    int rc, big = hda_op_begin();
+    int rc;
 
+    mutex_lock(&stream_mutex);
     rc = hda_input_select(source);
-    hda_op_end(big);
+    mutex_unlock(&stream_mutex);
     return rc;
 }
 
 /** hda_input_level under the stream mutex. */
 static int hda_m_input_level(int ctl, int source, int level)
 {
-    int rc, big = hda_op_begin();
+    int rc;
 
+    mutex_lock(&stream_mutex);
     rc = hda_input_level(ctl, source, level);
-    hda_op_end(big);
+    mutex_unlock(&stream_mutex);
     return rc;
 }
 
 /** hda_beep_level under the stream mutex. */
 static int hda_m_beep_level(int level)
 {
-    int rc, big = hda_op_begin();
+    int rc;
 
+    mutex_lock(&stream_mutex);
     rc = hda_beep_level(level);
-    hda_op_end(big);
+    mutex_unlock(&stream_mutex);
     return rc;
 }
 
