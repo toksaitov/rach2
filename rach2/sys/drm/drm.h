@@ -572,7 +572,10 @@ struct drm_gem_object_funcs {
  * object, not the other way. `import` is the dma-buf it was made from,
  * held. `resv` is its implicit fences, or its import's. `no_export` is set
  * by a driver whose object PRIME may not export, which then answers
- * EINVAL, as Linux's i915 refuses its userptr objects.
+ * EINVAL, as Linux's i915 refuses its userptr objects. `spaces` is the list
+ * of the address spaces that may map the object, for the mappings whose
+ * operations name `drm_gem_object_spaces`, so that `drm_gem_object_zap`
+ * walks those alone; i915's objects keep one of their own.
  */
 struct drm_gem_object {
     volatile uint32_t refs; /* changed atomically (drm_gem.c) */
@@ -591,6 +594,7 @@ struct drm_gem_object {
     uint8_t no_export;
     struct drm_gem_object *dev_next;  /* the device's objects, under `object_lock` */
     struct drm_gem_object *mmap_next; /* those with an offset, by offset, under `object_lock` */
+    struct vm_spaces spaces;
 };
 
 /* Linux 6.12's mmap space of a device's buffer objects, in pages. The
@@ -608,6 +612,9 @@ struct drm_gem_object {
  * device, and its own reservation. */
 void drm_gem_object_init(struct drm_device *dev, struct drm_gem_object *obj, uint64_t size,
                          const struct drm_gem_object_funcs *funcs);
+/** The `spaces` of a mapping of the object `obj` (`struct vm_device_ops`):
+ * the object's own list. */
+struct vm_spaces *drm_gem_object_spaces(void *obj);
 /** Take a reference to `obj`, which the caller holds one to; NULL is
  * allowed. Any context. */
 void drm_gem_object_get(struct drm_gem_object *obj);
@@ -2305,7 +2312,7 @@ void drm_dev_unplug(struct drm_device *dev);
  * helper's import does, so that the next touch of one asks for its page
  * again. i915 maps an import under its mmap-offset records, which this
  * does not reach. It may sleep for a space's regions' lock
- * (`paging_zap_device`), so the caller holds `obj`. */
+ * (`paging_zap_spaces`), so the caller holds `obj`. */
 void drm_gem_object_zap(struct drm_gem_object *obj);
 /** Take and drop a reference to a device. */
 void drm_dev_get(struct drm_device *dev);
