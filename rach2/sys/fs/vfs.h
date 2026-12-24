@@ -1793,6 +1793,13 @@ void vfs_ns_lock(struct vfs_mount *mnt);
  * next waiter in. */
 void vfs_ns_unlock(struct vfs_mount *mnt);
 
+/** Take the namespace lock of `mnt` to keep it until the machine stops, for a
+ * shutdown, waiting for it until the tick `until`, not 0: 0 with the lock kept,
+ * which nobody has again, or -EBUSY. The lock checker is told that it was given
+ * back, since the locks a stopping machine takes under it say nothing of
+ * their order elsewhere. */
+int vfs_ns_keep_until(struct vfs_mount *mnt, uint64_t until);
+
 /** Whether a program serves the file system of `mnt`, as FUSE's: a call of its
  * type may wait for ever, and only for SIGKILL, so no lock that others need is
  * held across one. */

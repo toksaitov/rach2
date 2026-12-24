@@ -29,6 +29,12 @@
 
 extern void exit(int status);
 
+/** The ticks since the start: none, since no row waits by one. */
+uint64_t tick_count(void)
+{
+    return 0;
+}
+
 static struct vfs_mount *mount_table[2];
 static struct vfs_mount **mounts = mount_table;
 static int mount_slots = 1;
