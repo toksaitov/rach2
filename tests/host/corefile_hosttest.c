@@ -1434,13 +1434,6 @@ void socket_close(struct socket *sock)
     (void)sock;
 }
 
-/** No row's descriptor is a socket: 0. */
-int fd_net_unlocked(const fd_entry_t *e)
-{
-    (void)e;
-    return 0;
-}
-
 /** No process of a row is in the background: 0. */
 int tty_is_background(struct tty *t, int sid, int pgid, uint64_t serial)
 {

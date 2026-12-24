@@ -260,18 +260,6 @@ void *kzalloc(size_t size)
     return calloc(1, size);
 }
 
-/** The host's malloc. */
-void *kmalloc(size_t size)
-{
-    return malloc(size);
-}
-
-/** The fixture never enables the trace. */
-int64_t rtc_monotonic_ns(void)
-{
-    return 0;
-}
-
 /** The host's free. */
 void kfree(void *p)
 {
@@ -344,62 +332,12 @@ void k_udelay(uint32_t usec)
     waited_us += usec;
 }
 
-/* The cycle counter, which only the profiler's row moves. */
-static uint64_t cycles_now;
-
-/** `cycles_now`: the other rows do not measure a lock's hold or wait. */
-uint64_t arch_cycles(void)
-{
-    return cycles_now;
-}
-
 /** Zero: no hypervisor here flushes a preempted processor's TLB. */
 int arch_cpu_tlb_deferred(int cpu)
 {
     (void)cpu;
     return 0;
 }
-
-/** Zero: this model calibrates no invariant counter. */
-uint64_t timer_cycles_us(uint64_t cycles)
-{
-    (void)cycles;
-    return 0;
-}
-
-/** Zero: with no calibrated counter, no span of cycles is timed. */
-int timer_cycles_agree(void)
-{
-    return 0;
-}
-
-/** Zero: no hypervisor here takes time from a processor. */
-uint64_t arch_cpu_steal_ns(int cpu)
-{
-    (void)cpu;
-    return 0;
-}
-
-/** 0: no performance counter runs in the model. */
-int platform_pmu_cycles(uint64_t *cycles, uint32_t *epoch)
-{
-    *cycles = 0;
-    *epoch = 0;
-    return 0;
-}
-
-/** `n` over `d`, with the remainder in `*rem` when asked for. */
-uint64_t tick_div64(uint64_t n, uint64_t d, uint64_t *rem)
-{
-    if (rem) {
-        *rem = n % d;
-    }
-    return n / d;
-}
-
-/** Nothing: the model has no other thread to give way to. */
-void sched_give_way(void)
-{}
 
 /** Nothing: no row reads the log. */
 void klog(int level, const char *subsystem, const char *format, ...)
@@ -461,18 +399,6 @@ void arch_relax(void)
     relax_turns = 0;
 }
 
-/** Turn the modelled interrupts off. */
-void arch_irq_disable(void)
-{
-    irqs_off = 1;
-}
-
-/** Turn them on. */
-void arch_irq_enable(void)
-{
-    irqs_off = 0;
-}
-
 /** Compare and exchange `*p` on the host's one thread; the old value. */
 unsigned int arch_atomic_cmpxchg(volatile unsigned int *p, unsigned int old, unsigned int value)
 {
@@ -518,21 +444,6 @@ uint32_t kirq_save(void)
 void kirq_restore(uint32_t flags)
 {
     irqs_off = flags;
-}
-
-/** Whether the model's interrupts are on. */
-int kirq_enabled(void)
-{
-    return !irqs_off;
-}
-
-/* Whether the caller stands for an interrupt's handler. */
-static int handling;
-
-/** What the row says (`handling`). */
-int in_interrupt(void)
-{
-    return handling;
 }
 
 /* ---- the rows ---- */
@@ -664,18 +575,6 @@ static void row_call(void)
     cpu_table[2].online = 0;
 }
 
-/** Take `lock`: one thread, so nothing waits. */
-void spin_lock(struct spinlock *lock)
-{
-    lock->locked = 1;
-}
-
-/** Give `lock` back. */
-void spin_unlock(struct spinlock *lock)
-{
-    lock->locked = 0;
-}
-
 /** Take `lock` with interrupts off: one thread, so nothing waits. */
 uint32_t spin_lock_irqsave(struct spinlock *lock)
 {
@@ -688,13 +587,6 @@ void spin_unlock_irqrestore(struct spinlock *lock, uint32_t flags)
 {
     lock->locked = 0;
     kirq_restore(flags);
-}
-
-/** Copy `n` bytes from `src`: the test's user memory is its own. */
-int copy_from_user(void *dst, const void __user *src, size_t n)
-{
-    memcpy(dst, (const void *)src, n);
-    return 0;
 }
 
 /** Run every row; 0 when each passes, 1 otherwise. */

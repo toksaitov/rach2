@@ -142,12 +142,6 @@ int arch_spin_virt(void)
     return 0;
 }
 
-/** No thread here holds the big lock. */
-int smp_serialized(void)
-{
-    return 0;
-}
-
 /** Fail the run: no row makes the checker panic. */
 void k_panic(const char *str)
 {
