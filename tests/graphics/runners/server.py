@@ -16,7 +16,7 @@ sched_getscheduler, `cpus` mapping each processor's number to its [busy ms,
 idle ms] from /proc/stat, busy being all but idle and iowait, and `snap`
 the monotonic seconds at the snapshot's start and end; the page waits for
 the reply, so the snapshot falls outside what it times.
-A round mark also gets Rach2's cumulative bkl/calls text and the read's
+A round mark also gets Rach2's cumulative counts of calls and the read's
 monotonic start and end in nanoseconds. The calls snapshot is last at a
 round's start and first at its end to exclude the thread walks. If
 PROBE_CALLS_SOCKET is set, read a fresh copy from that Unix socket.
@@ -112,7 +112,7 @@ def round_calls(event):
                 with client.makefile(encoding="ascii") as f:
                     event["calls"] = f.read()
         else:
-            with open("/sys/kernel/debug/bkl/calls", encoding="ascii") as f:
+            with open("/sys/kernel/debug/calls", encoding="ascii") as f:
                 event["calls"] = f.read()
     except OSError as e:
         event["calls_error"] = str(e)

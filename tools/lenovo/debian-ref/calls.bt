@@ -2,7 +2,7 @@
 // with its count and its time from entry to exit, and the samples of its
 // threads at 999 Hz by kernel function and caller, an empty stack for user
 // mode; printed when bpftrace ends on SIGINT. 80-41's reference beside
-// Rach2's debugfs bkl/calls and bkl/profile.
+// Rach2's calls and profile in debugfs.
 tracepoint:raw_syscalls:sys_enter /pid == $1/
 {
 	@start[tid] = nsecs;

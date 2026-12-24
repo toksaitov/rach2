@@ -23,10 +23,10 @@ and the activation, and end at the end; the processor time of the whole
 machine in the kernel and in programs, and its idle time, from /proc/stat; the
 disk's flushes, writes and reads from QEMU's counters; and the host's load
 meanwhile, with the share of the time the host's disk that holds DIR was busy
-and its flushes a second, from /proc/diskstats. With -p on Rach2 it also has the kernel profile every tick in
-kernel mode, debugfs's bkl/profile, and count the big lock's holds,
-bkl/calls, from one boundary of the intervals to the next, and keeps both in
-DIR/profile.N, N the interval's number.
+and its flushes a second, from /proc/diskstats. With -p on Rach2 it also has
+the kernel profile every tick in kernel mode and count its calls, debugfs's
+profile and calls, from one boundary of the intervals to the next, and keeps
+both in DIR/profile.N, N the interval's number.
 
 The status is 0 when the switch ended with GNOME Mines, 1 otherwise and 2 for
 a wrong usage.
@@ -52,7 +52,7 @@ LINE = ("rach2.rootimage=%s,5:/nixos/root.ext2 rach2.root=%s,3 rach2.rootfstype=
         "rach2.boot=%s,1 rach2.slot=candidate rach2.desktop=xfce" % ((DISK_ID,) * 3))
 # Seconds the machine rests after its start, for what the boot left to end.
 REST = 30
-DEBUG = "/sys/kernel/debug/bkl"
+DEBUG = "/sys/kernel/debug"
 # The boundaries of the intervals, after the start, in order.
 MARKS = ("plan", "path", "after", "activate")
 
@@ -173,16 +173,13 @@ def disk(machine):
 
 def guest(machine):
     """The guest's uptime and its processors' time from /proc/stat, in
-    seconds, and the big lock's wait where the kernel counts it."""
+    seconds."""
     text = machine.ssh("cat /proc/uptime /proc/stat")
     lines = text.splitlines()
     numbers = [float(n) for n in lines[1].split()[1:]]
     names = ("user", "nice", "system", "idle", "iowait", "irq", "softirq", "steal")
     figures = {"uptime": float(lines[0].split()[0])}
     figures.update({name: numbers[i] / 100 for i, name in enumerate(names)})
-    for line in lines:
-        if line.startswith("bkl_wait_us "):
-            figures["bkl_wait"] = int(line.split()[1]) / 1e6
     return figures
 
 

@@ -23,7 +23,7 @@
 extern char **environ;
 
 #define CPUS               64
-#define FIELDS             8
+#define FIELDS             5
 #define FUTEX_WAIT_PRIVATE 128
 #define PERIOD_NS          5000000L
 
@@ -218,9 +218,8 @@ static struct trace trace_read(void)
     while (fgets(line, sizeof(line), f)) {
         if (sscanf(line, "TimedWakeCount: %u", &t.count) == 1)
             count_seen = 1;
-        if (sscanf(line, "TimedWakeLast: %llu %llu %llu %llu %llu %llu %llu %llu", &t.part[0],
-                   &t.part[1], &t.part[2], &t.part[3], &t.part[4], &t.part[5], &t.part[6],
-                   &t.part[7]) == FIELDS)
+        if (sscanf(line, "TimedWakeLast: %llu %llu %llu %llu %llu", &t.part[0], &t.part[1],
+                   &t.part[2], &t.part[3], &t.part[4]) == FIELDS)
             last_seen = 1;
     }
     if (ferror(f)) {
@@ -234,26 +233,6 @@ static struct trace trace_read(void)
     }
     t.present = count_seen;
     return t;
-}
-
-/** Print the kernel's lock counters at a load boundary, when present.
- * Linux has none of these lines; its measured workload is unchanged. */
-static void lock_stats(const char *where)
-{
-    FILE *f = fopen("/proc/stat", "r");
-    char line[512];
-
-    if (!f)
-        fail("open stat");
-    while (fgets(line, sizeof(line), f)) {
-        if (!strncmp(line, "bkl_", 4))
-            printf("wakelat: lock: %s %s", where, line);
-    }
-    if (ferror(f)) {
-        fclose(f);
-        fail("read stat");
-    }
-    fclose(f);
 }
 
 /** Wait once through the selected interface; return 0 only for its timeout.
@@ -337,9 +316,7 @@ static void measure(int method, int rounds, int load)
         samples[i].late = end - due;
         samples[i].trace = trace_read();
         if (samples[i].trace.present && samples[i].trace.count != previous.count) {
-            if (samples[i].trace.count - previous.count != 1 ||
-                samples[i].trace.part[6] > samples[i].trace.part[3] ||
-                samples[i].trace.part[7] > samples[i].trace.part[4]) {
+            if (samples[i].trace.count - previous.count != 1) {
                 errno = EINVAL;
                 fail("timed wake accounting");
             }
@@ -446,9 +423,7 @@ int main(int argc, char **argv)
         fail("prepare samples and descriptors");
     printf("wakelat: start: cpus=%d sleeper=%d rounds=%d load=%d period_ns=%ld\n", ncpu, cpu,
            rounds, load, PERIOD_NS);
-    printf("wakelat: columns_us: irq timer_bkl timer_work queue return blocked "
-           "queue_bkl return_bkl\n");
-    lock_stats("before");
+    printf("wakelat: columns_us: irq timer_work queue return blocked\n");
     load_start(&allowed, load);
     if (__atomic_load_n(&worker_error, __ATOMIC_ACQUIRE)) {
         errno = __atomic_load_n(&worker_error, __ATOMIC_ACQUIRE);
@@ -459,14 +434,12 @@ int main(int argc, char **argv)
     report_held();
     for (i = 0; i < 6; i++) {
         measure(i, rounds, load);
-        lock_stats(methods[i]);
         report_held();
     }
     for (i = 0; i < worker_count; i++)
         printf("wakelat: worker: cpu=%d calls=%d rounds=%lu\n", workers[i].cpu, workers[i].calls,
                __atomic_load_n(&workers[i].rounds, __ATOMIC_ACQUIRE));
     cleanup();
-    lock_stats("after");
     report_held();
     report_end();
     puts("WAKELAT OK");

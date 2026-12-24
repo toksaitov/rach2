@@ -263,7 +263,7 @@
     },
     {
       "case_id": "machine.video.firefox-h264-720p",
-      "behavior": "Firefox ESR plays the 10 s H.264 clip at 720p, muted and fullscreen under a headless Weston, once to warm up and three times counted, each to its end with no media error, showing at least the frames the Debian reference guest showed, and with the decoder Debian's Firefox chose; its dropped frames are printed beside Debian's and not judged, since tests/graphics/runners/video.limits names the clip while futex, page faults and the timer tick take the big kernel lock",
+      "behavior": "Firefox ESR plays the 10 s H.264 clip at 720p, muted and fullscreen under a headless Weston, once to warm up and three times counted, each to its end with no media error, showing at least the frames the Debian reference guest showed, and with the decoder Debian's Firefox chose; its dropped frames are printed beside Debian's and not judged, since tests/graphics/runners/video.limits names the clip until a run without the big kernel lock measures its drops again",
       "units": ["tests/graphics/runners/video.sh", "tests/graphics/runners/video.html", "tests/graphics/runners/judge.py", "Firefox ESR"],
       "domain": "machine",
       "architectures": ["x86_64"],
@@ -306,7 +306,7 @@
     },
     {
       "case_id": "machine.video.firefox-h264-1080p",
-      "behavior": "Firefox ESR plays the 10 s H.264 clip at 1080p, muted and fullscreen under a headless Weston, once to warm up and three times counted, each to its end with no media error, showing at least the frames the Debian reference guest showed, and with the decoder Debian's Firefox chose; its dropped frames are printed beside Debian's and not judged, since tests/graphics/runners/video.limits names the clip while futex, page faults and the timer tick take the big kernel lock",
+      "behavior": "Firefox ESR plays the 10 s H.264 clip at 1080p, muted and fullscreen under a headless Weston, once to warm up and three times counted, each to its end with no media error, showing at least the frames the Debian reference guest showed, and with the decoder Debian's Firefox chose; its dropped frames are printed beside Debian's and not judged, since tests/graphics/runners/video.limits names the clip until a run without the big kernel lock measures its drops again",
       "units": ["tests/graphics/runners/video.sh", "tests/graphics/runners/video.html", "tests/graphics/runners/judge.py", "Firefox ESR"],
       "domain": "machine",
       "architectures": ["x86_64"],
@@ -349,7 +349,7 @@
     },
     {
       "case_id": "machine.video.firefox-vp9-720p",
-      "behavior": "Firefox ESR plays the 10 s VP9 clip at 720p, muted and fullscreen under a headless Weston, once to warm up and three times counted, each to its end with no media error, showing at least the frames the Debian reference guest showed, and with the decoder Debian's Firefox chose; its dropped frames are printed beside Debian's and not judged, since tests/graphics/runners/video.limits names the clip while futex, page faults and the timer tick take the big kernel lock",
+      "behavior": "Firefox ESR plays the 10 s VP9 clip at 720p, muted and fullscreen under a headless Weston, once to warm up and three times counted, each to its end with no media error, showing at least the frames the Debian reference guest showed, and with the decoder Debian's Firefox chose; its dropped frames are printed beside Debian's and not judged, since tests/graphics/runners/video.limits names the clip until a run without the big kernel lock measures its drops again",
       "units": ["tests/graphics/runners/video.sh", "tests/graphics/runners/video.html", "tests/graphics/runners/judge.py", "Firefox ESR"],
       "domain": "machine",
       "architectures": ["x86_64"],
@@ -392,7 +392,7 @@
     },
     {
       "case_id": "machine.video.firefox-vp9-1080p",
-      "behavior": "Firefox ESR plays the 10 s VP9 clip at 1080p, muted and fullscreen under a headless Weston, once to warm up and three times counted, each to its end with no media error, showing at least the frames the Debian reference guest showed, and with the decoder Debian's Firefox chose; its dropped frames are printed beside Debian's and not judged, since tests/graphics/runners/video.limits names the clip while futex, page faults and the timer tick take the big kernel lock",
+      "behavior": "Firefox ESR plays the 10 s VP9 clip at 1080p, muted and fullscreen under a headless Weston, once to warm up and three times counted, each to its end with no media error, showing at least the frames the Debian reference guest showed, and with the decoder Debian's Firefox chose; its dropped frames are printed beside Debian's and not judged, since tests/graphics/runners/video.limits names the clip until a run without the big kernel lock measures its drops again",
       "units": ["tests/graphics/runners/video.sh", "tests/graphics/runners/video.html", "tests/graphics/runners/judge.py", "Firefox ESR"],
       "domain": "machine",
       "architectures": ["x86_64"],
@@ -435,7 +435,7 @@
     },
     {
       "case_id": "machine.video.firefox-av1-720p",
-      "behavior": "Firefox ESR plays the 10 s AV1 clip at 720p, muted and fullscreen under a headless Weston, once to warm up and three times counted, each to its end with no media error, showing at least the frames the Debian reference guest showed, and with the decoder Debian's Firefox chose; its dropped frames are printed beside Debian's and not judged, since tests/graphics/runners/video.limits names the clip while futex, page faults and the timer tick take the big kernel lock",
+      "behavior": "Firefox ESR plays the 10 s AV1 clip at 720p, muted and fullscreen under a headless Weston, once to warm up and three times counted, each to its end with no media error, showing at least the frames the Debian reference guest showed, and with the decoder Debian's Firefox chose; its dropped frames are printed beside Debian's and not judged, since tests/graphics/runners/video.limits names the clip until a run without the big kernel lock measures its drops again",
       "units": ["tests/graphics/runners/video.sh", "tests/graphics/runners/video.html", "tests/graphics/runners/judge.py", "Firefox ESR"],
       "domain": "machine",
       "architectures": ["x86_64"],
@@ -478,7 +478,7 @@
     },
     {
       "case_id": "machine.video.firefox-av1-1080p",
-      "behavior": "Firefox ESR plays the 10 s AV1 clip at 1080p, muted and fullscreen under a headless Weston, once to warm up and three times counted, each to its end with no media error, showing at least the frames the Debian reference guest showed, and with the decoder Debian's Firefox chose; its dropped frames are printed beside Debian's and not judged, since tests/graphics/runners/video.limits names the clip while futex, page faults and the timer tick take the big kernel lock",
+      "behavior": "Firefox ESR plays the 10 s AV1 clip at 1080p, muted and fullscreen under a headless Weston, once to warm up and three times counted, each to its end with no media error, showing at least the frames the Debian reference guest showed, and with the decoder Debian's Firefox chose; its dropped frames are printed beside Debian's and not judged, since tests/graphics/runners/video.limits names the clip until a run without the big kernel lock measures its drops again",
       "units": ["tests/graphics/runners/video.sh", "tests/graphics/runners/video.html", "tests/graphics/runners/judge.py", "Firefox ESR"],
       "domain": "machine",
       "architectures": ["x86_64"],

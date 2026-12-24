@@ -1034,7 +1034,7 @@ static void flood_child(const char *path)
 }
 
 /** A child makes EXIT_TEXTURES textures and exits without freeing them, so
- * that its exit frees them all at once under the big lock, as a piglit
+ * that its exit frees them all at once, as a piglit
  * test of every internal format did when virgl's guest lost its GPU. */
 static void flood_row(void)
 {
