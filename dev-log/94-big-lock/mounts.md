@@ -173,6 +173,28 @@ Loop d's program, two seconds a row: three processes open the root of a disk's v
 
 **What is left, by reading.** An unmount of a volume with copies opens the mount again once it is out of view, and the reaper then ends the copies and the volume. A `sync` or the flusher that enters in between is waited for one second, after which `umount` answers 0 while the volume is still written. Two unmounts at the same moment, of a mount and of its copy, decide apart from each other. A mount made on a peer of a mount that drains does not reach that one if it then stays.
 
+## An unmount beside a mount taken off lazily
+
+A mount on a volume that `umount2` with `MNT_DETACH` has taken from view, and that an open file or a working directory still holds, keeps its count on the volume's mount. An unmount of the volume takes such a count for no user, answers 0 and leaves the volume mounted and out of sight, unwritten, until the holder lets go. No race and no second namespace is needed. Linux takes the child off its parent at the lazy unmount (`disconnect_mount`, fs/namespace.c:1762 in 6.18.67), so the volume ends and is written.
+
+[child.c](mounts/child.c) mounts a tmpfs on a disk's volume, holds it, takes it off lazily, writes 4 MiB to the volume and unmounts it. The guest is killed at the answer and the host reads the disk.
+
+| Kernel | Held by an open file | by a working directory | by nothing |
+|---|---|---|---|
+| the eleventh, fifteenth and sixteenth, x86-64 | lost | not run | not run |
+| the seventeenth, x86-64 | lost | lost | whole |
+| 139556c83, x86-64 | lost | lost | whole |
+| 139556c83, i686 | lost | not run | not run |
+
+It is not repaired yet.
+
+## The walks by rule in the eighteenth
+
+`openat2` with rules, `chdir`, `fchdir` and `chroot` run without the big lock from the eighteenth system on (`later/names-left`). Two programs ran on the join, 6715f4e2d, once on each kernel.
+
+* [rules.c](mounts/rules.c) opens 12,480 combinations of a path, a set of rules and a way to open. The answers are those of the seventeenth on x86-64, i686 and the lock checker's kernel. Linux 6.18.67 refuses one that Rach2 opens, `O_DIRECTORY` on `/proc/self/ns/mnt`, and gives another error number for some paths in `/proc`. Then two threads open by `..` under a directory that a third moves out of the anchor and back: of 4,214,385 opens on x86-64, 4,542,378 on i686 and 1,999,894 on the lock checker's kernel none came out of the anchor, nor did one of 1,427,183 on Linux.
+* [dirs.c](mounts/dirs.c) enters directories beside a mount that moves, a rename above and a `pivot_root` and the one back, two seconds each. No process got a wrong path from `getcwd`.
+
 ## The checks
 
 * [stress.c](mounts/stress.c), 10 s on four processors: four sandboxes being made, with and without new UTS, IPC, network and PID namespaces, beside walks, mounts at one place, renames above a mount, `setns` into namespaces that end, readers of their tables and a volume's mounts. Once each on the fourteenth, the new x86-64 kernel, the lock checker's and i686: no wrong answer, the table at the end as at the start, no stop, no report of the lock checker.
@@ -198,7 +220,8 @@ All were so on the fourteenth. None stops a program we know, and none has a task
 * `getcwd` after an `fchdir` outside the root is `ENOENT`; Linux answers `/`.
 * A second `umount2(".", MNT_DETACH)` succeeds; Linux answers `EINVAL`.
 * The root of cgroup2 has mode 0755, not 0555.
+* A process that stands in the old root at a `pivot_root` has no path after it, so its `getcwd` is `ENOENT`; Linux gives the place below `put_old`. The mounts of the old root are shown there by binds and not moved.
 
 ## Running the programs
 
-Build each with [build.sh](unix-sockets/build.sh). [guest.sh](mounts/guest.sh) runs one as process 1 of a guest on a kernel of ours, with a small ext2 image `img` beside it for the rows of a volume, and [linux.sh](mounts/linux.sh) does the same on a Linux kernel, by way of [lx.c](mounts/lx.c). With `QUIET=1` and the word `tofile=1` the answers go to a file on the guest's disk, since the serial port is slow and changes the times. For a race, run `windows.py` in a clean checkout, build, and start `race.c`, or `undecided.c` for `race.decide`, with the words that its head names. For a `sync` beside an unmount, run `syncgate.py` in place of `windows.py`, and then `syncgate_guest.py`. `undecided.c` takes its directories from the root, or with `on=tmpfs` from a tmpfs; `opened.c` and `syncgate.c` need a second disk with an empty ext2, which is `/dev/disk1`.
+Build each with [build.sh](unix-sockets/build.sh). [guest.sh](mounts/guest.sh) runs one as process 1 of a guest on a kernel of ours, with a small ext2 image `img` beside it for the rows of a volume, and [linux.sh](mounts/linux.sh) does the same on a Linux kernel, by way of [lx.c](mounts/lx.c). With `QUIET=1` and the word `tofile=1` the answers go to a file on the guest's disk, since the serial port is slow and changes the times. For a race, run `windows.py` in a clean checkout, build, and start `race.c`, or `undecided.c` for `race.decide`, with the words that its head names. For a `sync` beside an unmount, run `syncgate.py` in place of `windows.py`, and then `syncgate_guest.py`. `undecided.c` takes its directories from the root, or with `on=tmpfs` from a tmpfs; `opened.c`, `syncgate.c` and `child.c` need a second disk with an empty ext2, which is `/dev/disk1`.
