@@ -45,7 +45,7 @@ static __inline__ void mq_bind(fd_entry_t *e, unsigned acc, unsigned cloexec)
 }
 
 /** Remove the caller's notification when any queue descriptor closes.
- * The caller holds the big lock and the description. */
+ * The caller holds the description. */
 void mq_flush(const struct fd_entry *e);
 
 struct vfs_statfs;

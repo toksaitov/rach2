@@ -802,6 +802,8 @@ may then be pulled out.
 With an open file on it the volume stays in use, and
 .Dv MNT_DETACH
 returns at once.
+A mount that was on the volume and has been detached does not keep it, however
+busy that mount is.
 .Pp
 A write that fails does not keep the mount, as on Linux:
 .Fn umount2

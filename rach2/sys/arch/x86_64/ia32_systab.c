@@ -114,6 +114,15 @@ static void ia32_unlock_file_calls(void)
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_ia32_fstat64);
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_ia32_stat64);
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_ia32_lstat64);
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_ia32_fstatat64);
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_stat);
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_lstat);
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_newstat);
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_newlstat);
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_preadv);
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_pwritev);
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_preadv2);
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_pwritev2);
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_ppoll_time32);
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_ppoll_time64);
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_old_select);
@@ -228,6 +237,15 @@ static void ia32_unlock_clock_calls(void)
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_timerfd_gettime32);
 }
 
+/** Mark the i386 scheduling calls with a form of their own to run without the
+ * big lock, as the native handlers they call do (`syscall_sched_unlock` in
+ * syscall.c). */
+static void ia32_unlock_sched_calls(void)
+{
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_nice);
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_sched_rr_get_interval_time32);
+}
+
 /** Mark the i386 forms that run without the big lock; the table is
  * filled. */
 static void ia32_unlock_calls(void)
@@ -237,6 +255,7 @@ static void ia32_unlock_calls(void)
     ia32_unlock_id_calls();
     ia32_unlock_signal_calls();
     ia32_unlock_clock_calls();
+    ia32_unlock_sched_calls();
 }
 
 /** The rows, one for each i386 number Linux has; `init_syscall` cleared

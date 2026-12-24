@@ -202,6 +202,9 @@ A full queue to send to or an empty one to receive from, with
 A descriptor not open on a queue, or not open for the transfer.
 .It Bq Er EBUSY
 Another process is registered.
+.It Bq Er EFAULT
+An address outside the caller's memory.
+A receive has taken the message off the queue by then, as on Linux.
 .It Bq Er EEXIST
 .Dv O_CREAT
 and
