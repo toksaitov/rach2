@@ -4938,6 +4938,8 @@ static int32_t ptmx_open(int pts, int flags)
  * Returns a descriptor or a negative errno. */
 static int32_t synth_open(const struct vfs_ref *ref, const struct vpath *vp, int flags)
 {
+    int may;
+
     if (synth_kind_is_dir(vp->kind)) {
         return synth_open_dir(vp, flags, NULL);
     }
@@ -5013,12 +5015,11 @@ static int32_t synth_open(const struct vfs_ref *ref, const struct vpath *vp, int
     case VNODE_PROC_FD_LINK:
         return proc_fd_open(vp, flags);
     case VNODE_PROC_FDINFO:
-        if (procfs_resolve_id(vp) < 0) {
+        may = procfs_may_read(procfs_resolve_pid(vp->pid, vp->view.pidns_ino));
+        if (procfs_resolve_id(vp) < 0) { /* asked last: a process reaped since is gone */
             return -ENOENT;
         }
-        return procfs_may_read(procfs_resolve_pid(vp->pid, vp->view.pidns_ino))
-                   ? procfs_open(vp, flags)
-                   : -EACCES;
+        return may ? procfs_open(vp, flags) : -EACCES;
     case VNODE_PROC_NS_LINK:
         if (current_proc->walk_replay_mnt) {
             return -EXDEV;
@@ -5071,7 +5072,7 @@ static int32_t proc_fd_dir_access(int kind, int pid, int want, const struct synt
         if (pid < 0)
             return -ESRCH;
         if (!procfs_may_read_as(pid, use_real))
-            return -EACCES;
+            return procfs_held_pid(own) < 0 ? -ESRCH : -EACCES;
         return cred_access_bits(own->uid, own->gid, S_IFDIR | 0555, want, use_real);
     }
     if (!own || kind != VNODE_PROC_FD_DIR) {

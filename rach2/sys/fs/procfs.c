@@ -1338,13 +1338,13 @@ int procfs_fd_dir_access(int kind, int pid, int want, int use_real)
     uint32_t uid, gid;
 
     if (kind == VNODE_PROC_FDINFO_DIR) {
+        /* Judged first: a process reaped meanwhile is gone and not refused. */
+        int may = procfs_may_read_as(pid, use_real);
+
         if (procfs_pid_owner(pid, 0040555u, &uid, &gid) != 0) {
             return -ENOENT;
         }
-        return procfs_may_read_as(pid, use_real) &&
-                       inode_may_access(uid, gid, 0040555u, (uint32_t)want, use_real)
-                   ? 0
-                   : -EACCES;
+        return may && inode_may_access(uid, gid, 0040555u, (uint32_t)want, use_real) ? 0 : -EACCES;
     }
     if (kind != VNODE_PROC_FD_DIR) {
         return 0;
@@ -11325,6 +11325,7 @@ int procfs_fd_owner(struct fd_entry *e, uint32_t *uid, uint32_t *gid)
 int procfs_fdinfo_access(const struct fd_entry *e, int use_real)
 {
     const struct synth_owner *own = NULL;
+    int may;
 
     if (e->priv) {
         if (e->type == FD_TYPE_PROC) {
@@ -11339,10 +11340,11 @@ int procfs_fdinfo_access(const struct fd_entry *e, int use_real)
         (own->node[0] != VNODE_PROC_FDINFO && own->node[0] != VNODE_PROC_FDINFO_DIR)) {
         return 0;
     }
+    may = procfs_may_read_as(own->node[2], use_real); /* before the look: a reaped one is gone */
     if (procfs_held_pid(own) < 0) {
         return -ESRCH;
     }
-    return procfs_may_read_as(own->node[2], use_real) ? 0 : -EACCES;
+    return may ? 0 : -EACCES;
 }
 
 int procfs_fd_writable(struct fd_entry *e)
