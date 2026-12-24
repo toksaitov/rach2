@@ -278,12 +278,6 @@ int syscall_register(const struct syscall_def *def)
     return 0;
 }
 
-int syscall_entry_locked(const isr_params_t *params)
-{
-    (void)params;
-    return !current_proc;
-}
-
 int in_compat_syscall(void)
 {
     return current_proc && current_proc->in_syscall && SC_COMPAT(proc_user_frame(current_proc));

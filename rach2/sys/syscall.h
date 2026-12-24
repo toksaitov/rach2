@@ -48,10 +48,6 @@ struct syscall_def {
  */
 int syscall_register(const struct syscall_def *def);
 
-/** Whether the system call in `params` takes the big lock at its entry: only
- * one of no thread, which has no record to note the frame in. */
-int syscall_entry_locked(const isr_params_t *params);
-
 /**
  * Deliver what the loopback backlog holds, at a return to user mode whose
  * thread's work asks for it (WORK_LOOP, which `ip_loop_put_parts` and
