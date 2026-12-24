@@ -220,6 +220,8 @@ static void ia32_unlock_clock_calls(void)
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_nanosleep_time32);
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_clock_nanosleep_time32);
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_clock_nanosleep_time64);
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_setitimer);
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_getitimer);
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_timerfd_settime32);
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_timerfd_settime64);
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_timerfd_gettime32);
