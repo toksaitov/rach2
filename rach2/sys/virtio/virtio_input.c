@@ -392,12 +392,13 @@ static int32_t vi_probe(struct virtio_dev *d)
     if (rc != 0) {
         goto fail;
     }
-    evdev_register_reserved(input->evdev, name, ids[0], ids[1], ids[2], keys);
+    evdev_make_in(input->evdev, name, ids[0], ids[1], ids[2], keys);
     /* The hook first, so that the LEDs lit at the attach reach the device. */
     evdev_set_output(input->evdev, vi_output, input);
     if (input->keyboard) {
         input_keyboard_attach_dev(&input->kb, input->evdev);
     }
+    evdev_register(input->evdev);
     if (input->mouse) {
         input_mouse_found();
     }

@@ -112,12 +112,11 @@ struct evdev *evdev_reserve(void)
     return &the_evdev;
 }
 
-struct evdev *evdev_register_reserved(struct evdev *dev, const char *name, uint16_t bustype,
-                                      uint16_t vendor, uint16_t product, const uint8_t *keys)
+struct evdev *evdev_make_in(struct evdev *dev, const char *name, uint16_t bustype, uint16_t vendor,
+                            uint16_t product, const uint8_t *keys)
 {
     unsigned i;
 
-    dev->registered = 1;
     k_strncpy(dev->name, name, sizeof(dev->name) - 1u);
     dev->id[0] = bustype;
     dev->id[1] = vendor;
@@ -126,6 +125,11 @@ struct evdev *evdev_register_reserved(struct evdev *dev, const char *name, uint1
         dev->keys[i] |= keys ? keys[i] : 0;
     }
     return dev;
+}
+
+void evdev_register(struct evdev *dev)
+{
+    dev->registered = 1;
 }
 
 void evdev_describe(struct evdev *dev, const char *phys, unsigned int flags)

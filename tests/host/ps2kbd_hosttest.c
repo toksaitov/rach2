@@ -323,6 +323,12 @@ void evdev_sysfs_serio_unbound(int port, int unbound)
     }
 }
 
+/** Do nothing: no row reads whether programs see the keyboard. */
+void evdev_register(struct evdev *dev)
+{
+    (void)dev;
+}
+
 /** Count the detach; the keys released are the input layer's. */
 void input_keyboard_detach(struct input_keyboard *kb)
 {

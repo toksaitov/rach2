@@ -1031,10 +1031,12 @@ static void evdev_repeat(void)
     unsigned int rep[2];
 
     k_memset(keys, 0, sizeof(keys));
-    kb = evdev_register("kb", EVDEV_BUS_I8042, 1, 1, keys);
+    kb = evdev_make("kb", EVDEV_BUS_I8042, 1, 1, keys);
     evdev_describe(kb, "isa0060/serio0/input0", EVDEV_SCAN | EVDEV_KEYBOARD);
-    button = evdev_register("button", EVDEV_BUS_HOST, 0, 1, keys);
+    button = evdev_make("button", EVDEV_BUS_HOST, 0, 1, keys);
     evdev_describe(button, "LNXPWRBN/button/input0", 0);
+    evdev_register(kb);
+    evdev_register(button);
     k_memset(&e, 0, sizeof(e));
     k_memset(&f, 0, sizeof(f));
     CHECK(evdev_open(&e, 0) == 0 && evdev_open(&f, 1) == 0, "both devices open");

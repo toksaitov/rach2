@@ -33,14 +33,14 @@ int init_mouse(void);
 struct evdev;
 
 /**
- * Register the port's main input device with `name`, the psmouse protocol
- * number `product` and EVDEV_KEY_BYTES of `keys`. During a protocol switch
- * this consumes its reserved device and cannot fail. At boot or reconnect
- * it returns NULL when every slot is taken. Only the main device uses
- * this call; a pad's stick registers separately. Called inside the command
- * lock or during bring-up, before the main device reports.
+ * Make the port's main input device with `name`, the psmouse protocol number
+ * `product` and EVDEV_KEY_BYTES of `keys`, for the caller to describe and give
+ * to `evdev_register`. During a protocol switch this consumes its reserved
+ * device and cannot fail. At boot or reconnect it returns NULL when every slot
+ * is taken. Only the main device uses this call; a pad's stick is made
+ * separately. Called inside a run of commands or during bring-up.
  */
-struct evdev *ps2mouse_register(const char *name, uint16_t product, const uint8_t *keys);
+struct evdev *ps2mouse_make(const char *name, uint16_t product, const uint8_t *keys);
 
 /**
  * Take the port's lock, under which the interrupt reads a byte and a run of

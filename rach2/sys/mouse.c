@@ -93,8 +93,9 @@ struct evdev *mouse_register(const char *name, const char *phys, uint16_t bustyp
     struct evdev *dev;
 
     k_memset(keys, 0, sizeof(keys));
-    dev = evdev_register(name, bustype, vendor, product, keys);
+    dev = evdev_make(name, bustype, vendor, product, keys);
     mouse_configure(dev, phys, caps);
+    evdev_register(dev);
     return dev;
 }
 
@@ -129,6 +130,9 @@ void mouse_configure(struct evdev *dev, const char *phys, unsigned int caps)
     if (caps & MOUSE_POINTER) {
         evdev_set_prop(dev, INPUT_PROP_POINTER);
     }
+    if (caps & MOUSE_STICK) {
+        evdev_set_prop(dev, INPUT_PROP_POINTING_STICK);
+    }
 }
 
 void mouse_report(struct evdev *dev, unsigned int buttons, int dx, int dy, int wheel, int hwheel)
@@ -150,6 +154,11 @@ void mouse_report(struct evdev *dev, unsigned int buttons, int dx, int dy, int w
         mouse_push_packet((uint8_t)(buttons & 0x07u), dx, -dy);
     }
 }
+
+/* Over `pad` and `written` below, since a touchpad's events and those written
+ * to the other mice come on any processor: taken under an event device's lock
+ * or none, and before `mouse_lock`. */
+static struct spinlock motion_lock = SPINLOCK_INIT_NAMED("mouse_motion");
 
 /* A touch shorter than this is a tap, a click of the left button, as
  * mousedev's `tap_time` has it. */
@@ -195,7 +204,7 @@ static int pad_move(int value, int old, int size, int *frac)
 
 /** The width of the touchpad's X axis, or 512 when it has none, as
  * mousedev uses it for both axes. */
-static int pad_size(struct evdev *dev)
+static int pad_size(const struct evdev *dev)
 {
     struct input_absinfo a;
     int size = 0;
@@ -261,17 +270,14 @@ static void pad_key(uint16_t code, int down)
 }
 
 /**
- * The handler of the touchpad's events, mousedev's `mousedev_event` for a
- * touchpad: ABS_X and ABS_Y move it, BTN_TOUCH starts and ends a touch,
- * the buttons are held and let go, and SYN_REPORT pushes the packet. The
- * input core drops a value that has not changed, so each SYN_REPORT of a
- * touch carries the last position forward into the next packet's place.
+ * An event of the touchpad, mousedev's `mousedev_event` for a touchpad: ABS_X
+ * and ABS_Y move it, BTN_TOUCH starts and ends a touch, the buttons are held
+ * and let go, and SYN_REPORT pushes the packet. The input core drops a value
+ * that has not changed, so each SYN_REPORT of a touch carries the last position
+ * forward into the next packet's place. Under `motion_lock`.
  */
-static void pad_event(struct evdev *dev, uint16_t type, uint16_t code, int32_t value)
+static void pad_take(const struct evdev *dev, uint16_t type, uint16_t code, int32_t value)
 {
-    if (dev != pad.dev) {
-        return;
-    }
     switch (type) {
     case EV_ABS:
         if (code == ABS_X) {
@@ -314,6 +320,17 @@ static void pad_event(struct evdev *dev, uint16_t type, uint16_t code, int32_t v
     }
 }
 
+/** The handler of the touchpad's events, which has the device's lock. */
+static void pad_event(struct evdev *dev, uint16_t type, uint16_t code, int32_t value)
+{
+    uint32_t flags = spin_lock_irqsave(&motion_lock);
+
+    if (dev == pad.dev) {
+        pad_take(dev, type, code, value);
+    }
+    spin_unlock_irqrestore(&motion_lock, flags);
+}
+
 /* The packet under way of the events written to a mouse's event device, as
  * mousedev accumulates a relative device's: the movement, up positive, and
  * the buttons held, and those of the last packet pushed. */
@@ -326,6 +343,7 @@ static struct {
 
 void mouse_written(uint16_t type, uint16_t code, int32_t value)
 {
+    uint32_t flags = spin_lock_irqsave(&motion_lock);
     unsigned int bit;
 
     switch (type) {
@@ -355,14 +373,19 @@ void mouse_written(uint16_t type, uint16_t code, int32_t value)
     default:
         break;
     }
+    spin_unlock_irqrestore(&motion_lock, flags);
 }
 
 void mouse_attach_touchpad(struct evdev *dev)
 {
+    uint32_t flags;
+
     if (!dev) {
         return;
     }
+    flags = spin_lock_irqsave(&motion_lock);
     k_memset(&pad, 0, sizeof(pad));
     pad.dev = dev;
+    spin_unlock_irqrestore(&motion_lock, flags);
     evdev_set_handler(dev, pad_event);
 }

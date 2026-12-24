@@ -510,7 +510,7 @@ void input_keyboard_attach(struct input_keyboard *kb, const char *name, const ch
 
     k_memset(keys, 0, sizeof(keys));
     set1_keys(keys);
-    dev = evdev_register(name, bustype, vendor, product, keys);
+    dev = evdev_make(name, bustype, vendor, product, keys);
     evdev_describe(dev, phys, EVDEV_SCAN | EVDEV_KEYBOARD);
     input_keyboard_attach_dev(kb, dev);
 }

@@ -8,6 +8,7 @@
  * host-deps: rach2/sys/evdev.c rach2/sys/mouse.c rach2/sys/arch/x86/smbios.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/spinlock_host.c
+ * host-deps: tests/host/compat/mutex_none.c
  * host-deps: tests/host/compat/bkltimer_host.c
  *
  * The driver's files are included whole, so that their static state is
@@ -2094,7 +2095,7 @@ static void interleaved_rows(void)
     send(buttons, 6);
     CHECK("the next packet reads the one that waits", take(&n_pad) > 0 && pktcnt == 6);
     kernel_ticks += MS_TO_TICKS(10);
-    CHECK("and waits 20 ms of its own", bkl_timers_pass() == 1 && pktcnt == 6);
+    CHECK("and waits 20 ms of its own", bkl_timers_pass() == 0 && pktcnt == 6);
     kernel_ticks += MS_TO_TICKS(10);
     CHECK("which the timer waits for", bkl_timers_pass() == 1 && pktcnt == 0);
 }
