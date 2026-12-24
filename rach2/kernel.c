@@ -2474,11 +2474,14 @@ static void shutdown_others(uint64_t deadline)
  * page cache of a KRFFS root and the consoles. Scheduling is disabled then, so
  * that nothing else runs on this processor: the timer does not switch away
  * from a system call (`in_syscall`), and `sched_disable` covers the debug shell
- * and the kernel threads, where it would. Between the unmount
- * and `sched_disable` only the wait for the USB thread's pass to end sleeps
- * (`usb_thread_park`), after which nothing serves a stick; without a root on
- * a disk to unmount, the page cache is flushed before it as well, so that
- * what a stick is still owed reaches it.
+ * and the kernel threads, where it would. Between the unmount and
+ * `sched_disable` only three waits sleep: for the USB thread's pass to end
+ * (`usb_thread_park`), after which nothing serves a stick, and for a bind, a
+ * removal or the work of a virtio disk or a virtio console under way
+ * (`virtio_blk_park`, `virtio_console_park`), after which none begins, so that
+ * the last steps find their devices as they are. Without a root on a disk to
+ * unmount, the page cache is flushed before them as well, so that what a stick
+ * is still owed reaches it.
  *
  * A KRFFS root on a disk is flushed and its dirty-mount flag cleared
  * (`krffs_disk_mark_clean`), and the clean-unmount line is printed only when
@@ -2543,6 +2546,7 @@ void kernel_shutdown(int how)
         (void)pc_sync();
     }
     usb_thread_park();
+    virtio_blk_park();
     virtio_console_park();
     sched_disable();
 

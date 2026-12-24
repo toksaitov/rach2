@@ -743,7 +743,6 @@ static int vnet_start(struct vnet *v, struct netdev *nd)
     int rc, k;
 
     d->priv = v;
-    d->irq_unlocked = 1;
     d->irq_lock = net_lock;
     d->irq_unlock = net_unlock;
     d->config_changed = 0;

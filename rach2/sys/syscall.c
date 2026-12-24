@@ -58,7 +58,6 @@
 #include "fs/devfs.h"
 #include "fs/synthfs.h"
 #include "fs/vfs.h"
-#include "block/virtio_blk.h"
 #include "fs/procfs.h"
 #include "mm/mempolicy.h"
 #include "mm/paging.h"
@@ -4593,10 +4592,7 @@ static void syscall_futex_unlock(void)
  * reschedule a process whose trapframe is still half built; the timer does
  * not reschedule a process while in_syscall is set. Interrupts are off again
  * for the epilogue, which restores the trapframe, and the return to user
- * mode restores the caller's interrupt flag. Before the dispatch,
- * `virtio_blk_service` lets go of a removed virtio disk whose last holder has
- * gone, work that waits for a process context; it returns at once when there
- * is none.
+ * mode restores the caller's interrupt flag.
  *
  * A tracer's stop at the entry may change the call through orig_nr, as
  * Linux's `syscall_trace_enter` lets it: the number is read again after the
@@ -4654,7 +4650,6 @@ static void _syscall_handler(isr_params_t *params)
 
     if (!p) {
         arch_irq_enable();
-        virtio_blk_service();
         if (syscall_num < size && table[syscall_num]) {
             ret = table[syscall_num](params);
         } else {
@@ -4671,9 +4666,6 @@ static void _syscall_handler(isr_params_t *params)
 
     arch_irq_enable();
 
-    if (p->bkl_frames & 1u) {
-        virtio_blk_service();
-    }
     if (p->work & WORK_ENTRY) {
         if (p->ptrace & PT_SYSCALL) {
             ptrace_syscall_stop(params, syscall_num, 0);

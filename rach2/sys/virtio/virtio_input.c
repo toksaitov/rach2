@@ -346,7 +346,6 @@ static int32_t vi_probe(struct virtio_dev *d)
     }
     spin_lock_init(&input->lock, "virtio_input");
     d->priv = input;
-    d->irq_unlocked = 1; /* the input layer has locks of its own */
     rc = virtio_init(d, 0, 2);
     if (rc != 0) {
         goto fail;

@@ -2764,7 +2764,6 @@ int32_t virtio_console_bind(struct virtio_dev *vdev)
     uint32_t nports = vcon_ports_max(vdev);
     int r;
 
-    vdev->irq_unlocked = 1;
     vdev->irq_lock = vcon_irq_enter;
     vdev->irq_unlock = vcon_irq_leave;
     /* Two queues for a device of one port, two more for the control and
