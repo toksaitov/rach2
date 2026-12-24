@@ -5,13 +5,21 @@
 
 #include "vfs.h"
 
+/* The table's own lock, Linux's `mount_lock`: a spinlock that the changes of
+ * what a reader without the tree lock (vfs.h) follows take besides. */
+
+/** Take the table's lock, with interrupts off, or give it back with the flags
+ * the first returned. */
+uint32_t vfs_table_lock(void);
+void vfs_table_unlock(uint32_t flags);
+
 /*
  * A record's strings. They are copies from the heap, but for the empty one
  * and "/", `vfs_text_root`, which are constants, so that most records need no
- * heap for the strings they do not use. A string changes under the big lock
+ * heap for the strings they do not use. A string changes under the tree lock
  * and the mount table's, is never edited in place, and goes a grace period
- * after it is given back, so a walk without the big lock reads it under the
- * table's lock or in an RCU read section.
+ * after it is given back, so a reader with neither lock reads it in an RCU
+ * read section.
  */
 
 /** The string of a record that has none. */
@@ -39,24 +47,31 @@ uint32_t vfs_place_len(const struct vfs_mount *m);
  * takes over. The namespace of id `id` sees it once it is active; it is
  * VFS_MOUNTING. It holds its root and covered node and counts on its parent
  * and its base. NULL, with `path` given back, when the heap has no room or
- * `path` is NULL. Under the big lock; it does not sleep.
+ * `path` is NULL. Under the tree lock.
  */
 struct vfs_mount *vfs_mount_clone(struct vfs_mount *c, struct vfs_mount *parent, void *covered,
                                   const char *path, uint32_t id);
 
 /** Put the mount `m` on `parent`, over `covered` or nameless, with the
- * counts and the hold of the new place, and those of the old one put back.
- * `m` keeps its string. Under the big lock, inside a change of what paths
- * name; the put may sleep only when nothing else holds the old node. */
-void vfs_mount_put_on(struct vfs_mount *m, struct vfs_mount *parent, void *covered);
+ * counts and the hold of the new place, and those of the old one in `*was`, for
+ * `vfs_place_put`. `m` keeps its string. Under the tree lock, inside a change
+ * of what paths name. */
+void vfs_mount_put_on(struct vfs_mount *m, struct vfs_mount *parent, void *covered,
+                      struct vfs_ref *was);
+
+/** Give back the count and the hold of a place a mount was on. The put may
+ * sleep when nothing else holds the node, and the count may be the last on a
+ * detached mount: the caller then does not hold the tree lock and reaps after
+ * it (`vfs_reap_detached`). */
+void vfs_place_put(struct vfs_ref *was);
 
 /** The first mount of the chain that holds those covering the node
  * `covered` on `parent`, the rest through `hash_next`. The chain holds
- * other pairs too, so the caller compares both. Under the big lock. */
+ * other pairs too, so the caller compares both. Under the tree lock. */
 struct vfs_mount *vfs_mount_chain(const struct vfs_mount *parent, const void *covered);
 
 /** Give `m` the place `path`, which it takes over, as one step for a walk
- * without the big lock. */
+ * with neither lock. Under the tree lock, or at boot. */
 void vfs_mount_place_set(struct vfs_mount *m, const char *path);
 
 /** The id of the one mount namespace that sees `m`, or -1 for a mount none
@@ -71,11 +86,16 @@ int vfs_mount_ns_id(const struct vfs_mount *m);
  * to VFS_NO_VIEW or back to a namespace that saw it never gives. */
 int vfs_mount_view_move(struct vfs_mount *m, uint32_t id);
 
+/** Have the mount namespace of id `id` see `m` too. 0, or -ENOMEM. Under the
+ * tree lock, or at boot. */
+int vfs_mount_view_add(struct vfs_mount *m, uint32_t id);
+
 /** Take `m` from the view of the namespace that sees it, as an unmount does:
  * it leaves its peer group, and the namespace's table has changed. */
 void vfs_mount_unsee(struct vfs_mount *m);
 
-/* Propagation (vfs_prop.c). */
+/* Propagation (vfs_prop.c). The caller holds the tree lock, but where a
+ * function says that it takes it. */
 
 /** Take `m` out of its peer group. With `slave` it goes on receiving from
  * the group, when others are in it, and otherwise from where the group
@@ -88,39 +108,53 @@ void vfs_mount_leave(struct vfs_mount *m, int slave);
  * below `top`. The mount `skip`, NULL for none, and an unbindable one are
  * left out with what is below them; `all` takes the unbindable ones too.
  * 0, or -ENOMEM with some made, for the caller to give up the whole
- * (`vfs_tree_abort`). It does not sleep. */
+ * (`vfs_tree_drop`). */
 int vfs_tree_bind(struct vfs_mount *top, struct vfs_mount *from, const char *full,
                   const struct vfs_mount *skip, int all);
 
 /** Make the tree at `top` active, the mounts `vfs_tree_bind` gave it among
  * them, with a copy at the same place on each mount that receives from its
- * parent, all in one change of what paths name. 0, or -ENOMEM with nothing
- * active and the whole given up, `top` itself too. May sleep only then. */
+ * parent, all in one change of what paths name. 0; or -ENOMEM, or -ENOSPC for
+ * a namespace with too many mounts, with the whole given up (`vfs_tree_drop`),
+ * `top` itself too. */
+int vfs_tree_join(struct vfs_mount *top);
+
+/** `vfs_tree_join` in a hold of the tree lock that this takes, for a mount
+ * whose record was made in an earlier one: its errors, or -EINVAL for a parent
+ * that a lazy unmount has taken from every view meanwhile, with the whole
+ * unmounted. May sleep. */
 int vfs_tree_attach(struct vfs_mount *top);
 
-/** Give up the tree at `top` and the copies made of it, none yet active. May
- * sleep. */
-void vfs_tree_abort(struct vfs_mount *top);
+/** Give up the tree at `top` and the copies made of it, none yet active: no
+ * one sees them, and once the caller has let go of the lock and of what it
+ * holds on them it unmounts them (`vfs_reap_detached`). */
+void vfs_tree_drop(struct vfs_mount *top);
+
+/** `vfs_mount_propagation` in the caller's hold of the lock, of a mount it has
+ * checked. */
+int vfs_tree_propagation(struct vfs_mount *m, uint32_t type, int rec);
 
 /** Move the mount `m`, with what is below it, onto the node `covered` of
  * `parent`, NULL for a name of a synthetic directory, at the place `path`,
  * and copy it to the mounts that receive from `parent`. The namespace that
  * sees `parent` sees the tree from then on. The caller has made
- * the checks and holds the covered node's lock. 0 with the place `m` had in
- * `*was`, for `vfs_tree_moved`, or -ENOMEM with nothing moved. */
+ * the checks and holds the covered node's lock. 0 with what `m` held of its
+ * old place in `*old`, for `vfs_place_put`, and the path of that place in
+ * `*was`, for `vfs_tree_moved`; or -ENOMEM or -ENOSPC with nothing moved, for
+ * the caller to reap the copies (`vfs_reap_detached`). */
 int vfs_tree_move(struct vfs_mount *m, struct vfs_mount *parent, void *covered, const char *path,
-                  const char **was);
+                  struct vfs_ref *old, const char **was);
 
 /** Have the paths of the working directories in the tree `m`, which
  * `vfs_tree_move` moved from the place `was`, follow it, and free `was`. The
- * caller holds `m`, and no lock of a node, since the path of a process's
- * root takes those above it. May sleep. */
+ * caller holds `m`, and neither the tree lock nor a node's, since the path of a
+ * process's root takes those above it. May sleep. */
 void vfs_tree_moved(struct vfs_mount *m, const char *was);
 
 /** Link the mount `top` through `tree_next` to the mounts below it that the
  * namespace which sees it sees, each after the one it is on, or with a zero
- * `rec` to none. The list is good until the caller sleeps or calls another
- * function here but `vfs_mount_propagation` of the same tree. */
+ * `rec` to none. The list is good until the caller lets go of the lock or calls
+ * another function here but `vfs_tree_propagation` of the same tree. */
 void vfs_tree_list(struct vfs_mount *top, int rec);
 
 /** Whether the tree at `m`, as the namespace that sees it sees it, has an

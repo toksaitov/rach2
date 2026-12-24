@@ -3598,21 +3598,6 @@ static void fork_discard(process_t *child)
     free_process(child);
 }
 
-/** Give `child` its namespaces (`ns_fork`), under the big lock when `flags`
- * ask for a new one, whose making needs it. */
-static int32_t fork_namespaces(process_t *child, const process_t *parent, uint32_t flags)
-{
-    int32_t rc;
-
-    if (!(flags & CLONE_NEW_ANY)) {
-        return ns_fork(child, parent, flags);
-    }
-    bkl_enter();
-    rc = ns_fork(child, parent, flags);
-    bkl_exit();
-    return rc;
-}
-
 /** Build the memory, stack, identities, namespaces and shared or copied
  * files of a child of `parent`, as `req` asks, without starting it. The
  * caller may sleep. Return the child, or NULL with
@@ -3664,7 +3649,7 @@ static process_t *fork_build(process_t *parent, const struct fork_req *req, int3
     if (rc != 0) {
         goto fail;
     }
-    rc = fork_namespaces(child, parent, req->flags);
+    rc = ns_fork(child, parent, req->flags);
     if (rc != 0) {
         goto fail;
     }
@@ -3715,10 +3700,10 @@ fail:
  *
  * It runs without the big lock, as Linux's copy_process does: each part is
  * copied under the lock that guards it, and the attach under the list lock and
- * the signal state's. The big lock is taken for a new namespace
- * (`fork_namespaces`), CLONE_INTO_CGROUP, a mapped device (`spaces_join`), a
- * directory of a type that needs it (`fs_own`) and an LDT. The child's first
- * run holds it no more than the parent does.
+ * the signal state's. The big lock is taken for the queues of a new IPC
+ * namespace (`nsset_copy`), CLONE_INTO_CGROUP, a mapped device
+ * (`spaces_join`), a directory of a type that needs it (`fs_own`) and an LDT.
+ * The child's first run holds it no more than the parent does.
  */
 static int32_t do_fork(isr_params_t *params, const struct fork_req *req)
 {

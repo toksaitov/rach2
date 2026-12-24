@@ -42,7 +42,12 @@ by its path; ops.c by the first part of its name, which each record of its
 bytes, of its target and of its attributes repeats. A file of `saves`, synced
 and then saved by renames over it, must be there from its first sync on and
 hold one of its generations whole, and its name with `.new` none or one of
-them. A copy of `copies`, never synced, must hold its own bytes in every
+them. The file of maps.c must hold in each sector one number of the process
+that stores there, or the first words of a number and the rest of the one
+before, since a write-back may meet a store; no slot may hold a lower number
+than the last whose msync, fsync or fdatasync had returned before the cut; and
+the file must end where the load put its end since the last fsync that kept
+it. A copy of `copies`, never synced, must hold its own bytes in every
 block below its size, since it has no hole.
 
 The replay is checked first: with every write kept, the volume must equal
@@ -182,6 +187,18 @@ COMMITS = re.compile(r"/git(/.*)?")
 COMMITS_READY = "/ready"
 
 
+# The file of maps.c's load, whose every sector is a slot of one of its
+# SLOT_WRITERS writers below SLOT_PAGES pages and of its ender past them, up to
+# TAIL_PAGES pages more: SLOT_WORDS words, each its number in the high half
+# and a check of the number and the word's place in the low half.
+MAPPED = "/mapped"
+SLOT_PAGES = 192
+TAIL_PAGES = 16
+SLOT_WRITERS = 8
+SECTOR = 512
+SLOT_WORDS = SECTOR // 4
+
+
 def moved_from(i):
     """The path of the synced file of thing `i` of load.c's `moves` before
     its move."""
@@ -255,6 +272,40 @@ def sized(i):
     written = zeros if i % 2 == 0 else \
         zeros[:SIZE_GROWN - 1] + b"B" + zeros[SIZE_GROWN:]
     return [b"A" * SIZE_BLOCK, kept, written[:SIZE_GROWN], zeros, written]
+
+
+def slot_word(p, page, j, n):
+    """Word `j` of the sector of process `p` of maps.c in page `page` that
+    holds number `n`, as its `word_of` makes it."""
+    if n == 0:
+        return 0
+    h = (n * 0x9E3779B1 + page * 0x85EBCA77 + (p * SLOT_WORDS + j) * 0xC2B2AE3D) & 0xFFFFFFFF
+    h = (h ^ h >> 15) * 0x2C1B3C6D & 0xFFFFFFFF
+    return n << 16 | (h ^ h >> 16) & 0xFFFF
+
+
+def slot_numbers(p, page, data):
+    """The numbers of the first and the last word of the sector `data` of
+    process `p` in page `page`, or None when it is not whole. Its words are
+    stored from the first on, and a write-back takes the page's write access
+    before it copies the page, so a sector holds one number, or some first
+    words of a later one than the rest; each word carries its own check."""
+    words = struct.unpack("<%dI" % SLOT_WORDS, data)
+    first, last = words[0] >> 16, words[-1] >> 16
+    n = first
+    for j, w in enumerate(words):
+        if w >> 16 != n:
+            if n == last:
+                return None
+            n = last
+        if w != slot_word(p, page, j, n):
+            return None
+    return (first, last) if first >= last else None
+
+
+# What `slot_numbers` said of the sectors of each page a process has read, by
+# the page and its bytes: most pages are the same from one cut to the next.
+PAGES_READ = {}
 
 
 class Entry:
@@ -400,6 +451,7 @@ class Reader:
         self.moved = moved
         self.faults = []
         self.seen = set()
+        self.slots = None
         if vol.bsize != CHUNK:
             raise ValueError("the volume's block is %d bytes, not %d" % (vol.bsize, CHUNK))
 
@@ -632,6 +684,36 @@ class Reader:
                         "bytes that are not its own: %r" % (path, child, size, k, blocks[k], got[:24]))
         return None
 
+    def read_slots(self, path, child, ptrs, size):
+        """Read the sectors of the file of maps.c's load at `path`, inode
+        `child`, into `slots`: its size, and the number in the last word of
+        each writer's slot, by writer and page. A sector of a writer that is not whole is a fault,
+        and so is one of the tail that holds bytes the ender never stored. A
+        writer's sector holds its number, or the first words of one and the
+        rest of the number before."""
+        blocks = self.mapped(ptrs, size)
+        slots = {}
+        for page in range((size + CHUNK - 1) // CHUNK):
+            data = self.block(blocks.get(page, 0))
+            tail = page >= SLOT_PAGES
+            known = PAGES_READ.get((page, data))
+            if known is None:
+                known = [slot_numbers(SLOT_WRITERS if tail else s, page,
+                                      data[s * SECTOR:(s + 1) * SECTOR])
+                         for s in range(CHUNK // SECTOR)]
+                PAGES_READ[(page, data)] = known
+            for s, got in enumerate(known):
+                if page * CHUNK + s * SECTOR >= size:
+                    break
+                if got is None or not tail and got[0] - got[1] > 1:
+                    at = s * SECTOR
+                    self.faults.append("%s, inode %d: sector %d of page %d, block %d, is not whole: "
+                                       "%r" % (path, child, s, page, blocks.get(page, 0),
+                                               data[at:at + 16]))
+                elif not tail:
+                    slots[(s, page)] = got[1]
+        self.slots = (size, slots)
+
     def check_attributes(self, path, child, acl, name):
         """List the attributes of `path`, inode `child`, in block `acl`, that
         hold another file's value."""
@@ -731,6 +813,9 @@ class Reader:
                 self.seen.add(child)
                 found.update(self.walk(child, p))
             elif kind == 0x8000 and (p == COMMITS_READY or COMMITS.fullmatch(p)):
+                found[p] = (child, size, None, True)
+            elif kind == 0x8000 and p == MAPPED:
+                self.read_slots(p, child, ptrs, size)
                 found[p] = (child, size, None, True)
             elif kind == 0x8000 and p in LARGE_SIZES:
                 # Sparse and past 2 GiB: e2fsck says whether the superblock
@@ -970,6 +1055,59 @@ def unmended(output, parent_ok):
     return bad
 
 
+class Stored:
+    """What the notes of maps.c's load say of its file: from which cut on each
+    slot must hold at least which number, since the msync, fsync or fdatasync
+    that covered it had returned; and the ends the ender gave the file, each
+    from the cut at which it may be there, with the cuts from which an fsync
+    keeps them."""
+
+    def __init__(self, notes, entries):
+        self.slots = {}
+        self.ends = []
+        self.ended = []
+        for note in notes:
+            at = prefix(entries, int(note[-1]))
+            if note[0] == "held":
+                for pair in note[2:-1]:
+                    page, number = pair.split(":")
+                    needs, numbers = self.slots.setdefault((int(note[1]), int(page)), ([], []))
+                    needs.append(at)
+                    numbers.append(int(number))
+            elif note[0] == "ending":
+                if int(note[1]) != len(self.ends):
+                    raise ValueError("the end %s comes after %d" % (note[1], len(self.ends)))
+                self.ends.append((at, int(note[2])))
+            elif note[0] == "ended":
+                self.ended.append((at, int(note[1])))
+
+    def faults(self, read, cut):
+        """What is wrong at cut `cut` with the file, of which `Reader.read_slots`
+        read `read`, None for no file; and how many slots it had to keep."""
+        if not self.ended or self.ended[0][0] > cut:
+            return [], 0
+        if read is None:
+            return ["%s, synced, is not there" % MAPPED], 0
+        size, slots = read
+        bad = []
+        kept = 0
+        first = self.ended[bisect.bisect_right(self.ended, (cut, len(self.ends))) - 1][1]
+        ends = [end for at, end in self.ends[first:] if at <= cut]
+        if size not in ends:
+            bad.append("%s ends at %d, and since the end the last fsync kept, step %d, the load "
+                       "put it only at %s" % (MAPPED, size, first, ends[:8]))
+        for (p, page), (needs, numbers) in sorted(self.slots.items()):
+            n = bisect.bisect_right(needs, cut)
+            if n == 0:
+                continue
+            kept += 1
+            got = slots.get((p, page))
+            if got is not None and got < numbers[n - 1] or got is None and page * CHUNK >= size:
+                bad.append("%s: the slot of process %d in page %d holds number %s, and a sync had "
+                           "kept %d" % (MAPPED, p, page, got, numbers[n - 1]))
+        return bad, kept
+
+
 class Run:
     """A logged run and its cuts, shared by the processes that judge them."""
 
@@ -993,6 +1131,7 @@ class Run:
         self.moved_cache = {}
         self.removed = self.dir_removals()
         self.named = self.named_nodes()
+        self.stored = Stored(self.notes, self.entries)
 
     def windows(self):
         """Each synced file's kind, paths, the note from which it had each,
@@ -1277,7 +1416,8 @@ class Image:
             faults, synced = judge_image(self.path, self.map, self.run.synced,
                                          self.run.moved_at(cut), cut, self.run.named,
                                          self.at, self.run.group, self.run.saved,
-                                         self.run.names_at, self.run.removed)
+                                         self.run.names_at, self.run.removed,
+                                         stored=self.run.stored)
             self.synced += synced
             if copy is not None and not faults:
                 shutil.copyfile(self.path, copy)
@@ -1391,7 +1531,7 @@ class Mounter:
                 img = v.read()
             more, _ = judge_image(self.slots[n], img, run.synced, run.moved_at(c), c, run.named,
                                   at, run.group, run.saved, run.names_at, run.removed,
-                                  mended=True)
+                                  mended=True, stored=run.stored)
             faults += more
             if faults:
                 failed.append((c, f, kept, ["after the mount's repair: " + x for x in faults]))
@@ -1406,7 +1546,7 @@ class Mounter:
 
 
 def judge_image(path, img, synced, moved, cut, named=None, flush=-1, group=GROUP, saved=None,
-                names_at=None, removed=None, mended=False):
+                names_at=None, removed=None, mended=False, stored=None):
     """The faults of the volume at `path`, `img` its bytes, at cut `cut`,
     `moved` the paths of the directories whose rename is live at it:
     e2fsck's lines a stop may not leave, the files that hold other bytes, the
@@ -1421,7 +1561,8 @@ def judge_image(path, img, synced, moved, cut, named=None, flush=-1, group=GROUP
     have at the cut, which are looked for only when it is not found whole
     under its own. With `mended`, after the mount's repair, a link count
     that differs from the names of an inode an entry names is a fault too
-    (`unmended`)."""
+    (`unmended`). `stored` is what the notes say of the file of maps.c, whose
+    slots kept count as synced files."""
     env = dict(os.environ, LC_ALL="C", E2FSCK_CONFIG="/dev/null")
     p = subprocess.run(["e2fsck", "-fn", path], stdin=subprocess.DEVNULL,
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, check=False)
@@ -1506,6 +1647,10 @@ def judge_image(path, img, synced, moved, cut, named=None, flush=-1, group=GROUP
             _, got, _, own = found[there[0]]
             faults.append("%s, synced with %d bytes, holds %d bytes %s"
                           % (there[0], size, got, "of another digest" if own else "not its own"))
+    if stored is not None:
+        bad, slots = stored.faults(reader.slots if reader else None, cut)
+        faults += bad
+        kept += slots
     for name, need in (saved or {}).items():
         if need <= cut and not (name in found and found[name][3]):
             faults.append("%s, saved by a rename over it, %s"

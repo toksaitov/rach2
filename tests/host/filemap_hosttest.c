@@ -1232,8 +1232,10 @@ static int same(const char *s, const char *want)
  * which Linux's shmem_zero_setup gives its file (mm/shmem.c:5383-5389); no
  * entry and no description, so /proc/PID/maps names it by its path alone;
  * its own pages in memory; and an inode number of the mount of memfds, a new
- * one for each, where a mapped file has none. Each release takes it off the
- * list of mappings and gives back what it holds.
+ * one for each, where a mapped file has none. The list of mappings has the
+ * mapped file and never such memory, whose table counts its mapping. Each
+ * release gives back what the mapping holds, the file's leaves the list, and
+ * the memory's leaves the list as it is.
  */
 static void anon_shared_rows(void)
 {
@@ -1263,18 +1265,21 @@ static void anon_shared_rows(void)
     check(file->path == NULL && filemap_entry(file) != NULL && filemap_entry(file)->ofd == &ofd &&
               filemap_ofd(file) == &ofd && filemap_anon_ino(file) == 0u,
           "a mapped file keeps its descriptor's copy and no such number");
-    check(maps == (struct filemap *)file && maps->next == (struct filemap *)b &&
-              maps->next->next == (struct filemap *)a && maps->next->next->next == NULL,
-          "each is on the list of mappings");
+    check(maps == (struct filemap *)file && maps->next == NULL &&
+              ((struct filemap *)a)->pprev == NULL && ((struct filemap *)b)->pprev == NULL,
+          "the mapped file alone is on the list of mappings");
+    check(filemap_shmem(a)->maps == 1 && filemap_shmem(b)->maps == 1,
+          "and the table of shared anonymous memory counts its mapping");
     b->release(b);
     check(shmem_frees == 1 && backing_releases == 0 && maps == (struct filemap *)file &&
-              maps->next == (struct filemap *)a,
-          "a release of shared anonymous memory frees its pages and leaves the list");
+              maps->next == NULL,
+          "a release of shared anonymous memory frees its pages and not the list's");
     file->release(file);
-    check(shmem_frees == 1 && backing_releases == 1 && maps == (struct filemap *)a,
-          "a release of a mapped file gives its descriptor back");
+    check(shmem_frees == 1 && backing_releases == 1 && maps == NULL,
+          "a release of a mapped file gives its descriptor back and empties the list");
     a->release(a);
-    check(shmem_frees == 2 && maps == NULL, "and the last release empties the list");
+    check(shmem_frees == 2 && backing_releases == 1 && maps == NULL,
+          "and the last release frees the other memory's pages");
 }
 
 /**
