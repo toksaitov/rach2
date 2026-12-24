@@ -601,8 +601,8 @@ uint64_t tick_count(void)
 {
     return ++host_ticks;
 }
-/** Panic: fd.c takes the mount's namespace lock only on a type that sets
- * `ns_serialised`, which ext2 does not. */
+/** Panic: no call of the test takes a namespace lock, which ext2 has no use
+ * for. */
 void vfs_ns_lock(struct vfs_mount *mnt)
 {
     (void)mnt;
