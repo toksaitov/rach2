@@ -1,6 +1,6 @@
 # How the fourteenth system was put together
 
-The fourteenth system is a kernel alone, over the thirteenth, 596069cf3 ([thirteenth.md](thirteenth.md)). It is `later/fourteenth`, closed at 28883a4b9 on 24 December 2026 at 05:50; times are UTC+6. A branch goes in when a second reader has said yes to it.
+The fourteenth system is a kernel alone, over the thirteenth, 596069cf3 ([thirteenth.md](thirteenth.md)). It is `later/fourteenth`, closed at 18bd2ac75 on 24 December 2026 at 06:17, after a first close at 28883a4b9 at 05:50; times are UTC+6. A branch goes in when a second reader has said yes to it.
 
 | Its parts, in the order of the merges | The reader's yes |
 |---|---|
@@ -42,11 +42,30 @@ Six moves between two ext2 volumes, three each way, were cut at once, 10 s later
 
 Every removal looks through the table of mounts for a volume that was given files. With many containers that is a long table under one lock; a count of such volumes would save the look. It stays for later.
 
+## The bus that stood still
+
+The fourteenth was closed at 28883a4b9 and opened again, since a restart of the thirteenth could take 175 s in place of 2: `systemd-logind` and the compositor did not end. The kernel of the hung guest, read from outside 8 s after `systemctl poweroff`, had its four processors idle and the big lock free. `systemd-logind` slept in `ppoll` for the answer to a D-Bus call, `dbus-broker` and PID 1 slept in `epoll_wait` with nothing on their ready lists, and no Unix socket in the system had an unread byte. So the message was in the broker.
+
+`dbus-broker` sends one message with descriptors to a connection at a time. It asks `SIOCOUTQ` whether the receiver has read it, and else waits for the next `EPOLLOUT` of an edge-triggered epoll. Linux gives that edge whenever a message is freed (`unix_write_space`). c47c26293, in the thirteenth, gave it only at a receive that found the queue full, which one small message never makes. The connection then waited until its program itself sent something. Loop d found the place by reading, and showed with one message of 100 bytes that no edge came on any kernel with that change; Linux and the twelfth give it.
+
+c47c26293 says that nobody waits for room at a queue that is not full, its rows in the host test check just that, and both of its readers let it pass. That holds for a thread asleep in a send, and not for a program at an edge-triggered epoll, which may wait until the queue is empty.
+
+18bd2ac75 takes the change back whole. The same guest, each kernel once:
+
+| Kernel | `systemctl poweroff` |
+|---|---|
+| `0838f347a7b2`, the thirteenth | over 120 s, in both of two runs |
+| `21dc1c6c0460`, of 28883a4b9 | hung in the same place, stopped after it was read |
+| 28883a4b9 with `unix.c` of 18bd2ac75 | 1.3 s |
+| `later/unix-room-edge`, 953806c09 | 1.4 s |
+
+The last is loop d's narrower form for the fifteenth: each message that goes wakes the sender's pollers, and only a queue found full wakes the threads asleep in a send.
+
 ## Checks
 
 Each ran once in guests of four processors with their disks in memory.
 
-| | c453e2e2b, before the moves | 3d21df68f, the closed head's kernel |
+| | c453e2e2b, before the moves | 3d21df68f, with the moves |
 |---|---|---|
 | Three kernels link | yes | yes |
 | 10,145 paths, asked beside renames and at rest, on x86-64, i686 and the lock checker's | 0 wrong | 0 wrong |
@@ -62,7 +81,7 @@ Two loops made the last join at the same time, and the two trees were the same t
 
 ## The kernel and the system
 
-The kernels, linked from the closed head: x86-64 `21dc1c6c0460020a67ba01a593fa44b11f09e89743569ab3e42ae5516ad4dc75`, i686 `c550f399f796924ee1331429f358d2f9c81cd4ae037ca177a82d43e8e3ad150f`. [release-system.md](../92-apps/release-system.md) has the system and its twin.
+The kernels, linked from the closed head 18bd2ac75: x86-64 `4df55670bc51edf3b121fdc12168a21172469610eacf63800b94fe52e80761d0`, i686 `8be4b42ada7a873bdd01ed59c13a0d4d42592559ba3e8bf41af5e78257e505f2`. The checks above ran on the head before it, whose file system code is the same; `unix-hosttest` passes at this one. [release-system.md](../92-apps/release-system.md) has the system and its twin.
 
 `link(2)` changed, and yet the system came out with the thirteenth's path, since of the manual pages only those that `nix/system/default.nix` lists are among its sources. The sentence in `nix/Readme.md` that says so gives it a path of its own.
 
