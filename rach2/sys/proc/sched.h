@@ -112,8 +112,7 @@ int sched_is_enabled(void);
  * the scheduler is off or there is no current process, and, before the
  * idle tasks exist, when nothing else may run. After a switch the call
  * returns in the calling process once a later switch comes back to it,
- * with its interrupt flag as it was. The caller holds the big lock, which
- * stays held across the switch.
+ * with its interrupt flag as it was. The caller holds no spinlock.
  */
 void schedule(void);
 
@@ -289,19 +288,17 @@ void sched_wake_list(const struct wake_list *l);
  * outside the set moves to one inside it. A running process leaves before
  * this returns: the caller switches now, and a remote process is asked to
  * switch and waited for without signals ending the wait. A newer mask
- * permitting its current processor also ends the wait. The big lock is
- * held on entry and return; the call may sleep and the target may end
- * meanwhile, so its caller must not use `p` afterwards without a new lookup.
+ * permitting its current processor also ends the wait. The call may sleep and
+ * the target may end meanwhile, so its caller must not use `p` afterwards
+ * without a new lookup, unless it holds the record.
  */
 void sched_set_affinity(process_t *p, uint64_t mask);
 
 /**
  * The body of each processor's idle task, which does not return: switch to
  * whatever its queues have to run, or a busier processor's fair queue
- * gives, and with nothing, wait for an interrupt with the big lock let go
- * (`idle_wait_irq_off`), which stops the tick until the next event.
- * Entered holding no big lock, which the idle task never holds but to drain
- * the loopback backlog.
+ * gives, and with nothing, wait for an interrupt (`idle_wait_irq_off`), which
+ * stops the tick until the next event.
  */
 void sched_idle_loop(void);
 
@@ -325,9 +322,8 @@ void sched_idle_awake(void);
  * interrupts off: where `schedule` returns past `switch_context`, at a
  * forked child's first return (`ret_from_fork`, isr_handler.s) and at a
  * kernel thread's first entry (`setup_process_stack`). It clears the
- * outgoing thread's `on_cpu`, drops the processor's reference to one that
- * has ended (`proc_task_dead`), and takes the big lock at the incoming
- * thread's own depth.
+ * outgoing thread's `on_cpu` and drops the processor's reference to one that
+ * has ended (`proc_task_dead`).
  */
 void schedule_tail(void);
 
@@ -496,14 +492,12 @@ void sched_service_point(void);
 
 /**
  * Give way inside a long walk, between two bounded batches of its work, as
- * Linux's cond_resched: the service point (`sched_service_point`), which
- * lets a processor that has claimed the big lock have it and takes the
- * switch the tick asked for, when interrupts are on outside an interrupt
+ * Linux's cond_resched: the service point (`sched_service_point`), which takes
+ * the switch the tick asked for, when interrupts are on outside an interrupt
  * handler; nothing otherwise, as Linux's __cond_resched tests
  * irqs_disabled (kernel/sched/core.c:7287-7292). Every spinlock is taken
  * with interrupts off (lib/spinlock.h), so interrupts on means no spinlock
- * is held. The caller holds no pointer that another thread could free or
- * change while the big lock is let go.
+ * is held.
  */
 void sched_give_way(void);
 
@@ -557,13 +551,13 @@ uint32_t sched_work_count(unsigned int index);
  * needs the `cli`, and one that returns to ordinary work does not.
  */
 
-/** Wait for an interrupt, with the big lock let go, and return with
+/** Wait for an interrupt and return with
  * interrupts off, as `sti; hlt; cli` does. The caller enters with them off,
  * having tested its condition. When the loopback backlog has datagrams, they
  * are delivered instead and the call returns without the wait. */
 void idle_wait_irq_off(void);
 
-/** Wait for an interrupt, with the big lock let go, and return with the
+/** Wait for an interrupt and return with the
  * interrupt flag as it was, which is set for every caller, as `sti; hlt`
  * leaves it. The caller tests its condition again in a loop, since a wake
  * that comes between its test and the halt ends no wait. */
@@ -581,9 +575,8 @@ int sched_all_idle(void);
  * preempted it (`arch_cpu_preempted`). With `owner` NULL, the lock is
  * passing to a waiter ahead, and only the caller's own state counts.
  * Returns 1 after the pause, and 0 at once, for the caller to sleep
- * instead, when the owner does not run so, when the caller needs a switch,
- * or when its big lock may hold up the owner or another processor
- * (`bkl_spin_ok`). `owner` is compared, never read, so an owner that has
+ * instead, when the owner does not run so or when the caller needs a switch.
+ * `owner` is compared, never read, so an owner that has
  * since given the lock up and exited does no harm. Interrupts on.
  */
 int sched_spin_on(const process_t *owner, int cpu);
