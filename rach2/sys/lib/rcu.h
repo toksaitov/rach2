@@ -91,6 +91,16 @@ void call_rcu_hurry(struct rcu_head *head, void (*func)(struct rcu_head *head));
  */
 void synchronize_rcu(void);
 
+/**
+ * Wait until the grace-period thread has run the callbacks queued so far on
+ * the caller's processor, when more than RCU_MANY wait on all: the work of a
+ * return to user mode (WORK_RCU) of a thread that queued one then. So a
+ * program that makes and removes files, or processes, faster than one thread
+ * frees them waits for it and does not fill the kernel's heap. Sleeps, as
+ * `synchronize_rcu`.
+ */
+void rcu_throttle(void);
+
 /** A quiescent state of the running processor: from `schedule` and from a
  * service point, with interrupts off. */
 void rcu_qs(void);

@@ -99,6 +99,10 @@ void waketime_return(void)
 void mem_high_return(void)
 {}
 
+/** No callback of RCU waits in these rows. */
+void rcu_throttle(void)
+{}
+
 /** The signals deliverable to the thread now. */
 static uint64_t deliverable(void)
 {
