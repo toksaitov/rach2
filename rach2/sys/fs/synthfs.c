@@ -17,6 +17,7 @@
 #include "../watchdog.h"
 #include "../audio/asound.h"
 #include "../evdev.h"
+#include "../proc/smp.h"
 
 /* A path component as a (pointer, length) slice; the path is not modified. */
 struct comp {
@@ -604,6 +605,14 @@ static int conf_place(int entry, int *up, int *key)
     return 1;
 }
 
+int synth_sys_of_interfaces(int entry)
+{
+    int up, key;
+
+    return entry == SYNTH_SYS_IPV6_CONF || entry == SYNTH_SYS_IPV4_CONF ||
+           conf_place(entry, &up, &key);
+}
+
 /* The entries outside a range of `synth_sys_writable`'s that take a write. */
 static const int sys_writable_lone[] = {SYNTH_SYS_HOSTNAME,
                                         SYNTH_SYS_DOMAINNAME,
@@ -762,6 +771,21 @@ int synth_sys_parent(int entry)
         return -1;
     }
     return sys_parent_any(entry);
+}
+
+int synth_sys_nth(int dir, int n)
+{
+    int conf = synth_sys_of_interfaces(dir), i;
+
+    /* The entries of the interfaces' settings, some thousand, are in no other
+     * directory. */
+    for (i = 1; i < synth_sys_count();
+         i = i + 1 == SYNTH_SYS_TABLE && !conf ? SYNTH_SYS_REGISTERED : i + 1) {
+        if (sys_parent_any(i) == dir && synth_sys_parent(i) == dir && n-- == 0) {
+            return i;
+        }
+    }
+    return -1;
 }
 
 const char *synth_sys_text(int entry)
@@ -2063,13 +2087,32 @@ static int synth_classify_block_dir(const struct comp *c, int n, int key, struct
     return synth_classify_sys_attr(c, n, SYSFS_BLOCK_DISK, key, vp);
 }
 
+/** Classify the components `c` of `n`, at least one, below a directory that has
+ * an entry for each disk: by its name in /sys/block, or with `dev` by its
+ * MAJOR:MINOR in /sys/dev/block. The caller holds the big lock, so that the
+ * name, the key and what is below it are of one disk. */
+static int synth_classify_sys_disk(const struct comp *c, int n, int dev, struct vpath *vp)
+{
+    int key = dev ? sysfs_block_devno(c[0].s, c[0].len) : sysfs_block_find(c[0].s, c[0].len, -1);
+
+    if (key < 0) {
+        vp->kind = VNODE_ENOENT;
+        return vp->kind;
+    }
+    if (dev && n == 1) {
+        vp->sysent = sysfs_block_whole(key) == key ? SYSFS_BLOCK_DISK : SYSFS_BLOCK_PART;
+        vp->syskey = key;
+        vp->kind = VNODE_SYS_LINK;
+        return vp->kind;
+    }
+    return synth_classify_block_dir(c + 1, n - 1, key, vp);
+}
+
 /** Classify the components `c` of `n` below /sys/block, a directory for
  * each disk, or below /sys/dev with `dev`, whose `block` has a link named
  * MAJOR:MINOR for each disk node, which leads to its directory. */
 static int synth_classify_sys_block(const struct comp *c, int n, int dev, struct vpath *vp)
 {
-    int key;
-
     vp->kind = VNODE_SYS_DIR;
     if (dev && n >= 1 && comp_eq(c[0], "char")) {
         vp->sysent = SYSFS_DEV_CHAR;
@@ -2087,18 +2130,10 @@ static int synth_classify_sys_block(const struct comp *c, int n, int dev, struct
         vp->sysent = dev ? SYSFS_DEV_BLOCK : SYSFS_BLOCK;
         return vp->kind;
     }
-    key = dev ? sysfs_block_devno(c[0].s, c[0].len) : sysfs_block_find(c[0].s, c[0].len, -1);
-    if (key < 0) {
-        vp->kind = VNODE_ENOENT;
-        return vp->kind;
-    }
-    if (dev && n == 1) {
-        vp->sysent = sysfs_block_whole(key) == key ? SYSFS_BLOCK_DISK : SYSFS_BLOCK_PART;
-        vp->syskey = key;
-        vp->kind = VNODE_SYS_LINK;
-        return vp->kind;
-    }
-    return synth_classify_block_dir(c + 1, n - 1, key, vp);
+    bkl_enter();
+    synth_classify_sys_disk(c, n, dev, vp);
+    bkl_exit();
+    return vp->kind;
 }
 
 /** Classify the components `c` of `n` in the directory of radio switch
@@ -2152,7 +2187,10 @@ static int synth_classify_sys_class(const struct comp *c, int n, struct vpath *v
     } else if (comp_eq(c[0], "net") && n == 1) {
         vp->sysent = SYSFS_CLASS_NET;
     } else if (comp_eq(c[0], "net")) {
-        return synth_classify_sys_net(c + 1, n - 1, vp);
+        bkl_enter(); /* the name and what is below it are of one interface */
+        synth_classify_sys_net(c + 1, n - 1, vp);
+        bkl_exit();
+        return vp->kind;
     } else if (comp_eq(c[0], "ieee80211") && n == 1) {
         vp->sysent = SYSFS_CLASS_IEEE80211;
     } else if (comp_eq(c[0], "ieee80211") && phy_number(c[1]) >= 0) {

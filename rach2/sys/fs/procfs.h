@@ -146,6 +146,11 @@ int procfs_fd_count(int pid);
  */
 int procfs_open(const struct vpath *vp, int flags);
 
+/** Whether `procfs_open` of the file `vp` for reading runs under the big lock:
+ * of a table of mounts, a vector's file, the ACPI call file and the memory of a
+ * PCI function's BAR. Any other takes it itself for a text that needs it. */
+int procfs_open_big(const struct vpath *vp);
+
 /** The inode of /proc/irq for vector -1, its vector's directory at attr 0,
  * or its requested and effective mask files at attrs 1 and 2. */
 uint32_t procfs_ino_irq(int vector, int attr);
@@ -223,6 +228,13 @@ int procfs_readlink_self(const struct vpath *vp, char *buf, int cap);
  * root's path (`vfs_node_path`).
  */
 int procfs_readlink_dir(int pid, int root, char *buf, int cap);
+
+/** The path of the calling process's root from the root of the mount table,
+ * into the VFS_PATH_MAX bytes at `out`: "/" for a process with no root of its
+ * own. 0; -EBUSY for a root on a mount being unmounted; or the error
+ * `vfs_node_path` gives for the root. Needs no big lock (`root_path_of`). May
+ * sleep. */
+int procfs_root_path(char *out);
 
 /**
  * The target of /proc/<pid>/ns/<kind>, "KIND:[INUM]", into `buf` of `cap`
@@ -419,8 +431,8 @@ int procfs_fd_is_sys(struct fd_entry *e);
 
 /** Whether `e` is of type FD_TYPE_PROC and an fstat of it needs no big
  * lock: its inode number, mode and owner are words of the open's record and
- * of constant tables. A file of /sys, of /proc/asound or of /proc/sys looks
- * its mode up among what the big lock guards. */
+ * of tables that are constant or have a lock of their own. A file of
+ * /proc/asound looks its mode up among what the big lock guards. */
 int procfs_fd_stat_unlocked(const struct fd_entry *e);
 
 /** The inode of the /sys directory `node`, with its device `key`, when

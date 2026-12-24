@@ -1751,6 +1751,22 @@ static int root_path_of(const struct vfs_ref *root, int named, char *out, uint32
     return rc;
 }
 
+int procfs_root_path(char *out)
+{
+    struct vfs_ref root;
+    int rc, gone = 0;
+
+    root.mnt = NULL;
+    if (!current_proc || proc_dir_hold(current_proc, 1, &root) != 0 || !root.mnt) {
+        out[0] = '/';
+        out[1] = '\0';
+        return 0;
+    }
+    rc = root_path_of(&root, 0, out, VFS_PATH_MAX, &gone);
+    dir_let_go(&root);
+    return rc;
+}
+
 /** The text of the root link of a process whose root is `root`, which the
  * caller holds, into `buf` of `cap` bytes: "/" for none, or the path of it
  * from the caller's root, with `path` and `named` as `root_path_of` takes them
@@ -4186,9 +4202,11 @@ static const char *path_seen(const char *path, const char *prefix);
  * reader sees it from its root, and whole when it is outside that root. */
 static void table_path_target(struct procfs_text *t, const char *path)
 {
+    int big = path_lock(NULL); /* a move changes where the root is mounted */
     char *prefix = mount_root_path(current_proc);
     const char *seen = path_seen(path, prefix ? prefix : "");
 
+    path_unlock(big);
     ap_str(t, seen ? seen : path);
     kfree(prefix);
 }
@@ -6497,7 +6515,8 @@ static int synth_mount_of(const struct vfs_mount *m, uint64_t dev)
 }
 
 /* A descriptor that is on no mount, such as a pipe, is asked for without the
- * big lock, and its device leaves before the walk. The walk needs the lock,
+ * big lock, and its device leaves before the walk, as does a node whose mount
+ * the caller holds as the hint. The walk needs the lock,
  * under which a record stays in its slot, and passes by a mount that is not
  * active: one being made has no files yet. */
 uint32_t procfs_synth_mount_id(uint64_t dev, const struct vfs_mount *hint)
@@ -6508,12 +6527,12 @@ uint32_t procfs_synth_mount_id(uint64_t dev, const struct vfs_mount *hint)
     if (dev != DEVFS_FSID && dev != PROCFS_FSID && dev != SYSFS_FSID && !pts_dev_is(dev)) {
         return 0;
     }
+    if (hint && synth_mount_of(hint, dev)) {
+        return procfs_mount_id(hint);
+    }
     big = !bkl_held();
     if (big) {
         bkl_enter();
-    }
-    if (hint && synth_mount_of(hint, dev)) {
-        id = procfs_mount_id(hint);
     }
     for (j = 0; id == 0 && j < vfs_mount_slots(); j++) {
         const struct vfs_mount *m = vfs_mount_at(j);
@@ -8175,8 +8194,7 @@ int procfs_fd_stat_unlocked(const struct fd_entry *e)
 {
     const struct procfs_file *pf = (const struct procfs_file *)e->priv;
 
-    return e->type == FD_TYPE_PROC && pf && pf->origin_file != SYNTH_SYS_UEVENT &&
-           pf->origin_file != SYNTH_PROC_ASOUND && pf->origin_file != SYNTH_PROC_SYSCTL;
+    return e->type == FD_TYPE_PROC && pf && pf->origin_file != SYNTH_PROC_ASOUND;
 }
 
 uint32_t sysfs_ino(int node, int key, int file)
@@ -8243,23 +8261,39 @@ int sysfs_usb_key(const struct usb_sys_row *r)
     return key;
 }
 
+/*
+ * The tables of the disks, the interfaces and the USB devices are the big
+ * lock's. What /sys asks of one, by a name or a key, takes that lock for the
+ * question, so that a walk, a stat or a listing of /sys holds it for the names
+ * of these devices alone. A device may go between two questions, and the second
+ * then finds none; who needs both to be of one device holds the lock over them,
+ * as the classification of a path does (`synth_classify_sys_disk`).
+ */
+
 int sysfs_usb_pci_key(int key)
 {
-    return xhci_pci_address((key >> 28) & 3);
+    int at;
+
+    bkl_enter();
+    at = xhci_pci_address((key >> 28) & 3);
+    bkl_exit();
+    return at;
 }
 
 /** The entry of the USB device `key` in the USB stack's table, with its row
  * in `*r`, or -1 when the device is not there. */
 static int sysfs_usb_find(int key, struct usb_sys_row *r)
 {
-    int i;
+    int i, found = -1;
 
-    for (i = 0; i < USB_MAX_DEVICES; i++) {
+    bkl_enter();
+    for (i = 0; i < USB_MAX_DEVICES && found < 0; i++) {
         if (usb_core_row(i, r) == 0 && sysfs_usb_key(r) == key) {
-            return i;
+            found = i;
         }
     }
-    return -1;
+    bkl_exit();
+    return found;
 }
 
 /** Whether the PCI function `key` is one of the machine's, which the list of
@@ -8370,7 +8404,7 @@ int sysfs_pci_attr_present(int key, int attr)
 int sysfs_device_key(int node, int n)
 {
     struct usb_sys_row r;
-    int i, key, seen = 0;
+    int i, key, found, seen = 0;
 
     if (node == SYSFS_PCI_DEVICE) {
         key = pci_nth_key(n);
@@ -8395,15 +8429,18 @@ int sysfs_device_key(int node, int n)
         }
         return -1;
     }
-    for (i = 0; i < USB_MAX_DEVICES; i++) {
+    bkl_enter();
+    for (i = 0, found = -1; i < USB_MAX_DEVICES && found < 0; i++) {
         if (usb_core_row(i, &r) == 0 && (key = sysfs_usb_key(&r)) >= 0 && seen++ == n) {
-            return key;
+            found = key;
         }
     }
-    return -1;
+    bkl_exit();
+    return found;
 }
 
-/** The interface whose index is `index`, or NULL. */
+/** The interface whose index is `index`, or NULL. The caller holds the big
+ * lock, under which the interface stays. */
 static struct netdev *sysfs_netdev(int index)
 {
     int i;
@@ -8419,26 +8456,28 @@ static struct netdev *sysfs_netdev(int index)
 int sysfs_block_find(const char *name, int len, int disk)
 {
     struct devfs_disk_row row;
-    int i, k, got;
+    int i, k, got, found = -1;
 
-    for (i = 0; (got = devfs_disk_row(i, &row)) >= 0; i++) {
+    bkl_enter();
+    for (i = 0; found < 0 && (got = devfs_disk_row(i, &row)) >= 0; i++) {
         if (got == 0 || (disk < 0 ? row.partno != 0 : row.partno == 0 || row.whole != disk)) {
             continue;
         }
         for (k = 0; k < len && row.name[k] == name[k]; k++) {
         }
         if (k == len && row.name[k] == '\0') {
-            return i;
+            found = i;
         }
     }
-    return -1;
+    bkl_exit();
+    return found;
 }
 
 int sysfs_block_devno(const char *name, int len)
 {
     struct devfs_disk_row row;
     uint32_t major = 0, minor = 0, *at = &major;
-    int i, got;
+    int i, got, found = -1;
 
     for (i = 0; i < len; i++) {
         if (name[i] == ':' && at == &major && i > 0) {
@@ -8449,12 +8488,17 @@ int sysfs_block_devno(const char *name, int len)
             return -1;
         }
     }
-    for (i = 0; at == &minor && (got = devfs_disk_row(i, &row)) >= 0; i++) {
+    if (at != &minor) {
+        return -1;
+    }
+    bkl_enter();
+    for (i = 0; found < 0 && (got = devfs_disk_row(i, &row)) >= 0; i++) {
         if (got == 1 && row.major == major && row.minor == minor) {
-            return i;
+            found = i;
         }
     }
-    return -1;
+    bkl_exit();
+    return found;
 }
 
 void sysfs_block_name(int key, char *out, int cap)
@@ -8462,9 +8506,11 @@ void sysfs_block_name(int key, char *out, int cap)
     struct devfs_disk_row row;
     int k;
 
+    bkl_enter();
     for (k = 0; devfs_disk_row(key, &row) == 1 && row.name[k] && k < cap - 1; k++) {
         out[k] = row.name[k];
     }
+    bkl_exit();
     if (cap > 0) {
         out[k] = '\0';
     }
@@ -8473,11 +8519,16 @@ void sysfs_block_name(int key, char *out, int cap)
 int sysfs_block_whole(int key)
 {
     struct devfs_disk_row row;
+    int whole;
 
-    return devfs_disk_row(key, &row) == 1 ? row.whole : -1;
+    bkl_enter();
+    whole = devfs_disk_row(key, &row) == 1 ? row.whole : -1;
+    bkl_exit();
+    return whole;
 }
 
-int sysfs_block_loop(int key)
+/** `sysfs_block_loop` under the big lock. */
+static int block_loop_of(int key)
 {
     struct devfs_disk_row row;
     const char *p;
@@ -8491,6 +8542,16 @@ int sysfs_block_loop(int key)
         index = index * 10 + (*p - '0');
     }
     return !*p && loop_backing(index, &autoclear) ? index : -1;
+}
+
+int sysfs_block_loop(int key)
+{
+    int index;
+
+    bkl_enter();
+    index = block_loop_of(key);
+    bkl_exit();
+    return index;
 }
 
 /** Whether the strings `a` and `b` are the same. */
@@ -8604,28 +8665,33 @@ static int procfs_gen_blockattr(struct procfs_text *t, int node, int key, int at
 
 int sysfs_net_index(const char *name, int len)
 {
-    int i, k;
+    int i, k, index = -1;
 
-    for (i = 0; i < netdev_seen_count(); i++) {
+    bkl_enter();
+    for (i = 0; i < netdev_seen_count() && index < 0; i++) {
         const struct netdev *nd = netdev_seen_at(i);
 
         for (k = 0; nd && k < len && k < (int)sizeof(nd->name) && nd->name[k] == name[k]; k++) {
         }
         if (nd && k == len && (k == (int)sizeof(nd->name) || nd->name[k] == '\0')) {
-            return nd->index;
+            index = nd->index;
         }
     }
-    return -1;
+    bkl_exit();
+    return index;
 }
 
 void sysfs_net_name(int index, char *out, int cap)
 {
-    const struct netdev *nd = sysfs_netdev(index);
+    const struct netdev *nd;
     int k;
 
+    bkl_enter();
+    nd = sysfs_netdev(index);
     for (k = 0; nd && k < cap - 1 && k < (int)sizeof(nd->name) && nd->name[k] != '\0'; k++) {
         out[k] = nd->name[k];
     }
+    bkl_exit();
     if (cap > 0) {
         out[k] = '\0';
     }
@@ -8633,23 +8699,31 @@ void sysfs_net_name(int index, char *out, int cap)
 
 const char *sysfs_net_slot_name(int slot)
 {
+    const char *name = NULL;
     int i;
 
-    for (i = 0; i < netdev_seen_count(); i++) {
+    bkl_enter();
+    for (i = 0; i < netdev_seen_count() && !name; i++) {
         const struct netdev *nd = netdev_seen_at(i);
 
         if (nd && netdev_slot(nd) == slot) {
-            return nd->name;
+            name = nd->name;
         }
     }
-    return "";
+    bkl_exit();
+    return name ? name : "";
 }
 
 int sysfs_net_pci_key(int index)
 {
-    const struct netdev *nd = sysfs_netdev(index);
+    const struct netdev *nd;
+    int key;
 
-    return nd ? nd->pci_key : -1;
+    bkl_enter();
+    nd = sysfs_netdev(index);
+    key = nd ? nd->pci_key : -1;
+    bkl_exit();
+    return key;
 }
 
 /** Return the radio number of a visible interface, or -1. */
@@ -8658,10 +8732,12 @@ int sysfs_net_wiphy(int index)
     const struct wlan *wlan;
     int radio;
 
+    bkl_enter();
     rcu_read_lock();
     wlan = wlan_from_netdev(sysfs_netdev(index));
     radio = wlan ? (int)wlan->radio->index : -1;
     rcu_read_unlock();
+    bkl_exit();
     return radio;
 }
 
@@ -8678,19 +8754,43 @@ const char *sysfs_wlan_driver(int index)
     return name;
 }
 
+/** Whether the disk node `key` is there and is one the directory `node` of
+ * /sys is of: a partition for a partition's, a loop device with a file for a
+ * `loop`. */
+static int sysfs_block_exists(int node, int key)
+{
+    struct devfs_disk_row row;
+    int there;
+
+    bkl_enter();
+    there = devfs_disk_row(key, &row) == 1 && (node == SYSFS_BLOCK_PART) == (row.partno != 0) &&
+            (node != SYSFS_BLOCK_LOOP || block_loop_of(key) >= 0);
+    bkl_exit();
+    return there;
+}
+
+/** Whether the interface of index `index` is there. */
+static int sysfs_net_exists(int index)
+{
+    int there;
+
+    bkl_enter();
+    there = sysfs_netdev(index) != NULL;
+    bkl_exit();
+    return there;
+}
+
 int sysfs_device_exists(int node, int key)
 {
     struct usb_sys_row r;
-    struct devfs_disk_row row;
 
     if (node >= SYSFS_WLAN_PHY && node <= SYSFS_WLAN_DRIVER)
         return sysfs_wlan_driver(key) != 0;
     if (SYSFS_IS_BLOCK(node)) {
-        return devfs_disk_row(key, &row) == 1 && (node == SYSFS_BLOCK_PART) == (row.partno != 0) &&
-               (node != SYSFS_BLOCK_LOOP || sysfs_block_loop(key) >= 0);
+        return sysfs_block_exists(node, key);
     }
     if (node == SYSFS_NET_IF || node == SYSFS_NET_STATS) {
-        return sysfs_netdev(key) != NULL;
+        return sysfs_net_exists(key);
     }
     if (node == SYSFS_CPUN || node == SYSFS_CPU_TOPOLOGY) {
         return key >= 0 && key < NR_CPUS && cpu_table[key].online;
@@ -9828,21 +9928,18 @@ static int procfs_gen_regattr(struct procfs_text *t, int handle)
 
 /**
  * Whether the text of the /sys file `attr` of the node `node` is made under
- * the big lock: an attribute of a disk, whose tables of disks and partitions
- * it guards, of an interface, for the same reason, a file of a PCI or USB
- * device, and the wake alarm of the clock, a word beside a record. One a
- * driver registered takes it itself (`sysfs_node_show`). The others are words
- * and constants, or have a lock of their own: the radio switches, the
- * backlights and the clock's registers a spinlock, a radio its section of
- * RCU.
+ * the big lock: an attribute of a disk or of an interface, whose tables it
+ * guards, and the wake alarm of the clock, a word beside a record. One a
+ * driver registered takes it itself (`sysfs_node_show`), and a USB device's
+ * uevent for the copy of its row (`sysfs_usb_find`). The others are words and
+ * constants, or have a lock of their own: the PCI functions, the radio
+ * switches, the backlights and the clock's registers a spinlock, a radio its
+ * section of RCU.
  */
 static int sysfs_text_big(int node, int attr)
 {
-    if (node == SYSFS_WLAN_PHY || node == SYSFS_BACKLIGHT || node == SYSFS_RFKILL ||
-        node == SYSFS_CPU_TOPOLOGY || node == SYSFS_CPU_CACHE_INDEX || node == SYSFS_REG) {
-        return 0;
-    }
-    return !sysfs_attr(node, attr) || (node == SYSFS_RTC0 && attr == 5);
+    return SYSFS_IS_BLOCK(node) || node == SYSFS_NET_IF || node == SYSFS_NET_STATS ||
+           (node == SYSFS_RTC0 && attr == 5);
 }
 
 /**
@@ -14503,6 +14600,14 @@ static int procfs_open_text(struct procfs_file *f, const struct vpath *vp, int p
     f->fresh = 1;
     procfs_note_origin(f, vp, pid, key);
     return 0;
+}
+
+int procfs_open_big(const struct vpath *vp)
+{
+    return procfs_is_mounts(vp) || vp->kind == VNODE_PROC_IRQ_FILE ||
+           vp->kind == VNODE_PROC_ACPI_CALL ||
+           (vp->kind == VNODE_SYS_FILE && vp->sysent == SYSFS_PCI_DEVICE &&
+            vp->procfile >= SYSFS_PCI_RESOURCE0);
 }
 
 /**

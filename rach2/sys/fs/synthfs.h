@@ -604,6 +604,12 @@ int synth_sys_ipv6(int entry, const char **dir, int *key);
 /** Whether `entry` is under net/ipv4/conf, as `synth_sys_ipv6` says of
  * net/ipv6/conf, with in `*key` the SYNTH_IPV4_* of its file. */
 int synth_sys_ipv4(int entry, const char **dir, int *key);
+
+/** Whether the /proc/sys entry `entry` is net/ipv6/conf or net/ipv4/conf or
+ * below one, whose directories have the names of the interfaces there now,
+ * which are read under the big lock. The name of any other entry is a
+ * constant. */
+int synth_sys_of_interfaces(int entry);
 /** Whether a privileged caller may write the file entry `entry`: not
  * nmi_watchdog where the hard-lockup detector cannot run, whose file Linux
  * makes 0444 (kernel/watchdog.c:1162 and :1173-1174), so that an open for
@@ -620,6 +626,11 @@ const char *synth_sys_name(int entry);
 
 /** The entry of the directory `entry` is in, -1 for /proc/sys itself. */
 int synth_sys_parent(int entry);
+
+/** The `n`th entry of the directory `dir` of /proc/sys, from 0, or -1 past the
+ * last. Below net/ipv6/conf and net/ipv4/conf the caller holds the big lock
+ * (`synth_sys_of_interfaces`). */
+int synth_sys_nth(int dir, int n);
 
 /** The text of a file entry, NULL for a directory. */
 const char *synth_sys_text(int entry);
@@ -871,6 +882,14 @@ const char *sysfs_wlan_driver(int index);
 #define SYSFS_IS_BLOCK(node) \
     (((node) >= SYSFS_BLOCK_DISK && (node) <= SYSFS_BLOCK_DEV) || (node) == SYSFS_BLOCK_LOOP)
 
+/** Whether the names and the attributes in the /sys directory `node` are of
+ * the disks or of the interfaces, whose tables the big lock guards. What /sys
+ * asks of them takes that lock by itself (`sysfs_block_find`), so this is for a
+ * caller that asks several things and takes it once. */
+#define SYSFS_IS_LOCKED(node)                                                            \
+    ((node) == SYSFS_CLASS_NET || (node) == SYSFS_NET_IF || (node) == SYSFS_NET_STATS || \
+     (node) == SYSFS_BLOCK || (node) == SYSFS_DEV_BLOCK || SYSFS_IS_BLOCK(node))
+
 /** Whether `node` is a directory of the radios or of the radio switches,
  * /sys/class/ieee80211 and /sys/class/rfkill and what lies below them. */
 #define SYSFS_IS_RADIO(node) ((node) >= SYSFS_CLASS_IEEE80211 && (node) <= SYSFS_RFKILL)
@@ -915,7 +934,8 @@ void sysfs_net_name(int index, char *out, int cap);
 
 /** The name of the interface the caller sees in the slot `slot`, 1 to
  * SYNTH_IPV6_IFACES (`netdev_slot`), or the empty string when it sees none
- * there. The name is the interface's own, valid while it stays registered. */
+ * there. The name is the interface's own, valid while it stays registered, so
+ * who reads it holds the big lock. */
 const char *sysfs_net_slot_name(int slot);
 
 /** The PCI key of the card of the interface `index`, or -1. */
