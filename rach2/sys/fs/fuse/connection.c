@@ -11,7 +11,6 @@
 #include "../../mm/kheap.h"
 #include "../../mm/usercopy.h"
 #include "../../proc/ns.h"
-#include "../../proc/smp.h"
 #include "../../proc/tgroup.h"
 #include "../../proc/wait_queue.h"
 
@@ -214,20 +213,15 @@ static struct fuse_request *first_queued(const struct fuse_conn *fc)
 }
 
 /** Give the new request `r` to the ring of a connection that has one, when an
- * entry of the ring can carry it: 1, or 0 for one that is for the device. The
- * ring works under the big lock, since its buffers are pinned pages, which
- * notify.h withdraws under that lock. */
+ * entry of the ring can carry it: 1, or 0 for one that is for the device. */
 static int ring_send(struct fuse_conn *fc, struct fuse_request *r)
 {
-    unsigned int qid;
+    unsigned int qid = fuse_uring_route(fc, &r->in, r->first_arg, r->max, &r->op_size);
 
-    bkl_enter();
-    qid = fuse_uring_route(fc, &r->in, r->first_arg, r->max, &r->op_size);
     if (qid) {
         request_set(fc, r, FUSE_QUEUED, qid);
         fuse_uring_dispatch(fc, qid - 1u);
     }
-    bkl_exit();
     return qid != 0;
 }
 
@@ -405,9 +399,7 @@ static void abort_with(struct fuse_conn *fc, int error)
         complete(fc, fc->first, -ECONNABORTED);
     }
     if (fc->flags2 & FUSE_OVER_IO_URING) {
-        bkl_enter();
         fuse_uring_abort(fc);
-        bkl_exit();
     }
     wq_wake(&fc->device, WQ_HANGUP);
     wq_wake_all(&fc->clients);
