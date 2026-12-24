@@ -3111,6 +3111,16 @@ struct unlocked_path {
     /* The caller's text to walk, with no canonical path made of it
      * (`walk_text_begin`), or NULL. */
     const char *walk;
+    /* The rules of an openat2's walk of it (`openat2_begin`), or NULL. */
+    struct unlocked_rules *rules;
+};
+
+/* The rules an openat2 without the big lock walks by, whose walk makes the path
+ * of what it finds (`resolve_by_rules`). */
+struct unlocked_rules {
+    struct vfs_scope scope;
+    struct vfs_scoped end; /* its `real` is the page of the open's path */
+    char *cwd;             /* the working directory's path, when that is the anchor, or NULL */
 };
 
 /** Begin `up` for a path with no directory to start at yet: `vfs_walk_begin`'s
@@ -3122,6 +3132,7 @@ static int unlocked_path_begin(struct unlocked_path *up)
     up->below = NULL;
     up->rel = 0;
     up->walk = NULL;
+    up->rules = NULL;
     return vfs_walk_begin(&up->seen);
 }
 
@@ -3344,6 +3355,56 @@ static int resolve_unlocked_end(struct unlocked_path *up, int rc)
 }
 
 /**
+ * The walk of the text of `up` under an openat2's rules
+ * (`vfs_resolve_cached_scoped`), for `resolve_unlocked`: with 0 the page of the
+ * open's path has the path of what the walk found, or of the directory of a
+ * missing name, from the caller's root, or for an anchor that is a descriptor's
+ * directory from there, for `unlocked_path_text`. The anchor itself is a miss,
+ * whose removal the walk under the big lock finds, and so is a link of /proc to
+ * a descriptor's or a namespace's object, which that walk judges
+ * (`openat2_magic`).
+ */
+static int resolve_by_rules(struct unlocked_path *up, int flags, struct vfs_ref *out,
+                            struct vfs_name **entry)
+{
+    struct unlocked_rules *r = up->rules;
+    const struct vfs_ref *anchor = &r->scope.anchor;
+    char *real = r->end.real;
+    const struct vpath *vp;
+    int len, rc;
+
+    r->end.entry = entry;
+    rc = vfs_resolve_cached_scoped(&r->scope, &up->seen, up->walk, flags, out, &r->end);
+    if (rc != 0) {
+        return rc;
+    }
+    vp = vfs_synth_vpath(out->mnt, out->node);
+    len = (int)k_strlen(real);
+    if ((out->mnt == anchor->mnt && out->node == anchor->node && !(r->end.leaf && *r->end.leaf)) ||
+        (vp && (vp->kind == VNODE_PROC_FD_LINK || vp->kind == VNODE_PROC_NS_LINK))) {
+        len = 0;
+    }
+    if (!r->end.anchored) {
+        up->at.mnt = NULL;
+        up->at.node = NULL;
+        up->below = NULL;
+    } else if (r->cwd && len > 0) {
+        k_memmove(real, real + 1, (uint32_t)len);
+        len = path_prepend(real, VFS_PATH_MAX, (uint32_t)len - 1, r->cwd);
+        len = len > 0 ? canonicalize_abs(real) : len;
+    }
+    if (len > 0) {
+        return 0;
+    }
+    if (entry) {
+        vfs_name_put(*entry);
+        *entry = NULL;
+    }
+    vfs_cached_release(out);
+    return VFS_CACHED_MISS;
+}
+
+/**
  * `vfs_resolve_cached` of `path`, which `path_from_text_unlocked` made with
  * `*up`, or with `path` NULL of the text `walk_text_begin` left there: an
  * absolute path from the caller's root, and a relative one's name from the
@@ -3351,7 +3412,8 @@ static int resolve_unlocked_end(struct unlocked_path *up, int rc)
  * this gives back. Its answer, or
  * VFS_CACHED_MISS with nothing held when anything the walk read has changed
  * since it began, a mount, a name it came through, or the root or working
- * directory by a thread that shares the caller's record. The walk gate's
+ * directory by a thread that shares the caller's record. An openat2's path is
+ * walked by its rules (`resolve_by_rules`). The walk gate's
  * WALK_GATE_UNLOCKED comes before the walk and WALK_GATE_MISS after a miss.
  */
 static int resolve_unlocked(const char *path, struct unlocked_path *up, int flags,
@@ -3362,7 +3424,8 @@ static int resolve_unlocked(const char *path, struct unlocked_path *up, int flag
     int rc;
 
     walk_gate(WALK_GATE_UNLOCKED);
-    rc = vfs_resolve_cached(from, &up->seen, walk, flags, out, entry);
+    rc = up->rules ? resolve_by_rules(up, flags, out, entry)
+                   : vfs_resolve_cached(from, &up->seen, walk, flags, out, entry);
     return resolve_unlocked_end(up, rc);
 }
 
@@ -8853,6 +8916,141 @@ static long openat2_named(int dirfd, const char *name, const struct open_how *ho
 }
 
 /**
+ * Begin `up` for a walk of the openat2 path `name` under `resolve`, without the
+ * big lock, with its rules in `r`: the anchor is the directory of the
+ * descriptor `dirfd` or the working directory for a relative path and under
+ * IN_ROOT, and none for any other absolute path. The walk's path goes into the
+ * path page `real`. 0, for a caller that then puts `r->cwd`; -EXDEV for an
+ * absolute path under BENEATH; or CALL_LOCKED with nothing taken for an anchor
+ * or a path that the walk under the lock takes, as `path_from_text_unlocked`
+ * leaves it one.
+ */
+static int32_t openat2_begin(int dirfd, const char *name, uint32_t resolve, char *real,
+                             struct unlocked_rules *r, struct unlocked_path *up)
+{
+    int scoped = (resolve & OPENAT2_RESOLVE_ROOT) != 0;
+
+    k_memset(r, 0, sizeof(*r));
+    r->scope.resolve = resolve;
+    r->scope.anchor_real = "";
+    r->end.real = real;
+    if (name[0] == '/' && (resolve & VFS_RESOLVE_BENEATH)) {
+        return -EXDEV;
+    }
+    if (!unlocked_path_begin(up) || (!scoped && name[0] == '.' && name[1] == '.')) {
+        return CALL_LOCKED;
+    }
+    if (name[0] == '/' && !scoped) {
+        /* from the caller's root */
+    } else if (dirfd != AT_FDCWD) {
+        if (!unlocked_dir(dirfd, "", up)) {
+            return CALL_LOCKED;
+        }
+        r->scope.anchor = up->at;
+    } else {
+        r->cwd = path_buf_get();
+        if (!r->cwd || vfs_cwd_take(r->cwd, &up->start) != 0 || cwd_outside(r->cwd)) {
+            unlocked_path_drop(r->cwd, up);
+            return CALL_LOCKED;
+        }
+        r->scope.anchor = up->start;
+    }
+    up->walk = name;
+    up->rules = r;
+    return 0;
+}
+
+/**
+ * The open of `openat2_unlocked` that makes its file, for a path whose last
+ * name was not there: as `open_new_unlocked` does, in the directory that the
+ * walk by the rules finds, in one attempt. The descriptor, a negative errno, or
+ * CALL_LOCKED with nothing made.
+ */
+static int32_t openat2_new_unlocked(int dirfd, const char *name, const struct open_how *how,
+                                    int flags, char *real)
+{
+    int nofollow = (flags & (O_NOFOLLOW | O_EXCL)) ? VFS_WALK_NOFOLLOW : 0;
+    struct unlocked_rules r;
+    struct name_walk w;
+    uint32_t len;
+    int fd = -1;
+    int32_t rc = openat2_begin(dirfd, name, (uint32_t)how->resolve, real, &r, &w.up);
+
+    if (rc != 0) {
+        return rc;
+    }
+    r.end.leaf = w.leaf;
+    rc = resolve_unlocked(real, &w.up, VFS_WALK_LOCK | VFS_WALK_CREATE | nofollow, &w.dir, NULL);
+    path_buf_put(r.cwd);
+    if (rc != 0) {
+        return rc == VFS_CACHED_MISS ? CALL_LOCKED : rc;
+    }
+    rc = w.leaf[0] != '\0'  ? unlocked_path_text(real, &w.up)
+         : (flags & O_EXCL) ? -EEXIST
+                            : CALL_LOCKED;
+    len = (uint32_t)canonicalize_abs(real);
+    if (rc == 0 && len + 1 + k_strlen(w.leaf) + 1 > VFS_PATH_MAX) {
+        rc = CALL_LOCKED;
+    }
+    if (rc == 0) {
+        real[len] = '/';
+        k_memcpy(real + len + (len > 1), w.leaf, k_strlen(w.leaf) + 1);
+        w.end = 0;
+        w.text = real;
+        vfs_stamp_init(&w.st, w.up.seen.seq, 1);
+        w.st.path = &w.up.seen;
+        rc = open_new_in(&w, &fd, flags, (uint32_t)how->mode);
+        if (fd >= 0) {
+            fd_free(current_proc->fds, fd);
+        }
+    }
+    vfs_cached_release(&w.dir);
+    return rc == CALL_AGAIN ? CALL_LOCKED : rc;
+}
+
+/**
+ * `openat2_named` for a caller without the big lock: one walk under the rules
+ * that never takes it, and then the open of what the walk found, as an openat
+ * opens it (`open_cached_file`, `open_cached_path`), so that nothing is walked
+ * again; for a file to be made, one more walk to its directory. The descriptor;
+ * a negative errno, the rules' among them; or CALL_LOCKED with nothing done for
+ * what an openat leaves to the lock too, and for O_TMPFILE.
+ */
+static int32_t openat2_unlocked(int dirfd, const char *name, const struct open_how *how, int flags,
+                                int end, char *real)
+{
+    int create = (flags & O_CREAT) != 0, fd;
+    struct unlocked_rules r;
+    struct unlocked_path up;
+    int32_t rc;
+
+    if (!(flags & O_PATH) &&
+        ((flags & OPEN_LOCKED_FLAGS) || (flags & O_ACCMODE) == O_ACCMODE || (end && create))) {
+        return CALL_LOCKED;
+    }
+    if (create && (flags & O_EXCL)) {
+        return openat2_new_unlocked(dirfd, name, how, flags, real);
+    }
+    if (end) {
+        flags = (flags | O_DIRECTORY) & ~O_NOFOLLOW;
+    }
+    rc = openat2_begin(dirfd, name, (uint32_t)how->resolve, real, &r, &up);
+    if (rc != 0) {
+        return rc;
+    }
+    if (flags & O_PATH) {
+        rc = open_cached_path(real, &up, flags);
+    } else if ((fd = fd_alloc(current_proc->fds)) < 0) {
+        vfs_cached_release(&up.start);
+        rc = fd;
+    } else {
+        rc = open_cached_file(fd, real, &up, flags, NULL);
+    }
+    path_buf_put(r.cwd);
+    return rc == CALL_LOCKED && create ? openat2_new_unlocked(dirfd, name, how, flags, real) : rc;
+}
+
+/**
  * openat2(2): dirfd, path, the caller's struct open_how and its size.
  *
  * The arguments are checked as Linux checks them (`open_how_read`,
@@ -8871,16 +9069,18 @@ static long openat2_named(int dirfd, const char *name, const struct open_how *ho
  * a change of the last name puts there, and the call then walks again,
  * OPENAT2_TRIES times in all, before it gives the caller -EAGAIN. Under
  * CACHED a name the name cache lacks is -EAGAIN, which the call answers
- * without walking again, as Linux's cached lookup does. The walk with a
- * RESOLVE_ flag and its replay run under the big lock.
+ * without walking again, as Linux's cached lookup does. That checked walk and
+ * its replay run under the big lock, and only for what one walk without it
+ * leaves (`openat2_unlocked`), which opens what it finds and needs no replay.
  */
 long sys_openat2(isr_params_t *params)
 {
     struct open_how how;
     const char __user *upath = (const char __user *)SC_ARG(params, 1);
+    int dirfd = (int)SC_ARG(params, 0);
     char *name;
     char *real;
-    int flags;
+    int flags, end = 0;
     int len;
     int big;
     long rc;
@@ -8898,20 +9098,23 @@ long sys_openat2(isr_params_t *params)
     }
     flags = (int)rc;
     if (how.resolve == 0) {
-        return open_from_user((int)SC_ARG(params, 0), upath, flags, (uint32_t)how.mode);
+        return open_from_user(dirfd, upath, flags, (uint32_t)how.mode);
     }
-    big = big_take();
     name = path_buf_get();
     real = path_buf_get();
     len = !name || !real ? -ENOMEM : upath ? strncpy_from_user(name, upath, VFS_PATH_MAX) : -EFAULT;
     rc = len < 0 ? len : len == 0 ? -ENOENT : !fd_can_alloc(current_proc->fds) ? -EMFILE : 0;
     if (rc == 0) {
-        rc = openat2_named((int)SC_ARG(params, 0), name, &how, flags, path_names_dir(name, len),
-                           real);
+        end = path_names_dir(name, len);
+        rc = bkl_held() ? CALL_LOCKED : openat2_unlocked(dirfd, name, &how, flags, end, real);
+    }
+    if (rc == CALL_LOCKED) {
+        big = big_take();
+        rc = openat2_named(dirfd, name, &how, flags, end, real);
+        big_give(big);
     }
     path_buf_put(name);
     path_buf_put(real);
-    big_give(big);
     return rc;
 }
 
