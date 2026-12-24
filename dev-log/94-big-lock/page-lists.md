@@ -1,6 +1,6 @@
 # Lists of free pages for each processor
 
-Task #6933, the locks that [mappings.md](mappings.md) found next once the big lock was gone from `munmap` and the page fault. Each processor now has its own list of free frames, its own batch of pages on their way to the page lists, its own free records of the reverse map, its own pages charged ahead to a memory group, and its own callbacks of RCU. The code is on `later/page-lists`, ffb4463bb8, over `later/memory-files` a7e28d260d, and is not installed. "Before" is a7e28d260d. Linux's lines are 6.18.67's.
+Task #6933, the locks that [mappings.md](mappings.md) found next once the big lock was gone from `munmap` and the page fault. Each processor now has its own list of free frames, its own batch of pages on their way to the page lists, its own free records of the reverse map, its own pages charged ahead to a memory group, and its own callbacks of RCU. The code is on `later/page-lists`, 2d881bc7bb, over `later/memory-files` a7e28d260d, and is not installed. "Before" is a7e28d260d. The times and the forced races are those of ffb4463bb8 and were not taken again after the two repairs of [the second reading](#the-second-reading). Linux's lines are 6.18.67's.
 
 Four processes that map, touch and unmap memory at once take 1.07 times as long each as one alone on x86-64 and 1.15 times on i686, where they took 2.1 and 1.8.
 
@@ -70,6 +70,9 @@ One wait is left, and Linux has none there. When the grace period itself comes l
 | 29e71203b1 | the callbacks of RCU for each processor |
 | d056ab1dca | the second look after a drain that gave nothing |
 | 9eb7ccd54e, ffb4463bb8 | host tests, Readmes, names for the lock checker |
+| f020de31e2 | a grace period wakes only the threads that have callbacks |
+| ebb89ac585 | the lists are emptied before a victim is chosen |
+| 2d881bc7bb | both in the Readmes |
 
 ## Faults found
 
@@ -77,6 +80,8 @@ One wait is left, and Linux has none there. When the grace period itself comes l
 |---|---|---|---|
 | A truncation left a program's private copies past the new end of a file on the RAM root, which keeps no record of its pages | they stay readable, and are there again when the file grows | on the base; [mappings.md](mappings.md) named it for files on a disk too, where [copies.c](page-lists/copies.c) finds it neither before nor now | af1eda3b31 |
 | A processor that found the table empty, and then every list empty because another processor's drain had just emptied them into the table, refused the allocation | a program ended for lack of memory with a megabyte free | would have come with 5cb7715cd8; found by reading, then forced | d056ab1dca |
+| A direct reclaim without progress and the rule of a sustained stall chose a victim by the table's count alone | a program ended for lack of memory with free frames on the lists, 15.5 MiB on the LENOVO at most | came with 5cb7715cd8; found by the second reading, then forced | ebb89ac585 |
+| Every grace period woke the `rcuc/N` of every processor, with callbacks or without | an idle processor leaves its halt for nothing | came with 29e71203b1; found by the second reading | f020de31e2 |
 | The name of a kernel thread was cut at its last `/` | `rcuc/0` shows as `0` in `ps` | on the base, where no name had one | 29e71203b1 |
 
 ## The races, forced
@@ -92,6 +97,24 @@ One wait is left, and Linux has none there. When the grace period itself comes l
 | The same while another processor drains the lists | the second look at the table | refused, with 234 to 260 frames in the table | given |
 | A page is mapped again while it leaves its page list | a second look at its mappings under `lru_lock` | a mapped page on no list, which reclaim never finds | 0 |
 
+## The second reading
+
+Task #6936 read the whole change from a7e28d260d and the code around it for faults that would lose a page or a file, and found none.
+
+* **A frame between two lists.** The drop of the last reference and the mark `FRAME_LISTED` are one atomic step, so one processor alone frees a frame, and nobody takes a reference after it. A list changes only under its own lock.
+* **A frame freed twice, or while it is mapped.** Nothing finds it, as nothing did before, nor does Linux without its debug checks. A second free of a frame on a list does nothing; one that comes after the frame has a new owner takes the owner's reference. [look.py](page-lists/look.py) makes a kernel that reports both.
+* **A list that runs dry.** An allocation is refused only after every list is emptied and the table looked at twice, and a page fault refused at the reserve is judged again after a drain.
+* **A group that goes.** Its end clears the group of each stock under `memcg_lock` and gives the stocks back, and none can be filled for it again.
+* **A power-off.** Nothing in it waits for a callback, so a held-up `rcuc/N` delays nothing. `synchronize_rcu` has one caller here, the control groups' own thread; `later/seventeenth` adds the removal of a wireless card.
+* **An interrupt on the same processor.** Every list, batch, cache and stock is changed with interrupts off, and the processor's number is read after they are.
+
+Its two faults are in the table above. On kernels of `look.py`, before the repairs and after:
+
+| Load | ffb4463bb8 | ebb89ac585 |
+|---|---|---|
+| [short.c](page-lists/short.c): a program without privilege takes all of a guest of 160 MiB on one processor while the other three idle with full lists | a victim chosen with 1,524 frames in the table, one below the min mark, and 249 on the lists, on x86-64 and i686 | 0 on the lists at the choice, on all three kernels |
+| [wakes.c](page-lists/wakes.c): one process on processor 0 makes and closes some 2,600 files in two seconds | `rcuc/0` to `rcuc/3` each woken 369 times, on x86-64 | `rcuc/0` woken 357, 337 and 365 times on x86-64, i686 and the lock checker's kernel, the others never |
+
 ## The checks
 
 All ran in guests under KVM on x86-64, i686 and the lock checker's kernel of x86-64, unless a line says otherwise.
@@ -101,17 +124,24 @@ All ran in guests under KVM on x86-64, i686 and the lock checker's kernel of x86
 * **With too little memory,** 256 MiB of pages kept in a guest of 192 MiB with a swap disk, 10,000 turns: no wrong page, no process ended for lack of memory, and the swap space back within 8 KiB.
 * **The callbacks.** Eight threads that make and close files with `O_TMPFILE` ([memory-files/pile.c](memory-files/pile.c)) had at most 66,804 waiting in any run and none refused. With the grace periods held back a second at a time at most 80,016 waited and none was refused; without the wait past 20,000, 170,582 filled the heap and 2.6 million opens were refused. Each `rcuc/N` runs on its processor alone ([bound.c](page-lists/bound.c)).
 * **Truncation.** `copies` finds every private copy past the new end gone, on ext2, tmpfs and the RAM root. `cut` and `forklist` of [mappings](mappings/cut.c) found no wrong page in 63,560 to 393,920 cuts and none past the end after a fork.
+* **No frame is freed twice or while mapped.** On kernels of `look.py`, `turns` with 100,000 turns on ffb4463bb8, x86-64 and i686, and with 10,000 turns and too little memory on ebb89ac585, all three kernels, gave no report but the two that the kernel makes by itself at the boot to show that its looks work. Its third look, for a frame given out while mapped, has no such proof.
 * **The lock checker's kernel** reported nothing in any of these.
 
 Not checked:
 
-* `later/page-lists` has not run on the LENOVO. The manager has the times of the fifteenth system there and runs the same program on this kernel.
-* No suite ran. The host tests that compile a changed file were compiled and linked, and none was run; `fd`, `kvm_slots` and `proc_ref` did not compile in that check, on the base either.
+* No figure from the LENOVO is here. The manager has the times of the fifteenth system there and runs the same program on ebb89ac585.
+* No suite ran. The host tests that compile a changed file were compiled and linked on ffb4463bb8, and of these only `fd`, `kvm_slots` and `proc_ref` were run, which pass. An earlier check had said that these three do not compile. They do, on a7e28d260d, on 9eb7ccd54e and on six heads of the systems from the twelfth to the seventeenth; `kvm_slots` fails only when its own `host-cflags` line is left out.
 * Root can move an `rcuc/N` thread to another processor by `sched_setaffinity`, which Linux refuses with `EINVAL`. The callbacks still run one batch at a time.
 
 ## Joining it
 
-`later/page-lists` merges with `later/seventeenth` e05b1320c8 with no conflict. The three kernels of the merge link with no warning, and `turns` with 100,000 turns and `copies` pass on them: 8 KiB of difference on each, no wrong page. The merge itself is not pushed.
+`later/page-lists` ffb4463bb8 merges with `later/seventeenth` e05b1320c8 with no conflict. The three kernels of the merge link with no warning, and `turns` with 100,000 turns and `copies` pass on them: 8 KiB of difference on each, no wrong page. The merge itself is not pushed. 2d881bc7bb merges with 4df834386a with no conflict either; that merge was not built.
+
+With `later/kernel-threads` 3a43d169e3 (task #6932) it takes work by hand, read from a trial merge and not built:
+
+* **`batch_main` in `rcu.c` must lose its `bkl_exit()`.** A kernel thread begins without the big lock there, so the line stops the boot with "an exit from the kernel without its entry". Git marks a comment of that file and not this line.
+* **`pressure.c`:** keep that branch's code, whose rules have a lock, `rules_lock`, and put each of the two drains of ebb89ac585 just before the lock is taken, never under it: in `stall_act` when a stall is due, in `direct_reclaim` when the reclaim made no progress and the table is still short.
+* `controllers/memory.c` and the Readmes of `proc` and `proc/controllers` conflict in neighbouring text only.
 
 ## The programs
 
@@ -127,6 +157,9 @@ MEM=192 SWAP=512 sh page-lists/guest.sh new 32 turns 10000,32
 MEM=160 CPUS=2 sh page-lists/guest.sh new dep copies ""
 sh page-lists/guest.sh new 64 bound ""
 sh memory-files/guest.sh each pile new
+sh memory-files/build.sh TREE look "$PWD/page-lists/look.py"
+MEM=160 sh page-lists/guest.sh look 64 short ""
+sh page-lists/guest.sh look 64 wakes ""
 ```
 
 `TREE` stands at the commit to build and has no change of its own. `W` is an absolute path; it keeps the kernels, as `$W/k/new64`, and what the guests said.
