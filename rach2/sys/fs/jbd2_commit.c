@@ -554,11 +554,14 @@ int jbd2_commit_asked(struct jbd2 *j)
     return asked;
 }
 
-/** What the next turn does, under `j->lock`. */
+/** What the next turn does, under `j->lock`: nothing while one is made. */
 static enum duty duty_next(const struct jbd2 *j)
 {
     const struct jbd2_commit *c = j->commit;
 
+    if (c->turning) {
+        return DUTY_NONE;
+    }
     if (j->error) {
         return c->noted ? DUTY_NONE : DUTY_NOTE;
     }
@@ -640,7 +643,7 @@ static int turn(struct jbd2 *j)
 {
     struct jbd2_commit *c = j->commit;
     uint32_t flags = spin_lock_irqsave(&j->lock);
-    enum duty duty = c->turning ? DUTY_NONE : duty_next(j);
+    enum duty duty = duty_next(j);
 
     if (duty != DUTY_NONE) {
         c->turning = 1;
