@@ -3429,10 +3429,9 @@ static int resolve_attrs(struct unlocked_path *up, int flags, struct vfs_ref *ou
  * Whether the attributes of the synthetic node `vp`, the access to it and its
  * target are read under the big lock, a final link followed when `follow`:
  * those of a device of /dev that comes and goes (`devfs_name_fixed`), of a
- * pseudo-terminal, of a disk in /sys and of a vector's or a sound card's file,
- * whose tables that lock guards, and of the object a descriptor's or a
- * namespace's link is followed to. The others are constants, or are read from a
- * process or a table under its own locks.
+ * pseudo-terminal and of a disk in /sys, whose tables that lock guards, and of
+ * the object a descriptor's or a namespace's link is followed to. The others
+ * are constants, or are read from a process or a table under its own locks.
  */
 static int synth_attrs_big(const struct vpath *vp, int follow)
 {
@@ -3443,10 +3442,6 @@ static int synth_attrs_big(const struct vpath *vp, int follow)
     case VNODE_DEV_MADE:
     case VNODE_PTS:
     case VNODE_PTS_DIR:
-    case VNODE_PROC_IRQ_DIR:
-    case VNODE_PROC_IRQ_FILE:
-    case VNODE_PROC_ASOUND_DIR:
-    case VNODE_PROC_ASOUND:
         return 1;
     case VNODE_SYS_DIR:
     case VNODE_SYS_LINK:
@@ -7990,21 +7985,18 @@ static int32_t open_name_unlocked(struct open_file *ofd, const struct vfs_mount 
 /**
  * Whether the open of the synthetic node `vp` with `flags` runs under the big
  * lock: of one whose attributes do (`synth_attrs_big`), a followed descriptor's
- * or namespace's link among them, for writing, which may start a device, and of
- * a file whose open or text needs that lock (`procfs_open_big`). The open of a
- * device that keeps nothing (`devfs_opens_unlocked`) never does, nor that of a
- * file of /proc/sys, which asks only who the caller is, for writing too.
+ * or namespace's link among them, and of a file whose open needs that lock
+ * (`procfs_open_big`). The open of a device that keeps nothing
+ * (`devfs_opens_unlocked`) never does, nor that of another file of /proc or
+ * /sys, for writing too, which asks who the caller is and makes a record of its
+ * own.
  */
-static int synth_open_big(const struct vpath *vp, int flags)
+static int synth_open_big(const struct vpath *vp)
 {
     if (vp->kind == VNODE_DEV) {
         return vp->view.pts || !devfs_opens_unlocked(vp->name);
     }
-    if (vp->kind == VNODE_PROC_SYS_FILE) {
-        return 0;
-    }
-    return (flags & (O_ACCMODE | O_CREAT | O_TRUNC)) || synth_attrs_big(vp, 1) ||
-           (!synth_kind_is_dir(vp->kind) && procfs_open_big(vp));
+    return synth_attrs_big(vp, 1) || (!synth_kind_is_dir(vp->kind) && procfs_open_big(vp));
 }
 
 /**
@@ -8021,7 +8013,7 @@ static int32_t open_cached_table(struct vfs_ref *ref, char *path, int flags)
     struct vpath vp = *vfs_synth_vpath(ref->mnt, ref->node);
     const char *name = path_name(path);
     struct vfs_stamp first;
-    int permanent = mount_permanent_at(ref->mnt), big = synth_open_big(&vp, flags);
+    int permanent = mount_permanent_at(ref->mnt), big = synth_open_big(&vp);
     int32_t rc;
 
     vfs_stamp_get(&first);
@@ -13226,27 +13218,11 @@ static int32_t krffs_fill_stat64(struct kstat *kst, krffs_node_t *node)
  * sys_fstat64. */
 static int32_t fstat_getattr(fd_entry_t *e, struct kstat *kst);
 
-/**
- * The entry is copied with what a descriptor in flight holds
- * (`fd_peek_hold`), kept for the length of the stat and given back after it:
- * the process may close the descriptor meanwhile, a file's getattr may sleep,
- * and the last close of a pipe, or of another kind `file_ops_unlocked` admits,
- * frees what it names without the big lock.
- */
-int32_t fd_stat_ids(int pid, int fd, uint32_t *mnt_id, uint64_t *ino)
+int32_t fd_stat_ids(struct fd_entry *copy, uint32_t *mnt_id, uint64_t *ino)
 {
-    process_t *p = get_process_ref((uint32_t)pid);
     struct kstat kst;
-    fd_entry_t e;
-    int32_t rc;
+    int32_t rc = fstat_getattr(copy, &kst);
 
-    rc = p ? fd_peek_hold(p, fd, &e) : -ENOENT;
-    proc_ref_put(p);
-    if (rc != 0) {
-        return -ENOENT;
-    }
-    rc = fstat_getattr(&e, &kst);
-    fd_peek_drop(&e);
     if (rc == 0) {
         *mnt_id = kst.st_mnt_id;
         *ino = kst.st_ino;

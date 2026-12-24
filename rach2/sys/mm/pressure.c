@@ -356,12 +356,16 @@ static unsigned long isqrt(unsigned long n)
 }
 
 /** Set the watermarks from min_free_kbytes and watermark_scale_factor, the
- * first from the managed memory if no one has set it. The scale is taken
- * without a 64-bit division, which the i686 kernel has no helper for. */
+ * first from the managed memory if no one has set it, under a lock, as Linux's
+ * setup_per_zone_wmarks has one, since two writes may set them at once. The
+ * scale is taken without a 64-bit division, which the i686 kernel has no helper
+ * for. */
 static void wmark_setup(void)
 {
+    static struct spinlock lock = SPINLOCK_INIT_NAMED("wmark");
     size_t total = frame_total_count(), min, step;
     unsigned long kib = (unsigned long)total * (PAGE_SIZE / 1024u);
+    uint32_t flags = spin_lock_irqsave(&lock);
     long scale = watermark_scale_factor;
 
     if (min_free_kbytes < 0) {
@@ -378,6 +382,7 @@ static void wmark_setup(void)
     wmark_min = mem_reserve_frames() + min;
     wmark_low = wmark_min + step;
     wmark_high = wmark_low + step;
+    spin_unlock_irqrestore(&lock, flags);
 }
 
 /** The watermarks, set first at the first use. */

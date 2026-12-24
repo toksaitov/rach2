@@ -132,14 +132,14 @@ void fs_node_moved(const struct krffs_node *from, struct krffs_node *to);
  */
 void fs_bind_root_gone(struct krffs_node *node);
 
-/** The mount id and the inode number fstat gives descriptor `fd` of the
- * process `pid`, for its /proc/PID/fdinfo/N: 0, -ENOENT for a descriptor
- * that is not open, or the error of a mounted type's getattr, which may
+struct fd_entry;
+/** The mount id and the inode number fstat gives the descriptor whose copy
+ * `copy`, made by `fd_peek_hold`, the caller has, for its process's
+ * /proc/PID/fdinfo/N: 0, or the error of a mounted type's getattr, which may
  * sleep. The id is 0 for an object on no mount of the table: a pipe, a
  * socket or an anonymous descriptor. */
-int32_t fd_stat_ids(int pid, int fd, uint32_t *mnt_id, uint64_t *ino);
+int32_t fd_stat_ids(struct fd_entry *copy, uint32_t *mnt_id, uint64_t *ino);
 
-struct fd_entry;
 struct fd_table;
 
 struct process;

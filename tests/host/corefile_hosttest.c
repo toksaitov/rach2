@@ -182,7 +182,7 @@ static long sys_mknod(isr_params_t *params);
 static long sys_mknodat(isr_params_t *params);
 static long sys_name_to_handle_at(isr_params_t *params);
 static long sys_open_by_handle_at(isr_params_t *params);
-static int32_t fd_stat_ids(int pid, int fd, uint32_t *mnt_id, uint64_t *ino);
+static int32_t fd_stat_ids(struct fd_entry *copy, uint32_t *mnt_id, uint64_t *ino);
 static int32_t fs_socket_bind(const char *path, uint32_t mode, struct vfs_ref *ref, uint32_t *ino);
 static void fs_socket_unbind(struct vfs_ref *ref);
 static int32_t fs_socket_lookup(const char *path, struct vfs_ref *ref, uint32_t *ino);

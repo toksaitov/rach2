@@ -9319,21 +9319,12 @@ static int synth_name_at(struct vfs_mount *mnt, void *dir, const char *name, voi
     return 0;
 }
 
-/** The `lookup_name` of proc, `synth_name_at`, under the big lock only in a
- * directory whose names are read under it, a card's of /proc/asound. */
+/** The `lookup_name` of proc, `synth_name_at`. */
 static int proc_lookup_name(struct vfs_mount *mnt, void *dir, const char *name, void **node)
 {
     const struct vpath *at = &((const struct synth_node *)dir)->vp;
-    int big = at->kind == VNODE_PROC_ASOUND_DIR;
-    int rc;
+    int rc = synth_name_at(mnt, dir, name, node);
 
-    if (big) {
-        bkl_enter();
-    }
-    rc = synth_name_at(mnt, dir, name, node);
-    if (big) {
-        bkl_exit();
-    }
     if (rc != 0) {
         return rc;
     }
