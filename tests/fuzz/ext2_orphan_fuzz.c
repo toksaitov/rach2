@@ -193,6 +193,9 @@ static void tx_end_all(void)
     int changed = tx.used != 0;
 
     tx.used = tx.forgot = 0;
+    if (em) {
+        ext2_held_drop(em, 1);
+    }
     if (changed && ++handles > HANDLES) {
         broken("more handles than the volume names orphans");
     }
@@ -308,6 +311,13 @@ void ext2_tx_note(struct ext2_mount *mount, struct ext2_node *n, int data)
     (void)mount;
     (void)n;
     (void)data;
+}
+
+/** Each handle's changes are whole at its end, so all have one number. */
+uint32_t ext2_tx_tid(const struct ext2_mount *mount)
+{
+    (void)mount;
+    return 1;
 }
 
 int ext2_tx_wait(struct ext2_mount *mount, uint32_t tid)

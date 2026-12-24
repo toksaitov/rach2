@@ -74,6 +74,7 @@ void ext2_em_locks_init(struct ext2_mount *em)
 #endif
     ext2_orphans_init(em);
     spin_lock_init(&em->count_lock, "ext2 counts");
+    spin_lock_init(&em->held_lock, "ext2 held blocks");
     spin_lock_init(&em->admit_lock, "ext2 admission");
     spin_lock_init(&em->table_lock, "ext2 node table");
     spin_lock_init(&em->share_lock, "ext2 shared lists");

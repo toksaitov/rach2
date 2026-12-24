@@ -4,17 +4,60 @@
  */
 
 #include "ext2_internal.h"
+#include "jbd2.h"
 
-/** Write the primary descriptor of group `g` in the way `how` says; the
- * backup tables are not written. The caller holds the group's lock, so that
- * no other change of its 32 bytes comes between their copy and their
- * write. 0, or -errno. */
+/** Hold the block of the primary table that has group `g`'s descriptor, to
+ * change it in the caller's handle, and point `*gd` at it there. 0, or the
+ * errors of `ext2_meta_get`. */
+static int gd_get(struct ext2_mount *em, uint32_t g, struct ext2_meta *m, uint8_t **gd)
+{
+    uint32_t at = g * 32;
+    int rc = ext2_meta_get(em, META_DESC, g, em->first_data + 1 + (at >> em->block_shift),
+                           META_CHANGE, m);
+
+    if (rc == 0) {
+        *gd = m->data + (at & (em->block_size - 1));
+    }
+    return rc;
+}
+
+/** Write the primary descriptor of group `g`, with a journal in the caller's
+ * handle and otherwise in the way `how` says; the backup tables are not
+ * written. The caller holds the group's lock, so that no other change of its
+ * 32 bytes comes between their copy and their write. 0, or -errno. */
 static int gd_write(struct ext2_mount *em, uint32_t g, int how)
 {
     uint64_t at = (uint64_t)(em->first_data + 1) * em->block_size + (uint64_t)g * 32;
+    struct ext2_meta m;
+    uint8_t *gd;
+    int rc;
 
     ext2_assert_group_locked(em, g);
-    return ext2_write_bytes(em, at, em->gd + g * 32, 32, how | WRITE_KIND(READ_DESC));
+    if (!em->journal) {
+        return ext2_write_bytes(em, at, em->gd + g * 32, 32, how | WRITE_KIND(READ_DESC));
+    }
+    rc = gd_get(em, g, &m, &gd);
+    if (rc == 0) {
+        k_memcpy(gd, em->gd + g * 32, 32);
+        rc = ext2_meta_put(&m, 1);
+    }
+    return rc;
+}
+
+/** Have the caller's handle take the block of group `g`'s descriptor before a
+ * bit of the group changes, so that the store of the counts after it needs no
+ * read, no room and no memory that could fail it. 0, also without a journal, or
+ * the errors of `ext2_meta_get`. */
+static int gd_ready(struct ext2_mount *em, uint32_t g)
+{
+    struct ext2_meta m;
+    uint8_t *gd;
+    int rc = em->journal ? gd_get(em, g, &m, &gd) : 0;
+
+    if (em->journal && rc == 0) {
+        rc = ext2_meta_put(&m, 0);
+    }
+    return rc;
 }
 
 /** The block of the cache that holds group `g`'s descriptor. */
@@ -35,6 +78,8 @@ int ext2_gd_store(struct ext2_mount *em, uint32_t g)
     return gd_write(em, g, WRITE_THROUGH);
 }
 
+/* ---- the blocks freed in transactions that have not committed ---- */
+
 /** The first clear bit of `bits`, the bytes of a block, at or after `from` and
  * before `count`, or `count` when every one is set. Words with every bit set
  * are passed over whole, as Linux's `find_next_zero_bit` does. */
@@ -53,6 +98,161 @@ static uint32_t first_clear(const uint8_t *bits, uint32_t from, uint32_t count)
     }
     return count;
 }
+
+/** The chain of `em->held` that group `g` is in. */
+static struct ext2_held **held_chain(struct ext2_mount *em, uint32_t g)
+{
+    return &em->held[g & (EXT2_HELD_CHAINS - 1)];
+}
+
+/** Note block `bit` of group `g` in the record of transaction `tid`: 1, or 0
+ * when there is no such record. The caller holds `em->held_lock`. */
+static int held_note(struct ext2_mount *em, uint32_t g, uint32_t tid, uint32_t bit)
+{
+    struct ext2_held *h = *held_chain(em, g);
+
+    while (h && (h->group != g || h->tid != tid)) {
+        h = h->next;
+    }
+    if (!h) {
+        return 0;
+    }
+    if (!(h->bits[bit / 8] & (1u << (bit % 8)))) {
+        h->bits[bit / 8] = (uint8_t)(h->bits[bit / 8] | (1u << (bit % 8)));
+        h->count++;
+        em->held_count++;
+    }
+    return 1;
+}
+
+/** An empty record for group `g` and transaction `tid`, or NULL with no
+ * memory. */
+static struct ext2_held *held_make(const struct ext2_mount *em, uint32_t g, uint32_t tid)
+{
+    struct ext2_held *h = kzalloc(sizeof(*h));
+
+    if (!h) {
+        return 0;
+    }
+    h->bits = kzalloc((em->bpg + 31) / 32 * 4);
+    if (!h->bits) {
+        kfree(h);
+        return 0;
+    }
+    h->group = g;
+    h->tid = tid;
+    return h;
+}
+
+/**
+ * Hold back block `bit` of group `g`, whose bit the caller's handle is about to
+ * clear, from every allocation until the handle's transaction has committed, as
+ * Linux's `ext4_mb_free_metadata` does: until then a stop brings back the file
+ * that had the block, and a new file's data goes to its blocks before the
+ * commit that names them. Without memory for the note nothing is given out
+ * until that commit (`em->held_all`), so that a free never fails here. The
+ * caller holds the group's lock, which keeps a second record of the group and
+ * the transaction from being made meanwhile.
+ */
+static void held_add(struct ext2_mount *em, uint32_t g, uint32_t bit)
+{
+    uint32_t tid = ext2_tx_tid(em), flags;
+    struct ext2_held *h, **chain = held_chain(em, g);
+    int noted;
+
+    flags = spin_lock_irqsave(&em->held_lock);
+    noted = held_note(em, g, tid, bit);
+    spin_unlock_irqrestore(&em->held_lock, flags);
+    if (noted) {
+        return;
+    }
+    h = held_make(em, g, tid);
+    flags = spin_lock_irqsave(&em->held_lock);
+    if (h) {
+        h->next = *chain;
+        *chain = h;
+        (void)held_note(em, g, tid, bit);
+    } else {
+        em->held_all = 1;
+        em->held_all_tid = tid;
+    }
+    spin_unlock_irqrestore(&em->held_lock, flags);
+}
+
+/** The first block of group `g` at or after bit `from` and before `count` that
+ * is not held back (`held_add`), or `count`. */
+static uint32_t held_pass(struct ext2_mount *em, uint32_t g, uint32_t from, uint32_t count)
+{
+    uint32_t flags = spin_lock_irqsave(&em->held_lock), at = em->held_all ? count : from, was;
+    const struct ext2_held *h;
+
+    do {
+        was = at;
+        for (h = em->held_count ? *held_chain(em, g) : 0; h && at < count; h = h->next) {
+            if (h->group == g) {
+                at = first_clear(h->bits, at, count);
+            }
+        }
+    } while (at != was && at < count);
+    spin_unlock_irqrestore(&em->held_lock, flags);
+    return at;
+}
+
+/** Whether a commit would give blocks back to the allocators, for a caller
+ * that met -ENOSPC. Read without the lock: the answer is a hint. */
+int ext2_held_any(const struct ext2_mount *em)
+{
+    return *(const volatile uint32_t *)&em->held_count != 0 ||
+           *(const volatile int *)&em->held_all != 0;
+}
+
+/** Forget the blocks held back for transaction `tid` and those before it, or
+ * for every one with `all`. */
+static void held_forget(struct ext2_mount *em, int all, uint32_t tid)
+{
+    struct ext2_held *gone = 0, **link, *h;
+    uint32_t flags = spin_lock_irqsave(&em->held_lock);
+    int i;
+
+    for (i = 0; i < EXT2_HELD_CHAINS; i++) {
+        link = &em->held[i];
+        while ((h = *link) != 0) {
+            if (!all && jbd2_tid_before(tid, h->tid)) {
+                link = &h->next;
+                continue;
+            }
+            *link = h->next;
+            em->held_count -= h->count;
+            h->next = gone;
+            gone = h;
+        }
+    }
+    if (all || !jbd2_tid_before(tid, em->held_all_tid)) {
+        em->held_all = 0;
+    }
+    spin_unlock_irqrestore(&em->held_lock, flags);
+    while (gone) {
+        h = gone;
+        gone = h->next;
+        kfree(h->bits);
+        kfree(h);
+    }
+}
+
+/** Transaction `tid` has committed: the blocks freed in it and in those before
+ * it may be given out. The caller holds no lock. */
+void ext2_held_drop(struct ext2_mount *em, uint32_t tid)
+{
+    held_forget(em, 0, tid);
+}
+
+/** The journal has ended, or was never open: nothing is held back any more. */
+void ext2_held_end(struct ext2_mount *em)
+{
+    held_forget(em, 1, 0);
+}
+
+/* ---- the bitmaps ---- */
 
 /**
  * The first clear bit at or after `from` and before `count` of the bitmap
@@ -171,16 +371,55 @@ static int bitmap_of(struct ext2_mount *em, uint32_t g, int which, uint32_t *blo
 /**
  * The first clear bit at or after `from` and before `count` of group `g`'s
  * bitmap that `which` names (`bitmap_of`), into `*out`, or `count` when
- * every one is set (`bits_first_clear`). 0, or the errors of the read
- * primitive. The caller holds the group's lock.
+ * every one is set (`bits_first_clear`). A block that is held back until the
+ * commit of its free (`held_add`) counts as set, here, where every search for a
+ * free block passes. 0, or the errors of the read primitive. The caller holds
+ * the group's lock.
  */
 int ext2_bit_first_clear(struct ext2_mount *em, uint32_t g, int which, uint32_t from,
                          uint32_t count, uint32_t *out)
 {
-    uint32_t bitmap;
+    uint32_t bitmap, at;
     int rc = bitmap_of(em, g, which, &bitmap);
 
-    return rc != 0 ? rc : bits_first_clear(em, bitmap, from, count, out);
+    while (rc == 0) {
+        rc = bits_first_clear(em, bitmap, from, count, &at);
+        if (rc != 0) {
+            break;
+        }
+        *out = at;
+        if (!em->journal || which != EXT2_BLOCK_BITMAP || at >= count) {
+            break;
+        }
+        from = held_pass(em, g, at, count);
+        if (from == at) {
+            break;
+        }
+    }
+    return rc;
+}
+
+/** `bit_write` on a volume with a journal, in the caller's handle: the block of
+ * the bitmap is held from the look at the bit to its change. */
+static int bit_change(struct ext2_mount *em, uint32_t g, int which, uint32_t bitmap, uint32_t index,
+                      int value)
+{
+    struct ext2_meta m;
+    uint32_t bit = 1u << (index % 8);
+    uint8_t *byte;
+    int rc = ext2_meta_get(em, which == EXT2_BLOCK_BITMAP ? META_BLOCK_BITMAP : META_INODE_BITMAP,
+                           g, bitmap, META_CHANGE, &m);
+
+    if (rc != 0) {
+        return rc;
+    }
+    byte = m.data + index / 8;
+    if (!value && !(*byte & bit)) {
+        rc = ext2_meta_put(&m, 0);
+        return rc != 0 ? rc : 1;
+    }
+    *byte = (uint8_t)(value ? *byte | bit : *byte & ~bit);
+    return ext2_meta_put(&m, 1);
 }
 
 /** Set bit `index` of group `g`'s bitmap that `which` names (`bitmap_of`)
@@ -199,6 +438,9 @@ static int bit_write(struct ext2_mount *em, uint32_t g, int which, uint32_t inde
 
     if (rc != 0) {
         return rc;
+    }
+    if (em->journal) {
+        return bit_change(em, g, which, bitmap, index, value);
     }
     at = (uint64_t)bitmap * em->block_size + index / 8;
     rc = ext2_read_bytes(em, READ_BITMAP, 0, at, &byte, 1);
@@ -231,12 +473,17 @@ static int bit_put(struct ext2_mount *em, uint32_t g, int which, uint32_t index,
  * the bit covers stays taken and the free goes on, as one whose look found
  * the bitmap unread does, as Linux's `ext2_free_blocks` keeps its bitmap's
  * buffer through the free (fs/ext2/balloc.c:521) and so meets no second
- * read. A failed device is -errno. The caller holds the group's lock.
+ * read. A failed device is -errno. With a journal a block is held back first,
+ * by every free there is (`held_add`). The caller holds the group's lock.
  */
 static int bit_clear(struct ext2_mount *em, uint32_t g, int which, uint32_t index, int how)
 {
-    int rc = bit_write(em, g, which, index, 0, how);
+    int rc;
 
+    if (em->journal && which == EXT2_BLOCK_BITMAP) {
+        held_add(em, g, index);
+    }
+    rc = bit_write(em, g, which, index, 0, how);
     return rc == -EIO && !ext2_failed(em) ? 2 : rc;
 }
 
@@ -266,6 +513,21 @@ static int bitmap_reclaim(struct ext2_mount *em, uint32_t g, int which)
         rc = ext2_read_reclaim(em, READ_BITMAP, 0, (uint64_t)bitmap * em->block_size, &byte, 1);
     }
     return rc != 0;
+}
+
+/** Make group `g` ready for a free in its bitmap that `which` names: 0; 1 when
+ * the bitmap (`bitmap_reclaim`) or, with a journal, the block of the group's
+ * descriptor (`gd_ready`) cannot be read, which was reported and leaves what
+ * the free would clear taken; or the -errno of a failed device or of the
+ * journal. The caller holds the group's lock. */
+static int free_ready(struct ext2_mount *em, uint32_t g, int which)
+{
+    int rc = gd_ready(em, g);
+
+    if (rc == 0) {
+        return bitmap_reclaim(em, g, which);
+    }
+    return rc == -EIO && !ext2_failed(em) ? 1 : rc;
 }
 
 /** The cache block of group `g`'s bitmap that `which` names that holds bit
@@ -301,14 +563,15 @@ static uint32_t bitmap_cache_block(struct ext2_mount *em, uint32_t g, int which,
  * (`freed_take`). The file-write batch's drain keeps the
  * same rule when it copies its image of a block bitmap into the cache
  * (`ext2_bitmap_turn`). A strict mount writes each change through, in
- * order, and never waits here. The caller holds the group's lock.
+ * order, and never waits here, and neither does one with a journal, whose
+ * transactions keep what belongs together. The caller holds the group's lock.
  */
 static uint32_t bit_turn(struct ext2_mount *em, uint32_t g, int which, uint32_t index, int value)
 {
     uint32_t blk = bitmap_cache_block(em, g, which, index);
     int order;
 
-    if (ext2_em_strict(em)) {
+    if (em->journal || ext2_em_strict(em)) {
         return 0;
     }
     order = bcache_order(em->dev, blk);
@@ -399,10 +662,13 @@ int ext2_block_refused(struct ext2_mount *em, uint32_t g, uint32_t bit)
  * (`ext2_block_refused`) and the search goes on past it, unless the fault
  * stopped the mount's allocations (`ext2_allocates`), which is asked again
  * before the bit is set, since the bitmap's check (`bitmap_check`) may have
- * stopped them and found a block all the same. -ENOSPC when the group has
- * none, -EROFS, 1 with nothing taken and the bitmap's cache block in
- * `*turn` when the bit must wait for that block's write (`bit_turn`), or
- * -errno. The caller holds the group's lock.
+ * stopped them and found a block all the same. With a journal the
+ * descriptor's block joins the caller's handle before the bit does, and a plan
+ * ends with the bit, since the store of the counts then finds its block in the
+ * cache or waits for it. -ENOSPC when the group has none, -EROFS, 1 with
+ * nothing taken and the bitmap's cache block in `*turn` when the bit must wait
+ * for that block's write (`bit_turn`), or -errno. The caller holds the group's
+ * lock.
  */
 static int group_take_block(struct ext2_mount *em, uint32_t g, uint32_t from, uint32_t count,
                             uint32_t *bit, uint32_t *turn)
@@ -441,9 +707,15 @@ static int group_take_block(struct ext2_mount *em, uint32_t g, uint32_t from, ui
     if (*turn != 0) {
         return 1;
     }
-    rc = bit_put(em, g, EXT2_BLOCK_BITMAP, i, 1);
+    rc = gd_ready(em, g);
+    if (rc == 0) {
+        rc = bit_put(em, g, EXT2_BLOCK_BITMAP, i, 1);
+    }
     if (rc != 0) {
         return rc;
+    }
+    if (em->journal) {
+        (void)ext2_plan_end(em);
     }
     LE16_PUT(gd + 12, ext2_le16(gd + 12) - 1);
     rc = ext2_gd_store(em, g);
@@ -557,9 +829,9 @@ static void block_free_refused(struct ext2_mount *em, uint32_t b, int cleared)
  * that holds it before it took it (`ext2_attr_release`). A block that may
  * not hold data, or whose bit is clear already, is refused
  * (`block_free_refused`), and one whose bitmap cannot be read, at the look
- * or again at the clear, left taken (`bitmap_reclaim`, `bit_clear`), the
+ * or again at the clear, left taken (`free_ready`, `bit_clear`), the
  * read reported. 0, -EIO for a block out of range, or the -errno of a
- * failed device.
+ * failed device or of the journal.
  */
 static int block_free(struct ext2_mount *em, uint32_t b)
 {
@@ -583,9 +855,10 @@ static int block_free(struct ext2_mount *em, uint32_t b)
             return rc;
         }
     }
-    if (bitmap_reclaim(em, g, EXT2_BLOCK_BITMAP)) {
+    rc = free_ready(em, g, EXT2_BLOCK_BITMAP);
+    if (rc != 0) {
         ext2_group_unlock(em, g);
-        return 0;
+        return rc < 0 ? rc : 0;
     }
     rc = bit_clear(em, g, EXT2_BLOCK_BITMAP, i, how);
     if (rc > 0) {
@@ -809,7 +1082,7 @@ static int group_take_inode(struct ext2_mount *em, uint32_t g, int is_dir, struc
         }
         back = *turn;
         *turn = 0;
-        rc = ext2_plan_has(em, gd_cache_block(em, g));
+        rc = em->journal ? gd_ready(em, g) : ext2_plan_has(em, gd_cache_block(em, g));
         if (rc != 0) {
             return rc;
         }
@@ -903,19 +1176,21 @@ int ext2_inode_alloc(struct ext2_mount *em, uint32_t parent_ino, int is_dir, str
  * refuses them (fs/ext2/ialloc.c:129-147): logged and reported to the
  * mount's policy (`ext2_mark_error`), with nothing freed or counted; one
  * whose bitmap cannot be read, at the look or again at the clear, is left
- * taken (`bitmap_reclaim`, `bit_clear`), as Linux's `ext2_free_inode`
+ * taken (`free_ready`, `bit_clear`), as Linux's `ext2_free_inode`
  * returns when `read_inode_bitmap` fails. On a mount that writes back the
  * cleared bit goes `after` the zeroed inode, which the caller dirtied
  * `first`, and a bitmap holding a set bit not yet on the device is written
  * first, with no lock held (`bit_turn`); the free is noted for an
- * allocation that takes the inode back (`freed_note`). 0, or the -errno of
- * a failed device. */
+ * allocation that takes the inode back (`freed_note`). With a journal the bit
+ * and the inode are in one transaction, and the inode may be taken again at
+ * once: whatever the next one writes under its number commits with it. 0, or
+ * the -errno of a failed device or of the journal. */
 int ext2_inode_bit_free(struct ext2_mount *em, uint32_t ino, int was_dir)
 {
     uint32_t g = (ino - 1) / em->ipg;
     uint32_t i = (ino - 1) % em->ipg;
     uint8_t *gd = em->gd + g * 32;
-    int rc, fresh;
+    int rc, fresh, noted = !em->journal && !ext2_em_strict(em);
 
     if (ino < em->first_ino || ino > em->inodes) {
         klog(KLOG_WARN, "ext2", "free of inode %d, which is reserved or past the count", (int)ino);
@@ -926,13 +1201,14 @@ int ext2_inode_bit_free(struct ext2_mount *em, uint32_t ino, int was_dir)
     if (rc != 0) {
         return rc;
     }
-    if (bitmap_reclaim(em, g, EXT2_INODE_BITMAP)) {
+    rc = free_ready(em, g, EXT2_INODE_BITMAP);
+    if (rc != 0) {
         ext2_group_unlock(em, g);
-        return 0;
+        return rc < 0 ? rc : 0;
     }
-    fresh = bcache_order(em->dev, bitmap_cache_block(em, g, EXT2_INODE_BITMAP, i)) == -1;
+    fresh = noted && bcache_order(em->dev, bitmap_cache_block(em, g, EXT2_INODE_BITMAP, i)) == -1;
     rc = bit_clear(em, g, EXT2_INODE_BITMAP, i, ext2_em_strict(em) ? WRITE_THROUGH : WRITE_AFTER);
-    if (rc == 0 && !ext2_em_strict(em)) {
+    if (rc == 0 && noted) {
         freed_note(em, g, ino);
         turn_note(em, g, ino, fresh);
     }
@@ -1047,8 +1323,8 @@ void ext2_group_fetch(struct ext2_mount *em, uint32_t hint)
         hint = em->first_data;
     }
     g = (hint - em->first_data) / em->bpg;
-    ext2_volume_fetch(em, ext2_le32(em->gd + g * 32));
-    ext2_volume_fetch(em, em->first_data + 1 + (g * 32) / BCACHE_BLOCK_BYTES);
+    ext2_block_fetch(em, (uint64_t)ext2_le32(em->gd + g * 32) * em->block_size);
+    ext2_gd_fetch(em, g);
 }
 
 /**
@@ -1058,7 +1334,9 @@ void ext2_group_fetch(struct ext2_mount *em, uint32_t hint)
  * the group's bitmap and descriptor block fetched with no lock held, then
  * the block freed under the group's lock (`block_free`). A free that fails,
  * or that a mount that writes nothing cannot make, leaves a lost block for
- * e2fsck, logged as `ext2: block B: not freed after its operation failed`;
+ * e2fsck, logged as `ext2: block B: not freed after its operation failed`. With
+ * a journal the block may have been written as metadata in the caller's handle,
+ * so the journal forgets it first (`ext2_tx_forget`), or it stays taken;
  * a fault it met was reported where it arose, by the reader, the write
  * funnel (`ext2_write_owned`) or `block_free_refused`, and a failed write is
  * recorded as one. The caller holds no group's lock.
@@ -1068,8 +1346,14 @@ void ext2_block_unwind(struct ext2_mount *em, uint32_t b)
     int rc = -EROFS;
 
     if (ext2_writes(em)) {
-        ext2_group_fetch(em, b);
-        rc = block_free(em, b);
+        rc = ext2_tx_more(em, 0, 1);
+        if (rc == 0) {
+            rc = ext2_tx_forget(em, b);
+        }
+        if (rc == 0) {
+            ext2_group_fetch(em, b);
+            rc = block_free(em, b);
+        }
     }
     if (rc != 0) {
         klog(KLOG_WARN, "ext2", "block %d: not freed after its operation failed", (int)b);
@@ -1125,7 +1409,8 @@ int ext2_alloc_block(struct ext2_mount *em, uint32_t hint, uint32_t *out)
  * freed. A bitmap or descriptor block that cannot be read again after that
  * look, at a clear or at the descriptor's write, reported there, leaves the
  * block taken or its count in memory alone (`bit_clear`, `gd_write_freed`),
- * so that a free sees no read error. 0, or the -errno of a failed device.
+ * so that a free sees no read error. 0, or the -errno of a failed device or of
+ * the journal.
  */
 static int punch_free_now(struct ext2_mount *em, struct ext2_node *n, struct punch_list *list)
 {
@@ -1148,7 +1433,11 @@ static int punch_free_now(struct ext2_mount *em, struct ext2_node *n, struct pun
         if (err != 0) {
             return rc != 0 ? rc : err;
         }
-        skip = bitmap_reclaim(em, g, EXT2_BLOCK_BITMAP);
+        skip = free_ready(em, g, EXT2_BLOCK_BITMAP);
+        if (skip < 0) {
+            ext2_group_unlock(em, g);
+            return rc != 0 ? rc : skip;
+        }
         for (i = 0; i < list->count; i++) {
             uint32_t b = list->blocks[i];
 
@@ -1331,8 +1620,9 @@ int ext2_punch_free(struct ext2_mount *em, struct ext2_node *n, struct punch_lis
  * blocks. With `meta` they held metadata, and the journal forgets them first
  * (`ext2_tx_forget`). `n` is the inode they belonged to, or NULL. With a
  * journal no allocator gives a released block out again before the handle's
- * transaction has committed, since until then a stop brings back the file that
- * had it; without one the order is the cache's (`ext2_punch_free`). The caller
+ * transaction has committed (`held_add`), since until then a stop brings back
+ * the file that had it; without one the order is the cache's
+ * (`ext2_punch_free`). The caller
  * holds no group's lock and no buffer. 0 or -errno.
  */
 int ext2_block_free(struct ext2_mount *em, struct ext2_node *n, ext2_blk_t blk, uint32_t count,

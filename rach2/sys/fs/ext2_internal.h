@@ -146,8 +146,10 @@
  * access times, and the creation time with its own. An extra word holds the
  * nanoseconds in its high 30 bits and, in its low two, the epoch: bits 32
  * and 33 added to the signed 32-bit seconds, which reach 2446. EXT2_LARGE
- * is the part of the slot this driver reads and writes, and
- * EXT2_EXTRA_NEW the extra bytes a new inode has, which cover every field.
+ * is the part of the slot that a store without a journal writes, one with a
+ * journal the whole of it, EXT2_SLOT the longest slot of a volume this driver
+ * mounts, and EXT2_EXTRA_NEW the extra bytes a new inode has, which cover every
+ * field.
  */
 #define EXT2_GOOD_OLD     128u
 #define EXT2_EXTRA_ISIZE  128u
@@ -157,6 +159,7 @@
 #define EXT2_CRTIME       144u
 #define EXT2_CRTIME_EXTRA 148u
 #define EXT2_LARGE        160u
+#define EXT2_SLOT         256u
 #define EXT2_EXTRA_NEW    32u
 
 /* The range of seconds an inode holds: 32 signed bits alone, and with the
@@ -194,6 +197,11 @@ struct ext2_tx {
     struct ext2_tx *outer;  /* the caller's next handle, on another mount, or NULL */
     struct jbd2_handle handle;
 };
+
+/* The blocks a handle needs for the store of an inode (`ext2_inode_store`): its
+ * table block, and the superblock's, where the store of a file of 2 GiB sets
+ * `large_file`. */
+#define EXT2_STORE_ROOM 2
 
 /* A run of a file's blocks, as `ext2_map` gives it. */
 struct ext2_run {
@@ -604,6 +612,19 @@ struct ext2_newdir {
     uint64_t at, cut_at, cut_written;
 };
 
+/* The blocks of one group freed in one transaction, which no allocator gives
+ * out before that transaction has committed (`ext2_held_add`). */
+struct ext2_held {
+    struct ext2_held *next; /* the next in its chain of `em->held` */
+    uint32_t group, tid;
+    uint32_t count; /* the blocks */
+    uint8_t *bits;  /* a bitmap of the group's length, a bit for each of them */
+};
+
+/* The chains of `em->held`, which the group numbers hash to by their low bits,
+ * a power of two. */
+#define EXT2_HELD_CHAINS 64
+
 /* The chains of a mount's new directories, a power of two, and how many it
  * keeps before it looks for the first time for those the medium has. */
 #define EXT2_NEWDIR_HASH  256
@@ -677,6 +698,15 @@ struct ext2_mount {
     struct ext2_orphans orphans;
     struct ext4_csum_seed csum;
     struct ext4_hash_seed hash;
+    /* The blocks freed in transactions that have not committed, `held_count`
+     * of them, which the free counts include. A free that had no memory for its
+     * note sets `held_all`, and no block at all is given out until transaction
+     * `held_all_tid` has committed. All under `held_lock`. */
+    struct ext2_held *held[EXT2_HELD_CHAINS];
+    uint32_t held_count;
+    int held_all;
+    uint32_t held_all_tid;
+    struct spinlock held_lock;
     /* The file-write batch, set up when a mount without a journal becomes
      * writable. */
     struct ext2_writeback *wb;
@@ -1019,6 +1049,7 @@ int ext2_remount(struct vfs_mount *mnt, uint32_t flags, const char *options);
 int ext2_shutdown(struct vfs_mount *mnt, uint64_t deadline);
 void ext2_unmount(struct vfs_mount *mnt);
 int ext2_sb_note(struct ext2_mount *em);
+int ext2_super_get(struct ext2_mount *em, int use, struct ext2_meta *m, uint8_t **sb);
 uint64_t ext2_file_limit(uint32_t block_shift);
 void ext2_count_blocks(struct ext2_mount *em, int delta, uint32_t hint);
 void ext2_count_inodes(struct ext2_mount *em, int delta);
@@ -1101,6 +1132,7 @@ int ext2_tx_dirty(struct ext2_mount *em, struct bbuf *b, uint32_t at, uint32_t l
 int ext2_tx_forget(struct ext2_mount *em, ext2_blk_t blk);
 int ext2_tx_data(struct ext2_mount *em, const struct ext2_node *n, uint64_t from, uint64_t len);
 void ext2_tx_note(struct ext2_mount *em, struct ext2_node *n, int data);
+uint32_t ext2_tx_tid(const struct ext2_mount *em);
 int ext2_tx_wait(struct ext2_mount *em, uint32_t tid);
 
 /* ext2_orphan.c */
@@ -1324,6 +1356,9 @@ void ext2_cachestat(struct vfs_mount *mnt, void *node, uint64_t first, uint64_t 
                     struct vfs_cachestat *cs);
 
 /* ext2_alloc.c */
+int ext2_held_any(const struct ext2_mount *em);
+void ext2_held_drop(struct ext2_mount *em, uint32_t tid);
+void ext2_held_end(struct ext2_mount *em);
 int ext2_gd_store(struct ext2_mount *em, uint32_t g);
 int ext2_bit_first_clear(struct ext2_mount *em, uint32_t g, int which, uint32_t from,
                          uint32_t count, uint32_t *out);

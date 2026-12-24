@@ -720,6 +720,7 @@ void ext2_unmount(struct vfs_mount *mnt)
     }
     ext2_nodes_free(em);
     ext2_newdirs_free(em);
+    ext2_held_end(em);
     mnt->priv = 0;
     ext2_writeback_free(em->wb);
     kfree(em->gd);
@@ -869,6 +870,19 @@ void ext2_mark_error(struct ext2_mount *em)
     if (stop) {
         klog(KLOG_CRIT, "ext2", "error: remounting read-only");
     }
+}
+
+/** Hold the superblock's block for `use`, on a volume with a journal in the
+ * caller's handle, and point `*sb` at its fields. 0, or the errors of
+ * `ext2_meta_get`. */
+int ext2_super_get(struct ext2_mount *em, int use, struct ext2_meta *m, uint8_t **sb)
+{
+    int rc = ext2_meta_get(em, META_SUPER, 0, 1024u >> em->block_shift, use, m);
+
+    if (rc == 0) {
+        *sb = m->data + (1024u & (em->block_size - 1));
+    }
+    return rc;
 }
 
 /** Write the superblock's free counts and its state as `ext2_write_bytes` does
