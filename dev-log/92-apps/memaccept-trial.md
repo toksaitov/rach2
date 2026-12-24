@@ -399,3 +399,44 @@ On 22 December from 16:16 the LENOVO ran 1a170f6cff46 (kernel fb5712b9756a), the
 `pixels.py` called 2 of 88 pictures wrong, at the same two steps, in the same squares and along the same lines of pixels as on 5322eaeb9721: the row under the moving window's lower edge and the column right of its right edge, up to 11 of 255 off in brightness and wrong in colour. A page lost by chance would not fall on the same lines in two runs, so what is on the screen decides them, as the video's coding of colour does.
 
 The records are in `build/runs/case1-next` and `6762-next` of the clone that ran them, on the testing host.
+
+## Case 2 with one command at a time
+
+On 23 December from 03:42 the fix-up's last kernel, d951f8468473 (kernel f10c39b0fe56), failed case 2 on a trial boot: four workers touched 24367 MiB, 45% of it files, for 120 s, and no worker was ended. The installed release's kernel (5a2a9b70ff62) then failed in the same way. Task 6846 read why from the records.
+
+**The line.** Both boots had `rach2.noncq`, twice, and logged `ahci: port 0: NCQ not used: rach2.noncq`. The runs of 22 December, whose times gave the case its bounds, had queued commands. `bootwords.sh` replaces only the words it knows and had left this one on the installed line.
+
+**What it does to the load.** At half files the touches first read the files in, and the stall begins only once enough anonymous pages have gone to swap to be wanted back. That takes some three million touches, however long they take. The disk's rate is the block layer's own, from its `request pool` lines over the touches.
+
+| Run | Requests a second | Touches a second | The rule's 20 s began | Touches by then | Fall of SwapFree by then | Kill |
+|---|---|---|---|---|---|---|
+| 7a4924ffd4ce, 13:33, queued | 18,700 | 42,100 | 70 s | 2.84 million | 4325 MiB | 90.2 s |
+| d2bf28c71c4c, 11:55, queued | - | 48,700 | 63 s | 3.00 million | 3591 MiB | 83.4 s |
+| d2bf28c71c4c, 11:38, queued | - | 47,700 | 68 s | 3.18 million | 3737 MiB | 88.5 s |
+| f10c39b0fe56, one at a time | 9,200 | 20,200 | not in 120 s | 2.42 million at 120 s | 3162 MiB at 120 s | none |
+
+* The rule was not late: when the touches ended the load had not come as far as any of the three had when their stalls began. On the installed kernel's run the machine's full pressure over 10 s was at most 26%, by the manager's record of each second, where it stood at 24 to 27% as the rule's time began on 22 December.
+* The case has no measure of a stall of its own. `judge_stall` reads the kernel's line of the kill, and without a kill it can say only that none came.
+* The watermarks were the same in all the runs, `vm.watermark_scale_factor` 125 and the low mark 72448 frames.
+* No change of the fix-up under `rach2/` feeds the rule. `pressure.c`, `psi.c`, `swap.c`, `zswap.c`, `filemap.c` and `filecache.c` are those of 5abdd7f231, and between 38cd0bc97 and 5abdd7f231 `stall_note` and `stall_progress` did not change.
+
+**The control**, case 2 on the LENOVO at 04:46 (UTC+6) on a line without `rach2.noncq`, passed: a worker was ended for `stall` 74.2 s after the first touch and 20.0 s after the stall began. Half its load was files, where the two failed runs had 45%, and its record does not name the kernel.
+
+**Case 3 on the boot of the fix-up's failed run** passed, with ping's longest gap at 3.90 s, a login of 4.77 s and one connection of the remote desktop dropped. The three are one event, from 38.9 to 44.2 s into round 1. Its 18 echoes were lost and not answered late, as a tailscaled that waits for its pages answers them, and reclaim and the disk went on meanwhile. Where they were lost is not known. Outside it the logins' median was 0.69 s, against 1.12 and 1.15 s on 22 December with queued commands, so nothing here ties the event to `rach2.noncq`.
+
+Two guests with the stall load, their disks held to the two rates, were stopped after 40 s of touches: on the loaded testing host they made 6,100 and 4,600 touches a second and could not have reached a stall.
+
+**The two kernels in QEMU.** Task 6847 ran case 2 alone on the installed release's kernel (5a2a9b70ff62) and on the fix-up's (f10c39b0fe56) in the guest of `stall-runaway/ahci.sh`, 16 GiB on 4 processors, with the files on a 32 GiB volume and the disk's writes held to 60 MB/s. [`stall-compare/case.sh`](stall-compare/case.sh) runs the case, [`ruleread.py`](stall-compare/ruleread.py) reads each reading of the rule through QMP, and [`report.py`](stall-compare/report.py) makes the table. Rates are medians a second over the 120 s of touches, and the pressure is the figure the rule reads.
+
+| Files, line | Kernel | Touches | Read back, anonymous and file | kswapd's scans for a page taken | Full pressure, greatest | Seconds at 50% or more | Rule held, longest | Seconds of progress |
+|---|---|---|---|---|---|---|---|---|
+| 45%, `rach2.noncq` | installed | 10,534 | 123, 53 | 17.9 | 37% | 0 | 0 s | 25 |
+| 45%, `rach2.noncq` | fix-up | 11,110 | 126, 47 | 18.4 | 38% | 0 | 0 s | 30 |
+| 45%, queued | installed | 17,667 | 523, 412 | 13.9 | 54% | 16 | 7 s | 34 |
+| 45%, queued | fix-up | 17,551 | 533, 281 | 13.1 | 54% | 14 | 3 s | 28 |
+| 50%, `rach2.noncq` | installed | 9,798 | 0, 13 | 13.5 | 27% | 0 | 0 s | 11 |
+| 50%, `rach2.noncq` | fix-up | 6,057 | 10, 11 | 11.8 | 43% | 0 | 0 s | 16 |
+
+* No run ended a worker. With `rach2.noncq` the pressure was missing at every reading; with queued commands the stall was only beginning when the 120 s ended.
+* At 45% the two kernels do the same, and the word alone moves the touches from some 10,800 to 17,600 a second. At 50% the fix-up's one run fell from 16,000 touches a second at first to a median of 4,220 from 57 s on, which nothing here explains.
+* Each row is one run. The three runs of each that were planned, and those at 6%, were not made: the LENOVO's control had answered, and the testing host's WSL restarted at 04:52.

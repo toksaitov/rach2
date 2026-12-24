@@ -1,0 +1,88 @@
+diff --git a/rach2/sys/arch/x86/i8042.c b/rach2/sys/arch/x86/i8042.c
+index ab17c2ec80..88ba015019 100644
+--- a/rach2/sys/arch/x86/i8042.c
++++ b/rach2/sys/arch/x86/i8042.c
+@@ -11,6 +11,9 @@
+ #include "../../lib/kstring.h"
+ #include "../../lib/spinlock.h"
+ #include "../../udelay.h"
++#include "../../fs/debugfs.h"
++#include "../../lib/kerrno.h"
++#include "../../mm/usercopy.h"
+ 
+ /* The most reads of the configuration byte that may pass before two in a
+  * row agree, Linux's in i8042_controller_init. */
+@@ -337,3 +340,47 @@ int i8042_matches_pnp_id(int port, const char *const *table)
+     }
+     return 0;
+ }
++
++/* A throwaway kernel's: put each byte written to debugfs kbd/inject into the
++ * controller's output buffer as the keyboard's (command 0xD2). */
++static int32_t inject_show(void *data, char *buf, uint32_t cap)
++{
++    (void)data;
++    (void)buf;
++    (void)cap;
++    return 0;
++}
++
++static int32_t inject_store(void *data, const char __user *buf, uint32_t len)
++{
++    uint8_t b[8];
++    uint32_t i, flags;
++    int rc;
++
++    (void)data;
++    if (len == 0 || len > sizeof(b)) {
++        return -EINVAL;
++    }
++    if (copy_from_user(b, buf, len) != 0) {
++        return -EFAULT;
++    }
++    for (i = 0; i < len; i++) {
++        flags = spin_lock_irqsave(&i8042_lock);
++        rc = ps2_send_command(0xD2) < 0 || ps2_wait_input() < 0 ? -1 : 0;
++        if (rc == 0) {
++            outb(PS2_DATA_PORT, b[i]);
++        }
++        spin_unlock_irqrestore(&i8042_lock, flags);
++        if (rc != 0) {
++            return -EIO;
++        }
++    }
++    return (int32_t)len;
++}
++
++static const struct debugfs_text_ops inject_ops = {inject_show, inject_store};
++
++void i8042_inject_init(void)
++{
++    (void)debugfs_create_text("kbd/inject", 0600u, &inject_ops, NULL);
++}
+diff --git a/rach2/sys/arch/x86/i8042.h b/rach2/sys/arch/x86/i8042.h
+index 3628011852..fc42fef4e9 100644
+--- a/rach2/sys/arch/x86/i8042.h
++++ b/rach2/sys/arch/x86/i8042.h
+@@ -62,6 +62,9 @@ int ps2_wait_output(void);
+  * empty. Returns 0, or -1 when the buffer never empties. */
+ int ps2_send_command(uint8_t cmd);
+ 
++/** A throwaway kernel's debugfs file kbd/inject. */
++void i8042_inject_init(void);
++
+ /**
+  * Write `config` as the controller's configuration byte: WRITE_CONFIG, and
+  * the byte once the controller has taken the command. Returns 0, or -1
+diff --git a/rach2/sys/arch/x86/ps2kbd.c b/rach2/sys/arch/x86/ps2kbd.c
+index 556da913a8..19a022f046 100644
+--- a/rach2/sys/arch/x86/ps2kbd.c
++++ b/rach2/sys/arch/x86/ps2kbd.c
+@@ -763,6 +763,7 @@ void kbd_init(void)
+     set_isr_handler(33, &kbd_irq, "kbd");
+     isr_register_flags(33, &kbd_irq, ISR_UNLOCKED);
+     pic_unmask_irq(1);
++    i8042_inject_init();
+ }
+ 
+ /** Once `kbd.off` is set under the lock no interrupt takes a byte, and one that

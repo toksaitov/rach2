@@ -1,0 +1,143 @@
+diff --git a/rach2/sys/fs/procfs.c b/rach2/sys/fs/procfs.c
+index 0719b68e1..2df4100a5 100644
+--- a/rach2/sys/fs/procfs.c
++++ b/rach2/sys/fs/procfs.c
+@@ -4929,7 +4929,8 @@ static void procfs_work_counts(struct procfs_text *t)
+     uint64_t total, longest, held, age;
+     uint32_t vector, holds;
+     int32_t nr;
+-    uintptr_t pc[BKL_SAMPLE_PCS];
++    uintptr_t pc[BKL_SAMPLE_PCS], tpc[6];
++    uint64_t tv[6];
+     int i, m;
+ 
+     smp_wait_stats(&total, &longest, &holds);
+@@ -4951,6 +4952,17 @@ static void procfs_work_counts(struct procfs_text *t)
+     ap_u32(t, smp_tlb_count(1));
+     ap_str(t, "\ntlb_shootdown_deferred ");
+     ap_u32(t, smp_tlb_count(2));
++    for (i = 0; smp_tlb_row(i, tpc, tv); i++) {
++        ap_str(t, "\ntlb_row");
++        for (m = 0; m < 6; m++) {
++            ap_ch(t, ' ');
++            ap_u64(t, tv[m]);
++        }
++        for (m = 0; m < 6; m++) {
++            ap_ch(t, ' ');
++            ap_xlow(t, (unsigned long)tpc[m], 1);
++        }
++    }
+     ap_str(t, "\nscheduler_picks ");
+     ap_u32(t, sched_work_count(0));
+     ap_str(t, "\nscheduler_steps ");
+diff --git a/rach2/sys/proc/smp.c b/rach2/sys/proc/smp.c
+index 72075a0bb..c121464f5 100644
+--- a/rach2/sys/proc/smp.c
++++ b/rach2/sys/proc/smp.c
+@@ -2537,8 +2537,75 @@ static void tlb_wait(void)
+  * scan ends, whether or not the caller holds the big lock, as a fault's
+  * copy-on-write break does not.
+  */
++#define TLB_ROWS 128
++#define TLB_PCS  6
++static struct tlb_row {
++    uintptr_t pc[TLB_PCS];
++    uint32_t n, sent, whole;
++    uint64_t lock, wait, most;
++} tlb_rows[TLB_ROWS];
++
++int smp_tlb_row(int i, uintptr_t *pc, uint64_t *v)
++{
++    int k;
++
++    if (i >= TLB_ROWS || tlb_rows[i].n == 0) {
++        return 0;
++    }
++    for (k = 0; k < TLB_PCS; k++) {
++        pc[k] = tlb_rows[i].pc[k];
++    }
++    v[0] = tlb_rows[i].n;
++    v[1] = tlb_rows[i].sent;
++    v[2] = tlb_rows[i].whole;
++    v[3] = timer_cycles_us(tlb_rows[i].lock);
++    v[4] = timer_cycles_us(tlb_rows[i].wait);
++    v[5] = timer_cycles_us(tlb_rows[i].most);
++    return 1;
++}
++
++static void tlb_note(uintptr_t *fp, int sent, int whole, uint64_t lock, uint64_t wait)
++{
++    uintptr_t pc[TLB_PCS], *next;
++    int i, k;
++
++    for (k = 0; k < TLB_PCS; k++) {
++        pc[k] = 0;
++    }
++    for (k = 0; k < TLB_PCS && fp; k++) {
++        pc[k] = fp[1];
++        next = (uintptr_t *)fp[0];
++        if (next <= fp || (uintptr_t)next - (uintptr_t)fp > 4096u) {
++            break;
++        }
++        fp = next;
++    }
++    for (i = 0; i < TLB_ROWS && tlb_rows[i].n; i++) {
++        for (k = 0; k < TLB_PCS && tlb_rows[i].pc[k] == pc[k]; k++) {
++        }
++        if (k == TLB_PCS) {
++            break;
++        }
++    }
++    if (i == TLB_ROWS) {
++        return;
++    }
++    for (k = 0; k < TLB_PCS; k++) {
++        tlb_rows[i].pc[k] = pc[k];
++    }
++    tlb_rows[i].n++;
++    tlb_rows[i].sent += (uint32_t)sent;
++    tlb_rows[i].whole += (uint32_t)whole;
++    tlb_rows[i].lock += lock;
++    tlb_rows[i].wait += wait;
++    if (lock + wait > tlb_rows[i].most) {
++        tlb_rows[i].most = lock + wait;
++    }
++}
++
+ static void tlb_shoot(const struct page_dir *const *dirs, int n, uintptr_t start, uintptr_t end)
+ {
++    uint64_t t0 = arch_cycles(), t1;
+     int me = (int)arch_cpu_id();
+     int c, d, sent = 0, deferred = 0;
+     uint32_t flags;
+@@ -2548,6 +2615,7 @@ static void tlb_shoot(const struct page_dir *const *dirs, int n, uintptr_t start
+         return;
+     }
+     flags = spin_lock_irqsave(&ipi_lock);
++    t1 = arch_cycles();
+     for (c = 0; c < NR_CPUS; c++) {
+         struct percpu *other = &cpu_table[c];
+ 
+@@ -2581,6 +2649,10 @@ static void tlb_shoot(const struct page_dir *const *dirs, int n, uintptr_t start
+         tlb_counts[2] += (uint32_t)deferred;
+     }
+     tlb_wait();
++    if (sent + deferred > 0) {
++        tlb_note((uintptr_t *)__builtin_frame_address(0), sent, start == CPU_TLB_ALL, t1 - t0,
++                 arch_cycles() - t1);
++    }
+     spin_unlock_irqrestore(&ipi_lock, flags);
+ }
+ 
+diff --git a/rach2/sys/proc/smp.h b/rach2/sys/proc/smp.h
+index 16d458a50..227581bd0 100644
+--- a/rach2/sys/proc/smp.h
++++ b/rach2/sys/proc/smp.h
+@@ -571,6 +571,7 @@ void smp_kernel_flush(uintptr_t start, uintptr_t end);
+  * no interrupt is sent to, modulo 2^32: `which` 0, 1 and 2, in `/proc/stat`
+  * `tlb_shootdowns`, `tlb_shootdown_ipis` and `tlb_shootdown_deferred`. */
+ uint32_t smp_tlb_count(int which);
++int smp_tlb_row(int i, uintptr_t *pc, uint64_t *v);
+ 
+ /* The kinds of interprocessor interrupt a processor sends: a wake of an
+  * idle wait (`smp_kick`), a drop of user translations (`smp_tlb_shootdown`)

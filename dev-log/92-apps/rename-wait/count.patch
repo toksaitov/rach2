@@ -1,0 +1,391 @@
+diff --git a/rach2/sys/block/request.c b/rach2/sys/block/request.c
+index d9bd03315..2f8cf25ef 100644
+--- a/rach2/sys/block/request.c
++++ b/rach2/sys/block/request.c
+@@ -53,6 +53,8 @@
+  * it (block.h).
+  */
+ 
++#include "../callwait.h"
++#include "../rtc.h"
+ #include "../idle_timer.h"
+ #include "../lib/kirq.h"
+ #include "../lib/spinlock.h"
+@@ -1066,16 +1068,24 @@ static void req_wait(struct block_request *r)
+ {
+     wait_queue_t done;
+     uint32_t flags;
+-    int io;
++    int64_t began;
++    int io, kind;
+ 
+     wait_queue_init(&done);
+     flags = pool_lock();
+     r->waiter = &done;
+     pool_unlock(flags);
+     io = psi_io_enter();
++    began = rtc_monotonic_ns();
++    kind = (r->flags & BLOCK_REQ_FLUSH)     ? CW_FLUSH
++           : !r->write                      ? CW_READ
++           : (r->flags & BLOCK_REQ_NOFLUSH) ? CW_WRITE
++                                            : CW_DURABLE;
+     while (!req_done(r)) {
+         wq_wait_event_nointr(&done, req_done, r);
+     }
++    current_proc->cw_ns[kind] += (uint64_t)(rtc_monotonic_ns() - began);
++    current_proc->cw_n[kind]++;
+     psi_io_leave(io);
+     flags = pool_lock();
+     r->waiter = NULL;
+diff --git a/rach2/sys/callwait.h b/rach2/sys/callwait.h
+new file mode 100644
+index 000000000..c8fc8b5ca
+--- /dev/null
++++ b/rach2/sys/callwait.h
+@@ -0,0 +1,21 @@
++/* callwait.h: a measurement's marks of what a system call did and waited for. */
++#ifndef _CALLWAIT_H_
++#define _CALLWAIT_H_
++
++#define CW_READ    0
++#define CW_WRITE   1
++#define CW_DURABLE 2 /* a write answered after the disk's flush */
++#define CW_FLUSH   3
++#define CW_BUFFER  4 /* a buffer another thread writes or reads */
++
++#define CW_CREATED  1u  /* made a file */
++#define CW_REPLACED 2u  /* a rename over a name */
++#define CW_DIR      4u  /* a rename of a directory */
++#define CW_ACROSS   8u  /* a rename between directories */
++#define CW_CUT      16u /* a truncation to a smaller size */
++#define CW_NOW      32u /* a name's change written at once */
++#define CW_MADEDIR  64u
++
++#define CW_HOW(bit) (void)(current_proc && (current_proc->cw_how |= (bit)))
++
++#endif /* _CALLWAIT_H_ */
+diff --git a/rach2/sys/fs/bcache.c b/rach2/sys/fs/bcache.c
+index 56cd2e8dd..1b7bd9030 100644
+--- a/rach2/sys/fs/bcache.c
++++ b/rach2/sys/fs/bcache.c
+@@ -36,6 +36,8 @@
+  * keeps its key while `wb_lock` is.
+  */
+ 
++#include "../callwait.h"
++#include "../rtc.h"
+ #include "bcache.h"
+ #include "../lib/kstring.h"
+ 
+@@ -1243,6 +1245,7 @@ static int busy_gone_or_killed(void *arg)
+ static void wait_release(struct buffer_wait *wait, int killable)
+ {
+     int held = wb_out(), io = psi_io_enter();
++    int64_t began = rtc_monotonic_ns();
+     uint32_t flags;
+     int done;
+ 
+@@ -1251,6 +1254,10 @@ static void wait_release(struct buffer_wait *wait, int killable)
+     } else {
+         (void)wq_wait_event_nointr(&wait->buf->wq, busy_gone, wait);
+     }
++    if (current_proc) {
++        current_proc->cw_ns[CW_BUFFER] += (uint64_t)(rtc_monotonic_ns() - began);
++        current_proc->cw_n[CW_BUFFER]++;
++    }
+     psi_io_leave(io);
+     flags = cache_lock();
+     wait->buf->waiters--;
+diff --git a/rach2/sys/fs/ext2_dir.c b/rach2/sys/fs/ext2_dir.c
+index bca437e79..6701a0183 100644
+--- a/rach2/sys/fs/ext2_dir.c
++++ b/rach2/sys/fs/ext2_dir.c
+@@ -3,6 +3,7 @@
+  * and removed, and the operations that change names.
+  */
+ 
++#include "../callwait.h"
+ #include "ext2_internal.h"
+ #include "dcache.h"
+ 
+@@ -1316,6 +1317,7 @@ static int dir_commit(struct ext2_mount *em, uint64_t off, uint32_t len, int how
+         return -EROFS;
+     }
+     for (; rc == 0 && how != DIR_BACK && blk <= end; blk++) {
++        CW_HOW(how == DIR_NOW ? CW_NOW : 0);
+         rc = how == DIR_NOW ? bcache_sync_block_ordered(em->dev, blk) : 0;
+         rc = rc == 0 ? order_after(em, blk) : rc;
+     }
+@@ -2686,6 +2688,7 @@ int ext2_create(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mod
+     ext2_stamp(d, T_MTIME | T_CTIME);
+     (void)ext2_inode_times_later(em, d);
+     n->parent_hint = d->ino;
++    CW_HOW(CW_CREATED);
+     ext2_node_unlock(n);
+     *node = n;
+     return 0;
+@@ -3593,6 +3596,8 @@ int ext2_rename(struct vfs_mount *mnt, void *olddir, const char *oldname, void *
+         }
+     }
+     rc = rename_check(em, od, nd, n, victim);
++    CW_HOW((victim ? CW_REPLACED : 0) | ((n->mode & S_IFMT_) == S_IFDIR_ ? CW_DIR : 0) |
++           (od != nd ? CW_ACROSS : 0));
+     if (rc == 0) {
+         first = victim && victim->ino < n->ino ? victim : n;
+         second = first == n ? victim : n;
+diff --git a/rach2/sys/fs/ext2_file.c b/rach2/sys/fs/ext2_file.c
+index 0b0ad612a..309c74c4d 100644
+--- a/rach2/sys/fs/ext2_file.c
++++ b/rach2/sys/fs/ext2_file.c
+@@ -3,6 +3,7 @@
+  * its block map, fallocate, fsync and cachestat.
+  */
+ 
++#include "../callwait.h"
+ #include "ext2_internal.h"
+ 
+ /** The `open` of `vfs_ops`: hold the node once more and return its handle.
+@@ -1267,6 +1268,7 @@ int ext2_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int stamp_
+         uint32_t keep = (uint32_t)((size + em->block_size - 1) >> em->block_shift);
+         uint64_t old = n->size;
+ 
++        CW_HOW(CW_CUT);
+         ext2_node_size_set(n, size);
+         ext2_stamp(n, T_MTIME | T_CTIME);
+         rc = ext2_inode_store(em, n);
+diff --git a/rach2/sys/proc/process.h b/rach2/sys/proc/process.h
+index 1b4d660f6..0593acaf1 100644
+--- a/rach2/sys/proc/process.h
++++ b/rach2/sys/proc/process.h
+@@ -1034,6 +1034,12 @@ struct process {
+      * block device of a write-back it owes once the changes of what a path
+      * names it is inside end, or NULL (fs/walkseq.h, `vfs_seq_end`). */
+     uint32_t disk_waits;
++    /* Measurement only: this thread's finished waits for the disk, reads,
++     * writes, durable writes, flushes and buffers another holds, and what
++     * its call did (callwait.h). */
++    uint64_t cw_ns[5];
++    uint32_t cw_n[5];
++    uint32_t cw_how;
+     int file_locks;
+     uint32_t fs_written;
+     void *fs_writeback;
+diff --git a/rach2/sys/syscall.c b/rach2/sys/syscall.c
+index 2fefdc1b1..1a470f8c2 100644
+--- a/rach2/sys/syscall.c
++++ b/rach2/sys/syscall.c
+@@ -6,6 +6,8 @@
+  * socket calls are in syscall_proc.c, syscall_fs.c and syscall_net.c;
+  * syscall_internal.h declares what the four share.
+  */
++#include "callwait.h"
++#include "fs/debugfs.h"
+ #include "arch/arch.h"
+ #include "../kernel.h"
+ #include "mm/kheap.h"
+@@ -4112,6 +4114,166 @@ static void syscall_futex_unlock(void)
+     }
+ }
+ 
++/* ---- a measurement's record of the calls that change names or wait for writes ---- */
++
++#define CW_ROWS 131072u
++#define CW_TEXT 56
++
++/* One call, 192 bytes: its start on the monotonic clock and its length, the
++ * waits it finished by kind (callwait.h), who made it and what it named. */
++struct cw_row {
++    uint64_t start, wall;
++    uint32_t us[5], n[5];
++    uint32_t pid, tid, nr, how;
++    int32_t ret;
++    char comm[16], what[8];
++    char a[CW_TEXT], b[CW_TEXT];
++};
++
++static struct cw_row *cw_rows;
++static volatile uint32_t cw_count, cw_lost;
++static volatile int cw_on;
++
++static const struct {
++    syscall_fn_t fn;
++    char what[8];
++    signed char a, b; /* the arguments that are paths, or -1 */
++} cw_calls[] = {
++    {sys_rename, "rename", 0, 1},       {sys_renameat, "rename", 1, 3},
++    {sys_renameat2, "rename", 1, 3},    {sys_link, "link", 0, 1},
++    {sys_linkat, "link", 1, 3},         {sys_unlink, "unlink", 0, -1},
++    {sys_unlinkat, "unlink", 1, -1},    {sys_rmdir, "rmdir", 0, -1},
++    {sys_mkdir, "mkdir", 0, -1},        {sys_mkdirat, "mkdir", 1, -1},
++    {sys_symlink, "symlink", 0, 1},     {sys_symlinkat, "symlink", 0, 2},
++    {sys_truncate, "trunc", 0, -1},     {sys_ftruncate, "trunc", -1, -1},
++    {sys_fsync, "fsync", -1, -1},       {sys_fdatasync, "fdsync", -1, -1},
++    {sys_sync, "sync", -1, -1},         {sys_syncfs, "syncfs", -1, -1},
++    {sys_open, "open", 0, -1},          {sys_openat, "open", 1, -1},
++    {sys_creat, "open", 0, -1},         {sys_close, "close", -1, -1},
++    {sys_write, "write", -1, -1},       {sys_pwrite64, "write", -1, -1},
++    {sys_writev, "write", -1, -1},
++};
++
++/** Argument `i` of the call, 0 to 3. */
++static unsigned long cw_arg(isr_params_t *params, int i)
++{
++    switch (i) {
++    case 0:
++        return SC_ARG(params, 0);
++    case 1:
++        return SC_ARG(params, 1);
++    case 2:
++        return SC_ARG(params, 2);
++    default:
++        return SC_ARG(params, 3);
++    }
++}
++
++/** Copy the end of the path at the user address `at` into `out`. */
++static void cw_path(char *out, unsigned long at)
++{
++    char buf[256];
++    int n = strncpy_from_user(buf, (const char __user *)at, sizeof(buf));
++
++    if (n < 0) {
++        return;
++    }
++    k_strncpy(out, n >= CW_TEXT ? buf + n - (CW_TEXT - 1) : buf, CW_TEXT - 1);
++}
++
++/** Record a finished call that changed a name, synced, or waited for a write. */
++static void cw_note(isr_params_t *params, syscall_fn_t fn, uint32_t nr, long ret, int64_t began,
++                    const uint64_t *was, const uint32_t *had)
++{
++    process_t *p = current_proc;
++    int64_t end = rtc_monotonic_ns();
++    struct cw_row *r;
++    uint32_t at;
++    int i, k, waited = 0;
++
++    for (k = CW_WRITE; k <= CW_BUFFER; k++) {
++        waited |= p->cw_n[k] != had[k];
++    }
++    for (i = 0; i < (int)(sizeof(cw_calls) / sizeof(cw_calls[0])) && cw_calls[i].fn != fn; i++) {
++    }
++    if (!waited && p->cw_how == 0 && i >= 18) {
++        return;
++    }
++    at = __sync_fetch_and_add(&cw_count, 1u);
++    if (at >= CW_ROWS || !cw_rows) {
++        cw_lost++;
++        return;
++    }
++    r = &cw_rows[at];
++    k_memset(r, 0, sizeof(*r));
++    r->start = (uint64_t)began;
++    r->wall = (uint64_t)(end - began);
++    for (k = 0; k < 5; k++) {
++        r->us[k] = (uint32_t)((p->cw_ns[k] - was[k]) / 1000u);
++        r->n[k] = p->cw_n[k] - had[k];
++    }
++    r->pid = (uint32_t)p->tgid;
++    r->tid = (uint32_t)p->pid;
++    r->nr = nr | (SC_COMPAT(params) ? 0x10000u : 0);
++    r->how = p->cw_how;
++    r->ret = (int32_t)ret;
++    k_strncpy(r->comm, p->comm, sizeof(r->comm) - 1);
++    if (i < (int)(sizeof(cw_calls) / sizeof(cw_calls[0]))) {
++        k_memcpy(r->what, cw_calls[i].what, sizeof(r->what));
++        if (cw_calls[i].a >= 0) {
++            cw_path(r->a, cw_arg(params, cw_calls[i].a));
++        }
++        if (cw_calls[i].b >= 0) {
++            cw_path(r->b, cw_arg(params, cw_calls[i].b));
++        }
++    }
++}
++
++/** The record as it stands: a count, the calls lost, then the rows. */
++static int32_t cw_show(void *data, char *buf, uint32_t cap)
++{
++    uint32_t n = cw_count < CW_ROWS ? cw_count : CW_ROWS;
++    uint32_t len = 8 + n * (uint32_t)sizeof(struct cw_row), lost = cw_lost;
++
++    (void)data;
++    if (!cw_rows) {
++        return 0;
++    }
++    if (buf && cap >= len) {
++        k_memcpy(buf, &n, 4);
++        k_memcpy(buf + 4, &lost, 4);
++        k_memcpy(buf + 8, cw_rows, len - 8);
++    }
++    return (int32_t)len;
++}
++
++/** `1` empties the record and starts it, `0` stops it. */
++static int32_t cw_store(void *data, const char __user *buf, uint32_t len)
++{
++    char c = 0;
++
++    (void)data;
++    if (len == 0 || copy_from_user(&c, buf, 1) != 0) {
++        return -EFAULT;
++    }
++    cw_on = 0;
++    if (c == '1') {
++        if (!cw_rows) {
++            cw_rows = kmalloc(CW_ROWS * sizeof(struct cw_row));
++        }
++        if (!cw_rows) {
++            return -ENOMEM;
++        }
++        cw_count = 0;
++        cw_lost = 0;
++        cw_on = 1;
++    }
++    return (int32_t)len;
++}
++
++static const struct debugfs_text_ops cw_ops = {cw_show, cw_store};
++
++
+ /**
+  * The system call entry's handler: dispatch on the call's number.
+  *
+@@ -4192,6 +4354,9 @@ static void syscall_futex_unlock(void)
+  */
+ static void _syscall_handler(isr_params_t *params)
+ {
++    uint64_t cw_was[5];
++    uint32_t cw_had[5];
++    int64_t cw_began = 0;
+     process_t *p = current_proc;
+     uint32_t syscall_num = (uint32_t)SC_NR(params);
+     uint32_t size;
+@@ -4253,6 +4418,12 @@ static void _syscall_handler(isr_params_t *params)
+         p->restart_due = 0;
+         relock_call = !skip && syscall_nr_locked(params, syscall_num);
+     }
++    if (cw_on) {
++        k_memcpy(cw_was, p->cw_ns, sizeof(cw_was));
++        k_memcpy(cw_had, p->cw_n, sizeof(cw_had));
++        p->cw_how = 0;
++        cw_began = rtc_monotonic_ns();
++    }
+     if (skip) {
+         ret = (long)SC_RET(params);
+     } else {
+@@ -4270,6 +4441,9 @@ static void _syscall_handler(isr_params_t *params)
+     }
+ 
+     syscall_call_end(p);
++    if (cw_began && !skip) {
++        cw_note(params, fn, syscall_num, ret, cw_began, cw_was, cw_had);
++    }
+     if (ret == -EINTR) {
+         ret = restart_result(params, fn, ret);
+     }
+@@ -4469,4 +4643,5 @@ void init_syscall(void)
+ 
+     _trace_enosys = kcmdline_has("rach2.trace=enosys");
+     sched_cycle_account = kcmdline_has("rach2.cycleaccount");
++    (void)debugfs_create_text("callwait", 0600u, &cw_ops, NULL);
+ }

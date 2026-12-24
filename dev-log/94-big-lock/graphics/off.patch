@@ -1,0 +1,320 @@
+diff -ru a/rach2/sys/drm/drm_client.c b/rach2/sys/drm/drm_client.c
+--- a/rach2/sys/drm/drm_client.c
++++ b/rach2/sys/drm/drm_client.c
+@@ -122,7 +122,7 @@
+ /* The milliseconds from the last close to the console's drawing:
+  * some three times the longest hand-over measured, 0.6 s from the login
+  * window to the desktop at a login in QEMU. */
+-#define CON_RETURN_MS 2000u
++#define CON_RETURN_MS 20u
+ 
+ /* An output the console lights: a CRTC, the connector it drives, and the
+  * mode. */
+@@ -1085,6 +1085,7 @@
+     if (dev->master) {
+         return;
+     }
++    race_wait(12000);
+     con.back_at = 0;
+     con.handed = 0;
+     console_poke();
+diff -ru a/rach2/sys/drm/virtio_gpu.c b/rach2/sys/drm/virtio_gpu.c
+--- a/rach2/sys/drm/virtio_gpu.c
++++ b/rach2/sys/drm/virtio_gpu.c
+@@ -741,6 +741,8 @@
+  * the lock; a handler may call it. */
+ static int pending_push(struct virtio_gpu_device *vg, int q)
+ {
++    static uint64_t race_last;
++    static int race_said;
+     struct virtqueue *vq = q == VIRTIO_GPU_QUEUE_CONTROL ? vg->ctrlq : vg->cursorq;
+     struct virtio_gpu_cmd *cmd;
+     int added = 0;
+@@ -755,6 +757,13 @@
+         vg->pending[q] = cmd->next;
+         cmd->next = NULL;
+         if (cmd->fence) {
++            uint64_t id = cmd_req(cmd, struct virtio_gpu_ctrl_hdr)->fence_id;
++
++            if (id < race_last && race_said++ < 3) {
++                klog(KLOG_ERR, "virtio_gpu", "RACE emit: fence %u queued after %u", (unsigned)id,
++                     (unsigned)race_last);
++            }
++            race_last = id;
+             cmd->fence_prev = vg->fences_tail;
+             if (vg->fences_tail) {
+                 vg->fences_tail->fence_next = cmd;
+@@ -1967,6 +1976,7 @@
+     rc = vgpu_cmd_send_wait(cmd, resp, sizeof(*resp));
+     mutex_lock(&vg->display_lock);
+     o->edid_len = 0;
++    race_wait(2000);
+     if (rc == 0 && resp->hdr.type == VIRTIO_GPU_RESP_OK_EDID) {
+         o->edid_len = resp->size <= sizeof(o->edid) ? resp->size : sizeof(o->edid);
+         k_memcpy(o->edid, resp->edid, o->edid_len);
+diff -ru a/rach2/sys/drm/virtio_gpu_3d.c b/rach2/sys/drm/virtio_gpu_3d.c
+--- a/rach2/sys/drm/virtio_gpu_3d.c
++++ b/rach2/sys/drm/virtio_gpu_3d.c
+@@ -617,6 +617,11 @@
+     const struct vgpu_context *ctx;
+ 
+     for (ctx = vg->contexts; ctx && ctx->id != id; ctx = ctx->next) {
++        race_wait(50);
++        if (ctx->id == 0xdeadu) {
++            klog(KLOG_ERR, "virtio_gpu", "RACE attach: a freed context walked");
++            return 0;
++        }
+     }
+     return ctx != NULL;
+ }
+@@ -643,6 +648,10 @@
+     while (id != 0 && context_id_taken(vg, id)) {
+         id++;
+     }
++    race_wait(500);
++    if (context_id_taken(vg, id)) {
++        klog(KLOG_ERR, "virtio_gpu", "RACE attach: two contexts of id %u", (unsigned)id);
++    }
+     if (id != 0) {
+         ctx->id = id;
+         ctx->next = vg->contexts;
+@@ -780,6 +789,7 @@
+         vgpu_cmd_send_quiet(cmd, NULL, NULL);
+     }
+     ctx->closed = 1;
++    ctx->id = 0xdeadu;
+     last = ctx->holds == 0;
+     mutex_unlock(&vg->attach_lock);
+     if (last) {
+@@ -855,6 +865,7 @@
+     mutex_lock(&vg->attach_lock);
+     has = vgpu_context_attached(ctx, bo) != NULL;
+     dead = vg->dead;
++    race_wait(50);
+     if (!has && !dead) {
+         a->ctx_next = ctx->attached;
+         if (a->ctx_next) {
+diff -ru a/rach2/sys/drm/virtio_gpu_fence.c b/rach2/sys/drm/virtio_gpu_fence.c
+--- a/rach2/sys/drm/virtio_gpu_fence.c
++++ b/rach2/sys/drm/virtio_gpu_fence.c
+@@ -48,6 +48,7 @@
+                    ++vg->fence_seq);
+     hdr->flags |= VIRTIO_GPU_FLAG_FENCE;
+     hdr->fence_id = vg->fence_seq;
++    race_wait((uint32_t)hdr->fence_id * 7u % 30u);
+     if (cmd->ring) {
+         hdr->flags |= VIRTIO_GPU_FLAG_INFO_RING_IDX;
+         hdr->ring_idx = (uint8_t)cmd->ring_idx;
+diff -ru a/rach2/sys/fs/debugfs.c b/rach2/sys/fs/debugfs.c
+--- a/rach2/sys/fs/debugfs.c
++++ b/rach2/sys/fs/debugfs.c
+@@ -10,6 +10,7 @@
+ #include "krffs.h"
+ #include "walkseq.h"
+ #include "../drm/drm.h"
++#include "../klog.h"
+ #include "../mm/kheap.h"
+ #include "../mm/usercopy.h"
+ #include "../lib/kerrno.h"
+@@ -849,6 +850,7 @@
+     uint64_t off = ofd->offset;
+     uint32_t n;
+     int32_t rc;
++    const char *was;
+ 
+     if (off == 0 || !t->text) {
+         rc = text_fill(t);
+@@ -861,6 +863,11 @@
+     }
+     n = t->len - (uint32_t)off;
+     n = n < count ? n : count;
++    was = t->text;
++    race_wait(100); /* as a copy that faults and sleeps */
++    if (t->text != was) {
++        klog(KLOG_ERR, "debugfs", "RACE text: freed under a copy");
++    }
+     if (copy_to_user(buf, t->text + off, n) != 0) {
+         return -EFAULT;
+     }
+diff -ru a/rach2/sys/media/uvc.c b/rach2/sys/media/uvc.c
+--- a/rach2/sys/media/uvc.c
++++ b/rach2/sys/media/uvc.c
+@@ -1259,6 +1259,10 @@
+     }
+     x->busy = 0;
+     if (cam->streaming == UVC_STREAM_RUNNING) {
++        race_wait(1000);
++        if (*(volatile int *)&cam->streaming != UVC_STREAM_RUNNING) {
++            klog(KLOG_ERR, "uvc", "RACE uvc: a record taken for a stream that has stopped");
++        }
+         if (done->status == USB_XFER_OK || done->status == USB_XFER_SHORT) {
+             if (cam->iso) {
+                 uvc_decode_iso(cam, x);
+diff -ru a/rach2/sys/media/vtest.c b/rach2/sys/media/vtest.c
+--- a/rach2/sys/media/vtest.c
++++ b/rach2/sys/media/vtest.c
+@@ -408,6 +408,10 @@
+     if (!dev) {
+         return -ENOMEM;
+     }
++    race_wait(300);
++    if (vt.dev) {
++        klog(KLOG_ERR, "vtest", "RACE plug: two devices plugged in");
++    }
+     flags = spin_lock_irqsave(&vt_lock);
+     vt.dev = dev;
+     spin_unlock_irqrestore(&vt_lock, flags);
+diff -ru a/rach2/sys/proc/mutex.c b/rach2/sys/proc/mutex.c
+--- a/rach2/sys/proc/mutex.c
++++ b/rach2/sys/proc/mutex.c
+@@ -11,6 +11,9 @@
+ #include "../lib/ksignal.h"
+ #include "../panic.h"
+ #include "../arch/arch.h"
++#include "../rtc.h"
++#include "../cmdline.h"
++#include "../lib/kstring.h"
+ 
+ /* The checker's notes of a sleeping lock taken and let go, from the caller
+  * of the function that uses them. */
+@@ -326,9 +329,62 @@
+     w->killable = killable;
+ }
+ 
++/** Whether `m` is one of the locks that the boot line's `norace=` switches
++ * off, those whose name begins with its value. The names are the lock
++ * checker's. */
++static int race_off(const struct mutex *m)
++{
++    static char name[40];
++    static int state; /* 0 before the boot line is known, 1 without the word, 2 with it */
++    int n;
++
++    if (state == 0 && kcmdline_get() && kcmdline_get()[0]) {
++        state = kcmdline_value("norace", name, sizeof(name)) > 0 && name[0] ? 2 : 1;
++    }
++    for (n = 0; name[n] && m->dep.name && m->dep.name[n] == name[n]; n++) {
++    }
++    return state == 2 && m->dep.name && !name[n];
++}
++
++/** Wait `us` microseconds in the window of a race, without the big lock, as
++ * a step that sleeps would. */
++void race_wait(uint32_t us)
++{
++    uint32_t flags = kirq_save();
++    int depth = bkl_drop();
++    int64_t end;
++
++    kirq_restore(flags);
++    end = rtc_monotonic_ns() + (int64_t)us * 1000;
++    while (rtc_monotonic_ns() < end) {
++        arch_relax();
++    }
++    if (depth) {
++        flags = kirq_save();
++        bkl_take(depth);
++        kirq_restore(flags);
++    }
++}
++
++/** Where a switched-off lock is taken or given: a wait of 0 to 1023 pauses,
++ * by chance, so that the threads meet in ever other places. */
++static void race_turn(void)
++{
++    static uint32_t seed = 1;
++    uint32_t n;
++
++    seed = seed * 1103515245u + 12345u;
++    for (n = kirq_enabled() ? (seed >> 16) & 0x3ffu : 0; n; n--) {
++        arch_relax();
++    }
++}
++
+ /** A trylock that succeeds is noted as held, which adds no order. */
+ int mutex_trylock(struct mutex *m)
+ {
++    if (race_off(m)) {
++        return 1;
++    }
+     if (!mutex_take(m)) {
+         return 0;
+     }
+@@ -358,12 +414,20 @@
+ 
+ void mutex_lock(struct mutex *m)
+ {
++    if (race_off(m)) {
++        race_turn();
++        return;
++    }
+     DEP_ACQUIRE(&m->dep);
+     mutex_lock_held(m);
+ }
+ 
+ void mutex_lock_nested(struct mutex *m, unsigned int subclass)
+ {
++    if (race_off(m)) {
++        race_turn();
++        return;
++    }
+ #ifdef RACH2_LOCKDEP
+     lockdep_acquire(&m->dep, subclass, LOCKDEP_SLEEPING, DEP_CALLER);
+ #endif
+@@ -393,6 +457,11 @@
+ {
+     uintptr_t word = m->owner, was;
+ 
++    if (race_off(m)) {
++        race_turn();
++        return;
++    }
++
+     if (word == 0 || MUTEX_OWNER(word) != mutex_me_word()) {
+         k_panic("mutex: an unlock by a thread that does not hold it");
+     }
+@@ -414,6 +483,11 @@
+ {
+     struct mutex_wait w;
+ 
++    if (race_off(m)) {
++        race_turn();
++        return 0;
++    }
++
+     DEP_ACQUIRE(&m->dep);
+     if (mutex_take(m) || mutex_spin(m)) {
+         return 0;
+@@ -433,6 +507,11 @@
+ {
+     struct mutex_wait w;
+ 
++    if (race_off(m)) {
++        race_turn();
++        return 0;
++    }
++
+     DEP_ACQUIRE(&m->dep);
+     if (mutex_take(m) || mutex_spin(m)) {
+         return 0;
+@@ -448,6 +527,9 @@
+ 
+ int mutex_held(const struct mutex *m)
+ {
++    if (race_off(m)) {
++        return 1;
++    }
+     return MUTEX_OWNER(m->owner) == mutex_me_word();
+ }
+ 
+diff -ru a/rach2/sys/proc/mutex.h b/rach2/sys/proc/mutex.h
+--- a/rach2/sys/proc/mutex.h
++++ b/rach2/sys/proc/mutex.h
+@@ -112,6 +112,7 @@
+  * already.
+  */
+ void mutex_lock(struct mutex *m);
++void race_wait(uint32_t us);
+ 
+ /** Take `m` as `mutex_lock` does, as the `subclass`th of two or more
+  * mutexes of one class held at once, in an order the caller keeps, as

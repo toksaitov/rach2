@@ -1,6 +1,6 @@
 # Absolute opens under a tmpfs root
 
-Task 6879, continued on December 23 after the [first study](one-call.md). The base for these measurements is `95ec8b1176` of `later/renamed-directory`. The integration branch `later/one-call` has `c2208b3bf7`, which retains one pending descriptor for an absolute open, and `9f68cf510c`, which counts the namespace locks a thread holds. The same changes on the task's assigned branch are `ca99257068` and `96b352961b`. The earlier relative-descriptor repair remains on the task branch alone. It cannot take its cached walk in a container with a tmpfs root, and task 6882 follows that case.
+Task 6879, continued on December 23 after the [first study](one-call.md). The base for these measurements is `95ec8b1176` of `later/renamed-directory`. The integration branch `later/one-call` has `c2208b3bf7`, which retains one pending descriptor for an absolute open, and `9f68cf510c`, which counts the namespace locks a thread holds. The same changes on the task's assigned branch are `ca99257068` and `96b352961b`. The earlier relative-descriptor repair remains on the task branch alone. It cannot take its cached walk in a container with a tmpfs root, and task 6882 follows [that case](relative-names.md).
 
 ## The stages of an open
 

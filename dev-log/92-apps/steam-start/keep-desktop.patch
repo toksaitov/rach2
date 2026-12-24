@@ -1,0 +1,45 @@
+--- a/start.py
++++ b/start.py
+@@ -334,6 +334,12 @@
+         os.remove(OUT + a.tag + ".waits")
+     with open(OUT + a.tag + ".png", "wb") as f:
+         f.write(desk.capture().png())
++    if found is None:
++        r["left"] = len(members("run"))
++        with open(OUT + a.tag + ".json", "w", encoding="ascii") as f:
++            json.dump(r, f)
++        print("start: %s: no window; %d processes left for inspection" % (a.tag, r["left"]))
++        return 1
+     r["left"] = close(desk, before)
+     p.wait()
+     with open(OUT + a.tag + ".json", "w", encoding="ascii") as f:
+--- a/desk.sh
++++ b/desk.sh
+@@ -19,6 +19,9 @@
+     id startbench > /dev/null 2>&1 ||
+         useradd -m -u 1622 -g users -G video,render -s /run/current-system/sw/bin/bash startbench || exit 1
+     mkdir -p $R/x "$T/out" $C/desk $C/run
++    log=$T/out/labwc-$(date +%s).log
++    touch "$log"
++    chown startbench:users "$log"
+     chown startbench:users $R $R/x
+     chmod 700 $R/x
+     gpu=WLR_RENDER_DRM_DEVICE=/dev/dri/renderD128
+@@ -37,7 +40,7 @@
+ cd \$HOME
+ HOME=$R/x $pa -nF $R/pulse.pa --daemonize=no --use-pid-file=no --exit-idle-time=-1 > $R/x/pulse.log 2>&1 &
+ export WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1 $gpu LABWC_UPDATE_ACTIVATION_ENV=0
+-exec dbus-run-session -- labwc --config-dir /etc/xdg/rach2-xfce/labwc --session $R/ready > $R/x/labwc.log 2>&1
++exec dbus-run-session -- labwc --config-dir /etc/xdg/rach2-xfce/labwc --session $R/ready > "$log" 2>&1
+ X
+     cat > $R/ready <<X
+ #!/bin/sh
+@@ -57,7 +60,7 @@
+     i=0
+     until [ -s $R/x/env ] && [ -s $R/net ]; do
+         i=$((i + 1))
+-        [ $i -lt 300 ] || { tail -n 20 $R/x/labwc.log; exit 1; }
++        [ $i -lt 300 ] || { tail -n 20 "$log"; exit 1; }
+         sleep 0.1
+     done
+     sleep 1
