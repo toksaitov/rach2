@@ -37,7 +37,6 @@
 #include "../../klog.h"
 #include "../../lib/kstring.h"
 #include "../../mouse.h"
-#include "../../proc/smp.h"
 #include "../../timer.h"
 
 /*

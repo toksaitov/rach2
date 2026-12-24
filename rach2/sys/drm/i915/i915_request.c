@@ -24,7 +24,6 @@
 #include "../../arch/arch.h"
 #include "../../proc/process.h"
 #include "../../proc/sched.h"
-#include "../../proc/smp.h"
 #endif
 
 /* The dwords of the commands a request takes: the render ring's flush

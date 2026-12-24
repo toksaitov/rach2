@@ -93,7 +93,6 @@
 #include "../lib/krandom.h"
 #include "../lib/kstd.h"
 #include "../mm/kheap.h"
-#include "../proc/smp.h"
 #include "../syscall.h"
 #include "ip6/ip6.h"
 

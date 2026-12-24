@@ -22,7 +22,6 @@
 #include "../mm/usercopy.h"
 #include "../proc/ns.h"
 #include "../proc/process.h"
-#include "../proc/smp.h"
 #include "../syscall.h"
 #include "fd.h"
 #include "file.h"

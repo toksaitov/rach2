@@ -5,7 +5,6 @@
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
 #include "../mm/usercopy.h"
-#include "../proc/smp.h"
 #ifdef RACH2_VGPU_PROFILE
 #include "../rtc.h"
 #endif

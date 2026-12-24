@@ -7,7 +7,6 @@
 #include "../arch.h"
 #include "portio.h"
 #include "../../hrtimer.h"
-#include "../../proc/smp.h"
 #include "../../rtc.h"
 #include "../../speaker.h"
 #include "../../timer.h"

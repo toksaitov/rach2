@@ -68,7 +68,6 @@
 #include "../mm/pressure.h"
 #include "../mm/psi.h"
 #include "../panic.h"
-#include "../proc/smp.h"
 #include "../timer.h"
 #include "../proc/process.h"
 #include "../proc/sched.h"

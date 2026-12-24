@@ -15,7 +15,7 @@
 #include "../lib/refcount.h"
 #include "../lib/rbtree.h"
 #include "sched.h"
-#include "smp.h"
+#include "percpu.h"
 #include "tgroup.h"
 #include "ptrace.h"
 #include "seccomp.h"

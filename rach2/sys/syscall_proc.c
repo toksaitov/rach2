@@ -40,7 +40,7 @@
 #include "proc/proc_hooks.h"
 #include "proc/cgroup/cgroup.h"
 #include "proc/rseq.h"
-#include "proc/smp.h"
+#include "proc/percpu.h"
 #include "lib/krandom.h"
 #include "lib/kerrno.h"
 #include "lib/kirq.h"

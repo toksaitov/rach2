@@ -15,7 +15,6 @@
 #include "../mm/usercopy.h"
 #include "../proc/percpu.h"
 #include "../proc/process.h"
-#include "../proc/smp.h"
 
 /*
  * Linux 6.12.115's kernel/locking/lockdep.c is the model, and its functions

@@ -20,7 +20,7 @@
 #include "../lib/kerrno.h"
 #include "../lib/ksignal.h"
 #include "../lib/spinlock.h"
-#include "../proc/smp.h"
+#include "../proc/percpu.h"
 #include "../syscall_internal.h"
 #include "../timer.h"
 

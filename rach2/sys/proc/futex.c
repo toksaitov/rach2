@@ -22,7 +22,6 @@
 #include "../mm/paging.h"
 #include "../mm/usercopy.h"
 #include "../lib/spinlock.h"
-#include "smp.h"
 #include "../syscall.h"
 #include "../syscall_internal.h"
 #include "../rtc.h"

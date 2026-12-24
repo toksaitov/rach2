@@ -11,7 +11,6 @@
 #include "../timer.h"
 #include "../mm/usercopy.h"
 #include "../proc/process.h"
-#include "../proc/smp.h"
 #include "../proc/wait_queue.h"
 
 /* The sequence and the count of changes under way, which change under

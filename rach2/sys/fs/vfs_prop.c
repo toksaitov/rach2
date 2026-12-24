@@ -25,7 +25,6 @@
 #include "../mm/kheap.h"
 #include "../proc/ns.h"
 #include "../proc/process.h"
-#include "../proc/smp.h"
 #include "pathbuf.h"
 #include "walkseq.h"
 

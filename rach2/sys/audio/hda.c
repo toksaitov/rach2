@@ -28,7 +28,6 @@
 #include "../lib/kstring.h"
 #include "../mm/paging.h"
 #include "../proc/mutex.h"
-#include "../proc/smp.h"
 #include "../rtc.h"
 #ifndef RACH2_HOSTTEST
 #include "../proc/percpu.h"

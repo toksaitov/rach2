@@ -24,7 +24,6 @@
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
 #include "../mm/kheap.h"
-#include "../proc/smp.h"
 #include "../timer.h"
 
 /* The first interface's configuration, the SLIRP network until the boot line

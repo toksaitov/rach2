@@ -14,7 +14,6 @@
 #include "ns.h"
 #include "mutex.h"
 #include "pidfd.h"
-#include "smp.h"
 #include "cgroup/cgroup.h"
 #include "tgroup.h"
 #include "../fs/fd.h"

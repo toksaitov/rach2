@@ -13,7 +13,6 @@
 #include "../mm/kheap.h"
 #include "../proc/percpu.h"
 #include "../proc/process.h"
-#include "../proc/smp.h"
 #include "../rtc.h"
 #include "../timer.h"
 

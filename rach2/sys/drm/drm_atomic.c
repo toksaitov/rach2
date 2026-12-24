@@ -20,7 +20,6 @@
 #include "../rtc.h"
 #include "../timer.h"
 #ifndef RACH2_HOSTTEST
-#include "../proc/smp.h"
 #endif
 
 #define DRM_INT_MAX 0x7fffffffL

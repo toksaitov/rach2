@@ -27,7 +27,6 @@
 #include "../irq.h"
 #include "../rtc.h"
 #include "../proc/process.h"
-#include "../proc/smp.h"
 #include "../proc/tgroup.h"
 #include "../proc/ns.h"
 #include "../proc/mutex.h"

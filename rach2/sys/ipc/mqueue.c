@@ -30,7 +30,6 @@
 
 #include "../irq.h"
 #include "../proc/process.h"
-#include "../proc/smp.h"
 #include "../proc/tgroup.h"
 #include "../proc/ns.h"
 #include "../proc/wait_queue.h"

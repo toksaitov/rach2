@@ -8,7 +8,6 @@
 #include "pidfd.h"
 #include "sched.h"
 #include "sigframe.h"
-#include "smp.h"
 #include "tgroup.h"
 #include "../fs/krffs.h"
 #include "../fs/vfs.h"

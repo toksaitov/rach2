@@ -23,7 +23,6 @@
 #include "../klog.h"
 #include "../proc/process.h"
 #include "../proc/sched.h"
-#include "../proc/smp.h"
 #include "../timer.h"
 #include "../lib/kerrno.h"
 #include "../lib/kirq.h"

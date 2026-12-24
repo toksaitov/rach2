@@ -13,7 +13,6 @@
 #include "../../mm/mm.h"
 #include "../../mm/usercopy.h"
 #include "../../proc/process.h"
-#include "../../proc/smp.h"
 
 /*
  * An address space's LDT is Linux's largest, LDT_ENTRIES descriptors of 8

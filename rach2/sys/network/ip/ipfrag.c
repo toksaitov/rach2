@@ -6,7 +6,6 @@
 #include "../../svctimer.h"
 #include "../../lib/kstring.h"
 #include "../../mm/kheap.h"
-#include "../../proc/smp.h"
 #include "../../timer.h"
 #include "ip.h"
 #include "icmp.h"

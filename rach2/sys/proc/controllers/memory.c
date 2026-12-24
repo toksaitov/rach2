@@ -19,7 +19,7 @@
 #include "../../timer.h"
 #include "../process.h"
 #include "../sched.h"
-#include "../smp.h"
+#include "../percpu.h"
 #include "../tgroup.h"
 #include "../wait_queue.h"
 
