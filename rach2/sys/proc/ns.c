@@ -2267,8 +2267,11 @@ static int32_t nsfs_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
     return nsfs_open(to, NS_O_CLOEXEC);
 }
 
-/* A namespace's descriptor has only ioctl and close. */
-const struct file_ops nsfs_ops = {NULL, NULL, NULL, nsfs_ioctl, nsfs_close, NULL, NULL, 0};
+/* A namespace's descriptor has only ioctl and close. Its reference holds the
+ * namespace, which holds its owner and its parent. */
+const struct file_ops nsfs_ops = {
+    NULL,       NULL, NULL, nsfs_ioctl,
+    nsfs_close, NULL, NULL, FILE_OPS_UNLOCKED | FILE_OPS_ENDS_UNLOCKED};
 
 struct ns_common *nsfs_ns(const fd_entry_t *e)
 {
