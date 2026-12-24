@@ -153,6 +153,7 @@ struct ovl_node *ovl_node_new(struct ovl_fs *fs, struct ovl_node *parent, const 
     n->fs = fs;
     n->refs = 1;
     n->end = fs->layers;
+    mutex_init(&n->copying, "overlay copy");
     n->name = first_name(n);
     k_memcpy(n->name, name, len + 1u);
     if (parent) {

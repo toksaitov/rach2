@@ -425,15 +425,15 @@ struct vfs_ops {
      * for a type that keeps nothing dirty outside the cache. */
     int (*writeback)(struct vfs_mount *mnt, uint64_t before);
     /* Take and give back the write lock of the held regular file `node`
-     * (sleeplock.h), for a type that sets `file_locked`: the lock that keeps
-     * the file's writes, truncations and fallocates in order, as Linux's
-     * `i_rwsem` keeps them, taken before the node's lock (`lock_node`) and
-     * held across a whole write, a vector's included, while the node's lock
-     * is let go around a fault on the writer's buffer. A fault on a mapping
-     * of a file takes that file's node lock and never a write lock, so a
-     * writer that holds one may fault. The holder takes it again by depth.
-     * NULL for any other type, whose description lock and namespace lock
-     * order its writes. */
+     * (sleeplock.h): the lock that keeps the file's writes, truncations and
+     * fallocates in order, as Linux's `i_rwsem` keeps them, taken before the
+     * node's lock (`lock_node`), or on a type without one the mount's
+     * namespace lock, and held across a whole write, a vector's included, while
+     * the node's lock is let go around a fault on the writer's buffer. A fault
+     * on a mapping of a file takes that file's node lock and never a write
+     * lock, so a writer that holds one may fault. The holder takes it again by
+     * depth. A type that sets `writes_unlocked` has it. NULL for any other
+     * type, whose description lock and namespace lock order its writes. */
     void (*lock_write)(struct vfs_mount *mnt, void *node);
     void (*unlock_write)(struct vfs_mount *mnt, void *node);
     /* renameat2(2) with VFS_RENAME_EXCHANGE, which swaps the names
@@ -595,6 +595,10 @@ struct vfs_ops {
 #define VFS_NODEV_SYNCFS 1
 #define VFS_NODEV_SYNC   2
 
+/* `names_after_call` of a mount whose file system a program serves
+ * (`vfs_served`). */
+#define VFS_NAMES_SERVED 2
+
 /* The open flag that with O_TMPFILE makes a file no link may name, O_EXCL in
  * x86's numbering. */
 #define VFS_O_EXCL 0200
@@ -652,8 +656,13 @@ struct vfs_type {
      * the node, so a walk may judge a search permission without the big lock,
      * and it has `put_unless_last`. ext2 and the overlay are such types. Or a
      * type of tables, proc, sysfs or devtmpfs, whose `lookup_name` says which
-     * names may be kept, and whose nodes never change. */
+     * names may be kept, and whose nodes never change. VFS_NAMES_ASKED for a
+     * type with such nodes whose names the cache never keeps: FAT32 and exFAT,
+     * where several spellings name one file, and FUSE, whose server says how
+     * long a name stands. A walk asks the type for each name, and a change of
+     * one counts for every name of its directory. */
     int name_cache;
+#define VFS_NAMES_ASKED 2
     /* Nonzero for a type that locks each file on its own (`lock_node`) in
      * place of the mount's namespace lock: a change locks the nodes it
      * changes, so that a slow request for one file stops only that file's
@@ -667,18 +676,20 @@ struct vfs_type {
      * then run without it on the type's regular files, directories and links,
      * and a walk looks a name up for the first time without it. A type that
      * sets it sets `name_cache` or has `lookup_rcu`. One that does not set
-     * `file_locked`, the overlay, makes its changes under the big lock and the
-     * mount's namespace lock, and keeps them from its own readers itself. */
+     * `file_locked` makes its changes under the mount's namespace lock and
+     * keeps them from its own readers itself. */
     int reads_unlocked;
     /* Nonzero for a type whose `write`, `truncate`, `fallocate`, `fsync`
      * and `fdatasync` of a regular file, and whose `setattr` of any file, run
-     * without the big lock under the file's own lock (`lock_node`), as Linux's
+     * without the big lock under the file's own lock (`lock_node`), or on a
+     * type without `file_locked` the mount's namespace lock, as Linux's
      * ext2 writes under the inode's `i_rwsem`, each taking the big lock itself
-     * for a step that needs it; write, pwrite64, writev, truncate, ftruncate,
+     * for a step that needs it, and whose operations that change a name run
+     * so too; write, pwrite64, writev, truncate, ftruncate,
      * fallocate, fsync and fdatasync then run without it on the type's regular
-     * files, and the calls that change attributes on all its files. Its
-     * `getattr` and `walk_attrs` give the mode, the owner and the group as one
-     * change left them, whatever runs beside them. A type that sets it sets
+     * files, and the calls that change attributes or names on all its files.
+     * Its `getattr` and `walk_attrs` give the mode, the owner and the group as
+     * one change left them, whatever runs beside them. A type that sets it sets
      * `reads_unlocked`. */
     int writes_unlocked;
     /* Nonzero for a type whose directory cursor is a byte of the directory,
@@ -986,11 +997,14 @@ struct vfs_mount {
      * name begins (walkseq.h), which then brackets only the VFS's own
      * records, since every walk of a path waits while a change is under
      * way: FUSE, whose daemon's own walks would wait for the change, so
-     * that it could never answer; overlay, whose layers' calls make changes
-     * of their own; ext2, whose calls wait for the disk with the
-     * directories' locks held, which its lookups take, as Linux's lookups
-     * wait for a rename only on the directories' `i_rwsem`; and tmpfs, whose
-     * lookups take them too, and which needs the change of no other record. */
+     * that it could never answer, and which sets VFS_NAMES_SERVED, so that the
+     * change of the name's own count waits for the call too; overlay, whose
+     * layers' calls make changes of their own; ext2, whose calls wait for the
+     * disk with the directories' locks held, which its lookups take, as Linux's
+     * lookups wait for a rename only on the directories' `i_rwsem`; FAT32 and
+     * exFAT, whose calls and lookups take a lock of the volume; and tmpfs,
+     * whose lookups take the directories' too, and which needs the change of no
+     * other record. Nonzero, or VFS_NAMES_SERVED. */
     int names_after_call;
     /* On a base mount with no device, which syncs run the type's `sync`, a
      * VFS_NODEV_ value the type's mount sets. */
@@ -1831,10 +1845,19 @@ int vfs_ns_held_other(const struct vfs_mount *mnt);
  * every namespace change and by the constructor and the unmount. The holder
  * may take it again, since a type's own operations lock for the callers
  * that arrive unlocked (`write`, `sync`, a last `put`) and are also called
- * under it. */
+ * under it. On a file system that a program serves (`vfs_served`), whose
+ * holder may wait for ever, SIGKILL ends the wait and the killed caller goes on
+ * without the lock: its requests fail with -EINTR, unsent, and the type keeps
+ * its own state under a lock of its own. */
 void vfs_ns_lock(struct vfs_mount *mnt);
-/** Release one taking of the lock; the last one lets the next waiter in. */
+/** Release one taking of the lock, if the caller has it; the last one lets the
+ * next waiter in. */
 void vfs_ns_unlock(struct vfs_mount *mnt);
+
+/** Whether a program serves the file system of `mnt`, as FUSE's: a call of its
+ * type may wait for ever, and only for SIGKILL, so no lock that others need is
+ * held across one. */
+int vfs_served(const struct vfs_mount *mnt);
 
 /**
  * Whether `mnt`, or the file system a bind shows, locks each file on its own
@@ -1874,7 +1897,7 @@ void vfs_node_untry(const struct vfs_ref *ref);
 
 /**
  * Take the write lock of the regular file `ref` (`vfs_ops.lock_write`) on a
- * type that sets `file_locked`, and nothing on any other. A write, a
+ * type that has one, and nothing on any other. A write, a
  * truncation and a fallocate take it before the file's node lock
  * (`vfs_node_lock`) and hold it to their end, so that one never sees
  * another half done, even while the writer lets the node's lock go to
@@ -1973,11 +1996,10 @@ void vfs_rename_lock_init(struct vfs_mount *m);
 
 /**
  * Take the lock of the directory `tref` that a mount or a bind is about to
- * cover (`vfs_node_lock`), and answer -ENOENT when, on a type that sets
- * `file_locked`, the directory lost its last name before the lock was had:
- * its `rmdir` holds the same lock while it looks for a mount on it, so the
- * two cannot pass each other. 0 otherwise, and on any other type, where the
- * parent's namespace lock orders the two. The lock is held either way; the
+ * cover (`vfs_node_lock`), and answer -ENOENT when the directory lost its last
+ * name before the lock was had: its `rmdir` holds the same lock, the node's or
+ * the mount's namespace lock, while it looks for a mount on it, so the two
+ * cannot pass each other. 0 otherwise. The lock is held either way; the
  * caller gives it back with `vfs_node_unlock` once the mount is placed.
  */
 int vfs_cover_lock(const struct vfs_ref *tref);

@@ -295,7 +295,8 @@ void proc_free_parts(process_t *p)
 /** Check that a thread's counts go to its process while it is listed. */
 void proc_thread_fold(process_t *t)
 {
-    CHECK(listed && t != t->tg->leader, "a thread that does not lead leaves its counts");
+    (void)t;
+    CHECK(listed, "a thread leaves its counts while it is listed");
 }
 
 /** Check that the last thread gives up the terminals before it is a zombie

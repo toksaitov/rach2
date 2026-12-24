@@ -38,6 +38,11 @@ int vfs_file_locked(const struct vfs_mount *mnt)
     return vfs_mount_base(mnt)->type->file_locked;
 }
 
+int vfs_served(const struct vfs_mount *mnt)
+{
+    return vfs_mount_base(mnt)->names_after_call == VFS_NAMES_SERVED;
+}
+
 /** The node `ref` names, its mount's root for a NULL node. */
 static void *ref_node(const struct vfs_ref *ref)
 {
@@ -101,7 +106,7 @@ void vfs_write_lock(const struct vfs_ref *ref)
 {
     struct vfs_mount *base = base_of(ref->mnt);
 
-    if (base->type->file_locked && base->type->ops->lock_write) {
+    if (base->type->ops->lock_write) {
         base->type->ops->lock_write(base, ref_node(ref));
     }
 }
@@ -110,7 +115,7 @@ void vfs_write_unlock(const struct vfs_ref *ref)
 {
     struct vfs_mount *base = base_of(ref->mnt);
 
-    if (base->type->file_locked && base->type->ops->unlock_write) {
+    if (base->type->ops->unlock_write) {
         base->type->ops->unlock_write(base, ref_node(ref));
     }
 }
@@ -455,6 +460,12 @@ int vfs_cover_lock(const struct vfs_ref *tref)
     struct vfs_stat st;
 
     vfs_node_lock(tref);
+    if (vfs_served(base) && !sleep_lock_held(&base->ns)) {
+        return -EINTR;
+    }
+    if (tref->node && vfs_dir_removed(base, tref->node)) {
+        return -ENOENT;
+    }
     if (!tref->node || !base->type->file_locked) {
         return 0;
     }

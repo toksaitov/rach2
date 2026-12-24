@@ -17,6 +17,7 @@
  * host-deps: tests/host/compat/bkl_held.c
  * host-deps: tests/host/compat/mutex_none.c tests/host/compat/kirq_on.c
  * host-deps: tests/host/compat/psi_none.c tests/host/compat/atomic_host.c
+ * host-deps: tests/host/compat/sleeplock_none.c tests/host/compat/rcu_none.c
  * host-first: its interruption matrices run for minutes
  *
  * The builder is compiled and run on every run, in the test's own fixture
@@ -61,6 +62,9 @@ extern unsigned long fwrite(const void *buf, unsigned long size, unsigned long n
 #define IMG_BYTES (65536u * 512u)
 
 /* ---- what the driver needs of the kernel ---- */
+
+/* The takes of sleeping locks not given back (compat/sleeplock_none.c). */
+extern int sleep_locks_held;
 
 static process_t proc_a;
 struct percpu cpu_table[NR_CPUS] = {{.current = &proc_a}};
@@ -1239,6 +1243,36 @@ static int seq_mkdir(void)
     return rc;
 }
 
+/** Remove a directory that a node holds: nothing is found, listed or made in it
+ *  until the last put, which frees its cluster, and its `..` is where it
+ *  was. */
+static int seq_rmdir_held(void)
+{
+    struct vfs_dirent de;
+    uint32_t cursor = 0;
+    void *d = 0, *up = 0, *n = 0;
+    int rc = OPS->mkdir(&mnt, mnt.root, "Held", 0755);
+
+    if (rc != 0 || OPS->lookup(&mnt, mnt.root, "Held", &d) != 0) {
+        return -1;
+    }
+    rc = OPS->rmdir(&mnt, mnt.root, "Held");
+    if (rc == 0 && (OPS->lookup(&mnt, d, "x", &n) != -ENOENT ||
+                    OPS->readdir(&mnt, d, &cursor, &de) != -ENOENT ||
+                    OPS->create(&mnt, d, "x", 0644, &n) != -ENOENT ||
+                    OPS->lookup(&mnt, mnt.root, "Held", &n) != -ENOENT)) {
+        rc = -1;
+    }
+    if (rc == 0 && (OPS->lookup(&mnt, d, "..", &up) != 0 || up != mnt.root)) {
+        rc = -1;
+    }
+    if (up) {
+        OPS->put(&mnt, up);
+    }
+    OPS->put(&mnt, d);
+    return rc;
+}
+
 /** Rename "r1.txt" in place to "R1x.txt", across to "dir/moved name.txt",
  *  and back over the file "over.txt". */
 static int seq_rename(void)
@@ -1444,6 +1478,7 @@ static const struct {
     {"truncate", seq_truncate},
     {"unlink", seq_unlink},
     {"mkdir", seq_mkdir},
+    {"rmdir of a held directory", seq_rmdir_held},
     {"rename", seq_rename},
     {"nofat", seq_nofat},
     {"straddle", seq_straddle},
@@ -2851,6 +2886,7 @@ int main(int argc, char **argv)
     free_durability_row();
     matrix_pass();
     dirty_rows();
+    check(sleep_locks_held == 0, "every lock is given back");
     if (fails == 0) {
         printf("exfat_hosttest: OK\n");
         fix_passed();

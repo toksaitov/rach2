@@ -115,19 +115,32 @@ void arch_mm_release(struct mm *mm)
     mm->ldt_entries = 0;
 }
 
-int arch_mm_copy(struct mm *to, const struct mm *from)
+/** Copy the table of `from` into `copy`, LDT_BYTES long, and give the entries
+ * it has, under the table's lock, so that no write is half in the copy. */
+static uint32_t ldt_copy(struct mm *from, void *copy)
 {
+    uint32_t entries;
+
+    mutex_lock(&from->ldt_lock);
+    k_memcpy(copy, from->ldt, LDT_BYTES);
+    entries = from->ldt_entries;
+    mutex_unlock(&from->ldt_lock);
+    return entries;
+}
+
+int arch_mm_copy(struct mm *to, struct mm *from)
+{
+    void *copy;
+
     if (!from->ldt) {
         return 0;
     }
-    to->ldt = kmalloc(LDT_BYTES);
-    if (!to->ldt) {
+    copy = kmalloc(LDT_BYTES);
+    if (!copy) {
         return -ENOMEM;
     }
-    bkl_enter(); /* a modify_ldt of another thread */
-    k_memcpy(to->ldt, from->ldt, LDT_BYTES);
-    to->ldt_entries = from->ldt_entries;
-    bkl_exit();
+    to->ldt_entries = ldt_copy(from, copy);
+    to->ldt = copy;
     return 0;
 }
 
@@ -149,11 +162,16 @@ static int zero_user(uintptr_t u, unsigned long n)
 }
 
 /** modify_ldt's read, Linux's `read_ldt`: the written entries, then zeros,
- * `bytecount` bytes in all, at most the whole table; 0 with no table. */
+ * `bytecount` bytes in all, at most the whole table; 0 with no table. The
+ * entries go to the caller from a copy, since a fork takes the table's lock
+ * under the regions', which a user copy's fault takes; -ENOMEM when the heap
+ * has no room for it. */
 static long ldt_read(uintptr_t ptr, unsigned long bytecount)
 {
     struct mm *mm = current_proc->mm;
     unsigned long have;
+    void *copy;
+    int bad;
 
     if (!mm->ldt) {
         return 0;
@@ -161,15 +179,18 @@ static long ldt_read(uintptr_t ptr, unsigned long bytecount)
     if (bytecount > LDT_BYTES) {
         bytecount = LDT_BYTES;
     }
-    have = (unsigned long)mm->ldt_entries * LDT_ENTRY_SIZE;
+    copy = kmalloc(LDT_BYTES);
+    if (!copy) {
+        return -ENOMEM;
+    }
+    have = (unsigned long)ldt_copy(mm, copy) * LDT_ENTRY_SIZE;
     if (have > bytecount) {
         have = bytecount;
     }
-    if (copy_to_user((void __user *)ptr, mm->ldt, have) != 0 ||
-        zero_user(ptr + have, bytecount - have) != 0) {
-        return -EFAULT;
-    }
-    return (long)bytecount;
+    bad = copy_to_user((void __user *)ptr, copy, have) != 0 ||
+          zero_user(ptr + have, bytecount - have) != 0;
+    kfree(copy);
+    return bad ? -EFAULT : (long)bytecount;
 }
 
 /** modify_ldt's read of the default LDT, Linux's `read_default_ldt`:
@@ -210,7 +231,9 @@ static void ldt_refresh(void)
  * the old mode also clears the descriptor's AVL bit. A conforming code
  * segment must be not present, and the old mode takes none, as Linux
  * refuses a present one. 16-bit segments are taken, as a Linux built with
- * CONFIG_X86_16BIT takes them.
+ * CONFIG_X86_16BIT takes them. The table is made and written under its lock,
+ * so that two threads' first writes go to one table; -EINTR when a SIGKILL
+ * ends the wait for it.
  */
 static long ldt_write(uintptr_t ptr, unsigned long bytecount, int oldmode)
 {
@@ -218,6 +241,7 @@ static long ldt_write(uintptr_t ptr, unsigned long bytecount, int oldmode)
     struct user_desc u;
     uint64_t desc = 0;
     uint32_t contents;
+    void *fresh = NULL;
 
     if (bytecount != sizeof(u)) {
         return -EINVAL;
@@ -239,15 +263,25 @@ static long ldt_write(uintptr_t ptr, unsigned long bytecount, int oldmode)
         }
     }
     if (!mm->ldt) {
-        mm->ldt = kzalloc(LDT_BYTES);
-        if (!mm->ldt) {
+        fresh = kzalloc(LDT_BYTES);
+        if (!fresh) {
             return -ENOMEM;
         }
+    }
+    if (mutex_lock_killable(&mm->ldt_lock) != 0) {
+        kfree(fresh);
+        return -EINTR;
+    }
+    if (!mm->ldt) {
+        mm->ldt = fresh;
+        fresh = NULL;
     }
     ((volatile uint64_t *)mm->ldt)[u.entry_number] = desc;
     if (u.entry_number + 1u > mm->ldt_entries) {
         mm->ldt_entries = u.entry_number + 1u;
     }
+    mutex_unlock(&mm->ldt_lock);
+    kfree(fresh);
     ldt_switch(mm);
     ldt_refresh();
     return 0;

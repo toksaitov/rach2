@@ -7,7 +7,6 @@
 #include "../../lib/kstring.h"
 #include "../../mm/kheap.h"
 #include "../../proc/process.h"
-#include "../../proc/smp.h"
 #include "../ext2.h"
 #include "../tmpfs.h"
 
@@ -16,24 +15,6 @@
 /* The flags of an open that changes the file or may: the access mode, whose 0
  * reads, and O_TRUNC. */
 #define OPEN_WRITES (3 | 01000)
-
-int ovl_layer_enter(struct vfs_mount *layer)
-{
-    if (layer->type->reads_unlocked) {
-        return 0;
-    }
-    bkl_enter();
-    vfs_ns_lock(layer);
-    return 1;
-}
-
-void ovl_layer_leave(struct vfs_mount *layer, int entered)
-{
-    if (entered) {
-        vfs_ns_unlock(layer);
-        bkl_exit();
-    }
-}
 
 void ovl_put_real(struct vfs_mount *layer, void *node)
 {
@@ -70,7 +51,7 @@ static int child_rcu(struct vfs_mount *layer, void *dir, const char *name, void 
 int ovl_child(struct vfs_mount *layer, void *dir, const char *name, void **node,
               struct vfs_stat *st)
 {
-    int rc, entered;
+    int rc;
 
     if (!dir) {
         return -ENOENT;
@@ -80,9 +61,7 @@ int ovl_child(struct vfs_mount *layer, void *dir, const char *name, void **node,
     }
     rc = child_rcu(layer, dir, name, node);
     if (rc == -EAGAIN) {
-        entered = ovl_layer_enter(layer);
         rc = layer->type->ops->lookup(ovl_base(layer), dir, name, node);
-        ovl_layer_leave(layer, entered);
     }
     if (rc == 0 && st) {
         rc = vfs_getattr(layer, *node, st);
@@ -109,16 +88,14 @@ int ovl_opaque(const struct ovl_fs *fs, unsigned level, void *dir)
     struct vfs_mount *layer = fs->layer[level].mnt;
     struct vfs_xattr arg;
     char value;
-    int rc, entered;
+    int rc;
 
     arg.op = VFS_XATTR_GET;
     arg.name = ovl_opaque_name(fs);
     arg.value = &value;
     arg.size = 1;
     arg.flags = 0;
-    entered = ovl_layer_enter(layer);
     rc = vfs_xattr(layer, dir, &arg);
-    ovl_layer_leave(layer, entered);
     if (rc == -ENODATA || rc == -EOPNOTSUPP || rc == -ERANGE) {
         return 0;
     }
@@ -293,8 +270,9 @@ static int open_real(struct ovl_file *f, struct ovl_node *n, int flags)
 }
 
 /** Open the visible backing inode, copying it up first for a write open, under
- * the mount's namespace lock as every change. Such a handle keeps the hold of
- * the copy-up. */
+ * the file's own lock (`ovl_copy_up`), so that the copy of a long file holds up
+ * those alone that want that file changed. Such a handle keeps the hold of the
+ * copy-up. */
 static int ovl_open(struct vfs_mount *mnt, void *node, int flags, void **handle)
 {
     struct ovl_node *n = node;
@@ -306,9 +284,7 @@ static int ovl_open(struct vfs_mount *mnt, void *node, int flags, void **handle)
         return -ENOMEM;
     }
     if (flags & OPEN_WRITES) {
-        vfs_ns_lock(mnt);
         rc = ovl_copy_up(mnt, n, &upper);
-        vfs_ns_unlock(mnt);
         f->writes = rc == 0;
     }
     if (!rc) {
@@ -352,12 +328,9 @@ static int32_t ovl_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t
                         uint64_t offset)
 {
     struct ovl_file *f = handle;
-    int entered = ovl_layer_enter(f->real.vmnt);
-    int32_t rc = vfs_read(f->real.vmnt, f->real.fhandle, buf, count, offset);
 
     (void)mnt;
-    ovl_layer_leave(f->real.vmnt, entered);
-    return rc;
+    return vfs_read(f->real.vmnt, f->real.fhandle, buf, count, offset);
 }
 
 int overlay_upper(const struct vfs_mount *mnt, const void *handle)
@@ -390,7 +363,40 @@ int overlay_shown(const struct vfs_mount *mnt, const void *node, struct vfs_ref 
     return 1;
 }
 
-/** Write data through a previously copied-up handle under the backing locks. */
+/** The upper inode of `node` in `*upper`, for the `lock_write` and
+ * `unlock_write` of `vfs_ops`. The caller has the file open for writing, by
+ * which it has that inode. */
+static void write_ref(const struct vfs_mount *mnt, const void *node, struct vfs_ref *upper)
+{
+    const struct ovl_fs *fs = mnt->priv;
+
+    upper->mnt = fs->work.mnt;
+    upper->node = ((const struct ovl_node *)node)->real[0];
+}
+
+/** The `lock_write` of the overlay: the write lock of the upper inode, which
+ * the file's other names share, so that a write that appends through one of
+ * them never lands inside another's. */
+static void ovl_lock_write(struct vfs_mount *mnt, void *node)
+{
+    struct vfs_ref upper;
+
+    write_ref(mnt, node, &upper);
+    vfs_write_lock(&upper);
+}
+
+/** The `unlock_write` of the overlay. */
+static void ovl_unlock_write(struct vfs_mount *mnt, void *node)
+{
+    struct vfs_ref upper;
+
+    write_ref(mnt, node, &upper);
+    vfs_write_unlock(&upper);
+}
+
+/** Write data through a previously copied-up handle under the backing inode's
+ * node lock. Its write lock is the VFS's to take, before the overlay's locks
+ * (`ovl_lock_write`): a write-back of a mapping comes here without it. */
 static int32_t ovl_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t count,
                          uint64_t offset)
 {
@@ -403,15 +409,13 @@ static int32_t ovl_write(struct vfs_mount *mnt, void *handle, const void *buf, u
     }
     upper.mnt = f->real.vmnt;
     upper.node = f->real.vnode;
-    vfs_write_lock(&upper);
     vfs_node_lock(&upper);
     rc = vfs_write(upper.mnt, f->real.fhandle, buf, count, offset);
     vfs_node_unlock(&upper);
-    vfs_write_unlock(&upper);
     return rc;
 }
 
-/** Resize an upper file under its backing locks. */
+/** Resize an upper file under its backing inode's node lock, as `ovl_write`. */
 static int ovl_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int stamp)
 {
     struct ovl_file *f = handle;
@@ -423,29 +427,21 @@ static int ovl_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int 
     }
     upper.mnt = f->real.vmnt;
     upper.node = f->real.vnode;
-    vfs_write_lock(&upper);
     vfs_node_lock(&upper);
     rc = vfs_truncate(upper.mnt, f->real.fhandle, size, stamp);
     vfs_node_unlock(&upper);
-    vfs_write_unlock(&upper);
     return rc;
 }
 
-/** Sync the backing file of this open. */
+/** Sync the backing file of this open, with no lock of the file's, as the
+ * layers' own fsync is called, so that a write does not wait for the disk. */
 static int ovl_fsync(struct vfs_mount *mnt, void *handle)
 {
     struct ovl_file *f = handle;
-    struct vfs_ref ref;
     uint32_t seen = 0;
-    int rc;
 
     (void)mnt;
-    ref.mnt = f->real.vmnt;
-    ref.node = f->real.vnode;
-    vfs_node_lock(&ref);
-    rc = vfs_fsync(ref.mnt, f->real.fhandle, &seen);
-    vfs_node_unlock(&ref);
-    return rc;
+    return vfs_fsync(f->real.vmnt, f->real.fhandle, &seen);
 }
 
 /** Sync the backing file system that holds all changes to the overlay. */
@@ -526,13 +522,9 @@ static int ovl_list(const struct vfs_ref *real, const struct vfs_xattr *arg)
 static int get_xattr(const struct ovl_node *n, struct vfs_xattr *arg)
 {
     struct vfs_ref real;
-    int rc, entered;
 
     real.mnt = shown(n, &real.node);
-    entered = ovl_layer_enter(real.mnt);
-    rc = arg->op == VFS_XATTR_LIST ? ovl_list(&real, arg) : vfs_xattr(real.mnt, real.node, arg);
-    ovl_layer_leave(real.mnt, entered);
-    return rc;
+    return arg->op == VFS_XATTR_LIST ? ovl_list(&real, arg) : vfs_xattr(real.mnt, real.node, arg);
 }
 
 /** Access the visible inode's attributes, keeping layer metadata private. A
@@ -581,16 +573,13 @@ static int ovl_readlink_cached(struct vfs_mount *mnt, void *node, char *buf, uin
     return real->type->ops->readlink_cached(real, at, buf, cap);
 }
 
-/** Report an overlay's storage through the top writable or readable layer,
- * under that layer's locks where its type needs them (`ovl_layer_enter`). */
+/** Report an overlay's storage through the top writable or readable layer. */
 static int ovl_statfs(struct vfs_mount *mnt, struct vfs_statfs *st)
 {
     const struct ovl_fs *fs = mnt->priv;
     struct vfs_mount *layer = fs->layer[fs->layer[0].mnt ? 0 : 1].mnt;
-    int entered = ovl_layer_enter(layer);
     int rc = vfs_statfs(layer, st);
 
-    ovl_layer_leave(layer, entered);
     if (!rc) {
         st->magic = OVERLAY_MAGIC;
     }
@@ -886,11 +875,12 @@ static int ovl_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags,
 
 static struct vfs_ops ovl_ops;
 
-/* Reads and closes run without the big lock; each change takes the mount's
- * namespace lock and, for the steps that change the layers' names,
- * `fs->tree`. */
+/* Every operation runs without the big lock, as those of the layers' types,
+ * ext2 and tmpfs, do (`take_layer`). A change of names, of attributes or of a
+ * file's bytes takes the mount's namespace lock, a copy up the file's
+ * `copying`, and the steps that change the layers' names `fs->tree`. */
 const struct vfs_type vfs_overlay_type = {"overlay", ovl_mount, &ovl_ops,        0,    1, 1, 0, 1,
-                                          0,         0,         VFS_DIRECT_NONE, NULL, 1, 1};
+                                          1,         0,         VFS_DIRECT_NONE, NULL, 1, 1};
 
 struct vfs_mount *ovl_base(struct vfs_mount *mnt)
 {
@@ -906,6 +896,8 @@ void overlay_start(void)
     ovl_ops.release = ovl_release;
     ovl_ops.read = ovl_read;
     ovl_ops.write = ovl_write;
+    ovl_ops.lock_write = ovl_lock_write;
+    ovl_ops.unlock_write = ovl_unlock_write;
     ovl_ops.truncate = ovl_truncate;
     ovl_ops.setattr = ovl_setattr;
     ovl_ops.fsync = ovl_fsync;

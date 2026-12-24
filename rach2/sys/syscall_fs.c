@@ -453,18 +453,19 @@ static int fd_locks_by_node(const fd_entry_t *e)
  * The flush of a close of the descriptor `e`, a file of a mount whose type
  * has one, FUSE's FLUSH among them, as Linux's `filp_flush` has every close
  * do before the record locks go (`vfs_flush`), with the closing table as
- * the owner of the locks. Under the big lock, taken unless the caller holds
- * it. 0, or the error close(2) returns, the descriptor closed all the same.
+ * the owner of the locks. Under the big lock on a type whose changes need it
+ * (`writes_unlocked`). 0, or the error close(2) returns, the descriptor closed
+ * all the same.
  */
 static int fd_close_flush(const fd_entry_t *e)
 {
-    int held = bkl_held(), rc;
+    int big = !bkl_held() && !vfs_mount_base(e->ofd->vmnt)->type->writes_unlocked, rc;
 
-    if (!held) {
+    if (big) {
         bkl_enter();
     }
     rc = vfs_flush(e->ofd->vmnt, e->ofd->fhandle, current_proc->fds);
-    if (!held) {
+    if (big) {
         bkl_exit();
     }
     return rc;
@@ -1035,13 +1036,15 @@ static uint32_t fsize_fit(uint64_t pos, uint32_t count)
 /**
  * Whether a change of a file on `mnt` takes the file's lock
  * (`vfs_node_lock`) of its own: on a type that locks each file
- * (`file_locked`), and on an overlay, where it is the mount's namespace
- * lock, which no description's lock takes with it since the reads go
- * without (`reads_unlocked`).
+ * (`file_locked`), and on one that gives a file's write lock without
+ * (`lock_write`), an overlay, FAT32 and exFAT, where it is the mount's
+ * namespace lock, which no description's lock takes with it since the reads go
+ * without. FUSE has neither: a write to a server that does not answer keeps
+ * back no other file's.
  */
 static int file_locks_changes(const struct vfs_mount *mnt)
 {
-    return vfs_file_locked(mnt) || vfs_mount_base(mnt)->type->reads_unlocked;
+    return vfs_file_locked(mnt) || vfs_mount_base(mnt)->type->ops->lock_write;
 }
 
 /**
@@ -1079,12 +1082,11 @@ static void file_unlock(const struct vfs_ref *file, int own)
 /**
  * Take the namespace lock of the mount of `ofd` for a change of the file's
  * size on a type that neither takes it with the description's lock
- * (`ns_serialised`) nor locks the file (`file_lock`): FAT32 and exFAT,
- * whose `truncate` takes it only for itself. Held from before the size is
- * read for the RLIMIT_FSIZE check to after the change, it keeps another
- * truncation from moving the size between the two, as Linux holds the
- * inode's lock across both (fs/open.c:63 in 6.12). 1 when taken, which
- * `size_ns_unlock` gives back, and 0 on any other type. The caller holds
+ * (`ns_serialised`) nor locks the file (`file_lock`), such as an mqueue. Held
+ * from before the size is read for the RLIMIT_FSIZE check to after the change,
+ * it keeps another truncation from moving the size between the two, as Linux
+ * holds the inode's lock across both (fs/open.c:63 in 6.12). 1 when taken,
+ * which `size_ns_unlock` gives back, and 0 on any other type. The caller holds
  * the description's lock, which comes first.
  */
 static int size_ns_lock(const struct open_file *ofd)
@@ -1796,7 +1798,7 @@ static int rw_call_lock(const fd_entry_t *e, uint32_t free);
  * write-back of a mapped page past the new end comes between the two and no
  * fault brings one in again. A length that grows the file past the caller's
  * RLIMIT_FSIZE is -EFBIG with SIGXFSZ, judged under the same locks
- * (`fsize_growth_refused`), and on FAT32 and exFAT under the namespace lock
+ * (`fsize_growth_refused`), or under the namespace lock on another type
  * (`size_ns_lock`); a shrink is never refused. 0 or a negative errno.
  */
 static long ftruncate_fd(int fd, long long length)
@@ -3669,10 +3671,9 @@ static int name_walk_try(int dirfd, char *raw, int text, struct name_walk *w)
  * name, without the big lock, as Linux's `filename_parentat` walks there under
  * RCU first (fs/namei.c in 6.12): 0 with what it found in `*w`, for
  * `name_walk_end`. `raw` is as it was again when this returns. The directory is
- * on a type whose files have locks of their own (`file_locked`), whose changes
- * need no big lock, or on an overlay, for whose change the caller takes it
- * (`name_big_take`). With `text` the whole path comes too, and the directory is
- * on the first alone. A negative errno, the walk's -ENOENT among them;
+ * on a type whose changes need no big lock (`writes_unlocked`), or on one for
+ * whose change the caller takes it (`name_big_take`). With `text` the whole
+ * path comes too. A negative errno, the walk's -ENOENT among them;
  * CALL_AGAIN when a change on its own path came meanwhile (`walk_seen_raced`),
  * for another try; or CALL_LOCKED for a path the walk does not finish without
  * the big lock, a last name of "." or "..", and another type, each of which the
@@ -3692,12 +3693,19 @@ static void name_walk_end(struct name_walk *w)
     vfs_cached_release(&w->dir);
 }
 
+/** Whether a change of a file of `mnt`, of its attributes, its size or a name
+ * there, runs under the type's own locks without the big lock
+ * (`writes_unlocked`). */
+static int mnt_writes_unlocked(const struct vfs_mount *mnt)
+{
+    return vfs_mount_base(mnt)->type->writes_unlocked;
+}
+
 /** Take the big lock for a change of the name `w` found when its type needs
- * it: an overlay, whose directories have no locks of their own. What `big_take`
- * says, for `big_give`. */
+ * it (`mnt_writes_unlocked`). What `big_take` says, for `big_give`. */
 static int name_big_take(const struct name_walk *w)
 {
-    return vfs_file_locked(w->dir.mnt) ? 0 : big_take();
+    return mnt_writes_unlocked(w->dir.mnt) ? 0 : big_take();
 }
 
 /* What a call does to the name `leaf` of the held directory `parent`, which
@@ -3831,13 +3839,6 @@ static int32_t file_walk(int dirfd, const char *raw, int follow, int flags, stru
     vfs_stamp_init(&w->st, w->up.seen.seq, 1);
     w->st.path = &w->up.seen;
     return 0;
-}
-
-/** Whether a change of a file of `mnt`, of its attributes or its size, runs
- * under the file's own lock without the big lock (`writes_unlocked`). */
-static int mnt_writes_unlocked(const struct vfs_mount *mnt)
-{
-    return vfs_mount_base(mnt)->type->writes_unlocked;
 }
 
 /** `path_from_user_dir` for a caller that does not ask how the path ends. */
@@ -7903,6 +7904,7 @@ static int32_t open_make_unlocked(struct vfs_ref *ref, struct vfs_name *entry, i
         vfs_ref_release(ref);
         return rc;
     }
+    open_copy_up_ino(ref, e->ofd);
     e->ofd->vmnt = ref->mnt;
     vfs_wb_err_sample(ref->mnt, &e->ofd->wb_seen, &e->ofd->sb_seen);
     e->ofd->ino_seen = vfs_ino_err_sample(ref->mnt, e->ofd->ino);
@@ -7965,11 +7967,10 @@ static int32_t open_install_unlocked(int fd, const char *name, int flags, struct
 /**
  * Check the existing node `ref` for a cached open and return its attributes
  * in `st`. The full open handles special nodes, writes on other types, O_CREAT
- * without a recorded entry, and O_TRUNC without write access or on a type
- * whose files have no locks of their own. Return CALL_LOCKED for those, or the
- * usual open checks' result, before which O_CREAT is judged by the directory
- * that the walk noted in `seen` (`may_create_in_sticky`). The caller holds
- * `ref` and `entry`.
+ * without a recorded entry, and O_TRUNC without write access. Return
+ * CALL_LOCKED for those, or the usual open checks' result, before which O_CREAT
+ * is judged by the directory that the walk noted in `seen`
+ * (`may_create_in_sticky`). The caller holds `ref` and `entry`.
  */
 static int open_cached_check(const struct vfs_ref *ref, const struct vfs_name *entry, int flags,
                              const struct walk_seen *seen, struct vfs_stat *st)
@@ -7980,8 +7981,7 @@ static int open_cached_check(const struct vfs_ref *ref, const struct vfs_name *e
     int rc;
 
     if (!type->reads_unlocked || (acc != 0 && !type->writes_unlocked) ||
-        ((flags & O_TRUNC) && (acc == 0 || !type->file_locked)) ||
-        vfs_getattr(ref->mnt, ref->node, st) != 0 ||
+        ((flags & O_TRUNC) && acc == 0) || vfs_getattr(ref->mnt, ref->node, st) != 0 ||
         ((st->mode & S_IFMT) != S_IFREG &&
          ((st->mode & S_IFMT) != S_IFDIR || acc != 0 || create)) ||
         (create && !entry)) {
@@ -8118,10 +8118,10 @@ static int synth_open_big(const struct vpath *vp, int flags)
  * the big lock where the node needs it (`synth_open_big`). `ref` is let go of.
  * The descriptor, which the call holds once it is made (`fd_alloc`), so that
  * what is recorded in it stays; or a negative errno; or CALL_LOCKED with
- * nothing done for a walk that something has passed since, which the open under
- * the lock answers.
+ * nothing done when a name the walk noted in `seen` has changed since, which
+ * the open under the lock answers.
  */
-static int32_t open_cached_table(struct vfs_ref *ref, char *path, int flags)
+static int32_t open_cached_table(struct vfs_ref *ref, char *path, int flags, struct walk_seen *seen)
 {
     struct vpath vp = *vfs_synth_vpath(ref->mnt, ref->node);
     const char *name = path_name(path);
@@ -8129,7 +8129,8 @@ static int32_t open_cached_table(struct vfs_ref *ref, char *path, int flags)
     int permanent = mount_permanent_at(ref->mnt), big = synth_open_big(&vp, flags);
     int32_t rc;
 
-    vfs_stamp_get(&first);
+    vfs_stamp_init(&first, seen->seq, 1);
+    first.path = seen;
     if (big) {
         bkl_enter();
     }
@@ -8177,7 +8178,7 @@ static int32_t open_cached_file(int fd, char *path, struct unlocked_path *up, in
         rc = path ? unlocked_path_text(path, up) : CALL_WHOLE;
         if (rc == 0) {
             fd_free(current_proc->fds, fd);
-            return open_cached_table(&ref, path, flags);
+            return open_cached_table(&ref, path, flags, &up->seen);
         }
         vfs_cached_release(&ref);
     } else if (rc == 0) {
@@ -12515,8 +12516,9 @@ static int32_t chdir_held(struct vfs_ref *ref, char *path, int via_fd)
 }
 
 /** Whether the directory `ref` is of a type whose directories a chdir, a
- * fchdir and a chroot without the big lock take and name: ext2, tmpfs or the
- * overlay. The others count their nodes' holds under that lock or have none. */
+ * fchdir and a chroot without the big lock take and name: one that sets
+ * `reads_unlocked` and tells a directory's path. The others count their nodes'
+ * holds under that lock or have none. */
 static int dir_unlocked(const struct vfs_ref *ref)
 {
     const struct vfs_type *type = vfs_mount_base(ref->mnt)->type;
@@ -14240,7 +14242,7 @@ static int32_t tmpfile_record(const struct vfs_ref *dir, void *node, struct vfs_
 }
 
 /** One try of `open_tmpfile_unlocked` in the directory `w` found, on a type
- * whose files have locks of their own, in the slot `*fd`, which is -1 once this
+ * whose changes need no big lock, in the slot `*fd`, which is -1 once this
  * has published or freed it: the descriptor, a negative errno, CALL_AGAIN when
  * what the walk found changed, or CALL_LOCKED for another type. */
 static int32_t tmpfile_open_in(struct file_walk *w, int *fd, int flags, uint32_t mode)
@@ -14253,7 +14255,7 @@ static int32_t tmpfile_open_in(struct file_walk *w, int *fd, int flags, uint32_t
     char leaf[24];
     int32_t rc;
 
-    if (!vfs_file_locked(w->ref.mnt)) {
+    if (!mnt_writes_unlocked(w->ref.mnt)) {
         return CALL_LOCKED;
     }
     walk_gate(WALK_GATE_HANDOFF);
@@ -16545,9 +16547,13 @@ static int stat_mount_root(const struct kstat *st)
         ref.node = m->root;
         vfs_ref_hold(&ref);
         k_memset(&root, 0, sizeof(root));
-        vfs_ns_lock(m);
+        if (m->type->ns_serialised) {
+            vfs_ns_lock(m);
+        }
         is = ref_stat(&ref, 0, &root) == 0 && root.st_ino == st->st_ino;
-        vfs_ns_unlock(m);
+        if (m->type->ns_serialised) {
+            vfs_ns_unlock(m);
+        }
         vfs_ref_release(&ref);
     }
     return is;
@@ -18985,8 +18991,8 @@ static int32_t truncate_checks(const struct vfs_ref *ref)
  * Linux's notify_change stores the mode after the size, so that a refused
  * length leaves the mode and the change time alone; a clear that fails is the
  * answer. A length that grows the file past the caller's RLIMIT_FSIZE is -EFBIG
- * with SIGXFSZ, judged under the file's lock, or on FAT32 and exFAT the
- * namespace lock (`fsize_growth_refused`); a shrink is never refused. A file
+ * with SIGXFSZ, judged under the file's lock (`file_lock`,
+ * `fsize_growth_refused`); a shrink is never refused. A file
  * reserved for execution gives -ETXTBSY, as on Linux. Under the file's locks,
  * and before the truncation, the call checks that nothing has changed what a
  * path names since its walk (`walk_handoff`). Its mappings lose the pages past
@@ -19410,7 +19416,7 @@ static int link_opener_ok(const fd_entry_t *e)
  * empty path: 0 with the file held and its mount entered in `*src`, for
  * `vfs_cached_release`; or CALL_LOCKED for a descriptor that is not open, that
  * the caller may not link from (`link_opener_ok`), or that is open on anything
- * but a file of a type whose files have locks of their own. */
+ * but a file of a type whose changes need no big lock. */
 static int32_t link_source_fd(int fd, struct vfs_ref *src)
 {
     int32_t rc = CALL_LOCKED;
@@ -19420,7 +19426,7 @@ static int32_t link_source_fd(int fd, struct vfs_ref *src)
         return CALL_LOCKED;
     }
     if (link_opener_ok(&e) && e.type == FD_TYPE_FILE && e.ofd->vmnt &&
-        vfs_file_locked(e.ofd->vmnt) && vfs_enter(e.ofd->vmnt) == 0) {
+        mnt_writes_unlocked(e.ofd->vmnt) && vfs_enter(e.ofd->vmnt) == 0) {
         src->mnt = e.ofd->vmnt;
         src->node = e.ofd->vnode;
         vfs_ref_hold(src);
@@ -21532,12 +21538,11 @@ static int32_t copy_regular(fd_entry_t *e)
  * lock, `free` being FD_MODE_READ_FREE for the copy's input and
  * FD_MODE_WRITE_FREE for its output: an end of a pipe or of a FIFO, whose
  * rings have locks of their own, or an object whose read(2) or write(2) takes
- * none (`fd_mode_of`), a socket among them. /dev/fuse, whose requests the copy
- * moves whole, is asked under it.
+ * none (`fd_mode_of`), a socket and /dev/fuse among them.
  */
 static int copy_end_free(fd_entry_t *e, uint32_t free)
 {
-    return pipe_is(e) || (!fuse_device_is(e) && (fd_mode(e) & free) != 0);
+    return pipe_is(e) || (fd_mode(e) & free) != 0;
 }
 
 /** Take the big lock for a copy from `in` to `out`, either of which may be
@@ -27057,7 +27062,7 @@ again:
  * has, and -EADDRINUSE, which a name that exists answers, for one that does,
  * for a last "." or "..", and for the root, before a read-only mount's -EROFS.
  * It takes the big lock for a path the walk without it does not finish and for
- * a directory of a type without `file_locked`. May sleep.
+ * a directory of a type without `writes_unlocked`. May sleep.
  */
 int32_t fs_socket_bind(const char *path, uint32_t mode, struct vfs_ref *ref, uint32_t *ino)
 {
