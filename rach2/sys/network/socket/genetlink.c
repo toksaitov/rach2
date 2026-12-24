@@ -810,7 +810,7 @@ static int control(const struct genl_info *info, uint8_t *buf)
             rc = genl_reply(info, &msg);
         }
         genl_msg_init(&msg, buf, MSG_CAP);
-        describe(&msg, f, CTRL_NEWFAMILY, info->seq, dump ? MULTI : 0);
+        describe(&msg, e->family, CTRL_NEWFAMILY, info->seq, dump ? MULTI : 0);
     }
     if (e) {
         family_drop(e);

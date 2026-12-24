@@ -1102,10 +1102,10 @@ int nd6_router_usable(struct netdev *nd, const uint8_t *addr)
 {
     uint32_t lock = net_link_enter();
     struct nd6_entry *e = find(nd, addr);
-    int usable = !e || !(e->state & (ND6_INCOMPLETE | ND6_FAILED));
+    int may = !e || !(e->state & (ND6_INCOMPLETE | ND6_FAILED));
 
     net_link_leave(lock);
-    return usable;
+    return may;
 }
 
 /* ---- Addresses ---- */
