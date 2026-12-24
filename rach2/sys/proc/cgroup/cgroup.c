@@ -19,7 +19,6 @@
 #include "../proc_hooks.h"
 #include "../process.h"
 #include "../sched.h"
-#include "../smp.h"
 #include "../tgroup.h"
 #include "../wait_queue.h"
 
@@ -180,8 +179,7 @@ static void group_free(struct cgroup *group, unsigned int states)
 /** Free the groups whose last reference went, a grace period after they are
  * found, as Linux's css_release_work_fn and css_free_rwork_fn: each stops
  * counting as dying in those above it, and drops its reference to its
- * parent. The grace period covers a reader under the big lock too, which like
- * one in a read section of RCU keeps what it found only until it sleeps. */
+ * parent. */
 static void dead_pass(void)
 {
     struct cgroup *group, *next, *above;
@@ -246,12 +244,7 @@ static void events_flush(void)
 
 void cgroup_events_tell(void)
 {
-    if (!changed_groups) {
-        return;
-    }
-    if (bkl_held()) {
-        events_flush();
-    } else {
+    if (changed_groups) {
         wq_wake_all(&work_wq);
     }
 }
@@ -265,8 +258,8 @@ static int work_due(void *arg)
 }
 
 /** The hierarchy's thread, as Linux's cgroup_destroy_wq and kernfs_notify's
- * work. It runs without the big lock: a change it tells of has a reference to
- * its group, and a group it frees has none left. */
+ * work. A change it tells of has a reference to its group, and a group it
+ * frees has none left. */
 static void work_main(void)
 {
     arch_irq_enable();
