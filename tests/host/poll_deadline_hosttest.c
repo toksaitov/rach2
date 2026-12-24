@@ -5,7 +5,6 @@
  * host-deps: rach2/sys/tick.c
  * host-deps: tests/host/compat/kheap_host.c
  * host-deps: tests/host/compat/kirq_none.c
- * host-deps: tests/host/compat/bkl_held.c
  * host-deps: tests/host/compat/atomic_host.c
  *
  * The system call exports and the poll core's other exports are made private

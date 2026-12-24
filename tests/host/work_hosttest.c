@@ -20,8 +20,8 @@
  * its record or uses it for another, whose timer may be in its tree still or
  * its function late for the lock; a flush, which waits for what was queued
  * before it alone; calls that would wait for themselves; no memory for a
- * thread; a work that leaves the big lock held; and works queued before the
- * threads run.
+ * thread; a work that returns with interrupts off; and works queued before
+ * the threads run.
  *
  * The last rows run four callers at once, which queue, delay and stop works
  * they share and works of their own, whose records they free after the stop. No
@@ -65,7 +65,7 @@ static process_t boot; /* the test's own thread */
 static unsigned int cpus = 1;
 static int64_t clock_ns = 1000;
 static int memory_gone, stacks_gone, scheduler_off;
-static int made_without_lock, nice_given;
+static int nice_given;
 static int logged;
 static char last_log[160];
 
@@ -103,12 +103,17 @@ void arch_relax(void)
     sched_yield();
 }
 
+/* Set on a thread whose work returned with interrupts off. */
+static __thread int irqs_off;
+
 void arch_irq_enable(void)
-{}
+{
+    irqs_off = 0;
+}
 
 int kirq_enabled(void)
 {
-    return 1;
+    return !irqs_off;
 }
 
 /* The function of a timer on its way to `work_lock` (`late_pass`): whether the
@@ -147,22 +152,6 @@ void spin_unlock_irqrestore(struct spinlock *lock, uint32_t flags)
 {
     (void)flags;
     spin_unlock(lock);
-}
-
-/** The big lock is a count of the thread's holds: nothing here rests on it. */
-void bkl_enter(void)
-{
-    this_cpu()->bkl_depth++;
-}
-
-void bkl_exit(void)
-{
-    this_cpu()->bkl_depth--;
-}
-
-int bkl_held(void)
-{
-    return this_cpu()->bkl_depth > 0;
 }
 
 int sched_is_enabled(void)
@@ -225,7 +214,6 @@ process_t *kthread_create_data(const char *name, void (*entry)(void), void *data
     process_t *p = stacks_gone ? NULL : calloc(1, sizeof(*p));
 
     (void)name;
-    made_without_lock |= !bkl_held();
     if (p) {
         p->cpu = (int)__atomic_fetch_add(&cpus, 1u, __ATOMIC_SEQ_CST);
         p->kthread_entry = entry;
@@ -429,9 +417,7 @@ static void early_rows(void)
     CHECK(work_flush(q) == -EDEADLK && logged_once("early"), "a flush then is refused");
     CHECK(work_queue(work_shared, &p[1].work) == 1 && work_cancel_wait(&p[1].work) == 1,
           "a stop does not wait");
-    bkl_enter();
     work_threads_start();
-    bkl_exit();
     until(&p[0].runs, 1);
     CHECK(shared.threads == 1 && look(&nice_given) == -20, "each queue has a thread, of its nice");
     CHECK(work_flush(work_shared) == 0 && p[1].runs == 0, "the work stopped does not run");
@@ -657,18 +643,18 @@ static void wait_rows(void)
     }
 }
 
-/* A work that calls what it may not, and one that keeps the big lock. */
+/* A work that calls what it may not, and one that keeps interrupts off. */
 static int answers[2], ran_wrong;
 static struct workq *wrong_queue;
 
-/** Wait for itself, and leave the big lock held. */
+/** Wait for itself, and return with interrupts off. */
 static void wrong_run(struct work *work)
 {
     answers[0] = work_flush(wrong_queue);
     CHECK(logged_once("flush"), "which is logged");
     answers[1] = work_cancel_wait(work);
     CHECK(logged_once("cancel"), "which is logged");
-    bkl_enter();
+    irqs_off = 1;
     __atomic_store_n(&ran_wrong, 1, __ATOMIC_SEQ_CST);
 }
 
@@ -744,9 +730,9 @@ static void own_rows(void)
     CHECK(work_queue(q, &wrong) == 1 && work_flush(q) == 0 && ran_wrong, "a work runs");
     CHECK(answers[0] == -EDEADLK, "a flush of its own queue is refused");
     CHECK(answers[1] == 0, "and it does not wait for its own end");
-    CHECK(logged_once("the big lock held"), "a lock left held is logged");
+    CHECK(logged_once("interrupts off"), "interrupts left off are logged");
     probes(&p, 1);
-    CHECK(work_queue(q, &p.work) == 1 && work_flush(q) == 0 && p.runs == 1, "and given back");
+    CHECK(work_queue(q, &p.work) == 1 && work_flush(q) == 0 && p.runs == 1, "and turned on again");
     for (i = 0; i < 3; i++) {
         gone = kzalloc(sizeof(*gone));
         work_init(gone, free_run);
@@ -943,7 +929,6 @@ int main(void)
     short_rows();
     caller_rows();
     CHECK(!twice, "no work runs in two threads at once");
-    CHECK(!made_without_lock, "a thread is made under the big lock");
     CHECK(!look(&logged), "nothing else is logged");
     if (fails) {
         printf("work_hosttest: %d check(s) failed\n", fails);

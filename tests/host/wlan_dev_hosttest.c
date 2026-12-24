@@ -3,7 +3,6 @@
  * interface up or down sleeps.
  * host-deps: rach2/sys/network/wireless/wiphy.c
  * host-deps: rach2/sys/rfkill.c tests/host/compat/spinlock_host.c
- * host-deps: tests/host/compat/bkl_none.c
  * host-deps: tests/host/compat/park_host.c
  * host-deps: rach2/sys/network/wireless/wlan.c
  * host-deps: rach2/sys/network/wireless/reg.c

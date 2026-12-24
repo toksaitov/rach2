@@ -1,6 +1,6 @@
 /* Real-time and inherited priorities in the kernel's actual ready queues.
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c rach2/sys/tick.c
- * host-deps: tests/host/compat/bkl_held.c tests/host/compat/rcu_none.c
+ * host-deps: tests/host/compat/rcu_none.c
  * host-deps: rach2/sys/lib/rbtree.c rach2/sys/proc/fair.c
  * host-deps: rach2/sys/proc/fair_group.c rach2/sys/proc/pelt.c
  * host-deps: rach2/sys/proc/balance.c rach2/sys/proc/autogroup.c

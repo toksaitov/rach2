@@ -96,48 +96,6 @@ int kirq_enabled(void)
     return irq_depth == 0;
 }
 
-/* The model big lock: its depth on the one processor, and its takes. */
-static int bkl_depth;
-static int bkl_entries;
-
-/** Whether the model processor holds the big lock. */
-int bkl_held(void)
-{
-    return bkl_depth > 0;
-}
-
-/** Take the model big lock, counting the take. */
-void bkl_enter(void)
-{
-    bkl_depth++;
-    bkl_entries++;
-}
-
-/** Give back the model big lock, which only its holder may. */
-void bkl_exit(void)
-{
-    check(bkl_depth > 0, "only a holder gives the big lock back");
-    bkl_depth--;
-}
-
-/** Drop the model lock and return its depth. */
-int bkl_drop(void)
-{
-    int depth = bkl_depth;
-
-    bkl_depth = 0;
-    return depth;
-}
-
-/** Restore the model lock's earlier depth. */
-void bkl_take(int depth)
-{
-    bkl_depth = depth;
-    if (depth > 0) {
-        bkl_entries++;
-    }
-}
-
 /** Run with the scheduler on, so that a caller-sync device must be reached
  *  from a system call, as it is once the boot has started init. */
 int sched_is_enabled(void)
@@ -666,74 +624,54 @@ static void write_and_flush(void)
           "a synchronous write waits for completion");
     check(block_flush(&first.device) == 0 && waits == 2,
           "a flush uses the same wait and ownership path");
-    check(bkl_entries == 0 && bkl_depth == 0,
-          "the lag device is written and flushed without the big lock");
     cpu_table[0].current = 0;
 }
 
-static struct block_request *unlocked_held;
-static int unlocked_submits;
-static uint64_t unlocked_lba; /* the sector the last unlocked submit was given */
+static struct block_request *own_held;
+static int own_submits;
+static uint64_t own_lba; /* the sector the last submit was given */
 
-/** A driver on a lock of its own: its submit and flush run with neither the
- *  big lock nor interrupts off, and it holds the request for its
- *  interrupt. */
-static int unlocked_submit(block_device_t *dev, struct block_request *r)
+/** A driver on a lock of its own: its submit and flush run with interrupts
+ *  on, and it holds the request for its interrupt. */
+static int own_submit(block_device_t *dev, struct block_request *r)
 {
     (void)dev;
-    check(!bkl_depth && !irq_depth,
-          "an unlocked driver is called without the big lock and with interrupts on");
+    check(!irq_depth, "a driver is called with interrupts on");
     k_memset(r->page, 0x6B, r->count * BLOCK_SECTOR_SIZE);
-    unlocked_held = r;
-    unlocked_lba = r->lba;
-    unlocked_submits++;
-    return 0;
-}
-
-/** A driver called by a caller that holds the big lock: the lock is still
- *  held, and taken no further. */
-static int locked_submit(block_device_t *dev, struct block_request *r)
-{
-    (void)dev;
-    check(bkl_depth == 1 && !irq_depth, "a caller's big lock is held across the driver's call");
-    k_memset(r->page, 0x6B, r->count * BLOCK_SECTOR_SIZE);
-    unlocked_held = r;
+    own_held = r;
+    own_lba = r->lba;
+    own_submits++;
     return 0;
 }
 
 /** The caller sleeps on its own request, and the driver's interrupt, with
- *  interrupts off and no big lock, completes it, which ends the wait. */
+ *  interrupts off, completes it, which ends the wait. */
 static void interrupt_wait(wait_queue_t *wq, wq_cond_fn cond, void *arg)
 {
     struct block_request *r = arg;
-    int held = bkl_depth;
     uint32_t flags;
 
-    check(r == unlocked_held && !cond(arg) && !irq_depth && wq == r->waiter,
+    check(r == own_held && !cond(arg) && !irq_depth && wq == r->waiter,
           "the caller waits on its own request's queue with interrupts on");
-    bkl_depth = 0; /* the sleep lets the big lock go */
     last_woken = 0;
     flags = kirq_save();
     block_request_complete(r, r->generation, 0);
     kirq_restore(flags);
     check(cond(arg) && last_woken == wq,
-          "a completion from the interrupt without the big lock wakes the caller's queue");
-    bkl_depth = held; /* and the wake takes it back */
+          "a completion from the interrupt wakes the caller's queue");
 }
 
-/** A read, a flush and a view's read take no big lock, from submit to
- *  completion to wait; a caller that holds the big lock calls the device
- *  holding it, and the block layer takes it no further. */
-static void unlocked_path(void)
+/** A read, a flush and a view's read, from submit to completion to wait,
+ *  each answered from the driver's interrupt. */
+static void interrupt_path(void)
 {
-    block_device_t own = other, plain;
+    block_device_t own = other;
     block_partition_t view;
     process_t process;
-    int entries = bkl_entries;
 
     own.flags = 0;
-    own.submit = unlocked_submit;
-    own.flush = unlocked_submit;
+    own.submit = own_submit;
+    own.flush = own_submit;
     own.deadline_ticks = 100;
     block_partition_init(&view, &own, 10, 100);
     k_memset(&process, 0, sizeof(process));
@@ -744,20 +682,13 @@ static void unlocked_path(void)
     check(block_request(&own, 0, 0, 1, output) == 0 && output[0] == 0x6B,
           "a device's read is answered from its interrupt");
     check(block_flush(&own) == 0, "a device's flush is answered the same way");
-    check(block_request(&view.device, 0, 0, 1, output) == 0 && unlocked_lba == 10,
-          "a view's read takes no big lock either");
-    check(unlocked_submits == 3 && bkl_entries == entries,
-          "a device's read, flush and view take no big lock");
-    plain = own;
-    plain.submit = locked_submit;
-    bkl_depth = 1;
-    check(block_request(&plain, 0, 0, 1, output) == 0 && bkl_entries == entries && bkl_depth == 1,
-          "a caller that holds the big lock has it taken no further");
-    bkl_depth = 0;
+    check(block_request(&view.device, 0, 0, 1, output) == 0 && own_lba == 10,
+          "and so is a view's read, at the device's sector");
+    check(own_submits == 3, "each is given to the driver once");
     wait_step = 0;
     cpu_table[0].current = 0;
     check(live == 0 && record_count == 0 && frame_count == 0,
-          "the unlocked rows leave no request behind");
+          "the interrupt's rows leave no request behind");
 }
 
 /** Advance only the real request pool's logical clock. */
@@ -810,7 +741,7 @@ static void deadline_edges(uint32_t start)
 }
 
 /** Run the request clock once after `n` ticks, as the boot processor's
- *  tick does after `n - 1` ticks that found the big lock held. */
+ *  tick does after `n - 1` ticks that came with interrupts off. */
 static void skip_ticks(uint32_t n)
 {
     kernel_ticks += n;
@@ -1071,9 +1002,8 @@ static uint8_t *kept_limit(uint8_t *first)
 }
 
 /** The buffer kept last, `last`, is taken first. Reclaim that may not sleep
- *  then gets nothing; kswapd's, which drops the big lock and takes it again,
- *  gets buffers back until it has the frames it asked for, and, with none
- *  kept, nothing. */
+ *  then gets nothing; kswapd's gets buffers back until it has the frames it
+ *  asked for, and, with none kept, nothing. */
 static void kept_drain(uint8_t *last)
 {
     struct block_request *r;
@@ -1090,18 +1020,15 @@ static void kept_drain(uint8_t *last)
     check(registered_shrinker->shrink(registered_shrinker, 1, 0) == 0 && keep_count == REQ_KEEP &&
               heap_count == REQ_KEEP,
           "reclaim that may not sleep gets no kept buffer back");
-    bkl_depth = 1;
     check(registered_shrinker->shrink(registered_shrinker, 1, 1) == REQ_KEEP_PAGES &&
-              keep_count == REQ_KEEP - 1 && heap_count == REQ_KEEP - 1 && irq_depth == 0 &&
-              bkl_depth == 1,
-          "kswapd's reclaim of one frame gets one buffer back, 32 pages, and the big lock again");
+              keep_count == REQ_KEEP - 1 && heap_count == REQ_KEEP - 1 && irq_depth == 0,
+          "kswapd's reclaim of one frame gets one buffer back, 32 pages");
     check(registered_shrinker->shrink(registered_shrinker, REQ_KEEP * REQ_KEEP_PAGES, 1) ==
                   (REQ_KEEP - 1) * REQ_KEEP_PAGES &&
-              keep_count == 0 && heap_count == 0 && bkl_depth == 1,
+              keep_count == 0 && heap_count == 0,
           "a reclaim of 128 frames gets the other three back, 96 pages");
     check(registered_shrinker->shrink(registered_shrinker, 1, 1) == 0 && heap_count == 0,
           "with none kept, reclaim gets nothing");
-    bkl_depth = 0;
 }
 
 /** With no record or DMA page to give, a read of a page takes the reserved
@@ -1532,7 +1459,7 @@ int main(void)
     frame_count = 0;
     completion();
     write_and_flush();
-    unlocked_path();
+    interrupt_path();
     deadline_edges(100);
     deadline_edges(0xFFFFFFF8u);
     skipped_ticks();

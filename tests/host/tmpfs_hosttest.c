@@ -5,7 +5,7 @@
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: rach2/sys/fs/posixacl.c tests/host/compat/ids_root.c
  * host-deps: tests/host/compat/commit_none.c tests/host/compat/swap_none.c
- * host-deps: tests/host/compat/bkl_none.c tests/host/compat/shmem_swap_none.c
+ * host-deps: tests/host/compat/shmem_swap_none.c
  * host-deps: tests/host/compat/atomic_host.c tests/host/compat/spinlock_host.c
  * host-deps: tests/host/compat/kirq_none.c tests/host/compat/rcu_none.c
  * host-deps: tests/host/compat/buffer_kernel.c
@@ -229,10 +229,6 @@ void sched_give_way(void)
         at_give_way();
     }
 }
-
-/** Nothing: swapoff's walk has no other thread to let the big lock go to. */
-void bkl_mem_break(void)
-{}
 
 /* When positive, the allocation that counts it down to zero fails. */
 static int heap_fails_in;
@@ -1592,7 +1588,7 @@ static void acls(void)
     process_fs.umask = 0;
 }
 
-/** A name as a walk without the big lock takes it: `tmpfs_lookup_rcu`, then
+/** A name as a cached walk takes it: `tmpfs_lookup_rcu`, then
  * a hold on the node it found, unless that is going (-EAGAIN). */
 static int found_held(struct vfs_mount *m, void *dir, const char *name, void **node)
 {
@@ -1602,7 +1598,7 @@ static int found_held(struct vfs_mount *m, void *dir, const char *name, void **n
 }
 
 /**
- * What a walk without the big lock calls: a name found, held, and one that is
+ * What a cached walk calls: a name found, held, and one that is
  * absent; a node that is no directory, left to `tmpfs_lookup`; the attributes
  * `getattr` gives; a link's target, and neither one that does not fit nor a
  * file's; a last hold given back while the node has a name, but refused with
@@ -1728,7 +1724,7 @@ static void half_a_change(void)
 }
 
 /**
- * A caller judged without the big lock while another processor changes what
+ * A caller judged while another processor changes what
  * the judgement reads: a member of the file's group, whom no state of the
  * file lets write, is refused with the access ACL set or replaced by the mode
  * alone at each place the judgement lets the change in, and at each place

@@ -1902,7 +1902,7 @@ static void row_close_while_playing(void)
 }
 
 /**
- * The device's service, which runs without the big lock, calls the mix's
+ * The device's service calls the mix's
  * `transfer` with interrupts on and its `period` under the device's stream
  * lock with them off, as HD Audio's khda does: the callbacks take only the
  * mix's and the open's spinlocks, which they give back, wait for nothing,

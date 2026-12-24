@@ -1088,14 +1088,6 @@ uint64_t arch_cycles(void)
     return 0;
 }
 
-/** No row reads what a timer's work cost. */
-uint64_t bkl_tick_charge(int row, uint64_t start)
-{
-    (void)row;
-    (void)start;
-    return 0;
-}
-
 /** The count, which one thread moves and reads. */
 uint64_t tick_count(void)
 {

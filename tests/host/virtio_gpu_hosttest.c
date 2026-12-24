@@ -24,7 +24,7 @@
  * from its offset in the buffer; scattered pages, whose entries go on past the
  * command's page into extra pages; a queue too small for the commands, which
  * holds the rest until answers make room, in order; a plane update over a
- * device that runs commands at a kick, whose one kick, without the big lock,
+ * device that runs commands at a kick, whose one kick
  * carries the copy, the scanout and the flush, even when the queue is full;
  * SETCRTC of a buffer whose write fence has not signalled, which sends nothing
  * to the device until it has; an error answer, which fails the fence with EIO;
@@ -242,13 +242,6 @@ int64_t rtc_monotonic_ns(void)
 uint64_t arch_cycles(void)
 {
     return 0;
-}
-
-/** Nothing is charged. */
-uint64_t bkl_tick_charge(int part, uint64_t start)
-{
-    (void)part;
-    return start;
 }
 
 /** Ticks of a millisecond. */
@@ -532,23 +525,6 @@ void drm_client_dev_hotplug(struct drm_device *dev)
 int kirq_enabled(void)
 {
     return 1;
-}
-
-/* The depth of the big lock, which nothing holds but the bind and the unplug
- * around the calls that need it. */
-static int bkl_depth;
-
-/** Take the big lock. */
-void bkl_enter(void)
-{
-    bkl_depth++;
-}
-
-/** Give up the big lock that bkl_enter took. */
-void bkl_exit(void)
-{
-    CHECK(bkl_depth > 0, "the big lock is given up while it is not held");
-    bkl_depth--;
 }
 
 /** One thread: interrupts need no masking. */
@@ -1141,11 +1117,10 @@ static struct {
     } config;
     struct model_queue q[2];
     int answer;
-    int at_kick;             /* carry commands out only at a kick, as QEMU's device */
-    uint32_t kicks;          /* kicks of either queue */
-    uint32_t kicks_unlocked; /* of them, made without the big lock */
-    uint32_t fail_type;      /* answer this command with an error: */
-    uint32_t fail_resp;      /* this one, or ERR_INVALID_RESOURCE_ID for 0 */
+    int at_kick;        /* carry commands out only at a kick, as QEMU's device */
+    uint32_t kicks;     /* kicks of either queue */
+    uint32_t fail_type; /* answer this command with an error: */
+    uint32_t fail_resp; /* this one, or ERR_INVALID_RESOURCE_ID for 0 */
     struct {
         uint32_t w, h, enabled;
     } scanout[4];
@@ -1650,7 +1625,7 @@ int virtqueue_add(struct virtqueue *vq, const struct virtio_sg *sg, unsigned out
     return 0;
 }
 
-/** A kick: counted, with whether the big lock was free at it; with
+/** A kick: counted; with
  * `at_kick` the chains not yet carried out are, in order; then answered
  * when the queue answers at its kick. */
 void virtqueue_kick(struct virtqueue *vq)
@@ -1659,7 +1634,6 @@ void virtqueue_kick(struct virtqueue *vq)
     uint32_t k;
 
     gpu.kicks++;
-    gpu.kicks_unlocked += bkl_depth == 0;
     for (k = 0; k < q->nflight; k++) {
         if (!q->flight[k].run) {
             run_chain(q, k);
@@ -2488,8 +2462,8 @@ static void dirty_clip(void)
 /**
  * The notifies of a plane update, over a device that carries commands out only
  * at a kick, as QEMU's virtio-gpu without an ioeventfd does, with the scheduler
- * on. The copy goes in quiet and the flush's one kick carries both, made
- * without the big lock; a SETCRTC's copy, scanout and flush take one kick too.
+ * on. The copy goes in quiet and the flush's one kick carries both;
+ * a SETCRTC's copy, scanout and flush take one kick too.
  * With room for one command, the copy fills the queue and the flush waits, and
  * the flush's submission still kicks, so the copy runs, its answer lets the
  * flush in, and the flush runs.
@@ -2504,13 +2478,11 @@ static void row_kick(void)
     sched_on = 1;
     before = gpu.nlog;
     kicks = gpu.kicks;
-    gpu.kicks_unlocked = 0;
     dirty_clip();
     CHECK(gpu.nlog == before + 2 && logged(before, VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D) &&
               logged(before + 1, VIRTIO_GPU_CMD_RESOURCE_FLUSH),
           "the copy and the flush run");
     CHECK(gpu.kicks == kicks + 1, "the flush's one kick carries the quiet copy");
-    CHECK(gpu.kicks_unlocked == 1, "the kick is made without the big lock");
 
     (void)get_modes(modes, 64, NULL);
     k_memset(&set, 0, sizeof(set));

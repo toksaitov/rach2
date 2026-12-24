@@ -995,11 +995,6 @@ void spin_unlock_irqrestore(struct spinlock *lock, uint32_t flags)
     spin_unlock(lock);
 }
 
-/** The driver's thread gives back the big lock its creation took; no row runs
- * the thread. */
-void bkl_exit(void)
-{}
-
 /** Record the non-sleeping input context. */
 void irq_enter(void)
 {

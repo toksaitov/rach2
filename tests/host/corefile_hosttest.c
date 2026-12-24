@@ -9,7 +9,7 @@
  * host-deps: rach2/sys/fs/fd.c rach2/sys/lib/kstring.c
  * host-deps: rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/kirq_none.c
- * host-deps: tests/host/compat/bkl_none.c tests/host/compat/rcu_none.c
+ * host-deps: tests/host/compat/rcu_none.c
  * host-deps: tests/host/compat/atomic_host.c rach2/sys/fs/fsize.c
  * host-deps: tests/host/compat/walkseq_host.c tests/host/compat/swap_none.c
  * host-deps: tests/host/compat/tasklist_none.c
@@ -532,8 +532,8 @@ void vfs_ref_release(struct vfs_ref *ref)
     (void)ref;
 }
 
-/** No walk of the model goes without the big lock: each misses, and the open
- * takes the walk under it, which the rows follow. */
+/** No cached walk of the model finishes: each misses, and the open takes the
+ * full walk, which the rows follow. */
 int vfs_walk_begin(struct walk_seen *seen)
 {
     (void)seen;
@@ -2880,7 +2880,7 @@ const struct vfs_mount *vfs_mount_base(const struct vfs_mount *m)
     return m;
 }
 
-/** Whether `m`'s type is read without the big lock: as the type declares,
+/** Whether `m`'s type is read with a cached walk: as the type declares,
  * since no type of the model has a lookup under RCU. */
 int vfs_attrs_unlocked(const struct vfs_mount *m)
 {

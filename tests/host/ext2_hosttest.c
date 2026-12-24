@@ -22,7 +22,7 @@
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/frames_host.c
  * host-deps: tests/host/compat/pressure_host.c tests/host/compat/fixdir_host.c
  * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/kirq_none.c
- * host-deps: tests/host/compat/bkl_held.c tests/host/compat/rcu_none.c
+ * host-deps: tests/host/compat/rcu_none.c
  * host-deps: tests/host/compat/mutex_none.c tests/host/compat/kirq_on.c
  * host-deps: tests/host/compat/atomic_host.c tests/host/compat/fsize_none.c
  * host-deps: tests/host/compat/ids_root.c tests/host/compat/walkseq_host.c
@@ -544,8 +544,8 @@ int timer_cycles_agree(void)
 /* The clock of a deadline, in ticks. */
 static uint64_t host_ticks;
 
-/** Run `service_pause`, which stands for what runs when the big lock is let
- * go at a service point. */
+/** Run `service_pause`, which stands for what another process does at a
+ * service point. */
 void sched_service_point(void)
 {
     if (service_pause) {
@@ -1402,10 +1402,10 @@ static uint64_t build_image(const char *img, int block, int inode, const char *f
 }
 
 /**
- * The links a walk without the big lock reads without the node's
+ * The links a cached walk reads without the node's lock
  * (`readlink_cached`): a fast link's target from the pointer words, which a
- * buffer one byte short refuses, and none of a slow link's, which it leaves to
- * `readlink`.
+ * buffer one byte short refuses, and none of a slow link's, which it leaves
+ * to `readlink`.
  */
 static void cached_link_rows(void)
 {
@@ -4470,11 +4470,6 @@ static void sync_unlocked_row(void)
     check(unmount_rw() == 0, "the unlocked-sync volume unmounts");
 }
 
-/* compat/bkl_held.c: whether a row reports the big lock free, and the
-   takes the code made of it since the row last cleared the count. */
-extern int bkl_host_free;
-extern int bkl_host_takes;
-
 /** How many of the names "busy" and "quiet" a listing of the directory
  * open at `h` finds, from its first entry; -1 for an error. */
 static int listing(void *h)
@@ -4490,18 +4485,14 @@ static int listing(void *h)
 }
 
 /**
- * Open, read, list, stat and close files as the file calls do without the
- * big lock on a type that sets `reads_unlocked`, with the lock reported
- * free (compat/bkl_held.c), and count the takes the driver makes. While
- * another description's write waits in the batch, a read and a listing
- * take no lock but the batch's own and read the pending bytes from its
- * images, a hold that is not the last is dropped without it
- * (`ext2_put_unless_last`). Only the release of a description of the busy
- * inode drains the batch into the cache, also without the big lock. Once
- * the batch is empty a read, a listing and a release take it never, and
- * a last put takes it once (`ext2_put`).
+ * Open, read, list, stat and close files while another description's write
+ * waits in the batch: a read and a listing read the pending bytes from its
+ * images, a hold that is not the last is dropped with nothing written, and
+ * only the release of a description of the busy inode drains the batch into
+ * the cache. Once the batch is empty a read, a listing and a release write
+ * nothing.
  */
-static void unlocked_reader_row(void)
+static void batch_reader_row(void)
 {
     static unsigned char want[4096], pend[4096];
     void *busy, *quiet, *bh = 0, *qh = 0, *rh = 0, *dh = 0, *other = 0;
@@ -4510,14 +4501,14 @@ static void unlocked_reader_row(void)
 
     wbytes = build_image(wimg, 4096, 128, PROFILE, 16, "tree");
     use_image(wimg, wbytes);
-    check(mount_rw() == 0, "the unlocked reader volume mounts");
+    check(mount_rw() == 0, "the batch reader's volume mounts");
     busy = make_file(mnt.root, "busy", &rc);
     quiet = make_file(mnt.root, "quiet", &rc);
     memset(want, 'q', sizeof(want));
     memset(pend, 'b', sizeof(pend));
     ok = busy && quiet && write_at(quiet, want, sizeof(want), 0) == 0 &&
          OPS->open(&mnt, busy, 2, &bh) == 0;
-    check(ok, "the unlocked reader's files are made and the busy one opens for writing");
+    check(ok, "the batch reader's files are made and the busy one opens for writing");
     if (!ok) {
         return;
     }
@@ -4525,39 +4516,29 @@ static void unlocked_reader_row(void)
     check(OPS->write(&mnt, bh, pend, sizeof(pend), 0) == (int32_t)sizeof(pend) && writes_made == 0,
           "the busy file's write waits in the batch");
 
-    bkl_host_free = 1;
-    bkl_host_takes = 0;
     check(OPS->open(&mnt, quiet, 0, &qh) == 0 && OPS->open(&mnt, busy, 0, &rh) == 0 &&
-              OPS->open(&mnt, mnt.root, 0, &dh) == 0 && bkl_host_takes == 0,
-          "read-only opens beside a busy batch take no big lock");
+              OPS->open(&mnt, mnt.root, 0, &dh) == 0,
+          "read-only opens succeed beside a busy batch");
     check(OPS->read(&mnt, qh, abuf, sizeof(want), 0) == (int32_t)sizeof(want) &&
-              memcmp(abuf, want, sizeof(want)) == 0 && bkl_host_takes == 0,
-          "a read beside a busy batch takes no big lock and reads the file");
-    bkl_host_takes = 0;
+              memcmp(abuf, want, sizeof(want)) == 0,
+          "a read beside a busy batch reads the file");
     check(OPS->read(&mnt, rh, abuf, sizeof(pend), 0) == (int32_t)sizeof(pend) &&
-              memcmp(abuf, pend, sizeof(pend)) == 0 && bkl_host_takes == 0,
-          "a read of a file whose write waits in the batch reads the pending bytes without it");
-    bkl_host_takes = 0;
-    check(listing(dh) == 2 && bkl_host_takes == 0,
-          "a listing beside a busy batch takes no big lock and sees both names");
+              memcmp(abuf, pend, sizeof(pend)) == 0,
+          "a read of a file whose write waits in the batch reads the pending bytes");
+    check(listing(dh) == 2, "a listing beside a busy batch sees both names");
     check(OPS->getattr(&mnt, busy, &st) == 0 && st.size == sizeof(pend),
-          "a stat without the big lock gives the pending size");
-    bkl_host_takes = 0;
+          "a stat gives the pending size");
     OPS->hold(&mnt, quiet);
     OPS->put(&mnt, quiet);
-    check(bkl_host_takes == 0, "a hold that is not the last is dropped without the big lock");
-    writes_made = 0;
+    check(writes_made == 0, "a hold that is not the last is dropped with nothing written");
     check(OPS->open(&mnt, quiet, 0, &other) == 0, "the quiet file opens twice");
     if (other) {
         OPS->release(&mnt, other);
     }
-    check(bkl_host_takes == 0 && writes_made == 0,
-          "a release of another file leaves the busy file's batch pending");
+    check(writes_made == 0, "a release of another file leaves the busy file's batch pending");
     OPS->release(&mnt, rh);
-    check(bkl_host_takes == 0 && writes_made > 0,
-          "a release of the busy file drains the batch without the big lock");
+    check(writes_made > 0, "a release of the busy file drains the batch");
 
-    bkl_host_takes = 0;
     writes_made = 0;
     check(OPS->read(&mnt, qh, abuf, sizeof(want), 0) == (int32_t)sizeof(want) &&
               memcmp(abuf, want, sizeof(want)) == 0,
@@ -4570,18 +4551,15 @@ static void unlocked_reader_row(void)
     OPS->release(&mnt, dh);
     OPS->release(&mnt, rh);
     OPS->release(&mnt, qh);
-    check(bkl_host_takes == 0 && writes_made == 0,
-          "reads, a listing and releases with the batch empty take no big lock and write nothing");
+    check(writes_made == 0, "reads, a listing and releases with the batch empty write nothing");
     OPS->put(&mnt, quiet);
-    check(bkl_host_takes == 0, "the last put of a node takes no big lock");
-    bkl_host_free = 0;
 
     OPS->release(&mnt, bh);
     OPS->put(&mnt, busy);
     check(file_is("/busy", pend, sizeof(pend)) && file_is("/quiet", want, sizeof(want)),
-          "both files read back after the unlocked calls");
-    check(unmount_rw() == 0, "the unlocked reader volume unmounts");
-    check(e2fsck_clean(wimg), "the unlocked reader volume is clean");
+          "both files read back after those calls");
+    check(unmount_rw() == 0, "the batch reader's volume unmounts");
+    check(e2fsck_clean(wimg), "the batch reader's volume is clean");
 }
 
 /**
@@ -5054,7 +5032,7 @@ static void batch_rows(void)
     batch_flush_error_row(5, 1);
     batch_flush_error_row(6, 1);
     sync_unlocked_row();
-    unlocked_reader_row();
+    batch_reader_row();
     held_block_row();
     drain_victims_row();
     pressure_writeback_row();
@@ -11546,18 +11524,18 @@ static int known_arguments(int argc, char **argv)
  * Make the native fixture tree using the prepared independent tools, and run
  * the rows: the reads at 4 KiB blocks with 128- and 256-byte inodes and at 2
  * KiB, the 1 KiB levels, the failures, the write sequences, the types of
- * replaced entries, the removals, the frees beside growths and the new names
- * of files the batch holds stopped on a mount that writes back, the
- * directory's inode and a reused block before the next step, the marks of nodes
- * whose change is not stored, the error policy's stops beside them, the order
- * rows, the writer's failures, the dirty volumes, the read-only volumes, the
- * matrix and the batch rows, the node rows, the fsync rows, the group rows, the
- * rows of one file's writes and the rows of operations on names, both without
- * the big lock. An option of `only_rows` runs its rows alone; `--capture-only`
- * checks independent tool output capture alone. With no option, the groups of
- * `long_groups` run as processes of their own beside the other rows, as
- * `long_start` says. Returns 0, and calls `fix_passed`, when every row passed,
- * 1 when one failed, and 2 for a command line it does not know.
+ * replaced entries, the removals, the frees beside growths and the new names of
+ * files the batch holds stopped on a mount that writes back, the directory's
+ * inode and a reused block before the next step, the marks of nodes whose
+ * change is not stored, the error policy's stops beside them, the order rows,
+ * the writer's failures, the dirty volumes, the read-only volumes, the matrix
+ * and the batch rows, the node rows, the fsync rows, the group rows, the rows
+ * of one file's writes and the rows of operations on names. An option of
+ * `only_rows` runs its rows alone; `--capture-only` checks independent tool
+ * output capture alone. With no option, the groups of `long_groups` run as
+ * processes of their own beside the other rows, as `long_start` says. Returns
+ * 0, and calls `fix_passed`, when every row passed, 1 when one failed, and 2
+ * for a command line it does not know.
  */
 int main(int argc, char **argv)
 {

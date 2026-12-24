@@ -308,39 +308,6 @@ void spin_unlock(struct spinlock *lock)
     (void)lock;
 }
 
-/** Return depth 0: the model has no big kernel lock to let go. */
-int bkl_drop(void)
-{
-    return 0;
-}
-
-/** Do nothing: no big kernel lock was let go. */
-void bkl_take(int depth)
-{
-    (void)depth;
-}
-
-/** No other processor holds the model's big lock. */
-int bkl_try_enter(void)
-{
-    return 1;
-}
-
-/** The model keeps no big-lock state. */
-void bkl_exit(void)
-{}
-
-/** Nothing: there is no big lock. */
-void bkl_yield(void)
-{}
-
-/** 1: there is no big lock to hold up a lock's holder. */
-int bkl_spin_ok(int cpu)
-{
-    (void)cpu;
-    return 1;
-}
-
 /** 0: no hypervisor takes a processor away. */
 int arch_cpu_preempted(int cpu)
 {
@@ -591,14 +558,7 @@ unsigned int arch_atomic_xchg(volatile unsigned int *p, unsigned int value)
     return old;
 }
 
-/** Nothing: there is no big lock. */
-void bkl_take_as(int depth, int key)
-{
-    (void)depth;
-    (void)key;
-}
-
-/** No thread is counted alone in `bkl/calls` here: nothing to note. */
+/** No thread is counted alone in `calls` here: nothing to note. */
 void bkl_note_switch(const struct process *old, const struct process *next, int yielded)
 {
     (void)old;

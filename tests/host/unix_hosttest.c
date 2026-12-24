@@ -250,7 +250,7 @@ static int seen[FILES];
 static uint32_t name_len;
 
 static int failures, live, sigpipes;
-static int model_big, big_takes, signal_checks, ignore_signal;
+static int signal_checks, ignore_signal;
 static struct mutex *signal_unlock;
 
 /* What the row's own thread meets while it sleeps in a wait, which no
@@ -1359,7 +1359,7 @@ static void setup(void)
     sibling_rc[0] = sibling_rc[1] = 0;
     sigpipes = 0;
     closing_on_get = -1;
-    signal_checks = ignore_signal = big_takes = 0;
+    signal_checks = ignore_signal = 0;
     signal_unlock = NULL;
     own_wait = NULL;
     own_waits = 0;
@@ -2156,42 +2156,8 @@ void spin_unlock_irqrestore(struct spinlock *lock, uint32_t flags)
     spin_unlock(lock);
 }
 
-/** Give back the model's big-lock depth. */
-int bkl_drop(void)
-{
-    int depth = model_big;
-
-    model_big = 0;
-    return depth;
-}
-
-/** Restore the model's inherited depth. */
-void bkl_take(int depth)
-{
-    model_big += depth;
-}
-
-/** Whether the model holds the big lock. */
-int bkl_held(void)
-{
-    return model_big != 0;
-}
-
-/** Take the model's big lock. */
-void bkl_enter(void)
-{
-    model_big++;
-    big_takes++;
-}
-
-/** Give back one model take. */
-void bkl_exit(void)
-{
-    model_big--;
-}
-
 /** A contended interruptible mutex returns EINTR for a signal the thread acts
- * on and waits on past an ignored one, and takes no big lock for either. */
+ * on and waits on past an ignored one. */
 static void mutex_signal_row(void)
 {
     struct mutex m;
@@ -2199,7 +2165,7 @@ static void mutex_signal_row(void)
     setup();
     mutex_init(&m, "signal row");
     sibling_lock(&m);
-    check(mutex_lock_interruptible(&m) == -EINTR && signal_checks == 1 && big_takes == 0,
+    check(mutex_lock_interruptible(&m) == -EINTR && signal_checks == 1,
           "mutex signal: a pending signal ends the wait");
     sibling_unlock(&m);
     end_row("mutex signal");
@@ -2209,7 +2175,7 @@ static void mutex_signal_row(void)
     sibling_lock(&m);
     ignore_signal = 1;
     signal_unlock = &m;
-    check(mutex_lock_interruptible(&m) == 0 && signal_checks == 1 && big_takes == 0,
+    check(mutex_lock_interruptible(&m) == 0 && signal_checks == 1,
           "mutex signal: an ignored signal retries and takes the free mutex");
     mutex_unlock(&m);
     end_row("ignored mutex signal");

@@ -42,7 +42,7 @@
  * and not yet posted notifications and frees a deleted timer's record; a
  * thread's end drops its deferred timer signals and publishes death under one
  * lock; and exec deletes every timer and discards the timers' pending signals.
- * The timer's interrupt, which runs without the big lock, leaves a POSIX
+ * The timer's interrupt leaves a POSIX
  * timer's expiration for a holder of it to signal; timer_settime and
  * timer_delete post one still waiting, and exec drops it. An expired one-shot
  * timer of SIGEV_NONE has no time left. A tick that comes before the clock

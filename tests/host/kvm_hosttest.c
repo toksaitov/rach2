@@ -33,16 +33,15 @@
  * where the refusing backend's error comes back; each exit kind through the
  * run page, with port and MMIO reads answered on the next KVM_RUN, a HLT
  * going to the caller with no local APIC in the kernel, immediate_exit, a
- * signal, a kick from another processor and a triple fault; KVM_RUN and
- * its exits without the big lock, and interrupts off for the entry; EINTR
+ * signal, a kick from another processor and a triple fault; the exits
+ * handled with interrupts on, and interrupts off for the entry; EINTR
  * from KVM_RUN and a state ioctl whose wait for a vCPU another process
  * holds SIGKILL ends;
  * kvm/exit_stats's rows for VMX's and SVM's codes, summed over two
- * processors, with each exit's wait for the big lock, its clear, the
- * entry, run and exit counted only from marks in order, the preparation
- * only for an exit the kernel handled, less its waits for the big lock and
- * never wrapped by a lower TSC, and an exit with no entry after it
- * counted as one that ended KVM_RUN; a KVM_REQ_CLOCK_UPDATE or KVM_REQ_EVENT
+ * processors, its clear, the entry, run and exit counted only from marks in
+ * order, the preparation only for an exit the kernel handled and never
+ * wrapped by a lower TSC, and an exit with no entry after it counted as one
+ * that ended KVM_RUN; a KVM_REQ_CLOCK_UPDATE or KVM_REQ_EVENT
  * left after the run loop's look cancelling the entry, and a
  * KVM_REQ_TLB_FLUSH left to it; the signal mask swapped for the run;
  * the refusals of the state ioctls Linux makes; EIO from another address
@@ -529,47 +528,8 @@ static void clock_pass(uint64_t ns)
     tsc += ns * 2u;
 }
 
-/* The big lock's depth on this processor, the interrupt flag, the
- * processors kicked and a pending signal. KVM_RUN is called without the big
- * lock, as the system call layer calls an unlocked file's operations. */
-static int bkl_depth, irq_on = 1, kicked = -1, sig_pending;
-
-/** Take the big lock: one level deeper. */
-void bkl_enter(void)
-{
-    bkl_depth++;
-}
-
-/** Give back one level of the big lock. */
-void bkl_exit(void)
-{
-    CHECK(bkl_depth > 0, "the big lock is given back only when held");
-    bkl_depth--;
-}
-
-/** Whether this thread holds the big lock. */
-int bkl_held(void)
-{
-    return bkl_depth > 0;
-}
-
-/** Let go of the big lock at any depth, as KVM_RUN does with a hold the
- * system call's entry took: the depth. */
-int bkl_drop(void)
-{
-    int depth = bkl_depth;
-
-    CHECK(!irq_on, "the big lock is let go with interrupts off");
-    bkl_depth = 0;
-    return depth;
-}
-
-/** Take the big lock back at `depth`. */
-void bkl_take(int depth)
-{
-    CHECK(!irq_on && bkl_depth == 0, "the big lock is taken back with interrupts off, once");
-    bkl_depth = depth;
-}
+/* The interrupt flag, the processors kicked and a pending signal. */
+static int irq_on = 1, kicked = -1, sig_pending;
 
 /** Nothing waits on this processor's requests in a test of one thread. */
 void smp_service(void)
@@ -931,11 +891,11 @@ static int fake_probe(void)
     return 1;
 }
 
-/** Enter: with interrupts off and without the big lock, refuse, or count. */
+/** Enter: with interrupts off, refuse, or count. */
 static int fake_enter(struct kvm_vcpu *v)
 {
     (void)v;
-    CHECK(!irq_on && bkl_depth == 0, "the entry runs with interrupts off and no big lock");
+    CHECK(!irq_on, "the entry runs with interrupts off");
     CHECK(v->mode == KVM_MODE_IN_GUEST, "the vCPU is in the guest during the entry");
     entries_made++;
     entry_requests = v->requests;
@@ -959,8 +919,7 @@ static int fake_exit(struct kvm_vcpu *v)
     struct kvm_slot_view s;
     uint32_t i;
 
-    CHECK(irq_on && bkl_depth == 0,
-          "an exit is handled with interrupts on and without the big lock, as Linux's");
+    CHECK(irq_on, "an exit is handled with interrupts on, as Linux's");
     if (script_at == script_len) {
         return -EIO;
     }
@@ -2091,24 +2050,16 @@ static void startup_run(int vcpu)
     r = fdio(vcpu, KVM_RUN, 0);
     CHECK(r == -EOPNOTSUPP && entries_made == 1,
           "KVM_RUN reaches the backend, whose refusal QEMU reports");
-    CHECK(bkl_depth == 0 && irq_on, "KVM_RUN returns with interrupts on and no big lock held");
-    /* The entry took the big lock for a held descriptor or USB work: the
-     * run lets it go and takes it back. */
-    bkl_depth = 2;
-    entries_made = 0;
-    r = fdio(vcpu, KVM_RUN, 0);
-    CHECK(r == -EOPNOTSUPP && entries_made == 1 && bkl_depth == 2 && irq_on,
-          "KVM_RUN entered with the big lock held runs without it and returns with its depth");
+    CHECK(irq_on, "KVM_RUN returns with interrupts on");
     /* Another process that shares the VM's memory and descriptors holds
      * the vCPU; the waiter's SIGKILL ends its wait, as Linux's
-     * mutex_lock_killable does, and the entry's hold comes back. */
+     * mutex_lock_killable does. */
     mutex_lock(&v->mutex);
     entries_made = 0;
     r = fdio(vcpu, KVM_RUN, 0);
-    CHECK(r == -EINTR && entries_made == 0 && bkl_depth == 2 && irq_on && mutex_held(&v->mutex),
-          "a KVM_RUN killed in its wait for a held vCPU returns EINTR with the entry's depth");
-    bkl_depth = 0;
-    CHECK(fdio(vcpu, KVM_GET_DEBUGREGS, (uintptr_t)&dbg) == -EINTR && bkl_depth == 0,
+    CHECK(r == -EINTR && entries_made == 0 && irq_on && mutex_held(&v->mutex),
+          "a KVM_RUN killed in its wait for a held vCPU returns EINTR");
+    CHECK(fdio(vcpu, KVM_GET_DEBUGREGS, (uintptr_t)&dbg) == -EINTR,
           "a state ioctl killed in its wait for a held vCPU returns EINTR");
     mutex_unlock(&v->mutex);
 }

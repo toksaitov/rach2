@@ -150,18 +150,6 @@ int kirq_enabled(void)
     return 1;
 }
 
-/** No wait lets the big lock go here. */
-int bkl_pause(void)
-{
-    return 0;
-}
-
-/** And none takes it back. */
-void bkl_resume(int depth)
-{
-    (void)depth;
-}
-
 /** klog's ring lock is never held by another here. */
 void arch_relax(void)
 {}

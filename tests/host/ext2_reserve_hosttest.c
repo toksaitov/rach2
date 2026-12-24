@@ -12,7 +12,7 @@
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: rach2/sys/fs/sleeplock.c rach2/sys/fs/ext2xattr.c
  * host-deps: tests/host/compat/spin_none.c tests/host/compat/spinlock_host.c
- * host-deps: tests/host/compat/atomic_host.c tests/host/compat/bkl_held.c
+ * host-deps: tests/host/compat/atomic_host.c
  * host-deps: tests/host/compat/fsize_none.c tests/host/compat/ids_root.c
  * host-deps: tests/host/compat/walkseq_host.c tests/host/compat/buffer_kernel.c
  * host-deps: tests/host/compat/dcache_none.c tests/host/compat/rcu_none.c
@@ -48,8 +48,6 @@ extern void exit(int status);
 extern void free(void *ptr);
 extern void *malloc(unsigned long size);
 extern void *calloc(unsigned long count, unsigned long size);
-extern int bkl_host_free;
-extern int bkl_host_elsewhere;
 
 #define TEST_BLOCKS 64u
 static uint8_t disk[TEST_BLOCKS][4096], saved[TEST_BLOCKS][4096];
@@ -76,8 +74,8 @@ static int table_tracking, table_gets, table_syncs, store_pauses;
 static uint8_t durable_table[4096];
 
 /* A device interrupt attempted at the odd size sequence, deferred until
- * interrupts are restored. An unsafe attempt is counted without spinning
- * forever on the big lock that the modeled reader holds. */
+ * interrupts are restored: the interrupt reads the size, and would spin for
+ * ever on an odd sequence. An unsafe attempt is counted in its place. */
 static int irq_on = 1, size_irq, irq_pending, irq_blocked, irq_readers;
 static uint64_t irq_size;
 
@@ -1464,8 +1462,8 @@ static void admission_rows(void)
     check(volume.writers == 0 && process.file_locks == 0, "and each leaves the mount and the lock");
 }
 
-/** Attempt an interrupt at the first odd store of the armed size writer.
- * A reader holding the big lock cannot finish until that writer resumes. */
+/** Attempt an interrupt at the first odd store of the armed size writer,
+ * whose reader of the size cannot finish until that writer resumes. */
 static unsigned int row_xchg(volatile unsigned int *p, unsigned int value)
 {
     unsigned int old = arch_atomic_xchg(p, value);
@@ -1473,7 +1471,6 @@ static unsigned int row_xchg(volatile unsigned int *p, unsigned int value)
     if (size_irq && p == &file.seq && (value & 1u)) {
         size_irq = 0;
         if (irq_on) {
-            check(!bkl_try_enter(), "the device interrupt waits for the reader's big lock");
             irq_blocked++;
         } else {
             irq_pending = 1;
@@ -1492,7 +1489,7 @@ uint32_t kirq_save(void)
 }
 
 /** Restore the flag and deliver the pending interrupt only after the size
- * sequence is even, when its big-lock holder can finish `node_size`. */
+ * sequence is even, when it can finish `node_size`. */
 void kirq_restore(uint32_t flags)
 {
     irq_on = flags != 0;
@@ -1502,9 +1499,6 @@ void kirq_restore(uint32_t flags)
         if (!(file.seq & 1u)) {
             irq_size = node_size(&file);
             irq_readers++;
-            bkl_host_elsewhere = 0;
-            check(bkl_try_enter(), "the deferred interrupt takes the lock after the reader ends");
-            bkl_exit();
         }
     }
 }
@@ -1550,7 +1544,6 @@ static void inode_size_irq_row(void)
     for (enabled = 0; enabled <= 1; enabled++) {
         reset(56);
         irq_on = enabled;
-        bkl_host_free = bkl_host_elsewhere = 1;
         irq_pending = irq_blocked = irq_readers = 0;
         size_irq = 1;
         ext2_node_lock(&file);
@@ -1563,8 +1556,7 @@ static void inode_size_irq_row(void)
             kirq_restore(1);
         }
         check(irq_readers == 1 && !irq_pending && irq_size == ((uint64_t)1 << 32) + 7,
-              "the big-lock reader finishes with the whole new size before the deferred interrupt");
-        bkl_host_free = bkl_host_elsewhere = 0;
+              "the deferred interrupt reads the whole new size");
     }
 }
 

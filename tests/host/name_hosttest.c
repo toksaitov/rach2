@@ -1,6 +1,6 @@
 /**
  * name_hosttest.c: capture a directory entry and reconstruct its path
- * across changes of names with the big lock released.
+ * across changes of names.
  *
  * host-deps: rach2/sys/fs/name.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
@@ -18,7 +18,7 @@
  * count, is refused with -EAGAIN, nothing kept and every hold given back, so
  * the open's walk goes again, as Linux's walk under RCU retries when
  * `rename_lock` moved (fs/namei.c:2071, 2501); that the count says a change is
- * under way until it ends; that the capture of the walk under the big lock
+ * under way until it ends; that the capture of a full walk
  * (`vfs_name_capture`) is not refused; that a change with a count of its own
  * refuses only the walk that has read that count; and that a type without
  * `hold` and `put` gets no record. Others keep a record in each of more
@@ -415,7 +415,7 @@ int main(int argc, char **argv)
     CHECK(vfs_name_capture_at(&parent, "file", &now, &name) == -EAGAIN && name == 0);
     CHECK(holds == 0 && opens == 0);
 
-    /* The walk under the big lock captures across the change. */
+    /* A full walk captures across the change. */
     CHECK(vfs_name_capture(&parent, "file", &other) == 0 && other != 0);
     CHECK(holds == 1 && opens == 1);
 

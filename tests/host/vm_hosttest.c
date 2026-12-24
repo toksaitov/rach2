@@ -32,10 +32,10 @@
  * there, and a reader of /proc/PID/maps, which must find the regions'
  * bytes unchanged. The other thread takes the regions' lock to read
  * as the fault and the reader do, and a model of the lock makes it wait
- * for a writer, running it when the writer lets go. With the big lock
- * taken out of a change and no regions' lock in its place, the other
- * thread runs between the removal and the insertion, finds the gap, and
- * the row fails. `--regions-only` runs those two rows alone.
+ * for a writer, running it when the writer lets go. With no regions' lock
+ * around a change, the other thread runs between the removal and the
+ * insertion, finds the gap, and the row fails. `--regions-only` runs those
+ * two rows alone.
  *
  * A row removes a mapped file's region through mm/regions.c and checks that
  * the region holds the file while the entries are cleared, and lets it go
@@ -310,9 +310,8 @@ static void reap_rows(void)
 }
 
 /** The list of files waiting for vm_file_reap says when it holds one
- * (`vm_file_dead`), as a fault that runs without the big lock asks before
- * it takes the lock to reap, and a reference taken and put back by the
- * counts' atomic changes leaves the file live. */
+ * (`vm_file_dead`), as a fault asks before it reaps, and a reference taken and
+ * put back by the counts' atomic changes leaves the file live. */
 static void dead_rows(void)
 {
     vm_space_t m = {0};
@@ -760,19 +759,6 @@ void mm_reap(void)
 {
     CHECK(writer != current_proc);
     reaps++;
-}
-
-/** Count the big lock's holds, which a change takes only around its steps
- * that reach what has no lock of its own. */
-void bkl_enter(void)
-{
-    big_lock++;
-}
-
-/** Let the big lock go. */
-void bkl_exit(void)
-{
-    big_lock--;
 }
 
 /** No shortage: the caches never have to give frames back here. */

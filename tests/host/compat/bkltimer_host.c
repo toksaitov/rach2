@@ -55,13 +55,6 @@ void bkl_timer_work(struct bkl_timer *t)
     t->run();
 }
 
-/** Nothing: no test reads the rows of `bkl/tick`. */
-__attribute__((weak)) uint64_t bkl_tick_charge(int part, uint64_t start)
-{
-    (void)part;
-    return start;
-}
-
 /** A cycle count that stands still. */
 __attribute__((weak)) uint64_t arch_cycles(void)
 {

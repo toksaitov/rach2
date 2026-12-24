@@ -393,46 +393,8 @@ uint64_t arch_cycles(void)
     return model_tsc;
 }
 
-/* The big lock's depth and the interrupt flag. KVM_RUN is called without
- * the big lock, as the system call layer calls an unlocked file's
- * operations. */
-static int bkl_depth, irq_on = 1;
-
-/** Take the big lock: one level deeper. */
-void bkl_enter(void)
-{
-    bkl_depth++;
-}
-
-/** Give back one level of the big lock. */
-void bkl_exit(void)
-{
-    bkl_depth--;
-}
-
-/** Whether this thread holds the big lock. */
-int bkl_held(void)
-{
-    return bkl_depth > 0;
-}
-
-/** Let go of the big lock at any depth, as KVM_RUN does with a hold the
- * system call's entry took: the depth. */
-int bkl_drop(void)
-{
-    int depth = bkl_depth;
-
-    CHECK(!irq_on, "the big lock is let go with interrupts off");
-    bkl_depth = 0;
-    return depth;
-}
-
-/** Take the big lock back at `depth`. */
-void bkl_take(int depth)
-{
-    CHECK(!irq_on && bkl_depth == 0, "the big lock is taken back with interrupts off, once");
-    bkl_depth = depth;
-}
+/* The interrupt flag. */
+static int irq_on = 1;
 
 /** Nothing waits on this processor's requests in a test of one thread. */
 void smp_service(void)
@@ -2040,7 +2002,7 @@ static int m_run(struct kvm_regs *regs, uint64_t *cr2, int launched)
 
     (void)regs;
     (void)cr2;
-    CHECK(!irq_on && bkl_depth == 0, "the guest runs with interrupts off and no big lock held");
+    CHECK(!irq_on, "the guest runs with interrupts off");
     model_tsc += tsc_steps ? 1000u : 0u;
     if (!m.on) {
         return not_on();
@@ -2522,7 +2484,7 @@ static int32_t run(int fd)
     CHECK(!m.fpu_held && m.fpu_loads == m.fpu_stores && m.xcr0 == HOST_XCR0_MODEL,
           "KVM_RUN ends with the host's FPU and XCR0 back");
     CHECK(m.script_at == m.script_len, "every run the script gives is entered");
-    CHECK(irq_on && bkl_depth == 0, "KVM_RUN ends with interrupts on and no big lock held");
+    CHECK(irq_on, "KVM_RUN ends with interrupts on");
     if (m.why && m.launches + m.resumes > runs && run_of(fd)->exit_reason != KVM_EXIT_FAIL_ENTRY) {
         printf("kvm-vmx-hosttest: entry check: %s\n", m.why);
     }
@@ -3859,7 +3821,6 @@ static void vpid_panic_rows(int vm, int first)
           "a panic in the run clears every VMCS active there, turns VMX off and puts CR4 back");
     /* The panic left the host's state and FPU with the guest's. */
     irq_on = 1;
-    bkl_depth = 0;
     v->mode = KVM_MODE_OUTSIDE;
     mutex_init(&v->mutex, "kvm_vcpu"); /* the run's hold, left by the jump */
     current_proc->sched_out = NULL;

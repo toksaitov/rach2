@@ -631,40 +631,6 @@ void smp_kernel_flush(uintptr_t start, uintptr_t end)
     kernel_changes++;
 }
 
-/** 1: the test runs as the kernel, under the big lock. */
-int bkl_held(void)
-{
-    return 1;
-}
-
-/** Nothing: there is no big lock. */
-void bkl_enter(void)
-{}
-
-/** Nothing: there is no big lock. */
-void bkl_exit(void)
-{}
-
-/** 0: there is no big lock to let go. */
-int bkl_pause(void)
-{
-    return 0;
-}
-
-/** Nothing: `bkl_pause` lets nothing go. */
-void bkl_resume(int depth)
-{
-    (void)depth;
-}
-
-/** No hold of the big lock is measured here, so no scope is named. */
-const char *bkl_mem_scope(int kind, const char *site)
-{
-    (void)kind;
-    (void)site;
-    return NULL;
-}
-
 /** Nothing: the test has no interrupt flag. */
 void arch_irq_enable(void)
 {}
@@ -1604,16 +1570,6 @@ uint32_t fpu_pkru(void)
 void sched_give_way(void)
 {
     give_ways++;
-}
-
-/** Nothing: no other thread waits for the big lock. */
-void bkl_mem_break(void)
-{}
-
-/** No hold of the big lock is timed, so no walk lets it go for time. */
-uint32_t bkl_hold_us(void)
-{
-    return 0;
 }
 
 /**

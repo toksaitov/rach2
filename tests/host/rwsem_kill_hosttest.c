@@ -4,7 +4,6 @@
  * rach2/sys/proc/mutex.c makes it.
  *
  * host-deps: tests/host/compat/kirq_on.c
- * host-deps: tests/host/compat/bkl_held.c
  * host-cflags: -DRACH2_HOST_CPU
  *
  * The test includes mutex.c and wait_queue.c whole, the latter under

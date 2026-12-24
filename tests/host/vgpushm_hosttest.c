@@ -6,7 +6,6 @@
  * host-deps: rach2/sys/virtio/virtqueue.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/spinlock_host.c
- * host-deps: tests/host/compat/bkl_none.c
  *
  * The region is a static arena of REGION_PAGES pages whose frames are
  * made-up addresses in an order of their own, so that the transport's
@@ -129,11 +128,20 @@ static void model_serve(void)
     }
 }
 
+/* What a row has another thread do at the device's next look, or NULL. */
+static void (*step_hook)(void);
+
 /** One look at the driver's block, as the device's loop makes it. */
 static void model_step(void)
 {
+    void (*hook)(void) = step_hook;
     struct vgs_layout l;
     int err;
+
+    step_hook = NULL;
+    if (hook) {
+        hook();
+    }
 
     if (m.silent || vgs_snap_driver(region, &m.drv) != VGS_OK || m.drv.epoch == 0) {
         return;
@@ -393,7 +401,7 @@ static void fragmented_backing(void)
     }
     k_memset(heap, 0xa5, vs->heap_pages * VGS_PAGE);
     for (i = 0; i < vs->heap_pages; i += 2) {
-        virtio_dma_free(&vs->vdev, heap + i * VGS_PAGE, VGS_PAGE);
+        heap_give(vs, i, 1); /* a hole: a use of the window ends with its whole run */
     }
     k_memset(&sh, 0, sizeof(sh));
     sh.size = (free_pages + 1u) * VGS_PAGE;
@@ -443,7 +451,7 @@ static void partial_backing(void)
     }
     for (i = 0; i < 11; i++) {
         if (i % 4u != 3) {
-            virtio_dma_free(&vs->vdev, heap + i * VGS_PAGE, VGS_PAGE);
+            heap_give(vs, i, 1);
         }
     }
     k_memset(&sh, 0, sizeof(sh));
@@ -574,8 +582,10 @@ static void bell_reaps(void)
     (void)vshm_reap(vs, 1);
     check(done_calls == calls + 1, "bell: no reap once the interrupts are released");
     vshm_serve(vs, 0);
-    check(done_calls == calls + 2, "bell: the thread's pass answers it");
+    check(done_calls == calls + 1, "bell: nor by the thread's pass");
     vs_irq_start(&vs->vdev);
+    vshm_serve(vs, 0);
+    check(done_calls == calls + 2, "bell: its pass answers it once they are on again");
     vshm_irq_rang = 0;
     (void)vshm_take_rang();
     virtio_dma_free(&vs->vdev, cmd, 4096);
@@ -649,21 +659,34 @@ static void detach_while_held(struct vshm *old, uint32_t page)
           "held: a third region leaves the backing's frames out of its heap");
 }
 
-/** A backing and a command's page held through the detach, as an exported
- * buffer's backing is through a reset: the record keeps its heap's tables,
- * a region attached again over the same frames leaves the held pages out of
- * its heap, which the attach's `vshm_take_region` does, and a detach of
- * that region clears those marks from its heap, so that its record is not
- * kept for them; a third attach leaves them out again, and each page's
- * release gives it back to that heap, the last freeing the detached
- * record's tables. */
+/* The command's page of `held_through_detach` and its record, and whether
+ * the detach had begun and kept the region when the page was given back. */
+static void *held_cmd;
+static struct vshm *held_vs;
+static int held_waited;
+
+/** The thread that was writing the command finds its device lost and frees
+ * the command's page. */
+static void held_cmd_free(void)
+{
+    held_waited = held_vs->closing && held_vs->attached && held_vs->base != NULL;
+    virtio_dma_free(&held_vs->vdev, held_cmd, VGS_PAGE);
+}
+
+/** A detach waits for a command's page to be given back, and a backing is
+ * held through it, as an exported buffer's backing is through a reset: the
+ * record keeps its heap's tables, a region attached again over the same
+ * frames leaves the held pages out of its heap, which the attach's
+ * `vshm_take_region` does, and a detach of that region clears those marks
+ * from its heap, so that its record is not kept for them; a third attach
+ * leaves them out again, and the backing's release gives them back to that
+ * heap and frees the detached record's tables. */
 static void held_through_detach(void)
 {
     struct vshm *old;
     struct shmem sh;
     uint64_t addr;
-    uint32_t page, cmd_page, u0;
-    void *cmd;
+    uint32_t page, u0;
 
     attach();
     old = vs;
@@ -672,29 +695,26 @@ static void held_through_detach(void)
     check(virtio_backing_fill(&old->vdev, &sh, sh.size) == 0 && old->heap_used == 2,
           "held: a backing of two pages");
     page = vshm_page_of(old, sh_frames[0]);
-    cmd = virtio_dma_alloc(&old->vdev, VGS_PAGE, &addr);
-    cmd_page = (uint32_t)(addr / VGS_PAGE);
-    check(cmd != NULL && old->heap_used == 3, "held: and a command's page");
+    held_vs = old;
+    held_cmd = virtio_dma_alloc(&old->vdev, VGS_PAGE, &addr);
+    check(held_cmd != NULL && old->heap_used == 3, "held: and a command's page");
     old->refs++; /* the driver's bind */
     old->stop = 1 + (int)VGS_DETACH_ORDERLY;
     vshm_cur = old;
     u0 = unrefs;
+    step_hook = held_cmd_free;
     vshm_finish(old);
-    check(old->gone && vshm_kept == old && !old->attached && old->heap_used == 3 &&
+    check(held_waited, "held: the detach waits for the command's page");
+    check(old->gone && vshm_kept == old && !old->attached && old->heap_used == 2 &&
               old->heap_map != NULL && old->rev != NULL && old->frames != NULL,
           "held: the detached record keeps its heap's tables");
     attach();
     vshm_cur = vs;
-    check(vs->heap_used == 3 && heap_bit(vs, page - heap_page(vs, 0)) &&
-              heap_bit(vs, page + 1u - heap_page(vs, 0)) &&
-              heap_bit(vs, cmd_page - heap_page(vs, 0)),
+    check(vs->heap_used == 2 && heap_bit(vs, page - heap_page(vs, 0)) &&
+              heap_bit(vs, page + 1u - heap_page(vs, 0)),
           "held: the same frames left out of the new heap");
     check(virtio_dma_alloc(&vs->vdev, vs->heap_pages * VGS_PAGE, &addr) == NULL,
           "held: the new heap is not whole");
-    virtio_dma_free(&old->vdev, cmd, VGS_PAGE);
-    check(vs->heap_used == 2 && old->heap_used == 2 && old->gone &&
-              !heap_bit(vs, cmd_page - heap_page(vs, 0)),
-          "held: the command's page given back to both heaps after the detach");
     detach_while_held(old, page);
     virtio_backing_release(&old->vdev, &sh);
     shmem_free(&sh);

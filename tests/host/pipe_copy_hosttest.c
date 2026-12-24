@@ -2,21 +2,19 @@
  * Host test of pipe transfers in which another pipe operation runs while a
  * user page is resolved.
  *
- * host-deps:
  * host-deps: tests/host/compat/fd_flat.c tests/host/compat/spin_none.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
  *
  * Pipe, ring and checked-copy code are the kernel's. User addresses refer to
- * model pages; the resolver starts a peer operation before returning a
- * missing or copy-on-write page. A peer that would take the pipe's lock while
- * the caller holds it waits, and runs when the caller gives the lock back, as
- * a thread that waits for Linux's `pipe->mutex`; a close takes it too, as
- * Linux's `pipe_release`. Waits, signals and wakeups are recorded
- * substitutes; a wakeup keeps the kinds of change it names, so a read must
- * wake the writers for room alone, a write the readers for data alone,
- * whether the ring had data before it or not, and a close the other end for
- * a hangup. The calls run without the big lock and never take it; they post
- * SIGPIPE and ask `signal_pending` with the pipes' locks given back.
+ * model pages; the resolver starts a peer operation before returning a missing
+ * or copy-on-write page. A peer that would take the pipe's lock while the
+ * caller holds it waits, and runs when the caller gives the lock back, as a
+ * thread that waits for Linux's `pipe->mutex`; a close takes it too, as Linux's
+ * `pipe_release`. Waits, signals and wakeups are recorded substitutes; a wakeup
+ * keeps the kinds of change it names, so a read must wake the writers for room
+ * alone, a write the readers for data alone, whether the ring had data before
+ * it or not, and a close the other end for a hangup. The calls post SIGPIPE and
+ * ask `signal_pending` with the pipes' locks given back.
  */
 #include "ipc/pipe.c"
 #include "ipc/pipe_ring.c"
@@ -62,8 +60,6 @@ static int thread_now = 1;
 /* A peer that waits for the pipe's lock, and the waits for it so far. */
 static void (*lock_waiter)(void);
 static int lock_waits;
-/* The model's takes of the big lock, which the calls run without. */
-static int bkl_depth, bkl_takes;
 static struct cred writing_cred;
 static process_t writing_thread = {.cred = &writing_cred};
 /* Its address space, which the copies ask for and never read. */
@@ -483,7 +479,6 @@ void signal_post_thread(process_t *proc, int signo, const struct k_siginfo *info
 {
     CHECK(proc == current_proc && signo == SIGPIPE && info->code == SI_USER,
           "writer posts sigpipe");
-    CHECK(bkl_takes == 0, "sigpipe is posted without the big lock");
     CHECK(ring.lock.depth == 0 && out_ring.lock.depth == 0,
           "sigpipe is posted with the pipes' locks given back");
     signals++;
@@ -599,7 +594,6 @@ static void setup(uint32_t head)
     thread_now = 1;
     lock_waiter = NULL;
     lock_waits = 0;
-    bkl_depth = bkl_takes = 0;
     interrupts = ignored = pending_asks = 0;
     resizing = poll_on_wake = 0;
     woken_poll = -1;
@@ -995,7 +989,7 @@ static void link_ends(void)
 
 /**
  * A blocking read or write whose sleep the signal-work flag ends asks
- * `signal_pending` once, with the pipe's lock given back and no big lock: a
+ * `signal_pending` once, with the pipe's lock given back: a
  * signal that ends the wait makes the call -EINTR, and an ignored one sends it
  * back to sleep, where a peer's write or read ends the wait with bytes or room.
  */
@@ -1006,8 +1000,7 @@ static void interrupted_waits(void)
     setup(0);
     read_ofd.status_flags = 0;
     CHECK(pipe_read(&reader, user_at(0), 1) == -EINTR, "a read whose wait a signal ends is eintr");
-    CHECK(waits == 1 && pending_asks == 1 && bkl_takes == 0,
-          "an interrupted read asks signal_pending once and takes no big lock");
+    CHECK(waits == 1 && pending_asks == 1, "an interrupted read asks signal_pending once");
 
     setup(0);
     read_ofd.status_flags = 0;
@@ -1016,7 +1009,7 @@ static void interrupted_waits(void)
     wait_action = peer_write;
     CHECK(pipe_read(&reader, user_at(0), 8) == 2,
           "a read whose wait an ignored signal ends sleeps again");
-    CHECK(waits == 2 && pending_asks == 1 && peer_result == 2 && bkl_takes == 0,
+    CHECK(waits == 2 && pending_asks == 1 && peer_result == 2,
           "a read asks signal_pending once for the ignored signal and reads the peer's bytes");
 
     setup(0);
@@ -1028,7 +1021,7 @@ static void interrupted_waits(void)
     wait_action = peer_read;
     CHECK(pipe_write(&writer, user_at(0), 3) == 3,
           "a write whose wait an ignored signal ends sleeps again");
-    CHECK(waits == 2 && pending_asks == 1 && peer_result == PIPE_BUF_SIZE && bkl_takes == 0,
+    CHECK(waits == 2 && pending_asks == 1 && peer_result == PIPE_BUF_SIZE,
           "a write asks signal_pending once for the ignored signal and takes the room a peer's "
           "read gives");
 }
@@ -1057,26 +1050,6 @@ static void grown_room(void)
               pipe_available(&ring) == PIPE_BUF_SIZE,
           "a growth keeps the bytes in the new ring");
     resizing = poll_on_wake = 0;
-}
-
-/** Whether the model's thread holds the big lock. */
-int bkl_held(void)
-{
-    return bkl_depth > 0;
-}
-
-/** Take the big lock, which no call holds when it starts. */
-void bkl_enter(void)
-{
-    bkl_depth++;
-    bkl_takes++;
-}
-
-/** Give the big lock back. */
-void bkl_exit(void)
-{
-    CHECK(bkl_depth > 0, "the big lock is given back by its holder");
-    bkl_depth--;
 }
 
 /** Run every case; 0 when each passes, 1 otherwise. */

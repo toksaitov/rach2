@@ -169,18 +169,6 @@ void kirq_restore(uint32_t flags)
     (void)flags;
 }
 
-/** There is no big lock in the heap model. */
-int bkl_drop(void)
-{
-    return 0;
-}
-
-/** Nothing to take again. */
-void bkl_take(int depth)
-{
-    (void)depth;
-}
-
 /* The records logged. */
 static unsigned klogs;
 

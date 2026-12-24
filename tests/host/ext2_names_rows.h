@@ -1,14 +1,13 @@
 /*
- * ext2_names_rows.h: the rows of ext2's operations on names without the big
- * lock, included by ext2_hosttest.c: two processes create, unlink, rename
- * and remove names in the same directories at once, and the entries, the
- * link counts, the free counts and e2fsck must agree after.
+ * ext2_names_rows.h: the rows of ext2's operations on names, included by
+ * ext2_hosttest.c: two processes create, unlink, rename and remove names in
+ * the same directories at once, and the entries, the link counts, the free
+ * counts and e2fsck must agree after.
  *
- * The operations run as callers without the big lock (`bkl_host_free`) and
- * take none; before each take of the node table's lock, where another
- * processor could have come first, and at each disk request, where the
- * kernel sleeps, the other process is given the turn (`host_spin_hook`,
- * `read_pause`, `write_pause`). Between those points an operation reads and
+ * Before each take of the node table's lock, where another processor could
+ * have come first, and at each disk request, where the kernel sleeps, the
+ * other process is given the turn (`host_spin_hook`, `read_pause`,
+ * `write_pause`). Between those points an operation reads and
  * writes its directory under the directory's lock alone, which the rows take
  * as the VFS does (`held_ops`): without that lock the second process would
  * add or remove an entry in the block the first is changing, between its scan
@@ -19,21 +18,9 @@
 #ifndef EXT2_NAMES_ROWS_H_
 #define EXT2_NAMES_ROWS_H_
 
-/* compat/bkl_held.c and compat/spinlock_host.c. */
-extern int *(*bkl_host_depth_of)(void);
-extern int bkl_host_takes;
+/* compat/spinlock_host.c. */
 extern void (*host_spin_hook)(struct spinlock *lock);
 extern int host_spin_held;
-
-/* Each process's depth of the big lock, since a turn may pass inside a
- * hold: the put of a removed file others hold takes it (`ext2_put`). */
-static int names_depth[2];
-
-/** The depth of the big lock of the process that runs. */
-static int *names_depth_of(void)
-{
-    return &names_depth[current_proc == &proc_b];
-}
 
 /* The names each process of the first row makes or removes. */
 #define NAMES_EACH 40
@@ -66,7 +53,7 @@ static int names_at_table(const struct spinlock *lock)
     return lock == &ext2_em_of(&mnt)->table_lock && host_spin_held == 0;
 }
 
-/** The hook of `names_free`: the turn to the other process before a take of
+/** The hook of `names_begin`: the turn to the other process before a take of
  * the node table's lock. */
 static void names_turn_at(struct spinlock *lock)
 {
@@ -75,29 +62,21 @@ static void names_turn_at(struct spinlock *lock)
     }
 }
 
-/** Run the operations from here on as callers without the big lock, the
- * processes taking turns before each take of the node table's lock and at
- * each disk request, where the kernel sleeps; `gate` as `names_gate`. */
-static void names_free(const struct sleep_lock *gate)
+/** Have the processes take turns from here on before each take of the node
+ * table's lock and at each disk request, where the kernel sleeps; `gate` as
+ * `names_gate`. */
+static void names_begin(const struct sleep_lock *gate)
 {
     names_gate = gate;
     names_turns = 0;
-    names_depth[0] = names_depth[1] = 0;
-    bkl_host_depth_of = names_depth_of;
-    bkl_host_takes = 0;
     host_spin_hook = names_turn_at;
     read_pause = names_turn;
     write_pause = names_turn;
-    bkl_host_free = 1;
 }
 
-/** Give the big lock back to the rows' callers, who hold it. */
-static void names_held(void)
+/** End the turns `names_begin` began. */
+static void names_end(void)
 {
-    check(names_depth[0] == 0 && names_depth[1] == 0,
-          "each process gives back every take of the big lock it made");
-    bkl_host_free = 0;
-    bkl_host_depth_of = 0;
     host_spin_hook = 0;
     read_pause = 0;
     write_pause = 0;
@@ -206,12 +185,11 @@ static void names_unlink_all(void)
 }
 
 /**
- * Two processes in one directory: A creates NAMES_EACH names while B
- * unlinks NAMES_EACH others, each giving the other the turn at every
- * point of `names_free`. Every create and unlink succeeds, none takes the
- * big lock, the made names are there with one link each and the removed ones
- * are gone, the directory keeps two links, the free inodes are as before, and
- * e2fsck finds the volume clean.
+ * Two processes in one directory: A creates NAMES_EACH names while B unlinks
+ * NAMES_EACH others, each giving the other the turn at every point of
+ * `names_begin`. Every create and unlink succeeds, the made names are there
+ * with one link each and the removed ones are gone, the directory keeps two
+ * links, the free inodes are as before, and e2fsck finds the volume clean.
  */
 static void names_create_unlink_row(void)
 {
@@ -234,7 +212,7 @@ static void names_create_unlink_row(void)
     check(made, "forty names to remove are made in one directory");
     free_before = lock_free_inodes();
     names_b_dir = d;
-    names_free(0);
+    names_begin(0);
     start_turns(names_unlink_all);
     for (i = 0; i < NAMES_EACH; i++) {
         void *n = make_file(d, names_name(name, 'c', i), &rc);
@@ -247,10 +225,9 @@ static void names_create_unlink_row(void)
         }
     }
     finish_turns();
-    names_held();
+    names_end();
     check(first == 0 && names_b_rc[0] == 0 && names_turns > 2 * NAMES_EACH,
           "forty creates and forty unlinks in one directory take turns and all succeed");
-    check(bkl_host_takes == 0, "and take no big lock");
     for (i = 0; i < NAMES_EACH; i++) {
         kept = kept && names_has(d, names_name(name, 'c', i), 1);
         gone = gone && names_gone(d, names_name(name, 'u', i));
@@ -336,14 +313,13 @@ static void names_rename_row(void)
     check(made, "and each a dozen files to move");
     names_b_dir = left;
     names_b_other = right;
-    names_free(0);
+    names_begin(0);
     start_turns(names_rename_back);
     rc = names_cross(left, right, "a", 'p', 'm');
     finish_turns();
-    names_held();
+    names_end();
     check(rc == 0 && names_b_rc[0] == 0 && names_turns > 0,
           "renames between two directories in both directions take turns and all succeed");
-    check(bkl_host_takes == 0, "and take no big lock");
     for (i = 0; i < NAMES_MOVES; i++) {
         moved = moved && names_has(right, names_name(name, 'p', i), 1) && names_gone(left, name) &&
                 names_has(left, names_name(name, 'q', i), 1) && names_gone(right, name) &&
@@ -429,7 +405,7 @@ static void names_over_row(void)
     }
     check(made, "each directory has a dozen files");
     names_b_other = right;
-    names_free(0);
+    names_begin(0);
     start_turns(names_remove_reuse);
     for (i = 0; i < NAMES_MOVES; i++) {
         char to[4];
@@ -438,7 +414,7 @@ static void names_over_row(void)
         rc = rc ? rc : got;
     }
     finish_turns();
-    names_held();
+    names_end();
     check(rc == 0 && names_b_rc[0] == 0 && names_turns > 0,
           "renames over names another process removes and reuses take turns and all succeed");
     for (i = 0; i < NAMES_MOVES; i++) {
@@ -486,11 +462,11 @@ static void names_rmdir_one(int rmdir_first)
         return;
     }
     names_b_other = s;
-    names_free(rmdir_first ? &((struct ext2_node *)s)->lock : 0);
+    names_begin(rmdir_first ? &((struct ext2_node *)s)->lock : 0);
     start_turns(names_create_inside);
     rc = OPS->rmdir(&mnt, p, "sub");
     finish_turns();
-    names_held();
+    names_end();
     if (rmdir_first) {
         check(
             rc == 0 && names_b_rc[0] == -ENOENT,
@@ -666,11 +642,9 @@ static void names_lookup_reuse_row(void)
     if (ok) {
         names_b_dir = d;
         names_b_rc[0] = -1;
-        bkl_host_free = 1;
         host_spin_hook = names_lookup_reuse;
         rc = OPS->lookup(&mnt, d, "b", &found);
         host_spin_hook = 0;
-        bkl_host_free = 0;
         check(names_b_rc[0] == 0 && rc == -ENOENT && !found,
               "a lookup retries after its offset is reused, and the removed name is ENOENT");
         check(!(mnt.flags & VFS_MS_RDONLY) && !mnt.write_error,
@@ -738,11 +712,9 @@ static void names_lookup_churn_row(void)
         names_b_dir = d;
         names_b_rc[0] = 0;
         names_churns = 0;
-        bkl_host_free = 1;
         host_spin_hook = names_lookup_churn;
         rc = OPS->lookup(&mnt, d, "c", &found);
         host_spin_hook = 0;
-        bkl_host_free = 0;
         check(rc == 0 && found == c && names_b_rc[0] == 0,
               "a lookup finds its name while another name changes on every round");
         check(names_churns > 0 && names_churns < NAMES_CHURN_MAX,
@@ -757,7 +729,7 @@ static void names_lookup_churn_row(void)
     names_end_volume(d, 0, "e2fsck finds the volume of the lookup under changes clean");
 }
 
-/** The rows of operations on names without the big lock. */
+/** The rows of operations on names. */
 static void names_rows(void)
 {
     names_create_unlink_row();

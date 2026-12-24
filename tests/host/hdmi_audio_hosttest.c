@@ -1150,12 +1150,6 @@ uint64_t arch_cycles(void)
     return 0;
 }
 
-uint64_t bkl_tick_charge(int part, uint64_t start)
-{
-    (void)part;
-    return start;
-}
-
 uint8_t pci_read_config8(uint8_t bus, uint8_t device, uint8_t function, uint8_t offset)
 {
     (void)bus;

@@ -139,7 +139,7 @@ static void *status_rounds(void *arg)
 }
 
 /**
- * F_SETFL runs without the big lock beside FIONBIO and mq_setattr, so each
+ * F_SETFL runs beside FIONBIO and mq_setattr on other processors, so each
  * change of a description's status flags is one atomic step
  * (`fd_ofd_status_set`): two threads that change one bit each of one
  * description lose none of their changes, which two plain stores would.
@@ -437,25 +437,6 @@ int inotify_desc_wanted(const struct open_file *ofd, uint32_t mask)
 {
     return ofd->vmnt && vfs_mount_base(ofd->vmnt)->inotify_watched != 0 &&
            (watches_want & mask) != 0;
-}
-
-/* The times the big lock was taken. */
-static int big_takes;
-
-/** Take the big lock, which one thread need not wait for: count it. */
-void bkl_enter(void)
-{
-    big_takes++;
-}
-
-/** Release the big lock. */
-void bkl_exit(void)
-{}
-
-/** Whether this processor holds the big lock: never, as the rows read it. */
-int bkl_held(void)
-{
-    return 0;
 }
 
 /** End the test with a failure: no row reaches a panic. */
@@ -1800,8 +1781,8 @@ static void allocation_errors(void)
 }
 
 /**
- * The last end of a description on a type that ends one without the big lock
- * never takes it, and tells inotify of the close only when a watch may want it:
+ * The last end of a description tells inotify of the close only when a watch
+ * may want it:
  * not for a watch on another file system, as Linux's fsnotify_sb_has_watchers
  * asks of the file's super block (include/linux/fsnotify.h:34-37, 81), nor for
  * one on its own that asks for other events, the close of a writer among them.
@@ -1812,7 +1793,7 @@ static void description_watch(void)
     struct open_file *a = fd_ofd_new();
     struct open_file *b = fd_ofd_new();
     struct open_file *c = fd_ofd_new();
-    int takes, told;
+    int told;
 
     check(a && b && c, "three descriptions");
     if (!a || !b || !c) {
@@ -1827,7 +1808,6 @@ static void description_watch(void)
     b->watch_flags = OFD_WATCH_OPEN;
     c->vmnt = &watched;
     c->watch_flags = OFD_WATCH_OPEN | OFD_WATCH_WRITE;
-    takes = big_takes;
     told = closes_told;
     watches_want = IN_CLOSE_WRITE | IN_CLOSE_NOWRITE;
     fd_ofd_unref(a);
@@ -1838,7 +1818,6 @@ static void description_watch(void)
     check(closes_told == told, "nor one no watch asks the close of");
     fd_ofd_unref(c);
     check(closes_told == told + 1, "and one whose close a watch may want is");
-    check(big_takes == takes, "all three without the big lock");
     watches_want = 0;
     check(allocations_held() == 0, "and all three are freed");
 }

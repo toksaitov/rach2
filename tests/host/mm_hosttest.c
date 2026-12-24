@@ -229,40 +229,6 @@ void up_write(struct rwsem *s)
     rw_ups++;
 }
 
-/* Whether the row runs without the big lock, and the depth it is then held
- * to. */
-static int bkl_free, bkl_deep;
-
-/** The test is the one thread, under the big lock but in `reap_rows`. */
-int bkl_held(void)
-{
-    return !bkl_free || bkl_deep > 0;
-}
-
-/** Count a take of the big lock. */
-void bkl_enter(void)
-{
-    bkl_deep++;
-}
-
-/** Count the big lock's give. */
-void bkl_exit(void)
-{
-    bkl_deep--;
-}
-
-/** 0: the test runs under the big lock throughout. */
-int bkl_pause(void)
-{
-    return 0;
-}
-
-/** Nothing: `bkl_pause` lets nothing go. */
-void bkl_resume(int depth)
-{
-    (void)depth;
-}
-
 /** Nothing: kmmput does not run here. */
 void arch_irq_enable(void)
 {}
@@ -683,42 +649,35 @@ static void lock_holds(void)
     rows++;
 }
 
-/* The files `reap_rows` released, and those released with the big lock
- * held. */
-static int released, released_big;
+/* The files `reap_rows` released. */
+static int released;
 
-/** Count the release of a file and the big lock at it. */
+/** Count the release of a file. */
 static void count_release(struct vm_file *f)
 {
     (void)f;
     released++;
-    released_big += bkl_held() != 0;
 }
 
-/** A file is released under the big lock unless its release needs none
- * (`ends_unlocked`), and one whose last reference a caller that may not
- * sleep dropped is left to kmmput. */
+/** A file is released by the thread that drops its last reference, and one
+ * whose last reference a caller that may not sleep dropped is left to
+ * kmmput. */
 static void reap_rows(void)
 {
-    struct vm_file with, without;
+    struct vm_file one, two;
     int before = wakes;
 
-    k_memset(&with, 0, sizeof(with));
-    k_memset(&without, 0, sizeof(without));
-    with.refs = without.refs = 1;
-    with.release = without.release = count_release;
-    without.ends_unlocked = 1;
-    bkl_free = 1;
-    vm_file_put(&without);
+    k_memset(&one, 0, sizeof(one));
+    k_memset(&two, 0, sizeof(two));
+    one.refs = two.refs = 1;
+    one.release = two.release = count_release;
+    vm_file_put(&one);
     mm_reap();
-    CHECK(released == 1 && released_big == 0,
-          "a file whose release needs no big lock is released without it");
-    mm_file_put_async(&with);
+    CHECK(released == 1, "the last put of a file releases it");
+    mm_file_put_async(&two);
     CHECK(released == 1 && wakes == before + 1, "a last put that may not sleep wakes kmmput");
     mm_reap();
-    CHECK(released == 2 && released_big == 1 && !bkl_held(),
-          "and any other file is released under the big lock, given back after");
-    bkl_free = 0;
+    CHECK(released == 2, "which releases the file");
     rows++;
 }
 

@@ -173,27 +173,6 @@ int file_poll_unlocked(const fd_entry_t *e)
     return e && e->ops && e->ops->poll && (e->ops->flags & FILE_OPS_POLL_UNLOCKED);
 }
 
-/* The depth of the model's big lock, which a scan takes and gives back. */
-static int bkl_depth;
-
-/** Take the big lock, one level deeper. */
-void bkl_enter(void)
-{
-    bkl_depth++;
-}
-
-/** Give back one level of the big lock. */
-void bkl_exit(void)
-{
-    bkl_depth--;
-}
-
-/** Whether the model's big lock is held. */
-int bkl_held(void)
-{
-    return bkl_depth > 0;
-}
-
 /** One look at `ready`, since a wait here ends at once: 1 when it holds,
  * else 0, the deadline's. */
 int poll_wait_queue(struct wait_queue *wq, int (*ready)(void *ctx), void *ctx,

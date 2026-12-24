@@ -11,7 +11,7 @@ extern int printf(const char *format, ...);
 struct percpu cpu_table[NR_CPUS];
 static process_t proc;
 static struct mm space;
-static int bad, entered, pushed, left, fault, clocked, counted;
+static int bad, entered, left, fault, clocked, counted;
 
 /* Image labels stand in for the linked assembler; this test builds no image. */
 const char vdso32_text_start[1] = {0};
@@ -65,16 +65,7 @@ uint32_t vdso_elf_hash(const char *name)
 /* The cycle account (sched.c), off by default; the test runs both ways. */
 int sched_cycle_account;
 
-/** Account for the frame record a failed copy pushes for the return. */
-void bkl_frame_push(int locked)
-{
-    if (locked) {
-        bad++;
-    }
-    pushed++;
-}
-
-/** The copy comes before the call's entry, with no lock taken. */
+/** The copy comes before the call's entry. */
 int copy_from_user(void *dst, const void __user *src, size_t size)
 {
     uint32_t ebp = 0x12345678u;
@@ -128,7 +119,7 @@ void smp_call_end(uint32_t nr, int compat, int ioctl, uint64_t start)
 void isr_leave(isr_params_t *p)
 {
     (void)p;
-    if (entered + pushed != 1) {
+    if (entered + counted == 0 || left) {
         bad++;
     }
     left++;
@@ -156,13 +147,12 @@ int main(void)
                 p.rsp = entry ? 0 : 0x40001000u;
                 p.rbp = entry ? 0x40001000u : 0;
                 entered = 0;
-                pushed = 0;
                 left = 0;
                 clocked = 0;
                 counted = 0;
                 cpu_table[0].entry_cycles = 0;
                 ia32_fast_syscall(&p, entry);
-                if (left != 1 || entered != !fault || pushed != fault || counted != 1 ||
+                if (left != 1 || entered != !fault || counted != 1 ||
                     clocked != sched_cycle_account || p.rsp != 0x40001000u ||
                     cpu_table[0].entry_cycles != (sched_cycle_account ? 1000u : 0u) ||
                     (fault && ((int64_t)p.rax != -EFAULT || proc.orig_nr != 192))) {

@@ -1128,7 +1128,7 @@ static void userptr_pages(void)
     CHECK(!obj->vmas && gtt_clear(start) && user_pins == 0 && !obj->frames,
           "userptr: an unmap undoes the binding and lets the 16 frames go");
     CHECK(clears > 0 && clears_yielding == 0,
-          "userptr: the notifier's clear gives no way, since its caller holds the big lock");
+          "userptr: the notifier's clear gives no way, as its callback must not");
     CHECK(pin_whole(obj, 0, &v) == 0 && user_pins == 16 && maps_user(obj, v),
           "userptr: used again, pinned and bound again");
 

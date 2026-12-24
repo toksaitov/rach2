@@ -244,17 +244,6 @@ void wait_queue_init(wait_queue_t *wq)
     (void)wq;
 }
 
-int bkl_held(void)
-{
-    return 1;
-}
-
-void bkl_enter(void)
-{}
-
-void bkl_exit(void)
-{}
-
 /** A signal the row raised is pending. */
 int signal_pending(void)
 {

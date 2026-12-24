@@ -782,7 +782,7 @@ static void raw_modes(void)
     CHECK(ninput == 0, "K_OFF sends nothing");
     kd_key_event(30, KD_KEY_RELEASE);
     CHECK(kd_key_off(42, KD_KEY_PRESS) && kd_holders[42] == 1 && ninput == 0,
-          "in K_OFF a key is counted without the big lock");
+          "in K_OFF a key is counted and sends nothing");
     flushed_in = -1;
     mode(K_XLATE);
     CHECK(flushed_in == K_OFF, "a change of the mode has the waiting keys taken in the old one");

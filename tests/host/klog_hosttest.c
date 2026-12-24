@@ -294,20 +294,7 @@ int kirq_enabled(void)
     return 0;
 }
 
-static unsigned pauses, resumes, delays;
-
-/** Count the times a waiter lets the big lock go. */
-int bkl_pause(void)
-{
-    pauses++;
-    return 1;
-}
-
-/** Count the times it takes the lock back. */
-void bkl_resume(int depth)
-{
-    resumes += depth == 1;
-}
+static unsigned delays;
 
 /** No other processor asks for anything here. */
 void smp_service(void)
@@ -484,7 +471,7 @@ static void reset(void)
     defer_head = defer_tail = defer_lost = 0;
     defer_skip = 0;
     klog_owner = klog_users = 0;
-    pauses = resumes = delays = 0;
+    delays = 0;
     ring_lock = 0;
     for (i = 0; i < KLOG_DEFER_MAX; i++) {
         defer_whole[i] = 0;
@@ -1010,7 +997,7 @@ static void owner_rows(void)
 /**
  * The console's bytes and the holds of klog: another processor's records are
  * kept meanwhile and written out at the end, a byte, a write, a hold and a
- * reader wait for the owner with the big lock let go, the owner is not
+ * reader wait for the owner, the owner is not
  * switched out (`klog_inside`), and a stop takes klog from an owner that is
  * stuck, after a second.
  */
@@ -1040,7 +1027,6 @@ static void console_exclusion_rows(void)
     serial[serial_len] = '\0';
     CHECK("a byte of the console's waits for the owner to leave",
           relax_turns > 0 && serial_at_relax == 0 && streq(serial, "x"));
-    CHECK("with the big lock let go meanwhile", pauses == 1 && resumes == 1);
     CHECK("and lets klog go after it", klog_owner == 0 && klog_users == 0);
 
     reset();

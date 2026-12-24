@@ -159,13 +159,6 @@ __attribute__((weak)) uint64_t arch_cycles(void)
     return 0;
 }
 
-/** Nothing is charged. */
-__attribute__((weak)) uint64_t bkl_tick_charge(int part, uint64_t start)
-{
-    (void)part;
-    return start;
-}
-
 /** The time `timer` runs at, in monotonic ns, or 0 when it is not started. */
 static int64_t model_timer_at(const struct hrtimer *timer)
 {

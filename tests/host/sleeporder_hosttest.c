@@ -5,7 +5,7 @@
  *
  * host-deps: tests/host/compat/tick_none.c
  * host-deps: tests/host/compat/fiber_host.c rach2/sys/lib/kstring.c
- * host-deps: rach2/sys/lib/kctypes.c tests/host/compat/bkl_held.c
+ * host-deps: rach2/sys/lib/kctypes.c
  * host-cflags: -DRACH2_HOST_CPU
  *
  * The test includes sleeplock.c and wait_queue.c whole, the latter under
