@@ -1379,6 +1379,20 @@ void vfs_name_dir(const struct vfs_name *name, struct vfs_ref *dir)
     (void)dir;
 }
 
+/** No row opens a /dev name, so none is asked about. */
+int devfs_opens_unlocked(const char *name)
+{
+    (void)name;
+    return 0;
+}
+
+/** Nor is a file of /proc. */
+int procfs_open_big(const struct vpath *vp)
+{
+    (void)vp;
+    return 0;
+}
+
 /** No row opens a /dev name: -ENOENT. */
 int devfs_open(const char *name, int flags)
 {
