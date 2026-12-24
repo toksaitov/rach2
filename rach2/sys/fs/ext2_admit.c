@@ -34,8 +34,8 @@ int ext2_em_admit(struct ext2_mount *em)
  *
  * It may hold node locks while it waits, so an admitted writer takes no lock
  * beyond those it held when it was admitted, but a dying inode's and that of an
- * inode it makes, which it has before another can find the inode (`inode_new`
- * in ext2_dir.c): the remount waits for every admitted writer, and one that
+ * inode it makes, which it has before another can find the inode (`new_ready`
+ * in ext2_names.c): the remount waits for every admitted writer, and one that
  * slept on a lock held by a writer that waits here would never end. A change of
  * one file, which not every caller locks, is admitted by `ext2_em_enter_node`,
  * and so is the store of a last close (`node_closed_store`), which a caller
@@ -446,6 +446,19 @@ static int admit_rename(struct vfs_mount *mnt, void *olddir, const char *oldname
     return rc;
 }
 
+/** The `rename_flags` of `vfs_ops`: `ext2_rename_flags`, admitted
+ * (`names_begin`). */
+static int admit_rename_flags(struct vfs_mount *mnt, void *olddir, const char *oldname,
+                              void *newdir, const char *newname, uint32_t flags)
+{
+    int rc;
+
+    names_begin(ext2_em_of(mnt));
+    rc = ext2_rename_flags(mnt, olddir, oldname, newdir, newname, flags);
+    names_end(ext2_em_of(mnt));
+    return rc;
+}
+
 /** The `link` of `vfs_ops`: `ext2_link`, admitted (`names_begin`). */
 static int admit_link(struct vfs_mount *mnt, void *dir, const char *name, void *node)
 {
@@ -631,7 +644,7 @@ static const struct vfs_ops ext2_ops = {
     ext2_writeback_old,
     ext2_lock_write,
     ext2_unlock_write,
-    0, /* rename_flags */
+    admit_rename_flags,
     admit_tmpfile,
     admit_uncache,
     0, /* phase */

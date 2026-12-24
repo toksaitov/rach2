@@ -1,10 +1,21 @@
 /*
  * ext2_order.c: the order in which ext2's changes of names reach the disk on a
  * volume without a journal: new directories, removals, and the names that a
- * sync owes.
+ * sync owes. With a journal the handle of the operation keeps its changes
+ * together, and the calls here that keep an order do nothing.
  */
 
 #include "ext2_internal.h"
+
+/** Whether changes of names wait in the cache in the order this file keeps: on
+ * a mount that writes back a volume without a journal. A strict mount writes
+ * each change before the next, and a journal's commit has all the changes of an
+ * operation or none (`ext2_tx_begin`), with those of every operation before
+ * it. */
+static int cache_orders(const struct ext2_mount *em)
+{
+    return !em->journal && !ext2_em_strict(em);
+}
 
 /**
  * Order a block of the volume after its write at the cache: the caller's
@@ -55,7 +66,8 @@ static int inode_order(struct ext2_mount *em, uint32_t ino)
 /**
  * Keep in order the change of bytes [off, off + len) of the volume, a
  * directory's entries, on a mount that writes back, as `how` says. A strict
- * mount wrote the bytes through already. 0; -EROFS without a write once a
+ * mount wrote the bytes through already, and a journal has them in the caller's
+ * handle. 0; -EROFS without a write once a
  * write on the device has failed, as a strict mount's next write is, so
  * that an operation in progress stops there; or a write's -errno, with the
  * block still dirty. Each failure is a failed write of the device, as is a
@@ -93,7 +105,7 @@ int ext2_dir_commit(struct ext2_mount *em, uint64_t off, uint32_t len, int how)
     uint64_t end = (off + len - 1) >> BCACHE_BLOCK_SHIFT;
     int rc = 0;
 
-    if (ext2_em_strict(em)) {
+    if (!cache_orders(em)) {
         return 0;
     }
     if (em->dev->flags & BLOCK_WRITE_FAILED) {
@@ -194,14 +206,14 @@ void ext2_newdirs_free(struct ext2_mount *em)
 /** Record directory `ino`, which has no record: with `at` ~0 a new one, not
  * named yet, whose name `newdir_named` notes once it is written, and with 0
  * one whose name the medium has. Nothing on a strict mount, which writes each
- * name through. 0, or -ENOMEM. */
+ * name through, and with a journal. 0, or -ENOMEM. */
 int ext2_newdir_add(struct ext2_mount *em, uint32_t ino, uint64_t at)
 {
     struct ext2_newdir *e, **link;
     uint32_t flags;
     int full;
 
-    if (ext2_em_strict(em)) {
+    if (!cache_orders(em)) {
         return 0;
     }
     e = kzalloc(sizeof(*e));
@@ -480,7 +492,7 @@ int ext2_path_commit(struct ext2_mount *em, const struct ext2_node *d)
     uint32_t ino = d->ino;
     int depth, rc = 0;
 
-    if (ext2_em_strict(em)) {
+    if (!cache_orders(em)) {
         return 0;
     }
     for (depth = 0; rc == 0 && depth < PATH_DEPTH; depth++) {
@@ -529,7 +541,7 @@ int ext2_links_commit(struct ext2_mount *em, const struct ext2_node *n)
     uint32_t flags;
     int rc = 0;
 
-    if (ext2_em_strict(em) || (n->mode & S_IFMT_) == S_IFDIR_ || n->nlink < 2) {
+    if (!cache_orders(em) || (n->mode & S_IFMT_) == S_IFDIR_ || n->nlink < 2) {
         return 0;
     }
     flags = spin_lock_irqsave(&em->newdir_lock);
@@ -588,7 +600,9 @@ static int name_keeps_bytes(struct ext2_mount *em, const struct ext2_node *n)
  * path the medium may lack (`bcache_entry_only`), up to the first with the note
  * already, since the path above that one had it before. While the medium may
  * lack a name of a file whose node has left memory, every file counts as that
- * one. The caller holds the locks of `d` and `n`, and a mount that writes back.
+ * one. With a journal the commits keep this volume's names in their order, and
+ * the name counts only for a removal on another volume (`vfs_given`). The
+ * caller holds the locks of `d` and `n`, and a mount that writes back.
  */
 static void name_only(struct ext2_mount *em, const struct ext2_node *d, struct ext2_node *n,
                       uint64_t blk, uint64_t end)
@@ -597,6 +611,11 @@ static void name_only(struct ext2_mount *em, const struct ext2_node *d, struct e
     int depth, noted, first = n->nlink == 1;
 
     if (type != S_IFREG_ && type != S_IFLNK_) {
+        return;
+    }
+    if (em->journal) {
+        n->made_here |= first;
+        vfs_given(em->mnt);
         return;
     }
     flags = spin_lock_irqsave(&em->newdir_lock);
@@ -650,7 +669,9 @@ void ext2_name_lost(struct ext2_mount *em, const struct ext2_node *n)
  * a write that races the close belongs to another description, whose own close
  * lists the file, unless this one already has, with that write. A removal on
  * another volume is to wait for the file too (`vfs_given`), by a program of
- * this close's session, whoever listed it.
+ * this close's session, whoever listed it. With a journal that is all: the
+ * commit of a removal on this volume has the bytes of the blocks new to its
+ * files first.
  */
 void ext2_closed_note(struct ext2_mount *em, struct ext2_node *n)
 {
@@ -664,7 +685,7 @@ void ext2_closed_note(struct ext2_mount *em, struct ext2_node *n)
         changes == n->data_synced) {
         return;
     }
-    if (changes == n->data_closed) {
+    if (em->journal || changes == n->data_closed) {
         vfs_given(em->mnt);
         return;
     }
@@ -798,10 +819,14 @@ static int names_commit(struct ext2_mount *em, uint64_t blk, uint32_t ino)
 
 /** The `give` of `vfs_ops`: what a removal of a last name on this mount would
  * wait for, the names given and the files closed so far (`names_commit`), but
- * for the names in no block of the removal's own. */
+ * for the names in no block of the removal's own. With a journal it is a sync
+ * of the volume, whose commit has every name so far and which also writes the
+ * bytes that went over a file's older ones, which no commit waits for. */
 int ext2_give(struct vfs_mount *mnt)
 {
-    return names_commit(ext2_em_of(mnt), ~(uint64_t)0, 0);
+    struct ext2_mount *em = ext2_em_of(mnt);
+
+    return em->journal ? ext2_sync(mnt) : names_commit(em, ~(uint64_t)0, 0);
 }
 
 /**
@@ -937,8 +962,9 @@ int ext2_free_follows(const struct ext2_mount *em, const struct ext2_node *n)
  * that wait for it (`bcache_sync_waiting`), but a table block written before
  * the change, by the flusher or by an order the cache had no room for, leaves
  * the entry no wait to be found by; the list finds it either way, and a list
- * that overflows makes the `fsync` write the whole device. 0, or as
- * `ext2_dir_commit`.
+ * that overflows makes the `fsync` write the whole device. With a journal the
+ * entry is in the caller's handle, whose transaction `n`'s `fsync` waits for
+ * once the caller has noted it (`ext2_tx_note`). 0, or as `ext2_dir_commit`.
  */
 int ext2_name_commit(struct ext2_mount *em, struct ext2_node *d, struct ext2_node *n, uint64_t off,
                      uint32_t len, int how)
@@ -947,6 +973,13 @@ int ext2_name_commit(struct ext2_mount *em, struct ext2_node *d, struct ext2_nod
     uint64_t end = (off + len - 1) >> BCACHE_BLOCK_SHIFT;
     int rc;
 
+    if (em->journal) {
+        d->named_dirtied = 0;
+        if (!ext2_em_strict(em)) {
+            name_only(em, d, n, blk, end);
+        }
+        return 0;
+    }
     if (!ext2_em_strict(em)) {
         for (; blk <= end; blk++) {
             ext2_node_share(em, n, (uint32_t)blk);
@@ -987,7 +1020,8 @@ int ext2_name_commit(struct ext2_mount *em, struct ext2_node *d, struct ext2_nod
  * is on `n`'s part alone, so a step after it waits for the blocks `n`
  * names and the shared ones, and not for those of a file beside it, whose
  * part a write for the step may leave as the device holds it
- * (`bcache_sync_slot`). A strict mount wrote the inode through already.
+ * (`bcache_sync_slot`). A strict mount wrote the inode through already, and a
+ * journal has it in the caller's handle.
  *
  * A file the file-write batch holds was not stored into the table block
  * (`ext2_writeback_keeps`), so the batch is drained first, which encodes the
@@ -1004,7 +1038,7 @@ int ext2_inode_commit(struct ext2_mount *em, const struct ext2_node *n)
 {
     int rc;
 
-    if (ext2_em_strict(em)) {
+    if (!cache_orders(em)) {
         return 0;
     }
     if (em->dev->flags & BLOCK_WRITE_FAILED) {
@@ -1186,9 +1220,11 @@ static int older_commit(struct ext2_mount *em, struct ext2_node *n)
  * so there ahead of every older change still in memory, and those go first when
  * `n` has changes of its own that no `fsync` covered (`older_commit`). A
  * program that synced `n`, as an editor does, has said what its name depends
- * on, and waits for nothing else. The caller holds the locks of `d` and `n`. 0,
- * or -errno, with the entry as it was when an older change could not be
- * written.
+ * on, and waits for nothing else. With a journal the entry waits for nothing
+ * and nothing for it: its commit comes after those of all older changes, and
+ * has the bytes of the blocks new to `n` first. The caller holds the locks of
+ * `d` and `n`. 0, or -errno, with the entry as it was when an older change
+ * could not be written.
  */
 int ext2_dir_replace(struct ext2_mount *em, struct ext2_node *d, uint32_t at,
                      const struct ext2_scan *sc, struct ext2_node *n)
@@ -1200,7 +1236,7 @@ int ext2_dir_replace(struct ext2_mount *em, struct ext2_node *d, uint32_t at,
     if (rc == 0) {
         rc = ext2_name_settle(em, d, n);
     }
-    if (rc == 0 && n->data_changes != n->data_synced) {
+    if (rc == 0 && !em->journal && n->data_changes != n->data_synced) {
         rc = older_commit(em, n);
     }
     if (rc != 0) {

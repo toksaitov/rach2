@@ -118,7 +118,6 @@ rach2/sys/fs/ext2_check.c:check_level params 8 the parameters are one level's cu
 rach2/sys/fs/ext2_dir.c:dirent_write params 7 the parameters are one level's cursor in a recursive walk
 rach2/sys/fs/ext2_super.c:ext2_mount_on complexity 73 one file system operation over the on-disk format, each step a rule of the format
 rach2/sys/fs/ext2_super.c:ext2_mount_on lines 184 one file system operation over the on-disk format, each step a rule of the format
-rach2/sys/fs/ext2_names.c:ext2_rename complexity 63 one file system operation over the on-disk format, each step a rule of the format
 
 rach2/sys/fs/fat32.c:fat_check_volume lines 104 one file system operation over the on-disk format, each step a rule of the format
 rach2/sys/fs/fat32.c:fat_mount_on complexity 43 one file system operation over the on-disk format, each step a rule of the format
