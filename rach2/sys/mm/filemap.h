@@ -231,7 +231,9 @@ int32_t filemap_read_resident(const struct open_file *ofd, uint64_t off, char __
 
 /** After a truncation of the file `ino` of `mnt` to `size`, free the pages
  * in memory past the new end, which are first taken out of every mapping
- * (`shmem_truncate`), and clear their dirty bits. The caller holds the
+ * (`shmem_truncate`), and clear their dirty bits; the pages that the mappings
+ * of a file with no record hold past it, such as one of the RAM root, are
+ * taken out of them too, private copies among them. The caller holds the
  * file's lock, under which a fault looks for a page, so that none brings one
  * in again; on a type without one, FAT32 or exFAT, it holds the big lock,
  * which their faults take. A length with no page past it in memory, as a

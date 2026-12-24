@@ -2286,14 +2286,89 @@ void filemap_pin_dirty(struct vm_file *f, uint32_t pgoff)
     }
 }
 
+/** What `filemap_file_truncated` unmaps of a file on `maps`: the pages from
+ * `first` on of the file `ino` of the base mount `mnt`. */
+struct file_cut {
+    const struct vfs_mount *mnt;
+    uint64_t ino;
+    uint32_t first;
+};
+
+/** Whether `m`, a mapping on `maps`, is of the file `c` names. */
+static int cut_names(const struct file_cut *c, const struct filemap *m)
+{
+    const struct open_file *ofd = m->real->ofd;
+
+    return ofd && ofd->vmnt && ofd->ino == c->ino && vfs_mount_base(ofd->vmnt) == c->mnt;
+}
+
+/** The part of the region `r` that maps its file's pages from `first` on, in
+ * `*lo` and `*hi`: 1, or 0 when it maps none. */
+static int part_from(const vma_t *r, uint32_t first, uintptr_t *lo, uintptr_t *hi)
+{
+    uintptr_t pages = (r->end - r->start) / PAGE_SIZE;
+
+    if (r->pgoff < first && pages <= first - r->pgoff) {
+        return 0;
+    }
+    *lo = r->pgoff < first ? r->start + (uintptr_t)(first - r->pgoff) * PAGE_SIZE : r->start;
+    *hi = r->end;
+    return 1;
+}
+
+/** The `paging_zap_where` match of `maps_cut`, whose `struct file_cut` `arg`
+ * is. */
+static int file_cut_match(const vma_t *r, void *arg, uintptr_t *lo, uintptr_t *hi)
+{
+    const struct file_cut *c = arg;
+
+    return r->file && r->file->release == filemap_release && r->file->fill == filemap_fill &&
+           cut_names(c, (const struct filemap *)r->file) && part_from(r, c->first, lo, hi);
+}
+
+/** Take the pages from `first` on of the file `ino` of `mnt` out of its
+ * mappings on `maps`, private copies among them, as Linux's
+ * truncate_pagecache does for every file (mm/truncate.c:785). No table names
+ * these pages, so when there is such a mapping every process is walked, under
+ * the big lock. */
+static void maps_cut(const struct vfs_mount *mnt, uint64_t ino, uint32_t first)
+{
+    const struct filemap *m;
+    struct file_cut c;
+    uint32_t flags;
+    int taken;
+
+    c.mnt = vfs_mount_base(mnt);
+    c.ino = ino;
+    c.first = first;
+    flags = spin_lock_irqsave(&maps_lock);
+    for (m = maps; m && !cut_names(&c, m); m = m->next) {
+    }
+    spin_unlock_irqrestore(&maps_lock, flags);
+    if (!m) {
+        return;
+    }
+    taken = !bkl_held();
+    if (taken) {
+        bkl_enter();
+    }
+    paging_zap_where(file_cut_match, &c);
+    if (taken) {
+        bkl_exit();
+    }
+}
+
 void filemap_file_truncated(const struct vfs_mount *mnt, uint64_t ino, uint64_t size)
 {
     struct dshare *ds = dshare_get(mnt, ino);
+    uint32_t first = (uint32_t)((size + PAGE_SIZE - 1) / PAGE_SIZE);
 
     if (ds) {
         (void)shmem_truncate(&ds->sh, size);
-        (void)dshare_unmark_from(ds, (uint32_t)((size + PAGE_SIZE - 1) / PAGE_SIZE));
+        (void)dshare_unmark_from(ds, first);
         dshare_unref(ds);
+    } else {
+        maps_cut(mnt, ino, first);
     }
 }
 
@@ -2485,16 +2560,9 @@ struct shmem_cut {
 static int shmem_cut_match(const vma_t *r, void *arg, uintptr_t *lo, uintptr_t *hi)
 {
     const struct shmem_cut *c = arg;
-    uintptr_t pages = (r->end - r->start) / PAGE_SIZE;
 
-    if (!r->file || r->file->share != filemap_share_disk ||
-        ((const struct filemap *)r->file)->sh != c->sh ||
-        (r->pgoff < c->first && pages <= c->first - r->pgoff)) {
-        return 0;
-    }
-    *lo = r->pgoff < c->first ? r->start + (uintptr_t)(c->first - r->pgoff) * PAGE_SIZE : r->start;
-    *hi = r->end;
-    return 1;
+    return r->file && r->file->share == filemap_share_disk &&
+           ((const struct filemap *)r->file)->sh == c->sh && part_from(r, c->first, lo, hi);
 }
 
 void filemap_shmem_cut(struct shmem *sh, uint32_t first)
