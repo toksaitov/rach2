@@ -12037,9 +12037,10 @@ long sys_munlockall(isr_params_t *params)
 /**
  * mincore takes a page-aligned address, a length and a byte for each page,
  * which gets 1 when the page is in memory and 0 when it has not been brought in
- * yet. The page tables are read in a read hold of the regions' lock for some
- * pages at a time, under which no unmap frees one, and their bytes stored
- * outside it, as Linux's fills a page of them at a time (mm/mincore.c).
+ * yet. The page tables, which stay as long as the address space, are read for
+ * some pages at a time in a read hold of the regions' lock, so that an unmap
+ * comes before them all or after, and the bytes stored outside it, as Linux's
+ * fills a page of bytes at a time (mm/mincore.c).
  * -EINVAL for an address not page-aligned, -ENOMEM for a range with a gap,
  * -EFAULT.
  */
