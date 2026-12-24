@@ -722,15 +722,28 @@ static void touch_kept(struct spinlock *lock)
 
 /** A search of a cache that is kept whole ends, though kept buffers are let go
  * all the while. The cache has more buffers than a batch of the search, so
- * that some are let go during a turn. */
-static void search_row(void)
+ * that some are let go during a turn. The one let go is kept whole for `form`
+ * 0, has a record alone for 1, and is kept in part and dirty in part for 2. */
+static void search_row(int form)
 {
     uint64_t blk;
     int error = 0;
 
-    begin("search", 48);
+    begin(form == 0   ? "search past a kept buffer"
+          : form == 1 ? "search past a record's buffer"
+                      : "search past one kept in part and dirty in part",
+          48);
     for (blk = 0; blk < 48; blk++) {
         tx_change(&disk, blk, 0, 4096, 0x5A);
+    }
+    if (form != 0) {
+        struct bbuf *b = bcache_get(&disk, 3);
+
+        bcache_journal_drop(b, 0, form == 1 ? 4096 : 1024);
+        bcache_release(b);
+    }
+    if (form == 2) {
+        data_write(&disk, 3, 0, 1024, 0xD7, 7);
     }
     host_spin_hook = touch_kept;
     check(bcache_get_status(&plain, 60, 0, &error) == 0 && error == -ENOMEM,
@@ -878,6 +891,9 @@ static void part_row(block_device_t *d)
     data_write(d, 5, 1024, 1024, 0xD8, 8);
     check(bcache_sync_owned(d, 7) == 0 && on_disk(d, 5, 0, 1024, 0xD7),
           "the first file's sync writes its block");
+    data_write(d, 7, 0, 1024, 0xD7, 7);
+    check(bcache_sync_owned(d, 8) == 0 && on_disk(d, 7, 0, 1024, OLD),
+          "a buffer with one file's data is not written by another's");
     data_write(d, 5, 0, 1024, 0xE7, 7);
     data_write(d, 5, 1024, 1024, 0xE8, 8);
     check(bcache_sync_owned(d, 8) == 0 && on_disk(d, 5, 1024, 1024, 0xE8),
@@ -956,6 +972,14 @@ static void begin_end_row(void)
     check(bcache_journal(&plain, wrote, &record) == -EBUSY, "with which it takes no journal");
     check(bcache_sync(&plain) == 0 && bcache_journal(&plain, wrote, &record) == 0,
           "and after a sync does");
+    data_write(&plain, 6, 0, 1024, 0xD7, 7);
+    check(bcache_journal(&plain, 0, 0) == 0, "it ends with a buffer dirty in part");
+    b = bcache_get(&plain, 6);
+    __builtin_memset(b->data, 0xE7, 4096);
+    bcache_dirty(b);
+    bcache_release(b);
+    check(bcache_sync(&plain) == 0 && on_disk(&plain, 6, 0, 4096, 0xE7),
+          "which a later change makes dirty whole");
 }
 
 /** The share of each journal, and the mounts refused one. */
@@ -1150,7 +1174,9 @@ int main(void)
     fail_row();
     full_row(0, 4096);
     full_row(1024, 1024);
-    search_row();
+    search_row(0);
+    search_row(1);
+    search_row(2);
     fill_row();
     spare_row();
     record_row();

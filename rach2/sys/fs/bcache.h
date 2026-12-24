@@ -107,6 +107,9 @@ struct bbuf {
     int level;                  /* its height among its owner's pointer blocks:
                                  * 1 names data, 0 is no pointer block; clear
                                  * while clean (`bcache_dirty_pointer`) */
+    int mixed;                  /* it has dirty data of several files, and `owner`
+                                 * is 0: a sync of any of them writes it
+                                 * (`bcache_dirty_part`); clear while clean */
     uint64_t dirtied;           /* the count of dirty marks when it last went
                                  * dirty; 0 while clean */
     uint64_t touched;           /* the count at its last dirty mark */
@@ -132,9 +135,6 @@ struct bbuf {
     struct bcache_waits *waits; /* the orders it waits for, or NULL */
     uint32_t seen;              /* the last look along a block's way that met
                                  * it (bcache.c, `way_level`) */
-    int mixed;                  /* it has dirty data of several files, and `owner`
-                                 * is 0: a sync of any of them writes it
-                                 * (`bcache_dirty_part`); clear while clean */
     uint32_t kept;              /* the sectors, a bit each from the lowest, that
                                  * the device's journal keeps from their places
                                  * (`bcache_journal_hold`) */
