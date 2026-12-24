@@ -2668,7 +2668,7 @@ static struct vcon *vcon_new(struct virtio_dev *vdev, uint32_t nports)
         mutex_init(&p->rd, "virtio_console_read");
         vcon_vname(d, p);
     }
-    mutex_init(&d->ctl_mutex, "virtio_console_control");
+    mutex_init(&d->ctl_mutex, "virtio_console_ctl");
     vdev->priv = d;
     for (link = &vcon_list; *link; link = &(*link)->next) {
     }
