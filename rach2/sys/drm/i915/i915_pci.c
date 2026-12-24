@@ -75,10 +75,9 @@ const struct i915_id *i915_id_lookup(uint16_t device_id)
 
 /**
  * The device's message: counted, then handled by i915_irq.c, which hands
- * each source to the handler its owner registered. It runs without the big
- * lock (ISR_UNLOCKED), taking only the driver's spinlocks and the DRM
- * core's, so a device is found and counted as running under the table's
- * lock, which `i915_irq_sync` waits on.
+ * each source to the handler its owner registered. It takes only the driver's
+ * spinlocks and the DRM core's, so a device is found and counted as running
+ * under the table's lock, which `i915_irq_sync` waits on.
  */
 static void i915_irq_handler(isr_params_t *params)
 {

@@ -241,8 +241,7 @@ static int udma_dir(int parent, const char *name, int len, int *made)
     return h;
 }
 
-/** Publish the misc device under the big lock.
- * Return 0, or -errno with additions undone. */
+/** Publish the misc device. Return 0, or -errno with additions undone. */
 static int udma_sysfs(void)
 {
     static const struct sysfs_attr dev = {"dev", 0444u | SYSFS_SHOW_FREE, udma_show, NULL};

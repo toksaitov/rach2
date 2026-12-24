@@ -1,7 +1,7 @@
 /*
  * ahci.c: the AHCI driver: the SATA disks on the first controller in AHCI
  * mode, polled at boot and on the fault path, driven by its message after.
- * Each port's state is under the port's own lock, never the big lock.
+ * Each port's state is under the port's own lock.
  */
 
 #include "../arch/arch.h"
@@ -1738,7 +1738,7 @@ static int ahci_frames_table(struct ahci_disk *d, uint32_t slot, const uintptr_t
  * port's lock: `submit` takes it as libata's `ata_scsi_queuecmd` takes
  * `ap->lock` (drivers/ata/libata-scsi.c:4627-4648), and the interrupt as
  * `ahci_single_level_irq_intr` takes the host's (drivers/ata/
- * libahci.c:2023-2056), with no big lock.
+ * libahci.c:2023-2056).
  */
 
 /** Issue the command built in `d`'s slot without waiting, by its bit in
@@ -2299,13 +2299,12 @@ static int ahci_port_interrupt(struct ahci_disk *d)
 }
 
 /**
- * The controller's interrupt, which runs without the big lock
- * (ISR_UNLOCKED): each port with a disk whose bit the controller's status
- * has is handled under its own lock (`ahci_port_interrupt`), and the bits
- * of the ports handled are cleared after them, as Linux's
- * `ahci_single_level_irq_intr` reads HOST_IRQ_STAT once, handles the ports
- * it names and writes it back (drivers/ata/libahci.c:1997-2019, 2023-2056).
- * A port a polled command has claimed is left set for its caller, whose
+ * The controller's interrupt: each port with a disk whose bit the controller's
+ * status has is handled under its own lock (`ahci_port_interrupt`), and the
+ * bits of the ports handled are cleared after them, as Linux's
+ * `ahci_single_level_irq_intr` reads HOST_IRQ_STAT once, handles the ports it
+ * names and writes it back (drivers/ata/libahci.c:1997-2019, 2023-2056). A port
+ * a polled command has claimed is left set for its caller, whose
  * acknowledgement clears it.
  */
 static void ahci_handler(isr_params_t *params)

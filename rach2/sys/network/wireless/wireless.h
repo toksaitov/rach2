@@ -149,9 +149,8 @@ void wlan_unlock(void);
 struct wlan_work {
     struct wlan_work *next; /* private to work.c while queued */
     struct wlan *wlan;
-    /** Run on the wireless worker with the station's lock and neither the big
-     * lock nor net_lock. May sleep; callback owns work again after it
-     * returns. */
+    /** Run on the wireless worker with the station's lock and without net_lock.
+     * May sleep; callback owns work again after it returns. */
     void (*run)(struct wlan_work *work);
     uint64_t due;     /* absolute kernel tick; 0 asks for the tick now */
     unsigned pending; /* private to work.c */

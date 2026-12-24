@@ -33,24 +33,22 @@
  * the half is the whole pool. A waiter that finds every live request
  * quarantined gets `EIO` too.
  *
- * The pool needs no big lock. Its list, counts and kept buffers are under
- * `req_lock`, a spinlock taken with interrupts off, which a submit takes and
- * a completion takes from the interrupt. A caller sleeps for its answer on
- * a queue of its own, as Linux's `submit_bio_wait` sleeps on a completion
- * on its stack that only that bio's end completes (block/bio.c:1453-1481),
- * and only that request's answer or quarantine wakes it. A read started
- * without a waiter (`block_read_frames_async`) has no caller asleep: its
- * answer, or its quarantine by the tick, calls its completion and lets go
- * of it for the caller, as Linux's `bio_endio` calls `bi_end_io`. A caller
- * waiting for room in the pool joins the pool's list of waiters and sleeps
- * on a queue of its own; every answer, freed request and quarantine gives
- * the room it makes to the first callers on the list that may take it and
- * wakes those alone, as Linux's wait for a tag sleeps exclusively and is
- * woken in turn (lib/sbitmap.c), so that a slot neither wakes hundreds of
- * waiters nor goes to whichever of them runs first. Every driver serializes
- * on locks of its own, as Linux's do, and may be called with the big lock
- * or without it; USB storage and loop take it themselves where they need
- * it (block.h).
+ * The pool's list, counts and kept buffers are under `req_lock`, a spinlock
+ * taken with interrupts off, which a submit takes and a completion takes from
+ * the interrupt. A caller sleeps for its answer on a queue of its own, as
+ * Linux's `submit_bio_wait` sleeps on a completion on its stack that only that
+ * bio's end completes (block/bio.c:1453-1481), and only that request's answer
+ * or quarantine wakes it. A read started without a waiter
+ * (`block_read_frames_async`) has no caller asleep: its answer, or its
+ * quarantine by the tick, calls its completion and lets go of it for the
+ * caller, as Linux's `bio_endio` calls `bi_end_io`. A caller waiting for room
+ * in the pool joins the pool's list of waiters and sleeps on a queue of its
+ * own; every answer, freed request and quarantine gives the room it makes to
+ * the first callers on the list that may take it and wakes those alone, as
+ * Linux's wait for a tag sleeps exclusively and is woken in turn
+ * (lib/sbitmap.c), so that a slot neither wakes hundreds of waiters nor goes to
+ * whichever of them runs first. Every driver serializes on locks of its own, as
+ * Linux's do (block.h).
  */
 
 #include "../idle_timer.h"
@@ -214,8 +212,8 @@ static uint8_t *reserve_page;
 static int reserve_busy;
 
 /** The deadlines' clock as it stands now: `req_ticks` and the ticks
- * `kernel_ticks` has counted since the tick's last call, which a boot
- * processor's tick that found the big lock held left out. */
+ * `kernel_ticks` has counted since the tick's last call, which another
+ * processor counts when the boot processor's tick is late. */
 static uint32_t req_clock(void)
 {
     return req_ticks + ((uint32_t)kernel_ticks - req_seen);

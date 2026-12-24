@@ -237,8 +237,8 @@ static int32_t device_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
     }
 }
 
-/* The calls run without the big lock, under the connection's own, so that a
- * daemon is served beside any other program. */
+/* The calls run under the connection's own lock, so that a daemon is served
+ * beside any other program. */
 static const struct file_ops device_ops = {
     device_read,  device_write,
     device_poll,  device_ioctl,

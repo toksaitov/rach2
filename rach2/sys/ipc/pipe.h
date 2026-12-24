@@ -147,10 +147,9 @@ typedef struct pipe {
      * use of the ring, a resize, FIONREAD, a close and a FIFO's open from
      * their start to their return, across the page faults of their copies,
      * and given back only while they wait (`pipe_sleep`), so no other
-     * reader or writer moves the ring while a copy sleeps. No call holds
-     * the big lock for it: the operations of a pipe end run without the big
-     * lock (FILE_OPS_UNLOCKED), and a tee takes two, the lower address
-     * first, the second by subclass, as Linux's `pipe_double_lock`. */
+     * reader or writer moves the ring while a copy sleeps. A tee takes two, the
+     * lower address first, the second by subclass, as Linux's
+     * `pipe_double_lock`. */
     struct sleep_lock lock;
 } pipe_t;
 

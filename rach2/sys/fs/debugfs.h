@@ -41,8 +41,7 @@ struct debugfs_text_ops {
 /* A registrant's hold on what its files' data belong to: `get` runs as
  * each node below its directory is made and `put` once nothing holds the
  * node, so the data outlive every open description that reaches them. `get`
- * runs under a spinlock and does nothing but count; `put` may sleep and runs
- * with or without the big lock. */
+ * runs under a spinlock and does nothing but count; `put` may sleep. */
 struct debugfs_owner {
     void (*get)(void *owner);
     void (*put)(void *owner);

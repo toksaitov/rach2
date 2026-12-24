@@ -437,8 +437,8 @@ static void rtl8139_rx(void)
  * the header check in the drain, which does reset. A receive error is
  * counted and a transmit error logged; TOK needs nothing, since the driver
  * does not follow transmit completion. A link change is told to the
- * interface (`netdev_carrier_changed`). The handler takes `net_lock` alone
- * (ISR_UNLOCKED), a bracket for all it finds.
+ * interface (`netdev_carrier_changed`). The handler takes `net_lock` alone, a
+ * bracket for all it finds.
  */
 static void rtl8139_irq(isr_params_t *params)
 {

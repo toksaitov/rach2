@@ -219,8 +219,7 @@ int swap_cache_add(uintptr_t phys, swap_slot_t *s, int batched);
  * its entries went and added to its unmap batch (paging.h), once the batch's
  * flush has dropped every processor's translations of it: `unmapped` is 1
  * when no entry maps it after. The mark goes and a fault waiting for it
- * goes on. Returns 1 when the frame was freed. The caller holds the big
- * lock and has no batch open.
+ * goes on. Returns 1 when the frame was freed. The caller has no batch open.
  */
 uint32_t swap_unmap_flushed(uintptr_t phys, int unmapped);
 

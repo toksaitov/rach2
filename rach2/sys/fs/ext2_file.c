@@ -1149,7 +1149,7 @@ int ext2_map_alloc(struct ext2_mount *em, struct ext2_node *n, uint32_t index, u
  * and a failure there is the call's, with the mode changed, as Linux's
  * `ext2_setattr` answers. A strict mount drains the batch first
  * (`ext2_assert_writable`). Takes the node's lock, which the caller may hold
- * already, and is admitted; the big lock is not needed. 0, -EROFS, or -errno.
+ * already, and is admitted. 0, -EROFS, or -errno.
  */
 int ext2_setattr(struct vfs_mount *mnt, void *node, int what, const struct vfs_stat *st)
 {
@@ -1668,9 +1668,9 @@ static int node_write_out(struct vfs_mount *mnt, struct ext2_node *n, int data_o
  * 6.12.115): a write that races them lands on either side, since a writer
  * dirties a block before it lists it, as Linux's `mark_buffer_dirty_inode`
  * does. The look at the neighbours in
- * the node's table block takes the node table's lock (`table_unsynced`), and
- * the call no big lock. A success notes the changes of the file it covers,
- * those counted before it began (`n->data_synced`).
+ * the node's table block takes the node table's lock (`table_unsynced`). A
+ * success notes the changes of the file it covers, those counted before it
+ * began (`n->data_synced`).
  */
 static int file_sync(struct vfs_mount *mnt, void *handle, int data_only)
 {
@@ -1727,19 +1727,18 @@ int ext2_fdatasync(struct vfs_mount *mnt, void *handle)
  * accepted, or -EINTR for none, as Linux's `generic_perform_write` checks
  * `fatal_signal_pending`, so that a killed writer does not wait out the
  * drains of a long write with the node's lock held.
- * Every EXT2_SERVICE_BLOCKS pieces the write offers the big lock: the node's
+ * Every EXT2_SERVICE_BLOCKS pieces the write offers the processor: the node's
  * lock stays held, `em->batch` is not, no plan is held, and the next piece
  * reads the user's page as it is then, as it does after a drain that slept. A
- * write that fails after some of its bytes were accepted returns their
- * count; a failure of the batch's I/O stays recorded for `fsync`, after a
- * close and a retry too. Only a write failure is recorded so: the drain's
- * own (`ext2_writeback_drain`), a device's (`vfs_device_failed`), and here
- * a device removed while the batch holds writes no drain can now put on
- * it. Damage the write meets, which `ext2_mark_error` reports to the
- * mount's policy, and the policy's refusal, EROFS, are no write failure:
- * they leave the batch's earlier writes to the flusher and a remount
- * writable to its check, as Linux's flusher goes on past an inode's
- * `ext2_error`.
+ * write that fails after some of its bytes were accepted returns their count; a
+ * failure of the batch's I/O stays recorded for `fsync`, after a close and a
+ * retry too. Only a write failure is recorded so: the drain's own
+ * (`ext2_writeback_drain`), a device's (`vfs_device_failed`), and here a device
+ * removed while the batch holds writes no drain can now put on it. Damage the
+ * write meets, which `ext2_mark_error` reports to the mount's policy, and the
+ * policy's refusal, EROFS, are no write failure: they leave the batch's earlier
+ * writes to the flusher and a remount writable to its check, as Linux's flusher
+ * goes on past an inode's `ext2_error`.
  *
  * A page of `buf` that is not there when a piece copies it is brought in with
  * the locks let go, and the rest of the write is decided again from there; when

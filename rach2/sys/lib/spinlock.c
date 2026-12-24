@@ -181,12 +181,11 @@ static int q_may_take(unsigned int claim, unsigned int me, unsigned int *passed)
  * Take `lock` under a hypervisor: try the free word on each turn, as
  * Linux's virt_spin_lock (arch/x86/include/asm/qspinlock.h:88-110), since a
  * queue there stalls every waiter behind one whose processor the host
- * preempted; and bound the wait as the big lock's waiters bound theirs
- * (`bkl_acquire`, proc/smp.c). A test-and-set alone lets a processor that
- * gives the lock back and takes it again a moment later come first every
- * time, as two processes that wake each other through a pipe take the run
- * queues' lock, while a waiter on a third processor, with its interrupts
- * off, waits for as long as they go on.
+ * preempted; and bound the wait. A test-and-set alone lets a processor that
+ * gives the lock back and takes it again a moment later come first every time,
+ * as two processes that wake each other through a pipe take the run queues'
+ * lock, while a waiter on a third processor, with its interrupts off, waits for
+ * as long as they go on.
  *
  * So a waiter past Q_CLAIM_AFTER turns claims the lock in the pending byte,
  * if no one has, and the others, new takers among them, whose fast path

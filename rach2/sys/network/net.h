@@ -39,8 +39,7 @@
  * and receives of TCP and UDP, TCP's timer, the TCP segments and UDP datagrams
  * the loopback delivers, and every function that only looks something up. By
  * `net_lock` come the arrivals of the cards, the other deliveries and timers
- * (`NET_TIMER_INIT`), and every change of what a packet reads. Neither needs
- * the big lock (../proc/smp.h).
+ * (`NET_TIMER_INIT`), and every change of what a packet reads.
  *
  * What only calls change, the interfaces, addresses, routes and rules among it,
  * they change under the configuration's lock (`net_config_lock`), Linux's
@@ -57,13 +56,13 @@
  * time: whoever has the stack to itself, or in `net_enter` whoever has
  * `net_link_lock`. A datagram takes it on its way out to a card.
  *
- * The order of the locks is the big lock, the configuration's, the wireless
- * stations', the bracket, a TCP socket's spinlock, `net_link_lock` and then the
- * locks of the tables, of the queues and of the cards. Nobody waits for the big
- * lock, sleeps or copies from or to user memory inside a bracket. Brackets nest
- * on a processor, and most drivers' transmits take one around their descriptors
- * as well. The RTL8168 serializes its descriptors with its own lock, and its
- * deferred poll enters a bracket only around the input of a batch.
+ * The order of the locks is the configuration's, the wireless stations', the
+ * bracket, a TCP socket's spinlock, `net_link_lock` and then the locks of the
+ * tables, of the queues and of the cards. Nobody sleeps or copies from or to
+ * user memory inside a bracket. Brackets nest on a processor, and most drivers'
+ * transmits take one around their descriptors as well. The RTL8168 serializes
+ * its descriptors with its own lock, and its deferred poll enters a bracket
+ * only around the input of a batch.
  */
 
 /* The address, mask and gateway the first interface takes when the boot
@@ -267,8 +266,8 @@ void net_assert_config(void);
  * interrupts off, and return the flags `net_unlock` restores at its end. A
  * bracket inside another on the same processor only counts; the other is not
  * `net_enter`'s. The rule for the brackets is at the top of this file. The
- * caller holds no lock that is taken inside one, and does not sleep, copy from
- * or to user memory or wait for the big lock before the bracket ends.
+ * caller holds no lock that is taken inside one, and does not sleep or copy
+ * from or to user memory before the bracket ends.
  */
 uint32_t net_lock(void);
 

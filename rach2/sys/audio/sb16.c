@@ -41,14 +41,13 @@ static uint32_t stream_last = 0;   /* last DMA position, in frames */
 static uint32_t stream_given = 0;  /* position after the last frame in DMA */
 
 /* Over the card's registers, the DMA controller's and all of the state here
- * that the interrupt reads or writes: the interrupt runs without the big lock,
- * and holds this for its whole service, the stream's `transfer` and `period`
- * among it, so that once a stop has held it no callback follows. The
- * operations that start, stop or configure playback come one at a time from
- * their caller (vchan.c's mutex) and hold it for each sequence of commands, as
- * Linux's sb16_main.c holds `reg_lock` over a prepare's and a trigger's, and
- * its `mixer_lock` over a register's index and value. The locks of the mix come
- * after it. */
+ * that the interrupt reads or writes: the interrupt holds this for its whole
+ * service, the stream's `transfer` and `period` among it, so that once a stop
+ * has held it no callback follows. The operations that start, stop or configure
+ * playback come one at a time from their caller (vchan.c's mutex) and hold it
+ * for each sequence of commands, as Linux's sb16_main.c holds `reg_lock` over a
+ * prepare's and a trigger's, and its `mixer_lock` over a register's index and
+ * value. The locks of the mix come after it. */
 static struct spinlock sb16_lock = SPINLOCK_INIT_NAMED("sb16_lock");
 
 static void sb16_halt(void);
@@ -471,8 +470,7 @@ static void sb16_service(void)
     }
 }
 
-/** The card's interrupt, which runs without the big lock: `sb16_service`
- * under the driver's own. */
+/** The card's interrupt: `sb16_service` under the driver's lock. */
 static void sb16_irq_handler(isr_params_t *params)
 {
     uint32_t flags = spin_lock_irqsave(&sb16_lock);

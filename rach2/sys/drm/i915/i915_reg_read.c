@@ -26,9 +26,8 @@ static const struct {
  * (`i915_uncore_read64`): with I915_REG_READ_8B_WA in the offset's low
  * bits as Linux's intel_uncore_read64_2x32 reads it, so that a carry
  * between the halves is never seen half done; with no flag the low half
- * and then the high, as 32-bit Linux's readq does. The row runs without
- * the big lock; the register lock keeps an unbind's `i915_uncore_fini`
- * from revoking forcewake during the reads.
+ * and then the high, as 32-bit Linux's readq does. The register lock keeps an
+ * unbind's `i915_uncore_fini` from revoking forcewake during the reads.
  *
  * @return 0 with the value in `val`; -EINVAL for a register not allowed or
  *         another flag; -ENODEV once the device is unbound; -ETIMEDOUT

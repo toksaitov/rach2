@@ -165,10 +165,9 @@ static void mapped_pass(void)
  * without, the thread is a kernel thread, which takes no signal
  * (`proc_is_kthread`).
  *
- * The thread runs without the big lock, as the calls that write and sync a
- * file do. Each walk keeps what it reaches by a hold of its own: a
- * mount by its count of visits, a file's shared pages by their record's, a
- * buffer or a page of the disk page cache by the cache's locks.
+ * Each walk keeps what it reaches by a hold of its own: a mount by its count of
+ * visits, a file's shared pages by their record's, a buffer or a page of the
+ * disk page cache by the cache's locks.
  */
 static void flusher_main(void)
 {

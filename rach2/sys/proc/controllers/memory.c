@@ -74,10 +74,10 @@
  * A group's charge, which outlives the group while frames are charged to it,
  * as a removed memory cgroup lingers in Linux. Counts and limits are in
  * pages. `memcg_lock` covers `usage`, `peak` and the events, which a charge
- * changes without the big lock, and the stores of the limits, which a charge
- * reads under it and which i686 stores a half at a time, and `group`'s
- * clearing, so that a group is there while a charge reads it. `oom_group` is
- * one word, and the rest stays as the record was made.
+ * changes, and the stores of the limits, which a charge reads under it and
+ * which i686 stores a half at a time, and `group`'s clearing, so that a group
+ * is there while a charge reads it. `oom_group` is one word, and the rest stays
+ * as the record was made.
  */
 struct memcg {
     struct memcg *parent;
@@ -114,7 +114,7 @@ static const struct cgroup_file *events_file, *local_file;
 static struct spinlock memcg_lock = SPINLOCK_INIT_NAMED("memcg_lock");
 /* The records whose events changed, under `memcg_lock` and read without it
  * as a hint, and the queue of the thread that tells their watchers when a
- * charge, which comes without the big lock, changed them (`notify_main`). */
+ * charge changed them (`notify_main`). */
 static struct memcg *volatile changed_list;
 static wait_queue_t notify_wq;
 
@@ -540,8 +540,7 @@ static int notify_due(void *arg)
 }
 
 /** The thread that tells the watchers of the events that charges count, as
- * Linux defers cgroup_file_notify's work to kernfs_notify_workfn. It takes no
- * big lock. */
+ * Linux defers cgroup_file_notify's work to kernfs_notify_workfn. */
 static void notify_main(void)
 {
     arch_irq_enable();

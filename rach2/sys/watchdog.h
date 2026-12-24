@@ -49,11 +49,11 @@ void watchdog_init(void);
 
 /**
  * Run the detectors' part of this processor's tick, from the tick's router
- * before it takes the big lock, which a processor locked up with
- * interrupts off may hold for good: count the tick, run the watchdog's
- * timer each sample period, 2 x `watchdog_thresh` / 5 seconds, and report a
- * soft lockup on this processor or a hard lockup on the next. `params` is
- * the frame the tick interrupted. Interrupts are off.
+ * before any handler, which may wait for a lock that a processor locked up
+ * holds for good: count the tick, run the watchdog's timer each sample period,
+ * 2 x `watchdog_thresh` / 5 seconds, and report a soft lockup on this processor
+ * or a hard lockup on the next. `params` is the frame the tick interrupted.
+ * Interrupts are off.
  */
 void watchdog_tick(isr_params_t *params);
 
