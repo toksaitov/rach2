@@ -21832,20 +21832,32 @@ static void stat_times_from_stat64(struct linux_stat *kst, const struct kstat *s
     kst->st_ctime_nsec = s64->st_ctime_nsec;
 }
 
-/** Copy `kst` out to the user's old stat `st`, each field cut to the old one's
- * width, with the owner and group the caller's user namespace sees, as
- * `stat64_put` does: 0 or -EFAULT. */
+/** The id `id` in the 16 bits of the old stat: Linux's `high2lowuid`, which
+ * has 65534 for one too wide, since a cut 65536 would read as root. */
+static unsigned short old_id(uint32_t id)
+{
+    return (unsigned short)(id > 0xFFFFu ? NS_OVERFLOW_ID : id);
+}
+
+/** Copy `kst` out to the user's old stat `st`, with the owner and group the
+ * caller's user namespace sees, as `stat64_put` does: 0, -EFAULT, or
+ * -EOVERFLOW for an inode number, a link count or a size too wide for its
+ * field, as Linux's `cp_new_stat` answers (fs/stat.c). */
 static int32_t old_stat_put(struct linux_stat __user *st, const struct kstat *kst)
 {
     struct linux_stat old;
 
+    if (kst->st_ino > 0xFFFFFFFFu || kst->st_nlink > 0xFFFFu || kst->st_size < 0 ||
+        kst->st_size > 0x7FFFFFFF) {
+        return -EOVERFLOW;
+    }
     k_memset(&old, 0, sizeof(old));
     old.st_dev = (unsigned long)kst->st_dev;
     old.st_ino = (unsigned long)kst->st_ino;
     old.st_mode = (unsigned short)kst->st_mode;
     old.st_nlink = (unsigned short)kst->st_nlink;
-    old.st_uid = (unsigned short)uid_seen(kst->st_uid);
-    old.st_gid = (unsigned short)gid_seen(kst->st_gid);
+    old.st_uid = old_id(uid_seen(kst->st_uid));
+    old.st_gid = old_id(gid_seen(kst->st_gid));
     old.st_rdev = (unsigned long)kst->st_rdev;
     old.st_size = (unsigned long)kst->st_size;
     old.st_blksize = (unsigned long)kst->st_blksize;
@@ -21858,7 +21870,8 @@ static int32_t old_stat_put(struct linux_stat __user *st, const struct kstat *ks
  * The core of the old stat(2) and lstat(2): the attributes stat64 gives for the
  * user path `path` (`stat_user_path`), a final link followed when `follow`,
  * into the old `struct linux_stat` at `st`. Returns 0 or a negative errno:
- * -EFAULT for a NULL pointer or a copy that fails, or the path's error.
+ * -EFAULT for a NULL pointer or a copy that fails, -EOVERFLOW for a file the
+ * structure cannot describe (`old_stat_put`), or the path's error.
  */
 static int32_t do_old_stat(const char __user *path, struct linux_stat __user *st, int follow)
 {
