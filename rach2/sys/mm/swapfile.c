@@ -62,8 +62,9 @@ struct swap_file {
     struct open_file *wres;
 };
 
-/* swapon and swapoff, one at a time, as Linux's swapon_mutex; swapoff keeps it
- * across the reading back, and nothing else takes it. */
+/* The areas' files and their order, as Linux's swapon_mutex: held for a swapon
+ * and for the steps of a swapoff before and after it reads the pages back, so
+ * that a swapon waits for no swapoff (mm/swapfile.c). */
 static struct mutex _swapon_mutex = {0,
                                      -1,
                                      0,
@@ -71,6 +72,19 @@ static struct mutex _swapon_mutex = {0,
 #ifdef RACH2_LOCKDEP
                                      ,
                                      LOCKDEP_MAP_STATIC("swapon_mutex")
+#endif
+};
+
+/* The swapoffs, one at a time, since each marks the address spaces it has
+ * searched (`swap_area_drain`) and asks whether what is committed fits without
+ * its area. Taken before `_swapon_mutex`. */
+static struct mutex _swapoff_mutex = {0,
+                                      -1,
+                                      0,
+                                      {0}
+#ifdef RACH2_LOCKDEP
+                                      ,
+                                      LOCKDEP_MAP_STATIC("swapoff_mutex")
 #endif
 };
 
@@ -737,40 +751,50 @@ int swap_on(const char *path, int flags)
     return 0;
 }
 
-int swap_off(const char *path)
+/**
+ * Find the area whose device or file `path` names, once what is committed fits
+ * without it, as Linux's swapoff asks first (security_vm_enough_memory_mm),
+ * which only overcommit 2 refuses: its index, or `swap_off`'s errno. The big
+ * lock is held for the walk and the device tree, as in `take_path`.
+ */
+static int off_find(const char *path)
 {
     struct vfs_ref ref;
     struct vfs_stat st;
-    int index, rc;
+    int index = -1, rc;
 
     mutex_lock(&_swapon_mutex);
-    bkl_enter(); /* for the walk and the device tree, as `take_path` */
+    bkl_enter();
     rc = vfs_resolve(0, path, 0, &ref, 0, 0);
-    if (rc != 0) {
-        bkl_exit();
-        mutex_unlock(&_swapon_mutex);
-        return rc;
-    }
-    rc = vfs_getattr(ref.mnt, ref.node, &st);
-    index = rc == 0 ? area_of(&ref, &st) : -1;
-    vfs_ref_release(&ref);
-    bkl_exit();
-    if (rc != 0 || index < 0) {
-        mutex_unlock(&_swapon_mutex);
-        return rc ? rc : -EINVAL;
-    }
-    /* Linux's swapoff asks first whether what is committed fits without the
-     * area (security_vm_enough_memory_mm), which only overcommit 2 refuses. */
-    rc = commit_check(current_proc && current_proc->mm ? &current_proc->mm->vm : NULL,
-                      swap_areas[index].usable, 0);
-    if (rc != 0) {
-        mutex_unlock(&_swapon_mutex);
-        return rc;
-    }
-    rc = swap_area_drain(index);
     if (rc == 0) {
-        struct swap_area a = swap_areas[index];
+        rc = vfs_getattr(ref.mnt, ref.node, &st);
+        index = rc == 0 ? area_of(&ref, &st) : -1;
+        vfs_ref_release(&ref);
+    }
+    bkl_exit();
+    if (rc == 0 && index < 0) {
+        rc = -EINVAL;
+    }
+    if (rc == 0) {
+        rc = commit_check(current_proc && current_proc->mm ? &current_proc->mm->vm : NULL,
+                          swap_areas[index].usable, 0);
+    }
+    mutex_unlock(&_swapon_mutex);
+    return rc ? rc : index;
+}
 
+int swap_off(const char *path)
+{
+    int index, rc;
+
+    mutex_lock(&_swapoff_mutex);
+    index = off_find(path);
+    rc = index < 0 ? index : swap_area_drain(index);
+    if (rc == 0) {
+        struct swap_area a;
+
+        mutex_lock(&_swapon_mutex);
+        a = swap_areas[index];
         swap_area_forget(index);
         if (a.prio < 0) {
             _least_prio++;
@@ -778,8 +802,9 @@ int swap_off(const char *path)
         area_free(&a);
         klog(KLOG_INFO, "swap", "off: %s", _files[index].path);
         file_release(&_files[index]);
+        mutex_unlock(&_swapon_mutex);
     }
-    mutex_unlock(&_swapon_mutex);
+    mutex_unlock(&_swapoff_mutex);
     return rc;
 }
 
