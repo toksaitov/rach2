@@ -731,9 +731,8 @@ static int loop_take_desc(const struct open_file *ofd, struct vfs_ref *ref)
  * Resolution and open run under the same lock, which the caller keeps
  * through publication on success, so no writer can relocate the node between
  * these steps. A shared mapping made while the sync slept is found here too: a
- * disk file's looks for a device under the lock the caller keeps, and one of
- * a file in memory is made under the big lock, and nothing between this check
- * and the publication sleeps.
+ * disk file's looks for a device under the lock the caller keeps, and
+ * `loop_publish` looks for one of a file in memory again.
  */
 static int loop_prepare(struct vfs_ref *ref, void *handle, struct vfs_stat *st, uint32_t *seen)
 {
@@ -757,12 +756,17 @@ static int loop_prepare(struct vfs_ref *ref, void *handle, struct vfs_stat *st, 
  * Fill in `loop`'s device over the file `node` of `loop->mnt`, `size` bytes
  * on the device `backing`, and publish it under `loop_lock`, after every
  * field a transfer reads is set. `phase` is where the first byte lies in
- * a sector of the medium. Publish the file's identity with it.
+ * a sector of the medium. Publish the file's identity with it: 0, or -EBUSY
+ * with only `node` set, for `loop_release`, when a file in memory has a
+ * mapping whose stores reach it by now. mmap takes no lock that keeps it out,
+ * but counts such a mapping before it asks `loop_backs`, so the look at the
+ * count in the hold that publishes finds it, or mmap finds the device.
  */
-static void loop_publish(struct loop_device *loop, void *node, block_device_t *backing,
-                         uint64_t size, uint32_t phase)
+static int loop_publish(struct loop_device *loop, void *node, block_device_t *backing,
+                        uint64_t size, uint32_t phase)
 {
     uint32_t flags;
+    int rc = 0;
 
     loop->dev.sector_size = BLOCK_SECTOR_SIZE;
     loop->dev.sector_count = size / BLOCK_SECTOR_SIZE;
@@ -778,10 +782,15 @@ static void loop_publish(struct loop_device *loop, void *node, block_device_t *b
     loop->dev.backing = backing;
     loop->dev.drvdata = loop;
     flags = spin_lock_irqsave(&loop_lock);
-    loop->base = vfs_mount_base(loop->mnt);
     loop->node = node;
-    loop->attached = 1;
+    if (filemap_memory_shared_writable(loop->mnt, node)) {
+        rc = -EBUSY;
+    } else {
+        loop->base = vfs_mount_base(loop->mnt);
+        loop->attached = 1;
+    }
     spin_unlock_irqrestore(&loop_lock, flags);
+    return rc;
 }
 
 /**
@@ -940,9 +949,12 @@ static int loop_attach_from(int index, const char *path, const struct open_file 
     k_strncpy(loop->path, path, sizeof(loop->path));
     loop->path[sizeof(loop->path) - 1] = '\0';
     loop->attaching = 0;
-    loop_publish(loop, ref.node, ref.mnt->dev, st.size, loop_phase(&ref, handle));
-
+    rc = loop_publish(loop, ref.node, ref.mnt->dev, st.size, loop_phase(&ref, handle));
     vfs_node_unlock(&ref);
+    if (rc != 0) {
+        loop_release(loop);
+        return rc;
+    }
 
     klog(KLOG_INFO, "loop", "loop%d: %s, %u sectors, %s", index, loop->path,
          (uint32_t)(st.size / BLOCK_SECTOR_SIZE), loop->writable ? "read-write" : "read-only");

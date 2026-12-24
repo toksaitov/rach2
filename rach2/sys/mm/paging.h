@@ -576,6 +576,19 @@ void paging_zap_where(int (*match)(const struct vma *r, void *arg, uintptr_t *lo
                       void *arg);
 
 /**
+ * Unmap the pages from page `first` on of the file in memory whose list of
+ * spaces is `s` (`struct vm_file`'s `cut_spaces`) from every address space,
+ * for a truncation that has set the size and frees them next, as Linux's
+ * shmem_setattr calls unmap_mapping_range between i_size_write and
+ * shmem_truncate_range (mm/shmem.c), a private mapping's copies among them.
+ * A fault that asks the file for a page after the size was set gets none of
+ * these, and one that asked before had joined the list, so that the walk
+ * moves its space's count of zaps and it maps nothing. Each space is changed
+ * as `paging_zap_spaces` changes it. It needs no big lock.
+ */
+void paging_cut_spaces(struct vm_spaces *s, uint32_t first);
+
+/**
  * Take write access from every entry of the pages `first` to `end - 1` of
  * the file whose write-back list is `s` (`struct vm_file`'s `wb_spaces`),
  * in each region whose file keeps that list, in the spaces on the list

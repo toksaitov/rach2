@@ -360,6 +360,7 @@ static int32_t vcpu_mmap(fd_entry_t *e, struct vma *vma)
             return -ENOMEM;
         }
         c->vf.refs = 1;
+        c->vf.regions = 1;
         c->vf.fill = run_copy_fill;
         c->vf.release = run_copy_release;
         c->vcpu = v;

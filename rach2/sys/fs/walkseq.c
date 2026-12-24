@@ -312,6 +312,8 @@ static void seen_clear(struct walk_seen *s, int ask)
     s->others_read = 0;
     s->raced = 0;
     s->full = 0;
+    s->dir_mode = 0;
+    s->dir_uid = 0;
     s->n = 0;
 }
 

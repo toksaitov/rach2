@@ -184,25 +184,94 @@ int ext2_node_hold_live(struct ext2_node *n)
 }
 
 /**
+ * Begin a change of `n`, whose lock the caller holds, that a reader without the
+ * lock must see whole (`node_size`, `ext2_walk_attrs`): `n->seq` is odd until
+ * `node_seq_end`, as Linux's `i_size_write` keeps a sequence around the size of
+ * a 32-bit kernel (include/linux/fs.h:976-981). Interrupts stay off while the
+ * count is odd: an interrupt waiting for the big lock must not stop a writer
+ * whose reader holds that lock. The interrupt state, for `node_seq_end`.
+ */
+static uint32_t node_seq_begin(struct ext2_node *n)
+{
+    volatile unsigned int *seq = (volatile unsigned int *)&n->seq;
+    uint32_t flags = kirq_save();
+
+    (void)arch_atomic_xchg(seq, *seq + 1u);
+    return flags;
+}
+
+/** End the change `node_seq_begin` began, which answered `flags`. */
+static void node_seq_end(struct ext2_node *n, uint32_t flags)
+{
+    volatile unsigned int *seq = (volatile unsigned int *)&n->seq;
+
+    (void)arch_atomic_xchg(seq, *seq + 1u);
+    kirq_restore(flags);
+}
+
+/** `n->seq` once it is even, for a reader without the lock, which reads again
+ * when `node_seq_passed` says so. */
+static uint32_t node_seq_read(const struct ext2_node *n)
+{
+    const volatile unsigned int *seq = (const volatile unsigned int *)&n->seq;
+    unsigned int at;
+
+    while ((at = *seq) & 1u) {
+    }
+    k_barrier();
+    return at;
+}
+
+/** Whether a change of `n` began since `node_seq_read` answered `at`. */
+static int node_seq_passed(const struct ext2_node *n, uint32_t at)
+{
+    k_barrier();
+    return *(const volatile unsigned int *)&n->seq != at;
+}
+
+/**
  * Set the size of `n`, whose lock the caller holds, without its mark, for a
  * piece of the file-write batch, which holds the node until its drain stores
  * it: stored so that `node_size` reads it whole without the lock, since on
  * i686 the 64-bit store is two, and a reader between them would see half of
- * each. `size_seq` is odd while the size changes, as Linux's `i_size_write`
- * keeps a sequence around the size of a 32-bit kernel
- * (include/linux/fs.h:976-981). Interrupts stay off while the count is odd:
- * an interrupt waiting for the big lock must not stop a writer whose reader
- * holds that lock.
+ * each.
  */
 void ext2_node_size_batch(struct ext2_node *n, uint64_t size)
 {
-    volatile unsigned int *seq = (volatile unsigned int *)&n->size_seq;
-    uint32_t flags = kirq_save();
+    uint32_t flags = node_seq_begin(n);
 
-    (void)arch_atomic_xchg(seq, *seq + 1u);
     n->size = size;
-    (void)arch_atomic_xchg(seq, *seq + 1u);
-    kirq_restore(flags);
+    node_seq_end(n, flags);
+}
+
+/**
+ * Set those of the mode's permission bits, the owner and the group of `n`,
+ * whose lock the caller holds, that `what` selects (VFS_SET_ bits) from `st`,
+ * and mark the node (`ext2_node_dirty`). A reader without the lock sees all of
+ * the change or none (`ext2_walk_attrs`): a chown of a set-id program clears
+ * the bit and gives the file to its new owner, and an exec that saw the old
+ * mode with the new owner would run it as that owner. Linux reads the three
+ * under the inode's lock there (`bprm_fill_uid`, fs/exec.c).
+ */
+void ext2_node_rights_set(struct ext2_node *n, int what, const struct vfs_stat *st)
+{
+    uint32_t flags;
+
+    if (!(what & (VFS_SET_MODE | VFS_SET_UID | VFS_SET_GID))) {
+        return;
+    }
+    ext2_node_dirty(n);
+    flags = node_seq_begin(n);
+    if (what & VFS_SET_MODE) {
+        n->mode = (n->mode & S_IFMT_) | (st->mode & 07777u);
+    }
+    if (what & VFS_SET_UID) {
+        n->uid = st->uid;
+    }
+    if (what & VFS_SET_GID) {
+        n->gid = st->gid;
+    }
+    node_seq_end(n, flags);
 }
 
 /** Set the size of `n`, whose lock the caller holds, as
@@ -217,17 +286,13 @@ void ext2_node_size_set(struct ext2_node *n, uint64_t size)
  * reads it under the sequence (include/linux/fs.h:947-956). */
 static uint64_t node_size(const struct ext2_node *n)
 {
-    const volatile unsigned int *seq = (const volatile unsigned int *)&n->size_seq;
-    unsigned int at;
+    uint32_t at;
     uint64_t size;
 
     do {
-        while ((at = *seq) & 1u) {
-        }
-        k_barrier();
+        at = node_seq_read(n);
         size = *(const volatile uint64_t *)&n->size;
-        k_barrier();
-    } while (*seq != at);
+    } while (node_seq_passed(n, at));
     return size;
 }
 
@@ -2332,26 +2397,31 @@ int ext2_read_data(struct ext2_mount *em, const struct ext2_node *n, uint64_t of
 /* ---- attributes ---- */
 
 /** Read the held inode's type, permissions, owner IDs and the flags lsattr
- * sees, for a path walk and the guards of a change (`walk_attrs`). */
+ * sees, for a path walk and the guards of a change (`walk_attrs`), with no
+ * lock: the first three as one change left them (`ext2_node_rights_set`). */
 static void ext2_walk_attrs(void *node, struct vfs_stat *st)
 {
     const struct ext2_node *n = node;
+    uint32_t at;
 
-    st->mode = n->mode;
-    st->uid = n->uid;
-    st->gid = n->gid;
+    do {
+        at = node_seq_read(n);
+        st->mode = n->mode;
+        st->uid = n->uid;
+        st->gid = n->gid;
+    } while (node_seq_passed(n, at));
     st->flags = n->flags & EXT2_FL_USER_VISIBLE;
     st->flags_known = 1;
 }
 
 /**
  * The `getattr` of `vfs_ops`: the inode's fields as the node has them, with
- * `i_blocks`, the generation and the flags lsattr sees, copied with no lock:
- * under the big lock in one step, since a change of a node is made between
- * sleeps, and without it a word at a time, the size whole (`node_size`), as
- * Linux's `generic_fillattr` reads the inode without its lock. A device's
- * numbers are in the old encoding in the first
- * pointer word, major and minor a byte each, or in the new one in the second
+ * `i_blocks`, the generation and the flags lsattr sees, copied with no lock a
+ * word at a time, as Linux's `generic_fillattr` reads the inode without its
+ * lock, but for the size (`node_size`) and the mode with the owner and group
+ * (`ext2_walk_attrs`), each read whole. A device's numbers are in the old
+ * encoding in the first pointer word, major and minor a byte each, or in the
+ * new one in the second
  * when the first is zero, and `rdev` packs them as the kernel does. Always
  * 0.
  */
@@ -3468,8 +3538,9 @@ int ext2_em_strict(const struct ext2_mount *em)
 
 /**
  * Take the big lock for what it still keeps when the caller runs without
- * it, as a writer of a file's data and an operation on names do: the node
- * table's walks and changes and the VFS's flags of the mount. 1 when taken, for
+ * it, as a writer of a file's data, a change of its attributes and an
+ * operation on names do: the node table's walks and changes and the VFS's
+ * flags of the mount. 1 when taken, for
  * `ext2_big_exit`, and 0 when the caller held it. The caller holds no
  * spinlock. A sleep lets the lock go and takes it back, as every holder's
  * does.

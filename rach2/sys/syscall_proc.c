@@ -8998,20 +8998,52 @@ static uint32_t mmap_never(const fd_entry_t *e, int shared, int served)
 }
 
 /**
- * Make the mapping `mmap_file` has checked, of the file of `e`, shared or not,
- * into `src->file`: of the pages `sh` of a file in memory, of a file on ext2
- * (`disk`), or of any other. It is made without the big lock, but for a file
- * in memory, whose pages have no lock of their own, and a file of the KRFFS
- * root, whose holders an unlink counts under it (`filemap_holds`). 0;
- * -EBUSY for a mapping whose stores would reach a file that backs a loop
- * device, one attached since the look here too, which the making finds under
- * the file's lock; or -ENOMEM.
+ * What a shared mapping of the protection `*prot`, through the descriptor
+ * `e`, may do to the file in memory it shows (`filemap_mapped`), whose pages
+ * are `sh`: one sealed against writing is mapped writable by no descriptor,
+ * -EPERM, and its mapping to read is never made writable, as Linux's
+ * memfd_check_seals_mmap has it. 1 for a mapping that may be written, which
+ * is counted (`shmem_map_writable`) and refuses the seal while it lives, and
+ * 0 for any other. -EBUSY while the file backs a loop device, which is asked
+ * after the count, as `loop_publish` needs.
  */
-static int32_t mmap_file_make(const fd_entry_t *e, int shared, struct shmem *sh, int disk,
-                              struct map_source *src)
+static int mmap_writable(const fd_entry_t *e, struct shmem *sh, uint32_t *prot)
 {
-    int stores = shared && (sh || disk) && (e->flags & FD_FLAG_WRITE);
-    int big = sh || fd_root_node(e);
+    if (tmpfs_seals(filemap_mapped(e)->ofd->vnode) & (TMPFS_SEAL_WRITE | TMPFS_SEAL_FUTURE_WRITE)) {
+        if (*prot & VM_PROT_WRITE) {
+            return -EPERM;
+        }
+        *prot |= VM_PROT_NOWRITE;
+    }
+    if (*prot & VM_PROT_NOWRITE) {
+        return 0;
+    }
+    if (shmem_map_writable(sh) != 0) {
+        return -EPERM; /* sealed since the look */
+    }
+    if (loop_backs(e->ofd->vmnt, e->ofd->vnode)) {
+        shmem_unmap_writable(sh);
+        return -EBUSY;
+    }
+    return 1;
+}
+
+/**
+ * Make the mapping `mmap_file` has checked, of the file of `e`, shared or not,
+ * into `src->file`: of the pages `sh` of a file in memory, `writable` when it
+ * is counted as one that may write them (`mmap_writable`), of a file on ext2
+ * (`disk`), or of any other. It is made without the big lock, but for a file
+ * of the KRFFS root, whose holders an unlink counts under it
+ * (`filemap_holds`). 0; -EBUSY for a mapping whose stores would reach a file
+ * on ext2 that backs a loop device, one attached since the look here too,
+ * which the making finds under the file's lock; or -ENOMEM, with the count
+ * given back.
+ */
+static int32_t mmap_file_make(const fd_entry_t *e, int shared, struct shmem *sh, int writable,
+                              int disk, struct map_source *src)
+{
+    int stores = shared && disk && (e->flags & FD_FLAG_WRITE);
+    int big = fd_root_node(e) != NULL;
     int32_t rc = 0;
 
     if (big) {
@@ -9021,7 +9053,7 @@ static int32_t mmap_file_make(const fd_entry_t *e, int shared, struct shmem *sh,
         rc = -EBUSY;
     } else {
         src->file = !shared ? filemap_private(e, sh, disk)
-                    : sh    ? filemap_shared(e, sh)
+                    : sh    ? filemap_shared(e, sh, writable)
                     : disk  ? filemap_disk_shared(e)
                             : filemap_new(e);
         if (!src->file) {
@@ -9030,6 +9062,9 @@ static int32_t mmap_file_make(const fd_entry_t *e, int shared, struct shmem *sh,
     }
     if (big) {
         bkl_exit();
+    }
+    if (rc != 0 && writable) {
+        shmem_unmap_writable(sh);
     }
     return rc;
 }
@@ -9050,9 +9085,10 @@ static int32_t mmap_file_make(const fd_entry_t *e, int shared, struct shmem *sh,
  * numbers follow names, is served as a private one when it is read-only,
  * which reads the same bytes, and fails with ENODEV when it may be written.
  * The rights mprotect may never give the mapping are marked (`mmap_never`).
- * A file of memfd_secret maps as `mmap_secret` says. The file's path is
- * built at each reading of /proc/PID/maps (`procfs_maps_names`), as Linux's
- * d_path at that read. A file on ext2 is aligned as MAP_THP_FILE, as
+ * A file of memfd_secret maps as `mmap_secret` says, and a file in memory
+ * shared as `mmap_writable` says. The file's path is built at each reading
+ * of /proc/PID/maps (`procfs_maps_names`), as Linux's d_path at that read. A
+ * file on ext2 is aligned as MAP_THP_FILE, as
  * Linux's ext2 and ext4 align theirs and its overlay does not. A FUSE file
  * that passes through to a backing file maps that file in its place
  * (`fuse_map_backing`), as Linux's `backing_file_mmap` does, keeping the
@@ -9066,7 +9102,7 @@ static int32_t mmap_file(fd_entry_t *e, int shared, struct map_source *src)
     const fd_entry_t *mapped;
     struct open_file *via;
     struct shmem *sh;
-    int disk;
+    int disk, writable = 0;
     int32_t rc = filemap_check(e, shared, src->prot);
 
     if (rc != 0) {
@@ -9092,9 +9128,12 @@ static int32_t mmap_file(fd_entry_t *e, int shared, struct map_source *src)
         return -ENODEV;
     }
     src->prot |= mmap_never(e, shared, !sh && !disk);
+    if (shared && sh && (writable = mmap_writable(e, sh, &src->prot)) < 0) {
+        return writable;
+    }
     src->type = shared && (sh || disk) ? VM_SHARED : VM_FILE;
     src->thp = e->ofd->vmnt->type == &vfs_ext2_type ? MAP_THP_FILE : MAP_THP_NONE;
-    return mmap_file_make(e, shared, sh, disk, src);
+    return mmap_file_make(e, shared, sh, writable, disk, src);
 }
 
 /**
@@ -9172,9 +9211,8 @@ static int mmap_reserves(uint32_t flags)
  * the committed memory, or each page as it is touched when the policy
  * takes MAP_NORESERVE (`mmap_reserves`), as Linux's shmem_zero_setup does,
  * and is -ENOMEM when the overcommit policy refuses the charge. It is
- * called without the big lock, which it takes for shared anonymous memory
- * and as the two halves say, and the call's hold of the descriptor
- * (`fd_get`) keeps the file. It may sleep.
+ * called without the big lock, which it takes as the two halves say, and the
+ * call's hold of the descriptor (`fd_get`) keeps the file. It may sleep.
  */
 static int32_t mmap_backing(uint32_t flags, int fd, uintptr_t len, struct map_source *src)
 {
@@ -9204,7 +9242,6 @@ static int32_t mmap_backing(uint32_t flags, int fd, uintptr_t len, struct map_so
     }
     src->pgoff = 0;
     if (shared) {
-        bkl_enter();
         src->file = filemap_anon_shared();
         src->type = VM_SHARED;
         if (!src->file) {
@@ -9213,10 +9250,9 @@ static int32_t mmap_backing(uint32_t flags, int fd, uintptr_t len, struct map_so
             filemap_shmem(src->file)->commit_each = 1;
         } else if ((rc = shmem_commit(filemap_shmem(src->file), (uint32_t)(len / PAGE_SIZE))) !=
                    0) {
-            vm_file_put(src->file);
+            vm_file_unmap(src->file);
             src->file = NULL;
         }
-        bkl_exit();
         return rc;
     }
     if (flags & MAP_ANONYMOUS) {
@@ -9423,7 +9459,7 @@ static long mmap_install(uintptr_t addr, uintptr_t len, uint32_t flags, uint32_t
         rc = -ENOMEM;
         vma_exhausted("mmap");
     }
-    vm_file_put(src->file);
+    vm_file_unmap(src->file);
     regions_end(mm);
     return rc == 0 ? (long)base : rc;
 }
@@ -9576,6 +9612,7 @@ long mmap_shm(struct open_file *ofd, uintptr_t addr, uintptr_t len, uint32_t acc
                     ((access & SHM_MAP_EXEC) ? PROT_EXEC : 0u);
     struct map_source src;
     fd_entry_t e;
+    int writable;
 
     if (!current_proc || !current_proc->mm) {
         kfree(path);
@@ -9589,8 +9626,16 @@ long mmap_shm(struct open_file *ofd, uintptr_t addr, uintptr_t len, uint32_t acc
     src.pgoff = 0;
     src.type = VM_SHARED;
     src.thp = MAP_THP_NONE;
-    src.file = filemap_shared(&e, tmpfs_shmem(ofd->vnode));
+    writable = !(src.prot & VM_PROT_NOWRITE);
+    if (writable && shmem_map_writable(tmpfs_shmem(ofd->vnode)) != 0) {
+        kfree(path);
+        return -EACCES; /* no seal is ever added to a segment */
+    }
+    src.file = filemap_shared(&e, tmpfs_shmem(ofd->vnode), writable);
     if (!src.file) {
+        if (writable) {
+            shmem_unmap_writable(tmpfs_shmem(ofd->vnode));
+        }
         kfree(path);
         return -ENOMEM;
     }
@@ -9986,7 +10031,7 @@ static long remap_move(vm_space_t *vm, vma_t *r, uintptr_t addr, uintptr_t len, 
         return -ENOMEM;
     }
     mmn_notify(current_proc->mm, MMN_UNMAP, addr, addr + len);
-    vm_file_get(like.file);
+    vm_file_map(like.file);
     (void)vm_policy_get(like.policy);
     (void)vm_detach(vm, addr, addr + len);
     unmap_user_range(current_proc->mm, addr, addr + len);
@@ -9997,7 +10042,7 @@ static long remap_move(vm_space_t *vm, vma_t *r, uintptr_t addr, uintptr_t len, 
         (void)vm_guard_set(vm, to, to + moved, 0);
         unmap_user_range_as(current_proc->mm, to, to + moved, &like);
     }
-    vm_file_put(like.file);
+    vm_file_unmap(like.file);
     vm_policy_put(like.policy);
     return rc != 0 ? -ENOMEM : (long)to;
 }

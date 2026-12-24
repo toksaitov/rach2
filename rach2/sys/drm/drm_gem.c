@@ -899,6 +899,7 @@ struct drm_gem_shmem_object *drm_gem_shmem_create(struct drm_device *dev, uint64
         return NULL;
     }
     drm_gem_object_init(dev, &s->base, size, &shmem_funcs);
+    shmem_init(&s->pages);
     s->pages.size = size;
     s->map_wc = map_wc;
     s->base.map_wc = map_wc;

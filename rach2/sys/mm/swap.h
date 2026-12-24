@@ -224,6 +224,11 @@ int swap_cache_add(uintptr_t phys, swap_slot_t *s, int batched);
  */
 uint32_t swap_unmap_flushed(uintptr_t phys, int unmapped);
 
+/** Whether the swap cache holds the frame `phys` for slot `s`, for a caller
+ * that keeps an entry that names the slot, so that the answer lasts. Any
+ * context. */
+int swap_cache_is(uintptr_t phys, swap_slot_t s);
+
 /** Whether the frame `phys` is in the swap cache. Any context. */
 int swap_cache_has(uintptr_t phys);
 

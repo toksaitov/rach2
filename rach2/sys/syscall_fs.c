@@ -965,9 +965,10 @@ static void big_give(int taken)
     }
 }
 
-/** Report the events `mask` of the description `ofd` to inotify, under the
- * big lock, which is taken unless the caller holds it, and only when a
- * watch may want one of them (`inotify_desc_wanted`). */
+/** Report the events `mask` of the description `ofd` to inotify, only when a
+ * watch may want one of them (`inotify_desc_wanted`): under inotify's own lock
+ * for a file, whose number and directory the description has, and under the big
+ * lock, taken unless the caller holds it, for a device, whose node is asked. */
 static void desc_told(struct open_file *ofd, uint32_t mask)
 {
     int big;
@@ -975,7 +976,7 @@ static void desc_told(struct open_file *ofd, uint32_t mask)
     if (!inotify_desc_wanted(ofd, mask)) {
         return;
     }
-    big = big_take();
+    big = ofd->vmnt ? 0 : big_take();
     inotify_desc(ofd, mask);
     big_give(big);
 }
@@ -1787,10 +1788,10 @@ static int rw_call_lock(const fd_entry_t *e, uint32_t free);
  * mappings lose pages past the new end (`filemap_file_truncated`), under the
  * file's lock on a type whose changes take it (`file_lock`), so that no
  * write-back of a mapped page past the new end comes between the two and no
- * fault brings one in again. A length that grows the file
- * past the caller's RLIMIT_FSIZE is -EFBIG with SIGXFSZ, judged under the same
- * locks (`fsize_growth_refused`), and on FAT32 and exFAT under the namespace
- * lock (`size_ns_lock`); a shrink is never refused. 0 or a negative errno.
+ * fault brings one in again. A length that grows the file past the caller's
+ * RLIMIT_FSIZE is -EFBIG with SIGXFSZ, judged under the same locks
+ * (`fsize_growth_refused`), and on FAT32 and exFAT under the namespace lock
+ * (`size_ns_lock`); a shrink is never refused. 0 or a negative errno.
  */
 static long ftruncate_fd(int fd, long long length)
 {
@@ -3502,19 +3503,19 @@ static int name_walk_try(int dirfd, char *raw, int text, struct name_walk *w)
 }
 
 /**
- * Walk to the directory of the last name of `raw`, a path copied once from
- * the caller (`user_text`) and relative to `dirfd`, for a call that changes
- * that name, without the big lock, as Linux's `filename_parentat` walks there
- * under RCU first (fs/namei.c in 6.12): 0 with what it found in `*w`, for
- * `name_walk_end`. `raw` is as it was again when this returns. The directory
- * is on a type whose files have locks of their own (`file_locked`), ext2, whose
- * changes need no big lock, or on a tmpfs, for whose change the caller takes it
+ * Walk to the directory of the last name of `raw`, a path copied once from the
+ * caller (`user_text`) and relative to `dirfd`, for a call that changes that
+ * name, without the big lock, as Linux's `filename_parentat` walks there under
+ * RCU first (fs/namei.c in 6.12): 0 with what it found in `*w`, for
+ * `name_walk_end`. `raw` is as it was again when this returns. The directory is
+ * on a type whose files have locks of their own (`file_locked`), whose changes
+ * need no big lock, or on an overlay, for whose change the caller takes it
  * (`name_big_take`). With `text` the whole path comes too, and the directory is
  * on the first alone. A negative errno, the walk's -ENOENT among them;
- * CALL_AGAIN when a change on its own path came meanwhile
- * (`walk_seen_raced`), for another try; or CALL_LOCKED for a path the walk
- * does not finish without the big lock, a last name of "." or "..", and
- * another type, each of which the call takes under that lock.
+ * CALL_AGAIN when a change on its own path came meanwhile (`walk_seen_raced`),
+ * for another try; or CALL_LOCKED for a path the walk does not finish without
+ * the big lock, a last name of "." or "..", and another type, each of which the
+ * call takes under that lock.
  */
 static int name_walk(int dirfd, char *raw, int text, struct name_walk *w)
 {
@@ -3531,7 +3532,7 @@ static void name_walk_end(struct name_walk *w)
 }
 
 /** Take the big lock for a change of the name `w` found when its type needs
- * it: a tmpfs, whose directories have no locks of their own. What `big_take`
+ * it: an overlay, whose directories have no locks of their own. What `big_take`
  * says, for `big_give`. */
 static int name_big_take(const struct name_walk *w)
 {
@@ -3617,6 +3618,62 @@ static int32_t name_change_from_user(int dirfd, const char __user *upath, name_c
     return rc;
 }
 
+/* The file a path names, which `file_walk` found without the big lock and
+ * `vfs_cached_release` of `ref` gives back. */
+struct file_walk {
+    struct vfs_ref ref;      /* held, its mount entered */
+    struct unlocked_path up; /* the walk's, with what it read */
+    struct vfs_stamp st;     /* of `up.seen`, for `walk_handoff` */
+    int dir;                 /* how the path names a directory (`path_names_dir`) */
+};
+
+/**
+ * One walk to the file that `raw`, a path copied once from the caller
+ * (`user_text`) and relative to `dirfd`, names, without the big lock, for a
+ * call that changes the file itself or asks for its file system's state: a last
+ * symbolic link is followed with `follow`, and by a path that names a directory
+ * by its end, which must reach one. `flags` is 0 or VFS_WALK_LOCK, which
+ * `vfs_resolve_cached` explains. 0 with what it found in `*w`; a negative
+ * errno; CALL_AGAIN when a change on its own path came meanwhile
+ * (`walk_seen_raced`), for another try; or CALL_LOCKED for a path the walk does
+ * not finish without the big lock, one to a KRFFS, /proc, /sys or /dev among
+ * them.
+ */
+static int32_t file_walk(int dirfd, const char *raw, int follow, int flags, struct file_walk *w)
+{
+    struct vfs_stat st;
+    int32_t rc;
+
+    w->dir = 0;
+    rc = walk_text_begin(dirfd, raw, &w->dir, &w->up);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = resolve_unlocked(NULL, &w->up, flags | (follow || w->dir ? 0 : VFS_WALK_NOFOLLOW), &w->ref,
+                          NULL);
+    if (rc != 0) {
+        return rc != VFS_CACHED_MISS ? rc : walk_seen_raced(&w->up.seen) ? CALL_AGAIN : CALL_LOCKED;
+    }
+    if (w->dir) {
+        rc = vfs_getattr(w->ref.mnt, w->ref.node, &st);
+        rc = rc != 0 ? rc : (st.mode & S_IFMT) == S_IFDIR ? 0 : -ENOTDIR;
+        if (rc != 0) {
+            vfs_cached_release(&w->ref);
+            return rc;
+        }
+    }
+    vfs_stamp_init(&w->st, w->up.seen.seq, 1);
+    w->st.path = &w->up.seen;
+    return 0;
+}
+
+/** Whether a change of a file of `mnt`, of its attributes or its size, runs
+ * under the file's own lock without the big lock (`writes_unlocked`). */
+static int mnt_writes_unlocked(const struct vfs_mount *mnt)
+{
+    return vfs_mount_base(mnt)->type->writes_unlocked;
+}
+
 /** `path_from_user_dir` for a caller that does not ask how the path ends. */
 static int path_from_user(int dirfd, const char __user *upath, char **out)
 {
@@ -3656,6 +3713,15 @@ static int path_starts(const char *s, const char *prefix)
         prefix++;
     }
     return *prefix == '\0';
+}
+
+/** Whether a part of `name`, a path without its leading slash, may be a link of
+ * /proc or /dev to a process's object (`path_object_link`): a path below either
+ * but /dev/shm, which has none. */
+static int name_has_objects(const char *name)
+{
+    return path_starts(name, "proc/") ||
+           (path_starts(name, "dev/") && !path_starts(name, "dev/shm/"));
 }
 
 /**
@@ -3779,8 +3845,7 @@ static void ofd_record_path(struct open_file *ofd, const char *name)
     char *full = NULL;
     uint32_t len = (uint32_t)k_strlen(name);
 
-    if ((path_starts(name, "proc/") || path_starts(name, "dev/")) && len + 2 <= VFS_PATH_MAX &&
-        (full = path_buf_get()) != NULL) {
+    if (name_has_objects(name) && len + 2 <= VFS_PATH_MAX && (full = path_buf_get()) != NULL) {
         full[0] = '/';
         k_memcpy(full + 1, name, len + 1);
         path_expand_links(full);
@@ -3997,15 +4062,16 @@ static uint32_t write_setid_bits(uint32_t mode, uint32_t uid, uint32_t gid)
 /**
  * Clear the set-id bits and remove the file capabilities before changing a
  * held file's data or size; CAP_FSETID keeps the former alone. The caller
- * holds the file's write and node locks where its type has them. Returns 0,
- * or the error of reading or storing either.
+ * holds the file's write and node locks where its type has them, and the big
+ * lock on a type that does not set `writes_unlocked`. Returns 0, or the error
+ * of reading or storing either.
  */
 static int write_kill_setid(struct open_file *ofd)
 {
     struct vfs_mount *mnt = ofd->vmnt;
     struct vfs_stat st;
     uint32_t clear;
-    int rc, big;
+    int rc;
 
     rc = filecap_kill(mnt, ofd->vnode);
     if (rc != 0 || (!current_proc->cred->userns && cap_holds(current_proc, CAP_FSETID))) {
@@ -4019,7 +4085,6 @@ static int write_kill_setid(struct open_file *ofd)
     if (!clear) {
         return 0;
     }
-    big = big_take();
     if (mnt_is_root(vfs_mount_base(mnt))) {
         krffs_node_t *node = ofd->vnode;
         krffs_node_t head;
@@ -4040,7 +4105,6 @@ static int write_kill_setid(struct open_file *ofd)
             attr_told_desc(ofd, IN_ATTRIB, 0);
         }
     }
-    big_give(big);
     return rc;
 }
 
@@ -4464,6 +4528,22 @@ static struct vfs_mount *fd_mount(const fd_entry_t *e)
 static int attr_read_only(struct vfs_mount *mnt)
 {
     return mnt && (halted_root_mount(mnt) || vfs_mount_rdonly(mnt));
+}
+
+/** Store in the file `ref` those attributes of `st` that `what` selects
+ * (`vfs_setattr`), as a writer of the mount: one that a remount has made
+ * read-only since the call began is -EROFS here too, and none becomes so
+ * before the store is made (`fd_mount_write_begin`). The caller holds the
+ * file's lock and has made the call's checks. 0 or a negative errno. */
+static int32_t attr_store(const struct vfs_ref *ref, int what, const struct vfs_stat *st)
+{
+    int32_t rc = fd_mount_write_begin(ref->mnt);
+
+    if (rc == 0) {
+        rc = vfs_setattr(ref->mnt, ref->node, what, st);
+        fd_mount_write_end(ref->mnt);
+    }
+    return rc;
 }
 
 static int open_want(int flags);
@@ -6296,24 +6376,24 @@ static int32_t synth_path_reopen(const fd_entry_t *src, int flags)
 
 /**
  * Whether an open with O_CREAT and without O_EXCL may open the existing file
- * `ref`, found in the directory of attributes `dir`, as Linux's
- * may_create_in_sticky (fs/namei.c:1248-1291): 0, or -EACCES for a file in
- * a sticky directory that others may write, owned by neither the caller
- * nor the directory's owner. A regular file is judged so only under
- * fs.protected_regular and a FIFO under fs.protected_fifos, and at level 2
- * of its sysctl one in a directory its group may write is refused too;
- * any other kind is judged whatever the sysctls say, as Linux judges it.
- * Root is refused as well: the rule keeps a privileged program from writing
- * to a file another user made in its place. The caller holds `ref`.
+ * `ref`, found in a directory of mode `dir_mode` and owner `dir_uid`, as
+ * Linux's may_create_in_sticky (fs/namei.c:1248-1291): 0, or -EACCES for a file
+ * in a sticky directory that others may write, owned by neither the caller nor
+ * the directory's owner. A regular file is judged so only under
+ * fs.protected_regular and a FIFO under fs.protected_fifos, and at level 2 of
+ * its sysctl one in a directory its group may write is refused too; any other
+ * kind is judged whatever the sysctls say, as Linux judges it. Root is refused
+ * as well: the rule keeps a privileged program from writing to a file another
+ * user made in its place. The caller holds `ref`.
  */
-static int32_t may_create_in_sticky(const struct vfs_ref *ref, const struct vfs_stat *dir)
+static int32_t may_create_in_sticky(const struct vfs_ref *ref, uint32_t dir_mode, uint32_t dir_uid)
 {
     struct vfs_stat st;
     uint32_t type;
     int level = 1;
     int32_t rc;
 
-    if (!(dir->mode & 01000u)) {
+    if (!(dir_mode & 01000u)) {
         return 0;
     }
     rc = vfs_getattr(ref->mnt, ref->node, &st);
@@ -6326,10 +6406,10 @@ static int32_t may_create_in_sticky(const struct vfs_ref *ref, const struct vfs_
     } else if (type == S_IFIFO) {
         level = vfs_protected_fifos;
     }
-    if (level == 0 || st.uid == dir->uid || st.uid == current_fsuid()) {
+    if (level == 0 || st.uid == dir_uid || st.uid == current_fsuid()) {
         return 0;
     }
-    if ((dir->mode & 0002u) || (level >= 2 && (dir->mode & 0020u))) {
+    if ((dir_mode & 0002u) || (level >= 2 && (dir_mode & 0020u))) {
         return -EACCES;
     }
     return 0;
@@ -6376,7 +6456,8 @@ static int open_found(struct vfs_ref *ref, const struct vfs_stat *dir, int flags
         synth_path_record(rc, &vpc, flags, permanent, name);
         return rc;
     }
-    rc = (flags & (O_CREAT | O_EXCL)) == O_CREAT ? may_create_in_sticky(ref, dir) : 0;
+    rc = (flags & (O_CREAT | O_EXCL)) == O_CREAT ? may_create_in_sticky(ref, dir->mode, dir->uid)
+                                                 : 0;
     if (rc != 0) {
         vfs_walk_unlock(ref->mnt);
         vfs_ref_release(ref);
@@ -7207,11 +7288,13 @@ static int named_parent(const char *name, const struct vfs_mount *mnt, uint64_t 
  * description those of the open's `name`, or with NULL those of the path the
  * description has recorded, when they are the file opened (`named_parent`),
  * which walks the path under the big lock. The first two need it only where the
- * type does.
+ * type does. The name is stored last, since a descriptor already published may
+ * be used by another thread, whose report reads it with no lock (`desc_told`,
+ * `attr_told_desc`).
  */
 static void open_record_parent(struct open_file *ofd, const char *name)
 {
-    char *page = NULL;
+    char *page = NULL, *copy;
     char leaf[VFS_NAME_MAX + 1];
     struct vfs_mount *mnt;
     uint64_t dir_ino, ino;
@@ -7236,10 +7319,12 @@ static void open_record_parent(struct open_file *ofd, const char *name)
         return;
     }
     len = (uint32_t)k_strlen(leaf);
-    ofd->leaf = kmalloc(len + 1);
-    if (ofd->leaf) {
-        k_memcpy(ofd->leaf, leaf, len + 1);
+    copy = kmalloc(len + 1);
+    if (copy) {
+        k_memcpy(copy, leaf, len + 1);
         ofd->parent_ino = dir_ino;
+        k_barrier();
+        ofd->leaf = copy;
     }
 }
 
@@ -7300,7 +7385,8 @@ static void attr_told(const char *name, struct vfs_mount *mnt, void *node, uint3
 /**
  * `attr_told` for a change made through the description `ofd`: its
  * directory's watches hear of it when its open recorded the directory and
- * name (`open_record_parent`), and with `self` its own watches as well.
+ * name (`open_record_parent`), and with `self` its own watches as well. Takes
+ * inotify's lock alone.
  */
 static void attr_told_desc(struct open_file *ofd, uint32_t mask, int self)
 {
@@ -7314,6 +7400,122 @@ static void attr_told_desc(struct open_file *ofd, uint32_t mask, int self)
         inotify_child(ofd->vmnt, ofd->parent_ino, ofd->leaf,
                       mask | ((ofd->watch_flags & OFD_WATCH_DIR) ? IN_ISDIR : 0u), 0);
     }
+}
+
+/**
+ * `attr_told`, the file's own watches left out, for a change of the file that
+ * `w` found by the path `raw`, relative to `dirfd`: its directory is walked to
+ * without the big lock (`name_walk`), which is taken for a path that walk does
+ * not finish. Nothing is walked while no watch is on the file's file system, or
+ * for a path that ends in ".", which names no entry. On a type that needs the
+ * big lock for a lookup the caller holds it.
+ */
+static void attr_told_walked(int dirfd, char *raw, const struct file_walk *w, uint32_t mask)
+{
+    struct name_walk at;
+    struct vfs_stat st, dir;
+    char *path;
+    int32_t rc = CALL_AGAIN;
+    int tries, end, big;
+
+    if (mask == 0 || w->dir == PATH_END_DOT || !inotify_mount_watched(w->ref.mnt) ||
+        vfs_getattr(w->ref.mnt, w->ref.node, &st) != 0) {
+        return;
+    }
+    for (tries = 0; rc == CALL_AGAIN && tries < NAME_TRIES; tries++) {
+        rc = name_walk(dirfd, raw, 0, &at);
+    }
+    if (rc == 0) {
+        if (at.dir.mnt == w->ref.mnt && vfs_getattr(at.dir.mnt, at.dir.node, &dir) == 0 &&
+            entry_is(&at.dir, at.leaf, NULL, st.ino)) {
+            inotify_child(at.dir.mnt, dir.ino, at.leaf,
+                          mask | ((st.mode & S_IFMT) == S_IFDIR ? IN_ISDIR : 0u), 0);
+        }
+        name_walk_end(&at);
+    } else if (rc == CALL_AGAIN || rc == CALL_LOCKED) {
+        big = big_take();
+        if (path_from_text_dir(dirfd, raw, &path, &end) == 0) {
+            attr_told(path_name(path), w->ref.mnt, w->ref.node, mask, 0);
+            path_buf_put(path);
+        }
+        big_give(big);
+    }
+}
+
+/* What a call does to the attributes of the file `ref`, which its walk of stamp
+ * `st` found: one body for each call, whose argument is `arg` and which
+ * followed a last symbolic link with `follow`. 0 with inotify's events of the
+ * change in `*events`, a negative errno, or CALL_AGAIN with nothing changed
+ * (`walk_handoff`). */
+typedef int32_t (*attr_change_t)(const struct vfs_ref *ref, int follow, const void *arg,
+                                 uint32_t *events, const struct vfs_stamp *st);
+
+/* The same call by the canonical path `path` under the big lock, `dir` saying
+ * how the path named a directory: 0 or a negative errno. */
+typedef int32_t (*attr_locked_t)(const char *path, int dir, int follow, const void *arg);
+
+/**
+ * The call `change` on the file that `raw`, relative to `dirfd`, names, whose
+ * walk takes no big lock (`file_walk`), walking again while changes on its path
+ * come between its walk and its lock. The change runs under the file's own
+ * lock, as Linux's `notify_change` runs under the inode's `i_rwsem`
+ * (fs/attr.c), and under the big lock too on a type that needs it. Its
+ * answer, or CALL_LOCKED with nothing changed, for the call that walks under
+ * the lock.
+ */
+static int32_t attr_change_unlocked(int dirfd, char *raw, int follow, attr_change_t change,
+                                    const void *arg)
+{
+    struct file_walk w;
+    uint32_t events = 0;
+    int32_t rc = CALL_AGAIN;
+    int tries, big;
+
+    for (tries = 0; rc == CALL_AGAIN && tries < NAME_TRIES; tries++) {
+        rc = file_walk(dirfd, raw, follow, 0, &w);
+        if (rc == 0) {
+            walk_gate(WALK_GATE_HANDOFF);
+            big = mnt_writes_unlocked(w.ref.mnt) ? 0 : big_take();
+            rc = change(&w.ref, follow, arg, &events, &w.st);
+            if (rc == 0) {
+                attr_told_walked(dirfd, raw, &w, events);
+            }
+            big_give(big);
+            vfs_cached_release(&w.ref);
+        }
+    }
+    return rc == CALL_AGAIN ? CALL_LOCKED : rc;
+}
+
+/**
+ * A call that changes the attributes of the file at the user's path `upath`,
+ * relative to `dirfd`: the path is copied once, `change` is tried without the
+ * big lock, and what that leaves goes under the lock to `locked`, which walks
+ * the canonical path itself, `dir` saying how it named a directory. The answer
+ * of either, or a negative errno of the path, -EFAULT for a NULL one.
+ */
+static int32_t attr_change_from_user(int dirfd, const char __user *upath, int follow,
+                                     attr_change_t change, attr_locked_t locked, const void *arg)
+{
+    char *raw, *path;
+    int32_t rc = upath ? user_text(upath, &raw) : -EFAULT;
+    int dir, big;
+
+    if (rc != 0) {
+        return rc;
+    }
+    rc = bkl_held() ? CALL_LOCKED : attr_change_unlocked(dirfd, raw, follow, change, arg);
+    if (rc == CALL_LOCKED) {
+        big = big_take();
+        rc = path_from_text_dir(dirfd, raw, &path, &dir);
+        if (rc == 0) {
+            rc = locked(path, dir, follow, arg);
+            path_buf_put(path);
+        }
+        big_give(big);
+    }
+    path_buf_put(raw);
+    return rc;
 }
 
 /** Whether the open flags `flags` ask for a file with no name (O_TMPFILE),
@@ -7383,26 +7585,19 @@ static void open_done(int fd, const char *name, int flags)
 
 /* Flags excluded from the ordinary cached file open. O_PATH has its own
  * cached installation (`open_cached_path`). */
-#define OPEN_LOCKED_FLAGS (O_TRUNC | O_PATH | O_TMPFILE_BIT | O_DIRECT)
+#define OPEN_LOCKED_FLAGS (O_PATH | O_TMPFILE_BIT | O_DIRECT)
 
 /**
- * The descriptor of an open that `open_unlocked` checked and holds `ref`
- * and `entry` for, in the slot `fd` it reserved, made as `open_install`
- * makes one for an existing node of a mounted type: the description takes
- * the hold, the record and a reference on the mount, and the entry is
- * published last. What `open_done` does for such an open, the description's
- * watch flags, its directory while a watch is on the file's file system
- * (`open_record_parent`) and inotify's report of the open (`desc_told`), is
- * done to the description before the entry is published, as Linux's
- * `vfs_open` reports the open before `fd_install` (fs/open.c): once
- * published, another thread may close the descriptor and open another file
- * in its slot. The big lock is taken for a report a watch may want, and for a
- * directory whose name has left the name cache. The path `name` is recorded
- * unless it is NULL, for a description that has its own already. The
- * descriptor, or a negative errno with everything given back.
+ * Make the description of an open that `open_unlocked` checked, of the file
+ * `ref` with the attributes `st`, in the slot `fd` it reserved, as
+ * `open_install` makes one for an existing node of a mounted type: it takes
+ * the hold, the record `entry` and a reference on the mount. The path `name` is
+ * recorded unless it is NULL, for a description that has its own already.
+ * `open_install_unlocked` publishes it. 0, or a negative errno with everything
+ * given back.
  */
-static int32_t open_install_unlocked(struct vfs_ref *ref, struct vfs_name *entry, int fd,
-                                     const char *name, int flags, const struct vfs_stat *st)
+static int32_t open_make_unlocked(struct vfs_ref *ref, struct vfs_name *entry, int fd,
+                                  const char *name, int flags, const struct vfs_stat *st)
 {
     fd_entry_t *e = fd_slot(current_proc->fds, fd);
     unsigned acc = (unsigned)flags & O_ACCMODE;
@@ -7435,10 +7630,49 @@ static int32_t open_install_unlocked(struct vfs_ref *ref, struct vfs_name *entry
     e->ofd->status_flags |= OFD_OPEN_STATUS(flags);
     e->node = NULL;
     e->type = (st->mode & S_IFMT) == S_IFDIR ? FD_TYPE_DIR : FD_TYPE_FILE;
+    return 0;
+}
+
+/**
+ * Publish the descriptor `fd`, whose description `open_make_unlocked` made
+ * with `name` and `flags`. For O_TRUNC the file is cut first, by the stamp of
+ * the walk that noted `seen`, NULL for a file the open made, which has nothing
+ * to cut (`open_truncate`). What `open_done` does for such an open, the
+ * description's watch flags, its directory while a watch is on the file's file
+ * system (`open_record_parent`) and inotify's reports of the cut and of the
+ * open (`desc_told`), is done before the entry is published, as Linux's
+ * `vfs_open` reports the open before `fd_install` (fs/open.c): once published,
+ * another thread may close the descriptor and open another file in its slot.
+ * The big lock is taken only for a directory whose name has left the name
+ * cache, while a watch may want it, and for the cut of a disk's file that is
+ * mapped. The descriptor, or a negative errno with everything given back,
+ * CALL_AGAIN among them with nothing cut.
+ */
+static int32_t open_install_unlocked(int fd, const char *name, int flags, struct walk_seen *seen)
+{
+    fd_entry_t *e = fd_slot(current_proc->fds, fd);
+    int cut = seen && (flags & O_TRUNC);
+
+    if (cut) {
+        struct vfs_stamp walk;
+        int rc;
+
+        vfs_stamp_init(&walk, seen->seq, 1);
+        walk.path = seen;
+        walk_gate(WALK_GATE_HANDOFF);
+        rc = open_truncate(e->ofd, e->ofd->vmnt, &walk);
+        if (rc != 0) {
+            fd_free(current_proc->fds, fd);
+            return rc;
+        }
+    }
     e->ofd->watch_flags = OFD_WATCH_OPEN | ((e->flags & FD_FLAG_WRITE) ? OFD_WATCH_WRITE : 0u) |
                           (e->type == FD_TYPE_DIR ? OFD_WATCH_DIR : 0u);
-    if (inotify_mount_watched(ref->mnt)) {
+    if (inotify_mount_watched(e->ofd->vmnt)) {
         open_record_parent(e->ofd, name);
+        if (cut) {
+            desc_told(e->ofd, IN_MODIFY);
+        }
         desc_told(e->ofd, IN_OPEN);
     }
     fd_install(current_proc->fds, fd);
@@ -7447,43 +7681,47 @@ static int32_t open_install_unlocked(struct vfs_ref *ref, struct vfs_name *entry
 
 /**
  * Check the existing node `ref` for a cached open and return its attributes
- * in `st`. The full open handles special nodes, writes on other types and
- * O_CREAT without a recorded entry. Return CALL_LOCKED for those, or the
- * usual open checks' result. The caller holds `ref` and `entry`.
+ * in `st`. The full open handles special nodes, writes on other types, O_CREAT
+ * without a recorded entry, and O_TRUNC without write access or on a type
+ * whose files have no locks of their own. Return CALL_LOCKED for those, or the
+ * usual open checks' result, before which O_CREAT is judged by the directory
+ * that the walk noted in `seen` (`may_create_in_sticky`). The caller holds
+ * `ref` and `entry`.
  */
 static int open_cached_check(const struct vfs_ref *ref, const struct vfs_name *entry, int flags,
-                             struct vfs_stat *st)
+                             const struct walk_seen *seen, struct vfs_stat *st)
 {
     const struct vfs_type *type = vfs_mount_base(ref->mnt)->type;
     unsigned acc = (unsigned)flags & O_ACCMODE;
     int create = (flags & O_CREAT) != 0;
+    int rc;
 
     if (!type->reads_unlocked || (acc != 0 && !type->writes_unlocked) ||
+        ((flags & O_TRUNC) && (acc == 0 || !type->file_locked)) ||
         vfs_getattr(ref->mnt, ref->node, st) != 0 ||
         ((st->mode & S_IFMT) != S_IFREG &&
          ((st->mode & S_IFMT) != S_IFDIR || acc != 0 || create)) ||
         (create && !entry)) {
         return CALL_LOCKED;
     }
-    return open_mounted_check(ref, st, flags);
+    rc = create ? may_create_in_sticky(ref, seen->dir_mode, seen->dir_uid) : 0;
+    return rc != 0 ? rc : open_mounted_check(ref, st, flags);
 }
 
 /** Whether an open of `name`, a path without its leading slash, needs the big
- * lock whatever the walk finds: a legacy device's name, and a path below
- * /proc or /dev, whose links `ofd_record_path` replaces. */
+ * lock whatever the walk finds: a legacy device's name, and a path whose links
+ * `ofd_record_path` replaces. */
 static int name_opens_locked(const char *name)
 {
-    return device_name(name, "fb") || device_name(name, "mouse") || path_starts(name, "proc/") ||
-           path_starts(name, "dev/");
+    return device_name(name, "fb") || device_name(name, "mouse") || name_has_objects(name);
 }
 
 /** Whether an open of the name `name` goes to the big lock before its walk:
- * those of `name_opens_locked`, a file of /dev/shm among them, but for any
- * other name of /dev, whose device the walk finds without the lock
- * (`open_cached_table`). */
+ * those of `name_opens_locked` but for a name of /dev, whose device the walk
+ * finds without the lock (`open_cached_table`). */
 static int name_walks_locked(const char *name)
 {
-    return name_opens_locked(name) && (!path_starts(name, "dev/") || path_starts(name, "dev/shm/"));
+    return name_opens_locked(name) && !path_starts(name, "dev/");
 }
 
 /** Whether `raw` is names with one slash between each two, none of them "." or
@@ -7588,7 +7826,8 @@ static int32_t open_cached_table(struct vfs_ref *ref, char *path, int flags)
  * Resolve and check the cached path `path` with its pending descriptor `fd`.
  * Install it on success, or free it on error. A walk that must fall back
  * leaves the reservation in `*reserved` when that is supplied; its caller
- * will complete the absolute open under the big lock.
+ * will complete the absolute open under the big lock, as it does with none
+ * when a file O_TRUNC was to cut has lost its name since the walk.
  */
 static int32_t open_cached_file(int fd, char *path, struct unlocked_path *up, int flags,
                                 int *reserved)
@@ -7615,13 +7854,16 @@ static int32_t open_cached_file(int fd, char *path, struct unlocked_path *up, in
     } else if (rc == 0) {
         rc = !up->at.mnt && name_opens_locked(path_name(path))
                  ? CALL_LOCKED
-                 : open_cached_check(&ref, entry, flags, &st);
+                 : open_cached_check(&ref, entry, flags, &up->seen, &st);
         if (rc == 0) {
             rc = open_name_unlocked(fd_slot(current_proc->fds, fd)->ofd, ref.mnt, path, up);
         }
         if (rc == 0) {
-            return open_install_unlocked(&ref, entry, fd, path ? path_name(path) : NULL, flags,
-                                         &st);
+            const char *name = path ? path_name(path) : NULL;
+
+            rc = open_make_unlocked(&ref, entry, fd, name, flags, &st);
+            rc = rc == 0 ? open_install_unlocked(fd, name, flags, &up->seen) : rc;
+            return rc == CALL_AGAIN ? CALL_LOCKED : rc;
         }
         vfs_name_put(entry);
         vfs_ref_release(&ref);
@@ -7727,16 +7969,15 @@ static int32_t open_cached_path(char *path, struct unlocked_path *up, int flags)
  * (fs/namei.c:4055-4057, `do_filp_open`). The checks are those
  * `open_mounted_node` makes for such an open: ENOTDIR for O_DIRECTORY on a file
  * and the inode permission for the access mode and append flag. Writes require
- * `writes_unlocked` and reserve write access under `ofd_lock`. An O_CREAT cache
- * miss or an O_CREAT in a sticky directory goes through the full open. The
- * descriptor is reserved before the walk, as `do_open` reserves it. The
- * descriptor or a negative errno; or CALL_LOCKED for every other open, which
- * `do_open` makes under the big lock. When an absolute path already
- * reserved a descriptor, CALL_LOCKED leaves it in `*reserved` for that walk to
- * use. inotify's report of the open takes the big lock when a watch may want it
- * (`open_install_unlocked`). An absolute `raw` is already canonical with its
- * ending in `end`. O_PATH takes the same walk with no file open
- * (`open_cached_path`).
+ * `writes_unlocked` and reserve write access under `ofd_lock`, and O_TRUNC
+ * requires files with locks of their own. An O_CREAT cache miss goes through
+ * the full open. The descriptor is reserved before the walk, as `do_open`
+ * reserves it. The descriptor or a negative errno; or CALL_LOCKED for every
+ * other open, which `do_open` makes under the big lock. When an absolute path
+ * already reserved a descriptor, CALL_LOCKED leaves it in `*reserved` for that
+ * walk to use. inotify's report of the open is `open_install_unlocked`'s. An
+ * absolute `raw` is already canonical with its ending in `end`. O_PATH takes
+ * the same walk with no file open (`open_cached_path`).
  */
 static int32_t open_unlocked(int dirfd, char *raw, int flags, int end, int *reserved)
 {
@@ -7838,7 +8079,8 @@ static int32_t open_new_in(struct name_walk *w, int *fd, int flags, uint32_t mod
         vfs_cached_release(&file);
         return rc;
     }
-    rc = open_install_unlocked(&file, entry, *fd, path_name(w->text), flags & ~O_TRUNC, &st);
+    rc = open_make_unlocked(&file, entry, *fd, path_name(w->text), flags & ~O_TRUNC, &st);
+    rc = rc == 0 ? open_install_unlocked(*fd, path_name(w->text), flags, NULL) : rc;
     *fd = -1;
     return rc;
 }
@@ -14257,11 +14499,11 @@ static uint32_t statfs_flags(const struct vfs_mount *m)
     return f;
 }
 
-/** Copy out to `out` the statfs a file system type gave in `vs`, through the
- * mount `m`, NULL for none (`statfs_flags`), with the free blocks only a
- * privileged writer takes left out of `f_bavail`; 0, or -EFAULT. */
+/** Copy out to `out` the statfs a file system type gave in `vs`, with the
+ * f_flags `flags`, what `statfs_flags` gives for the mount, and the free blocks
+ * only a privileged writer takes left out of `f_bavail`; 0, or -EFAULT. */
 static int32_t statfs_put(struct user_statfs __user *out, const struct vfs_statfs *vs,
-                          const struct vfs_mount *m)
+                          uint32_t flags)
 {
     struct user_statfs st;
 
@@ -14275,24 +14517,39 @@ static int32_t statfs_put(struct user_statfs __user *out, const struct vfs_statf
     st.f_files = vs->files;
     st.f_ffree = vs->ffree;
     st.f_namelen = vs->namelen;
-    st.f_flags = statfs_flags(m);
+    st.f_flags = flags;
     if (copy_to_user(out, &st, sizeof(st)) != 0) {
         return -EFAULT;
     }
     return 0;
 }
 
-/** Copy out to `out` the statfs of the mounted volume `m`, from its type's
- * statfs (`statfs_put`); 0, the type's error, or -EFAULT. */
+/**
+ * The state of the mounted volume `m`, which the caller holds: its type's
+ * statfs into `vs` and `statfs_flags` into `*flags`. 0 or the type's error. The
+ * counts are read without the big lock on a type that sets `reads_unlocked`,
+ * whose own locks keep them, as Linux's `ext2_statfs` reads its counters under
+ * the superblock's `s_lock` (fs/ext2/super.c), and under it on any other.
+ */
+static int32_t statfs_of_mount(struct vfs_mount *m, struct vfs_statfs *vs, uint32_t *flags)
+{
+    int big = vfs_mount_base(m)->type->reads_unlocked ? 0 : big_take();
+    int32_t rc = vfs_statfs(m, vs);
+
+    *flags = statfs_flags(m);
+    big_give(big);
+    return rc;
+}
+
+/** Copy out to `out` the statfs of the mounted volume `m` (`statfs_of_mount`,
+ * `statfs_put`); 0, the type's error, or -EFAULT. */
 static int32_t statfs_fill_mount(struct user_statfs __user *out, struct vfs_mount *m)
 {
     struct vfs_statfs vs;
-    int rc = vfs_statfs(m, &vs);
+    uint32_t flags;
+    int32_t rc = statfs_of_mount(m, &vs, &flags);
 
-    if (rc != 0) {
-        return rc;
-    }
-    return statfs_put(out, &vs, m);
+    return rc != 0 ? rc : statfs_put(out, &vs, flags);
 }
 
 /** The magic of the mount a synthetic node of `kind` belongs to: that of a
@@ -14316,52 +14573,83 @@ static uint32_t statfs_magic_for(int kind, int pts)
     return STATFS_MAGIC_PROC;
 }
 
-long ksys_statfs(const char __user *upath, struct user_statfs __user *out)
+/** statfs of the canonical path in the path page `path`, which named a
+ * directory by its end with `dir`, under the big lock: 0 with the copy made to
+ * `out`, or a negative errno. */
+static int32_t statfs_locked(const char *path, int dir, struct user_statfs __user *out)
 {
-    char *pathbuf;
-    int len;
-    int dir;
+    const struct vpath *vp;
+    struct vfs_statfs vs;
+    struct vfs_ref ref;
+    uint32_t magic = STATFS_MAGIC_KRFFS, flags;
+    int32_t rc = resolve_named(path, 0, dir, &ref);
 
-    len = path_from_user_dir(AT_FDCWD, upath, &pathbuf, &dir);
-    if (len != 0) {
-        return len;
+    if (rc != 0) {
+        return rc;
     }
-    {
-        struct vfs_ref ref;
-        const struct vpath *svp;
-        uint32_t magic = STATFS_MAGIC_KRFFS, flags;
-        int rc = resolve_named(pathbuf, 0, dir, &ref);
-
-        path_buf_put(pathbuf);
-        if (rc != 0) {
-            return rc;
-        }
-        svp = vfs_synth_vpath(ref.mnt, ref.node);
-        if (svp) {
-            magic = statfs_magic_for(svp->kind, svp->view.pts);
-        } else if (!mnt_is_root(ref.mnt)) {
-            struct vfs_mount *m = ref.mnt;
-
-            vfs_ref_release(&ref);
-            return statfs_fill_mount(out, m);
-        }
-        flags = statfs_flags(ref.mnt);
+    vp = vfs_synth_vpath(ref.mnt, ref.node);
+    if (!vp && !mnt_is_root(ref.mnt)) {
+        rc = statfs_of_mount(ref.mnt, &vs, &flags);
         vfs_ref_release(&ref);
-        return statfs_fill(out, magic, flags);
+        return rc != 0 ? rc : statfs_put(out, &vs, flags);
     }
+    if (vp) {
+        magic = statfs_magic_for(vp->kind, vp->view.pts);
+    }
+    flags = statfs_flags(ref.mnt);
+    vfs_ref_release(&ref);
+    return statfs_fill(out, magic, flags);
 }
 
-long ksys_fstatfs(int fd, struct user_statfs __user *out)
+/** statfs of the path `raw`, copied once from the caller, without the big lock
+ * but for the counts of a type that needs it (`statfs_of_mount`): 0 with the
+ * copy made to `out`, a negative errno, or CALL_LOCKED with nothing done, for
+ * `statfs_locked`. */
+static int32_t statfs_unlocked(const char *raw, struct user_statfs __user *out)
 {
-    fd_entry_t *e;
-    const struct open_file *ofd;
+    struct vfs_statfs vs;
+    struct file_walk w;
+    uint32_t flags;
+    int32_t rc = file_walk(AT_FDCWD, raw, 1, 0, &w);
+
+    if (rc != 0) {
+        return rc == CALL_AGAIN ? CALL_LOCKED : rc;
+    }
+    rc = statfs_of_mount(w.ref.mnt, &vs, &flags);
+    vfs_cached_release(&w.ref);
+    return rc != 0 ? rc : statfs_put(out, &vs, flags);
+}
+
+long ksys_statfs(const char __user *upath, struct user_statfs __user *out)
+{
+    char *raw, *path;
+    int dir, big;
+    int32_t rc = upath ? user_text(upath, &raw) : -EFAULT;
+
+    if (rc != 0) {
+        return rc;
+    }
+    rc = bkl_held() ? CALL_LOCKED : statfs_unlocked(raw, out);
+    if (rc == CALL_LOCKED) {
+        big = big_take();
+        rc = path_from_text_dir(AT_FDCWD, raw, &path, &dir);
+        if (rc == 0) {
+            rc = statfs_locked(path, dir, out);
+            path_buf_put(path);
+        }
+        big_give(big);
+    }
+    path_buf_put(raw);
+    return rc;
+}
+
+/** `ksys_fstatfs` of the open descriptor `e`, under the big lock but for a file
+ * or directory `file_vfs_unlocked` admits. */
+static long fstatfs_entry(fd_entry_t *e, struct user_statfs __user *out)
+{
+    const struct open_file *ofd = e->ofd;
     struct vfs_statfs vs;
 
-    e = fd_get(current_proc->fds, fd);
-    if (!e) {
-        return -EBADF;
-    }
-    ofd = e->ofd;
     switch (e->type) {
     case FD_TYPE_FILE:
     case FD_TYPE_DIR:
@@ -14393,7 +14681,7 @@ long ksys_fstatfs(int fd, struct user_statfs __user *out)
         return statfs_fill(out, STATFS_MAGIC_SOCKFS, 0);
     case FD_TYPE_ANON:
         if (mq_fd_statfs(e, &vs)) {
-            return statfs_put(out, &vs, NULL);
+            return statfs_put(out, &vs, 0);
         }
         return statfs_fill(out, nsfs_ns(e) ? STATFS_MAGIC_NSFS : STATFS_MAGIC_ANON, 0);
     case FD_TYPE_CONSOLE:
@@ -14409,6 +14697,21 @@ long ksys_fstatfs(int fd, struct user_statfs __user *out)
     default:
         return -EBADF;
     }
+}
+
+long ksys_fstatfs(int fd, struct user_statfs __user *out)
+{
+    fd_entry_t *e = fd_get(current_proc->fds, fd);
+    long rc;
+    int big;
+
+    if (!e) {
+        return -EBADF;
+    }
+    big = file_vfs_unlocked(e) ? 0 : big_take();
+    rc = fstatfs_entry(e, out);
+    big_give(big);
+    return rc;
 }
 
 /**
@@ -16831,7 +17134,7 @@ static int32_t chmod_vfs(const struct vfs_ref *ref, uint32_t mode, int link_refu
             mode &= ~02000u;
         }
         vst.mode = mode;
-        rc = vfs_setattr(ref->mnt, ref->node, VFS_SET_MODE, &vst);
+        rc = attr_store(ref, VFS_SET_MODE, &vst);
     }
     vfs_node_unlock(ref);
     return rc;
@@ -17026,7 +17329,7 @@ static int32_t chown_vfs(const struct vfs_ref *ref, uint32_t uid, uint32_t gid, 
             rc = filecap_kill(ref->mnt, ref->node);
         }
         if (rc == 0) {
-            rc = vfs_setattr(ref->mnt, ref->node, *what, &vst);
+            rc = attr_store(ref, *what, &vst);
         }
     }
     vfs_node_unlock(ref);
@@ -17070,8 +17373,9 @@ static int32_t chown_proc_follow(const struct vpath *vp, uint32_t uid, uint32_t 
  * keeps its mount's lock through the store, as `do_chmod`'s does, and for
  * the same reason.
  *
- * On a mounted type the read, the plan and the store are one step under
- * the mount's namespace lock. Were the lock taken inside `vfs_setattr`, the
+ * On a mounted type the read, the plan and the store are one step under the
+ * file's lock, or the mount's namespace lock on a type whose files have none
+ * (`file_lock`). Were the lock taken inside `vfs_setattr`, the
  * plan would be made from attributes another process can change while this
  * one waits for the lock: a privileged chown planned over a 0755 file would
  * store the new owner without the set-id clear the file earned from a chmod
@@ -17175,29 +17479,37 @@ again:
     return rc;
 }
 
+/** The change of chmod, fchmodat and fchmodat2 (`attr_change_t`), `arg` the
+ * mode: `do_chmod`'s for a file of a mounted type. */
+static int32_t chmod_walked(const struct vfs_ref *ref, int follow, const void *arg,
+                            uint32_t *events, const struct vfs_stamp *st)
+{
+    *events = IN_ATTRIB;
+    return attr_read_only(ref->mnt) ? -EROFS : chmod_vfs(ref, *(const uint32_t *)arg, !follow, st);
+}
+
+/** `do_chmod` of the canonical `path`, for `attr_change_from_user`. */
+static int32_t chmod_locked(const char *path, int dir, int follow, const void *arg)
+{
+    return do_chmod(path_name(path), *(const uint32_t *)arg, dir, follow);
+}
+
 /**
  * chmod(2): set the permission bits of the file at the user's path in
  * argument 0 to those of the mode in argument 1 (`do_chmod`); 0 or a
- * negative errno, -EFAULT for a NULL path.
+ * negative errno, -EFAULT for a NULL path. This call and the others of its
+ * family run without the big lock, which `attr_change_from_user` and
+ * `chmod_fd` take for a file whose type needs it.
  */
 long sys_chmod(isr_params_t *params)
 {
-    const char __user *upath = (const char __user *)SC_ARG(params, 0);
     uint32_t mode = (uint32_t)SC_ARG(params, 1);
-    char *path;
-    int dir;
-    int32_t rc;
 
-    if (!current_proc || !upath) {
+    if (!current_proc) {
         return -EFAULT;
     }
-    rc = path_from_user_dir(AT_FDCWD, upath, &path, &dir);
-    if (rc != 0) {
-        return rc;
-    }
-    rc = do_chmod(path_name(path), mode, dir, 1);
-    path_buf_put(path);
-    return rc;
+    return attr_change_from_user(AT_FDCWD, (const char __user *)SC_ARG(params, 0), 1, chmod_walked,
+                                 chmod_locked, &mode);
 }
 
 /**
@@ -17208,23 +17520,13 @@ long sys_chmod(isr_params_t *params)
  */
 long sys_fchmodat(isr_params_t *params)
 {
-    int dirfd = (int)SC_ARG(params, 0);
-    const char __user *upath = (const char __user *)SC_ARG(params, 1);
     uint32_t mode = (uint32_t)SC_ARG(params, 2);
-    char *path;
-    int dir;
-    int32_t rc;
 
-    if (!current_proc || !upath) {
+    if (!current_proc) {
         return -EFAULT;
     }
-    rc = path_from_user_dir(dirfd, upath, &path, &dir);
-    if (rc != 0) {
-        return rc;
-    }
-    rc = do_chmod(path_name(path), mode, dir, 1);
-    path_buf_put(path);
-    return rc;
+    return attr_change_from_user((int)SC_ARG(params, 0), (const char __user *)SC_ARG(params, 1), 1,
+                                 chmod_walked, chmod_locked, &mode);
 }
 
 /**
@@ -17242,9 +17544,7 @@ long sys_fchmodat2(isr_params_t *params)
     const char __user *upath = (const char __user *)SC_ARG(params, 1);
     uint32_t mode = (uint32_t)SC_ARG(params, 2);
     int flags = (int)SC_ARG(params, 3);
-    char *path;
-    int empty = 0;
-    int dir = 0;
+    int empty = 0, big;
     int32_t rc;
 
     if (!current_proc) {
@@ -17268,28 +17568,15 @@ long sys_fchmodat2(isr_params_t *params)
         return entry ? chmod_fd(entry, mode) : -EBADF;
     }
     if (empty) {
-        return do_chmod(NULL, mode, 0, 1);
-    } else {
-        rc = path_from_user_dir(dirfd, upath, &path, &dir);
-        if (rc != 0) {
-            return rc;
-        }
+        big = big_take();
+        rc = do_chmod(NULL, mode, 0, 1);
+        big_give(big);
+        return rc;
     }
-    rc = do_chmod(path_name(path), mode, dir, !(flags & AT_SYMLINK_NOFOLLOW));
-    path_buf_put(path);
-    return rc;
+    return attr_change_from_user(dirfd, upath, !(flags & AT_SYMLINK_NOFOLLOW), chmod_walked,
+                                 chmod_locked, &mode);
 }
 
-/**
- * fchmod(2): set the permission bits of what the descriptor in argument 0
- * is open on to those of the mode in argument 1, under the rules `do_chmod`
- * keeps; 0 or a negative errno. A node of the KRFFS boot root or of a
- * mounted type stores the mode, a pty slave stores it on the pty, -EBADF
- * when the pty is gone, and every other descriptor has fixed metadata, as
- * its path has: a caller whose file-system uid is 0 succeeds without a
- * change, and anyone else is -EPERM. A descriptor that is not open, or was
- * opened with O_PATH, is -EBADF, as on Linux.
- */
 /**
  * fchmod of the descriptor `entry` when it is on no file of a file system:
  * a pty slave stores the bits on the pty under the owner-or-root rule
@@ -17323,6 +17610,16 @@ static int32_t fchmod_synth(fd_entry_t *entry, uint32_t mode)
     return current_fsuid() == 0 ? 0 : -EPERM;
 }
 
+/**
+ * fchmod(2): set the permission bits of what the descriptor in argument 0
+ * is open on to those of the mode in argument 1, under the rules `do_chmod`
+ * keeps; 0 or a negative errno. A node of the KRFFS boot root or of a
+ * mounted type stores the mode, a pty slave stores it on the pty, -EBADF
+ * when the pty is gone, and every other descriptor has fixed metadata, as
+ * its path has: a caller whose file-system uid is 0 succeeds without a
+ * change, and anyone else is -EPERM. A descriptor that is not open, or was
+ * opened with O_PATH, is -EBADF, as on Linux.
+ */
 long sys_fchmod(isr_params_t *params)
 {
     int fd = (int)SC_ARG(params, 0);
@@ -17364,6 +17661,36 @@ static int fd_node_file(const fd_entry_t *entry, struct vfs_ref *file)
         return 1;
     }
     return 0;
+}
+
+/**
+ * The file whose attributes a change through the descriptor `entry` changes,
+ * into `*file`: the file or directory it is open on, or its node
+ * (`fd_node_file`). 0 when it has none, as a descriptor on /dev, /proc or a
+ * socket.
+ */
+static int fd_attr_file(const fd_entry_t *entry, struct vfs_ref *file)
+{
+    const struct open_file *ofd = entry->ofd;
+
+    if ((entry->type == FD_TYPE_FILE || entry->type == FD_TYPE_DIR) && ofd && ofd->vmnt &&
+        ofd->vnode) {
+        file->mnt = ofd->vmnt;
+        file->node = ofd->vnode;
+        return 1;
+    }
+    return fd_node_file(entry, file);
+}
+
+/** The big lock for a change of the attributes of what `entry` is open on:
+ * none for a file that `mnt_writes_unlocked` admits, which changes under its
+ * own lock, and taken for any other unless the caller holds it. Returns whether
+ * it was taken, for `big_give`. */
+static int fd_attr_lock(const fd_entry_t *entry)
+{
+    struct vfs_ref file;
+
+    return fd_attr_file(entry, &file) && mnt_writes_unlocked(file.mnt) ? 0 : big_take();
 }
 
 /**
@@ -17419,14 +17746,14 @@ static krffs_node_t *krffs_fd_lock(fd_entry_t *entry)
  * descriptor was opened through (`fd_mount`, `attr_read_only`); a KRFFS
  * node or a node of a mounted type by the rules of the path forms, a named
  * FIFO or a device opened through a device node on that node
- * (`fd_node_file`), and any other kind as `fchmod_synth` says.
+ * (`fd_node_file`), and any other kind as `fchmod_synth` says. The caller has
+ * taken `fd_attr_lock`.
  */
-static int32_t chmod_fd(fd_entry_t *entry, uint32_t mode)
+static int32_t chmod_fd_held(fd_entry_t *entry, uint32_t mode)
 {
     struct vfs_ref file;
-    int rc;
-
     krffs_node_t *node;
+    int rc;
 
     if (attr_read_only(fd_mount(entry))) {
         return -EROFS;
@@ -17439,17 +17766,23 @@ static int32_t chmod_fd(fd_entry_t *entry, uint32_t mode)
         }
         return rc;
     }
-    if ((entry->type == FD_TYPE_FILE || entry->type == FD_TYPE_DIR) && entry->ofd &&
-        entry->ofd->vmnt && entry->ofd->vnode) {
-        file.mnt = entry->ofd->vmnt;
-        file.node = entry->ofd->vnode;
-    } else if (!fd_node_file(entry, &file)) {
+    if (!fd_attr_file(entry, &file)) {
         return fchmod_synth(entry, mode);
     }
     rc = chmod_vfs(&file, mode, 0, NULL);
     if (rc == 0) {
         attr_told_desc(entry->ofd, IN_ATTRIB, 0);
     }
+    return rc;
+}
+
+/** `chmod_fd_held` with the big lock where the descriptor's file needs it. */
+static int32_t chmod_fd(fd_entry_t *entry, uint32_t mode)
+{
+    int big = fd_attr_lock(entry);
+    int32_t rc = chmod_fd_held(entry, mode);
+
+    big_give(big);
     return rc;
 }
 
@@ -17471,29 +17804,55 @@ static int32_t chown_ids_named(uint32_t *uid, uint32_t *gid)
     return 0;
 }
 
-/**
- * The path form of chown(2) and lchown(2): change the owner and group of
- * the file at the user's `upath` to `uid` and `gid`, as the caller's user
- * namespace names them, through a final symbolic link when `follow`
- * (`do_chown`); 0 or a negative errno, -EFAULT for a NULL path and -EINVAL
- * for an id the namespace does not map.
- */
-static int32_t chown_path(const char __user *upath, uint32_t uid, uint32_t gid, int follow)
-{
-    char *path;
-    int dir;
-    int32_t rc;
+/* The ids a chown names, as the caller's user namespace has them. */
+struct chown_ids {
+    uint32_t uid, gid;
+};
 
-    if (!current_proc || !upath) {
+/** The change of the chown family (`attr_change_t`), `arg` a `struct
+ * chown_ids`: `do_chown`'s for a file of a mounted type. */
+static int32_t chown_walked(const struct vfs_ref *ref, int follow, const void *arg,
+                            uint32_t *events, const struct vfs_stamp *st)
+{
+    struct chown_ids ids = *(const struct chown_ids *)arg;
+    int what = 0;
+    int32_t rc = attr_read_only(ref->mnt) ? -EROFS : chown_ids_named(&ids.uid, &ids.gid);
+
+    (void)follow;
+    if (rc == 0) {
+        rc = chown_vfs(ref, ids.uid, ids.gid, &what, st);
+    }
+    *events = rc == 0 ? vfs_setattr_events(what) : 0;
+    return rc;
+}
+
+/** `do_chown` of the canonical `path`, for `attr_change_from_user`. */
+static int32_t chown_locked(const char *path, int dir, int follow, const void *arg)
+{
+    const struct chown_ids *ids = arg;
+
+    return do_chown(path_name(path), ids->uid, ids->gid, follow, dir);
+}
+
+/**
+ * The path forms of the chown family: change the owner and group of the file
+ * at the user's `upath`, relative to `dirfd`, to `uid` and `gid`, as the
+ * caller's user namespace names them, through a final symbolic link when
+ * `follow` (`do_chown`), without the big lock where the file's type allows it
+ * (`attr_change_from_user`); 0 or a negative errno, -EFAULT for a NULL path and
+ * -EINVAL for an id the namespace does not map.
+ */
+static int32_t chown_path(int dirfd, const char __user *upath, uint32_t uid, uint32_t gid,
+                          int follow)
+{
+    struct chown_ids ids;
+
+    if (!current_proc) {
         return -EFAULT;
     }
-    rc = path_from_user_dir(AT_FDCWD, upath, &path, &dir);
-    if (rc != 0) {
-        return rc;
-    }
-    rc = do_chown(path_name(path), uid, gid, follow, dir);
-    path_buf_put(path);
-    return rc;
+    ids.uid = uid;
+    ids.gid = gid;
+    return attr_change_from_user(dirfd, upath, follow, chown_walked, chown_locked, &ids);
 }
 
 /**
@@ -17503,7 +17862,7 @@ static int32_t chown_path(const char __user *upath, uint32_t uid, uint32_t gid, 
  */
 long sys_chown(isr_params_t *params)
 {
-    return chown_path((const char __user *)SC_ARG(params, 0), (uint32_t)SC_ARG(params, 1),
+    return chown_path(AT_FDCWD, (const char __user *)SC_ARG(params, 0), (uint32_t)SC_ARG(params, 1),
                       (uint32_t)SC_ARG(params, 2), 1);
 }
 
@@ -17512,7 +17871,7 @@ long sys_chown(isr_params_t *params)
  * lchown32, 198, does. */
 long sys_lchown(isr_params_t *params)
 {
-    return chown_path((const char __user *)SC_ARG(params, 0), (uint32_t)SC_ARG(params, 1),
+    return chown_path(AT_FDCWD, (const char __user *)SC_ARG(params, 0), (uint32_t)SC_ARG(params, 1),
                       (uint32_t)SC_ARG(params, 2), 0);
 }
 
@@ -17532,9 +17891,7 @@ long sys_fchownat(isr_params_t *params)
     uint32_t uid = (uint32_t)SC_ARG(params, 2);
     uint32_t gid = (uint32_t)SC_ARG(params, 3);
     int flags = (int)SC_ARG(params, 4);
-    char *path;
-    int empty = 0;
-    int dir = 0;
+    int empty = 0, big;
     int32_t rc;
 
     if (!current_proc) {
@@ -17558,16 +17915,12 @@ long sys_fchownat(isr_params_t *params)
         return entry ? chown_fd(entry, uid, gid) : -EBADF;
     }
     if (empty) {
-        return do_chown(NULL, uid, gid, 1, 0);
-    } else {
-        rc = path_from_user_dir(dirfd, upath, &path, &dir);
-        if (rc != 0) {
-            return rc;
-        }
+        big = big_take();
+        rc = do_chown(NULL, uid, gid, 1, 0);
+        big_give(big);
+        return rc;
     }
-    rc = do_chown(path_name(path), uid, gid, !(flags & AT_SYMLINK_NOFOLLOW), dir);
-    path_buf_put(path);
-    return rc;
+    return chown_path(dirfd, upath, uid, gid, !(flags & AT_SYMLINK_NOFOLLOW));
 }
 
 /**
@@ -17646,9 +17999,9 @@ static int32_t chown_fd_synth(fd_entry_t *entry, uint32_t uid, uint32_t gid)
  * device opened through a device node on that node (`fd_node_file`), and
  * any other kind as `chown_fd_synth` says. On a mounted type
  * the read, the plan and the store are one step under the file's lock, as
- * in `do_chown`, and for the same reason.
+ * in `do_chown`, and for the same reason. The caller has taken `fd_attr_lock`.
  */
-static int32_t chown_fd(fd_entry_t *entry, uint32_t uid, uint32_t gid)
+static int32_t chown_fd_held(fd_entry_t *entry, uint32_t uid, uint32_t gid)
 {
     struct vfs_ref file;
     krffs_node_t *node;
@@ -17670,15 +18023,7 @@ static int32_t chown_fd(fd_entry_t *entry, uint32_t uid, uint32_t gid)
         }
         return rc;
     }
-    file.mnt = NULL;
-    if ((entry->type == FD_TYPE_FILE || entry->type == FD_TYPE_DIR) && entry->ofd &&
-        entry->ofd->vmnt && entry->ofd->vnode) {
-        file.mnt = entry->ofd->vmnt;
-        file.node = entry->ofd->vnode;
-    } else {
-        (void)fd_node_file(entry, &file);
-    }
-    if (file.mnt) {
+    if (fd_attr_file(entry, &file)) {
         rc = chown_vfs(&file, uid, gid, &what, NULL);
         if (rc == 0) {
             attr_told_desc(entry->ofd, vfs_setattr_events(what), 0);
@@ -17686,6 +18031,16 @@ static int32_t chown_fd(fd_entry_t *entry, uint32_t uid, uint32_t gid)
         return rc;
     }
     return chown_fd_synth(entry, uid, gid);
+}
+
+/** `chown_fd_held` with the big lock where the descriptor's file needs it. */
+static int32_t chown_fd(fd_entry_t *entry, uint32_t uid, uint32_t gid)
+{
+    int big = fd_attr_lock(entry);
+    int32_t rc = chown_fd_held(entry, uid, gid);
+
+    big_give(big);
+    return rc;
 }
 
 /**
@@ -17753,68 +18108,54 @@ static int32_t truncate_checks(const struct vfs_ref *ref)
 }
 
 /**
- * Set the length of the file at `path`, an absolute path in a path page, to
- * `length` bytes, which is not negative, for truncate(2) and truncate64(2);
- * 0 or a negative errno.
+ * Set the length of the file `ref`, which the walk of stamp `st` found, to
+ * `length` bytes, which is not negative, for `truncate_path` and
+ * `truncate_unlocked`: 0, a negative errno, or CALL_AGAIN with nothing changed
+ * for another walk. `ref` is the caller's to give back unless its `mnt` is NULL
+ * after.
  *
- * The path is resolved through links, to a directory when it named one by
- * its end, `dir` (`resolve_named`), and `truncate_checks` has what is
- * refused. The file is then truncated through an open file description of
- * its own, which no descriptor points at, with the open, the lock and the
- * close of an open for writing and an ftruncate, so that a loop attachment
- * sees the truncation in progress, as it sees an ftruncate. A caller without
- * privilege clears the file's set-id bits with the truncation, under the
- * same locks and once the file system has taken the length, as Linux's
- * notify_change stores the mode after the size, so that a refused length
- * leaves the mode and the change time alone; a clear that fails is the
- * answer. A
- * length that grows the file past the caller's RLIMIT_FSIZE is -EFBIG with
- * SIGXFSZ, judged under the file's lock, or on FAT32 and exFAT the namespace
- * lock (`fsize_growth_refused`); a shrink is never refused. A file reserved
- * for execution gives -ETXTBSY, as on Linux. Under the file's locks, and
- * before the truncation, the call checks that nothing has changed what a
- * path names since its walk (`walk_handoff`), and when something has it
- * closes its description and runs again from the walk.
+ * `truncate_checks` has what is refused. The file is then truncated through an
+ * open file description of its own, which no descriptor points at, with the
+ * open, the lock and the close of an open for writing and an ftruncate, so that
+ * a loop attachment sees the truncation in progress, as it sees an ftruncate. A
+ * caller without privilege clears the file's set-id bits with the truncation,
+ * under the same locks and once the file system has taken the length, as
+ * Linux's notify_change stores the mode after the size, so that a refused
+ * length leaves the mode and the change time alone; a clear that fails is the
+ * answer. A length that grows the file past the caller's RLIMIT_FSIZE is -EFBIG
+ * with SIGXFSZ, judged under the file's lock, or on FAT32 and exFAT the
+ * namespace lock (`fsize_growth_refused`); a shrink is never refused. A file
+ * reserved for execution gives -ETXTBSY, as on Linux. Under the file's locks,
+ * and before the truncation, the call checks that nothing has changed what a
+ * path names since its walk (`walk_handoff`). Its mappings lose the pages past
+ * the new end before the file's lock goes (`filemap_file_truncated`). The
+ * caller holds the big lock but for a type that `mnt_writes_unlocked` admits.
  */
-static int32_t truncate_path(const char *path, long long length, int dir)
+static int32_t truncate_ref(struct vfs_ref *ref, long long length, const struct vfs_stamp *st)
 {
-    const void *keeps;
-    struct vfs_ref ref, file;
-    struct vfs_mount *locked;
+    struct vfs_ref file;
     struct open_file *desc = NULL;
-    struct vfs_stamp stamp;
-    int32_t rc;
+    struct vfs_stat now;
+    int32_t rc = truncate_checks(ref);
     int own, ns, kill = 0;
 
-    keeps = vfs_walk_keeps_mark();
-again:
-    vfs_walk_keeps_back(keeps);
-    desc = NULL;
-    rc = resolve_named(path_name(path), VFS_WALK_LOCK, dir, &ref);
-    if (rc != 0) {
-        return rc;
-    }
-    walk_taken(&stamp, ref.mnt);
-    locked = ref.mnt;
-    rc = truncate_checks(&ref);
     if (rc == 0) {
         desc = fd_ofd_new();
-        rc = desc ? fd_ofd_access(desc, &ref, 1) : -ENOMEM;
+        rc = desc ? fd_ofd_access(desc, ref, 1) : -ENOMEM;
         if (rc == 0) {
-            rc = vfs_open_node(ref.mnt, ref.node, 1 /* O_WRONLY */, &desc->fhandle);
+            rc = vfs_open_node(ref->mnt, ref->node, 1 /* O_WRONLY */, &desc->fhandle);
         }
     }
     if (rc != 0) {
         fd_ofd_unref(desc);
-        vfs_walk_unlock(locked);
-        vfs_ref_release(&ref);
         return rc;
     }
-    desc->vmnt = ref.mnt;
-    vfs_wb_err_sample(ref.mnt, &desc->wb_seen, &desc->sb_seen);
-    desc->vnode = ref.node;
-    vfs_desc_open(ref.mnt);
-    vfs_leave(ref.mnt);
+    desc->vmnt = ref->mnt;
+    vfs_wb_err_sample(ref->mnt, &desc->wb_seen, &desc->sb_seen);
+    desc->vnode = ref->node;
+    vfs_desc_open(ref->mnt);
+    vfs_leave(ref->mnt);
+    ref->mnt = NULL;
     fd_ofd_lock(desc);
     own = file_lock(desc, &file);
     ns = size_ns_lock(desc);
@@ -17823,7 +18164,7 @@ again:
         rc = fsize_growth_refused(desc, (uint64_t)length);
     }
     if (rc == 0) {
-        rc = walk_handoff(&stamp);
+        rc = walk_handoff(st);
     }
     if (rc == 0) {
         rc = vfs_truncate(desc->vmnt, desc->fhandle, (uint64_t)length, 0);
@@ -17832,30 +18173,82 @@ again:
         kill = write_kill_setid(desc);
     }
     size_ns_unlock(desc, ns);
-    if (rc == 0) {
-        struct vfs_stat st;
-
-        if (vfs_getattr(desc->vmnt, desc->vnode, &st) == 0) {
-            filemap_file_truncated(desc->vmnt, st.ino, (uint64_t)length);
-            if (inotify_watches) {
-                inotify_file(desc->vmnt, st.ino, IN_MODIFY);
-            }
+    if (rc == 0 && vfs_getattr(desc->vmnt, desc->vnode, &now) == 0) {
+        filemap_file_truncated(desc->vmnt, now.ino, (uint64_t)length);
+        if (inotify_watches) {
+            inotify_file(desc->vmnt, now.ino, IN_MODIFY);
         }
     }
     file_unlock(&file, own);
     fd_ofd_unlock(desc);
     fd_ofd_unref(desc);
-    vfs_walk_unlock(locked);
-    if (rc == CALL_AGAIN) {
-        goto again;
-    }
     return rc != 0 ? rc : kill;
 }
 
+/**
+ * Set the length of the file at `path`, an absolute path in a path page, to
+ * `length` bytes, for truncate(2) and truncate64(2) under the big lock; 0 or a
+ * negative errno. The path is resolved through links, to a directory when it
+ * named one by its end, `dir` (`resolve_named`), the file is truncated as
+ * `truncate_ref` says, and the call runs again from the walk when something has
+ * changed what the path names.
+ */
+static int32_t truncate_path(const char *path, long long length, int dir)
+{
+    const void *keeps = vfs_walk_keeps_mark();
+    struct vfs_ref ref;
+    struct vfs_mount *locked;
+    struct vfs_stamp stamp;
+    int32_t rc;
+
+    do {
+        vfs_walk_keeps_back(keeps);
+        rc = resolve_named(path_name(path), VFS_WALK_LOCK, dir, &ref);
+        if (rc != 0) {
+            return rc;
+        }
+        walk_taken(&stamp, ref.mnt);
+        locked = ref.mnt;
+        rc = truncate_ref(&ref, length, &stamp);
+        vfs_walk_unlock(locked);
+        if (ref.mnt) {
+            vfs_ref_release(&ref);
+        }
+    } while (rc == CALL_AGAIN);
+    return rc;
+}
+
+/**
+ * `truncate_path` for a caller without the big lock, of the path `raw` copied
+ * once from the caller: the file's own lock covers the change, as Linux's
+ * `do_truncate` holds the inode's (fs/open.c), on a type that
+ * `mnt_writes_unlocked` admits. 0, a negative errno, or CALL_LOCKED with
+ * nothing changed, for `truncate_path`.
+ */
+static int32_t truncate_unlocked(const char *raw, long long length)
+{
+    struct file_walk w;
+    int32_t rc = CALL_AGAIN;
+    int tries;
+
+    for (tries = 0; rc == CALL_AGAIN && tries < NAME_TRIES; tries++) {
+        rc = file_walk(AT_FDCWD, raw, 1, VFS_WALK_LOCK, &w);
+        if (rc == 0) {
+            walk_gate(WALK_GATE_HANDOFF);
+            rc = mnt_writes_unlocked(w.ref.mnt) ? truncate_ref(&w.ref, length, &w.st) : CALL_LOCKED;
+            vfs_cached_release(&w.ref);
+        }
+    }
+    return rc == CALL_AGAIN ? CALL_LOCKED : rc;
+}
+
+/** truncate(2) of the user's path `upath` to `length` bytes: without the big
+ * lock where `truncate_unlocked` finishes it, and under it otherwise
+ * (`truncate_path`), both from one copy of the path. 0 or a negative errno. */
 long ksys_truncate(const char __user *upath, long long length)
 {
-    char *path;
-    int dir;
+    char *raw, *path;
+    int dir, big;
     int32_t rc;
 
     if (!current_proc) {
@@ -17864,15 +18257,21 @@ long ksys_truncate(const char __user *upath, long long length)
     if (length < 0) {
         return -EINVAL;
     }
-    if (!upath) {
-        return -EFAULT;
-    }
-    rc = path_from_user_dir(AT_FDCWD, upath, &path, &dir);
+    rc = upath ? user_text(upath, &raw) : -EFAULT;
     if (rc != 0) {
         return rc;
     }
-    rc = truncate_path(path, length, dir);
-    path_buf_put(path);
+    rc = bkl_held() ? CALL_LOCKED : truncate_unlocked(raw, length);
+    if (rc == CALL_LOCKED) {
+        big = big_take();
+        rc = path_from_text_dir(AT_FDCWD, raw, &path, &dir);
+        if (rc == 0) {
+            rc = truncate_path(path, length, dir);
+            path_buf_put(path);
+        }
+        big_give(big);
+    }
+    path_buf_put(raw);
     return rc;
 }
 
@@ -20084,14 +20483,19 @@ static int32_t fcntl_lock(fd_entry_t *entry, int cmd, uintptr_t arg)
  * every other tmpfs file starts with F_SEAL_SEAL alone, which refuses more.
  * A descriptor of anything else, a file of memfd_secret among them, is
  * EINVAL; adding needs a descriptor open
- * for writing (EPERM), then `arg` must be seals (EINVAL) and the file not
- * sealed against sealing (EPERM), in Linux's order. F_SEAL_WRITE does not
- * wait for writable shared mappings to go, as Linux's does, and is not
- * refused with EBUSY while one exists. Returns the seals for F_GET_SEALS,
- * 0 for F_ADD_SEALS, or a negative errno.
+ * for writing (EPERM), then `arg` must be seals (EINVAL), the file not
+ * sealed against sealing (EPERM), and for F_SEAL_WRITE no shared mapping there
+ * that may be written (EBUSY), in Linux's order. The seals are added under the
+ * locks of a write (`file_lock`), so that a write is whole before the seal or
+ * refused after it. Returns the seals for F_GET_SEALS, 0 for F_ADD_SEALS, or a
+ * negative errno.
  */
 static int32_t fcntl_seals(const fd_entry_t *entry, int cmd, uint32_t arg)
 {
+    struct vfs_ref file;
+    int32_t rc;
+    int own;
+
     if (entry->type != FD_TYPE_FILE || !entry->ofd || !entry->ofd->vmnt ||
         entry->ofd->vmnt->type != &vfs_tmpfs_type || tmpfs_secret(entry->ofd->vnode)) {
         return -EINVAL;
@@ -20102,7 +20506,10 @@ static int32_t fcntl_seals(const fd_entry_t *entry, int cmd, uint32_t arg)
     if (!(entry->flags & FD_FLAG_WRITE)) {
         return -EPERM;
     }
-    return tmpfs_add_seals(entry->ofd->vnode, arg);
+    own = file_lock(entry->ofd, &file);
+    rc = tmpfs_add_seals(entry->ofd->vnode, arg);
+    file_unlock(&file, own);
+    return rc;
 }
 
 /* memfd_create's flags. */
@@ -21532,10 +21939,11 @@ enum {
  * changes the description in one atomic step, F_DUPFD and F_DUPFD_CLOEXEC
  * take a slot and publish it under the table's lock with a reference on the
  * description, the record locks have their own (`fcntl_lock`), and
- * F_GETPIPE_SZ reads a word. The big lock is still taken for F_SETFL on a
- * file whose attributes need it, which `ofd_append_only` reads, for a
- * duplicate of a file of the KRFFS root, whose holders it counts, and for the
- * seals and F_SETPIPE_SZ, which charge and change what it guards.
+ * F_GETPIPE_SZ reads a word; the seals are a file's own, under its locks
+ * (`fcntl_seals`). The big lock is still taken for F_SETFL on a file whose
+ * attributes need it, which `ofd_append_only` reads, for a duplicate of a file
+ * of the KRFFS root, whose holders it counts, and for F_SETPIPE_SZ, which
+ * charges what it guards.
  */
 static int fcntl_big(const fd_entry_t *entry, int cmd)
 {
@@ -21545,8 +21953,6 @@ static int fcntl_big(const fd_entry_t *entry, int cmd)
     case F_DUPFD:
     case F_DUPFD_CLOEXEC:
         return dup_big(entry);
-    case F_ADD_SEALS:
-    case F_GET_SEALS:
     case F_SETPIPE_SZ:
         return 1;
     default:
@@ -22470,47 +22876,110 @@ static int32_t mknod_kind(uint32_t mode)
  * device 0:0, an overlay's whiteout, which Linux lets anyone who may write
  * the directory make (`vfs_mknod`, fs/namei.c in 6.12); -EPERM for a caller
  * without CAP_MKNOD; otherwise the answer of the device policy
- * (`devfs_check`), such as a container's rules, for DEVFS_ACC_MKNOD.
+ * (`devfs_check`), such as a container's rules, for DEVFS_ACC_MKNOD, which
+ * runs under the big lock.
  */
 static int32_t mknod_policy(uint32_t type, uint32_t dev)
 {
+    int32_t rc;
+    int big;
+
     if ((type != S_IFCHR && type != S_IFBLK) || (type == S_IFCHR && dev == 0)) {
         return 0;
     }
     if (!proc_capable(current_proc, CAP_MKNOD)) {
         return -EPERM;
     }
-    return devfs_check(type == S_IFBLK, (dev >> 8) & 0xFFFu,
-                       (dev & 0xFFu) | ((dev >> 12) & 0xFFF00u), DEVFS_ACC_MKNOD);
+    big = big_take();
+    rc = devfs_check(type == S_IFBLK, (dev >> 8) & 0xFFFu, (dev & 0xFFu) | ((dev >> 12) & 0xFFF00u),
+                     DEVFS_ACC_MKNOD);
+    big_give(big);
+    return rc;
+}
+
+/* What mknod(2) and mknodat(2) ask of a new node: its S_IF type and permission
+ * bits, and a device's number, Linux's 32-bit encoding, which is the kernel's
+ * own. */
+struct mknod_arg {
+    uint32_t mode;
+    uint32_t dev;
+};
+
+/**
+ * Make the node `leaf` in the held directory `parent`, the last name of
+ * `path`, which only a directory of /dev, /proc or /sys asks for: the body of
+ * `do_mknod` and of a mknod without the big lock, with a `struct mknod_arg` at
+ * `arg`, whose kind `mknod_kind` has passed, a regular file for no type bits.
+ * Returns 0, CALL_AGAIN, or a negative errno.
+ *
+ * The refusals come in Linux's order: a path that named a directory by its
+ * end, `end`, as `make_dir_end` answers it, a name that exists (EEXIST, a
+ * symbolic link included, `new_name_taken`), then /dev, /proc and /sys, where
+ * nothing is made (EROFS), a read-only mount, the write permission on the
+ * directory, a device node made by a caller without CAP_MKNOD (EPERM), and last
+ * the device policy's refusal of it (`mknod_policy`). A file system that cannot
+ * keep the kind answers EPERM. Under the directory's lock the call checks that
+ * nothing has changed what a path names since its walk, of stamp `st`
+ * (`walk_handoff`).
+ */
+static int32_t mknod_in(const struct vfs_ref *parent, const char *leaf, const char *path, int end,
+                        const void *arg, const struct vfs_stamp *st)
+{
+    const struct mknod_arg *a = arg;
+    struct vfs_ref child;
+    int32_t rc = make_dir_end(parent, leaf, end, path);
+
+    if (rc == 0) {
+        rc = new_name_taken(parent, leaf, path);
+    }
+    if (rc != 0) {
+        return rc;
+    }
+    if (vfs_synth_vpath(parent->mnt, parent->node)) {
+        return -EROFS;
+    }
+    if (mnt_is_root(parent->mnt)) {
+        rc = cred_access_node((krffs_node_t *)parent->node, CRED_W, 0);
+    } else if (vfs_mount_rdonly(parent->mnt)) {
+        rc = -EROFS;
+    } else {
+        rc = cred_access_ref(parent, CRED_W, 0);
+    }
+    if (rc == 0) {
+        rc = mknod_policy(a->mode & S_IFMT, a->dev);
+    }
+    if (rc != 0) {
+        return rc;
+    }
+    child.mnt = parent->mnt;
+    child.node = NULL;
+    rc = dir_lock(parent, leaf, RECHECK_WRITE | RECHECK_NEW, st);
+    if (rc == 0) {
+        rc = walk_handoff(st);
+    }
+    if (rc == 0) {
+        rc = node_make(parent, leaf, a->mode, a->dev, NULL, &child.node);
+    }
+    vfs_node_unlock(parent);
+    if (rc == 0) {
+        vfs_ref_put(&child);
+    }
+    return rc;
 }
 
 /**
- * Make the node `path` names, an absolute canonical path, of a kind
- * `mknod_kind` has passed: the core of mknod(2) and mknodat(2). Returns 0
- * or a negative errno.
- *
- * The kind is the S_IF type bits of `mode`, a regular file for none; `dev`
- * is a device's number as the call takes it, Linux's 32-bit encoding, which
- * is the kernel's own. The refusals after the kind's and the path's come in
- * Linux's order: the root (EEXIST, `new_name_parent`), a path that named a
- * directory by its end, `end`, as `make_dir_end` answers it, a name that
- * exists (EEXIST, a symbolic link included, `new_name_taken`), then /dev,
- * /proc and /sys, where nothing is made (EROFS), a read-only mount, the
- * write permission on the directory, a device node made by a caller without
- * CAP_MKNOD (EPERM), and last the device policy's refusal of it
- * (`mknod_policy`). A file system that cannot keep the kind
- * answers EPERM. Under the directory's lock the call checks that nothing has
- * changed what a path names since its walk (`walk_handoff`), and runs again
- * from the walk when something has.
+ * Make the node `path` names, an absolute canonical path that ended as `end`
+ * says: the core of mknod(2) and mknodat(2) under the big lock, with
+ * `mknod_in`'s `arg`. Returns 0 or a negative errno: the root is EEXIST
+ * (`new_name_parent`), and the rest is `mknod_in`'s. The call runs again from
+ * the walk when what the walk found has changed.
  */
-static int32_t do_mknod(const char *path, uint32_t mode, uint32_t dev, int end)
+static int32_t do_mknod(const char *path, int end, const void *arg)
 {
     const void *keeps;
-    uint32_t type = mode & S_IFMT;
     struct vfs_ref parent;
     struct vfs_stamp st;
     char leaf[VFS_NAME_MAX + 1];
-    void *made = NULL;
     int32_t rc;
 
     keeps = vfs_walk_keeps_mark();
@@ -22521,41 +22990,7 @@ again:
         return rc;
     }
     walk_taken(&st, parent.mnt);
-    rc = make_dir_end(&parent, leaf, end, path);
-    if (rc == 0) {
-        rc = new_name_taken(&parent, leaf, path);
-    }
-    if (rc != 0) {
-        vfs_ref_release(&parent);
-        return rc;
-    }
-    if (vfs_synth_vpath(parent.mnt, parent.node)) {
-        vfs_ref_release(&parent);
-        return -EROFS;
-    }
-    if (mnt_is_root(parent.mnt)) {
-        rc = cred_access_node((krffs_node_t *)parent.node, CRED_W, 0);
-    } else if (vfs_mount_rdonly(parent.mnt)) {
-        rc = -EROFS;
-    } else {
-        rc = cred_access_ref(&parent, CRED_W, 0);
-    }
-    if (rc == 0) {
-        rc = mknod_policy(type, dev);
-    }
-    if (rc == 0) {
-        rc = dir_lock(&parent, leaf, RECHECK_WRITE | RECHECK_NEW, &st);
-        if (rc == 0) {
-            rc = walk_handoff(&st);
-        }
-        if (rc == 0) {
-            rc = node_make(&parent, leaf, mode, dev, NULL, &made);
-        }
-        vfs_node_unlock(&parent);
-        if (rc == 0 && parent.mnt->type->ops->put) {
-            parent.mnt->type->ops->put(parent.mnt, made);
-        }
-    }
+    rc = mknod_in(&parent, leaf, path, end, arg, &st);
     vfs_ref_release(&parent);
     if (rc == CALL_AGAIN) {
         goto again;
@@ -22563,36 +22998,33 @@ again:
     return rc;
 }
 
-/**
- * mknod(2): the path, resolved from the working directory, the mode and the
- * device number. The kind in the mode is checked before the path is read
- * (`mknod_kind`); then -EFAULT for a NULL path, the copy's errors, or
- * `do_mknod`'s answer.
- */
-long sys_mknod(isr_params_t *params)
+/** mknod(2) and mknodat(2) after their arguments: the kind in `mode` is
+ * checked before the path is read (`mknod_kind`); then -EFAULT for a NULL path,
+ * the copy's errors, or `mknod_in`'s answer, without the big lock where it can
+ * be had (`name_change_from_user`). */
+static int32_t mknod_from_user(int dirfd, const char __user *upath, uint32_t mode, uint32_t dev)
 {
-    const char __user *upath = (const char __user *)SC_ARG(params, 0);
-    char *path;
-    int end;
+    struct mknod_arg arg;
     int32_t rc;
 
     if (!current_proc) {
         return -EFAULT;
     }
-    rc = mknod_kind((uint32_t)SC_ARG(params, 1));
+    rc = mknod_kind(mode);
     if (rc != 0) {
         return rc;
     }
-    if (!upath) {
-        return -EFAULT;
-    }
-    rc = path_from_user_dir(AT_FDCWD, upath, &path, &end);
-    if (rc != 0) {
-        return rc;
-    }
-    rc = do_mknod(path, (uint32_t)SC_ARG(params, 1), (uint32_t)SC_ARG(params, 2), end);
-    path_buf_put(path);
-    return rc;
+    arg.mode = mode;
+    arg.dev = dev;
+    return name_change_from_user(dirfd, upath, mknod_in, do_mknod, &arg);
+}
+
+/** mknod(2): the path, resolved from the working directory, the mode and the
+ * device number (`mknod_from_user`). */
+long sys_mknod(isr_params_t *params)
+{
+    return mknod_from_user(AT_FDCWD, (const char __user *)SC_ARG(params, 0),
+                           (uint32_t)SC_ARG(params, 1), (uint32_t)SC_ARG(params, 2));
 }
 
 /** mknodat(2): the directory descriptor, the path, the mode and the device
@@ -22600,28 +23032,8 @@ long sys_mknod(isr_params_t *params)
  * resolves it. */
 long sys_mknodat(isr_params_t *params)
 {
-    const char __user *upath = (const char __user *)SC_ARG(params, 1);
-    char *path;
-    int end;
-    int32_t rc;
-
-    if (!current_proc) {
-        return -EFAULT;
-    }
-    rc = mknod_kind((uint32_t)SC_ARG(params, 2));
-    if (rc != 0) {
-        return rc;
-    }
-    if (!upath) {
-        return -EFAULT;
-    }
-    rc = path_from_user_dir((int)SC_ARG(params, 0), upath, &path, &end);
-    if (rc != 0) {
-        return rc;
-    }
-    rc = do_mknod(path, (uint32_t)SC_ARG(params, 2), (uint32_t)SC_ARG(params, 3), end);
-    path_buf_put(path);
-    return rc;
+    return mknod_from_user((int)SC_ARG(params, 0), (const char __user *)SC_ARG(params, 1),
+                           (uint32_t)SC_ARG(params, 2), (uint32_t)SC_ARG(params, 3));
 }
 
 /**
@@ -23551,7 +23963,7 @@ static int32_t utimes_node(struct vfs_mount *mnt, void *node, const struct utime
             rc = walk_handoff(st);
         }
         if (rc == 0) {
-            rc = vfs_setattr(mnt, node, what, &vst);
+            rc = attr_store(&ref, what, &vst);
         }
         vfs_node_unlock(&ref);
         return rc;
@@ -23605,9 +24017,10 @@ static uint32_t utimes_events(const struct utime_spec *times)
  * The description's node is read under the mount's namespace lock, which
  * `utimes_node` takes again: a KRFFS write that grows the file moves it
  * under that lock and repoints the description, so a node read before the
- * wait for the lock could be the storage the file left.
+ * wait for the lock could be the storage the file left. The caller has taken
+ * `fd_attr_lock` for a descriptor that is open.
  */
-static int32_t utimes_fd(fd_entry_t *entry, const struct utime_spec *times, int empty)
+static int32_t utimes_fd_held(fd_entry_t *entry, const struct utime_spec *times, int empty)
 {
     struct vfs_ref file;
     struct vfs_mount *mnt;
@@ -23652,12 +24065,22 @@ static int32_t utimes_fd(fd_entry_t *entry, const struct utime_spec *times, int 
     return rc;
 }
 
+/** `utimes_fd_held` with the big lock where the descriptor's file needs it. */
+static int32_t utimes_fd(fd_entry_t *entry, const struct utime_spec *times, int empty)
+{
+    int big = entry ? fd_attr_lock(entry) : 0;
+    int32_t rc = utimes_fd_held(entry, times, empty);
+
+    big_give(big);
+    return rc;
+}
+
 /**
  * utimensat on the file the absolute canonical path `path` names, a final
- * symbolic link's own times under AT_SYMLINK_NOFOLLOW in `flags`, by the
- * rules of `utimes_node`; a path that named a directory by its end, `dir`,
- * follows a final link either way and must reach a directory
- * (`resolve_named`). A followed /proc/PID/fd/N, which the walk leaves to
+ * symbolic link's own times unless `follow`, by the rules of `utimes_node`; a
+ * path that named a directory by its end, `dir`, follows a final link either
+ * way and must reach a directory (`resolve_named`). A followed
+ * /proc/PID/fd/N, which the walk leaves to
  * the caller, is the file its descriptor refers to, through the mount the
  * descriptor was opened through (`utimes_fd`), once `proc_fd_follow` has
  * made the checks of Linux's lookup, as Linux's `vfs_utimes` takes the
@@ -23666,7 +24089,7 @@ static int32_t utimes_fd(fd_entry_t *entry, const struct utime_spec *times, int 
  * mount's namespace lock from the resolution to the store, so a KRFFS write
  * cannot move the file between the two.
  */
-static int32_t utimes_path(const char *path, int flags, int dir, const struct utime_spec *times)
+static int32_t utimes_path(const char *path, int dir, int follow, const struct utime_spec *times)
 {
     const void *keeps;
     const struct vpath *svp;
@@ -23677,14 +24100,13 @@ static int32_t utimes_path(const char *path, int flags, int dir, const struct ut
     keeps = vfs_walk_keeps_mark();
 again:
     vfs_walk_keeps_back(keeps);
-    rc = resolve_named(
-        path, ((flags & AT_SYMLINK_NOFOLLOW) ? VFS_WALK_NOFOLLOW : 0) | VFS_WALK_LOCK, dir, &ref);
+    rc = resolve_named(path, (follow ? 0 : VFS_WALK_NOFOLLOW) | VFS_WALK_LOCK, dir, &ref);
     if (rc != 0) {
         return rc;
     }
     walk_taken(&st, ref.mnt);
     svp = vfs_synth_vpath(ref.mnt, ref.node);
-    if (svp && svp->kind == VNODE_PROC_FD_LINK && (!(flags & AT_SYMLINK_NOFOLLOW) || dir)) {
+    if (svp && svp->kind == VNODE_PROC_FD_LINK && (follow || dir)) {
         struct vpath vp = *svp;
         fd_entry_t src;
 
@@ -23716,6 +24138,22 @@ again:
         goto again;
     }
     return rc;
+}
+
+/** The change of utimensat (`attr_change_t`), `arg` the pair of times or NULL:
+ * `utimes_path`'s for a file of a mounted type. */
+static int32_t utimes_walked(const struct vfs_ref *ref, int follow, const void *arg,
+                             uint32_t *events, const struct vfs_stamp *st)
+{
+    (void)follow;
+    *events = utimes_events(arg);
+    return utimes_node(ref->mnt, ref->node, arg, st);
+}
+
+/** `utimes_path` of the canonical `path`, for `attr_change_from_user`. */
+static int32_t utimes_locked(const char *path, int dir, int follow, const void *arg)
+{
+    return utimes_path(path, dir, follow, arg);
 }
 
 /**
@@ -23762,7 +24200,9 @@ static int32_t utimes_get(const void __user *u, int wide, struct utime_spec *t)
  * with AT_FDCWD it is -EFAULT. Otherwise the path resolves as openat's does,
  * AT_SYMLINK_NOFOLLOW sets a final symbolic link's own times, and with
  * AT_EMPTY_PATH an empty path names the file `dirfd` refers to, or the working
- * directory for AT_FDCWD; `utimes_path` sets the times. Returns 0 or -errno.
+ * directory for AT_FDCWD; `utimes_path` sets the times. The call runs without
+ * the big lock, which `attr_change_from_user` and `utimes_fd` take for a file
+ * whose type needs it. Returns 0 or -errno.
  */
 static long utimensat_body(isr_params_t *params, int wide)
 {
@@ -23772,9 +24212,7 @@ static long utimensat_body(isr_params_t *params, int wide)
     int flags = (int)SC_ARG(params, 3);
     struct utime_spec ktimes[2];
     const struct utime_spec *times = NULL;
-    char *pathbuf;
-    int empty = 0;
-    int dir = 0;
+    int empty = 0, big;
     int32_t rc;
 
     if (!current_proc) {
@@ -23808,16 +24246,13 @@ static long utimensat_body(isr_params_t *params, int wide)
         return utimes_fd(fd_get(current_proc->fds, dirfd), times, 1);
     }
     if (empty) {
-        return utimes_path(NULL, flags, 0, times);
-    } else {
-        rc = path_from_user_dir(dirfd, user_path, &pathbuf, &dir);
-        if (rc != 0) {
-            return rc;
-        }
+        big = big_take();
+        rc = utimes_path(NULL, 0, !(flags & AT_SYMLINK_NOFOLLOW), times);
+        big_give(big);
+        return rc;
     }
-    rc = utimes_path(pathbuf, flags, dir, times);
-    path_buf_put(pathbuf);
-    return rc;
+    return attr_change_from_user(dirfd, user_path, !(flags & AT_SYMLINK_NOFOLLOW), utimes_walked,
+                                 utimes_locked, times);
 }
 
 /** Update a file's access and modification timestamps (utimensat(2)), with
@@ -25360,10 +25795,16 @@ long sys_getdents64(isr_params_t *params)
     return rc;
 }
 
-/** Read i386 directory records, one old record when `old` is nonzero. */
+/** Read i386 directory records, one old record when `old` is nonzero, with the
+ * locks of `sys_getdents64`. */
 long ksys_getdents32(int fd, uintptr_t buf, uint32_t count, int old)
 {
-    return getdents(fd, (char *)buf, old ? 0xFFFFFFFFu : count, old ? DIRENT_OLD : DIRENT_COMPAT);
+    int big = file_read_lock(current_proc ? fd_get(current_proc->fds, fd) : NULL);
+    long rc =
+        getdents(fd, (char *)buf, old ? 0xFFFFFFFFu : count, old ? DIRENT_OLD : DIRENT_COMPAT);
+
+    file_ops_unlock(big);
+    return rc;
 }
 
 /**

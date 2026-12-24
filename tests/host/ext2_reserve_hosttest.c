@@ -1451,7 +1451,7 @@ static unsigned int row_xchg(volatile unsigned int *p, unsigned int value)
 {
     unsigned int old = arch_atomic_xchg(p, value);
 
-    if (size_irq && p == &file.size_seq && (value & 1u)) {
+    if (size_irq && p == &file.seq && (value & 1u)) {
         size_irq = 0;
         if (irq_on) {
             check(!bkl_try_enter(), "the device interrupt waits for the reader's big lock");
@@ -1479,8 +1479,8 @@ void kirq_restore(uint32_t flags)
     irq_on = flags != 0;
     if (irq_on && irq_pending) {
         irq_pending = 0;
-        check(!(file.size_seq & 1u), "a size reader's interrupt waits for the even sequence");
-        if (!(file.size_seq & 1u)) {
+        check(!(file.seq & 1u), "a size reader's interrupt waits for the even sequence");
+        if (!(file.seq & 1u)) {
             irq_size = node_size(&file);
             irq_readers++;
             bkl_host_elsewhere = 0;

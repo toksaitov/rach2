@@ -60,9 +60,13 @@ struct vm_file *filemap_private(const fd_entry_t *e, struct shmem *sh, int disk)
 
 /**
  * The same for a shared mapping of the file in memory whose pages are `sh`
- * (a tmpfs file, `tmpfs_shmem`): the mapping maps the file's own pages.
+ * (a tmpfs file, `tmpfs_shmem`): the mapping maps the file's own pages. With
+ * `writable` stores may reach them, now or after an mprotect: the caller has
+ * counted the mapping (`shmem_map_writable`), whose release takes the count
+ * back, and takes it back itself when this returns NULL. It needs no big
+ * lock, nor does `filemap_private` with `sh`.
  */
-struct vm_file *filemap_shared(const fd_entry_t *e, struct shmem *sh);
+struct vm_file *filemap_shared(const fd_entry_t *e, struct shmem *sh, int writable);
 
 /** The pages in memory `f` maps when it is a shared mapping of a tmpfs
  * file, as `filemap_shared` made it; NULL for any other mapped file. */
@@ -171,7 +175,8 @@ int filemap_disk_shared_mapped(const struct vfs_mount *mnt, uint64_t ino);
  * which /dev/udmabuf and the virtio shared-memory transport require before
  * they hand the pages to a device or a mapping and keep no record against
  * the file. 0 on any other type. A loop device does not attach such a file.
- * Under the big lock, as mmap makes its backing.
+ * It takes no lock: a caller that must not miss a mapping being made
+ * publishes what mmap looks for before or as it asks (`loop_publish`).
  */
 int filemap_memory_shared_writable(const struct vfs_mount *mnt, void *node);
 
@@ -296,7 +301,7 @@ int filemap_msync(struct vm_file *f, int flush);
  * for the name, and its device and inode those of a file of the mount
  * `vfs_memfd_mount` has, with an inode number of its own (`tmpfs_new_ino`),
  * as Linux's are of the shmem file shmem_zero_setup makes on shm_mnt. NULL
- * when the heap has no room. The caller holds the big lock.
+ * when the heap has no room. It needs no big lock.
  */
 struct vm_file *filemap_anon_shared(void);
 
@@ -304,9 +309,12 @@ struct vm_file *filemap_anon_shared(void);
  * Take the pages of `sh` from its page `first` on out of every region that
  * maps them, in every address space, for a truncation that is about to free
  * them: a later access to one faults and maps the page the memory has then,
- * as it would after a first touch. The walk of the address spaces takes the
- * big lock when the caller lacks it (`paging_zap_where`), after the lock of
- * the file, and may let it go to wait.
+ * as it would after a first touch. For a file in memory the walk goes by the
+ * file's own list of address spaces (`paging_cut_spaces`) and needs no big
+ * lock, and the caller has set the size, past which no fault finds a page.
+ * For a disk file it goes by every process (`paging_zap_where`), under the
+ * big lock, which it takes after the file's lock when the caller lacks it.
+ * Sleeps.
  */
 void filemap_shmem_cut(struct shmem *sh, uint32_t first);
 

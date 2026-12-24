@@ -546,7 +546,7 @@ static long pvm_release(process_t *t)
     }
     mm_put(mm);
     if (dying) {
-        vm_file_reap();
+        mm_reap();
     }
     return rc;
 }
