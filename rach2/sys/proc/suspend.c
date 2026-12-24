@@ -4,6 +4,7 @@
 
 #include "suspend.h"
 
+#include "mutex.h"
 #include "process.h"
 #include "sched.h"
 #include "wait_queue.h"
@@ -22,6 +23,18 @@ static wait_queue_t suspend_wq;
 static int suspend_ready;
 static volatile int suspend_preparing;
 
+/* Held by the one suspend under way until it has resumed, as Linux's mutex of
+ * the name (kernel/power/main.c). */
+static struct mutex system_transition_mutex = {0,
+                                               -1,
+                                               0,
+                                               {0}
+#ifdef RACH2_LOCKDEP
+                                               ,
+                                               LOCKDEP_MAP_STATIC("system_transition_mutex")
+#endif
+};
+
 /** Whether a wake has come since the count `arg` points at was taken. */
 static int woken(void *arg)
 {
@@ -36,7 +49,7 @@ int suspend_to_idle(void)
     unsigned int from;
     int rc, resume_rc;
 
-    if (suspender || suspend_preparing) {
+    if (!mutex_trylock(&system_transition_mutex)) {
         return -EBUSY;
     }
     if (!suspend_ready) {
@@ -56,6 +69,7 @@ int suspend_to_idle(void)
     sched_hold_waits(0);
     resume_rc = ath9k_resume_all();
     suspend_preparing = 0;
+    mutex_unlock(&system_transition_mutex);
     if (resume_rc)
         klog(KLOG_ERR, "ath9k", "resume: failed: %d", resume_rc);
     klog(KLOG_INFO, "suspend", "freeze: %s", rc < 0 ? "ended by a signal" : "woken");
