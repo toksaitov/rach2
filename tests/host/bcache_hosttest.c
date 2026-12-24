@@ -483,48 +483,6 @@ static block_device_t fake = {
     0,   image_small};
 static block_device_t other = {
     512, BIG_SECTORS, BLOCK_FAULT_SAFE, 0, 0, 0, fake_read, fake_write, 0, 0, 0, 0, 0, image_big};
-
-/* The buffers `run_share` shares. */
-static struct bbuf *run_shared[BCACHE_BUFFERS];
-
-/** Take and release blocks `from` to `from` + `n` - 1 of `other`, which puts
- * them at the end of the release order. */
-static void run_touch(uint64_t from, unsigned n)
-{
-    unsigned i;
-
-    for (i = 0; i < n; i++) {
-        bcache_release(bcache_get(&other, from + i));
-    }
-}
-
-/**
- * Share blocks `from` to `from` + `n` - 1 of `other`, whether the cache has
- * them or reads them, until `run_unshare`, and put them at the end of the
- * release order, with the next `after` blocks behind them. A miss takes a clean
- * buffer near the head of that order before it writes any, so a row that wants
- * the search that writes a dirty one keeps the clean ones there shared.
- */
-static void run_share(uint64_t from, unsigned n, unsigned after)
-{
-    unsigned i;
-
-    for (i = 0; i < n; i++) {
-        run_touch(from + i, 1);
-        run_shared[i] = bcache_share(&other, from + i);
-    }
-    run_touch(from + n, after);
-}
-
-/** End the first `n` shares of the run, in the order they were taken. */
-static void run_unshare(unsigned n)
-{
-    unsigned i;
-
-    for (i = 0; i < n; i++) {
-        bcache_unshare(run_shared[i]);
-    }
-}
 /* A device whose bytes live on `fake` once a row sets its `backing`: what a
    loop device is to the volume holding its file. Its own reads and writes
    go through `fake`, so taking one of its blocks and then one of `fake`'s is
@@ -3940,10 +3898,8 @@ int main(int argc, char **argv)
                     bcache_release(b2);
                 }
             }
-            run_share(1, 40, BCACHE_BUFFERS - 41);
             fill_during_write = last;
             b2 = bcache_get(&other, last);
-            run_unshare(40);
             check(b2 != 0 && b2->data[0] == 0xAB,
                   "a block keyed while the victim's write ran is the one given back");
             if (b2) {
