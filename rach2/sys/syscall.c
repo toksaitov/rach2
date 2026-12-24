@@ -3511,7 +3511,7 @@ long sys_sysinfo(isr_params_t *params)
         u.si.mem_unit = 1;
     }
     u.si.totalram = (unsigned long)(ram * (PAGE_SIZE / u.si.mem_unit));
-    u.si.freeram = (unsigned long)((uint64_t)frame_free_count() * (PAGE_SIZE / u.si.mem_unit));
+    u.si.freeram = (unsigned long)((uint64_t)frame_free_total() * (PAGE_SIZE / u.si.mem_unit));
     u.si.sharedram = 0;
     u.si.bufferram = (unsigned long)((uint64_t)bcache_resident() * (PAGE_SIZE / u.si.mem_unit));
     u.si.totalswap = (unsigned long)(swap.total * (PAGE_SIZE / u.si.mem_unit));
