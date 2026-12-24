@@ -2254,6 +2254,24 @@ int filemap_disk_mapped(const struct vfs_mount *mnt, uint64_t ino)
     return 0;
 }
 
+/** No file has pages to write before `fallocate` changes it, which no row
+ * calls. */
+int filemap_write_file(const struct vfs_mount *mnt, uint64_t ino)
+{
+    (void)mnt;
+    (void)ino;
+    return 0;
+}
+
+/** As `filemap_write_file`: none has pages to zero. */
+void filemap_file_zeroed(const struct vfs_mount *mnt, uint64_t ino, uint64_t off, uint64_t len)
+{
+    (void)mnt;
+    (void)ino;
+    (void)off;
+    (void)len;
+}
+
 /** No file has pages to write back. */
 int filemap_sync_file(const struct open_file *ofd)
 {
