@@ -312,8 +312,8 @@ static void seen_clear(struct walk_seen *s, int ask)
     s->others_read = 0;
     s->raced = 0;
     s->full = 0;
-    s->dir_mode = 0;
-    s->dir_uid = 0;
+    s->named = 0;
+    s->names_now = 0;
     s->n = 0;
 }
 
@@ -395,6 +395,16 @@ void vfs_stamp_set(uint64_t seq, int on)
     if (current_proc) {
         current_proc->walk_stamp = seq;
         current_proc->walk_stamp_on = on;
+        current_proc->walk_stamp_named = 0;
+    }
+}
+
+void walk_seen_stamp(const struct walk_seen *s)
+{
+    vfs_stamp_set(s->seq, s->ask != WALK_ASK_NONE);
+    if (current_proc) {
+        current_proc->walk_stamp_named = s->named;
+        current_proc->walk_stamp_names = s->names_now;
     }
 }
 
@@ -402,6 +412,8 @@ void vfs_stamp_init(struct vfs_stamp *st, uint64_t seq, int on)
 {
     st->seq = seq;
     st->on = on;
+    st->named = 0;
+    st->renames = 0;
     st->path = NULL;
     st->also = NULL;
 }
@@ -410,12 +422,17 @@ void vfs_stamp_get(struct vfs_stamp *st)
 {
     vfs_stamp_init(st, current_proc ? current_proc->walk_stamp : 0,
                    current_proc ? current_proc->walk_stamp_on : 0);
+    if (current_proc) {
+        st->named = current_proc->walk_stamp_named;
+        st->renames = current_proc->walk_stamp_names;
+    }
 }
 
 /** A change under way elsewhere is no reason for a 0 here: the stamp then
  * does not hold (`vfs_stamp_still`), and a call that needs it goes again. */
 int walk_seen_still(struct walk_seen *s)
 {
+    s->named = part_read(&parts[PART_RENAMES], &s->names_now);
     if (s->ask != WALK_ASK_PATH) {
         return walk_seen_places_still(s);
     }
@@ -494,6 +511,11 @@ int vfs_stamp_holds(const struct vfs_stamp *st)
         return walk_seen_still(st->path) && (!st->also || walk_seen_still(st->also));
     }
     return !st->on || vfs_seq_still(st->seq);
+}
+
+int vfs_stamp_named(const struct vfs_stamp *st)
+{
+    return st->named && part_still(&parts[PART_RENAMES], st->renames);
 }
 
 int vfs_stamp_still(const struct vfs_stamp *st)

@@ -144,10 +144,10 @@ struct walk_seen {
     uint32_t own_moves;
     int ask; /* WALK_ASK_PATH, WALK_ASK_ALL or WALK_ASK_NONE */
     int others_read;
-    int raced; /* one of them was being changed when the walk came to it */
-    int full;  /* the walk read what no count tells of, or too many names */
-    uint32_t dir_mode;
-    uint32_t dir_uid;
+    int raced;          /* one of them was being changed when the walk came to it */
+    int full;           /* the walk read what no count tells of, or too many names */
+    int named;          /* no directory was being renamed at the last check */
+    uint64_t names_now; /* the renames' sequence then, read before the check */
     uint32_t n;
     struct walk_seen_name {
         uint32_t chain;
@@ -261,10 +261,17 @@ int vfs_seq_crowded(void);
  * read, and in `also` what its second walk or lookup did: its stamp asks of
  * those alone (`walk_seen_still`), so that a change elsewhere does not send
  * it round again.
+ *
+ * A call that changes what is mounted where finds under the tree lock whether
+ * the mounts of its walks are still in view and its place still free, so of all
+ * the changes elsewhere only a rename can leave it a path that is wrong: it
+ * asks of the renames alone (`vfs_stamp_named`).
  */
 struct vfs_stamp {
     uint64_t seq;
-    int on; /* 0: the walk was not checked, and neither is the stamp */
+    int on;           /* 0: the walk was not checked, and neither is the stamp */
+    int named;        /* whether no directory was being renamed when the walk ended */
+    uint64_t renames; /* the renames' sequence then */
     struct walk_seen *path;
     struct walk_seen *also;
 };
@@ -272,9 +279,18 @@ struct vfs_stamp {
 /** Make `st` the stamp of a walk at `seq`, checked when `on`. */
 void vfs_stamp_init(struct vfs_stamp *st, uint64_t seq, int on);
 
+/** Whether a path that the walk of `st` gave, or that was made since from a
+ * node it gave, still has the names it had: no directory has been renamed since
+ * the walk's last check. 0 when one was being renamed then. */
+int vfs_stamp_named(const struct vfs_stamp *st);
+
 /** Leave `seq` with the calling thread as its last walk's stamp, checked
  * when `on`. */
 void vfs_stamp_set(uint64_t seq, int on);
+
+/** Leave with the calling thread the stamp of the walk `s`, whose last check
+ * held (`walk_seen_still`), with the renames' sequence then. */
+void walk_seen_stamp(const struct walk_seen *s);
 
 /** The calling thread's last walk's stamp, into `*st`. */
 void vfs_stamp_get(struct vfs_stamp *st);

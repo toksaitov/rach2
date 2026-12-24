@@ -415,7 +415,9 @@ struct process {
      * it was (`vfs_stamp_get`): an operation that consumes the walk's answer
      * once it has slept checks it again (`vfs_stamp_still`). */
     uint64_t walk_stamp;
+    uint64_t walk_stamp_names; /* the renames' sequence then (`vfs_stamp_named`) */
     int walk_stamp_on;
+    int walk_stamp_named;
     int walk_moved;     /* a stamp the thread asked of no longer held (`vfs_stamp_failed`) */
     uint32_t walk_lost; /* how many of its stamps in a row no longer held (`vfs_seq_lost`) */
     /* The stamp a backend's open checks before its effects, set by the
