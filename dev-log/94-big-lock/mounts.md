@@ -253,6 +253,7 @@ All were so on the fourteenth. None stops a program we know, and none has a task
 * `getcwd` after an `fchdir` outside the root is `ENOENT`; Linux answers `/`.
 * A second `umount2(".", MNT_DETACH)` succeeds; Linux answers `EINVAL`.
 * The root of cgroup2 has mode 0755, not 0555.
+* A mount at a place whose peer is full is refused while an unmount of ours still drains, though the room would be there a moment later.
 * A process that stands in the old root at a `pivot_root` has no path after it, so its `getcwd` is `ENOENT`; Linux gives the place below `put_old`. The mounts of the old root are shown there by binds and not moved.
 
 ## Running the programs

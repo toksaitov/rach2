@@ -13,6 +13,7 @@
 #include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <time.h>
 #include <unistd.h>
 static char line[4096], first[160];
@@ -38,6 +39,9 @@ static void *walk(void *a)
     while (!stop) {
         see(k & 1 ? "../../k/d/f" : "/t/a/../../k/d/f");
         see("/proc/self/root/k/d/f");
+        if (access(k & 1 ? "../../k/d/f" : "/k/d/f", R_OK) && errno != ENOENT) bad("access", errno);
+        { struct statfs fs; if (statfs("../../k", &fs)) bad("statfs", errno); else if (fs.f_type == 0) bad("statfs type", 0); }
+        if (readlink("../../k/d/f", b, sizeof(b)) >= 0 || (errno != EINVAL && errno != ENOENT)) bad("readlink", errno);
         f = open("../../k/d/f", O_RDONLY);
         if (f >= 0) {
             ssize_t r = read(f, b, sizeof(b));

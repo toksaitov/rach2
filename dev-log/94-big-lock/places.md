@@ -1,10 +1,10 @@
 # Names, places and the types in memory without the big lock
 
-The part of 94-9 of [the plan](plan.md) for what `syscall_fs.c` and `fs/` had left (#6934), written on 24 December 2026 and read beside Linux 6.18.67. The code is on `later/names-left` and joined on `later/lock-out`, up to e29cb58367. All of it ran in QEMU on the testing host and nothing on the LENOVO.
+The part of 94-9 of [the plan](plan.md) for what `syscall_fs.c` and `fs/` had left (#6934), written on 24 December 2026 and read beside Linux 6.18.67. The code is on `later/names-left` and joined on `later/lock-out`, up to 00315e88fa. All of it ran in QEMU on the testing host and nothing on the LENOVO.
 
-* **Done:** `unlink`, `openat2`, the calls on the root and the working directory, `statfs`, the calls that make a mount in steps, names below an open directory of `/proc`, `/sys` and `/dev`, inotify, the four small types in memory, the nodes that drivers register in `/dev`, and the walk of a path itself.
-* **Left:** the second tries of the calls, which take the lock and walk again when four tries lost to other changes; then the making, the end and the change of options of a volume's mount.
-* **Holds by calls** of the installed desktop's system fell from 57,687 to 16,824 up to the login screen, and from 29,207 to 5,005 in one login, over the first six groups. The parts of other cards are in those figures, and they were not counted again since.
+* **Done:** `unlink`, `openat2`, the calls on the root and the working directory, `statfs`, the calls that make a mount in steps, names below an open directory of `/proc`, `/sys` and `/dev`, inotify, the four small types in memory, the nodes that drivers register in `/dev`, the walk of a path itself, and the second tries of `stat`, `access`, `readlink` and `statfs`.
+* **Left:** the second tries of the other calls, which take the lock and walk again when eight tries lost to other changes or the first walk could not go on; then the making, the end and the change of options of a volume's mount.
+* **Holds by calls** of the installed desktop's system fell from 57,687 to 5,988 up to the login screen, and from 29,207 to 2,028 in one login. The parts of other cards are in those figures. A third of what is left is `openat`, 1,967 up to the login screen.
 
 ## What each part has in place of the lock
 
@@ -16,6 +16,7 @@ The part of 94-9 of [the plan](plan.md) for what `syscall_fs.c` and `fs/` had le
 | a file of mqueue, debugfs, pstore or nsfs | a lock and a count of its type; freed a grace period after its last user | the inode's count |
 | a node a driver registers | a mutex for the registrations, one hold of a spinlock for a look, a count of the opens under way, for which a withdrawal waits | `chrdevs_lock`, `cdev_get`, devtmpfs's thread |
 | the last try of a walk | the one sequence; the big lock only while a KRFFS is mounted | references, and `mount_lock`'s sequence |
+| a call whose first walk could not go on | no lock while no KRFFS is mounted; a walk that ends on one mounted meanwhile runs the call again (`vfs_names_lock`) | references |
 | a walk that loses again and again | a change of a name waits for it before it begins, 20 ms at most | a walk goes on with references; `prepend_path`, which reads the names above, takes `rename_lock` |
 
 ## The races, forced once
@@ -52,7 +53,7 @@ Each ran for 2 to 5 s with a window held open, on x86-64, i686 and the lock chec
 * `mkdir`, `symlink`, `unlink` and `rmdir` of a path past an absent name of `/dev` are `ENOENT`, where they were `ENOTDIR`.
 * A name too long only because of the directory's own path, as one of 4,080 bytes below `/sys/kernel/debug`, is `ENOENT`, where it was `ENAMETOOLONG`.
 
-With every walk forced into its last try (`k10big` of [hook10.py](places/hook10.py)) nine rows differ: six give the older answer for a name that is too long, and three hold the size of the log itself. The rows are the same with the big lock of the calls and without it (`k10free`).
+With every walk forced into its last try (`k10big` of [hook10.py](places/hook10.py)) nine rows differ: six give the older answer for a name that is too long, and three hold the size of the log itself. The rows are the same with the big lock of the calls and without it (`k10free`), and the same again once `stat`, `access`, `readlink` and `statfs` left it.
 
 ## Old faults repaired on the way
 
@@ -68,7 +69,6 @@ With every walk forced into its last try (`k10big` of [hook10.py](places/hook10.
 
 None loses data.
 
-* A mount on a full peer while ours drains is refused, though the room would be there a moment later.
 * A mount hidden by `pivot_root` keeps a parent that is a bind while some namespace still sees that file system.
 * After an unmount that answered 0 beside a program's long operation, the disk is let go of only at the next change of mounts.
 * The mounts of a namespace that ended stay connected to one another.
