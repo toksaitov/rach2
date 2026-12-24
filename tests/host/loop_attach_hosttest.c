@@ -395,20 +395,6 @@ int vfs_mount_gone(const struct vfs_mount *mnt)
     return 0;
 }
 
-/** A walk's big lock, taken as while a KRFFS is mounted. */
-int vfs_names_lock(void)
-{
-    bkl_enter();
-    return VFS_NAMES_LOCKED;
-}
-
-/** Give back what `vfs_names_lock` took. */
-void vfs_names_unlock(int how)
-{
-    (void)how;
-    bkl_exit();
-}
-
 /** No loop cache buffer is held in these rows. */
 int bcache_device_holds(block_device_t *dev)
 {

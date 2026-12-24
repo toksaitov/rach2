@@ -25,22 +25,14 @@ void waketime_expire_late(struct process *p, int64_t late_ns)
 }
 
 /** Leave queue selection independent of elapsed time. */
-void waketime_state(struct process *p, unsigned int phase, int cpu)
+void waketime_state(struct process *p, unsigned int phase)
 {
     (void)p;
     (void)phase;
-    (void)cpu;
 }
 
 /** No user-mode return is executed in these models. */
 void waketime_return(void)
 {}
-
-/** The modeled lock has no elapsed wait. */
-void waketime_lock(uint32_t waited, uint32_t now)
-{
-    (void)waited;
-    (void)now;
-}
 
 #endif

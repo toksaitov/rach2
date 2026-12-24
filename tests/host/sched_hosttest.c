@@ -1995,19 +1995,11 @@ unsigned int arch_atomic_xchg(volatile unsigned int *p, unsigned int value)
 }
 
 /** No thread is counted alone in `calls` here: nothing to note. */
-void bkl_note_switch(const struct process *old, const struct process *next, int yielded)
+void callstat_switch(const struct process *old, const struct process *next, int yielded)
 {
     (void)old;
     (void)next;
     (void)yielded;
-}
-
-/** The scheduler trace is off in this fixture. */
-void bkl_trace_sched(unsigned int kind, uint32_t tid, uint32_t prev)
-{
-    (void)kind;
-    (void)tid;
-    (void)prev;
 }
 
 /** Check idle projection, steal subtraction, catch-up and the first
