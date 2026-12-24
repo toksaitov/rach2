@@ -1,0 +1,621 @@
+/*
+ * ext2_meta.c: the blocks of an ext2 volume through the cache: a plan's reads,
+ * the read of each kind of block with its checks, and the writes by owner.
+ */
+
+#include "ext2_internal.h"
+#include "../lib/kirq.h"
+#include "../mm/pressure.h"
+
+/**
+ * Begin a plan on mount `em`, try `tries` of PLAN_TRIES: until
+ * `ext2_plan_end`, the caller's reads of a block the cache lacks or another
+ * holds answer -EAGAIN (`volume_get`), for it to fetch with its locks
+ * let go. The last try, and a caller with no process, reads as any caller
+ * does. The mark is the thread's (`fs_plan` in process.h), so that plans in
+ * two groups of one mount run at once.
+ */
+void ext2_plan_begin(struct ext2_mount *em, int tries)
+{
+    if (current_proc) {
+        current_proc->fs_plan = tries < PLAN_TRIES ? em : 0;
+        current_proc->fs_missed = 0;
+    }
+}
+
+/** End the caller's plan; returns the block its last -EAGAIN asked for. */
+uint32_t ext2_plan_end(struct ext2_mount *em)
+{
+    (void)em;
+    if (!current_proc) {
+        return 0;
+    }
+    current_proc->fs_plan = 0;
+    return current_proc->fs_missed;
+}
+
+/** Whether the caller plans on mount `em`. */
+static int planning(const struct ext2_mount *em)
+{
+    return current_proc && current_proc->fs_plan == em;
+}
+
+/** Whether the planner must give block `blk` back to fetch it with
+ * its locks let go: the cache lacks it, or another process holds it, a
+ * sync or an fsync writing it among them, whose request the get would wait
+ * out under the lock. */
+static int plan_lacks(struct ext2_mount *em, uint64_t blk)
+{
+    return !bcache_ready(em->dev, blk);
+}
+
+/** Whether the mount's device failed a write or is gone, which no wait for
+ * a buffer ends. */
+int ext2_device_lost(const struct ext2_mount *em)
+{
+    return (em->dev->flags & (BLOCK_GONE | BLOCK_WRITE_FAILED)) != 0;
+}
+
+struct bbuf *ext2_cache_get(struct ext2_mount *em, uint64_t blk, int blank, int *rc)
+{
+    struct bbuf *b;
+
+    for (;;) {
+        b = bcache_get_status(em->dev, blk, blank, rc);
+        if (b || *rc != -ENOMEM) {
+            return b;
+        }
+        if (ext2_device_lost(em)) {
+            *rc = -EIO;
+            return 0;
+        }
+        if (!kirq_enabled()) {
+            return 0;
+        }
+        if (current_proc && !current_proc->reclaiming) {
+            mem_balance();
+        }
+        sched_give_way();
+    }
+}
+
+/**
+ * Cache block `blk` of the volume, held, as `ext2_cache_get` gives it. While
+ * the caller plans (`ext2_plan_begin`), a block the cache lacks or another
+ * holds is not waited for: NULL with `*rc` -EAGAIN and the block in the
+ * thread's `fs_missed`, for it to fetch with its locks let go. NULL with -EIO
+ * for a failed read, or -ENOMEM for a cache with no buffer to give a caller
+ * that may not sleep. Only the read primitive calls it (`ext2_block_get`,
+ * `ext2_read_bytes`).
+ */
+static struct bbuf *volume_get(struct ext2_mount *em, uint64_t blk, int *rc)
+{
+    if (planning(em) && plan_lacks(em, blk)) {
+        current_proc->fs_missed = (uint32_t)blk;
+        *rc = -EAGAIN;
+        return 0;
+    }
+    return ext2_cache_get(em, blk, 0, rc);
+}
+
+/** Whether a plan may go on to write a block it read none of: -EAGAIN with
+ * cache block `blk` in the thread's `fs_missed`, under a plan, when neither the
+ * cache nor the batch has it or another process holds it in the cache, and 0
+ * otherwise. */
+int ext2_plan_has(struct ext2_mount *em, uint32_t blk)
+{
+    if (planning(em) && plan_lacks(em, blk) &&
+        (!ext2_writeback_has(em, blk) || bcache_busy(em->dev, blk))) {
+        current_proc->fs_missed = blk;
+        return -EAGAIN;
+    }
+    return 0;
+}
+
+/** Bring cache block `blk` into the cache when neither it nor the batch has
+ * it, or wait until the hold another process has on it ends, sleeping on the
+ * disk and, for a buffer, on reclaim (`ext2_cache_get`); the caller holds no
+ * buffer, no group's lock and not `em->batch`. A failed read is left for the
+ * caller's own read to meet. */
+void ext2_volume_fetch(struct ext2_mount *em, uint64_t blk)
+{
+    struct bbuf *b;
+    int rc;
+
+    if (bcache_ready(em->dev, blk)) {
+        return;
+    }
+    bcache_wait_unheld(em->dev, blk);
+    if (ext2_writeback_has(em, (uint32_t)blk) || bcache_cached(em->dev, blk)) {
+        return;
+    }
+    b = ext2_cache_get(em, blk, 0, &rc);
+    if (b) {
+        bcache_release(b);
+    }
+}
+
+/*
+ * What the read primitive does for each kind of block it reads (READ_ in
+ * ext2_internal.h): the name of the block in a record, whether the block
+ * must lie in the data zone before it is read, which is refused, logged and
+ * reported otherwise (`ext2_zone_check`), and whether a failed read is
+ * logged and reported to the mount's policy (`ext2_mark_error`). The Linux
+ * line each row follows is in ext2.Readme.md's kind table. -EAGAIN under a
+ * plan is no failure and passes unreported for every kind.
+ */
+static const struct read_rule {
+    const char *what;
+    int zone;
+    int report;
+} read_rules[READ_KINDS] = {
+
+    {"block", 0, 0},            /* READ_QUIET */
+    {"block", 0, 0},            /* READ_DATA */
+    {"table block", 0, 1},      /* READ_SLOT */
+    {"bitmap block", 0, 1},     /* READ_BITMAP */
+    {"descriptor block", 0, 1}, /* READ_DESC */
+    {"superblock", 0, 1},       /* READ_SUPER */
+    {"pointer block", 1, 0},    /* READ_MAP */
+    {"pointer block", 1, 1},    /* READ_RECLAIM */
+    {"attribute block", 1, 0},  /* READ_ATTR */
+    {"attribute block", 1, 1},  /* READ_ATTR_FREE */
+};
+
+/**
+ * Refuse block `b`, which inode `ino` names as `what`, when it may not hold
+ * data (`ext2_data_block_ok`): logged as `ext2: inode N: WHAT B is out of
+ * range`, reported to the mount's policy (`ext2_mark_error`) and -EIO, as
+ * Linux's `ext2_error` reports a block outside the data zone. 0 for a block
+ * that may hold data. The caller holds no buffer.
+ */
+int ext2_zone_check(struct ext2_mount *em, uint32_t ino, const char *what, uint32_t b)
+{
+    if (ext2_data_block_ok(em, b)) {
+        return 0;
+    }
+    klog(KLOG_WARN, "ext2", "inode %d: %s %d is out of range", (int)ino, what, (int)b);
+    ext2_mark_error(em);
+    return -EIO;
+}
+
+/** The rule of `kind` before a read of block `b` of inode `ino`: 0, or
+ * -EIO reported for a block outside the data zone. */
+static int read_before(struct ext2_mount *em, int kind, uint32_t ino, uint32_t b)
+{
+    return read_rules[kind].zone ? ext2_zone_check(em, ino, read_rules[kind].what, b) : 0;
+}
+
+/** The rule of `kind` after a read of block `b` of inode `ino`, or of no
+ * inode at 0, that failed with `rc`: an -EIO logged and reported when the
+ * kind reports one; -EAGAIN never. Returns `rc`. The caller holds no
+ * buffer. */
+static int read_failed(struct ext2_mount *em, int kind, uint32_t ino, uint32_t b, int rc)
+{
+    if (rc != -EIO || !read_rules[kind].report) {
+        return rc;
+    }
+    if (ino != 0) {
+        klog(KLOG_WARN, "ext2", "inode %d: %s %d cannot be read", (int)ino, read_rules[kind].what,
+             (int)b);
+    } else {
+        klog(KLOG_WARN, "ext2", "%s %d cannot be read", read_rules[kind].what, (int)b);
+    }
+    ext2_mark_error(em);
+    return rc;
+}
+
+/**
+ * Cache block `blk` of the volume, held, read as a block of kind `kind` of
+ * inode `ino`, or of no inode at 0: the kind's rules before and after the
+ * read (`read_rules`), then `volume_get`. NULL with `*rc` set: -EIO for a
+ * block refused or a failed read, or -EAGAIN under a plan.
+ */
+struct bbuf *ext2_block_get(struct ext2_mount *em, int kind, uint32_t ino, uint64_t blk, int *rc)
+{
+    uint32_t b = (uint32_t)((blk << BCACHE_BLOCK_SHIFT) >> em->block_shift);
+    struct bbuf *buf;
+
+    *rc = read_before(em, kind, ino, b);
+    if (*rc != 0) {
+        return 0;
+    }
+    buf = volume_get(em, blk, rc);
+    if (!buf) {
+        (void)read_failed(em, kind, ino, b, *rc);
+    }
+    return buf;
+}
+
+/**
+ * Share cache block `blk` of the volume, which the caller reads as a block of
+ * kind `kind`, with other readers (`bcache_share`): the buffer, also one that a
+ * write-out holds, whose end so is not waited for, or NULL for one that the
+ * cache cannot share. A bitmap that is written out is not shared with a plan,
+ * whose caller goes on to change it, and would wait the write out under the
+ * group's lock.
+ */
+static struct bbuf *cache_share(struct ext2_mount *em, int kind, uint64_t blk)
+{
+    struct bbuf *b = bcache_share(em->dev, blk);
+
+    if (b && b->writing && kind == READ_BITMAP && planning(em)) {
+        bcache_unshare(b);
+        return 0;
+    }
+    return b;
+}
+
+/**
+ * Share block `b` of the volume, of kind `kind`, with other readers and point
+ * `*data` at its bytes in the cache: the buffer, which `bcache_unshare` gives
+ * back under the rules of `bcache_share`, or NULL for a block to be read by
+ * `ext2_read_bytes`, since it cannot be shared (`cache_share`) or the batch has
+ * an image of it. The caller has the lock that keeps the block's bytes, so no
+ * image is made of it meanwhile.
+ */
+struct bbuf *ext2_block_share(struct ext2_mount *em, int kind, uint32_t b, const uint8_t **data)
+{
+    uint64_t off = (uint64_t)b * em->block_size;
+    uint32_t in = (uint32_t)off & (BCACHE_BLOCK_BYTES - 1);
+    struct bbuf *buf;
+
+    if (ext2_writeback_has(em, (uint32_t)(off >> BCACHE_BLOCK_SHIFT))) {
+        return 0;
+    }
+    buf = cache_share(em, kind, off >> BCACHE_BLOCK_SHIFT);
+    if (buf && in + em->block_size > buf->bytes) {
+        bcache_unshare(buf);
+        return 0;
+    }
+    if (buf) {
+        *data = buf->data + in;
+    }
+    return buf;
+}
+
+/**
+ * The read primitive: copy `len` bytes at byte offset `off` of the volume
+ * into `dst`, read as a block of kind `kind` of inode `ino`, or of no inode
+ * at 0, under the kind's rules (`read_rules`), one cache block at a time,
+ * from the batch's image of a block when it has one, since the batch's
+ * writes are not in the cache yet, and else from the block's buffer, shared
+ * with other readers when it can be (`cache_share`) and held otherwise. The
+ * offset is 64 bits, so the volume's size is
+ * the block layer's business and not this reader's. 0, -EIO, or -EAGAIN for
+ * a block the cache lacks, or such a bitmap, under a plan (`volume_get`).
+ */
+int ext2_read_bytes(struct ext2_mount *em, int kind, uint32_t ino, uint64_t off, void *dst,
+                    uint32_t len)
+{
+    uint8_t *out = dst;
+    uint32_t block = (uint32_t)(off >> em->block_shift);
+    int rc = read_before(em, kind, ino, block);
+
+    if (rc != 0) {
+        return rc;
+    }
+    while (len > 0) {
+        uint64_t blk = off >> BCACHE_BLOCK_SHIFT;
+        uint32_t in = (uint32_t)off & (BCACHE_BLOCK_BYTES - 1);
+        uint32_t take = BCACHE_BLOCK_BYTES - in;
+        struct bbuf *b;
+
+        if (take > len) {
+            take = len;
+        }
+        if (!ext2_writeback_copy(em, (uint32_t)blk, in, out, take, 0)) {
+            int shared = (b = cache_share(em, kind, blk)) != 0, whole;
+
+            if (!shared) {
+                b = volume_get(em, blk, &rc);
+            }
+            if (!b) {
+                return read_failed(em, kind, ino, block, rc);
+            }
+            whole = in + take <= b->bytes;
+            if (whole) {
+                k_memcpy(out, b->data + in, take);
+            }
+            if (shared) {
+                bcache_unshare(b);
+            } else {
+                bcache_release(b);
+            }
+            if (!whole) {
+                return read_failed(em, kind, ino, block, -EIO);
+            }
+        }
+        out += take;
+        off += take;
+        len -= take;
+    }
+    return 0;
+}
+
+/**
+ * The reclaim reader: `ext2_read_bytes` of a block a free walks, of kind
+ * READ_RECLAIM, READ_ATTR_FREE or READ_BITMAP, each of which reports a block
+ * it refuses and a failed read. 0; 1 for a block refused or unread, already
+ * reported, which the caller abandons, and goes on past, as Linux's
+ * `ext2_free_branches` and `ext2_xattr_delete_inode` go on past one
+ * (fs/ext2/inode.c:1146-1156, xattr.c:832-853), so that the rest of the
+ * file and its inode are still freed; or -EAGAIN under a plan. A reclaimer
+ * never sees a read error.
+ */
+int ext2_read_reclaim(struct ext2_mount *em, int kind, uint32_t ino, uint64_t off, void *dst,
+                      uint32_t len)
+{
+    int rc = ext2_read_bytes(em, kind, ino, off, dst, len);
+
+    return rc == -EIO ? 1 : rc;
+}
+
+/* ---- the structural blocks ---- */
+
+/** Whether `g`, which is not 0, is a power of `base`, 1 included. */
+static int is_power(uint32_t g, uint32_t base)
+{
+    while (g % base == 0) {
+        g /= base;
+    }
+    return g == 1;
+}
+
+/** Whether group `g` keeps a copy of the superblock and the descriptors: with
+ * `sparse_super`, groups 0 and 1 and the powers of 3, 5 and 7, each power
+ * of one base alone, so 15 has none; without it, every group. */
+int ext2_has_super(const struct ext2_mount *em, uint32_t g)
+{
+    if (!(em->ro_compat & EXT2_RO_SPARSE_SUPER) || g <= 1) {
+        return 1;
+    }
+    return is_power(g, 3) || is_power(g, 5) || is_power(g, 7);
+}
+
+/** The blocks of the descriptor table, which follows each superblock copy. */
+uint32_t ext2_gd_blocks(const struct ext2_mount *em)
+{
+    return (em->groups * 32 + em->block_size - 1) / em->block_size;
+}
+
+/** The blocks of a group's inode table. */
+uint32_t ext2_inode_table_blocks(const struct ext2_mount *em)
+{
+    return (em->ipg * em->inode_size + em->block_size - 1) / em->block_size;
+}
+
+/**
+ * Whether block `b` may hold data: inside the volume, past the boot block,
+ * and not a superblock, a descriptor table, a bitmap or an inode table.
+ * The constructor requires each group's tables to lie in that group, so
+ * the group of `b` is the one whose descriptor is consulted.
+ */
+int ext2_data_block_ok(const struct ext2_mount *em, uint32_t b)
+{
+    uint32_t g, in;
+    const uint8_t *gd;
+
+    if (b < em->first_data || b >= em->blocks) {
+        return 0;
+    }
+    if (b == 0) {
+        return 0; /* the boot block, or the superblock at 4 KiB blocks */
+    }
+    g = (b - em->first_data) / em->bpg;
+    in = (b - em->first_data) % em->bpg;
+    if (ext2_has_super(em, g) && in <= ext2_gd_blocks(em)) {
+        return 0;
+    }
+    gd = em->gd + g * 32;
+    if (b == ext2_le32(gd + 0) || b == ext2_le32(gd + 4)) {
+        return 0;
+    }
+    if (b >= ext2_le32(gd + 8) && b < ext2_le32(gd + 8) + ext2_inode_table_blocks(em)) {
+        return 0;
+    }
+    return 1;
+}
+
+/**
+ * Copy `len` bytes from `src`, or zeros for NULL, to byte offset `off` of the
+ * volume, written the way `sync` says (WRITE_THROUGH and the rest), or left
+ * dirty with 0, tagged as a block of inode `owner` alone when that is nonzero
+ * (`bcache_dirty_owned`), for a data or pointer block of a file, and as shared
+ * otherwise, which clears a tag a freed block kept. A pointer block that gains
+ * a pointer has its level added to `sync` (`WRITE_LEVEL`), so that it is not
+ * written before what it names. A whole block is not read first, since nothing
+ * of it survives. A block the file-write batch has an image of gets the bytes
+ * in its image too, in the same step as the buffer, so that the drain, which
+ * copies the image over the cache's block, keeps them: an inode stored into a
+ * table block the batch holds, a bit beside the batch's reservations, a
+ * descriptor or the superblock's counts. The buffer is held across both copies,
+ * as the batch holds it to list an image and the drain to copy one over the
+ * block, so a reader that holds the buffer or copies under the batch's spinlock
+ * sees each write whole; the cache's write lock keeps the marks and writes
+ * (bcache.h). A block of an inode table, or of a directory's entries or a
+ * symlink's target, waits from the change on for the orders the caller's
+ * operation keeps (`bcache_change`, `bcache_order_after`), a failure of which
+ * is -ENOMEM before a byte changes; and a directory's block is marked as
+ * entries (`bcache_dirty_entry`), which only an order waits for. This is the
+ * write funnel: a mount that does not write (`ext2_writes`), read-only outside
+ * the check and the opening of a writable mount or remount, or failed, writes
+ * nothing: -EROFS, logged as `ext2: write refused: the mount is read-only:
+ * block B`. A part of a block the cache lacks is read first, the only read a
+ * write makes, under the kind `sync` names (`WRITE_KIND`): a failed read is
+ * logged and reported as the read primitive's of that kind is (`read_failed`),
+ * and -EIO. Its zone was checked by the read of the same block that gave the
+ * caller what it writes. A cache with no buffer to give is waited for
+ * (`ext2_cache_get`), so that memory short fails no write, and is -ENOMEM,
+ * unreported, only for a caller that may not sleep. 0, or -errno.
+ */
+/**
+ * Write through or mark dirty the held buffer `b`, just changed by
+ * `ext2_write_owned` for `owner`, as the way `sync` (WRITE_WAY's bits), the
+ * pointer level `level` and the kind `kind` of its request say. On a mount
+ * that writes back no way writes here: WRITE_DURABLE too leaves `b` dirty,
+ * for `durable_write` once it is let go. 0, or the -errno of a write through.
+ */
+static int write_mark(struct ext2_mount *em, struct bbuf *b, uint32_t owner, int sync, int level,
+                      int kind)
+{
+    if ((sync == WRITE_DURABLE || sync == WRITE_THROUGH) && ext2_em_strict(em)) {
+        return bcache_write(b);
+    }
+    if (sync == WRITE_UNFLUSHED && ext2_em_strict(em)) {
+        return bcache_write_unflushed(b);
+    }
+    if (sync == WRITE_FIRST || sync == WRITE_AFTER) {
+        bcache_dirty_ordered(b, sync == WRITE_FIRST ? BCACHE_ORDER_FIRST : BCACHE_ORDER_AFTER);
+        if (b->owner != owner) {
+            bcache_dirty_owned(b, owner);
+        }
+    } else if (level) {
+        bcache_dirty_pointer(b, owner, level);
+    } else if (owner == 0 && kind == READ_DATA) {
+        if (b->owner) {
+            bcache_dirty_owned(b, 0);
+        }
+        bcache_dirty_entry(b);
+    } else if (owner || b->owner) {
+        bcache_dirty_owned(b, owner);
+    } else {
+        bcache_dirty(b);
+    }
+    return 0;
+}
+
+/**
+ * Put the cache block `blk`, which a WRITE_DURABLE on a mount that writes back
+ * has just left dirty, on the medium: written after everything it waits for
+ * (`bcache_sync_block`), then the disk flushed. A `bcache_write` of the held
+ * buffer would not do: it writes the whole block ahead of its waits and leaves
+ * it clean, and a block of an inode table holds other inodes, whose bits and
+ * first blocks may be in the cache still and whose names wait for it. The
+ * caller holds no buffer. 0, -EROFS after a failed write of the device, as
+ * `bcache_write` answers, or the -errno of the write or the flush.
+ */
+static int durable_write(struct ext2_mount *em, uint64_t blk)
+{
+    int rc;
+
+    if (em->dev->flags & BLOCK_WRITE_FAILED) {
+        return -EROFS;
+    }
+    rc = bcache_sync_block(em->dev, blk);
+    return rc == 0 ? bcache_flush(em->dev) : rc;
+}
+
+int ext2_write_owned(struct ext2_mount *em, uint32_t owner, uint64_t off, const void *src,
+                     uint32_t len, int sync)
+{
+    const uint8_t *in = src;
+    int level = (sync >> 4) & 15, kind = (sync >> 8) & 15;
+    int rc = 0;
+
+    if (!ext2_writes(em)) {
+        klog(KLOG_WARN, "ext2", "write refused: the mount is read-only: block %d",
+             (int)(off >> em->block_shift));
+        return -EROFS;
+    }
+    sync &= WRITE_WAY;
+    while (rc == 0 && len > 0) {
+        uint64_t blk = off >> BCACHE_BLOCK_SHIFT;
+        uint32_t at = (uint32_t)off & (BCACHE_BLOCK_BYTES - 1);
+        uint32_t take = BCACHE_BLOCK_BYTES - at;
+        struct bbuf *b;
+        int later;
+
+        if (take > len) {
+            take = len;
+        }
+        b = ext2_cache_get(em, blk, take == BCACHE_BLOCK_BYTES, &rc);
+        if (!b) {
+            if (take < BCACHE_BLOCK_BYTES) {
+                (void)read_failed(em, kind, 0, (uint32_t)(off >> em->block_shift), rc);
+            }
+            break;
+        }
+        if (at + take > b->bytes) {
+            bcache_release(b);
+            rc = -EIO;
+            break;
+        }
+        if (owner == 0 && (kind == READ_SLOT || kind == READ_DATA) && level == 0) {
+            rc = bcache_change(b);
+            if (rc != 0) {
+                bcache_release(b);
+                break;
+            }
+        }
+        if (in) {
+            k_memcpy(b->data + at, in, take);
+            in += take;
+        } else {
+            k_memset(b->data + at, 0, take);
+        }
+        (void)ext2_writeback_copy(em, (uint32_t)blk, at, b->data + at, take, 1);
+        later = sync == WRITE_DURABLE && !ext2_em_strict(em);
+        rc = write_mark(em, b, owner, sync, level, kind);
+        bcache_release(b);
+        if (rc == 0 && later) {
+            rc = durable_write(em, blk);
+        }
+        off += take;
+        len -= take;
+    }
+    return rc;
+}
+
+/** Whether the device has had no name put into the held directory block `b`
+ * that a removal is about to take out: with `dirtied` 0, none of its names
+ * (`bcache_entry_unwritten`), and else none put in since the block went dirty
+ * at that count of marks (`bcache_dirtied`). */
+static int name_unhad(const struct bbuf *b, uint64_t dirtied)
+{
+    return dirtied ? bcache_dirtied(b->dev, b->blk) == dirtied : bcache_entry_unwritten(b);
+}
+
+/**
+ * Write the `len` bytes `src` at byte `off` of the volume, in one block of a
+ * directory, which take a name out, when the device has not had it
+ * (`name_unhad`): the look and the write are under one hold of the block, so
+ * that no write of it comes between. The look comes before the caller's orders
+ * go into the block, which a clean one would keep, and again after, since they
+ * may leave an image that holds a name. 0; 1 with nothing written, when the
+ * device may have the name or the block cannot be read; or -errno.
+ */
+int ext2_write_unnamed(struct ext2_mount *em, uint64_t off, const void *src, uint32_t len,
+                       uint64_t dirtied)
+{
+    uint64_t blk = off >> BCACHE_BLOCK_SHIFT;
+    uint32_t at = (uint32_t)off & (BCACHE_BLOCK_BYTES - 1);
+    struct bbuf *b;
+    int rc = 0;
+
+    if (!ext2_writes(em) || ext2_em_strict(em)) {
+        return 1;
+    }
+    b = ext2_cache_get(em, blk, 0, &rc);
+    if (!b) {
+        return 1;
+    }
+    rc = at + len > b->bytes || !name_unhad(b, dirtied) ? 1 : bcache_change(b);
+    if (rc == 0 && !name_unhad(b, dirtied)) {
+        rc = 1;
+    }
+    if (rc == 0) {
+        k_memcpy(b->data + at, src, len);
+        (void)ext2_writeback_copy(em, (uint32_t)blk, at, b->data + at, len, 1);
+        rc = write_mark(em, b, 0, WRITE_THROUGH, 0, READ_DATA);
+    }
+    bcache_release(b);
+    return rc;
+}
+
+/** `ext2_write_owned` of a block no one file owns: an inode table, a bitmap, a
+ * descriptor, the superblock, a directory's entries. */
+int ext2_write_bytes(struct ext2_mount *em, uint64_t off, const void *src, uint32_t len, int sync)
+{
+    return ext2_write_owned(em, 0, off, src, len, sync);
+}

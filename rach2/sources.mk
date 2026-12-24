@@ -90,11 +90,21 @@ C_SRC_SHARED = kernel.c \
     sys/fs/fatcommon.c \
     sys/fs/exfat.c \
     sys/fs/ext2.c \
+    sys/fs/ext2_admit.c \
     sys/fs/ext2_alloc.c \
     sys/fs/ext2_batch.c \
     sys/fs/ext2_check.c \
     sys/fs/ext2_dir.c \
     sys/fs/ext2_file.c \
+    sys/fs/ext2_inode.c \
+    sys/fs/ext2_map.c \
+    sys/fs/ext2_meta.c \
+    sys/fs/ext2_names.c \
+    sys/fs/ext2_order.c \
+    sys/fs/ext2_path.c \
+    sys/fs/ext2_super.c \
+    sys/fs/ext2_sync.c \
+    sys/fs/ext2_xattr_ops.c \
     sys/fs/ext2xattr.c \
     sys/fs/ext2_acl.c \
     sys/fs/posixacl.c \
