@@ -6,6 +6,7 @@
  * flag, and the error a failed creation returns, a directory whose identifier
  * another directory has among them, and an fsync that writes one file.
  *
+ * host-deps: tests/host/compat/tick_none.c
  * host-deps: tests/host/compat/socket_none.c
  * host-deps: tests/host/compat/vfs_name_none.c
  * host-deps: rach2/sys/fs/fd.c rach2/sys/fs/lock.c rach2/sys/lib/kstring.c
@@ -145,6 +146,14 @@ void vfs_ns_unlock(struct vfs_mount *mnt)
     check(depth > 0, "balanced mount lock");
     depth--;
     sleep_lock_give(&mnt->ns);
+}
+
+/** The shutdown's take, which no row makes: the lock, kept. */
+int vfs_ns_keep_until(struct vfs_mount *mnt, uint64_t until)
+{
+    (void)until;
+    vfs_ns_lock(mnt);
+    return 0;
 }
 
 #endif

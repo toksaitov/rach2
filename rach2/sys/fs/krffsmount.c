@@ -1984,15 +1984,9 @@ static int boot_root_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t 
     return 0;
 }
 
-int krffs_root_busy(void)
+int krffs_root_keep(uint64_t until)
 {
-    const struct process *owner;
-
-    if (!root_volume) {
-        return 0;
-    }
-    owner = root_volume->mnt->ns.owner;
-    return owner != NULL && owner != current_proc;
+    return !root_volume || vfs_ns_keep_until(root_volume->mnt, until) == 0;
 }
 
 const struct vfs_type vfs_krffs_volume_type = {"krffs",
