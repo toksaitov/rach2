@@ -351,8 +351,8 @@ On the testing PC, in memory, with made-up files. No byte of the owner's goes th
 
 * **They stay:** on the external disk, in a dated directory of its own among the backups, and on the Mac, until the owner says otherwise. No sweep touches them.
 * **Only programs read them,** to copy and to compare. Nobody opens a file of them, no list of names leaves their directory, and nothing of them goes to the testing PC.
-* **They are readable by the owner's account alone.** An image holds the free blocks too, with what was deleted, and the rights inside it stop nobody who can read the image.
-* **The files never lie loose there.** That file system ignores owners and rights, so they stay inside the images of the volumes.
+* **The files never lie loose.** They stay inside the images of the volumes. The rights inside an image stop nobody who can read the image, and the whole one holds the free blocks too, with what was deleted.
+* **The copy on the Mac's disk** is readable by the owner's account alone.
 * **Room:** two files of at most 137 GiB and partition 3's two of at most 48, of 696 GiB free on the external disk; at most 106 GiB of 136 on the Mac's. `volmove` asks for the room before it starts.
 
 ### The root image
