@@ -1820,7 +1820,7 @@ static int named_load(void)
         void (*run)(void);
     } loads[] = {{"ops", ops_load},       {"truncs", truncs_load}, {"renames", renames_load},
                  {"mapped", mapped_load}, {"first", first_load},   {"broken", broken_load},
-                 {"mounts", mounts_load}};
+                 {"mounts", mounts_load}, {"last", last_load},     {"upon", upon_load}};
     char name[32];
     size_t i;
 

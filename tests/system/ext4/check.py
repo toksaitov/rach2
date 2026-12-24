@@ -99,9 +99,11 @@ FEATURES = {
 # driver has it: Linux's ext4 then mounts with STRICT, since by default it
 # chooses a file's blocks late and its commit does not wait for them. The free
 # blocks of an `old` case's volume hold OLD, the bytes of files long gone,
-# which no file may show; those of every volume that Rach2 writes do.
+# which no file may show; those of every volume that Rach2 writes do. With
+# `inner` the volume has another of the same type and that many MiB in its file
+# /inner.img, for a loop device of Rach2's.
 SHAPE = {"memory": 256, "cpus": 2, "mib": VOLUME_MIB, "git": 0, "strict": 0, "old": 0,
-         "cuts": 1000}
+         "inner": 0, "cuts": 1000}
 STRICT = "nodelalloc,dioread_lock"
 OLD = (b"the bytes of a file that was removed long ago\n" * 90)[:4096]
 
@@ -132,6 +134,9 @@ LOADS = {
     "locks": ("cut.load=locks", {}),
     # That of broken.c.
     "first": ("cut.load=first", {}),
+    # Those of saves.c.
+    "last": ("cut.load=last", {"strict": 1}),
+    "upon": ("cut.load=upon", {"inner": 20, "memory": 96, "cuts": 300}),
 }
 # The loads that force the faults of `faults`, each with those it forces.
 FAULTY = {"revoke": ("revoke",), "full": ("commit", "flush1", "flush2")}
@@ -162,6 +167,10 @@ def make_volume(path, fs, shape):
                  FEATURES[fs]] + (["-J", "size=4"] if fs != "ext2" else []) + ["-E",
                  "hash_seed=%s,root_owner=0:0,lazy_itable_init=0,lazy_journal_init=0" % UUID,
                  "-m", "0", path, "%dM" % shape["mib"]])
+    if shape["inner"]:
+        make_volume(path + ".in", fs, dict(SHAPE, mib=shape["inner"], old=1))
+        ext2cut.run(["debugfs", "-w", "-R", "write %s.in inner.img" % path, path])
+        os.unlink(path + ".in")
     if shape["old"]:
         free = re.findall(r"^  Free blocks: (.*)$", ext2cut.run(["dumpe2fs", path]), re.M)
         with open(path, "r+b") as f:
@@ -451,8 +460,9 @@ def room(name, jobs):
 
 def names():
     """Every case, in order."""
-    own = ["%s-%s" % (fs, load) for load in list(LOADS) + ["faults"] for fs in ("ext3", "ext4")]
-    broken = ["mounts"] + ["fails-" + kind for kind in FAILS]
+    both = [load for load in LOADS if not LOADS[load][1].get("inner")] + ["faults"]
+    own = ["%s-%s" % (fs, load) for load in both for fs in ("ext3", "ext4")]
+    broken = ["upon", "mounts"] + ["fails-" + kind for kind in FAILS]
     ours = ["rach2-%s-%s" % (fs, load) for load in broken for fs in ("ext3", "ext4")]
     return own + ["%s-turns" % fs for fs in FEATURES] + ["rach2-" + name for name in own] + ours
 

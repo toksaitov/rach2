@@ -4,8 +4,10 @@ to force, which the log of the disk's writes says.
 """
 
 import bisect
+import os
 import re
 import struct
+import subprocess
 
 import volume
 
@@ -434,7 +436,117 @@ class Calls(Check):
         return []
 
 
-CASES = {"revoke": Revoke, "full": Full, "largest": Largest, "held": Held, "half": Half,
+class Files(Check):
+    """Files whose size and digest the guest told."""
+
+    def sums(self, *words):
+        """What the guest said of each file with `did WORDS`: by its path the
+        (entry, the words after the path)."""
+        out = {}
+        for at, (path, *more) in self.told(*words):
+            out.setdefault(path, []).append((at, more))
+        return out
+
+    def whole(self, kind, found, cut, root):
+        """The faults of the files told of by the word `kind`, below the mount
+        at `root`: each is there with its bytes from its sync to its removal,
+        and there whole or gone from then on."""
+        gone = {path: at for path, ((at, _),) in self.sums("remove").items()}
+        out = []
+        for path, ((at, (size, crc)),) in self.sums(kind).items():
+            there = found.get(path[len(root):])
+            if there is None and at <= cut <= gone.get(path, cut):
+                out.append("%s, synced, is not there" % path)
+            if there is not None and at <= cut and there[1:3] != (int(size), int(crc, 16)):
+                out.append("%s, synced with %s bytes, has %d that are not its own"
+                           % (path, size, there[1]))
+        return out
+
+
+class Last(Files):
+    """Files saved by renames, of which the last alone is synced: each has a
+    whole generation, and after the sync the new one."""
+
+    def void(self):
+        commits = [tx.commit for tx in self.run.history.txs]
+        ends = dict((n, at) for at, (n,) in self.told("last"))
+        mixed = sum(1 for at, (n,) in self.told("begin")
+                    if sum(1 for k in commits if at <= k < ends[n]) > 1)
+        return None if mixed else "no commit fell between the renames of a round"
+
+    def after(self, reader, found, cut, want):
+        need = max([int(n) + 1 for at, (n,) in self.told("last") if at <= cut], default=0)
+        out = self.whole("big", found, cut, "/v")
+        for path, made in self.sums("made").items():
+            there = found.get(path[len("/v"):])
+            if there is None:
+                out += ["%s is not there, and a sync answered for save %d" % (path, need)] * \
+                    (need > 0)
+                continue
+            saves = [int(gen) for _, (gen, size, crc) in made
+                     if there[1:3] == (int(size), int(crc, 16))]
+            if not saves:
+                out.append("%s holds no save whole, but %d bytes" % (path, there[1]))
+            elif max(saves) < need:
+                out.append("%s holds save %d, and a sync answered for save %d"
+                           % (path, max(saves), need))
+        return out
+
+
+class Outer(volume.Reader):
+    """Reads a volume that has another in its file /inner.img."""
+
+    def walk(self, ino=2, path=""):
+        found = super().walk(ino, path)
+        self.faults = [x for x in self.faults if not x.startswith("/inner.img is a file")]
+        return found
+
+
+class Upon(Files):
+    """A volume with a journal in a file of another: each is whole after its
+    own replay, the outer one's first."""
+
+    reads = Outer
+
+    def void(self):
+        if len(self.told("outer")) < 20:
+            return "%d files were synced on the outer volume" % len(self.told("outer"))
+        return None
+
+    def after(self, reader, found, cut, want):
+        out = self.whole("outer", found, cut, "/v")
+        ready = self.told("image")
+        if not ready or ready[0][0] > cut:
+            return out
+        node = reader.inode(dict(reader.entries(2))["inner.img"])
+        path = os.path.join(self.run.work, "inner.%d" % os.getpid())
+        try:
+            with open(path, "wb") as f:
+                f.truncate(node[1])
+                for n, b in reader.mapped(node[3], node[1]).items():
+                    f.seek(n * reader.vol.bsize)
+                    f.write(reader.block(b))
+            return out + self.inner(path, cut)
+        finally:
+            os.unlink(path)
+
+    def inner(self, path, cut):
+        """The faults of the inner volume, whose bytes are the file `path`."""
+        for how in (["-y", "-E", "journal_only"], ["-fp"], ["-fn"]):
+            p = subprocess.run(["e2fsck"] + how + [path], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)
+            if p.returncode not in ((0,) if how == ["-fn"] else (0, 1)):
+                return ["the inner volume: e2fsck %s exits %d: %s"
+                        % (how[0], p.returncode, p.stdout.decode("latin-1").strip()[-200:])]
+        with open(path, "rb") as f:
+            img = f.read()
+        reader = volume.Reader(img, volume.Volume(img), self.run.group, zeroed=self.zeroed)
+        found = reader.walk()
+        return ["the inner volume: " + x
+                for x in reader.faults + self.whole("inner", found, cut, "/in")]
+
+
+CASES = {"last": Last, "upon": Upon, "revoke": Revoke, "full": Full, "largest": Largest, "held": Held, "half": Half,
          "beside": Beside, "tail": Tail, "rest": Rest, "marks": Marks, "calls": Calls,
          "locks": Locks}
 
