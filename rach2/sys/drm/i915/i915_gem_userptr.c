@@ -311,19 +311,12 @@ int32_t i915_gem_userptr_get_pages(struct drm_i915_gem_object *obj)
     return obj->userptr.range.mm ? -EAGAIN : -EFAULT;
 }
 
-/* The notifier's list is kept under the big lock (mm/notify.h), which a
- * free on a processor without it takes for the unregister. */
+/* The notifier's list is kept under the big lock (mm/notify.h). */
 void i915_gem_userptr_release(struct drm_i915_gem_object *obj)
 {
-    int big = !bkl_held();
-
-    if (big) {
-        bkl_enter();
-    }
+    bkl_enter();
     mmn_unregister(&obj->userptr.range);
-    if (big) {
-        bkl_exit();
-    }
+    bkl_exit();
     userptr_unpend(obj);
     i915_gem_userptr_put_pages(obj);
 }

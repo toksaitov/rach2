@@ -15,8 +15,8 @@
 
 /**
  * Write fence register `id` to detile [start, start + size) of the global
- * GTT with `tiling` and `stride`, or clear it when `tiling` is none. Called
- * under the big lock.
+ * GTT with `tiling` and `stride`, or clear it when `tiling` is none. Under
+ * the GEM lock.
  */
 void i915_fence_write(struct drm_i915_private *i915, int id, uint64_t start, uint64_t size,
                       uint32_t stride, uint32_t tiling)
@@ -91,7 +91,7 @@ static void i915_gem_init_swizzling(struct drm_i915_private *i915)
 /**
  * Set the GEM state the hardware holds: read the swizzle, clear every fence
  * and have the GPU swizzle as the memory controller does. Called once the
- * device's registers are reachable, under the big lock.
+ * device's registers are reachable, before anything else uses it.
  */
 void i915_gem_init_hw(struct drm_i915_private *i915)
 {

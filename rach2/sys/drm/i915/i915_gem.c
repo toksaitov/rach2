@@ -18,7 +18,6 @@
 #include "../../mm/swap.h"
 #include "../../mm/usercopy.h"
 #include "../../proc/sched.h"
-#include "../../proc/smp.h"
 
 /* ------------------------------------------------------------------------
  * Pages
@@ -54,28 +53,19 @@ static int object_reclaim(void)
 {
     struct mem_pressure_counts before, after;
     struct swap_counts swap_before, swap_after;
-    int big = !bkl_held(), rc;
     uint32_t got;
 
-    if (big) {
-        bkl_enter();
-    }
     mem_pressure_counts(&before);
     swap_counts(&swap_before);
     got = mem_reclaim();
     swap_counts(&swap_after);
     mem_pressure_counts(&after);
     if (mem_reclaim_tiny()) {
-        rc = -1;
-    } else {
-        rc = got || after.reclaimed != before.reclaimed ||
-             after.reclaimed_kswapd != before.reclaimed_kswapd ||
-             swap_after.pswpout != swap_before.pswpout || !mem_kswapd_failed();
+        return -1;
     }
-    if (big) {
-        bkl_exit();
-    }
-    return rc;
+    return got || after.reclaimed != before.reclaimed ||
+           after.reclaimed_kswapd != before.reclaimed_kswapd ||
+           swap_after.pswpout != swap_before.pswpout || !mem_kswapd_failed();
 }
 
 /** Begin to wait for a page's room: how many times the caller waits before

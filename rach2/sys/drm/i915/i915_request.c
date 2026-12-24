@@ -565,61 +565,24 @@ static void submit_thread_main(void)
     }
 }
 
-/** Start the worker the first time a request waits for a fence: 0, or
- * -ENOMEM. */
-static int32_t submit_worker_spawn(void);
-
-/* The process list is the big lock's, which EXECBUFFER2, under the GEM lock
- * alone, takes for the spawn. */
+/** Start the worker the first time a request waits for a fence, under the
+ * GEM lock: 0, or -ENOMEM. The list of processes is the big lock's, which is
+ * taken for the new thread alone. */
 static int32_t submit_worker_start(void)
 {
-    int32_t rc;
-    int big;
-
-    if (submit_thread) {
-        return 0;
-    }
-    big = !bkl_held();
-    if (big) {
-        bkl_enter();
-    }
-    rc = submit_worker_spawn();
-    if (big) {
-        bkl_exit();
-    }
-    return rc;
-}
-
-/** Make and start the worker unless it runs: 0, or -ENOMEM. */
-static int32_t submit_worker_spawn(void)
-{
     process_t *p;
-    uintptr_t base;
-    uint32_t flags;
 
     if (submit_thread) {
         return 0;
     }
-    flags = kirq_save();
-    base = kstack_alloc();
-    p = base ? alloc_process() : 0;
+    bkl_enter();
+    p = kthread_create("ki915", submit_thread_main);
+    bkl_exit();
     if (!p) {
-        if (base) {
-            kstack_free(base + KERNEL_STACK_SIZE);
-        }
-        kirq_restore(flags);
         klog(KLOG_ERR, "i915", "worker: refused: no record or stack for it");
         return -ENOMEM;
     }
-    p->kernel_stack = base + KERNEL_STACK_SIZE;
-    p->space_root = 0;
-    p->page_dir = 0;
-    p->parent_pid = 0;
-    proc_set_comm(p, "ki915");
-    setup_process_stack(p, submit_thread_main);
     submit_thread = p;
-    sched_make_ready(p);
-    kirq_restore(flags);
     klog(KLOG_DEBUG, "i915", "worker: ki915 is pid %d", (int)p->pid);
     return 0;
 }
@@ -1286,9 +1249,8 @@ void i915_request_retire_engine(struct i915_request *rq)
  * that builds a request retires the engine itself, at the request's
  * creation and after its add, and what no holder retires waits for the
  * next pass, within two seconds. What a pass changes is the GEM lock's and
- * the engines' locks', and the one free that reaches state of the big lock's,
- * an import's exporter on a device without DRIVER_KMS_UNLOCKED, takes it there
- * (drm_prime.c). In the worker, or a host test's call of `i915_submit_work`.
+ * the engines' locks'. In the worker, or a host test's call of
+ * `i915_submit_work`.
  */
 static void retire_work(void)
 {
