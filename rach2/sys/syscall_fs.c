@@ -6101,7 +6101,7 @@ static int open_truncate(struct open_file *ofd, struct vfs_mount *mnt, const str
         kill = write_kill_setid(ofd);
     }
     if (rc == 0 && own) {
-        filemap_file_truncated(mnt, ofd->ino, 0);
+        file_cut_mapped(mnt, ofd->ino, 0);
     }
     file_unlock(&file, own);
     return rc != 0 ? rc : kill;
@@ -6391,24 +6391,24 @@ static int32_t synth_path_reopen(const fd_entry_t *src, int flags)
 
 /**
  * Whether an open with O_CREAT and without O_EXCL may open the existing file
- * `ref`, found in the directory of attributes `dir`, as Linux's
- * may_create_in_sticky (fs/namei.c:1248-1291): 0, or -EACCES for a file in
- * a sticky directory that others may write, owned by neither the caller
- * nor the directory's owner. A regular file is judged so only under
- * fs.protected_regular and a FIFO under fs.protected_fifos, and at level 2
- * of its sysctl one in a directory its group may write is refused too;
- * any other kind is judged whatever the sysctls say, as Linux judges it.
- * Root is refused as well: the rule keeps a privileged program from writing
- * to a file another user made in its place. The caller holds `ref`.
+ * `ref`, found in a directory of mode `dir_mode` and owner `dir_uid`, as
+ * Linux's may_create_in_sticky (fs/namei.c:1248-1291): 0, or -EACCES for a file
+ * in a sticky directory that others may write, owned by neither the caller nor
+ * the directory's owner. A regular file is judged so only under
+ * fs.protected_regular and a FIFO under fs.protected_fifos, and at level 2 of
+ * its sysctl one in a directory its group may write is refused too; any other
+ * kind is judged whatever the sysctls say, as Linux judges it. Root is refused
+ * as well: the rule keeps a privileged program from writing to a file another
+ * user made in its place. The caller holds `ref`.
  */
-static int32_t may_create_in_sticky(const struct vfs_ref *ref, const struct vfs_stat *dir)
+static int32_t may_create_in_sticky(const struct vfs_ref *ref, uint32_t dir_mode, uint32_t dir_uid)
 {
     struct vfs_stat st;
     uint32_t type;
     int level = 1;
     int32_t rc;
 
-    if (!(dir->mode & 01000u)) {
+    if (!(dir_mode & 01000u)) {
         return 0;
     }
     rc = vfs_getattr(ref->mnt, ref->node, &st);
@@ -6421,10 +6421,10 @@ static int32_t may_create_in_sticky(const struct vfs_ref *ref, const struct vfs_
     } else if (type == S_IFIFO) {
         level = vfs_protected_fifos;
     }
-    if (level == 0 || st.uid == dir->uid || st.uid == current_fsuid()) {
+    if (level == 0 || st.uid == dir_uid || st.uid == current_fsuid()) {
         return 0;
     }
-    if ((dir->mode & 0002u) || (level >= 2 && (dir->mode & 0020u))) {
+    if ((dir_mode & 0002u) || (level >= 2 && (dir_mode & 0020u))) {
         return -EACCES;
     }
     return 0;
@@ -6471,7 +6471,8 @@ static int open_found(struct vfs_ref *ref, const struct vfs_stat *dir, int flags
         synth_path_record(rc, &vpc, flags, permanent, name);
         return rc;
     }
-    rc = (flags & (O_CREAT | O_EXCL)) == O_CREAT ? may_create_in_sticky(ref, dir) : 0;
+    rc = (flags & (O_CREAT | O_EXCL)) == O_CREAT ? may_create_in_sticky(ref, dir->mode, dir->uid)
+                                                 : 0;
     if (rc != 0) {
         vfs_walk_unlock(ref->mnt);
         vfs_ref_release(ref);
@@ -7599,26 +7600,19 @@ static void open_done(int fd, const char *name, int flags)
 
 /* Flags excluded from the ordinary cached file open. O_PATH has its own
  * cached installation (`open_cached_path`). */
-#define OPEN_LOCKED_FLAGS (O_TRUNC | O_PATH | O_TMPFILE_BIT | O_DIRECT)
+#define OPEN_LOCKED_FLAGS (O_PATH | O_TMPFILE_BIT | O_DIRECT)
 
 /**
- * The descriptor of an open that `open_unlocked` checked and holds `ref`
- * and `entry` for, in the slot `fd` it reserved, made as `open_install`
- * makes one for an existing node of a mounted type: the description takes
- * the hold, the record and a reference on the mount, and the entry is
- * published last. What `open_done` does for such an open, the description's
- * watch flags, its directory while a watch is on the file's file system
- * (`open_record_parent`) and inotify's report of the open (`desc_told`), is
- * done to the description before the entry is published, as Linux's
- * `vfs_open` reports the open before `fd_install` (fs/open.c): once
- * published, another thread may close the descriptor and open another file
- * in its slot. The big lock is taken only for a directory whose name has left
- * the name cache, while a watch may want it. The path `name` is recorded
- * unless it is NULL, for a description that has its own already. The
- * descriptor, or a negative errno with everything given back.
+ * Make the description of an open that `open_unlocked` checked, of the file
+ * `ref` with the attributes `st`, in the slot `fd` it reserved, as
+ * `open_install` makes one for an existing node of a mounted type: it takes
+ * the hold, the record `entry` and a reference on the mount. The path `name` is
+ * recorded unless it is NULL, for a description that has its own already.
+ * `open_install_unlocked` publishes it. 0, or a negative errno with everything
+ * given back.
  */
-static int32_t open_install_unlocked(struct vfs_ref *ref, struct vfs_name *entry, int fd,
-                                     const char *name, int flags, const struct vfs_stat *st)
+static int32_t open_make_unlocked(struct vfs_ref *ref, struct vfs_name *entry, int fd,
+                                  const char *name, int flags, const struct vfs_stat *st)
 {
     fd_entry_t *e = fd_slot(current_proc->fds, fd);
     unsigned acc = (unsigned)flags & O_ACCMODE;
@@ -7651,10 +7645,49 @@ static int32_t open_install_unlocked(struct vfs_ref *ref, struct vfs_name *entry
     e->ofd->status_flags |= OFD_OPEN_STATUS(flags);
     e->node = NULL;
     e->type = (st->mode & S_IFMT) == S_IFDIR ? FD_TYPE_DIR : FD_TYPE_FILE;
+    return 0;
+}
+
+/**
+ * Publish the descriptor `fd`, whose description `open_make_unlocked` made
+ * with `name` and `flags`. For O_TRUNC the file is cut first, by the stamp of
+ * the walk that noted `seen`, NULL for a file the open made, which has nothing
+ * to cut (`open_truncate`). What `open_done` does for such an open, the
+ * description's watch flags, its directory while a watch is on the file's file
+ * system (`open_record_parent`) and inotify's reports of the cut and of the
+ * open (`desc_told`), is done before the entry is published, as Linux's
+ * `vfs_open` reports the open before `fd_install` (fs/open.c): once published,
+ * another thread may close the descriptor and open another file in its slot.
+ * The big lock is taken only for a directory whose name has left the name
+ * cache, while a watch may want it, and for the cut of a disk's file that is
+ * mapped. The descriptor, or a negative errno with everything given back,
+ * CALL_AGAIN among them with nothing cut.
+ */
+static int32_t open_install_unlocked(int fd, const char *name, int flags, struct walk_seen *seen)
+{
+    fd_entry_t *e = fd_slot(current_proc->fds, fd);
+    int cut = seen && (flags & O_TRUNC);
+
+    if (cut) {
+        struct vfs_stamp walk;
+        int rc;
+
+        vfs_stamp_init(&walk, seen->seq, 1);
+        walk.path = seen;
+        walk_gate(WALK_GATE_HANDOFF);
+        rc = open_truncate(e->ofd, e->ofd->vmnt, &walk);
+        if (rc != 0) {
+            fd_free(current_proc->fds, fd);
+            return rc;
+        }
+    }
     e->ofd->watch_flags = OFD_WATCH_OPEN | ((e->flags & FD_FLAG_WRITE) ? OFD_WATCH_WRITE : 0u) |
                           (e->type == FD_TYPE_DIR ? OFD_WATCH_DIR : 0u);
-    if (inotify_mount_watched(ref->mnt)) {
+    if (inotify_mount_watched(e->ofd->vmnt)) {
         open_record_parent(e->ofd, name);
+        if (cut) {
+            desc_told(e->ofd, IN_MODIFY);
+        }
         desc_told(e->ofd, IN_OPEN);
     }
     fd_install(current_proc->fds, fd);
@@ -7663,25 +7696,31 @@ static int32_t open_install_unlocked(struct vfs_ref *ref, struct vfs_name *entry
 
 /**
  * Check the existing node `ref` for a cached open and return its attributes
- * in `st`. The full open handles special nodes, writes on other types and
- * O_CREAT without a recorded entry. Return CALL_LOCKED for those, or the
- * usual open checks' result. The caller holds `ref` and `entry`.
+ * in `st`. The full open handles special nodes, writes on other types, O_CREAT
+ * without a recorded entry, and O_TRUNC without write access or on a type
+ * whose files have no locks of their own. Return CALL_LOCKED for those, or the
+ * usual open checks' result, before which O_CREAT is judged by the directory
+ * that the walk noted in `seen` (`may_create_in_sticky`). The caller holds
+ * `ref` and `entry`.
  */
 static int open_cached_check(const struct vfs_ref *ref, const struct vfs_name *entry, int flags,
-                             struct vfs_stat *st)
+                             const struct walk_seen *seen, struct vfs_stat *st)
 {
     const struct vfs_type *type = vfs_mount_base(ref->mnt)->type;
     unsigned acc = (unsigned)flags & O_ACCMODE;
     int create = (flags & O_CREAT) != 0;
+    int rc;
 
     if (!type->reads_unlocked || (acc != 0 && !type->writes_unlocked) ||
+        ((flags & O_TRUNC) && (acc == 0 || !type->file_locked)) ||
         vfs_getattr(ref->mnt, ref->node, st) != 0 ||
         ((st->mode & S_IFMT) != S_IFREG &&
          ((st->mode & S_IFMT) != S_IFDIR || acc != 0 || create)) ||
         (create && !entry)) {
         return CALL_LOCKED;
     }
-    return open_mounted_check(ref, st, flags);
+    rc = create ? may_create_in_sticky(ref, seen->dir_mode, seen->dir_uid) : 0;
+    return rc != 0 ? rc : open_mounted_check(ref, st, flags);
 }
 
 /** Whether an open of `name`, a path without its leading slash, needs the big
@@ -7802,7 +7841,8 @@ static int32_t open_cached_table(struct vfs_ref *ref, char *path, int flags)
  * Resolve and check the cached path `path` with its pending descriptor `fd`.
  * Install it on success, or free it on error. A walk that must fall back
  * leaves the reservation in `*reserved` when that is supplied; its caller
- * will complete the absolute open under the big lock.
+ * will complete the absolute open under the big lock, as it does with none
+ * when a file O_TRUNC was to cut has lost its name since the walk.
  */
 static int32_t open_cached_file(int fd, char *path, struct unlocked_path *up, int flags,
                                 int *reserved)
@@ -7829,13 +7869,16 @@ static int32_t open_cached_file(int fd, char *path, struct unlocked_path *up, in
     } else if (rc == 0) {
         rc = !up->at.mnt && name_opens_locked(path_name(path))
                  ? CALL_LOCKED
-                 : open_cached_check(&ref, entry, flags, &st);
+                 : open_cached_check(&ref, entry, flags, &up->seen, &st);
         if (rc == 0) {
             rc = open_name_unlocked(fd_slot(current_proc->fds, fd)->ofd, ref.mnt, path, up);
         }
         if (rc == 0) {
-            return open_install_unlocked(&ref, entry, fd, path ? path_name(path) : NULL, flags,
-                                         &st);
+            const char *name = path ? path_name(path) : NULL;
+
+            rc = open_make_unlocked(&ref, entry, fd, name, flags, &st);
+            rc = rc == 0 ? open_install_unlocked(fd, name, flags, &up->seen) : rc;
+            return rc == CALL_AGAIN ? CALL_LOCKED : rc;
         }
         vfs_name_put(entry);
         vfs_ref_release(&ref);
@@ -7941,16 +7984,15 @@ static int32_t open_cached_path(char *path, struct unlocked_path *up, int flags)
  * (fs/namei.c:4055-4057, `do_filp_open`). The checks are those
  * `open_mounted_node` makes for such an open: ENOTDIR for O_DIRECTORY on a file
  * and the inode permission for the access mode and append flag. Writes require
- * `writes_unlocked` and reserve write access under `ofd_lock`. An O_CREAT cache
- * miss or an O_CREAT in a sticky directory goes through the full open. The
- * descriptor is reserved before the walk, as `do_open` reserves it. The
- * descriptor or a negative errno; or CALL_LOCKED for every other open, which
- * `do_open` makes under the big lock. When an absolute path already
- * reserved a descriptor, CALL_LOCKED leaves it in `*reserved` for that walk to
- * use. inotify's report of the open is `open_install_unlocked`'s. An absolute
- * `raw` is already canonical with its
- * ending in `end`. O_PATH takes the same walk with no file open
- * (`open_cached_path`).
+ * `writes_unlocked` and reserve write access under `ofd_lock`, and O_TRUNC
+ * requires files with locks of their own. An O_CREAT cache miss goes through
+ * the full open. The descriptor is reserved before the walk, as `do_open`
+ * reserves it. The descriptor or a negative errno; or CALL_LOCKED for every
+ * other open, which `do_open` makes under the big lock. When an absolute path
+ * already reserved a descriptor, CALL_LOCKED leaves it in `*reserved` for that
+ * walk to use. inotify's report of the open is `open_install_unlocked`'s. An
+ * absolute `raw` is already canonical with its ending in `end`. O_PATH takes
+ * the same walk with no file open (`open_cached_path`).
  */
 static int32_t open_unlocked(int dirfd, char *raw, int flags, int end, int *reserved)
 {
@@ -8052,7 +8094,8 @@ static int32_t open_new_in(struct name_walk *w, int *fd, int flags, uint32_t mod
         vfs_cached_release(&file);
         return rc;
     }
-    rc = open_install_unlocked(&file, entry, *fd, path_name(w->text), flags & ~O_TRUNC, &st);
+    rc = open_make_unlocked(&file, entry, *fd, path_name(w->text), flags & ~O_TRUNC, &st);
+    rc = rc == 0 ? open_install_unlocked(*fd, path_name(w->text), flags, NULL) : rc;
     *fd = -1;
     return rc;
 }

@@ -1207,9 +1207,10 @@ int vfs_walk_begin(struct walk_seen *seen);
  * VFS_WALK_NOFOLLOW, VFS_WALK_REAL_IDS, VFS_WALK_LOCK, VFS_WALK_CREATE and
  * VFS_WALK_TABLES. With `entry` given a file at the last name that is neither a
  * directory nor a link has its directory entry recorded there, as
- * `vfs_resolve_entry` records it. VFS_WALK_CREATE with `entry` given gives a
- * miss for a file in a sticky directory. A creation itself goes by
- * `vfs_resolve`. `*entry` is NULL on every other answer.
+ * `vfs_resolve_entry` records it. VFS_WALK_CREATE with `entry` given leaves
+ * the mode and the owner of that name's directory in `seen` when it is sticky,
+ * by which the open is judged. A creation itself goes by `vfs_resolve`.
+ * `*entry` is NULL on every other answer.
  */
 int vfs_resolve_cached(const struct vfs_ref *start, struct walk_seen *seen, const char *path,
                        int flags, struct vfs_ref *out, struct vfs_name **entry);

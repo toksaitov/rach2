@@ -3628,8 +3628,8 @@ static int walk_follow(struct walk *w, void *found, const struct vfs_stat *st, c
  * /proc/self/fd does, and the attributes of the directory. A directory has its
  * own path (`vfs_node_path`), and a link is followed past or names no file. A
  * walk that never takes the big lock leaves an entry on a type that sets
- * `ns_serialised` (`cached_end_ok`), and a file in a sticky directory that
- * O_CREAT opens, which the open judges by that directory, to one that may. The
+ * `ns_serialised` (`cached_end_ok`) to one that may, and of a file O_CREAT
+ * opens in a sticky directory it notes that directory's mode and owner. The
  * entry comes from the heap and holds the directory, so the walk takes its
  * holds first, but none for a `..`, which no path has after its last name. 0,
  * WALK_AGAIN, or a negative errno, with `found` kept but when the walk is in
@@ -3650,9 +3650,6 @@ static int walk_keep_last(struct walk *w, void *found, const char *leaf, const s
     }
     entry = entry && rc == 0 && !VFS_IS_DIR(st->mode) && (st->mode & VFS_S_IFMT) != VFS_S_IFLNK;
     if (entry && w->cached) {
-        if ((w->flags & VFS_WALK_CREATE) && (w->dir_mode & 01000u)) {
-            return WALK_AGAIN;
-        }
         entry = cached_end_ok(mnt, w->flags, 1);
     }
     if (rc != 0 || (!entry && !(r && r->dir))) {
@@ -3666,6 +3663,11 @@ static int walk_keep_last(struct walk *w, void *found, const char *leaf, const s
     }
     if (rc == 0 && r->dir) {
         rc = vfs_getattr(mnt, w->cur.node, r->dir);
+    }
+    if (rc == 0 && w->cached && (w->flags & VFS_WALK_CREATE) && (w->dir_mode & 01000u)) {
+        rc = vfs_getattr(mnt, w->cur.node, &own);
+        w->seen->dir_mode = own.mode;
+        w->seen->dir_uid = own.uid;
     }
     return rc;
 }
