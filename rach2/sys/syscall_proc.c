@@ -416,10 +416,8 @@ void proc_fs_put(process_t *p)
 }
 
 /**
- * End every other user process before init returns the machine to the shell.
- *
- * What the program left running is killed and reaped here while init is
- * still a live process the scheduler runs: a leftover asleep in the disk
+ * What the program left running is killed and reaped here while init's last
+ * thread is still one the scheduler runs: a leftover asleep in the disk
  * driver with a mount's lock held finishes its call and releases the lock
  * before the signal ends it, and a leftover spinning in user mode takes the
  * signal at its next interrupt, since signals are delivered on the return
@@ -437,11 +435,16 @@ void proc_fs_put(process_t *p)
  * it does not return to user mode. A record a reaper has taken off the
  * zombies is that reaper's to give back.
  *
+ * Init's own other threads have left its count and are only waited for. Its
+ * first thread runs on the boot stack, on which the shell starts again, so
+ * the wait goes on until that thread has switched away for the last time
+ * (`on_cpu`).
+ *
  * Each turn waits for an interrupt after the switch: a leftover running on
  * another processor takes its signal in that processor's interrupt, and
  * `schedule` returns at once when this processor has nothing else to run.
  */
-static void proc_end_others(void)
+void proc_end_others(void)
 {
     for (;;) {
         process_t *p;
@@ -450,7 +453,11 @@ static void proc_end_others(void)
 
         proc_for_each(p)
         {
-            if (p->tg == current_proc->tg || p == proc_idle) {
+            if (p == current_proc || p == proc_idle) {
+                continue;
+            }
+            if (p->tg == current_proc->tg) {
+                alive += p->state != PROC_ZOMBIE || p->on_cpu;
                 continue;
             }
             if (p->state == PROC_ZOMBIE) {
@@ -580,17 +587,19 @@ int proc_group_exit(int32_t code, int core)
  * scheduler can give the processor to a ready process and run on with no
  * PID 1.
  *
- * An init exiting under the debug shell first ends every other user process
- * through `proc_end_others`, then returns without scheduling: a child left
- * runnable would take the processor, and the exited init, a zombie, would
- * never be picked again to make the return. Its leader's record, which
+ * The last thread of an init under the debug shell has ended every other user
+ * process on its way (`proc_exit_cleanup`), and returns without scheduling: a
+ * child left runnable would take the processor, and the exited init, a zombie,
+ * would never be picked again to make the return. Its leader's record, which
  * nobody else reaps, is freed after the idle record has taken the place of
  * this thread's with interrupts off, since an interrupt handler between
  * the two would count its entry in the freed record, and the shell's command
  * line and stdin-wait state are cleared in the same window, so a keyboard
  * interrupt cannot append to a stale command buffer or find a stale stdin
  * waiter; `shell_loop` clears them again on entry. The shell then runs from
- * the top of the boot stack.
+ * the top of the boot stack, and interrupts stay off until it does: this
+ * thread's own stack goes with its record, and a tick before the change of
+ * stacks could switch process 0 away on it.
  *
  * A process that is not init leaves through the scheduler as a zombie its
  * parent reaps; when nothing is ready at that moment, since its parent may be
@@ -615,9 +624,6 @@ int32_t exit_current(int32_t code)
     signal_exit_begin();
     exiting_pid = current_proc->tgid;
     is_init = (exiting_pid == init_pid && init_pid != 0);
-    if (is_init && debug_shell_is_home && current_proc->tg->live == 1) {
-        proc_end_others();
-    }
     if (!proc_exit_cleanup(code)) {
         proc_task_dead();
     }
@@ -662,7 +668,6 @@ int32_t exit_current(int32_t code)
     proc_ref_put(dead); /* the processor's, which no switch drops here */
 
     shell_reset_input();
-    arch_irq_enable();
 
     sched_disable();
 
