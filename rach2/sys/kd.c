@@ -16,6 +16,7 @@
 #include "lib/spinlock.h"
 #include "mm/kheap.h"
 #include "mm/usercopy.h"
+#include "proc/mutex.h"
 #include "proc/percpu.h"
 #include "proc/process.h"
 #include "proc/wait_queue.h"
@@ -87,9 +88,17 @@ static int kd_ready;
 
 /* While a DRM master holds the screen (`kd_hold`) the keyboard is in K_OFF,
  * and the mode the requests and the screen's owners set is kept here, to
- * be put in force when the console has the screen back. */
+ * be put in force when the console has the screen back. `kd_mode_lock` is
+ * held from the look at `kd_held` until the mode is in force, so that a
+ * KDSKBMODE beside a master's arrival does not turn the keyboard on under
+ * the master. */
 static int kd_held;
 static int kd_held_mode;
+#ifdef RACH2_LOCKDEP
+static struct mutex kd_mode_lock = {0, -1, 0, {0}, LOCKDEP_MAP_STATIC("kd_mode_lock")};
+#else
+static struct mutex kd_mode_lock = {0, -1, 0, {0}};
+#endif
 
 /** Fill the keymap, strings and accents from keymap.c's built-in ones, and
  * the locks from nothing, the first time any is needed: the first request,
@@ -191,7 +200,7 @@ static int kd_mode_translates(int mode)
  * after KDSKBMODE. Leaving a mode that does not translate rebuilds the
  * translator's held modifiers from the keys down now, since it saw none of
  * their presses and releases meanwhile. -EINVAL for a mode that is none of
- * the five. */
+ * the five. Under `kd_mode_lock`; may sleep. */
 static int32_t kd_apply_mode(int mode, int flush)
 {
     unsigned char held[KM_NR_KEYS / 8];
@@ -233,14 +242,19 @@ static int32_t kd_apply_mode(int mode, int flush)
  * back. -EINVAL for a mode that is none of the five. */
 static int32_t kd_set_mode(int mode)
 {
+    int32_t rc = 0;
+
     if (mode < K_RAW || mode > K_OFF) {
         return -EINVAL;
     }
+    mutex_lock(&kd_mode_lock);
     if (kd_held) {
         kd_held_mode = mode;
-        return 0;
+    } else {
+        rc = kd_apply_mode(mode, 1);
     }
-    return kd_apply_mode(mode, 1);
+    mutex_unlock(&kd_mode_lock);
+    return rc;
 }
 
 /** The keyboard's mode as KDGKBMODE and a save read it: the one held for
@@ -259,27 +273,29 @@ void kd_hold(void)
     uint32_t flags;
 
     kd_init();
-    if (kd_held) {
-        return;
+    mutex_lock(&kd_mode_lock);
+    if (!kd_held) {
+        flags = spin_lock_irqsave(&kd_lock);
+        kd_held_mode = kd_mode;
+        kd_held = 1;
+        spin_unlock_irqrestore(&kd_lock, flags);
+        (void)kd_apply_mode(K_OFF, 0);
     }
-    flags = spin_lock_irqsave(&kd_lock);
-    kd_held_mode = kd_mode;
-    kd_held = 1;
-    spin_unlock_irqrestore(&kd_lock, flags);
-    kd_apply_mode(K_OFF, 0);
+    mutex_unlock(&kd_mode_lock);
 }
 
 void kd_unhold(void)
 {
     uint32_t flags;
 
-    if (!kd_held) {
-        return;
+    mutex_lock(&kd_mode_lock);
+    if (kd_held) {
+        (void)kd_apply_mode(kd_held_mode, 0);
+        flags = spin_lock_irqsave(&kd_lock);
+        kd_held = 0;
+        spin_unlock_irqrestore(&kd_lock, flags);
     }
-    kd_apply_mode(kd_held_mode, 0);
-    flags = spin_lock_irqsave(&kd_lock);
-    kd_held = 0;
-    spin_unlock_irqrestore(&kd_lock, flags);
+    mutex_unlock(&kd_mode_lock);
 }
 
 /**
