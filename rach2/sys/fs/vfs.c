@@ -6807,52 +6807,63 @@ static int name_inner(const struct vfs_ref *dir, const char *name, char *out)
     return 0;
 }
 
-/** Give the bind `m` the root it has within its file system once what was at
- * `was` there is at `now`: 1 for a root at or below `was`, and 0 for any other.
- * A path that would be too long, or that the heap has no room for, stays. Under
- * the tree lock, in a change of what paths name. */
-static int bind_root_moved(struct vfs_mount *m, const char *was, const char *now)
+/** Whether `m` is a bind on the file system `base` whose root there is the path
+ * `top` or below it. Under the tree lock. */
+static int bind_within(const struct vfs_mount *m, const struct vfs_mount *base, const char *top)
 {
-    uint32_t len = (uint32_t)k_strlen(was), flags;
-    const char *old = m->bind_root, *root;
+    return m && m->bind_of == base &&
+           (streq(m->bind_root, top) || path_under(m->bind_root, top, (uint32_t)k_strlen(top)));
+}
 
-    if (!streq(old, was) && !path_under(old, was, len)) {
-        return 0;
-    }
-    root = vfs_text_join(now, old + len);
+/** Put `now` in place of `was` at the front of the root of the bind `m`, which
+ * is at or below `was` (`bind_within`). A path that would be too long, or that
+ * the heap has no room for, stays. Under the tree lock, in a change of what
+ * paths name. */
+static void bind_root_moved(struct vfs_mount *m, const char *was, const char *now)
+{
+    const char *old = m->bind_root, *root = vfs_text_join(now, old + k_strlen(was));
+    uint32_t flags;
+
     if (root) {
         flags = spin_lock_irqsave(&mount_table_lock);
         rcu_assign_pointer(m->bind_root, root);
         spin_unlock_irqrestore(&mount_table_lock, flags);
         vfs_text_free(old);
     }
-    return 1;
 }
 
 /**
  * The roots are compared as text, so that the root of a bind of a file follows
  * a directory above it too, which no type can name from the file. All change in
  * one hold of the tree lock: a bind copied before it has the old root, and one
- * copied after it the new.
+ * copied after it the new. A rename above no bind's root begins no change of
+ * what paths name, which would send each cached walk under way round again.
  */
 void vfs_binds_renamed(const struct vfs_rename_hold *h)
 {
     const struct vfs_mount *base = vfs_mount_base(h->at[0]->mnt);
     char *was = kmalloc(VFS_COVERED_PATH_MAX), *now = kmalloc(VFS_COVERED_PATH_MAX);
-    int i;
+    int i, begun = 0;
 
     if (was && now && name_inner(h->at[0], h->name[0], was) == 0 &&
         name_inner(h->at[1], h->name[1], now) == 0) {
         vfs_tree_lock();
-        vfs_seq_begin();
         for (i = 0; i < mount_slots; i++) {
             struct vfs_mount *m = vfs_mount_at(i);
+            int moved = bind_within(m, base, was);
 
-            if (m && m->bind_of == base && !bind_root_moved(m, was, now) && h->swap) {
-                (void)bind_root_moved(m, now, was);
+            if (!moved && !(h->swap && bind_within(m, base, now))) {
+                continue;
             }
+            if (!begun) {
+                vfs_seq_begin();
+                begun = 1;
+            }
+            bind_root_moved(m, moved ? was : now, moved ? now : was);
         }
-        vfs_seq_end();
+        if (begun) {
+            vfs_seq_end();
+        }
         vfs_tree_unlock();
     }
     kfree(was);
