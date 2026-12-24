@@ -62,13 +62,13 @@ static void text_num(struct read_text *out, uint64_t n)
 }
 
 /** Generate a process or thread view using the reader's PID namespace. The
- * read section keeps the group a thread has just left. */
+ * list's lock keeps the group of every thread on it: a thread moves under that
+ * lock, and gives its group back once it has left the list. */
 static void members(struct read_text *out, const struct cgroup *group, int threads)
 {
     struct process *p, *t;
     uint32_t id, flags = tasklist_read_lock();
 
-    rcu_read_lock();
     proc_for_each(p)
     {
         if (!out->left) {
@@ -87,7 +87,6 @@ static void members(struct read_text *out, const struct cgroup *group, int threa
             text_num(out, id);
         }
     }
-    rcu_read_unlock();
     tasklist_read_unlock(flags);
 }
 

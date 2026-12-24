@@ -3181,8 +3181,8 @@ void vm_file_put(struct vm_file *f)
  * vfs.c puts it; empty otherwise. */
 static int memfd_mounted;
 
-/** The scheduler runs, so that the input devices' files take their mutex. */
-int sched_is_enabled(void)
+/** Interrupts are on, so that the input devices' files wait for their mutex. */
+int kirq_enabled(void)
 {
     return 1;
 }

@@ -12,15 +12,15 @@
 #include "fs/sysfs.h"
 #include "klog.h"
 #include "lib/kerrno.h"
+#include "lib/kirq.h"
 #include "lib/kstring.h"
 #include "proc/mutex.h"
-#include "proc/sched.h"
 #include "syscall.h"
 #include "usb/core.h"
 #ifndef RACH2_HOSTTEST
 #include "arch/arch.h"
-#include "lib/kirq.h"
 #include "proc/process.h"
+#include "proc/sched.h"
 #include "proc/wait_queue.h"
 #endif
 
@@ -100,23 +100,12 @@ static struct input_sys records[EVDEV_MAX];
  * so whoever holds this one may wait for them. */
 static struct mutex sync_lock;
 
-/** Take `sync_lock`, but not before the scheduler runs, when a mouse's driver
- * calls with interrupts off and there is no other thread: whether it was taken,
- * for `sync_leave`. */
-static int sync_enter(void)
+/** Take `sync_lock`. The boot binds the i8042's mouse with interrupts off,
+ * where nobody else has it and a taker may not sleep. */
+static void sync_take(void)
 {
-    if (!sched_is_enabled()) {
-        return 0;
-    }
-    mutex_lock(&sync_lock);
-    return 1;
-}
-
-/** Let go of `sync_lock` when `sync_enter` took it. */
-static void sync_leave(int held)
-{
-    if (held) {
-        mutex_unlock(&sync_lock);
+    if (kirq_enabled() || !mutex_trylock(&sync_lock)) {
+        mutex_lock(&sync_lock);
     }
 }
 
@@ -1272,17 +1261,15 @@ static void remove_port(int port)
 
 void evdev_sysfs_serio_remove(int port)
 {
-    int held;
-
     if (port < 0 || port >= SERIO_PORTS) {
         return;
     }
-    held = sync_enter();
+    sync_take();
     if (port == 1) {
         remove_port(EVDEV_SERIO_PASS_THROUGH);
     }
     remove_port(port);
-    sync_leave(held);
+    mutex_unlock(&sync_lock);
 }
 
 /** Make the ports `evdev_sysfs_serio_add` asked for whose parent is
@@ -1315,25 +1302,21 @@ void evdev_sysfs_serio_unbound(int port, int unbound)
 
 void evdev_sysfs_serio_add(int port)
 {
-    int held;
-
     if (port < 0 || port >= SERIO_PORTS) {
         return;
     }
-    held = sync_enter();
+    sync_take();
     serio_wanted[port] = 1;
     make_wanted_ports();
-    sync_leave(held);
+    mutex_unlock(&sync_lock);
 }
 
 void evdev_sysfs_serio_driver(int port, int (*add)(int dir))
 {
-    int held;
-
     if (port < 0 || port >= SERIO_PORTS) {
         return;
     }
-    held = sync_enter();
+    sync_take();
     serio_driver[port] = add;
     /* A directory made later takes them as it is made. */
     if (sysfs_node_kind(parents.serio[port]) == SYSFS_NODE_DIR) {
@@ -1342,17 +1325,15 @@ void evdev_sysfs_serio_driver(int port, int (*add)(int dir))
             klog(KLOG_WARN, "input", "serio%d: the driver's files were not made", port);
         }
     }
-    sync_leave(held);
+    mutex_unlock(&sync_lock);
 }
 
 void evdev_sysfs_serio_files(int port, int (*add)(int dir))
 {
-    int held;
-
     if (port < 0 || port >= SERIO_PORTS) {
         return;
     }
-    held = sync_enter();
+    sync_take();
     serio_files[port] = add;
     /* A directory made later takes them as it is made. */
     if (sysfs_node_kind(parents.serio[port]) == SYSFS_NODE_DIR) {
@@ -1361,7 +1342,7 @@ void evdev_sysfs_serio_files(int port, int (*add)(int dir))
             klog(KLOG_WARN, "input", "serio%d: the protocol's files were not made", port);
         }
     }
-    sync_leave(held);
+    mutex_unlock(&sync_lock);
 }
 
 void evdev_sysfs_sync(void)
@@ -1369,9 +1350,9 @@ void evdev_sysfs_sync(void)
     struct evdev_desc d;
     uint8_t tried[EVDEV_MAX];
     uint32_t best, failed;
-    int n, next, rc, held;
+    int n, next, rc;
 
-    held = sync_enter();
+    sync_take();
     (void)class_dir();
     for (n = 0; n < EVDEV_MAX; n++) {
         if (!records[n].gen) {
@@ -1412,7 +1393,7 @@ void evdev_sysfs_sync(void)
         records[next].failed = rc < 0 ? d.gen : 0;
     }
     make_wanted_ports();
-    sync_leave(held);
+    mutex_unlock(&sync_lock);
 }
 
 /**
@@ -1461,7 +1442,7 @@ static void emit_proc_device(struct emit *e, const struct input_sys *r)
 uint32_t evdev_proc_text(int file, char *buf, uint32_t cap)
 {
     struct emit e;
-    int n, next, last = -1, held;
+    int n, next, last = -1;
 
     emit_init(&e, buf, cap);
     if (file == EVDEV_PROC_HANDLERS) {
@@ -1470,7 +1451,7 @@ uint32_t evdev_proc_text(int file, char *buf, uint32_t cap)
         emit_str(&e, "\n");
         return e.len;
     }
-    held = sync_enter();
+    sync_take();
     /* The records by their inputN, which grows with each publication, as
      * Linux's list of devices grows at its tail. */
     for (;;) {
@@ -1487,7 +1468,7 @@ uint32_t evdev_proc_text(int file, char *buf, uint32_t cap)
         emit_proc_device(&e, &records[next]);
         last = records[next].number;
     }
-    sync_leave(held);
+    mutex_unlock(&sync_lock);
     return e.len;
 }
 
