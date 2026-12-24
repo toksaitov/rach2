@@ -731,29 +731,27 @@ static int node_end_big(const struct vfs_mount *mnt)
 /**
  * Whether the end of description `ofd`, whose count reached 0, needs the big
  * lock: for a node on a type whose `release`, `put` and `unpin` run under the
- * lock (`ends_unlocked`), or for an inotify watch that may want
- * its close (`inotify_desc_wanted`). A tree of mounts ends under the locks of
- * the mounts. Linux's last `fput` of a file takes no lock but its own
+ * lock (`ends_unlocked`). A tree of mounts ends under the locks of the mounts.
+ * Linux's last `fput` of a file takes no lock but its own
  * (`__fput`, fs/file_table.c:442). The access reservation goes under `ofd_lock`
  * alone, and the name record puts its directory as the description its file
  * (`vfs_name_put`).
- * The description's record locks go under their list's lock (`lock_ofd_gone`).
+ * The description's record locks go under their list's lock (`lock_ofd_gone`),
+ * and the report of the close to inotify under inotify's (`inotify_desc`).
  */
 static int ofd_end_big(const struct open_file *ofd)
 {
-    return node_end_big(ofd->vmnt) || node_end_big(ofd->dev_mnt) || node_end_big(ofd->synth_mnt) ||
-           ((ofd->watch_flags & OFD_WATCH_OPEN) && inotify_desc_wanted(ofd, close_event(ofd)));
+    return node_end_big(ofd->vmnt) || node_end_big(ofd->dev_mnt) || node_end_big(ofd->synth_mnt);
 }
 
 /**
  * The count falls in one atomic step, so of two holders that let go at once
  * on different processors exactly one sees it reach 0 and ends the
  * description. The end may sleep, in a file system's release. It takes the
- * big lock, which most file systems and inotify still need, where
- * `ofd_end_big` says. With the count at 0 no descriptor names the
- * description, so no lock of it can be taken after `lock_any` looks, as
- * Linux's locks_remove_file looks at the file's lists without their lock
- * (fs/locks.c:2698-2706).
+ * big lock, which some file systems still need, where `ofd_end_big` says. With
+ * the count at 0 no descriptor names the description, so no lock of it can be
+ * taken after `lock_any` looks, as Linux's locks_remove_file looks at the
+ * file's lists without their lock (fs/locks.c:2698-2706).
  */
 void fd_ofd_unref(struct open_file *ofd)
 {
@@ -773,7 +771,7 @@ void fd_ofd_unref(struct open_file *ofd)
             if (lock_any()) {
                 lock_ofd_gone(ofd);
             }
-            if (big && (ofd->watch_flags & OFD_WATCH_OPEN)) {
+            if ((ofd->watch_flags & OFD_WATCH_OPEN) && inotify_desc_wanted(ofd, close_event(ofd))) {
                 inotify_desc(ofd, close_event(ofd));
             }
             vfs_name_put(ofd->name);
