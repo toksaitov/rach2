@@ -51,13 +51,14 @@ static void fserve(int fd, struct fctl *c)
     static char in[1 << 17], out[1 << 17];
     ssize_t n;
 
-    while ((n = read(fd, in, sizeof(in))) > 0 || (n < 0 && (errno == EINTR || errno == ENOENT))) {
+    while ((n = read(fd, in, sizeof(in))) > 0 || (n < 0 && (errno == EINTR || errno == ENOENT || errno == EPERM))) {
         struct fi *q = (void *)in;
         struct fo *r = (void *)out;
         void *arg = q + 1, *res = r + 1;
         uint32_t len = 0;
 
-        if (n <= 0) {
+        if (n <= 0) { /* EPERM until the mount */
+            usleep(1000);
             continue;
         }
         c->ops[q->op & 63]++;
