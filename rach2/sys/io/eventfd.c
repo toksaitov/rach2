@@ -9,7 +9,6 @@
 #include "../fs/fd.h"
 #include "../fs/file.h"
 #include "../proc/process.h"
-#include "../proc/smp.h"
 #include "../proc/wait_queue.h"
 #include "../mm/kheap.h"
 #include "../mm/usercopy.h"

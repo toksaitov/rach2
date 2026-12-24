@@ -1046,6 +1046,12 @@ static int holders(const krffs_node_t *node, const fd_entry_t *except)
     return n;
 }
 
+/** Whether `e` may be an orphan's last holder: a KRFFS file here. */
+int fd_orphanable(const fd_entry_t *e)
+{
+    return e->type == FD_TYPE_FILE && e->node;
+}
+
 /**
  * Take the root's lock for the release of `e`, as `fd_release_lock` does for
  * a descriptor of a KRFFS file, or NULL for any other. A request the caller
@@ -1054,7 +1060,7 @@ static int holders(const krffs_node_t *node, const fd_entry_t *except)
  */
 struct vfs_mount *fd_release_lock(const fd_entry_t *e)
 {
-    if (e->type != FD_TYPE_FILE || !e->node) {
+    if (!fd_orphanable(e)) {
         return NULL;
     }
     if (root_depth == 0) {
