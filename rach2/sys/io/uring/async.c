@@ -245,8 +245,7 @@ static void garbage_put(void)
 }
 
 /** Complete what is ready, then sleep until a target wakes the worker or its
- * oldest timeout expires. It holds the big lock only where a target's poll or
- * FUSE's entries need it. */
+ * oldest timeout expires. */
 static void worker_main(void)
 {
     struct poll_deadline next;

@@ -24,14 +24,14 @@ struct vfs_type;
  * when it is usable memory, nothing when the firmware's map in `boot` has
  * no usable memory there, as for a device's memory; the options are
  * refused, with a record, when the region is partly usable or overlaps what
- * the boot already took. Under the big lock, once.
+ * the boot already took. The boot calls it, once.
  */
 void ramoops_reserve(struct frame_map *map, const struct boot_info *boot);
 
 /**
  * Map the region `ramoops_reserve` accepted, lay out its zones, keep what
  * each held from the boot before as a record, and start the console zone
- * with the log so far. Needs paging and the heap. Under the big lock, once.
+ * with the log so far. Needs paging and the heap. The boot calls it, once.
  */
 void ramoops_init(void);
 
@@ -63,7 +63,8 @@ int pstore_panic_dump(void);
 /**
  * Erase record `id` of `type` from its zone, for an unlink of its file, as
  * ramoops_pstore_erase: the zone emptied, and the console zone too, which
- * then holds this boot's log, as on Linux. Under the big lock.
+ * then holds this boot's log, as on Linux. The caller has taken the file off
+ * the list, so that no other call erases the record.
  */
 void ramoops_erase(int type, uint32_t id);
 
