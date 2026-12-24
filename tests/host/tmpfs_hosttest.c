@@ -132,6 +132,56 @@ uint32_t gid_seen(uint32_t kid)
     return kid;
 }
 
+/** A sleeping lock that nobody holds. */
+void sleep_lock_init(struct sleep_lock *l, struct sleep_lock_record *record, int flags)
+{
+    (void)record;
+    (void)flags;
+    l->state = SLEEP_LOCK_FREE;
+}
+
+/** Take a sleeping lock alone, which one thread must find free. */
+void sleep_lock_take(struct sleep_lock *l)
+{
+    CHECK(l->state == SLEEP_LOCK_FREE);
+    l->state = SLEEP_LOCK_HELD;
+}
+
+/** Let a sleeping lock go. */
+void sleep_lock_give(struct sleep_lock *l)
+{
+    CHECK(l->state == SLEEP_LOCK_HELD);
+    l->state = SLEEP_LOCK_FREE;
+}
+
+/** Share a sleeping lock, which nobody may hold alone. */
+void sleep_lock_share(struct sleep_lock *l)
+{
+    CHECK(l->state != SLEEP_LOCK_HELD);
+    l->state += SLEEP_LOCK_SHARE;
+}
+
+/** Give a share back. */
+void sleep_lock_unshare(struct sleep_lock *l)
+{
+    CHECK(l->state >= SLEEP_LOCK_SHARE);
+    l->state -= SLEEP_LOCK_SHARE;
+}
+
+/** Nothing: the VFS takes a directory's lock before a change there, and the
+ * rows, which are one thread, call the type without it. */
+void sleep_lock_assert(const struct sleep_lock *l, const char *message)
+{
+    (void)l;
+    (void)message;
+}
+
+/** Nothing: no address space maps a file here. */
+void paging_spaces_free(struct vm_spaces *s)
+{
+    (void)s;
+}
+
 /** Count the scheduling points of a sparse cache walk. */
 void sched_service_point(void)
 {
@@ -1167,7 +1217,7 @@ static void unreadable_tail(void)
     uintptr_t *e, phys;
 
     CHECK(sh != NULL && tmpfs_write(&mnt, f, "abcdefgh", 8, PAGE_SIZE + 100) == 8);
-    e = slot(sh, 1, 0);
+    e = slot(sh, 1);
     CHECK(e != NULL && *e != 0 && !IS_SWAP(*e) && frames_in_use() == frames + 1);
     phys = *e;
     *e = (uintptr_t)PTE_SWAPMARK;
@@ -1177,11 +1227,11 @@ static void unreadable_tail(void)
     disown(sh, phys);
     free_frame(phys);
     CHECK(tmpfs_truncate(&mnt, f, PAGE_SIZE + 102, 1) == -EIO && sh->size == PAGE_SIZE + 108 &&
-          IS_SWAP(*slot(sh, 1, 0)));
-    CHECK(tmpfs_fallocate(&mnt, f, 0x03, PAGE_SIZE + 102, 2) == -EIO && IS_SWAP(*slot(sh, 1, 0)));
+          IS_SWAP(*slot(sh, 1)));
+    CHECK(tmpfs_fallocate(&mnt, f, 0x03, PAGE_SIZE + 102, 2) == -EIO && IS_SWAP(*slot(sh, 1)));
     CHECK(tmpfs_truncate(&mnt, f, PAGE_SIZE + 200, 1) == 0 && sh->size == PAGE_SIZE + 200 &&
-          IS_SWAP(*slot(sh, 1, 0)));
-    CHECK(tmpfs_fallocate(&mnt, f, 0x03, PAGE_SIZE, PAGE_SIZE) == 0 && *slot(sh, 1, 0) == 0 &&
+          IS_SWAP(*slot(sh, 1)));
+    CHECK(tmpfs_fallocate(&mnt, f, 0x03, PAGE_SIZE, PAGE_SIZE) == 0 && *slot(sh, 1) == 0 &&
           sh->swapped == 0);
     CHECK(tmpfs_truncate(&mnt, f, PAGE_SIZE + 102, 1) == 0 && sh->size == PAGE_SIZE + 102);
     k_memset(buf, 0x5A, sizeof(buf));
@@ -1594,7 +1644,7 @@ static void judge(void)
  * group bits are still its mask: a judgement waits for the end. */
 static void half_a_change(void)
 {
-    uint32_t mode = judged->mode, flags = rights_begin(judged);
+    uint32_t mode = judged->mode, flags = attrs_begin(judged);
 
     CHECK(judged->acl.access.count == 0);
     judged->mode = mode | 0020u;
@@ -1602,7 +1652,7 @@ static void half_a_change(void)
     judge();
     CHECK(waited == 1);
     judged->mode = mode;
-    rights_end(judged, flags);
+    attrs_end(judged, flags);
     judge();
     CHECK(waited == 1);
 }
@@ -1661,8 +1711,9 @@ static void walk_permission(void)
  * table's and a mapping's; a page the memory has already is given in place
  * of the caller's frame, which goes back; a page past the last one a file in
  * memory may have is 0, its frame given back; and a page not named is left
- * alone. A look at the run (`shmem_resident_run`) finds the same pages, and
- * none in a leaf the table does not have.
+ * alone. A loan of the run (`shmem_lend_run`) finds the same pages, each with
+ * one reference more, and none in a leaf the table does not have or, when the
+ * size is asked for, past the size.
  */
 static void adopted_run(void)
 {
@@ -1671,6 +1722,7 @@ static void adopted_run(void)
     uint32_t i, first = SHMEM_LEAF - 2u;
 
     k_memset(&sh, 0, sizeof(sh));
+    shmem_init(&sh);
     had = alloc_user_frame();
     CHECK(shmem_adopt(&sh, first + 1u, had) == had && refs[frame_index(had)] == 2);
     free_frame(had);
@@ -1684,9 +1736,16 @@ static void adopted_run(void)
     CHECK(refs[frame_index(had)] == 2 && refs[frame_index(frame[1])] == 0);
     CHECK(refs[frame_index(frame[2])] == 1 && shmem_resident(&sh, first + 2u) == 0);
     CHECK(shmem_resident(&sh, first + 3u) == frame[3]);
-    CHECK(shmem_resident_run(&sh, first - 1u, 6, seen) == 0x16u && seen[0] == 0);
+    CHECK(shmem_lend_run(&sh, first - 1u, 6, 0, seen) == 0x16u && seen[0] == 0);
     CHECK(seen[1] == frame[0] && seen[2] == had && seen[3] == 0 && seen[4] == frame[3]);
-    CHECK(shmem_resident_run(&sh, 2u * SHMEM_LEAF - 1u, 2, seen) == 0 && seen[1] == 0);
+    CHECK(refs[frame_index(frame[0])] == 3 && refs[frame_index(had)] == 3);
+    free_frame(frame[0]);
+    free_frame(had);
+    free_frame(frame[3]);
+    shmem_size_set(&sh, (uint64_t)(first + 1u) * PAGE_SIZE);
+    CHECK(shmem_lend_run(&sh, first - 1u, 6, 1, seen) == 0x2u && seen[2] == 0);
+    free_frame(frame[0]);
+    CHECK(shmem_lend_run(&sh, 2u * SHMEM_LEAF - 1u, 2, 0, seen) == 0 && seen[1] == 0);
     phys[0] = alloc_user_frame();
     phys[1] = frame[2];
     frame_ref_some(phys, 2u, 1);

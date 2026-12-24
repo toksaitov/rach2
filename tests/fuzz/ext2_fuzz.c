@@ -99,6 +99,13 @@ void vfs_wb_err_set(struct vfs_mount *mnt, int rc)
     (void)rc;
 }
 
+/** A file given to the volume, for which a removal on another waits: none
+ * does, since an input has one volume. */
+void vfs_given(struct vfs_mount *mnt)
+{
+    (void)mnt;
+}
+
 /** Whether the mount's device has gone, by the device's own mark. */
 int vfs_mount_gone(const struct vfs_mount *m)
 {

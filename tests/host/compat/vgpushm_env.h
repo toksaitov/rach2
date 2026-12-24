@@ -158,7 +158,7 @@ static uintptr_t *sh_dir[SH_LEAVES];
 static uint32_t sh_lookups;
 
 /** The frame at `pgoff`, or 0, as the directory of `sh` holds it. */
-uintptr_t shmem_resident(const struct shmem *sh, uint32_t pgoff)
+uintptr_t shmem_resident(struct shmem *sh, uint32_t pgoff)
 {
     sh_lookups++;
     if (pgoff >= sh->npages || !sh->leaves[pgoff / SHMEM_LEAF]) {

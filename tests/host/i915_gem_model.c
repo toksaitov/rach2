@@ -648,8 +648,14 @@ int signal_kill_pending(void)
     return model_killed;
 }
 
+/** Nothing: the model's pages need no lock. */
+void shmem_init(struct shmem *sh)
+{
+    (void)sh;
+}
+
 /** The page `page` of `sh`, given or 0. */
-uintptr_t shmem_resident(const struct shmem *sh, uint32_t page)
+uintptr_t shmem_resident(struct shmem *sh, uint32_t page)
 {
     return sh->leaves && page < sh->npages ? sh->leaves[0][page] : 0;
 }
