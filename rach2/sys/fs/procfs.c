@@ -8447,8 +8447,9 @@ int sysfs_device_key(int node, int n)
         }
         return -1;
     }
+    found = -1;
     bkl_enter();
-    for (i = 0, found = -1; i < USB_MAX_DEVICES && found < 0; i++) {
+    for (i = 0; i < USB_MAX_DEVICES && found < 0; i++) {
         if (usb_core_row(i, &r) == 0 && (key = sysfs_usb_key(&r)) >= 0 && seen++ == n) {
             found = key;
         }
