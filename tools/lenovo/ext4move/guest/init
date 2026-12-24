@@ -1,0 +1,19 @@
+#!@busybox@/bin/sh
+# The first program of the guest: modules, the shared directory, the job, off.
+export PATH=@path@ HOME=/tmp
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t tmpfs -o mode=1777 tmpfs /tmp
+mkdir /dev/shm
+mount -t tmpfs tmpfs /dev/shm
+ln -s /proc/self/fd /dev/fd
+echo 1 > /proc/sys/kernel/panic_on_oops
+for m in @modules@; do
+    insmod "/modules/$m.ko" || echo "init: cannot load $m"
+done
+if mount -t 9p -o trans=virtio,version=9p2000.L,msize=524288 notes /notes; then
+    python3 /job/voljob.py
+fi
+sync
+poweroff -f

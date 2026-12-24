@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""volmake: make an installed volume anew as ext4, in a file.
+
+Usage: volmake [-n NOTES] [-g GUEST] COMMAND ...
+
+  list OLD            the list of the old volume, as vollist writes it
+  root OLD ROOT       the root image inside OLD, made anew in the file ROOT
+  new OLD ROOT NEW    the new volume in the file NEW, of OLD's size, with every
+                      file of OLD, and ROOT in the root image's place
+
+OLD, ROOT and NEW are files, of which only one that is not there yet is
+written. A small Linux in QEMU, which mkguest puts together in GUEST, reads and
+makes the volumes; it has no network. Each command ends well only when Linux
+finds the new volume clean and its list the old one's. A command that was cut
+is given again and begins anew: its file has its name only once it is whole.
+
+Options: -n NOTES, the directory of the notes (.); the lists are in its `lists`.
+         -g GUEST, the guest's directory (NOTES/guest).
+         -r NAME, the root image's name in the volume (/nixos/root.ext2).
+
+Exit status: 0 done, 1 stopped, 2 usage, 3 refused.
+"""
+
+import argparse
+import contextlib
+import fcntl
+import json
+import os
+import sys
+
+from movelib import guest
+from movelib.durable import Stopped, disk_of, flush, flush_dir
+from movelib.extfs import Refused
+from movelib.image import look
+from movelib.steps import need_room
+
+sys.path.insert(0, guest.HERE)
+import vollist  # noqa: E402
+
+ADDED = 3 << 30  # bytes ext4 may take beside the files: journal, inode tables
+
+
+def arguments():
+    parser = argparse.ArgumentParser(usage=__doc__, add_help=False)
+    parser.add_argument("-h", action="help")
+    parser.add_argument("-n", dest="notes", default=".")
+    parser.add_argument("-g", dest="guest")
+    parser.add_argument("-r", dest="root", default="/nixos/root.ext2")
+    parser.add_argument("--extra", type=json.loads, help=argparse.SUPPRESS)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name, files in (("list", ("old",)), ("root", ("old", "made")), ("new", ("old", "image", "made"))):
+        sub = commands.add_parser(name, add_help=False)
+        for file in files:
+            sub.add_argument(file)
+    return parser.parse_args()
+
+
+@contextlib.contextmanager
+def alone(notes):
+    """One volmake at a time in these notes."""
+    fd = os.open(os.path.join(notes, "volmake.lock"), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    except BlockingIOError as e:
+        raise Refused(f"another volmake works with {notes}") from e
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def file_to_be(path, size, room):
+    """A new file of zeros under another name, which it changes for its own
+    when the body has ended well. Its disk needs `room` bytes for it, less
+    than its size where a file may have holes."""
+    if os.path.exists(path):
+        raise Refused(f"{path} is there already; it is made anew only once you have removed it")
+    making = path + ".making"
+    with disk_of(making, "making the file"):
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(making)
+        need_room(making, min(size, room), "a new volume")
+        with open(making, "xb") as f:
+            f.truncate(size)
+    yield making
+    with disk_of(making, "flushing the file"):
+        fd = os.open(making, os.O_RDWR | os.O_CLOEXEC)
+        try:
+            flush(fd)
+        finally:
+            os.close(fd)
+        os.replace(making, path)
+        flush_dir(path)
+
+
+def size_of(path):
+    with disk_of(path, "looking at the file"):
+        return os.stat(path).st_size
+
+
+def image_size(lists, name):
+    """The size of the root image, from the old volume's list."""
+    path = os.path.join(lists, "old.list")
+    try:
+        for row in vollist.rows(path):
+            if row[0] == name:
+                if row[1] != "file":
+                    raise Refused(f"{name} is no file in {path}")
+                return int(row[4])
+    except FileNotFoundError as e:
+        raise Refused("there is no list of the old volume; `volmake list` comes first") from e
+    except RuntimeError as e:
+        raise Refused(str(e)) from e
+    raise Refused(f"{name} is not in {path}")
+
+
+def used_of(path):
+    """How many bytes of a volume are in use, by its own bitmaps."""
+    return look(path)[0]["used"] * 4096
+
+
+def run(args):
+    lists = os.path.join(args.notes, "lists")
+    os.makedirs(lists, exist_ok=True)
+    where = args.guest or os.path.join(args.notes, "guest")
+    old = ("old", args.old, False)
+    size_of(args.old)
+    if args.command == "list":
+        guest.start(where, lists, {"job": "list"}, [old], args.extra)
+        return f"the list of {args.old} is {lists}/old.list"
+    job = {"job": args.command, "root": args.root}
+    if args.command == "root":
+        size = image_size(lists, args.root)
+        with file_to_be(args.made, size, size) as making:
+            guest.start(where, lists, job, [old, ("root", making, True)], args.extra)
+    else:
+        if image_size(lists, args.root) != size_of(args.image):
+            raise Refused(f"{args.image} has not the size of {args.root}")
+        room = used_of(args.old) + ADDED
+        disks = [old, ("root", args.image, False)]
+        with file_to_be(args.made, size_of(args.old), room) as making:
+            guest.start(where, lists, job, [*disks, ("new", making, True)], args.extra)
+    return f"{args.made} is whole, clean, and has the list of the old one"
+
+
+def main():
+    args = arguments()
+    try:
+        with alone(args.notes):
+            print(f"volmake: {run(args)}")
+        return 0
+    except Refused as e:
+        print(f"volmake: refused: {e}", file=sys.stderr)
+        return 3
+    except Stopped as e:
+        print(f"volmake: stopped: {e}; the same command begins it anew", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
