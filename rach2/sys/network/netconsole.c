@@ -36,8 +36,9 @@
  * between a writer computing its next index and storing it writes into the
  * slot the writer then overwrites, and a character is lost from the log with
  * nothing to show for it. So the ring's update is made with interrupts off,
- * and other processors stay out of it by the big lock, which whoever writes the
- * log's records out holds (`smp_serialized`). A frame is sent inside a
+ * and one processor at a time is in this file, the one that has klog
+ * (`klog_hold`): a record's delivery has it, and the timer and the calls that
+ * start and end the senders take it. A frame is sent inside a
  * `net_lock` bracket; each frame and not the whole drain, since a full ring is
  * sixteen frames and the timer's interrupt should not wait for all of them. A
  * record may come from code that holds a lock which is taken inside such a
@@ -160,7 +161,7 @@ static int nc_waits;
 /* How often `nc_timer` tries a drain while a sender starts. */
 #define NC_START_POLL_MS 10
 static void nc_start_run(void);
-static struct bkl_timer nc_timer = BKL_TIMER_INIT(nc_start_run, BKL_TICK_NETCONSOLE);
+static struct bkl_timer nc_timer = OWN_TIMER_INIT(nc_start_run, BKL_TICK_NETCONSOLE);
 
 /**
  * A sender's start, as `nc_link_ready` follows it: the wait for carrier, then
@@ -1174,9 +1175,14 @@ static int nc_starting(void)
 /** Drive the senders' starts, the work of `nc_timer`: every NC_START_POLL_MS
  * while one is in its start, try a drain, which sends the held records once
  * that start ends. The drain polls the card, as from any record's newline.
- * Also run the drain that found the stack taken (`nc_enter`). */
+ * Also run the drain that found the stack taken (`nc_enter`). While another
+ * processor has klog, all of it waits a tick. */
 static void nc_start_run(void)
 {
+    if (!klog_try_hold()) {
+        bkl_timer_in(&nc_timer, 1);
+        return;
+    }
     if ((nc_starting() || nc_busy) && !nc_sending) {
         nc_busy = 0;
         netconsole_flush();
@@ -1184,14 +1190,17 @@ static void nc_start_run(void)
     if (nc_starting()) {
         bkl_timer_in(&nc_timer, MS_TO_TICKS(NC_START_POLL_MS));
     }
+    klog_let_go();
 }
 
 void netconsole_shutdown(void)
 {
+    klog_hold();
     nc_final = 1;
     nc_waits = 1;
     netconsole_flush();
     nc_waits = 0;
+    klog_let_go();
 }
 
 void netconsole_panic(void)
@@ -1594,6 +1603,7 @@ int netconsole_setup(const char *config, int frames)
         nc_choose_boot_id();
     }
 
+    klog_hold();
     flags = kirq_save();
     for (t = first; t; t = t->next) {
         t->tail = nc_tail;
@@ -1608,6 +1618,7 @@ int netconsole_setup(const char *config, int frames)
     }
     kirq_restore(flags);
     netconsole_flush();
+    klog_let_go();
     return count;
 }
 
@@ -1617,9 +1628,11 @@ void netconsole_enable(void)
         return;
     }
     nc_choose_boot_id();
+    klog_hold();
     nc_begin(&nc_frames_start);
     nc_enabled = 1;
     netconsole_flush();
+    klog_let_go();
 }
 
 int netconsole_is_enabled(void)

@@ -666,9 +666,9 @@ int serial_rx_looked(void)
 }
 
 /** Record the Scroll Lock flag the console sets. */
-void kd_scroll_lock(int stopped)
+void kd_scroll_lock(void)
 {
-    scroll_lock = stopped;
+    scroll_lock = console_tty.ldisc.stopped;
 }
 
 /** Drop `count` serial bytes. */

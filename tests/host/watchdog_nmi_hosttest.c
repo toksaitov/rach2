@@ -215,7 +215,7 @@ int arch_guest_paused(void)
     return was;
 }
 
-void klog_flush_stuck(void)
+void klog_flush(void)
 {}
 
 int klog_kept(void)

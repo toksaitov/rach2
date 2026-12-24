@@ -69,7 +69,7 @@ The graph is guarded by `graph_lock`, a raw spinlock the checker does not check.
 
 A hook queues at most `LOCKDEP_QUEUE` reports while it holds the graph's lock and prints them after letting it go. Each report is made once for its kind and its pair of classes or its site.
 
-The reports go through `klog_report_begin`, `klog_report` and `klog_report_end`, which write the log's ring under `ring_lock` at once, where an ordinary record made off the big lock is deferred, and the serial port under klog's report owner, waited for at most `KLOG_REPORT_WAIT_MS`, 100 ms. A processor that cannot have the port in that time, or that already has it because the report was raised in its own write, leaves the report in the ring alone; a panic writes the port without waiting.
+The reports go through `klog_report_begin`, `klog_report` and `klog_report_end`, which write the log's ring under `ring_lock` at once, where an ordinary record made with interrupts off is kept for later, and the serial port under klog's report owner, waited for at most `KLOG_REPORT_WAIT_MS`, 100 ms. A processor that cannot have the port in that time, or that already has it because the report was raised in its own write, leaves the report in the ring alone; a panic writes the port without waiting.
 
 ## Building
 

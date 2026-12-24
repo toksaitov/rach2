@@ -376,7 +376,7 @@ static void _exception_handler(isr_params_t *params)
  * takes there, leaving VMX or SVM operation and halting (`smp_stop_nmi`), as
  * Linux's `smp_stop_nmi_callback` does. The NMI is counted on the
  * processor while the watchdog takes it, so that klog keeps its records
- * for later (`smp_serialized`). The paranoid router holds no lock,
+ * for later (`klog_enter`). The paranoid router holds no lock,
  * so no signal may be posted here, and the panic begins before the record
  * is written, so that the console's lock, which the interrupted code may
  * hold, is not taken (`k_panic_begin`).

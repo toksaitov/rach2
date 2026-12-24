@@ -350,6 +350,14 @@ int tty_job_check(struct tty *t, int signo);
 void tty_input_char(struct tty *t, unsigned char c);
 
 /**
+ * Feed the `count` bytes at `bytes`, those of one key or of one answer of the
+ * screen, as `tty_input_char` feeds each, with no byte of another source among
+ * them, as Linux's keyboard and its terminal's answers insert their string
+ * under the port's lock. The lock is let go after a signal character alone.
+ */
+void tty_input_bytes(struct tty *t, const char *bytes, unsigned int count);
+
+/**
  * Feed one byte as `tty_input_char` does, with the lock held and the readers
  * left to `tty_input_wake`; `looked` is nonzero for a byte `tty_lookahead`
  * has seen, whose VSTOP or VSTART does not act again. A feeder of several
@@ -484,8 +492,8 @@ int tty_read_rest(struct tty *t, unsigned char *kbuf, int count, uint32_t opened
  * console_write_end, so a kernel log record raised during it waits and is not
  * printed inside the program's output, and the screen's answers to queries in
  * it are then fed back as input. The console's bytes go one at a time without
- * the lock, under the big lock; a terminal with a `room` takes them in one
- * hold of its lock (`tty_write_held`).
+ * the lock, its writer alone in the bracket; a terminal with a `room` takes
+ * them in one hold of its lock (`tty_write_held`).
  */
 int tty_write(struct tty *t, const unsigned char *kbuf, int count);
 

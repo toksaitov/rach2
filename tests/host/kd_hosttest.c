@@ -131,6 +131,32 @@ int strncpy_from_user(char *dst, const char __user *src, uint32_t n)
     return -ENAMETOOLONG;
 }
 
+/** One processor: the exchange cannot lose. */
+unsigned int arch_atomic_xchg(volatile unsigned int *p, unsigned int value)
+{
+    unsigned int was = *p;
+
+    *p = value;
+    return was;
+}
+
+void mutex_lock(struct mutex *m)
+{
+    (void)m;
+    CHECK(locks_held == 0, "a mutex is taken under no spinlock");
+}
+
+void mutex_unlock(struct mutex *m)
+{
+    (void)m;
+}
+
+/** The console's settings, which nothing changes beside a save. */
+void tty_termios_of(struct tty *t, struct ktermios *out)
+{
+    *out = t->ldisc.tio;
+}
+
 void spin_lock(struct spinlock *lock)
 {
     (void)lock;
@@ -163,6 +189,20 @@ void tty_input_char(struct tty *t, unsigned char c)
     if (ninput < (int)sizeof(input)) {
         input[ninput++] = c;
     }
+}
+
+void tty_input_bytes(struct tty *t, const char *bytes, unsigned int count)
+{
+    while (count-- != 0) {
+        tty_input_char(t, (unsigned char)*bytes++);
+    }
+}
+
+/** Stop or restart the console's output, as `tty_unlock` tells it. */
+static void output_stopped(int stopped)
+{
+    console_tty.ldisc.stopped = stopped;
+    kd_scroll_lock();
 }
 
 void tty_console_hold(void)
@@ -804,13 +844,13 @@ static void holding(void)
     kd_key_event(70, KD_KEY_RELEASE);
     CHECK(holds == 1 && ninput == 0 && led_sets == 0,
           "Scroll Lock is Hold, once a press, and lights nothing itself");
-    kd_scroll_lock(1);
+    output_stopped(1);
     CHECK(led_sets == 1 && leds_lit == LED_SCR && kd_ioctl(KDGKBLED, (uintptr_t)&b) == 0 &&
               (b & K_SCROLLLOCK),
           "a stop of the console's output sets Scroll Lock and its LED");
-    kd_scroll_lock(1);
+    output_stopped(1);
     CHECK(led_sets == 1, "a second stop changes nothing");
-    kd_scroll_lock(0);
+    output_stopped(0);
     CHECK(led_sets == 2 && leds_lit == 0, "a restart clears them");
 }
 
@@ -1037,12 +1077,12 @@ static void early_scroll_lock(void)
 {
     unsigned char flags = 0;
 
-    kd_scroll_lock(1);
+    output_stopped(1);
     kd_key_event(30, KD_KEY_PRESS);
     kd_key_event(30, KD_KEY_RELEASE);
     CHECK(kd_ioctl(KDGKBLED, (uintptr_t)&flags) == 0 && (flags & K_SCROLLLOCK),
           "a key event keeps Scroll Lock set before the first keymap use");
-    kd_scroll_lock(0);
+    output_stopped(0);
 }
 
 int main(void)

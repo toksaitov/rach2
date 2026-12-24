@@ -2937,9 +2937,9 @@ void sched_idle_awake(void)
  * schedule or cond_resched (:7287), never on an interrupt's return to
  * kernel mode (kernel/entry/common.c:356). Nor is a thread inside klog
  * (`klog_inside`), in a record or a console write, as process 0 is while
- * the debug shell prints a line: klog's count of its users would stay up
- * while the big lock passed on, as Linux writes each console record with
- * interrupts off and gives way only between records
+ * the debug shell prints a line: klog's owner is the processor, and the next
+ * thread would take the hold for its own, as Linux writes each console record
+ * with interrupts off and gives way only between records
  * (kernel/printk/printk.c:3074-3089).
  *
  * Each of these keeps the request in its record (`need_resched`): a call

@@ -58,6 +58,27 @@ static unsigned klog_refusals; /* records whose format begins "refused:" */
  * as many as fit. */
 static char klog_refused[8];
 
+static int klog_held; /* the holds of klog now open */
+
+/** No other processor writes the log. */
+void klog_hold(void)
+{
+    klog_held++;
+}
+
+/** A try finds klog free. */
+int klog_try_hold(void)
+{
+    klog_held++;
+    return 1;
+}
+
+/** End a hold. */
+void klog_let_go(void)
+{
+    klog_held--;
+}
+
 /** printk's `time`, on as the kernel starts. */
 int klog_time(void)
 {
