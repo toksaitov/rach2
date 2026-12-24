@@ -3243,6 +3243,7 @@ static int fat_rename_flags(struct vfs_mount *mnt, void *olddir, const char *old
     if (flags != VFS_RENAME_EXCHANGE) {
         return -EINVAL;
     }
+    b.cluster = 0;
     rc = names_begin(mnt, fm, olddir ? olddir : mnt->root);
     if (rc != 0) {
         return rc;
