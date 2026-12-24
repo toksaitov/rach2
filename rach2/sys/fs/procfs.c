@@ -14338,6 +14338,7 @@ static int procfs_text_big(const struct vpath *vp)
     case VNODE_PROC_LOCKDEP:
     case VNODE_PROC_LOCKDEP_STATS:
     case VNODE_PROC_BUS_INPUT:
+    case VNODE_PROC_SYSVIPC:
     case VNODE_PROC_NET_TCP:
     case VNODE_PROC_NET_FILE:
     case VNODE_PROC_SYS_FILE:

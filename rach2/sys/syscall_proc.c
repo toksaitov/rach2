@@ -9699,40 +9699,47 @@ int32_t munmap_shm(uintptr_t addr, const struct shmem *sh, size_t size)
     return rc;
 }
 
+/* One count of a segment's attachments at a time, since each space has room
+ * for the mark of one walk. */
+static struct mutex shm_walk_lock = {0,
+                                     -1,
+                                     0,
+                                     {0}
+#ifdef RACH2_LOCKDEP
+                                     ,
+                                     LOCKDEP_MAP_STATIC("shm_walk")
+#endif
+};
+
 /**
  * Count each address space once, however many threads share it
- * (`struct space_walk`). The caller holds the segment and the big lock,
- * which lets one count run at a time but goes during a wait for a space's
- * regions' lock, so a count that waited begins again. A segment with no file
- * mappings has no attachments.
+ * (`struct space_walk`). The caller holds the segment. A segment with no file
+ * mappings has no attachments. The count is of a moment for each space alone:
+ * one that attaches or detaches while the walk is elsewhere is counted as it
+ * was or as it is.
  */
 uint32_t shm_attaches(const struct shmem *sh)
 {
     static uint32_t walks;
     struct space_walk w;
     struct mm *mm;
-    uint32_t n;
+    uint32_t n = 0;
     const vma_t *r;
 
-again:
     if (sh->maps == 0) {
         return 0;
     }
+    mutex_lock(&shm_walk_lock);
     walks = SPACE_MARK_NEXT(walks);
     space_walk_begin(&w, offsetof(struct mm, shm_walk), walks, mm_put_async);
-    n = 0;
     while ((mm = space_walk_next(&w)) != NULL) {
-        if (!mmap_read_trylock(mm)) {
-            mmap_read_lock(mm);
-            mmap_unlock(mm);
-            space_walk_end(&w);
-            goto again;
-        }
+        mmap_read_lock(mm);
         for (r = vm_first(&mm->vm); r; r = vm_next(r)) {
             n += r->pgoff == 0 && filemap_shmem(r->file) == sh;
         }
         mmap_unlock(mm);
     }
+    mutex_unlock(&shm_walk_lock);
     return n;
 }
 

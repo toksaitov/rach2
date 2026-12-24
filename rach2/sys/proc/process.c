@@ -1487,6 +1487,7 @@ struct tgroup *tgroup_new(struct process *leader)
         tg->leader = leader;
         spin_lock_init(&tg->cpu_lock, "tg->cpu_lock");
         spin_lock_init(&tg->pidfd_lock, "tg->pidfd_lock");
+        spin_lock_init(&tg->sem_undo_lock, "sem_undo");
         mutex_init(&tg->cred_guard_mutex, "cred_guard_mutex");
         rwsem_init(&tg->exec_update_lock, "exec_update_lock");
         wait_queue_init(&tg->chld);
