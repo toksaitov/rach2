@@ -7,8 +7,11 @@
 
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
+#include "../lib/spinlock.h"
 #include "../mm/kheap.h"
 #include "../network/socket/netlink.h"
+#include "../proc/smp.h"
+#include "../proc/wait_queue.h"
 #include "synthfs.h"
 #include "walkseq.h"
 
@@ -20,7 +23,8 @@
 typedef char sysfs_slots_fit[SYSFS_NODES_MAX == (1 << SLOT_BITS) ? 1 : -1];
 
 /* An entry, from the heap; `parent` is the slot of its directory, -1 for an
- * anchor, which has its fixed node and key in `node` and `key`. A directory
+ * entry off the table and for an anchor, which has its fixed node and key in
+ * `node` and `key`. A directory
  * and an anchor have a list of their entries, in the order of the slots. */
 struct sysfs_node {
     int kind; /* SYSFS_NODE_* */
@@ -30,14 +34,29 @@ struct sysfs_node {
     int next;  /* the slot after it on its directory's list or its anchors' one, or -1 */
     char name[SYSFS_NAME_MAX];
     int node, key; /* an anchor's */
-    uint32_t mode; /* an attribute's permission bits */
+    uint32_t mode; /* an attribute's permission bits and SYSFS_SHOW_FREE */
     sysfs_show_t show;
     sysfs_store_t store;
     void *obj;
     int arg;
-    int target; /* a link's: the handle of its directory */
-    int uevent; /* 1: a `uevent` file, whose writes send uevents */
+    int target;              /* a link's: the handle of its directory */
+    int uevent;              /* 1: a `uevent` file, whose writes send uevents */
+    int active;              /* the calls of a SYSFS_SHOW_FREE `show` under way */
+    struct sysfs_node *gone; /* the next of a removal's list, off the table */
 };
+
+/* Guards the table: the entries and all they hold, the slots, the anchors'
+ * lists, and the PCI functions reported and bound, as
+ * Linux's kernfs_rwsem and kernfs_idr_lock guard kernfs's. No call is made
+ * under it but the heap's kfree, and it is the last lock taken. The table's
+ * changes run under the big lock besides, one at a time; its readers need
+ * this one alone. */
+static struct spinlock table_lock = SPINLOCK_INIT_NAMED("sysfs");
+
+/* The removed entries whose `show` is still under way, each freed by the last
+ * of its calls, and where a removal waits until there is none. */
+static int shows_left;
+static wait_queue_t show_wq;
 
 /* The entries by slot, from the heap, `slots` of them, NULL for a free
  * one; and each slot's generation, the handle's bits above SLOT_BITS, never
@@ -45,6 +64,7 @@ struct sysfs_node {
 static struct sysfs_node **nodes;
 static uint32_t *gens;
 static int slots;
+static int free_from; /* no slot below this one is free */
 
 /* The slot of the first anchor of each list, by `anchor_head`, plus one, so
  * that 0 is an empty list. */
@@ -72,10 +92,12 @@ static struct pci_bound pci_bounds[SYSFS_PCI_BOUND_MAX];
  * from ACTION to SEQNUM; its header, ACTION@DEVPATH, is apart. */
 #define UEVENT_MAX 2048u
 
-/* The number of the last uevent sent. */
+/* The number of the last uevent sent, a word that changes under the big lock,
+ * under which uevents are sent, so that they go out in its order. */
 static uint32_t uevent_seqnum;
 
-/** The entry of `handle`, or NULL when it is gone or never was. */
+/** The entry of `handle`, or NULL when it is gone or never was. This and the
+ * helpers below it run under `table_lock`. */
 static struct sysfs_node *node_of(int handle)
 {
     int slot = handle & SLOT_MASK;
@@ -110,12 +132,14 @@ static int is_dir(const struct sysfs_node *n)
 }
 
 /** Double the table, from SLOTS_FIRST up to SYSFS_NODES_MAX slots, keeping
- * every slot and generation: 0, or -ENOSPC at the most, or -ENOMEM. */
+ * every slot and generation: 0, also when another call grew it meanwhile, or
+ * -ENOSPC at the most, or -ENOMEM. It takes `table_lock` itself, once it has
+ * its memory. */
 static int grow(void)
 {
-    int more = slots ? slots * 2 : SLOTS_FIRST;
-    struct sysfs_node **n;
-    uint32_t *g;
+    int had = slots, more = had ? had * 2 : SLOTS_FIRST;
+    struct sysfs_node **n, **old_nodes;
+    uint32_t *g, *old_gens, flags;
 
     if (more > SYSFS_NODES_MAX) {
         return -ENOSPC;
@@ -127,15 +151,24 @@ static int grow(void)
         kfree(g);
         return -ENOMEM;
     }
-    if (slots) {
-        k_memcpy(n, nodes, (size_t)slots * sizeof(*n));
-        k_memcpy(g, gens, (size_t)slots * sizeof(*g));
+    flags = spin_lock_irqsave(&table_lock);
+    if (slots == had) {
+        old_nodes = nodes;
+        old_gens = gens;
+        if (had) {
+            k_memcpy(n, nodes, (size_t)had * sizeof(*n));
+            k_memcpy(g, gens, (size_t)had * sizeof(*g));
+        }
+        nodes = n;
+        gens = g;
+        slots = more;
+    } else {
+        old_nodes = n;
+        old_gens = g;
     }
-    kfree(nodes);
-    kfree(gens);
-    nodes = n;
-    gens = g;
-    slots = more;
+    spin_unlock_irqrestore(&table_lock, flags);
+    kfree(old_nodes);
+    kfree(old_gens);
     return 0;
 }
 
@@ -175,34 +208,57 @@ static void unlink_entry(int slot)
     dir->count--;
 }
 
-/** Take a free slot for `n`, whose `kind` is set, growing the table when
- * none is free: its handle, or -ENOSPC or -ENOMEM. */
-static int take_slot(struct sysfs_node *n)
+/** Take the lowest free slot for `n`, whose `kind` is set: its handle, or
+ * -ENOSPC or -ENOMEM. When none is free it grows the table, for which it
+ * gives up `table_lock`, taken with `*flags`, and takes it again, so that
+ * the caller judges the table after it. */
+static int take_slot(struct sysfs_node *n, uint32_t *flags)
 {
     int slot, rc;
 
-    for (slot = 0;; slot++) {
-        if (slot == slots && (rc = grow()) < 0) {
+    for (;;) {
+        for (slot = free_from; slot < slots && nodes[slot]; slot++) {
+        }
+        free_from = slot;
+        if (slot < slots) {
+            break;
+        }
+        spin_unlock_irqrestore(&table_lock, *flags);
+        rc = grow();
+        *flags = spin_lock_irqsave(&table_lock);
+        if (rc < 0) {
             return rc;
         }
-        if (!nodes[slot]) {
-            if (gens[slot] == 0 || gens[slot] >= (0x7FFFFFFFu >> SLOT_BITS)) {
-                gens[slot] = 1;
-            }
-            nodes[slot] = n;
-            return handle_of(slot);
-        }
+    }
+    if (gens[slot] == 0 || gens[slot] >= (0x7FFFFFFFu >> SLOT_BITS)) {
+        gens[slot] = 1;
+    }
+    nodes[slot] = n;
+    return handle_of(slot);
+}
+
+/** Free the slot `slot`, whose entry is on no list and is the caller's to
+ * free. */
+static void drop_slot(int slot)
+{
+    nodes[slot] = NULL;
+    gens[slot]++;
+    if (slot < free_from) {
+        free_from = slot;
     }
 }
 
-/** Free the entry in `slot`, which is on no list, and the slot. */
-static void drop_slot(int slot)
+/** `sysfs_anchor_find` under `table_lock`. */
+static int anchor_find(int node, int key)
 {
-    struct sysfs_node *n = nodes[slot];
+    int slot;
 
-    nodes[slot] = NULL;
-    gens[slot]++;
-    kfree(n);
+    for (slot = *anchor_head(node, key) - 1; slot >= 0; slot = nodes[slot]->next) {
+        if (nodes[slot]->node == node && nodes[slot]->key == key) {
+            return handle_of(slot);
+        }
+    }
+    return 0;
 }
 
 int sysfs_anchor(int node, int key)
@@ -210,6 +266,7 @@ int sysfs_anchor(int node, int key)
     int *head = anchor_head(node, key);
     struct sysfs_node *n;
     int made, h = sysfs_anchor_find(node, key);
+    uint32_t flags;
 
     if (h > 0) {
         return h;
@@ -222,362 +279,522 @@ int sysfs_anchor(int node, int key)
     n->parent = n->first = -1;
     n->node = node;
     n->key = key;
-    made = take_slot(n);
-    if (made < 0) {
-        kfree(n);
+    flags = spin_lock_irqsave(&table_lock);
+    made = take_slot(n, &flags);
+    h = made < 0 ? made : anchor_find(node, key); /* made while the heap slept */
+    if (made > 0 && h > 0) {
+        drop_slot(made & SLOT_MASK);
+    } else if (made > 0) {
+        n->next = *head - 1;
+        *head = (made & SLOT_MASK) + 1;
+    }
+    spin_unlock_irqrestore(&table_lock, flags);
+    if (h == 0) {
         return made;
     }
-    h = sysfs_anchor_find(node, key); /* made while the heap slept */
-    if (h > 0) {
-        drop_slot(made & SLOT_MASK);
-        return h;
-    }
-    n->next = *head - 1;
-    *head = (made & SLOT_MASK) + 1;
-    return made;
+    kfree(n);
+    return h;
 }
 
 int sysfs_anchor_find(int node, int key)
 {
-    int slot;
+    uint32_t flags = spin_lock_irqsave(&table_lock);
+    int h = anchor_find(node, key);
 
-    for (slot = *anchor_head(node, key) - 1; slot >= 0; slot = nodes[slot]->next) {
-        if (nodes[slot]->node == node && nodes[slot]->key == key) {
-            return handle_of(slot);
-        }
-    }
-    return 0;
+    spin_unlock_irqrestore(&table_lock, flags);
+    return h;
 }
 
-/** Make an entry of `kind` named `name` below `parent`, for the caller to
- * fill: 0 with the entry in `*out` and its handle in `*handle`, or -errno.
- * On 0 the entry is in the table inside a change of what paths name
- * (`vfs_seq_begin_as`), which the caller ends once the entry is filled, so
- * that no walk takes a half-made entry. */
-static int add_node(int parent, const char *name, int kind, struct sysfs_node **out, int *handle)
+/** The entry below `d`, a directory, named by the `len` bytes at `name`: its
+ * slot, or -1. */
+static int child_slot(const struct sysfs_node *d, const char *name, int len)
 {
-    struct sysfs_node *p = node_of(parent), *n;
-    uint32_t len = name ? (uint32_t)k_strlen(name) : 0;
-    int h;
+    int slot;
 
-    if (!is_dir(p)) {
-        return -ENOENT;
+    for (slot = d->first; slot >= 0 && !named(nodes[slot], name, len); slot = nodes[slot]->next) {
     }
+    return slot;
+}
+
+/** An entry of `kind` from the heap named `name`, for the caller to fill and
+ * give to `add_node`: 0 with it in `*out`, -EINVAL for no name,
+ * -ENAMETOOLONG or -ENOMEM. */
+static int new_node(const char *name, int kind, struct sysfs_node **out)
+{
+    uint32_t len = name ? (uint32_t)k_strlen(name) : 0;
+    struct sysfs_node *n;
+
     if (len == 0 || len >= SYSFS_NAME_MAX) {
         return len == 0 ? -EINVAL : -ENAMETOOLONG;
-    }
-    if (sysfs_node_child(parent, name, (int)len) > 0) {
-        return -EEXIST;
     }
     n = kzalloc(sizeof(*n));
     if (!n) {
         return -ENOMEM;
     }
     n->kind = kind;
-    n->parent = parent & SLOT_MASK;
     n->first = -1;
     k_memcpy(n->name, name, len + 1);
-    vfs_seq_begin_as(WALK_TABLES);
-    h = take_slot(n);
-    if (h < 0) {
-        vfs_seq_end_as(WALK_TABLES);
-        kfree(n);
-        return h;
-    }
-    /* The heap may have slept, and the directory gone or got the name. */
-    if (!node_of(parent) || sysfs_node_child(parent, name, (int)len) > 0) {
-        int rc = node_of(parent) ? -EEXIST : -ENOENT;
+    *out = n;
+    return 0;
+}
 
-        drop_slot(h & SLOT_MASK);
-        vfs_seq_end_as(WALK_TABLES);
+/** Put the filled entry `n` below `parent`, inside a change of what paths
+ * name (`vfs_seq_begin_as`): its handle, or -errno as `sysfs_add_dir` with
+ * `n` freed. */
+static int add_node(int parent, struct sysfs_node *n)
+{
+    int len = (int)k_strlen(n->name), h, rc = 0;
+    struct sysfs_node *p;
+    uint32_t flags;
+
+    vfs_seq_begin_as(WALK_TABLES);
+    flags = spin_lock_irqsave(&table_lock);
+    h = take_slot(n, &flags);
+    if (h < 0) {
+        rc = h;
+    } else {
+        p = node_of(parent);
+        if (!is_dir(p)) {
+            rc = -ENOENT;
+        } else if (child_slot(p, n->name, len) >= 0) {
+            rc = -EEXIST;
+        } else {
+            n->parent = parent & SLOT_MASK;
+            link_entry(h & SLOT_MASK);
+        }
+        if (rc < 0) {
+            drop_slot(h & SLOT_MASK);
+        }
+    }
+    spin_unlock_irqrestore(&table_lock, flags);
+    vfs_seq_end_as(WALK_TABLES);
+    if (rc < 0) {
+        kfree(n);
         return rc;
     }
-    link_entry(h & SLOT_MASK);
-    *out = n;
-    *handle = h;
-    return 0;
+    return h;
 }
 
 int sysfs_add_dir(int parent, const char *name)
 {
     struct sysfs_node *n;
-    int h, rc = add_node(parent, name, SYSFS_NODE_DIR, &n, &h);
+    int rc = new_node(name, SYSFS_NODE_DIR, &n);
 
-    if (rc < 0) {
-        return rc;
-    }
-    vfs_seq_end_as(WALK_TABLES);
-    return h;
+    return rc < 0 ? rc : add_node(parent, n);
 }
 
-int sysfs_add_attr(int parent, const struct sysfs_attr *attr, void *obj, int arg)
+/** `sysfs_add_attr`, of a `uevent` file when `uevent`. */
+static int add_attr(int parent, const struct sysfs_attr *attr, void *obj, int arg, int uevent)
 {
     struct sysfs_node *n;
-    int h, rc = add_node(parent, attr->name, SYSFS_NODE_ATTR, &n, &h);
+    int rc = new_node(attr->name, SYSFS_NODE_ATTR, &n);
 
     if (rc < 0) {
         return rc;
     }
-    n->mode = attr->mode & 0777u;
+    n->mode = attr->mode & (0777u | SYSFS_SHOW_FREE);
     n->show = attr->show;
     n->store = attr->store;
     n->obj = obj;
     n->arg = arg;
-    vfs_seq_end_as(WALK_TABLES);
-    return h;
+    n->uevent = uevent;
+    return add_node(parent, n);
+}
+
+int sysfs_add_attr(int parent, const struct sysfs_attr *attr, void *obj, int arg)
+{
+    return add_attr(parent, attr, obj, arg, 0);
 }
 
 int sysfs_add_uevent(int dir, sysfs_show_t show, void *obj, int arg)
 {
     struct sysfs_attr attr;
-    int h;
 
     attr.name = "uevent";
-    attr.mode = 0644u;
+    attr.mode = 0644u | SYSFS_SHOW_FREE;
     attr.show = show;
     attr.store = NULL;
-    h = sysfs_add_attr(dir, &attr, obj, arg);
-
-    if (h > 0) {
-        node_of(h)->uevent = 1;
-    }
-    return h;
+    return add_attr(dir, &attr, obj, arg, 1);
 }
 
 int sysfs_add_link(int parent, const char *name, int target)
 {
+    int kind = sysfs_node_kind(target), rc;
     struct sysfs_node *n;
-    int h, rc;
 
-    if (!is_dir(node_of(target))) {
+    if (kind != SYSFS_NODE_DIR && kind != SYSFS_NODE_ANCHOR) {
         return -ENOENT;
     }
-    rc = add_node(parent, name, SYSFS_NODE_LINK, &n, &h);
+    rc = new_node(name, SYSFS_NODE_LINK, &n);
     if (rc < 0) {
         return rc;
     }
     n->target = target;
-    vfs_seq_end_as(WALK_TABLES);
-    return h;
+    return add_node(parent, n);
 }
 
-/** Take the entry `handle` and everything below it from the table. */
-static void remove_tree(int handle)
+/** Take the entry in `slot` and everything below it off the table, under
+ * `table_lock`: onto the list `*gone`, for the caller to free, but for one
+ * whose `show` is under way, which is counted in `shows_left`. */
+static void unlink_tree(int slot, struct sysfs_node **gone)
 {
-    struct sysfs_node *n = node_of(handle);
-    int slot = handle & SLOT_MASK;
+    struct sysfs_node *n = nodes[slot];
 
-    if (!n || n->kind == SYSFS_NODE_ANCHOR) {
-        return;
-    }
     while (n->first >= 0) {
-        remove_tree(handle_of(n->first));
+        unlink_tree(n->first, gone);
     }
     unlink_entry(slot);
     drop_slot(slot);
+    n->parent = -1;
+    if (n->active) {
+        shows_left++;
+    } else {
+        n->gone = *gone;
+        *gone = n;
+    }
 }
 
+/** Whether no removed entry has a `show` under way. */
+static int shows_ended(void *arg)
+{
+    uint32_t flags = spin_lock_irqsave(&table_lock);
+    int ended = shows_left == 0;
+
+    (void)arg;
+    spin_unlock_irqrestore(&table_lock, flags);
+    return ended;
+}
+
+/** As Linux's __kernfs_remove, which takes every entry off its tree and waits
+ * in kernfs_drain for the calls under way. This one waits for those of every
+ * removed entry: another removal, of a directory above, may have taken this
+ * entry's files away and be waiting for them itself. */
 void sysfs_remove(int handle)
 {
+    struct sysfs_node *gone = NULL, *n;
+    uint32_t flags;
+
     vfs_seq_begin_as(WALK_TABLES);
-    remove_tree(handle);
+    flags = spin_lock_irqsave(&table_lock);
+    n = node_of(handle);
+    if (n && n->kind != SYSFS_NODE_ANCHOR) {
+        unlink_tree(handle & SLOT_MASK, &gone);
+    }
+    spin_unlock_irqrestore(&table_lock, flags);
     vfs_seq_end_as(WALK_TABLES);
+    while ((n = gone) != NULL) {
+        gone = n->gone;
+        kfree(n);
+    }
+    if (!shows_ended(NULL)) {
+        (void)wq_wait_event_nointr(&show_wq, shows_ended, NULL);
+    }
 }
 
-void sysfs_anchor_release(int node, int key)
+/** Whether a link leads to the entry `h`. */
+static int linked_to(int h)
 {
-    int h = sysfs_anchor_find(node, key), slot, own;
-    int *at = anchor_head(node, key);
-
-    if (h <= 0) {
-        return;
-    }
-    own = h & SLOT_MASK;
-    if (nodes[own]->first >= 0) {
-        return;
-    }
-    for (slot = 0; slot < slots; slot++) {
-        if (nodes[slot] && nodes[slot]->kind == SYSFS_NODE_LINK && nodes[slot]->target == h) {
-            return;
-        }
-    }
-    vfs_seq_begin_as(WALK_TABLES);
-    if (*at == own + 1) {
-        *at = nodes[own]->next + 1;
-    } else {
-        for (slot = *at - 1; nodes[slot]->next != own; slot = nodes[slot]->next) {
-        }
-        nodes[slot]->next = nodes[own]->next;
-    }
-    drop_slot(own);
-    vfs_seq_end_as(WALK_TABLES);
-}
-
-int sysfs_node_kind(int handle)
-{
-    struct sysfs_node *n = node_of(handle);
-
-    return n ? n->kind : 0;
-}
-
-int sysfs_node_child(int dir, const char *name, int len)
-{
-    struct sysfs_node *d = node_of(dir);
     int slot;
 
-    if (!is_dir(d) || len <= 0 || len >= SYSFS_NAME_MAX) {
-        return 0;
-    }
-    for (slot = d->first; slot >= 0; slot = nodes[slot]->next) {
-        if (named(nodes[slot], name, len)) {
-            return handle_of(slot);
+    for (slot = 0; slot < slots; slot++) {
+        if (nodes[slot] && nodes[slot]->kind == SYSFS_NODE_LINK && nodes[slot]->target == h) {
+            return 1;
         }
     }
     return 0;
 }
 
+void sysfs_anchor_release(int node, int key)
+{
+    int *at = anchor_head(node, key), h, slot, own;
+    struct sysfs_node *n = NULL;
+    uint32_t flags;
+
+    vfs_seq_begin_as(WALK_TABLES);
+    flags = spin_lock_irqsave(&table_lock);
+    h = anchor_find(node, key);
+    own = h & SLOT_MASK;
+    if (h > 0 && nodes[own]->first < 0 && !linked_to(h)) {
+        n = nodes[own];
+        if (*at == own + 1) {
+            *at = n->next + 1;
+        } else {
+            for (slot = *at - 1; nodes[slot]->next != own; slot = nodes[slot]->next) {
+            }
+            nodes[slot]->next = n->next;
+        }
+        drop_slot(own);
+    }
+    spin_unlock_irqrestore(&table_lock, flags);
+    vfs_seq_end_as(WALK_TABLES);
+    kfree(n);
+}
+
+/** The entry `handle` in `*out`, a copy, or zeros for one that is gone: 1, or
+ * 0. Its pointers to other entries and `active` mean nothing there. */
+static int node_copy(int handle, struct sysfs_node *out)
+{
+    uint32_t flags = spin_lock_irqsave(&table_lock);
+    const struct sysfs_node *n = node_of(handle);
+
+    if (n) {
+        *out = *n;
+    }
+    spin_unlock_irqrestore(&table_lock, flags);
+    if (!n) {
+        k_memset(out, 0, sizeof(*out));
+    }
+    return n != NULL;
+}
+
+int sysfs_node_kind(int handle)
+{
+    struct sysfs_node n;
+
+    (void)node_copy(handle, &n);
+    return n.kind;
+}
+
+int sysfs_node_child(int dir, const char *name, int len)
+{
+    uint32_t flags;
+    struct sysfs_node *d;
+    int slot = -1, h;
+
+    if (len <= 0 || len >= SYSFS_NAME_MAX) {
+        return 0;
+    }
+    flags = spin_lock_irqsave(&table_lock);
+    d = node_of(dir);
+    if (is_dir(d)) {
+        slot = child_slot(d, name, len);
+    }
+    h = slot >= 0 ? handle_of(slot) : 0;
+    spin_unlock_irqrestore(&table_lock, flags);
+    return h;
+}
+
 int sysfs_node_count(int dir)
 {
-    struct sysfs_node *d = node_of(dir);
+    struct sysfs_node n;
 
-    return is_dir(d) ? d->count : 0;
+    (void)node_copy(dir, &n);
+    return n.count;
 }
 
 int sysfs_node_nth(int dir, int n)
 {
-    struct sysfs_node *d = node_of(dir);
-    int slot;
+    uint32_t flags;
+    struct sysfs_node *d;
+    int slot = -1, h;
 
-    if (!is_dir(d) || n < 0) {
+    if (n < 0) {
         return 0;
     }
-    for (slot = d->first; slot >= 0 && n > 0; slot = nodes[slot]->next) {
-        n--;
+    flags = spin_lock_irqsave(&table_lock);
+    d = node_of(dir);
+    if (is_dir(d)) {
+        for (slot = d->first; slot >= 0 && n > 0; slot = nodes[slot]->next) {
+            n--;
+        }
     }
-    return slot >= 0 ? handle_of(slot) : 0;
+    h = slot >= 0 ? handle_of(slot) : 0;
+    spin_unlock_irqrestore(&table_lock, flags);
+    return h;
 }
 
-const char *sysfs_node_name(int handle)
+void sysfs_node_name(int handle, char out[SYSFS_NAME_MAX])
 {
-    struct sysfs_node *n = node_of(handle);
+    struct sysfs_node n;
 
-    return n ? n->name : "";
+    (void)node_copy(handle, &n);
+    k_memcpy(out, n.name, SYSFS_NAME_MAX);
 }
 
 int sysfs_node_parent(int handle)
 {
+    uint32_t flags = spin_lock_irqsave(&table_lock);
     struct sysfs_node *n = node_of(handle);
+    int h = n && n->parent >= 0 ? handle_of(n->parent) : 0;
 
-    return n && n->parent >= 0 ? handle_of(n->parent) : 0;
+    spin_unlock_irqrestore(&table_lock, flags);
+    return h;
 }
 
 void sysfs_node_anchor(int handle, int *node, int *key)
 {
-    struct sysfs_node *n = node_of(handle);
-    int anchor = n && n->kind == SYSFS_NODE_ANCHOR;
+    struct sysfs_node n;
+    int anchor;
 
-    *node = anchor ? n->node : -1;
-    *key = anchor ? n->key : 0;
+    (void)node_copy(handle, &n);
+    anchor = n.kind == SYSFS_NODE_ANCHOR;
+    *node = anchor ? n.node : -1;
+    *key = anchor ? n.key : 0;
 }
 
 int sysfs_node_target(int handle)
 {
-    struct sysfs_node *n = node_of(handle);
+    struct sysfs_node n;
 
-    return n && n->kind == SYSFS_NODE_LINK ? n->target : 0;
+    (void)node_copy(handle, &n);
+    return n.target;
 }
 
 uint32_t sysfs_node_mode(int handle)
 {
-    struct sysfs_node *n = node_of(handle);
+    struct sysfs_node n;
 
-    return n && n->kind == SYSFS_NODE_ATTR ? n->mode : 0;
+    (void)node_copy(handle, &n);
+    return n.mode & 0777u;
 }
 
 int sysfs_node_readable(int handle)
 {
-    struct sysfs_node *n = node_of(handle);
+    struct sysfs_node n;
 
-    return n && n->kind == SYSFS_NODE_ATTR && n->show && (n->mode & 0444u);
+    (void)node_copy(handle, &n);
+    return n.show && (n.mode & 0444u);
 }
 
 int sysfs_node_writable(int handle)
 {
-    struct sysfs_node *n = node_of(handle);
+    struct sysfs_node n;
 
-    return n && n->kind == SYSFS_NODE_ATTR && (n->store || n->uevent) && (n->mode & 0222u);
+    (void)node_copy(handle, &n);
+    return (n.store || n.uevent) && (n.mode & 0222u);
+}
+
+/** Begin a call of the `show` of `handle`, copied to `*n` with its entry:
+ * the entry, which a removal waits for until `show_end`, or NULL for one that
+ * is gone or whose `show` runs under the big lock, which keeps every removal
+ * away until it sleeps. */
+static struct sysfs_node *show_begin(int handle, struct sysfs_node *n)
+{
+    uint32_t flags = spin_lock_irqsave(&table_lock);
+    struct sysfs_node *live = node_of(handle);
+
+    if (live) {
+        *n = *live;
+    } else {
+        k_memset(n, 0, sizeof(*n));
+    }
+    if (live && live->show && (live->mode & SYSFS_SHOW_FREE)) {
+        live->active++;
+    } else {
+        live = NULL;
+    }
+    spin_unlock_irqrestore(&table_lock, flags);
+    return live;
+}
+
+/** End the call `show_begin` began on `live`: the last on a removed entry
+ * frees it and wakes the removals. */
+static void show_end(struct sysfs_node *live)
+{
+    uint32_t flags = spin_lock_irqsave(&table_lock);
+    int last = --live->active == 0 && live->parent < 0;
+
+    if (last) {
+        shows_left--;
+    }
+    spin_unlock_irqrestore(&table_lock, flags);
+    if (last) {
+        wq_wake(&show_wq, WQ_DATA);
+        kfree(live);
+    }
 }
 
 int32_t sysfs_node_show(int handle, char *buf, uint32_t cap)
 {
-    struct sysfs_node *n = node_of(handle);
+    struct sysfs_node n, *live;
+    int32_t rc;
+    int big;
 
-    if (!n || n->kind != SYSFS_NODE_ATTR) {
-        return -ENOENT;
+    (void)node_copy(handle, &n);
+    big = n.show && !(n.mode & SYSFS_SHOW_FREE) && !bkl_held();
+    if (big) {
+        bkl_enter();
     }
-    return n->show ? n->show(n->obj, n->arg, buf, cap) : -EACCES;
+    live = show_begin(handle, &n);
+    rc = n.kind != SYSFS_NODE_ATTR ? -ENOENT : n.show ? n.show(n.obj, n.arg, buf, cap) : -EACCES;
+    if (live) {
+        show_end(live);
+    }
+    if (big) {
+        bkl_exit();
+    }
+    return rc;
 }
 
 int32_t sysfs_node_store(int handle, const char *buf, uint32_t len)
 {
-    struct sysfs_node *n = node_of(handle);
+    struct sysfs_node n;
 
-    if (!n || n->kind != SYSFS_NODE_ATTR) {
+    if (!node_copy(handle, &n) || n.kind != SYSFS_NODE_ATTR) {
         return -ENOENT;
     }
-    if (n->uevent) {
-        return sysfs_uevent_write(handle_of(n->parent), buf, len);
+    if (n.uevent) {
+        return sysfs_uevent_write(sysfs_node_parent(handle), buf, len);
     }
-    return n->store ? n->store(n->obj, n->arg, buf, len) : -EACCES;
+    return n.store ? n.store(n.obj, n.arg, buf, len) : -EACCES;
 }
 
+/** The names are put at the end of `out` from the last back, under one hold
+ * of the lock, and moved behind the anchor's path once that is written, which
+ * is made outside it. */
 void sysfs_node_path(int handle, char *out, int cap)
 {
-    struct sysfs_node *n = node_of(handle);
-    const char *names[16];
-    int depth = 0, pos, slot;
-    uint32_t len;
+    uint32_t flags, len;
+    const struct sysfs_node *n;
+    int at = cap - 1, node = -1, key = 0, pos;
 
     if (cap <= 0) {
         return;
     }
-    while (n && n->kind != SYSFS_NODE_ANCHOR && depth < 16) {
-        names[depth++] = n->name;
-        slot = n->parent;
-        n = slot >= 0 ? nodes[slot] : NULL;
+    out[at] = '\0';
+    flags = spin_lock_irqsave(&table_lock);
+    for (n = node_of(handle); n && n->kind != SYSFS_NODE_ANCHOR; n = nodes[n->parent]) {
+        len = (uint32_t)k_strlen(n->name);
+        if ((int)len + 1 > at) {
+            n = NULL;
+            break;
+        }
+        at -= (int)len;
+        k_memcpy(out + at, n->name, len);
+        out[--at] = '/';
     }
-    if (!n || n->kind != SYSFS_NODE_ANCHOR) {
+    if (n) {
+        node = n->node;
+        key = n->key;
+    }
+    spin_unlock_irqrestore(&table_lock, flags);
+    if (node < 0 || at == 0) {
         k_strncpy(out, "/sys", (uint32_t)cap - 1);
         out[cap - 1] = '\0';
         return;
     }
-    synth_sys_path(n->node, n->key, out, cap);
-    pos = (int)k_strlen(out);
-    while (depth > 0) {
-        const char *s = names[--depth];
-
-        len = (uint32_t)k_strlen(s);
-        if (pos + 1 + (int)len >= cap) {
-            break;
-        }
-        out[pos++] = '/';
-        k_memcpy(out + pos, s, len);
-        pos += (int)len;
+    if (at == cap - 1) {
+        synth_sys_path(node, key, out, cap);
+        return;
     }
-    out[pos] = '\0';
+    synth_sys_path(node, key, out, at);
+    pos = (int)k_strlen(out);
+    while (at < cap) {
+        out[pos++] = out[at++];
+    }
 }
 
 int sysfs_link_text(int handle, char *out, int cap)
 {
     char from[256], to[256];
     int f = 0, t = 0, common = 0, n = 0, i, last = 0;
-    struct sysfs_node *link = node_of(handle);
+    int target = sysfs_node_target(handle), kind = sysfs_node_kind(target);
 
-    if (!link || link->kind != SYSFS_NODE_LINK || !is_dir(node_of(link->target))) {
+    if (kind != SYSFS_NODE_DIR && kind != SYSFS_NODE_ANCHOR) {
         return -ENOENT;
     }
-    sysfs_node_path(handle_of(link->parent), from, (int)sizeof(from));
-    sysfs_node_path(link->target, to, (int)sizeof(to));
+    sysfs_node_path(sysfs_node_parent(handle), from, (int)sizeof(from));
+    sysfs_node_path(target, to, (int)sizeof(to));
     /* The longest run of whole components the two paths share. */
     while (from[f] != '\0' && from[f] == to[t]) {
         f++;
@@ -623,27 +840,32 @@ int sysfs_link_text(int handle, char *out, int cap)
 
 int sysfs_pci_virtual_add(int key, const struct sysfs_pci_ident *id)
 {
-    int i, free = -1;
+    uint32_t flags = spin_lock_irqsave(&table_lock);
+    int i, free = -1, rc = 0;
 
     for (i = 0; i < SYSFS_PCI_VIRTUAL_MAX; i++) {
         if (pci_virtuals[i].used && pci_virtuals[i].key == key) {
-            return -EEXIST;
+            rc = -EEXIST;
         }
         if (!pci_virtuals[i].used && free < 0) {
             free = i;
         }
     }
-    if (free < 0) {
-        return -ENOSPC;
+    if (rc == 0 && free < 0) {
+        rc = -ENOSPC;
     }
-    pci_virtuals[free].used = 1;
-    pci_virtuals[free].key = key;
-    pci_virtuals[free].id = *id;
-    return 0;
+    if (rc == 0) {
+        pci_virtuals[free].used = 1;
+        pci_virtuals[free].key = key;
+        pci_virtuals[free].id = *id;
+    }
+    spin_unlock_irqrestore(&table_lock, flags);
+    return rc;
 }
 
 void sysfs_pci_virtual_remove(int key)
 {
+    uint32_t flags = spin_lock_irqsave(&table_lock);
     int i;
 
     for (i = 0; i < SYSFS_PCI_VIRTUAL_MAX; i++) {
@@ -651,36 +873,43 @@ void sysfs_pci_virtual_remove(int key)
             pci_virtuals[i].used = 0;
         }
     }
+    spin_unlock_irqrestore(&table_lock, flags);
 }
 
 int sysfs_pci_virtual(int key, struct sysfs_pci_ident *id)
 {
-    int i;
+    uint32_t flags = spin_lock_irqsave(&table_lock);
+    int i, found = 0;
 
-    for (i = 0; i < SYSFS_PCI_VIRTUAL_MAX; i++) {
+    for (i = 0; i < SYSFS_PCI_VIRTUAL_MAX && !found; i++) {
         if (pci_virtuals[i].used && pci_virtuals[i].key == key) {
             if (id) {
                 *id = pci_virtuals[i].id;
             }
-            return 1;
+            found = 1;
         }
     }
-    return 0;
+    spin_unlock_irqrestore(&table_lock, flags);
+    return found;
 }
 
 int sysfs_pci_virtual_nth(int n)
 {
-    int i;
+    uint32_t flags = spin_lock_irqsave(&table_lock);
+    int i, key = -1;
 
     for (i = 0; i < SYSFS_PCI_VIRTUAL_MAX; i++) {
         if (pci_virtuals[i].used && n-- == 0) {
-            return pci_virtuals[i].key;
+            key = pci_virtuals[i].key;
+            break;
         }
     }
-    return -1;
+    spin_unlock_irqrestore(&table_lock, flags);
+    return key;
 }
 
-/** The slot of `key` among the functions shown bound, or -1. */
+/** The slot of `key` among the functions shown bound, or -1, under
+ * `table_lock` or, for a change, the big lock. */
 static int pci_bound_find(int key)
 {
     int i;
@@ -759,6 +988,19 @@ void sysfs_module_params_undo(int made, const int *added, int n)
     }
 }
 
+/** Fill the slot `i` of the functions shown bound, or free it with a NULL
+ * `driver`. */
+static void pci_bound_set(int i, const char *driver, int key, int link, int back)
+{
+    uint32_t flags = spin_lock_irqsave(&table_lock);
+
+    pci_bounds[i].driver = driver;
+    pci_bounds[i].key = key;
+    pci_bounds[i].link = link;
+    pci_bounds[i].back = back;
+    spin_unlock_irqrestore(&table_lock, flags);
+}
+
 int sysfs_pci_bind(int key, const char *driver)
 {
     char name[SYSFS_NAME_MAX];
@@ -766,11 +1008,6 @@ int sysfs_pci_bind(int key, const char *driver)
 
     if (i >= 0) {
         return name_same(pci_bounds[i].driver, driver) ? 0 : -EBUSY;
-    }
-    for (i = 0; i < SYSFS_PCI_BOUND_MAX && pci_bounds[i].driver; i++) {
-    }
-    if (i == SYSFS_PCI_BOUND_MAX) {
-        return -ENOSPC;
     }
     dev = sysfs_anchor(SYSFS_PCI_DEVICE, key);
     if (dev < 0) {
@@ -793,29 +1030,38 @@ int sysfs_pci_bind(int key, const char *driver)
         sysfs_remove(link);
         return back;
     }
-    pci_bounds[i].driver = driver;
-    pci_bounds[i].key = key;
-    pci_bounds[i].link = link;
-    pci_bounds[i].back = back;
+    for (i = 0; i < SYSFS_PCI_BOUND_MAX && pci_bounds[i].driver; i++) {
+    }
+    if (i == SYSFS_PCI_BOUND_MAX) {
+        sysfs_remove(link);
+        sysfs_remove(back);
+        return -ENOSPC;
+    }
+    pci_bound_set(i, driver, key, link, back);
     return 0;
 }
 
 void sysfs_pci_unbind(int key)
 {
-    int i = pci_bound_find(key);
+    int i = pci_bound_find(key), link, back;
 
     if (i >= 0) {
-        sysfs_remove(pci_bounds[i].link);
-        sysfs_remove(pci_bounds[i].back);
-        pci_bounds[i].driver = NULL;
+        link = pci_bounds[i].link;
+        back = pci_bounds[i].back;
+        pci_bound_set(i, NULL, 0, 0, 0);
+        sysfs_remove(link);
+        sysfs_remove(back);
     }
 }
 
 const char *sysfs_pci_driver(int key)
 {
+    uint32_t flags = spin_lock_irqsave(&table_lock);
     int i = pci_bound_find(key);
+    const char *driver = i >= 0 ? pci_bounds[i].driver : NULL;
 
-    return i >= 0 ? pci_bounds[i].driver : NULL;
+    spin_unlock_irqrestore(&table_lock, flags);
+    return driver;
 }
 
 /* A uevent being built: its bytes and their count, the most it may hold,
@@ -932,7 +1178,7 @@ int32_t sysfs_uevent(int dir, const char *action, const char *env)
     int sub, attr, n, i;
     int32_t got, rc;
 
-    if (!is_dir(node_of(dir))) {
+    if (sysfs_node_kind(dir) != SYSFS_NODE_DIR && sysfs_node_kind(dir) != SYSFS_NODE_ANCHOR) {
         return -ENOENT;
     }
     vars = kmalloc(UEVENT_MAX);

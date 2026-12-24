@@ -305,7 +305,8 @@ static void name_of(char *out, uint32_t cap, const char *prefix, uint32_t n)
     out[len] = '\0';
 }
 
-static const struct sysfs_attr node_dev_attr = {"dev", 0444u, show_node_dev, NULL};
+static const struct sysfs_attr node_dev_attr = {"dev", 0444u | SYSFS_SHOW_FREE, show_node_dev,
+                                                NULL};
 
 /** Add the node `which` of `dev` below the device's `drm` directory, with
  * its attributes and links, its link in /sys/class/drm and in /sys/dev/char:
@@ -451,12 +452,12 @@ int32_t drm_sysfs_register(struct drm_device *dev)
 int32_t drm_sysfs_connector_add(struct drm_connector *connector)
 {
     static const struct sysfs_attr attrs[] = {
-        {"status", 0644u, show_connector, store_connector_status},
-        {"enabled", 0444u, show_connector, NULL},
-        {"dpms", 0444u, show_connector, NULL},
-        {"modes", 0444u, show_connector, NULL},
-        {"edid", 0444u, show_connector, NULL},
-        {"connector_id", 0444u, show_connector, NULL}};
+        {"status", 0644u | SYSFS_SHOW_FREE, show_connector, store_connector_status},
+        {"enabled", 0444u | SYSFS_SHOW_FREE, show_connector, NULL},
+        {"dpms", 0444u | SYSFS_SHOW_FREE, show_connector, NULL},
+        {"modes", 0444u | SYSFS_SHOW_FREE, show_connector, NULL},
+        {"edid", 0444u | SYSFS_SHOW_FREE, show_connector, NULL},
+        {"connector_id", 0444u | SYSFS_SHOW_FREE, show_connector, NULL}};
     struct drm_sysfs_dev *sd = connector ? sysdev_of(connector->dev) : NULL;
     char name[SYSFS_NAME_MAX];
     uint32_t i, at = connector ? connector->index : DRM_MAX_CONNECTORS;
