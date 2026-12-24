@@ -148,7 +148,7 @@ endif
 
 $(HOST_VFS_PREFIX)/vfs_unmount-sources/unmount.inc: rach2/sys/fs/vfs.c $(HOST_EXTRACT)
 	@mkdir -p $(@D)
-	$(HOST_EXTRACT) $@ -f rach2/sys/fs/vfs.c streq log_path vfs_mount_gone mount_permanent mount_state_set mount_visit_own vfs_leave_own mount_worked 'struct drain_wait' drained mount_remove unmount_abandoned unmount_target unmount_below_gone unmount_found detached_free reap_pass vfs_reap_detached 'struct umount_walk' umount_walk_begin umount_walk_drop umount_walk_end umount_walk umount_force volume_note mount_going volume_last volume_going unmount_over volume_wait volume_settle vfs_do_umount unmount_bind unmount_write unmount_hide unmount_shut unmount_drained unmount_whole unmount_mount
+	$(HOST_EXTRACT) $@ -f rach2/sys/fs/vfs.c streq log_path vfs_mount_gone mount_permanent mount_state_set 'struct drain_wait' drained mount_remove unmount_abandoned unmount_target unmount_below_gone unmount_found mount_loose mount_kept detached_free reap_pass vfs_reap_detached 'struct umount_walk' umount_walk_begin umount_walk_drop umount_walk_end umount_walk umount_force volume_note mount_last volume_last volume_going unmount_over volume_settle vfs_do_umount unmount_bind unmount_write unmount_hide unmount_shut unmount_drained mounts_off places_put unmount_whole unmount_mount
 
 $(HOST_VFS_PREFIX)/vfs_unmount: tests/system/fixtures/vfs_unmount.c $(HOST_VFS_PREFIX)/vfs_unmount-sources/unmount.inc $(HOST_EXTRACT) rach2/sys/fs/vfs.c $(HOST_KERNEL_FIXTURE_INPUTS)
 	@mkdir -p $(HOST_VFS_PREFIX)/vfs_unmount-sources

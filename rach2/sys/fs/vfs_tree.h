@@ -180,6 +180,12 @@ struct vfs_mount *vfs_copies_shut(const struct vfs_mount *m);
  * goes through has taken them from view by then. */
 void vfs_copies_open(void);
 
+/** Have the mounts that a pivot_root hid keep the mounts they are on no longer
+ * (`loose`) where no namespace sees the file system of those any more. Until
+ * then a `..` from an open file of one climbs through them, as on Linux, where
+ * the pivot moves the mounts themselves. */
+void vfs_hidden_loosen(void);
+
 /** Mark `m` as going, for `vfs_umount_take`. */
 void vfs_umount_mark(struct vfs_mount *m);
 

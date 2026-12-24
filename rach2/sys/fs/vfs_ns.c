@@ -395,9 +395,10 @@ void vfs_mntns_joined(process_t *p)
  * fs/namespace.c): its mounts leave their peer groups, so that nothing is
  * passed on from them, and the id is taken from every mount, which a namespace
  * made later takes afresh. Those that it alone saw are detached then, and the
- * reaper unmounts each once it is free, a child before its parent
- * (`vfs_reap_detached`). A namespace no mount is seen by, as a detached tree's
- * is once move_mount(2) has taken the tree, ends after one look at the table.
+ * reaper unmounts each once it is free (`vfs_reap_detached`); none of them
+ * keeps the one it is on (`loose`). A namespace no mount is seen by, as a
+ * detached tree's is once move_mount(2) has taken the tree, ends after one look
+ * at the table.
  */
 void vfs_mntns_gone(uint32_t id)
 {
@@ -414,9 +415,11 @@ void vfs_mntns_gone(uint32_t id)
             had = 1;
             vfs_mount_leave(m, 0);
             (void)seen_change(m, VFS_NO_VIEW, id);
+            m->loose = vfs_mount_unseen(m);
         }
     }
     if (had) {
+        vfs_hidden_loosen();
         vfs_seq_end();
     }
     vfs_tree_unlock();
