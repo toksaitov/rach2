@@ -11,6 +11,7 @@
 #include "../lib/kctypes.h"
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
+#include "../lib/spinlock.h"
 #include "../proc/smp.h"
 
 #ifndef RACH2_HOSTTEST
@@ -108,7 +109,10 @@ static const struct psy_layout bix_layout = {20, 1, 2, 3, 5, 8, 16, 17, 18, 19};
 #define QUIRK_DEGRADED 0x2 /* the charge passes a full charge worn below the design */
 
 /* A battery's slot. Its files are there while a battery is in it and its
- * firmware has answered _BIF or _BIX and _BST. */
+ * firmware has answered _BIF or _BIX and _BST. kacpid alone changes a slot
+ * once the boot has made it, but for the figures of _BST, which a read of a
+ * file brings up to date too: the figures, from `present` to `st`, are read
+ * and changed under `figures_lock`, and the rest is kacpid's. */
 struct psy_battery {
     void *handle;     /* the device's ACPI_HANDLE */
     char name[8];     /* the power supply's, as Linux names it */
@@ -195,6 +199,10 @@ static struct psy_adapter adapters[PSY_ADAPTERS];
 static int nbatteries, nadapters;
 static struct sysfs_attr battery_attrs[2][BA_COUNT], adapter_attrs[AA_COUNT];
 static int class_dir; /* /sys/class/power_supply */
+
+/* Over the figures of every battery, for as long as a copy of them takes: a
+ * method is evaluated without it. */
+static struct spinlock figures_lock = SPINLOCK_INIT_NAMED("psy_figures_lock");
 
 /* ---- the decoding ---- */
 
@@ -693,16 +701,31 @@ static int take_state(void *arg, const struct psy_elem *e, uint32_t n)
     return psy_decode_state(e, n, a->unit, a->out);
 }
 
+/** Copy `b`, its figures of one moment, to `*out`. */
+static void battery_copy(const struct psy_battery *b, struct psy_battery *out)
+{
+    uint32_t flags = spin_lock_irqsave(&figures_lock);
+
+    *out = *b;
+    spin_unlock_irqrestore(&figures_lock, flags);
+}
+
 /** Read whether a battery is in `b`'s slot, by _STA's bit 4; a slot with
  * no _STA has none, as Linux takes its default status. 0, or -ENODEV. */
 static int battery_sta(struct psy_battery *b)
 {
     uint64_t sta = STA_DEFAULT;
+    uint32_t flags;
 
     if (ops->has(b->handle, "_STA") && ops->eval(b->handle, "_STA", take_int, &sta) != 0) {
         return -ENODEV;
     }
+    flags = spin_lock_irqsave(&figures_lock);
     b->present = (sta & STA_BATTERY) != 0;
+    if (!b->present) {
+        b->have_info = b->have_state = 0;
+    }
+    spin_unlock_irqrestore(&figures_lock, flags);
     return 0;
 }
 
@@ -713,6 +736,7 @@ static int battery_info(struct psy_battery *b)
 {
     struct psy_info in;
     struct info_arg a;
+    uint32_t flags;
     int bix, rc = -ENODEV;
 
     a.out = &in;
@@ -723,12 +747,14 @@ static int battery_info(struct psy_battery *b)
     if (rc != 0) {
         return rc;
     }
+    flags = spin_lock_irqsave(&figures_lock);
     b->info = in;
     if (b->quirks & QUIRK_PERCENT) {
         b->info.full = b->info.design;
     }
     b->have_info = 1;
     psy_quirks(b);
+    spin_unlock_irqrestore(&figures_lock, flags);
     return 0;
 }
 
@@ -738,14 +764,18 @@ static int battery_state(struct psy_battery *b)
 {
     struct psy_state s;
     struct state_arg a;
+    uint32_t flags;
     int rc;
 
     a.out = &s;
+    flags = spin_lock_irqsave(&figures_lock);
     a.unit = b->info.unit;
+    spin_unlock_irqrestore(&figures_lock, flags);
     rc = ops->eval(b->handle, "_BST", take_state, &a);
     if (rc != 0) {
         return rc;
     }
+    flags = spin_lock_irqsave(&figures_lock);
     if ((b->quirks & QUIRK_PERCENT) && s.now <= 100) {
         s.now = mul_div(s.now, b->info.full, 100);
     }
@@ -753,6 +783,7 @@ static int battery_state(struct psy_battery *b)
     b->have_state = 1;
     b->read_at = tick_count();
     psy_quirks(b);
+    spin_unlock_irqrestore(&figures_lock, flags);
     return 0;
 }
 
@@ -837,16 +868,19 @@ static int supply_make(const char *hid, int index, const char *name, int *dir, i
 }
 
 /** Take a power supply's files away after its uevent "remove", as Linux's
- * power_supply_unregister. */
+ * power_supply_unregister. Its files and their uevents are sysfs's, which the
+ * big lock guards, here and in the functions below. */
 static void supply_unmake(int *dir, int *link)
 {
     if (*dir <= 0) {
         return;
     }
+    bkl_enter();
     (void)sysfs_uevent(*dir, "remove", NULL);
     sysfs_remove(*link);
     sysfs_remove(*dir);
     *dir = *link = 0;
+    bkl_exit();
 }
 
 static int32_t battery_uevent(void *obj, int arg, char *buf, uint32_t cap);
@@ -855,9 +889,32 @@ static int32_t adapter_uevent(void *obj, int arg, char *buf, uint32_t cap);
 /** Note what `b`'s next uevent is weighed against, and send it. */
 static void battery_send(struct psy_battery *b, const char *action)
 {
-    b->said_status = psy_status(&b->info, &b->st, psy_supplied());
-    b->said_capacity = psy_capacity(&b->info, &b->st);
+    struct psy_battery now;
+
+    battery_copy(b, &now);
+    b->said_status = psy_status(&now.info, &now.st, psy_supplied());
+    b->said_capacity = psy_capacity(&now.info, &now.st);
+    bkl_enter();
     (void)sysfs_uevent(b->dir, action, NULL);
+    bkl_exit();
+}
+
+/** Send `a`'s uevent "change". */
+static void adapter_send(const struct psy_adapter *a)
+{
+    bkl_enter();
+    (void)sysfs_uevent(a->dir, "change", NULL);
+    bkl_exit();
+}
+
+/** Whether `b`'s status or capacity moved since its last uevent. */
+static int battery_moved(const struct psy_battery *b)
+{
+    struct psy_battery now;
+
+    battery_copy(b, &now);
+    return !same_word(b->said_status, psy_status(&now.info, &now.st, psy_supplied()), 0) ||
+           b->said_capacity != psy_capacity(&now.info, &now.st);
 }
 
 /** Make `b`'s files, in the names of its unit and without the capacities
@@ -865,8 +922,13 @@ static void battery_send(struct psy_battery *b, const char *action)
  * of each battery since the refresh tries again. */
 static int battery_make(struct psy_battery *b)
 {
-    int unit = b->info.unit == 1, broken = battery_broken(b), attr, h;
+    int unit, broken, attr, h;
+    struct psy_battery now;
 
+    battery_copy(b, &now);
+    unit = now.info.unit == 1;
+    broken = battery_broken(&now);
+    bkl_enter();
     h = supply_make("PNP0C0A", b->index, b->name, &b->dir, &b->link);
     if (h >= 0) {
         h = sysfs_add_uevent(b->dir, battery_uevent, b, 0);
@@ -886,11 +948,13 @@ static int battery_make(struct psy_battery *b)
             klog(KLOG_WARN, "acpi", "battery: %s: refused: its files: %d", b->name, h);
         }
         b->refused = 1;
+        bkl_exit();
         return h;
     }
     b->shown_unit = unit;
     b->shown_broken = broken;
     battery_send(b, "add");
+    bkl_exit();
     return 0;
 }
 
@@ -903,6 +967,7 @@ static int battery_make(struct psy_battery *b)
  */
 static int battery_update(struct psy_battery *b, int info)
 {
+    struct psy_battery now;
     int rc;
 
     if ((rc = battery_sta(b)) != 0) {
@@ -910,7 +975,6 @@ static int battery_update(struct psy_battery *b, int info)
     }
     if (!b->present) {
         supply_unmake(&b->dir, &b->link);
-        b->have_info = b->have_state = 0;
         return 0;
     }
     if ((!b->have_info || info) && (rc = battery_info(b)) != 0) {
@@ -919,8 +983,9 @@ static int battery_update(struct psy_battery *b, int info)
     if ((rc = battery_state(b)) != 0) {
         return rc;
     }
+    battery_copy(b, &now);
     if (b->dir > 0 &&
-        (b->shown_unit != (b->info.unit == 1) || b->shown_broken != battery_broken(b))) {
+        (b->shown_unit != (now.info.unit == 1) || b->shown_broken != battery_broken(&now))) {
         supply_unmake(&b->dir, &b->link);
     }
     return b->dir > 0 ? 0 : battery_make(b);
@@ -931,6 +996,7 @@ static void adapter_make(struct psy_adapter *a)
 {
     int attr, h;
 
+    bkl_enter();
     h = supply_make("ACPI0003", a->index, a->name, &a->dir, &a->link);
     if (h >= 0) {
         h = sysfs_add_uevent(a->dir, adapter_uevent, a, 0);
@@ -945,9 +1011,10 @@ static void adapter_make(struct psy_adapter *a)
         }
         a->dir = a->link = 0;
         klog(KLOG_WARN, "acpi", "ac: %s: refused: its files: %d", a->name, h);
-        return;
+    } else {
+        (void)sysfs_uevent(a->dir, "add", NULL);
     }
-    (void)sysfs_uevent(a->dir, "add", NULL);
+    bkl_exit();
 }
 
 /* ---- what sysfs reads ---- */
@@ -961,20 +1028,22 @@ static void adapter_make(struct psy_adapter *a)
  */
 static int32_t battery_show(void *obj, int arg, char *buf, uint32_t cap)
 {
-    struct psy_battery *b = (struct psy_battery *)obj;
+    struct psy_battery *b = (struct psy_battery *)obj, now;
     struct psy_text t;
 
-    if (!b->present) {
-        if (arg != BA_PRESENT) {
-            return -ENODEV;
-        }
-    } else if (!b->have_state || tick_count() - b->read_at >= MS_TO_TICKS(PSY_CACHE_MS)) {
+    battery_copy(b, &now);
+    if (now.present &&
+        (!now.have_state || tick_count() - now.read_at >= MS_TO_TICKS(PSY_CACHE_MS))) {
         (void)battery_state(b);
+        battery_copy(b, &now);
+    }
+    if (!now.present && arg != BA_PRESENT) {
+        return -ENODEV;
     }
     t.buf = buf;
     t.cap = cap;
     t.len = 0;
-    if (battery_value(b, arg, &t) < 0) {
+    if (battery_value(&now, arg, &t) < 0) {
         return -ENODEV;
     }
     put_char(&t, '\n');
@@ -985,15 +1054,15 @@ static int32_t battery_show(void *obj, int arg, char *buf, uint32_t cap)
  * for the firmware; they change under the big lock. */
 static int32_t battery_uevent(void *obj, int arg, char *buf, uint32_t cap)
 {
+    struct psy_battery now;
     struct psy_text t;
 
     (void)arg;
+    battery_copy((const struct psy_battery *)obj, &now);
     t.buf = buf;
     t.cap = cap;
     t.len = 0;
-    bkl_enter();
-    battery_vars((const struct psy_battery *)obj, &t);
-    bkl_exit();
+    battery_vars(&now, &t);
     return (int32_t)t.len;
 }
 
@@ -1040,7 +1109,7 @@ static void adapter_refresh(struct psy_adapter *a)
     int was = a->online;
 
     if (adapter_read(a) == 0 && a->online != was && a->dir > 0) {
-        (void)sysfs_uevent(a->dir, "change", NULL);
+        adapter_send(a);
     }
 }
 
@@ -1050,7 +1119,7 @@ static void adapter_notify(struct psy_adapter *a)
 {
     (void)adapter_read(a);
     if (a->dir > 0) {
-        (void)sysfs_uevent(a->dir, "change", NULL);
+        adapter_send(a);
     }
 }
 
@@ -1093,9 +1162,7 @@ static void psy_refresh(void)
         b = &batteries[n];
         had = b->dir > 0;
         (void)battery_update(b, 0);
-        if (had && b->dir > 0 &&
-            (!same_word(b->said_status, psy_status(&b->info, &b->st, psy_supplied()), 0) ||
-             b->said_capacity != psy_capacity(&b->info, &b->st))) {
+        if (had && b->dir > 0 && battery_moved(b)) {
             battery_send(b, "change");
         }
     }

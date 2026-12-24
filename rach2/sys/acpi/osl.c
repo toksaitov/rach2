@@ -59,6 +59,10 @@ static struct acpi_mapcache maps = {
     windows, OSL_WINDOWS, 0, sizeof(uintptr_t) < 8 ? (uint64_t)1 << 32 : 0, 0, osl_map_pages};
 static int maps_full_said;
 
+/* Over the windows and their count, as Linux's `acpi_ioremap_lock`. A window
+ * made stays, so its address is used without it. */
+static struct spinlock maps_lock = SPINLOCK_INIT_NAMED("acpi_maps_lock");
+
 void *AcpiOsAllocate(ACPI_SIZE size)
 {
     return kmalloc((size_t)size);
@@ -77,15 +81,16 @@ void AcpiOsFree(void *memory)
  */
 void *AcpiOsMapMemory(ACPI_PHYSICAL_ADDRESS where, ACPI_SIZE length)
 {
-    uint32_t flags = kirq_save();
+    uint32_t flags = spin_lock_irqsave(&maps_lock);
     uintptr_t va = acpi_mapcache_get(&maps, (uint64_t)where, (uint64_t)length);
+    int say = va == 0 && maps.full && !maps_full_said;
 
-    if (va == 0 && maps.full && !maps_full_said) {
-        maps_full_said = 1;
+    maps_full_said |= say;
+    spin_unlock_irqrestore(&maps_lock, flags);
+    if (say) {
         klog(KLOG_ERR, "acpi", "map: all %d windows made; 0x%x%08x not mapped", OSL_WINDOWS,
              (unsigned)((uint64_t)where >> 32), (unsigned)where);
     }
-    kirq_restore(flags);
     return (void *)va;
 }
 
@@ -398,10 +403,10 @@ ACPI_STATUS AcpiOsDeleteSemaphore(ACPI_SEMAPHORE handle)
 
 /**
  * Take `units` of the semaphore, waiting `timeout` milliseconds at most for
- * them, ACPI_WAIT_FOREVER for no limit. A process blocks on the
- * semaphore's queue with its deadline armed, giving up the big lock while
- * it sleeps; the boot, an interrupt and an idle task spin a millisecond at
- * a time. AE_TIME when the time ran out.
+ * them, ACPI_WAIT_FOREVER for no limit. A process blocks on the semaphore's
+ * queue with its deadline armed, giving up the big lock, if it has it, while it
+ * sleeps; the boot, an interrupt and an idle task spin a millisecond at a time.
+ * AE_TIME when the time ran out.
  */
 ACPI_STATUS AcpiOsWaitSemaphore(ACPI_SEMAPHORE handle, UINT32 units, UINT16 timeout)
 {
@@ -444,6 +449,9 @@ ACPI_STATUS AcpiOsWaitSemaphore(ACPI_SEMAPHORE handle, UINT32 units, UINT16 time
     }
 }
 
+/** Give `units` back and wake who waits, all under `sem_lock`: who takes the
+ * units next may delete the semaphore at once, with the queue the wake
+ * reads. */
 ACPI_STATUS AcpiOsSignalSemaphore(ACPI_SEMAPHORE handle, UINT32 units)
 {
     struct osl_sem *s = (struct osl_sem *)handle;
@@ -458,8 +466,8 @@ ACPI_STATUS AcpiOsSignalSemaphore(ACPI_SEMAPHORE handle, UINT32 units)
         return AE_LIMIT;
     }
     s->units += units;
-    spin_unlock_irqrestore(&sem_lock, flags);
     wq_wake_all(&s->waiters);
+    spin_unlock_irqrestore(&sem_lock, flags);
     return AE_OK;
 }
 
@@ -509,7 +517,7 @@ static int tick_reached(void *arg)
 
 /**
  * Wait `milliseconds`, at least: a process sleeps to the tick after,
- * giving up the big lock; the boot spins.
+ * giving up the big lock if it has it; the boot spins.
  */
 void AcpiOsSleep(UINT64 milliseconds)
 {
@@ -549,10 +557,13 @@ UINT64 AcpiOsGetTimer(void)
 static ACPI_OSD_HANDLER sci_routine;
 static void *sci_context;
 static int sci_line = -1;
-static uint32_t sci_taken, sci_done;
+static volatile uint32_t sci_taken, sci_done; /* the handler's, which one processor runs */
 
 /** The SCI's handler on its line's vector: ACPICA's routine, which reads
- * and clears the fixed events' and the GPEs' status. */
+ * and clears the fixed events' and the GPEs' status. Without the big lock
+ * (ISR_UNLOCKED), as Linux's acpi_irq: ACPICA takes its own for the registers
+ * and the GPEs, and the handlers it calls, the fixed buttons' and the
+ * embedded controller's, take theirs. */
 static void osl_sci(isr_params_t *params)
 {
     ACPI_OSD_HANDLER routine = sci_routine;
@@ -600,6 +611,7 @@ ACPI_STATUS AcpiOsInstallInterruptHandler(UINT32 irq, ACPI_OSD_HANDLER routine, 
     sci_line = (int)irq;
     isr_line_release((int)irq, 1);
     register_isr_handler((uint8_t)IRQ_VECTOR(irq), &osl_sci, "acpi");
+    isr_register_flags((uint8_t)IRQ_VECTOR(irq), &osl_sci, ISR_UNLOCKED);
     kirq_restore(flags);
     klog(KLOG_DEBUG, "acpi", "sci: line %u", irq);
     return AE_OK;
@@ -783,11 +795,17 @@ static int queue_has_work(void *arg)
            (timed != NULL && tick_count() >= timed_next);
 }
 
-/** Whether the queue is empty and nothing taken off it still runs. */
+/** Whether the queue is empty and nothing taken off it still runs, under the
+ * queue's lock, since between a work's leaving the queue and the mark that it
+ * runs the queue would look idle. */
 static int queue_is_idle(void *arg)
 {
+    uint32_t flags = spin_lock_irqsave(&queue_lock);
+    int idle = queue_head == queue_tail && works == NULL && !queue_running;
+
     (void)arg;
-    return queue_head == queue_tail && works == NULL && !queue_running;
+    spin_unlock_irqrestore(&queue_lock, flags);
+    return idle;
 }
 
 /**
@@ -809,19 +827,18 @@ void AcpiOsWaitEventsComplete(void)
     (void)wq_wait_event_nointr(&queue_idle, queue_is_idle, NULL);
 }
 
-/** ACPICA's thread, kacpid: run the queue's work as it comes, holding the
- * big lock but while it sleeps, and sleep when there is none in an idle
- * wait, which /proc/stat does not count as blocked; a wait inside a method
- * still counts. The tick's switch waits for its sleeps and the service
- * point after each work (`osl_drain`). Its sleep ends by the tick at the
- * earliest timed work's, which it arms again after each run, since a timed
- * work queued meanwhile may come before it. */
+/** ACPICA's thread, kacpid: run the queue's work as it comes, without the big
+ * lock, which a work that needs it takes itself, as the PCI slots' does, and
+ * sleep when there is none in an idle wait, which /proc/stat does not count as
+ * blocked; a wait inside a method still counts. The tick's switch waits for its
+ * sleeps and the service point after each work (`osl_drain`). Its sleep ends by
+ * the tick at the earliest timed work's, which it arms again after each run,
+ * since a timed work queued meanwhile may come before it. */
 static void osl_thread(void)
 {
     uint32_t flags;
 
     arch_irq_enable();
-    bkl_enter();
     for (;;) {
         flags = spin_lock_irqsave(&queue_lock);
         timed_new = 0;
