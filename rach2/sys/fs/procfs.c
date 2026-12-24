@@ -1338,13 +1338,13 @@ int procfs_fd_dir_access(int kind, int pid, int want, int use_real)
     uint32_t uid, gid;
 
     if (kind == VNODE_PROC_FDINFO_DIR) {
+        /* Judged first: a process reaped meanwhile is gone and not refused. */
+        int may = procfs_may_read_as(pid, use_real);
+
         if (procfs_pid_owner(pid, 0040555u, &uid, &gid) != 0) {
             return -ENOENT;
         }
-        return procfs_may_read_as(pid, use_real) &&
-                       inode_may_access(uid, gid, 0040555u, (uint32_t)want, use_real)
-                   ? 0
-                   : -EACCES;
+        return may && inode_may_access(uid, gid, 0040555u, (uint32_t)want, use_real) ? 0 : -EACCES;
     }
     if (kind != VNODE_PROC_FD_DIR) {
         return 0;
@@ -7231,18 +7231,41 @@ static void ap_ip_dotted(struct procfs_text *t, uint32_t ip)
     ap_u32(t, ip & 0xFFu);
 }
 
+/** Copy the name of the reader's interface of index `index` into `name`, or
+ * "" for none, under `net_lock`, which a rename and the end of an interface
+ * take. */
+static void net_name_of(int index, char name[NETDEV_NAME_SIZE])
+{
+    uint32_t flags = net_lock();
+    const struct netdev *nd = netdev_seen_by_index(index);
+
+    name[0] = '\0';
+    if (nd) {
+        k_memcpy(name, nd->name, NETDEV_NAME_SIZE);
+    }
+    net_unlock(flags);
+}
+
+/** The index of the reader's interface `n`, from 0, or 0 past the last. */
+static int net_index_at(int n)
+{
+    uint32_t flags = net_lock();
+    const struct netdev *nd = netdev_seen_at(n);
+    int index = nd ? nd->index : 0;
+
+    net_unlock(flags);
+    return index;
+}
+
 /** One line of /proc/net/route for `r`: the interface, the destination,
  * the gateway, RTF_UP with RTF_GATEWAY for a route through one, the metric
  * and the mask. */
 static void ap_route(struct procfs_text *t, const struct netdev_rt *r)
 {
-    int i;
+    char name[NETDEV_NAME_SIZE];
 
-    for (i = 0; i < netdev_seen_count(); i++) {
-        if (netdev_seen_at(i)->index == r->ifindex) {
-            ap_str(t, netdev_seen_at(i)->name);
-        }
-    }
+    net_name_of(r->ifindex, name);
+    ap_str(t, name);
     ap_ch(t, '\t');
     ap_ip_hex(t, r->dst);
     ap_ch(t, '\t');
@@ -7262,13 +7285,13 @@ static void ap_route(struct procfs_text *t, const struct netdev_rt *r)
 static int procfs_gen_netroute(struct procfs_text *t)
 {
     struct netdev_rt r;
-    int i, n, kind;
+    int i, n, kind, index;
 
     ap_str(t, PROCFS_NETROUTE_HEADER);
-    for (i = 0; i <= netdev_seen_count(); i++) {
+    for (i = 0; (index = net_index_at(i)) != 0; i++) {
         for (kind = NETDEV_RT_DEFAULT; kind >= NETDEV_RT_LINK; kind--) {
-            for (n = 0; i < netdev_seen_count() && netdev_route_at(n, &r); n++) {
-                if (r.ifindex == netdev_seen_at(i)->index && r.kind == kind) {
+            for (n = 0; netdev_route_at(n, &r); n++) {
+                if (r.ifindex == index && r.kind == kind) {
                     ap_route(t, &r);
                 }
             }
@@ -7935,23 +7958,36 @@ static void ap_hex2_lower(struct procfs_text *t, uint32_t v)
     ap_hex_fixed(t, v, 2);
 }
 
-/** Append the name of the interface of index `index` right-aligned in
- * eight columns, as Linux's `%8s`, and the line's end. */
-static void ap_ifname8(struct procfs_text *t, int index)
+/** Append the interface's name `name` right-aligned in eight columns, as
+ * Linux's `%8s`, and the line's end. */
+static void ap_ifname8(struct procfs_text *t, const char *name)
 {
-    const char *name = "";
     int i;
 
-    for (i = 0; i < netdev_seen_count(); i++) {
-        if (netdev_seen_at(i) && netdev_seen_at(i)->index == index) {
-            name = netdev_seen_at(i)->name;
-        }
-    }
     for (i = (int)k_strlen(name); i < 8; i++) {
         ap_ch(t, ' ');
     }
     ap_str(t, name);
     ap_ch(t, '\n');
+}
+
+/** Copy the address `k` of the reader's interface `n`, both from 0, into `*a`
+ * with the interface's index and name, all in one hold of `net_lock`: 1, or 0
+ * past the interface's last address, or -1 past the last interface. */
+static int net_addr6_at(int n, int k, struct netdev_addr6 *a, int *index,
+                        char name[NETDEV_NAME_SIZE])
+{
+    uint32_t flags = net_lock();
+    const struct netdev *nd = netdev_seen_at(n);
+    int found = !nd ? -1 : k < nd->naddr6;
+
+    if (found > 0) {
+        *a = nd->addr6[k];
+        *index = nd->index;
+        k_memcpy(name, nd->name, NETDEV_NAME_SIZE);
+    }
+    net_unlock(flags);
+    return found;
 }
 
 /**
@@ -7965,36 +8001,21 @@ static void ap_ifname8(struct procfs_text *t, int index)
 static int procfs_gen_netifinet6(struct procfs_text *t)
 {
     struct netdev_addr6 a;
-    int i, k, more;
+    char name[NETDEV_NAME_SIZE];
+    int i, k, index, found = 0;
 
-    for (i = 0; i < netdev_seen_count(); i++) {
-        struct netdev *nd = netdev_seen_at(i);
-        uint32_t flags;
-
-        if (!nd) {
-            continue;
-        }
-        for (k = 0;; k++) {
-            uint8_t scope;
-
-            flags = net_lock();
-            more = k < nd->naddr6;
-            if (more)
-                a = nd->addr6[k];
-            net_unlock(flags);
-            if (!more)
-                break;
-            scope = a.scope;
+    for (i = 0; found >= 0; i++) {
+        for (k = 0; (found = net_addr6_at(i, k, &a, &index, name)) > 0; k++) {
             ap_ip6_hex(t, a.addr);
             ap_ch(t, ' ');
-            ap_hex2_lower(t, (uint32_t)nd->index);
+            ap_hex2_lower(t, (uint32_t)index);
             ap_hex2_lower(t, a.prefix);
-            ap_hex2_lower(t, scope == NETDEV_SCOPE_HOST   ? 0x10u
-                             : scope == NETDEV_SCOPE_LINK ? 0x20u
-                             : scope == NETDEV_SCOPE_SITE ? 0x40u
-                                                          : 0u);
+            ap_hex2_lower(t, a.scope == NETDEV_SCOPE_HOST   ? 0x10u
+                             : a.scope == NETDEV_SCOPE_LINK ? 0x20u
+                             : a.scope == NETDEV_SCOPE_SITE ? 0x40u
+                                                            : 0u);
             ap_hex2_lower(t, a.flags);
-            ap_ifname8(t, nd->index);
+            ap_ifname8(t, name);
         }
     }
     return t->len;
@@ -8021,6 +8042,7 @@ static int procfs_gen_netifinet6(struct procfs_text *t)
 static int procfs_gen_netipv6route(struct procfs_text *t)
 {
     struct route6_row r;
+    char name[NETDEV_NAME_SIZE];
     uint32_t flags, rtf;
     int i, more;
 
@@ -8052,7 +8074,8 @@ static int procfs_gen_netipv6route(struct procfs_text *t)
         ap_hex_fixed(t, r.metric, 8);
         ap_str(t, "00000000 00000000 ");
         ap_hex_fixed(t, rtf, 8);
-        ap_ifname8(t, r.ifindex);
+        net_name_of(r.ifindex, name);
+        ap_ifname8(t, name);
     }
     return t->len;
 }
@@ -11303,6 +11326,7 @@ int procfs_fd_owner(struct fd_entry *e, uint32_t *uid, uint32_t *gid)
 int procfs_fdinfo_access(const struct fd_entry *e, int use_real)
 {
     const struct synth_owner *own = NULL;
+    int may;
 
     if (e->priv) {
         if (e->type == FD_TYPE_PROC) {
@@ -11317,10 +11341,11 @@ int procfs_fdinfo_access(const struct fd_entry *e, int use_real)
         (own->node[0] != VNODE_PROC_FDINFO && own->node[0] != VNODE_PROC_FDINFO_DIR)) {
         return 0;
     }
+    may = procfs_may_read_as(own->node[2], use_real); /* before the look: a reaped one is gone */
     if (procfs_held_pid(own) < 0) {
         return -ESRCH;
     }
-    return procfs_may_read_as(own->node[2], use_real) ? 0 : -EACCES;
+    return may ? 0 : -EACCES;
 }
 
 int procfs_fd_writable(struct fd_entry *e)
@@ -14200,13 +14225,13 @@ static int procfs_gen_pressure_cpu(struct procfs_text *t)
     return t->len;
 }
 
-/* The files of the whole system whose text a generator makes from nothing
- * but `t`, by the kind of their node, and whether it runs under the big
- * lock: for the disks, whose tables that lock guards, and vmstat's counts of
- * them; the interfaces, the routes and the ARP table; the USB devices, the
- * loop devices and the drivers' numbers; and the file locks, whose rows name
- * their mounts. The other texts are counts, each read by itself, or are
- * copied under a lock of their data's own. */
+/* The files of the whole system whose text a generator makes from nothing but
+ * `t`, by the kind of their node, and whether it runs under the big lock: for
+ * the disks, whose tables that lock guards, and vmstat's counts of them; the
+ * interfaces' counts, some of which a driver gives, and the ARP table; the USB
+ * devices, the loop devices and the drivers' numbers; and the file locks, whose
+ * rows name their mounts. The other texts are counts, each read by itself, or
+ * are copied under a lock of their data's own. */
 static const struct {
     int kind;
     int (*gen)(struct procfs_text *t);
@@ -14233,7 +14258,7 @@ static const struct {
                     {VNODE_PROC_CONSOLE, procfs_gen_console, 0},
                     {VNODE_PROC_FILESYSTEMS, procfs_gen_filesystems, 0},
                     {VNODE_PROC_DEVICES, procfs_gen_devices, 1},
-                    {VNODE_PROC_NET_ROUTE, procfs_gen_netroute, 1},
+                    {VNODE_PROC_NET_ROUTE, procfs_gen_netroute, 0},
                     {VNODE_PROC_NET_ARP, procfs_gen_netarp, 1}};
 
 /** The row of `procfs_plain` for a node of `kind`, or -1. */
@@ -14250,15 +14275,16 @@ static int procfs_plain_row(int kind)
 }
 
 /**
- * Whether the text of the file `vp` is made under the big lock: a file of
- * the whole system by its row of `procfs_plain`, a /proc/sys file by
+ * Whether the text of the file `vp` is made under the big lock: a file of the
+ * whole system by its row of `procfs_plain`, a /proc/sys file by
  * `sysctl_text_big`, a /sys file by `sysfs_text_big`, and a process's fdinfo,
- * which reads the object of another process's descriptor. The files of
- * /proc/net past the first, the swap areas, System V IPC and the sound
- * devices' files have their tables under it too, and those of /proc/bus/input
- * under a lock of their own. The other files of a process are
- * made with the process held, under its own locks, and the lock checker's
- * under the checker's.
+ * which reads the object of another process's descriptor. The swap areas,
+ * System V IPC and the sound devices' files have their tables under it too, and
+ * of /proc/net's the radios and the counts of the ARP table; the sockets, the
+ * routes and the addresses there are copied under the network's locks, and
+ * /proc/bus/input is written under a lock of its own. The other files of a
+ * process are made with the process held, under its own locks, and the lock
+ * checker's under the checker's.
  */
 static int procfs_text_big(const struct vpath *vp)
 {
@@ -14273,7 +14299,10 @@ static int procfs_text_big(const struct vpath *vp)
     case VNODE_PROC_LOCKDEP:
     case VNODE_PROC_LOCKDEP_STATS:
     case VNODE_PROC_BUS_INPUT:
+    case VNODE_PROC_NET_TCP:
         return 0;
+    case VNODE_PROC_NET_FILE:
+        return vp->procfile == SYNTH_PROC_NETWIRELESS || vp->procfile == SYNTH_PROC_NETSTAT_ARP;
     case VNODE_PROC_SYS_FILE:
         return sysctl_text_big(vp->sysent);
     case VNODE_SYS_FILE:
