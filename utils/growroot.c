@@ -1,6 +1,6 @@
 /**
- * growroot: grow an ext2 partition and its file system into the free space
- * after it, from the recovery system.
+ * growroot: grow an ext2, ext3 or ext4 partition and its file system into the
+ * free space after it, from the recovery system.
  *
  * `growroot MBRID=ID,N [--measure]` names an MBR disk by its signature and
  * the partition by its primary entry, 1 to 4, and `growroot GPTID=GUID,N
@@ -241,10 +241,10 @@ static int run(const char *path, const char *arg, const char *node)
 }
 
 /**
- * Return whether partition node `node` has the ext2 superblock magic.
- * Return zero if the node cannot be opened or read.
+ * Return whether partition node `node` has the superblock magic of ext2, ext3
+ * and ext4. Return zero if the node cannot be opened or read.
  */
-static int is_ext2(const char *node)
+static int is_ext(const char *node)
 {
     unsigned char sector[512];
     int fd = open(node, O_RDONLY);
@@ -590,7 +590,7 @@ static int check_or_grow(const char *phase, const char *tool, const char *arg,
 }
 
 /**
- * Grow an unmounted ext2 partition from recovery.
+ * Grow an unmounted ext2, ext3 or ext4 partition from recovery.
  *
  * Check the memory threshold before reading disks, then find the one disk
  * the identity names and the entry on it. The table step is the MBR's or
@@ -665,8 +665,8 @@ int main(int argc, char **argv)
         return fail(argv[1], text);
     }
     snprintf(part_node, sizeof(part_node), "/dev/disk%dp%d", disk, entry);
-    if ((!gpt && p->type != 0x83) || !is_ext2(part_node)) {
-        return fail(part_node, "not an ext2 partition");
+    if ((!gpt && p->type != 0x83) || !is_ext(part_node)) {
+        return fail(part_node, "not an ext2, ext3 or ext4 partition");
     }
     if (!gpt && mbr_limit(disk, p, &limit) != 0) {
         return 1;

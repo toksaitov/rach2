@@ -7,6 +7,7 @@
 .Sh SYNOPSIS
 .Nm
 .Op Fl -zone Ar ZONE
+.Op Fl -data-type Ar TYPE
 .Op Fl -source Ar DIR
 .Nm
 .Op Fl -console Cm term
@@ -15,6 +16,7 @@
 .Op Fl -root-key Ar FILE
 .Fl -update Ar IMAGE DISK
 .Nm
+.Op Fl -data-type Ar TYPE
 .Fl -data Ar DISK SIZE
 .Nm
 .Fl -slots Ar DISK
@@ -38,7 +40,7 @@ The disk image has a GUID partition table: partition 1 is the boot
 partition, the EFI system partition, with GRUB's EFI image as
 .Pa \eEFI\eBOOT\eBOOTX64.EFI
 beside the kernels, the menu and its environment block; partition 2 is
-the recovery partition, partition 3 the ext2 root, and partition 4 the
+the recovery partition, partition 3 the root, and partition 4 the
 BIOS boot partition, which holds GRUB's BIOS core.
 The installer adds partition 6, the data partition, after the root, as
 .Xr disk 7
@@ -224,7 +226,7 @@ Write
 .Pa /etc/group ,
 and
 .Pa /etc/shadow
-into the ext2 root.
+into the root.
 Each file is written under a separate name and renamed into place.
 The image's system accounts and groups, those with an ID below 1000 and
 .Ql nobody
@@ -273,8 +275,15 @@ a disk with fewer, or with an MBR, has none, and the installer says so.
 makes entry 6 from the first mebibyte boundary after the root's room,
 and
 .Xr mke2fs 8
-makes its file system, ext2 with an inode for every 64 KiB, labelled
-.Ql Rach2 data .
+makes its file system with an inode for every 64 KiB, labelled
+.Ql Rach2 data :
+ext2, or the
+.Ql ext3
+or
+.Ql ext4
+that
+.Fl -data-type
+names.
 .It
 Grow the root, if requested, with
 .Xr growroot 8
@@ -513,6 +522,13 @@ when it has no line of its own for that directory, so that
 mounts the data partition on a machine installed before the line, and
 says:
 .Dl rach2-install: added the data partition's line to the machine's /etc/fstab
+A line of the machine's that names the root or the data partition by its label
+with the type
+.Ql ext2 ,
+as the images had it before the kernel knew ext3 and ext4, gets
+.Ql ext4,ext3,ext2
+instead, so that the volume's superblock chooses, and the update says:
+.Dl rach2-install: the machine's /etc/fstab leaves the type of the root and the data partition to the volume
 .Pp
 Before replacing a readable root, the installer copies its account files,
 SSH policy,
@@ -554,7 +570,7 @@ Since a power cut loses that copy, the whole of it also goes, as one tar
 file
 .Pa rach2-update-keep/keep.tar ,
 to a volume that outlives one: the data partition, entry 6 of a GUID table
-with an ext2 volume labelled
+with an ext2, ext3 or ext4 volume labelled
 .Ql Rach2 data ,
 or, when it is not there or has no room, the recovery partition, when the
 file fits there and is under 4 GiB.
@@ -697,7 +713,7 @@ the old homes were retained.
 .Pp
 The image is checked before anything is written.
 Its length must be a whole number of sectors and fit the partition.
-It must begin with an ext2 file system.
+It must begin with an ext2, ext3 or ext4 file system.
 It must read whole, and if
 .Pa IMAGE.sha256
 exists, its SHA-256 must match it.
@@ -880,7 +896,7 @@ It runs from the recovery system, with nothing on
 .Ar DISK
 mounted.
 The disk must have a GUID table with entry 6 free.
-The root is the highest of entries 4 to 1 that mounts as ext2 and has
+The root is the highest of entries 4 to 1 that mounts and has
 .Pa /etc/passwd
 and
 .Pa /etc/rach2 ;
