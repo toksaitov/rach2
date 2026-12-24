@@ -321,8 +321,10 @@ class Machine:
         """Log in to the metal root, the fallback system, as root, once it has
         started its services: NixOS prints the same prompt, and a login there
         would keep a generation whose checks failed from restarting."""
+        begin = self.seen
         self.expect("init: sshd: started")
-        self.expect("login: ")
+        if "login: " not in self.text[begin:self.seen]:
+            self.expect("login: ")
         self.type("root")
         self.password()
         self.expect("[#] ")
