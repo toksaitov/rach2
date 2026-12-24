@@ -765,8 +765,11 @@ int virtqueue_reap(struct virtqueue *vq)
         vq->completed++;
         spin_unlock_irqrestore(&vq->lock, flags);
         if (len > over) {
-            klog(KLOG_ERR, "virtio", "queue: %s: %d: the device wrote %u bytes into head %d of %u",
-                 vq->dev->name, vq->index, (unsigned)len, (int)id, (unsigned)over);
+            if (over != 0) { /* QEMU's input device counts the bytes it read */
+                klog(KLOG_ERR, "virtio",
+                     "queue: %s: %d: the device wrote %u bytes into head %d of %u", vq->dev->name,
+                     vq->index, (unsigned)len, (int)id, (unsigned)over);
+            }
             len = over;
         }
         if (vq->done) {
