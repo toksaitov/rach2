@@ -10871,12 +10871,6 @@ static int procfs_open_mem(const struct vpath *vp, int pid, int flags)
 }
 
 /**
- * Render /proc/audio, whose text `audio_proc_text` writes from one snapshot:
- * its length, or -1 with `nomem` set when the heap has no room. The text
- * published is as long as the pass that wrote it said, and a pass that
- * needed more room than the snapshot's first measure runs again with it.
- */
-/**
  * Render the file of /proc/asound numbered `file` (audio/asound.h): the
  * cards, a card's id, or one of the HDMI card's ELD files. -ENOENT for a
  * file the cards no longer have.
@@ -10902,6 +10896,12 @@ static int procfs_gen_asound(struct procfs_text *t, int file)
     return t->len;
 }
 
+/**
+ * Render /proc/audio, whose text `audio_proc_text` writes from one snapshot:
+ * its length, or -1 with `nomem` set when the heap has no room. The text
+ * published is as long as the pass that wrote it said, and a pass that
+ * needed more room than the snapshot's first measure runs again with it.
+ */
 static int procfs_gen_audio(struct procfs_text *t)
 {
     static struct mutex report = PROCFS_MUTEX("audio_report");

@@ -18,9 +18,9 @@ struct audio_text {
 };
 
 /* The report and output mode as the last call without a buffer read them,
- * which every call renders, so that a length and its text agree. procfs
- * renders under the big lock, which a second reader's copy holds too once
- * its wait for the stream mutex ends, so no copy lands inside a render. */
+ * which every call renders, so that a length and its text agree. procfs asks
+ * for both under one hold of a mutex (procfs_gen_audio), so no second
+ * reader's copy lands inside a render. */
 static hda_report_t snap;
 static int snap_mode;
 
