@@ -926,16 +926,17 @@ static void shared_links_run(const char *path, int cached, int want, const char 
  * A walk of a chain of links that the cached walk begins and the full walk ends
  * has 40 links in all, not 40 in each nor 40 after the hand-over: k1 to k41 in
  * /vp/s/a, each a link to the next and k41 to f; m39 to /proc/self/cwd/k6 and
- * m40 to /proc/self/cwd/k5, jumps through /proc, whose links only a full walk
+ * m40 to /proc/self/cwd/k5, jumps through /proc, whose cwd only a full walk
  * takes; and p40 to m39, p41 to m40. Each chain is walked once first, so that
  * its names and targets are in memory. The walk gate stops the child's walk of
  * k2, k1, p40 and p41 once the cached walk has followed the first link
  * (`cached`), while the parent makes and removes /vp/s/z elsewhere; that walk
  * goes on, follows the links it can, and gives the path up: at its end, since
- * the sequence moved, after 40 links for k2; at the 41st for k1; and at /proc
- * after p40 or p41 and the m link for the p chains. k2 reaches f's 2 bytes
- * through 40 links, and p40 through p40, m39, /proc/self, the jump through cwd
- * and 36 more; k1 and p41, a link more each, are ELOOP.
+ * the sequence moved, after 40 links for k2; at the 41st for k1; and at the
+ * cwd after three links, p40 or p41, the m link and /proc/self, for the p
+ * chains. k2 reaches f's 2 bytes through 40 links, and p40 through p40, m39,
+ * /proc/self, the jump through cwd and 36 more; k1 and p41, a link more each,
+ * are ELOOP.
  */
 static void shared_links_row(void)
 {
@@ -962,10 +963,10 @@ static void shared_links_row(void)
     shared_links_run("k2", 40, 2,
                      "a walk of 40 links that the cached walk gives up reaches its file");
     shared_links_run("k1", 40, 97, "a walk of 41 links that the cached walk gives up is ELOOP");
-    shared_links_run("p40", 2, 2,
+    shared_links_run("p40", 3, 2,
                      "a walk of 40 links, a jump through /proc among them, that the cached walk "
                      "gives up reaches its file");
-    shared_links_run("p41", 2, 97,
+    shared_links_run("p41", 3, 97,
                      "a walk of 41 links, a jump through /proc among them, that the cached walk "
                      "gives up is ELOOP");
 }
@@ -1531,15 +1532,15 @@ static void gated_swap(void)
  * A walk that a change comes between at a sleep starts again from its root, as
  * Linux's does when its sequences fail (fs/namei.c `try_to_unlazy` in 6.12).
  * The gate stops a child's O_CREAT open of ../x/f, whose `..`, which stays at
- * the child's root, only a full walk takes for a creation, where
- * the lookup of x may sleep, as one of ext2 does when it reads the directory
- * from the disk, and the parent swaps x and y: the walk goes again and reads
- * the 3 bytes of the new x's f, where going on in the directory it held would
- * read the 2 of the old. Then the gate stops an O_CREAT open of ../m/f, with a
- * tmpfs over m, where the walk has entered the tmpfs and ended there and not
- * yet made its last check, and the parent detaches the tmpfs: the walk goes
- * again and opens the 3 bytes of the f the tmpfs covered, where going on would
- * make an empty f in the detached tmpfs. The gate counts the restarts.
+ * the child's root, only a full walk takes for a creation, where the lookup of
+ * x may sleep, as one of ext2 does when it reads the directory from the disk,
+ * and the parent swaps x and y: the walk goes again and reads the 3 bytes of
+ * the new x's f, where going on in the directory it held would read the 2 of
+ * the old. Then the gate stops an O_CREAT open of ../m/f, with a tmpfs over m,
+ * where the walk has reached its end in the tmpfs and not yet made its last
+ * check, and the parent detaches the tmpfs: the walk goes again and opens the
+ * 3 bytes of the f the tmpfs covered, where going on would make an empty f in
+ * the detached tmpfs. The gate counts the restarts.
  */
 static void gated_restart_rows(void)
 {
@@ -1654,14 +1655,17 @@ static void gated_overlap_row(void)
 
 /**
  * A type's hand-back at its root that uses up nothing of the path is EIO,
- * not a walk that goes round for ever: the gate's `fault` makes the walk of
- * /proc/self/status, once, take /proc's answer for such a hand-back.
+ * not a walk that goes round for ever: the gate's `fault` makes a chown's walk
+ * of /proc/self/status, once, take /proc's answer for such a hand-back. A stat
+ * walks /proc a name at a time and gets no hand-back; the full walk of a change
+ * of attributes gets one.
  */
 static void gated_fault_row(void)
 {
     gated_why = gate_why = "a hand-back at the root of /proc that uses up nothing is EIO once";
     gate_pid_write("fault ", syscall0(SYS_GETPID), gated_why);
-    if (xstat("/proc/self/status") != -EIO || xstat("/proc/self/status") != 0) {
+    if (syscall3(SYS_CHOWN, (long)"/proc/self/status", 0, 0) != -EIO ||
+        syscall3(SYS_CHOWN, (long)"/proc/self/status", 0, 0) != 0) {
         fail(gated_why);
     }
     gate_write("off", gated_why);
@@ -1705,11 +1709,10 @@ static int file_holds(const char *path, const char *text, int n)
  * (`load`). The gate stops a child's open of x/f there, with x/f "xx" and y/f
  * "yyy", and the parent swaps x and y: the cached walk gives up for the full
  * one (`miss` 1), and the open reaches the new x's f, by its inode and its
- * bytes, where going on would open the old. An open with O_TRUNC, which takes a
- * full walk, starts again there (`restart`), empties the new x's f and leaves
- * the old one's bytes. A cold lookup whose read the gate fails (`ioerr`) is
- * EIO, makes nothing, and leaves the directory to the next walk. The gate
- * counts the reads of the disk.
+ * bytes, where going on would open the old. So does an open with O_TRUNC, which
+ * empties the new x's f and leaves the old one's bytes. A cold lookup whose
+ * read the gate fails (`ioerr`) is EIO, makes nothing, and leaves the directory
+ * to the next walk. The gate counts the reads of the disk.
  */
 static void gated_cold_rows(void)
 {
@@ -1743,7 +1746,7 @@ static void gated_cold_rows(void)
     gate_write("cold", gated_why);
     pid = gated_start(gated_why, "x/f", GATED_TRUNC, "load", 0);
     gated_swap();
-    if (gated_end(pid) != 0 || gate_count("read") == 0 || gate_count("restart") == 0 ||
+    if (gated_end(pid) != 0 || gate_count("read") == 0 || gate_count("miss") != 1 ||
         !file_holds("/vp/g/x/f", "", 0) || !file_holds("/vp/g/y/f", "yyy", 3)) {
         fail(gated_why);
     }
