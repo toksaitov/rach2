@@ -166,12 +166,8 @@ one included, becomes nameless and remains accessible through that
 descriptor until the last close.
 It is absent from path lookup and directory listings.
 Without a descriptor, its storage is freed at unlink.
-A file on the KRFFS boot root which backs an attached loop device
-instead returns
-.Er EBUSY ,
-since the attachment holds no descriptor there to keep the file.
-On every other file system the file loses its name and the loop device
-keeps it until the detach, as on Linux.
+A file which backs an attached loop device loses its name, and the loop
+device keeps it until the detach, as on Linux.
 .Pp
 The removal of the last name of a file with bytes waits until the files
 that programs of the caller's session put on other ext2 volumes, by a
@@ -214,7 +210,7 @@ A directory is removed with
 .Fn unlink
 returns
 .Er EISDIR
-for the root or a directory on the KRFFS boot root, ext2, FAT32, or exFAT,
+for the root or a directory on KRFFS, ext2, FAT32, or exFAT,
 and for a path whose last component is
 .Pa \&.
 or
@@ -228,11 +224,7 @@ a name nothing has
 and anything else, a symbolic link to a directory among them,
 .Er ENOTDIR ,
 as on Linux, and nothing is removed.
-On the KRFFS boot root the directory's write permission is checked
-first.
-A mounted KRFFS volume reports
-.Er EIO
-for its directory refusal.
+On KRFFS the directory's write permission is checked first.
 A mount point is busy, and the synthetic
 .Pa /dev
 and
@@ -281,12 +273,11 @@ path uses an invalid or stale directory descriptor.
 .It Bq Er EBUSY
 Path resolution entered a mount being mounted or unmounted,
 .Fn unlink
-selected a mount point,
+selected a mount point, or
 .Fn unlinkat
 with
 .Dv AT_REMOVEDIR
-selected the root, or the file on the KRFFS boot root backs an attached
-loop device.
+selected the root.
 .It Bq Er EEXIST
 The ext2 destination name already exists, or a
 .Fn link
@@ -315,8 +306,7 @@ also returns it once when a file that the session put on another volume
 could not be written there, and the name stays.
 .It Bq Er EISDIR
 .Fn unlink
-selected the root or a directory on the KRFFS boot root, a mounted KRFFS
-volume, ext2, FAT32, or exFAT, or a path whose last component is
+selected the root or a directory on KRFFS, ext2, FAT32, or exFAT, or a path whose last component is
 .Pa \&.
 or
 .Pa \&.. .
@@ -378,7 +368,6 @@ writable file system without hard links, or to another user's file that
 refuses, the sticky-directory rule
 forbids removal, the file is immutable or append-only, or the directory
 of the new name is immutable.
-The KRFFS boot root refuses hard links before checking read-only state.
 .It Bq Er EROFS
 The operation requires a write on a read-only mount or in a synthetic
 namespace, or the file system has no unlink operation.

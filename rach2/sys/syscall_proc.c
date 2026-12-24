@@ -2818,7 +2818,7 @@ static int32_t exec_name(struct exec_state *s, const struct exec_call *c, int *h
  * interpreter, choose the ids and the layout, and load it (`exec_build`). The
  * caller need not hold the big lock, since the address space and the stack are
  * the call's alone (`exec_space`); a file whose type is read under it takes it
- * (`exec_reads_unlocked`). 0 or a negative errno.
+ * (`exec_ref_lock`). 0 or a negative errno.
  */
 static int32_t exec_prepare(struct exec_state *s, const struct exec_call *c, const char *name)
 {
