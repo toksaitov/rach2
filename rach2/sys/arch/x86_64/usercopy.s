@@ -54,8 +54,8 @@ arch_user_strcpy:
     xorl %eax, %eax
     testq %rdx, %rdx
     jz 2f
-    movabsq $0x0101010101010101, %r9
-    movabsq $0x8080808080808080, %r10
+    movq $0x0101010101010101, %r9
+    movq $0x8080808080808080, %r10
     testb $7, %sil
     jz 3f
 .global arch_user_strcpy_byte
