@@ -1818,8 +1818,7 @@ static int own_dir_take(struct vfs_ref *r, void (*own)(struct vfs_ref *))
     return rc;
 }
 
-/** `own_dir_take` of the calling process's root. */
-static int root_take(struct vfs_ref *r)
+int vfs_root_take(struct vfs_ref *r)
 {
     return own_dir_take(r, walk_root);
 }
@@ -11983,7 +11982,7 @@ static int table_path(char *path)
     if (!prefix) {
         return -ENOMEM;
     }
-    rc = root_take(&root);
+    rc = vfs_root_take(&root);
     if (rc == 0 && root.node == root.mnt->root) {
         k_strncpy(prefix, rcu_dereference(const char, root.mnt->covered_path),
                   VFS_COVERED_PATH_MAX);
@@ -12473,7 +12472,7 @@ static int unmount_target(const char *target, char *out)
     int rc;
 
     if (current_proc && current_proc->fs->root_mnt) {
-        rc = root_take(&root);
+        rc = vfs_root_take(&root);
         if (rc != 0) {
             return rc;
         }
@@ -13212,7 +13211,7 @@ int vfs_pivot_mounts(const char *new_root, const char *put_old, struct vfs_ref *
     while (rc == 1) {
         vfs_seq_wait(&seq);
         vfs_stamp_init(&since, seq, 1);
-        rc = root_take(&old->root);
+        rc = vfs_root_take(&old->root);
         if (rc != 0) {
             break;
         }
@@ -13502,109 +13501,119 @@ static void hold_release(struct vfs_mount *mnt, void *node)
     }
 }
 
-void vfs_dirs_change(struct fs_struct *fs, int begin)
+/** The bytes of `s` with its end, or 0 for NULL. */
+static uint32_t text_size(const char *s)
 {
-    uint32_t flags = spin_lock_irqsave(&fs->lock);
+    return s ? (uint32_t)k_strlen(s) + 1 : 0;
+}
 
-    if (begin) {
-        walk_count_begin(&fs->dirs);
+/** Exchange the directory `*mnt`, `*node` of a `fs_struct` for `*ref`. The
+ * caller holds the record's lock. */
+static void dir_exchange(struct vfs_mount **mnt, void **node, struct vfs_ref *ref)
+{
+    struct vfs_ref was;
+
+    was.mnt = *mnt;
+    was.node = *node;
+    *mnt = ref->mnt;
+    *node = ref->node;
+    *ref = was;
+}
+
+/** Hold the directory `r` for a `fs_struct`, as `hold_release` lets go of it:
+ * the node, and the mount's count. */
+static void dir_hold(const struct vfs_ref *r)
+{
+    if (r->mnt) {
+        node_hold(r->mnt, r->node);
+        vfs_mount_get(r->mnt);
+    }
+}
+
+/** The directory `r`, or for NULL and for the root of the mount table, which a
+ * record keeps as no root of its own, none. */
+static struct vfs_ref dir_kept(const struct vfs_ref *r, int root)
+{
+    struct vfs_ref dir = {NULL, NULL};
+
+    if (r && r->mnt && !(root && r->mnt == vfs_root_mount() && r->node == r->mnt->root)) {
+        dir = *r;
+    }
+    return dir;
+}
+
+/**
+ * KRFFS, the boot root and a mounted volume, has no `hold`: the record takes
+ * only the mount's count, and keeps the node for `rmdir`, which answers EBUSY
+ * for a directory that is a working directory. The store is a change of the
+ * walk sequence and of the record's count, so that a walk that began before it
+ * goes again, but none without the big lock of a process with other
+ * directories. A stamp of the one sequence is asked twice: where the change
+ * begins, which counts the walks that lose (`vfs_stamp_begin_as`), and under
+ * the lock.
+ */
+int vfs_dirs_store(struct fs_struct *fs, const struct vfs_dirs_new *to, const struct vfs_stamp *st)
+{
+    struct vfs_ref cwd = dir_kept(to->cwd, 0), root = dir_kept(to->root, 1);
+    uint32_t len = text_size(to->path), flags;
+    const char *name = to->root_name, *was;
+    char *text = NULL, *old;
+    int rc = len > VFS_PATH_MAX ? -ENAMETOOLONG : 0;
+
+    if (rc == 0 && len > sizeof(fs->cwd)) {
+        text = kmalloc(len);
+        rc = text ? 0 : -ENOMEM;
+    }
+    if (rc != 0) {
+        vfs_text_free(name);
+        return rc;
+    }
+    if (text) {
+        k_memcpy(text, to->path, len);
+    }
+    dir_hold(&cwd);
+    dir_hold(&root);
+    if (!st || st->path) {
+        vfs_seq_begin_as(WALK_COUNTED);
+    } else if (!vfs_stamp_begin_as(st, WALK_COUNTED)) {
+        rc = -EAGAIN;
+        goto out;
+    }
+    flags = spin_lock_irqsave(&fs->lock);
+    if ((st && !vfs_stamp_holds(st)) || (to->since && fs->dirs.moves != *to->since)) {
+        rc = -EAGAIN;
     } else {
+        walk_count_begin(&fs->dirs);
+        if (to->path) {
+            if (!text) {
+                k_memcpy(fs->cwd, to->path, len);
+            }
+            old = fs->cwd_long;
+            fs->cwd_long = text;
+            text = old;
+        }
+        if (to->cwd) {
+            dir_exchange(&fs->cwd_mnt, &fs->cwd_node, &cwd);
+        }
+        if (to->root) {
+            dir_exchange(&fs->root_mnt, &fs->root_node, &root);
+            if (name || !root.mnt || !fs->root_mnt || root.node != fs->root_node ||
+                mount_base(root.mnt) != mount_base(fs->root_mnt)) {
+                was = fs->root_name;
+                fs->root_name = name;
+                name = was;
+            }
+        }
         walk_count_end(&fs->dirs);
     }
     spin_unlock_irqrestore(&fs->lock, flags);
-}
-
-/**
- * The new directory is stored before the old one is let go of, since the
- * put may sleep: a thread that shares the working directory (CLONE_FS) and
- * changes it meanwhile replaces a hold that is in the record, and the pair
- * in the record stays the directory its path names. KRFFS, the boot root
- * and a mounted volume, has no `hold`: the working directory takes only the
- * mount's count, and the record keeps its node for `rmdir`, which answers
- * EBUSY for a directory that is a working directory. The store is a change
- * of the walk sequence and of the record's count, as the root's is.
- */
-void vfs_fs_cwd_set(struct fs_struct *fs, struct vfs_mount *mnt, void *node)
-{
-    struct vfs_mount *was;
-    void *was_node;
-    uint32_t flags;
-
-    if (mnt) {
-        node_hold(mnt, node);
-        vfs_mount_get(mnt);
-    }
-    vfs_seq_begin_as(WALK_COUNTED);
-    vfs_dirs_change(fs, 1);
-    flags = spin_lock_irqsave(&fs->lock);
-    was = fs->cwd_mnt;
-    was_node = fs->cwd_node;
-    fs->cwd_mnt = mnt;
-    fs->cwd_node = mnt ? node : 0;
-    spin_unlock_irqrestore(&fs->lock, flags);
-    vfs_dirs_change(fs, 0);
     vfs_seq_end_as(WALK_COUNTED);
-    hold_release(was, was_node);
-}
-
-void vfs_cwd_set(struct process *p, struct vfs_mount *mnt, void *node)
-{
-    vfs_fs_cwd_set(p->fs, mnt, node);
-}
-
-/**
- * The new root is stored before the old one is let go of, since the put may
- * sleep: a thread that shares the root (CLONE_FS) and resolves a path
- * meanwhile finds one of the two roots in the record, never none, which
- * would be the root of the mount table. The store is a change of the walk
- * sequence and of the record's count (`vfs_dirs_change`), so a walk that
- * began before it goes again, but none without the big lock of a process
- * with other directories.
- */
-void vfs_fs_root_set(struct fs_struct *fs, struct vfs_mount *mnt, void *node)
-{
-    struct vfs_mount *was;
-    void *was_node;
-    uint32_t flags;
-
-    if (mnt && mnt == vfs_root_mount() && node == mnt->root) {
-        mnt = 0;
-    }
-    if (mnt) {
-        node_hold(mnt, node);
-        vfs_mount_get(mnt);
-    }
-    was = fs->root_mnt;
-    was_node = fs->root_node;
-    if (!mnt || !was || node != was_node || mount_base(mnt) != mount_base(was)) {
-        vfs_root_name(fs, NULL);
-    }
-    vfs_seq_begin_as(WALK_COUNTED);
-    vfs_dirs_change(fs, 1);
-    flags = spin_lock_irqsave(&fs->lock);
-    was = fs->root_mnt;
-    was_node = fs->root_node;
-    fs->root_mnt = mnt;
-    fs->root_node = mnt ? node : 0;
-    spin_unlock_irqrestore(&fs->lock, flags);
-    vfs_dirs_change(fs, 0);
-    vfs_seq_end_as(WALK_COUNTED);
-    hold_release(was, was_node);
-}
-
-void vfs_root_set(struct process *p, struct vfs_mount *mnt, void *node)
-{
-    vfs_fs_root_set(p->fs, mnt, node);
-}
-
-void vfs_root_name(struct fs_struct *fs, const char *name)
-{
-    uint32_t flags = spin_lock_irqsave(&fs->lock);
-    const char *was = fs->root_name;
-
-    fs->root_name = name;
-    spin_unlock_irqrestore(&fs->lock, flags);
-    vfs_text_free(was);
+out:
+    kfree(text);
+    vfs_text_free(name);
+    hold_release(cwd.mnt, cwd.node);
+    hold_release(root.mnt, root.node);
+    return rc;
 }
 
 /** Take one more hold on the directory `node` of `mnt`, for another
@@ -13627,15 +13636,9 @@ static int dir_big(const struct vfs_mount *mnt)
     return mnt != NULL && !vfs_mount_base(mnt)->type->reads_unlocked;
 }
 
-/** The bytes of `s` with its end, or 0 for NULL. */
-static uint32_t text_size(const char *s)
-{
-    return s ? (uint32_t)k_strlen(s) + 1 : 0;
-}
-
 int vfs_dirs_copy(struct fs_struct *to, struct fs_struct *from)
 {
-    uint32_t path_room = 0, name_room = 0, path, name, moves, flags;
+    uint32_t path_room = 0, name_room = 0, path, name, flags;
     char *text = NULL, *root = NULL;
     int rc = 0;
 
@@ -13659,8 +13662,7 @@ int vfs_dirs_copy(struct fs_struct *to, struct fs_struct *from)
             return -ENOMEM;
         }
     }
-    if (!bkl_held() && (dir_big(from->cwd_mnt) || dir_big(from->root_mnt) ||
-                        !walk_count_read(&from->dirs, &moves))) {
+    if (!bkl_held() && (dir_big(from->cwd_mnt) || dir_big(from->root_mnt))) {
         rc = -EAGAIN;
     } else {
         hold_copy(from->cwd_mnt, from->cwd_node);

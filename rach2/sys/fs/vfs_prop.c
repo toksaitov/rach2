@@ -726,30 +726,32 @@ static void place_from(const char *root, const char *at, char *out)
 /**
  * Change the working directory's path in `fs`, which the caller holds
  * (`proc_fs_hold`) and whose directory lies in the tree moved from the place
- * `was` to `now`, as a working directory that moves is named by its new path on
- * Linux. `root` is the path of the process's root, and `a` and `b` are path
- * pages. A path that does not fit stays as it is.
+ * `was` to `now`, both as the process names them (`place_from`) and in path
+ * pages, as a working directory that moves is named by its new path on Linux.
+ * `now` is written over, and `cwd` is a third page. A path that would not fit
+ * becomes that of the tree. The process may change its directory meanwhile,
+ * alone and without the big lock, so the path is made again until it is stored
+ * in the record it was read from.
  */
-static void cwd_follow(struct fs_struct *fs, const char *root, const char *was, const char *now,
-                       char *a, char *b)
+static void cwd_follow(struct fs_struct *fs, const char *was, char *now, char *cwd)
 {
-    const char *cwd = fs_cwd(fs);
-    uint32_t n;
+    uint32_t from = was[1] == '\0' ? 0 : (uint32_t)k_strlen(was);
+    uint32_t to = now[1] == '\0' ? 0 : (uint32_t)k_strlen(now);
+    struct vfs_dirs_new next = {NULL, NULL, NULL, NULL, NULL};
+    uint32_t since;
 
-    place_from(root, was, a);
-    n = a[1] == '\0' ? 0 : (uint32_t)k_strlen(a);
-    if (!place_in(cwd, a, n)) {
-        return;
-    }
-    place_from(root, now, b);
-    k_strncpy(a, cwd + n, VFS_PATH_MAX);
-    n = b[1] == '\0' ? 0 : (uint32_t)k_strlen(b);
-    if (n + k_strlen(a) + 1 > VFS_PATH_MAX || (a[0] == '\0' && n == 0)) {
-        (void)fs_cwd_set(fs, b);
-        return;
-    }
-    k_strncpy(b + n, a, VFS_PATH_MAX - n);
-    (void)fs_cwd_set(fs, b);
+    next.path = now;
+    next.since = &since;
+    do {
+        since = fs_dirs_read(fs, cwd, NULL);
+        if (!place_in(cwd, was, from)) {
+            return;
+        }
+        now[to ? to : 1] = '\0';
+        if (cwd[from] != '\0' && to + k_strlen(cwd + from) + 1 <= VFS_PATH_MAX) {
+            k_strncpy(now + to, cwd + from, VFS_PATH_MAX - to);
+        }
+    } while (vfs_dirs_store(fs, &next, NULL) == -EAGAIN);
 }
 
 /** Whether a thread of a lower pid shares the working directory of `p`. The
@@ -799,7 +801,7 @@ static process_t *cwd_next(const struct vfs_mount *top, uint32_t after)
  * sleep, so each process is looked for again after it, and its directories
  * are held while the path changes, since its end lets go of them without the
  * big lock, which this has for the holds (`proc_dir_hold`) and for the change
- * of a path that another thread reads under it (`fs_cwd`). */
+ * of a path that threads which share it read under that lock (`fs_cwd`). */
 static void cwds_follow(struct vfs_mount *top, const char *was)
 {
     char *root = path_buf_get(), *a = path_buf_get(), *b = path_buf_get();
@@ -828,11 +830,11 @@ static void cwds_follow(struct vfs_mount *top, const char *was)
         again = rc == 0 ? cwd_next(top, pid) : NULL;
         fs = again == p ? proc_fs_hold(p) : NULL;
         if (fs) {
-            vfs_seq_begin();
+            place_from(root, was, a);
             rcu_read_lock();
-            cwd_follow(fs, root, was, rcu_dereference(const char, top->covered_path), a, b);
+            place_from(root, rcu_dereference(const char, top->covered_path), b);
             rcu_read_unlock();
-            vfs_seq_end();
+            cwd_follow(fs, a, b, root);
             proc_fs_unhold(fs);
         }
         if (big) {
