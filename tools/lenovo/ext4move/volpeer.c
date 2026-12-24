@@ -386,7 +386,7 @@ static int take_job(struct job *j, int writing)
 static void take_place(const char *dir)
 {
     char path[LINE_LEN], text[32];
-    long pid = 0;
+    long pid;
     ssize_t n;
     int fd, i;
 
