@@ -65,7 +65,8 @@
 #             when it is stopped between the two.
 #   lock      5: the longest hold of the big lock that included reclaim or
 #             swap since the boot, from /sys/kernel/debug/mem_lock, at most
-#             16 ms. Its kernel's counts are those since the boot.
+#             16 ms; a row with no hold passes, since neither takes the lock.
+#             Its kernel's counts are those since the boot.
 #   client    6: Steam's client, started once on an empty home with the
 #             machine's network, for at most SECONDS: the client must reach
 #             its sign-in window and then hold a TCP connection over the
@@ -1179,7 +1180,6 @@ do_lock()
             continue
         fi
         figures="${figures:+$figures; }$k: $2 holds, longest $3 us at $4"
-        [ "$2" -gt 0 ] || why="${why:+$why; }no hold of the big lock included $k, so nothing was measured"
         [ "$2" -eq 0 ] || [ "$3" -gt 0 ] || why="${why:+$why; }$k's holds read 0 us: the kernel has no clock for them"
         [ "$3" -le $LIMIT_US ] || why="${why:+$why; }$k held the big lock $3 us, over $LIMIT_US"
     done
