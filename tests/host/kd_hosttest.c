@@ -140,17 +140,6 @@ unsigned int arch_atomic_xchg(volatile unsigned int *p, unsigned int value)
     return was;
 }
 
-void mutex_lock(struct mutex *m)
-{
-    (void)m;
-    CHECK(locks_held == 0, "a mutex is taken under no spinlock");
-}
-
-void mutex_unlock(struct mutex *m)
-{
-    (void)m;
-}
-
 /** The console's settings, which nothing changes beside a save. */
 void tty_termios_of(struct tty *t, struct ktermios *out)
 {
