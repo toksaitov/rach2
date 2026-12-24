@@ -103,16 +103,13 @@ static uint32_t hdr_word(const uint8_t *h, uint32_t at)
            ((uint32_t)h[at + 3u] << 24);
 }
 
-/** Let go of what `sf` holds and clear it. The claims are the device tree's,
- * under the big lock. */
+/** Let go of what `sf` holds and clear it. */
 static void file_release(struct swap_file *sf)
 {
     uint32_t flags;
 
-    if (sf->partition && sf->claim >= 0) {
-        bkl_enter();
-        devfs_release_claim(sf->claim);
-        bkl_exit();
+    if (sf->partition) {
+        devfs_window_release(sf->view, sf->claim);
     }
     if (sf->wres) {
         fd_ofd_unref(sf->wres);
@@ -132,39 +129,28 @@ static void file_release(struct swap_file *sf)
  * meets them while swap is on. 0; -ENODEV for no such device; -EINVAL for
  * a device that is no window or a loop device, whose transfers go through
  * a file system; -EROFS for a medium that refuses writes; -EBUSY for a
- * range a mount or another area holds. Under the big lock, which the device
- * tree's nodes and claims need.
+ * range a mount or another area holds.
  */
 static int take_partition(struct swap_file *sf, const struct vfs_stat *st)
 {
-    char name[DEVFS_NODE_NAME_MAX];
-    struct block_device *view, *backing;
-    char dev[64];
-    uint64_t first, count;
-    int rc;
+    struct block_device *view;
+    int claim, rc = devfs_number_claim(st->rdev, &view, &claim);
 
-    if (!devfs_name_of(1, st->rdev, name) || k_strlen(name) + 6u > sizeof(dev)) {
-        return -ENODEV;
-    }
-    k_strncpy(dev, "/dev/", sizeof(dev));
-    k_strncpy(dev + 5, name, sizeof(dev) - 5u);
-    rc = devfs_window_of(dev, &view, &backing, &first, &count);
     if (rc != 0) {
         return rc == -ENOENT ? -ENODEV : rc;
     }
-    if (!backing || (view->flags & BLOCK_CALLER_SYNC)) {
-        return -EINVAL;
+    if (claim < 0 || (view->flags & BLOCK_CALLER_SYNC)) {
+        rc = -EINVAL;
+    } else if (view->flags & BLOCK_READ_ONLY) {
+        rc = -EROFS;
     }
-    if (view->flags & BLOCK_READ_ONLY) {
-        return -EROFS;
-    }
-    rc = devfs_claim(backing, first, first + count - 1u);
-    if (rc < 0) {
+    if (rc != 0) {
+        devfs_window_release(view, claim);
         return rc;
     }
     sf->partition = 1;
     sf->view = view;
-    sf->claim = rc;
+    sf->claim = claim;
     return 0;
 }
 
@@ -609,7 +595,8 @@ static int area_make(int index, const struct swap_file *sf, const uint8_t *h, ui
 }
 
 /** Whether `ref` names what an area in use holds: its partition's device or
- * its file. The index, or -1. Under the big lock, as `take_partition`. */
+ * its file. The index, or -1. Under `_swapon_mutex`, which keeps an area and
+ * with it the claim that keeps its view. */
 static int area_of(const struct vfs_ref *ref, const struct vfs_stat *st)
 {
     int i;
@@ -621,18 +608,8 @@ static int area_of(const struct vfs_ref *ref, const struct vfs_stat *st)
             continue;
         }
         if (sf->partition && (st->mode & 0170000u) == 0060000u) {
-            char name[DEVFS_NODE_NAME_MAX];
-            struct block_device *view, *backing;
-            uint64_t first, count;
-            char dev[64];
-
-            if (devfs_name_of(1, st->rdev, name) && k_strlen(name) + 6u <= sizeof(dev)) {
-                k_strncpy(dev, "/dev/", sizeof(dev));
-                k_strncpy(dev + 5, name, sizeof(dev) - 5u);
-                if (devfs_window_of(dev, &view, &backing, &first, &count) == 0 &&
-                    view == sf->view) {
-                    return i;
-                }
+            if (devfs_number_view(st->rdev) == sf->view) {
+                return i;
             }
         } else if (!sf->partition && vfs_mount_base(ref->mnt) == vfs_mount_base(sf->mnt) &&
                    ref->node == sf->node) {
@@ -644,20 +621,16 @@ static int area_of(const struct vfs_ref *ref, const struct vfs_stat *st)
 
 /**
  * Take what `path` names for `sf`, a cleared record, unless an area has it, and
- * give its size in bytes in `*bytes`. The big lock is held for the walk and
- * for the device tree alone: a file's locks are its own. 0 or `swap_on`'s
- * errno, with what `sf` took by then for `file_release`.
+ * give its size in bytes in `*bytes`. 0 or `swap_on`'s errno, with what `sf`
+ * took by then for `file_release`.
  */
 static int take_path(struct swap_file *sf, const char *path, uint64_t *bytes)
 {
     struct vfs_ref ref;
     struct vfs_stat st;
-    int rc;
+    int rc = vfs_resolve(0, path, 0, &ref, 0, 0);
 
-    bkl_enter();
-    rc = vfs_resolve(0, path, 0, &ref, 0, 0);
     if (rc != 0) {
-        bkl_exit();
         return rc;
     }
     vfs_node_lock(&ref);
@@ -673,7 +646,6 @@ static int take_path(struct swap_file *sf, const char *path, uint64_t *bytes)
     } else if (rc == 0 && (st.mode & 0170000u) != 0100000u) {
         rc = -EINVAL;
     } else if (rc == 0) {
-        bkl_exit();
         rc = take_file(sf, &ref);
         if (rc == 0) {
             vfs_leave(ref.mnt); /* the open keeps the mount; the node's hold moved to it */
@@ -681,11 +653,9 @@ static int take_path(struct swap_file *sf, const char *path, uint64_t *bytes)
             *bytes = st.size;
             return 0;
         }
-        bkl_enter();
     }
     vfs_node_unlock(&ref);
     vfs_ref_release(&ref);
-    bkl_exit();
     *bytes = st.size;
     return rc;
 }
@@ -754,8 +724,7 @@ int swap_on(const char *path, int flags)
 /**
  * Find the area whose device or file `path` names, once what is committed fits
  * without it, as Linux's swapoff asks first (security_vm_enough_memory_mm),
- * which only overcommit 2 refuses: its index, or `swap_off`'s errno. The big
- * lock is held for the walk and the device tree, as in `take_path`.
+ * which only overcommit 2 refuses: its index, or `swap_off`'s errno.
  */
 static int off_find(const char *path)
 {
@@ -764,14 +733,12 @@ static int off_find(const char *path)
     int index = -1, rc;
 
     mutex_lock(&_swapon_mutex);
-    bkl_enter();
     rc = vfs_resolve(0, path, 0, &ref, 0, 0);
     if (rc == 0) {
         rc = vfs_getattr(ref.mnt, ref.node, &st);
         index = rc == 0 ? area_of(&ref, &st) : -1;
         vfs_ref_release(&ref);
     }
-    bkl_exit();
     if (rc == 0 && index < 0) {
         rc = -EINVAL;
     }

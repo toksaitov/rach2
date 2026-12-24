@@ -2500,8 +2500,7 @@ int filemap_writeback_all(void)
  * unmount has drained those. Called by the unmount after its operations
  * drained and before the file system is written; no step of the unmount
  * after this one can fail and return the mount to active (`unmount_mount`),
- * so the dropped stores never belong to a live mount. Under the big lock,
- * and this may sleep.
+ * so the dropped stores never belong to a live mount. May sleep.
  */
 void filemap_unmount(struct vfs_mount *mnt)
 {

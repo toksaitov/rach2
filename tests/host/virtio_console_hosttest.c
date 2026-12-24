@@ -629,6 +629,21 @@ void mutex_unlock(struct mutex *mx)
     mx->owner = 0;
 }
 
+/** Take `mx` if it is free. */
+int mutex_trylock(struct mutex *mx)
+{
+    if (mx->owner) {
+        return 0;
+    }
+    mutex_lock(mx);
+    return 1;
+}
+
+int sched_is_enabled(void)
+{
+    return 1;
+}
+
 /** The console's service, which here only counts: a reader that is not
  * yet running. */
 static void rx_notify(void)

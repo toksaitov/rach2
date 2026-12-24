@@ -279,6 +279,10 @@ struct devfs_entry {
 static uint8_t raw_batch[DEVFS_RAW_BATCH_STATIC_SECTORS * BLOCK_SECTOR_SIZE]
     __attribute__((aligned(4096)));
 
+/* The count of the driver calls and who has the staging buffers, which the
+ * transfers of every raw window and loop device share. A leaf. */
+static struct spinlock raw_lock = SPINLOCK_INIT_NAMED("devfs_raw");
+
 /* The driver calls the raw windows have made (`devfs_raw_calls`). */
 static uint64_t raw_calls;
 
@@ -297,7 +301,7 @@ static wait_queue_t raw_batch_wq;
 static int raw_batch_free(void *arg)
 {
     (void)arg;
-    return raw_batch_holder == -1;
+    return *(const volatile int *)&raw_batch_holder == -1;
 }
 
 /* How many heap batches may be out at once, 8 MiB at the most; a caller
@@ -317,8 +321,9 @@ static uint32_t raw_batches_out;
 static uint8_t *raw_batch_take(uint32_t *sectors, uint32_t want, block_device_t *device)
 {
     uint32_t most = block_max_sectors(device);
-    uint32_t n = want < most ? want : most;
+    uint32_t n = want < most ? want : most, flags;
     uint8_t *batch = 0;
+    int pooled, taken = 0;
 
     if (n > RAW_BATCH_SECTORS) {
         n = RAW_BATCH_SECTORS;
@@ -326,18 +331,31 @@ static uint8_t *raw_batch_take(uint32_t *sectors, uint32_t want, block_device_t 
     if (n == 0) {
         n = 1;
     }
-    if (raw_batches_out < RAW_BATCH_POOL) {
+    flags = spin_lock_irqsave(&raw_lock);
+    pooled = raw_batches_out < RAW_BATCH_POOL;
+    raw_batches_out += (uint32_t)pooled;
+    spin_unlock_irqrestore(&raw_lock, flags);
+    if (pooled) {
         batch = kalloc_pages_try((n * BLOCK_SECTOR_SIZE + PAGE_SIZE - 1) / PAGE_SIZE, 0);
+        if (batch) {
+            *sectors = n;
+            return batch;
+        }
+        flags = spin_lock_irqsave(&raw_lock);
+        raw_batches_out--;
+        spin_unlock_irqrestore(&raw_lock, flags);
     }
-    if (batch) {
-        raw_batches_out++;
-        *sectors = n;
-        return batch;
+    while (!taken) {
+        flags = spin_lock_irqsave(&raw_lock);
+        taken = raw_batch_holder == -1;
+        if (taken) {
+            raw_batch_holder = current_proc ? (int)current_proc->pid : 0;
+        }
+        spin_unlock_irqrestore(&raw_lock, flags);
+        if (!taken) {
+            wq_wait_event_nointr(&raw_batch_wq, raw_batch_free, 0);
+        }
     }
-    while (raw_batch_holder != -1) {
-        wq_wait_event_nointr(&raw_batch_wq, raw_batch_free, 0);
-    }
-    raw_batch_holder = current_proc ? (int)current_proc->pid : 0;
     *sectors = DEVFS_RAW_BATCH_STATIC_SECTORS;
     return raw_batch;
 }
@@ -346,18 +364,40 @@ static uint8_t *raw_batch_take(uint32_t *sectors, uint32_t want, block_device_t 
  * `raw_batch_take` gave, and wake the waiters for the static one. */
 static void raw_batch_put(uint8_t *batch, uint32_t sectors)
 {
-    if (batch != raw_batch) {
+    int pooled = batch != raw_batch;
+    uint32_t flags;
+
+    if (pooled) {
         kfree_pages(batch, (sectors * BLOCK_SECTOR_SIZE + PAGE_SIZE - 1) / PAGE_SIZE);
-        raw_batches_out--;
-        return;
     }
-    raw_batch_holder = -1;
-    wq_wake_all(&raw_batch_wq);
+    flags = spin_lock_irqsave(&raw_lock);
+    if (pooled) {
+        raw_batches_out--;
+    } else {
+        raw_batch_holder = -1;
+    }
+    spin_unlock_irqrestore(&raw_lock, flags);
+    if (!pooled) {
+        wq_wake_all(&raw_batch_wq);
+    }
+}
+
+/** Count a driver call of a raw window. */
+static void raw_called(void)
+{
+    uint32_t flags = spin_lock_irqsave(&raw_lock);
+
+    raw_calls++;
+    spin_unlock_irqrestore(&raw_lock, flags);
 }
 
 uint64_t devfs_raw_calls(void)
 {
-    return raw_calls;
+    uint32_t flags = spin_lock_irqsave(&raw_lock);
+    uint64_t calls = raw_calls;
+
+    spin_unlock_irqrestore(&raw_lock, flags);
+    return calls;
 }
 
 /*
@@ -431,7 +471,7 @@ static int32_t raw_window_read(struct disk_window *w, fd_entry_t *e, char __user
         if (chunk > batch_sectors) {
             chunk = batch_sectors;
         }
-        raw_calls++;
+        raw_called();
         rc = block_request(part, 0, lba + done, chunk, batch);
         if (rc != 0) {
             break;
@@ -555,7 +595,7 @@ static int32_t raw_window_write(struct disk_window *w, fd_entry_t *e, const char
             }
             break;
         }
-        raw_calls++;
+        raw_called();
         if (block_request(part, 1, lba + done, chunk, batch) != 0) {
             break;
         }
@@ -581,8 +621,9 @@ static int32_t dev_bootpart_read(fd_entry_t *e, char __user *buf, uint32_t count
 #define DISK_NODE_WINDOWS (DISK_PARTS + 1)
 #define DISK_MINOR_BASE   64
 
-/* A node of a disk, one of the table of the disks (../block/disk.h): a change
- * holds the big lock and `disks_lock`, and a reader either. */
+/* A node of a disk, one of the table of the disks (../block/disk.h), under
+ * `disks_lock`. What a descriptor open on the node reads of it, its disk and
+ * its part, never changes. */
 struct disk_node {
     struct devfs_entry entry; /* first, so an entry pointer is the node */
     char name[DEVFS_DISK_NAME_MAX];
@@ -972,7 +1013,7 @@ static int32_t block_read_bytes(block_device_t *part, fd_entry_t *e, char __user
         if (take > left) {
             take = left;
         }
-        raw_calls++;
+        raw_called();
         rc = block_request(part, 0, lba, sectors, batch);
         if (rc != 0) {
             break;
@@ -1013,38 +1054,6 @@ static int32_t dev_grubcore_write(fd_entry_t *e, const char __user *buf, uint32_
 }
 
 /*
- * One writer at a time across every raw window on the disk.
- *
- * A reflash is a sequence of writes at an offset each descriptor keeps for
- * itself. Two of them at once, over ranges that overlap, each write their whole
- * declared length and each report success, and what is on the platter
- * afterwards is neither image. Nothing detects that: the bytes are a mixture,
- * and a hash taken by either writer disagrees with what it sent.
- *
- * The three windows are not three disks. `/dev/disk0` is the whole drive,
- * `/dev/bootpart` is a partition inside it and `/dev/grubcore` is the gap
- * before the first one, so a whole-disk write and a kernel install address the
- * same sectors by different names. One reservation covers all three, and the
- * second writer gets EBUSY rather than a turn. Readers are not counted: a read
- * alongside a write may return a torn region, and a repair hashes the region
- * after its write has completed.
- */
-static struct disk *window_disk(const struct devfs_entry *dev);
-
-/** The last close of a raw window's description: one open for writing gives
- * back its disk's writer reservation. */
-static void raw_close(fd_entry_t *e)
-{
-    if (e->flags & FD_FLAG_WRITE) {
-        struct disk *d = window_disk(e->dev);
-
-        if (d) {
-            d->writer_held = 0;
-        }
-    }
-}
-
-/*
  * One open of /dev/grubcore at a time.
  *
  * Replacing the boot loader is a sequence: read which tail is in use, write the
@@ -1055,32 +1064,17 @@ static void raw_close(fd_entry_t *e)
  * loads recovery, so the second open is refused, not serialized. The
  * flag clears when the last descriptor for the open file closes, which process
  * exit does, so a tool that dies mid-install does not lock the device out.
+ * Under `disks_lock`.
  */
 static int grubcore_held;
 
-/** The last close of /dev/grubcore: the device may be opened again. */
-static void dev_grubcore_close(fd_entry_t *e)
-{
-    grubcore_held = 0;
-    raw_close(e);
-}
+static void window_drop(const struct devfs_entry *dev, int write);
 
-/** The last close of /dev/bootpart (`raw_close`). */
-static void dev_bootpart_close(fd_entry_t *e)
+/** The last close of a raw window's description: what its open held goes back
+ * (`window_drop`). */
+static void raw_close(fd_entry_t *e)
 {
-    raw_close(e);
-}
-
-/** The last close of a disk node: `raw_close`, and one open fewer on its
- * disk, which `disk_rescan` counts. */
-static void dev_disk_close(fd_entry_t *e)
-{
-    const struct disk_node *node = disk_node_of_fd(e);
-
-    raw_close(e);
-    if (node) {
-        node->disk->opens--;
-    }
+    window_drop(e->dev, (e->flags & FD_FLAG_WRITE) != 0);
 }
 
 /*
@@ -1263,8 +1257,13 @@ static int32_t loopctl_write(fd_entry_t *entry, const char __user *buffer, uint3
     return rc < 0 ? (int32_t)rc : (int32_t)count;
 }
 
+/* A loop device's node. For it, as for a disk's window below, a transfer holds
+ * its description, which has the offset, the block layer has locks of its own,
+ * and what a node says and who holds it is under the lock of the disks' table
+ * or of the loop devices. */
 static const struct file_ops loop_ops = {
-    loop_node_read, loop_node_write, dev_poll, loop_node_ioctl, loop_node_close, NULL, NULL, 0};
+    loop_node_read, loop_node_write, dev_poll, loop_node_ioctl, loop_node_close, NULL,
+    NULL,           DEV_PLACED};
 
 /** write of /dev/framefail: the count its first 16 bytes begin with arms
  * the test switch of the frame allocator (`paging_framefail_arm`). Returns
@@ -2110,16 +2109,16 @@ static const struct file_ops rfkill_ops = {rfkill_read,  rfkill_write, rfkill_po
                                            rfkill_close, NULL,         NULL,        DEV_FREE};
 
 static const struct file_ops grubcore_ops = {
-    dev_grubcore_read, dev_grubcore_write, dev_poll, dev_ioctl, dev_grubcore_close, NULL, NULL, 0};
+    dev_grubcore_read, dev_grubcore_write, dev_poll, dev_ioctl, raw_close, NULL, NULL, DEV_PLACED};
 static const struct file_ops bootpart_ops = {
-    dev_bootpart_read, dev_bootpart_write, dev_poll, dev_ioctl, dev_bootpart_close, NULL, NULL, 0};
+    dev_bootpart_read, dev_bootpart_write, dev_poll, dev_ioctl, raw_close, NULL, NULL, DEV_PLACED};
 /* /dev/kmsg's are kmsg.c's. */
 static const struct file_ops kmsg_ops = {kmsg_read,  kmsg_write, kmsg_poll,   kmsg_ioctl,
                                          kmsg_close, NULL,       kmsg_llseek, DEV_FREE};
 static const struct file_ops bootlog_ops = {
     dev_bootlog_read, dev_sink_write, dev_poll, dev_notty_ioctl, NULL, NULL, NULL, DEV_PLACED};
-static const struct file_ops diskwin_ops = {dev_disk_read,  dev_disk_write, dev_poll, dev_ioctl,
-                                            dev_disk_close, NULL,           NULL,     0};
+static const struct file_ops diskwin_ops = {dev_disk_read, dev_disk_write, dev_poll, dev_ioctl,
+                                            raw_close,     NULL,           NULL,     DEV_PLACED};
 
 /** Whether `dev` is a raw window a write may reach, for the writer
  * reservation: the whole disks and the two boot windows in every build, the
@@ -2152,7 +2151,10 @@ static struct disk_window *raw_window_of(const struct devfs_entry *dev)
     return 0;
 }
 
-/** The disk a raw window is on, for its writer reservation, or NULL. */
+/** The disk the raw window `dev` is on, for its writer reservation, or NULL
+ * for a device that is no window. A boot window keeps its device when it is
+ * withdrawn, so that a close finds the disk its open found. Under
+ * `disks_lock`. */
 static struct disk *window_disk(const struct devfs_entry *dev)
 {
     const struct disk_node *node = disk_node_of(dev);
@@ -2162,10 +2164,7 @@ static struct disk *window_disk(const struct devfs_entry *dev)
         return node->disk;
     }
     w = raw_window_of(dev);
-    if (!w || !w->present) {
-        return 0;
-    }
-    return disk_of(w->part.backing);
+    return w ? disk_of(w->part.backing) : 0;
 }
 
 /*
@@ -2343,7 +2342,7 @@ static int name_eq(const char *a, const char *b)
 }
 
 /** Whether disk node `j` exists right now: its window is published. Under
- * `disks_lock`, or the big lock, which its changes hold too. */
+ * `disks_lock`. */
 static int disk_node_present(int j)
 {
     return j >= 0 && j < disk_node_count && disk_nodes[j].disk->present &&
@@ -2815,7 +2814,7 @@ int devfs_opens_unlocked(const char *name)
     if (!dev_find(name, &f)) {
         return 0;
     }
-    unlocked = f.lock == DEV_REG && (!f.dev->ops || (f.dev->ops->flags & FILE_OPS_OPENS_UNLOCKED));
+    unlocked = f.lock == DEV_DISK || !f.dev->ops || (f.dev->ops->flags & FILE_OPS_OPENS_UNLOCKED);
     dev_found_end(&f);
     return unlocked;
 }
@@ -2985,8 +2984,11 @@ void devfs_disk_part_nodes(struct disk *d)
  * one disk. While a range is claimed a second overlapping mount answers
  * EBUSY, and so does a write-capable open of a raw window over it; while
  * such a descriptor is open, a claim on its range answers EBUSY. The table
- * and the single-writer rule above both decide who may write a range of
- * sectors. It is a part of the table of the disks (../block/disk.h).
+ * and the single-writer rule below both decide who may write a range of
+ * sectors. It is a part of the table of the disks (../block/disk.h): a window
+ * is found and claimed in one hold of `disks_lock`, and so a scan, which
+ * looks for a claim in the hold that takes the views out of use, never moves
+ * a view between the two.
  */
 struct claim {
     int used;
@@ -2999,43 +3001,58 @@ struct claim {
 
 static struct claim claims[DEVFS_CLAIMS];
 
-/** Whether the sectors `af` to `al` of `a` and `bf` to `bl` of `b` meet. */
-static int ranges_cross(block_device_t *a, uint64_t af, uint64_t al, block_device_t *b, uint64_t bf,
-                        uint64_t bl)
+/** Whether a claim meets the sectors `first` to `last` of `backing`. Under
+ * `disks_lock`. */
+static int claimed(block_device_t *backing, uint64_t first, uint64_t last)
 {
-    return a == b && af <= bl && bf <= al;
-}
-
-int devfs_claim(block_device_t *backing, uint64_t first, uint64_t last)
-{
-    struct disk *d = disk_of(backing);
-    uint32_t flags;
     int i;
 
-    if (d && d->writer_held && first <= d->writer_last && d->writer_first <= last) {
+    for (i = 0; i < DEVFS_CLAIMS; i++) {
+        if (claims[i].used && claims[i].backing == backing && first <= claims[i].last &&
+            claims[i].first <= last) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/** The range of the raw window `w` on the physical device under it, for the
+ * claim rules. Under `disks_lock`. */
+static void window_range(const struct disk_window *w, block_device_t **backing, uint64_t *first,
+                         uint64_t *last)
+{
+    *backing = block_physical(w->part.backing);
+    *first = w->part.start_lba;
+    *last = w->part.start_lba + block_sectors(&w->part.device) - 1;
+}
+
+/** Claim the sectors of the window `w`: the claim's index, -EBUSY while an
+ * overlapping claim or the writer reservation of a raw descriptor over the
+ * range exists, or -ENOMEM when every claim is taken. Under `disks_lock`. */
+static int window_claim(const struct disk_window *w)
+{
+    const struct disk *d;
+    struct claim c;
+    int i;
+
+    c.used = 1;
+    window_range(w, &c.backing, &c.first, &c.last);
+    d = disk_of(c.backing);
+    if ((d && d->writer_held && c.first <= d->writer_last && d->writer_first <= c.last) ||
+        claimed(c.backing, c.first, c.last)) {
         return -EBUSY;
     }
     for (i = 0; i < DEVFS_CLAIMS; i++) {
-        if (claims[i].used && ranges_cross(backing, first, last, claims[i].backing, claims[i].first,
-                                           claims[i].last)) {
-            return -EBUSY;
-        }
-    }
-    for (i = 0; i < DEVFS_CLAIMS; i++) {
         if (!claims[i].used) {
-            flags = disks_lock();
-            claims[i].used = 1;
-            claims[i].backing = backing;
-            claims[i].first = first;
-            claims[i].last = last;
-            disks_unlock(flags);
+            claims[i] = c;
             return i;
         }
     }
     return -ENOMEM;
 }
 
-void devfs_release_claim(int claim)
+/** Give back the claim of index `claim`, -1 for none. */
+static void claim_release(int claim)
 {
     uint32_t flags;
 
@@ -3046,47 +3063,49 @@ void devfs_release_claim(int claim)
     }
 }
 
-int devfs_disk_claimed(const struct disk *d)
+int devfs_disk_claims(const struct disk *d)
 {
-    int i;
+    int i, n = 0;
 
     for (i = 0; i < DEVFS_CLAIMS; i++) {
-        if (claims[i].used && claims[i].backing == d->dev) {
-            return 1;
-        }
+        n += claims[i].used && claims[i].backing == d->dev;
     }
-    return 0;
+    return n;
 }
 
-/** Whether a claim meets the sectors `first` to `last` of `backing`. */
-static int claimed(block_device_t *backing, uint64_t first, uint64_t last)
+/**
+ * Claim the window that `f` found, whose lock this lets go of, for a mount or
+ * an area of swap: `devfs_window_claim`. The disk nodes are found under
+ * `disks_lock`, which is kept to the claim; a boot window, an entry of the
+ * table, is asked again under it whether it is published.
+ */
+static int found_claim(struct dev_found *f, struct block_device **view, int *claim)
 {
-    int i;
+    const struct devfs_entry *dev = f->dev;
+    int locked = f->lock == DEV_DISK, rc;
+    struct disk_window *w;
+    uint32_t flags = f->flags;
 
-    for (i = 0; i < DEVFS_CLAIMS; i++) {
-        if (claims[i].used && ranges_cross(backing, first, last, claims[i].backing, claims[i].first,
-                                           claims[i].last)) {
-            return 1;
+    if (!locked) {
+        dev_found_end(f);
+        if (dev->ops == &loop_ops) {
+            *view = loop_mount_hold(devfs_loop_index(dev));
+            return *view ? 0 : -ENXIO;
         }
+        if (dev->ops != &bootpart_ops) {
+            return -EINVAL;
+        }
+        flags = disks_lock();
     }
-    return 0;
-}
-
-/** The range of the raw window `dev` on the physical device under it, for
- * the claim rules: 0, or -ENXIO for a device that is no raw window or one
- * not published. */
-static int window_range(const struct devfs_entry *dev, block_device_t **backing, uint64_t *first,
-                        uint64_t *last)
-{
-    struct disk_window *w = raw_window_of(dev);
-
-    if (!w || !w->present) {
-        return -ENXIO;
+    w = raw_window_of(dev);
+    rc = w->present ? window_claim(w) : -ENOENT;
+    if (rc >= 0) {
+        *view = &w->part.device;
+        *claim = rc;
+        rc = 0;
     }
-    *backing = block_physical(w->part.backing);
-    *first = w->part.start_lba;
-    *last = w->part.start_lba + block_sectors(&w->part.device) - 1;
-    return 0;
+    disks_unlock(flags);
+    return rc;
 }
 
 /**
@@ -3096,102 +3115,136 @@ static int window_range(const struct devfs_entry *dev, block_device_t **backing,
  * formatted without one does; the claim rules keep a whole-disk mount and a
  * partition's from overlapping.
  */
-int devfs_window_of(const char *path, block_device_t **view, block_device_t **backing,
-                    uint64_t *first, uint64_t *count)
+int devfs_window_claim(const char *path, struct block_device **view, int *claim)
 {
-    const struct devfs_entry *dev;
-    const struct disk_node *node;
-    struct disk_window *w = 0;
     struct dev_found f;
 
+    *view = NULL;
+    *claim = -1;
     if (path[0] != '/' || path[1] != 'd' || path[2] != 'e' || path[3] != 'v' || path[4] != '/') {
         return -EINVAL;
     }
-    if (!dev_find(path + 5, &f)) {
-        return -ENOENT;
-    }
-    dev = f.dev;
-    dev_found_end(&f);
-    if (dev->ops == &loop_ops) {
-        block_device_t *loop = loop_attached_at(devfs_loop_index(dev));
-
-        if (!loop) {
-            return -ENXIO;
-        }
-        *view = loop;
-        *backing = 0;
-        *first = 0;
-        *count = block_sectors(loop);
-        return 0;
-    }
-    node = disk_node_of(dev);
-    if (dev->ops == &bootpart_ops) {
-        w = &bootpart;
-    } else if (node) {
-        w = disk_node_window(node);
-    }
-    if (!w) {
-        return -EINVAL;
-    }
-    if (!w->present) {
-        return -ENOENT;
-    }
-    *view = &w->part.device;
-    *backing = block_physical(w->part.backing);
-    *first = w->part.start_lba;
-    *count = block_sectors(&w->part.device);
-    return 0;
+    return dev_find(path + 5, &f) ? found_claim(&f, view, claim) : -ENOENT;
 }
 
-/**
- * Whether an open of `dev` with `flags` must wait for another's close: the
- * GRUB core image while it is open, and a raw window opened for writing
- * while its disk has a writer or a mounted volume claims its range.
- */
-static int devfs_open_busy(const struct devfs_entry *dev, int flags)
+int devfs_number_claim(uint32_t rdev, struct block_device **view, int *claim)
 {
-    struct disk *d;
+    struct dev_found f;
+
+    *view = NULL;
+    *claim = -1;
+    return dev_find_number(1, rdev, &f) ? found_claim(&f, view, claim) : -ENOENT;
+}
+
+const struct block_device *devfs_number_view(uint32_t rdev)
+{
+    const struct block_device *view = NULL;
+    struct dev_found f;
+
+    if (dev_find_number(1, rdev, &f)) {
+        if (f.lock == DEV_DISK) {
+            view = &raw_window_of(f.dev)->part.device;
+        }
+        dev_found_end(&f);
+    }
+    return view;
+}
+
+void devfs_window_release(struct block_device *view, int claim)
+{
+    claim_release(claim);
+    if (view) {
+        loop_mount_drop(view);
+    }
+}
+
+/*
+ * One writer at a time across every raw window on the disk.
+ *
+ * A reflash is a sequence of writes at an offset each descriptor keeps for
+ * itself. Two of them at once, over ranges that overlap, each write their whole
+ * declared length and each report success, and what is on the platter
+ * afterwards is neither image. Nothing detects that: the bytes are a mixture,
+ * and a hash taken by either writer disagrees with what it sent.
+ *
+ * The three windows are not three disks. `/dev/disk0` is the whole drive,
+ * `/dev/bootpart` is a partition inside it and `/dev/grubcore` is the gap
+ * before the first one, so a whole-disk write and a kernel install address the
+ * same sectors by different names. One reservation covers all three, and the
+ * second writer gets EBUSY rather than a turn. Readers are not counted: a read
+ * alongside a write may return a torn region, and a repair hashes the region
+ * after its write has completed.
+ */
+
+/**
+ * Hold for an open of the raw window `dev` with the open flags `flags` what
+ * the open needs of the table of the disks, in one hold of its lock: the GRUB
+ * core image, which one description has at a time; for a window opened for
+ * writing its disk's reservation, which no other writer has and over whose
+ * range no volume is claimed; and one more open of a disk node's disk, which a
+ * scan asked for by `BLKRRPART` looks at (`disk_rescan`). `rdev` is the number
+ * the device was found with. Returns 0, for the last close to undo
+ * (`window_drop`); -EBUSY while another has one of them; or -ENXIO for a window
+ * that has gone, or a node that names another partition by now. A device that
+ * is no window holds nothing.
+ */
+static int window_hold(const struct devfs_entry *dev, uint32_t rdev, int flags)
+{
+    const struct disk_node *node = disk_node_of(dev);
+    const struct disk_window *w = raw_window_of(dev);
+    int writes = (flags & 3) != 0 && raw_write_window(dev), rc = 0;
     block_device_t *backing;
     uint64_t first, last;
+    struct disk *d;
+    uint32_t irq;
 
-    if (dev->ops == &grubcore_ops && grubcore_held) {
-        return 1;
-    }
-    if ((flags & 3) == 0 || !raw_write_window(dev)) {
+    if (!w) {
         return 0;
     }
+    irq = disks_lock();
     d = window_disk(dev);
-    if (d && d->writer_held) {
-        return 1;
-    }
-    return window_range(dev, &backing, &first, &last) == 0 && claimed(backing, first, last);
-}
-
-/**
- * Record the open of `dev` on the descriptor `e`, whose flags are set: hold
- * the GRUB core image, make a raw window opened for writing its disk's
- * writer, and count the open of a disk node and of a loop device, which
- * their last close undoes.
- */
-static void devfs_note_open(const struct devfs_entry *dev, fd_entry_t *e)
-{
-    if (dev->ops == &grubcore_ops) {
-        grubcore_held = 1;
-    }
-    if ((e->flags & FD_FLAG_WRITE) && raw_write_window(dev)) {
-        struct disk *d = window_disk(dev);
-        block_device_t *backing;
-
-        if (d && window_range(dev, &backing, &d->writer_first, &d->writer_last) == 0) {
-            d->writer_held = 1;
+    if (!w->present || (node && !d->present) || devno(dev->major, dev->minor) != rdev) {
+        rc = -ENXIO;
+    } else {
+        window_range(w, &backing, &first, &last);
+        if ((dev->ops == &grubcore_ops && grubcore_held) ||
+            (writes && ((d && d->writer_held) || claimed(backing, first, last)))) {
+            rc = -EBUSY;
         }
     }
-    if (disk_node_of(dev)) {
-        disk_node_of(dev)->disk->opens++;
+    if (rc == 0) {
+        grubcore_held |= dev->ops == &grubcore_ops;
+        if (writes && (flags & 3) != 3 && d) {
+            d->writer_held = 1;
+            d->writer_first = first;
+            d->writer_last = last;
+        }
+        if (node) {
+            node->disk->opens++;
+        }
     }
-    if (dev->ops == &loop_ops) {
-        loop_node_opened(devfs_loop_index(dev));
+    disks_unlock(irq);
+    return rc;
+}
+
+/** Give back what the open of the raw window `dev`, for writing or not as
+ * `write` says, held (`window_hold`). */
+static void window_drop(const struct devfs_entry *dev, int write)
+{
+    const struct disk_node *node = disk_node_of(dev);
+    uint32_t irq = disks_lock();
+    struct disk *d = write && raw_write_window(dev) ? window_disk(dev) : 0;
+
+    if (dev->ops == &grubcore_ops) {
+        grubcore_held = 0;
     }
+    if (d) {
+        d->writer_held = 0;
+    }
+    if (node) {
+        node->disk->opens--;
+    }
+    disks_unlock(irq);
 }
 
 /**
@@ -3275,9 +3328,13 @@ static int devfs_open_check(const struct devfs_entry *dev, int flags)
  * the reservation (`vfs_consume_still`): VFS_AGAIN when a registration or
  * another change of what paths name came meanwhile, so that the device's own
  * open never runs on an entry the walk did not find. `dev` is not to be taken
- * over by another node meanwhile (`open_found`).
+ * over by another node meanwhile (`open_found`). `rdev` is the number it was
+ * found with, by which a raw window's hold tells that its node names another
+ * partition since (`window_hold`); of the two steps of an open that can fail
+ * after the reservation, the hold and the device's own state, a device has one
+ * at most.
  */
-static int open_dev(const struct devfs_entry *dev, int flags)
+static int open_dev(const struct devfs_entry *dev, uint32_t rdev, int flags)
 {
     const char *name = dev->name;
     fd_entry_t *e;
@@ -3306,10 +3363,6 @@ static int open_dev(const struct devfs_entry *dev, int flags)
         }
     }
 
-    if (devfs_open_busy(dev, flags)) {
-        return -EBUSY;
-    }
-
     fd = fd_alloc(current_proc->fds);
     if (fd < 0) {
         return fd;
@@ -3323,8 +3376,9 @@ static int open_dev(const struct devfs_entry *dev, int flags)
     e->sock = NULL;
     e->ofd->offset = 0;
     {
-        int32_t rc = devfs_open_state(dev, e, flags);
+        int32_t rc = window_hold(dev, rdev, flags);
 
+        rc = rc != 0 ? rc : devfs_open_state(dev, e, flags);
         if (rc != 0) {
             fd_free(current_proc->fds, fd);
             return rc;
@@ -3355,7 +3409,9 @@ static int open_dev(const struct devfs_entry *dev, int flags)
     if (e->ofd) {
         e->ofd->status_flags |= OFD_OPEN_STATUS(flags) | ((uint32_t)flags & OFD_DIRECT);
     }
-    devfs_note_open(dev, e);
+    if (dev->ops == &loop_ops) {
+        loop_node_opened(devfs_loop_index(dev));
+    }
     fd_install(current_proc->fds, fd);
     return fd;
 }
@@ -3371,14 +3427,14 @@ static int open_found(struct dev_found *f, int flags)
 {
     const struct devfs_entry *dev = f->dev;
     struct reg_slot *slot = f->lock == DEV_REG ? f->slot : NULL;
-    uint32_t irq;
+    uint32_t irq, rdev = devno(dev->major, dev->minor);
     int fd, last;
 
     if (slot) {
         slot->opens++;
     }
     dev_found_end(f);
-    fd = open_dev(dev, flags);
+    fd = open_dev(dev, rdev, flags);
     if (slot) {
         irq = spin_lock_irqsave(&reg_lock);
         last = --slot->opens == 0 && !slot->node;
@@ -4114,6 +4170,29 @@ int devfs_fd_moves_offset(struct fd_entry *e)
     return e && e->type == FD_TYPE_DEVICE && e->dev && e->dev->ops == &screenlog_ops;
 }
 
+/** Publish the boot window `w` over the `count` sectors of `backing` from
+ * `first`. */
+static void window_publish(struct disk_window *w, struct block_device *backing, uint64_t first,
+                           uint64_t count)
+{
+    uint32_t flags = disks_lock();
+
+    block_partition_init(&w->part, backing, first, count);
+    w->present = 1;
+    disks_unlock(flags);
+}
+
+/** Withdraw the boot window `w`: whether it was published. */
+static int window_withdraw(struct disk_window *w)
+{
+    uint32_t flags = disks_lock();
+    int was = w->present;
+
+    w->present = 0;
+    disks_unlock(flags);
+    return was;
+}
+
 /**
  * The window is bounded below 2 GiB so the 32-bit lseek can name every byte
  * of it; the wider windows are what _llseek is for. The image tools make the
@@ -4126,8 +4205,7 @@ void devfs_bootpart_publish(struct block_device *backing, uint32_t start_lba, ui
         klog(KLOG_WARN, "devfs", "boot partition too large; /dev/bootpart absent");
         return;
     }
-    block_partition_init(&bootpart.part, backing, start_lba, sector_count);
-    bootpart.present = 1;
+    window_publish(&bootpart, backing, start_lba, sector_count);
 }
 
 /**
@@ -4140,11 +4218,7 @@ void devfs_bootpart_publish(struct block_device *backing, uint32_t start_lba, ui
  */
 int devfs_bootpart_withdraw(void)
 {
-    if (!bootpart.present) {
-        return 0;
-    }
-    bootpart.present = 0;
-    return 1;
+    return window_withdraw(&bootpart);
 }
 
 /**
@@ -4154,7 +4228,7 @@ int devfs_bootpart_withdraw(void)
  */
 void devfs_grubcore_withdraw(void)
 {
-    grubcore.present = 0;
+    (void)window_withdraw(&grubcore);
 }
 
 /**
@@ -4170,9 +4244,7 @@ void devfs_grubcore_publish(struct block_device *backing)
         klog(KLOG_WARN, "devfs", "no room for the boot loader gap; /dev/grubcore absent");
         return;
     }
-    block_partition_init(&grubcore.part, backing, MBR_GAP_FIRST_LBA,
-                         MBR_GAP_END_LBA - MBR_GAP_FIRST_LBA);
-    grubcore.present = 1;
+    window_publish(&grubcore, backing, MBR_GAP_FIRST_LBA, MBR_GAP_END_LBA - MBR_GAP_FIRST_LBA);
 }
 
 /**
@@ -4197,8 +4269,7 @@ void devfs_grubcore_publish_gpt(struct block_device *backing, const struct part_
         klog(KLOG_WARN, "devfs", "the BIOS boot partition is past the disk; /dev/grubcore absent");
         return;
     }
-    block_partition_init(&grubcore.part, backing, first, count);
-    grubcore.present = 1;
+    window_publish(&grubcore, backing, first, count);
     klog(KLOG_INFO, "devfs", "/dev/grubcore: BIOS boot partition %d, %lu sectors at LBA %lu",
          number, (unsigned long)count, (unsigned long)first);
 }

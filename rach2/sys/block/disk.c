@@ -196,6 +196,15 @@ void disk_withdraw(struct disk *d)
     sysfs_dev_kick();
 }
 
+int disk_holds(const struct disk *d)
+{
+    uint32_t flags = disks_lock();
+    int held = d->opens + devfs_disk_claims(d);
+
+    disks_unlock(flags);
+    return held;
+}
+
 void disk_release(struct disk *d)
 {
     uint32_t flags = disks_lock();
@@ -262,7 +271,7 @@ static int read_backing(void *ctx, uint64_t lba, uint32_t count, void *buf)
  * otherwise write over each other's table between the header it checked
  * and the entries it checks against it. The table is read here too, since a
  * reader of the disk's own must not find half of one. A caller that finds
- * the area held waits. */
+ * the area held waits; the flag is taken under `disks_lock`. */
 static uint8_t scan_work[PART_WORK_BYTES];
 static struct part_table scan_table;
 static int scan_busy;
@@ -272,22 +281,31 @@ static wait_queue_t scan_wq;
 static int scan_free(void *arg)
 {
     (void)arg;
-    return !scan_busy;
+    return !*(const volatile int *)&scan_busy;
 }
 
-/** Take the work area. The big lock is held, which orders the takers. */
+/** Take the work area, waiting while another scan has it, as none does at
+ * boot, where no process could wait. */
 static void scan_take(void)
 {
+    uint32_t flags = disks_lock();
+
     while (scan_busy) {
+        disks_unlock(flags);
         wq_wait_event_nointr(&scan_wq, scan_free, 0);
+        flags = disks_lock();
     }
     scan_busy = 1;
+    disks_unlock(flags);
 }
 
 /** Give the work area back. */
 static void scan_give(void)
 {
+    uint32_t flags = disks_lock();
+
     scan_busy = 0;
+    disks_unlock(flags);
     wq_wake_all(&scan_wq);
 }
 
@@ -297,15 +315,22 @@ static void scan_give(void)
  *
  * The buffer cache keys a block by its device and its number within that
  * device, so a view that moves to another place on the medium must leave no
- * block of its old place behind. A view with a held or dirty block is not
- * moved, since `disk_rescan` refuses while anything is open, and the rest
- * are dropped here, which may sleep, with the views out of reach.
+ * block of its old place behind. With `asked`, for a scan of a disk in use,
+ * a disk with a claim or a second open node keeps its views, -EBUSY: the look
+ * and the taking are one hold of the lock under which a window is opened and
+ * claimed, so nobody has a view that goes, and no block of one is held or
+ * dirty. The blocks are dropped here, which may sleep, with the views out of
+ * reach. 0 otherwise.
  */
-static void drop_table(struct disk *d, block_device_t *backing)
+static int drop_table(struct disk *d, block_device_t *backing, int asked)
 {
     uint32_t had = 0, flags = disks_lock();
     int i;
 
+    if (asked && (d->opens > 1 || devfs_disk_claims(d) != 0)) {
+        disks_unlock(flags);
+        return -EBUSY;
+    }
     for (i = 0; i < DISK_PARTS; i++) {
         had |= d->views[i].present ? 1u << i : 0u;
         d->views[i].present = 0;
@@ -318,6 +343,7 @@ static void drop_table(struct disk *d, block_device_t *backing)
             (void)bcache_invalidate(&d->views[i].part.device);
         }
     }
+    return 0;
 }
 
 /** Give `d` the table read into `scan_table` and a view of `backing` for each
@@ -346,16 +372,18 @@ static void set_table(struct disk *d, block_device_t *backing)
 }
 
 /**
- * `disk_scan_by`, with the work area held. The scan sleeps, so the views go
- * out of use before it. The table is read through the device itself, which
- * answers at boot where no process could sleep on the lag device; the views
- * go over `backing`.
+ * `disk_scan_by`, with the work area held, or `disk_rescan` with `asked`
+ * (`drop_table`). The scan sleeps, so the views go out of use before it. The
+ * table is read through the device itself, which answers at boot where no
+ * process could sleep on the lag device; the views go over `backing`.
  */
-static int scan_held(struct disk *d, block_device_t *backing, part_read_fn read)
+static int scan_held(struct disk *d, block_device_t *backing, part_read_fn read, int asked)
 {
-    int rc;
+    int rc = drop_table(d, backing, asked);
 
-    drop_table(d, backing);
+    if (rc != 0) {
+        return rc;
+    }
     rc = part_scan(&scan_table, read, d->dev, block_sectors(d->dev), scan_work);
     if (rc != 0) {
         sysfs_dev_kick(); /* the partitions it had are gone */
@@ -382,7 +410,7 @@ int disk_scan_by(struct disk *d, block_device_t *backing, part_read_fn read)
     int rc;
 
     scan_take();
-    rc = scan_held(d, backing, read);
+    rc = scan_held(d, backing, read, 0);
     scan_give();
     return rc;
 }
@@ -397,7 +425,7 @@ int disk_rescan(struct disk *d)
     int rc;
 
     scan_take();
-    rc = d->opens > 1 || devfs_disk_claimed(d) ? -EBUSY : scan_held(d, d->backing, read_backing);
+    rc = scan_held(d, d->backing, read_backing, 1);
     scan_give();
     if (rc != 0) {
         return rc;

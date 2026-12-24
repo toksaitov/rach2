@@ -127,7 +127,8 @@ void virtio_console_shutdown(void);
  * Wait until the driver's thread, a bind or a removal has ended its step, and
  * keep them and every later one out for good, for `virtio_console_shutdown`,
  * which runs where nothing can sleep. Called once by `kernel_shutdown`, while
- * the scheduler runs. The ports carry the console on.
+ * the scheduler runs, or from the debug shell with it off, where a thread
+ * stopped inside is not waited for. The ports carry the console on.
  */
 void virtio_console_park(void);
 

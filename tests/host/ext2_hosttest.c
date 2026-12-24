@@ -381,6 +381,27 @@ int vfs_ns_held_by_caller(void)
  * last of them (`vfs_wb_err_set`). */
 static int wb_err_sets, wb_err_last;
 
+/** Change the flags `mask` of the mount to those of `flags`, as the VFS
+ * does. */
+void vfs_mount_flags_set(struct vfs_mount *m, uint32_t mask, uint32_t flags)
+{
+    m->flags = (m->flags & ~mask) | (flags & mask);
+}
+
+/** Make the mount read-only for a fault and keep its first error, as the VFS
+ * does. Returns whether it was writable. */
+int vfs_mount_stop(struct vfs_mount *base, int error)
+{
+    int wrote = !(base->flags & VFS_MS_RDONLY);
+
+    base->flags |= VFS_MS_RDONLY;
+    base->stops++;
+    if (!base->write_error) {
+        base->write_error = error;
+    }
+    return wrote;
+}
+
 /** Note a write-back error recorded for the descriptions' syncs, which the
  * VFS reports and these rows read. */
 void vfs_wb_err_set(struct vfs_mount *m, int rc)
@@ -479,32 +500,13 @@ int wq_wait_event_killable(wait_queue_t *wq, wq_cond_fn cond, void *arg, const c
     return wq_wait_event_nointr(wq, cond, arg);
 }
 
-/** Change the flags `mask` of `m` to those of `flags`, as the VFS does. */
-void vfs_mount_flags_set(struct vfs_mount *m, uint32_t mask, uint32_t flags)
-{
-    m->flags = (m->flags & ~mask) | (flags & mask);
-}
-
-/** Keep the first error of `m` in `write_error` and make it read-only, as the
- * VFS does: whether it was writable. */
-int vfs_mount_failed(struct vfs_mount *m, int rc)
-{
-    int wrote = !(m->flags & VFS_MS_RDONLY);
-
-    if (!m->write_error) {
-        m->write_error = rc;
-    }
-    m->flags |= VFS_MS_RDONLY;
-    return wrote;
-}
-
 /** Record a failed write on the mounted device as the VFS does: on the mount,
  * and for the syncs to report. */
 void vfs_device_failed(block_device_t *d, uint64_t lba, int rc)
 {
     (void)lba;
     if (mnt.priv && mnt.dev == d) {
-        (void)vfs_mount_failed(&mnt, rc);
+        (void)vfs_mount_stop(&mnt, rc);
         vfs_wb_err_set(&mnt, rc);
     }
 }

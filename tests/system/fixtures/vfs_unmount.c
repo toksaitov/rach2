@@ -428,11 +428,6 @@ static int bcache_drop(struct block_device *d)
     invalidates++;
     return dirty_left;
 }
-/** Count the claims given back. */
-static void devfs_release_claim(int claim)
-{
-    claims += claim;
-}
 /** Free the mount record `m`, which shows no other mount's file system from
  * then on. */
 static void mount_release(struct vfs_mount *m)
@@ -476,19 +471,19 @@ static void filemap_unmount(struct vfs_mount *m)
     fm_last = m;
 }
 
-/* The calls of `loop_unmounted`, and those out of place: each comes once the
- * mount has given up its claim and its device, and before it leaves its
- * slot. */
-static int loop_frees, loop_misplaced;
+/* The calls of `devfs_window_release`, and those out of place: each comes once
+ * the mount has given up its device, and before it leaves its slot. */
+static int window_frees, window_misplaced;
 
-/** Let a loop device set to clear itself go. */
-static void loop_unmounted(struct block_device *d)
+/** Count the window `d` given back with its claim `claim`. */
+static void devfs_window_release(struct block_device *d, int claim)
 {
     const struct vfs_mount *m = &records[d - disks];
 
-    if (m->state != VFS_UNMOUNTING || m->dev || claims == 0)
-        loop_misplaced++;
-    loop_frees++;
+    if (m->state != VFS_UNMOUNTING || m->dev)
+        window_misplaced++;
+    claims += claim;
+    window_frees++;
 }
 
 /** Whether the caller's mount namespace sees `m`. */
@@ -779,7 +774,7 @@ static void setup(void)
     walk_node = NULL;
     fm_unmounts = fm_misplaced = 0;
     fm_last = NULL;
-    loop_frees = loop_misplaced = 0;
+    window_frees = window_misplaced = 0;
     begins = 0;
     flusher_comes = 0;
     op_stays = 0;
@@ -815,8 +810,8 @@ static void child_cases(void)
           "live child flushes without another ancestor lookup");
     check(fm_unmounts == 1 && fm_last == &records[4] && !fm_misplaced,
           "live child ends its files' pages once nothing holds it, before its sync");
-    check(loop_frees == 1 && !loop_misplaced,
-          "live child lets a loop device go once its device is free, before it leaves its slot");
+    check(window_frees == 1 && !window_misplaced,
+          "live child gives its window back once its device is free, before it leaves its slot");
     lookup_error = 0;
     check(vfs_do_umount("/mnt/a", 0) == 0 && records[0].refs == 0 && claims == 2 && syncs == 1 &&
               flushes == 1,

@@ -6232,13 +6232,10 @@ static int32_t remount_call(const isr_params_t *params, uint32_t flags)
         n = mount_path(SC_ARG(params, 1), &tpath, NULL);
     }
     if (n == 0) {
-        int big = flags & MS_BIND ? 0 : big_take();
-
         n = remount_at(
             tpath, atime_flags(flags & ~(uint32_t)(MS_REMOUNT | MS_BIND | MS_REC)),
             (flags & MS_BIND) != 0, data,
             !(flags & (VFS_MS_NOATIME | VFS_MS_NODIRATIME | VFS_MS_RELATIME | MS_STRICTATIME)));
-        big_give(big);
         path_buf_put(tpath);
     }
     kfree(data);
@@ -8351,7 +8348,8 @@ long sys_openat2(isr_params_t *params)
  * a description that names a file is released by a file system, but an end of a
  * FIFO, which names the FIFO's file, moves bytes in its pipe alone; and an
  * operation that moves the description's offset (`ops_offset_moves`) is one of
- * a framebuffer, a log device or a disk, whose data the big lock still guards.
+ * a framebuffer or a log device, whose data the big lock still guards, or of a
+ * disk, whose transfer holds the description itself (devfs.c).
  * The mount of a device node or of a synthetic node is not looked at: no
  * operation of the object touches it, the end of the description judges it and
  * the file (`fd_ofd_unref`), and `open_device_node` may add it once the
@@ -10033,12 +10031,12 @@ static long lseek_call(isr_params_t *params, fd_entry_t *entry)
  * a directory that `file_vfs_unlocked` admits, whose listing its type reads
  * under the directory's lock; a file or a directory of /proc, /sys or /dev,
  * whose seek changes the offset alone, under the description's lock
- * (`seek_listing`); a device whose every seek is to 0, or whose operations run
- * without the big lock, /dev/mem and the logs among them, whose size a seek
- * reads in one word; the framebuffer, likewise; and any descriptor the call
- * refuses without looking at its object, an O_PATH one, a pipe, a socket or a
- * terminal among them. A disk, a loop device and every other seek of a file or
- * a directory take it.
+ * (`seek_listing`); a device, a disk or a loop device among them, whose seek
+ * changes the position a transfer uses, under the description's lock that the
+ * transfer holds, reads its size in one word, or lands at 0; the framebuffer,
+ * likewise; and any descriptor the call refuses without looking at its object,
+ * an O_PATH one, a pipe, a socket or a terminal among them. Every other seek of
+ * a file or a directory takes it.
  */
 static int seek_unlocked(fd_entry_t *e, int whence)
 {
@@ -10053,9 +10051,6 @@ static int seek_unlocked(fd_entry_t *e, int whence)
     }
     if (e->type == FD_TYPE_DIR) {
         return file_vfs_unlocked(e);
-    }
-    if (e->type == FD_TYPE_DEVICE) {
-        return devfs_lseek_zero(e) || (e->ops && (e->ops->flags & FILE_OPS_UNLOCKED));
     }
     return 1;
 }

@@ -2964,7 +2964,11 @@ void virtio_console_thread_start(void)
 
 void virtio_console_park(void)
 {
-    mutex_lock(&vcon_mutex);
+    if (sched_is_enabled()) {
+        mutex_lock(&vcon_mutex);
+    } else {
+        (void)mutex_trylock(&vcon_mutex); /* a holder never runs again */
+    }
 }
 
 void virtio_console_shutdown(void)
