@@ -318,9 +318,9 @@ static void timer_clock_try(int late);
  * NTP state each second of real time that began (`rtc_seconds`), whose tick
  * length the next ticks take; carry the vDSO's clock on to the tick at that
  * rate (`vclock_tick`); and measure the gap since the last pass
- * (`latency_tick`). The caller holds `clock_pass_lock` with interrupts off,
- * and no big lock: readers of the tick on other processors read it inside
- * its sequence count (`tick_count`, clock.c).
+ * (`latency_tick`). The caller holds `clock_pass_lock` with interrupts off, and
+ * readers of the tick on other processors read it inside its sequence count
+ * (`tick_count`, clock.c).
  */
 static void timer_clock_pass(void)
 {
@@ -547,7 +547,7 @@ static void timer_service_install(void)
 }
 
 /* What each service with no timer of its own answers for the ticks until it
- * is next due, from 1 to TICK_HZ, without the big lock (sys/idle_timer.h). */
+ * is next due, from 1 to TICK_HZ (sys/idle_timer.h). */
 static uint32_t (*const service_queries[])(void) = {ata_idle_ticks, block_request_idle_ticks,
                                                     block_lag_idle_ticks, usb_idle_ticks};
 
@@ -686,9 +686,9 @@ void timer_idle_work(void)
  * Service a processor's scheduler tick, account its elapsed kernel tick units,
  * and preempt its current process.
  *
- * The tick runs without the big lock, as Linux's does (`tick_sched_handle`,
- * kernel/time/tick-sched.c:253-278, and `update_process_times`,
- * kernel/time/timer.c:2514-2529), each step under a spinlock of its own. The
+ * Each step of the tick runs under a spinlock of its own, as Linux's do
+ * (`tick_sched_handle`, kernel/time/tick-sched.c:253-278, and
+ * `update_process_times`, kernel/time/timer.c:2514-2529). The
  * boot processor's tick makes the clock's pass, which advances the tick count
  * and carries the vDSO's clock on (`timer_clock_pass`), under
  * `clock_pass_lock`, one writer at a time; another processor's tick makes it
@@ -720,18 +720,17 @@ void timer_idle_work(void)
  * handler runs with interrupts off, and nothing it calls waits on hardware.
  *
  * Then the handler counts the tick against the current thread's slice
- * (`sched_tick`) and asks for a switch once the slice
- * has run out or a thread should run first; the interrupt's end takes it
- * (`sched_irq_exit`): at once when the current process is in user mode, and at
- * the call's exit when it is inside a system call, since a switch in the
- * middle of one is unsafe; timer IRQs stay enabled during a call to keep the
- * clock and the timers going. A kernel thread defers the switch to its next
- * sleep or service point (`no_tick_switch`), as Linux without
- * CONFIG_PREEMPTION does, since its work changes state that only the big lock
- * guards. Process 0 and the debug shell's test threads are switched at once,
- * unless inside klog (`klog_inside`), in a record, a console write or a
- * console byte, as process 0 is while the debug shell prints a line; such a
- * thread gives way at a later tick.
+ * (`sched_tick`) and asks for a switch once the slice has run out or a thread
+ * should run first; the interrupt's end takes it (`sched_irq_exit`): at once
+ * when the current process is in user mode, and at the call's exit when it is
+ * inside a system call, since a switch in the middle of one is unsafe; timer
+ * IRQs stay enabled during a call to keep the clock and the timers going. A
+ * kernel thread defers the switch to its next sleep or service point
+ * (`no_tick_switch`), as Linux without CONFIG_PREEMPTION does. Process 0 and
+ * the debug shell's test threads are switched at once, unless inside klog
+ * (`klog_inside`), in a record, a console write or a console byte, as process 0
+ * is while the debug shell prints a line; such a thread gives way at a later
+ * tick.
  */
 static void timer_handler(isr_params_t *params)
 {
@@ -799,8 +798,7 @@ static void shell_lockup(const char *args)
  * the process's status SIGKILL's (`sig_complete`), which WCOREFLAG then is not
  * added to, as Linux 6.12.115's `coredump_finish` leaves out 0x80
  * (fs/coredump.c:473-474). The look for that SIGKILL and the status are one
- * region of the signals' lock, as there, and the file is written under the big
- * lock, which the file systems need. The caller has set `in_syscall` and
+ * region of the signals' lock, as there. The caller has set `in_syscall` and
  * enabled interrupts, as a system call writing the file would: the timer does
  * not switch away in the middle of the file system's work, and a disk that
  * answers only by interrupt, as a USB stick does, can be waited for.
@@ -811,9 +809,7 @@ static int32_t terminate_core(int32_t signo)
     int32_t rc;
     int dumped;
 
-    bkl_enter();
     rc = fs_core_file(signo, current_proc->rlim[RLIM_CORE].cur);
-    bkl_exit();
     flags = signal_state_lock();
     dumped = rc == 0 && !(current_proc->sig_pending & KSIG_BIT(SIGKILL));
     if (dumped) {
@@ -923,7 +919,6 @@ void terminate_current_process(int32_t signo)
         if (!debug_shell_is_home) {
             panic_init_died(); /* never returns */
         }
-        bkl_enter(); /* the end let it go; the shell runs under it */
         init_end_line(pid, current_proc->tg->exit_code);
         console_puts("Init process exited. Returning to kernel debug shell.");
 
@@ -1422,10 +1417,9 @@ static void preempt_proc_b(void)
  * it passes when both ran.
  *
  * The test is one processor's: the shell and both threads are bound to the
- * processor the shell runs on until it ends. A thread spinning in the kernel
- * holds the big lock, so on a second processor it would keep the first from
- * taking its own tick, which the round-robin turns are counted by, and the
- * shell would free a thread still running there.
+ * processor the shell runs on until it ends. On two processors the threads
+ * would take no turns, and the shell would free a thread still running on the
+ * other.
  */
 static void test_preempt(void)
 {
@@ -1807,7 +1801,6 @@ static void enter_program(struct mm *mm, const char *name, uintptr_t entry, uint
     arch_tls_set(user_proc->tls_base);
 
     arch_irq_disable();
-    (void)bkl_drop();
     arch_enter_user(entry, sp);
 
     console_puts("exec: returned from user mode");
@@ -2353,9 +2346,8 @@ static struct vfs_mount *image_host;
  * Write out the file system of mount `m` and mark it unmounted cleanly, for
  * a power off: its type's `shutdown`, which waits SHUTDOWN_WRITERS_MS at
  * most for the writers inside, or else its namespace lock, taken and never
- * given back, and `prepare_unmount`. Every type of a disk's file system runs
- * these without the big lock (VFS_ENDS_MOUNTS). May sleep. @return 1 when it
- * was marked clean.
+ * given back, and `prepare_unmount`. May sleep. @return 1 when it was marked
+ * clean.
  */
 static int shutdown_mount(struct vfs_mount *m)
 {
@@ -2502,7 +2494,7 @@ static void shutdown_others(uint64_t deadline)
  * root on a disk to unmount, the page cache is flushed before them as well, so
  * that what a stick is still owed reaches it. What the last steps touch, the
  * page cache, the USB stack, netconsole, the cards and the virtio devices, has
- * locks of its own, and no step takes the big lock.
+ * locks of its own.
  *
  * The goodbye line is a log record and not a console line, so that it reaches
  * the serial port, the ring and netconsole, and the screen too on a boot that
@@ -4952,25 +4944,23 @@ static void start_virtio(void)
 /**
  * The order of the boot is the hardware's and the allocator's.
  *
- * The boot is kernel code, and holds the big lock, as every entry into the
- * kernel does, until the first program enters user mode. Before anything is
- * allocated, the modules are checked (`modlayout_check`) and the bump
- * allocator is moved past the highest end of those below the window, since
- * the modules need not be in address order, so that it does not carve page
- * tables over their bytes; a module above the window is reserved in the frame
- * map and mapped into the module region once paging is up. A module past
- * 4 GiB, before the kernel image or over another panics, with the reason in
- * the panic's own message: `k_panic` clears the screen, on a machine with no
- * serial port a line printed before it would be gone before a camera could
- * read it, and the panic's record goes to the port and netconsole. The
- * command line is taken next (`kcmdline_capture`), from the boot record's own
- * copy of the loader's string, before the first boot option is read; a line
- * too long to keep whole is logged as cut (`capture_cmdline`). `panic=` and
- * `oops=panic` are read at once (`k_panic_setup`), so that a panic from then
- * on resets as they ask; one before halts.
- * `rach2.loglevel=N` sets how much of the log the screen shows; the ring and
- * the port keep every record, and a boot being brought up wants all of them
- * on the screen, since the screen is then the only instrument there is.
+ * Before anything is allocated, the modules are checked (`modlayout_check`) and
+ * the bump allocator is moved past the highest end of those below the window,
+ * since the modules need not be in address order, so that it does not carve
+ * page tables over their bytes; a module above the window is reserved in the
+ * frame map and mapped into the module region once paging is up. A module past
+ * 4 GiB, before the kernel image or over another panics, with the reason in the
+ * panic's own message: `k_panic` clears the screen, on a machine with no serial
+ * port a line printed before it would be gone before a camera could read it,
+ * and the panic's record goes to the port and netconsole. The command line is
+ * taken next (`kcmdline_capture`), from the boot record's own copy of the
+ * loader's string, before the first boot option is read; a line too long to
+ * keep whole is logged as cut (`capture_cmdline`). `panic=` and `oops=panic`
+ * are read at once (`k_panic_setup`), so that a panic from then on resets as
+ * they ask; one before halts. `rach2.loglevel=N` sets how much of the log the
+ * screen shows; the ring and the port keep every record, and a boot being
+ * brought up wants all of them on the screen, since the screen is then the only
+ * instrument there is.
  *
  * The firmware's memory map is logged a range to a line at the debug level,
  * since only a person debugging the allocator asks where each range is, and
@@ -5028,8 +5018,6 @@ static void start_virtio(void)
 void kernel_main(const struct boot_info *boot)
 {
     uint32_t num_modules = boot->modules;
-
-    bkl_enter();
 
     if (num_modules > 0) {
         static struct modlayout_range ranges[MAX_MODULES];
