@@ -1297,7 +1297,7 @@ struct drm_crtc_crc {
     uint32_t head, tail;
     uint32_t values;
     wait_queue_t wait;    /* wakes the reader at each entry */
-    struct spinlock lock; /* `entries`, `head` and `tail`, Linux's crc->lock */
+    struct spinlock lock; /* every field but `wait`, Linux's crc->lock */
 };
 
 /* A commit's flip on a CRTC, from the swap of its state until its event is
@@ -2180,6 +2180,9 @@ uint32_t drm_vblank_timer_skipped(void);
  * a CRTC without CRCs or a source the driver refuses, -E2BIG past a page
  * less a byte, or -EBUSY while crc/data is open. */
 int32_t drm_crtc_crc_set_source(struct drm_crtc *crtc, const char *buf, uint32_t len);
+/** Copy the source chosen for `crtc`, as long as its record's `source`,
+ * into `source`. Any context. */
+void drm_crtc_crc_source(struct drm_crtc *crtc, char *source);
 /** crc/data's open: 0, -EIO while the CRTC is off, -EINVAL for a CRTC
  * without CRCs or a source the driver refuses, -EBUSY while it is open
  * already, -ENOMEM, or `set_crc_source`'s error. Takes the commit lock;
