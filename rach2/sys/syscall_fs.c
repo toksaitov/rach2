@@ -9883,13 +9883,13 @@ static int seek_needs_attrs(const struct open_file *ofd, int whence)
 }
 
 /**
- * Seek `entry` by the `llseek` of its object, for `lseek_call`. The description
- * is held where a transfer that moves its offset holds it (`ops_offset_held`),
- * as Linux's ksys_lseek holds a file's position lock, since a read under way
- * would store its own offset over the seek's. The new offset, the operation's
- * -errno, or -EOVERFLOW for one past `limit`.
+ * Seek `entry` by the `llseek` of its object, for lseek and _llseek. The
+ * description is held where a transfer that moves its offset holds it
+ * (`ops_offset_held`), as Linux's ksys_lseek holds a file's position lock,
+ * since a read under way would store its own offset over the seek's. The new
+ * offset, the operation's -errno, or -EOVERFLOW for one past `limit`.
  */
-static long seek_ops(fd_entry_t *entry, int64_t offset, int whence, uint64_t limit)
+static int64_t seek_ops(fd_entry_t *entry, int64_t offset, int whence, uint64_t limit)
 {
     struct open_file *held = ops_offset_held(entry);
     int64_t at;
@@ -9906,7 +9906,7 @@ static long seek_ops(fd_entry_t *entry, int64_t offset, int whence, uint64_t lim
     if (held) {
         fd_ofd_unlock(held);
     }
-    return (long)at;
+    return at;
 }
 
 /**
@@ -9945,7 +9945,7 @@ static long lseek_call(isr_params_t *params, fd_entry_t *entry)
         return -EBADF;
     }
     if (entry->ops && entry->ops->llseek) {
-        return seek_ops(entry, offset, whence, limit);
+        return (long)seek_ops(entry, offset, whence, limit);
     }
     if (entry->type == FD_TYPE_PIPE) {
         return -ESPIPE; /* a pipe is not seekable (POSIX) */
@@ -18796,13 +18796,11 @@ static long llseek_call(isr_params_t *params, fd_entry_t *entry)
         return -EBADF;
     }
     if (entry->ops && entry->ops->llseek) {
-        new_off = entry->ops->llseek(entry, off_from(offset_high, offset_low), whence);
-        if (new_off < 0)
+        new_off = seek_ops(entry, off_from(offset_high, offset_low), whence, 0x7fffffffffffffffULL);
+        if (new_off < 0) {
             return (long)new_off;
-        if (copy_to_user(result, &new_off, sizeof(new_off)))
-            return -EFAULT;
-        entry->ofd->offset = (uint64_t)new_off;
-        return 0;
+        }
+        return copy_to_user(result, &new_off, sizeof(new_off)) != 0 ? -EFAULT : 0;
     }
     if (entry->type == FD_TYPE_PIPE) {
         return -ESPIPE; /* a pipe is not seekable (POSIX) */
