@@ -367,35 +367,6 @@ static int forward_chain_closes(krffs_mount_t *mount)
     return total == mount->size;
 }
 
-/**
- * Rebuild every backward link from the forward chain, which is what the check
- * at the next mount does with the one fault an interrupted write can leave.
- */
-static void rebuild_backward_links(krffs_mount_t *mount)
-{
-    uint64_t position = 0;
-    uint64_t previous_size = 0;
-    krffs_node_t head;
-    uint64_t steps = 0;
-
-    while (steps++ <= krffs_max_steps(mount)) {
-        if (krffs_head(mount, position, &head) != 0) {
-            return;
-        }
-        if (position != 0) {
-            head.previous_node_size = previous_size;
-            mount->backend->write(mount->ctx, position + KRFFS_FIELD_PREVIOUS, &previous_size,
-                                  sizeof(previous_size));
-        }
-        previous_size = head.size;
-        position += head.size;
-        if (position >= mount->size) {
-            break;
-        }
-    }
-    mount->backend->write(mount->ctx, KRFFS_FIELD_PREVIOUS, &previous_size, sizeof(previous_size));
-}
-
 /* The block a cache keeps and loses as one. */
 #define CACHE_BLOCK 4096u
 
