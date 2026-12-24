@@ -5,10 +5,11 @@
  * open, a truncation that takes several transactions, an fsync beside a long
  * copy, a truncation beside the commit of what it cuts, the rest of a block
  * that was only reserved, and the marks of a mount; one that asks for whole
- * calls, and one that wants a lock while a transaction is open. They are part
- * of the program of the ext2cut suite, whose names and records their files
- * have, so replay.py knows each file's own bytes. Whether a run did force its
- * thing, cases.py reads from the disk's log.
+ * calls, one that wants a lock while a transaction is open, and one that two
+ * systems run on a volume in turn. They are part of the program of the
+ * ext2cut suite, whose names and records their files have, so replay.py knows
+ * each file's own bytes. Whether a run did force its thing, cases.py reads
+ * from the disk's log.
  */
 
 #define _GNU_SOURCE
@@ -760,16 +761,191 @@ static void locks_load(void)
     require(close(fd) == 0 && close(other) == 0, "close the files");
 }
 
+/* What each of `turn` makes: EACH files in a directory of its own, and NAMES
+ * names of one file in a directory that all share. The numbers of its things
+ * begin at these. */
+#define EACH       240
+#define NAMES      300
+#define TURN_DIR   0x10000
+#define TURN_LINK  0x20000
+#define TURN_NOTE  0x30000
+#define TURN_WIDE  0x40000
+#define TURN_NAMES 0x50000
+#define TURN_ONE   0x60000
+
+/** The bytes that file `n` was made with. */
+static long made_with(long n)
+{
+    return RECORD * (1 + n * 37 % 300);
+}
+
+/** The path at the start of turn `t` of file `n`, or NULL when it was removed
+ * before. The turn after the one that made a file does one of four things to
+ * it: removes it, appends 64 records, renames it, or nothing. */
+static const char *place_of(long n, long t)
+{
+    static char buf[96];
+    long made = n / EACH + 1;
+
+    if (made + 1 < t && n % 4 == 0)
+        return NULL;
+    snprintf(buf, sizeof(buf), "%s/a.%lx%s", path((unsigned)(TURN_DIR + made)), n + 1,
+             made + 1 < t && n % 4 == 2 ? ".r" : "");
+    return buf;
+}
+
+/** Read the file at `p` and stop unless it is `size` bytes of number `id`, the
+ * first `first` of them of its first generation. */
+static void compare(const char *p, unsigned id, long first, long size)
+{
+    static char have[PIECE], want[PIECE];
+    int fd = open(p, O_RDONLY);
+
+    require(fd >= 0, p);
+    records(want, id, 1, 0, first);
+    if (size > first)
+        records(want + first, id, 2, first, size - first);
+    if (read(fd, have, sizeof(have)) != size || memcmp(have, want, (size_t)size) != 0)
+        fail("%s does not hold what the turn before wrote", p);
+    require(close(fd) == 0, p);
+}
+
+/** Tell the host what the file at `p`, open as `fd`, holds. */
+static void tell(const char *p, int fd)
+{
+    static const long long chunks[] = {0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10,
+                                       11, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30};
+    struct stat st;
+
+    require(fstat(fd, &st) == 0, p);
+    say("ext2cut: synced f %s %lld %08lx\n", p, (long long)st.st_size,
+        digest(fd, st.st_size, chunks, sizeof(chunks) / sizeof(chunks[0])));
+}
+
+/** Check all that the turns before `t` left, by its name and its bytes. */
+static void check_turns(long t)
+{
+    static char have[CHUNK], want[CHUNK];
+    char p[96];
+    struct stat one, st;
+    const char *at;
+    long n, k;
+
+    for (n = 0; n < (t - 1) * EACH; n++) {
+        at = place_of(n, t);
+        if (at != NULL)
+            compare(at, (unsigned)n + 1, made_with(n),
+                    made_with(n) + (n / EACH + 2 < t && n % 4 == 1 ? 64 * RECORD : 0));
+    }
+    if (t > 1)
+        require(stat(path(TURN_ONE), &one) == 0, path(TURN_ONE));
+    for (n = 0; n < (t - 1) * NAMES; n++) {
+        snprintf(p, sizeof(p), "%s/a.%x.k%ld", path(TURN_NAMES), TURN_ONE, n);
+        if (n / NAMES + 2 < t && n % 2)
+            require(stat(p, &st) < 0 && errno == ENOENT, p);
+        else
+            require(stat(p, &st) == 0 && st.st_ino == one.st_ino, p);
+    }
+    for (k = 1; k < t; k++) {
+        target_of(want, (unsigned)(TURN_LINK + k), 1000);
+        require(readlink(path((unsigned)(TURN_LINK + k)), have, sizeof(have)) == 1000 &&
+                    memcmp(have, want, 1000) == 0,
+                "a symbolic link's target");
+        for (n = 0; n < 2; n++) {
+            long size = n ? 3000 : 40;
+
+            value_of(want, (unsigned)(TURN_NOTE + k), size);
+            require(getxattr(path((unsigned)(TURN_NOTE + k)), n ? "user.k1" : "user.k0", have,
+                             sizeof(have)) == size &&
+                        memcmp(have, want, (size_t)size) == 0,
+                    "an attribute's value");
+        }
+    }
+}
+
+/**
+ * Turn `cut.turn=` of a volume that two systems write one after the other:
+ * check all that the turns before it left, change what the last one made, and
+ * make as much anew: files, a directory of many names, a symbolic link with a
+ * block, a file with attributes in its inode and in a block, and one whose map
+ * has a block. The host is told what each file holds.
+ */
+static void turn_load(void)
+{
+    static char buf[CHUNK];
+    long t = opt("cut.turn=", 1), n, k;
+    char p[96], q[96];
+    unsigned id;
+    int fd;
+
+    begin(0);
+    check_turns(t);
+    say("ext2cut: did turn %ld checked\n", t);
+    for (n = t > 1 ? (t - 2) * EACH : 0; n < (t - 1) * EACH; n++) {
+        snprintf(p, sizeof(p), "%s", place_of(n, t));
+        if (n % 4 == 0) {
+            change(p);
+            require(unlink(p) == 0, p);
+        } else if (n % 4 == 1) {
+            change(p);
+            fd = open(p, O_RDWR);
+            require(fd >= 0, p);
+            put(fd, (unsigned)n + 1, 2, made_with(n), 64 * RECORD);
+            tell(p, fd);
+            require(close(fd) == 0, p);
+        } else if (n % 4 == 2) {
+            snprintf(q, sizeof(q), "%s", place_of(n, t + 1));
+            move(p, q);
+            require(rename(p, q) == 0, p);
+        }
+    }
+    require(mkdir(path((unsigned)(TURN_DIR + t)), 0755) == 0, "mkdir");
+    for (n = (t - 1) * EACH; n < t * EACH; n++) {
+        snprintf(p, sizeof(p), "%s", place_of(n, t + 1));
+        fd = open(p, O_CREAT | O_EXCL | O_RDWR, 0644);
+        require(fd >= 0, p);
+        put(fd, (unsigned)n + 1, 1, 0, made_with(n));
+        tell(p, fd);
+        require(close(fd) == 0, p);
+    }
+    if (t == 1) {
+        require(close(make(TURN_ONE, RECORD)) == 0 && mkdir(path(TURN_NAMES), 0755) == 0, "mkdir");
+    }
+    for (n = t > 1 ? (t - 2) * NAMES : 0; n < t * NAMES; n++) {
+        snprintf(p, sizeof(p), "%s/a.%x.k%ld", path(TURN_NAMES), TURN_ONE, n);
+        if (n >= (t - 1) * NAMES)
+            require(link(path(TURN_ONE), p) == 0, p);
+        else if (n % 2)
+            require(unlink(p) == 0, p);
+    }
+    target_of(buf, (unsigned)(TURN_LINK + t), 1000);
+    require(symlink(buf, path((unsigned)(TURN_LINK + t))) == 0, "symlink");
+    id = (unsigned)(TURN_NOTE + t);
+    fd = make(id, RECORD);
+    for (k = 0; k < 2; k++) {
+        value_of(buf, id, k ? 3000 : 40);
+        require(fsetxattr(fd, k ? "user.k1" : "user.k0", buf, k ? 3000 : 40, 0) == 0, path(id));
+    }
+    tell(path(id), fd);
+    require(close(fd) == 0, path(id));
+    id = (unsigned)(TURN_WIDE + t);
+    build(1, id);
+    fd = open(path(id), O_RDONLY);
+    require(fd >= 0, path(id));
+    tell(path(id), fd);
+    require(close(fd) == 0, path(id));
+}
+
 /** Run the load called `name` if it is one of these, and return whether. */
 int forced_load(const char *name)
 {
     static const struct {
         const char *name;
         void (*run)(void);
-    } loads[] = {{"revoke", revoke_load}, {"full", full_load},  {"largest", largest_load},
-                 {"held", held_load},     {"half", half_load},  {"beside", beside_load},
-                 {"tail", tail_load},     {"rest", rest_load},  {"marks", marks_load},
-                 {"calls", calls_load},   {"locks", locks_load}};
+    } loads[] = {{"revoke", revoke_load}, {"full", full_load},   {"largest", largest_load},
+                 {"held", held_load},     {"half", half_load},   {"beside", beside_load},
+                 {"tail", tail_load},     {"rest", rest_load},   {"marks", marks_load},
+                 {"calls", calls_load},   {"locks", locks_load}, {"turn", turn_load}};
     size_t i;
 
     for (i = 0; i < sizeof(loads) / sizeof(loads[0]); i++) {
