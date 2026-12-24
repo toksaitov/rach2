@@ -1309,18 +1309,23 @@ static void cow_race_rows(void)
 extern void (*host_ptl_hook)(struct mm *mm);
 
 /* The file of the fault-race rows, its write-back list, the frame its page
- * has, and the marks its `mkwrite` made. */
+ * has, the count of that frame's references in a table that ends with it,
+ * and the marks its `mkwrite` made. */
 static struct vm_file race_file;
 static struct vm_spaces race_spaces;
-#define RACE_FRAME 0x7000000u
+#define RACE_FRAME 0x7000u
+#define RACE_REFS  race_frames[RACE_FRAME / PAGE_SIZE]
+static uint32_t race_frames[RACE_FRAME / PAGE_SIZE + 1];
 static int race_marks;
 
-/** The page of `race_file`: `RACE_FRAME`, in memory, so 0. */
+/** The page of `race_file`: `RACE_FRAME`, in memory, so 0, with a reference
+ * for the mapping, as filemap.c's share gives one. */
 static int race_share(struct vm_file *f, uint32_t pgoff, uintptr_t *phys)
 {
     (void)f;
     (void)pgoff;
     *phys = RACE_FRAME;
+    frame_ref(RACE_FRAME);
     return 0;
 }
 
@@ -1332,15 +1337,15 @@ static void race_walk(struct mm *mm)
     paging_wrprotect_spaces(&race_spaces, 0, 0xFFFFFFFFu);
 }
 
-/** Count the mark and have the walk run before the fault's next take of
- * the page-table lock, which comes after the fault's look at its region
+/** Count the mark, when the fault keeps the page's frame by a reference
+ * beside the file's own, and have the walk run before the fault's next take
+ * of the page-table lock, which comes after the fault's look at its region
  * (`region_same`) and is the lock its recheck is made under. */
 static int race_mkwrite(struct vm_file *f, uint32_t pgoff, uintptr_t phys)
 {
     (void)f;
     (void)pgoff;
-    (void)phys;
-    race_marks++;
+    race_marks += phys == RACE_FRAME && RACE_REFS == 2;
     host_ptl_hook = race_walk;
     return 0;
 }
@@ -1357,7 +1362,9 @@ static int race_mkwrite(struct vm_file *f, uint32_t pgoff, uintptr_t phys)
  * read-only (`shared_mkwrite`); each answers -1, so the store faults and
  * marks again. Without the space on the list, or without the recheck under
  * the lock, either would leave a writable entry whose stores no mark
- * records. A space that maps the file and never stored to it, on the
+ * records. Each fault holds the page's frame while it has the file mark it
+ * and gives the reference back; a page whose frame has no room for one more
+ * is not marked. A space that maps the file and never stored to it, on the
  * process list, is not walked; one on the list with no region of the file
  * leaves it. The real walk and the real fault paths.
  */
@@ -1375,8 +1382,13 @@ static void fault_race_rows(void)
     pte_t *e = &table->pages[MMU_INDEX(addr)];
     pte_t *o = &table->pages[MMU_INDEX(addr + 8u * PAGE_SIZE)];
     pte_t *r = &reader_table->pages[MMU_INDEX(addr)];
+    uint32_t *had = _frames;
+    size_t number = _frames_number;
     int rc;
 
+    _frames = race_frames;
+    _frames_number = RACE_FRAME / PAGE_SIZE + 1u;
+    RACE_REFS = 1; /* the file's own */
     dir->logical_page_tables[(uint32_t)addr / PAGE_SIZE / 1024u] = table;
     mm.dir = dir;
     vma.start = addr;
@@ -1420,6 +1432,13 @@ static void fault_race_rows(void)
               mm.zaps == 2 && !host_ptl_hook,
           "a store's fault of a read-only page that a write-back's walk passes between its "
           "mark and its entry leaves it read-only and resolves again");
+    check(RACE_REFS == 1, "and each of the two gives back the reference it held the page by");
+    RACE_REFS = FRAME_REF_MAX - 1u;
+    check(shared_mkwrite(&mm, &vma, addr) == 0 && race_marks == 2 &&
+              RACE_REFS == FRAME_REF_MAX - 1u && *e == ((pte_t)RACE_FRAME | PTE_P | PTE_U),
+          "a page whose frame has no room for one more reference is not marked, and stays "
+          "read-only");
+    RACE_REFS = 1;
     *e = (pte_t)RACE_FRAME | PTE_P | PTE_U | PTE_W;
     *o = (pte_t)RACE_FRAME | PTE_P | PTE_U | PTE_W;
     shootdowns = 0;
@@ -1444,6 +1463,8 @@ static void fault_race_rows(void)
     proc_list = 0;
     race_vma = 0;
     race_space = 0;
+    _frames = had;
+    _frames_number = number;
     free(gone_dir);
     free(reader_table);
     free(reader_dir);
