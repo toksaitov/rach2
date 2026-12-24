@@ -789,10 +789,20 @@ uintptr_t alloc_frame(void);
  * above 0 gives: the physical address of the first, or 0 when no run of
  * `count` is free or under the same refusals as `alloc_frame`. The run is
  * sought in the frame table itself, so it does not depend on the order in
- * which frames were freed. Each frame is given back on its own
- * (`free_frame`). It never sleeps.
+ * which frames were freed; on x86-64 a run of two comes from the running
+ * processor's list first. Each frame is given back on its own
+ * (`free_frame`), or a run of two whole (`free_frame_pair`). It never
+ * sleeps.
  */
 uintptr_t alloc_frames(uint32_t count);
+
+#if MMU_HUGE
+/** Drop one reference of each of the two consecutive frames at `phys`, which
+ * `alloc_frames` gave as a run of two: they stay together on the running
+ * processor's list, for the next such run, when both references were the
+ * last. Any context. */
+void free_frame_pair(uintptr_t phys);
+#endif
 
 /**
  * A free frame wholly below the physical address `limit`, marked used with
@@ -997,9 +1007,30 @@ size_t frame_total_count(void);
  * 10 MiB has 1408 KiB and boots. */
 #define FRAME_MIN_MANAGED_KIB 1024u
 
-/** The physical frames free now, a count every writer of the table keeps,
- * read without a lock: a reader gets the count at one moment. */
+/** The physical frames free in the pool now, Linux's NR_FREE_PAGES, a count
+ * every writer of the table keeps, read without a lock: what reclaim and the
+ * watermarks go by. The frames on the processors' lists are not in it. */
 size_t frame_free_count(void);
+
+/** The frames free now in the pool and on the processors' lists, read without
+ * a lock: what MemFree and sysinfo report, to the frame where nothing takes
+ * or frees one meanwhile. */
+size_t frame_free_total(void);
+
+/** Give each processor started a list of free frames of its own, so that an
+ * allocation takes no lock that another processor wants. Once, at boot,
+ * after the processors are started; until then, and on a machine with no
+ * memory above the window, every frame comes from the pool. */
+void paging_lists_start(void);
+
+/**
+ * Give the frames on every processor's list back to the pool, as Linux's
+ * drain_all_pages does (mm/page_alloc.c:2813): how many there were. Whoever
+ * finds memory short asks this before it reclaims, refuses or ends a
+ * process, and tries again when the answer is not 0. Any context, under any
+ * lock but the frames' own.
+ */
+uint32_t paging_lists_drain(void);
 
 /** The frames of the window, below HARD_MEMORY_LIMIT, that the allocator
  * manages, counted at boot as `frame_total_count` counts them: the pool of
@@ -1076,10 +1107,14 @@ extern page_dir_t *_kernel_dir;
  * GUP_PIN_COUNTING_BIAS, so the word tells a pinned frame apart and its
  * mappings are the word modulo the bias: copy-on-write and fork read the
  * mappings, and a frame pinned and mapped once is still this address
- * space's alone. The words at and above `FRAME_REF_MAX` are states and not
- * counts: a frame the map does not offer.
+ * space's alone. The count of a frame in use changes by atomic steps, as a
+ * folio's in Linux, and a word goes to and from 0 under the pool's lock. The
+ * words at and above `FRAME_REF_MAX` are states and not counts: a frame the
+ * map does not offer, and a free one that a processor keeps on its own list
+ * or is about to free.
  */
 #define FRAME_REF_MAX  0xFFFFFF00u
+#define FRAME_LISTED   0xFFFFFFFEu
 #define FRAME_ABSENT   0xFFFFFFFFu
 #define FRAME_PIN_BIAS 0x100000u
 extern uint32_t *_frames;
@@ -1094,8 +1129,8 @@ extern size_t _frames_number; /* the words of the table, the map's top frame */
 void frame_ref(uintptr_t phys);
 
 /** Take `refs` references, as `frame_ref` takes one, on each `phys[i]` whose
- * bit `i` of `which` is set, under one hold of the frame lock. The caller
- * keeps each frame from going meanwhile, as `frame_ref`'s does. */
+ * bit `i` of `which` is set. The caller keeps each frame from going
+ * meanwhile, as `frame_ref`'s does. */
 void frame_ref_some(const uintptr_t *phys, uint32_t which, uint32_t refs);
 
 /**

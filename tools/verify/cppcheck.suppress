@@ -50,6 +50,13 @@ unusedStructMember:*sys/lib/rcu.c
 # of their own, and `union qslot` a place to 16 bytes; nothing reads the pads.
 unusedStructMember:*sys/lib/spinlock.c
 
+# The batches of the page lists, the locks and free records of the reverse
+# map and the memory groups' stocks are padded to lines of their own in the
+# same way; nothing reads the pads.
+unusedStructMember:*sys/mm/lru.c
+unusedStructMember:*sys/mm/rmap.c
+unusedStructMember:*sys/proc/controllers/memory.c
+
 # tap.c's `struct tap_ifreq_shape` mirrors Linux's `struct ifreq` only for its
 # size, the bytes TUNSETIFF and TUNGETIFF copy; nothing reads its members.
 unusedStructMember:*sys/network/driver/tap.c
