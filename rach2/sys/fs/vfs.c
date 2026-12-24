@@ -11348,13 +11348,21 @@ struct mount_ask {
     uint32_t making;     /* the mount being made in its way (`covered_already`), or 0 */
 };
 
-/** Whether mounts of `type` are made and unmounted without the big lock: those
- * that are all in memory and whose records have locks of their own. Every other
- * type's constructor and end run under it, the volumes' above all. */
-static int type_unlocked(const struct vfs_type *type)
+/** Whether the mounts of `type` are all in memory, so that no file of them has
+ * the pages of a disk's file (filemap.h). */
+static int type_in_memory(const struct vfs_type *type)
 {
     return type == &vfs_tmpfs_type || type == &vfs_procfs_type || type == &vfs_sysfs_type ||
            type == &vfs_devfs_type || type == &vfs_devpts_type;
+}
+
+/** Whether mounts of `type` are made and unmounted without the big lock: those
+ * that are all in memory, whose records have locks of their own, and those of a
+ * type that says so (VFS_ENDS_MOUNTS), the overlay and FUSE. Every other
+ * type's constructor and end run under it, the volumes' above all. */
+static int type_unlocked(const struct vfs_type *type)
+{
+    return type->ends_unlocked == VFS_ENDS_MOUNTS || type_in_memory(type);
 }
 
 /** Take the big lock for the making of a mount of `type`, unless the caller
@@ -14407,17 +14415,22 @@ static int unmount_drained(struct vfs_mount *m, int spread)
 /** The end of the unmount of `m`, no bind, after its operations drained and
  * nothing holds it: its file system is written out and ends, as
  * `unmount_mount` says. Under the big lock but for the types of
- * `type_unlocked`, which have neither device nor pages of a disk's
- * files, and of which tmpfs takes it for the bytes of a file (`settle`). */
+ * `type_unlocked`, which have no device; the pages in memory of the files of
+ * one that is not all in memory go under it. */
 static void unmount_whole(struct vfs_mount *m)
 {
     const char *what = "sync";
     block_device_t *dev = m->dev;
-    int rc, claim = m->claim, dropped = 0;
+    int rc, claim = m->claim, dropped = 0, big;
 
-    if (!type_unlocked(m->type)) {
+    if (!type_in_memory(m->type)) {
         /* The pages in memory of its files are written, or dropped. */
+        big = !bkl_held();
+        if (big) {
+            bkl_enter();
+        }
         filemap_unmount(m);
+        node_unlock(big);
     }
     dcache_forget_mount(m);
     vfs_ns_lock(m);

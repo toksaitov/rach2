@@ -215,7 +215,8 @@ static struct fuse_request *first_queued(const struct fuse_conn *fc)
 
 /** Give the new request `r` to the ring of a connection that has one, when an
  * entry of the ring can carry it: 1, or 0 for one that is for the device. The
- * ring works under the big lock, as io_uring does. */
+ * ring works under the big lock, since its buffers are pinned pages, which
+ * notify.h withdraws under that lock. */
 static int ring_send(struct fuse_conn *fc, struct fuse_request *r)
 {
     unsigned int qid;

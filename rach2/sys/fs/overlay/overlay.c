@@ -879,8 +879,8 @@ static struct vfs_ops ovl_ops;
  * ext2 and tmpfs, do (`take_layer`). A change of names, of attributes or of a
  * file's bytes takes the mount's namespace lock, a copy up the file's
  * `copying`, and the steps that change the layers' names `fs->tree`. */
-const struct vfs_type vfs_overlay_type = {"overlay", ovl_mount, &ovl_ops,        0,    1, 1, 0, 1,
-                                          1,         0,         VFS_DIRECT_NONE, NULL, 1, 1};
+const struct vfs_type vfs_overlay_type = {
+    "overlay", ovl_mount, &ovl_ops, 0, 1, 1, 0, 1, 1, 0, VFS_DIRECT_NONE, NULL, VFS_ENDS_MOUNTS, 1};
 
 struct vfs_mount *ovl_base(struct vfs_mount *mnt)
 {

@@ -710,8 +710,12 @@ struct vfs_type {
      * each taking it itself for a step that needs it, as the last hold on an
      * ext2 file with no name does. A close of a descriptor on the type, or on
      * a node of it, then takes the lock only there. A type that sets
-     * `reads_unlocked` sets it. */
+     * `reads_unlocked` sets it. VFS_ENDS_MOUNTS for a type whose `mount` and
+     * `unmount` run without it too: what its mounts share has a lock of its
+     * own. A type of a disk has not that value, since the table of the disks is
+     * under the big lock. */
     int ends_unlocked;
+#define VFS_ENDS_MOUNTS 2
     /* Nonzero for a type whose `read` and `write` move the bytes of a
      * buffer in the caller's memory by the copies of usercopy.h
      * (`copy_to_buffer`), or hand it on to another type's through
