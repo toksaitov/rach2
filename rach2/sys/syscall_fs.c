@@ -2900,6 +2900,20 @@ static void path_drop_dot(char *path, int end)
     }
 }
 
+/** Have the canonical path `path`, `len` bytes in a page of `size`, begin with
+ * the slashes by which a walk starts at the root of the mount table, since it
+ * is in a directory outside the process's root (`cwd_outside`): the new length,
+ * or -ENAMETOOLONG. */
+static int path_put_outside(char *path, uint32_t size, int len)
+{
+    if ((uint32_t)len + 4 > size) {
+        return -ENAMETOOLONG;
+    }
+    k_memmove(path + 2, path, (uint32_t)len + 1);
+    path[1] = '/';
+    return len + 2;
+}
+
 /**
  * Join the relative path in `pathbuf`, `len` bytes in a page of `size`, to
  * the directory the descriptor `dirfd` is open on, for `copy_path_at`: the
@@ -2965,14 +2979,9 @@ static int join_path_at(char *pathbuf, uint32_t size, int dirfd, int len, int *d
     }
     len = canonicalize_abs(pathbuf);
     if (outside) {
-        if ((uint32_t)len + 4 > size) {
-            return -ENAMETOOLONG;
-        }
-        k_memmove(pathbuf + 2, pathbuf, (uint32_t)len + 1);
-        pathbuf[1] = '/';
-        len += 2;
+        len = path_put_outside(pathbuf, size, len);
     }
-    return (dir && *dir == PATH_END_DOT) ? path_put_dot(pathbuf, len) : len;
+    return (dir && *dir == PATH_END_DOT && len >= 0) ? path_put_dot(pathbuf, len) : len;
 }
 
 /**
@@ -6653,17 +6662,17 @@ static uint32_t atime_flags(uint32_t flags)
  * lock, the page's own of VFS_PATH_MAX bytes: the new length; a negative errno;
  * or CALL_LOCKED for a path the caller joins under the big lock instead, one
  * that begins with "..", which a removed directory answers, or from a working
- * directory outside the process's root or on a type whose holds are counted
- * under that lock. */
+ * directory on a type whose holds are counted under that lock. */
 static int join_cwd_unlocked(char *pathbuf, int len, int *dir)
 {
     char *cwd = pathbuf[0] == '.' && pathbuf[1] == '.' ? NULL : path_buf_get();
-    int r = CALL_LOCKED;
+    int r = CALL_LOCKED, outside = 0;
 
-    if (cwd && path_buf_take_cwd(pathbuf, cwd) == 0 && !cwd_outside(cwd)) {
+    if (cwd && path_buf_take_cwd(pathbuf, cwd) == 0) {
         if (dir) {
             *dir = path_names_dir(pathbuf, len);
         }
+        outside = cwd_outside(cwd);
         r = path_prepend(pathbuf, VFS_PATH_MAX, (uint32_t)len, cwd);
     }
     path_buf_put(cwd);
@@ -6671,7 +6680,10 @@ static int join_cwd_unlocked(char *pathbuf, int len, int *dir)
         return r;
     }
     len = canonicalize_abs(pathbuf);
-    return (dir && *dir == PATH_END_DOT) ? path_put_dot(pathbuf, len) : len;
+    if (outside) {
+        len = path_put_outside(pathbuf, VFS_PATH_MAX, len);
+    }
+    return (dir && *dir == PATH_END_DOT && len >= 0) ? path_put_dot(pathbuf, len) : len;
 }
 
 /**
