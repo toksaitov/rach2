@@ -47,7 +47,8 @@ struct vfs_xattr;
  * whether the calling process may have `access`, DEVFS_ACC_ bits, to the
  * device `major`:`minor`, a block device when `block` is nonzero and a
  * character device otherwise. Returns 0, or -EPERM to refuse. It runs in
- * the caller's context with the big lock held, and may not sleep.
+ * the caller's context, takes the locks of what it reads itself, and may not
+ * sleep.
  */
 typedef int (*devfs_policy_fn)(int block, uint32_t major, uint32_t minor, unsigned access);
 

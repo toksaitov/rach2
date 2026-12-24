@@ -2676,32 +2676,49 @@ static int dir_node_path(struct vfs_mount *mnt, void *node, char *out, uint32_t 
     return rc;
 }
 
+/** The path of the directory `node` of the KRFFS boot root into `out` of `cap`
+ * bytes, for `fd_dir_path`, whose errors it returns. The caller holds the big
+ * lock, under which the node moves and its volume is read. */
+static int boot_dir_path(krffs_node_t *node, char *out, uint32_t cap)
+{
+    krffs_node_t head;
+
+    if (krffs_node_head(node, &head) != 0) {
+        return -EIO;
+    }
+    if (head.type != KRFFS_RESERVED_NODE) {
+        return -EBADF;
+    }
+    if (krffs_node_path(node, out, cap) != 0) {
+        return -ENAMETOOLONG;
+    }
+    return krffs_resolve(out) == node ? 0 : -EBADF;
+}
+
 /**
  * The absolute path of the directory a descriptor is open on, into `out` of
  * `cap` bytes: what its `*at` calls resolve relative names against, and what
  * `fchdir` makes the working directory.
  *
- * A synthetic directory's path is rebuilt from its kind and pid. A directory
- * of a mounted type is named by the type, so the descriptor follows a rename
- * of it, behind the path of the directory the mount covers; a type without a
+ * A synthetic directory's path is rebuilt from its kind and pid. A directory of
+ * a mounted type is named by the type, so the descriptor follows a rename of
+ * it, behind the path of the directory the mount covers; a type without a
  * `path` operation keeps the path the directory was opened by. A directory of
  * the KRFFS boot root is named by its node (`entry->node`, NULL for the root
  * itself), which must still resolve back to itself: KRFFS nodes are not
- * counted, and though `rmdir` fails on a directory a description has, the
- * test does not rest on that. A path from the root of the mount table
- * becomes the one the calling process has from its own root
- * (`path_in_root`). A directory outside that root keeps its path from the
- * root of the mount table, with `*outside` set, when `outside` is not NULL.
- * Returns 0, -ENOTDIR for a descriptor on anything but a directory, -EBADF
- * for a boot-root directory that no longer resolves to its node, -EIO for
- * one whose header cannot be read, -ENOENT for
- * one outside the process's root without `outside` or one ext2 or tmpfs
- * removed, or -ENAMETOOLONG.
+ * counted, and though `rmdir` fails on a directory a description has, the test
+ * does not rest on that. The big lock is taken for that directory alone. A path
+ * from the root of the mount table becomes the one the calling process has from
+ * its own root (`path_in_root`). A directory outside that root keeps its path
+ * from the root of the mount table, with `*outside` set, when `outside` is not
+ * NULL. Returns 0, -ENOTDIR for a descriptor on anything but a directory,
+ * -EBADF for a boot-root directory that no longer resolves to its node, -EIO
+ * for one whose header cannot be read, -ENOENT for one outside the process's
+ * root without `outside` or one ext2 or tmpfs removed, or -ENAMETOOLONG.
  */
 static int fd_dir_path(fd_entry_t *entry, char *out, uint32_t cap, int *outside)
 {
-    krffs_node_t *dnode = entry->node;
-    int r;
+    int r, big;
 
     if (entry->type == FD_TYPE_SYNTH_DIR) {
         return fd_synth_dir_path(entry, out, cap, outside);
@@ -2709,7 +2726,7 @@ static int fd_dir_path(fd_entry_t *entry, char *out, uint32_t cap, int *outside)
     if (entry->type != FD_TYPE_DIR) {
         return -ENOTDIR;
     }
-    if (!dnode && entry->ofd && entry->ofd->vmnt && !mnt_is_root(entry->ofd->vmnt)) {
+    if (!entry->node && entry->ofd && entry->ofd->vmnt && !mnt_is_root(entry->ofd->vmnt)) {
         struct vfs_mount *vm = entry->ofd->vmnt;
 
         if (vm->type->ops->path) {
@@ -2718,22 +2735,11 @@ static int fd_dir_path(fd_entry_t *entry, char *out, uint32_t cap, int *outside)
         }
         return fd_opened_path(entry->ofd, out, cap) == 0 ? 0 : -ENAMETOOLONG;
     }
-    if (dnode) {
-        krffs_node_t head;
-
-        if (krffs_node_head(dnode, &head) != 0) {
-            return -EIO;
-        }
-        if (head.type != KRFFS_RESERVED_NODE) {
-            return -EBADF;
-        }
-        if (krffs_node_path(dnode, out, cap) != 0) {
-            return -ENAMETOOLONG;
-        }
-        if (krffs_resolve(out) != dnode) {
-            return -EBADF;
-        }
-        return path_in_root_at(out, outside);
+    if (entry->node) {
+        big = big_take(); /* before the node is read, which moves under it */
+        r = boot_dir_path(entry->node, out, cap);
+        big_give(big);
+        return r != 0 ? r : path_in_root_at(out, outside);
     }
     out[0] = '/';
     out[1] = '\0';
@@ -3043,8 +3049,9 @@ static int path_from_user_dir(int dirfd, const char __user *upath, char **out, i
     return 0;
 }
 
-/* The answer of a call's path without the big lock when the call must run
- * again under it, with nothing done that a caller sees: below every errno,
+/* The answer of a call's first try, one walk without the big lock, when the
+ * call must run again by its second, which takes the lock where it needs it
+ * (`vfs_names_lock`), with nothing done that a caller sees: below every errno,
  * whose least is -MAX_ERRNO (Linux's include/linux/err.h:18), and every
  * descriptor, since `open_unlocked` returns a descriptor on success and
  * Linux's do_sys_openat2 returns the one it installs (fs/open.c:1419-1430). */
@@ -3554,9 +3561,9 @@ static void attrs_release(struct vfs_ref *ref, int big)
     }
 }
 
-/* How often a call that changes a name looks for its directory without the
- * big lock before it takes the lock, beside changes on its own path: one that
- * sleeps, as a mount's may, is waited for under the lock. */
+/* How often a call that changes a name looks for its directory by a walk that
+ * waits for nothing, beside changes on its own path: one that sleeps, as a
+ * mount's may, is waited for by the call's second try. */
 #define NAME_TRIES 8
 
 /* The last name of a path and its directory, which `name_walk` found without
@@ -3667,13 +3674,12 @@ static int name_walk_try(int dirfd, char *raw, int text, struct name_walk *w)
  * name, without the big lock, as Linux's `filename_parentat` walks there under
  * RCU first (fs/namei.c in 6.12): 0 with what it found in `*w`, for
  * `name_walk_end`. `raw` is as it was again when this returns. The directory is
- * on a type whose changes need no big lock (`writes_unlocked`), or on one for
- * whose change the caller takes it (`name_big_take`). With `text` the whole
- * path comes too. A negative errno, the walk's -ENOENT among them;
- * CALL_AGAIN when a change on its own path came meanwhile (`walk_seen_raced`),
- * for another try; or CALL_LOCKED for a path the walk does not finish without
- * the big lock, a last name of "." or "..", and another type, each of which the
- * call takes under that lock.
+ * on a type whose changes need no big lock. With `text` the whole path comes
+ * too. A negative errno, the walk's -ENOENT among them; CALL_AGAIN when a
+ * change on its own path came meanwhile (`walk_seen_raced`), for another walk;
+ * or CALL_LOCKED for a path the walk does not finish without the big lock, a
+ * last name of "." or "..", a KRFFS, and /proc, /sys and /dev, each of which
+ * is the second try's.
  */
 static int name_walk(int dirfd, char *raw, int text, struct name_walk *w)
 {
@@ -3697,39 +3703,28 @@ static int mnt_writes_unlocked(const struct vfs_mount *mnt)
     return vfs_mount_base(mnt)->type->writes_unlocked;
 }
 
-/** Take the big lock for a change of the name `w` found when its type needs
- * it (`mnt_writes_unlocked`). What `big_take` says, for `big_give`. */
-static int name_big_take(const struct name_walk *w)
-{
-    return mnt_writes_unlocked(w->dir.mnt) ? 0 : big_take();
-}
-
-/* What a call does to the name `leaf` of the held directory `parent`, which
- * its walk of stamp `st` found and `end` says how the path ended: one body
- * for the walk without the big lock and the one under it. `path` is the whole
- * path, which a directory of /dev, /proc or /sys alone asks for, and NULL
- * after the first. 0, a negative errno, or CALL_AGAIN with nothing changed
- * (`walk_handoff`). */
+/* What a call does to the name `leaf` of the held directory `parent`, which its
+ * walk of stamp `st` found and `end` says how the path ended: one body for both
+ * of the call's tries. `path` is the whole path, which a directory of /dev,
+ * /proc or /sys alone asks for, and NULL after the first. 0, a negative errno,
+ * or CALL_AGAIN with nothing changed (`walk_handoff`). */
 typedef int32_t (*name_change_t)(const struct vfs_ref *parent, const char *leaf, const char *path,
                                  int end, const void *arg, const struct vfs_stamp *st);
 
 /** The call `change` on the last name of `raw`, whose walk takes no big lock,
  * walking again while changes on its path come between its walk and its locks:
- * its answer, or CALL_LOCKED with nothing changed, for the call that walks
- * under the lock. */
+ * its answer, or CALL_LOCKED with nothing changed, for the second try. */
 static int32_t name_change_unlocked(int dirfd, char *raw, name_change_t change, const void *arg)
 {
     struct name_walk w;
     int32_t rc = CALL_AGAIN;
-    int tries, big;
+    int tries;
 
     for (tries = 0; rc == CALL_AGAIN && tries < NAME_TRIES; tries++) {
         rc = name_walk(dirfd, raw, 0, &w);
         if (rc == 0) {
             walk_gate(WALK_GATE_HANDOFF);
-            big = name_big_take(&w);
             rc = change(&w.dir, w.leaf, NULL, w.end, arg, &w.st);
-            big_give(big);
             name_walk_end(&w);
         }
     }
@@ -3738,10 +3733,11 @@ static int32_t name_change_unlocked(int dirfd, char *raw, name_change_t change, 
 
 /**
  * A call that changes the last name of the user's path `upath`, relative to
- * `dirfd`: the path is copied once, `change` is tried without the big lock,
- * and what that leaves goes under the lock to `locked`, which walks to the
- * directory itself, with the path as `path_from_text_dir` makes it. The
- * answer of either, or a negative errno of the path.
+ * `dirfd`: the path is copied once, `change` is tried on what one walk without
+ * the big lock finds, and what that leaves goes to `locked`, the second try,
+ * which walks to the directory itself, with the path as `path_from_text_dir`
+ * makes it, and has the big lock only while a KRFFS is mounted
+ * (`vfs_names_lock`). The answer of either, or a negative errno of the path.
  */
 static int32_t name_change_from_user(int dirfd, const char __user *upath, name_change_t change,
                                      int32_t (*locked)(const char *path, int end, const void *arg),
@@ -3749,7 +3745,7 @@ static int32_t name_change_from_user(int dirfd, const char __user *upath, name_c
 {
     char *raw = NULL, *path;
     int32_t rc = upath ? user_text(upath, &raw) : -EFAULT;
-    int end, big;
+    int end, how;
 
     if (rc != 0) {
         return rc;
@@ -3760,13 +3756,13 @@ static int32_t name_change_from_user(int dirfd, const char __user *upath, name_c
         rc = name_change_unlocked(dirfd, raw, change, arg);
     }
     if (rc == CALL_LOCKED) {
-        big = big_take();
+        how = vfs_names_lock();
         rc = path_from_text_dir(dirfd, raw, &path, &end);
         if (rc == 0) {
             rc = locked(path, end, arg);
             path_buf_put(path);
         }
-        big_give(big);
+        vfs_names_unlock(how);
     }
     path_buf_put(raw);
     return rc;
@@ -6873,45 +6869,11 @@ static uint32_t atime_flags(uint32_t flags)
     return flags & VFS_MS_NOATIME ? flags & ~VFS_MS_RELATIME : flags | VFS_MS_RELATIME;
 }
 
-/** Whether the descriptor `dirfd` is open on a directory of the KRFFS boot
- * root, whose path is read under the big lock (`fd_dir_path`). */
-static int dir_on_boot_root(int dirfd)
-{
-    const fd_entry_t *e = fd_get(current_proc->fds, dirfd);
-
-    return e && e->type == FD_TYPE_DIR &&
-           (e->node || !e->ofd || !e->ofd->vmnt || mnt_is_root(e->ofd->vmnt));
-}
-
-/**
- * `path_from_user_dir` for the calls that change what is mounted where, which
- * run without the big lock: they take it here for a name in a directory of the
- * KRFFS boot root that a descriptor is open on.
- */
-static int32_t mount_path_at(int dirfd, uintptr_t upath, char **out, int *dir)
-{
-    char *buf = path_buf_get();
-    int len, r, big;
-
-    if (!buf) {
-        return -ENOMEM;
-    }
-    len = strncpy_from_user(buf, (const char __user *)upath, VFS_PATH_MAX);
-    big = len > 0 && buf[0] != '/' && dirfd != AT_FDCWD && dir_on_boot_root(dirfd) ? big_take() : 0;
-    r = len < 0 ? len : join_path_at(buf, VFS_PATH_MAX, dirfd, len, dir);
-    big_give(big);
-    if (r < 0) {
-        path_buf_put(buf);
-        return r;
-    }
-    *out = buf;
-    return 0;
-}
-
-/** `mount_path_at` from the working directory. */
+/** `path_from_user_dir` from the working directory, for the calls that change
+ * what is mounted where. */
 static int32_t mount_path(uintptr_t upath, char **out, int *dir)
 {
-    return mount_path_at(AT_FDCWD, upath, out, dir);
+    return path_from_user_dir(AT_FDCWD, (const char __user *)upath, out, dir);
 }
 
 #define MS_REC 0x00004000u
@@ -7645,10 +7607,9 @@ static void attr_told_desc(struct open_file *ofd, uint32_t mask, int self)
 /**
  * `attr_told`, the file's own watches left out, for a change of the file that
  * `w` found by the path `raw`, relative to `dirfd`: its directory is walked to
- * without the big lock (`name_walk`), which is taken for a path that walk does
- * not finish. Nothing is walked while no watch is on the file's file system, or
- * for a path that ends in ".", which names no entry. On a type that needs the
- * big lock for a lookup the caller holds it.
+ * without the big lock (`name_walk`), and by a second try for a path that walk
+ * does not finish. Nothing is walked while no watch is on the file's file
+ * system, or for a path that ends in ".", which names no entry.
  */
 static void attr_told_walked(int dirfd, char *raw, const struct file_walk *w, uint32_t mask)
 {
@@ -7656,7 +7617,7 @@ static void attr_told_walked(int dirfd, char *raw, const struct file_walk *w, ui
     struct vfs_stat st, dir;
     char *path;
     int32_t rc = CALL_AGAIN;
-    int tries, end, big;
+    int tries, end, how;
 
     if (mask == 0 || w->dir == PATH_END_DOT || !inotify_mount_watched(w->ref.mnt) ||
         vfs_getattr(w->ref.mnt, w->ref.node, &st) != 0) {
@@ -7673,12 +7634,12 @@ static void attr_told_walked(int dirfd, char *raw, const struct file_walk *w, ui
         }
         name_walk_end(&at);
     } else if (rc == CALL_AGAIN || rc == CALL_LOCKED) {
-        big = big_take();
+        how = vfs_names_lock();
         if (path_from_text_dir(dirfd, raw, &path, &end) == 0) {
             attr_told(path_name(path), w->ref.mnt, w->ref.node, mask, 0);
             path_buf_put(path);
         }
-        big_give(big);
+        vfs_names_unlock(how);
     }
 }
 
@@ -7690,7 +7651,7 @@ static void attr_told_walked(int dirfd, char *raw, const struct file_walk *w, ui
 typedef int32_t (*attr_change_t)(const struct vfs_ref *ref, int follow, const void *arg,
                                  uint32_t *events, const struct vfs_stamp *st);
 
-/* The same call by the canonical path `path` under the big lock, `dir` saying
+/* The second try of the same call, by the canonical path `path`, `dir` saying
  * how the path named a directory: 0 or a negative errno. */
 typedef int32_t (*attr_locked_t)(const char *path, int dir, int follow, const void *arg);
 
@@ -7699,9 +7660,8 @@ typedef int32_t (*attr_locked_t)(const char *path, int dir, int follow, const vo
  * walk takes no big lock (`file_walk`), walking again while changes on its path
  * come between its walk and its lock. The change runs under the file's own
  * lock, as Linux's `notify_change` runs under the inode's `i_rwsem`
- * (fs/attr.c), and under the big lock too on a type that needs it. Its
- * answer, or CALL_LOCKED with nothing changed, for the call that walks under
- * the lock.
+ * (fs/attr.c). Its answer, or CALL_LOCKED with nothing changed, for the second
+ * try.
  */
 static int32_t attr_change_unlocked(int dirfd, char *raw, int follow, attr_change_t change,
                                     const void *arg)
@@ -7709,18 +7669,16 @@ static int32_t attr_change_unlocked(int dirfd, char *raw, int follow, attr_chang
     struct file_walk w;
     uint32_t events = 0;
     int32_t rc = CALL_AGAIN;
-    int tries, big;
+    int tries;
 
     for (tries = 0; rc == CALL_AGAIN && tries < NAME_TRIES; tries++) {
         rc = file_walk(dirfd, raw, follow, 0, &w);
         if (rc == 0) {
             walk_gate(WALK_GATE_HANDOFF);
-            big = mnt_writes_unlocked(w.ref.mnt) ? 0 : big_take();
             rc = change(&w.ref, follow, arg, &events, &w.st);
             if (rc == 0) {
                 attr_told_walked(dirfd, raw, &w, events);
             }
-            big_give(big);
             vfs_cached_release(&w.ref);
         }
     }
@@ -7729,30 +7687,31 @@ static int32_t attr_change_unlocked(int dirfd, char *raw, int follow, attr_chang
 
 /**
  * A call that changes the attributes of the file at the user's path `upath`,
- * relative to `dirfd`: the path is copied once, `change` is tried without the
- * big lock, and what that leaves goes under the lock to `locked`, which walks
- * the canonical path itself, `dir` saying how it named a directory. The answer
- * of either, or a negative errno of the path, -EFAULT for a NULL one.
+ * relative to `dirfd`: the path is copied once, `change` is tried on what one
+ * walk without the big lock finds, and what that leaves goes to `locked`, the
+ * second try (`vfs_names_lock`), which walks the canonical path itself, `dir`
+ * saying how it named a directory. The answer of either, or a negative errno
+ * of the path, -EFAULT for a NULL one.
  */
 static int32_t attr_change_from_user(int dirfd, const char __user *upath, int follow,
                                      attr_change_t change, attr_locked_t locked, const void *arg)
 {
     char *raw = NULL, *path;
     int32_t rc = upath ? user_text(upath, &raw) : -EFAULT;
-    int dir, big;
+    int dir, how;
 
     if (rc != 0) {
         return rc;
     }
     rc = bkl_held() ? CALL_LOCKED : attr_change_unlocked(dirfd, raw, follow, change, arg);
     if (rc == CALL_LOCKED) {
-        big = big_take();
+        how = vfs_names_lock();
         rc = path_from_text_dir(dirfd, raw, &path, &dir);
         if (rc == 0) {
             rc = locked(path, dir, follow, arg);
             path_buf_put(path);
         }
-        big_give(big);
+        vfs_names_unlock(how);
     }
     path_buf_put(raw);
     return rc;
@@ -8739,7 +8698,7 @@ int32_t mount_place_from_user(int dirfd, const char __user *upath, int how, stru
         return -EFAULT;
     }
     if (first || !(how & PLACE_EMPTY)) {
-        rc = mount_path_at(dirfd, (uintptr_t)upath, page, NULL);
+        rc = path_from_user_dir(dirfd, upath, page, NULL);
     } else if (dirfd == AT_FDCWD) {
         *page = path_buf_get();
         rc = *page ? openat2_dir(dirfd, *page, &outside) : -ENOMEM;
@@ -18452,8 +18411,8 @@ static int32_t chmod_locked(const char *path, int dir, int follow, const void *a
  * chmod(2): set the permission bits of the file at the user's path in
  * argument 0 to those of the mode in argument 1 (`do_chmod`); 0 or a
  * negative errno, -EFAULT for a NULL path. This call and the others of its
- * family run without the big lock, which `attr_change_from_user` and
- * `chmod_fd` take for a file whose type needs it.
+ * family run without the big lock, which `attr_change_from_user` takes while a
+ * KRFFS is mounted and `chmod_fd` for a descriptor that needs it.
  */
 long sys_chmod(isr_params_t *params)
 {
@@ -18498,7 +18457,7 @@ long sys_fchmodat2(isr_params_t *params)
     const char __user *upath = (const char __user *)SC_ARG(params, 1);
     uint32_t mode = (uint32_t)SC_ARG(params, 2);
     int flags = (int)SC_ARG(params, 3);
-    int empty = 0, big;
+    int empty = 0, how;
     int32_t rc;
 
     if (!current_proc) {
@@ -18522,9 +18481,9 @@ long sys_fchmodat2(isr_params_t *params)
         return entry ? chmod_fd(entry, mode) : -EBADF;
     }
     if (empty) {
-        big = big_take();
+        how = vfs_names_lock();
         rc = do_chmod(NULL, mode, 0, 1);
-        big_give(big);
+        vfs_names_unlock(how);
         return rc;
     }
     return attr_change_from_user(dirfd, upath, !(flags & AT_SYMLINK_NOFOLLOW), chmod_walked,
@@ -18630,13 +18589,16 @@ static int fd_attr_file(const fd_entry_t *entry, struct vfs_ref *file)
 
 /** The big lock for a change of the attributes of what `entry` is open on:
  * none for a file that `mnt_writes_unlocked` admits, which changes under its
- * own lock, and taken for any other unless the caller holds it. Returns whether
- * it was taken, for `big_give`. */
+ * own lock, or for a descriptor on no file whose attributes are read without it
+ * (`fstat_unlocked`), since those that can change have locks of their own, and
+ * taken for any other unless the caller holds it. Returns whether it was taken,
+ * for `big_give`. */
 static int fd_attr_lock(const fd_entry_t *entry)
 {
     struct vfs_ref file;
+    int free = fd_attr_file(entry, &file) ? mnt_writes_unlocked(file.mnt) : fstat_unlocked(entry);
 
-    return fd_attr_file(entry, &file) && mnt_writes_unlocked(file.mnt) ? 0 : big_take();
+    return free ? 0 : big_take();
 }
 
 /**
@@ -18832,7 +18794,7 @@ long sys_fchownat(isr_params_t *params)
     uint32_t uid = (uint32_t)SC_ARG(params, 2);
     uint32_t gid = (uint32_t)SC_ARG(params, 3);
     int flags = (int)SC_ARG(params, 4);
-    int empty = 0, big;
+    int empty = 0, how;
     int32_t rc;
 
     if (!current_proc) {
@@ -18856,9 +18818,9 @@ long sys_fchownat(isr_params_t *params)
         return entry ? chown_fd(entry, uid, gid) : -EBADF;
     }
     if (empty) {
-        big = big_take();
+        how = vfs_names_lock();
         rc = do_chown(NULL, uid, gid, 1, 0);
-        big_give(big);
+        vfs_names_unlock(how);
         return rc;
     }
     return chown_path(dirfd, upath, uid, gid, !(flags & AT_SYMLINK_NOFOLLOW));
@@ -19071,7 +19033,7 @@ static int32_t truncate_checks(const struct vfs_ref *ref)
  * and before the truncation, the call checks that nothing has changed what a
  * path names since its walk (`walk_handoff`). Its mappings lose the pages past
  * the new end before the file's lock goes (`filemap_file_truncated`). The
- * caller holds the big lock but for a type that `mnt_writes_unlocked` admits.
+ * caller holds the big lock for a KRFFS.
  */
 static int32_t truncate_ref(struct vfs_ref *ref, long long length, const struct vfs_stamp *st)
 {
@@ -19129,7 +19091,7 @@ static int32_t truncate_ref(struct vfs_ref *ref, long long length, const struct 
 
 /**
  * Set the length of the file at `path`, an absolute path in a path page, to
- * `length` bytes, for truncate(2) and truncate64(2) under the big lock; 0 or a
+ * `length` bytes, the second try of truncate(2) and truncate64(2); 0 or a
  * negative errno. The path is resolved through links, to a directory when it
  * named one by its end, `dir` (`resolve_named`), the file is truncated as
  * `truncate_ref` says, and the call runs again from the walk when something has
@@ -19163,9 +19125,8 @@ static int32_t truncate_path(const char *path, long long length, int dir)
 /**
  * `truncate_path` for a caller without the big lock, of the path `raw` copied
  * once from the caller: the file's own lock covers the change, as Linux's
- * `do_truncate` holds the inode's (fs/open.c), on a type that
- * `mnt_writes_unlocked` admits. 0, a negative errno, or CALL_LOCKED with
- * nothing changed, for `truncate_path`.
+ * `do_truncate` holds the inode's (fs/open.c). 0, a negative errno, or
+ * CALL_LOCKED with nothing changed, for `truncate_path`.
  */
 static int32_t truncate_unlocked(const char *raw, long long length)
 {
@@ -19177,20 +19138,21 @@ static int32_t truncate_unlocked(const char *raw, long long length)
         rc = file_walk(AT_FDCWD, raw, 1, VFS_WALK_LOCK, &w);
         if (rc == 0) {
             walk_gate(WALK_GATE_HANDOFF);
-            rc = mnt_writes_unlocked(w.ref.mnt) ? truncate_ref(&w.ref, length, &w.st) : CALL_LOCKED;
+            rc = truncate_ref(&w.ref, length, &w.st);
             vfs_cached_release(&w.ref);
         }
     }
     return rc == CALL_AGAIN ? CALL_LOCKED : rc;
 }
 
-/** truncate(2) of the user's path `upath` to `length` bytes: without the big
- * lock where `truncate_unlocked` finishes it, and under it otherwise
- * (`truncate_path`), both from one copy of the path. 0 or a negative errno. */
+/** truncate(2) of the user's path `upath` to `length` bytes: by one walk
+ * without the big lock where `truncate_unlocked` finishes it, and otherwise by
+ * a second try (`truncate_path`, `vfs_names_lock`), both from one copy of the
+ * path. 0 or a negative errno. */
 long ksys_truncate(const char __user *upath, long long length)
 {
     char *raw = NULL, *path;
-    int dir, big;
+    int dir, how;
     int32_t rc;
 
     if (!current_proc) {
@@ -19205,13 +19167,13 @@ long ksys_truncate(const char __user *upath, long long length)
     }
     rc = bkl_held() ? CALL_LOCKED : truncate_unlocked(raw, length);
     if (rc == CALL_LOCKED) {
-        big = big_take();
+        how = vfs_names_lock();
         rc = path_from_text_dir(AT_FDCWD, raw, &path, &dir);
         if (rc == 0) {
             rc = truncate_path(path, length, dir);
             path_buf_put(path);
         }
-        big_give(big);
+        vfs_names_unlock(how);
     }
     path_buf_put(raw);
     return rc;
@@ -19531,15 +19493,15 @@ static int32_t link_source_fd(int fd, struct vfs_ref *src)
 /** A hard link whose walks take no big lock: `rawold`, relative to `olddirfd`,
  * or with `rawold` NULL what that descriptor is open on, by the name `rawnew`,
  * relative to `newdirfd`, neither followed. The answer, or CALL_LOCKED with
- * nothing changed, for the call that walks under the lock, which gives the
- * refusals of the walks in their order. */
+ * nothing changed, for the second try, which gives the refusals of the walks in
+ * their order. */
 static int32_t link_unlocked(int olddirfd, const char *rawold, int newdirfd, char *rawnew)
 {
     struct vfs_ref src;
     struct unlocked_path from;
     struct name_walk to;
     int32_t rc = CALL_AGAIN;
-    int tries, big;
+    int tries;
 
     for (tries = 0; rc == CALL_AGAIN && tries < NAME_TRIES; tries++) {
         rc = rawold ? link_source(olddirfd, rawold, &src, &from) : link_source_fd(olddirfd, &src);
@@ -19550,9 +19512,7 @@ static int32_t link_unlocked(int olddirfd, const char *rawold, int newdirfd, cha
         if (rc == 0) {
             to.st.also = rawold ? &from.seen : NULL;
             walk_gate(WALK_GATE_HANDOFF);
-            big = name_big_take(&to);
             rc = link_in(&src, &to, NULL);
-            big_give(big);
             name_walk_end(&to);
         } else if (rc != CALL_AGAIN) {
             rc = CALL_LOCKED;
@@ -19830,7 +19790,7 @@ long sys_symlinkat(isr_params_t *params)
 }
 
 /**
- * linkat(2) under the big lock with the texts of its paths, `rawold` and
+ * The second try of linkat(2) with the texts of its paths, `rawold` and
  * `rawnew`: each is joined to its directory, which reports a bad directory
  * descriptor as -EBADF, before the source is looked up. A NULL `rawold` names
  * what `olddirfd` is open on (`link_fd_file`), or the working directory for
@@ -19881,8 +19841,8 @@ static int32_t link_locked(int olddirfd, const char *rawold, int newdirfd, const
  * reports a bad pointer as -EFAULT, before the source is looked up, so a
  * missing source is -ENOENT and not the -EPERM of a file system without
  * links. The link is tried without the big lock (`link_unlocked`), but for one
- * that follows its source, and what that leaves is made under it
- * (`link_locked`). With AT_EMPTY_PATH the old directory
+ * that follows its source, and what that leaves is a second try's
+ * (`link_locked`, `vfs_names_lock`). With AT_EMPTY_PATH the old directory
  * descriptor is checked first (`link_empty_check`). Returns 0 or a negative
  * errno.
  */
@@ -19890,7 +19850,7 @@ static int32_t link_from_user(int olddirfd, const char __user *uold, int newdirf
                               const char __user *unew, int flags)
 {
     char *rawold = NULL, *rawnew = NULL;
-    int empty = 0, big;
+    int empty = 0, how;
     int32_t rc = 0;
 
     if (flags & AT_EMPTY_PATH) {
@@ -19909,9 +19869,9 @@ static int32_t link_from_user(int olddirfd, const char __user *uold, int newdirf
         rc = link_unlocked(olddirfd, rawold, newdirfd, rawnew);
     }
     if (rc == CALL_LOCKED) {
-        big = big_take();
+        how = vfs_names_lock();
         rc = link_locked(olddirfd, rawold, newdirfd, rawnew, flags);
-        big_give(big);
+        vfs_names_unlock(how);
     }
     path_buf_put(rawnew);
     path_buf_put(rawold);
@@ -23960,25 +23920,19 @@ static int32_t mknod_kind(uint32_t mode)
  * device 0:0, an overlay's whiteout, which Linux lets anyone who may write
  * the directory make (`vfs_mknod`, fs/namei.c in 6.12); -EPERM for a caller
  * without CAP_MKNOD; otherwise the answer of the device policy
- * (`devfs_check`), such as a container's rules, for DEVFS_ACC_MKNOD, which
- * runs under the big lock.
+ * (`devfs_check`), such as a container's rules, for DEVFS_ACC_MKNOD. Needs
+ * no lock.
  */
 static int32_t mknod_policy(uint32_t type, uint32_t dev)
 {
-    int32_t rc;
-    int big;
-
     if ((type != S_IFCHR && type != S_IFBLK) || (type == S_IFCHR && dev == 0)) {
         return 0;
     }
     if (!proc_capable(current_proc, CAP_MKNOD)) {
         return -EPERM;
     }
-    big = big_take();
-    rc = devfs_check(type == S_IFBLK, (dev >> 8) & 0xFFFu, (dev & 0xFFu) | ((dev >> 12) & 0xFFF00u),
-                     DEVFS_ACC_MKNOD);
-    big_give(big);
-    return rc;
+    return devfs_check(type == S_IFBLK, (dev >> 8) & 0xFFFu,
+                       (dev & 0xFFu) | ((dev >> 12) & 0xFFF00u), DEVFS_ACC_MKNOD);
 }
 
 /* What mknod(2) and mknodat(2) ask of a new node: its S_IF type and permission
@@ -24053,10 +24007,10 @@ static int32_t mknod_in(const struct vfs_ref *parent, const char *leaf, const ch
 
 /**
  * Make the node `path` names, an absolute canonical path that ended as `end`
- * says: the core of mknod(2) and mknodat(2) under the big lock, with
- * `mknod_in`'s `arg`. Returns 0 or a negative errno: the root is EEXIST
- * (`new_name_parent`), and the rest is `mknod_in`'s. The call runs again from
- * the walk when what the walk found has changed.
+ * says: the second try of mknod(2) and mknodat(2), with `mknod_in`'s `arg`.
+ * Returns 0 or a negative errno: the root is EEXIST (`new_name_parent`), and
+ * the rest is `mknod_in`'s. The call runs again from the walk when what the
+ * walk found has changed.
  */
 static int32_t do_mknod(const char *path, int end, const void *arg)
 {
@@ -24756,13 +24710,13 @@ static int rename_slash(int oldend, int newend)
 
 /** A rename, whose walks take no big lock, of `rawold`, relative to
  * `olddirfd`, to `rawnew`, relative to `newdirfd`. The answer, or CALL_LOCKED
- * with nothing changed, for the call that walks under the lock, which gives
- * the refusals of the walks in their order. */
+ * with nothing changed, for the second try, which gives the refusals of the
+ * walks in their order. */
 static int32_t rename_unlocked(int olddirfd, char *rawold, int newdirfd, char *rawnew, int flags)
 {
     struct name_walk from, to;
     int32_t rc = CALL_AGAIN;
-    int tries, big;
+    int tries;
 
     for (tries = 0; rc == CALL_AGAIN && tries < NAME_TRIES; tries++) {
         rc = name_walk(olddirfd, rawold, 0, &from);
@@ -24771,9 +24725,7 @@ static int32_t rename_unlocked(int olddirfd, char *rawold, int newdirfd, char *r
             if (rc == 0) {
                 from.st.also = &to.up.seen;
                 walk_gate(WALK_GATE_HANDOFF);
-                big = name_big_take(&from);
                 rc = rename_in(&from, &to, flags, rename_slash(from.end, to.end), NULL);
-                big_give(big);
                 name_walk_end(&to);
                 name_walk_end(&from);
                 continue;
@@ -24785,8 +24737,8 @@ static int32_t rename_unlocked(int olddirfd, char *rawold, int newdirfd, char *r
     return rc == CALL_AGAIN ? CALL_LOCKED : rc;
 }
 
-/** The rename of `rename_unlocked` under the big lock: each path is joined to
- * its own directory before either is resolved. The paths' errors, or
+/** The second try of a rename (`rename_unlocked`): each path is joined to its
+ * own directory before either is resolved. The paths' errors, or
  * `do_rename`'s answer. */
 static int32_t rename_locked(int olddirfd, const char *rawold, int newdirfd, const char *rawnew,
                              int flags)
@@ -24810,15 +24762,15 @@ static int32_t rename_locked(int olddirfd, const char *rawold, int newdirfd, con
  * rename(2), renameat(2) and renameat2(2) after their arguments: both paths
  * are copied before either is resolved, a last "." kept as the name the walk
  * to the parent returns (`path_put_dot`). The rename is tried without the big
- * lock (`rename_unlocked`), and what that leaves is made under it
- * (`rename_locked`). Returns 0 or a negative errno.
+ * lock (`rename_unlocked`), and what that leaves is a second try's
+ * (`rename_locked`, `vfs_names_lock`). Returns 0 or a negative errno.
  */
 static int32_t rename_from_user(int olddirfd, const char __user *uold, int newdirfd,
                                 const char __user *unew, int flags)
 {
     char *rawold = NULL, *rawnew = NULL;
     int32_t rc = user_text(uold, &rawold);
-    int big;
+    int how;
 
     if (rc == 0) {
         rc = user_text(unew, &rawnew);
@@ -24830,9 +24782,9 @@ static int32_t rename_from_user(int olddirfd, const char __user *uold, int newdi
         rc = rename_unlocked(olddirfd, rawold, newdirfd, rawnew, flags);
     }
     if (rc == CALL_LOCKED) {
-        big = big_take();
+        how = vfs_names_lock();
         rc = rename_locked(olddirfd, rawold, newdirfd, rawnew, flags);
-        big_give(big);
+        vfs_names_unlock(how);
     }
     path_buf_put(rawnew);
     path_buf_put(rawold);
@@ -25284,8 +25236,8 @@ static int32_t utimes_get(const void __user *u, int wide, struct utime_spec *t)
  * AT_SYMLINK_NOFOLLOW sets a final symbolic link's own times, and with
  * AT_EMPTY_PATH an empty path names the file `dirfd` refers to, or the working
  * directory for AT_FDCWD; `utimes_path` sets the times. The call runs without
- * the big lock, which `attr_change_from_user` and `utimes_fd` take for a file
- * whose type needs it. Returns 0 or -errno.
+ * the big lock, which `attr_change_from_user` takes while a KRFFS is mounted
+ * and `utimes_fd` for a descriptor that needs it. Returns 0 or -errno.
  */
 static long utimensat_body(isr_params_t *params, int wide)
 {
@@ -25295,7 +25247,7 @@ static long utimensat_body(isr_params_t *params, int wide)
     int flags = (int)SC_ARG(params, 3);
     struct utime_spec ktimes[2];
     const struct utime_spec *times = NULL;
-    int empty = 0, big;
+    int empty = 0, how;
     int32_t rc;
 
     if (!current_proc) {
@@ -25329,9 +25281,9 @@ static long utimensat_body(isr_params_t *params, int wide)
         return utimes_fd(fd_get(current_proc->fds, dirfd), times, 1);
     }
     if (empty) {
-        big = big_take();
+        how = vfs_names_lock();
         rc = utimes_path(NULL, 0, !(flags & AT_SYMLINK_NOFOLLOW), times);
-        big_give(big);
+        vfs_names_unlock(how);
         return rc;
     }
     return attr_change_from_user(dirfd, user_path, !(flags & AT_SYMLINK_NOFOLLOW), utimes_walked,
@@ -27066,11 +27018,11 @@ static int32_t socket_bind_unlocked(const char *path, uint32_t mode, struct vfs_
     return rc == CALL_AGAIN ? CALL_LOCKED : rc;
 }
 
-/** `fs_socket_bind` by walks under the big lock. The check's walk and the
- * creation's are one step: the creation checks under its lock that nothing has
- * changed what a path names since the check's walk (`open_create`'s `first`),
- * and both run again when something has. 0, 1 or -EEXIST for a name that
- * exists, or another negative errno. */
+/** The second try of `fs_socket_bind`. The check's walk and the creation's are
+ * one step: the creation checks under its lock that nothing has changed what a
+ * path names since the check's walk (`open_create`'s `first`), and both run
+ * again when something has. 0, 1 or -EEXIST for a name that exists, or another
+ * negative errno. */
 static int32_t socket_bind_locked(const char *path, uint32_t mode, struct vfs_ref *ref,
                                   uint32_t *ino)
 {
@@ -27120,18 +27072,18 @@ again:
  * (`bind_name_check`), as on Linux: -ENOENT after a slash for a name nothing
  * has, and -EADDRINUSE, which a name that exists answers, for one that does,
  * for a last "." or "..", and for the root, before a read-only mount's -EROFS.
- * It takes the big lock for a path the walk without it does not finish and for
- * a directory of a type without `writes_unlocked`. May sleep.
+ * A path the one walk without the big lock does not finish has a second try
+ * (`vfs_names_lock`). May sleep.
  */
 int32_t fs_socket_bind(const char *path, uint32_t mode, struct vfs_ref *ref, uint32_t *ino)
 {
     int32_t rc = bkl_held() ? CALL_LOCKED : socket_bind_unlocked(path, mode, ref, ino);
-    int big;
+    int how;
 
     if (rc == CALL_LOCKED) {
-        big = big_take();
+        how = vfs_names_lock();
         rc = socket_bind_locked(path, mode, ref, ino);
-        big_give(big);
+        vfs_names_unlock(how);
     }
     return (rc == 1 || rc == -EEXIST) ? -EADDRINUSE : rc;
 }
@@ -27195,8 +27147,8 @@ static int32_t socket_walk_unlocked(const char *path, struct vfs_ref *ref)
     return rc == CALL_AGAIN ? CALL_LOCKED : rc;
 }
 
-/** The walk of `fs_socket_lookup` under the big lock: 0 with the file held in
- * `ref`, or a negative errno. */
+/** The second walk of `fs_socket_lookup` (`vfs_names_lock`): 0 with the file
+ * held in `ref`, or a negative errno. */
 static int32_t socket_walk_locked(const char *path, struct vfs_ref *ref)
 {
     char *buf = path_buf_get();
@@ -27220,16 +27172,16 @@ static int32_t socket_walk_locked(const char *path, struct vfs_ref *ref)
  * its end must reach one, so a socket file so named is -ENOTDIR, as on Linux.
  * The walk's hold on the file goes to the caller, for `fs_socket_release`, as
  * Linux's unix_find_bsd keeps its path until it has searched the table of names
- * (net/unix/af_unix.c:1212-1280 in 6.18). It takes the big lock for a path the
- * walk without it does not finish. May sleep.
+ * (net/unix/af_unix.c:1212-1280 in 6.18). A path the one walk without the big
+ * lock does not finish has a second try (`vfs_names_lock`). May sleep.
  */
 int32_t fs_socket_lookup(const char *path, struct vfs_ref *ref, uint32_t *ino)
 {
     int32_t rc = bkl_held() ? CALL_LOCKED : socket_walk_unlocked(path, ref);
-    int big = 0;
+    int how = VFS_NAMES_HELD;
 
     if (rc == CALL_LOCKED) {
-        big = big_take();
+        how = vfs_names_lock();
         rc = socket_walk_locked(path, ref);
     }
     if (rc == 0) {
@@ -27238,7 +27190,7 @@ int32_t fs_socket_lookup(const char *path, struct vfs_ref *ref, uint32_t *ino)
             fs_socket_release(ref);
         }
     }
-    big_give(big);
+    vfs_names_unlock(how);
     return rc;
 }
 
