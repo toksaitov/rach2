@@ -64,6 +64,16 @@ int isr_call_entry(const struct process *p, uint32_t *cmd)
     return -1;
 }
 
+/* Whether the thread's call is of the i386 ABI, for `isr_call_compat`. */
+static int compat_call;
+
+/** The ABI the row chose for the call that takes the lock. */
+int isr_call_compat(const struct process *p)
+{
+    (void)p;
+    return compat_call;
+}
+
 /** Count a failure and print `row` when `ok` is 0. */
 static void check(int ok, const char *row)
 {
@@ -621,7 +631,7 @@ static uint32_t call_nr;
 /** Count one call of `call_nr` as the running processor, for `run_as`. */
 static int call_on(void)
 {
-    smp_call_end(call_nr, 0, 0);
+    smp_call_end(call_nr, compat_call, 0, 0);
     return 0;
 }
 
@@ -674,6 +684,11 @@ static void row_bkl_counts(void)
     check(tally_rows[0][39].calls == 1 && tally_rows[1][39].calls == 2 &&
               has_line(text, "syscall 39 3 "),
           "each processor counts its calls, and bkl/calls sums them");
+    compat_call = 1;
+    run_as(1, call_on);
+    text[smp_calls_show(NULL, text, sizeof(text) - 1)] = 0;
+    check(has_line(text, "syscall 39 4 ") && has_line(text, "ia32 39 1 "),
+          "a call of the i386 ABI counts under its number and in that ABI's own line");
 
     cpu_table[0].current = &self;
     cpu_table[0].bkl_depth = 0;
@@ -682,7 +697,9 @@ static void row_bkl_counts(void)
     check(bkl_held() && cpu_table[0].bkl_nr == 7 && cpu_table[0].bkl_vector == BKL_CALL_VECTOR,
           "a hold taken inside an entry that ran without the lock is charged to that entry");
     bkl_exit();
-    check(!bkl_held() && bkl_calls[7].holds == 1, "and counted under it when it ends");
+    check(!bkl_held() && bkl_calls[7].holds == 1 && bkl_compat[7].holds == 1,
+          "and counted under it, and in the i386 ABI's line, when it ends");
+    compat_call = 0;
     self.bkl_entry = 0;
 
     bkl_take_as(1, BKL_KEY_IDLE);
