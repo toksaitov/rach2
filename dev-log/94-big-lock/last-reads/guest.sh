@@ -6,7 +6,8 @@
 # KRFFS image, and /dev/disk0 an empty ext2 of 64 MiB. TREE is a built tree, for
 # its musl and its KRFFS tools, and SRC the one whose tests ipc.c, uringt.c and
 # fusering.c are, that of the kernel; WORDS, CPUS and LIMIT set the kernel's line, the
-# processors and the seconds a guest may take, DEVICES more of QEMU's words, and
+# processors and the seconds a guest may take, DEVICES more of QEMU's words, in
+# which @O@ is the path of the guest's files, and
 # BESIDE a program of Python that runs beside each guest with its QMP socket.
 # SHARES=N gives each guest N directories by VIRTIOFSD, a virtiofsd, under the
 # tags share0 and on, at 00:10.0 and on, whose `file` holds the tag. KEEP=1 leaves
@@ -61,7 +62,7 @@ run() {
     # shellcheck disable=SC2086
     timeout "${LIMIT:-80}" $q -nodefaults -accel kvm -cpu max -smp "${CPUS:-4}" -m "${MEM:-512}" \
         -kernel "$W/k/$tag$k" -append "$WORDS" -initrd "$W/r/$prog-$bits.root" \
-        -drive "file=$o.disk,format=raw,if=virtio,cache=unsafe" $DEVICES $shares $qmp \
+        -drive "file=$o.disk,format=raw,if=virtio,cache=unsafe" $(printf %s "$DEVICES" | sed "s|@O@|$o|g") $shares $qmp \
         -vga none -display none -serial "file:$o.log" -no-reboot < /dev/null > "$o.qemu" 2>&1 ||
         echo "guest: $prog on $tag, $1: qemu ended $?"
     tr -d '\r' < "$o.log" | grep -aE "^($prog|site|row|races)|panic:|lockdep:|BUG" > "$o"
