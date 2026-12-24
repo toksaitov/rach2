@@ -94,7 +94,7 @@ static struct workq *queues = &shared;
 static int threads_ready;
 
 /* The one lock over the queues, their threads' records and every work, a leaf
- * but for the locks of a timer's tree and of the clock. Row 14 of the lock
+ * but for the locks of a timer's tree and of the clock. Row 13 of the lock
  * order. */
 static struct spinlock work_lock = SPINLOCK_INIT_NAMED("work_lock");
 

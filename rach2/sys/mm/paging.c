@@ -8015,8 +8015,8 @@ static int frame_is_zero(uintptr_t phys)
  * first, so that no thread writes meanwhile; then each page of zeros is
  * unmapped and its frame freed, to read as zeros again at its next fault,
  * as Linux maps such a page to the zero page (try_to_map_unused_to_zeropage),
- * and every other page is mapped again as it was. The caller holds the big
- * lock and the regions' lock to write. The frames freed.
+ * and every other page is mapped again as it was. The caller holds the
+ * regions' lock to write. The frames freed.
  */
 static uint32_t huge_underused_split(struct mm *mm, uintptr_t start)
 {

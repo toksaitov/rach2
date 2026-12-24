@@ -410,8 +410,7 @@ uint32_t hda_delay_frames(void);
  * SCHED_FIFO at priority 50, once the first program has its pid, so that
  * init is process 1; nothing when no controller is set up or the thread is
  * made. Until then, and while the scheduler is off, the interrupt and the
- * driver's timer run the service themselves. Process context, with the big
- * lock. */
+ * driver's timer run the service themselves. Process context. */
 void hda_thread_start(void);
 
 /*

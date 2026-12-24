@@ -708,10 +708,11 @@ void set_isr_handler(uint8_t vector, isr_handler_t handler, const char *name)
  *
  * Each shared-line handler inspects its own device first and returns quickly
  * when the interrupt is not its own. Each place of the chain is read once, and
- * no lock is held: a driver that takes its handler off waits first until no run
- * of the chain is under way (`isr_vector_sync`), as Linux's handlers run with
- * the descriptor's lock let go and free_irq waits for them
- * (kernel/irq/handle.c, handle_irq_event; kernel/irq/manage.c, __free_irq).
+ * no lock is held: a driver that takes its handler off waits until no run of
+ * the chain is under way (`isr_vector_sync`), or until none of its own handler
+ * is, which i915 and virtio count themselves, as Linux's handlers run with the
+ * descriptor's lock let go and free_irq waits for them (kernel/irq/handle.c,
+ * handle_irq_event; kernel/irq/manage.c, __free_irq).
  */
 static void _dispatch(isr_params_t *params)
 {

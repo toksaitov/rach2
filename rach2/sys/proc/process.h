@@ -1421,8 +1421,8 @@ void proc_unlist(process_t *p);
  * namespace and its thread group a grace period later. The thread may still be
  * running, on its way to its last switch (`proc_task_dead`), or be the caller
  * itself. The caller holds no spinlock. A thread that ended has given its
- * namespaces back (`proc_exit_cleanup`), and the end of another's takes the big
- * lock itself (`ns_exit`). The record has no address space (`mm_drop`). */
+ * namespaces back already (`proc_exit_cleanup`). The record has no address
+ * space (`mm_drop`). */
 void proc_free_parts(process_t *p);
 
 /** Free a record that is not a thread which ended: `proc_unlist` and
