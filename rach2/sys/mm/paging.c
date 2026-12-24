@@ -706,30 +706,22 @@ static int install_entry(struct mm *mm, uintptr_t page, uintptr_t phys, pte_t fl
 }
 
 /**
- * Let go of `mm`'s regions' lock before an operation of the file `f`, a
+ * Let go of `mm`'s regions' lock before an operation of a mapped file, a
  * fill, a share or a device object's page, which may sleep: a fill may wait
  * for a file's lock, which comes before the regions' lock, so the lock goes
  * across the operation, as Linux's fault lets it go across a read
- * (`lock_folio_maybe_drop_mmap`, mm/filemap.c:3094-3119). The big lock is
- * taken too unless the file's operations run without it (`unlocked`), as
- * an ext2 file's do, whose fault Linux makes under the folio's lock and the
- * mapping's invalidate lock alone (mm/filemap.c:3326-3370); a driver's or
- * another file system's still runs under it. `*bkl` says whether the big
- * lock was taken here. 1 when the lock was let go; 0 when the caller holds
- * it more than once or to write (`mmap_may_drop`), and the operation is not
- * made, since it could then wait for a file whose holder waits for the
+ * (`lock_folio_maybe_drop_mmap`, mm/filemap.c:3094-3119), and the operation
+ * takes the file's own locks. 1 when the lock was let go; 0 when the caller
+ * holds it more than once or to write (`mmap_may_drop`), and the operation is
+ * not made, since it could then wait for a file whose holder waits for the
  * regions' lock.
  */
-static int callback_begin(struct mm *mm, const struct vm_file *f, int *bkl)
+static int callback_begin(struct mm *mm)
 {
     if (!mmap_may_drop(mm)) {
         return 0;
     }
     mmap_unlock(mm);
-    *bkl = !f->unlocked && !bkl_held();
-    if (*bkl) {
-        bkl_enter();
-    }
     return 1;
 }
 
@@ -783,15 +775,11 @@ static int relock(struct mm *mm, int write)
     return 0;
 }
 
-/** End what `callback_begin` began: the big lock back if it took it, and
- * the regions' lock taken again, to read (`relock`). 0, or -EINTR with the
- * lock let go, after which the caller drops what it holds and answers -1,
- * reading nothing of the regions. */
-static int callback_end(struct mm *mm, int bkl)
+/** End what `callback_begin` began: the regions' lock taken again, to read
+ * (`relock`). 0, or -EINTR with the lock let go, after which the caller drops
+ * what it holds and answers -1, reading nothing of the regions. */
+static int callback_end(struct mm *mm)
 {
-    if (bkl) {
-        bkl_exit();
-    }
     return relock(mm, 0);
 }
 
@@ -818,8 +806,7 @@ static int region_same(struct mm *mm, uintptr_t page, const struct vm_file *f, u
  * the frame, never the file. The fault counts as
  * major when the fill read the page through the file system.
  *
- * The fill may sleep in the disk and runs with the regions' lock let go, and
- * with the big lock held unless the file's reads run without it
+ * The fill may sleep in the disk and runs with the regions' lock let go
  * (`callback_begin`). The file is held from before the fill, so a thread
  * that unmaps the region meanwhile cannot free it under the read, and the
  * region is looked up again after it: a region that
@@ -841,19 +828,19 @@ static int file_fault(struct mm *mm, const vma_t *vma, uintptr_t addr, int write
     uint32_t prot = vma->prot;
     uint32_t seq = mm->zaps;
     uintptr_t phys = alloc_user_frame();
-    int filled, bkl, rc;
+    int filled, rc;
 
     if (phys == 0) {
         return 0;
     }
     vm_file_get(f);
-    if (!callback_begin(mm, f, &bkl)) {
+    if (!callback_begin(mm)) {
         vm_file_put(f);
         free_frame(phys);
         return 0;
     }
     filled = f->fill(f, pgoff, phys);
-    if (callback_end(mm, bkl) != 0) {
+    if (callback_end(mm) != 0) {
         vm_file_put(f);
         free_frame(phys);
         return -1;
@@ -967,7 +954,6 @@ static int share_around(struct mm *mm, uintptr_t page, struct vm_file *f, pte_t 
     uint32_t prot, pgoff, seq, n, i, lock;
     pte_t *table;
     uint32_t mapped = 0;
-    int bkl;
 
     if (!vma || vma->file != f || !f->around) {
         return 0;
@@ -999,12 +985,12 @@ static int share_around(struct mm *mm, uintptr_t page, struct vm_file *f, pte_t 
     pgoff = vma->pgoff + (uint32_t)((from - vma->start) / PAGE_SIZE);
     seq = mm->zaps;
     vm_file_get(f);
-    if (!callback_begin(mm, f, &bkl)) {
+    if (!callback_begin(mm)) {
         vm_file_put(f);
         return 0;
     }
     i = f->around(f, pgoff, n, phys, hits);
-    vma = callback_end(mm, bkl) == 0 ? vm_find(&mm->vm, from) : NULL;
+    vma = callback_end(mm) == 0 ? vm_find(&mm->vm, from) : NULL;
     if (vma && i != 0 && region_same(mm, from, f, prot, pgoff, seq) && vma->end >= to) {
         lock = mm_ptl_lock(mm);
         if (mm->zaps == seq) {
@@ -1075,16 +1061,14 @@ static pte_t shared_flags(uint32_t prot, int private, int write, int notify)
 static int share_unlocked(struct mm *mm, struct vm_file *f, uint32_t pgoff, uintptr_t *phys,
                           int mark, int *got)
 {
-    int bkl;
-
     if (access_lost()) {
         return -1;
     }
-    if (!callback_begin(mm, f, &bkl)) {
+    if (!callback_begin(mm)) {
         return 1;
     }
     *got = fault_share(f, pgoff, phys, mark);
-    if (callback_end(mm, bkl) != 0) {
+    if (callback_end(mm) != 0) {
         if (*got >= 0) {
             free_frame(*phys);
         }
@@ -1262,7 +1246,7 @@ static int shared_mkwrite(struct mm *mm, const vma_t *vma, uintptr_t addr)
     uint32_t pgoff = vma->pgoff + (uint32_t)((page - vma->start) / PAGE_SIZE);
     uint32_t prot = vma->prot, seq = mm->zaps, lock;
     pte_t *e, before;
-    int bkl, got, rc = 1;
+    int got, rc = 1;
 
     if (spaces_join(mm, f, NULL) != 0) {
         table_refused();
@@ -1276,13 +1260,13 @@ static int shared_mkwrite(struct mm *mm, const vma_t *vma, uintptr_t addr)
         return got; /* -1: a cut or reclaim took it: fault it in again */
     }
     vm_file_get(f);
-    if (!callback_begin(mm, f, &bkl)) {
+    if (!callback_begin(mm)) {
         vm_file_put(f);
         free_frame(PTE_ADDR(before));
         return 0;
     }
     got = f->mkwrite(f, pgoff, PTE_ADDR(before));
-    if (callback_end(mm, bkl) != 0) {
+    if (callback_end(mm) != 0) {
         free_frame(PTE_ADDR(before));
         vm_file_put(f);
         return -1;
@@ -1497,7 +1481,7 @@ static void device_map_rest(struct mm *mm, uintptr_t page, struct vm_file *f, ui
                   device_cache(prot);
     uintptr_t start, end, at, stop, phys[DEVICE_BATCH];
     uint32_t base, seq, n, i;
-    int bkl, rc = 0;
+    int rc = 0;
 
     if (!vma || vma->file != f || vma->end - vma->start <= PAGE_SIZE) {
         return;
@@ -1509,7 +1493,7 @@ static void device_map_rest(struct mm *mm, uintptr_t page, struct vm_file *f, ui
         stop = end - at > DEVICE_BATCH * PAGE_SIZE ? at + DEVICE_BATCH * PAGE_SIZE : end;
         seq = mm->zaps;
         vm_file_get(f);
-        if (!callback_begin(mm, f, &bkl)) {
+        if (!callback_begin(mm)) {
             vm_file_put(f);
             break;
         }
@@ -1519,7 +1503,7 @@ static void device_map_rest(struct mm *mm, uintptr_t page, struct vm_file *f, ui
                 break;
             }
         }
-        vma = callback_end(mm, bkl) == 0 &&
+        vma = callback_end(mm) == 0 &&
                       region_same(mm, at, f, prot, base + (uint32_t)((at - start) / PAGE_SIZE), seq)
                   ? vm_find(&mm->vm, at)
                   : NULL;
@@ -1565,7 +1549,7 @@ static int device_fault(struct mm *mm, const vma_t *vma, uintptr_t addr)
     uint32_t prot = vma->prot;
     uint32_t seq;
     uintptr_t phys = 0;
-    int got, bkl, rc;
+    int got, rc;
 
     if (spaces_join(mm, f, NULL) != 0) {
         table_refused();
@@ -1573,12 +1557,12 @@ static int device_fault(struct mm *mm, const vma_t *vma, uintptr_t addr)
     }
     seq = mm->zaps;
     vm_file_get(f);
-    if (!callback_begin(mm, f, &bkl)) {
+    if (!callback_begin(mm)) {
         vm_file_put(f);
         return 0;
     }
     got = f->device(f, pgoff, &phys);
-    if (callback_end(mm, bkl) != 0 || !region_same(mm, page, f, prot, pgoff, seq)) {
+    if (callback_end(mm) != 0 || !region_same(mm, page, f, prot, pgoff, seq)) {
         vm_file_put(f);
         return -1;
     }
@@ -3415,12 +3399,11 @@ static void cow_allow(const struct cow_copy *c)
 static int cow_copy_batch(struct mm *mm, struct cow_copy *copy);
 
 /** Whether an ordinary fault in this space can queue its prepared copy.
- * A registered notifier needs the notice path and a caller holding the
- * big lock or working on another space completes its own change. */
+ * A registered notifier needs the notice path, and a caller working on
+ * another space completes its own change. */
 static int cow_batchable(struct mm *mm)
 {
-    return !mm->notify && !bkl_held() && current_proc && current_proc->mm == mm &&
-           smp_cpu_count() > 1;
+    return !mm->notify && current_proc && current_proc->mm == mm && smp_cpu_count() > 1;
 }
 
 #if MMU_HUGE
@@ -4193,7 +4176,7 @@ static int user_fault_done(isr_params_t *params, uintptr_t addr, int write, int 
  *
  * Tried in order. A fault while the panic reads the running process or
  * walks its stack never gets here: the router panics for it before it
- * takes the big lock (`panic_if_reading` in isr.c). Any fault at a
+ * takes a lock (`panic_if_reading` in isr.c). Any fault at a
  * user-space address of a live user process goes to `vm_resolve_in`, but
  * an instruction fetch
  * from a region without
@@ -4309,9 +4292,9 @@ static void page_fault(isr_params_t *params, uintptr_t fault_address)
  * turns them on (arch/x86/mm/fault.c), since its fill may sleep on a file's
  * locks. The address is read first, before an interrupt's own fault could
  * change it. Meanwhile the tick leaves its switch for the fault's end
- * (`in_fault`), as it does in a system call, since the fault changes the
- * address space under the big lock; the end takes it, as the dispatcher
- * does at a call's.
+ * (`in_fault`), as it does in a system call, since kernel code is switched
+ * away from only where it sleeps or gives way; the end takes it, as the
+ * dispatcher does at a call's.
  */
 static void _page_fault_handler(isr_params_t *params)
 {
@@ -4805,7 +4788,7 @@ int paging_copy_frame(uintptr_t dst, uintptr_t src)
  * The lock of the frames' pool: which frames are free there, the counts of
  * them and the hints the scans start from, against an allocation or a
  * release on any processor and in any interrupt. It is taken with interrupts
- * off, after the big lock, the heap's lock and the lock of a processor's list
+ * off, after the heap's lock and the lock of a processor's list
  * (`struct frame_list`), and nothing under it takes another but that of a
  * processor's timers (`mem_watch_low`). The references of a frame in use
  * change by atomic steps on its word, without it (`frame_hold`,
@@ -5868,13 +5851,10 @@ int paging_rss_check(struct mm *mm)
     unsigned long orphans = 0, total;
     const vma_t *r = NULL;
     uintptr_t va, next;
-    int bkl = !bkl_held(), k;
+    int k;
 
     if (!mm || !mm->dir) {
         return 0;
-    }
-    if (bkl) {
-        bkl_enter();
     }
     for (va = USER_ADDR_MIN; va < USER_ADDR_MAX; va = next) {
         pte_t *table = user_span(mm->dir, va, USER_ADDR_MAX, &next);
@@ -5897,9 +5877,6 @@ int paging_rss_check(struct mm *mm)
     }
     mm_rss_snapshot(mm, kept);
     total = mm_resident(mm);
-    if (bkl) {
-        bkl_exit();
-    }
     for (r = vm_first(&mm->vm); r; r = vm_next(r)) {
         if (r->vacant && paging_user_private(mm->dir, r->start, r->end, r->file != NULL)) {
             klog(KLOG_ERR, "mm", "region at %p: marked vacant with a page of its own",
@@ -6676,7 +6653,7 @@ int map_user_frame(page_dir_t *dir, uintptr_t virt, uintptr_t phys, pte_t flags,
 }
 
 /** Limit the two user-frame refusal messages together to ten in five
- * seconds; callable without the big lock. */
+ * seconds. */
 static int user_refusal_log(void)
 {
     static struct spinlock lock = SPINLOCK_INIT_NAMED("user_refusal_log");
@@ -7757,10 +7734,9 @@ static int fork_copy_page(struct flush_batch *b, struct fork_run *f, pte_t *e, u
  * until the flush, as the paragraph above says; no other space has such a page
  * but the child's, which does not run.
  *
- * The walk needs no big lock, and lets go one that the caller has
- * (`bkl_pause`), since the regions' lock keeps the parent, nothing else
- * reaches the child, and what both take of, frames, records of the reverse
- * map, swap slots and counts, has locks of its own.
+ * The regions' lock keeps the parent, nothing else reaches the child, and what
+ * both take of, frames, records of the reverse map, swap slots and counts, has
+ * locks of its own.
  */
 int paging_fork_copy(struct mm *from, page_dir_t *child_dir)
 {
@@ -7768,7 +7744,7 @@ int paging_fork_copy(struct mm *from, page_dir_t *child_dir)
     const vma_t *region;
     struct flush_batch b;
     struct fork_run f;
-    int depth = bkl_pause(), rc = 0;
+    int rc = 0;
 #if MMU_HUGE
     struct huge_chunk c;
 #endif
@@ -7816,7 +7792,6 @@ int paging_fork_copy(struct mm *from, page_dir_t *child_dir)
         }
     }
     batch_flush(&b);
-    bkl_resume(depth);
     return rc;
 }
 

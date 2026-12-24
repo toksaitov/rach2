@@ -195,10 +195,9 @@ typedef enum {
  * counts the pages it lends as found in memory, which keeps up its
  * read-around; the fault sets it when it asks before reading its page, and
  * clears it when it asks again after a read, whose pages are no such sign. The
- * fault calls each with the regions' lock let go, and with the big lock
- * held unless `unlocked` is set, which the owner sets for a file whose
- * operations take only locks of their own, as Linux's filemap_fault takes
- * no global lock (mm/filemap.c:3305-3370). A file with `share` whose
+ * fault calls each with the regions' lock let go, and an operation takes the
+ * locks it needs itself, as Linux's filemap_fault does
+ * (mm/filemap.c:3305-3370). A file with `share` whose
  * shared mappings' stores it must count, a disk file's, sets `mkwrite`,
  * Linux's page_mkwrite: a writable shared region then maps each page
  * read-only until a write fault calls `mkwrite` for page `pgoff` and its
@@ -219,9 +218,6 @@ struct vm_file {
     char *path;           /* the file's path for /proc/PID/maps, or NULL */
     struct vm_file *dead; /* the next file waiting for `vm_file_reap` */
     int (*device)(struct vm_file *f, uint32_t pgoff, uintptr_t *phys);
-    int unlocked;      /* `fill`, `share`, `around` and `device` run without the
-                          big lock */
-    int ends_unlocked; /* `release` does (`mm_reap`) */
     uint32_t (*around)(struct vm_file *f, uint32_t first, uint32_t count, uintptr_t *phys,
                        int hits);
     int (*mkwrite)(struct vm_file *f, uint32_t pgoff, uintptr_t phys);
@@ -277,11 +273,9 @@ struct vm_file {
  * maps the whole object (i915_gem_mman.c:253-295). `spaces`, or NULL, gives
  * the list of the address spaces that may map the object's pages (`struct
  * vm_spaces`), which the object keeps for as long as a region maps it, and
- * whose zaps then walk those spaces alone (`paging_zap_spaces`). They are
- * called under the big kernel lock, but for `page` and `put` of an object that
- * sets `unlocked`, whose state is under locks of its own, which `page` takes
- * itself, as i915's under the GEM lock; `put` is then called with no regions'
- * lock held (`mm_reap`).
+ * whose zaps then walk those spaces alone (`paging_zap_spaces`). The object's
+ * state is under locks of its own, which `page` takes itself, as i915's under
+ * the GEM lock; `put` is called with no regions' lock held (`mm_reap`).
  */
 struct vm_spaces;
 struct vm_device_ops {
@@ -290,7 +284,6 @@ struct vm_device_ops {
     int (*access)(void *obj, uint64_t offset, void *buf, uint32_t len, int write);
     int whole;
     struct vm_spaces *(*spaces)(void *obj);
-    int unlocked;
 };
 
 /*
@@ -498,8 +491,8 @@ vma_t *vm_find(vm_space_t *vm, uintptr_t addr);
 vma_t *vm_first(const vm_space_t *vm);
 
 /** The next region in address order, or NULL after the last one.
- * A region stays at its address until removed or merged into its neighbour.
- * Callers hold the big kernel lock and must not keep it across a sleep. */
+ * A region stays at its address until removed or merged into its neighbour, so
+ * a caller keeps one only while it holds the regions' lock. */
 vma_t *vm_next(const vma_t *r);
 
 /** The first region whose end is above addr, or NULL. */
@@ -687,12 +680,12 @@ int vm_ending_over(struct vm_ending *e);
 int vm_ending_mine(void);
 
 /**
- * Release every file whose last reference went, under the big lock, which the
- * caller holds (`mm_reap` for one that may lack it). A release may sleep while
- * it closes the file, and a region that still named the file would then be
- * copied by a fork, or its pages reached through the page tables, after the
- * file is gone. A caller runs this once the regions it changed and their
- * page tables agree, and never between the two.
+ * Release every file whose last reference went (`mm_reap` for a thread that
+ * waits for its own). A release may sleep while it closes the file, and a
+ * region that still named the file would then be copied by a fork, or its
+ * pages reached through the page tables, after the file is gone. A caller
+ * runs this once the regions it changed and their page tables agree, and
+ * never between the two.
  */
 void vm_file_reap(void);
 

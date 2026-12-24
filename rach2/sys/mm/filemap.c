@@ -762,33 +762,6 @@ static void dshare_put(struct dshare *ds)
     }
 }
 
-/** Take the big lock for the opens, the writes, the syncs and the puts of a
- * file of `mnt` on a type that needs it for them, any but ext2
- * (`writes_unlocked`), when the caller lacks it: 1 when taken, for
- * `dshare_leave`. */
-static int mount_enter(const struct vfs_mount *mnt)
-{
-    if (mnt->type->writes_unlocked || bkl_held()) {
-        return 0;
-    }
-    bkl_enter();
-    return 1;
-}
-
-/** `mount_enter` for the base mount of the file of `ds`. */
-static int dshare_enter(const struct dshare *ds)
-{
-    return mount_enter(ds->mnt);
-}
-
-/** Give back the big lock when `mount_enter` took it, as `entered` says. */
-static void dshare_leave(int entered)
-{
-    if (entered) {
-        bkl_exit();
-    }
-}
-
 /**
  * Give `ds` a writer of its own (`wr_handle`) when it has none: the node of
  * the file `e` is open on, held, and a handle opened on it through the base
@@ -801,7 +774,7 @@ static int dshare_take_writer(struct dshare *ds, const fd_entry_t *e)
     struct vfs_ref file;
     void *handle;
     uint32_t flags;
-    int rc, had, entered;
+    int rc, had;
 
     flags = spin_lock_irqsave(&dshare_lock);
     had = ds->wr_handle != NULL;
@@ -809,14 +782,12 @@ static int dshare_take_writer(struct dshare *ds, const fd_entry_t *e)
     if (had) {
         return 0;
     }
-    entered = dshare_enter(ds);
     file.mnt = ds->mnt;
     file.node = e->ofd->vnode;
     vfs_ref_hold(&file);
     rc = vfs_open_node(ds->mnt, file.node, 2 /* O_RDWR */, &handle);
     if (rc != 0) {
         vfs_ref_put(&file);
-        dshare_leave(entered);
         return rc;
     }
     flags = spin_lock_irqsave(&dshare_lock);
@@ -831,7 +802,6 @@ static int dshare_take_writer(struct dshare *ds, const fd_entry_t *e)
         vfs_release(ds->mnt, handle);
         vfs_ref_put(&file);
     }
-    dshare_leave(entered);
     return 0;
 }
 
@@ -856,12 +826,9 @@ static void *dshare_take_off(struct dshare *ds, struct vfs_ref *file)
  * release. */
 static void dshare_let_writer(struct dshare *ds, void *handle, struct vfs_ref *file)
 {
-    int entered = dshare_enter(ds);
-
     vfs_release(file->mnt, handle);
     dshare_put(ds);
     vfs_ref_put(file);
-    dshare_leave(entered);
 }
 
 /** Let `ds` go of its writer (`wr_handle`) once no page is dirty, no
@@ -1133,7 +1100,7 @@ static int dshare_pass(struct dshare *ds, uint32_t first, uint32_t end)
     uint64_t start = tick_count(), clean;
     struct vfs_ref file;
     uint32_t i, next, flags;
-    int rc = 0, wrote = 0, entered, alone, have;
+    int rc = 0, wrote = 0, alone, have;
 
     flags = spin_lock_irqsave(&dshare_lock);
     have = ds->wr_handle != NULL;
@@ -1144,7 +1111,6 @@ static int dshare_pass(struct dshare *ds, uint32_t first, uint32_t end)
     if (!have) {
         return 0;
     }
-    entered = dshare_enter(ds);
     vfs_ref_hold(&file);
     end = end < ds->sh.npages ? end : ds->sh.npages;
     for (i = first; i < end; i = next) {
@@ -1177,7 +1143,6 @@ static int dshare_pass(struct dshare *ds, uint32_t first, uint32_t end)
     ds->passes--;
     spin_unlock_irqrestore(&dshare_lock, flags);
     vfs_ref_put(&file);
-    dshare_leave(entered);
     return rc;
 }
 
@@ -1210,7 +1175,7 @@ static int dshare_sync(struct dshare *ds, uint32_t first, uint32_t end, struct f
                        int flush)
 {
     struct open_file *mine = NULL;
-    int rc, wrote, entered = dshare_enter(ds);
+    int rc, wrote;
 
     end = end < ds->sh.npages ? end : ds->sh.npages;
     if (own && own->entry.ofd && own->entry.ofd->vmnt) {
@@ -1220,10 +1185,7 @@ static int dshare_sync(struct dshare *ds, uint32_t first, uint32_t end, struct f
     wrote = dshare_pass(ds, first, end);
     rc = wrote;
     if (mine && flush && wrote == 0) {
-        int big = mount_enter(vfs_mount_base(mine->vmnt)); /* an overlay's, over ext2 */
-
         rc = vfs_fsync(mine->vmnt, mine->fhandle, &mine->wb_seen);
-        dshare_leave(big);
     }
     if (mine && (flush || wrote != 0)) {
         int kept = vfs_ino_err_check(mine->vmnt, mine->ino, &mine->ino_seen);
@@ -1234,7 +1196,6 @@ static int dshare_sync(struct dshare *ds, uint32_t first, uint32_t end, struct f
     if (mine) {
         fd_ofd_unref(mine);
     }
-    dshare_leave(entered);
     return rc;
 }
 
@@ -1624,8 +1585,7 @@ static void record_free(struct rcu_head *head)
  * (`shmem_free_yielding`): its last region is gone by then, and the release
  * runs from `mm_reap`, which holds no regions' lock and whose callers let it
  * sleep in a write-back. The record goes after a grace period then, since
- * reclaim may still look at its table. The release takes the big lock only
- * for what the last hold of its description needs (`fd_release_backing`).
+ * reclaim may still look at its table.
  *
  * The last writable shared mapping of a disk file to go (`writers`) writes
  * its dirty pages back first, in the one pass (`dshare_pass`). The mapping
@@ -1682,26 +1642,6 @@ static void filemap_release(struct vm_file *f)
 }
 
 /**
- * Whether the faults of a mapping of the file `e` is open on may read it
- * without the big lock (`struct vm_file`'s `unlocked`): a regular file of a
- * type that reads without it (`reads_unlocked`), reached through no device or
- * synthetic node, whose fill and share then take only the type's locks, the
- * file cache's and the block layer's, as `file_vfs_unlocked` admits a read(2)
- * of it.
- */
-static int filemap_reads_unlocked(const fd_entry_t *e)
-{
-    const struct open_file *ofd = e->ofd;
-    const struct vfs_type *t;
-
-    if (e->type != FD_TYPE_FILE || !ofd || !ofd->vmnt || ofd->dev_mnt || ofd->synth_mnt) {
-        return 0;
-    }
-    t = vfs_mount_base(ofd->vmnt)->type;
-    return t && t->reads_unlocked;
-}
-
-/**
  * Whether the mapped files `a` and `b` map the same pages through one open
  * file description, as two of Linux's regions with one struct file do, so
  * that neighbouring regions of them whose offsets continue merge (vm.c's
@@ -1720,8 +1660,8 @@ static int filemap_same(const struct vm_file *a, const struct vm_file *b)
         ma->entry.ofd != mb->entry.ofd || ma->entry.flags != mb->entry.flags || !ma->sh ||
         ma->sh != mb->sh || ma->sh == &ma->own || ma->ds != mb->ds || ma->shared != mb->shared ||
         a->fill != b->fill || a->share != b->share || a->device != b->device ||
-        a->around != b->around || a->mkwrite != b->mkwrite || a->unlocked != b->unlocked ||
-        a->wb_spaces != b->wb_spaces || ma->writable != mb->writable || !p != !q) {
+        a->around != b->around || a->mkwrite != b->mkwrite || a->wb_spaces != b->wb_spaces ||
+        ma->writable != mb->writable || !p != !q) {
         return 0;
     }
     while (p && *p && *p == *q) {
@@ -1756,8 +1696,6 @@ static struct filemap *filemap_make(const fd_entry_t *e)
     m->vf.fill = filemap_fill;
     m->vf.release = filemap_release;
     m->vf.same = filemap_same;
-    m->vf.unlocked = filemap_reads_unlocked(filemap_mapped(e));
-    m->vf.ends_unlocked = 1;
     m->entry = *e;
     m->entry.flags &= ~(uint32_t)FD_FLAG_CLOEXEC;
     fd_ofd_ref(m->entry.ofd);
@@ -1825,7 +1763,6 @@ static struct vm_file *filemap_memory(const fd_entry_t *e, struct shmem *sh, int
     m->vf.fill = NULL;
     m->vf.share = filemap_share;
     m->vf.around = filemap_around;
-    m->vf.unlocked = 1;
     m->vf.cut_spaces = &sh->spaces;
     return &m->vf;
 }
@@ -2520,8 +2457,6 @@ struct vm_file *filemap_anon_shared(void)
     m->vf.share = filemap_share;
     m->vf.around = filemap_around;
     m->vf.release = filemap_release;
-    m->vf.unlocked = 1;
-    m->vf.ends_unlocked = 1;
     if ((m->vf.path = kmalloc(sizeof(anon_shared_name))) != NULL) {
         k_memcpy(m->vf.path, anon_shared_name, sizeof(anon_shared_name));
     }
