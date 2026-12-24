@@ -1422,8 +1422,7 @@ static int32_t dev_notty_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
  * read the generator under its own lock (lib/krandom.c), so their calls run
  * without the big lock (FILE_OPS_UNLOCKED), as Linux's drivers/char/mem.c
  * takes no lock for the first and random.c the generator's alone for the
- * others. The description names the device's node, for which a poll would
- * take the big lock without a mark of its own (`file_poll_unlocked`). */
+ * others. */
 #define DEV_FREE (FILE_OPS_UNLOCKED | FILE_OPS_POLL_UNLOCKED)
 static const struct file_ops null_ops = {dev_eof_read, dev_sink_write, dev_poll, dev_notty_ioctl,
                                          NULL,         NULL,           NULL,     DEV_FREE};
@@ -2715,8 +2714,8 @@ int devfs_opens_unlocked(const char *name)
 {
     const struct devfs_entry *dev = table_find(name);
 
-    return dev && (dev->ops == &null_ops || dev->ops == &zero_ops || dev->ops == &full_ops ||
-                   dev->ops == &rand_ops);
+    return dev && (!dev->ops || dev->ops == &null_ops || dev->ops == &zero_ops ||
+                   dev->ops == &full_ops || dev->ops == &rand_ops);
 }
 
 /** The device named `name` present now, a table entry or a disk node, or
@@ -3107,6 +3106,23 @@ static int devfs_open_check(const struct devfs_entry *dev, int flags)
                        acc_mode[flags & 3]);
 }
 
+/** `devfs_open` of a node a driver registered, by a caller that may not have
+ * the big lock, which guards the registry. */
+static int devfs_open_registered(const char *name, int flags)
+{
+    int big = !bkl_held();
+    int fd;
+
+    if (big) {
+        bkl_enter();
+    }
+    fd = devfs_open(name, flags);
+    if (big) {
+        bkl_exit();
+    }
+    return fd;
+}
+
 /**
  * /dev/tty follows POSIX: the console when the caller is in the console's
  * session, else the pty slave that has the caller's session, a slave
@@ -3153,15 +3169,8 @@ int devfs_open(const char *name, int flags)
         int sid = current_proc && !current_proc->tg->tty_detached ? (int)current_proc->sid : 0;
         if (console_tty.sid == 0 || console_tty.sid != sid) {
             const char *held = pty_session_node(sid);
-            int idx = pty_session_slave(sid);
 
-            if (held) {
-                return devfs_open(held, flags);
-            }
-            if (idx >= 0) {
-                return pty_open_slave(idx, flags);
-            }
-            return -ENXIO; /* the caller has no controlling terminal */
+            return held ? devfs_open_registered(held, flags) : pty_open_session_slave(sid, flags);
         }
     }
 

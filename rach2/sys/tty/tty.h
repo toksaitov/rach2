@@ -9,6 +9,7 @@
 #include "../lib/kuser.h"
 #include "../lib/spinlock.h"
 #include "n_tty.h"
+#include "../proc/mutex.h"
 #include "../proc/wait_queue.h"
 #include "../proc/ns.h"
 
@@ -44,11 +45,22 @@ struct tty_winsize {
     uint16_t ws_ypixel;
 };
 
+/*
+ * The mutex over which terminals there are and whose each one is, as Linux's
+ * `tty_mutex` with a terminal's `legacy_mutex` (drivers/tty/tty_io.c): the
+ * opens and the last closes of pseudo-terminals with the list of them (pty.h),
+ * and every step that looks at who has a terminal and changes it by what it
+ * finds: a claim, TIOCSPGRP, a hangup, the end of a session's leader. It is
+ * taken from a context that may sleep, before a terminal's lock and before the
+ * process list's, and no copy to or from the user is made under it.
+ */
+extern struct mutex tty_mutex;
+
 struct tty {
     /* Over the discipline with its settings, the echo held and output's
      * flow, `ready_us`, `winsize`, `writing`, `hungup`, `vhangups` and what
-     * is due; over `sid`, `fg_pgid` and `fg_serial`, which change under the
-     * big lock as well, so that a holder of either reads them; and over the
+     * is due; over `sid`, `fg_pgid` and `fg_serial`, which change under
+     * `tty_mutex` as well, so that a holder of either reads them; and over the
      * state of a pair (pty.h). The hooks and `fg_nums` say for themselves. */
     struct spinlock lock;
     struct n_tty ldisc;    /* line discipline: termios + cooked line + read queue */
@@ -115,8 +127,9 @@ struct tty {
     uint64_t fg_serial;
     /* The foreground group's numbers in its PID namespace and those above
      * it, which TIOCGPGRP reads once the group has ended and the numbers'
-     * record is gone (`tty_fg_seen`). Under the big lock alone, since a
-     * change may free a namespace. */
+     * record is gone (`tty_fg_seen`). Changed under `tty_mutex` alone, since
+     * a change may free a namespace, and read with no lock of the
+     * terminal's (`pid_nums_seen`). */
     struct pid_nums fg_nums;
     int hungup; /* tty_hangup ran: a read with nothing to take returns 0 */
     /* The hangups of the terminal (`tty_vhangup`). A description opened
@@ -237,20 +250,23 @@ void tty_signal_group_locked(int pgid, uint64_t serial, int signo);
  * `serial`, together, under its lock, so the console's interrupt-side
  * drain never runs between the stores. A session that takes the console has
  * what was typed for no session from the next tick on. The group's numbers
- * (`fg_nums`) are the caller's to set. Called with the big lock held,
- * interrupts on or off.
+ * (`fg_nums`) are the caller's to set. Under `tty_mutex`, interrupts on or off.
  */
 void tty_set_owner(struct tty *t, int sid, int pgid, uint64_t serial);
 
 /** `tty_set_owner`, and the group's numbers; 0, 0 and 0 release a terminal.
- * Called with the big lock held. */
+ * Under `tty_mutex`. */
 void tty_set_session(struct tty *t, int sid, int pgid, uint64_t serial);
 
 /**
  * Give the foreground of `t` to the group `pgid` of the lifetime `serial`,
- * under its lock, as TIOCSPGRP does. Called with the big lock held.
+ * under its lock, as TIOCSPGRP does. Under `tty_mutex`.
  */
 void tty_set_foreground(struct tty *t, int pgid, uint64_t serial);
+
+/** The session `t` controls, or 0, in one reading, which a caller with
+ * neither of its locks tests and uses. */
+int tty_session_of(const struct tty *t);
 
 /** The foreground group of `t` as the current process's PID namespace sees
  * it, its number even once it has ended, as Linux's pid_vnr of the
@@ -281,6 +297,7 @@ void tty_winsize_of(struct tty *t, struct tty_winsize *ws);
  * passes and the leader's end does not; then the terminal has no session and
  * no foreground group. The leader's end on the console is
  * `tty_vhangup_session`'s instead, as on Linux for any terminal but a pty.
+ * Under `tty_mutex`.
  */
 void tty_disassociate(struct tty *t, int on_exit);
 
@@ -583,7 +600,7 @@ void tty_hangup(struct tty *t);
  * as Linux aborts every reader during a hangup. A pty's master is left no
  * pending packet status (TTY_FLUSH_HANGUP). All of it but the signals is one
  * hold of the lock, so that no other call sees the terminal half hung up.
- * Thread context, with the big lock held.
+ * Under `tty_mutex`.
  */
 void tty_vhangup(struct tty *t);
 

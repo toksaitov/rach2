@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
@@ -114,15 +115,21 @@ static int reap(pid_t pid)
     return status;
 }
 
-/** Read and validate one event delivered for the watched file. */
+/** Wait for one event of the watched file, which the kernel tells from a thread
+ * of its own, and validate it. */
 static void event(int fd, int wd)
 {
     union {
         struct inotify_event record;
         char buf[256];
     } events;
-    ssize_t n = read(fd, events.buf, sizeof(events.buf));
+    struct pollfd p;
+    ssize_t n;
 
+    p.fd = fd;
+    p.events = POLLIN;
+    check(poll(&p, 1, -1) == 1, "poll the watch");
+    n = read(fd, events.buf, sizeof(events.buf));
     check(n >= (ssize_t)sizeof(events.record) && events.record.wd == wd &&
               (events.record.mask & IN_MODIFY),
           "population event");

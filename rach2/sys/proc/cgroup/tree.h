@@ -26,12 +26,11 @@ struct css_set {
  *
  * `cgroup_mutex` (`cgroup_lock`), which its holder may sleep with, is held by
  * every change of the tree, of a name and of the controllers given to the
- * children, with the big lock; whoever must find the tree still has either of
- * the two. A reader of the files has neither, but a reference to its group: it
- * goes through `children` and `next` in a read section of RCU, compares names
- * between `cgroup_names_begin` and `cgroup_names_retry`, and reads a word of a
- * group, as `subtree` or `populated`, as it stands, as Linux's seq_show
- * operations do.
+ * children, and by whoever must find the tree still. A reader of the files has
+ * a reference to its group alone: it goes through `children` and `next` in a
+ * read section of RCU, compares names between `cgroup_names_begin` and
+ * `cgroup_names_retry`, and reads a word of a group, as `subtree` or
+ * `populated`, as it stands, as Linux's seq_show operations do.
  * `cgroup_threadgroup_rwsem` is held to read by a fork from its admission to
  * its success or failure (`group_can_fork`) and by a thread as it begins to end
  * (`cgroup_change_begin`), and to write by a migration (`cgroup_attach_lock`),
@@ -77,8 +76,8 @@ struct cgroup {
     int cpu_folded;
 };
 
-/** Take and give back `cgroup_mutex`. It may sleep, and the big lock with
- * it, so a caller looks a group up, or whether it is `removed`, after. */
+/** Take and give back `cgroup_mutex`. It may sleep, so a caller looks a group
+ * up, or whether it is `removed`, after. */
 void cgroup_lock(void);
 void cgroup_unlock(void);
 
@@ -97,9 +96,9 @@ void css_set_lock_give(uint32_t flags);
  * Under `css_set_lock`. */
 void cgroup_events_mark(struct cgroup *group);
 
-/** Tell the watchers of each group noted by `cgroup_events_mark`: at once by
- * a caller with the big lock, and otherwise by the hierarchy's thread, as
- * Linux leaves it to kernfs_notify's work. The caller holds no spinlock. */
+/** Have the hierarchy's thread tell the watchers of each group noted by
+ * `cgroup_events_mark`, as Linux leaves it to kernfs_notify's work. The caller
+ * holds no spinlock. */
 void cgroup_events_tell(void);
 
 /** Compare a terminated name with len bytes of a name. */
@@ -107,7 +106,7 @@ int cgroup_name_eq(const char *name, const char *s, size_t len);
 
 /** Construct a child of `parent`, not yet in the tree, which the caller then
  * puts there with `cgroup_link` or frees with `cgroup_discard`. Under
- * `cgroup_mutex` and the big lock. */
+ * `cgroup_mutex`. */
 int cgroup_create(struct cgroup *parent, const char *name, struct cgroup **out);
 
 /** Put a group `cgroup_create` made, whose inodes are ready, in the tree,
@@ -115,8 +114,8 @@ int cgroup_create(struct cgroup *parent, const char *name, struct cgroup **out);
  * `cgroup_mutex`. */
 void cgroup_link(struct cgroup *group);
 
-/** Free a group `cgroup_create` made that was never in the tree. Under the
- * big lock. */
+/** Free a group `cgroup_create` made that was never in the tree. Under
+ * `cgroup_mutex`. */
 void cgroup_discard(struct cgroup *group);
 
 /** Remove an empty leaf and drop the tree's reference. Under
@@ -150,7 +149,7 @@ struct cgroup *cgroup_ns_root(const struct process *thread);
 
 /** Copy the path to group relative to root, including any leading '..'
  * needed for a group outside the namespace. Return 0 or -ENAMETOOLONG. The
- * caller holds the group, and the big lock or `css_set_lock`. */
+ * caller holds the group, and `css_set_lock`. */
 int cgroup_path(struct cgroup *group, struct cgroup *root, char *buf, uint32_t cap);
 
 /** Return nonzero if the thread appears in a membership list. */
@@ -184,7 +183,7 @@ int cgroup_set_subtree(struct cgroup *group, unsigned int mask);
 const struct cgroup_controller *cgroup_controller_at(unsigned int index);
 
 /** Set the callback that tells the watchers of a group's cgroup.events, which
- * its caller holds, with the big lock or without it. Called once at boot. */
+ * its caller holds, in the hierarchy's thread. Called once at boot. */
 void cgroup_set_population_notify(void (*notify)(struct cgroup *group));
 
 #endif

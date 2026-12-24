@@ -33,14 +33,20 @@
  * status, `k_held` and the master's `m_writing` and `m_stopped`. A read holds
  * its end's mutex, `m_read` or `s_read`, across its copies and its wait, as
  * Linux's n_tty_read holds atomic_read_lock, so that two reads of one end do
- * not share a line or a piece of output. `master_open`, `slave_opens` and
- * `hung_up` change under the big lock and the pair's, so that a holder of
- * either reads them. `opening`, `locked`, the list of the pairs, the instances
- * and `node` are the big lock's, but for the times in `node`, a word each,
- * which a read and a write of the slave store under no lock.
+ * not share a line or a piece of output.
+ *
+ * The opens, the last closes and the list of the pairs are under `tty_mutex`
+ * (tty.h), as Linux's are. `master_open`, `slave_opens` and `hung_up` change
+ * under it and the pair's lock, so that a holder of either reads them;
+ * `opening` is under the mutex alone, and `locked` is one word, which an open
+ * reads there. The list is walked in a read section of RCU too, and a pair
+ * found so stays until the section ends. A chown or a chmod of `node` judges
+ * and stores under the mutex; a stat copies the node with no lock, as Linux's
+ * reads an inode's owner and mode, and the times, a word each, are stored by a
+ * read and a write of the slave under none.
  *
  * The pair lives while a description of either end is open, so a call on one
- * needs no more to keep it; the closes that free it run under the big lock.
+ * needs no more to keep it; the closes that free it take the mutex.
  */
 #ifndef _PTY_H_
 #define _PTY_H_
@@ -158,13 +164,15 @@ struct pty {
  * that shows it: its id, at least 1, -ENOSPC for more than PTS_INSTANCES, or
  * -ENOMEM. */
 int pts_make(const struct pts_options *o);
-/** Hold the instance `id` once more. */
+/** Hold the instance `id` once more, which something holds already; the
+ * system's, 0, is there always, and neither this nor `pts_drop` changes
+ * it. */
 void pts_hold(int id);
-/** Let go of one hold of the instance `id`, whose last frees it; the
- * system's is held always. */
+/** Let go of one hold of the instance `id`, whose last frees it. */
 void pts_drop(int id);
-/** The options of the instance `id`, which is there, for the mount tables. */
-const struct pts_options *pts_options_of(int id);
+/** Copy the options of the instance `id`, which the caller holds, into
+ * `*out`. Any context. */
+void pts_options_of(int id, struct pts_options *out);
 /** Give the instance `id` the options `o`, for new pairs and its ptmx. */
 void pts_options_set(int id, const struct pts_options *o);
 /** The st_dev of the nodes of the instance `id`: /dev's for the system's. */
@@ -179,8 +187,13 @@ int pts_index_in(int id, int n);
 #define PTS_PTMX(id) ((id) * PTS_PER_INSTANCE + PTY_KERNEL_INDEX)
 
 /** The node of the slave `index` while its master is open, or of the ptmx
- * of an instance other than the system's; or NULL. */
+ * of an instance other than the system's, which the caller holds; or NULL. For
+ * a change of it, under `tty_mutex`, which keeps the pair. */
 struct pts_node *pts_node_at(int index);
+
+/** Copy the node `pts_node_at` finds into `*out`: 1, or 0 with none there.
+ * Any context. */
+int pts_node_read(int index, struct pts_node *out);
 
 /* What stat reports of the node `index` besides its `struct pts_node`. */
 struct pts_numbers {
@@ -203,14 +216,18 @@ void pty_init_pool(void);
  * master fd (>= 0), or -errno (-ESRCH with no current process, -ENFILE if the
  * heap has no room for a pair, -ENOSPC if the instance has as many pairs as
  * its `max`, -EMFILE if the fd table is full, -ENOMEM if the heap has no room
- * for the descriptor). The caller has asked the device policy.
+ * for the descriptor). The caller holds the instance and has asked the device
+ * policy. Sleeps.
  */
 int pty_open_master(int pts, int flags);
 
 /**
  * open("/dev/pts/N"): install the slave end of pty N on a fresh descriptor.
- * Returns the slave fd (>= 0), or -errno (-ESRCH with no current process,
- * -ENXIO if no pty N has its master open, -EIO if the pair is still locked,
+ * `want`, CRED_R and CRED_W (syscall_internal.h), is the access the slave's
+ * node must give the caller, judged in the step that chooses the pair, or 0
+ * for a caller judged by another node. Returns the slave fd (>= 0), or -errno
+ * (-ESRCH with no current process, -ENXIO if no pty N has its master open,
+ * -EACCES for a node that refuses the access, -EIO if the pair is still locked,
  * the device policy's refusal of 136:N (`devfs_check`),
  * -EMFILE if the fd table is full, -ENOMEM if the heap has no room for the
  * descriptor, VFS_AGAIN when what the open's walk found changed while the
@@ -223,9 +240,14 @@ int pty_open_master(int pts, int flags);
  * without a controlling terminal that opens a slave no session has, without
  * O_NOCTTY, makes it its controlling terminal, with its own group in the
  * foreground; BusyBox's telnetd relies on this, where an ssh server uses
- * TIOCSCTTY.
+ * TIOCSCTTY. Sleeps.
  */
-int pty_open_slave(int index, int flags);
+int pty_open_slave(int index, int flags, int want);
+
+/** open("/dev/tty") by a process whose session `sid` has a slave of /dev/pts
+ * for its controlling terminal: `pty_open_slave` of that slave, whose node is
+ * not asked, or -ENXIO when the session has none, always for `sid` 0. */
+int pty_open_session_slave(int sid, int flags);
 
 /*
  * A terminal whose master end the kernel holds, as a console driver holds
@@ -234,8 +256,9 @@ int pty_open_slave(int index, int flags);
  * with `pty_slave_ops` and an open that calls `pty_kernel_slave_open`, and
  * the holder moves the bytes itself. Each wake of the master's queue,
  * `m_read_wq`, with WQ_DATA says the slave has output or echo to take and
- * with WQ_ROOM that its discipline has room for input again. Every call
- * runs under the big lock in process context.
+ * with WQ_ROOM that its discipline has room for input again. The holder makes
+ * and lets go of a pair and moves its bytes from process context, one call at
+ * a time; the first two and the slave's open may sleep, for `tty_mutex`.
  */
 
 struct file_ops;
@@ -272,16 +295,18 @@ uint32_t pty_kernel_take(struct pty *p, unsigned char *out, uint32_t n);
  * (`tty_wait_until_sent`) is woken once the queue is empty. */
 void pty_kernel_sent(struct pty *p, uint32_t n);
 
-/** The open of the slave's node: bind the slave of `p` to the descriptor
- * `e`, being opened with the flags `flags`, as `pty_open_slave` binds one.
- * 0, -ESRCH with no current process, or -ENXIO once the holder let go. */
-int32_t pty_kernel_slave_open(struct pty *p, struct fd_entry *e, int flags);
+/** The open of the slave's node: bind the slave whose device number is `dev`,
+ * as `pty_kernel_make` took it, to the descriptor `e`, being opened with the
+ * flags `flags`, as `pty_open_slave` binds one. 0, -ESRCH with no current
+ * process, or -ENXIO once the holder let go. */
+int32_t pty_kernel_slave_open(uint32_t dev, struct fd_entry *e, int flags);
 
 /** The slave's file operations, for the node of a kernel-held pair. */
 const struct file_ops *pty_slave_ops(void);
 
 /** The node in /dev of the kernel-held slave that is session `sid`'s
- * controlling terminal, or NULL: /dev/tty opens it by that name. */
+ * controlling terminal, or NULL: /dev/tty opens it by that name. Any
+ * context. */
 const char *pty_session_node(int sid);
 
 struct kernel_iovec;
@@ -309,11 +334,6 @@ int32_t pty_master_writev(struct fd_entry *e, const struct kernel_iovec *iov, in
  * taking the lock. May sleep. */
 int32_t pty_slave_writev(struct fd_entry *e, const struct kernel_iovec *iov, int count);
 
-/** Index of the pty whose slave is session `sid`'s controlling terminal, or
- * -1 (always for `sid` 0). /dev/tty opens the caller's controlling pty
- * through this. */
-int pty_session_slave(int sid);
-
 /**
  * Make `keep` the sole controlling terminal of session `sid`, with `pgid` of
  * the lifetime `serial` (`pgrp_serial` in process.h) in the foreground, and
@@ -322,7 +342,8 @@ int pty_session_slave(int sid);
  * nothing when `sid` is 0 or `keep` is NULL. The caller has authorized the
  * claim: TIOCSCTTY checks leadership and ownership, and the implicit claims
  * by a read or an open require the terminal to be free and the caller a
- * session leader.
+ * session leader. Under `tty_mutex`, which the caller took before those
+ * checks.
  */
 void tty_make_sole_ctty(struct tty *keep, int sid, int pgid, uint64_t serial);
 
@@ -342,7 +363,8 @@ struct tty *pty_master_link(struct fd_entry *e);
 int pty_slave_index(struct fd_entry *e);
 
 /** The number of the `n`-th slave of the instance `pts` whose master is
- * open, in the order of the numbers, for a listing; or -1 past the last. */
+ * open, in the order of the numbers, for a listing; or -1 past the last. Any
+ * context. */
 int pts_nth(int pts, int n);
 
 /**
@@ -356,7 +378,8 @@ int pts_nth(int pts, int n);
 int tty_controlling(const process_t *proc, uint32_t *dev, int *fg_pgid);
 
 /** The controlling terminal of the session `sid`, the console or a pty's
- * slave, or NULL when the session has none (always for `sid` 0). */
+ * slave, or NULL when the session has none (always for `sid` 0). Under
+ * `tty_mutex`, which keeps the pair it is of. */
 struct tty *tty_session_tty(int sid);
 
 /**
@@ -364,7 +387,7 @@ struct tty *tty_session_tty(int sid);
  * session leader that is ending, after SIGHUP to the slave's foreground
  * group (`tty_disassociate`), so a later session can claim the same
  * /dev/pts/N with TIOCSCTTY instead of finding a dead owner. The exit paths
- * call it beside the console's release.
+ * call it beside the console's release. Under `tty_mutex`.
  */
 void pty_release_leader(int sid, int pid);
 

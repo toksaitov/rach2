@@ -548,9 +548,9 @@ static int ptrace_traces(uint32_t tgid, const process_t *t)
  * the stop may sleep in a wait that ends only on its signal-work flag, which
  * nothing else would set.
  *
- * The caller keeps `t` by a reference and may hold the big lock or not. A
- * thread that another thread of the caller's process has let go or whose end
- * it has taken meanwhile, which needs no big lock (`wait_done`), is left.
+ * The caller keeps `t` by a reference. A thread that another thread of the
+ * caller's process has let go or whose end it has taken meanwhile (`wait_done`)
+ * is left.
  */
 static void ptrace_detach(process_t *t, int sig)
 {
@@ -793,9 +793,9 @@ static int ptrace_take(process_t *t, int seize, uint32_t opts)
  * (`exec_ids` in syscall_proc.c), so the attach waits for one in `t`'s process
  * to end, as Linux's does (`cred_guard_mutex`), and then judges what `t` runs.
  * The thread is found alive and untraced, and becomes the caller's, in one hold
- * of the list lock and the signal state's, since it may end meanwhile without
- * the big lock. 0, -EPERM, -EINVAL for an option SEIZE does not have, or
- * -EINTR for a signal in the wait, after which the call starts again.
+ * of the list lock and the signal state's, since it may end meanwhile. 0,
+ * -EPERM, -EINVAL for an option SEIZE does not have, or -EINTR for a signal in
+ * the wait, after which the call starts again.
  */
 static int ptrace_attach(process_t *t, int seize, unsigned long opts)
 {
@@ -847,31 +847,36 @@ static int ptrace_attach(process_t *t, int seize, unsigned long opts)
  * (`ptrace_tracer_gone`), and would never reap one more, so the caller is
  * then left untraced with the result 0, as Linux's ptrace_traceme leaves it
  * for a parent with PF_EXITING. The parent is judged and becomes the tracer
- * in one hold of the list lock, which its end waits for.
+ * in one hold of the list lock, which its end waits for, and which an attach by
+ * another process takes (`ptrace_take`), so that one of the two finds the
+ * caller traced, as Linux tests `current->ptrace` under `tasklist_lock`.
  */
 static int ptrace_traceme(void)
 {
     process_t *self = current_proc;
     process_t *parent = get_process_ref(self->parent_pid);
     uint32_t list, flags;
+    int rc = 0;
 
-    if ((self->ptrace & PT_TRACED) || parent == NULL || !group_privileged(parent->tg, self)) {
+    if (parent == NULL || !group_privileged(parent->tg, self)) {
         proc_ref_put(parent);
         return -EPERM;
     }
     list = tasklist_write_lock();
-    if (parent->tg->live != 0) {
+    flags = signal_state_lock();
+    if (self->ptrace & PT_TRACED) {
+        rc = -EPERM;
+    } else if (parent->tg->live != 0) {
         proc_set_tracer(self, parent->tgid);
-        flags = signal_state_lock();
         self->ptrace_opts = 0;
         self->ptrace_exit_seen = 0;
         self->ptrace = PT_TRACED;
         proc_work_set(self, WORK_SIGNAL);
-        signal_state_unlock(flags);
     }
+    signal_state_unlock(flags);
     tasklist_write_unlock(list);
     proc_ref_put(parent);
-    return 0;
+    return rc;
 }
 
 /** Whether `t`, which the caller holds, is still its tracee under kernel
@@ -1198,7 +1203,7 @@ static long ptrace_stopped(process_t *t, long request, uintptr_t addr, unsigned 
 }
 
 /** Serve an infrequent tracing-link request or KILL for the thread `t`, NULL
- * for none, which the caller holds, with the big lock held. */
+ * for none, which the caller holds. */
 static long ptrace_link(process_t *t, long request, unsigned long data)
 {
     struct k_siginfo info;
@@ -1231,8 +1236,8 @@ static long ptrace_link(process_t *t, long request, unsigned long data)
 }
 
 /** `ptrace_link` for the thread `pid` in the caller's PID namespace, and
- * PTRACE_TRACEME, with the big lock held. */
-static long ptrace_locked(long request, uint32_t pid, unsigned long data)
+ * PTRACE_TRACEME. */
+static long ptrace_link_request(long request, uint32_t pid, unsigned long data)
 {
     process_t *t;
     long rc;
@@ -1302,10 +1307,7 @@ static long ptrace_request(long request, uint32_t pid, uintptr_t addr, unsigned 
     }
     if (request == PTRACE_TRACEME || request == PTRACE_ATTACH || request == PTRACE_SEIZE ||
         request == PTRACE_DETACH || request == PTRACE_KILL) {
-        bkl_enter();
-        rc = ptrace_locked(request, pid, data);
-        bkl_exit();
-        return rc;
+        return ptrace_link_request(request, pid, data);
     }
     t = ptrace_lookup(pid, &kid);
     if (!t) {
