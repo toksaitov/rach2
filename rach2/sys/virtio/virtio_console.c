@@ -193,8 +193,12 @@ struct vcon_port {
  * held (`vcon_state_lock`), so that a holder of either reads it steady.
  *
  * `vcon_ctl_lock` guards each device's list of control buffers to act on. A
- * queue's lock and a wait queue's are taken inside any of them, and the
- * interrupt handlers take nothing else.
+ * queue's lock and a wait queue's are taken inside any of them.
+ *
+ * `vcon_irq_lock` is outside every one of the spinlocks and taken with none
+ * held: around each reap of a receive queue, by the handlers (`irq_lock` of
+ * virtio.h) and by a thread, since a queue's `done` runs outside the queue's
+ * lock and two reaps at once would keep its buffers in the wrong order.
  */
 struct vcon {
     struct vcon *next;
@@ -232,6 +236,7 @@ static struct vcon *vcon_list;
 
 static struct spinlock vcon_tx_lock = SPINLOCK_INIT_NAMED("virtio_console_transmit");
 static struct spinlock vcon_ctl_lock = SPINLOCK_INIT_NAMED("virtio_console_control");
+static struct spinlock vcon_irq_lock = SPINLOCK_INIT_NAMED("virtio_console_irq");
 
 /* The ports that carry the console's output, under `vcon_tx_lock`; the
  * port the console's input comes from, under the console's lock, whose
@@ -924,6 +929,28 @@ static void vcon_flush(void)
 }
 
 /* ---- the receive side ---- */
+
+/** The device's `irq_lock`: keep every other reap of a receive queue out. */
+static uint32_t vcon_irq_enter(void)
+{
+    return spin_lock_irqsave(&vcon_irq_lock);
+}
+
+/** The device's `irq_unlock`. */
+static void vcon_irq_leave(uint32_t flags)
+{
+    spin_unlock_irqrestore(&vcon_irq_lock, flags);
+}
+
+/** Take the buffers the device had returned on the receive queue `vq` when the
+ * call began, as its interrupt does. */
+static void vcon_rx_reap(struct virtqueue *vq)
+{
+    uint32_t flags = vcon_irq_enter();
+
+    (void)virtqueue_reap(vq);
+    vcon_irq_leave(flags);
+}
 
 /** Give `b` of `p` back to the device to fill; the console's lock held.
  * The caller kicks. */
@@ -2154,6 +2181,9 @@ static void vcon_ctl_message(struct vcon *d, const struct virtio_console_control
         }
         break;
     case VIRTIO_CONSOLE_PORT_OPEN:
+        /* The handler of a vector that the queues share is told of this
+         * message before it comes to the bytes the host wrote ahead of it. */
+        vcon_rx_reap(p->rxq);
         flags = vcon_state_lock();
         p->host_open = m->value != 0;
         vcon_state_unlock(flags);
@@ -2524,7 +2554,7 @@ static void vcon_boot_wait(void)
     while (vcon_want_n > 0) {
         for (d = vcon_list; d; d = d->next) {
             if (d->ctl_rxq && !d->closed) {
-                (void)virtqueue_reap(d->ctl_rxq);
+                vcon_rx_reap(d->ctl_rxq);
             }
         }
         /* A port is given the log's ring here, which may itself take long. */
@@ -2727,6 +2757,8 @@ int32_t virtio_console_bind(struct virtio_dev *vdev)
     int r;
 
     vdev->irq_unlocked = 1;
+    vdev->irq_lock = vcon_irq_enter;
+    vdev->irq_unlock = vcon_irq_leave;
     /* Two queues for a device of one port, two more for the control and
      * two for each other port. */
     r = virtio_init(vdev, wanted, (uint16_t)(vcon_multi(vdev) ? 2u * nports + 2u : 2u));
