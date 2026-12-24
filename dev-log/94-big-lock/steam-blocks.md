@@ -98,7 +98,7 @@ A wait on an image is met by any later state of the block on the disk, so the wr
 
 ### The others over rules 1 and 2
 
-Worked out from that record by `left.py`: a write of a rule that waits is taken out and goes with the next write of the whole device. The *narrower sync* writes its own file, every file closed before it and what those wait for, in place of the whole device; the removal of a last name and a rename use the same list.
+Worked out from that record by `left.py`, and for rules 4 and 5 measured since, below: a write of a rule that waits is taken out and goes with the next write of the whole device. The *narrower sync* writes its own file, every file closed before it and what those wait for, in place of the whole device; the removal of a last name and a rename use the same list.
 
 | Rules that wait | With today's sync, MiB | With the narrower sync, MiB |
 |---|---:|---:|
@@ -108,11 +108,29 @@ Worked out from that record by `left.py`: a write of a rule that waits is taken 
 | 5 | 22.4 | 9.6 |
 | 3, 4 and 5 | 16.9 | 2.1 |
 
-* **Rules 4 and 5 pay also without the narrower sync,** by 3.9 and 3.7 MiB: a bitmap that three calls write goes once, and the block of a directory that has gone never.
+* **Rule 5 pays also without the narrower sync,** by 3.5 MiB: the block of a directory that has gone is never written. Rule 4 hardly does: the 3.9 MiB of the table are 1.2.
 * **Rule 3 needs it.** Steam's next `fdatasync` comes right after the `unlink` and would write what it kept.
 * **Rule 6 is not needed.** Over the narrower sync it would save half a MiB more, and lose a closed file that another program's sync saves now.
 * **What the narrower sync leaves for the write-back** is no regular file that was closed, but a new symbolic link, an empty directory, and the last bytes of a file still open. ext2, and ext4 without a journal, leave the same (`ext4_fsync_nojournal`, fs/ext4/fsync.c:82); a journal's commit takes the first two along.
 * **Rule 4 is Linux's too.** Without a journal ext4 passes over an inode freed in the last minute, or in the last six while its block is dirty (`recently_deleted`, fs/ext4/ialloc.c:672-733), and so is rule 5: `ext4_forget` drops the dirty mark of a block that is freed (fs/ext4/ext4_jbd2.c:268-294).
+
+**Rules 4 and 5, each built over rule 1 and measured,** one start each, up to the window:
+
+| | Rule 1 | 4 too | 5 too |
+|---|---:|---:|---:|
+| writes | 3,593 | 3,250 | 2,700 |
+| MiB | 26.0 | 24.9 | 22.5 |
+| flushes | 317 | 339 | 345 |
+| different blocks | 4,797 | 4,966 | 3,881 |
+| the `symlink` and the `mkdir` that wait for a bitmap: writes | 1,090 | 0 | 1,048 |
+| the long `unlink`: writes, MiB | 1,063, 8.4 | 1,827, 15.1 | 1,108, 8.6 |
+
+Three starts with rule 1, two of them with the throwaway changes to the `unlink` below, lie within 101 writes and 0.2 MiB of each other, so the differences in writes and MiB are the rules'. The flushes of the three are 272 to 319, so those say nothing.
+
+* **Rule 4 moves the writes more than it saves them.** The two calls wait for nothing, but the `unlink`, which writes the whole device, finds what they left and makes 764 writes more. The longest pause so grows, in writes, by seven tenths.
+* **The estimate missed two things.** 1,320 blocks of directories go out 2,251 times in that `unlink`, since the older state of a block is written too when the newest must still wait for another block. And a number that is not given out again at once means a new place: 169 blocks more, most of them of the inode tables.
+* **A directory removed and made again, 64 times in turn, gains nothing** in the host test's disk: 238 flushes with rule 4 and without, 681 writes against 555. The wait there is rule 3's, for the names given before a removal. Removed all together and then made again, the 64 send no flush in place of 3, and 65 writes in place of 77; with the sync after it both are alike.
+* **So rule 4 belongs to the narrower sync and rule 3,** which take away the write of the whole device that now gathers what it kept back. It needs nothing of rule 5. It is on `later/numbers-in-order`, rule 5 on `later/directories-unwritten`; neither is in a version. Rule 5 waits since two blocks can then wait for each other, and since a cut can leave a removed directory with its entries for `/lost+found`.
 
 **What the long `unlink` must write,** recorded with two throwaway kernels over rule 1:
 
@@ -129,7 +147,7 @@ Worked out from that record by `left.py`: a write of a rule that waits is taken 
 
 **All over the disk the floor is some 16 to 20 MiB a start,** Linux's own figure, since the new container has to be written once. So a start would wear the disk by a quarter of the thirteenth's 80 MiB, not by a hundredth.
 
-**Advice.** Rules 1 and 2 as they are; rule 5 next, which pays by itself; then the narrower sync with 3 and 4 as one change.
+**Advice.** Rules 1 and 2 as they are; then the narrower sync with 3 and 4 as one change, if the owner wants it. Rule 4 alone is not worth a version. Rule 5 only in a form in which no two blocks wait for each other.
 
 ## How it was counted
 
