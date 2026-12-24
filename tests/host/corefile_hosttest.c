@@ -2500,6 +2500,12 @@ void vfs_uncache(struct vfs_mount *mnt, void *handle, uint64_t offset, uint64_t 
     (void)len;
 }
 
+/** Whether the window has a disk behind it: 0, so that a sync passes it by. */
+int pc_backed(void)
+{
+    return 0;
+}
+
 /** The disk-backed window's sync, which no row reaches: 0. */
 int pc_sync(void)
 {

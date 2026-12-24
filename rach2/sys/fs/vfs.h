@@ -422,8 +422,8 @@ struct vfs_ops {
      * has kept since tick `before` or longer, for the flusher (writeback.h),
      * which then writes the device's dirty buffers back, those just moved
      * among them: no flush, and no write of the device but those the cache
-     * makes to free its buffers. Called with the big lock and admission, as
-     * `sync` is, and never with `before` 0. 1 when something moved, 0 when
+     * makes to free its buffers. Called with admission and no lock, as `sync`
+     * is, and never with `before` 0. 1 when something moved, 0 when
      * nothing was old enough, or -errno, which the type has recorded. NULL
      * for a type that keeps nothing dirty outside the cache. */
     int (*writeback)(struct vfs_mount *mnt, uint64_t before);
@@ -577,9 +577,9 @@ struct vfs_ops {
     int (*lookup_name)(struct vfs_mount *mnt, void *dir, const char *name, void **node);
     /* Put on the medium every file named or closed on the mount so far that it
      * may lack, with its bytes and its path, before a removal on another
-     * volume (`vfs_given_write`). Called under the big lock and no other, and
-     * may sleep. 0, or -errno. NULL for a type that never calls
-     * `vfs_given`. */
+     * volume (`vfs_given_write`). Called with no lock, by one thread at a time
+     * for a mount, and may sleep. 0, or -errno. NULL for a type that never
+     * calls `vfs_given`. */
     int (*give)(struct vfs_mount *mnt);
     /* Whether the removal of a name of `node` from the directory `dir`, both
      * locked, takes a file with bytes from the medium. NULL for a type of
@@ -890,8 +890,9 @@ struct vfs_mount {
     uint64_t max_bytes;
     /* The error of the first failed write, 0 for none: the latch that
      * keeps the mount read-only for the rest of its life, which a remount
-     * read-write refuses. A sync reports errors through `wb_err`. Set under
-     * the table's lock with the flag (`vfs_mount_stop`). */
+     * read-write refuses. A sync reports errors through `wb_err`. Of a base
+     * mount alone, for its binds too; set in one step with the read-only flag
+     * (`vfs_mount_stop`), and read as a word with no lock. */
     int write_error;
     /* On a base mount, how often a fault made it read-only (`vfs_mount_stop`),
      * by which a remount finds one that came while it ran. Under the table's
@@ -933,9 +934,9 @@ struct vfs_mount {
     uint64_t aged;
     /* On the base mount, the sessions whose programs have put files here that
      * the medium may lack, each the bit of its number modulo 32, and of them
-     * those since the last write for a removal on another volume began: under
-     * `given_lock` (vfs.c). Whether such a write is under way, under the big
-     * lock (`vfs_given_write`). */
+     * those since the last write for a removal on another volume began; and
+     * whether such a write is under way (`vfs_given_write`): under
+     * `given_lock` (vfs.c). */
     uint32_t given_by, given_new;
     int giving;
     int claim; /* the devfs claim on the source's sectors, or -1 */
@@ -1810,12 +1811,14 @@ struct vfs_ending {
     const struct vfs_mount *mnt;
     int slot;
 };
-/** `vfs_enter` for who is to write all that `mnt` has to its medium. A mount
- * whose unmount waits for its operations is entered however long it has waited,
- * and the unmount then waits for this one too. Otherwise -EBUSY, with
- * `end->mnt` set when an unmount decides or writes, whose end
- * `vfs_ending_wait` waits for, and NULL for a mount that is not active. The
- * caller found `mnt` since it last slept, in the table or by the big lock. */
+/** `vfs_enter` for who is to write all that `mnt` has to its medium. -EBUSY for
+ * a mount that is not active, with `end->mnt` set when an unmount of it is
+ * under way, whose end `vfs_ending_wait` waits for, and otherwise NULL. An
+ * unmount that waits for operations is not entered, since syncs that overlap
+ * would hold it up for ever; Linux's sync waits there too, behind the unmount
+ * that waits for `s_umount`. The
+ * caller found `mnt` in the table in the read section of RCU it is still in, or
+ * holds the tree lock. */
 int vfs_enter_sync(struct vfs_mount *mnt, struct vfs_ending *end);
 /** `vfs_enter` for work of the kernel's own, which ends when the medium or the
  * server of the type has answered: the flusher's, a sync's and the put of a
@@ -1825,8 +1828,8 @@ int vfs_enter_own(struct vfs_mount *mnt);
 /** Leave `mnt`, which `vfs_enter_own` or `vfs_enter_sync` entered. */
 void vfs_leave_own(struct vfs_mount *mnt);
 /** Wait until the unmount that `vfs_enter_sync` met has ended, with all it had
- * to write on the medium, or lets operations enter: 0, and the caller looks
- * for the mount again; or -EINTR for a thread that is to end. The unmount may
+ * to write on the medium, or is refused: 0, and the caller looks for the mount
+ * again; or -EINTR for a thread that is to end. The unmount may
  * need any lock, so the caller holds none but the big one, which the sleep
  * gives back, and is on no mount. */
 int vfs_ending_wait(struct vfs_ending *end);
@@ -2421,13 +2424,16 @@ int vfs_remount_walked(struct vfs_mount *m, uint32_t flags, const char *options,
  * device records this one once for the syncs to report (`vfs_wb_err_set`),
  * however many binds show it, so that a sync between two records does not
  * report one failure twice. The buffer cache calls it for a failed write or
- * flush (`bcache_flush`) and for a device that has gone. It finds the mounts in
- * a read section of RCU, and may sleep at its end (`vfs_seq_end`).
+ * flush (`bcache_flush`) and for a device that has gone. It needs no lock, and
+ * the caller may hold the cache's: it does not sleep, since the end of its
+ * change (`vfs_seq_end`) writes back only what an outer change of the thread's
+ * put off, and leaves that to the outer one's end.
  */
 void vfs_device_failed(block_device_t *dev, uint64_t lba, int rc);
 
-/** Change the flags `mask` of the mount `m` to those of `flags`, in one step
- * beside every other change of them. Does not sleep. */
+/** Change the flags `mask` of `m`, a word that a failed write, a halt, a
+ * remount and a fault of the volume each change a part of, to those of `flags`
+ * in one step beside every other change of them. Does not sleep. */
 void vfs_mount_flags_set(struct vfs_mount *m, uint32_t mask, uint32_t flags);
 
 /** Have a fault make the file system of the base mount `base` read-only, as
@@ -2553,7 +2559,9 @@ int vfs_device_holds(block_device_t *dev);
  * that is to end waits for none. `asked` is the
  * mount syncfs(2) names, or NULL for sync(2): the answer is what the `sync`
  * of its file system gave when that has no device, and otherwise 0, as a
- * device's failure is recorded for the caller to find. */
+ * device's failure is recorded for the caller to find. The caller is on no
+ * mount but by a reference. It needs no big lock; a KRFFS is given it for its
+ * part. Sleeps. */
 int vfs_sync_all(const struct vfs_mount *asked);
 
 /** The flusher's half for the mounts (writeback.h): for every active mount
@@ -2563,8 +2571,7 @@ int vfs_sync_all(const struct vfs_mount *asked);
  * type moved something into the cache, as Linux writes all of an expired
  * inode's pages; a mount whose `aged` is at or before a nonzero `before`
  * is written whole, its `aged` cleared first; no flush. A failure is
- * recorded as the type and the cache record it. The big lock need not be
- * held; a type whose files need it for a write is given it. */
+ * recorded as the type and the cache record it. It needs no big lock. */
 void vfs_writeback_all(uint64_t before, uint64_t since);
 
 /** Note that the calling program has just named or closed a file on the base

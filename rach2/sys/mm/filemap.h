@@ -273,8 +273,8 @@ int filemap_writeback_all(void);
  * refused (`fd_mount_readonly_begin`): write back the dirty pages of every
  * file of it, as Linux's remount syncs the file system first
  * (fs/ext2/super.c:1334). 0, or the errno of the first failure, with the
- * pages that failed still dirty. The caller keeps the mount from going. This
- * may sleep. */
+ * pages that failed still dirty. The caller keeps the mount from going, as a
+ * remount does by a reference. This may sleep. */
 int filemap_sync_mount(struct vfs_mount *mnt);
 
 /** For the put of the node `node`, inode `ino` of the base mount `mnt`, of a

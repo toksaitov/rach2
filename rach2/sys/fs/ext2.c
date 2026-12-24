@@ -3135,25 +3135,24 @@ static int remount_writable(struct ext2_mount *em)
  * each change through in the caller's order, and its first write of a
  * bitmap holding a free's cleared bit `after`, or of a table block holding
  * a new inode whose bit is still dirty, would reach the device before the
- * blocks the order of writing back had it wait for. The flags change before
- * admission opens, so that every writer let in after the remount sees them,
- * and in one step beside the read-only flag a fault sets
- * (`vfs_mount_flags_set`). The caller has closed the mount (`em_close`) and
- * holds no file lock. 0, or the sync's -errno, with the flags as they were.
+ * blocks the order of writing back had it wait for. The flags change in one
+ * step beside the read-only flag that a fault sets (`vfs_mount_flags_set`),
+ * before admission opens, so that every writer let in after the remount sees
+ * them. The caller has closed the mount (`em_close`) and holds no file lock.
+ * 0, or the sync's -errno, with the flags as they were.
  */
 static int remount_strictness(struct vfs_mount *mnt, struct ext2_mount *em, uint32_t flags)
 {
-    uint32_t strict = flags & (VFS_MS_SYNCHRONOUS | VFS_MS_DIRSYNC);
     int rc;
 
-    if (strict != 0 && !ext2_em_strict(em) && ext2_writes(em)) {
+    if ((flags & (VFS_MS_SYNCHRONOUS | VFS_MS_DIRSYNC)) && !ext2_em_strict(em) && ext2_writes(em)) {
         em_hold(em);
         rc = sync_by(mnt, 1);
         if (rc != 0) {
             return rc;
         }
     }
-    vfs_mount_flags_set(mnt, VFS_MS_SYNCHRONOUS | VFS_MS_DIRSYNC, strict);
+    vfs_mount_flags_set(mnt, VFS_MS_SYNCHRONOUS | VFS_MS_DIRSYNC, flags);
     return 0;
 }
 

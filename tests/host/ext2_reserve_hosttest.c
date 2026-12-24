@@ -596,8 +596,8 @@ void bcache_release(struct bbuf *buffer)
     (void)buffer;
 }
 
-/** Change the flags `mask` of the mount to those of `flags`, as the VFS does.
- * */
+/** Change the flags `mask` of the mount to those of `flags`, as the VFS
+ * does. */
 void vfs_mount_flags_set(struct vfs_mount *m, uint32_t mask, uint32_t flags)
 {
     m->flags = (m->flags & ~mask) | (flags & mask);

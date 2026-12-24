@@ -134,8 +134,7 @@ static void wb_back(int held)
  * requests, tens of milliseconds with a gigabyte dirty: the depth the
  * caller held, for `big_back`, 0 for none. A request sleeps, which lets the
  * lock go in any case, so the caller keeps nothing across the call that the
- * lock alone guards; a failed write takes it again for its record
- * (`device_failed`). Linux's writeback walks its lists under locks of their
+ * lock alone guards. Linux's writeback walks its lists under locks of their
  * own and none of the whole kernel's.
  */
 static int big_out(void)
@@ -1748,19 +1747,6 @@ static int sync_leaves(const struct bbuf *b, const struct sync_scope *scope)
 }
 
 /**
- * Record a failed write or flush of `dev` at sector `lba` against its mounts,
- * which go read-only (`vfs_device_failed`), with `wb_lock` given up meanwhile,
- * since the end of the change may sleep in a write-back a file system put off.
- */
-static void device_failed(block_device_t *dev, uint64_t lba, int rc)
-{
-    int held = wb_out();
-
-    vfs_device_failed(dev, lba, rc);
-    wb_back(held);
-}
-
-/**
  * Mark `dev` as failed in a write, and with it `b`, the first buffer of the
  * request that failed, or NULL for a flush, under `cache_spin`, since a
  * release reads both (`write_barred`); `wb_lock` is held.
@@ -2237,7 +2223,7 @@ static int cache_flush(block_device_t *dev)
     if (rc != 0) {
         klog(KLOG_WARN, "bcache", "write: flush failed (%d)", rc);
         write_failed_mark(dev, 0);
-        device_failed(dev, 0, rc);
+        vfs_device_failed(dev, 0, rc);
     }
     return rc;
 }
@@ -2398,7 +2384,7 @@ static int write_buffer_flags(struct bbuf *b, uint32_t flags)
              (int)(b->blk * BCACHE_BLOCK_SECTORS), rc);
         write_failed_mark(b->dev, t);
         write_failed_mark(b->dev, b);
-        device_failed(b->dev, b->blk * BCACHE_BLOCK_SECTORS, rc);
+        vfs_device_failed(b->dev, b->blk * BCACHE_BLOCK_SECTORS, rc);
     }
     if (took) {
         let_go(t);
@@ -2914,7 +2900,7 @@ static int write_run_met(struct bbuf *first, uint64_t *last, uint32_t flags,
         }
         cache_unlock(lf);
         write_failed_mark(dev, first);
-        device_failed(dev, first->blk * BCACHE_BLOCK_SECTORS, rc);
+        vfs_device_failed(dev, first->blk * BCACHE_BLOCK_SECTORS, rc);
     }
     if (rc == 0) {
         count_written(dev, run, n, flags);
@@ -5089,7 +5075,7 @@ int bcache_flush(block_device_t *dev)
         wb_take();
         write_failed_mark(dev, 0);
         wb_give();
-        device_failed(dev, 0, rc);
+        vfs_device_failed(dev, 0, rc);
     }
     return rc;
 }
@@ -5568,7 +5554,7 @@ static int slot_put(struct bbuf *t, uint8_t *page, uint32_t flags, const struct 
         klog(KLOG_WARN, "bcache", "write: sector %d failed (%d), kept dirty",
              (int)(t->blk * BCACHE_BLOCK_SECTORS), rc);
         write_failed_mark(dev, t);
-        device_failed(dev, t->blk * BCACHE_BLOCK_SECTORS, rc);
+        vfs_device_failed(dev, t->blk * BCACHE_BLOCK_SECTORS, rc);
         return rc;
     }
     count_written(dev, &t, 1, flags);
@@ -5929,7 +5915,7 @@ void bcache_device_gone(block_device_t *dev)
     struct bbuf *b, *reap = 0;
     uint32_t flags, n = 0;
 
-    device_failed(dev, 0, -EIO);
+    vfs_device_failed(dev, 0, -EIO);
     wb_take();
     flags = cache_lock();
     dev->flags |= BLOCK_GONE;
