@@ -8874,7 +8874,8 @@ static long openat2_named(int dirfd, const char *name, const struct open_how *ho
  * a change of the last name puts there, and the call then walks again,
  * OPENAT2_TRIES times in all, before it gives the caller -EAGAIN. Under
  * CACHED a name the name cache lacks is -EAGAIN, which the call answers
- * without walking again, as Linux's cached lookup does.
+ * without walking again, as Linux's cached lookup does. The walk with a
+ * RESOLVE_ flag and its replay run under the big lock.
  */
 long sys_openat2(isr_params_t *params)
 {
@@ -8884,6 +8885,7 @@ long sys_openat2(isr_params_t *params)
     char *real;
     int flags;
     int len;
+    int big;
     long rc;
 
     if (!current_proc) {
@@ -8901,6 +8903,7 @@ long sys_openat2(isr_params_t *params)
     if (how.resolve == 0) {
         return open_from_user((int)SC_ARG(params, 0), upath, flags, (uint32_t)how.mode);
     }
+    big = big_take();
     name = path_buf_get();
     real = path_buf_get();
     len = !name || !real ? -ENOMEM : upath ? strncpy_from_user(name, upath, VFS_PATH_MAX) : -EFAULT;
@@ -8911,6 +8914,7 @@ long sys_openat2(isr_params_t *params)
     }
     path_buf_put(name);
     path_buf_put(real);
+    big_give(big);
     return rc;
 }
 
