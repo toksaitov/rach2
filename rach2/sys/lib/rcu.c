@@ -361,8 +361,10 @@ static void batch_start(struct rcu_cpu *r)
 /**
  * The callbacks of a processor that went offline go to the caller's, so that
  * none is lost, as Linux moves such a processor's callbacks to a live one
- * (`rcutree_migrate_callbacks`, kernel/rcu/tree.c:5248). The barrier orders
- * the frees after the counts' reads that ended the grace period.
+ * (`rcutree_migrate_callbacks`, kernel/rcu/tree.c:5248). A processor that had
+ * none in the grace period is not woken, so that an idle one stays in its
+ * halt. The barrier orders the frees after the counts' reads that ended the
+ * grace period.
  */
 void rcu_gp_finish(void)
 {
@@ -374,6 +376,7 @@ void rcu_gp_finish(void)
         struct rcu_cpu *r = &rcu_cpus[c];
         struct rcu_list ended;
         uint32_t flags = spin_lock_irqsave(&r->lock);
+        int ready;
 
         ended = r->wait;
         r->wait.head = NULL;
@@ -391,9 +394,12 @@ void rcu_gp_finish(void)
             spin_lock(&r->lock);
             r->queued += ended.count;
         }
+        ready = ended.head != NULL;
         list_join(&r->done, &ended);
         spin_unlock_irqrestore(&r->lock, flags);
-        batch_start(r);
+        if (ready) {
+            batch_start(r);
+        }
     }
 }
 
