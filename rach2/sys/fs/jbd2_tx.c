@@ -40,12 +40,19 @@
 static struct lockdep_key handle_keys[BLOCK_MAX_DEPTH + 1];
 #endif
 
-void jbd2_tx_setup(struct jbd2 *j, uint32_t share)
+/** Set `j->most` for a transaction of a journal that may keep `share`
+ * buffers. */
+static void most_set(struct jbd2 *j, uint32_t share)
 {
     uint32_t log = (j->last - j->first) / LOG_PART;
 
     share /= SHARE_PART;
     j->most = share < log ? share : log;
+}
+
+void jbd2_tx_setup(struct jbd2 *j, uint32_t share)
+{
+    most_set(j, share);
 #ifdef RACH2_LOCKDEP
     {
         int depth = block_depth(j->dev);
@@ -309,7 +316,8 @@ static int start_again(void *arg)
 }
 
 /** One try of `jbd2_start`: 0 with `h` open, 1 for a wait that `w` describes, 2
- * when it needs a record for a new transaction in `*spare`, or `j->error`. */
+ * when it needs a record for a new transaction in `*spare`, -ENOSPC when no
+ * transaction holds so much, or `j->error`. */
 static int start_try(struct jbd2_handle *h, struct start_wait *w, struct jbd2_tx **spare)
 {
     struct jbd2 *j = w->j;
@@ -331,6 +339,8 @@ static int start_try(struct jbd2_handle *h, struct start_wait *w, struct jbd2_tx
             h->tx = j->running;
             h->tx->handles++;
             room_take(h, w->blocks, w->revokes);
+        } else if (w->why == ROOM_FULL && !j->running) {
+            rc = -ENOSPC;
         } else {
             rc = 1;
             if (w->why == ROOM_LOG && j->asked_room < need) {
@@ -357,6 +367,28 @@ static void handle_fault(const struct jbd2_handle *h, const char *what)
 #endif
 }
 
+/** A record for a new transaction of `j`, or NULL, with `j->most` read again
+ * for it: the journal's share of the cache shrinks when another volume with a
+ * journal is mounted. The cache is asked before `j->lock`, which comes after
+ * its locks. */
+static struct jbd2_tx *spare_tx(struct jbd2 *j)
+{
+    uint32_t share = bcache_journal_share();
+    uint32_t flags = spin_lock_irqsave(&j->lock);
+
+    most_set(j, share);
+    spin_unlock_irqrestore(&j->lock, flags);
+    return kzalloc(sizeof(struct jbd2_tx));
+}
+
+/** The refusal of a handle that no transaction of `j` holds: -ENOSPC. */
+static int too_large(const struct jbd2 *j, uint32_t blocks, uint32_t revokes)
+{
+    klog(KLOG_ERR, "jbd2", "handle: %lu blocks and %lu revokes, a transaction holds %lu",
+         (unsigned long)blocks, (unsigned long)revokes, (unsigned long)j->most);
+    return -ENOSPC;
+}
+
 int jbd2_start(struct jbd2 *j, struct jbd2_handle *h, uint32_t blocks, uint32_t revokes)
 {
     struct jbd2_tx *spare = 0;
@@ -366,9 +398,7 @@ int jbd2_start(struct jbd2 *j, struct jbd2_handle *h, uint32_t blocks, uint32_t 
     k_memset(h, 0, sizeof(*h));
     h->j = j;
     if (jbd2_tx_cost(j, blocks, revokes) > j->most) {
-        klog(KLOG_ERR, "jbd2", "handle: %lu blocks and %lu revokes, a transaction holds %lu",
-             (unsigned long)blocks, (unsigned long)revokes, (unsigned long)j->most);
-        return -ENOSPC;
+        return too_large(j, blocks, revokes);
     }
     w.j = j;
     w.blocks = blocks;
@@ -376,7 +406,7 @@ int jbd2_start(struct jbd2 *j, struct jbd2_handle *h, uint32_t blocks, uint32_t 
     lockdep_acquire(&j->dep, 0, LOCKDEP_SLEEPING, CALLER);
     while ((rc = start_try(h, &w, &spare)) > 0) {
         if (rc == 2) {
-            spare = kzalloc(sizeof(*spare));
+            spare = spare_tx(j);
             if (!spare) {
                 rc = -ENOMEM;
                 break;
@@ -392,7 +422,7 @@ int jbd2_start(struct jbd2 *j, struct jbd2_handle *h, uint32_t blocks, uint32_t 
     if (rc < 0) {
         lockdep_release(&j->dep, CALLER);
     }
-    return rc;
+    return rc == -ENOSPC ? too_large(j, blocks, revokes) : rc;
 }
 
 int jbd2_extend(struct jbd2_handle *h, uint32_t blocks, uint32_t revokes)

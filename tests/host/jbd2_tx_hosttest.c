@@ -241,6 +241,14 @@ void bcache_journal_drop(struct bbuf *b, uint32_t at, uint32_t len)
     dirt[b->blk] &= ~sectors(at, len);
 }
 
+/* The journal's share of the cache, as `begin` or a row sets it. */
+static uint32_t cache_share;
+
+uint32_t bcache_journal_share(void)
+{
+    return cache_share;
+}
+
 /* ---- the log, and the loss of power ---- */
 
 #define LOG_MOST 4096u
@@ -641,6 +649,7 @@ static void begin(uint32_t block_size, uint32_t log, uint32_t share, uint32_t me
         free_tid[i] = committed_tid;
     }
     log_n = 0;
+    cache_share = share;
     jbd2_tx_setup(&J, share);
     for (i = 0; i < BUFFERS; i++) {
         bufs[i].dev = &device;
@@ -921,6 +930,20 @@ static void room_row(void)
     CHECK(waits > 0 && asks > 0 && commits > 0 && h.tx->tid == first_tid + 1,
           "a start beside the largest transaction");
     CHECK(jbd2_extend(&h, 0, 0) == 0, "no more room refused");
+    jbd2_stop(&h);
+    end();
+
+    begin(1024, 4096, 80, 12);
+    start(&h, 30, 0);
+    CHECK(change(&h, 0, 0) == 0, "a change refused");
+    jbd2_stop(&h);
+    cache_share = 40; /* another volume with a journal is mounted */
+    CHECK(J.most == 40, "the running transaction keeps its room");
+    (void)commit();
+    CHECK(jbd2_start(&J, &h, 30, 0) == -ENOSPC && !J.running && waits == 0,
+          "a handle past a share that has shrunk");
+    start(&h, most, 0);
+    CHECK(J.most == 20, "half of the new share is %u", (unsigned)J.most);
     jbd2_stop(&h);
     end();
 

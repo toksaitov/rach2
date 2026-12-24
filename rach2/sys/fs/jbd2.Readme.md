@@ -41,7 +41,7 @@ The unit is a block of the volume. A buffer of 4 KiB holds four blocks of 1 KiB,
 | the running one, `next_tx` until the commit ends and `tx` from then on | it has changed or freed the block |
 | the oldest whose blocks are not all in their places, `place_tx` | its part of the log is needed until the block is |
 
-From the change to the commit the cache keeps the block from its place (`bcache_journal_hold`). `jbd2_tx_done` lets it go, unless the running transaction has changed it again: the newer bytes must then wait for their own commit, whose copy in the log takes over from the older one. The buffer stays in the cache while a record hangs on it.
+From the change to the commit the cache keeps the block from its place (`bcache_journal_hold`, [vfs.Readme.md](vfs.Readme.md#a-device-with-a-journal)). `jbd2_tx_done` lets it go, unless the running transaction has changed it again: the newer bytes must then wait for their own commit, whose copy in the log takes over from the older one. The buffer stays in the cache while a record hangs on it.
 
 ### Frozen copies
 
@@ -61,7 +61,7 @@ A metadata block that is freed may next be a file's data, which no log has. A re
 
 Two rules are kept when a handle opens, so that nothing has to be waited for later:
 
-* **A transaction fits in the log and in the cache.** It takes at most a quarter of the journal, and at most half of the buffers the journal may keep, since the committing and the running one keep theirs at once. The descriptors, the revoke blocks and the commit block count.
+* **A transaction fits in the log and in the cache.** It takes at most a quarter of the journal, and at most half of the buffers the journal may keep, since the committing and the running one keep theirs at once. The journal asks for its share again at each new transaction (`bcache_journal_share`), since a third volume with a journal takes a part of it. The descriptors, the revoke blocks and the commit block count.
 * **A commit finds its blocks of the log free.** A handle opens only when the free part of the log holds all that the running transaction may come to, and what the committing one has yet to take. A commit that had to wait for a checkpoint might wait for ever, since a block that a younger transaction has changed goes to its place only after that one's commit.
 
 `jbd2_start` waits for both: it asks for the commit of a full transaction, or for free blocks of the log. A handle that is open may not wait for a commit, which waits for it, and so `jbd2_extend` never does.
