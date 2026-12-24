@@ -18,14 +18,10 @@
  *
  * The program's file is kept with it, as Linux keeps mm->exe_file: a
  * description of the file that opens nothing, as an O_PATH open makes one,
- * which /proc/PID/exe reaches wherever a rename or a relocation puts the file
- * and after its name is gone. On the KRFFS root the address space counts
- * among the holders of the file's node, so an unlink or a rename over it
- * leaves the file, without a name, until the last address space that keeps
- * it goes; a relocation moves the description's node with those of the
- * descriptors. The address spaces that keep a file are on one list, which the
- * holder count reads (`mm_exe_holds`), whoever has them: a process, an
- * execve's workspace, or a call that works on another process's pages.
+ * which /proc/PID/exe reaches wherever a rename puts the file and after its
+ * name is gone: the description holds the file until the last address space
+ * that keeps it goes, whoever has that space, a process, an execve's
+ * workspace, or a call that works on another process's pages.
  *
  * What /proc reports of the image is kept with it too: the path the exec found
  * the program at, which /proc/PID/exe reads where the file has no present path
@@ -133,7 +129,6 @@ struct mm {
     vm_space_t vm;
     struct open_file *exe_file;    /* the program's file; NULL for none */
     struct open_file *interp_file; /* the ELF interpreter; NULL for none */
-    struct mm *exe_next;           /* the next on the list of those with one */
     struct mm *put_next;           /* the next that kmmput is to end (`mm_put_async`) */
     /* The path the exec found the program at, from the heap; NULL for none. */
     char *exe;
@@ -284,29 +279,16 @@ void mm_set_interp(struct mm *mm, const char *path);
 /**
  * Keep the file at `ref` as the program of `mm`, or its ELF interpreter
  * when it already has a program: a
- * description of it that opens nothing (`fs_exe_open`), and `mm` on the list
- * `mm_exe_holds` reads. Nothing may sleep between the resolution that found
- * the node and this call unless the caller holds the node's namespace lock,
- * since until the list has `mm` the node may go. 0, -ETXTBSY for a writer,
- * or -ENOMEM.
+ * description of it that opens nothing (`fs_exe_open`). The caller holds the
+ * node, as a walk leaves it held. 0, -ETXTBSY for a writer, or -ENOMEM.
  */
 int mm_exe_open(struct mm *mm, const struct vfs_ref *ref);
 
 /**
- * Let go of the program's file `mm` keeps, if any. The lock the release needs
- * (`fs_exe_lock`), the KRFFS root's namespace lock for a file of the root, is
- * taken while `mm` is still on the list, and `mm` leaves the list under it,
- * so that no count of the file's holders runs between its leaving and the
- * release, which frees a file that lost its name when no other holder is
- * left. The release, and the wait for the lock, may sleep.
+ * Let go of the program's file `mm` keeps, if any. The last reference to its
+ * description closes the file, which may sleep.
  */
 void mm_exe_close(struct mm *mm);
-
-/** Whether an address space keeps the node `node` of `mnt` as its program's
- * file or ELF interpreter: the node the file is at now, which a relocation
- * moves in the description. The KRFFS root counts it as one more holder
- * of the node. */
-int mm_exe_holds(const struct vfs_mount *mnt, const void *node);
 
 /** Take a user's count of `mm`, for a caller that runs in it or that found
  * it as the address space of a process that runs in it, with no sleep
@@ -619,23 +601,5 @@ int mm_dir_call(const struct page_dir *dir, int (*fn)(struct mm *mm, void *arg),
  * The file system's part, in syscall_fs.c.
  */
 struct open_file *fs_exe_open(const struct vfs_ref *ref);
-
-/**
- * Take the lock the release of `ofd`, an address space's description of its
- * program's file, needs, before the address space leaves the list
- * `mm_exe_holds` reads, and return the mount locked: for a file of the KRFFS
- * root, the root's namespace lock; for a file of another type, no lock, and
- * NULL. May sleep, so the caller holds no namespace lock. In syscall_fs.c.
- */
-struct vfs_mount *fs_exe_lock(const struct open_file *ofd);
-
-/**
- * Let go of `ofd` once its address space is off the list `mm_exe_holds`
- * reads, with `locked` held as `fs_exe_lock` returned it: a file of the
- * KRFFS root that lost its name is freed when nothing else holds it, the
- * lock is given back, and the description's last reference closes it. May
- * sleep. In syscall_fs.c.
- */
-void fs_exe_close(struct open_file *ofd, struct vfs_mount *locked);
 
 #endif /* _MM_H_ */

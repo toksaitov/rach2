@@ -381,14 +381,13 @@ static struct fs_struct *fs_exchange(process_t *p, struct fs_struct *fs)
 
 /**
  * Give `p`, the caller or a child being built, directories and an umask of
- * its own, a copy of those of `from`: 0 or -ENOMEM. The big lock is held from
- * the copy to the store only where the directories need it (`vfs_dirs_copy`),
- * and what `p` had is given back after.
+ * its own, a copy of those of `from`: 0 or -ENOMEM. What `p` had is given back
+ * after.
  */
 static int fs_own(process_t *p, struct fs_struct *from)
 {
     struct fs_struct *own = kzalloc(sizeof(*own)), *was = NULL;
-    int rc, big;
+    int rc;
 
     if (!own) {
         return -ENOMEM;
@@ -396,21 +395,11 @@ static int fs_own(process_t *p, struct fs_struct *from)
     spin_lock_init(&own->lock, "fs->lock");
     own->refs = 1;
     rc = vfs_dirs_copy(own, from);
-    big = rc == -EAGAIN;
-    if (big) {
-        bkl_enter();
-        rc = vfs_dirs_copy(own, from);
-    }
-    if (rc == 0) {
-        was = fs_exchange(p, own);
-    }
-    if (big) {
-        bkl_exit();
-    }
     if (rc != 0) {
         kfree(own);
         return rc;
     }
+    was = fs_exchange(p, own);
     if (was) {
         fs_end(was);
     }
@@ -737,25 +726,19 @@ static void close_cloexec_fds(void)
 
 /*
  * A file execve reads: the program, a script's interpreter, or the dynamic
- * linker a PT_INTERP names. The program, or the interpreter a script names,
- * on the KRFFS root is read through the description of it the new address
- * space keeps (`mm_exe_open`), at the node the file is at now, so the load
- * reads the file whose rights and set-id bits the exec checked, whatever is
- * put at its path meanwhile. The ELF interpreter has a description of its
- * own with the same lifetime. One on another mount is
- * read through a handle on the node its resolution held, opened once and
- * released after the load. It lives in the caller's own exec workspace below,
+ * linker a PT_INTERP names. It is read through a handle on the node its
+ * resolution held, opened once and released after the load, so the load reads
+ * the file whose rights and set-id bits the exec checked, whatever is put at
+ * its path meanwhile. It lives in the caller's own exec workspace below,
  * because a read of a mounted volume sleeps and a second exec runs while it
  * does.
  */
 struct exec_file {
-    char path[VFS_PATH_MAX]; /* the node's path on the KRFFS root */
-    struct vfs_ref ref;      /* the mount is NULL on the KRFFS root and once closed */
+    struct vfs_ref ref; /* the mount is NULL while the file is not open */
     void *handle;
-    struct open_file *held; /* the file of the root the new image keeps */
-    struct vm_file *map;    /* a private mapping of the file for its segments, or NULL */
-    int32_t err;            /* the errno of a failed read of a mount, which execve reports */
-    int readable;           /* whether the caller may read the file itself */
+    struct vm_file *map; /* a private mapping of the file for its segments, or NULL */
+    int32_t err;         /* the errno of a failed read, which execve reports */
+    int readable;        /* whether the caller may read the file itself */
 };
 
 /* What a program's set-id bits and file capabilities would do: the bits that
@@ -767,50 +750,25 @@ struct exec_setid {
     struct filecap cap;
 };
 
-/**
- * Read the program's file of the KRFFS root through `ofd`, the description
- * its new address space keeps: at the node the file is at now, under the
- * root's lock, which a relocation takes, and not a directory, which
- * `krffs_read` does not read either. The count read, or a negative value.
- */
-static int exec_held_read(const struct open_file *ofd, void *dst, uint32_t count, uint32_t off)
+/** Take the big lock to ask for, open or read the file at `ref`, unless the
+ * locks of its type are enough (`reads_unlocked`): whether it was taken, for
+ * `exec_ref_unlock`. */
+static int exec_ref_lock(const struct vfs_ref *ref)
 {
-    krffs_node_t *node;
-    int got = -1;
+    int big = !vfs_mount_base(ref->mnt)->type->reads_unlocked;
 
-    vfs_ns_lock(ofd->vmnt);
-    node = ofd->vnode;
-    if (krffs_node_is_dir(node) == 0) {
-        got = krffs_read_node(node, (char *)dst, count, off);
+    if (big) {
+        bkl_enter();
     }
-    vfs_ns_unlock(ofd->vmnt);
-    return got;
+    return big;
 }
 
-/** `exec_file_read` of a file that needs the big lock, which the caller
- * holds. */
-static int exec_file_read_locked(struct exec_file *f, void *dst, uint32_t count, uint32_t off)
+/** Give back what `exec_ref_lock` took. */
+static void exec_ref_unlock(int big)
 {
-    if (f->held != NULL) {
-        return exec_held_read(f->held, dst, count, off);
+    if (big) {
+        bkl_exit();
     }
-    if (f->ref.mnt == NULL) {
-        return krffs_read(f->path, (char *)dst, count, off);
-    }
-    return vfs_read(f->ref.mnt, f->handle, dst, count, off);
-}
-
-/** Whether a read of `f` runs without the big lock: that of a mount whose
- * type sets `reads_unlocked`, as `filemap_reads_unlocked` judges a fault's. */
-static int exec_reads_unlocked(const struct exec_file *f)
-{
-    const struct vfs_type *t;
-
-    if (f->held != NULL || f->ref.mnt == NULL) {
-        return 0;
-    }
-    t = vfs_mount_base(f->ref.mnt)->type;
-    return t->reads_unlocked && !t->ns_serialised;
 }
 
 /**
@@ -818,18 +776,19 @@ static int exec_reads_unlocked(const struct exec_file *f)
  * page's offset, which is what the loader reads of a segment, comes from the
  * file page cache when it has it, and is kept there when it has not, so a
  * program started again reads no page of its text from the disk. The count
- * read, or a negative value; a failed read of a mount is -1 and leaves its
- * error in `f->err`. The caller need not hold the big lock; a file that needs
- * it is read under it.
+ * read, or -1 with the error of the read in `f->err`. The caller need not hold
+ * the big lock, which is taken for a type that reads under it
+ * (`reads_unlocked`).
  */
 static int exec_file_read(void *ctx, void *dst, uint32_t count, uint32_t off)
 {
     struct exec_file *f = ctx;
-    int page = f->ref.mnt != NULL && count == PAGE_SIZE && off % PAGE_SIZE == 0;
+    int page = count == PAGE_SIZE && off % PAGE_SIZE == 0;
     const fd_entry_t *behind = page ? overlay_behind(f->ref.mnt, f->handle) : NULL;
     struct vfs_ref at = f->ref; /* the file as the page cache knows it */
     uint32_t epoch = 0;
     int32_t got;
+    int big;
 
     if (behind) {
         at.mnt = behind->ofd->vmnt;
@@ -841,14 +800,10 @@ static int exec_file_read(void *ctx, void *dst, uint32_t count, uint32_t off)
             return (int)count;
         }
     }
-    if (exec_reads_unlocked(f)) {
-        got = vfs_read(f->ref.mnt, f->handle, dst, count, off);
-    } else {
-        bkl_enter();
-        got = exec_file_read_locked(f, dst, count, off);
-        bkl_exit();
-    }
-    if (got < 0 && f->ref.mnt != NULL) {
+    big = exec_ref_lock(&f->ref);
+    got = vfs_read(f->ref.mnt, f->handle, dst, count, off);
+    exec_ref_unlock(big);
+    if (got < 0) {
         f->err = got;
         return -1;
     }
@@ -860,9 +815,8 @@ static int exec_file_read(void *ctx, void *dst, uint32_t count, uint32_t off)
 
 /**
  * The error execve answers for a load of the file `f` the ELF loader failed
- * with `rc`: the error of a read of a mount, which the loader can only call
- * -EIO, else `rc`, with a malformed image, -ENOEXEC, answered as
- * `malformed`.
+ * with `rc`: the error of a read, which the loader can only call -EIO, else
+ * `rc`, with a malformed image, -ENOEXEC, answered as `malformed`.
  */
 static int32_t exec_load_err(const struct exec_file *f, int rc, int32_t malformed)
 {
@@ -872,15 +826,13 @@ static int32_t exec_load_err(const struct exec_file *f, int rc, int32_t malforme
     return rc == -ENOEXEC ? malformed : rc;
 }
 
-/** Release the handle and the node `f` holds on another mount, if any, and
- * the mapping of the file the loader did not take; a file of the root the
- * new address space keeps stays with it. The caller need not hold the big
+/** Release the handle and the node `f` holds, if any, and the mapping of the
+ * file the loader did not take. The caller need not hold the big
  * lock, which is taken for a type whose releases need it (`ends_unlocked`). */
 static void exec_file_close(struct exec_file *f)
 {
     int big;
 
-    f->held = NULL;
     if (f->map) {
         vm_file_put(f->map);
         f->map = NULL;
@@ -1557,9 +1509,9 @@ static int32_t exec_copy_args(struct exec_state *s, const struct exec_call *c, c
 }
 
 /**
- * Go on from the node `ref` a locked walk ended on to the file it leads to,
- * when it is a /proc/PID/fd/N link (`proc_fd_file`), with `*held` the
- * description the caller puts once the mount is unlocked; any other node
+ * Go on from the node `ref` a walk ended on to the file it leads to, when it
+ * is a /proc/PID/fd/N link (`proc_fd_file`), with `*held` the description,
+ * which the caller puts; any other node
  * stays as it is. On an error the walk's node is released and nothing is
  * held.
  */
@@ -1572,30 +1524,25 @@ static int32_t exec_follow_fd(struct vfs_ref *ref, struct open_file **held)
         return 0;
     }
     link = *vp;
-    vfs_walk_unlock(ref->mnt);
     vfs_ref_release(ref);
     return proc_fd_file(&link, ref, held);
 }
 
 /**
- * Have the new address space `keep` keep the file `ref` a locked walk ended
- * on, its program or its ELF interpreter (`mm_exe_open`), and read a file of
- * the KRFFS root through that, as `f` says. The program names the address
+ * Have the new address space `keep` keep the file `ref` a walk ended on, its
+ * program or its ELF interpreter (`mm_exe_open`). The program names the address
  * space, as /proc/PID/exe shows it, by `real`, the path the walk took to it,
  * or by `path`, the path the exec was given, when `real` is empty; when the
  * walk went on to the program from the descriptor's link whose description
  * is `link`, by the path that descriptor was opened by, if it has one. 0,
  * -ETXTBSY or -ENOMEM.
  */
-static int32_t exec_keep(struct exec_file *f, const struct vfs_ref *ref, struct mm *keep,
-                         const struct open_file *link, const char *real, const char *path)
+static int32_t exec_keep(const struct vfs_ref *ref, struct mm *keep, const struct open_file *link,
+                         const char *real, const char *path)
 {
     const char *name = real[0] != '\0' ? real : path;
     int32_t rc = mm_exe_open(keep, ref);
 
-    if (rc == 0 && f->ref.mnt == NULL) {
-        f->held = keep->interp_file ? keep->interp_file : keep->exe_file;
-    }
     if (rc == 0 && keep->interp_file == NULL) {
         char *by = link != NULL ? path_buf_get() : NULL;
 
@@ -1606,8 +1553,8 @@ static int32_t exec_keep(struct exec_file *f, const struct vfs_ref *ref, struct 
 }
 
 /**
- * Make `*map` a private mapping of the file at `ref`, whose attributes on
- * a mount other than the KRFFS root are `vst`, for the loader to map the
+ * Make `*map` a private mapping of the file at `ref`, whose attributes are
+ * `vst`, for the loader to map the
  * file's segments by (`elf_load_image_at`), as Linux's `elf_map` maps them
  * from the open file. The mapping keeps a description of the file open for
  * reading, in a copy of a descriptor no table has, so the image keeps its
@@ -1623,19 +1570,12 @@ static int32_t exec_keep(struct exec_file *f, const struct vfs_ref *ref, struct 
  */
 int32_t exec_map_file(const struct vfs_ref *ref, const struct vfs_stat *vst, struct vm_file **map)
 {
-    krffs_node_t head;
-    int root = mnt_is_root(ref->mnt);
-    uint32_t type;
     struct open_file *ofd;
     fd_entry_t e;
     int disk;
     int32_t rc;
 
-    if (root && krffs_node_head(ref->node, &head) != 0) {
-        return -EIO;
-    }
-    type = root ? krffs_mode_type(head.mode) : vst->mode & 0170000u;
-    if (type != 0100000u) {
+    if ((vst->mode & 0170000u) != 0100000u) {
         return 0;
     }
     ofd = fd_ofd_new();
@@ -1651,16 +1591,15 @@ int32_t exec_map_file(const struct vfs_ref *ref, const struct vfs_stat *vst, str
     ofd->vmnt = ref->mnt;
     vfs_wb_err_sample(ref->mnt, &ofd->wb_seen, &ofd->sb_seen);
     ofd->vnode = ref->node;
-    ofd->ino = root ? krffs_node_ino(&head) : vst->ino;
+    ofd->ino = vst->ino;
     ofd->ino_seen = vfs_ino_err_sample(ref->mnt, ofd->ino);
     vfs_desc_open(ref->mnt);
     k_memset(&e, 0, sizeof(e));
     e.type = FD_TYPE_FILE;
     e.flags = FD_FLAG_READ;
     e.ofd = ofd;
-    e.node = root ? ref->node : NULL;
-    disk = !root && (filemap_mapped(&e)->ofd->vmnt->type == &vfs_ext2_type ||
-                     overlay_map_upper(ref->mnt, ofd->fhandle));
+    disk = filemap_mapped(&e)->ofd->vmnt->type == &vfs_ext2_type ||
+           overlay_map_upper(ref->mnt, ofd->fhandle);
     *map = filemap_private(&e, NULL, disk);
     fd_ofd_unref(ofd);
     return *map ? 0 : -ENOMEM;
@@ -1703,30 +1642,9 @@ static int32_t exec_fd_file(int fd, struct vfs_ref *ref, struct open_file **held
     return proc_fd_file(&vp, ref, held);
 }
 
-/** Take the big lock to ask for and open the file at `ref`, unless the locks
- * of its type are enough (`reads_unlocked`): whether it was taken, for
- * `exec_ref_unlock`. */
-static int exec_ref_lock(const struct vfs_ref *ref)
-{
-    int big = !vfs_mount_base(ref->mnt)->type->reads_unlocked;
-
-    if (big) {
-        bkl_enter();
-    }
-    return big;
-}
-
-/** Give back what `exec_ref_lock` took. */
-static void exec_ref_unlock(int big)
-{
-    if (big) {
-        bkl_exit();
-    }
-}
-
 /** Whether the node `ref` a walk that did not follow its last component
- * ended on is a symbolic link: a link of a mounted volume or of the KRFFS
- * root, or a /proc/PID/fd/N link, which execveat with AT_SYMLINK_NOFOLLOW
+ * ended on is a symbolic link: a link of a file system, or a /proc/PID/fd/N
+ * link, which execveat with AT_SYMLINK_NOFOLLOW
  * refuses as Linux does. */
 static int exec_is_link(const struct vfs_ref *ref)
 {
@@ -1738,13 +1656,7 @@ static int exec_is_link(const struct vfs_ref *ref)
         return vp->kind == VNODE_PROC_FD_LINK;
     }
     big = exec_ref_lock(ref);
-    if (mnt_is_root(ref->mnt)) {
-        krffs_node_t head;
-
-        link = krffs_node_head(ref->node, &head) == 0 && krffs_mode_type(head.mode) == 0120000u;
-    } else {
-        link = vfs_getattr(ref->mnt, ref->node, &vst) == 0 && (vst.mode & 0170000u) == 0120000u;
-    }
+    link = vfs_getattr(ref->mnt, ref->node, &vst) == 0 && (vst.mode & 0170000u) == 0120000u;
     exec_ref_unlock(big);
     return link;
 }
@@ -1772,12 +1684,10 @@ static void exec_judge_setid(const struct vfs_ref *ref, struct vfs_stat *st)
 /**
  * Check that the node `ref` an exec's walk ended on is a program the caller
  * may run, as `exec_open` says, and open it into `f`: its mode and owner go
- * in `*vst`, and a file off the KRFFS root is opened and its reference kept
- * in `f->ref`, held until `exec_file_close`. `keep` is exec_open's. 0 or a
- * negative errno.
+ * in `*vst`, and its reference is kept in `f->ref`, held until
+ * `exec_file_close`. 0 or a negative errno.
  */
-static int32_t exec_check(struct exec_file *f, const struct vfs_ref *ref, const struct mm *keep,
-                          struct vfs_stat *vst)
+static int32_t exec_check(struct exec_file *f, const struct vfs_ref *ref, struct vfs_stat *vst)
 {
     int32_t rc;
 
@@ -1788,25 +1698,6 @@ static int32_t exec_check(struct exec_file *f, const struct vfs_ref *ref, const 
     rc = vfs_getattr(ref->mnt, ref->node, vst);
     if (rc == 0 && (vst->mode & 0170000u) == 0040000u) {
         return -EACCES;
-    }
-    if (mnt_is_root(ref->mnt)) {
-        const krffs_node_t *node = ref->node;
-        krffs_node_t head;
-
-        rc = cred_access_node(node, CRED_X, 0);
-        f->readable = cred_access_node(node, CRED_R, 0) == 0;
-        if (rc == 0 && keep == NULL && krffs_node_path(ref->node, f->path, sizeof(f->path)) != 0) {
-            rc = -ENAMETOOLONG;
-        }
-        if (rc == 0 && krffs_node_head(node, &head) != 0) {
-            rc = -EIO;
-        }
-        if (rc == 0) {
-            vst->mode = head.mode;
-            vst->uid = head.uid;
-            vst->gid = head.gid;
-        }
-        return rc;
     }
     if (rc == 0) {
         rc = cred_access_attrs(ref, vst, CRED_X, 0);
@@ -1823,20 +1714,17 @@ static int32_t exec_check(struct exec_file *f, const struct vfs_ref *ref, const 
 }
 
 /**
- * Open the file at the absolute, canonical `path` into `f` for execve to
- * read, and when `id` is not NULL, say in it what the file's set-id bits
- * would do. `path` starts at the caller's root, which chroot may have
- * moved. `keep`, the new address space, keeps the program and its ELF
- * interpreter (`mm_exe_open`), excluding writers while the walk
- * still holds the node's mount locked; one on the KRFFS root is then read
- * through that, and any other file on the root by its node's own path, which
- * `f` keeps. `f` also says whether the caller may read the file, which the
- * kernel loads for it with the execute right alone, and has the mapping of
- * the file the loader maps its segments by (`exec_map`). The program names
- * the new address space by the path the walk took to its file, its symbolic
- * links resolved (`resolve_named_real`), or by `path` when that does not fit:
- * a second walk of `path` could meet a link replaced in between and name
- * another file.
+ * Open the file at the absolute, canonical `path` into `f` for execve to read,
+ * and when `id` is not NULL, say in it what the file's set-id bits would do.
+ * `path` starts at the caller's root, which chroot may have moved. `keep`, the
+ * new address space, keeps the program and its ELF interpreter (`mm_exe_open`),
+ * excluding writers. `f` says whether the caller may read the file, which the
+ * kernel loads for it with the execute right alone, and has the mapping of the
+ * file the loader maps its segments by (`exec_map`). The program names the new
+ * address space by the path the walk took to its file, its symbolic links
+ * resolved (`resolve_named_real`), or by `path` when that does not fit: a
+ * second walk of `path` could meet a link replaced in between and name another
+ * file.
  *
  * A path that named a directory by its end, `end` (`copy_path_cwd`), must
  * reach one, and the walk that finds the file answers for it
@@ -1882,7 +1770,6 @@ static int32_t exec_open(struct exec_file *f, const char *path, int end, int how
 
     f->ref.mnt = NULL;
     f->handle = NULL;
-    f->held = NULL;
     f->map = NULL;
     f->err = 0;
     f->readable = 0;
@@ -1893,12 +1780,10 @@ static int32_t exec_open(struct exec_file *f, const char *path, int end, int how
     if (how >= 0) {
         rc = exec_fd_file(how, &ref, &link);
     } else {
-        rc =
-            resolve_named_entry(path + (path[0] == '/'),
-                                VFS_WALK_LOCK | (how == EXEC_WALK_NOFOLLOW ? VFS_WALK_NOFOLLOW : 0),
-                                end, &ref, real, &entry);
+        rc = resolve_named_entry(path + (path[0] == '/'),
+                                 how == EXEC_WALK_NOFOLLOW ? VFS_WALK_NOFOLLOW : 0, end, &ref, real,
+                                 &entry);
         if (rc == 0 && how == EXEC_WALK_NOFOLLOW && exec_is_link(&ref)) {
-            vfs_walk_unlock(ref.mnt);
             vfs_ref_release(&ref);
             rc = -ELOOP;
         } else if (rc == 0) {
@@ -1912,19 +1797,18 @@ static int32_t exec_open(struct exec_file *f, const char *path, int end, int how
     }
     big = exec_ref_lock(&ref);
     nosuid = (ref.mnt->flags & VFS_MS_NOSUID) != 0;
-    rc = exec_check(f, &ref, keep, &vst);
+    rc = exec_check(f, &ref, &vst);
     if (rc == 0) {
         rc = exec_map_file(&ref, &vst, &f->map);
     }
     if (rc == 0 && keep != NULL) {
-        rc = exec_keep(f, &ref, keep, link, real, path);
+        rc = exec_keep(&ref, keep, link, real, path);
         if (rc == 0) {
             exec_keep_entry(keep, link, &entry);
         }
     }
     vfs_name_put(entry);
     path_buf_put(real);
-    vfs_walk_unlock(ref.mnt);
     if (rc == 0 && id != NULL) {
         k_memset(&id->cap, 0, sizeof(id->cap));
         if (!nosuid) {
@@ -9035,23 +8919,17 @@ static int mmap_writable(const fd_entry_t *e, struct shmem *sh, uint32_t *prot)
  * Make the mapping `mmap_file` has checked, of the file of `e`, shared or not,
  * into `src->file`: of the pages `sh` of a file in memory, `writable` when it
  * is counted as one that may write them (`mmap_writable`), of a file on ext2
- * (`disk`), or of any other. It is made without the big lock, but for a file
- * of the KRFFS root, whose holders an unlink counts under it
- * (`filemap_holds`). 0; -EBUSY for a mapping whose stores would reach a file
- * on ext2 that backs a loop device, one attached since the look here too,
- * which the making finds under the file's lock; or -ENOMEM, with the count
- * given back.
+ * (`disk`), or of any other. It is made without the big lock. 0; -EBUSY for a
+ * mapping whose stores would reach a file on ext2 that backs a loop device, one
+ * attached since the look here too, which the making finds under the file's
+ * lock; or -ENOMEM, with the count given back.
  */
 static int32_t mmap_file_make(const fd_entry_t *e, int shared, struct shmem *sh, int writable,
                               int disk, struct map_source *src)
 {
     int stores = shared && disk && (e->flags & FD_FLAG_WRITE);
-    int big = fd_root_node(e) != NULL;
     int32_t rc = 0;
 
-    if (big) {
-        bkl_enter();
-    }
     if (stores && loop_backs(e->ofd->vmnt, e->ofd->vnode)) {
         rc = -EBUSY;
     } else {
@@ -9062,9 +8940,6 @@ static int32_t mmap_file_make(const fd_entry_t *e, int shared, struct shmem *sh,
         if (!src->file) {
             rc = stores && loop_backs(e->ofd->vmnt, e->ofd->vnode) ? -EBUSY : -ENOMEM;
         }
-    }
-    if (big) {
-        bkl_exit();
     }
     if (rc != 0 && writable) {
         shmem_unmap_writable(sh);

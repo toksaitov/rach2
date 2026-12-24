@@ -405,34 +405,6 @@ block_device_t *loop_mount_hold(int index)
 }
 
 /**
- * Follow a node that moved, which is what a KRFFS relocation does to one.
- *
- * An attachment names its file by its mount and its node, and the VFS owns
- * the sweep over every other holder; this is the loop devices' part of it.
- * Only the memory root uses node pointers as open handles. Mounted KRFFS
- * retains its open record when the node moves.
- */
-void loop_repoint(struct vfs_mount *mnt, const void *from, void *to)
-{
-    uint32_t flags;
-    int i;
-
-    flags = spin_lock_irqsave(&loop_lock);
-    for (i = 0; i < LOOP_DEVICES; i++) {
-        if (loops[i].mnt != mnt) {
-            continue;
-        }
-        if (loops[i].node == from) {
-            loops[i].node = to;
-        }
-        if (mnt->type == &vfs_krffs_type && loops[i].handle == from) {
-            loops[i].handle = to;
-        }
-    }
-    spin_unlock_irqrestore(&loop_lock, flags);
-}
-
-/**
  * Whether the file `node` of `mnt` backs a loop device. A caller with an
  * open handle asks with its node (`handle_node` in vfs.c), since another
  * open of the same file has a handle of its own.
@@ -748,17 +720,15 @@ int loop_counts(int index, uint64_t *sectors, struct block_stats *stats)
 
 /**
  * Resolve the backing path and take the lock of its node (`vfs_node_lock`):
- * the mount's namespace lock, or on a type that sets `file_locked`, whose
- * nodes do not move, the file's own. The walk's stamp is checked once the
- * lock is held (`vfs_stamp_still`): a rename, a mount or a KRFFS relocation
- * while the lock was waited for, which may have moved the node or given the
- * path to another file, sends the walk again, so that the node opened is
- * the one the path names under the lock. Success keeps the lock through
+ * the mount's namespace lock, or on a type that sets `file_locked` the file's
+ * own. The walk's stamp is checked once the lock is held (`vfs_stamp_still`):
+ * a rename or a mount while the lock was waited for, which may have given the
+ * path to another file, sends the walk again, so that the node opened is the
+ * one the path names under the lock. Success keeps the lock through
  * open and publication; the caller gives it back with `vfs_node_unlock`.
  */
 static int loop_resolve(const char *path, struct vfs_ref *ref)
 {
-    const void *keeps = vfs_walk_keeps_mark();
     struct vfs_stamp st;
     int rc;
 
@@ -774,18 +744,14 @@ static int loop_resolve(const char *path, struct vfs_ref *ref)
         }
         vfs_node_unlock(ref);
         vfs_ref_release(ref);
-        vfs_walk_keeps_back(keeps);
     }
 }
 
 /**
  * Take the file the description `ofd` is open on, for an attach by
  * descriptor, as `loop_resolve` takes a path's: its mount entered, its node
- * held and locked (`vfs_node_lock`). The node is read again under the lock,
- * since a KRFFS relocation moves it and the description with it under that
- * lock (`fd_ofd_repoint`), so that the node attached is the one the
- * descriptor has, whatever its path names now or whether any does. 0,
- * -EBADF for a description of no file of a mounted type, or
+ * held and locked (`vfs_node_lock`), whatever its path names now or whether
+ * any does. 0, -EBADF for a description of no file of a mounted type, or
  * `vfs_enter_held`'s error.
  */
 static int loop_take_desc(const struct open_file *ofd, struct vfs_ref *ref)
@@ -802,7 +768,6 @@ static int loop_take_desc(const struct open_file *ofd, struct vfs_ref *ref)
     }
     ref->node = ofd->vnode;
     vfs_node_lock(ref);
-    ref->node = ofd->vnode;
     vfs_ref_hold(ref);
     return 0;
 }
@@ -816,11 +781,10 @@ static int loop_take_desc(const struct open_file *ofd, struct vfs_ref *ref)
  * the file's own pages. 0, or `-EINVAL` or `-EBUSY`, or what the sync or
  * the attribute read answered.
  *
- * Resolution and open run under the same lock, which the caller keeps
- * through publication on success, so no writer can relocate the node between
- * these steps. A shared mapping made while the sync slept is found here too: a
- * disk file's looks for a device under the lock the caller keeps, and
- * `loop_publish` looks for one of a file in memory again.
+ * Resolution and open run under the same lock, which the caller keeps through
+ * publication on success. A shared mapping made while the sync slept is found
+ * here too: a disk file's looks for a device under the lock the caller keeps,
+ * and `loop_publish` looks for one of a file in memory again.
  */
 static int loop_prepare(struct vfs_ref *ref, void *handle, struct vfs_stat *st, uint32_t *seen)
 {
@@ -1084,10 +1048,7 @@ static int loop_attach_from(int index, const char *path, const struct open_file 
 
 int loop_attach(int index, const char *path, int writable)
 {
-    int how = vfs_names_lock(), rc = loop_attach_from(index, path, NULL, writable, 0);
-
-    vfs_names_unlock(how);
-    return rc;
+    return loop_attach_from(index, path, NULL, writable, 0);
 }
 
 void loop_rename(int index, const char *path)

@@ -1895,5 +1895,5 @@ static const struct vfs_ops mqfs_ops = {
     0, /* removal_takes */
 };
 
-const struct vfs_type vfs_mqueue_type = {"mqueue", mqfs_mount,      &mqfs_ops,   0, 1, 0, 0, 1, 1,
+const struct vfs_type vfs_mqueue_type = {"mqueue", mqfs_mount,      &mqfs_ops,   1, 0, 0, 1, 1,
                                          0,        VFS_DIRECT_NONE, mqfs_option, 1, 0};

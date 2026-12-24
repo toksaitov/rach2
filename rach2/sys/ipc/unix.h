@@ -269,14 +269,6 @@ int unix_snapshot(struct unix_row **rows);
  * namespace. */
 int unix_count(void);
 
-/**
- * Whether a descriptor in flight is a KRFFS file whose description has the
- * node `node`: one in an outgoing send, on a receive queue, being closed,
- * or being installed by a receive. The scan holds the flight registry lock;
- * the descriptor holds the node as a descriptor in a table does.
- */
-int unix_inflight_holds(const void *node);
-
 /*
  * The file system's part, in syscall_fs.c. A socket bound to a path holds
  * the socket file it made, and a connect or a send to a path finds the file
@@ -285,20 +277,22 @@ int unix_inflight_holds(const void *node);
 struct vfs_ref;
 
 /**
- * Make the socket file `path` with the permission bits `mode`, and hold it
- * in `ref`; `*ino` is its inode number. EADDRINUSE when the name exists. Needs
- * no lock and may sleep.
+ * Make the socket file `path` with the permission bits `mode`, and hold it in
+ * `ref`; `*id` is a number that names the file alone on its mount for as long
+ * as somebody holds it. EADDRINUSE when the name exists. Needs no lock and may
+ * sleep.
  */
-int32_t fs_socket_bind(const char *path, uint32_t mode, struct vfs_ref *ref, uint32_t *ino);
+int32_t fs_socket_bind(const char *path, uint32_t mode, struct vfs_ref *ref, uint64_t *id);
 
 /**
  * Find the socket file `path`, which the caller must be able to write: a
  * hold on it in `ref`, which the caller releases (`fs_socket_release`) once it
- * has looked for the socket bound to it, and its inode number in `*ino`.
+ * has looked for the socket bound to it, and in `*id` the number that
+ * `fs_socket_bind` gives the file.
  * ECONNREFUSED when it is not a socket file; an error holds nothing. Needs no
  * lock and may sleep.
  */
-int32_t fs_socket_lookup(const char *path, struct vfs_ref *ref, uint32_t *ino);
+int32_t fs_socket_lookup(const char *path, struct vfs_ref *ref, uint64_t *id);
 
 /** Let go of the file `fs_socket_lookup` held; takes the big lock where the
  * file's type needs it. */

@@ -5,8 +5,8 @@
  * One check per site, because a probe that only writes a file leaves every
  * other site free to be wrong: create, write, truncate, rename within a
  * directory and across two, rename onto an existing name, unlink, unlink of a
- * file somebody still holds open (which the kernel serves through
- * `krffs_unlink_held` and not `krffs_unlink`), mkdir, rmdir, chmod and chown.
+ * file somebody still holds open (whose node goes only at the last close),
+ * mkdir, rmdir, chmod and chown.
  *
  * Two rules are checked throughout. Changing a file's contents moves its
  * modification time and its attribute-change time together; changing only its

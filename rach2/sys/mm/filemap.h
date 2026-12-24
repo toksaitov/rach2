@@ -328,11 +328,6 @@ struct vm_file *filemap_anon_shared(void);
  */
 void filemap_shmem_cut(struct shmem *sh, uint32_t first);
 
-/** Whether a mapping holds a KRFFS file with the node `node`, as a
- * descriptor in a table does: the node the file is at now, which a
- * relocation moves in the mapping's open file description. */
-int filemap_holds(const void *node);
-
 /**
  * Read `count` bytes of the file `e` is open on from `off` into the kernel
  * buffer `buf`, without moving the descriptor's offset, for a file mapping.

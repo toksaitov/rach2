@@ -864,7 +864,7 @@ int loop_backs(struct vfs_mount *mnt, void *node)
 }
 
 /* tmpfs's type, which no mount of the model has. */
-const struct vfs_type vfs_tmpfs_type = {"tmpfs", 0, 0, 0, 0};
+const struct vfs_type vfs_tmpfs_type = {"tmpfs", 0, 0, 0};
 
 /** Not reached. */
 struct shmem *tmpfs_shmem(void *node)

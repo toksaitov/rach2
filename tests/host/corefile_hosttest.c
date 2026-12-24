@@ -56,9 +56,6 @@
 #include "fs/vfs.h"
 #include "fs/krffs.h"
 #include "network/socket/socket.h"
-/* The exports of syscall_fs.c that no row calls, made static. */
-static int fs_node_is_held(const krffs_node_t *node);
-static void fs_node_moved(const krffs_node_t *from, krffs_node_t *to);
 static void fd_release_backing(fd_entry_t *e);
 static void fd_holds_release(void);
 static long sys_ftruncate(isr_params_t *params);
@@ -77,11 +74,8 @@ static long sys_writev(isr_params_t *params);
 static int canonicalize_abs(char *path);
 static int copy_path_cwd(char *pathbuf, uint32_t size, const char __user *upath, int *end);
 static int32_t resolve_named(const char *name, int walk, int dir, struct vfs_ref *ref);
-static int fd_node_check(fd_entry_t *entry);
 static int cred_privileged(void);
-static int mnt_is_root(const struct vfs_mount *mnt);
 static int32_t cred_access_ref(const struct vfs_ref *r, int want, int use_real);
-static int32_t cred_access_node(const krffs_node_t *node, int want, int use_real);
 static long sys_pivot_root(isr_params_t *params);
 static long sys_faccessat2(isr_params_t *params);
 static long sys_splice(isr_params_t *params);
@@ -183,9 +177,9 @@ static long sys_mknodat(isr_params_t *params);
 static long sys_name_to_handle_at(isr_params_t *params);
 static long sys_open_by_handle_at(isr_params_t *params);
 static int32_t fd_stat_ids(struct fd_entry *copy, uint32_t *mnt_id, uint64_t *ino);
-static int32_t fs_socket_bind(const char *path, uint32_t mode, struct vfs_ref *ref, uint32_t *ino);
+static int32_t fs_socket_bind(const char *path, uint32_t mode, struct vfs_ref *ref, uint64_t *id);
 static void fs_socket_unbind(struct vfs_ref *ref);
-static int32_t fs_socket_lookup(const char *path, struct vfs_ref *ref, uint32_t *ino);
+static int32_t fs_socket_lookup(const char *path, struct vfs_ref *ref, uint64_t *id);
 static int32_t fs_read_at(fd_entry_t *e, void *buf, uint32_t count, uint64_t off);
 #include "syscall_fs.c"
 #include "fs_caps_first.h"
@@ -239,7 +233,7 @@ static int failures;
 /* The model mounted type: its working directory, the file "core" once the
  * open has made it, and the file's bytes. */
 static const struct vfs_ops model_ops;
-static const struct vfs_type model_type = {"model", 0, &model_ops, 0, 0};
+static const struct vfs_type model_type = {"model", 0, &model_ops, 0};
 static struct vfs_mount mount;
 static int cwd_node, core_node;
 static int core_made, opens, releases, ns_depth;
@@ -451,12 +445,12 @@ struct vfs_mount *vfs_root_mount(void)
 }
 
 /* KRFFS's type, which no mount of the model has. */
-const struct vfs_type vfs_krffs_type = {"krffs", 0, &model_ops, 1, 0};
+const struct vfs_type vfs_krffs_type = {"krffs", 0, &model_ops, 0};
 /* The other types whose locks are found by node (`mnt_locks_by_node`),
  * which no mount of the model has either. */
-const struct vfs_type vfs_krffs_volume_type = {"krffs", 0, 0, 1, 0};
-const struct vfs_type vfs_vfat_type = {"vfat", 0, 0, 0, 0};
-const struct vfs_type vfs_exfat_type = {"exfat", 0, 0, 0, 0};
+const struct vfs_type vfs_krffs_volume_type = {"krffs", 0, 0, 0};
+const struct vfs_type vfs_vfat_type = {"vfat", 0, 0, 0};
+const struct vfs_type vfs_exfat_type = {"exfat", 0, 0, 0};
 
 /** Resolve "core" in the working directory: the directory, with "core" in
  * `leaf`, for a walk to the parent, and the file once the open has made it,
@@ -504,12 +498,6 @@ int vfs_resolve_entry(const char *path, int flags, struct vfs_ref *out, char *re
     return vfs_resolve_real(path, flags, out, real);
 }
 
-/** The model type takes no walk lock. */
-void vfs_walk_unlock(struct vfs_mount *mnt)
-{
-    (void)mnt;
-}
-
 /** Count a hold of the namespace lock, which no walk may start under. */
 void vfs_ns_lock(struct vfs_mount *mnt)
 {
@@ -523,14 +511,6 @@ void vfs_ns_unlock(struct vfs_mount *mnt)
     (void)mnt;
     check(ns_depth > 0, "the namespace lock is taken before it is given back");
     ns_depth--;
-}
-
-/** No row's file is a program's: 0. */
-int mm_exe_holds(const struct vfs_mount *mnt, const void *node)
-{
-    (void)mnt;
-    (void)node;
-    return 0;
 }
 
 /** No row takes a second reference; a call fails the row. */
@@ -677,9 +657,8 @@ void vfs_ref_now(struct vfs_ref *ref)
 
 /** The working directory by its pair: none here, so the caller walks its
  * path. */
-int vfs_resolve_cwd(int flags, struct vfs_ref *ref)
+int vfs_resolve_cwd(struct vfs_ref *ref)
 {
-    (void)flags;
     (void)ref;
     return 1;
 }
@@ -701,18 +680,6 @@ int walk_seen_raced(struct walk_seen *s)
 {
     (void)s;
     return 0;
-}
-
-/** The dump's calls hold the big lock already. */
-int vfs_names_lock(void)
-{
-    return VFS_NAMES_HELD;
-}
-
-/** Nothing was taken. */
-void vfs_names_unlock(int how)
-{
-    (void)how;
 }
 
 /** The attributes of the working directory, anyone's to write, and of the
@@ -1163,28 +1130,6 @@ void lock_ofd_gone(const struct open_file *ofd)
     (void)ofd;
 }
 
-/** No row's file is held by a message in flight: 0. */
-int unix_inflight_holds(const void *node)
-{
-    (void)node;
-    return 0;
-}
-
-/** No row's file is held by a mapping: 0. */
-int filemap_holds(const void *node)
-{
-    (void)node;
-    return 0;
-}
-
-/** No row binds a file of the KRFFS root. */
-int vfs_bind_holds(const void *node)
-{
-    (void)node;
-    return 0;
-}
-
-krffs_file_system_t *krffs_fs;
 /* The protections of /proc/sys/fs, at the values rach2/sys/fs/vfs.c gives
  * them, which the open of the core file meets. */
 int vfs_protected_hardlinks = 1;
@@ -1197,96 +1142,6 @@ int vfs_protected_regular = 2;
 uint32_t pid_seen(uint32_t kid)
 {
     return kid;
-}
-
-/** No node of the KRFFS root is in a row: 0. */
-uint64_t krffs_node_ino(const krffs_node_t *node)
-{
-    (void)node;
-    return 0;
-}
-
-/** Fail the row: no row reads a header of the KRFFS root. */
-int krffs_node_head(const krffs_node_t *node, krffs_node_t *out)
-{
-    (void)node;
-    (void)out;
-    check(0, "unexpected root header read");
-    return -1;
-}
-
-/** Fail the row: no row asks the type of a node of the KRFFS root. */
-int krffs_node_is_dir(const krffs_node_t *node)
-{
-    (void)node;
-    check(0, "unexpected root type read");
-    return -1;
-}
-
-/** No node of the KRFFS root is in a row: 0. */
-uint64_t krffs_ino_of(const krffs_node_t *node)
-{
-    (void)node;
-    return 0;
-}
-
-/** Fail the row: no row stores a mode on the KRFFS root. */
-int krffs_node_set_mode(krffs_node_t *node, uint16_t mode)
-{
-    (void)node;
-    (void)mode;
-    check(0, "unexpected root mode store");
-    return -1;
-}
-
-/** Fail the row: no row stores an owner on the KRFFS root. */
-int krffs_node_set_owner(krffs_node_t *node, uint32_t uid, uint32_t gid, int which)
-{
-    (void)node;
-    (void)uid;
-    (void)gid;
-    (void)which;
-    check(0, "unexpected root owner store");
-    return -1;
-}
-
-/** Fail the row: no row stores a time on the KRFFS root. */
-int krffs_node_set_time(krffs_node_t *node, uint32_t field, int64_t seconds, int64_t nanoseconds)
-{
-    (void)node;
-    (void)field;
-    (void)seconds;
-    (void)nanoseconds;
-    check(0, "unexpected root time store");
-    return -1;
-}
-
-/** The file type bits of `mode`. */
-uint32_t krffs_mode_type(uint16_t mode)
-{
-    return mode & 0170000u;
-}
-
-/** No row removes a node of the KRFFS root; a call fails the row. */
-void krffs_remove_reserved_node(krffs_file_system_t *fs, krffs_node_t *node)
-{
-    (void)fs;
-    (void)node;
-    check(0, "unexpected root node removal");
-}
-
-/** No row unlinks a node of the KRFFS root; a call fails the row. */
-int krffs_unlink_held(krffs_node_t *node)
-{
-    (void)node;
-    check(0, "unexpected root node unlink");
-    return -1;
-}
-
-/** No row halts the KRFFS root. */
-int krffs_root_halted(void)
-{
-    return 0;
 }
 
 /** Make `wq` empty. */
@@ -2045,22 +1900,6 @@ uint32_t unix_inode(const fd_entry_t *e)
     return 0;
 }
 
-/** No row resolves a path on the KRFFS root: NULL. */
-krffs_node_t *krffs_resolve(const char *path)
-{
-    (void)path;
-    return NULL;
-}
-
-/** No row asks a KRFFS node's path: -1. */
-int krffs_node_path(krffs_node_t *node, char *buf, uint32_t size)
-{
-    (void)node;
-    (void)buf;
-    (void)size;
-    return -1;
-}
-
 /** No mount table to walk: 0 slots. */
 int vfs_mount_slots(void)
 {
@@ -2221,13 +2060,6 @@ void inotify_child(struct vfs_mount *mnt, uint64_t dir_ino, const char *name, ui
     (void)name;
     (void)mask;
     (void)cookie;
-}
-
-/** No row changes a file of the boot root, whose times are not kept. */
-void krffs_stamp(krffs_node_t *node, int what)
-{
-    (void)node;
-    (void)what;
 }
 
 /** No row adds a watch: -EINVAL. */
@@ -2767,7 +2599,7 @@ int32_t nsfs_open(struct ns_common *c, uint32_t oflag)
     return -ENOENT;
 }
 const struct file_ops mq_ops = {0};
-const struct vfs_type vfs_debugfs_type = {"debugfs", 0, 0, 0, 1};
+const struct vfs_type vfs_debugfs_type = {"debugfs", 0, 0, 1};
 
 /** Fail the row: no row opens a file of debugfs. */
 int32_t debugfs_bind(void *node, fd_entry_t *e, int flags)
@@ -3075,21 +2907,14 @@ int vfs_attrs_unlocked(const struct vfs_mount *m)
 
 /** The walk of a call on attributes, which no row makes: a miss. */
 int vfs_resolve_attrs(const struct vfs_ref *start, struct walk_seen *seen, const char *path,
-                      int flags, struct vfs_ref *out, int *big)
+                      int flags, struct vfs_ref *out)
 {
     (void)start;
     (void)seen;
     (void)path;
     (void)flags;
     (void)out;
-    *big = 0;
     return VFS_CACHED_MISS;
-}
-
-/** The namespace lock such a walk may leave: none is left here. */
-void vfs_attrs_unlock(struct vfs_mount *mnt)
-{
-    (void)mnt;
 }
 
 /** vfs.c's: the type's pin of `node`; a mount is its own base here. */

@@ -1717,34 +1717,35 @@ static void attached_contents(const char *type)
     }
 }
 
-/** A tmpfs keeps the attached inode through unlink and replacement. */
-static void native_copy_names(const char *type, const char *ram)
+/** The file system of the copy keeps the attached file through an unlink of its
+ * name and a rename over it, as Linux does. */
+static void copy_names(const char *type, const char *ram)
 {
     char spare[PATH_CAP];
     int fd, rc;
 
     rc = syscall1(SYS_UNLINK, (long)ram);
     if (rc != 0) {
-        fail_with("unlinking the attached tmpfs image", rc);
+        fail_with("unlinking the attached copy", rc);
     }
     attached_contents(type);
     if (control(detach_a) != 0) {
-        fail("detaching the unlinked tmpfs image");
+        fail("detaching the unlinked copy");
     }
     copy_file(image, ram, "opening the image to copy it again", "copying the image again",
               "reading the image to copy it again");
     rc = control_on(attach_a, ram);
     if (rc != 0) {
-        fail_with("attaching the second tmpfs image", rc);
+        fail_with("attaching the second copy", rc);
     }
     fd = syscall3(SYS_OPEN, (long)join(spare, copy_dir, "spare.img"), O_WRONLY | O_CREAT | O_TRUNC,
                   0644);
     if (fd < 0 || syscall3(SYS_WRITE, fd, (long)"x", 1) != 1 || syscall1(SYS_CLOSE, fd) != 0) {
-        fail("making a file to replace the attached tmpfs image");
+        fail("making a file to replace the attached copy");
     }
     rc = syscall2(SYS_RENAME, (long)spare, (long)ram);
     if (rc != 0) {
-        fail_with("renaming over the attached tmpfs image", rc);
+        fail_with("renaming over the attached copy", rc);
     }
 }
 
@@ -1752,13 +1753,13 @@ static void native_copy_names(const char *type, const char *ram)
  * The image copied into the copy's directory, the root, which is memory and
  * has no device under it, or a tmpfs mounted on `copy=`, mounted as `type`.
  * An open that truncates the file under the device is refused while the
- * device stands on it, and on the KRFFS root an unlink of it and a rename
- * over it are refused too; a tmpfs allows those two, as Linux does.
+ * device stands on it; an unlink of it and a rename over it are not
+ * (`copy_names`).
  */
 static void copy_rows(const char *type)
 {
-    char ram[PATH_CAP], spare[PATH_CAP], path[PATH_CAP];
-    int fd, rc;
+    char ram[PATH_CAP], path[PATH_CAP];
+    int rc;
 
     if (copy_dir[0] != '\0') {
         syscall2(SYS_MKDIR, (long)copy_dir, 0755);
@@ -1777,26 +1778,7 @@ static void copy_rows(const char *type)
     if (syscall3(SYS_OPEN, (long)ram, O_WRONLY | O_TRUNC, 0) != -EBUSY) {
         fail("an attached image was truncated by an open");
     }
-    if (copy_dir[0] == '\0') {
-        if (syscall1(SYS_UNLINK, (long)ram) != -EBUSY) {
-            fail("the file under an attached device was unlinked");
-        }
-        fd = syscall3(SYS_OPEN, (long)join(spare, copy_dir, "spare.img"),
-                      O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (fd < 0) {
-            fail("making a file to rename over the attached one");
-        }
-        syscall3(SYS_WRITE, fd, (long)"x", 1);
-        syscall1(SYS_CLOSE, fd);
-        if (syscall2(SYS_RENAME, (long)spare, (long)ram) != -EBUSY) {
-            fail("the file under an attached device was renamed over");
-        }
-        if (syscall1(SYS_UNLINK, (long)spare) != 0) {
-            fail("removing the spare file");
-        }
-    } else {
-        native_copy_names(type, ram);
-    }
+    copy_names(type, ram);
     rc = mount_at((long)node_a, (long)mount_dir, (long)type, MS_RDONLY, 0);
     if (rc != 0) {
         fail_with("mounting an image that lives in memory", rc);
@@ -1828,10 +1810,8 @@ static void copy_rows(const char *type)
  * device attached read-only makes the mount over it read-only whatever the
  * mount asked for, and /proc/loop says so. The image is then copied, and a
  * loop device reads its file through the file system that has it, so where
- * the file lives does not matter. The root keeps no count on a node of its
- * own: its rule for a file somebody holds is the descriptor tables, and an
- * attachment is not one, so the copy is refused every change while the
- * device stands on it.
+ * the file lives does not matter: the copy is refused a change of its length
+ * while the device stands on it, and may lose its name.
  */
 static void type_mode(const char *type)
 {

@@ -1,7 +1,7 @@
 /**
  * statmusl: check that every stat path reports the times the file system has.
  *
- * The kernel fills a stat buffer in four places: `krffs_fill_stat64` for a
+ * The kernel fills a stat buffer in four places: `vfs_fill_stat64` for a
  * path, `fstat_fill` for a descriptor, `do_old_stat` for the narrower stat(2)
  * ABI that only i386 has, and `synth_stat` for /dev and /proc. A fault in one
  * leaves the others right, so each is reached here by a call of its own. On

@@ -87,10 +87,6 @@ int loop_detach(int index);
  * for each open on a type with a `handle_node`. */
 int loop_backs(struct vfs_mount *mnt, void *node);
 
-/** Follow a node the file system moved, for `vfs_repoint`, which owns that
- * sweep. */
-void loop_repoint(struct vfs_mount *mnt, const void *from, void *to);
-
 /**
  * Take down every loop device standing on `device`, which has gone: nothing
  * can reach its file again, so the loop device is marked `BLOCK_GONE` with

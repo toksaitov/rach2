@@ -20,12 +20,6 @@
 #include "../proc/smp.h"
 #include "../proc/tgroup.h"
 
-/* The address spaces that keep a program's file, linked by `exe_next`, and
- * the lock of the list, of its members' `exe_file` and `interp_file`, and of
- * nothing else: a fork's copy joins it without the big lock. */
-static struct mm *exe_list;
-static struct spinlock exe_lock = SPINLOCK_INIT_NAMED("exe_lock");
-
 /* The address spaces by their directory, in chains linked by `dir_next`,
  * for `mm_resident_add`, whose callers have the directory alone. `dir_lock`
  * covers the chains; it comes before a space's `rss_lock`. */
@@ -411,16 +405,6 @@ static struct mm *put_list;
 static struct spinlock put_lock = SPINLOCK_INIT_NAMED("mm_put_lock");
 static wait_queue_t put_wq;
 
-/** Keep the description `ofd` of the ELF interpreter's file for `mm`, or none
- * for NULL. */
-static void exe_interp_set(struct mm *mm, struct open_file *ofd)
-{
-    uint32_t flags = spin_lock_irqsave(&exe_lock);
-
-    mm->interp_file = ofd;
-    spin_unlock_irqrestore(&exe_lock, flags);
-}
-
 /** Let go of the files the dead space `mm` ran from, and of a victim's place
  * on the list that the choice of a victim waits for (`mem_oom_freed`). The word
  * goes to its last value in one step, as it goes to a victim's (`oom_kill`), so
@@ -432,10 +416,9 @@ static void mm_end_files(struct mm *mm)
     }
     if (mm->interp_file) {
         struct open_file *ofd = mm->interp_file;
-        struct vfs_mount *locked = fs_exe_lock(ofd);
 
-        exe_interp_set(mm, NULL);
-        fs_exe_close(ofd, locked);
+        mm->interp_file = NULL;
+        fd_ofd_unref(ofd);
     }
     mm_exe_close(mm);
 }
@@ -603,37 +586,23 @@ void mm_set_interp(struct mm *mm, const char *path)
     mm->interp = copy;
 }
 
-/** Put `mm`, which keeps the description `ofd` of its program's file from
- * now on, on the list `mm_exe_holds` reads. */
-static void exe_list_add(struct mm *mm, struct open_file *ofd)
-{
-    uint32_t flags = spin_lock_irqsave(&exe_lock);
-
-    mm->exe_file = ofd;
-    mm->exe_next = exe_list;
-    exe_list = mm;
-    spin_unlock_irqrestore(&exe_lock, flags);
-}
-
 int mm_exe_open(struct mm *mm, const struct vfs_ref *ref)
 {
     struct open_file *ofd = fs_exe_open(ref);
+    int rc;
 
     if (!ofd) {
         return -ENOMEM;
     }
-    {
-        int rc = fd_ofd_access(ofd, ref, 2);
-
-        if (rc != 0) {
-            fs_exe_close(ofd, fs_exe_lock(ofd));
-            return rc;
-        }
+    rc = fd_ofd_access(ofd, ref, 2);
+    if (rc != 0) {
+        fd_ofd_unref(ofd);
+        return rc;
     }
     if (mm->exe_file) {
-        exe_interp_set(mm, ofd);
+        mm->interp_file = ofd;
     } else {
-        exe_list_add(mm, ofd);
+        mm->exe_file = ofd;
     }
     return 0;
 }
@@ -641,45 +610,9 @@ int mm_exe_open(struct mm *mm, const struct vfs_ref *ref)
 void mm_exe_close(struct mm *mm)
 {
     struct open_file *ofd = mm->exe_file;
-    struct mm **link = &exe_list;
-    struct vfs_mount *locked;
-    uint32_t flags;
 
-    if (!ofd) {
-        return;
-    }
-    locked = fs_exe_lock(ofd);
-    flags = spin_lock_irqsave(&exe_lock);
-    while (*link && *link != mm) {
-        link = &(*link)->exe_next;
-    }
-    if (*link) {
-        *link = mm->exe_next;
-    }
     mm->exe_file = NULL;
-    mm->exe_next = NULL;
-    spin_unlock_irqrestore(&exe_lock, flags);
-    fs_exe_close(ofd, locked);
-}
-
-int mm_exe_holds(const struct vfs_mount *mnt, const void *node)
-{
-    const struct mm *m;
-    uint32_t flags;
-    int held = 0;
-
-    if (!mnt || !node) {
-        return 0;
-    }
-    flags = spin_lock_irqsave(&exe_lock);
-    for (m = exe_list; m && !held; m = m->exe_next) {
-        held = (vfs_mount_base(m->exe_file->vmnt) == vfs_mount_base(mnt) &&
-                m->exe_file->vnode == node) ||
-               (m->interp_file && vfs_mount_base(m->interp_file->vmnt) == vfs_mount_base(mnt) &&
-                m->interp_file->vnode == node);
-    }
-    spin_unlock_irqrestore(&exe_lock, flags);
-    return held;
+    fd_ofd_unref(ofd);
 }
 
 void mm_copy_info(struct mm *to, const struct mm *from)
@@ -696,7 +629,7 @@ void mm_copy_info(struct mm *to, const struct mm *from)
     }
     if (from->exe_file) {
         fd_ofd_ref(from->exe_file);
-        exe_list_add(to, from->exe_file);
+        to->exe_file = from->exe_file;
     }
     to->arg_start = from->arg_start;
     to->arg_end = from->arg_end;

@@ -42,7 +42,7 @@ build/x86_64/images/etude-image.krffs: | prepare-host-products-x86_64
 endif
 
 # These native binaries are preparation goals of host.host.scripts themselves.
-HOST_KERNEL_FIXTURES = chown krffs_open krffs_root_lock krffs_stat pagecache kstack endothers
+HOST_KERNEL_FIXTURES = chown krffs_open pagecache kstack endothers
 HOST_KERNEL_FIXTURE_INPUTS = \
     $(wildcard tests/host/fixtures/*.c tests/host/fixtures/*.h) \
     tests/host/pagecache_hosttest.c tests/host/krffs_hosttest.c \

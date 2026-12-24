@@ -106,9 +106,7 @@ static void write_background(void)
     int i;
 
     if (pc_dirty_level() > 0) {
-        bkl_enter();
         (void)pc_write_background();
-        bkl_exit();
     }
     for (i = 0; i < reading_count && bcache_dirty_level() > 0; i++) {
         vfs_writeback_all(0, readings[(reading_first + i) % READINGS].marks);
@@ -170,8 +168,7 @@ static void mapped_pass(void)
  * The thread runs without the big lock, as the calls that write and sync a
  * file do. Each walk keeps what it reaches by a hold of its own: a
  * mount by its count of visits, a file's shared pages by their record's, a
- * buffer by the cache's locks. The disk page cache, which only a KRFFS root on
- * a disk has behind it, is given the big lock for its part.
+ * buffer or a page of the disk page cache by the cache's locks.
  */
 static void flusher_main(void)
 {
@@ -200,9 +197,7 @@ static void flusher_main(void)
                 last_pages = now;
                 mapped_pass();
                 if (pc_backed()) {
-                    bkl_enter();
                     (void)pc_sync();
-                    bkl_exit();
                 }
             }
             if (period == 0) {

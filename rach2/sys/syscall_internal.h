@@ -36,24 +36,6 @@ void fd_release_backing(fd_entry_t *e);
 void fd_end(fd_table_t *table, int fd, fd_entry_t *e);
 
 /**
- * Take the lock the release of `e`, a descriptor or a copy of one, needs when
- * the release may free a node of the KRFFS root that lost its name: the root's
- * namespace lock, for a file of the root, or for an end of a FIFO of the root
- * or the reservation of an open of one. Returns the mount locked, which the
- * caller unlocks (`vfs_ns_unlock`) once the release is done, or NULL, with
- * nothing taken, for any other descriptor.
- *
- * May sleep; no caller holds the namespace lock of another mount or the lock of
- * a description on a mount.
- */
-struct vfs_mount *fd_release_lock(const fd_entry_t *e);
-
-/** Whether `e` may be the last holder of a node of the KRFFS root that lost
- * its name: it is open on a file of that root, or is an end or a reservation
- * of a FIFO there. It takes no lock. */
-int fd_orphanable(const fd_entry_t *e);
-
-/**
  * At the end of a system call: let go of the descriptors the call held in its
  * shared table, and release those another sharer closed meanwhile that no other
  * call holds, and the entries another sharer's dup2 replaced that no other call
@@ -360,8 +342,7 @@ int canonicalize_named(char *path, int *end);
  * directory by its end when `dir` is not 0 (`path_names_dir`): such a path
  * follows a final symbolic link whatever `walk` says, and must reach a
  * directory, as Linux's walk requires, or the call is -ENOTDIR, with nothing
- * held and no lock kept. Returns 0 with `ref` held, and the final mount locked
- * under VFS_WALK_LOCK, or a negative errno.
+ * held. Returns 0 with `ref` held, or a negative errno.
  */
 int32_t resolve_named(const char *name, int walk, int dir, struct vfs_ref *ref);
 
@@ -420,14 +401,10 @@ int32_t mount_open_root(struct vfs_mount *m, int flags);
 
 /**
  * The file the /proc/PID/fd/N link `vp` reaches, for execve to run, into
- * `ref`, which is left as a walk with VFS_WALK_LOCK leaves the node it ends
- * on: the mount entered and, for a type that sets `ns_serialised`, locked,
+ * `ref`, which is left as a walk leaves the node it ends on: the mount entered
  * and the node held. A descriptor opened with O_PATH reaches its file, and so
- * does one whose file has lost its name, as on Linux. The description is held
- * across the wait for the lock, since another thread may close the
- * descriptor meanwhile, and the node is read from it under the lock, where a
- * relocation of the KRFFS root moves it; `*held` is that description, which
- * the caller puts with `fd_ofd_unref` once the mount is unlocked. Another
+ * does one whose file has lost its name, as on Linux. `*held` is its
+ * description, which the caller puts with `fd_ofd_unref`. Another
  * process's descriptor needs a privileged caller or one with its effective
  * user ID. A descriptor of anything but a file or a directory, such as a
  * pipe, a socket or a node of /dev or /proc, is -EACCES, which is what Linux
@@ -435,13 +412,6 @@ int32_t mount_open_root(struct vfs_mount *m, int flags);
  * process or descriptor or a mount being unmounted, or -EACCES.
  */
 int32_t proc_fd_file(const struct vpath *vp, struct vfs_ref *ref, struct open_file **held);
-
-/**
- * Check, before an operation on it, that the KRFFS root node the descriptor
- * `entry` has is still a file the descriptor may use: 0, -EBADF, or -EIO
- * when its header cannot be read.
- */
-int fd_node_check(fd_entry_t *entry);
 
 /** Non-zero when the caller has appropriate privilege (`proc_privileged`). */
 int cred_privileged(void);
@@ -461,23 +431,11 @@ int proc_nice_allowed(const process_t *p, int32_t nice);
 #define CRED_X 1
 
 /**
- * Whether `mnt` is the KRFFS root, whose nodes take the paths of the system
- * call layer written for KRFFS; an ext2 root is entry zero of the mount table
- * as well and goes the way of every other type.
- */
-int mnt_is_root(const struct vfs_mount *mnt);
-
-/** The current KRFFS boot-root file node held by `e`, including through a
- * bind mount, or NULL for another descriptor. A copied entry's node may be
- * stale after relocation; its shared description has the current node. */
-krffs_node_t *fd_root_node(const fd_entry_t *e);
-
-/**
  * The permission check of the `want` bits over the node `r` of any type, from
  * the attributes its file system reports, by the real ids when `use_real` is
- * set: the nine-bit rule of `cred_access_bits`, as `cred_access_node` applies
- * it, with its execute rule for anything but a directory, which needs an
- * execute bit somewhere even for root. A write of an immutable file is -EPERM
+ * set: the nine-bit rule of `cred_access_bits`, with the execute rule for
+ * anything but a directory, which needs an execute bit somewhere even for
+ * root. A write of an immutable file is -EPERM
  * for every caller, root too, as Linux's inode_permission answers. Returns 0,
  * -EACCES, -EPERM, or the error of reading the attributes.
  */
@@ -487,15 +445,6 @@ int32_t cred_access_ref(const struct vfs_ref *r, int want, int use_real);
  * caller that goes on with them, as an exec does with the set-id bits. */
 int32_t cred_access_attrs(const struct vfs_ref *r, const struct vfs_stat *st, int want,
                           int use_real);
-
-/**
- * The permission check of the `want` bits over the KRFFS root node `node`, by
- * the real ids when `use_real` is set (`cred_access_bits`): 0, or -EACCES. The
- * root directory reads as 0755, the fixed identity stat reports (its stored
- * mode has the dirty-mount flag). Executing a file that is not a directory
- * needs an execute bit somewhere, even for root.
- */
-int32_t cred_access_node(const krffs_node_t *node, int want, int use_real);
 
 long sys_mount(isr_params_t *params);
 
@@ -722,8 +671,8 @@ struct user_statfs;
  * has refused a NULL for either. The path must name something, so a path that
  * names nothing is the walk's error, -ENOENT among them, and one that names a
  * directory by its end must reach one (`resolve_named`). A node of /dev, /proc
- * or /sys answers with its mount's magic, a node of a mounted volume with the
- * volume's own statfs, and a node of the KRFFS boot root with KRFFS's.
+ * or /sys answers with its mount's magic, and a node of a mounted volume or of
+ * the first root with its type's own statfs.
  */
 long ksys_statfs(const char __user *upath, struct user_statfs __user *out);
 
@@ -733,8 +682,8 @@ long ksys_statfs(const char __user *upath, struct user_statfs __user *out);
  * descriptor that is not open. The caller has refused a NULL `out`.
  *
  * The descriptor's kind decides which file system answers. A file, a
- * directory or a FIFO of a mounted volume answers with the volume's own
- * statfs, and one of the KRFFS boot root with KRFFS's. A /proc file answers
+ * directory or a FIFO of a mounted volume or of the first root answers with its
+ * type's own statfs. A /proc file answers
  * proc's, or sysfs's for a /sys file; a synthetic directory, and an O_PATH
  * descriptor on a synthetic leaf, answer with the magic of the mount the
  * node is in (`statfs_magic_for_kind`), as statfs of its path does. A
