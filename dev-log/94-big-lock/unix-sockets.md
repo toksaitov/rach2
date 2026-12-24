@@ -170,7 +170,7 @@ The first cannot stop a program that waits as `dbus-broker` does, since SIOCOUTQ
 * A sender with more than a quarter of its buffer on queues is not told. Without that rule one that filled a queue itself had each refusal for an edge, and would have sent again and again until the queue drained.
 * A thread asleep in a receive on the sender's socket sleeps on.
 
-[dgedge.c](unix-sockets/dgedge.c) asks 24 questions about it, twelve of a connected sender and twelve of one by name. The fourteenth differs from Linux 6.18 in eleven of them. The repair differs in one, on x86-64, on i686 and in the lock checker's kernel, which had no report: a connected sender that filled the queue is told at the first receive, where Linux waits until a quarter is left.
+[dgedge.c](unix-sockets/dgedge.c) asks 26 questions about it, thirteen of a connected sender and thirteen of one by name. The fourteenth differs from Linux 6.18 in twelve of them. The repair differs in one, on x86-64, on i686 and in the lock checker's kernel, which had no report: a connected sender that filled the queue is told at the first receive, where Linux waits until a quarter is left.
 
 A datagram and its receive beside 1000 idle sockets take 0.54 us before and 0.53 after, without the idle ones 0.44 and 0.42: the medians of four rounds of [unixpairs.c](unix-sockets/unixpairs.c), the two kernels in turn, on a busy host.
 
