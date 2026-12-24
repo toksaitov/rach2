@@ -424,10 +424,10 @@ Cross-processor records may appear out of timestamp order.
 Mode 0644.
 The parts of the timer tick, a Rach2 file: for each part, the ticks that
 ran it, summed over the processors, their time in time-stamp counter cycles
-and in microseconds, the longest in microseconds, and those of them that ran
-it under the big lock.
+and in microseconds, and the longest in microseconds.
+None of them takes the big lock.
 The first line is
-.Ql part calls cycles us max_us held ,
+.Ql part calls cycles us max_us ,
 and a line follows for each part, in the order the tick runs them:
 .Ql clock ,
 .Ql account ,
@@ -439,7 +439,6 @@ and a line follows for each part, in the order the tick runs them:
 .Ql vkms ,
 .Ql vblank ,
 .Ql usb ,
-.Ql lock ,
 .Ql load ,
 .Ql netdev ,
 .Ql netconsole ,
@@ -449,12 +448,10 @@ and a line follows for each part, in the order the tick runs them:
 .Ql ip6 ,
 .Ql netlink ,
 .Ql ip_loop ,
-.Ql input ,
 .Ql platform ,
 .Ql console ,
 .Ql klog ,
 .Ql rearm ,
-.Ql nested ,
 .Ql interrupt ,
 .Ql stale ,
 .Ql enter ,
@@ -467,7 +464,6 @@ and a line follows for each part, in the order the tick runs them:
 and
 .Ql queue .
 .Pp
-The first ten run without the big lock:
 .Ql clock
 is the count of the tick and the clock's pass, which the boot processor's
 tick makes, or another processor's when the boot processor's is late,
@@ -494,57 +490,27 @@ are timers' runs: of the sound, of the i915's release of forcewake, of the
 virtual display and of the CRTCs without a vblank interrupt.
 Each runs on the processor that started it, only while something waits
 for it.
-.Ql lock
-is the tick's take of the big lock, its try and any wait, counted only on
-a tick that took the lock; a try that failed is counted in no row.
-Only the boot processor's tick tries, while log records kept for a holder
-of the lock wait, and it waits at its fourth failed try in a row.
-The rows after it are the tick's part under the lock and the kernel's
-services, of which
-.Ql held
-tells the calls that ran under it:
 .Ql load ,
 the timers of the load average, of the samples of the pressure and of the
-watch over free memory, on whatever processor each runs, without the lock;
+watch over free memory, on whatever processor each runs;
 .Ql platform ,
 the ATA drives' waits, by the boot processor's tick while a transfer is under
-way, and the timers of the watchdog and of a touchpad, all without the lock,
-and that of the PS/2 keyboard's commands, with it; the kernel's other
-services, from
+way, and the timers of the watchdog, of a touchpad and of the PS/2 keyboard's
+commands; the kernel's other services, from
 .Ql netdev
 to
 .Ql console ,
-by a timer of each, of which those of the network but
-.Ql netconsole ,
-and the wireless card's, run without the lock; and
+by a timer of each;
 .Ql klog ,
-the log records kept for a holder of the lock; and
+the log records kept where they were made, on every tick that finds some; and
 .Ql rearm ,
 the boot processor's question to the services without a timer of their own
-when they are next due, at each idle entry and after each of their passes,
-without the lock.
+when they are next due, at each idle entry and after each of their passes.
 A service runs only while something waits for it, and
 .Ql netdev
 and
 .Ql ath9k
 ten times a second while interrupts announce all their devices do.
-.Ql nested
-counts the ticks and timers whose locked part ran inside a hold that the
-code they interrupted already had, with that part's time, which the other
-rows count too and which is the interrupted hold's, not the tick's.
-So the rows from
-.Ql load
-to
-.Ql klog
-whose calls are all
-.Ql held ,
-less
-.Ql nested ,
-sum to about the hold that
-.Pa bkl/calls
-charges to vector 32, from the take to the give-back; the wait that
-.Ql lock
-counts is not in it.
 .Pp
 The last ten rows count each interrupt of the local timer, on every
 processor, and their time lies partly in the rows above:

@@ -5,7 +5,8 @@
  * A key or a mouse move only records the tick it came at and asks for an
  * unblank, since it arrives in an interrupt handler and repainting the
  * screen takes milliseconds; a timer does the blank and the unblank, under
- * the console's lock, as a byte written to the screen is.
+ * the console's lock, as a byte written to the screen is. No part of it takes
+ * the big lock.
  */
 
 #include "blank.h"
@@ -18,6 +19,7 @@
 #include "../drm/drm_blank.h"
 #include "../kio.h"
 #include "../klog.h"
+#include "../lib/spinlock.h"
 #include "../proc/sched.h"
 #include "../proc/smp.h"
 #include "../timer.h"
@@ -36,7 +38,8 @@
  * `console_unblank_now` may unblank it, and whether the blank painted the
  * screen black, which it does not over a program's picture on /fb; whether
  * a poke or the escape asked for an unblank, and the cause it gives; and
- * the blanks and unblanks since boot. */
+ * the blanks and unblanks since boot. A blank and an unblank change them
+ * under the console's lock. */
 static volatile unsigned int blank_secs = 600;
 static volatile uint32_t last_poke;
 static volatile int blanked;
@@ -47,12 +50,19 @@ static const char *volatile unblank_why = "by a key or a mouse move";
 static unsigned int nblanks;
 static unsigned int nunblanks;
 
+/* Held while the backlights and the display are given the state the console
+ * has, which is read under it: of a blank and an unblank at once, the last to
+ * come here gives them the newest. The backlights' lock and that of the wait
+ * queue of the console's DRM client are taken under it, and neither is under
+ * the console's lock, which a record made under a driver's lock takes. */
+static struct spinlock dark_lock = SPINLOCK_INIT_NAMED("blank_lock");
+
 static void blank_run(void);
 
 /* The end of the countdown, or an unblank asked for. A poke of a screen that
  * is not blank starts nothing: the timer runs at the time the countdown had,
  * and waits for what the pokes since have added. */
-static struct bkl_timer blank_timer = BKL_TIMER_INIT(blank_run, BKL_TICK_CONSOLE);
+static struct bkl_timer blank_timer = OWN_TIMER_INIT(blank_run, BKL_TICK_CONSOLE);
 
 /** The tick is stored before `blanked` is read, with a full barrier between, as
  * `blank_run` stores `blanked` before it reads the tick again: a poke on
@@ -84,6 +94,23 @@ static void blank_count(void)
     console_unlock(flags);
 }
 
+/** Turn every backlight and the console's display off while the console is
+ * blank, and on while it is not. Called after each change of `blanked`, with
+ * the console's lock given back. */
+static void darken(void)
+{
+    uint32_t flags = spin_lock_irqsave(&dark_lock);
+
+    if (blanked) {
+        backlight_console_blank(1);
+        drm_client_blank(1);
+    } else {
+        drm_client_blank(0);
+        backlight_console_blank(0);
+    }
+    spin_unlock_irqrestore(&dark_lock, flags);
+}
+
 /**
  * Blank the console, forced or not, and record it with `why`: the screen
  * painted black, every backlight off and the console's display off
@@ -103,7 +130,8 @@ static void blank_count(void)
 static void do_blank(int force, const char *why)
 {
     uint32_t flags = console_lock();
-    int did = 0, dark = 1;
+    unsigned int count = 0;
+    int dark = 1;
 
     if (!blanked && fb_is_held()) {
         last_poke = (uint32_t)kernel_ticks;
@@ -115,7 +143,7 @@ static void do_blank(int force, const char *why)
         }
         if (dark) {
             blanked = 1;
-            did = 1;
+            count = ++nblanks;
         } else {
             last_poke = (uint32_t)kernel_ticks;
         }
@@ -127,11 +155,9 @@ static void do_blank(int force, const char *why)
     if (!dark) {
         klog(KLOG_DEBUG, "console", "blank: refused: nothing darkens the picture on /fb");
     }
-    if (did) {
-        backlight_console_blank(1);
-        drm_client_blank(1);
-        nblanks++;
-        klog(KLOG_INFO, "console", "blanked: %u, %s", nblanks, why);
+    if (count != 0) {
+        darken();
+        klog(KLOG_INFO, "console", "blanked: %u, %s", count, why);
     }
 }
 
@@ -140,7 +166,7 @@ static void do_blank(int force, const char *why)
 static void do_unblank(const char *why)
 {
     uint32_t flags = console_lock();
-    int did = 0;
+    unsigned int count = 0;
 
     unblank_asked = 0;
     if (blanked) {
@@ -150,14 +176,12 @@ static void do_unblank(const char *why)
         blanked = 0;
         forced = 0;
         painted = 0;
-        did = 1;
+        count = ++nunblanks;
     }
     console_unlock(flags);
-    if (did) {
-        drm_client_blank(0);
-        backlight_console_blank(0);
-        nunblanks++;
-        klog(KLOG_INFO, "console", "unblanked: %u, %s", nunblanks, why);
+    if (count != 0) {
+        darken();
+        klog(KLOG_INFO, "console", "unblanked: %u, %s", count, why);
     }
 }
 

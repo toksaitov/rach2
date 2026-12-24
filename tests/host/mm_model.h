@@ -818,12 +818,6 @@ void bkl_timer_in(struct bkl_timer *t, uint32_t ticks)
 }
 
 /** Nothing: no timer of the test's runs. */
-void bkl_timer_event(struct hrtimer *timer)
-{
-    (void)timer;
-}
-
-/** Nothing, as `bkl_timer_event`. */
 void own_timer_event(struct hrtimer *timer)
 {
     (void)timer;
