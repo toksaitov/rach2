@@ -126,9 +126,9 @@ arm()
 grep -Eq '(^| )rach2.slot=candidate( |$)' /proc/cmdline
 [ -c /dev/bootpart ]
 if grep -q ' /data ' /proc/mounts; then
-    grep -q '^/dev/disk0p6 /data ext2 ' /proc/mounts
+    grep -q '^/dev/disk0p6 /data ext[234] ' /proc/mounts
 else
-    mount -t ext2 /dev/disk0p6 /data
+    mount -t ext4,ext3,ext2 /dev/disk0p6 /data
     data_mounted=1
 fi
 mkdir -p /data/trial

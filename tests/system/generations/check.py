@@ -72,7 +72,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # The files that a disk is made from or by, beside its generation, and the
 # file of a prepared directory, written last, that says what it holds.
 INPUTS = (BASE_DISK, NIX_INIT, E2FSCK, E2FSCK_CONF, os.path.join(REPO, "nix/boot/stage.sh"),
-          os.path.join(REPO, "nix/boot/mkroot.sh"), os.path.abspath(__file__))
+          os.path.join(REPO, "nix/boot/mkroot.sh"),
+          os.path.join(REPO, "tools/image/extprofile.sh"), os.path.abspath(__file__))
 RECORD = "generations.json"
 
 # Seconds without a byte on the console after which a machine counts as

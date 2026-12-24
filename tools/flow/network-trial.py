@@ -84,7 +84,7 @@ with tempfile.TemporaryDirectory(prefix="network-trial-", dir="/run") as work:
     if mount is None and os.path.exists("/dev/disk0p3"):
         mount = str(root / "gnu")
         os.mkdir(mount)
-        subprocess.run(["mount", "-t", "ext2", "-o", "ro,nosuid,nodev",
+        subprocess.run(["mount", "-t", "ext4,ext3,ext2", "-o", "ro,nosuid,nodev",
                         "/dev/disk0p3", mount], check=True)
         own_mount = True
     try:
