@@ -73,6 +73,8 @@ C_SRC_SHARED = kernel.c \
     sys/block/lagctl.c \
     sys/fs/bcache.c \
     sys/fs/writeback.c \
+    sys/fs/crc32c.c \
+    sys/fs/jbd2_recover.c \
     sys/fs/jbd2_tx.c \
     sys/fs/jbd2_revoke.c \
     sys/fs/jbd2_commit.c \
