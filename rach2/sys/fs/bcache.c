@@ -1367,11 +1367,13 @@ static void turn_end(struct buffer_wait *turn)
     }
     turn->buf = 0;
     flags = cache_lock();
-    for (before = b->turns; before->next != turn; before = before->next) {
+    for (before = turn; before->next != turn; before = before->next) {
     }
     before->next = turn->next;
-    if (b->turns == turn) {
-        b->turns = before == turn ? 0 : before;
+    if (before == turn) {
+        b->turns = 0;
+    } else if (b->turns == turn) {
+        b->turns = before;
     }
     b->waiters--;
     if (b->holder == -1) {
