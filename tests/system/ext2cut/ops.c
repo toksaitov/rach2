@@ -1388,15 +1388,14 @@ static void remount(unsigned long flags)
 
 /**
  * The end of the load under `cut.coda`, by the first process once the others
- * have ended, for the frees ext2 keeps (ext2.Readme.md): a hundred files
- * added as Nix adds them, more than the 64 frees a mount keeps; a remount
- * read-only and back, and a hundred more; the volume filled to leave a few
- * kept frees above ext2's room, forty files, and then filled to ENOSPC,
- * which must make the kept frees and take their blocks, and the ballast cut
- * back; and under `cut.trap`, thirty files, a failed read of the inode table
- * block of /trap, which the host fails once and which stops the mount with
- * frees kept, a sync of the stopped mount, a remount writable, and thirty
- * files more.
+ * have ended, for the frees ext2 keeps (ext2.Readme.md): a hundred files added
+ * as Nix adds them; a remount read-only and back, and a hundred more; the
+ * volume filled to leave a few kept frees above ext2's room, forty files, and
+ * then filled to ENOSPC, which must make the kept frees and take their blocks,
+ * and the ballast cut back; and under `cut.trap`, thirty files, a failed read
+ * of the inode table block of /trap, which the host fails once and which stops
+ * the mount with frees kept, a sync of the stopped mount, a remount writable,
+ * and thirty files more.
  */
 static void coda(long seed)
 {
@@ -1440,13 +1439,13 @@ static void coda(long seed)
     rounds(30);
 }
 
-/* The ways cut.load=truncs has ext2 make the frees it keeps, a phase each
- * (ext2.Readme.md): a sync; an fsync of the cut files alone, or of the new
- * ones alone; the writeback, every 50 ms; a list of more frees than the 64 a
- * mount keeps; and ENOSPC. */
-enum { BY_SYNC, BY_FSYNC_CUT, BY_FSYNC_NEW, BY_WRITEBACK, BY_FULL, BY_ENOSPC, PHASES };
+/* The ways cut.load=truncs has ext2 make its frees, a phase each
+ * (ext2.Readme.md): those it keeps by a sync, by an fsync of the cut files
+ * alone, or of the new ones alone, by the writeback, every 50 ms; each at
+ * once, with too few blocks free to keep any; and by ENOSPC. */
+enum { BY_SYNC, BY_FSYNC_CUT, BY_FSYNC_NEW, BY_WRITEBACK, BY_ONCE, BY_ENOSPC, PHASES };
 static const char *const PHASE[PHASES] = {"sync",      "fsync-cut", "fsync-new",
-                                          "writeback", "full",      "enospc"};
+                                          "writeback", "at-once",   "enospc"};
 /* The processes of cut.load=truncs that cut files, and those beside them
  * that make directories and files; the files a cutter holds at once, and
  * the pairs of a directory and its file a maker holds. */
@@ -1540,25 +1539,25 @@ static void cut_file(int k, int phase)
  * blocks made in its area and synced, each then cut to nothing or removed,
  * HOLD at a time, so that ext2 keeps their frees while the makers beside it
  * take blocks of the same group; at the end the empty files removed. In
- * BY_FULL the files are of a block or two, three times as many, all cut in
- * a row past the room of the list; in BY_ENOSPC they are all made and then
- * all cut, and the frees left kept for the fill that follows.
+ * BY_ONCE the files are of a block or two, twice as many, all cut in a row;
+ * in BY_ENOSPC they are all made and then all cut, and the frees left kept
+ * for the fill that follows.
  */
 static void cutter(int phase, long n)
 {
     int live[MAXOBJ], holding = 0, i, k;
     char p[192];
 
-    if (phase == BY_FULL)
-        n *= 3;
+    if (phase == BY_ONCE)
+        n *= 2;
     for (i = 0; i < n; i++) {
         k = fresh();
         if (k < 0)
             break;
-        if (!make_blocks(k, phase == BY_FULL ? 1 + pick(2) : 1 + pick(CUT_MOST)))
+        if (!make_blocks(k, phase == BY_ONCE ? 1 + pick(2) : 1 + pick(CUT_MOST)))
             continue;
         live[holding++] = k;
-        if (holding > HOLD && phase != BY_FULL && phase != BY_ENOSPC) {
+        if (holding > HOLD && phase != BY_ONCE && phase != BY_ENOSPC) {
             cut_file(live[0], phase);
             memmove(live, live + 1, --holding * sizeof(live[0]));
         }
@@ -1694,15 +1693,16 @@ static void sysctl_get(const char *p, char *buf, size_t size)
 
 /**
  * The load of cut.load=truncs: files of 1 to 64 blocks, synced, then cut to
- * nothing or removed by CUTTERS processes while MAKERS make directories with
- * a file in each in the same block group, on a volume of one group filled
- * until `cut.room=` blocks are free past the reserved ones and the 256 below
- * which ext2 keeps no free, so that the frees it keeps meet allocations
- * soon after they are made. Each process makes `cut.files=` files, or twice
- * as many pairs, a phase for each way the frees are made (PHASE). In
- * BY_ENOSPC the cutters run first and leave their frees kept, then a filler
- * writes the ballast to ENOSPC, which makes them and takes their blocks,
- * while the makers run; then the ballast is cut back.
+ * nothing or removed by CUTTERS processes while MAKERS make directories with a
+ * file in each in the same block group, on a volume of one group filled until
+ * `cut.room=` blocks are free past the reserved ones and the 256 below which
+ * ext2 keeps no free, so that the frees it keeps meet allocations soon after
+ * they are made. Each process makes `cut.files=` files, or twice as many
+ * pairs, a phase for each way the frees are made (PHASE). In BY_ONCE the
+ * ballast grows first until ext2 keeps no free; in BY_ENOSPC the cutters run
+ * first and leave their frees kept, then a filler writes the ballast to
+ * ENOSPC, which makes them and takes their blocks, while the makers run; after
+ * both the ballast is cut back.
  */
 void truncs_load(void)
 {
@@ -1731,10 +1731,12 @@ void truncs_load(void)
                 sysctl_get(flusher[i], was[i], sizeof(was[i]));
                 sysctl(flusher[i], "5");
             }
+        require(stat(VOLUME "/ballast", &st) == 0, "stat the ballast");
+        if (phase == BY_ONCE)
+            fill_to(LATE_ROOM);
         if (phase != BY_ENOSPC) {
             team(seed, phase, 0, procs, n);
         } else {
-            require(stat(VOLUME "/ballast", &st) == 0, "stat the ballast");
             team(seed, phase, 0, CUTTERS, n / 6 + 1);
             pid = fork();
             require(pid >= 0, "fork");
@@ -1746,8 +1748,9 @@ void truncs_load(void)
             require(waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
                         WEXITSTATUS(status) == 0,
                     "the fill");
-            require(truncate(VOLUME "/ballast", st.st_size) == 0, "cut the ballast back");
         }
+        if (phase == BY_ONCE || phase == BY_ENOSPC)
+            require(truncate(VOLUME "/ballast", st.st_size) == 0, "cut the ballast back");
         if (phase == BY_WRITEBACK)
             for (i = 0; i < 2; i++)
                 sysctl(flusher[i], was[i]);

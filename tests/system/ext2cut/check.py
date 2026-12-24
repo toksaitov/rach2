@@ -87,8 +87,9 @@ processes of ops.c make files of 1 to 64 blocks, sync them, and cut each to
 nothing or remove it, while two more make directories with a file in each,
 on a volume of one group filled to 400 blocks above the 256 below which ext2
 keeps no free, so that the frees it keeps meet new owners: in a phase for
-each way the kept frees are made, a sync, an fsync of the cut files alone or
-of the new ones alone, the writeback, a list past its room and ENOSPC. The
+each way the frees are made, a sync, an fsync of the cut files alone or of
+the new ones alone, the writeback, at once with no room to keep one, and
+ENOSPC. The
 case `renames` has one process rename files in one block of a directory, to
 a free name, over another file, there and back, and by an editor's save, each
 for an old name the device has and for one it never had, with and without an

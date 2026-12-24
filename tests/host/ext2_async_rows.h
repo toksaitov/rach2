@@ -151,15 +151,15 @@ static void async_create_row(void)
 }
 
 /**
- * Mount a fresh volume for a flush row so that it writes back, on a
- * write-through disk that answers writes from its volatile cache (a virtio
+ * Mount a fresh volume of `mib` MiB for a flush row so that it writes back, on
+ * a write-through disk that answers writes from its volatile cache (a virtio
  * disk under QEMU's cache=writeback), with room in the cache below the dirty
  * limit for all the row dirties, and sync it. 1, or 0 with the row failed
  * and nothing mounted; `flush_row_end` follows either.
  */
-static int flush_row_mount(void)
+static int flush_row_volume(int mib)
 {
-    wbytes = build_image(wimg, 4096, 128, PROFILE, 16, "tree");
+    wbytes = build_image(wimg, 4096, 128, PROFILE, mib, "tree");
     use_image(wimg, wbytes);
     stop_after = -1;
     bcache_set_limit(16384);
@@ -172,6 +172,12 @@ static int flush_row_mount(void)
     }
     check(OPS->sync(&mnt) == 0, "a flush row's volume syncs after its mount");
     return 1;
+}
+
+/** `flush_row_volume` of 16 MiB. */
+static int flush_row_mount(void)
+{
+    return flush_row_volume(16);
 }
 
 /** End a flush row: unmount its volume, which must be clean, and give the
@@ -560,6 +566,54 @@ static void async_late_inodes_row(void)
 static int late_order(int which)
 {
     return bcache_order(&dev, ext2_le32(ext2_em_of(&mnt)->gd + which));
+}
+
+/* The empty files `async_late_full_row` removes, more than a mount keeps the
+ * inodes of. */
+#define ASYNC_MANY 4100
+
+/**
+ * A free that finds the list of kept inodes full makes the kept ones at once,
+ * `after`, and is kept itself: ASYNC_MANY empty files made and synced in a
+ * larger volume and then removed leave fewer kept than the list holds, and
+ * statfs's count of free inodes where it was before them.
+ */
+static void async_late_full_row(void)
+{
+    const uint32_t room = EXT2_LATE - EXT2_GROUP_LOCKS;
+    struct vfs_statfs st;
+    uint64_t before = 0;
+    char name[40];
+    void *f;
+    int i, rc;
+
+    if (flush_row_volume(64)) {
+        rc = OPS->mkdir(&mnt, mnt.root, "late", 0755);
+        late_dir = rc == 0 ? walk("/late", &rc) : 0;
+        rc = late_dir && OPS->statfs(&mnt, &st) == 0 ? rc : -EIO;
+        before = st.ffree;
+        for (i = 0; rc == 0 && i < ASYNC_MANY; i++) {
+            snprintf(name, sizeof name, "m%d", i);
+            f = make_file(late_dir, name, &rc);
+            if (f) {
+                OPS->put(&mnt, f);
+            }
+        }
+        check(rc == 0 && OPS->sync(&mnt) == 0, "4100 empty files are made and synced");
+        for (i = 0; rc == 0 && i < ASYNC_MANY; i++) {
+            snprintf(name, sizeof name, "m%d", i);
+            rc = OPS->unlink(&mnt, late_dir, name);
+        }
+        check(rc == 0 && ext2_em_of(&mnt)->late_inodes.count == ASYNC_MANY - room &&
+                  OPS->statfs(&mnt, &st) == 0 && st.ffree == before,
+              "and removed, where the free past the list's room makes the kept ones");
+        check(late_order(4) == BCACHE_ORDER_AFTER, "`after` the inodes stored freed");
+        if (late_dir) {
+            OPS->put(&mnt, late_dir);
+            late_dir = 0;
+        }
+    }
+    flush_row_end();
 }
 
 /**
@@ -1256,6 +1310,7 @@ static void async_flush_rows(void)
     async_late_space_row();
     async_late_inodes_row();
     async_late_settled_row();
+    async_late_full_row();
     async_late_remount_row();
     async_late_gate_row(0);
     async_late_gate_row(1);
