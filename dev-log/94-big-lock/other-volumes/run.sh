@@ -5,7 +5,9 @@
 # complaints. The guest has a FAT, an exFAT and an ext2 disk, and a FAT and an
 # exFAT USB stick that take SLOW ms for a request, 200 without it. With LOG the
 # first two disks' requests are written to $W/r/NAME/*.requests, and the volumes
-# are checked at the end. TREE is a built tree, for its musl and KRFFS tools.
+# are checked at the end. With ROOT=ext2 the guest starts from an ext2 disk, the
+# last before the sticks, and not from a KRFFS image in memory, whose nodes move
+# under the big lock. TREE is a built tree, for its musl and KRFFS tools.
 S=$(cd "$(dirname "$0")" && pwd)
 W=${W:-/tmp/other-volumes}
 T=${TREE:-$(git -C "$S" rev-parse --show-toplevel)}
@@ -33,6 +35,15 @@ one_prog() {
     $2 "$3" -static -nostdlib -nostartfiles -O2 -Wall -isystem "$4/include" -I "$S" -o "$o" \
         "$4/lib/crt1.o" "$4/lib/crti.o" "$S/$prog.c" "$4/lib/libc.a" \
         $($2 "$3" -print-libgcc-file-name) "$4/lib/crtn.o" || return 1
+    if [ -n "$ROOT" ]; then
+        rm -rf "$o.root"
+        mkdir -p "$o.root/sbin" "$o.root/dev" "$o.root/proc" "$o.root/sys" "$o.root/tmp"
+        cp "$o" "$o.root/sbin/init"
+        rm -f "$o.part"
+        mke2fs -q -t ext2 -b 4096 -E root_owner=0:0 -d "$o.root" "$o.part" 48M || return 1
+        rm -rf "$o.root"
+        return
+    fi
     printf 'dir 0755 /sbin\ndir 0755 /tmp\nfile 0755 /sbin/init %s\n' "$o" > "$o.list"
     dd if=/dev/zero of="$o.krffs" bs=1M count=8 status=none
     "$T/build/krffs/mkfs.krffs" "$o.krffs" > /dev/null &&
@@ -61,9 +72,19 @@ run() {
             set -- "$@" -drive "file=$d/$i,format=raw,if=virtio,cache=unsafe"
         fi
     done
+    set -- "$@" -drive "file=$d/ext2,format=raw,if=virtio,cache=unsafe"
+    if [ -n "$ROOT" ]; then
+        truncate -s 52M "$d/root"
+        echo "2048,98304,L" | sfdisk -q "$d/root" > /dev/null
+        dd if="$W/g/$prog$root.part" of="$d/root" bs=1M seek=1 conv=notrunc status=none
+        set -- "$@" -drive "file=$d/root,format=raw,if=virtio,cache=unsafe"
+        boot="rach2.root=/dev/disk3p1 $APPEND"
+    else
+        set -- "$@" -initrd "$W/g/$prog$root.krffs"
+        boot=$APPEND
+    fi
     timeout "${LIMIT:-110}" $q -accel kvm -cpu max -smp 4 -m "${MEM:-512}" -kernel "$W/k/${d##*-}" \
-        -append "$APPEND" -initrd "$W/g/$prog$root.krffs" "$@" \
-        -drive "file=$d/ext2,format=raw,if=virtio,cache=unsafe" -device qemu-xhci \
+        -append "$boot" "$@" -device qemu-xhci \
         -drive "file=$d/slowfat,format=raw,if=none,id=s1,cache=unsafe,throttling.iops-total=$((1000 / SLOW))" \
         -drive "file=$d/slowexfat,format=raw,if=none,id=s2,cache=unsafe,throttling.iops-total=$((1000 / SLOW))" \
         -device usb-storage,drive=s1 -device usb-storage,drive=s2 \
@@ -78,7 +99,7 @@ run() {
         done
         cat "$d/text.log"
     fi
-    rm -f "$d/fat" "$d/exfat" "$d/ext2" "$d/slowfat" "$d/slowexfat" "$d"/*fat.log
+    rm -f "$d/fat" "$d/exfat" "$d/ext2" "$d/root" "$d/slowfat" "$d/slowexfat" "$d"/*fat.log
 }
 
 one_prog 64 x86_64-elf-gcc -m64 "$T/build/x86_64/vendor-work/musl/install" &
