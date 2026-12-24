@@ -291,7 +291,9 @@ static int _exception_signal(const isr_params_t *params, struct k_siginfo *info)
 
 /**
  * The handler of every processor exception without one of its own
- * (`init_isr`).
+ * (`init_isr`), which takes no big lock: what it reads and changes is the
+ * running thread's own, and a signal, the LDT and the log have locks of
+ * their own.
  *
  * Without a handler the router would return to the faulting instruction,
  * which would fault again without end. A fault taken in user mode (the
@@ -507,6 +509,7 @@ void init_isr(void)
     for (vector = 0; vector < 32; vector++) {
         if (vector != 2 && vector != 8 && vector != 14 && vector != 18) {
             register_isr_handler((uint8_t)vector, &_exception_handler, "exception");
+            exception_unlock((uint8_t)vector);
         }
     }
     register_isr_handler(2, &_hardware_fault_handler, "nmi");
@@ -852,13 +855,12 @@ static void user_entry(const isr_params_t *params)
 
 /**
  * Panic at once for an exception taken while the panic reads the running
- * process or walks its stack (`k_panic_reading`), before the router takes
- * the big lock; return otherwise. Interrupts are off through the panic, so
- * the exception is the read's own, and the panic that follows reports the
- * first one again (`k_panic`). The panic may run without the lock, from
- * `_hardware_fault_handler` or a double fault, and a processor it stopped
- * may hold the lock for good, so taking it here could spin for ever and
- * the second report, the countdown and the restart would never come.
+ * process or walks its stack (`k_panic_reading`), before the exception's
+ * handler takes a lock; return otherwise. Interrupts are off through the
+ * panic, so the exception is the read's own, and the panic that follows
+ * reports the first one again (`k_panic`). A processor the panic stopped
+ * may hold a lock for good, so waiting for one here could spin for ever
+ * and the second report, the countdown and the restart would never come.
  * Linux's oops path takes no lock a halted processor can hold: a fault in
  * an oops re-enters it under `die_lock`, which its owner passes through
  * (arch/x86/kernel/dumpstack.c:351-373), and a kernel fault with page
@@ -900,7 +902,8 @@ int isr_call_ioctl(const isr_params_t *params)
  * runs without it, and record which in the thread's frame records
  * (`bkl_frame_push`), for `isr_leave`. A system call is judged by its
  * handler and ABI and the thread's state (`syscall_entry_locked`), an
- * exception by its chain (`exception_unlock`). Returns nonzero when the lock
+ * exception by its chain (`exception_unlock`), which has the mark on each
+ * vector. Returns nonzero when the lock
  * was taken. Interrupts are off.
  */
 int isr_entry_lock(const isr_params_t *params)
@@ -986,7 +989,7 @@ void isr_syscall_at(isr_params_t *params, uint64_t start)
  * (`isr_entry_lock`); `isr_leave` gives the lock back. `params` is the
  * saved register frame, so that a handler can change the saved registers,
  * a system call's result for one. An exception during the panic's read of
- * the process or its stack panics before the lock is taken
+ * the process or its stack panics before its handler runs
  * (`panic_if_reading`).
  */
 void _isr_router(isr_params_t *params)
