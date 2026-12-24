@@ -14,6 +14,9 @@ there out:
                              without the tree lock and the directory's
     race.end   race.noend    between the reading of another process's namespace
                              and the reference to it
+    race.decide              between the moment an unmount lets nobody enter and
+                             its look whether the last operation has ended; for
+                             undecided.c, on a kernel before or after e05b1320c
 
 The first window waits for the unmount itself, 2 ms at most: until it has begun
 at `walk_grab`, and until the tmpfs has ended at `covering_enter`. The others
@@ -67,6 +70,12 @@ int walk_gate_armed(void)
 V = 'rach2/sys/fs/vfs.c'
 sub(V, [
 ('#include "walkseq.h"\n', '#include "walkseq.h"\n#include "../udelay.h"\n'),
+('''        arch_atomic_xchg(draining, 0);
+        if (drained(m)) {
+''', '''        arch_atomic_xchg(draining, 0);
+        race_window("race.decide");
+        if (drained(m)) {
+'''),
 ('''    *m = mount_covering(mnt, node);
     rc = *m ? vfs_enter(*m) : 0;
     rcu_read_unlock();''', '''    *m = mount_covering(mnt, node);

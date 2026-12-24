@@ -87,9 +87,74 @@ So the window now waits for the unmount itself, 2 ms at most, and nearly every w
 | without the check in `walk_grab` (`race.nograb`) | the kernel stops after 0.76 s on the memory of a freed node |
 | without it in `covering_enter` too (`race.nowalk`) | the kernel stops after 0.70 s in the heap |
 
-The walks of this case begin at a path. One that begins at an open directory enters its mount by another step, which the case does not reach.
+The walks of this case begin at a path. One that begins at an open directory enters its mount by another step, which the case does not reach ([below](#a-call-refused-while-an-unmount-decides)).
 
 **A bind waits for a rename of a directory** on its source's file system (`vfs_rename_settle`), and a rename above a mount waits for the tree lock. The seventeenth brings tmpfs under that rule. A bind beside a program that renames such a directory without a pause, and others that mount as fast as they can, takes 865 us on average, and 88 without the renames. Nothing we know does that. Linux's bind waits for no rename.
+
+## A call refused while an unmount decides
+
+The checks of the seventeenth system as first closed, 7a1407dea, found one fault more: `fstatat(fd, "x")` answered `EBUSY`, once in 65,680 walks, while another process unmounted the mount of the open directory `fd`. e05b1320c repairs it. The sixteenth does not have it.
+
+**The cause.** An unmount waits for the operations on its mount to end, takes the tree lock and looks once more whether something uses the mount. From just before that look to the decision it lets nobody enter. An open directory keeps its mount, so the look finds it, the unmount is refused, and the mount stays; but a call that came in that moment had its answer already. Under the big lock no call could come then. A walk for the mount over a node looked again under the tree lock (`covering_enter`), and no other caller did.
+
+**The repair.** Whoever is refused asks again under the tree lock, where every unmount has decided or still waits. A walk begins again (`walk_go`, `cwd_take`), and a call that holds the mount by an open file, a root or a working directory enters (`vfs_enter_held`, `own_dir_take`). Linux has no such moment: a reference to the mount is enough to use it, and `umount` decides on the count of references under `mount_lock`.
+
+**Forced once.** [undecided.c](mounts/undecided.c) makes each call without a pause from three processes, at a directory they hold open, while a fourth binds and unmounts. The word `race.decide` of [windows.py](mounts/windows.py) stretches the moment to 300 us. A row lasts a second and makes 16,000 to 3.5 million calls.
+
+| Call | `EBUSY` at 7a1407dea, ext2 | tmpfs | With the repair |
+|---|---:|---:|---:|
+| `fstatat(fd, "x")` | 411 | 423 | 0 |
+| `openat(fd, "x")` | 320 | 298 | 0 |
+| `fgetxattr(fd)` | 69 | 99 | 0 |
+| `fchdir(fd)`, `stat("x")` | 48 | 37 | 0 |
+| `chroot`, `stat("/x")` | 12 | 28 | 0 |
+| `stat("/proc/self/fd/N/x")` | 4 | 0 | 0 |
+
+The old kernel is x86-64's. The repaired ones are x86-64's on both file systems, and i686's and the lock checker's on ext2, which reported nothing. An open of `/proc/self/fd/N`, `readlink` there and `getcwd` after `fchdir` failed on none. Without the word, 7a1407dea gave 13 to 17 `EBUSY` in 2 to 3.5 million `fstatat` on ext2.
+
+## A sync beside an unmount
+
+`sync(2)` passed over a mount that was not active, and returned while an unmount that decided or wrote still had the mount's data in memory. A power off passed over it too, and stopped the machine in the middle of the unmount's writes. That an unmount writes was so on the sixteenth; the moment of the decision came with the lock of the mounts. Found by reading beside the fault above, and repaired in 9a5f39c04.
+
+**What each does now.** A mount whose unmount waits for its operations is entered and written, however long it has waited, and the unmount waits for that visit too (`vfs_enter_sync`). One whose unmount decides or writes is waited for, and its place in the table is looked at again (`vfs_ending_wait`), as Linux's `sync` waits for the `s_umount` of a superblock that is shut down.
+
+| Who | An unmount decides or writes |
+|---|---|
+| `sync(2)`, `syncfs(2)`, a removal that waits for another volume | waits for its end; a SIGKILL ends the wait |
+| the flusher | goes on; what it left is written by the unmount, or, if the mount stays, at its next turn |
+| a power off | waits for the unmounts of disks, for ten seconds at most, and then writes what stayed |
+
+**Why the wait is safe.** An unmount may need any lock, memory, and the end of every operation on its mount. `sync` and `syncfs` hold only the big lock when they wait, which the sleep gives back, and `syncfs` its open file, whose mount no unmount can end. They are on no mount and have let go of the record of the mapping they were at. The flusher does not wait, since an unmount may wait for memory that only the flusher frees. A server of a `fuseblk` volume that calls `sync` while its own volume is unmounted waits for itself, as on Linux.
+
+**Forced once.** [syncgate.py](mounts/syncgate.py) holds the unmount for half a second, and [syncgate.c](mounts/syncgate.c) calls `sync` or powers off beside it. The machine stops when `sync` returns, and [syncgate_guest.py](mounts/syncgate_guest.py) counts only the writes that a flush followed. Of three files of 64 KiB one was written by `write`, one by a shared mapping that had ended, and one by a mapping whose release could not write its pages, for which the kernel needed a hook.
+
+| The unmount is held | It then | New bytes on the medium at e05b1320c | At 9a5f39c04 |
+|---|---|---:|---:|
+| as it decides | is refused | 0, 0, 0 | all |
+| as it decides | goes through | 0, 0, 0 | all |
+| as it writes | goes through | 0, 0, 0 | all |
+
+The same three rows came with a power off in place of the `sync`, after which the volume was marked in use before the repair and clean after it. The old kernel is x86-64's; the new ones are x86-64's, i686's and the lock checker's, which reported nothing.
+
+## An unmount that answered 0 with a file open
+
+Loop d found this one as the reader of the two repairs above, and repaired it in ed488e602. With 4df834386, which takes a root and a mount found by its number in the same careful way, it is in the seventeenth system.
+
+**The fault.** An unmount looked whether anybody uses the mount, found nobody, and then read the count of references, in which it expected binds alone. An open that came between the two readings was taken for a bind: the mount left the view, `umount` answered 0, and the volume stayed mounted, out of sight, until that file was closed. Whoever pulls a stick after such an answer loses what was not yet written. The sixteenth has the fault, but read the two in the other order, so that it is rare there.
+
+**The repair.** Binds, mounts on the mount and the picks of `fspick` change under the tree lock alone, which the unmount has. So it asks for these (`vfs_mount_others`), and any other holder is a user: the unmount waits, looks again, and answers `EBUSY`.
+
+[opened.c](mounts/opened.c), two seconds each: three processes open a directory of a disk's volume and reach a file below it by its path, while a fourth unmounts the volume and mounts it again.
+
+| Kernel | Unmounts that answered 0 | with the volume still in use | Paths lost under an open directory |
+|---|---:|---:|---:|
+| the sixteenth, x86-64 | 53 | 0 | 0 of 623,161 |
+| e05b1320c, x86-64 | 64 | 25 | 59 of 504,349 |
+| 4df834386, x86-64 | 43 | 0 | 0 of 562,277 |
+| 4df834386, i686 | 473 | 0 | 0 of 103,088 |
+| 4df834386, the lock checker's | 52 | 0 | 0 of 522,041 |
+
+Loop d's own program met it on the sixteenth as well: 5 of 526 unmounts in two runs, and 87 lost paths of 970,174.
 
 ## The checks
 
@@ -119,4 +184,4 @@ All were so on the fourteenth. None stops a program we know, and none has a task
 
 ## Running the programs
 
-Build each with [build.sh](unix-sockets/build.sh). [guest.sh](mounts/guest.sh) runs one as process 1 of a guest on a kernel of ours, with a small ext2 image `img` beside it for the rows of a volume, and [linux.sh](mounts/linux.sh) does the same on a Linux kernel, by way of [lx.c](mounts/lx.c). With `QUIET=1` and the word `tofile=1` the answers go to a file on the guest's disk, since the serial port is slow and changes the times. For a race, run `windows.py` in a clean checkout, build, and start `race.c` with the words that its head names.
+Build each with [build.sh](unix-sockets/build.sh). [guest.sh](mounts/guest.sh) runs one as process 1 of a guest on a kernel of ours, with a small ext2 image `img` beside it for the rows of a volume, and [linux.sh](mounts/linux.sh) does the same on a Linux kernel, by way of [lx.c](mounts/lx.c). With `QUIET=1` and the word `tofile=1` the answers go to a file on the guest's disk, since the serial port is slow and changes the times. For a race, run `windows.py` in a clean checkout, build, and start `race.c`, or `undecided.c` for `race.decide`, with the words that its head names. For a `sync` beside an unmount, run `syncgate.py` in place of `windows.py`, and then `syncgate_guest.py`. `undecided.c` takes its directories from the root, or with `on=tmpfs` from a tmpfs; `opened.c` and `syncgate.c` need a second disk with an empty ext2, which is `/dev/disk1`.
