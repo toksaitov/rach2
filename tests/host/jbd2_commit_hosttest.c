@@ -164,6 +164,7 @@ static uint32_t jumps;      /* the times everybody slept, and one for so
                              * long */
 static int threads_run = 1; /* the kernel's threads run (`work_threads_run`) */
 static int scheduler = 1;
+static int closing;    /* the row's process closes a journal */
 static int faults;     /* the row has the disk or a caller fail, so errors are
                         * logged */
 static uint32_t rooms; /* the sleeps for a checkpoint */
@@ -388,6 +389,7 @@ static void thread(void)
     struct workq *q = &queues[fiber_running()];
 
     q->work->fn(q->work);
+    CHECK(current_proc->file_locks == 0, "a journal's thread ends with a lock");
     q->work = 0;
 }
 
@@ -476,7 +478,8 @@ struct vol {
     int fail_on;       /* and all after it */
     uint32_t abort_at; /* the event at whose end another process aborts, or 0 */
     uint32_t notes;    /* the writes of the superblock after an abort */
-    uint32_t last;     /* what the log got last: JBD2_COMMIT, JBD2_SUPER_V2, 0 */
+    uint32_t last;     /* what the log got last: JBD2_COMMIT, JBD2_SUPER_V2,
+                        * 0 */
     enum flush lies;   /* the flush that puts nothing out */
     uint64_t seconds;  /* the last commit's time */
 
@@ -898,6 +901,8 @@ struct bbuf *bcache_get(block_device_t *dev, uint64_t blk)
     struct bbuf *b = &v->bufs[n];
 
     CHECK(n < BUFFERS, "a get of buffer %llu", blk);
+    CHECK((self() >= FIRST && !closing) || current_proc->file_locks > 0,
+          "a commit that may write back a volume in a file of this one");
     CHECK(b->holder != self(), "a buffer taken twice");
     sleep_until(&v->held, buffer_free, b);
     if (!v->cached[n]) {
@@ -925,9 +930,9 @@ int bcache_write_unflushed(struct bbuf *b)
 
     CHECK(b->holder == self(), "a write of a buffer without it");
     if (go == 0 || v->halted) {
-        return go == 0 ? 0 : -EIO;
+        return v->halted ? -EIO : v->dirt[n] ? -EBUSY : 0;
     }
-    CHECK(!v->j->error || self() >= FIRST, "a journal's thread writes in place after an abort");
+    CHECK(!v->j->error, "a write in place after an abort");
     rc = disk_write(v, v->region + n * (BCACHE_BLOCK_BYTES / SECTOR), BCACHE_BLOCK_BYTES / SECTOR,
                     go, v->memory[n]);
     if (rc == 0) {
@@ -993,6 +998,13 @@ void bcache_halt_writes(block_device_t *dev)
     vol_of(dev)->halted = 1;
 }
 
+static uint32_t share = 1000; /* the buffers a journal may keep */
+
+uint32_t bcache_journal_share(void)
+{
+    return share;
+}
+
 /* ---- what the journal asks of the file system ---- */
 
 /** The data of file `file`, which is block `file` of the region. */
@@ -1005,9 +1017,9 @@ static int ops_data(void *arg, uint64_t file, uint64_t first, uint64_t last)
 
     CHECK(first == 0 && last == v->size - 1, "a range that no file asked for");
     b = bcache_get(&v->dev, v->first / (BCACHE_BLOCK_BYTES / v->size) + n);
-    rc = v->aborted ? v->aborted : bcache_write_unflushed(b);
+    rc = bcache_write_unflushed(b);
     bcache_release(b);
-    return rc;
+    return rc == -EBUSY ? 0 : rc;
 }
 
 /** Transaction `tid` is said to be on the medium. */
@@ -1062,7 +1074,6 @@ static const struct format {
 #define VOLUME_BLOCKS 3072u
 
 static uint32_t first_tid = 7; /* of the next journal `mount` makes */
-static uint32_t share = 1000;  /* the buffers it may keep */
 
 /** The volume that mke2fs makes for `f`, with needs_recovery set. */
 static const uint8_t *image_of(const struct format *f)
@@ -1278,7 +1289,10 @@ static int end(void)
     int rc;
 
     super = super_at(V, V->medium);
+    closing = 1;
     rc = jbd2_close(V->j);
+    closing = 0;
+    CHECK(current_proc->file_locks == 0, "a close leaves its caller a lock");
     CHECK(rc == V->aborted, "a close with %d, aborted with %d", rc, V->aborted);
     V->j = 0;
     CHECK(kheap_host_blocks == heap_kept, "%ld pieces of the heap lost",

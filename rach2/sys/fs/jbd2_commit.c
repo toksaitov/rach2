@@ -571,17 +571,15 @@ static enum duty duty_next(const struct jbd2 *j)
     return log_heavy(j, c) ? DUTY_EMPTY : DUTY_NONE;
 }
 
-/** After an abort, stop the cache's writes to the volume, which cannot be done
- * by who aborts, under the cache's locks. Then write the error into the
- * journal's superblock, whose tail stays, so that the next mount and `e2fsck`
- * find it. The disk may refuse this too. */
+/** Write the error of the abort into the journal's superblock, whose tail
+ * stays, so that the next mount and `e2fsck` find it. The disk may refuse this
+ * too. */
 static void error_note(struct jbd2 *j)
 {
     struct jbd2_commit *c = j->commit;
     int rc;
 
     c->noted = 1;
-    bcache_halt_writes(j->dev);
     be32_put(c->raw + JBD2_S_ERRNO, (uint32_t)j->error);
     rc = jbd2_super_write(j, c->super.sequence, c->super.start);
     if (rc == 0) {
@@ -625,6 +623,17 @@ static void log_empty(struct jbd2 *j)
     (void)jbd2_checkpoint(j, c->waiting > EMPTY_WAITING ? log : log / 4 * EMPTY_TO);
 }
 
+/** Count the caller as a holder of a file's lock for the time it commits, or
+ * with -1 no more. When it needs a buffer the cache then writes back no block
+ * of another volume whose file is on this one (`file_locks`, process.h), since
+ * that write would open a handle here and might wait for this very commit. */
+static void commits_count(int by)
+{
+    if (current_proc) {
+        current_proc->file_locks += by;
+    }
+}
+
 /** Make one turn. Returns whether there was anything to do, or another process
  * makes one. */
 static int turn(struct jbd2 *j)
@@ -637,6 +646,7 @@ static int turn(struct jbd2 *j)
         c->turning = 1;
     }
     spin_unlock_irqrestore(&j->lock, flags);
+    commits_count(1);
     switch (duty) {
     case DUTY_NOTE:
         error_note(j);
@@ -652,6 +662,10 @@ static int turn(struct jbd2 *j)
         break;
     case DUTY_NONE:
     default:
+        break;
+    }
+    commits_count(-1);
+    if (duty == DUTY_NONE) {
         return 0;
     }
     flags = spin_lock_irqsave(&j->lock);
@@ -860,6 +874,7 @@ void jbd2_abort(struct jbd2 *j, int error)
     spin_unlock_irqrestore(&j->lock, flags);
     sched_kick_cpus(cpus);
     if (first) {
+        bcache_halt_writes(j->dev);
         j->ops->aborted(j->arg, error);
     }
 }
@@ -1081,6 +1096,7 @@ int jbd2_close(struct jbd2 *j)
         return -EIO; /* the thread may go on one day, so the record stays */
     }
     jbd2_tx_may_wait(j);
+    commits_count(1);
     if (!j->error) {
         commit(j);
     }
@@ -1094,6 +1110,7 @@ int jbd2_close(struct jbd2 *j)
     }
     rc = j->error;
     journal_drop(j);
+    commits_count(-1);
     (void)bcache_journal(j->dev, 0, 0);
     jbd2_log_close(j->log);
     journal_free(j);

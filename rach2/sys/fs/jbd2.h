@@ -51,12 +51,16 @@ struct jbd2_tx;
  */
 struct jbd2_block {
     struct bbuf *b;
-    struct jbd2_block *beside; /* the record of another block of the same buffer */
+    struct jbd2_block *beside; /* the record of another block of the same
+                                * buffer */
     uint64_t blk;              /* the block of the volume */
     uint32_t at;               /* its first byte in the buffer */
-    struct jbd2_tx *tx;        /* the running or the committing transaction, or NULL */
-    struct jbd2_tx *next_tx;   /* the running one, while `tx` commits, or NULL */
-    struct jbd2_tx *place_tx;  /* the one whose checkpoint waits for it, or NULL */
+    struct jbd2_tx *tx;        /* the running or the committing transaction, or
+                                * NULL */
+    struct jbd2_tx *next_tx;   /* the running one, while `tx` commits, or
+                                * NULL */
+    struct jbd2_tx *place_tx;  /* the one whose checkpoint waits for it, or
+                                * NULL */
     /* The bytes as `tx` leaves them, a block from the heap, made when a handle
      * of `next_tx` is given leave to change them before the commit has copied
      * them; or NULL, and the buffer has them. It goes to the journal alone. */
@@ -69,7 +73,8 @@ struct jbd2_block {
     /* The version of the bytes `place_tx` left, for `jbd2_wrote`, or 0 while a
      * younger transaction keeps them from their place. */
     uint64_t version;
-    struct jbd2_block *next, *prev;    /* in `tx`'s list, or in `next_tx`'s once that is `tx` */
+    struct jbd2_block *next, *prev;    /* in `tx`'s list, or in `next_tx`'s once
+                                        * that is `tx` */
     struct jbd2_block *after, *before; /* in `place_tx`'s list */
 };
 
@@ -78,7 +83,8 @@ struct jbd2_block {
 struct jbd2_data {
     struct jbd2_data *next;
     struct jbd2_data *same; /* the next in its list of `by_file` */
-    uint64_t file;          /* the file's number, as the driver tags its blocks */
+    uint64_t file;          /* the file's number, as the driver tags its
+                             * blocks */
     uint64_t first, last;   /* its bytes, `last` counted */
 };
 
@@ -87,7 +93,9 @@ struct jbd2_data {
 
 /* The states of a transaction, in their order. */
 #define JBD2_TX_RUNNING 0 /* handles join it */
-#define JBD2_TX_CLOSING 1 /* no handle joins it; its commit waits for those it has */
+#define JBD2_TX_CLOSING                                                        \
+    1                     /* no handle joins it; its commit waits for those it \
+                           * has */
 #define JBD2_TX_DATA    2 /* its files' data goes to the disk */
 #define JBD2_TX_LOGGING 3 /* its blocks go to the journal */
 #define JBD2_TX_DONE    4 /* its commit block is on the medium */
@@ -95,15 +103,18 @@ struct jbd2_data {
 /* A transaction. All but `tid` under `j->lock`. */
 struct jbd2_tx {
     struct jbd2 *j;
-    struct jbd2_tx *next;      /* the next younger one whose checkpoint is not done */
-    uint32_t tid;              /* its ID, which wraps: compare by `jbd2_tid_before` */
+    struct jbd2_tx *next;      /* the next younger one whose checkpoint is not
+                                * done */
+    uint32_t tid;              /* its ID, which wraps: compare by
+                                * `jbd2_tid_before` */
     int state;                 /* JBD2_TX_ */
     uint32_t handles;          /* open handles */
     uint32_t promised;         /* blocks its open handles may still take */
     uint32_t promised_revokes; /* and revokes they may still make */
     struct jbd2_block *blocks; /* what it changed, those it freed among them */
     uint32_t nblocks;          /* the blocks it logs, without those it freed */
-    struct jbd2_block *places; /* those not yet in their places since its commit */
+    struct jbd2_block *places; /* those not yet in their places since its
+                                * commit */
     uint32_t nplaces;
     struct jbd2_data *data;
     struct jbd2_data *by_file[JBD2_FILES]; /* the same, by the file's number */
@@ -150,7 +161,8 @@ struct jbd2 {
     struct spinlock lock;
     struct jbd2_tx *running;    /* or NULL until a handle opens */
     struct jbd2_tx *committing; /* or NULL */
-    struct jbd2_tx *placing;    /* committed, their blocks not all in place, oldest first */
+    struct jbd2_tx *placing;    /* committed, their blocks not all in place,
+                                 * oldest first */
     uint32_t next_tid;
     uint32_t asked_tid; /* commit up to this one now */
     /* The free blocks a start waits for, or 0. The thread checkpoints up to it,
@@ -163,7 +175,8 @@ struct jbd2 {
     wait_queue_t room_wq;    /* `jbd2_start`, for a new transaction or room */
     wait_queue_t commit_wq;  /* the journal's thread, for work */
     wait_queue_t done_wq;    /* who waits for a commit */
-    void *commit;            /* jbd2_commit.c's own: its thread and pages set aside */
+    void *commit;            /* jbd2_commit.c's own: its thread and pages set
+                              * aside */
 #ifdef RACH2_LOCKDEP
     struct lockdep_map dep; /* an open handle, for the lock checker */
 #endif
@@ -316,8 +329,8 @@ struct jbd2_setup {
     uint32_t block_size;
     uint32_t sequence; /* the ID of the next transaction */
     uint32_t share;    /* the buffers of the cache this journal may keep */
-    int sums;          /* the volume's metadata has checksums, and so the log gets
-                        * them, version 3, as Linux's mount sets them */
+    int sums;          /* the volume's metadata has checksums, and so the log
+                        * gets them, version 3, as Linux's mount sets them */
 };
 
 /** Begin the journal of a volume mounted for writing, with its thread and the
@@ -359,11 +372,10 @@ int jbd2_turn_here(struct jbd2 *j);
 /**
  * Abort the journal with the negative errno `error`: no handle opens, no byte
  * changes, no transaction commits, and everybody who waits wakes with it. The
- * first error stays. Waits for nothing, so it may be called with a handle open
- * and under the cache's locks. The journal's thread then ends the cache's
- * writes to the volume (`bcache_halt_writes`), of which until then only those
- * of committed blocks could still go, and writes the error into the journal's
- * superblock.
+ * first error stays. The cache writes nothing of the volume to its place any
+ * more (`bcache_halt_writes`). Waits for nothing, so it may be called with a
+ * handle open and by `jbd2_wrote`; the journal's thread writes the error into
+ * the journal's superblock.
  */
 void jbd2_abort(struct jbd2 *j, int error);
 
