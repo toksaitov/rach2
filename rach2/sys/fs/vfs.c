@@ -7270,23 +7270,28 @@ static int rename_guarded(struct vfs_mount *mnt, void *olddir, const char *oldna
 /** Whether `c`, a slot of the table, is a mount over a node of the file
  * system `base` shows, one being made or unmounted too, whose place a rename
  * there may move. A record off the hash has given back its hold on the node
- * (`mount_remove`). */
+ * (`mount_remove`). Under the tree lock; or for a first look in a read section
+ * of RCU, beside which the end of the parent takes `c` off it
+ * (`vfs_mount_off`). */
 static int place_on(const struct vfs_mount *c, const struct vfs_mount *base)
 {
-    return c && c->hash_at && mount_base(c->parent) == base;
+    const struct vfs_mount *parent = c ? rcu_dereference(const struct vfs_mount, c->parent) : NULL;
+
+    return parent && c->hash_at && vfs_mount_base(parent) == base;
 }
 
-/** Whether a mount covers a node of the file system `base` shows. */
+/** Whether a mount covers a node of the file system `base` shows, by a first
+ * look for a caller without the tree lock. */
 static int places_on(const struct vfs_mount *base)
 {
-    int i;
+    int i, on = 0;
 
-    for (i = 0; i < vfs_mount_slots(); i++) {
-        if (place_on(vfs_mount_at(i), base)) {
-            return 1;
-        }
+    rcu_read_lock();
+    for (i = 0; i < vfs_mount_slots() && !on; i++) {
+        on = place_on(vfs_mount_at(i), base);
     }
-    return 0;
+    rcu_read_unlock();
+    return on;
 }
 
 /** Whether mount `d` is `c` or a mount below it in the tree. */
@@ -7378,7 +7383,10 @@ static int places_pass(const struct vfs_mount *base, char *now)
         struct vfs_ref at;
         int rc;
 
-        if (!place_on(vfs_mount_at(i), base) || !place_hold(i, base, &at)) {
+        rcu_read_lock();
+        rc = place_on(vfs_mount_at(i), base);
+        rcu_read_unlock();
+        if (!rc || !place_hold(i, base, &at)) {
             continue;
         }
         rc = vfs_node_path(at.mnt, at.node, now, VFS_COVERED_PATH_MAX);
@@ -13358,8 +13366,8 @@ static void volume_settle(uint32_t nr)
         if (m->state != VFS_UNMOUNTING && vfs_mount_visits(m) == 0) {
             (void)unmount_mount(m, 0);
             vfs_tree_lock();
-        } else if (!volume_wait(m)) {
-            mount_base(m)->taken_by = 0;
+        } else if (!volume_wait(m) && mount_base(m)->taken_by == nr) {
+            mount_base(m)->taken_by = 0; /* no later unmount has taken it */
         }
     }
     vfs_tree_unlock();
