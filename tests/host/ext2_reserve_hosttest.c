@@ -255,6 +255,20 @@ int wq_active(const wait_queue_t *wq)
     return 0;
 }
 
+/** The wake of a waker that holds a spinlock, which, as `wq_wake_all`
+ *  here, has nobody to wake. */
+void wq_wake_all_deferred(wait_queue_t *wq, uint64_t *cpus)
+{
+    (void)wq;
+    (void)cpus;
+}
+
+/** Interrupt no processor: the test runs on one. */
+void sched_kick_cpus(uint64_t cpus)
+{
+    (void)cpus;
+}
+
 /** The killable wait, which no row kills: the uninterruptible one. */
 int wq_wait_event_killable(wait_queue_t *wq, wq_cond_fn cond, void *arg, const char *name)
 {
@@ -523,6 +537,28 @@ void bcache_forget(block_device_t *dev, uint64_t blk)
 {
     (void)dev;
     (void)blk;
+}
+
+/** Fail the test: no volume here has a journal, whose calls the three are. */
+void bcache_journal_hold(struct bbuf *b, uint32_t at, uint32_t len)
+{
+    (void)b;
+    (void)at;
+    (void)len;
+    check(0, "no journal keeps a range");
+}
+
+/** As `bcache_journal_hold`. */
+uint64_t bcache_journal_let(struct bbuf *b, uint32_t at, uint32_t len)
+{
+    bcache_journal_hold(b, at, len);
+    return 0;
+}
+
+/** As `bcache_journal_hold`. */
+void bcache_journal_drop(struct bbuf *b, uint32_t at, uint32_t len)
+{
+    bcache_journal_hold(b, at, len);
 }
 
 /** `bcache_wait_unheld`, which no row kills. */

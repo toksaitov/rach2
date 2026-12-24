@@ -238,7 +238,11 @@ void jbd2_dirty(struct jbd2_handle *h, struct bbuf *b, uint32_t at, uint32_t len
  * Block `blk` of the volume, a metadata block, is freed in `h`: the running
  * transaction no longer logs it, writes of its older bytes to its place are
  * finished or called off before this returns, and with a copy of it in the
- * journal a revoke keeps the replay from it. The caller holds no buffer. 0,
+ * journal a revoke keeps the replay from it. When an older transaction's bytes
+ * of the block are not in their place yet, that transaction stays in
+ * `j->placing`, with its part of the log, until this one is committed, since a
+ * replay before then needs them: the record stays in its list, and
+ * `jbd2_tx_done` of this one takes it off. The caller holds no buffer. 0,
  * -ENOSPC with no room for a revoke, -ENOMEM with nothing changed, or
  * `j->error`.
  */
@@ -277,7 +281,8 @@ void jbd2_tx_placed(struct jbd2_block *jb);
 
 /** Give `tx` back, off every list of `j`: one whose blocks are all in their
  * places, or, once the journal is aborted, any, whose blocks then go nowhere.
- * It has no open handle. */
+ * It has no open handle, and every older one has been given back, since their
+ * records name the younger one that has their blocks. */
 void jbd2_tx_drop(struct jbd2_tx *tx);
 
 /* ---- jbd2_revoke.c ---- */
