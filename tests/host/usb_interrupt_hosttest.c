@@ -58,9 +58,9 @@ static int big_lock_held;
 static int pass_held;
 static int wakes;
 /* Whether the last step ran with interrupts on, under the passes' mutex alone,
- * and its call of a driver (`usb_call_begin`) under the big lock too; and the
- * microseconds the step's own work, its call and a take of the big lock are
- * to last. */
+ * and its change of the input devices (`usb_call_begin`) under the big lock
+ * too; and the microseconds the step's own work, that change and a take of
+ * the big lock are to last. */
 static int step_irq_on;
 static int step_alone;
 static int step_called;
@@ -416,8 +416,8 @@ int xhci_interrupt_note(struct xhci_ctrl *hc)
 }
 
 /** Count the milliseconds passed on, note the locks and the interrupt flag
- * the step runs with, call a driver as the core does, and make `late_vector`
- * pending, as a message that arrives during the step. */
+ * the step runs with, change the input devices as the HID driver does, and
+ * make `late_vector` pending, as a message that arrives during the step. */
 void usb_core_step(uint32_t elapsed_ms)
 {
     stepped_ms += elapsed_ms;

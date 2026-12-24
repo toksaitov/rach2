@@ -9,6 +9,7 @@
  * host-deps: tests/host/compat/hrtimer_host.c
  * host-deps: tests/host/compat/work_host.c
  * host-deps: tests/host/compat/tick_none.c
+ * host-deps: tests/host/compat/bkl_none.c
  *
  * A fake device has two CRTCs, each with a primary plane of XRGB8888, and a
  * virtual connector, connected, with 1280x800 preferred, 1024x768 and
@@ -87,9 +88,17 @@ void drm_master_changed(struct drm_device *d, struct drm_file *master)
 
 /** Whether a file of the card is open: every file the rows open is the
  * card's, which `open_count` counts. */
-int drm_primary_open(const struct drm_device *d)
+int drm_primary_open(struct drm_device *d)
 {
     return d->open_count != 0;
+}
+
+/** The locks of a file's tables, as the core makes them (drm.c). */
+void drm_file_locks_init(struct drm_file *file)
+{
+    mutex_init(&file->prime_lock, "drm_prime_lock");
+    spin_lock_init(&file->objects.lock, "drm_table_lock");
+    spin_lock_init(&file->syncobjs.lock, "drm_syncobj_table_lock");
 }
 
 /* ---- the device's references and the aperture ---- */

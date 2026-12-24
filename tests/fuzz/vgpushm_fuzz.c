@@ -30,6 +30,7 @@
  * fuzz-deps: rach2/sys/virtio/virtqueue.c
  * fuzz-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * fuzz-deps: tests/host/compat/kheap_host.c tests/host/compat/spinlock_host.c
+ * fuzz-deps: tests/host/compat/bkl_none.c
  * fuzz-cflags: -iquote rach2/sys/arch/x86 -iquote rach2/sys/arch/i686
  */
 #define REGION_PAGES 8u

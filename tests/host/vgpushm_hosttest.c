@@ -6,6 +6,7 @@
  * host-deps: rach2/sys/virtio/virtqueue.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/spinlock_host.c
+ * host-deps: tests/host/compat/bkl_none.c
  *
  * The region is a static arena of REGION_PAGES pages whose frames are
  * made-up addresses in an order of their own, so that the transport's
@@ -549,7 +550,7 @@ static void bell_reaps(void)
     if (!cmd) {
         return;
     }
-    vshm_irq_run(vs); /* the ring of bells_and_info, with nothing out */
+    (void)vshm_reap(vs, 1); /* the ring of bells_and_info, with nothing out */
     sg[0].addr = addr;
     sg[0].len = 64;
     sg[1].addr = addr + 1024;
@@ -558,11 +559,11 @@ static void bell_reaps(void)
     virtqueue_kick(ctrlq);
     model_step();
     calls = done_calls;
-    vshm_irq_run(vs);
+    (void)vshm_reap(vs, 1);
     check(done_calls == calls, "bell: no reap before the doorbell rings");
     check(vshm_bell_signal(&b.hook) == 1 && done_calls == calls && vs->irq_due && vshm_irq_rang,
           "bell: the hook reaps nothing itself and wakes the interrupt thread");
-    vshm_irq_run(vs);
+    (void)vshm_reap(vs, 1);
     check(done_calls == calls + 1 && done_token == cmd && !vs->irq_due,
           "bell: the interrupt thread's reap answers the waiter");
     vs_irq_release(&vs->vdev);
@@ -570,7 +571,7 @@ static void bell_reaps(void)
     virtqueue_kick(ctrlq);
     model_step();
     (void)vshm_bell_signal(&b.hook);
-    vshm_irq_run(vs);
+    (void)vshm_reap(vs, 1);
     check(done_calls == calls + 1, "bell: no reap once the interrupts are released");
     vshm_serve(vs, 0);
     check(done_calls == calls + 2, "bell: the thread's pass answers it");
