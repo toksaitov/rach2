@@ -1578,6 +1578,14 @@ void vfs_leave(struct vfs_mount *mnt)
     leaves++;
 }
 
+/** The tree lock, which a look at a mount by its number takes: no other call
+ * runs meanwhile, and the table here does not change. */
+void vfs_tree_lock(void)
+{}
+
+void vfs_tree_unlock(void)
+{}
+
 /** Not reached: no description here has a detached tree of mounts. */
 void vfs_tree_closed(struct mntns *ns)
 {
@@ -2295,14 +2303,6 @@ int devfs_opens_unlocked(const char *name)
     return 0;
 }
 
-/** Fail the row: no row walks to a file of /proc without the big lock. */
-int procfs_open_big(const struct vpath *vp)
-{
-    (void)vp;
-    check(0, "unexpected question about a /proc file");
-    return 1;
-}
-
 /** Fail the row, for the same reason. */
 int synth_sys_of_interfaces(int entry)
 {
@@ -2876,6 +2876,12 @@ int vfs_resolve_entry(const char *path, int flags, struct vfs_ref *out, char *re
 const struct vpath *vfs_synth_vpath(struct vfs_mount *mnt, void *node)
 {
     return mnt == &cwd_proc && node == &proc_root ? &proc_root : NULL;
+}
+
+/** The one synthetic node of the rows is the root of its mount. */
+int vfs_synth_is_root(const struct vfs_mount *mnt, const void *node)
+{
+    return mnt == &cwd_proc && node == &proc_root;
 }
 
 /** The model exposes no proc namespace links. */

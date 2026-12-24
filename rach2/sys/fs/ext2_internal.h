@@ -32,10 +32,11 @@
  * `state_lock`; an inode is found, held, loaded, ended and freed under them
  * and without the big lock (`ext2_node_for`, `ext2_put`).
  *
- * The big lock covers what is the VFS's or another part's: a mount's flags
- * and `write_error` and the record of a removed file's shared mappings
- * (`ext2_put`), for which it is taken here (`ext2_big_enter`). The cache's
- * writes have a lock of their own (bcache.h). A reader may run without it:
+ * The big lock is taken for one thing, the forget of the mount's names when a
+ * remount to writable has repaired the volume (`ext2_big_enter`). A mount's
+ * flags and `write_error` are the VFS's, which changes them under a lock of
+ * its own (`vfs_mount_flags_set`, `vfs_mount_failed`), and the cache's writes
+ * have theirs (bcache.h). A reader may run without the big lock:
  * `lookup`, `read`, `readdir`, `getattr`, `open`, `release`, `hold` and `put`
  * of a node the caller holds (the type sets `reads_unlocked`), which sees a
  * change of the mode, the owner and the group whole (`ext2_node_rights_set`).

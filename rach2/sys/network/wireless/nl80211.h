@@ -138,9 +138,8 @@ struct nl80211_ops {
 /**
  * Register the generic-netlink family `nl80211` and take the registry's
  * events, as cfg80211 does when it loads, so that iw and wpa_supplicant
- * find the family before any radio registers. Process context under the
- * big lock. Returns 0, at once when already registered, or the family's
- * registration error.
+ * find the family before any radio registers. Process context. Returns 0, at
+ * once when already registered, or the family's registration error.
  */
 int nl80211_init(void);
 
@@ -149,9 +148,9 @@ int nl80211_init(void);
  * nl80211_init has, and give the station its radio, whose index is the wiphy's
  * number, its band after the regulatory rules, its interface, its BSS table
  * and its operations. Every pointer stays valid until nl80211_detach returns.
- * Process context under the big lock and the station's, no net_lock. Returns
- * 0, -EINVAL, -EEXIST, -ENOSPC or -ENOMEM, or the family's registration error;
- * a failure attaches nothing.
+ * Process context under the station's lock, no net_lock. Returns 0, -EINVAL,
+ * -EEXIST, -ENOSPC or -ENOMEM, or the family's registration error; a failure
+ * attaches nothing.
  */
 int nl80211_attach(struct wlan *wlan, struct wlan_radio *radio, const struct wlan_band *band,
                    struct netdev *netdev, struct wlan_bss_table *table,

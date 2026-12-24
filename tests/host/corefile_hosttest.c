@@ -1241,13 +1241,6 @@ int devfs_opens_unlocked(const char *name)
     return 0;
 }
 
-/** Nor is a file of /proc. */
-int procfs_open_big(const struct vpath *vp)
-{
-    (void)vp;
-    return 0;
-}
-
 /** No row opens a /dev name: -ENOENT. */
 int devfs_open(const char *name, int flags)
 {
@@ -2330,6 +2323,12 @@ void vfs_uncache(struct vfs_mount *mnt, void *handle, uint64_t offset, uint64_t 
     (void)handle;
     (void)offset;
     (void)len;
+}
+
+/** Whether the window has a disk behind it: 0, so that a sync passes it by. */
+int pc_backed(void)
+{
+    return 0;
 }
 
 /** The disk-backed window's sync, which no row reaches: 0. */

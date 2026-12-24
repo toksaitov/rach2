@@ -75,10 +75,12 @@ struct rfkill_ops {
     /**
      * Keep the radio off when `blocked` is nonzero and let it run when it
      * is zero; `blocked` is the soft block alone, the hard block being the
-     * owner's own report. Process context under the kernel lock, without
-     * net_lock; the owner may queue the change and return before it is
-     * done. Returns 0, or a negative errno, which leaves the soft block as
-     * it was and sends no event.
+     * owner's own report. Process context, under the mutex of the switches,
+     * so one call runs at a time and none after `rfkill_unregister`; it may
+     * sleep, and must take no lock its owner has when it registers a switch
+     * or withdraws one. The owner may queue the change and return before it
+     * is done. Returns 0, or a negative errno, which leaves the soft block
+     * as it was and sends no event.
      */
     int (*set_block)(void *data, int blocked);
 };
@@ -90,17 +92,19 @@ struct rfkill_ops {
  * for its type blocked them, and is announced to every open of /dev/rfkill
  * with RFKILL_OP_ADD. The name is copied; `ops` and `data` are borrowed
  * until `rfkill_unregister`. The initial soft block calls no `set_block`:
- * the owner reads `rfkill_soft_blocked` once this returns.
+ * the owner reads `rfkill_soft_blocked` once this returns, by when a write
+ * may have called `set_block` already.
  *
- * Process context under the kernel lock. Returns 0 and `*out`, -EINVAL for
+ * Process context; it may sleep. Returns 0 and `*out`, -EINVAL for
  * an empty or too long name, RFKILL_TYPE_ALL, an unknown type or no
  * `set_block`, or -ENOSPC when RFKILL_MAX switches are registered.
  */
 int rfkill_register(const char *name, unsigned type, int phy, const struct rfkill_ops *ops,
                     void *data, struct rfkill **out);
 
-/** Withdraw a switch, sending RFKILL_OP_DEL; no `set_block` follows. Process
- * context under the kernel lock; NULL and a second call do nothing. */
+/** Withdraw a switch, sending RFKILL_OP_DEL, once a `set_block` under way has
+ * returned; none follows. Process context; NULL and a second call do
+ * nothing. */
 void rfkill_unregister(struct rfkill *rf);
 
 /** Record the hard block the owner's hardware reports, sending
@@ -141,8 +145,8 @@ int rfkill_show(int index, int attr, char *out, int cap);
  * Write the `len` bytes at `text`, a number as Linux's kstrtoul reads it
  * with base 0 (`k_strtoul`), to attribute `attr` of switch `index`: `soft`
  * takes 0 or 1, `state` takes 0, which blocks, or 1, which unblocks, as
- * Linux's do. Process context under the kernel lock; the caller has
- * checked privilege. Returns 0, -ENOENT for no such switch, -EINVAL for
+ * Linux's do. Process context; the caller has checked privilege. Returns 0,
+ * -ENOENT for no such switch, -EINVAL for
  * another attribute or value, -ERANGE for a number past an unsigned long,
  * or the error of the owner's `set_block`.
  */

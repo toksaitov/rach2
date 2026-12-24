@@ -11,6 +11,7 @@
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
 #include "../mm/usercopy.h"
+#include "../proc/mutex.h"
 
 /*
  * The requests are OSS's, with Linux's numbers: MIXER_READ(n) is
@@ -62,7 +63,14 @@ struct mixer_info {
  * gain of each source is its own level times RECLEV, and IGAIN is the boost
  * of every source that has one. `ready` is 0 until the first request reads
  * the driver's levels.
+ *
+ * `mixer_lock` is held over each request, so that a level and what the driver
+ * has of it change together, as Linux's OSS mixer holds `reg_mutex` and the
+ * card's controls their semaphore (sound/core/oss/mixer_oss.c). The driver
+ * takes its own locks after it.
  */
+static struct mutex mixer_lock = MUTEX_INIT_NAMED("mixer_lock");
+
 static struct {
     int ready;
     int volume;
@@ -79,10 +87,17 @@ int mixer_present(void)
     return audio && audio->get_volume;
 }
 
-/** Copy the int `value` out to the user's `arg`: 0, or -EFAULT. */
-static int32_t int_out(uintptr_t arg, int value)
+/* What a request answers: an int, or MIXER_INFO's structure. */
+union mixer_answer {
+    int value;
+    struct mixer_info info;
+};
+
+/** Put the int `value` in `out`: its size, the bytes of the answer. */
+static int32_t int_out(union mixer_answer *out, int value)
 {
-    return copy_to_user((void __user *)arg, &value, sizeof(value)) != 0 ? -EFAULT : 0;
+    out->value = value;
+    return (int32_t)sizeof(value);
 }
 
 /** The level in OSS's form, the left channel's percentage in the low byte
@@ -121,11 +136,12 @@ static void apply_gain(int src)
 }
 
 /** Give the driver the master volume: VOLUME, or VOLUME times PCM without
- * the mix. */
+ * the mix. What was given is kept, and not what the driver has after it, which
+ * another path may have set meanwhile for `sync_levels` to find. */
 static void apply_volume(void)
 {
-    audio->set_volume(audio == &vchan_driver ? mx.volume : scale(mx.volume, mx.pcm));
-    mx.applied = audio->get_volume();
+    mx.applied = audio == &vchan_driver ? mx.volume : scale(mx.volume, mx.pcm);
+    audio->set_volume(mx.applied);
 }
 
 /**
@@ -136,11 +152,11 @@ static void apply_volume(void)
  */
 static void sync_levels(void)
 {
-    int i, src, level;
+    int i, src, level, master = audio->get_volume();
 
     if (!mx.ready) {
         mx.ready = 1;
-        mx.volume = mx.applied = audio->get_volume();
+        mx.volume = mx.applied = master;
         mx.pcm = 100;
         for (i = 0; i < AUDIO_SOURCES; i++)
             mx.source[i] = 100;
@@ -153,8 +169,8 @@ static void sync_levels(void)
                 mx.igain = level;
         }
     }
-    if (audio->get_volume() != mx.applied) {
-        mx.volume = mx.applied = audio->get_volume();
+    if (master != mx.applied) {
+        mx.volume = mx.applied = master;
         mx.pcm = 100;
     }
 }
@@ -280,42 +296,41 @@ static int set_recsrc(int want)
     return recsrc();
 }
 
-int32_t mixer_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
+/** `mixer_ioctl` over a driver with a mixer, with `mixer_lock` held. `in` is
+ * the int a write gives, NULL where it could not be read. The bytes of the
+ * answer put in `out`, or the error. */
+static int32_t mixer_request(uint32_t request, const int *in, union mixer_answer *out)
 {
-    struct mixer_info info;
     uint32_t n = request & 0xFFu;
     int value, left, right;
 
-    (void)e;
-    if (!mixer_present()) {
-        return -ENODEV;
-    }
     sync_levels();
     switch (request) {
     case MIXER_READ(MIXER_RECSRC):
-        return int_out(arg, recsrc());
+        return int_out(out, recsrc());
     case MIXER_WRITE(MIXER_RECSRC):
-        if (copy_from_user(&value, (const void __user *)arg, sizeof(value)) != 0) {
+        if (!in) {
             return -EFAULT;
         }
         mx.writes++;
-        return int_out(arg, set_recsrc(value));
+        return int_out(out, set_recsrc(*in));
     case MIXER_READ(MIXER_DEVMASK):
-        return int_out(arg, devmask());
+        return int_out(out, devmask());
     case MIXER_READ(MIXER_RECMASK):
-        return int_out(arg, recmask());
+        return int_out(out, recmask());
     case MIXER_READ(MIXER_CAPS):
-        return int_out(arg, recmask() ? CAP_EXCL_INPUT : 0);
+        return int_out(out, recmask() ? CAP_EXCL_INPUT : 0);
     case MIXER_READ(MIXER_STEREODEVS):
-        return int_out(arg, 0);
+        return int_out(out, 0);
     case OSS_GETVERSION:
-        return int_out(arg, OSS_VERSION);
+        return int_out(out, OSS_VERSION);
     case MIXER_INFO:
-        k_memset(&info, 0, sizeof(info));
-        k_strncpy(info.id, audio->type == AUDIO_DRIVER_HDA ? "HDA" : "SB16", sizeof(info.id) - 1);
-        k_strncpy(info.name, audio->name, sizeof(info.name) - 1);
-        info.modify_counter = mx.writes;
-        return copy_to_user((void __user *)arg, &info, sizeof(info)) != 0 ? -EFAULT : 0;
+        k_memset(&out->info, 0, sizeof(out->info));
+        k_strncpy(out->info.id, audio->type == AUDIO_DRIVER_HDA ? "HDA" : "SB16",
+                  sizeof(out->info.id) - 1);
+        k_strncpy(out->info.name, audio->name, sizeof(out->info.name) - 1);
+        out->info.modify_counter = mx.writes;
+        return (int32_t)sizeof(out->info);
     default:
         break;
     }
@@ -326,20 +341,44 @@ int32_t mixer_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
         return -EINVAL; /* a channel this mixer lacks */
     }
     if (request == MIXER_READ(n)) {
-        return int_out(arg, stereo(get_level((int)n)));
+        return int_out(out, stereo(get_level((int)n)));
     }
     if (request != MIXER_WRITE(n)) {
         return -EINVAL;
     }
     /* A channel is one level, so the louder side of the two is the level,
      * and the answer is the level set, as OSS's write gives it. */
-    if (copy_from_user(&value, (const void __user *)arg, sizeof(value)) != 0) {
+    if (!in) {
         return -EFAULT;
     }
-    left = value & 0xFF;
-    right = (value >> 8) & 0xFF;
+    left = *in & 0xFF;
+    right = (*in >> 8) & 0xFF;
     value = left > right ? left : right;
     set_level((int)n, value > 100 ? 100 : value);
     mx.writes++;
-    return int_out(arg, stereo(get_level((int)n)));
+    return int_out(out, stereo(get_level((int)n)));
+}
+
+int32_t mixer_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
+{
+    union mixer_answer out;
+    const int *in = NULL;
+    int32_t rc;
+    int value;
+
+    (void)e;
+    if (!mixer_present()) {
+        return -ENODEV;
+    }
+    if (request == MIXER_WRITE(request & 0xFFu) &&
+        copy_from_user(&value, (const void __user *)arg, sizeof(value)) == 0) {
+        in = &value;
+    }
+    mutex_lock(&mixer_lock);
+    rc = mixer_request(request, in, &out);
+    mutex_unlock(&mixer_lock);
+    if (rc < 0) {
+        return rc;
+    }
+    return copy_to_user((void __user *)arg, &out, (size_t)rc) != 0 ? -EFAULT : 0;
 }

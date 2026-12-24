@@ -6,6 +6,7 @@
  * errors.
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
+ * host-deps: tests/host/compat/mutex_none.c
  *
  * The test includes mixer.c whole. The model driver keeps the master
  * volume, the source recorded and each source's gain and boost as the mixer

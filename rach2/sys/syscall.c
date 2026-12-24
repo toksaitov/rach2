@@ -3055,8 +3055,8 @@ static int32_t console_audio_write(uintptr_t arg)
 }
 
 /**
- * The AUDIO_* requests on the active driver, under the big lock, which the
- * drivers' starts and stops need. Those other than AUDIO_GET_INFO are -ENODEV
+ * The AUDIO_* requests on the active driver, whose operations take its own
+ * locks. Those other than AUDIO_GET_INFO are -ENODEV
  * with no driver, and AUDIO_START and AUDIO_WRITE return the driver's -errno.
  * AUDIO_WRITE copies the caller's samples before calling the driver, whose
  * write may hold a spinlock. Any other request is -ENOTTY.
@@ -3128,8 +3128,6 @@ static int audio_request(uint32_t request)
  */
 static int32_t console_ioctl(uint32_t request, uintptr_t arg)
 {
-    int32_t rc;
-
     if (request == TIOCLINUX) {
         return console_tioclinux(arg);
     }
@@ -3147,10 +3145,7 @@ static int32_t console_ioctl(uint32_t request, uintptr_t arg)
         return 0;
     }
     if (audio_request(request)) {
-        bkl_enter();
-        rc = console_audio_ioctl(request, arg);
-        bkl_exit();
-        return rc;
+        return console_audio_ioctl(request, arg);
     }
     return kd_ioctl(request, arg);
 }
@@ -4753,12 +4748,16 @@ static void _syscall_handler(isr_params_t *params)
  * sleep without it; flock and fcntl's lock commands take the advisory locks'
  * own lock (fs/lock.c), and fcntl takes the big lock for the commands
  * `fcntl_big` names; lseek and _llseek take it for a descriptor `seek_unlocked`
- * does not admit; write, pwrite64, writev, ftruncate, fallocate, fsync and
- * fdatasync run without it for a regular file of a type that sets
- * `writes_unlocked` (`file_vfs_writes_unlocked`, `fd_change_lock`); splice
- * between two pipes and tee need only the pipes' locks, and splice and sendfile
- * take the big lock only where a read of the one end or a write of the other
- * would (`copy_lock`); mkdir, rmdir, unlink, symlink, link, rename, mknod and
+ * does not admit; write, pwrite64, writev, ftruncate and fallocate run without
+ * it for a regular file of a type that sets `writes_unlocked`
+ * (`file_vfs_writes_unlocked`, `fd_change_lock`); sync, syncfs, fsync,
+ * fdatasync and sync_file_range never take it; splice between two pipes, tee
+ * and vmsplice need only the pipes' locks, and splice, sendfile and
+ * copy_file_range take the big lock only where a read of the one end or a write
+ * of the other would (`copy_lock`); fadvise64 and readahead never take it, and
+ * cachestat only to judge a caller that has the file open for reading alone,
+ * where faccessat2 of the descriptor would (`access_fd_unlocked`); close_range
+ * closes as close does; mkdir, rmdir, unlink, symlink, link, rename, mknod and
  * their forms with a descriptor, chmod, chown, utimensat and truncate, the
  * making of a unix socket's file, chdir, fchdir, chroot and inotify_add_watch
  * take the locks of the types whose names they walk or change; open, openat and
@@ -4777,26 +4776,28 @@ static void _syscall_handler(isr_params_t *params)
 static void unlock_file_calls(void)
 {
     static const syscall_fn_t calls[] = {
-        sys_read,       sys_write,      sys_pread64,      sys_pwrite64,
-        sys_ioctl,      sys_fstat64,    sys_close,        sys_poll,
-        sys_ppoll,      sys_fstatat64,  sys_getdents64,   sys_creat,
-        sys_open,       sys_openat,     sys_readv,        sys_writev,
-        sys_preadv,     sys_pwritev,    sys_preadv2,      sys_pwritev2,
-        sys_flock,      sys_fcntl64,    sys_lseek,        sys__llseek,
-        sys_access,     sys_faccessat,  sys_faccessat2,   sys_readlink,
-        sys_readlinkat, sys_ftruncate,  sys_fallocate,    sys_fsync,
-        sys_fdatasync,  sys_splice,     sys_tee,          sys_stat64,
-        sys_lstat64,    sys_statx,      sys_mkdir,        sys_mkdirat,
-        sys_rmdir,      sys_unlink,     sys_unlinkat,     sys_symlink,
-        sys_symlinkat,  sys_link,       sys_linkat,       sys_rename,
-        sys_renameat,   sys_renameat2,  sys_select,       sys__newselect,
-        sys_pselect6,   sys_chmod,      sys_fchmod,       sys_fchmodat,
-        sys_fchmodat2,  sys_chown,      sys_lchown,       sys_fchown,
-        sys_fchownat,   sys_truncate,   sys_utimensat,    sys_statfs,
-        sys_fstatfs,    sys_statfs64,   sys_fstatfs64,    sys_utimensat_time64,
-        sys_mknod,      sys_mknodat,    sys_memfd_create, sys_memfd_secret,
-        sys_openat2,    sys_chdir,      sys_fchdir,       sys_chroot,
-        sys_sendfile,   sys_sendfile32, sys_ustat,
+        sys_read,        sys_write,      sys_pread64,      sys_pwrite64,
+        sys_ioctl,       sys_fstat64,    sys_close,        sys_poll,
+        sys_ppoll,       sys_fstatat64,  sys_getdents64,   sys_creat,
+        sys_open,        sys_openat,     sys_readv,        sys_writev,
+        sys_preadv,      sys_pwritev,    sys_preadv2,      sys_pwritev2,
+        sys_flock,       sys_fcntl64,    sys_lseek,        sys__llseek,
+        sys_access,      sys_faccessat,  sys_faccessat2,   sys_readlink,
+        sys_readlinkat,  sys_ftruncate,  sys_fallocate,    sys_fsync,
+        sys_fdatasync,   sys_splice,     sys_tee,          sys_stat64,
+        sys_lstat64,     sys_statx,      sys_mkdir,        sys_mkdirat,
+        sys_rmdir,       sys_unlink,     sys_unlinkat,     sys_symlink,
+        sys_symlinkat,   sys_link,       sys_linkat,       sys_rename,
+        sys_renameat,    sys_renameat2,  sys_select,       sys__newselect,
+        sys_pselect6,    sys_chmod,      sys_fchmod,       sys_fchmodat,
+        sys_fchmodat2,   sys_chown,      sys_lchown,       sys_fchown,
+        sys_fchownat,    sys_truncate,   sys_utimensat,    sys_statfs,
+        sys_fstatfs,     sys_statfs64,   sys_fstatfs64,    sys_utimensat_time64,
+        sys_mknod,       sys_mknodat,    sys_memfd_create, sys_memfd_secret,
+        sys_openat2,     sys_chdir,      sys_fchdir,       sys_chroot,
+        sys_sendfile,    sys_sendfile32, sys_ustat,        sys_copy_file_range,
+        sys_vmsplice,    sys_fadvise64,  sys_readahead,    sys_cachestat,
+        sys_close_range, sys_sync,       sys_syncfs,
     };
     uint32_t i;
 
