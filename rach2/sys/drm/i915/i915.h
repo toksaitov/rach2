@@ -3135,7 +3135,7 @@ void i915_gem_lock_retake(struct drm_i915_private *i915, int dropped);
  */
 uint32_t i915_gem_shrink_flags(struct drm_i915_private *i915, uint32_t want, uint32_t flags);
 
-/* The longest the shrinker's walk holds the big lock, in microseconds, and
+/* The longest the shrinker's walk holds the GEM lock, in microseconds, and
  * the most objects it purges, before it gives way, as Linux's shrinker
  * calls cond_resched after each batch it scans (mm/shrinker.c). */
 #define I915_SHRINK_SLICE_US 2000u
@@ -3144,8 +3144,8 @@ uint32_t i915_gem_shrink_flags(struct drm_i915_private *i915, uint32_t want, uin
 /* Where a walk of `i915_gem_shrink_walk` that goes on from the last one
  * went, and how it gives way. With `yield` set, for a walk whose caller
  * took the GEM lock itself and may sleep, it gives way between two objects
- * once it has looked at one since it last did and has held the big lock
- * I915_SHRINK_SLICE_US or purged I915_SHRINK_BATCH objects: it lets the GEM
+ * once it has looked at one since it last did and has held the GEM lock
+ * I915_SHRINK_SLICE_US or purged I915_SHRINK_BATCH objects: it lets the
  * lock go, with `gem.no_yield` put back to `no_yield` meanwhile, and only
  * tries to take it back. */
 struct i915_shrink_lap {
@@ -3157,6 +3157,7 @@ struct i915_shrink_lap {
     uint32_t looked;  /* objects looked at since it last gave way */
     uint32_t purged;  /* of them, those purged */
     uint8_t no_yield; /* `gem.no_yield` while the lock is let go */
+    int64_t since;    /* when it last took the lock, by dma_fence_now */
 };
 
 /* `i915_gem_shrink_flags` looking at no more than `scan` objects, adding
