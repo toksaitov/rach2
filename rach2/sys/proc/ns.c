@@ -34,6 +34,7 @@
 #include "../mm/kheap.h"
 #include "../mm/paging.h"
 #include "../mm/usercopy.h"
+#include "../syscall.h"
 
 /* The first namespaces have the inode numbers Linux gives its first ones,
  * and the others are numbered upward from NS_FIRST_DYNAMIC. */
@@ -112,6 +113,11 @@ static struct spinlock mnt_list_lock = SPINLOCK_INIT_NAMED("mnt_list");
  * lock. */
 static struct userns *user_list;
 static struct spinlock user_list_lock = SPINLOCK_INIT_NAMED("user_list");
+
+/* The lock of every `struct pid_nums`, which a reader copies whole beside a
+ * change (`pid_nums_seen`). It is held for no more than the copy, and is the
+ * last taken. */
+static struct spinlock pid_nums_lock = SPINLOCK_INIT_NAMED("pid_nums");
 
 /* The live PID namespaces but the first, which `pidns_of_ino` looks through,
  * and the lock of the list. One leaves it with its last reference, which any
@@ -1092,10 +1098,11 @@ uint32_t pid_seen_of(const process_t *p)
 
 void pid_nums_set(struct pid_nums *n, uint32_t kid)
 {
-    struct pidns *old = n->ns, *ns;
+    uint32_t nr[NS_LEVELS];
+    struct pidns *old, *ns;
     const struct pid_held *h;
     const process_t *p;
-    uint32_t mark;
+    uint32_t mark, flags;
 
     rcu_read_lock();
     do {
@@ -1105,14 +1112,21 @@ void pid_nums_set(struct pid_nums *n, uint32_t kid)
         h = p || kid == 0 ? NULL : pid_held_find(kid);
         if (p && proc_pidns(p) != &init_pidns) {
             ns = proc_pidns(p);
-            k_memcpy(n->nr, p->nspid, sizeof(n->nr));
+            k_memcpy(nr, p->nspid, sizeof(nr));
         } else if (h) {
             ns = h->ns;
-            k_memcpy(n->nr, h->nr, sizeof(n->nr));
+            k_memcpy(nr, h->nr, sizeof(nr));
         }
     } while (pid_walk_again(mark));
-    n->ns = ns && ref_get_live(&ns->c.refs) ? ns : NULL;
+    ns = ns && ref_get_live(&ns->c.refs) ? ns : NULL;
     rcu_read_unlock();
+    flags = spin_lock_irqsave(&pid_nums_lock);
+    old = n->ns;
+    n->ns = ns;
+    if (ns) {
+        k_memcpy(n->nr, nr, sizeof(n->nr));
+    }
+    spin_unlock_irqrestore(&pid_nums_lock, flags);
     if (old) {
         ns_put(&old->c);
     }
@@ -1121,11 +1135,15 @@ void pid_nums_set(struct pid_nums *n, uint32_t kid)
 uint32_t pid_nums_seen(const struct pid_nums *n, uint32_t kid)
 {
     const struct pidns *v = proc_pidns(current_proc);
+    uint32_t flags, seen;
 
     if (v == &init_pidns || kid == 0) {
         return kid;
     }
-    return n->ns ? pid_number(n->ns, n->nr, kid, v) : 0;
+    flags = spin_lock_irqsave(&pid_nums_lock);
+    seen = n->ns ? pid_number(n->ns, n->nr, kid, v) : 0;
+    spin_unlock_irqrestore(&pid_nums_lock, flags);
+    return seen;
 }
 
 struct mntns *mntns_get(struct mntns *ns)
@@ -1819,10 +1837,7 @@ static struct nsset *nsset_copy(const struct nsset *from, uint32_t flags, struct
             *err = -ENOMEM;
             goto fail;
         }
-        irq = spin_lock_irqsave(&uts_lock);
-        k_memcpy(u->hostname, from->uts->hostname, sizeof(u->hostname));
-        k_memcpy(u->domainname, from->uts->domainname, sizeof(u->domainname));
-        spin_unlock_irqrestore(&uts_lock, irq);
+        uts_names(from->uts, u->hostname, u->domainname);
         ns_put(&s->uts->c);
         s->uts = u;
     }

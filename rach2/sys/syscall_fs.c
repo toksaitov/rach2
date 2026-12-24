@@ -808,8 +808,9 @@ static int file_rw_unlocked(const fd_entry_t *e);
  * unsigned; whether an ops-backed transfer holds the description
  * (`ops_offset_moves`); and whether a read, and a write, runs without the
  * big lock: an object `file_rw_unlocked` admits and a socket of the network
- * (`fd_net_unlocked`), a file or directory `file_vfs_unlocked` admits for a
- * read, and a file `file_vfs_writes_unlocked` admits for a write.
+ * (`fd_net_unlocked`), a file or directory `file_vfs_unlocked` admits and an
+ * object whose table sets FILE_OPS_READS_UNLOCKED for a read, and a file
+ * `file_vfs_writes_unlocked` admits for a write.
  */
 static uint32_t fd_mode_of(fd_entry_t *e)
 {
@@ -831,7 +832,7 @@ static uint32_t fd_mode_of(fd_entry_t *e)
     if (ops_offset_moves(e)) {
         mode |= FD_MODE_POS_HELD;
     }
-    if (unlocked || file_vfs_unlocked(e)) {
+    if (unlocked || file_vfs_unlocked(e) || (e->ops && (e->ops->flags & FILE_OPS_READS_UNLOCKED))) {
         mode |= FD_MODE_READ_FREE;
     }
     if (unlocked || file_vfs_writes_unlocked(e)) {
@@ -2231,10 +2232,10 @@ static long writev(fd_entry_t *entry, uintptr_t iov_user, int iovcnt)
  * The big lock for readv or writev of the descriptor `e`, held for the call
  * (`fd_get`): none for a pipe end, a Unix socket (`file_ops_lock`) or a socket
  * `fd_net_unlocked` admits, whose operations run without it, or for an end of
- * a pseudo-terminal whose mode has the bit `free`, FD_MODE_READ_FREE or
- * FD_MODE_WRITE_FREE (`rw_call_lock`), as read and write of one do, and taken
- * for every other descriptor, whose vector paths still need it. Returns
- * whether it was taken, for `file_ops_unlock`.
+ * a pseudo-terminal or a file of /proc or /sys whose mode has the bit `free`,
+ * FD_MODE_READ_FREE or FD_MODE_WRITE_FREE (`rw_call_lock`), as read and write
+ * of one do, and taken for every other descriptor, whose vector paths still
+ * need it. Returns whether it was taken, for `file_ops_unlock`.
  */
 static int vec_call_lock(fd_entry_t *e, uint32_t free)
 {
@@ -2244,7 +2245,7 @@ static int vec_call_lock(fd_entry_t *e, uint32_t free)
     if (e && (pipe_is(e) || e->type == FD_TYPE_UNIX)) {
         return file_ops_lock(e);
     }
-    if (pty_slave_tty(e) || pty_master_link(e)) {
+    if (pty_slave_tty(e) || pty_master_link(e) || (e && e->type == FD_TYPE_PROC)) {
         return rw_call_lock(e, free);
     }
     bkl_enter();
@@ -8792,8 +8793,9 @@ long sys_openat2(isr_params_t *params)
 /**
  * A socket of the network has no operations, and its calls and its release ask
  * `fd_net_unlocked`; a description that names a file, a device node or a
- * synthetic node is released by a file system; and the description lock that
- * guards an offset (`ops_offset_moves`) is a flag the big lock guards.
+ * synthetic node is released by a file system; and an operation that moves the
+ * description's offset (`ops_offset_moves`) is one of a framebuffer, a log
+ * device or a disk, whose data the big lock still guards.
  */
 int file_ops_unlocked(const fd_entry_t *e)
 {
@@ -11027,10 +11029,11 @@ long sys_read(isr_params_t *params)
  * cannot write, or the read's own.
  *
  * Readiness is asked of the object behind the descriptor: its vtable
- * answers `poll`. No other process can take the bytes between the question
- * and the read: kernel code runs under the big lock, the switch an
+ * answers `poll`. No other process can take the bytes of a device between the
+ * question and the read: the call holds the big lock, the switch an
  * interrupt asks for waits for the system call's exit, and an interrupt
- * only adds bytes. Any other descriptor is read by `read_entry`.
+ * only adds bytes. A file of /proc or /sys, which is read without the big
+ * lock, never waits for bytes. Any other descriptor is read by `read_entry`.
  *
  * A terminal answers 0 whatever it has. Its read returns one line, and a
  * second line in the next buffer would answer a question the reader did not
