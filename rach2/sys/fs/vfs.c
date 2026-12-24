@@ -2860,10 +2860,10 @@ static int walk_by_table(const struct vfs_mount *mnt)
 }
 
 /** Whether a walk without the big lock may stand on `mnt`: a type whose names
- * the name cache keeps, which a walk needs no namespace lock for and which
- * looks names up one at a time, and whose `lookup`, `walk_attrs`, `hold` and
- * `put` run without the big lock (`reads_unlocked`), since the walk calls them
- * without it; or a type that looks a name up for such a walk itself, tmpfs
+ * the name cache keeps or counts, which a walk needs no namespace lock for and
+ * which looks names up one at a time, and whose `lookup`, `walk_attrs`, `hold`
+ * and `put` run without the big lock (`reads_unlocked`), since the walk calls
+ * them without it; or a type that looks a name up for such a walk itself, tmpfs
  * (`lookup_rcu`), or proc, sysfs and devtmpfs (`lookup_name`), where the walk
  * goes on so only as `walk_tables` says. */
 static int walk_cacheable(const struct vfs_mount *mnt)
@@ -3834,7 +3834,7 @@ static int walk_lookup_free(struct walk *w, const char *comp, void **found)
 
     rcu_read_lock();
     if (ops->lookup_rcu) {
-        rc = dcache_seen(w->seen, w->cur.node, comp)
+        rc = dcache_seen(w->seen, base, w->cur.node, comp)
                  ? ops->lookup_rcu(base, w->cur.node, comp, found)
                  : -EBUSY;
     } else {
@@ -3867,7 +3867,7 @@ static int walk_lookup_big(struct walk *w, const char *comp, void **found)
 {
     struct vfs_mount *base = mount_base(w->cur.mnt);
     int noted = base->type == &vfs_krffs_type ||
-                (walk_cacheable(base) ? dcache_seen(w->seen, w->cur.node, comp)
+                (walk_cacheable(base) ? dcache_seen(w->seen, base, w->cur.node, comp)
                                       : walk_seen_others(w->seen));
 
     if (!noted) {
@@ -4738,7 +4738,7 @@ static __inline__ int walk_plain_name(struct walk *w, struct vfs_mount *base, co
     }
     k_memcpy(w->comp, p, len);
     w->comp[len] = '\0';
-    rc = dcache_seen(w->seen, w->cur.node, w->comp)
+    rc = dcache_seen(w->seen, base, w->cur.node, w->comp)
              ? ops->lookup_rcu(base, w->cur.node, w->comp, found)
              : -EBUSY;
     if (rc != 0 && rc != -ENOENT) {
@@ -5871,10 +5871,13 @@ static int32_t read_bounced(struct vfs_mount *mnt, void *handle, uint8_t *buf, u
 }
 
 /** `vfs_write` of `buf`, `count` bytes of the caller's memory, for a type
- * that takes kernel buffers alone. */
+ * that takes kernel buffers alone. A caller that holds the file's locks gets no
+ * page of `buf` brought in, but the bytes before the first that is not there, 0
+ * when that is the first, as from a type that takes user buffers. */
 static int32_t write_bounced(struct vfs_mount *mnt, void *handle, const uint8_t *buf,
                              uint32_t count, uint64_t offset)
 {
+    int locked = mnt->type->file_locked || mnt->type->reads_unlocked;
     struct bounce b;
     uint32_t done = 0, take, left;
     int32_t n;
@@ -5882,9 +5885,10 @@ static int32_t write_bounced(struct vfs_mount *mnt, void *handle, const uint8_t 
     bounce_get(&b, count);
     do {
         take = count - done < b.size ? count - done : b.size;
-        left = (uint32_t)copy_from_buffer(b.at, buf + done, take, BUFFER_FAULT);
+        left = (uint32_t)copy_from_buffer(b.at, buf + done, take,
+                                          locked ? BUFFER_NOFAULT : BUFFER_FAULT);
         take -= left;
-        n = take == 0 ? -EFAULT
+        n = take == 0 ? (locked ? 0 : -EFAULT)
                       : mnt->type->ops->write(mount_base(mnt), handle, b.at, take, offset + done);
         if (n > 0) {
             done += (uint32_t)n;
@@ -6973,17 +6977,18 @@ static int names_kind(struct vfs_mount *mnt, int kind)
 /**
  * Begin the same change for every other walk, with the walk sequence: before
  * the type's call, `first`, and after it on a mount that sets
- * `names_after_call`, FUSE's, overlay's, ext2's and tmpfs's, whose calls may
- * wait for a process, a layer or the disk, or give way as they free a file's
- * pages, while every walk of a path would wait for the change. The change
- * then brackets only the VFS's own records, which it updates after the call,
- * and a walk that spans the call sees the sequence move; during the call the
- * directories' locks, which the caller holds and the type's lookups take,
- * keep a lookup there from its intermediate states. Each wrapper calls it
- * once with `first` set and once without, and ends the change with
- * `names_end`; `kind` is WALK_COUNTED or WALK_RENAME. The names of KRFFS have
- * no counts, and a walk without the big lock crosses the boot root by them
- * (`cached_hop`), so any change of one is of WALK_PLACES.
+ * `names_after_call`, FUSE's, overlay's, ext2's, FAT32's, exFAT's and tmpfs's,
+ * whose calls may wait for a process, a layer or the disk, or give way as they
+ * free a file's pages, while every walk of a path would wait for the change.
+ * The change then brackets only the VFS's own records, which it updates after
+ * the call, and a walk that spans the call sees the sequence move; during the
+ * call the directories' locks, or the volume's on FAT32 and exFAT, which the
+ * call holds and the type's lookups take, keep a lookup there from its
+ * intermediate states. Each wrapper calls it once with `first` set and once
+ * without, and ends the change with `names_end`; `kind` is WALK_COUNTED or
+ * WALK_RENAME. The names of KRFFS have no counts, and a walk without the big
+ * lock crosses the boot root by them (`cached_hop`), so any change of one is of
+ * WALK_PLACES.
  */
 static void names_begin(struct vfs_mount *mnt, int first, int kind)
 {

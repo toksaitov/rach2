@@ -142,6 +142,13 @@ void dcache_init(uint32_t heap_pages)
     limit = most;
 }
 
+/** Whether the names of `mnt` are asked of its type each time and counted by
+ * their directory (VFS_NAMES_ASKED). */
+static int asked(const struct vfs_mount *mnt)
+{
+    return mnt->type->name_cache == VFS_NAMES_ASKED;
+}
+
 /** Whether `mnt` keeps its names in the cache: a type that sets
  * `name_cache`, with a lookup, and whose `hold` and `hold_unless_gone` keep a
  * node, with `put_unless_last`. */
@@ -149,7 +156,7 @@ static int cacheable(const struct vfs_mount *mnt)
 {
     const struct vfs_ops *ops = mnt->type->ops;
 
-    return mnt->type->name_cache && (ops->lookup || ops->lookup_name) && ops->hold &&
+    return mnt->type->name_cache && !asked(mnt) && (ops->lookup || ops->lookup_name) && ops->hold &&
            ops->hold_unless_gone && ops->put && ops->put_unless_last;
 }
 
@@ -805,11 +812,18 @@ static __inline__ int seen_add(struct walk_seen *s, uint32_t h)
     return 1;
 }
 
-int dcache_seen(struct walk_seen *s, const void *dir, const char *name)
+/** The hash of the chain whose count tells of a change of `name` in the
+ * directory `dir` of `mnt`: the name's, or its directory's (`asked`). */
+static uint32_t count_hash(const struct vfs_mount *mnt, const void *dir, const char *name)
 {
     uint32_t len;
 
-    return seen_add(s, hash_of(dir, name, &len));
+    return hash_of(dir, asked(mnt) ? "" : name, &len);
+}
+
+int dcache_seen(struct walk_seen *s, const struct vfs_mount *mnt, const void *dir, const char *name)
+{
+    return seen_add(s, count_hash(mnt, dir, name));
 }
 
 int dcache_seen_still(const struct walk_seen *s)
@@ -831,6 +845,9 @@ int dcache_step_rcu(struct vfs_mount *mnt, void *dir, const char *name, uint32_t
     uint32_t n = s->n;
     int rc;
 
+    if (asked(mnt)) {
+        return -EAGAIN;
+    }
     key.name = name;
     key.len = len;
     key.hash = k_bytes_hash((uintptr_t)dir, name, len);
@@ -846,6 +863,9 @@ int dcache_lookup_rcu(struct vfs_mount *mnt, void *dir, const char *name, void *
 {
     struct lookup_key key;
 
+    if (asked(mnt) && !dot_name(name)) {
+        return !s || dcache_seen(s, mnt, dir, name) ? -EAGAIN : -EBUSY;
+    }
     if (!cacheable(mnt) || dot_name(name)) {
         return -EAGAIN;
     }
@@ -861,13 +881,11 @@ void dcache_count_hits(uint32_t n)
     }
 }
 
-/** The count of the chain of `name` in `dir`, or in the root of `mnt` for
- * NULL. */
+/** The count of a change of `name` in `dir`, or in the root of `mnt` for
+ * NULL (`count_hash`). */
 static struct walk_count *changes_of(const struct vfs_mount *mnt, const void *dir, const char *name)
 {
-    uint32_t len;
-
-    return &buckets[hash_of(dir ? dir : mnt->root, name, &len) & chain_mask].changes;
+    return &buckets[count_hash(mnt, dir ? dir : mnt->root, name) & chain_mask].changes;
 }
 
 void dcache_change_begin(const struct vfs_mount *mnt, const void *dir, const char *name)
