@@ -29,9 +29,10 @@
  * given or the one given is out of range. */
 #define ITCO_DEFAULT_TIMEOUT 30
 
-/* All callbacks are synchronous and do not sleep; the big lock serializes
- * the device and the feed's timer. The host test supplies the same boundary
- * over a TCO model. */
+/* All callbacks are synchronous and do not sleep; `watchdog_lock` serializes
+ * the device, the feed's timer and its thread, as Linux's `wd_data->lock` and
+ * iTCO_wdt's `io_lock` do. The host test supplies the same boundary over a TCO
+ * model. */
 struct itco {
     uint16_t (*rd)(void *ctx, unsigned reg);
     void (*wr)(void *ctx, unsigned reg, uint16_t value);
@@ -569,8 +570,9 @@ static int32_t itco_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
     return copy_to_user((void __user *)arg, &value, sizeof(value)) ? -EFAULT : 0;
 }
 
-static const struct file_ops itco_ops = {NULL,       itco_write, NULL, itco_ioctl,
-                                         itco_close, NULL,       NULL, 0};
+static const struct file_ops itco_ops = {
+    NULL,       itco_write, NULL, itco_ioctl,
+    itco_close, NULL,       NULL, FILE_OPS_UNLOCKED | FILE_OPS_OPENS_UNLOCKED};
 static struct devfs_node itco_node = {"watchdog", 10, 130, 0600, &itco_ops, itco_open, NULL, 0};
 
 /**
