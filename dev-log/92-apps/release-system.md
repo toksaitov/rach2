@@ -606,6 +606,38 @@ On 2026-12-24 `run.sh` ran in the UEFI guest, all in memory, and passed, from th
 
 The 19 power cuts and `try` and `untry` with these values did not run, nor `run.sh` on the LENOVO.
 
+## The twentieth install
+
+Task 6993 built the system of 4517eae38, the head of `later/next`, with the nineteenth install as what it replaces. Packages change this time, and not the kernel alone.
+
+| | |
+|---|---|
+| System | `/nix/store/ryz3106hidcks2cijd8pka3wg8i9s9k8-nixos-system-rach2-27.05pre-git` |
+| Kernel, x86-64 | `d3534a9bbe34203fb9dd7f7fe411f2224423e4679bdf62df6f8773dbe77d07ce` |
+| Store paths that `z3c1raab` lacks | 32: an export of 32,039,432 bytes, 103,008 KiB and 20,519 inodes on the data partition |
+
+28 of the 32 paths have one of the same name in the nineteenth system, and were compared with it file by file, with the changed store paths in the files taken as equal. What differs:
+
+* `xfce4-screensaver`: the saver and its dialog, by d6d403622, which shows the desktop's wallpaper on the lock screen.
+* `rach2-xfdesktop`: its two programs, by 66e0dac39, whose own default is Rach2's wallpaper.
+* `code-launcher`, `rider-launcher` and `rach2-containers-manual`: one manual page each. The launchers themselves are the same.
+* `tmpfiles.d` and `etc`: `rach2-vscode.conf` and `rach2-rider.conf`, which make the links `/usr/local/bin/code` and `/snap/rider/current`, by b989950d1.
+* `source`, the copy of the tree.
+
+The four without such a path are these two files and the trees behind the two links, `code-usr-local` and `rider-snap`. The other 20 have new paths for the names in them, `rach2-rdp` among them, which was built again with the same files. VS Code and Rider themselves are the installed ones. `unity-editors` is a guest's program and is not in this system.
+
+The verbs of run.sh are the seventh install's. The way back is `z3c1raab` with `51d73722785a`, and what `undo` needs goes to `/data/nixos/fixup-7c843e1bb7-20/`, beside the nineteenth's own directory. The first check of `trial` expects the eighteenth's system, `847qziig`, as the fallback of the record. After `back` the two links stay, since nothing of the old system removes them; they lead to the new system's paths until Nix's collector takes those.
+
+step.sh has one more verb, `added`, which only reads and starts none of the programs. It ends with 1 unless each of the two links is the one that the new system names, with the version, the program and Rider's plugins behind it that Unity's packages read, and unless the saver tells its dialog the wallpaper's place and the default pictures are there. `install.sh check` runs it on the new system: on the trial, so that a fault shows before the commit, and again before `accept` writes. The guest's disk leaves VS Code and Rider out, so disk.py keeps the few files of theirs that the look reads.
+
+`try` and `untry` are for a kernel alone on the twentieth system. They use its twin, `/nix/store/d5rps4vbqangdvb8r4sc16kvf2spw1lv-nixos-system-rach2-27.05pre-git`, built with one empty line more in `nix/Readme.md`: 5 paths that `ryz3106h` lacks, an export of 10,961,328 bytes, 13,520 KiB and 1,090 inodes.
+
+On 2026-12-25 `run.sh` ran in the UEFI guest, all in memory, and passed, from the nineteenth's system with the eighteenth's as the fallback of the record: `load` in 7 s, `trial` in 74 s, `commit` in 144 s and `back` in 25 s. Other loops worked on the host beside it, whose load was 14 to 23 on 10 processors. `commit` ended with `volumes`, `e2fsck` found nothing on either volume, and after `back` the slots, the block, the menu, the profile and the record were as before, and `grub.cfg` was the old one byte for byte. The four stops that are timed took 0.9 to 1.5 s each, and none waited for a unit. `added` passed on the trial and on the committed system. With the link of Rider led elsewhere, with Code's removed and with the pictures moved away it ended with 1 each time and named the fault, and it passed again after each was put back. In a second guest, on the trial, 20,000 opens each of seven paths left no more of the kernel's heap in use than before them.
+
+A walk before that one stood still in recovery, which refused the login: the guest's recovery image had an older key of the clone's. With the key added at its console it passed too, and the walk above has an image with the right key and no hand in it.
+
+The 19 power cuts and `try` and `untry` with these values did not run, nor `run.sh` on the LENOVO.
+
 ## The lock's trial
 
 [lockcheck.py](release-system/lockcheck.py) locks a remote desktop on a machine reached by SSH, in an account and by a listener that it makes and removes, and has clients of other sizes see the prompt. Its header has the steps and the status of each end. On the LENOVO, just before the release, it is one command from the testing host, which makes the client, takes the LENOVO's lock and starts only on the kernel and the system that the script names:
