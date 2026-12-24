@@ -102,6 +102,7 @@ C_SRC_SHARED = kernel.c \
     sys/fs/ext2_check.c \
     sys/fs/ext2_dir.c \
     sys/fs/ext2_file.c \
+    sys/fs/ext2_fresh.c \
     sys/fs/ext2_inode.c \
     sys/fs/ext2_journal.c \
     sys/fs/ext2_map.c \

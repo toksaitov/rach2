@@ -23,6 +23,7 @@
  * fuzz-deps: rach2/sys/fs/ext2_alloc.c rach2/sys/fs/ext2_batch.c
  * fuzz-deps: rach2/sys/fs/ext2_check.c rach2/sys/fs/ext2_dir.c
  * fuzz-deps: rach2/sys/fs/ext2_file.c rach2/sys/fs/ext2_acl.c
+ * fuzz-deps: rach2/sys/fs/ext2_fresh.c
  * fuzz-deps: rach2/sys/fs/ext2_admit.c rach2/sys/fs/ext2_inode.c
  * fuzz-deps: rach2/sys/fs/ext2_map.c rach2/sys/fs/ext2_meta.c
  * fuzz-deps: rach2/sys/fs/ext2_names.c rach2/sys/fs/ext2_order.c

@@ -1969,31 +1969,38 @@ static int rename_by(struct vfs_mount *mnt, void *olddir, const char *oldname, v
 }
 
 /**
- * Before a rename that is to replace a file with another, on a volume with a
- * journal: give the pages of the file that comes their blocks, where stores
- * through a mapping have none yet (`ext2_data_place`), so that no commit has
- * the new name without them, as Linux's `ext4_rename` does. The caller holds
- * the locks `ext2_rename` wants, under which neither name changes, and is not
- * admitted yet. The rename goes on after any failure, as Linux's does: it looks
- * the names up again itself, and a page that could not be written is reported
- * by the file's next `fsync`.
+ * Before a rename on a volume with a journal: have the file's data go to the
+ * disk before a commit has the new name. Its fresh blocks are told to the
+ * volume (`ext2_fresh_place`), and where the file is to replace another, its
+ * pages get their blocks first, where stores through a mapping have none yet
+ * (`ext2_data_place`), as Linux's `ext4_rename` sees to for both. The caller
+ * holds the locks `ext2_rename` wants, under which neither name changes, and is
+ * not admitted yet. The rename goes on after any failure, as Linux's does: it
+ * looks the names up again itself, and a page that could not be written is
+ * reported by the file's next `fsync`.
  */
 void ext2_rename_place(struct vfs_mount *mnt, void *olddir, const char *oldname, void *newdir,
                        const char *newname)
 {
-    void *n, *victim;
+    struct ext2_mount *em = ext2_em_of(mnt);
+    void *n, *victim = 0;
 
-    if (!ext2_em_of(mnt)->journal || k_strlen(newname) > EXT2_NAME_MAX ||
-        ext2_lookup(mnt, newdir, newname, &victim) != 0) {
+    if (!em->journal || k_strlen(newname) > EXT2_NAME_MAX) {
         return;
     }
-    if (ext2_lookup(mnt, olddir, oldname, &n) == 0) {
-        if (n != victim && (((struct ext2_node *)n)->mode & S_IFMT_) == S_IFREG_) {
-            (void)ext2_data_place(ext2_em_of(mnt), n);
+    if (ext2_lookup(mnt, newdir, newname, &victim) != 0) {
+        victim = 0;
+    }
+    if ((victim || em->fresh) && ext2_lookup(mnt, olddir, oldname, &n) == 0) {
+        if (victim && n != victim && (((struct ext2_node *)n)->mode & S_IFMT_) == S_IFREG_) {
+            (void)ext2_data_place(em, n);
         }
+        ext2_fresh_place(em, n);
         ext2_put(mnt, n);
     }
-    ext2_put(mnt, victim);
+    if (victim) {
+        ext2_put(mnt, victim);
+    }
 }
 
 /**

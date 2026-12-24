@@ -89,21 +89,34 @@ int ext2_em_write_out(struct vfs_mount *mnt)
     return rc;
 }
 
-/** Whether node `n` owes a store: it has its mark (`n->unstored`), or it is
+/** Whether what the block cache has of the inode of `n` is behind the node: a
+ * change of it is not stored, or the file has fresh blocks or a size that wait
+ * for its data (ext2_fresh.c). */
+int ext2_node_behind(const struct ext2_node *n)
+{
+    return n->unstored || n->fresh;
+}
+
+/** Whether node `n` owes a store: it is behind (`ext2_node_behind`), or it is
  * fenced (`n->fenced`), whose store is refused, so that a sync, the valid bit
  * and a remount's check count it as one that failed. */
 int ext2_node_owes(const struct ext2_node *n)
 {
-    return n->unstored || n->fenced;
+    return ext2_node_behind(n) || n->fenced;
 }
 
-/** Store the inode of `n`, on a volume with a journal in a handle of its own. 0
- * or -errno, with the mark kept. */
+/** Store the inode of `n`, on a volume with a journal in a handle of its own
+ * and after its fresh blocks (`ext2_fresh_end`). 0 or -errno, with the mark
+ * kept. */
 static int node_store(struct ext2_mount *em, struct ext2_node *n)
 {
     struct ext2_tx tx;
-    int rc = ext2_tx_begin(em, &tx, 2, 0);
+    int rc = ext2_fresh_end(em, n);
 
+    if (rc != 0 || (!n->unstored && !n->fenced)) {
+        return rc;
+    }
+    rc = ext2_tx_begin(em, &tx, 2, 0);
     if (rc == 0) {
         rc = ext2_inode_store(em, n);
         ext2_tx_note(em, n, 1);
@@ -523,9 +536,11 @@ int ext2_sync(struct vfs_mount *mnt)
  * pages of a file system made read-only; one that does not write
  * (`ext2_writes`), a failed one among them, waits for a sync, which tries
  * the device again. The batch's age and the mount's mode are read without
- * their locks, a look that the next turn corrects. 1 after a drain, 0 when
- * there was nothing old enough, or the drain's -errno, recorded as the
- * batch's error.
+ * their locks, a look that the next turn corrects. Files being written on a
+ * volume with a journal have their data written and their blocks told at every
+ * turn, whatever `before` is (`ext2_fresh_turn`), since no commit does the
+ * first. 1 after a drain, 0 when there was nothing old enough, or the drain's
+ * -errno, recorded as the batch's error.
  */
 int ext2_writeback_old(struct vfs_mount *mnt, uint64_t before)
 {
@@ -534,6 +549,7 @@ int ext2_writeback_old(struct vfs_mount *mnt, uint64_t before)
 
     if (ext2_writes(em)) {
         (void)late_free_admitted(em, before);
+        ext2_fresh_turn(em);
     }
     if (!ext2_writes(em) || !ext2_batch_pending(em) || em->wb->born > before) {
         return 0;
@@ -989,7 +1005,9 @@ static int node_write_out(struct vfs_mount *mnt, struct ext2_node *n, int data_o
  * the node's table block takes the node table's lock (`table_unsynced`). A
  * success notes the changes of the file it covers, those counted before it
  * began (`n->data_synced`). On a volume with a journal the writes of any file
- * and the wait for its commit are `ext2_node_commit`'s.
+ * and the wait for its commit are `ext2_node_commit`'s. A file with fresh
+ * blocks has its data written before they are told to the volume, so that the
+ * commit that has them, which others wait for too, has little of it left.
  */
 static int file_sync(struct vfs_mount *mnt, void *handle, int data_only)
 {
@@ -999,6 +1017,9 @@ static int file_sync(struct vfs_mount *mnt, void *handle, int data_only)
     int rc;
 
     rc = ext2_writeback_drain(em);
+    if (rc == 0 && n && n->fresh && ext2_writes(em)) {
+        rc = ext2_commit_data(em, n->ino, 0, ~(uint64_t)0);
+    }
     if (rc != 0) {
         rc = ext2_writeback_error(em, rc);
     } else if (n && ext2_writes(em) && (rc = ext2_node_write_marked(em, n)) != 0) {

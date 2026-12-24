@@ -6,7 +6,7 @@
     {
       "case_id": "host.ahcisafe.abort",
       "behavior": "eight writers of numbered blocks on an ext2 volume of QEMU's AHCI disk, the even ones through the page cache with an fdatasync after every eighth write and the odd ones with O_DIRECT, each block read back at once, until QEMU's blkdebug fails writer 1's write 64 with EIO, which the disk reports as an aborted command while the others' commands wait; every block is then read back",
-      "units": ["ahcisafe", "rach2/sys/block/ahci.c", "rach2/sys/block/request.c", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_sync.c", "tests/system/ahcisafe/check.py", "tests/system/ahcisafe/load.c"],
+      "units": ["ahcisafe", "rach2/sys/block/ahci.c", "rach2/sys/block/request.c", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_fresh.c", "rach2/sys/fs/ext2_sync.c", "tests/system/ahcisafe/check.py", "tests/system/ahcisafe/load.c"],
       "domain": "host",
       "architectures": ["i686", "x86_64"],
       "workload": {"arguments": ["ahcisafe", "abort"], "inputs": {}, "repetitions": 1, "seed": null},
@@ -33,7 +33,7 @@
     {
       "case_id": "host.ahcisafe.stall",
       "behavior": "the same writers until each has 32 writes acknowledged, then QEMU's blkdebug holds the next write the disk takes past the request deadline of 2 s a period, while the others wait behind it, until every writer has stopped, when the write goes on; every block is then read back",
-      "units": ["ahcisafe", "rach2/sys/block/ahci.c", "rach2/sys/block/request.c", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_sync.c", "tests/system/ahcisafe/check.py", "tests/system/ahcisafe/load.c"],
+      "units": ["ahcisafe", "rach2/sys/block/ahci.c", "rach2/sys/block/request.c", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_fresh.c", "rach2/sys/fs/ext2_sync.c", "tests/system/ahcisafe/check.py", "tests/system/ahcisafe/load.c"],
       "domain": "host",
       "architectures": ["i686", "x86_64"],
       "workload": {"arguments": ["ahcisafe", "stall"], "inputs": {}, "repetitions": 1, "seed": null},
@@ -60,7 +60,7 @@
     {
       "case_id": "host.ahcisafe.reset",
       "behavior": "the same writers until each has 32 writes acknowledged, then QEMU's system_reset with commands in flight; the next boot reads every block back against the writes acknowledged before the reset",
-      "units": ["ahcisafe", "rach2/sys/block/ahci.c", "rach2/sys/block/request.c", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_sync.c", "tests/system/ahcisafe/check.py", "tests/system/ahcisafe/load.c"],
+      "units": ["ahcisafe", "rach2/sys/block/ahci.c", "rach2/sys/block/request.c", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_fresh.c", "rach2/sys/fs/ext2_sync.c", "tests/system/ahcisafe/check.py", "tests/system/ahcisafe/load.c"],
       "domain": "host",
       "architectures": ["i686", "x86_64"],
       "workload": {"arguments": ["ahcisafe", "reset"], "inputs": {}, "repetitions": 1, "seed": null},
@@ -87,7 +87,7 @@
     {
       "case_id": "host.ahcisafe.cut",
       "behavior": "the same writers, with QEMU's blklogwrites logging every write and flush, until each has 32 writes acknowledged, then QEMU killed the moment an even writer says its fdatasync has returned, the volume kept; the log is cut at the last flush before each acknowledgement the script read, and the next boot reads every block back",
-      "units": ["ahcisafe", "rach2/sys/block/ahci.c", "rach2/sys/block/request.c", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_sync.c", "tests/system/ahcisafe/check.py", "tests/system/ahcisafe/load.c"],
+      "units": ["ahcisafe", "rach2/sys/block/ahci.c", "rach2/sys/block/request.c", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_fresh.c", "rach2/sys/fs/ext2_sync.c", "tests/system/ahcisafe/check.py", "tests/system/ahcisafe/load.c"],
       "domain": "host",
       "architectures": ["i686", "x86_64"],
       "workload": {"arguments": ["ahcisafe", "cut"], "inputs": {}, "repetitions": 1, "seed": null},
