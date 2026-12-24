@@ -166,9 +166,7 @@ static void exit_drop_bkl(void)
  * what it needs. The big lock is taken by a part alone, and only where there
  * is something it guards: a PI futex held (`proc_thread_gone`), a file or an
  * object whose release needs it (`fd_end`, `vfs_dirs_put`), datagrams on the
- * loopback backlog, semaphore adjustments (`sysv_exit`), a session's
- * terminals (`proc_session_end`), and a set of namespaces with no other
- * holder (`ns_exit`).
+ * loopback backlog, and a session's terminals (`proc_session_end`).
  *
  * The thread's own part comes first: its robust futexes and the word
  * CLONE_CHILD_CLEARTID names, which are in its address space; then the

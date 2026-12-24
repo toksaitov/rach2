@@ -4317,6 +4317,29 @@ static void syscall_sched_unlock(void)
 }
 
 /**
+ * Mark the calls on System V's objects to run without the big lock, native
+ * and i386, ipc(2) among them. Linux's run under `ids->rwsem` to make and
+ * remove an object and under the object's own lock to use one (ipc/util.c):
+ * the tables have a mutex and each object a lock (ipc/sysv.c), and a segment
+ * is mapped and unmapped under its space's lock, as mmap and munmap map a
+ * file.
+ */
+static void syscall_ipc_unlock(void)
+{
+    static syscall_fn_t const calls[] = {
+        sys_ipc,    sys_semget, sys_semop,  sys_semctl, sys_semtimedop_time64,
+        sys_shmget, sys_shmctl, sys_shmat,  sys_shmdt,  sys_msgget,
+        sys_msgsnd, sys_msgrcv, sys_msgctl,
+    };
+    uint32_t i;
+
+    for (i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
+        syscall_unlock(SYSCALL_ABI_NATIVE, calls[i]);
+        syscall_unlock(SYSCALL_ABI_IA32, calls[i]);
+    }
+}
+
+/**
  * Mark the futex calls to run without the big lock, native and i386, as
  * Linux's futexes have their bucket locks alone: each names its futex and
  * reads its word under the address space's regions' lock and the bucket's
@@ -4796,6 +4819,7 @@ void init_syscall(void)
     syscall_futex_unlock();
     syscall_ids_unlock();
     syscall_sched_unlock();
+    syscall_ipc_unlock();
     syscall_ns_unlock();
     syscall_limits_unlock();
     syscall_signal_unlock();

@@ -92,9 +92,11 @@ struct tgroup {
      * Linux 6.12.115's force_sig_info_to_task does (kernel/signal.c:
      * 1348-1354). */
     uint32_t unkillable;
-    /* The process has SEM_UNDO adjustments (`sem_undo_of`), which its end
-     * applies (`sysv_exit`); set by its own threads, a fork starts at 0. */
-    uint32_t sem_undo;
+    /* The process's SEM_UNDO adjustments, one record for each set
+     * (`sem_undo_of`), which its end applies (`sysv_exit`), and the lock its
+     * threads take to look one up or enter it; a fork starts with none. */
+    struct sem_undo *sem_undo;
+    struct spinlock sem_undo_lock;
     /* A successful exec since this group was made; fork starts at 0. */
     uint32_t execed;
     /* clone with exit signal zero is reaped with __WCLONE, without SIGCHLD. */
