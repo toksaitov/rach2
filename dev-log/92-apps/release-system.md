@@ -586,6 +586,22 @@ On 2026-12-24 `run.sh` ran in the UEFI guest, all in memory, and passed, from th
 
 The 19 power cuts and `try` and `untry` with these values did not run, nor `run.sh` on the LENOVO.
 
+## The nineteenth install
+
+Task 6966 built the system of 8eb392dcc, the closed head of `later/lock-out`, whose kernel has no big lock, with the eighteenth install as what it replaces. Two changes outside the kernel give it a path of its own: `mk/host-fixtures.mk`, which is among the files the remote desktop's server is built with, and the text at the head of `nix/desktop/labwc-vfork.patch`, from which labwc is built.
+
+| | |
+|---|---|
+| System | `/nix/store/z3c1raabk9dqpi1n2382h5nan0kqhl4d-nixos-system-rach2-27.05pre-git` |
+| Kernel, x86-64 | `d9b13848b15e32d185c3e2eff2ff77f4d4304607cd157fd8a9d490f0a6fda93d` |
+| Store paths that `847qziig` lacks | 24: an export of 25,803,352 bytes, 95,672 KiB and 20,108 inodes on the data partition |
+
+No program changes. labwc and `rach2-rdp` were built again, and what names them has a new path for that. Each of the 24 paths was compared with the eighteenth's of the same name, with the changed store paths in the files taken as equal: only `source`, the copy of the tree, differs, in five files, which are the two above, `nix/Readme.md`, and `Readme.md` and `switch.py` of `tests/fixtures/user-test`. The verbs of run.sh are the seventh install's. The way back is `847qziig` with `b0e315086792`, and what `undo` needs goes to `/data/nixos/fixup-5abdd7f231-19/`. The first check of `trial` expects the seventeenth's system, `k5hvs62b`, as the fallback of the record.
+
+`try` and `untry` are for a kernel alone on the nineteenth system. They use its twin, `/nix/store/a7hrw51apa6khkfphrilvjmlq0cla0kp-nixos-system-rach2-27.05pre-git`, built with one empty line more in `nix/Readme.md`: 5 paths that `z3c1raab` lacks, an export of 10,931,392 bytes, 13,476 KiB and 1,084 inodes.
+
+In both exports each path comes after those it names.
+
 ## The lock's trial
 
 [lockcheck.py](release-system/lockcheck.py) locks a remote desktop on a machine reached by SSH, in an account and by a listener that it makes and removes, and has clients of other sizes see the prompt. Its header has the steps and the status of each end. On the LENOVO, just before the release, it is one command from the testing host, which makes the client, takes the LENOVO's lock and starts only on the kernel and the system that the script names:
