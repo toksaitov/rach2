@@ -10026,17 +10026,22 @@ static int xattr_fd_ref(const fd_entry_t *e, struct vfs_ref *ref)
 }
 
 /** Copy a call's arguments into the kernel before its path is walked, as
- * Linux's `path_setxattrat` and `path_getxattrat` do (fs/xattr.c in 6.18): the
- * name, SET's flags and value, and where the others' answer goes, whose buffer
- * `xattr_room` makes. The caller zeroes `a`, sets its operation, and frees
- * attr.value on every return. Empty SET values still have a non-NULL kernel
- * buffer. */
+ * Linux's `path_setxattrat` and `path_getxattrat` do (fs/xattr.c in 6.18):
+ * SET's flags, the name, SET's value, and where the others' answer goes, whose
+ * buffer `xattr_room` makes. The caller zeroes `a`, sets its operation, and
+ * frees attr.value on every return. Empty SET values still have a non-NULL
+ * kernel buffer. */
 static int xattr_args(isr_params_t *params, struct xattr_args *a)
 {
     struct vfs_xattr *arg = &a->attr;
     uintptr_t size;
     int rc;
 
+    if (arg->op == VFS_XATTR_SET) {
+        arg->flags = (int)SC_ARG(params, 4);
+        if (arg->flags & ~3)
+            return -EINVAL;
+    }
     if (arg->op != VFS_XATTR_LIST) {
         rc = strncpy_from_user(a->name, (const char __user *)SC_ARG(params, 1), sizeof(a->name));
         if (rc < 0)
@@ -10044,11 +10049,6 @@ static int xattr_args(isr_params_t *params, struct xattr_args *a)
         if (!rc)
             return -ERANGE;
         arg->name = a->name;
-    }
-    if (arg->op == VFS_XATTR_SET) {
-        arg->flags = (int)SC_ARG(params, 4);
-        if (arg->flags & ~3)
-            return -EINVAL;
     }
     if (arg->op == VFS_XATTR_REMOVE)
         return 0;
