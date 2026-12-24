@@ -137,21 +137,17 @@ a nanosecond left, its signal not yet delivered.
 The time left is counted from the reading of the clock the timer was moved
 on by, as Linux's common_timer_get counts both from one reading.
 .Pp
-The timer tick, which runs without the big lock, finds an expiration and
-leaves its signal for the next holder of the lock.
-The interrupt between ticks tries the lock and posts the signal at once
-when it succeeds; otherwise a later tick that takes the lock posts it,
-which may come some ticks after the expiration.
-The expirations counted until then join that one signal, whose delivery
-counts them with the other intervals since.
+An expiration posts its signal at once, from the timer's own interrupt or,
+for a clock of processor time, from the scheduler tick that uses up the
+time.
+The expirations that come while the signal is pending join it, and its
+delivery counts them with the other intervals since.
 A
 .Fn timer_settime
 or a
 .Fn timer_delete
-posts such a signal first, as Linux sent it at expiration, whether its
-expiration is the setting's first or one after the setting's last signal
-was taken, and drops the expirations that joined it, since Linux stops the
-timer once its signal is queued; an
+leaves a signal that is pending and drops the expirations that joined it,
+since Linux stops the timer once its signal is queued; an
 .Xr execve 2
 drops it with the timers' other signals.
 .Pp

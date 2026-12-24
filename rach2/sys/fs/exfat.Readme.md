@@ -6,7 +6,7 @@
 
 * `vfs_exfat_type` (`exfat.h`) is the type `exfat` of `mount(2)`, on a partition, a stick or a loop device ([vfs.Readme.md](vfs.Readme.md)). `MS_RDONLY` gives a read-only mount, and the options are those of `vfat`: `umask=`, `uid=`, `gid=` and `ro`. A remount between read-only and writable is `EINVAL` ([mount(2)](../../../man/man2/mount.2)).
 * What each call does on this type is in its manual page: [stat(2)](../../../man/man2/stat.2), [statfs(2)](../../../man/man2/statfs.2), [open(2)](../../../man/man2/open.2), [chmod(2)](../../../man/man2/chmod.2), [chown(2)](../../../man/man2/chown.2), [mkdir(2)](../../../man/man2/mkdir.2), [rename(2)](../../../man/man2/rename.2), [link(2)](../../../man/man2/link.2), [truncate(2)](../../../man/man2/truncate.2), [getdents64(2)](../../../man/man2/getdents64.2), [fcntl(2)](../../../man/man2/fcntl.2) and [sync(2)](../../../man/man2/sync.2).
-* Every change runs under the mount's namespace lock. The caller holds it for `create`, `unlink`, `mkdir`, `rmdir` and `rename`, and the driver takes it for `write`, `truncate`, `setattr`, `fsync`, `sync`, the first free count of `statfs` and the last `put` of an unlinked file; a change made without it panics. Reads, lookups and listings run without it, and no operation takes the big lock.
+* Every change runs under the mount's namespace lock. The caller holds it for `create`, `unlink`, `mkdir`, `rmdir` and `rename`, and the driver takes it for `write`, `truncate`, `setattr`, `fsync`, `sync`, the first free count of `statfs` and the last `put` of an unlinked file; a change made without it panics. Reads, lookups and listings run without it.
 
 ## Design
 
