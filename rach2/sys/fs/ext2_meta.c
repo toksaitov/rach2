@@ -169,19 +169,19 @@ static const struct read_rule {
  * Linux's `ext2_error` reports a block outside the data zone. 0 for a block
  * that may hold data. The caller holds no buffer.
  */
-int ext2_zone_check(struct ext2_mount *em, uint32_t ino, const char *what, uint32_t b)
+int ext2_zone_check(struct ext2_mount *em, uint32_t ino, const char *what, ext2_blk_t b)
 {
     if (ext2_data_block_ok(em, b)) {
         return 0;
     }
-    klog(KLOG_WARN, "ext2", "inode %d: %s %d is out of range", (int)ino, what, (int)b);
+    klog(KLOG_WARN, "ext2", "inode %d: %s %lu is out of range", (int)ino, what, (unsigned long)b);
     ext2_mark_error(em);
     return -EIO;
 }
 
 /** The rule of `kind` before a read of block `b` of inode `ino`: 0, or
  * -EIO reported for a block outside the data zone. */
-static int read_before(struct ext2_mount *em, int kind, uint32_t ino, uint32_t b)
+static int read_before(struct ext2_mount *em, int kind, uint32_t ino, ext2_blk_t b)
 {
     return read_rules[kind].zone ? ext2_zone_check(em, ino, read_rules[kind].what, b) : 0;
 }
@@ -190,16 +190,16 @@ static int read_before(struct ext2_mount *em, int kind, uint32_t ino, uint32_t b
  * inode at 0, that failed with `rc`: an -EIO logged and reported when the
  * kind reports one; -EAGAIN never. Returns `rc`. The caller holds no
  * buffer. */
-static int read_failed(struct ext2_mount *em, int kind, uint32_t ino, uint32_t b, int rc)
+static int read_failed(struct ext2_mount *em, int kind, uint32_t ino, ext2_blk_t b, int rc)
 {
     if (rc != -EIO || !read_rules[kind].report) {
         return rc;
     }
     if (ino != 0) {
-        klog(KLOG_WARN, "ext2", "inode %d: %s %d cannot be read", (int)ino, read_rules[kind].what,
-             (int)b);
+        klog(KLOG_WARN, "ext2", "inode %d: %s %lu cannot be read", (int)ino, read_rules[kind].what,
+             (unsigned long)b);
     } else {
-        klog(KLOG_WARN, "ext2", "%s %d cannot be read", read_rules[kind].what, (int)b);
+        klog(KLOG_WARN, "ext2", "%s %lu cannot be read", read_rules[kind].what, (unsigned long)b);
     }
     ext2_mark_error(em);
     return rc;
@@ -215,7 +215,7 @@ static int read_failed(struct ext2_mount *em, int kind, uint32_t ino, uint32_t b
  */
 struct bbuf *ext2_block_get(struct ext2_mount *em, int kind, uint32_t ino, uint64_t blk, int *rc)
 {
-    uint32_t b = (uint32_t)((blk << BCACHE_BLOCK_SHIFT) >> em->block_shift);
+    ext2_blk_t b = (blk << BCACHE_BLOCK_SHIFT) >> em->block_shift;
     struct bbuf *buf;
 
     *rc = read_before(em, kind, ino, b);
@@ -256,7 +256,7 @@ static struct bbuf *cache_share(struct ext2_mount *em, int kind, uint64_t blk)
  * an image of it. The caller has the lock that keeps the block's bytes, so no
  * image is made of it meanwhile.
  */
-struct bbuf *ext2_block_share(struct ext2_mount *em, int kind, uint32_t b, const uint8_t **data)
+struct bbuf *ext2_block_share(struct ext2_mount *em, int kind, ext2_blk_t b, const uint8_t **data)
 {
     uint64_t off = (uint64_t)b * em->block_size;
     uint32_t in = (uint32_t)off & (BCACHE_BLOCK_BYTES - 1);
@@ -291,7 +291,7 @@ int ext2_read_bytes(struct ext2_mount *em, int kind, uint32_t ino, uint64_t off,
                     uint32_t len)
 {
     uint8_t *out = dst;
-    uint32_t block = (uint32_t)(off >> em->block_shift);
+    ext2_blk_t block = off >> em->block_shift;
     int rc = read_before(em, kind, ino, block);
 
     if (rc != 0) {
@@ -421,7 +421,7 @@ int ext2_data_run_ok(const struct ext2_mount *em, ext2_blk_t blk, uint32_t count
 }
 
 /** Whether block `b` may hold data (`ext2_data_run_ok`). */
-int ext2_data_block_ok(const struct ext2_mount *em, uint32_t b)
+int ext2_data_block_ok(const struct ext2_mount *em, ext2_blk_t b)
 {
     return ext2_data_run_ok(em, b, 1);
 }
@@ -779,11 +779,12 @@ static int meta_hold(struct ext2_mount *em, int kind, ext2_blk_t blk, int use, s
 
     m->b = 0;
     if (use != META_READ && !ext2_writes(em)) {
-        klog(KLOG_WARN, "ext2", "write refused: the mount is read-only: block %d", (int)blk);
+        klog(KLOG_WARN, "ext2", "write refused: the mount is read-only: block %lu",
+             (unsigned long)blk);
         return -EROFS;
     }
     if (ext2_writeback_has(em, (uint32_t)cached)) {
-        klog(KLOG_WARN, "ext2", "block %d is in the write batch", (int)blk);
+        klog(KLOG_WARN, "ext2", "block %lu is in the write batch", (unsigned long)blk);
         return -EIO;
     }
     m->em = em;
@@ -794,11 +795,11 @@ static int meta_hold(struct ext2_mount *em, int kind, ext2_blk_t blk, int use, s
     if (use == META_NEW) {
         m->b = ext2_cache_get(em, cached, em->block_size == BCACHE_BLOCK_BYTES, &rc);
     } else {
-        rc = read_before(em, read, ino, (uint32_t)blk);
+        rc = read_before(em, read, ino, blk);
         if (rc == 0) {
             m->b = volume_get(em, cached, &rc);
             if (!m->b) {
-                (void)read_failed(em, read, ino, (uint32_t)blk, rc);
+                (void)read_failed(em, read, ino, blk, rc);
             }
         }
     }
@@ -853,8 +854,8 @@ int ext2_meta_get(struct ext2_mount *em, int kind, uint32_t ino, ext2_blk_t blk,
                   struct ext2_meta *m)
 {
     if (kind == META_DIR || kind == META_EXTENT) {
-        klog(KLOG_WARN, "ext2", "block %d of kind %d is asked for without its node: refused",
-             (int)blk, kind);
+        klog(KLOG_WARN, "ext2", "block %lu of kind %d is asked for without its node: refused",
+             (unsigned long)blk, kind);
         m->b = 0;
         return -EIO;
     }

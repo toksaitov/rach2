@@ -269,7 +269,7 @@ static int check_header(const uint8_t *h, uint64_t have, uint32_t *pages)
 }
 
 /* The `bmap` of `vfs_ops`. */
-typedef int (*bmap_fn)(struct vfs_mount *mnt, void *node, uint32_t index, uint32_t *block,
+typedef int (*bmap_fn)(struct vfs_mount *mnt, void *node, uint32_t index, uint64_t *block,
                        uint32_t *size);
 
 /**
@@ -280,13 +280,14 @@ typedef int (*bmap_fn)(struct vfs_mount *mnt, void *node, uint32_t index, uint32
 static int page_sector(bmap_fn bmap, struct vfs_mount *mnt, void *node, uint32_t page, uint32_t bs,
                        uint64_t *lba)
 {
-    uint32_t first = 0, b = 0, j, per;
+    uint64_t first = 0, b = 0;
+    uint32_t j, per;
     int rc, apart = 0;
 
     if (bs > PAGE_SIZE) {
         per = bs / PAGE_SIZE;
         rc = bmap(mnt, node, page / per, &first, &bs);
-        *lba = first ? (uint64_t)first * (bs / BLOCK_SECTOR_SIZE) +
+        *lba = first ? first * (bs / BLOCK_SECTOR_SIZE) +
                            (uint64_t)(page % per) * (PAGE_SIZE / BLOCK_SECTOR_SIZE)
                      : 0;
         return rc;
@@ -306,7 +307,7 @@ static int page_sector(bmap_fn bmap, struct vfs_mount *mnt, void *node, uint32_t
         }
         apart |= b != first + j;
     }
-    *lba = (uint64_t)first * (bs / BLOCK_SECTOR_SIZE);
+    *lba = first * (bs / BLOCK_SECTOR_SIZE);
     return apart;
 }
 
@@ -354,7 +355,8 @@ static int map_file(const struct swap_file *sf, struct swap_area *a)
 {
     struct vfs_mount *mnt = sf->mnt->bind_of ? sf->mnt->bind_of : sf->mnt;
     bmap_fn bmap = mnt->type->ops->bmap;
-    uint32_t cap = 0, page, bs = 0, b;
+    uint32_t cap = 0, page, bs = 0;
+    uint64_t b;
     int rc = bmap(mnt, sf->node, 0, &b, &bs);
 
     if (rc == 0 && (bs < BLOCK_SECTOR_SIZE || (bs & (bs - 1u)) != 0)) {

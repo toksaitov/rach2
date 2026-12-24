@@ -807,7 +807,7 @@ int ext2_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int stamp_
         ext2_stamp(n, T_MTIME | T_CTIME);
         rc = ext2_inode_store(em, n);
         if (rc == 0 && ((uint32_t)size & (em->block_size - 1)) != 0) {
-            uint32_t b;
+            ext2_blk_t b;
 
             rc = ext2_block_at(em, n, (uint32_t)(size >> em->block_shift), &b);
             if (rc == 0 && b != 0) {

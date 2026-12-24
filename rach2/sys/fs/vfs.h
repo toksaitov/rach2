@@ -538,7 +538,7 @@ struct vfs_ops {
      * bytes into `*size`, as Linux's `bmap`; for a swap file, whose pages
      * swap writes straight to the device. 0 or a negative errno. NULL for
      * a type that keeps no such map, whose files swapon(2) refuses. */
-    int (*bmap)(struct vfs_mount *mnt, void *node, uint32_t index, uint32_t *block, uint32_t *size);
+    int (*bmap)(struct vfs_mount *mnt, void *node, uint32_t index, uint64_t *block, uint32_t *size);
     /* The sleeping lock `lock_node` takes for the held node `node`, for a
      * caller that may only try it and must not reach the work the type's
      * `unlock_node` does at a call's end (`vfs_node_trylock`). NULL for a

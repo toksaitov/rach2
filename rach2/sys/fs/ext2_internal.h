@@ -1113,9 +1113,9 @@ int ext2_meta_put(struct ext2_meta *m, int changed);
 int ext2_device_lost(const struct ext2_mount *em);
 void ext2_plan_begin(struct ext2_mount *em, int tries);
 uint32_t ext2_plan_end(struct ext2_mount *em);
-int ext2_zone_check(struct ext2_mount *em, uint32_t ino, const char *what, uint32_t b);
+int ext2_zone_check(struct ext2_mount *em, uint32_t ino, const char *what, ext2_blk_t b);
 struct bbuf *ext2_block_get(struct ext2_mount *em, int kind, uint32_t ino, uint64_t blk, int *rc);
-struct bbuf *ext2_block_share(struct ext2_mount *em, int kind, uint32_t b, const uint8_t **data);
+struct bbuf *ext2_block_share(struct ext2_mount *em, int kind, ext2_blk_t b, const uint8_t **data);
 /**
  * Cache block `blk` of the volume, held, as `bcache_get` gives it, or as
  * `bcache_get_blank` with `blank` set, waiting while the cache has no buffer
@@ -1139,7 +1139,7 @@ int ext2_has_super(const struct ext2_mount *em, uint32_t g);
 uint32_t ext2_gd_blocks(const struct ext2_mount *em);
 uint32_t ext2_inode_table_blocks(const struct ext2_mount *em);
 int ext2_data_run_ok(const struct ext2_mount *em, ext2_blk_t blk, uint32_t count);
-int ext2_data_block_ok(const struct ext2_mount *em, uint32_t b);
+int ext2_data_block_ok(const struct ext2_mount *em, ext2_blk_t b);
 int ext2_write_owned(struct ext2_mount *em, uint32_t owner, uint64_t off, const void *src,
                      uint32_t len, int sync);
 int ext2_write_bytes(struct ext2_mount *em, uint64_t off, const void *src, uint32_t len, int sync);
@@ -1154,7 +1154,8 @@ int ext2_map_find(struct ext2_mount *em, const struct ext2_node *n, uint32_t ind
 int ext2_map(struct ext2_mount *em, struct ext2_node *n, uint32_t index, uint32_t most, int how,
              struct ext2_run *run);
 int ext2_unmap(struct ext2_mount *em, struct ext2_node *n, uint32_t from, uint32_t to);
-int ext2_block_at(struct ext2_mount *em, const struct ext2_node *n, uint32_t index, uint32_t *out);
+int ext2_block_at(struct ext2_mount *em, const struct ext2_node *n, uint32_t index,
+                  ext2_blk_t *out);
 uint32_t ext2_pointer_levels(const struct ext2_mount *em, uint32_t index);
 int ext2_punch(struct ext2_mount *em, struct ext2_node *n, uint32_t keep);
 int ext2_map_alloc(struct ext2_mount *em, struct ext2_node *n, uint32_t index, uint32_t *out,

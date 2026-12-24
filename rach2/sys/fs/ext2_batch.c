@@ -702,7 +702,7 @@ static void writeback_commit(struct ext2_mount *em, struct ext2_node *n, uint64_
 static void writeback_fetch(struct ext2_mount *em, struct ext2_node *n, uint64_t offset,
                             uint32_t len)
 {
-    uint32_t block = 0;
+    ext2_blk_t block = 0;
 
     ext2_volume_fetch(em, ext2_inode_offset(em, n->ino) >> BCACHE_BLOCK_SHIFT);
     if (ext2_block_at(em, n, (uint32_t)(offset >> 12), &block) == 0 && block != 0 &&
@@ -1194,7 +1194,8 @@ void ext2_writeback_close(struct ext2_mount *em, const struct ext2_node *node)
 int ext2_writeback_contiguous(struct ext2_mount *em, struct ext2_node *n, uint64_t offset,
                               uint32_t count)
 {
-    uint32_t first, last, i, block;
+    uint32_t first, last, i;
+    ext2_blk_t block;
     int rc;
 
     if (offset > n->size || (offset < n->size && count > n->size - offset)) {
