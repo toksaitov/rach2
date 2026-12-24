@@ -3006,6 +3006,25 @@ int vfs_attrs_unlocked(const struct vfs_mount *m)
     return m->type->reads_unlocked;
 }
 
+/** The walk of a call on attributes, which no row makes: a miss. */
+int vfs_resolve_attrs(const struct vfs_ref *start, struct walk_seen *seen, const char *path,
+                      int flags, struct vfs_ref *out, int *big)
+{
+    (void)start;
+    (void)seen;
+    (void)path;
+    (void)flags;
+    (void)out;
+    *big = 0;
+    return VFS_CACHED_MISS;
+}
+
+/** The namespace lock such a walk may leave: none is left here. */
+void vfs_attrs_unlock(struct vfs_mount *mnt)
+{
+    (void)mnt;
+}
+
 /** vfs.c's: the type's pin of `node`; a mount is its own base here. */
 int vfs_pin(struct vfs_mount *mnt, void *node, void **token)
 {
