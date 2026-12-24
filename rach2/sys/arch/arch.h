@@ -221,7 +221,7 @@ void arch_mm_release(struct mm *mm);
 
 /** Give `to`, fork's copy of the address space `from`, a copy of what the
  * architecture keeps with it: 0, or -ENOMEM, and `to` is put. */
-int arch_mm_copy(struct mm *to, const struct mm *from);
+int arch_mm_copy(struct mm *to, struct mm *from);
 
 /** Make the saved frame `p` start a new program image: at `entry`, with the
  * stack pointer `sp`, the general registers cleared (on i686 all but EAX,

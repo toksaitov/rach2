@@ -51,20 +51,38 @@ struct kcmp_epoll {
 };
 
 /* The keys that hide the objects' addresses while keeping an order, one
- * pair for each kind, drawn at the first call, as Linux's cookies. */
+ * pair for each kind, as Linux's cookies, drawn once, at the first call, under
+ * `cookies_lock`: with other keys two answers would not keep one order. */
 static uintptr_t cookies[KCMP_TYPES][2];
-static int cookies_drawn;
+static volatile int cookies_drawn;
+static struct mutex cookies_lock = {0,
+                                    -1,
+                                    0,
+                                    {0}
+#ifdef RACH2_LOCKDEP
+                                    ,
+                                    LOCKDEP_MAP_STATIC("kcmp_cookies")
+#endif
+};
 
-/** Draw the keys; the multiplier is odd with its top bit set, as Linux's. */
+/** Draw the keys if no call has; the multiplier is odd with its top bit set,
+ * as Linux's. */
 static void draw_cookies(void)
 {
     int i;
 
-    krandom_bytes(cookies, sizeof(cookies));
-    for (i = 0; i < KCMP_TYPES; i++) {
-        cookies[i][1] |= ~(~(uintptr_t)0 >> 1) | 1u;
+    if (cookies_drawn) {
+        return;
     }
-    cookies_drawn = 1;
+    mutex_lock(&cookies_lock);
+    if (!cookies_drawn) {
+        krandom_bytes(cookies, sizeof(cookies));
+        for (i = 0; i < KCMP_TYPES; i++) {
+            cookies[i][1] |= ~(~(uintptr_t)0 >> 1) | 1u;
+        }
+        cookies_drawn = 1;
+    }
+    mutex_unlock(&cookies_lock);
 }
 
 /** The order of two objects of kind `type`: 0 for the same, 1 when the
@@ -103,11 +121,10 @@ static const struct open_file *file_of(const process_t *t, uintptr_t idx)
 }
 
 /** Hold in `e` what KCMP_EPOLL_TFD compares: the file of `t1`'s descriptor
- * `idx1` and the epoll set of `t2` that the slot names, each of which its
- * owner may close and free meanwhile without the big lock, as Linux's
- * kcmp_epoll_target holds the files it finds. 0, or -EFAULT for a slot that
- * could not be read, or -EBADF; what is held is `kcmp_epoll_end`'s to give
- * back whatever the answer. */
+ * `idx1` and the epoll set of `t2` that the slot names, each of which its owner
+ * may close and free meanwhile, as Linux's kcmp_epoll_target holds the files it
+ * finds. 0, or -EFAULT for a slot that could not be read, or -EBADF; what is
+ * held is `kcmp_epoll_end`'s to give back whatever the answer. */
 static long kcmp_epoll_hold(const process_t *t1, const process_t *t2, uintptr_t idx1,
                             struct kcmp_epoll *e)
 {
@@ -160,9 +177,6 @@ static long kcmp_tasks(const process_t *t1, const process_t *t2, int type, uintp
 
     if (!may_inspect(t1) || !may_inspect(t2)) {
         return -EPERM;
-    }
-    if (!cookies_drawn) {
-        draw_cookies();
     }
     switch (type) {
     case KCMP_FILE:
@@ -234,6 +248,7 @@ long sys_kcmp(isr_params_t *params)
     process_t *t1, *t2;
     long rc = -ESRCH;
 
+    draw_cookies();
     e.held = 0;
     e.named = type == KCMP_EPOLL_TFD &&
               copy_from_user(&e.slot, (const void __user *)SC_ARG(params, 4), sizeof(e.slot)) == 0;
