@@ -199,6 +199,18 @@ int jbd2_super_read(const uint8_t *raw, uint32_t block_size, uint32_t blocks,
 void jbd2_super_tail(uint8_t *raw, const struct jbd2_super *super, uint32_t sequence,
                      uint32_t start);
 
+/* ---- the older checksum of a transaction ---- */
+
+/** Fill the 256 numbers at `table` for `jbd2_crc_be`: the CRC-32 whose first
+ * bit is a byte's highest, Linux's `crc32_be`, which JBD2_COMPAT_CHECKSUM
+ * has. */
+void jbd2_crc_be_fill(uint32_t *table);
+
+/** Carry that CRC over the `len` bytes at `p`, with no inversion. A commit
+ * block has it from ~0u over each descriptor of its transaction and the blocks
+ * the descriptor names, as the log holds them. */
+uint32_t jbd2_crc_be(const uint32_t *table, uint32_t crc, const uint8_t *p, uint32_t len);
+
 /* ---- the replay ---- */
 
 /* What a mount does about a journal, by `jbd2_mount_choice`. */
