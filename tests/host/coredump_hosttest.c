@@ -138,17 +138,17 @@ int vdso_is_data(const struct vm_file *f)
     return 0;
 }
 
-/** The physical address of the page at `addr`: 0x100000 for every page of a
- * region but the second page of a longer one, and 0, no page, for that page
- * and outside every region. */
-uintptr_t paging_user_phys(page_dir_t *dir, uintptr_t addr)
+/** Whether the process has the page at `addr`: 1 for every page of a region
+ * but the second page of a longer one, and 0 for that page and outside every
+ * region. */
+int paging_user_backed(page_dir_t *dir, uintptr_t addr)
 {
     uint32_t i;
 
     (void)dir;
     for (i = 0; i < space.vm.count; i++) {
         if (addr >= model_regions[i].start && addr < model_regions[i].end) {
-            return addr - model_regions[i].start == PAGE_SIZE ? 0 : 0x100000u;
+            return addr - model_regions[i].start != PAGE_SIZE;
         }
     }
     return 0;

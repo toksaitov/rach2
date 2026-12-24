@@ -575,15 +575,27 @@ static uintptr_t region_file_size(const struct core_region *r)
                : 0u;
 }
 
+/** Whether `mm` has a page at `addr`, in memory or in swap
+ * (`paging_user_backed`). */
+static int page_had(struct mm *mm, uintptr_t addr)
+{
+    int had;
+
+    mm_read_begin(mm);
+    had = paging_user_backed(mm->dir, addr);
+    mm_read_end(mm);
+    return had;
+}
+
 /**
- * Write the pages of region `r`: a page the process has, read through its
- * address space; a page of a file it never touched, brought in from the
- * file as a read of /proc/PID/mem brings it, as Linux's dump brings it,
- * since a debugger reads the file's bytes from the core, among them the
- * version of libc that libthread_db checks; and a hole for a page of
- * anonymous memory it never touched. Each page is looked up in the address
- * space as it is read, so a page another process sharing the space has
- * unmapped since the regions were taken is a hole. The vDSO's data page is
+ * Write the pages of region `r`: a page the process has, in memory or in
+ * swap, read through its address space; a page of a file it never touched,
+ * brought in from the file as a read of /proc/PID/mem brings it, as Linux's
+ * dump brings it, since a debugger reads the file's bytes from the core,
+ * among them the version of libc that libthread_db checks; and a hole for a
+ * page of anonymous memory it never touched. Each page is looked up in the
+ * address space as it is read, so a page another process sharing the space
+ * has unmapped since the regions were taken is a hole. The vDSO's data page is
  * a hole, as Linux leaves it, since Linux's dump cannot take a page of that
  * mapping; it holds the kernel's clock, which says nothing of the process.
  */
@@ -597,7 +609,7 @@ static void region_write(struct core_out *o, struct mm *mm, const struct core_re
         return;
     }
     for (addr = r->start; addr < r->end && o->err == 0; addr += PAGE_SIZE) {
-        if (r->holes || (!r->of_file && paging_user_phys(mm->dir, addr) == 0) ||
+        if (r->holes || (!r->of_file && !page_had(mm, addr)) ||
             paging_access(mm, addr, page, PAGE_SIZE, 0) != 0) {
             (void)out(o, NULL, PAGE_SIZE);
         } else {
