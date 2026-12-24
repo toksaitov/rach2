@@ -3102,10 +3102,12 @@ long sys_vhangup(isr_params_t *params)
  * `do_vfs_ioctl` (fs/ioctl.c:809-817); a hung-up terminal description,
  * which answers -EIO, or -ENOTTY to TIOCSPGRP; FS_IOC_GETFLAGS and the other
  * file attribute requests (`fs_flags_ioctl`); FICLONE and FICLONERANGE
- * (`fs_clone_ioctl`); SIOCGSTAMP and SIOCGSTAMPNS on an Internet or packet
- * socket (`socket_gettstamp`), and the queue requests FIONREAD, TIOCOUTQ,
- * SIOCOUTQNSD and SIOCATMARK on one (`socket_queue_ioctl`), as Linux's
- * protocol ioctls come before the interfaces'; the interface requests of
+ * (`fs_clone_ioctl`); FIOSETOWN, SIOCSPGRP, FIOGETOWN and SIOCGPGRP on a
+ * socket of any family (`socket_owner_ioctl`); SIOCGSTAMP and SIOCGSTAMPNS on
+ * an Internet or packet socket (`socket_gettstamp`), and the queue requests
+ * FIONREAD, TIOCOUTQ, SIOCOUTQNSD and SIOCATMARK on one
+ * (`socket_queue_ioctl`), as Linux's protocol ioctls come before the
+ * interfaces'; the interface requests of
  * `netif_ioctl` on a socket of any family, as on Linux, where glibc's
  * if_nametoindex uses an AF_UNIX one and a DHCP client sets the machine's
  * address; the termios and session requests of `tty_common_ioctl` on the
@@ -3272,6 +3274,7 @@ static long socket_ioctl(struct socket *sock, uint32_t request, uintptr_t arg, i
 long ioctl_fd(int fd_num, uint32_t request, uintptr_t arg)
 {
     fd_entry_t *entry;
+    int handled;
     long rc;
 
     if (!current_proc) {
@@ -3293,12 +3296,14 @@ long ioctl_fd(int fd_num, uint32_t request, uintptr_t arg)
     if (fs_ioctl_none(entry, request)) {
         return -ENOTTY;
     }
+    rc = socket_owner_ioctl(entry, request, arg, &handled);
+    if (handled) {
+        return rc;
+    }
     if (entry->ops && entry->type != FD_TYPE_CONSOLE) {
         return ioctl_object(entry, request, arg);
     }
     if (fd_is_net(entry)) {
-        int handled;
-
         rc = socket_ioctl(entry->sock, request, arg, &handled);
         if (handled) {
             return rc;

@@ -7,6 +7,7 @@
 
 struct process;
 struct page_dir;
+struct fown;
 
 /* The most processors the kernel runs on. */
 #define NR_CPUS 64
@@ -65,6 +66,7 @@ struct percpu {
     int net_depth;                         /* the network's brackets, nested; >0: it is in one */
     int net_alone;                         /* 1: the outermost is `net_lock`'s (network/net.h) */
     int net_link_depth;                    /* its takes of `net_link_lock`, nested */
+    struct fown *net_owed;                 /* owners to signal as the brackets end (fs/fowner.h) */
     volatile int online;                   /* started, and taking work */
     volatile unsigned int admit;           /* CPU_STARTING, ADMITTED or REFUSED */
     volatile int idle_wait;                /* halted in an idle wait, for a tick to see */

@@ -6,6 +6,7 @@
 
 #include "vfs.h"
 #include "name.h"
+#include "fowner.h"
 #include "lock.h"
 #include "../io/inotify.h"
 #include "../lib/kerrno.h"
@@ -754,6 +755,8 @@ void fd_ofd_unref(struct open_file *ofd)
             kfree(ofd->leaf);
             ofd->leaf = NULL;
             fd_opened_drop(ofd);
+            fown_put(ofd->owner);
+            ofd->owner = NULL;
             flags = spin_lock_irqsave(&rec->list->lock);
             ofd_unlink(rec);
             rec->list->count--;

@@ -179,6 +179,7 @@ struct file_ra_state {
  * every other kind.
  */
 struct epitem;
+struct fown;
 
 /*
  * The path a description was opened by: "/" and the name it was given, from
@@ -308,6 +309,9 @@ struct open_file {
      * lets go of it, which unmounts a tree still there
      * (`mntns_detached`), as Linux's FMODE_NEED_UNMOUNT does. */
     struct mntns *tree;
+    /* The owner fcntl's F_SETOWN gave the description (fowner.h), with a
+     * reference, which the last unref drops; NULL before the first. */
+    struct fown *owner;
 };
 
 /* An open(2) made the description, which reports its open and close, and

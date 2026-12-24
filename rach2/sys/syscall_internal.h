@@ -629,6 +629,32 @@ int32_t stream_writev(fd_entry_t *entry, const struct kernel_iovec *iov, uint32_
  * take the network's own locks. */
 int fd_is_net(const fd_entry_t *e);
 
+/**
+ * Make what the caller names `who` the owner of the description of `entry`, of
+ * the FOWN_ kind `type` (fs/fowner.h), whom SIGURG goes to when the descriptor
+ * is a stream's and urgent data comes; 0 takes the owner away. Returns 0,
+ * -ESRCH or -ENOMEM. May sleep.
+ */
+int32_t fd_own(fd_entry_t *entry, int type, int who);
+
+/** `fd_own` of a number as F_SETOWN and FIOSETOWN take it, a process above 0
+ * and a group, its number negated, below; -EINVAL for the least int, which
+ * has no opposite. */
+int32_t fd_own_signed(fd_entry_t *entry, int who);
+
+/** The owner of the description of `entry` as F_GETOWN and FIOGETOWN give it:
+ * its number, negated for a group, or 0 for none. */
+int32_t fd_owner_signed(const fd_entry_t *entry);
+
+/**
+ * FIOSETOWN and SIOCSPGRP, which set the owner of the socket `entry` from the
+ * int at `arg`, and FIOGETOWN and SIOCGPGRP, which store it there, on a socket
+ * of any family, as Linux's sock_ioctl answers them. Sets `*handled` for the
+ * four on a socket and clears it otherwise. Returns 0, -EFAULT or what
+ * `fd_own_signed` does.
+ */
+int32_t socket_owner_ioctl(fd_entry_t *entry, uint32_t request, uintptr_t arg, int *handled);
+
 /* The flags of a receive that leaves what it reads queued, and of a send or a
  * receive that does not wait, as recv(2) takes them. */
 #define MSG_PEEK     0x2
