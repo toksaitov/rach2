@@ -441,6 +441,7 @@ void vfs_rename_unlock(struct vfs_rename_hold *h)
         }
     }
     if (h->moved) {
+        vfs_binds_renamed(h);
         vfs_places_renamed(base_of(h->dir[0].mnt));
     }
     if (!vfs_file_locked(h->dir[0].mnt)) {

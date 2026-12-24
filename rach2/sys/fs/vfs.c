@@ -1643,14 +1643,14 @@ static int place_read(const struct vfs_mount *mnt, char *out, uint32_t cap, int 
     return rc;
 }
 
-/** Take the root of the bind `mnt` off the front of `path`, a path of its
- * base's type, which is "/" for the root itself. 0, or -ENOENT for a path
- * outside the bind. */
-static int bind_path_cut(const struct vfs_mount *mnt, char *path)
+/** Take `root`, the path of a bind's root within its file system, off the front
+ * of `path`, a path there, which becomes "/" for the root itself: 0, or -ENOENT
+ * for a path outside the bind. */
+static int bind_root_cut(char *path, const char *root)
 {
-    uint32_t bl = (uint32_t)k_strlen(mnt->bind_root);
+    uint32_t bl = (uint32_t)k_strlen(root);
 
-    if (!path_under(path, mnt->bind_root, bl) && !streq(path, mnt->bind_root)) {
+    if (!path_under(path, root, bl) && !streq(path, root)) {
         return -ENOENT;
     }
     k_memmove(path, path + bl, k_strlen(path + bl) + 1);
@@ -1661,6 +1661,41 @@ static int bind_path_cut(const struct vfs_mount *mnt, char *path)
     return 0;
 }
 
+/** Take the root of the bind `mnt` off the front of `path`, a path of its
+ * base's type, by the root's recorded path, or, when that does not fit, as
+ * between the rename of a directory above the root and `vfs_binds_renamed`, by
+ * the path the type gives the root now. 0; -ENOENT for a path outside the bind;
+ * -ENOMEM; or the type's error. May sleep. */
+static int bind_path_cut(struct vfs_mount *mnt, char *path)
+{
+    char *root;
+    int rc;
+
+    rcu_read_lock();
+    rc = bind_root_cut(path, rcu_dereference(const char, mnt->bind_root));
+    rcu_read_unlock();
+    if (rc == 0) {
+        return 0;
+    }
+    root = kmalloc(VFS_COVERED_PATH_MAX);
+    if (!root) {
+        return -ENOMEM;
+    }
+    rc = mnt->type->ops->path(mount_base(mnt), mnt->root, root, VFS_COVERED_PATH_MAX);
+    if (rc == 0) {
+        rc = bind_root_cut(path, root);
+    }
+    kfree(root);
+    return rc;
+}
+
+/** Whether `m` is a bind of a part of its file system, not of the whole. In a
+ * read section of RCU or under the tree lock. */
+static int bind_of_part(const struct vfs_mount *m)
+{
+    return m->bind_of && rcu_dereference(const char, m->bind_root)[1] != '\0';
+}
+
 /**
  * The recorded path of the root mount, "/", goes in front of nothing, since
  * the type's path is already the whole. Through a bind, the bind's root is
@@ -1669,7 +1704,7 @@ static int bind_path_cut(const struct vfs_mount *mnt, char *path)
  */
 int vfs_node_path(struct vfs_mount *mnt, void *node, char *out, uint32_t cap)
 {
-    int which, len, r;
+    int which, len, r, part;
     uint32_t ml;
 
     len = place_read(mnt, out, cap, &which);
@@ -1689,7 +1724,10 @@ int vfs_node_path(struct vfs_mount *mnt, void *node, char *out, uint32_t cap)
         return -ENAMETOOLONG;
     }
     r = mnt->type->ops->path(mount_base(mnt), node, out + ml, cap - ml);
-    if (r == 0 && mnt->bind_of && mnt->bind_root[1] != '\0') {
+    rcu_read_lock();
+    part = bind_of_part(mnt);
+    rcu_read_unlock();
+    if (r == 0 && part) {
         r = bind_path_cut(mnt, out + ml);
     }
     if (r != 0) {
@@ -6599,15 +6637,18 @@ static int place_on(const struct vfs_mount *c, const struct vfs_mount *base)
     return parent && c->hash_at && vfs_mount_base(parent) == base;
 }
 
-/** Whether a mount covers a node of the file system `base` shows, by a first
- * look for a caller without the tree lock. */
+/** Whether a rename on the file system `base` shows may change what a mount
+ * records: the place of one that covers a node there, or the root of a bind of
+ * a part of it. By a first look for a caller without the tree lock. */
 static int places_on(const struct vfs_mount *base)
 {
     int i, on = 0;
 
     rcu_read_lock();
     for (i = 0; i < vfs_mount_slots() && !on; i++) {
-        on = place_on(vfs_mount_at(i), base);
+        const struct vfs_mount *c = vfs_mount_at(i);
+
+        on = place_on(c, base) || (c && vfs_mount_base(c) == base && bind_of_part(c));
     }
     rcu_read_unlock();
     return on;
@@ -6743,42 +6784,128 @@ void vfs_places_renamed(struct vfs_mount *base)
     kfree(now);
 }
 
-/** Whether the rename of `oldname` in `opar`, or with `swap` the exchange
- * with `newname` in `npar`, is to move a directory that may be above a
- * mount: by the nodes the rename's hold `h` has locked, or on a type whose
- * nodes have no locks by a lookup, once a mount covers a node there. */
-static int rename_moves_dir(const struct vfs_ref *opar, const char *oldname,
-                            const struct vfs_ref *npar, const char *newname, int swap,
-                            const struct vfs_rename_hold *h)
+/** Put the path that the name `name` of the directory `dir` has within its file
+ * system in `out`, of VFS_COVERED_PATH_MAX bytes: 0, -ENAMETOOLONG, or the
+ * type's error. May sleep. */
+static int name_inner(const struct vfs_ref *dir, const char *name, char *out)
+{
+    struct vfs_mount *base = mount_base(dir->mnt);
+    uint32_t len, more = (uint32_t)k_strlen(name) + 1;
+    int rc = base->type->ops->path
+                 ? base->type->ops->path(base, dir->node, out, VFS_COVERED_PATH_MAX)
+                 : -ENOENT;
+
+    if (rc != 0) {
+        return rc;
+    }
+    len = out[1] == '\0' ? 0 : (uint32_t)k_strlen(out);
+    if (len + more + 1 > VFS_COVERED_PATH_MAX) {
+        return -ENAMETOOLONG;
+    }
+    out[len] = '/';
+    k_memcpy(out + len + 1, name, more);
+    return 0;
+}
+
+/** Give the bind `m` the root it has within its file system once what was at
+ * `was` there is at `now`: 1 for a root at or below `was`, and 0 for any other.
+ * A path that would be too long, or that the heap has no room for, stays. Under
+ * the tree lock, in a change of what paths name. */
+static int bind_root_moved(struct vfs_mount *m, const char *was, const char *now)
+{
+    uint32_t len = (uint32_t)k_strlen(was), flags;
+    const char *old = m->bind_root, *root;
+
+    if (!streq(old, was) && !path_under(old, was, len)) {
+        return 0;
+    }
+    root = vfs_text_join(now, old + len);
+    if (root) {
+        flags = spin_lock_irqsave(&mount_table_lock);
+        rcu_assign_pointer(m->bind_root, root);
+        spin_unlock_irqrestore(&mount_table_lock, flags);
+        vfs_text_free(old);
+    }
+    return 1;
+}
+
+/**
+ * The roots are compared as text, so that the root of a bind of a file follows
+ * a directory above it too, which no type can name from the file. All change in
+ * one hold of the tree lock: a bind copied before it has the old root, and one
+ * copied after it the new.
+ */
+void vfs_binds_renamed(const struct vfs_rename_hold *h)
+{
+    const struct vfs_mount *base = vfs_mount_base(h->at[0]->mnt);
+    char *was = kmalloc(VFS_COVERED_PATH_MAX), *now = kmalloc(VFS_COVERED_PATH_MAX);
+    int i;
+
+    if (was && now && name_inner(h->at[0], h->name[0], was) == 0 &&
+        name_inner(h->at[1], h->name[1], now) == 0) {
+        vfs_tree_lock();
+        vfs_seq_begin();
+        for (i = 0; i < mount_slots; i++) {
+            struct vfs_mount *m = vfs_mount_at(i);
+
+            if (m && m->bind_of == base && !bind_root_moved(m, was, now) && h->swap) {
+                (void)bind_root_moved(m, now, was);
+            }
+        }
+        vfs_seq_end();
+        vfs_tree_unlock();
+    }
+    kfree(was);
+    kfree(now);
+}
+
+/** The hold `h` of the rename of `oldname` in `opar`, or with `swap` of the
+ * exchange with `newname` in `npar`, when it is to move a directory that may be
+ * above a mount or the source of a bind, and NULL otherwise: by the nodes the
+ * hold has locked, or on a type whose nodes have no locks by a lookup, once
+ * `places_on` finds one. */
+static struct vfs_rename_hold *rename_moves_dir(const struct vfs_ref *opar, const char *oldname,
+                                                const struct vfs_ref *npar, const char *newname,
+                                                int swap, struct vfs_rename_hold *h)
 {
     struct vfs_mount *mnt = opar->mnt;
     struct vfs_stat st;
+    int moves;
 
     if (!h || vfs_file_locked(mnt)) {
-        return h && h->dirs;
+        return h && h->dirs ? h : NULL;
     }
     if (!places_on(mount_base(mnt))) {
-        return 0;
+        return NULL;
     }
-    if (watched_entry(mnt, opar->node, oldname, &st) == 0 && watched_isdir(&st)) {
-        return 1;
+    moves = watched_entry(mnt, opar->node, oldname, &st) == 0 && watched_isdir(&st);
+    if (!moves && swap) {
+        moves = watched_entry(mnt, npar->node, newname, &st) == 0 && watched_isdir(&st);
     }
-    return swap && watched_entry(mnt, npar->node, newname, &st) == 0 && watched_isdir(&st);
+    return moves ? h : NULL;
 }
 
-/** Note in the hold `h` of a rename on `mnt` that moved a directory, with
- * `dir` set, whether places of mounts may have moved with it, for
- * `vfs_rename_unlock`. Within the change of the names, and under the tree
- * lock: a mount checks its walk's stamp and enters the table in one hold of
- * that lock, so it is there by now, or it comes later, finds the stamp moved
- * and walks again. */
-static void rename_note(struct vfs_mount *mnt, int dir, struct vfs_rename_hold *h)
+/** Note in the hold `h` of the rename of `oldname` in `opar` to `newname` in
+ * `npar`, an exchange with `swap`, that moved a directory, whether places of
+ * mounts or roots of binds may have moved with it, for `vfs_rename_unlock`;
+ * `h` is NULL for a rename that moved none (`rename_moves_dir`). Within the
+ * change of the names, and under the tree lock: a mount checks its walk's stamp
+ * and enters the table in one hold of that lock, so it is there by now, or it
+ * comes later, finds the stamp moved and walks again. */
+static void rename_note(const struct vfs_ref *opar, const char *oldname, const struct vfs_ref *npar,
+                        const char *newname, int swap, struct vfs_rename_hold *h)
 {
-    if (dir) {
-        vfs_tree_lock();
-        h->moved = places_on(mount_base(mnt));
-        vfs_tree_unlock();
+    if (!h) {
+        return;
     }
+    h->at[0] = opar;
+    h->at[1] = npar;
+    h->name[0] = oldname;
+    h->name[1] = newname;
+    h->swap = swap;
+    vfs_tree_lock();
+    h->moved = places_on(mount_base(opar->mnt));
+    vfs_tree_unlock();
 }
 
 /** Forget the two names of a rename before the type's call, and what is in
@@ -6836,8 +6963,9 @@ static int rename_names(const struct vfs_ref *opar, const char *oldname, const s
     struct vfs_mount *mnt = opar->mnt;
     void *olddir = opar->node, *newdir = npar->node;
     struct vfs_stat moved, replaced, from, to;
-    int watched, had_target = 0, same, moves_dir;
+    int watched, had_target = 0, same;
     int swap = (flags & VFS_RENAME_EXCHANGE) != 0;
+    struct vfs_rename_hold *moves;
     void *victim;
     int rc;
 
@@ -6860,7 +6988,7 @@ static int rename_names(const struct vfs_ref *opar, const char *oldname, const s
         had_target =
             watched_entry(mnt, newdir, newname, &replaced) == 0 && replaced.ino != moved.ino;
     }
-    moves_dir = rename_moves_dir(opar, oldname, npar, newname, swap, h);
+    moves = rename_moves_dir(opar, oldname, npar, newname, swap, h);
     name_begin(mnt, olddir, oldname, 1);
     name_begin(mnt, newdir, newname, 1);
     names_begin(mnt, 1, WALK_RENAME);
@@ -6882,7 +7010,7 @@ static int rename_names(const struct vfs_ref *opar, const char *oldname, const s
         } else {
             vfs_name_rename(mnt, olddir, oldname, newdir, newname);
         }
-        rename_note(mnt, moves_dir, h);
+        rename_note(opar, oldname, npar, newname, swap, moves);
     }
     name_end(mnt, newdir, newname);
     name_end(mnt, olddir, oldname);
@@ -7897,23 +8025,18 @@ static int named_covers(const struct vfs_mount *mnt, const char *path)
     return covers;
 }
 
-/**
- * Put in `out`, a path page, the path of the directory `at` of a table below
- * the root of its mount, both held by the caller, with no slash before it, for
- * a walk that comes down to the directory by it (`walk_from_table`). 0; or
- * -ENOENT for a directory that is gone, one the mount does not show, a card's
- * of /proc/asound, whose files come and go with the display, and one that a
- * mount made since covers, which such a walk would enter. It does not sleep.
- */
-static int table_dir_path(const struct vfs_ref *at, char *out)
+/** Put in `out`, a path page, the path of the directory `at` of a table below
+ * the root of its mount, both held by the caller, with no slash before it: 0,
+ * or -ENOENT for a directory that is gone, the root itself and a directory the
+ * mount does not show. It does not sleep. */
+static int table_path_below(const struct vfs_ref *at, char *out)
 {
     const struct vpath *vp = vfs_synth_vpath(at->mnt, at->node);
     struct vfs_mount *mnt = at->mnt;
     char prefix[SYNTH_PLACE_MAX];
     uint32_t n = 0;
 
-    if (vp->kind == VNODE_PROC_ASOUND_DIR ||
-        synth_place(mnt, mnt->bind_of ? mnt->bind_root : "", prefix, sizeof(prefix)) != 0 ||
+    if (synth_place(mnt, mnt->bind_of ? mnt->bind_root : "", prefix, sizeof(prefix)) != 0 ||
         synth_held_gone(at, vp)) {
         return -ENOENT;
     }
@@ -7925,7 +8048,48 @@ static int table_dir_path(const struct vfs_ref *at, char *out)
         return -ENOENT;
     }
     k_memmove(out, out + n + 1, k_strlen(out + n));
-    return named_covers(mnt, out) ? -ENOENT : 0;
+    return 0;
+}
+
+int vfs_table_path(const struct vfs_ref *at, char *out)
+{
+    const char *place;
+    uint32_t len, front;
+    int rc = table_path_below(at, out);
+
+    if (rc != 0) {
+        return rc;
+    }
+    len = (uint32_t)k_strlen(out);
+    rcu_read_lock(); /* a move gives the mount another place */
+    place = rcu_dereference(const char, at->mnt->covered_path);
+    front = place[1] == '\0' ? 0 : (uint32_t)k_strlen(place);
+    if (front + len + 2 > VFS_PATH_MAX) {
+        rc = -ENAMETOOLONG;
+    } else {
+        k_memmove(out + front + 1, out, len + 1);
+        k_memcpy(out, place, front);
+        out[front] = '/';
+    }
+    rcu_read_unlock();
+    return rc;
+}
+
+/**
+ * Put in `out`, a path page, the path of the directory `at` of a table below
+ * the root of its mount, both held by the caller, with no slash before it, for
+ * a walk that comes down to the directory by it (`walk_from_table`). 0; or
+ * -ENOENT for a directory that is gone, one the mount does not show, a card's
+ * of /proc/asound, whose files come and go with the display, and one that a
+ * mount made since covers, which such a walk would enter. It does not sleep.
+ */
+static int table_dir_path(const struct vfs_ref *at, char *out)
+{
+    if (vfs_synth_vpath(at->mnt, at->node)->kind == VNODE_PROC_ASOUND_DIR ||
+        table_path_below(at, out) != 0) {
+        return -ENOENT;
+    }
+    return named_covers(at->mnt, out) ? -ENOENT : 0;
 }
 
 /** Whether the node `node` of `at->mnt`, found by the path `table_dir_path`
@@ -10395,7 +10559,8 @@ int vfs_mount_within(const struct vfs_mount *c, const struct vfs_mount *top)
 static int bind_inner(const struct vfs_ref *sref, const struct vpath *vp, const char *full,
                       char *inner)
 {
-    const char *prefix = sref->mnt->bind_of ? sref->mnt->bind_root : "";
+    const char *prefix =
+        sref->mnt->bind_of ? rcu_dereference(const char, sref->mnt->bind_root) : "";
     /* One reading of the place, which may change until the tree is locked. */
     const char *place = rcu_dereference(const char, sref->mnt->covered_path);
     uint32_t len = place[0] == '/' && place[1] == '\0' ? 0 : (uint32_t)k_strlen(place);

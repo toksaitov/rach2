@@ -1869,7 +1869,14 @@ struct vfs_rename_hold {
     void *from;                 /* that of the old name; NULL when both name one file */
     void *to;                   /* that of the new name, or NULL */
     int dirs;                   /* one of those nodes is a directory */
-    int moved;                  /* the rename moved the places of mounts (`vfs_rename`) */
+    /* The rename may have moved the places of mounts or the roots of binds
+     * (`vfs_rename`). Then the directories of the old and of the new name and
+     * the two names, which the caller keeps until the unlock, and whether the
+     * two were exchanged. */
+    int moved;
+    const struct vfs_ref *at[2];
+    const char *name[2];
+    int swap;
 };
 
 /**
@@ -1896,9 +1903,10 @@ int vfs_rename_lock(const struct vfs_ref *opar, const char *oleaf, const struct 
                     const char *nleaf, struct vfs_rename_hold *h);
 /**
  * Give back what `vfs_rename_lock` took into `h`. After a rename that moved
- * the places of mounts, those are brought up to date once the nodes' locks
- * are given back, since a path is read upwards, each directory under its
- * own lock, and before the rename lock is (`vfs_places_renamed`). May sleep.
+ * the roots of binds or the places of mounts, those are brought up to date
+ * once the nodes' locks are given back, since a path is read upwards, each
+ * directory under its own lock, and before the rename lock is
+ * (`vfs_binds_renamed`, `vfs_places_renamed`). May sleep.
  */
 void vfs_rename_unlock(struct vfs_rename_hold *h);
 
@@ -1911,6 +1919,14 @@ void vfs_rename_unlock(struct vfs_rename_hold *h);
  * whose rename sleeps nowhere between its change and the places. May sleep.
  */
 void vfs_rename_settle(struct vfs_mount *mnt);
+
+/**
+ * Bring up to date the paths that the binds of the directories, and of the
+ * files below them, that the rename of the hold `h` has moved record for their
+ * roots (`bind_root`). The caller holds the locks `vfs_places_renamed` asks
+ * for. May sleep.
+ */
+void vfs_binds_renamed(const struct vfs_rename_hold *h);
 
 /**
  * Bring up to date the places of the mounts below the directories that renames
@@ -2753,6 +2769,13 @@ struct vpath;
 /** The classification stored in a synthetic node, or NULL when `mnt` is not
  * a mount of one of the three synthetic types. */
 const struct vpath *vfs_synth_vpath(struct vfs_mount *mnt, void *node);
+
+/** Put the path from the root of the mount table of the directory `at` of /dev,
+ * /proc or /sys, below the root of its mount and held by the caller, into
+ * `out`, a path page, by its class and the mount's place: 0, -ENAMETOOLONG, or
+ * -ENOENT for one that is gone or that its bind does not show. It does not
+ * sleep. */
+int vfs_table_path(const struct vfs_ref *at, char *out);
 
 /** Whether the node `node` of the synthetic mount `mnt` is the mount's root, by
  * its class: a walk may make a record of its own for the root it comes back to.
