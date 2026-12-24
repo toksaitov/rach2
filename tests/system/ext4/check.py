@@ -33,9 +33,13 @@ is 0 when all passed. The directory of a failed case is moved to TMPDIR and
 kept, with the log, the volumes, the notes and the console, from which
 `cuts.py --seed S DIR` cuts again.
 
-It needs `make ARCH=x86_64 build/x86_64/ext4/linux/initrd`, and where Rach2
-writes Rach2's kernel, or that of --kernel, and the image of the
-ext2cut suite.
+--replay names the program that replays each cut beside e2fsprogs, in place of
+Rach2's own, the host test of its replay; `model` is the model of journal.py,
+in which the faults are built.
+
+It needs `make ARCH=x86_64 build/x86_64/ext4/linux/initrd
+build/x86_64/ext4/replay`, and where Rach2 writes Rach2's kernel, or that of
+--kernel, and the image of the ext2cut suite.
 """
 
 import os
@@ -125,6 +129,7 @@ FAULT_CUTS = 300
 # the end of one that is cut; and those that wait for Linux, its MOUNTS.
 VOLUMES, WAITING = 5, 8
 LINUX = "build/x86_64/ext4/linux"
+REPLAY = "build/x86_64/ext4/replay"
 RACH2 = ("build/x86_64/rach2/kernel", "build/x86_64/images/ext2cut-test.krffs")
 
 
@@ -148,7 +153,8 @@ def make_volume(path, fs, shape):
 
 def boot(work, how, writer, words, shape):
     """Boot the load on the system `writer` with the volume of `work` behind
-    its log; return what it said."""
+    its log; return what it said. QEMU joins no neighbouring writes, so that
+    the log has each as the guest sent it."""
     disk, log = os.path.join(work, "disk.img"), os.path.join(work, "log")
     open(log, "wb").close()
     argv = ["qemu-system-x86_64", "-accel", ext2cut.accel(), "-cpu", "max", "-m",
@@ -158,7 +164,7 @@ def boot(work, how, writer, words, shape):
             "-blockdev", "driver=file,filename=%s,node-name=disk" % disk,
             "-blockdev", "driver=file,filename=%s,node-name=log" % log,
             "-blockdev", "driver=blklogwrites,file=disk,log=log,log-sector-size=512,node-name=cut",
-            "-device", "virtio-blk-pci,drive=cut"]
+            "-device", "virtio-blk-pci,drive=cut,request-merging=off"]
     if shape["git"]:
         argv += ["-drive", "file=%s,format=raw,if=none,id=git,readonly=on"
                  % os.path.join(work, "git.img"), "-device", "virtio-blk-pci,drive=git"]
@@ -204,7 +210,7 @@ def judge(work, how, fault=None):
     its last line."""
     argv = [sys.executable, "-B", "-I", os.path.join(HERE, "cuts.py"), "--seed", str(how["seed"]),
             "--jobs", str(how["jobs"]), "--cuts", str(how["cuts"])]
-    if how["replay"]:
+    if how["replay"] != "model" and not fault:
         argv += ["--replay", how["replay"]]
     if fault:
         argv += ["--fault", fault]
@@ -324,7 +330,8 @@ def main(argv):
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     signal.signal(signal.SIGHUP, lambda *_: sys.exit(129))
     how = {"kernel": None, "guest": os.path.join(REPO, LINUX), "seed": 6988,
-           "jobs": 4, "cuts": 2000, "replay": None, "fault": None, "words": "", "patient": False}
+           "jobs": 4, "cuts": 2000, "replay": os.path.join(REPO, REPLAY),
+           "fault": None, "words": "", "patient": False}
     keep = False
     args = list(argv)
     while args and args[0].startswith("--"):
@@ -352,7 +359,8 @@ def main(argv):
     how["linux"] = [os.path.join(how["guest"], n) for n in ("vmlinuz", "initrd")]
     how["rach2"] = [how["kernel"] or os.path.join(REPO, RACH2[0]), os.path.join(REPO, RACH2[1])]
     ours = any(a.startswith("rach2-") or a.endswith("turns") for a in args)
-    for path in how["linux"] + (how["rach2"] if ours else []):
+    for path in how["linux"] + (how["rach2"] if ours else []) \
+            + ([how["replay"]] if how["replay"] != "model" else []):
         if not os.path.isfile(path):
             print("ext4: fail: %s is not built" % path)
             return 1

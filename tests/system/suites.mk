@@ -2129,6 +2129,29 @@ $(IMAGES_DIR)/cgroup2-reclaim.disk: $(MKMBR)
 # a case of tests/system/ext2cut/check.py, whose guest boots the RAM root made
 # below.
 #
+# `tests/run ext4cut`: ext3 and ext4 through power cuts that lose what the disk
+# had not flushed: the loads of ext2cut that need no second disk, and loads that
+# force the rare cases of a journal, which goes round with its oldest
+# transaction written over, a metadata block freed and given to a file while its
+# old bytes are in the journal, transactions near the largest, files removed and
+# held open, a truncation of thousands of extents cut in half, small syncs
+# beside a large copy, a file cut and made longer again and a reserved block
+# written in part on a disk of old bytes, the mark of a journal to replay
+# through mounts and remounts, one process's names in the order of its calls,
+# and a lock wanted inside a transaction in each of 14 ways; written by Linux
+# on a volume whose writes and flushes QEMU logs, cut at its writes with those
+# after the last flush kept in part, and each cut replayed by Rach2's replay, by
+# e2fsprogs and, one in fifty, by Linux, and again after a cut inside the
+# replay: all must leave the same volume, whose metadata is block by block that
+# of the last transaction the disk had whole, which e2fsck finds clean and in
+# which every synced file has its bytes and no file another's; the same judge
+# held against four built-in faults, a revoke ignored, a transaction taken
+# without its commit and each of a checkpoint's two flushes lost, all of which
+# it must find; and one ext2 volume written by Linux and by Rach2 in turn. They
+# are the cases of tests/cases/host.ext4cut.json, each a case of
+# tests/system/ext4/check.py, whose Linux guest and replay are made below and
+# whose Rach2 guest is ext2cut's.
+#
 # `tests/run ahcisafe`: the data a disk on QEMU's AHCI controller keeps while
 # eight writers, half through the page cache with an fdatasync after every
 # eighth write and half with O_DIRECT, write numbered blocks of their own files,
@@ -2153,7 +2176,8 @@ $(ARCH_BUILD)/utils/sbin/test/cgroup2-reclaim-guest: tests/system/limits/reclaim
 $(ARCH_BUILD)/utils/sbin/test/containers-guest: tests/system/containers/runtime/check.c
 $(ARCH_BUILD)/utils/sbin/test/containers-probe: tests/system/containers/runtime/probe.c
 $(ARCH_BUILD)/utils/sbin/test/devbpf-guest: tests/cases/machine/devbpf_guest.c
-$(ARCH_BUILD)/utils/sbin/test/ext2cut-guest: $(addprefix tests/system/ext2cut/,load.c ops.c maps.c cut.h)
+$(ARCH_BUILD)/utils/sbin/test/ext2cut-guest: $(addprefix tests/system/ext2cut/,load.c ops.c maps.c cut.h) \
+    tests/system/ext4/forced.c
 $(ARCH_BUILD)/utils/sbin/test/fuse-guest: $(addprefix tests/system/fuse/core/,check.c user.c check.h wire.h)
 $(ARCH_BUILD)/utils/sbin/test/fuse-cache-guest: \
     $(addprefix tests/system/fuse/cache/,check.c attrs.c cache.h) tests/system/fuse/core/wire.h
@@ -2173,6 +2197,23 @@ $(SOLE_GUESTS): $(LIBC_STAMP)
 	    -static -nostdlib -isystem $(ARCH_MUSL)/include -Wl,-z,noexecstack -o $@ \
 	    $(ARCH_MUSL)/lib/crt1.o $(ARCH_MUSL)/lib/crti.o $(filter %.c,$^) $(LIBC_A) -lgcc \
 	    $(ARCH_MUSL)/lib/crtn.o
+
+# The Linux guest of ext4cut runs the program of ext2cut's too, and Rach2's
+# replay of a journal is that of its host test, whose head names its sources.
+# The judge bounds the memory its programs map, which AddressSanitizer exceeds.
+EXT4CUT_REPLAY_SRC := tests/host/jbd2_recover_hosttest.c
+EXT4CUT_REPLAY_SRC += $(shell sed -n 's/^ \* host-deps: //p' $(EXT4CUT_REPLAY_SRC))
+build/x86_64/ext4/linux/initrd: tests/system/ext4/mklinux.sh tests/kvm/guests/debian.txt \
+                                vendor/gnu/debian/fetch_asset.sh build/tools/wifi/mkcpio \
+                                $(SHA256TOOL) build/x86_64/utils/sbin/test/ext2cut-guest
+	MKCPIO=$(WIFI_MKCPIO) sh tests/system/ext4/mklinux.sh $(@D) $(lastword $^)
+build/x86_64/ext4/replay: $(EXT4CUT_REPLAY_SRC) $(wildcard rach2/sys/fs/jbd2*.h) \
+                          rach2/sys/fs/crc32c.h
+	@mkdir -p $(@D)
+	$(HOSTCC) -std=c99 -D_DEFAULT_SOURCE -DRACH2_HOSTTEST -O2 -fsanitize=undefined \
+	    -fno-sanitize-recover=all -ffreestanding -w $(addprefix -iquote rach2/sys,/ /arch/x86 \
+	    /arch/i686 /lib /proc) -I tests/host/compat -I tools/etude/include -o $@ \
+	    $(EXT4CUT_REPLAY_SRC)
 
 # Each image is 4 MiB but the containers', which holds runc.
 SOLE_MIB_containers = 16
