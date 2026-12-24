@@ -976,7 +976,7 @@ static void reset(uint32_t available)
     }
     mount.priv = &volume;
     mount.ns.holder = -1;
-    em_locks_init(&volume);
+    ext2_em_locks_init(&volume);
     sleep_lock_init(&file.lock, &node_record, SLEEP_LOCK_FILE);
     sleep_lock_init(&other.lock, &node_record, SLEEP_LOCK_FILE);
     volume.alloc_hint = 0;
@@ -1392,7 +1392,7 @@ static void inode_rows(void)
           "and the bit and the counts reach them");
     check(sleep_lock_held(&n->lock), "and the caller has its lock");
     ext2_node_unlock(n);
-    nodes_free(&volume);
+    ext2_nodes_free(&volume);
 
     wide_volume();
     uncached[6] = 1;
@@ -1401,7 +1401,7 @@ static void inode_rows(void)
           "a bitmap the cache keeps losing is met PLAN_TRIES times");
     check(disk[6][0] & 1, "and the last search reads it under the lock");
     ext2_node_unlock(n);
-    nodes_free(&volume);
+    ext2_nodes_free(&volume);
 
     wide_volume();
     busy[6] = 1;
@@ -1410,7 +1410,7 @@ static void inode_rows(void)
     check(busy_waits == 1 && busy_gets == 0,
           "which the search waits for with no group's lock held");
     ext2_node_unlock(n);
-    nodes_free(&volume);
+    ext2_nodes_free(&volume);
 }
 
 /** Be the process that holds `file`'s lock and give it back, once the

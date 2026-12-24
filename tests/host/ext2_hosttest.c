@@ -3483,10 +3483,10 @@ static void order_row_under(uint32_t buffers, int cross_calls, uint32_t first)
  * A mount without `sync` or `dirsync` writes back: creates and writes leave
  * the new inodes, the root's entries and the files' data dirty in the cache,
  * each entry ordered after the table block that holds its inode
- * (`inode_commit`), and send the device nothing. A remove of a name the device
- * has, here one a sync put there, sends nothing either: the name is kept back
- * in the cache with the free of its inode behind it (`removal_keep`), and the
- * file's last put sends at most a bitmap with the new file's bits, which a
+ * (`ext2_inode_commit`), and send the device nothing. A remove of a name the
+ * device has, here one a sync put there, sends nothing either: the name is kept
+ * back in the cache with the free of its inode behind it (`removal_keep`), and
+ * the file's last put sends at most a bitmap with the new file's bits, which a
  * freed one may not join (`bit_turn`). The next fsync writes the rest. The
  * root's block goes behind the table block its new names wait for, with both
  * inodes in use there, so that a stop never leaves an entry naming a zeroed or
@@ -10173,7 +10173,8 @@ static int reuse_mount(uint64_t *ino, int64_t *table, uint64_t *freed, int *nfre
  * truncate must come before any write of a block it freed: the allocator
  * writes the bitmap that holds the truncate's cleared bits, behind the
  * table block, before it takes a block from it (`bit_turn`), and the new
- * blocks' zeros (`map_zero`, `shared_block_new`) carry no mark of their own.
+ * blocks' zeros (`map_zero`, `ext2_shared_block_new`) carry no mark of their
+ * own.
  */
 static void reuse_row(void)
 {
@@ -10337,11 +10338,12 @@ static int retry_fail(int64_t table, int attempts, void **dst)
 }
 
 /* What a stop of `retry_row`'s rename at twelve full blocks may leave e2fsck
-   besides `growth_findings`: the store before the retry's growth (`dir_settle`)
-   puts the failed attempt's single indirect block on the disk empty, so the
-   growth's pointer in it and the inode's new size and `i_blocks` are two
-   writes, and a stop between them leaves the size and the block count behind
-   the pointer. The entry follows the inode, so no name is lost. */
+   besides `growth_findings`: the store before the retry's growth
+    * (`ext2_dir_settle`) puts the failed attempt's single indirect block on the
+    * disk empty, so the growth's pointer in it and the inode's new size and
+    * `i_blocks` are two writes, and a stop between them leaves the size and the
+    * block count behind the pointer. The entry follows the inode, so no name is
+    * lost. */
 static const char *const retry_findings[] = {
     "Free inodes count wrong",  "Free blocks count wrong",  "Directories count wrong",
     "Block bitmap differences", "Inode bitmap differences", "Inode # ref count is",
@@ -10351,16 +10353,16 @@ static const char *const retry_findings[] = {
 /**
  * A rename into a directory whose growth failed to store its inode, retried
  * with /dst held, puts its new name on the device only once the inode that
- * covers it is (`dir_settle`). /dst has its first `blocks` blocks full, and
- * every read of its table block fails for `attempts` renames: at one full
- * block the first fails at the store of the grown size; at twelve the
- * first fails at the store of the new single indirect pointer and the
- * second at the store of the size. Each must fail. The rename is then
- * retried with the reads whole, once to its end and synced, which must
- * grow /dst by one block and leave the volume clean, and once stopped after
- * each of its writes and judged after a crash as `growth_row` judges, with
- * `retry_findings` at twelve blocks. Returns the stops walked, or -1 when
- * a volume would not mount or take its files.
+ * covers it is (`ext2_dir_settle`). /dst has its first `blocks` blocks full,
+ * and every read of its table block fails for `attempts` renames: at one full
+ * block the first fails at the store of the grown size; at twelve the first
+ * fails at the store of the new single indirect pointer and the second at the
+ * store of the size. Each must fail. The rename is then retried with the reads
+ * whole, once to its end and synced, which must grow /dst by one block and
+ * leave the volume clean, and once stopped after each of its writes and judged
+ * after a crash as `growth_row` judges, with `retry_findings` at twelve blocks.
+ * Returns the stops walked, or -1 when a volume would not mount or take its
+ * files.
  */
 static int retry_row(int blocks, int attempts)
 {
@@ -10954,7 +10956,7 @@ static int stop_lookup(void)
 
 /**
  * A final put that comes while a remount writable checks the volume waits
- * for the check (`em_hold`), so that the check does not write counts read
+ * for the check (`ext2_em_hold`), so that the check does not write counts read
  * before the free over it. Under `errors=remount-ro` a file is made, held
  * open and removed, and a lookup whose table block cannot be read stops
  * the mount; the cache is emptied and the remount writable runs, while
@@ -11100,12 +11102,12 @@ static void stop_release_row(void)
 
 /**
  * A remount writable stores a directory whose growth failed to store it
- * before the check reads the volume (`nodes_settle`). On a mount that writes
- * back under `errors=remount-ro`, a rename into a directory of one full
- * block fails at the store of its grown size, whose table block cannot be
- * read, which stops the mount; with the reads whole, the remount writable
- * must succeed through a clean check, and after the unmount e2fsck must ask
- * nothing and the directory hold its grown size.
+ * before the check reads the volume (`ext2_nodes_settle`). On a mount that
+ * writes back under `errors=remount-ro`, a rename into a directory of one full
+ * block fails at the store of its grown size, whose table block cannot be read,
+ * which stops the mount; with the reads whole, the remount writable must
+ * succeed through a clean check, and after the unmount e2fsck must ask nothing
+ * and the directory hold its grown size.
  */
 static void stop_settle_row(void)
 {

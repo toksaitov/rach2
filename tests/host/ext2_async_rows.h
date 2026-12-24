@@ -672,8 +672,8 @@ static int async_block_names(const unsigned char *d, const char *name)
  * On a mount that writes back, a synced file renamed into a directory made
  * a moment before beside it, whose name and the file's old one share the
  * root's block: the rename orders the removal after the new path, that
- * block first (`path_commit`), and then writes the block at once for the
- * removal (`dir_commit`), which takes an image of it. The table block that
+ * block first (`ext2_path_commit`), and then writes the block at once for the
+ * removal (`ext2_dir_commit`), which takes an image of it. The table block that
  * lowers the file's count must reach the device after the root's block
  * without the old name with a flush between, though the removal went dirty
  * after the first order on that block, or a loss of power leaves the old
@@ -742,12 +742,12 @@ static void async_rename_newdir_row(void)
  * On a mount that writes back, two synced files of one directory block and
  * one table block removed one after the other, with a flush of the disk
  * between, as another process's fsync makes: each removal writes the
- * root's block at once (`dir_commit`), and the table block, dirty since the
- * first, waits for that block from the first removal on. The table block
- * that frees the second file must still reach the device after the root's
- * block without its name with a flush between, though the first removal's
- * write of that block is on the medium already, or a loss of power leaves
- * the name on a freed inode.
+ * root's block at once (`ext2_dir_commit`), and the table block, dirty since
+ * the first, waits for that block from the first removal on. The table block
+ * that frees the second file must still reach the device after the root's block
+ * without its name with a flush between, though the first removal's write of
+ * that block is on the medium already, or a loss of power leaves the name on a
+ * freed inode.
  */
 static void async_unlink_pair_row(void)
 {
@@ -1159,7 +1159,7 @@ static void async_flusher(void)
 /**
  * On a mount that writes back, a new file whose table block reaches the
  * device before its entry changes, so that the entry keeps no wait for it,
- * still keeps its name through an fsync of the file alone (`name_commit`).
+ * still keeps its name through an fsync of the file alone (`ext2_name_commit`).
  * The cache is emptied first, and at each read the create makes a second
  * process writes back what is dirty, as the flusher may at any sleep, and
  * reclaims every buffer nobody holds (`async_flusher`): the reclaim drops
@@ -1348,7 +1348,7 @@ static int rename_names(const char *name, const char *links)
  * A rename to a free name in the block of a name the device has, on a
  * mount that writes back: the new name goes in with no order, and the
  * removal of the old one in the same block is written at once
- * (`rename_file`, `name_unwritten`), so the root's block is written once,
+ * (`rename_file`, `ext2_name_unwritten`), so the root's block is written once,
  * after the table block with the raised count, and holds the new name
  * alone. A stop after each of the rename's writes leaves one name, the old
  * one until the root's block is written and the new one after it, naming
@@ -1403,7 +1403,7 @@ static void async_rename_had_row(void)
 /**
  * The same rename of a name the device never had, made since the last
  * sync, in a block not written since: the removal stays in the cache
- * (`name_unwritten`), so the rename writes nothing, and the sync after it
+ * (`ext2_name_unwritten`), so the rename writes nothing, and the sync after it
  * writes the table block with the raised count, then the root's block
  * once, with the new name alone, and the table block with the lowered
  * count after it. A stop after each of the sync's writes leaves no old

@@ -1,7 +1,7 @@
 /*
  * ext2_newname_rows.h: rows of ext2_hosttest.c, which includes this file
  * after ext2_async_rows.h, for the removal of a name in a directory block
- * the device has never had a name in (`dir_remove_new`): it writes nothing
+ * the device has never had a name in (`ext2_dir_remove_new`): it writes nothing
  * and waits for nothing, and no state a power cut can leave has a file
  * without a name or a name's older file; for the removal of a file that was
  * copied, which leaves the file or its copy; and for a name added to the block
