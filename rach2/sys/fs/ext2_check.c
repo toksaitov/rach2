@@ -1222,7 +1222,8 @@ static int check_dir(struct ext2_check *c, uint32_t ino, uint32_t parent, int de
     }
     nblocks = (uint32_t)(n->size >> em->block_shift);
     for (i = 0; i < nblocks; i++) {
-        uint32_t b, off = 0;
+        uint32_t off = 0;
+        ext2_blk_t b;
 
         rc = ext2_block_at(em, n, i, &b);
         if (rc != 0) {

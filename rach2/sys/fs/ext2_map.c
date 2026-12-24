@@ -1,6 +1,7 @@
 /*
  * ext2_map.c: the block map of an ext2 file: the look-up through its pointer
- * blocks, its growth, its release from the end, and fallocate.
+ * blocks, its growth, its release from the end, and fallocate; and the calls
+ * that lead to the extent tree of a file that has one (ext4_extents.c).
  */
 
 #include "ext2_internal.h"
@@ -81,16 +82,35 @@ static int map_look(struct ext2_mount *em, const struct ext2_node *n, uint32_t i
     return 0;
 }
 
+/** `ext2_block_at` of a file with a tree: an unwritten block is told as a hole,
+ * since nobody may read what it holds. */
+static int block_of_tree(struct ext2_mount *em, const struct ext2_node *n, uint32_t index,
+                         ext2_blk_t *out)
+{
+    struct ext2_run run;
+    int rc = ext4_extent_find(em, n, index, 1, &run);
+
+    if (rc == 0) {
+        *out = run.state & EXT2_RUN_UNWRITTEN ? 0 : run.phys;
+    }
+    return rc;
+}
+
 /**
- * Block `index` of `n`'s data, into `*out`: 0 for a hole, or the pointer
- * (`map_look`). 0, -EFBIG past the triple indirect's reach, or -EIO, with the
- * error bit set and a record for a block out of range.
+ * Block `index` of `n`'s data, into `*out`: 0 for a block that reads as zeros,
+ * or its number on the volume, by its pointer (`map_look`) or its extent. 0,
+ * -EFBIG past the map's reach, or -EIO, with the error bit set and a record for
+ * a block out of range.
  */
-int ext2_block_at(struct ext2_mount *em, const struct ext2_node *n, uint32_t index, uint32_t *out)
+int ext2_block_at(struct ext2_mount *em, const struct ext2_node *n, uint32_t index, ext2_blk_t *out)
 {
     struct map_slot s;
-    int rc = map_look(em, n, index, &s);
+    int rc;
 
+    if (ext4_has_tree(em, n)) {
+        return block_of_tree(em, n, index, out);
+    }
+    rc = map_look(em, n, index, &s);
     if (rc != 0) {
         return rc;
     }
@@ -478,6 +498,9 @@ int ext2_punch(struct ext2_mount *em, struct ext2_node *n, uint32_t keep)
     if (n->fenced || (em->dev->flags & BLOCK_WRITE_FAILED)) {
         return -EIO;
     }
+    if (ext4_has_tree(em, n)) {
+        return -EOPNOTSUPP;
+    }
     if (ext2_writeback_holds(em, n)) {
         rc = ext2_writeback_drain(em);
         if (rc != 0) {
@@ -540,19 +563,20 @@ static int map_point(struct ext2_mount *em, uint32_t owner, uint64_t slot_at, ui
                             WRITE_LEVEL(level) | WRITE_THROUGH | WRITE_KIND(READ_MAP));
 }
 
-/** Zero block `b`, metadata of `kind` just taken for inode `ino`, in the
- * caller's handle. 0 or -errno. */
-static int map_fresh(struct ext2_mount *em, uint32_t ino, uint32_t b, int kind)
+/** Zero block `b`, metadata of `kind` just taken for `n`, in the caller's
+ * handle. 0 or -errno. */
+static int map_fresh(struct ext2_mount *em, const struct ext2_node *n, uint32_t b, int kind)
 {
     struct ext2_meta m;
-    int rc = ext2_meta_get(em, kind, ino, b, META_NEW, &m);
+    int rc = ext2_meta_get_node(em, kind, n, b, META_NEW, &m);
 
     return rc != 0 ? rc : ext2_meta_put(&m, 1);
 }
 
 /**
- * Write block `b`, just allocated in `owner`'s tree for a pointer block at
- * `level` or, at 0, a data block, zeroed before anything points at it. On a
+ * Write block `b`, just allocated in the tree of `n` for a pointer block at
+ * `level` or, at 0, a data block, zeroed before anything points at it, as a
+ * block of `owner`, the file or 0 for what files share. On a
  * strict mount the zeros are written through. On a mount that writes back
  * they are written to the device now, without the disk's flush, so that
  * they are there before the pointer to the block whatever the order of
@@ -570,17 +594,18 @@ static int map_fresh(struct ext2_mount *em, uint32_t ino, uint32_t b, int kind)
  * wait for that (`ext2_map`). 0; -EROFS without a write once a write on the
  * device has failed; or -errno.
  */
-static int map_zero(struct ext2_mount *em, uint32_t owner, uint32_t b, int level)
+static int map_zero(struct ext2_mount *em, const struct ext2_node *n, uint32_t b, int level)
 {
+    uint32_t owner = (n->mode & S_IFMT_) == S_IFREG_ ? n->ino : 0;
     uint64_t off = (uint64_t)b * em->block_size;
     uint64_t blk;
     int rc;
 
     if (em->journal && level) {
-        return map_fresh(em, owner, b, META_POINTERS);
+        return map_fresh(em, n, b, META_POINTERS);
     }
     if (em->journal) {
-        return owner ? 0 : map_fresh(em, 0, b, META_DIR);
+        return owner ? 0 : map_fresh(em, n, b, META_DIR);
     }
     if (ext2_em_strict(em)) {
         return ext2_write_owned(em, owner, off, 0, em->block_size,
@@ -623,7 +648,7 @@ static int map_branch(struct ext2_mount *em, struct ext2_node *n, uint32_t *slot
         return rc;
     }
     ext2_node_share_group(em, n, (b - em->first_data) / em->bpg, 0);
-    rc = map_zero(em, owner, b, level);
+    rc = map_zero(em, n, b, level);
     if (rc != 0) {
         ext2_block_unwind(em, b);
         return rc;
@@ -731,7 +756,7 @@ int ext2_map_alloc(struct ext2_mount *em, struct ext2_node *n, uint32_t index, u
     uint32_t owner = (n->mode & S_IFMT_) == S_IFREG_ ? n->ino : 0;
     uint32_t b;
     struct map_slot s;
-    int rc = map_reach(em, n, index, &s);
+    int rc = ext4_has_tree(em, n) ? -EOPNOTSUPP : map_reach(em, n, index, &s);
 
     *fresh = 0;
     if (rc != 0) {
@@ -745,7 +770,7 @@ int ext2_map_alloc(struct ext2_mount *em, struct ext2_node *n, uint32_t index, u
         ext2_node_share_group(em, n, (b - em->first_data) / em->bpg, 0);
         ext2_node_blocks_add(n, sectors);
         if (s.slot_at != 0) {
-            rc = map_zero(em, owner, b, 0);
+            rc = map_zero(em, n, b, 0);
             if (rc == 0) {
                 rc = map_point(em, owner, s.slot_at, b, 1);
             }
@@ -810,7 +835,7 @@ int ext2_fallocate(struct vfs_mount *mnt, void *handle, uint32_t mode, uint64_t 
     while (at < end && rc == 0) {
         uint32_t take = em->block_size - ((uint32_t)at & (em->block_size - 1));
         uint64_t from = at;
-        uint32_t b = 0;
+        ext2_blk_t b = 0;
 
         if (take > end - at) {
             take = (uint32_t)(end - at);
@@ -875,13 +900,18 @@ static uint32_t map_follow(struct ext2_mount *em, const struct ext2_node *n, uin
 
 /** `ext2_map` with EXT2_MAP_FIND, for a caller that may not change `n`. A hole
  * under a pointer block that is not there is told in one run as far as that
- * block would map. */
+ * block would map, and one of a file with a tree as far as the leaf that would
+ * map it. */
 int ext2_map_find(struct ext2_mount *em, const struct ext2_node *n, uint32_t index, uint32_t most,
                   struct ext2_run *run)
 {
     struct map_slot s;
-    int rc = map_look(em, n, index, &s);
+    int rc;
 
+    if (ext4_has_tree(em, n)) {
+        return ext4_extent_find(em, n, index, most, run);
+    }
+    rc = map_look(em, n, index, &s);
     if (rc != 0) {
         run->count = rc == -EFBIG ? 0 : s.left;
         return rc;
@@ -1025,11 +1055,11 @@ int ext2_map(struct ext2_mount *em, struct ext2_node *n, uint32_t index, uint32_
     if (how == EXT2_MAP_FIND || (how == EXT2_MAP_TAKE && em->journal)) {
         rc = ext2_map_find(em, n, index, most, run);
         if (rc == 0 && how == EXT2_MAP_TAKE && (run->state & EXT2_RUN_HOLE)) {
-            rc = map_run(em, n, index, run->count, run);
+            rc = ext4_has_tree(em, n) ? -EOPNOTSUPP : map_run(em, n, index, run->count, run);
         }
         return rc;
     }
-    if (how != EXT2_MAP_TAKE) {
+    if (how != EXT2_MAP_TAKE || ext4_has_tree(em, n)) {
         return -EOPNOTSUPP;
     }
     rc = ext2_map_alloc(em, n, index, &b, &fresh);

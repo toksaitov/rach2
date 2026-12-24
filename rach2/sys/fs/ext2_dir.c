@@ -90,7 +90,7 @@ void ext2_window_close(struct ext2_window *w)
 static int window_move(struct ext2_mount *em, const struct ext2_node *d, struct ext2_window *w,
                        uint32_t index)
 {
-    uint32_t b = 0;
+    ext2_blk_t b = 0;
     int rc;
 
     window_leave(w);
@@ -995,7 +995,7 @@ int ext2_dir_find_room(struct ext2_mount *em, struct ext2_node *d, const char *n
  * blocks (fs/ext2/dir.c:384), or the errors of `ext2_block_at`. */
 int ext2_dir_block_at(struct ext2_mount *em, const struct ext2_node *d, uint32_t at, uint64_t *off)
 {
-    uint32_t b;
+    ext2_blk_t b;
     int rc = ext2_block_at(em, d, at / em->block_size, &b);
 
     if (rc != 0) {

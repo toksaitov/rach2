@@ -31,6 +31,8 @@
  * host-deps: tests/host/compat/fsize_none.c tests/host/compat/spin_none.c
  * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/rcu_none.c
  * host-deps: tests/host/compat/dcache_none.c tests/host/compat/psi_none.c
+ * host-deps: tests/host/compat/filemap_none.c
+ * host-deps: tests/host/compat/jbd2_abort_host.c
  *
  * The volume is a file mapped into the test, so that mke2fs, debugfs and e2fsck
  * work on the bytes the driver does. A reader of the test's own, which shares
@@ -1075,6 +1077,40 @@ static void source_judge(const struct source *s, uint32_t depth)
     node_drop(n);
 }
 
+/** Read the source `s` by its name through the driver, in pieces of a length by
+ * chance, and judge the bytes. */
+static void bytes_judge(const struct source *s)
+{
+    static uint8_t got[70000];
+    uint32_t bs = v_block(), k, wrong = 0;
+    uint64_t at = 0, bytes = source_bytes(s, bs);
+    void *node = 0;
+    int rc;
+
+    ext2_node_lock(mnt.root);
+    rc = vfs_ext2_type.ops->lookup(&mnt, mnt.root, s->name, &node);
+    ext2_node_unlock(mnt.root);
+    check(rc == 0, "%s: not found by its name: %d", s->name, rc);
+    while (rc == 0 && at <= bytes) {
+        uint32_t want = 1 + chance(sizeof(got));
+        int32_t read = ext2_read(&mnt, node, got, want, at);
+
+        want = bytes - at < want ? (uint32_t)(bytes - at) : want;
+        if (read != (int32_t)want) {
+            check(0, "%s: a read of %u at %lu gives %d", s->name, want, (unsigned long)at, read);
+            break;
+        }
+        for (k = 0; k < want; k++) {
+            wrong += got[k] != source_byte(s, bs, at + k);
+        }
+        at += want + (want == 0);
+    }
+    check(wrong == 0, "%s: %u bytes read are not the file's", s->name, wrong);
+    if (node) {
+        node_drop(node);
+    }
+}
+
 /** Look up a block of `n`, a comb with two levels, under a plan with an empty
  * cache: a block of the tree is asked for, not read, and the answer says
  * how far what is under it reaches. */
@@ -1124,6 +1160,7 @@ static void read_rows(void)
             for (i = 0; i < SOURCES; i++) {
                 if (strcmp(sources[i].name, "deep") != 0 || bs == 1024) {
                     source_judge(&sources[i], i < 4 ? 0 : i == 5 ? 3 : 2);
+                    bytes_judge(&sources[i]);
                 }
             }
             ino = v_find("comb");
@@ -1133,6 +1170,8 @@ static void read_rows(void)
 
             n = node_hold(ino);
             plan_judge(n);
+            check(n->extent.count != 0 && ((struct ext2_node *)mnt.root)->extent.count == 0,
+                  "a run is kept for a file, and none for a directory, whose readers share it");
             node_drop(n);
             check(!(em->state & EXT2_ERROR_FS), "damage was reported: %.120s", records);
             volume_unmount();
@@ -1265,6 +1304,14 @@ static void checks_rows(void)
     v_seal(p, ino);
     refused(ino, "blocks that its neighbour maps", 101);
     ref_free(&r);
+    memcpy(disk, kept, disk_bytes);
+
+    /* An extent of the one block past the last a file may have. */
+    p = v_inode(v_find("one")) + 40;
+    wr16(p + 2, 2);
+    memcpy(p + 24, p + 12, 12);
+    wr32(p + 24, 0xFFFFFFFFu);
+    refused(v_find("one"), "blocks past a file's end", 104);
     memcpy(disk, kept, disk_bytes);
 
     /* A block that names itself as its child: the walk ends by its levels. */

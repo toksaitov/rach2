@@ -99,7 +99,7 @@ static void hint_failed_write(struct ext2_node *d)
 {
     const char *dest = "failed-rename";
     struct ext2_mount *em = ext2_em_of(&mnt);
-    uint32_t block;
+    ext2_blk_t block;
     uint64_t ino, listed;
     int rc;
 

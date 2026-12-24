@@ -519,15 +519,20 @@ static uint64_t admit_data_at(struct vfs_mount *mnt, void *handle, uint64_t offs
 }
 
 /** The `bmap` of `vfs_ops`: block `index` of `node` through
- * `ext2_block_at`, admitted, with the block size, for swapon(2). */
-static int admit_bmap(struct vfs_mount *mnt, void *node, uint32_t index, uint32_t *block,
+ * `ext2_map_find`, admitted, with the block size, for swapon(2). An unwritten
+ * block is one too, since swap reads what it wrote there and nothing else, so
+ * that a file made by fallocate(2) serves, as Linux's
+ * `iomap_swapfile_activate` has it. */
+static int admit_bmap(struct vfs_mount *mnt, void *node, uint32_t index, uint64_t *block,
                       uint32_t *size)
 {
     struct ext2_mount *em = ext2_em_of(mnt);
+    struct ext2_run run;
     int rc;
 
     ext2_em_enter_node(em, node);
-    rc = ext2_block_at(em, node, index, block);
+    rc = ext2_map_find(em, node, index, 1, &run);
+    *block = rc == 0 ? run.phys : 0;
     ext2_em_finish_node(em, node);
     *size = em->block_size;
     return rc;
