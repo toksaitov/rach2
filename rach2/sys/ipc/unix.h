@@ -286,18 +286,23 @@ struct vfs_ref;
 
 /**
  * Make the socket file `path` with the permission bits `mode`, and hold it
- * in `ref`; `*ino` is its inode number. EADDRINUSE when the name exists.
+ * in `ref`; `*ino` is its inode number. EADDRINUSE when the name exists. Needs
+ * no lock and may sleep.
  */
 int32_t fs_socket_bind(const char *path, uint32_t mode, struct vfs_ref *ref, uint32_t *ino);
 
 /**
  * Find the socket file `path`, which the caller must be able to write: a
- * hold on it in `ref`, which the caller releases (`vfs_ref_release`) once it
+ * hold on it in `ref`, which the caller releases (`fs_socket_release`) once it
  * has looked for the socket bound to it, and its inode number in `*ino`.
- * ECONNREFUSED when it is not a socket file; an error holds nothing. The
- * caller has the big lock, which the walk may need, until the release.
+ * ECONNREFUSED when it is not a socket file; an error holds nothing. Needs no
+ * lock and may sleep.
  */
 int32_t fs_socket_lookup(const char *path, struct vfs_ref *ref, uint32_t *ino);
+
+/** Let go of the file `fs_socket_lookup` held; takes the big lock where the
+ * file's type needs it. */
+void fs_socket_release(struct vfs_ref *ref);
 
 /** Let go of the file `fs_socket_bind` held; takes the big lock where the
  * file's type needs it. */

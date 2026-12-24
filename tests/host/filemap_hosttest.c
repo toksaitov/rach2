@@ -5,7 +5,7 @@
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/kirq_none.c
  * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/bkl_held.c
- * host-deps: tests/host/compat/reclaim_none.c
+ * host-deps: tests/host/compat/reclaim_none.c tests/host/compat/rcu_none.c
  * host-deps: tests/host/compat/psi_none.c tests/host/compat/overlay_none.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
  *
@@ -389,7 +389,7 @@ int vfs_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
 }
 
 /** The frame in the file's pages, counted with the locks it was found under. */
-uintptr_t shmem_resident(const struct shmem *sh, uint32_t pgoff)
+uintptr_t shmem_resident(struct shmem *sh, uint32_t pgoff)
 {
     (void)sh;
     (void)pgoff;
@@ -398,16 +398,45 @@ uintptr_t shmem_resident(const struct shmem *sh, uint32_t pgoff)
     return model_page;
 }
 
-/** `shmem_resident` of each page. */
-uint32_t shmem_resident_run(const struct shmem *sh, uint32_t first, uint32_t count, uintptr_t *phys)
+/** `shmem_resident` of each page, with a reference for the mapping. */
+uint32_t shmem_lend_run(struct shmem *sh, uint32_t first, uint32_t count, int sized,
+                        uintptr_t *phys)
 {
     uint32_t i, have = 0;
 
+    (void)sized;
     for (i = 0; i < count; i++) {
         phys[i] = shmem_resident(sh, first + i);
         have |= (uint32_t)(phys[i] != 0) << i;
     }
+    frame_ref_some(phys, have, 1);
     return have;
+}
+
+/** Nothing: one thread needs no lock of the table's. */
+void shmem_init(struct shmem *sh)
+{
+    (void)sh;
+}
+
+/** Count a mapping that comes, or goes with `on` 0. */
+void shmem_map_count(struct shmem *sh, int on)
+{
+    sh->maps += on ? 1u : 0u - 1u;
+}
+
+/** Take the count of a writable mapping back. */
+void shmem_unmap_writable(struct shmem *sh)
+{
+    sh->writable--;
+}
+
+/** Fail the row: no file in memory is cut. */
+void paging_cut_spaces(struct vm_spaces *s, uint32_t first)
+{
+    (void)s;
+    (void)first;
+    check(0, "unexpected cut of a file in memory");
 }
 
 /** Add `phys` to the file's pages, counted with the locks held. */
@@ -881,10 +910,11 @@ int proc_in_syscall(void)
 }
 
 /** Not reached. */
-int shmem_get_page(struct shmem *sh, uint32_t pgoff, uintptr_t *phys)
+int shmem_get_page(struct shmem *sh, uint32_t pgoff, int sized, uintptr_t *phys)
 {
     (void)sh;
     (void)pgoff;
+    (void)sized;
     *phys = 0;
     return -ENOMEM;
 }
@@ -1422,7 +1452,7 @@ static void fault_rows(struct vm_file *f, struct vm_file *shared)
 /**
  * Which mappings' faults run without the big lock (`unlocked`): a regular
  * file's of a type that reads without it, as ext2's do, private or shared,
- * and no other type's, nor a file in memory's; and how such a fault reaches
+ * and a file in memory's, and no other type's; and how such a fault reaches
  * a disk file's pages (`filemap_disk_page`). A page not in memory is read
  * under the file's lock and joins the file's pages under that lock alone,
  * as Linux's __filemap_add_folio takes only the mapping's own lock
@@ -1458,7 +1488,7 @@ static void unlocked_rows(void)
     f = filemap_private(&e, NULL, 1);
     shared = filemap_disk_shared(&e);
     g = filemap_new(&e_other);
-    mem = filemap_shared(&e, &sh);
+    mem = filemap_shared(&e, &sh, 0);
     check(f && shared && g && mem, "each mapping is made");
     if (!f || !shared || !g || !mem) {
         return;
@@ -1467,7 +1497,8 @@ static void unlocked_rows(void)
           "a private and a shared mapping of a type that reads without the big lock run "
           "their faults without it");
     check(!g->unlocked, "a mapping of another type runs its faults under it");
-    check(!mem->unlocked, "and so does a mapping of a file in memory");
+    check(mem->unlocked && mem->ends_unlocked && sh.maps == 1,
+          "a mapping of a file in memory runs its faults and its release without it");
 
     fault_rows(f, shared);
 

@@ -337,8 +337,14 @@ int32_t shmem_write(struct shmem *sh, const void *buf, uint32_t count, uint64_t 
     return (int32_t)count;
 }
 
+/** Nothing: the model's record needs no lock and no list of spaces. */
+void shmem_init(struct shmem *sh)
+{
+    (void)sh;
+}
+
 /** The frame of a page: an address inside the host buffer, as a number. */
-uintptr_t shmem_resident(const struct shmem *sh, uint32_t pgoff)
+uintptr_t shmem_resident(struct shmem *sh, uint32_t pgoff)
 {
     uint8_t *b = shm_bytes((struct shmem *)(uintptr_t)sh, 0);
 

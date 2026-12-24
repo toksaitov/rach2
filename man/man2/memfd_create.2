@@ -87,13 +87,22 @@ Refuse a
 .Xr pwrite64 2
 and
 .Xr writev 2 .
-The kernel does not refuse a shared mapping of a sealed file that may
-write, and a mapping made before the seal keeps writing through it;
-Linux refuses a new one and, for
-.Dv F_SEAL_WRITE ,
-refuses the seal with
+A shared mapping that may be written is refused with
+.Er EPERM
+from then on, and a read-only one may never be made writable, as on
+Linux.
+A mapping made before
+.Dv F_SEAL_FUTURE_WRITE
+goes on writing;
+.Dv F_SEAL_WRITE
+is itself refused with
 .Er EBUSY
-while one exists.
+while there is a shared mapping through a descriptor open for writing, or
+while a device holds a page of the file, as
+.Xr udmabuf 4
+does.
+Linux waits some 150 ms for such a page before it refuses the seal, and
+Rach2 does not wait.
 .It Dv F_SEAL_EXEC
 Refuse a change of the execute bits by
 .Xr chmod 2 ;
@@ -125,7 +134,10 @@ size and its name under
 .Pa /proc/self/fd ,
 then adds each seal in turn and checks the writes, a
 .Xr writev 2
-among them, and the truncations it refuses, and makes one without
+among them, and the truncations it refuses, sees
+.Dv F_SEAL_WRITE
+refused beside a shared mapping and a shared mapping refused after it, and
+makes one without
 .Dv MFD_ALLOW_SEALING
 and one with
 .Dv MFD_NOEXEC_SEAL .
@@ -155,4 +167,5 @@ an open file description.
 .Xr memfd_secret 2 ,
 .Xr mount 2 ,
 .Xr truncate 2 ,
+.Xr udmabuf 4 ,
 .Xr proc 5

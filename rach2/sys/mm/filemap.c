@@ -776,19 +776,26 @@ static void dshare_put(struct dshare *ds)
     }
 }
 
-/** Take the big lock for the opens, the writes and the puts of the file of
- * `ds` on a type that needs it for them, any but ext2 (`writes_unlocked`),
- * when the caller lacks it: 1 when taken, for `dshare_leave`. */
-static int dshare_enter(const struct dshare *ds)
+/** Take the big lock for the opens, the writes, the syncs and the puts of a
+ * file of `mnt` on a type that needs it for them, any but ext2
+ * (`writes_unlocked`), when the caller lacks it: 1 when taken, for
+ * `dshare_leave`. */
+static int mount_enter(const struct vfs_mount *mnt)
 {
-    if (ds->mnt->type->writes_unlocked || bkl_held()) {
+    if (mnt->type->writes_unlocked || bkl_held()) {
         return 0;
     }
     bkl_enter();
     return 1;
 }
 
-/** Give back the big lock when `dshare_enter` took it, as `entered` says. */
+/** `mount_enter` for the base mount of the file of `ds`. */
+static int dshare_enter(const struct dshare *ds)
+{
+    return mount_enter(ds->mnt);
+}
+
+/** Give back the big lock when `mount_enter` took it, as `entered` says. */
 static void dshare_leave(int entered)
 {
     if (entered) {
@@ -1243,7 +1250,10 @@ static int dshare_sync(struct dshare *ds, uint32_t first, uint32_t end, struct f
     wrote = dshare_pass(ds, first, end);
     rc = wrote;
     if (mine && flush && wrote == 0) {
+        int big = mount_enter(vfs_mount_base(mine->vmnt)); /* an overlay's, over ext2 */
+
         rc = vfs_fsync(mine->vmnt, mine->fhandle, &mine->wb_seen);
+        dshare_leave(big);
     }
     if (mine && (flush || wrote != 0)) {
         int kept = vfs_ino_err_check(mine->vmnt, mine->ino, &mine->ino_seen);

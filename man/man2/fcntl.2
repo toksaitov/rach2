@@ -437,6 +437,12 @@ not open for writing.
 A POSIX set lock command also fails with it when another thread closed
 the descriptor while the call waited, after letting go of the lock it
 gained, as on Linux.
+.It Bq Er EBUSY
+.Dv F_ADD_SEALS
+was asked for
+.Dv F_SEAL_WRITE
+while the file has a shared mapping through a descriptor open for writing,
+or a page that a device holds; no seal is added.
 .It Bq Er EDEADLK
 .Dv F_SETLKW
 would wait in a cycle of lock owners waiting for each other's locks.

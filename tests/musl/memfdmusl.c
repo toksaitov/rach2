@@ -23,6 +23,13 @@
  * writev and a pwritev from 9000 past it of two elements of 1000, fail with
  * nothing written, though a vector's first element alone would fit.
  *
+ * F_SEAL_WRITE fails with EBUSY while a shared mapping through a descriptor
+ * open for writing lives, one to read among them, and is added once it is
+ * unmapped, a private mapping being no hindrance. Then a shared mapping to
+ * write fails with EPERM, one to read is made and shows the file, and its
+ * mprotect to write fails with EACCES. A mapping made before
+ * F_SEAL_FUTURE_WRITE goes on writing, and a new one to write fails with EPERM.
+ *
  * A memfd made without MFD_ALLOW_SEALING starts with F_SEAL_SEAL, and
  * F_ADD_SEALS on it fails with EPERM. One made with MFD_NOEXEC_SEAL has mode
  * 0666 and F_SEAL_EXEC, and `fchmod` to 0755 fails with EPERM. The seal
@@ -38,10 +45,9 @@
  * (probe_report.h), for the case ETUDE_CASE names, has an assertion for
  * each check in order: `descriptor`, `file`, `fd-link`, `seal-shrink`,
  * `seal-grow`, `writev-grow`, `seal-future-write`, `seal-seal`,
- * `seal-grow-pages`, `unsealable`, `noexec-seal`, `krffs-seals`,
- * `tmpfs-seals` and `refused`.
- * The first failure fails its assertion with the check and errno and leaves
- * the rest not run.
+ * `seal-grow-pages`, `seal-mapped`, `unsealable`, `noexec-seal`,
+ * `krffs-seals`, `tmpfs-seals` and `refused`. The first failure fails its
+ * assertion with the check and errno and leaves the rest not run.
  */
 
 #define _GNU_SOURCE
@@ -228,6 +234,50 @@ static int sealing(void)
     return 0;
 }
 
+/** Map the page of `fd` shared, with the protection `prot`. */
+static char *shared_page(int fd, int prot)
+{
+    return mmap(NULL, 4096, prot, MAP_SHARED, fd, 0);
+}
+
+/**
+ * Check F_SEAL_WRITE beside shared mappings and what may be mapped after it,
+ * and a mapping made before F_SEAL_FUTURE_WRITE. Returns 0, or 1 after the
+ * failure is printed.
+ */
+static int mapped(void)
+{
+    int fd = memfd_create("mapped", MFD_ALLOW_SEALING);
+    int later = memfd_create("later", MFD_ALLOW_SEALING);
+    char *p, *q, c = 0;
+    int ok;
+
+    ok = fd >= 0 && later >= 0 && pwrite(fd, "one", 3, 0) == 3 && ftruncate(later, 4096) == 0;
+    p = shared_page(fd, PROT_READ);
+    q = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    ok = ok && p != MAP_FAILED && q != MAP_FAILED &&
+         refused(fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE), EBUSY) && munmap(p, 4096) == 0 &&
+         fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE) == 0 && munmap(q, 4096) == 0;
+    ok = ok && refused(shared_page(fd, PROT_READ | PROT_WRITE) == MAP_FAILED ? -1 : 0, EPERM);
+    p = ok ? shared_page(fd, PROT_READ) : MAP_FAILED;
+    ok = p != MAP_FAILED && memcmp(p, "one", 3) == 0 &&
+         refused(mprotect(p, 4096, PROT_READ | PROT_WRITE), EACCES) && munmap(p, 4096) == 0;
+    q = ok ? shared_page(later, PROT_READ | PROT_WRITE) : MAP_FAILED;
+    ok = q != MAP_FAILED && fcntl(later, F_ADD_SEALS, F_SEAL_FUTURE_WRITE) == 0 &&
+         refused(shared_page(later, PROT_READ | PROT_WRITE) == MAP_FAILED ? -1 : 0, EPERM);
+    if (ok) {
+        q[0] = 'x';
+        ok = pread(later, &c, 1, 0) == 1 && c == 'x' && munmap(q, 4096) == 0;
+    }
+    if (!ok) {
+        return fail("the write seals beside shared mappings");
+    }
+    report_held();
+    close(fd);
+    close(later);
+    return 0;
+}
+
 /**
  * Check a memfd without MFD_ALLOW_SEALING, one with MFD_NOEXEC_SEAL, the seal
  * commands on a KRFFS file and on a named tmpfs file, and the names and flags
@@ -290,15 +340,15 @@ int main(void)
     static const char *const plan[] = {"descriptor",        "file",        "fd-link",
                                        "seal-shrink",       "seal-grow",   "writev-grow",
                                        "seal-future-write", "seal-seal",   "seal-grow-pages",
-                                       "unsealable",        "noexec-seal", "krffs-seals",
-                                       "tmpfs-seals",       "refused"};
+                                       "seal-mapped",       "unsealable",  "noexec-seal",
+                                       "krffs-seals",       "tmpfs-seals", "refused"};
     unsigned i;
 
     report_begin(report_case(environ, "guest.default.memfdmusl"));
     for (i = 0; i < sizeof(plan) / sizeof(plan[0]); i++) {
         report_plan(plan[i]);
     }
-    if (sealing() || grow_chunks() || others()) {
+    if (sealing() || grow_chunks() || mapped() || others()) {
         return 1;
     }
     report_end();

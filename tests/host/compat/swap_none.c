@@ -118,6 +118,14 @@ int swap_cache_has(uintptr_t phys)
     return 0;
 }
 
+/** Whether the cache holds a frame for slot `s`: no. */
+int swap_cache_is(uintptr_t phys, swap_slot_t s)
+{
+    (void)phys;
+    (void)s;
+    return 0;
+}
+
 /** Nothing: no frame is in the cache. */
 void swap_unmapped(uintptr_t phys)
 {

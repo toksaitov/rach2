@@ -2018,6 +2018,21 @@ static int tmpfs_path(struct vfs_mount *mnt, void *node, char *buf, uint32_t cap
     return 0;
 }
 
+int tmpfs_dir_entry(struct vfs_mount *mnt, const void *node, uint64_t *dir_ino, char *leaf)
+{
+    struct tmpfs_mount *tm = (struct tmpfs_mount *)mnt->priv;
+    const struct tmpfs_node *n = (const struct tmpfs_node *)node;
+    uint32_t flags = spin_lock_irqsave(&tm->walk);
+    int rc = n->self ? 0 : 1;
+
+    if (rc == 0) {
+        *dir_ino = n->parent->ino;
+        k_memcpy(leaf, n->self->name, k_strlen(n->self->name) + 1u);
+    }
+    spin_unlock_irqrestore(&tm->walk, flags);
+    return rc;
+}
+
 /** The `symlink` of tmpfs: a link `name` in `dir`, mode 0777, to a copy of
  * `target`; -ENOENT for a removed `dir`, -EEXIST, or -ENOSPC when the heap
  * has no room or the mount no inode. */

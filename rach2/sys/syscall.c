@@ -4152,7 +4152,8 @@ static void syscall_own_unlock(void)
  * takes the big lock only around the steps that reach what has no lock of
  * its own, the change of entries that takes a page away or a right from
  * it, the change notice and the release of files; its balance and populate
- * run with neither. The i386 table's own mmap and mmap2 are marked as it is
+ * run with neither. msync changes no region: it writes under the files' locks
+ * (`filemap_msync`). The i386 table's own mmap and mmap2 are marked as it is
  * filled (`ia32_syscall_init`).
  */
 static void syscall_mm_unlock(void)
@@ -4160,7 +4161,7 @@ static void syscall_mm_unlock(void)
     static syscall_fn_t const calls[] = {
         sys_brk,           sys_mmap,     sys_mmap2,      sys_munmap, sys_mprotect,
         sys_pkey_mprotect, sys_mremap,   sys_madvise,    sys_mlock,  sys_munlock,
-        sys_mlock2,        sys_mlockall, sys_munlockall,
+        sys_mlock2,        sys_mlockall, sys_munlockall, sys_msync,
     };
     uint32_t i;
 
@@ -4454,15 +4455,16 @@ static void _syscall_handler(isr_params_t *params)
  * `file_locked` (`name_walk`), and mknod to ask the device policy about a
  * device (`mknod_policy`); memfd_create and memfd_secret make their file on a
  * tmpfs, which never needs it; chmod, chown, utimensat and truncate with their
- * forms, and statfs, walk to their file the same way (`file_walk`), and they
- * and their forms with a descriptor take it for a file whose type changes it,
- * or counts its blocks, under it (`fd_attr_lock`, `mnt_writes_unlocked`,
- * `statfs_of_mount`), and a truncation to unmap the pages of a disk file past
- * its new end (`filemap_shmem_cut`). Every other step those calls make takes
- * the locks of what it touches; the user-memory copies take the big lock until
- * address spaces have locks of their own. The forms of an architecture's own,
- * i686's split offsets and the i386 calls of x86-64, are marked as its tables
- * are filled (`arch_syscall_init`, `ia32_syscall_init`).
+ * forms, statfs, and an open with O_TMPFILE walk to their file or directory the
+ * same way (`file_walk`), and they and their forms with a descriptor take it
+ * for a file whose type changes it, or counts its blocks, under it
+ * (`fd_attr_lock`, `mnt_writes_unlocked`, `statfs_of_mount`), and a truncation
+ * to unmap the pages of a disk file past its new end (`filemap_shmem_cut`).
+ * Every other step those calls make takes the locks of what it touches; the
+ * user-memory copies take the big lock until address spaces have locks of their
+ * own. The forms of an architecture's own, i686's split offsets and the i386
+ * calls of x86-64, are marked as its tables are filled (`arch_syscall_init`,
+ * `ia32_syscall_init`).
  */
 static void unlock_file_calls(void)
 {

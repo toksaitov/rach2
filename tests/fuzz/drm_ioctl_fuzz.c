@@ -495,7 +495,13 @@ int vm_device_map(vma_t *vma, const struct vm_device_ops *ops, void *obj, uint32
 /* The shmem helper's frames: pages of the host's, up to 4 MiB an object. */
 #define MODEL_PAGES 1024
 
-uintptr_t shmem_resident(const struct shmem *sh, uint32_t pgoff)
+/** Nothing: the model's pages need no lock. */
+void shmem_init(struct shmem *sh)
+{
+    (void)sh;
+}
+
+uintptr_t shmem_resident(struct shmem *sh, uint32_t pgoff)
 {
     if (!sh->leaves || pgoff >= MODEL_PAGES) {
         return 0;

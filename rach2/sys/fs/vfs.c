@@ -2542,6 +2542,12 @@ int vfs_dir_entry(struct vfs_mount *mnt, const void *node, uint64_t *dir_ino, ch
     void *dir;
     int rc;
 
+    if (node == mount_base(mnt)->root) {
+        return 1;
+    }
+    if (mnt->type == &vfs_tmpfs_type) {
+        return tmpfs_dir_entry(mount_base(mnt), node, dir_ino, leaf);
+    }
     if (dcache_parent_of(mount_base(mnt), node, &dir, leaf, VFS_NAME_MAX + 1) < 0) {
         return -1;
     }
