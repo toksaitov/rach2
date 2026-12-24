@@ -99,7 +99,7 @@ Of the change alone, found before they could show: a phy's switch was open to wr
 
 The battery is [battery.asl](small-devices/battery.asl), whose charge is the count of its readings. The kernel logs six lines at most of what it finds itself, for the pictures, the Sound Blaster and the HDA card.
 
-**The close of a watched device** has inotify's own lock, `watch_lock`, which is older than this card. [closes.c](small-devices/closes.c) has three threads open and close a watched device each, 20,000 times, while a fourth adds and removes a watch on `/dev`. Every open and every close was read once on x86-64, i686 and the checker's kernel. With that lock left out of `inotify_file`, 28,725 of the 120,000 events were lost on x86-64, 55,173 on i686 and 48 on the checker's kernel. The probe [inotifyloadmusl.c](../../tests/musl/inotifyloadmusl.c), which checks the same for files on tmpfs and ext2, passed on all three.
+**The close of a watched device** has inotify's own lock, `watch_lock`, which is older than this card. [closes.c](small-devices/closes.c) has three threads open and close a watched device each, 20,000 times, while a fourth adds and removes a watch on `/dev`. Every open and every close was read once on x86-64, i686 and the checker's kernel. With that lock left out of `inotify_file`, 28,725 of the 120,000 events were lost on x86-64, 55,173 on i686 and 48 on the checker's kernel. The probe `tests/musl/inotifyloadmusl.c` of `later/lock-out`, which checks the same for files on tmpfs and ext2, passed on all three.
 
 **Not forced:**
 
