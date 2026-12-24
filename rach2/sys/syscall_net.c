@@ -6254,9 +6254,9 @@ static int recv_finds_empty(int call, const unsigned long *args, const fd_entry_
  * -EINVAL for an unknown sub-call or for a native message call whose flags
  * have MSG_CMSG_COMPAT (`cmsg_compat_refused`). The descriptor is looked up
  * once, so that a dup2 by another sharer of the table cannot put another kind
- * of socket under a call already begun. The making of a socket and the calls of
- * those `fd_net_unlocked` admits run without the big lock (`socket_unlocked`),
- * and the others, the kernel's ping among them, take it around their body.
+ * of socket under a call already begun. Every call runs without the big lock
+ * (`socket_unlocked`), one on a descriptor that is no socket, which it refuses,
+ * among them.
  */
 int32_t socket_call(int call, unsigned long *args)
 {
@@ -6287,23 +6287,7 @@ int32_t socket_call(int call, unsigned long *args)
     if (recv_finds_empty(call, args, e)) {
         return -EAGAIN;
     }
-    if (fd_net_unlocked(e) || call == SC_SOCKET) {
-        return socket_unlocked(call, e, args, 0);
-    }
-
-    {
-        int big = !bkl_held();
-        int32_t rc;
-
-        if (big) {
-            bkl_enter();
-        }
-        rc = socket_run(call, e, args);
-        if (big) {
-            bkl_exit();
-        }
-        return rc;
-    }
+    return socket_unlocked(call, e, args, 0);
 }
 
 /** The body of the direct socket calls: the same sub-calls with their

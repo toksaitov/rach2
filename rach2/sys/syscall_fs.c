@@ -1558,7 +1558,7 @@ static int32_t file_write(fd_entry_t *entry, const char __user *buf, uint32_t co
 /**
  * Write the `count` elements of the imported vector `iov` to the console
  * through the console descriptor `entry`, for writev(2), and a vector of
- * one for `write_fd`.
+ * one for `write_entry`.
  *
  * The bytes go through the terminal's output processing (OPOST and ONLCR,
  * so a bare newline becomes CR LF on the screen and on the serial line), a
@@ -1758,12 +1758,6 @@ static int32_t write_entry(fd_entry_t *entry, const char __user *buf, size_t req
     }
 
     return -EBADF;
-}
-
-/** `write_entry` for descriptor `fd`, which it looks up. */
-static int32_t write_fd(int fd, const char __user *buf, size_t requested)
-{
-    return write_entry(current_proc ? fd_get(current_proc->fds, fd) : NULL, buf, requested);
 }
 
 /**
@@ -21327,6 +21321,44 @@ static int32_t copy_regular(fd_entry_t *e)
     return (st.mode & S_IFMT) == S_IFREG ? 0 : -EINVAL;
 }
 
+/**
+ * Whether a copy may move bytes through the descriptor `e` without the big
+ * lock, `free` being FD_MODE_READ_FREE for the copy's input and
+ * FD_MODE_WRITE_FREE for its output: an end of a pipe or of a FIFO, whose
+ * rings have locks of their own, or an object whose read(2) or write(2) takes
+ * none (`fd_mode_of`), a socket among them. /dev/fuse, whose requests the copy
+ * moves whole, is asked under it.
+ */
+static int copy_end_free(fd_entry_t *e, uint32_t free)
+{
+    return pipe_is(e) || (!fuse_device_is(e) && (fd_mode(e) & free) != 0);
+}
+
+/** Take the big lock for a copy from `in` to `out`, either of which may be
+ * NULL, unless `copy_end_free` admits both; whether it was taken, for
+ * `file_ops_unlock`. */
+static int copy_lock(fd_entry_t *in, fd_entry_t *out)
+{
+    if ((!in || copy_end_free(in, FD_MODE_READ_FREE)) &&
+        (!out || copy_end_free(out, FD_MODE_WRITE_FREE))) {
+        return 0;
+    }
+    bkl_enter();
+    return 1;
+}
+
+/** The offset of the description of `e`, read under its lock, since a 32-bit
+ * processor reads it in two halves. */
+static uint64_t copy_pos_now(const fd_entry_t *e)
+{
+    uint64_t pos;
+
+    fd_ofd_lock(e->ofd);
+    pos = e->ofd->offset;
+    fd_ofd_unlock(e->ofd);
+    return pos;
+}
+
 /** Whether `e` is a socket, of the network or AF_UNIX. */
 static int copy_is_socket(const fd_entry_t *e)
 {
@@ -21407,16 +21439,16 @@ static void copy_buf_put(char *buf)
 }
 
 /**
- * Write `n` bytes of a copy's buffer `buf` to `out`, the caller's descriptor
- * `out_fd`: to a pipe without waiting, since the caller waited for its room,
- * in a page buffer for each page of the source the bytes come from, whose
- * first byte lies `src` bytes into its page (`pipe_splice_write`); to a
- * regular file at `*at` when `at` is not NULL, as pwrite64 writes; and
- * otherwise as write(2) writes, at the description's offset and by its
- * O_NONBLOCK. Returns the bytes written or a negative errno.
+ * Write `n` bytes of a copy's buffer `buf` to `out`: to a pipe without
+ * waiting, since the caller waited for its room, in a page buffer for each
+ * page of the source the bytes come from, whose first byte lies `src` bytes
+ * into its page (`pipe_splice_write`); to a regular file at `*at` when `at` is
+ * not NULL, as pwrite64 writes; and otherwise as write(2) writes, at the
+ * description's offset and by its O_NONBLOCK. Returns the bytes written or a
+ * negative errno.
  */
-static int32_t copy_put(fd_entry_t *out, int out_fd, const char *buf, uint32_t n,
-                        const uint64_t *at, uint32_t src)
+static int32_t copy_put(fd_entry_t *out, const char *buf, uint32_t n, const uint64_t *at,
+                        uint32_t src)
 {
     if (pipe_is(out)) {
         return pipe_splice_write(out, (const char __force __user *)buf, n, 1, src);
@@ -21424,15 +21456,14 @@ static int32_t copy_put(fd_entry_t *out, int out_fd, const char *buf, uint32_t n
     if (at) {
         return file_write(out, (const char __force __user *)buf, n, at, n);
     }
-    return write_fd(out_fd, (const char __force __user *)buf, n);
+    return write_entry(out, (const char __force __user *)buf, n);
 }
 
 /**
- * Copy up to `count` bytes of the regular file `in` from `*pos` to `out`,
- * the caller's descriptor `out_fd`, at `*out_at` when that is not NULL, a
- * chunk at a time through `buf`, a copy's buffer (`copy_buf_get`). Each
- * chunk is read at `*pos` as pread64 reads, and `*pos` and `*out_at` move
- * past what `out` took.
+ * Copy up to `count` bytes of the regular file `in` from `*pos` to `out`, at
+ * `*out_at` when that is not NULL, a chunk at a time through `buf`, a copy's
+ * buffer (`copy_buf_get`). Each chunk is read at `*pos` as pread64 reads, and
+ * `*pos` and `*out_at` move past what `out` took.
  *
  * A pipe's room is waited for before the first chunk unless `nonblock`, and
  * a chunk is no larger than the room, so a copy into a pipe returns what
@@ -21443,8 +21474,8 @@ static int32_t copy_put(fd_entry_t *out, int out_fd, const char *buf, uint32_t n
  * write and, once a byte has moved, at a signal. Returns the bytes copied,
  * or the first error when none were.
  */
-static int32_t copy_from_file(fd_entry_t *in, uint64_t *pos, fd_entry_t *out, int out_fd,
-                              uint64_t *out_at, uint32_t count, int nonblock, char *buf)
+static int32_t copy_from_file(fd_entry_t *in, uint64_t *pos, fd_entry_t *out, uint64_t *out_at,
+                              uint32_t count, int nonblock, char *buf)
 {
     uint32_t done = 0;
 
@@ -21476,7 +21507,7 @@ static int32_t copy_from_file(fd_entry_t *in, uint64_t *pos, fd_entry_t *out, in
         if (got <= 0) {
             return done > 0 ? (int32_t)done : got;
         }
-        put = copy_put(out, out_fd, buf, (uint32_t)got, out_at, src);
+        put = copy_put(out, buf, (uint32_t)got, out_at, src);
         if (put == -EAGAIN && pipe_is(out) && !nonblock && done == 0) {
             continue; /* another writer took the room while the read slept */
         }
@@ -21497,7 +21528,7 @@ static int32_t copy_from_file(fd_entry_t *in, uint64_t *pos, fd_entry_t *out, in
 
 /**
  * Copy up to `count` bytes from the pipe of the read end `in` to `out`,
- * the caller's descriptor `out_fd` and not a pipe, at `*out_at` when that is
+ * which is not a pipe, at `*out_at` when that is
  * not NULL, which moves past what was written, through `buf` as
  * `copy_from_file` does. Each chunk is copied out of the ring and held,
  * written, and only then taken from the ring (`pipe_splice_consume`), so a
@@ -21506,8 +21537,8 @@ static int32_t copy_from_file(fd_entry_t *in, uint64_t *pos, fd_entry_t *out, in
  * before the first chunk unless `nonblock`. Returns the bytes copied, 0 for
  * an empty pipe with no writer, or the first error when none were.
  */
-static int32_t copy_from_pipe(fd_entry_t *in, fd_entry_t *out, int out_fd, uint64_t *out_at,
-                              uint32_t count, int nonblock, char *buf)
+static int32_t copy_from_pipe(fd_entry_t *in, fd_entry_t *out, uint64_t *out_at, uint32_t count,
+                              int nonblock, char *buf)
 {
     uint32_t done = 0;
 
@@ -21522,7 +21553,7 @@ static int32_t copy_from_pipe(fd_entry_t *in, fd_entry_t *out, int out_fd, uint6
         if (got <= 0) {
             return done > 0 ? (int32_t)done : got;
         }
-        put = copy_put(out, out_fd, buf, (uint32_t)got, out_at, 0);
+        put = copy_put(out, buf, (uint32_t)got, out_at, 0);
         pipe_splice_consume(in, put > 0 ? (uint32_t)put : 0);
         if (put < 0) {
             return done > 0 ? (int32_t)done : put;
@@ -21572,12 +21603,12 @@ static long splice_file(const isr_params_t *params, fd_entry_t *in, fd_entry_t *
  * waited on unless SPLICE_F_NONBLOCK or its description's O_NONBLOCK; the
  * other flags change nothing.
  *
- * The call runs without the big lock, as read(2) and write(2) do, and
- * takes it for a move to or from anything but a pipe (`splice_file`): pipe
- * to pipe needs only the pipes' locks, and a holder of the big lock that
- * waits for the next write would spin only while no other processor wants
- * the lock (`bkl_spin_ok`), so GNU cat, which splices its input pipe into a
- * pipe of its own, would sleep for each of the writer's records.
+ * The call runs without the big lock, as read(2) and write(2) do, and takes
+ * it where they would for the end that is no pipe (`copy_lock`): pipe to pipe
+ * needs only the pipes' locks, and a holder of the big lock that waits for the
+ * next write would spin only while no other processor wants the lock
+ * (`bkl_spin_ok`), so GNU cat, which splices its input pipe into a pipe of its
+ * own, would sleep for each of the writer's records.
  *
  * Returns the bytes moved, 0 for a length of 0 or an empty pipe with no
  * writer, or a negative errno, in Linux's order: -EINVAL for an unknown
@@ -21598,6 +21629,7 @@ long sys_splice(isr_params_t *params)
     uint32_t flags = (uint32_t)SC_ARG(params, 5);
     int nonblock = (flags & SPLICE_F_NONBLOCK) != 0;
     fd_entry_t *in, *out;
+    int big;
     long rc;
 
     if (len == 0) {
@@ -21623,9 +21655,9 @@ long sys_splice(isr_params_t *params)
     if (pipe_is(in) && pipe_is(out)) {
         return pipe_tee(in, out, len, nonblock || copy_nonblock(in) || copy_nonblock(out), 1);
     }
-    bkl_enter();
+    big = copy_lock(in, out);
     rc = splice_file(params, in, out);
-    bkl_exit();
+    file_ops_unlock(big);
     return rc;
 }
 
@@ -21656,8 +21688,7 @@ static int splice_is_stream(const fd_entry_t *e)
 
 /**
  * Move up to `len` bytes from the socket `in` to the pipe `out`, for a
- * splice with SPLICE_F_NONBLOCK or without, `nonblock`. Called under the
- * big lock.
+ * splice with SPLICE_F_NONBLOCK or without, `nonblock`.
  *
  * The pipe's room is waited for first, unless `nonblock` or the pipe's
  * O_NONBLOCK, and then the socket's input, unless its O_NONBLOCK, as
@@ -21736,11 +21767,11 @@ static long splice_queue(fd_entry_t *in, fd_entry_t *out, uintptr_t uin, uintptr
     return -EINVAL;
 }
 
-/** `splice_file` from the pipe `in` to `out`, the caller's descriptor
- * `fd_out` and not a pipe, at the offset at the user's `uoff_out` when that
- * is not 0, which only a regular file takes. */
-static int32_t splice_from_pipe(fd_entry_t *in, fd_entry_t *out, int fd_out, uintptr_t uoff_out,
-                                uint32_t len, int nonblock)
+/** `splice_file` from the pipe `in` to `out`, which is not a pipe, at the
+ * offset at the user's `uoff_out` when that is not 0, which only a regular
+ * file takes. */
+static int32_t splice_from_pipe(fd_entry_t *in, fd_entry_t *out, uintptr_t uoff_out, uint32_t len,
+                                int nonblock)
 {
     uint64_t pos = 0;
     int32_t rc;
@@ -21762,8 +21793,7 @@ static int32_t splice_from_pipe(fd_entry_t *in, fd_entry_t *out, int fd_out, uin
     if (!buf) {
         return -ENOMEM;
     }
-    rc = copy_from_pipe(in, out, fd_out, uoff_out ? &pos : NULL, len, nonblock || copy_nonblock(in),
-                        buf);
+    rc = copy_from_pipe(in, out, uoff_out ? &pos : NULL, len, nonblock || copy_nonblock(in), buf);
     copy_buf_put(buf);
     if (rc > 0 && uoff_out && copy_off_put(uoff_out, 0, pos) != 0) {
         return -EFAULT;
@@ -21774,13 +21804,12 @@ static int32_t splice_from_pipe(fd_entry_t *in, fd_entry_t *out, int fd_out, uin
 /**
  * The part of splice(2) in `params` whose ends are a pipe and something
  * else, the descriptors `in` and `out`, which `sys_splice` has looked up
- * and checked with the call's flags and length. Called under the big lock.
- * Returns what `sys_splice` does.
+ * and checked with the call's flags and length. Called with the lock that
+ * `copy_lock` takes for them. Returns what `sys_splice` does.
  */
 static long splice_file(const isr_params_t *params, fd_entry_t *in, fd_entry_t *out)
 {
     uintptr_t uoff_in = SC_ARG(params, 1);
-    int fd_out = (int)SC_ARG(params, 2);
     uintptr_t uoff_out = SC_ARG(params, 3);
     uint32_t len = USER_RW_LEN(SC_ARG(params, 4));
     int nonblock = (SC_ARG(params, 5) & SPLICE_F_NONBLOCK) != 0;
@@ -21798,7 +21827,7 @@ static long splice_file(const isr_params_t *params, fd_entry_t *in, fd_entry_t *
                        : fuse_device_splice_read(in, out, len, nonblock || copy_nonblock(out));
     }
     if (pipe_is(in)) {
-        return splice_from_pipe(in, out, fd_out, uoff_out, len, nonblock);
+        return splice_from_pipe(in, out, uoff_out, len, nonblock);
     }
     if (pipe_is(out) && copy_is_socket(in)) {
         rc = uoff_in ? copy_off_get(uoff_in, 0, &pos) : 0;
@@ -21816,13 +21845,13 @@ static long splice_file(const isr_params_t *params, fd_entry_t *in, fd_entry_t *
             return rc;
         }
     } else {
-        pos = in->ofd->offset;
+        pos = copy_pos_now(in);
     }
     buf = copy_buf_get();
     if (!buf) {
         return -ENOMEM;
     }
-    rc = copy_from_file(in, &pos, out, fd_out, NULL, len, nonblock || copy_nonblock(out), buf);
+    rc = copy_from_file(in, &pos, out, NULL, len, nonblock || copy_nonblock(out), buf);
     copy_buf_put(buf);
     if (rc > 0 && copy_pos_done(in, uoff_in, 0, pos) != 0) {
         return -EFAULT;
@@ -22015,12 +22044,12 @@ long sys_vmsplice(isr_params_t *params)
 }
 
 /**
- * The body of sendfile(2): copy up to `count` bytes of the regular file open
- * on `in_fd` to `out_fd` (`copy_from_file`), from the offset at the user's
- * `uoff`, which moves past what was sent while the description's stays, or
- * from and past the description's offset when `uoff` is 0. With `narrow`
- * the offset is i386's 32-bit one, and the copy stops at the largest it
- * holds.
+ * The body of sendfile(2) between the descriptors `in` and `out`, NULL for one
+ * not open: copy up to `count` bytes of the regular file `in` to `out`
+ * (`copy_from_file`), from the offset at the user's `uoff`, which moves past
+ * what was sent while the description's stays, or from and past the
+ * description's offset when `uoff` is 0. With `narrow` the offset is i386's
+ * 32-bit one, and the copy stops at the largest it holds.
  *
  * A pipe takes what fits in it, waited for unless either description has
  * O_NONBLOCK; any other output is written as write(2) writes it, a socket
@@ -22031,18 +22060,14 @@ long sys_vmsplice(isr_params_t *params)
  * with O_APPEND, -EOVERFLOW for a 32-bit offset at its limit, or the error
  * of the first read or write.
  */
-static long do_sendfile(int out_fd, int in_fd, uintptr_t uoff, uint32_t count, int narrow)
+static long sendfile_run(fd_entry_t *in, fd_entry_t *out, uintptr_t uoff, uint32_t count,
+                         int narrow)
 {
     uint64_t limit = narrow ? COPY_POS_MAX32 : COPY_POS_MAX;
-    fd_entry_t *in, *out;
     uint64_t pos;
     int32_t rc;
     char *buf;
 
-    if (!current_proc) {
-        return -ESRCH;
-    }
-    in = copy_fd(in_fd);
     if (!in || !(in->flags & FD_FLAG_READ)) {
         return -EBADF;
     }
@@ -22058,9 +22083,8 @@ static long do_sendfile(int out_fd, int in_fd, uintptr_t uoff, uint32_t count, i
             return rc;
         }
     } else {
-        pos = in->ofd->offset;
+        pos = copy_pos_now(in);
     }
-    out = copy_fd(out_fd);
     if (!out || !(out->flags & FD_FLAG_WRITE)) {
         return -EBADF;
     }
@@ -22080,12 +22104,32 @@ static long do_sendfile(int out_fd, int in_fd, uintptr_t uoff, uint32_t count, i
     if (!buf) {
         return -ENOMEM;
     }
-    rc = copy_from_file(in, &pos, out, out_fd, NULL, count,
+    rc = copy_from_file(in, &pos, out, NULL, count,
                         copy_nonblock(in) || (pipe_is(out) && copy_nonblock(out)), buf);
     copy_buf_put(buf);
     if (rc > 0 && copy_pos_done(in, uoff, narrow, pos) != 0) {
         return -EFAULT;
     }
+    return rc;
+}
+
+/** `sendfile_run` between the caller's descriptors `in_fd` and `out_fd`, under
+ * the big lock where a read of the one or a write of the other takes it
+ * (`copy_lock`). */
+static long do_sendfile(int out_fd, int in_fd, uintptr_t uoff, uint32_t count, int narrow)
+{
+    fd_entry_t *in, *out;
+    int big;
+    long rc;
+
+    if (!current_proc) {
+        return -ESRCH;
+    }
+    in = copy_fd(in_fd);
+    out = copy_fd(out_fd);
+    big = copy_lock(in, out);
+    rc = sendfile_run(in, out, uoff, count, narrow);
+    file_ops_unlock(big);
     return rc;
 }
 
@@ -22142,7 +22186,6 @@ static int copy_same_file(const fd_entry_t *a, const fd_entry_t *b)
 long sys_copy_file_range(isr_params_t *params)
 {
     uintptr_t uoff_in = SC_ARG(params, 1);
-    int fd_out = (int)SC_ARG(params, 2);
     uintptr_t uoff_out = SC_ARG(params, 3);
     uint32_t len = USER_RW_LEN(SC_ARG(params, 4));
     struct vfs_stat st;
@@ -22158,7 +22201,7 @@ long sys_copy_file_range(isr_params_t *params)
         return -ESRCH;
     }
     in = copy_fd((int)SC_ARG(params, 0));
-    out = copy_fd(fd_out);
+    out = copy_fd((int)SC_ARG(params, 2));
     if (!in || !out) {
         return -EBADF;
     }
@@ -22173,8 +22216,8 @@ long sys_copy_file_range(isr_params_t *params)
         (out->ofd->status_flags & OFD_APPEND)) {
         return -EBADF;
     }
-    pos_in = in->ofd->offset;
-    pos_out = out->ofd->offset;
+    pos_in = copy_pos_now(in);
+    pos_out = copy_pos_now(out);
     rc = uoff_in ? copy_off_get(uoff_in, 0, &pos_in) : 0;
     if (rc == 0 && uoff_out) {
         rc = copy_off_get(uoff_out, 0, &pos_out);
@@ -22204,7 +22247,7 @@ long sys_copy_file_range(isr_params_t *params)
     if (!buf) {
         return -ENOMEM;
     }
-    rc = copy_from_file(in, &pos_in, out, fd_out, &pos_out, len, 0, buf);
+    rc = copy_from_file(in, &pos_in, out, &pos_out, len, 0, buf);
     copy_buf_put(buf);
     if (rc > 0 && (copy_pos_done(in, uoff_in, 0, pos_in) != 0 ||
                    copy_pos_done(out, uoff_out, 0, pos_out) != 0)) {

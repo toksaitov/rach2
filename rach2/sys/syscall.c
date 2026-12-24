@@ -4494,7 +4494,8 @@ static void _syscall_handler(isr_params_t *params)
  * `writes_unlocked` without it (`file_vfs_writes_unlocked`), and ftruncate,
  * fallocate, fsync and fdatasync run without it for such a file alone
  * (`fd_change_lock`); splice between two pipes and tee need only the pipes'
- * locks, and splice takes the big lock for any other pair (`splice_file`);
+ * locks, and splice and sendfile take the big lock only where a read of the one
+ * end or a write of the other would (`copy_lock`);
  * mkdir, rmdir, unlink, symlink, link, rename, mknod and their forms with a
  * descriptor, and an open that makes its file, take it only for a name whose
  * directory the walk without it does not find or that is on a type without
@@ -4540,8 +4541,8 @@ static void unlock_file_calls(void)
         sys_utimensat,    sys_statfs,     sys_fstatfs,
         sys_statfs64,     sys_fstatfs64,  sys_utimensat_time64,
         sys_mknod,        sys_mknodat,    sys_memfd_create,
-        sys_memfd_secret, sys_openat2,    sys_chdir,
-        sys_fchdir,       sys_chroot,
+        sys_memfd_secret, sys_openat2,    sys_sendfile,
+        sys_sendfile32,
     };
     uint32_t i;
 
