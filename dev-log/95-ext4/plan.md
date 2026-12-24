@@ -31,7 +31,7 @@ The journal is the cure for the order of writes that [writes.md](../94-big-lock/
 
 ### One driver, three names, and a journal beside it
 
-As in Linux, where `fs/ext4` serves ext2, ext3 and ext4 (`super.c:150`), the driver is one and is registered as `ext2`, `ext3` and `ext4`. The name says which features a mount accepts: an ext4 volume mounted as `ext3` is refused with the features named. The boot path and `mount` without a type choose by the superblock.
+As in Linux, where `fs/ext4` serves ext2, ext3 and ext4 (`super.c:150`), the driver is one and is registered as `ext2`, `ext3` and `ext4`. The name says which features a mount accepts: an ext4 volume mounted as `ext3` is refused with the features named. The boot path and `mount` without a type choose by the superblock. A volume with a journal mounted as `ext2` is what it is on Linux: the journal is left alone, and after a cut the mount is refused.
 
 The journal is a layer of its own, `rach2/sys/fs/jbd2.c` with `jbd2.h` and `jbd2_recover.c`, that knows blocks and transactions and nothing of inodes, as `fs/jbd2` is. The names of its operations are Linux's, so that a reader can hold the two side by side; the code is ours.
 
@@ -98,6 +98,28 @@ The LENOVO has three ext2 volumes of ours: partition 3 with the GNU root, partit
 
 Before step 2 the sign-ins and the homes are copied as before every install.
 
+### Every place that says ext2
+
+By the rule above, a mount of an installed volume that names `ext2` works until the first cut and then refuses the volume, and the machine does not start. So all of them choose by the superblock before step 2. Read at aa7334cee3, these name the type:
+
+| Volume | Where |
+|---|---|
+| `/data` and the root image, at boot | the kernel mounts both itself, by `vfs_ext2_type`: `ext2_root_mount` and `init_root_image`, `rach2/kernel.c:2869` and `:3525` |
+| The installed root in NixOS's fstab | `nix/system/rach2.nix:39` |
+| The GNU root, partition 3, from NixOS | `nix/apps/gnu/default.nix:68`, `nix/network/nm-import.nix:70`, `tools/flow/network-trial.py:87` |
+| The GNU root as the fallback: its own root and `/data` | the fstab in `krffs/manifests/os-real-gnu.manifest:141` and `rach2-metal-disk.manifest:177`; `init`, whose type `auto` means ext2 alone (`utils/init.c:3875`) |
+| The menu's lines of both slots | `rach2.rootfstype=ext2`, `tools/image/mkdisk_grub.sh:186`. The word stays valid and names the driver, so that no line of an installed menu has to change |
+| Recovery | `init` mounts the volume of a root image to check the image, `utils/init.c:2054` |
+| The installer and the release | six mounts in `utils/rach2-install`, two in `tools/flow/nixstage.sh`, one in `tools/lenovo/debian-ref/bootpart.sh` |
+
+**Comparing the type is the quieter fault,** since nothing is refused. These places ask whether a mount is `ext2` and would take an ext3 volume for something else:
+
+* The kernel, 13 comparisons with `vfs_ext2_type`: the page cache (`filecache.c`), the lookup of names (`dcache.c`), the overlay, which would refuse its layers, and `syscall_fs.c` and `syscall_proc.c`. They become one question, whether the driver is this one, asked in one function.
+* `init` (`utils/init.c:4305`) and `bootctl` (`utils/bootctl.c:2340`), which send a volume with errors to recovery's `e2fsck`. An ext3 volume with errors would never be checked. They read the journal's recovery flag beside the valid bit too.
+* `rach2-steam`, `crysis.sh` and `bootpart.sh`, which look for `ext2` in `/proc/mounts`.
+
+The search is made again on the stack's branch before step 2, the tests among it, since the code moves until then.
+
 ## The proof
 
 Every load is short, on a disk in memory, once per kernel. "Both ways" is the rule of each row: Rach2 after Linux, and Linux after Rach2.
@@ -107,6 +129,7 @@ Every load is short, on a disk in memory, once per kernel. "Both ways" is the ru
 | Cuts of our writes | ext2cut's loads on an ext3, then an ext4 volume. At each write, three copies of the disk: one is mounted by Rach2, one replayed by `e2fsck -E journal_only`, one mounted by Linux in a guest at a sample of the cuts. The three hold the same files with the same bytes; `e2fsck -fn` is clean on each |
 | What a cut may take | the state is that of one moment: with a numbered log of the calls, everything up to some call is there and nothing after it, and everything that was synced is there. One rule in place of a list for each call |
 | Cuts of Linux's writes | the same loads run by Linux 6.12 on the recorded disk; Rach2 replays each cut and `e2fsck -fn` is clean |
+| A start after a cut | an installed system in a guest with all three volumes on ext3: the plug is pulled while partition 3, the root image and `/data` each have a journal to replay, one at a time and then all at once. NixOS starts, the fallback starts, and recovery checks each volume. The GNU root mounts inside NixOS, and a volume with its error bit set is sent to `e2fsck` |
 | A cut during the replay | each write of a replay is cut too, and the next replay ends in the same volume |
 | A disk that loses its cache | the writes since the last flush are dropped in part and in another order, which only correct flushes survive; the checker of ext2cut has the log for it |
 | Revokes | a directory's block freed, given to a file and filled before the next commit, then a cut: the file's data stays |
@@ -127,14 +150,14 @@ Each closes with its proof, its part of the Readmes and its man pages. The numbe
 
 | | Task | Files | Waits for |
 |---|---|---|---|
-| 95-1 | **The replay** [900]: journal superblock, the three passes, checksums, CRC-32C, the orphan list at mount, `noload`, the choice of the type by the superblock. A volume that Linux left after a cut mounts; ours are ext2 still | `jbd2_recover.c`, `jbd2.h`, `ext2.c`, a CRC file, `kernel.c` | - |
+| 95-1 | **The replay** [900]: journal superblock, the three passes, checksums, CRC-32C, the orphan list at mount, `noload`, the choice of the type by the superblock for the kernel's own mounts too, and one question in place of the 13 comparisons with `vfs_ext2_type`. A volume that Linux left after a cut mounts; ours are ext2 still | `jbd2_recover.c`, `jbd2.h`, `ext2.c`, a CRC file, `kernel.c`, `vfs.c`, the files of the comparisons | - |
 | 95-2 | **The checker:** ext2cut with three replays side by side, the rule of one moment, Linux as the writer, cuts within a replay | `tests/`, `tools/` | - |
 | 95-3 | **Transactions** [1,600]: handles, the running and the committing transaction, the older images, commit, revoke, checkpoint, abort, the bound on memory; in the cache one state "not in place before its commit", which victims, flusher and reclaim respect | `jbd2.c`, `bcache.c`, `writeback.c` | 95-1 for the format alone |
 | 95-4 | **The driver on handles** [1,500]: every change of names, inodes, bitmaps, blocks and attributes reserves and joins; the orphan list; `fsync` and `sync` as commits; frees kept until the commit. The table of each call and its reserve goes into the Readme | the `ext2*.c` files | 95-3 |
 | 95-5 | **The data modes** [400]: `ordered`, then `writeback` and `journal`; `commit=`, the volume's own default, `/proc/mounts`; an `fsync` beside a copy measured | `ext2_file.c`, `ext2_batch.c`, `jbd2.c` | 95-4 |
-| 95-6 | **The tools and the system:** `mke2fs` profiles, the image builders, the installer, recovery with `noload` and replay, `e2fsck.conf`, the boot's check left out after a replay, the steps for the installed volumes with their way back, walked in a guest with a cut at each write | `tools/image/`, `nix/`, `utils/`, `vendor/e2fsprogs/` | 95-1; its walk 95-5 |
+| 95-6 | **The tools and the system:** `mke2fs` profiles, the image builders, the installer, recovery with `noload` and replay, `e2fsck.conf`, the boot's check left out after a replay, the steps for the installed volumes with their way back, walked in a guest with a cut at each write; every mount and comparison of "Every place that says ext2", but for the kernel's, which are 95-1's | `tools/image/`, `tools/flow/`, `nix/`, `utils/`, `krffs/manifests/`, `vendor/gnu/apps/`, `vendor/e2fsprogs/` | 95-1; its walk 95-5 |
 
-**Checkpoint slice:** `runtime` with the three replays, Linux as the writer, the cut within a replay, revokes, the installed system started on ext3 volumes in a guest.
+**Checkpoint slice:** `runtime` with the three replays, Linux as the writer, the cut within a replay, revokes, and the start after a cut of each of the three volumes.
 
 ### 96: ext4
 
