@@ -645,12 +645,33 @@ static void vp_intx(isr_params_t *p)
 /** Free slots: how many. */
 static int vp_slots_free(void)
 {
+    uint32_t flags = spin_lock_irqsave(&vp_slots_lock);
     int k, n = 0;
 
     for (k = 0; k < VP_SLOTS; k++) {
         n += vp_slots[k].vp == 0;
     }
+    spin_unlock_irqrestore(&vp_slots_lock, flags);
     return n;
+}
+
+/** Give `vp` a free slot for `target`: its number, or -1 when another device
+ * has taken the last one meanwhile. */
+static int vp_slot_take(struct virtio_pci *vp, int target)
+{
+    uint32_t flags = spin_lock_irqsave(&vp_slots_lock);
+    int k;
+
+    for (k = 0; k < VP_SLOTS && vp_slots[k].vp; k++) {
+    }
+    if (k < VP_SLOTS) {
+        vp_slots[k].target = target;
+        vp_slots[k].vp = vp;
+    } else {
+        k = -1;
+    }
+    spin_unlock_irqrestore(&vp_slots_lock, flags);
+    return k;
 }
 
 /** Set or clear the Interrupt Disable bit of `vp`'s command word. */
@@ -729,8 +750,7 @@ static uint32_t vp_msix_map(struct virtio_pci *vp)
  */
 static int vp_msix_take(struct virtio_pci *vp, int n)
 {
-    int e, k = 0, vector;
-    uint32_t flags;
+    int e, k, vector;
 
     if (pci_msix_hold(&vp->pci) != 0) {
         return -1;
@@ -741,16 +761,14 @@ static int vp_msix_take(struct virtio_pci *vp, int n)
             vp_msix_free(vp);
             return -1;
         }
-        while (vp_slots[k].vp) {
-            k++;
-        }
-        flags = spin_lock_irqsave(&vp_slots_lock);
-        vp_slots[k].target = e == 0                    ? VP_TARGET_CONFIG
-                             : vp->mode == VP_IRQ_MSIX ? e - 1
-                                                       : VP_TARGET_QUEUES;
-        vp_slots[k].vp = vp;
-        spin_unlock_irqrestore(&vp_slots_lock, flags);
         vp->vector[e] = vector;
+        k = vp_slot_take(vp, e == 0                    ? VP_TARGET_CONFIG
+                             : vp->mode == VP_IRQ_MSIX ? e - 1
+                                                       : VP_TARGET_QUEUES);
+        if (k < 0) {
+            vp_msix_free(vp);
+            return -1;
+        }
         vp->slot[e] = k;
         vp->nentries = e + 1;
         register_isr_handler((uint8_t)vector, vp_slot_handler[k], vp->dev.name);

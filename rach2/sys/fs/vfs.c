@@ -11388,8 +11388,8 @@ static int type_in_memory(const struct vfs_type *type)
 
 /** Whether mounts of `type` are made and unmounted without the big lock: those
  * that are all in memory, whose records have locks of their own, and those of a
- * type that says so (VFS_ENDS_MOUNTS), the overlay and FUSE. Every other
- * type's constructor and end run under it, the volumes' above all. */
+ * type that says so (VFS_ENDS_MOUNTS), the overlay, FUSE and virtiofs. Every
+ * other type's constructor and end run under it, the volumes' above all. */
 static int type_unlocked(const struct vfs_type *type)
 {
     return type->ends_unlocked == VFS_ENDS_MOUNTS || type_in_memory(type);
