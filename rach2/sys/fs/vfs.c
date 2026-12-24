@@ -9880,12 +9880,35 @@ static int mount_begin(struct mount_ask *ask, struct vfs_ref *tref, int nameless
     return rc;
 }
 
+#ifdef RACH2_LOCKDEP
+/**
+ * Give the namespace lock of `m`, a mount not made yet, the class of its
+ * layer of devices: that of a mount with no device, of one on a disk or on a
+ * loop device whose file is on a mount with none, and of one on a loop device
+ * above a disk. A write of a mount on a loop device takes, under that lock,
+ * the lock of the mount the device's file is on, which is a layer below, as
+ * ext2 names the layers of its locks (`ext2_lock_layer`).
+ */
+static void mount_lock_layer(struct vfs_mount *m)
+{
+    static const struct lockdep_key layers[BLOCK_MAX_DEPTH + 1];
+    int depth = m->dev ? block_depth(m->dev) : -1;
+
+    if (depth >= 0 && depth <= BLOCK_MAX_DEPTH) {
+        lockdep_init_map(&m->ns.dep, m->ns.record->kind, &layers[depth]);
+    }
+}
+#endif
+
 /** Run the constructor of the mount `m`, a record of `mount_sourced`: 0, or
  * an errno with `m` let go of. */
 static int mount_construct(struct vfs_mount *m, uint32_t flags, const char *options)
 {
     int rc;
 
+#ifdef RACH2_LOCKDEP
+    mount_lock_layer(m);
+#endif
     sleep_lock_take(&m->ns);
     rc = m->type->mount(m, m->dev, flags, options);
     if (rc == 0 && m->type == &vfs_debugfs_type) {
