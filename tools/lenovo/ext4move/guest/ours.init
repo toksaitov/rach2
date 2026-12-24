@@ -1,0 +1,29 @@
+#!@busybox@/bin/sh
+# What init runs under Rach2's kernel: list the volume in the partition that
+# the kernel's line names, compare it with Linux's list, and switch off. The
+# partitions 2 and 3 are vollist.py and that list, as they are.
+export PATH=@path@ HOME=/tmp PYTHONDONTWRITEBYTECODE=1
+for word in $(cat /proc/cmdline); do
+    case $word in
+        ours.part=*) part=${word#*=} ;;
+        ours.type=*) type=${word#*=} ;;
+        ours.list=*) list=${word#*=} ;;
+        ours.token=*) token=${word#*=} ;;
+    esac
+done
+mount -t tmpfs tmpfs /tmp
+[ -d /dev/shm ] && mount -t tmpfs tmpfs /dev/shm
+disk=$(for d in /dev/disk?p"$part"; do echo "${d%p*}"; done)
+cat "${disk}p2" > /tmp/vollist.py
+cat "${disk}p3" > /tmp/linux.list
+status=1
+if mount -t "$type" -o ro,noatime "${disk}p$part" /old; then
+    echo "ours: mounted: $(grep ' /old ' /proc/mounts)"
+    # shellcheck disable=SC2086 # no word, or -n
+    python3 /tmp/vollist.py list $list /old /tmp/ours.list &&
+        python3 /tmp/vollist.py compare $list /tmp/linux.list /tmp/ours.list
+    status=$?
+fi
+echo "ours: $token $status"
+sync
+poweroff -f

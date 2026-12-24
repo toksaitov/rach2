@@ -2,12 +2,17 @@
 """mkguest: put together the small Linux in which the volumes are read and made.
 
 Usage: mkguest x86_64-linux|aarch64-linux DIRECTORY
+       mkguest rach2 DIRECTORY BUILD
 
 The programs come from the pinned nixpkgs of nix/lock, whose cache signs them,
 and are built nowhere, so that the testing PC makes the guest of the Mac too.
 DIRECTORY gets the kernel, a RAM root with BusyBox, Python, e2fsprogs, rsync
 and the few modules, the architecture's name and SHA256SUMS, which volmake
 reads before each start.
+
+`rach2` makes the same for our own kernel, the one of the tree's BUILD, which is
+build/x86_64: a small ext2 volume with BusyBox and Python, from which it lists a
+volume as it sees it. It takes mke2fs and a user namespace.
 """
 
 import gzip
@@ -15,9 +20,11 @@ import hashlib
 import json
 import lzma
 import os
+import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
@@ -34,6 +41,7 @@ LEFT_OUT = (
 
 
 def nix(*words):
+    """Run a program and return what it printed."""
     done = subprocess.run(words, check=True, stdout=subprocess.PIPE, text=True)
     return done.stdout
 
@@ -96,13 +104,53 @@ def closure(archive, paths):
                     archive.file(here, f.read(), stat.S_IMODE(st.st_mode))
 
 
-def main():
-    if len(sys.argv) != 3 or sys.argv[1] not in KERNELS:
-        sys.exit(__doc__)
-    system, out = sys.argv[1:]
+class Tree:
+    """newc.Archive's calls, for a directory of this computer."""
+
+    def __init__(self, top):
+        self.top = top
+
+    def directory(self, path):
+        os.makedirs(self.top + path, exist_ok=True)
+
+    def file(self, path, data, mode=0o644):
+        self.directory(os.path.dirname(path))
+        with open(self.top + path, "wb") as f:
+            f.write(data)
+        os.chmod(self.top + path, mode)
+
+    def link(self, path, text):
+        self.directory(os.path.dirname(path))
+        os.symlink(text, self.top + path)
+
+
+def script(name, paths, **more):
+    """A start's script with the paths of its programs filled in."""
+    # BusyBox has a mke2fs of its own, so it is asked last.
+    in_order = sorted(paths.values(), key=lambda p: p == paths["busybox"])
+    with open(os.path.join(HERE, name), encoding="ascii") as f:
+        text = f.read()
+    more.update(busybox=paths["busybox"], path=":".join(p + "/bin" for p in in_order))
+    for word, value in more.items():
+        text = text.replace(f"@{word}@", value)
+    return text.encode("ascii")
+
+
+def finish(out, arch, names):
+    """Write the architecture's name and the sums of what was made."""
+    with open(os.path.join(out, "arch"), "w", encoding="ascii") as f:
+        print(arch, file=f)
+    with open(os.path.join(out, "SHA256SUMS"), "w", encoding="ascii") as f:
+        for name in ("arch", *names):
+            with open(os.path.join(out, name), "rb") as made:
+                print(hashlib.sha256(made.read()).hexdigest(), name, sep="  ", file=f)
+    print(f"mkguest: {arch}: made in {out}")
+
+
+def for_linux(system, out):
+    """The kernel and the RAM root for a PC of this kind."""
     paths = programs(system)
     kernel, tree = paths.pop("kernel"), paths.pop("modules")
-    os.makedirs(out, exist_ok=True)
     order = []
     with gzip.GzipFile(os.path.join(out, "initrd"), "wb", compresslevel=1, mtime=0) as f:
         archive = newc.Archive(f)
@@ -112,23 +160,48 @@ def main():
             order.append(name)
             archive.file(f"/modules/{name}.ko", raw, 0o644)
         closure(archive, paths.values())
-        with open(os.path.join(HERE, "init"), encoding="ascii") as text:
-            script = text.read()
-        # BusyBox has a mke2fs of its own, so it is asked last.
-        in_order = sorted(paths.values(), key=lambda p: p == paths["busybox"])
-        script = script.replace("@busybox@", paths["busybox"]).replace("@modules@", " ".join(order))
-        script = script.replace("@path@", ":".join(p + "/bin" for p in in_order))
-        archive.file("/init", script.encode("ascii"), 0o755)
+        archive.file("/init", script("init", paths, modules=" ".join(order)), 0o755)
         archive.end()
-    with open(os.path.join(kernel, KERNELS[system]), "rb") as f, open(os.path.join(out, "kernel"), "wb") as to:
-        to.write(f.read())
-    with open(os.path.join(out, "arch"), "w", encoding="ascii") as f:
-        print(system.split("-", maxsplit=1)[0], file=f)
-    with open(os.path.join(out, "SHA256SUMS"), "w", encoding="ascii") as f:
-        for name in ("arch", "initrd", "kernel"):
-            with open(os.path.join(out, name), "rb") as made:
-                print(hashlib.sha256(made.read()).hexdigest(), name, sep="  ", file=f)
-    print(f"mkguest: {system}: {os.path.getsize(os.path.join(out, 'initrd')) >> 20} MiB of RAM root in {out}")
+    shutil.copyfile(os.path.join(kernel, KERNELS[system]), os.path.join(out, "kernel"))
+    finish(out, system.split("-", maxsplit=1)[0], ("initrd", "kernel"))
+
+
+def for_ours(out, build):
+    """Our kernel, and the volume it starts from."""
+    paths = {n: p for n, p in programs("x86_64-linux").items() if n in ("busybox", "python")}
+    with tempfile.TemporaryDirectory(dir=out) as top:
+        tree = Tree(top)
+        for name in ("dev", "proc", "sys", "tmp", "etc", "old"):
+            tree.directory("/" + name)
+        closure(tree, paths.values())
+        # The kernel's first program is a static ELF file, so it is the init of
+        # the tree's own BusyBox, which runs the script.
+        with open(os.path.join(build, "vendor/busybox/busybox"), "rb") as f:
+            tree.file("/sbin/init", f.read(), 0o755)
+        tree.file("/etc/inittab", b"::sysinit:/etc/ours\n")
+        tree.file("/etc/ours", script("ours.init", paths), 0o755)
+        size = int(nix("du", "-sm", top).split()[0]) * 5 // 4 + 16
+        image = os.path.join(out, "root")
+        if os.path.exists(image):
+            os.unlink(image)
+        nix(
+            *("unshare", "-r", "mke2fs", "-q", "-F", "-t", "ext2", "-b", "4096", "-I", "256"),
+            *("-O", "none,filetype,sparse_super,large_file", "-d", top, image, f"{size}M"),
+        )
+    shutil.copyfile(os.path.join(build, "rach2/kernel"), os.path.join(out, "kernel"))
+    finish(out, "rach2", ("root", "kernel"))
+
+
+def main():
+    words = sys.argv[1:]
+    if len(words) == 3 and words[0] == "rach2":
+        os.makedirs(words[1], exist_ok=True)
+        for_ours(*words[1:])
+    elif len(words) == 2 and words[0] in KERNELS:
+        os.makedirs(words[1], exist_ok=True)
+        for_linux(*words)
+    else:
+        sys.exit(__doc__)
 
 
 if __name__ == "__main__":

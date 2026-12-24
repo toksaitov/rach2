@@ -227,7 +227,7 @@ def rows(path):
         for line in f:
             words = line.rstrip("\n").split(" ")
             if words[0] == "end":
-                if words != ["end", str(count)] or f.readline():
+                if words != ["end", str(count)] or f.read().strip("\n"):
                     raise RuntimeError(f"{path} does not end where its count says")
                 return
             if len(words) != len(COLUMNS):

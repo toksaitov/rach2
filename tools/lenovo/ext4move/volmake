@@ -7,15 +7,22 @@ Usage: volmake [-n NOTES] [-g GUEST] COMMAND ...
   root OLD ROOT       the root image inside OLD, made anew in the file ROOT
   new OLD ROOT NEW    the new volume in the file NEW, of OLD's size, with every
                       file of OLD, and ROOT in the root image's place
+  ours IMAGE LIST     whether our own kernel sees in IMAGE what LIST has, OLD
+                      with old.list or NEW with new.list; -t TYPE mounts it by
+                      another type than ext4, -b reads every byte too
+  start IMAGE         the system in IMAGE started by our own kernel, with no
+                      network and on a layer that is thrown away, until its own
+                      checks have passed; its screen is in lists/start.png
 
 OLD, ROOT and NEW are files, of which only one that is not there yet is
 written. A small Linux in QEMU, which mkguest puts together in GUEST, reads and
-makes the volumes; it has no network. Each command ends well only when Linux
+makes the volumes; it has no network. `root` and `new` end well only when Linux
 finds the new volume clean and its list the old one's. A command that was cut
 is given again and begins anew: its file has its name only once it is whole.
 
 Options: -n NOTES, the directory of the notes (.); the lists are in its `lists`.
-         -g GUEST, the guest's directory (NOTES/guest).
+         -g GUEST, the guest's directory (NOTES/guest), beside which `ours`
+         and `start` take GUEST-ours.
          -r NAME, the root image's name in the volume (/nixos/root.ext2).
 
 Exit status: 0 done, 1 stopped, 2 usage, 3 refused.
@@ -26,12 +33,14 @@ import contextlib
 import fcntl
 import json
 import os
+import signal
 import sys
 
 from movelib import guest
 from movelib.durable import Stopped, disk_of, flush, flush_dir
 from movelib.extfs import Refused
 from movelib.image import look
+from movelib.link import load_target
 from movelib.steps import need_room
 
 sys.path.insert(0, guest.HERE)
@@ -52,6 +61,12 @@ def arguments():
         sub = commands.add_parser(name, add_help=False)
         for file in files:
             sub.add_argument(file)
+    sub = commands.add_parser("ours", add_help=False)
+    sub.add_argument("-t", dest="type", choices=("ext2", "ext3", "ext4"), default="ext4")
+    sub.add_argument("-b", dest="bytes", action="store_true")
+    sub.add_argument("image")
+    sub.add_argument("list")
+    commands.add_parser("start", add_help=False).add_argument("image")
     return parser.parse_args()
 
 
@@ -123,6 +138,14 @@ def run(args):
     lists = os.path.join(args.notes, "lists")
     os.makedirs(lists, exist_ok=True)
     where = args.guest or os.path.join(args.notes, "guest")
+    if args.command == "ours":
+        guest.list_with_ours(where + "-ours", lists, args.image, args.list, args.type, args.bytes)
+        return f"our kernel sees in {args.image} what {args.list} has"
+    if args.command == "start":
+        target = os.path.join(args.notes, "target")
+        part = load_target(target)["part"] if os.path.exists(target) else 6
+        guest.start_system(where + "-ours", lists, args.image, part, args.root)
+        return f"the system of {args.image} starts and passes its checks"
     old = ("old", args.old, False)
     size_of(args.old)
     if args.command == "list":
@@ -145,6 +168,7 @@ def run(args):
 
 def main():
     args = arguments()
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))  # so that QEMU ends too
     try:
         with alone(args.notes):
             print(f"volmake: {run(args)}")
