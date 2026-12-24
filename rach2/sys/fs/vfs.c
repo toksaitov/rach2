@@ -6536,26 +6536,7 @@ int vfs_fdatasync(struct vfs_mount *mnt, void *handle, uint32_t *seen)
     return sync_handle(mnt, handle, ops->fdatasync ? ops->fdatasync : ops->fsync, seen);
 }
 
-/** Whether a mount in a slot before `i` is on `dev` and shows the file system
- * of `base`, whose failure that mount's turn in `vfs_device_failed` has
- * recorded. */
-static int failed_base_seen(const block_device_t *dev, const struct vfs_mount *base, int i)
-{
-    int j;
-
-    for (j = 0; j < i; j++) {
-        const struct vfs_mount *m = vfs_mount_at(j);
-
-        if (m && m->dev == dev && vfs_mount_base(m) == base) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
-/** Change the flags `mask` of `m` to those of `flags` in one step beside every
- * other change of them. */
-static void mount_flags_set(struct vfs_mount *m, uint32_t mask, uint32_t flags)
+void vfs_mount_flags_set(struct vfs_mount *m, uint32_t mask, uint32_t flags)
 {
     uint32_t irq = spin_lock_irqsave(&mount_table_lock);
 
@@ -6563,28 +6544,56 @@ static void mount_flags_set(struct vfs_mount *m, uint32_t mask, uint32_t flags)
     spin_unlock_irqrestore(&mount_table_lock, irq);
 }
 
+/** `vfs_mount_flags_set` of the file system's flags of the base mount `m` for
+ * a remount, which leaves one read-only whose device has failed since the
+ * remount asked (`remount_held`). */
+static void mount_super_set(struct vfs_mount *m, uint32_t flags)
+{
+    uint32_t irq = spin_lock_irqsave(&mount_table_lock);
+
+    if (m->write_error) {
+        flags |= VFS_MS_RDONLY;
+    }
+    m->flags = (m->flags & ~VFS_MS_SUPER) | (flags & VFS_MS_SUPER);
+    spin_unlock_irqrestore(&mount_table_lock, irq);
+}
+
+int vfs_mount_failed(struct vfs_mount *m, int rc)
+{
+    struct vfs_mount *base = mount_base(m);
+    uint32_t irq = spin_lock_irqsave(&mount_table_lock);
+    int wrote = !(base->flags & VFS_MS_RDONLY);
+
+    if (!m->write_error) {
+        m->write_error = rc;
+    }
+    base->flags |= VFS_MS_RDONLY; /* the file system's, as SB_RDONLY */
+    spin_unlock_irqrestore(&mount_table_lock, irq);
+    return wrote;
+}
+
+/** A mount made on the device meanwhile, a bind, may be passed by. Its base,
+ * which it keeps in the table, is not, and has the failure for both. */
 void vfs_device_failed(block_device_t *dev, uint64_t lba, int rc)
 {
     int i;
 
     vfs_seq_begin();
+    rcu_read_lock();
     for (i = 0; i < vfs_mount_slots(); i++) {
         struct vfs_mount *m = vfs_mount_at(i);
 
         if (!m || m->dev != dev) {
             continue;
         }
-        if (!m->write_error) {
-            m->write_error = rc;
-        }
-        if (!failed_base_seen(dev, vfs_mount_base(m), i)) {
+        (void)vfs_mount_failed(m, rc);
+        if (!m->bind_of) {
             vfs_wb_err_set(m, rc); /* once for a base and its binds */
         }
-        /* The file system's, as SB_RDONLY. */
-        mount_flags_set(mount_base(m), VFS_MS_RDONLY, VFS_MS_RDONLY);
         klog(KLOG_WARN, "vfs", "read-only: %s: write of sector %d failed (%d)",
-             log_path(m->covered_path), (int)lba, rc);
+             log_path(rcu_dereference(const char, m->covered_path)), (int)lba, rc);
     }
+    rcu_read_unlock();
     vfs_seq_end();
 }
 
@@ -6599,7 +6608,7 @@ void vfs_mount_halted(struct vfs_mount *base)
         if (!m || vfs_mount_base(m) != base) {
             continue;
         }
-        mount_flags_set(base, VFS_MS_RDONLY, VFS_MS_RDONLY); /* the file system's, as SB_RDONLY */
+        vfs_mount_flags_set(base, VFS_MS_RDONLY, VFS_MS_RDONLY); /* as SB_RDONLY */
         klog(KLOG_WARN, "vfs", "read-only: %s: the file system halted", log_path(m->covered_path));
     }
     vfs_seq_end();
@@ -10827,9 +10836,9 @@ static void set_mount_attrs(struct vfs_mount *m, uint32_t flags)
 {
     vfs_seq_begin();
     if (m->bind_of) {
-        mount_flags_set(m, ~0u, flags & (VFS_MS_MOUNT | VFS_MS_RDONLY));
+        vfs_mount_flags_set(m, ~0u, flags & (VFS_MS_MOUNT | VFS_MS_RDONLY));
     } else {
-        mount_flags_set(m, VFS_MS_MOUNT, flags);
+        vfs_mount_flags_set(m, VFS_MS_MOUNT, flags);
         m->mnt_rdonly = (flags & VFS_MS_RDONLY) != 0;
     }
     vfs_seq_end();
@@ -10889,7 +10898,7 @@ static int remount_held(struct vfs_mount *m, struct vfs_mount *named, uint32_t f
         return rc;
     }
     vfs_seq_begin();
-    mount_flags_set(m, VFS_MS_SUPER, flags);
+    mount_super_set(m, flags);
     if (named) {
         set_mount_attrs(named, flags);
     }
