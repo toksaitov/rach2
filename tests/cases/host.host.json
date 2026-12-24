@@ -891,6 +891,11 @@
           "source": "scenario"
         },
         {
+          "assertion_id": "jbd2_recover",
+          "checks": "tests/host/jbd2_recover_hosttest.c compiles with its host-deps sources under ASan and UBSan and exits 0",
+          "source": "scenario"
+        },
+        {
           "assertion_id": "jbd2_tx",
           "checks": "tests/host/jbd2_tx_hosttest.c compiles with its host-deps sources under ASan and UBSan and exits 0",
           "source": "scenario"
