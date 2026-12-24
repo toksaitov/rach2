@@ -516,8 +516,28 @@
           "source": "scenario"
         },
         {
+          "assertion_id": "ext2_orphan",
+          "checks": "tests/host/ext2_orphan_hosttest.c compiles with its host-deps sources under ASan and UBSan and exits 0",
+          "source": "scenario"
+        },
+        {
           "assertion_id": "ext2_reserve",
           "checks": "tests/host/ext2_reserve_hosttest.c compiles with its host-deps sources under ASan and UBSan and exits 0",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "ext4_csum",
+          "checks": "tests/host/ext4_csum_hosttest.c compiles with its host-deps sources under ASan and UBSan and exits 0",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "ext4_extents",
+          "checks": "tests/host/ext4_extents_hosttest.c compiles with its host-deps sources under ASan and UBSan and exits 0",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "ext4_htree",
+          "checks": "tests/host/ext4_htree_hosttest.c compiles with its host-deps sources under ASan and UBSan and exits 0",
           "source": "scenario"
         },
         {
@@ -868,6 +888,16 @@
         {
           "assertion_id": "ish",
           "checks": "tests/host/ish_hosttest.c compiles with its host-deps sources under ASan and UBSan and exits 0",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "jbd2_commit",
+          "checks": "tests/host/jbd2_commit_hosttest.c compiles with its host-deps sources under ASan and UBSan and exits 0",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "jbd2_tx",
+          "checks": "tests/host/jbd2_tx_hosttest.c compiles with its host-deps sources under ASan and UBSan and exits 0",
           "source": "scenario"
         },
         {
@@ -2017,7 +2047,7 @@
           "witness_id": "checks",
           "kind": "counter",
           "means": "a check of the case has ended, passed or failed",
-          "limit": 385
+          "limit": 396
         }
       ],
       "bounds": {
@@ -3190,6 +3220,21 @@
           "source": "scenario"
         },
         {
+          "assertion_id": "ext2_orphan",
+          "checks": "every input of tests/fuzz/corpus/ext2_orphan/, of which there is at least one, passes through tests/fuzz/ext2_orphan_fuzz.c built as a replay program under ASan and UBSan",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "ext4_extents",
+          "checks": "every input of tests/fuzz/corpus/ext4_extents/, of which there is at least one, passes through tests/fuzz/ext4_extents_fuzz.c built as a replay program under ASan and UBSan",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "ext4_htree",
+          "checks": "every input of tests/fuzz/corpus/ext4_htree/, of which there is at least one, passes through tests/fuzz/ext4_htree_fuzz.c built as a replay program under ASan and UBSan",
+          "source": "scenario"
+        },
+        {
           "assertion_id": "fat32",
           "checks": "every input of tests/fuzz/corpus/fat32/, of which there is at least one, passes through tests/fuzz/fat32_fuzz.c built as a replay program under ASan and UBSan",
           "source": "scenario"
@@ -3251,7 +3296,7 @@
           "witness_id": "checks",
           "kind": "counter",
           "means": "a check of the case has ended, passed or failed",
-          "limit": 14
+          "limit": 17
         }
       ],
       "bounds": {

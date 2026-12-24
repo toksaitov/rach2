@@ -74,7 +74,9 @@ C_SRC_SHARED = kernel.c \
     sys/fs/bcache.c \
     sys/fs/writeback.c \
     sys/fs/jbd2_tx.c \
+    sys/fs/jbd2_revoke.c \
     sys/fs/jbd2_commit.c \
+    sys/fs/jbd2_checkpoint.c \
     sys/fs/vfs.c \
     sys/fs/fsize.c \
     sys/fs/vfs_ns.c \
@@ -110,6 +112,10 @@ C_SRC_SHARED = kernel.c \
     sys/fs/ext2_tx.c \
     sys/fs/ext2_xattr_ops.c \
     sys/fs/ext2xattr.c \
+    sys/fs/ext4_csum.c \
+    sys/fs/ext4_extents.c \
+    sys/fs/ext4_hash.c \
+    sys/fs/ext4_htree.c \
     sys/fs/ext2_acl.c \
     sys/fs/posixacl.c \
     sys/block/mbr.c \
