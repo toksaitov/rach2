@@ -859,7 +859,8 @@ struct ext2_piece {
     uint64_t at;
     uint32_t len;
     uint32_t done;  /* the bytes in the cache so far */
-    int named;      /* the commit waits for the piece's data (`ext2_tx_data`) */
+    int named;      /* the commit waits for the piece's data (`piece_name`) */
+    int mapped;     /* the handle's room for one change of the map is used */
     uint64_t end;   /* the file's block after the last one taken, or 0 */
     uint8_t *spare; /* a block of memory (`piece_buffer`), or NULL */
 };
@@ -987,28 +988,38 @@ static int piece_run(struct ext2_piece *p, const struct ext2_run *run)
     return err != 0 ? err : rc;
 }
 
+/** Have the commit of the caller's handle wait until the data of piece `p` is
+ * on the disk, all its blocks. It may fail, so it comes before the change of
+ * the map or of the size that must not stand without the data. 0 or -errno. */
+static int piece_name(struct ext2_piece *p)
+{
+    uint64_t mask = p->em->block_size - 1u, first = p->at & ~mask;
+    int rc =
+        p->named ? 0 : ext2_tx_data(p->em, p->n, first, ((p->at + p->len + mask) & ~mask) - first);
+
+    p->named = rc == 0;
+    return rc;
+}
+
 /**
  * The run of the file's blocks for the next bytes of piece `p`, at most `most`
- * from block `index` on, into `run`, taken where the file has none. The first
- * time a block is new to the file, or to be written for the first time, the
- * commit is told of the whole piece's data, before the map changes, since that
- * may fail and the change must not stand without it. 0; 1 when the handle has
- * no room for one more change of the map; or -errno.
+ * from block `index` on, into `run`, taken where the file has none. A block
+ * that is new to the file, or to be written for the first time, has the commit
+ * wait for the piece's data. 0; 1 when the handle has no room for one more
+ * change of the map; or -errno.
  */
 static int piece_map(struct ext2_piece *p, uint32_t index, uint32_t most, struct ext2_run *run)
 {
-    uint64_t mask = p->em->block_size - 1u, first = p->at & ~mask;
     int rc = ext2_map_find(p->em, p->n, index, most, run);
 
     if (rc != 0 || !(run->state & (EXT2_RUN_HOLE | EXT2_RUN_UNWRITTEN))) {
         return rc;
     }
-    if (p->named) {
+    rc = piece_name(p);
+    if (rc == 0 && p->mapped) {
         rc = ext2_tx_more(p->em, EXT2_MAP_ROOM, 0);
-    } else {
-        rc = ext2_tx_data(p->em, p->n, first, ((p->at + p->len + mask) & ~mask) - first);
-        p->named = rc == 0;
     }
+    p->mapped = 1;
     if (rc == 0 && (run->state & EXT2_RUN_HOLE)) {
         rc = ext2_map(p->em, p->n, index, run->count, EXT2_MAP_TAKE, run);
         p->end = rc == 0 ? (uint64_t)index + run->count : p->end;
@@ -1051,14 +1062,16 @@ static int piece_written(struct ext2_piece *p, uint32_t index, uint32_t before)
 
 /**
  * Bring piece `p` into the cache, in the caller's handle, run by run of the
- * file's blocks. 0; 1 when the piece ends early, at a page of the buffer that
- * is not there or for want of room in the handle; or -errno. `p->done` has the
- * bytes that arrived.
+ * file's blocks. A piece that ends past the file's size has the commit wait for
+ * its data, also in a block the file has: the new size may not be on the disk
+ * before the bytes it adds. 0; 1 when the piece ends early, at a page of the
+ * buffer that is not there or for want of room in the handle; or -errno.
+ * `p->done` has the bytes that arrived.
  */
 static int piece_fill(struct ext2_piece *p)
 {
     uint32_t shift = p->em->block_shift, bs = p->em->block_size;
-    int rc = 0;
+    int rc = p->at + p->len > p->n->size ? piece_name(p) : 0;
 
     while (rc == 0 && p->done < p->len) {
         uint64_t at = p->at + p->done;
@@ -1209,6 +1222,7 @@ static int32_t write_logged(struct ext2_mount *em, struct ext2_node *n, const ui
         p.len = user_present(p.src, want);
         p.done = 0;
         p.named = 0;
+        p.mapped = 0;
         p.end = 0;
         got = p.len > 0 ? piece_write(&p) : -EFAULT;
         if (got > 0) {
