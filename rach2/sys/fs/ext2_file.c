@@ -685,6 +685,23 @@ int ext2_past_limit(const struct ext2_mount *em, const char *op, uint64_t offset
 }
 
 /**
+ * End a cut of `n` that has failed on the way (`truncate_logged`), before the
+ * file grows: it left blocks and old bytes past the end, which would be the
+ * file's again. The note tells, also once the file was closed and loaded anew.
+ * A file without a link has one as long as it is open, so there the note says
+ * nothing, and only a caller that can afford a cut for each call asks for it
+ * with `nameless`. The caller has `n`'s lock and no handle. 0, also with
+ * nothing to end, or the errors of `ext2_orphan_cut`.
+ */
+static int cut_finish(struct ext2_mount *em, struct ext2_node *n, int nameless)
+{
+    if ((n->nlink == 0 && !nameless) || !ext2_orphan_noted(em, n->ino)) {
+        return 0;
+    }
+    return ext2_orphan_cut(em, n);
+}
+
+/**
  * `ext2_truncate` on a volume with a journal: file `n` cut or grown to `size`,
  * or its times alone set.
  *
@@ -694,8 +711,9 @@ int ext2_past_limit(const struct ext2_mount *em, const char *op, uint64_t offset
  * size are given back in handles of their own (`ext2_orphan_cut`). Their data
  * stays in the cache, dirty as it was, so the commit under way, whose inode may
  * still name them under the old size, puts it on the disk first all the same;
- * nobody gets the blocks before a later commit. A cut that fails has its old
- * size again in memory, for a retry to cut it anew, and keeps the note.
+ * nobody gets the blocks before a later commit. A cut that fails there keeps
+ * its new size and its note, and whatever makes the file longer ends it first
+ * (`cut_finish`).
  *
  * On a strict mount all of it is on the medium at the return. The caller holds
  * `n`'s lock and no handle. 0 or -errno.
@@ -705,10 +723,10 @@ static int truncate_logged(struct ext2_mount *em, struct ext2_node *n, uint64_t 
 {
     uint64_t old = n->size;
     struct ext2_tx tx;
-    int rc, err;
+    int rc = cut_finish(em, n, size > old), err;
 
-    if (size == old && !stamp_times) {
-        return 0;
+    if (rc != 0 || (size == old && !stamp_times)) {
+        return rc;
     }
     rc = ext2_tx_begin(em, &tx, 2 + EXT2_ORPHAN_ROOM, 0);
     if (rc != 0) {
@@ -729,9 +747,7 @@ static int truncate_logged(struct ext2_mount *em, struct ext2_node *n, uint64_t 
         rc = ext2_orphan_cut(em, n);
         ext2_em_balance(em);
     }
-    if (rc != 0) {
-        ext2_node_size_set(n, old);
-    } else if (ext2_em_strict(em)) {
+    if (rc == 0 && ext2_em_strict(em)) {
         rc = ext2_node_commit(em, n, 0);
     }
     return rc;
@@ -1175,6 +1191,9 @@ static int32_t write_logged(struct ext2_mount *em, struct ext2_node *n, const ui
     k_memset(&p, 0, sizeof(p));
     p.em = em;
     p.n = n;
+    if (offset + count > n->size) {
+        rc = cut_finish(em, n, 0);
+    }
     while (rc == 0 && done < count) {
         uint32_t want = EXT2_PIECE - ((uint32_t)(offset + done) & (EXT2_PIECE - 1));
         int32_t got;
