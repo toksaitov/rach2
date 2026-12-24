@@ -121,7 +121,7 @@ void platform_mouse_init(void);
  * emptied. */
 void platform_mouse_resync(void);
 
-/** The platform's disks' work at a tick, from the boot processor under the
+/** The platform's disks' work at a tick, from the boot processor without the
  * big lock, while a transfer of theirs waits (`ata_idle_ticks`). */
 void platform_tick(void);
 
