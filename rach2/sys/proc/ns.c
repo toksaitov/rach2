@@ -69,7 +69,7 @@
 int ns_overflowuid = NS_OVERFLOW_ID;
 int ns_overflowgid = NS_OVERFLOW_ID;
 
-struct userns init_userns = {{1, 0xEFFFFFFDu, NS_USER, NULL},
+struct userns init_userns = {{1, 0xEFFFFFFDu, NS_USER, NULL, {NULL, NULL}},
                              NULL,
                              0,
                              0,
@@ -82,13 +82,19 @@ struct userns init_userns = {{1, 0xEFFFFFFDu, NS_USER, NULL},
                              NULL,
                              NULL};
 struct pidns init_pidns = {
-    {1, 0xEFFFFFFCu, NS_PID, NULL}, NULL, 0, 0, 1, 0, 1, {NULL, NULL}, {NULL}, NULL, NULL};
-struct mntns init_mntns = {{1, 0xF0000000u, NS_MNT, NULL}, 0, 0, 0, 0, NULL, NULL,
+    {1, 0xEFFFFFFCu, NS_PID, NULL, {NULL, NULL}}, NULL, 0, 0, 1, 0, 1, {NULL}, NULL, NULL};
+struct mntns init_mntns = {{1, 0xF0000000u, NS_MNT, NULL, {NULL, NULL}},
+                           0,
+                           0,
+                           0,
+                           0,
+                           NULL,
+                           NULL,
                            {NULL, SPINLOCK_INIT, {0}}};
-struct netns init_netns = {{1, 0xF0000098u, NS_NET, NULL}, NULL};
-struct utsns init_utsns = {{1, 0xEFFFFFFEu, NS_UTS, NULL}, "rach2", "(none)"};
-struct ipcns init_ipcns = {{1, 0xEFFFFFFFu, NS_IPC, NULL}, NULL};
-struct cgroupns init_cgroupns = {{1, 0xEFFFFFFBu, NS_CGROUP, NULL}, NULL};
+struct netns init_netns = {{1, 0xF0000098u, NS_NET, NULL, {NULL, NULL}}, NULL};
+struct utsns init_utsns = {{1, 0xEFFFFFFEu, NS_UTS, NULL, {NULL, NULL}}, "rach2", "(none)"};
+struct ipcns init_ipcns = {{1, 0xEFFFFFFFu, NS_IPC, NULL, {NULL, NULL}}, NULL};
+struct cgroupns init_cgroupns = {{1, 0xEFFFFFFBu, NS_CGROUP, NULL, {NULL, NULL}}, NULL};
 
 /* The set of the first namespaces, which a record without a set uses. */
 static struct nsset init_nsset = {1,           &init_mntns, &init_netns,   &init_utsns,
@@ -211,15 +217,18 @@ static void mntns_gone(struct mntns *m)
     spin_unlock_irqrestore(&mnt_list_lock, flags);
 }
 
-/** Free the PID namespace `head` is in, a grace period after its last
- * reference went, with its references to its parent and its owner. */
-static void pidns_free_rcu(struct rcu_head *head)
+/** Free the namespace `head` is in, a grace period after its last reference
+ * went: a PID namespace with its references to its parent and its owner. */
+static void ns_free_rcu(struct rcu_head *head)
 {
-    struct pidns *ns = (struct pidns *)(void *)((char *)head - offsetof(struct pidns, rcu));
+    struct ns_common *c =
+        (struct ns_common *)(void *)((char *)head - offsetof(struct ns_common, rcu));
 
-    ns_put(&ns->parent->c);
-    ns_put(&ns->c.owner->c);
-    kfree(ns);
+    if (c->kind == NS_PID) {
+        ns_put(&((struct pidns *)c)->parent->c);
+        ns_put(&c->owner->c);
+    }
+    kfree(c);
 }
 
 /** The end of the network or IPC namespace `c`, which lets go of its objects,
@@ -245,7 +254,7 @@ void ns_put(struct ns_common *c)
         break;
     case NS_PID:
         pidns_unlist((struct pidns *)c);
-        call_rcu(&((struct pidns *)c)->rcu, pidns_free_rcu);
+        call_rcu(&c->rcu, ns_free_rcu);
         return;
     case NS_MNT:
         mntns_gone((struct mntns *)c);
@@ -261,7 +270,7 @@ void ns_put(struct ns_common *c)
         break;
     }
     ns_put(&c->owner->c);
-    kfree(c);
+    call_rcu(&c->rcu, ns_free_rcu);
 }
 
 /** A new namespace of `size` bytes and kind `kind`, owned by `owner`, with
