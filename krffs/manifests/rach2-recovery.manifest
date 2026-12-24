@@ -67,20 +67,24 @@ file 0755 /bin/published-keys utils/published-keys
 file 0755 /bin/rach2-recover utils/rach2-recover
 
 dir 0755 /sbin
-# The ext2 checker, for a root that was not unmounted: when the boot line has
-# rach2.fsck, init runs it on each ext2 partition before anything else, with
-# rach2.fsck=UUID,... on those volumes, which the installed system arms with
-# `bootctl fsck`, and it can be run by hand over SSH. The resizer beside it is what `growroot`
-# runs after it has enlarged the root's partition entry, and that shrinks the
-# root when `rach2-install --data` makes room for the data partition, whose
-# file system mke2fs makes, there and on a new install. They are the only
-# programs of e2fsprogs here, since checking, resizing and making the data
-# partition are the uses recovery has for it.
+# The checker of ext2, ext3 and ext4, for a root that was not unmounted: when
+# the boot line has rach2.fsck, init runs it on each partition with such a
+# volume before anything else, with rach2.fsck=UUID,... on those volumes, which
+# the installed system arms with `bootctl fsck`, and it can be run by hand over
+# SSH. The resizer beside it is what `growroot` runs after it has enlarged the
+# root's partition entry, and that shrinks the root when `rach2-install --data`
+# makes room for the data partition, whose file system mke2fs makes, there and
+# on a new install. tune2fs and dumpe2fs are for a person: they read a volume's
+# features, its state and its journal, and change a UUID, a label, the journal
+# or what the kernel does at an error, none of which the installed kernel lets
+# anyone write on a partition.
 file 0755 /sbin/e2fsck build/vendor/e2fsprogs/e2fsck
 # What e2fsck -p may mend after a power cut, beside upstream's list.
 file 0644 /etc/e2fsck.conf vendor/e2fsprogs/e2fsck.conf
 file 0755 /sbin/resize2fs build/vendor/e2fsprogs/resize2fs
 file 0755 /sbin/mke2fs build/vendor/e2fsprogs/mke2fs
+file 0755 /sbin/tune2fs build/vendor/e2fsprogs/tune2fs
+file 0755 /sbin/dumpe2fs build/vendor/e2fsprogs/dumpe2fs
 # The recovery system starts a shell on the console without a login: the
 # person who chose this boot has the machine in hand, and the image has none
 # of the machine's accounts to check a password against. The installed
@@ -247,6 +251,8 @@ file 0644 /usr/share/man/cat8/loopctl.8 build/man/cat8/loopctl.8
 file 0644 /usr/share/man/cat8/netup.8 build/man/cat8/netup.8
 file 0644 /usr/share/man/cat8/e2fsck.8 build/man/cat8/e2fsck.8
 file 0644 /usr/share/man/cat8/resize2fs.8 build/man/cat8/resize2fs.8
+file 0644 /usr/share/man/cat8/tune2fs.8 build/man/cat8/tune2fs.8
+file 0644 /usr/share/man/cat8/dumpe2fs.8 build/man/cat8/dumpe2fs.8
 dir 0755 /usr/share/man/cat1
 file 0644 /usr/share/man/cat1/man.1 build/man/cat1/man.1
 

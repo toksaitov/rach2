@@ -10,6 +10,8 @@ growroot 8
 resize2fs 8
 recovery 7
 e2fsck 8
+tune2fs 8
+dumpe2fs 8
 mount 8
 netup 8
 loopctl 8

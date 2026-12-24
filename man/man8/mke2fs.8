@@ -3,7 +3,7 @@
 .Os
 .Sh NAME
 .Nm mke2fs
-.Nd make an ext2 file system
+.Nd make an ext2, ext3 or ext4 file system
 .Sh SYNOPSIS
 .Nm
 .Op Fl FnqSvV
@@ -28,7 +28,9 @@
 .Op Ar size
 .Sh DESCRIPTION
 .Nm
-writes a new ext2 file system on
+writes a new file system, ext2 unless
+.Fl t
+names ext3 or ext4, on
 .Ar device ,
 a regular file or a partition node.
 A
@@ -56,10 +58,14 @@ and installs
 at
 .Pa /bin/mke2fs
 on os-real, the installed system and the GNU system; on the GNU system
-.Pa /bin/mkfs.ext2
-is a link to it, the name util-linux's
-.Ic mkfs -t ext2
-runs.
+.Pa /bin/mkfs.ext2 ,
+.Pa /bin/mkfs.ext3
+and
+.Pa /bin/mkfs.ext4
+are links to it, the names util-linux's
+.Ic mkfs -t
+.Ar type
+runs, by which it makes a volume of that type.
 The recovery image stages it at
 .Pa /sbin/mke2fs ,
 where
@@ -76,7 +82,8 @@ and
 .Ql resize_inode .
 Upstream's defaults add
 .Ql dir_index ,
-whose index the kernel drops from a directory at its first change, and
+which only the types ext3 and ext4 have here, since the kernel drops the
+index of an ext2 directory at its first change, and
 .Ql ext_attr .
 The types
 .Ql small
