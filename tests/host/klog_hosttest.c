@@ -470,8 +470,8 @@ static void reset(void)
     relax_turns = serial_at_relax = 0;
     defer_head = defer_tail = defer_lost = 0;
     defer_skip = 0;
-    klog_owner = klog_users = 0;
-    delays = 0;
+    klog_owner = klog_users = klog_keeper = 0;
+    pauses = resumes = delays = 0;
     ring_lock = 0;
     for (i = 0; i < KLOG_DEFER_MAX; i++) {
         defer_whole[i] = 0;
@@ -1074,6 +1074,22 @@ static void console_exclusion_rows(void)
     CHECK("a stop takes klog from a stuck owner after a second",
           delays == 100000u && klog_owner == 1 &&
               streq(text, "<6>[0.000000] poweroff: powering off\n"));
+
+    reset();
+    klog_keep();
+    klog_let_go();
+    host_cpu = 1;
+    CHECK("no processor but the one that stops the machine takes klog after it asked",
+          klog_owner == 0 && !klog_try_hold() && klog_owner == 0);
+    host_cpu = 0;
+    report_owner = 3; /* processor 2 was stopped as it wrote to the port */
+    klog(KLOG_INFO, "poweroff", "powering off");
+    ring_text(text, sizeof(text));
+    CHECK("which writes past the port's lock when a stopped processor holds it",
+          report_owner == 3 && serial_calls > 0 &&
+              streq(text, "<6>[0.000000] poweroff: powering off\n"));
+    report_owner = 0;
+    reset();
 }
 
 /**
