@@ -38,6 +38,7 @@
 #include "fs/fd.h"
 #include "fs/debugfs.h"
 #include "fs/file.h"
+#include "fs/fowner.h"
 #include "dmabuf/dmabuf.h"
 #include "fs/lock.h"
 #include "fs/pathbuf.h"
@@ -20989,10 +20990,48 @@ enum {
     F_SETFD = 2,
     F_GETFL = 3,
     F_SETFL = 4,
+    F_SETOWN = 8,
+    F_GETOWN = 9,
+    F_SETOWN_EX = 15,
+    F_GETOWN_EX = 16,
     F_DUPFD_CLOEXEC = 1030,
     F_SETPIPE_SZ = 1031,
     F_GETPIPE_SZ = 1032
 };
+
+/* What F_SETOWN_EX and F_GETOWN_EX point at, Linux's struct f_owner_ex: an
+ * F_OWNER_ number, which is a FOWN_ one, and the id. */
+struct f_owner_ex {
+    int32_t type;
+    int32_t pid;
+};
+
+/** F_SETOWN_EX: make what the structure at `arg` names the owner of the
+ * description of `entry` (`fd_own`). -EFAULT, or -EINVAL for a type that is
+ * none. */
+static long fcntl_setown_ex(fd_entry_t *entry, uintptr_t arg)
+{
+    struct f_owner_ex ex;
+
+    if (copy_from_user(&ex, (const void __user *)arg, sizeof(ex)) != 0) {
+        return -EFAULT;
+    }
+    if (ex.type != FOWN_THREAD && ex.type != FOWN_PROCESS && ex.type != FOWN_GROUP) {
+        return -EINVAL;
+    }
+    return fd_own(entry, ex.type, ex.pid);
+}
+
+/** F_GETOWN_EX: store the owner of the description of `entry` at `arg`. */
+static long fcntl_getown_ex(const fd_entry_t *entry, uintptr_t arg)
+{
+    struct f_owner_ex ex;
+    int type = FOWN_THREAD;
+
+    ex.pid = entry->ofd ? (int32_t)fown_read(entry->ofd, &type) : 0;
+    ex.type = type;
+    return copy_to_user((void __user *)arg, &ex, sizeof(ex)) != 0 ? -EFAULT : 0;
+}
 
 static long fcntl_cmd(fd_entry_t *entry, int cmd, uintptr_t arg);
 
@@ -21022,6 +21061,11 @@ static long fcntl_cmd(fd_entry_t *entry, int cmd, uintptr_t arg);
  * at or above it is -EMFILE, and no room in the heap -ENOMEM. The
  * allocation may move the table's entries, so the source is looked up again
  * after it.
+ *
+ * F_SETOWN, F_GETOWN, F_SETOWN_EX and F_GETOWN_EX set and read the owner of
+ * the description (fs/fowner.h), whom SIGURG goes to when a stream socket has
+ * urgent data. O_ASYNC is ignored, so no SIGIO is sent to anyone, and F_SETSIG
+ * is -EINVAL.
  *
  * The record locks are `fcntl_lock`'s and the seals `fcntl_seals`'s.
  * F_GETPIPE_SZ gives a pipe's capacity, which bash asks before it writes a
@@ -21085,6 +21129,14 @@ static long fcntl_cmd(fd_entry_t *entry, int cmd, uintptr_t arg)
     }
     case F_SETFL:
         return fcntl_setfl(entry, arg);
+    case F_SETOWN:
+        return fd_own_signed(entry, (int)arg);
+    case F_GETOWN:
+        return fd_owner_signed(entry);
+    case F_SETOWN_EX:
+        return fcntl_setown_ex(entry, arg);
+    case F_GETOWN_EX:
+        return fcntl_getown_ex(entry, arg);
     case F_DUPFD:
     case F_DUPFD_CLOEXEC: {
         int newfd;

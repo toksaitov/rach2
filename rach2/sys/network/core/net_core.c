@@ -10,6 +10,7 @@
 #include "../../panic.h"
 #include "../../proc/mutex.h"
 #include "../../proc/percpu.h"
+#include "../../fs/fowner.h"
 #include "../../klog.h"
 #include "../../lib/kerrno.h"
 #include "../../lib/kstring.h"
@@ -348,12 +349,18 @@ int net_trylock(uint32_t *flags)
 
 /** The depth falls last, when the locks are given back: an NMI on the way,
  * whose record goes to netconsole, finds the processor in a bracket that it may
- * not use, and `net_trylock` fails. */
+ * not use, and `net_trylock` fails. The owners owed a signal leave the
+ * processor's list before that, so that no NMI's bracket finds them, and are
+ * signalled after it, since the process list's lock comes before the
+ * network's. */
 void net_unlock(uint32_t flags)
 {
     struct percpu *me = this_cpu();
+    struct fown *owed = NULL;
 
     if (me->net_depth == 1 && !k_panicking()) {
+        owed = me->net_owed;
+        me->net_owed = NULL;
         lockdep_release(&net_all.dep, NET_CALLER);
         if (me->net_alone) {
             me->net_alone = 0;
@@ -365,6 +372,9 @@ void net_unlock(uint32_t flags)
         k_barrier();
     }
     me->net_depth--;
+    if (owed) {
+        fown_post(owed);
+    }
     kirq_restore(flags);
 }
 

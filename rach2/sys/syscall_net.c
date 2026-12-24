@@ -27,6 +27,7 @@
 #include "lib/ksignal.h"
 #include "fs/fd.h"
 #include "fs/file.h"
+#include "fs/fowner.h"
 #include "ipc/pipe.h"
 #include "io/poll.h"
 #include "tty/tty.h"
@@ -1610,6 +1611,59 @@ static void stream_sigpipe(void)
 int fd_is_net(const fd_entry_t *e)
 {
     return e && e->type == FD_TYPE_SOCKET && e->sock && !e->ops;
+}
+
+int32_t fd_own(fd_entry_t *entry, int type, int who)
+{
+    int32_t rc = entry->ofd ? fown_set(entry->ofd, type, who) : 0;
+
+    if (entry->ofd && entry->ofd->owner && fd_is_net(entry) && entry->sock->type == SOCK_STREAM) {
+        socket_set_owner(entry->sock, entry->ofd->owner);
+    }
+    return rc;
+}
+
+int32_t fd_own_signed(fd_entry_t *entry, int who)
+{
+    if (who == -0x7FFFFFFF - 1) {
+        return -EINVAL;
+    }
+    return who < 0 ? fd_own(entry, FOWN_GROUP, -who) : fd_own(entry, FOWN_PROCESS, who);
+}
+
+int32_t fd_owner_signed(const fd_entry_t *entry)
+{
+    int type = FOWN_THREAD;
+    int32_t nr = entry->ofd ? (int32_t)fown_read(entry->ofd, &type) : 0;
+
+    return type == FOWN_GROUP ? -nr : nr;
+}
+
+/* The requests of a socket's owner, by Linux's numbers: FIO*'s and SIOC*'s
+ * pairs do the same. */
+#define SOCK_FIOSETOWN 0x8901u
+#define SOCK_SIOCSPGRP 0x8902u
+#define SOCK_FIOGETOWN 0x8903u
+#define SOCK_SIOCGPGRP 0x8904u
+
+int32_t socket_owner_ioctl(fd_entry_t *entry, uint32_t request, uintptr_t arg, int *handled)
+{
+    int32_t who;
+
+    *handled = (request == SOCK_FIOSETOWN || request == SOCK_SIOCSPGRP ||
+                request == SOCK_FIOGETOWN || request == SOCK_SIOCGPGRP) &&
+               (fd_is_net(entry) || entry->type == FD_TYPE_UNIX);
+    if (!*handled) {
+        return 0;
+    }
+    if (request == SOCK_FIOSETOWN || request == SOCK_SIOCSPGRP) {
+        if (copy_from_user(&who, (const void __user *)arg, sizeof(who)) != 0) {
+            return -EFAULT;
+        }
+        return fd_own_signed(entry, who);
+    }
+    who = fd_owner_signed(entry);
+    return copy_to_user((void __user *)arg, &who, sizeof(who)) != 0 ? -EFAULT : 0;
 }
 
 /**

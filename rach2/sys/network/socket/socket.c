@@ -27,6 +27,7 @@
 #include "../../mm/paging.h"
 #include "../../mm/usercopy.h"
 #include "../../ipc/unix.h"
+#include "../../fs/fowner.h"
 #include "../../proc/ns.h"
 #include "../../proc/cgroup/cgroup.h"
 #include "../driver/netdev.h"
@@ -432,6 +433,8 @@ static void socket_end(struct socket *sock)
     }
     sock_filter_free(sock->filter);
     sock->filter = NULL;
+    fown_put(sock->owner);
+    sock->owner = NULL;
     net_unlock(flags);
 }
 
@@ -452,6 +455,15 @@ void socket_unref_locked(struct socket *sock)
         socket_end(sock);
         socket_put(sock);
     }
+}
+
+void socket_set_owner(struct socket *sock, struct fown *owner)
+{
+    socket_lock(sock);
+    if (!sock->owner) {
+        sock->owner = fown_get(owner);
+    }
+    socket_unlock(sock);
 }
 
 void socket_set_group(struct socket *sock, struct cgroup *group)

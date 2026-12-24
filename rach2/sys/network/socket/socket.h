@@ -248,6 +248,7 @@ void sock_dgq_flush(struct sock_dgq *q);
 int sock_dgq_peek(const struct sock_dgq *q, uint32_t offset, uint8_t *buf, int len);
 
 struct cgroup;       /* defined in ../../proc/cgroup */
+struct fown;         /* defined in ../../fs/fowner.c */
 struct tcb;          /* defined in tcp/tcp.h */
 struct sock_fprog_k; /* defined in sockfilter.h */
 
@@ -492,6 +493,11 @@ typedef struct socket {
      * (`cgroup_member_get`, `socket_set_group`). NULL for a family the policy
      * does not judge. */
     struct cgroup *group;
+    /* The owner of the socket's description (fs/fowner.h), whom a stream's
+     * urgent data signals, with a reference (`socket_set_owner`); NULL before
+     * the description has one, and for a connection until its accept gave it
+     * a description and a program that an owner. */
+    struct fown *owner;
     /* The mark its datagrams and segments carry, Linux's SO_MARK, which a
      * send puts in `ip_mark` (ip.h) for the route lookup and the packet
      * hooks; 0 for none. A connection accepted takes its listener's. */
@@ -554,6 +560,12 @@ uint32_t socket_lock_spin_nested(struct socket *sock);
 
 /** Let go of what `socket_lock_spin` took. */
 void socket_unlock_spin(struct socket *sock, uint32_t flags);
+
+/** Keep `owner`, the owner of the description of `sock`, to be signalled of
+ * urgent data until the socket's end, with a reference of the socket's own. A
+ * socket has one description for its life, so the first owner given stays. The
+ * caller has a reference to `sock` and not its lock, and may sleep. */
+void socket_set_owner(struct socket *sock, struct fown *owner);
 
 /** Have `sock`, which has none yet, belong to the cgroup `group`, holding a
  * reference to it until the socket's end; NULL leaves it with none. The
