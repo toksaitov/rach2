@@ -1803,7 +1803,7 @@ static void file_cut_mapped(const struct vfs_mount *mnt, uint64_t ino, uint64_t 
  * mappings lose pages past the new end (`filemap_file_truncated`), under the
  * file's lock on a type whose changes take it (`file_lock`), so that no
  * write-back of a mapped page past the new end comes between the two and no
- * fault brings one in again (`file_cut_mapped`). A length that grows the file
+ * fault brings one in again. A length that grows the file
  * past the caller's RLIMIT_FSIZE is -EFBIG with SIGXFSZ, judged under the same
  * locks (`fsize_growth_refused`), and on FAT32 and exFAT under the namespace
  * lock (`size_ns_lock`); a shrink is never refused. 0 or a negative errno.
@@ -1855,7 +1855,7 @@ static long ftruncate_fd(int fd, long long length)
     }
     size_ns_unlock(entry->ofd, ns);
     if (rc == 0 && own) {
-        file_cut_mapped(entry->ofd->vmnt, entry->ofd->ino, (uint64_t)length);
+        filemap_file_truncated(entry->ofd->vmnt, entry->ofd->ino, (uint64_t)length);
     }
     file_unlock(&file, own);
     fd_ofd_unlock(entry->ofd);
