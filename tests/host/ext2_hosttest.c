@@ -19,6 +19,7 @@
  * host-deps: rach2/sys/fs/ext2_path.c rach2/sys/fs/ext2_super.c
  * host-deps: rach2/sys/fs/ext2_sync.c rach2/sys/fs/ext2_xattr_ops.c
  * host-deps: rach2/sys/fs/ext2_tx.c rach2/sys/fs/ext2_orphan.c
+ * host-deps: rach2/sys/fs/crc32c.c
  * host-deps: rach2/sys/fs/jbd2_tx.c rach2/sys/fs/jbd2_commit.c
  * host-deps: rach2/sys/fs/jbd2_revoke.c rach2/sys/fs/jbd2_checkpoint.c
  * host-deps: rach2/sys/fs/ext4_extents.c rach2/sys/fs/ext4_htree.c

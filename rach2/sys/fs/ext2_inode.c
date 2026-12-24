@@ -582,7 +582,9 @@ static int slot_read(struct ext2_mount *em, int kind, uint32_t ino, uint8_t *raw
  * -ESTALE with no report, since a walk without its directory's lock may
  * meet one that was freed after it read the number, and the caller that
  * holds the lock reports it (`ext2_stale`), as Linux's `ext2_lookup` does.
- * 0, the read's -errno, -EIO, or -ESTALE.
+ * An orphan that the mount is ending (`ext2_orphan_ending`) loads without a
+ * link, whatever stands in its deletion time, which is the next orphan's
+ * number. 0, the read's -errno, -EIO, or -ESTALE.
  */
 static int inode_load(struct ext2_mount *em, uint32_t ino, struct ext2_node *n, int report)
 {
@@ -617,7 +619,7 @@ static int inode_load(struct ext2_mount *em, uint32_t ino, struct ext2_node *n, 
         n->crtime = time_load(n, raw, EXT2_CRTIME, EXT2_CRTIME_EXTRA);
     }
     n->nlink = ext2_le16(raw + 26);
-    if (report && n->nlink == 0) {
+    if (report && n->nlink == 0 && (n->mode == 0 || !ext2_orphan_ending(em, ino))) {
         if (n->mode == 0 || ext2_le32(raw + 20) != 0) {
             return -ESTALE;
         }
@@ -1567,13 +1569,14 @@ static int large_file_flag(struct ext2_mount *em)
 
 /**
  * Encode the fields of `n` this driver keeps into the inode `raw`, leaving
- * its other bytes as they are; the deletion time is cleared. On a volume of
+ * its other bytes as they are; the deletion time is cleared, or has the next
+ * orphan's number for a file on that list (`ext2_orphan_next`). On a volume of
  * large inodes `raw` has EXT2_LARGE bytes or more, and the extra size and
  * the extra fields it covers are written too. The size is read whole
  * (`node_size`), since a drain encodes a node another process may be
  * resizing under its own lock.
  */
-static void inode_encode(const struct ext2_mount *em, const struct ext2_node *n, uint8_t *raw)
+static void inode_encode(struct ext2_mount *em, const struct ext2_node *n, uint8_t *raw)
 {
     uint64_t size = node_size(n);
     int i;
@@ -1584,7 +1587,7 @@ static void inode_encode(const struct ext2_mount *em, const struct ext2_node *n,
     time_put(n, raw, 8, EXT2_ATIME_EXTRA, n->atime);
     time_put(n, raw, 12, EXT2_CTIME_EXTRA, n->ctime);
     time_put(n, raw, 16, EXT2_MTIME_EXTRA, n->mtime);
-    LE32_PUT(raw + 20, 0); /* i_dtime: a live inode has none, whatever it had */
+    LE32_PUT(raw + 20, ext2_orphan_next(em, n->ino)); /* i_dtime, which a live inode has none of */
     LE16_PUT(raw + 24, n->gid & 0xFFFFu);
     LE16_PUT(raw + 26, n->nlink);
     LE32_PUT(raw + 28, n->blocks);
@@ -1844,7 +1847,8 @@ static void inode_blocks_fetch(struct ext2_mount *em, const struct ext2_node *n)
  * next file made, whose sequence starts empty, as Linux's new inode's does
  * (fs/inode.c:209), and which nobody watches;
  * then the blocks of a regular file, a directory or a long symbolic link
- * from the end (`ext2_punch`), then the inode written zeroed with its
+ * from the end (`ext2_punch`), then its note as an orphan taken back
+ * (`ext2_orphan_del`), then the inode written zeroed with its
  * deletion time, through on a strict mount and `first` on one that writes
  * back, so that it reaches the device before its cleared bit, which goes
  * `after` it (`ext2_inode_bit_free`), then its reference to its
@@ -1879,6 +1883,10 @@ int ext2_release_inode(struct ext2_mount *em, struct ext2_node *n)
         if (rc != 0) {
             return rc;
         }
+    }
+    rc = ext2_orphan_del(em, n);
+    if (rc != 0) {
+        return rc;
     }
     {
         uint8_t raw[128];
