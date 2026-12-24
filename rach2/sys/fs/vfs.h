@@ -812,11 +812,11 @@ struct vfs_mount {
     /* Nonzero once an unmount or the end of its namespace has taken the mount
      * from view, or a pivot_root has and no namespace sees its parent's file
      * system any more (`vfs_hidden_loosen`). It then does not keep its parent,
-     * whose end takes it off (`mounts_off` in vfs.c), linked through `off_next`
-     * with the node it covered in `off_node` until that is let go of. Under the
-     * tree lock. */
+     * whose end takes it off (`vfs_mount_off`), linked through `off_next`
+     * with the node it covered in `off_node` of `off_from` until that is let go
+     * of. Under the tree lock. */
     int loose;
-    struct vfs_mount *off_next;
+    struct vfs_mount *off_next, *off_from;
     void *off_node;
     /* Of its references, those of the fspick(2) contexts on the base of its
      * file system, which an unmount does not find busy. */
@@ -830,6 +830,10 @@ struct vfs_mount {
     void *visits_block;
     uint32_t visit_lines;
     struct vfs_visits visits_shared;
+    /* Of the visits, how many are the kernel's own (`vfs_enter_own`), or more
+     * while one comes or goes: an unmount waits for those however long they
+     * take, and takes any other that lasts for a user. */
+    uint32_t own_visits;
     /* While an unmount waits for the visits to end and has not yet found
      * whether the mount goes, `draining` is set and `drain_since` the low
      * half of the tick it began at (`vfs_enter`). Under the tree lock. */
@@ -1751,6 +1755,13 @@ struct vfs_ending {
  * `vfs_ending_wait` waits for, and NULL for a mount that is not active. The
  * caller found `mnt` since it last slept, in the table or by the big lock. */
 int vfs_enter_sync(struct vfs_mount *mnt, struct vfs_ending *end);
+/** `vfs_enter` for work of the kernel's own, which ends when the medium has
+ * answered: the flusher's, a sync's and the put of a node that nobody names any
+ * more. An unmount waits for it however long it takes. `vfs_leave_own` ends
+ * it. */
+int vfs_enter_own(struct vfs_mount *mnt);
+/** Leave `mnt`, which `vfs_enter_own` or `vfs_enter_sync` entered. */
+void vfs_leave_own(struct vfs_mount *mnt);
 /** Wait until the unmount that `vfs_enter_sync` met has ended, with all it had
  * to write on the medium, or lets operations enter: 0, and the caller looks
  * for the mount again; or -EINTR for a thread that is to end. The unmount may

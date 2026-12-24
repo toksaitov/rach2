@@ -952,9 +952,12 @@ void vfs_tree_moved(struct vfs_mount *m, const char *was)
 
 /* Unmounting. */
 
-/** A bind is never the base of another, so only a base's binds are
- * searched for in the table. */
-uint32_t vfs_mount_others(const struct vfs_mount *m)
+/** How many of the references on `m` are no users': those of its picks
+ * (`vfs_fs_pick`), of the mounts on it and of its binds. They change under the
+ * tree lock alone, which the caller has, while a user may come at any time. A
+ * bind is never the base of another, so only a base's binds are searched for in
+ * the table. */
+static uint32_t mount_others(const struct vfs_mount *m)
 {
     uint32_t n = m->picks;
     const struct vfs_mount *c;
@@ -974,7 +977,7 @@ uint32_t vfs_mount_others(const struct vfs_mount *m)
 
 uint32_t vfs_mount_users(const struct vfs_mount *m)
 {
-    return vfs_mount_refs(m) - vfs_mount_others(m);
+    return vfs_mount_refs(m) - mount_others(m);
 }
 
 /** Whether a mount in some view is on `m`. With `over`, one over the root
@@ -1197,9 +1200,18 @@ void vfs_hidden_loosen(void)
     }
 }
 
-void vfs_umount_take(void)
+/** Whether the mount `m`, marked as going, comes off the one it is on
+ * (`vfs_umount_take`). The unmount that has begun on a mount takes it off at
+ * its end. */
+static int goes_off(const struct vfs_mount *m)
 {
-    struct vfs_mount *over;
+    return m->state == VFS_ACTIVE && m->parent && m->on_parent &&
+           !(m->locked && m->parent->mark == MARK_GOES);
+}
+
+struct vfs_mount *vfs_umount_take(void)
+{
+    struct vfs_mount *over, *off = NULL;
     int i;
 
     marks_spread();
@@ -1221,11 +1233,17 @@ void vfs_umount_take(void)
         if (m && m->mark == MARK_GOES) {
             vfs_mount_unsee(m);
             m->loose = 1;
+            off = goes_off(m) ? vfs_mount_off(m, off) : off;
         }
+    }
+    for (i = 0; i < vfs_mount_slots(); i++) {
+        struct vfs_mount *m = vfs_mount_at(i);
+
         if (m) {
             m->mark = 0;
         }
     }
     vfs_hidden_loosen();
     vfs_seq_end();
+    return off;
 }

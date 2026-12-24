@@ -771,6 +771,10 @@ returns
 .Pp
 The mount stops accepting new operations and waits for operations
 already in progress to finish.
+It waits for what the kernel itself writes there however long the device
+takes.
+A program's call on the mount that has not finished after two seconds, as
+one that waits for the answer of a server that is gone, makes it busy.
 An open file description, working directory, root directory set by
 .Xr chroot 2 ,
 program a process runs, or child mount in any process then makes it busy.
