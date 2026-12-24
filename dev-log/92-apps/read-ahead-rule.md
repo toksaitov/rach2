@@ -163,9 +163,23 @@ Beside another program, which begins 200 ms after the reader's first request, th
 * In guests that timed the calls, a request took 63 to 183 us, the wait for a block of the map included, a look 14 to 19 us and a sleep of 100 us 168 to 170. `posix_fadvise` runs under the big lock, which a read of an ext2 file does not. How much of its time holds the lock was not measured.
 * While the testing host was busy, two of those three guests had one pause of the lateness rule each. The rows above had none.
 
+## On the LENOVO
+
+23 December, 19:57 to 20:01 (UTC+6), on a trial of the kernel of 50164a188. `login.py` of [the start measurement](start-profile.md) logged its test account in with the service held back and every file of the lists out of memory, and ran the reader by hand with its trace: once alone, and twice with Chromium started one second after it. All six lists, 1.92 GiB, ended in each run.
+
+| | The lists (s) | Pauses | Resting (s) | Chromium's window (s) | Drawn (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| The reader alone | 11.4 | 2 | 3.0 | | |
+| Beside Chromium | 15.9 | 3 | 8.5 | 2.57 | not known |
+| Beside Chromium, again | 14.8 | 4 | 7.0 | 2.51 | 2.86 |
+| Chromium with no reader | | | | 2.71 | 3.02 |
+
+* The reader gave way at Chromium's first reads, after 264 sectors of them and after 184, and went on when they had ended. At each of the nine pauses others had passed an allowance, and none was late.
+* In the first run beside Chromium the network applet's password dialog came up over the finished window and stayed, and the picture taken for the finished one had it. The last two rows were run with the applet held back.
+* By `bkl/calls` the reader's 18,900 requests held the big lock for 0.70 s when it was alone and for 0.68 s beside Chromium, 37 us each, and waited 0.6 and 7 ms for it. Chromium alone makes 149 such calls, of 0.8 ms in all. The longest hold was not read.
+
 ## Not checked
 
-* The LENOVO with the rule that only asks: one traced login beside Chromium is asked for on the issue.
 * Linux: its part in this record is its source.
 * A volume in fragments, a SATA disk's queue, and i686, for which the program was only compiled.
 * No suite ran, and no kernel, file system or installed system was changed.

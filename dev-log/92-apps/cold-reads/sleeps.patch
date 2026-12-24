@@ -1,0 +1,186 @@
+--- a/rach2/sys/proc/process.h
++++ b/rach2/sys/proc/process.h
+@@ -981,6 +981,11 @@
+      * block device of a write-back it owes once the changes of what a path
+      * names it is inside end, or NULL (fs/walkseq.h, `vfs_seq_end`). */
+     uint32_t disk_waits;
++    /* cold-reads: the sleep under way or just ended (`cold_note`). */
++    uint64_t sleep_since, sleep_woken;
++    uint32_t sleep_pc[12];
++    uint16_t sleep_cpu;
++    uint8_t sleep_seen;
+     int file_locks;
+     int ns_locks; /* distinct mount namespace locks this thread holds */
+     uint32_t fs_written;
+--- a/rach2/sys/proc/sched.c
++++ b/rach2/sys/proc/sched.c
+@@ -1626,8 +1626,8 @@
+     int target, from = p->cpu, why = wf & FAIR_WF_FORK ? FAIR_ENQ_NEW : FAIR_ENQ_WAKE;
+     int waking = p->state != PROC_READY && p->state != PROC_RUNNING;
+ 
+-    if (waking && cpu_table[p->cpu].current != p) {
+-        bkl_trace_sched(BKL_TRACE_WAKE, p->pid, 0);
++    if (waking) {
++        cold_wake(p);
+     }
+     sched_remove(p);
+     p->state = PROC_READY;
+@@ -2537,7 +2537,9 @@
+     }
+     cpu->current = next;
+     cpu->switch_prev = old;
+-    bkl_trace_sched(BKL_TRACE_SELECT, next->pid, old->pid);
++    if (old != cpu->idle && old->state != PROC_READY && old->state != PROC_RUNNING) {
++        cold_note(old);
++    }
+     psi_sched_note(old);
+     spin_unlock(&sched_lock);
+     if (old == cpu->idle) {
+@@ -2685,7 +2687,7 @@
+         bkl_take_as(self->bkl_depth, BKL_KEY_SWITCH);
+     }
+     if (prev) {
+-        bkl_trace_sched(BKL_TRACE_RUN, self->pid, 0);
++        cold_end(self);
+     }
+ }
+ 
+--- a/rach2/sys/proc/smp.c
++++ b/rach2/sys/proc/smp.c
+@@ -3,6 +3,7 @@
+  * start of the processors past the first, as smp.h describes them.
+  */
+ 
++#include "cgroup/tree.h"
+ #include "smp.h"
+ 
+ #include "process.h"
+@@ -43,7 +44,7 @@
+ static volatile unsigned int bkl_lent;
+ #define BKL_LENT_TAKEN 0x80000000u
+ 
+-#define BKL_TRACE_SLOTS (1u << 19)
++#define BKL_TRACE_SLOTS (1u << 18)
+ #define BKL_TRACE_HOLD  4
+ #define BKL_TRACE_CALL  5
+ 
+@@ -67,6 +68,8 @@
+     uint32_t arg; /* outgoing thread on select, ioctl request on hold */
+     uint16_t vector;
+     uint8_t cpu, kind;
++    char comm[16];
++    uint32_t pc[12];
+ };
+ 
+ /* The spinlock serializes appends from scheduler and big-lock paths.
+@@ -590,6 +593,86 @@
+     return &bkl_trace_rows[bkl_trace.count++];
+ }
+ 
++/** Append a row of `kind` about thread `p`, `cpu` the processor it slept on. */
++static void sleep_row(const struct process *p, unsigned int kind, uint64_t since, uint64_t woken)
++{
++    const struct cgroup *in = cgroup_member(p);
++    struct bkl_trace_row *row;
++    unsigned int i;
++
++    spin_lock(&bkl_trace_lock);
++    if (bkl_tracing && (row = trace_append()) != NULL) {
++        row->at = arch_cycles();
++        row->since = since;
++        row->waited = woken;
++        row->tid = p->pid;
++        row->nr = (int32_t)p->tgid;
++        row->arg = (uint32_t)(uintptr_t)in;
++        row->vector = p->sleep_cpu;
++        row->cpu = (uint8_t)arch_cpu_id();
++        row->kind = (uint8_t)kind;
++        for (i = 0; i < 16; i++) {
++            row->comm[i] = p->comm[i];
++        }
++        for (i = 0; i < 12; i++) {
++            row->pc[i] = p->sleep_pc[i];
++        }
++    }
++    spin_unlock(&bkl_trace_lock);
++}
++
++void cold_note(struct process *p)
++{
++    const uintptr_t *fp = __builtin_frame_address(0);
++    uintptr_t stack = (uintptr_t)fp;
++    unsigned int i;
++
++    p->sleep_since = 0;
++    if (!bkl_tracing || proc_is_kthread(p)) {
++        return;
++    }
++    for (i = 0; i < 12; i++) {
++        p->sleep_pc[i] = 0;
++    }
++    /* The first three are the scheduler's own. */
++    for (i = 0; i < 15 && (uintptr_t)fp >= stack && (uintptr_t)fp - stack < 16384u &&
++                ((uintptr_t)fp & (sizeof(uintptr_t) - 1u)) == 0;
++         i++) {
++        if (i >= 3) {
++            p->sleep_pc[i - 3] = (uint32_t)fp[1];
++        }
++        if (fp[0] <= (uintptr_t)fp) {
++            break;
++        }
++        fp = (const uintptr_t *)fp[0];
++    }
++    p->sleep_woken = 0;
++    p->sleep_cpu = (uint16_t)arch_cpu_id();
++    p->sleep_since = arch_cycles();
++    sleep_row(p, 7, p->sleep_since, 0);
++}
++
++void cold_wake(struct process *p)
++{
++    if (p->sleep_since) {
++        p->sleep_woken = arch_cycles();
++    }
++}
++
++void cold_end(struct process *p)
++{
++    if (!bkl_tracing || proc_is_kthread(p)) {
++        return;
++    }
++    if (p->sleep_since) {
++        sleep_row(p, 6, p->sleep_since, p->sleep_woken);
++    } else if (!p->sleep_seen) {
++        sleep_row(p, 8, 0, 0);
++    }
++    p->sleep_seen = 1;
++    p->sleep_since = 0;
++}
++
+ void bkl_trace_sched(unsigned int kind, uint32_t tid, uint32_t prev)
+ {
+     struct bkl_trace_row *row;
+@@ -626,7 +709,7 @@
+     struct bkl_trace_row *row;
+     uint32_t thread;
+ 
+-    if (!bkl_tracing) {
++    if (!bkl_tracing || !bkl_trace_thread) {
+         return;
+     }
+     thread = bkl_trace_thread;
+--- a/rach2/sys/proc/smp.h
++++ b/rach2/sys/proc/smp.h
+@@ -421,6 +421,12 @@
+ #define BKL_TRACE_SELECT 2
+ #define BKL_TRACE_RUN    3
+ 
++/** cold-reads: note that the current thread sleeps from now on, that `p`
++ * was woken, and that the current thread runs again. Interrupts are off. */
++void cold_note(struct process *p);
++void cold_wake(struct process *p);
++void cold_end(struct process *p);
++
+ /** Record a scheduler event for `tid` with interrupts off. On selection,
+  * `prev` names the outgoing thread. */
+ void bkl_trace_sched(unsigned int kind, uint32_t tid, uint32_t prev);

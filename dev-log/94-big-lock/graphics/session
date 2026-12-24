@@ -1,0 +1,18 @@
+exec >/dev/console 2>&1
+export PATH=/mnt/bin HOME=/root XDG_RUNTIME_DIR=/run/user/0 WLR_LIBINPUT_NO_DEVICES=1 WLR_BACKENDS=drm LIBSEAT_BACKEND=seatd WLR_DRM_DEVICES=/dev/dri/card0
+export __EGL_VENDOR_LIBRARY_DIRS=/run/opengl-driver/share/glvnd/egl_vendor.d GBM_BACKENDS_PATH=/run/opengl-driver/lib/gbm LIBGL_DRIVERS_PATH=/run/opengl-driver/lib/dri LD_LIBRARY_PATH=/run/opengl-driver/lib
+mkdir -p /run/user/0 /root; chmod 700 /run/user/0; ln -s /mnt/graphics /run/opengl-driver
+export FONTCONFIG_FILE=/mnt/fonts.conf
+SEATD_VTBOUND=0 seatd -g root >/tmp/seatd 2>&1 &
+sleep 0.5
+labwc -s "foot /mnt/bin/bash /mnt/draw" >/tmp/labwc 2>&1 & L=$!
+for i in $(seq 60); do [ -e /tmp/drawing ] && break; sleep 0.25; done
+[ -e /tmp/drawing ] || { echo "SESSION: nothing draws"; cat /tmp/seatd /tmp/labwc | tail -30; }
+sleep 2; flips() { cat /proc/interrupts /sys/kernel/debug/dri/0/state 2>/dev/null | grep -c x; }
+v() { grep -i "virtio_gpu\|virtio-gpu" /proc/stat; }
+a=$(cat /tmp/lines); v; echo 0 >/sys/kernel/debug/bkl/calls; sleep 5; cat /sys/kernel/debug/bkl/calls >/tmp/calls; b=$(cat /tmp/lines); v
+echo "SESSION: text drawn, screens: $((b - a))"
+cat /tmp/calls
+echo "SESSION: shot"; sleep 2
+grep -a "reports" /proc/lockdep_stats 2>/dev/null
+kill $L; sleep 1; echo "SESSION: end"; kill %1

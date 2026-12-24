@@ -307,6 +307,8 @@ The EAGAIN receives are 96.8% of all recvfrom calls, and the complete measured I
 
 ### Work for the next release
 
+Task 6856 did the first two points below for poll, recv, recvfrom without an address and read: [tcp-ready.md](tcp-ready.md).
+
 The measured extra cost under the competing calls is mostly lock waiting. Avoiding that wait safely is a larger change than removing an extra descriptor lookup or an allocation. `socket_poll` reads the live TCP control block, ring positions, shutdown, error, listener queue and connection state. `stream_readv_locked` reads the receive queue and then may consume an error, see the end of input, read or wait. `recv_lock` serializes readers; it does not serialize the TCP input and timer paths. The poll descriptor is held for the syscall by `fd_get` on shared descriptor tables, but that alone does not hold the TCP control block in place. The network's big lock is also the ordering of the producers of the socket's readiness.
 
 * First give stream sockets a readiness record in the socket itself, with its own lock, published by the TCP and socket paths under the network lock. Include send room, readable bytes, FIN, shutdown, connect and error state, the listener queue and the final state, and update it before waking the socket's queue. The record must remain valid for the life of the socket, even when its TCP control block is detached. `socket_poll` can then read it without looking into the TCP control block. Audit the lock order of the queue wake and epoll callbacks: release the readiness lock before invoking them, including on close. Preserve the current queue lifetime through the descriptor and epoll references, the poll file/rescan/sleep sequence and the wake-free path. Start with the IPv4 and IPv6 stream readiness operation, leaving other families on their current path.
@@ -451,4 +453,224 @@ The i686 and x86-64 kernels linked with the Mac cross compilers, and their four-
 
 The initial boot fixture used a script as its init where the kernel needs an ELF program. Replacing it with a compiled launcher fixed the fixture. A later run was stopped after its buffered serial output appeared to stand; the completed comparison above uses an unbuffered reader. No full suite, host test, review, install or LENOVO step ran. The pin and registered-notifier cases need their own checks before a further change of the entry locking, and no connected Firefox start was measured in this step.
 
-The kernel measured here lets a copy be stored to before the flush. On `later/start-speed` a copy, queued or made alone, stays read-only until the flush has ended (`cow_install`, `cow_allow`), and its cost there has not been measured.
+## Cost of an open
+
+An openat costs Rach2 half of what it costs Linux when the names are cached, nothing else runs and nothing is watched, and two to four times as much when an inotify watch is anywhere on the file system and other threads make calls. In a Firefox start no one cause carries most of the opens' time, so this section ends in a plan and no kernel code is changed. It compares 7455d73cf with the source of Linux 6.12.115 by reading, runs [open-calls.c](start-faults/open-calls.c) on both kernels, and counts the steps in a scratch build.
+
+### Step by step
+
+An open of an existing file by an absolute path on the ext2 root. The line numbers are those of the two trees. When every name is in the cache and no watch is on the file system, neither kernel takes a lock like the big lock.
+
+| Step | Rach2 | Linux |
+| --- | --- | --- |
+| Copy the path | A page from the path buffers (`user_text`), with the text made canonical in it | A name from a slab (`getname_flags`, fs/namei.c:134), no canonical form |
+| Start the walk | The walk sequence is read, and the root and its mount are held (`cached_start`) | `rcu_read_lock` and two sequences (`path_init`, 2481), nothing held |
+| Permission to search, each directory | The mode and owner of the held node (`may_search`, fs/vfs.c:716), no lock | The same of the inode (`may_lookup`, 1767), no lock |
+| Look up a name, each | A hash, then the cache's one lock with interrupts off, under which the entry is found, moved to the young end of the age list and its node held (`hit`, fs/dcache.c:365) | A hash, then the bucket read under RCU with the entry's sequence (`__d_lookup_rcu`, fs/dcache.c:2186), no lock and no write |
+| Step onto it, each | The attributes are read (`cached_found`), the directory left is kept for a `..`, and the mounts are searched under their one lock (`cached_cross`, fs/vfs.c:2939) | A flag of the entry says whether anything is mounted there (`__follow_mount_rcu`, 1521), so the mounts are searched only at a mount point, under a sequence |
+| A symbolic link | The target from the held node when the inode has it, fewer than 60 bytes, else the full walk | `i_link` (`pick_link`, 1819), and for a longer target the cached page |
+| End the walk | The sequence is read again, and each directory kept is put and its mount left | One reference on the entry and one on the mount (`complete_walk`, 888) |
+| The description | Two allocations, one of some 300 bytes for its name record and one for its path, under the locks of the descriptions, the names and the descriptor table | One from its own slab (`alloc_empty_file`, fs/file_table.c:214) and the table's lock (`alloc_fd`, fs/file.c:492) |
+| inotify | With no watch on the file system, nothing. With one anywhere on it, the big lock, a second walk of the whole path to find the directory (`open_record_parent`), the type's own lookup of the name and an allocation | The superblock's count (include/linux/fsnotify.h:81), then the inode's mask and one flag of the entry (`__fsnotify_parent`, fs/notify/fsnotify.c:229-232), no lock and no walk |
+| The last close | With a watch anywhere on the file system, the big lock | The same two tests |
+
+A missing name is answered from a negative entry without the big lock, as on Linux. The first question for a name goes to the directory, on Rach2 under the big lock and by a full walk from the root, on Linux from where the walk stands and under the directory's lock (`lookup_open`, 3589). Rach2's cache has at most 8192 entries for the whole system and drops the oldest. A name removed is forgotten and asked of the directory again, where Linux keeps a negative entry when nobody else holds it (`d_delete`, fs/dcache.c:2396).
+
+Rach2 makes the whole open under the big lock, by the full walk, for a path relative to a descriptor (`path_from_text_unlocked`), for one that crosses any type but ext2, which alone sets both `name_cache` and `reads_unlocked`, for O_TRUNC, O_PATH, O_DIRECT, O_TMPFILE and O_EXCL, for a file it makes, for a link of 60 bytes or more, and when a change of names is under way.
+
+### Both kernels in turn
+
+Each guest had four processors and 2 GiB under KVM on the testing host, and the same ext2 disk, which Linux mounted with its ext4 driver. Linux was NixOS's 6.18.67 with its default mitigations, since no 6.12 kernel was at hand, so a ratio below 1 is no merit of Rach2's. The path has ten components. `calls` has three more threads that call getsockname and getpid, and `opens` three that open and close files of their own. The watch is for IN_CREATE on a directory that no row opens anything in. A figure is Rach2's time for the open and its close over Linux's in the same turn, the median of three turns, or one turn for the names never asked before. The host ran some 30 other threads throughout, and a single turn's ratio lay up to 45% from the median.
+
+| Name, on ext2 | alone | calls | opens | alone, watch | calls, watch | opens, watch |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Existing file | 0.5 | 0.6 | 1.8 | 1.0 | 1.8 | 4.1 |
+| Missing, asked before | 0.5 | 0.7 | 2.1 | 0.5 | 0.7 | 1.3 |
+| Missing, never asked before | 1.0 | 1.0 | 2.7 | 0.9 | 1.3 | 3.0 |
+| Through a symbolic link | 0.6 | 0.6 | 1.6 | 0.9 | 2.1 | 4.1 |
+| Relative to a descriptor | 2.3 | 2.8 | 3.8 | 2.4 | 3.2 | 6.5 |
+
+On tmpfs, where every open takes the big lock, the existing file costs 0.7 alone, 1.7 beside the calls and 4.6 beside the opens.
+
+Three texts the kernel makes, alone, in two turns, the open, the whole read and the close together:
+
+| File | Rach2, us | Linux, us |
+| --- | ---: | ---: |
+| /proc/self/maps, 1000 mappings of one file | 1671, 1652 | 503, 441 |
+| /proc/self/mountinfo | 10.1, 10.6 | 11.2, 10.3 |
+| `vendor` of a PCI device, of 11 devices | 153, 604 | 6.6, 6.3 |
+
+Rach2 makes the text at the open and Linux at the read, so only the sums compare. The mounts were not the same: Rach2's mountinfo had 610 bytes and Linux's 274.
+
+### The steps counted
+
+Nanoseconds of one open of the existing file in the scratch build, whose own readings of the counter are in them:
+
+| Step | alone | opens | calls, watch |
+| --- | ---: | ---: | ---: |
+| The whole open | 1599 | 4147 | 4954 |
+| Copy of the path | 44 | 57 | 67 |
+| Descriptor | 87 | 438 | 145 |
+| Walk | 1314 | 3283 | 1588 |
+| of which permission to search | 80 | 132 | 114 |
+| of which the name cache | 287 | 1294 | 364 |
+| of which waiting for its lock | 76 | 873 | 174 |
+| of which steps and mounts | 223 | 462 | 279 |
+| of which waiting for the mounts' lock | 73 | 126 | 92 |
+| of which the name record | 52 | 206 | 67 |
+| of which letting go of the directories | 77 | 292 | 84 |
+| inotify | 0 | 0 | 2906 |
+| of which waiting for the big lock | 0 | 0 | 1223 |
+| of which the second walk | 0 | 0 | 1616 |
+| The close | 196 | 683 | 1483 |
+| of which waiting for the big lock | 0 | 0 | 1073 |
+
+An open relative to a descriptor takes 5382 ns alone, 5276 of them in the full walk of the same ten components under the big lock. An open of a PCI device's file makes 8 reads of configuration space, and nearly all its time is theirs: the 8 of `vendor` took 113 us, and another open of it 109 us whole. Under QEMU each read leaves the guest twice. A processor on a real machine makes them itself, so this figure does not carry over to the LENOVO.
+
+### In a Firefox start
+
+The desktop of `build/nix/desktop.disk` started Firefox 162.0 in the test account on a scratch kernel that counts the running time of each thread, twice. The figures are Firefox's own session over 12 s, the first and the second start. The opens and their time agree with the 16461 opens and 236 to 360 ms of the earlier profiles.
+
+| Opens | Count | Processor time, ms |
+| --- | ---: | ---: |
+| All | 16484, 16837 | 304, 271 |
+| Without the big lock but for inotify, file found | 1991, 2187 | 41, 37 |
+| of which inotify's step | 1991, 2187 | 31, 27 |
+| Without the big lock, name missing | 7270, 7191 | 14, 14 |
+| Under it: /sys | 213, 213 | 105, 76 |
+| Under it: /proc and /dev | 210, 322 | 60, 79 |
+| Under it: a name not in the cache | 3531, 3615 | 39, 38 |
+| Under it: files made or emptied | 123, 156 | 25, 11 |
+| Under it: a path that crosses a tmpfs | 1681, 1685 | 13, 11 |
+| Under it: a link of 60 bytes or more | 1461, 1464 | 7, 6 |
+| Under it: a change of names under way | 4, 4 | 0.2, 1.0 |
+
+In the second start the files of PCI devices took 73 ms in 102 opens, /proc/self/maps 50 ms in 20 and /proc/self/mountinfo 21 ms in 148. Every open that found its file without the big lock, Firefox's and the rest of the desktop's, met a watch on the root. No open of Firefox's was relative to a descriptor, but 10560 of the 30000 that the rest of the desktop made in the same seconds were, for 57 ms, 9093 of them with O_PATH.
+
+### What the differences would save
+
+In the order of what each would take from this start:
+
+* The files of PCI devices, some 70 ms under QEMU. The vendor, the device, the subsystem, the class and the revision do not change while a function is on the kernel's list, and Linux answers them from `struct pci_dev`. Keep them in the list's record (`pci_list`, pci.c) and have `sysfs_pci_ident` and `sysfs_pci_real` read them there. Measure one such open on the LENOVO first, since eight reads may cost next to nothing there.
+* /proc/self/maps, some 35 of its 50 ms if a line cost what Linux's does, 0.5 us in place of 1.6. By reading, `procfs_maps_names` makes a path in buffers of its own for each mapping of a file, since each mapping has its own `struct vm_file`, and the text grows a character at a time. Make one path for each open file and mount, and append whole fields.
+* The watch, some 30 ms of the opens, and its part of the closes, reads and writes. A draft gives the name record its directory's inode number and takes the big lock only when the table of watches has one in the slot of the file or of that directory, read without the lock. In two turns of the program the existing file then cost 0.4 to 0.6 of Linux's time alone and beside the calls, with the watch or without. In one Firefox start the desktop's holds of the big lock fell from about 39400 to 36200 for openat, 17400 to 14400 for close, 12600 to 8200 for read and 3000 to 800 for write. The draft also reports an open file by the name and directory it has at the event, as Linux does, where Rach2 reports those of the open, and nothing for a file opened before the watch. `guest.default.inotifymusl`, with a new check of that, passed on it on i686 and x86-64, and the lock checker's kernels link but were not booted. It is not merged.
+* The one lock of the name cache and the one of the mounts, which cost only when threads open files at once: 1.8 times Linux's time with four of them. A flag on the node for "something is mounted here" removes the second for nearly every component. The first needs lookups that write nothing, and so entries and nodes that are freed only when no walk can still see them. It is the largest change of these, in the cache and in ext2's holds.
+* A path relative to a descriptor, nothing in Firefox and some 40 ms in the rest of the desktop. Start the cached walk at the descriptor's directory, held as the working directory is (`vfs_cwd_take`), and let O_PATH take that way too.
+* A path that crosses a tmpfs and a link of 60 bytes or more, 20 ms together. Both are changes of a file system, which a fix-up does not make.
+
+A name asked for the first time is no difference: it costs what it costs Linux. `later/names-by-directory` takes away the time a rename holds the walk sequence, and with it the opens that meet a change of names: 4 of 16484 here, at most 1 ms. Its gain is in the renames themselves. It rewrites `name_move`, which the draft for the watch changes too, so the second of the two to land sets the directory's inode number in the one pass that moves the records.
+
+One difference in inotify came up on the way. When a file and its directory are both watched, Linux tells the directory first (`fsnotify_handle_event`, fs/notify/fsnotify.c:333-363), and Rach2 the file. `inotifymusl` expects Rach2's order and so fails on Linux.
+
+### What was checked
+
+The program ran every row on both kernels, and the counts are from the scratch build, all on x86-64 under QEMU on WSL. Its times vary with the host's load, and the counts do not. Not measured: the LENOVO, i686, a 6.12 kernel, and what the 8192 entries of the name cache cost a longer session. No suite and no review ran.
+
+## The faults of six programs and the kernel's own translations
+
+Issue #6898 compares the six starts of [start-profile.md](start-profile.md) with Linux's on the LENOVO, warm, the middle of three. Both kernels take about as many faults; each of Rach2's costs more. Zeroing and copying a page take the same time on both. Seconds of the processors:
+
+| | Faults | Rach2 | Linux | Own code, Rach2 | Own code, Linux |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Steam | 387,000 | 1.63 to 1.78 | 0.99 | 8.7 | 8.0 |
+| VS Code | 700,000 | 1.29 | 0.91 | equal | |
+| IDEA | 220,000 | 1.0 | 0.66 | 33.6 | 31.2 |
+| Firefox | 122,000 | 0.62 | 0.33 | 3.9 | 3.5 |
+| Chromium | 80,000 | 0.48 | 0.27 | equal | |
+| Blender | 54,000 | 0.25 | 0.16 | equal | |
+
+### Seven repairs of the faults
+
+They are on `later/fault-time-rates`, on 59faf49c1, and change nothing that is written to a disk.
+
+* 2fadd07ba maps the up to sixteen pages in memory around a read fault as one run, with one hold of the frame lock, the record pool's and the page lists', as Linux's `set_pte_range` does. Each page took all three before.
+* 1ba54761b gives a store to a missing page of a private file mapping its copy at once, as Linux's `do_cow_fault` does. The file's page was mapped first and replaced after, which interrupted every processor the program ran on.
+* 22acc0048 charges a frame to its memory cgroup without the scheduler's lock.
+* db6880e5a maps up to sixteen pages around a read fault of a tmpfs or memfd file, a System V segment or shared anonymous memory too, as Linux's shmem has `filemap_map_pages` do.
+* 9dfca2c37 looks a fault's region up once more only when the first look refused the fault, and leaves interrupts on in a program's fault.
+* bd7663b0a has a thread that finds an address space's region lock taken look again for a short time before it sleeps, as the kernel's mutex does. A fault that met another thread's `mmap` or `munmap` slept and had to be woken. Linux's fault takes a lock of its region alone.
+* 61775ccda gives eight neighbouring pages of a file slots in a row in the refault table. A fault that maps sixteen cached pages asks it for each, and a slot anywhere for each was a miss of the processor's cache each time: 48 ms of Steam's start on the LENOVO, 19 of Chromium's.
+
+`start-faults/start-kinds.c` times each kind of fault, alone and beside threads that switch and make calls. Nanoseconds a page in a guest of four processors, the middle of three boots by turns, ae3562d5b and then the four repairs on it:
+
+| | Alone, before | Alone, after | Beside, before | Beside, after |
+| --- | ---: | ---: | ---: | ---: |
+| File, first read | 359 | 216 | 395 | 228 |
+| File, read again | 117 | 84 | 109 | 84 |
+| Private file, store | 1203 | 828 | 16021 | 902 |
+| New anonymous memory | 691 | 570 | 848 | 586 |
+| Shared memory, read | 522 | 80 | 596 | 86 |
+| Shared memory, store | 800 | 682 | 922 | 719 |
+
+`start-faults/crowd-faults.c` has threads on four processors fault at once, and beside a thread that maps and unmaps. Nanoseconds a page in the same guest, the middle of three boots by turns:
+
+| | 9dfca2c37 | bd7663b0a | Linux |
+| --- | ---: | ---: | ---: |
+| New anonymous memory, beside a mapping thread | 6978 | 2026 | 1635 |
+| Private file, store, beside a mapping thread | 12312 | 3527 | 2921 |
+| New anonymous memory, four threads | 987 | 1027 | 1248 |
+| Private file, store, four threads | 1390 | 1428 | 1775 |
+
+`start-faults/missing-pages.c` checks what these paths leave in the pages, 19 rows.
+
+On the LENOVO the first four repairs, db6880e5a, took 17 to 24% off the faults' time in five of the six programs, and the windows came 0.0 to 0.2 s sooner. Warm, the middle of three, seconds:
+
+| | Faults, before | After | Linux | Window, before | After | Linux |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Steam | 1.69 | 1.40 | 0.99 | 12.05 | 11.84 | 7.41 |
+| IDEA | 1.02 | 0.83 | 0.66 | 9.94 | 10.00 | 8.92 |
+| VS Code | 1.33 | 1.01 | 0.91 | 4.42 | 4.33 | 3.89 |
+| Firefox | 0.64 | 0.49 | 0.33 | 2.87 | 2.83 | 2.14 |
+| Chromium | 0.50 | 0.39 | 0.27 | 1.70 | 1.70 | 1.20 |
+| Blender | 0.23 | 0.22 | 0.16 | 1.54 | 1.47 | 1.39 |
+
+The window moves less than the faults' time because much of that time lies on threads the window does not wait for. Firefox's first thread, which computes most of the time until its window is drawn, was runnable 2.25 s before and 2.16 after, and 1.79 on Linux; Chromium's 1.24, 1.25 and 0.96.
+
+What is left is spread thin. The way into the handler, up to where interrupts come on again, takes what it takes on Linux: 309 ms against 259 in Steam's start, 145 against 165 in IDEA's.
+
+### The kernel's own translations
+
+Rach2 dropped every translation at each load of CR3, the kernel's own among them, and mapped the 4.4 MB of its code in pages of 4 KiB. Linux keeps the kernel's and maps its code in pages of 2 MiB. `later/kernel-pages`, on db6880e5a, has the two changes apart, and `later/global-pages` the first alone with 8762afd5d, which has a processor that starts drop the kernel's translations once more after it first has the big lock, since no message was sent to it before it was counted:
+
+* 6e14fcda0 makes the kernel's image, its heap and the direct map global pages. A flush of more than 33 kernel pages, which reloaded CR3, now turns CR4.PGE off and on.
+* 50026bdbe starts the kernel's text at 2 MiB and maps each 2 MiB that the text or the data fills with one large page.
+
+`start-faults/switch-cost.c`, microseconds a round in the same guest, the middle of three boots by turns:
+
+| | db6880e5a | 6e14fcda0 | 50026bdbe |
+| --- | ---: | ---: | ---: |
+| Two programs pass a byte to and fro | 2.87 | 2.32 | 2.65 |
+| The same, each reads 256 of its pages in its turn | 3.84 | 3.31 | 3.51 |
+| `open`, `fstat`, `pread`, `close`, `stat` | 4.13 | 4.11 | 4.50 |
+
+The large pages lose in this guest. By trying each alone, it is the text's and not the data's. The cause is not found: it is not a flush of single pages that a broken large page would turn into a whole one, since these calls make none. The guest's memory goes through two hypervisors, and its processor, a Ryzen 7950X3D, has more places for translations than the LENOVO's i3-4030U, so the LENOVO decides.
+
+A processor that kept a global translation too long would read another's page. `start-faults/heap-cross.c` has two pairs of processors pass datagrams of 9 to 40 pages, which the kernel keeps in runs of heap pages that it unmaps and maps again: 700,000 datagrams, none wrong. On a kernel whose full flush keeps the global pages it finds 176 wrong words.
+
+### The programs' own time
+
+In IDEA's and Steam's starts the programs' own code takes Linux's time. The ticks that the first table is made of book 1.8 s and 1.0 s of the kernel's work to them. Loop d counted the starts on the LENOVO with the processor's counters, which tell the kernel's cycles from a program's at any moment. Seconds of the processors, the middle of three at 59faf49c1, Linux's by its ticks with the time in interrupts apart:
+
+| | IDEA | Steam | Firefox |
+| --- | ---: | ---: | ---: |
+| Own code, Rach2, by the counters | 31.58 | 8.21 | 4.13 |
+| Own code, Linux | 31.2 | 8.15 | 3.66 |
+| Kernel, Rach2, by the counters | 4.56 | 9.76 | 1.70 |
+| Kernel, Rach2, by the ticks | 2.75 | 8.70 | 1.80 |
+| Kernel, Linux, with its interrupts | 2.03 | 4.47 | 1.01 |
+
+A tick charges its whole period to what it interrupted, so an interrupt between two ticks that stopped a program is the program's. The kernel's profile is sampled by the same tick, with interrupts on, and shows none of it either. IDEA's start has 49,258 interrupts of the local timer in 9.63 s. If all of the 1.8 s were theirs, one would take 37 us, where one of Linux's 36,000 ticks takes 11. Loop m's repair, eb202fc04, takes the polls of the drivers out, which held the big lock for 0.6 s of it.
+
+1456cc12a, `later/slice-timer`, on bd7663b0a, repairs a part of the rest. A thread that competes for its processor has a timer event at the end of its slice. The event stood among the times that programs ask for, so a thread that slept before its slice ended left its interrupt behind, and an interrupt for a slice's end alone read the clock's reference, on the LENOVO the HPET, at least three times and looked at every sleeper and timer. Now the event is kept apart: the next thread's takes its place, and its interrupt runs the scheduler's step alone. It is armed 0.1 ms after the slice's end, since a slice leaves out the time of the interrupts within it, so that one armed at the end came too early after each tick and had to be armed again.
+
+`start-faults/slices.c` has threads compute on four processors. Interrupts of the timer a second and processor in a guest, the middle of three boots by turns: 830 before and 702 after with two threads a processor, 837 and 703 with four, with as many switches and as much work done. The pass over sleepers and timers ran 144 times in place of 3,235, at some 6,200 cycles each.
+
+df1363eb3, `later/tick-parts`, has debugfs's `bkl/tick` count each interrupt of the local timer whole and by its parts outside the big lock. `start-faults/tick-parts.c` prints them under a load.
+
+`start-faults/own-rate.c` times plain code, sums and reads of near and far memory, with one thread and four: in the guest it runs as fast on Rach2 as on Linux.
+
+### What was checked
+
+Both kernels link at each commit, on i686 and x86-64. `missing-pages` passed at db6880e5a, 6e14fcda0 and 50026bdbe on x86-64, on i686 at the four repairs on ae3562d5b and at the global pages; `heap-cross` at 6e14fcda0 and 50026bdbe. TinyCC links 50026bdbe's layout, and that kernel boots. `cowregrant`, `forkro`, `mapmusl`, `ipcmusl`, `memfdmusl`, `truncmusl`, `smptlbmusl`, `privatefilemusl`, `protectprobe` and two cases of the memory cgroup passed on both architectures at the four repairs on ae3562d5b. `missing-pages` passed on x86-64 at 9dfca2c37, bd7663b0a, 61775ccda, 1456cc12a and 8762afd5d, and `heap-cross` at 8762afd5d. `sched_hosttest`, `timercal_hosttest` and `usbstamp_hosttest` passed on both architectures at 1456cc12a, the first two with rows for the slice's end. `tick-parts` at df1363eb3: 14,534 interrupts are 4,770 slice ends, 6,841 passes and 3,003 ticks, less the 80 that were two at once.
+
+On the LENOVO db6880e5a ran whole, and bd7663b0a the starts of Firefox, Chromium and VS Code. Not checked: memory running short on these kernels, a virtual machine under them. No suite and no review ran.

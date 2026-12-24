@@ -1,0 +1,498 @@
+diff --git a/rach2/sys/block/ahci.c b/rach2/sys/block/ahci.c
+index 7e5ffa293..c6704b7a9 100644
+--- a/rach2/sys/block/ahci.c
++++ b/rach2/sys/block/ahci.c
+@@ -1745,6 +1745,119 @@ static int ahci_frames_table(struct ahci_disk *d, uint32_t slot, const uintptr_t
+  * PxCI alone, as Linux's `ahci_qc_issue` (drivers/ata/libahci.c:2061-2084):
+  * the interrupt or the polled path that ended the last command has cleared
+  * the port's status already. The port's lock is held. */
++
++/* Debug 6704: each kind of command's queue and service times at the port.
++ * Kinds: file read, swap read, file write, swap write, write with flush or
++ * flush. The swap partition of the U23 machine starts at sector 36960256. */
++#define DBG_SWAP_LBA 50329600u
++#define DBG_KINDS    5
++struct dbg_kind {
++    uint32_t n, qmax, smax, sectors, ahead_r, ahead_w;
++    uint32_t over[3]; /* whole waits over 2, 5 and 10 ms */
++    uint64_t q, s;
++};
++static struct dbg_kind dbg_kinds[DBG_KINDS];
++static uint32_t dbg_since_us;
++static struct spinlock dbg_lock = SPINLOCK_INIT_NAMED("ahci_dbg6704");
++
++static int dbg_kind_of(const struct block_request *r)
++{
++    int swap = r->lba >= DBG_SWAP_LBA;
++
++    if (r->flags & BLOCK_REQ_FLUSH) {
++        return 4;
++    }
++    if (!r->write) {
++        return swap ? 1 : 0;
++    }
++    if (!(r->flags & BLOCK_REQ_NOFLUSH)) {
++        return 4;
++    }
++    return swap ? 3 : 2;
++}
++
++static void dbg_submitted(struct ahci_disk *d, struct block_request *r)
++{
++    const struct block_request *q;
++    uint32_t rd = 0, wr = 0;
++
++    r->dbg_sub_us = timer_now_us();
++    r->dbg_start_us = 0;
++    for (q = d->queue_head; q; q = q->queued) {
++        if (q->write || (q->flags & BLOCK_REQ_FLUSH)) {
++            wr++;
++        } else {
++            rd++;
++        }
++    }
++    if (d->active) {
++        if (d->active->write || (d->active->flags & BLOCK_REQ_FLUSH)) {
++            wr++;
++        } else {
++            rd++;
++        }
++    }
++    r->dbg_ahead_r = rd;
++    r->dbg_ahead_w = wr;
++}
++
++static void dbg_finished(const struct block_request *r)
++{
++    uint32_t now = timer_now_us(), q, s, flags;
++    struct dbg_kind *k;
++
++    if (!r->dbg_start_us || !r->dbg_sub_us) {
++        return;
++    }
++    q = r->dbg_start_us - r->dbg_sub_us;
++    s = now - r->dbg_start_us;
++    flags = spin_lock_irqsave(&dbg_lock);
++    k = &dbg_kinds[dbg_kind_of(r)];
++    k->n++;
++    k->q += q;
++    k->s += s;
++    k->sectors += r->count;
++    k->ahead_r += r->dbg_ahead_r;
++    k->ahead_w += r->dbg_ahead_w;
++    if (q > k->qmax) {
++        k->qmax = q;
++    }
++    if (s > k->smax) {
++        k->smax = s;
++    }
++    k->over[0] += q + s > 2000u;
++    k->over[1] += q + s > 5000u;
++    k->over[2] += q + s > 10000u;
++    spin_unlock_irqrestore(&dbg_lock, flags);
++}
++
++void ahci_dbg6704_report(void)
++{
++    static const char *names[DBG_KINDS] = {"fr", "sr", "fw", "sw", "fl"};
++    struct dbg_kind k[DBG_KINDS];
++    uint32_t flags = spin_lock_irqsave(&dbg_lock), now = timer_now_us(), span;
++    int i;
++
++    k_memcpy(k, dbg_kinds, sizeof(k));
++    k_memset(dbg_kinds, 0, sizeof(dbg_kinds));
++    span = now - dbg_since_us;
++    dbg_since_us = now;
++    spin_unlock_irqrestore(&dbg_lock, flags);
++    for (i = 0; i < DBG_KINDS; i++) {
++        if (!k[i].n) {
++            continue;
++        }
++        klog(KLOG_INFO, "dbg", "port %s: %u in %u ms, %u KiB; queued mean %u max %u us; "
++             "service mean %u max %u us, busy %u ms; ahead r %u.%u w %u.%u; over 2, 5, 10 ms: %u %u %u",
++             names[i], (unsigned)k[i].n, (unsigned)(span / 1000u), (unsigned)(k[i].sectors / 2u),
++             (unsigned)(k[i].q / k[i].n), (unsigned)k[i].qmax, (unsigned)(k[i].s / k[i].n),
++             (unsigned)k[i].smax, (unsigned)(k[i].s / 1000u), (unsigned)(k[i].ahead_r / k[i].n),
++             (unsigned)(k[i].ahead_r * 10u / k[i].n % 10u), (unsigned)(k[i].ahead_w / k[i].n),
++             (unsigned)(k[i].ahead_w * 10u / k[i].n % 10u), (unsigned)k[i].over[0],
++             (unsigned)k[i].over[1], (unsigned)k[i].over[2]);
++    }
++}
++
+ static void ahci_issue(struct ahci_disk *d)
+ {
+     block_count_command();
+@@ -1776,6 +1889,7 @@ static int ahci_start_request(struct ahci_disk *d, struct block_request *r)
+     }
+     d->active = r;
+     d->active_generation = r->generation;
++    r->dbg_start_us = timer_now_us();
+     ahci_issue(d);
+     return 0;
+ }
+@@ -1847,6 +1961,7 @@ static int ahci_start_queued(struct ahci_disk *d, struct block_request *r, uint3
+     }
+     d->tag_req[tag] = r;
+     d->tag_generation[tag] = r->generation;
++    r->dbg_start_us = timer_now_us();
+     d->sactive |= bit;
+     block_count_command();
+     block_count_queued(d->sactive);
+@@ -1883,6 +1998,7 @@ static void ahci_finish_queued(struct ahci_disk *d, uint32_t sact)
+             d->dev.unflushed = 1;
+         }
+         latency_span(LAT_DISK, r->taken_us, timer_now_us());
++        dbg_finished(r);
+         block_request_complete(r, d->tag_generation[t], 0);
+     }
+ }
+@@ -2068,6 +2184,7 @@ static void ahci_finish_active(struct ahci_disk *d, int irq, uint32_t is)
+     }
+     d->active = 0;
+     latency_span(LAT_DISK, r->taken_us, timer_now_us());
++    dbg_finished(r);
+     block_request_complete(r, d->active_generation, rc);
+ }
+ 
+@@ -2223,6 +2340,7 @@ static int ahci_submit(block_device_t *device, struct block_request *r)
+     }
+     r->queued = 0;
+     flags = spin_lock_irqsave(&d->lock);
++    dbg_submitted(d, r);
+     if (d->queue_tail) {
+         d->queue_tail->queued = r;
+     } else {
+diff --git a/rach2/sys/block/block.h b/rach2/sys/block/block.h
+index 771d06d2f..300608fbd 100644
+--- a/rach2/sys/block/block.h
++++ b/rach2/sys/block/block.h
+@@ -515,6 +515,9 @@ struct block_request {
+      * tick claimed the call in the hold of the pool's lock that quarantined
+      * the read, which leaves it to the tick whenever the answer comes. */
+     int done_ended;
++    /* Debug 6704: when the driver queued it and started it, and what was
++     * ahead of it then. */
++    uint32_t dbg_sub_us, dbg_start_us, dbg_ahead_r, dbg_ahead_w;
+ };
+ 
+ /* A write a `BLOCK_WRITE_THROUGH` disk answers without flushing its cache,
+@@ -535,6 +538,9 @@ struct block_request {
+  * reads it. */
+ #define BLOCK_REQ_VOLATILE 0x10u
+ 
++/* Debug 6704 (ahci.c). */
++void ahci_dbg6704_report(void);
++
+ /* A request of a device whose `max_sectors` is 0: one page. */
+ #define BLOCK_REQ_SECTORS     8u
+ /* The most any device may take in one request: 1 MiB, 256 pages of a heap
+diff --git a/rach2/sys/block/request.c b/rach2/sys/block/request.c
+index d9bd03315..f96edd8a8 100644
+--- a/rach2/sys/block/request.c
++++ b/rach2/sys/block/request.c
+@@ -976,6 +976,7 @@ static struct block_request *req_take(block_device_t *device, int how, uint64_t
+             }
+             req_start(r, device, owner, how & 1, lba, count);
+             if (waited) {
++                current_proc->dbg_take_us += r->taken_us - wait_from;
+                 latency_span(LAT_DISK_WAIT, wait_from, r->taken_us);
+                 if (!(how & REQ_TAKE_QUIET) && r->taken_us - wait_from > wait_longest_us) {
+                     wait_longest_us = r->taken_us - wait_from;
+@@ -1048,6 +1049,28 @@ static void req_wake_caller(struct block_request *r, uint64_t *cpus)
+     }
+ }
+ 
++/* Debug 6704: the port's lines (ahci.c) and the thread's own waits. */
++static volatile uint32_t dbg_report_s;
++
++static void dbg6704_io(const struct block_request *r, uint32_t t0)
++{
++    uint32_t now = timer_now_us(), s = now / 1000000u, last = dbg_report_s;
++    process_t *me = current_proc;
++
++    me->dbg_io_n++;
++    me->dbg_io_us += now - t0;
++    if (r->dbg_start_us && r->dbg_sub_us && r->dbg_start_us - r->dbg_sub_us < 60000000u) {
++        me->dbg_ioq_us += r->dbg_start_us - r->dbg_sub_us;
++    }
++    if (s - last >= 5u && arch_atomic_cmpxchg(&dbg_report_s, last, s) == last) {
++        ahci_dbg6704_report();
++    }
++    if (dbg6704_watched(me) && s - me->dbg_print_s >= 5u) {
++        me->dbg_print_s = s;
++        dbg6704_line(me, "now");
++    }
++}
++
+ /**
+  * Sleep until `r` is no longer in flight, and count the wait the caller
+  * finished, which a file lock held across it records (fs/sleeplock.h). The
+@@ -1065,7 +1088,7 @@ static void req_wake_caller(struct block_request *r, uint64_t *cpus)
+ static void req_wait(struct block_request *r)
+ {
+     wait_queue_t done;
+-    uint32_t flags;
++    uint32_t flags, t0;
+     int io;
+ 
+     wait_queue_init(&done);
+@@ -1073,6 +1096,7 @@ static void req_wait(struct block_request *r)
+     r->waiter = &done;
+     pool_unlock(flags);
+     io = psi_io_enter();
++    t0 = timer_now_us();
+     while (!req_done(r)) {
+         wq_wait_event_nointr(&done, req_done, r);
+     }
+@@ -1081,6 +1105,7 @@ static void req_wait(struct block_request *r)
+     r->waiter = NULL;
+     pool_unlock(flags);
+     current_proc->disk_waits++;
++    dbg6704_io(r, t0);
+ }
+ 
+ /**
+diff --git a/rach2/sys/fs/sleeplock.c b/rach2/sys/fs/sleeplock.c
+index 60ca99e0d..aeeb0ceb5 100644
+--- a/rach2/sys/fs/sleeplock.c
++++ b/rach2/sys/fs/sleeplock.c
+@@ -410,6 +410,7 @@ static int sleep_take(struct sleep_lock *l, int killable, uintptr_t caller)
+     int me = sleep_caller();
+     struct sleep_waiter w;
+     int rc;
++    uint32_t t0;
+ 
+     (void)caller;
+     if (l->holder == me && l->depth > 0) {
+@@ -430,6 +431,7 @@ static int sleep_take(struct sleep_lock *l, int killable, uintptr_t caller)
+     rc = arch_atomic_cmpxchg(&l->state, SLEEP_LOCK_FREE, SLEEP_LOCK_HELD) == SLEEP_LOCK_FREE
+              ? 1
+              : sleep_enqueue(&w);
++    t0 = rc == 0 && current_proc ? timer_now_us() : 0;
+     while (rc == 0) {
+         if (!sleep_spin(&w)) {
+             if (w.killable) {
+@@ -449,6 +451,10 @@ static int sleep_take(struct sleep_lock *l, int killable, uintptr_t caller)
+ #endif
+         return -EINTR;
+     }
++    if (t0) {
++        current_proc->dbg_lock_n++;
++        current_proc->dbg_lock_us += timer_now_us() - t0;
++    }
+     sleep_own(l, me);
+     return 0;
+ }
+diff --git a/rach2/sys/mm/filemap.c b/rach2/sys/mm/filemap.c
+index a6f1d1495..2ad82ceab 100644
+--- a/rach2/sys/mm/filemap.c
++++ b/rach2/sys/mm/filemap.c
+@@ -1254,10 +1254,11 @@ static uint32_t around_read(struct filemap *m, uint32_t start, uint32_t n, uint3
+ {
+     struct around_flight a;
+     struct block_frames_done done;
+-    uint32_t i, run, filled = 0, flags;
++    uint32_t i, run, filled = 0, flags, t0;
+     int32_t got;
+     int io;
+ 
++    current_proc->dbg_around++;
+     a.filled = 0;
+     a.pending = 1;
+     a.done = 0;
+@@ -1275,6 +1276,7 @@ static uint32_t around_read(struct filemap *m, uint32_t start, uint32_t n, uint3
+         a.pending += run;
+         spin_unlock_irqrestore(&around_lock, flags);
+         done.index = i;
++        current_proc->dbg_runs++;
+         got = vfs_read_frames(m->entry.ofd->vmnt, m->entry.ofd->fhandle, start + i, run, around + i,
+                               &done);
+         if (got == -ENOSYS) {
+@@ -1289,9 +1291,12 @@ static uint32_t around_read(struct filemap *m, uint32_t start, uint32_t n, uint3
+         }
+     }
+     if (!around_put(&a, 1)) {
++        t0 = timer_now_us();
+         io = psi_io_enter();
+         (void)wq_wait_event_nointr(&a.wq, around_ended, &a);
+         psi_io_leave(io);
++        current_proc->dbg_io_n++;
++        current_proc->dbg_io_us += timer_now_us() - t0;
+         current_proc->disk_waits++;
+     }
+     flags = spin_lock_irqsave(&around_lock);
+diff --git a/rach2/sys/mm/pressure.c b/rach2/sys/mm/pressure.c
+index 62160b23e..e804db299 100644
+--- a/rach2/sys/mm/pressure.c
++++ b/rach2/sys/mm/pressure.c
+@@ -1379,6 +1379,7 @@ static void reclaim_throttle(uint32_t ticks, int refused)
+     uint64_t until[3];
+     unsigned long pflags;
+     int asleep;
++    uint32_t t0;
+ 
+     if (!current_proc || proc_is_kthread(current_proc) || !kirq_enabled() || in_interrupt()) {
+         sched_give_way();
+@@ -1391,7 +1392,10 @@ static void reclaim_throttle(uint32_t ticks, int refused)
+     psi_memstall_enter(&pflags);
+     asleep = psi_memsleep_enter();
+     (void)proc_wait_set(until[0], 0, 0, 0);
++    t0 = timer_now_us();
+     (void)wq_wait_event_killable(&throttle_wq, throttle_done, until, "reclaim_throttle");
++    current_proc->dbg_thr_n++;
++    current_proc->dbg_thr_us += timer_now_us() - t0;
+     (void)proc_wait_set(0, 0, 0, 0);
+     psi_memsleep_leave(asleep);
+     psi_memstall_leave(&pflags);
+@@ -2115,13 +2119,20 @@ static int reserve_entitled(void)
+  * shortage fails the swapoff (`process.h`, `swapoff`). */
+ void mem_balance(void)
+ {
++    uint32_t t0;
++    int dr;
++
+     if (stall_due && current_proc && !current_proc->swapoff) {
+         stall_act();
+     }
+     if (!mem_short() || !current_proc || reserve_entitled()) {
+         return;
+     }
+-    if (direct_reclaim() && !current_proc->swapoff && !swap_writeback_wait()) {
++    t0 = timer_now_us();
++    dr = direct_reclaim();
++    current_proc->dbg_recl_n++;
++    current_proc->dbg_recl_us += timer_now_us() - t0;
++    if (dr && !current_proc->swapoff && !swap_writeback_wait()) {
+         swap_log_counts();
+         balance_kill(OOM_NO_PROGRESS);
+     }
+diff --git a/rach2/sys/mm/swap.c b/rach2/sys/mm/swap.c
+index d58955968..c946b1bbb 100644
+--- a/rach2/sys/mm/swap.c
++++ b/rach2/sys/mm/swap.c
+@@ -530,7 +530,13 @@ static int swap_read_slot(swap_slot_t s, uintptr_t phys)
+      * slot may never have been written. */
+     pooled = zswap_load(s, phys, 0);
+     if (pooled == 0) {
++        uint32_t t0 = timer_now_us();
++
+         rc = lba ? block_read_frames(dev, lba, PAGE_SIZE / BLOCK_SECTOR_SIZE, &phys) : -EIO;
++        if (current_proc) {
++            current_proc->dbg_swr_n++;
++            current_proc->dbg_swr_us += timer_now_us() - t0;
++        }
+         if (rc == 0 && xts) {
+             page_decrypt(xts, lba, phys);
+         }
+diff --git a/rach2/sys/proc/exit.c b/rach2/sys/proc/exit.c
+index aece66332..b44993333 100644
+--- a/rach2/sys/proc/exit.c
++++ b/rach2/sys/proc/exit.c
+@@ -15,6 +15,8 @@
+ #include "../lib/kirq.h"
+ #include "../network/ip/ip.h"
+ #include "ns.h"
++#include "../klog.h"
++#include "../timer.h"
+ 
+ /**
+  * A close or a working-directory release can wait for a mount lock, and a
+@@ -69,6 +71,46 @@
+  * Linux 6.12.115's wait_task_zombie selects it (kernel/exit.c:1241-1242),
+  * even if a signal began the group exit while this cleanup slept.
+  */
++
++/* Debug 6704: one line of a thread's waits. */
++static int dbg_prefix(const char *c, const char *p)
++{
++    while (*p) {
++        if (*c++ != *p++) {
++            return 0;
++        }
++    }
++    return 1;
++}
++
++int dbg6704_watched(const process_t *p)
++{
++    const char *c = p->comm;
++    return dbg_prefix(c, "sshd") || dbg_prefix(c, "systemd") || dbg_prefix(c, "dbus") ||
++           dbg_prefix(c, "(sd-") || dbg_prefix(c, "true") || dbg_prefix(c, "bash") ||
++           dbg_prefix(c, "unix_chkpwd") || dbg_prefix(c, "nscd");
++}
++
++void dbg6704_line(const process_t *p, const char *why)
++{
++    uint64_t now = tick_count();
++    uint32_t life = (uint32_t)((now - p->start_ticks) * TICK_US / 1000u);
++    uint32_t cpu = (uint32_t)((p->utime + p->stime) * TICK_US / 1000u);
++
++    klog(KLOG_INFO, "dbg", "%s: %d %s life %u cpu %u rq %u io %u/%u q %u take %u lock %u/%u "
++         "recl %u/%u thr %u/%u swr %u/%u bkl %u maj %u min %u around %u/%u",
++         why, (int)p->pid, p->comm, (unsigned)life, (unsigned)cpu,
++         (unsigned)(p->run_delay / 1000000u), (unsigned)p->dbg_io_n,
++         (unsigned)(p->dbg_io_us / 1000u), (unsigned)(p->dbg_ioq_us / 1000u),
++         (unsigned)(p->dbg_take_us / 1000u), (unsigned)p->dbg_lock_n,
++         (unsigned)(p->dbg_lock_us / 1000u), (unsigned)p->dbg_recl_n,
++         (unsigned)(p->dbg_recl_us / 1000u), (unsigned)p->dbg_thr_n,
++         (unsigned)(p->dbg_thr_us / 1000u), (unsigned)p->dbg_swr_n,
++         (unsigned)(p->dbg_swr_us / 1000u), (unsigned)(timer_cycles_us(p->dbg_bkl_cyc) / 1000u),
++         (unsigned)p->maj_flt, (unsigned)p->min_flt, (unsigned)p->dbg_around,
++         (unsigned)p->dbg_runs);
++}
++
+ int proc_exit_cleanup(int32_t status)
+ {
+     process_t *self = current_proc;
+@@ -78,6 +120,10 @@ int proc_exit_cleanup(int32_t status)
+     uint32_t flags;
+ 
+     self->in_syscall = 1;
++    if (dbg6704_watched(self) ||
++        self->dbg_io_us + self->dbg_lock_us + self->dbg_recl_us + self->dbg_thr_us > 300000u) {
++        dbg6704_line(self, "exit");
++    }
+     proc_thread_gone(self);
+     mm_drop(self);
+     switch_page_directory(_kernel_dir);
+diff --git a/rach2/sys/proc/process.h b/rach2/sys/proc/process.h
+index 1b4d660f6..8ac0c805b 100644
+--- a/rach2/sys/proc/process.h
++++ b/rach2/sys/proc/process.h
+@@ -1111,6 +1111,11 @@ struct process {
+      * whose count is 0 is being freed, and no lookup takes it. */
+     volatile unsigned int refs;
+     struct rcu_head rcu;
++    /* Debug 6704: this thread's waits, in microseconds. */
++    uint64_t dbg_io_us, dbg_ioq_us, dbg_take_us, dbg_lock_us, dbg_recl_us, dbg_bkl_cyc;
++    uint64_t dbg_swr_us, dbg_thr_us;
++    uint32_t dbg_io_n, dbg_lock_n, dbg_recl_n, dbg_swr_n, dbg_thr_n, dbg_print_s;
++    uint32_t dbg_around, dbg_runs;
+ #ifdef RACH2_LOCKDEP
+     /* The sleeping locks this thread holds, which it keeps across its
+      * sleeps, for the lock-order checker (lib/lockdep.c); its spinlocks are
+@@ -1125,6 +1130,10 @@ struct process {
+ 
+ typedef struct process process_t;
+ 
++/* Debug 6704 (exit.c). */
++int dbg6704_watched(const process_t *p);
++void dbg6704_line(const process_t *p, const char *why);
++
+ /* `in_syscall` in a system call's body, from the dispatcher's entry to its
+  * exit (`_syscall_handler`); other work that a timer must not preempt sets
+  * 1. A hold of the big lock begun in a call that runs without it is
+diff --git a/rach2/sys/proc/smp.c b/rach2/sys/proc/smp.c
+index 72075a0bb..e6a1ac5cf 100644
+--- a/rach2/sys/proc/smp.c
++++ b/rach2/sys/proc/smp.c
+@@ -478,6 +478,9 @@ static void bkl_acquire(struct percpu *cpu)
+     k_memset(bkl_early_cycles[arch_cpu_id()], 0, sizeof(bkl_early_cycles[0]));
+     waited = cpu->bkl_since - start;
+     cpu->bkl_waited = waited;
++    if (cpu->current) {
++        cpu->current->dbg_bkl_cyc += waited;
++    }
+     bkl_wait_cycles += waited;
+     if (waited > bkl_wait_max_cycles) {
+         bkl_wait_max_cycles = waited;
