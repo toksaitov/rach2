@@ -78,7 +78,8 @@ A directory that is a process's root directory, which
 .Xr chroot 2
 set, or the root of a bind mount is removed as any other, as on Linux:
 the process and the mount keep the empty directory.
-KRFFS alone, which keeps no node for them, refuses such a directory with
+KRFFS alone, which has no name on the medium for a directory that nobody
+can reach, refuses such a directory with
 .Er EBUSY .
 A nonempty directory returns
 .Er ENOTEMPTY .
@@ -107,8 +108,7 @@ A directory is in use while a descriptor refers to it, an
 .Dv O_PATH
 one or one in flight on a socket included, or while it is a process's
 working directory, and the refusal comes before the check for
-emptiness: KRFFS keeps no node for such a holder, and a freed directory's
-place would go to the next node made while the holder still refers to it.
+emptiness.
 ext2, tmpfs, FAT32 and exFAT remove such a directory, as Linux does, and
 leave its descriptors and working directories on an empty directory with
 a link count of 0, which takes no new entry and lists as

@@ -259,15 +259,10 @@ opened for writing through a read-only mount is
 .Er EROFS .
 Both are recorded by the paths they resolve to, so that a bind over a
 symbolic link covers the file the link names.
-A bind of a directory of KRFFS, whose files move as they grow, moves with
-them, and the directory a bind shows is busy to
+A directory of KRFFS that a bind shows is busy to
 .Xr rmdir 2 ,
 .Er EBUSY ,
 until the bind is unmounted.
-Through a bind of the KRFFS boot root a file's mode, owner and times do
-not change,
-.Er EROFS ,
-since the root changes them only through its own paths.
 The bind outlives the mount the source is on: that one's unmount succeeds,
 and the file system lives until its last mount goes.
 A bind is unmounted as any mount is, and the mounts below it first.

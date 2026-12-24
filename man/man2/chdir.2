@@ -125,20 +125,12 @@ them.
 and
 .Pa /proc
 take no reference.
-KRFFS, the boot root and a mounted volume, counts no reference to a node;
-the working directory keeps the mount and the node all the same.
 .Xr rmdir 2
 refuses a directory that is a process's working directory with
 .Er EBUSY
 on KRFFS, FAT32 and exFAT.
 ext2 and tmpfs remove it, as Linux does, and leave the working directory
 on the removed directory, with its path kept.
-On a mounted KRFFS volume
-.Fn chdir
-keeps the directory from removal, by an open record as an
-.Dv O_PATH
-descriptor keeps one, from the lookup that finds it until the working
-directory records it, since the checks between may wait for the disk.
 Changing the working directory releases the previous reference.
 .Pp
 .Fn getcwd
@@ -236,9 +228,7 @@ names was removed by ext2 or tmpfs, or the working directory
 .Fn getcwd
 names has been removed or is outside the process's root.
 .It Er ENOMEM
-Path lookup cannot allocate a file-system node, a mounted KRFFS volume
-cannot allocate the open record that keeps the directory during the
-call, the kernel has no page to copy the path into or no memory for a
+Path lookup cannot allocate a file-system node, the kernel has no page to copy the path into or no memory for a
 working directory path of 64 bytes or more, or musl cannot allocate the
 requested copy of the working directory.
 .It Er ENOTDIR

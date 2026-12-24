@@ -291,20 +291,11 @@ Open file description locks and POSIX locks conflict with each other.
 locks meet neither.
 .Pp
 A lock is on a file.
-On KRFFS, the boot root or a mounted volume, a file's locks are found by
-the place of its node, and a write that moves the file to a new node
-moves its locks, and the waits for them, with it: a lock taken before a
-rename or a move meets one taken after it, and two files whose names have
-one hash, and so one inode number on the boot root, have locks of their
-own.
-A place stays the file's while a descriptor has it: neither file system
-frees a file a descriptor has, and
-.Xr rmdir 2
-refuses a directory a descriptor has with
-.Er EBUSY .
-On FAT32 and exFAT a lock is found by the file's node, which a rename
-keeps, since their inode number is the file's directory entry, which a
-rename changes.
+On KRFFS, FAT32 and exFAT a file's locks are found by the record the
+kernel has of it while somebody holds it, which a rename keeps, and a write
+that moves the file: a lock taken before either meets one taken after it, and
+two files of a KRFFS boot root whose names have one hash, and so one inode
+number, have locks of their own.
 On another type a lock is found by the file's mount and the inode number
 it had when the description was opened.
 A descriptor of a pipe, a socket, a device or a terminal is locked by
