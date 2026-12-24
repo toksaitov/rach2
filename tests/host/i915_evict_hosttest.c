@@ -9,6 +9,8 @@
  * host-deps: tests/host/compat/mmap_lock_host.c tests/host/compat/fd_flat.c
  * host-deps: tests/host/compat/mutex_none.c
  * host-deps: tests/host/compat/i915_rpm_host.c
+ * host-deps: tests/host/compat/relax_none.c tests/host/compat/kirq_on.c
+ * host-deps: tests/host/compat/mm_hold_none.c
  */
 
 #define MODEL_TEST "i915-evict-test"
@@ -1174,7 +1176,7 @@ static void userptr_pages(void)
     CHECK(pin_whole(obj, 0, &v) == 0, "userptr: bound before the exit");
     drop_pin(&v);
     mmn_release(&user_mm);
-    CHECK(!obj->vmas && user_pins == 0 && !obj->userptr.range.mm,
+    CHECK(!obj->vmas && user_pins == 0 && !mmn_live(&obj->userptr.range),
           "userptr: the exit undoes the binding, lets the frames go and ends the range");
     CHECK(domain(&file_a, h, I915_GEM_DOMAIN_CPU, 0) == -EFAULT, "userptr: after the exit, EFAULT");
     close_handle(&file_a, h);

@@ -11,6 +11,7 @@
 #include "../lib/spinlock.h"
 #include "../mm/kheap.h"
 #include "../mm/usercopy.h"
+#include "../proc/mutex.h"
 #include "../proc/smp.h"
 
 /* The most GSIs KVM_CAP_SPLIT_IRQCHIP may reserve for the caller's I/O
@@ -52,9 +53,13 @@ struct route {
  * An irqfd: the eventfd `ev`, whose rise raises `gsi`. `route` is the
  * GSI's route as KVM_SET_GSI_ROUTING last left it, copied under the VM's
  * `lock`, since the hook reads it from the signaller's context without the
- * controllers' lock. `vm` is NULL once the VM is gone while the eventfd's
- * last close has taken the hook off and its hangup is yet to run, which
- * then frees the record.
+ * controllers' lock.
+ *
+ * It is freed by whoever takes it off the VM's list, KVM_IRQFD and the VM's
+ * end or the hangup of the eventfd's last close, and the list says which.
+ * The first two set `removing` as they unlist it; when the last close had
+ * already taken the hook off the eventfd, they wait for its hangup, which
+ * then only sets `hung`.
  */
 struct irqfd {
     struct eventfd_hook hook; /* first, for the hook's callbacks */
@@ -64,23 +69,28 @@ struct irqfd {
     uint32_t gsi;
     struct route route; /* under the VM's `lock` */
     int pending;        /* a legacy delivery deferred to the run loop, under iv->lock */
+    int removing;       /* unlisted by one that frees it, under `chip` */
+    int hung;           /* the hangup is done with a record being removed, under `chip` */
     struct irqfd *next; /* the VM's list, under `chip` */
 };
 
 /*
- * irq.c's share of a VM. `chip`, the controllers' lock, is over the routes,
- * the irqfds' list and the controllers themselves,
- * the PIC, the I/O APIC and the PIT, which call each other: an EOI calls
- * the ack notifiers, which resample and raise pins again. Linux gives each
- * controller a spinlock of its own and drops the I/O APIC's around those
- * calls (ioapic.c:  __kvm_ioapic_update_eoi); one lock over all keeps those
- * chains whole. It is taken after the big lock and before an eventfd's
- * lock, and `lock` after it; a local APIC's delivery takes none.
+ * irq.c's share of a VM, made once under the VM's `lock` and freed with the
+ * VM. `chip`, the controllers' lock, is over the routes, the irqfds' list and
+ * the controllers themselves, the PIC, the I/O APIC and the PIT, which call
+ * each other: an EOI calls the ack notifiers, which resample and raise pins
+ * again. Linux gives each controller a spinlock of its own and drops the I/O
+ * APIC's around those calls (ioapic.c:  __kvm_ioapic_update_eoi); one lock
+ * over all keeps those chains whole. It is taken before an eventfd's lock,
+ * and `lock` after that; a local APIC's delivery takes none. `irqfds_lock`,
+ * outside them all, keeps KVM_IRQFD's calls apart, so that no call removes an
+ * irqfd that another has listed and not yet hooked.
  */
 struct irq_vm {
     uint32_t ioapic_pins; /* the GSIs KVM_CAP_SPLIT_IRQCHIP reserved */
     struct route *routes; /* by GSI, `nr_routes` of them */
     uint32_t nr_routes;
+    struct mutex irqfds_lock;
     struct irqfd *irqfds;
     struct spinlock chip;
     int pending;          /* any irqfd waits for the run loop, under `lock` */
@@ -215,7 +225,7 @@ static uint32_t events[KVM_EVENT_TOTAL];
 static struct spinlock events_lock = SPINLOCK_INIT_NAMED("events_lock");
 
 /** Count one event under a lock of its own, since an irqfd's runs with an
- * eventfd's lock held and perhaps without the big lock. */
+ * eventfd's lock held, in any thread or interrupt handler. */
 void kvm_event_add(enum kvm_event event)
 {
     uint32_t flags = spin_lock_irqsave(&events_lock);
@@ -232,7 +242,7 @@ uint32_t kvm_event_count(enum kvm_event event)
 
 /** The eventfd of the irqfd `h` rose: raise its GSI's route and take the
  * counter, as Linux's irqfd_wakeup. Runs with the eventfd's lock held and
- * interrupts off, perhaps without the big lock. */
+ * interrupts off. */
 static int irqfd_signal(struct eventfd_hook *h)
 {
     struct irqfd *f = (struct irqfd *)h;
@@ -357,23 +367,9 @@ static void irqfd_lower(struct irq_vm *iv, struct irqfd *f)
     kvm_irq_set(f->vm, f->gsi, KVM_IRQ_SRC_RESAMPLE, 0, 0);
 }
 
-/** The irqfd's eventfd closed for the last time: the irqfd goes, as
- * Linux's irqfd_deactivate on EPOLLHUP. It takes the big lock, under which
- * `irqfd_free` leaves the record to it, so that `vm` is either the machine,
- * which still lists the record, or NULL. */
-static void irqfd_hangup(struct eventfd_hook *h)
+/** Drop what `f` holds, and `f`, which is on no list and no eventfd. */
+static void irqfd_release(struct irqfd *f)
 {
-    struct irqfd *f = (struct irqfd *)h;
-    uint32_t flags;
-
-    bkl_enter();
-    if (f->vm) {
-        flags = kvm_chip_lock(f->vm);
-        irqfd_unlink(irq_of(f->vm), f);
-        irqfd_lower(irq_of(f->vm), f);
-        kvm_chip_unlock(f->vm, flags);
-    }
-    bkl_exit();
     if (f->resample) {
         eventfd_put(f->resample);
     }
@@ -381,25 +377,137 @@ static void irqfd_hangup(struct eventfd_hook *h)
     kfree(f);
 }
 
-/** Free `f`, taking its hook off the eventfd, unless the eventfd's last
- * close took it off first, whose hangup then frees it. Under the big lock,
- * not the controllers'. */
-static void irqfd_free(struct irq_vm *iv, struct irqfd *f)
+/** The irqfd's eventfd closed for the last time: the irqfd goes, as
+ * Linux's irqfd_deactivate on EPOLLHUP. One that a remover has taken off the
+ * VM's list is the remover's, which waits until `hung` says that nothing
+ * here reads the record or the VM any more. */
+static void irqfd_hangup(struct eventfd_hook *h)
 {
+    struct irqfd *f = (struct irqfd *)h;
+    struct kvm_vm *vm = f->vm;
+    uint32_t flags = kvm_chip_lock(vm);
+    int removing = f->removing;
+
+    if (removing) {
+        f->hung = 1;
+    } else {
+        irqfd_unlink(irq_of(vm), f);
+        irqfd_lower(irq_of(vm), f);
+    }
+    kvm_chip_unlock(vm, flags);
+    if (!removing) {
+        irqfd_release(f);
+    }
+}
+
+/** Remove one irqfd of `ev` and `gsi`, or with `ev` NULL any: 0 when the VM
+ * lists none. Under `irqfds_lock`, or at the VM's end. The wait is for a
+ * hangup that another processor's close has begun, a few instructions, and
+ * it asks under `chip`, so that the hangup has let `chip` go too when it
+ * ends. */
+static int irqfd_remove(struct irq_vm *iv, const struct eventfd *ev, uint32_t gsi)
+{
+    struct irqfd *f;
+    uint32_t flags = spin_lock_irqsave(&iv->chip);
+    int hung;
+
+    for (f = iv->irqfds; f && ev && (f->ev != ev || f->gsi != gsi); f = f->next) {
+    }
+    if (f) {
+        f->removing = 1;
+        irqfd_unlink(iv, f);
+        irqfd_lower(iv, f);
+    }
+    spin_unlock_irqrestore(&iv->chip, flags);
+    if (!f) {
+        return 0;
+    }
+    for (hung = eventfd_hook_remove(f->ev, &f->hook, NULL); !hung;) {
+        flags = spin_lock_irqsave(&iv->chip);
+        hung = f->hung;
+        spin_unlock_irqrestore(&iv->chip, flags);
+        if (!hung) {
+            smp_service();
+            arch_relax();
+        }
+    }
+    irqfd_release(f);
+    return 1;
+}
+
+/** List `f`, whose `ev` and `gsi` are set, with its GSI's route, which goes
+ * into `*r` too: 0, or -EBUSY when another irqfd of the VM has the eventfd.
+ * Under `irqfds_lock`. */
+static int irqfd_list(struct irq_vm *iv, struct irqfd *f, struct route *r)
+{
+    const struct irqfd *other;
     uint32_t flags = spin_lock_irqsave(&iv->chip);
 
-    irqfd_unlink(iv, f);
-    irqfd_lower(iv, f);
-    spin_unlock_irqrestore(&iv->chip, flags);
-    if (eventfd_hook_remove(f->ev, &f->hook, NULL)) {
-        if (f->resample) {
-            eventfd_put(f->resample);
+    for (other = iv->irqfds; other; other = other->next) {
+        if (other->ev == f->ev) {
+            spin_unlock_irqrestore(&iv->chip, flags);
+            return -EBUSY;
         }
-        eventfd_put(f->ev);
-        kfree(f);
-    } else {
-        f->vm = NULL;
     }
+    irqfd_update(iv, f);
+    *r = f->route;
+    f->next = iv->irqfds;
+    iv->irqfds = f;
+    spin_unlock_irqrestore(&iv->chip, flags);
+    return 0;
+}
+
+/** KVM_IRQFD's assign of `a`, under `irqfds_lock`: 0 or -errno. Once `f` is
+ * listed and hooked, the eventfd's last close may free it at any moment, so
+ * nothing below that reads it. */
+static int32_t irqfd_assign(struct kvm_vm *vm, const struct kvm_irqfd *a)
+{
+    struct irq_vm *iv = irq_of(vm);
+    struct irqfd *f = kzalloc(sizeof(*f));
+    struct route route;
+    uint32_t flags, source;
+    int resample = (a->flags & KVM_IRQFD_FLAG_RESAMPLE) != 0;
+    int32_t err = 0;
+
+    if (!f) {
+        return -ENOMEM;
+    }
+    f->ev = eventfd_get((int)a->fd, &err);
+    if (!f->ev) {
+        kfree(f);
+        return err;
+    }
+    if (resample) {
+        f->resample = eventfd_get((int)a->resamplefd, &err);
+        if (!f->resample) {
+            irqfd_release(f);
+            return err;
+        }
+    }
+    f->hook.signal = irqfd_signal;
+    f->hook.hangup = irqfd_hangup;
+    f->vm = vm;
+    f->gsi = a->gsi;
+    err = irqfd_list(iv, f, &route);
+    if (err) {
+        irqfd_release(f);
+        return err;
+    }
+    if (eventfd_hook_add(f->ev, &f->hook) != 1) {
+        return 0;
+    }
+    if (route.xen) {
+        (void)set_xen(vm, &route, 1);
+        return 0;
+    }
+    source = resample ? KVM_IRQ_SRC_RESAMPLE : KVM_IRQ_SRC_USER;
+    flags = spin_lock_irqsave(&iv->chip);
+    kvm_irq_set(vm, a->gsi, source, 1, 0);
+    if (!resample) {
+        kvm_irq_set(vm, a->gsi, source, 0, 0);
+    }
+    spin_unlock_irqrestore(&iv->chip, flags);
+    return 0;
 }
 
 /**
@@ -414,11 +522,8 @@ static int32_t irqfd(struct kvm_vm *vm, uintptr_t arg)
 {
     struct irq_vm *iv = irq_of(vm);
     struct kvm_irqfd a;
-    struct irqfd *f, *next;
     struct eventfd *ev;
-    uint32_t flags;
     int32_t err = 0;
-    int r;
 
     if (copy_from_user(&a, (const void __user *)arg, sizeof(a)) != 0) {
         return -EFAULT;
@@ -432,12 +537,10 @@ static int32_t irqfd(struct kvm_vm *vm, uintptr_t arg)
             return err;
         }
         if (iv) {
-            for (f = iv->irqfds; f; f = next) {
-                next = f->next;
-                if (f->ev == ev && f->gsi == a.gsi) {
-                    irqfd_free(iv, f);
-                }
+            mutex_lock(&iv->irqfds_lock);
+            while (irqfd_remove(iv, ev, a.gsi)) {
             }
+            mutex_unlock(&iv->irqfds_lock);
         }
         eventfd_put(ev);
         return 0;
@@ -445,54 +548,13 @@ static int32_t irqfd(struct kvm_vm *vm, uintptr_t arg)
     if (!iv || ((a.flags & KVM_IRQFD_FLAG_RESAMPLE) && vm->irqchip != KVM_IRQCHIP_KERNEL)) {
         return -EINVAL;
     }
-    ev = eventfd_get((int)a.fd, &err);
-    if (!ev) {
-        return err;
-    }
-    for (f = iv->irqfds; f; f = f->next) {
-        if (f->ev == ev) {
-            eventfd_put(ev);
-            return -EBUSY;
-        }
-    }
-    f = kzalloc(sizeof(*f));
-    if (!f) {
-        eventfd_put(ev);
-        return -ENOMEM;
-    }
-    if (a.flags & KVM_IRQFD_FLAG_RESAMPLE) {
-        f->resample = eventfd_get((int)a.resamplefd, &err);
-        if (!f->resample) {
-            eventfd_put(ev);
-            kfree(f);
-            return err;
-        }
-    }
-    f->hook.signal = irqfd_signal;
-    f->hook.hangup = irqfd_hangup;
-    f->vm = vm;
-    f->ev = ev;
-    f->gsi = a.gsi;
-    flags = spin_lock_irqsave(&iv->chip);
-    irqfd_update(iv, f);
-    f->next = iv->irqfds;
-    iv->irqfds = f;
-    spin_unlock_irqrestore(&iv->chip, flags);
-    r = eventfd_hook_add(ev, &f->hook);
-    if (r == 1 && f->route.xen) {
-        (void)set_xen(vm, &f->route, 1);
-    } else if (r == 1) {
-        flags = spin_lock_irqsave(&iv->chip);
-        kvm_irq_set(vm, f->gsi, f->resample ? KVM_IRQ_SRC_RESAMPLE : KVM_IRQ_SRC_USER, 1, 0);
-        if (!f->resample) {
-            kvm_irq_set(vm, f->gsi, KVM_IRQ_SRC_USER, 0, 0);
-        }
-        spin_unlock_irqrestore(&iv->chip, flags);
-    }
-    return 0;
+    mutex_lock(&iv->irqfds_lock);
+    err = irqfd_assign(vm, &a);
+    mutex_unlock(&iv->irqfds_lock);
+    return err;
 }
 
-/** A zeroed controller record with its lock made, or NULL. */
+/** A zeroed controller record with its locks made, or NULL. */
 static struct irq_vm *irq_vm_alloc(void)
 {
     struct irq_vm *iv = kzalloc(sizeof(*iv));
@@ -500,14 +562,26 @@ static struct irq_vm *irq_vm_alloc(void)
     if (iv) {
         spin_lock_init(&iv->lock, "kvm_irq_vm");
         spin_lock_init(&iv->chip, "kvm_irq_chip");
+        mutex_init(&iv->irqfds_lock, "kvm_irqfds");
     }
     return iv;
 }
 
-/** KVM_ENABLE_CAP(KVM_CAP_SPLIT_IRQCHIP), as Linux takes it: the local
- * APICs in the kernel and the first `args[0]` GSIs the caller's I/O APIC's.
- * 0; -EINVAL for more pins than routes; -EEXIST once a controller is in
- * the kernel or a vCPU exists; -ENOMEM. */
+/** Give `vm` its controllers' record and then the kind `irqchip` that says
+ * they are there, which other processors read without a lock. Under the VM's
+ * `lock`. */
+static void irq_publish(struct kvm_vm *vm, struct irq_vm *iv, int irqchip)
+{
+    k_barrier();
+    vm->irq = iv;
+    k_barrier();
+    vm->irqchip = irqchip;
+}
+
+/** KVM_ENABLE_CAP(KVM_CAP_SPLIT_IRQCHIP), as Linux takes it: the local APICs
+ * in the kernel and the first `args[0]` GSIs the caller's I/O APIC's. Under
+ * the VM's `lock`. 0; -EINVAL for more pins than routes; -EEXIST once a
+ * controller is in the kernel or a vCPU exists; -ENOMEM. */
 int32_t kvm_irq_enable_split(struct kvm_vm *vm, const struct kvm_enable_cap *cap)
 {
     struct irq_vm *iv;
@@ -515,7 +589,7 @@ int32_t kvm_irq_enable_split(struct kvm_vm *vm, const struct kvm_enable_cap *cap
     if (cap->args[0] > MAX_IOAPIC_PINS) {
         return -EINVAL;
     }
-    if (vm->irqchip != KVM_IRQCHIP_NONE || vm->nr_vcpus) {
+    if (vm->irqchip != KVM_IRQCHIP_NONE || vm->nr_created) {
         return -EEXIST;
     }
     iv = irq_vm_alloc();
@@ -523,12 +597,12 @@ int32_t kvm_irq_enable_split(struct kvm_vm *vm, const struct kvm_enable_cap *cap
         return -ENOMEM;
     }
     iv->ioapic_pins = (uint32_t)cap->args[0];
-    vm->irq = iv;
-    vm->irqchip = KVM_IRQCHIP_SPLIT;
+    irq_publish(vm, iv, KVM_IRQCHIP_SPLIT);
     return 0;
 }
 
-/** Make the full controller and Linux's 40 default routes, before vCPUs. */
+/** Make the full controller and Linux's 40 default routes, before vCPUs.
+ * Under the VM's `lock`. */
 static int32_t create_irqchip(struct kvm_vm *vm)
 {
     struct irq_vm *iv;
@@ -539,7 +613,7 @@ static int32_t create_irqchip(struct kvm_vm *vm)
     if (vm->irqchip != KVM_IRQCHIP_NONE) {
         return -EEXIST;
     }
-    if (vm->nr_vcpus) {
+    if (vm->nr_created) {
         return -EINVAL;
     }
     iv = irq_vm_alloc();
@@ -573,8 +647,7 @@ static int32_t create_irqchip(struct kvm_vm *vm)
             r->pin[chip] = pin & 7u;
         }
     }
-    vm->irq = iv;
-    vm->irqchip = KVM_IRQCHIP_KERNEL;
+    irq_publish(vm, iv, KVM_IRQCHIP_KERNEL);
     return 0;
 }
 
@@ -939,9 +1012,14 @@ static int32_t signal_msi(struct kvm_vm *vm, uintptr_t arg)
 
 int32_t kvm_irq_ioctl(struct kvm_vm *vm, uint32_t request, uintptr_t arg)
 {
+    int32_t r;
+
     switch (request) {
     case KVM_CREATE_IRQCHIP:
-        return create_irqchip(vm);
+        mutex_lock(&vm->lock);
+        r = create_irqchip(vm);
+        mutex_unlock(&vm->lock);
+        return r;
     case KVM_GET_IRQCHIP:
         return irqchip_state(vm, arg, 0);
     case KVM_SET_IRQCHIP:
@@ -1009,8 +1087,7 @@ void kvm_irq_free(struct kvm_vm *vm)
     if (!iv) {
         return;
     }
-    while (iv->irqfds) {
-        irqfd_free(iv, iv->irqfds);
+    while (irqfd_remove(iv, NULL, 0)) {
     }
     kvm_pit_free(vm);
     kvm_ioapic_free(vm);

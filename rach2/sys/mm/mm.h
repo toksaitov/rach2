@@ -117,7 +117,7 @@ struct mm {
      * (`mmn_change_begin`), as Linux's mmu_invalidate_in_progress and
      * mmu_invalidate_seq. A change made under the write lock, such as
      * munmap's, mprotect's or fork's, is not counted. A driver that reads
-     * entries without the big lock reads `changes` first, holds the lock to
+     * entries reads `changes` first, holds the lock to
      * read from its read of the entry to its map, which keeps those out,
      * and maps what it read only while `changing` is 0 and `changes` has
      * not moved (KVM's fault, tdp.c). */
@@ -192,8 +192,9 @@ struct mm {
     struct mmn_range *notify;
     /* The pages pinned for devices and charged here, VmPin of
      * /proc/PID/status, which RLIMIT_MEMLOCK bounds apart from the locked
-     * regions' VmLck, as Linux's pinned_vm. */
-    unsigned long pinned;
+     * regions' VmLck, as Linux's pinned_vm; changed by one atomic step
+     * (pin.c). */
+    volatile uintptr_t pinned;
     /* The x86-64's local descriptor table, which modify_ldt makes and every
      * thread of the space loads (arch/x86_64/ldt.c), from the heap; NULL
      * for none, and always on i686. A fork's copy has a copy of it
@@ -330,8 +331,8 @@ int mm_get_live(struct mm *mm);
  * freed, so that the walks, which run without the big lock
  * (`free_user_pages`), work on tables nothing else reaches: a holder that is
  * not a user, as reclaim is, reads the directory under that lock and finds
- * none, as after the put. The end takes the big lock itself for what needs
- * it, the ranges and the files.
+ * none, as after the put. The end takes the big lock itself for a file
+ * whose release needs it.
  * Linux's exit_mmap likewise frees the regions with preemption on and the
  * space unreachable (mm/mmap.c:1957-1969).
  */

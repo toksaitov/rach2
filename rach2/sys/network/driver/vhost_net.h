@@ -66,8 +66,7 @@ void vhost_net_start(void);
 
 /** The attachments of a tap that have ended since boot in `*n`, and the
  * frames they moved, each attachment's added when the device lets its tap
- * go and counted modulo 2^32: to the guests in `*to`, from them in `*from`.
- * Under the big lock. */
+ * go and counted modulo 2^32: to the guests in `*to`, from them in `*from`. */
 void vhost_net_detached_frames(uint32_t *n, uint64_t *to, uint64_t *from);
 
 #endif /* _VHOST_NET_H_ */

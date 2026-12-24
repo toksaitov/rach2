@@ -260,8 +260,9 @@ void kvm_pit_free(struct kvm_vm *vm)
     vm->pit = NULL;
 }
 
-/** Create a reset PIT and, when requested, its silent speaker port. */
-static int32_t pit_create(struct kvm_vm *vm, uint32_t flags)
+/** Create a reset PIT and, when requested, its silent speaker port. Under
+ * the VM's `lock`. */
+static int32_t pit_create_locked(struct kvm_vm *vm, uint32_t flags)
 {
     struct guest_pit *p;
     uint32_t i, lock;
@@ -289,9 +290,21 @@ static int32_t pit_create(struct kvm_vm *vm, uint32_t flags)
     return 0;
 }
 
-/** PIT creation, save/restore and reinjection, in Linux's ioctl order,
- * under the big lock; each copies the state under the controllers' lock
- * and the user's memory outside it. */
+/** KVM_CREATE_PIT and KVM_CREATE_PIT2: `pit_create_locked` under the VM's
+ * `lock`. */
+static int32_t pit_create(struct kvm_vm *vm, uint32_t flags)
+{
+    int32_t r;
+
+    mutex_lock(&vm->lock);
+    r = pit_create_locked(vm, flags);
+    mutex_unlock(&vm->lock);
+    return r;
+}
+
+/** PIT creation, save/restore and reinjection, in Linux's ioctl order; each
+ * copies the state under the controllers' lock and the user's memory outside
+ * it. */
 int32_t kvm_pit_ioctl(struct kvm_vm *vm, uint32_t request, uintptr_t arg)
 {
     struct guest_pit *p = pit_of(vm);

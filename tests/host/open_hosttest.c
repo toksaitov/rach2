@@ -18,6 +18,7 @@
  * host-deps: tests/host/compat/tasklist_none.c
  * host-deps: tests/host/compat/dir_held_host.c
  * host-deps: tests/host/compat/devkick_none.c tests/host/compat/mutex_none.c
+ * host-deps: tests/host/compat/mm_hold_none.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
  *
  * The rows check:
@@ -780,6 +781,10 @@ uint32_t procfs_mount_dev(int i, const struct vfs_mount *m)
 }
 
 /** The clock, which no row reads. */
+/** Nothing: no other processor asks this one for work. */
+void smp_service(void)
+{}
+
 void rtc_realtime(int64_t *seconds, int64_t *nanoseconds)
 {
     *seconds = 0;
@@ -2657,9 +2662,12 @@ int devfs_owner(const char *name, uint32_t *uid, uint32_t *gid)
 }
 
 /** No row changes a device: -ENOENT. */
-int32_t devfs_setattr(const char *name, uint32_t mode, uint32_t uid, uint32_t gid)
+int32_t devfs_setattr(const char *name, uint32_t ouid, uint32_t ogid, uint32_t mode, uint32_t uid,
+                      uint32_t gid)
 {
     (void)name;
+    (void)ouid;
+    (void)ogid;
     (void)mode;
     (void)uid;
     (void)gid;

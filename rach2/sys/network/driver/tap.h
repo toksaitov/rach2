@@ -96,7 +96,7 @@ struct kernel_iovec;
  * imported vector of `total` bytes, are one frame, gathered, which the
  * interface receives as a write of it does (`tap_inject`), since a frame
  * is one write however many elements carry it. -EBADFD before TUNSETIFF;
- * -EFAULT; -ENOMEM; else as `tap_inject`. Called under the big kernel lock.
+ * -EFAULT; -ENOMEM; else as `tap_inject`.
  */
 int32_t tap_writev(struct fd_entry *e, const struct kernel_iovec *iov, int count, uint32_t total);
 
@@ -105,8 +105,7 @@ int32_t tap_writev(struct fd_entry *e, const struct kernel_iovec *iov, int count
  * elements of `iov` in order, as Linux's tun_chr_read_iter gives it; the
  * bytes past the vector are lost, as a short read loses them. The bytes
  * read; -EBADFD, -EAGAIN, -EINTR, -EINVAL or -EFAULT as read(2) of the
- * descriptor.
- * Called under the big kernel lock; it may sleep.
+ * descriptor. May sleep.
  */
 int32_t tap_readv(struct fd_entry *e, const struct kernel_iovec *iov, int count);
 
@@ -123,9 +122,8 @@ struct tap_backend {
      * interrupts off; it does not sleep. */
     int (*rx)(struct tap_backend *b, const uint8_t *frame, uint16_t len);
     /* The interface's descriptor closed, or its network namespace ended; the
-     * backend has been let go. Under the big lock, which it does not give
-     * up: a sleep would let the backend's own close and the descriptor's
-     * run before the interface has gone. */
+     * backend has been let go. Under the configuration's lock; it takes
+     * spinlocks alone. */
     void (*gone)(struct tap_backend *b);
 };
 
@@ -137,7 +135,8 @@ struct tap *tap_of(const struct fd_entry *e);
 const char *tap_name(const struct tap *t);
 
 /** Give the interface `t` the backend `b`, or take it back with NULL: 0, or
- * -EBUSY when another backend has it. */
+ * -EBUSY when another backend has it, or -ENOTSOCK for a backend given once
+ * the interface's network namespace has ended. */
 int tap_backend_set(struct tap *t, struct tap_backend *b);
 
 /** Offer the frames waiting in the ring of `t` to its backend, in order,

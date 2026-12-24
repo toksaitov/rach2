@@ -8,6 +8,7 @@
 #include "../../io/uring/internal.h"
 #include "../../lib/kerrno.h"
 #include "../../lib/kstring.h"
+#include "../../lib/spinlock.h"
 #include "../../mm/kheap.h"
 #include "../../mm/paging.h"
 #include "../../mm/pin.h"
@@ -34,7 +35,9 @@ struct fuse_uring_header {
     uint64_t reserved;
 };
 
+struct fuse_uring_entry;
 struct fuse_uring_buffer {
+    struct fuse_uring_entry *entry; /* the one it is part of */
     struct pin *pin;
     uint32_t offset; /* first byte in the first page */
 };
@@ -42,27 +45,31 @@ struct fuse_uring_buffer {
 struct fuse_uring_entry {
     struct fuse_uring_entry *next, *queue_next;
     struct fuse_conn *fc;
-    struct uring *ring; /* with a reference, until the entry is dropped */
-    struct mm *mm;      /* the address space that registered the buffers */
+    struct uring *ring;   /* with a reference, until the entry is dropped */
+    struct mm *mm;        /* the address space that registered the buffers */
+    struct spinlock lock; /* over `revoked` and each page's copy; interrupts off */
     struct pin_holder holder;
     struct fuse_uring_buffer header, payload;
     uint64_t tag; /* of the command waiting to fetch into this entry */
     uint64_t id;  /* of the delivered request, or zero */
     unsigned int qid;
-    int pages, waiting, revoked;
+    int pages, waiting;
+    volatile int revoked; /* the memory took the buffers' pins back */
 };
 
-/* Used by ring close, cancellation and pin revocation. An entry goes on this
- * list and its queue, and leaves them, under the big lock and its
- * connection's, so that either keeps an entry in its place. The three calls a
- * ring makes without the big lock take it only when there is something here
+/* The entries of every ring, by which a ring's close, a cancellation and the
+ * worker find those they drop. An entry goes on this list and on its queue,
+ * and leaves both, under its connection's lock, and the list is changed and
+ * walked under `entries_lock`, so that either keeps an entry in its place.
+ * The three calls a ring makes look first whether there is something here
  * (`entries_none`, `reap_due`): an entry of the caller's ring was made by an
  * earlier call on it. An entry that another processor has just taken off may
  * still complete its command, on a ring whose close found nothing here. */
 static struct fuse_uring_entry *entries;
-static volatile int reap_due;
+static struct spinlock entries_lock = SPINLOCK_INIT_NAMED("fuse_uring_entries");
+static volatile unsigned int reap_due;
 
-/** Whether no ring has an entry, asked without the big lock. */
+/** Whether no ring has an entry, asked without the list's lock. */
 static int entries_none(void)
 {
     return *(struct fuse_uring_entry *const volatile *)&entries == NULL;
@@ -137,19 +144,30 @@ unsigned int fuse_uring_route(struct fuse_conn *fc, const struct fuse_in *in, ui
     return cpu + 1u;
 }
 
-/** Copy between kernel memory and live pinned frames, with no sleep. A
- * non-NULL `dest` reads the frames, otherwise `source` supplies bytes. */
+/** Copy between kernel memory and a buffer's pinned frames, with no sleep. A
+ * non-NULL `dest` reads the frames, otherwise `source` supplies bytes. Each
+ * page is copied under the entry's lock, which the withdrawal of the pins
+ * takes (`revoked`) before their frames go; after it a read gives zeros and a
+ * write does nothing. */
 static void buffer_copy(const struct fuse_uring_buffer *buf, void *dest, const void *source,
                         uint32_t len)
 {
     uint32_t offset = buf->offset;
-    uint32_t page = 0, n, flags, copied = 0;
+    uint32_t page = 0, n, flags, irq, copied = 0;
     char *base;
 
     while (copied < len) {
         n = PAGE_SIZE - offset;
         if (n > len - copied) {
             n = len - copied;
+        }
+        irq = spin_lock_irqsave(&buf->entry->lock);
+        if (buf->entry->revoked) {
+            spin_unlock_irqrestore(&buf->entry->lock, irq);
+            if (dest) {
+                k_memset((char *)dest + copied, 0, len - copied);
+            }
+            return;
         }
         base = kmap_cpu(pin_phys(buf->pin, page++), &flags);
         if (dest) {
@@ -158,6 +176,7 @@ static void buffer_copy(const struct fuse_uring_buffer *buf, void *dest, const v
             k_memcpy(base + offset, (const char *)source + copied, n);
         }
         kunmap_cpu(base, flags);
+        spin_unlock_irqrestore(&buf->entry->lock, irq);
         offset = 0;
         copied += n;
     }
@@ -202,14 +221,17 @@ void fuse_uring_dispatch(struct fuse_conn *fc, unsigned int qid)
     uring_complete(entry->ring, entry->tag, 0);
 }
 
-/** Stop using a revoked mapping and wake the ring worker to drop its pins
- * outside the memory notifier. The callback must not sleep. */
+/** Stop using a revoked mapping, once the copy of a page that runs has ended,
+ * and wake the ring worker to drop its pins outside the memory notifier. The
+ * callback must not sleep. */
 static void revoked(struct pin *pin, void *owner)
 {
     struct fuse_uring_entry *entry = owner;
+    uint32_t flags = spin_lock_irqsave(&entry->lock);
 
     (void)pin;
     entry->revoked = 1;
+    spin_unlock_irqrestore(&entry->lock, flags);
     reap_due = 1;
     uring_async_kick();
 }
@@ -225,7 +247,7 @@ static void free_entry(struct fuse_uring_entry *entry)
 
 /** Unlink an entry before waking either side or releasing its resources.
  * A nonzero error is also published to a command waiting for a request.
- * Under the big lock and the connection's; may sleep. */
+ * Under the connection's lock. */
 static void drop_entry(struct fuse_uring_entry *entry, int error)
 {
     struct fuse_conn *fc = entry->fc;
@@ -233,10 +255,12 @@ static void drop_entry(struct fuse_uring_entry *entry, int error)
     struct fuse_uring_entry **queue = &fuse->queues[entry->qid];
     struct fuse_uring_entry **at;
     struct fuse_out out;
+    uint32_t flags = spin_lock_irqsave(&entries_lock);
 
     for (at = &entries; *at != entry; at = &(*at)->next) {
     }
     *at = entry->next;
+    spin_unlock_irqrestore(&entries_lock, flags);
     for (at = queue; *at != entry; at = &(*at)->queue_next) {
     }
     *at = entry->queue_next;
@@ -266,7 +290,9 @@ struct entry_key {
     int revoked;
 };
 
-/** The first entry that `key` describes, or NULL. */
+/** The first entry that `key` describes, or NULL. Under `entries_lock`; the
+ * entry stays once that is let go only for a holder of its connection's
+ * lock. */
 static struct fuse_uring_entry *entry_find(const struct entry_key *key)
 {
     struct fuse_uring_entry *e;
@@ -280,10 +306,36 @@ static struct fuse_uring_entry *entry_find(const struct entry_key *key)
     return e;
 }
 
+/** The connection of the first entry that `key` describes, with a reference,
+ * or NULL. */
+static struct fuse_conn *entry_conn(const struct entry_key *key)
+{
+    uint32_t flags = spin_lock_irqsave(&entries_lock);
+    const struct fuse_uring_entry *e = entry_find(key);
+    struct fuse_conn *fc = e ? e->fc : NULL;
+
+    if (fc) {
+        fuse_conn_get(fc);
+    }
+    spin_unlock_irqrestore(&entries_lock, flags);
+    return fc;
+}
+
+/** The first entry that `key`, of a connection whose lock the caller holds,
+ * describes, or NULL. */
+static struct fuse_uring_entry *entry_of(const struct entry_key *key)
+{
+    uint32_t flags = spin_lock_irqsave(&entries_lock);
+    struct fuse_uring_entry *e = entry_find(key);
+
+    spin_unlock_irqrestore(&entries_lock, flags);
+    return e;
+}
+
 /** Drop one entry that `key`, of no connection, describes, as `drop_entry`
- * does with `error`: 1, or 0 when there is none. A wait for the lock of the
- * entry's connection lets the big lock go, so the entry is looked for once
- * more under both. */
+ * does with `error`: 1, or 0 when there is none. The list's lock is let go
+ * for the lock of the entry's connection, which may sleep, so an entry of that
+ * connection is looked for once more under both. */
 static int drop_one(const struct entry_key *key, int error)
 {
     struct entry_key one = *key;
@@ -291,12 +343,10 @@ static int drop_one(const struct entry_key *key, int error)
     struct fuse_conn *fc;
     int dropped = 0;
 
-    while (!dropped && (e = entry_find(key)) != NULL) {
-        fc = e->fc;
+    while (!dropped && (fc = entry_conn(key)) != NULL) {
         one.fc = fc;
-        fuse_conn_get(fc);
         fuse_conn_enter(fc);
-        e = entry_find(&one);
+        e = entry_of(&one);
         if (e) {
             drop_entry(e, error);
             dropped = 1;
@@ -313,7 +363,7 @@ void fuse_uring_abort(struct fuse_conn *fc)
     struct fuse_uring_entry *e;
 
     key.fc = fc;
-    while (fuse_conn_uring(fc)->registered && (e = entry_find(&key)) != NULL) {
+    while (fuse_conn_uring(fc)->registered && (e = entry_of(&key)) != NULL) {
         drop_entry(e, -ENOTCONN);
     }
 }
@@ -325,27 +375,21 @@ void fuse_uring_close(struct uring *ring)
     if (entries_none()) {
         return;
     }
-    bkl_enter();
     key.ring = ring;
     while (drop_one(&key, 0)) {
     }
-    bkl_exit();
 }
 
 int fuse_uring_cancel(struct uring *ring, uint64_t tag)
 {
     struct entry_key key = {0};
-    int rc;
 
     if (entries_none()) {
         return -ENOENT;
     }
-    bkl_enter();
     key.ring = ring;
     key.tag = &tag;
-    rc = drop_one(&key, -ECANCELED) ? 0 : -ENOENT;
-    bkl_exit();
-    return rc;
+    return drop_one(&key, -ECANCELED) ? 0 : -ENOENT;
 }
 
 void fuse_uring_reap(void)
@@ -355,12 +399,10 @@ void fuse_uring_reap(void)
     if (!reap_due) {
         return;
     }
-    bkl_enter();
-    reap_due = 0;
+    (void)arch_atomic_xchg(&reap_due, 0); /* before the walk reads an entry */
     key.revoked = 1;
     while (drop_one(&key, -EFAULT)) {
     }
-    bkl_exit();
 }
 
 /** Pin one registered buffer and charge it to the ring's memory budget. */
@@ -369,6 +411,7 @@ static int pin_buffer(struct fuse_uring_entry *entry, struct fuse_uring_buffer *
 {
     int pages, rc;
 
+    buf->entry = entry;
     buf->offset = (uint32_t)(addr & (PAGE_SIZE - 1u));
     pages = (int)((buf->offset + size + PAGE_SIZE - 1u) / PAGE_SIZE);
     if (!uring_charge(pages)) {
@@ -381,12 +424,13 @@ static int pin_buffer(struct fuse_uring_entry *entry, struct fuse_uring_buffer *
 
 /** Put `entry`, whose buffers are pinned, on its connection's queue `qid`
  * and on the list: 0, or -EFAULT when a buffer has been withdrawn
- * meanwhile, or the error of a connection that ended. Under the big lock
- * and the connection's. */
+ * meanwhile, or the error of a connection that ended. Under the
+ * connection's lock. */
 static int publish_entry(struct fuse_conn *fc, struct fuse_uring_entry *entry, unsigned int qid)
 {
     struct fuse_uring *fuse = fuse_conn_uring(fc);
     int rc = entry->revoked ? -EFAULT : fuse_conn_uring_status(fc);
+    uint32_t flags;
 
     if (rc) {
         return rc;
@@ -396,8 +440,10 @@ static int publish_entry(struct fuse_conn *fc, struct fuse_uring_entry *entry, u
     entry->qid = qid;
     uring_hold(entry->ring);
     entry->waiting = 1;
+    flags = spin_lock_irqsave(&entries_lock);
     entry->next = entries;
     entries = entry;
+    spin_unlock_irqrestore(&entries_lock, flags);
     entry->queue_next = fuse->queues[qid];
     if (!entry->queue_next) {
         fuse->registered++;
@@ -434,6 +480,7 @@ static int register_entry(struct fuse_conn *fc, struct uring *ring, const struct
     if (!entry) {
         return -ENOMEM;
     }
+    spin_lock_init(&entry->lock, "fuse_uring_entry");
     entry->mm = current_proc->mm;
     entry->holder.release = revoked;
     entry->holder.owner = entry;
@@ -455,7 +502,7 @@ static int register_entry(struct fuse_conn *fc, struct uring *ring, const struct
 }
 
 /** Finish a registered entry's request and rearm it with the new tag. Under
- * the big lock and the connection's. */
+ * the connection's lock. */
 static int commit_entry(struct fuse_conn *fc, struct uring *ring, unsigned int qid, uint64_t id,
                         uint64_t tag)
 {
@@ -478,6 +525,9 @@ static int commit_entry(struct fuse_conn *fc, struct uring *ring, unsigned int q
         return -EFAULT;
     }
     buffer_copy(&entry->header, &header, NULL, sizeof(header));
+    if (entry->revoked) {
+        return -EFAULT;
+    }
     k_memcpy(&out, header.message, sizeof(out));
     if (header.size > payload_room(fc)) {
         header.size = 0;

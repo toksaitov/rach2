@@ -15,6 +15,7 @@
  * host-deps: tests/host/compat/mutex_none.c tests/host/compat/rcu_none.c
  * host-deps: tests/host/compat/tasklist_none.c
  * host-deps: tests/host/compat/space_walk_host.c
+ * host-deps: tests/host/compat/relax_none.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
  * host-cflags: -U__UINTPTR_TYPE__ -D__UINTPTR_TYPE__=unsigned
  * host-cflags: -U__INTPTR_TYPE__ -D__INTPTR_TYPE__=int
@@ -475,11 +476,11 @@ static void record(struct mmn_range *r, int event, uintptr_t start, uintptr_t en
     ncalls++;
 }
 
-/** Record the call, and unregister the range. */
+/** Record the call, and take the range off from the call itself. */
 static void record_once(struct mmn_range *r, int event, uintptr_t start, uintptr_t end)
 {
     record(r, event, start, end);
-    mmn_unregister(r);
+    mmn_leave(r);
 }
 
 static const struct mmn_ops ops = {record};
@@ -495,7 +496,7 @@ static int had(uint32_t i, struct mmn_range *r, int event, uintptr_t start, uint
 /* ---- the rows ---- */
 
 /** Calls with the part a change and a range share; none outside, none for
- * another space, none after an unregister; a range unregisters itself. */
+ * another space, none after an unregister; a range leaves in its own call. */
 static void notify_rows(void)
 {
     struct mmn_range r1, r2, r3;
@@ -525,11 +526,13 @@ static void notify_rows(void)
     mmn_register(&mm_a, &r3, VA, VA + P, &once_ops, NULL);
     ncalls = 0;
     mmn_notify(&mm_a, MMN_UNMAP, VA, VA + 8 * P);
-    check(ncalls == 3 && r3.mm == NULL, "a range that unregisters itself in its call ends the walk"
-                                        " no sooner");
+    check(ncalls == 3 && !mmn_live(&r3), "a range that leaves in its own call ends the walk no "
+                                         "sooner");
     ncalls = 0;
     mmn_notify(&mm_a, MMN_UNMAP, VA, VA + 8 * P);
     check(ncalls == 2, "and is called no more");
+    mmn_unregister(&r3);
+    check(r3.mm == NULL, "its owner's unregister lets the space's record go");
     mmn_unregister(&r2);
     mmn_unregister(&r2);
     ncalls = 0;
@@ -543,11 +546,13 @@ static void notify_rows(void)
     check(ncalls == 1, "an empty range hears no change");
     ncalls = 0;
     mmn_release(&mm_a);
-    check(ncalls == 2 && mm_a.notify == NULL && r1.mm == NULL && r2.mm == NULL &&
+    check(ncalls == 2 && mm_a.notify == NULL && !mmn_live(&r1) && !mmn_live(&r2) &&
               (had(0, &r1, MMN_RELEASE, VA, VA + 4 * P) ||
                had(1, &r1, MMN_RELEASE, VA, VA + 4 * P)) &&
               (had(0, &r2, MMN_RELEASE, 0, 0) || had(1, &r2, MMN_RELEASE, 0, 0)),
-          "the end calls each range with MMN_RELEASE and its whole range, unregistered");
+          "the end calls each range with MMN_RELEASE and its whole range, and takes it off");
+    mmn_unregister(&r1);
+    mmn_unregister(&r2);
     ncalls = 0;
     mmn_notify(&mm_a, MMN_UNMAP, VA, VA + 8 * P);
     check(ncalls == 0, "after the end no range is called");

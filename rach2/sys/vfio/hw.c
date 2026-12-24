@@ -1,7 +1,7 @@
 /*
  * hw.c: what VFIO takes from the rest of the kernel beyond the interfaces
- * it includes: sleeps, the interrupt worker, the caller's address space
- * and descriptors, maps of firmware memory and the boot line.
+ * it includes: sleeps, the caller's address space and descriptors, maps of
+ * firmware memory and the boot line.
  */
 
 #include "vfio.h"
@@ -11,13 +11,11 @@
 #include "../fs/fd.h"
 #include "../fs/file.h"
 #include "../lib/kerrno.h"
-#include "../lib/kirq.h"
 #include "../mm/paging.h"
 #include "../mm/pressure.h"
 #include "../proc/percpu.h"
 #include "../proc/process.h"
 #include "../proc/sched.h"
-#include "../proc/smp.h"
 #include "../proc/wait_queue.h"
 #include "../timer.h"
 #include "../udelay.h"
@@ -28,8 +26,8 @@ static int tick_reached(void *arg)
     return tick_count() >= *(const uint64_t *)arg;
 }
 
-/** Wait `ms` milliseconds at least: a process sleeps to the tick after,
- * giving up the big lock, as AcpiOsSleep does; the boot spins. */
+/** Wait `ms` milliseconds at least: a process sleeps to the tick after, as
+ * AcpiOsSleep does; the boot spins. */
 void vfio_hw_msleep(unsigned int ms)
 {
     if (sched_is_enabled() && !in_interrupt() && current_proc != NULL &&
@@ -51,58 +49,6 @@ void vfio_hw_msleep(unsigned int ms)
 void vfio_hw_udelay(unsigned int us)
 {
     k_udelay(us);
-}
-
-static wait_queue_t irq_wait;
-static process_t *irq_worker;
-
-/** Serve unmask requests after their eventfd hooks have queued them. */
-static void vfio_irq_thread(void)
-{
-    arch_irq_enable();
-    bkl_enter();
-    for (;;) {
-        (void)wq_wait_event_idle(&irq_wait, vfio_irq_pending, NULL);
-        vfio_irq_work();
-        sched_service_point();
-    }
-}
-
-int vfio_hw_irq_start(void)
-{
-    process_t *p;
-    uintptr_t base;
-    uint32_t flags;
-
-    if (irq_worker != NULL) {
-        return 0;
-    }
-    flags = kirq_save();
-    base = kstack_alloc();
-    p = base != 0 ? alloc_process() : NULL;
-    if (p == NULL) {
-        if (base != 0) {
-            kstack_free(base + KERNEL_STACK_SIZE);
-        }
-        kirq_restore(flags);
-        return -ENOMEM;
-    }
-    wait_queue_init(&irq_wait);
-    p->kernel_stack = base + KERNEL_STACK_SIZE;
-    p->space_root = 0;
-    p->page_dir = NULL;
-    p->parent_pid = 0;
-    proc_set_comm(p, "kvfio");
-    setup_process_stack(p, vfio_irq_thread);
-    irq_worker = p;
-    sched_make_ready(p);
-    kirq_restore(flags);
-    return 0;
-}
-
-void vfio_hw_irq_wake(void)
-{
-    wq_wake_all(&irq_wait);
 }
 
 struct mm *vfio_hw_mm(void)

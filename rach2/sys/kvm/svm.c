@@ -328,11 +328,11 @@ static struct {
     uint64_t host_mce; /* the host's CR4.MCE, which the guest's CR4 keeps */
 } caps;
 
-/* Each processor's host save area, which VM_HSAVE_PA names, made at the
- * first VM; whether EFER.SVME and VM_HSAVE_PA are set there; whether a
- * run is inside its section, for the panic hook; its ASIDs, handed out
- * from `asid_next` in the generation `asid_gen`; its TSC_AUX; and the TSC
- * ratio its MSR holds. */
+/* Each processor's host save area, which VM_HSAVE_PA names, made at the first
+ * VM under `kvm_backend_lock`; whether EFER.SVME and VM_HSAVE_PA are set
+ * there; whether a run is inside its section, for the panic hook; its ASIDs,
+ * handed out from `asid_next` in the generation `asid_gen`; its TSC_AUX; and
+ * the TSC ratio its MSR holds. */
 static void *hsave[NR_CPUS];
 static uint64_t hsave_pa[NR_CPUS];
 static volatile int svm_live[NR_CPUS];
@@ -1117,8 +1117,8 @@ static void svm_put(struct kvm_vcpu *v, int fpu)
 }
 
 /** Arm the earliest guest timer on the host event timer before VMRUN.
- * SVM has no VMX preemption timer. The run loop has interrupts off and
- * holds no big lock; an empty timer set adds no physical interrupt. */
+ * SVM has no VMX preemption timer. The run loop has interrupts off; an
+ * empty timer set adds no physical interrupt. */
 static void svm_timer_arm(const struct kvm_vcpu *v)
 {
     if (v->timer_ns) {
@@ -2480,10 +2480,9 @@ static int exit_code(struct kvm_vcpu *v)
 }
 
 /**
- * The backend's `exit`, without the big lock, with interrupts on: the exit
- * named, and an instruction the kernel stepped under the caller's single
- * step ended as KVM_EXIT_DEBUG with DR6.BS, as Linux's
- * kvm_vcpu_do_singlestep. 0, or -errno to end KVM_RUN.
+ * The backend's `exit`, with interrupts on: the exit named, and an instruction
+ * the kernel stepped under the caller's single step ended as KVM_EXIT_DEBUG
+ * with DR6.BS, as Linux's kvm_vcpu_do_singlestep. 0, or -errno to end KVM_RUN.
  */
 static int svm_exit(struct kvm_vcpu *v)
 {
@@ -2772,10 +2771,12 @@ static int32_t svm_check_extension(long cap)
 }
 
 /** The backend's share of a new VM: the host save areas of the processors
- * and the I/O permission map, made at the first VM and kept. 0 or
- * -ENOMEM. */
+ * and the I/O permission map, made at the first VM and kept. An area is
+ * whole before the array shows it, since a vCPU of another VM may run
+ * there. 0 or -ENOMEM. */
 static int svm_vm_init(struct kvm_vm *vm)
 {
+    void *area;
     uintptr_t pa;
     uint32_t i, ncpu = (uint32_t)smp_cpu_count();
 
@@ -2790,12 +2791,14 @@ static int svm_vm_init(struct kvm_vm *vm)
         if (hsave[i]) {
             continue;
         }
-        hsave[i] = kalloc_pages(1, &pa);
-        if (!hsave[i]) {
+        area = kalloc_pages(1, &pa);
+        if (!area) {
             return -ENOMEM;
         }
-        k_memset(hsave[i], 0, 4096);
+        k_memset(area, 0, 4096);
         hsave_pa[i] = pa;
+        k_barrier();
+        hsave[i] = area;
     }
     return 0;
 }

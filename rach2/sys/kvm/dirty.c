@@ -25,7 +25,7 @@ int32_t kvm_dirty_enable_ring(struct kvm_vm *vm, const struct kvm_enable_cap *ca
     if (size > KVM_DIRTY_RING_MAX_BYTES) {
         return -E2BIG;
     }
-    if (vm->dirty_ring_size || vm->nr_vcpus) {
+    if (vm->dirty_ring_size || vm->nr_created) {
         return -EINVAL;
     }
     vm->dirty_ring_size = size;
@@ -144,13 +144,14 @@ int kvm_dirty_mark(struct kvm_vcpu *v, const struct kvm_slot_view *s, uint64_t g
 }
 
 /**
- * Reset the collected prefix of every ring, as Linux's
- * kvm_dirty_ring_reset: copy each caller-writable entry once, validate its
- * slot and offset, and protect that page again before freeing the entry.
- * mmu_lock serializes producers and the reset indices; the VM ioctl's big
- * lock serializes resets and slot changes. Batches of 64 entries let
- * interrupts run. A final flush ends every old writable translation
- * before the ioctl returns the count, including entries of deleted slots.
+ * Reset the collected prefix of every ring, as Linux's kvm_dirty_ring_reset:
+ * copy each caller-writable entry once, validate its slot and offset, and
+ * protect that page again before freeing the entry. mmu_lock serializes
+ * producers and the reset indices; the VM's `slots_lock`, which the caller
+ * holds, serializes resets and slot changes, as Linux's
+ * kvm_vm_ioctl_reset_dirty_pages holds slots_lock. Batches of 64 entries let
+ * interrupts run. A final flush ends every old writable translation before the
+ * ioctl returns the count, including entries of deleted slots.
  */
 static int32_t reset_rings(struct kvm_vm *vm)
 {
@@ -351,8 +352,13 @@ static int32_t clear_log(struct kvm_vm *vm, uintptr_t arg)
 
 int32_t kvm_dirty_ioctl(struct kvm_vm *vm, uint32_t request, uintptr_t arg)
 {
+    int32_t r;
+
     if (request == KVM_RESET_DIRTY_RINGS) {
-        return reset_rings(vm);
+        mutex_lock(&vm->slots_lock);
+        r = reset_rings(vm);
+        mutex_unlock(&vm->slots_lock);
+        return r;
     }
     switch (request) {
     case KVM_GET_DIRTY_LOG:

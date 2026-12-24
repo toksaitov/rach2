@@ -9,6 +9,8 @@
  * host-deps: tests/host/compat/mmap_lock_host.c tests/host/compat/fd_flat.c
  * host-deps: tests/host/compat/mutex_none.c
  * host-deps: tests/host/compat/i915_rpm_host.c
+ * host-deps: tests/host/compat/relax_none.c tests/host/compat/kirq_on.c
+ * host-deps: tests/host/compat/mm_hold_none.c
  */
 
 #include "i915_gem_model.c"
