@@ -4901,11 +4901,10 @@ static const struct debugfs_text_ops lockdep_inject_ops = {lockdep_inject_show,
  * (`writeback_init`) and khugepaged (`thp_init`), then register bkl/calls,
  * bkl/profile, bkl/long, bkl/tick, bkl/trace, cputime_test, the scheduler's
  * files (`sched_debugfs_init`), the lag device's block/lag
- * (`block_lag_ctl_init`), vfs/bind_trace, vfs/walk_gate
- * (`walk_gate_init`) and, with the checker, lockdep/inject in debugfs;
- * a failure there is logged. The vDSO's clock comes next (`vclock_start`),
- * and the processors take interrupts and work once all of it is made
- * (`smp_let_go`). */
+ * (`block_lag_ctl_init`), vfs/walk_gate (`walk_gate_init`) and, with the
+ * checker, lockdep/inject in debugfs; a failure there is logged. The vDSO's
+ * clock comes next (`vclock_start`), and the processors take interrupts and
+ * work once all of it is made (`smp_let_go`). */
 static void start_processors(void)
 {
     smp_start();
