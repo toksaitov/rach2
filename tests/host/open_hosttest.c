@@ -237,9 +237,9 @@ static long sys_mknodat(isr_params_t *params);
 static long sys_name_to_handle_at(isr_params_t *params);
 static long sys_open_by_handle_at(isr_params_t *params);
 static int32_t fd_stat_ids(struct fd_entry *copy, uint32_t *mnt_id, uint64_t *ino);
-static int32_t fs_socket_bind(const char *path, uint32_t mode, struct vfs_ref *ref, uint32_t *ino);
+static int32_t fs_socket_bind(const char *path, uint32_t mode, struct vfs_ref *ref, uint64_t *id);
 static void fs_socket_unbind(struct vfs_ref *ref);
-static int32_t fs_socket_lookup(const char *path, struct vfs_ref *ref, uint32_t *ino);
+static int32_t fs_socket_lookup(const char *path, struct vfs_ref *ref, uint64_t *id);
 static void fs_socket_release(struct vfs_ref *ref);
 static int32_t fs_read_at(fd_entry_t *e, void *buf, uint32_t count, uint64_t off);
 static int loop_attach(int index, const char *path, int writable);
@@ -351,31 +351,31 @@ static const struct vfs_ops root_ops = {.lookup = root_lookup};
 /* The operations of a stand-in type with none of its own: the kernel reads a
  * mount's type's table at every close for its flush, so no type has none. */
 static const struct vfs_ops model_type_ops;
-const struct vfs_type vfs_krffs_type = {"krffs", 0, &root_ops, 1, 0};
+const struct vfs_type vfs_krffs_type = {"krffs", 0, &root_ops, 0};
 /* A mounted KRFFS volume's type and the two FAT types, which the lock key
  * row names. */
-const struct vfs_type vfs_krffs_volume_type = {"krffs", 0, &model_type_ops, 1, 0};
-const struct vfs_type vfs_vfat_type = {"vfat", 0, &model_type_ops, 0, 0};
-const struct vfs_type vfs_exfat_type = {"exfat", 0, &model_type_ops, 0, 0};
+const struct vfs_type vfs_krffs_volume_type = {"krffs", 0, &model_type_ops, 0};
+const struct vfs_type vfs_vfat_type = {"vfat", 0, &model_type_ops, 0};
+const struct vfs_type vfs_exfat_type = {"exfat", 0, &model_type_ops, 0};
 /* ext2, the type whose files a shared mapping keeps pages of, for the race
  * row, unserialised as it is. */
-const struct vfs_type vfs_ext2_type = {"ext2", 0, &model_type_ops, 0, 0};
+const struct vfs_type vfs_ext2_type = {"ext2", 0, &model_type_ops, 0};
 /* tmpfs's type, which no mount of the rows has. */
-const struct vfs_type vfs_tmpfs_type = {"tmpfs", 0, &model_type_ops, 0, 0};
-const struct vfs_type vfs_devfs_type = {"devfs", 0, &model_type_ops, 0, 0};
+const struct vfs_type vfs_tmpfs_type = {"tmpfs", 0, &model_type_ops, 0};
+const struct vfs_type vfs_devfs_type = {"devfs", 0, &model_type_ops, 0};
 static const struct vfs_type mounted_type = {.ops = &model_type_ops};
 /* A mounted type whose uses are serialised under its namespace lock, as
  * KRFFS volumes and ext2 are, for the attribute rows. */
-static const struct vfs_type locked_type = {"locked", 0, &model_type_ops, 1, 0};
+static const struct vfs_type locked_type = {"locked", 0, &model_type_ops, 0};
 /* A serialised mounted type with the root's lookup, for the mkdir rows. */
-static const struct vfs_type mkdir_type = {"mkdir", 0, &root_ops, 1, 0};
+static const struct vfs_type mkdir_type = {"mkdir", 0, &root_ops, 0};
 /* A serialised mounted type that keeps a node only while it is open and
  * pins one for a holder that opens nothing, as a KRFFS volume does, for the
  * chdir row. */
 static int dir_pin(struct vfs_mount *mnt, void *at, void **token);
 static void dir_unpin(struct vfs_mount *mnt, void *token);
 static const struct vfs_ops pinning_ops = {.pin = dir_pin, .unpin = dir_unpin};
-static const struct vfs_type pinning_type = {"pinning", 0, &pinning_ops, 1, 0};
+static const struct vfs_type pinning_type = {"pinning", 0, &pinning_ops, 0};
 static struct vfs_mount mount;
 static struct vfs_mount cwd_proc = {.type = &vfs_procfs_type};
 static struct vpath proc_root = {.kind = VNODE_PROC_DIR};
@@ -450,7 +450,7 @@ static struct vfs_mount fl_mount;
  * operations entered on its mount that are not given back yet, the closes
  * of the device, and what runs while the device's open sleeps. */
 static const struct vfs_ops dev_vfs_ops = {0};
-static const struct vfs_type dev_type = {"devnode", 0, &dev_vfs_ops, 1, 0};
+static const struct vfs_type dev_type = {"devnode", 0, &dev_vfs_ops, 0};
 static struct vfs_mount dev_mount;
 static int dev_inode, dev_holds, dev_enters, dev_closes;
 static void (*in_dev_open)(void);
@@ -2778,7 +2778,7 @@ uint32_t sysfs_node_mode(int handle)
 const struct vfs_type vfs_procfs_type = {.name = "proc", .ops = &model_type_ops};
 const struct vfs_type vfs_mqueue_type = {.name = "mqueue", .ops = &model_type_ops};
 const struct file_ops mq_ops = {0};
-const struct vfs_type vfs_debugfs_type = {"debugfs", 0, &model_type_ops, 0, 1};
+const struct vfs_type vfs_debugfs_type = {"debugfs", 0, &model_type_ops, 1};
 
 /** Refuse the open before truncation can change the file. */
 int32_t debugfs_bind(void *node, fd_entry_t *e, int flags)
@@ -6124,7 +6124,7 @@ static const struct vfs_ops fl_ops = {.lookup = fl_lookup,
                                       .getattr = fl_getattr,
                                       .lock_node = fl_lock_node,
                                       .unlock_node = fl_unlock_node};
-static const struct vfs_type fl_type = {"flocked", 0, &fl_ops, 0, 0, 0, 1};
+static const struct vfs_type fl_type = {"flocked", 0, &fl_ops, 0, 0, 1};
 
 /** The rename lock of the model's mount: logged, never contended. */
 void sleep_lock_take(struct sleep_lock *l)

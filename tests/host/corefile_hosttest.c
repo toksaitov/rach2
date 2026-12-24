@@ -183,9 +183,9 @@ static long sys_mknodat(isr_params_t *params);
 static long sys_name_to_handle_at(isr_params_t *params);
 static long sys_open_by_handle_at(isr_params_t *params);
 static int32_t fd_stat_ids(struct fd_entry *copy, uint32_t *mnt_id, uint64_t *ino);
-static int32_t fs_socket_bind(const char *path, uint32_t mode, struct vfs_ref *ref, uint32_t *ino);
+static int32_t fs_socket_bind(const char *path, uint32_t mode, struct vfs_ref *ref, uint64_t *id);
 static void fs_socket_unbind(struct vfs_ref *ref);
-static int32_t fs_socket_lookup(const char *path, struct vfs_ref *ref, uint32_t *ino);
+static int32_t fs_socket_lookup(const char *path, struct vfs_ref *ref, uint64_t *id);
 static int32_t fs_read_at(fd_entry_t *e, void *buf, uint32_t count, uint64_t off);
 #include "syscall_fs.c"
 #include "fs_caps_first.h"
@@ -239,7 +239,7 @@ static int failures;
 /* The model mounted type: its working directory, the file "core" once the
  * open has made it, and the file's bytes. */
 static const struct vfs_ops model_ops;
-static const struct vfs_type model_type = {"model", 0, &model_ops, 0, 0};
+static const struct vfs_type model_type = {"model", 0, &model_ops, 0};
 static struct vfs_mount mount;
 static int cwd_node, core_node;
 static int core_made, opens, releases, ns_depth;
@@ -451,12 +451,12 @@ struct vfs_mount *vfs_root_mount(void)
 }
 
 /* KRFFS's type, which no mount of the model has. */
-const struct vfs_type vfs_krffs_type = {"krffs", 0, &model_ops, 1, 0};
+const struct vfs_type vfs_krffs_type = {"krffs", 0, &model_ops, 0};
 /* The other types whose locks are found by node (`mnt_locks_by_node`),
  * which no mount of the model has either. */
-const struct vfs_type vfs_krffs_volume_type = {"krffs", 0, 0, 1, 0};
-const struct vfs_type vfs_vfat_type = {"vfat", 0, 0, 0, 0};
-const struct vfs_type vfs_exfat_type = {"exfat", 0, 0, 0, 0};
+const struct vfs_type vfs_krffs_volume_type = {"krffs", 0, 0, 0};
+const struct vfs_type vfs_vfat_type = {"vfat", 0, 0, 0};
+const struct vfs_type vfs_exfat_type = {"exfat", 0, 0, 0};
 
 /** Resolve "core" in the working directory: the directory, with "core" in
  * `leaf`, for a walk to the parent, and the file once the open has made it,
@@ -2735,7 +2735,7 @@ int32_t nsfs_open(struct ns_common *c, uint32_t oflag)
     return -ENOENT;
 }
 const struct file_ops mq_ops = {0};
-const struct vfs_type vfs_debugfs_type = {"debugfs", 0, 0, 0, 1};
+const struct vfs_type vfs_debugfs_type = {"debugfs", 0, 0, 1};
 
 /** Fail the row: no row opens a file of debugfs. */
 int32_t debugfs_bind(void *node, fd_entry_t *e, int flags)
