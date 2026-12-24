@@ -1,4 +1,4 @@
-.Dd November 14, 2026
+.Dd December 24, 2026
 .Dt LOCKUP 7
 .Os
 .Sh NAME
@@ -35,8 +35,6 @@ seconds, which checks the processor itself; the boot logs
 Without one, each processor checks the next, the buddy check, and the
 boot logs
 .Ql watchdog: hard lockup: buddy check of the next processor .
-A processor that waits for the kernel's big lock is not reported for its
-wait; the holder is.
 .It hung task
 A thread in uninterruptible sleep, the state D of
 .Xr ps 1 ,
