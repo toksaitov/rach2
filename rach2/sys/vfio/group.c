@@ -491,6 +491,8 @@ int vfio_bind(struct vfio_device *d)
 
 int vfio_unbind(struct vfio_device *d)
 {
+    int driver, drvlink;
+
     if (!d->bound) {
         return -ENODEV;
     }
@@ -499,14 +501,17 @@ int vfio_unbind(struct vfio_device *d)
     }
     pci_unclaim(d->pci.bus, devfn_of(&d->pci), VFIO_DRIVER);
     d->bound = 0;
-    if (d->sys_driver > 0) {
-        sysfs_remove(d->sys_driver);
-    }
-    if (d->sys_drvlink > 0) {
-        sysfs_remove(d->sys_drvlink);
-    }
+    /* Taken out first: a removal may sleep, and a bind then makes new ones. */
+    driver = d->sys_driver;
+    drvlink = d->sys_drvlink;
     d->sys_driver = 0;
     d->sys_drvlink = 0;
+    if (driver > 0) {
+        sysfs_remove(driver);
+    }
+    if (drvlink > 0) {
+        sysfs_remove(drvlink);
+    }
     klog(KLOG_INFO, "vfio", "unbind: %s", d->name);
     return 0;
 }
