@@ -845,7 +845,6 @@ static void acls_give(const struct tree *t)
     int x;
 
     em->journal = 0;
-    mnt.sb_posixacl = 1;
     for (x = ROOT; x <= BIG; x++) {
         struct ext2_node *n = node_of(t, x);
         int rc;

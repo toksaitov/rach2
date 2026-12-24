@@ -6,9 +6,6 @@
 #define ACL_A "system.posix_acl_access"
 #define ACL_D "system.posix_acl_default"
 
-/* The directories and umask of the rows' process, which creates files. */
-static struct fs_struct acl_fs;
-
 /** Start an ACL of the xattr form, version 2, in `v`; its length. */
 static uint32_t acl_head(unsigned char *v)
 {
@@ -286,14 +283,13 @@ static void acl_rows(void)
     check(mount_rw() == 0, "the ACL volume mounts");
     if (!mnt.root)
         return;
-    mnt.sb_posixacl = 1;
-    acl_fs.umask = 022;
-    proc_a.fs = &acl_fs;
+    check(mnt.sb_posixacl, "a mount has ACLs");
+    rows_fs.umask = 022;
     acl_access_rows();
     acl_inherit_rows();
     acl_refusal_rows();
     acl_as(0, 0);
-    proc_a.fs = 0;
+    rows_fs.umask = 0;
     check(unmount_rw() == 0 && e2fsck_clean(img), "e2fsck finds the volume with ACLs clean");
     check(acl_debugfs_reads(img, "/dir/inherit.txt", v, len),
           "e2fsprogs reads an inherited ACL as the driver gave it");
@@ -314,7 +310,6 @@ static void acl_rows(void)
     check(mount_rw() == 0, "the volume mounts again");
     if (!mnt.root)
         return;
-    mnt.sb_posixacl = 1;
     n = walk("/many/file1.txt", &rc);
     check(n && acl_reads(n, ACL_A, v, len), "the driver reads e2fsprogs' ACL as it was given");
     if (n)

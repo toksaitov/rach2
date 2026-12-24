@@ -123,9 +123,11 @@ static void (*service_pause)(void);
  * reads. */
 static struct tgroup group_a, group_b;
 static struct cred proc_a_cred, proc_b_cred;
-process_t proc_a = {.tg = &group_a, .cred = &proc_a_cred};
+/* The umask that a creation takes, 0 but in the rows of ACLs. */
+static struct fs_struct rows_fs;
+process_t proc_a = {.tg = &group_a, .cred = &proc_a_cred, .fs = &rows_fs};
 /* The second process of a row in which two threads take turns. */
-static process_t proc_b = {.pid = 2, .tg = &group_b, .cred = &proc_b_cred};
+static process_t proc_b = {.pid = 2, .tg = &group_b, .cred = &proc_b_cred, .fs = &rows_fs};
 struct percpu cpu_table[NR_CPUS] = {{.current = &proc_a}};
 /* The one thread, which the descriptor table's growth walks. */
 process_t *proc_list = &proc_a;
