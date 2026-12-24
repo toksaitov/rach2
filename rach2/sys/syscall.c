@@ -4152,15 +4152,13 @@ static void syscall_call_end(process_t *p)
  */
 static int syscall_refused_wait(process_t *p, long ret)
 {
-    int relock, again;
+    int again;
 
     if (ret != -ENOMEM || !p->call_refused || signal_kill_pending()) {
         return 0;
     }
     syscall_call_end(p);
-    relock = syscall_relock();
     again = mem_call_wait();
-    syscall_relock_end(relock);
     p->restart_kind = RESTART_SYS;
     p->restart_due = 0;
     return again;
