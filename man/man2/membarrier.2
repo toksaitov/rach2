@@ -77,14 +77,12 @@ clears them.
 A private barrier of a process with one thread, or on a machine with one
 processor started, returns at once, but for the sync-core one.
 .Pp
-The caller's processor holds the big kernel lock through the call, so no
-processor switches threads meanwhile; each other processor the command
-names is sent an interprocessor interrupt and answers it with a locked
-exchange, a full barrier, after an
+Each other processor the command names is sent an interprocessor interrupt
+and answers it with a locked exchange, a full barrier, after an
 .Ic iret
 to the next instruction for the sync-core command.
-A processor in the kernel or idle runs no thread of a process and passes a
-barrier when it next takes the lock.
+A processor that switches threads meanwhile, or that is idle, passes a
+barrier in the switch, before the thread it goes to runs.
 .Ss System call interface
 The call is number 375 on i386 and 324 on x86-64, and 375 for an i386
 program on the x86-64 kernel
