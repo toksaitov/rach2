@@ -8,6 +8,8 @@
 # fusering.c are, that of the kernel; WORDS, CPUS and LIMIT set the kernel's line, the
 # processors and the seconds a guest may take, DEVICES more of QEMU's words, and
 # BESIDE a program of Python that runs beside each guest with its QMP socket.
+# SHARES=N gives each guest N directories by VIRTIOFSD, a virtiofsd, under the
+# tags share0 and on, at 00:10.0 and on, whose `file` holds the tag.
 S=$(cd "$(dirname "$0")" && pwd)
 W=${W:-/tmp/last-reads}
 P=${PROGS:-$S}
@@ -45,14 +47,24 @@ run() {
     rm -f "$o.disk" && truncate -s 64M "$o.disk" && "$MKE2FS" -q -t ext2 -b 4096 -F "$o.disk"
     qmp=
     [ -z "$BESIDE" ] || { qmp="-qmp unix:$o.qmp,server=on,wait=off"; python3 -I "$BESIDE" "$o.qmp" & }
+    shares='' n=0
+    while [ "$n" -lt "${SHARES:-0}" ]; do
+        mkdir -p "$o.d$n" && echo "share$n" > "$o.d$n/file" && rm -f "$o.s$n"
+        "$VIRTIOFSD" --shared-dir "$o.d$n" --socket-path "$o.s$n" --sandbox none --cache auto --log-level error \
+            > "$o.v$n" 2>&1 &
+        until [ -S "$o.s$n" ]; do kill -0 $! 2> /dev/null || return 1; done
+        shares="$shares -chardev socket,id=s$n,path=$o.s$n -device vhost-user-fs-pci,chardev=s$n,tag=share$n,addr=0x1$n"
+        n=$((n + 1))
+    done
+    [ -z "$shares" ] || shares="-object memory-backend-memfd,id=mem,size=${MEM:-512}M,share=on -machine memory-backend=mem $shares"
     # shellcheck disable=SC2086
     timeout "${LIMIT:-80}" $q -nodefaults -accel kvm -cpu max -smp "${CPUS:-4}" -m "${MEM:-512}" \
         -kernel "$W/k/$tag$k" -append "$WORDS" -initrd "$W/r/$prog-$bits.root" \
-        -drive "file=$o.disk,format=raw,if=virtio,cache=unsafe" $DEVICES $qmp \
+        -drive "file=$o.disk,format=raw,if=virtio,cache=unsafe" $DEVICES $shares $qmp \
         -vga none -display none -serial "file:$o.log" -no-reboot < /dev/null > "$o.qemu" 2>&1 ||
         echo "guest: $prog on $tag, $1: qemu ended $?"
     tr -d '\r' < "$o.log" | grep -aE "^($prog|site|row|races)|panic:|lockdep:|BUG" > "$o"
-    rm -f "$o.disk" "$o.qmp"
+    rm -rf "$o.disk" "$o.qmp" "$o".d[0-9] "$o".s[0-9]*
 }
 
 compile 64 & a=$!
