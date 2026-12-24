@@ -35,6 +35,15 @@
  * the probe are links to lstat, to fstat through O_PATH and O_NOFOLLOW, and
  * ENOENT to readlink and to stat.
  *
+ * A directory open below a bind mount finds its names, and is entered by
+ * fchdir, once a directory above the bind's source has another name, by a
+ * rename or by an exchange, and mountinfo then gives the bind's root by that
+ * name. getcwd, /proc/self/cwd and the link of a descriptor on the working
+ * directory give its new path after a rename above it, of a directory or of
+ * one with a mount below it. Below a mount unmounted with MNT_DETACH, and
+ * outside the caller's root, getcwd(2) puts "(unreachable)" before the path,
+ * which the C library answers with ENOENT, and the links give the path alone.
+ *
  * Prints "PROCLINKMUSL OK" on success and "PROCLINKMUSL FAIL (detail)"
  * otherwise. Uids 1000 and 1001 are the NEW of each when a native run gives
  * `ids=OLD:NEW,...` (tests/native/Readme.md).
@@ -49,8 +58,10 @@
  * `pipe-notdir`, `closed-enoent`, `dev-through`, `cwd-root-other`,
  * `cwd-root-self`, `fd-other-root`, `fd-other-same-uid`, `fd-other-eacces`,
  * `fd-dir-owner`, `fd-dir-eacces`, `fd-dir-ended`, `long-link`,
- * `long-removal`, `thread-self`, `self-inodes`, `self-other-ns` and
- * `cleanup`. The first
+ * `long-removal`, `thread-self`, `self-inodes`, `self-other-ns`,
+ * `bind-above-renamed`, `bind-above-swapped`, `bind-root-shown`,
+ * `cwd-above-renamed`, `cwd-mount-moved`, `cwd-unmounted`,
+ * `cwd-outside-root` and `cleanup`. The first
  * failure fails its assertion and leaves the rest not run.
  */
 
@@ -214,15 +225,23 @@ static int through(int d)
     return 0;
 }
 
+/** Whether the link `path`, from the directory `dir` unless it is absolute,
+ * reads `want`. */
+static int reads(int dir, const char *path, const char *want)
+{
+    char target[256];
+    ssize_t n = readlinkat(dir, path, target, sizeof(target));
+
+    return n == (ssize_t)strlen(want) && memcmp(target, want, (size_t)n) == 0;
+}
+
 /** Whether the /proc link of the descriptor `fd` reads `want`. */
 static int link_is(int fd, const char *want)
 {
-    char a[96], target[256];
-    ssize_t n;
+    char a[96];
 
     snprintf(a, sizeof(a), "/proc/self/fd/%d", fd);
-    n = readlink(a, target, sizeof(target));
-    return n == (ssize_t)strlen(want) && memcmp(target, want, (size_t)n) == 0;
+    return reads(AT_FDCWD, a, want);
 }
 
 /**
@@ -956,6 +975,175 @@ static int self_other_ns(void)
     return 0;
 }
 
+/** Whether /proc/self/mountinfo gives the mount on `point` the root `root`
+ * within its file system. */
+static int shown_root(const char *point, const char *root)
+{
+    char line[512], top[128], on[128];
+    FILE *f = fopen("/proc/self/mountinfo", "r");
+    int found = 0;
+
+    if (f == NULL) {
+        return 0;
+    }
+    while (!found && fgets(line, sizeof(line), f) != NULL) {
+        found = sscanf(line, "%*d %*d %*s %127s %127s", top, on) == 2 && strcmp(on, point) == 0 &&
+                strcmp(top, root) == 0;
+    }
+    fclose(f);
+    return found;
+}
+
+/** Whether the directory TOP/u/d, open as `d`, finds its name `e` and is
+ * entered by fchdir as TOP/u/d. The working directory is / after it. */
+static int below_bind(int d)
+{
+    int e = openat(d, "e", O_RDONLY | O_DIRECTORY);
+    int ok = e >= 0 && fchdir(d) == 0 && is_dir("e") && cwd_is(TOP "/u/d");
+
+    if (e >= 0) {
+        close(e);
+    }
+    return chdir("/") == 0 && ok;
+}
+
+/**
+ * Check a bind of the directory TOP/m/n on TOP/u and one of the file TOP/m/f
+ * on TOP/g while TOP/m takes the name TOP/m2 and then changes names with
+ * TOP/x, which has an `n` of its own: the directory open below the first bind
+ * is reached as before each time, and mountinfo gives both binds their roots
+ * by the names they have now. Returns 0, or 1 after printing the failure.
+ */
+static int bind_renamed(void)
+{
+    int d;
+
+    if (mkdir(TOP "/m", 0755) != 0 || mkdir(TOP "/m/n", 0755) != 0 ||
+        mkdir(TOP "/m/n/d", 0755) != 0 || mkdir(TOP "/m/n/d/e", 0755) != 0 ||
+        mkdir(TOP "/x", 0755) != 0 || mkdir(TOP "/x/n", 0755) != 0 || mkdir(TOP "/u", 0755) != 0 ||
+        !put(TOP "/m/f", "bound") || !put(TOP "/g", "") ||
+        mount(TOP "/m/n", TOP "/u", NULL, MS_BIND, NULL) != 0 ||
+        mount(TOP "/m/f", TOP "/g", NULL, MS_BIND, NULL) != 0 ||
+        (d = open(TOP "/u/d", O_PATH | O_DIRECTORY)) < 0) {
+        return fail("the binds");
+    }
+    if (rename(TOP "/m", TOP "/m2") != 0 || !below_bind(d) || !is_dir(TOP "/u/d/e")) {
+        return fail("a directory of a bind after a rename above the bind's source");
+    }
+    report_held();
+    if (syscall(SYS_renameat2, AT_FDCWD, TOP "/m2", AT_FDCWD, TOP "/x", 2 /* RENAME_EXCHANGE */) !=
+            0 ||
+        !below_bind(d) || !is_dir(TOP "/u/d/e")) {
+        return fail("a directory of a bind after an exchange above the bind's source");
+    }
+    report_held();
+    if (!shown_root(TOP "/u", "/x/n") || !shown_root(TOP "/g", "/x/f") ||
+        !holds(TOP "/g", "bound")) {
+        return fail("the root of a bind in mountinfo");
+    }
+    close(d);
+    if (umount2(TOP "/u", 0) != 0 || umount2(TOP "/g", 0) != 0) {
+        return fail("the unmount of the binds");
+    }
+    report_held();
+    return 0;
+}
+
+/** Whether getcwd, /proc/self/cwd and the link of `fd`, a descriptor on the
+ * working directory, all give `want`. */
+static int cwd_said(int fd, const char *want)
+{
+    return cwd_is(want) && reads(AT_FDCWD, "/proc/self/cwd", want) && link_is(fd, want);
+}
+
+/** Whether getcwd(2) gives "(unreachable)" and `want`, and the C library's
+ * getcwd ENOENT. */
+static int cwd_unreachable(const char *want)
+{
+    char raw[128], path[128];
+    long n = syscall(SYS_getcwd, raw, sizeof(raw));
+
+    snprintf(path, sizeof(path), "(unreachable)%s", want);
+    if (n != (long)strlen(path) + 1 || strcmp(raw, path) != 0) {
+        return 0;
+    }
+    return getcwd(raw, sizeof(raw)) == NULL && errno == ENOENT;
+}
+
+/**
+ * Check the path of the working directory after a rename of a directory above
+ * it, after one of a directory above the mount it is in, and once that mount
+ * is unmounted with MNT_DETACH, below the mount's root and at it: the tops of
+ * a tree that no mount table has, as Linux's getcwd and d_path give them
+ * (fs/d_path.c). Returns 0, or 1 after printing the failure.
+ */
+static int cwd_renamed(void)
+{
+    int fd;
+
+    if (mkdir(TOP "/a", 0755) != 0 || mkdir(TOP "/a/b", 0755) != 0 ||
+        mkdir(TOP "/a/b/c", 0755) != 0 || chdir(TOP "/a/b/c") != 0 ||
+        (fd = open(".", O_RDONLY | O_DIRECTORY)) < 0 || !cwd_said(fd, TOP "/a/b/c")) {
+        return fail("the working directory");
+    }
+    if (rename(TOP "/a", TOP "/a2") != 0 || !cwd_said(fd, TOP "/a2/b/c")) {
+        return fail("the working directory's path after a rename above it");
+    }
+    close(fd);
+    report_held();
+    if (mount("none", TOP "/a2/b/c", "tmpfs", 0, NULL) != 0 || mkdir(TOP "/a2/b/c/d", 0755) != 0 ||
+        chdir(TOP "/a2/b/c/d") != 0 || (fd = open(".", O_RDONLY | O_DIRECTORY)) < 0) {
+        return fail("the working directory in a mount");
+    }
+    if (rename(TOP "/a2", TOP "/a3") != 0 || !cwd_said(fd, TOP "/a3/b/c/d")) {
+        return fail("the working directory's path after a rename above its mount");
+    }
+    report_held();
+    if (umount2(TOP "/a3/b/c", MNT_DETACH) != 0 || !cwd_unreachable("/d") ||
+        !reads(AT_FDCWD, "/proc/self/cwd", "/d") || !link_is(fd, "/d") || chdir("..") != 0 ||
+        !cwd_unreachable("/") || !reads(AT_FDCWD, "/proc/self/cwd", "/")) {
+        return fail("the working directory's path in an unmounted tree");
+    }
+    close(fd);
+    if (chdir("/") != 0) {
+        return fail("the way back to the root");
+    }
+    report_held();
+    return 0;
+}
+
+/** Check in a child the path of a working directory outside the root that
+ * chroot gave it, entered through a descriptor opened before: the path from
+ * the root above it, marked by getcwd(2) and plain in the link. Returns 0, or
+ * 1 after printing the failure. */
+static int cwd_outside(void)
+{
+    pid_t pid;
+    int self, out, st;
+
+    if (mkdir(TOP "/r", 0755) != 0) {
+        return fail("the root of a child");
+    }
+    pid = fork();
+    if (pid == 0) {
+        self = open("/proc/self", O_RDONLY | O_DIRECTORY);
+        out = open(TOP "/a3", O_RDONLY | O_DIRECTORY);
+        if (self < 0 || out < 0 || chroot(TOP "/r") != 0 || fchdir(out) != 0) {
+            _exit(2);
+        }
+        if (!cwd_unreachable(TOP "/a3")) {
+            _exit(3);
+        }
+        _exit(reads(self, "cwd", TOP "/a3") ? 0 : 4);
+    }
+    st = pid < 0 ? -1 : child_status(pid);
+    if (st != 0) {
+        return fail_step("the working directory's path outside the root", st);
+    }
+    report_held();
+    return 0;
+}
+
 /** Begin the report and plan its assertions, in the order they are
  * checked. */
 static void plan(void)
@@ -994,6 +1182,13 @@ static void plan(void)
                                       "thread-self",
                                       "self-inodes",
                                       "self-other-ns",
+                                      "bind-above-renamed",
+                                      "bind-above-swapped",
+                                      "bind-root-shown",
+                                      "cwd-above-renamed",
+                                      "cwd-mount-moved",
+                                      "cwd-unmounted",
+                                      "cwd-outside-root",
                                       "cleanup"};
     unsigned i;
 
@@ -1035,7 +1230,8 @@ int main(int argc, char **argv)
         return fail("the directory");
     }
     bad = through(d) || renamed(d) || removed() || not_dirs() || cwd_root() || other_process() ||
-          fd_dir_search() || long_paths() || thread_self() || self_inodes() || self_other_ns();
+          fd_dir_search() || long_paths() || thread_self() || self_inodes() || self_other_ns() ||
+          bind_renamed() || cwd_renamed() || cwd_outside();
     close(d);
     if (umount2(TOP, 0) != 0 || rmdir(TOP) != 0) {
         return fail("the tmpfs's removal");

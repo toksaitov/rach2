@@ -7697,7 +7697,7 @@
     },
     {
       "case_id": "guest.default.proclinkmusl",
-      "behavior": "The links of /proc/self/fd, /dev/fd and /proc/PID name open files and directories by what they are, reach them after a rename or a removal, and refuse what Linux refuses.",
+      "behavior": "The links of /proc/self/fd, /dev/fd and /proc/PID name open files and directories by what they are, reach them after a rename or a removal, and refuse what Linux refuses; names below a bind and the path of the working directory follow a rename above them.",
       "units": ["default", "musl/proclinkmusl"],
       "domain": "guest",
       "architectures": ["i686", "x86_64"],
@@ -7739,6 +7739,13 @@
         {"assertion_id": "thread-self", "checks": "In the main thread and in a second one, readlink of /proc/thread-self gives PID/task/TID of the caller, lstat a link whose inode is not /proc's, stat the directory /proc/self/task/TID, and its stat file begins with the thread's ID, as Linux's fs/proc/thread_self.c gives the link.", "source": "program"},
         {"assertion_id": "self-inodes", "checks": "/proc lists self and thread-self as DT_LNK with the inode lstat gives each, two numbers distinct from each other and from /proc's.", "source": "program"},
         {"assertion_id": "self-other-ns", "checks": "In a proc mount that a child's new PID namespace makes in the shared mount namespace, self and thread-self lstat as links with /proc's inodes for them, open with O_PATH and O_NOFOLLOW and fstat as the same links, and give ENOENT to readlink, to readlinkat of the descriptor and to stat, as Linux's fs/proc/self.c and thread_self.c make the link with the mount and need a caller the namespace sees only for its text.", "source": "program"},
+        {"assertion_id": "bind-above-renamed", "checks": "A directory opened with O_PATH below a bind mount finds its names by openat and is entered by fchdir after a directory above the bind's source was renamed, and the bind's own path still reaches them.", "source": "program"},
+        {"assertion_id": "bind-above-swapped", "checks": "It does so too after that directory and another with a directory of the source's name changed names with RENAME_EXCHANGE.", "source": "program"},
+        {"assertion_id": "bind-root-shown", "checks": "mountinfo gives the root of the bind, and of one of a file, by the name the directory above them has now.", "source": "program"},
+        {"assertion_id": "cwd-above-renamed", "checks": "After a rename of a directory above the working directory, getcwd, /proc/self/cwd and the link of a descriptor on it give its new path.", "source": "program"},
+        {"assertion_id": "cwd-mount-moved", "checks": "They do so too when the working directory is in a mount below the renamed directory.", "source": "program"},
+        {"assertion_id": "cwd-unmounted", "checks": "Once that mount is unmounted with MNT_DETACH, getcwd(2) gives `(unreachable)` and the path within the mount, the C library's getcwd ENOENT, and the links the path alone, below the mount's root and at it, as Linux's fs/d_path.c does.", "source": "program"},
+        {"assertion_id": "cwd-outside-root", "checks": "A child that goes outside the root chroot gave it, by fchdir to a descriptor opened before, gets `(unreachable)` and the path from the root above from getcwd(2), and that path alone from its cwd link.", "source": "program"},
         {"assertion_id": "cleanup", "checks": "The directory and the tmpfs are removed.", "source": "program"}
       ],
       "branches": [],
