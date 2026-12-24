@@ -52,8 +52,10 @@
 static long me;
 static unsigned next = 1;
 /* The syncs that the process of `syncs` has made, in memory it shares, or NULL
- * when nobody counts them. */
+ * when nobody counts them; and the file it changes before each one counted,
+ * since a sync with nothing to write commits nothing. */
 static volatile long *beats;
+#define BEAT VOLUME "/p0/a.1.b"
 
 /** Become process `p` of a load, with the directory /pP for its files. */
 static void begin(long p)
@@ -137,9 +139,12 @@ static void keep(unsigned id, int fd)
 static pid_t syncs(void)
 {
     pid_t pid = fork();
+    mode_t mode = 0600;
 
     require(pid >= 0, "fork");
     while (pid == 0) {
+        if (beats != NULL)
+            require(chmod(BEAT, mode ^= 0060) == 0, BEAT);
         sync();
         if (beats != NULL)
             ++*beats;
@@ -736,6 +741,7 @@ static void locks_load(void)
     other = open(SECOND, O_CREAT | O_EXCL | O_RDWR, 0644);
     require(other >= 0 && mkdir(DIR, 0755) == 0, "make the files");
     put(other, 1, 1, 0, CHUNK * 2);
+    require(close(open(BEAT, O_CREAT | O_EXCL | O_WRONLY, 0600)) == 0, BEAT);
     beats = mmap(NULL, sizeof(*beats), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     require(beats != MAP_FAILED, "memory to share");
     for (op = 0; op < (int)(sizeof(WAY) / sizeof(WAY[0])); op++) {

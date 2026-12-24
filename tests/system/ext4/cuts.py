@@ -176,15 +176,17 @@ class Run(replay.Run):
         kept do not have alike. A block of a file is none of them: QEMU reads
         the guest's page once for each, and a truncation may clear the page's
         end in between. The journal's blocks, and what it holds, are copies
-        that nobody changes."""
+        that nobody changes, but for a block that the last transaction with a
+        word on it revoked, which is free or a file's."""
         bs = self.vol.bsize
+        held = {b for b, versions in self.history.versions.items() if versions[-1][1] is not None}
         whole = replay.Image(self, os.path.join(self.work, "whole.img"))
         try:
             whole.advance(len(self.entries))
             with open(os.path.join(self.work, "disk.img"), "rb") as f:
                 return [b for b in range(self.vol.blocks)
                         if f.read(bs) != whole.map[b * bs:(b + 1) * bs] and
-                        (b in self.history.versions or b in self.history.slot_of)]
+                        (b in held or b in self.history.slot_of)]
         finally:
             whole.close()
 
