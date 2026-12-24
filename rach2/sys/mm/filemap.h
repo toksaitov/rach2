@@ -240,9 +240,8 @@ int32_t filemap_read_resident(const struct open_file *ofd, uint64_t off, char __
  * (`shmem_truncate`), and clear their dirty bits; the pages that the mappings
  * of a file with no record hold past it, such as one of the RAM root, are
  * taken out of them too, private copies among them. The caller holds the
- * file's lock, under which a fault looks for a page, so that none brings one
- * in again; on a type without one, FAT32 or exFAT, it holds the big lock,
- * which their faults take. */
+ * file's lock, or on a type without one the mount's namespace lock, under
+ * which a fault looks for a page, so that none brings one in again. */
 void filemap_file_truncated(const struct vfs_mount *mnt, uint64_t ino, uint64_t size);
 
 /** For fsync of the file `ofd` is open on, write the file's dirty pages
@@ -313,7 +312,7 @@ int filemap_msync(struct vm_file *f, int flush);
  * for the name, and its device and inode those of a file of the mount
  * `vfs_memfd_mount` has, with an inode number of its own (`tmpfs_new_ino`),
  * as Linux's are of the shmem file shmem_zero_setup makes on shm_mnt. NULL
- * when the heap has no room. It needs no big lock.
+ * when the heap has no room.
  */
 struct vm_file *filemap_anon_shared(void);
 
@@ -324,7 +323,7 @@ struct vm_file *filemap_anon_shared(void);
  * as it would after a first touch. For a file in memory the walk goes by the
  * file's own list of address spaces (`paging_cut_spaces`), and for a disk
  * file by every process (`paging_zap_where`). The caller has set the size,
- * past which no fault finds a page. It needs no big lock. Sleeps.
+ * past which no fault finds a page. Sleeps.
  */
 void filemap_shmem_cut(struct shmem *sh, uint32_t first);
 

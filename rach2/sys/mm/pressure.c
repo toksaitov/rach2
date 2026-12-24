@@ -1319,7 +1319,6 @@ uint32_t mem_reclaim_in(const struct mem_target *t, uint32_t want)
     uint32_t got = 0, ask, freed, flags;
     uint32_t budget[2] = {GROUP_PASSES * KSWAPD_SCAN, GROUP_PASSES * KSWAPD_SCAN};
     unsigned long pflags;
-    int depth;
 
     if (!current_proc || want == 0) {
         return 0;
@@ -1327,7 +1326,6 @@ uint32_t mem_reclaim_in(const struct mem_target *t, uint32_t want)
     psi_memstall_limit_enter(&pflags);
     current_proc->reclaiming++;
     current_proc->reclaim_for = t;
-    depth = bkl_pause();
     while (got < want && (budget[0] != 0 || budget[1] != 0)) {
         ask = want - got < RECLAIM_BATCH ? want - got : RECLAIM_BATCH;
         freed = budget[0] != 0 ? group_scan(0, ask, &budget[0]) : 0;
@@ -1340,7 +1338,6 @@ uint32_t mem_reclaim_in(const struct mem_target *t, uint32_t want)
     }
     current_proc->reclaim_for = NULL;
     current_proc->reclaiming--;
-    bkl_resume(depth);
     flags = spin_lock_irqsave(&counts_lock);
     reclaimed_frames += got;
     spin_unlock_irqrestore(&counts_lock, flags);
@@ -1423,9 +1420,7 @@ static void batch_count(int is_kswapd, uint32_t freed, uint64_t scanned)
  * The calling process is marked as reclaiming meanwhile, so that the
  * requests a writeback needs come from the reserve even when the caller
  * itself may not take from it: the writeback is what the reserve is kept
- * for. Any number of threads reclaim at once, each source under its own locks,
- * and none under the big lock, which a caller that has it lets go meanwhile
- * where it could sleep (`bkl_pause`).
+ * for. Any number of threads reclaim at once, each source under its own locks.
  */
 static uint32_t reclaim_to(size_t target, uint32_t most, uint32_t scan, int give_way)
 {
@@ -1435,11 +1430,10 @@ static uint32_t reclaim_to(size_t target, uint32_t most, uint32_t scan, int give
     unsigned long pflags;
     struct reclaim_depth depth;
     struct reclaim_ask ask;
-    int deep = 0, held;
+    int deep = 0;
     uint64_t start;
 
     psi_memstall_enter(&pflags);
-    held = bkl_pause();
     if (current_proc) {
         current_proc->reclaiming++;
     }
@@ -1492,7 +1486,6 @@ static uint32_t reclaim_to(size_t target, uint32_t most, uint32_t scan, int give
     if (got) {
         reclaim_log(got, ask.written, before);
     }
-    bkl_resume(held);
     psi_memstall_leave(&pflags);
     return got;
 }
@@ -1510,8 +1503,8 @@ static int throttle_done(void *arg)
  * Wait up to `ticks` for kswapd's next productive batch, as Linux's
  * reclaim_throttle, stalled on memory meanwhile. Not in a kernel thread,
  * which kswapd may need, nor with interrupts off, where the caller only
- * gives way. A refused allocation waits even above min. The wait lets
- * the big lock go; a fatal signal ends it.
+ * gives way. A refused allocation waits even above min. A fatal signal ends
+ * the wait.
  */
 static void reclaim_throttle(uint32_t ticks, int refused)
 {
@@ -1722,8 +1715,7 @@ static int kswapd_due(void *arg)
  * kswapd0: sleep until woken, then give frames back up to the high
  * watermark, RECLAIM_BATCH at a time with way given between, as
  * Linux's kswapd balances a node from the low watermark up to the high one
- * (balance_pgdat, mm/vmscan.c), without the big lock. The thread is marked
- * inside a call, as the
+ * (balance_pgdat, mm/vmscan.c). The thread is marked inside a call, as the
  * writeback flusher is, so that the writes reclaim starts may sleep. Each
  * productive batch wakes the throttled allocators.
  */

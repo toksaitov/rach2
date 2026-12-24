@@ -239,8 +239,7 @@ struct vm_spaces;
  * too, so the child faults in zero pages of its own, and so are the regions
  * of files with no page of the process's own, whose pages the child faults
  * in from the file. The caller has called `mm_note_anon` for the whole
- * space, and holds its regions' lock to write, which it took with the big
- * lock held; the walk lets the big lock go and takes it back at its end.
+ * space, and holds its regions' lock to write.
  * Returns 0, or -1 when a page table of the child cannot be had.
  */
 int paging_fork_copy(struct mm *from, page_dir_t *child);
@@ -515,10 +514,9 @@ int paging_collapse(struct mm *mm, uintptr_t start, int how);
  * frame with its last. A page never backed is passed, and a batch with no page
  * present costs no flush. A NULL `mm`, or one without a directory, changes
  * nothing. munmap, madvise and a brk that shrinks the heap call it, with the
- * space's regions' lock held to write or the space no thread's, and without the
- * big lock: it flushes and frees each batch of 8 MiB of entries and gives way
- * before the next, or does the whole range as one batch for a caller that holds
- * the big lock. Each page leaves the resident count of its kind, which its
+ * space's regions' lock held to write or the space no thread's: it flushes and
+ * frees each batch of 8 MiB of entries and gives way before the next. Each
+ * page leaves the resident count of its kind, which its
  * region gives it: a live region of `mm`, or one that `vm_detach` took out and
  * `vm_release_detached` has not yet let go.
  */
@@ -905,8 +903,7 @@ uint64_t paging_user_ram_frames(struct mm *mm, uintptr_t va, uint64_t n, uintptr
  * uncounted: 0 when the kinds agree, the total is their sum and no entry
  * maps a page outside every region, else -1, with the figures logged. Run
  * between changes, never midway through one, with the regions' lock held
- * to write; takes the big lock when the caller does not hold it, as an
- * unmap does.
+ * to write.
  */
 int paging_rss_check(struct mm *mm);
 #endif
