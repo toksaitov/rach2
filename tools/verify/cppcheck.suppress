@@ -70,6 +70,15 @@ unusedStructMember:*sys/network/driver/tap.c
 # cache line; nothing reads it.
 unusedStructMember:*sys/network/core/net_core.c
 
+# The loopback's queues and counts, the transmit contexts and the locks of the
+# connections' table are padded to lines of their own; nothing reads the pads.
+unusedStructMember:*sys/network/ip/ip.c
+unusedStructMember:*sys/network/tcp/tcp.c
+
+# A stamp is the tick after now, which wraps to 0 once in 2^32 ticks; cppcheck
+# takes a sum with 1 for one that is never 0.
+knownConditionTrueFalse:*sys/network/tcp/tcp.c
+
 # The state of a thread is written by other processors, which is what the
 # second test, under the run queues' lock, finds; and the end of a list of
 # wakes is an address no thread has.
