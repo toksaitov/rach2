@@ -513,6 +513,12 @@ void register_isr_handler(uint8_t vector, isr_handler_t h, const char *name)
     (void)name;
 }
 
+/** Nothing: no worker visits a device here. */
+void i915_requests_leave(struct drm_i915_private *i915)
+{
+    (void)i915;
+}
+
 /** Take the handler's flag, which a test of one thread does not need. */
 void isr_register_flags(uint8_t vector, isr_handler_t handler, unsigned int flags)
 {

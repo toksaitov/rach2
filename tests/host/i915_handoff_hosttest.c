@@ -25,7 +25,7 @@
  * host-deps: tests/host/compat/i915_gem_lock_host.c
  * host-deps: tests/host/compat/mutex_none.c
  * host-deps: tests/host/compat/i915_rpm_host.c
- * host-deps: tests/host/compat/tick_none.c
+ * host-deps: tests/host/compat/devkick_none.c
  * host-inputs: tests/fixtures/lenovo-gpu/i915_opregion.bin
  *
  * The whole driver stands on the model: the bind of i915_pci.c with its
@@ -760,6 +760,24 @@ void register_isr_handler(uint8_t vector, isr_handler_t h, const char *name)
     (void)name;
     handler = h;
     handler_vector = vector;
+}
+
+/** Nothing: no worker visits a device here. */
+void i915_requests_leave(struct drm_i915_private *i915)
+{
+    (void)i915;
+}
+
+/** Nothing: no worker submits here. */
+void i915_submit_hold(struct drm_i915_private *i915)
+{
+    (void)i915;
+}
+
+/** The end of it. */
+void i915_submit_release(struct drm_i915_private *i915)
+{
+    (void)i915;
 }
 
 /** Take the handler's flag, which a test of one thread does not need. */

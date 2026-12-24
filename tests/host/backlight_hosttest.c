@@ -5,6 +5,7 @@
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kstd.c
  * host-deps: rach2/sys/lib/kctypes.c tests/host/compat/spinlock_host.c
  * host-deps: tests/host/compat/kirq_none.c
+ * host-deps: tests/host/compat/devkick_none.c
  *
  * The rows: a console blank turns a backlight with a switch off by it,
  * its level kept, and gives one without a switch the level 0; one whose

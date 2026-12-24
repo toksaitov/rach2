@@ -6,6 +6,7 @@
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/spinlock_host.c
  * host-deps: tests/host/compat/host_threads.c
+ * host-deps: tests/host/compat/devkick_none.c
  * host-cflags: -DRACH2_HOST_CPU -pthread
  *
  * QEMU's virtio-blk answers every request, offers what its options give and
