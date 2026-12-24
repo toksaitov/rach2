@@ -12,6 +12,8 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -516,9 +518,103 @@ static void r_wait(void)
     close(ring.fd); ring_unmap(&ring); close(counter);
 }
 
+/* One caller makes two completions in one call, and another takes both as soon
+ * as the ring shows them: a poll finds nothing then, before the kernel's own
+ * count of them as after it. */
+static void f_taken(int me)
+{
+    int i;
+    if (me > 1) return;
+    for (i = 0; i < rounds * 40; i++) {
+        meet(2, i * 2);
+        if (me == 0) {
+            struct uring_sqe s = sqe_of(URING_OP_NOP, -1, 1);
+            push(&ring, &s);
+            push(&ring, &s);
+            if (enter(&ring, 2, 0) != 2) bad("two entries", i, 0);
+        } else {
+            struct pollfd p = {ring.fd, POLLIN, 0};
+            uint32_t at = *ring.cq_head;
+            while (__atomic_load_n(ring.cq_tail, __ATOMIC_ACQUIRE) - at != 2) spin(1);
+            __atomic_store_n(ring.cq_head, at + 2, __ATOMIC_RELEASE);
+            if (poll(&p, 1, 0) != 0) bad("a poll of a ring with nothing in it", i, p.revents);
+        }
+        meet(2, i * 2 + 1);
+    }
+}
+static void r_taken(void)
+{
+    ring_open(&ring, 16);
+    crew(f_taken);
+    close(ring.fd); ring_unmap(&ring);
+}
+
+/* A FUSE server that ends with an entry on its ring: its address space goes
+ * first, which has the worker drop the entry beside the close of the ring. The
+ * ring's descriptor lies below the device's, whose close would drop the entry,
+ * and above `ahead` others, whose close gives the worker its time. */
+static void server(int ahead)
+{
+    static struct { uint32_t len, op; uint64_t unique, node; uint32_t who[4]; char body[8192]; } in;
+    struct { uint32_t len; int32_t error; uint64_t unique; uint32_t w[16]; } out;
+    static char header[4096], payload[65536 * 4];
+    char o[64];
+    int dev = open("/dev/fuse", O_RDWR), fd, k;
+    struct uring_params p;
+    char *q, *sq;
+    struct iovec v[2] = {{header, 288}, {payload, sizeof(payload)}};
+
+    unshare(CLONE_NEWNS);
+    mount("none", "/", NULL, MS_REC | MS_PRIVATE, NULL);
+    dev = fcntl(dev, F_DUPFD, 1000);
+    close(3);
+    snprintf(o, sizeof(o), "fd=%d,rootmode=40000,user_id=0,group_id=0", dev);
+    if (dev < 0 || mount("race", "/tmp/f", "fuse", 0, o)) _exit(11);
+    if (read(dev, &in, sizeof(in)) < 40 || in.op != 26) _exit(12);
+    memset(&out, 0, sizeof(out));
+    out.len = 80; out.unique = in.unique;
+    out.w[0] = 7; out.w[1] = 42; out.w[2] = 65536; out.w[3] = 1u << 30;
+    out.w[5] = 65536; out.w[6] = 1; out.w[8] = 1u << 9;
+    if (write(dev, &out, 80) != 80) _exit(13);
+    memset(&p, 0, sizeof(p));
+    p.flags = URING_SETUP_SQE128;
+    k = syscall(425, 8, &p);
+    fd = fcntl(k, F_DUPFD, 900);
+    close(k);
+    while (ahead--) eventfd(0, 0);
+    q = mmap(NULL, p.sq.extra + p.sq_entries * 4, PROT_READ | PROT_WRITE, MAP_SHARED, fd, URING_OFF_SQ_RING);
+    sq = mmap(NULL, p.sq_entries * 128, PROT_READ | PROT_WRITE, MAP_SHARED, fd, URING_OFF_SQES);
+    if (fd < 0 || q == MAP_FAILED || sq == MAP_FAILED) _exit(14);
+    {
+        struct uring_sqe *s = (void *)sq;
+        s->opcode = URING_OP_URING_CMD; s->fd = dev; s->off = 1; s->user_data = 5;
+        s->addr = (uintptr_t)v; s->len = 2;
+        *(uint32_t *)(q + p.sq.extra) = 0;
+        __atomic_store_n((uint32_t *)(q + p.sq.tail), 1, __ATOMIC_RELEASE);
+    }
+    if (syscall(426, fd, 1, 0, 0, NULL, 0) != 1) _exit(15);
+    if (*(uint32_t *)(q + p.cq.tail) != 0) {
+        k = ((struct uring_cqe *)(q + p.cq.payload))->res;
+        _exit(k < 0 && k > -200 ? -k : 16);
+    }
+    __sync_fetch_and_add(&sh->at[4], 1);
+    raise(SIGKILL);
+}
+static void r_server(void)
+{
+    int i, st;
+    mkdir("/tmp/f", 0755);
+    for (i = 0; i < rounds; i++) {
+        pid_t p = fork();
+        if (p == 0) server(i * 37 % 800);
+        if (waitpid(p, &st, 0) != p || !WIFSIGNALED(st)) { bad("the server's end", st >> 8, i); break; }
+    }
+}
+
 static const struct { const char *name; void (*run)(void); } rows[] = {
     {"nop", r_nop}, {"poll", r_poll}, {"timeout", r_timeout}, {"close", r_close}, {"thread", r_thread},
     {"exec", r_exec}, {"fixed", r_fixed}, {"files", r_files}, {"wait", r_wait},
+    {"taken", r_taken}, {"server", r_server},
 };
 static unsigned long meminfo(const char *key)
 {
