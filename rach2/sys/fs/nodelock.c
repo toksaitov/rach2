@@ -101,7 +101,7 @@ void vfs_write_lock(const struct vfs_ref *ref)
 {
     struct vfs_mount *base = base_of(ref->mnt);
 
-    if (base->type->file_locked && base->type->ops->lock_write) {
+    if (base->type->ops->lock_write) {
         base->type->ops->lock_write(base, ref_node(ref));
     }
 }
@@ -110,7 +110,7 @@ void vfs_write_unlock(const struct vfs_ref *ref)
 {
     struct vfs_mount *base = base_of(ref->mnt);
 
-    if (base->type->file_locked && base->type->ops->unlock_write) {
+    if (base->type->ops->unlock_write) {
         base->type->ops->unlock_write(base, ref_node(ref));
     }
 }
@@ -455,6 +455,9 @@ int vfs_cover_lock(const struct vfs_ref *tref)
     struct vfs_stat st;
 
     vfs_node_lock(tref);
+    if (tref->node && vfs_dir_removed(base, tref->node)) {
+        return -ENOENT;
+    }
     if (!tref->node || !base->type->file_locked) {
         return 0;
     }

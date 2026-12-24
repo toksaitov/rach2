@@ -4581,7 +4581,7 @@ static void _syscall_handler(isr_params_t *params)
  * mkdir, rmdir, unlink, symlink, link, rename, mknod and their forms with a
  * descriptor, and an open that makes its file, take it only for a name whose
  * directory the walk without it does not find or that is on a type without
- * `file_locked` (`name_walk`), and mknod to ask the device policy about a
+ * `writes_unlocked` (`name_walk`), and mknod to ask the device policy about a
  * device (`mknod_policy`); memfd_create and memfd_secret make their file on a
  * tmpfs, which never needs it; chmod, chown, utimensat and truncate with their
  * forms, statfs, and an open with O_TMPFILE walk to their file or directory the
