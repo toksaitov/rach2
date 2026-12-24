@@ -1288,10 +1288,12 @@ static int32_t store_unbind(void *obj, int arg, const char *buf, uint32_t len)
     int r;
 
     (void)obj;
+    pci_rescan_lock();
     net_config_lock();
     nd = card_named(arg, buf, len);
     r = nd ? netdev_release(nd) : -ENODEV;
     net_config_unlock();
+    pci_rescan_unlock();
     return r != 0 ? r : (int32_t)len;
 }
 
@@ -1306,40 +1308,31 @@ static int32_t store_bind(void *obj, int arg, const char *buf, uint32_t len)
     int r = -ENODEV;
 
     (void)obj;
+    pci_rescan_lock();
     net_config_lock();
     nd = card_named(arg, buf, len);
     if (nd && vfio_override_allows(nd->pci_key, sys_drivers[arg].name)) {
         r = netdev_reclaim(nd, sys_drivers[arg].name);
     }
     net_config_unlock();
+    pci_rescan_unlock();
     if (r == -EBUSY) {
         r = -ENODEV;
     }
     return r != 0 ? r : (int32_t)len;
 }
 
-static const struct sysfs_attr attr_bind = {"bind", 0200u, NULL, store_bind};
-static const struct sysfs_attr attr_unbind = {"unbind", 0200u, NULL, store_unbind};
-
-/** The directory `name` below `parent`, made when it is not there yet: its
- * handle, or -errno. */
-static int dir_at(int parent, const char *name)
-{
-    int h;
-
-    if (parent <= 0) {
-        return parent < 0 ? parent : -ENOENT;
-    }
-    h = sysfs_node_child(parent, name, (int)k_strlen(name));
-    return h > 0 ? h : sysfs_add_dir(parent, name);
-}
+static const struct sysfs_attr attr_bind = {"bind", 0200u | SYSFS_STORE_FREE, NULL, store_bind};
+static const struct sysfs_attr attr_unbind = {"unbind", 0200u | SYSFS_STORE_FREE, NULL,
+                                              store_unbind};
 
 void netdev_sys_start(void)
 {
     int n, i;
 
     for (n = 0; n < SYS_DRIVERS; n++) {
-        int dir = dir_at(dir_at(sysfs_anchor(SYSFS_BUS_PCI, 0), "drivers"), sys_drivers[n].name);
+        int dir = sysfs_dir_at(sysfs_dir_at(sysfs_anchor(SYSFS_BUS_PCI, 0), "drivers"),
+                               sys_drivers[n].name);
 
         if (dir < 0 || sysfs_add_attr(dir, &attr_bind, NULL, n) < 0 ||
             sysfs_add_attr(dir, &attr_unbind, NULL, n) < 0) {
