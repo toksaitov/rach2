@@ -115,7 +115,7 @@ A stick is mounted by a user, so every number on it may have been chosen to hurt
 * **Memory has a bound.** A journal of 1 GiB may hold 260 million revokes. The table grows only to a fixed share of memory, and past it the mount is refused with a word on `e2fsck`.
 * **The journal is inode 8,** a regular file inside the volume, and none of its blocks may be the target of a replay. A replay may not write the journal over itself.
 * **A checksum is no proof of good will.** The fuzzers compute the right checksum after each change they make, so that the bad numbers behind it are reached.
-* **An error on a stick costs the stick,** never the kernel: the mount goes read-only, by `errors=`.
+* **An error on a stick costs the stick,** never the kernel. A superblock may ask for a panic at the first error (`s_errors`), and our driver obeys today (`ext2.c:4231`), as Linux's does. So whatever mounts a stick for a user gives `errors=remount-ro`, which overrides it; stream J finds each such place.
 
 ## Streams
 
