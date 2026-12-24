@@ -786,7 +786,6 @@ static int32_t do_socket(int domain, int type, int protocol)
     entry = fd_slot(current_proc->fds, fd);
     entry->type = FD_TYPE_SOCKET;
     entry->sock = sock;
-    entry->node = NULL;
     entry->ofd->offset = 0;
     entry->flags = FD_FLAG_READ | FD_FLAG_WRITE;
     return fd;
@@ -2323,7 +2322,6 @@ static int32_t do_accept(fd_entry_t *entry, uintptr_t sa_ptr, uintptr_t salen_pt
     }
     new_entry = fd_slot(current_proc->fds, new_fd);
     new_entry->sock = conn_sock;
-    new_entry->node = NULL;
     new_entry->ofd->offset = 0;
     new_entry->flags = FD_FLAG_READ | FD_FLAG_WRITE;
     sock_fd_flags(new_entry, flags);

@@ -331,7 +331,8 @@ static int krffs_write_fits(krffs_mount_t *mount, uint64_t at, const void *value
  * Write `size` bytes of `buffer` at `at` of the region through the backend,
  * leaving the lookup cache's count, for a write that changes no answer of a
  * lookup (`krffs_backend_write` moves it). Every write of the core comes
- * here. A halted mount (`krffs_withdraw`) has
+ * here, a file's bytes directly and a header's in a hold of the ring
+ * (`krffs_ring_take`). A halted mount (`krffs_withdraw`) has
  * one name on two nodes in the running kernel, so it takes no write at all
  * until the next mount's repair, as Linux's ext4 turns read-only after an
  * error: a write to either node, a removal or a rename would act on one
@@ -345,6 +346,25 @@ static int krffs_backend_store(krffs_mount_t *mount, uint64_t at, const void *bu
     return mount->backend->write(mount->ctx, at, buffer, size);
 }
 
+/** Take the ring alone for a store of a header, on a mount whose readers run
+ * beside its changes (`ring` in krffs_mount_t). Every store leaves a ring that
+ * can be walked, as the order of the updates asks for the medium's sake, so a
+ * reader that shares the ring finds it whole between two of them. */
+static void krffs_ring_take(krffs_mount_t *mount)
+{
+    if (mount->ring) {
+        mount->ring(mount, 1);
+    }
+}
+
+/** Give back one `krffs_ring_take`. */
+static void krffs_ring_give(krffs_mount_t *mount)
+{
+    if (mount->ring) {
+        mount->ring(mount, 0);
+    }
+}
+
 /*
  * The boot root's lookup cache: what `krffs_find_child_err` answered, a
  * node's offset or none, by directory and name, since a lookup that is not
@@ -354,8 +374,7 @@ static int krffs_backend_store(krffs_mount_t *mount, uint64_t at, const void *bu
  * only while the count is the one its lookup began with, so no entry
  * outlives a change of the ring. A file's bytes, mode, owner, times and
  * length leave every lookup's answer, and their writes leave the count
- * (`krffs_backend_store`). The kernel calls the core under the big lock; a
- * lookup that slept on a read and finds the count moved keeps nothing.
+ * (`krffs_backend_store`). A lookup that finds the count moved keeps nothing.
  */
 #define KRFFS_NAMES     512u /* entries, a power of two */
 #define KRFFS_NAMES_LOG 9u
@@ -372,13 +391,11 @@ struct krffs_name_entry {
 static struct krffs_name_entry krffs_names[KRFFS_NAMES];
 /* Never 0, which marks an empty entry. */
 static uint64_t krffs_names_gen = 1;
-/* Taken by a move of `krffs_names_gen` and by a reader without the big lock
- * (`krffs_names_stamp`), so that i686 never reads half of the count; the
- * last lock in the order, held for nothing else. A reader with the big lock
- * reads the count without it, since every move is made under both. */
+/* Guards the count and the entries, which lookups that share the ring read and
+ * fill at once; the last lock in the order, held for a copy of one entry. */
 static struct spinlock krffs_names_lock = SPINLOCK_INIT;
 
-/** Make every entry of the lookup cache stale. Under the big lock. */
+/** Make every entry of the lookup cache stale. */
 static void krffs_names_moved(void)
 {
     uint32_t flags = spin_lock_irqsave(&krffs_names_lock);
@@ -387,25 +404,20 @@ static void krffs_names_moved(void)
     spin_unlock_irqrestore(&krffs_names_lock, flags);
 }
 
-uint64_t krffs_names_stamp(void)
-{
-    uint32_t flags = spin_lock_irqsave(&krffs_names_lock);
-    uint64_t gen = krffs_names_gen;
-
-    spin_unlock_irqrestore(&krffs_names_lock, flags);
-    return gen;
-}
-
 /**
  * Write `size` bytes of `buffer` at `at` of the region through the backend,
  * as `krffs_backend_store` does, as a write that may change what a lookup
- * finds (`krffs_names_moved`), whether or not it reaches the medium.
+ * finds (`krffs_names_moved`), whether or not it reaches the medium. The
+ * store and the move are one hold of the ring.
  */
 static int krffs_backend_write(krffs_mount_t *mount, uint64_t at, const void *buffer, uint32_t size)
 {
-    int rc = krffs_backend_store(mount, at, buffer, size);
+    int rc;
 
+    krffs_ring_take(mount);
+    rc = krffs_backend_store(mount, at, buffer, size);
     krffs_names_moved();
+    krffs_ring_give(mount);
     return rc;
 }
 
@@ -424,10 +436,15 @@ static int krffs_field_unlooked(uint32_t field, uint32_t size)
 static int krffs_backend_field(krffs_mount_t *mount, uint64_t offset, uint32_t field,
                                const void *value, uint32_t size)
 {
-    if (krffs_field_unlooked(field, size)) {
-        return krffs_backend_store(mount, offset + field, value, size);
+    int rc;
+
+    if (!krffs_field_unlooked(field, size)) {
+        return krffs_backend_write(mount, offset + field, value, size);
     }
-    return krffs_backend_write(mount, offset + field, value, size);
+    krffs_ring_take(mount);
+    rc = krffs_backend_store(mount, offset + field, value, size);
+    krffs_ring_give(mount);
+    return rc;
 }
 
 /** `krffs_write_fits` in the mount's grain, the rule `krffs_put` keeps. */
@@ -936,8 +953,6 @@ static uint64_t krffs_find_offset_by_id_err(krffs_mount_t *mount, uint64_t id, i
     return KRFFS_NO_NODE;
 }
 
-/** Whether the node at `offset` is the copy a halted mount could not
- * withdraw, which lookups and listings pass over. */
 int krffs_hidden(krffs_mount_t *mount, uint64_t offset)
 {
     return mount->withdrawn != 0 && offset == mount->withdrawn;
@@ -965,7 +980,8 @@ static struct krffs_name_entry *krffs_names_slot(const krffs_mount_t *mount, uin
 }
 
 /** Whether the lookup cache's entry `e` is the answer for comp[0..len) in
- * directory `dir_id`, made since the ring last changed. */
+ * directory `dir_id`, made since the ring last changed. Under
+ * `krffs_names_lock`. */
 static int krffs_names_hit(const struct krffs_name_entry *e, uint64_t dir_id, const char *comp,
                            uint32_t len)
 {
@@ -977,6 +993,50 @@ static int krffs_names_hit(const struct krffs_name_entry *e, uint64_t dir_id, co
     for (i = 0; i < len && e->name[i] == comp[i]; i++) {
     }
     return i == len;
+}
+
+/** Ask `slot` of the lookup cache, NULL for none, for comp[0..len) in
+ * directory `dir_id`: 1 with the answer in `*offset`, or 0. `*gen` is the
+ * count the lookup begins with, for `krffs_names_keep`. */
+static int krffs_names_find(const struct krffs_name_entry *slot, uint64_t dir_id, const char *comp,
+                            uint32_t len, uint64_t *gen, uint64_t *offset)
+{
+    uint32_t flags;
+    int hit;
+
+    if (!slot) {
+        return 0;
+    }
+    flags = spin_lock_irqsave(&krffs_names_lock);
+    *gen = krffs_names_gen;
+    hit = krffs_names_hit(slot, dir_id, comp, len);
+    if (hit) {
+        *offset = slot->offset;
+    }
+    spin_unlock_irqrestore(&krffs_names_lock, flags);
+    return hit;
+}
+
+/** Keep `offset` in `slot`, NULL for none, as the answer for comp[0..len) in
+ * directory `dir_id`, unless the ring changed since the lookup that began with
+ * the count `gen`. */
+static void krffs_names_keep(struct krffs_name_entry *slot, uint64_t dir_id, const char *comp,
+                             uint32_t len, uint64_t gen, uint64_t offset)
+{
+    uint32_t flags;
+
+    if (!slot) {
+        return;
+    }
+    flags = spin_lock_irqsave(&krffs_names_lock);
+    if (gen == krffs_names_gen) {
+        slot->gen = gen;
+        slot->dir = dir_id;
+        slot->offset = offset;
+        slot->len = (uint8_t)len;
+        k_memcpy(slot->name, comp, len);
+    }
+    spin_unlock_irqrestore(&krffs_names_lock, flags);
 }
 
 /** `krffs_find_child_err` by a walk of the whole ring, with `*err` set as
@@ -1028,12 +1088,11 @@ static uint64_t krffs_find_child_err(krffs_mount_t *mount, uint64_t dir_id, cons
                                      uint32_t len, int *err)
 {
     struct krffs_name_entry *slot = krffs_names_slot(mount, dir_id, comp, len);
-    uint64_t gen = krffs_names_gen;
+    uint64_t gen = 0;
     uint64_t offset;
     krffs_brief_t brief;
 
-    if (slot && krffs_names_hit(slot, dir_id, comp, len)) {
-        offset = slot->offset;
+    if (krffs_names_find(slot, dir_id, comp, len, &gen, &offset)) {
         if (offset == KRFFS_NO_NODE ||
             (krffs_brief(mount, offset, &brief) == 0 && brief.type == KRFFS_RESERVED_NODE &&
              brief.parent_id == dir_id && !krffs_hidden(mount, offset) &&
@@ -1043,12 +1102,8 @@ static uint64_t krffs_find_child_err(krffs_mount_t *mount, uint64_t dir_id, cons
         }
     }
     offset = krffs_find_child_walk(mount, dir_id, comp, len, err);
-    if (slot && *err == 0 && gen == krffs_names_gen) {
-        slot->gen = gen;
-        slot->dir = dir_id;
-        slot->offset = offset;
-        slot->len = (uint8_t)len;
-        k_memcpy(slot->name, comp, len);
+    if (*err == 0) {
+        krffs_names_keep(slot, dir_id, comp, len, gen, offset);
     }
     return offset;
 }
@@ -1877,19 +1932,46 @@ static int krffs_copy_original(krffs_mount_t *mount, uint64_t offset, uint64_t o
  * nodes, and the repair keeps the node with more data: the original of a
  * shrink, the copy of a grow, which holds the original's bytes too. When
  * the store fails the copy stays published beside the file in the running
- * kernel, so the mount is halted (`krffs_backend_write`), the copy is
+ * kernel, so the mount is halted (`krffs_backend_store`), the copy stays
  * hidden from lookups and listings (`withdrawn`), and the links are marked
  * stale, which keeps the dirty flag for the next mount's repair.
  */
 static void krffs_withdraw(krffs_mount_t *mount, uint64_t offset)
 {
-    if (krffs_put_u8(mount, offset, KRFFS_FIELD_TYPE, KRFFS_FREE_NODE) != 0) {
+    int rc;
+
+    krffs_ring_take(mount);
+    rc = krffs_put_u8(mount, offset, KRFFS_FIELD_TYPE, KRFFS_FREE_NODE);
+    mount->withdrawn = rc == 0 ? 0 : offset;
+    krffs_ring_give(mount);
+    if (rc != 0) {
         mount->stale_links = 1;
-        mount->withdrawn = offset;
         krffs_halt(mount);
         return;
     }
     (void)krffs_barrier(mount);
+}
+
+/**
+ * Publish the node at `offset` by its type. A `copy` of a file's node is
+ * hidden from lookups and listings in the same hold of the ring, so that the
+ * file's name stays on one node for every reader until the old node goes
+ * (`krffs_free_type`). 0, or -1 for a store that failed.
+ */
+static int krffs_publish_type(krffs_mount_t *mount, uint64_t offset, int copy)
+{
+    int rc;
+
+    krffs_ring_take(mount);
+    if (copy) {
+        mount->withdrawn = offset;
+    }
+    rc = krffs_put_u8(mount, offset, KRFFS_FIELD_TYPE, KRFFS_RESERVED_NODE);
+    if (copy && rc != 0) {
+        mount->withdrawn = 0;
+    }
+    krffs_ring_give(mount);
+    return rc;
 }
 
 /**
@@ -1961,7 +2043,8 @@ static uint64_t krffs_find_room(krffs_mount_t *mount, uint64_t want, int *err)
  * any order. When the barrier after the type fails, the node is withdrawn
  * (`krffs_withdraw`), so that the running kernel never has a copy its caller
  * was told does not exist; either type may be on the medium, and a copy
- * published there is one name on two nodes, which the check resolves.
+ * published there is one name on two nodes, which the check resolves. A copy
+ * is hidden (`withdrawn`) from its publication on (`krffs_publish_type`).
  * A node published without a name, a new one or the copy of an orphan, is
  * counted in `orphans` from its type on, until its name is published
  * (`krffs_publish_name`) or it is freed.
@@ -1994,7 +2077,7 @@ static uint64_t krffs_allocate_err(krffs_mount_t *mount, uint64_t size, uint64_t
     if (rc != 0 || krffs_barrier(mount) != 0 ||
         krffs_put_new_u64(mount, offset, KRFFS_FIELD_DATA_SIZE, data_size) != 0 ||
         krffs_barrier(mount) != 0 ||
-        krffs_put_u8(mount, offset, KRFFS_FIELD_TYPE, KRFFS_RESERVED_NODE) != 0) {
+        krffs_publish_type(mount, offset, original != KRFFS_NO_NODE) != 0) {
         return KRFFS_NO_NODE;
     }
     if (nameless) {
@@ -2007,12 +2090,17 @@ static uint64_t krffs_allocate_err(krffs_mount_t *mount, uint64_t size, uint64_t
     return offset;
 }
 
-/** `krffs_allocate_err` for a caller that needs no reason. */
+/** `krffs_allocate_err` for a caller that needs no reason, whose copy of
+ * `original` is a node of its own from then on. */
 uint64_t krffs_allocate_at(krffs_mount_t *mount, uint64_t size, uint64_t original)
 {
     int err;
+    uint64_t offset = krffs_allocate_err(mount, size, original, NULL, &err);
 
-    return krffs_allocate_err(mount, size, original, NULL, &err);
+    if (offset != KRFFS_NO_NODE && offset == mount->withdrawn) {
+        mount->withdrawn = 0;
+    }
+    return offset;
 }
 
 /**
@@ -2226,8 +2314,32 @@ static int krffs_remove_reads(krffs_mount_t *mount, uint64_t offset, const krffs
 }
 
 /**
+ * Store the type of the node at `offset` as free. With `heir` a node, the
+ * copy that becomes the file's node, the copy is hidden no longer and the
+ * mount's owner is told of the move (`on_move`) in the same hold of the ring,
+ * so that a reader finds the file at one place or the other. 0, or -1 with
+ * nothing changed.
+ */
+static int krffs_free_type(krffs_mount_t *mount, uint64_t offset, uint64_t heir)
+{
+    int rc;
+
+    krffs_ring_take(mount);
+    rc = krffs_put_u8(mount, offset, KRFFS_FIELD_TYPE, KRFFS_FREE_NODE);
+    if (rc == 0 && heir != KRFFS_NO_NODE) {
+        mount->withdrawn = 0;
+        if (mount->on_move) {
+            mount->on_move(mount, offset, heir);
+        }
+    }
+    krffs_ring_give(mount);
+    return rc;
+}
+
+/**
  * `krffs_remove_at`, with `*typed` set once the node's type is stored as
- * free, after which the node is no longer the file whatever else fails.
+ * free (`krffs_free_type`, which `heir` is for), after which the node is no
+ * longer the file whatever else fails.
  *
  * Both neighbours' headers, and the header of the node after a free one
  * that the merge takes in, whose backward link the merge repairs, are read
@@ -2237,7 +2349,7 @@ static int krffs_remove_reads(krffs_mount_t *mount, uint64_t offset, const krffs
  * removal for a success would not know the medium failed. A repair of that
  * link that still fails is -1 too.
  */
-static int krffs_remove_err(krffs_mount_t *mount, uint64_t offset, int *typed)
+static int krffs_remove_err(krffs_mount_t *mount, uint64_t offset, uint64_t heir, int *typed)
 {
     krffs_node_t head;
     krffs_node_t after;
@@ -2257,7 +2369,7 @@ static int krffs_remove_err(krffs_mount_t *mount, uint64_t offset, int *typed)
     next = krffs_next_offset(mount, offset, &head);
     size = head.size;
 
-    if (krffs_put_u8(mount, offset, KRFFS_FIELD_TYPE, KRFFS_FREE_NODE) != 0) {
+    if (krffs_free_type(mount, offset, heir) != 0) {
         return -1;
     }
     *typed = 1;
@@ -2297,7 +2409,7 @@ int krffs_remove_at(krffs_mount_t *mount, uint64_t offset)
 {
     int typed;
 
-    return krffs_remove_err(mount, offset, &typed);
+    return krffs_remove_err(mount, offset, KRFFS_NO_NODE, &typed);
 }
 
 /**
@@ -2309,12 +2421,23 @@ int krffs_reap_at(krffs_mount_t *mount, uint64_t offset)
     int typed;
     uint32_t owed = mount->orphans;
 
-    if (mount->halted || krffs_remove_err(mount, offset, &typed) != 0) {
+    if (mount->halted || krffs_remove_err(mount, offset, KRFFS_NO_NODE, &typed) != 0) {
         mount->orphans = owed ? owed : 1;
         krffs_halt(mount);
         return -1;
     }
     return 0;
+}
+
+/** Tell the mount's owner that the node at `offset` was cut (`on_move`),
+ * before the bytes past its length are another's. */
+static void krffs_cut(krffs_mount_t *mount, uint64_t offset)
+{
+    if (mount->on_move) {
+        krffs_ring_take(mount);
+        mount->on_move(mount, offset, offset);
+        krffs_ring_give(mount);
+    }
 }
 
 /**
@@ -2354,6 +2477,7 @@ static int krffs_shrink_at(krffs_mount_t *mount, uint64_t offset, uint64_t lengt
         if (rc != 0) {
             return rc;
         }
+        krffs_cut(mount, offset);
     }
     if (size == old) {
         if (length < head->data_size) {
@@ -2415,9 +2539,9 @@ static int krffs_grow_into(krffs_mount_t *mount, uint64_t offset, uint64_t size_
  * that fails fails the move.
  *
  * Returns 0, KRFFS_ENOSPACE or KRFFS_EIO. `*live` is the node that holds the
- * file afterwards, where the owner points its holders whatever the answer
- * (`krffs_move`):
- * the copy once the old node's type is stored as free, even when the
+ * file afterwards, whatever the answer:
+ * the copy once the old node's type is stored as free, which the mount's owner
+ * is told in the same hold of the ring (`krffs_free_type`), even when the
  * removal's merge or sync then failed, and the old node otherwise, in which
  * case the copy is withdrawn (`krffs_withdraw`), so that the running kernel
  * does not find the file's name on two nodes. A barrier ends a move, a
@@ -2425,8 +2549,8 @@ static int krffs_grow_into(krffs_mount_t *mount, uint64_t offset, uint64_t size_
  * the medium, or the mount unsettled, before a rename can give the copy
  * another name, which would leave the file under two names.
  */
-static int krffs_move_node(krffs_mount_t *mount, uint64_t offset, uint64_t size,
-                           const krffs_fill_t *fill, uint64_t *live)
+static int krffs_move(krffs_mount_t *mount, uint64_t offset, uint64_t size,
+                      const krffs_fill_t *fill, uint64_t *live)
 {
     int err;
     int typed;
@@ -2436,7 +2560,7 @@ static int krffs_move_node(krffs_mount_t *mount, uint64_t offset, uint64_t size,
     if (moved == KRFFS_NO_NODE) {
         return err;
     }
-    if (krffs_remove_err(mount, offset, &typed) == 0) {
+    if (krffs_remove_err(mount, offset, moved, &typed) == 0) {
         *live = moved;
         return krffs_barrier(mount) == 0 ? 0 : KRFFS_EIO;
     }
@@ -2447,27 +2571,6 @@ static int krffs_move_node(krffs_mount_t *mount, uint64_t offset, uint64_t size,
         krffs_withdraw(mount, moved);
     }
     return KRFFS_EIO;
-}
-
-/**
- * `krffs_move_node`, told to the mount's owner (`on_move`) as it begins and
- * as it ends, on every answer, with the node's place then, so that the owner
- * brackets the move, and the holders it moves to the new place, as one
- * change of what paths name.
- */
-static int krffs_move(krffs_mount_t *mount, uint64_t offset, uint64_t size,
-                      const krffs_fill_t *fill, uint64_t *live)
-{
-    int rc;
-
-    if (mount->on_move) {
-        mount->on_move(mount, offset, KRFFS_NO_NODE);
-    }
-    rc = krffs_move_node(mount, offset, size, fill, live);
-    if (mount->on_move) {
-        mount->on_move(mount, offset, *live);
-    }
-    return rc;
 }
 
 /**
@@ -2606,11 +2709,11 @@ uint64_t krffs_resize_at(krffs_mount_t *mount, uint64_t offset, uint64_t size)
     return krffs_resize_err(mount, offset, size, &live) == 0 ? live : KRFFS_NO_NODE;
 }
 
-int krffs_read_at(krffs_mount_t *mount, uint64_t node, char *buffer, uint32_t size, uint32_t at)
+int krffs_reach_at(krffs_mount_t *mount, uint64_t node, uint32_t size, uint32_t at)
 {
     krffs_node_t head;
 
-    if (node == KRFFS_NO_NODE || !buffer || krffs_head(mount, node, &head) != 0) {
+    if (node == KRFFS_NO_NODE || krffs_head(mount, node, &head) != 0) {
         return -1;
     }
     if (head.type != KRFFS_RESERVED_NODE) {
@@ -2622,10 +2725,19 @@ int krffs_read_at(krffs_mount_t *mount, uint64_t node, char *buffer, uint32_t si
     if ((uint64_t)at + size > head.data_size) {
         size = (uint32_t)(head.data_size - at);
     }
-    if (krffs_data_read(mount, node, at, buffer, size) != 0) {
-        return -1;
-    }
     return (int)size;
+}
+
+int krffs_bytes_at(krffs_mount_t *mount, uint64_t node, char *buffer, uint32_t size, uint32_t at)
+{
+    return krffs_data_read(mount, node, at, buffer, size) == 0 ? 0 : -1;
+}
+
+int krffs_read_at(krffs_mount_t *mount, uint64_t node, char *buffer, uint32_t size, uint32_t at)
+{
+    int got = buffer ? krffs_reach_at(mount, node, size, at) : -1;
+
+    return got > 0 && krffs_bytes_at(mount, node, buffer, (uint32_t)got, at) != 0 ? -1 : got;
 }
 
 /**
@@ -4811,6 +4923,58 @@ int krffs_set_attrs_at(krffs_mount_t *mount, uint64_t offset, int what, const kr
     return krffs_store_owner(mount, offset, &head, &want);
 }
 
+int krffs_store_attrs_at(krffs_mount_t *mount, uint64_t offset, int what, const krffs_attrs_t *set)
+{
+    krffs_node_t head;
+    krffs_node_time_t now = krffs_now();
+    int rc = krffs_head(mount, offset, &head);
+
+    if (rc == 0 && (what & KRFFS_SET_MODE)) {
+        uint16_t mode = (uint16_t)((head.mode & ~07777u) | (set->mode & 07777u));
+
+        rc = krffs_backend_field(mount, offset, KRFFS_FIELD_MODE, &mode, (uint32_t)sizeof(mode));
+    }
+    if (rc == 0 && (what & KRFFS_SET_UID)) {
+        rc = krffs_backend_field(mount, offset, KRFFS_FIELD_UID, &set->uid,
+                                 (uint32_t)sizeof(set->uid));
+    }
+    if (rc == 0 && (what & KRFFS_SET_GID)) {
+        rc = krffs_backend_field(mount, offset, KRFFS_FIELD_GID, &set->gid,
+                                 (uint32_t)sizeof(set->gid));
+    }
+    if (rc == 0 && (what & KRFFS_SET_ATIME)) {
+        rc = krffs_backend_field(mount, offset, KRFFS_FIELD_ATIME, &set->atime,
+                                 (uint32_t)sizeof(set->atime));
+    }
+    if (rc == 0 && (what & KRFFS_SET_MTIME)) {
+        rc = krffs_backend_field(mount, offset, KRFFS_FIELD_MTIME, &set->mtime,
+                                 (uint32_t)sizeof(set->mtime));
+    }
+    if (rc == 0) {
+        rc = krffs_backend_field(mount, offset, KRFFS_FIELD_CTIME, &now, (uint32_t)sizeof(now));
+    }
+    return rc == 0 ? 0 : -1;
+}
+
+int krffs_set_new_owner(krffs_mount_t *mount, uint64_t offset, const krffs_attrs_t *set)
+{
+    krffs_node_t head;
+    uint16_t mode;
+
+    if (krffs_head(mount, offset, &head) != 0) {
+        return -1;
+    }
+    mode = (uint16_t)((head.mode & ~07777u) | (set->mode & 07777u));
+    return krffs_backend_field(mount, offset, KRFFS_FIELD_UID, &set->uid,
+                               (uint32_t)sizeof(set->uid)) != 0 ||
+                   krffs_backend_field(mount, offset, KRFFS_FIELD_GID, &set->gid,
+                                       (uint32_t)sizeof(set->gid)) != 0 ||
+                   krffs_backend_field(mount, offset, KRFFS_FIELD_MODE, &mode,
+                                       (uint32_t)sizeof(mode)) != 0
+               ? -1
+               : 0;
+}
+
 uint32_t krffs_count_at(krffs_mount_t *mount)
 {
     uint64_t offset = 0;
@@ -4823,7 +4987,8 @@ uint32_t krffs_count_at(krffs_mount_t *mount)
         if (krffs_brief(mount, offset, &brief) != 0) {
             break;
         }
-        if (brief.type == KRFFS_RESERVED_NODE && krffs_has_name(mount, offset)) {
+        if (brief.type == KRFFS_RESERVED_NODE && !krffs_hidden(mount, offset) &&
+            krffs_has_name(mount, offset)) {
             count++;
         }
         offset = krffs_step(mount, offset, brief.size);
@@ -5450,8 +5615,10 @@ static int krffs_mount_root(void *base, uint32_t size, uint32_t disk_grain, int 
     krffs_root_mount.halted = 0;
     krffs_root_mount.withdrawn = 0;
     krffs_root_mount.orphans = 0;
-    krffs_root_mount.on_halt = NULL; /* the VFS mount sets it (`krffs_root_on_halt`) */
-    krffs_root_mount.on_move = NULL; /* and this (`krffs_root_on_move`) */
+    krffs_root_mount.on_halt = NULL; /* these four are the VFS mount's (krffsmount.c) */
+    krffs_root_mount.on_move = NULL;
+    krffs_root_mount.ring = NULL;
+    krffs_root_mount.owner = NULL;
     krffs_root_flush = flush;
 
     if (krffs_head(&krffs_root_mount, 0, &root) != 0) {
@@ -5535,28 +5702,19 @@ int krffs_root_halted(void)
     return krffs_root_mount.halted != 0;
 }
 
-void krffs_root_on_halt(void (*fn)(krffs_mount_t *mount))
+krffs_mount_t *krffs_root_region(void)
 {
-    krffs_root_mount.on_halt = fn;
+    return krffs_fs ? &krffs_root_mount : NULL;
 }
 
-/* The boot root's owner's `on_move`, by nodes (`krffs_root_on_move`). */
-static void (*krffs_root_move_fn)(krffs_node_t *from, krffs_node_t *to);
-
-/** The boot root's `on_move`: the owner's, by nodes, NULL for a move that
- * begins. */
-static void krffs_root_moved(krffs_mount_t *mount, uint64_t from, uint64_t to)
+int krffs_root_reap(uint64_t offset)
 {
-    (void)mount;
-    if (krffs_root_move_fn) {
-        krffs_root_move_fn(krffs_node_of(from), to == KRFFS_NO_NODE ? NULL : krffs_node_of(to));
-    }
-}
+    int rc;
 
-void krffs_root_on_move(void (*fn)(krffs_node_t *from, krffs_node_t *to))
-{
-    krffs_root_move_fn = fn;
-    krffs_root_mount.on_move = fn ? krffs_root_moved : NULL;
+    krffs_root_in_reap = 1;
+    rc = krffs_reap_at(&krffs_root_mount, offset);
+    krffs_root_in_reap = 0;
+    return rc;
 }
 
 int krffs_root_has_orphans(void)

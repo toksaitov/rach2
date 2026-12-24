@@ -565,19 +565,3 @@ void vfs_name_exchange(struct vfs_mount *mnt, void *from, const char *old, void 
     names_left(mnt, from, out);
     names_left(mnt, to, back);
 }
-
-void vfs_name_repoint(struct vfs_mount *mnt, const void *from, void *to)
-{
-    struct vfs_name *name, *next;
-    uint32_t flags = dirs_lock(from, to);
-
-    for (name = name_list(from)->first; name; name = next) {
-        next = name->next;
-        if (name->parent.mnt == mnt && name->parent.node == from) {
-            name_list_remove(name);
-            name->parent.node = to;
-            name_list_add(name);
-        }
-    }
-    dirs_unlock(from, to, flags);
-}

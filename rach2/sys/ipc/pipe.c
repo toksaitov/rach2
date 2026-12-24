@@ -2084,7 +2084,6 @@ static void pipe_setup_end(int fd, pipe_t *p, uint32_t access, int flags)
     fd_entry_t *e = fd_slot(current_proc->fds, fd);
 
     e->type = FD_TYPE_PIPE;
-    e->node = NULL;
     e->sock = NULL;
     e->ops = &pipe_ops;
     e->priv = p;
@@ -2235,7 +2234,6 @@ static int32_t pipe_attach(fd_entry_t *e, pipe_t *p, int flags)
         p->rdwr_open++;
     }
     e->type = FD_TYPE_PIPE;
-    e->node = NULL;
     e->sock = NULL;
     e->ops = &pipe_ops;
     e->priv = p;

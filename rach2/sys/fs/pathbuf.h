@@ -80,17 +80,6 @@ int path_buf_cwd_moved(const char *path);
  */
 int path_buf_cwd_retake(const char *path);
 
-/**
- * Whether a path page of any process keeps the directory `node`, on a mount
- * of the file system of `mnt`, as the start of a walk (`path_buf_set_dir`):
- * one the walk of a name relative to a descriptor or a working directory
- * on another namespace's mount stands on, which no description or working
- * directory may hold by then. A type that counts no holds on its nodes, the
- * KRFFS root and a KRFFS volume, refuses to remove a directory so kept, as
- * it refuses one a descriptor holds. The caller holds the big lock.
- */
-int path_bufs_hold(const struct vfs_mount *mnt, const void *node);
-
 /** Return the held mount for a spelling in a path page and skip its prefix.
  * A path outside such a page or prefix gives NULL and leaves *path alone. */
 struct vfs_mount *path_buf_mount(const char **path, void **node);

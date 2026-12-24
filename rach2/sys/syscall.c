@@ -4132,14 +4132,13 @@ static void syscall_holds_release(const process_t *p)
 }
 
 /** End what the call of thread `p`, the current one, kept for its length:
- * the descriptors it held (`syscall_holds_release`), its walks' keeps, the
- * detached mounts it left to reap and the changes of names its walks kept
- * back. */
+ * the descriptors it held (`syscall_holds_release`), the detached mounts it
+ * left to reap and the changes of names its walks kept back. */
 static void syscall_call_end(process_t *p)
 {
     syscall_holds_release(p);
-    if (p->walk_keeps || p->mounts_due || p->walk_crowd) {
-        vfs_walk_keeps_end();
+    if (p->mounts_due || p->walk_crowd) {
+        vfs_call_end();
     }
 }
 
@@ -4255,9 +4254,8 @@ static void syscall_clock_unlock(void)
  * and signalfd nothing more, pipe on the list of pipes and inotify_init on
  * that of the instances under the list's lock, which inotify_add_watch, whose
  * walk needs no other (`sys_inotify_add_watch`), and inotify_rm_watch take
- * too, and pidfd_open on its process's under the group's (`ref_named`). dup,
- * dup2 and dup3 take the big lock themselves for a file of the KRFFS root
- * (`dup_big`). A program's threads make hundreds of these calls as
+ * too, and pidfd_open on its process's under the group's (`ref_named`). A
+ * program's threads make hundreds of these calls as
  * they start, and on Linux none of them waits for another processor's call.
  */
 static void syscall_own_unlock(void)

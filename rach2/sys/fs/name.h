@@ -70,6 +70,5 @@ void vfs_name_exchange(struct vfs_mount *mnt, void *from, const char *old, void 
  * already deleted, as Linux's d_path shows such a file "/dir/#ino
  * (deleted)". Return 0, or -ENOMEM. */
 int vfs_name_capture_deleted(const struct vfs_ref *parent, const char *leaf, struct vfs_name **out);
-void vfs_name_repoint(struct vfs_mount *mnt, const void *from, void *to);
 
 #endif /* _VFS_NAME_H_ */
