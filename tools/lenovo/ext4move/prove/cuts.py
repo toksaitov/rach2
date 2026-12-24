@@ -15,12 +15,14 @@ the cases whose name has WORD.
 """
 
 import argparse
+import contextlib
 import concurrent.futures
 import multiprocessing
 import os
 import random
 import re
 import shutil
+import signal
 import subprocess
 import sys
 
@@ -187,18 +189,21 @@ class Case:
 
     def move(self, *argv, **env):
         """Run volmove; its exit status. What it said is in `said`."""
-        done = subprocess.run(
-            [
-                *(sys.executable, f"{HERE}/quick.py", "-n", self.notes, "-p", self.bench.peer),
-                *("-g", env.pop("patience", "20"), "-r", f"{self.dir}/room", *argv),
-            ],
-            env=dict(os.environ, CUTDISK_SO=self.bench.so, **env),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            check=False,
-            timeout=600,
-        )
-        self.said = done.stdout.decode("utf-8", "replace")
+        # A volpeer that a lost network left hanging holds a pipe, not a file.
+        with open(f"{self.dir}/said", "w+b") as said:
+            done = subprocess.run(
+                [
+                    *(sys.executable, f"{HERE}/quick.py", "-n", self.notes, "-p", self.bench.peer),
+                    *("-g", env.pop("patience", "20"), "-r", f"{self.dir}/room", *argv),
+                ],
+                env=dict(os.environ, CUTDISK_SO=self.bench.so, **env),
+                stdout=said,
+                stderr=subprocess.STDOUT,
+                check=False,
+                timeout=120,
+            )
+            said.seek(0)
+            self.said = said.read().decode("utf-8", "replace")
         return done.returncode
 
     def expect(self, status, *argv, says="", **env):
@@ -220,6 +225,11 @@ class Case:
         return read(f"{self.dir}/disk")
 
     def end(self):
+        """Remove the case, and end a volpeer that hangs in its opening."""
+        for pid in filter(str.isdigit, os.listdir("/proc")):
+            with contextlib.suppress(OSError):
+                if os.readlink(f"/proc/{pid}/exe") == f"{self.dir}/room/volpeer":
+                    os.kill(int(pid), signal.SIGKILL)
         shutil.rmtree(self.dir)
 
 

@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""mkguest: put together the small Linux in which the volumes are read and made.
+
+Usage: mkguest x86_64-linux|aarch64-linux DIRECTORY
+
+The programs come from the pinned nixpkgs of nix/lock, whose cache signs them,
+and are built nowhere, so that the testing PC makes the guest of the Mac too.
+DIRECTORY gets the kernel, a RAM root with BusyBox, Python, e2fsprogs, rsync
+and the few modules, the architecture's name and SHA256SUMS, which volmake
+reads before each start.
+"""
+
+import gzip
+import hashlib
+import json
+import lzma
+import os
+import stat
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+from movelib import newc  # noqa: E402
+
+KERNELS = {"x86_64-linux": "bzImage", "aarch64-linux": "Image"}
+MODULES = "virtio_pci virtio_blk ext4 loop 9p 9pnet_virtio".split()
+# What no program here reads at run time.
+LEFT_OUT = (
+    *("/share/man", "/share/doc", "/share/info", "/share/locale", "/share/i18n"),
+    *("/share/gtk-doc", "/include", "/lib/locale", "/lib/pkgconfig", "-tzdata-"),
+    *("/test/", "/idlelib", "/ensurepip", "/turtledemo", "/tkinter", "/pydoc_data"),
+)
+
+
+def nix(*words):
+    done = subprocess.run(words, check=True, stdout=subprocess.PIPE, text=True)
+    return done.stdout
+
+
+def programs(system):
+    """The store paths of the guest's programs, brought here from the cache."""
+    file = os.path.join(HERE, "guest.nix")
+    asked = nix(*("nix-instantiate", "--eval", "--strict", "--json"), "--argstr", "system", system, file)
+    paths = json.loads(asked)
+    nix("nix-store", "--realise", "--option", "max-jobs", "0", *paths.values())
+    return paths
+
+
+def modules(root):
+    """The names and bytes of the modules, each after those it needs."""
+    top = os.path.join(root, "lib/modules")
+    top = os.path.join(top, os.listdir(top)[0])
+    needs, files = {}, {}
+    with open(os.path.join(top, "modules.dep"), encoding="ascii") as f:
+        for line in f:
+            path, _, rest = line.partition(":")
+            name = os.path.basename(path).split(".")[0].replace("-", "_")
+            files[path], needs[name] = name, (path, rest.split())
+    with open(os.path.join(top, "modules.builtin"), encoding="ascii") as f:
+        built_in = {os.path.basename(line).split(".")[0].replace("-", "_") for line in f}
+    order = []
+
+    def take(name):
+        path, before = needs[name]
+        for other in before:
+            if files[other] not in order:
+                take(files[other])
+        order.append(name)
+
+    for name in MODULES:
+        if name not in order and name not in built_in:
+            take(name)
+    for name in order:
+        with open(os.path.join(top, needs[name][0]), "rb") as f:
+            raw = f.read()
+        yield name, lzma.decompress(raw) if needs[name][0].endswith(".xz") else raw
+
+
+def closure(archive, paths):
+    """Put every file that the programs need into the archive."""
+    for path in sorted(nix("nix-store", "--query", "--requisites", *paths).split()):
+        todo = [path]
+        while todo:
+            here = todo.pop()
+            if any(part in here + "/" for part in LEFT_OUT) or here.endswith((".a", ".opt-1.pyc", ".opt-2.pyc")):
+                continue
+            st = os.lstat(here)
+            if stat.S_ISLNK(st.st_mode):
+                archive.link(here, os.readlink(here))
+            elif stat.S_ISDIR(st.st_mode):
+                archive.directory(here)
+                todo += [os.path.join(here, name) for name in sorted(os.listdir(here), reverse=True)]
+            else:
+                with open(here, "rb") as f:
+                    archive.file(here, f.read(), stat.S_IMODE(st.st_mode))
+
+
+def main():
+    if len(sys.argv) != 3 or sys.argv[1] not in KERNELS:
+        sys.exit(__doc__)
+    system, out = sys.argv[1:]
+    paths = programs(system)
+    kernel, tree = paths.pop("kernel"), paths.pop("modules")
+    os.makedirs(out, exist_ok=True)
+    order = []
+    with gzip.GzipFile(os.path.join(out, "initrd"), "wb", compresslevel=1, mtime=0) as f:
+        archive = newc.Archive(f)
+        for name in ("dev", "proc", "sys", "run", "tmp", "etc", "notes", "old", "new", "modules"):
+            archive.directory("/" + name)
+        for name, raw in modules(tree):
+            order.append(name)
+            archive.file(f"/modules/{name}.ko", raw, 0o644)
+        closure(archive, paths.values())
+        with open(os.path.join(HERE, "init"), encoding="ascii") as text:
+            script = text.read()
+        # BusyBox has a mke2fs of its own, so it is asked last.
+        in_order = sorted(paths.values(), key=lambda p: p == paths["busybox"])
+        script = script.replace("@busybox@", paths["busybox"]).replace("@modules@", " ".join(order))
+        script = script.replace("@path@", ":".join(p + "/bin" for p in in_order))
+        archive.file("/init", script.encode("ascii"), 0o755)
+        archive.end()
+    with open(os.path.join(kernel, KERNELS[system]), "rb") as f, open(os.path.join(out, "kernel"), "wb") as to:
+        to.write(f.read())
+    with open(os.path.join(out, "arch"), "w", encoding="ascii") as f:
+        print(system.split("-", maxsplit=1)[0], file=f)
+    with open(os.path.join(out, "SHA256SUMS"), "w", encoding="ascii") as f:
+        for name in ("arch", "initrd", "kernel"):
+            with open(os.path.join(out, name), "rb") as made:
+                print(hashlib.sha256(made.read()).hexdigest(), name, sep="  ", file=f)
+    print(f"mkguest: {system}: {os.path.getsize(os.path.join(out, 'initrd')) >> 20} MiB of RAM root in {out}")
+
+
+if __name__ == "__main__":
+    main()
