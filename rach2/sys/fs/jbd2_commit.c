@@ -54,7 +54,8 @@ static uint32_t be32(const uint8_t *p)
 /* ---- the log ---- */
 
 /** Write `count` blocks at `from` to the log from its block `at` on, none past
- * the log's end, without a flush. */
+ * the log's end, without a flush. After an abort only the superblock, block 0,
+ * is still written. */
 static int log_write(struct jbd2 *j, uint32_t at, uint32_t count, uint8_t *from)
 {
     uint32_t sectors = j->block_size / BLOCK_SECTOR_SIZE, n;
@@ -62,6 +63,9 @@ static int log_write(struct jbd2 *j, uint32_t at, uint32_t count, uint8_t *from)
     int rc;
 
     for (; count > 0; count -= n) {
+        if (j->error && at != 0) {
+            return j->error;
+        }
         n = jbd2_log_block(j->log, at, &phys);
         if (n == 0) {
             return -EUCLEAN;
@@ -105,7 +109,7 @@ static int run_write(struct logging *l)
 
     c->run_count = 0;
     c->runs++;
-    return count == 0 ? 0 : log_write(l->j, c->run_at, count, c->run);
+    return log_write(l->j, c->run_at, count, c->run);
 }
 
 /** The next block of the log: `*to` is its place in the run, which is sent
@@ -383,7 +387,6 @@ static int log_commit(struct logging *l)
         be32_put(p + JBD2_C_CHKSUM, crc32c(c->super.seed, p, l->j->block_size));
     }
     rc = bcache_flush(l->j->dev);
-    rc = rc ? rc : l->j->error;
     if (rc == 0) {
         rc = log_write(l->j, l->at, 1, p);
     }
@@ -426,10 +429,11 @@ static int commit_room(struct jbd2 *j, struct jbd2_tx *tx)
 static int commit_data(struct jbd2 *j, const struct jbd2_tx *tx)
 {
     const struct jbd2_data *d;
-    int rc = 0;
+    int rc = j->error;
 
     for (d = tx->data; d && rc == 0; d = d->next) {
         rc = j->ops->data(j->arg, d->file, d->first, d->last);
+        rc = rc ? rc : j->error;
     }
     return rc;
 }
@@ -489,7 +493,7 @@ static void commit(struct jbd2 *j)
         return;
     }
     tid = tx->tid;
-    rc = j->error ? j->error : commit_write(j, tx);
+    rc = commit_write(j, tx);
     if (rc != 0) {
         jbd2_abort(j, rc);
         return;
@@ -519,11 +523,11 @@ enum duty {
     DUTY_EMPTY   /* and those the next ones will */
 };
 
-/** The tick at which the running transaction is to commit, or 0. Under
- * `j->lock`. */
+/** The tick at which the running transaction is to commit, or 0, as after an
+ * abort, when none does. Under `j->lock`. */
 static uint64_t commit_due(const struct jbd2 *j)
 {
-    return j->running ? j->running->born + tick_centisecs(COMMIT_AGE) : 0;
+    return j->running && !j->error ? j->running->born + tick_centisecs(COMMIT_AGE) : 0;
 }
 
 /** Whether the log is so full, or so many transactions wait for their places,

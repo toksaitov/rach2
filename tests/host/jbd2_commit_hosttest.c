@@ -160,6 +160,8 @@ static struct {
 } sleeps[FIBERS + 1];
 
 static uint64_t now = 1000;
+static uint32_t jumps;      /* the times everybody slept, and one for so
+                             * long */
 static int threads_run = 1; /* the kernel's threads run (`work_threads_run`) */
 static int scheduler = 1;
 static int faults;     /* the row has the disk or a caller fail, so errors are
@@ -203,6 +205,7 @@ static int step(void)
     }
     if (n == 0 && soonest != 0) {
         now = soonest;
+        jumps++;
         return 1;
     }
     if (n == 0) {
@@ -469,11 +472,13 @@ struct vol {
     uint32_t *waits, *waiting, nwaiting;
     uint32_t requests;
     uint32_t events;
-    uint32_t fail_at; /* the event that fails, from 1, or 0 */
-    int fail_on;      /* and all after it */
-    uint32_t last;    /* what the log got last: JBD2_COMMIT, JBD2_SUPER_V2, 0 */
-    enum flush lies;  /* the flush that puts nothing out */
-    uint64_t seconds; /* the last commit's time */
+    uint32_t fail_at;  /* the event that fails, from 1, or 0 */
+    int fail_on;       /* and all after it */
+    uint32_t abort_at; /* the event at whose end another process aborts, or 0 */
+    uint32_t notes;    /* the writes of the superblock after an abort */
+    uint32_t last;     /* what the log got last: JBD2_COMMIT, JBD2_SUPER_V2, 0 */
+    enum flush lies;   /* the flush that puts nothing out */
+    uint64_t seconds;  /* the last commit's time */
 
     /* The cache. */
     struct bbuf bufs[BUFFERS];
@@ -708,6 +713,9 @@ static void event_over(struct vol *v)
 {
     uint32_t i;
 
+    if (v->events == v->abort_at && !v->j->error) {
+        jbd2_abort(v->j, -EIO);
+    }
     if (!v->judged || v->events < v->cut_from || roll(cut_every) != 0) {
         return;
     }
@@ -800,8 +808,16 @@ int block_request_flags(block_device_t *dev, int write, uint64_t lba, uint32_t n
     for (i = 0; i < n / per; i++) {
         CHECK(jbd2_log_holds(&v->log, lba / per + i), "block %llu is not the log's", lba / per + i);
     }
+    for (i = 0; i < n / per; i++) {
+        /* A copied block that begins as a record does is escaped. */
+        CHECK(big(p + i * v->size, 4) != JBD2_MAGIC || big(p + 4, 4) == JBD2_SUPER_V2 ||
+                  (v->j->committing && big(p + i * v->size + 8, 4) == v->j->committing->tid),
+              "a block in the log that passes for a record");
+    }
     (void)jbd2_log_block(&v->log, 0, &super);
     v->last = lba == super * per ? JBD2_SUPER_V2 : 0;
+    CHECK(!v->j->error || (v->last != 0 && v->notes++ == 0),
+          "a write to the log after an abort, or its error noted twice");
     CHECK(v->last == 0 || (n == per && big(p, 4) == JBD2_MAGIC && big(p + 4, 4) == JBD2_SUPER_V2),
           "no superblock in the superblock's place");
     if (big(p, 4) == JBD2_MAGIC && big(p + 4, 4) == JBD2_COMMIT) {
@@ -989,7 +1005,7 @@ static int ops_data(void *arg, uint64_t file, uint64_t first, uint64_t last)
 
     CHECK(first == 0 && last == v->size - 1, "a range that no file asked for");
     b = bcache_get(&v->dev, v->first / (BCACHE_BLOCK_BYTES / v->size) + n);
-    rc = bcache_write_unflushed(b);
+    rc = v->aborted ? v->aborted : bcache_write_unflushed(b);
     bcache_release(b);
     return rc;
 }
@@ -1000,7 +1016,7 @@ static void ops_committed(void *arg, uint32_t tid)
     struct vol *v = arg;
 
     CHECK(tid == v->committed + 1, "transaction %u committed after %u", tid, v->committed);
-    CHECK(!jbd2_tid_before(v->j->done_tid, v->committed), "a waiter woken before its commit");
+    CHECK(v->j->done_tid == tid - 1, "a waiter woken before the blocks are free");
     v->committed = tid;
     commits++;
     event_over(v);
@@ -1303,7 +1319,7 @@ static void fill(uint8_t *p, uint32_t n)
     }
     if (n >= 8 && stamp % 4 == 0) {
         big_put(p, JBD2_MAGIC);
-        big_put(p + 4, 1 + stamp / 4 % 5);
+        big_put(p + 4, 1 + stamp / 4 % 5); /* and what follows is no ID */
     }
 }
 
@@ -1379,8 +1395,10 @@ static int may_give(const struct vol *v, uint32_t blk)
 /** Wait for the commit of `tid`. */
 static int commit_wait(struct vol *v, uint32_t tid)
 {
+    uint32_t was = jumps;
     int rc = jbd2_commit_wait(v->j, tid);
 
+    CHECK(jumps == was, "a commit asked for comes by its age only");
     CHECK(rc == 0 ? !jbd2_tid_before(v->committed, tid) : faults && rc == v->aborted,
           "a wait for transaction %u ends with %d and %u committed", tid, rc, v->committed);
     return rc;
@@ -1561,26 +1579,30 @@ static void flush_rows(void)
     faults = 0;
 }
 
-/** Each write and each flush of `scene` fails, once and from then on. Every
- * wait ends, the volume is what the last commit left, and no memory is lost. */
+/** Each write and each flush of `scene` fails, once or from then on, or passes
+ * and another process aborts the journal there. Every wait ends, the volume is
+ * what the last commit left, and no memory is lost. */
 static void fail_rows(void)
 {
     static const uint32_t kinds[] = {0, 2, 6};
+    static const char *const hows[] = {"a failed write", "failed writes", "an abort beside"};
     uint32_t i, at, events, good;
 
-    for (i = 0; i < 2 * sizeof(kinds) / sizeof(kinds[0]); i++) {
-        row = "a failed write";
+    for (i = 0; i < 3 * sizeof(kinds) / sizeof(kinds[0]); i++) {
+        row = hows[i % 3];
         cut_modes = 2;
         dice = 77;
-        begin(&formats[kinds[i / 2]], 5, 6);
+        begin(&formats[kinds[i / 3]], 5, 6);
         scene();
         events = V->events;
         (void)end();
         faults = 1;
         for (at = 1, good = 0; good < 2; at++) {
-            begin(&formats[kinds[i / 2]], 5, 6);
-            V->fail_at = V->cut_from = at;
-            V->fail_on = (int)(i % 2);
+            begin(&formats[kinds[i / 3]], 5, 6);
+            V->cut_from = at;
+            V->fail_at = i % 3 == 2 ? 0 : at;
+            V->fail_on = i % 3 == 1;
+            V->abort_at = i % 3 == 2 ? at : 0;
             scene();
             good = end() == 0 ? good + 1 : 0;
         }
@@ -1599,19 +1621,24 @@ static void abort_commit(void)
     ended++;
 }
 
-/** Waits for more room than the log has beside the handle that is open. */
+static uint32_t abort_blocks; /* that `abort_room` asks for */
+
+/** Waits for more room than its transaction or the log has beside the handle
+ * that is open. */
 static void abort_room(void)
 {
     struct jbd2_handle h;
 
-    CHECK(start(V, &h, 200, 0) == -EIO, "a handle after an abort");
+    CHECK(start(V, &h, abort_blocks, 0) == -EIO, "a handle after an abort");
     ended++;
 }
 
-/** Has a handle open, and is refused in the middle of its call. */
+/** Has a handle open, is refused in the middle of its call, and ends it when
+ * the others, who are not to wait for that, have gone. */
 static void abort_handle(void)
 {
     struct jbd2_handle h;
+    uint32_t i;
 
     (void)start(V, &h, 100, 0);
     (void)change(V, &h, 0, 0);
@@ -1619,6 +1646,11 @@ static void abort_handle(void)
         yield();
     }
     CHECK(change(V, &h, 1, 0) == -EIO, "a change after an abort");
+    CHECK(V->j->asked_room == 0, "room asked for after an abort");
+    for (i = 0; i < 1000 && ended < 2; i++) {
+        yield();
+    }
+    CHECK(ended == 2, "those who wait sleep on after an abort");
     jbd2_stop(&h);
     ended++;
 }
@@ -1627,13 +1659,17 @@ static void abort_handle(void)
  * and one for room. */
 static void abort_row(void)
 {
-    uint32_t i;
+    struct jbd2_handle h;
+    uint32_t i, k;
 
     row = "abort";
     faults = 1;
     for (i = 0; i < 20; i++) {
         ended = 0;
         begin(&formats[1], 5, 0);
+        V->j->free = i % 2 ? 200 : V->j->free; /* as if older ones had the
+                                                * rest */
+        abort_blocks = i % 2 ? 120 : 200;
         process(abort_handle);
         process(abort_commit);
         process(abort_room);
@@ -1645,6 +1681,19 @@ static void abort_row(void)
         CHECK(ended == 3 && V->aborted == -EIO, "%u of 3 processes ended", ended);
         (void)end();
     }
+
+    /* An idle thread wakes, notes the error, and then sleeps for good. */
+    begin(&formats[1], 5, 0);
+    (void)start(V, &h, 1, 0);
+    (void)change(V, &h, 0, 0);
+    jbd2_stop(&h);
+    (void)step(); /* the thread learns when it is to commit */
+    k = jumps;
+    jbd2_abort(V->j, -EIO);
+    for (i = 0; i < 100 && step(); i++) {
+    }
+    CHECK(V->halted && jumps == k && i < 100, "the thread sleeps on after an abort, or never does");
+    (void)end();
     faults = 0;
 }
 
@@ -1709,11 +1758,16 @@ static void late_row(void)
     CHECK(!V->j->error && b->journal == jb, "another block's failure counts");
     V->wrote(V->arg, b, sectors(1024, 1024), old, 0);
     CHECK(!b->journal, "a block in its place keeps its record");
-    V->dirt[0] = 0xff; /* it is not there: `wrote` was told so */
-    b->holder = self();
-    (void)bcache_write_unflushed(b);
-    b->holder = -1;
+    (void)start(V, &h, 1, 0);
+    (void)change(V, &h, 1, 0);
+    jbd2_stop(&h);
+    (void)jbd2_sync(V->j);
+    faults = 1;
+    V->wrote(V->arg, b, sectors(1024, 1024), V->marks, -EIO);
+    CHECK(V->j->error == -EIO && b->journal, "a block that cannot be put in its place");
+    V->judged = 0; /* the first of them never went there */
     (void)end();
+    faults = 0;
     threads_run = 1;
 }
 
@@ -1750,6 +1804,16 @@ static void open_row(void)
     }
     kheap_host_pages_left = -1;
     CHECK(rc == 0 && i == 3, "%d pages do not do", i);
+    kheap_host_largest = 4096; /* no memory for another queue */
+    V = v;
+    v = volume(f, 0);
+    CHECK(mount(v, f) == -ENOMEM && !v->j, "a journal without a thread");
+    kheap_host_largest = 1;
+    CHECK(mount(v, f) == -ENOMEM && !v->j, "a journal without a record");
+    kheap_host_largest = 0;
+    jbd2_log_close(&v->log);
+    volume_free(v);
+    v = V;
     big_put(super + JBD2_S_ERRNO, 5); /* as an earlier mount left it */
     faults = 0;
     CHECK(v->events == 0, "an open writes");
@@ -1803,6 +1867,20 @@ static void boot_row(void)
         }
         (void)end();
     }
+    begin(&formats[6], 5, 0);
+    (void)start(V, &h, 1, 0);
+    (void)change(V, &h, 0, 0);
+    jbd2_stop(&h);
+    jbd2_commit_ask(V->j, V->live_tid);
+    while (!V->j->committing) {
+        (void)step();
+    }
+    threads_run = scheduler = 0;
+    k = (uint32_t)jbd2_close(V->j);
+    CHECK((int)k == -EIO && V->aborted == -EIO, "a close in the middle of a commit: %d", (int)k);
+    threads_run = scheduler = 1; /* the thread goes on, and the record is
+                                  * there */
+    (void)end();
     faults = 0;
 }
 
@@ -1839,6 +1917,7 @@ static void load_process(void)
     struct vol *v = V;
     uint32_t i, n, k, most = region_blocks(v) / 2, tid;
 
+    most = most < v->j->most - 10 ? most : v->j->most - 10;
     for (i = 0; i < calls && !v->aborted; i++) {
         n = 1 + roll(roll(4) == 0 ? most : 8);
         if (start(v, &h, n, roll(5)) != 0) {
@@ -1973,10 +2052,10 @@ static const struct {
     const char *name;
     void (*fn)(void);
 } rows[] = {
-    {"formats", format_rows}, {"large", large_row},     {"flushes", flush_rows},
-    {"failures", fail_rows},  {"abort", abort_row},     {"time", time_row},
-    {"late", late_row},       {"open", open_row},       {"boot", boot_row},
-    {"load", load_rows},      {"stacked", stacked_row},
+    {"abort", abort_row},    {"time", time_row},      {"late", late_row},
+    {"open", open_row},      {"boot", boot_row},      {"stacked", stacked_row},
+    {"large", large_row},    {"flushes", flush_rows}, {"formats", format_rows},
+    {"failures", fail_rows}, {"load", load_rows},
 };
 
 int main(int argc, char **argv)

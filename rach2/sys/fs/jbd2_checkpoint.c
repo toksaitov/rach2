@@ -46,11 +46,11 @@ void jbd2_wrote(void *arg, struct bbuf *b, uint32_t sectors, uint64_t version, i
 }
 
 /** Whether the checkpoint of `tx` waits for a block of the held buffer `b` that
- * no younger transaction keeps from its place. */
+ * no younger transaction keeps from its place. After an abort it does not. */
 static int buffer_waits(struct jbd2 *j, const struct bbuf *b, const struct jbd2_tx *tx)
 {
     uint32_t flags = spin_lock_irqsave(&j->lock);
-    const struct jbd2_block *jb = b->journal;
+    const struct jbd2_block *jb = j->error ? 0 : b->journal;
 
     while (jb && !(jb->place_tx == tx && !jb->tx)) {
         jb = jb->beside;
@@ -137,8 +137,8 @@ static int tx_place(struct jbd2 *j, const struct jbd2_tx *tx)
         batch_sort(blk, n);
         for (i = 0; i < n && rc == 0; i++) {
             rc = i > 0 && blk[i] == blk[i - 1] ? 0 : buffer_place(j, tx, blk[i]);
-            rc = rc ? rc : j->error;
         }
+        rc = rc ? rc : j->error;
         sched_service_point();
     }
     return rc;
@@ -200,6 +200,7 @@ static int tail_move(struct jbd2 *j)
     sequence = end ? end->tid : j->running ? j->running->tid : j->next_tid;
     spin_unlock_irqrestore(&j->lock, flags);
     rc = bcache_flush(j->dev);
+    rc = rc ? rc : j->error;
     if (rc == 0) {
         rc = jbd2_super_write(j, sequence, end ? end->log_first : 0);
     }
