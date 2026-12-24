@@ -18,6 +18,7 @@
 #include "../lib/aes.h"
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
+#include "../lib/rcu.h"
 #include "../lib/spinlock.h"
 #include "../proc/process.h"
 #include "../proc/sched.h"
@@ -1462,7 +1463,7 @@ int swap_setup(void)
     _bucket_mask = buckets - 1u;
     _cache_frames = frames;
     _writer = writer;
-    _cache_slot = slots; /* last: `swap_cache_has` looks at it */
+    rcu_assign_pointer(_cache_slot, slots); /* last: `swap_cache_has` looks at it */
 
     (void)shmem_swap_setup(frames); /* which logs a failure: shmem stays in memory */
     return 0;
@@ -1599,8 +1600,14 @@ int swap_area_drain(int index)
 void swap_area_forget(int index)
 {
     uint32_t flags = spin_lock_irqsave(&swap_lock);
+    int i, prio = swap_areas[index].prio;
 
     swap_areas[index].flags = 0;
     zswap_area_off(index);
+    for (i = 0; prio < 0 && i < SWAP_AREAS; i++) {
+        if ((swap_areas[i].flags & SWAP_AREA_USED) && swap_areas[i].prio < prio) {
+            swap_areas[i].prio++;
+        }
+    }
     spin_unlock_irqrestore(&swap_lock, flags);
 }

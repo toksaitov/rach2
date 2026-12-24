@@ -21,8 +21,10 @@
 #include "../lib/kerrno.h"
 #include "../lib/krandom.h"
 #include "../lib/kstring.h"
+#include "../lib/spinlock.h"
 #include "../proc/mutex.h"
 #include "../proc/process.h"
+#include "../proc/smp.h"
 #include "../rtc.h"
 
 /* Linux's swap header (include/linux/swap.h, union swap_header): the
@@ -60,9 +62,23 @@ struct swap_file {
     struct open_file *wres;
 };
 
+/* swapon and swapoff, one at a time, as Linux's swapon_mutex; swapoff keeps it
+ * across the reading back, and nothing else takes it. */
+static struct mutex _swapon_mutex = {0,
+                                     -1,
+                                     0,
+                                     {0}
+#ifdef RACH2_LOCKDEP
+                                     ,
+                                     LOCKDEP_MAP_STATIC("swapon_mutex")
+#endif
+};
+
+/* The areas' files, under `_swapon_mutex`. A slot's `used` changes, and its
+ * path and kind go, under `_rows_lock` too, for the rows of /proc/swaps, which
+ * wait for no swapoff. */
 static struct swap_file _files[SWAP_AREAS];
-static struct mutex _swapon_mutex;
-static int _mutex_ready;
+static struct spinlock _rows_lock = SPINLOCK_INIT_NAMED("swap_rows");
 static int _least_prio = -1; /* the next default priority is one below */
 static int _crypt;           /* 1 when the AES code answers right, -1 when not, 0 before asked */
 
@@ -73,22 +89,16 @@ static uint32_t hdr_word(const uint8_t *h, uint32_t at)
            ((uint32_t)h[at + 3u] << 24);
 }
 
-/** Take the lock of swapon and swapoff, made at the first call, which holds
- * the big lock. */
-static void swapon_lock(void)
-{
-    if (!_mutex_ready) {
-        mutex_init(&_swapon_mutex, "swapon_mutex");
-        _mutex_ready = 1;
-    }
-    mutex_lock(&_swapon_mutex);
-}
-
-/** Let go of what `sf` holds and clear it. */
+/** Let go of what `sf` holds and clear it. The claims are the device tree's,
+ * under the big lock. */
 static void file_release(struct swap_file *sf)
 {
+    uint32_t flags;
+
     if (sf->partition && sf->claim >= 0) {
+        bkl_enter();
         devfs_release_claim(sf->claim);
+        bkl_exit();
     }
     if (sf->wres) {
         fd_ofd_unref(sf->wres);
@@ -96,8 +106,10 @@ static void file_release(struct swap_file *sf)
     if (sf->mnt) {
         vfs_desc_close(sf->mnt, sf->node, sf->handle);
     }
+    flags = spin_lock_irqsave(&_rows_lock);
     k_memset(sf, 0, sizeof(*sf));
     sf->claim = -1;
+    spin_unlock_irqrestore(&_rows_lock, flags);
 }
 
 /**
@@ -106,7 +118,8 @@ static void file_release(struct swap_file *sf)
  * meets them while swap is on. 0; -ENODEV for no such device; -EINVAL for
  * a device that is no window or a loop device, whose transfers go through
  * a file system; -EROFS for a medium that refuses writes; -EBUSY for a
- * range a mount or another area holds.
+ * range a mount or another area holds. Under the big lock, which the device
+ * tree's nodes and claims need.
  */
 static int take_partition(struct swap_file *sf, const struct vfs_stat *st)
 {
@@ -582,7 +595,7 @@ static int area_make(int index, const struct swap_file *sf, const uint8_t *h, ui
 }
 
 /** Whether `ref` names what an area in use holds: its partition's device or
- * its file. The index, or -1. */
+ * its file. The index, or -1. Under the big lock, as `take_partition`. */
 static int area_of(const struct vfs_ref *ref, const struct vfs_stat *st)
 {
     int i;
@@ -615,19 +628,67 @@ static int area_of(const struct vfs_ref *ref, const struct vfs_stat *st)
     return -1;
 }
 
-int swap_on(const char *path, int flags)
+/**
+ * Take what `path` names for `sf`, a cleared record, unless an area has it, and
+ * give its size in bytes in `*bytes`. The big lock is held for the walk and
+ * for the device tree alone: a file's locks are its own. 0 or `swap_on`'s
+ * errno, with what `sf` took by then for `file_release`.
+ */
+static int take_path(struct swap_file *sf, const char *path, uint64_t *bytes)
 {
-    struct swap_file *sf = NULL;
     struct vfs_ref ref;
     struct vfs_stat st;
+    int rc;
+
+    bkl_enter();
+    rc = vfs_resolve(0, path, 0, &ref, 0, 0);
+    if (rc != 0) {
+        bkl_exit();
+        return rc;
+    }
+    vfs_node_lock(&ref);
+    rc = vfs_getattr(ref.mnt, ref.node, &st);
+    if (rc == 0 && area_of(&ref, &st) >= 0) {
+        rc = -EBUSY;
+    }
+    if (rc == 0 && (st.mode & 0170000u) == 0060000u) {
+        rc = take_partition(sf, &st);
+        if (rc == 0) {
+            st.size = block_sectors(sf->view) * BLOCK_SECTOR_SIZE;
+        }
+    } else if (rc == 0 && (st.mode & 0170000u) != 0100000u) {
+        rc = -EINVAL;
+    } else if (rc == 0) {
+        bkl_exit();
+        rc = take_file(sf, &ref);
+        if (rc == 0) {
+            vfs_leave(ref.mnt); /* the open keeps the mount; the node's hold moved to it */
+            vfs_node_unlock(&ref);
+            *bytes = st.size;
+            return 0;
+        }
+        bkl_enter();
+    }
+    vfs_node_unlock(&ref);
+    vfs_ref_release(&ref);
+    bkl_exit();
+    *bytes = st.size;
+    return rc;
+}
+
+int swap_on(const char *path, int flags)
+{
+    struct swap_file *sf;
     uint8_t *page = NULL;
+    uint64_t bytes = 0;
+    uint32_t irq;
     int index, rc, prio;
 
     if (flags & ~(SWAP_FLAG_PREFER | SWAP_FLAG_PRIO_MASK | SWAP_FLAG_DISCARD |
                   SWAP_FLAG_DISCARD_ONCE | SWAP_FLAG_DISCARD_PAGES)) {
         return -EINVAL;
     }
-    swapon_lock();
+    mutex_lock(&_swapon_mutex);
     rc = swap_setup();
     if (rc != 0) {
         mutex_unlock(&_swapon_mutex);
@@ -639,49 +700,19 @@ int swap_on(const char *path, int flags)
         mutex_unlock(&_swapon_mutex);
         return -EPERM; /* Linux's answer once MAX_SWAPFILES are on */
     }
-    rc = vfs_resolve(0, path, 0, &ref, 0, 0);
-    if (rc != 0) {
-        mutex_unlock(&_swapon_mutex);
-        return rc;
-    }
-    vfs_node_lock(&ref);
-    rc = vfs_getattr(ref.mnt, ref.node, &st);
-    if (rc == 0 && area_of(&ref, &st) >= 0) {
-        rc = -EBUSY;
-    }
     sf = &_files[index];
     k_memset(sf, 0, sizeof(*sf));
     sf->claim = -1;
     k_strncpy(sf->path, path, sizeof(sf->path));
     sf->path[sizeof(sf->path) - 1] = '\0';
-    if (rc == 0 && (st.mode & 0170000u) == 0060000u) {
-        rc = take_partition(sf, &st);
-        vfs_node_unlock(&ref);
-        vfs_ref_release(&ref);
-        if (rc == 0) {
-            st.size = block_sectors(sf->view) * BLOCK_SECTOR_SIZE;
-        }
-    } else if (rc == 0 && (st.mode & 0170000u) == 0100000u) {
-        rc = take_file(sf, &ref);
-        if (rc == 0) {
-            vfs_leave(ref.mnt); /* the open keeps the mount; the node's hold moved to it */
-        }
-        vfs_node_unlock(&ref);
-        if (rc != 0) {
-            vfs_ref_release(&ref);
-        }
-    } else {
-        vfs_node_unlock(&ref);
-        vfs_ref_release(&ref);
-        rc = rc ? rc : -EINVAL;
-    }
+    rc = take_path(sf, path, &bytes);
     if (rc == 0) {
         page = kalloc_pages(1, NULL);
         rc = page ? read_header(sf, page) : -ENOMEM;
     }
     prio = (flags & SWAP_FLAG_PREFER) ? (flags & SWAP_FLAG_PRIO_MASK) : _least_prio - 1;
     if (rc == 0) {
-        rc = area_make(index, sf, page, st.size, prio);
+        rc = area_make(index, sf, page, bytes, prio);
     }
     if (page) {
         kfree_pages(page, 1);
@@ -694,13 +725,15 @@ int swap_on(const char *path, int flags)
     if (!(flags & SWAP_FLAG_PREFER)) {
         _least_prio = prio;
     }
+    irq = spin_lock_irqsave(&_rows_lock);
     sf->used = 1;
+    spin_unlock_irqrestore(&_rows_lock, irq);
     swap_area_publish(index);
-    mutex_unlock(&_swapon_mutex);
     klog(KLOG_INFO, "swap", "on: %s, %lu KiB, priority %d, %u runs, %s", sf->path,
          (unsigned long)swap_areas[index].usable * (PAGE_SIZE / 1024u), prio,
          (unsigned)swap_areas[index].extent_count,
          swap_areas[index].xts ? "encrypted" : "not encrypted");
+    mutex_unlock(&_swapon_mutex);
     return 0;
 }
 
@@ -710,15 +743,18 @@ int swap_off(const char *path)
     struct vfs_stat st;
     int index, rc;
 
-    swapon_lock();
+    mutex_lock(&_swapon_mutex);
+    bkl_enter(); /* for the walk and the device tree, as `take_path` */
     rc = vfs_resolve(0, path, 0, &ref, 0, 0);
     if (rc != 0) {
+        bkl_exit();
         mutex_unlock(&_swapon_mutex);
         return rc;
     }
     rc = vfs_getattr(ref.mnt, ref.node, &st);
     index = rc == 0 ? area_of(&ref, &st) : -1;
     vfs_ref_release(&ref);
+    bkl_exit();
     if (rc != 0 || index < 0) {
         mutex_unlock(&_swapon_mutex);
         return rc ? rc : -EINVAL;
@@ -734,16 +770,9 @@ int swap_off(const char *path)
     rc = swap_area_drain(index);
     if (rc == 0) {
         struct swap_area a = swap_areas[index];
-        int i;
 
         swap_area_forget(index);
         if (a.prio < 0) {
-            /* The areas below close the gap, as Linux's swapoff moves them. */
-            for (i = 0; i < SWAP_AREAS; i++) {
-                if (_files[i].used && i != index && swap_areas[i].prio < a.prio) {
-                    swap_areas[i].prio++;
-                }
-            }
             _least_prio++;
         }
         area_free(&a);
@@ -757,15 +786,22 @@ int swap_off(const char *path)
 int swap_area_row(int i, struct swap_row *row)
 {
     const struct swap_area *a;
+    uint32_t flags;
+    int used;
 
-    if (i < 0 || i >= SWAP_AREAS || !_files[i].used) {
+    if (i < 0 || i >= SWAP_AREAS) {
         return 0;
     }
     a = &swap_areas[i];
-    row->path = _files[i].path;
-    row->partition = _files[i].partition;
-    row->size_kib = (uint64_t)a->usable * (PAGE_SIZE / 1024u);
-    row->used_kib = (uint64_t)a->inuse * (PAGE_SIZE / 1024u);
-    row->prio = a->prio;
-    return 1;
+    flags = spin_lock_irqsave(&_rows_lock);
+    used = _files[i].used;
+    if (used) {
+        k_memcpy(row->path, _files[i].path, sizeof(row->path));
+        row->partition = _files[i].partition;
+        row->size_kib = (uint64_t)a->usable * (PAGE_SIZE / 1024u);
+        row->used_kib = (uint64_t)a->inuse * (PAGE_SIZE / 1024u);
+        row->prio = a->prio;
+    }
+    spin_unlock_irqrestore(&_rows_lock, flags);
+    return used;
 }

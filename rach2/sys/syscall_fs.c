@@ -12821,11 +12821,14 @@ long sys_swapon(isr_params_t *params)
     int flags = (int)SC_ARG(params, 1);
     char *path;
     int32_t rc;
+    int big;
 
     if (!proc_capable(current_proc, CAP_SYS_ADMIN)) {
         return -EPERM;
     }
+    big = big_take(); /* the working directory's path */
     rc = path_from_user(AT_FDCWD, upath, &path);
+    big_give(big);
     if (rc != 0) {
         return rc;
     }
@@ -12844,11 +12847,14 @@ long sys_swapoff(isr_params_t *params)
     const char __user *upath = (const char __user *)SC_ARG(params, 0);
     char *path;
     int32_t rc;
+    int big;
 
     if (!proc_capable(current_proc, CAP_SYS_ADMIN)) {
         return -EPERM;
     }
+    big = big_take(); /* the working directory's path */
     rc = path_from_user(AT_FDCWD, upath, &path);
+    big_give(big);
     if (rc != 0) {
         return rc;
     }
