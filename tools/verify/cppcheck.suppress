@@ -57,6 +57,11 @@ unusedStructMember:*sys/mm/lru.c
 unusedStructMember:*sys/mm/rmap.c
 unusedStructMember:*sys/proc/controllers/memory.c
 
+# The mount table's array and a mount's strings begin with the head that their
+# free waits a grace period by; `call_rcu` and the callback reach it by
+# the block's address, never by the member's name.
+unusedStructMember:*sys/fs/vfs.c
+
 # tap.c's `struct tap_ifreq_shape` mirrors Linux's `struct ifreq` only for its
 # size, the bytes TUNSETIFF and TUNGETIFF copy; nothing reads its members.
 unusedStructMember:*sys/network/driver/tap.c

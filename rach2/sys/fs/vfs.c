@@ -3721,7 +3721,7 @@ static int walk_hops(const struct walk *w, const struct vfs_ref *root)
 static int walk_hop(struct walk *w, struct vfs_mount *root)
 {
     const char *p = w->p;
-    struct vfs_ref next;
+    struct vfs_ref next = {NULL, NULL};
     int rc = walk_take_holds(w, NULL, 0); /* `walk_seen_still` is asked at the end */
 
     while (*p == '/') {
@@ -4497,7 +4497,7 @@ static int walk_past_file(struct walk *w)
 static int walk_step(struct walk *w)
 {
     char *comp = w->comp;
-    void *found;
+    void *found = NULL;
     int len, rc = walk_search(w);
 
     if (rc != 0) {
@@ -11360,7 +11360,7 @@ int vfs_fs_make(const char *type, const char *source, uint32_t flags, const char
 {
     char top[] = "/";
     struct mount_ask ask;
-    struct vfs_mount *m;
+    struct vfs_mount *m = NULL;
     int big, rc;
 
     ask.type = mount_type_named(type);
