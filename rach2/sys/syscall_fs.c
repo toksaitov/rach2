@@ -9510,7 +9510,7 @@ static long device_lseek(fd_entry_t *entry, long long offset, int whence, uint64
 static int seek_needs_attrs(const struct open_file *ofd, int whence)
 {
     return (whence != 0 && whence != 1) || !ofd->vmnt ||
-           (ofd->vmnt->type != &vfs_ext2_type && ofd->vmnt->type != &vfs_tmpfs_type) ||
+           (!ext2_drives(ofd->vmnt->type) && ofd->vmnt->type != &vfs_tmpfs_type) ||
            vfs_mount_gone(ofd->vmnt);
 }
 
@@ -9769,7 +9769,7 @@ static int32_t file_read_plain(struct open_file *ofd, char __user *buf, uint32_t
     if (!direct_to_device(ofd) && filecache_file_read(cached, buf, count, pos, &r, &cut)) {
         return r;
     }
-    paged = vfs_mount_base(cached->vmnt)->type == &vfs_ext2_type;
+    paged = ext2_drives(vfs_mount_base(cached->vmnt)->type);
     do {
         piece = count - done;
         if (paged && piece > PAGE_SIZE - (uint32_t)((pos + done) % PAGE_SIZE)) {
@@ -11810,7 +11810,7 @@ static int handle_decodable(const struct vfs_mount *m)
 {
     const struct vfs_type *t = m ? vfs_mount_base(m)->type : NULL;
 
-    return t == &vfs_ext2_type || t == &vfs_tmpfs_type;
+    return t && (ext2_drives(t) || t == &vfs_tmpfs_type);
 }
 
 /** Put in `kst` what it says of the mount `m` its file is on, which the caller

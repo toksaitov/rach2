@@ -39,7 +39,7 @@ static char *first_name(struct ovl_node *n)
  * over the hold of an overlay node (`ext2_kept`). */
 static int closes(const struct ovl_fs *fs, unsigned i)
 {
-    return fs->layer[i].mnt && fs->layer[i].mnt->type == &vfs_ext2_type;
+    return fs->layer[i].mnt && ext2_drives(fs->layer[i].mnt->type);
 }
 
 void ovl_real_set(struct ovl_node *n, unsigned i, void *real)

@@ -344,7 +344,7 @@ int overlay_map_upper(const struct vfs_mount *mnt, const void *handle)
 {
     const struct ovl_file *f = handle;
 
-    return overlay_upper(mnt, handle) && f->real.vmnt->type == &vfs_ext2_type;
+    return overlay_upper(mnt, handle) && ext2_drives(f->real.vmnt->type);
 }
 
 struct fd_entry *overlay_behind(const struct vfs_mount *mnt, void *handle)
@@ -648,7 +648,7 @@ static int take_layer(struct vfs_mount *mnt, const char *path, struct vfs_ref *r
         return rc;
     }
     real = ref->mnt;
-    if (real->type != &vfs_ext2_type && real->type != &vfs_tmpfs_type) {
+    if (!ext2_drives(real->type) && real->type != &vfs_tmpfs_type) {
         rc = -EOPNOTSUPP;
     } else if (write && vfs_mount_rdonly(real)) {
         rc = -EROFS;

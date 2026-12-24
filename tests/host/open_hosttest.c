@@ -323,8 +323,10 @@ const struct vfs_type vfs_krffs_volume_type = {"krffs", 0, &model_type_ops, 0};
 const struct vfs_type vfs_vfat_type = {"vfat", 0, &model_type_ops, 0};
 const struct vfs_type vfs_exfat_type = {"exfat", 0, &model_type_ops, 0};
 /* ext2, the type whose files a shared mapping keeps pages of, for the race
- * row, unserialised as it is. */
-const struct vfs_type vfs_ext2_type = {"ext2", 0, &model_type_ops, 0};
+ * row, unserialised as it is. The driver's types are told by their operations,
+ * so it has a table of its own. */
+static const struct vfs_ops model_ext2_ops;
+const struct vfs_type vfs_ext2_type = {"ext2", 0, &model_ext2_ops, 0};
 /* tmpfs's type, which no mount of the rows has. */
 const struct vfs_type vfs_tmpfs_type = {"tmpfs", 0, &model_type_ops, 0};
 const struct vfs_type vfs_devfs_type = {"devfs", 0, &model_type_ops, 0};

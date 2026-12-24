@@ -35,6 +35,15 @@
  */
 extern const struct vfs_type vfs_ext2_type;
 
+/** The types `ext3` and `ext4` of the same driver, with the same constructor
+ * and operations: a volume mounts as any of the three, and its features alone
+ * say what is done with it. */
+extern const struct vfs_type vfs_ext3_type;
+extern const struct vfs_type vfs_ext4_type;
+
+/** Whether the type `type`, not NULL, is one of this driver's three. */
+#define ext2_drives(type) ((type)->ops == vfs_ext2_type.ops)
+
 /** Whether a `put` of the held `node` of `mnt`, were it the last, would write
  * nothing and only free memory: the inode is linked, no change of it waits
  * for a store, no block it shares waits for its fsync, and the mount has no

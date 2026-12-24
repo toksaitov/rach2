@@ -1565,7 +1565,7 @@ int32_t exec_map_file(const struct vfs_ref *ref, const struct vfs_stat *vst, str
     e.type = FD_TYPE_FILE;
     e.flags = FD_FLAG_READ;
     e.ofd = ofd;
-    disk = filemap_mapped(&e)->ofd->vmnt->type == &vfs_ext2_type ||
+    disk = ext2_drives(filemap_mapped(&e)->ofd->vmnt->type) ||
            overlay_map_upper(ref->mnt, ofd->fhandle);
     *map = filemap_private(&e, NULL, disk);
     fd_ofd_unref(ofd);
@@ -8944,7 +8944,7 @@ static int32_t mmap_file(fd_entry_t *e, int shared, struct map_source *src)
     if (rc != 0) {
         return rc;
     }
-    disk = mapped->ofd->vmnt->type == &vfs_ext2_type ||
+    disk = ext2_drives(mapped->ofd->vmnt->type) ||
            overlay_map_upper(mapped->ofd->vmnt, mapped->ofd->fhandle);
     if (shared && !sh && !disk && (src->prot & VM_PROT_WRITE)) {
         return -ENODEV;
@@ -8954,7 +8954,7 @@ static int32_t mmap_file(fd_entry_t *e, int shared, struct map_source *src)
         return writable;
     }
     src->type = shared && (sh || disk) ? VM_SHARED : VM_FILE;
-    src->thp = e->ofd->vmnt->type == &vfs_ext2_type ? MAP_THP_FILE : MAP_THP_NONE;
+    src->thp = ext2_drives(e->ofd->vmnt->type) ? MAP_THP_FILE : MAP_THP_NONE;
     return mmap_file_make(e, shared, sh, writable, disk, src);
 }
 

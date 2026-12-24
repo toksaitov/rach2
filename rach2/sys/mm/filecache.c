@@ -175,7 +175,7 @@ static int fc_file_of(struct vfs_mount *mnt, void *node, struct fc_file *f)
         return 0;
     }
     base = mnt->bind_of ? mnt->bind_of : mnt;
-    if (base->type != &vfs_ext2_type || vfs_getattr(mnt, node, &st) != 0 ||
+    if (!ext2_drives(base->type) || vfs_getattr(mnt, node, &st) != 0 ||
         (st.mode & 0170000u) != 0100000u) {
         return 0;
     }
@@ -1859,7 +1859,7 @@ int filecache_keeps(const struct fd_entry *e)
 
 int filecache_keeps_type(const struct vfs_mount *mnt)
 {
-    return mnt && vfs_mount_base(mnt)->type == &vfs_ext2_type;
+    return mnt && ext2_drives(vfs_mount_base(mnt)->type);
 }
 
 void filecache_store_node(struct vfs_mount *mnt, void *node, uint32_t pgoff, const void *buf,
