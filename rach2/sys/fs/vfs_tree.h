@@ -175,6 +175,16 @@ uint32_t vfs_mount_others(const struct vfs_mount *m);
  * it. */
 int vfs_umount_busy(const struct vfs_mount *m, int spread);
 
+/** Let nobody enter the copies of `m` that an unmount of it takes along, until
+ * `vfs_copies_open` in the same hold of the tree lock, and return one that an
+ * operation is on, or NULL. With NULL no user comes to a copy before that call,
+ * so that `vfs_umount_busy` answers for as long. */
+struct vfs_mount *vfs_copies_shut(const struct vfs_mount *m);
+
+/** Let operations enter the copies that `vfs_copies_shut` shut. An unmount that
+ * goes through has taken them from view by then. */
+void vfs_copies_open(void);
+
 /** Mark `m` as going, for `vfs_umount_take`. */
 void vfs_umount_mark(struct vfs_mount *m);
 
