@@ -15,11 +15,14 @@ its last `cut.group=`.
 A cut at entry C of the log keeps every write before the last flush F before
 C, and of the writes between F and C each with a chance drawn for the cut, as
 a disk with a volatile cache keeps them when its power is cut: what a flush
-answered is on the medium, and of what came after it any part may be. The
-cuts are taken at each flush, just before it and a few writes after it, and
-at a random point between flushes, all from one seed, which is printed. With
-`--kills`, a cut after each write also keeps every write before it, as a stop
-of the kernel or a kill of QEMU leaves the disk.
+answered is on the medium, and of what came after it any part may be. A write
+of several blocks counts as one write of each, since a disk may keep a part of
+it. The cuts are taken at each flush, just before it and a few writes after
+it, and at a random point between flushes, all from one seed, which is
+printed. With `--kills`, a cut after each write the guest sent also keeps
+every write before it, as a stop of the kernel or a kill of QEMU leaves the
+disk, and one inside a write of several blocks keeps the first of them, as
+many as the seed says.
 
 The volume each cut leaves is judged by e2fsck -fn and by reading it here:
 e2fsck must finish and may find only what ext2.Readme.md allows after a stop,
@@ -57,8 +60,9 @@ written too early and the block it needed first.
 
 With `--every`, the power goes after each write, and of the writes since the
 last flush the cut keeps every one, every one but one, for each of them, the
-last alone, and two parts drawn by the seed (`Run.every`). Each request is
-kept or lost whole, where a disk may keep a part of one. With `--mount`, each
+last alone, and two parts drawn by the seed (`Run.every`). These are writes as
+the guest sent them; of one of several blocks two cuts more keep some of the
+blocks, with every write before it and alone. With `--mount`, each
 volume that a cut leaves and that passes is then mounted writable by KERNEL,
 with the root ROOT, in QEMU, so that the kernel's check repairs it, MOUNTS
 volumes to a boot (`Mounter`), and judged again: e2fsck -fn may then find
@@ -358,6 +362,23 @@ def parse(path):
             raise ValueError("log entry %d writes nothing" % len(entries))
         at = end
     return entries, log
+
+
+def parted(entries, bsize):
+    """`entries` with each write of several blocks of `bsize` bytes as one
+    write of each block, since a disk that loses its power may keep some of
+    them alone. Each part ends in the log where the write ended."""
+    out = []
+    for e in entries:
+        at, end = e.disk, e.disk + e.length
+        while at < end:
+            n = min(end, (at // bsize + 1) * bsize) - at
+            data = None if e.data is None else e.data + at - e.disk
+            out.append(Entry(False, at, n, data, e.end))
+            at += n
+        if e.flush:
+            out.append(e)
+    return out
 
 
 def prefix(entries, size):
@@ -1140,8 +1161,11 @@ class Run:
         self.stored = Stored(self.notes, self.entries)
 
     def logged(self):
-        """The entries of the run's log, and its bytes."""
-        return parse(os.path.join(self.work, "log"))
+        """The entries of the run's log, each write as one of each block
+        (`parted`), and the log's bytes."""
+        entries, log = parse(os.path.join(self.work, "log"))
+        with open(os.path.join(self.work, "base.img"), "rb") as f:
+            return parted(entries, Volume(f.read(8192)).bsize), log
 
     def windows(self):
         """Each synced file's kind, paths, the note from which it had each,
@@ -1288,15 +1312,29 @@ class Run:
             moved = self.moved_cache[key] = frozenset(names)
         return moved
 
+    def sent(self):
+        """Each write as the guest sent it, as the range of its parts among
+        the entries: they end in the log where the write does (`parted`)."""
+        out = []
+        for k, e in enumerate(self.entries):
+            if e.flush:
+                continue
+            if out and self.entries[k - 1].end == e.end:
+                out[-1] = range(out[-1].start, k + 1)
+            else:
+                out.append(range(k, k + 1))
+        return out
+
     def cuts(self, kills=False):
         """The cuts, each (C, F, kept): the entry C before which the power
         goes, the last flush F before it, -1 when there is none, and the
         entries after F that the disk kept, each with a chance drawn for the
         cut. Between two flushes come PER_FLUSH cuts at the later flush,
-        PER_FLUSH a few writes after the earlier one, and PER_FLUSH at a
-        random write between. With `kills`, a cut after each write keeps
+        PER_FLUSH a few blocks after the earlier one, and PER_FLUSH at a
+        random block between. With `kills`, a cut after each write keeps
         every write before it too, as a stop of the kernel or a kill of QEMU
-        leaves the disk."""
+        leaves the disk, and for a write of several blocks so does one after
+        a number of its blocks drawn by the seed."""
         rng = random.Random(self.seed)
         flushes = [k for k, e in enumerate(self.entries) if e.flush]
         ends = flushes + [len(self.entries)]
@@ -1315,13 +1353,12 @@ class Run:
                     out.append((writes[j] + 1 if j < len(writes) - 1 else f, last,
                                 [k for k in writes[:j + 1] if rng.random() < p]))
         self.kills = 0
-        last = -1
-        for k, e in enumerate(self.entries if kills else []):
-            if e.flush:
-                last = k
-                continue
-            out.append((k + 1, last, list(range(last + 1, k + 1))))
-            self.kills += 1
+        for w in self.sent() if kills else []:
+            n = bisect.bisect_left(flushes, w.start)
+            last = flushes[n - 1] if n else -1
+            for c in {w.stop, rng.randint(w.start + 1, w.stop)} if len(w) > 1 else {w.stop}:
+                out.append((c, last, range(last + 1, c)))
+                self.kills += 1
         out.sort(key=lambda cut: (cut[1], cut[0]))
         return out
 
@@ -1329,43 +1366,46 @@ class Run:
         """The cuts at every write, each (C, F, kept) as in `cuts`: for each
         write W after the last flush F, the power goes after W with every
         write since F kept, with each one of them but W lost, with W alone
-        kept, and with SUBSETS parts of them drawn by the seed; and once
-        after each flush with none of the writes after it kept. Two writes
-        after F so reach the medium in either order, one kept and the other
-        lost, at every point at which both were sent. A write lost whose
-        bytes a later kept write covers whole changes nothing, and is not
-        cut again."""
+        kept, and with SUBSETS parts of them drawn by the seed; for a W of
+        several blocks, with some of its blocks drawn by the seed, once
+        with every write before it and once alone; and once after each flush
+        with none of the writes after it kept. Two writes after F so reach
+        the medium in either order, one kept and the other lost, at every
+        point at which both were sent. A write lost whose bytes later kept
+        ones cover whole changes nothing, and is not cut again."""
         rng = random.Random(self.seed)
         cover = self.covered()
         out = []
         last = -1
-        self.spans = 0
-        for k, e in enumerate(self.entries):
-            if e.flush:
-                last = k
-                continue
-            writes = list(range(last + 1, k + 1))
-            if k == last + 1:
-                out.append((k, last, []))
+        before = []
+        self.spans = self.kills = 0
+        for w in self.sent():
+            if w.start and self.entries[w.start - 1].flush:
+                last = w.start - 1
+                before = []
+            writes = list(range(last + 1, w.stop))
+            earlier = writes[:-len(w)]
+            if not before:
+                out.append((w.start, last, []))
                 self.spans += 1
-            seen = {tuple(writes)}
-            out.append((k + 1, last, writes))
-            for j in writes[:-1]:
-                if cover[j] <= k:
-                    continue
-                kept = [x for x in writes if x != j]
-                seen.add(tuple(kept))
-                out.append((k + 1, last, kept))
-            if len(writes) > 1 and (k,) not in seen:
-                seen.add((k,))
-                out.append((k + 1, last, [k]))
-            for _ in range(SUBSETS if len(writes) > 2 else 0):
+            kept = [writes]
+            kept += [[x for x in writes if x not in j] for j in before
+                     if max(cover[x] for x in j) >= w.stop]
+            kept.append(list(w))
+            if len(w) > 1:
                 p = rng.random()
-                kept = [x for x in writes if rng.random() < p]
-                if tuple(kept) not in seen:
-                    seen.add(tuple(kept))
-                    out.append((k + 1, last, kept))
-        self.kills = sum(1 for e in self.entries if not e.flush)
+                some = [x for x in w if rng.random() < p]
+                kept += [earlier + some, some]
+            for _ in range(SUBSETS if len(before) > 1 else 0):
+                p = rng.random()
+                kept.append([x for x in writes if rng.random() < p])
+            seen = set()
+            for some in kept:
+                if tuple(some) not in seen:
+                    seen.add(tuple(some))
+                    out.append((w.stop, last, some))
+            before.append(w)
+            self.kills += 1
         out.sort(key=lambda cut: (cut[1], cut[0]))
         return out
 
@@ -1870,10 +1910,10 @@ def main(argv):
         return 1
     run = Run(args[0], seed)
     entries = run.entries
-    writes = sum(1 for e in entries if not e.flush)
-    flushes = len(entries) - writes
-    print("replay: seed %d: %d writes, %d flushes, %d synced files"
-          % (seed, writes, flushes, len(run.synced)), flush=True)
+    blocks = sum(1 for e in entries if not e.flush)
+    flushes = len(entries) - blocks
+    print("replay: seed %d: %d writes of %d blocks, %d flushes, %d synced files"
+          % (seed, len(run.sent()), blocks, flushes, len(run.synced)), flush=True)
     whole = Image(run, os.path.join(run.work, "whole.img"))
     try:
         whole.advance(len(entries))
@@ -1905,7 +1945,7 @@ def main(argv):
     if not failed:
         print("replay: pass: %d cuts, seed %d" % (len(cuts), seed))
         return 0
-    failed.sort()
+    failed.sort(key=lambda cut: cut[:2])
     kinds = {}
     for c, f, kept, faults in failed:
         for name in set(map(kind, faults)):
