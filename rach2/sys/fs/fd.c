@@ -596,16 +596,15 @@ static int ofd_idle(void *arg)
  * The description lock comes before the namespace lock, as Linux's
  * `f_pos_lock` (fs/file.c:1167) comes before `i_rwsem`: a read(2) holds the
  * description and may fault into a file mapping, whose fill takes the
- * namespace lock (`fs_read_at`). `busy` is taken by an atomic exchange,
- * since a read of a file of a type that sets `reads_unlocked` takes it
- * without the big lock; the waiter is on the queue before it looks again,
- * so the give's wake does not pass it by. The give wakes the queue only
- * when it has a sleeper, as Linux's `__mutex_unlock_slowpath` wakes only
- * with a waiter recorded: a wake of an empty queue costs a pass with
- * interrupts off, on every read and seek. Its exchange is a full barrier
- * before the read of the queue, and a waiter passes one between its filing
- * and its test (`wq_wait`), so either the waiter sees the lock free or the
- * give sees the waiter.
+ * namespace lock (`fs_read_at`). `busy` is taken by an atomic exchange, since
+ * two processors may take it at once; the waiter is on the queue before it
+ * looks again, so the give's wake does not pass it by. The give wakes the queue
+ * only when it has a sleeper, as Linux's `__mutex_unlock_slowpath` wakes only
+ * with a waiter recorded: a wake of an empty queue costs a pass with interrupts
+ * off, on every read and seek. Its exchange is a full barrier before the read
+ * of the queue, and a waiter passes one between its filing and its test
+ * (`wq_wait`), so either the waiter sees the lock free or the give sees the
+ * waiter.
  */
 void fd_ofd_lock(struct open_file *ofd)
 {
@@ -614,16 +613,10 @@ void fd_ofd_lock(struct open_file *ofd)
     while (arch_atomic_cmpxchg(busy, 0, 1) != 0) {
         wq_wait_event_nointr(&ofd_rec_of(ofd)->wq, ofd_idle, ofd);
     }
-    if (ofd->vmnt && ofd->vmnt->type->ns_serialised) {
-        vfs_ns_lock(ofd->vmnt);
-    }
 }
 
 void fd_ofd_unlock(struct open_file *ofd)
 {
-    if (ofd->vmnt && ofd->vmnt->type->ns_serialised) {
-        vfs_ns_unlock(ofd->vmnt);
-    }
     (void)arch_atomic_xchg((volatile unsigned int *)&ofd->busy, 0);
     if (wq_active(&ofd_rec_of(ofd)->wq)) {
         wq_wake_all(&ofd_rec_of(ofd)->wq);
@@ -645,72 +638,6 @@ int fd_node_busy(struct vfs_mount *mnt, void *node)
         spin_unlock_irqrestore(&ofd_lists[i].lock, flags);
     }
     return busy;
-}
-
-int fd_ofd_holders(const struct vfs_mount *mnt, const void *node, const struct open_file *going)
-{
-    struct ofd_rec *rec;
-    uint32_t flags, i;
-    int held = 0;
-
-    for (i = 0; i < NR_CPUS; i++) {
-        flags = spin_lock_irqsave(&ofd_lists[i].lock);
-        for (rec = ofd_lists[i].first; rec; rec = rec->next) {
-            if (rec->ofd.vmnt && vfs_mount_base(rec->ofd.vmnt) == vfs_mount_base(mnt) &&
-                rec->ofd.vnode == node && (&rec->ofd != going || rec->ofd.refcount > 1)) {
-                held++;
-            }
-        }
-        spin_unlock_irqrestore(&ofd_lists[i].lock, flags);
-    }
-    return held;
-}
-
-/** Move what the description of `rec` holds of the file `from` of `mnt` to
- * `to`, for `fd_ofd_repoint`. `ofd_lock` and the lock of its list are held. */
-static void ofd_repoint(struct ofd_rec *rec, struct vfs_mount *mnt, const void *from, void *to)
-{
-    if (rec->ofd.access_mnt == mnt && rec->ofd.access_node == from) {
-        if (rec->ofd.access) {
-            access_leave(rec, mnt, from, rec->ofd.access);
-            if (access_join(rec, mnt, to, rec->ofd.access) != 0) {
-                access_count_writer(&rec->ofd, -1);
-                rec->ofd.access = 0;
-                rec->ofd.access_writes = 0;
-            }
-        }
-        rec->ofd.access_node = to;
-    }
-    if (rec->ofd.vmnt != mnt) {
-        return;
-    }
-    if (rec->ofd.vnode == from) {
-        rec->ofd.vnode = to;
-    }
-    if (mnt->type == &vfs_krffs_type && rec->ofd.fhandle == from) {
-        rec->ofd.fhandle = to;
-    }
-}
-
-/**
- * The root's adapter, `vfs_krffs_type`, uses the node as the handle of an
- * open too, so the handle moves with the node; a mounted KRFFS volume's
- * handle is an open record of its own, which stays where it is.
- */
-void fd_ofd_repoint(struct vfs_mount *mnt, const void *from, void *to)
-{
-    uint32_t flags = spin_lock_irqsave(&ofd_lock);
-    struct ofd_rec *rec;
-    uint32_t i;
-
-    for (i = 0; i < NR_CPUS; i++) {
-        spin_lock(&ofd_lists[i].lock);
-        for (rec = ofd_lists[i].first; rec; rec = rec->next) {
-            ofd_repoint(rec, mnt, from, to);
-        }
-        spin_unlock(&ofd_lists[i].lock);
-    }
-    spin_unlock_irqrestore(&ofd_lock, flags);
 }
 
 /** Let go of one reference to `t`, and of its base's with the last. */
@@ -802,31 +729,28 @@ static int node_end_big(const struct vfs_mount *mnt)
 
 /**
  * Whether the end of description `ofd`, whose count reached 0, needs the big
- * lock: for a pin that it holds, for a node on a type whose `release` and `put`
- * run under the lock (`ends_unlocked`), or for an inotify watch that may want
- * its close (`inotify_desc_wanted`). A tree of mounts ends under the locks of
- * the mounts. Linux's last `fput` of a file takes no lock but its own
+ * lock: for a node on a type whose `release`, `put` and `unpin` run under the
+ * lock (`ends_unlocked`). A tree of mounts ends under the locks of the mounts.
+ * Linux's last `fput` of a file takes no lock but its own
  * (`__fput`, fs/file_table.c:442). The access reservation goes under `ofd_lock`
  * alone, and the name record puts its directory as the description its file
- * (`vfs_name_put`), except on the KRFFS root, whose description names no mount.
- * The description's record locks go under their list's lock (`lock_ofd_gone`).
+ * (`vfs_name_put`).
+ * The description's record locks go under their list's lock (`lock_ofd_gone`),
+ * and the report of the close to inotify under inotify's (`inotify_desc`).
  */
 static int ofd_end_big(const struct open_file *ofd)
 {
-    return ofd->pin || node_end_big(ofd->vmnt) || node_end_big(ofd->dev_mnt) ||
-           node_end_big(ofd->synth_mnt) || (!ofd->vmnt && (ofd->name || ofd->access)) ||
-           ((ofd->watch_flags & OFD_WATCH_OPEN) && inotify_desc_wanted(ofd, close_event(ofd)));
+    return node_end_big(ofd->vmnt) || node_end_big(ofd->dev_mnt) || node_end_big(ofd->synth_mnt);
 }
 
 /**
  * The count falls in one atomic step, so of two holders that let go at once
  * on different processors exactly one sees it reach 0 and ends the
  * description. The end may sleep, in a file system's release. It takes the
- * big lock, which most file systems and inotify still need, where
- * `ofd_end_big` says. With the count at 0 no descriptor names the
- * description, so no lock of it can be taken after `lock_any` looks, as
- * Linux's locks_remove_file looks at the file's lists without their lock
- * (fs/locks.c:2698-2706).
+ * big lock, which some file systems still need, where `ofd_end_big` says. With
+ * the count at 0 no descriptor names the description, so no lock of it can be
+ * taken after `lock_any` looks, as Linux's locks_remove_file looks at the
+ * file's lists without their lock (fs/locks.c:2698-2706).
  */
 void fd_ofd_unref(struct open_file *ofd)
 {
@@ -846,7 +770,7 @@ void fd_ofd_unref(struct open_file *ofd)
             if (lock_any()) {
                 lock_ofd_gone(ofd);
             }
-            if (big && (ofd->watch_flags & OFD_WATCH_OPEN)) {
+            if ((ofd->watch_flags & OFD_WATCH_OPEN) && inotify_desc_wanted(ofd, close_event(ofd))) {
                 inotify_desc(ofd, close_event(ofd));
             }
             vfs_name_put(ofd->name);
@@ -2257,8 +2181,7 @@ void fd_install(fd_table_t *table, int fd)
 
 /**
  * The description's reference is dropped first, while the slot still names
- * it, as the release of a KRFFS file counts the slot among the node's
- * holders until it ends; the slot is then cleared under the lock.
+ * it; the slot is then cleared under the lock.
  */
 int fd_free(fd_table_t *table, int fd)
 {
@@ -2315,8 +2238,8 @@ int fd_free_shared(fd_table_t *table, int fd, fd_entry_t *e)
  * it, so that only the caller changes its slots, `cap` and `refs` while it
  * runs: a table is shared only by a clone of one of its sharers
  * (`fd_table_share`), every reservation, publication, close and growth is
- * made by a sharer's call, and another process's call reads the table
- * (`fd_peek`) or changes no more than a slot's node (`fd_table_repoint`).
+ * made by a sharer's call, and another process's call only reads the table
+ * (`fd_peek`).
  * A sharer that left made its last change under the lock before it dropped
  * `refs` there, and x86 does not move a load ahead of an earlier one, so a
  * read of a slot after `refs` reads 1 finds what it left, as Linux's
@@ -2546,31 +2469,4 @@ int fd_can_alloc(fd_table_t *table)
 
     fd_table_unlock(table, flags);
     return i < limit;
-}
-
-void fd_table_repoint(const struct process *p, const void *from, void *to)
-{
-    uint32_t flags;
-    fd_table_t *table = fd_table_lock_of(p, &flags);
-    struct fd_gone *g;
-    int i;
-
-    if (!table) {
-        return;
-    }
-    for (i = 0; i < table->cap; i++) {
-        fd_entry_t *e = fd_table_entry(table, i);
-
-        if ((e->type == FD_TYPE_FILE || e->type == FD_TYPE_DIR) && (const void *)e->node == from) {
-            e->node = to;
-        }
-    }
-    for (g = table->gone; g; g = g->next) {
-        fd_entry_t *e = g->entry;
-
-        if ((e->type == FD_TYPE_FILE || e->type == FD_TYPE_DIR) && (const void *)e->node == from) {
-            e->node = to;
-        }
-    }
-    fd_table_unlock(table, flags);
 }

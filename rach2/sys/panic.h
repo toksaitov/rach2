@@ -60,8 +60,7 @@ void k_panic_setup(void);
  * Begin a panic on this processor before its record is written: interrupts
  * off, the other processors asked to stop, and the console this processor's
  * without its lock. A second processor to begin one stops here. `k_panic`
- * begins its own; a handler that writes a record first, without the big
- * lock, begins it before.
+ * begins its own; a handler that writes a record first begins it before.
  */
 void k_panic_begin(void);
 

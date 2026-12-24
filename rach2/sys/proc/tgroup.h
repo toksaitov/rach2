@@ -36,12 +36,9 @@ struct fork_pending {
 };
 
 struct tgroup {
-    /* Changed by atomic operations alone (`tgroup_get`, `tgroup_put`), since
-     * the last reference to a record drops the record's without the big
-     * lock (`proc_ref_put`). */
+    /* Changed by atomic operations alone (`tgroup_get`, `tgroup_put`). */
     volatile unsigned int refs;
-    /* Threads that have not ended; changed under the signal state's lock, as
-     * an end takes no big lock. */
+    /* Threads that have not ended; changed under the signal state's lock. */
     uint32_t live;
     struct process *leader; /* its id is the process id */
     /* Every published record of the process, oldest first, by `group_link`,
@@ -148,8 +145,8 @@ struct tgroup {
      * them; setitimer adds a tick to a first value, as Linux's set_cpu_itimer
      * does. Each tick charged takes TICK_NS off. A fork starts with both
      * disarmed and an exec keeps them, as on Linux. The tick handler of each
-     * processor counts them down without the big lock, under `cpu_lock`, which
-     * setitimer and getitimer take too. */
+     * processor counts them down under `cpu_lock`, which setitimer and
+     * getitimer take too. */
     uint64_t cpu_left[2];
     uint64_t cpu_interval[2];
     struct spinlock cpu_lock;
@@ -217,8 +214,7 @@ static __inline__ int proc_ended(const struct process *leader)
 void tgroup_get(struct tgroup *tg);
 
 /** Drop a reference to `tg`; the last one frees it. A NULL `tg` is
- * ignored. Process context, with no spinlock held; the big lock is not
- * needed. */
+ * ignored. Process context, with no spinlock held. */
 void tgroup_put(struct tgroup *tg);
 
 #endif /* _TGROUP_H_ */

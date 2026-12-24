@@ -166,14 +166,13 @@ void drm_crtc_vblank_init(struct drm_crtc *crtc)
  *
  * Two of the device's spinlocks keep this file's state, as Linux's
  * dev->event_lock and dev->vbl_lock do, so that the vblank interrupt, a
- * commit and a wait on other processors, none of them under the big lock,
- * see it whole. `event_lock` is the outer: each CRTC's queued events and
- * its `flip_pending`, with the files' events it sends them to. `vbl_lock`
- * is the inner: a CRTC's holds, whether its interrupt is on, and the
- * stores of its count and time, with the driver's `enable_vblank`,
- * `disable_vblank` and counter and time hooks, which run under it and may
- * take only the driver's hardware locks. A reader of the count and the
- * time takes neither, but reads them as one pair against `seq`.
+ * commit and a wait on other processors see it whole. `event_lock` is the
+ * outer: each CRTC's queued events and its `flip_pending`, with the files'
+ * events it sends them to. `vbl_lock` is the inner: a CRTC's holds, whether its
+ * interrupt is on, and the stores of its count and time, with the driver's
+ * `enable_vblank`, `disable_vblank` and counter and time hooks, which run under
+ * it and may take only the driver's hardware locks. A reader of the count and
+ * the time takes neither, but reads them as one pair against `seq`.
  */
 
 /**

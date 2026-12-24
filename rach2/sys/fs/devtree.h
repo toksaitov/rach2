@@ -12,9 +12,9 @@
  * /dev itself (DEVTREE_ROOT), a directory of /dev's table (DEVTREE_ROW,
  * synthfs.h), or a directory made here. The names devfs and synthfs give
  * are not looked up here; the caller refuses a new entry that would take
- * one (`EEXIST`). The functions take a lock of their own, and no caller
- * needs the big kernel lock. One that changes what a name leads to counts it
- * for the walks (WALK_TABLES, walkseq.h) and may sleep; the others do not.
+ * one (`EEXIST`). The functions take a lock of their own. One that changes what
+ * a name leads to counts it for the walks (WALK_TABLES, walkseq.h) and may
+ * sleep; the others do not.
  */
 
 #define DEVTREE_ROOT   0

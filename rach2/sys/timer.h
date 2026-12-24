@@ -39,19 +39,19 @@ extern volatile uint64_t kernel_ticks;
  * ticks, and the clock's record of where the tick began between two
  * increments of `kernel_tick_seq`, which is odd meanwhile. The boot
  * processor's tick makes the pass, and so does another processor's when the
- * boot processor's is late; the writer holds the big lock with interrupts
- * off. A reader reads them as one reading by reading them again when the
- * count was odd or has moved (`tick_read_begin`, `tick_read_retry`); every
- * variable they cover is volatile, so the compiler keeps the order of the
- * accesses, and the x86 keeps the order of stores and of loads. The writer's
- * own processor needs no second reading: the count is odd for it only under
- * an NMI, which must not wait for it.
+ * boot processor's is late; the writer holds `clock_pass_lock` with interrupts
+ * off. A reader reads them as one reading by reading them again when the count
+ * was odd or has moved (`tick_read_begin`, `tick_read_retry`); every variable
+ * they cover is volatile, so the compiler keeps the order of the accesses, and
+ * the x86 keeps the order of stores and of loads. The writer's own processor
+ * needs no second reading: the count is odd for it only under an NMI, which
+ * must not wait for it.
  */
 extern volatile uint32_t kernel_tick_seq;
 
-/** Begin and end a timer pass's change of the tick (kernel.c), with the big
- * lock held and interrupts off: each adds one to `kernel_tick_seq`, and the
- * first notes this processor as the writer. */
+/** Begin and end a timer pass's change of the tick (kernel.c), with
+ * `clock_pass_lock` held and interrupts off: each adds one to
+ * `kernel_tick_seq`, and the first notes this processor as the writer. */
 void tick_write_begin(void);
 void tick_write_end(void);
 

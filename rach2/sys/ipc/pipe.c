@@ -1117,12 +1117,11 @@ static uint32_t pipe_buf_head_len(const pipe_t *p)
  * copy is brought in for writing and copied under the address space's regions'
  * lock, so another thread's unmap comes before or after it and a page it took
  * away ends the copy with -EFAULT (`pipe_iov_fill`); the head moves past a
- * buffer once its copy is whole. The lock is the pipe's alone: the read takes
- * no big lock, and nothing but the lock holder moves the ring. The writers are
- * woken once, after the lock is given back, as Linux's `pipe_read` wakes them
- * (fs/pipe.c:399-402), and not at each buffer: a writer woken at the first
- * would run on another processor, fill the one slot and wait again, at the cost
- * of a wake for each page.
+ * buffer once its copy is whole. The lock is the pipe's alone, and nothing but
+ * its holder moves the ring. The writers are woken once, after the lock is
+ * given back, as Linux's `pipe_read` wakes them (fs/pipe.c:399-402), and not at
+ * each buffer: a writer woken at the first would run on another processor, fill
+ * the one slot and wait again, at the cost of a wake for each page.
  */
 static int32_t pipe_read_vec(fd_entry_t *e, const struct kernel_iovec *iov, int n)
 {
@@ -1398,13 +1397,12 @@ static int32_t pipe_write(fd_entry_t *e, const char __user *buf, uint32_t count)
  * readers are gone (the write then fails with EPIPE). POLLHUP and POLLERR
  * are reported whatever `events` asks.
  *
- * It runs without the big lock and the pipe's lock (FILE_OPS_POLL_UNLOCKED),
- * reading each word of the pipe once, as Linux's pipe_poll reads the ring
- * after poll_wait (fs/pipe.c:656-705): every change a poller waits for is
- * made before the wake of the queue named here, whose lock the poller's
- * record went on under before this read, so the read sees the change or the
- * wake finds the poller. The first poll marks the pipe polled, and passes
- * a barrier before it reads, so that every change after it wakes and
+ * It takes no lock, reading each word of the pipe once, as Linux's pipe_poll
+ * reads the ring after poll_wait (fs/pipe.c:656-705): every change a poller
+ * waits for is made before the wake of the queue named here, whose lock the
+ * poller's record went on under before this read, so the read sees the change
+ * or the wake finds the poller. The first poll marks the pipe polled, and
+ * passes a barrier before it reads, so that every change after it wakes and
  * counts (`pipe_wake`).
  */
 static short pipe_poll(fd_entry_t *e, short events, struct wait_queue **wq)
@@ -2084,7 +2082,6 @@ static void pipe_setup_end(int fd, pipe_t *p, uint32_t access, int flags)
     fd_entry_t *e = fd_slot(current_proc->fds, fd);
 
     e->type = FD_TYPE_PIPE;
-    e->node = NULL;
     e->sock = NULL;
     e->ops = &pipe_ops;
     e->priv = p;
@@ -2235,7 +2232,6 @@ static int32_t pipe_attach(fd_entry_t *e, pipe_t *p, int flags)
         p->rdwr_open++;
     }
     e->type = FD_TYPE_PIPE;
-    e->node = NULL;
     e->sock = NULL;
     e->ops = &pipe_ops;
     e->priv = p;

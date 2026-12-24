@@ -625,11 +625,10 @@ extern int tcp_ack_batch;
  * transmit pass gives the stack, as Linux's GRO hands TCP one segment for
  * a NAPI poll's worth. Batches nest; until the outermost `tcp_batch_end`,
  * the acknowledgement of in-order data waits, up to TCP_BATCH_ACK_MAX
- * bytes a connection. The depth and the list of blocks owed are global, so
- * a bracket is one receive pass under the big kernel lock that does not
- * sleep or yield it; a frame an interrupt delivers inside it joins the
- * batch, which acknowledges it at its end or at the deadline its first
- * segment set.
+ * bytes a connection. The depth and the list of blocks owed are global, under
+ * the table's lock, so a batch is one receive pass, which does not sleep; a
+ * frame that is delivered meanwhile, on any processor, joins the batch, which
+ * acknowledges it at its end or at the deadline its first segment set.
  */
 void tcp_batch_begin(void);
 

@@ -54,7 +54,7 @@ struct pidfd *pidfd_new(struct process *p, int thread);
  * its id go, as Linux's pidfd_prepare makes one with PIDFD_STALE: it then
  * polls readable and hung up. It takes holds of its own, and has no
  * descriptor yet; NULL when the heap has no room. Process context, with no
- * spinlock held; the big lock is not needed. */
+ * spinlock held. */
 struct pidfd *pidfd_of_ref(const struct pidfd_ref *ref);
 
 /** Put `pf` in the reserved descriptor `fd` of the current process, which
@@ -64,8 +64,7 @@ struct pidfd *pidfd_of_ref(const struct pidfd_ref *ref);
 void pidfd_install(struct pidfd *pf, int fd, int nonblock);
 
 /** Free `pf`, which `pidfd_install` never took, with its holds on the
- * thread group and the namespace. Process context, with no spinlock held;
- * the big lock is not needed. */
+ * thread group and the namespace. Process context, with no spinlock held. */
 void pidfd_free(struct pidfd *pf);
 
 /** Wake the pollers of the pidfds of `p`'s id in its lifetime: at the end of
@@ -97,8 +96,8 @@ struct process *pidfd_process(struct process *t);
  * nothing. */
 int32_t pidfd_ref_get(int fd, struct pidfd_ref *ref);
 
-/** Hold in `*ref` the caller's process, until `pidfd_ref_put`. Process
- * context, with no spinlock held; the big lock is not needed. */
+/** Hold in `*ref` the caller's process, until `pidfd_ref_put`. Process context,
+ * with no spinlock held. */
 void pidfd_ref_self(struct pidfd_ref *ref);
 
 /** The thread `ref` holds, the leader for a pidfd of a process, or NULL
@@ -110,8 +109,8 @@ struct process *pidfd_ref_task(const struct pidfd_ref *ref);
  * `ref` holds, reaped or not, as Linux's access_pidfd_pidns asks. */
 int pidfd_ref_seen(const struct pidfd_ref *ref);
 
-/** Let go of the thread group and the namespace `ref` holds. Process
- * context, with no spinlock held; the big lock is not needed. */
+/** Let go of the thread group and the namespace `ref` holds. Process context,
+ * with no spinlock held. */
 void pidfd_ref_put(struct pidfd_ref *ref);
 
 /**
@@ -124,7 +123,7 @@ void pidfd_ref_put(struct pidfd_ref *ref);
  * above 0, the thread's ids in each namespace below that one down to its
  * own, as the NSpid line has them. A zombie keeps its ids. `ids` has room
  * for NS_LEVELS. Returns how many it wrote, or 0 when `e` is not a pidfd.
- * The caller holds the big lock and a reference to `e`'s description.
+ * The caller holds a reference to `e`'s description.
  */
 int pidfd_fdinfo_ids(const struct fd_entry *e, uint32_t pidns_ino, int32_t *ids);
 

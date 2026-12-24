@@ -34,9 +34,16 @@
  * work queue (loop.c:776-869), and takes the big lock for the file system under
  * it as a descriptor's call does: for a write and a sync unless the type writes
  * without it (`writes_unlocked`), and for a read unless it reads without it
- * (`reads_unlocked`). Attaching and detaching are system calls under the big
- * lock, which serializes them as Linux's `lo_mutex` does (loop.c:77), except
- * across a detach's sync of its buffers, which sleeps (`loop_detach`).
+ * (`reads_unlocked`).
+ *
+ * Attaching and detaching take that lock for the open and the close of such a
+ * file alone. Each step of them that decides something is one hold of
+ * `loop_lock`, where Linux holds `lo_mutex` (loop.c:77) across them, and what
+ * sleeps, the sync of a detach's buffers and the close of the file among it,
+ * runs with no lock held: the close may end the last mount of another loop
+ * device, whose detach then runs inside this one's. A slot goes from free to
+ * `used` and `attaching`, to `attached`, to `releasing`, which one thread sets
+ * and which nothing but that thread's `loop_release` ends, and is free again.
  */
 
 #include "loop.h"
@@ -61,6 +68,7 @@ struct loop_device {
     int used;           /* the slot is taken, whether or not it is attached */
     int attaching;      /* claimed, with the steps that can sleep still to run */
     int attached;       /* the file is open and the device can be reached */
+    int releasing;      /* unpublished, and a thread is letting go of the file */
     int index;
     uint32_t claim; /* counts the slot's claims, so a detach that slept knows its attachment */
     struct vfs_mount *mnt;
@@ -92,20 +100,16 @@ struct loop_device {
     uint32_t ino;             /* the file's inode number, which LOOP_GET_STATUS64 reports */
     int autoclear;            /* detach when the last description and mount have gone */
     int opens;                /* descriptions open on the node, attached or not */
+    int mounts;               /* the mounts of the device, from before the record of one has
+                               * it until after (`loop_mount_hold`) */
 };
 
 static struct loop_device loops[LOOP_DEVICES];
 
-/* The devices' state a transfer reads or changes, which the big lock does
- * not cover since the block layer calls a transfer without it: `attached`,
- * `in_flight`, `release_due`, `writes`, `syncs` and the device's
- * `unflushed`, `base` and `node` for `loop_backs`, and the attachment a
- * transfer reads while `attached`: the device's `sector_count` and the file
- * (`mnt`, `node`, `handle`, `ino`, `writable`), whose writers hold the big
- * lock as well, so a reader holding that sees them without this. What /proc
- * and /sys show is read under it too: whether the slot is `used` or
- * `attaching`, and of one that is used and not attaching the size, `writable`,
- * `path` and `autoclear`, which are set while the slot is attaching. Taken
+/* Everything a slot says but what its attachment alone reads: `wb_seen`, which
+ * the flushes use, and `wres`. The file (`mnt`, `node`, `handle`) and the
+ * device's size and flags change only while the slot is not attached and no
+ * transfer is in flight, and so a transfer reads them once it is counted. Taken
  * with interrupts off; it is a leaf. */
 static struct spinlock loop_lock = SPINLOCK_INIT_NAMED("loop_lock");
 
@@ -124,10 +128,6 @@ static struct loop_device *loop_of(block_device_t *device)
 {
     return (struct loop_device *)device;
 }
-
-static void loop_release(struct loop_device *loop);
-static void loop_unclaim(struct loop_device *loop);
-static void loop_settle(void);
 
 /**
  * Begin a transfer of `count` sectors at `lba` of `loop`, or a flush when
@@ -255,55 +255,12 @@ static void loop_fs_exit(int big)
     }
 }
 
-/** Whether a transfer of `loop` is inside the file system the file is on. */
-static int loop_busy(struct loop_device *loop)
+/** Whether nothing keeps `loop` from being let go: no transfer inside the file
+ * system the file is on, no mount, no thread that lets go of it already, and no
+ * farewell of its medium under way (`loop_device_gone`). Under `loop_lock`. */
+static int loop_idle(const struct loop_device *loop)
 {
-    uint32_t flags = spin_lock_irqsave(&loop_lock);
-    int busy = loop->in_flight > 0;
-
-    spin_unlock_irqrestore(&loop_lock, flags);
-    return busy;
-}
-
-/**
- * Unpublish `loop`, so that no transfer begins, when none is in flight.
- * Returns 1 with `attached` clear, or 0, changing nothing, while a transfer
- * is inside the file system the file is on. The big lock is held.
- */
-static int loop_quiesce(struct loop_device *loop)
-{
-    uint32_t flags = spin_lock_irqsave(&loop_lock);
-    int idle = loop->in_flight == 0;
-
-    if (idle) {
-        loop->attached = 0;
-    }
-    spin_unlock_irqrestore(&loop_lock, flags);
-    return idle;
-}
-
-/**
- * Unpublish `loop` for a detach that slept since it checked the device, when
- * no transfer is in flight. Returns 1 when this call cleared `attached`, or
- * when the medium under the file went meanwhile and the release it owes is
- * this caller's; 0, changing nothing, while a transfer is in flight, while
- * the medium's farewell works on the device (`loop_device_gone`) or when
- * the device was already unpublished otherwise. The big lock is held, and
- * the caller has checked that the slot still holds the claim it began with.
- */
-static int loop_unpublish(struct loop_device *loop)
-{
-    uint32_t flags = spin_lock_irqsave(&loop_lock);
-    int ours = 0;
-
-    if (loop->in_flight == 0 && loop->attached) {
-        loop->attached = 0;
-        ours = 1;
-    } else if (loop->in_flight == 0 && loop->release_due && !loop->leaving) {
-        ours = 1;
-    }
-    spin_unlock_irqrestore(&loop_lock, flags);
-    return ours;
+    return loop->in_flight == 0 && loop->mounts == 0 && !loop->releasing && !loop->leaving;
 }
 
 /**
@@ -416,7 +373,7 @@ static int loop_flush(block_device_t *device, struct block_request *request)
 
 block_device_t *loop_attached_at(int index)
 {
-    if (index < 0 || index >= LOOP_DEVICES || !loops[index].attached) {
+    if (index < 0 || index >= LOOP_DEVICES || !*(const volatile int *)&loops[index].attached) {
         return 0;
     }
     return &loops[index].dev;
@@ -424,41 +381,27 @@ block_device_t *loop_attached_at(int index)
 
 block_device_t *loop_node_device(int index, int write, int32_t *err)
 {
+    uint32_t flags = spin_lock_irqsave(&loop_lock);
     block_device_t *dev = loop_attached_at(index);
 
     *err = !dev                              ? -ENXIO
            : write && !loops[index].writable ? -EROFS
-           : write && vfs_device_holds(dev)  ? -EBUSY
+           : write && loops[index].mounts    ? -EBUSY
                                              : 0;
+    spin_unlock_irqrestore(&loop_lock, flags);
     return *err == 0 ? dev : 0;
 }
 
-/**
- * Follow a node that moved, which is what a KRFFS relocation does to one.
- *
- * An attachment names its file by its mount and its node, and the VFS owns
- * the sweep over every other holder; this is the loop devices' part of it.
- * Only the memory root uses node pointers as open handles. Mounted KRFFS
- * retains its open record when the node moves.
- */
-void loop_repoint(struct vfs_mount *mnt, const void *from, void *to)
+block_device_t *loop_mount_hold(int index)
 {
-    uint32_t flags;
-    int i;
+    uint32_t flags = spin_lock_irqsave(&loop_lock);
+    block_device_t *dev = loop_attached_at(index);
 
-    for (i = 0; i < LOOP_DEVICES; i++) {
-        if (loops[i].mnt != mnt) {
-            continue;
-        }
-        flags = spin_lock_irqsave(&loop_lock);
-        if (loops[i].node == from) {
-            loops[i].node = to;
-        }
-        if (mnt->type == &vfs_krffs_type && loops[i].handle == from) {
-            loops[i].handle = to;
-        }
-        spin_unlock_irqrestore(&loop_lock, flags);
+    if (dev) {
+        loops[index].mounts++;
     }
+    spin_unlock_irqrestore(&loop_lock, flags);
+    return dev;
 }
 
 /**
@@ -487,39 +430,75 @@ int loop_backs(struct vfs_mount *mnt, void *node)
     return backs;
 }
 
+/** Take the big lock for the opening or the close of a file of `mnt`, unless
+ * the caller has it or the type opens and closes one without it: whether this
+ * took it, for `loop_file_unlock`. */
+static int loop_file_lock(const struct vfs_mount *mnt)
+{
+    const struct vfs_type *type = vfs_mount_base(mnt)->type;
+
+    if (bkl_held() || (type->writes_unlocked && type->ends_unlocked)) {
+        return 0;
+    }
+    bkl_enter();
+    return 1;
+}
+
+/** Give back what `loop_file_lock` took. */
+static void loop_file_unlock(int big)
+{
+    if (big) {
+        bkl_exit();
+    }
+}
+
+/** Close the file `node` of `mnt`, open as `handle` with the reservation `wres`
+ * or NULL, that an attachment had. The mount may be the last of a volume that
+ * is detached already, which then ends here. May sleep; no lock is held but the
+ * big one. */
+static void loop_file_close(struct vfs_mount *mnt, void *node, void *handle, struct open_file *wres)
+{
+    int big = loop_file_lock(mnt);
+
+    fd_ofd_unref(wres);
+    vfs_desc_close(mnt, node, handle);
+    loop_file_unlock(big);
+}
+
 /**
- * Let go of everything the attachment holds and free the slot. The buffers
- * go first: a device whose file is released while the cache still has its
- * blocks would write them into a file nobody holds open.
- *
- * Never called while a transfer is inside the file system the file is on:
- * the callers unpublish the device first (`loop_quiesce`), which no
- * transfer can begin on.
+ * Let go of everything the attachment holds and free the slot, whose
+ * `releasing` the caller set in the hold of `loop_lock` that unpublished the
+ * device with no transfer in flight. The buffers go before the slot is free: a
+ * device whose file is released while the cache still has its blocks would
+ * write them into a file nobody holds open, and once the slot is free the next
+ * attachment's blocks are under the same device. The file is closed last.
  */
 static void loop_release(struct loop_device *loop)
 {
-    struct vfs_mount *mnt = loop->mnt;
-    void *node = loop->node;
-    void *handle = loop->handle;
-    struct open_file *wres = loop->wres;
-    uint32_t flags = spin_lock_irqsave(&loop_lock);
+    struct vfs_mount *mnt;
+    void *node, *handle;
+    struct open_file *wres;
+    uint32_t flags;
 
-    loop->attached = 0;
+    bcache_invalidate(&loop->dev);
+    flags = spin_lock_irqsave(&loop_lock);
+    mnt = loop->mnt;
+    node = loop->node;
+    handle = loop->handle;
+    wres = loop->wres;
     loop->release_due = 0;
+    loop->mnt = 0;
     loop->base = 0;
     loop->node = 0;
-    loop->attaching = 0;
-    loop->used = 0;
-    loop->autoclear = 0;
-    loop->path[0] = '\0';
-    spin_unlock_irqrestore(&loop_lock, flags);
-    loop->mnt = 0;
     loop->handle = 0;
     loop->wres = 0;
-    bcache_invalidate(&loop->dev);
-    fd_ofd_unref(wres);
+    loop->autoclear = 0;
+    loop->path[0] = '\0';
+    loop->releasing = 0;
+    loop->used = 0;
+    spin_unlock_irqrestore(&loop_lock, flags);
     if (mnt) {
-        vfs_desc_close(mnt, node, handle);
+        loop_file_close(mnt, node, handle, wres);
     }
     sysfs_dev_kick();
 }
@@ -533,22 +512,23 @@ static void loop_unclaim(struct loop_device *loop)
     uint32_t flags = spin_lock_irqsave(&loop_lock);
 
     loop->attaching = 0;
+    loop->autoclear = 0;
     loop->used = 0;
     spin_unlock_irqrestore(&loop_lock, flags);
 }
 
-/** Whether a device whose medium went waits for its release and may have it,
- * the farewell being done. */
-static int loop_release_owed(void)
+/** Take for this thread the release that the going of the medium under `loop`
+ * left owing, when nothing holds the device: whether it is the caller's. */
+static int loop_release_take(struct loop_device *loop)
 {
     uint32_t flags = spin_lock_irqsave(&loop_lock);
-    int i, owed = 0;
+    int ours = loop->release_due && loop_idle(loop);
 
-    for (i = 0; i < LOOP_DEVICES; i++) {
-        owed |= loops[i].release_due && !loops[i].leaving;
+    if (ours) {
+        loop->releasing = 1;
     }
     spin_unlock_irqrestore(&loop_lock, flags);
-    return owed;
+    return ours;
 }
 
 /**
@@ -560,55 +540,49 @@ static int loop_release_owed(void)
  * with no transfer in flight that nothing holds, once the farewell is done
  * with it (`loop_device_gone`). It runs from system calls:
  * the control node's commands and ioctls, a device's ioctls, and the reads of
- * /proc/loop and /sys/block/loopN/loop, which have no big lock: it is taken
- * here, and only when a release is owed.
+ * /proc/loop and /sys/block/loopN/loop.
  */
 static void loop_settle(void)
 {
-    int big = !bkl_held(), i;
+    int i;
 
-    if (!loop_release_owed()) {
-        return;
-    }
-    if (big) {
-        bkl_enter();
-    }
     for (i = 0; i < LOOP_DEVICES; i++) {
-        struct loop_device *loop = &loops[i];
-
-        if (!loop->release_due || loop->leaving || vfs_device_holds(&loop->dev) ||
-            !loop_quiesce(loop)) {
-            continue;
+        if (loop_release_take(&loops[i])) {
+            loop_release(&loops[i]);
         }
-        loop_release(loop);
-    }
-    if (big) {
-        bkl_exit();
     }
 }
 
 /**
- * The cache's farewell to a loop device may sleep and lets the big lock go
- * (`bcache_device_gone`). The slot stays taken until it is done, or a detach
- * and a new attach would put another file under the device meanwhile, whose
- * buffers the farewell would then drop.
+ * The cache's farewell to a loop device may sleep (`bcache_device_gone`). The
+ * slot stays taken until it is done (`leaving`), or a detach and a new attach
+ * would put another file under the device meanwhile, whose buffers the farewell
+ * would then drop. A device that a thread is letting go of is unpublished with
+ * its buffers written, and is left to it. `device` is marked in the first hold,
+ * so that an attachment that publishes after it finds its medium gone
+ * (`loop_publish`), and one that published before it is found here.
  */
 void loop_device_gone(block_device_t *device)
 {
-    uint32_t flags;
-    int i;
+    uint32_t flags = spin_lock_irqsave(&loop_lock);
+    int i, ours;
 
+    device->flags |= BLOCK_GONE;
+    spin_unlock_irqrestore(&loop_lock, flags);
     for (i = 0; i < LOOP_DEVICES; i++) {
-        if (!loops[i].used || loops[i].dev.backing != device) {
+        flags = spin_lock_irqsave(&loop_lock);
+        ours = loops[i].used && !loops[i].releasing && loops[i].dev.backing == device;
+        if (ours) {
+            loops[i].dev.flags |= BLOCK_GONE;
+            loops[i].attached = 0;
+            loops[i].release_due = 1;
+            loops[i].leaving = 1;
+        }
+        spin_unlock_irqrestore(&loop_lock, flags);
+        if (!ours) {
             continue;
         }
         klog(KLOG_WARN, "loop", "loop%d: the device under its file has gone", i);
-        flags = spin_lock_irqsave(&loop_lock);
-        loops[i].dev.flags |= BLOCK_GONE;
-        loops[i].attached = 0;
-        loops[i].release_due = 1;
-        loops[i].leaving = 1;
-        spin_unlock_irqrestore(&loop_lock, flags);
         sysfs_dev_kick();
         bcache_device_gone(&loops[i].dev);
         flags = spin_lock_irqsave(&loop_lock);
@@ -746,17 +720,15 @@ int loop_counts(int index, uint64_t *sectors, struct block_stats *stats)
 
 /**
  * Resolve the backing path and take the lock of its node (`vfs_node_lock`):
- * the mount's namespace lock, or on a type that sets `file_locked`, whose
- * nodes do not move, the file's own. The walk's stamp is checked once the
- * lock is held (`vfs_stamp_still`): a rename, a mount or a KRFFS relocation
- * while the lock was waited for, which may have moved the node or given the
- * path to another file, sends the walk again, so that the node opened is
- * the one the path names under the lock. Success keeps the lock through
+ * the mount's namespace lock, or on a type that sets `file_locked` the file's
+ * own. The walk's stamp is checked once the lock is held (`vfs_stamp_still`):
+ * a rename or a mount while the lock was waited for, which may have given the
+ * path to another file, sends the walk again, so that the node opened is the
+ * one the path names under the lock. Success keeps the lock through
  * open and publication; the caller gives it back with `vfs_node_unlock`.
  */
 static int loop_resolve(const char *path, struct vfs_ref *ref)
 {
-    const void *keeps = vfs_walk_keeps_mark();
     struct vfs_stamp st;
     int rc;
 
@@ -772,18 +744,14 @@ static int loop_resolve(const char *path, struct vfs_ref *ref)
         }
         vfs_node_unlock(ref);
         vfs_ref_release(ref);
-        vfs_walk_keeps_back(keeps);
     }
 }
 
 /**
  * Take the file the description `ofd` is open on, for an attach by
  * descriptor, as `loop_resolve` takes a path's: its mount entered, its node
- * held and locked (`vfs_node_lock`). The node is read again under the lock,
- * since a KRFFS relocation moves it and the description with it under that
- * lock (`fd_ofd_repoint`), so that the node attached is the one the
- * descriptor has, whatever its path names now or whether any does. 0,
- * -EBADF for a description of no file of a mounted type, or
+ * held and locked (`vfs_node_lock`), whatever its path names now or whether
+ * any does. 0, -EBADF for a description of no file of a mounted type, or
  * `vfs_enter_held`'s error.
  */
 static int loop_take_desc(const struct open_file *ofd, struct vfs_ref *ref)
@@ -800,7 +768,6 @@ static int loop_take_desc(const struct open_file *ofd, struct vfs_ref *ref)
     }
     ref->node = ofd->vnode;
     vfs_node_lock(ref);
-    ref->node = ofd->vnode;
     vfs_ref_hold(ref);
     return 0;
 }
@@ -814,11 +781,10 @@ static int loop_take_desc(const struct open_file *ofd, struct vfs_ref *ref)
  * the file's own pages. 0, or `-EINVAL` or `-EBUSY`, or what the sync or
  * the attribute read answered.
  *
- * Resolution and open run under the same lock, which the caller keeps
- * through publication on success, so no writer can relocate the node between
- * these steps. A shared mapping made while the sync slept is found here too: a
- * disk file's looks for a device under the lock the caller keeps, and
- * `loop_publish` looks for one of a file in memory again.
+ * Resolution and open run under the same lock, which the caller keeps through
+ * publication on success. A shared mapping made while the sync slept is found
+ * here too: a disk file's looks for a device under the lock the caller keeps,
+ * and `loop_publish` looks for one of a file in memory again.
  */
 static int loop_prepare(struct vfs_ref *ref, void *handle, struct vfs_stat *st, uint32_t *seen)
 {
@@ -838,42 +804,59 @@ static int loop_prepare(struct vfs_ref *ref, void *handle, struct vfs_stat *st, 
     return rc;
 }
 
-/**
- * Fill in `loop`'s device over the file `node` of `loop->mnt`, `size` bytes
- * on the device `backing`, and publish it under `loop_lock`, after every
- * field a transfer reads is set, with the end of the attaching. `phase` is
- * where the first byte lies in a sector of the medium. Publish the file's
- * identity with it: 0, or -EBUSY with only `node` set, for `loop_release`, when
- * a file in memory has a mapping whose stores reach it by now. mmap takes no
- * lock that keeps it out, but counts such a mapping before it asks
- * `loop_backs`, so the look at the count in the hold that publishes finds it,
- * or mmap finds the device.
- */
-static int loop_publish(struct loop_device *loop, void *node, block_device_t *backing,
-                        uint64_t size, uint32_t phase)
-{
-    uint32_t flags;
-    int rc = 0;
+/* What an attachment gives its slot once every step that sleeps is done. */
+struct loop_new {
+    struct vfs_mount *mnt;
+    void *node;
+    void *handle;
+    struct open_file *wres; /* NULL for a read-only device */
+    uint32_t seen;          /* the cursor into the write-back errors */
+    uint32_t ino;
+    uint64_t size;  /* in bytes, whole sectors */
+    uint32_t phase; /* where the first byte lies in a sector of the medium */
+    const char *path;
+};
 
-    loop->dev.sector_size = BLOCK_SECTOR_SIZE;
-    loop->dev.sector_count = size / BLOCK_SECTOR_SIZE;
-    loop->dev.flags =
-        BLOCK_CALLER_SYNC | BLOCK_WRITE_THROUGH | (loop->writable ? 0u : BLOCK_READ_ONLY);
-    loop->dev.unflushed = 0;
-    loop->dev.deadline_ticks = 0;
-    loop->dev.read = loop_read;
-    loop->dev.write = loop_write;
-    loop->dev.submit = 0;
-    loop->dev.flush = loop_flush;
-    loop->dev.sector_phase = phase;
-    loop->dev.backing = backing;
-    loop->dev.drvdata = loop;
-    flags = spin_lock_irqsave(&loop_lock);
-    loop->node = node;
-    if (filemap_memory_shared_writable(loop->mnt, node)) {
-        rc = -EBUSY;
-    } else {
-        loop->base = vfs_mount_base(loop->mnt);
+/**
+ * Fill in `loop`'s device over the file `f` and publish it, in one hold of
+ * `loop_lock`, with the end of the attaching: 0; or, with nothing in the slot
+ * and the claim still the caller's, -EIO when the medium of the file has gone
+ * (`loop_device_gone`), or -EBUSY when a file in memory has a mapping whose
+ * stores reach it by now. mmap takes no lock that keeps it out, but counts such
+ * a mapping before it asks `loop_backs`, so the look at the count in the hold
+ * that publishes finds it, or mmap finds the device.
+ */
+static int loop_publish(struct loop_device *loop, const struct loop_new *f)
+{
+    uint32_t flags = spin_lock_irqsave(&loop_lock);
+    int rc = vfs_mount_gone(f->mnt)                            ? -EIO
+             : filemap_memory_shared_writable(f->mnt, f->node) ? -EBUSY
+                                                               : 0;
+
+    if (rc == 0) {
+        loop->dev.sector_size = BLOCK_SECTOR_SIZE;
+        block_set_sectors(&loop->dev, f->size / BLOCK_SECTOR_SIZE);
+        loop->dev.flags =
+            BLOCK_CALLER_SYNC | BLOCK_WRITE_THROUGH | (f->wres ? 0u : BLOCK_READ_ONLY);
+        loop->dev.unflushed = 0;
+        loop->dev.deadline_ticks = 0;
+        loop->dev.read = loop_read;
+        loop->dev.write = loop_write;
+        loop->dev.submit = 0;
+        loop->dev.flush = loop_flush;
+        loop->dev.sector_phase = f->phase;
+        loop->dev.backing = f->mnt->dev;
+        loop->dev.drvdata = loop;
+        loop->mnt = f->mnt;
+        loop->base = vfs_mount_base(f->mnt);
+        loop->node = f->node;
+        loop->handle = f->handle;
+        loop->wres = f->wres;
+        loop->wb_seen = f->seen;
+        loop->writable = f->wres != NULL;
+        loop->ino = f->ino;
+        k_strncpy(loop->path, f->path, sizeof(loop->path));
+        loop->path[sizeof(loop->path) - 1] = '\0';
         loop->attached = 1;
         loop->attaching = 0;
     }
@@ -932,11 +915,12 @@ static int loop_takeable(struct vfs_ref *ref, struct vfs_stat *st)
  * Claim the slot `index`, or the first free one for -1, for an attachment that
  * is to clear itself when `autoclear`: its index, or -EINVAL or -EBUSY.
  *
- * The slot is claimed before the steps that can sleep: a second attach that
- * found it free would publish over this one, and what the first had opened
- * would have nobody left to release it. The claim forgets the device the
- * slot last stood on, so a medium going while those steps sleep does not
- * match a claim that has published nothing.
+ * The slot is claimed before the steps that can sleep, in the hold of
+ * `loop_lock` that finds it free: a second attach that found it free too would
+ * publish over this one, and what the first had opened would have nobody left
+ * to release it. The claim forgets the device the slot last stood on, so a
+ * medium going while those steps sleep does not match a claim that has
+ * published nothing.
  */
 static int loop_claim(int index, int autoclear)
 {
@@ -947,32 +931,28 @@ static int loop_claim(int index, int autoclear)
     if (index >= LOOP_DEVICES) {
         return -EINVAL;
     }
+    loop_settle();
+    flags = spin_lock_irqsave(&loop_lock);
     for (i = 0; index < 0 && i < LOOP_DEVICES; i++) {
         index = loops[i].used ? -1 : i;
     }
-    if (index < 0) {
+    if (index < 0 || loops[index].used) {
+        spin_unlock_irqrestore(&loop_lock, flags);
         return -EBUSY;
     }
-    loop_settle();
     loop = &loops[index];
-    if (loop->used) {
-        return -EBUSY;
-    }
-    flags = spin_lock_irqsave(&loop_lock);
     loop->used = 1;
     loop->attaching = 1;
     loop->attached = 0;
+    loop->index = index;
     loop->in_flight = 0;
     loop->writes = 0;
     loop->syncs = 0;
     loop->release_due = 0;
-    spin_unlock_irqrestore(&loop_lock, flags);
     loop->claim++;
     loop->autoclear = autoclear;
-    loop->mnt = 0;
-    loop->handle = 0;
-    loop->wres = 0;
     loop->dev.backing = 0;
+    spin_unlock_irqrestore(&loop_lock, flags);
     return index;
 }
 
@@ -988,6 +968,7 @@ static int loop_claim(int index, int autoclear)
  * operation in progress is given back, as an open gives it back: what the
  * attachment keeps is the hold and the description, released at the detach.
  */
+
 /** `loop_attach`, of the file the description `ofd` is open on when it is
  * not NULL (`loop_take_desc`), `path` then only the name the attachment
  * reports, and of the file `path` names otherwise (`loop_resolve`); set to
@@ -998,9 +979,8 @@ static int loop_attach_from(int index, const char *path, const struct open_file 
     struct vfs_ref ref;
     struct vfs_stat st;
     struct loop_device *loop = 0;
-    struct open_file *wres = 0;
-    void *handle = 0;
-    uint32_t seen = 0, seen_fs = 0; /* the attachment's cursors; syncfs's is unused */
+    struct loop_new f;
+    uint32_t seen_fs = 0; /* syncfs's cursor, unused */
     int rc;
 
     index = loop_claim(index, autoclear);
@@ -1008,9 +988,10 @@ static int loop_attach_from(int index, const char *path, const struct open_file 
         return index;
     }
     loop = &loops[index];
+    k_memset(&f, 0, sizeof(f));
     if (writable) {
-        wres = fd_ofd_new();
-        if (!wres) {
+        f.wres = fd_ofd_new();
+        if (!f.wres) {
             loop_unclaim(loop);
             return -ENOMEM;
         }
@@ -1019,25 +1000,25 @@ static int loop_attach_from(int index, const char *path, const struct open_file 
     rc = ofd ? loop_take_desc(ofd, &ref) : loop_resolve(path, &ref);
     if (rc != 0) {
         loop_unclaim(loop);
-        fd_ofd_unref(wres);
+        fd_ofd_unref(f.wres);
         return rc;
     }
     rc = loop_takeable(&ref, &st);
-    if (rc == 0 && wres) {
-        rc = fd_ofd_access(wres, &ref, 1);
+    if (rc == 0 && f.wres) {
+        rc = fd_ofd_access(f.wres, &ref, 1);
     }
     if (rc == 0) {
-        rc = vfs_open_node(ref.mnt, ref.node, writable ? 2 : 0, &handle);
+        rc = vfs_open_node(ref.mnt, ref.node, writable ? 2 : 0, &f.handle);
     }
     if (rc == 0) {
-        vfs_wb_err_sample(ref.mnt, &seen, &seen_fs);
-        rc = loop_prepare(&ref, handle, &st, &seen);
+        vfs_wb_err_sample(ref.mnt, &f.seen, &seen_fs);
+        rc = loop_prepare(&ref, f.handle, &st, &f.seen);
         if (rc != 0) {
-            vfs_release(ref.mnt, handle);
+            vfs_release(ref.mnt, f.handle);
         }
     }
     if (rc != 0) {
-        fd_ofd_unref(wres);
+        fd_ofd_unref(f.wres);
         vfs_node_unlock(&ref);
         vfs_ref_release(&ref);
         loop_unclaim(loop);
@@ -1046,24 +1027,22 @@ static int loop_attach_from(int index, const char *path, const struct open_file 
 
     vfs_desc_open(ref.mnt);
     vfs_leave(ref.mnt);
-    loop->index = index;
-    loop->mnt = ref.mnt;
-    loop->handle = handle;
-    loop->wb_seen = seen;
-    loop->writable = writable ? 1 : 0;
-    loop->wres = wres;
-    loop->ino = (uint32_t)st.ino;
-    k_strncpy(loop->path, path, sizeof(loop->path));
-    loop->path[sizeof(loop->path) - 1] = '\0';
-    rc = loop_publish(loop, ref.node, ref.mnt->dev, st.size, loop_phase(&ref, handle));
+    f.mnt = ref.mnt;
+    f.node = ref.node;
+    f.ino = (uint32_t)st.ino;
+    f.size = st.size;
+    f.phase = loop_phase(&ref, f.handle);
+    f.path = path;
+    rc = loop_publish(loop, &f);
     vfs_node_unlock(&ref);
     if (rc != 0) {
-        loop_release(loop);
+        loop_unclaim(loop);
+        loop_file_close(f.mnt, f.node, f.handle, f.wres);
         return rc;
     }
 
-    klog(KLOG_INFO, "loop", "loop%d: %s, %u sectors, %s", index, loop->path,
-         (uint32_t)(st.size / BLOCK_SECTOR_SIZE), loop->writable ? "read-write" : "read-only");
+    klog(KLOG_INFO, "loop", "loop%d: %s, %u sectors, %s", index, path,
+         (uint32_t)(st.size / BLOCK_SECTOR_SIZE), f.wres ? "read-write" : "read-only");
     return index;
 }
 
@@ -1077,82 +1056,101 @@ void loop_rename(int index, const char *path)
     struct loop_device *loop;
     uint32_t flags;
 
-    if (index < 0 || index >= LOOP_DEVICES || !loops[index].attached) {
+    if (index < 0 || index >= LOOP_DEVICES) {
         return;
     }
     loop = &loops[index];
     flags = spin_lock_irqsave(&loop_lock);
-    k_strncpy(loop->path, path, sizeof(loop->path));
-    loop->path[sizeof(loop->path) - 1] = '\0';
+    if (loop->attached) {
+        k_strncpy(loop->path, path, sizeof(loop->path));
+        loop->path[sizeof(loop->path) - 1] = '\0';
+    }
     spin_unlock_irqrestore(&loop_lock, flags);
 }
 
 /**
+ * Whether device `loop` may be let go of now: 0; -ENOENT for a free slot;
+ * -ENXIO while another thread is letting go of it; or -EBUSY while an
+ * attachment is being made, the farewell of its medium works on it, it is
+ * mounted or a transfer is inside the file system the file is on, or, for a
+ * detach of a device that is to clear itself (`clearing`), when a node of it is
+ * open or it is not to clear itself any more. Under `loop_lock`.
+ */
+static int loop_detachable(const struct loop_device *loop, int clearing)
+{
+    if (!loop->used) {
+        return -ENOENT;
+    }
+    if (loop->releasing) {
+        return -ENXIO;
+    }
+    if (loop->attaching || !loop_idle(loop) ||
+        (clearing && (loop->opens != 0 || !loop->autoclear))) {
+        return -EBUSY;
+    }
+    return 0;
+}
+
+/**
+ * Detach `loop`, for `loop_detach` and, with `clearing`, for a device set to
+ * clear itself that its last holder left (`loop_autoclear`).
+ *
  * A slot claimed by an attachment still inside the steps that sleep is
  * refused: releasing it would free a claim about to publish itself, and the
  * next attach would then stand a second file under it.
  *
- * The sync of the device's buffers sleeps, and lets the big lock go. A
- * second detach may finish meanwhile and a new attach claim the slot, so
- * after the sync the detach goes on only while the slot holds the claim it
- * began with, and answers `ENXIO` otherwise, as Linux's `loop_clr_fd`
- * answers a device no longer `Lo_bound` (drivers/block/loop.c:1177-1180).
- * A mount made while it slept answers `EBUSY`, and so does a device whose
- * medium has gone while the farewell still works on it (`leaving`).
+ * The sync of the device's buffers sleeps. A second detach may finish
+ * meanwhile and a new attach claim the slot, so after the sync the detach goes
+ * on only while the slot holds the claim it began with, and answers `ENXIO`
+ * otherwise, as Linux's `loop_clr_fd` answers a device no longer `Lo_bound`
+ * (drivers/block/loop.c:1177-1180). The device is unpublished in the hold of
+ * `loop_lock` that finds nothing on it, so a mount made while the sync slept,
+ * or a transfer begun, answers `EBUSY`, and one that comes after finds no
+ * device. When the medium went meanwhile, the release it owes is this caller's.
  */
+static int loop_detach_from(struct loop_device *loop, int clearing)
+{
+    uint32_t flags = spin_lock_irqsave(&loop_lock), claim = loop->claim;
+    int rc = loop_detachable(loop, clearing), attached = loop->attached;
+
+    if (rc == 0 && !attached) {
+        loop->releasing = 1;
+    }
+    spin_unlock_irqrestore(&loop_lock, flags);
+    if (rc == 0 && attached) {
+        if (bcache_device_holds(&loop->dev)) {
+            return -EBUSY; /* a buffer of it is held */
+        }
+        rc = bcache_sync(&loop->dev) != 0 ? -EIO : 0;
+        flags = spin_lock_irqsave(&loop_lock);
+        if (!loop->used || loop->attaching || loop->releasing || loop->claim != claim) {
+            rc = -ENXIO; /* another detach let it go while the sync slept */
+        }
+        spin_unlock_irqrestore(&loop_lock, flags);
+        if (rc == 0 && bcache_invalidate(&loop->dev) != 0) {
+            rc = -EBUSY;
+        }
+        if (rc != 0) {
+            return rc;
+        }
+        flags = spin_lock_irqsave(&loop_lock);
+        rc = loop->claim != claim ? -ENXIO : loop_detachable(loop, clearing);
+        if (rc == 0) {
+            loop->attached = 0;
+            loop->releasing = 1;
+        }
+        spin_unlock_irqrestore(&loop_lock, flags);
+    }
+    if (rc == 0) {
+        klog(KLOG_INFO, "loop", "loop%d: detached", loop->index);
+        loop_release(loop);
+    }
+    return rc == -ENOENT && attached ? -ENXIO : rc;
+}
+
 int loop_detach(int index)
 {
-    struct loop_device *loop;
-    uint32_t claim;
-    int rc;
-
-    if (index < 0 || index >= LOOP_DEVICES) {
-        return -EINVAL;
-    }
-    loop = &loops[index];
-    if (!loop->used) {
-        return -ENOENT;
-    }
-    if (loop->attaching || loop->leaving) {
-        return -EBUSY;
-    }
-    if (!loop->attached) {
-        if (vfs_device_holds(&loop->dev) || !loop_quiesce(loop)) {
-            return -EBUSY;
-        }
-        klog(KLOG_INFO, "loop", "loop%d: detached", index);
-        loop_release(loop);
-        return 0;
-    }
-    if (vfs_device_holds(&loop->dev)) {
-        return -EBUSY; /* something is mounted on it */
-    }
-    if (bcache_device_holds(&loop->dev)) {
-        return -EBUSY; /* a buffer of it is held */
-    }
-    if (loop_busy(loop)) {
-        return -EBUSY; /* a transfer is inside the file system the file is on */
-    }
-    claim = loop->claim;
-    rc = bcache_sync(&loop->dev);
-    if (!loop->used || loop->attaching || loop->claim != claim) {
-        return -ENXIO; /* another detach let it go while the sync slept */
-    }
-    if (rc != 0) {
-        return -EIO;
-    }
-    if (vfs_device_holds(&loop->dev)) {
-        return -EBUSY;
-    }
-    if (bcache_invalidate(&loop->dev) != 0) {
-        return -EBUSY;
-    }
-    if (!loop_unpublish(loop)) {
-        return -EBUSY; /* a transfer began while the sync slept */
-    }
-    klog(KLOG_INFO, "loop", "loop%d: detached", index);
-    loop_release(loop);
-    return 0;
+    return index < 0 || index >= LOOP_DEVICES ? -EINVAL : loop_detach_from(&loops[index], 0);
 }
 
 /**
@@ -1193,24 +1191,6 @@ static int word_is(const char *line, const char *word)
         }
     }
     return 1;
-}
-
-/** `loop_attach` of the file at `path` for a command, or with `path` NULL
- * `loop_detach`, under the big lock, which is still what one attachment or
- * detachment of a device has against another and against its node's opens,
- * ioctls and mounts. */
-static int loop_command(int index, const char *path, int writable)
-{
-    int big = !bkl_held(), rc;
-
-    if (big) {
-        bkl_enter();
-    }
-    rc = path ? loop_attach(index, path, writable) : loop_detach(index);
-    if (big) {
-        bkl_exit();
-    }
-    return rc;
 }
 
 /**
@@ -1269,7 +1249,7 @@ int loop_control_write(const char *buffer, uint32_t count)
         if (*path != '/') {
             return -EINVAL; /* an absolute path, since the device has no cwd */
         }
-        return loop_command(index, path, writable);
+        return loop_attach(index, path, writable);
     }
     if (word_is(word, "detach ")) {
         char *arg = word + 7;
@@ -1281,7 +1261,7 @@ int loop_control_write(const char *buffer, uint32_t count)
         if (index < 0 || *arg != '\0') {
             return -EINVAL; /* `detach N` and nothing after it */
         }
-        return loop_command(index, NULL, 0);
+        return loop_detach(index);
     }
     return -EINVAL;
 }
@@ -1315,22 +1295,30 @@ int loop_info_flags(const uint8_t *info, uint32_t *flags)
 int loop_attach_file(int index, const struct open_file *ofd, const char *path, int writable,
                      uint32_t flags)
 {
+    int big = ofd->vmnt ? loop_file_lock(ofd->vmnt) : 0;
     int rc = loop_attach_from(index, path, ofd, writable && !(flags & LO_FLAGS_READ_ONLY),
                               (flags & LO_FLAGS_AUTOCLEAR) != 0);
 
+    loop_file_unlock(big);
     return rc < 0 ? rc : 0;
 }
 
 /** Detach `loop` when it is set to clear itself and nothing holds it: no
- * description of its node and no mount. */
+ * description of its node and no mount. A device whose medium went is left to
+ * `loop_settle`. */
 static void loop_autoclear(struct loop_device *loop)
 {
-    if (loop->autoclear && loop->attached && loop->opens == 0 && !vfs_device_holds(&loop->dev)) {
-        (void)loop_detach(loop->index);
+    uint32_t flags = spin_lock_irqsave(&loop_lock);
+    int clear = loop->attached && loop_detachable(loop, 1) == 0;
+
+    spin_unlock_irqrestore(&loop_lock, flags);
+    if (clear) {
+        (void)loop_detach_from(loop, 1);
     }
 }
 
-/** Fill the struct loop_info64 `info` with device `loop`'s attachment. */
+/** Fill the struct loop_info64 `info` with device `loop`'s attachment. Under
+ * `loop_lock`. */
 static void loop_info_fill(const struct loop_device *loop, uint8_t *info)
 {
     uint32_t number = (uint32_t)loop->index;
@@ -1344,6 +1332,67 @@ static void loop_info_fill(const struct loop_device *loop, uint8_t *info)
     k_strncpy((char *)info + INFO_NAME, loop->path, INFO_NAME_SIZE - 1);
 }
 
+/** LOOP_GET_STATUS64 of `loop` into the caller's `out`: 0, -ENXIO when nothing
+ * is attached, or -EFAULT. */
+static int32_t loop_status_get(const struct loop_device *loop, void __user *out)
+{
+    uint8_t info[INFO_SIZE];
+    uint32_t irq = spin_lock_irqsave(&loop_lock);
+    int attached = loop->attached;
+
+    if (attached) {
+        loop_info_fill(loop, info);
+    }
+    spin_unlock_irqrestore(&loop_lock, irq);
+    if (!attached) {
+        return -ENXIO;
+    }
+    return copy_to_user(out, info, INFO_SIZE) != 0 ? -EFAULT : 0;
+}
+
+/** LOOP_SET_STATUS64 of `loop` from the caller's `in`, of which only the flag
+ * that has the device clear itself changes anything: 0, -EFAULT, -EINVAL for
+ * another flag, or -ENXIO when nothing is attached. */
+static int32_t loop_status_set(struct loop_device *loop, const void __user *in)
+{
+    uint8_t info[INFO_SIZE];
+    uint32_t flags, irq;
+    int attached;
+
+    if (copy_from_user(info, in, INFO_SIZE) != 0) {
+        return -EFAULT;
+    }
+    if (loop_info_flags(info, &flags) != 0) {
+        return -EINVAL;
+    }
+    irq = spin_lock_irqsave(&loop_lock);
+    attached = loop->attached;
+    if (attached) {
+        loop->autoclear = (flags & LO_FLAGS_AUTOCLEAR) != 0;
+    }
+    spin_unlock_irqrestore(&loop_lock, irq);
+    return attached ? 0 : -ENXIO;
+}
+
+/** LOOP_CLR_FD of device `index`: detached now (`loop_detach`), or, while a
+ * mount or another open node holds it, by the last of them. */
+static int32_t loop_clear(int index)
+{
+    struct loop_device *loop = &loops[index];
+    uint32_t irq = spin_lock_irqsave(&loop_lock);
+    int attached = loop->attached;
+    int held = loop->mounts != 0 || loop->opens > 1;
+
+    if (attached && held) {
+        loop->autoclear = 1;
+    }
+    spin_unlock_irqrestore(&loop_lock, irq);
+    if (!attached) {
+        return -ENXIO;
+    }
+    return held ? 0 : loop_detach(index);
+}
+
 /**
  * The file's length fixed the capacity at the attachment, and the device
  * reads through the file system's cache in 512-byte blocks, so
@@ -1353,48 +1402,38 @@ static void loop_info_fill(const struct loop_device *loop, uint8_t *info)
 int32_t loop_ioctl(int index, int privileged, uint32_t request, uintptr_t arg)
 {
     struct loop_device *loop = &loops[index];
-    uint8_t info[INFO_SIZE];
-    uint32_t flags;
 
     loop_settle();
-    if (request == LOOP_SET_CAPACITY || request == LOOP_SET_DIRECT_IO ||
-        request == LOOP_SET_BLOCK_SIZE) {
-        if (!loop->attached) {
-            return -ENXIO;
-        }
-        return (request == LOOP_SET_DIRECT_IO && arg != 0) ||
-                       (request == LOOP_SET_BLOCK_SIZE && arg != BLOCK_SECTOR_SIZE)
-                   ? -EINVAL
-                   : 0;
-    }
-    if (request != LOOP_CLR_FD && request != LOOP_SET_STATUS64 && request != LOOP_GET_STATUS64) {
+    switch (request) {
+    case LOOP_GET_STATUS64:
+        return loop_status_get(loop, (void __user *)arg);
+    case LOOP_SET_CAPACITY:
+    case LOOP_SET_DIRECT_IO:
+    case LOOP_SET_BLOCK_SIZE:
+    case LOOP_CLR_FD:
+    case LOOP_SET_STATUS64:
+        break;
+    default:
         return -ENOTTY;
     }
-    if (!loop->attached) {
+    if (!loop_attached_at(index)) {
         return -ENXIO;
     }
-    if (request == LOOP_GET_STATUS64) {
-        loop_info_fill(loop, info);
-        return copy_to_user((void __user *)arg, info, INFO_SIZE) != 0 ? -EFAULT : 0;
+    switch (request) {
+    case LOOP_SET_CAPACITY:
+        return 0;
+    case LOOP_SET_DIRECT_IO:
+        return arg != 0 ? -EINVAL : 0;
+    case LOOP_SET_BLOCK_SIZE:
+        return arg != BLOCK_SECTOR_SIZE ? -EINVAL : 0;
+    default:
+        break;
     }
     if (!privileged) {
         return -EPERM;
     }
-    if (request == LOOP_CLR_FD) {
-        if (vfs_device_holds(&loop->dev) || loop->opens > 1) {
-            loop->autoclear = 1;
-            return 0;
-        }
-        return loop_detach(index);
-    }
-    if (copy_from_user(info, (const void __user *)arg, INFO_SIZE) != 0) {
-        return -EFAULT;
-    }
-    if (loop_info_flags(info, &flags) != 0) {
-        return -EINVAL;
-    }
-    loop->autoclear = (flags & LO_FLAGS_AUTOCLEAR) != 0;
-    return 0;
+    return request == LOOP_CLR_FD ? loop_clear(index)
+                                  : loop_status_set(loop, (const void __user *)arg);
 }
 
 int32_t loop_control_ioctl(uint32_t request, uintptr_t arg)
@@ -1421,21 +1460,31 @@ int32_t loop_control_ioctl(uint32_t request, uintptr_t arg)
 
 void loop_node_opened(int index)
 {
+    uint32_t flags = spin_lock_irqsave(&loop_lock);
+
     loops[index].opens++;
+    spin_unlock_irqrestore(&loop_lock, flags);
 }
 
 void loop_node_closed(int index)
 {
+    uint32_t flags = spin_lock_irqsave(&loop_lock);
+
     loops[index].opens--;
+    spin_unlock_irqrestore(&loop_lock, flags);
     loop_autoclear(&loops[index]);
 }
 
-void loop_unmounted(block_device_t *device)
+void loop_mount_drop(block_device_t *device)
 {
+    uint32_t flags;
     int i;
 
     for (i = 0; i < LOOP_DEVICES; i++) {
         if (device == &loops[i].dev) {
+            flags = spin_lock_irqsave(&loop_lock);
+            loops[i].mounts--;
+            spin_unlock_irqrestore(&loop_lock, flags);
             loop_autoclear(&loops[i]);
         }
     }

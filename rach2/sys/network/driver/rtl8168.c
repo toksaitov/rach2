@@ -1663,9 +1663,9 @@ static void r8168_look(void)
     r8168_look_next();
 }
 
-/** Mask the card's sources and schedule the poll with no big lock needed.
- * The poll acknowledges the sources and unmasks after it drains the ring.
- * An interrupt arriving while a poll is pending leaves that poll in charge. */
+/** Mask the card's sources and schedule the poll. The poll acknowledges the
+ * sources and unmasks after it drains the ring. An interrupt arriving while a
+ * poll is pending leaves that poll in charge. */
 static void rtl8168_isr(isr_params_t *params)
 {
     uint32_t flags = spin_lock_irqsave(&r8168_lock);

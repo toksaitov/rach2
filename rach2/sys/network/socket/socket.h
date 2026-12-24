@@ -919,9 +919,9 @@ void socket_publish(struct socket *sock);
  * The events among `events` that `sock` is ready for now, with POLLERR and
  * POLLHUP whether asked for or not, and POLLNVAL for a NULL socket. Sets
  * `*wq` to the socket's wait queue when `wq` is not NULL, for the poller to
- * sleep on. A stream is answered from its `ready` and needs no lock, as
- * Linux's tcp_poll takes none; for any other type the caller holds the big
- * lock.
+ * sleep on. A stream is answered from its `ready` and needs no lock, as Linux's
+ * tcp_poll takes none, nor does a socket of another type, whose queue is asked
+ * as it stands.
  */
 short socket_poll(struct socket *sock, short events, struct wait_queue **wq);
 

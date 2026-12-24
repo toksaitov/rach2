@@ -93,20 +93,16 @@ is null, it receives the timer's setting before the call, as
 .Fn getitimer
 reports it.
 .Pp
-A timer event or accounting tick finds a timer run out and leaves its
-signal for the next holder of the big lock, trying it at that event and
-retrying a failed try after one millisecond, or at a return to user mode.
-Each signal is posted once however many times its timer ran out before
-the post, as Linux queues no second of a legacy signal that is pending.
-A
+The signal is sent where the timer is found to have run out: by the
+interrupt of the timer itself for
+.Dv ITIMER_REAL ,
+and for the others by the scheduler tick that uses up their time.
+A signal that is still pending is not queued a second time, as on Linux.
+Once a
 .Fn setitimer
-or
+or an
 .Fn alarm
-of
-.Dv ITIMER_REAL
-made before the post posts its
-.Dv SIGALRM
-first, as Linux sends it when the timer runs out.
+has returned, no signal of the setting it replaced is sent.
 The signal wakes the process if it is asleep in a call;
 .Xr nanosleep 2 ,
 .Xr poll 2

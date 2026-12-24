@@ -373,7 +373,7 @@ static void put_disk(char *buf, int *n, int cap, const struct disk *d)
     put(buf, n, cap, " ");
     put_dec(buf, n, cap, (uint64_t)d->dev->sector_size);
     put(buf, n, cap, d->removable ? " removable" : " fixed");
-    put(buf, n, cap, devfs_disk_claimed(d) ? " mounted " : " free ");
+    put(buf, n, cap, devfs_disk_claims(d) != 0 ? " mounted " : " free ");
     put(buf, n, cap, d->serial);
     put(buf, n, cap, "\n");
     for (k = 0; k < d->table.count; k++) {

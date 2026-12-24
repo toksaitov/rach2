@@ -34,7 +34,7 @@ struct swap_row {
  * negative errno: -EINVAL for a bad header, another kind of file or a file
  * with holes, -EBUSY for an area already on or a claimed partition, -EPERM
  * once every area is in use, -ETXTBSY for a file open for writing.
- * Process context; sleeps, and needs no big lock.
+ * Process context; sleeps.
  */
 int swap_on(const char *path, int flags);
 

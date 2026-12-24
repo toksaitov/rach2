@@ -2732,6 +2732,11 @@ void virtio_console_thread_start(void)
 }
 #endif
 
+int virtio_console_present(void)
+{
+    return *(struct vcon *const volatile *)&vcon_list != 0;
+}
+
 void virtio_console_shutdown(void)
 {
     struct vcon *d;

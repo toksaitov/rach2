@@ -81,9 +81,9 @@
  * how BusyBox's `ifconfig IF add ADDR/LEN` and `route -A inet6` ask.
  *
  * `handled` is set to 0 for a request this does not own, so the caller can go
- * on looking; the return value is then -ENOTTY and means nothing. System
- * call context without the big lock; a change takes the configuration's lock
- * (`net_config_lock`), a reading a bracket.
+ * on looking; the return value is then -ENOTTY and means nothing. System call
+ * context; a change takes the configuration's lock (`net_config_lock`), a
+ * reading a bracket.
  *
  * @param request the ioctl number.
  * @param arg     the user pointer to a `struct ifreq`, `struct ifconf`,

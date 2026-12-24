@@ -10,8 +10,7 @@
  * A sleeping lock keeps what must stay unchanged across a sleep, such as a
  * file's block map while its blocks are read; it is held across the sleep,
  * and every other caller that wants it waits. Its state changes by atomic
- * operations, so that callers with and without the big lock take it alike,
- * and a take and a give with no one waiting pass no spinlock.
+ * operations, so that a take and a give with no one waiting pass no spinlock.
  */
 
 #include "../lib/kint.h"
@@ -105,6 +104,7 @@ struct sleep_waiter {
     int handoff;                   /* it asks for the next give to hand it the lock */
     uint32_t asked_us;             /* when it was filed, by `timer_now_us` */
     int killable;                  /* SIGKILL ends the wait (`sleep_lock_take_killable`) */
+    uint64_t until;                /* the tick that ends it (`sleep_lock_take_until`), or 0 */
     unsigned int filed_takes;      /* the lock's `takes` when it was filed */
     unsigned int asked_takes;      /* and when it asked for the handoff */
     unsigned int late;             /* its wakes past its patience, before it asked */
@@ -193,8 +193,7 @@ void sleep_lock_init(struct sleep_lock *l, struct sleep_lock_record *record, int
  * sleeping otherwise until the lock is let go; a signal does not end the
  * wait, since a waiter that retried without sleeping would never let the
  * holder run. The holder takes it again without a wait.
- * From a context that may sleep unless the caller holds `l` already, with
- * or without the big lock.
+ * From a context that may sleep unless the caller holds `l` already.
  */
 void sleep_lock_take(struct sleep_lock *l);
 
@@ -210,6 +209,14 @@ void sleep_lock_take(struct sleep_lock *l);
  * itself after a take that needed no wait.
  */
 int sleep_lock_take_killable(struct sleep_lock *l);
+
+/**
+ * `sleep_lock_take` whose wait ends at the tick `until`, not 0: 0 with `l`
+ * held, or -ETIMEDOUT without it, at once for a tick that has passed, so that
+ * the take is then a try. A waiter that leaves does as a killed one of
+ * `sleep_lock_take_killable`, and is counted with those.
+ */
+int sleep_lock_take_until(struct sleep_lock *l, uint64_t until);
 
 /**
  * Take `l` only when nobody holds it, without a wait: 1 with `l` held, a

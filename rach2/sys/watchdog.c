@@ -204,8 +204,8 @@ static uint64_t div_u64(uint64_t n, uint64_t d)
  * Seconds of this processor's clock, Linux's `get_timestamp`
  * (kernel/watchdog.c:549), which reads the local `running_clock`: the TSC
  * at the rate `platform_pmu_probe` measured, which runs while the kernel's tick
- * count, which only the holder of the big lock advances, stands still; or
- * that count where the rate is unknown.
+ * count, which one processor advances for all, stands still; or that count
+ * where the rate is unknown.
  */
 static uint32_t get_timestamp(void)
 {
@@ -257,10 +257,9 @@ void touch_nmi_watchdog(void)
 /** Take the reports' serialization with interrupts off, and return the
  * flags `sync_put` restores, waiting at most a second for another
  * processor that holds it, since that one may be the processor locked up.
- * klog builds one record at a time and the detectors run outside the big
- * lock that serializes its other callers, so every report of theirs is
- * logged under it; with interrupts on, a tick could switch the holder to
- * another processor, whose `sync_put` would then not release it, as
+ * A report is several records, which another processor's would come between
+ * without it; with interrupts on, a tick could switch the holder to another
+ * processor, whose `sync_put` would then not release it, as
  * printk_cpu_sync_get_irqsave turns them off. */
 static uint32_t sync_get(void)
 {

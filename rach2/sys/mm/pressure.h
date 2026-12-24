@@ -129,8 +129,7 @@ void mem_oom_fault(void);
  * allocation; 0 once the process is a victim or on its way out or SIGKILL
  * is pending, and at once for one reading pages back for swapoff, whose
  * shortage fails the swapoff. With interrupts on and no regions' lock or
- * spinlock; a caller that holds the big lock may find it let go meanwhile, as
- * across a sleep.
+ * spinlock. May sleep.
  */
 int mem_call_wait(void);
 
@@ -213,7 +212,7 @@ void mem_frames_ran_out(void);
  * a GPU driver's purgeable buffers, whose contents the program said it can
  * lose, or a cache's clean entries. The record is the driver's, embedded in
  * its own. Its calls come from any number of threads at once, with no lock of
- * reclaim's held and without the big lock, which one that needs it takes.
+ * reclaim's held.
  *
  * shrink: free up to `want` frames and return how many were freed;
  *   `may_sleep` is 1 only for kswapd, and with 0 it must not sleep, since
@@ -300,8 +299,7 @@ uint32_t mem_reclaim(void);
  * that is more than the high watermark: for a caller that waits for a large
  * allocation which the free count must hold beside the reserve, as an ext2
  * check's workspace (`fat_walk_acquire`), and calls it again until it has
- * the room. In a process or not. A caller that holds the big lock finds it let
- * go meanwhile, as across a sleep.
+ * the room. In a process or not. May sleep.
  */
 uint32_t mem_reclaim_room(size_t frames);
 
@@ -312,8 +310,7 @@ uint32_t mem_reclaim_room(size_t frames);
  * reclaim a batch of frames first, waiting a tick for kswapd when that gave
  * nothing, and choose a victim when such reclaims have made no progress
  * sixteen times in a row over a second. With no spinlock held; nothing in an
- * interrupt handler. A caller that holds the big lock finds it let go
- * meanwhile, as across a sleep.
+ * interrupt handler. May sleep.
  */
 void mem_balance(void);
 

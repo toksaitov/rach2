@@ -338,7 +338,7 @@ static int virtiofs_option(const char *key, const char *value)
 
 /* The marks are those of the type fuse (fuse/mount.c). */
 static const struct vfs_type virtiofs_type = {
-    "virtiofs",     virtiofs_mount,  &virtiofs_ops,   0, 1, VFS_NAMES_ASKED, 0, 1, 1, 0,
+    "virtiofs",     virtiofs_mount,  &virtiofs_ops,   1, VFS_NAMES_ASKED, 0, 1, 1, 0,
     VFS_DIRECT_ANY, virtiofs_option, VFS_ENDS_MOUNTS, 1};
 
 /** Register the file system type and the driver, and bind every device

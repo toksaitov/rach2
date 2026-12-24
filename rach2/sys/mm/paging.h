@@ -402,12 +402,10 @@ int map_user_frame(page_dir_t *dir, uintptr_t virt, uintptr_t phys, pte_t flags,
  * not allow the access, when no frame can be had once the wait for reclaim
  * that a refused frame starts has ended without one (`mem_call_wait`),
  * when the range wraps, or when there is no current address space, and
- * the caller then answers -EFAULT. It may sleep. A 1 holds, for a caller
- * under the big lock, until it sleeps. For any other it says only that the
- * range was there: another thread's unmap or reclaim may take a page at
- * once, the regions' lock held to read or not, so such a caller reaches the
- * range through the calls of usercopy.h, whose faults bring a page in again
- * or end them.
+ * the caller then answers -EFAULT. It may sleep. A 1 says only that the range
+ * was there: another thread's unmap or reclaim may take a page at once, the
+ * regions' lock held to read or not, so the caller reaches the range through
+ * the calls of usercopy.h, whose faults bring a page in again or end them.
  */
 int vm_prefault_range(uintptr_t addr, uintptr_t len, int write);
 
@@ -456,8 +454,7 @@ int mem_lock_room(unsigned long have, unsigned long pages);
  * The tables stay, for `free_page_directory`. The last user of an address
  * space calls it (`mm_put`), once no other processor translates through
  * `dir` (`smp_space_release`), so that one flush at the end, on this
- * processor alone, is enough. The walk needs no big lock, and gives way to
- * its waiters, when the caller holds it, and to the tick's switch every
+ * processor alone, is enough. The walk gives way to the tick's switch every
  * bounded batch of pages (`sched_give_way`), so the caller has made `dir`
  * unreachable first: no thread, address space or processor names it. Each
  * architecture's mmu.c defines it.
@@ -552,11 +549,11 @@ void paging_zap_device(const void *obj, uint32_t pgoff, uint32_t count);
  * `pgoff` to `pgoff + count - 1` of `obj` alone. A space with no such
  * region left, or whose last user has gone, leaves the list. Each space is
  * changed under its regions' lock held to write, which the walk may wait
- * for, or as it stands when the caller holds that lock to read, and its
- * count of zaps moves. It needs no big lock. The caller has already made
- * the object's `page` refuse or answer anew, by its state or by a lock that
- * `page` takes and the caller holds across the call: no fault that asks the
- * object after the walk began may be given a page of the range.
+ * for, or as it stands when the caller holds that lock to read, and its count
+ * of zaps moves. The caller has already made the object's `page` refuse or
+ * answer anew, by its state or by a lock that `page` takes and the caller holds
+ * across the call: no fault that asks the object after the walk began may be
+ * given a page of the range.
  */
 void paging_zap_spaces(struct vm_spaces *s, const void *obj, uint32_t pgoff, uint32_t count);
 
@@ -584,8 +581,8 @@ void paging_zap_where(int (*match)(const struct vma *r, void *arg, uintptr_t *lo
  * shmem_truncate_range (mm/shmem.c), a private mapping's copies among them.
  * A fault that asks the file for a page after the size was set gets none of
  * these, and one that asked before had joined the list, so that the walk
- * moves its space's count of zaps and it maps nothing. Each space is changed
- * as `paging_zap_spaces` changes it. It needs no big lock.
+ * moves its space's count of zaps and it maps nothing. Each space is changed as
+ * `paging_zap_spaces` changes it.
  */
 void paging_cut_spaces(struct vm_spaces *s, uint32_t first);
 
@@ -603,7 +600,7 @@ void paging_cut_spaces(struct vm_spaces *s, uint32_t first);
  * by marking it again; a store's fault joins the list before it marks, so
  * the walk meets every such fault. A space with no region of the file left,
  * or whose last user has gone, leaves the list. The caller holds the file's
- * lock, under which its `mkwrite` marks a page; the walk needs no big lock.
+ * lock, under which its `mkwrite` marks a page.
  */
 void paging_wrprotect_spaces(struct vm_spaces *s, uint32_t first, uint32_t end);
 
@@ -705,13 +702,13 @@ void mmio_usage(size_t *used, size_t *largest);
  * Map the frame at physical `phys` at a temporary kernel address and return
  * it, or 0, with a record, when every slot is held. The mapping lasts until
  * `kunmap_temp`, which any processor may call; a slot is its holder's alone.
- * A holder may sleep and wake on another processor, with or without the big
- * lock: a sweep of a slot drops every processor's translations before the
- * slot is taken again (`smp_kernel_flush`). Any context. The paths that
- * zero, copy or fill a user frame use these, because on i686 a user frame
- * may lie above the identity-mapped window. Where the direct map reaches
- * every frame (`ARCH_DIRECT_MAP_ALL`, x86-64), the address is the frame's
- * there and nothing is mapped.
+ * A holder may sleep and wake on another processor: a sweep of a slot drops
+ * every processor's translations before the slot is taken again
+ * (`smp_kernel_flush`). Any context. The paths that zero, copy or fill a user
+ * frame use these, because on i686 a user frame may lie above the
+ * identity-mapped window. Where the direct map reaches every frame
+ * (`ARCH_DIRECT_MAP_ALL`, x86-64), the address is the frame's there and nothing
+ * is mapped.
  */
 void *kmap_temp(uintptr_t phys);
 
@@ -761,10 +758,9 @@ void kunmap_temp(void *va);
 /**
  * Zero the frame at physical `phys`. It maps the frame on this processor
  * alone (`kmap_cpu`), as Linux's clear_highpage maps by kmap_local, so it
- * takes no slot of `kmap_temp`, whose sweep waits for every processor with
- * the big lock held, and it cannot fail: returns 0. Any context but
- * between `kmap_cpu` and `kunmap_cpu`, since a processor maps one frame so
- * at a time.
+ * takes no slot of `kmap_temp`, whose sweep waits for every processor, and it
+ * cannot fail: returns 0. Any context but between `kmap_cpu` and `kunmap_cpu`,
+ * since a processor maps one frame so at a time.
  */
 int paging_zero_frame(uintptr_t phys);
 

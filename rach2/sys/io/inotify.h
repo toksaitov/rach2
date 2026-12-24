@@ -61,9 +61,8 @@ extern int inotify_watches;
 /**
  * Whether a watch is on the file system of `mnt`, which may be NULL, as
  * Linux's `fsnotify_sb_has_watchers` asks of a superblock before any event
- * (include/linux/fsnotify.h:34-37, 81): one word read, which a caller
- * without the big lock may make, so that a read, an open or a close of a
- * file elsewhere takes no lock for inotify.
+ * (include/linux/fsnotify.h:34-37, 81): one word read, so that a read, an open
+ * or a close of a file elsewhere takes no lock for inotify.
  */
 int inotify_mount_watched(const struct vfs_mount *mnt);
 

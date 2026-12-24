@@ -115,8 +115,7 @@ static struct spinlock mnt_list_lock = SPINLOCK_INIT_NAMED("mnt_list");
 
 /* The live user namespaces but the first, which `userns_charged` counts,
  * and the lock of the list. One goes when the last credentials that hold it
- * are freed (`cred_put`), in the grace-period thread and without the big
- * lock. */
+ * are freed (`cred_put`), in the grace-period thread. */
 static struct userns *user_list;
 static struct spinlock user_list_lock = SPINLOCK_INIT_NAMED("user_list");
 
@@ -127,7 +126,7 @@ static struct spinlock pid_nums_lock = SPINLOCK_INIT_NAMED("pid_nums");
 
 /* The live PID namespaces but the first, which `pidns_of_ino` looks through,
  * and the lock of the list. One leaves it with its last reference, which any
- * holder may drop without the big lock. */
+ * holder may drop. */
 static struct pidns *pid_list;
 static struct spinlock pid_list_lock = SPINLOCK_INIT_NAMED("pid_list");
 
@@ -2101,9 +2100,9 @@ void cap_own(struct cred *c)
 /**
  * The new namespaces are made before any of the caller's is replaced, so
  * that a failure to make one leaves the caller's as they were. The new set
- * is a copy, and the processes that shared the caller's set keep it. The call
- * runs without the big lock: each kind of namespace has a lock of its own for
- * its list, and the caller alone changes its set.
+ * is a copy, and the processes that shared the caller's set keep it. Each kind
+ * of namespace has a lock of its own for its list, and the caller alone changes
+ * its set.
  */
 long sys_unshare(isr_params_t *params)
 {
@@ -2538,9 +2537,8 @@ static long setns_pidfd(process_t *self, const process_t *target, unsigned long 
 
 /**
  * The caller is given a copy of its set with the one kind changed, so the
- * processes that shared the caller's set keep it. The call runs without the big
- * lock, and the descriptor it was given stays open to its end (`fd_get`), and
- * the namespace with it.
+ * processes that shared the caller's set keep it. The descriptor the call was
+ * given stays open to its end (`fd_get`), and the namespace with it.
  */
 long sys_setns(isr_params_t *params)
 {

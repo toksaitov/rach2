@@ -4244,7 +4244,7 @@ static int user_fault_done(isr_params_t *params, uintptr_t addr, int write, int 
 static void page_fault(isr_params_t *params, uintptr_t fault_address)
 {
     int write, user_mode, have_user_proc, in_user_range, pid, key = -1;
-    int resolved, mapped = 0, bkl;
+    int mapped = 0;
 
     write = FAULT_WRITE(params);
     user_mode = FAULT_USER(params);
@@ -4262,15 +4262,7 @@ static void page_fault(isr_params_t *params, uintptr_t fault_address)
             note_fault(params, fault_address);
             k_panic("pagecache: window fault with no current process");
         }
-        bkl = !bkl_held();
-        if (bkl) {
-            bkl_enter();
-        }
-        resolved = pc_fault(fault_address, write);
-        if (bkl) {
-            bkl_exit();
-        }
-        if (resolved) {
+        if (pc_fault(fault_address, write)) {
             return;
         }
         note_fault(params, fault_address);

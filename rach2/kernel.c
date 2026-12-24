@@ -66,6 +66,7 @@
 #include "sys/lib/ksignal.h"
 #include "sys/rtc.h"
 #include "sys/fs/krffs.h"
+#include "sys/fs/krffsmount.h"
 #include "sys/timer.h"
 #include "sys/hrtimer.h"
 #include "sys/platform.h"
@@ -1601,18 +1602,9 @@ static bool test_isolation(void)
     return ok;
 }
 
-/** The segment loader's `elf_read_fn` over a KRFFS file: `ctx` is a
- * `struct exec_krffs_ctx` with the file's path. */
-static int exec_krffs_read(void *ctx, void *dst, uint32_t count, uint32_t off)
-{
-    const struct exec_krffs_ctx *c = ctx;
-
-    return krffs_read(c->name, (char *)dst, count, off);
-}
-
 /* The program the boot or the debug shell runs, read through the root's
- * mount when that root is not KRFFS: the node held from the resolution and
- * opened once for the load. One such exec runs at a time. */
+ * mount: the node held from the resolution and opened once for the load. One
+ * such exec runs at a time. */
 static struct boot_exec_ctx {
     struct vfs_ref ref;
     void *handle;
@@ -1629,43 +1621,20 @@ static int boot_vfs_read(void *ctx, void *dst, uint32_t count, uint32_t off)
 }
 
 /**
- * Keep the program `exec_program` loaded from `path` with its address space
- * `mm`, as an execve's image keeps its file (`mm_exe_open`): the node the
- * load read through on a root that is not KRFFS, and the node `path` names
- * on the KRFFS root. 0, or -1 for no node or no room.
+ * Make `*map` a private mapping of the program held in `boot_ctx`, as execve
+ * maps its program (`exec_map_file`), so that its text and read-only data map
+ * the file and are not copied into anonymous pages. 0, or -EIO or the
+ * mapping's error.
  */
-static int boot_keep_exe(struct mm *mm, const char *path)
+static int32_t boot_map_exe(struct vm_file **map)
 {
-    struct vfs_ref exe = boot_ctx.ref;
-
-    if (!exe.mnt) {
-        exe.mnt = vfs_root_mount();
-        exe.node = krffs_resolve(path);
-    }
-    return exe.node && mm_exe_open(mm, &exe) == 0 ? 0 : -1;
-}
-
-/**
- * Make `*map` a private mapping of the program `path` that `exec_program`
- * loads, as execve maps its program (`exec_map_file`), so that its text and
- * read-only data map the file and are not copied into anonymous pages: the
- * node held in `boot_ctx` on a root that is not KRFFS, and the node `path`
- * names on the KRFFS root. 0, or -ENOENT or the mapping's error.
- */
-static int32_t boot_map_exe(const char *path, struct vm_file **map)
-{
-    struct vfs_ref ref = boot_ctx.ref;
     struct vfs_stat vst;
 
     *map = NULL;
-    k_memset(&vst, 0, sizeof(vst));
-    if (!ref.mnt) {
-        ref.mnt = vfs_root_mount();
-        ref.node = krffs_resolve(path);
-    } else if (vfs_getattr(ref.mnt, ref.node, &vst) != 0) {
+    if (vfs_getattr(boot_ctx.ref.mnt, boot_ctx.ref.node, &vst) != 0) {
         return -EIO;
     }
-    return ref.node ? exec_map_file(&ref, &vst, map) : -ENOENT;
+    return exec_map_file(&boot_ctx.ref, &vst, map);
 }
 
 /** Close and release the node `exec_program` read through the root's mount,
@@ -1871,18 +1840,16 @@ static int boot_regions(struct mm *mm, const elf_image_t *img, uintptr_t stack_b
  * strings of `argv` as its arguments and a default environment (PATH, HOME
  * and TERM).
  *
- * The program is read from the KRFFS root by path, or, when the root is not
- * KRFFS, through the root's mount, the node held and open until the segments
- * are in. A segment whose file offset and address agree modulo the page
- * maps the file, as execve maps it (`boot_map_exe`), and another is read
+ * The program is read through the root's mount, the node held and open until
+ * the segments are in. A segment whose file offset and address agree modulo the
+ * page maps the file, as execve maps it (`boot_map_exe`), and another is read
  * from the file straight into a new address space, so no buffer bounds the
- * program's size; the file is kept with the address space
- * (`boot_keep_exe`). The initial stack is the one execve builds
- * (`boot_stack`), with the auxiliary vector and its 16 random bytes, and
- * its region the one execve gives it (`boot_regions`). The regions made
- * after the segments let the fault handler serve the heap, the stack, the
- * vDSO a free page above the mmap range, as execve places it, and later
- * mappings.
+ * program's size; the file is kept with the address space (`mm_exe_open`), as
+ * an execve's image keeps its file. The initial stack is the one execve builds
+ * (`boot_stack`), with the auxiliary vector and its 16 random bytes, and its
+ * region the one execve gives it (`boot_regions`). The regions made after the
+ * segments let the fault handler serve the heap, the stack, the vDSO a free
+ * page above the mmap range, as execve places it, and later mappings.
  *
  * Enters user mode through `enter_program` and does not return. A setup
  * failure prints a diagnostic and returns to the caller.
@@ -1899,7 +1866,6 @@ static void exec_program(int argc, char *argv[])
     uintptr_t mmap_base = USER_MMAP_BASE;
     uintptr_t stack_base = USER_STACK_BASE;
     int abi = VDSO_NATIVE;
-    struct exec_krffs_ctx kctx;
     struct vm_file *map = NULL;
     static char env_path[] = "PATH=/bin:/usr/bin:/";
     static char env_home[] = "HOME=/";
@@ -1918,23 +1884,16 @@ static void exec_program(int argc, char *argv[])
         return;
     }
 
-    boot_ctx.ref.mnt = 0;
-    if (vfs_root_mount()->type == &vfs_krffs_type) {
-        if (krffs_open(path) != 0) {
-            console_printf("exec: File not found: %s\n", path);
-            return;
-        }
-    } else {
-        if (vfs_resolve(0, path, 0, &boot_ctx.ref, 0, 0) != 0) {
-            console_printf("exec: File not found: %s\n", path);
-            return;
-        }
-        if (vfs_open_node(boot_ctx.ref.mnt, boot_ctx.ref.node, 0, &boot_ctx.handle) != 0) {
-            vfs_ref_release(&boot_ctx.ref);
-            boot_ctx.ref.mnt = 0;
-            console_printf("exec: File did not open: %s\n", path);
-            return;
-        }
+    if (vfs_resolve(0, path, 0, &boot_ctx.ref, 0, 0) != 0) {
+        boot_ctx.ref.mnt = 0;
+        console_printf("exec: File not found: %s\n", path);
+        return;
+    }
+    if (vfs_open_node(boot_ctx.ref.mnt, boot_ctx.ref.node, 0, &boot_ctx.handle) != 0) {
+        vfs_ref_release(&boot_ctx.ref);
+        boot_ctx.ref.mnt = 0;
+        console_printf("exec: File did not open: %s\n", path);
+        return;
     }
 
     mm = mm_new();
@@ -1944,12 +1903,9 @@ static void exec_program(int argc, char *argv[])
         return;
     }
 
-    kctx.name = path;
-    if (boot_map_exe(path, &map) != 0 ||
-        elf_load_image_at(boot_ctx.ref.mnt ? boot_vfs_read : exec_krffs_read,
-                          boot_ctx.ref.mnt ? (void *)&boot_ctx : (void *)&kctx, mm->dir, 0, map,
-                          &img) != 0 ||
-        boot_keep_exe(mm, path) != 0) {
+    if (boot_map_exe(&map) != 0 ||
+        elf_load_image_at(boot_vfs_read, &boot_ctx, mm->dir, 0, map, &img) != 0 ||
+        mm_exe_open(mm, &boot_ctx.ref) != 0) {
         boot_exec_done();
         vm_file_put(map);
         mm_put(mm);
@@ -2263,6 +2219,20 @@ static block_partition_t _krffs_disk_part;
  * state). */
 static int _krffs_on_disk;
 
+/* How long a shutdown waits for the writers inside the root before it
+   leaves the volume unclean, in milliseconds: a write that a slow disk
+   holds up ends well within it, and a dead disk's never does. */
+#define SHUTDOWN_WRITERS_MS 10000
+
+/** Flush the cache of a root nobody changes any more, waiting for the writes
+ * the flusher or reclaim has in flight (`pc_sync_wait`), or passing over them
+ * where scheduling is off, as in the debug shell, since the thread that made
+ * one may never run again: 0, or what `pc_sync` answers. */
+static int root_flush(void)
+{
+    return sched_is_enabled() ? pc_sync_wait() : pc_sync();
+}
+
 /**
  * Flush the cache and then clear the dirty-mount flag, for a clean shutdown.
  * Returns 0 when the clear reached the medium and -1 otherwise. Returns
@@ -2280,15 +2250,31 @@ static int _krffs_on_disk;
  * fails, the flag's state on the medium is unknown. The cache page can be
  * clean if the write succeeded and the flush failed.
  *
- * A check owed or a node this mount left without a name keeps the flag
- * set; both are asked of memory before anything reads the root, so that a
- * disk that no longer reads cannot panic the shutdown there, and the cache
- * is flushed for what it can still write.
+ * No page of the root may change from the first flush on, or the disk could
+ * read clean without the change. So the root's namespace lock is taken first
+ * and never given back (`krffs_root_keep`), with scheduling still on, since
+ * the holder must run to let it go. It stops, on every processor:
  *
- * A change still under way on the root, whose writer holds the root's
- * namespace lock (`vfs_krffs_root_busy`) and sleeps with scheduling now
- * off, keeps the flag set too: its writes stop where a power cut would
- * stop them, and only the next mount's repair finishes them.
+ * - a write, a truncation, a change of attributes and every change of a name,
+ *   which take it before they touch a page; the write-back of a shared
+ *   mapping is such a write;
+ * - the last put of a file without a name, which takes it to free the node. One
+ *   that waits has left its node in the count of those without a name, and the
+ *   flag then stays set.
+ *
+ * The flusher, reclaim and an eviction do not take it. They write only pages
+ * that are dirty already, and each page they write is pinned until its write
+ * has ended, so a flush that waits for the pins (`root_flush`) leaves no page
+ * dirty and none in flight, and with the lock kept none becomes dirty after.
+ *
+ * A change still under way after SHUTDOWN_WRITERS_MS keeps the flag set: its
+ * writes stop where a power cut would stop them, and only the next mount's
+ * repair finishes them. The debug shell, with scheduling off, waits for none.
+ *
+ * A check owed or a node this mount left without a name keeps the flag
+ * set; both are asked of memory, once the lock is had, before anything reads
+ * the root, so that a disk that no longer reads cannot panic the shutdown
+ * there, and the cache is flushed for what it can still write.
  *
  * The root's mode is read through the page cache (`pc_copy_out`) before
  * either flush, so that a page that cannot be read or given a frame is an
@@ -2305,21 +2291,25 @@ static int krffs_disk_mark_clean(void)
     if (!_krffs_on_disk) {
         return -1;
     }
-    if (krffs_root_check_owed() || krffs_root_has_orphans() || vfs_krffs_root_busy()) {
-        klog(KLOG_WARN, "krffs", "%s; image stays dirty",
-             krffs_root_check_owed()    ? "check owed"
-             : krffs_root_has_orphans() ? "nodes without a name"
-                                        : "a change is under way");
+    if (!krffs_root_keep(tick_count() +
+                         (sched_is_enabled() ? MS_TO_TICKS(SHUTDOWN_WRITERS_MS) : 0))) {
+        klog(KLOG_WARN, "krffs", "a change is under way; image stays dirty");
         (void)pc_sync();
+        return -1;
+    }
+    if (krffs_root_check_owed() || krffs_root_has_orphans()) {
+        klog(KLOG_WARN, "krffs", "%s; image stays dirty",
+             krffs_root_check_owed() ? "check owed" : "nodes without a name");
+        (void)root_flush();
         return -1;
     }
     if (pc_copy_out(KRFFS_FIELD_MODE, &mode, sizeof(mode)) != 0) {
         klog(KLOG_WARN, "krffs", "the root's page cannot be read; image stays dirty");
-        (void)pc_sync();
+        (void)root_flush();
         return -1;
     }
 
-    if (pc_sync() != 0) {
+    if (root_flush() != 0) {
         klog(KLOG_WARN, "krffs", "flush failed before the clear; image stays dirty");
         return -1;
     }
@@ -2328,7 +2318,7 @@ static int krffs_disk_mark_clean(void)
         klog(KLOG_WARN, "krffs", "the root's page cannot be written; image stays dirty");
         return -1;
     }
-    if (pc_sync() != 0) {
+    if (root_flush() != 0) {
         klog(KLOG_WARN, "krffs",
              "sync failed after the clear (dirty-mount flag on disk is unknown)");
         return -1;
@@ -2348,32 +2338,23 @@ static struct vfs_mount *image_host;
 /* Where the volume that holds a root image is entered from that root. */
 #define ROOT_IMAGE_PLACE "/data"
 
-/* How long a shutdown waits for the writers inside the root before it
-   leaves the volume unclean, in milliseconds: a write that a slow disk
-   holds up ends well within it, and a dead disk's never does. */
-#define SHUTDOWN_WRITERS_MS 10000
-
 /**
  * Write out the file system of mount `m` and mark it unmounted cleanly, for
  * a power off: its type's `shutdown`, which waits SHUTDOWN_WRITERS_MS at
  * most for the writers inside, or else its namespace lock, taken and never
- * given back, and `prepare_unmount`. Under the big lock, as a volume's
- * unmount. May sleep. @return 1 when it was marked clean.
+ * given back, and `prepare_unmount`. Every type of a disk's file system runs
+ * these without the big lock (VFS_ENDS_MOUNTS). May sleep. @return 1 when it
+ * was marked clean.
  */
 static int shutdown_mount(struct vfs_mount *m)
 {
     const struct vfs_ops *ops = m->type->ops;
-    int clean;
 
-    bkl_enter();
     if (ops->shutdown) {
-        clean = ops->shutdown(m, tick_count() + MS_TO_TICKS(SHUTDOWN_WRITERS_MS)) == 0;
-    } else {
-        vfs_ns_lock(m);
-        clean = !ops->prepare_unmount || ops->prepare_unmount(m) == 0;
+        return ops->shutdown(m, tick_count() + MS_TO_TICKS(SHUTDOWN_WRITERS_MS)) == 0;
     }
-    bkl_exit();
-    return clean;
+    vfs_ns_keep(m);
+    return !ops->prepare_unmount || ops->prepare_unmount(m) == 0;
 }
 
 /**
@@ -2486,28 +2467,30 @@ static void shutdown_others(uint64_t deadline)
  * it waits for, and only that process can let it go: a shutdown that waited for
  * it with scheduling off would wait for ever on an idle machine.
  *
- * The big lock is taken next and kept to the end, since it is what guards the
- * page cache of a KRFFS root and the consoles. Scheduling is disabled then, so
- * that nothing else runs on this processor: the timer does not switch away
- * from a system call (`in_syscall`), and `sched_disable` covers the debug shell
- * and the kernel threads, where it would. Between the unmount
- * and `sched_disable` only the wait for the USB thread's pass to end sleeps
- * (`usb_thread_park`), after which nothing serves a stick; without a root on
- * a disk to unmount, the page cache is flushed before it as well, so that
- * what a stick is still owed reaches it.
+ * A KRFFS root on a disk is then flushed and its dirty-mount flag cleared
+ * (`krffs_disk_mark_clean`), with scheduling on for the same reason and its
+ * namespace lock kept from there on, so that no write lands between the flush
+ * and the clear, nor after. The clean-unmount line is printed only when the
+ * flag was cleared: a failure has already said why, and a line printed either
+ * way would be one no test could trust. On any other machine the page cache is
+ * flushed at the end. A failed flush does not keep the machine from stopping,
+ * since an unwritable disk would otherwise make a machine that cannot be
+ * stopped; it leaves the flag's state on the medium unknown, since a write that
+ * failed on a later sector, or a flush that failed after the write, may still
+ * have put the cleared flag on the medium, so the next boot may or may not ask
+ * for `fsck.krffs`.
  *
- * A KRFFS root on a disk is flushed and its dirty-mount flag cleared
- * (`krffs_disk_mark_clean`), and the clean-unmount line is printed only when
- * the flag was cleared: a failure has already said why, and a line printed
- * either way would be one no test could trust. That flush passes over a page
- * another process is writing instead of waiting for it, and runs with
- * scheduling off, so that no write lands between it and the clear. On any
- * other machine the page cache is flushed. A failed flush does not keep the
- * machine from stopping, since an unwritable disk would otherwise make a
- * machine that cannot be stopped; it leaves the flag's state on the medium
- * unknown, since a write that failed on a later sector, or a flush that failed
- * after the write, may still have put the cleared flag on the medium, so the
- * next boot may or may not ask for `fsck.krffs`.
+ * The big lock is taken next and kept to the end for the ports of a virtio
+ * console, which only it guards, on a machine that has one; the page cache, the
+ * USB stack, netconsole, the cards and the virtio disks have locks of their
+ * own. It is taken while the scheduler runs, since a holder that waits would
+ * never let it go after. Scheduling is disabled then, so that nothing else runs
+ * on this processor: the timer does not switch away from a system call
+ * (`in_syscall`), and `sched_disable` covers the debug shell and the kernel
+ * threads, where it would. Between the unmount and `sched_disable` only the
+ * wait for the USB thread's pass to end sleeps (`usb_thread_park`), after which
+ * nothing serves a stick; without a root on a disk to unmount, the page cache
+ * is flushed before it as well, so that what a stick is still owed reaches it.
  *
  * The goodbye line is a log record and not a console line, so that it reaches
  * the serial port, the ring and netconsole, and the screen too on a boot that
@@ -2554,24 +2537,25 @@ void kernel_shutdown(int how)
                  image_host->source);
         }
     }
-    bkl_enter();
+    if (_krffs_on_disk && krffs_disk_mark_clean() == 0) {
+        klog(KLOG_INFO, "shutdown", "clean unmount: dirty-mount flag cleared");
+    }
+    if (virtio_console_present()) {
+        bkl_enter();
+    }
     if (!_krffs_on_disk && !root) {
         (void)pc_sync();
     }
     usb_thread_park();
     sched_disable();
 
-    if (_krffs_on_disk) {
-        if (krffs_disk_mark_clean() == 0) {
-            klog(KLOG_INFO, "shutdown", "clean unmount: dirty-mount flag cleared");
-        }
-    } else if (root && !unmounted) {
+    if (root && !unmounted) {
         klog(KLOG_WARN, "shutdown", "root: the unmount failed; the next mount checks it");
     } else if (root) {
         klog(KLOG_INFO, "shutdown", "root: unmounted");
-    } else if (pc_sync() != 0) {
+    } else if (!_krffs_on_disk && pc_sync() != 0) {
         klog(KLOG_WARN, "shutdown", "page cache flush failed");
-    } else {
+    } else if (!_krffs_on_disk) {
         klog(KLOG_INFO, "shutdown", "root: not on a disk; nothing to unmount");
     }
     klog(KLOG_INFO, "shutdown", "Stopping the system. Goodbye!");
@@ -2881,25 +2865,20 @@ static int ext2_root_at(block_device_t *disk, uint64_t start, uint64_t count)
  */
 static int ext2_root_mount(block_device_t *disk, uint64_t start, uint64_t count, const char *path)
 {
-    struct block_device *view, *backing;
-    uint64_t first, span;
+    struct block_device *view;
     int claim, rc;
 
-    rc = devfs_window_of(path, &view, &backing, &first, &span);
+    rc = devfs_window_claim(path, &view, &claim);
     if (rc != 0) {
-        klog(KLOG_ERR, "ext2", "root: %s is not published", path);
-        return -1;
-    }
-    claim = devfs_claim(backing, first, first + span - 1);
-    if (claim < 0) {
-        klog(KLOG_ERR, "ext2", "root: %s is claimed", path);
+        klog(KLOG_ERR, "ext2", rc == -EBUSY ? "root: %s is claimed" : "root: %s is not published",
+             path);
         return -1;
     }
     block_partition_init(&_ext2_root_part, disk, start, count);
     devfs_window_alias(view, &_ext2_root_part.device);
     rc = vfs_init_root(&vfs_ext2_type, &_ext2_root_part.device, path, claim);
     if (rc != 0) {
-        devfs_release_claim(claim);
+        devfs_window_release(view, claim);
         klog(KLOG_ERR, "ext2", "root: %s refused", path);
         return -1;
     }
@@ -3575,7 +3554,7 @@ static int init_root_image(void)
              index);
         return -1;
     }
-    dev = loop_attached_at(index);
+    dev = loop_mount_hold(index); /* for good: the root is never unmounted */
     if (!dev || ext2_root_at(dev, 0, dev->sector_count) != 1) {
         klog(KLOG_ERR, "root", "image: %s on %s has no ext2 file system this kernel mounts", path,
              part);
@@ -4040,27 +4019,378 @@ static void show_mmio_display(void)
                    (unsigned)(used >> 10), (unsigned)(largest >> 10));
 }
 
+/** Say that the shell command on `name` failed with the negative errno `rc`,
+ * as `what` could not be done. */
+static void shell_failed(const char *what, const char *name, int rc)
+{
+    console_printf("Failed to %s: %s: error %d\n", what, name, -rc);
+}
+
+/** Whether the attributes `st` are a directory's. */
+static int shell_is_dir(const struct vfs_stat *st)
+{
+    return (st->mode & 0170000u) == 0040000u;
+}
+
+/** Open the file `path` for reading, for the shell's commands, its node held
+ * in `*file` with its attributes in `*st`, for `shell_file_close`: 1, or 0 with
+ * the reason printed. */
+static int shell_file_open(const char *path, struct vfs_ref *file, void **handle,
+                           struct vfs_stat *st)
+{
+    int rc;
+
+    if (!vfs_root_mounted()) {
+        console_puts("No file system mounted.");
+        return 0;
+    }
+    if (vfs_resolve(0, path, 0, file, 0, 0) != 0) {
+        console_printf("File not found: %s\n", path);
+        return 0;
+    }
+    rc = vfs_getattr(file->mnt, file->node, st);
+    if (rc == 0) {
+        rc = vfs_open_node(file->mnt, file->node, 0, handle);
+    }
+    if (rc != 0) {
+        shell_failed("open", path, rc);
+        vfs_ref_release(file);
+        return 0;
+    }
+    return 1;
+}
+
+/** Give back what `shell_file_open` opened. */
+static void shell_file_close(struct vfs_ref *file, void *handle)
+{
+    vfs_release(file->mnt, handle);
+    vfs_ref_release(file);
+}
+
+/** The `ls` command: the names in the directory `path`, each with its size. */
+static void shell_ls(const char *path)
+{
+    struct vfs_ref dir, file;
+    struct vfs_dirent ent;
+    struct vfs_stat st;
+    void *handle;
+    uint32_t cursor = 0, count = 0;
+    int rc;
+
+    if (!shell_file_open(path, &dir, &handle, &st)) {
+        return;
+    }
+    if (!shell_is_dir(&st)) {
+        shell_failed("list", path, -ENOTDIR);
+        shell_file_close(&dir, handle);
+        return;
+    }
+    console_printf("Files in %s:\n", path);
+    while ((rc = vfs_readdir(dir.mnt, handle, &cursor, &ent)) > 0) {
+        if (vfs_resolve(&dir, ent.name, VFS_WALK_NOFOLLOW, &file, 0, 0) != 0) {
+            continue;
+        }
+        if (vfs_getattr(file.mnt, file.node, &st) == 0) {
+            console_printf("  %s  (%d bytes)\n", ent.name, (uint32_t)st.size);
+            count++;
+        }
+        vfs_ref_release(&file);
+    }
+    if (rc < 0) {
+        shell_failed("list", path, rc);
+    } else if (count == 0) {
+        console_puts("  (no files)");
+    }
+    shell_file_close(&dir, handle);
+}
+
+/** The `cat` command: the bytes of the file `path`, ended by a newline when
+ * the file does not. */
+static void shell_cat(const char *path)
+{
+    struct vfs_ref file;
+    struct vfs_stat st;
+    void *handle;
+    char buffer[512];
+    int32_t got;
+    uint32_t offset = 0;
+    char last = '\n';
+
+    if (path[0] == '\0') {
+        console_puts("Usage: cat <filename>");
+        return;
+    }
+    if (!shell_file_open(path, &file, &handle, &st)) {
+        return;
+    }
+    if (shell_is_dir(&st)) {
+        shell_failed("read", path, -EISDIR);
+        shell_file_close(&file, handle);
+        return;
+    }
+    console_printf("--- %s (%d bytes) ---\n", path, (uint32_t)st.size);
+    while ((got = vfs_read(file.mnt, handle, buffer, sizeof(buffer) - 1, offset)) > 0) {
+        buffer[got] = '\0';
+        last = buffer[got - 1];
+        console_printf("%s", buffer);
+        offset += (uint32_t)got;
+    }
+    if (last != '\n') {
+        console_puts("");
+    }
+    console_puts(got < 0 ? "--- read error ---" : "--- EOF ---");
+    shell_file_close(&file, handle);
+}
+
+/** Print the entry point and the PT_LOAD segments of the ELF image `image`. */
+static void shell_elf_print(const char *image)
+{
+    const Elf_Phdr *phdrs = elf_program_headers(image);
+    uint16_t phdr_count = elf_program_header_count(image);
+    uint16_t i;
+
+    console_printf("ELF Header:\n");
+    console_printf("  Entry point:       0x%lX\n", (unsigned long)elf_entry_point(image));
+    console_printf("  Program headers:   %d\n", phdr_count);
+    for (i = 0; i < phdr_count; i++) {
+        if (phdrs[i].p_type != PT_LOAD) {
+            continue;
+        }
+        console_printf("  LOAD segment:\n");
+        console_printf("    Virtual addr:  0x%lX\n", (unsigned long)phdrs[i].p_vaddr);
+        console_printf("    File size:     %ld bytes\n", (long)phdrs[i].p_filesz);
+        console_printf("    Memory size:   %ld bytes\n", (long)phdrs[i].p_memsz);
+        console_printf("    Flags:         %s%s%s\n", (phdrs[i].p_flags & PF_R) ? "R" : "-",
+                       (phdrs[i].p_flags & PF_W) ? "W" : "-",
+                       (phdrs[i].p_flags & PF_X) ? "X" : "-");
+    }
+}
+
+/** The `elf` command: the header and the segments of the program `path`, of
+ * 8 KiB at most. */
+static void shell_elf(const char *path)
+{
+    /* Static, off the 16 KiB stack: one command runs at a time. */
+    static char buffer[8192];
+    struct vfs_ref file;
+    struct vfs_stat st;
+    void *handle;
+    int32_t got;
+
+    if (path[0] == '\0') {
+        console_puts("Usage: elf <filename>");
+        return;
+    }
+    if (!shell_file_open(path, &file, &handle, &st)) {
+        return;
+    }
+    if (st.size > sizeof(buffer)) {
+        console_printf("File too large: %d bytes\n", (uint32_t)st.size);
+    } else {
+        got = vfs_read(file.mnt, handle, buffer, (uint32_t)st.size, 0);
+        if (got != (int32_t)st.size) {
+            console_printf("Read error: %d/%d bytes\n", got, (uint32_t)st.size);
+        } else if (!elf_check(buffer, (uint32_t)st.size)) {
+            console_printf("Not a valid ELF executable\n");
+        } else {
+            shell_elf_print(buffer);
+        }
+    }
+    shell_file_close(&file, handle);
+}
+
+/** Walk to the directory of the last name of `path`, for a command that
+ * changes that name, into `*dir`, held, with the name in `leaf`: 0, or a
+ * negative errno. */
+static int shell_parent(const char *path, struct vfs_ref *dir, char leaf[VFS_NAME_MAX + 1])
+{
+    return vfs_resolve(0, path, VFS_WALK_PARENT, dir, leaf, VFS_NAME_MAX + 1);
+}
+
+/** Make the regular file `path`, empty: 0 or a negative errno. */
+static int shell_create(const char *path)
+{
+    char leaf[VFS_NAME_MAX + 1];
+    struct vfs_ref dir, made;
+    int rc = shell_parent(path, &dir, leaf);
+
+    if (rc != 0) {
+        return rc;
+    }
+    made.mnt = dir.mnt;
+    vfs_node_lock(&dir);
+    rc = vfs_create(dir.mnt, dir.node, leaf, 0644u, &made.node);
+    vfs_node_unlock(&dir);
+    if (rc == 0) {
+        vfs_ref_put(&made);
+    }
+    vfs_ref_release(&dir);
+    return rc;
+}
+
+/** The `touch` command; a file that exists stays as it is. */
+static void shell_touch(const char *path)
+{
+    int rc;
+
+    if (path[0] == '\0') {
+        console_puts("Usage: touch <filename>");
+        return;
+    }
+    rc = shell_create(path);
+    if (rc != 0 && rc != -EEXIST) {
+        shell_failed("create file", path, rc);
+        return;
+    }
+    console_printf("Created file: %s\n", path);
+}
+
+/** The `rm` command. A program that has the file open keeps it, without a
+ * name. */
+static void shell_rm(const char *path)
+{
+    char leaf[VFS_NAME_MAX + 1];
+    struct vfs_ref dir, child;
+    int rc;
+
+    if (path[0] == '\0') {
+        console_puts("Usage: rm <filename>");
+        return;
+    }
+    rc = shell_parent(path, &dir, leaf);
+    if (rc == 0) {
+        vfs_node_lock(&dir);
+        rc = vfs_child_lock(&dir, leaf, &child);
+        if (rc == 0) {
+            rc = vfs_unlink_name(dir.mnt, dir.node, leaf, 0);
+            vfs_child_unlock(&child);
+        }
+        vfs_node_unlock(&dir);
+        vfs_ref_release(&dir);
+    }
+    if (rc != 0) {
+        shell_failed("delete file", path, rc);
+        return;
+    }
+    console_printf("Deleted file: %s\n", path);
+}
+
+/** Rename `from` to `to`: 0 or a negative errno. */
+static int shell_rename(const char *from, const char *to)
+{
+    char old_leaf[VFS_NAME_MAX + 1], new_leaf[VFS_NAME_MAX + 1];
+    struct vfs_ref old_dir, new_dir;
+    struct vfs_rename_hold hold;
+    int rc = shell_parent(from, &old_dir, old_leaf);
+
+    if (rc != 0) {
+        return rc;
+    }
+    rc = shell_parent(to, &new_dir, new_leaf);
+    if (rc == 0) {
+        rc = new_dir.mnt != old_dir.mnt
+                 ? -EXDEV
+                 : vfs_rename_lock(&old_dir, old_leaf, &new_dir, new_leaf, &hold);
+        if (rc == 0) {
+            rc = vfs_rename(&old_dir, old_leaf, &new_dir, new_leaf, &hold);
+            vfs_rename_unlock(&hold);
+        }
+        vfs_ref_release(&new_dir);
+    }
+    vfs_ref_release(&old_dir);
+    return rc;
+}
+
+/** The `mv` command, of the two names in `args`. */
+static void shell_mv(const char *args)
+{
+    char from[CMD_BUFFER_SIZE];
+    const char *to = shell_split_word(args, from);
+    int rc;
+
+    if (from[0] == '\0' || !to || to[0] == '\0') {
+        console_puts("Usage: mv <oldname> <newname>");
+        return;
+    }
+    rc = shell_rename(from, to);
+    if (rc != 0) {
+        shell_failed("rename file", from, rc);
+        return;
+    }
+    console_printf("Renamed '%s' to '%s'\n", from, to);
+}
+
+/** Make `data`, of `len` bytes, the contents of the file at `file`: the bytes
+ * written, or a negative errno, -EBUSY for a file that backs a loop device. */
+static int32_t shell_replace(const struct vfs_ref *file, const char *data, uint32_t len)
+{
+    struct vfs_stat st;
+    void *handle = NULL;
+    int32_t rc = vfs_getattr(file->mnt, file->node, &st);
+
+    if (rc == 0 && shell_is_dir(&st)) {
+        rc = -EISDIR;
+    }
+    if (rc == 0) {
+        rc = vfs_open_node(file->mnt, file->node, 1, &handle);
+    }
+    if (rc != 0) {
+        return rc;
+    }
+    vfs_write_lock(file);
+    vfs_node_lock(file);
+    if (loop_backs(file->mnt, file->node)) {
+        rc = -EBUSY;
+    } else {
+        rc = vfs_truncate(file->mnt, handle, 0, 1);
+    }
+    if (rc == 0) {
+        rc = vfs_write(file->mnt, handle, data, len, 0);
+    }
+    vfs_node_unlock(file);
+    vfs_write_unlock(file);
+    vfs_release(file->mnt, handle);
+    return rc;
+}
+
+/** The `write` command, of the file and the text in `args`. */
+static void shell_write(const char *args)
+{
+    char path[CMD_BUFFER_SIZE];
+    const char *data = shell_split_word(args, path);
+    struct vfs_ref file;
+    int32_t rc;
+
+    if (path[0] == '\0' || !data) {
+        console_puts("Usage: write <filename> <data>");
+        return;
+    }
+    rc = vfs_resolve(0, path, 0, &file, 0, 0);
+    if (rc == -ENOENT) {
+        rc = shell_create(path);
+        rc = rc == 0 ? vfs_resolve(0, path, 0, &file, 0, 0) : rc;
+    }
+    if (rc == 0) {
+        rc = shell_replace(&file, data, (uint32_t)k_strlen(data));
+        vfs_ref_release(&file);
+    }
+    if (rc < 0) {
+        shell_failed("write to", path, rc);
+        return;
+    }
+    console_printf("Wrote %d bytes to %s\n", rc, path);
+}
+
 /**
  * Run one line `cmd` of the debug shell: the commands `help` lists, the
  * audio commands `audio_debug_handle_command` takes, and `poweroff` and
  * `reboot`, which `help` does not list. An empty line does nothing.
  *
- * The file commands work on the KRFFS root alone (`krffs_fs`); `ls` leaves
- * out an orphan, a node whose name was cleared when it left the namespace
- * while a descriptor still held it, since no path reaches it. `rm` and `mv`
- * keep the rule of the unlink and rename calls: a node a descriptor still
- * holds becomes an orphan and is not freed. The shell runs with no process
- * of its own, but a transient init can be blocked holding a file when the
- * shell runs again, and freeing that node would give its address back to the
- * allocator while a descriptor still points at it. `mv` orphans the node it
- * replaces last, and only once the source is known to exist, so that a
- * rename that fails has not unnamed the destination. `write` replaces the
- * file's contents. A write past the old extent moves the file to another node
- * and frees the old one, so the descriptors on it are moved too
- * (`fs_node_moved`); `krffs_write` finds the file by its name, which does not
- * change, so the node before and after the write is the only sign of a move.
- * `mv` and `write` end their first argument at the first space, and `exec`
- * splits its line at spaces and tabs into at most fifteen arguments.
+ * The file commands go through the VFS under the locks of a system call, since
+ * a program that is asleep may hold a file while the shell runs. `write`
+ * replaces the file's contents. `mv` and `write` end their first argument at
+ * the first space, and `exec` splits its line at spaces and tabs into at most
+ * fifteen arguments.
  * `netbad` pings 10.0.2.99, an address on QEMU's user network that does not
  * answer, to show the timeout. `lockup` holds a lockup for the detectors
  * to report (`shell_lockup`).
@@ -4084,7 +4414,7 @@ static void process_command(const char *cmd)
 #ifdef RACH2_RECOVERY
         console_puts("  disk write          - Round-trip the last sector (destructive)");
 #endif
-        console_puts("  ls                  - List files in the mounted file system");
+        console_puts("  ls [dir]            - List a directory, / without a name");
         console_puts("  cat <file>          - Display file contents");
         console_puts("  elf <file>          - Display ELF header info");
         console_puts("  exec <file>         - Execute ELF program");
@@ -4186,116 +4516,13 @@ static void process_command(const char *cmd)
             }
         }
     } else if (str_equal(cmd, "ls")) {
-        if (!krffs_fs) {
-            console_puts("No file system mounted.");
-        } else {
-            krffs_node_t *node;
-            krffs_node_t head;
-            uint32_t count = 0;
-
-            console_puts("Files in the file system:");
-            node = krffs_fs->node;
-            do {
-                if (krffs_node_head(node, &head) != 0) {
-                    console_puts("  (a header cannot be read)");
-                    break;
-                }
-                head.name[KRFFS_FILE_NAME_BUFFER_SIZE - 1] = '\0';
-                if (head.type == KRFFS_RESERVED_NODE && head.name[0] != '\0') {
-                    console_printf("  %s  (%d bytes)\n", (const char *)head.name,
-                                   (uint32_t)head.data_size);
-                    count++;
-                }
-            } while ((node = krffs_next_node(node, &head)) != krffs_fs->node);
-
-            if (count == 0) {
-                console_puts("  (no files)");
-            }
-        }
+        shell_ls("/");
+    } else if (str_starts_with(cmd, "ls ")) {
+        shell_ls(cmd + 3);
     } else if (str_starts_with(cmd, "cat ")) {
-        const char *filename = cmd + 4;
-        char buffer[512];
-        int bytes_read;
-        uint32_t offset = 0;
-        char last = '\n';
-
-        if (!krffs_fs) {
-            console_puts("No file system mounted.");
-        } else if (filename[0] == '\0') {
-            console_puts("Usage: cat <filename>");
-        } else {
-            if (krffs_open(filename) != 0) {
-                console_printf("File not found: %s\n", filename);
-            } else {
-                uint32_t file_size = krffs_get_file_size(filename);
-                console_printf("--- %s (%d bytes) ---\n", filename, file_size);
-
-                while ((bytes_read = krffs_read(filename, buffer, 511, offset)) > 0) {
-                    buffer[bytes_read] = '\0';
-                    last = buffer[bytes_read - 1];
-                    console_printf("%s", buffer);
-                    offset += (uint32_t)bytes_read;
-                }
-
-                if (file_size > 0 && last != '\n') {
-                    console_puts("");
-                }
-                console_puts("--- EOF ---");
-            }
-        }
+        shell_cat(cmd + 4);
     } else if (str_starts_with(cmd, "elf ")) {
-        const char *filename = cmd + 4;
-        /* Static, off the 16 KiB stack: one command runs at a time. */
-        static char buffer[8192];
-        int bytes_read;
-        uint32_t file_size;
-        uintptr_t entry_point;
-        uint16_t phdr_count;
-        const Elf_Phdr *phdrs;
-        uint16_t i;
-
-        if (!krffs_fs) {
-            console_puts("No file system mounted.");
-        } else if (filename[0] == '\0') {
-            console_puts("Usage: elf <filename>");
-        } else if (krffs_open(filename) != 0) {
-            console_printf("File not found: %s\n", filename);
-        } else {
-            file_size = krffs_get_file_size(filename);
-            if (file_size > sizeof(buffer)) {
-                console_printf("File too large: %d bytes\n", file_size);
-            } else {
-                bytes_read = krffs_read(filename, buffer, file_size, 0);
-                if (bytes_read != (int)file_size) {
-                    console_printf("Read error: %d/%d bytes\n", bytes_read, file_size);
-                } else if (!elf_check(buffer, file_size)) {
-                    console_printf("Not a valid ELF executable\n");
-                } else {
-                    entry_point = elf_entry_point(buffer);
-                    phdrs = elf_program_headers(buffer);
-                    phdr_count = elf_program_header_count(buffer);
-
-                    console_printf("ELF Header:\n");
-                    console_printf("  Entry point:       0x%lX\n", (unsigned long)entry_point);
-                    console_printf("  Program headers:   %d\n", phdr_count);
-                    for (i = 0; i < phdr_count; i++) {
-                        if (phdrs[i].p_type == PT_LOAD) {
-                            console_printf("  LOAD segment:\n");
-                            console_printf("    Virtual addr:  0x%lX\n",
-                                           (unsigned long)phdrs[i].p_vaddr);
-                            console_printf("    File size:     %ld bytes\n",
-                                           (long)phdrs[i].p_filesz);
-                            console_printf("    Memory size:   %ld bytes\n",
-                                           (long)phdrs[i].p_memsz);
-                            console_printf("    Flags:         %s%s%s\n",
-                                           (phdrs[i].p_flags & PF_R) ? "R" : "-",
-                                           (phdrs[i].p_flags & PF_W) ? "W" : "-",
-                                           (phdrs[i].p_flags & PF_X) ? "X" : "-");
-                        }
-                    }
-                }
-            }
-        }
+        shell_elf(cmd + 4);
     } else if (str_starts_with(cmd, "exec ")) {
         const char *args = cmd + 5;
 
@@ -4333,104 +4560,13 @@ static void process_command(const char *cmd)
             }
         }
     } else if (str_starts_with(cmd, "touch ")) {
-        const char *filename = cmd + 6;
-
-        if (!krffs_fs) {
-            console_puts("No file system mounted.");
-        } else if (filename[0] == '\0') {
-            console_puts("Usage: touch <filename>");
-        } else {
-            if (krffs_create(filename) == 0) {
-                console_printf("Created file: %s\n", filename);
-            } else {
-                console_printf("Failed to create file: %s\n", filename);
-            }
-        }
+        shell_touch(cmd + 6);
     } else if (str_starts_with(cmd, "rm ")) {
-        const char *filename = cmd + 3;
-
-        if (!krffs_fs) {
-            console_puts("No file system mounted.");
-        } else if (filename[0] == '\0') {
-            console_puts("Usage: rm <filename>");
-        } else {
-            krffs_node_t *victim = krffs_resolve(filename);
-
-            if (victim && vfs_root_mounted() && loop_backs(vfs_root_mount(), victim)) {
-                console_printf("File backs a loop device: %s\n", filename);
-            } else if (victim && fs_node_is_held(victim)) {
-                if (krffs_unlink_held(victim) == 0) {
-                    console_printf("Deleted file (still open elsewhere): %s\n", filename);
-                } else if (krffs_root_halted()) {
-                    console_printf("Failed to delete file: read-only file system: %s\n", filename);
-                } else {
-                    console_printf("Failed to delete file: I/O error: %s\n", filename);
-                }
-            } else if (krffs_unlink(filename) == 0) {
-                console_printf("Deleted file: %s\n", filename);
-            } else {
-                console_printf("Failed to delete file: %s\n", filename);
-            }
-        }
+        shell_rm(cmd + 3);
     } else if (str_starts_with(cmd, "mv ")) {
-        char old_buf[CMD_BUFFER_SIZE];
-        const char *new_name = shell_split_word(cmd + 3, old_buf);
-
-        if (!krffs_fs) {
-            console_puts("No file system mounted.");
-        } else if (old_buf[0] == '\0' || !new_name || new_name[0] == '\0') {
-            console_puts("Usage: mv <oldname> <newname>");
-        } else {
-            krffs_node_t *victim = krffs_resolve(new_name);
-            int rc;
-
-            if (victim && victim != krffs_resolve(old_buf) && vfs_root_mounted() &&
-                loop_backs(vfs_root_mount(), victim)) {
-                console_printf("File backs a loop device: %s\n", new_name);
-                return;
-            }
-            rc = krffs_rename_node(old_buf, new_name, fs_node_is_held);
-            if (rc == 0) {
-                console_printf("Renamed '%s' to '%s'\n", old_buf, new_name);
-            } else {
-                console_printf("Failed to rename file\n");
-            }
-        }
+        shell_mv(cmd + 3);
     } else if (str_starts_with(cmd, "write ")) {
-        char file_buf[CMD_BUFFER_SIZE];
-        const char *data = shell_split_word(cmd + 6, file_buf);
-
-        if (!krffs_fs) {
-            console_puts("No file system mounted.");
-        } else if (file_buf[0] == '\0' || !data) {
-            console_puts("Usage: write <filename> <data>");
-        } else {
-            krffs_node_t *node = krffs_resolve(file_buf);
-
-            if (node && vfs_root_mounted() && loop_backs(vfs_root_mount(), node)) {
-                console_printf("File backs a loop device: %s\n", file_buf);
-                return;
-            }
-            if (krffs_open(file_buf) != 0) {
-                krffs_create(file_buf);
-            }
-            krffs_truncate(file_buf, 0);
-            {
-                uint32_t len = (uint32_t)k_strlen(data);
-                krffs_node_t *before = krffs_resolve(file_buf);
-                int written = krffs_write(file_buf, data, len, 0);
-                krffs_node_t *after = krffs_resolve(file_buf);
-
-                if (before && after && before != after) {
-                    fs_node_moved(before, after);
-                }
-                if (written > 0) {
-                    console_printf("Wrote %d bytes to %s\n", written, file_buf);
-                } else {
-                    console_printf("Failed to write to %s\n", file_buf);
-                }
-            }
-        }
+        shell_write(cmd + 6);
     } else if (str_equal(cmd, "test")) {
         check_timing();
     } else if (str_equal(cmd, "clear")) {
@@ -4478,29 +4614,6 @@ static void process_command(const char *cmd)
     } else if (cmd[0] != '\0') {
         console_printf("Unknown command: '%s'\n", cmd);
         console_puts("Type 'help' for available commands.");
-    }
-}
-
-/**
- * Run the shell command `cmd`. One that changes the KRFFS root, `touch`,
- * `rm`, `mv` or `write`, runs under the root's namespace lock, which the
- * system calls hold for the same changes, so that no process changes a name
- * between the command's checks and its change while the core sleeps in a
- * barrier.
- */
-static void shell_run(const char *cmd)
-{
-    struct vfs_mount *root = 0;
-
-    if (vfs_root_mounted() && vfs_root_mount()->type == &vfs_krffs_type &&
-        (str_starts_with(cmd, "touch ") || str_starts_with(cmd, "rm ") ||
-         str_starts_with(cmd, "mv ") || str_starts_with(cmd, "write "))) {
-        root = vfs_root_mount();
-        vfs_ns_lock(root);
-    }
-    process_command(cmd);
-    if (root) {
-        vfs_ns_unlock(root);
     }
 }
 
@@ -4564,7 +4677,7 @@ void shell_loop(void)
     while (1) {
         if (cmd_ready) {
             cmd_ready = false;
-            shell_run(cmd_buffer);
+            process_command(cmd_buffer);
             cmd_pos = 0;
             console_printf("> ");
         }
@@ -4779,10 +4892,10 @@ static const struct debugfs_text_ops lockdep_inject_ops = {lockdep_inject_show,
  * (`watchdog_init`), the grace-period thread (`rcu_init`), the flusher
  * (`writeback_init`) and khugepaged (`thp_init`), then register calls,
  * profile, cputime_test, the scheduler's files (`sched_debugfs_init`), the
- * lag device's block/lag (`block_lag_ctl_init`), vfs/bind_trace, vfs/walk_gate
- * (`walk_gate_init`) and, with the checker, lockdep/inject in debugfs;
- * a failure there is logged. The vDSO's clock comes next (`vclock_start`),
- * and the processors take interrupts and work once all of it is made
+ * lag device's block/lag (`block_lag_ctl_init`), vfs/walk_gate
+ * (`walk_gate_init`) and, with the checker, lockdep/inject in debugfs; a
+ * failure there is logged. The vDSO's clock comes next (`vclock_start`), and
+ * the processors take interrupts and work once all of it is made
  * (`smp_let_go`). */
 static void start_processors(void)
 {
@@ -4805,7 +4918,6 @@ static void start_processors(void)
     }
     sched_debugfs_init();
     block_lag_ctl_init();
-    vfs_bind_trace_init();
     drm_frame_trace_init();
     walk_gate_init();
 #ifdef RACH2_LOCKDEP

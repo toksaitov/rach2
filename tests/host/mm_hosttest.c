@@ -19,12 +19,7 @@
  * judges by any use after.
  *
  * The file system's part of the program's file is a model that makes a
- * description with a count and, at each release, notes whether the holder
- * count still finds the file: an address space must be off the list before
- * its release, so a release sees only the others that keep the file. It
- * notes the same when the release's lock is taken, which must come while the
- * address space is still on the list, so that no count runs between its
- * leaving and the release.
+ * description with a count, whose last reference each row looks for.
  */
 #include "mm/mm.c"
 #include "arch/i686/mmu.h"
@@ -42,14 +37,11 @@ static page_dir_t kernel_dir;
 static int dirs, pages_freed, dirs_freed, regions_freed, reaps, rows, failures;
 /* The wakes of kmmput. */
 static int wakes;
-/* The mount and the nodes of the program's file rows, the descriptions made
- * and released, and whether the holder count found the file at each
- * release. */
+/* The mount and the node of the program's file rows, the descriptions made and
+ * their references given back, and whether a row refuses one. */
 static struct vfs_mount root;
-static int program_node, other_node;
+static int program_node;
 static int exe_opens, exe_closes, refuse_exe;
-static int held_at_close[4];
-static int exe_locks, held_at_lock[4];
 
 /** The file system a bind mount shows, or the mount itself. */
 const struct vfs_mount *vfs_mount_base(const struct vfs_mount *m)
@@ -300,6 +292,14 @@ int wq_wait_event_idle(wait_queue_t *wq, wq_cond_fn cond, void *arg)
     return 0;
 }
 
+/** No wait: no other thread releases a file here. */
+int wq_wait_event_nointr(wait_queue_t *wq, wq_cond_fn cond, void *arg)
+{
+    (void)wq;
+    CHECK(cond(arg), "a reap waits for no release of another thread");
+    return 0;
+}
+
 /** Count a wake, of kmmput. */
 void wq_wake_all(wait_queue_t *wq)
 {
@@ -321,13 +321,27 @@ int vm_file_dead(void)
 
 /** The next of `dead_files`; the look that finds none ends a reap, and is
  * counted as one. */
-struct vm_file *vm_file_dead_take(void)
+struct vm_file *vm_file_dead_take(struct vm_ending *e)
 {
     struct vm_file *f = dead_files;
 
+    (void)e;
     reaps += f == NULL;
     dead_files = f ? f->dead : NULL;
     return f;
+}
+
+/** End a release; no other thread waits for one here. */
+int vm_ending_over(struct vm_ending *e)
+{
+    (void)e;
+    return 0;
+}
+
+/** No other thread releases a file here. */
+int vm_ending_mine(void)
+{
+    return 0;
 }
 
 /** Drop a reference, the last of which leaves the file waiting. */
@@ -337,6 +351,12 @@ void vm_file_put(struct vm_file *f)
         f->dead = dead_files;
         dead_files = f;
     }
+}
+
+/** `vm_file_put`, which nobody waits after here either. */
+void vm_file_leave(struct vm_file *f)
+{
+    vm_file_put(f);
 }
 
 /** Stop the test: a panic is a failure of the row that made it. */
@@ -412,20 +432,14 @@ struct open_file *fs_exe_open(const struct vfs_ref *ref)
     return ofd;
 }
 
-/** Take the release's lock, noting whether the holder count finds the file
- * then; the mount locked. */
-struct vfs_mount *fs_exe_lock(const struct open_file *ofd)
+/** Drop a reference to the description `ofd`, counted in `exe_closes`; the last
+ * frees it. */
+void fd_ofd_unref(struct open_file *ofd)
 {
-    held_at_lock[exe_locks++ & 3] = mm_exe_holds(ofd->vmnt, ofd->vnode);
-    return &root;
-}
-
-/** Note whether the holder count finds the file still, and drop the
- * reference; the lock the release took comes with it. */
-void fs_exe_close(struct open_file *ofd, struct vfs_mount *locked)
-{
-    CHECK(locked == &root && exe_locks == exe_closes + 1, "a release comes with its lock");
-    held_at_close[exe_closes++ & 3] = mm_exe_holds(ofd->vmnt, ofd->vnode);
+    if (!ofd) {
+        return;
+    }
+    exe_closes++;
     if (--ofd->refcount == 0) {
         free(ofd);
     }
@@ -562,13 +576,11 @@ static void drop_switches(void)
 }
 
 /**
- * An address space keeps its program's file on the list the holder count
- * reads; a fork's copy shares the description and is on it too; the last
- * user's put of each takes the release's lock while it is still on the list,
- * then leaves the list before the release, so the first release finds the
- * file still held by the other and the last finds it held no more, and a
- * hold on the record, as a `/proc/PID/mem` descriptor has, keeps no file past
- * that put; and one whose description the heap has no room for keeps none.
+ * An address space keeps its program's file by a description of its own; a
+ * fork's copy shares the description; the last user's put of each gives one
+ * reference back, and a hold on the record, as a `/proc/PID/mem` descriptor
+ * has, keeps no file past that put; and an address space whose description the
+ * heap has no room for keeps none.
  */
 static void program_file(void)
 {
@@ -584,26 +596,19 @@ static void program_file(void)
     ref.node = &program_node;
     CHECK(mm_exe_open(parent, &ref) == 0 && exe_opens == 1,
           "an address space keeps its program's file");
-    CHECK(mm_exe_holds(&root, &program_node) && !mm_exe_holds(&root, &other_node) &&
-              !mm_exe_holds(NULL, &program_node),
-          "the holder count finds the file's node on its mount");
     mm_copy_info(child, parent);
     CHECK(child->exe_file == parent->exe_file && parent->exe_file->refcount == 2,
           "a fork's copy shares the description");
     mm_hold(parent);
     mm_put(parent);
-    CHECK(exe_closes == 1 && held_at_close[0] == 1 && mm_exe_holds(&root, &program_node),
+    CHECK(exe_closes == 1 && child->exe_file->refcount == 1,
           "the first end leaves the file held by the copy, with a hold on its record left");
     mm_unhold(parent);
     mm_put(child);
-    CHECK(exe_locks == 2 && held_at_lock[1] == 1,
-          "the last end takes the release's lock while it still holds the file");
-    CHECK(exe_closes == 2 && held_at_close[1] == 0 && !mm_exe_holds(&root, &program_node),
-          "the last end releases the file off the list");
+    CHECK(exe_closes == 2, "the last end gives the last reference back");
     refuse_exe = 1;
     parent = mm_new();
-    CHECK(parent && mm_exe_open(parent, &ref) == -ENOMEM && parent->exe_file == NULL &&
-              !mm_exe_holds(&root, &program_node),
+    CHECK(parent && mm_exe_open(parent, &ref) == -ENOMEM && parent->exe_file == NULL,
           "a description the heap has no room for keeps no file");
     refuse_exe = 0;
     mm_put(parent);
@@ -615,13 +620,13 @@ static void program_file(void)
 static process_t lock_thread;
 
 /** `mm_put_async` drops a count as `mm_put` does, but the last one frees
- * nothing and takes no lock of the file: it leaves the space to kmmput, whose
- * next pass ends every space left so far. */
+ * nothing and keeps the file: it leaves the space to kmmput, whose next pass
+ * ends every space left so far. */
 static void put_later(void)
 {
     struct mm *a = mm_new();
     struct mm *b = mm_new();
-    int locks = exe_locks;
+    int closes = exe_closes;
     struct vfs_ref ref;
 
     if (!a || !b) {
@@ -642,12 +647,12 @@ static void put_later(void)
     mm_put_async(b);
     mm_put_async(NULL);
     CHECK(wakes == 2 && put_due(NULL) && pages_freed == 0 && regions_freed == 0 &&
-              exe_locks == locks && mm_get_live(a) == 0,
-          "the last put frees nothing and takes no lock of the file, and no user comes back");
+              exe_closes == closes && mm_get_live(a) == 0,
+          "the last put frees nothing and keeps the file, and no user comes back");
     cpu_table[0].current = &lock_thread;
     put_pass();
     cpu_table[0].current = NULL;
-    CHECK(pages_freed == 2 && dirs_freed == 2 && regions_freed == 2 && exe_locks == locks + 1 &&
+    CHECK(pages_freed == 2 && dirs_freed == 2 && regions_freed == 2 && exe_closes == closes + 1 &&
               !put_due(NULL) && a->dir == NULL && a->holds == 1,
           "kmmput's pass ends both, and the record of one stays for its holder");
     dead_said = 1;
@@ -769,6 +774,6 @@ int main(int argc, char **argv)
     }
     printf("mm-test: pass: a hold keeps the record, a user the memory and the program's file, "
            "the resident counts keep their kinds, kmmput ends the spaces left to it, a "
-           "thread's lock holds count, and a file is released with the locks it needs\n");
+           "thread's lock holds count\n");
     return 0;
 }

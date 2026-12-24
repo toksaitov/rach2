@@ -741,9 +741,7 @@ static long uring_register(isr_params_t *params)
                                          SC_ARG(params, 2), (uint32_t)SC_ARG(params, 3));
 }
 
-/** Register the fixed Linux call numbers on the native and compat tables,
- * which run without the big lock: what they reach takes it where it still
- * needs it, a file, FUSE's commands and the pins of registered buffers. */
+/** Register the fixed Linux call numbers on the native and compat tables. */
 void uring_start(void)
 {
     static const struct syscall_def calls[] = {

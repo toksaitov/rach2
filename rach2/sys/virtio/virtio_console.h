@@ -108,6 +108,10 @@ void virtio_console_thread_start(void);
  */
 int32_t virtio_console_bind(struct virtio_dev *vdev);
 
+/** Whether a device is bound, for the shutdown, which takes the big lock for
+ * `virtio_console_shutdown` when one is. */
+int virtio_console_present(void);
+
 /**
  * Stop the devices at shutdown, as Linux's virtio bus resets its devices
  * there: what the ports were given is sent and waited for, each device is
@@ -118,7 +122,8 @@ int32_t virtio_console_bind(struct virtio_dev *vdev);
  * restart finds no device still writing into the memory of the kernel
  * that stopped. The result is logged as `virtio_console: shutdown: NAME:`
  * `reset` or `the reset did not end`. Called once by `kernel_shutdown`,
- * after the disks are stopped; nothing without a device.
+ * after the disks are stopped, under the big lock, which guards the ports;
+ * nothing without a device.
  */
 void virtio_console_shutdown(void);
 

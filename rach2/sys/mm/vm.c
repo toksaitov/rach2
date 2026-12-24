@@ -7,6 +7,8 @@
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
 #include "../lib/spinlock.h"
+#include "../proc/process.h"
+#include "../proc/smp.h"
 #include "kheap.h"
 
 #define VM_PAGE_MASK  0xFFFu
@@ -21,8 +23,10 @@ struct vm_chunk {
 int randomize_va_space = ASLR_MMAP_PAGES != 0 ? 2 : 0;
 int vm_max_map_count = VMA_LIMIT;
 static struct vm_file *vm_dead;
+static struct vm_ending *vm_endings;
 /* Covers `vm_dead`, which a fault's last reference reaches without the
- * regions' write lock, and each file's count falling to 0 (`vm_file_put`). */
+ * regions' write lock, each file's count falling to 0 (`vm_file_put`), and
+ * `vm_endings`, the releases under way. */
 static struct spinlock vm_dead_lock = SPINLOCK_INIT_NAMED("vm_dead_lock");
 /* Regions looked at by searches for a free range since boot, which those of
  * different address spaces add to at once (`gap_count`). */
@@ -78,7 +82,9 @@ int vm_file_tryget(struct vm_file *f)
     return 1;
 }
 
-void vm_file_put(struct vm_file *f)
+/** Drop a reference to `f`, whose release the thread `by` waits for when this
+ * was the last one, NULL for none. */
+static void file_put(struct vm_file *f, struct process *by)
 {
     unsigned int old;
     uint32_t flags;
@@ -98,9 +104,23 @@ void vm_file_put(struct vm_file *f)
     flags = spin_lock_irqsave(&vm_dead_lock);
     if (ref_add(&f->refs, -1) == 0) {
         f->dead = vm_dead;
+        f->by = by;
         vm_dead = f;
+        if (by) {
+            by->file_put = 1;
+        }
     }
     spin_unlock_irqrestore(&vm_dead_lock, flags);
+}
+
+void vm_file_put(struct vm_file *f)
+{
+    file_put(f, current_proc);
+}
+
+void vm_file_leave(struct vm_file *f)
+{
+    file_put(f, NULL);
 }
 
 void vm_file_map(struct vm_file *f)
@@ -236,7 +256,7 @@ int vm_policy_equal(const struct vm_policy *a, const struct vm_policy *b)
     return 1;
 }
 
-struct vm_file *vm_file_dead_take(void)
+struct vm_file *vm_file_dead_take(struct vm_ending *e)
 {
     uint32_t flags = spin_lock_irqsave(&vm_dead_lock);
     struct vm_file *f = vm_dead;
@@ -244,17 +264,49 @@ struct vm_file *vm_file_dead_take(void)
     if (f) {
         vm_dead = f->dead;
         f->dead = NULL;
+        e->by = f->by;
+        e->run = current_proc;
+        e->next = vm_endings;
+        vm_endings = e;
     }
     spin_unlock_irqrestore(&vm_dead_lock, flags);
     return f;
 }
 
+int vm_ending_over(struct vm_ending *e)
+{
+    uint32_t flags = spin_lock_irqsave(&vm_dead_lock);
+    struct vm_ending **link = &vm_endings;
+
+    while (*link != e) {
+        link = &(*link)->next;
+    }
+    *link = e->next;
+    spin_unlock_irqrestore(&vm_dead_lock, flags);
+    return e->by && e->by != e->run;
+}
+
+int vm_ending_mine(void)
+{
+    uint32_t flags = spin_lock_irqsave(&vm_dead_lock);
+    const struct vm_ending *e;
+    int mine = 0;
+
+    for (e = vm_endings; e && e->run != current_proc; e = e->next) {
+        mine |= e->by == current_proc;
+    }
+    spin_unlock_irqrestore(&vm_dead_lock, flags);
+    return e ? 0 : mine;
+}
+
 void vm_file_reap(void)
 {
+    struct vm_ending e;
     struct vm_file *f;
 
-    while ((f = vm_file_dead_take()) != NULL) {
+    while ((f = vm_file_dead_take(&e)) != NULL) {
         f->release(f);
+        (void)vm_ending_over(&e);
     }
 }
 

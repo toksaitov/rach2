@@ -63,9 +63,9 @@ static const uint32_t class_size[KHEAP_CLASSES] = {16, 32, 64, 128, 256, 512, 10
 #define KHEAP_RUN_LEAST 64u
 /* The heap's lock: the region's pages, its runs, the pages' free lists and
  * the counts, against an allocation or a free on any processor and in any
- * interrupt. It is taken with interrupts off, after the big lock and
- * before the frame allocator's, which taking a page's frame takes, and
- * before the lock of a processor's stacks (`struct cpu_blocks`). */
+ * interrupt. It is taken with interrupts off, before the frame allocator's,
+ * which taking a page's frame takes, and before the lock of a processor's
+ * stacks (`struct cpu_blocks`). */
 static struct spinlock heap_lock = SPINLOCK_INIT_NAMED("heap_lock");
 static uint32_t heap_pages;    /* the region's pages, from kheap_init */
 static uint32_t reserve_first; /* the reserve's first page */
@@ -383,10 +383,10 @@ static int map_run(uint32_t page, uint32_t count)
  * Unmap the run of `count` pages at `page`, give back its frames and mark
  * it free. `heap_lock` is held. The frames go back only once every
  * processor has dropped its translations of the pages, a batch at a time
- * (`unmap_kernel_frames`): a processor reads the heap without the big
- * lock, and a translation it kept would reach a frame given to another
- * user. The flush is made with `heap_lock` held, which a processor that
- * spins for it answers, so that no page is taken again before it is done.
+ * (`unmap_kernel_frames`): a processor reads the heap under no lock of the
+ * heap's, and a translation it kept would reach a frame given to another user.
+ * The flush is made with `heap_lock` held, which a processor that spins for it
+ * answers, so that no page is taken again before it is done.
  */
 static void unmap_run(uint32_t page, uint32_t count)
 {

@@ -291,8 +291,7 @@ void filemap_evict_unlinked(struct vfs_mount *mnt, uint64_t ino, void *node);
  * holds, once its operations have drained and before its file system is
  * written: write the pages in memory of its files, drop what cannot be
  * written, and let the files' handles go, so that no record outlives the
- * mount. No later step of the unmount can fail. Under the big lock; this
- * may sleep. */
+ * mount. No later step of the unmount can fail. This may sleep. */
 void filemap_unmount(struct vfs_mount *mnt);
 
 /** msync of the mapping `f` of a region: its file's pages written back
@@ -328,11 +327,6 @@ struct vm_file *filemap_anon_shared(void);
  * past which no fault finds a page. It needs no big lock. Sleeps.
  */
 void filemap_shmem_cut(struct shmem *sh, uint32_t first);
-
-/** Whether a mapping holds a KRFFS file with the node `node`, as a
- * descriptor in a table does: the node the file is at now, which a
- * relocation moves in the mapping's open file description. */
-int filemap_holds(const void *node);
 
 /**
  * Read `count` bytes of the file `e` is open on from `off` into the kernel

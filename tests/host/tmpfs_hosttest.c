@@ -5,7 +5,7 @@
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: rach2/sys/fs/posixacl.c tests/host/compat/ids_root.c
  * host-deps: tests/host/compat/commit_none.c tests/host/compat/swap_none.c
- * host-deps: tests/host/compat/bkl_none.c tests/host/compat/shmem_swap_none.c
+ * host-deps: tests/host/compat/mutex_none.c tests/host/compat/shmem_swap_none.c
  * host-deps: tests/host/compat/atomic_host.c tests/host/compat/spinlock_host.c
  * host-deps: tests/host/compat/kirq_none.c tests/host/compat/rcu_none.c
  * host-deps: tests/host/compat/buffer_kernel.c

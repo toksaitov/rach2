@@ -95,10 +95,10 @@ int devfs_open(const char *name, int flags);
 int devfs_open_number(int block, uint32_t rdev, int flags);
 
 /** Whether an open of the device `name` needs no big lock: a terminal's,
- * console, tty and ptmx (tty.h), and that of a device whose operations are
- * marked FILE_OPS_OPENS_UNLOCKED (file.h), which is every one but the disks,
- * the loop devices and the boot windows. The device policy judges under a lock
- * of its own. Any context. */
+ * console, tty and ptmx (tty.h), a disk's or a partition's (../block/disk.h),
+ * and that of a device whose operations are marked FILE_OPS_OPENS_UNLOCKED
+ * (file.h), the loop devices and the boot windows among them. The device policy
+ * judges under a lock of its own. Any context. */
 int devfs_opens_unlocked(const char *name);
 
 /**
@@ -194,9 +194,9 @@ void devfs_disk_nodes(struct disk *d);
  */
 void devfs_disk_part_nodes(struct disk *d);
 
-/** Whether a mount holds a claim on any range of `d`. Under the big lock or
- * `disks_lock`. */
-int devfs_disk_claimed(const struct disk *d);
+/** How many claims there are on ranges of `d`, of mounts and areas of swap.
+ * Under `disks_lock`. */
+int devfs_disk_claims(const struct disk *d);
 
 /**
  * Publish /dev/bootpart over the `sector_count` sectors of `backing` from
@@ -228,28 +228,35 @@ void devfs_grubcore_publish(struct block_device *backing);
 void devfs_grubcore_publish_gpt(struct block_device *backing, const struct part_table *t);
 
 /**
- * The window the /dev path `path` names, for a mount: the view a mount
- * reads through, the physical device under it (`block_physical`), and the
- * sector range on that device. /dev/bootpart and the disk nodes, whole or a
- * partition, are windows. A loop device's node gives its device as the
- * view, no physical device, and its whole size, or -ENXIO while no file is
- * attached. Returns 0, -EINVAL for a path outside /dev or a device that is
- * no window, or -ENOENT for no such device, which a window not published is
- * as well.
+ * Claim the window the /dev path `path` names for a mount: the view the mount
+ * reads through into `*view`, and into `*claim` the claim on its sectors of the
+ * physical device under it (`block_physical`), the two in one hold of the lock
+ * of the disks' table, so that no scan of the disk takes the view between them.
+ * /dev/bootpart and the disk nodes, whole or a partition, are windows. A loop
+ * device's node gives its device, which is held from a detach, and the claim
+ * -1. Returns 0, for `devfs_window_release` to undo; or, with NULL and -1,
+ * -EINVAL for a path outside /dev or a device that is no window; -ENOENT for no
+ * such device, which a window not published is as well; -ENXIO for a loop
+ * device with no file; -EBUSY while an overlapping claim or the writer
+ * reservation of a raw descriptor over the range exists; or -ENOMEM when every
+ * claim is taken.
  */
-int devfs_window_of(const char *path, struct block_device **view, struct block_device **backing,
-                    uint64_t *first, uint64_t *count);
+int devfs_window_claim(const char *path, struct block_device **view, int *claim);
 
-/**
- * Claim the sectors `first` to `last` of `backing` for a mount. Returns the
- * claim's index, -EBUSY while an overlapping claim or the writer
- * reservation of a raw descriptor over the range exists, or -ENOMEM when
- * every claim is taken.
- */
-int devfs_claim(struct block_device *backing, uint64_t first, uint64_t last);
+/** `devfs_window_claim` of the block device numbered `rdev`, for an area of
+ * swap. */
+int devfs_number_claim(uint32_t rdev, struct block_device **view, int *claim);
 
-/** Release the claim of index `claim`; an index out of range is ignored. */
-void devfs_release_claim(int claim);
+/** The view of the disk node numbered `rdev`, or NULL for another device or
+ * none: an address to compare, which may stand for another partition by the
+ * return unless the caller has a claim on it. */
+const struct block_device *devfs_number_view(uint32_t rdev);
+
+/** Give back the window `view` with the claim `claim`, as
+ * `devfs_window_claim` gave them, once no mount record has the device; NULL
+ * and -1 give back nothing. A loop device set to clear itself may be detached,
+ * which sleeps. */
+void devfs_window_release(struct block_device *view, int claim);
 
 /** Withdraw /dev/bootpart, and log nothing. Returns 1 when it was published,
  * 0 when there was nothing to withdraw. */

@@ -256,22 +256,22 @@ components: harness-kernel busybox check-busybox check-dropbearmulti check-libc 
 # etude runs, and have no target here.
 # `tests/run bigmem`: all of an x86-64 machine's eight gigabytes is counted,
 # and a program's pages fill memory past what lies below 4 GiB and read back
-# as written; 4 GiB of them go by one madvise and one munmap with no hold of
-# the big lock of 16 ms or more; without 1 GiB pages, 72 GiB is counted to
-# the direct map's 64 GiB. They are the machine cases of
-# tests/cases/machine.bigmem.json, which etude runs, and have no target here.
+# as written; 4 GiB of them go by one madvise and one munmap and give their
+# frames back; without 1 GiB pages, 72 GiB is counted to the direct map's
+# 64 GiB. They are the machine cases of tests/cases/machine.bigmem.json, which
+# etude runs, and have no target here.
 # The 72 GiB case boots only where the site's policy has the line
 # `boundary_lazy bigmem-boundary-v1`, and elsewhere ends incomplete before
 # its machine starts.
 # `tests/run memory`: the kernel's account of physical memory at three sizes,
 # memprobe at the two ends of the range and frame allocations failed at the low
-# one, 2 GiB on i686 let go and unmapped with no hold of the big lock of 16 ms
-# or more, the string routines swept, a machine of 8 MiB refused and kernel
-# stacks run out. They are the machine cases of tests/cases/machine.memory.json,
-# which etude runs, and have no target here. The case of 8 MiB boots the
-# recovery kernel with an image of its own: the recovery manifest less the Wi-Fi
-# programs, mke2fs and resize2fs, none of which runs before the kernel refuses
-# the machine, in 5 MiB. Both kernels end past 8 MiB, so the loader's entry
+# one, 2 GiB on i686 let go and unmapped with every frame given back, the
+# string routines swept, a machine of 8 MiB refused and kernel stacks run out.
+# They are the machine cases of tests/cases/machine.memory.json, which etude
+# runs, and have no target here. The case of 8 MiB boots the recovery kernel
+# with an image of its own: the recovery manifest less the Wi-Fi programs,
+# mke2fs and resize2fs, none of which runs before the kernel refuses the
+# machine, in 5 MiB. Both kernels end past 8 MiB, so the loader's entry
 # refuses the machine; a kernel that ended below it would leave the image past
 # the end of memory and less than the 1 MiB the memory report requires the
 # kernel to manage. The copy keeps the manifest's name, by which
@@ -379,7 +379,7 @@ $(CASE_DIR)/heaproom/tree.disk: tests/system/suites.mk $(MKMBR) \
 # could not address. It is that large on purpose: a few gigabytes would be
 # satisfied by an implementation that kept 33 bits, and it is attached over
 # AHCI because the ATA driver's 28-bit LBA stops at 128 GiB.
-# `tests/run fdlock`: pending KRFFS relocation, orphan truncation, and
+# `tests/run fdlock`: a lock on a KRFFS file that moves, orphan truncation and
 # concurrent raw offsets. Both boots keep the guest's flushes from the host
 # (cache=unsafe), for the reasons tests/system/Readme.md gives.
 # Its cases are tests/cases/guest.fdlock.json, with no target here.
@@ -854,50 +854,6 @@ $(MOUNT_CLAIM_DISK): $(MOUNT_TEST_DISK) $(MKMBR)
 	cp $(MOUNT_TEST_DISK) $@.tmp
 	$(MKMBR) --lba $@.tmp 100352:28672:0c 2048:98304:7f
 	mv $@.tmp $@
-
-# MOUNT_RELOC_DISK and MOUNT_RELOC_FAT are the disks of the reloc case, whose
-# scenario throttles them once the machine is up. MOUNT_RELOC_DISK is 66 MiB
-# with an empty 64 MiB KRFFS volume at LBA 2048. MOUNT_RELOC_FAT is 72 MiB
-# with a FAT32 volume of one-sector clusters at LBA 2048, holding the path
-# rows' bind targets three directories deep, one for each try: the empty
-# files /d1/a/b/c/t to /d3/a/b/c/t and the directories /d4/a/b/c/td to
-# /d6/a/b/c/td. A 64 KiB file written after each directory keeps the next
-# one's cluster away from it, so that no read of one brings the next into
-# the cache. Each image is made in a temporary file that the build removes
-# when it fails or is interrupted.
-MOUNT_RELOC_DISK = $(IMAGES_DIR)/mount-reloc.disk
-MOUNT_RELOC_FAT  = $(IMAGES_DIR)/mount-reloc-fat.disk
-$(MOUNT_RELOC_DISK): build/krffs/mkfs.krffs $(MKMBR) | preflight krffs
-	@mkdir -p $(@D)
-	@set -e; temp=$@.new.$$$$; trap 'rm -f "$$temp"' EXIT; \
-	    trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; \
-	    dd if=/dev/zero of="$$temp" bs=1048576 count=66 2>/dev/null; \
-	    $(MKMBR) --lba "$$temp" 2048:131072:7f >/dev/null; \
-	    build/krffs/mkfs.krffs "$$temp" --offset 1048576 --size 67108864 >/dev/null; \
-	    mv "$$temp" $@
-$(MOUNT_RELOC_FAT): $(MKMBR) tests/system/suites.mk
-	@mkdir -p $(@D)
-	@set -e; temp=$@.new.$$$$; trap 'rm -f "$$temp" "$$temp.pad" "$$temp.empty"' EXIT; \
-	    trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; \
-	    dd if=/dev/zero of="$$temp" bs=1048576 count=72 2>/dev/null; \
-	    $(MKMBR) --lba "$$temp" 2048:145408:0c >/dev/null; \
-	    mformat -i "$$temp@@1048576" -F -c 1 -T 145408 -v RELOC ::; \
-	    dd if=/dev/zero of="$$temp.pad" bs=65536 count=1 2>/dev/null; : > "$$temp.empty"; \
-	    mcopy -i "$$temp@@1048576" "$$temp.pad" ::/pad0; \
-	    for d in 1 2 3 4 5 6; do \
-	        dir=::/d$$d; mmd -i "$$temp@@1048576" $$dir; \
-	        mcopy -i "$$temp@@1048576" "$$temp.pad" ::/pad$${d}0; \
-	        for l in a b c; do \
-	            dir=$$dir/$$l; mmd -i "$$temp@@1048576" $$dir; \
-	            mcopy -i "$$temp@@1048576" "$$temp.pad" ::/pad$$d$$l; \
-	        done; \
-	        if [ $$d -le 3 ]; then \
-	            mcopy -i "$$temp@@1048576" "$$temp.empty" $$dir/t; \
-	        else \
-	            mmd -i "$$temp@@1048576" $$dir/td; \
-	        fi; \
-	    done; \
-	    mv "$$temp" $@
 
 # `tests/run load`: the machine under load while six lines are typed at its
 # console: every line read, no request quarantined by its deadline, and the

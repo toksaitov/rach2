@@ -1435,13 +1435,11 @@ static bool hda_verb_wait(struct hda_verb_wait *w)
  * held with interrupts off from the wait for an idle interface to the
  * response's read, as Linux holds bus->reg_lock with spin_lock_irq in
  * snd_hdac_bus_send_cmd_pio (sound/hda/hdac_controller.c:170). A timer takes
- * the lock, and an interrupt taken under it would take the big lock in
- * _irq_router, which another processor may hold while it spins here. A verb
- * holds off the tick for a link frame, 21 us, and for about 2 ms when the
- * codec does not answer. A caller in a timer or another interrupt, or in a
- * service that may run there, passes HDA_VERB_TRY, which gives up when the
- * lock is held or the interface is still busy with a command before it,
- * since a wait there would end too late for the tick.
+ * the lock too. A verb holds off the tick for a link frame, 21 us, and for
+ * about 2 ms when the codec does not answer. A caller in a timer or another
+ * interrupt, or in a service that may run there, passes HDA_VERB_TRY, which
+ * gives up when the lock is held or the interface is still busy with a command
+ * before it, since a wait there would end too late for the tick.
  *
  * Return 0 with the response; -EBUSY in HDA_VERB_TRY mode when the interface
  * is in use, having sent nothing; -EIO when the controller is not mapped or
@@ -2492,18 +2490,17 @@ static bool hda_irq_early(uint32_t pos, uint32_t period, uint32_t since_us, uint
  * marks and asks for its service (hda_service_ask), which reads the wall
  * clock for the output stream's; it wakes khda after the lock. The input
  * stream's service hands its finished periods to the reader, the output
- * stream's refills the periods played. So the handler runs without the big
- * lock (ISR_UNLOCKED) and takes only the stream lock and khda's wait
- * queue's, as Linux's azx_interrupt acknowledges each stream under the
- * bus's reg_lock and calls snd_pcm_period_elapsed, which wakes the writer
- * (sound/hda/hdac_controller.c:684, sound/pci/hda/hda_controller.c:1070).
- * It reads the stream's position and the wall clock, as azx_position_check
- * does from Linux's interrupt, to mark an early interrupt pending with the
- * period its boundary begins (hda_irq_early), or to take the boundary
- * behind the position as passed. The service's end puts the driver's timer
- * off to where the next interrupt will be late (hda_serve). While khda does
- * not run, the service runs here, when a try takes the stream mutex
- * (hda_service_inline).
+ * stream's refills the periods played. So the handler takes only the stream
+ * lock and khda's wait queue's, as Linux's azx_interrupt acknowledges each
+ * stream under the bus's reg_lock and calls snd_pcm_period_elapsed, which wakes
+ * the writer (sound/hda/hdac_controller.c:684,
+ * sound/pci/hda/hda_controller.c:1070). It reads the stream's position and the
+ * wall clock, as azx_position_check does from Linux's interrupt, to mark an
+ * early interrupt pending with the period its boundary begins (hda_irq_early),
+ * or to take the boundary behind the position as passed. The service's end puts
+ * the driver's timer off to where the next interrupt will be late (hda_serve).
+ * While khda does not run, the service runs here, when a try takes the stream
+ * mutex (hda_service_inline).
  */
 static void hda_irq_handler(isr_params_t *params)
 {
@@ -2615,10 +2612,10 @@ static void hda_msi_start(void)
 }
 
 /**
- * Register the handler, without the big lock (ISR_UNLOCKED), on the
- * controller's PCI interrupt line when the line is 1 to 15, and on a message
- * vector of its own (hda_msi_start), as Linux requests azx_interrupt, which
- * runs under no global lock (sound/pci/hda/hda_intel.c:778 of 6.12.115).
+ * Register the handler on the controller's PCI interrupt line when the line is
+ * 1 to 15, and on a message vector of its own (hda_msi_start), as Linux
+ * requests azx_interrupt, which runs under no global lock
+ * (sound/pci/hda/hda_intel.c:778 of 6.12.115).
  */
 static void hda_irq_start(void)
 {
@@ -3677,11 +3674,10 @@ static bool hda_jacks_held(void)
  * timer while khda does not run. Nothing is done while code outside the
  * service holds the jacks, and what a failed verb left undone is done again
  * at the next poll. No hold begins while the poll runs: holds are taken by
- * the operations of hda_driver, which wait for the stream mutex that khda
- * holds throughout, or, while khda does not run, for the big lock the timer
- * holds; a beep's tone holds them only from the caller of `beep` while
- * khda does not run (hda_beep), and khda's beep service holds none and sets
- * no pin while they are held (hda_beep_owed).
+ * the operations of hda_driver, which wait for the stream mutex that khda, or
+ * the timer while khda does not run, holds throughout; a beep's tone holds them
+ * only from the caller of `beep` while khda does not run (hda_beep), and khda's
+ * beep service holds none and sets no pin while they are held (hda_beep_owed).
  */
 static void hda_poll_jacks(void)
 {
@@ -4299,14 +4295,14 @@ static uint32_t hda_capture_period_us(void)
 
 /** Run the services `wanted` asks for, HDA_SERVE_ bits, the input
  * stream's first, as the interrupt acknowledges it first, and the jacks' and
- * the beep's last: from khda with interrupts on and the stream mutex held,
+ * the beep's last: with the stream mutex held, from khda with interrupts on,
  * or, while khda does not run, from the interrupt or the timer with them off
- * and the big lock held. A call that comes while a service is under way,
- * which only an interrupt in a service on the same processor could make,
- * returns at once; the service under way refills up to the position it
- * read, and each later service refills every period played since, so the
- * stream's next interrupt, or the timer once that interrupt is late, refills
- * the rest. The timer is started again for what they left due. */
+ * (hda_service_inline). A call that comes while a service is under way, which
+ * only an interrupt in a service on the same processor could make, returns at
+ * once; the service under way refills up to the position it read, and each
+ * later service refills every period played since, so the stream's next
+ * interrupt, or the timer once that interrupt is late, refills the rest. The
+ * timer is started again for what they left due. */
 static void hda_serve(uint32_t wanted)
 {
     static bool serving = false; /* under the stream lock */
@@ -4565,11 +4561,10 @@ static int hda_service_asked(void *arg)
  * copies into the ring with them on (hda_service_stream). The services take
  * the stream lock only around the stream's position and period state.
  *
- * The thread takes no big lock, as Linux's interrupt threads and workers hold
- * no global lock, and holds the stream mutex for each service, so that no
- * operation of hda_driver, each of which takes the mutex, runs in the middle of
- * one, on this processor or another; the position and delay readers take the
- * stream lock instead. As a kernel thread, khda is not switched by an interrupt
+ * The thread holds the stream mutex for each service, so that no operation of
+ * hda_driver, each of which takes the mutex, runs in the middle of one, on this
+ * processor or another; the position and delay readers take the stream lock
+ * instead. As a kernel thread, khda is not switched by an interrupt
  * (`no_tick_switch`), which only asks for a switch (sched_preempt), and it
  * takes the switch asked for at the service point after each service, with the
  * mutex given back (sched_service_point), as Linux's worker calls cond_resched

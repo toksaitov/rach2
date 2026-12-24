@@ -646,8 +646,8 @@ static wait_queue_t gate_wq;
 
 /* The events' names, in the order of their numbers. */
 static const char *const gate_names[WALK_GATE_EVENTS] = {
-    "full", "unlocked", "miss", "lookup", "nslock", "restart", "handoff", "retry", "wait",
-    "load", "read",     "kept", "link",   "effect", "dotdot",  "follow",  "done",  "cached"};
+    "full", "unlocked", "miss", "lookup", "restart", "handoff", "retry", "wait",
+    "load", "read",     "link", "effect", "dotdot",  "follow",  "done",  "cached"};
 
 /** The wait condition of `walk_gate`: the stop is released. */
 static int gate_open(void *arg)
@@ -766,9 +766,8 @@ static void gate_num(struct gate_text *t, const char *name, uint32_t n)
 
 /** The gate's state as one line: `pid P stop E waiting W`, the count of
  * each event by its name, E being `-` once the stop is used or released,
- * `tokens T active A`, the changes the gate holds open and all those under
- * way, and `keep K`, where the armed thread's newest walk keep lies in its
- * KRFFS (`vfs_walk_keep_place`). May sleep. */
+ * and `tokens T active A`, the changes the gate holds open and all those under
+ * way. */
 static int32_t gate_show(void *data, char *buf, uint32_t cap)
 {
     struct gate_text t;
@@ -798,7 +797,6 @@ static int32_t gate_show(void *data, char *buf, uint32_t cap)
     }
     gate_num(&t, "tokens", (uint32_t)tokens);
     gate_num(&t, "active", active);
-    gate_num(&t, "keep", pid > 0 ? vfs_walk_keep_place((uint32_t)pid) : 0u);
     gate_str(&t, "\n");
     return (int32_t)t.len;
 }

@@ -14,7 +14,7 @@
 #
 # run copies target.sh, view.sh, memload.c and the programs' runners to a
 # directory of its own, memaccept-TIME under BASE, /data/trial unless given,
-# on HOST, starts the probes, runs the cases CASES, `1,6,2,3,4,5` unless
+# on HOST, starts the probes, runs the cases CASES, `1,6,2,3,4` unless
 # given, or without 6 when OWNER is `-`, in that order, fetches the directory
 # into OUT, build/runs/memaccept-TIME of the main checkout unless given,
 # removes it from HOST, and prints the table, which OUT/summary.txt keeps. The
@@ -63,7 +63,7 @@
 # `-` the workload's loads alone, a tmpfs of TMPFS MiB and a cycler of CYCLER
 # MiB, 2048 and 4096 unless given; 2 the stall, SHARE percent of its memory
 # files, 50 unless given, or less when BASE's volume lacks the room; 3
-# exhaustion ROUNDS times, 3 unless given; 4 the data; 5 the big lock; 6
+# exhaustion ROUNDS times, 3 unless given; 4 the data; 6
 # Steam's client on an empty home with the network, whose established
 # connections are counted. Cases 1 and 6 run OWNER's programs in a throwaway
 # view of the home (view.sh), on desktops drawn on NODE, /dev/dri/renderD128
@@ -171,7 +171,7 @@ fi
 
 [ "$cmd" = run ] && [ $# -eq 1 ] || usage
 HOST=$1
-case $cases in *[!1-6,]*) usage ;; esac
+case $cases in *[!12346,]*) usage ;; esac
 case $node in pixman | /dev/dri/render*) ;; *) usage ;; esac
 case $seconds$rounds$share$gap$port in *[!0-9]*) usage ;; esac
 [ "$share" -le 100 ] || usage
@@ -212,14 +212,14 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-say "run of $(git -C "$T" rev-parse --short HEAD) on $HOST into $out, cases ${cases:-1,6,2,3,4,5}, probes:${probes:- none}"
+say "run of $(git -C "$T" rev-parse --short HEAD) on $HOST into $out, cases ${cases:-1,6,2,3,4}, probes:${probes:- none}"
 t true || fail "$HOST does not answer SSH on port $port"
 if [ -z "$owner" ]; then
     owner=$(t "awk -F: '\$3 == 1000 { print \$1; exit }' /etc/passwd")
     [ -n "$owner" ] || owner=-
 fi
 if [ -z "$cases" ]; then
-    [ "$owner" = - ] && cases=1,2,3,4,5 || cases=1,6,2,3,4,5
+    [ "$owner" = - ] && cases=1,2,3,4 || cases=1,6,2,3,4
 fi
 t "mkdir -p $DIR" || exit 1
 pushed=1
@@ -372,7 +372,6 @@ for n in $(echo "$cases" | tr , ' '); do
         2) set -- stall "$share" ;;
         3) set -- exhaust "$rounds" ;;
         4) set -- data ;;
-        5) set -- lock ;;
         6) set -- client 1800 ;;
     esac
     words=''

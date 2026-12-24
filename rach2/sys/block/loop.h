@@ -37,6 +37,19 @@ block_device_t *loop_attached_at(int index);
 block_device_t *loop_node_device(int index, int write, int32_t *err);
 
 /**
+ * Hold the device of `index` for a mount, from before the mount has a record
+ * until its end, so that no detach takes the file from under it: the device,
+ * for `loop_mount_drop` to let go of, or NULL when nothing is attached.
+ */
+block_device_t *loop_mount_hold(int index);
+
+/** The mount that held `device` by `loop_mount_hold` is gone, or was not made:
+ * a loop device set to clear itself that nothing else holds is detached, as
+ * Linux does at the last release, which may sleep. Nothing for a device that is
+ * no loop device. */
+void loop_mount_drop(block_device_t *device);
+
+/**
  * Attach `path` to loop device `index`, or to the first free one when `index`
  * is -1. `writable` asks for a device that takes writes, which needs write
  * access to the file. Syscall context; it sleeps.
@@ -59,12 +72,12 @@ int loop_attach(int index, const char *path, int writable);
 
 /**
  * Detach loop device `index`. `EINVAL` for an index past the devices,
- * `ENOENT` when nothing is attached, and `EBUSY` while an attachment is still
- * being made, anything is mounted on the device, a buffer of it is held, or
- * a transfer is inside the file system the file is on; `EIO` when its dirty
- * buffers would not write. Otherwise the buffers are written and dropped and
- * the file is released. A device whose medium went has nothing to write and
- * is only released.
+ * `ENOENT` when nothing is attached, `ENXIO` when another detach lets it go
+ * first, and `EBUSY` while an attachment is still being made, anything is
+ * mounted on the device, a buffer of it is held, or a transfer is inside the
+ * file system the file is on; `EIO` when its dirty buffers would not write.
+ * Otherwise the buffers are written and dropped and the file is released. A
+ * device whose medium went has nothing to write and is only released.
  */
 int loop_detach(int index);
 
@@ -73,10 +86,6 @@ int loop_detach(int index);
  * them. `node` is the file's node, never an open handle of it, which differs
  * for each open on a type with a `handle_node`. */
 int loop_backs(struct vfs_mount *mnt, void *node);
-
-/** Follow a node the file system moved, for `vfs_repoint`, which owns that
- * sweep. */
-void loop_repoint(struct vfs_mount *mnt, const void *from, void *to);
 
 /**
  * Take down every loop device standing on `device`, which has gone: nothing
@@ -103,8 +112,8 @@ void loop_rename(int index, const char *path);
 /** One line of /proc/loop for `index`, written into `buffer` of `cap` bytes:
  * its size, `rw` or `ro`, its writes and syncs, and its path or `(gone)`.
  * Returns its length, or 0 when the slot is free or an attachment is still
- * being made in it. This and the two calls below need no big lock; the first
- * two take it to release a device whose medium went, and so may sleep. */
+ * being made in it. This and the call below release a device whose medium went,
+ * and so may sleep. */
 int loop_line(int index, char *buffer, uint32_t cap);
 
 /** Whether a file backs loop device `index`: 1 with the path it was attached
@@ -121,8 +130,7 @@ int loop_counts(int index, uint64_t *sectors, struct block_stats *stats);
  * N PATH`, `attach - PATH` for the first free device, either with `ro`
  * before the number, or `detach N`. PATH is absolute. Answers what
  * `loop_attach` or `loop_detach` answers, or `EINVAL` for a line that is not
- * a command. Called without the big lock, which it takes for the attachment or
- * the detachment.
+ * a command.
  */
 int loop_control_write(const char *buffer, uint32_t count);
 
@@ -184,16 +192,12 @@ int32_t loop_ioctl(int index, int privileged, uint32_t request, uintptr_t arg);
 
 /** LOOP_CTL_GET_FREE, LOOP_CTL_ADD and LOOP_CTL_REMOVE on /dev/loop-control;
  * `ENOTTY` for another request. A device it gives as free may be taken before
- * the caller attaches a file to it, as on Linux. Needs no big lock. */
+ * the caller attaches a file to it, as on Linux. */
 int32_t loop_control_ioctl(uint32_t request, uintptr_t arg);
 
 /** A description of device `index`'s node was opened, or its last
  * reference closed; a close may clear a device set to clear itself. */
 void loop_node_opened(int index);
 void loop_node_closed(int index);
-
-/** A mount of `device` went: when it is a loop device set to clear itself
- * that nothing else holds, detach it, as Linux does at the last release. */
-void loop_unmounted(block_device_t *device);
 
 #endif /* _LOOP_H_ */

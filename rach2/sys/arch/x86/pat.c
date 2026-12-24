@@ -57,7 +57,7 @@ static void tlb_flush(void)
  *
  * The boot processor reads the table back and logs it, and keeps the
  * framebuffer uncached unless entry 1 reads write-combining; a started
- * processor logs nothing, since the big lock is not yet its.
+ * processor logs nothing.
  */
 void pat_setup(void)
 {

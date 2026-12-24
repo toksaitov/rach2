@@ -22,9 +22,9 @@
 /* Each query returns the ticks until its next service, from 1 to TICK_HZ.
  * A one-tick request retains a separate one-millisecond poll event.
  * TICK_HZ is also the clock maintenance bound when the service has no work.
- * Interrupts are off, and none needs the big lock: each takes a lock of its
- * own or reads single words, since each idle entry of every processor asks it.
- * Queries leave the state alone. */
+ * Interrupts are off, and each takes a lock of its own or reads single words,
+ * since each idle entry of every processor asks it. Queries leave the state
+ * alone. */
 uint32_t usb_idle_ticks(void);
 uint32_t ata_idle_ticks(void);
 uint32_t block_request_idle_ticks(void);

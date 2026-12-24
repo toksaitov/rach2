@@ -55,8 +55,8 @@ static void native_script_inventory_fixture(void)
 }
 static void native_script_partition(void)
 {
-    const char *ids[] = {"krffs_open", "krffs_root_lock", "krffs_stat", "kstack", "endothers",
-                         "chown",      "pagecache",       "anthropic",  "gemini", "fakeapi"};
+    const char *ids[] = {"krffs_open", "kstack",    "endothers", "chown",
+                         "pagecache",  "anthropic", "gemini",    "fakeapi"};
     char output[32768];
     copy_probe();
     script_copy_input("tests/cases/host.host.json", "tests/cases/host.host.json");
@@ -68,7 +68,7 @@ static void native_script_partition(void)
     const char *first = strstr(output, "@etude 1 assert ");
     CHECK(begin && first && begin < first, "native script report begins before its assertions");
     const char *at = output;
-    for (unsigned i = 0; i < 10; i++) {
+    for (unsigned i = 0; i < 8; i++) {
         char expected[128];
         snprintf(expected, sizeof(expected), "@etude 1 assert %s pass", ids[i]);
         const char *next = strstr(at, expected);
@@ -76,9 +76,9 @@ static void native_script_partition(void)
         if (next)
             at = next + strlen(expected);
     }
-    CHECK(strstr(output, "@etude 1 end 11") && !strstr(output, "assert tooling_image") &&
+    CHECK(strstr(output, "@etude 1 end 9") && !strstr(output, "assert tooling_image") &&
               !strstr(output, "assert ci "),
-          "the native partition executes only its ten rows");
+          "the native partition executes only its eight rows");
     script_driver_manifest(0);
     inventory("scripts", 0, NULL);
     CHECK(run_group(output, sizeof(output), "scripts_native", NULL) != 0 &&

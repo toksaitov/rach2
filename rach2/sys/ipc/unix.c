@@ -151,18 +151,12 @@ struct unix_name {
 };
 
 /* Descriptors in flight, under flight_lock from acquisition to installation
- * or close, including sends and receives whose user copies may sleep. A
- * flight is on the registry, `flights`, from the hold of flight_lock that
- * first gives it descriptors (`flight_list`) until they are moved away or
- * its owner ends it, so that a call or a message that never has any
- * touches nothing shared. */
+ * or close, including sends and receives whose user copies may sleep. */
 struct unix_flight {
-    struct unix_flight *next;
-    struct unix_flight **pprev; /* the link that names it, NULL off the
-                                   registry; only its owner makes it NULL
-                                   or not, under flight_lock */
     uint32_t nfds;
-    fd_entry_t *fds;
+    fd_entry_t *fds; /* their array; NULL for a flight that never had any or
+                        whose descriptors were moved away or closed, which only
+                        its owner sets, under flight_lock */
     /* For a message on a queue with a Unix socket among its descriptors,
      * the socket whose descriptor alone leads to it, the queue's own or the
      * listener of a connection not yet accepted, and the place on that
@@ -233,7 +227,7 @@ struct unix_sock {
     int bound;
     int bound_fs; /* bound to a path, whose socket file `fs_ref` holds */
     struct vfs_ref fs_ref;
-    uint32_t fs_ino;
+    uint64_t fs_id; /* and what names it on its mount (`fs_socket_bind`) */
     struct unix_sock *peer;
     struct unix_msg *rq_head;
     struct unix_msg *rq_tail;
@@ -334,7 +328,6 @@ static const struct file_ops unix_ops = {unix_read,  unix_write, unix_poll, unix
  * address), queue_lock, flight_lock, wait queues. No spinlock spans a user
  * copy, backing-file operation, reference release or sleep. */
 static struct spinlock flight_lock = SPINLOCK_INIT_NAMED("unix_flight");
-static struct unix_flight *flights;
 static struct unix_sock *carriers; /* the sockets with `carries` */
 static uint32_t carried;           /* the sum of every `inflight` */
 
@@ -376,7 +369,6 @@ static uint64_t search;
 void unix_init(void)
 {
     reapers = NULL;
-    flights = NULL;
     carriers = NULL;
     carried = 0;
 }
@@ -463,37 +455,6 @@ static struct unix_sock *peer_get(struct unix_sock *s)
     return p;
 }
 
-/** Put `f` on the registry, where `unix_inflight_holds` finds it, unless it
- * is there; the caller holds flight_lock and gives `f` descriptors in the
- * same hold. */
-static void flight_list(struct unix_flight *f)
-{
-    if (f->pprev) {
-        return;
-    }
-    f->next = flights;
-    if (flights) {
-        flights->pprev = &f->next;
-    }
-    flights = f;
-    f->pprev = &flights;
-}
-
-/** Take `f` off the registry if it is there; the caller holds flight_lock
- * and `f` holds no descriptor it still owns. */
-static void flight_unlist(struct unix_flight *f)
-{
-    if (!f->pprev) {
-        return;
-    }
-    *f->pprev = f->next;
-    if (f->next) {
-        f->next->pprev = f->pprev;
-    }
-    f->next = NULL;
-    f->pprev = NULL;
-}
-
 /** The Unix socket whose descriptor `e`, a copy in flight, is, or NULL. */
 static struct unix_sock *socket_in(const fd_entry_t *e)
 {
@@ -569,8 +530,8 @@ static void flight_off(struct unix_flight *f)
     }
 }
 
-/** Move the descriptors in flight `from` has to `to`, which has none, and
- * with them the place on the registry; the caller holds flight_lock. */
+/** Move the descriptors in flight `from` has to `to`, which has none; the
+ * caller holds flight_lock. */
 static void flight_move(struct unix_flight *from, struct unix_flight *to)
 {
     flight_off(from);
@@ -578,23 +539,6 @@ static void flight_move(struct unix_flight *from, struct unix_flight *to)
     to->fds = from->fds;
     from->nfds = 0;
     from->fds = NULL;
-    flight_list(to);
-    flight_unlist(from);
-}
-
-/** Take `f` off the registry before its owner leaves or is freed. One that
- * never held descriptors is not there, and its owner, who alone lists it,
- * reads that without the lock. */
-static void flight_end(struct unix_flight *f)
-{
-    uint32_t flags;
-
-    if (!f->pprev) {
-        return;
-    }
-    flags = spin_lock_irqsave(&flight_lock);
-    flight_unlist(f);
-    spin_unlock_irqrestore(&flight_lock, flags);
 }
 
 /** The caller's descriptor table. */
@@ -827,74 +771,18 @@ static void flight_hold(fd_entry_t *e)
 }
 
 /**
- * Bring a KRFFS file or directory in flight to the node its description
- * has now.
- *
- * A write that grows a KRFFS file can move its node, and `vfs_repoint`
- * then repoints the descriptors in tables and the descriptions, but not the
- * copies of descriptors in flight. The description is what a copy shares
- * with every other descriptor of the open, so its node is the one to use
- * before a copy is released or installed.
- */
-static void flight_sync(fd_entry_t *e)
-{
-    if ((e->type == FD_TYPE_FILE || e->type == FD_TYPE_DIR) && e->node && e->ofd && e->ofd->vnode) {
-        e->node = (struct krffs_node *)e->ofd->vnode;
-    }
-}
-
-/**
- * Hold still what a descriptor in flight, `e`, needs as it leaves its
- * place, for a table or its close, until `flight_moved`. One of the KRFFS
- * root needs the root's namespace lock, returned in `*locked`
- * (`fd_release_lock`): a release of the file's last descriptor elsewhere
- * counts this one until then, and the count and any reclaim of the file its
- * own close makes come in the same hold. The big lock comes before that one,
- * for a file or a directory, whose node a write moves under it
- * (`flight_sync`), and for the end of a FIFO of that root, whose orphan the
- * release may free (`fd_orphanable`). Any other needs nothing. Returns whether
- * the big lock was taken. May sleep.
- */
-static int flight_moving(const fd_entry_t *e, struct vfs_mount **locked)
-{
-    int big = e->node != NULL || fd_orphanable(e);
-
-    if (big) {
-        bkl_enter();
-    }
-    *locked = fd_release_lock(e);
-    return big;
-}
-
-/** Let go of what `flight_moving` took. */
-static void flight_moved(struct vfs_mount *locked, int big)
-{
-    if (locked) {
-        vfs_ns_unlock(locked);
-    }
-    if (big) {
-        bkl_exit();
-    }
-}
-
-/**
  * Close the last of the descriptors in flight `f` has, as a close of it in a
- * table would, and take it from where `unix_inflight_holds` finds it. It is
- * closed from a copy, taken from its place first, since the close can sleep
- * and the one being closed is no holder of its own file.
+ * table would. It is closed from a copy, taken from its place first, since the
+ * close can sleep.
  */
 static void flight_drop(struct unix_flight *f)
 {
-    struct vfs_mount *locked;
-    int big = flight_moving(&f->fds[f->nfds - 1], &locked);
     fd_entry_t e;
     uint32_t flags = spin_lock_irqsave(&flight_lock);
 
     e = f->fds[--f->nfds];
     spin_unlock_irqrestore(&flight_lock, flags);
-    flight_sync(&e);
     fd_release_backing(&e);
-    flight_moved(locked, big);
 }
 
 /** Close the descriptors in flight `f` has, and forget them. */
@@ -911,16 +799,6 @@ static void flight_empty(struct unix_flight *f)
     f->fds = NULL;
     spin_unlock_irqrestore(&flight_lock, flags);
     kfree(fds);
-}
-
-/** Stop tracking a receive whose descriptors are installed or closed. A
- * receive is tracked from the hold in which it takes descriptors from a
- * message (`take_fds`); the registry also tracks sends from their first
- * descriptor (`get_rights`), and messages that have descriptors, on a
- * queue or left to `reap`. */
-static void transit_leave(struct unix_in *in)
-{
-    flight_end(&in->flight);
 }
 
 /** A message of `len` bytes, its data after the record and nothing else
@@ -1103,7 +981,6 @@ static void reap(struct unix_msg *m)
             if (!mine.head) {
                 mine.tail = NULL;
             }
-            flight_unlist(&m->flight);
             spin_unlock_irqrestore(&flight_lock, flags);
             kfree(m->flight.fds);
             kfree(m);
@@ -1155,51 +1032,17 @@ static void sender_put(struct unix_msg *m)
 
 /**
  * Free the message `m`, which is off its queue, with its hold of its sender
- * (`sender_put`), and close the descriptors sent with it (`reap`). Those not
- * yet closed stay where `unix_inflight_holds` finds them until the last is
- * closed. A message off the registry never had descriptors, or a receive took
- * them, and is freed at once.
+ * (`sender_put`), and close the descriptors sent with it (`reap`). A message
+ * that never had any, or whose descriptors a receive took, is freed at once.
  */
 static void msg_free(struct unix_msg *m)
 {
     sender_put(m);
-    if (m->flight.pprev) {
+    if (m->flight.fds) {
         reap(m);
     } else {
         kfree(m);
     }
-}
-
-/** Whether one of the `n` descriptors in flight at `fds` is the KRFFS file
- * whose description has the node `node` (`flight_sync`). */
-static int fds_hold(const fd_entry_t *fds, uint32_t n, const void *node)
-{
-    uint32_t i;
-
-    for (i = 0; i < n; i++) {
-        const fd_entry_t *e = &fds[i];
-
-        if (node && fd_root_node(e) == node) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
-int unix_inflight_holds(const void *node)
-{
-    const struct unix_flight *f;
-    int held = 0;
-    uint32_t flags = spin_lock_irqsave(&flight_lock);
-
-    for (f = flights; f; f = f->next) {
-        if (fds_hold(f->fds, f->nfds, node)) {
-            held = 1;
-            break;
-        }
-    }
-    spin_unlock_irqrestore(&flight_lock, flags);
-    return held;
 }
 
 /** Whether `s`'s receive queue is full: at `rcvbuf` bytes charged, or for
@@ -1555,7 +1398,6 @@ static void publish(int fd, struct unix_sock *s, int flags)
 {
     fd_entry_t *e = fd_slot(table(), fd);
 
-    e->node = NULL;
     e->sock = NULL;
     e->ops = &unix_ops;
     e->priv = s;
@@ -1797,18 +1639,26 @@ static struct unix_sock *find_abstract(const struct unix_bucket *b, const struct
     return s;
 }
 
-/** The socket bound to the socket file of inode number `ino` on the mount
+/** The bucket of `name_table` of the socket file `id`, a number that may be a
+ * record's address, whose lowest bits say nothing. */
+static struct unix_bucket *file_bucket(uint64_t id)
+{
+    uint32_t low = (uint32_t)id;
+
+    return &name_table[(low ^ (low >> 8) ^ (low >> 16)) % UNIX_BUCKETS];
+}
+
+/** The socket bound to the socket file `id` (`fs_socket_bind`) on the mount
  * `mnt`, whatever its type, with a reference the caller puts, or NULL. The
  * caller holds the file, whose number and mount then are no other's. */
-static struct unix_sock *find_file(const struct vfs_mount *mnt, uint32_t ino)
+static struct unix_sock *find_file(const struct vfs_mount *mnt, uint64_t id)
 {
-    struct unix_bucket *b = &name_table[ino % UNIX_BUCKETS];
+    struct unix_bucket *b = file_bucket(id);
     struct unix_sock *s;
     uint32_t flags = spin_lock_irqsave(&b->lock);
 
     for (s = b->head; s; s = s->named.next) {
-        if (s->bound_fs && s->fs_ino == ino &&
-            vfs_mount_base(s->fs_ref.mnt) == vfs_mount_base(mnt)) {
+        if (s->bound_fs && s->fs_id == id && vfs_mount_base(s->fs_ref.mnt) == vfs_mount_base(mnt)) {
             unix_get(s);
             break;
         }
@@ -1840,13 +1690,13 @@ static struct unix_sock *lookup(const struct unix_name *n, int type, int32_t *er
         spin_unlock_irqrestore(&b->lock, flags);
     } else {
         struct vfs_ref file;
-        uint32_t ino;
+        uint64_t id;
         int32_t rc;
 
         s = NULL;
-        rc = fs_socket_lookup(n->path, &file, &ino);
+        rc = fs_socket_lookup(n->path, &file, &id);
         if (rc == 0) {
-            s = find_file(file.mnt, ino);
+            s = find_file(file.mnt, id);
             fs_socket_release(&file);
         } else {
             *err = rc;
@@ -1857,14 +1707,14 @@ static struct unix_sock *lookup(const struct unix_name *n, int type, int32_t *er
 
 /** Give `s`, whose bind lock the caller holds, the name `n`, in the bucket
  * `b`, whose lock the caller holds too; with `file` the name is a path, whose
- * socket file is `file` of inode number `ino`. */
+ * socket file is `file`, which `id` names (`fs_socket_bind`). */
 static void name_set(struct unix_sock *s, const struct unix_name *n, struct unix_bucket *b,
-                     const struct vfs_ref *file, uint32_t ino)
+                     const struct vfs_ref *file, uint64_t id)
 {
     spin_lock(&s->state_lock);
     if (file) {
         s->fs_ref = *file;
-        s->fs_ino = ino;
+        s->fs_id = id;
         s->bound_fs = 1;
     }
     s->name = *n;
@@ -1990,7 +1840,8 @@ static int32_t bind_name(struct unix_sock *s, const struct unix_name *n)
 {
     struct unix_bucket *b;
     struct vfs_ref ref;
-    uint32_t ino, flags;
+    uint32_t flags;
+    uint64_t id;
     int32_t rc;
 
     if (s->bound || s->closed) {
@@ -2002,13 +1853,13 @@ static int32_t bind_name(struct unix_sock *s, const struct unix_name *n)
     if (abstract(n)) {
         return bind_abstract(s, n);
     }
-    rc = fs_socket_bind(n->path, 0777u & ~current_proc->fs->umask, &ref, &ino);
+    rc = fs_socket_bind(n->path, 0777u & ~current_proc->fs->umask, &ref, &id);
     if (rc != 0) {
         return rc;
     }
-    b = &name_table[ino % UNIX_BUCKETS];
+    b = file_bucket(id);
     flags = spin_lock_irqsave(&b->lock);
-    name_set(s, n, b, &ref, ino);
+    name_set(s, n, b, &ref, id);
     spin_unlock_irqrestore(&b->lock, flags);
     return 0;
 }
@@ -2815,7 +2666,6 @@ static int32_t get_rights(uintptr_t data, uint32_t n, struct unix_out *out)
         k_memcpy(grown, old, sizeof(fd_entry_t) * out->flight.nfds);
     }
     out->flight.fds = grown;
-    flight_list(&out->flight);
     spin_unlock_irqrestore(&flight_lock, flags);
     kfree(old);
     for (i = 0; i < n; i++) {
@@ -2915,10 +2765,10 @@ static int32_t get_control(uintptr_t control, uint32_t controllen, struct unix_o
 }
 
 /** Close the descriptors in flight `out` has and forget them; a send that
- * took none is off the registry and has nothing to do. */
+ * took none has nothing to do. */
 static void release_out(struct unix_out *out)
 {
-    if (out->flight.pprev) {
+    if (out->flight.fds) {
         flight_empty(&out->flight);
     }
 }
@@ -2972,7 +2822,7 @@ static void attach(struct unix_msg *m, struct unix_out *out, struct unix_sock *t
 {
     uint32_t flags;
 
-    if (!out->flight.pprev) {
+    if (!out->flight.fds) {
         return;
     }
     flags = spin_lock_irqsave(&flight_lock);
@@ -3357,8 +3207,7 @@ static int32_t wait_data(struct unix_sock *s, uint64_t *timeo)
 }
 
 /** Move a message's descriptors into `in`, or with `peek` copies of them;
- * whether it had any. `in` goes on the registry in the hold that gives it
- * them, and a message they leave goes off it. */
+ * whether it had any. */
 static int take_fds(struct unix_msg *m, struct unix_in *in, int peek)
 {
     uint32_t i, flags;
@@ -3382,7 +3231,6 @@ static int take_fds(struct unix_msg *m, struct unix_in *in, int peek)
         flags = spin_lock_irqsave(&flight_lock);
         in->flight.fds = fds;
         in->flight.nfds = m->flight.nfds;
-        flight_list(&in->flight);
         spin_unlock_irqrestore(&flight_lock, flags);
     }
     return 1;
@@ -3644,10 +3492,10 @@ static int32_t recv_core(fd_entry_t *e, const struct kernel_iovec *iov, uint32_t
 }
 
 /** Close the descriptors `in` received and forget them; a receive that
- * took none is off the registry and has nothing to do. */
+ * took none has nothing to do. */
 static void release_in(struct unix_in *in)
 {
-    if (in->flight.pprev) {
+    if (in->flight.fds) {
         flight_empty(&in->flight);
     }
 }
@@ -3675,9 +3523,7 @@ static uint32_t put_rights(uintptr_t at, uint32_t room, struct unix_in *in, int 
         int fd = fd_alloc(table());
         fd_entry_t *slot, copy;
         struct open_file *reserved;
-        struct vfs_mount *locked;
         uint32_t saved;
-        int big;
 
         if (fd < 0) {
             break;
@@ -3686,7 +3532,6 @@ static uint32_t put_rights(uintptr_t at, uint32_t room, struct unix_in *in, int 
             fd_free(table(), fd);
             break;
         }
-        big = flight_moving(&in->flight.fds[given], &locked);
         slot = fd_slot(table(), fd);
         saved = fd_table_lock(table());
         reserved = slot->ofd;
@@ -3694,7 +3539,6 @@ static uint32_t put_rights(uintptr_t at, uint32_t room, struct unix_in *in, int 
         copy = in->flight.fds[given];
         in->flight.fds[given++].type = FD_TYPE_NONE;
         spin_unlock(&flight_lock);
-        flight_sync(&copy);
         copy.pending = 1;
         if (flags & MSG_CMSG_CLOEXEC) {
             copy.flags |= FD_FLAG_CLOEXEC;
@@ -3702,7 +3546,6 @@ static uint32_t put_rights(uintptr_t at, uint32_t room, struct unix_in *in, int 
         *slot = copy;
         fd_table_unlock(table(), saved);
         fd_install(table(), fd);
-        flight_moved(locked, big);
         fd_ofd_unref(reserved);
     }
     if (given < in->flight.nfds) {
@@ -3806,7 +3649,6 @@ int32_t unix_sendto(fd_entry_t *e, uintptr_t buf, uint32_t len, int flags, uintp
     iov.iov_len = len;
     k_memset(&out, 0, sizeof(out));
     rc = send_core(e, &iov, 1, len, addr ? &to : NULL, &out, flags);
-    flight_end(&out.flight);
     return rc;
 }
 
@@ -3831,7 +3673,6 @@ int32_t unix_recvfrom(fd_entry_t *e, uintptr_t buf, uint32_t len, int flags, uin
     k_memset(&in, 0, sizeof(in));
     rc = recv_core(e, &iov, 1, len, flags, &in);
     release_in(&in);
-    transit_leave(&in);
     if (rc >= 0 && addr) {
         int32_t err = put_name(addr, addrlen_ptr, &in.from, 1);
 
@@ -3854,7 +3695,6 @@ int32_t unix_readv(fd_entry_t *e, const struct kernel_iovec *iov, int count, uin
     k_memset(&in, 0, sizeof(in));
     rc = recv_core(e, iov, (uint32_t)count, total, 0, &in);
     release_in(&in);
-    transit_leave(&in);
     saved = kirq_save();
     bkl_take(depth);
     kirq_restore(saved);
@@ -3876,7 +3716,6 @@ int32_t unix_writev(fd_entry_t *e, const struct kernel_iovec *iov, int count, ui
     kirq_restore(saved);
     k_memset(&out, 0, sizeof(out));
     rc = send_core(e, iov, (uint32_t)count, total, NULL, &out, 0);
-    flight_end(&out.flight);
     saved = kirq_save();
     bkl_take(depth);
     kirq_restore(saved);
@@ -3943,7 +3782,6 @@ int32_t unix_sendmsg(fd_entry_t *e, uintptr_t msg, int flags)
     } else {
         release_out(&out);
     }
-    flight_end(&out.flight);
     kfree(iov);
     return rc;
 }
@@ -3975,11 +3813,9 @@ int32_t unix_recvmsg(fd_entry_t *e, uintptr_t msg, int flags)
     kfree(iov);
     if (rc < 0) {
         release_in(&in);
-        transit_leave(&in);
         return rc;
     }
     hdr.msg_controllen = put_control(hdr.msg_control, USER_LEN32(hdr.msg_controllen), &in, flags);
-    transit_leave(&in);
     if (hdr.msg_name) {
         uint8_t sa[SUN_PATH_OFF + UNIX_PATH_MAX + 1];
         uint32_t full = in.from.len ? name_addrlen(&in.from) : 0u;

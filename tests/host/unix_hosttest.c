@@ -39,14 +39,13 @@
  * while another's copy of a message sleeps waits for the receive lock and
  * then takes the next message, on a datagram pair and on a stream pair. A
  * send whose copy sleeps while a sibling shuts the socket down for writing
- * queues nothing and fails with EPIPE, on both. A KRFFS file with no name
- * whose other holder is a descriptor a receive has taken off its queue is
- * not freed by a sibling's close of its last descriptor, while the receive
+ * queues nothing and fails with EPIPE, on both. A file with no name whose
+ * other holder is a descriptor a receive has taken off its queue is not
+ * freed by a sibling's close of its last descriptor, while the receive
  * installs that descriptor or closes it with the others it has no room for;
  * the release of a descriptor in flight that is its file's last holder
  * frees the file; and a descriptor the receive has installed is no longer
- * counted in flight. A descriptor in flight while its file moves is counted,
- * installed and released by the node the move gave its description. A
+ * held in flight. A
  * getsockopt of SO_PEERPIDFD reserves its descriptor as accept does, and one
  * whose copy fails leaves neither it nor the pidfd. A datagram send that finds
  * its peer's queue full and does not wait, or waits no longer, has the next
@@ -219,15 +218,10 @@ static int closing_on_get = -1; /* close begins just after this lookup */
 static uint8_t memory[PAGES * PAGE_SIZE];
 static int pages[PAGES];
 
-/* KRFFS files that lost their names while open: the release of the last
- * holder of one frees it, which `freed` counts. */
-static krffs_node_t nodes[FILES];
+/* Files that lost their names while open: the end of the one description of a
+ * file frees it, which `freed` counts. */
+static int nodes[FILES];
 static int freed[FILES];
-
-/* The root's namespace lock, which the release of a descriptor of one of
- * those files takes (`fd_release_lock`): how deep the holder has it. */
-static struct vfs_mount rootmount;
-static int root_depth;
 
 static struct sockfile sockfiles[SOCKFILES];
 static struct vfs_mount sockmount;
@@ -240,9 +234,6 @@ static int files_found; /* holds `fs_socket_lookup` gave and nobody let go */
 static void (*page_sibling)(void);
 static void (*fs_sibling)(void);
 static void (*release_sibling)(void);
-/* The sibling's call that holds the root's lock when a release first asks
- * for it, which runs before the release has it. */
-static void (*lock_sibling)(void);
 /* How many siblings ran, and whether the last one is parked in a wait: on
  * which queue, and how many wakes of that queue came since it parked. */
 static int ran, parked;
@@ -938,13 +929,15 @@ void fd_ofd_ref(struct open_file *ofd)
 }
 
 /** Drop a reference to a description. The last of a file's closes the file
- * system's description, which can sleep, and a row's sibling can run there. */
+ * system's description, which frees a file with no name and can sleep, and a
+ * row's sibling can run there. */
 void fd_ofd_unref(struct open_file *ofd)
 {
     if (!ofd || ofd->refcount == 0 || --ofd->refcount != 0) {
         return;
     }
     if (ofd->vnode) {
+        freed[(int *)ofd->vnode - nodes]++;
         run_sibling(&release_sibling);
     }
     kfree(ofd);
@@ -1023,82 +1016,17 @@ fd_entry_t *fd_get(fd_table_t *table, int fd)
     return e;
 }
 
-/** The current node of a model KRFFS regular file descriptor. */
-krffs_node_t *fd_root_node(const fd_entry_t *e)
-{
-    return e->type == FD_TYPE_FILE && e->node && e->ofd ? e->ofd->vnode : NULL;
-}
-
-/** The holders of the file `node` other than `except`, as `fd_node_holders`
- * counts them: the table's descriptors of it, and one for any in flight. */
-static int holders(const krffs_node_t *node, const fd_entry_t *except)
-{
-    int n = unix_inflight_holds(node) ? 1 : 0;
-    int i;
-
-    for (i = 0; i < shared.cap; i++) {
-        const fd_entry_t *e = &shared.chunks[0][i];
-
-        if (e != except && e->type == FD_TYPE_FILE && e->node == node) {
-            n++;
-        }
-    }
-    return n;
-}
-
-/** Whether `e` may be an orphan's last holder: a KRFFS file here. */
-int fd_orphanable(const fd_entry_t *e)
-{
-    return e->type == FD_TYPE_FILE && e->node;
-}
-
-/**
- * Take the root's lock for the release of `e`, as `fd_release_lock` does for
- * a descriptor of a KRFFS file, or NULL for any other. A request the caller
- * does not already hold first runs the sibling armed for it, the process
- * that holds the lock, whose call ends before the caller has it.
- */
-struct vfs_mount *fd_release_lock(const fd_entry_t *e)
-{
-    if (!fd_orphanable(e)) {
-        return NULL;
-    }
-    if (root_depth == 0) {
-        run_sibling(&lock_sibling);
-    }
-    root_depth++;
-    return &rootmount;
-}
-
-/** Give back the root's lock `fd_release_lock` took. */
-void vfs_ns_unlock(struct vfs_mount *mnt)
-{
-    check(mnt == &rootmount && root_depth > 0, "a release gives back the root's lock it took");
-    root_depth--;
-}
-
 /**
  * Release what a descriptor holds, as `fd_release_objects` does for the
- * kinds the rows make: a file is freed by the release of its last holder,
- * which counts the holders and frees it under the root's lock, a socket or
- * a pipe end is closed with its description's last descriptor, and the
- * descriptor's reference to its description goes. The caller clears the
- * slot without dropping the description again.
+ * kinds the rows make: a socket or a pipe end is closed with its
+ * description's last descriptor, and the descriptor's reference to its
+ * description goes. The caller clears the slot without dropping the
+ * description again.
  */
 void fd_release_backing(fd_entry_t *e)
 {
-    struct vfs_mount *locked;
-
     if (!e) {
         return;
-    }
-    locked = fd_release_lock(e);
-    if (e->type == FD_TYPE_FILE && e->node && holders(e->node, e) == 0) {
-        freed[e->node - nodes]++;
-        e->node = NULL;
-    }
-    if (locked) {
-        vfs_ns_unlock(locked);
     }
     if (e->ops && e->ops->close && e->ofd && e->ofd->refcount == 1) {
         e->ops->close(e);
@@ -1155,7 +1083,7 @@ static int same(const char *a, const char *b)
  * armed there runs, as another thread would while this one waits for the
  * disk. EADDRINUSE when the path has a file.
  */
-int32_t fs_socket_bind(const char *path, uint32_t mode, struct vfs_ref *ref, uint32_t *ino)
+int32_t fs_socket_bind(const char *path, uint32_t mode, struct vfs_ref *ref, uint64_t *id)
 {
     int i;
 
@@ -1177,14 +1105,14 @@ int32_t fs_socket_bind(const char *path, uint32_t mode, struct vfs_ref *ref, uin
     files_made++;
     ref->mnt = &sockmount;
     ref->node = &sockfiles[i];
-    *ino = 100u + (uint32_t)i;
+    *id = 100u + (uint32_t)i;
     return 0;
 }
 
 /** Find the socket file `path` and hold it in `ref`, after a sleep in which
  * the sibling armed there runs, as in `fs_socket_bind`. ENOENT when there is
  * none. */
-int32_t fs_socket_lookup(const char *path, struct vfs_ref *ref, uint32_t *ino)
+int32_t fs_socket_lookup(const char *path, struct vfs_ref *ref, uint64_t *id)
 {
     int i;
 
@@ -1194,7 +1122,7 @@ int32_t fs_socket_lookup(const char *path, struct vfs_ref *ref, uint32_t *ino)
             ref->mnt = &sockmount;
             ref->node = &sockfiles[i];
             files_found++;
-            *ino = 100u + (uint32_t)i;
+            *id = 100u + (uint32_t)i;
             return 0;
         }
     }
@@ -1307,8 +1235,8 @@ static int32_t do_close(int fd)
     return 0;
 }
 
-/** open(2) for reading and writing of the file `nodes[n]`, a KRFFS file
- * with no name whose description names its node: the descriptor. */
+/** open(2) for reading and writing of the file `nodes[n]`, which has no name:
+ * the descriptor. */
 static int open_orphan(int n)
 {
     int fd = fd_alloc(&shared);
@@ -1318,7 +1246,6 @@ static int open_orphan(int n)
         return fd;
     }
     e = &shared.chunks[0][fd];
-    e->node = &nodes[n];
     e->ofd->vnode = &nodes[n];
     e->flags = FD_FLAG_READ | FD_FLAG_WRITE;
     e->type = FD_TYPE_FILE;
@@ -1424,8 +1351,6 @@ static void setup(void)
     page_sibling = NULL;
     fs_sibling = NULL;
     release_sibling = NULL;
-    lock_sibling = NULL;
-    root_depth = 0;
     ran = 0;
     parked = 0;
     parked_on = NULL;
@@ -1546,8 +1471,8 @@ static void end_row(const char *name)
             break;
         }
     }
-    if (unix_count() || pipes || flights || reapers || live != 0 || i < SOCKFILES ||
-        files_found != 0 || root_depth != 0 || process_holds != 0) {
+    if (unix_count() || pipes || reapers || live != 0 || i < SOCKFILES || files_found != 0 ||
+        process_holds != 0) {
         dprintf(2, "unix-hosttest: fail: the %s row leaves something allocated\n", name);
         failures++;
     }
@@ -1736,7 +1661,7 @@ static void rights_row(void)
               "a sibling's close of the number a receive reserved finds nothing while the copy of "
               "the number sleeps")) {
         check(rc == 1 && word(AT(2, CMSG_HDR)) == 3 && fd_at(3)->type == FD_TYPE_FILE &&
-                  fd_at(3)->node == &nodes[0] && fd_at(3)->ofd == fd_at(2)->ofd,
+                  fd_at(3)->ofd->vnode == &nodes[0] && fd_at(3)->ofd == fd_at(2)->ofd,
               "a receive installs the descriptor once its number is copied");
     }
     end_row("rights");
@@ -1752,7 +1677,7 @@ static void rights_row(void)
     if (check(ran == 1 && sibling_rc[0] == -EBADF && sibling_rc[1] == 4,
               "a sibling can neither close nor take the number a receive reserved")) {
         check(rc == 1 && (recv_flags() & MSG_CTRUNC) && !fd_at(3)->ofd &&
-                  fd_at(4)->type == FD_TYPE_FILE && fd_at(4)->node == &nodes[1] &&
+                  fd_at(4)->type == FD_TYPE_FILE && fd_at(4)->ofd->vnode == &nodes[1] &&
                   fd_at(2)->ofd->refcount == 1,
               "a receive whose copy of the number fails frees the number and the descriptor in "
               "flight, and leaves the sibling's file");
@@ -1986,7 +1911,7 @@ static void transit_row(void)
     check(ran == 1 && sibling_rc[0] == 0 && seen[0] == 0,
           "a file is not freed by the close of its last descriptor while a receive installs its "
           "descriptor in flight");
-    check(rc == 1 && fd_at(3)->type == FD_TYPE_FILE && fd_at(3)->node == &nodes[0],
+    check(rc == 1 && fd_at(3)->type == FD_TYPE_FILE && fd_at(3)->ofd->vnode == &nodes[0],
           "transit: the receive installs the descriptor");
     do_close(3);
     check(freed[0] == 1, "transit: the close of the installed descriptor frees the file once");
@@ -2025,96 +1950,13 @@ static void transit_row(void)
     page_sibling = close_and_look;
     rc = recv_rights(1, AT(2, PAGE_SIZE - CMSG_HDR - 4u), CMSG_HDR + 8u);
     check(ran == 1 && sibling_rc[0] == 0 && seen[3] == 1,
-          "a descriptor a receive has installed is not counted in flight: its close frees the "
+          "a descriptor a receive has installed is not held in flight: its close frees the "
           "file while the receive installs the next");
-    check(rc == 1 && fd_at(3)->type == FD_TYPE_FILE && fd_at(3)->node == &nodes[0],
+    check(rc == 1 && fd_at(3)->type == FD_TYPE_FILE && fd_at(3)->ofd->vnode == &nodes[0],
           "transit: the receive installs the second descriptor");
     do_close(3);
     check(freed[0] == 1 && freed[3] == 1, "transit: each file is freed once");
     end_row("transit after installing");
-}
-
-/** Move the file `nodes[from]` to `nodes[to]`, as a write that grows a
- * KRFFS file can, and repoint what `vfs_repoint` repoints: the descriptors
- * in the table and their descriptions, and not the copies in flight. */
-static void move_file(int from, int to)
-{
-    int i;
-
-    for (i = 0; i < SLOTS; i++) {
-        fd_entry_t *e = &slots[i];
-
-        if (e->type == FD_TYPE_FILE && e->node == &nodes[from]) {
-            e->node = &nodes[to];
-        }
-        if (e->ofd && e->ofd->vnode == &nodes[from]) {
-            e->ofd->vnode = &nodes[to];
-        }
-    }
-}
-
-/**
- * A descriptor in flight while its file moves: the holder count must find
- * it by the node its description names, so that the close of the file's
- * last descriptor leaves the file; a receive must install it with that
- * node; and one that is never received must release that node when its
- * queue is dropped.
- */
-static void moved_row(void)
-{
-    int f;
-
-    setup();
-    check(pair(SOCK_STREAM) == 0, "moved: a stream pair");
-    f = open_orphan(0);
-    check(f == 2 && send_rights(0, &f, 1) == 1, "moved: a file's descriptor sent");
-    move_file(0, 1);
-    check(unix_inflight_holds(&nodes[1]) && !unix_inflight_holds(&nodes[0]),
-          "a descriptor in flight is counted by the node its file moved to");
-    check(do_close(2) == 0 && freed[0] == 0 && freed[1] == 0,
-          "moved: the file outlives the close of its last descriptor");
-    check(recv_rights(1, AT(2, 0), CMSG_HDR + 4u) == 1 && fd_at(2)->type == FD_TYPE_FILE &&
-              fd_at(2)->node == &nodes[1],
-          "a descriptor received after its file moved is installed with the node it moved to");
-    do_close(2);
-    check(freed[0] == 0 && freed[1] == 1, "moved: the close of the installed descriptor frees it");
-    end_row("moved and received");
-
-    setup();
-    check(pair(SOCK_STREAM) == 0, "moved: a stream pair");
-    f = open_orphan(0);
-    check(f == 2 && send_rights(0, &f, 1) == 1, "moved: a file's descriptor sent");
-    move_file(0, 1);
-    do_close(2);
-    do_close(1);
-    check(freed[0] == 0 && freed[1] == 1,
-          "a descriptor in flight never received releases the node its file moved to");
-    end_row("moved and dropped");
-}
-
-/**
- * A descriptor in flight on a queue that its socket's close drops, whose
- * file's last descriptor in a table a sibling closes while the drop's
- * request for the root's lock waits: the descriptor in flight must still be
- * where the holder count finds it then, so the sibling's close leaves the
- * file, and the drop's own close, under the lock, frees it once.
- */
-static void flight_lock_row(void)
-{
-    int f;
-
-    setup();
-    check(pair(SOCK_STREAM) == 0, "flight lock: a stream pair");
-    f = open_orphan(0);
-    check(f == 2 && send_rights(0, &f, 1) == 1, "flight lock: a file's descriptor sent");
-    reserved[0] = 2;
-    lock_sibling = close_and_look;
-    check(do_close(1) == 0, "flight lock: the close of the socket whose queue has the descriptor");
-    check(ran == 1 && sibling_rc[0] == 0 && seen[0] == 0,
-          "a descriptor in flight is counted until its drop has the root's lock: a close of the "
-          "file's last descriptor meanwhile leaves the file");
-    check(freed[0] == 1, "the drop of a descriptor in flight frees its file once");
-    end_row("flight lock");
 }
 
 /** The sibling's close of the socket asked for its peer, 0, and of the
@@ -2844,8 +2686,6 @@ int main(int argc, char **argv)
     send_row(SOCK_DGRAM, "a datagram send whose copy sleeps while the socket is shut down for "
                          "writing queues nothing and fails with EPIPE");
     transit_row();
-    moved_row();
-    flight_lock_row();
     peerpidfd_row();
     vector_row();
     vector_write_row();

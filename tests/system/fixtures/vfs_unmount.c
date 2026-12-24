@@ -102,6 +102,7 @@ struct vfs_mount {
     int goes;      /* a copy in another namespace that an unmount takes along */
     uint32_t seq, taken_by;
     struct vfs_mount *bind_of;
+    void *bind_pin;
 };
 struct vfs_ref {
     struct vfs_mount *mnt;
@@ -223,11 +224,6 @@ static int resolve_fd_path(const struct vfs_ref *start, const char *path, int fl
     ref->node = walk_node ? walk_node : records[3].root;
     return lookup_error;
 }
-/** The model's binds hold their roots by the type's hold alone. */
-static void bind_let_go(struct vfs_mount *m)
-{
-    (void)m;
-}
 /** The model keeps no descriptor copy. */
 static void fd_unkeep(struct fd_kept *kept)
 {
@@ -251,7 +247,7 @@ static int vfs_getattr(struct vfs_mount *m, void *node, struct vfs_stat *st)
     return 0;
 }
 /** `vfs_getattr`, which needs no big lock here. */
-static int getattr_any(struct vfs_mount *m, void *node, struct vfs_stat *st)
+static int vfs_getattr_any(struct vfs_mount *m, void *node, struct vfs_stat *st)
 {
     return vfs_getattr(m, node, st);
 }
@@ -283,7 +279,7 @@ static int vfs_root_take(struct vfs_ref *r)
 }
 /** The path of the caller's root, `root_path`; the path asks for no other
  * node, and the fixture aborts if it does. */
-static int node_path_checked(struct vfs_mount *m, void *node, char *out, uint32_t cap)
+static int vfs_node_path(struct vfs_mount *m, void *node, char *out, uint32_t cap)
 {
     (void)m;
     if (node != caller_fs.root_node || strlen(root_path) + 1 > cap)
@@ -323,29 +319,41 @@ static void bkl_enter(void)
 {
     abort();
 }
+/** Nothing gives it back (`bkl_enter`). */
+static void bkl_exit(void)
+{
+    abort();
+}
 /** The type of no mount needs the big lock. */
 static int mount_big(const struct vfs_type *t)
 {
     (void)t;
     return 0;
 }
-/** Give the big lock back where `big` says that it was taken. */
-static void node_unlock(int big)
+/** Every type here has pages of files. */
+static int type_in_memory(const struct vfs_type *t)
 {
-    if (big)
+    (void)t;
+    return 0;
+}
+/** No bind keeps its root's directory by a pin. */
+static void vfs_unpin(struct vfs_mount *m, void *token)
+{
+    (void)m;
+    if (token)
         abort();
 }
-/** No type here moves its nodes, as KRFFS does. */
-static int type_moves(const struct vfs_type *t)
+/** No unmount leaves a volume to be written after it. */
+static struct vfs_mount *volume_to_write(uint32_t nr)
 {
-    (void)t;
-    return 0;
+    (void)nr;
+    return NULL;
 }
-/** Every type here has pages of files. */
-static int type_unlocked(const struct vfs_type *t)
+/** Nothing writes such a volume (`volume_to_write`). */
+static int mount_write(struct vfs_mount *m)
 {
-    (void)t;
-    return 0;
+    (void)m;
+    abort();
 }
 /** Count the namespace lock taken. */
 static void vfs_ns_lock(struct vfs_mount *m)
@@ -420,11 +428,6 @@ static int bcache_drop(struct block_device *d)
     invalidates++;
     return dirty_left;
 }
-/** Count the claims given back. */
-static void devfs_release_claim(int claim)
-{
-    claims += claim;
-}
 /** Free the mount record `m`, which shows no other mount's file system from
  * then on. */
 static void mount_release(struct vfs_mount *m)
@@ -468,19 +471,19 @@ static void filemap_unmount(struct vfs_mount *m)
     fm_last = m;
 }
 
-/* The calls of `loop_unmounted`, and those out of place: each comes once the
- * mount has given up its claim and its device, and before it leaves its
- * slot. */
-static int loop_frees, loop_misplaced;
+/* The calls of `devfs_window_release`, and those out of place: each comes once
+ * the mount has given up its device, and before it leaves its slot. */
+static int window_frees, window_misplaced;
 
-/** Let a loop device set to clear itself go. */
-static void loop_unmounted(struct block_device *d)
+/** Count the window `d` given back with its claim `claim`. */
+static void devfs_window_release(struct block_device *d, int claim)
 {
     const struct vfs_mount *m = &records[d - disks];
 
-    if (m->state != VFS_UNMOUNTING || m->dev || claims == 0)
-        loop_misplaced++;
-    loop_frees++;
+    if (m->state != VFS_UNMOUNTING || m->dev)
+        window_misplaced++;
+    claims += claim;
+    window_frees++;
 }
 
 /** Whether the caller's mount namespace sees `m`. */
@@ -654,10 +657,9 @@ static int mount_still(const struct vfs_stamp *st, const struct vfs_mount *m)
 }
 
 /** No walk here is lost to a change. */
-static void walk_lost(int *lost, int *big)
+static void walk_lost(int *lost)
 {
     (void)lost;
-    (void)big;
     abort();
 }
 
@@ -772,7 +774,7 @@ static void setup(void)
     walk_node = NULL;
     fm_unmounts = fm_misplaced = 0;
     fm_last = NULL;
-    loop_frees = loop_misplaced = 0;
+    window_frees = window_misplaced = 0;
     begins = 0;
     flusher_comes = 0;
     op_stays = 0;
@@ -808,8 +810,8 @@ static void child_cases(void)
           "live child flushes without another ancestor lookup");
     check(fm_unmounts == 1 && fm_last == &records[4] && !fm_misplaced,
           "live child ends its files' pages once nothing holds it, before its sync");
-    check(loop_frees == 1 && !loop_misplaced,
-          "live child lets a loop device go once its device is free, before it leaves its slot");
+    check(window_frees == 1 && !window_misplaced,
+          "live child gives its window back once its device is free, before it leaves its slot");
     lookup_error = 0;
     check(vfs_do_umount("/mnt/a", 0) == 0 && records[0].refs == 0 && claims == 2 && syncs == 1 &&
               flushes == 1,

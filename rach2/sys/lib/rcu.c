@@ -494,13 +494,13 @@ static void gp_sleep_tick(wq_cond_fn due)
  * program that makes and removes files, one or two a call, which would
  * otherwise wake the thread for each, as Linux's `call_rcu` leaves the start
  * of a grace period to the tick (`rcu_sched_clock_irq`,
- * kernel/rcu/tree.c:2654); a callback of `call_rcu_hurry` ends the wait. No
- * step needs the big lock. Its own sleeps are its processor's quiescent states,
- * and so is the point just after it begins a grace period: the thread is in no
- * read section, and no other thread can be in one on its processor, since none
- * is switched out inside one. With one processor online, or the others idle,
- * the grace period then ends at once, as Linux's `rcu_blocking_is_gp` takes the
- * caller's own context for the grace period on one processor.
+ * kernel/rcu/tree.c:2654); a callback of `call_rcu_hurry` ends the wait. Its
+ * own sleeps are its processor's quiescent states, and so is the point just
+ * after it begins a grace period: the thread is in no read section, and no
+ * other thread can be in one on its processor, since none is switched out
+ * inside one. With one processor online, or the others idle, the grace period
+ * then ends at once, as Linux's `rcu_blocking_is_gp` takes the caller's own
+ * context for the grace period on one processor.
  */
 static void gp_main(void)
 {

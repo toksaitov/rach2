@@ -219,7 +219,7 @@ int proc_exit_cleanup(int32_t status)
         syscall_loop_drain();
     }
     kirq_restore(flags);
-    vfs_walk_keeps_end();
+    vfs_call_end();
     proc_fs_put(self);
     proc_vfork_release(self);
     self->exit_code = tg->exiting ? tg->exit_code : status;

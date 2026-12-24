@@ -14,21 +14,19 @@
  * are called in a read section of SRCU (mm/mmu_notifier.c), and
  * `mmn_unregister` waits until none does, after which its owner may free the
  * record. A caller of `mmn_unregister` therefore holds no lock that a callback
- * waits for. The calls are made without the big lock, and two threads may
- * call one range at once, so a driver keeps its records under a lock of its
- * own. A callback must not sleep or give way (`sched_give_way`), since a
- * thread that unregisters the range spins until it returns.
- * A change made under the regions' lock held to write, an unmap, a change
- * of protection, a move or a drop, calls before its entries change: a
- * driver that reads entries holds the regions' lock to read (`pin_user`,
- * KVM's fault, i915's userptr, `kvm_gpamap_new`), which keeps such a change
- * out from its notice to its last entry, and with it a range registered in
- * between. A fault that changes a page already present, a copy-on-write
- * break, holds that lock to read as the driver does, and so does a
- * truncation's cut in one case: such a change counts itself under way from
- * before the call to after the change (`mmn_change_begin`), and a driver that
- * reads an entry and maps what it found asks for the counts under the lock
- * its callback takes.
+ * waits for. Two threads may call one range at once, so a driver keeps its
+ * records under a lock of its own. A callback must not sleep or give way
+ * (`sched_give_way`), since a thread that unregisters the range spins until it
+ * returns. A change made under the regions' lock held to write, an unmap, a
+ * change of protection, a move or a drop, calls before its entries change: a
+ * driver that reads entries holds the regions' lock to read (`pin_user`, KVM's
+ * fault, i915's userptr, `kvm_gpamap_new`), which keeps such a change out from
+ * its notice to its last entry, and with it a range registered in between. A
+ * fault that changes a page already present, a copy-on-write break, holds that
+ * lock to read as the driver does, and so does a truncation's cut in one case:
+ * such a change counts itself under way from before the call to after the
+ * change (`mmn_change_begin`), and a driver that reads an entry and maps what
+ * it found asks for the counts under the lock its callback takes.
  */
 #ifndef _NOTIFY_H_
 #define _NOTIFY_H_

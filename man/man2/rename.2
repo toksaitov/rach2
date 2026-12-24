@@ -220,13 +220,9 @@ under
 to a name that no device has, within the directories that
 .Xr mkdir 2
 names.
-On the KRFFS boot root, replacing a different file that backs an attached
-loop device returns
-.Er EBUSY .
-This is a check on the destination, not the source: a file a loop device
-stands on may be renamed, since the device keeps it.
-On every other file system the replaced file loses its name and the loop
-device keeps it until the detach, as on Linux.
+A file that backs an attached loop device may be renamed and may be
+replaced: it then loses its name and the loop device keeps it until the
+detach, as on Linux.
 .Pp
 The i386 system call numbers are 38 for
 .Nm rename ,
@@ -277,8 +273,6 @@ mount point, either path is the root or has
 or
 .Pa \&..
 as its last component.
-On the KRFFS boot root, a different destination file backs an attached
-loop device.
 .It Er EFAULT
 A path cannot be read from user memory, or there is no current process.
 .It Er EFBIG
