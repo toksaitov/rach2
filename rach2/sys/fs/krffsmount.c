@@ -1188,7 +1188,8 @@ static int kv_create(struct vfs_mount *mnt, void *dir, const char *name, uint32_
 /**
  * A FIFO or a socket `name` in `dir`, made as `kv_create` makes a file, with
  * its type bits on the medium before its name. A device node has a number the
- * format has no field for, and answers -EPERM.
+ * format has no field for, and answers -EPERM, or -EROFS on a mount that takes
+ * no change.
  */
 static int kv_mknod(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode,
                     uint32_t rdev, void **node)
@@ -1199,7 +1200,7 @@ static int kv_mknod(struct vfs_mount *mnt, void *dir, const char *name, uint32_t
 
     (void)rdev;
     if (type != KRFFS_S_IFIFO && type != KRFFS_S_IFSOCK) {
-        return -EPERM;
+        return refuses_writes(vol_of(mnt), mnt) ? -EROFS : -EPERM;
     }
     rc = names_begin(mnt, d);
     return rc != 0 ? rc : names_end(mnt, make_node(d, name, type | (mode & 07777u), node));
