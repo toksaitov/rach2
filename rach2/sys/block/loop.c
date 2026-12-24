@@ -36,8 +36,8 @@
  * without it (`writes_unlocked`), and for a read unless it reads without it
  * (`reads_unlocked`).
  *
- * Attaching and detaching need no big lock either, but for a file of a type
- * that does. Each step of them that decides something is one hold of
+ * Attaching and detaching take that lock for the open and the close of such a
+ * file alone. Each step of them that decides something is one hold of
  * `loop_lock`, where Linux holds `lo_mutex` (loop.c:77) across them, and what
  * sleeps, the sync of a detach's buffers and the close of the file among it,
  * runs with no lock held: the close may end the last mount of another loop
