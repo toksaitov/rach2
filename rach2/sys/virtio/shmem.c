@@ -1102,6 +1102,8 @@ static int vs_dma_addr(struct virtio_dev *d, uintptr_t phys, uint64_t *addr)
     return 0;
 }
 
+static void vs_put(struct virtio_dev *d);
+
 #if VSHM_PAGES
 /** Count the map `vm` as made, live unless KVM has taken it back already. */
 static void map_made(struct virtio_map *vm)
@@ -1136,7 +1138,8 @@ static void map_ended(struct virtio_map *vm, int revoked)
 
 #if VSHM_PAGES
 /** KVM took a map's frames back: count it, then tell its owner, which
- * stops every use of them. Does not sleep. */
+ * stops every use of them. In the thread that made the change, maybe before
+ * the call that makes the map has returned; does not sleep. */
 static void vshm_map_revoked(void *owner)
 {
     struct virtio_map *vm = (struct virtio_map *)owner;
@@ -1144,14 +1147,16 @@ static void vshm_map_revoked(void *owner)
     map_ended(vm, 1);
     vm->revoke(vm->owner);
 }
+
 #endif
 
 /**
  * Hold the frames behind runs of the VM's physical pages: the VM is the one
  * whose KVM ioeventfd signals the doorbell the device rings for the queues,
  * so a transport without doorbells has none; its slots and its maker's
- * memory give the frames (`kvm_gpamap_new`). 0, -ENODEV without the VM, or
- * the map's error.
+ * memory give the frames (`kvm_gpamap_new`). The call holds the window, so that
+ * a detach leaves the doorbell until it has ended, and a reference to the VM.
+ * 0, -ENODEV without the VM or once a detach has begun, or the map's error.
  */
 static int vs_map_pages(struct virtio_dev *d, const struct virtio_run *runs, uint32_t n,
                         void (*revoke)(void *owner), void *owner, struct virtio_map **out)
@@ -1165,9 +1170,6 @@ static int vs_map_pages(struct virtio_dev *d, const struct virtio_run *runs, uin
     int rc;
 
     *out = NULL;
-    if (!vs->attached || !vs->bells || !vs->in[VGS_VEC_QUEUE].ev) {
-        return -ENODEV;
-    }
     g = (struct kvm_gpa_run *)kmalloc((size_t)n * sizeof(*g));
     vm = (struct virtio_map *)kzalloc(sizeof(*vm));
     rc = n == 0 ? -EINVAL : !g || !vm ? -ENOMEM : !window_enter(vs) ? -ENODEV : 0;
@@ -1184,13 +1186,12 @@ static int vs_map_pages(struct virtio_dev *d, const struct virtio_run *runs, uin
     vm->vs = vs;
     vm->revoke = revoke;
     vm->owner = owner;
-    bkl_enter();
-    do {
-        kvm = vs->bells && vs->in[VGS_VEC_QUEUE].ev ? kvm_vm_by_eventfd(vs->in[VGS_VEC_QUEUE].ev)
-                                                    : NULL;
-        rc = kvm ? kvm_gpamap_new(kvm, g, n, vshm_map_revoked, vm, &vm->m) : -ENODEV;
-    } while (rc == -EAGAIN);
-    bkl_exit();
+    kvm =
+        vs->bells && vs->in[VGS_VEC_QUEUE].ev ? kvm_vm_by_eventfd(vs->in[VGS_VEC_QUEUE].ev) : NULL;
+    rc = kvm ? kvm_gpamap_new(kvm, g, n, vshm_map_revoked, vm, &vm->m) : -ENODEV;
+    if (kvm) {
+        kvm_vm_put(kvm);
+    }
     if (rc == 0) {
         map_made(vm);
         ref_get(&vs->refs);
@@ -1198,12 +1199,8 @@ static int vs_map_pages(struct virtio_dev *d, const struct virtio_run *runs, uin
     }
     window_exit(vs);
     kfree(g);
-    if (kvm) {
-        kvm_vm_put(kvm);
-    }
     if (rc != 0) {
         kfree(vm);
-        return rc;
     }
     return rc;
 #else
@@ -1229,17 +1226,13 @@ static uintptr_t vs_map_frame(struct virtio_map *vm, uint64_t i)
 #endif
 }
 
-static void vs_put(struct virtio_dev *d);
-
-/** Let go of a map and its hold on the record. KVM's part is under the big
- * lock, under which it revokes a map. */
+/** Let go of a map and its hold on the record, once a revoke of it that runs
+ * has returned. */
 static void vs_map_free(struct virtio_map *vm)
 {
     map_ended(vm, 0);
 #if VSHM_PAGES
-    bkl_enter();
     kvm_gpamap_free(vm->m);
-    bkl_exit();
 #endif
     vs_put(&vm->vs->vdev);
     kfree(vm);
