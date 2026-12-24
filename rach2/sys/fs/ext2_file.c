@@ -669,16 +669,11 @@ int ext2_setattr(struct vfs_mount *mnt, void *node, int what, const struct vfs_s
     return rc != 0 ? rc : acl;
 }
 
-/** The largest size a file with the map of `n` may have: what the block
- * pointers reach, or for a tree of extents 2^32 - 1 blocks, and as many as the
- * 32-bit `i_blocks` counts, as Linux's `ext4_max_size` has it for a volume
- * without the feature `huge_file`. */
+/** The largest size a file with the map of `n` may have, by its pointers
+ * (`ext2_file_limit`) or by its tree (`ext4_extent_limit`). */
 uint64_t ext2_size_limit(const struct ext2_mount *em, const struct ext2_node *n)
 {
-    if (!ext4_has_tree(em, n)) {
-        return em->file_limit;
-    }
-    return (uint64_t)(0xFFFFFFFFu >> (em->block_shift - 9)) << em->block_shift;
+    return ext4_has_tree(em, n) ? ext4_extent_limit(em) : em->file_limit;
 }
 
 /**

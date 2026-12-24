@@ -36,6 +36,11 @@ struct ext4_extent_cache {
  * not say so on a volume without the feature, whose files have pointers. */
 int ext4_has_tree(const struct ext2_mount *em, const struct ext2_node *n);
 
+/** The largest size of a file with a tree: 2^32 - 1 blocks, and without the
+ * feature `huge_file` as many as the 32 bits of `i_blocks` count, as Linux's
+ * `ext4_max_size` has it. */
+uint64_t ext4_extent_limit(const struct ext2_mount *em);
+
 /** Give the new inode `n`, which has no block, an empty tree and the flag that
  * says so, before its first store: a regular file, a directory or a symbolic
  * link too long for the inode, on a volume with the feature `extent`. */

@@ -1128,23 +1128,24 @@ int ext2_sb_note(struct ext2_mount *em)
 
 /**
  * The largest regular file a volume with `1 << block_shift`-byte blocks
- * can hold, Linux's `s_maxbytes` for ext2 (`ext2_max_size`,
+ * can hold by its pointers, Linux's `s_maxbytes` for ext2 (`ext2_max_size`,
  * fs/ext2/super.c:730): the direct, single, double and triple pointers'
  * reach, unless a dense file that large, its pointer blocks counted, would
- * pass the 32-bit `i_blocks` count of 512-byte units; then the most data
+ * pass the 32-bit `i_blocks` count of 512-byte units, which is no bound where
+ * it is `huge`, by the feature `huge_file`; then the most data
  * blocks that, with the pointer blocks they need, fit that count. Linux's
  * cap at MAX_LFS_FILESIZE never binds for blocks of 4 KiB or less, whose
  * limit is under 2 TiB. The divisions are of 32-bit values, which the kernel
  * makes without libgcc.
  */
-uint64_t ext2_file_limit(uint32_t block_shift)
+uint64_t ext2_file_limit(uint32_t block_shift, int huge)
 {
     uint32_t ppb = (uint32_t)1 << (block_shift - 2);
     uint32_t upper = 0xFFFFFFFFu >> (block_shift - 9);
     uint32_t meta = 1 + (1 + ppb) + (1 + ppb + ppb * ppb);
     uint64_t res = EXT2_NDIR + (uint64_t)ppb + (uint64_t)ppb * ppb + (uint64_t)ppb * ppb * ppb;
 
-    if (res + meta > upper) {
+    if (!huge && res + meta > upper) {
         res = upper;
         upper -= EXT2_NDIR + ppb;
         meta = 1;
@@ -1241,7 +1242,7 @@ static int geometry_take(struct ext2_mount *em, const uint8_t *sb)
     }
     em->block_size = 1024u << log_size;
     em->block_shift = 10 + log_size;
-    em->file_limit = ext2_file_limit(em->block_shift);
+    em->file_limit = ext2_file_limit(em->block_shift, (em->ro_compat & EXT2_RO_HUGE_FILE) != 0);
     em->reserved_gdt = 0;
     em->inodes = ext2_le32(sb + 0);
     em->blocks = ext2_le32(sb + 4);
@@ -1686,7 +1687,7 @@ static int ext2_mount_on(struct ext2_mount *em, struct vfs_mount *mnt, block_dev
     if (rc != 0) {
         return rc;
     }
-    mnt->max_bytes = em->file_limit;
+    mnt->max_bytes = em->incompat & EXT4_INCOMPAT_EXTENTS ? ext4_extent_limit(em) : em->file_limit;
     em->alloc_hint = em->first_data;
     root = ext2_node_for(em, EXT2_ROOT_INO, &rc);
     if (!root) {

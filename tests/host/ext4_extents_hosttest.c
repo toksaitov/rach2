@@ -1056,6 +1056,8 @@ static void volume_mount(void)
     em->mode = EXT2_MODE_RW;
     mnt.flags &= ~VFS_MS_RDONLY;
     em->incompat = incompat;
+    em->ro_compat |= ro & EXT2_RO_HUGE_FILE;
+    em->file_limit = ext2_file_limit(em->block_shift, (ro & EXT2_RO_HUGE_FILE) != 0);
     em->csum.on = ref_sums || (ro & SUMS) != 0;
     em->csum.seed = slow_crc(~0u, disk + SB + 104, 16);
     em->journal = &journal;
@@ -1803,7 +1805,8 @@ static void random_volume(uint32_t bs, int mib, uint32_t steps, uint32_t reach, 
     }
     unmap_call(n, 0, ~0u);
     table_judge(n, "all released");
-    check(n->blocks == 0 && n->block[1] >> 16 == 0, "an empty file has %u sectors", n->blocks);
+    check(n->blocks == 0 && n->block[1] >> 16 == 0, "an empty file has %lu sectors",
+          (unsigned long)n->blocks);
     printf("%u bytes, %d MiB: %u changes, %u levels, %u blocks at most, %u times full\n", bs, mib,
            steps, deep, most, full);
     ext2_node_unlock(n);
@@ -2870,6 +2873,158 @@ static void bytes_rows(void)
     }
 }
 
+/* ---- the largest files ---- */
+
+/** The end of the longest file of `most` bytes, on a volume of `bs`-byte blocks
+ * with the features `features`: its last bytes are written and read, and
+ * nothing is had past them. A file with `pointers` has no tree. */
+static void wide_end(uint32_t bs, const char *features, int pointers, uint64_t most)
+{
+    static uint8_t some[8192];
+    struct ext2_node *n = file_begin(bs, features, 16);
+    const char *what = pointers ? "the last pointer" : "the last extent";
+    int rc;
+
+    if (pointers) {
+        n->flags &= ~(uint32_t)TREE_FLAG;
+        memset(n->block, 0, sizeof(n->block));
+    }
+    ext2_node_unlock(n);
+    check(ext2_truncate(&mnt, n, 0, 1) == 0, "the cut to nothing");
+    memset(some, 7, sizeof(some));
+    check(ext2_size_limit(em, n) == most, "%s of %u%s: a limit of %lu", what, bs, features,
+          (unsigned long)ext2_size_limit(em, n));
+    rc = ext2_write(&mnt, n, some, bs, most - bs / 2);
+    check(rc == (int)(bs / 2) && n->size == most, "%s: a write over the end: %d", what, rc);
+    check(ext2_write(&mnt, n, some, bs, most) == -EFBIG, "%s: a write past it", what);
+    check(ext2_truncate(&mnt, n, most + 1, 1) == -EFBIG, "%s: a size past it", what);
+    rc = ext2_read(&mnt, n, some, bs + 1, most - bs);
+    check(rc == (int)bs && some[0] == 0 && some[bs / 2 - 1] == 0 && some[bs / 2] == 7 &&
+              some[bs - 1] == 7,
+          "%s: a read of it: %d", what, rc);
+    if (!pointers) {
+        check(ext2_fallocate(&mnt, n, KEEP, most, bs) == -EFBIG, "blocks past the limit");
+        check(ext2_fallocate(&mnt, n, INSERT, 0, bs) == -EFBIG, "a file moved past the limit");
+        check(ext2_fallocate(&mnt, n, 0, most - 3 * bs, 3 * bs) == 0 && extents(n) == 2,
+              "blocks up to the limit: %u extents", extents(n));
+        check(ext2_fallocate(&mnt, n, COLLAPSE, 0, bs) == 0 && n->size == most - bs &&
+                  ext2_read(&mnt, n, some, bs, most - 2 * bs) == (int)bs && some[bs - 1] == 7,
+              "the end moved down");
+    }
+    ext2_node_lock(n);
+    file_end(n, what);
+}
+
+/** Give the file `n` on the volume the count of blocks `low` and `high`, in
+ * blocks of the volume with `whole`, and hold it again after a new mount. */
+static struct ext2_node *count_set(struct ext2_node *n, uint32_t low, uint32_t high, int whole)
+{
+    uint8_t *slot = v_inode(n->ino);
+
+    volume_sync();
+    wr32(slot + 28, low);
+    wr16(slot + 116, high);
+    wr32(slot + 32, (rd32(slot + 32) & ~EXT2_HUGE_FILE_FL) | (whole ? EXT2_HUGE_FILE_FL : 0));
+    return file_again(n);
+}
+
+/** The count of a file's blocks past 32 bits, in both of its units, and the 16
+ * bits and the flag that say nothing of it on a volume without `huge_file`. */
+static void wide_count(int huge, int whole)
+{
+    struct ext2_node *n = file_begin(1024, huge ? ",huge_file" : "", 16);
+    uint8_t *slot = v_inode(n->ino);
+    uint64_t want = ((uint64_t)(huge ? 3 : 0) << 32 | 0xFFFFFFF0u) << (huge && whole);
+    struct vfs_stat st;
+
+    ext2_node_unlock(n);
+    check(ext2_truncate(&mnt, n, 0, 1) == 0, "the cut to nothing");
+    ext2_node_lock(n);
+    n = count_set(n, 0xFFFFFFF0u, 3, whole);
+    ext2_node_unlock(n);
+    check(n->blocks == want, "%d%d: read as %lu sectors", huge, whole, (unsigned long)n->blocks);
+    check(ext2_fallocate(&mnt, n, 0, 0, 4 * 1024) == 0 && n->blocks == want + 8,
+          "%d%d: four blocks more: %lu sectors", huge, whole, (unsigned long)n->blocks);
+    check(ext2_getattr(&mnt, n, &st) == 0 && st.blocks == want + 8, "%d%d: a stat of %lu", huge,
+          whole, (unsigned long)st.blocks);
+    volume_sync();
+    want += 8;
+    want >>= huge && whole;
+    check(rd32(slot + 28) == (uint32_t)want && rd16(slot + 116) == 3, "%d%d: stored as %u and %u",
+          huge, whole, rd32(slot + 28), rd16(slot + 116));
+
+    /* Past 2^32 in the file's own unit. */
+    check(!huge || (ext2_fallocate(&mnt, n, 0, 0, 40 * 1024) == 0), "%d%d: more", huge, whole);
+    volume_sync();
+    want += huge ? 36 << !whole : 0;
+    check(rd32(slot + 28) == (uint32_t)want && rd16(slot + 116) == (huge ? 4 : 3),
+          "%d%d: stored past 32 bits as %u and %u", huge, whole, rd32(slot + 28), rd16(slot + 116));
+    ext2_node_lock(n);
+    n = count_set(n, huge ? 80 : 8, 0, 0);
+    file_end(n, "a wide count");
+}
+
+/** A file whose count of blocks has room for one more gets one, by either map,
+ * and the next is -EFBIG, with nothing taken. Not `logged` is a volume without
+ * a journal, whose writes go through the batch, in blocks of 4 KiB alone. */
+static void wide_full(uint32_t bs, int pointers, int logged)
+{
+    static uint8_t some[4096];
+    struct ext2_node *n = file_begin(bs, "", 16);
+    uint32_t each = bs / 512, full = 0xFFFFFFFFu - (each - 1), at;
+    struct ext2_run run;
+    uint64_t left;
+    int rc;
+
+    if (pointers) {
+        n->flags &= ~(uint32_t)TREE_FLAG;
+        memset(n->block, 0, sizeof(n->block));
+    }
+    ext2_node_unlock(n);
+    check(ext2_truncate(&mnt, n, 0, 1) == 0, "the cut to nothing");
+    ext2_node_lock(n);
+    n = count_set(n, full - each, 0, 0);
+    ext2_node_unlock(n);
+    em->journal = logged ? &journal : 0;
+    rc = ext2_write(&mnt, n, some, bs, 0);
+    check(rc == (int)bs && n->blocks == full, "%d%d: the last block counted: %d, %lu sectors",
+          pointers, logged, rc, (unsigned long)n->blocks);
+    left = ext2_free_blocks(em);
+    for (at = 1; at < 8; at += 3) {
+        rc = ext2_write(&mnt, n, some, bs, (uint64_t)at * bs);
+        check(rc == -EFBIG && n->blocks == full && ext2_free_blocks(em) == left,
+              "%d%d: block %u, past the count: %d, %lu sectors", pointers, logged, at, rc,
+              (unsigned long)n->blocks);
+    }
+    check(logged || ext2_writeback_drain(em) == 0, "the batch written");
+    ext2_node_lock(n);
+    check(logged || ext2_map(em, n, 5, 1, EXT2_MAP_TAKE, &run) == -EFBIG, "a block without one");
+    ext2_node_unlock(n);
+    em->journal = &journal;
+    ext2_node_lock(n);
+    n = count_set(n, each, 0, 0);
+    file_end(n, "a full count");
+}
+
+/** The largest files and the largest counts of blocks. */
+static void wide_rows(void)
+{
+    wide_end(1024, "", 0, 0x7FFFFFFFull << 10);
+    wide_end(1024, ",huge_file", 0, 0xFFFFFFFFull << 10);
+    wide_end(4096, "", 0, 0x1FFFFFFFull << 12);
+    wide_end(4096, ",huge_file", 0, 0xFFFFFFFFull << 12);
+    wide_end(1024, ",huge_file", 1, 17247252480ull);
+    wide_end(4096, "", 1, 2196873666560ull);
+    wide_end(4096, ",huge_file", 1, 4402345721856ull);
+    wide_count(0, 0);
+    wide_count(0, 1);
+    wide_count(1, 0);
+    wide_count(1, 1);
+    wide_full(1024, 0, 1);
+    wide_full(1024, 1, 1);
+    wide_full(4096, 1, 0);
+}
+
 int main(int argc, char **argv)
 {
     static const struct {
@@ -2879,7 +3034,8 @@ int main(int argc, char **argv)
         {"read", read_rows},         {"checks", checks_rows}, {"kinds", kinds_rows},
         {"random", random_rows},     {"joins", joins_rows},   {"deep", deep_rows},
         {"failures", failures_rows}, {"stops", stops_rows},   {"directory", directory_rows},
-        {"bytes", bytes_rows},       {"moves", moves_rows},   {"ranges", ranges_rows}};
+        {"bytes", bytes_rows},       {"moves", moves_rows},   {"ranges", ranges_rows},
+        {"wide", wide_rows}};
     char flag[32];
     unsigned i;
 

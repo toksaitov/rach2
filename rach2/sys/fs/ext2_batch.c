@@ -557,7 +557,8 @@ static int writeback_plan(struct ext2_mount *em, struct ext2_node *n, uint64_t o
             return rc;
         }
     }
-    return writeback_plan_map(em, n, (uint32_t)(offset >> 12), plan);
+    rc = writeback_plan_map(em, n, (uint32_t)(offset >> 12), plan);
+    return rc == 0 && (uint32_t)plan->allocs > ext2_node_blocks_room(em, n) ? -EFBIG : rc;
 }
 
 /** The batch's image of the plan's data block, a block of inode `owner`:
@@ -674,7 +675,7 @@ static void writeback_commit(struct ext2_mount *em, struct ext2_node *n, uint64_
         plan->feature->dirty = 1;
     }
     n->block[plan->root_slot] = plan->root;
-    n->blocks += (uint32_t)plan->allocs * 8;
+    ext2_node_blocks_batch(n, n->blocks + (uint32_t)plan->allocs * 8);
     plan->data->dirty = 1;
     if (offset + len > n->size) {
         ext2_node_size_batch(n, offset + len);
