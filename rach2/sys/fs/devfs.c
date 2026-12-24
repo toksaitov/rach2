@@ -1236,10 +1236,10 @@ static int32_t loopctl_write(fd_entry_t *entry, const char __user *buffer, uint3
     return rc < 0 ? (int32_t)rc : (int32_t)count;
 }
 
-/* A disk's window and a loop device's node need no big lock: their transfers
- * hold their description, which has the offset, the block layer has locks of
- * its own, and what a node says and who holds it is under the lock of the
- * disks' table or of the loop devices. */
+/* A disk's window, a loop device's node and the loop devices' control need no
+ * big lock: a transfer holds its description, which has the offset, the block
+ * layer has locks of its own, and what a node says and who holds it is under
+ * the lock of the disks' table or of the loop devices. */
 #define DISK_FREE                                                             \
     (FILE_OPS_UNLOCKED | FILE_OPS_READS_UNLOCKED | FILE_OPS_WRITES_UNLOCKED | \
      FILE_OPS_POLL_UNLOCKED | FILE_OPS_ENDS_UNLOCKED)
@@ -1290,7 +1290,7 @@ static int32_t loopctl_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
 }
 
 static const struct file_ops loopctl_ops = {dev_eof_read, loopctl_write, dev_poll, loopctl_ioctl,
-                                            NULL,         NULL,          NULL,     0};
+                                            NULL,         NULL,          NULL,     DISK_FREE};
 
 /* /dev/mem's size: the physical addresses 32 bits reach; and the first
  * megabyte, which it reaches whoever owns it, firmware's tables among it. */
@@ -2763,7 +2763,7 @@ int devfs_opens_unlocked(const char *name)
     if (dev) {
         return !dev->ops || dev->ops == &null_ops || dev->ops == &zero_ops ||
                dev->ops == &full_ops || dev->ops == &rand_ops || dev->ops == &evdev_ops ||
-               dev->ops == &loop_ops || raw_window_of(dev);
+               dev->ops == &loop_ops || dev->ops == &loopctl_ops || raw_window_of(dev);
     }
     if (!dev_find(name, &f)) {
         return 0;
