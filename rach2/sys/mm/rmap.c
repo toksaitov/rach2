@@ -181,6 +181,9 @@ void rmap_init(size_t frames)
     for (i = 0; i < RMAP_LOCKS; i++) {
         spin_lock_init(&_locks[i].lock, "rmap_chain_lock");
     }
+    for (i = 0; i < NR_CPUS; i++) {
+        spin_lock_init(&_caches[i].lock, "rmap_cache");
+    }
     _blocks = blocks;
     _block_most = (uint32_t)most;
     _place_low = 0;
