@@ -16,7 +16,8 @@
 # 256 the lock under which ACPI's queue is looked at, 512 the one under which a
 # semaphore's waiters are woken, 1024 the windows', 2048 the wait for the
 # virtio line's handler, 4096 the swap lock over the writer's progress, 8192
-# the one step in which kswapd counts a failure.
+# the one step in which kswapd counts a failure, 16384 the lock of a DRM file's
+# table of handles.
 import sys
 
 t = sys.argv[1] + '/rach2/sys/'
@@ -49,6 +50,7 @@ s = open(t + 'proc/process.h').read()
 i = s.rindex('#endif')
 open(t + 'proc/process.h', 'w').write(s[:i] + '''extern volatile unsigned int race_off, race_saw;
 void race_spot(int spot);
+int race_armed(int spot);
 void race_rest(int spot);
 void race_free(const void *p);
 int race_used(const void *p);
@@ -112,6 +114,11 @@ static void race_hold(int spot, int rest)
 void race_spot(int spot)
 {
     race_hold(spot, 0);
+}
+
+int race_armed(int spot)
+{
+    return race_slot[0].at == spot;
 }
 
 void race_rest(int spot)
@@ -479,9 +486,45 @@ within('mm/pressure.c', '\nstatic void kswapd_main(void)\n', [('            (voi
 
 after('mm/pressure.c', 'static volatile uint32_t kswapd_failures;\n', 'long race_failures(void);\nlong race_failures(void)\n{\n    return (long)kswapd_failures;\n}\n')
 
+# 17: a handle found by its close and still in the table; 18: a buffer found by
+# its handle and not yet counted
+for start, what, use, undo in (
+        ('static struct drm_handle *handle_take(struct drm_handles *t, uint32_t id, int reserved)', '17', '''        if (h && handle_at(t, id) != h) {
+            race_saw++;
+            h = NULL;
+        }
+''', '    if (h && (h->object == NULL) != (reserved != 0)) {\n'),
+        ('struct drm_gem_object *drm_gem_object_lookup(struct drm_file *file, uint32_t handle)', '18', '''        if (obj && race_used(obj)) {
+            obj = NULL;
+        }
+''', '    drm_gem_object_get(obj);\n')):
+    lock = 't->lock' if what == '17' else 'file->objects.lock'
+    seen = 'h ? h->object : NULL' if what == '17' else 'obj'
+    within('drm/drm_gem.c', '\n' + start + '\n', [(undo, '''    if (race_off & 16384u) {
+        spin_unlock_irqrestore(&%s, flags);
+        race_buffer(%s, %s);
+        flags = spin_lock_irqsave(&%s);
+%s    } else {
+        race_buffer(%s, %s);
+    }
+''' % (lock, what, seen, lock, use, what, seen) + undo)])
+within('drm/drm_gem.c', '\nvoid drm_gem_object_put(struct drm_gem_object *obj)\n', [('    dev = obj->dev;\n', '    dev = obj->dev;\n    if (obj == race_watched) {\n        race_free(obj);\n    }\n')])
+# Only the buffer of the hold counts as freed, since other rows close cards too.
+after('drm/drm_gem.c', '#include "drm.h"\n', '''
+static const void *volatile race_watched;
+
+static void race_buffer(int spot, const void *obj)
+{
+    if (race_armed(spot)) {
+        race_watched = obj;
+    }
+    race_spot(spot);
+}
+''')
+
 # each file that holds knows the names
 for f in ('proc/controllers/memory.c', 'proc/cgroup/cgroup.c', 'mm/psi.c', 'fs/vfs.c', 'mm/filemap.c', 'arch/x86/ps2mouse.c',
-          'drm/i915/i915_pci.c', 'acpi/osl.c', 'virtio/virtio_pci.c', 'mm/swap.c', 'mm/pressure.c'):
+          'drm/i915/i915_pci.c', 'drm/drm_gem.c', 'acpi/osl.c', 'virtio/virtio_pci.c', 'mm/swap.c', 'mm/pressure.c'):
     s = open(t + f).read()
     if '/process.h"' not in s and '"process.h"' not in s:
         i = s.index('#include')

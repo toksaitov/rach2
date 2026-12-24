@@ -2,7 +2,7 @@
 # gpu.sh KERNEL NAME: the Intel driver on its fake chip, QEMU's edu device, in
 # a desktop-check guest under KERNEL: its three probes, whose hangs the
 # driver's thread ki915 finds and resets, two of them at once, and the holds of
-# the big lock by that thread; into $W/i/NAME. PROBES has the built probes.
+# the big lock by that thread and by GEM_CLOSE; into $W/i/NAME. PROBES has the built probes.
 W=${W:-/tmp/kernel-threads}
 T=${TREE:?}
 d=$W/i/$2
@@ -21,6 +21,6 @@ r ssh "mount -t debugfs none /sys/kernel/debug 2> /dev/null; ls /dev/dri
 echo 0 > /sys/kernel/debug/bkl/calls
 /i915gemprobe 2>&1 | tail -2; /i915execprobe 2>&1 | tail -2; /i915resetprobe 2>&1 | tail -3
 /i915execprobe > /tmp/a 2>&1 & /i915gemprobe > /tmp/b 2>&1; wait; tail -qn 1 /tmp/a /tmp/b
-grep ' ki915' /sys/kernel/debug/bkl/calls; ps -eo pid,comm,time | grep ki915
+grep ' ki915\|0x40086409' /sys/kernel/debug/bkl/calls; ps -eo pid,comm,time | grep ki915
 dmesg | grep -i 'i915\|lockdep\|inversion\|panic' | tail -${LINES_KEPT:-14}" < /dev/null | tr -d '\r' > "$d/all"
 cat "$d/all"

@@ -28,7 +28,8 @@
 
 enum {
     LIVE = 1, PRESSURE = 2, MOUNT = 4, PAGES = 8, WATCHDOG = 16, MOUSE = 32, LEAVE = 64, RESET = 128,
-    QUEUE = 256, SEMAPHORE = 512, WINDOWS = 1024, LINE = 2048, PROGRESS = 4096, FAILURES = 8192
+    QUEUE = 256, SEMAPHORE = 512, WINDOWS = 1024, LINE = 2048, PROGRESS = 4096, FAILURES = 8192,
+    TABLE = 16384
 };
 
 #define GROUP "/sys/fs/cgroup/r"
@@ -504,6 +505,60 @@ static void leave(int off)
     }
 }
 
+/* ---- a buffer's handle beside its close ---- */
+
+static int gem_fd;
+static uint32_t gem_handle;
+
+static void gem_close(void)
+{
+    struct { uint32_t handle, pad; } c = {gem_handle, 0};
+
+    if (ioctl(gem_fd, _IOW('d', 9, c), &c) == 0) {
+        shared[2]++;
+    }
+}
+
+static void gem_busy(void)
+{
+    struct { uint32_t handle, busy; } b = {gem_handle, 0};
+
+    shared[3] = ioctl(gem_fd, _IOWR('d', 0x57, b), &b) == 0 ? 1 : 2;
+}
+
+/* One process closes a handle, or for `look` asks whether its buffer is busy, and
+ * a second closes it meanwhile: one close must succeed, and the first must not
+ * go on with what the second freed. */
+static void handle(int off, int look)
+{
+    struct create c = {4096, 0, 0};
+    int met, early;
+    pid_t p, q;
+
+    gem_fd = card();
+    if (ioctl(gem_fd, _IOWR('d', 0x5b, c), &c) != 0) {
+        printf("races: create: %s\n", strerror(errno));
+    }
+    gem_handle = c.handle;
+    begin(off);
+    arm(0, look ? 18 : 17, 1, 0);
+    p = child(look ? gem_busy : gem_close);
+    met = holds(0, 1000);
+    q = child(gem_close);
+    early = freed(1, 200);
+    met = met && let_go(0);
+    waitpid(p, NULL, 0);
+    waitpid(q, NULL, 0);
+    if (look) {
+        verdict("a buffer looked up as its handle closes", off, met, early, ctl(5, 0, 0, 0) != 0 || shared[2] != 1 || shared[3] != 1,
+                ctl(5, 0, 0, 0) != 0 ? "freed before it was counted" : "counted first, and freed after its use");
+    } else {
+        verdict("one handle closed twice at once", off, met, early, ctl(5, 0, 0, 0) != 0 || shared[2] != 1,
+                ctl(5, 0, 0, 0) != 0 ? "both closes took it" : "one close took it, the other found none");
+    }
+    close(gem_fd);
+}
+
 static void wedge(void)
 {
     char path[64];
@@ -853,6 +908,12 @@ int main(void)
         }
         for (again = !*only || strchr(only, 'n') ? 6 : 0; again > 0;) {
             failures(on ? 0 : FAILURES);
+        }
+        for (again = !*only || strchr(only, 'o') ? 6 : 0; again > 0;) {
+            handle(on ? 0 : TABLE, 0);
+        }
+        for (again = !*only || strchr(only, 'p') ? 6 : 0; again > 0;) {
+            handle(on ? 0 : TABLE, 1);
         }
     }
     printf("races: %d rows, %d not met, %d wrong with the protections, %d without\n", rows, unmet, wrong[0],
