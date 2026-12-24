@@ -641,6 +641,24 @@ int vfs_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg)
     return arg->op == VFS_XATTR_LIST ? 0 : -EOPNOTSUPP;
 }
 
+/** No session has given a file to another volume. */
+int vfs_removal_waits(struct vfs_mount *mnt, void *dir, void *node, const char *name)
+{
+    (void)mnt;
+    (void)dir;
+    (void)node;
+    (void)name;
+    return 0;
+}
+
+/** Fail the row: no removal here waits for another volume. */
+int vfs_given_write(const struct vfs_mount *mnt)
+{
+    (void)mnt;
+    check(0, "no removal waits for another volume");
+    return 0;
+}
+
 /** No core file is there before the dump makes one: -ENOENT. */
 int vfs_unlink_name(struct vfs_mount *mnt, void *dir, const char *name, int missing)
 {

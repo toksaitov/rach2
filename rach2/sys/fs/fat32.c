@@ -3739,6 +3739,8 @@ static const struct vfs_ops vfat_ops = {
     0,                /* hold_unless_gone */
     fat_dir_removed,
     0, /* lookup_name */
+    0, /* give */
+    0, /* removal_takes */
 };
 
 const struct vfs_type vfs_vfat_type = {"vfat", fat_mount, &vfat_ops,         0, 0, 0, 0, 0,

@@ -22000,8 +22000,53 @@ static int32_t unlink_root_name(const struct vfs_ref *parent, const char *leaf, 
     return vfs_unlink_name(parent->mnt, parent->node, leaf, 0);
 }
 
+/* What `unlink_locked` says of a removal that is to wait for files given to
+ * another volume (`vfs_removal_waits`). */
+#define UNLINK_WAITS 1
+
+/** Remove the name `leaf` of `parent`, on a type with the common rules, under
+ * the locks of the directory and the file: 0, a negative errno, CALL_AGAIN,
+ * or, with `ask` and nothing changed, UNLINK_WAITS. */
+static int32_t unlink_locked(const struct vfs_ref *parent, const char *leaf, int end,
+                             const struct vfs_stamp *st, int ask)
+{
+    struct vfs_ref victim;
+    int32_t rc;
+    int missing;
+
+    vfs_name_lock_changes(parent->mnt);
+    vfs_node_lock(parent);
+    rc = vfs_child_lock(parent, leaf, &victim);
+    missing = rc == -ENOENT;
+    if (rc == 0 || missing) {
+        rc = dir_recheck(parent, leaf, RECHECK_WRITE | RECHECK_MOUNT, st);
+    }
+    if (rc == 0 && end == PATH_END_SLASH) {
+        rc = leaf_dir_check(parent, leaf);
+        rc = rc == 0 ? -EISDIR : rc;
+    } else if (rc == 0) {
+        rc = missing ? 0 : cred_remove_ref(parent, leaf);
+        if (rc == 0) {
+            rc = walk_handoff(st);
+        }
+        if (rc == 0 && ask && !missing) {
+            rc = vfs_removal_waits(parent->mnt, parent->node, victim.node, leaf) ? UNLINK_WAITS : 0;
+        }
+        if (rc == 0) {
+            rc = vfs_unlink_name(parent->mnt, parent->node, leaf, missing);
+        }
+    }
+    vfs_child_unlock(&victim);
+    vfs_node_unlock(parent);
+    vfs_name_unlock_changes(parent->mnt);
+    return rc;
+}
+
 /** The body of `unlink_named` and of an unlink without the big lock: remove
- * the name `leaf` of `parent`, which is not a directory. */
+ * the name `leaf` of `parent`, which is not a directory. A file that its
+ * session may have copied to another volume goes once the copy is on the
+ * medium, which is waited for with no lock held, once a call
+ * (`vfs_given_write`). */
 static int32_t unlink_in(const struct vfs_ref *parent, const char *leaf, const char *path, int end,
                          const void *arg, const struct vfs_stamp *st)
 {
@@ -22019,31 +22064,11 @@ static int32_t unlink_in(const struct vfs_ref *parent, const char *leaf, const c
     } else if (mnt_is_root(vfs_mount_base(parent->mnt))) {
         rc = unlink_root_name(parent, leaf, end == PATH_END_SLASH, st);
     } else {
-        struct vfs_ref victim;
-        int missing;
-
-        vfs_name_lock_changes(parent->mnt);
-        vfs_node_lock(parent);
-        rc = vfs_child_lock(parent, leaf, &victim);
-        missing = rc == -ENOENT;
-        if (rc == 0 || missing) {
-            rc = dir_recheck(parent, leaf, RECHECK_WRITE | RECHECK_MOUNT, st);
+        rc = unlink_locked(parent, leaf, end, st, 1);
+        if (rc == UNLINK_WAITS) {
+            rc = vfs_given_write(parent->mnt);
+            rc = rc == 0 ? unlink_locked(parent, leaf, end, st, 0) : rc;
         }
-        if (rc == 0 && end == PATH_END_SLASH) {
-            rc = leaf_dir_check(parent, leaf);
-            rc = rc == 0 ? -EISDIR : rc;
-        } else if (rc == 0) {
-            rc = missing ? 0 : cred_remove_ref(parent, leaf);
-            if (rc == 0) {
-                rc = walk_handoff(st);
-            }
-            if (rc == 0) {
-                rc = vfs_unlink_name(parent->mnt, parent->node, leaf, missing);
-            }
-        }
-        vfs_child_unlock(&victim);
-        vfs_node_unlock(parent);
-        vfs_name_unlock_changes(parent->mnt);
     }
     return rc;
 }
