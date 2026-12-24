@@ -971,7 +971,10 @@ struct drm_property;
 struct drm_mode_object {
     uint32_t id;
     uint32_t type;
-    uint32_t refs; /* framebuffers and blobs; 0 for the fixed objects */
+    /* Framebuffers and blobs, 0 for the fixed objects. Changed atomically,
+     * the last put under `mode_lock` (refcount.h), so that a lookup by ID,
+     * under that lock, finds no object whose last reference has gone. */
+    volatile unsigned int refs;
     uint32_t count_props;
     struct drm_property *props[DRM_OBJECT_MAX_PROPERTY];
     uint64_t prop_values[DRM_OBJECT_MAX_PROPERTY];
@@ -1665,7 +1668,8 @@ struct drm_property_blob *drm_property_create_blob(struct drm_device *dev, uint3
 /** The blob of ID `id`, with a reference taken, or NULL. */
 struct drm_property_blob *drm_property_lookup_blob(struct drm_device *dev, uint32_t id);
 struct drm_property_blob *drm_property_blob_get(struct drm_property_blob *blob);
-/** Drop a reference; the last frees the blob and its ID. NULL is
+/** Drop a reference; the last frees the blob and its ID, and takes the
+ * device's `mode_lock` for that, which the caller may hold. NULL is
  * allowed. */
 void drm_property_blob_put(struct drm_property_blob *blob);
 /**
@@ -1698,7 +1702,8 @@ struct drm_framebuffer *drm_framebuffer_lookup(struct drm_device *dev, struct dr
                                                uint32_t id);
 void drm_framebuffer_get(struct drm_framebuffer *fb);
 /** Drop a reference; the last frees the framebuffer, its ID and its holds
- * on its buffer objects. NULL is allowed. */
+ * on its buffer objects, and takes the device's `mode_lock` for that, which
+ * the caller may hold. NULL is allowed. */
 void drm_framebuffer_put(struct drm_framebuffer *fb);
 /** Whether `plane` takes `format` with `modifier`. */
 int drm_plane_has_format(const struct drm_plane *plane, uint32_t format, uint64_t modifier);

@@ -212,7 +212,9 @@ void i915_pci_unmap(struct i915_hw *hw)
  * given back, its rings stop and give their pages back, programs' maps of
  * its buffers are revoked, and forcewake's release timer lets go, since no
  * tick serves the device once it is out of the table. /sys no longer shows
- * the driver on the function. The record stays until its last reference.
+ * the driver on the function. The record stays until its last reference. The
+ * commit lock is taken before the GEM lock, since the display lets go of the
+ * framebuffers it showed, whose last put takes it.
  */
 static void i915_unplug(struct drm_device *dev)
 {
@@ -222,6 +224,7 @@ static void i915_unplug(struct drm_device *dev)
     intel_audio_deinit(i915);
     i915_rpm_unplug(i915);
     i915_requests_leave(i915);
+    drm_modeset_lock_nointr(dev);
     taken = i915_gem_lock(i915);
 
     i915_handoff_unbound(i915);
@@ -239,6 +242,7 @@ static void i915_unplug(struct drm_device *dev)
     i915_ggtt_carry_park(i915);
     i915_uncore_fini(i915);
     i915_gem_unlock(i915, taken);
+    drm_modeset_unlock(dev);
 }
 
 /** The DRM core's release hook: take the shrinker off, free the display's
