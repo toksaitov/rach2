@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <sched.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
@@ -58,6 +59,19 @@ static void check(int ok, const char *what)
     if (!ok) {
         fail(what);
     }
+}
+
+/** Wait for an event of the watch FD, which the kernel tells from a thread of
+ * its own, and take it. */
+static void posted(int fd, const char *what)
+{
+    char events[512];
+    struct pollfd p;
+
+    p.fd = fd;
+    p.events = POLLIN;
+    check(poll(&p, 1, -1) == 1, "poll a watch");
+    check(read(fd, events, sizeof(events)) > 0, what);
 }
 
 /** Write a whole record to a control file. Return 0 or the negative errno. */
@@ -377,7 +391,6 @@ static void check_memory(void)
     long long current, before;
     pid_t pid, other;
     int status, notify, watch;
-    char ev[256];
 
     group(g);
     before = number(CG "/mem/memory.current", NULL);
@@ -405,7 +418,7 @@ static void check_memory(void)
     check(number(CG "/mem/memory.events", "oom_kill ") == 1, "memory.events counts the kill");
     check(number(CG "/mem/memory.events", "max ") >= 1, "memory.events counts the limit");
     check(number(CG "/mem/memory.peak", NULL) <= 16 * MIB, "the peak stays under the limit");
-    check(read(notify, ev, sizeof(ev)) > 0, "memory.events posts a change");
+    posted(notify, "memory.events posts a change");
     check(waitpid(other, &status, WNOHANG) == 0, "a process outside the group lives");
     kill(other, SIGKILL);
     reap(other);
@@ -911,7 +924,6 @@ static void check_freezer(void)
     const char *g = CG "/frz", *ev = CG "/frz/cgroup.events";
     pid_t loop, rd, late, pids[3];
     int pipefd[2], notify, status, queued;
-    char buf[256];
     long c;
 
     shared = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
@@ -929,7 +941,7 @@ static void check_freezer(void)
 
     check(put(CG "/frz/cgroup.freeze", "1\n") == 0, "freeze");
     wait_for(ev, "frozen 1");
-    check(read(notify, buf, sizeof(buf)) > 0, "cgroup.events posts the freeze");
+    posted(notify, "cgroup.events posts the freeze");
     pids[0] = loop;
     pids[1] = rd;
     c = shared[0];
