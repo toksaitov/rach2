@@ -434,9 +434,7 @@ long sys_reboot(isr_params_t *params)
 
     if ((cmd == REBOOT_CMD_RESTART || cmd == REBOOT_CMD_HALT || cmd == REBOOT_CMD_POWER_OFF) &&
         klog_quiet()) {
-        bkl_enter();
         klog_quiet_end("the machine is stopping");
-        bkl_exit();
     }
     switch (cmd) {
     case REBOOT_CMD_RESTART:
