@@ -153,8 +153,8 @@ static int cacheable(const struct vfs_mount *mnt)
            ops->hold_unless_gone && ops->put && ops->put_unless_last;
 }
 
-/** Whether `e` names what a table of /sys or /dev held before a change of
- * one, so that it is no answer any more. */
+/** Whether `e` names what a table of /proc, /sys or /dev held before a change
+ * of one, so that it is no answer any more. */
 static int stale(const struct dentry *e)
 {
     return e->mnt->type->ops->lookup_name && !vfs_tables_still(e->tables);

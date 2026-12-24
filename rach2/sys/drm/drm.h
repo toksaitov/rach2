@@ -1762,6 +1762,14 @@ int32_t drm_modeset_lock(struct drm_device *dev);
  * a framebuffer off the display whatever the caller's signals, and for a
  * driver's commit of its own. */
 void drm_modeset_lock_nointr(struct drm_device *dev);
+/**
+ * Take the commit lock with signals ignored for a caller that whoever
+ * unplugs `dev` waits for, a file of /sys being read (`sysfs_remove`): the
+ * unplug may run under the lock (`handoff_release`), so the wait ends once
+ * `dev` is unplugged. It looks for the lock at each tick, since a mutex's own
+ * wait ends only with the mutex. 0, or -ENODEV with the lock not taken.
+ */
+int32_t drm_modeset_lock_plugged(struct drm_device *dev);
 /** Let the commit lock go once, and at the holder's last take wake the
  * next taker. */
 void drm_modeset_unlock(struct drm_device *dev);

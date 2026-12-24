@@ -746,6 +746,7 @@ void fd_opened_set(struct open_file *ofd, const struct open_file *below, const c
         }
     }
     opened_put(ofd->opened);
+    k_barrier(); /* another thread may read the name of the descriptor */
     ofd->opened = t;
 }
 

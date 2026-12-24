@@ -35,6 +35,7 @@
  * host-deps: tests/host/compat/tasklist_none.c
  * host-deps: tests/host/compat/cred_first.c
  * host-deps: tests/host/compat/netdev_stats_host.c
+ * host-deps: tests/host/compat/wq_none.c
  * host-cflags: -Wno-int-to-pointer-cast -Wno-pointer-to-int-cast
  * host-cflags: -DTICK_HZ=1000
  *
@@ -2813,6 +2814,7 @@ static void exe_links(void)
           "a program whose name is gone reads as its exec's path, deleted");
     check(procfs_exe_name(7, buf, (int)sizeof(buf)) == 6 && __builtin_memcmp(buf, "/tmp/a", 6) == 0,
           "the name an exec of the link gives has no mark");
+    other_mount.type = &vfs_tmpfs_type;
     exe_ofd.vmnt = &other_mount;
     mounted_path = "/private/root/tmp/moved";
     check(procfs_readlink_exe(7, buf, (int)sizeof(buf)) == 23 &&
@@ -2964,7 +2966,7 @@ static void exe_entries(void)
           "replacement releases every parent and mount");
     exe_ofd.name = NULL;
     process.mm = NULL;
-    other_mount.type = NULL;
+    other_mount.type = &vfs_tmpfs_type;
     other_mount.bind_of = NULL;
     entry_outside = 0;
     entry_model = 0;
@@ -3179,6 +3181,12 @@ void vm_file_put(struct vm_file *f)
  * vfs.c puts it; empty otherwise. */
 static int memfd_mounted;
 
+/** Interrupts are on, so that the input devices' files wait for their mutex. */
+int kirq_enabled(void)
+{
+    return 1;
+}
+
 /** The places of the mount table the identity of a maps line searches. */
 int vfs_mount_slots(void)
 {
@@ -3189,6 +3197,12 @@ int vfs_mount_slots(void)
 struct vfs_mount *vfs_mount_at(int idx)
 {
     return memfd_mounted && idx == 4 ? &memfd_mount : NULL;
+}
+
+/** The place of `m` in that table, or -1. */
+int vfs_mount_index(const struct vfs_mount *m)
+{
+    return memfd_mounted && m == &memfd_mount ? 4 : -1;
 }
 
 /** Compare the first 22 bytes of the maps line of a region of `type` and
@@ -4523,6 +4537,11 @@ int32_t drm_modeset_lock(struct drm_device *dev)
 {
     (void)dev;
     return 0;
+}
+
+int32_t drm_modeset_lock_plugged(struct drm_device *dev)
+{
+    return drm_modeset_lock(dev);
 }
 
 void drm_modeset_lock_nointr(struct drm_device *dev)

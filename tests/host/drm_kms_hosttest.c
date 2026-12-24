@@ -10,6 +10,7 @@
  * host-deps: tests/host/compat/spinlock_host.c
  * host-deps: tests/host/compat/hrtimer_host.c
  * host-deps: tests/host/compat/work_host.c
+ * host-deps: tests/host/compat/tick_none.c
  *
  * The fake driver has two CRTCs: the first with a primary plane of three
  * formats and two modifiers, a cursor plane and a gamma table of 256

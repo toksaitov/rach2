@@ -35,6 +35,11 @@ static struct pci_owner_rec {
     const char *owner;
 } pci_owners[PCI_OWNERS_MAX];
 
+/* The lock of the owners and of the list of functions below, a leaf. Who
+ * changes one holds the big lock too, so that a driver, which runs under
+ * that, reads them without this one; a read of /sys takes this one alone. */
+static struct spinlock pci_list_lock = SPINLOCK_INIT_NAMED("pci_list");
+
 /** Whether the owners' names `a` and `b` are the same text. */
 static int owner_same(const char *a, const char *b)
 {
@@ -61,36 +66,44 @@ static struct pci_owner_rec *owner_find(uint16_t key)
 int pci_claim(uint8_t bus, uint8_t devfn, const char *owner)
 {
     uint16_t key = (uint16_t)(bus << 8 | devfn);
+    uint32_t flags = spin_lock_irqsave(&pci_list_lock);
     struct pci_owner_rec *r = owner_find(key);
-    int i;
+    int i, rc = -ENOSPC;
 
     if (r != NULL) {
-        return owner_same(r->owner, owner) ? 0 : -EBUSY;
+        rc = owner_same(r->owner, owner) ? 0 : -EBUSY;
     }
-    for (i = 0; i < PCI_OWNERS_MAX; i++) {
+    for (i = 0; r == NULL && i < PCI_OWNERS_MAX; i++) {
         if (pci_owners[i].owner == NULL) {
             pci_owners[i].key = key;
             pci_owners[i].owner = owner;
-            return 0;
+            rc = 0;
+            break;
         }
     }
-    return -ENOSPC;
+    spin_unlock_irqrestore(&pci_list_lock, flags);
+    return rc;
 }
 
 void pci_unclaim(uint8_t bus, uint8_t devfn, const char *owner)
 {
+    uint32_t flags = spin_lock_irqsave(&pci_list_lock);
     struct pci_owner_rec *r = owner_find((uint16_t)(bus << 8 | devfn));
 
     if (r != NULL && owner_same(r->owner, owner)) {
         r->owner = NULL;
     }
+    spin_unlock_irqrestore(&pci_list_lock, flags);
 }
 
 const char *pci_owner(uint8_t bus, uint8_t devfn)
 {
+    uint32_t flags = spin_lock_irqsave(&pci_list_lock);
     struct pci_owner_rec *r = owner_find((uint16_t)(bus << 8 | devfn));
+    const char *owner = r != NULL ? r->owner : NULL;
 
-    return r != NULL ? r->owner : NULL;
+    spin_unlock_irqrestore(&pci_list_lock, flags);
+    return owner;
 }
 
 /** Record the kernel as `dev`'s owner, unless it has one; a function given
@@ -167,7 +180,9 @@ static void pci_read_device_info(uint8_t bus, uint8_t device, uint8_t function, 
  * the page cache's window probe, early in the boot and before a second
  * processor runs, so the walk needs no lock. After it a function is added
  * or removed only for a hot plug (`pci_slot_add`, `pci_slot_remove`),
- * under the big lock, which every later search holds.
+ * under the big lock and `pci_list_lock`. A search for a driver holds the
+ * first; one by a function's place, which a read of /sys makes
+ * (`pci_list_copy`), only the second.
  *
  * A single-function device may answer for all eight function numbers as
  * function 0, so functions 1 to 7 are read only when function 0's header
@@ -303,36 +318,40 @@ static void pci_list_size(struct pci_place *p)
  */
 static bool pci_list_add(uint8_t bus, uint8_t device, uint8_t function, uint32_t id, uint8_t header)
 {
-    struct pci_place *p;
-    uint32_t cls;
+    struct pci_place p, *bigger = NULL, *old = NULL;
+    uint32_t cls, flags;
 
     if (pci_list_len == pci_list_cap) {
-        struct pci_place *bigger = kmalloc((size_t)pci_list_cap * 2 * sizeof(*bigger));
-
+        bigger = kmalloc((size_t)pci_list_cap * 2 * sizeof(*bigger));
         if (bigger == NULL) {
             klog(KLOG_WARN, "pci", "list: full at %d functions: no memory for more", pci_list_cap);
             return false;
         }
+    }
+    cls = pci_read_config32(bus, device, function, PCI_REVISION_ID);
+    p.bus = bus;
+    p.device = device;
+    p.function = function;
+    p.header = (uint8_t)(header & 0x7F);
+    p.vendor_id = (uint16_t)(id & 0xFFFF);
+    p.device_id = (uint16_t)(id >> 16);
+    p.subclass = (uint8_t)(cls >> 16);
+    p.class_code = (uint8_t)(cls >> 24);
+    p.class_rev = cls;
+    p.subsystem = p.header == 0 ? pci_read_config32(bus, device, function, 0x2C) : 0;
+    pci_list_size(&p);
+    flags = spin_lock_irqsave(&pci_list_lock);
+    if (bigger != NULL) {
         k_memcpy(bigger, pci_list, (size_t)pci_list_len * sizeof(*bigger));
-        if (pci_list != pci_first) {
-            kfree(pci_list);
-        }
+        old = pci_list != pci_first ? pci_list : NULL;
         pci_list = bigger;
         pci_list_cap *= 2;
     }
-    cls = pci_read_config32(bus, device, function, PCI_REVISION_ID);
-    p = &pci_list[pci_list_len++];
-    p->bus = bus;
-    p->device = device;
-    p->function = function;
-    p->header = (uint8_t)(header & 0x7F);
-    p->vendor_id = (uint16_t)(id & 0xFFFF);
-    p->device_id = (uint16_t)(id >> 16);
-    p->subclass = (uint8_t)(cls >> 16);
-    p->class_code = (uint8_t)(cls >> 24);
-    p->class_rev = cls;
-    p->subsystem = p->header == 0 ? pci_read_config32(bus, device, function, 0x2C) : 0;
-    pci_list_size(p);
+    pci_list[pci_list_len++] = p;
+    spin_unlock_irqrestore(&pci_list_lock, flags);
+    if (old != NULL) {
+        kfree(old);
+    }
     return true;
 }
 
@@ -387,6 +406,7 @@ static bool pci_list_bus(uint8_t bus, pci_busset reached)
  * appends the buses that firmware numbered below their bridge's own. */
 static void pci_list_sort(void)
 {
+    uint32_t flags = spin_lock_irqsave(&pci_list_lock);
     int i, j;
 
     for (i = 1; i < pci_list_len; i++) {
@@ -403,6 +423,7 @@ static void pci_list_sort(void)
         }
         pci_list[j] = t;
     }
+    spin_unlock_irqrestore(&pci_list_lock, flags);
 }
 
 /**
@@ -522,57 +543,77 @@ bool pci_nth(int nth, pci_device_t *out)
     return true;
 }
 
+/** The place of the list's entry `p`: bus << 8 | device << 3 | function. */
+static int pci_place_key(const struct pci_place *p)
+{
+    return p->bus << 8 | p->device << 3 | p->function;
+}
+
 int pci_nth_key(int nth)
 {
-    const struct pci_place *p;
+    uint32_t flags;
+    int key = -1;
 
-    if (nth < 0 || nth >= pci_list_count()) {
-        return -1;
+    (void)pci_list_count();
+    flags = spin_lock_irqsave(&pci_list_lock);
+    if (nth >= 0 && nth < pci_list_len) {
+        key = pci_place_key(&pci_list[nth]);
     }
-    p = &pci_list[nth];
-    return p->bus << 8 | p->device << 3 | p->function;
+    spin_unlock_irqrestore(&pci_list_lock, flags);
+    return key;
+}
+
+/** Copy the list's entry of the function at the place `key` into `*p`; false
+ * for a function the list does not have. The caller holds no lock. */
+static bool pci_list_copy(int key, struct pci_place *p)
+{
+    uint32_t flags;
+    bool found = false;
+    int i;
+
+    (void)pci_list_count();
+    flags = spin_lock_irqsave(&pci_list_lock);
+    for (i = 0; i < pci_list_len && !found; i++) {
+        found = pci_place_key(&pci_list[i]) == key;
+        if (found) {
+            *p = pci_list[i];
+        }
+    }
+    spin_unlock_irqrestore(&pci_list_lock, flags);
+    return found;
 }
 
 bool pci_identity(int key, struct pci_identity *id)
 {
-    int i, n = pci_list_count();
+    struct pci_place p;
 
-    for (i = 0; i < n && pci_nth_key(i) != key; i++) {
-    }
-    if (i == n) {
+    if (!pci_list_copy(key, &p)) {
         return false;
     }
-    id->vendor = pci_list[i].vendor_id;
-    id->device = pci_list[i].device_id;
-    id->subsystem_vendor = (uint16_t)(pci_list[i].subsystem & 0xFFFFu);
-    id->subsystem_device = (uint16_t)(pci_list[i].subsystem >> 16);
-    id->class = pci_list[i].class_rev >> 8;
-    id->revision = (uint8_t)pci_list[i].class_rev;
+    id->vendor = p.vendor_id;
+    id->device = p.device_id;
+    id->subsystem_vendor = (uint16_t)(p.subsystem & 0xFFFFu);
+    id->subsystem_device = (uint16_t)(p.subsystem >> 16);
+    id->class = p.class_rev >> 8;
+    id->revision = (uint8_t)p.class_rev;
     return true;
 }
 
 void pci_resource(uint8_t bus, uint8_t device, uint8_t function, int i, struct pci_resource *r)
 {
-    const struct pci_place *p = NULL;
+    struct pci_place p;
     uint8_t off;
     uint32_t v;
-    int n = pci_list_count(), k;
 
     r->start = 0;
     r->end = 0;
     r->flags = 0;
-    for (k = 0; k < n; k++) {
-        if (pci_list[k].bus == bus && pci_list[k].device == device &&
-            pci_list[k].function == function) {
-            p = &pci_list[k];
-            break;
-        }
-    }
-    if (p == NULL || i < 0 || i >= PCI_RESOURCES || p->size[i] == 0) {
+    if (i < 0 || i >= PCI_RESOURCES || !pci_list_copy(bus << 8 | device << 3 | function, &p) ||
+        p.size[i] == 0) {
         return;
     }
     if (i == PCI_ROM_RESOURCE) {
-        v = pci_read_config32(bus, device, function, p->header == 1 ? 0x38 : 0x30);
+        v = pci_read_config32(bus, device, function, p.header == 1 ? 0x38 : 0x30);
         r->start = v & 0xFFFFF800u;
         r->flags = (v & 0x01u) | PCI_IORESOURCE_MEM | PCI_IORESOURCE_PREFETCH |
                    PCI_IORESOURCE_READONLY | PCI_IORESOURCE_SIZEALIGN;
@@ -596,19 +637,19 @@ void pci_resource(uint8_t bus, uint8_t device, uint8_t function, int i, struct p
         }
         r->flags |= PCI_IORESOURCE_SIZEALIGN;
     }
-    r->end = r->start + p->size[i] - 1;
+    r->end = r->start + p.size[i] - 1;
 }
 
 uint64_t pci_resource_size(uint8_t bus, uint8_t device, uint8_t function, int i, int *prefetch)
 {
-    int k = pci_list_find(bus, device, function);
+    struct pci_place p;
 
     *prefetch = 0;
-    if (k < 0 || i < 0 || i >= PCI_RESOURCES || pci_list[k].size[i] == 0) {
+    if (i < 0 || i >= PCI_RESOURCES || !pci_list_copy(bus << 8 | device << 3 | function, &p)) {
         return 0;
     }
-    *prefetch = (pci_list[k].prefetch >> i) & 1;
-    return pci_list[k].size[i];
+    *prefetch = p.size[i] != 0 ? (p.prefetch >> i) & 1 : 0;
+    return p.size[i];
 }
 
 bool pci_find_nth_by_id(uint16_t vendor_id, uint16_t device_id, int nth, pci_device_t *out)
@@ -670,6 +711,7 @@ int pci_slot_add(uint8_t bus, uint8_t device)
 int pci_slot_remove(uint8_t bus, uint8_t device)
 {
     int i, kept = 0, n = pci_list_count();
+    uint32_t flags = spin_lock_irqsave(&pci_list_lock);
 
     for (i = 0; i < n; i++) {
         if (pci_list[i].bus != bus || pci_list[i].device != device) {
@@ -677,6 +719,7 @@ int pci_slot_remove(uint8_t bus, uint8_t device)
         }
     }
     pci_list_len = kept;
+    spin_unlock_irqrestore(&pci_list_lock, flags);
     return n - kept;
 }
 

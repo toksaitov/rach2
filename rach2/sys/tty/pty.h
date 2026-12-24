@@ -46,6 +46,7 @@
 #define _PTY_H_
 
 #include "../lib/kint.h"
+#include "../lib/rcu.h"
 #include "../proc/mutex.h"
 #include "../proc/wait_queue.h"
 #include "tty.h"
@@ -102,9 +103,10 @@ struct pts_node {
 };
 
 struct pty {
-    struct pty *next; /* the list of live ptys */
-    int index;        /* its instance's id and N in /dev/pts/N, above */
-    struct tty slave; /* the slave end: a full tty + N_TTY discipline */
+    struct pty *next;    /* the list of live ptys, which readers walk under RCU */
+    struct rcu_head rcu; /* frees the record a grace period after it left the list */
+    int index;           /* its instance's id and N in /dev/pts/N, above */
+    struct tty slave;    /* the slave end: a full tty + N_TTY discipline */
 
     unsigned char m_buf[PTY_BUF_SIZE]; /* slave output + echo, read by the master */
     uint32_t m_head;                   /* bytes consumed by the master read end */

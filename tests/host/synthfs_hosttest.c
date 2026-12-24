@@ -5,6 +5,8 @@
  * host-deps: rach2/sys/fs/synthfs.c rach2/sys/fs/sysfs.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/walkseq_host.c
+ * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/kirq_none.c
+ * host-deps: tests/host/compat/bkl_none.c tests/host/compat/wq_none.c
  *
  * Every path call classifies its path, and the split into components and
  * the parsing of process ids and descriptor numbers are where an error of
@@ -875,7 +877,7 @@ static void sys_registry_grows(void)
     static const struct sysfs_attr attr = {"a", 0444u, 0, 0};
     struct sysfs_attr a = attr;
     struct vpath vp;
-    char name[8];
+    char name[8], first[SYSFS_NAME_MAX], last[SYSFS_NAME_MAX];
     int dir = sysfs_add_dir(sysfs_anchor(SYSFS_KERNEL, 0), "many"), h[1500], i, ok = 1;
 
     CHECK(dir > 0);
@@ -891,8 +893,9 @@ static void sys_registry_grows(void)
         ok = ok && h[i] > 0 && sysfs_node_child(dir, name, 5) == h[i];
     }
     CHECK(ok && sysfs_node_count(dir) == 1500);
-    CHECK(sysfs_node_kind(dir) == SYSFS_NODE_DIR && eq(sysfs_node_name(h[0]), "a0000") &&
-          eq(sysfs_node_name(h[1499]), "a1499"));
+    sysfs_node_name(h[0], first);
+    sysfs_node_name(h[1499], last);
+    CHECK(sysfs_node_kind(dir) == SYSFS_NODE_DIR && eq(first, "a0000") && eq(last, "a1499"));
     CHECK(synth_classify("sys/kernel/many/a1234", &vp) == VNODE_SYS_FILE &&
           vp.sysent == SYSFS_REG && vp.syskey == h[1234]);
     sysfs_remove(dir);

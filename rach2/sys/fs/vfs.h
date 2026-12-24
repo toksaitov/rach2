@@ -565,11 +565,12 @@ struct vfs_ops {
     /* Look `name`, neither `.` nor `..`, up in the directory `dir` for a
      * walk without the big lock (`walk_search`), on a type with `lookup_rest`
      * that sets `name_cache`: 0 with the node held in `*node`, which the name
-     * cache may keep for as long as no table of /sys or /dev changes
+     * cache may keep for as long as no table of /proc, /sys or /dev changes
      * (`vfs_tables_still`); VFS_NAME_ONCE with one it may not keep; -ENOENT;
-     * or -EAGAIN for a name the walk must take under the big lock, a link to
-     * an object or a place with a mount on it among them. Called without that
-     * lock, which it takes, and may sleep. NULL for any other type. */
+     * or -EAGAIN for a name the walk must take under the big lock, a place
+     * with a mount on it in /dev among them. Called without that lock, which
+     * it takes only for a table that has no lock of its own, and may sleep.
+     * NULL for any other type. */
     int (*lookup_name)(struct vfs_mount *mnt, void *dir, const char *name, void **node);
     /* Put on the medium every file named or closed on the mount so far that it
      * may lack, with its bytes and its path, before a removal on another
@@ -650,8 +651,8 @@ struct vfs_type {
      * through the wrappers of vfs.c. Its `getattr` of a held node reads only
      * the node, so a walk may judge a search permission without the big lock,
      * and it has `put_unless_last`. ext2 and the overlay are such types. Or a
-     * type of tables, sysfs or devtmpfs, whose `lookup_name` says which names
-     * may be kept, and whose nodes never change. */
+     * type of tables, proc, sysfs or devtmpfs, whose `lookup_name` says which
+     * names may be kept, and whose nodes never change. */
     int name_cache;
     /* Nonzero for a type that locks each file on its own (`lock_node`) in
      * place of the mount's namespace lock: a change locks the nodes it
@@ -1017,9 +1018,9 @@ struct vfs_ref {
 #define VFS_WALK_COVER    0x40
 #define VFS_WALK_SOURCE   0x80
 #define VFS_WALK_TREE     0x400
-/* The caller of `vfs_resolve_cached` takes a node of /sys or /dev from it,
- * whose use needs the big lock (`vfs_synth_vpath`); any other gets none, but
- * may get a file of a mount below them. */
+/* The caller of `vfs_resolve_cached` takes a node of /proc, /sys or /dev from
+ * it, whose use may need the big lock (`vfs_synth_vpath`); any other gets
+ * none, but may get a file of a mount below them. */
 #define VFS_WALK_TABLES   0x1000
 
 /* openat2(2)'s RESOLVE_ restrictions, with Linux's values, which
@@ -1225,11 +1226,11 @@ int vfs_resolve_cached(const struct vfs_ref *start, struct walk_seen *seen, cons
  * step on. An answer there leaves the lock with the caller, with 1 in `*big`,
  * and on a type whose attributes need the namespace lock, as KRFFS's do, that
  * lock too: it goes back first (`vfs_attrs_unlock`), then `out`
- * (`vfs_ref_release`) and the big lock (`bkl_exit`). `*big` is 0 on every
- * other answer, whose `out` goes back with `vfs_cached_release`: a node of /sys
- * or /dev found by its name alone is one, and its caller takes the lock before
- * it asks for the object behind the name. With `start` NULL a relative path is
- * walked from the working directory. `flags` takes
+ * (`vfs_ref_release`) and the big lock (`bkl_exit`). `*big` is 0 on every other
+ * answer, whose `out` goes back with `vfs_cached_release`: a node of /proc,
+ * /sys or /dev found by its name alone is one, and its caller takes the lock
+ * before it asks for an object behind the name that needs it. With `start` NULL
+ * a relative path is walked from the working directory. `flags` takes
  * VFS_WALK_NOFOLLOW and VFS_WALK_REAL_IDS. The caller does not hold the big
  * lock. May sleep.
  */

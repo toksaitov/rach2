@@ -59,7 +59,8 @@
 /* The live ptys, each allocated from the heap at its master's open and
  * freed when both ends are gone. The index is the lowest one no live pty of
  * its instance has, so `/dev/pts` names stay small and are reused as Unix98
- * reuses them. */
+ * reuses them. The list changes under the big lock and is walked under it, or
+ * in a read section of RCU (`tty_controlling`). */
 static struct pty *ptys;
 
 /* An instance of devpts, held by the mounts' file system and by each pair of
@@ -197,8 +198,14 @@ static struct pty *pty_by_index(int index)
     return NULL;
 }
 
-/** Unlink `p` from the list of live ptys and free it; no descriptor may
- * refer to it any more. */
+/** The callback of RCU that frees the pty of `head`, which no list names. */
+static void pty_free_rcu(struct rcu_head *head)
+{
+    kfree((char *)head - offsetof(struct pty, rcu));
+}
+
+/** Unlink `p` from the list of live ptys and free it once no reader of the
+ * list can have it; no descriptor may refer to it any more. */
 static void pty_free(struct pty *p)
 {
     struct pty **link = &ptys;
@@ -207,12 +214,12 @@ static void pty_free(struct pty *p)
         link = &(*link)->next;
     }
     if (*link) {
-        *link = p->next;
+        rcu_assign_pointer(*link, p->next);
     }
     pid_nums_set(&p->slave.fg_nums, 0);
     pts_by_id(PTS_INSTANCE(p->index))->pairs--;
     pts_drop(PTS_INSTANCE(p->index));
-    kfree(p);
+    call_rcu(&p->rcu, pty_free_rcu);
 }
 
 /** The bytes in the master ring that the master has not read. */
@@ -418,7 +425,7 @@ static struct pty *pty_alloc(struct pts *s, int first)
     mutex_init(&p->s_read, "pty_slave_read");
     p->slave.space_wq = &p->m_read_wq;
     p->next = ptys;
-    ptys = p;
+    rcu_assign_pointer(ptys, p);
     return p;
 }
 
@@ -1868,26 +1875,34 @@ const char *pty_session_node(int sid)
     return NULL;
 }
 
+/** The list of ptys is walked in a read section, so that a reader of
+ * /proc/PID/stat takes no big lock; a terminal's session and foreground group
+ * are words, each read once, as Linux's do_task_stat reads them under the
+ * reader's siglock while tty_struct stays. */
 int tty_controlling(const process_t *proc, uint32_t *dev, int *fg_pgid)
 {
     struct pty *p;
+    int found = 0;
 
     if (tty_is_ctty(&console_tty, proc)) {
         *dev = (5u << 8) | 1u;
         *fg_pgid = (int)tty_fg_seen(&console_tty);
         return 1;
     }
-    for (p = ptys; p; p = p->next) {
+    rcu_read_lock();
+    for (p = rcu_dereference(struct pty, ptys); p && !found;
+         p = rcu_dereference(struct pty, p->next)) {
         if (tty_is_ctty(&p->slave, proc)) {
             struct pts_numbers n;
 
             pts_numbers_of(p->index, &n);
             *dev = p->kdev ? p->kdev : n.rdev;
             *fg_pgid = (int)tty_fg_seen(&p->slave);
-            return 1;
+            found = 1;
         }
     }
-    return 0;
+    rcu_read_unlock();
+    return found;
 }
 
 struct tty *tty_session_tty(int sid)

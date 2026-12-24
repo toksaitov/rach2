@@ -383,7 +383,7 @@ static int msr_dir(int parent, const char *name)
  */
 static int msr_sysfs(struct msr_dev *d)
 {
-    static const struct sysfs_attr dev = {"dev", 0444u, msr_show, NULL};
+    static const struct sysfs_attr dev = {"dev", 0444u | SYSFS_SHOW_FREE, msr_show, NULL};
     int cls = msr_dir(sysfs_anchor(SYSFS_CLASS, 0), "msr");
     int dir = msr_dir(msr_dir(sysfs_anchor(SYSFS_DEVICES, 0), "virtual"), "msr");
     char devno[16];
@@ -415,9 +415,10 @@ static int msr_sysfs(struct msr_dev *d)
  */
 static void msr_module(void)
 {
-    static const struct sysfs_attr initstate = {"initstate", 0444u, msr_module_show, NULL};
-    static const struct sysfs_attr allow = {"allow_writes", 0600u, msr_module_show,
-                                            msr_module_store};
+    static const struct sysfs_attr initstate = {"initstate", 0444u | SYSFS_SHOW_FREE,
+                                                msr_module_show, NULL};
+    static const struct sysfs_attr allow = {"allow_writes", 0600u | SYSFS_SHOW_FREE,
+                                            msr_module_show, msr_module_store};
     int made, dir = sysfs_module_dir("msr", &made), params;
 
     if (dir < 0 || sysfs_add_attr(dir, &initstate, NULL, 0) < 0 ||

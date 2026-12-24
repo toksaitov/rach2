@@ -25,6 +25,7 @@
  * host-deps: tests/host/compat/i915_gem_lock_host.c
  * host-deps: tests/host/compat/mutex_none.c
  * host-deps: tests/host/compat/i915_rpm_host.c
+ * host-deps: tests/host/compat/tick_none.c
  * host-inputs: tests/fixtures/lenovo-gpu/i915_opregion.bin
  *
  * The whole driver stands on the model: the bind of i915_pci.c with its

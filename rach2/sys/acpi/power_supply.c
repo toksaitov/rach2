@@ -11,6 +11,7 @@
 #include "../lib/kctypes.h"
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
+#include "../proc/smp.h"
 
 #ifndef RACH2_HOSTTEST
 #include "acpi.h"
@@ -981,7 +982,7 @@ static int32_t battery_show(void *obj, int arg, char *buf, uint32_t cap)
 }
 
 /** A battery's uevent file, from the figures kept, since it must not wait
- * for the firmware. */
+ * for the firmware; they change under the big lock. */
 static int32_t battery_uevent(void *obj, int arg, char *buf, uint32_t cap)
 {
     struct psy_text t;
@@ -990,7 +991,9 @@ static int32_t battery_uevent(void *obj, int arg, char *buf, uint32_t cap)
     t.buf = buf;
     t.cap = cap;
     t.len = 0;
+    bkl_enter();
     battery_vars((const struct psy_battery *)obj, &t);
+    bkl_exit();
     return (int32_t)t.len;
 }
 

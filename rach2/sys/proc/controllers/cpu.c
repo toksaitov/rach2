@@ -447,18 +447,22 @@ static int32_t idle_write(struct cgroup *group, void *state, const void *buf, ui
 static int32_t max_read(struct cgroup *group, void *state, void *buf, uint32_t count,
                         uint64_t offset)
 {
-    struct cpu_state *s = state;
+    const struct cpu_state *s = state;
     struct ctl_text t;
+    uint32_t period, irq = sched_lock_take();
+    uint64_t quota = s->quota_ns;
 
+    period = s->period_us;
+    sched_lock_give(irq);
     (void)group;
     ctl_text_init(&t, buf, count, offset);
-    if (s->quota_ns == CTL_MAX) {
+    if (quota == CTL_MAX) {
         ctl_put(&t, "max");
     } else {
-        ctl_num(&t, tick_div64(s->quota_ns, 1000u, NULL));
+        ctl_num(&t, tick_div64(quota, 1000u, NULL));
     }
     ctl_put(&t, " ");
-    ctl_num(&t, s->period_us);
+    ctl_num(&t, period);
     ctl_put(&t, "\n");
     return (int32_t)t.used;
 }

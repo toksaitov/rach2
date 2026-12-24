@@ -13,6 +13,7 @@
  * host-deps: tests/host/compat/walkseq_host.c
  * host-deps: tests/host/compat/hrtimer_host.c
  * host-deps: tests/host/compat/work_host.c
+ * host-deps: tests/host/compat/tick_none.c
  *
  * The fake driver has two CRTCs, each with a primary plane, an encoder and
  * a connector with the Lenovo panel's EDID; the first also has CRCs. A

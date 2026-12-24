@@ -1502,6 +1502,14 @@ void tty_write_unlock(struct tty *t)
     (void)t;
 }
 
+/** The caller's root: the root of the table, which no row changes. */
+int procfs_root_path(char *out)
+{
+    out[0] = '/';
+    out[1] = '\0';
+    return 0;
+}
+
 /** No row opens a /proc file: -ENOENT. */
 int procfs_open(const struct vpath *vp, int flags)
 {

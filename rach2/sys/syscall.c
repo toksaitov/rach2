@@ -3557,17 +3557,22 @@ struct kernel_utsname {
     char domainname[65];
 };
 
-const char *uts_hostname(void)
+void uts_names(const struct utsns *ns, char *host, char *domain)
 {
-    return proc_utsns(current_proc)->hostname;
+    uint32_t flags = spin_lock_irqsave(&uts_lock);
+
+    if (host) {
+        k_memcpy(host, ns->hostname, sizeof(ns->hostname));
+    }
+    if (domain) {
+        k_memcpy(domain, ns->domainname, sizeof(ns->domainname));
+    }
+    spin_unlock_irqrestore(&uts_lock, flags);
 }
 
-const char *uts_domainname(void)
-{
-    return proc_utsns(current_proc)->domainname;
-}
-
-/** Set `field`, 65 bytes, to the `len` bytes of `name`, at most 64. */
+/** Set `field`, 65 bytes, to the `len` bytes of `name`, at most 64, and
+ * zeroes past them, as Linux's sethostname clears the rest: uname copies the
+ * whole field to the program. */
 static void uts_set(char *field, const char *name, uint32_t len)
 {
     uint32_t flags;
@@ -3577,7 +3582,7 @@ static void uts_set(char *field, const char *name, uint32_t len)
     }
     flags = spin_lock_irqsave(&uts_lock);
     k_memcpy(field, name, len);
-    field[len] = '\0';
+    k_memset(field + len, 0, 65u - len);
     spin_unlock_irqrestore(&uts_lock, flags);
 }
 
@@ -3784,14 +3789,13 @@ long sys_uname(isr_params_t *params)
 
     k_memset(&uts, 0, sizeof(uts));
     uname_field(uts.sysname, UTS_SYSNAME);
-    uname_field(uts.nodename, uts_hostname());
+    uts_names(proc_utsns(current_proc), uts.nodename, uts.domainname);
     uname_field(uts.release, UTS_RELEASE);
     uname_field(uts.version, UTS_VERSION);
     uname_field(uts.machine, ARCH_NAME);
     if (sizeof(long) > 4u && (current_proc->persona & 0xFFu) == PER_LINUX32) {
         uname_field(uts.machine, "i686");
     }
-    uname_field(uts.domainname, uts_domainname());
 
     if (copy_to_user(user_uts, &uts, sizeof(uts)) != 0) {
         return -EFAULT;
@@ -4079,9 +4083,8 @@ void syscall_loop_drain(void)
 
 /**
  * Mark the calls that read real time or a clock since boot, that sleep on one
- * and that set or ask a timer descriptor of one, to run without the big
- * lock, native and i386, as Linux reads its timekeeper under a sequence count
- * alone:
+ * and that set or ask a timer of one, to run without the big lock, native and
+ * i386, as Linux reads its timekeeper under a sequence count alone:
  * clock_gettime and clock_gettime64, gettimeofday and time read clock.c's
  * clocks, each under that clock's own lock or sequence count, and take the big
  * lock only for a CPU clock (`clock_get`); gettimeofday reads the time zone
@@ -4094,16 +4097,31 @@ void syscall_loop_drain(void)
  * waiting for the big lock; a sleep on a CPU clock takes it
  * (`clock_nanosleep_cpu`). timerfd_settime and timerfd_gettime hold the
  * descriptor and take the timers' lock (io/timerfd.c), as Linux's take the
- * timer's wait-queue lock (fs/timerfd.c). The i386 forms with their own
- * timespec and timeval are marked as their table is filled
+ * timer's wait-queue lock (fs/timerfd.c). setitimer, getitimer and alarm take
+ * the lock of the real-time timers (`proc_alarm_set_ns`) or that of the
+ * process's processor time (`itimer_set`), as Linux's do_setitimer takes the
+ * process's siglock (kernel/time/itimer.c); the leader whose timer they set
+ * stays while the calling thread runs, since an exec takes its place only once
+ * the process's other threads have ended (`exec_take_leader`). The i386 forms
+ * with their own timespec and timeval are marked as their table is filled
  * (`ia32_syscall_init`).
  */
 static void syscall_clock_unlock(void)
 {
     static syscall_fn_t const calls[] = {
-        sys_clock_gettime,     sys_clock_gettime64,   sys_gettimeofday,    sys_time,
-        sys_nanosleep,         sys_clock_nanosleep,   sys_timerfd_settime, sys_timerfd_gettime,
-        sys_timerfd_settime64, sys_timerfd_gettime64,
+        sys_clock_gettime,
+        sys_clock_gettime64,
+        sys_gettimeofday,
+        sys_time,
+        sys_nanosleep,
+        sys_clock_nanosleep,
+        sys_timerfd_settime,
+        sys_timerfd_gettime,
+        sys_timerfd_settime64,
+        sys_timerfd_gettime64,
+        sys_setitimer,
+        sys_getitimer,
+        sys_alarm,
     };
     uint32_t i;
 
@@ -4640,6 +4658,8 @@ void init_syscall(void)
     syscall_unlock(SYSCALL_ABI_IA32, sys_sched_yield);
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_getrusage);
     syscall_unlock(SYSCALL_ABI_IA32, sys_getrusage);
+    syscall_unlock(SYSCALL_ABI_NATIVE, sys_sched_getaffinity);
+    syscall_unlock(SYSCALL_ABI_IA32, sys_sched_getaffinity);
     /* An end takes the big lock in the parts that need it
      * (`proc_exit_cleanup`). */
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_exit);
