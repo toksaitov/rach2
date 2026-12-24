@@ -56,7 +56,8 @@ PASSWORD = os.path.join(REPO, "krffs/rach2_demo_password")
 ROOT = "rach2.rootimage=GPTID=6e697873-7973-4d31-8000-000000000001,1:/nixos/root.ext2"
 RECORD = "record.json"
 # The files a prepared directory is made from or by, beside its builds.
-INPUTS = (NIX_INIT, MKDISK, os.path.join(REPO, "nix/boot/mkroot.sh"), os.path.abspath(__file__))
+INPUTS = (NIX_INIT, MKDISK, os.path.join(REPO, "nix/boot/mkroot.sh"),
+          os.path.join(REPO, "tools/image/extprofile.sh"), os.path.abspath(__file__))
 # What default.nix serves, by name; greet-3 goes to a cache of its own,
 # unsigned.
 SERVED = ("bc", "figlet", "hello", "libev", "tree", "greet-1", "greet-2", "stdenv")

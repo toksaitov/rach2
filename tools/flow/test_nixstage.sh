@@ -108,7 +108,7 @@ program "$w/bin/stop" << EOF || exit 1
 [ "\$*" != "\$(cat "$w/at" 2> /dev/null)" ] || kill -TERM "\$(cat "$w/pid")"
 EOF
 program "$w/bin/mount" << EOF || exit 1
-# -o bind FROM DIR, or -t ext2 LOOP DIR for the root image.
+# -o bind FROM DIR, or -t TYPES LOOP DIR for the root image.
 from=\$3
 if [ "\$1" = -t ]; then
     u=\$(od -An -tx1 -j1128 -N16 "$image" | tr -d ' \\n')

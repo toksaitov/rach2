@@ -275,7 +275,7 @@ mount_data()
         0 | 1) ;;
         *) fail "e2fsck -p did not mend $p" ;;
     esac
-    { mkdir -p /data && mount -t ext2 "$p" /data; } || fail "$p would not mount on /data"
+    { mkdir -p /data && mount -t ext4,ext3,ext2 "$p" /data; } || fail "$p would not mount on /data"
     spec > /dev/null
 }
 
@@ -295,8 +295,8 @@ settle()
     flush /data || fail "the replaced paths could not be settled"
 }
 
-# uuid: print the UUID of the ext2 file system on standard input, the 16
-# bytes at 1128; fail when they do not read.
+# uuid: print the UUID of the ext2, ext3 or ext4 file system on standard input,
+# the 16 bytes at 1128; fail when they do not read.
 uuid()
 {
     u=$(od -An -tx1 -j1128 -N16 | tr -d ' \n') && [ "${#u}" -eq 32 ] && echo "$u"
@@ -375,7 +375,7 @@ open_image()
     root=1
     loopctl attach $image || { root=; fail "$image would not attach to a loop device"; }
     loop=$(image_loop)
-    mount -t ext2 "/dev/loop$loop" "$mnt" || fail "$image would not mount"
+    mount -t ext4,ext3,ext2 "/dev/loop$loop" "$mnt" || fail "$image would not mount"
 }
 
 close_image()
@@ -812,7 +812,7 @@ stage()
 
     if replaces; then
         # Until the new image has its name, the one it replaces is named too.
-        u=$(gzip -dc $STAGE/root.ext2.gz | uuid) || fail "$STAGE/root.ext2.gz holds no ext2 file system"
+        u=$(gzip -dc $STAGE/root.ext2.gz | uuid) || fail "$STAGE/root.ext2.gz holds no file system"
         was=
         ! listed $home unfinished || was=$(cat $UNFINISHED) || fail "$UNFINISHED does not read"
         { printf '%s\n' ${was:+"$was"} "$u" > $UNFINISHED.new && flush /data && mv -f $UNFINISHED.new $UNFINISHED &&

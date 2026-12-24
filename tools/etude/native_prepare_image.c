@@ -14,7 +14,8 @@
 #include "native_prepare.h"
 #include "sha256.h"
 
-/* The one ext2 profile of Rach2's volumes, as tools/setup/ext2_profile.sh. */
+/* The features of the ext2 roots made here, those of an old volume of Rach2's:
+ * inodes of 128 bytes and no extra_isize. */
 #define EXT2_PROFILE                                                                           \
     "sparse_super,large_file,filetype,^dir_index,resize_inode,^ext_attr,^has_journal,^extent," \
     "^64bit,^flex_bg,^metadata_csum,^huge_file,^dir_nlink,^extra_isize"
