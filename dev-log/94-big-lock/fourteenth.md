@@ -1,6 +1,6 @@
 # How the fourteenth system was put together
 
-The fourteenth system is a kernel alone, over the thirteenth, 596069cf3 ([thirteenth.md](thirteenth.md)). It is `later/fourteenth`, closed at 18bd2ac75 on 24 December 2026 at 06:17, after a first close at 28883a4b9 at 05:50; times are UTC+6. A branch goes in when a second reader has said yes to it.
+The fourteenth system is a kernel alone, over the thirteenth, 596069cf3 ([thirteenth.md](thirteenth.md)). It is `later/fourteenth`, closed at 6f41557f5 on 24 December 2026 at 06:19, after a first close at 28883a4b9 at 05:50; times are UTC+6. The LENOVO gets it from the twelfth, 98295ec1a, since the thirteenth was taken back there at 06:22. A branch goes in when a second reader has said yes to it.
 
 | Its parts, in the order of the merges | The reader's yes |
 |---|---|
@@ -59,7 +59,7 @@ c47c26293 says that nobody waits for room at a queue that is not full, its rows 
 | 28883a4b9 with `unix.c` of 18bd2ac75 | 1.3 s |
 | `later/unix-room-edge`, 953806c09 | 1.4 s |
 
-The last is loop d's narrower form for the fifteenth: each message that goes wakes the sender's pollers, and only a queue found full wakes the threads asleep in a send.
+The last is loop d's narrower form: each message that goes wakes the sender's pollers, and only a queue found full wakes the threads asleep in a send. It is right, and it joins no version: measured again on a quieter host it saves nothing against the change taken back, 12.5 us for a request and its answer in place of 12.3 (loop d, #6926 at 06:28).
 
 ## Checks
 
@@ -81,7 +81,7 @@ Two loops made the last join at the same time, and the two trees were the same t
 
 ## The kernel and the system
 
-The kernels, linked from the closed head 18bd2ac75: x86-64 `4df55670bc51edf3b121fdc12168a21172469610eacf63800b94fe52e80761d0`, i686 `8be4b42ada7a873bdd01ed59c13a0d4d42592559ba3e8bf41af5e78257e505f2`. The checks above ran on the head before it, whose file system code is the same; `unix-hosttest` passes at this one. [release-system.md](../92-apps/release-system.md) has the system and its twin.
+The kernels, linked from 18bd2ac75, over which the closed head changes only a host test: x86-64 `4df55670bc51edf3b121fdc12168a21172469610eacf63800b94fe52e80761d0`, i686 `8be4b42ada7a873bdd01ed59c13a0d4d42592559ba3e8bf41af5e78257e505f2`. The checks above ran on the head before it, whose file system code is the same; `unix-hosttest` passes at this one. [release-system.md](../92-apps/release-system.md) has the system and its twin.
 
 `link(2)` changed, and yet the system came out with the thirteenth's path, since of the manual pages only those that `nix/system/default.nix` lists are among its sources. The sentence in `nix/Readme.md` that says so gives it a path of its own.
 
