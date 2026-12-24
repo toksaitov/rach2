@@ -6,7 +6,7 @@
 #include "pressure.h"
 
 #include "../arch/arch.h"
-#include "../bkltimer.h"
+#include "../svctimer.h"
 #include "../fs/bcache.h"
 #include "../fs/dcache.h"
 #include "../fs/debugfs.h"
@@ -246,7 +246,7 @@ static volatile int kswapd_busy;
  * tick, the low watermark while it looks once a second. Written with an
  * exchange, read under the frames' lock. */
 static void watch_run(void);
-static struct bkl_timer watch = OWN_TIMER_INIT(watch_run, BKL_TICK_LOAD);
+static struct svc_timer watch = SVC_TIMER_INIT(watch_run);
 volatile uint32_t mem_watch_below;
 
 /* The lock of the rules by which a shortage of memory ends a process, which the
@@ -2121,10 +2121,10 @@ static void watch_run(void)
     short_note(free);
     stall_note(free);
     if (free < wmark_high || direct_failures != 0) {
-        bkl_timer_in(&watch, 1);
+        svc_timer_in(&watch, 1);
         return;
     }
-    bkl_timer_in(&watch, wait);
+    svc_timer_in(&watch, wait);
     (void)arch_atomic_xchg(&mem_watch_below, (uint32_t)wmark_low);
     if (frame_free_count() < wmark_low || (wait == TICK_HZ && heap_short())) {
         mem_watch_low();
@@ -2134,7 +2134,7 @@ static void watch_run(void)
 void mem_watch_low(void)
 {
     if (arch_atomic_xchg(&mem_watch_below, 0u) != 0) {
-        bkl_timer_in(&watch, 1);
+        svc_timer_in(&watch, 1);
     }
 }
 
@@ -2799,7 +2799,7 @@ void mem_start(void)
     if (!kswapd) {
         klog(KLOG_ERR, "memory", "refused: kswapd0: no record");
     }
-    bkl_timer_in(&watch, 1);
+    svc_timer_in(&watch, 1);
     klog(KLOG_INFO, "memory", "watermarks: min %ld low %ld high %ld frames, reserve %ld",
          (long)wmark_min, (long)wmark_low, (long)wmark_high, (long)mem_reserve_frames());
 }

@@ -41,7 +41,7 @@
 
 #include "klog.h"
 
-#include "bkltimer.h"
+#include "svctimer.h"
 #include "kio.h"
 #include "serial.h"
 #include "arch/arch.h"
@@ -663,7 +663,7 @@ static volatile int quiet_on;
 static void quiet_run(void);
 
 /* Runs every QUIET_DRAW_MS while the screen is held for the quiet boot. */
-static struct bkl_timer quiet_timer = OWN_TIMER_INIT(quiet_run, BKL_TICK_CONSOLE);
+static struct svc_timer quiet_timer = SVC_TIMER_INIT(quiet_run);
 
 /* Why the timer is to end the quiet boot (`klog_quiet_ask`), or NULL. */
 static const char *volatile quiet_asked;
@@ -1816,7 +1816,7 @@ void klog_quiet_begin(void)
     textcon_hold_screen();
     progress_drawn = PROGRESS_REDRAW;
     console_unlock(flags);
-    bkl_timer_in(&quiet_timer, MS_TO_TICKS(QUIET_DRAW_MS));
+    svc_timer_in(&quiet_timer, MS_TO_TICKS(QUIET_DRAW_MS));
 }
 
 int klog_quiet(void)
@@ -1867,7 +1867,7 @@ void klog_quiet_ask(const char *why)
 {
     if (quiet_on) {
         quiet_asked = why;
-        bkl_timer_in(&quiet_timer, 1);
+        svc_timer_in(&quiet_timer, 1);
     }
 }
 
@@ -1914,7 +1914,7 @@ static void quiet_run(void)
 {
     quiet_step();
     if (quiet_on) {
-        bkl_timer_in(&quiet_timer, MS_TO_TICKS(QUIET_DRAW_MS));
+        svc_timer_in(&quiet_timer, MS_TO_TICKS(QUIET_DRAW_MS));
     }
 }
 

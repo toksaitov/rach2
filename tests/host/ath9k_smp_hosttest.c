@@ -31,7 +31,7 @@
  * host-deps: rach2/sys/network/wireless/crypto/tkip.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/fiber_host.c
- * host-deps: rach2/sys/lib/crc32.c tests/host/compat/bkltimer_host.c
+ * host-deps: rach2/sys/lib/crc32.c tests/host/compat/svctimer_host.c
  * host-cflags: -DTICK_HZ=1000
  *
  * Each processor is a call on a stack of its own (fiber_host.c). At any
@@ -56,7 +56,7 @@
  * use, or none and prints the places for an N of 0: for a reader who wants to
  * know what one of them is for.
  */
-#include "compat/bkltimer_host.h"
+#include "compat/svctimer_host.h"
 #include "compat/fiber_host.h"
 
 /** The looks due when a millisecond passes: the first processor's, or left
@@ -64,11 +64,11 @@
  * worker's accesses. */
 static int looks_pass(void);
 
-#define bkl_timers_pass looks_pass
+#define svc_timers_pass looks_pass
 #define main            ath9k_trial_main
 #include "ath9k_trial_hosttest.c"
 #undef main
-#undef bkl_timers_pass
+#undef svc_timers_pass
 
 /* The most turns of a run, twice what one with the lock takes: one
  * without it may go round for ever. */
@@ -134,7 +134,7 @@ static int looks_pass(void)
     while (serving)
         give_way();
     left = !left && (rnd() & 1);
-    return left ? 0 : bkl_timers_pass();
+    return left ? 0 : svc_timers_pass();
 }
 
 /** Whether the lock is left out at the place that returns to `at`. */
@@ -315,7 +315,7 @@ static void second(void)
             messages++;
             in_worker++;
         } else {
-            in_worker += (unsigned)bkl_timers_pass();
+            in_worker += (unsigned)svc_timers_pass();
         }
         serving = 0;
         give_way();

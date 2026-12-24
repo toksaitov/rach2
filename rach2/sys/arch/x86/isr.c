@@ -1155,7 +1155,6 @@ static void irq_dispatch(isr_params_t *params, int timer_kind)
     struct bkl_entry_saved saved;
     int queue = (timer_kind & APIC_HR_QUEUE) != 0;
     int after = queue && (timer_kind & APIC_HR_TICK) != 0 && !timer_tick_shared();
-    uint64_t t = arch_cycles();
 
     irq_enter();
     bkl_entry_push(&saved, (uint32_t)params->vector, -1, 0, 0);
@@ -1164,18 +1163,14 @@ static void irq_dispatch(isr_params_t *params, int timer_kind)
     } else {
         if (queue && !after) {
             apic_queue_interrupt(params);
-            t = bkl_tick_charge(BKL_TICK_QUEUE, t);
         }
         if ((timer_kind & APIC_HR_TICK) != 0) {
             _dispatch(params);
         } else if ((timer_kind & APIC_HR_SLICE) != 0) {
             apic_slice_interrupt();
-            (void)bkl_tick_charge(BKL_TICK_SLICE_END, t);
         }
         if (after) {
-            t = arch_cycles();
             apic_queue_interrupt(params);
-            (void)bkl_tick_charge(BKL_TICK_QUEUE, t);
         }
     }
     bkl_entry_pop(&saved);
@@ -1378,15 +1373,6 @@ static void irq_leave_chain(struct percpu *cpu)
     sched_irq_exit();
 }
 
-/** Charge the cycles since `begun` to row `row` of `bkl/tick` when the
- * interrupt is the local timer's, as `timer` says. */
-static void timer_charge(int timer, int row, uint64_t begun)
-{
-    if (timer) {
-        (void)bkl_tick_charge(row, begun);
-    }
-}
-
 void _irq_router(isr_params_t *params)
 {
     int eoi_word_set = lapic_eoi_enter();
@@ -1394,7 +1380,6 @@ void _irq_router(isr_params_t *params)
     int timer = timer_vector(params->vector);
     uint32_t wake_irq = timer ? waketime_clock() : 0;
     int locked = 1, timer_kind;
-    uint64_t begun = arch_cycles();
 #if defined(__x86_64__)
     uintptr_t fp = (uintptr_t)params->rbp;
 #else
@@ -1419,7 +1404,6 @@ void _irq_router(isr_params_t *params)
         count_up(&vector_count[params->vector - 32]);
         count_up(&cpu_vector_count[arch_cpu_id()][params->vector - 32]);
         bkl_frame_push(0); /* isr_leave pops it as a tick's without the lock */
-        timer_charge(timer, BKL_TICK_STALE, begun);
         irq_time_exit(cpu);
         return;
     }
@@ -1467,7 +1451,6 @@ void _irq_router(isr_params_t *params)
     }
 
     if (lines_apic) {
-        timer_charge(timer, BKL_TICK_ENTER, begun);
         irq_dispatch(params, timer_kind);
         if (params->vector != IRQ_VECTOR(0)) {
             lapic_eoi((uint32_t)params->vector, eoi_word_set);
@@ -1475,7 +1458,6 @@ void _irq_router(isr_params_t *params)
         if (timer) {
             apic_hr_leave(params->vector);
         }
-        timer_charge(timer, BKL_TICK_INTERRUPT, begun);
         irq_leave_chain(cpu);
         return;
     }

@@ -13,7 +13,7 @@
  */
 
 #include "tty.h"
-#include "../bkltimer.h"
+#include "../svctimer.h"
 #include "../proc/tgroup.h"
 #include "../proc/sched.h"
 #include "../proc/smp.h"
@@ -60,7 +60,7 @@ static void console_run(void);
 
 /* What the console has to do that no interrupt of its serial port brings
  * (`console_next`). */
-static struct bkl_timer console_timer = OWN_TIMER_INIT(console_run, BKL_TICK_CONSOLE);
+static struct svc_timer console_timer = SVC_TIMER_INIT(console_run);
 
 /* VTIME's unit, a tenth of a second, in milliseconds. */
 #define TTY_VTIME_MS 100u
@@ -335,7 +335,7 @@ void tty_set_owner(struct tty *t, int sid, int pgid, uint64_t serial)
     t->fg_serial = serial;
     tty_unlock(t, flags);
     if (t == &console_tty && sid != 0 && serial_data_available()) {
-        bkl_timer_in(&console_timer, 1); /* what was typed for no session */
+        svc_timer_in(&console_timer, 1); /* what was typed for no session */
     }
 }
 
@@ -1845,9 +1845,9 @@ static uint32_t console_read_wait(int take)
 static void console_next(int more)
 {
     if (more || !serial_rx_irq_on()) {
-        bkl_timer_in(&console_timer, 1);
+        svc_timer_in(&console_timer, 1);
     } else if (serial_rx_line_high()) {
-        bkl_timer_in(&console_timer, console_read_wait(0));
+        svc_timer_in(&console_timer, console_read_wait(0));
     }
 }
 

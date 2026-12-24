@@ -3189,12 +3189,6 @@ int64_t timer_tick_at(uint64_t tick)
 {
     return (int64_t)tick * TICK_NS;
 }
-/** Nothing is charged here. */
-uint64_t bkl_tick_charge(int part, uint64_t start)
-{
-    (void)part;
-    return start;
-}
 /** Model the speaker's ports: 0x61, and channel 2's count, low byte first. */
 void outb(uint16_t port, uint8_t val)
 {

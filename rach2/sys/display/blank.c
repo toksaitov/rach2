@@ -14,7 +14,7 @@
 #include "backlight.h"
 #include "fb.h"
 #include "textcon.h"
-#include "../bkltimer.h"
+#include "../svctimer.h"
 #include "../cmdline.h"
 #include "../drm/drm_blank.h"
 #include "../kio.h"
@@ -62,7 +62,7 @@ static void blank_run(void);
 /* The end of the countdown, or an unblank asked for. A poke of a screen that
  * is not blank starts nothing: the timer runs at the time the countdown had,
  * and waits for what the pokes since have added. */
-static struct bkl_timer blank_timer = OWN_TIMER_INIT(blank_run, BKL_TICK_CONSOLE);
+static struct svc_timer blank_timer = SVC_TIMER_INIT(blank_run);
 
 /** The tick is stored before `blanked` is read, with a full barrier between, as
  * `blank_run` stores `blanked` before it reads the tick again: a poke on
@@ -75,7 +75,7 @@ void console_poke(void)
         unblank_why = "by a key or a mouse move";
         if (!unblank_asked) { /* a start puts the timer off by half a tick */
             unblank_asked = 1;
-            bkl_timer_in(&blank_timer, 1);
+            svc_timer_in(&blank_timer, 1);
         }
     }
 }
@@ -89,7 +89,7 @@ static void blank_count(void)
     uint32_t passed = (uint32_t)kernel_ticks - last_poke;
 
     if (!blanked && limit != 0) {
-        bkl_timer_in(&blank_timer, passed < limit ? limit - passed : 1u);
+        svc_timer_in(&blank_timer, passed < limit ? limit - passed : 1u);
     }
     console_unlock(flags);
 }
@@ -242,7 +242,7 @@ void console_set_blank_time(unsigned int seconds)
         unblank_why = "by the escape";
         unblank_asked = 1;
     }
-    bkl_timer_in(&blank_timer, 1); /* which counts by the new time */
+    svc_timer_in(&blank_timer, 1); /* which counts by the new time */
 }
 
 void console_blank_now(void)

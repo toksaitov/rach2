@@ -7,7 +7,7 @@
  * big-endian.
  */
 
-#include "../../bkltimer.h"
+#include "../../svctimer.h"
 #include "../../hrtimer.h"
 #include "../../klog.h"
 #include "../../lib/lockdep.h"
@@ -322,7 +322,7 @@ static struct ip_hold {
 
 /* The timer of the searches, started for the next step of any. */
 static void ip_hold_step(void);
-static struct bkl_timer ip_hold_timer = NET_TIMER_INIT(ip_hold_step, BKL_TICK_IP_FRAG);
+static struct svc_timer ip_hold_timer = NET_TIMER_INIT(ip_hold_step);
 
 static int ip_fragment_to(struct netdev *out, const uint8_t *mac, const uint8_t *hdr,
                           const uint8_t *payload, uint16_t plen, uint32_t mtu, uint8_t *buf);
@@ -401,7 +401,7 @@ static void ip_hold_put(struct netdev *out, uint32_t hop, const uint8_t *hdr,
     h->len = len;
     h->mtu = mtu;
     h->datagram = copy;
-    bkl_timer_by(&ip_hold_timer, due);
+    svc_timer_by(&ip_hold_timer, due);
     if (!search) {
         arp_request(out, hop);
     }
@@ -500,7 +500,7 @@ static void ip_hold_step(void)
             continue;
         }
         if ((int32_t)(now - ip_hold[i].due) < 0) {
-            bkl_timer_by(&ip_hold_timer, ip_hold[i].due);
+            svc_timer_by(&ip_hold_timer, ip_hold[i].due);
             continue;
         }
         if (ip_hold[i].probes >= IP_HOLD_PROBES) {
@@ -513,7 +513,7 @@ static void ip_hold_step(void)
                 ip_hold[j].due = now + IP_HOLD_STEP;
             }
         }
-        bkl_timer_by(&ip_hold_timer, now + IP_HOLD_STEP);
+        svc_timer_by(&ip_hold_timer, now + IP_HOLD_STEP);
         arp_request(out, hop);
     }
 }
@@ -1882,7 +1882,6 @@ void ip_loop_ns_gone(const struct netns *ns)
 static void loop_timer_run(struct hrtimer *timer)
 {
     struct loop_queue *q = rb_entry(timer, struct loop_queue, timer);
-    uint64_t start = arch_cycles();
     int idle = sched_all_idle();
 
     spin_lock(&q->lock);
@@ -1892,7 +1891,6 @@ static void loop_timer_run(struct hrtimer *timer)
     }
     spin_unlock(&q->lock);
     (void)loop_drain(q, IP_LOOP_FROM_TIMER);
-    (void)bkl_tick_charge(BKL_TICK_IP_LOOP, start);
 }
 
 void ip_loop_init(void)

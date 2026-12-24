@@ -4,7 +4,7 @@
  *
  * host-deps: rach2/sys/lib/kfmt.c rach2/sys/lib/kstd.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
- * host-deps: rach2/sys/tick.c tests/host/compat/bkltimer_host.c
+ * host-deps: rach2/sys/tick.c tests/host/compat/svctimer_host.c
  * host-cflags: -DRACH2_HOST_CPU
  *
  * klog.c is included rather than linked, so each case can put the ring and the
@@ -430,7 +430,7 @@ void console_unlock(uint32_t flags)
 
 /* Every processor outside an NMI. */
 struct percpu cpu_table[NR_CPUS];
-#include "compat/bkltimer_host.h"
+#include "compat/svctimer_host.h"
 
 /** The owner's end at a wait's turn, while `relax_frees`. */
 static void relax_turn(void)
@@ -1316,7 +1316,7 @@ static unsigned quiet_ticks(unsigned n)
 
     for (i = 0; i < n && klog_quiet(); i++) {
         kernel_ticks++;
-        (void)bkl_timers_pass();
+        (void)svc_timers_pass();
     }
     return i;
 }
@@ -1329,16 +1329,16 @@ static void quiet_rows(void)
     reset();
     klog_quiet_begin();
     CHECK("the quiet boot starts its timer",
-          bkl_timer_left(&quiet_timer) == MS_TO_TICKS(QUIET_DRAW_MS));
+          svc_timer_left(&quiet_timer) == MS_TO_TICKS(QUIET_DRAW_MS));
     CHECK("and ends after 5 seconds of silence", quiet_ticks(60u * TICK_HZ) == 5u * TICK_HZ);
-    CHECK("with its timer", bkl_timer_left(&quiet_timer) < 0);
+    CHECK("with its timer", svc_timer_left(&quiet_timer) < 0);
     klog_quiet_begin();
     CHECK("it goes on until it is asked to end", quiet_ticks(TICK_HZ) == TICK_HZ);
-    CHECK("drawing 25 times a second", bkl_timer_left(&quiet_timer) == MS_TO_TICKS(QUIET_DRAW_MS));
+    CHECK("drawing 25 times a second", svc_timer_left(&quiet_timer) == MS_TO_TICKS(QUIET_DRAW_MS));
     klog_quiet_ask("Esc");
     CHECK("and ends at the next tick then", quiet_ticks(TICK_HZ) == 1u && !klog_quiet());
-    (void)bkl_timers_pass();
-    CHECK("and the timer is not started again", bkl_timer_left(&quiet_timer) < 0);
+    (void)svc_timers_pass();
+    CHECK("and the timer is not started again", svc_timer_left(&quiet_timer) < 0);
     kernel_ticks = 0;
 }
 

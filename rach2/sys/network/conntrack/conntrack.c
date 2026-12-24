@@ -17,7 +17,7 @@
 #include "../ip/ip.h"
 #include "../ip6/ip6.h"
 #include "../tcp/tcp.h"
-#include "../../bkltimer.h"
+#include "../../svctimer.h"
 #include "../../lib/krandom.h"
 #include "../../lib/kerrno.h"
 #include "../../lib/kstring.h"
@@ -98,7 +98,7 @@ static uint32_t last_id;
 
 /* The timer of the sweeps, which runs while there is a flow. */
 static void ct_sweep(void);
-static struct bkl_timer sweeper = NET_TIMER_BESIDE_INIT(ct_sweep, BKL_TICK_NETLINK);
+static struct svc_timer sweeper = NET_TIMER_BESIDE_INIT(ct_sweep);
 
 /** Add one byte to a Jenkins one-at-a-time hash. */
 static uint32_t ct_hash_byte(uint32_t h, uint8_t b)
@@ -298,7 +298,7 @@ static void ct_sweep(void)
     spin_lock(&ct_lock);
     ct_reap(CT_SWEEP, tick_count());
     if (count) {
-        bkl_timer_in(&sweeper, TICK_HZ);
+        svc_timer_in(&sweeper, TICK_HZ);
     }
     spin_unlock(&ct_lock);
 }
@@ -352,7 +352,7 @@ static int ct_insert(struct ct_flow *f)
     d->flows = f;
     d->count++;
     if (count++ == 0) {
-        bkl_timer_in(&sweeper, TICK_HZ);
+        svc_timer_in(&sweeper, TICK_HZ);
     }
     return 1;
 }

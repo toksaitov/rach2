@@ -39,7 +39,7 @@
 
 #include "virtio_net.h"
 
-#include "../../bkltimer.h"
+#include "../../svctimer.h"
 #include "../../fs/synthfs.h"
 #include "../../fs/sysfs.h"
 #include "../../klog.h"
@@ -129,7 +129,7 @@ static const char *vnet_err = "no virtio network device";
 static int vnet_registered;
 
 static void vnet_poll_all(void);
-static struct bkl_timer vnet_timer = NET_TIMER_INIT(vnet_poll_all, BKL_TICK_NETDEV);
+static struct svc_timer vnet_timer = NET_TIMER_INIT(vnet_poll_all);
 
 static int vnet_init(struct netdev *nd, int nth);
 static void vnet_interface(struct vnet *v, struct netdev *nd);
@@ -797,7 +797,7 @@ static int vnet_start(struct vnet *v, struct netdev *nd)
     virtio_driver_bound(d);
     if (v->polled) {
         flags = net_lock();
-        bkl_timer_soon(&vnet_timer);
+        svc_timer_soon(&vnet_timer);
         net_unlock(flags);
     }
     return 0;
@@ -1002,7 +1002,7 @@ static void vnet_poll_all(void)
     for (i = 0; i < VNET_MAX; i++) {
         if (vnets[i].up && vnets[i].polled) {
             vnet_poll(&vnets[i]);
-            bkl_timer_soon(&vnet_timer);
+            svc_timer_soon(&vnet_timer);
         }
     }
 }

@@ -1242,13 +1242,6 @@ uint64_t arch_cycles(void)
     return 0;
 }
 
-/** Nothing is charged here. */
-uint64_t bkl_tick_charge(int part, uint64_t start)
-{
-    (void)part;
-    return start;
-}
-
 /** The boot processor. */
 uint32_t vtd_hw_apic_id(void)
 {

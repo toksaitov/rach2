@@ -6,7 +6,7 @@
  * host-deps: rach2/sys/tick.c rach2/sys/kbd.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/spinlock_host.c
- * host-deps: tests/host/compat/bkltimer_host.c tests/host/compat/hrtimer_host.c
+ * host-deps: tests/host/compat/svctimer_host.c tests/host/compat/hrtimer_host.c
  * host-cflags: -DTICK_HZ=1000
  *
  * The file is included whole. Its consumers are models: the event devices,
@@ -15,7 +15,7 @@
  */
 
 #include "input.c"
-#include "compat/bkltimer_host.h"
+#include "compat/svctimer_host.h"
 #include "compat/hrtimer_host.h"
 
 int printf(const char *format, ...);
@@ -293,7 +293,7 @@ static void tick_to(uint32_t to)
     while (clock_ms != to) {
         clock_ms++;
         (void)hrtimers_pass();
-        (void)bkl_timers_pass();
+        (void)svc_timers_pass();
     }
 }
 
@@ -304,7 +304,7 @@ static void tick_by_10ms(uint32_t to)
     while (clock_ms != to) {
         clock_ms += 10u;
         (void)hrtimers_pass();
-        (void)bkl_timers_pass();
+        (void)svc_timers_pass();
     }
 }
 

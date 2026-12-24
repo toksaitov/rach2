@@ -42,7 +42,7 @@
 #include "../net_hook.h"
 #include "../netconf.h"
 #include "../driver/netdev.h"
-#include "../../bkltimer.h"
+#include "../../svctimer.h"
 #include "../../serial.h"
 #include "../../lib/holds.h"
 #include "../../lib/kstring.h"
@@ -88,7 +88,7 @@ static void tcp_timers_run(void);
  * deadlines holds a block only while it serves it. `tcp_timer_tick` is the
  * tick count it is started for, 0 for none, and `tcp_timer_runs` is set while
  * its work runs, which starts it once at its end (`tcp_timer_by`). */
-static struct bkl_timer tcp_timer = NET_TIMER_BESIDE_INIT(tcp_timers_run, BKL_TICK_TCP);
+static struct svc_timer tcp_timer = NET_TIMER_BESIDE_INIT(tcp_timers_run);
 static uint64_t tcp_timer_tick;
 static int tcp_timer_runs;
 
@@ -281,7 +281,7 @@ static void tcb_put(struct tcb *tcb)
 
 /**
  * Have `tcp_timer` run once the low half of the tick count is `due`, the next
- * tick at the earliest, unless it runs sooner already, as `bkl_timer_by` does
+ * tick at the earliest, unless it runs sooner already, as `svc_timer_by` does
  * for the timers whose times one lock guards. Nothing in a panic, which
  * runs no timer. The caller holds `tcp_table_lock`.
  */
@@ -296,7 +296,7 @@ static void tcp_timer_by(uint32_t due)
     }
     tcp_timer_tick = tick;
     if (!tcp_timer_runs) {
-        bkl_timer_at(&tcp_timer, timer_tick_at(tick));
+        svc_timer_at(&tcp_timer, timer_tick_at(tick));
     }
 }
 
@@ -3726,7 +3726,7 @@ static void tcp_timers_run(void)
     }
     tcp_timer_runs = 0;
     if (tcp_timer_tick != 0) {
-        bkl_timer_at(&tcp_timer, timer_tick_at(tcp_timer_tick));
+        svc_timer_at(&tcp_timer, timer_tick_at(tcp_timer_tick));
     }
     spin_unlock_irqrestore(&tcp_table_lock, flags);
 }

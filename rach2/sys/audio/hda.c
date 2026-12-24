@@ -4535,7 +4535,6 @@ static void hda_timer_start(void)
  * its end starts the timer again (hda_serve). */
 static void hda_timer_run(struct hrtimer *timer)
 {
-    uint64_t start = arch_cycles();
     uint32_t now, wanted, flags;
 
     (void)timer;
@@ -4550,7 +4549,6 @@ static void hda_timer_run(struct hrtimer *timer)
     if (wanted)
         hda_service_kick(wanted);
     hda_timer_start();
-    (void)bkl_tick_charge(BKL_TICK_HDA, start);
 }
 
 #ifndef RACH2_HOSTTEST

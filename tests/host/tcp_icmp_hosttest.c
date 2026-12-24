@@ -7,7 +7,7 @@
  * host-deps: tests/host/compat/kheap_host.c
  * host-deps: tests/host/compat/pressure_host.c
  * host-deps: rach2/sys/tick.c
- * host-deps: rach2/sys/lib/rbtree.c tests/host/compat/bkltimer_host.c
+ * host-deps: rach2/sys/lib/rbtree.c tests/host/compat/svctimer_host.c
  * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/atomic_host.c
  * host-deps: rach2/sys/network/net_hook.c tests/host/compat/net_beside_none.c
  *
@@ -292,7 +292,7 @@ int ip_tx_from(uint32_t src, uint32_t dst, uint8_t proto, const uint8_t *payload
     return ip_tx(dst, proto, payload, len, ttl);
 }
 
-#include "compat/bkltimer_host.h"
+#include "compat/svctimer_host.h"
 #include "compat/tcp_net.h"
 
 #include "../../rach2/sys/network/tcp/tcp.c"
@@ -438,7 +438,7 @@ static void test_syn_sent(void)
     CHECK("counted in AttemptFails", net_mib.tcp_attempt_fails == fails0 + 1);
     for (i = 0; i < 4 * TICK_HZ; i++) {
         kernel_ticks++;
-        bkl_timers_pass();
+        svc_timers_pass();
     }
     CHECK("and the SYN is not sent again", n_segs == 0);
     tcp_close(&sock);
@@ -469,7 +469,7 @@ static void test_no_neighbour(void)
     conn = start_open(&sock, &iss);
     for (i = 0; i < 2 * TICK_HZ; i++) {
         kernel_ticks++;
-        bkl_timers_pass();
+        svc_timers_pass();
     }
     CHECK("an unanswered SYN is sent again",
           n_segs == 1 && segs[0].flags == F_SYN && segs[0].seq == iss);
@@ -488,7 +488,7 @@ static void test_no_neighbour(void)
     (void)tcp_shutdown(&sock, 0, 1);
     for (i = 0; i < 2 * TICK_HZ; i++) {
         kernel_ticks++;
-        bkl_timers_pass();
+        svc_timers_pass();
     }
     CHECK("a FIN sent again counts in RetransSegs alone",
           net_mib.tcp_retrans_segs > all && net_mib.tcp_syn_retrans == syns);

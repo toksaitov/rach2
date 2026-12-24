@@ -5,7 +5,7 @@
  * host-deps: rach2/sys/tty/n_tty.c rach2/sys/wcwidth.c
  * host-deps: tests/host/compat/fd_flat.c tests/host/compat/bkl_held.c
  * host-deps: tests/host/compat/atomic_host.c tests/host/compat/spinlock_host.c
- * host-deps: tests/host/compat/mutex_none.c tests/host/compat/bkltimer_host.c
+ * host-deps: tests/host/compat/mutex_none.c tests/host/compat/svctimer_host.c
  * host-deps: tests/host/compat/tasklist_none.c
  * host-deps: tests/host/compat/rcu_none.c tests/host/compat/ids_root.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
@@ -104,7 +104,7 @@
 #undef wq_wait_event
 int wq_wait_event(wait_queue_t *wq, wq_cond_fn cond, void *arg);
 #include "tty/tty.c"
-#include "compat/bkltimer_host.h"
+#include "compat/svctimer_host.h"
 #include "tty/pty.c"
 
 extern int printf(const char *format, ...);
@@ -946,7 +946,7 @@ static int console_ticks(unsigned int n)
 
     while (n-- > 0) {
         kernel_ticks++;
-        ran += bkl_timers_pass();
+        ran += svc_timers_pass();
     }
     return ran;
 }
@@ -965,7 +965,7 @@ static void console_poll_backup(void)
     serial_irq_on = 0;
     serial_services = 0;
     irq_enabled = 0;
-    bkl_timer_stop(&console_timer);
+    svc_timer_stop(&console_timer);
     tty_console_init();
     (void)console_ticks(3);
     CHECK(serial_services == 3, "the timer reads a port whose interrupt is off at each tick");
@@ -1027,14 +1027,14 @@ static void console_ring_rest(void)
     serial_pos = 0;
     serial_len = 2 * TTY_PUMP_BUDGET;
     console_service();
-    CHECK(serial_pos == TTY_PUMP_BUDGET && bkl_timer_left(&console_timer) == 1,
+    CHECK(serial_pos == TTY_PUMP_BUDGET && svc_timer_left(&console_timer) == 1,
           "the interrupt leaves what is past its budget to the timer");
     serial_len = (int)sizeof(many);
     (void)console_ticks(TICK_HZ);
-    CHECK(serial_pos < serial_len && bkl_timer_left(&console_timer) < 0,
+    CHECK(serial_pos < serial_len && svc_timer_left(&console_timer) < 0,
           "a full discipline stops the timer with bytes in the ring");
     tty_set_session(&console_tty, 0, 0, 0);
-    CHECK(bkl_timer_left(&console_timer) < 0, "which no session does not start");
+    CHECK(svc_timer_left(&console_timer) < 0, "which no session does not start");
     serial_pos = serial_len = 0;
     (void)console_ticks(2);
     serial_irq_on = 0;

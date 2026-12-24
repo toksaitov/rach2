@@ -699,7 +699,7 @@ uint32_t drm_vblank_timer_skipped(void)
 static void vblank_timer_run(struct hrtimer *timer)
 {
     struct drm_vblank *v = rb_entry(timer, struct drm_vblank, timer);
-    uint64_t start = arch_cycles(), gone;
+    uint64_t gone;
     int64_t now = vblank_now();
     uint32_t flags = spin_lock_irqsave(&vblank_timer_lock);
     int due = v->timer_on && now >= v->timer_next_ns;
@@ -718,7 +718,6 @@ static void vblank_timer_run(struct hrtimer *timer)
         hrtimer_start(timer, v->timer_next_ns);
     }
     spin_unlock_irqrestore(&vblank_timer_lock, flags);
-    (void)bkl_tick_charge(BKL_TICK_VBLANK, start);
 }
 
 void drm_vblank_unplug(struct drm_device *dev)
