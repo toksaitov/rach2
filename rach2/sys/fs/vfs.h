@@ -812,11 +812,11 @@ struct vfs_mount {
     /* Nonzero once an unmount or the end of its namespace has taken the mount
      * from view, or a pivot_root has and no namespace sees its parent's file
      * system any more (`vfs_hidden_loosen`). It then does not keep its parent,
-     * whose end takes it off (`mounts_off` in vfs.c), linked through `off_next`
-     * with the node it covered in `off_node` until that is let go of. Under the
-     * tree lock. */
+     * whose end takes it off (`vfs_mount_off`), linked through `off_next`
+     * with the node it covered in `off_node` of `off_from` until that is let go
+     * of. Under the tree lock. */
     int loose;
-    struct vfs_mount *off_next;
+    struct vfs_mount *off_next, *off_from;
     void *off_node;
     /* Of its references, those of the fspick(2) contexts on the base of its
      * file system, which an unmount does not find busy. */

@@ -94,7 +94,7 @@ struct vfs_mount {
     int on_parent;                        /* it counts on its parent */
     int loose;                            /* it has left the view and does not keep its parent */
     struct vfs_mount *children, *sibling; /* those on it, for the cases of loose ones */
-    struct vfs_mount *off_next;
+    struct vfs_mount *off_next, *off_from;
     void *off_node;
     int locked;    /* the caller may not take it off */
     int outwaited; /* a lazy unmount waits for its operations no more */
@@ -378,7 +378,7 @@ static int unmounts_wq;
  * lock and not for nothing, or the fixture aborts. It is counted. On
  * `unmounts_wq` another thread ends that mount meanwhile, and lets its base go
  * when it is a bind and its parent when it is a loose mount there; on the other
- * queue the operations on it end. */
+ * queue the operations on it end, or while `op_stays` two seconds go by. */
 static void wq_wait_event_nointr(int *q, int (*ready)(void *), void *arg)
 {
     struct vfs_mount *m = waited_for(arg);
@@ -395,6 +395,9 @@ static void wq_wait_event_nointr(int *q, int (*ready)(void *), void *arg)
             m->parent->children = NULL;
             m->parent->refs--;
         }
+    } else if (op_stays) {
+        kernel_ticks += 2 * TICK_HZ;
+        op_stays--;
     } else {
         m->inprogress = 0;
         m->own_visits = 0;
@@ -517,11 +520,6 @@ static int vfs_mount_index(const struct vfs_mount *m)
 {
     return m->state == VFS_FREE ? -1 : (int)(m - records);
 }
-/** The references on `m` that a bind or a mount on it has. */
-static uint32_t vfs_mount_others(const struct vfs_mount *m)
-{
-    return (records[5].bind_of == m) + (m->children != NULL);
-}
 /** No unmount here has to keep others off a copy, since one thread runs, and no
  * operation is on one. */
 static struct vfs_mount *vfs_copies_shut(const struct vfs_mount *m)
@@ -538,7 +536,7 @@ static void vfs_copies_open(void)
 static int vfs_umount_busy(const struct vfs_mount *m, int spread)
 {
     (void)spread;
-    return m->refs > vfs_mount_others(m);
+    return m->refs > (uint32_t)(records[5].bind_of == m) + (m->children != NULL);
 }
 
 /* The mount marked as going. */
@@ -555,8 +553,9 @@ static void vfs_umount_mark(struct vfs_mount *m)
 static int flusher_comes;
 static struct vfs_mount *ended;
 
-/** Take the marked mount and its copies that go from view. */
-static void vfs_umount_take(void)
+/** Take the marked mount and its copies that go from view; none of them comes
+ * off its parent before its own end. */
+static struct vfs_mount *vfs_umount_take(void)
 {
     int i;
 
@@ -567,6 +566,7 @@ static void vfs_umount_take(void)
     }
     marked->inprogress += flusher_comes;
     marked->own_visits += (uint32_t)(flusher_comes && !op_stays);
+    return NULL;
 }
 
 /** Begin a forced unmount as the type does. */
@@ -1069,6 +1069,6 @@ int main(void)
     loose_cases();
     if (failures)
         return 1;
-    puts("vfs-unmount: result: 39 checks passed");
+    puts("vfs-unmount: result: 42 checks passed");
     return 0;
 }

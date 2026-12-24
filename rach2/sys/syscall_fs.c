@@ -4579,8 +4579,7 @@ void *fd_kept_node(const struct fd_kept *kept, const struct vfs_mount *mnt, void
  * The copy leaves the list under the root's namespace lock, as every holder
  * that `fd_node_holders` finds in a list of its own does, and the orphan's
  * check runs under the same hold; the rest of the release, which may close
- * the description, runs after it. The big lock is taken as a close takes it
- * (`fd_leaves_first`).
+ * the description, runs after it. Such a file alone needs the big lock here.
  */
 void fd_unkeep(struct fd_kept *kept)
 {
@@ -4592,7 +4591,7 @@ void fd_unkeep(struct fd_kept *kept)
     if (!kept) {
         return;
     }
-    big = fd_leaves_first(&kept->e) ? 0 : big_take();
+    big = fd_orphanable(&kept->e) ? big_take() : 0;
     locked = fd_release_lock(&kept->e);
     flags = spin_lock_irqsave(&fd_kept_lock);
     for (link = &fd_kept_list; *link != kept; link = &(*link)->next) {

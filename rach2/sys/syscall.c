@@ -4680,6 +4680,7 @@ static void unlock_file_calls(void)
         sys_chroot,
         sys_sendfile,
         sys_sendfile32,
+        sys_ustat,
     };
     uint32_t i;
 

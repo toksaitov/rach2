@@ -7270,23 +7270,28 @@ static int rename_guarded(struct vfs_mount *mnt, void *olddir, const char *oldna
 /** Whether `c`, a slot of the table, is a mount over a node of the file
  * system `base` shows, one being made or unmounted too, whose place a rename
  * there may move. A record off the hash has given back its hold on the node
- * (`mount_remove`). */
+ * (`mount_remove`). Under the tree lock; or for a first look in a read section
+ * of RCU, beside which the end of the parent takes `c` off it
+ * (`vfs_mount_off`). */
 static int place_on(const struct vfs_mount *c, const struct vfs_mount *base)
 {
-    return c && c->hash_at && mount_base(c->parent) == base;
+    const struct vfs_mount *parent = c ? rcu_dereference(const struct vfs_mount, c->parent) : NULL;
+
+    return parent && c->hash_at && vfs_mount_base(parent) == base;
 }
 
-/** Whether a mount covers a node of the file system `base` shows. */
+/** Whether a mount covers a node of the file system `base` shows, by a first
+ * look for a caller without the tree lock. */
 static int places_on(const struct vfs_mount *base)
 {
-    int i;
+    int i, on = 0;
 
-    for (i = 0; i < vfs_mount_slots(); i++) {
-        if (place_on(vfs_mount_at(i), base)) {
-            return 1;
-        }
+    rcu_read_lock();
+    for (i = 0; i < vfs_mount_slots() && !on; i++) {
+        on = place_on(vfs_mount_at(i), base);
     }
-    return 0;
+    rcu_read_unlock();
+    return on;
 }
 
 /** Whether mount `d` is `c` or a mount below it in the tree. */
@@ -7378,7 +7383,10 @@ static int places_pass(const struct vfs_mount *base, char *now)
         struct vfs_ref at;
         int rc;
 
-        if (!place_on(vfs_mount_at(i), base) || !place_hold(i, base, &at)) {
+        rcu_read_lock();
+        rc = place_on(vfs_mount_at(i), base);
+        rcu_read_unlock();
+        if (!rc || !place_hold(i, base, &at)) {
             continue;
         }
         rc = vfs_node_path(at.mnt, at.node, now, VFS_COVERED_PATH_MAX);
@@ -11034,6 +11042,39 @@ static void mount_remove(struct vfs_mount *m)
     }
 }
 
+struct vfs_mount *vfs_mount_off(struct vfs_mount *c, struct vfs_mount *off)
+{
+    struct vfs_mount *from = c->parent;
+    void *covered = c->covered;
+
+    mount_attach(c, NULL, NULL);
+    if (c->on_parent) {
+        c->on_parent = 0;
+        vfs_mount_put(from);
+    }
+    if (!covered) {
+        return off;
+    }
+    mount_visit_own(from);
+    mount_visit_own(c);
+    c->off_from = from;
+    c->off_node = covered;
+    c->off_next = off;
+    return c;
+}
+
+void vfs_places_put(struct vfs_mount *off)
+{
+    while (off) {
+        struct vfs_mount *next = off->off_next, *from = off->off_from;
+
+        node_put(from, off->off_node);
+        vfs_leave_own(from);
+        vfs_leave_own(off);
+        off = next;
+    }
+}
+
 /** Take back `mount_place` in the hold of the tree lock it was made in; the
  * covered node's hold is the caller's again. */
 static void mount_unplace(struct vfs_mount *m)
@@ -13469,8 +13510,9 @@ static int detach_walk(struct umount_walk *uw, const char *target, struct vfs_mo
  * when the caller's root is below it, as pivot_root(".", ".") leaves it in
  * a new namespace, where runc lets go of it: the mounts the caller's root is
  * below leave their peer groups and stay, as `pivot_hide` leaves them, and
- * the rest are detached. The number of the unmount goes to `*nr`. */
-static int detach_locked(struct vfs_mount *m, int how, uint32_t *nr)
+ * the rest are detached. The number of the unmount goes to `*nr`, and the
+ * places to let go of to `*off` (`vfs_places_put`). */
+static int detach_locked(struct vfs_mount *m, int how, uint32_t *nr, struct vfs_mount **off)
 {
     struct vfs_mount *root;
     int rc = m->state != VFS_ACTIVE ? -EBUSY : 0;
@@ -13488,7 +13530,7 @@ static int detach_locked(struct vfs_mount *m, int how, uint32_t *nr)
     klog(KLOG_INFO, "vfs", "detached: %s", log_path(m->covered_path));
     *nr = ++unmount_number;
     detach_mark(m, root, !m->parent, *nr);
-    vfs_umount_take();
+    *off = vfs_umount_take();
     return 0;
 }
 
@@ -13496,7 +13538,7 @@ static int detach_locked(struct vfs_mount *m, int how, uint32_t *nr)
 int vfs_do_detach(const char *target, int how)
 {
     struct umount_walk uw;
-    struct vfs_mount *m;
+    struct vfs_mount *m, *off = NULL;
     uint32_t nr = 0;
     int rc;
 
@@ -13505,8 +13547,9 @@ int vfs_do_detach(const char *target, int how)
         rc = detach_walk(&uw, target, &m);
     } while (rc == 1);
     if (rc == 0) {
-        rc = detach_locked(m, how, &nr);
+        rc = detach_locked(m, how, &nr, &off);
         vfs_tree_unlock();
+        vfs_places_put(off);
     }
     umount_walk_end(&uw);
     if (rc == 0) {
@@ -13990,16 +14033,19 @@ static int unmount_write(struct vfs_mount *m, const char **what)
 
 /** Take `m`, an unmount of which nothing refuses, from view, and with a number
  * `nr` the mounts that go with it, for whose volume the unmount `nr` answers
- * then. Under the tree lock. */
-static void unmount_hide(struct vfs_mount *m, uint32_t nr)
+ * then. Returns the places to let go of (`vfs_places_put`). Under the tree
+ * lock. */
+static struct vfs_mount *unmount_hide(struct vfs_mount *m, uint32_t nr)
 {
     if (nr) {
         volume_note(m, nr);
         vfs_umount_mark(m);
-        vfs_umount_take();
-    } else if (!vfs_mount_unseen(m)) {
+        return vfs_umount_take();
+    }
+    if (!vfs_mount_unseen(m)) {
         vfs_mount_unsee(m);
     }
+    return NULL;
 }
 
 /** A mount that an operation is on, of `m`, whose unmount has begun, and with
@@ -14058,48 +14104,6 @@ static int unmount_drained(struct vfs_mount *m, int spread)
         mount_count_add(waiters, -1);
     }
     return vfs_umount_busy(m, spread);
-}
-
-/** Take off `m`, which nothing keeps and whose end begins, the mounts still on
- * it, all of them out of view: each has no parent from then on, and a `..` at
- * its root stays there, as on Linux (`__umount_mnt`, fs/namespace.c). Returns
- * those that cover a node, for `places_put`, with an operation of the caller's
- * on each, so that none of them ends before. Under the tree lock. */
-static struct vfs_mount *mounts_off(struct vfs_mount *m)
-{
-    struct vfs_mount *c, *off = NULL;
-
-    vfs_seq_begin();
-    while ((c = m->children) != NULL) {
-        void *covered = c->covered;
-
-        mount_attach(c, NULL, NULL);
-        if (c->on_parent) {
-            c->on_parent = 0;
-            vfs_mount_put(m);
-        }
-        if (covered) {
-            mount_visit(c);
-            c->off_node = covered;
-            c->off_next = off;
-            off = c;
-        }
-    }
-    vfs_seq_end();
-    return off;
-}
-
-/** Let go of the nodes of `m` that the mounts `off` covered (`mounts_off`),
- * whose put may sleep while it frees a directory removed since. */
-static void places_put(struct vfs_mount *m, struct vfs_mount *off)
-{
-    while (off) {
-        struct vfs_mount *next = off->off_next;
-
-        node_put(m, off->off_node);
-        vfs_leave(off);
-        off = next;
-    }
 }
 
 /** The end of the unmount of `m`, no bind, after its operations drained and
@@ -14193,9 +14197,10 @@ static int unmount_mount(struct vfs_mount *m, uint32_t nr)
 
     if (busy || mount_permanent(m)) {
         if (!busy) {
-            unmount_hide(m, nr);
+            off = unmount_hide(m, nr);
         }
         vfs_tree_unlock();
+        vfs_places_put(off);
         return busy ? -EBUSY : 0;
     }
     m->drain_since = (uint32_t)kernel_ticks;
@@ -14204,22 +14209,26 @@ static int unmount_mount(struct vfs_mount *m, uint32_t nr)
     unmounts_draining++;
     busy = unmount_drained(m, spread);
     if (!busy) {
-        unmount_hide(m, nr);
+        off = unmount_hide(m, nr);
     }
     stays = busy || mount_kept(m);
     if (stays) {
         mount_state_set(m, VFS_ACTIVE);
     } else if (m->children) {
-        off = mounts_off(m);
+        vfs_seq_begin();
+        while (m->children) {
+            off = vfs_mount_off(m->children, off);
+        }
+        vfs_seq_end();
     }
     vfs_copies_open();
     unmounts_draining--;
     vfs_tree_unlock();
     wq_wake_all(&unmounts_wq);
+    vfs_places_put(off);
     if (stays) {
         return busy ? -EBUSY : 0;
     }
-    places_put(m, off);
     if (m->bind_of) {
         unmount_bind(m);
         return 0;
