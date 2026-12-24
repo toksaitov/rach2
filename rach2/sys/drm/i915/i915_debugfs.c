@@ -695,7 +695,7 @@ static const struct file_ops gpu_info_ops = {state_read,  NULL, NULL,         NU
 static int32_t state_open(fd_entry_t *e, int fresh)
 {
     struct drm_i915_private *i915 = (struct drm_i915_private *)e->priv;
-    struct i915_gpu_error *err = i915->gt.error;
+    struct i915_gpu_error *err;
     struct state_text *t;
     int32_t rc = 0;
     int taken;
@@ -715,10 +715,11 @@ static int32_t state_open(fd_entry_t *e, int fresh)
         if (rc == 0) {
             rc = err ? state_text_make(t, err) : -ENOMEM;
         }
-        kfree(err);
-    } else if (err) {
-        rc = state_text_make(t, err);
+    } else {
+        err = i915_gpu_error_get(i915);
+        rc = err ? state_text_make(t, err) : 0;
     }
+    i915_gpu_error_put(err);
     if (rc != 0) {
         kfree(t);
         return rc;
@@ -747,14 +748,16 @@ static int32_t gpu_info_open(fd_entry_t *e, int flags)
 static int32_t error_show(void *obj, int arg, char *buf, uint32_t cap)
 {
     struct drm_i915_private *i915 = (struct drm_i915_private *)obj;
+    struct i915_gpu_error *err = i915_gpu_error_get(i915);
     struct emit e;
 
     (void)arg;
     e.buf = buf;
     e.cap = cap;
     e.len = 0;
-    if (i915->gt.error) {
-        error_text(&e, i915, i915->gt.error);
+    if (err) {
+        error_text(&e, i915, err);
+        i915_gpu_error_put(err);
     } else {
         emit_s(&e, "No error state collected\n");
     }
@@ -771,7 +774,8 @@ static int32_t error_store(void *obj, int arg, const char *buf, uint32_t len)
     return (int32_t)len;
 }
 
-static const struct sysfs_attr error_attr = {"error", 0600u, error_show, error_store};
+static const struct sysfs_attr error_attr = {"error", 0600u | SYSFS_SHOW_FREE | SYSFS_STORE_FREE,
+                                             error_show, error_store};
 
 /* ------------------------------------------------------------------------
  * The text files

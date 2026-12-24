@@ -1351,7 +1351,7 @@ static struct evdev *register_relative(const char *name, const char *phys, uint1
     struct evdev *dev;
 
     k_memset(keys, 0, sizeof(keys));
-    dev = evdev_register(name, EVDEV_BUS_I8042, PSMOUSE_VENDOR, product, keys);
+    dev = evdev_make(name, EVDEV_BUS_I8042, PSMOUSE_VENDOR, product, keys);
     if (!dev) {
         return 0;
     }
@@ -1370,6 +1370,7 @@ static struct evdev *register_relative(const char *name, const char *phys, uint1
         evdev_set_prop(dev, INPUT_PROP_POINTING_STICK);
     }
     evdev_set_handler(dev, mouse_event);
+    evdev_register(dev);
     return dev;
 }
 
@@ -2547,17 +2548,17 @@ static int is_cs19_trackpoint(void)
     return param[0] == 0x02 && (param[1] & 0xf0) == 0x20; /* TP_VARIANT_ALPS */
 }
 
-/** Register the pad's event device with the name, numbers and capabilities
+/** Make the pad's event device with the name, numbers and capabilities
  * Linux's psmouse and `alps_init` give it. Returns 0, or -1 when every node
  * is taken. */
-static int register_pad(void)
+static int make_pad(void)
 {
     uint8_t keys[EVDEV_KEY_BYTES];
 
     k_memset(keys, 0, sizeof(keys));
-    pad = ps2mouse_register(priv.flags & F_DUALPOINT ? "AlpsPS/2 ALPS DualPoint TouchPad"
-                                                     : "AlpsPS/2 ALPS GlidePoint",
-                            PSMOUSE_ALPS, keys);
+    pad = ps2mouse_make(priv.flags & F_DUALPOINT ? "AlpsPS/2 ALPS DualPoint TouchPad"
+                                                 : "AlpsPS/2 ALPS GlidePoint",
+                        PSMOUSE_ALPS, keys);
     if (!pad) {
         return -1;
     }
@@ -2708,11 +2709,12 @@ int alps_init(void)
         }
     }
     psmouse_initialize();
-    if (register_pad() < 0) {
+    if (make_pad() < 0) {
         klog(KLOG_WARN, "alps", "register: no event device for the touchpad");
         goto failed;
     }
     mouse_attach_touchpad(pad);
+    evdev_register(pad);
     pktsize = priv.proto_version == PROTO_V4 ? 8 : 6;
     pktcnt = 0;
     out_of_sync = 0;

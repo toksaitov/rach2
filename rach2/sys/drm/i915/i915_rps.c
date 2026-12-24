@@ -899,17 +899,21 @@ static int32_t show_rc6_awake(void *obj, int arg, char *buf, uint32_t cap)
 
 /* Linux's gen6_gt_attrs, in its order. */
 static const struct sysfs_attr freq_attrs[] = {
-    {"gt_act_freq_mhz", 0444u, show_freq_awake, 0},
-    {"gt_cur_freq_mhz", 0444u, show_freq_awake, 0},
-    {"gt_boost_freq_mhz", 0644u, show_freq_awake, store_freq_awake},
-    {"gt_max_freq_mhz", 0644u, show_freq_awake, store_freq_awake},
-    {"gt_min_freq_mhz", 0644u, show_freq_awake, store_freq_awake},
-    {"gt_RP0_freq_mhz", 0444u, show_freq_awake, 0},
-    {"gt_RP1_freq_mhz", 0444u, show_freq_awake, 0},
-    {"gt_RPn_freq_mhz", 0444u, show_freq_awake, 0}};
+    {"gt_act_freq_mhz", 0444u | SYSFS_SHOW_FREE, show_freq_awake, 0},
+    {"gt_cur_freq_mhz", 0444u | SYSFS_SHOW_FREE, show_freq_awake, 0},
+    {"gt_boost_freq_mhz", 0644u | SYSFS_SHOW_FREE | SYSFS_STORE_FREE, show_freq_awake,
+     store_freq_awake},
+    {"gt_max_freq_mhz", 0644u | SYSFS_SHOW_FREE | SYSFS_STORE_FREE, show_freq_awake,
+     store_freq_awake},
+    {"gt_min_freq_mhz", 0644u | SYSFS_SHOW_FREE | SYSFS_STORE_FREE, show_freq_awake,
+     store_freq_awake},
+    {"gt_RP0_freq_mhz", 0444u | SYSFS_SHOW_FREE, show_freq_awake, 0},
+    {"gt_RP1_freq_mhz", 0444u | SYSFS_SHOW_FREE, show_freq_awake, 0},
+    {"gt_RPn_freq_mhz", 0444u | SYSFS_SHOW_FREE, show_freq_awake, 0}};
 
-static const struct sysfs_attr rc6_attrs[] = {{"rc6_enable", 0444u, show_rc6_awake, 0},
-                                              {"rc6_residency_ms", 0444u, show_rc6_awake, 0}};
+static const struct sysfs_attr rc6_attrs[] = {
+    {"rc6_enable", 0444u | SYSFS_SHOW_FREE, show_rc6_awake, 0},
+    {"rc6_residency_ms", 0444u | SYSFS_SHOW_FREE, show_rc6_awake, 0}};
 
 void i915_sysfs_register(struct drm_i915_private *i915)
 {

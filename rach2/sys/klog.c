@@ -663,7 +663,7 @@ static volatile int quiet_on;
 static void quiet_run(void);
 
 /* Runs every QUIET_DRAW_MS while the screen is held for the quiet boot. */
-static struct bkl_timer quiet_timer = BKL_TIMER_INIT(quiet_run, BKL_TICK_CONSOLE);
+static struct bkl_timer quiet_timer = OWN_TIMER_INIT(quiet_run, BKL_TICK_CONSOLE);
 
 /* Why the timer is to end the quiet boot (`klog_quiet_ask`), or NULL. */
 static const char *volatile quiet_asked;
@@ -1909,7 +1909,7 @@ static void quiet_step(void)
     }
 }
 
-/** The function of `quiet_timer`. */
+/** The function of `quiet_timer`, which holds no lock. */
 static void quiet_run(void)
 {
     quiet_step();

@@ -9,6 +9,7 @@
 
 #include "../../klog.h"
 #include "../../lib/kstring.h"
+#include "../../lib/refcount.h"
 #include "../../mm/kheap.h"
 #include "../../rtc.h"
 
@@ -191,6 +192,7 @@ struct i915_gpu_error *i915_gpu_coredump(struct drm_i915_private *i915, uint32_t
     if (!err) {
         return 0;
     }
+    err->refs = 1;
     err->ticks = rtc_ticks_now();
     err->engine_mask = engine_mask;
     copy_str(err->reason, sizeof(err->reason), reason ? reason : "");
@@ -223,6 +225,7 @@ struct i915_gpu_error *i915_gpu_coredump(struct drm_i915_private *i915, uint32_t
 void i915_gpu_error_capture(struct drm_i915_private *i915, uint32_t engine_mask, const char *reason)
 {
     struct i915_gpu_error *err = i915_gpu_coredump(i915, engine_mask, reason);
+    uint32_t flags;
 
     if (!err) {
         klog(KLOG_ERR, "i915", "hang: no memory for the error state");
@@ -230,15 +233,40 @@ void i915_gpu_error_capture(struct drm_i915_private *i915, uint32_t engine_mask,
     }
     make_msg(i915, err);
     klog(KLOG_INFO, "i915", "hang: %s", err->msg);
-    if (i915->gt.error) {
-        kfree(err);
-        return;
+    flags = spin_lock_irqsave(&i915->gt.error_lock);
+    if (!i915->gt.error) {
+        i915->gt.error = err;
+        err = 0;
     }
-    i915->gt.error = err;
+    spin_unlock_irqrestore(&i915->gt.error_lock, flags);
+    i915_gpu_error_put(err);
 }
 
 void i915_gpu_error_clear(struct drm_i915_private *i915)
 {
-    kfree(i915->gt.error);
+    uint32_t flags = spin_lock_irqsave(&i915->gt.error_lock);
+    struct i915_gpu_error *err = i915->gt.error;
+
     i915->gt.error = 0;
+    spin_unlock_irqrestore(&i915->gt.error_lock, flags);
+    i915_gpu_error_put(err);
+}
+
+struct i915_gpu_error *i915_gpu_error_get(struct drm_i915_private *i915)
+{
+    uint32_t flags = spin_lock_irqsave(&i915->gt.error_lock);
+    struct i915_gpu_error *err = i915->gt.error;
+
+    if (err) {
+        ref_get(&err->refs);
+    }
+    spin_unlock_irqrestore(&i915->gt.error_lock, flags);
+    return err;
+}
+
+void i915_gpu_error_put(struct i915_gpu_error *err)
+{
+    if (err && ref_put(&err->refs)) {
+        kfree(err);
+    }
 }

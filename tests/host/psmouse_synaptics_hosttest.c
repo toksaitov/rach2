@@ -9,6 +9,7 @@
  * host-deps: rach2/sys/evdev.c rach2/sys/mouse.c rach2/sys/arch/x86/smbios.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/spinlock_host.c
+ * host-deps: tests/host/compat/mutex_none.c
  * host-deps: tests/host/compat/park_host.c
  *
  * These are the reads and writes of the Lenovo's trial: each file read,
@@ -910,7 +911,8 @@ static void relative_gesture_rows(void)
 {
     CHECK("disable_gesture is serio1's protocol file",
           file_of(1, "disable_gesture") && file_of(1, "disable_gesture")->of_protocol &&
-              file_of(1, "disable_gesture")->attr.mode == 0644u);
+              file_of(1, "disable_gesture")->attr.mode ==
+                  (0644u | SYSFS_SHOW_FREE | SYSFS_STORE_OWN));
     CHECK("and reads 1", reads(1, "disable_gesture", "1\n"));
     CHECK("0 turns the pad's gestures on", store(1, "disable_gesture", "0") == 1 &&
                                                pad_mode == 0x41 &&

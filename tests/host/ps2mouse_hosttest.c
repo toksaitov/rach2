@@ -806,9 +806,9 @@ struct evdev *evdev_reserve(void)
     return (struct evdev *)&mouse_registrations;
 }
 
-/** Record the identity of the registered device. */
-struct evdev *evdev_register_reserved(struct evdev *dev, const char *name, uint16_t bustype,
-                                      uint16_t vendor, uint16_t product, const uint8_t *keys)
+/** Record the identity of the device made. */
+struct evdev *evdev_make_in(struct evdev *dev, const char *name, uint16_t bustype, uint16_t vendor,
+                            uint16_t product, const uint8_t *keys)
 {
     (void)dev;
     (void)keys;
@@ -818,6 +818,12 @@ struct evdev *evdev_register_reserved(struct evdev *dev, const char *name, uint1
     registered_vendor = vendor;
     registered_product = product;
     return (struct evdev *)&mouse_registrations;
+}
+
+/** Do nothing: what is registered is what was made. */
+void evdev_register(struct evdev *dev)
+{
+    (void)dev;
 }
 
 /** Record the mouse's path and capabilities. */

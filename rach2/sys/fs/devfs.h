@@ -95,8 +95,9 @@ int devfs_open_number(int block, uint32_t rdev, int flags);
 
 /** Whether an open of the device `name` needs no big lock either: /dev/null,
  * zero, full, random and urandom, which keep no state of an open, and the
- * terminals, console, tty and ptmx, which have locks of their own (tty.h). The
- * device policy judges under a lock of its own. Any context. */
+ * terminals, console, tty and ptmx, the event devices, and the nodes marked
+ * FILE_OPS_OPENS_UNLOCKED, which have locks of their own (tty.h, evdev.h,
+ * file.h). The device policy judges under a lock of its own. Any context. */
 int devfs_opens_unlocked(const char *name);
 
 /**

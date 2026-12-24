@@ -21,14 +21,13 @@
 #include "arch/arch.h"
 #include "proc/process.h"
 #include "proc/sched.h"
-#include "proc/smp.h"
 #include "proc/wait_queue.h"
 #endif
 
 /*
  * A driver registers its device in an interrupt as often as not, the USB
  * keyboards and mice from the timer's pass of the USB stack, and /sys's
- * entries take heap and the big lock's order, so the entries are not made
+ * entries take heap and locks that sleep, so the entries are not made
  * there. Each registration has a number of its own (`evdev_desc`'s `gen`);
  * `evdev_sysfs_sync` compares the devices registered with those published
  * here, takes away the entries of each that has gone, sending "remove",
@@ -95,10 +94,9 @@ struct input_sys {
 static struct input_sys records[EVDEV_MAX];
 
 /* Held while the records, the parents or the serio ports' tables below
- * change, and while /proc/bus/input is written from them. A removal of
- * entries sleeps until the files being read are done, so the big lock alone
- * does not keep a driver's call out of a sync. The files here take no lock,
- * so whoever holds this one may wait for them. */
+ * change, by a sync or a driver's call, and while /proc/bus/input is written
+ * from them. A removal of entries sleeps until the files being read are done;
+ * the files here take no lock, so whoever holds this one may wait for them. */
 static struct mutex sync_lock;
 
 /** Take `sync_lock`. The boot binds the i8042's mouse with interrupts off,
@@ -1490,9 +1488,8 @@ static int changed(void *arg)
 }
 
 /** The worker, kinputd: sync /sys with the devices, then sleep in an idle
- * wait until a device comes or goes. It takes the big lock for the sync
- * alone, since the tables of /sys rest on it. The count is read before each
- * sync, so a change during one brings another. The tick's switch waits for
+ * wait until a device comes or goes. The count is read before each sync, so a
+ * change during one brings another. The tick's switch waits for
  * its sleeps and the service point after each sync, which the wait does not
  * give when a change came during the sync, as Linux's worker calls
  * cond_resched between works (kernel/workqueue.c:3290-3299). */
@@ -1503,9 +1500,7 @@ static void sync_thread(void)
     arch_irq_enable();
     for (;;) {
         seen = changes();
-        bkl_enter();
         evdev_sysfs_sync();
-        bkl_exit();
         sched_service_point();
         (void)wq_wait_event_idle(evdev_change_queue(), changed, &seen);
     }
@@ -1516,10 +1511,8 @@ void evdev_sysfs_start(void)
     if (thread) {
         return;
     }
-    bkl_enter();
     evdev_sysfs_sync();
     thread = kthread_create("kinputd", sync_thread);
-    bkl_exit();
     if (!thread) {
         klog(KLOG_ERR, "input", "sysfs: worker: refused: no record or stack for it");
         return;

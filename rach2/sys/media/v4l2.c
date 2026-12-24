@@ -25,7 +25,6 @@
 #include "../proc/mutex.h"
 #include "../proc/process.h"
 #include "../proc/sched.h"
-#include "../proc/smp.h"
 #include "../proc/wait_queue.h"
 #include "../syscall.h"
 #include "../timer.h"
@@ -39,9 +38,9 @@
  * time under its sleeping `lock`, Linux's `video_device.lock` and the
  * queue's in one, which is let go while VIDIOC_DQBUF sleeps; a driver's
  * operation is called with that lock held and the spinlock free. A poll and
- * a fault on a mapped buffer take no sleeping lock. None of these takes the
- * big lock. kvideod alone publishes and withdraws the nodes, and holds the
- * big lock for that alone, since the tables of /sys and /dev rest on it.
+ * a fault on a mapped buffer take no sleeping lock. kvideod alone publishes
+ * and withdraws the nodes, and holds none of these locks meanwhile, since the
+ * withdrawal waits for the opens and the reads of attributes under way.
  */
 
 /* The most video devices at once, their minors 0 to 63, and the most
@@ -1807,13 +1806,14 @@ static const struct file_ops v4l2_fops = {NULL,
                                           v4l2_mmap,
                                           NULL,
                                           FILE_OPS_UNLOCKED | FILE_OPS_POLL_UNLOCKED |
-                                              FILE_OPS_MMAP_UNLOCKED | FILE_OPS_ENDS_UNLOCKED};
+                                              FILE_OPS_MMAP_UNLOCKED | FILE_OPS_ENDS_UNLOCKED |
+                                              FILE_OPS_OPENS_UNLOCKED};
 
 /** Open a video node: a file with the device's reference and the default
  * priority; the device's format, at its first open, the driver's answer
- * to TRY_FMT of a zeroed one. ENODEV once the device has gone. The caller
- * found the node under the big lock, which keeps kvideod from withdrawing
- * it, so the reference is taken before anything here can sleep. */
+ * to TRY_FMT of a zeroed one. ENODEV once the device has gone. kvideod's
+ * withdrawal of the node waits for the call (`devfs_node_unregister`), so the
+ * table's reference holds the device until the file has its own. */
 static int32_t v4l2_open(struct devfs_node *node, struct fd_entry *e, int flags)
 {
     struct v4l2_dev *dev = node->priv;
@@ -1909,26 +1909,23 @@ static int32_t show_video(void *obj, int arg, char *buf, uint32_t cap)
     return (int32_t)len;
 }
 
-/** The directory `name` below `parent`, made when absent: its handle, or
- * -errno; `*made` is 1 when it was made here. */
-static int dir_at(int parent, const char *name, int *made)
+/** Send the uevent `action` of `dev` by the path and the variables kept in
+ * it, whole even when the parent takes the directory away meanwhile. */
+static void uevent_send(struct v4l2_dev *dev, const char *action)
 {
-    int h = sysfs_node_child(parent, name, (int)k_strlen(name));
+    char vars[64];
+    uint32_t len = (uint32_t)show_video(dev, 3, vars, sizeof(vars));
 
-    *made = 0;
-    if (h > 0) {
-        return h;
-    }
-    h = sysfs_add_dir(parent, name);
-    *made = h > 0;
-    return h;
+    (void)sysfs_uevent_path(dev->path, "video4linux", action, NULL, vars,
+                            len < sizeof(vars) ? len : sizeof(vars));
 }
 
 /** Publish `dev`: /sys/class/video4linux/videoN below its parent, or below
  * /sys/devices/virtual/video4linux for none, with `name`, `index`, `dev`,
  * `uevent` and the `subsystem` and `device` links, its links in
  * /sys/class/video4linux and /sys/dev/char, its node in /dev, and its add
- * uevent. 0, or -errno with nothing left. Under the big lock. */
+ * uevent. 0, or -errno with nothing left, -ENOENT when the parent goes
+ * meanwhile. */
 static int publish(struct v4l2_dev *dev)
 {
     static const struct sysfs_attr attrs[] = {
@@ -1938,24 +1935,25 @@ static int publish(struct v4l2_dev *dev)
     };
     char link[16];
     uint32_t len = 0, i;
-    int cls, parent = dev->parent ? dev->parent(dev->parent_key) : 0, made, h;
+    int cls, parent = dev->parent ? dev->parent(dev->parent_key) : 0, h;
     int kind = parent > 0 ? sysfs_node_kind(parent) : 0;
 
     text_add(dev->node_name, sizeof(dev->node_name), &len, "video");
     text_num(dev->node_name, sizeof(dev->node_name), &len, (uint32_t)dev->minor);
     dev->node_name[len < sizeof(dev->node_name) ? len : sizeof(dev->node_name) - 1] = '\0';
-    cls = dir_at(sysfs_anchor(SYSFS_CLASS, 0), "video4linux", &made);
+    cls = sysfs_dir_at(sysfs_anchor(SYSFS_CLASS, 0), "video4linux");
     if (cls < 0) {
         return cls;
     }
     if (kind != SYSFS_NODE_DIR && kind != SYSFS_NODE_ANCHOR) {
-        parent = dir_at(sysfs_anchor(SYSFS_DEVICES, 0), "virtual", &made);
+        parent = sysfs_dir_at(sysfs_anchor(SYSFS_DEVICES, 0), "virtual");
         if (parent < 0) {
             return parent;
         }
         kind = 0;
     }
-    dev->glue = dir_at(parent, "video4linux", &dev->glue_made);
+    dev->glue_made = sysfs_node_child(parent, "video4linux", 11) <= 0;
+    dev->glue = sysfs_dir_at(parent, "video4linux");
     if (dev->glue < 0) {
         return dev->glue;
     }
@@ -1984,6 +1982,10 @@ static int publish(struct v4l2_dev *dev)
         h = dev->char_link = sysfs_add_link(sysfs_anchor(SYSFS_DEV_CHAR, 0), link, dev->dir);
     }
     if (h > 0) {
+        sysfs_node_path(dev->dir, dev->path, sizeof(dev->path));
+        h = dev->path[4] ? h : -ENOENT; /* "/sys" alone for one that is gone */
+    }
+    if (h > 0) {
         dev->node.name = dev->node_name;
         dev->node.major = V4L2_MAJOR;
         dev->node.minor = (uint16_t)dev->minor;
@@ -2004,27 +2006,16 @@ static int publish(struct v4l2_dev *dev)
         }
         return h;
     }
-    sysfs_node_path(dev->dir, dev->path, sizeof(dev->path));
-    sysfs_uevent(dev->dir, "add", NULL);
+    uevent_send(dev, "add");
     return 0;
 }
 
-/** Withdraw what `publish` made, with the remove uevent, sent through the
- * path kept when the parent took the directory away first. Under the big
- * lock. */
+/** Withdraw what `publish` made, with the remove uevent, whether or not the
+ * parent took the directory away first. */
 static void unpublish(struct v4l2_dev *dev)
 {
-    char vars[64];
-    uint32_t len;
-
     devfs_node_unregister(&dev->node);
-    if (sysfs_node_kind(dev->dir) == SYSFS_NODE_DIR) {
-        sysfs_uevent(dev->dir, "remove", NULL);
-    } else {
-        len = (uint32_t)show_video(dev, 3, vars, sizeof(vars));
-        (void)sysfs_uevent_path(dev->path, "video4linux", "remove", NULL, vars,
-                                len < sizeof(vars) ? len : sizeof(vars));
-    }
+    uevent_send(dev, "remove");
     sysfs_remove(dev->char_link);
     sysfs_remove(dev->class_link);
     sysfs_remove(dev->dir);
@@ -2035,7 +2026,7 @@ static void unpublish(struct v4l2_dev *dev)
 
 /** Bring /dev and /sys into line with the devices: publish each new one,
  * withdraw each gone one, and drop the table's reference to it, which
- * frees its minor. Takes the big lock to publish and to withdraw. */
+ * frees its minor. */
 static void v4l2_sync(void)
 {
     struct v4l2_dev *dev;
@@ -2051,9 +2042,7 @@ static void v4l2_sync(void)
             continue;
         }
         if (!gone && dev->published == 0) {
-            bkl_enter();
             rc = publish(dev);
-            bkl_exit();
             dev->published = rc < 0 ? -1 : 1;
             if (rc < 0) {
                 klog(KLOG_WARN, "v4l2", "publish: video%d: error %d", (int)i, (int)rc);
@@ -2066,9 +2055,7 @@ static void v4l2_sync(void)
             continue;
         }
         if (dev->published == 1) {
-            bkl_enter();
             unpublish(dev);
-            bkl_exit();
             klog(KLOG_INFO, "v4l2", "removed: video%d", (int)i);
         }
         dev->published = 0;
@@ -2116,9 +2103,7 @@ void v4l2_start(void)
         return;
     }
     v4l2_sync();
-    bkl_enter();
     v4l2_thread = kthread_create("kvideod", v4l2_main);
-    bkl_exit();
     if (!v4l2_thread) {
         klog(KLOG_ERR, "v4l2", "kvideod: refused: no record or stack for it");
     }

@@ -24,13 +24,12 @@
  * and as the set-1 bytes of the event, the raw view `input_raw_bytes` gives,
  * to the console's raw mode (`kd_raw_code`).
  *
- * A driver, on any processor, needs no lock of its own for its calls and not
- * the big lock: one lock of this module's keeps the keyboards' state and is
- * held until an event has gone to the event device and into the console's
- * queue, so events reach their consumers one at a time and in order. The
- * console's keyboard, whose work needs the big lock, takes the keys from that
- * queue, at once when the lock is free and within some milliseconds otherwise
- * (`input_console_serve`), and no reporter waits for it.
+ * A driver, on any processor, needs no lock of its own for its calls: one lock
+ * of this module's keeps the keyboards' state and is held until an event has
+ * gone to the event device and into the console's queue, so events reach their
+ * consumers one at a time and in order. The console's keyboard takes the keys
+ * from that queue on one processor at a time, the reporter's own unless another
+ * is at it (`input_console_serve`). None of it takes the big lock.
  */
 
 struct evdev;
@@ -71,20 +70,21 @@ struct input_keyboard {
 #define INPUT_MOD_SUPER  (INPUT_MOD_METAL | INPUT_MOD_METAR)
 
 /**
- * Attach the keyboard `kb`, zeroed by its driver: register it as an event
- * device that can report every key `set1_keycode` names, with MSC_SCAN,
- * EV_REP and EV_LED. `name` and `phys` are kept by their pointers, and
- * `bustype`, `vendor` and `product` are what EVIOCGID gives. A keyboard with
- * no event device, every node being taken, still types. Any context.
+ * Attach the keyboard `kb`, zeroed by its driver: make it an event device that
+ * can report every key `set1_keycode` names, with MSC_SCAN, EV_REP and EV_LED,
+ * which the driver shows with `evdev_register(kb->dev)` once it has given it
+ * the rest, such as its keymap. `name` and `phys` are kept by their pointers,
+ * and `bustype`, `vendor` and `product` are what EVIOCGID gives. A keyboard
+ * with no event device, every node being taken, still types. Any context.
  */
 void input_keyboard_attach(struct input_keyboard *kb, const char *name, const char *phys,
                            uint16_t bustype, uint16_t vendor, uint16_t product);
 
 /**
  * Attach the keyboard `kb`, zeroed by its driver, as `input_keyboard_attach`
- * does, with the event device `dev` its driver registered and described,
- * whose keys are its own: a USB keyboard's, which its report descriptor
- * names. `dev` may be NULL.
+ * does, with the event device `dev` its driver made and described, whose keys
+ * are its own, a USB keyboard's, which its report descriptor names, and which
+ * the driver registers after. `dev` may be NULL.
  */
 void input_keyboard_attach_dev(struct input_keyboard *kb, struct evdev *dev);
 
@@ -203,13 +203,13 @@ void input_cancel_repeat(void);
 void input_set_leds(unsigned int mask);
 
 /**
- * An event a program wrote to a keyboard's event device (`evdev_write`):
- * EV_LED lights or puts out the LED `code`, LED_NUML, LED_CAPSL or
- * LED_SCROLLL of evdev.h, of every keyboard, as `input_set_leds`; EV_REP
- * sets the repeat's REP_DELAY or REP_PERIOD to `value`, as
- * `input_set_repeat`; and EV_KEY, a key that passed the input core's
- * filters with no grab held, goes to the console's keyboard and its raw
- * view, `value` KD_KEY_*, as a key of a keyboard does. Process context.
+ * An event a program wrote to a keyboard's event device (`evdev_write`): EV_LED
+ * lights or puts out the LED `code`, LED_NUML, LED_CAPSL or LED_SCROLLL of
+ * evdev.h, of every keyboard, and leaves the others as they are; EV_REP sets
+ * the repeat's REP_DELAY or REP_PERIOD to `value`, as `input_set_repeat`; and
+ * EV_KEY, a key that passed the input core's filters with no grab held, goes to
+ * the console's keyboard and its raw view, `value` KD_KEY_*, as a key of a
+ * keyboard does. Process context.
  */
 void input_written(uint16_t type, uint16_t code, int32_t value);
 
@@ -224,16 +224,15 @@ void input_written(uint16_t type, uint16_t code, int32_t value);
 void input_console_key(unsigned int keycode, int value);
 
 /**
- * Have the console take the keys left for it: at once when the big lock is free
- * or this processor's, and otherwise from a timer that tries for the lock each
- * millisecond, so that the caller does not wait. Any context, with no spinlock
- * held.
+ * Have the console take the keys left for it: here, or on the processor that is
+ * taking keys already, for which the caller waits only while half the queue is
+ * full. Any context, with no spinlock held.
  */
 void input_console_serve(void);
 
 /** Have the console take the keys left for it before this returns, for a change
- * of what it does with a key. Any context, with no spinlock held; it waits for
- * the big lock when the caller does not hold it. */
+ * of what it does with a key; it waits for a processor that is taking them.
+ * Process context, with no spinlock held. */
 void input_console_flush(void);
 
 /** The LEDs every keyboard is to show, as `input_set_leds` last set them:
