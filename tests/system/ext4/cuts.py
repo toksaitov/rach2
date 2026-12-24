@@ -114,10 +114,10 @@ class Run(replay.Run):
     cuts."""
 
     def __init__(self, work, seed, fault=None):
-        super().__init__(work, seed)
         with open(os.path.join(work, "base.img"), "rb") as f:
             self.base = f.read()
         self.vol = volume.Volume(self.base)
+        super().__init__(work, seed)
         self.history = journal.History(self.base, self.vol, self.entries, self.log)
         with open(os.path.join(work, "case")) as f:
             self.words = f.read()
@@ -125,6 +125,21 @@ class Run(replay.Run):
         self.lost = []
         if fault in ("flush1", "flush2"):
             self.drop_flushes(fault)
+
+    def logged(self):
+        """The run's log with each write of several blocks as one of each,
+        since a disk that loses its power may keep some of them alone."""
+        entries, log = super().logged()
+        bs, out = self.vol.bsize, []
+        for e in entries:
+            at, end = e.disk, e.disk + e.length
+            while at < end:
+                n = min(end, (at // bs + 1) * bs) - at
+                out.append(replay.Entry(False, at, n, e.data + at - e.disk, e.end))
+                at += n
+            if e.flush:
+                out.append(e)
+        return out, log
 
     def entry_at(self, note):
         """The first cut that has all that was logged when the host read
