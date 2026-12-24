@@ -615,8 +615,12 @@ void rmap_remove_run(struct page_dir *dir, const struct rmap_old *m, uint32_t n)
         spin_unlock(held);
     }
     kirq_restore(flags);
-    lru_del_run(gone, left);
-    recs_free(rec, got);
+    if (left != 0) {
+        lru_del_run(gone, left);
+    }
+    if (got != 0) {
+        recs_free(rec, got);
+    }
 }
 
 void rmap_unlist(uintptr_t phys)

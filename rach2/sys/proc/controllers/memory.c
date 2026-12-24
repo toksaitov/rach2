@@ -327,7 +327,7 @@ static int stock_charge(struct memcg_stock *s, struct memcg *m, uint32_t pages)
             return 0;
         }
         add(m, batch);
-        if (batch == pages) {
+        if (pages >= CHARGE_BATCH) {
             return 1;
         }
         if (s->m != m) {
