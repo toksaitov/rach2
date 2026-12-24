@@ -6433,6 +6433,19 @@ static int sync_writes(const struct vfs_mount *m, const struct vfs_mount *base)
            (m == base && m->nodev_sync != VFS_NODEV_NONE);
 }
 
+/** Write what the file system of the base mount `m` holds in memory to its
+ * medium, for a caller on it (`vfs_enter_sync`): the answer of the type's sync.
+ * Sleeps. */
+static int mount_write(struct vfs_mount *m)
+{
+    int rc = m->type->ops->sync ? m->type->ops->sync(m) : 0;
+
+    if (m->dev && bcache_sync(m->dev) == 0) {
+        (void)bcache_flush(m->dev);
+    }
+    return rc;
+}
+
 int vfs_sync_all(const struct vfs_mount *asked)
 {
     const struct vfs_mount *base = asked ? vfs_mount_base(asked) : NULL;
@@ -6451,12 +6464,8 @@ int vfs_sync_all(const struct vfs_mount *asked)
             continue;
         }
         i++;
-        rc = m->type->ops->sync ? m->type->ops->sync(m) : 0;
-        if (!m->dev) {
-            answer = m == base ? rc : answer;
-        } else if (bcache_sync(m->dev) == 0) {
-            (void)bcache_flush(m->dev);
-        }
+        rc = mount_write(m);
+        answer = m == base && !m->dev ? rc : answer;
         vfs_leave_own(m);
     }
     return answer;
@@ -13345,6 +13354,54 @@ static int volume_wait(struct vfs_mount *m)
     return w.end == 0 || kernel_ticks < w.end || mount_slot(w.slot) != w.on || !mount_worked(m);
 }
 
+/** Whether the volume of `base` has to wait for a mount on it that a thread is
+ * ending and that may wait for a server that is gone (`mount_last`), and no
+ * program is at work on it, whose locks a sync would wait for. Not one that has
+ * such a server itself. Under the tree lock. */
+static int volume_held_up(const struct vfs_mount *base)
+{
+    struct vfs_mount *ending;
+    int i, held = 0;
+
+    if (base->type->ops->umount_begin) {
+        return 0;
+    }
+    for (i = VFS_PERMANENT; i < mount_slots; i++) {
+        const struct vfs_mount *m = mounts[i];
+
+        if (!m || vfs_mount_base(m) != base) {
+            continue;
+        }
+        if (mount_worked(m)) {
+            return 0;
+        }
+        (void)mount_loose(m, &ending);
+        held |= ending && ending->type->ops->umount_begin;
+    }
+    return held;
+}
+
+/** The next volume of the unmount `nr` that is `volume_held_up`, entered for a
+ * sync (`vfs_enter_sync`), or NULL. Its number is taken back, so that each is
+ * given once. Under the tree lock. */
+static struct vfs_mount *volume_to_write(uint32_t nr)
+{
+    struct vfs_ending end;
+    int i;
+
+    for (i = VFS_PERMANENT; i < mount_slots; i++) {
+        struct vfs_mount *base = mounts[i];
+
+        if (base && base->taken_by == nr && volume_held_up(base)) {
+            base->taken_by = 0;
+            if (vfs_enter_sync(base, &end) == 0) {
+                return base;
+            }
+        }
+    }
+    return NULL;
+}
+
 /**
  * Return once each volume that the unmount `nr` answers for is on its medium
  * and ended, or something keeps it (`volume_going`).
@@ -13358,8 +13415,10 @@ static int volume_wait(struct vfs_mount *m)
  * operations on it and the thread that ends it are waited for however long the
  * disk takes. One of a program still there after a second, as a rename that
  * waits for the answer of a server that is gone, is a user, as each path in use
- * is on Linux. The caller is on no mount, which such a wait would have wait for
- * itself, and holds no lock. Sleeps.
+ * is on Linux. A volume that outlasts the call for a server is written before
+ * the answer (`volume_to_write`): on Linux it does not wait for the mount on it
+ * and has ended by then. The caller is on no mount, which such a wait would
+ * have wait for itself, and holds no lock. Sleeps.
  */
 static void volume_settle(uint32_t nr)
 {
@@ -13373,6 +13432,12 @@ static void volume_settle(uint32_t nr)
         } else if (!volume_wait(m) && mount_base(m)->taken_by == nr) {
             mount_base(m)->taken_by = 0; /* no later unmount has taken it */
         }
+    }
+    while ((m = volume_to_write(nr)) != NULL) {
+        vfs_tree_unlock();
+        (void)mount_write(m);
+        vfs_leave_own(m);
+        vfs_tree_lock();
     }
     vfs_tree_unlock();
 }
