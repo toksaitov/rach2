@@ -663,7 +663,7 @@ static void wq_wake_all(int *q)
 /* The number of the last unmount. */
 static uint32_t unmount_number;
 
-static int unmount_mount(struct vfs_mount *m, int spread);
+static int unmount_mount(struct vfs_mount *m, uint32_t nr);
 static int detached_free(const struct vfs_mount *m);
 static int reap_pass(void);
 
