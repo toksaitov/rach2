@@ -547,9 +547,9 @@ class Upon(Files):
                 for x in reader.faults + self.whole("inner", found, cut, "/in")]
 
 
-CASES = {"last": Last, "upon": Upon, "revoke": Revoke, "full": Full, "largest": Largest, "held": Held, "half": Half,
-         "beside": Beside, "tail": Tail, "rest": Rest, "marks": Marks, "calls": Calls,
-         "locks": Locks}
+CASES = {"last": Last, "upon": Upon, "revoke": Revoke, "full": Full, "largest": Largest,
+         "held": Held, "half": Half, "beside": Beside, "tail": Tail, "rest": Rest,
+         "marks": Marks, "calls": Calls, "locks": Locks}
 
 
 def find(run):

@@ -9,13 +9,10 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
-#include <signal.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 #include "../ext2cut/cut.h"
@@ -60,12 +57,6 @@ static pid_t beside(void (*work)(void))
         _exit(0);
     }
     return pid;
-}
-
-/** End the process `pid` of `beside`. */
-static void end(pid_t pid)
-{
-    require(kill(pid, SIGKILL) == 0 && waitpid(pid, NULL, 0) == pid, "end a process");
 }
 
 /** Call sync without end. */
@@ -123,7 +114,7 @@ void last_load(void)
         require(fsync(fd) == 0 && close(fd) == 0, "sync the last file");
         say("ext2cut: did last %ld\n", r);
         if (r % 3 == 2)
-            end(pid);
+            end_process(pid, "end a process");
         id = 0x100 + (unsigned)r;
         size = r % 3 == 0 ? 5L << 20 : r % 3 == 1 ? 1L << 20 : 65536;
         snprintf(big, sizeof(big), VOLUME "/p0/a.%x", id);
@@ -143,20 +134,10 @@ void last_load(void)
     }
 }
 
-/** Take `cut.hog=` MiB of memory, write to each page, and give it back,
- * without end. */
-static void hogging(void)
+/** Leave `cut.spare=` KiB of memory available, without end. */
+static void pressing(void)
 {
-    size_t bytes = (size_t)opt("cut.hog=", 40) << 20;
-    char *p;
-
-    for (;;) {
-        p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (p == MAP_FAILED)
-            continue;
-        memset(p, 1, bytes);
-        munmap(p, bytes);
-    }
+    press(opt("cut.spare=", 1024));
 }
 
 /** Make files below the directory `dir`, `n` of them or without end when `n`
@@ -203,7 +184,7 @@ static void outer(void)
  * Mount the volume in the file /inner.img, every block of which is written
  * first, by a loop device, and make `cut.files=` synced files there while
  * another process makes synced files on the volume the image is in and a third
- * keeps memory short.
+ * keeps memory short, which must have made the kernel take pages back.
  */
 void upon_load(void)
 {
@@ -227,10 +208,11 @@ void upon_load(void)
             "mount the image");
     require(mkdir("/in/p0", 0755) == 0 && mkdir(VOLUME "/p1", 0755) == 0, "mkdir");
     more[0] = beside(outer);
-    more[1] = beside(hogging);
+    more[1] = beside(pressing);
     synced_files("/in/p0", "inner", (unsigned)opt("cut.files=", 60));
-    end(more[0]);
-    end(more[1]);
+    end_process(more[0], "end a process");
+    end_process(more[1], "end a process");
+    was_short();
     require(umount("/in") == 0, "unmount the image");
     require(write(fd, detach, sizeof(detach) - 1) == (ssize_t)sizeof(detach) - 1 && close(fd) == 0,
             "detach the image");

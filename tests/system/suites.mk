@@ -2131,32 +2131,33 @@ $(IMAGES_DIR)/cgroup2-reclaim.disk: $(MKMBR)
 # below.
 #
 # `tests/run ext4cut`: ext3 and ext4 through power cuts that lose what the disk
-# had not flushed: the loads of ext2cut that need no second disk, and loads that
-# force the rare cases of a journal, which goes round with its oldest
-# transaction written over, a metadata block freed and given to a file while its
-# old bytes are in the journal, transactions near the largest, files removed and
-# held open, a truncation of thousands of extents cut in half, small syncs
-# beside a large copy, a file cut and made longer again and a reserved block
-# written in part on a disk of old bytes, the mark of a journal to replay
-# through mounts and remounts, one process's names in the order of its calls,
-# and a lock wanted inside a transaction in each of 14 ways; written by Linux
-# on a volume whose writes and flushes QEMU logs, cut at its writes with those
-# after the last flush kept in part, and each cut replayed by Rach2's replay, by
-# e2fsprogs and, one in fifty, by Linux, and again after a cut inside the
-# replay: all must leave the same volume, whose metadata is block by block that
-# of the last transaction the disk had whole, which e2fsck finds clean and in
-# which every synced file has its bytes and no file another's; the same judge
-# held against four built-in faults, a revoke ignored, a transaction taken
-# without its commit and each of a checkpoint's two flushes lost, all of which
-# it must find; one ext2 volume written by Linux and by Rach2 in turn; and
-# the loads written by Rach2 on ext3 over the bytes of an old file, judged the
-# same way, with six files saved by renames of which the last alone is synced, a
-# volume with a journal in a file of another one while memory is short, and a
-# disk that fails one request, of a writer, whom it must be told, and of each of
-# the mounts of a volume that was cut. They are the cases of
-# tests/cases/host.ext4cut.json, each a case of tests/system/ext4/check.py,
-# whose Linux guest and replay are made below and whose Rach2 guest is
-# ext2cut's.
+# had not flushed: the loads of ext2cut that need no second disk, and loads
+# that force the rare cases of a journal, which goes round with its oldest
+# transaction written over, a metadata block freed and given to a file while
+# its old bytes are in the journal, transactions near the largest, files
+# removed and held open, a truncation of thousands of extents cut in half,
+# small syncs beside a large copy, a file cut and made longer again and a
+# reserved block written in part on a disk of old bytes, the mark of a journal
+# to replay through mounts and remounts, one process's names in the order of
+# its calls, and a lock wanted inside a transaction in each of 14 ways; written
+# by Linux on a volume whose writes and flushes QEMU logs, cut at its writes
+# with those after the last flush kept in part, and each cut replayed by
+# Rach2's replay, by e2fsprogs and, one in fifty, by Linux, and again after a
+# cut inside the replay: all must leave the same volume, whose metadata is
+# block by block that of the last transaction the disk had whole, which e2fsck
+# finds clean and in which every synced file has its bytes and no file
+# another's; the same judge held against four built-in faults, a revoke
+# ignored, a transaction taken without its commit and each of a checkpoint's
+# two flushes lost, all of which it must find; an ext2 volume and an ext3 one
+# written by Linux and by Rach2 in turn; and the loads written by Rach2 on ext3
+# over the bytes of an old file, judged the same way, with six files saved by
+# renames of which the last alone is synced, every operation once more while
+# memory is short, a volume with a journal in a file of another one, while
+# memory is short too, and a disk that fails one request, of a writer, whom it
+# must be told, and of each of the mounts of a volume that was cut. They are
+# the cases of tests/cases/host.ext4cut.json, each a case of
+# tests/system/ext4/check.py, whose Linux guest and replay are made below and
+# whose Rach2 guest is ext2cut's.
 #
 # `tests/run ahcisafe`: the data a disk on QEMU's AHCI controller keeps while
 # eight writers, half through the page cache with an fdatasync after every

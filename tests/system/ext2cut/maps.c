@@ -8,7 +8,6 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
-#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -321,6 +320,19 @@ static long count_in(const char *path, const char *name)
     return strtol(at + strlen(name), NULL, 10);
 }
 
+/** Tell how many pages the kernel has taken back from its caches and from
+ * processes, and fail when they are fewer than `cut.taken=`: memory was then
+ * not short, whatever hog there was. */
+void was_short(void)
+{
+    long taken =
+        count_in("/proc/vmstat", "pgsteal_kswapd ") + count_in("/proc/vmstat", "pgsteal_direct ");
+
+    say("ext2cut: the kernel took %ld pages back\n", taken);
+    if (taken < opt("cut.taken=", 0))
+        fail("memory was not short: the kernel took %ld pages back", taken);
+}
+
 /**
  * Take memory, 64 KiB at a time, until less than `leave` KiB is available,
  * give a quarter of `leave` back and take it again, until killed: the memory
@@ -328,7 +340,7 @@ static long count_in(const char *path, const char *name)
  * file's pages, which count as available, and never so short that the kernel
  * ends a process for it, as a hog of a fixed size makes it.
  */
-static void press(long leave)
+void press(long leave)
 {
     const size_t room = (size_t)1 << 30, step = 65536;
     size_t at = 0, i;
@@ -421,7 +433,7 @@ void mapped_load(void)
             fail("process %d of the team ends with status 0x%x", p, status);
     }
     if (hogger > 0)
-        require(kill(hogger, SIGKILL) == 0 && waitpid(hogger, NULL, 0) == hogger, "end the hog");
+        end_process(hogger, "end the hog");
     say("ext2cut: reclaim took %ld pages stored to, and %ld came back\n", shared->taken,
         count_in("/proc/vmstat", "workingset_refault_file "));
     if (shared->taken < opt("cut.taken=", 0))

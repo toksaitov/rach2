@@ -92,10 +92,11 @@ fill to ENOSPC and, in `ops-root`, a mount stopped by a failed read of the
 inode table block of /trap, so that ext2 keeps frees through each (`coda` of
 ops.c). `ops` runs them on a volume of the data partition's features,
 `ops-root` on one of the root's behind a queue of 4, `ops-pressure` on an
-AHCI disk with 96 MiB of memory and a hog of 40 MiB in it, the flusher waking
-every 50 ms, and `ops-moves` runs the moves alone. The case `truncs` has two
-processes of ops.c make files of 1 to 64 blocks, sync them, and cut each to
-nothing or remove it, while two more make directories with a file in each,
+AHCI disk with 96 MiB of memory and a hog that leaves 1 MiB of it, the
+flusher waking every 50 ms, and `ops-moves` runs the moves alone. The case
+`truncs` has two processes of ops.c make files of 1 to 64 blocks, sync them,
+and cut each to nothing or remove it, while two more make directories with a
+file in each,
 on a volume of one group filled to 400 blocks above the 256 below which ext2
 keeps no free, so that the frees it keeps meet new owners: in a phase for
 each way the kept frees are made, a sync, an fsync of the cut files alone or
@@ -303,7 +304,7 @@ CASES = {
     "saves-copy": ("cut.copy=8", {"memory": 1024, "group": 1024}, "every"),
     "ops": (OPS, {"volume": "data", "share": 4}, True),
     "ops-root": (OPS, {"queue": 4, "trap": 1}, True),
-    "ops-pressure": (OPS + " cut.hog=40 cut.flusher",
+    "ops-pressure": (OPS + " cut.spare=1024 cut.taken=1000 cut.flusher",
                      {"volume": "data", "share": 4, "memory": 96, "bus": "ahci"}, True),
     "ops-moves": (MOVES, {"volume": "data", "share": 4}, True),
     "truncs": ("cut.load=truncs cut.files=12 cut.room=400", {"mib": 16}, "every"),

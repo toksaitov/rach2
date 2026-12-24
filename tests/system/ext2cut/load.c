@@ -296,6 +296,16 @@ void say(const char *fmt, ...)
     give();
 }
 
+/** End the process `pid` of the load, `what` it was in words, by a kill. The
+ * console is held meanwhile: a process that is killed while it writes a line
+ * never gives the console back, and the next line would wait for ever. */
+void end_process(pid_t pid, const char *what)
+{
+    take();
+    require(kill(pid, SIGKILL) == 0 && waitpid(pid, NULL, 0) == pid, what);
+    give();
+}
+
 /** Write a line of the console, as `say` does, and return the first character
  * of the host's answer to it. The line goes in one piece and begins a new one,
  * since the kernel may have a word on a failed disk at any time. */
@@ -1372,7 +1382,7 @@ static void runtime(long rounds)
             }
         }
     }
-    require(kill(pid, SIGKILL) == 0 && waitpid(pid, NULL, 0) == pid, "end the syncs");
+    end_process(pid, "end the syncs");
     say("ext2cut: set up\n");
 }
 
@@ -1804,7 +1814,7 @@ static void file_load(long n, long rounds, long every, long per)
             tree(r, n, every, per, strstr(cmdline, "cut.back") != NULL);
     }
     if (mix > 0)
-        require(kill(mix, SIGKILL) == 0 && waitpid(mix, NULL, 0) == mix, "end the loop");
+        end_process(mix, "end the loop");
 }
 
 /**
