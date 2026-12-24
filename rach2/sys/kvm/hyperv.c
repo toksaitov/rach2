@@ -3,17 +3,17 @@
  * Hyper-V's interface, as Linux's arch/x86/kvm/hyperv.c: the synthetic
  * MSRs, the hypercalls, the reference TSC page, the synthetic interrupt
  * controller (SynIC) and its timers, and KVM_GET_SUPPORTED_HV_CPUID.
- * Its state is the big lock's: KVM_RUN, which runs without it, takes it
- * for the entry points below that change it (`kvm_bkl_enter`), and only
- * when the guest has the enlightenments and there is work for them. A
- * vCPU's own record changes only in its thread, under its mutex, so that
- * thread reads it, and changes `stimer_pending` in `kvm_hv_synic_eoi`,
- * without the big lock; `kvm_hv_synic_auto_eoi`, `kvm_hv_stimer_next`,
- * `kvm_hv_hypercall_enabled` and `kvm_hv_invtsc_suppressed` read without
- * it too, the last two a word of the VM's that another vCPU's MSR write
- * changes under it, as Linux's kvm_hv_hypercall_enabled reads
- * hv_guest_os_id with no lock (hyperv.h:98-101). `kvm_hv_synic_set_irq`
- * reads the target's SINTs from any processor, as Linux's synic_set_irq.
+ *
+ * The partition's state, which the vCPUs share, is under `lock` of `struct
+ * hv_vm`, Linux's hv_lock: the partition-wide MSRs, the reference TSC page
+ * and the list of connections. Three parts of it are read without: a word,
+ * such as the guest's OS id in `kvm_hv_hypercall_enabled`, as Linux reads
+ * hv_guest_os_id (hyperv.h:98-101); the TSC page's parameters, by their
+ * sequence (`tsc_params`); and the connections, inside a section of
+ * `kvm_srcu_read_lock`, which one that goes waits for. A vCPU's own record,
+ * its SynIC and its timers among it, changes only in the thread that holds
+ * the vCPU's mutex and has no lock; `kvm_hv_synic_set_irq` reads the
+ * target's SINTs from any processor, as Linux's synic_set_irq.
  */
 
 #include "kvm.h"
@@ -24,6 +24,7 @@
 #include "../lib/kstring.h"
 #include "../mm/kheap.h"
 #include "../mm/usercopy.h"
+#include "../proc/mutex.h"
 #include "../proc/process.h"
 #include "../proc/smp.h"
 #include "../timer.h"
@@ -217,12 +218,15 @@ struct hv_conn {
     struct hv_conn *next;
 };
 
-/* hyperv.c's share of a VM, the partition-wide state. */
+/* hyperv.c's share of a VM, the partition-wide state, under `lock`, which
+ * is taken under a vCPU's mutex and held across the guest's memory. */
 struct hv_vm {
-    uint64_t guest_os_id;
+    struct mutex lock;
+    volatile uint64_t guest_os_id;
     uint64_t hypercall;
-    uint64_t tsc_msr; /* HV_MSR_REFERENCE_TSC */
-    int tsc_status;   /* TSC_* */
+    uint64_t tsc_msr;          /* HV_MSR_REFERENCE_TSC */
+    volatile uint32_t tsc_seq; /* odd while `tsc_set` changes the next three */
+    volatile int tsc_status;   /* TSC_* */
     uint64_t tsc_scale;
     int64_t tsc_offset;
     uint64_t crash_param[5];
@@ -293,16 +297,24 @@ static struct hv_vm *hvm_of(const struct kvm_vm *vm)
     return (struct hv_vm *)vm->hv;
 }
 
-/** The VM's share of `vm`, made when it is first needed: NULL for -ENOMEM. */
+/** The VM's share of `vm`, made when it is first needed: NULL for -ENOMEM.
+ * Two vCPUs may make it at once, and the first one's stays. */
 static struct hv_vm *hvm_get(struct kvm_vm *vm)
 {
     struct hv_vm *h = hvm_of(vm);
 
-    if (!h) {
-        h = kzalloc(sizeof(*h));
-        vm->hv = h;
+    if (h) {
+        return h;
     }
-    return h;
+    h = kzalloc(sizeof(*h));
+    if (!h) {
+        return NULL;
+    }
+    mutex_init(&h->lock, "kvm_hv");
+    if (arch_atomic_cmpxchg_ptr((volatile uintptr_t *)&vm->hv, 0, (uintptr_t)h) != 0) {
+        kfree(h);
+    }
+    return hvm_of(vm);
 }
 
 /** Make `v`'s share and its VM's, as Linux's kvm_hv_vcpu_init: the SINTs
@@ -368,17 +380,53 @@ static uint64_t guest_tsc(const struct kvm_vcpu *v)
     return kvm_tsc_read(v);
 }
 
+/** Set the reference TSC page's status and its parameters together, for
+ * `tsc_params`. Under `h`'s lock. */
+static void tsc_set(struct hv_vm *h, int status, uint64_t scale, int64_t offset)
+{
+    h->tsc_seq++;
+    k_barrier();
+    h->tsc_status = status;
+    h->tsc_scale = scale;
+    h->tsc_offset = offset;
+    k_barrier();
+    h->tsc_seq++;
+}
+
+/** Read the reference TSC page's status, and the parameters that go with it
+ * into `*scale` and `*offset`, with no lock: again while `tsc_set`, a few
+ * stores on another processor, is between them. */
+static int tsc_params(const struct hv_vm *h, uint64_t *scale, int64_t *offset)
+{
+    uint32_t seq;
+    int status;
+
+    do {
+        while ((seq = h->tsc_seq) & 1u) {
+            arch_relax();
+        }
+        k_barrier();
+        status = h->tsc_status;
+        *scale = h->tsc_scale;
+        *offset = h->tsc_offset;
+        k_barrier();
+    } while (h->tsc_seq != seq);
+    return status;
+}
+
 /** HV_MSR_TIME_REF_COUNT of `vm`, in 100 ns, as Linux's
  * get_time_ref_counter: by the TSC page's formula from the first vCPU's
  * TSC while the page is set, else the kvmclock's. */
 static uint64_t ref_counter(struct kvm_vm *vm)
 {
     const struct hv_vm *h = hvm_of(vm);
+    uint64_t scale;
+    int64_t offset;
 
-    if (!h || h->tsc_status != TSC_SET || vm->nr_vcpus == 0) {
+    if (!h || vm->nr_vcpus == 0 || tsc_params(h, &scale, &offset) != TSC_SET) {
         return kvm_clock_ns(vm) / 100u;
     }
-    return mul_hi(guest_tsc(vm->vcpus[0]), h->tsc_scale) + (uint64_t)h->tsc_offset;
+    return mul_hi(guest_tsc(vm->vcpus[0]), scale) + (uint64_t)offset;
 }
 
 /** The reference TSC page's scale for a TSC of `hz`, 2^64 * 10^7 / hz by
@@ -414,16 +462,16 @@ static uint64_t tsc_scale(uint64_t hz)
  * otherwise the sequence stays 0 and the page is broken, so that the guest
  * reads the MSR until it or the caller writes the page's MSR again. A page
  * the guest asked to keep while it emulates the TSC is read back as it
- * stands. In `v`'s thread.
+ * stands. In `v`'s thread, under `h`'s lock.
  */
-static void tsc_page_setup(struct kvm_vcpu *v)
+static void tsc_page_setup(struct kvm_vcpu *v, struct hv_vm *h)
 {
-    struct hv_vm *h = hvm_of(v->vm);
     uint8_t page[24];
-    uint64_t gpa, hz, ns, host_tsc, tsc;
+    uint64_t gpa, hz, ns, host_tsc, tsc, scale;
+    int64_t offset;
     uint32_t seq;
 
-    if (!h || (h->tsc_status != TSC_GUEST_CHANGED && h->tsc_status != TSC_HOST_CHANGED)) {
+    if (h->tsc_status != TSC_GUEST_CHANGED && h->tsc_status != TSC_HOST_CHANGED) {
         return;
     }
     if (!(h->tsc_msr & HV_PAGE_ENABLE)) {
@@ -437,9 +485,9 @@ static void tsc_page_setup(struct kvm_vcpu *v)
         if (kvm_guest_phys_rw(v, gpa, page, sizeof(page), 0) != 0) {
             goto broken;
         }
-        k_memcpy(&h->tsc_scale, page + 8, 8);
-        k_memcpy(&h->tsc_offset, page + 16, 8);
-        h->tsc_status = TSC_SET;
+        k_memcpy(&scale, page + 8, 8);
+        k_memcpy(&offset, page + 16, 8);
+        tsc_set(h, TSC_SET, scale, offset);
         return;
     }
     k_memset(page, 0, sizeof(page));
@@ -450,14 +498,14 @@ static void tsc_page_setup(struct kvm_vcpu *v)
         goto broken;
     }
     hz = kvm_tsc_hz(v->vm->vcpus[0]);
-    h->tsc_scale = tsc_scale(hz);
-    if (h->tsc_scale == 0) {
+    scale = tsc_scale(hz);
+    if (scale == 0) {
         goto broken;
     }
     tsc = kvm_tsc_scale(v->vm->vcpus[0], host_tsc) + (uint64_t)v->vm->vcpus[0]->tsc_offset;
-    h->tsc_offset = (int64_t)(ns / 100u - mul_hi(tsc, h->tsc_scale));
-    k_memcpy(page + 8, &h->tsc_scale, 8);
-    k_memcpy(page + 16, &h->tsc_offset, 8);
+    offset = (int64_t)(ns / 100u - mul_hi(tsc, scale));
+    k_memcpy(page + 8, &scale, 8);
+    k_memcpy(page + 16, &offset, 8);
     if (kvm_guest_phys_rw(v, gpa, page, sizeof(page), 1) != 0) {
         goto broken;
     }
@@ -469,19 +517,10 @@ static void tsc_page_setup(struct kvm_vcpu *v)
     if (kvm_guest_phys_rw(v, gpa, &seq, 4, 1) != 0) {
         goto broken;
     }
-    h->tsc_status = TSC_SET;
+    tsc_set(h, TSC_SET, scale, offset);
     return;
 broken:
     h->tsc_status = TSC_BROKEN;
-}
-
-void kvm_hv_clock_changed(struct kvm_vm *vm)
-{
-    struct hv_vm *h = hvm_of(vm);
-
-    if (h && h->tsc_status == TSC_SET && !h->tsc_emul_control) {
-        h->tsc_status = TSC_HOST_CHANGED;
-    }
 }
 
 /* The SynIC. */
@@ -906,8 +945,8 @@ static void stimer_expire(struct kvm_vcpu *v, int n)
     }
 }
 
-/** `kvm_hv_stimers` under the big lock, with `hv` the vCPU's and `now`
- * the host's time. */
+/** `kvm_hv_stimers` once one is due, with `hv` the vCPU's and `now` the
+ * host's time. */
 static void hv_stimers(struct kvm_vcpu *v, struct hv_vcpu *hv, uint64_t now)
 {
     struct hv_stimer *s;
@@ -942,11 +981,11 @@ static void hv_stimers(struct kvm_vcpu *v, struct hv_vcpu *hv, uint64_t now)
     }
 }
 
-/** The timers are the vCPU's own, which only its thread changes, so the
- * test for one due takes no lock. The clock is read only while a timer is
- * armed, as Linux's vcpu_enter_guest runs the timers only at the request
- * their hrtimer makes (arch/x86/kvm/x86.c:10425-10426, hyperv.c:594): a
- * vCPU whose caller only read Hyper-V's MSRs has the record and no timer. */
+/** The timers are the vCPU's own, which only its thread changes. The clock is
+ * read only while a timer is armed, as Linux's vcpu_enter_guest runs the
+ * timers only at the request their hrtimer makes
+ * (arch/x86/kvm/x86.c:10425-10426, hyperv.c:594): a vCPU whose caller only
+ * read Hyper-V's MSRs has the record and no timer. */
 void kvm_hv_stimers(struct kvm_vcpu *v)
 {
     struct hv_vcpu *hv = hv_of(v);
@@ -969,9 +1008,7 @@ void kvm_hv_stimers(struct kvm_vcpu *v)
     if (!now) {
         now = kvm_host_ns();
     }
-    kvm_bkl_enter(v);
     hv_stimers(v, hv, now);
-    bkl_exit();
 }
 
 uint64_t kvm_hv_stimer_next(const struct kvm_vcpu *v)
@@ -1159,7 +1196,8 @@ static int hypercall_page(struct kvm_vcpu *v, uint64_t gpa)
     return kvm_guest_phys_rw(v, gpa, insn, n, 1);
 }
 
-/** Read a partition-wide MSR, as Linux's kvm_hv_get_msr_pw: 0, or -1. */
+/** Read a partition-wide MSR, as Linux's kvm_hv_get_msr_pw: 0, or -1.
+ * Under the partition's lock. */
 static int pw_get(struct kvm_vcpu *v, uint32_t msr, uint64_t *value, int host)
 {
     struct hv_vm *h = hvm_of(v->vm);
@@ -1205,7 +1243,8 @@ static int pw_get(struct kvm_vcpu *v, uint32_t msr, uint64_t *value, int host)
     return syndbg_msr(v, msr, 0, value, host);
 }
 
-/** Write a partition-wide MSR, as Linux's kvm_hv_set_msr_pw: 0, or -1. */
+/** Write a partition-wide MSR, as Linux's kvm_hv_set_msr_pw: 0, or -1.
+ * Under the partition's lock. */
 static int pw_set(struct kvm_vcpu *v, uint32_t msr, uint64_t *value, int host)
 {
     struct hv_vm *h = hvm_of(v->vm);
@@ -1387,10 +1426,13 @@ static int msr_vcpu(struct kvm_vcpu *v, uint32_t msr, int write, uint64_t *value
     }
 }
 
-/** `kvm_hv_msr` under the big lock, for a Hyper-V MSR. */
+/** `kvm_hv_msr` for a Hyper-V MSR, a partition-wide one under the
+ * partition's lock, as Linux's kvm_hv_set_msr_common takes hv_lock. */
 static int hv_msr(struct kvm_vcpu *v, uint32_t index, int write, uint64_t *value, int host)
 {
     struct hv_vcpu *hv = hv_of(v);
+    struct hv_vm *h;
+    int r;
 
     if (!host && (!hv || !hv->enabled)) {
         return -1;
@@ -1403,7 +1445,11 @@ static int hv_msr(struct kvm_vcpu *v, uint32_t index, int write, uint64_t *value
         return -1;
     }
     if (is_pw_msr(index)) {
-        return write ? pw_set(v, index, value, host) : pw_get(v, index, value, host);
+        h = hvm_of(v->vm);
+        mutex_lock(&h->lock);
+        r = write ? pw_set(v, index, value, host) : pw_get(v, index, value, host);
+        mutex_unlock(&h->lock);
+        return r;
     }
     return msr_vcpu(v, index, write, value, host);
 }
@@ -1613,6 +1659,33 @@ int32_t kvm_hv_enable_cap(struct kvm_vcpu *v, const struct kvm_enable_cap *cap)
 
 /* KVM_HYPERV_EVENTFD. */
 
+/** Take the connection `conn_id` off `vm`'s list and drop it, as Linux's
+ * kvm_hv_eventfd_deassign, once no vCPU's hypercall can be signalling it:
+ * 0, or -ENOENT. */
+static int32_t conn_remove(struct kvm_vm *vm, uint32_t conn_id)
+{
+    struct hv_vm *h = hvm_of(vm);
+    struct hv_conn *c, **p;
+
+    if (!h) {
+        return -ENOENT;
+    }
+    mutex_lock(&h->lock);
+    for (p = &h->conns; (c = *p) != NULL && c->conn_id != conn_id; p = &c->next) {
+    }
+    if (c) {
+        *p = c->next;
+    }
+    mutex_unlock(&h->lock);
+    if (!c) {
+        return -ENOENT;
+    }
+    kvm_srcu_synchronize(vm);
+    eventfd_put(c->ev);
+    kfree(c);
+    return 0;
+}
+
 int32_t kvm_hv_eventfd(struct kvm_vm *vm, uintptr_t arg)
 {
     struct kvm_hyperv_eventfd a;
@@ -1627,18 +1700,8 @@ int32_t kvm_hv_eventfd(struct kvm_vm *vm, uintptr_t arg)
     if ((a.flags & ~KVM_HYPERV_EVENTFD_DEASSIGN) || (a.conn_id & ~KVM_HYPERV_CONN_ID_MASK)) {
         return -EINVAL;
     }
-    h = hvm_of(vm);
     if (a.flags == KVM_HYPERV_EVENTFD_DEASSIGN) {
-        for (p = h ? &h->conns : NULL; p && *p; p = &(*p)->next) {
-            if ((*p)->conn_id == a.conn_id) {
-                c = *p;
-                *p = c->next;
-                eventfd_put(c->ev);
-                kfree(c);
-                return 0;
-            }
-        }
-        return -ENOENT;
+        return conn_remove(vm, a.conn_id);
     }
     ev = eventfd_get(a.fd, &err);
     if (!ev) {
@@ -1650,16 +1713,20 @@ int32_t kvm_hv_eventfd(struct kvm_vm *vm, uintptr_t arg)
         eventfd_put(ev);
         return -ENOMEM;
     }
+    c->conn_id = a.conn_id;
+    c->ev = ev;
+    mutex_lock(&h->lock);
     for (p = &h->conns; *p; p = &(*p)->next) {
         if ((*p)->conn_id == a.conn_id) {
+            mutex_unlock(&h->lock);
             kfree(c);
             eventfd_put(ev);
             return -EEXIST;
         }
     }
-    c->conn_id = a.conn_id;
-    c->ev = ev;
+    k_barrier(); /* a hypercall may walk the list now and reads the record whole */
     *p = c;
+    mutex_unlock(&h->lock);
     return 0;
 }
 
@@ -1967,6 +2034,7 @@ static uint64_t hc_signal_event(struct kvm_vcpu *v, struct hcall *hc)
 {
     struct hv_vm *h = hvm_of(v->vm);
     struct hv_conn *c;
+    uint32_t idx;
 
     if (!hc->fast) {
         if ((hc->ingpa & 7u) || (hc->ingpa & 0xFFFu) + 8u > 4096u) {
@@ -1983,13 +2051,14 @@ static uint64_t hc_signal_event(struct kvm_vcpu *v, struct hcall *hc)
     if (hc->ingpa & ~(uint64_t)KVM_HYPERV_CONN_ID_MASK) {
         return HV_STATUS_INVALID_INPUT;
     }
-    for (c = h->conns; c; c = c->next) {
-        if (c->conn_id == (uint32_t)hc->ingpa) {
-            eventfd_signal(c->ev);
-            return HV_STATUS_SUCCESS;
-        }
+    idx = kvm_srcu_read_lock(v->vm);
+    for (c = h->conns; c && c->conn_id != (uint32_t)hc->ingpa; c = c->next) {
     }
-    return HV_STATUS_INVALID_PORT_ID;
+    if (c) {
+        eventfd_signal(c->ev);
+    }
+    kvm_srcu_read_unlock(v->vm, idx);
+    return c ? HV_STATUS_SUCCESS : HV_STATUS_INVALID_PORT_ID;
 }
 
 /** Put the hypercall's `result` in RAX, or EDX:EAX outside 64-bit mode. */
@@ -2110,8 +2179,7 @@ static int hc_dispatch(struct kvm_vcpu *v, struct hcall *hc, uint64_t *ret)
     return 1;
 }
 
-/** `kvm_hv_hypercall` under the big lock. */
-static int hv_hypercall(struct kvm_vcpu *v, uint32_t len)
+int kvm_hv_hypercall(struct kvm_vcpu *v, uint32_t len)
 {
     struct hv_vcpu *hv = hv_of(v);
     struct hcall hc;
@@ -2158,11 +2226,14 @@ static int hv_hypercall(struct kvm_vcpu *v, uint32_t len)
     return 0;
 }
 
-/** `kvm_hv_complete` under the big lock, with an answer waiting. */
-static void hv_complete(struct kvm_vcpu *v, struct hv_vcpu *hv)
+void kvm_hv_complete(struct kvm_vcpu *v)
 {
+    struct hv_vcpu *hv = hv_of(v);
     struct hv_vm *h = hvm_of(v->vm);
 
+    if (!hv || hv->done == DONE_NONE) {
+        return;
+    }
     if (hv->done == DONE_HCALL) {
         hc_result(v, v->run->u.hyperv.u.hcall.result);
         kvm_emul_skip(v, hv->insn_len);
@@ -2181,8 +2252,8 @@ static void system_event(struct kvm_run *run, uint32_t type)
     run->u.system_event.type = type;
 }
 
-/** `kvm_hv_prepare` under the big lock, the reference TSC page written. */
-static int32_t hv_prepare(struct kvm_vcpu *v)
+/** The exits `kvm_hv_prepare` finds asked for, as it answers them. */
+static int32_t hv_requests(struct kvm_vcpu *v)
 {
     struct hv_vcpu *hv = hv_of(v);
     struct kvm_run *run = v->run;
@@ -2208,44 +2279,13 @@ static int32_t hv_prepare(struct kvm_vcpu *v)
 
 int kvm_hv_msr(struct kvm_vcpu *v, uint32_t index, int write, uint64_t *value, int host)
 {
-    int r;
-
-    if (!is_hv_msr(index)) {
-        return 1;
-    }
-    kvm_bkl_enter(v);
-    r = hv_msr(v, index, write, value, host);
-    bkl_exit();
-    return r;
-}
-
-int kvm_hv_hypercall(struct kvm_vcpu *v, uint32_t len)
-{
-    int r;
-
-    kvm_bkl_enter(v);
-    r = hv_hypercall(v, len);
-    bkl_exit();
-    return r;
-}
-
-/** The answer waits on the vCPU's own record, which only its thread
- * changes, so the test takes no lock. */
-void kvm_hv_complete(struct kvm_vcpu *v)
-{
-    struct hv_vcpu *hv = hv_of(v);
-
-    if (!hv || hv->done == DONE_NONE) {
-        return;
-    }
-    kvm_bkl_enter(v);
-    hv_complete(v, hv);
-    bkl_exit();
+    return is_hv_msr(index) ? hv_msr(v, index, write, value, host) : 1;
 }
 
 /** Whether the reference TSC page of `vm` waits to be written: the kvmclock
  * moved (`hv_clock_moved`), or the guest or the caller changed the page. A
- * test without the big lock; a change just after it is seen at the next. */
+ * test without the partition's lock; a change just after it is seen at the
+ * next. */
 static int tsc_page_due(const struct kvm_vm *vm)
 {
     const struct hv_vm *h = hvm_of(vm);
@@ -2254,45 +2294,44 @@ static int tsc_page_due(const struct kvm_vm *vm)
            (h && (h->tsc_status == TSC_GUEST_CHANGED || h->tsc_status == TSC_HOST_CHANGED));
 }
 
-/** Take `hv_clock_moved` by an exchange and write the reference TSC page,
- * as Linux's kvm_guest_time_update ends in kvm_hv_setup_tsc_page
- * (arch/x86/kvm/x86.c:2893). Under the big lock, in `v`'s thread. */
-static void tsc_page_update(struct kvm_vcpu *v)
-{
-    if (arch_atomic_xchg((volatile unsigned int *)&v->vm->hv_clock_moved, 0u)) {
-        kvm_hv_clock_changed(v->vm);
-    }
-    tsc_page_setup(v);
-}
-
-/** The big lock is taken only for work: the reference TSC page waits to be
- * written (`tsc_page_due`), or a request of hyperv.c's is set. A status
+/** The partition's lock is taken only for work (`tsc_page_due`); a status
  * another vCPU changes just after the test is seen by that vCPU's own next
- * pass. */
-int32_t kvm_hv_prepare(struct kvm_vcpu *v)
-{
-    int32_t r;
-
-    if (!tsc_page_due(v->vm) &&
-        !(v->requests & (KVM_REQ_HV_CRASH | KVM_REQ_HV_RESET | KVM_REQ_HV_EXIT))) {
-        return 0;
-    }
-    kvm_bkl_enter(v);
-    tsc_page_update(v);
-    r = hv_prepare(v);
-    bkl_exit();
-    return r;
-}
-
-/** The test for work takes no lock, as `kvm_hv_prepare`'s. */
+ * pass. Once the clock has moved, a page that is set is written again, as
+ * Linux's kvm_guest_time_update ends in kvm_hv_setup_tsc_page
+ * (arch/x86/kvm/x86.c:2893), unless the guest keeps it while it emulates the
+ * TSC. Its status changes before `hv_clock_moved` is cleared, so that
+ * another vCPU that finds nothing due enters the guest only after the page
+ * is written. */
 void kvm_hv_clock_update(struct kvm_vcpu *v)
 {
+    volatile unsigned int *moved = (volatile unsigned int *)&v->vm->hv_clock_moved;
+    struct hv_vm *h = hvm_of(v->vm);
+
     if (!tsc_page_due(v->vm)) {
         return;
     }
-    kvm_bkl_enter(v);
-    tsc_page_update(v);
-    bkl_exit();
+    if (!h) {
+        (void)arch_atomic_xchg(moved, 0u);
+        return;
+    }
+    mutex_lock(&h->lock);
+    if (*moved) {
+        if (h->tsc_status == TSC_SET && !h->tsc_emul_control) {
+            h->tsc_status = TSC_HOST_CHANGED;
+        }
+        (void)arch_atomic_xchg(moved, 0u);
+    }
+    tsc_page_setup(v, h);
+    mutex_unlock(&h->lock);
+}
+
+int32_t kvm_hv_prepare(struct kvm_vcpu *v)
+{
+    kvm_hv_clock_update(v);
+    if (!(v->requests & (KVM_REQ_HV_CRASH | KVM_REQ_HV_RESET | KVM_REQ_HV_EXIT))) {
+        return 0;
+    }
+    return hv_requests(v);
 }
 
 void kvm_hv_vcpu_free(struct kvm_vcpu *v)

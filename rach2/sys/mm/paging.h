@@ -875,24 +875,23 @@ int paging_user_private(page_dir_t *dir, uintptr_t start, uintptr_t end, int fil
 struct mm;
 
 /**
- * The frame of the RAM page `mm` maps at the user address `va`, for a
- * mapping of it into another program that writes it, as KVM gives a
- * guest's page to the transport over memory shared with the VM: present,
- * writable and not copy-on-write in a writable region that is neither a
- * device's, a guard nor memfd_secret's, a frame the allocator counts, and,
- * in a private region, mapped by no other address space. 0 for any other
- * page, and for every page once `mm` has ended (`mm->dir` NULL). It brings
- * nothing in and does not sleep.
- */
-uintptr_t paging_user_ram_frame(struct mm *mm, uintptr_t va);
-
-/**
- * `paging_user_ram_frame` for the `n` pages from `va`, into `frames`, a
- * walk of the tables for a run of pages, as Linux's vfio_pin_pages_remote
- * takes a batch of pages a call at a time (vfio_iommu_type1.c:551-590 and
- * 597-713): the number of pages from the first whose frames it gave, which
- * is less than `n` at the first page it refuses. It brings nothing in and
- * does not sleep.
+ * The frames of the RAM pages `mm` maps at the `n` pages from the user
+ * address `va`, into `frames`, for a mapping of them into another program
+ * that writes them, as KVM gives a guest's pages to the transport over
+ * memory shared with the VM: each page present, writable and not
+ * copy-on-write in a writable region that is neither a device's, a guard nor
+ * memfd_secret's, its frame one the allocator counts, and, in a private
+ * region, mapped by no other address space. A frame is given with a
+ * reference, taken under the page-table lock with the read of the entry, so
+ * that a change of the page meanwhile cannot free it first; the caller drops
+ * each (`frame_unref`).
+ *
+ * The number of pages from the first whose frames it gave, less than `n` at
+ * the first page it refuses, and 0 once `mm` has ended (`mm->dir` NULL). One
+ * walk of the tables serves the run, as Linux's vfio_pin_pages_remote takes a
+ * batch of pages a call at a time (vfio_iommu_type1.c:551-590 and 597-713).
+ * The caller holds the regions' lock to read. It brings nothing in and does
+ * not sleep.
  */
 uint64_t paging_user_ram_frames(struct mm *mm, uintptr_t va, uint64_t n, uintptr_t *frames);
 
