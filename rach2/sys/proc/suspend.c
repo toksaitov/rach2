@@ -23,8 +23,9 @@ static wait_queue_t suspend_wq;
 static int suspend_ready;
 static volatile int suspend_preparing;
 
-/* Held by the one suspend under way until it has resumed, as Linux's mutex of
- * the name (kernel/power/main.c). */
+/* Held by the one suspend under way until it has resumed, and by the shutdown
+ * to the machine's end, as Linux's mutex of the name
+ * (kernel/power/main.c). */
 static struct mutex system_transition_mutex = {0,
                                                -1,
                                                0,
@@ -74,6 +75,11 @@ int suspend_to_idle(void)
         klog(KLOG_ERR, "ath9k", "resume: failed: %d", resume_rc);
     klog(KLOG_INFO, "suspend", "freeze: %s", rc < 0 ? "ended by a signal" : "woken");
     return rc < 0 ? -EINTR : 0;
+}
+
+void suspend_shut(void)
+{
+    mutex_lock(&system_transition_mutex);
 }
 
 int suspend_lets_run(const struct process *p)
