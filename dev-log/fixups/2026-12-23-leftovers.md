@@ -6,7 +6,7 @@ No suite and no review has run on any of it, by the rule for a fix-up. The secti
 
 ## The installs
 
-BASE is `c3f9fc4215`, master after the release. From there to `7c843e1bb7` there are 1,092 commits, and 347 merges that join their branches. Master takes no merge commits, so from the seventh install on it has another commit with the same tree.
+BASE is `c3f9fc4215`, master after the release. From there to `7c843e1bb7` there are 1,092 commits, and 347 merges that join their branches. Master takes no merge commits, so from the seventh install on it has another commit with the same tree, and the whole in 1,166 commits. This record names a commit as it is on `later/lock-out`. From the seventh install on master has it with the same message and another hash, but for 16 whose content came in with others.
 
 | Install | On the LENOVO since | Commit | On master | Kernel, x86-64 | System |
 |---|---|---|---|---|---|
@@ -27,7 +27,7 @@ BASE is `c3f9fc4215`, master after the release. From there to `7c843e1bb7` there
 | [sixteenth](2026-12-24-sixteenth.md) | 08:38 | `095674e075` | `b21c4c1097` | `cff6cd1908d6` | `j94qqmww` |
 | [seventeenth](2026-12-24-nineteenth.md#the-seventeenth-and-the-eighteenth-install) | 10:52 | `5c358cd652` | `b2c8beb03d` | `26902403799b` | `k5hvs62b` |
 | [eighteenth](2026-12-24-nineteenth.md#the-seventeenth-and-the-eighteenth-install) | 12:05 | `1772d1a360` | `767e3375c2` | `b0e315086792` | `847qziig` |
-| [nineteenth](2026-12-24-nineteenth.md) | not installed yet | `7c843e1bb7` | not on master yet | `51d73722785a` | `z3c1raab` |
+| [nineteenth](2026-12-24-nineteenth.md) | 21:47 | `7c843e1bb7` | `06f1eddb77` | `51d73722785a` | `z3c1raab` |
 
 * The sixth was a kernel tried for one start.
 * The fourth and every later part is a kernel alone, but for one program, `rach2-read-ahead`, in the eighth.
@@ -47,7 +47,7 @@ Seconds until a program is drawn on the LENOVO, in a later start and in the firs
 | Chromium | 1.70 | 1.63, 1.56, 1.44, 1.40 | 1.35, 1.20 | 2.96 | 2.9 to 3.0 |
 | Blender | 1.54 | 1.33 | 1.4 | 2.19 | 2.3 |
 
-`8eb392dcc` is the last head but for a network card's counts, three calls of the network and the files of a check. Its figures and Linux's are the manager's on #6971. The third install's are medians taken beside a program that samples the waits, which costs some tenths of a second, so that column shows the size of the change and not its exact amount. Linux had its disk read only and kept what it wrote in memory; Rach2 had the home on the SSD. Linux also ran with its guards against processor faults, which Rach2 has none of and whose cost there was not measured. [starts-beside-linux.md](../94-big-lock/starts-beside-linux.md) says what still parts the two.
+`8eb392dcc` is the last head but for a network card's counts, three calls of the network and the files of a check. Its figures and Linux's are the manager's on #6971. The third install's are medians taken beside a program that samples the waits, which costs some tenths of a second, so that column shows the size of the change and not its exact amount. One first start each at `9efd40750c` took 9.86 s for Steam and 2.64 s for Chromium. Linux had its disk read only and kept what it wrote in memory; Rach2 had the home on the SSD. Linux also ran with its guards against processor faults, which Rach2 has none of and whose cost there was not measured. [starts-beside-linux.md](../94-big-lock/starts-beside-linux.md) says what still parts the two.
 
 The rest that a user can see:
 
@@ -97,7 +97,7 @@ The format did not change, and neither did the drivers of the built-in disks in 
 | twelfth | before a file's last name goes, the names by which alone the disk could find another file's bytes are written | `627fc7e09`, `f6925118e` |
 | thirteenth | so are the files closed since the last such removal | `8afabb1be` |
 | fourteenth | the removal of a name waits in memory for up to 35 s, so that a power cut may bring a removed file back whole; the source of a move to another volume stays until the copy is on that one's medium | `later/removals-alone-read`, `a2a60d531` |
-| fifteenth | a block that several changes waited for is written once, with its newest state | `later/newest-image-row` |
+| fifteenth | a block that several changes waited for is written once, with its newest state | `f4e7fc2ba7` |
 | seventeenth, eighteenth | a `sync` and a power off wait for a mount that is being unmounted, and `umount` answers once the disk is written | `9a5f39c04`, `139556c83` to `445258f5e` |
 | nineteenth | a lazy unmount writes the volume before it answers; a power off waits 0.1 s at most for a file just removed and then marks the volume clean | `b4d1eca6c`, `5bfda669f`, `c9464d556` |
 
@@ -165,20 +165,21 @@ On the last head, `7c843e1bb7`, and those just below it. Between `334f344b5` and
 * The two faults found last, in the release of the graphics card and in a wired card's counts, were forced with the repair and without on the three kernels.
 * 251 of the 376 host tests that build on the testing host pass, at heads from `12991c9c5` on. All 376 link.
 * The installation was walked whole by UEFI in a guest: `load`, `trial`, `commit` and `back`, and `e2fsck` found nothing on either volume.
-* The check of virtual machines and the hand-over of a graphics card pass in guests, the first nested on an AMD processor and the second with the fake chip.
+* The check of virtual machines passes in a guest, nested on an AMD processor, and the hand-over of a graphics card with the fake chip.
+* On the LENOVO, by the manager: `8eb392dcc` was tried whole for seven minutes, with all six programs, a stick in memory, the text console and two guests; `9efd40750c` with both network cards beside three readers of their counts; `7c843e1bb7` shortly, with the ping calls. After the install the graphics card was given to a guest once and came back, with the screen away for 33 s. No service failed and the log names no fault.
 
 Over the whole fix-up:
 
 * **Power cuts.** `runtime` of ext2cut passed for every install from the fourth to the nineteenth but the eighth, which changed no write: 6,010 to 6,295 cuts each. The second had 865,772 cuts of all its cases on its kernels, the third 243,869, and the fourteenth's joins 30,291 and 25,783. `mapped`, stores through shared mappings, passed on the fifteenth to the seventeenth.
 * **Races.** From the ninth to the seventeenth each closed head, or the one just below it, ran 10,145 paths asked beside renames, and from the twelfth on names, mounts, timers and sleeps raced too: 0 wrong and none lost.
 * **The installation.** It was walked in a UEFI guest for each part before the part was installed. The power cuts at its writes ran for the first, the third, the fourth and the fifth, 19 of them on the fifth's kernel. The scripts have since changed in their values and in what is copied, not in the order of the writes that decide what boots.
-* **On the LENOVO.** Up to the ninth the system of each part had a trial start before its install, and from the tenth on an earlier head of it, where its record names one. After the first, the third, the fourth, the ninth to the eleventh, the seventeenth and the eighteenth no unit had failed, and `e2fsck` found both volumes clean after the first, the third to the fifth and the seventh to the eleventh; the other records do not say.
+* **On the LENOVO.** Up to the ninth the system of each part had a trial start before its install, and from the tenth on an earlier head of it, where its record names one. After the first, the third, the fourth, the ninth to the eleventh and the seventeenth to the nineteenth no unit had failed, and `e2fsck` found both volumes clean after the first, the third to the fifth, the seventh to the eleventh and the nineteenth; the other records do not say.
 
 ## Not checked, owed to the next end
 
 * **The suites, `tests/run style` and the review by Codex,** for all of `c3f9fc4215..7c843e1bb7`: 1,317 files, with 146,687 lines added and 78,002 removed, of which `rach2/` has 678 files.
 * **125 of the 376 host tests** on the last head. One pass takes about two minutes, by loop d's estimate.
-* **The LENOVO with the last head,** beyond what the record of the nineteenth names once it is installed. KVM on an Intel processor and a real function given to a guest have run nowhere with this code.
+* **The LENOVO with the last head,** beyond the short trials, the install and the one hand-over of the graphics card. No load ran there for long without the big lock, and of virtual machines on its Intel processor there were the two guests of a trial and the one of the hand-over.
 * **Memory on the LENOVO.** The long case last passed on the second install's kernel, and so did cases 2 to 5. `mm/` has been rewritten in part since. A limit of a memory group (`memory.high`, `memory.max`) was not loaded with the new reclaim, and no swap area was tried on a disk that fails.
 * **ext2cut's other cases.** Of its 23 cases only `runtime` ran on the last head, and `mapped` ran last on the seventeenth.
 * **i686** beyond its races and one pass of the small system under the lock checker.
@@ -216,7 +217,7 @@ Network and drivers:
 
 * A raw or ping socket of another network namespace does not reach that namespace's own cards, so `ping` fails in a container (#6968). TCP does not report urgent data.
 * `nl80211`: a radio removed right after its CONNECT has run frees a record twice. Only a software radio that root made goes away so (#6967).
-* By reading alone, none seen: a batch of the i915 with `I915_EXEC_FENCE_SUBMIT` can leave the requests behind it waiting; a second program's batch right after the boot can start from an empty state; a reset of the ath9k asked for while the last one runs is refused, and its interrupts stay off until the next check (#6963).
+* By reading alone, none seen: a batch of the i915 with `I915_EXEC_FENCE_SUBMIT` can leave the requests behind it waiting; a second program's batch right after the boot can start from an empty state; a reset of the ath9k asked for in the last moment of another is lost, and the card hears nothing until the next check, some 5 s later while it is connected (#6963, #6974).
 
 Each page of [94-big-lock](../94-big-lock/plan.md) ends with the smaller differences from Linux that no program has asked about. Faults of other projects are in [its upstream.md](../94-big-lock/upstream.md).
 

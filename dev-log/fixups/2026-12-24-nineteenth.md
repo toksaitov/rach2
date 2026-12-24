@@ -2,15 +2,27 @@
 
 The nineteenth install is the last of the fix-up of release 5abdd7f231. It brings a kernel without the one big lock: every call, interrupt and thread runs under locks of its own part, as in Linux. It also repairs older faults, some of which lose data on the installed system. It follows the eighteenth install. The seventeenth and the eighteenth have no record of their own, so this one covers all that changed since the [sixteenth](2026-12-24-sixteenth.md). Times are UTC+6 on 24 December 2026.
 
-It is not installed yet, and this head has not run on the LENOVO.
+It is installed on the LENOVO since 21:47.
 
 ## Commits and digests
 
-* BASE is `1772d1a36`, the eighteenth install. Master is `767e3375c`, the same tree.
-* `7c843e1bb7`, the head of `later/lock-out`, is the commit to install.
+* BASE is `1772d1a36`, the eighteenth install. Master was `767e3375c`, the same tree.
+* `7c843e1bb7`, the head of `later/lock-out`, is the commit that was installed. Master takes no merge commits, so it has the same tree as `06f1eddb7`, 379 commits after `767e3375c`.
 * Its kernels, linked alone from the committed tree: x86-64 `51d73722785a127719faacb60b22df034d7d42f2d6cf776b7e657297676ea6bc`, 5,089,136 bytes, and i686 `3e5cdfdf2a36eb0485938139cea94e4d3ac214cdbdfffd061198d4a0efbf035e`. They name `7c843e1bb769`.
 * Its system: `/nix/store/z3c1raabk9dqpi1n2382h5nan0kqhl4d-nixos-system-rach2-27.05pre-git`. It differs from the eighteenth's in 24 paths, which require 95,672 KiB and 20,108 inodes; labwc and the RDP server were built again with the same files. The export is 25,803,352 bytes, SHA-256 `d3fa62eb9927b903d88b889092935ddb1547f796820fa6a9f981b4f9a31b9ef0`.
-* The way back is `847qziigfndb8k3ja6cvigjm2wcjcysb` with kernel `b0e315086792`; the records for `undo` go to `/data/nixos/fixup-5abdd7f231-19/`.
+* The way back is `847qziigfndb8k3ja6cvigjm2wcjcysb` with kernel `b0e315086792`; the records for `undo` are in `/data/nixos/fixup-5abdd7f231-19/`.
+
+## The install
+
+By the manager's comment on #6970 at 21:51. The head changed twice after the first trial.
+
+| Time | Step | Result |
+|---|---|---|
+| 20:54 to 21:01 | trial of `8eb392dcc`, kernel `d9b13848b15e` | passed: all six programs, a stick in memory, the text console and back, two guests |
+| 21:23 | trial of `9efd40750`, kernel `51cadebec943` | passed: both network cards beside three readers of their counts, a network namespace's own loopback; first starts of Chromium in 2.64 s and Steam in 9.86 s |
+| 21:44 | short trial of `7c843e1bb` | no failed service, the log clean, pings; the three ping calls answered in the first network namespace and refused with `ENETUNREACH` in a new one |
+| 21:45:06 to 21:47:53 | install | healthy, no failed service; stops of 0.6 to 1.6 s; `e2fsck -fn` with status 0 on partition 6 after 67 s and on partition 3 after 9 s |
+| 21:50:22 to 21:50:58 | the graphics card given to a small guest once and taken back, by `tests/assign/trial/trial.sh` | `card: result: pass`; the screen was away for 33 s; 128 new lines in the log, none of a fault |
 
 ## The seventeenth and the eighteenth install
 
@@ -135,7 +147,7 @@ In QEMU on the testing host, with the disks in memory, each once unless a line s
 * **Host tests:** all 376 that build on the testing host link. 251 ran at heads from `12991c9c5` on, and pass. The host tests `drm_prime`, `drm_vblank` and `i915_handoff` were brought to the present order of the locks.
 * **Each part:** its races, its loads and the answers of its calls, as its page says, at the head it was merged from.
 * **Virtual machines:** `tests/kvm/trial/trial.sh` passes, nested, on the plain kernel and the lock checker's at `84bf11d56` (loop s, #6957).
-* **The LENOVO:** a trial start of `0bad72d9e` passed, by the manager's comment on #6950 at 16:11. It has the disks' table, FAT, exFAT, the overlay, FUSE, reclaim, graphics and the terminals. What came after it has not run there.
+* **The LENOVO:** a trial start of `0bad72d9e` passed, by the manager's comment on #6950 at 16:11. It has the disks' table, FAT, exFAT, the overlay, FUSE, reclaim, graphics and the terminals. The trials of the last heads are under [The install](#the-install).
 
 Second readers of the last part, by eye:
 
@@ -145,7 +157,8 @@ Second readers of the last part, by eye:
 | `mm/`, `procfs.c`, `ahci.c` | loop s, no fault, #6962 |
 | The drivers | loop v, one fault, repaired in `8eb392dcc`, #6963 |
 | `netdev.c`, rtl8168, ath9k and the wireless stack, most files whole | loop m, one fault, repaired in `c24fe8b71`, #6967 |
-| The network calls and the network below them, but for `netconsole.c` and the packet programs' maps | loop a, no fault that stops the kernel, #6968 |
+| The rest of ath9k, and the rate and region code | loop s, no fault that stops the kernel, #6974 |
+| The network calls and the network below them, `netconsole.c` and the packet programs' maps and interpreter | loop a, no fault that stops the kernel, #6968 and #6973 |
 | `ipc/` and `io/`, io_uring among them | loop v, no fault, #6969 |
 | The commits on the way to a disk | the manager and the chat, by the comments on #6934, #6944, #6947 and #6954 |
 
@@ -153,7 +166,7 @@ Second readers of the last part, by eye:
 
 * The suites as a whole, `tests/run style` and the review by Codex. None ran, by the rule for a fix-up.
 * 125 of the 376 host tests. Loop d gives one pass of them two minutes and advises it before the trial (#6956 at 20:49).
-* **The trial of this head on the LENOVO.** KVM on an Intel processor and a real function given to a guest have run nowhere with this code. `trial.sh` above is for the first, [lenovo.sh](../94-big-lock/graphics/lenovo.sh) for the screen and the camera, and `tests/assign/trial/trial.sh` for the hand-over of the graphics card.
+* **More of this head on the LENOVO** than [The install](#the-install) has: virtual machines beyond the two guests of the trial and the one hand-over, the screen and the camera by [lenovo.sh](../94-big-lock/graphics/lenovo.sh), of which no comment names a run, and any long load.
 * A real stick, a real swap area on a disk that fails, and virtiofs, which is only compiled.
 * A second reader for the table of the disks, the overlay and FUSE.
 * `mapped` of ext2cut on the eighteenth and on this head.
@@ -168,5 +181,5 @@ What the [sixteenth install](2026-12-24-sixteenth.md) owed is still owed.
 * **After an unmount that answered 0 beside a program's long operation,** the disk is let go of only at the next change of the mounts. A `sync` asleep in a FUSE mount whose server is gone holds a plain `umount` of it for good ([places.md](../94-big-lock/places.md), Known corners).
 * **An unlink of the console's file in pstore beside a record of the log** can leave that boot's record garbled or empty (loop d, #6956 at 20:49).
 * **An append to a passthrough file of FUSE** goes to the size the server answers, where Linux takes the end of the file itself (#6948).
-* **By reading alone, none seen:** four places in the drivers (#6963), a record freed twice when a software radio of root's goes during its CONNECT (#6967), and an `epoll_wait` with a timeout of 0 that can answer 0 beside another thread (#6969).
+* **By reading alone, none seen:** four places in the drivers (#6963), a periodic calibration of the ath9k that can stay off after one that failed (#6974), last lines of the console over the network that can wait for the next record (#6973), a record freed twice when a software radio of root's goes during its CONNECT (#6967), and an `epoll_wait` with a timeout of 0 that can answer 0 beside another thread (#6969).
 * **`sched_lock` is one lock for the run queues of all processors.** It is step 94-11 of the [plan](../94-big-lock/plan.md).
