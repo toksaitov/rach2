@@ -276,10 +276,10 @@ int procfs_exe_file(int pid, struct vfs_ref *out, struct vfs_name **entry, int u
  * /proc/PID/cwd and root, those of the process's working directory and root.
  * The mount is counted and the node held under the lock of the descriptor table
  * or of the process's directories, since a close and the process's end let go
- * of them without the big lock, which the caller has; it gives them back with
- * `vfs_desc_close`. A positive length gives a pathname in buf, with nothing
- * held. When out->mnt is set the name is relative to that mount's root, and the
- * mount stays while the caller does not sleep. Otherwise it is absolute.
+ * of them, and the caller gives them back with `vfs_desc_close`. A positive
+ * length gives a pathname in buf, with no node: when out->mnt is set the name
+ * is relative to that mount's root, and the mount is counted for the caller,
+ * who gives it back with `vfs_desc_drop`; otherwise it is absolute.
  * Returns 0 with an object, the path's length, or a negative errno: -ENOENT for
  * no such process or descriptor, -EACCES for a caller that may not read the
  * process's memory, as Linux asks a ptrace read check of these links, and

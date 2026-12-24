@@ -2314,17 +2314,15 @@ static int path_prepend(char *buf, uint32_t size, uint32_t len, const char *base
 }
 
 /**
- * Whether the working directory has been removed while it was one: its
- * node, which the working directory holds, has no name left, which a type
- * reports as a link count of 0.
+ * Whether the working directory `at`, which the caller holds, has been removed
+ * while it was one: its node has no name left, which a type reports as a link
+ * count of 0.
  */
-static int cwd_removed(void)
+static int cwd_removed(const struct vfs_ref *at)
 {
-    struct fs_struct *fs = current_proc->fs;
     struct vfs_stat st;
 
-    return fs && fs->cwd_mnt && fs->cwd_node && vfs_getattr(fs->cwd_mnt, fs->cwd_node, &st) == 0 &&
-           st.nlink == 0;
+    return at->mnt && at->node && vfs_getattr(at->mnt, at->node, &st) == 0 && st.nlink == 0;
 }
 
 /**
@@ -2862,6 +2860,36 @@ static int join_fd_dir(char *pathbuf, uint32_t size, int len, int dirfd, int *ou
     return r;
 }
 
+/** Join the relative path of `len` bytes at `pathbuf` to the working directory,
+ * as it is at one moment (`vfs_cwd_hold`), which is kept in the page as the
+ * walk's start (`path_buf_set_cwd`), with `*outside` set when it is outside the
+ * process's root. The joined length, or a negative errno. May sleep. */
+static int join_cwd(char *pathbuf, uint32_t size, int len, int *outside)
+{
+    char *cwd = path_buf_get();
+    struct vfs_ref at;
+    int r, removed;
+
+    if (!cwd) {
+        return -ENOMEM;
+    }
+    vfs_cwd_hold(cwd, &at);
+    removed = pathbuf[0] == '.' && pathbuf[1] == '.' && cwd_removed(&at);
+    if (!removed) {
+        path_buf_set_cwd(pathbuf, &at, cwd);
+    }
+    *outside = cwd_outside(cwd);
+    r = path_prepend(pathbuf, size, (uint32_t)len, cwd);
+    if (r >= 0 && removed) {
+        removed_cwd_parents(pathbuf, (uint32_t)(r - len - 1));
+    }
+    if (at.mnt) {
+        vfs_desc_close(at.mnt, at.node, NULL);
+    }
+    path_buf_put(cwd);
+    return r;
+}
+
 /** The part of `copy_path_at` after the copy: the `len` bytes of the path at
  * `pathbuf` made absolute, canonical and joined as that function says. */
 static int join_path_at(char *pathbuf, uint32_t size, int dirfd, int len, int *dir)
@@ -2875,16 +2903,7 @@ static int join_path_at(char *pathbuf, uint32_t size, int dirfd, int len, int *d
         *dir = path_names_dir(pathbuf, len);
     }
     if (pathbuf[0] != '/' && dirfd == AT_FDCWD) {
-        int removed = pathbuf[0] == '.' && pathbuf[1] == '.' && cwd_removed();
-
-        if (!removed) {
-            path_buf_set_cwd(pathbuf);
-        }
-        outside = cwd_outside(proc_cwd(current_proc));
-        r = path_prepend(pathbuf, size, (uint32_t)len, proc_cwd(current_proc));
-        if (r >= 0 && removed) {
-            removed_cwd_parents(pathbuf, (uint32_t)(r - len - 1));
-        }
+        r = join_cwd(pathbuf, size, len, &outside);
     } else if (pathbuf[0] != '/') {
         r = join_fd_dir(pathbuf, size, len, dirfd, &outside);
     }
@@ -6869,34 +6888,6 @@ static uint32_t atime_flags(uint32_t flags)
     return flags & VFS_MS_NOATIME ? flags & ~VFS_MS_RELATIME : flags | VFS_MS_RELATIME;
 }
 
-/** `join_path_at` from the working directory for a caller without the big
- * lock, the page's own of VFS_PATH_MAX bytes: the new length; a negative errno;
- * or CALL_LOCKED for a path the caller joins under the big lock instead, one
- * that begins with "..", which a removed directory answers, or from a working
- * directory on a type whose holds are counted under that lock. */
-static int join_cwd_unlocked(char *pathbuf, int len, int *dir)
-{
-    char *cwd = pathbuf[0] == '.' && pathbuf[1] == '.' ? NULL : path_buf_get();
-    int r = CALL_LOCKED, outside = 0;
-
-    if (cwd && path_buf_take_cwd(pathbuf, cwd) == 0) {
-        if (dir) {
-            *dir = path_names_dir(pathbuf, len);
-        }
-        outside = cwd_outside(cwd);
-        r = path_prepend(pathbuf, VFS_PATH_MAX, (uint32_t)len, cwd);
-    }
-    path_buf_put(cwd);
-    if (r < 0) {
-        return r;
-    }
-    len = canonicalize_abs(pathbuf);
-    if (outside) {
-        len = path_put_outside(pathbuf, VFS_PATH_MAX, len);
-    }
-    return (dir && *dir == PATH_END_DOT && len >= 0) ? path_put_dot(pathbuf, len) : len;
-}
-
 /** Whether the descriptor `dirfd` is open on a directory of the KRFFS boot
  * root, whose path is read under the big lock (`fd_dir_path`). */
 static int dir_on_boot_root(int dirfd)
@@ -6909,9 +6900,8 @@ static int dir_on_boot_root(int dirfd)
 
 /**
  * `path_from_user_dir` for the calls that change what is mounted where, which
- * run without the big lock: they take it here for the few paths from the
- * working directory that `join_cwd_unlocked` leaves, and for a name in a
- * directory of the KRFFS boot root that a descriptor is open on.
+ * run without the big lock: they take it here for a name in a directory of the
+ * KRFFS boot root that a descriptor is open on.
  */
 static int32_t mount_path_at(int dirfd, uintptr_t upath, char **out, int *dir)
 {
@@ -6922,18 +6912,9 @@ static int32_t mount_path_at(int dirfd, uintptr_t upath, char **out, int *dir)
         return -ENOMEM;
     }
     len = strncpy_from_user(buf, (const char __user *)upath, VFS_PATH_MAX);
-    if (len <= 0 || buf[0] == '/') {
-        r = len < 0 ? len : join_path_at(buf, VFS_PATH_MAX, AT_FDCWD, len, dir);
-    } else {
-        r = dirfd == AT_FDCWD         ? join_cwd_unlocked(buf, len, dir)
-            : dir_on_boot_root(dirfd) ? CALL_LOCKED
-                                      : join_path_at(buf, VFS_PATH_MAX, dirfd, len, dir);
-        if (r == CALL_LOCKED) {
-            big = big_take();
-            r = join_path_at(buf, VFS_PATH_MAX, dirfd, len, dir);
-            big_give(big);
-        }
-    }
+    big = len > 0 && buf[0] != '/' && dirfd != AT_FDCWD && dir_on_boot_root(dirfd) ? big_take() : 0;
+    r = len < 0 ? len : join_path_at(buf, VFS_PATH_MAX, dirfd, len, dir);
+    big_give(big);
     if (r < 0) {
         path_buf_put(buf);
         return r;
@@ -7336,8 +7317,8 @@ long sys_umount2(isr_params_t *params)
  * an outside one keeps (`cwd_outside`); a working directory at the old root
  * goes to the new one, as on Linux. `buf` is a path page. The path and the root
  * are stored together, and only in the record they were read from: a process
- * that changed either meanwhile, alone and without the big lock, keeps what it
- * has, and `pivot_next` finds it again while its root is the old one.
+ * that changed either meanwhile keeps what it has, and `pivot_next` finds it
+ * again while its root is the old one.
  */
 static void pivot_one(struct fs_struct *fs, const struct vfs_ref *nref, const struct pivot_old *old,
                       char *buf)
@@ -7347,7 +7328,7 @@ static void pivot_one(struct fs_struct *fs, const struct vfs_ref *nref, const st
     struct vfs_ref root;
     uint32_t since = fs_dirs_read(fs, buf, &root);
     uint32_t cl = (uint32_t)k_strlen(buf);
-    int home = buf[0] == '/' && buf[1] == '\0';
+    int home = buf[0] == '/' && buf[1] == '\0', at;
 
     if (!vfs_pivot_at(old, &root)) {
         return;
@@ -7360,7 +7341,10 @@ static void pivot_one(struct fs_struct *fs, const struct vfs_ref *nref, const st
     } else {
         home = 1;
     }
-    if (!home && path_strip(buf, rcu_dereference(const char, nref->mnt->covered_path)) != 0) {
+    rcu_read_lock(); /* a move gives the mount another string */
+    at = home ? 0 : path_strip(buf, rcu_dereference(const char, nref->mnt->covered_path));
+    rcu_read_unlock();
+    if (at != 0) {
         cl = (uint32_t)k_strlen(buf);
         home = cl + 2 > VFS_PATH_MAX;
         if (!home) {
@@ -7399,23 +7383,6 @@ static struct fs_struct *pivot_next(const struct mntns *ns, const struct pivot_o
     }
     tasklist_read_unlock(flags);
     return fs;
-}
-
-/** Move to `nref` the root in `fs` (`pivot_one`), under the big lock when
- * another thread may read its directories, which it does under that lock: when
- * `fs` is another process's or has more holders than the caller and this. */
-static void pivot_move(struct fs_struct *fs, const struct vfs_ref *nref,
-                       const struct pivot_old *old, char *buf)
-{
-    int big = !bkl_held() && (fs != current_proc->fs || fs_users(fs) > 1);
-
-    if (big) {
-        bkl_enter();
-    }
-    pivot_one(fs, nref, old, buf);
-    if (big) {
-        bkl_exit();
-    }
 }
 
 /**
@@ -7467,7 +7434,7 @@ long sys_pivot_root(isr_params_t *params)
     rc = old.path && buf ? vfs_pivot_mounts(npath, opath, &nref, &old) : -ENOMEM;
     if (rc == 0) {
         while ((fs = pivot_next(ns, &old)) != NULL) {
-            pivot_move(fs, &nref, &old, buf);
+            pivot_one(fs, &nref, &old, buf);
             proc_fs_unhold(fs);
         }
         vfs_ref_release(&nref);
@@ -8705,6 +8672,20 @@ static int32_t open_how_flags(const struct open_how *how)
     return (int32_t)flags;
 }
 
+/** Put the working directory's path in the path page `out`, and the directory
+ * as the start of the walk of that path (`path_buf_set_cwd`), both as they are
+ * at one moment. May sleep. */
+static void cwd_page(char *out)
+{
+    struct vfs_ref at;
+
+    vfs_cwd_hold(out, &at);
+    path_buf_set_cwd(out, &at, out);
+    if (at.mnt) {
+        vfs_desc_close(at.mnt, at.node, NULL);
+    }
+}
+
 /**
  * The directory an openat2 path is walked from, into `out`: that of the
  * descriptor `dirfd`, or the working directory for AT_FDCWD, with
@@ -8720,15 +8701,8 @@ static int32_t openat2_dir(int dirfd, char *out, int *outside)
 
     *outside = 0;
     if (dirfd == AT_FDCWD) {
-        const char *cwd;
-
-        path_buf_set_cwd(out);
-        cwd = proc_cwd(current_proc);
-        if (k_strlen(cwd) + 1 > VFS_PATH_MAX) {
-            return -ENAMETOOLONG;
-        }
-        *outside = cwd_outside(cwd);
-        k_memcpy(out, cwd, k_strlen(cwd) + 1);
+        cwd_page(out);
+        *outside = cwd_outside(out);
     } else {
         entry = fd_get(current_proc->fds, dirfd);
         if (!entry) {
@@ -8758,7 +8732,7 @@ static int32_t openat2_dir(int dirfd, char *out, int *outside)
 int32_t mount_place_from_user(int dirfd, const char __user *upath, int how, struct vfs_place *at,
                               char **page)
 {
-    int outside, big, rc = 0;
+    int outside, rc = 0;
     char first = '\0';
 
     at->path = NULL;
@@ -8772,9 +8746,7 @@ int32_t mount_place_from_user(int dirfd, const char __user *upath, int how, stru
         rc = mount_path_at(dirfd, (uintptr_t)upath, page, NULL);
     } else if (dirfd == AT_FDCWD) {
         *page = path_buf_get();
-        big = big_take();
         rc = *page ? openat2_dir(dirfd, *page, &outside) : -ENOMEM;
-        big_give(big);
         if (rc != 0) {
             path_buf_put(*page);
             *page = NULL;
@@ -12203,20 +12175,14 @@ static int32_t synth_dev_remove(const struct vfs_ref *parent, const char *leaf, 
     return rc != 0 ? rc : devtree_remove(where, leaf, dir);
 }
 
-/**
- * Store `to` in the caller's own directories (`vfs_dirs_store`), only while the
- * walk of the stamp `st`, NULL for none, still stands: under the big lock when
- * other threads share them, which read them under that lock, and otherwise
- * without it, since then no other thread but one that moves a mount or a root
- * reads or changes them, and that under the record's own lock. Returns 0,
- * CALL_AGAIN or -ENOMEM, each but 0 with nothing changed.
- */
+/** Store `to` in the caller's own directories (`vfs_dirs_store`), which other
+ * threads may share, only while the walk of the stamp `st`, NULL for none,
+ * still stands. Returns 0, CALL_AGAIN or -ENOMEM, each but 0 with nothing
+ * changed. */
 static int32_t dirs_enter(const struct vfs_dirs_new *to, const struct vfs_stamp *st)
 {
-    int big = fs_users(current_proc->fs) > 1 ? big_take() : 0;
     int32_t rc = vfs_dirs_store(current_proc->fs, to, st);
 
-    big_give(big);
     return rc == -EAGAIN ? CALL_AGAIN : rc;
 }
 
@@ -12978,8 +12944,7 @@ static int32_t chroot_locked(char *path)
  * enter it, through CLONE_FS, and end.
  *
  * A directory of ext2, a tmpfs or an overlay is entered without the big lock
- * (`chroot_unlocked`), but for the store when threads share the root
- * (`dirs_enter`).
+ * (`chroot_unlocked`).
  */
 long sys_chroot(isr_params_t *params)
 {
@@ -13000,14 +12965,11 @@ long sys_swapon(isr_params_t *params)
     int flags = (int)SC_ARG(params, 1);
     char *path;
     int32_t rc;
-    int big;
 
     if (!proc_capable(current_proc, CAP_SYS_ADMIN)) {
         return -EPERM;
     }
-    big = big_take(); /* the working directory's path */
     rc = path_from_user(AT_FDCWD, upath, &path);
-    big_give(big);
     if (rc != 0) {
         return rc;
     }
@@ -13026,14 +12988,11 @@ long sys_swapoff(isr_params_t *params)
     const char __user *upath = (const char __user *)SC_ARG(params, 0);
     char *path;
     int32_t rc;
-    int big;
 
     if (!proc_capable(current_proc, CAP_SYS_ADMIN)) {
         return -EPERM;
     }
-    big = big_take(); /* the working directory's path */
     rc = path_from_user(AT_FDCWD, upath, &path);
-    big_give(big);
     if (rc != 0) {
         return rc;
     }
@@ -14110,8 +14069,7 @@ static int32_t resolve_cwd(int walk, struct vfs_ref *ref)
     path = path_buf_get();
     if (!path)
         return -ENOMEM;
-    path_buf_set_cwd(path);
-    k_strncpy(path, proc_cwd(current_proc), VFS_PATH_MAX);
+    cwd_page(path);
     rc = vfs_resolve(NULL, path, walk, ref, NULL, 0);
     path_buf_put(path);
     return rc;
@@ -23784,14 +23742,13 @@ int32_t fs_core_file(int signo, unsigned long limit)
     char *path = path_buf_get();
     int32_t fd = -ENOMEM;
     int32_t rc;
-    int len;
+    int len, outside;
 
     if (!notes || !path) {
         goto out;
     }
     k_memcpy(path, "core", 5);
-    path_buf_set_cwd(path);
-    len = path_prepend(path, VFS_PATH_MAX, 4, proc_cwd(current_proc));
+    len = join_cwd(path, VFS_PATH_MAX, 4, &outside);
     if (len >= 0) {
         len = canonicalize_abs(path);
     }
@@ -27011,12 +26968,12 @@ long sys_dup3(isr_params_t *params)
  * absolute, as a canonical absolute path in `buf` of VFS_PATH_MAX bytes, with
  * `*end` how it named a directory by its end and a last "." put back, as
  * `copy_path_at` does for a user path. Returns its length, or -ENOENT,
- * -ENAMETOOLONG.
+ * -ENAMETOOLONG or -ENOMEM.
  */
 static int kernel_path_cwd(char *buf, const char *path, int *end)
 {
     uint32_t len = (uint32_t)k_strlen(path);
-    int r;
+    int r, outside;
 
     if (len == 0) {
         return -ENOENT;
@@ -27027,8 +26984,7 @@ static int kernel_path_cwd(char *buf, const char *path, int *end)
     *end = path_names_dir(path, (int)len);
     k_memcpy(buf, path, len + 1u);
     if (buf[0] != '/') {
-        path_buf_set_cwd(buf);
-        r = path_prepend(buf, VFS_PATH_MAX, len, proc_cwd(current_proc));
+        r = join_cwd(buf, VFS_PATH_MAX, (int)len, &outside);
         if (r < 0) {
             return r;
         }
