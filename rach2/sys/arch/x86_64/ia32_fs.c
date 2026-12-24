@@ -617,7 +617,7 @@ long compat_sys_pwritev(isr_params_t *params)
 
 /**
  * Join the split offset of preadv2 or pwritev2 before the native call.
- * `write` selects pwritev2; otherwise read. The caller holds the big lock.
+ * `write` selects pwritev2; otherwise read.
  * Returns the native handler's count or negative error; it may sleep.
  */
 static long rw2(isr_params_t *params, int write)

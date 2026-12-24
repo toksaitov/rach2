@@ -2224,39 +2224,16 @@ static long writev(fd_entry_t *entry, uintptr_t iov_user, int iovcnt)
     return writev_elements(entry, iov_user, iovcnt, (uint32_t)wanted);
 }
 
-/**
- * The big lock for readv or writev of the descriptor `e`, held for the call
- * (`fd_get`): none for a pipe end, a Unix socket (`file_ops_lock`) or a socket
- * `fd_net_unlocked` admits, whose operations run without it, or for an end of
- * a pseudo-terminal or a file of /proc or /sys whose mode has the bit `free`,
- * FD_MODE_READ_FREE or FD_MODE_WRITE_FREE (`rw_call_lock`), as read and write
- * of one do, and taken for every other descriptor, whose vector paths still
- * need it. Returns whether it was taken, for `file_ops_unlock`.
- */
-static int vec_call_lock(fd_entry_t *e, uint32_t free)
-{
-    if (fd_net_unlocked(e)) {
-        return 0;
-    }
-    if (e && (pipe_is(e) || e->type == FD_TYPE_UNIX)) {
-        return file_ops_lock(e);
-    }
-    if (pty_slave_tty(e) || pty_master_link(e) || (e && e->type == FD_TYPE_PROC)) {
-        return rw_call_lock(e, free);
-    }
-    bkl_enter();
-    return 1;
-}
-
 /** writev(2): the descriptor, vector and count in the caller's registers,
- * under the big lock unless `vec_call_lock` leaves it out or it is a file whose
- * writes run without it (`file_vfs_writes_unlocked`). The descriptor is looked
- * up once, so that a dup2 by another sharer of the table cannot put a file
- * that needs the lock in its place after that choice. */
+ * under the big lock where a write(2) of the descriptor takes it
+ * (`rw_call_lock`), as Linux's vfs_writev takes no lock that vfs_write does
+ * not. The descriptor is looked up once, so that a dup2 by another sharer of
+ * the table cannot put a file that needs the lock in its place after that
+ * choice. */
 long sys_writev(isr_params_t *params)
 {
     fd_entry_t *e = current_proc ? fd_get(current_proc->fds, (int)SC_ARG(params, 0)) : NULL;
-    int big = file_vfs_writes_unlocked(e) ? 0 : vec_call_lock(e, FD_MODE_WRITE_FREE);
+    int big = rw_call_lock(e, FD_MODE_WRITE_FREE);
     long rc = writev(e, SC_ARG(params, 1), (int)SC_ARG(params, 2));
 
     file_ops_unlock(big);
@@ -11378,11 +11355,14 @@ long sys_read(isr_params_t *params)
  * cannot write, or the read's own.
  *
  * Readiness is asked of the object behind the descriptor: its vtable
- * answers `poll`. No other process can take the bytes of a device between the
- * question and the read: the call holds the big lock, the switch an
- * interrupt asks for waits for the system call's exit, and an interrupt
- * only adds bytes. A file of /proc or /sys, which is read without the big
- * lock, never waits for bytes. Any other descriptor is read by `read_entry`.
+ * answers `poll`. No other process can take the bytes of a device that is read
+ * under the big lock between the question and the read: the call holds that
+ * lock, the switch an interrupt asks for waits for the system call's exit, and
+ * an interrupt only adds bytes. A file of /proc or /sys never waits for bytes.
+ * An object read without the big lock, an eventfd or an input device, can lose
+ * its bytes to another reader there, and a blocking read then waits for the
+ * next, as Linux's do_loop_readv_writev, which asks nothing, waits in every
+ * later element. Any other descriptor is read by `read_entry`.
  *
  * A terminal answers 0 whatever it has. Its read returns one line, and a
  * second line in the next buffer would answer a question the reader did not
@@ -11743,12 +11723,12 @@ static long readv(fd_entry_t *entry, uintptr_t iov_user, int iovcnt)
 }
 
 /** readv(2): the descriptor, vector and count in the caller's registers,
- * under the big lock unless `vec_call_lock` leaves it out. The descriptor is
- * looked up once, as `sys_writev` does. */
+ * under the big lock where a read(2) of the descriptor takes it
+ * (`rw_call_lock`). The descriptor is looked up once, as `sys_writev` does. */
 long sys_readv(isr_params_t *params)
 {
     fd_entry_t *e = current_proc ? fd_get(current_proc->fds, (int)SC_ARG(params, 0)) : NULL;
-    int big = vec_call_lock(e, FD_MODE_READ_FREE);
+    int big = rw_call_lock(e, FD_MODE_READ_FREE);
     long rc = readv(e, SC_ARG(params, 1), (int)SC_ARG(params, 2));
 
     file_ops_unlock(big);
@@ -20316,19 +20296,32 @@ static long iov_at(int fd, uintptr_t iov_user, int iovcnt, long long pos, int wr
     return iov_at_move(fd, iov_user, iovcnt, pos, write, wanted);
 }
 
+/** `iov_at` with the arguments of preadv or, with `write`, pwritev in
+ * `params`, under the big lock where a pread64 or a pwrite64 of the descriptor
+ * takes it (`rw_call_lock`). The later lookups of the call find the entry this
+ * one holds (`fd_get`). */
+static long piov(isr_params_t *params, int write)
+{
+    fd_entry_t *e = current_proc ? fd_get(current_proc->fds, (int)SC_ARG(params, 0)) : NULL;
+    int big = rw_call_lock(e, write ? FD_MODE_WRITE_FREE : FD_MODE_READ_FREE);
+    long rc = iov_at((int)SC_ARG(params, 0), SC_ARG(params, 1), (int)SC_ARG(params, 2),
+                     pos_from_hilo(SC_ARG(params, 4), SC_ARG(params, 3)), write);
+
+    file_ops_unlock(big);
+    return rc;
+}
+
 /** preadv(2): the descriptor, the vector, its count and the position as two
  * registers, low first. */
 long sys_preadv(isr_params_t *params)
 {
-    return iov_at((int)SC_ARG(params, 0), SC_ARG(params, 1), (int)SC_ARG(params, 2),
-                  pos_from_hilo(SC_ARG(params, 4), SC_ARG(params, 3)), 0);
+    return piov(params, 0);
 }
 
 /** pwritev(2): preadv's arguments, the vector written from. */
 long sys_pwritev(isr_params_t *params)
 {
-    return iov_at((int)SC_ARG(params, 0), SC_ARG(params, 1), (int)SC_ARG(params, 2),
-                  pos_from_hilo(SC_ARG(params, 4), SC_ARG(params, 3)), 1);
+    return piov(params, 1);
 }
 
 /** Bring in the buffers of an imported vector before taking file locks, for
@@ -20792,9 +20785,10 @@ static long rwv2_import(struct kernel_iovec *iov, uintptr_t addr, int count)
 /** Transfer the copied vector at `addr`, opened to the user-copy checks,
  * using the held descriptor `entry` and the arguments of `params`:
  * APPEND ignores the position, NOAPPEND overrides O_APPEND for this call,
- * -1 uses the shared position, and a
- * positive write with SYNC or DSYNC flushes the
- * description the call holds. Returns the byte count or -errno. */
+ * -1 uses the shared position, and a positive write with SYNC or DSYNC
+ * flushes the description the call holds, under the big lock but for a file
+ * whose type syncs it without (`file_vfs_writes_unlocked`), as fsync does.
+ * Returns the byte count or -errno. */
 static long rwv2_transfer(isr_params_t *params, fd_entry_t *entry, uintptr_t addr, int count,
                           int write)
 {
@@ -20812,8 +20806,10 @@ static long rwv2_transfer(isr_params_t *params, fd_entry_t *entry, uintptr_t add
         rc = iov_at(fd, addr, count, pos, write);
     }
     if (rc > 0 && write && entry && (flags & (RWF_DSYNC | RWF_SYNC))) {
+        int big = file_vfs_writes_unlocked(entry) ? 0 : big_take();
         long synced = sync_entry(entry, (flags & RWF_SYNC) ? vfs_fsync : vfs_fdatasync);
 
+        big_give(big);
         if (synced < 0) {
             return synced;
         }
@@ -20832,7 +20828,9 @@ static long rwv2_transfer(isr_params_t *params, fd_entry_t *entry, uintptr_t add
  * Linux 6.12's kiocb_set_rw_flags orders them. A data page is faulted in
  * only afterward. The vector is kept in the caller's layout and opened to
  * the shared readv/writev paths, so each reads the same copy across
- * sleeping I/O.
+ * sleeping I/O. The transfer takes the big lock where a read or a write of the
+ * descriptor does (`rw_call_lock`); the checks before it read what the call
+ * holds or its own copy.
  * The other arguments and errors are preadv's and pwritev's.
  */
 static long rwv2(isr_params_t *params, int write)
@@ -20843,6 +20841,7 @@ static long rwv2(isr_params_t *params, int write)
     struct kernel_iovec local[8], *iov = local;
     fd_entry_t *entry = NULL;
     long rc = rwv2_entry(fd, pos, write, &entry);
+    int big;
 
     if (rc != 0) {
         return rc;
@@ -20882,9 +20881,11 @@ static long rwv2(isr_params_t *params, int write)
         rc = -EPERM;
         goto out;
     }
+    big = rw_call_lock(entry, write ? FD_MODE_WRITE_FREE : FD_MODE_READ_FREE);
     user_window_open(iov, (uint32_t)((size_t)count * sizeof(*iov)));
     rc = rwv2_transfer(params, entry, (uintptr_t)iov, count, write);
     user_window_close();
+    file_ops_unlock(big);
 out:
     if (iov != local) {
         kfree(iov);
