@@ -2999,6 +2999,13 @@ const struct vfs_mount *vfs_mount_base(const struct vfs_mount *m)
     return m;
 }
 
+/** Whether `m`'s type is read without the big lock: as the type declares,
+ * since no type of the model has a lookup under RCU. */
+int vfs_attrs_unlocked(const struct vfs_mount *m)
+{
+    return m->type->reads_unlocked;
+}
+
 /** vfs.c's: the type's pin of `node`; a mount is its own base here. */
 int vfs_pin(struct vfs_mount *mnt, void *node, void **token)
 {
