@@ -145,7 +145,7 @@ static int place(void)
 
 /** Fill `buf` with the records of a write of `len` bytes at `at` of the file
  * numbered `id`, generation `gen`. */
-static void records(char *buf, unsigned id, unsigned gen, long long at, long len)
+void records(char *buf, unsigned id, unsigned gen, long long at, long len)
 {
     long k;
 
