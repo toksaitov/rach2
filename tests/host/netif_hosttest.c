@@ -652,6 +652,12 @@ int net_ns_seen(void)
     return 1;
 }
 
+/** The caller's network namespace is the first, NULL. */
+const struct netns *net_ns_here(void)
+{
+    return NULL;
+}
+
 /** Return interface `n`, counted from 0, or NULL for any `n` past the two. */
 struct netdev *netdev_at(int n)
 {
@@ -694,6 +700,20 @@ struct netdev *netdev_by_name(const char *name)
         }
     }
     return NULL;
+}
+
+/** The interface named `name` of the first namespace, where every socket
+ * here is. */
+struct netdev *netdev_by_name_in(const struct netns *ns, const char *name)
+{
+    (void)ns;
+    return netdev_by_name(name);
+}
+
+/** The interface of index `index`, eth0 being 1 and eth1 2, or NULL. */
+struct netdev *netdev_seen_by_index(int index)
+{
+    return index > 0 ? netdev_at(index - 1) : NULL;
 }
 
 /** Fail the row and return NETDEV_TX_OK: no row sends a frame. */

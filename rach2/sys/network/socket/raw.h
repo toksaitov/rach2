@@ -5,6 +5,7 @@
 #include "address.h"
 
 struct socket;
+struct netns;
 struct net_rxinfo;
 struct sock_dgram;
 
@@ -44,22 +45,26 @@ struct sock_dgram;
  * One of another protocol is summed, and a message whose sum is wrong kept
  * from it, once IPV6_CHECKSUM says where its checksum lies (`csum6`).
  *
- * Opening one is restricted to a privileged process (`proc_privileged`), as
- * on Linux, because it reads every datagram of its protocol the machine
- * receives and sends datagrams no transport layer checked.
+ * A socket belongs to the network namespace it was made in (`ns` in
+ * socket.h): it sends by that namespace's interfaces, addresses and routes and
+ * is offered only what is delivered there (`ip_ns`), whoever holds its
+ * descriptor.
+ *
+ * Opening one needs CAP_NET_RAW in the user namespace that owns the network
+ * namespace, as on Linux, because it reads every datagram of its protocol the
+ * namespace receives and sends datagrams no transport layer checked.
  *
  * An ICMP datagram socket, Linux's "ping socket", is socket(AF_INET,
- * SOCK_DGRAM, IPPROTO_ICMP) or socket(AF_INET6, SOCK_DGRAM,
- * IPPROTO_ICMPV6), and any process may open one, as any may on Linux
- * whose net.ipv4.ping_group_range admits every group. It is a raw socket
- * inside (SOCK_RAW, which SO_TYPE reports as SOCK_DGRAM) with an echo
- * identifier of its own, which no other such socket and no ping of the
- * kernel's holds (`icmp_echo_id`). It sends only echo requests, each with
- * its identifier written over the caller's and summed by the kernel, and it
- * receives only the echo replies that carry that identifier, the ICMP
- * message alone over either family, an IPv4 one only when its ICMP
- * checksum holds. Any number of them run at once, and each sees only its
- * own replies.
+ * SOCK_DGRAM, IPPROTO_ICMP) or socket(AF_INET6, SOCK_DGRAM, IPPROTO_ICMPV6),
+ * and any process may open one, as any may on Linux whose
+ * net.ipv4.ping_group_range admits every group. It is a raw socket inside
+ * (SOCK_RAW, which SO_TYPE reports as SOCK_DGRAM) with an echo identifier of
+ * its own, which no other such socket and no ping of the kernel's in its
+ * network namespace holds (`icmp_echo_id`). It sends only echo requests, each
+ * with its identifier written over the caller's and summed by the kernel, and
+ * it receives only the echo replies that carry that identifier, the ICMP
+ * message alone over either family, an IPv4 one only when its ICMP checksum
+ * holds. Any number of them run at once, and each sees only its own replies.
  *
  * As on Linux (net/ipv4/ping.c), the identifier is the socket's port: bind
  * takes a nonzero one from `sin_port` or `sin6_port`, or keeps the one the
@@ -83,17 +88,17 @@ int raw_register(struct socket *sock, uint8_t proto, int echo);
  * other socket. Takes `net_lock` itself. */
 int raw_echo_id(struct socket *sock);
 
-/** Whether an ICMP datagram socket holds the echo identifier `id`. Called
- * under `net_lock`. */
-int raw_echo_id_used(uint16_t id);
+/** Whether an ICMP datagram socket of the network namespace `ns`, NULL for
+ * the first, holds the echo identifier `id`. Called under `net_lock`. */
+int raw_echo_id_used(const struct netns *ns, uint16_t id);
 
 /**
  * bind(2)'s part for the ICMP datagram socket `sock`: give it the echo
  * identifier `id`, or for 0 keep the one it has, and fix it. Returns 0,
  * -EINVAL for a socket whose identifier a bind, send or connect has fixed
  * already, or that is no ICMP datagram socket, or -EADDRINUSE for an
- * identifier another such socket or a ping of the kernel's holds. Takes
- * `net_lock` itself.
+ * identifier another such socket or a ping of the kernel's holds in the
+ * socket's network namespace. Takes `net_lock` itself.
  */
 int raw_echo_bind(struct socket *sock, uint16_t id);
 
@@ -123,7 +128,8 @@ int raw_echo_stamp(struct socket *sock, uint8_t *msg, int len, uint8_t request);
 void raw_unregister(struct socket *sock);
 
 /**
- * Offer one received datagram to every raw socket of its protocol.
+ * Offer one received datagram to every raw socket of its protocol in the
+ * network namespace it is delivered in, `ip_ns`.
  *
  * `data` is the whole datagram, header included, reassembled if it came in
  * fragments, and `total_len` its length; one shorter than an IP header is

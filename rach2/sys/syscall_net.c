@@ -705,7 +705,9 @@ static int32_t socket_kind(int domain, int *type, int protocol, int *echo)
     if (inet && (protocol <= 0 || protocol > 255)) {
         return protocol == 0 ? -EPROTONOSUPPORT : -EINVAL;
     }
-    if (domain != AF_NETLINK && (!current_proc || !proc_capable(current_proc, CAP_NET_RAW))) {
+    if (domain != AF_NETLINK &&
+        (!current_proc ||
+         !ns_capable(current_proc, proc_netns(current_proc)->c.owner, CAP_NET_RAW))) {
         return -EPERM;
     }
     if (!inet) {
@@ -849,7 +851,8 @@ static int sock_reaches(const struct socket *sock, net_addr_t a, int up)
 }
 
 /** Whether `sock` may bind the address `ip`: any, or one its namespace has
- * (`net_addr_local_in`), a raw socket's in the scope it names. */
+ * (`net_addr_local_in`), a broadcast address among them for a datagram
+ * socket alone. */
 static int sock_may_bind(const struct socket *sock, net_addr_t ip)
 {
     uint32_t flags;
@@ -859,8 +862,7 @@ static int sock_may_bind(const struct socket *sock, net_addr_t ip)
         return 1;
     }
     flags = net_enter();
-    local = sock->type == SOCK_RAW ? net_addr_local(ip)
-                                   : net_addr_local_in(sock->ns, ip, sock->type == SOCK_DGRAM);
+    local = net_addr_local_in(sock->ns, ip, sock->type == SOCK_DGRAM);
     net_unlock(flags);
     return local;
 }
@@ -930,17 +932,6 @@ static int32_t bind_inet(struct socket *sock, net_addr_t ip, uint16_t port)
     return 0;
 }
 
-/** Whether `s` is a raw or packet socket of a network namespace other than
- * the first, an ICMP datagram socket among them, which reaches nothing
- * there: such a namespace carries only TCP and UDP. A netlink socket, which
- * the kernel answers, is never cut off: nft's batch in a container's
- * namespace comes by sendmsg. */
-static int cut_off(const struct socket *s)
-{
-    return socket_outside(s) && s->family != AF_NETLINK &&
-           (s->type == SOCK_RAW || (s->family != AF_INET && s->family != AF_INET6));
-}
-
 /**
  * bind(2): record the local address and port from the sockaddr; a datagram
  * socket also registers them with UDP (-EADDRINUSE if taken), and a netlink
@@ -948,12 +939,11 @@ static int cut_off(const struct socket *s)
  * one of 127/8, an interface's, or for a datagram socket a broadcast address;
  * any other is -EADDRNOTAVAIL, as on Linux. A sockaddr shorter than the 8
  * bytes read is -EINVAL, and nothing past what the caller declared is read.
- * A TCP or UDP socket of a network namespace other than the first binds to
- * any, to an address of either family of its namespace's interfaces, to
- * 127/8 while its `lo` has 127.0.0.1 or to ::1 while `lo` has ::1
- * (`socket_ns_reaches`, `net_addr_local_in`), and any other is
- * -EADDRNOTAVAIL; a raw or packet socket there binds, and nothing is
- * delivered to it.
+ * A socket of a network namespace other than the first binds to any, to an
+ * address of either family of its namespace's interfaces, to 127/8 while its
+ * `lo` has 127.0.0.1 or to ::1 while `lo` has ::1 (`socket_ns_reaches`,
+ * `net_addr_local_in`), and any other is -EADDRNOTAVAIL; a packet socket
+ * there binds to an interface of its namespace (`packet_bind`).
  *
  * A packet socket binds to an interface and has no port: the address is a
  * sockaddr_ll, and the bind is what puts the socket in the delivery table. A
@@ -968,9 +958,9 @@ static int cut_off(const struct socket *s)
  * of the machine's addresses it receives datagrams for, a sockaddr_in6 of at
  * least 24 bytes for an AF_INET6 one. `traceroute` binds its
  * receive socket to the address its send socket ended up with, and exits if
- * it cannot. The bind is checked against the addresses the machine has and
- * filters nothing afterwards; an address the machine does not have is
- * -EADDRNOTAVAIL rather than accepted and ignored. The query descriptor
+ * it cannot. The bind is checked against the addresses the socket's
+ * namespace has and filters nothing afterwards; an address it does not have
+ * is -EADDRNOTAVAIL rather than accepted and ignored. The query descriptor
  * binds to nothing (-EOPNOTSUPP).
  *
  * An ICMP datagram socket binds an address as a raw one does, and the port
@@ -996,9 +986,6 @@ static int32_t do_bind(fd_entry_t *entry, uintptr_t sa_ptr, int addrlen)
 
     if (entry->sock->family == AF_NETLINK) {
         return netlink_bind_user(entry->sock, sa_ptr, addrlen);
-    }
-    if (cut_off(entry->sock)) {
-        return 0; /* nothing is delivered to it */
     }
 
     if (entry->sock->family == AF_PACKET) {
@@ -1066,14 +1053,17 @@ static int32_t do_bind(fd_entry_t *entry, uintptr_t sa_ptr, int addrlen)
  * Send the IPv4 payload of `len` bytes at `msg` from the raw AF_INET socket
  * `sock` to `dst`, with the socket's TTL, type of service, mark, path MTU
  * discovery and interface, and before them sendmsg's control messages
- * `opt`, NULL for none: IP_PKTINFO's interface, which must exist, and its
- * source, which must be this machine's, IP_TTL, IP_TOS and SO_MARK, as
- * Linux's raw_sendmsg takes them. To a group it goes with IP_MULTICAST_TTL
- * in place of the TTL, and with IP_MULTICAST_IF's interface and source
- * where neither the socket nor `opt` names its own. Returns 0 or the error
- * of `ip_tx_opts`, -ENODEV for an interface that does not exist, -EINVAL
- * for a source that is not local, or -EACCES for a UDP message to a
- * broadcast address without SO_BROADCAST. The caller holds `net_lock`.
+ * `opt`, NULL for none: IP_PKTINFO's interface, which must be one of the
+ * socket's namespace, and its source, which must be an address there,
+ * IP_TTL, IP_TOS and SO_MARK, as Linux's raw_sendmsg takes them. To a group
+ * it goes with IP_MULTICAST_TTL in place of the TTL, and with
+ * IP_MULTICAST_IF's interface and source where neither the socket nor `opt`
+ * names its own. Returns 0 or the error of `ip_tx_opts`, -ENODEV for an
+ * interface the namespace does not have, -EINVAL for a source that is not
+ * local, or -EACCES for a UDP message to a broadcast address without
+ * SO_BROADCAST. The caller holds `net_lock` and has set `ip_ns` to the
+ * socket's namespace, by whose interfaces, addresses and routes all of it is
+ * judged and sent.
  */
 static int raw4_tx(const struct socket *sock, uint32_t dst, uint8_t *msg, uint16_t len,
                    const struct net_txopt *opt)
@@ -1083,7 +1073,7 @@ static int raw4_tx(const struct socket *sock, uint32_t dst, uint8_t *msg, uint16
     int oif = sock->bound_device, r;
 
     if (opt && opt->ifindex) {
-        if (!netdev_by_index(opt->ifindex)) {
+        if (!socket_iface6(sock, opt->ifindex)) {
             return -ENODEV;
         }
         oif = opt->ifindex;
@@ -1171,7 +1161,8 @@ struct raw6_route {
  * protocol's at the offset IPV6_CHECKSUM gave, as Linux's
  * rawv6_push_pending_frames writes it: over the source, so the source is
  * chosen first. Returns as `ip6_tx_opts` does, or -EINVAL for a message that
- * ends before its checksum. The caller holds `net_lock`.
+ * ends before its checksum. The caller holds `net_lock` and has set `ip_ns`
+ * to the socket's namespace, whose routes and addresses are used.
  */
 static int raw6_tx(const struct socket *sock, struct raw6_route *to, uint8_t *msg, uint16_t len)
 {
@@ -1210,12 +1201,14 @@ static int raw6_tx(const struct socket *sock, struct raw6_route *to, uint8_t *ms
  * `addrlen` bytes at `sa_ptr`, or with none to its peer, with sendmsg's
  * control messages `opt`, NULL for none, into `*to`, but for its hop limit, as
  * `raw6_sendto` says. A raw socket's address may have the family 0, and an
- * ICMP datagram socket's may not, as on Linux.
+ * ICMP datagram socket's may not, as on Linux. A source in `opt` is judged by
+ * the addresses of the socket's namespace.
  * Returns 0, the error of `sockaddr_in6_in`, or -EINVAL.
  */
 static int32_t raw6_route_of(struct socket *sock, uintptr_t sa_ptr, int addrlen,
                              const struct net_txopt *opt, struct raw6_route *to)
 {
+    uint32_t flags;
     int r;
 
     if (sa_ptr) {
@@ -1246,7 +1239,10 @@ static int32_t raw6_route_of(struct socket *sock, uintptr_t sa_ptr, int addrlen,
         net_addr_t from = opt->src;
 
         from.scope = 0;
-        if (!net_addr_local(from)) {
+        flags = net_enter(); /* the namespace does not end meanwhile */
+        r = net_addr_local_in(sock->ns, from, 0);
+        net_unlock(flags);
+        if (!r) {
             return -EINVAL;
         }
         k_memcpy(to->src, opt->src.v6, sizeof(to->src));
@@ -1283,13 +1279,14 @@ static int32_t raw6_route_of(struct socket *sock, uintptr_t sa_ptr, int addrlen,
  * with the address's scope, -EMSGSIZE past the largest payload, 65535
  * bytes, or past one 1500-byte datagram for IPPROTO_RAW, or -ENOMEM or
  * -EFAULT of the message's copy (`msg_copy`). The copy runs with
- * interrupts on, and the send under the network lock, as an IPv4 raw send
- * does.
+ * interrupts on, and the send under the network lock, in the socket's
+ * network namespace (`ip_ns`), as an IPv4 raw send does.
  */
 static int32_t raw6_sendto(struct socket *sock, const struct dgram_msg *m, uintptr_t sa_ptr,
                            int addrlen, const struct net_txopt *opt)
 {
     struct raw6_route to;
+    const struct netns *was;
     uint8_t *buf;
     uint32_t netflags, was_mark;
     int whole = sock->protocol == IPPROTO_RAW;
@@ -1311,12 +1308,15 @@ static int32_t raw6_sendto(struct socket *sock, const struct dgram_msg *m, uintp
     r = raw_echo_send(sock, buf, m->len, ICMP6_ECHO_REQUEST);
     if (r >= 0) {
         netflags = net_lock();
+        was = ip_ns;
         was_mark = ip_mark;
+        ip_ns = sock->ns;
         ip_mark = opt && opt->marked ? opt->mark : sock->mark;
         ip_group = sock->group;
         to.hlim = opt && opt->hlim >= 0 ? (uint8_t)opt->hlim : socket_hops6(sock, to.dst, to.scope);
         r = whole ? ip6_tx_whole(buf, (uint32_t)m->len, to.dst, to.scope)
                   : raw6_tx(sock, &to, buf, (uint16_t)m->len);
+        ip_ns = was;
         ip_mark = was_mark;
         ip_group = NULL;
         net_unlock(netflags);
@@ -1329,8 +1329,9 @@ static int32_t raw6_sendto(struct socket *sock, const struct dgram_msg *m, uintp
  * Send the message `m` from the raw or ICMP datagram socket `sock` to the
  * sockaddr of `addrlen` bytes at `sa_ptr`, or with none to its peer, with
  * sendmsg's control messages `opt`, NULL for none: an AF_INET6 one as
- * `raw6_sendto` says, and an IPv4 one by `raw4_tx`. Returns the bytes sent or
- * -errno, as `do_sendto` says.
+ * `raw6_sendto` says, and an IPv4 one by `raw4_tx`. Either is sent in the
+ * socket's network namespace, whatever the caller's is. Returns the bytes
+ * sent or -errno, as `do_sendto` says.
  */
 static int32_t raw_sendto(struct socket *sock, const struct dgram_msg *m, uintptr_t sa_ptr,
                           int addrlen, const struct net_txopt *opt)
@@ -1369,11 +1370,14 @@ static int32_t raw_sendto(struct socket *sock, const struct dgram_msg *m, uintpt
     r = raw_echo_send(sock, msg, m->len, ICMP_ECHO_REQUEST);
     if (r >= 0) {
         uint32_t netflags = net_lock();
+        const struct netns *was = ip_ns;
 
         if (r > 0) {
             write16be(msg + 2, ip_checksum(msg, (uint16_t)m->len));
         }
+        ip_ns = sock->ns;
         r = raw4_tx(sock, raw_dst, msg, (uint16_t)m->len, opt);
+        ip_ns = was;
         raw_count_sent(sock, r, msg, m->len);
         net_unlock(netflags);
     }
@@ -1745,9 +1749,6 @@ static int32_t do_sendto(fd_entry_t *entry, uintptr_t buf_ptr, int len, int flag
     if (sock_is_query(entry->sock)) {
         return -EOPNOTSUPP;
     }
-    if (cut_off(entry->sock)) {
-        return -ENETUNREACH;
-    }
     if (entry->sock->type == SOCK_STREAM) {
         return stream_send(entry, buf_ptr, len, flags);
     }
@@ -1912,8 +1913,9 @@ static int32_t do_ping_data(const unsigned long *args)
  * the interface of index `args[1]`, 0 for none, with `args[2]` bytes of data
  * and the hop limit `args[3]`. Returns the reply's ICMPv6 length in the low
  * 16 bits and its hop limit in the 8 above them, or -EINVAL for a hop limit
- * outside 1 to 255, -ENODEV for an index no interface has, -EMSGSIZE,
- * -EFAULT, or the error of `icmp_ping6_data`.
+ * outside 1 to 255, -ENODEV for an index no interface of the caller's
+ * network namespace has, -EMSGSIZE, -EFAULT, or the error of
+ * `icmp_ping6_data`.
  */
 static int32_t do_ping6(const unsigned long *args)
 {
@@ -1927,7 +1929,7 @@ static int32_t do_ping6(const unsigned long *args)
         return -EINVAL;
     }
     flags = net_enter();
-    known = !args[1] || (args[1] <= 0x7ffffffful && netdev_by_index((int)args[1]) != NULL);
+    known = !args[1] || (args[1] <= 0x7ffffffful && netdev_seen_by_index((int)args[1]) != NULL);
     net_unlock(flags);
     if (!known) {
         return -ENODEV;
@@ -1950,17 +1952,13 @@ static int is_ping(int call)
 }
 
 /**
- * Run the echo sub-call `call` with its arguments `args`. The stack sends
- * an echo in the first network namespace, whoever asks, so a caller in
- * another is refused with -ENETUNREACH, as the send of a raw socket there is
- * (`cut_off`). SC_PING returns the round-trip time in ticks or the error of
- * `icmp_ping`, and the others what `do_ping_data` and `do_ping6` do.
+ * Run the echo sub-call `call` with its arguments `args`, in the caller's
+ * network namespace (icmp.h). SC_PING returns the round-trip time in ticks or
+ * the error of `icmp_ping`, and the others what `do_ping_data` and `do_ping6`
+ * do.
  */
 static int32_t do_ping(int call, const unsigned long *args)
 {
-    if (!net_ns_seen()) {
-        return -ENETUNREACH;
-    }
     if (call == SC_PING_DATA) {
         return do_ping_data(args);
     }
@@ -2080,8 +2078,9 @@ static void dgram_disconnect(struct socket *sock)
  * getpeername and means nothing else. AF_UNSPEC lets go of the peer. A
  * reply is taken from any host, as on Linux, whose ping_lookup matches the
  * identifier alone. Returns 0, -EINVAL for an address too short, -EAFNOSUPPORT
- * for one of another family, an IPv4-mapped one among them, the error of
- * `net_addr_source` for one no route reaches, or -EFAULT.
+ * for one of another family, an IPv4-mapped one among them, -ENETUNREACH for
+ * a loopback address the socket's namespace does not reach (`sock_reaches`),
+ * the error of `net_addr_source` for one no route reaches, or -EFAULT.
  */
 static int32_t connect_echo(struct socket *sock, uintptr_t sa_ptr, int addrlen)
 {
@@ -2108,6 +2107,9 @@ static int32_t connect_echo(struct socket *sock, uintptr_t sa_ptr, int addrlen)
     }
     if (dst.family != sock->family) {
         return -EAFNOSUPPORT;
+    }
+    if (!sock_reaches(sock, dst, 1)) {
+        return -ENETUNREACH;
     }
     held = net_lock();
     rc = sock_source(sock, dst, &from);
@@ -2168,9 +2170,10 @@ static int32_t connect_echo(struct socket *sock, uintptr_t sa_ptr, int addrlen)
  * pairing into -ECONNREFUSED would report a local failure as the peer's
  * answer.
  *
- * In a network namespace other than the first, a socket reaches only 127/8,
- * while the namespace's `lo` is up with its address, and any other peer is
- * -ENETUNREACH, as is any peer of a raw socket there.
+ * In a network namespace other than the first, a socket reaches what the
+ * namespace's own interfaces and routes do, and 127/8 and ::1 only while its
+ * `lo` is up with the address (`socket_ns_reaches`); any other peer is
+ * -ENETUNREACH.
  */
 static int32_t do_connect(fd_entry_t *entry, uintptr_t sa_ptr, int addrlen)
 {
@@ -2191,9 +2194,6 @@ static int32_t do_connect(fd_entry_t *entry, uintptr_t sa_ptr, int addrlen)
     }
     if (entry->sock->family == AF_PACKET) {
         return -EOPNOTSUPP;
-    }
-    if (cut_off(entry->sock)) {
-        return -ENETUNREACH;
     }
     if (entry->sock->type == SOCK_RAW) {
         return connect_echo(entry->sock, sa_ptr, addrlen);
@@ -2494,7 +2494,7 @@ static int32_t do_getsockname(fd_entry_t *entry, uintptr_t sa_ptr, uintptr_t sal
         sll[SOCKADDR_LL_PROTOCOL + 1] = (uint8_t)(entry->sock->protocol & 0xff);
         SC_WLE32(sll + SOCKADDR_LL_IFINDEX, (uint32_t)ifindex);
         flags = net_enter();
-        nd = netdev_by_index(ifindex);
+        nd = socket_iface6(entry->sock, ifindex);
         if (nd) {
             sll[SOCKADDR_LL_HATYPE] = (uint8_t)(NETDEV_TYPE(nd) & 0xff);
             sll[SOCKADDR_LL_HATYPE + 1] = (uint8_t)(NETDEV_TYPE(nd) >> 8);
@@ -3325,13 +3325,12 @@ static int sock_buf_size(int val, int force, int most, int least)
     return val * 2 < least ? least : val * 2;
 }
 
-/** Whether the caller holds CAP_NET_RAW or CAP_NET_ADMIN in the user
- * namespace that owns the network namespace of `sock`, as Linux's
- * sockopt_ns_capable asks before SO_MARK and a SO_PRIORITY above 6. A
- * netlink socket keeps no namespace here and takes the caller's. The answer is
- * made in a bracket, in which the socket's namespace, and with it its owner,
- * does not end (`net_ns_gone`). */
-static int sock_net_capable(const struct socket *sock)
+/** Whether the caller holds CAP_NET_RAW, or with `admin` CAP_NET_ADMIN, in
+ * the user namespace that owns the network namespace of `sock`, as Linux's
+ * sockopt_ns_capable asks. A netlink socket keeps no namespace here and takes
+ * the caller's. The answer is made in a bracket, in which the socket's
+ * namespace, and with it its owner, does not end (`net_ns_gone`). */
+static int sock_ns_capable(const struct socket *sock, int admin)
 {
     const struct netns *ns;
     const struct userns *owner;
@@ -3345,9 +3344,16 @@ static int sock_net_capable(const struct socket *sock)
     ns = sock->family == AF_NETLINK ? proc_netns(current_proc) : sock->ns;
     owner = ns ? ns->c.owner : NULL;
     able = ns_capable(current_proc, owner, CAP_NET_RAW) ||
-           ns_capable(current_proc, owner, CAP_NET_ADMIN);
+           (admin && ns_capable(current_proc, owner, CAP_NET_ADMIN));
     net_unlock(flags);
     return able;
+}
+
+/** Whether the caller may set SO_MARK and a SO_PRIORITY above 6 on `sock`:
+ * with either capability, as on Linux. */
+static int sock_net_capable(const struct socket *sock)
+{
+    return sock_ns_capable(sock, 1);
 }
 
 /** Whether the caller holds CAP_NET_ADMIN in the first user namespace, as
@@ -3388,16 +3394,15 @@ static int sock_protocol(struct socket *sock)
  * Bind `sock` to the interface of index `index`, 0 for none, for
  * SO_BINDTODEVICE and SO_BINDTOIFINDEX, as Linux's
  * sock_bindtoindex_locked binds it, without asking that the index exist.
- * Returns 0, -EINVAL for a negative index, or -EPERM for an unprivileged
- * change of a binding the socket has, as Linux's CAP_NET_RAW check
- * refuses it.
+ * Returns 0, -EINVAL for a negative index, or -EPERM for a change of a
+ * binding the socket has without CAP_NET_RAW over its network namespace, as
+ * Linux refuses it.
  */
 static int32_t bind_index_set(struct socket *sock, int index)
 {
     uint32_t flags;
 
-    if (sock->bound_device && index != sock->bound_device &&
-        (!current_proc || !proc_capable(current_proc, CAP_NET_RAW))) {
+    if (sock->bound_device && index != sock->bound_device && !sock_ns_capable(sock, 0)) {
         return -EPERM;
     }
     if (index < 0) {
@@ -3416,7 +3421,9 @@ static int32_t bind_index_set(struct socket *sock, int index)
 /**
  * setsockopt's SO_BINDTODEVICE on `sock`: the interface whose name is at
  * `optval_ptr`, of which at most IFNAMSIZ of `optlen` bytes are read, or
- * none for an empty name, bound as `bind_index_set` binds an index.
+ * none for an empty name, bound as `bind_index_set` binds an index. The
+ * name is looked up in the socket's network namespace, or for a netlink
+ * socket, which keeps none here, in the caller's.
  * BusyBox passes a whole `struct ifreq`, whose name comes first. Returns
  * 0, -EINVAL for no bytes, -EFAULT, -ENODEV for an unknown interface, or
  * the errors of `bind_index_set`.
@@ -3441,7 +3448,7 @@ static int32_t bind_device_set(struct socket *sock, uintptr_t optval_ptr, int op
     name[IFNAMSIZ - 1] = '\0';
     if (name[0] != '\0') {
         flags = net_enter();
-        nd = netdev_by_name(name);
+        nd = sock->family == AF_NETLINK ? netdev_by_name(name) : netdev_by_name_in(sock->ns, name);
         index = nd ? nd->index : -1;
         net_unlock(flags);
         if (index < 0) {
@@ -3457,7 +3464,7 @@ static int32_t bind_device_set(struct socket *sock, uintptr_t optval_ptr, int op
  * sock_getbindtodevice gives it: a length of 0 and nothing written for a
  * socket bound to none. `len` is the caller's length. Returns 0, -EINVAL for
  * a length shorter than IFNAMSIZ on a bound socket, -ENODEV when its
- * interface has gone, or -EFAULT.
+ * interface has gone or is in another network namespace, or -EFAULT.
  */
 static int32_t bound_device_get(const struct socket *sock, uintptr_t optval_ptr,
                                 uintptr_t optlen_ptr, int32_t len)
@@ -3473,7 +3480,8 @@ static int32_t bound_device_get(const struct socket *sock, uintptr_t optval_ptr,
         }
         k_memset(name, 0, sizeof(name));
         flags = net_enter();
-        nd = netdev_by_index(sock->bound_device);
+        nd = sock->family == AF_NETLINK ? netdev_seen_by_index(sock->bound_device)
+                                        : socket_iface6(sock, sock->bound_device);
         if (nd) {
             k_strncpy(name, nd->name, sizeof(name) - 1);
         }
@@ -5665,9 +5673,6 @@ int32_t socket_writev(fd_entry_t *entry, const struct kernel_iovec *iov, int cou
     if (sock_is_query(entry->sock)) {
         return -EOPNOTSUPP;
     }
-    if (cut_off(entry->sock)) {
-        return -ENETUNREACH;
-    }
     if (entry->sock->family == AF_NETLINK) {
         return send_message(entry->sock, iov, (uint32_t)count, 0, 0, 0);
     }
@@ -5714,9 +5719,6 @@ static int32_t do_sendmsg(fd_entry_t *entry, uintptr_t msg_ptr, int flags)
         return -EMSGSIZE;
     }
     iovlen = (uint32_t)hdr.msg_iovlen;
-    if (cut_off(sock)) {
-        return -ENETUNREACH;
-    }
     rc = sendmsg_control(sock, &hdr, &txopt, &opt);
     if (rc != 0) {
         return rc;

@@ -22,7 +22,9 @@
  * it, its requests carry it and its replies reach it; a bind gives it the
  * one asked for, which its requests then carry, unless another socket or a
  * ping of the kernel's holds that one; and a second bind is refused. A raw
- * socket takes an echo reply whatever its checksum. An ICMP error about a
+ * socket takes an echo reply whatever its checksum. Sockets of two network
+ * namespaces may hold one identifier, and each hears only of what is delivered
+ * in its own. An ICMP error about a
  * request, a router's or this machine's own when the search for the next hop
  * fails, is queued on the socket that sent it when it asked for errors, and
  * one connected that did not hears only of those Linux calls fatal.
@@ -44,7 +46,7 @@ static int failures;
     } while (0)
 
 /** The send context of the model's one processor (ip.h): the first
- * namespace, the model's only one, and no mark. */
+ * namespace, unless a row names another, and no mark. */
 struct ip_tx_context *ip_tx_here(void)
 {
     static struct ip_tx_context here;
@@ -114,8 +116,9 @@ static uint16_t next_id = 0x5243;
 #define KERNEL_PING_ID 0x7000
 
 /** Whether a ping of the kernel's holds `id`: KERNEL_PING_ID alone. */
-int icmp_ping_id_used(uint16_t id)
+int icmp_ping_id_used(const struct netns *ns, uint16_t id)
 {
+    (void)ns;
     return id == KERNEL_PING_ID;
 }
 
@@ -139,8 +142,9 @@ uint16_t ip_checksum(const uint8_t *buf, uint16_t len)
 
 /** A new echo identifier, as the kernel's allocator gives one: none of
  * this model's sockets holds the next. */
-uint16_t icmp_echo_id(void)
+uint16_t icmp_echo_id(const struct netns *ns)
 {
+    (void)ns;
     return next_id++;
 }
 
@@ -269,7 +273,7 @@ static void echo_rows(void)
     ida = raw_echo_id(&a);
     idb = raw_echo_id(&b);
     CHECK(ida >= 0 && idb >= 0 && ida != idb, "each holds an identifier of its own");
-    CHECK(raw_echo_id_used((uint16_t)ida) && raw_echo_id_used((uint16_t)idb),
+    CHECK(raw_echo_id_used(NULL, (uint16_t)ida) && raw_echo_id_used(NULL, (uint16_t)idb),
           "both identifiers are held");
     echo_datagram(d, 0, (uint16_t)ida);
     raw_rx(1, d, sizeof(d));
@@ -282,7 +286,39 @@ static void echo_rows(void)
     CHECK(b.rq.count == 0, "an echo request with a socket's identifier is not its");
     raw_unregister(&a);
     raw_unregister(&b);
-    CHECK(!raw_echo_id_used((uint16_t)ida), "an identifier is free once its socket ends");
+    CHECK(!raw_echo_id_used(NULL, (uint16_t)ida), "an identifier is free once its socket ends");
+}
+
+/** The rows of two ICMP datagram sockets and a raw one of two network
+ * namespaces: each may hold the same identifier, and a datagram goes only to
+ * the sockets of the namespace it is delivered in. */
+static void namespace_rows(void)
+{
+    static long other; /* what a namespace is to raw.c: an address */
+    const struct netns *ns = (const struct netns *)&other;
+    static struct socket a, b, r;
+    static uint8_t d[28];
+
+    a.rcvbuf = b.rcvbuf = r.rcvbuf = SOCK_RCVBUF_MIN;
+    b.ns = r.ns = ns;
+    CHECK(raw_register(&a, 1, 1) == 0 && raw_register(&b, 1, 1) == 0 && raw_register(&r, 1, 0) == 0,
+          "sockets of two namespaces register");
+    CHECK(raw_echo_bind(&a, 0x3000) == 0 && raw_echo_bind(&b, 0x3000) == 0,
+          "sockets of two namespaces hold one identifier");
+    echo_datagram(d, 0, 0x3000);
+    raw_rx(1, d, sizeof(d));
+    CHECK(a.rq.count == 1 && b.rq.count == 0 && r.rq.count == 0,
+          "a reply in the first namespace reaches no socket of another");
+    ip_ns = ns;
+    raw_rx(1, d, sizeof(d));
+    ip_ns = NULL;
+    CHECK(a.rq.count == 1 && b.rq.count == 1 && r.rq.count == 1,
+          "a reply in another namespace reaches its sockets alone");
+    raw_unregister(&a);
+    CHECK(!raw_echo_id_used(NULL, 0x3000) && raw_echo_id_used(ns, 0x3000),
+          "an identifier is free in the namespace whose socket ended");
+    raw_unregister(&b);
+    raw_unregister(&r);
 }
 
 /** Give raw.c the ICMP error of `type` and `code`, whose errno is `error`,
@@ -397,6 +433,7 @@ int main(void)
     CHECK(sock.rq.count == 0 && sock.rq.head == NULL, "unregistering frees what was queued");
     echo_rows();
     port_rows();
+    namespace_rows();
     error_rows();
     printf("raw-hosttest: result: %s: %d failures\n", failures ? "fail" : "pass", failures);
     return failures ? 1 : 0;

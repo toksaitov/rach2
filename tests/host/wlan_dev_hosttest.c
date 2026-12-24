@@ -171,6 +171,13 @@ const struct netns *net_ns_here(void)
     return 0;
 }
 
+/** A socket names any interface: the model has one namespace. */
+struct netdev *socket_iface6(const struct socket *s, int ifindex)
+{
+    (void)s;
+    return ifindex > 0 ? netdev_by_index(ifindex) : 0;
+}
+
 /** The first namespace's `lo`. */
 struct netdev *netif_lo_of(const struct netns *ns)
 {

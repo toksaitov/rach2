@@ -2354,6 +2354,14 @@ int net_addr_local(net_addr_t a)
     return 0;
 }
 
+/** Nor is any a namespace's. */
+int net_addr_local_in(const struct netns *ns, net_addr_t a, int dgram)
+{
+    (void)ns;
+    (void)dgram;
+    return net_addr_local(a);
+}
+
 /** No row sends an IPv6 datagram: -EINVAL. */
 int ip6_tx_whole(const uint8_t *dg, uint32_t len, const uint8_t *dst, int ifindex)
 {

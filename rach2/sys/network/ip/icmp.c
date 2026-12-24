@@ -22,12 +22,14 @@
  * would never end. Both read the one deadline word, so a timer that has
  * fired implies a condition that is true.
  *
- * Each caller of the kernel's ping has a record of its own, on its own
- * stack, linked on a list for as long as its call lasts, with an identifier
- * no other caller and no ICMP datagram socket holds (`icmp_echo_id`), so any
- * number of pings run at once and each reply ends only its own caller's
- * wait. A program that sends echo requests of its own opens an ICMP
- * datagram socket (socket/raw.c), as Linux's ping does.
+ * Each caller of the kernel's ping has a record of its own, on its own stack,
+ * linked on a list for as long as its call lasts, with an identifier no other
+ * caller and no ICMP datagram socket of its network namespace holds
+ * (`icmp_echo_id`), so any number of pings run at once and each reply ends
+ * only its own caller's wait. A ping is sent in its caller's network
+ * namespace, by that one's interfaces, `lo` among them, and answered only by a
+ * reply delivered there. A program that sends echo requests of its own opens
+ * an ICMP datagram socket (socket/raw.c), as Linux's ping does.
  */
 
 #include "../../klog.h"
@@ -81,13 +83,16 @@ static uint32_t icmp_error_last;
 
 /* A ping in flight, which an echo reply is matched against: its identifier,
  * the sequence and peer it waits for, an IPv4 address or, when `v6` is set,
- * the IPv6 one in `peer6`, and the tick its wait ends at, never 0; whether
- * it is answered, and the answer's length and hop limit; and the queue its
- * caller sleeps on. The record is the caller's, on its stack, and is on the
- * list `pingers` while the call lasts; the fields the receive path writes
- * are written under `net_lock` or with interrupts off. */
+ * the IPv6 one in `peer6`, and the tick its wait ends at, never 0; whether it
+ * is answered, and the answer's length and hop limit; the network namespace it
+ * is sent in, NULL for the first, which its caller is in for as long as the
+ * call lasts; and the queue its caller sleeps on. The record is the caller's,
+ * on its stack, and is on the list `pingers` while the call lasts; the fields
+ * the receive path writes are written under `net_lock` or with interrupts
+ * off. */
 struct icmp_pinger {
     struct icmp_pinger *next;
+    const struct netns *ns;
     uint16_t id;
     uint16_t seq_wait;
     int v6;
@@ -106,23 +111,23 @@ static struct icmp_pinger *pingers;
  * past the last identifier handed out. */
 static uint16_t echo_id_next = 0x5243;
 
-int icmp_ping_id_used(uint16_t id)
+int icmp_ping_id_used(const struct netns *ns, uint16_t id)
 {
     struct icmp_pinger *p;
 
-    for (p = pingers; p && p->id != id; p = p->next) {
+    for (p = pingers; p && (p->id != id || p->ns != ns); p = p->next) {
     }
     return p != NULL;
 }
 
-uint16_t icmp_echo_id(void)
+uint16_t icmp_echo_id(const struct netns *ns)
 {
     uint32_t tries;
 
     for (tries = 0; tries < 0x10000u; tries++) {
         uint16_t id = echo_id_next++;
 
-        if (!icmp_ping_id_used(id) && !raw_echo_id_used(id)) {
+        if (!icmp_ping_id_used(ns, id) && !raw_echo_id_used(ns, id)) {
             return id;
         }
     }
@@ -325,8 +330,9 @@ void icmp_frag_needed(const uint8_t *dgram, uint16_t len, uint32_t mtu)
  * Give an echo reply to the ping in flight that waits for it: over IPv4
  * from `src_ip` when `src6` is null, or over IPv6 from the 16 bytes at
  * `src6`, with the identifier `id` and sequence `seq`, `len` ICMP bytes that
- * arrived with the hop limit `ttl`. A reply no caller waits for is
- * ignored. Called with interrupts off.
+ * arrived with the hop limit `ttl`. Only a ping of the network namespace the
+ * reply is delivered in, `ip_ns`, is answered by it, and a reply no caller
+ * waits for is ignored. Called with interrupts off.
  */
 static void ping_answer(uint32_t src_ip, const uint8_t *src6, uint16_t id, uint16_t seq,
                         uint16_t len, uint8_t ttl)
@@ -335,7 +341,7 @@ static void ping_answer(uint32_t src_ip, const uint8_t *src6, uint16_t id, uint1
     int v6 = src6 != 0;
 
     for (p = pingers; p; p = p->next) {
-        if (p->id != id || p->seq_wait != seq || p->v6 != v6) {
+        if (p->ns != ip_ns || p->id != id || p->seq_wait != seq || p->v6 != v6) {
             continue;
         }
         if (v6 ? !ip6_is_multicast(p->peer6) && !ip6_equal(src6, p->peer6) : src_ip != p->peer_ip) {
@@ -452,6 +458,29 @@ static void ping_release(struct icmp_pinger *p)
 }
 
 /**
+ * Send the echo request of `len` bytes at `echo` for the ping `p`, in its
+ * network namespace, to its peer, an IPv6 one in the scope of `ifindex`, with
+ * the hop limit `ttl`. Returns 0, or the error of an IPv6 send; an IPv4 one's
+ * is not reported, and that attempt goes unanswered. The caller holds
+ * `net_lock`.
+ */
+static int ping_send(const struct icmp_pinger *p, int ifindex, uint8_t *echo, uint16_t len,
+                     uint8_t ttl)
+{
+    const struct netns *was = ip_ns;
+    int rc = 0;
+
+    ip_ns = p->ns;
+    if (p->v6) {
+        rc = icmp6_send(0, p->peer6, ifindex, echo, len, ttl);
+    } else if (ip_tx(p->peer_ip, IP_PROTO_ICMP, echo, len, ttl) == 0) {
+        icmp_count_out(ICMP_ECHO_REQUEST);
+    }
+    ip_ns = was;
+    return rc;
+}
+
+/**
  * The attempts of `ping_run`, each request built in `echo`, which holds
  * 8 + `size` bytes and is used only under `net_lock`.
  *
@@ -470,11 +499,12 @@ static int ping_attempts(uint32_t dst_ip, const uint8_t *dst6, int ifindex, uint
     struct icmp_pinger me;
     uint64_t start;
     uint32_t flags, i;
-    int attempt;
+    int attempt, sent;
     int rc = -ETIMEDOUT;
 
     k_memset(&me, 0, sizeof(me));
     wait_queue_init(&me.wq);
+    me.ns = net_ns_here();
     me.v6 = dst6 != 0;
     me.peer_ip = dst_ip;
     if (dst6) {
@@ -482,7 +512,7 @@ static int ping_attempts(uint32_t dst_ip, const uint8_t *dst6, int ifindex, uint
     }
 
     flags = net_lock();
-    me.id = icmp_echo_id();
+    me.id = icmp_echo_id(me.ns);
     me.next = pingers;
     pingers = &me;
     net_unlock(flags);
@@ -507,19 +537,12 @@ static int ping_attempts(uint32_t dst_ip, const uint8_t *dst6, int ifindex, uint
         start = rtc_ticks_now();
         me.deadline = start + ICMP_PING_WAIT;
 
-        if (dst6) {
-            int sent = icmp6_send(0, dst6, ifindex, echo, (uint16_t)(8 + size), ttl);
-
-            if (sent < 0 && attempt == 0) {
-                net_unlock(flags);
-                ping_release(&me);
-                return sent;
-            }
-        } else if (ip_tx(dst_ip, IP_PROTO_ICMP, echo, (uint16_t)(8 + size), ttl) == 0) {
-            icmp_count_out(ICMP_ECHO_REQUEST);
-        }
-
+        sent = ping_send(&me, ifindex, echo, (uint16_t)(8 + size), ttl);
         net_unlock(flags);
+        if (sent < 0 && attempt == 0) {
+            ping_release(&me);
+            return sent;
+        }
 
         if (current_proc && current_proc->in_syscall) {
             int waited;

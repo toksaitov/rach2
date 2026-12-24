@@ -53,6 +53,8 @@ static struct raw_binding *binding_of(struct socket *sock)
     return NULL;
 }
 
+/** The namespace of a new socket is set before this: its identifier is one
+ * of that namespace's. */
 int raw_register(struct socket *sock, uint8_t proto, int echo)
 {
     uint32_t flags;
@@ -75,7 +77,7 @@ int raw_register(struct socket *sock, uint8_t proto, int echo)
     b->v6 = sock->family == AF_INET6;
     b->echo = echo;
     if (echo) {
-        b->echo_id = icmp_echo_id();
+        b->echo_id = icmp_echo_id(sock->ns);
     }
     b->next = raws;
     raws = b;
@@ -102,12 +104,12 @@ void raw_unregister(struct socket *sock)
     net_unlock(flags);
 }
 
-int raw_echo_id_used(uint16_t id)
+int raw_echo_id_used(const struct netns *ns, uint16_t id)
 {
     struct raw_binding *b;
 
     for (b = raws; b; b = b->next) {
-        if (b->echo && b->echo_id == id) {
+        if (b->echo && b->echo_id == id && b->sock->ns == ns) {
             return 1;
         }
     }
@@ -115,17 +117,18 @@ int raw_echo_id_used(uint16_t id)
 }
 
 /** Whether a socket other than `b`'s, or a ping of the kernel's, holds the
- * echo identifier `id`. Called under `net_lock`. */
+ * echo identifier `id` in the network namespace of `b`'s. Called under
+ * `net_lock`. */
 static int echo_id_taken(const struct raw_binding *b, uint16_t id)
 {
     const struct raw_binding *o;
 
     for (o = raws; o; o = o->next) {
-        if (o != b && o->echo && o->echo_id == id) {
+        if (o != b && o->echo && o->echo_id == id && o->sock->ns == b->sock->ns) {
             return 1;
         }
     }
-    return icmp_ping_id_used(id);
+    return icmp_ping_id_used(b->sock->ns, id);
 }
 
 int raw_echo_bind(struct socket *sock, uint16_t id)

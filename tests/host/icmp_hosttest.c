@@ -1,12 +1,13 @@
 /*
  * Exercise ping deadlines with timer interrupts still pending at each send,
- * the check of a fragmentation-needed report against its connection, and
- * the other errors about a TCP segment, which go to TCP with their errno.
+ * a reply in another network namespace, which ends no ping of this one, the
+ * check of a fragmentation-needed report against its connection, and the
+ * other errors about a TCP segment, which go to TCP with their errno.
  * host-deps: rach2/sys/network/ip/icmp.c rach2/sys/network/ip6/addr6.c
  * host-deps: rach2/sys/network/socket/address.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/kirq_none.c
- * host-deps: tests/host/compat/net_beside_none.c
+ * host-deps: tests/host/compat/net_beside_none.c tests/host/compat/ip_tx_none.c
  */
 #include "network/ip/icmp.h"
 #include "network/ip/ip.h"
@@ -308,10 +309,17 @@ uint32_t socket_rx_ifindex(void)
 }
 
 /** No ICMP datagram socket holds an echo identifier in this model. */
-int raw_echo_id_used(uint16_t id)
+int raw_echo_id_used(const struct netns *ns, uint16_t id)
 {
+    (void)ns;
     (void)id;
     return 0;
+}
+
+/** Every ping here is of the first network namespace. */
+const struct netns *net_ns_here(void)
+{
+    return NULL;
 }
 
 /** The model needs no queue links. */
@@ -327,17 +335,23 @@ void wq_wake_all(wait_queue_t *wq)
 }
 
 /** Reach the armed deadline, or deliver a reply before the handler catches
- * up. Leave interrupts pending before the next attempt too. */
+ * up, first in another network namespace, where it ends nothing. Leave
+ * interrupts pending before the next attempt too. */
 int wq_wait_event(wait_queue_t *wq, wq_cond_fn cond, void *arg)
 {
     uint64_t deadline = proc.wakeup_tick;
     uint64_t expected = sent_at + TICK_HZ;
+    static long other; /* what a namespace is to icmp.c: an address */
 
     (void)wq;
     waits++;
     CHECK(deadline == expected, "deadline includes undelivered ticks");
     if (reply) {
         echo[0] = ICMP_ECHO_REPLY;
+        ip_ns = (const struct netns *)&other;
+        icmp_rx(0x0A000263u, 0x0A00020Fu, 64, echo, sizeof(echo));
+        ip_ns = NULL;
+        CHECK(!cond(arg), "a reply in another namespace ends no wait");
         icmp_rx(0x0A000263u, 0x0A00020Fu, 64, echo, sizeof(echo));
     } else {
         kernel_ticks = deadline - 1u;

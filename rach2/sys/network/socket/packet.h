@@ -36,9 +36,15 @@ int packet_ifindex(struct socket *sock);
  * before the handler runs, so ARP still answers and still fills its cache
  * while a client watches the same frames.
  *
- * Opening one is restricted to a privileged process (CAP_NET_RAW). It
- * reads every frame the machine receives, including other people's TCP,
- * and it sends frames the IP layer never saw.
+ * A socket belongs to the network namespace it was made in (`ns` in
+ * socket.h): it binds to, reads from and sends by that namespace's interfaces
+ * alone, whoever holds its descriptor. `lo` shows its datagrams to no packet
+ * socket and drops what one sends by it, in every namespace.
+ *
+ * Opening one needs CAP_NET_RAW in the user namespace that owns the network
+ * namespace, as on Linux. It reads every frame the namespace's interfaces
+ * receive, including other people's TCP, and it sends frames the IP layer
+ * never saw.
  */
 
 #define AF_PACKET 17
@@ -60,13 +66,13 @@ int packet_ifindex(struct socket *sock);
  * Bind a packet socket to an interface index.
  *
  * Binding is what puts the socket in the delivery table; an unbound one
- * receives nothing, and rebinding moves it, dropping
- * what was queued when the interface changes. An index must be one this
- * machine has; 0 is every interface, which is what a socket that named none
- * asked for. A socket bound to one interface is offered that interface's
- * frames and sends through it, so a client watching for a lease on one card
- * is not handed the other card's traffic. The socket's own `protocol`
- * decides what of that it is offered.
+ * receives nothing, and rebinding moves it, dropping what was queued when the
+ * interface changes. An index must be one the socket's network namespace has;
+ * 0 is every interface there, which is what a socket that named none asked
+ * for. A socket bound to one interface is offered that interface's frames and
+ * sends through it, so a client watching for a lease on one card is not handed
+ * the other card's traffic. The socket's own `protocol` decides what of that
+ * it is offered.
  *
  * Returns 0, -ENODEV for an index no interface has, or -ENOBUFS with no
  * memory. Takes `net_lock` itself.
@@ -95,11 +101,10 @@ struct packet_row {
 
 /**
  * Copy the delivery table into an array from the heap at `*rows`, one row
- * for each bound socket, and return the row count. With no binding `*rows`
- * is NULL and the count 0; otherwise the caller frees the array, even with
- * no rows. A caller outside the first network namespace is given none, since
- * a socket made there binds to nothing. Returns -1 when the array cannot be
- * allocated. Takes `net_lock` itself.
+ * for each bound socket of the caller's network namespace (`net_ns_here`),
+ * and return the row count. With no such binding `*rows` is NULL and the
+ * count 0; otherwise the caller frees the array, even with no rows. Returns
+ * -1 when the array cannot be allocated. Takes `net_lock` itself.
  */
 int packet_snapshot(struct packet_row **rows);
 
@@ -108,7 +113,8 @@ int packet_snapshot(struct packet_row **rows);
 void packet_unbind(struct socket *sock);
 
 /**
- * Offer one received frame to every bound socket that asked for its type.
+ * Offer one received frame to every bound socket that asked for its type, of
+ * the network namespace `nd` is in.
  *
  * Called under `net_lock`, from `ethernet_rx`, with the interface the
  * frame arrived on, its EtherType (host order) and the whole frame, header
@@ -120,7 +126,7 @@ void packet_unbind(struct socket *sock);
  * the interface it came in on.
  *
  * Each socket queues within its receive budget (`sock_dgq`). Everything the
- * machine receives arrives here, not just what is addressed to it, so on a
+ * namespace receives arrives here, not just what is addressed to it, so on a
  * busy network the reply a client is waiting for is followed by other
  * people's traffic within the same batch of frames one interrupt drains, and
  * the queue keeps the reply until the client reads it. A frame past the
@@ -175,16 +181,17 @@ struct packet_dest {
  * back to the socket's own protocol, so a program that names neither is told
  * so rather than having a frame sent under a type it did not choose. `ifindex`
  * is the interface the caller's `sockaddr_ll` named, or 0 for none; the frame
- * leaves by that one, or by the one the socket is bound to, or by the first.
- * The interface is selected without an IP route lookup.
+ * leaves by that one, or by the one the socket is bound to, or by the first
+ * of the socket's network namespace. The interface is selected without an IP
+ * route lookup.
  *
  * Returns the bytes sent; -EMSGSIZE for an empty payload or one past the
  * interface's MTU, `nd->mtu`, -EINVAL for an EtherType of 0 or a SOCK_RAW
- * frame shorter than its header, -ENODEV for an index no interface has, or
- * -ENETDOWN with no interface or one that is down, or -ENOBUFS for a frame
- * its driver refused or a card without its link.
- * Takes `net_lock` itself, since the Ethernet transmit buffer is shared with
- * the receive interrupt.
+ * frame shorter than its header, -ENODEV for an index no interface of the
+ * socket's namespace has, or -ENETDOWN with no interface or one that is down,
+ * or -ENOBUFS for a frame its driver refused or a card without its link. Takes
+ * `net_lock` itself, since the Ethernet transmit buffer is shared with the
+ * receive interrupt.
  */
 int packet_send(struct socket *sock, int ifindex, struct packet_dest dst, uint16_t ethertype,
                 const uint8_t *data, uint16_t len);

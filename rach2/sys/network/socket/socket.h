@@ -656,19 +656,19 @@ struct socket *socket_alloc(int type);
  * socket. */
 void socket_number(struct socket *sock);
 
-/** Whether `s` was made in a network namespace other than the first. A raw
- * or packet socket of one takes nothing and sends nothing; a TCP or UDP
- * socket binds, connects and sends only as `socket_ns_reaches` allows
+/** Whether `s` was made in a network namespace other than the first. A
+ * socket of one, of any kind, binds, connects, sends and receives by that
+ * namespace's interfaces alone, and by its `lo` as `socket_ns_reaches` allows
  * (`do_bind` and the rest in syscall_net.c). */
 int socket_outside(const struct socket *s);
 
 struct netdev;
 
-/** The interface of index `ifindex` that the socket `s`, of AF_INET6 or
- * of AF_INET, may name, or NULL for none: one of the socket's network
- * namespace, index 1 being that namespace's `lo`, so that a socket neither
- * joins a group nor sends by an interface of another namespace. 0 and
- * negative indexes name nothing. */
+/** The interface of index `ifindex` that the socket `s`, of AF_INET6,
+ * AF_INET or AF_PACKET, may name, or NULL for none: one of the socket's
+ * network namespace, index 1 being that namespace's `lo`, so that a socket
+ * neither joins a group nor sends by an interface of another namespace. 0 and
+ * negative indexes name nothing. The caller is in a bracket. */
 struct netdev *socket_iface6(const struct socket *s, int ifindex);
 
 /** Whether the socket `s` reaches the address `a`: any, for a socket of the

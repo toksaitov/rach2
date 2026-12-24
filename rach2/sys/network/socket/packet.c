@@ -76,13 +76,29 @@ int packet_ifindex(struct socket *sock)
     return index;
 }
 
+/** The first interface of the network namespace of `sock`, `lo` not counted,
+ * or NULL: where a socket that names none sends. */
+static struct netdev *first_of(const struct socket *sock)
+{
+    struct netdev *nd;
+    int i;
+
+    for (i = 0; i < netdev_count(); i++) {
+        nd = netdev_at(i);
+        if (nd->ns == sock->ns) {
+            return nd;
+        }
+    }
+    return NULL;
+}
+
 int packet_bind(struct socket *sock, int ifindex)
 {
     uint32_t flags;
     struct packet_binding *b;
 
     flags = net_lock();
-    if (ifindex != 0 && (!net_ns_seen() || !netdev_by_index(ifindex))) {
+    if (ifindex != 0 && !socket_iface6(sock, ifindex)) {
         net_unlock(flags);
         return -ENODEV;
     }
@@ -145,19 +161,17 @@ void packet_dev_gone(int ifindex)
 
 int packet_snapshot(struct packet_row **rows)
 {
+    const struct netns *ns = net_ns_here();
     const struct packet_binding *b;
     struct packet_row *out;
     uint32_t flags;
     int n, room;
 
     *rows = NULL;
-    if (!net_ns_seen()) {
-        return 0;
-    }
     room = 0;
     flags = net_lock();
     for (b = packets; b; b = b->next) {
-        room++;
+        room += b->sock->ns == ns;
     }
     net_unlock(flags);
     if (room == 0) {
@@ -170,6 +184,9 @@ int packet_snapshot(struct packet_row **rows)
     n = 0;
     flags = net_lock();
     for (b = packets; b && n < room; b = b->next) {
+        if (b->sock->ns != ns) {
+            continue;
+        }
         out[n].refs = b->sock->refcount;
         out[n].protocol = b->sock->protocol;
         out[n].raw = b->sock->made_raw;
@@ -263,7 +280,8 @@ static int32_t packet_filter(const struct socket *sock, const struct sock_dgram 
 }
 
 /** `ethernet_rx` has the stack to itself (`net_lock`), so the list and the
- * queues need no lock of their own here. A frame the socket's filter drops
+ * queues need no lock of their own here. A frame goes only to sockets of the
+ * network namespace its interface is in. One the socket's filter drops
  * is not counted (`packet_filter`), and one past the queue's budget is
  * dropped, the newest, keeping the unread ones in order, and counted in the
  * socket's `drops` for SO_RXQ_OVFL. An interface of IP datagrams (`l3`) has
@@ -291,6 +309,9 @@ void packet_rx(struct netdev *nd, uint16_t ethertype, const uint8_t *frame, uint
     for (b = packets; b; b = b->next) {
         uint32_t off = b->sock->made_raw && !(nd && nd->l3) ? 0 : ETH_HDR_SIZE;
 
+        if (b->sock->ns != (nd ? nd->ns : NULL)) {
+            continue;
+        }
         if (b->sock->protocol != ethertype && b->sock->protocol != ETH_TYPE_ALL) {
             continue;
         }
@@ -407,7 +428,7 @@ int packet_send(struct socket *sock, int ifindex, struct packet_dest dst, uint16
         return -EINVAL;
     }
     flags = net_lock();
-    if (ifindex != 0 && (!net_ns_seen() || !netdev_by_index(ifindex))) {
+    if (ifindex != 0 && !socket_iface6(sock, ifindex)) {
         net_unlock(flags);
         return -ENODEV;
     }
@@ -415,7 +436,7 @@ int packet_send(struct socket *sock, int ifindex, struct packet_dest dst, uint16
     if (ifindex == 0 && b) {
         ifindex = b->ifindex;
     }
-    nd = ifindex != 0 ? netdev_by_index(ifindex) : netdev_first();
+    nd = ifindex != 0 ? socket_iface6(sock, ifindex) : first_of(sock);
     rc = (int)len;
     if (!nd || !nd->up) {
         rc = -ENETDOWN;

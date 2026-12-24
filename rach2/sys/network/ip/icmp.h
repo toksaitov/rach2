@@ -3,15 +3,18 @@
 
 #include "../../lib/kint.h"
 
+struct netns;
+
 /*
  * icmp: the Internet Control Message Protocol. An echo request (type 8) is
  * answered with an echo reply (type 0) that has the request's identifier,
- * sequence and data; `icmp_ping` sends the kernel's own request and waits
- * for the matching reply, and an ICMP datagram socket (socket/raw.h) sends
- * a program's. A UDP datagram for a port no socket has is
- * answered with a port unreachable. Of the errors that come in, a port
- * unreachable is given to UDP, and a report that a datagram was too big for
- * a link lowers its destination's path MTU and is given to TCP.
+ * sequence and data; `icmp_ping` sends the kernel's own request, in the
+ * caller's network namespace, and waits for the matching reply there, and an
+ * ICMP datagram socket (socket/raw.h) sends a program's. A UDP datagram for a
+ * port no socket has is answered with a port unreachable. Of the errors that
+ * come in, a port unreachable is given to UDP, and a report that a datagram
+ * was too big for a link lowers its destination's path MTU and is given to
+ * TCP.
  *
  * QEMU's SLIRP does not pass ICMP from the host to the guest, but it answers
  * the guest's echo requests, so pings are tested from the guest outward (to
@@ -95,16 +98,18 @@ void icmp_frag_needed(const uint8_t *dgram, uint16_t len, uint32_t mtu);
 #define ICMP_PING_DATA_MAX (65535u - 20u - 8u)
 
 /**
- * An echo identifier that no ping in flight and no ICMP datagram socket
- * holds, the one after the last handed out where it is free; when all
- * 65536 are held, which takes as many sockets, the next in turn. Called
- * under `net_lock`.
+ * An echo identifier that no ping in flight and no ICMP datagram socket of
+ * the network namespace `ns`, NULL for the first, holds, the one after the
+ * last handed out where it is free; when all 65536 are held, which takes as
+ * many sockets, the next in turn. Two namespaces may hold the same one, since
+ * a reply is matched in the namespace it is delivered in. Called under
+ * `net_lock`.
  */
-uint16_t icmp_echo_id(void);
+uint16_t icmp_echo_id(const struct netns *ns);
 
-/** Whether a ping of the kernel's in flight holds the echo identifier
- * `id`. Called under `net_lock`. */
-int icmp_ping_id_used(uint16_t id);
+/** Whether a ping of the kernel's in flight in the network namespace `ns`
+ * holds the echo identifier `id`. Called under `net_lock`. */
+int icmp_ping_id_used(const struct netns *ns, uint16_t id);
 
 /** `icmp_ping_data` with no data and the hop limit `IP_TTL_DEFAULT`. */
 int icmp_ping(uint32_t dst_ip);
