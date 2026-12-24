@@ -205,6 +205,11 @@ uint32_t pc_releases(void);
  */
 void pc_wait_release(uint32_t seen);
 
+/** `pc_wait_release` until the tick `until` at most, for a shutdown, which
+ * ends beside a disk that never answers: 0 once a release was counted, or
+ * -1 when none was by then. */
+int pc_wait_release_until(uint32_t seen, uint64_t until);
+
 /** The window's span in bytes, which its page tables cover. */
 uint32_t pc_window_size(void);
 

@@ -2252,13 +2252,24 @@ static int _krffs_on_disk;
    holds up ends well within it, and a dead disk's never does. */
 #define SHUTDOWN_WRITERS_MS 10000
 
-/** Flush the cache of a root nobody changes any more, waiting for the writes
- * the flusher or reclaim has in flight (`pc_sync_wait`), or passing over them
- * where scheduling is off, as in the debug shell, since the thread that made
- * one may never run again: 0, or what `pc_sync` answers. */
+/** Flush the cache of a root nobody changes any more and wait for the writes
+ * the flusher or reclaim has in flight, as `pc_sync_wait` does, but for
+ * SHUTDOWN_WRITERS_MS at most: the driver ends a write that its disk does not
+ * answer, after 30 s, and the flusher then tries the page again. Where
+ * scheduling is off, as in the debug shell, they are passed over, since the
+ * thread that made one may never run again. 0, or what `pc_sync` answers. */
 static int root_flush(void)
 {
-    return sched_is_enabled() ? pc_sync_wait() : pc_sync();
+    uint64_t end = tick_count() + MS_TO_TICKS(SHUTDOWN_WRITERS_MS);
+    int rc, failed = 0;
+    uint32_t seen;
+
+    do {
+        seen = pc_releases();
+        rc = pc_sync();
+        failed |= rc & PC_SYNC_FAILED;
+    } while ((rc & PC_SYNC_BUSY) && sched_is_enabled() && pc_wait_release_until(seen, end) == 0);
+    return failed | rc;
 }
 
 /**
