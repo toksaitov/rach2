@@ -3,10 +3,11 @@
 #     build.sh, x86-64, i686 and the i686 program on x86-64; prints what differs
 # guest.sh each PROG TAG: PROG on TAG's three kernels, and e2fsck of each disk
 # guest.sh writes TAG..: the disk's requests under writes.c, twice a kernel
-# The programs are the .c files beside this one, each the init of a guest under
-# KVM with an ext2 of 64 MiB. TREE is a built tree, for its musl and its KRFFS
-# tools; the guests' logs are $W/r/NAME/log.
+# The programs are the .c files beside this one, or in PROGS, each the init of a
+# guest under KVM with an ext2 of 64 MiB. TREE is a built tree, for its musl and
+# its KRFFS tools; the guests' logs are $W/r/NAME/log.
 S=$(cd "$(dirname "$0")" && pwd)
+P=${PROGS:-$S}
 W=${W:-/tmp/attributes}
 T=${TREE:-$(git -C "$S" rev-parse --show-toplevel)}
 MKE2FS=${MKE2FS:-/usr/sbin/mke2fs}
@@ -19,7 +20,7 @@ one_prog() {
     o=$W/g/$1$2
     # shellcheck disable=SC2046
     $3 "$4" -static -nostdlib -nostartfiles -O2 -isystem "$5/include" -o "$o" \
-        "$5/lib/crt1.o" "$5/lib/crti.o" "$S/$1.c" "$5/lib/libc.a" \
+        "$5/lib/crt1.o" "$5/lib/crti.o" "$P/$1.c" "$5/lib/libc.a" \
         $($3 "$4" -print-libgcc-file-name) "$5/lib/crtn.o" || return 1
     printf 'dir 0755 /sbin\nfile 0755 /sbin/init %s\n' "$o" > "$o.list"
     dd if=/dev/zero of="$o.krffs" bs=1M count=8 status=none

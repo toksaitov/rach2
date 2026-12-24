@@ -51,6 +51,53 @@ static void fattr_of(struct fattr *a, uint64_t node)
     a->blksize = 4096;
 }
 
+/* The attributes of every file, up to eight: SETXATTR, GETXATTR, LISTXATTR or
+ * REMOVEXATTR `op` with its argument `arg` and the answer, of `*len` bytes, in
+ * `res`: 0 or a negative errno. */
+static int fxattr(uint32_t op, void *arg, void *res, uint32_t *len)
+{
+    static struct { char name[256], value[4096]; uint32_t size; } x[8];
+    uint32_t *in = arg, i, size = 0, room = in[0];
+    const char *name = op == 24 ? arg : (char *)(in + 2);
+
+    if (op == 23) {
+        for (i = 0; i < 8; i++) {
+            if (x[i].name[0]) {
+                memcpy((char *)res + size, x[i].name, strlen(x[i].name) + 1);
+                size += strlen(x[i].name) + 1;
+            }
+        }
+    } else {
+        for (i = 0; i < 8 && strcmp(x[i].name, name) != 0; i++) {
+        }
+        if (op == 21) {
+            if (i < 8 && (in[1] & 1)) return -EEXIST;
+            if (i == 8 && (in[1] & 2)) return -ENODATA;
+            for (i = i < 8 ? i : 0; i < 8 && x[i].name[0] && strcmp(x[i].name, name) != 0; i++) {
+            }
+            if (i == 8 || room > sizeof(x[i].value)) return -ENOSPC;
+            strcpy(x[i].name, name);
+            memcpy(x[i].value, name + strlen(name) + 1, room);
+            x[i].size = room;
+            return 0;
+        }
+        if (i == 8) return -ENODATA;
+        if (op == 24) {
+            x[i].name[0] = 0;
+            return 0;
+        }
+        size = x[i].size;
+        memcpy(res, x[i].value, size);
+    }
+    if (room == 0) {
+        *(uint32_t *)res = size;
+        *len = 8;
+        return 0;
+    }
+    *len = size;
+    return size > room ? -ERANGE : 0;
+}
+
 /* Serve `fd` until the file system is gone. */
 static void fserve(int fd, struct fctl *c)
 {
@@ -158,6 +205,9 @@ static void fserve(int fd, struct fctl *c)
             len = 8;
             break;
         }
+        case 21: case 22: case 23: case 24: /* SETXATTR, GETXATTR, LISTXATTR, REMOVEXATTR */
+            r->error = fxattr(q->op, arg, res, &len);
+            break;
         case 17: /* STATFS */
             len = 80;
             break;
