@@ -1161,9 +1161,8 @@ static __inline__ void task_unlock(const process_t *p, uint32_t flags)
  * WORK_DEBUGREG: the processor's debug registers may not be the thread's.
  * WORK_WAKETIME: a timed wake's record to finish (waketime.h).
  * WORK_MEMHIGH: charges past memory.high to reclaim for and sleep off
- * (`memcg_high`, `mem_high_return`). WORK_RCU: a callback queued while too
- * many wait for a grace period, one of which the thread sits out
- * (`rcu_throttle`).
+ * (`memcg_high`, `mem_high_return`). WORK_RCU: a callback of RCU queued on a
+ * processor that has too many, which the thread sees to (`rcu_relieve`).
  */
 #define WORK_SIGNAL   0x01u
 #define WORK_RESCHED  0x02u
@@ -2282,6 +2281,10 @@ process_t *kthread_create(const char *name, void (*entry)(void));
 /** `kthread_create` for a thread that finds `data` in its record's
  * `kthread_data`, so that one `entry` serves several threads. */
 process_t *kthread_create_data(const char *name, void (*entry)(void), void *data);
+
+/** `kthread_create_data` for a thread that runs on processor `cpu` alone, one
+ * that is online, as Linux's `kthread_create_on_cpu`. */
+process_t *kthread_create_on_cpu(const char *name, void (*entry)(void), void *data, int cpu);
 
 /**
  * The records `alloc_process` has given out since boot, each thread a
