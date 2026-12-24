@@ -9,9 +9,8 @@ struct wlan;
  * Give a registered station its MLME, take its management frames and
  * transmit status from the data path, and attach its interface to nl80211
  * with the softMAC operations. The data path must be attached. Process
- * context under the big lock and the station's (wireless.h), no net_lock.
- * Returns 0, -EINVAL, -ENOMEM
- * or nl80211_attach's error, with nothing attached.
+ * context under the station's lock (wireless.h), no net_lock. Returns 0,
+ * -EINVAL, -ENOMEM or nl80211_attach's error, with nothing attached.
  */
 int wlan_sta_attach(struct wlan *wlan);
 
