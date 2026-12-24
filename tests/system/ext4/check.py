@@ -16,7 +16,8 @@ smallest, so that a load of a few seconds fills it and goes round it.
 Usage: python3 -I tests/system/ext4/check.py --list
        python3 -I tests/system/ext4/check.py [--keep] [--patient]
            [--kernel FILE] [--guest DIR] [--seed S] [--jobs N] [--cuts N]
-           [--replay PROGRAM] [--fault FAULT] [--words WORDS] CASE ...
+           [--replay PROGRAM] [--fault FAULT] [--words WORDS] [--arch ARCH]
+           CASE ...
 
 A case is FS-LOAD, as ext4-runtime; or FS-faults, which shows that the judge
 finds each of the faults that journal.py and cuts.py can build in: the log of
@@ -41,6 +42,9 @@ A load is cut at up to 1000 points, `runtime` at 6000, or at --cuts of them.
 --replay names the program that replays each cut beside e2fsprogs, in place of
 Rach2's own, the host test of its replay; `model` is the model of journal.py,
 in which the faults are built.
+
+--arch i686 boots Rach2 on i686, with that build's kernel and image. With the
+lock checker's kernel, of `make rach2-lockdep`, a case fails for each report.
 
 It needs `make ARCH=x86_64 build/x86_64/ext4/linux/initrd
 build/x86_64/ext4/replay`, and where Rach2 writes Rach2's kernel, or that of
@@ -146,7 +150,7 @@ FAULT_CUTS = 300
 VOLUMES, WAITING = 5, 8
 LINUX = "build/x86_64/ext4/linux"
 REPLAY = "build/x86_64/ext4/replay"
-RACH2 = ("build/x86_64/rach2/kernel", "build/x86_64/images/ext2cut-test.krffs")
+RACH2 = ("rach2/kernel", "images/ext2cut-test.krffs")
 
 
 def make_volume(path, fs, shape):
@@ -173,8 +177,8 @@ def boot(work, how, writer, words, shape, disk=None):
     said."""
     image, log = os.path.join(work, "disk.img"), os.path.join(work, "log")
     open(log, "wb").close()
-    argv = ["qemu-system-x86_64", "-accel", ext2cut.accel(), "-cpu", "max", "-m",
-            str(shape["memory"]), "-smp", str(shape["cpus"]), "-nodefaults", "-display", "none",
+    argv = [how["qemu"] if writer == "rach2" else "qemu-system-x86_64", "-accel", ext2cut.accel(),
+            "-cpu", "max", "-m", str(shape["memory"]), "-smp", str(shape["cpus"]), "-nodefaults", "-display", "none",
             "-no-reboot", "-serial", "stdio", "-monitor", "none", "-kernel", how[writer][0],
             "-initrd", how[writer][1], "-append", "console=ttyS0 panic=-1 " + words]
     if disk:
@@ -188,8 +192,15 @@ def boot(work, how, writer, words, shape, disk=None):
     if shape["git"]:
         argv += ["-drive", "file=%s,format=raw,if=none,id=git,readonly=on"
                  % os.path.join(work, "git.img"), "-device", "virtio-blk-pci,drive=git"]
-    return ext2cut.talk(work, argv, how["patient"],
+    said = ext2cut.talk(work, argv, how["patient"],
                         disk and (lambda w: "y" if disk.arm(w[0], int(w[1])) else "n"))
+    for _, word, reports, state, handles in (line.split() for line in said
+                                             if line.startswith("ext2cut: checker ")):
+        print("  ext4: the lock %s: %s reports, %s, a journal's handle named %s times"
+              % (word, reports, state, handles), flush=True)
+        if reports != "0" or state != "on":
+            raise Failed("the lock checker made %s reports and is %s" % (reports, state))
+    return said
 
 
 def parts(name):
@@ -459,7 +470,7 @@ def main(argv):
     signal.signal(signal.SIGHUP, lambda *_: sys.exit(129))
     how = {"kernel": None, "guest": os.path.join(REPO, LINUX), "seed": 6988,
            "jobs": 4, "cuts": None, "replay": os.path.join(REPO, REPLAY),
-           "fault": None, "words": "", "patient": False}
+           "fault": None, "words": "", "patient": False, "arch": "x86_64"}
     keep = False
     args = list(argv)
     while args and args[0].startswith("--"):
@@ -475,6 +486,8 @@ def main(argv):
             how[opt] = int(args.pop(0))
         elif opt == "words" and args:
             how["words"] += " " + args.pop(0)
+        elif opt == "arch" and args and args[0] in ext2cut.ARCHES:
+            how[opt] = args.pop(0)
         elif opt in ("kernel", "guest", "replay", "fault") and args:
             how[opt] = args.pop(0)
         else:
@@ -482,10 +495,12 @@ def main(argv):
     if not args or not all(members(a) for a in args):
         print("usage: check.py [--keep] [--patient] [--kernel FILE] [--guest DIR] [--seed S]\n"
               "                [--jobs N] [--cuts N] [--replay PROGRAM] [--fault FAULT]\n"
-              "                [--words WORDS] CASE ...", file=sys.stderr)
+              "                [--words WORDS] [--arch ARCH] CASE ...", file=sys.stderr)
         return 2
     how["linux"] = [os.path.join(how["guest"], n) for n in ("vmlinuz", "initrd")]
-    how["rach2"] = [how["kernel"] or os.path.join(REPO, RACH2[0]), os.path.join(REPO, RACH2[1])]
+    build, how["qemu"] = ext2cut.ARCHES[how["arch"]]
+    how["rach2"] = [os.path.join(REPO, build, part) for part in RACH2]
+    how["rach2"][0] = how["kernel"] or how["rach2"][0]
     ours = any(a.startswith("rach2-") or a.endswith("turns") for a in args)
     for path in how["linux"] + (how["rach2"] if ours else []) \
             + ([how["replay"]] if how["replay"] != "model" else []):
