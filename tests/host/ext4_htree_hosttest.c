@@ -129,7 +129,8 @@ static uint32_t roll(uint32_t n)
 
 static struct tgroup group;
 static const struct cred root_cred = {.refs = 1, .id = 1};
-static process_t proc = {.tg = &group, .cred = &root_cred};
+static struct fs_struct proc_fs; /* a creation takes its umask, 0 */
+static process_t proc = {.tg = &group, .cred = &root_cred, .fs = &proc_fs};
 struct percpu cpu_table[NR_CPUS] = {{.current = &proc}};
 
 static char record[256];      /* the last one */
@@ -1746,12 +1747,13 @@ static void damage_rows(void)
 }
 
 /** On a volume with checksums each block of a directory has its own right one
- * after every change, the first index's and the splits' among them, and one
- * that is wrong refuses the block. */
+ * after every change, the first block that mkdir makes, the first index and
+ * the splits among them, and one that is wrong refuses the block. */
 static void sums_rows(void)
 {
     uint32_t k, bad = 0;
     uint8_t *b;
+    void *node = 0;
 
     filler = 100;
     volume_make(1024, 64, "dir_index,metadata_csum", tree_make(2500), 2500, 1);
@@ -1786,6 +1788,14 @@ static void sums_rows(void)
 
     volume_make(1024, 64, "dir_index,metadata_csum", tree_make(0), 0, 0);
     volume_mount("sums: filled");
+    vfs_ext2_type.ops->lock_node(&mnt, mnt.root);
+    check(ext2_mkdir(&mnt, 0, "new", 0755) == 0, "no directory was made");
+    vfs_ext2_type.ops->unlock_node(&mnt, mnt.root);
+    ext2_put(&mnt, dir);
+    check(ext2_lookup(&mnt, mnt.root, "new", &node) == 0, "the new directory is not there");
+    dir = node;
+    dir_ino = dir->ino;
+    dir_judge("as mkdir made it");
     for (k = 0; k < 40 && !fails; k++) {
         names_turn(k < 10 ? 5 : 300, 6000, k / 10 % 2 ? 4 : 13);
         dir_judge("filled");

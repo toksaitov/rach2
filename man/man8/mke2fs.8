@@ -96,8 +96,12 @@ The kernel refuses a volume with an incompatible feature other than
 .Ql filetype .
 One with a read-only-compatible feature it does not know it mounts read-only,
 and a volume without a journal with a block size below 4096 too.
-It ignores compatible features but the journal's, as Linux's ext2 does, so it
-mounts a volume with
+On a volume with a journal and
+.Ql dir_index
+it uses the index of a directory and keeps it, and gives one to a directory
+whose first block is full.
+On a volume without a journal it ignores compatible features, as Linux's ext2
+does, so it mounts one with
 .Ql dir_index
 writable and clears a directory's
 .Dv EXT2_INDEX_FL
