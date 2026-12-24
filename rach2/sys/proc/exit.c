@@ -141,16 +141,6 @@ static int exit_uncount(struct tgroup *tg)
     return last;
 }
 
-/** Let go of the big lock whatever the depth, for a thread that returns to
- * none of the callers that took it. */
-static void exit_drop_bkl(void)
-{
-    uint32_t flags = kirq_save();
-
-    (void)bkl_drop();
-    kirq_restore(flags);
-}
-
 /**
  * A close or a working-directory release can wait for a mount lock, and a
  * wait returns with the process RUNNING, so a ZOMBIE published before those
@@ -160,12 +150,7 @@ static void exit_drop_bkl(void)
  * (`sched_preempt`), also on the exception and signal-delivery paths, which
  * run outside a system call.
  *
- * The thread goes through its end without the big lock, as Linux's do_exit goes
- * through it without a lock of the whole kernel, and each part takes what it
- * needs. The big lock is taken by a part alone, and only where there is
- * something it guards: a file or an object whose release needs it (`fd_end`,
- * `vfs_dirs_put`), datagrams on the loopback backlog, and a session's terminals
- * (`proc_session_end`).
+ * Each part of the end takes the locks it needs, as Linux's do_exit's do.
  *
  * The thread's own part comes first: its robust futexes and the word
  * CLONE_CHILD_CLEARTID names, which are in its address space; then the
@@ -210,7 +195,6 @@ int proc_exit_cleanup(int32_t status)
     int last;
 
     self->in_syscall = 1;
-    exit_drop_bkl();
     proc_thread_gone(self);
     mm_drop(self);
     proc_files_put(self);
