@@ -4346,9 +4346,8 @@ static int inode_read_only(struct vfs_mount *mnt, uint32_t mode, int want)
            (vfs_sb_rdonly(mnt) || halted_root_mount(mnt));
 }
 
-/** Apply inode permission checks to the attributes already read from `r`. */
-static int32_t cred_access_attrs(const struct vfs_ref *r, const struct vfs_stat *st, int want,
-                                 int use_real)
+int32_t cred_access_attrs(const struct vfs_ref *r, const struct vfs_stat *st, int want,
+                          int use_real)
 {
     if (inode_read_only(r->mnt, st->mode, want))
         return -EROFS;
@@ -14020,7 +14019,8 @@ static int synth_is_block(const struct vpath *vp)
  * `follow`, so /proc/self and a descriptor's link to a directory are
  * directories only when followed; a node of the KRFFS root by its mode and
  * the root itself by its identity; and a node of a mounted type by its
- * attributes.
+ * attributes. The caller need not hold the big lock, which is taken for a node
+ * whose attributes need it.
  */
 static int32_t ref_dir_check(const struct vfs_ref *r, int follow)
 {
@@ -14028,20 +14028,24 @@ static int32_t ref_dir_check(const struct vfs_ref *r, int follow)
     struct kstat kst;
     struct vfs_stat vst;
     int32_t rc;
+    int big, dir;
 
+    if (vp && vfs_proc_dir_owner(r)) {
+        return 0;
+    }
+    big = (vp ? synth_attrs_big(vp, follow) : !vfs_attrs_unlocked(r->mnt)) ? big_take() : 0;
     if (vp) {
-        if (vfs_proc_dir_owner(r))
-            return 0;
         rc = synth_stat(vp, &kst, follow);
-        return rc != 0 ? rc : ((kst.st_mode & S_IFMT) == S_IFDIR ? 0 : -ENOTDIR);
+        dir = rc == 0 && (kst.st_mode & S_IFMT) == S_IFDIR;
+    } else if (mnt_is_root(r->mnt)) {
+        dir = krffs_node_is_dir(r->node);
+        rc = dir < 0 ? -EIO : 0;
+    } else {
+        rc = vfs_getattr(r->mnt, r->node, &vst);
+        dir = rc == 0 && (vst.mode & S_IFMT) == S_IFDIR;
     }
-    if (mnt_is_root(r->mnt)) {
-        int dir = krffs_node_is_dir(r->node);
-
-        return dir < 0 ? -EIO : dir ? 0 : -ENOTDIR;
-    }
-    rc = vfs_getattr(r->mnt, r->node, &vst);
-    return rc != 0 ? rc : ((vst.mode & S_IFMT) == S_IFDIR ? 0 : -ENOTDIR);
+    big_give(big);
+    return rc != 0 ? rc : dir ? 0 : -ENOTDIR;
 }
 
 /**
