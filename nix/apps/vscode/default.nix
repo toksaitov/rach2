@@ -15,6 +15,17 @@ let
     dpkg-deb --fsys-tarfile "$src" | tar -x -C "$out" --no-same-owner --no-same-permissions
     test -x "$out/usr/share/code/bin/code"
   '';
+
+  # What Unity's package for Code reads: from /usr/local/bin/code it follows
+  # one link, and takes the version from resources/app/package.json beside the
+  # bin/ that the link leads into.
+  found = pkgs.runCommand "code-usr-local" { } ''
+    mkdir -p "$out/bin" "$out/resources/app"
+    ln -s ${config.rach2.apps.code.launcher}/bin/code "$out/bin/code"
+    ln -s ${package}/usr/share/code/resources/app/package.json "$out/resources/app/package.json"
+    test -x "$out/bin/code"
+    test -f "$out/resources/app/package.json"
+  '';
 in
 {
   fonts.fontconfig.confPackages = lib.mkIf config.fonts.fontconfig.enable [
@@ -37,6 +48,11 @@ in
       mimeTypes = [ "text/plain" "inode/directory" ];
     };
   };
+
+  # For programs that look in fixed places and not along PATH, as Unity's
+  # editor does. It tries /usr/bin/code and /bin/code too, which are one file
+  # here, since /bin is a link to usr/bin, and would list Code twice.
+  systemd.tmpfiles.settings.rach2-vscode."/usr/local/bin/code"."L+".argument = "${found}/bin/code";
 
   environment.etc."rach2/vscode-language-pack-ru.vsix".source = pkgs.fetchurl {
     name = "vscode-language-pack-ru-1.148.2026121217.vsix";

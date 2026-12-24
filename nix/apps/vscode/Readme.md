@@ -4,7 +4,7 @@ The module installs Microsoft's Visual Studio Code Stable 1.150.0 for Linux amd6
 
 ## Use
 
-Open Visual Studio Code from Development, or run `code [FILE | FOLDER]`. The browser opens `vscode:` URLs with the installed URL handler. Update the application by updating the system's pin. The editor's user settings and extensions are kept in the account's home directory across system generations.
+Open Visual Studio Code from Development, or run `code [FILE | FOLDER]`. The browser opens `vscode:` URLs with the installed URL handler. Update the application by updating the system's pin. The editor's user settings and extensions are kept in the account's home directory across system generations. `/usr/local/bin/code` starts the same launcher, for programs that look there, as [Unity's editor](../unity/Readme.md#external-script-editors) does.
 
 For Russian menus, run `code --install-extension /etc/rach2/vscode-language-pack-ru.vsix`, select Russian with Configure Display Language and restart Code. Microsoft publishes no Kyrgyz language pack. [Russian Language Pack](https://marketplace.visualstudio.com/items?itemName=MS-CEINTL.vscode-language-pack-ru)
 

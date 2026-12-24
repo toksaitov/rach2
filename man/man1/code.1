@@ -1,4 +1,4 @@
-.Dd December 16, 2026
+.Dd December 24, 2026
 .Dt CODE 1
 .Os
 .Sh NAME
@@ -15,3 +15,8 @@ The editor supports a Git working tree and runs builds in its integrated termina
 It receives
 .Li vscode:
 links from the browser.
+.Pp
+.Pa /usr/local/bin/code
+starts it too, for a program that looks there and not along
+.Ev PATH ,
+as Unity's editor does for its list of external script editors.

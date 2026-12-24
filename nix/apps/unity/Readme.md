@@ -32,6 +32,15 @@ The Editor has the account's `~/.config` and `~/.cache`, where Unity keeps its s
 
 The Editor's text engine reads the system's fonts from `/usr/share/fonts`, which `default.nix` links to them.
 
+### External script editors
+
+Unity's Preferences list VS Code and Rider under External Tools, External Script Editor, each with its version, for every account, and open a script there at its line. Two of Unity's packages in the project make that list, `com.unity.ide.visualstudio` and `com.unity.ide.rider`, and neither looks along `PATH`:
+
+* The first tries `/usr/bin/code`, `/bin/code` and `/usr/local/bin/code`, and then the first word after `Exec=` in the first `applications/code.desktop` of `XDG_DATA_DIRS`, if that word is the path of a file. It follows one link and reads the version from `resources/app/package.json` beside the `bin/` that the link leads into; without that file it lists the editor with no version. [vscode/default.nix](../vscode/default.nix) links `/usr/local/bin/code` to such a `bin/`, and not `/usr/bin/code`, which `/bin/code` names too, since `/bin` is a link to `usr/bin`: the package would list Code twice. The menu entry stays `Exec=code %U`, since an absolute path there would list it once more.
+* The second looks in the account's home, for a `jetbrains-rider.desktop` that Rider writes when it is asked to and for JetBrains Toolbox, and then for Rider's snap at `/snap/rider/current/bin/rider.sh`, the one place that all accounts share. It reads the version from `product-info.json` above `bin/`. Once Rider is chosen it follows every link in the path, wants a program whose name begins with `rider` at the end, and loads Rider's plugin into the editor from `plugins/rider-unity/EditorPlugin` above it. [rider/default.nix](../rider/default.nix) links `/snap/rider/current` to a tree with those files and a `rider.sh` that starts the launcher. No home is written, and an account that has an entry of its own sees Rider twice.
+
+Both paths stay the same from one generation to the next, so the editor that an account has chosen, which Unity keeps by its path, outlives an update. The Hub and the editors it starts run in no sandbox, so they see the paths as they are.
+
 ## Limits
 
 A project made or added in the Hub opens on OpenGL until `vulkan.py` runs again, at the next login or when `unityhub` is started from a terminal.

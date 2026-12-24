@@ -1,5 +1,5 @@
 # Rider with its bundled runtime, and the pinned .NET 11 and 10 SDKs.
-{ pkgs, ... }:
+{ config, pkgs, ... }:
 let
   package = import ../jetbrains/package.nix { inherit pkgs; } {
     name = "rider";
@@ -20,12 +20,33 @@ let
   packs = {
     NetCoreTargetingPackRoot = "${sdk.unwrapped}/share/dotnet/packs";
   };
+
+  # Rider's tree as Unity's package for Rider reads it, around a program that
+  # starts the launcher: the version, and the plugin that the package loads
+  # into Unity's editor. The package resolves every link in the program's path
+  # and wants a name that begins with `rider` at its end, beside those files,
+  # so the program is a file here and no link.
+  found = pkgs.runCommand "rider-snap" { } ''
+    install -Dm755 ${pkgs.writeShellScript "rider.sh" ''
+      exec ${config.rach2.apps.rider.launcher}/bin/rider "$@"
+    ''} "$out/bin/rider.sh"
+    for name in build.txt product-info.json plugins; do
+      test -e "${package}/$name"
+      ln -s "${package}/$name" "$out/$name"
+    done
+    test -d "$out/plugins/rider-unity/EditorPlugin"
+  '';
 in
 {
   nixpkgs.config.allowUnfreePackages = [ "rider" ];
 
   environment.systemPackages = [ sdk ];
   environment.sessionVariables = packs;
+
+  # The one place outside a home where Unity's package looks for Rider, that
+  # of Rider's snap. The others are the account's own: a menu entry that Rider
+  # writes when asked, and JetBrains Toolbox.
+  systemd.tmpfiles.settings.rach2-rider."/snap/rider/current"."L+".argument = "${found}";
 
   rach2.apps.rider = {
     inherit package;
