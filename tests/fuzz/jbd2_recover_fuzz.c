@@ -225,9 +225,11 @@ static uint8_t *build_next(struct build *b, uint32_t type)
 static uint64_t build_target(void)
 {
     uint32_t v = take(2);
+    uint64_t high;
 
     if (v == 0xffff) {
-        return (uint64_t)take(4) << 32 | take(4);
+        high = take(4);
+        return high << 32 | take(4);
     }
     return v & 0x8000 ? v & 0x7fff : v % 64 + 1;
 }
@@ -494,7 +496,8 @@ static void run_map(const struct jbd2_volume *vol)
     ino.arg = NULL;
     ino.map = input_map;
     ino.owned = NULL;
-    ino.size = (uint64_t)take(1) << 32 | take(4);
+    ino.size = (uint64_t)take(1) << 32;
+    ino.size |= take(4);
     ino.mode = 0100000 | take(2);
     ino.links = take(1);
     ino.flags = take(2);
