@@ -23,10 +23,11 @@
  *   e2fsck       which replays a copy of each image that mke2fs and debugfs
  *                made, whole and with each kind of block damaged.
  *
- * With `-r IMAGE` the program is a tool in place of a test: it replays the
- * journal of an ext3 or ext4 image as the kernel would, for the rig that cuts
- * the power under Linux; `usage` has its options. With `-e IMAGE...` it holds
- * its replay of each image against e2fsck's and changes none of them.
+ * With `IMAGE LOG` the program is a tool in place of a test: it replays the
+ * journal of an ext3 or ext4 image as a mount would and logs its writes, for
+ * the rig that cuts the power under Linux, tests/system/ext4/cuts.py. With
+ * `-e IMAGE...` it holds its replay of each image against e2fsck's and changes
+ * none of them.
  *
  * The test includes no hosted header: the kernel headers define the
  * fixed-width types, and the C library calls it makes are declared below.
@@ -53,7 +54,6 @@ extern int open(const char *path, int flags, ...);
 extern int close(int fd);
 extern long pread(int fd, void *buf, unsigned long n, long at);
 extern long pwrite(int fd, const void *buf, unsigned long n, long at);
-extern int fsync(int fd);
 extern unsigned long strtoul(const char *s, char **end, int base);
 extern int strcmp(const char *a, const char *b);
 extern char *strstr(const char *s, const char *needle);
@@ -108,6 +108,17 @@ static void big_put(uint8_t *p, int n, uint64_t v)
         p[n] = (uint8_t)v;
         v >>= 8;
     }
+}
+
+/** The number in the `n` bytes at `p`, the highest first. */
+static uint64_t big(const uint8_t *p, int n)
+{
+    uint64_t v = 0;
+
+    while (n-- > 0) {
+        v = v << 8 | *p++;
+    }
+    return v;
 }
 
 /** The little-endian number of `n` bytes at `p`, as ext4 has its own. */
@@ -1528,7 +1539,8 @@ static void super_rows(void)
 /* ---- a journal made empty, and the choice at a mount ---- */
 
 /** A log that is thrown away: only the superblock is written, whatever the
- * log holds, and no ID it may hold is given out again. */
+ * log holds, and no ID it may hold is given out again; and then the replay of
+ * the empty log, which writes nothing and skips an ID as Linux does. */
 static void wipe_rows(void)
 {
     struct maker *m = &maker;
@@ -1536,6 +1548,7 @@ static void wipe_rows(void)
     struct jbd2_volume vol;
     struct jbd2_log log;
     struct disk d;
+    uint32_t next;
     int kind, rc;
 
     for (kind = 0; kind < 3; kind++) {
@@ -1553,7 +1566,12 @@ static void wipe_rows(void)
               d.events);
         CHECK(out.sequence == 500 + (kind ? 2 + 1 + JOURNAL - 1 : 5 + 1), "wipe %d: ID %u", kind,
               out.sequence);
-        CHECK(maker_reached(m, d.bytes, out.sequence), "wipe %d: the volume", kind);
+        next = out.sequence;
+        CHECK(maker_reached(m, d.bytes, next), "wipe %d: the volume", kind);
+        rc = jbd2_recover(&vol, &log, JBD2_REPLAY, &out);
+        CHECK(rc == 0 && d.events == 2 && out.transactions == 0 && out.sequence == next + 1,
+              "wipe %d: the empty log: %d, %ld events, ID %u after %u", kind, rc, d.events,
+              out.sequence, next);
         jbd2_log_close(&log);
         disk_free(&d);
     }
@@ -1715,17 +1733,18 @@ static int ext_open(struct ext *e, const uint8_t *super, struct jbd2_volume *vol
     return rc;
 }
 
-/** Read the file at `path` whole. */
-static uint8_t *file_read(const char *path, uint64_t *size)
+/** Read the file at `path` whole, to `kept` when that has room for its
+ * `*size` bytes, or to memory of its own. */
+static uint8_t *file_read(const char *path, uint64_t *size, uint8_t *kept)
 {
     void *f = fopen(path, "rb");
     uint8_t *bytes = NULL;
+    uint64_t room = *size;
 
     if (f && fseek(f, 0, 2) == 0) {
         *size = (uint64_t)ftell(f);
-        bytes = malloc(*size);
+        bytes = kept && *size == room ? kept : malloc(*size);
         if (fseek(f, 0, 0) != 0 || fread(bytes, 1, *size, f) != *size) {
-            free(bytes);
             bytes = NULL;
         }
     }
@@ -1739,37 +1758,43 @@ static uint8_t *file_read(const char *path, uint64_t *size)
     return bytes;
 }
 
-/** Write `bytes` to the file at `path`. */
+/** Write `bytes` to the file at `path`, pieces of zeros as holes, since an
+ * image has little else. */
 static void file_write(const char *path, const uint8_t *bytes, uint64_t size)
 {
     void *f = fopen(path, "wb");
+    uint64_t at, n;
+    int ok = f != NULL;
 
-    if (!f || fwrite(bytes, 1, size, f) != size || fclose(f) != 0) {
+    for (at = 0; ok && at < size; at += n) {
+        n = size - at < 4096 ? size - at : 4096;
+        if (at + n < size && bytes[at] == 0 && memcmp(bytes + at, bytes + at + 1, n - 1) == 0) {
+            continue;
+        }
+        ok = fseek(f, (long)at, 0) == 0 && fwrite(bytes + at, 1, n, f) == n;
+    }
+    if (!ok || fclose(f) != 0) {
         printf("  FAIL: %s cannot be written\n", path);
         exit(1);
     }
 }
 
 /* The fields that e2fsck changes in a superblock and a replay leaves alone. A
- * journal's are its own only after a replay that failed: e2fsck then gives the
- * journal up and has the whole volume checked. */
+ * journal's are its own only after a replay that failed, when e2fsck gives the
+ * journal up and has the whole volume checked, and of an empty log, whose ID
+ * to skip it writes. */
 static struct field {
     const char *name;
     int journal;
     uint32_t at, bytes;
     int seen;
 } fields[] = {
-    {"s_mtime", 0, 44, 4, 0},
-    {"s_wtime", 0, 48, 4, 0},
-    {"s_mnt_count", 0, 52, 2, 0},
-    {"s_state", 0, 58, 2, 0},
-    {"needs_recovery", 0, 96, 4, 0},
-    {"s_kbytes_written", 0, 376, 8, 0},
-    {"s_checksum", 0, 1020, 4, 0},
-    {"s_sequence", 1, 24, 4, 0},
-    {"s_start", 1, 28, 4, 0},
-    {"s_errno", 1, 32, 4, 0},
-    {"the journal's s_checksum", 1, 252, 4, 0},
+    {"s_mtime", 0, 44, 4, 0},           {"s_wtime", 0, 48, 4, 0},
+    {"s_mnt_count", 0, 52, 2, 0},       {"s_state", 0, 58, 2, 0},
+    {"needs_recovery", 0, 96, 4, 0},    {"orphan_present", 0, 102, 1, 0},
+    {"s_kbytes_written", 0, 376, 8, 0}, {"s_checksum", 0, 1020, 4, 0},
+    {"s_sequence", 1, 24, 4, 0},        {"s_start", 1, 28, 4, 0},
+    {"s_errno", 1, 32, 4, 0},           {"the journal's s_checksum", 1, 252, 4, 0},
 };
 
 /** Whether byte `at` of a superblock, the journal's when `journal`, is one
@@ -1790,9 +1815,9 @@ static int field_may_differ(int journal, uint64_t at)
 
 /** Compare `ours` with `theirs`, `size` bytes each: the count of the bytes
  * that differ and may not, the first of them in `*first`. `journal` is the
- * byte of the journal's superblock and `failed` says the replay did. */
+ * byte of the journal's superblock, whose fields may differ when `loose`. */
 static long volumes_differ(const uint8_t *ours, const uint8_t *theirs, uint64_t size,
-                           uint64_t journal, int failed, uint64_t *first)
+                           uint64_t journal, int loose, uint64_t *first)
 {
     uint64_t at, i;
     long count = 0;
@@ -1803,7 +1828,7 @@ static long volumes_differ(const uint8_t *ours, const uint8_t *theirs, uint64_t 
         }
         for (i = at; i < at + 1024; i++) {
             if (ours[i] == theirs[i] || (at == 1024 && field_may_differ(0, i - at)) ||
-                (at == journal && failed && field_may_differ(1, i - at))) {
+                (at == journal && loose && field_may_differ(1, i - at))) {
                 continue;
             }
             if (count++ == 0) {
@@ -1815,22 +1840,32 @@ static long volumes_differ(const uint8_t *ours, const uint8_t *theirs, uint64_t 
 }
 
 /** Replay a copy of `image` here and one by e2fsck, and compare them. Returns
- * what the replay here did. */
+ * what the replay here did. Hundreds of images of one size come one after
+ * another, so the memory of the last is kept. */
 static int judge(const char *what, const uint8_t *image, uint64_t bytes, struct jbd2_recovery *out)
 {
+    static struct disk d;
+    static uint8_t *theirs;
+    static uint64_t room;
     const char *path = fix_path("e2fsck.img");
     const char *argv[] = {host_tool_path("e2fsck"), "-y", "-E", "journal_only", path, NULL};
     struct jbd2_volume vol;
     struct jbd2_log log;
-    struct disk d;
     struct ext e;
     const char *why;
-    uint8_t *theirs;
-    uint64_t journal = 0, size, first = 0;
+    uint64_t journal = 0, size = bytes, first = 0;
     long differ;
-    int rc;
+    int rc, empty;
 
-    disk_make(&d, bytes >> 10, 1024);
+    if (room != bytes) {
+        disk_free(&d);
+        free(theirs);
+        disk_make(&d, bytes >> 10, 1024);
+        theirs = malloc(bytes);
+        room = bytes;
+    }
+    d.size = 1024;
+    d.blocks = bytes >> 10;
     disk_load(&d, image);
     vol = disk_volume(&d);
     /* The disk's blocks become the volume's once the superblock is read. */
@@ -1839,7 +1874,6 @@ static int judge(const char *what, const uint8_t *image, uint64_t bytes, struct 
     rc = ext_open(&e, image + 1024, &vol, &log, &why);
     CHECK(rc == 0, "%s: the journal does not open: %d %s", what, rc, why);
     if (rc != 0) {
-        disk_free(&d);
         return rc;
     }
     (void)jbd2_log_block(&log, 0, &journal);
@@ -1847,14 +1881,18 @@ static int judge(const char *what, const uint8_t *image, uint64_t bytes, struct 
     jbd2_log_close(&log);
     file_write(path, image, bytes);
     (void)host_command(argv, fix_path("e2fsck.out"), fix_path("e2fsck.err"), NULL, 0);
-    theirs = file_read(path, &size);
-    CHECK(size == bytes, "%s: e2fsck changed the image's length", what);
-    differ = volumes_differ(d.bytes, theirs, bytes, journal * d.size, rc != 0, &first);
+    if (file_read(path, &size, theirs) != theirs) {
+        CHECK(0, "%s: e2fsck changed the image's length", what);
+        return rc;
+    }
+    journal *= d.size;
+    empty = rc == 0 && little(image + journal + JBD2_S_START, 4) == 0;
+    CHECK(!empty || big(theirs + journal + JBD2_S_SEQUENCE, 4) == out->sequence,
+          "%s: an empty log's next ID is %u", what, out->sequence);
+    differ = volumes_differ(d.bytes, theirs, bytes, journal, rc != 0 || empty, &first);
     CHECK(differ == 0,
           "%s: %ld bytes differ from e2fsck's, the first at block %llu byte %llu; %d %s", what,
           differ, first / d.size, first % d.size, rc, out->why ? out->why : "");
-    free(theirs);
-    disk_free(&d);
     return rc;
 }
 
@@ -1950,7 +1988,7 @@ static uint8_t *image_make(int i, uint64_t *bytes)
           "%s: mke2fs", images[i].name);
     CHECK(host_command(debugfs, fix_path("debugfs.out"), fix_path("debugfs.err"), NULL, 0) == 0,
           "%s: debugfs", images[i].name);
-    image = file_read(path, bytes);
+    image = file_read(path, bytes, NULL);
     return image;
 }
 
@@ -2038,12 +2076,40 @@ static void image_rows(void)
 
 /* ---- the program as a tool ---- */
 
-/* The image a tool replays in its place, and the writes it may still make. */
+#define LOG_SECTOR 512u
+#define LOG_MAGIC  0x6a736677736872ull /* of Linux's dm-log-writes */
+#define LOG_FLUSH  1
+
+/* The image a tool replays in its place, and the log of what it wrote. */
 struct tool {
     int fd;
     uint32_t size;
-    long left;
+    void *log;
+    uint64_t entries;
 };
+
+/** Store `v` in the `n` bytes at `p`, the lowest first. */
+static void little_put(uint8_t *p, int n, uint64_t v)
+{
+    for (; n-- > 0; v >>= 8) {
+        *p++ = (uint8_t)v;
+    }
+}
+
+/** Log an entry of `bytes` bytes written at `at`, or a flush. */
+static int tool_log(struct tool *t, uint64_t at, const uint8_t *from, uint32_t bytes)
+{
+    uint8_t head[LOG_SECTOR] = {0};
+
+    little_put(head, 8, at / LOG_SECTOR);
+    little_put(head + 8, 8, bytes / LOG_SECTOR);
+    little_put(head + 16, 8, bytes ? 0 : LOG_FLUSH);
+    t->entries++;
+    return fwrite(head, 1, sizeof head, t->log) == sizeof head &&
+                   fwrite(from, 1, bytes, t->log) == bytes
+               ? 0
+               : -EIO;
+}
 
 /** Read blocks of the image. */
 static int tool_read(void *arg, uint64_t blk, uint32_t count, uint8_t *to)
@@ -2054,42 +2120,59 @@ static int tool_read(void *arg, uint64_t blk, uint32_t count, uint8_t *to)
     return pread(t->fd, to, bytes, (long)(blk * t->size)) == (long)bytes ? 0 : -EIO;
 }
 
-/** Write one, while any may be written. */
+/** Write one. */
 static int tool_write(void *arg, uint64_t blk, const uint8_t *from)
 {
     struct tool *t = arg;
 
-    if (t->left == 0) {
-        return -EIO;
-    }
-    t->left -= t->left > 0;
-    return pwrite(t->fd, from, t->size, (long)(blk * t->size)) == (long)t->size ? 0 : -EIO;
+    return pwrite(t->fd, from, t->size, (long)(blk * t->size)) == (long)t->size
+               ? tool_log(t, blk * t->size, from, t->size)
+               : -EIO;
 }
 
-/** Flush the image. */
+/** Log a flush, which the image itself needs none of. */
 static int tool_flush(void *arg)
 {
-    const struct tool *t = arg;
-
-    return fsync(t->fd) == 0 ? 0 : -EIO;
+    return tool_log(arg, 0, NULL, 0);
 }
 
-/** Replay the journal of the image at `path` in its place, `writes` blocks at
- * most when it is not negative: 0, or 1 with the reason printed. */
-static int tool_replay(const char *path, long writes)
+/** What a mount does after the replay: read the superblock anew, since the
+ * log may have held it, and take needs_recovery from it. */
+static int tool_unmark(struct tool *t)
+{
+    uint64_t blk = 1024 / t->size;
+    uint8_t *block = malloc(t->size), *super = block + 1024 % t->size;
+    int rc = tool_read(t, blk, 1, block);
+
+    if (rc == 0) {
+        little_put(super + 96, 4, little(super + 96, 4) & ~4ull);
+        if (little(super + 100, 4) & 0x400) {
+            little_put(super + 1020, 4, slow_crc32c(~0u, super, 1020));
+        }
+        rc = tool_write(t, blk, block);
+    }
+    free(block);
+    return rc ? rc : tool_flush(t);
+}
+
+/** Do with the journal of the image at `path`, in its place, what a mount
+ * does, and write to the file `log` each write and flush, as dm-log-writes
+ * and QEMU's blklogwrites do: 0, or 1 with the reason printed. */
+static int tool_replay(const char *path, const char *log_path)
 {
     struct jbd2_recovery out = {0};
     struct jbd2_volume vol;
     struct jbd2_log log;
-    struct tool t;
+    struct tool t = {0};
     struct ext e;
-    uint8_t super[1024];
-    const char *why = "a file that cannot be read";
-    int rc = -EIO;
+    uint8_t super[1024], head[LOG_SECTOR] = {0};
+    const char *why = "a file that cannot be read or written";
+    int rc = -EIO, how;
 
     t.fd = open(path, 2);
-    t.left = writes;
-    if (t.fd >= 0 && pread(t.fd, super, sizeof super, 1024) == (long)sizeof super) {
+    t.log = fopen(log_path, "wb");
+    if (t.fd >= 0 && t.log && fwrite(head, 1, sizeof head, t.log) == sizeof head &&
+        pread(t.fd, super, sizeof super, 1024) == (long)sizeof super) {
         t.size = 1024u << (little(super + 24, 4) & 15);
         vol.arg = &t;
         vol.read = tool_read;
@@ -2098,10 +2181,24 @@ static int tool_replay(const char *path, long writes)
         vol.pages = 65536;
         rc = ext_open(&e, super, &vol, &log, &why);
         if (rc == 0) {
-            rc = jbd2_recover(&vol, &log, JBD2_REPLAY, &out);
+            how = jbd2_mount_choice((little(super + 96, 4) & 4) != 0, 0, 0, 0);
+            rc = how == JBD2_LEAVE ? 0 : jbd2_recover(&vol, &log, how, &out);
             why = out.why;
+            if (rc == 0 && how == JBD2_REPLAY) {
+                rc = tool_unmark(&t);
+            }
             jbd2_log_close(&log);
         }
+        little_put(head, 8, LOG_MAGIC);
+        little_put(head + 8, 8, 1);
+        little_put(head + 16, 8, t.entries);
+        little_put(head + 24, 4, LOG_SECTOR);
+        if (fseek(t.log, 0, 0) != 0 || fwrite(head, 1, sizeof head, t.log) != sizeof head) {
+            rc = -EIO;
+        }
+    }
+    if (t.log && fclose(t.log) != 0) {
+        rc = -EIO;
     }
     if (t.fd >= 0) {
         close(t.fd);
@@ -2116,11 +2213,11 @@ static int tool_replay(const char *path, long writes)
 static int usage(void)
 {
     printf("usage: jbd2_recover_hosttest [--GROUP-only]\n"
-           "       jbd2_recover_hosttest -r IMAGE [WRITES]\n"
+           "       jbd2_recover_hosttest IMAGE LOG\n"
            "       jbd2_recover_hosttest -e IMAGE...\n"
-           "-r replays the journal in the image's place, and stops with an error before\n"
-           "the write after WRITES; needs_recovery stays as it is. -e holds the replay of\n"
-           "each image against e2fsck's and changes neither.\n");
+           "The second replays the journal in the image's place, as a mount does, and\n"
+           "writes each write and flush to LOG in the format of dm-log-writes. The third\n"
+           "holds the replay of each image against e2fsck's and changes neither.\n");
     return 2;
 }
 
@@ -2133,7 +2230,7 @@ static int tool_judge(int count, char **paths)
     int i, rc;
 
     for (i = 0; i < count; i++) {
-        image = file_read(paths[i], &bytes);
+        image = file_read(paths[i], &bytes, NULL);
         rc = judge(paths[i], image, bytes, &out);
         printf("judge: %s: %d: %s: %u transactions, %u blocks written, %u revoked\n", paths[i], rc,
                out.why ? out.why : "ok", out.transactions, out.written, out.revoked);
@@ -2163,11 +2260,11 @@ int main(int argc, char **argv)
     int i, ran = 0;
 
     if (argc > 1) {
-        if (strcmp(argv[1], "-r") == 0 && (argc == 3 || argc == 4)) {
-            return tool_replay(argv[2], argc == 4 ? (long)strtoul(argv[3], NULL, 10) : -1);
-        }
         if (strcmp(argv[1], "-e") == 0 && argc > 2) {
             return tool_judge(argc - 2, argv + 2);
+        }
+        if (argv[1][0] != '-' && argc == 3) {
+            return tool_replay(argv[1], argv[2]);
         }
     }
     sums_fill();

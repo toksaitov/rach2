@@ -27,6 +27,8 @@ A copy whose first word is the journal's magic would be taken for a record. It h
 
 Then come a flush, the superblock with an empty log, and a flush. The first flush keeps the superblock from reaching the disk before a block it says is in place. A replay cut at any write is therefore made again from the start, and ends in the same volume.
 
+The next transaction gets an ID that no block of the log can hold: one past the first that was not whole, and past the one in the superblock when the log is empty. A commit block that an interrupted transaction left can then never end a new one.
+
 No pass reads more blocks than the log has, whatever the records say, and the sort takes no longer for an order chosen to slow it.
 
 ### A wrong checksum
@@ -63,4 +65,4 @@ The tables are pages of 4 KiB under two levels of pages of pointers, since a ker
 
 ## Tests
 
-`tests/host/jbd2_recover_hosttest.c` holds the replay against a model, against a disk that loses power or fails, and against `e2fsck`, and is a tool for images of others; `tests/fuzz/jbd2_recover_fuzz.c` gives it logs made to hurt. [The host tests' Readme](../../../tests/host/Readme.md) and [the fuzzers'](../../../tests/fuzz/Readme.md) say what each covers.
+`tests/host/jbd2_recover_hosttest.c` holds the replay against a model, against a disk that loses power or fails, and against `e2fsck`, and is the replay program that `tests/system/ext4/cuts.py` holds against `e2fsprogs` and Linux on volumes whose power was cut under Linux; `tests/fuzz/jbd2_recover_fuzz.c` gives it logs made to hurt. [The host tests' Readme](../../../tests/host/Readme.md) and [the fuzzers'](../../../tests/fuzz/Readme.md) say what each covers.
