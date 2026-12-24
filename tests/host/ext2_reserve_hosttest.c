@@ -40,6 +40,7 @@ static unsigned int row_xchg(volatile unsigned int *p, unsigned int value);
 #include "fs/ext2_check.c"
 #include "fs/ext2_dir.c"
 #include "fs/ext2_file.c"
+#include "fs/ext2_fresh.c"
 #include "fs/ext2_admit.c"
 #define arch_atomic_xchg row_xchg
 #include "fs/ext2_inode.c"

@@ -484,11 +484,13 @@ static int admit_rename_flags(struct vfs_mount *mnt, void *olddir, const char *o
     return rc;
 }
 
-/** The `link` of `vfs_ops`: `ext2_link`, admitted (`names_begin`). */
+/** The `link` of `vfs_ops`: `ext2_link`, admitted (`names_begin`), after the
+ * file's fresh blocks, so that no commit has the name without its data. */
 static int admit_link(struct vfs_mount *mnt, void *dir, const char *name, void *node)
 {
     int tries = 0, rc;
 
+    ext2_fresh_place(ext2_em_of(mnt), node);
     names_begin(ext2_em_of(mnt));
     do {
         rc = ext2_link(mnt, dir, name, node);
@@ -566,7 +568,8 @@ static uint64_t admit_data_at(struct vfs_mount *mnt, void *handle, uint64_t offs
  * `ext2_map_find`, admitted, with the block size, for swapon(2). An unwritten
  * block is one too, since swap reads what it wrote there and nothing else, so
  * that a file made by fallocate(2) serves, as Linux's
- * `iomap_swapfile_activate` has it. */
+ * `iomap_swapfile_activate` has it. The file's fresh blocks are told to the
+ * volume first, since no store of it comes after the swap has them. */
 static int admit_bmap(struct vfs_mount *mnt, void *node, uint32_t index, uint64_t *block,
                       uint32_t *size)
 {
@@ -575,7 +578,8 @@ static int admit_bmap(struct vfs_mount *mnt, void *node, uint32_t index, uint64_
     int rc;
 
     ext2_em_enter_node(em, node);
-    rc = ext2_map_find(em, node, index, 1, &run);
+    rc = ext2_writes(em) ? ext2_fresh_end(em, node) : 0;
+    rc = rc == 0 ? ext2_map_find(em, node, index, 1, &run) : rc;
     *block = rc == 0 ? run.phys : 0;
     ext2_em_finish_node(em, node);
     *size = em->block_size;

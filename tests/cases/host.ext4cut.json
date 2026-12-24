@@ -600,7 +600,7 @@
     {
       "case_id": "host.ext4cut.ext2-turns",
       "behavior": "Linux and Rach2 write one ext2 volume in turn, five times each: files, a directory of many names, symbolic links and attributes, each turn changing what the one before made",
-      "units": ["ext2", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_dir.c", "tests/system/ext4/check.py", "tests/system/ext4/volume.py", "tests/system/ext4/forced.c"],
+      "units": ["ext2", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_fresh.c", "rach2/sys/fs/ext2_dir.c", "tests/system/ext4/check.py", "tests/system/ext4/volume.py", "tests/system/ext4/forced.c"],
       "domain": "host",
       "architectures": ["x86_64"],
       "workload": {"arguments": ["ext4cut", "ext2-turns"], "inputs": {}, "repetitions": 1, "seed": 6988},
@@ -629,7 +629,7 @@
     {
       "case_id": "host.ext4cut.ext3-turns",
       "behavior": "Linux and Rach2 write one ext3 volume in turn, five times each: files, a directory of many names, symbolic links and attributes, each turn changing what the one before made",
-      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_dir.c", "rach2/sys/fs/ext2_xattr_ops.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "tests/system/ext4/check.py", "tests/system/ext4/volume.py", "tests/system/ext4/forced.c"],
+      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_fresh.c", "rach2/sys/fs/ext2_dir.c", "rach2/sys/fs/ext2_xattr_ops.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "tests/system/ext4/check.py", "tests/system/ext4/volume.py", "tests/system/ext4/forced.c"],
       "domain": "host",
       "architectures": ["x86_64"],
       "workload": {"arguments": ["ext4cut", "ext3-turns"], "inputs": {}, "repetitions": 1, "seed": 6988},
@@ -685,7 +685,7 @@
     {
       "case_id": "host.ext4cut.rach2-ext3-tree",
       "behavior": "a thousand directories with a small file each are made and removed, some of them synced, on ext3 written by Rach2",
-      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext2cut/load.c"],
+      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_fresh.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext2cut/load.c"],
       "domain": "host",
       "architectures": ["x86_64"],
       "workload": {"arguments": ["ext4cut", "rach2-ext3-tree"], "inputs": {}, "repetitions": 1, "seed": 6988},
@@ -714,7 +714,7 @@
     {
       "case_id": "host.ext4cut.rach2-ext3-moves",
       "behavior": "synced files are moved by rename and by link into directories made a moment before, on ext3 written by Rach2",
-      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext2cut/load.c"],
+      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_fresh.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext2cut/load.c"],
       "domain": "host",
       "architectures": ["x86_64"],
       "workload": {"arguments": ["ext4cut", "rach2-ext3-moves"], "inputs": {}, "repetitions": 1, "seed": 6988},
@@ -743,7 +743,7 @@
     {
       "case_id": "host.ext4cut.rach2-ext3-places",
       "behavior": "six hundred synced files are renamed into forty directories, on ext3 written by Rach2",
-      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext2cut/load.c"],
+      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_fresh.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext2cut/load.c"],
       "domain": "host",
       "architectures": ["x86_64"],
       "workload": {"arguments": ["ext4cut", "rach2-ext3-places"], "inputs": {}, "repetitions": 1, "seed": 6988},
@@ -772,7 +772,7 @@
     {
       "case_id": "host.ext4cut.rach2-ext3-closed",
       "behavior": "files are written and closed with no sync, then opened again and synced alone, on ext3 written by Rach2",
-      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext2cut/load.c"],
+      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_fresh.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext2cut/load.c"],
       "domain": "host",
       "architectures": ["x86_64"],
       "workload": {"arguments": ["ext4cut", "rach2-ext3-closed"], "inputs": {}, "repetitions": 1, "seed": 6988},
@@ -801,7 +801,7 @@
     {
       "case_id": "host.ext4cut.rach2-ext3-runtime",
       "behavior": "synced files are linked into a new copy of a runtime, whose names are then removed or renamed beside another process's syncs, on ext3 written by Rach2",
-      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext2cut/load.c"],
+      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_fresh.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext2cut/load.c"],
       "domain": "host",
       "architectures": ["x86_64"],
       "workload": {"arguments": ["ext4cut", "rach2-ext3-runtime"], "inputs": {}, "repetitions": 1, "seed": 6988},
@@ -830,7 +830,7 @@
     {
       "case_id": "host.ext4cut.rach2-ext3-again",
       "behavior": "names of synced files and of directories are removed and given again, on ext3 written by Rach2",
-      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext2cut/load.c"],
+      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_fresh.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext2cut/load.c"],
       "domain": "host",
       "architectures": ["x86_64"],
       "workload": {"arguments": ["ext4cut", "rach2-ext3-again"], "inputs": {}, "repetitions": 1, "seed": 6988},
@@ -859,7 +859,7 @@
     {
       "case_id": "host.ext4cut.rach2-ext3-saves",
       "behavior": "synced files are saved three times each by a new file renamed over them, on ext3 written by Rach2",
-      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext2cut/load.c"],
+      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_fresh.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext2cut/load.c"],
       "domain": "host",
       "architectures": ["x86_64"],
       "workload": {"arguments": ["ext4cut", "rach2-ext3-saves"], "inputs": {}, "repetitions": 1, "seed": 6988},
@@ -888,7 +888,7 @@
     {
       "case_id": "host.ext4cut.rach2-ext3-ops",
       "behavior": "four processes do every operation that changes a file, a name or an attribute, on ext3 written by Rach2",
-      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_xattr_ops.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext2cut/ops.c"],
+      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_fresh.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_xattr_ops.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext2cut/ops.c"],
       "domain": "host",
       "architectures": ["x86_64"],
       "workload": {"arguments": ["ext4cut", "rach2-ext3-ops"], "inputs": {}, "repetitions": 1, "seed": 6988},
@@ -917,7 +917,7 @@
     {
       "case_id": "host.ext4cut.rach2-ext3-commits",
       "behavior": "the host's git, which syncs nothing, makes twelve commits, each followed by nothing, another program's fdatasync, a sync or the write-back, on ext3 written by Rach2",
-      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext2cut/load.c"],
+      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_fresh.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext2cut/load.c"],
       "domain": "host",
       "architectures": ["x86_64"],
       "workload": {"arguments": ["ext4cut", "rach2-ext3-commits"], "inputs": {}, "repetitions": 1, "seed": 6988},
@@ -946,7 +946,7 @@
     {
       "case_id": "host.ext4cut.rach2-ext3-packs",
       "behavior": "the same commits are made on a branch that git gc or git pack-refs has packed, so that each makes the branch's name anew, on ext3 written by Rach2",
-      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext2cut/load.c"],
+      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_fresh.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext2cut/load.c"],
       "domain": "host",
       "architectures": ["x86_64"],
       "workload": {"arguments": ["ext4cut", "rach2-ext3-packs"], "inputs": {}, "repetitions": 1, "seed": 6988},
@@ -975,7 +975,7 @@
     {
       "case_id": "host.ext4cut.rach2-ext3-revoke",
       "behavior": "a block of each kind of metadata, a directory's, a map's, an attribute's and a long link's, is written by one transaction, freed by the next, given to a file that is synced, and made metadata again, on ext3 written by Rach2",
-      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_xattr_ops.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_revoke.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext4/forced.c"],
+      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_fresh.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_xattr_ops.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_revoke.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext4/forced.c"],
       "domain": "host",
       "architectures": ["x86_64"],
       "workload": {"arguments": ["ext4cut", "rach2-ext3-revoke"], "inputs": {}, "repetitions": 1, "seed": 6988},
@@ -1004,7 +1004,7 @@
     {
       "case_id": "host.ext4cut.rach2-ext3-full",
       "behavior": "three hundred small syncs and thirteen transactions near the largest fill the journal, which goes round, on ext3 written by Rach2",
-      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext4/forced.c"],
+      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_fresh.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext4/forced.c"],
       "domain": "host",
       "architectures": ["x86_64"],
       "workload": {"arguments": ["ext4cut", "rach2-ext3-full"], "inputs": {}, "repetitions": 1, "seed": 6988},
@@ -1033,7 +1033,7 @@
     {
       "case_id": "host.ext4cut.rach2-ext3-largest",
       "behavior": "a thousand directories are changed three times with no sync, so that the journal ends each transaction at its largest, on ext3 written by Rach2",
-      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext4/forced.c"],
+      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_fresh.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext4/forced.c"],
       "domain": "host",
       "architectures": ["x86_64"],
       "workload": {"arguments": ["ext4cut", "rach2-ext3-largest"], "inputs": {}, "repetitions": 1, "seed": 6988},
@@ -1062,7 +1062,7 @@
     {
       "case_id": "host.ext4cut.rach2-ext3-held",
       "behavior": "files, directories and files without a name are removed while open, synced, written on and closed, on ext3 written by Rach2",
-      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext4/forced.c"],
+      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_fresh.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext4/forced.c"],
       "domain": "host",
       "architectures": ["x86_64"],
       "workload": {"arguments": ["ext4cut", "rach2-ext3-held"], "inputs": {}, "repetitions": 1, "seed": 6988},
@@ -1091,7 +1091,7 @@
     {
       "case_id": "host.ext4cut.rach2-ext3-half",
       "behavior": "a file of thousands of extents or pointer blocks is cut to a half and to nothing beside a process that syncs, on ext3 written by Rach2",
-      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext4/forced.c"],
+      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_fresh.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext4/forced.c"],
       "domain": "host",
       "architectures": ["x86_64"],
       "workload": {"arguments": ["ext4cut", "rach2-ext3-half"], "inputs": {}, "repetitions": 1, "seed": 6988},
@@ -1120,7 +1120,7 @@
     {
       "case_id": "host.ext4cut.rach2-ext3-beside",
       "behavior": "small files are synced while another process copies 16 MiB, on ext3 written by Rach2",
-      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext4/forced.c"],
+      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_fresh.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext4/forced.c"],
       "domain": "host",
       "architectures": ["x86_64"],
       "workload": {"arguments": ["ext4cut", "rach2-ext3-beside"], "inputs": {}, "repetitions": 1, "seed": 6988},
@@ -1149,7 +1149,7 @@
     {
       "case_id": "host.ext4cut.rach2-ext3-tail",
       "behavior": "on a disk full of old bytes, files are cut inside a block and made longer again beside a commit, on ext3 written by Rach2",
-      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext4/forced.c"],
+      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_fresh.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext4/forced.c"],
       "domain": "host",
       "architectures": ["x86_64"],
       "workload": {"arguments": ["ext4cut", "rach2-ext3-tail"], "inputs": {}, "repetitions": 1, "seed": 6988},
@@ -1178,7 +1178,7 @@
     {
       "case_id": "host.ext4cut.rach2-ext3-rest",
       "behavior": "on a disk full of old bytes, a part of a reserved block is written, on ext3 written by Rach2",
-      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext4/forced.c"],
+      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_fresh.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext4/forced.c"],
       "domain": "host",
       "architectures": ["x86_64"],
       "workload": {"arguments": ["ext4cut", "rach2-ext3-rest"], "inputs": {}, "repetitions": 1, "seed": 6988},
@@ -1207,7 +1207,7 @@
     {
       "case_id": "host.ext4cut.rach2-ext3-marks",
       "behavior": "the volume is mounted, given a first commit, remounted read-only and writable, and unmounted, five times, on ext3 written by Rach2",
-      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext4/forced.c"],
+      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_fresh.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext4/forced.c"],
       "domain": "host",
       "architectures": ["x86_64"],
       "workload": {"arguments": ["ext4cut", "rach2-ext3-marks"], "inputs": {}, "repetitions": 1, "seed": 6988},
@@ -1236,7 +1236,7 @@
     {
       "case_id": "host.ext4cut.rach2-ext3-calls",
       "behavior": "one process makes five hundred calls that change names, lengths and modes, with a sync now and then, on ext3 written by Rach2",
-      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext4/forced.c"],
+      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_fresh.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext4/forced.c"],
       "domain": "host",
       "architectures": ["x86_64"],
       "workload": {"arguments": ["ext4cut", "rach2-ext3-calls"], "inputs": {}, "repetitions": 1, "seed": 6988},
@@ -1265,7 +1265,7 @@
     {
       "case_id": "host.ext4cut.rach2-ext3-locks",
       "behavior": "a file's or directory's lock is wanted inside a transaction, in each of the 14 ways a call enters the driver and for an exchange, an attribute, a last close and a sync, beside a process that holds it and one that has the journal commit, on ext3 written by Rach2",
-      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext4/forced.c"],
+      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_fresh.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext4/forced.c"],
       "domain": "host",
       "architectures": ["x86_64"],
       "workload": {"arguments": ["ext4cut", "rach2-ext3-locks"], "inputs": {}, "repetitions": 1, "seed": 6988},
@@ -1294,7 +1294,7 @@
     {
       "case_id": "host.ext4cut.rach2-ext3-last",
       "behavior": "six files are saved again and again, each by a new file renamed over it, and the last alone is synced, with a synced file of up to 5 MiB removed behind each round, on ext3 written by Rach2",
-      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext4/saves.c"],
+      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_fresh.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext4/saves.c"],
       "domain": "host",
       "architectures": ["x86_64"],
       "workload": {"arguments": ["ext4cut", "rach2-ext3-last"], "inputs": {}, "repetitions": 1, "seed": 6988},
@@ -1323,7 +1323,7 @@
     {
       "case_id": "host.ext4cut.rach2-ext3-upon",
       "behavior": "a volume with a journal lies in a file of another one, both are written at once, and a process leaves 1 of the machine's 96 MiB available, on ext3 written by Rach2",
-      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext4/saves.c"],
+      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_fresh.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext4/saves.c"],
       "domain": "host",
       "architectures": ["x86_64"],
       "workload": {"arguments": ["ext4cut", "rach2-ext3-upon"], "inputs": {}, "repetitions": 1, "seed": 6988},
@@ -1352,7 +1352,7 @@
     {
       "case_id": "host.ext4cut.rach2-ext3-ops-pressure",
       "behavior": "four processes do every operation that changes a file, a name or an attribute, while another leaves 1 of the machine's 96 MiB available and the flusher writes back what has been dirty for 50 ms, on ext3 written by Rach2",
-      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_xattr_ops.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext2cut/ops.c", "tests/system/ext2cut/maps.c"],
+      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_fresh.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_xattr_ops.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext2cut/ops.c", "tests/system/ext2cut/maps.c"],
       "domain": "host",
       "architectures": ["x86_64"],
       "workload": {"arguments": ["ext4cut", "rach2-ext3-ops-pressure"], "inputs": {}, "repetitions": 1, "seed": 6988},
@@ -1381,7 +1381,7 @@
     {
       "case_id": "host.ext4cut.rach2-ext3-mounts",
       "behavior": "a volume that was cut is mounted, unmounted and mounted again read-only, with each request of each of them failed once by the disk, on ext3 written by Rach2",
-      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext4/broken.c", "tests/system/ext4/disk.py"],
+      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_fresh.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext4/broken.c", "tests/system/ext4/disk.py"],
       "domain": "host",
       "architectures": ["x86_64"],
       "workload": {"arguments": ["ext4cut", "rach2-ext3-mounts"], "inputs": {}, "repetitions": 1, "seed": 6988},
@@ -1410,7 +1410,7 @@
     {
       "case_id": "host.ext4cut.rach2-ext3-fails",
       "behavior": "the disk fails one request under a writer: one of the journal's log, its superblock, a file's data, a block in its place or a flush, or every request from one on, on ext3 written by Rach2",
-      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext4/broken.c", "tests/system/ext4/disk.py"],
+      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_fresh.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext4/broken.c", "tests/system/ext4/disk.py"],
       "domain": "host",
       "architectures": ["x86_64"],
       "workload": {"arguments": ["ext4cut", "rach2-ext3-fails"], "inputs": {}, "repetitions": 1, "seed": 6988},

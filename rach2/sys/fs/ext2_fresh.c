@@ -1,0 +1,537 @@
+/*
+ * ext2_fresh.c: the fresh blocks of a file on ext4, which a write took and
+ * whose data may not be on the disk yet, so that no commit waits for it.
+ */
+
+#include "ext2_internal.h"
+#include "jbd2.h"
+
+/*
+ * A write to a file with an extent tree takes its blocks as unwritten ones, in
+ * its own handle, and puts its data into the cache. Until the data is on the
+ * disk the volume says that the blocks read as zeros and that the file has its
+ * older size, both true after a stop. So the handle's commit need not wait for
+ * the data, and an `fsync` does not wait for what another program copies.
+ * Linux's ext4 orders its writes the same way (`ext4_should_dioread_nolock`).
+ *
+ * In memory the file is whole at once: its fresh blocks are kept here, and
+ * whoever looks one up finds a written block (`ext2_fresh_see`). They are told
+ * to the volume in one of two ways:
+ *
+ *   ext2_fresh_end   all of them, in handles that name the data to the commit,
+ *                    as a write to a file with pointers does: at a close, a
+ *                    rename, a link, a cut, a sync and an fsync
+ *   ext2_fresh_turn  those of a file still being written, once the flusher has
+ *                    written their data, which no commit then waits for
+ *
+ * They are told from the first on, and the size on the volume goes up with
+ * them, so that no written block stands behind it and a stop between two
+ * commits leaves the file shorter and not with zeros for its data.
+ *
+ * No block has to be had for this. An extent with a fresh block has no others
+ * (`fresh_fits`), so the whole of it is marked written where it stands. Only
+ * the second way may mark a part of one, which can split a node of the tree,
+ * and on a full volume it falls back on the first.
+ */
+
+/** Give `n`, whose lock the caller holds, a note of fresh blocks, with none in
+ * it: 1, or 0 with no memory. */
+static int fresh_open(struct ext2_mount *em, struct ext2_node *n)
+{
+    struct ext2_fresh *f = kzalloc(sizeof(*f));
+    uint32_t flags;
+
+    if (!f) {
+        return 0;
+    }
+    f->node = n;
+    f->size = n->size;
+    flags = spin_lock_irqsave(&em->fresh_lock);
+    f->serial = ++em->fresh_serial;
+    f->turn = em->fresh_turn;
+    f->next = em->fresh;
+    f->link = &em->fresh;
+    if (f->next) {
+        f->next->link = &f->next;
+    }
+    em->fresh = f;
+    n->fresh = f;
+    spin_unlock_irqrestore(&em->fresh_lock, flags);
+    return 1;
+}
+
+/** Forget the fresh blocks of `n`: they are told to the volume, or the file is
+ * gone. The caller holds `n`'s lock or its last hold. */
+void ext2_fresh_drop(struct ext2_mount *em, struct ext2_node *n)
+{
+    struct ext2_fresh *f = n->fresh;
+    uint32_t flags;
+
+    if (!f) {
+        return;
+    }
+    flags = spin_lock_irqsave(&em->fresh_lock);
+    *f->link = f->next;
+    if (f->next) {
+        f->next->link = f->link;
+    }
+    n->fresh = 0;
+    spin_unlock_irqrestore(&em->fresh_lock, flags);
+    kfree(f);
+}
+
+/** The first run of `f` that ends behind block `index`, or `f->count`. */
+static uint32_t fresh_find(const struct ext2_fresh *f, uint32_t index)
+{
+    uint32_t i = 0;
+
+    while (i < f->count && index >= f->run[i].first && index - f->run[i].first >= f->run[i].count) {
+        i++;
+    }
+    return i;
+}
+
+/** Tell the fresh blocks of `n` in `run`, an unwritten one of the file from
+ * block `index` on, as the written ones they are to every reader: `run` ends
+ * where they do, or before the first of them. The caller holds `n`'s lock. */
+void ext2_fresh_see(const struct ext2_node *n, uint32_t index, struct ext2_run *run)
+{
+    const struct ext2_fresh *f = n->fresh;
+    uint32_t i, left;
+
+    if (!f || !(run->state & EXT2_RUN_UNWRITTEN)) {
+        return;
+    }
+    i = fresh_find(f, index);
+    if (i == f->count) {
+        return;
+    }
+    if (index >= f->run[i].first) {
+        left = f->run[i].count - (index - f->run[i].first);
+        run->state &= ~EXT2_RUN_UNWRITTEN;
+    } else {
+        left = f->run[i].first - index;
+    }
+    run->count = run->count < left ? run->count : left;
+}
+
+/** Whether block `index` of `n` is an unwritten one that is not fresh, which
+ * `fallocate` left or a write that a stop cut short; also when its map cannot
+ * be read. */
+static int fresh_beside(struct ext2_mount *em, const struct ext2_node *n, uint32_t index)
+{
+    struct ext2_run run;
+
+    return ext2_map_find(em, n, index, 1, &run) != 0 || (run.state & EXT2_RUN_UNWRITTEN);
+}
+
+/**
+ * Whether what a write gives `n` in its holes among the blocks [`index`, `end`)
+ * may be fresh, with the number of those holes in `*holes`. It may not when an
+ * unwritten block that is not fresh is one of them or stands beside them, whose
+ * extent the new ones could join, nor when the note has no room for a run in
+ * each hole.
+ */
+static int fresh_fits(struct ext2_mount *em, const struct ext2_node *n, uint32_t index,
+                      uint32_t end, uint32_t *holes)
+{
+    uint32_t at = index;
+
+    *holes = 0;
+    while (at < end) {
+        struct ext2_run run;
+
+        if (ext2_map_find(em, n, at, end - at, &run) != 0 || run.count == 0 ||
+            (run.state & EXT2_RUN_UNWRITTEN)) {
+            return 0;
+        }
+        *holes += (run.state & EXT2_RUN_HOLE) != 0;
+        at += run.count;
+    }
+    return *holes == 0 ||
+           ((n->fresh ? n->fresh->count : 0) + *holes <= EXT2_FRESH_RUNS &&
+            (index == 0 || !fresh_beside(em, n, index - 1)) && !fresh_beside(em, n, end));
+}
+
+/**
+ * Get ready to write the `len` bytes of `n` at `at`, 1 at least: 1 when the
+ * blocks they get may be fresh and the file's size may wait with them, for
+ * which its note is open. 0 when blocks and size go to the commit with their
+ * data, as on a volume without extents and on a strict mount: the file has no
+ * fresh blocks then, since those it had are told to the volume here. Or the
+ * -errno of that. The caller holds `n`'s lock up to the end of the write and
+ * has no handle.
+ */
+int ext2_fresh_ready(struct ext2_mount *em, struct ext2_node *n, uint64_t at, uint32_t len)
+{
+    uint32_t end = (uint32_t)((at + len - 1) >> em->block_shift) + 1, holes;
+
+    if (!ext4_has_tree(em, n)) {
+        return 0;
+    }
+    if (ext2_em_strict(em) || !fresh_fits(em, n, (uint32_t)(at >> em->block_shift), end, &holes)) {
+        return ext2_fresh_end(em, n);
+    }
+    if (n->fresh) {
+        return 1;
+    }
+    return (holes != 0 || at + len > n->size) && fresh_open(em, n);
+}
+
+/** Note the `count` blocks of `n` from `index` on as fresh, which none of them
+ * is: taken unwritten in the caller's handle, their data in the cache.
+ * `ext2_fresh_ready` found room for them. The caller holds `n`'s lock. */
+void ext2_fresh_add(struct ext2_node *n, uint32_t index, uint32_t count)
+{
+    struct ext2_fresh *f = n->fresh;
+    uint32_t i = fresh_find(f, index);
+    int before = i > 0 && f->run[i - 1].first + f->run[i - 1].count == index;
+    int behind = i < f->count && index + count == f->run[i].first;
+
+    if (before) {
+        f->run[i - 1].count += count;
+        if (behind) {
+            f->run[i - 1].count += f->run[i].count;
+            f->count--;
+            k_memmove(&f->run[i], &f->run[i + 1], (f->count - i) * sizeof(f->run[0]));
+        }
+    } else if (behind) {
+        f->run[i].first = index;
+        f->run[i].count += count;
+    } else {
+        k_memmove(&f->run[i + 1], &f->run[i], (f->count - i) * sizeof(f->run[0]));
+        f->run[i].first = index;
+        f->run[i].count = count;
+        f->count++;
+    }
+}
+
+/** Blocks [`from`, `to`) are fresh no more. 1; or 0 with nothing changed when
+ * they lie inside a run and the note has no room for what is left of it on both
+ * sides. */
+static int fresh_out(struct ext2_fresh *f, uint32_t from, uint32_t to)
+{
+    uint32_t i = fresh_find(f, from);
+
+    while (i < f->count && f->run[i].first < to) {
+        struct ext2_fresh_run *r = &f->run[i];
+        uint32_t end = r->first + r->count;
+
+        if (r->first < from && end > to) {
+            if (f->count == EXT2_FRESH_RUNS) {
+                return 0;
+            }
+            k_memmove(r + 1, r, (f->count - i) * sizeof(*r));
+            f->count++;
+            r->count = from - r->first;
+            r[1].first = to;
+            r[1].count = end - to;
+            return 1;
+        }
+        if (r->first < from) {
+            r->count = from - r->first;
+            i++;
+        } else if (end > to) {
+            r->first = to;
+            r->count = end - to;
+        } else {
+            f->count--;
+            k_memmove(r, r + 1, (f->count - i) * sizeof(*r));
+        }
+    }
+    return 1;
+}
+
+/** The blocks of `n` from `from` on leave the file, and its size on the disk is
+ * no larger than the one in memory. A turn of the flusher that wrote their data
+ * marks nothing after this (`f->serial`), since the file may get others in
+ * their place. The caller holds `n`'s lock. */
+void ext2_fresh_cut(struct ext2_mount *em, struct ext2_node *n, uint32_t from)
+{
+    struct ext2_fresh *f = n->fresh;
+    uint32_t flags;
+
+    if (!f) {
+        return;
+    }
+    (void)fresh_out(f, from, 0xFFFFFFFFu);
+    if (f->size > n->size) {
+        ext2_node_dirty(n);
+        f->size = n->size;
+    }
+    flags = spin_lock_irqsave(&em->fresh_lock);
+    f->serial = ++em->fresh_serial;
+    spin_unlock_irqrestore(&em->fresh_lock, flags);
+}
+
+/* The room of one change of the map with the inode's store. */
+#define FRESH_ROOM (EXT2_MAP_ROOM + EXT2_STORE_ROOM)
+
+/** Have the commit of the caller's handle wait for the data of `n`, when
+ * `named` asks for it. 0 or -errno. */
+static int fresh_name(struct ext2_mount *em, const struct ext2_node *n, int named)
+{
+    return named ? ext2_tx_data(em, n, 0, n->size) : 0;
+}
+
+/** Have the size of `n` on the volume be `size` at the next store, unless it is
+ * larger. */
+static void fresh_reach(struct ext2_node *n, uint64_t size)
+{
+    if (n->fresh->size < size) {
+        ext2_node_dirty(n);
+        n->fresh->size = size;
+    }
+}
+
+/**
+ * Mark written the fresh blocks of `n` among the `count` from `index` on, in
+ * the caller's handle, and store the inode after each extent with a size that
+ * covers it, up to `size`, so that the handle may end between two
+ * (`ext2_tx_room`) and leave the volume whole. Those behind the start of a run
+ * stay fresh when the note is full, since what is left of the run on both sides
+ * has no room there (`fresh_out`). 0, or -errno with the blocks marked so far
+ * no longer fresh.
+ */
+static int fresh_mark(struct ext2_mount *em, struct ext2_node *n, uint32_t index, uint32_t count,
+                      uint64_t size, int named)
+{
+    uint32_t end = index + count;
+    uint64_t reached;
+    int rc = 0;
+
+    while (rc == 0) {
+        struct ext2_fresh *f = n->fresh;
+        uint32_t i = fresh_find(f, index), stop;
+        struct ext2_run run;
+
+        if (i == f->count || f->run[i].first >= end) {
+            break;
+        }
+        index = index > f->run[i].first ? index : f->run[i].first;
+        stop = f->run[i].first + f->run[i].count;
+        stop = stop < end ? stop : end;
+        if (f->run[i].first < index && f->count == EXT2_FRESH_RUNS) {
+            index = stop;
+            continue;
+        }
+        rc = ext2_map(em, n, index, stop - index, EXT2_MAP_WRITTEN, &run);
+        if (rc == 0 && (run.count == 0 || run.count > stop - index)) {
+            rc = -EIO;
+        }
+        if (rc == 0) {
+            (void)fresh_out(f, index, index + run.count);
+            index += run.count;
+            reached = (uint64_t)index << em->block_shift;
+            fresh_reach(n, reached < size ? reached : size);
+            rc = ext2_inode_store(em, n);
+            ext2_tx_note(em, n, 1);
+        }
+        if (rc == 0) {
+            rc = ext2_tx_room(em, FRESH_ROOM, 0);
+            rc = rc == 1 ? fresh_name(em, n, named) : rc;
+        }
+    }
+    return rc;
+}
+
+/** Give the inode of `n` the size `size` on the disk, unless it has a larger
+ * one there, in the caller's handle, and forget the note once nothing is left
+ * to tell. 0 or -errno. */
+static int fresh_size(struct ext2_mount *em, struct ext2_node *n, uint64_t size)
+{
+    struct ext2_fresh *f = n->fresh;
+    int rc;
+
+    fresh_reach(n, size);
+    rc = ext2_inode_store(em, n);
+    ext2_tx_note(em, n, 1);
+    if (rc == 0 && f->count == 0 && f->size >= n->size) {
+        ext2_fresh_drop(em, n);
+    }
+    return rc;
+}
+
+/**
+ * Tell the volume all the fresh blocks of `n` and its size, in handles whose
+ * commits have the file's data on the disk first. The caller holds `n`'s lock,
+ * or the mount's gate, is admitted and has no handle. 0, also with nothing to
+ * tell; or -errno, with what is not told still fresh.
+ */
+int ext2_fresh_end(struct ext2_mount *em, struct ext2_node *n)
+{
+    struct ext2_tx tx;
+    int rc;
+
+    if (!n->fresh) {
+        return 0;
+    }
+    if (n->fenced) {
+        return -EIO;
+    }
+    rc = ext2_tx_begin(em, &tx, FRESH_ROOM, 0);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = fresh_name(em, n, 1);
+    rc = rc == 0 ? fresh_mark(em, n, 0, 0xFFFFFFFFu, n->size, 1) : rc;
+    rc = rc == 0 ? fresh_size(em, n, n->size) : rc;
+    ext2_tx_end(&tx);
+    return rc;
+}
+
+/** `ext2_fresh_end` for a caller that is not admitted yet and holds no handle,
+ * before it names `n` anew. The caller may hold `n`'s lock. A failure is left
+ * for the file's next `fsync` to meet. */
+void ext2_fresh_place(struct ext2_mount *em, struct ext2_node *n)
+{
+    if (n->fresh) {
+        ext2_em_enter_node(em, n);
+        if (ext2_writes(em)) {
+            (void)ext2_fresh_end(em, n);
+        }
+        ext2_em_finish_node(em, n);
+    }
+}
+
+/**
+ * Tell the volume the fresh blocks of `n` at a close, as `ext2_fresh_end` does.
+ * A file without a name that can get none has nobody to read it after a stop,
+ * so its blocks stay fresh. So do those of a file whose closer holds a file's
+ * lock, or comes while a remount has the gate closed: the last put, the next
+ * sync or the flusher tells them.
+ */
+void ext2_fresh_close(struct ext2_mount *em, struct ext2_node *n)
+{
+    if (!n->fresh || (n->unlinked && !n->linkable) || ext2_file_locks_held()) {
+        return;
+    }
+    ext2_node_lock(n);
+    if (!ext2_em_admit(em)) {
+        ext2_node_unlock(n);
+        return;
+    }
+    if (ext2_writes(em) && ext2_fresh_end(em, n) != 0) {
+        klog(KLOG_WARN, "ext2", "inode %d: its new blocks are not marked at its close",
+             (int)n->ino);
+    }
+    ext2_em_finish_node(em, n);
+}
+
+/* ---- the flusher's turn ---- */
+
+/* The longest wait of the flusher for a file that is being written, in
+ * milliseconds. The next turn tries the file again. */
+#define FRESH_WAIT_MS 1000
+
+/** The lock of `n` for the flusher, inside admission: 1, or 0 without either
+ * when the wait took too long or a remount has the gate closed. */
+static int fresh_enter(struct ext2_mount *em, struct ext2_node *n)
+{
+    if (sleep_lock_take_until(&n->lock, tick_count() + MS_TO_TICKS(FRESH_WAIT_MS)) != 0) {
+        return 0;
+    }
+    if (ext2_em_admit(em)) {
+        return 1;
+    }
+    ext2_node_unlock(n);
+    return 0;
+}
+
+/** Mark written the fresh blocks that `n` had when `seen` was copied, whose
+ * data is on the disk since, in handles that name no data, and give the inode
+ * the size of then. The caller holds `n`'s lock and is admitted. 0 or -errno.
+ */
+static int fresh_mark_seen(struct ext2_mount *em, struct ext2_node *n,
+                           const struct ext2_fresh *seen, uint64_t size)
+{
+    struct ext2_tx tx;
+    int rc = ext2_tx_begin(em, &tx, FRESH_ROOM, 0);
+    uint32_t i;
+
+    if (rc != 0) {
+        return rc;
+    }
+    for (i = 0; rc == 0 && i < seen->count; i++) {
+        rc = fresh_mark(em, n, seen->run[i].first, seen->run[i].count, size, 0);
+    }
+    rc = rc == 0 ? fresh_size(em, n, size) : rc;
+    ext2_tx_end(&tx);
+    return rc;
+}
+
+/**
+ * Write the data of file `n` that is in the cache now and then tell the volume
+ * the blocks that had it. The file's writer goes on meanwhile: the data goes
+ * out with no lock held, and what is written after the look is the next turn's.
+ * On a volume with no block left for the split of an extent all of the file's
+ * is told, with the commit waiting for it.
+ */
+static void fresh_write(struct ext2_mount *em, struct ext2_node *n)
+{
+    struct ext2_fresh seen;
+    uint64_t size;
+    int rc, there;
+
+    if (!fresh_enter(em, n)) {
+        return;
+    }
+    size = n->size;
+    there = n->fresh && !n->fenced && (!n->unlinked || n->linkable);
+    if (there) {
+        seen = *n->fresh;
+    }
+    ext2_em_finish_node(em, n);
+    if (!there || ext2_commit_data(em, n->ino, 0, ~(uint64_t)0) != 0 || !fresh_enter(em, n)) {
+        return;
+    }
+    if (n->fresh && n->fresh->serial == seen.serial && !n->fenced && ext2_writes(em)) {
+        rc = fresh_mark_seen(em, n, &seen, size);
+        if (rc == -ENOSPC) {
+            rc = ext2_fresh_end(em, n);
+        }
+        if (rc != 0) {
+            klog(KLOG_WARN, "ext2", "inode %d: its new blocks are not marked: %d", (int)n->ino, rc);
+        }
+    }
+    ext2_em_finish_node(em, n);
+}
+
+/** The next file with fresh blocks that turn `turn` has not had, held for the
+ * caller, or NULL. */
+static struct ext2_node *fresh_next(struct ext2_mount *em, uint32_t turn)
+{
+    uint32_t flags = spin_lock_irqsave(&em->fresh_lock);
+    struct ext2_node *n = 0;
+    struct ext2_fresh *f;
+
+    for (f = em->fresh; f && !n; f = f->next) {
+        if (f->turn != turn) {
+            f->turn = turn;
+            n = ext2_node_hold_live(f->node) ? f->node : 0;
+        }
+    }
+    spin_unlock_irqrestore(&em->fresh_lock, flags);
+    return n;
+}
+
+/**
+ * The flusher's turn on the mount: each file with fresh blocks has its data
+ * written and the blocks told to the volume (`fresh_write`), so that a stop
+ * takes back a file that stays open by no more than a turn and a commit. A file
+ * that gets its first fresh block meanwhile is the next turn's. The caller
+ * holds no lock and is not admitted.
+ */
+void ext2_fresh_turn(struct ext2_mount *em)
+{
+    struct ext2_node *n;
+    uint32_t flags, turn;
+
+    flags = spin_lock_irqsave(&em->fresh_lock);
+    turn = ++em->fresh_turn;
+    spin_unlock_irqrestore(&em->fresh_lock, flags);
+    while (ext2_writes(em) && (n = fresh_next(em, turn)) != 0) {
+        fresh_write(em, n);
+        ext2_put(em->mnt, n);
+    }
+}

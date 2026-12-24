@@ -42,7 +42,8 @@ int ext2_open(struct vfs_mount *mnt, void *node, int flags, void **handle)
 }
 
 /** The `release` of `vfs_ops`, at a description's last close: drain a
- * batch holding its node, record an error if the device went away, list the
+ * batch holding its node, record an error if the device went away, tell the
+ * volume the blocks that wait for their data (`ext2_fresh_close`), list the
  * file for the next removal of a name (`ext2_closed_note`), and drop the hold
  * `ext2_open` took. */
 void ext2_release(struct vfs_mount *mnt, void *handle)
@@ -51,6 +52,7 @@ void ext2_release(struct vfs_mount *mnt, void *handle)
     struct ext2_node *node = h->node;
 
     ext2_writeback_close(ext2_em_of(mnt), node);
+    ext2_fresh_close(ext2_em_of(mnt), node);
     ext2_closed_note(ext2_em_of(mnt), node);
     if (h != &node->file_handle) {
         ext4_list_free(((struct ext2_dir_handle *)(void *)h)->list);
@@ -734,7 +736,8 @@ static int cut_spare(struct ext2_mount *em, const struct ext2_node *n)
  * still name them under the old size, puts it on the disk first all the same;
  * nobody gets the blocks before a later commit. A cut that fails there keeps
  * its new size and its note, and whatever makes the file longer ends it first
- * (`ext2_cut_finish`).
+ * (`ext2_cut_finish`). The fresh blocks that stay are then told to the volume
+ * with the size (`ext2_fresh_end`), so that the change is whole after a stop.
  *
  * On a strict mount all of it is on the medium at the return. The caller holds
  * `n`'s lock and no handle. 0 or -errno.
@@ -768,6 +771,9 @@ static int truncate_logged(struct ext2_mount *em, struct ext2_node *n, uint64_t 
     if (rc == 0 && cut) {
         rc = ext2_orphan_cut(em, n);
         ext2_em_balance(em);
+    }
+    if (rc == 0 && size != old) {
+        rc = ext2_fresh_end(em, n);
     }
     if (rc == 0 && ext2_em_strict(em)) {
         rc = ext2_node_commit(em, n, 0);
@@ -880,6 +886,7 @@ struct ext2_piece {
     uint64_t at;
     uint32_t len;
     uint32_t done;  /* the bytes in the cache so far */
+    int late;       /* its new blocks and size wait for its data (ext2_fresh.c) */
     int named;      /* the commit waits for the piece's data (`piece_name`) */
     int mapped;     /* the handle's room for one change of the map is used */
     uint64_t end;   /* the file's block after the last one taken, or 0 */
@@ -1025,9 +1032,10 @@ static int piece_name(struct ext2_piece *p)
 /**
  * The run of the file's blocks for the next bytes of piece `p`, at most `most`
  * from block `index` on, into `run`, taken where the file has none. A block
- * that is new to the file, or to be written for the first time, has the commit
- * wait for the piece's data. 0; 1 when the handle has no room for one more
- * change of the map; or -errno.
+ * that is new to the file is taken unwritten for a late piece. For any other it
+ * has the commit wait for the piece's data, and so has a block to be written
+ * for the first time. 0; 1 when the handle has no room for one more change of
+ * the map; or -errno.
  */
 static int piece_map(struct ext2_piece *p, uint32_t index, uint32_t most, struct ext2_run *run)
 {
@@ -1036,13 +1044,14 @@ static int piece_map(struct ext2_piece *p, uint32_t index, uint32_t most, struct
     if (rc != 0 || !(run->state & (EXT2_RUN_HOLE | EXT2_RUN_UNWRITTEN))) {
         return rc;
     }
-    rc = piece_name(p);
+    rc = p->late ? 0 : piece_name(p);
     if (rc == 0 && p->mapped) {
         rc = ext2_tx_more(p->em, EXT2_MAP_ROOM, 0);
     }
     p->mapped = 1;
     if (rc == 0 && (run->state & EXT2_RUN_HOLE)) {
-        rc = ext2_map(p->em, p->n, index, run->count, EXT2_MAP_TAKE, run);
+        rc = ext2_map(p->em, p->n, index, run->count, p->late ? EXT2_MAP_RESERVE : EXT2_MAP_TAKE,
+                      run);
         p->end = rc == 0 ? (uint64_t)index + run->count : p->end;
     }
     return rc;
@@ -1085,14 +1094,15 @@ static int piece_written(struct ext2_piece *p, uint32_t index, uint32_t before)
  * Bring piece `p` into the cache, in the caller's handle, run by run of the
  * file's blocks. A piece that ends past the file's size has the commit wait for
  * its data, also in a block the file has: the new size may not be on the disk
- * before the bytes it adds. 0; 1 when the piece ends early, at a page of the
- * buffer that is not there or for want of room in the handle; or -errno.
- * `p->done` has the bytes that arrived.
+ * before the bytes it adds. A late piece need not, since its size goes there
+ * after them. 0; 1 when the piece ends early, at a page of the buffer that is
+ * not there or for want of room in the handle; or -errno. `p->done` has the
+ * bytes that arrived.
  */
 static int piece_fill(struct ext2_piece *p)
 {
     uint32_t shift = p->em->block_shift, bs = p->em->block_size;
-    int rc = p->at + p->len > p->n->size ? piece_name(p) : 0;
+    int rc = !p->late && p->at + p->len > p->n->size ? piece_name(p) : 0;
 
     while (rc == 0 && p->done < p->len) {
         uint64_t at = p->at + p->done;
@@ -1103,7 +1113,9 @@ static int piece_fill(struct ext2_piece *p)
         rc = piece_map(p, index, most, &run);
         if (rc == 0) {
             rc = piece_run(p, &run);
-            if (run.state & EXT2_RUN_UNWRITTEN) {
+            if ((run.state & EXT2_RUN_UNWRITTEN) && (run.state & EXT2_RUN_NEW)) {
+                ext2_fresh_add(p->n, index, run.count);
+            } else if (run.state & EXT2_RUN_UNWRITTEN) {
                 int err = piece_written(p, index, before);
 
                 rc = err != 0 ? err : rc;
@@ -1166,14 +1178,21 @@ static void piece_fetch(struct ext2_mount *em, struct ext2_node *n, uint64_t at,
  * Write piece `p` in one handle: its bytes into the cache, the blocks it takes,
  * and the inode with them, so that a stop leaves the file with all of it or as
  * it was. The room is that of one change of the map, and each more asks for its
- * own (`piece_map`). The bytes written, fewer than the piece has when it ended
- * early; -EFAULT for none at a page of the buffer that is not there; or -errno.
+ * own (`piece_map`). Of a late piece the volume learns the blocks as unwritten
+ * ones, and the rest once its data is on the disk (`ext2_fresh_ready`). The
+ * bytes written, fewer than the piece has when it ended early; -EFAULT for none
+ * at a page of the buffer that is not there; or -errno.
  */
 static int32_t piece_write(struct ext2_piece *p)
 {
     struct ext2_tx tx;
     int rc, err, cut = 0;
 
+    rc = ext2_fresh_ready(p->em, p->n, p->at, p->len);
+    if (rc < 0) {
+        return rc;
+    }
+    p->late = rc;
     piece_fetch(p->em, p->n, p->at, p->len);
     rc = ext2_tx_begin(p->em, &tx, EXT2_MAP_ROOM + 2 + EXT2_ORPHAN_ROOM, 0);
     if (rc != 0) {
@@ -1213,8 +1232,10 @@ static int piece_refault(struct ext2_node *n, const uint8_t *src, uint32_t len)
  * SIGKILL ends the write. ENOSPC is met at the block that is not to be had, and
  * the write ends short there, as Linux's ext4 does; blocks freed since the last
  * commit are not given out before it, so the first time a commit is waited for
- * and the piece tried again. On a strict mount the bytes and the inode are on
- * the medium at the return. The bytes written, or -errno for none.
+ * and the piece tried again. The blocks a file with an extent tree gets are
+ * told to the volume once their data is on the disk (ext2_fresh.c). On a strict
+ * mount the bytes and the inode are on the medium at the return. The bytes
+ * written, or -errno for none.
  */
 static int32_t write_logged(struct ext2_mount *em, struct ext2_node *n, const uint8_t *buf,
                             uint32_t count, uint64_t offset)

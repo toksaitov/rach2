@@ -339,6 +339,27 @@ struct ext2_time {
  * removes the lock. */
 #define EXT2_NAMED 4
 
+/* The runs of fresh blocks a file's note has room for. A file with more of them
+ * is written in many places at once, and they go to the commit with their data.
+ */
+#define EXT2_FRESH_RUNS 32
+
+/* What a file on ext4 has in memory and not yet on its volume (ext2_fresh.c):
+ * the blocks that writes took and that the volume has as unwritten, in order
+ * and none beside another, and its size there. All but the list under the
+ * node's lock. */
+struct ext2_fresh {
+    struct ext2_node *node;
+    struct ext2_fresh *next, **link; /* the mount's list, under `em->fresh_lock` */
+    uint32_t turn;                   /* the flusher's last turn that had the file, under it too */
+    uint32_t serial;                 /* another for each note, and after each cut of the file */
+    uint64_t size;                   /* the size the volume has, unless the file's is smaller */
+    uint32_t count;
+    struct ext2_fresh_run {
+        uint32_t first, count;
+    } run[EXT2_FRESH_RUNS];
+};
+
 /* Every open holds its node. A non-directory needs no other state. */
 struct ext2_handle {
     struct ext2_node *node;
@@ -524,6 +545,7 @@ struct ext2_node {
      * and `fdatasync` wait for. Under the node lock. */
     uint32_t sync_tid, datasync_tid;
     struct ext4_extent_cache extent;
+    struct ext2_fresh *fresh;       /* what the volume lacks of a file being written, or NULL */
     struct ext2_handle file_handle; /* shared by opens of a non-directory */
 };
 
@@ -783,6 +805,12 @@ struct ext2_mount {
     int held_all;
     uint32_t held_all_tid;
     struct spinlock held_lock;
+    /* The notes of the files with fresh blocks, the last serial given to one,
+     * and the count of the flusher's turns, all under `fresh_lock`, inside
+     * which nothing but a node's count is touched. */
+    struct ext2_fresh *fresh;
+    uint32_t fresh_serial, fresh_turn;
+    struct spinlock fresh_lock;
     /* The file-write batch, set up when a mount without a journal becomes
      * writable. */
     struct ext2_writeback *wb;
@@ -1317,6 +1345,7 @@ int ext2_fallocate(struct vfs_mount *mnt, void *handle, uint32_t mode, uint64_t 
                    uint64_t len);
 
 /* ext2_sync.c */
+int ext2_node_behind(const struct ext2_node *n);
 int ext2_node_owes(const struct ext2_node *n);
 int ext2_nodes_settle(struct ext2_mount *em, int owner);
 int ext2_sync_volume(struct vfs_mount *mnt, int *settle, int owner);
@@ -1336,6 +1365,17 @@ int ext2_commit_data(void *arg, uint64_t file, uint64_t first, uint64_t last);
 int ext2_commit_all(struct ext2_mount *em);
 int ext2_node_commit(struct ext2_mount *em, struct ext2_node *n, int data_only);
 int ext2_data_place(struct ext2_mount *em, struct ext2_node *n);
+
+/* ext2_fresh.c */
+int ext2_fresh_ready(struct ext2_mount *em, struct ext2_node *n, uint64_t at, uint32_t len);
+void ext2_fresh_drop(struct ext2_mount *em, struct ext2_node *n);
+void ext2_fresh_see(const struct ext2_node *n, uint32_t index, struct ext2_run *run);
+void ext2_fresh_add(struct ext2_node *n, uint32_t index, uint32_t count);
+void ext2_fresh_cut(struct ext2_mount *em, struct ext2_node *n, uint32_t from);
+int ext2_fresh_end(struct ext2_mount *em, struct ext2_node *n);
+void ext2_fresh_place(struct ext2_mount *em, struct ext2_node *n);
+void ext2_fresh_close(struct ext2_mount *em, struct ext2_node *n);
+void ext2_fresh_turn(struct ext2_mount *em);
 
 /* ext2_admit.c */
 int ext2_em_admit(struct ext2_mount *em);

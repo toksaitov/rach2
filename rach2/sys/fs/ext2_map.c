@@ -88,7 +88,7 @@ static int block_of_tree(struct ext2_mount *em, const struct ext2_node *n, uint3
                          ext2_blk_t *out)
 {
     struct ext2_run run;
-    int rc = ext4_extent_find(em, n, index, 1, &run);
+    int rc = ext2_map_find(em, n, index, 1, &run);
 
     if (rc == 0) {
         *out = run.state & EXT2_RUN_UNWRITTEN ? 0 : run.phys;
@@ -499,6 +499,7 @@ int ext2_punch(struct ext2_mount *em, struct ext2_node *n, uint32_t keep)
         return -EIO;
     }
     if (ext4_has_tree(em, n)) {
+        ext2_fresh_cut(em, n, keep);
         return ext4_extent_unmap(em, n, keep, 0xFFFFFFFFu);
     }
     if (ext2_writeback_holds(em, n)) {
@@ -859,7 +860,7 @@ static uint32_t map_follow(struct ext2_mount *em, const struct ext2_node *n, uin
 /** `ext2_map` with EXT2_MAP_FIND, for a caller that may not change `n`. A hole
  * under a pointer block that is not there is told in one run as far as that
  * block would map, and one of a file with a tree as far as the leaf that would
- * map it. */
+ * map it. A fresh block is a written one here (`ext2_fresh_see`). */
 int ext2_map_find(struct ext2_mount *em, const struct ext2_node *n, uint32_t index, uint32_t most,
                   struct ext2_run *run)
 {
@@ -867,7 +868,11 @@ int ext2_map_find(struct ext2_mount *em, const struct ext2_node *n, uint32_t ind
     int rc;
 
     if (ext4_has_tree(em, n)) {
-        return ext4_extent_find(em, n, index, most, run);
+        rc = ext4_extent_find(em, n, index, most, run);
+        if (rc == 0) {
+            ext2_fresh_see(n, index, run);
+        }
+        return rc;
     }
     rc = map_look(em, n, index, &s);
     if (rc != 0) {
@@ -1017,8 +1022,9 @@ static int map_run(struct ext2_mount *em, struct ext2_node *n, uint32_t index, u
  * a tree gets one block, for which its handle has the leave already, so that
  * holding it for the names fails with the journal alone. EXT2_MAP_WRITTEN
  * makes unwritten blocks written, once the run's data is on the disk, or in the
- * cache and named by `ext2_tx_data` in the same handle. One call that takes or
- * makes written changes at most EXT2_MAP_ROOM blocks beside the inode's.
+ * cache and named by `ext2_tx_data` in the same handle. It alone tells a fresh
+ * block (ext2_fresh.c) as the unwritten one the volume has. One call that takes
+ * or makes written changes at most EXT2_MAP_ROOM blocks beside the inode's.
  *
  * Whoever reads a file by its map gives zeros for a run without a block and for
  * an unwritten one, and never reads the disk there.
@@ -1037,7 +1043,11 @@ int ext2_map(struct ext2_mount *em, struct ext2_node *n, uint32_t index, uint32_
     int fresh = 0, rc;
 
     if (ext4_has_tree(em, n)) {
-        return ext4_extent_map(em, n, index, most, how, run);
+        rc = ext4_extent_map(em, n, index, most, how, run);
+        if (rc == 0 && how != EXT2_MAP_WRITTEN) {
+            ext2_fresh_see(n, index, run);
+        }
+        return rc;
     }
     if (how == EXT2_MAP_FIND || (how == EXT2_MAP_TAKE && em->journal)) {
         rc = ext2_map_find(em, n, index, most, run);
@@ -1064,13 +1074,20 @@ int ext2_map(struct ext2_mount *em, struct ext2_node *n, uint32_t index, uint32_
  * has waited for data of a transaction that commits, whose commit names the
  * blocks. A file with pointers gives up blocks from its end alone, so any other
  * range is -EOPNOTSUPP there, as `fallocate` answers for a hole. A range inside
- * an extent may need a block for the tree. 0; -ENOSPC; or -errno, with the end
- * of the range released as far as the handles that ended say.
+ * an extent may need a block for the tree. The file's fresh blocks are told to
+ * the volume before a hole is made (`ext2_fresh_end`). 0; -ENOSPC; or -errno,
+ * with the end of the range released as far as the handles that ended say.
  */
 int ext2_unmap(struct ext2_mount *em, struct ext2_node *n, uint32_t from, uint32_t to)
 {
+    int rc;
+
     if (to == 0xFFFFFFFFu) {
         return ext2_punch(em, n, from);
+    }
+    rc = ext2_fresh_end(em, n);
+    if (rc != 0) {
+        return rc;
     }
     return ext4_has_tree(em, n) ? ext4_extent_unmap(em, n, from, to) : -EOPNOTSUPP;
 }
@@ -1309,6 +1326,7 @@ static int fallocate_tree(struct ext2_mount *em, struct ext2_node *n, uint32_t m
     r.to = (uint32_t)((r.end + mask) >> em->block_shift);
     r.grow = 0;
     rc = ext2_assert_writable(em->mnt, em);
+    rc = rc == 0 ? ext2_fresh_end(em, n) : rc;
     if (rc == 0 && (kind == 0 || kind == FALLOC_ZERO)) {
         r.grow = !(mode & FALLOC_KEEP_SIZE) && r.end > n->size ? r.end : 0;
         rc = r.grow != 0 ? vfs_newsize_ok(n->size, r.end) : 0;
@@ -1329,7 +1347,9 @@ static int fallocate_tree(struct ext2_mount *em, struct ext2_node *n, uint32_t m
 /**
  * The `fallocate` of `vfs_ops`. A file with a tree of extents has each mode of
  * Linux's ext4: blocks ahead of their data, also past the size, a punched hole,
- * a range zeroed, collapsed or inserted (`fallocate_tree`).
+ * a range zeroed, collapsed or inserted (`fallocate_tree`). Its fresh blocks
+ * are told to the volume first (`ext2_fresh_end`), so that no other unwritten
+ * block comes to stand in an extent of theirs.
  *
  * A file with pointers has no block reserved ahead of its
  * data, so each hole in the range is given a block by a write of zeros, a

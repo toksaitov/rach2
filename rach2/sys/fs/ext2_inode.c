@@ -440,6 +440,7 @@ void ext2_node_drop(struct ext2_mount *em, struct ext2_node *n)
     em->node_count--;
     em->nodes_gone++;
     ext2_table_unlock(em, flags);
+    ext2_fresh_drop(em, n);
     kfree(n->dir_hints);
     kfree(n->path);
     call_rcu(&n->rcu, node_memory_free);
@@ -965,13 +966,17 @@ void ext2_hold(struct vfs_mount *mnt, void *node)
 }
 
 /** Store the inode of `n` for its last put or close, on a volume with a journal
- * in a handle of its own, since the caller is in none. The caller holds `n`'s
- * lock. 0 or -errno, with the mark kept. */
+ * in a handle of its own, since the caller is in none, after its fresh blocks.
+ * The caller holds `n`'s lock. 0 or -errno, with the mark kept. */
 static int node_store_last(struct ext2_mount *em, struct ext2_node *n)
 {
     struct ext2_tx tx;
-    int rc = ext2_tx_begin(em, &tx, EXT2_STORE_ROOM, 0);
+    int rc = ext2_fresh_end(em, n);
 
+    if (rc != 0 || !n->unstored) {
+        return rc;
+    }
+    rc = ext2_tx_begin(em, &tx, EXT2_STORE_ROOM, 0);
     if (rc == 0) {
         rc = ext2_inode_store(em, n);
         ext2_tx_end(&tx);
@@ -996,7 +1001,7 @@ static void node_closed_store(struct ext2_mount *em, struct ext2_node *n)
     int rc = 0;
 
     ext2_em_enter_node(em, n);
-    if (n->unstored && !n->unlinked && ext2_writes(em)) {
+    if (ext2_node_behind(n) && !n->unlinked && ext2_writes(em)) {
         rc = node_store_last(em, n);
     }
     node_list_lost(em, n);
@@ -1034,7 +1039,7 @@ static void node_free(struct ext2_mount *em, struct ext2_node *n)
         ext2_node_lock(n);
         if (freed) {
             rc = ext2_release_inode(em, n);
-        } else if (n->unstored) {
+        } else if (ext2_node_behind(n)) {
             rc = node_store_last(em, n);
         }
         ext2_node_unlock(n);
@@ -1121,8 +1126,9 @@ static int node_closed(const struct ext2_node *n, unsigned int seen)
  * same hold of `n->state_lock`, which the caller has: an unlinked inode, and
  * a live one with a change no store has put in the cache (`n->unstored`) on a
  * mount that writes, are freed or stored before the node goes, as Linux's
- * `iput_final` writes a dirty inode before it evicts it (fs/inode.c:1886);
- * any other node is dropped at once. A fenced node (`n->fenced`) is dropped
+ * `iput_final` writes a dirty inode before it evicts it (fs/inode.c:1886), and
+ * so is one with fresh blocks (`ext2_node_behind`); any other node is dropped
+ * at once. A fenced node (`n->fenced`) is dropped
  * whatever `unlinked` says, since nothing may be written through it or
  * freed from what it names: an unlinked one stays allocated on the disk for
  * e2fsck, whose error bit the fence set, as Linux's `ext2_evict_inode`
@@ -1134,7 +1140,8 @@ static int node_closed(const struct ext2_node *n, unsigned int seen)
  */
 static enum node_end node_last(struct ext2_mount *em, struct ext2_node *n)
 {
-    if (n->fenced || (!n->unlinked && !(n->unstored && n->state == N_LIVE && ext2_writes(em)))) {
+    if (n->fenced ||
+        (!n->unlinked && !(ext2_node_behind(n) && n->state == N_LIVE && ext2_writes(em)))) {
         return END_DROP;
     }
     n->state = N_DYING;
@@ -1163,7 +1170,7 @@ static int node_unref_from(struct ext2_mount *em, struct ext2_node *n, unsigned 
     if (seen == 0) {
         k_panic("ext2: a put of an inode that nobody holds");
     }
-    if (closed && *p == seen && n->unstored && !n->fenced && ext2_writes(em)) {
+    if (closed && *p == seen && ext2_node_behind(n) && !n->fenced && ext2_writes(em)) {
         n->name_made = 0;
         end = node_leave(em, n);
     } else if (arch_atomic_cmpxchg(p, seen, seen - 1u) != seen) {
@@ -1676,6 +1683,9 @@ static void inode_encode(struct ext2_mount *em, const struct ext2_node *n, uint8
     uint64_t size = node_wide(n, &n->size);
     int i;
 
+    if (n->fresh && n->fresh->size < size) {
+        size = n->fresh->size;
+    }
     LE16_PUT(raw + 0, n->mode);
     LE16_PUT(raw + 2, n->uid & 0xFFFFu);
     LE32_PUT(raw + 4, (uint32_t)size);

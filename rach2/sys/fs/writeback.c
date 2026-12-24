@@ -200,8 +200,10 @@ static void flusher_main(void)
             }
             if (period == 0) {
                 vfs_writeback_all(now, bcache_marks());
-            } else if (now > period) {
-                vfs_writeback_all(now - period, reading_at(now - period));
+            } else {
+                uint64_t old = now > period ? now - period : 1;
+
+                vfs_writeback_all(old, reading_at(old));
             }
         }
         write_background();
