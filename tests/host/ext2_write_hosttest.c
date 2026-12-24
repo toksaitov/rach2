@@ -524,7 +524,8 @@ static void commit_close(void)
 
 /** End the commit: the data of the files named, the flush, the log, and the
  * blocks in their places, which stay the cache's when the next transaction has
- * them already. An aborted journal gets nothing. */
+ * them already; the blocks freed in it may be taken again. An aborted journal
+ * gets nothing. */
 static void commit_finish(void)
 {
     uint32_t i, at, bs = em->block_size;
@@ -557,6 +558,7 @@ static void commit_finish(void)
     commits++;
     journal.done_tid = closed_tx.tid;
     journal.committing = 0;
+    ext2_held_drop(em, closed_tx.tid);
     closed.n = 0;
 }
 
@@ -1691,8 +1693,8 @@ int main(int argc, char **argv)
                   {"--shared-only", shared_rows}, {"--uncut-only", uncut_rows},
                   {"--wide-only", wide_rows},     {"--fault-only", fault_rows},
                   {"--full-only", full_rows},     {"--sync-only", sync_rows},
-                  {"--place-only", place_rows},   {"--stop-only", stop_rows},
-                  {"--grow-only", grow_rows}};
+                  {"--place-only", place_rows},   {"--grow-only", grow_rows},
+                  {"--stop-only", stop_rows}};
     unsigned i, ran = 0;
 
     host_command_server();
