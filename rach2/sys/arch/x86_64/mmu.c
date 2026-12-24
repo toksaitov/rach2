@@ -103,8 +103,8 @@ static uintptr_t table_alloc(void)
  * entry would, so that every walk of the user's tables reads it unchanged,
  * and a split puts it back (`mmu_user_huge_clear`), as Linux deposits a
  * page table with each huge page (pgtable_trans_huge_deposit). A directory
- * for which no two consecutive frames could be had has no bit, and no
- * entry of it is ever a 2 MiB page.
+ * for which `alloc_frame_pair` had none has no bit, and no entry of it is
+ * ever a 2 MiB page.
  */
 #define PDPT_KEEPS 0x200UL
 
@@ -112,7 +112,7 @@ static uintptr_t table_alloc(void)
  * keeps, by the physical address of the first; 0 when there are none. */
 static uintptr_t pd_alloc(void)
 {
-    uintptr_t phys = alloc_frames(2);
+    uintptr_t phys = alloc_frame_pair();
 
     if (phys) {
         k_memset(MMU_VIRT(phys), 0, 2 * PAGE_SIZE);

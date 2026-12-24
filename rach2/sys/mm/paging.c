@@ -4811,9 +4811,9 @@ static struct spinlock frame_lock = SPINLOCK_INIT_NAMED("frame_lock");
  *
  * `pair` keeps two consecutive frames whole, the page directories of x86-64
  * (`free_frame_pair`), as Linux keeps lists of the orders above 0. A fork
- * takes a pair for each, and one whose halves went back as single frames
- * would have to be sought again in the pool, past every single free frame
- * below it.
+ * takes a pair for each (`alloc_frame_pair`), and one whose halves went back
+ * as single frames would have to be sought again in the pool, past every
+ * single free frame below it.
  */
 #if MMU_HUGE
 #define FRAME_LIST_PAIRS 32u
@@ -4839,6 +4839,10 @@ static uint32_t _list_high;  /* and its pcp->high_min */
 #if MMU_HUGE
 static uint32_t _list_pairs; /* the most pairs on a list: a batch, FRAME_LIST_PAIRS at most */
 static uint32_t _frees;      /* frames the pool got back, for `alloc_huge_frames` */
+/* No two consecutive frames above the window are free in the pool: a search
+ * for a pair came to the pool's end, and no frame has gone back beside a free
+ * one since. Under `frame_lock`. */
+static int _pairs_gone;
 #endif
 
 int paging_charge_start(void)
@@ -5000,6 +5004,10 @@ static void pool_put(uintptr_t frame)
 {
 #if MMU_HUGE
     _frees++;
+    if (_pairs_gone && ((frame > _window_frames && _frames[frame - 1u] == 0) ||
+                        (frame + 1u < _frames_number && _frames[frame + 1u] == 0))) {
+        _pairs_gone = 0;
+    }
 #endif
     _frames[frame] = 0;
     _free_frames++;
@@ -5337,8 +5345,10 @@ static uintptr_t pool_take_run(uint32_t count)
 
 #if MMU_HUGE
 /** Take the lowest pairs above the window onto the list `l`, which has none,
- * half of what it may keep, in one walk of the pool, the lowest on top. The
- * list's lock is held. */
+ * half of what it may keep, in one walk of the pool, the lowest on top, and
+ * in none while the pool has no pair (`_pairs_gone`): the walk passes every
+ * single free frame, with interrupts off and `frame_lock` held. The list's
+ * lock is held. */
 static void pairs_fill(struct frame_list *l)
 {
     uint32_t i, n, want = (_list_pairs + 1u) / 2u;
@@ -5346,9 +5356,10 @@ static void pairs_fill(struct frame_list *l)
 
     spin_lock(&frame_lock);
     at = _next_free_upper;
-    for (n = 0; n < want; n++) {
+    for (n = 0; n < want && !_pairs_gone; n++) {
         at = frame_run_free(at, _frames_number, 2);
         if (at >= _frames_number) {
+            _pairs_gone = !_framehigh_low; /* which leaves frames below the hint */
             break;
         }
         for (i = 0; i < 2u; i++) {
@@ -5390,6 +5401,24 @@ static uintptr_t pair_take(void)
         _frames[frame + i] = 1;
     }
     return frame;
+}
+
+/** The lists stay as they are when the pool has no pair, and the window is
+ * left to the devices: a fork asks three times, and each search and each
+ * drain of the lists would cost it more than the pairs are worth. A processor
+ * without a list looks through the pool once. */
+uintptr_t alloc_frame_pair(void)
+{
+    uintptr_t frame;
+
+    if (framefail_now() || !mem_may_take(0)) {
+        return 0;
+    }
+    frame = pair_take();
+    if (frame >= _frames_number && !_frame_lists[arch_cpu_id()]) {
+        frame = pool_take_run(2);
+    }
+    return frame < _frames_number ? frame * PAGE_SIZE : 0;
 }
 #endif
 

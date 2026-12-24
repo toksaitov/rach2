@@ -24,7 +24,9 @@
  * the shrinker frees once nothing maps it; khugepaged and MADV_COLLAPSE
  * collapse small pages into one, keeping their bytes, as Linux 6.12's
  * checks allow; and the shrinker splits an underused page and frees its
- * pages of zeros.
+ * pages of zeros. The last row is of the two consecutive frames a page
+ * directory takes: a search of the pool that finds none is not made again
+ * until a frame goes back beside a free one.
  *
  * Returns 0 when every row passes, 1 otherwise.
  */
@@ -547,6 +549,55 @@ int filemap_disk_pages(const struct vm_file *f)
     return 0;
 }
 
+/** Put `frame`, which the caller took from the pool, back in it. */
+static void put_back(uintptr_t frame)
+{
+    uint32_t irq = spin_lock_irqsave(&frame_lock);
+
+    pool_put(frame);
+    spin_unlock_irqrestore(&frame_lock, irq);
+}
+
+/**
+ * The pairs of page directories (`alloc_frame_pair`), with a list for the
+ * processor and every frame above the window taken but some single ones: 0,
+ * and `_pairs_gone` says that the next is 0 without a search, also after a
+ * frame came back between two used ones. A frame that comes back beside a free
+ * one makes a pair, which the next search finds. A pair given back whole is on
+ * the list, and is given while the pool has none.
+ */
+static void pair_rows(void)
+{
+    static struct frame_list list;
+    uintptr_t f, first = _window_frames + 8u, pair;
+
+    while ((f = frame_next_free(_window_frames, _frames_number)) < _frames_number) {
+        frame_take(f);
+    }
+    _next_free_upper = _frames_number;
+    spin_lock_init(&list.lock, "frame_list");
+    _list_batch = _list_pairs = 4;
+    _list_high = 16;
+    _frame_lists[0] = &list;
+    put_back(first);
+    put_back(first + 2);
+    check(alloc_frame_pair() == 0 && _pairs_gone, "no pair among single frames");
+    put_back(first + 6);
+    check(_pairs_gone && alloc_frame_pair() == 0, "nor once another single one is back");
+    put_back(first + 3);
+    check(!_pairs_gone, "a frame that comes back beside a free one makes a pair");
+    pair = alloc_frame_pair();
+    check(pair == (first + 2) * P && _pairs_gone && alloc_frame_pair() == 0,
+          "which the next search finds, and no other");
+    free_frame_pair(pair);
+    check(_pairs_gone && list.pairs == 1 && alloc_frame_pair() == pair,
+          "a pair given back is given again from the list");
+    put_back(first + 1);
+    check(!_pairs_gone && alloc_frame_pair() == first * P,
+          "a frame that comes back above a free one makes a pair too");
+    _frame_lists[0] = NULL;
+}
+
 /** Run every row; 0 when each passes, 1 otherwise. */
 int main(void)
 {
@@ -564,5 +615,6 @@ int main(void)
     edge_rows();
     range_rows();
     refuse_rows();
+    pair_rows();
     return model_end();
 }

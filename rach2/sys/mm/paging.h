@@ -792,10 +792,21 @@ uintptr_t alloc_frame(void);
 uintptr_t alloc_frames(uint32_t count);
 
 #if MMU_HUGE
+/**
+ * Two consecutive free frames for a caller that does with one when there are
+ * none, a program's page directory: the physical address of the first, each
+ * marked used with one reference, from the running processor's list, which
+ * one search of the frame table fills, or 0 at once when it finds none, or
+ * under the refusals of `alloc_frame`. Unlike `alloc_frames` it neither
+ * empties the other processors' lists nor searches again until a frame has
+ * gone back beside a free one. It never sleeps.
+ */
+uintptr_t alloc_frame_pair(void);
+
 /** Drop one reference of each of the two consecutive frames at `phys`, which
- * `alloc_frames` gave as a run of two: they stay together on the running
- * processor's list, for the next such run, when both references were the
- * last. Any context. */
+ * `alloc_frame_pair` gave, or `alloc_frames` as a run of two: they stay
+ * together on the running processor's list, for the next such run, when both
+ * references were the last. Any context. */
 void free_frame_pair(uintptr_t phys);
 #endif
 
