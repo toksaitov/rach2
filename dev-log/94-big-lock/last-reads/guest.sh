@@ -9,7 +9,8 @@
 # processors and the seconds a guest may take, DEVICES more of QEMU's words, and
 # BESIDE a program of Python that runs beside each guest with its QMP socket.
 # SHARES=N gives each guest N directories by VIRTIOFSD, a virtiofsd, under the
-# tags share0 and on, at 00:10.0 and on, whose `file` holds the tag.
+# tags share0 and on, at 00:10.0 and on, whose `file` holds the tag. KEEP=1 leaves
+# the disk of each guest, for its caller to look at and remove.
 S=$(cd "$(dirname "$0")" && pwd)
 W=${W:-/tmp/last-reads}
 P=${PROGS:-$S}
@@ -64,7 +65,8 @@ run() {
         -vga none -display none -serial "file:$o.log" -no-reboot < /dev/null > "$o.qemu" 2>&1 ||
         echo "guest: $prog on $tag, $1: qemu ended $?"
     tr -d '\r' < "$o.log" | grep -aE "^($prog|site|row|races)|panic:|lockdep:|BUG" > "$o"
-    rm -rf "$o.disk" "$o.qmp" "$o".d[0-9] "$o".s[0-9]*
+    rm -rf "$o.qmp" "$o".d[0-9] "$o".s[0-9]*
+    [ -n "$KEEP" ] || rm -f "$o.disk"
 }
 
 compile 64 & a=$!
