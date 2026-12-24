@@ -230,7 +230,7 @@ Left for a later step too, valid until then only under the big lock: the network
 Done, and in the ninth system: the first commits of `later/no-passes` came with the seventh, and its last four are the first of `later/name-changes`, 90b98502b, which a second loop read. [passes.md](passes.md) has the figures.
 
 1. A mount's writers counted, for a bind and for a whole file system; the removal of a directory asks only for a mount there. Done.
-2. The text of `/proc` made at the first read, and listings that go on from the last id. Done, but for the files whose open judges the opener or takes its namespaces, and for `/sys`, whose text is still made at the open.
+2. The text of `/proc` made at the first read, and listings that go on from the last id. Done, but for the files whose open judges the opener or takes its namespaces, and for `/sys`, whose text is still made at the open. The look-ups, opens, reads and listings of `/proc`, `/sys` and the cgroups' files without the big lock are done, aff4213b9 on `later/proc-files`, over the seventeenth system and not installed; [proc-files.md](proc-files.md) has the list, the locks beside Linux's, sixteen races forced, and what is left: the disks, the interfaces, a followed link of `/proc` and the writes. Of the 54 kinds of access to these files in a start of IDEA, all took the lock, and none of those it makes does now.
 
 ### 94-4 Names below the walk (fault 1; 4 tasks; waits for 94-2.1)
 
@@ -250,7 +250,7 @@ Done, and in the ninth system: the first commits of `later/no-passes` came with 
 ### 94-6 Descriptors (fault 1; 3 tasks; waits for 94-4 in `syscall_fs.c`)
 
 1. The table: `dup`, `close_range` and the rest; an `open` and a `close` together take its lock twice and not six times (#6899). `dup`, `dup2` and `dup3` are done with the next step.
-2. The 76 tables of operations, first timerfd, inotify, signalfd, pidfd and `/proc`. Signalfd, inotify, pidfd, the random devices, dma-bufs and sync files are done, a3abab036 on `later/file-ops`, over the seventh system and not installed; [descriptors.md](descriptors.md) has the count of what each kind takes, the races and what is left. A start's calls that this branch frees waited 120 of its 886 ms, 116 of them in `getrandom`, `getcwd`, `eventfd2` and `prctl`.
+2. The 76 tables of operations, first timerfd, inotify, signalfd, pidfd and `/proc`. The reads of `/proc` are done with 94-3.2 ([proc-files.md](proc-files.md)). Signalfd, inotify, pidfd, the random devices, dma-bufs and sync files are done, a3abab036 on `later/file-ops`, over the seventh system and not installed; [descriptors.md](descriptors.md) has the count of what each kind takes, the races and what is left. A start's calls that this branch frees waited 120 of its 886 ms, 116 of them in `getrandom`, `getcwd`, `eventfd2` and `prctl`.
 3. The calls of file data, `pselect6`, `epoll_create`, pipes and memfds. `select`, `pselect6`, `epoll_create`, the making of a pipe and a seek in a memfd or another file of a tmpfs are done with step 2. Memfds are done with 94-4.4.
 
 ### 94-7 The network (fault 4; 8 tasks; waits for nothing)
