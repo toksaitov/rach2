@@ -72,7 +72,7 @@ What takes it inside a call that began without it, by `bkl_enter()`: `syscall_fs
 What else runs under it:
 
 * The 76 tables of file operations without `FILE_OPS_UNLOCKED`, in `/proc`, `/sys`, the terminals, input, sound, video, the DRM's helpers, KVM, VFIO, timerfd, inotify, signalfd, pidfd, message queues and io_uring. The 11 with it are the DRM device's, pipes, Unix sockets, epoll, eventfd, the null, zero and full devices, a KVM device's and vCPU's, and the MSR device's.
-* Every type of file system but ext2. tmpfs runs without it for lookups alone.
+* Every type of file system but ext2 and tmpfs, whose files left it with 94-4.4.
 * Every kernel thread, from its start and between its sleeps (`proc/process.c:1919`); 32 files make threads.
 * The interrupts of handlers without `ISR_UNLOCKED`: the PS/2 mouse, the clock, the SCI, the IOMMU's faults, the Sound Blaster, RTL8139, e1000, ath9k, VFIO, virtio's shared line, and every exception but the page fault.
 * 14 services of the boot processor's tick (`kernel.c:537`).
@@ -235,9 +235,9 @@ Done, and in the ninth system: the first commits of `later/no-passes` came with 
 ### 94-4 Names below the walk (fault 1; 4 tasks; waits for 94-2.1)
 
 1. ext2's changes of names without the big lock, with #6897.
-2. The calls that open, make, remove and rename. First a counter of why a call gives up without the lock. Done for the calls that make, link, remove and rename a name, eedb6ba8b on `later/name-changes`, which is in the ninth system: they walk once without the lock, and in a tmpfs take it for the change alone. [changes.md](changes.md) has the figures. Left are `mknod` and the creation by `open` in a tmpfs, which walk under the lock.
+2. The calls that open, make, remove and rename. First a counter of why a call gives up without the lock. Done for the calls that make, link, remove and rename a name, eedb6ba8b on `later/name-changes`, which is in the ninth system: they walk once without the lock, and in a tmpfs take it for the change alone. [changes.md](changes.md) has the figures. `mknod` and the creation by `open` in a tmpfs, which it left, are done with step 4.
 3. The calls of attributes, and the other calls of the group. Done on ext2 for `statfs` and for the calls that change a file's mode, owner, times or size, c195f6526b on `later/file-attributes`, over the fourteenth and not installed; [attributes.md](attributes.md) has the figures, the table of what each call reads and writes, and the races forced. `getdents64`, `readlink` and `access` on ext2 took no big lock before it. The size of a mapped file is done with 94-5.5. Left are the types with no lock of their own. A change of a name can still end after a bind's remount read-only has answered.
-4. tmpfs and the KRFFS root.
+4. tmpfs and the KRFFS root. The files in memory are done, 8e7b0905f6 on `later/memory-files`, over the fifteenth system and not installed; [memory-files.md](memory-files.md) has the figures, the table of the data with Linux's locks, and ten races forced. A start of Chromium made 85,460 calls into these files under the big lock, and makes 1,804. Those left are opens through `/proc/self/fd`, 94-6.2, `/dev/udmabuf` and the sandbox's `chroot`. The KRFFS root goes with 94-9's step 9: an installed system does not start from it, and its nodes move in memory.
 
 ### 94-5 Processes and their memory (fault 2; 5 tasks; waits for 94-2)
 
@@ -251,7 +251,7 @@ Done, and in the ninth system: the first commits of `later/no-passes` came with 
 
 1. The table: `dup`, `close_range` and the rest; an `open` and a `close` together take its lock twice and not six times (#6899). `dup`, `dup2` and `dup3` are done with the next step.
 2. The 76 tables of operations, first timerfd, inotify, signalfd, pidfd and `/proc`. Signalfd, inotify, pidfd, the random devices, dma-bufs and sync files are done, a3abab036 on `later/file-ops`, over the seventh system and not installed; [descriptors.md](descriptors.md) has the count of what each kind takes, the races and what is left. A start's calls that this branch frees waited 120 of its 886 ms, 116 of them in `getrandom`, `getcwd`, `eventfd2` and `prctl`.
-3. The calls of file data, `pselect6`, `epoll_create`, pipes and memfds. `select`, `pselect6`, `epoll_create`, the making of a pipe and a seek in a memfd or another file of a tmpfs are done with step 2. Memfds wait for tmpfs, 94-4.4.
+3. The calls of file data, `pselect6`, `epoll_create`, pipes and memfds. `select`, `pselect6`, `epoll_create`, the making of a pipe and a seek in a memfd or another file of a tmpfs are done with step 2. Memfds are done with 94-4.4.
 
 ### 94-7 The network (fault 4; 8 tasks; waits for nothing)
 
