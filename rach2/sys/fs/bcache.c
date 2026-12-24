@@ -1016,6 +1016,13 @@ struct buffer_wait {
                  * readers too; clear for a write-out */
 };
 
+/** Whether `turn` is at the block that the buffer `b` has now: a turn left at
+ * an earlier block of the buffer is not, nor is one that has ended. */
+static int turn_at(const struct buffer_wait *turn, const struct bbuf *b)
+{
+    return turn->buf == b && turn->dev == b->dev && turn->blk == b->blk;
+}
+
 /** The turn `b`'s queue has come to, or NULL with none asked for at the block
  * `b` has now: a turn left from an earlier block of the buffer is passed over,
  * so that it keeps nobody from this one. `cache_spin` is held. */
@@ -1028,7 +1035,7 @@ static struct buffer_wait *turn_first(const struct bbuf *b)
     }
     do {
         turn = turn->next;
-        if (turn->dev == b->dev && turn->blk == b->blk) {
+        if (turn_at(turn, b)) {
             return turn;
         }
     } while (turn != b->turns);
@@ -1318,7 +1325,7 @@ static void wait_unheld(struct bbuf *b, uint32_t flags)
  * decided as without the turn. A turn is at a block and not at its buffer,
  * which its owner's own miss may give another block meanwhile, as a write
  * through a loop device does, or a device that goes may empty: such a turn
- * keeps nobody out (`turn_first`).
+ * keeps nobody out, and its owner asks anew for the new block (`turn_at`).
  *
  * What a block waits for (`way_to`) may be changed as fast as it is written,
  * too: an `after` waits for a table block, which others give new blocks to name
@@ -1357,7 +1364,7 @@ static int turn_come(void *arg)
     const struct buffer_wait *turn = arg;
     struct bbuf *b = turn->buf;
     uint32_t flags = cache_lock();
-    int come = b->dev != turn->dev || b->blk != turn->blk ||
+    int come = !turn_at(turn, b) ||
                (turn_first(b) == turn && b->holder == -1 && (!turn->stores || !shared(b)));
 
     cache_unlock(flags);
@@ -1380,8 +1387,8 @@ static void turn_end(struct buffer_wait *turn)
     if (!b) {
         return;
     }
-    turn->buf = 0;
     flags = cache_lock();
+    turn->buf = 0;
     for (before = turn; before->next != turn; before = before->next) {
     }
     before->next = turn->next;
@@ -1440,7 +1447,7 @@ static void turn_ask(struct buffer_wait *turn, struct bbuf *b, int stores)
 /**
  * Wait for the turn `turn` at the buffer `met`, which the caller counted among
  * its waiters (`met_note`), for a caller that `stores` in it or writes it out.
- * The turn, when it is at another buffer, ends there first.
+ * The turn, when it is at another block, ends there first.
  */
 static void turn_next(struct buffer_wait *turn, struct buffer_wait *met, int stores)
 {
@@ -1448,7 +1455,7 @@ static void turn_next(struct buffer_wait *turn, struct buffer_wait *met, int sto
     uint32_t flags;
 
     met->buf = 0;
-    if (turn->buf != b) {
+    if (!turn_at(turn, b)) {
         turn_end(turn);
     }
     flags = cache_lock();
@@ -1526,14 +1533,14 @@ static void turns_count(struct sync_turns *turns, const struct bbuf *d)
     }
 }
 
-/** The turn on the way at the buffer `b`, or with `b` NULL a free one; NULL
- * with none. */
+/** The turn on the way at the block of the buffer `b` (`turn_at`), or with `b`
+ * NULL a free one; NULL with none. */
 static struct buffer_wait *way_turn(struct sync_turns *turns, const struct bbuf *b)
 {
     int i;
 
     for (i = 0; i < WAY_TURNS; i++) {
-        if (turns->way[i].buf == b) {
+        if (b ? turn_at(&turns->way[i], b) : !turns->way[i].buf) {
             return &turns->way[i];
         }
     }
@@ -1569,7 +1576,7 @@ static void turns_wait(struct sync_turns *turns, uint64_t blk, int stores)
     }
     for (i = 0; i < WAY_TURNS; i++) {
         turn = &turns->way[i];
-        if (turn->buf && turn->buf != b && turn->blk >= b->blk) {
+        if (turn->buf && !turn_at(turn, b) && turn->blk >= b->blk) {
             turn_end(turn);
         }
     }
@@ -2046,9 +2053,9 @@ static void way_turns(struct sync_turns *turns, struct bbuf *first, const struct
     }
     for (i = 0; i < WAY_TURNS; i++) {
         turn = &turns->way[i];
-        for (k = 0; k < n && way[k] != turn->buf; k++) {
+        for (k = 0; k < n && !turn_at(turn, way[k]); k++) {
         }
-        if (k == n && turn->buf != last) {
+        if (k == n && !turn_at(turn, last)) {
             turn_end(turn);
         }
     }

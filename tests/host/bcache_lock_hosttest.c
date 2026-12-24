@@ -1163,16 +1163,19 @@ static void rival_way_row(int after)
 }
 
 /**
- * Leave the caller's turn at a block it wrote, and have its own miss take the
- * buffer for another block. The turn must keep nobody from the new block, which
- * another process looks for without a wait, since a turn that did would make it
- * wait for an owner that knows nothing of it.
+ * Leave two turns of the caller at a block it wrote, one of them on the way of
+ * a write-out, and have its own miss take the buffer for another block. The
+ * turns must keep nobody from the new block, which another process looks for
+ * without a wait, since a turn that did would make it wait for an owner that
+ * knows nothing of it. And they must not pass for turns at the new block: the
+ * caller asks anew there, by a wait and on a way that has grown.
  */
 static void left_turn_row(void)
 {
     process_t *was = thread_proc;
+    struct sync_turns turns;
     struct buffer_wait turn;
-    struct bbuf *b, *left;
+    struct bbuf *b, *left, *last = 0;
     uint32_t flags, written = 0;
     unsigned i;
 
@@ -1187,7 +1190,9 @@ static void left_turn_row(void)
     bcache_dirty(left);
     bcache_release(left);
     wb_take();
+    turns_init(&turns);
     flags = cache_lock();
+    turn_ask(&turns.way[0], left, 0);
     turn_ask(&turn, left, 0);
     cache_unlock(flags);
     CHECK(write_one(left, 0) == 0 && !left->dirty, "the owner writes its block");
@@ -1196,6 +1201,7 @@ static void left_turn_row(void)
         b = bcache_get_blank(&disk, 100 + i);
         CHECK(b != 0, "the left turn's row fills the cache");
         if (b) {
+            last = b;
             bcache_release(b);
         }
     }
@@ -1216,6 +1222,21 @@ static void left_turn_row(void)
         }
     }
     thread_proc = was;
+    if (last) {
+        wb_take();
+        CHECK(!way_turn(&turns, left), "a turn left at an earlier block is none at the new one");
+        flags = cache_lock();
+        met_note(left, &turns.met);
+        cache_unlock(flags);
+        turn_next(&turn, &turns.met, 0);
+        CHECK(turn.buf == left && turn.blk == 30, "a wait asks anew for the buffer's new block");
+        turns.tries = WAY_TRIES;
+        way_turns(&turns, left, last);
+        CHECK(way_turn(&turns, left) && way_turn(&turns, left)->blk == 30,
+              "and so does a way that has grown");
+        turns_end(&turns);
+        wb_give();
+    }
     turn_end(&turn);
     CHECK(left->turns == 0 && left->waiters == 0, "the turn's end leaves the buffer as it was");
     printf("bcache_lock_hosttest: left turn: the new block %s\n", i ? "barred" : "free");
