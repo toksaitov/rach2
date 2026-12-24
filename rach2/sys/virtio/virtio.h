@@ -715,7 +715,9 @@ const pci_device_t *virtio_pci_function(const struct virtio_dev *d);
  * virtio-gpu puts its DRM card; the driver's directory,
  * /sys/bus/virtio/drivers/NAME, has a link to each device it has. The
  * shared region's transport shows no device, and the calls on its devices
- * do nothing. Every call runs under the big kernel lock.
+ * do nothing. A device is added and removed at boot or under
+ * `pci_rescan_lock`; the calls on a driver's binding come from the driver's
+ * probe and its end, which the driver keeps apart.
  */
 
 /** Add the device `d` below the directory `parent` of sysfs.h, named

@@ -603,7 +603,7 @@ static const struct vfs_mount *file_type_mount(const fd_entry_t *e);
  * marked unlocked (`file_ops_unlocked`) but an end of a FIFO of the KRFFS root,
  * which may be an orphan's last holder; of one whose `close` alone is
  * (FILE_OPS_ENDS_UNLOCKED), and of one with none, as /dev/null; of the
- * console, which releases nothing; of a file or
+ * console and the mouse, which release nothing; of a file or
  * directory of a type that sets `ends_unlocked`; and of a synthetic directory
  * or node, whose record frees itself. The end of the description judges what
  * it holds itself (`fd_ofd_unref`). It takes no lock.
@@ -621,7 +621,7 @@ static int fd_ends_unlocked(const fd_entry_t *e)
     if (e->ops) {
         return !e->ops->close || (e->ops->flags & FILE_OPS_ENDS_UNLOCKED) || file_ops_unlocked(e);
     }
-    return e->type == FD_TYPE_CONSOLE || e->type == FD_TYPE_SYNTH_DIR ||
+    return e->type == FD_TYPE_CONSOLE || e->type == FD_TYPE_MOUSE || e->type == FD_TYPE_SYNTH_DIR ||
            e->type == FD_TYPE_SYNTH_PATH || (m && vfs_mount_base(m)->type->ends_unlocked);
 }
 
@@ -8019,10 +8019,10 @@ static int32_t open_name_unlocked(struct open_file *ofd, const struct vfs_mount 
  * Whether the open of the synthetic node `vp` with `flags` runs under the big
  * lock: of one whose attributes do (`synth_attrs_big`), a followed descriptor's
  * or namespace's link among them, and of a file whose open needs that lock
- * (`procfs_open_big`). The open of a device that keeps nothing
- * (`devfs_opens_unlocked`) never does, nor that of another file of /proc or
- * /sys, for writing too, which asks who the caller is and makes a record of its
- * own.
+ * (`procfs_open_big`). The open of a device that keeps nothing or has locks of
+ * its own (`devfs_opens_unlocked`) never does, nor that of another file of
+ * /proc or /sys, for writing too, which asks who the caller is and makes a
+ * record of its own.
  */
 static int synth_open_big(const struct vpath *vp)
 {
@@ -9191,23 +9191,23 @@ long sys_openat2(isr_params_t *params)
 }
 
 /**
- * The console has no operations and needs no lock but its terminal's (tty.h). A
- * socket of the network has none either, and its calls and its release ask
- * `fd_net_unlocked`; a description that names a file is released by a file
- * system, but an end of a FIFO, which names the FIFO's file, moves bytes in its
- * pipe alone; and an operation that moves the description's offset
- * (`ops_offset_moves`) is one of a framebuffer, a log device or a disk, whose
- * data the big lock still guards. The mount of a device node or of a synthetic
- * node is not looked at: no operation of the object touches it, the end of the
- * description judges it and the file (`fd_ofd_unref`), and `open_device_node`
- * may add it once the descriptor is published, so that FD_MODE_READ_FREE and
- * FD_MODE_WRITE_FREE (`fd_mode_of`) must not depend on it. Linux's read_zero
- * and write_null take no lock whatever the file system of their node
- * (drivers/char/mem.c).
+ * The console has no operations and needs no lock but its terminal's (tty.h),
+ * and the mouse none but its queue's (`mouse_read_user`). A socket of the
+ * network has none either, and its calls and its release ask `fd_net_unlocked`;
+ * a description that names a file is released by a file system, but an end of a
+ * FIFO, which names the FIFO's file, moves bytes in its pipe alone; and an
+ * operation that moves the description's offset (`ops_offset_moves`) is one of
+ * a framebuffer, a log device or a disk, whose data the big lock still guards.
+ * The mount of a device node or of a synthetic node is not looked at: no
+ * operation of the object touches it, the end of the description judges it and
+ * the file (`fd_ofd_unref`), and `open_device_node` may add it once the
+ * descriptor is published, so that FD_MODE_READ_FREE and FD_MODE_WRITE_FREE
+ * (`fd_mode_of`) must not depend on it. Linux's read_zero and write_null take
+ * no lock whatever the file system of their node (drivers/char/mem.c).
  */
 int file_ops_unlocked(const fd_entry_t *e)
 {
-    if (e && e->type == FD_TYPE_CONSOLE) {
+    if (e && (e->type == FD_TYPE_CONSOLE || e->type == FD_TYPE_MOUSE)) {
         return 1;
     }
     if (!e || !e->ops || !(e->ops->flags & FILE_OPS_UNLOCKED) || e->type == FD_TYPE_SOCKET ||

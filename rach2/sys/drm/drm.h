@@ -2558,17 +2558,16 @@ void drm_sysfs_lease_event(struct drm_device *dev);
  */
 
 /** Make the entries of `dev`, whose `index` is set, and send their `add`
- * uevents; called by `drm_dev_register` under the big lock. 0, or -errno,
- * with nothing left made. */
+ * uevents; called by `drm_dev_register`. 0, or -errno, with nothing left
+ * made. */
 int32_t drm_sysfs_register(struct drm_device *dev);
 /** Send the `remove` uevents of `dev` and remove its entries, and the
- * platform device's directory when its registration made it. Under the big
- * lock. */
+ * platform device's directory when its registration made it. Waits for the
+ * reads of its files under way. */
 void drm_sysfs_unregister(struct drm_device *dev);
 /** Add the entries of a connector of a registered device, by its `index`,
  * and send its `add`; `drm_sysfs_register` adds those the device has, and
- * a driver calls this for one that comes later. 0, or -errno. Takes the big
- * lock, as the calls below that send an uevent do. */
+ * a driver calls this for one that comes later. 0, or -errno. */
 int32_t drm_sysfs_connector_add(struct drm_connector *connector);
 /** Remove a connector's entries, after its `remove`. */
 void drm_sysfs_connector_remove(struct drm_connector *connector);
@@ -2592,12 +2591,11 @@ void drm_debugfs_init(void);
  * `encoder-N/bridges` and each connector's `force` and `edid_override`, as
  * the device has them; and the links `dri/N` and `dri/(128 + N)` to it.
  * Every node holds a reference to the device, so its CRTCs and connectors
- * outlive every open of their files. Called by `drm_dev_register` under the
- * big lock, which keeps debugfs's names; a failure is logged and leaves the
- * device without files, as debugfs never fails a driver on Linux. */
+ * outlive every open of their files. Called by `drm_dev_register`; a
+ * failure is logged and leaves the device without files, as debugfs never
+ * fails a driver on Linux. */
 void drm_debugfs_register(struct drm_device *dev);
-/** Take `dev`'s files and links out of debugfs; for `drm_dev_unplug`, under
- * the big lock. */
+/** Take `dev`'s files and links out of debugfs; for `drm_dev_unplug`. */
 void drm_debugfs_unregister(struct drm_device *dev);
 /** The path from debugfs's root of the file `name` in `dev`'s directory,
  * `dri/DIR/name`, into the `cap` bytes at `path`, cut to fit: where a

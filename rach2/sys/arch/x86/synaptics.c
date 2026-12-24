@@ -565,17 +565,17 @@ static void set_position(uint16_t x_code, uint16_t y_code)
 }
 
 /**
- * Register the event device with the name, numbers and capabilities that
- * Linux's psmouse and `set_input_params` give an absolute Synaptics pad.
- * Returns 0, or -1 when every node is taken or the slots would not set up.
+ * Make the event device with the name, numbers and capabilities that Linux's
+ * psmouse and `set_input_params` give an absolute Synaptics pad. Returns 0, or
+ * -1 when every node is taken or the slots would not set up.
  */
-static int register_pad(void)
+static int make_pad(void)
 {
     uint8_t keys[EVDEV_KEY_BYTES];
     unsigned int i;
 
     k_memset(keys, 0, sizeof(keys));
-    pad = ps2mouse_register("SynPS/2 Synaptics TouchPad", PSMOUSE_SYNAPTICS, keys);
+    pad = ps2mouse_make("SynPS/2 Synaptics TouchPad", PSMOUSE_SYNAPTICS, keys);
     if (!pad) {
         return -1;
     }
@@ -774,7 +774,7 @@ int synaptics_sysfs_add(int dir)
         return 0;
     }
     attr.name = "disable_gesture";
-    attr.mode = 0644u;
+    attr.mode = 0644u | SYSFS_SHOW_FREE | SYSFS_STORE_OWN;
     attr.show = show_disable_gesture;
     attr.store = store_disable_gesture;
     h = sysfs_add_attr(dir, &attr, (void *)(uintptr_t)generation, 0);
@@ -822,13 +822,14 @@ int synaptics_init(void)
          ID_MODEL(info.identity), ID_MAJOR(info.identity), ID_MINOR(info.identity), info.model_id,
          info.capabilities, info.ext_cap, info.ext_cap_0c, info.ext_cap_10, info.board_id,
          info.firmware_id);
-    if (register_pad() < 0) {
+    if (make_pad() < 0) {
         klog(KLOG_WARN, "synaptics", "register: no event device for the touchpad");
         goto fallback;
     }
     toshiba_quirk();
     initialize();
     mouse_attach_touchpad(pad);
+    evdev_register(pad);
     pktcnt = 0;
     return 1;
 

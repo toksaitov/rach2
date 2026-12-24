@@ -1045,8 +1045,7 @@ static void con_settle(void)
  * console, as taking /fb does, so that the backlights light the master's
  * picture, then hand the screen, /fb and the keyboard over, and end a quiet
  * boot, whose history the console, detached, then shows when it takes the
- * screen back. Under `con_lock`. The blank of the console is still kept by
- * the big lock, since its timer runs under it. */
+ * screen back. Under `con_lock`. */
 static void con_hand_over(struct drm_device *dev)
 {
     uint32_t flags;
@@ -1055,9 +1054,7 @@ static void con_hand_over(struct drm_device *dev)
         return;
     }
     con.handed = 1;
-    bkl_enter();
     console_unblank_now();
-    bkl_exit();
     flags = console_lock();
     fbcon_detach(0);
     fb_hold();

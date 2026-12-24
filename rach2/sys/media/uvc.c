@@ -17,7 +17,6 @@
 #include "../lib/spinlock.h"
 #include "../mm/kheap.h"
 #include "../proc/mutex.h"
-#include "../proc/smp.h"
 #include "../rtc.h"
 #include "../usb/xhci.h"
 #include "v4l2.h"
@@ -728,26 +727,25 @@ static const struct sysfs_attr uvc_discarded_attr = {"uvc_discarded", 0444, uvc_
  * context, since sysfs may sleep and a pass may not. The interface's directory
  * is the USB core's, and goes with the device, taking the file with it; the
  * file reads the camera's slot, not its record, so it is safe after the record
- * has gone. Takes the big lock, on which the tables of /sys and the USB
- * core's directories there rest, once for a camera, or at each call while
- * /sys does not show the interface.
+ * has gone. The device is looked for in /sys by its generation, read while the
+ * camera is here, since its place in the USB core's table may be another's
+ * right after. Tried at each call while /sys does not show the interface; of
+ * two calls at once, one adds the file.
  */
 static void uvc_publish(struct uvc_camera *cam)
 {
+    uint32_t generation;
     int dir, h, index;
 
     if (cam->attr > 0) {
         return;
     }
-    /* The big lock comes first: the index is another device's only once
-     * kinputd has shown that one, under it. */
-    bkl_enter();
     mutex_lock(&cam->lock);
     index = cam->gone ? -1 : cam->function->index;
+    generation = index < 0 ? 0 : usb_core_generation(index);
     mutex_unlock(&cam->lock);
-    dir = index < 0 ? -ENODEV : usb_sysfs_interface(index, cam->vc_interface);
+    dir = usb_sysfs_interface(index, generation, cam->vc_interface);
     h = dir > 0 ? sysfs_add_attr(dir, &uvc_discarded_attr, 0, slot_key(cam->slot)) : 0;
-    bkl_exit();
     if (h > 0) {
         cam->attr = h;
     }
@@ -1163,11 +1161,11 @@ static const struct v4l2_dev_ops uvc_ops;
 /**
  * The sysfs directory of the VideoControl interface `key` names, the
  * device's index shifted left by 8 and the interface's number, or 0 when
- * /sys does not show it. kvideod's, under the big lock (`v4l2_register`).
+ * /sys does not show it. kvideod's (`v4l2_register`).
  */
 static int uvc_parent(int key)
 {
-    int dir = usb_sysfs_interface(key >> 8, key & 0xff);
+    int dir = usb_sysfs_interface(key >> 8, usb_core_generation(key >> 8), key & 0xff);
 
     return dir > 0 ? dir : 0;
 }

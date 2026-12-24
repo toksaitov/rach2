@@ -247,7 +247,8 @@ static const struct file_ops aux_fops = {aux_read,
                                          NULL,
                                          aux_llseek,
                                          FILE_OPS_POSITIONED | FILE_OPS_READS_UNLOCKED |
-                                             FILE_OPS_WRITES_UNLOCKED | FILE_OPS_ENDS_UNLOCKED};
+                                             FILE_OPS_WRITES_UNLOCKED | FILE_OPS_ENDS_UNLOCKED |
+                                             FILE_OPS_OPENS_UNLOCKED};
 
 /** /sys/class/drm_dp_aux_dev, made on its first use and kept, as Linux's
  * class lives while the DRM helpers do: its handle, or -errno. */
@@ -333,10 +334,11 @@ static int32_t aux_dev_add(struct intel_dp *dp)
     a->node.ops = &aux_fops;
     a->node.open = aux_open;
     a->node.priv = a;
+    a->dp = dp; /* before the node, whose open reads it */
     if ((h = devfs_node_register(&a->node)) != 0) {
+        a->dp = NULL;
         return h;
     }
-    a->dp = dp;
     if ((h = sysfs_add_dir(parent, a->devname)) > 0) {
         a->dir = h;
     }

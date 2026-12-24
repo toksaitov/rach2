@@ -156,8 +156,8 @@ static struct evdev the_dev;
 static uint16_t reported[16];
 static int nreported;
 
-struct evdev *evdev_register(const char *name, uint16_t bustype, uint16_t vendor, uint16_t product,
-                             const uint8_t *keys)
+struct evdev *evdev_make(const char *name, uint16_t bustype, uint16_t vendor, uint16_t product,
+                         const uint8_t *keys)
 {
     (void)vendor;
     (void)product;
@@ -171,6 +171,11 @@ void evdev_describe(struct evdev *dev, const char *phys, unsigned int flags)
 {
     (void)flags;
     dev->phys = phys;
+}
+
+void evdev_register(struct evdev *dev)
+{
+    (void)dev;
 }
 
 void acpi_report_key(struct evdev *dev, uint16_t code)

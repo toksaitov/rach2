@@ -1737,11 +1737,10 @@ static int vp_key(const pci_device_t *p)
 }
 
 /** Whether the driver of the device type `id` still takes a device and lets
- * go of it under the big lock: the disks', the console's and the input
- * devices'. */
+ * go of it under the big lock: the disks' and the console's. */
 static int vp_child_big(uint16_t id)
 {
-    return id == VIRTIO_ID_BLOCK || id == VIRTIO_ID_CONSOLE || id == VIRTIO_ID_INPUT;
+    return id == VIRTIO_ID_BLOCK || id == VIRTIO_ID_CONSOLE;
 }
 
 /**

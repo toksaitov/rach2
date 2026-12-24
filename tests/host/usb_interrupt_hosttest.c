@@ -49,22 +49,17 @@ static uint32_t irq_flags;
 /* The milliseconds passed on to the controllers and to the core. */
 static uint32_t advanced_ms;
 static uint32_t stepped_ms;
-/* The microseconds `timer_now_us` gives, whether the scheduler runs, the holds
- * of the big lock and of the passes' mutex, and the wakes of the thread's
- * queue. */
+/* The microseconds `timer_now_us` gives, whether the scheduler runs, the hold
+ * of the passes' mutex, and the wakes of the thread's queue. */
 static uint32_t now_us;
 static int scheduler_on;
-static int big_lock_held;
 static int pass_held;
 static int wakes;
-/* Whether the last step ran with interrupts on, under the passes' mutex alone,
- * and its change of the input devices (`usb_call_begin`) under the big lock
- * too; and the microseconds the step's own work, that change and a take of
- * the big lock are to last. */
+/* Whether the last step ran with interrupts on and under the passes' mutex, and
+ * the microseconds it is to last. */
 static int step_irq_on;
-static int step_alone;
-static int step_called;
-static uint32_t step_us, call_us, take_us;
+static int step_held;
+static uint32_t step_us;
 static int fails;
 
 #define CHECK(what, condition)                                  \
@@ -166,19 +161,6 @@ uint32_t timer_now_us(void)
 int sched_is_enabled(void)
 {
     return scheduler_on;
-}
-
-/** Count a hold of the big lock, got after `take_us`. */
-void bkl_enter(void)
-{
-    now_us += take_us;
-    big_lock_held++;
-}
-
-/** End a hold of the big lock. */
-void bkl_exit(void)
-{
-    big_lock_held--;
 }
 
 /** Take the passes' mutex when nobody holds it. */
@@ -415,19 +397,15 @@ int xhci_interrupt_note(struct xhci_ctrl *hc)
     return 1;
 }
 
-/** Count the milliseconds passed on, note the locks and the interrupt flag
- * the step runs with, change the input devices as the HID driver does, and
- * make `late_vector` pending, as a message that arrives during the step. */
+/** Count the milliseconds passed on, note the mutex and the interrupt flag
+ * the step runs with, and make `late_vector` pending, as a message that arrives
+ * during the step. */
 void usb_core_step(uint32_t elapsed_ms)
 {
     stepped_ms += elapsed_ms;
     step_irq_on = kirq_enabled();
-    step_alone = big_lock_held == 0 && pass_held;
+    step_held = pass_held;
     now_us += step_us;
-    usb_call_begin();
-    step_called = big_lock_held == 1 && pass_held;
-    now_us += call_us;
-    usb_call_end();
     if (late_vector >= 0) {
         pending_vector = late_vector;
     }
@@ -628,23 +606,20 @@ static void check_sources(void)
     CHECK("an empty drain does not count", usb_fallback_count() == 1);
 }
 
-/** usb/pump's figures of a pass whose step, call and take of the big lock last
- * a known time each, 31 us after the interrupt it is for. */
+/** usb/pump's figures of a pass whose step lasts a known time, 31 us after the
+ * interrupt it is for. */
 static void check_figures(void)
 {
     reset(1);
     controllers[0].messages = 1;
     usb_interrupts_start();
-    step_us = 200;
-    call_us = 40;
-    take_us = 9;
+    step_us = 249;
     usb_msi_handler(NULL);
     now_us += 31;
     usb_serve_idle();
     CHECK("the longest step is the whole of it", pump_step_max == 249);
-    CHECK("the longest hold and wait are the call's", pump_hold_max == 40 && pump_wait_max == 9);
     CHECK("the longest delay is from the interrupt", pump_delay_max == 280);
-    step_us = call_us = take_us = 0;
+    step_us = 0;
 }
 
 /** `usb_idle_ticks` with the scheduler on, as an idle entry asks it. */
@@ -821,9 +796,8 @@ int main(void)
     usb_serve_idle();
     CHECK("a pass after a gap of five ticks passes their milliseconds on",
           advanced_ms == 5u * (1000u / TICK_HZ) && stepped_ms == 5u * (1000u / TICK_HZ));
-    CHECK("a step runs with interrupts on, without the big lock", step_irq_on && step_alone);
-    CHECK("which a call of a driver alone is made under", step_called);
-    CHECK("and both locks are given back", big_lock_held == 0 && !pass_held);
+    CHECK("a step runs with interrupts on, under the passes' mutex", step_irq_on && step_held);
+    CHECK("which is given back", !pass_held);
     advanced_ms = stepped_ms = 0;
     kernel_ticks += TICK_HZ;
     usb_serve_idle();

@@ -326,7 +326,6 @@ struct bkl_tick_count {
     uint64_t cycles;
     uint64_t max;
     uint32_t calls;
-    uint32_t held; /* the calls that ran under the big lock */
 };
 struct bkl_tick_cpu {
     volatile uint32_t seq;
@@ -336,12 +335,11 @@ struct bkl_tick_cpu {
 static struct bkl_tick_cpu bkl_ticks[NR_CPUS];
 static volatile uint32_t bkl_tick_gen;
 static const char *const bkl_tick_names[BKL_TICK_ROWS] = {
-    "clock",   "account",    "hda",       "block_lag", "block_request", "speaker",
-    "i915",    "vkms",       "vblank",    "usb",       "lock",          "load",
-    "netdev",  "netconsole", "ath9k",     "tcp",       "ip_frag",       "ip6",
-    "netlink", "ip_loop",    "input",     "platform",  "console",       "klog",
-    "rearm",   "nested",     "interrupt", "stale",     "enter",         "slice_end",
-    "service", "sched",      "count",     "vdso",      "gap",           "queue"};
+    "clock", "account", "hda",       "block_lag", "block_request", "speaker",    "i915",
+    "vkms",  "vblank",  "usb",       "load",      "netdev",        "netconsole", "ath9k",
+    "tcp",   "ip_frag", "ip6",       "netlink",   "ip_loop",       "platform",   "console",
+    "klog",  "rearm",   "interrupt", "stale",     "enter",         "slice_end",  "service",
+    "sched", "count",   "vdso",      "gap",       "queue"};
 
 /* The probes an open-addressed table makes before it gives up. */
 #define BKL_PROBES 32
@@ -806,9 +804,7 @@ static void bkl_hold_end(struct percpu *cpu)
     }
 }
 
-/** Charge the cycles from `start` to now to row `row`, as a call that ran under
- * the big lock when `held` is 1 and without it when 0; now. */
-static uint64_t tick_charge(int row, uint64_t start, uint32_t held)
+uint64_t bkl_tick_charge(int row, uint64_t start)
 {
     uint64_t now = arch_cycles(), spent = now - start;
     struct bkl_tick_cpu *mine = &bkl_ticks[arch_cpu_id()];
@@ -822,7 +818,6 @@ static uint64_t tick_charge(int row, uint64_t start, uint32_t held)
         mine->gen = gen;
     }
     c->calls++;
-    c->held += held;
     c->cycles += spent;
     if (spent > c->max) {
         c->max = spent;
@@ -830,16 +825,6 @@ static uint64_t tick_charge(int row, uint64_t start, uint32_t held)
     k_barrier();
     mine->seq++;
     return now;
-}
-
-uint64_t bkl_tick_charge(int row, uint64_t start)
-{
-    return tick_charge(row, start, 0);
-}
-
-uint64_t bkl_tick_charge_held(int row, uint64_t start)
-{
-    return tick_charge(row, start, 1);
 }
 
 /** This processor's tallies of the current generation, zeroed when they
@@ -1768,7 +1753,6 @@ static void tick_rows_add(int c, struct bkl_tick_count *sum)
     }
     for (row = 0; row < BKL_TICK_ROWS; row++) {
         sum[row].calls += rows[row].calls;
-        sum[row].held += rows[row].held;
         sum[row].cycles += rows[row].cycles;
         if (rows[row].max > sum[row].max) {
             sum[row].max = rows[row].max;
@@ -1793,7 +1777,7 @@ int32_t smp_tick_show(void *data, char *buf, uint32_t cap)
     t.buf = buf;
     t.cap = cap;
     t.len = 0;
-    text_str(&t, "part calls cycles us max_us held\n");
+    text_str(&t, "part calls cycles us max_us\n");
     for (row = 0; row < BKL_TICK_ROWS; row++) {
         text_str(&t, bkl_tick_names[row]);
         text_ch(&t, ' ');
@@ -1804,8 +1788,6 @@ int32_t smp_tick_show(void *data, char *buf, uint32_t cap)
         text_dec(&t, timer_cycles_us(snap[row].cycles));
         text_ch(&t, ' ');
         text_dec(&t, timer_cycles_us(snap[row].max));
-        text_ch(&t, ' ');
-        text_dec(&t, snap[row].held);
         text_ch(&t, '\n');
     }
     return (int32_t)t.len;
@@ -2254,16 +2236,12 @@ int bkl_spin_ok(int cpu)
     return bkl_claim == 0 && (cpu < 0 || cpu >= NR_CPUS || !cpu_table[cpu].wake_bkl_waiting);
 }
 
-/** `bkl_try_enter`, which also takes a lock that `me` has claimed: the number
- * plus one of this processor, or 0 for a caller that has claimed nothing. */
-static int bkl_try(unsigned int me)
+int bkl_try_enter(void)
 {
     struct percpu *cpu = this_cpu();
 
     if (cpu->bkl_depth == 0) {
-        unsigned int claim = bkl_claim;
-
-        if (bkl_word || (claim != 0 && claim != me) || arch_atomic_xchg(&bkl_word, 1u) != 0) {
+        if (bkl_word || bkl_claim != 0 || arch_atomic_xchg(&bkl_word, 1u) != 0) {
             return 0;
         }
         cpu->bkl_since = arch_cycles();
@@ -2273,38 +2251,6 @@ static int bkl_try(unsigned int me)
     }
     cpu->bkl_depth++;
     return 1;
-}
-
-int bkl_try_enter(void)
-{
-    return bkl_try(0);
-}
-
-/** An interrupt in the wait may take the lock, and this processor's claim with
- * it, which a later round makes again. The tick does not switch a kernel
- * thread and it does not sleep here, so it stays on the processor it claims
- * for. */
-void bkl_enter_open(void)
-{
-    unsigned int me;
-    uint32_t spins = 0;
-
-    arch_irq_disable();
-    lockdep_bkl_acquire((uintptr_t)(const char *)__builtin_return_address(0));
-    me = (unsigned int)arch_cpu_id() + 1u;
-    while (!bkl_try(me)) {
-        if (spins < BKL_CLAIM_AFTER) {
-            spins++;
-        } else if (bkl_claim == 0) {
-            (void)arch_atomic_cmpxchg(&bkl_claim, 0u, me);
-        }
-        arch_irq_enable();
-        arch_relax();
-        arch_irq_disable();
-    }
-    if (bkl_claim == me) {
-        (void)arch_atomic_cmpxchg(&bkl_claim, me, 0u);
-    }
 }
 
 /** Let go of the lock this processor holds: give a loan back to its lender,

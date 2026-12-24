@@ -50,8 +50,8 @@
  * wait the pages and madvise state are looked up again. The engines'
  * requests, rings and submission are under each engine's `lock`.
  *
- * The driver runs without the big lock, which it takes only to start its worker
- * and to leave the memory notifier's list. The order, outermost first: a DRM
+ * The driver runs without the big lock, which it takes only to leave the
+ * memory notifier's list. The order, outermost first: a DRM
  * device's `mode_lock`; a file's context list lock (`struct i915_file`); the
  * GEM lock, then the other locks of objects, which may sleep; a reservation's
  * lock; then the locks of the hardware, which a holder takes with interrupts
@@ -552,7 +552,10 @@ struct i915_gt {
     uint32_t wa_lost; /* workarounds the chip did not keep, since the bind */
     uint64_t hc_next;
     uint64_t retire_next;
+    /* The state kept of the first hang, a reference of its own, and the lock
+     * under which it is set, taken a reference of and dropped. */
     struct i915_gpu_error *error;
+    struct spinlock error_lock;
     uint8_t submit_listed;
     uint8_t submit_gone;
     volatile uint32_t submit_held;
@@ -4922,6 +4925,7 @@ struct i915_error_engine {
  * and each engine's state.
  */
 struct i915_gpu_error {
+    volatile uint32_t refs; /* the maker's, the device's and each reader's */
     uint64_t ticks;
     uint32_t engine_mask;
     char reason[80];
@@ -4939,8 +4943,8 @@ struct i915_gpu_error {
  * Capture the GPU's state now, as Linux's i915_gpu_coredump, with the
  * engines of `engine_mask` that have an incomplete request on the chip
  * marked hung and `reason` kept, but no message
- * made and nothing kept by the device. The caller owns the state and
- * frees it with `kfree`.
+ * made and nothing kept by the device. The caller has the state's one
+ * reference and drops it with `i915_gpu_error_put`.
  *
  * @return the state, or NULL when memory is short.
  */
@@ -4956,8 +4960,17 @@ struct i915_gpu_error *i915_gpu_coredump(struct drm_i915_private *i915, uint32_t
 void i915_gpu_error_capture(struct drm_i915_private *i915, uint32_t engine_mask,
                             const char *reason);
 
-/** Free the kept error state, as Linux's i915_reset_error_state. */
+/** Let go of the kept error state, as Linux's i915_reset_error_state; a
+ * reader that has a reference keeps it until its `i915_gpu_error_put`. */
 void i915_gpu_error_clear(struct drm_i915_private *i915);
+
+/** A reference to the kept error state, or NULL when there is none, as
+ * Linux's i915_first_error_state. */
+struct i915_gpu_error *i915_gpu_error_get(struct drm_i915_private *i915);
+
+/** Drop a reference to `err`, or nothing for NULL; the last frees it, as
+ * Linux's i915_gpu_coredump_put. */
+void i915_gpu_error_put(struct i915_gpu_error *err);
 
 /**
  * Count a hang that `ce`'s request caused, at the tick `now`, as Linux's

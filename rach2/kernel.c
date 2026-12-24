@@ -1839,7 +1839,6 @@ static void enter_program(struct mm *mm, const char *name, uintptr_t entry, uint
     if (init_pid == 0) {
         init_pid = user_proc->pid;
         user_proc->tg->unkillable = !debug_shell_is_home;
-        bkl_timer_thread_make();
         work_threads_start();
         platform_threads_start();
         hda_thread_start();

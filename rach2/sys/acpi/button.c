@@ -69,10 +69,11 @@ static struct button *button_new(const struct button_kind *k)
     b = &buttons[nbuttons++];
     k_memset(keys, 0, sizeof(keys));
     keys[k->key / 8] |= (uint8_t)(1u << (k->key % 8));
-    b->dev = evdev_register(k->name, EVDEV_BUS_HOST, 0, k->product, keys);
+    b->dev = evdev_make(k->name, EVDEV_BUS_HOST, 0, k->product, keys);
     evdev_describe(b->dev, k->phys, 0);
     b->key = k->key;
     b->what = k->what;
+    evdev_register(b->dev);
     return b;
 }
 

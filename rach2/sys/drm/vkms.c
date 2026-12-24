@@ -768,8 +768,7 @@ static void composer_main(void)
 }
 
 /** Start the composer thread on the first CRC source that needs it: 0, or
- * -ENOMEM. The list of processes is the big lock's, which is taken for the
- * new thread alone. */
+ * -ENOMEM. */
 static int32_t composer_start(struct vkms_device *v)
 {
     process_t *p;
@@ -777,9 +776,7 @@ static int32_t composer_start(struct vkms_device *v)
     if (v->composer_started) {
         return 0;
     }
-    bkl_enter();
     p = kthread_create("kvkms", composer_main);
-    bkl_exit();
     if (!p) {
         klog(KLOG_ERR, "vkms", "composer: refused: no record or stack for it");
         return -ENOMEM;
