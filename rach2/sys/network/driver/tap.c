@@ -1411,10 +1411,10 @@ static void tap_close(fd_entry_t *e)
     t->count = 0;
     b = t->backend;
     t->backend = 0;
-    spin_unlock_irqrestore(&tap_lock, flags);
     if (b && b->gone) {
         b->gone(b);
     }
+    spin_unlock_irqrestore(&tap_lock, flags);
     wq_wake_all(&t->wq);
     netdev_carrier_changed(&t->nd);
     klog(KLOG_INFO, "tap", "%s: detached", t->nd.name);
@@ -1442,10 +1442,10 @@ void tap_ns_gone(const struct netns *ns)
         t->count = 0;
         b = t->backend;
         t->backend = 0;
-        spin_unlock_irqrestore(&tap_lock, flags);
         if (b && b->gone) {
             b->gone(b);
         }
+        spin_unlock_irqrestore(&tap_lock, flags);
         wq_wake_all(&t->wq);
         tap_remove(t);
         t->used = held;
