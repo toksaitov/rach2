@@ -1,6 +1,6 @@
 # 95 ext4: the plan
 
-One milestone on the branch `milestone/95-ext4`. It moves the installed system to ext4, with ext2 and ext3 as formats that Rach2 starts from, reads and writes as well. Drafted on 24 December 2026, written new on 25 December, and written again the same night after [two reviews](#the-reviews). It waits for approval. Nothing is built.
+One milestone on the branch `milestone/95-ext4`. It moves the installed system to ext4, with ext2 and ext3 as formats that Rach2 starts from, reads and writes as well. Drafted on 24 December 2026, written new on 25 December, and written again the same night after [two reviews](#the-reviews). The owner approved it whole on 25 December, with the team's five loops; the Mac's three stay stopped.
 
 The first draft made ext3 a release of its own on the way. The journal is still the first need, but it is now built beside the rest and not before it. A line of Linux below is of 6.12.115, a line of ours of master aa7334cee3, a line of e2fsprogs of 1.47.4.
 
@@ -452,7 +452,7 @@ They run side by side, in memory, on volumes of 64 to 512 MiB, and each fault is
 * `data=ordered` as the only mode.
 * The change of the LENOVO's three volumes after the release, out to the external disk and back as above, with the second copy on the Mac's disk, partition 3 first, at a time the owner names.
 * ext4 for new installations.
-* Whether the Mac's three loops run.
+* The team's five loops. The Mac's three stay stopped, so the left column of [the hours](#the-hours) holds.
 
 ## The reviews
 
