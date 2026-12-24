@@ -202,6 +202,19 @@ static int log_find(struct ext2_mount *em, const struct jbd2_volume *vol, const 
     return rc;
 }
 
+/** The volume of `em` as a replay sees it, past the cache, in `*vol`. */
+static void log_volume(struct ext2_mount *em, struct jbd2_volume *vol)
+{
+    vol->arg = em;
+    vol->read = past_read;
+    vol->write = past_write;
+    vol->flush = past_flush;
+    vol->first = em->first_data;
+    vol->blocks = em->blocks;
+    vol->block_size = em->block_size;
+    vol->pages = EXT2_LOG_PAGES;
+}
+
 int ext2_log_load(struct ext2_mount *em, int how)
 {
     struct jbd2_recovery found;
@@ -209,14 +222,7 @@ int ext2_log_load(struct ext2_mount *em, int how)
     const char *why;
     int rc;
 
-    vol.arg = em;
-    vol.read = past_read;
-    vol.write = past_write;
-    vol.flush = past_flush;
-    vol.first = em->first_data;
-    vol.blocks = em->blocks;
-    vol.block_size = em->block_size;
-    vol.pages = EXT2_LOG_PAGES;
+    log_volume(em, &vol);
     jbd2_log_close(&em->log.place);
     rc = log_find(em, &vol, &why);
     if (rc == 0) {
@@ -253,6 +259,22 @@ static void error_take(struct ext2_mount *em)
 {
     if (em->log.error != 0) {
         (void)ext2_state_change(em, EXT2_ERROR_FS, 0);
+    }
+}
+
+/** Take that error out of the journal, whose log is not open yet or no more,
+ * now that the volume's state has it on the medium. One that stays, since the
+ * device failed, is told again by the next mount. */
+static void error_clear(struct ext2_mount *em)
+{
+    struct jbd2_recovery found;
+    struct jbd2_volume vol;
+
+    if (em->log.error != 0) {
+        log_volume(em, &vol);
+        if (jbd2_recover(&vol, &em->log.place, JBD2_CLEAR, &found) == 0) {
+            em->log.error = 0;
+        }
     }
 }
 
@@ -308,6 +330,9 @@ int ext2_log_leave(struct ext2_mount *em)
         empty = ext2_orphan_open(em) == 0 && ext2_orphan_file_empty(em);
     }
     rc = marks_clear(em, empty);
+    if (rc == 0) {
+        error_clear(em);
+    }
     ext2_orphan_close(em);
     jbd2_log_close(&em->log.place);
     return rc;
@@ -438,6 +463,7 @@ int ext2_log_begin(struct ext2_mount *em, const char **why)
         rc = marks_set(em);
     }
     if (rc == 0) {
+        error_clear(em);
         rc = log_open(em, share);
         if (rc != 0) {
             (void)marks_clear(em, ext2_orphan_file_empty(em));

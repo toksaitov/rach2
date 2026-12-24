@@ -217,13 +217,14 @@ uint32_t jbd2_crc_be(const uint32_t *table, uint32_t crc, const uint8_t *p, uint
 #define JBD2_LEAVE  0 /* not a block of it is read or written */
 #define JBD2_REPLAY 1
 #define JBD2_WIPE   2 /* what the log holds is out of date: it is made empty */
+#define JBD2_CLEAR  3 /* never chosen: only the error of an earlier mount goes */
 
 /**
- * What a mount does about the journal of a volume, whose needs_recovery flag
- * is `needs`, as Linux decides it: a read-only mount (`read_only`) replays
- * too. Returns one of the three above; -EROFS when a replay is needed and the
- * device takes no write (`device_read_only`); or -EINVAL when it is needed
- * and `noload` forbids it on a writable mount.
+ * What a mount does about the journal of a volume, whose needs_recovery flag is
+ * `needs`, as Linux decides it: a read-only mount (`read_only`) replays too.
+ * Returns one of the first three above; -EROFS when a replay is needed and the
+ * device takes no write (`device_read_only`); or -EINVAL when it is needed and
+ * `noload` forbids it on a writable mount.
  */
 int jbd2_mount_choice(int needs, int read_only, int device_read_only, int noload);
 
@@ -236,7 +237,8 @@ struct jbd2_recovery {
     uint32_t revoked;      /* the blocks passed over for one */
     uint32_t sequence;     /* the ID the next transaction gets, one behind every
                               ID the log may hold, of an empty log too */
-    uint32_t error;        /* the superblock's s_errno, which stays there */
+    uint32_t error;        /* the superblock's s_errno, which stays there until
+                              JBD2_CLEAR */
 };
 
 /**
@@ -245,6 +247,10 @@ struct jbd2_recovery {
  * revoked by the same or a later one left out; then a flush, the journal's
  * superblock with an empty log, and a flush. Interrupted at any write it
  * leaves a volume that a second replay brings to the same end.
+ *
+ * With JBD2_CLEAR only the superblock's error is taken away, and flushed, and
+ * the log is as it was. A mount asks for it once the volume's own superblock
+ * has the error on the medium, as Linux's `ext4_clear_journal_err` does.
  *
  * The first transaction that is not whole ends the log. A wrong checksum is
  * judged as Linux's `do_one_pass` does. It ends the log too where the block

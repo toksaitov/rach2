@@ -1,0 +1,1646 @@
+/*
+ * ext2_journal_hosttest.c: the mount, the remount and the unmount of a volume
+ * with a journal (rach2/sys/fs/ext2_journal.c, ext2_super.c), and the blocks
+ * its allocator holds back until a commit (ext2_alloc.c), under the whole ext2
+ * driver with the real journal, on volumes that the host's mke2fs makes.
+ *
+ * host-tools: mke2fs e2fsck
+ * host-deps: tests/host/compat/command_host.c tests/host/compat/fixdir_host.c
+ * host-deps: tools/etude/capture.c tools/etude/posix/exec.c
+ * host-deps: tools/etude/posix/keeper.c tools/etude/posix/process.c
+ * host-cflags: -I tools/etude/include
+ * host-deps: rach2/sys/fs/ext2xattr.c rach2/sys/fs/posixacl.c
+ * host-deps: rach2/sys/fs/ext2_alloc.c rach2/sys/fs/ext2_batch.c
+ * host-deps: rach2/sys/fs/ext2_check.c rach2/sys/fs/ext2_dir.c
+ * host-deps: rach2/sys/fs/ext2_file.c rach2/sys/fs/ext2_acl.c
+ * host-deps: rach2/sys/fs/ext2_admit.c rach2/sys/fs/ext2_inode.c
+ * host-deps: rach2/sys/fs/ext2_map.c rach2/sys/fs/ext2_meta.c
+ * host-deps: rach2/sys/fs/ext2_names.c rach2/sys/fs/ext2_order.c
+ * host-deps: rach2/sys/fs/ext2_path.c rach2/sys/fs/ext2_super.c
+ * host-deps: rach2/sys/fs/ext2_sync.c rach2/sys/fs/ext2_xattr_ops.c
+ * host-deps: rach2/sys/fs/ext2_orphan.c rach2/sys/fs/ext2_journal.c
+ * host-deps: rach2/sys/fs/ext2_tx.c rach2/sys/fs/crc32c.c
+ * host-deps: rach2/sys/fs/jbd2_tx.c rach2/sys/fs/jbd2_revoke.c
+ * host-deps: rach2/sys/fs/jbd2_commit.c rach2/sys/fs/jbd2_checkpoint.c
+ * host-deps: rach2/sys/fs/jbd2_recover.c
+ * host-deps: rach2/sys/fs/ext4_extents.c rach2/sys/fs/ext4_htree.c
+ * host-deps: rach2/sys/fs/ext4_hash.c rach2/sys/fs/ext4_csum.c
+ * host-deps: rach2/sys/fs/ext2.c rach2/sys/fs/bcache.c rach2/sys/fs/fatcommon.c
+ * host-deps: rach2/sys/block/chain.c rach2/sys/fs/sleeplock.c
+ * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
+ * host-deps: tests/host/compat/ext2_around_host.c
+ * host-deps: tests/host/compat/disks_one.c tests/host/compat/kheap_host.c
+ * host-deps: tests/host/compat/ids_root.c tests/host/compat/walkseq_host.c
+ * host-deps: tests/host/compat/buffer_kernel.c
+ * host-deps: tests/host/compat/blockmax_host.c
+ * host-deps: tests/host/compat/pressure_host.c tests/host/compat/atomic_host.c
+ * host-deps: tests/host/compat/frames_host.c tests/host/compat/mutex_none.c
+ * host-deps: tests/host/compat/kirq_on.c tests/host/compat/kirq_none.c
+ * host-deps: tests/host/compat/fsize_none.c tests/host/compat/spin_none.c
+ * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/rcu_none.c
+ * host-deps: tests/host/compat/dcache_none.c tests/host/compat/psi_none.c
+ * host-deps: tests/host/compat/filemap_none.c
+ *
+ * One thread does everything: no thread of the journal runs, so whoever waits
+ * for a commit makes it (`jbd2_turn_here`).
+ *
+ * The disk has a cache of its own, which a flush puts on its medium, and keeps
+ * a record of every write and flush of a row. Afterwards each of them is judged
+ * as the moment the power went, once with what the disk had not flushed lost
+ * and once with a part of it there:
+ *
+ * - A volume that does not say `needs_recovery` is whole as it is: `e2fsck`
+ *   finds no journal to replay and no fault but the orphans that a mount to
+ *   read leaves.
+ * - On any other `e2fsck` replays the journal and finds no fault but orphans.
+ * - This driver mounts it, and leaves it whole.
+ * - What was synced is there, and no file has a byte that is not its own.
+ * - The error of a mount that stopped has moved from the journal into the
+ *   volume's state, and `e2fsck` finds no fault then but the orphans, whose
+ *   list neither it nor a mount goes by any more.
+ *
+ * The groups run alone with --NAME-only: life, again, held, abort and options.
+ * The test includes no hosted header, as ext2_hosttest.c does not.
+ */
+#include "../../rach2/sys/block/disk.h"
+#include "../../rach2/sys/fs/ext2.h"
+#include "../../rach2/sys/fs/ext2_internal.h"
+#include "../../rach2/sys/fs/jbd2.h"
+#include "../../rach2/sys/proc/sched.h"
+#include "../../rach2/sys/proc/tgroup.h"
+#include "command_host.h"
+#include "fixdir_host.h"
+
+extern int printf(const char *fmt, ...);
+extern int snprintf(char *s, unsigned long n, const char *fmt, ...);
+extern int vsnprintf(char *s, unsigned long n, const char *fmt, __builtin_va_list ap);
+extern int remove(const char *path);
+extern int setenv(const char *name, const char *value, int overwrite);
+extern void exit(int status);
+extern void *fopen(const char *path, const char *mode);
+extern int fseek(void *f, long off, int whence);
+extern long ftell(void *f);
+extern unsigned long fread(void *buf, unsigned long size, unsigned long n, void *f);
+extern unsigned long fwrite(const void *buf, unsigned long size, unsigned long n, void *f);
+extern int fclose(void *f);
+extern int fflush(void *f);
+extern char *strstr(const char *s, const char *needle);
+extern unsigned long strlen(const char *s);
+extern int strcmp(const char *a, const char *b);
+extern int strncmp(const char *a, const char *b, unsigned long n);
+extern int memcmp(const void *a, const void *b, unsigned long n);
+extern void *memcpy(void *to, const void *from, unsigned long n);
+extern void *memset(void *p, int c, unsigned long n);
+extern void *calloc(unsigned long n, unsigned long size);
+extern void free(void *p);
+
+extern struct disk disks_one;             /* compat/disks_one.c */
+extern void (*blockmax_flush_hook)(void); /* called by the next `block_flush` */
+extern int blockmax_flush_rc;             /* what `block_flush` answers */
+extern long kheap_host_blocks;            /* the kernel's blocks in use */
+
+static int fails;
+static const char *row = "", *step = "";
+
+/** Count and print a failed check of the row. */
+static void check(int ok, const char *fmt, ...)
+{
+    __builtin_va_list ap;
+    char text[400];
+
+    if (ok) {
+        return;
+    }
+    __builtin_va_start(ap, fmt);
+    vsnprintf(text, sizeof(text), fmt, ap);
+    __builtin_va_end(ap);
+    if (++fails <= 30) {
+        printf("FAIL: %s: %s: %s\n", row, step, text);
+        fflush(0);
+    }
+}
+
+/** Zeroed memory that the test cannot go on without. */
+static void *memory(unsigned long bytes)
+{
+    void *p = calloc(1, bytes);
+
+    if (!p) {
+        printf("ext2_journal_hosttest: no memory\n");
+        exit(1);
+    }
+    return p;
+}
+
+static uint32_t dice = 1;
+
+/** The next number below `n` of a fixed series. */
+static uint32_t roll(uint32_t n)
+{
+    dice = dice * 1103515245u + 12345u;
+    return (dice >> 16) % n;
+}
+
+/* ---- the kernel around the driver ---- */
+
+static struct tgroup group;
+static const struct cred root_cred = {.refs = 1, .id = 1};
+static process_t proc = {.tg = &group, .cred = &root_cred};
+struct percpu cpu_table[NR_CPUS] = {{.current = &proc}};
+
+/* The records since the last mount, a line each, as many as fit. */
+static char records[8192];
+
+/** Print the panic's message and exit with status 3. */
+void k_panic(const char *s)
+{
+    printf("ext2_journal_hosttest: %s: %s: panic: %s\nrecords:\n%s", row, step, s, records);
+    exit(3);
+}
+
+/** Keep the record. */
+void klog(int level, const char *sys, const char *fmt, ...)
+{
+    __builtin_va_list ap;
+    unsigned long used = strlen(records);
+
+    (void)level;
+    (void)sys;
+    if (used + 256 < sizeof(records)) {
+        __builtin_va_start(ap, fmt);
+        vsnprintf(records + used, 254, fmt, ap);
+        __builtin_va_end(ap);
+        used += strlen(records + used);
+        records[used] = '\n';
+        records[used + 1] = 0;
+    }
+}
+
+/** A wait of a thread for work, which no thread here makes. */
+int wq_wait_event_idle(wait_queue_t *wq, wq_cond_fn cond, void *arg)
+{
+    (void)wq;
+    (void)cond;
+    (void)arg;
+    k_panic("a journal's thread runs");
+    return 0;
+}
+
+/** Processes may sleep: 1. */
+int sched_is_enabled(void)
+{
+    return 1;
+}
+
+/** A tick is a hundredth of a second. */
+uint64_t tick_centisecs(uint32_t hundredths)
+{
+    return hundredths;
+}
+
+/** Every page of the program's buffer is there: 1. */
+int vm_prefault_range(uintptr_t addr, uintptr_t len, int write)
+{
+    (void)addr;
+    (void)len;
+    (void)write;
+    return 1;
+}
+
+struct workq {
+    int queued;
+};
+static struct workq shared, own;
+struct workq *const work_shared = &shared;
+static struct work *shared_work; /* the one that waits in `work_shared` */
+
+/** No thread runs a queue: the journal's work is done by who waits for it. */
+int work_threads_run(void)
+{
+    return 0;
+}
+
+struct workq *workq_create(const char *name, unsigned int flags)
+{
+    (void)name;
+    (void)flags;
+    return &own;
+}
+
+void work_init_key(struct work *work, void (*fn)(struct work *work), const char *name,
+                   const struct lockdep_key *key)
+{
+    (void)name;
+    (void)key;
+    memset(work, 0, sizeof(*work));
+    work->fn = fn;
+}
+
+int work_queue(struct workq *queue, struct work *work)
+{
+    if (queue == &shared) {
+        check(!shared_work || shared_work == work, "two works at once");
+        shared_work = work;
+    }
+    return 1;
+}
+
+int work_cancel_wait(struct work *work)
+{
+    int waited = shared_work == work;
+
+    shared_work = waited ? 0 : shared_work;
+    return waited;
+}
+
+/** Run the work that waits in the shared queue. */
+static void works(void)
+{
+    struct work *work = shared_work;
+
+    shared_work = 0;
+    if (work) {
+        work->fn(work);
+    }
+}
+
+/* ---- the disk ---- */
+
+#define EVENTS 4096
+
+/* A write of the row, its bytes from `memory`, or a flush, which has none, with
+ * the step it came in. */
+struct event {
+    uint64_t lba;
+    uint32_t count;
+    uint8_t *bytes;
+    const char *step;
+};
+static struct event past[EVENTS];
+static int events, recording;
+
+static uint8_t *disk; /* what it answers */
+static uint64_t disk_bytes;
+static uint8_t *in_journal;     /* for each sector of 512 bytes, whether the journal has it */
+static long asked;              /* the writes and flushes asked for */
+static long written;            /* the writes that were done */
+static long fail_at = -1;       /* the number of the one that fails, or -1 */
+static int failed;              /* that one came */
+static void (*in_commit)(void); /* the row's work inside a commit, at its first write to the log */
+
+static struct vfs_mount mnt;
+static struct ext2_mount *em; /* its record while it is mounted */
+
+/** Whether the write or flush asked for now is the one to fail. */
+static int fails_now(void)
+{
+    int now = asked++ == fail_at;
+
+    failed |= now;
+    return now;
+}
+
+/** Note a write, or a flush with a NULL `bytes`. */
+static void note(uint64_t lba, uint32_t count, const void *bytes)
+{
+    struct event *e = &past[events];
+
+    if (!recording) {
+        return;
+    }
+    if (++events == EVENTS) {
+        k_panic("more writes than the record has room for");
+    }
+    e->lba = lba;
+    e->count = count;
+    e->step = step;
+    e->bytes = bytes ? memory((unsigned long)count * 512) : 0;
+    if (bytes) {
+        memcpy(e->bytes, bytes, (unsigned long)count * 512);
+    }
+}
+
+/** The device's read, from what the disk answers. */
+static int disk_read(block_device_t *d, uint64_t lba, uint32_t count, void *buf)
+{
+    (void)d;
+    if ((lba + count) * 512 > disk_bytes) {
+        return -EIO;
+    }
+    memcpy(buf, disk + lba * 512, (unsigned long)count * 512);
+    return 0;
+}
+
+/** Write, never a sector that a transaction keeps, and once the mount has
+ * failed only to the journal. */
+static int disk_write(block_device_t *d, uint64_t lba, uint32_t count, const void *buf)
+{
+    if ((lba + count) * 512 > disk_bytes) {
+        return -EIO;
+    }
+    if (in_commit && in_journal[lba]) {
+        void (*work)(void) = in_commit;
+
+        in_commit = 0;
+        work();
+    }
+    bcache_journal_check(d, lba, count);
+    check(!mnt.write_error || in_journal[lba], "a write at sector %lu after the mount failed",
+          (unsigned long)lba);
+    if (fails_now()) {
+        return -EIO;
+    }
+    written++;
+    memcpy(disk + lba * 512, buf, (unsigned long)count * 512);
+    note(lba, count, buf);
+    return 0;
+}
+
+/** Answer the flush that asks this, and stay to answer the next. */
+static void disk_flush(void)
+{
+    blockmax_flush_hook = disk_flush;
+    blockmax_flush_rc = fails_now() ? -EIO : 0;
+    if (blockmax_flush_rc == 0) {
+        note(0, 0, 0);
+    }
+}
+
+static block_device_t dev = {
+    .sector_size = 512, .flags = BLOCK_FAULT_SAFE, .read = disk_read, .write = disk_write};
+
+int block_request(block_device_t *d, int write, uint64_t lba, uint32_t count, void *data)
+{
+    return write ? d->write(d, lba, count, data) : d->read(d, lba, count, data);
+}
+
+/** Forget the record of the row. */
+static void past_forget(void)
+{
+    while (events > 0) {
+        free(past[--events].bytes);
+    }
+}
+
+/* ---- a reader of the volume that shares no code with the driver ---- */
+
+#define SB             1024 /* the superblock's place on the volume */
+#define NEEDS_RECOVERY 4u   /* the bit of its incompatible features, at 96 */
+
+/** The 16 bits at `p`. */
+static uint32_t rd16(const uint8_t *p)
+{
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8;
+}
+
+/** The 32 bits at `p`. */
+static uint32_t rd32(const uint8_t *p)
+{
+    return rd16(p) | rd16(p + 2) << 16;
+}
+
+/** Store `v` in the 32 bits at `p`. */
+static void wr32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);
+    p[3] = (uint8_t)(v >> 24);
+}
+
+/** The block size of the volume `v`. */
+static uint32_t v_block(const uint8_t *v)
+{
+    return 1024u << rd32(v + SB + 24);
+}
+
+/** The slot of inode `ino` in the volume `v`. */
+static uint8_t *v_inode(uint8_t *v, uint32_t ino)
+{
+    uint32_t bs = v_block(v), ipg = rd32(v + SB + 40), g = (ino - 1) / ipg;
+    const uint8_t *gd = v + (uint64_t)(rd32(v + SB + 20) + 1) * bs + g * 32;
+
+    return v + (uint64_t)rd32(gd + 8) * bs + (uint64_t)((ino - 1) % ipg) * rd16(v + SB + 88);
+}
+
+/** The block of the volume `v` that has block `i` of inode `ino`, through the
+ * inode, one pointer block or two; 0 for a hole. */
+static uint32_t v_map(uint8_t *v, uint32_t ino, uint32_t i)
+{
+    const uint8_t *slot = v_inode(v, ino) + 40;
+    uint32_t bs = v_block(v), per = bs / 4, map;
+
+    if (i < 12) {
+        return rd32(slot + i * 4);
+    }
+    i -= 12;
+    if (i < per) {
+        map = rd32(slot + 48);
+    } else {
+        i -= per;
+        map = rd32(slot + 52);
+        map = map ? rd32(v + (uint64_t)map * bs + i / per * 4) : 0;
+    }
+    return map ? rd32(v + (uint64_t)map * bs + i % per * 4) : 0;
+}
+
+/** The journal's superblock in the volume `v`. */
+static uint8_t *v_journal(uint8_t *v)
+{
+    return v + (uint64_t)v_map(v, 8, 0) * v_block(v);
+}
+
+/** Whether the volume `v` says that its journal needs a replay. */
+static int v_needs(const uint8_t *v)
+{
+    return (rd32(v + SB + 96) & NEEDS_RECOVERY) != 0;
+}
+
+/* ---- volumes ---- */
+
+/* The kinds of volume the rows run on. */
+struct shape {
+    const char *name;
+    int block, mib;
+    const char *features;
+    const struct vfs_type *type;
+};
+static const struct shape shapes[] = {
+    {"1 KiB", 1024, 8, "^resize_inode", &vfs_ext3_type},
+    {"4 KiB", 4096, 10, "^resize_inode", &vfs_ext4_type},
+    {"1 KiB, orphan file", 1024, 8, "^resize_inode,orphan_file", &vfs_ext4_type},
+    {"4 KiB, orphan file", 4096, 10, "resize_inode,orphan_file", &vfs_ext3_type},
+};
+#define SHAPES 4
+
+/** Read the file `path` whole into new memory, its length into `*bytes`. */
+static uint8_t *image_read(const char *path, uint64_t *bytes)
+{
+    void *f = fopen(path, "rb");
+    uint8_t *p;
+
+    if (!f || fseek(f, 0, 2) != 0) {
+        printf("ext2_journal_hosttest: %s did not open\n", path);
+        exit(1);
+    }
+    *bytes = (uint64_t)ftell(f);
+    p = memory(*bytes);
+    if (fseek(f, 0, 0) != 0 || fread(p, 1, *bytes, f) != *bytes) {
+        printf("ext2_journal_hosttest: %s was not read\n", path);
+        exit(1);
+    }
+    fclose(f);
+    return p;
+}
+
+/** Write `v` to `path`, its pages of zeros as holes. */
+static void image_write(const char *path, const uint8_t *v)
+{
+    static const uint8_t zero[4096];
+    void *f = fopen(path, "wb");
+    uint64_t at;
+    int ok = f != 0;
+
+    for (at = 0; ok && at < disk_bytes; at += 4096) {
+        if (at + 4096 == disk_bytes || memcmp(v + at, zero, 4096) != 0) {
+            ok = fseek(f, (long)at, 0) == 0 && fwrite(v + at, 1, 4096, f) == 4096;
+        }
+    }
+    if (!f || fclose(f) != 0 || !ok) {
+        printf("ext2_journal_hosttest: %s was not written\n", path);
+        exit(1);
+    }
+}
+
+/** What e2fsck, asked with `how`, says of the volume `v`, its status in
+ * `*rc`. */
+static const char *fsck(const uint8_t *v, const char *how, int *rc)
+{
+    static char said[16384];
+    const char *path = fix_path("judged.img");
+    const char *argv[] = {host_tool_path("e2fsck"), how, path, 0};
+
+    image_write(path, v);
+    said[0] = 0;
+    *rc = host_command(argv, 0, "/dev/null", said, sizeof(said));
+    return said;
+}
+
+/** Make a volume of `s`, which becomes the size of the disk. */
+static uint8_t *volume_make(const struct shape *s)
+{
+    const char *path = fix_path("made.img");
+    char bs[16], size[16], out[2048];
+    const char *argv[] = {host_tool_path("mke2fs"),
+                          "-q",
+                          "-F",
+                          "-t",
+                          "ext3",
+                          "-b",
+                          bs,
+                          "-O",
+                          s->features,
+                          "-I",
+                          "256",
+                          "-N",
+                          "128",
+                          "-m",
+                          "0",
+                          "-J",
+                          s->block == 1024 ? "size=1" : "size=4",
+                          path,
+                          size,
+                          0};
+    uint8_t *v;
+    uint32_t i, k, sectors = (uint32_t)s->block / 512;
+
+    snprintf(bs, sizeof(bs), "%d", s->block);
+    snprintf(size, sizeof(size), "%dM", s->mib);
+    remove(path);
+    if (host_command(argv, 0, 0, out, sizeof(out)) != 0) {
+        printf("ext2_journal_hosttest: mke2fs failed: %s\n", out);
+        exit(1);
+    }
+    v = image_read(path, &disk_bytes);
+    free(disk);
+    free(in_journal);
+    disk = memory(disk_bytes);
+    in_journal = memory(disk_bytes / 512);
+    for (i = 0; i < rd32(v_inode(v, 8) + 4) / (uint32_t)s->block; i++) {
+        for (k = 0; k < sectors; k++) {
+            in_journal[v_map(v, 8, i) * sectors + k] = 1;
+        }
+    }
+    dev.sector_count = disk_bytes / 512;
+    return v;
+}
+
+/** Give the disk the bytes of the volume `v`, and forget what was known of
+ * another. */
+static void disk_load(const uint8_t *v)
+{
+    dev.flags = BLOCK_FAULT_SAFE;
+    if (bcache_invalidate(&dev) != 0) {
+        k_panic("the cache did not empty");
+    }
+    memcpy(disk, v, disk_bytes);
+}
+
+/* ---- mounts ---- */
+
+#define OPS (vfs_ext2_type.ops)
+
+/** Mount the disk as `type`; the mount's answer. A refused one leaves the cache
+ * empty, as the VFS sees to (`mount_refused`). */
+static int volume_mount(const struct vfs_type *type, uint32_t flags, const char *options)
+{
+    int rc;
+
+    records[0] = 0;
+    memset(&mnt, 0, sizeof(mnt));
+    mnt.type = type;
+    mnt.dev = &dev;
+    mnt.flags = flags;
+    mnt.source = "test";
+    mnt.ns.holder = -1;
+    rc = type->mount(&mnt, &dev, flags, options);
+    em = rc == 0 ? mnt.priv : 0;
+    if (rc != 0) {
+        if (!(dev.flags & BLOCK_WRITE_FAILED)) {
+            (void)bcache_sync(&dev);
+        }
+        (void)bcache_drop(&dev);
+        mnt.write_error = 0;
+        check(!shared_work, "a work left after a refused mount");
+    }
+    return rc;
+}
+
+/** Unmount as the VFS does (`unmount_whole`). The first error it met. */
+static int volume_unmount(void)
+{
+    int rc = OPS->sync(&mnt), prepared = 0, flushed;
+
+    works();
+    if (rc == 0 && (dev.flags & BLOCK_WRITE_FAILED)) {
+        rc = -EIO;
+    }
+    if (rc == 0) {
+        rc = OPS->prepare_unmount(&mnt);
+        prepared = rc == 0;
+    }
+    rc = rc == 0 ? bcache_sync(&dev) : rc;
+    flushed = bcache_flush(&dev);
+    rc = rc == 0 ? flushed : rc;
+    if (rc != 0 && prepared) {
+        OPS->abort_unmount(&mnt);
+    }
+    (void)bcache_drop(&dev);
+    OPS->put(&mnt, mnt.root);
+    OPS->unmount(&mnt);
+    em = 0;
+    mnt.write_error = 0;
+    check(!shared_work, "a work left after an unmount");
+    check(bcache_invalidate(&dev) == 0, "a buffer left after an unmount");
+    return rc;
+}
+
+/* ---- files, and what a stop may leave of them ---- */
+
+#define FILES 10
+
+/* What is known of a file: whether it may be there and must, and the least and
+ * the most bytes it has then. */
+struct known {
+    uint8_t may, must;
+    uint32_t least, most;
+};
+static struct known known[FILES + 1]; /* the last a filler, which no one judges */
+
+/* What was known from each number of events on. */
+#define PROMISES 256
+static struct {
+    int from;
+    struct known known[FILES + 1];
+} promises[PROMISES];
+static int npromises;
+
+/** From the next event on `known` holds. */
+static void promise(void)
+{
+    if (npromises == PROMISES) {
+        k_panic("more promises than there is room for");
+    }
+    promises[npromises].from = events;
+    memcpy(promises[npromises++].known, known, sizeof(known));
+}
+
+/* An open file. */
+struct file {
+    int number;
+    void *node, *open;
+};
+
+static uint8_t bytes[1 << 20], back[1 << 20];
+
+/** Fill `bytes` with what file `number` has at `at`: words that no other file
+ * and no other place has. */
+static void bytes_of(int number, uint32_t at, uint32_t len)
+{
+    uint32_t i;
+
+    for (i = 0; i < len; i += 4) {
+        wr32(bytes + i, (uint32_t)(number + 1) << 24 | (at + i) / 4);
+    }
+}
+
+/** The name of file `number`. */
+static const char *name_of(int number)
+{
+    static char name[8];
+
+    snprintf(name, sizeof(name), "f%d", number);
+    return name;
+}
+
+/* The room of a handle around a change of one name. */
+#define NAME_ROOM 60
+
+/** Create file `number`, open. What the call answers. */
+static int file_create(struct file *f, int number)
+{
+    struct ext2_tx tx;
+    int rc;
+
+    f->number = number;
+    f->node = f->open = 0;
+    known[number].may = 1;
+    promise();
+    OPS->lock_node(&mnt, mnt.root);
+    rc = ext2_tx_begin(em, &tx, NAME_ROOM, 0);
+    if (rc == 0) {
+        rc = OPS->create(&mnt, mnt.root, name_of(number), 0600, &f->node);
+        ext2_tx_end(&tx);
+    }
+    OPS->unlock_node(&mnt, mnt.root);
+    if (rc == 0) {
+        rc = OPS->open(&mnt, f->node, 0, &f->open);
+        check(rc == 0, "a new file does not open: %d", rc);
+    }
+    return rc;
+}
+
+/** Write its bytes from `at` on to the file. What the call answers. */
+static int file_write(struct file *f, uint32_t at, uint32_t len)
+{
+    int rc;
+
+    if (!f->open) {
+        return -EIO;
+    }
+    if (at + len > known[f->number].most) {
+        known[f->number].most = at + len;
+        promise();
+    }
+    bytes_of(f->number, at, len);
+    OPS->lock_node(&mnt, f->node);
+    rc = OPS->write(&mnt, f->open, bytes, len, at);
+    OPS->unlock_node(&mnt, f->node);
+    return rc;
+}
+
+/** Sync the file, which has `size` bytes. What the call answers. */
+static int file_sync(struct file *f, uint32_t size)
+{
+    int rc = f->open ? OPS->fsync(&mnt, f->open) : -EIO;
+
+    if (rc == 0) {
+        known[f->number].must = 1;
+        known[f->number].least = size;
+        promise();
+    }
+    return rc;
+}
+
+/** Close the file. */
+static void file_close(struct file *f)
+{
+    if (f->open) {
+        OPS->release(&mnt, f->open);
+    }
+    if (f->node) {
+        OPS->put(&mnt, f->node);
+    }
+    f->node = f->open = 0;
+}
+
+/** Remove the name of file `number`, and note the file as an orphan in the same
+ * handle. What the calls answer. */
+static int file_remove(int number)
+{
+    struct ext2_tx tx;
+    void *node;
+    int rc = OPS->lookup(&mnt, mnt.root, name_of(number), &node);
+
+    if (rc != 0) {
+        return rc;
+    }
+    known[number].must = 0;
+    promise();
+    OPS->lock_node(&mnt, mnt.root);
+    OPS->lock_node(&mnt, node);
+    rc = ext2_tx_begin(em, &tx, NAME_ROOM, 0);
+    if (rc == 0) {
+        rc = OPS->unlink(&mnt, mnt.root, name_of(number));
+        rc = rc == 0 ? ext2_orphan_add(em, node) : rc;
+        rc = rc == 0 ? ext2_inode_store(em, node) : rc;
+        ext2_tx_end(&tx);
+    }
+    OPS->unlock_node(&mnt, node);
+    OPS->unlock_node(&mnt, mnt.root);
+    OPS->put(&mnt, node);
+    return rc;
+}
+
+/** Sync the mount, on which the files of `sizes` have as many bytes and those
+ * of -1 are gone. What the call answers. */
+static int all_sync(const int *sizes)
+{
+    int i, rc = OPS->sync(&mnt);
+
+    for (i = 0; rc == 0 && i < FILES; i++) {
+        known[i].may = known[i].must = sizes[i] >= 0;
+        known[i].least = sizes[i] > 0 ? (uint32_t)sizes[i] : 0;
+    }
+    promise();
+    return rc;
+}
+
+/** Whether each file of the mounted volume is one that `want` allows: it is
+ * there or not, long enough, and has its own bytes. */
+static void files_judge(const struct known *want, const char *what)
+{
+    int i;
+
+    for (i = 0; i < FILES; i++) {
+        struct vfs_stat st;
+        void *node, *open;
+        uint32_t size;
+        int32_t got;
+        int rc = OPS->lookup(&mnt, mnt.root, name_of(i), &node);
+
+        if (rc != 0) {
+            check(rc == -ENOENT && !want[i].must, "%s: file %d is not there: %d", what, i, rc);
+            continue;
+        }
+        check(want[i].may, "%s: file %d is there", what, i);
+        memset(&st, 0, sizeof(st));
+        rc = OPS->getattr(&mnt, node, &st);
+        size = (uint32_t)st.size;
+        check(rc == 0 && size >= want[i].least && size <= want[i].most,
+              "%s: file %d has %u bytes, not %u to %u", what, i, size, want[i].least, want[i].most);
+        if (OPS->open(&mnt, node, 0, &open) == 0) {
+            got = size <= sizeof(back) ? OPS->read(&mnt, open, back, size, 0) : -1;
+            bytes_of(i, 0, size <= sizeof(back) ? size : 0);
+            check(got == (int32_t)size && memcmp(back, bytes, size) == 0,
+                  "%s: file %d has another's bytes", what, i);
+            OPS->release(&mnt, open);
+        }
+        OPS->put(&mnt, node);
+    }
+}
+
+/* ---- a stop ---- */
+
+static long cuts, replays;
+
+/** Whether the line at `line` of e2fsck's is about the superblock's own free
+ * counts, which a mount writes at its end alone and sums up at its start, as
+ * Linux's does. */
+static int count_line(const char *line)
+{
+    return strncmp(line, "Free blocks count wrong (", 25) == 0 ||
+           strncmp(line, "Free inodes count wrong (", 25) == 0;
+}
+
+/** Whether the line is about what a removed file leaves whose place on the
+ * orphans' list was given up: its inode, marks in the bitmaps too many, none
+ * too few, the counts of its group, which go with the bitmaps, and its place in
+ * the orphan file. */
+static int orphan_line(const char *line)
+{
+    const char *end = strstr(line, "\n"), *plus = strstr(line, "+");
+
+    if (strncmp(line, "Deleted inode ", 14) == 0 ||
+        strncmp(line, "Feature orphan_present is set but ", 34) == 0 ||
+        strncmp(line, "Orphan file (inode ", 19) == 0 ||
+        strncmp(line, "Failed to initialize orphan file.", 33) == 0 ||
+        strncmp(line, "Free blocks count wrong for group #", 35) == 0 ||
+        strncmp(line, "Free inodes count wrong for group #", 35) == 0) {
+        return 1;
+    }
+    return (strncmp(line, "Block bitmap differences:  -", 28) == 0 ||
+            strncmp(line, "Inode bitmap differences:  -", 28) == 0) &&
+           (!plus || (end && plus > end));
+}
+
+/** Whether `line` is a question of its own about the line before it. */
+static int question_line(const char *line)
+{
+    return strncmp(line, "Fix? ", 5) == 0 || strncmp(line, "Clear? ", 7) == 0 ||
+           strncmp(line, "Recreate? ", 10) == 0;
+}
+
+/** The first line of what e2fsck said, `said`, whose fault it asked to repair,
+ * but for one of `count_line`, and with `lost` for one of `orphan_line`; or
+ * NULL. */
+static const char *fault_in(const char *said, int lost)
+{
+    const char *line = said, *fault = 0, *at;
+
+    if (strstr(said, "UNEXPECTED")) {
+        return strstr(said, "UNEXPECTED");
+    }
+    for (at = said; *at; at++) {
+        if (at[0] == '?' && (strncmp(at, "? yes", 5) == 0 || strncmp(at, "? no", 4) == 0)) {
+            if (!question_line(line)) {
+                fault = line; /* the question ends the fault's own line */
+            }
+            if (!fault || !(count_line(fault) || (lost && orphan_line(fault)))) {
+                return fault ? fault : line;
+            }
+        }
+        if (*at == '\n') {
+            if (at[1] != '\n' && !question_line(at + 1)) {
+                fault = at + 1;
+            }
+            line = at + 1;
+        }
+    }
+    return 0;
+}
+
+/** Whether an earlier mount stopped with an error, which the state or the
+ * journal says. Neither e2fsck nor a mount goes by the orphans' list then, and
+ * a full check finds what was on it. */
+static int v_error(uint8_t *v)
+{
+    return (rd16(v + SB + 58) & 2) != 0 || rd32(v_journal(v) + 32) != 0;
+}
+
+/** Judge `v`, the volume as a loss of power left it, whose files `want` knows,
+ * as the head of this file says. The disk is another's afterwards. */
+static void cut_judge(uint8_t *v, const struct known *want, const char *what)
+{
+    const char *said, *fault;
+    int rc, needs = v_needs(v), lost = v_error(v),
+            orphans = rd32(v + SB + 232) != 0 || (rd32(v + SB + 100) & 0x10000) != 0;
+
+    cuts++;
+    replays += needs;
+    check(rd16(v + SB + 58) & 1, "%s: the valid bit is clear", what);
+    said = fsck(v, needs || orphans ? "-fy" : "-fn", &rc);
+    fault = fault_in(said, lost);
+    check(!fault && (needs || !strstr(said, "recover")) && (needs || orphans || rc == 0),
+          "%s: %s: e2fsck says %d: %.250s", what, needs ? "to replay" : "no mark", rc,
+          fault ? fault : said);
+    disk_load(v);
+    rc = volume_mount(&vfs_ext4_type, 0, "");
+    check(rc == 0 && em->mode == EXT2_MODE_RW, "%s: the mount: %d: %.250s", what, rc, records);
+    if (rc == 0) {
+        files_judge(want, what);
+        rc = volume_unmount();
+        check(rc == 0 && !v_needs(disk), "%s: the unmount: %d: %.200s", what, rc, records);
+        check(!lost || (v_error(disk) && rd32(v_journal(disk) + 32) == 0),
+              "%s: the error did not go from the journal into the state", what);
+        said = fsck(disk, "-fn", &rc);
+        fault = fault_in(said, lost);
+        check(lost ? !fault : rc == 0, "%s: after a mount e2fsck says %d: %.250s", what, rc,
+              fault ? fault : said);
+    }
+}
+
+/** Judge a loss of power at each event of the row, which began with the volume
+ * `from`. */
+static void past_judge(const uint8_t *from)
+{
+    uint8_t *flushed = memory(disk_bytes), *cut = memory(disk_bytes);
+    int i, k, since = 0, at = 0;
+
+    memcpy(flushed, from, disk_bytes);
+    recording = 0;
+    for (i = 0; i <= events; i++) {
+        const struct event *e = i > 0 ? &past[i - 1] : 0;
+        char what[64];
+
+        while (at + 1 < npromises && promises[at + 1].from <= i) {
+            at++;
+        }
+        step = e ? e->step : "before";
+        snprintf(what, sizeof(what), "stop at %d of %d", i, events);
+        if (e && e->bytes) {
+            memcpy(cut, flushed, disk_bytes);
+            for (k = since; k < i; k++) {
+                if (k == i - 1 || roll(2)) {
+                    memcpy(cut + past[k].lba * 512, past[k].bytes,
+                           (unsigned long)past[k].count * 512);
+                }
+            }
+            cut_judge(cut, promises[at].known, what);
+            continue;
+        }
+        for (k = since; k < i; k++) {
+            if (past[k].bytes) {
+                memcpy(flushed + past[k].lba * 512, past[k].bytes,
+                       (unsigned long)past[k].count * 512);
+            }
+        }
+        if (since < i - 1 || i == 0) {
+            cut_judge(flushed, promises[at].known, what);
+        }
+        since = i;
+    }
+    free(flushed);
+    free(cut);
+}
+
+/** Begin a row on the volume `v` with its writes on record. */
+static void row_begin(const uint8_t *v, const char *name)
+{
+    row = name;
+    step = "begin";
+    disk_load(v);
+    past_forget();
+    npromises = 0;
+    promise();
+    recording = 1;
+}
+
+/* ---- the rows ---- */
+
+static int tolerant; /* the disk fails somewhere, so a call may */
+
+/** A call of the row answered `rc`. */
+static void went(int rc, const char *what)
+{
+    check(tolerant || rc >= 0, "%s: %d: %.200s", what, rc, records);
+}
+
+/** The volume's marks and its log on the disk: `open` for a mount that writes,
+ * and else for a volume that needs nothing. */
+static void marks_judge(int open)
+{
+    uint32_t start;
+
+    if (tolerant) {
+        return;
+    }
+    start = rd32(v_journal(disk) + 28);
+    check(v_needs(disk) == open, "needs_recovery is %d", !open);
+    check(open || start == 0, "the log is not empty: %u", start);
+    if (rd32(disk + SB + 92) & 0x1000) {
+        check(((rd32(disk + SB + 100) & 0x10000) != 0) == open, "orphan_present is %d", !open);
+    }
+}
+
+/** A life of the volume: a mount, work, a remount both ways and an unmount.
+ * Files 0 to 6. */
+static void life(const struct vfs_type *type)
+{
+    static const int sizes[FILES] = {3000, -1, 90000, -1, -1, -1, -1, -1, -1, -1},
+                     sizes_last[FILES] = {3000, -1, 90000, -1, 700, 40000, -1, -1, -1, -1};
+    struct file f0, f1, f2, f3, f4, f5;
+    int rc, mounted;
+
+    memset(&f3, 0, sizeof(f3));
+    step = "mount";
+    rc = volume_mount(type, 0, "");
+    went(rc, "the mount");
+    mounted = rc == 0;
+    if (!mounted) {
+        return;
+    }
+    marks_judge(1);
+    step = "first commit";
+    went(file_create(&f0, 0), "a create");
+    went(file_write(&f0, 0, 3000), "a write");
+    went(file_create(&f1, 1), "a create");
+    went(file_write(&f1, 0, 100000), "a write");
+    went(file_sync(&f1, 100000), "an fsync");
+    file_close(&f1);
+    step = "work";
+    went(file_remove(1), "an unlink");
+    went(file_create(&f2, 2), "a create");
+    went(file_write(&f2, 0, 50000), "a write");
+    went(file_write(&f2, 50000, 40000), "a write");
+    went(file_create(&f3, 3), "a create");
+    went(file_write(&f3, 0, 60000), "a write");
+    went(file_remove(3), "an unlink of an open file");
+    file_close(&f0);
+    file_close(&f2);
+    went(all_sync(sizes), "a sync");
+    step = "remount";
+    if (!tolerant) {
+        rc = OPS->remount(&mnt, VFS_MS_RDONLY, "");
+        check(rc == -EBUSY, "a remount with a removed file open: %d", rc);
+    }
+    file_close(&f3);
+    rc = OPS->remount(&mnt, VFS_MS_RDONLY, "");
+    went(rc, "a remount read-only");
+    marks_judge(0);
+    if (rc == 0) {
+        mnt.flags |= VFS_MS_RDONLY;
+        rc = file_create(&f4, 6);
+        check(rc == -EROFS || (tolerant && rc != 0), "a create on a read-only mount: %d", rc);
+        known[6].may = 0;
+        promise();
+        step = "remount writable";
+        rc = mnt.write_error ? -EROFS : OPS->remount(&mnt, 0, "");
+        went(rc, "a remount writable");
+        marks_judge(rc == 0);
+    }
+    if (rc == 0) {
+        mnt.flags &= ~VFS_MS_RDONLY;
+    }
+    step = "work after it";
+    went(file_create(&f4, 4), "a create");
+    went(file_write(&f4, 0, 700), "a write");
+    went(file_sync(&f4, 700), "an fsync");
+    went(file_create(&f5, 5), "a create");
+    went(file_write(&f5, 0, 40000), "a write");
+    file_close(&f4);
+    file_close(&f5);
+    step = "unmount";
+    rc = volume_unmount();
+    went(rc, "the unmount");
+    if (rc == 0) {
+        memcpy(known, promises[npromises - 1].known, sizeof(known));
+        for (rc = 0; rc < FILES && !tolerant; rc++) {
+            known[rc].must = sizes_last[rc] >= 0;
+            known[rc].least = sizes_last[rc] >= 0 ? (uint32_t)sizes_last[rc] : 0;
+        }
+        promise();
+        marks_judge(0);
+    }
+}
+
+/** A life on each shape, with a stop at each of its writes. */
+static void life_rows(void)
+{
+    int i;
+
+    for (i = 0; i < SHAPES; i++) {
+        uint8_t *made = volume_make(&shapes[i]);
+
+        memset(known, 0, sizeof(known));
+        row_begin(made, shapes[i].name);
+        life(shapes[i].type);
+        past_judge(made);
+        free(made);
+    }
+}
+
+/**
+ * A mount after a stop: the volume as a stop in the middle of the work left it,
+ * with commits to replay and an orphan, is mounted, worked on and unmounted,
+ * and stopped at each write of that. Then again with a mount that only reads,
+ * whose replay writes too.
+ */
+static void again_rows(void)
+{
+    int i, reads;
+
+    for (i = 0; i < 2 * SHAPES; i++) {
+        const struct shape *s = &shapes[i / 2];
+        static const int sizes[FILES] = {-1, -1, 50000, -1, -1, -1, 100, -1, -1, -1};
+        uint8_t *made = volume_make(s), *stopped = memory(disk_bytes);
+        struct file f2, f3, f6;
+        int rc;
+
+        reads = i % 2;
+        memset(known, 0, sizeof(known));
+        row_begin(made, s->name);
+        step = "a life to stop";
+        went(volume_mount(s->type, 0, ""), "the mount");
+        went(file_create(&f2, 2), "a create");
+        went(file_write(&f2, 0, 50000), "a write");
+        went(file_sync(&f2, 50000), "an fsync");
+        went(file_create(&f3, 3), "a create");
+        went(file_write(&f3, 0, 90000), "a write");
+        went(file_sync(&f3, 90000), "an fsync");
+        went(file_remove(3), "an unlink");
+        went(OPS->sync(&mnt), "a sync");
+        memcpy(stopped, disk, disk_bytes);
+        file_close(&f2);
+        file_close(&f3);
+        (void)volume_unmount();
+        known[3].may = 0;
+        check(v_needs(stopped), "a stopped volume without the mark");
+        row_begin(stopped, s->name);
+        step = reads ? "mount to read" : "mount again";
+        went(volume_mount(s->type, reads ? VFS_MS_RDONLY : 0, ""), "the mount");
+        check(strstr(records, "journal: replayed: ") != 0, "no replay: %s", records);
+        check((em->mode == EXT2_MODE_RW) == !reads, "the mode is %d", em->mode);
+        if (reads) {
+            check(!v_needs(disk) && rd32(v_journal(disk) + 28) == 0, "the marks stay");
+        } else {
+            marks_judge(1);
+            step = "work again";
+            went(file_create(&f6, 6), "a create");
+            went(file_write(&f6, 0, 100), "a write");
+            file_close(&f6);
+            went(all_sync(sizes), "a sync");
+        }
+        step = "unmount again";
+        rc = volume_unmount();
+        went(rc, "the unmount");
+        past_judge(stopped);
+        free(stopped);
+        free(made);
+    }
+}
+
+/* ---- the blocks held back ---- */
+
+/** The blocks of the open file `f`, at most `most`, into `at`. Their number. */
+static int file_blocks(const struct file *f, uint32_t *at, int most)
+{
+    const struct ext2_node *n = f->node;
+    uint32_t i, count = (uint32_t)((n->size + em->block_size - 1) >> em->block_shift);
+    int got = 0;
+
+    for (i = 0; i < count && got < most; i++) {
+        struct ext2_run run;
+
+        if (ext2_map_find(em, n, i, 1, &run) == 0 && !(run.state & EXT2_RUN_HOLE)) {
+            at[got++] = (uint32_t)run.phys;
+        }
+    }
+    return got;
+}
+
+/** How many of the `n` blocks at `a` are among the `m` at `b`. */
+static int blocks_shared(const uint32_t *a, int n, const uint32_t *b, int m)
+{
+    int i, k, same = 0;
+
+    for (i = 0; i < n; i++) {
+        for (k = 0; k < m; k++) {
+            same += a[i] == b[k];
+        }
+    }
+    return same;
+}
+
+static uint32_t freed[256], taken[256];
+static int nfreed;
+static struct file beside; /* made inside a commit */
+
+/** Whether none of the blocks of `f`, `want` of them, is one of `freed`. */
+static void apart_judge(const struct file *f, int want, const char *when)
+{
+    int n = file_blocks(f, taken, 256), same = blocks_shared(taken, n, freed, nfreed);
+
+    check(n == want && same == 0, "%s: %d of %d blocks were freed and not committed", when, same,
+          n);
+}
+
+/** Make a file in the transaction after the one that is being committed, whose
+ * freed blocks are still held back. */
+static void beside_make(void)
+{
+    check(em->journal->committing != 0, "no commit is under way");
+    went(file_create(&beside, 7), "a create inside a commit");
+    went(file_write(&beside, 0, 5 * 1024), "a write inside a commit");
+    apart_judge(&beside, 5, "in the transaction after");
+}
+
+/** Fill the volume `made` with file 9, which no row judges, but for `left`
+ * blocks, and put file 2 of 60 KiB on it. */
+static uint8_t *volume_fill(const uint8_t *made, int left)
+{
+    struct file wide, f;
+    uint8_t *full = memory(disk_bytes);
+    uint32_t at = 0, len;
+
+    row = "held";
+    step = "fill";
+    npromises = 0;
+    disk_load(made);
+    went(volume_mount(&vfs_ext3_type, 0, ""), "the mount");
+    went(file_create(&f, 2), "a create");
+    went(file_write(&f, 0, 60 * 1024), "a write");
+    file_close(&f);
+    went(file_create(&wide, FILES), "a create");
+    memset(back, 0x11, sizeof(back));
+    while (ext2_free_blocks(em) > (uint32_t)left) {
+        len = ((uint32_t)ext2_free_blocks(em) - (uint32_t)left) * 1024;
+        len = len > sizeof(back) ? sizeof(back) : len;
+        OPS->lock_node(&mnt, wide.node);
+        went(OPS->write(&mnt, wide.open, back, len, at), "a write");
+        OPS->unlock_node(&mnt, wide.node);
+        at += len;
+    }
+    file_close(&wide);
+    went(volume_unmount(), "the unmount");
+    memcpy(full, disk, disk_bytes);
+    return full;
+}
+
+/**
+ * A block freed is not given out in the same transaction, nor in the next while
+ * the first commits, and is after the commit. The volume is so full that the
+ * freed blocks are most of those there are, and a write that needs them waits
+ * for the commit. Each write is a stop, after which the removed file, where it
+ * is there again, has its own bytes.
+ */
+static void held_rows(void)
+{
+    uint8_t *made = volume_make(&shapes[0]), *full;
+    struct file f, same, later, last;
+    int n;
+
+    memset(known, 0, sizeof(known));
+    full = volume_fill(made, 24);
+    memset(known, 0, sizeof(known));
+    known[2].may = known[2].must = 1;
+    known[2].least = known[2].most = 60 * 1024;
+    row_begin(full, "held");
+    step = "free";
+    went(volume_mount(&vfs_ext3_type, 0, ""), "the mount");
+    went(OPS->lookup(&mnt, mnt.root, name_of(2), &f.node), "a look-up");
+    nfreed = file_blocks(&f, freed, 256);
+    check(nfreed == 60, "the file has %d blocks", nfreed);
+    OPS->put(&mnt, f.node);
+    went(file_remove(2), "an unlink");
+    check(ext2_held_any(em), "nothing is held back");
+    step = "take in the same transaction";
+    went(file_create(&same, 0), "a create");
+    went(file_write(&same, 0, 5 * 1024), "a write");
+    apart_judge(&same, 5, "in the same transaction");
+    step = "take while it commits";
+    in_commit = beside_make;
+    went(OPS->sync(&mnt), "a sync");
+    check(!in_commit, "no work inside the commit");
+    step = "take after the commit";
+    went(OPS->sync(&mnt), "a sync");
+    check(!ext2_held_any(em), "blocks are held back after the commit");
+    known[2].may = 0;
+    promise();
+    went(file_create(&later, 4), "a create");
+    went(file_write(&later, 0, 40 * 1024), "a write");
+    n = file_blocks(&later, taken, 256);
+    check(n == 40 && blocks_shared(taken, n, freed, nfreed) > 20,
+          "only %d of %d blocks were freed ones", blocks_shared(taken, n, freed, nfreed), n);
+    step = "take what waits for a commit";
+    went(file_sync(&later, 40 * 1024), "an fsync");
+    file_close(&later);
+    went(file_remove(4), "an unlink");
+    went(file_create(&last, 5), "a create");
+    n = file_write(&last, 0, 50 * 1024);
+    check(n == 50 * 1024, "a write of blocks that wait for a commit: %d: %.200s", n, records);
+    file_close(&last);
+    file_close(&same);
+    file_close(&beside);
+    step = "unmount";
+    went(volume_unmount(), "the unmount");
+    past_judge(full);
+    free(full);
+    free(made);
+}
+
+/* ---- an abort ---- */
+
+/**
+ * The life of a volume on a disk that fails one write or one flush, each in its
+ * turn. A failure that the mount cannot go on from stops it, and nothing is
+ * written in place from then on (`disk_write`). Whatever is on the disk after
+ * the unmount is judged as a stop, with the marks that a replay needs.
+ */
+static void abort_rows(void)
+{
+    int i, stops = 0;
+    long n, most;
+
+    tolerant = 1;
+    for (i = 0; i < SHAPES; i += 3) {
+        uint8_t *made = volume_make(&shapes[i]);
+
+        for (n = 0, most = 1; n < most; n++) {
+            static char name[64];
+
+            snprintf(name, sizeof(name), "%s, failure %ld", shapes[i].name, n);
+            memset(known, 0, sizeof(known));
+            row_begin(made, name);
+            recording = 0;
+            asked = 0;
+            fail_at = n;
+            failed = 0;
+            life(shapes[i].type);
+            most = failed ? n + 2 : 0;
+            fail_at = -1;
+            if (failed) {
+                step = "after it";
+                stops += v_needs(disk);
+                cut_judge(disk, known, "the end");
+            }
+        }
+        check(n > 60, "only %ld writes and flushes", n);
+        free(made);
+    }
+    tolerant = 0;
+    check(stops > 40, "only %d failures left a journal to replay", stops);
+}
+
+/* ---- the types, the options and the marks a mount meets ---- */
+
+/* The volume a row mounts, and what is changed on it before. */
+#define V_CLEAN   0
+#define V_STOPPED 1    /* it needs a replay */
+#define V_DEVICE  2    /* the device takes no write */
+#define V_INVALID 4    /* its valid bit is clear */
+#define V_ERRNO   8    /* the journal has an earlier mount's error */
+#define V_BROKEN  0x10 /* the journal's inode is no file */
+#define V_JDATA   0x20 /* the superblock asks for data=journal */
+#define V_SMALL   0x40 /* the cache has no room for the journal */
+
+/* A mount: what it is of, what it answers, the mode it has then, a piece of its
+ * log, whether it wrote, and what a remount writable answers. */
+struct mounted {
+    const char *name;
+    int volume;
+    const struct vfs_type *type;
+    uint32_t flags;
+    const char *options;
+    int rc, mode;
+    const char *says;
+    int wrote, again;
+};
+
+/** Make the volume of the row `r` in `v` out of `clean` or `stopped`. */
+static void volume_change(uint8_t *v, const struct mounted *r, const uint8_t *clean,
+                          const uint8_t *stopped)
+{
+    memcpy(v, r->volume & V_STOPPED ? stopped : clean, disk_bytes);
+    if (r->volume & V_INVALID) {
+        v[SB + 58] &= (uint8_t)~1u;
+    }
+    if (r->volume & V_ERRNO) {
+        memset(v_journal(v) + 32, 0xff, 3);
+        v_journal(v)[35] = 0xfb;
+    }
+    if (r->volume & V_BROKEN) {
+        v_inode(v, 8)[1] = 0;
+    }
+    if (r->volume & V_JDATA) {
+        v[SB + 256] |= 0x20;
+    }
+}
+
+/** Mount as `r` says and judge the answer, the mode, the log and the marks. */
+static void mount_row(const struct mounted *r, const uint8_t *clean, const uint8_t *stopped)
+{
+    uint8_t *v = memory(disk_bytes);
+    int rc;
+
+    row = r->name;
+    step = "mount";
+    volume_change(v, r, clean, stopped);
+    disk_load(v);
+    if (r->volume & V_DEVICE) {
+        dev.flags |= BLOCK_READ_ONLY;
+    }
+    bcache_set_limit(r->volume & V_SMALL ? 256 : 8192);
+    written = 0;
+    rc = volume_mount(r->type, r->flags, r->options);
+    check(rc == r->rc, "the mount answers %d, not %d: %.200s", rc, r->rc, records);
+    check(strstr(records, r->says) != 0, "the log has no \"%s\": %.300s", r->says, records);
+    if (rc == 0) {
+        check(em->mode == r->mode, "the mode is %d", em->mode);
+        check(((mnt.flags & VFS_MS_RDONLY) != 0) == (r->mode == EXT2_MODE_RO),
+              "the mount's flags are %x", mnt.flags);
+        if (r->mode == EXT2_MODE_RW) {
+            marks_judge(1);
+            check(!(r->volume & V_ERRNO) || (v_error(disk) && rd32(v_journal(disk) + 32) == 0),
+                  "the journal's error is not in the state alone");
+        }
+        if (r->again <= 0) {
+            step = "remount writable";
+            rc = OPS->remount(&mnt, 0, "");
+            check(rc == r->again, "it answers %d, not %d: %.200s", rc, r->again, records);
+            if (rc == 0) {
+                marks_judge(1);
+                mnt.flags &= ~VFS_MS_RDONLY;
+            }
+        }
+        step = "unmount";
+        rc = volume_unmount();
+        check(rc == 0, "it answers %d: %.200s", rc, records);
+    }
+    check((written != 0) == r->wrote, "%ld writes", written);
+    check(r->wrote || memcmp(disk, v, disk_bytes) == 0, "the volume changed");
+    if (rc == 0 && r->wrote) {
+        const char *said = fsck(disk, "-fn", &rc);
+
+        check(rc == 0 || (r->volume & V_INVALID), "e2fsck says %d: %.250s", rc, said);
+        check(!v_needs(disk), "needs_recovery is set");
+    }
+    bcache_set_limit(8192);
+    free(v);
+}
+
+/** What a damage met by a writable mount does by each policy: with
+ * `errors=continue` the state has it on the medium, and with the others, a
+ * removable disk's panic among them, the mount stops as after an abort. */
+static void policy_rows(const uint8_t *clean)
+{
+    static const struct {
+        const char *name, *options;
+        int disk_asks, stops;
+    } rows[] = {{"errors=continue", "errors=continue", 2, 0},
+                {"errors=remount-ro", "errors=remount-ro", 1, 1},
+                {"a removable disk's panic", "", 3, 1}};
+    uint8_t *v = memory(disk_bytes);
+    struct file f;
+    unsigned i;
+    int rc;
+
+    for (i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        memset(known, 0, sizeof(known));
+        memcpy(v, clean, disk_bytes);
+        v[SB + 60] = (uint8_t)rows[i].disk_asks;
+        disks_one.removable = 1;
+        row_begin(v, rows[i].name);
+        recording = 0;
+        went(volume_mount(&vfs_ext3_type, 0, rows[i].options), "the mount");
+        went(file_create(&f, 0), "a create");
+        went(file_write(&f, 0, 5000), "a write");
+        went(file_sync(&f, 5000), "an fsync");
+        step = "damage";
+        ext2_mark_error(em);
+        works();
+        check((mnt.write_error != 0) == rows[i].stops, "the mount %s: %.200s",
+              rows[i].stops ? "goes on" : "stops", records);
+        rc = file_write(&f, 5000, 100);
+        check(rows[i].stops ? rc == -EROFS : rc >= 0, "a write answers %d", rc);
+        file_close(&f);
+        rc = volume_unmount();
+        check((rc != 0) == rows[i].stops, "the unmount answers %d", rc);
+        check(v_needs(disk) == rows[i].stops, "needs_recovery is %d", !rows[i].stops);
+        check(v_error(disk), "the damage is not on the disk");
+        disks_one.removable = 0;
+        if (rows[i].stops) {
+            cut_judge(disk, known, "after it");
+        } else {
+            (void)fsck(disk, "-fn", &rc);
+            check(rc == 0, "e2fsck says %d", rc);
+        }
+    }
+    free(v);
+}
+
+/** Every way to ask for a volume with a journal, and what it answers. */
+static void options_rows(void)
+{
+    static const struct mounted rows[] = {
+        {"ext2", V_CLEAN, &vfs_ext2_type, 0, "", 0, EXT2_MODE_RO, "which ext2 does not write", 0,
+         -EROFS},
+        {"ext2, to replay", V_STOPPED, &vfs_ext2_type, 0, "", -EINVAL, 0, "refused", 0, 1},
+        {"ext2, to replay, ro", V_STOPPED, &vfs_ext2_type, VFS_MS_RDONLY, "", -EINVAL, 0, "refused",
+         0, 1},
+        {"ro", V_CLEAN, &vfs_ext3_type, VFS_MS_RDONLY, "", 0, EXT2_MODE_RO, "read-only", 1, 0},
+        {"ro, to replay", V_STOPPED, &vfs_ext3_type, VFS_MS_RDONLY, "", 0, EXT2_MODE_RO,
+         "journal: replayed: ", 1, 0},
+        {"a device to read", V_DEVICE, &vfs_ext3_type, 0, "", 0, EXT2_MODE_RO, "read-only", 0, 1},
+        {"a device to read, to replay", V_DEVICE | V_STOPPED, &vfs_ext3_type, VFS_MS_RDONLY, "",
+         -EROFS, 0, "try ro,noload", 0, 1},
+        {"a device to read, ro,noload", V_DEVICE | V_STOPPED, &vfs_ext4_type, VFS_MS_RDONLY,
+         "noload", 0, EXT2_MODE_RO, "noload", 0, -EROFS},
+        {"ro,noload, to replay", V_STOPPED, &vfs_ext3_type, VFS_MS_RDONLY, "norecovery", 0,
+         EXT2_MODE_RO, "noload", 0, -EROFS},
+        {"noload", V_CLEAN, &vfs_ext3_type, 0, "noload", 0, EXT2_MODE_RO, "noload", 0, -EROFS},
+        {"noload, to replay", V_STOPPED, &vfs_ext3_type, 0, "noload", -EINVAL, 0,
+         "noload without ro", 0, 1},
+        {"data=journal", V_CLEAN, &vfs_ext3_type, 0, "data=journal", -EINVAL, 0,
+         "refused: data=journal", 0, 1},
+        {"data=writeback", V_CLEAN, &vfs_ext4_type, 0, "data=writeback", -EINVAL, 0,
+         "refused: data=writeback", 0, 1},
+        {"data=ordered", V_CLEAN, &vfs_ext4_type, 0, "noatime,data=ordered", 0, EXT2_MODE_RW,
+         "mounted", 1, 1},
+        {"the superblock's data=journal", V_JDATA, &vfs_ext3_type, 0, "", 0, EXT2_MODE_RW,
+         "asks for data=journal: mounted data=ordered", 1, 1},
+        {"no valid bit", V_INVALID, &vfs_ext3_type, 0, "", 0, EXT2_MODE_RO, "run e2fsck", 0,
+         -EROFS},
+        {"the journal's error", V_ERRNO, &vfs_ext3_type, 0, "", 0, EXT2_MODE_RW,
+         "stopped with error -5", 1, 1},
+        {"the journal's error, to replay", V_STOPPED | V_ERRNO, &vfs_ext3_type, 0, "", 0,
+         EXT2_MODE_RW, "stopped with error -5", 1, 1},
+        {"no journal's inode", V_BROKEN, &vfs_ext3_type, 0, "", 0, EXT2_MODE_RO,
+         "its journal cannot be used", 0, -EROFS},
+        {"no journal's inode, to replay", V_BROKEN | V_STOPPED, &vfs_ext3_type, 0, "", -EUCLEAN, 0,
+         "journal: cannot be used", 0, 1},
+        {"a small cache", V_SMALL, &vfs_ext3_type, 0, "", 0, EXT2_MODE_RO, "no room", 0, 1}};
+    uint8_t *clean = volume_make(&shapes[0]), *stopped = memory(disk_bytes);
+    struct file f;
+    long before = 0;
+    unsigned i;
+    int pass;
+
+    memset(known, 0, sizeof(known));
+    row_begin(clean, "options");
+    recording = 0;
+    went(volume_mount(&vfs_ext3_type, 0, ""), "the mount");
+    went(file_create(&f, 0), "a create");
+    went(file_write(&f, 0, 9000), "a write");
+    went(file_sync(&f, 9000), "an fsync");
+    memcpy(stopped, disk, disk_bytes);
+    file_close(&f);
+    went(volume_unmount(), "the unmount");
+    for (pass = 0; pass < 2; pass++) {
+        before = kheap_host_blocks;
+        for (i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+            mount_row(&rows[i], clean, stopped);
+        }
+    }
+    check(kheap_host_blocks == before, "the second time round %ld blocks of the heap are lost",
+          kheap_host_blocks - before);
+    policy_rows(clean);
+    free(clean);
+    free(stopped);
+}
+
+/** Run the groups, or with --NAME-only the one of that name. */
+int main(int argc, char **argv)
+{
+    static const struct {
+        const char *name;
+        void (*run)(void);
+    } groups[] = {{"--life-only", life_rows},
+                  {"--again-only", again_rows},
+                  {"--held-only", held_rows},
+                  {"--abort-only", abort_rows},
+                  {"--options-only", options_rows}};
+    unsigned i, ran = 0;
+
+    host_command_server();
+    setenv("E2FSPROGS_FAKE_TIME", "1000000000", 1);
+    blockmax_flush_hook = disk_flush;
+    bcache_set_limit(8192);
+    for (i = 0; i < sizeof(groups) / sizeof(groups[0]); i++) {
+        if (argc < 2 || strcmp(argv[1], groups[i].name) == 0) {
+            groups[i].run();
+            ran++;
+        }
+    }
+    if (ran == 0) {
+        printf("ext2_journal_hosttest: usage: ext2_journal_hosttest [--NAME-only]\n");
+        return 2;
+    }
+    past_forget();
+    printf("ext2_journal_hosttest: %s: %ld stops, %ld of them to replay\n", fails ? "FAIL" : "pass",
+           cuts, replays);
+    if (fails == 0) {
+        fix_passed();
+    }
+    return fails != 0;
+}
