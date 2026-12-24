@@ -17,10 +17,10 @@
 #include "../lib/kerrno.h"
 #include "../lib/kstd.h"
 #include "../lib/kstring.h"
+#include "../mm/mm.h"
 #include "../mm/usercopy.h"
 #include "../proc/ns.h"
 #include "../proc/process.h"
-#include "../proc/smp.h"
 #include "../virtio/virtio.h"
 
 struct vfio_device vfio_devices[VFIO_DEVICES_MAX];
@@ -28,56 +28,27 @@ int vfio_ndevices;
 struct vfio_group vfio_groups[VFIO_GROUPS_MAX];
 int vfio_ngroups;
 
-/** Whether a group is attached or in a container, or a device is open: words
- * read without a lock, none of which is set until a program opens VFIO. */
-static int vfio_in_use(void)
+static volatile unsigned int vfio_counts[VFIO_COUNTS];
+
+void vfio_count(int which, int by)
+{
+    (void)ref_add(&vfio_counts[which], (unsigned int)by);
+}
+
+void vfio_resource_counts(uint32_t *counts)
 {
     int i;
 
-    for (i = 0; i < vfio_ndevices; i++)
-        if (vfio_devices[i].refs != 0)
-            return 1;
-    for (i = 0; i < vfio_ngroups; i++)
-        if (vfio_groups[i].attached != 0 || vfio_groups[i].container != NULL)
-            return 1;
-    return 0;
-}
-
-/** Count live assignment resources for /proc/stat: none, without a lock, while
- * no program uses VFIO, and otherwise under the big lock, which guards the
- * containers. */
-void vfio_resource_counts(uint32_t *counts)
-{
-    int i, big;
-    struct vfio_container *c;
-    struct vfio_dma *dma;
-
-    for (i = 0; i < 5; i++)
-        counts[i] = 0;
-    if (!vfio_in_use())
-        return;
-    big = !bkl_held();
-    if (big)
-        bkl_enter();
-    for (i = 0; i < vfio_ndevices; i++)
-        if (vfio_devices[i].refs != 0)
-            counts[1]++;
-    for (i = 0; i < vfio_ngroups; i++) {
-        counts[0] += vfio_groups[i].attached != 0;
-        c = vfio_groups[i].container;
-        if (c == NULL || c->groups != &vfio_groups[i])
-            continue;
-        counts[2] += c->ndma;
-        for (dma = c->dmas; dma != NULL; dma = dma->next) {
-            if (pin_live(dma->pin)) {
-                counts[3] += pin_ram_count(dma->pin);
-                counts[4] += pin_count(dma->pin) - pin_ram_count(dma->pin);
-            }
-        }
+    for (i = 0; i < VFIO_COUNTS; i++) {
+        counts[i] = vfio_counts[i];
     }
-    if (big)
-        bkl_exit();
 }
+
+/* A bind, an unbind, `vfio_ids` and what they match by are under
+ * `pci_rescan_lock`, as Linux's are under the device's lock and the driver's.
+ * This one is held over a change of a driver_override's text and by its show,
+ * so that a read of the file, which waits for no bind, finds one name whole. */
+static struct spinlock override_lock = SPINLOCK_INIT_NAMED("vfio_override");
 
 /* The device ids vfio-pci takes beside driver_override, as new_id adds them. */
 #define VFIO_IDS_MAX 16
@@ -327,6 +298,18 @@ static void device_name(struct vfio_device *d)
     n[11] = hex[d->pci.function & 7];
 }
 
+/** Make the locks, the list of spaces and the works of `d`, a new record. */
+static void device_locks(struct vfio_device *d)
+{
+    mutex_init(&d->open_lock, "vfio_open");
+    mutex_init(&d->igate, "vfio_igate");
+    rwsem_init(&d->memory_lock, "vfio_memory");
+    spin_lock_init(&d->irqlock, "vfio_irq");
+    vm_spaces_init(&d->spaces);
+    work_init(&d->put_work, vfio_device_put_work);
+    work_init(&d->unmask_work, vfio_irq_unmask_work);
+}
+
 /**
  * Find every function in an IOMMU unit's scope and form the groups, as
  * Linux numbers them: the devices of each unit in turn, unit 0 first, in
@@ -349,7 +332,7 @@ int vfio_groups_build(void)
             continue;
         }
         k_memset(&vfio_devices[vfio_ndevices], 0, sizeof(vfio_devices[0]));
-        mutex_init(&vfio_devices[vfio_ndevices].state_lock, "vfio_state");
+        device_locks(&vfio_devices[vfio_ndevices]);
         vfio_devices[vfio_ndevices].anon.name = "[vfio-device]";
         vfio_devices[vfio_ndevices].pci = dev;
         vfio_devices[vfio_ndevices].key = (uint16_t)(dev.bus << 8 | devfn_of(&dev));
@@ -374,6 +357,7 @@ int vfio_groups_build(void)
                 gid[root] = vfio_ngroups;
                 g = &vfio_groups[vfio_ngroups];
                 k_memset(g, 0, sizeof(*g));
+                mutex_init(&g->lock, "vfio_group");
                 g->id = vfio_ngroups;
                 g->unit = unit;
                 vfio_ngroups++;
@@ -387,6 +371,15 @@ int vfio_groups_build(void)
     return vfio_ngroups;
 }
 
+/** Whether a driver of the kernel but vfio-pci has the function `d`. The
+ * owner's name alone is asked, which a bind sets in one step. */
+static int driver_has(const struct vfio_device *d)
+{
+    const char *owner = pci_owner(d->pci.bus, devfn_of(&d->pci));
+
+    return owner != NULL && !str_eq(owner, VFIO_DRIVER);
+}
+
 /** Whether a group may be opened: none of its functions but a bridge has a
  * driver of the kernel, as Linux's vfio_group_viable lets only vfio-pci's
  * functions, bridges and functions without a driver into a group in use. */
@@ -396,12 +389,11 @@ int vfio_group_viable(const struct vfio_group *g)
 
     for (i = 0; i < g->ndev; i++) {
         const struct vfio_device *d = &vfio_devices[g->devs[i]];
-        const char *owner = pci_owner(d->pci.bus, devfn_of(&d->pci));
         int bridge =
             (pci_read_config8(d->pci.bus, d->pci.device, d->pci.function, PCI_HEADER_TYPE) &
              0x7Fu) != 0;
 
-        if (owner != NULL && !d->bound && !bridge) {
+        if (!bridge && driver_has(d)) {
             return 0;
         }
     }
@@ -465,6 +457,8 @@ static void sys_show_bound(struct vfio_device *d)
     }
 }
 
+/** Give `d` to vfio-pci, under `pci_rescan_lock`: 0, -EBUSY when a driver has
+ * it, vfio-pci too, or -EINVAL for a bridge. */
 int vfio_bind(struct vfio_device *d)
 {
     uint8_t devfn = devfn_of(&d->pci);
@@ -483,35 +477,42 @@ int vfio_bind(struct vfio_device *d)
              pci_owner(d->pci.bus, devfn) ? pci_owner(d->pci.bus, devfn) : "?");
         return r;
     }
+    mutex_lock(&d->open_lock);
     d->bound = 1;
+    mutex_unlock(&d->open_lock);
     sys_show_bound(d);
     klog(KLOG_INFO, "vfio", "bind: %s to vfio-pci, group %d", d->name, d->group);
     return 0;
 }
 
+/** Take `d` from vfio-pci, under `pci_rescan_lock`: 0, -ENODEV when vfio-pci
+ * does not have it, or -EBUSY while it is open, which the lock of its opens
+ * decides: an open either came first or finds it gone. */
 int vfio_unbind(struct vfio_device *d)
 {
-    int driver, drvlink;
+    int busy;
 
     if (!d->bound) {
         return -ENODEV;
     }
-    if (d->refs != 0) {
+    mutex_lock(&d->open_lock);
+    busy = d->refs != 0;
+    if (!busy) {
+        d->bound = 0;
+    }
+    mutex_unlock(&d->open_lock);
+    if (busy) {
         return -EBUSY;
     }
     pci_unclaim(d->pci.bus, devfn_of(&d->pci), VFIO_DRIVER);
-    d->bound = 0;
-    /* Taken out first: a removal may sleep, and a bind then makes new ones. */
-    driver = d->sys_driver;
-    drvlink = d->sys_drvlink;
+    if (d->sys_driver > 0) {
+        sysfs_remove(d->sys_driver);
+    }
+    if (d->sys_drvlink > 0) {
+        sysfs_remove(d->sys_drvlink);
+    }
     d->sys_driver = 0;
     d->sys_drvlink = 0;
-    if (driver > 0) {
-        sysfs_remove(driver);
-    }
-    if (drvlink > 0) {
-        sysfs_remove(drvlink);
-    }
     klog(KLOG_INFO, "vfio", "unbind: %s", d->name);
     return 0;
 }
@@ -640,30 +641,25 @@ static int32_t show_resv(void *obj, int arg, char *buf, uint32_t cap)
 static int32_t show_override(void *obj, int arg, char *buf, uint32_t cap)
 {
     const struct vfio_device *d = &vfio_devices[arg];
+    char name[sizeof(d->override)];
     struct emit e;
+    uint32_t flags = spin_lock_irqsave(&override_lock);
 
     (void)obj;
+    k_memcpy(name, d->override, sizeof(name));
+    spin_unlock_irqrestore(&override_lock, flags);
     e.buf = buf;
     e.cap = cap;
     e.len = 0;
-    emit_str(&e, d->override[0] != '\0' ? d->override : "(null)");
+    emit_str(&e, name[0] != '\0' ? name : "(null)");
     emit_str(&e, "\n");
     return (int32_t)e.len;
 }
 
-/** Begin a write that gives a function to a driver, takes it from one or
- * says which may have it: the lock of a bind, as Linux's holds the device's,
- * then the big lock, which guards VFIO's records. */
-static void change_begin(void)
-{
-    pci_rescan_lock();
-    bkl_enter();
-}
-
-/** The other half of `change_begin`: `rc`. */
+/** End a write that gives a function to a driver, takes it from one or says
+ * which may have it, which `pci_rescan_lock` began: `rc`. */
 static int32_t change_end(int32_t rc)
 {
-    bkl_exit();
     pci_rescan_unlock();
     return rc;
 }
@@ -673,7 +669,7 @@ static int32_t change_end(int32_t rc)
 static int32_t store_override(void *obj, int arg, const char *buf, uint32_t len)
 {
     struct vfio_device *d = &vfio_devices[arg];
-    uint32_t n = len;
+    uint32_t n = len, flags;
 
     (void)obj;
     if (n > 0 && buf[n - 1] == '\n') {
@@ -682,9 +678,11 @@ static int32_t store_override(void *obj, int arg, const char *buf, uint32_t len)
     if (n >= sizeof(d->override)) {
         return -EINVAL;
     }
-    change_begin();
+    pci_rescan_lock();
+    flags = spin_lock_irqsave(&override_lock);
     k_memcpy(d->override, buf, n);
     d->override[n] = '\0';
+    spin_unlock_irqrestore(&override_lock, flags);
     return change_end((int32_t)len);
 }
 
@@ -701,7 +699,7 @@ static int32_t store_bind(void *obj, int arg, const char *buf, uint32_t len)
     if (d == NULL) {
         return -ENODEV;
     }
-    change_begin();
+    pci_rescan_lock();
     r = vfio_matches(d) ? vfio_bind(d) : -ENODEV;
     return change_end(r != 0 ? r : (int32_t)len);
 }
@@ -717,7 +715,7 @@ static int32_t store_unbind(void *obj, int arg, const char *buf, uint32_t len)
     if (d == NULL) {
         return -ENODEV;
     }
-    change_begin();
+    pci_rescan_lock();
     r = vfio_unbind(d);
     return change_end(r != 0 ? r : (int32_t)len);
 }
@@ -736,8 +734,8 @@ static int32_t store_probe(void *obj, int arg, const char *buf, uint32_t len)
     if (d == NULL) {
         return -ENODEV;
     }
-    change_begin();
-    if (d->bound || pci_owner(d->pci.bus, devfn_of(&d->pci)) != NULL) {
+    pci_rescan_lock();
+    if (pci_owner(d->pci.bus, devfn_of(&d->pci)) != NULL) {
         return change_end((int32_t)len);
     }
     if (vfio_matches(d)) {
@@ -785,7 +783,7 @@ static int32_t store_new_id(void *obj, int arg, const char *buf, uint32_t len)
     if (parse_ids(buf, len, w) != 2 || w[0] > 0xFFFFu || w[1] > 0xFFFFu) {
         return -EINVAL;
     }
-    change_begin();
+    pci_rescan_lock();
     if (vfio_nids == VFIO_IDS_MAX) {
         return change_end(-ENOSPC);
     }
@@ -813,7 +811,7 @@ static int32_t store_remove_id(void *obj, int arg, const char *buf, uint32_t len
     if (parse_ids(buf, len, w) != 2) {
         return -EINVAL;
     }
-    change_begin();
+    pci_rescan_lock();
     for (i = 0; i < vfio_nids; i++) {
         if (vfio_ids[i].vendor == w[0] && vfio_ids[i].device == w[1]) {
             vfio_ids[i] = vfio_ids[--vfio_nids];
@@ -848,21 +846,17 @@ static int write_is(const char *buf, uint32_t len, const char *word)
  * container, which VFIO_GROUP_SET_CONTAINER claims as Linux's
  * iommu_group_claim_dma_owner does.
  */
-static int group_owned(const struct vfio_group *g)
+static int group_owned(struct vfio_group *g)
 {
-    int i;
+    int i, owned;
 
-    if (g->container) {
-        return 1;
+    mutex_lock(&g->lock);
+    owned = g->container != NULL;
+    mutex_unlock(&g->lock);
+    for (i = 0; i < g->ndev && !owned; i++) {
+        owned = driver_has(&vfio_devices[g->devs[i]]);
     }
-    for (i = 0; i < g->ndev; i++) {
-        const struct vfio_device *d = &vfio_devices[g->devs[i]];
-
-        if (!d->bound && pci_owner(d->pci.bus, devfn_of(&d->pci)) != NULL) {
-            return 1;
-        }
-    }
-    return 0;
+    return owned;
 }
 
 /**
@@ -878,7 +872,7 @@ static int group_owned(const struct vfio_group *g)
  */
 static int32_t store_type(void *obj, int arg, const char *buf, uint32_t len)
 {
-    const struct vfio_group *g = &vfio_groups[arg];
+    struct vfio_group *g = &vfio_groups[arg];
     int keep;
 
     (void)obj;
@@ -896,10 +890,12 @@ static int32_t store_type(void *obj, int arg, const char *buf, uint32_t len)
     return keep ? (int32_t)len : -EINVAL;
 }
 
-static const struct sysfs_attr attr_type = {"type", 0644u, show_type, store_type};
-static const struct sysfs_attr attr_resv = {"reserved_regions", 0444u, show_resv, NULL};
-static const struct sysfs_attr attr_override = {"driver_override", 0644u | SYSFS_STORE_FREE,
-                                                show_override, store_override};
+static const struct sysfs_attr attr_type = {"type", 0644u | SYSFS_SHOW_FREE | SYSFS_STORE_FREE,
+                                            show_type, store_type};
+static const struct sysfs_attr attr_resv = {"reserved_regions", 0444u | SYSFS_SHOW_FREE, show_resv,
+                                            NULL};
+static const struct sysfs_attr attr_override = {
+    "driver_override", 0644u | SYSFS_SHOW_FREE | SYSFS_STORE_FREE, show_override, store_override};
 static const struct sysfs_attr attr_bind = {"bind", 0200u | SYSFS_STORE_FREE, NULL, store_bind};
 static const struct sysfs_attr attr_unbind = {"unbind", 0200u | SYSFS_STORE_FREE, NULL,
                                               store_unbind};
@@ -970,7 +966,7 @@ static int32_t group_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg);
 static void group_close(fd_entry_t *e);
 
 static const struct file_ops group_ops = {NULL,        NULL, NULL, group_ioctl,
-                                          group_close, NULL, NULL, 0};
+                                          group_close, NULL, NULL, FILE_OPS_UNLOCKED};
 
 int vfio_file_is_valid(const struct fd_entry *e)
 {
@@ -1000,31 +996,30 @@ static int32_t container_node_open(struct devfs_node *node, struct fd_entry *e, 
 static int32_t group_open(struct devfs_node *node, struct fd_entry *e, int flags)
 {
     struct vfio_group *g = (struct vfio_group *)node->priv;
+    int busy;
 
     (void)flags;
-    if (g->open || g->dev_open != 0) {
+    mutex_lock(&g->lock);
+    busy = g->open || g->dev_open != 0;
+    if (!busy) {
+        g->open = 1;
+    }
+    mutex_unlock(&g->lock);
+    if (busy) {
         return -EBUSY;
     }
-    g->open = 1;
     e->priv = g;
     return 0;
 }
 
-/** The group goes out of its container once neither its descriptor nor a
- * device of it is open; a device holds its group, as on Linux. */
-static void group_drop(struct vfio_group *g)
+/** Take the group out of its container once neither its descriptor nor a
+ * device of it is open; a device holds its group, as on Linux. Under the
+ * group's lock; the caller runs `mm_reap` once it holds none. */
+void vfio_group_drop(struct vfio_group *g)
 {
     if (!g->open && g->dev_open == 0 && g->container != NULL) {
         vfio_container_detach(g);
     }
-}
-
-void vfio_group_put_device(struct vfio_group *g)
-{
-    if (g->dev_open > 0) {
-        g->dev_open--;
-    }
-    group_drop(g);
 }
 
 /** The last close of a group's descriptor. */
@@ -1032,11 +1027,14 @@ static void group_close(fd_entry_t *e)
 {
     struct vfio_group *g = (struct vfio_group *)e->priv;
 
-    if (g != NULL) {
-        g->open = 0;
-        group_drop(g);
-    }
     e->priv = NULL;
+    if (g != NULL) {
+        mutex_lock(&g->lock);
+        g->open = 0;
+        vfio_group_drop(g);
+        mutex_unlock(&g->lock);
+        mm_reap();
+    }
 }
 
 /** VFIO_GROUP_GET_DEVICE_FD: a descriptor on the device the string at
@@ -1062,12 +1060,53 @@ static int32_t get_device_fd(struct vfio_group *g, uintptr_t arg)
     return vfio_device_open_fd(d);
 }
 
+/** VFIO_GROUP_SET_CONTAINER: put `g` in the container of the caller's
+ * descriptor `fd`, which the call keeps open (`fd_get`). -EINVAL for a group in
+ * one, -EBADF for another descriptor, -EPERM for a group that is not viable, or
+ * the attach's error. */
+static int32_t set_container(struct vfio_group *g, int32_t fd)
+{
+    struct vfio_container *c;
+    int32_t r;
+
+    mutex_lock(&g->lock);
+    if (g->container != NULL) {
+        r = -EINVAL;
+    } else if ((c = (struct vfio_container *)vfio_hw_fd_object(fd, &vfio_container_ops)) == NULL) {
+        r = -EBADF;
+    } else if (!vfio_group_viable(g)) {
+        r = -EPERM;
+    } else {
+        r = vfio_container_attach(c, g);
+    }
+    mutex_unlock(&g->lock);
+    return r;
+}
+
+/** VFIO_GROUP_UNSET_CONTAINER: take `g` out of its container. -EINVAL when it
+ * is in none, -EBUSY while a device of it is open. */
+static int32_t unset_container(struct vfio_group *g)
+{
+    int32_t r = 0;
+
+    mutex_lock(&g->lock);
+    if (g->container == NULL) {
+        r = -EINVAL;
+    } else if (g->dev_open != 0) {
+        r = -EBUSY;
+    } else {
+        vfio_container_detach(g);
+    }
+    mutex_unlock(&g->lock);
+    mm_reap();
+    return r;
+}
+
 /** The ioctls of a group. */
 static int32_t group_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
 {
     struct vfio_group *g = (struct vfio_group *)e->priv;
     struct vfio_group_status st;
-    struct vfio_container *c;
     int32_t fd;
 
     switch (request) {
@@ -1078,33 +1117,18 @@ static int32_t group_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
         if (st.argsz < sizeof(st)) {
             return -EINVAL;
         }
+        mutex_lock(&g->lock);
         st.flags = (vfio_group_viable(g) ? VFIO_GROUP_FLAGS_VIABLE : 0u) |
                    (g->container != NULL ? VFIO_GROUP_FLAGS_CONTAINER_SET : 0u);
+        mutex_unlock(&g->lock);
         return copy_to_user((void __user *)arg, &st, sizeof(st)) != 0 ? -EFAULT : 0;
     case VFIO_GROUP_SET_CONTAINER:
         if (copy_from_user(&fd, (const void __user *)arg, sizeof(fd)) != 0) {
             return -EFAULT;
         }
-        if (g->container != NULL) {
-            return -EINVAL;
-        }
-        c = (struct vfio_container *)vfio_hw_fd_object(fd, &vfio_container_ops);
-        if (c == NULL) {
-            return -EBADF;
-        }
-        if (!vfio_group_viable(g)) {
-            return -EPERM;
-        }
-        return vfio_container_attach(c, g);
+        return set_container(g, fd);
     case VFIO_GROUP_UNSET_CONTAINER:
-        if (g->container == NULL) {
-            return -EINVAL;
-        }
-        if (g->dev_open != 0) {
-            return -EBUSY;
-        }
-        vfio_container_detach(g);
-        return 0;
+        return unset_container(g);
     case VFIO_GROUP_GET_DEVICE_FD:
         return get_device_fd(g, arg);
     default:

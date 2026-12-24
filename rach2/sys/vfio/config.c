@@ -153,7 +153,7 @@ void vfio_config_init(struct vfio_device *d)
 /** The command word to write for the owner's `cmd`: Interrupt Disable on
  * while the owner sets it, while the line is masked, and while the line is
  * not the device's interrupt; I/O decoding off while an I/O BAR is not
- * claimed (`io_off`). */
+ * claimed (`io_off`). Under `irqlock`, or with the device not yet open. */
 uint16_t vfio_config_command(const struct vfio_device *d, uint16_t cmd)
 {
     cmd = (uint16_t)(cmd & ~CMD_INTX_OFF);
@@ -163,6 +163,22 @@ uint16_t vfio_config_command(const struct vfio_device *d, uint16_t cmd)
     if (d->vcmd_intx || d->intx_masked || d->irq_type != VFIO_PCI_INTX_IRQ_INDEX) {
         cmd |= CMD_INTX_OFF;
     }
+    return cmd;
+}
+
+/** Clear the bits `clear` of the function's command word and set `set`, with
+ * Interrupt Disable and I/O decoding as `vfio_config_command` has them, in one
+ * hold of `irqlock`, since the line's handler changes the word too: the word as
+ * it was. The caller holds `memory_lock` to write for a change of the
+ * decoding. */
+uint16_t vfio_command_change(struct vfio_device *d, uint16_t clear, uint16_t set)
+{
+    uint32_t flags = spin_lock_irqsave(&d->irqlock);
+    uint16_t cmd = pci_read_config16(DEV(d), PCI_COMMAND);
+
+    pci_write_config16(DEV(d), PCI_COMMAND,
+                       vfio_config_command(d, (uint16_t)((cmd & ~(unsigned int)clear) | set)));
+    spin_unlock_irqrestore(&d->irqlock, flags);
     return cmd;
 }
 
@@ -240,33 +256,33 @@ static uint8_t virt_read8(const struct vfio_device *d, unsigned int off, uint8_t
     return phys;
 }
 
-/** Store `b`, the owner's write of byte `off` of a register `v`. */
-static void put_byte(uint32_t *v, unsigned int off, uint8_t b)
+/** Store `b`, the owner's write of byte `off` of a register `v` of `d`'s, so
+ * that a write of another byte of it at once is not lost. */
+static void put_byte(struct vfio_device *d, uint32_t *v, unsigned int off, uint8_t b)
 {
     unsigned int shift = 8 * (off & 3u);
+    uint32_t flags = spin_lock_irqsave(&d->irqlock);
 
     *v = (*v & ~(0xFFu << shift)) | ((uint32_t)b << shift);
+    spin_unlock_irqrestore(&d->irqlock, flags);
 }
 
 /** The owner's write of the command word's byte `off`. Turning memory
  * decoding off takes the BARs' pages from every mapping of them, as
- * Linux's vfio_pci_zap_bars on the same write. */
+ * Linux's vfio_pci_zap_bars on the same write (vfio_basic_config_write), with
+ * `memory_lock` held to write from before the walk to the end of the change. */
 static void command_write8(struct vfio_device *d, unsigned int off, uint8_t b)
 {
-    uint16_t cmd = pci_read_config16(DEV(d), PCI_COMMAND), was = d->vcmd_intx;
-
     if (off == 0x04) {
-        if ((cmd & CMD_MEMORY) && !(b & CMD_MEMORY)) {
+        down_write(&d->memory_lock);
+        if (!(b & CMD_MEMORY) && (pci_read_config16(DEV(d), PCI_COMMAND) & CMD_MEMORY)) {
             vfio_device_zap(d);
         }
-        cmd = (uint16_t)((cmd & 0xFF00u) | b);
+        (void)vfio_command_change(d, 0x00FFu, b);
+        up_write(&d->memory_lock);
     } else {
-        d->vcmd_intx = (uint16_t)(((uint16_t)b << 8) & CMD_INTX_OFF);
-        cmd = (uint16_t)((cmd & 0x00FFu) | ((uint16_t)b << 8));
-    }
-    pci_write_config16(DEV(d), PCI_COMMAND, vfio_config_command(d, cmd));
-    if (d->vcmd_intx != was) {
-        vfio_irq_intx_owner(d);
+        (void)vfio_command_change(d, 0xFF00u, (uint16_t)((uint16_t)b << 8));
+        vfio_irq_intx_owner(d, (uint16_t)(((uint16_t)b << 8) & CMD_INTX_OFF));
     }
 }
 
@@ -305,9 +321,9 @@ static void virt_write8(struct vfio_device *d, unsigned int off, uint8_t b)
     } else if (off == 0x0D) {
         d->vlatency = b;
     } else if (off >= PCI_BAR0 && off < PCI_BAR0 + 24) {
-        put_byte(&d->vbar[(off - PCI_BAR0) / 4], off, b);
+        put_byte(d, &d->vbar[(off - PCI_BAR0) / 4], off, b);
     } else if (off >= PCI_ROM && off < PCI_ROM + 4) {
-        put_byte(&d->vrom, off, b);
+        put_byte(d, &d->vrom, off, b);
     } else if (off == PCI_INTERRUPT_LINE) {
         d->vline = b;
     } else if (off != PCI_PIN) {
@@ -371,7 +387,8 @@ static void chunk_write(struct vfio_device *d, uint32_t pos, uint32_t len, const
  * Read or, with `write`, write `count` bytes of the configuration space
  * from `pos`, a kernel buffer, in accesses of 4, 2 and 1 bytes aligned as
  * Linux's vfio_config_do_rw splits them. The bytes moved, or -EINVAL for a
- * range past the space.
+ * range past the space. Called with no lock, as Linux's: a register whose
+ * write changes more than itself takes the lock of what it changes.
  */
 int32_t vfio_config_rw(struct vfio_device *d, uint32_t pos, uint8_t *buf, uint32_t count, int write)
 {
