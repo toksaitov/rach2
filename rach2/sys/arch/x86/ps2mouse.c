@@ -64,6 +64,7 @@
 #include "../../lib/kerrno.h"
 #include "../../lib/kirq.h"
 #include "../../lib/kstring.h"
+#include "../../lib/spinlock.h"
 #include "isr.h"
 #include "../../kio.h"
 #include "../../serial.h"
@@ -215,6 +216,15 @@ static const struct {
  * pass-through port. */
 #define GUEST_PHYS "synaptics-pt/serio0/input0"
 
+/* The port's lock, Linux's `serio->lock`: over the interrupt's whole work and
+ * the start and the end of a run of commands, and so over what the interrupt
+ * reads and changes, the packets of this file and of the touchpads, the
+ * port's state and what kpsmoused is asked for. Between that start and that
+ * end the interrupt reads nothing, so the run changes the rest, the protocol
+ * and the event devices, without it. Interrupts are off under it; the event
+ * devices' locks, kpsmoused's queue and the log are taken inside. */
+static struct spinlock serio_lock = SPINLOCK_INIT_NAMED("serio_lock");
+
 /* The packet being assembled, the index of its next byte, and its size,
  * three bytes or four with a wheel. */
 static uint8_t packet_bytes[4];
@@ -287,7 +297,7 @@ static int acks_disable;
 #define RESYNC_GUEST    8
 
 /* A run of commands is in progress, and a reconnect or resync is wanted,
- * RECONNECT_* and RESYNC_*. */
+ * RECONNECT_* and RESYNC_*; both change under `serio_lock`. */
 static volatile int cmd_busy;
 static volatile int reconnect_wanted;
 
@@ -1706,7 +1716,8 @@ int ps2mouse_guest_connect(const struct ps2io *io)
     return 1;
 }
 
-/** Wake kpsmoused to do `what`, RECONNECT_* or RESYNC_*. Any context. */
+/** Wake kpsmoused to do `what`, RECONNECT_* or RESYNC_*. With `serio_lock`
+ * held. */
 static void request_reconnect(int what)
 {
     reconnect_wanted |= what;
@@ -1903,7 +1914,7 @@ static void take_byte(uint8_t data)
 }
 
 /** Put the port in STATE_RESYNC, whose bytes are dropped, and ask
- * kpsmoused for the resync. In interrupt context. */
+ * kpsmoused for the resync. With `serio_lock` held. */
 static void begin_resync(void)
 {
     state = STATE_RESYNC;
@@ -1911,8 +1922,8 @@ static void begin_resync(void)
 }
 
 /**
- * The IRQ 12 handler, which assembles a packet one byte an interrupt and
- * reports it.
+ * The work of IRQ 12, which assembles a packet one byte an interrupt and
+ * reports it. With `serio_lock` held.
  *
  * The 8042 raises IRQ 12 for every auxiliary byte. The handler reads the
  * data port only when status bit 0 (PS2_STATUS_OUTPUT_FULL) says a byte
@@ -1932,13 +1943,12 @@ static void begin_resync(void)
  * packets `resetafter` allows, or while a resync is due, it drops every
  * byte until kpsmoused has reconnected or resynced the device.
  */
-static void mouse_irq_handler(isr_params_t *params)
+static void mouse_interrupt(void)
 {
     uint8_t status;
     uint8_t data;
     uint32_t now;
 
-    (void)params;
     if (state == STATE_CMD) {
         return; /* the run of commands reads it */
     }
@@ -1990,6 +2000,27 @@ static void mouse_irq_handler(isr_params_t *params)
     }
     last_tick = now;
     take_byte(data);
+}
+
+uint32_t ps2mouse_lock(void)
+{
+    return spin_lock_irqsave(&serio_lock);
+}
+
+void ps2mouse_unlock(uint32_t flags)
+{
+    spin_unlock_irqrestore(&serio_lock, flags);
+}
+
+/** The IRQ 12 handler, which runs without the big lock (ISR_UNLOCKED), under
+ * the port's own, as Linux's serio_interrupt. */
+static void mouse_irq_handler(isr_params_t *params)
+{
+    uint32_t flags = ps2mouse_lock();
+
+    (void)params;
+    mouse_interrupt();
+    ps2mouse_unlock(flags);
 }
 
 /**
@@ -2140,6 +2171,7 @@ int init_mouse(void)
 
     last_tick = (uint32_t)kernel_ticks;
     register_isr_handler(44, mouse_irq_handler, "mouse");
+    isr_register_flags(44, mouse_irq_handler, ISR_UNLOCKED);
 
     arch_irq_enable();
 
@@ -2150,7 +2182,21 @@ int init_mouse(void)
  * a packet assembled before is not finished with the bytes after. */
 void platform_mouse_resync(void)
 {
+    uint32_t flags = ps2mouse_lock();
+
     packet_index = 0;
+    ps2mouse_unlock(flags);
+}
+
+/** Take the requests of `mask` that kpsmoused was given: which they are. */
+static int take_wanted(int mask)
+{
+    uint32_t flags = ps2mouse_lock();
+    int what = reconnect_wanted & mask;
+
+    reconnect_wanted &= ~what;
+    ps2mouse_unlock(flags);
+    return what;
 }
 
 /** Whether no run of commands is in progress. */
@@ -2181,7 +2227,7 @@ static int wanted(void *arg)
  * idle time again, as Linux's `__psmouse_set_state` does at each change of
  * the port's state, so that the bytes after a run of commands start a
  * packet: the run's own replies and the packet it cut short are not the
- * device's next packet. With interrupts off.
+ * device's next packet. With `serio_lock` held.
  */
 static void restart_packet(void)
 {
@@ -2202,18 +2248,19 @@ static void restart_packet(void)
  * port's state before it, STATE_*. */
 static int cmd_begin_state(void)
 {
-    uint32_t flags;
+    uint32_t flags = ps2mouse_lock();
     int was;
 
     while (cmd_busy) {
+        ps2mouse_unlock(flags);
         (void)wq_wait_event_nointr(&cmd_wq, cmd_free, NULL);
+        flags = ps2mouse_lock();
     }
-    flags = kirq_save();
     was = state;
     cmd_busy = 1;
     state = STATE_CMD;
     restart_packet();
-    kirq_restore(flags);
+    ps2mouse_unlock(flags);
     return was;
 }
 
@@ -2227,18 +2274,17 @@ void ps2mouse_cmd_begin(void)
  * is due in, whose bytes the handler drops. */
 static void cmd_end_state(int to)
 {
-    uint32_t flags;
+    uint32_t flags = ps2mouse_lock();
     uint8_t status;
 
-    flags = kirq_save();
     state = to;
     restart_packet();
     cmd_busy = 0;
     status = inb(PS2_STATUS_PORT);
     if ((status & PS2_STATUS_OUTPUT_FULL) && (status & PS2_STATUS_MOUSE_DATA)) {
-        mouse_irq_handler(NULL);
+        mouse_interrupt();
     }
-    kirq_restore(flags);
+    ps2mouse_unlock(flags);
     wq_wake_all(&cmd_wq);
 }
 
@@ -2483,8 +2529,7 @@ void ps2mouse_reconnect(void)
     int what;
 
     ps2mouse_cmd_begin();
-    what = reconnect_wanted & (RECONNECT_PORT | RECONNECT_GUEST);
-    reconnect_wanted &= ~what;
+    what = take_wanted(RECONNECT_PORT | RECONNECT_GUEST);
     bat_held = 0;
     if (what == RECONNECT_GUEST) {
         if (!aux_unbound && touchpad == TOUCHPAD_SYNAPTICS && synaptics_has_pass_through()) {
@@ -2534,6 +2579,7 @@ void ps2mouse_reconnect(void)
 static int resync_port(void)
 {
     uint8_t buf[8];
+    uint32_t flags;
     int failed = 0, enabled = 0, rc = PS_GOOD, i, n;
 
     num_resyncs++;
@@ -2544,12 +2590,14 @@ static int resync_port(void)
     }
     if (!failed) {
         n = port_poll(buf);
+        flags = ps2mouse_lock(); /* against the flush of an ALPS pad's packet */
         for (i = 0; i < n; i++) {
             rc = handle_byte(buf[i]);
             if (rc != PS_GOOD) {
                 break;
             }
         }
+        ps2mouse_unlock(flags);
         failed = n < 0 || rc != PS_FULL;
     }
     for (i = 0; i < 5; i++) {
@@ -2611,9 +2659,9 @@ static int resync_guest(void)
 void ps2mouse_resync(void)
 {
     int was = cmd_begin_state(), what, to = STATE_ACTIVE;
+    uint32_t flags;
 
-    what = reconnect_wanted & (RESYNC_PORT | RESYNC_GUEST);
-    reconnect_wanted &= ~what;
+    what = take_wanted(RESYNC_PORT | RESYNC_GUEST);
     if (was == STATE_IGNORE) {
         cmd_end_state(STATE_IGNORE); /* the reconnect due does it all */
         return;
@@ -2621,13 +2669,17 @@ void ps2mouse_resync(void)
     if ((what & RESYNC_PORT) && was == STATE_RESYNC && resync_port() < 0) {
         klog(KLOG_INFO, "mouse", "resync: failed: reconnecting");
         to = STATE_IGNORE;
+        flags = ps2mouse_lock();
         request_reconnect(RECONNECT_PORT);
+        ps2mouse_unlock(flags);
     }
     if (to == STATE_ACTIVE && (what & RESYNC_GUEST) && guest.resyncing && guest.dev &&
         resync_guest() < 0) {
         klog(KLOG_INFO, "mouse", "pass-through: resync: failed: reconnecting");
         guest.active = 0;
+        flags = ps2mouse_lock();
         request_reconnect(RECONNECT_GUEST);
+        ps2mouse_unlock(flags);
     }
     cmd_end_state(to);
 }
