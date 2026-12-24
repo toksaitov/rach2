@@ -38,18 +38,23 @@ static int32_t payload_copy(struct virtio_gpu_cmd *cmd, void *page, uint64_t use
  * the answer in the command's page, the inline answer. -ENOMEM where the
  * bytes each way, the header's and the inline answer's among them, pass
  * the queue's `max_bytes`, the most the device reads or writes in one
- * command, which the shared region's device sets at its offer; else 0. */
-static int32_t payload_room(const struct virtio_gpu_cmd *cmd, uint32_t bytes, int response,
+ * command, which the shared region's device sets at its offer; -ENODEV for
+ * a dead device; else 0. */
+static int32_t payload_room(struct virtio_gpu_cmd *cmd, uint32_t bytes, int response,
                             uint32_t *room)
 {
     uint64_t out = cmd->sg[0].len + (response ? 0 : (uint64_t)bytes);
     uint64_t in = response ? (uint64_t)bytes : PAGE_SIZE - VIRTIO_GPU_RESP_OFF;
-    uint32_t fixed = response ? 1 : 2;
+    uint32_t fixed = response ? 1 : 2, chain, most;
+    int32_t rc = vgpu_queue_bounds(cmd, &chain, &most);
 
-    if (cmd->vq->max_bytes != 0 && (out > cmd->vq->max_bytes || in > cmd->vq->max_bytes)) {
+    if (rc) {
+        return rc;
+    }
+    if (most != 0 && (out > most || in > most)) {
         return -ENOMEM;
     }
-    *room = cmd->vq->max_chain > fixed ? (uint32_t)cmd->vq->max_chain - fixed : 0;
+    *room = chain > fixed ? chain - fixed : 0;
     return 0;
 }
 
@@ -220,8 +225,8 @@ static int32_t payload_chain(struct virtio_gpu_cmd *cmd, uint64_t user, uint32_t
     uint32_t room;
     struct virtio_sg *sg;
     int32_t rc;
+    int fits;
 
-    /* The wait below lets a reset free the queue: its bounds are read now. */
     rc = payload_room(cmd, bytes, response, &room);
     if (rc) {
         return rc;
@@ -253,36 +258,42 @@ static int32_t payload_chain(struct virtio_gpu_cmd *cmd, uint64_t user, uint32_t
         sg[n + 1].addr = cmd->addr + VIRTIO_GPU_RESP_OFF;
         sg[n + 1].len = PAGE_SIZE - VIRTIO_GPU_RESP_OFF;
     }
-    if (cmd->vg->dead) {
-        return -ENODEV;
-    }
     /* The runs keep the chain within both bounds; this is the send's check. */
-    return virtqueue_chain_fits(cmd->vq, sg, cmd->nout, response ? n : 1) ? 0 : -ENOMEM;
+    fits = vgpu_chain_fits(cmd);
+    return fits < 0 ? fits : fits ? 0 : -ENOMEM;
 }
 
 /* The pages of one run of a part of a stream sent in parts. */
 #define VGPU_PART_RUN 16u
 
-/** The bytes of a command stream one VGS_CMD_PART of `vq` carries, whole
+/** The bytes of a command stream one VGS_CMD_PART of `cmd`'s queue carries,
+ * in *each, whole
  * pages: a run of VGPU_PART_RUN pages for each descriptor its chain leaves
  * after the part's request and the answer, within the queue's `max_bytes`
  * less the request. Runs so short come from a heap whose free pages are
  * scattered, and the parts' pages go back to the heap as the device
  * answers each, so that a stream of any length passes through a heap of a
- * few MiB. 0 for a queue that leaves no room. */
-static uint32_t part_bytes(const struct virtqueue *vq)
+ * few MiB. 0 bytes for a queue that leaves no room. 0, or -ENODEV for a dead
+ * device. */
+static int32_t part_bytes(struct virtio_gpu_cmd *cmd, uint32_t *each)
 {
     uint32_t req = (uint32_t)(sizeof(struct virtio_gpu_ctrl_hdr) + sizeof(struct vgs_part));
-    uint64_t n = vq->max_chain > 2 ? (uint64_t)(vq->max_chain - 2) * VGPU_PART_RUN * PAGE_SIZE : 0;
-    uint64_t most;
+    uint32_t chain, bound;
+    uint64_t n, most;
+    int32_t rc = vgpu_queue_bounds(cmd, &chain, &bound);
 
-    if (vq->max_bytes != 0) {
-        most = vq->max_bytes > req ? (vq->max_bytes - req) & ~(uint64_t)(PAGE_SIZE - 1) : 0;
+    if (rc) {
+        return rc;
+    }
+    n = chain > 2 ? (uint64_t)(chain - 2) * VGPU_PART_RUN * PAGE_SIZE : 0;
+    if (bound != 0) {
+        most = bound > req ? (bound - req) & ~(uint64_t)(PAGE_SIZE - 1) : 0;
         if (most < n) {
             n = most;
         }
     }
-    return (uint32_t)n;
+    *each = (uint32_t)n;
+    return 0;
 }
 
 /** Send the stream of `bytes` at the user's `user` that SUBMIT_3D `cmd`
@@ -329,7 +340,7 @@ static int32_t payload_joined(struct virtio_gpu_cmd *cmd, uint64_t user, uint32_
             vgpu_cmd_free(part);
             return rc;
         }
-        vgpu_cmd_send_sleepable(part, NULL, NULL);
+        vgpu_cmd_send(part, NULL, NULL);
     }
     hdr->flags |= VGS_FLAG_JOINED;
     return 0;
@@ -359,15 +370,16 @@ static int32_t payload_joined(struct virtio_gpu_cmd *cmd, uint64_t user, uint32_
 int32_t vgpu_cmd_payload(struct virtio_gpu_cmd *cmd, uint64_t user, uint32_t bytes, int response)
 {
     uint32_t n, each;
+    int32_t rc;
 
     n = bytes / PAGE_SIZE + (bytes % PAGE_SIZE != 0);
     if (!n) {
         return 0;
     }
-    if (cmd->vg->dead) {
-        return -ENODEV;
+    rc = part_bytes(cmd, &each);
+    if (rc) {
+        return rc;
     }
-    each = part_bytes(cmd->vq);
     if (!response && cmd->vg->vdev->parts && each != 0 && bytes > each &&
         ((struct virtio_gpu_ctrl_hdr *)(void *)cmd->page)->type == VIRTIO_GPU_CMD_SUBMIT_3D) {
         cmd->stream_user = user;
@@ -382,14 +394,15 @@ int32_t vgpu_cmd_payload(struct virtio_gpu_cmd *cmd, uint64_t user, uint32_t byt
 int32_t vgpu_cmd_parts(struct virtio_gpu_cmd *cmd)
 {
     uint32_t each;
+    int32_t rc;
 
     if (!cmd->stream_bytes) {
         return 0;
     }
-    if (cmd->vg->dead) {
-        return -ENODEV;
+    rc = part_bytes(cmd, &each);
+    if (rc) {
+        return rc;
     }
-    each = part_bytes(cmd->vq);
     if (each == 0) {
         return -ENOMEM;
     }
@@ -428,18 +441,23 @@ void vgpu_caps_cache_free(struct virtio_gpu_device *vg)
     }
 }
 
-/** The cached set `id` of `version`, or NULL. */
+/** The cached set `id` of `version`, or with none `add`, put in the cache,
+ * or NULL. An entry stays until the device's release. */
 static struct vgpu_caps_cache *vgpu_caps_cached(struct virtio_gpu_device *vg, uint32_t id,
-                                                uint32_t version)
+                                                uint32_t version, struct vgpu_caps_cache *add)
 {
+    uint32_t flags = spin_lock_irqsave(&vg->lock);
     struct vgpu_caps_cache *c;
 
-    for (c = vg->caps_cache; c; c = c->next) {
-        if (c->id == id && c->version == version) {
-            return c;
-        }
+    for (c = vg->caps_cache; c && (c->id != id || c->version != version); c = c->next) {
     }
-    return NULL;
+    if (!c && add) {
+        add->next = vg->caps_cache;
+        vg->caps_cache = add;
+        c = add;
+    }
+    spin_unlock_irqrestore(&vg->lock, flags);
+    return c;
 }
 
 /**
@@ -491,15 +509,11 @@ static int32_t vgpu_caps_fetch(struct virtio_gpu_device *vg, uint32_t id, uint32
         kfree(c);
         return rc;
     }
-    other = vgpu_caps_cached(vg, id, version);
-    if (other) {
+    other = vgpu_caps_cached(vg, id, version, c);
+    if (other != c) {
         kfree(c);
-        c = other;
-    } else {
-        c->next = vg->caps_cache;
-        vg->caps_cache = c;
     }
-    *out = c;
+    *out = other;
     return 0;
 }
 
@@ -584,7 +598,7 @@ int32_t vgpu_get_caps_ioctl(struct drm_device *dev, void *data, struct drm_file 
     }
     size = vg->capsets[i].size;
     copy = args->size < size ? args->size : size;
-    c = vgpu_caps_cached(vg, args->cap_set_id, args->cap_set_ver);
+    c = vgpu_caps_cached(vg, args->cap_set_id, args->cap_set_ver, NULL);
     if (!c) {
         rc = vgpu_caps_fetch(vg, args->cap_set_id, args->cap_set_ver, size, &c);
         if (rc) {
@@ -597,10 +611,22 @@ int32_t vgpu_get_caps_ioctl(struct drm_device *dev, void *data, struct drm_file 
     return 0;
 }
 
-/** Allocate a lazy context record for an open file; return 0 or -errno. */
+/** Whether a context of `vg` has the id `id`. Under `attach_lock`. */
+static int context_id_taken(const struct virtio_gpu_device *vg, uint32_t id)
+{
+    const struct vgpu_context *ctx;
+
+    for (ctx = vg->contexts; ctx && ctx->id != id; ctx = ctx->next) {
+    }
+    return ctx != NULL;
+}
+
+/** Allocate a lazy context record for an open file, with the lowest id no
+ * context has; return 0 or -errno. */
 int32_t vgpu_context_open(struct virtio_gpu_device *vg, struct drm_file *file)
 {
     struct vgpu_context *ctx;
+    uint32_t id = 1;
 
     if (vg->dead) {
         return -ENODEV;
@@ -613,28 +639,21 @@ int32_t vgpu_context_open(struct virtio_gpu_device *vg, struct drm_file *file)
         return -ENOMEM;
     }
     mutex_init(&ctx->lock, "vgpu_context");
-    ctx->id = 1;
-    for (;;) {
-        struct vgpu_context *other;
-        int taken = 0;
-
-        for (other = vg->contexts; other; other = other->next) {
-            if (other->id == ctx->id) {
-                taken = 1;
-                break;
-            }
-        }
-        if (!taken) {
-            break;
-        }
-        if (++ctx->id == 0) {
-            kfree(ctx);
-            return -ENOSPC;
-        }
+    mutex_lock(&vg->attach_lock);
+    while (id != 0 && context_id_taken(vg, id)) {
+        id++;
     }
-    ctx->next = vg->contexts;
-    vg->contexts = ctx;
-    file->driver_priv = ctx;
+    if (id != 0) {
+        ctx->id = id;
+        ctx->next = vg->contexts;
+        vg->contexts = ctx;
+        file->driver_priv = ctx;
+    }
+    mutex_unlock(&vg->attach_lock);
+    if (id == 0) {
+        kfree(ctx);
+        return -ENOSPC;
+    }
     return 0;
 }
 
@@ -700,7 +719,7 @@ int32_t vgpu_context_ensure(struct virtio_gpu_device *vg, struct drm_file *file)
 }
 
 /** Take attachment `a` off its context's list and its object's, and free
- * it. */
+ * it. Under `attach_lock`. */
 static void attachment_free(struct vgpu_attachment *a)
 {
     struct vgpu_attachment **p;
@@ -719,15 +738,18 @@ static void attachment_free(struct vgpu_attachment *a)
 
 /**
  * Destroy a closing file's context in queue order and free its attachment
- * records, once the commands in flight leave room (`vgpu_room`). A close
+ * records, once the commands in flight leave room (`vgpu_room`). The
+ * CTX_DESTROY is queued in the hold of `attach_lock` that gives the id back,
+ * so that the CTX_CREATE of the next context with it comes after. A close
  * asleep with the record held (`holds`) frees it when it wakes. May sleep.
  */
 void vgpu_context_close(struct drm_device *dev, struct drm_file *file)
 {
     struct virtio_gpu_device *vg = vgpu_device(dev);
     struct vgpu_context *ctx = file->driver_priv, **p;
-    struct virtio_gpu_cmd *cmd;
+    struct virtio_gpu_cmd *cmd = NULL;
     struct vgpu_attachment *a;
+    int last;
 
     if (!ctx) {
         return;
@@ -738,13 +760,13 @@ void vgpu_context_close(struct drm_device *dev, struct drm_file *file)
                                 sizeof(struct virtio_gpu_ctrl_hdr));
         if (cmd) {
             ((struct virtio_gpu_ctrl_hdr *)(void *)cmd->page)->ctx_id = ctx->id;
-            vgpu_cmd_send(cmd, NULL, NULL);
         } else if (!vg->dead) {
             klog(KLOG_WARN, "virtio_gpu", "context %u: no memory for CTX_DESTROY; reset",
                  (unsigned)ctx->id);
-            drm_dev_unplug(&vg->drm);
+            vgpu_lose(vg);
         }
     }
+    mutex_lock(&vg->attach_lock);
     for (p = &vg->contexts; *p && *p != ctx; p = &(*p)->next) {
     }
     if (*p) {
@@ -754,15 +776,20 @@ void vgpu_context_close(struct drm_device *dev, struct drm_file *file)
         attachment_free(a);
     }
     file->driver_priv = NULL;
-    if (ctx->holds) {
-        ctx->closed = 1;
-    } else {
+    if (cmd) {
+        vgpu_cmd_send_quiet(cmd, NULL, NULL);
+    }
+    ctx->closed = 1;
+    last = ctx->holds == 0;
+    mutex_unlock(&vg->attach_lock);
+    if (last) {
         kfree(ctx);
     }
+    vgpu_kick(vg);
     vgpu_reap(vg);
 }
 
-/** `bo`'s attachment to `ctx`, or NULL. */
+/** `bo`'s attachment to `ctx`, or NULL. Under `attach_lock`. */
 static struct vgpu_attachment *vgpu_context_attached(const struct vgpu_context *ctx,
                                                      const struct virtio_gpu_object *bo)
 {
@@ -776,11 +803,25 @@ static struct vgpu_attachment *vgpu_context_attached(const struct vgpu_context *
     return NULL;
 }
 
+/** Whether `bo` is attached to `ctx`. */
+static int context_has(struct virtio_gpu_device *vg, const struct vgpu_context *ctx,
+                       const struct virtio_gpu_object *bo)
+{
+    int has;
+
+    mutex_lock(&vg->attach_lock);
+    has = vgpu_context_attached(ctx, bo) != NULL;
+    mutex_unlock(&vg->attach_lock);
+    return has;
+}
+
 /**
  * Attach a buffer to the file's context once; borrow the buffer until its
  * detach. The command's allocation may sleep, and another thread of the
  * file may attach the buffer meanwhile, so the list is read again after
- * it. 0, -ENOMEM, or -ENODEV without a created context or a live device.
+ * it, in the hold of `attach_lock` that queues the CTX_ATTACH_RESOURCE:
+ * whoever finds the buffer attached sends its own command after that one.
+ * 0, -ENOMEM, or -ENODEV without a created context or a live device.
  */
 int32_t vgpu_context_attach(struct virtio_gpu_device *vg, struct drm_file *file,
                             struct virtio_gpu_object *bo)
@@ -789,11 +830,12 @@ int32_t vgpu_context_attach(struct virtio_gpu_device *vg, struct drm_file *file,
     struct virtio_gpu_resource_unref *req;
     struct vgpu_context *ctx = file->driver_priv;
     struct vgpu_attachment *a;
+    int has, dead;
 
     if (vg->dead || !bo->res_id || !ctx || !ctx->created) {
         return -ENODEV;
     }
-    if (vgpu_context_attached(ctx, bo)) {
+    if (context_has(vg, ctx, bo)) {
         return 0;
     }
     a = kzalloc(sizeof(*a));
@@ -805,35 +847,49 @@ int32_t vgpu_context_attach(struct virtio_gpu_device *vg, struct drm_file *file,
         kfree(a);
         return vg->dead ? -ENODEV : -ENOMEM;
     }
-    if (vgpu_context_attached(ctx, bo)) {
-        kfree(a);
-        vgpu_cmd_free(cmd);
-        return 0;
-    }
     a->ctx = ctx;
     a->bo = bo;
-    a->ctx_next = ctx->attached;
-    if (a->ctx_next) {
-        a->ctx_next->ctx_pprev = &a->ctx_next;
-    }
-    a->ctx_pprev = &ctx->attached;
-    ctx->attached = a;
-    a->bo_next = bo->attached;
-    bo->attached = a;
     req = (struct virtio_gpu_resource_unref *)(void *)cmd->page;
     req->hdr.ctx_id = ctx->id;
     req->resource_id = bo->res_id;
-    vgpu_cmd_send(cmd, NULL, NULL);
+    mutex_lock(&vg->attach_lock);
+    has = vgpu_context_attached(ctx, bo) != NULL;
+    dead = vg->dead;
+    if (!has && !dead) {
+        a->ctx_next = ctx->attached;
+        if (a->ctx_next) {
+            a->ctx_next->ctx_pprev = &a->ctx_next;
+        }
+        a->ctx_pprev = &ctx->attached;
+        ctx->attached = a;
+        a->bo_next = bo->attached;
+        bo->attached = a;
+        vgpu_cmd_send_quiet(cmd, NULL, NULL);
+    }
+    mutex_unlock(&vg->attach_lock);
+    if (has || dead) {
+        kfree(a);
+        vgpu_cmd_free(cmd);
+        return has ? 0 : -ENODEV;
+    }
+    vgpu_kick(vg);
     return 0;
 }
 
 /** The host has detached the resource, or a reset has answered the DETACH
  * with none: drop the reference it held on the object, whose last goes to
- * the worker, which sends its UNREF (`vgpu_obj_put_answered`). */
+ * the worker, which sends its UNREF (`vgpu_obj_put_answered`). The count of
+ * DETACHes in flight drops after, so that a sender that waits for memory
+ * finds the DETACH or the object. */
 static void detach_done(struct virtio_gpu_cmd *cmd)
 {
-    cmd->vg->detaches--;
+    struct virtio_gpu_device *vg = cmd->vg;
+    uint32_t flags;
+
     vgpu_obj_put_answered((struct drm_gem_object *)cmd->arg);
+    flags = spin_lock_irqsave(&vg->lock);
+    vg->detaches--;
+    spin_unlock_irqrestore(&vg->lock, flags);
 }
 
 /** Whether `file` holds a handle to `obj` other than the one it is letting
@@ -880,52 +936,80 @@ void vgpu_obj_close(struct drm_gem_object *obj, struct drm_file *file)
     struct virtio_gpu_resource_unref *req;
     struct vgpu_attachment *a;
     struct virtio_gpu_cmd *cmd;
-    int closed;
+    uint32_t flags;
+    int last;
 
-    if (!vg->has_virgl || !ctx || vg->dead || !vgpu_context_attached(ctx, bo) ||
-        file_keeps_handle(obj, file)) {
+    if (!vg->has_virgl || !ctx || vg->dead) {
+        return;
+    }
+    mutex_lock(&vg->attach_lock);
+    a = file_keeps_handle(obj, file) ? NULL : vgpu_context_attached(ctx, bo);
+    ctx->holds += a != NULL;
+    mutex_unlock(&vg->attach_lock);
+    if (!a) {
         return;
     }
     drm_gem_object_get(obj);
-    ctx->holds++;
     (void)vgpu_room(vg, 0);
     cmd = vgpu_cmd_new_wait(vg, vg->ctrlq, VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE, sizeof(*req));
+    if (cmd) {
+        vgpu_cmd_unfence(cmd);
+        req = (struct virtio_gpu_resource_unref *)(void *)cmd->page;
+        req->hdr.ctx_id = ctx->id;
+        req->resource_id = bo->res_id;
+    }
+    mutex_lock(&vg->attach_lock);
     ctx->holds--;
-    closed = ctx->closed;
-    if (closed && ctx->holds == 0) {
+    last = ctx->closed && ctx->holds == 0;
+    a = ctx->closed || vg->dead || file_keeps_handle(obj, file) ? NULL
+                                                                : vgpu_context_attached(ctx, bo);
+    if (cmd && a) {
+        attachment_free(a);
+        flags = spin_lock_irqsave(&vg->lock);
+        vg->detaches++;
+        spin_unlock_irqrestore(&vg->lock, flags);
+        vgpu_cmd_send_quiet(cmd, detach_done, obj);
+    }
+    mutex_unlock(&vg->attach_lock);
+    if (last) {
         kfree(ctx);
     }
-    a = closed || file_keeps_handle(obj, file) ? NULL : vgpu_context_attached(ctx, bo);
-    if (!cmd || !a || vg->dead) {
-        if (!cmd && a && !vg->dead) {
-            klog(KLOG_WARN, "virtio_gpu", "resource %u: no memory for CTX_DETACH_RESOURCE",
-                 (unsigned)bo->res_id);
-        }
-        if (cmd) {
-            vgpu_cmd_free(cmd);
-        }
-        drm_gem_object_put(obj);
+    if (cmd && a) {
+        vgpu_kick(vg);
         return;
     }
-    attachment_free(a);
-    vgpu_cmd_unfence(cmd);
-    req = (struct virtio_gpu_resource_unref *)(void *)cmd->page;
-    req->hdr.ctx_id = ctx->id;
-    req->resource_id = bo->res_id;
-    vg->detaches++;
-    if (vgpu_may_wait(vg)) {
-        vgpu_cmd_send_sleepable(cmd, detach_done, obj);
-    } else {
-        vgpu_cmd_send(cmd, detach_done, obj);
+    if (cmd) {
+        vgpu_cmd_free(cmd);
+    } else if (a) {
+        klog(KLOG_WARN, "virtio_gpu", "resource %u: no memory for CTX_DETACH_RESOURCE",
+             (unsigned)bo->res_id);
     }
+    drm_gem_object_put(obj);
 }
 
 void vgpu_resource_forget(struct virtio_gpu_device *vg, struct virtio_gpu_object *bo)
 {
-    (void)vg;
+    if (!vg->has_virgl) {
+        return;
+    }
+    mutex_lock(&vg->attach_lock);
     while (bo->attached) {
         attachment_free(bo->attached);
     }
+    mutex_unlock(&vg->attach_lock);
+}
+
+void vgpu_attachments_forget(struct virtio_gpu_device *vg)
+{
+    struct vgpu_context *ctx;
+
+    mutex_lock(&vg->attach_lock);
+    for (ctx = vg->contexts; ctx; ctx = ctx->next) {
+        while (ctx->attached) {
+            attachment_free(ctx->attached);
+        }
+    }
+    mutex_unlock(&vg->attach_lock);
 }
 
 /**

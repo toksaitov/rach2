@@ -382,10 +382,6 @@ struct virtio_dev {
     /* The device joins a submission sent in parts (VGS_TF_PARTS), as the
      * transport and the device have agreed; set by the transport. */
     int parts;
-    /* `notify` is one register write that takes no lock and wakes no
-     * thread, so a driver may make it without the big lock; set by the
-     * transport, as virtio-pci sets it. */
-    int notify_unlocked;
     /* The indirect tables each queue set up after this has: descriptors in
      * a table, a power of two from VIRTQ_INDIRECT_LEN to VIRTQ_INDIRECT_MAX,
      * and tables, 1 to VIRTQ_INDIRECT_TABLES; 0 takes VIRTQ_INDIRECT_LEN
