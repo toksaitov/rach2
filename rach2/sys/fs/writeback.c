@@ -106,9 +106,7 @@ static void write_background(void)
     int i;
 
     if (pc_dirty_level() > 0) {
-        bkl_enter();
         (void)pc_write_background();
-        bkl_exit();
     }
     for (i = 0; i < reading_count && bcache_dirty_level() > 0; i++) {
         vfs_writeback_all(0, readings[(reading_first + i) % READINGS].marks);
@@ -170,9 +168,8 @@ static void mapped_pass(void)
  * The thread runs without the big lock, as the calls that write and sync a
  * file of ext2 do. Each walk keeps what it reaches by a hold of its own: a
  * mount by its count of visits, a file's shared pages by their record's, a
- * buffer by the cache's locks. The disk page cache, which only KRFFS has
- * behind it, and a type whose files are not written without the big lock are
- * given it for their part.
+ * buffer or a page of the disk page cache by the cache's locks. A type whose
+ * files are not written without the big lock is given it for its part.
  */
 static void flusher_main(void)
 {
@@ -201,9 +198,7 @@ static void flusher_main(void)
                 last_pages = now;
                 mapped_pass();
                 if (pc_backed()) {
-                    bkl_enter();
                     (void)pc_sync();
-                    bkl_exit();
                 }
             }
             if (period == 0) {

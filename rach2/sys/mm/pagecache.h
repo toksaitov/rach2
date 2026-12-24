@@ -4,7 +4,13 @@
  * in the window is served by polling the backing page into a frame of the
  * cache and mapping it; dirty frames are written back on eviction and on
  * sync. The fault path polls and never sleeps, so it runs with interrupts
- * off.
+ * off. A disk root's file system reaches the pages by copies instead
+ * (`pc_copy_out`, `pc_copy_in`), which sleep for the disk where they may and
+ * map nothing.
+ *
+ * The cache has a spinlock of its own, which no call here is made with and
+ * which is let go for each read, write and flush of the backing. A caller may
+ * hold sleeping locks, and no spinlock but where a call says otherwise.
  */
 #ifndef _PAGECACHE_H_
 #define _PAGECACHE_H_
@@ -118,10 +124,11 @@ int pc_fault(uintptr_t fault_address, int write);
  * window would but with the read's failure returned: 0, or -1 with no
  * backing, for a range past the backed size, or when a page cannot be read
  * or given a slot, which leaves `buf` filled up to that page. A file system
- * that must answer a device error, and not panic on it, reads this way. Each
- * page is brought in and copied with interrupts off and the big lock held,
- * as a window fault is served; the caller may hold the big lock, and no
- * spinlock.
+ * that must answer a device error, and not panic on it, reads this way. The
+ * bytes of one page are copied in one step, which no store of `pc_copy_in`
+ * divides. May sleep, for the disk, for another caller's read of the page or
+ * for a slot, where the caller may; elsewhere it polls, and is -1 for a page
+ * whose reader sleeps.
  */
 int pc_copy_out(uint32_t off, void *buf, uint32_t size);
 
@@ -137,8 +144,9 @@ int pc_copy_out(uint32_t off, void *buf, uint32_t size);
  */
 int pc_copy_in(uint32_t off, const void *buf, uint32_t size);
 
-/** As pc_copy_in, with a non-sleeping halt test after each fetch group.
- * Return -1 before storing the group if the backing halted during I/O. */
+/** As pc_copy_in, with a halt test, made under the cache's lock, after each
+ * piece is brought in: -1, before storing the piece, if the backing halted
+ * during the reads. */
 int pc_copy_in_checked(uint32_t off, const void *buf, uint32_t size, int (*halted)(void));
 
 #define PC_SYNC_BUSY   1
@@ -159,8 +167,7 @@ int pc_copy_in_checked(uint32_t off, const void *buf, uint32_t size, int (*halte
  * Both bits can be set, so a failure cannot hide a busy slot from a caller
  * that waits for the writes in flight. A pinned slot passed is marked, so
  * that its release is counted (`pc_releases`) and wakes the syncs that wait
- * for it. The caller holds the big lock. The backing's writes and its flush
- * may sleep.
+ * for it. The backing's writes and its flush may sleep.
  */
 int pc_sync(void);
 
@@ -179,7 +186,7 @@ int pc_sync(void);
  * the disk, fsync above all, waits for it with no deadline, as Linux's fsync
  * waits for the pages under write-back (`filemap_write_and_wait_range`,
  * mm/filemap.c:667 in 6.12) and fails only on a write that failed. The
- * caller is a process and holds the big lock; it may sleep. It is defined
+ * caller is a process; it may sleep. It is defined
  * beside sync(2) in syscall_fs.c, which uses it too, since this file builds
  * for the host tests without a scheduler.
  */
