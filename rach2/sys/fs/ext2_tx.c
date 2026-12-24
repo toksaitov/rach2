@@ -33,6 +33,30 @@ static struct ext2_tx *tx_need(const struct ext2_mount *em, const char *what)
     return tx;
 }
 
+/** Open the handle of `tx`, which is closed, and make it the thread's. 0 or the
+ * answer of `jbd2_start`, with it closed. */
+static int tx_start(struct ext2_mount *em, struct ext2_tx *tx, uint32_t blocks, uint32_t revokes)
+{
+    int rc = jbd2_start(em->journal, &tx->handle, blocks, revokes);
+
+    if (rc == 0) {
+        tx->em = em;
+        tx->outer = current_proc->fs_tx;
+        current_proc->fs_tx = tx;
+    }
+    return rc;
+}
+
+/** Close the handle of `tx`, the thread's last one opened. The thread has none
+ * on this mount from before the journal gives it up, so that nothing joins one
+ * that is closed. */
+static void tx_stop(struct ext2_tx *tx)
+{
+    current_proc->fs_tx = tx->outer;
+    tx->em = 0;
+    jbd2_stop(&tx->handle);
+}
+
 /**
  * Open the handle `tx`, on the caller's stack until `ext2_tx_end`, for changes
  * of at most `blocks` blocks of metadata of `em` and releases of `revokes`
@@ -50,10 +74,9 @@ static struct ext2_tx *tx_need(const struct ext2_mount *em, const char *what)
  */
 int ext2_tx_begin(struct ext2_mount *em, struct ext2_tx *tx, uint32_t blocks, uint32_t revokes)
 {
-    int rc;
-
     tx->em = 0;
     tx->joined = 0;
+    tx->joins = 0;
     if (!em->journal) {
         return 0;
     }
@@ -62,15 +85,10 @@ int ext2_tx_begin(struct ext2_mount *em, struct ext2_tx *tx, uint32_t blocks, ui
     }
     tx->joined = tx_open(em);
     if (tx->joined) {
+        tx->joined->joins++;
         return 0;
     }
-    rc = jbd2_start(em->journal, &tx->handle, blocks, revokes);
-    if (rc == 0) {
-        tx->em = em;
-        tx->outer = current_proc->fs_tx;
-        current_proc->fs_tx = tx;
-    }
-    return rc;
+    return tx_start(em, tx, blocks, revokes);
 }
 
 /**
@@ -91,15 +109,77 @@ int ext2_tx_more(struct ext2_mount *em, uint32_t blocks, uint32_t revokes)
     return tx ? jbd2_extend(&tx->handle, blocks, revokes) : -EIO;
 }
 
+/**
+ * Room for `blocks` blocks and `revokes` releases in all in the caller's open
+ * handle on `em`, what it has left among them. 0 when it has that or gets it
+ * without a wait, also without a journal. 1 when it had to be ended and opened
+ * again with that room, in the same `ext2_tx`, so that its opener ends it as
+ * before: the changes so far may then be on the disk without those that follow,
+ * and an inode's next change is noted again (`ext2_tx_note`).
+ *
+ * So at each call the volume is whole, as in a long release with the file on
+ * the orphan list and its inode stored, and the caller holds nothing that
+ * `ext2_tx_begin` forbids. A handle that another call has joined, or that has
+ * one on another mount inside it, is never opened again, since its opener's
+ * changes belong together: without the room that is a defect of the caller,
+ * refused with -EIO and a record, and the handle stays as it was. Any other
+ * error, the one that aborted the journal, -ENOSPC for more than a transaction
+ * holds or -ENOMEM, closes a handle that is not shared: `ext2_tx_end` then does
+ * nothing, and every later change is refused.
+ */
+int ext2_tx_room(struct ext2_mount *em, uint32_t blocks, uint32_t revokes)
+{
+    struct ext2_tx *tx;
+    uint32_t more, more_revokes;
+    int rc = 0, sync;
+
+    if (!em->journal) {
+        return 0;
+    }
+    tx = tx_need(em, "room for more");
+    if (!tx) {
+        return -EIO;
+    }
+    more = blocks > tx->handle.blocks ? blocks - tx->handle.blocks : 0;
+    more_revokes = revokes > tx->handle.revokes ? revokes - tx->handle.revokes : 0;
+    if ((more | more_revokes) != 0) {
+        rc = jbd2_extend(&tx->handle, more, more_revokes);
+    }
+    if (rc == 0) {
+        return 0;
+    }
+    if (tx->joins != 0 || current_proc->fs_tx != tx) {
+        if (rc > 0) {
+            klog(KLOG_WARN, "ext2", "no room for %lu blocks in a handle that others share: refused",
+                 (unsigned long)blocks);
+            rc = -EIO;
+        }
+        return rc;
+    }
+    sync = tx->handle.sync;
+    tx_stop(tx);
+    if (rc < 0) {
+        return rc;
+    }
+    rc = tx_start(em, tx, blocks, revokes);
+    if (rc != 0) {
+        return rc;
+    }
+    tx->handle.sync = sync;
+    return 1;
+}
+
 /** Close `tx`, which `ext2_tx_begin` opened with 0; one that joined another
  * leaves that open. The changes made in it reach the disk together or not at
  * all, at a commit this does not wait for (`ext2_tx_wait`). */
 void ext2_tx_end(struct ext2_tx *tx)
 {
+    if (tx->joined) {
+        tx->joined->joins--;
+        tx->joined = 0;
+    }
     if (tx->em) {
-        current_proc->fs_tx = tx->outer;
-        tx->em = 0;
-        jbd2_stop(&tx->handle);
+        tx_stop(tx);
     }
 }
 

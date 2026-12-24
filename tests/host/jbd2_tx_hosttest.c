@@ -1,8 +1,10 @@
 /*
  * jbd2_tx_hosttest.c: the handles and the running transaction of a journal,
- * rach2/sys/fs/jbd2_tx.c, and its revokes, rach2/sys/fs/jbd2_revoke.c.
+ * rach2/sys/fs/jbd2_tx.c, its revokes, rach2/sys/fs/jbd2_revoke.c, and the
+ * handles of the ext2 driver over them, rach2/sys/fs/ext2_tx.c.
  *
  * host-deps: rach2/sys/fs/jbd2_tx.c rach2/sys/fs/jbd2_revoke.c
+ * host-deps: rach2/sys/fs/ext2_tx.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/kirq_none.c
  * host-deps: tests/host/compat/spinlock_host.c
@@ -21,6 +23,7 @@
  * Without an argument every row runs. `-m SEED N` runs N rounds of the random
  * load alone.
  */
+#include "../../rach2/sys/fs/ext2_internal.h"
 #include "../../rach2/sys/fs/jbd2.h"
 #include "../../rach2/sys/lib/kdef.h"
 #include "../../rach2/sys/lib/kerrno.h"
@@ -72,12 +75,18 @@ static uint32_t roll(uint32_t n)
 static void (*other_thread)(void);
 static int waits;     /* the sleeps so far */
 static uint32_t asks; /* the calls of `jbd2_commit_ask` */
+static int records;   /* the lines of the kernel's log */
+
+/* The one thread of the test, for the handle it has open. */
+static struct process proc;
+struct percpu cpu_table[NR_CPUS] = {{.current = &proc}};
 
 void klog(int level, const char *subsystem, const char *format, ...)
 {
     (void)level;
     (void)subsystem;
     (void)format;
+    records++;
 }
 
 uint64_t tick_count(void)
@@ -127,6 +136,12 @@ void jbd2_commit_ask(struct jbd2 *j, uint32_t tid)
     if (jbd2_tid_before(j->asked_tid, tid)) {
         j->asked_tid = tid;
     }
+}
+
+int jbd2_commit_wait(struct jbd2 *j, uint32_t tid)
+{
+    (void)tid;
+    return j->error;
 }
 
 void jbd2_abort(struct jbd2 *j, int error)
@@ -978,6 +993,110 @@ static void drop_all(void)
     CHECK(kheap_host_blocks == 0, "%ld pieces of the heap lost by an abort", kheap_host_blocks);
 }
 
+/* The mount of the rows on the driver's handles, and its handle. */
+static struct ext2_mount em;
+static struct ext2_tx tx;
+
+/** Ask for `blocks` and `revokes` in the driver's handle: the answer must be
+ * `want`, and the handle then have them, or stay as it was with `want`
+ * negative. */
+static void ask(uint32_t blocks, uint32_t revokes, int want, const char *what)
+{
+    struct ext2_tx was = tx;
+    int rc = ext2_tx_room(&em, blocks, revokes);
+
+    CHECK(rc == want, "%s: %d", what, rc);
+    if (want < 0) {
+        CHECK(memcmp(&was, &tx, sizeof(tx)) == 0, "%s: another handle", what);
+        return;
+    }
+    CHECK(tx.em == &em && proc.fs_tx == &tx && tx.handle.tx == J.running, "%s: no handle", what);
+    CHECK(tx.handle.blocks == blocks && tx.handle.revokes == revokes, "%s: %u blocks", what,
+          (unsigned)tx.handle.blocks);
+    CHECK((tx.handle.tx == was.handle.tx) == (want == 0), "%s: another transaction", what);
+}
+
+/** Look that the driver's handle is closed, and end it. */
+static void closed_look(const char *what)
+{
+    CHECK(!tx.em && !proc.fs_tx && J.running->handles == 0, "%s: a handle left open", what);
+    ext2_tx_end(&tx);
+}
+
+/** Open the driver's handle, or `t` inside it. */
+static void ext2_start(struct ext2_tx *t, uint32_t blocks, uint32_t revokes)
+{
+    CHECK(ext2_tx_begin(&em, t, blocks, revokes) == 0, "a handle refused");
+}
+
+/** Room asked of the driver's handle: what it has, what its transaction still
+ * gives, and what only the next one has; the last refused to a handle that is
+ * shared, with nothing committed. */
+static void again_row(void)
+{
+    static struct ext2_mount below;
+    struct ext2_tx inner, low;
+    uint32_t i, was;
+
+    row = "again";
+    em.journal = 0;
+    CHECK(ext2_tx_room(&em, 9, 9) == 0, "no room without a journal");
+    begin(1024, 4096, 40, 16);
+    em.journal = &J;
+    other_thread = thread_turn;
+    CHECK(ext2_tx_room(&em, 1, 0) == -EIO, "room with no handle open");
+    ext2_start(&tx, 10, 1);
+    for (i = 0; i < 6; i++) {
+        CHECK(change(&tx.handle, i, 0) == 0, "a change refused");
+    }
+    ask(4, 1, 0, "room it has");
+    ask(8, 1, 0, "room its transaction has");
+    was = commits;
+    records = 0;
+    ext2_start(&inner, 3, 0);
+    ask(8, 1, 0, "room a shared handle has");
+    ask(18, 0, -EIO, "room for a shared handle");
+    ext2_tx_end(&inner);
+    memset(&low, 0, sizeof(low));
+    low.em = &below;
+    low.outer = &tx;
+    proc.fs_tx = &low;
+    ask(18, 0, -EIO, "room under a handle on another mount");
+    proc.fs_tx = &tx;
+    CHECK(records == 2 && commits == was, "%d records and %u commits of what was refused", records,
+          (unsigned)(commits - was));
+    tx.handle.sync = 1;
+    ask(18, 0, 1, "room of the next transaction");
+    CHECK(commits == was + 1 && tx.handle.sync == 1, "no commit, or a sync lost");
+    CHECK(change(&tx.handle, 1, 0) == 0, "a change refused");
+    ext2_tx_end(&tx);
+    CHECK(J.asked_tid == J.running->tid, "no commit asked for");
+    closed_look("the end");
+    end();
+}
+
+/** The same with no room anywhere and after an abort, which close a handle that
+ * is not shared. */
+static void again_fault_row(void)
+{
+    struct ext2_tx inner;
+
+    row = "again, fault";
+    begin(1024, 4096, 40, 4);
+    ext2_start(&tx, 1, 0);
+    CHECK(ext2_tx_room(&em, 19, 0) == -ENOSPC, "more than a transaction holds");
+    closed_look("too much");
+    ext2_start(&tx, 1, 0);
+    ext2_start(&inner, 1, 0);
+    jbd2_abort(&J, -EROFS);
+    ask(2, 0, -EROFS, "a shared handle after an abort");
+    ext2_tx_end(&inner);
+    CHECK(ext2_tx_room(&em, 2, 0) == -EROFS, "room after an abort");
+    closed_look("an abort");
+    CHECK(ext2_tx_forget(&em, 1) == -EIO, "a change after it");
+    drop_all();
+}
+
 /** An abort with a handle open, one transaction in the log and one that
  * commits. */
 static void abort_row(void)
@@ -1362,6 +1481,8 @@ int main(int argc, char **argv)
         room_row();
         untaken_row();
         reserve_row();
+        again_row();
+        again_fault_row();
         abort_row();
         leave_row();
         memory_row();

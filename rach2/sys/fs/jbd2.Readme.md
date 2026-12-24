@@ -66,6 +66,8 @@ Two rules are kept when a handle opens, so that nothing has to be waited for lat
 
 `jbd2_start` waits for both: it asks for the commit of a full transaction, or for free blocks of the log. A handle that is open may not wait for a commit, which waits for it, and so `jbd2_extend` never does.
 
+A release of a long file changes more than one transaction holds. It runs in a handle of its own with the file noted as an orphan, and before each round asks `ext2_tx_room` for what the round may change. When the transaction has no room, that call ends the handle and opens the next in the same record. It never does so to a handle that another call has joined, since the opener's changes would be committed without the rest: it refuses, and names the fault in the kernel's log.
+
 Each handle counts the blocks and revokes it has left. One that asks past them is refused with `-ENOSPC` and named in the kernel's log. A block changed without leave is a worse fault, since a commit may have been copying it: its bytes are dropped and the journal is aborted. A kernel built for the tests stops at either, so that the first call at fault is found.
 
 ### The order of the locks
