@@ -63,6 +63,7 @@ A metadata block that is freed may next be a file's data, which no log has. A re
 * A block made and freed in one transaction needs no revoke: no log has it. After a revoke of it was taken back in that transaction an older copy may be there, and it needs one again.
 * A block that is metadata again in the same transaction has its revoke taken back, since the log is about to get its new bytes. A revoke in an older transaction may stay, for it hides no copy of a younger one.
 * Until the free is committed, a replay does need the older copy. When its bytes were not in their place yet, the transaction that has them therefore stays in `j->placing`, and the log's tail before it, until the transaction of the free is committed.
+* The driver judges the number before it asks (`ext2_tx_forget`). A damaged directory may name a block of an inode table: forgotten, it would lose what other files have changed there, in this transaction and in a replay of older ones.
 
 `jbd2_revoke.c` keeps the revokes of a transaction in pages, with a page of list heads that finds one, since a kernel that has run for days has free pages and no long run of them.
 

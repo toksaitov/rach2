@@ -254,7 +254,14 @@ int ext2_tx_dirty(struct ext2_mount *em, struct bbuf *b, uint32_t at, uint32_t l
  * attributes, the target of a long symbolic link. No older image of it reaches
  * the volume after this, by a write in place or by a replay, so that a file may
  * have the block for data, which no journal keeps. Asked before the block's bit
- * is cleared. The caller holds no buffer. 0, also without a journal, or -errno.
+ * is cleared. The caller holds no buffer.
+ *
+ * The number may come from a damaged pointer. One of the volume's own tables,
+ * or past its end (`ext2_data_block_ok`), is not forgotten, as Linux's
+ * `ext4_free_blocks` judges a number before `ext4_forget`: the changes other
+ * files have there would be lost, from this transaction and from a replay of
+ * older ones. The free that follows refuses it and reports it. 0, also then and
+ * without a journal; -EFBIG for a number no pointer holds; or -errno.
  */
 int ext2_tx_forget(struct ext2_mount *em, ext2_blk_t blk)
 {
@@ -264,7 +271,13 @@ int ext2_tx_forget(struct ext2_mount *em, ext2_blk_t blk)
         return 0;
     }
     tx = tx_need(em, "the release of a block");
-    return tx ? jbd2_forget(&tx->handle, blk) : -EIO;
+    if (!tx) {
+        return -EIO;
+    }
+    if (blk > 0xFFFFFFFFu) {
+        return -EFBIG;
+    }
+    return ext2_data_block_ok(em, (uint32_t)blk) ? jbd2_forget(&tx->handle, blk) : 0;
 }
 
 /** The `len` bytes of file `n` from `from` on, new to blocks that the caller's
