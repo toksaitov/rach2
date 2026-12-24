@@ -66,6 +66,10 @@ unusedStructMember:*sys/fs/vfs.c
 # size, the bytes TUNSETIFF and TUNGETIFF copy; nothing reads its members.
 unusedStructMember:*sys/network/driver/tap.c
 
+# net_core.c's `union net_cpu` holds an array only for its size, that of a
+# cache line; nothing reads it.
+unusedStructMember:*sys/network/core/net_core.c
+
 # mount_setattr(2)'s `struct mount_attr` holds the user namespace of an
 # idmapped mount, which Rach2 refuses, and its test's copy holds it too.
 unusedStructMember:*sys/fs/mountapi.c
@@ -231,6 +235,11 @@ unassignedVariable:*sys/proc/ptrace.c
 # does not know the cancel waits, calls the test of the list's head constant.
 autoVariables:*sys/network/wireless/nl80211.c
 knownConditionTrueFalse:*sys/network/wireless/nl80211.c
+
+# The call that takes a radio's interface down links its request, on its own
+# stack, into the radio's list, and it or the radio's removal unlinks it
+# before the call returns.
+autoVariables:*sys/network/wireless/wiphy.c
 
 # A receive notes the queue's generation, then faults the user's pages in,
 # which sleeps; another receiver may take the queue meanwhile, which is what
