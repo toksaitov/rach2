@@ -9,6 +9,7 @@
 
 #define WLAN_MAX_RADIOS NETDEV_CARDS
 #define WLAN_ETH_P_PAE  0x888e
+#define WLAN_SOFT_UNSET 2u /* no soft block read or asked for yet */
 
 struct wlan_request;
 
@@ -30,7 +31,10 @@ struct wlan {
      * queues the other. `resume` restarts the radio when the block lifts. */
     struct rfkill *rfkill;
     struct wlan_work rfkill_work[2];
-    unsigned soft_blocked, resume;
+    /* the switch's soft block, a word `rfkill_ops.set_block` stores, or
+     * WLAN_SOFT_UNSET until the registration has read it */
+    volatile uint32_t soft_blocked;
+    unsigned resume;
     volatile unsigned hw_blocked;
     /* The interface's requests to go down in flight, each on the stack of
      * its caller, who waits for the worker. Removal runs those the worker
@@ -57,8 +61,7 @@ void wlan_set_event_handler(wlan_event_fn handler);
 /** Register nl80211's family, let the software radio register with the
  * registry and make the radios `rach2.wsim=N` asks for; until then
  * /dev/wsim refuses opens. Boot calls it once the network stack is set up,
- * in process context under the big lock without net_lock. Returns the
- * number of radios made. */
+ * in process context without net_lock. Returns the number of radios made. */
 int wlan_init(void);
 
 /** Return registered phy index, or NULL. The caller has the station's lock or

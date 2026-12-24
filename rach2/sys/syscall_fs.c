@@ -5512,14 +5512,13 @@ static int device_name(const char *name, const char *lit)
  * `name` is one of the two, 0 when it is not. Neither device is a
  * directory, so the name with a last "." or "..", and O_DIRECTORY, which a
  * trailing slash sets (`open_named`), are -ENOTDIR, before the display or
- * the mouse is touched, which are opened under the big lock. O_CLOEXEC and the
- * status flags are kept, and the other flags ignored.
+ * the mouse is touched. O_CLOEXEC and the status flags are kept, and the
+ * other flags ignored.
  */
 static int open_device_name(const char *name, int flags, int *result)
 {
     int fb = device_name(name, "fb");
     int mouse = device_name(name, "mouse");
-    int big;
 
     if (fb == 0 && mouse == 0) {
         return 0;
@@ -5527,9 +5526,7 @@ static int open_device_name(const char *name, int flags, int *result)
     if (fb == 2 || mouse == 2 || (flags & O_DIRECTORY)) {
         *result = -ENOTDIR;
     } else {
-        big = big_take();
         *result = fb ? open_framebuffer(flags) : open_mouse(flags);
-        big_give(big);
     }
     return 1;
 }
@@ -8082,18 +8079,14 @@ static int32_t open_name_unlocked(struct open_file *ofd, const struct vfs_mount 
 /**
  * Whether the open of the synthetic node `vp` runs under the big lock: that of
  * a device but one that keeps nothing or has locks of its own
- * (`devfs_opens_unlocked`), and of a file that `procfs_open_big` names. No
- * other file of /proc or /sys does, for writing too, whose open asks who the
- * caller is and makes a record of its own; nor a link of a descriptor, whose
- * open takes the lock for what the descriptor is open on (`fd_open_big`), nor
- * of a namespace, which is held by a count.
+ * (`devfs_opens_unlocked`). No file of /proc or /sys does, for writing too,
+ * whose open asks who the caller is and makes a record of its own; nor a link
+ * of a descriptor, whose open takes the lock for what the descriptor is open on
+ * (`fd_open_big`), nor of a namespace, which is held by a count.
  */
 static int synth_open_big(const struct vpath *vp)
 {
-    if (vp->kind == VNODE_DEV) {
-        return !devfs_opens_unlocked(vp->name);
-    }
-    return !synth_kind_is_dir(vp->kind) && procfs_open_big(vp);
+    return vp->kind == VNODE_DEV && !devfs_opens_unlocked(vp->name);
 }
 
 /**
@@ -10941,10 +10934,12 @@ static long lseek_call(isr_params_t *params, fd_entry_t *entry)
  * a directory that `file_vfs_unlocked` admits, whose listing its type reads
  * under the directory's lock; a file or a directory of /proc, /sys or /dev,
  * whose seek changes the offset alone, under the description's lock
- * (`seek_listing`); a device whose every seek is to 0; and any descriptor the
- * call refuses without looking at its object, an O_PATH one, a pipe, a socket
- * or a terminal among them. Another device, the framebuffer and every other
- * seek of a file or a directory take it.
+ * (`seek_listing`); a device whose every seek is to 0, or whose operations run
+ * without the big lock, /dev/mem and the logs among them, whose size a seek
+ * reads in one word; the framebuffer, likewise; and any descriptor the call
+ * refuses without looking at its object, an O_PATH one, a pipe, a socket or a
+ * terminal among them. A disk, a loop device and every other seek of a file or
+ * a directory take it.
  */
 static int seek_unlocked(fd_entry_t *e, int whence)
 {
@@ -10961,9 +10956,9 @@ static int seek_unlocked(fd_entry_t *e, int whence)
         return file_vfs_unlocked(e);
     }
     if (e->type == FD_TYPE_DEVICE) {
-        return devfs_lseek_zero(e);
+        return devfs_lseek_zero(e) || (e->ops && (e->ops->flags & FILE_OPS_UNLOCKED));
     }
-    return e->type != FD_TYPE_FRAMEBUFFER;
+    return 1;
 }
 
 /** lseek(2): `lseek_call`, under the big lock for a descriptor that

@@ -12,7 +12,6 @@
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
 #include "../lib/spinlock.h"
-#include "../proc/smp.h"
 
 #ifndef RACH2_HOSTTEST
 #include "acpi.h"
@@ -112,7 +111,9 @@ static const struct psy_layout bix_layout = {20, 1, 2, 3, 5, 8, 16, 17, 18, 19};
  * firmware has answered _BIF or _BIX and _BST. kacpid alone changes a slot
  * once the boot has made it, but for the figures of _BST, which a read of a
  * file brings up to date too: the figures, from `present` to `st`, are read
- * and changed under `figures_lock`, and the rest is kacpid's. */
+ * and changed under `figures_lock`, and the rest is kacpid's. Two readings of
+ * _BST may overlap; each has a number from its start, and one that a later
+ * reading has overtaken is dropped. */
 struct psy_battery {
     void *handle;     /* the device's ACPI_HANDLE */
     char name[8];     /* the power supply's, as Linux names it */
@@ -123,6 +124,8 @@ struct psy_battery {
     int have_state;   /* `st` holds a reading, taken at `read_at` */
     unsigned quirks;  /* QUIRK_* */
     uint64_t read_at; /* the tick of the last good _BST */
+    uint32_t begun;   /* the number of the last _BST begun */
+    uint32_t kept;    /* the number of the one `st` holds */
     struct psy_info info;
     struct psy_state st;
     int shown_unit;          /* the files' names are of mA and mAh */
@@ -133,12 +136,14 @@ struct psy_battery {
     int dir, link; /* sysfs: its directory and its class link */
 };
 
-/* An AC adapter. Its files are there from the boot on. */
+/* An AC adapter. Its files are there from the boot on. kacpid alone keeps an
+ * answer of _PSR; a read of the file `online` asks for one of its own, so that
+ * it takes no change from the uevent that is to tell it. */
 struct psy_adapter {
     void *handle;
     char name[8];
     int index;
-    int online; /* _PSR's answer, 0 or 1, or -1 before one */
+    volatile int online; /* _PSR's answer, 0 or 1, or -1 before one */
     int dir, link;
 };
 
@@ -759,44 +764,62 @@ static int battery_info(struct psy_battery *b)
 }
 
 /** Read `b`'s _BST. 0, or -ENODEV or -EFAULT with the figures kept as
- * they were, so that a failed reading never shows as an empty battery. */
+ * they were, so that a failed reading never shows as an empty battery. A
+ * reader's that began before one kacpid has kept meanwhile changes nothing,
+ * or a program told of a plug would read the state from before it. */
 static int battery_state(struct psy_battery *b)
 {
     struct psy_state s;
     struct state_arg a;
-    uint32_t flags;
+    uint32_t flags, mine;
     int rc;
 
     a.out = &s;
     flags = spin_lock_irqsave(&figures_lock);
     a.unit = b->info.unit;
+    mine = ++b->begun;
     spin_unlock_irqrestore(&figures_lock, flags);
     rc = ops->eval(b->handle, "_BST", take_state, &a);
     if (rc != 0) {
         return rc;
     }
     flags = spin_lock_irqsave(&figures_lock);
-    if ((b->quirks & QUIRK_PERCENT) && s.now <= 100) {
-        s.now = mul_div(s.now, b->info.full, 100);
+    if ((int32_t)(mine - b->kept) > 0) {
+        if ((b->quirks & QUIRK_PERCENT) && s.now <= 100) {
+            s.now = mul_div(s.now, b->info.full, 100);
+        }
+        b->st = s;
+        b->have_state = 1;
+        b->read_at = tick_count();
+        b->kept = mine;
+        psy_quirks(b);
     }
-    b->st = s;
-    b->have_state = 1;
-    b->read_at = tick_count();
-    psy_quirks(b);
     spin_unlock_irqrestore(&figures_lock, flags);
     return 0;
 }
 
-/** Read `a`'s _PSR. 0, or -ENODEV with what it had kept. */
-static int adapter_read(struct psy_adapter *a)
+/** Ask `a`'s _PSR into `*online`: 0, or -ENODEV. */
+static int adapter_ask(const struct psy_adapter *a, int *online)
 {
     uint64_t v;
 
     if (ops->eval(a->handle, "_PSR", take_int, &v) != 0) {
         return -ENODEV;
     }
-    a->online = v != 0;
+    *online = v != 0;
     return 0;
+}
+
+/** Read `a`'s _PSR and keep it, on kacpid. 0, or -ENODEV with what it had
+ * kept. */
+static int adapter_read(struct psy_adapter *a)
+{
+    int online, rc = adapter_ask(a, &online);
+
+    if (rc == 0) {
+        a->online = online;
+    }
+    return rc;
 }
 
 /* ---- the files ---- */
@@ -868,19 +891,17 @@ static int supply_make(const char *hid, int index, const char *name, int *dir, i
 }
 
 /** Take a power supply's files away after its uevent "remove", as Linux's
- * power_supply_unregister. Its files and their uevents are sysfs's, which the
- * big lock guards, here and in the functions below. */
+ * power_supply_unregister, once the reads of them under way have returned; no
+ * lock is held, since one evaluates a method. */
 static void supply_unmake(int *dir, int *link)
 {
     if (*dir <= 0) {
         return;
     }
-    bkl_enter();
     (void)sysfs_uevent(*dir, "remove", NULL);
     sysfs_remove(*link);
     sysfs_remove(*dir);
     *dir = *link = 0;
-    bkl_exit();
 }
 
 static int32_t battery_uevent(void *obj, int arg, char *buf, uint32_t cap);
@@ -894,17 +915,13 @@ static void battery_send(struct psy_battery *b, const char *action)
     battery_copy(b, &now);
     b->said_status = psy_status(&now.info, &now.st, psy_supplied());
     b->said_capacity = psy_capacity(&now.info, &now.st);
-    bkl_enter();
     (void)sysfs_uevent(b->dir, action, NULL);
-    bkl_exit();
 }
 
 /** Send `a`'s uevent "change". */
 static void adapter_send(const struct psy_adapter *a)
 {
-    bkl_enter();
     (void)sysfs_uevent(a->dir, "change", NULL);
-    bkl_exit();
 }
 
 /** Whether `b`'s status or capacity moved since its last uevent. */
@@ -928,7 +945,8 @@ static int battery_make(struct psy_battery *b)
     battery_copy(b, &now);
     unit = now.info.unit == 1;
     broken = battery_broken(&now);
-    bkl_enter();
+    b->shown_unit = unit;
+    b->shown_broken = broken;
     h = supply_make("PNP0C0A", b->index, b->name, &b->dir, &b->link);
     if (h >= 0) {
         h = sysfs_add_uevent(b->dir, battery_uevent, b, 0);
@@ -948,13 +966,9 @@ static int battery_make(struct psy_battery *b)
             klog(KLOG_WARN, "acpi", "battery: %s: refused: its files: %d", b->name, h);
         }
         b->refused = 1;
-        bkl_exit();
         return h;
     }
-    b->shown_unit = unit;
-    b->shown_broken = broken;
     battery_send(b, "add");
-    bkl_exit();
     return 0;
 }
 
@@ -996,7 +1010,6 @@ static void adapter_make(struct psy_adapter *a)
 {
     int attr, h;
 
-    bkl_enter();
     h = supply_make("ACPI0003", a->index, a->name, &a->dir, &a->link);
     if (h >= 0) {
         h = sysfs_add_uevent(a->dir, adapter_uevent, a, 0);
@@ -1014,7 +1027,6 @@ static void adapter_make(struct psy_adapter *a)
     } else {
         (void)sysfs_uevent(a->dir, "add", NULL);
     }
-    bkl_exit();
 }
 
 /* ---- what sysfs reads ---- */
@@ -1070,8 +1082,9 @@ static int32_t battery_uevent(void *obj, int arg, char *buf, uint32_t cap)
  * get_ac_property reads it, and -ENODEV when that fails. */
 static int32_t adapter_show(void *obj, int arg, char *buf, uint32_t cap)
 {
-    struct psy_adapter *a = (struct psy_adapter *)obj;
+    const struct psy_adapter *a = (const struct psy_adapter *)obj;
     struct psy_text t;
+    int online;
 
     t.buf = buf;
     t.cap = cap;
@@ -1080,10 +1093,10 @@ static int32_t adapter_show(void *obj, int arg, char *buf, uint32_t cap)
         put_str(&t, "Mains\n");
         return (int32_t)t.len;
     }
-    if (adapter_read(a) != 0) {
+    if (adapter_ask(a, &online) != 0) {
         return -ENODEV;
     }
-    put_u32(&t, (uint32_t)a->online, 0);
+    put_u32(&t, (uint32_t)online, 0);
     put_char(&t, '\n');
     return (int32_t)t.len;
 }
@@ -1181,14 +1194,14 @@ static void psy_begin(const struct psy_ops *o)
     for (u = 0; u < 2; u++) {
         for (k = 0; k < BA_COUNT; k++) {
             battery_attrs[u][k].name = battery_names[u][k];
-            battery_attrs[u][k].mode = 0444u;
+            battery_attrs[u][k].mode = 0444u | SYSFS_SHOW_FREE;
             battery_attrs[u][k].show = battery_show;
             battery_attrs[u][k].store = NULL;
         }
     }
     for (k = 0; k < AA_COUNT; k++) {
         adapter_attrs[k].name = adapter_names[k];
-        adapter_attrs[k].mode = 0444u;
+        adapter_attrs[k].mode = 0444u | SYSFS_SHOW_FREE;
         adapter_attrs[k].show = adapter_show;
         adapter_attrs[k].store = NULL;
     }

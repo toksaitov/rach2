@@ -494,8 +494,8 @@ static void proc_end_others(void)
     }
 }
 
-/** Only a machine with a framebuffer taken has an owner of it to look for,
- * under the big lock, and only a session's leader has a terminal to give up,
+/** Only a machine with a framebuffer taken has an owner of it to look for, and
+ * only a session's leader has a terminal to give up,
  * under `tty_mutex`. The console goes first of the terminals, since its
  * interrupt-side drain (sys/tty/tty.c) would keep taking COM1's bytes for the
  * ending session, a ^C among them, that the kernel's debug shell should
@@ -503,9 +503,7 @@ static void proc_end_others(void)
 void proc_session_end(void)
 {
     if (fb_taken()) {
-        bkl_enter();
         fb_release_if_owner(current_proc->tgid);
-        bkl_exit();
     }
     if (current_proc->sid != current_proc->tgid) {
         return;

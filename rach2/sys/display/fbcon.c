@@ -530,18 +530,24 @@ void fbcon_gfx_palette(const uint8_t *rgb)
     }
 }
 
-void fbcon_gfx_frame(const uint8_t *pixels)
+/** The first of the picture's rows on the screen that shows its line `line`
+ * or a later one: row r shows line r * 200 / height. */
+static uint32_t gfx_row_of(uint32_t line)
+{
+    return (line * gfx_height + GFX_HEIGHT - 1) / GFX_HEIGHT;
+}
+
+void fbcon_gfx_lines(const uint8_t *pixels, uint32_t first, uint32_t count)
 {
     volatile uint8_t *base = screen();
-    uint32_t line, col, row = 0, n = gfx_width * fb_bytes;
+    uint32_t line, col, row = gfx_row_of(first), n = gfx_width * fb_bytes;
 
     if (!gfx_on || native_on || base == NULL) {
         return;
     }
-    damage_rows(gfx_top, gfx_top + gfx_height);
-    for (line = 0; line < GFX_HEIGHT; line++) {
-        /* Screen row `row` shows the picture's line row * 200 / height. */
-        uint32_t end = ((line + 1) * gfx_height + GFX_HEIGHT - 1) / GFX_HEIGHT;
+    damage_rows(gfx_top + row, gfx_top + gfx_row_of(first + count));
+    for (line = first; line < first + count; line++) {
+        uint32_t end = gfx_row_of(line + 1);
         const uint8_t *src = pixels + line * GFX_WIDTH;
         uint8_t *q = gfx_line;
         uint32_t c = 0, r = 0;

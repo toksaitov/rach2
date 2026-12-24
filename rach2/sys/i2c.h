@@ -73,7 +73,8 @@ struct i2c_msg {
  * `xfer` runs the `n` messages as one transaction, a repeated start between
  * them and a stop at the end, in process context with no lock of the
  * core's held: `n`, or -errno, -ENXIO when no device answered its address
- * and -ENODEV for a device gone. It may sleep. `hold` keeps the driver's
+ * and -ENODEV for a device gone. It may sleep, and keeps two transactions of
+ * one bus apart by a lock of its own. `hold` keeps the driver's
  * record while an open file of /dev may still call `xfer`: called with 1
  * at an open and 0 at its close; NULL for a record that outlives the
  * adapter. `func` is the adapter's I2C_FUNC_ bits, and `name` its name in
@@ -102,14 +103,16 @@ struct i2c_adapter {
  * `name`, `uevent` and `subsystem`, its link in /sys/bus/i2c/devices, and
  * /dev/i2c-N with its class device below the adapter's, its links in
  * /sys/class/i2c-dev and /sys/dev/char, and /sys/module/i2c_dev, made on
- * the first add, then their uevents `add`. Process context. 0, or -errno
+ * the first add, then their uevents `add`. Process context; it may sleep. 0,
+ * or -errno
  * with nothing left made.
  */
 int32_t i2c_add_adapter(struct i2c_adapter *adap, int parent);
 
 /** Take `adap` away, Linux's i2c_del_adapter: its node and directories go,
- * and an open file's later transfers are -ENODEV. Nothing for an adapter
- * not added. Process context. */
+ * and an open file's later transfers are -ENODEV. It waits for an open of the
+ * node and a read of its files under way. Nothing for an adapter not added.
+ * Process context. */
 void i2c_del_adapter(struct i2c_adapter *adap);
 
 /**

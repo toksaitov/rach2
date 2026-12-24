@@ -16,6 +16,7 @@
 #include "lib/kstring.h"
 #include "mm/kheap.h"
 #include "mm/usercopy.h"
+#include "proc/mutex.h"
 #include "timer.h"
 
 /* Linux's I2C_MAJOR, whose minor is the adapter's number. */
@@ -75,6 +76,11 @@ struct i2c_client {
     uint16_t flags;
 };
 
+/* Held over the coming and the going of an adapter, whole, as Linux's
+ * core_lock is over the numbers: it guards the table and the handles below. A
+ * transfer and the other calls of an open file take none of it: the driver runs
+ * one transaction at a time on a bus under a lock of its own. */
+static struct mutex core_lock = MUTEX_INIT_NAMED("i2c_core_lock");
 static struct i2c_adapter *adapters[I2C_ADAPTERS_MAX];
 
 /* /sys/bus/i2c, its `devices`, /sys/class/i2c-dev and /sys/module/i2c_dev,
@@ -585,8 +591,9 @@ static int32_t i2cdev_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
     }
 }
 
-static const struct file_ops i2cdev_fops = {i2cdev_read,  i2cdev_write, NULL, i2cdev_ioctl,
-                                            i2cdev_close, NULL,         NULL, 0};
+static const struct file_ops i2cdev_fops = {
+    i2cdev_read,  i2cdev_write, NULL, i2cdev_ioctl,
+    i2cdev_close, NULL,         NULL, FILE_OPS_UNLOCKED | FILE_OPS_OPENS_UNLOCKED};
 
 /* ------------------------------------------------------------------------
  * /sys
@@ -733,7 +740,8 @@ static int32_t i2c_sysfs_add(struct i2c_adapter *adap, int parent)
  * Adapters
  */
 
-int32_t i2c_add_adapter(struct i2c_adapter *adap, int parent)
+/** `i2c_add_adapter` with `core_lock` held. */
+static int32_t adapter_add(struct i2c_adapter *adap, int parent)
 {
     int32_t err;
     int nr;
@@ -775,14 +783,27 @@ int32_t i2c_add_adapter(struct i2c_adapter *adap, int parent)
     return 0;
 }
 
+int32_t i2c_add_adapter(struct i2c_adapter *adap, int parent)
+{
+    int32_t err;
+
+    mutex_lock(&core_lock);
+    err = adapter_add(adap, parent);
+    mutex_unlock(&core_lock);
+    return err;
+}
+
+/** An open under way, which its node's withdrawal waits for, holds the
+ * driver's record before that returns. */
 void i2c_del_adapter(struct i2c_adapter *adap)
 {
-    if (adap->nr < 0 || adap->nr >= I2C_ADAPTERS_MAX || adapters[adap->nr] != adap) {
-        return;
+    mutex_lock(&core_lock);
+    if (adap->nr >= 0 && adap->nr < I2C_ADAPTERS_MAX && adapters[adap->nr] == adap) {
+        adap->gone = 1;
+        i2c_sysfs_remove(adap, 1);
+        devfs_node_unregister(&adap->node);
+        adapters[adap->nr] = NULL;
+        adap->nr = -1;
     }
-    adap->gone = 1;
-    i2c_sysfs_remove(adap, 1);
-    devfs_node_unregister(&adap->node);
-    adapters[adap->nr] = NULL;
-    adap->nr = -1;
+    mutex_unlock(&core_lock);
 }
