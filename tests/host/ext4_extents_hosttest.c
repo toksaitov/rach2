@@ -41,7 +41,9 @@
  * what that table says. The mount is given a volume without the features it
  * does not know, and told of them afterwards.
  *
- * The groups run alone with --NAME-only: read, checks and kinds.
+ * The changes run under a model of the journal's handles, which counts the
+ * blocks each one changes against the room it asked for. The groups, which
+ * `main` lists, run alone with --NAME-only.
  * The test includes no hosted header, as ext2_hosttest.c does not.
  */
 #include "../../rach2/sys/fs/ext2_internal.h"
@@ -63,6 +65,7 @@ extern void *mmap(void *at, unsigned long bytes, int prot, int flags, int fd, lo
 extern int munmap(void *at, unsigned long bytes);
 extern void *fopen(const char *path, const char *mode);
 extern unsigned long fwrite(const void *buf, unsigned long size, unsigned long n, void *f);
+extern unsigned long fread(void *buf, unsigned long size, unsigned long n, void *f);
 extern int fclose(void *f);
 extern char *strstr(const char *s, const char *needle);
 extern unsigned long strlen(const char *s);
@@ -443,6 +446,15 @@ static struct {
 /* The handles that asked for too little room, and the changes made in none. */
 static int tx_short, tx_none;
 
+/* The most blocks a handle changed, the releases of all, and the times that
+ * room was asked for. The leaves that may still be given, those for a block
+ * that is new to its handle, and the handles of a release that may still begin,
+ * -1 for all; whether a leave was refused, and the changes stopped half way. */
+static uint32_t tx_most, tx_forgets;
+static long tx_left = -1, tx_first = -1, tx_ends = -1;
+static uint32_t tx_rounds;
+static int tx_refused, fenced_seen;
+
 int ext2_tx_begin(struct ext2_mount *em, struct ext2_tx *t, uint32_t blocks, uint32_t revokes)
 {
     t->em = 0;
@@ -470,12 +482,14 @@ int ext2_tx_more(struct ext2_mount *em, uint32_t blocks, uint32_t revokes)
  * release has as many ends as it can. */
 int ext2_tx_room(struct ext2_mount *em, uint32_t blocks, uint32_t revokes)
 {
+    tx_rounds++;
     if (!em->journal || (tx.room - tx.used >= blocks && tx.revokes - tx.forgot >= revokes)) {
         return 0;
     }
-    if (tx.depth != 1) {
+    if (tx.depth != 1 || tx_ends == 0) {
         return -EIO;
     }
+    tx_ends -= tx_ends > 0;
     tx.used = tx.forgot = 0;
     tx.room = blocks;
     tx.revokes = revokes;
@@ -503,15 +517,24 @@ int ext2_tx_access(struct ext2_mount *em, struct bbuf *b, uint32_t at, uint32_t 
         tx_none += last != 1024 / em->block_size;
         return last != 1024 / em->block_size ? -EIO : 0;
     }
+    if (tx_left >= 0 && tx_left-- == 0) {
+        tx_refused = 1;
+        return -EIO;
+    }
     for (; blk <= last; blk++) {
         for (i = 0; i < tx.used && tx.blocks[i] != blk; i++) {
         }
         if (i == tx.used) {
+            if (tx_first >= 0 && tx_first-- == 0) {
+                tx_refused = 1;
+                return -ENOMEM;
+            }
             if (tx.used == TX_BLOCKS || tx.used == tx.room) {
                 tx_short++;
                 return -ENOSPC;
             }
             tx.blocks[tx.used++] = blk;
+            tx_most = tx_most > tx.used ? tx_most : tx.used;
         }
     }
     return 0;
@@ -540,6 +563,7 @@ int ext2_tx_forget(struct ext2_mount *em, ext2_blk_t blk)
         return -EIO;
     }
     tx.forgot++;
+    tx_forgets++;
     return 0;
 }
 
@@ -575,6 +599,7 @@ int ext2_tx_wait(struct ext2_mount *em, uint32_t tid)
 
 #define EXTENTS   0x40 /* the features of the second and the third word */
 #define BITS64    0x80
+#define FLEX_BG   0x200
 #define SUMS      0x400
 #define TREE_FLAG 0x80000 /* an inode's */
 
@@ -651,6 +676,11 @@ struct ref {
     const char *fault; /* what is wrong with the tree's form, or NULL */
 };
 
+/* Where the reader counts the blocks of the trees it reads, a byte for each, or
+ * NULL, and whether they have checksums on a volume without the feature. */
+static uint8_t *ref_seen;
+static int ref_sums;
+
 /** Set the fault of `r`, unless it has one. */
 static void ref_fault(struct ref *r, int bad, const char *what)
 {
@@ -682,11 +712,14 @@ static void ref_node(struct ref *r, const uint8_t *p, uint32_t most, uint32_t he
             }
             ref_fault(r, rd32(c + 12) != rd32(e), "a child's first block");
             ref_fault(r,
-                      (rd32(disk + SB + S_ROCOMPAT) & SUMS) &&
+                      (ref_sums || (rd32(disk + SB + S_ROCOMPAT) & SUMS)) &&
                           slow_crc(seed, c, 12 + (bs - 12) / 12 * 12) !=
                               rd32(c + 12 + (bs - 12) / 12 * 12),
                       "checksum");
             r->nodes++;
+            if (ref_seen) {
+                ref_seen[child]++;
+            }
             ref_node(r, c, (bs - 12) / 12, height - 1, seed);
             continue;
         }
@@ -923,16 +956,37 @@ static int sound(const char *what)
 static struct vfs_mount mnt;
 static struct ext2_mount *em;
 static struct jbd2 journal; /* its address alone counts here */
+static uint8_t features_kept[12];
+
+/** Write the cache to the volume, whose superblock there has no feature that
+ * the mount did not know: they are put back. */
+static void volume_sync(void)
+{
+    bcache_sync(&dev);
+    memcpy(disk + SB + S_COMPAT, features_kept, sizeof(features_kept));
+}
 
 /** Mount the volume with a model of a journal. The features that the mount does
- * not know are taken off while it looks, and it is told of them after. */
+ * not know are taken off while it looks, and it is told of them after. So it is
+ * with the descriptors of groups whose bitmaps lie in another group. */
 static void volume_mount(void)
 {
+    static uint8_t kept[32 * 32];
     uint32_t compat = rd32(disk + SB + S_COMPAT), incompat = rd32(disk + SB + S_INCOMPAT);
-    uint32_t ro = rd32(disk + SB + S_ROCOMPAT);
+    uint32_t ro = rd32(disk + SB + S_ROCOMPAT), per = rd32(disk + SB + 32), g;
+    uint32_t groups = incompat & FLEX_BG ? (uint32_t)(disk_bytes / v_block() / per) : 0;
+    uint8_t *gd = disk + (rd32(disk + SB + 20) + 1) * v_block();
     int rc;
 
+    memcpy(kept, gd, groups * 32ul);
+    for (g = 1; g < groups; g++) {
+        for (rc = 0; rc < 3; rc++) {
+            wr32(gd + g * 32 + rc * 4, g * per + 2000 + (uint32_t)rc);
+        }
+    }
+
     records[0] = 0;
+    memcpy(features_kept, disk + SB + S_COMPAT, sizeof(features_kept));
     wr32(disk + SB + S_COMPAT, compat & ~4u);
     wr32(disk + SB + S_INCOMPAT, 2);
     wr32(disk + SB + S_ROCOMPAT, ro & 3);
@@ -952,28 +1006,27 @@ static void volume_mount(void)
     em->mode = EXT2_MODE_RW;
     mnt.flags &= ~VFS_MS_RDONLY;
     em->incompat = incompat;
-    em->csum.on = (ro & SUMS) != 0;
+    em->csum.on = ref_sums || (ro & SUMS) != 0;
     em->csum.seed = slow_crc(~0u, disk + SB + 104, 16);
     em->journal = &journal;
-    bcache_sync(&dev);
-    wr32(disk + SB + S_COMPAT, compat);
-    wr32(disk + SB + S_INCOMPAT, incompat);
-    wr32(disk + SB + S_ROCOMPAT, ro);
+    volume_sync();
+    memcpy(gd, kept, groups * 32ul);
+    memcpy(em->gd, kept, groups * 32ul);
+    memset(em->gd + em->groups * 32ul, 1, groups); /* bitmaps the driver takes for checked */
+    if (groups != 0 && bcache_invalidate(&dev) != 0) {
+        k_panic("the cache did not empty");
+    }
     records[0] = 0;
 }
 
 /** Unmount, all files closed. */
 static void volume_unmount(void)
 {
-    uint8_t words[12];
-
-    memcpy(words, disk + SB + S_COMPAT, sizeof(words));
     em->journal = 0;
     (void)vfs_ext2_type.ops->prepare_unmount(&mnt);
     vfs_ext2_type.ops->put(&mnt, mnt.root);
     vfs_ext2_type.ops->unmount(&mnt);
-    bcache_sync(&dev);
-    memcpy(disk + SB + S_COMPAT, words, sizeof(words));
+    volume_sync();
     em = 0;
 }
 
@@ -1407,12 +1460,927 @@ static void kinds_rows(void)
     }
 }
 
+/* ---- changes against a plain table ---- */
+
+/* The plain table of one file: for each of its blocks in two windows, the first
+ * from block 0 and the second up to the last block a file may have, the block
+ * of the volume, 0 for a hole, and whether it is unwritten. */
+#define LOW_BLOCKS  110000u
+#define MIX_BLOCKS  70000u /* those of the first that changes by chance reach */
+#define HIGH_BLOCKS 3000u
+#define SLOTS       (LOW_BLOCKS + HIGH_BLOCKS)
+
+static struct {
+    uint32_t phys[SLOTS];
+    uint8_t unwritten[SLOTS];
+    uint32_t taken; /* the slots that have a block */
+} table;
+
+/* The blocks of the volume in use, a byte each: at the mount, and by the last
+ * file that `ref_read` read, its tree's among them. */
+static uint8_t *used_first, *used_now;
+
+/** The block of the file that slot `s` of the table is. */
+static uint32_t slot_index(uint32_t s)
+{
+    return s < LOW_BLOCKS ? s : 0xFFFFFFFFu - HIGH_BLOCKS + (s - LOW_BLOCKS);
+}
+
+/** The slots from `s` on that lie in the same window. */
+static uint32_t slot_left(uint32_t s)
+{
+    return (s < LOW_BLOCKS ? LOW_BLOCKS : SLOTS) - s;
+}
+
+/** Read the volume's bitmaps of blocks into `to`, a byte for each block. */
+static void bitmaps_read(uint8_t *to)
+{
+    uint32_t bs = v_block(), first = rd32(disk + SB + 20), per = rd32(disk + SB + 32), b;
+    uint32_t blocks = rd32(disk + SB + 4);
+
+    memset(to, 0, blocks);
+    for (b = first; b < blocks; b++) {
+        uint32_t g = (b - first) / per, i = (b - first) % per;
+        const uint8_t *map = disk + (uint64_t)rd32(disk + (first + 1) * bs + g * 32) * bs;
+
+        to[b] = map[i / 8] >> (i % 8) & 1;
+    }
+}
+
+/** Judge inode `ino` on the volume by the table: every block of the file, the
+ * form of the tree, the count of blocks in the inode, and that the bitmaps have
+ * what they had at first, the file's blocks and its tree's, and no more. */
+static void table_judge(struct ext2_node *n, const char *what)
+{
+    uint32_t blocks = rd32(disk + SB + 4), sectors = v_block() / 512, i, k, seen = 0, wrong = 0;
+    struct ref r;
+
+    volume_sync();
+    memset(used_now, 0, blocks);
+    ref_seen = used_now;
+    ref_read(&r, n->ino);
+    ref_seen = 0;
+    check(!r.fault, "%s: the test's reader finds a bad %s", what, r.fault ? r.fault : "");
+    for (i = 0; i < r.n; i++) {
+        const struct ref_extent *e = &r.e[i];
+        uint32_t s =
+            e->index < LOW_BLOCKS ? e->index : e->index - slot_index(LOW_BLOCKS) + LOW_BLOCKS;
+
+        for (k = 0; k < e->count; k++) {
+            wrong += s + k >= SLOTS || table.phys[s + k] != e->phys + k ||
+                     table.unwritten[s + k] != e->unwritten;
+            used_now[e->phys + k]++;
+        }
+        seen += e->count;
+    }
+    check(wrong == 0 && seen == table.taken, "%s: %u blocks are wrong, %u for %u", what, wrong,
+          seen, table.taken);
+    i = rd32(v_inode(n->ino) + 28);
+    check(i == (seen + r.nodes) * sectors, "%s: %u sectors for %u blocks and %u nodes", what, i,
+          seen, r.nodes);
+    ref_free(&r);
+
+    bitmaps_read(used_now + blocks);
+    for (i = wrong = 0; i < blocks; i++) {
+        wrong += used_now[blocks + i] != used_first[i] + used_now[i];
+    }
+    check(wrong == 0, "%s: %u bits of the bitmaps are wrong", what, wrong);
+}
+
+/** Begin a table for inode `ino`, which has no block: its node, with the size
+ * of the largest file, so that no block lies past its end. */
+static struct ext2_node *table_begin(uint32_t ino)
+{
+    uint32_t blocks = rd32(disk + SB + 4);
+    struct ext2_node *n = node_hold(ino);
+    struct ext2_tx t;
+
+    memset(&table, 0, sizeof(table));
+    free(used_first);
+    free(used_now);
+    used_first = memory(malloc(blocks));
+    used_now = memory(malloc(2ul * blocks));
+    bitmaps_read(used_first);
+    ext2_node_lock(n);
+    (void)ext2_tx_begin(em, &t, 2, 0);
+    ext2_node_size_set(n, (uint64_t)0xFFFFFFFFu * v_block());
+    check(ext2_inode_store(em, n) == 0, "the size is not stored");
+    ext2_tx_end(&t);
+    return n;
+}
+
+/** Call `ext2_map` for slot `s` in a handle of its own, which has the room its
+ * contract asks for, and store the inode. */
+static int map_call(struct ext2_node *n, uint32_t s, uint32_t most, int how, struct ext2_run *run)
+{
+    uint32_t root[15];
+    struct ext2_tx t;
+    int rc, err;
+
+    memcpy(root, n->block, sizeof(root));
+    (void)ext2_tx_begin(em, &t, EXT2_MAP_ROOM + 2, 0);
+    rc = ext2_map(em, n, slot_index(s), most, how, run);
+    check(memcmp(root, n->block, sizeof(root)) == 0 || (n->unstored & EXT2_MARKED),
+          "a root changed and the inode not marked");
+    err = n->fenced ? 0 : ext2_inode_store(em, n);
+    ext2_tx_end(&t);
+    check(err == 0 || tx_refused, "the inode is not stored: %d", err);
+    return rc;
+}
+
+/** Judge what `ext2_map` gave for slot `s` by the table, and bring the table up
+ * to it. */
+static void map_note(uint32_t s, uint32_t most, int how, const struct ext2_run *run)
+{
+    int hole = table.phys[s] == 0, was = table.unwritten[s], wrong = 0;
+    int want = hole ? EXT2_RUN_HOLE : was ? EXT2_RUN_UNWRITTEN : 0;
+    uint32_t i;
+
+    if (hole && (how == EXT2_MAP_TAKE || how == EXT2_MAP_RESERVE)) {
+        want = EXT2_RUN_NEW | (how == EXT2_MAP_RESERVE ? EXT2_RUN_UNWRITTEN : 0);
+    } else if (!hole && how == EXT2_MAP_WRITTEN) {
+        want = 0;
+    }
+    check(run->count > 0 && run->count <= most && run->state == want,
+          "slot %u, %u blocks, %d: a run of %u in state %d for %d", s, most, how, run->count,
+          run->state, want);
+    for (i = 0; i < run->count && i < most; i++) {
+        uint32_t phys = want & EXT2_RUN_HOLE ? 0 : (uint32_t)run->phys + i;
+
+        if (want & EXT2_RUN_NEW) {
+            wrong += table.phys[s + i] != 0 || phys == 0;
+            table.phys[s + i] = phys;
+            table.taken++;
+        }
+        wrong +=
+            table.phys[s + i] != phys || (!(want & EXT2_RUN_NEW) && table.unwritten[s + i] != was);
+        table.unwritten[s + i] = (want & EXT2_RUN_UNWRITTEN) != 0;
+    }
+    check(wrong == 0, "slot %u, %u blocks, %d: %d blocks of the run are wrong", s, most, how,
+          wrong);
+}
+
+/** Release the slots [`s`, `s` + `count`), or all from `s` on for ~0. */
+static void unmap_call(struct ext2_node *n, uint32_t s, uint32_t count)
+{
+    uint32_t to = count == ~0u ? ~0u : slot_index(s) + count, i;
+    int rc = ext2_unmap(em, n, slot_index(s), to);
+
+    /* A hole inside an extent may want a block for the tree. */
+    if (rc == -ENOSPC && count != ~0u) {
+        struct ext2_run run;
+
+        for (i = s; i < s + count; i++) { /* the end of the range may be gone */
+            if (table.phys[i] != 0 && map_call(n, i, 1, EXT2_MAP_FIND, &run) == 0 &&
+                (run.state & EXT2_RUN_HOLE)) {
+                table.phys[i] = table.unwritten[i] = 0;
+                table.taken--;
+            }
+        }
+        return;
+    }
+    check(rc == 0, "the release of %u from slot %u: %d: %.120s", count, s, rc, records);
+    for (i = s; i < (count == ~0u ? SLOTS : s + count); i++) {
+        table.taken -= table.phys[i] != 0;
+        table.phys[i] = table.unwritten[i] = 0;
+    }
+}
+
+/** One change by chance, of up to `reach` blocks, `less` of 100 of them a
+ * release. -ENOSPC, or 0. */
+static int change_make(struct ext2_node *n, uint32_t reach, uint32_t less)
+{
+    uint32_t s = chance(8) ? chance(MIX_BLOCKS) : LOW_BLOCKS + chance(HIGH_BLOCKS);
+    uint32_t most = 1 + chance(reach), what = chance(100);
+    struct ext2_run run;
+    int how, rc;
+
+    most = most < slot_left(s) ? most : slot_left(s);
+    if (what < less) {
+        unmap_call(n, s, less > 50 && chance(400) == 0 ? ~0u : most);
+        return 0;
+    }
+    what = chance(100);
+    how = what < 40   ? EXT2_MAP_TAKE
+          : what < 65 ? EXT2_MAP_RESERVE
+          : what < 95 ? EXT2_MAP_WRITTEN
+                      : EXT2_MAP_FIND;
+    rc = map_call(n, s, most, how, &run);
+    if (rc == 0) {
+        map_note(s, most, how, &run);
+    }
+    check(rc == 0 || rc == -ENOSPC, "slot %u, %u blocks, %d: %d: %.120s", s, most, how, rc,
+          records);
+    return rc;
+}
+
+/** Judge what debugfs prints of the file's extents by the table. */
+static void debugfs_judge(uint32_t ino, const char *what)
+{
+    static char said[4000000];
+    char request[40];
+    const char *argv[] = {host_tool_path("debugfs"), "-R", request, fix_path("volume.img"), 0};
+    uint32_t seen = 0, wrong = 0, k;
+    const char *p;
+
+    snprintf(request, sizeof(request), "dump_extents -l <%u>", ino);
+    if (host_command(argv, 0, "/dev/null", said, sizeof(said)) != 0) {
+        stop(request, said);
+    }
+    /* " 1/ 1   2/ 84     1 -     3  8193 -  8195      3 Uninit" */
+    p = strstr(said, "\n");
+    while (p && p[1]) {
+        const char *end = strstr(p + 1, "\n"), *uninit = strstr(p + 1, "Uninit");
+        uint32_t v[9], i, s;
+
+        for (i = 0; i < 9; i++) {
+            for (p++; *p && (*p < '0' || *p > '9'); p++) {
+            }
+            for (v[i] = 0; *p >= '0' && *p <= '9'; p++) {
+                v[i] = v[i] * 10 + (uint32_t)(*p - '0');
+            }
+            p--;
+        }
+        s = v[4] < LOW_BLOCKS ? v[4] : v[4] - slot_index(LOW_BLOCKS) + LOW_BLOCKS;
+        for (k = 0; k < v[8]; k++) {
+            wrong += s + k >= SLOTS || table.phys[s + k] != v[6] + k ||
+                     table.unwritten[s + k] != (uninit != 0 && uninit < end);
+        }
+        seen += v[8];
+        p = end;
+    }
+    check(wrong == 0 && seen == table.taken, "%s: debugfs prints %u blocks wrong, %u for %u", what,
+          wrong, seen, table.taken);
+}
+
+/** `steps` changes by chance, of up to `reach` blocks, of an empty file on a
+ * volume of `mib` MiB with blocks of `bs` bytes and checksums in the trees. The
+ * file grows and shrinks in `turns` turns. It is judged by the
+ * table every few hundred, and by e2fsck and debugfs, with the volume
+ * unmounted, every few thousand. */
+static void random_volume(uint32_t bs, int mib, uint32_t steps, uint32_t reach, uint32_t turns)
+{
+    uint32_t ino, step, full = 0, deep = 0, most = 0;
+    struct ext2_node *n;
+    char what[80];
+
+    tree_make(1024);
+    volume_make(bs, "", mib, 0);
+    debugfs("write /dev/null file");
+    ref_sums = 1;
+    ino = v_find("file");
+    volume_mount();
+    n = table_begin(ino);
+    for (step = 1; step <= steps && fails < 20; step++) {
+        full += change_make(n, reach, step * (uint64_t)turns / steps % 2 ? 70 : 10) == -ENOSPC;
+        deep = deep > n->block[1] >> 16 ? deep : n->block[1] >> 16;
+        most = most > table.taken ? most : table.taken;
+        snprintf(what, sizeof(what), "%u bytes, %d MiB, step %u", bs, mib, step);
+        if (step % 512 == 0 || step == steps) {
+            table_judge(n, what);
+        }
+        if (step % 8192 == 0 || step == steps) {
+            ext2_node_unlock(n);
+            node_drop(n);
+            volume_unmount();
+            (void)sound(what);
+            debugfs_judge(ino, what);
+            volume_mount();
+            n = node_hold(ino);
+            ext2_node_lock(n);
+        }
+    }
+    unmap_call(n, 0, ~0u);
+    table_judge(n, "all released");
+    check(n->blocks == 0 && n->block[1] >> 16 == 0, "an empty file has %u sectors", n->blocks);
+    printf("%u bytes, %d MiB: %u changes, %u levels, %u blocks at most, %u times full\n", bs, mib,
+           steps, deep, most, full);
+    ext2_node_unlock(n);
+    node_drop(n);
+    volume_unmount();
+    (void)sound("all released");
+    ref_sums = 0;
+}
+
+/** 100,000 changes by chance, on volumes with room and one that fills up. */
+static void random_rows(void)
+{
+    random_volume(1024, 96, 40000, 2, 2);
+    random_volume(4096, 256, 20000, 600, 8);
+    random_volume(2048, 64, 20000, 40, 8);
+    random_volume(1024, 16, 20000, 60, 8);
+}
+
+/** Mount a new volume of `mib` MiB, with blocks of `bs` bytes, checksums in its
+ * trees and an empty file, and begin the file's table. */
+static struct ext2_node *file_begin(uint32_t bs, const char *features, int mib)
+{
+    volume_make(bs, features, mib, 0);
+    debugfs("write /dev/null file");
+    ref_sums = 1;
+    volume_mount();
+    return table_begin(v_find("file"));
+}
+
+/** Unmount, and hold the file `ino` again after a new mount. */
+static struct ext2_node *file_again(struct ext2_node *n)
+{
+    uint32_t ino = n->ino;
+
+    ext2_node_unlock(n);
+    node_drop(n);
+    volume_unmount();
+    volume_mount();
+    n = node_hold(ino);
+    ext2_node_lock(n);
+    return n;
+}
+
+/** End the work on a file, whose volume e2fsck then finds sound. */
+static void file_end(struct ext2_node *n, const char *what)
+{
+    ext2_node_unlock(n);
+    node_drop(n);
+    volume_unmount();
+    (void)sound(what);
+    ref_sums = 0;
+}
+
+/** Bring all slots [`from`, `to`) into the state `how` asks for, at most `most`
+ * in one call. */
+static void range_make(struct ext2_node *n, uint32_t from, uint32_t to, uint32_t most, int how)
+{
+    struct ext2_run run;
+
+    while (from < to) {
+        uint32_t want = to - from < most ? to - from : most;
+        int rc = map_call(n, from, want, how, &run);
+
+        if (rc != 0) {
+            check(0, "slot %u, %d: %d: %.120s", from, how, rc, records);
+            return;
+        }
+        map_note(from, want, how, &run);
+        from += run.count;
+    }
+}
+
+/** The extents of `n` on the volume. */
+static uint32_t extents(const struct ext2_node *n)
+{
+    struct ref r;
+    uint32_t count;
+
+    volume_sync();
+    ref_read(&r, n->ino);
+    count = r.n;
+    ref_free(&r);
+    return count;
+}
+
+/** The blocks of the longest extent of `n` on the volume. */
+static uint32_t longest(const struct ext2_node *n)
+{
+    struct ref r;
+    uint32_t i, most = 0;
+
+    volume_sync();
+    ref_read(&r, n->ino);
+    for (i = 0; i < r.n; i++) {
+        most = most > r.e[i].count ? most : r.e[i].count;
+    }
+    ref_free(&r);
+    return most;
+}
+
+/** Runs that go on where their neighbours end become one extent, whichever way
+ * they came, up to the longest there is, and over the edge of a group. */
+static void joins_rows(void)
+{
+    struct ext2_node *n = file_begin(1024, "", 64);
+    uint32_t i;
+
+    range_make(n, 0, 100, 1, EXT2_MAP_TAKE);
+    check(extents(n) == 1, "a file written in order has %u extents", extents(n));
+    range_make(n, 200, 300, 7, EXT2_MAP_RESERVE);
+    check(extents(n) == 2, "with a range reserved behind a hole %u", extents(n));
+    for (i = 0; i < 100; i++) {
+        range_make(n, 200 + i * 37 % 100, 201 + i * 37 % 100, 1, EXT2_MAP_WRITTEN);
+    }
+    check(extents(n) == 2, "and with it written by chance %u", extents(n));
+    range_make(n, 100, 200, 100, EXT2_MAP_TAKE);
+    check(extents(n) == 1, "and with the hole filled %u", extents(n));
+    unmap_call(n, 50, 1);
+    unmap_call(n, 299, 1);
+    unmap_call(n, 0, 1);
+    check(extents(n) == 2, "and with three blocks gone %u", extents(n));
+    table_judge(n, "joins");
+    unmap_call(n, 0, ~0u);
+
+    /* Written in order, the nodes fill: 84 extents each, the last the rest. */
+    for (i = 0; i < 1000; i++) {
+        range_make(n, 5 * i, 5 * i + 3, 3, EXT2_MAP_RESERVE);
+        if (i % 84 == 83) { /* the last of a full leaf, in three */
+            range_make(n, 5 * i + 1, 5 * i + 2, 1, EXT2_MAP_WRITTEN);
+            unmap_call(n, 5 * i + 1, 2);
+        }
+    }
+    table_judge(n, "in order");
+    check(n->blocks / 2 - table.taken <= 1000 / 84 + 3, "1,000 extents in order have %u nodes",
+          n->blocks / 2 - table.taken);
+    unmap_call(n, 0, 4000);
+    unmap_call(n, 4010, ~0u);
+    check(n->block[1] >> 16 == 0, "two extents in a tree of %u levels", n->block[1] >> 16);
+    table_judge(n, "narrowed");
+    file_end(n, "joins");
+
+    /* The groups' own blocks lie together at the front, so that runs go from
+     * group to group. */
+    n = file_begin(4096, ",flex_bg", 1024);
+    range_make(n, 0, 109000, ~0u, EXT2_MAP_RESERVE);
+    check(longest(n) == 32767, "the longest unwritten extent has %u blocks", longest(n));
+    table_judge(n, "the longest unwritten");
+    range_make(n, 0, 109000, ~0u, EXT2_MAP_WRITTEN);
+    table_judge(n, "the longest written");
+    unmap_call(n, 0, ~0u);
+    n = file_again(n); /* the search for blocks begins at the front again */
+    range_make(n, 0, 109000, ~0u, EXT2_MAP_TAKE);
+    check(longest(n) == 32768, "the longest extent has %u blocks", longest(n));
+    table_judge(n, "the longest");
+
+    /* An extent over the edge of a group goes in two rounds, first or not. The
+     * tree has its leaf before, whose block could lie at the edge. */
+    for (i = 0; i < 6; i++) {
+        unmap_call(n, 100 + 2 * i, 1);
+    }
+    check(n->block[1] >> 16 == 1, "a tree of %u levels", n->block[1] >> 16);
+    for (i = 1;
+         i < 109000 && (table.phys[i] % 32768 != 0 || table.phys[i - 1] + 1 != table.phys[i]);
+         i++) {
+    }
+    unmap_call(n, i - 40, 80);
+    range_make(n, i - 40, i + 40, 40, EXT2_MAP_RESERVE);
+    range_make(n, i - 10, i + 10, 5, EXT2_MAP_WRITTEN);
+    table_judge(n, "over the edge of a group");
+    tx_rounds = 0;
+    unmap_call(n, i - 5, 10);
+    check(tx_rounds == 3, "%u rounds for a hole over the edge", tx_rounds);
+    range_make(n, i - 5, i + 5, 5, EXT2_MAP_TAKE);
+    tx_rounds = 0;
+    unmap_call(n, i - 10, 50);
+    check(tx_rounds == 4, "%u rounds for two extents, one over the edge", tx_rounds);
+    table_judge(n, "holes over the edge of a group");
+    range_make(n, i - 10, i + 40, 999, EXT2_MAP_TAKE);
+    unmap_call(n, 20000, 40000);
+    table_judge(n, "a long hole");
+    range_make(n, 20000, 60000, 999, EXT2_MAP_TAKE);
+    table_judge(n, "the hole filled");
+    n = file_again(n);
+    unmap_call(n, 1, ~0u);
+    table_judge(n, "one block left");
+    check(extents(n) == 1, "one block has %u extents", extents(n));
+    file_end(n, "the longest");
+}
+
+/* ---- the deepest trees ---- */
+
+/* What `craft` builds with: blocks of the volume, taken and not yet used, and
+ * the next slot of the table. */
+static struct {
+    uint32_t blk[1600], next, slot;
+    uint32_t ino, hole; /* the hole in the full leaf */
+} crafts;
+
+/** Make the entry at `e` for a node `height` above the leaves, or for an extent
+ * of one block when `height` is -1, behind a hole of a block. A node on the
+ * way, `full`, has as many entries as it has room for, and the one at place
+ * `at` of three, the first, the middle or the last, is on the way as well. Any
+ * other has one entry. */
+static void craft(uint8_t *e, int height, int full, int at)
+{
+    uint32_t blk = crafts.blk[crafts.next++], room = (v_block() - 12) / 12, i, count, on;
+    uint8_t *p = disk + (uint64_t)blk * v_block();
+
+    if (height < 0) {
+        wr32(e, crafts.slot);
+        wr16(e + 4, 1);
+        wr16(e + 6, 0);
+        wr32(e + 8, blk);
+        table.phys[crafts.slot] = blk;
+        table.taken++;
+        crafts.slot += 2;
+        return;
+    }
+    count = full ? room : 1;
+    on = at == 0 ? 0 : at == 1 ? room / 2 : room - 1;
+    memset(p, 0, v_block());
+    for (i = 0; i < count; i++) {
+        if (full && height == 0 && i == on) {
+            crafts.hole = crafts.slot + 1;
+        }
+        craft(p + 12 + i * 12, height - 1, full && i == on, at);
+    }
+    wr16(p, 0xF30A);
+    wr16(p + 2, count);
+    wr16(p + 4, room);
+    wr16(p + 6, (uint32_t)height);
+    v_seal(p, crafts.ino);
+    memcpy(e, p + 12, 4);
+    wr32(e + 4, blk);
+    wr32(e + 8, 0);
+}
+
+/** Give the empty file `n` a tree of `depth` levels whose nodes on the way to
+ * the hole `crafts.hole` are full (`craft`). The file as a new mount has it. */
+static struct ext2_node *deep_make(struct ext2_node *n, int depth, int at)
+{
+    uint8_t *slot = v_inode(n->ino), *root = slot + 40;
+    struct ext2_tx t;
+    uint32_t i;
+
+    for (i = 0; i < 1600; i++) {
+        (void)ext2_tx_begin(em, &t, 8, 0);
+        check(ext2_alloc_block(em, 0, &crafts.blk[i]) == 0, "a block to craft with");
+        ext2_tx_end(&t);
+    }
+    crafts.next = 0;
+    crafts.slot = 2;
+    crafts.ino = n->ino;
+    volume_sync();
+    for (i = 0; i < 4; i++) {
+        craft(root + 12 + i * 12, depth - 1, i == (uint32_t)at * 3 / 2, at);
+    }
+    wr16(root + 2, 4);
+    wr16(root + 6, (uint32_t)depth);
+    wr32(slot + 28, crafts.next * (v_block() / 512));
+    n->block[1] = 0;
+    memcpy(n->block, root, 60);
+    n->blocks = rd32(slot + 28);
+    for (i = crafts.next; i < 1600; i++) {
+        (void)ext2_tx_begin(em, &t, 8, 0);
+        ext2_block_unwind(em, crafts.blk[i]);
+        ext2_tx_end(&t);
+    }
+    volume_sync();
+    return file_again(n);
+}
+
+/** A block put between the extents of a leaf that is full, as is each node
+ * above it: with four levels under the root the tree gets a fifth, and with
+ * five it is -EFBIG and nothing changes. All of it is then released. */
+static void deep_rows(void)
+{
+    int depth, at;
+
+    for (depth = 1; depth <= 5; depth++) {
+        for (at = 0; at < 3; at++) {
+            struct ext2_node *n = file_begin(1024, "", 16);
+            struct ext2_run run;
+            char what[60];
+            int rc;
+
+            snprintf(what, sizeof(what), "%d levels, way %d", depth, at);
+            n = deep_make(n, depth, at);
+            table_judge(n, what);
+            tx_most = 0;
+            rc = map_call(n, crafts.hole, 1, EXT2_MAP_RESERVE, &run);
+            check(rc == (depth == 5 ? -EFBIG : 0), "%s: a block more: %d: %.120s", what, rc,
+                  records);
+            if (rc == 0) {
+                map_note(crafts.hole, 1, EXT2_MAP_RESERVE, &run);
+            }
+            check(n->block[1] >> 16 == (uint32_t)(depth < 5 ? depth + 1 : 5), "%s: now %u", what,
+                  n->block[1] >> 16);
+            table_judge(n, what);
+            printf("%s: a block more changes %u blocks", what, tx_most);
+            tx_most = 0;
+            n = file_again(n);
+            unmap_call(n, 0, 2 * (LOW_BLOCKS / 8));
+            table_judge(n, what);
+            check(n->blocks == 0 && n->block[1] >> 16 == 0, "%s: released, %u sectors", what,
+                  n->blocks);
+            printf(", and the release %u in one handle\n", tx_most);
+            file_end(n, what);
+        }
+    }
+}
+
+/* ---- failures ---- */
+
+/* The changes made with each allocation of memory, each read and each leave of
+ * the journal failed in turn, on a tree of four levels on whose way to
+ * `crafts.hole` all is full. */
+static const char *const failing[] = {"a block more", "the way released", "a hole in an extent",
+                                      "a part made written", "the front of a leaf released"};
+
+/** Make change `which` of `failing`. */
+static int failing_make(struct ext2_node *n, int which)
+{
+    struct ext2_run run;
+
+    switch (which) {
+    case 0:
+        return map_call(n, crafts.hole, 1, EXT2_MAP_RESERVE, &run);
+    case 1:
+        return ext2_unmap(em, n, crafts.hole - 60, crafts.hole + 60);
+    case 2:
+        return ext2_unmap(em, n, LOW_BLOCKS - 90, LOW_BLOCKS - 80);
+    case 4:
+        return ext2_unmap(em, n, 2, 3);
+    }
+    return map_call(n, LOW_BLOCKS - 90, 10, EXT2_MAP_WRITTEN, &run);
+}
+
+/** Take the table from the file as the driver finds it, once a change failed:
+ * each block is as it was or, in a release, gone. */
+static void table_after(struct ext2_node *n, int which, const char *what)
+{
+    uint32_t s, wrong = 0;
+
+    for (s = 0; s < SLOTS; s++) {
+        struct ext2_run run;
+        int rc = ext4_extent_find(em, n, slot_index(s), 1, &run);
+
+        if (rc == 0 && (run.state & EXT2_RUN_HOLE) && table.phys[s] != 0) {
+            wrong += which == 0 || which == 3;
+            table.phys[s] = table.unwritten[s] = 0;
+            table.taken--;
+        }
+        wrong += rc != 0 || run.phys != table.phys[s] ||
+                 (run.state & EXT2_RUN_UNWRITTEN) != table.unwritten[s] * EXT2_RUN_UNWRITTEN;
+    }
+    check(wrong == 0, "%s: %u blocks are wrong", what, wrong);
+}
+
+/** Make change `which` with failure `k` of kind `kind`, 0 memory, 1 a read, 2 a
+ * leave and 3 the first leave for a block,  on the volume `kept`: the file is
+ * as it was, or the journal is aborted and the node fenced. Whether there were
+ * so many to fail. */
+static int failure_judge(struct ext2_node **held, int which, int kind, int k, const uint8_t *kept)
+{
+    static const char *const kinds[] = {"allocation", "read", "leave", "first leave"};
+    struct ext2_node *n = *held;
+    uint32_t ino = n->ino;
+    char what[90];
+    int rc, met;
+
+    ext2_node_unlock(n);
+    node_drop(n);
+    volume_unmount();
+    memcpy(disk, kept, disk_bytes);
+    volume_mount();
+    n = *held = node_hold(ino);
+    ext2_node_lock(n);
+    journal.error = 0;
+    snprintf(what, sizeof(what), "%s, %s %d", failing[which], kinds[kind], k);
+    heap_left = kind == 0 ? k : -1;
+    reads_left = kind == 1 ? k : -1;
+    tx_left = kind == 2 ? k : -1;
+    tx_first = kind == 3 ? k : -1;
+    rc = failing_make(n, which);
+    met = kind == 0 ? heap_left == 0 : kind == 1 ? reads_left < 0 : tx_refused;
+    heap_left = reads_left = tx_left = tx_first = -1;
+    tx_refused = 0;
+    if (!met) {
+        check(rc == 0 && !n->fenced, "%s: none, and yet %d", what, rc);
+        return 0;
+    }
+    check((journal.error != 0) == (n->fenced != 0), "%s: aborted %d, fenced %d", what,
+          journal.error, n->fenced);
+    check(kind == 2 || !n->fenced, "%s: a change stopped half way: %.120s", what, records);
+    fenced_seen += n->fenced != 0;
+    if (!n->fenced && rc != 0) {
+        table_after(n, which, what);
+    }
+    if (kind < 2 && rc != 0) {
+        table_judge(n, what);
+    }
+    n->unstored = kind >= 2 ? 0 : n->unstored; /* an aborted journal takes nothing */
+    return 1;
+}
+
+/** Each failure of each change of `failing`. */
+static void failures_rows(void)
+{
+    struct ext2_node *n = file_begin(1024, "", 16);
+    int which, kind, k;
+    uint8_t *kept, *was;
+
+    n = deep_make(n, 4, 1);
+    range_make(n, LOW_BLOCKS - 100, LOW_BLOCKS - 50, 50, EXT2_MAP_RESERVE);
+    range_make(n, 3, 4, 1, EXT2_MAP_RESERVE); /* a second extent in the first leaf */
+    table_judge(n, "before the failures");
+    kept = memory(malloc(disk_bytes));
+    was = memory(malloc(sizeof(table)));
+    memcpy(kept, disk, disk_bytes);
+    memcpy(was, &table, sizeof(table));
+    for (which = 0; which < 5; which++) {
+        for (kind = 0; kind < 4; kind++) {
+            for (k = 0; k < 200 && failure_judge(&n, which, kind, k, kept); k++) {
+                memcpy(&table, was, sizeof(table));
+            }
+            check(k < 200, "%s: failures without end", failing[which]);
+            printf("%s: %d failures of kind %d\n", failing[which], k, kind);
+            memcpy(&table, was, sizeof(table));
+        }
+    }
+    check(fenced_seen > 0, "no change was stopped half way");
+    free(kept);
+    free(was);
+    ext2_node_unlock(n);
+    node_drop(n);
+    volume_unmount();
+    ref_sums = 0;
+}
+
+/** A release that stops after each of its handles: the tree is whole there, the
+ * inode stored and every block accounted for, and the next one goes on. */
+static void stops_rows(void)
+{
+    struct ext2_node *n = file_begin(1024, "", 64);
+    uint32_t i, stops;
+
+    for (i = 0; i < 6000; i++) {
+        (void)change_make(n, 2, 5);
+    }
+    for (stops = 0; fails == 0; stops++) {
+        int rc;
+
+        tx_ends = 1 + (long)chance(3);
+        rc = ext2_unmap(em, n, 0, ~0u);
+        tx_ends = -1;
+        if (rc == 0) {
+            break;
+        }
+        table_after(n, 1, "a stop");
+        if (stops % 8 == 0) {
+            table_judge(n, "a stop");
+            n = file_again(n);
+        }
+    }
+    printf("a release with %u stops\n", stops);
+    check(stops > 100 && n->blocks == 0, "%u stops, %u sectors", stops, n->blocks);
+    file_end(n, "after the stops");
+}
+
+/** A directory's blocks: each is zeroed when it is taken, and the journal
+ * forgets each when it goes, and the tree's. */
+static void directory_rows(void)
+{
+    uint32_t ino, i, b, k, wrong = 0, had;
+    struct ext2_node *n;
+    struct ext2_tx t;
+    int fresh;
+
+    volume_make(1024, "", 16, 0);
+    debugfs("mkdir dir");
+    ref_sums = 1;
+    ino = v_find("dir");
+    memset(disk + 9000 * 1024, 0xA5, 6000 * 1024); /* what others left */
+    volume_mount();
+    n = node_hold(ino);
+    ext2_node_lock(n);
+    for (i = 2; i < 1500; i += (i < 500 && i % 3 == 0) || (i < 900 && i % 60 == 0) ? 2 : 1) {
+        (void)ext2_tx_begin(em, &t, EXT2_MAP_ROOM + 2, 0);
+        check(ext2_map_alloc(em, n, i, &b, &fresh) == 0 && fresh, "block %u of a directory", i);
+        check(ext2_map_alloc(em, n, i, &k, &fresh) == 0 && !fresh && k == b, "and again");
+        ext2_node_dirty(n);
+        check(ext2_inode_store(em, n) == 0, "the directory's inode");
+        ext2_tx_end(&t);
+        volume_sync();
+        for (k = 0; k < 1024; k++) {
+            wrong += disk[(uint64_t)b * 1024 + k] != 0;
+        }
+    }
+    check(wrong == 0, "%u bytes of a directory's new blocks are another's", wrong);
+    had = n->blocks / 2;
+    check(n->block[1] >> 16 > 0, "a directory's tree of no level");
+    tx_forgets = 0;
+    check(ext2_unmap(em, n, 0, ~0u) == 0, "the release of a directory: %.120s", records);
+    check(n->blocks == 0 && tx_forgets == had, "%u of a directory's %u blocks forgotten",
+          tx_forgets, had);
+    ext2_node_unlock(n);
+    node_drop(n);
+    volume_unmount();
+    ref_sums = 0;
+}
+
+/* ---- bytes ---- */
+
+#define BYTES_MOST 3000000u
+
+/** Reserve the blocks without one among the `count` from block `index` on, as a
+ * `fallocate` that keeps the size does. */
+static void bytes_reserve(struct ext2_node *n, uint32_t index, uint32_t count)
+{
+    ext2_node_lock(n);
+    while (count > 0) {
+        struct ext2_run run;
+        struct ext2_tx t;
+        int rc;
+
+        (void)ext2_tx_begin(em, &t, EXT2_MAP_ROOM + 2, 0);
+        rc = ext2_map(em, n, index, count, EXT2_MAP_RESERVE, &run);
+        rc = rc == 0 ? ext2_inode_store(em, n) : rc;
+        ext2_tx_end(&t);
+        if (rc != 0) {
+            check(0, "a reserve at block %u: %d: %.120s", index, rc, records);
+            break;
+        }
+        index += run.count;
+        count -= run.count;
+    }
+    ext2_node_unlock(n);
+}
+
+/** Write, reserve, cut and read by chance, `steps` times, the file `n`, whose
+ * bytes are `plain`. Its size at the end. */
+static uint32_t bytes_change(struct ext2_node *n, uint8_t *plain, uint32_t steps)
+{
+    static uint8_t some[90000];
+    uint32_t size = 0, step, i, bs = v_block();
+
+    for (step = 0; step < steps && fails == 0; step++) {
+        uint32_t at = chance(BYTES_MOST - sizeof(some)), len = 1 + chance(chance(4) ? 3000 : 90000);
+        uint32_t what = chance(100);
+        int32_t did;
+
+        at = chance(4) ? at : at / bs * bs;
+        if (what < 50) {
+            for (i = 0; i < len; i++) {
+                some[i] = (uint8_t)(1 + (step + i) % 255);
+            }
+            did = ext2_write(&mnt, n, some, len, at);
+            check(did == (int32_t)len, "step %u: a write of %u at %u: %d: %.120s", step, len, at,
+                  did, records);
+            memcpy(plain + at, some, len);
+            size = size > at + len ? size : at + len;
+        } else if (what < 65) {
+            bytes_reserve(n, at / bs, 1 + len / bs);
+        } else if (what < 70) {
+            i = chance(2) ? chance(size + 1) : size - (size < 5000 ? 0 : chance(5000));
+            check(ext2_truncate(&mnt, n, i, 1) == 0, "step %u: a cut to %u", step, i);
+            memset(plain + i, 0, BYTES_MOST - i);
+            size = i;
+        } else {
+            uint32_t want = at >= size ? 0 : size - at < len ? size - at : len;
+
+            did = ext2_read(&mnt, n, some, len, at);
+            check(did == (int32_t)want && memcmp(some, plain + at, want) == 0,
+                  "step %u: a read of %u at %u: %d for %u", step, len, at, did, want);
+        }
+    }
+    return size;
+}
+
+/** The bytes of a file with a tree through the driver's own calls, with blocks
+ * reserved ahead of the writes and behind the size, by a plain copy; and as
+ * debugfs reads the file. */
+static void bytes_rows(void)
+{
+    static uint8_t plain[BYTES_MOST];
+    char request[300], path[256];
+    uint32_t b, size;
+
+    for (b = 0; b < 3; b++) {
+        struct ext2_node *n = file_begin(1024u << b, "", 32);
+        void *f;
+
+        memset(plain, 0, sizeof(plain));
+        ext2_node_unlock(n);
+        check(ext2_truncate(&mnt, n, 0, 1) == 0, "the cut to nothing");
+        size = bytes_change(n, plain, 2500);
+        check(n->size == size, "%lu bytes for %u", (unsigned long)n->size, size);
+        if (fails) {
+            return;
+        }
+        ext2_node_lock(n);
+        file_end(n, "bytes");
+
+        snprintf(path, sizeof(path), "%s", fix_path("dumped"));
+        snprintf(request, sizeof(request), "dump file %s", path);
+        debugfs(request);
+        f = fopen(path, "rb");
+        if (!f) {
+            stop(path, "not dumped");
+        }
+        used_now = memory(realloc(used_now, BYTES_MOST + 1));
+        check(fread(used_now, 1, BYTES_MOST + 1, f) == size && memcmp(used_now, plain, size) == 0,
+              "%u bytes a block: debugfs reads other bytes", 1024u << b);
+        fclose(f);
+    }
+}
+
 int main(int argc, char **argv)
 {
     static const struct {
         const char *name;
         void (*rows)(void);
-    } groups[] = {{"read", read_rows}, {"checks", checks_rows}, {"kinds", kinds_rows}};
+    } groups[] = {{"read", read_rows},           {"checks", checks_rows},
+                  {"kinds", kinds_rows},         {"random", random_rows},
+                  {"joins", joins_rows},         {"deep", deep_rows},
+                  {"failures", failures_rows},   {"stops", stops_rows},
+                  {"directory", directory_rows}, {"bytes", bytes_rows}};
     char flag[32];
     unsigned i;
 
