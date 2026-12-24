@@ -16,6 +16,7 @@
 #include "../lib/kstring.h"
 #include "../mm/kheap.h"
 #include "../network/driver/netdev.h"
+#include "../network/net.h"
 #include "../network/wireless/wiphy.h"
 #include "../proc/process.h"
 #include "../proc/sched.h"
@@ -404,6 +405,36 @@ static int rtc_numbers(uint32_t *major, uint32_t *minor)
     return devfs_numbers("/dev/rtc0", major, minor);
 }
 
+/** Copy the name of the interface of index `index` and whether it is a
+ * radio's, in one bracket: 1, or 0 when there is none. */
+static int fixed_net(int index, char name[NETDEV_NAME_SIZE], int *wlan)
+{
+    uint32_t flags = net_enter();
+    const struct netdev *nd = netdev_by_index(index);
+
+    if (nd) {
+        k_memcpy(name, nd->name, NETDEV_NAME_SIZE);
+        *wlan = wlan_netdev_is(nd);
+    }
+    net_unlock(flags);
+    return nd != NULL;
+}
+
+/** The indexes of the interfaces of every network namespace to `out`, in one
+ * bracket: their number. */
+static int fixed_nets(int out[NETDEV_SLOTS])
+{
+    uint32_t flags = net_enter();
+    const struct netdev *nd;
+    int n;
+
+    for (n = 0; n < NETDEV_SLOTS && (nd = netdev_at(n)) != NULL; n++) {
+        out[n] = nd->index;
+    }
+    net_unlock(flags);
+    return n;
+}
+
 /**
  * Whether the fixed device `key` of `node` of `kind` is there now: 1 with
  * what makes it the same device in `id` of FIXED_ID_MAX bytes and a disk's
@@ -412,20 +443,20 @@ static int rtc_numbers(uint32_t *major, uint32_t *minor)
 static int fixed_now(int kind, int node, int key, char *id, uint64_t *sectors)
 {
     struct devfs_disk_row row;
-    const struct netdev *nd;
+    char room[NETDEV_NAME_SIZE];
     const char *name;
     struct emit e;
     uint32_t major, minor;
+    int wlan;
 
     emit_init(&e, id, FIXED_ID_MAX - 1);
     *sectors = 0;
     switch (kind) {
     case FIXED_NET:
-        nd = netdev_by_index(key);
-        if (!nd) {
+        if (!fixed_net(key, room, &wlan)) {
             return 0;
         }
-        emit_str(&e, nd->name);
+        emit_str(&e, room);
         break;
     case FIXED_BLOCK:
         if (devfs_disk_row(key, &row) != 1 || (row.whole == key) != (node == SYSFS_BLOCK_DISK)) {
@@ -495,17 +526,18 @@ static uint32_t fixed_own_vars(int kind, char *buf, uint32_t cap)
 static void fixed_vars(struct fixed_dev *f)
 {
     struct devfs_disk_row row;
-    const struct netdev *nd;
+    char name[NETDEV_NAME_SIZE];
     struct emit e;
     int32_t n;
+    int wlan;
 
     emit_init(&e, f->vars, FIXED_VARS_MAX);
-    if (f->kind == FIXED_NET && (nd = netdev_by_index(f->key)) != NULL) {
-        if (wlan_netdev_is(nd)) {
+    if (f->kind == FIXED_NET && fixed_net(f->key, name, &wlan)) {
+        if (wlan) {
             emit_str(&e, "DEVTYPE=wlan\n");
         }
         emit_str(&e, "INTERFACE=");
-        emit_str(&e, nd->name);
+        emit_str(&e, name);
         emit_str(&e, "\nIFINDEX=");
         emit_u32(&e, (uint32_t)f->key);
         emit_str(&e, "\n");
@@ -760,10 +792,10 @@ static void fixed_offer(int kind, int node, int key)
 static void fixed_sync(void)
 {
     struct devfs_disk_row row;
-    const struct netdev *nd;
+    int nets[NETDEV_SLOTS];
     char id[FIXED_ID_MAX];
     uint64_t sectors;
-    int i, rc;
+    int i, n, rc;
 
     for (i = fixed_count - 1; i >= 0; i--) {
         struct fixed_dev *f = &fixed[i];
@@ -781,8 +813,9 @@ static void fixed_sync(void)
         }
     }
     fixed_offer(FIXED_RTC, SYSFS_RTC0, 0);
-    for (i = 0; (nd = netdev_at(i)) != NULL; i++) {
-        fixed_offer(FIXED_NET, SYSFS_NET_IF, nd->index);
+    n = fixed_nets(nets);
+    for (i = 0; i < n; i++) {
+        fixed_offer(FIXED_NET, SYSFS_NET_IF, nets[i]);
     }
     for (i = 0; (rc = devfs_disk_row(i, &row)) >= 0; i++) {
         if (rc == 1) {

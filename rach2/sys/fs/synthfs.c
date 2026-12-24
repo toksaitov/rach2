@@ -427,7 +427,7 @@ static const struct {
 #define SYNTH_SYS_TABLE ((int)(sizeof(sysents) / sizeof(sysents[0])))
 
 /* net/ipv6/conf's directories, `all`, `default` and one for each slot of
- * an interface, named as `sysfs_net_slot_name` names it, and the files of
+ * an interface, named as `sysfs_net_slot` names it, and the files of
  * each, in the order of SYNTH_IPV6_*. Each directory is an entry after the
  * table's, followed by an entry for each of its files. */
 static const char *const ipv6_dirs[2] = {"all", "default"};
@@ -494,13 +494,15 @@ const struct sysctl_def *synth_sys_def(int entry)
  * `parent`, or -1. */
 static int sys_child(int parent, const char *name, int len)
 {
+    char room[NETDEV_NAME_SIZE];
     struct comp c;
     int i;
 
     c.s = name;
     c.len = len;
     for (i = 1; i < synth_sys_count(); i++) {
-        if (synth_sys_parent(i) == parent && synth_sys_name(i) && comp_eq(c, synth_sys_name(i))) {
+        if (synth_sys_parent(i) == parent && synth_sys_name(i, room) &&
+            comp_eq(c, synth_sys_name(i, room))) {
             return i;
         }
     }
@@ -558,27 +560,35 @@ int sysctl_register(const struct sysctl_def *def)
 
 /** Whether `at`, an entry counted from the first of a tree of directories
  * of `keys` files each, falls among its `SYNTH_IPV6_DIRS` directories:
- * 1 with the directory's name in `*dir` and the file's index in `*key`,
+ * 1 with the directory's number in `*dir` and the file's index in `*key`,
  * -1 for the directory itself, or 0. */
-static int conf_tree(int at, int keys, const char **dir, int *key)
+static int conf_tree(int at, int keys, int *dir, int *key)
 {
-    int d;
-
     if (at < 0 || at >= SYNTH_IPV6_DIRS * (1 + keys)) {
         return 0;
     }
-    d = at / (1 + keys);
-    *dir = d < 2 ? ipv6_dirs[d] : sysfs_net_slot_name(d - 1);
+    *dir = at / (1 + keys);
     *key = at % (1 + keys) - 1;
     return 1;
 }
 
-int synth_sys_ipv6(int entry, const char **dir, int *key)
+/** The name of the directory `dir` of net/ipv6/conf or net/ipv4/conf, as
+ * `synth_sys_name` gives it. */
+static const char *conf_dir_name(int dir, char room[NETDEV_NAME_SIZE])
+{
+    if (dir <= SYNTH_CONF_DEFAULT) {
+        return ipv6_dirs[dir];
+    }
+    (void)sysfs_net_slot(dir - SYNTH_CONF_DEFAULT, room);
+    return room;
+}
+
+int synth_sys_ipv6(int entry, int *dir, int *key)
 {
     return conf_tree(entry - SYNTH_SYS_TABLE, SYNTH_IPV6_KEYS, dir, key);
 }
 
-int synth_sys_ipv4(int entry, const char **dir, int *key)
+int synth_sys_ipv4(int entry, int *dir, int *key)
 {
     return conf_tree(entry - SYNTH_IPV4_FIRST, SYNTH_IPV4_KEYS, dir, key);
 }
@@ -667,8 +677,7 @@ int synth_sys_writable(int entry)
 
 unsigned synth_sys_mode(int entry)
 {
-    const char *dir;
-    int key;
+    int dir, key;
 
     if (synth_sys_ipv6(entry, &dir, &key) && key == SYNTH_IPV6_STABLE_SECRET) {
         return 0600;
@@ -731,16 +740,15 @@ int synth_net_file(int n)
     return n >= 0 && n < SYNTH_NET_FILES ? netfiles[n].origin : 0;
 }
 
-const char *synth_sys_name(int entry)
+const char *synth_sys_name(int entry, char room[NETDEV_NAME_SIZE])
 {
-    const char *dir;
-    int key;
+    int dir, key;
 
     if (synth_sys_ipv6(entry, &dir, &key)) {
-        return key < 0 ? dir : ipv6_files[key];
+        return key < 0 ? conf_dir_name(dir, room) : ipv6_files[key];
     }
     if (synth_sys_ipv4(entry, &dir, &key)) {
-        return key < 0 ? dir : ipv4_files[key];
+        return key < 0 ? conf_dir_name(dir, room) : ipv4_files[key];
     }
     if (sysreg_of(entry) >= 0) {
         return sysregs[sysreg_of(entry)].name;
@@ -765,9 +773,10 @@ static int sys_parent_any(int entry)
 
 int synth_sys_parent(int entry)
 {
+    char room[NETDEV_NAME_SIZE];
     int up, key;
 
-    if (conf_place(entry, &up, &key) && key < 0 && synth_sys_name(entry)[0] == '\0') {
+    if (conf_place(entry, &up, &key) && key < 0 && synth_sys_name(entry, room)[0] == '\0') {
         return -1;
     }
     return sys_parent_any(entry);
@@ -805,6 +814,8 @@ const char *synth_sys_text(int entry)
  * index past the table, as `synth_put` appends. */
 static void synth_put_sys(char *out, int cap, int *pos, int entry)
 {
+    char room[NETDEV_NAME_SIZE];
+
     if (entry < 0 || entry >= synth_sys_count()) {
         synth_put(out, cap, pos, "/proc/sys");
         return;
@@ -815,7 +826,7 @@ static void synth_put_sys(char *out, int cap, int *pos, int entry)
         synth_put_sys(out, cap, pos, synth_sys_parent(entry));
     }
     synth_put(out, cap, pos, "/");
-    synth_put(out, cap, pos, synth_sys_name(entry));
+    synth_put(out, cap, pos, synth_sys_name(entry, room));
 }
 
 /** The path of a directory of /proc whose entries are fixed, /proc/acpi,
@@ -1129,6 +1140,7 @@ static int synth_classify_pid(const struct comp *c, int n, struct vpath *vp, int
 /** Classify the components `c` of `n` below /proc/sys by the table. */
 static int synth_classify_sys(const struct comp *c, int n, struct vpath *vp)
 {
+    char room[NETDEV_NAME_SIZE];
     int at = 0, i, k;
 
     for (k = 0; k < n; k++) {
@@ -1137,7 +1149,7 @@ static int synth_classify_sys(const struct comp *c, int n, struct vpath *vp)
             return vp->kind;
         }
         for (i = 1; i < synth_sys_count() &&
-                    !(sys_parent_any(i) == at && comp_eq(c[k], synth_sys_name(i)));
+                    !(sys_parent_any(i) == at && comp_eq(c[k], synth_sys_name(i, room)));
              i++) {
         }
         if (i == synth_sys_count()) {
@@ -1897,12 +1909,13 @@ static int synth_classify_phy(const struct comp *c, int n, int phy, struct vpath
  * The node at `c` of `n` components below /sys/class/net: an interface's
  * directory by its name, an attribute file or its statistics directory and
  * theirs, or its `device`, the link to its card, and that card's uevent
- * and config through the link.
+ * and config through the link. What is below the name is found by the index the
+ * name gave, which no later interface has.
  */
 static int synth_classify_sys_net(const struct comp *c, int n, struct vpath *vp)
 {
     int index = sysfs_net_index(c[0].s, c[0].len);
-    int node = SYSFS_NET_IF, at = 1;
+    int node = SYSFS_NET_IF, at = 1, phy;
 
     vp->kind = VNODE_ENOENT;
     if (index < 0) {
@@ -1911,8 +1924,7 @@ static int synth_classify_sys_net(const struct comp *c, int n, struct vpath *vp)
     vp->sysent = SYSFS_NET_IF;
     vp->syskey = index;
     if (n >= 2 && (comp_eq(c[1], "phy80211") || comp_eq(c[1], "device")) &&
-        sysfs_net_wiphy(index) >= 0) {
-        int phy = sysfs_net_wiphy(index);
+        (phy = sysfs_net_wiphy(index)) >= 0) {
         if (comp_eq(c[1], "device"))
             return synth_classify_phy(c + 1, n - 1, phy, vp);
         synth_classify_phy(c + 2, n - 2, phy, vp);
@@ -2187,10 +2199,7 @@ static int synth_classify_sys_class(const struct comp *c, int n, struct vpath *v
     } else if (comp_eq(c[0], "net") && n == 1) {
         vp->sysent = SYSFS_CLASS_NET;
     } else if (comp_eq(c[0], "net")) {
-        bkl_enter(); /* the name and what is below it are of one interface */
-        synth_classify_sys_net(c + 1, n - 1, vp);
-        bkl_exit();
-        return vp->kind;
+        return synth_classify_sys_net(c + 1, n - 1, vp);
     } else if (comp_eq(c[0], "ieee80211") && n == 1) {
         vp->sysent = SYSFS_CLASS_IEEE80211;
     } else if (comp_eq(c[0], "ieee80211") && phy_number(c[1]) >= 0) {

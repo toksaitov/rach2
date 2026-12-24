@@ -64,7 +64,7 @@ A write runs under the file's two locks and so brings in no page of the caller's
 
 `tmpfs_open` answers `ENXIO` for a device node, since `open(2)` opens the `/dev` device with the node's number before it calls the type. `tmpfs_dir_entry` gives the VFS the directory and the name of a directory, for the report of its open to inotify, from the tree itself. `fsync`, `sync` and the first half of an unmount do nothing and succeed; the unmount then frees the tree in a loop over the parent links (`free_tree`), not by recursion, since a tree may be as deep as a path is long and the kernel stack is 16 KiB. A mount of a tmpfs and its unmount run without the big lock, which they take only to size the table of names, at the first mount (`names_init`).
 
-The big lock is still taken around these files by calls that take it for every file: `preadv`, `pwritev` and `sendfile`, `msync`, the calls of extended attributes, `chdir` and `chroot`, `inotify_add_watch`, a `mknod` of a device, `linkat` with `AT_SYMLINK_FOLLOW`, a walk through a link of `/proc/PID/fd`, the calls of System V shared memory, and an open with `O_DIRECT`.
+The big lock is still taken around these files by calls that take it for every file: `preadv`, `pwritev` and `copy_file_range`, `msync`, the calls of extended attributes, `chdir` and `chroot`, `inotify_add_watch`, a `mknod` of a device, `linkat` with `AT_SYMLINK_FOLLOW`, a walk through a link of `/proc/PID/fd`, the calls of System V shared memory, and an open with `O_DIRECT`.
 
 ### The kernel's two mounts
 

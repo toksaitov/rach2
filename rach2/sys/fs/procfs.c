@@ -375,7 +375,8 @@ struct procfs_file {
 /* The operations of a file of /proc or /sys whose read, poll and close run
  * without the big lock: the read makes its text under the record's lock and
  * takes the big lock itself for a text that needs it (`procfs_text_big`), and
- * the poll reads words. The write runs with it. */
+ * the poll reads words. The write runs with it, but for the files of /proc/sys,
+ * whose write takes it itself (`procfs_sysctl_write`). */
 #define PROC_READS_FREE (FILE_OPS_READS_UNLOCKED | FILE_OPS_POLL_UNLOCKED | FILE_OPS_ENDS_UNLOCKED)
 
 /** A record for an open file of /proc or /sys, zeroed but for its lock, or
@@ -4909,7 +4910,7 @@ static int procfs_gen_partitions(struct procfs_text *t)
 
 /**
  * Render /proc/net/dev: the two header lines and one line for each interface
- * the caller sees (`netdev_seen_count`), in the order and with the sixteen
+ * the caller sees (`netdev_seen_hold`), in the order and with the sixteen
  * counters Linux prints, since `ifconfig` and the programs like it parse
  * this file by counting fields.
  *
@@ -4930,24 +4931,24 @@ static int procfs_gen_partitions(struct procfs_text *t)
  */
 static int procfs_gen_netdev(struct procfs_text *t)
 {
-    int i;
+    struct netdev *all[NETDEV_SLOTS];
+    char name[NETDEV_NAME_SIZE];
+    int i, count;
 
     ap_str(t, "Inter-|   Receive                                                |"
               "  Transmit\n"
               " face |bytes    packets errs drop fifo frame compressed multicast|"
               "bytes    packets errs drop fifo colls carrier compressed\n");
-    for (i = 0; i < netdev_seen_count(); i++) {
-        const struct netdev *nd = netdev_seen_at(i);
-        struct netdev_counters card = {0, 0, 0, 0, 0, 0, 0};
+    count = netdev_seen_hold(all);
+    for (i = 0; i < count; i++) {
+        struct netdev_counters card;
         struct netdev_stats n;
         uint64_t v[7]; /* the interface's counts, as netdev.h orders them */
 
-        if (nd->ops->counters && !nd->ops->counters(nd->dev, &card)) {
-            card.rx_missed = card.rx_frame = card.rx_multicast = 0;
-            card.tx_errors = card.tx_fifo = card.tx_collisions = 0;
-            card.tx_carrier = 0;
-        }
-        netdev_stats_read(nd, &n);
+        netdev_counters(all[i], &card);
+        netdev_stats_read(all[i], &n);
+        netdev_name_copy(all[i], name);
+        netdev_put(all[i]);
         v[0] = n.rx_packets;
         v[1] = n.rx_bytes;
         v[2] = n.rx_errors;
@@ -4956,7 +4957,7 @@ static int procfs_gen_netdev(struct procfs_text *t)
         v[5] = n.tx_bytes;
         v[6] = n.tx_dropped;
         ap_str(t, "  ");
-        ap_str(t, nd->name);
+        ap_str(t, name);
         ap_str(t, ": ");
         ap_u64(t, v[1]);
         ap_ch(t, ' ');
@@ -7232,11 +7233,11 @@ static void ap_ip_dotted(struct procfs_text *t, uint32_t ip)
 }
 
 /** Copy the name of the reader's interface of index `index` into `name`, or
- * "" for none, under `net_lock`, which a rename and the end of an interface
- * take. */
+ * "" for none, inside a bracket, which a rename and the end of an interface
+ * wait for. */
 static void net_name_of(int index, char name[NETDEV_NAME_SIZE])
 {
-    uint32_t flags = net_lock();
+    uint32_t flags = net_enter();
     const struct netdev *nd = netdev_seen_by_index(index);
 
     name[0] = '\0';
@@ -7249,7 +7250,7 @@ static void net_name_of(int index, char name[NETDEV_NAME_SIZE])
 /** The index of the reader's interface `n`, from 0, or 0 past the last. */
 static int net_index_at(int n)
 {
-    uint32_t flags = net_lock();
+    uint32_t flags = net_enter();
     const struct netdev *nd = netdev_seen_at(n);
     int index = nd ? nd->index : 0;
 
@@ -7305,24 +7306,10 @@ static int procfs_gen_netroute(struct procfs_text *t)
     return t->len;
 }
 
-/** Whether the ARP row's interface name `iface` is that of an interface of
- * the caller's network namespace. */
-static int arp_seen(const char *iface)
-{
-    int i;
-
-    for (i = 0; i < netdev_seen_count(); i++) {
-        if (netdev_seen_at(i)->name == iface) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
 /**
- * Render /proc/net/arp: what the cache holds, one line each, in Linux's
- * columns, the address padded to 16 characters and the hardware address in
- * lowercase.
+ * Render /proc/net/arp: what the cache holds for the interfaces of the
+ * caller's network namespace, one line each, in Linux's columns, the address
+ * padded to 16 characters and the hardware address in lowercase.
  *
  * The hardware type is 1, Ethernet, and the flag is 2, which is what `arp`
  * prints as a complete entry, or 6 for one set by hand as permanent; an
@@ -7332,13 +7319,13 @@ static int arp_seen(const char *iface)
 static int procfs_gen_netarp(struct procfs_text *t)
 {
     static const char digits[] = "0123456789abcdef";
-    static struct arp_row rows[ARP_CACHE_SIZE];
+    struct arp_row rows[ARP_CACHE_SIZE];
     int n, i, b, start;
 
     ap_str(t, PROCFS_NETARP_HEADER);
     n = arp_snapshot(rows, ARP_CACHE_SIZE);
     for (i = 0; i < n; i++) {
-        if (!arp_seen(rows[i].iface)) {
+        if (rows[i].ifindex == 0 || rows[i].ns != net_ns_here()) {
             continue;
         }
         start = t->len;
@@ -7736,7 +7723,7 @@ static void ap_stat(struct procfs_text *t, uint32_t v, const char *sep)
  */
 static int procfs_gen_netstat(struct procfs_text *t, int origin)
 {
-    static struct arp_row rows[ARP_CACHE_SIZE];
+    struct arp_row rows[ARP_CACHE_SIZE];
     struct net_counts sum;
     struct netdev_rt r;
     int n;
@@ -7972,12 +7959,12 @@ static void ap_ifname8(struct procfs_text *t, const char *name)
 }
 
 /** Copy the address `k` of the reader's interface `n`, both from 0, into `*a`
- * with the interface's index and name, all in one hold of `net_lock`: 1, or 0
- * past the interface's last address, or -1 past the last interface. */
+ * with the interface's index and name, all in one bracket: 1, or 0 past the
+ * interface's last address, or -1 past the last interface. */
 static int net_addr6_at(int n, int k, struct netdev_addr6 *a, int *index,
                         char name[NETDEV_NAME_SIZE])
 {
-    uint32_t flags = net_lock();
+    uint32_t flags = net_enter();
     const struct netdev *nd = netdev_seen_at(n);
     int found = !nd ? -1 : k < nd->naddr6;
 
@@ -8120,18 +8107,33 @@ static int procfs_gen_softnet(struct procfs_text *t)
     return t->nomem ? -1 : t->len;
 }
 
+/** Copy the name and the counts of the caller's radio `n`, from 0, in one
+ * section of RCU, which the radio's end waits for: 1, or 0 past the last. */
+static int net_radio_at(unsigned n, char name[NETDEV_NAME_SIZE], struct wlan_counters *c)
+{
+    struct wlan *wlan;
+
+    rcu_read_lock();
+    wlan = net_ns_seen() ? wlan_at(n) : 0;
+    if (wlan) {
+        netdev_name_copy(&wlan->netdev, name);
+        wlan_get_counters(wlan, c);
+    }
+    rcu_read_unlock();
+    return wlan != 0;
+}
+
 /** Render Linux's wireless statistics, with signed dBm signal and noise. */
 static int procfs_gen_wireless(struct procfs_text *t)
 {
+    char name[NETDEV_NAME_SIZE];
+    struct wlan_counters c;
     unsigned i;
-    struct wlan *wlan;
 
     ap_str(t, "Inter-| sta-|   Quality        |   Discarded packets               | Missed | WE\n"
               " face | tus | link level noise |  nwid  crypt   frag  retry   misc | beacon | 22\n");
-    for (i = 0; net_ns_seen() && (wlan = wlan_at(i)) != 0; ++i) {
-        struct wlan_counters c;
-        wlan_get_counters(wlan, &c);
-        ap_str(t, wlan->netdev.name);
+    for (i = 0; net_radio_at(i, name, &c); ++i) {
+        ap_str(t, name);
         ap_str(t, ": 0000 ");
         ap_u32(t, c.quality);
         ap_str(t, ". ");
@@ -8455,20 +8457,6 @@ int sysfs_device_key(int node, int n)
     return found;
 }
 
-/** The interface whose index is `index`, or NULL. The caller holds the big
- * lock, under which the interface stays. */
-static struct netdev *sysfs_netdev(int index)
-{
-    int i;
-
-    for (i = 0; i < netdev_seen_count(); i++) {
-        if (netdev_seen_at(i) && netdev_seen_at(i)->index == index) {
-            return netdev_seen_at(i);
-        }
-    }
-    return NULL;
-}
-
 int sysfs_block_find(const char *name, int len, int disk)
 {
     struct devfs_disk_row row;
@@ -8681,64 +8669,61 @@ static int procfs_gen_blockattr(struct procfs_text *t, int node, int key, int at
 
 int sysfs_net_index(const char *name, int len)
 {
+    uint32_t flags = net_enter();
+    const struct netdev *nd;
     int i, k, index = -1;
 
-    bkl_enter();
-    for (i = 0; i < netdev_seen_count() && index < 0; i++) {
-        const struct netdev *nd = netdev_seen_at(i);
-
-        for (k = 0; nd && k < len && k < (int)sizeof(nd->name) && nd->name[k] == name[k]; k++) {
+    for (i = 0; index < 0 && (nd = netdev_seen_at(i)) != NULL; i++) {
+        for (k = 0; k < len && k < NETDEV_NAME_SIZE && nd->name[k] == name[k]; k++) {
         }
-        if (nd && k == len && (k == (int)sizeof(nd->name) || nd->name[k] == '\0')) {
+        if (k == len && (k == NETDEV_NAME_SIZE || nd->name[k] == '\0')) {
             index = nd->index;
         }
     }
-    bkl_exit();
+    net_unlock(flags);
     return index;
 }
 
 void sysfs_net_name(int index, char *out, int cap)
 {
-    const struct netdev *nd;
+    char name[NETDEV_NAME_SIZE];
     int k;
 
-    bkl_enter();
-    nd = sysfs_netdev(index);
-    for (k = 0; nd && k < cap - 1 && k < (int)sizeof(nd->name) && nd->name[k] != '\0'; k++) {
-        out[k] = nd->name[k];
+    net_name_of(index, name);
+    for (k = 0; k < cap - 1 && k < NETDEV_NAME_SIZE && name[k] != '\0'; k++) {
+        out[k] = name[k];
     }
-    bkl_exit();
     if (cap > 0) {
         out[k] = '\0';
     }
 }
 
-const char *sysfs_net_slot_name(int slot)
+int sysfs_net_slot(int slot, char *name)
 {
-    const char *name = NULL;
-    int i;
+    uint32_t flags = net_enter();
+    const struct netdev *nd;
+    int i, index;
 
-    bkl_enter();
-    for (i = 0; i < netdev_seen_count() && !name; i++) {
-        const struct netdev *nd = netdev_seen_at(i);
-
-        if (nd && netdev_slot(nd) == slot) {
-            name = nd->name;
+    for (i = 0; (nd = netdev_seen_at(i)) != NULL && netdev_slot(nd) != slot; i++) {
+    }
+    index = nd ? nd->index : -1;
+    if (name) {
+        name[0] = '\0';
+        if (nd) {
+            k_memcpy(name, nd->name, NETDEV_NAME_SIZE);
         }
     }
-    bkl_exit();
-    return name ? name : "";
+    net_unlock(flags);
+    return index;
 }
 
 int sysfs_net_pci_key(int index)
 {
-    const struct netdev *nd;
-    int key;
+    uint32_t flags = net_enter();
+    const struct netdev *nd = netdev_seen_by_index(index);
+    int key = nd ? nd->pci_key : -1;
 
-    bkl_enter();
-    nd = sysfs_netdev(index);
-    key = nd ? nd->pci_key : -1;
-    bkl_exit();
+    net_unlock(flags);
     return key;
 }
 
@@ -8746,14 +8731,15 @@ int sysfs_net_pci_key(int index)
 int sysfs_net_wiphy(int index)
 {
     const struct wlan *wlan;
+    uint32_t flags;
     int radio;
 
-    bkl_enter();
     rcu_read_lock();
-    wlan = wlan_from_netdev(sysfs_netdev(index));
+    flags = net_enter();
+    wlan = wlan_from_netdev(netdev_seen_by_index(index));
+    net_unlock(flags);
     radio = wlan ? (int)wlan->radio->index : -1;
     rcu_read_unlock();
-    bkl_exit();
     return radio;
 }
 
@@ -8788,11 +8774,10 @@ static int sysfs_block_exists(int node, int key)
 /** Whether the interface of index `index` is there. */
 static int sysfs_net_exists(int index)
 {
-    int there;
+    uint32_t flags = net_enter();
+    int there = netdev_seen_by_index(index) != NULL;
 
-    bkl_enter();
-    there = sysfs_netdev(index) != NULL;
-    bkl_exit();
+    net_unlock(flags);
     return there;
 }
 
@@ -9409,26 +9394,155 @@ static void ap_mac(struct procfs_text *t, const uint8_t *mac)
     }
 }
 
-/** Append the station address `mac` of `nd`, or nothing for an interface
- * whose address has no bytes, as Linux's sysfs_format_mac of `addr_len`. */
-static void ap_lladdr(struct procfs_text *t, const struct netdev *nd, const uint8_t *mac)
+/* What the files of /sys/class/net/IF say of an interface, copied in one
+ * bracket (`netattr_copy`): the fields of `struct netdev` of the same names,
+ * with its type and the length of its address. */
+struct netattr {
+    char name[NETDEV_NAME_SIZE];
+    uint8_t mac[6];
+    int index;
+    int type;
+    int addr_len;
+    int loopback;
+    int l3;
+    int wlan;
+    int up;
+    int running;
+    uint32_t mtu;
+    /* Whether the driver can say what the link is, and what it said. */
+    int known;
+    struct netdev_link link;
+};
+
+/** Fill `*a` for the interface `nd`, which the caller holds. */
+static void netattr_copy(struct netdev *nd, struct netattr *a)
 {
-    if (NETDEV_ADDR_LEN(nd)) {
+    uint32_t flags;
+
+    a->known = netdev_link(nd, &a->link);
+    flags = net_enter();
+    k_memcpy(a->name, nd->name, NETDEV_NAME_SIZE);
+    k_memcpy(a->mac, nd->mac, sizeof(a->mac));
+    a->index = nd->index;
+    a->type = NETDEV_TYPE(nd);
+    a->addr_len = NETDEV_ADDR_LEN(nd);
+    a->loopback = nd->loopback;
+    a->l3 = nd->l3;
+    a->wlan = wlan_netdev_is(nd);
+    a->up = nd->up;
+    a->running = netdev_running(nd);
+    a->mtu = nd->mtu;
+    net_unlock(flags);
+}
+
+/** Append the station address `mac` of `a`, or nothing for an interface
+ * whose address has no bytes, as Linux's sysfs_format_mac of `addr_len`. */
+static void ap_lladdr(struct procfs_text *t, const struct netattr *a, const uint8_t *mac)
+{
+    if (a->addr_len) {
         ap_mac(t, mac);
     }
 }
 
-/** The text of /sys/class/net/IF/flags for `nd`: Linux's `dev->flags` in
+/** The text of /sys/class/net/IF/flags for `a`: Linux's `dev->flags` in
  * hex, those of its kind (`NETIF_KIND_FLAGS`) and IFF_UP. */
-static const char *netattr_flags(const struct netdev *nd)
+static const char *netattr_flags(const struct netattr *a)
 {
-    if (nd->loopback) {
+    if (a->loopback) {
         return "0x9";
     }
-    if (nd->l3) {
-        return nd->up ? "0x1091" : "0x1090";
+    if (a->l3) {
+        return a->up ? "0x1091" : "0x1090";
     }
-    return nd->up ? "0x1003" : "0x1002";
+    return a->up ? "0x1003" : "0x1002";
+}
+
+/** Append the file `attr` of /sys/class/net/IF/statistics for the interface
+ * `nd`, which the caller holds. */
+static void ap_netstat(struct procfs_text *t, const struct netdev *nd, int attr)
+{
+    struct netdev_counters c;
+    struct netdev_stats n;
+    uint64_t v[10];
+
+    netdev_counters(nd, &c);
+    netdev_stats_read(nd, &n);
+    v[0] = c.tx_collisions;
+    v[1] = c.rx_multicast;
+    v[2] = n.rx_bytes;
+    v[3] = n.rx_dropped;
+    v[4] = n.rx_errors;
+    v[5] = n.rx_packets;
+    v[6] = n.tx_bytes;
+    v[7] = n.tx_dropped;
+    v[8] = c.tx_errors;
+    v[9] = n.tx_packets;
+    ap_u64(t, v[attr]);
+}
+
+/** Append the file `attr` of /sys/class/net/IF for the interface `a`. */
+static void ap_netattr(struct procfs_text *t, const struct netattr *a, int attr)
+{
+    static const uint8_t broadcast[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+    const struct netdev_link *link = &a->link;
+
+    switch (attr) {
+    case 0:
+        ap_lladdr(t, a, a->mac);
+        break;
+    case 1:
+        ap_u32(t, (uint32_t)a->addr_len);
+        break;
+    case 2:
+        ap_lladdr(t, a, a->loopback ? a->mac : broadcast);
+        break;
+    case 3:
+        ap_str(t, a->up && a->running ? "1" : "0");
+        break;
+    case 4:
+        ap_str(t, "0x0");
+        break;
+    case 5:
+        ap_str(t, !a->known || !a->up || link->full_duplex < 0 ? "unknown"
+                  : link->full_duplex                          ? "full"
+                                                               : "half");
+        break;
+    case 6:
+        ap_str(t, netattr_flags(a));
+        break;
+    case 7:
+    case 8:
+        ap_u32(t, (uint32_t)a->index);
+        break;
+    case 9:
+        ap_u32(t, a->mtu);
+        break;
+    case 10:
+        ap_str(t, !a->up ? "down" : !a->known ? "unknown" : link->up ? "up" : "down");
+        break;
+    case 11:
+        if (a->known && a->up && link->up && link->mbps != 0) {
+            ap_u32(t, link->mbps);
+        } else {
+            ap_str(t, "-1");
+        }
+        break;
+    case 12:
+        ap_str(t, "1000");
+        break;
+    case 13:
+        ap_u32(t, (uint32_t)a->type);
+        break;
+    default:
+        if (a->wlan) {
+            ap_str(t, "DEVTYPE=wlan\n");
+        }
+        ap_str(t, "INTERFACE=");
+        ap_str(t, a->name);
+        ap_str(t, "\nIFINDEX=");
+        ap_u32(t, (uint32_t)a->index);
+        break;
+    }
 }
 
 /**
@@ -9440,99 +9554,23 @@ static const char *netattr_flags(const struct netdev *nd)
  * loopback type, flags and MTU, and a broadcast address of zeros; an
  * interface of IP datagrams (`l3`) has the type none, Linux's tun flags and
  * an address and broadcast of no bytes. -ENOENT for no such interface or
- * attribute.
+ * attribute. The interface is held while its driver is asked.
  */
 static int procfs_gen_netattr(struct procfs_text *t, int node, int index, int attr)
 {
-    static const uint8_t broadcast[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
-    struct netdev *nd = sysfs_netdev(index);
-    struct netdev_counters c;
-    struct netdev_link link;
-    int known;
+    struct netdev *nd = sysfs_attr(node, attr) ? netdev_index_get(index) : NULL;
+    struct netattr a;
 
-    if (!nd || !sysfs_attr(node, attr)) {
+    if (!nd) {
         return -ENOENT;
     }
-    k_memset(&c, 0, sizeof(c));
-    if (nd->ops && nd->ops->counters) {
-        nd->ops->counters(nd->dev, &c);
-    }
-    known = netdev_link(nd, &link);
     if (node == SYSFS_NET_STATS) {
-        struct netdev_stats n;
-        uint64_t v[10];
-
-        netdev_stats_read(nd, &n);
-        v[0] = c.tx_collisions;
-        v[1] = c.rx_multicast;
-        v[2] = n.rx_bytes;
-        v[3] = n.rx_dropped;
-        v[4] = n.rx_errors;
-        v[5] = n.rx_packets;
-        v[6] = n.tx_bytes;
-        v[7] = n.tx_dropped;
-        v[8] = c.tx_errors;
-        v[9] = n.tx_packets;
-        ap_u64(t, v[attr]);
-        ap_ch(t, '\n');
-        return t->len;
-    }
-    switch (attr) {
-    case 0:
-        ap_lladdr(t, nd, nd->mac);
-        break;
-    case 1:
-        ap_u32(t, (uint32_t)NETDEV_ADDR_LEN(nd));
-        break;
-    case 2:
-        ap_lladdr(t, nd, nd->loopback ? nd->mac : broadcast);
-        break;
-    case 3:
-        ap_str(t, nd->up && netdev_running(nd) ? "1" : "0");
-        break;
-    case 4:
-        ap_str(t, "0x0");
-        break;
-    case 5:
-        ap_str(t, !known || !nd->up || link.full_duplex < 0 ? "unknown"
-                  : link.full_duplex                        ? "full"
-                                                            : "half");
-        break;
-    case 6:
-        ap_str(t, netattr_flags(nd));
-        break;
-    case 7:
-    case 8:
-        ap_u32(t, (uint32_t)nd->index);
-        break;
-    case 9:
-        ap_u32(t, nd->mtu);
-        break;
-    case 10:
-        ap_str(t, !nd->up ? "down" : !known ? "unknown" : link.up ? "up" : "down");
-        break;
-    case 11:
-        if (known && nd->up && link.up && link.mbps != 0) {
-            ap_u32(t, link.mbps);
-        } else {
-            ap_str(t, "-1");
-        }
-        break;
-    case 12:
-        ap_str(t, "1000");
-        break;
-    case 13:
-        ap_u32(t, (uint32_t)NETDEV_TYPE(nd));
-        break;
-    default:
-        if (wlan_netdev_is(nd)) {
-            ap_str(t, "DEVTYPE=wlan\n");
-        }
-        ap_str(t, "INTERFACE=");
-        ap_str(t, nd->name);
-        ap_str(t, "\nIFINDEX=");
-        ap_u32(t, (uint32_t)nd->index);
-        break;
+        ap_netstat(t, nd, attr);
+        netdev_put(nd);
+    } else {
+        netattr_copy(nd, &a);
+        netdev_put(nd);
+        ap_netattr(t, &a, attr);
     }
     ap_ch(t, '\n');
     return t->len;
@@ -9944,18 +9982,17 @@ static int procfs_gen_regattr(struct procfs_text *t, int handle)
 
 /**
  * Whether the text of the /sys file `attr` of the node `node` is made under
- * the big lock: an attribute of a disk or of an interface, whose tables it
- * guards, and the wake alarm of the clock, a word beside a record. One a
- * driver registered takes it itself (`sysfs_node_show`), and a USB device's
- * uevent for the copy of its row (`sysfs_usb_find`). The others are words and
- * constants, or have a lock of their own: the PCI functions, the radio
- * switches, the backlights and the clock's registers a spinlock, a radio its
- * section of RCU.
+ * the big lock: an attribute of a disk, whose table it guards, and the wake
+ * alarm of the clock, a word beside a record. One a driver registered takes it
+ * itself (`sysfs_node_show`), and a USB device's uevent for the copy of its row
+ * (`sysfs_usb_find`). The others are words and constants, or have a lock of
+ * their own: the PCI functions, the radio switches, the backlights and the
+ * clock's registers a spinlock, a radio its section of RCU; an interface is
+ * held (`netdev_index_get`).
  */
 static int sysfs_text_big(int node, int attr)
 {
-    return SYSFS_IS_BLOCK(node) || node == SYSFS_NET_IF || node == SYSFS_NET_STATS ||
-           (node == SYSFS_RTC0 && attr == 5);
+    return SYSFS_IS_BLOCK(node) || (node == SYSFS_RTC0 && attr == 5);
 }
 
 /**
@@ -12175,20 +12212,17 @@ static void ap_uuid(struct procfs_text *t, const uint8_t *b)
 }
 
 /** The `which` of nd6.h, or of netconf.h, whose values are the same, for
- * the net/ipv6/conf or net/ipv4/conf directory `dir`, a name
+ * the net/ipv6/conf or net/ipv4/conf directory `dir`, a number
  * `synth_sys_ipv6` or `synth_sys_ipv4` gave: `all`, `default`, or the index
- * of the interface of that name, -ENODEV when there is none. */
-static int sysctl_ipv6_which(const char *dir)
+ * of the interface in that slot, -ENODEV when there is none. */
+static int sysctl_ipv6_which(int dir)
 {
-    int len = (int)k_strlen(dir), index;
+    int index;
 
-    if (len == 3 && dir[0] == 'a') {
-        return ND6_CONF_ALL;
+    if (dir <= SYNTH_CONF_DEFAULT) {
+        return dir == SYNTH_CONF_ALL ? ND6_CONF_ALL : ND6_CONF_DEFAULT;
     }
-    if (len == 7 && dir[0] == 'd') {
-        return ND6_CONF_DEFAULT;
-    }
-    index = sysfs_net_index(dir, len);
+    index = sysfs_net_slot(dir - SYNTH_CONF_DEFAULT, NULL);
     return index > 0 ? index : -ENODEV;
 }
 
@@ -12242,7 +12276,7 @@ static void secret_format(const uint8_t *a, char *out)
  * Returns 0, -EIO for a secret not written, as Linux reads one, or -ENODEV
  * for an interface gone.
  */
-static int sysctl_ipv6_text(struct procfs_text *t, const char *dir, int key)
+static int sysctl_ipv6_text(struct procfs_text *t, int dir, int key)
 {
     int which = sysctl_ipv6_which(dir);
     uint8_t secret[IP6_ADDR_LEN];
@@ -12374,9 +12408,8 @@ static int sysctl_ulong_text(struct procfs_text *t, int entry)
  */
 static int sysctl_ipv4_text(struct procfs_text *t, int entry, int *rc)
 {
-    const char *dir;
     int32_t v = 0;
-    int key, which;
+    int dir, key, which;
 
     if (entry == SYNTH_SYS_IP_FORWARD) {
         which = NETCONF4_CONF_ALL;
@@ -12412,22 +12445,10 @@ static void boot_id_get(uint8_t out[16])
     spin_unlock_irqrestore(&lock, flags);
 }
 
-/** Whether the text of the /proc/sys file `entry` is made under the big
- * lock: the settings of the interfaces, net/ipv6/conf, net/ipv4/conf and
- * ip_forward, which are found by an interface's name. Every other one is a
- * word, read once, or has a lock of its own. */
-static int sysctl_text_big(int entry)
-{
-    const char *dir;
-    int key;
-
-    return entry == SYNTH_SYS_IP_FORWARD || synth_sys_ipv6(entry, &dir, &key) ||
-           synth_sys_ipv4(entry, &dir, &key);
-}
-
 /**
- * The text a read of the /proc/sys file `entry` gives, appended to `t`. The
- * caller holds the big lock for one `sysctl_text_big` names.
+ * The text a read of the /proc/sys file `entry` gives, appended to `t`. It
+ * needs no big lock: a value is a word, read once, or has a lock of its own, as
+ * the settings of the interfaces have the network's.
  *
  * fs/file-nr is Linux's three figures: the open file descriptions, 0 for
  * the freed ones Linux keeps, and fs/file-max. kernel/random/boot_id is
@@ -12444,8 +12465,7 @@ static int procfs_sysctl_text(struct procfs_text *t, int entry, struct userns *u
 {
     uint8_t uuid[16];
     int i = sysctl_int(entry);
-    const char *dir;
-    int key, rc;
+    int dir, key, rc;
 
     if (synth_sys_ipv6(entry, &dir, &key) && key >= 0) {
         return sysctl_ipv6_text(t, dir, key);
@@ -12502,8 +12522,8 @@ static int procfs_sysctl_text(struct procfs_text *t, int entry, struct userns *u
  */
 static int sysctl_numeric(int entry)
 {
-    const char *text, *dir;
-    int key;
+    const char *text;
+    int dir, key;
 
     if (synth_sys_ipv6(entry, &dir, &key)) {
         return key >= 0 && key != SYNTH_IPV6_STABLE_SECRET;
@@ -12542,8 +12562,7 @@ static int sysctl_numeric(int entry)
  */
 static int sysctl_kind(int entry)
 {
-    const char *dir;
-    int key, i = sysctl_int(entry);
+    int dir, key, i = sysctl_int(entry);
 
     if (i >= 0) {
         return sysctl_ints[i].kind;
@@ -12648,7 +12667,7 @@ static int32_t procfs_sysctl_read(fd_entry_t *e, char __user *buf, uint32_t coun
     uint32_t off = e->ofd->offset > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)e->ofd->offset;
     struct procfs_text t;
     uint32_t n = 0;
-    int rc, big;
+    int rc;
 
     if (!sysctl_may(f->origin_pid, SYSCTL_MAY_READ, f->userns)) {
         return -EPERM;
@@ -12656,15 +12675,8 @@ static int32_t procfs_sysctl_read(fd_entry_t *e, char __user *buf, uint32_t coun
     if (off != 0 && sysctl_numeric(f->origin_pid)) {
         return 0;
     }
-    big = sysctl_text_big(f->origin_pid) && !bkl_held();
-    if (big) {
-        bkl_enter();
-    }
     procfs_text_init(&t);
     rc = procfs_sysctl_text(&t, f->origin_pid, f->userns);
-    if (big) {
-        bkl_exit();
-    }
     if (rc != 0 || t.nomem) {
         kfree(t.buf);
         return rc != 0 ? rc : -ENOMEM;
@@ -12771,8 +12783,7 @@ static int sysctl_ulong_store(int entry, unsigned long v, int *rc)
  */
 static int sysctl_conf_store(int entry, int32_t v, int *rc)
 {
-    const char *dir;
-    int key, which;
+    int dir, key, which;
 
     if (synth_sys_ipv6(entry, &dir, &key)) {
         which = sysctl_ipv6_which(dir);
@@ -12906,8 +12917,7 @@ static int sysctl_num_store(int entry, int kind, unsigned long mag, int neg, str
  */
 static void sysctl_num_kept(int entry)
 {
-    const char *dir;
-    int key, which;
+    int dir, key, which;
     int32_t old;
 
     if (entry == SYNTH_SYS_DIRTY_BACKGROUND_RATIO) {
@@ -12930,8 +12940,7 @@ static void sysctl_num_kept(int entry)
  * disable_ipv6 (`sysctl_num_kept`). */
 static int sysctl_refusal_kept(int entry)
 {
-    const char *dir;
-    int key;
+    int dir, key;
 
     return synth_sys_ipv6(entry, &dir, &key) &&
            (key == SYNTH_IPV6_FORWARDING || key == SYNTH_IPV6_DISABLE);
@@ -13063,8 +13072,7 @@ static int secret_char(char c)
  * written; -EIO for text that is no address. Returns `count`, -ENODEV for
  * an interface gone, or -EFAULT, each of the errors moving nothing.
  */
-static int32_t sysctl_secret_write(fd_entry_t *e, const char *dir, const char __user *buf,
-                                   uint32_t count)
+static int32_t sysctl_secret_write(fd_entry_t *e, int dir, const char __user *buf, uint32_t count)
 {
     uint8_t secret[IP6_ADDR_LEN];
     char text[SECRET_TEXT_MAX + 1];
@@ -13106,6 +13114,17 @@ static int32_t sysctl_secret_write(fd_entry_t *e, const char *dir, const char __
     return (int32_t)count;
 }
 
+/** Whether a write of the /proc/sys file `entry` runs without the big lock:
+ * the settings of the interfaces, which the configuration's lock guards, and
+ * the range of ports, a word. */
+static int sysctl_write_free(int entry)
+{
+    int dir, key;
+
+    return entry == SYNTH_SYS_IP_FORWARD || entry == SYNTH_SYS_IP_LOCAL_PORT_RANGE ||
+           synth_sys_ipv6(entry, &dir, &key) || synth_sys_ipv4(entry, &dir, &key);
+}
+
 /**
  * Write a /proc/sys file, as Linux's sysctl handlers take one.
  *
@@ -13118,20 +13137,17 @@ static int32_t sysctl_secret_write(fd_entry_t *e, const char *dir, const char __
  * `sysctl_secret_write`'s. Any other file is a number, which
  * `sysctl_num_write` takes as the file's handler does, and which a file of
  * `sysctl_ints` stores in its owner's variable, which the owner reads at
- * its next use. -EFAULT for a buffer the caller cannot read.
+ * its next use. -EFAULT for a buffer the caller cannot read. The caller has
+ * seen to the right to write, and to the big lock where the file needs it.
  */
-static int32_t procfs_sysctl_write(fd_entry_t *e, const char __user *buf, uint32_t count)
+static int32_t sysctl_write(fd_entry_t *e, const char __user *buf, uint32_t count)
 {
     struct procfs_file *f = (struct procfs_file *)e->priv;
     char text[65];
     uint32_t n = count < 64u ? count : 64u;
     uint32_t len = 0;
-    const char *dir;
-    int key;
+    int dir, key;
 
-    if (!sysctl_may(f->origin_pid, SYSCTL_MAY_WRITE, f->userns)) {
-        return -EPERM;
-    }
     if (sysctl_numeric(f->origin_pid)) {
         return sysctl_num_write(e, f->origin_pid, buf, count);
     }
@@ -13159,9 +13175,34 @@ static int32_t procfs_sysctl_write(fd_entry_t *e, const char __user *buf, uint32
     return -EINVAL;
 }
 
-static const struct file_ops procfs_sysctl_ops = {
-    procfs_sysctl_read, procfs_sysctl_write, procfs_poll, procfs_ioctl, procfs_close, NULL, NULL,
-    PROC_READS_FREE};
+/** The write of a /proc/sys file: -EPERM once the writer may no longer write
+ * it, else `sysctl_write`, under the big lock but for a file
+ * `sysctl_write_free` names. */
+static int32_t procfs_sysctl_write(fd_entry_t *e, const char __user *buf, uint32_t count)
+{
+    struct procfs_file *f = (struct procfs_file *)e->priv;
+    int big = !sysctl_write_free(f->origin_pid) && !bkl_held();
+    int32_t rc;
+
+    if (big) {
+        bkl_enter();
+    }
+    rc = sysctl_may(f->origin_pid, SYSCTL_MAY_WRITE, f->userns) ? sysctl_write(e, buf, count)
+                                                                : -EPERM;
+    if (big) {
+        bkl_exit();
+    }
+    return rc;
+}
+
+static const struct file_ops procfs_sysctl_ops = {procfs_sysctl_read,
+                                                  procfs_sysctl_write,
+                                                  procfs_poll,
+                                                  procfs_ioctl,
+                                                  procfs_close,
+                                                  NULL,
+                                                  NULL,
+                                                  PROC_READS_FREE | FILE_OPS_WRITES_UNLOCKED};
 
 /** Read a writable /sys attribute opened for writing as well: its value at
  * this read, from the description's offset. */
@@ -14228,16 +14269,15 @@ static int procfs_gen_pressure_cpu(struct procfs_text *t)
 /* The files of the whole system whose text a generator makes from nothing but
  * `t`, by the kind of their node, and whether it runs under the big lock: for
  * the disks, whose tables that lock guards, and vmstat's counts of them; the
- * interfaces' counts, some of which a driver gives, and the ARP table; the USB
- * devices, the loop devices and the drivers' numbers; and the file locks, whose
- * rows name their mounts. The other texts are counts, each read by itself, or
- * are copied under a lock of their data's own. */
+ * USB devices, the loop devices and the drivers' numbers; and the file locks,
+ * whose rows name their mounts. The other texts are counts, each read by
+ * itself, or are copied under a lock of their data's own. */
 static const struct {
     int kind;
     int (*gen)(struct procfs_text *t);
     int big;
 } procfs_plain[] = {{VNODE_PROC_DISK, procfs_gen_disk, 1},
-                    {VNODE_PROC_NET_DEV, procfs_gen_netdev, 1},
+                    {VNODE_PROC_NET_DEV, procfs_gen_netdev, 0},
                     {VNODE_PROC_UPTIME, procfs_gen_uptime, 0},
                     {VNODE_PROC_STAT_SYS, procfs_gen_statsys, 0},
                     {VNODE_PROC_MEMINFO, procfs_gen_meminfo, 0},
@@ -14259,7 +14299,7 @@ static const struct {
                     {VNODE_PROC_FILESYSTEMS, procfs_gen_filesystems, 0},
                     {VNODE_PROC_DEVICES, procfs_gen_devices, 1},
                     {VNODE_PROC_NET_ROUTE, procfs_gen_netroute, 0},
-                    {VNODE_PROC_NET_ARP, procfs_gen_netarp, 1}};
+                    {VNODE_PROC_NET_ARP, procfs_gen_netarp, 0}};
 
 /** The row of `procfs_plain` for a node of `kind`, or -1. */
 static int procfs_plain_row(int kind)
@@ -14276,15 +14316,14 @@ static int procfs_plain_row(int kind)
 
 /**
  * Whether the text of the file `vp` is made under the big lock: a file of the
- * whole system by its row of `procfs_plain`, a /proc/sys file by
- * `sysctl_text_big`, a /sys file by `sysfs_text_big`, and a process's fdinfo,
- * which reads the object of another process's descriptor. The swap areas,
- * System V IPC and the sound devices' files have their tables under it too, and
- * of /proc/net's the radios and the counts of the ARP table; the sockets, the
- * routes and the addresses there are copied under the network's locks, and
- * /proc/bus/input is written under a lock of its own. The other files of a
- * process are made with the process held, under its own locks, and the lock
- * checker's under the checker's.
+ * whole system by its row of `procfs_plain`, a /sys file by `sysfs_text_big`,
+ * and a process's fdinfo, which reads the object of another process's
+ * descriptor. The swap areas, System V IPC and the sound devices' files have
+ * their tables under it too. Those of /proc/net are copied under the network's
+ * locks, a radio's counts in a section of RCU, and /proc/bus/input is written
+ * under a lock of its own. The other files of a process are made with the
+ * process held, under its own locks, and the lock checker's under the
+ * checker's.
  */
 static int procfs_text_big(const struct vpath *vp)
 {
@@ -14300,11 +14339,9 @@ static int procfs_text_big(const struct vpath *vp)
     case VNODE_PROC_LOCKDEP_STATS:
     case VNODE_PROC_BUS_INPUT:
     case VNODE_PROC_NET_TCP:
-        return 0;
     case VNODE_PROC_NET_FILE:
-        return vp->procfile == SYNTH_PROC_NETWIRELESS || vp->procfile == SYNTH_PROC_NETSTAT_ARP;
     case VNODE_PROC_SYS_FILE:
-        return sysctl_text_big(vp->sysent);
+        return 0;
     case VNODE_SYS_FILE:
         return sysfs_text_big(vp->sysent, vp->procfile);
     case VNODE_PROC_FDINFO:

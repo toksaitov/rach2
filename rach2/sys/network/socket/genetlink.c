@@ -29,7 +29,7 @@ struct family_entry {
     int retiring;
     wait_queue_t waiters;
 };
-static struct family_entry *families;
+static struct family_entry *families; /* it and its entries, under net_lock */
 static void ctrl_event(const struct genl_family *family, uint8_t cmd);
 static unsigned next_family = 0x13u;
 static uint32_t next_group = 1; /* never GENL_ID_CTRL, nlctrl's own group */
@@ -583,6 +583,23 @@ int genl_unicast(const struct genl_family *family, uint32_t portid, const struct
     return family && family->id ? netlink_genl_unicast(portid, msg->data, msg->len) : -ENOENT;
 }
 
+/** End a use of the family `e`, and wake a removal that waits for the last. The
+ * caller is in a `net_lock` bracket. */
+static void family_unuse(struct family_entry *e)
+{
+    --e->users;
+    wq_wake_all(&e->waiters);
+}
+
+/** `family_unuse` from outside a bracket. */
+static void family_drop(struct family_entry *e)
+{
+    uint32_t lock = net_lock();
+
+    family_unuse(e);
+    net_unlock(lock);
+}
+
 /** Take the family's own lock, if it has one, for a call into it. */
 static void family_lock(const struct genl_family *family)
 {
@@ -614,8 +631,7 @@ void genl_release(uint32_t portid)
             release(portid);
             family_unlock(e->family);
             lock = net_lock();
-            --e->users;
-            wq_wake_all(&e->waiters);
+            family_unuse(e);
         }
         next = e->next;
     }
@@ -742,13 +758,37 @@ static int dump_done(const struct genl_info *info, int error)
     return netlink_genl_reply(info->socket, info->portid, buf, sizeof(buf));
 }
 
+/** The next registered family a request of the controller's is about, after
+ * `held`, whose hold ends, or the first for NULL: any for `any`, else the one
+ * called `name`, or with no name the one of id `id`. It is held against its
+ * removal by its count of users, and NULL ends the walk. */
+static struct family_entry *family_next(struct family_entry *held, int any, const char *name,
+                                        unsigned id)
+{
+    uint32_t lock = net_lock();
+    struct family_entry *e = held ? held->next : families;
+
+    while (e && (e->retiring || (!any && (name ? name_compare(name, e->family->name) != 0
+                                               : id != e->family->id)))) {
+        e = e->next;
+    }
+    if (e) {
+        ++e->users;
+    }
+    if (held) {
+        family_unuse(held);
+    }
+    net_unlock(lock);
+    return e;
+}
+
 /** Resolve one family or enumerate nlctrl and the registered families. */
 static int control(const struct genl_info *info, uint8_t *buf)
 {
-    struct family_entry *e;
+    struct family_entry *e = 0;
     const struct genl_family *f = 0;
     struct genl_msg msg;
-    int dump = (info->flags & DUMP) == DUMP, rc;
+    int dump = (info->flags & DUMP) == DUMP, rc = 0;
     unsigned id = info->attrs[1] ? nla_get_u16(info->attrs[1]) : 0;
     const char *name = info->attrs[2] ? (const char *)nla_data(info->attrs[2]) : 0;
 
@@ -764,23 +804,19 @@ static int control(const struct genl_info *info, uint8_t *buf)
     if (f) {
         describe(&msg, f, CTRL_NEWFAMILY, info->seq, dump ? MULTI : 0);
     }
-    for (e = families; e; e = e->next) {
-        if (e->retiring ||
-            (!dump && (name ? name_compare(name, e->family->name) != 0 : id != e->family->id))) {
-            continue;
-        }
+    while (!rc && (dump || !f) && (e = family_next(e, dump, name, id)) != 0) {
         f = e->family;
         if (msg.len) {
             rc = genl_reply(info, &msg);
-            if (rc) {
-                return rc;
-            }
         }
         genl_msg_init(&msg, buf, MSG_CAP);
         describe(&msg, f, CTRL_NEWFAMILY, info->seq, dump ? MULTI : 0);
-        if (!dump) {
-            break;
-        }
+    }
+    if (e) {
+        family_drop(e);
+    }
+    if (rc) {
+        return rc;
     }
     if (!f) {
         return name || id ? -ENOENT : -EINVAL;
@@ -910,7 +946,6 @@ int genl_dispatch(struct socket *sock, uint32_t portid, const uint8_t *req, unsi
     uint8_t *buf = 0;
     const char *detail = 0;
     unsigned bad = 0, offset;
-    uint32_t lock;
     int rc = -ENOENT, sent;
 
     k_memset(&info, 0, sizeof(info));
@@ -979,10 +1014,7 @@ out:
     kfree(buf);
     kfree(attrs);
     if (entry) {
-        lock = net_lock();
-        --entry->users;
-        wq_wake_all(&entry->waiters);
-        net_unlock(lock);
+        family_drop(entry);
     }
     return sent;
 }

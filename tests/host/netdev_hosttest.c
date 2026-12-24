@@ -8,6 +8,8 @@
  * host-deps: tests/host/compat/nd6_timer_none.c
  * host-deps: tests/host/compat/net_beside_none.c
  * host-deps: tests/host/compat/devkick_none.c
+ * host-deps: tests/host/compat/net_config_none.c
+ * host-deps: tests/host/compat/mutex_none.c
  *
  * The table is small and it decides three things no single driver can be
  * asked about: which card a machine with more than one gets, what happens to
@@ -472,6 +474,35 @@ void net_unlock(uint32_t flags)
 {
     (void)flags;
     k.locks--;
+}
+
+/** The model's one namespace sees every interface. */
+struct netdev *netdev_seen_at(int n)
+{
+    return netdev_at(n);
+}
+
+/** The model's one namespace sees every interface. */
+struct netdev *netdev_seen_by_index(int index)
+{
+    return netdev_by_index(index);
+}
+
+/** Wait for `cond(arg)`, which must hold already: in one thread nobody else
+ * could make it true. */
+int wq_wait_event_nointr(wait_queue_t *wq, wq_cond_fn cond, void *arg)
+{
+    (void)wq;
+    if (!cond(arg)) {
+        __builtin_trap();
+    }
+    return 0;
+}
+
+/** Nobody sleeps. */
+void wq_wake_all(wait_queue_t *wq)
+{
+    (void)wq;
 }
 
 /** Record an interface set up or down. */

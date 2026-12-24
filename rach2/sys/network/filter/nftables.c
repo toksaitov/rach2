@@ -130,8 +130,8 @@ struct nft_config {
 static struct nft_config *configs;
 static unsigned config_count;
 
-/** Find the ruleset of one namespace. The caller holds the big lock, under
- * which the list changes, or is in a bracket. */
+/** Find the ruleset of one namespace. The caller has the lock of the requests,
+ * under which the list changes, or is in a bracket. */
 static struct nft_config **nft_config_slot(const struct netns *ns)
 {
     struct nft_config **link;
@@ -212,14 +212,21 @@ static void nft_free(struct nft_config *config)
 
 void nft_ns_gone(const struct netns *ns)
 {
-    struct nft_config **link = nft_config_slot(ns);
-    struct nft_config *old = *link;
+    struct nft_config **link;
+    struct nft_config *old;
+    uint32_t lock;
 
+    nfnl_lock();
+    link = nft_config_slot(ns);
+    old = *link;
     if (old) {
+        lock = net_lock();
         *link = old->next;
         config_count--;
+        net_unlock(lock);
         nft_free(old);
     }
+    nfnl_unlock();
 }
 
 /** Clone one table and its chains. The hook lists are made at commit. */
@@ -1342,7 +1349,7 @@ static void nft_build_hooks(struct nft_config *config)
 }
 
 /** Publish the copy at once, then release the old ruleset. The caller
- * holds the big lock and owns config. */
+ * has the lock of the requests and owns config. */
 static void nft_publish(struct nft_config **slot, struct nft_config *config)
 {
     struct nft_config *old;

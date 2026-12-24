@@ -9,6 +9,7 @@
  * host-deps: rach2/sys/lib/ksha256.c
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/bkltimer_host.c
  * host-deps: tests/host/compat/ip_tx_none.c tests/host/compat/net_beside_none.c
+ * host-deps: tests/host/compat/net_config_none.c
  *
  * netconf.c inserts and deletes the addresses and netdev_room.c holds them
  * and the groups, as on the machine, so that a down, an up and a removal

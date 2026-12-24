@@ -1211,9 +1211,16 @@ static void pending_put(const struct klog_record *r, uint32_t kept)
  * from there on (`console_flush_on_panic`, :3449-3482), so only the
  * console that was writing has the record again. Records held for
  * netconsole while a holder was locked up (`net_owed`) go to it first.
+ *
+ * The count of the records dropped joins the queue, as any record does during
+ * a delivery, and goes out in the same loop, once: what is dropped after it is
+ * for the next drain to tell. So a drain ends, and stays on its stack, while
+ * other processors make records faster than the console takes them.
  */
 static void klog_drain(void)
 {
+    int told = 0;
+
     if (!net_stuck && net_owed_len != 0) {
         net_send_owed();
     }
@@ -1226,11 +1233,16 @@ static void klog_drain(void)
 
         flags = kirq_save();
         if (pending_count() == 0) {
-            lost = pending_lost;
-            pending_lost = 0;
-            net_lost = net_stuck ? 0 : net_owed_dropped;
+            lost = told ? 0 : pending_lost;
+            pending_lost -= lost;
+            net_lost = told || net_stuck ? 0 : net_owed_dropped;
             net_owed_dropped -= net_lost;
-            klog_delivering = 0;
+            if (lost == 0 && net_lost == 0) {
+                klog_delivering = 0;
+                kirq_restore(flags);
+                return;
+            }
+            told = 1;
             kirq_restore(flags);
             if (lost > 0) {
                 klog(KLOG_WARN, "klog", "dropped: %d record(s) the queue could not hold",
@@ -1242,7 +1254,7 @@ static void klog_drain(void)
                      "holder was locked up",
                      net_lost);
             }
-            return;
+            continue;
         }
         n = pending_first;
         r = pending[n % KLOG_PENDING_SLOTS];
@@ -1496,10 +1508,12 @@ void klog_flush_stuck(void)
 }
 
 /**
- * Nested inside a delivery or a console write, the kept records join the
- * ring and the queue at once, ahead of the record being made, and the
- * delivery or write under way writes them out when it ends; only the drain
- * waits for it. Not nested, records left in the queue, as the panic finds
+ * What is written out is what was kept when it began, so that it ends while
+ * other processors go on making records; those are for the next. Nested inside
+ * a delivery or a console write it leaves them to that one's end, since a tick
+ * that added to the queue would keep a drain from ending too, and a record made
+ * there puts them ahead of itself (`klog_deliver`). Not nested, records left in
+ * the queue, as the panic finds
  * those of a delivery it stopped (`klog_deliver_directly`), go out first,
  * though a full queue took no kept record, and the kept ones after them,
  * so that the panic's own record comes after both, as Linux puts an NMI's
@@ -1510,18 +1524,17 @@ void klog_flush_stuck(void)
  */
 void klog_flush(void)
 {
+    unsigned int end = defer_tail;
     uint32_t flags;
-    int nested, moved;
 
-    while (defer_head != defer_tail) {
+    while ((int)(end - defer_head) > 0) {
         flags = kirq_save();
         if (!klog_enter()) {
             kirq_restore(flags);
             return;
         }
-        nested = klog_delivering || console_writing;
-        moved = defer_collect(defer_tail);
-        if (nested || (moved == 0 && pending_count() == 0 && net_owed_len == 0)) {
+        if (klog_delivering || console_writing ||
+            (defer_collect(end) == 0 && pending_count() == 0 && net_owed_len == 0)) {
             klog_leave();
             kirq_restore(flags);
             return;
@@ -1562,18 +1575,18 @@ void klog_flush(void)
  * way through, would be worse than the wait. The delivery that interrupted it
  * writes it out when its own record is finished.
  *
- * A record made where klog's shared state may not be written is kept for
- * later (`defer_put`); one made where it may comes after those kept before
- * it, which go out first (`klog_flush`), and those kept while it was being
- * written go out after it. Inside a delivery or a console write, a record
- * that finds kept records left over, which the full queue could not take,
- * is kept behind them, so that it does not reach the ring first. A record
- * that finds others queued and no
- * delivery under way, as the panic's first does after it has let the
- * queue go (`klog_deliver_directly`), writes them out first and then goes
- * out itself, since behind a full queue it would be dropped, as Linux's
- * panic writes out every record the consoles have not had
- * (`console_flush_on_panic`, kernel/printk/printk.c:3449-3482).
+ * A record made where klog's shared state may not be written is kept for later
+ * (`defer_put`); one made where it may comes after those kept before it, which
+ * go out first (`klog_flush`), and those kept while it was being written go
+ * out after it. Inside a delivery or a console write, those kept before it
+ * join the ring and the queue ahead of it, and a record that finds some left
+ * over, which the full queue could not take, is kept behind them, so that it
+ * does not reach the ring first. A record that finds others queued and no
+ * delivery under way, as the panic's first does after it has let the queue go
+ * (`klog_deliver_directly`), writes them out first and then goes out itself,
+ * since behind a full queue it would be dropped, as Linux's panic writes out
+ * every record the consoles have not had (`console_flush_on_panic`,
+ * kernel/printk/printk.c:3449-3482).
  */
 static void klog_deliver(int prio, const char *subsystem, const char *format, va_list ap)
 {

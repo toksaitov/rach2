@@ -61,8 +61,8 @@ void wlan_set_event_handler(wlan_event_fn handler);
  * number of radios made. */
 int wlan_init(void);
 
-/** Return registered phy index, or NULL; the big lock or the station's is
- * held, and the result is borrowed until both are given up or a sleep. */
+/** Return registered phy index, or NULL. The caller has the station's lock or
+ * is in a read section of RCU, and the result is good until it leaves that. */
 struct wlan *wlan_by_index(unsigned index);
 /** Return station of interface, or NULL, as wlan_by_index. */
 struct wlan *wlan_from_netdev(const struct netdev *nd);

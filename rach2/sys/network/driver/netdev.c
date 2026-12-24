@@ -38,9 +38,12 @@
 #include "../../lib/kstring.h"
 #include "../../lib/kerrno.h"
 #include "../../lib/krandom.h"
+#include "../../lib/refcount.h"
 #include "../../mm/kheap.h"
 #include "../../pci.h"
+#include "../../proc/mutex.h"
 #include "../../proc/percpu.h"
+#include "../../proc/wait_queue.h"
 #include "../../timer.h"
 #include "../../udelay.h"
 #include "../../vfio/vfio.h"
@@ -580,6 +583,7 @@ int netdev_set_mtu(struct netdev *nd, uint32_t mtu)
 {
     uint32_t flags;
 
+    net_assert_config();
     if (!netdev_mtu_ok(nd, mtu)) {
         return -EINVAL;
     }
@@ -740,6 +744,7 @@ int netdev_rename(struct netdev *nd, const char *name, uint32_t len)
     uint32_t flags;
     int rc = rename_judge(nd, nd->ns, name, len, want);
 
+    net_assert_config();
     if (rc) {
         return rc > 0 ? 0 : rc;
     }
@@ -778,14 +783,97 @@ void netdev_name_eth(struct netdev *nd)
     }
 }
 
+/* Where the end of an interface waits for the last of its holds. */
+static wait_queue_t hold_wq;
+
+void netdev_hold(struct netdev *nd)
+{
+    net_assert_held();
+    ref_get(&nd->holds);
+}
+
+void netdev_put(struct netdev *nd)
+{
+    if (ref_put(&nd->holds)) {
+        wq_wake_all(&hold_wq);
+    }
+}
+
+/** Whether nobody holds the interface `arg`. */
+static int unheld(void *arg)
+{
+    return ((const struct netdev *)arg)->holds == 0;
+}
+
+/** Wait until nobody holds `nd`, which no look-up finds any more, or whose
+ * driver no new holder reaches. The bracket that saw to that has ended. */
+static void wait_unheld(struct netdev *nd)
+{
+    (void)wq_wait_event_nointr(&hold_wq, unheld, nd);
+}
+
+void netdev_name_copy(const struct netdev *nd, char out[NETDEV_NAME_SIZE])
+{
+    uint32_t flags = net_enter();
+
+    k_memcpy(out, nd->name, NETDEV_NAME_SIZE);
+    net_unlock(flags);
+}
+
+int netdev_seen_hold(struct netdev *all[NETDEV_SLOTS])
+{
+    uint32_t flags = net_enter();
+    int n;
+
+    for (n = 0; n < NETDEV_SLOTS && (all[n] = netdev_seen_at(n)) != 0; n++) {
+        netdev_hold(all[n]);
+    }
+    net_unlock(flags);
+    return n;
+}
+
+/* Held by the one reader of a card's own counts (`netdev_counters`). */
+#ifdef RACH2_LOCKDEP
+static struct mutex counters_lock = {0, -1, 0, {0}, LOCKDEP_MAP_STATIC("netdev_counters")};
+#else
+static struct mutex counters_lock = {0, -1, 0, {0}};
+#endif
+
+void netdev_counters(const struct netdev *nd, struct netdev_counters *out)
+{
+    k_memset(out, 0, sizeof(*out));
+    if (!nd->ops->counters) {
+        return;
+    }
+    mutex_lock(&counters_lock);
+    if (!nd->ops->counters(nd->dev, out)) {
+        k_memset(out, 0, sizeof(*out));
+    }
+    mutex_unlock(&counters_lock);
+}
+
+struct netdev *netdev_index_get(int index)
+{
+    uint32_t flags = net_enter();
+    struct netdev *nd = netdev_seen_by_index(index);
+
+    if (nd) {
+        netdev_hold(nd);
+    }
+    net_unlock(flags);
+    return nd;
+}
+
 /** Attach an interface after the probe without moving any existing interface
  * record. A slot is found by looking at every listed interface's, which is
- * done once for each registration. */
+ * done once for each registration; the list stays as it is meanwhile, since
+ * only whoever has the configuration's lock changes it. */
 int netdev_register(struct netdev *nd)
 {
     uint32_t flags;
     int i, slot;
 
+    net_assert_config();
     if (!nd || !nd->ops || !nd->ops->tx || !nd->name[0] || netdev_by_name_in(nd->ns, nd->name))
         return -EINVAL;
     if (netdev_count() >= NETDEV_MAX || next_index <= 0 || next_index == 0x7fffffff)
@@ -806,11 +894,10 @@ int netdev_register(struct netdev *nd)
     return 0;
 }
 
-/** Withdraw an interface after its driver and work have stopped: a card of
- * the probe's is marked gone, an attached interface taken off the list. */
-void netdev_unregister(struct netdev *nd)
+/** Take `nd` off the list: a card of the probe's is marked gone, an attached
+ * interface leaves `extra`. The caller is in a `net_lock` bracket. */
+static void unlist(struct netdev *nd)
 {
-    uint32_t flags = net_lock();
     int i;
 
     for (i = 0; i < niface; i++) {
@@ -829,8 +916,18 @@ void netdev_unregister(struct netdev *nd)
 done:
     relist();
     netdev_addr_free(nd);
+}
+
+void netdev_unregister(struct netdev *nd)
+{
+    uint32_t flags;
+
+    net_assert_config();
+    flags = net_lock();
+    unlist(nd);
     net_unlock(flags);
     sysfs_dev_kick();
+    wait_unheld(nd);
 }
 
 /* The neighbours `netdev_withdraw` reads, under net_lock. */
@@ -863,7 +960,7 @@ static void strip(struct netdev *nd)
     arp_forget_dev(nd);
     count = arp_snapshot(withdraw_arp, ARP_CACHE_SIZE);
     for (n = 0; n < count; ++n) {
-        if (withdraw_arp[n].iface == nd->name) {
+        if (withdraw_arp[n].ifindex == nd->index) {
             (void)arp_forget(nd, withdraw_arp[n].ip);
         }
     }
@@ -880,12 +977,16 @@ static void strip(struct netdev *nd)
 
 void netdev_withdraw(struct netdev *nd)
 {
-    uint32_t flags = net_lock();
+    uint32_t flags;
 
+    net_assert_config();
+    flags = net_lock();
     strip(nd);
-    netdev_unregister(nd);
+    unlist(nd);
     nd6_link_changed();
     net_unlock(flags);
+    sysfs_dev_kick();
+    wait_unheld(nd);
 }
 
 /** Put `nd`, stripped, in the namespace `to`. The caller holds net_lock. */
@@ -908,6 +1009,7 @@ int netdev_move(struct netdev *nd, const struct netns *to)
     uint32_t flags;
     int rc = netdev_move_ok(nd, to);
 
+    net_assert_config();
     if (rc || nd->ns == to) {
         return rc;
     }
@@ -940,6 +1042,7 @@ void netdev_ns_gone(const struct netns *ns)
     if (!ns) {
         return;
     }
+    net_config_lock();
     tap_ns_gone(ns);
     while ((nd = first_in(ns)) != 0) {
         if (nd->link_kind && nd->link_kind->dellink && nd->link_kind->dellink(nd) == 0) {
@@ -964,6 +1067,10 @@ void netdev_ns_gone(const struct netns *ns)
         netdev_addr_free(nd);
     }
     net_unlock(flags);
+    if (nd) {
+        wait_unheld(nd);
+    }
+    net_config_unlock();
 }
 
 /** The `tx` of a card that is away: every frame is dropped. */
@@ -1013,6 +1120,7 @@ int netdev_release(struct netdev *nd)
     uint32_t flags;
     uint8_t bus, devfn;
 
+    net_assert_config();
     if (i < 0 || card_away[i] || nd->pci_key < 0 || !card_ops[i]->stop) {
         return -ENODEV;
     }
@@ -1029,6 +1137,7 @@ int netdev_release(struct netdev *nd)
     card_away[i] = 1;
     netdev_carrier_changed(nd);
     net_unlock(flags);
+    wait_unheld(nd);
     card_ops[i]->stop(nd->dev);
     pci_unclaim(bus, devfn, PCI_OWNER_KERNEL);
     sysfs_pci_unbind(nd->pci_key);
@@ -1071,6 +1180,7 @@ int netdev_reclaim(struct netdev *nd, const char *driver)
     int key;
     int tries;
 
+    net_assert_config();
     if (i < 0 || !card_away[i]) {
         return -ENODEV;
     }
@@ -1174,14 +1284,14 @@ static struct netdev *card_named(int n, const char *buf, uint32_t len)
  * (`netdev_release`); -ENODEV for a function the driver does not have. */
 static int32_t store_unbind(void *obj, int arg, const char *buf, uint32_t len)
 {
-    struct netdev *nd = card_named(arg, buf, len);
+    struct netdev *nd;
     int r;
 
     (void)obj;
-    if (!nd) {
-        return -ENODEV;
-    }
-    r = netdev_release(nd);
+    net_config_lock();
+    nd = card_named(arg, buf, len);
+    r = nd ? netdev_release(nd) : -ENODEV;
+    net_config_unlock();
     return r != 0 ? r : (int32_t)len;
 }
 
@@ -1192,14 +1302,16 @@ static int32_t store_unbind(void *obj, int arg, const char *buf, uint32_t len)
  * does not match or has a driver (drivers/base/bus.c). */
 static int32_t store_bind(void *obj, int arg, const char *buf, uint32_t len)
 {
-    struct netdev *nd = card_named(arg, buf, len);
-    int r;
+    struct netdev *nd;
+    int r = -ENODEV;
 
     (void)obj;
-    if (!nd || !vfio_override_allows(nd->pci_key, sys_drivers[arg].name)) {
-        return -ENODEV;
+    net_config_lock();
+    nd = card_named(arg, buf, len);
+    if (nd && vfio_override_allows(nd->pci_key, sys_drivers[arg].name)) {
+        r = netdev_reclaim(nd, sys_drivers[arg].name);
     }
-    r = netdev_reclaim(nd, sys_drivers[arg].name);
+    net_config_unlock();
     if (r == -EBUSY) {
         r = -ENODEV;
     }
@@ -1414,9 +1526,12 @@ static int set_master(struct netdev *port, struct netdev *master)
 /** One bracket, so that a frame finds the port in one master or in none. */
 int netdev_set_master(struct netdev *port, struct netdev *master)
 {
-    uint32_t flags = net_lock();
-    int rc = set_master(port, master);
+    uint32_t flags;
+    int rc;
 
+    net_assert_config();
+    flags = net_lock();
+    rc = set_master(port, master);
     net_unlock(flags);
     return rc;
 }

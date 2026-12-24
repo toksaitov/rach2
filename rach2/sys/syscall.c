@@ -3150,8 +3150,9 @@ long sys_vhangup(isr_params_t *params)
  *
  * A type whose ioctl runs without the big lock (`file_ioctl_unlocked`) has
  * every request but those three go to its own `ioctl` without it, as
- * Linux's `unlocked_ioctl`, but for FICLONE and FICLONERANGE and a Unix
- * socket's interface requests (`ioctl_unlocked`). A pseudo-terminal's go
+ * Linux's `unlocked_ioctl`, but for FICLONE and FICLONERANGE
+ * (`ioctl_unlocked`), and the requests of a socket's own and of the interfaces
+ * run without it as well (`socket_ioctl`). A pseudo-terminal's go
  * through the whole list, without the big lock where the pair's is enough
  * (`pty_ioctl`). Those three need no big lock either, nor does a request that
  * no file system answers on a file or a directory (`fs_ioctl_none`), such as
@@ -3210,16 +3211,6 @@ static long ioctl_locked(fd_entry_t *entry, uint32_t request, uintptr_t arg)
         if (!handled) {
             r = fs_clone_ioctl(entry, request, arg, &handled);
         }
-        if (handled) {
-            return r;
-        }
-    }
-
-    if ((entry->type == FD_TYPE_SOCKET && entry->sock) || entry->type == FD_TYPE_UNIX) {
-        int handled;
-        int32_t r = netif_ioctl(
-            request, arg, entry->type == FD_TYPE_SOCKET ? (int)entry->sock->family : 1, &handled);
-
         if (handled) {
             return r;
         }
@@ -3323,7 +3314,7 @@ static long pty_ioctl(fd_entry_t *entry, uint32_t request, uintptr_t arg)
  * request that ioctl does not answer goes to the interface requests
  * (`netif_ioctl`), as `sock_do_ioctl` passes it to `dev_ioctl`
  * (net/socket.c), which musl's if_nametoindex reaches through
- * an AF_UNIX socket. The first and the last take the big lock.
+ * an AF_UNIX socket. The first takes the big lock.
  */
 static long ioctl_unlocked(fd_entry_t *entry, uint32_t request, uintptr_t arg)
 {
@@ -3341,12 +3332,26 @@ static long ioctl_unlocked(fd_entry_t *entry, uint32_t request, uintptr_t arg)
     }
     rc = entry->ops->ioctl ? entry->ops->ioctl(entry, request, arg) : -ENOTTY;
     if (rc == -ENOTTY && entry->type == FD_TYPE_UNIX) {
-        bkl_enter();
         rc = netif_ioctl(request, arg, 1, &handled);
-        bkl_exit();
         if (!handled) {
             rc = -ENOTTY;
         }
+    }
+    return rc;
+}
+
+/** The requests on the socket `sock` that need no big lock, in the order
+ * `sys_ioctl` says: the time stamps, the queues and the interfaces. `*handled`
+ * is 0 for any other. */
+static long socket_ioctl(struct socket *sock, uint32_t request, uintptr_t arg, int *handled)
+{
+    long rc = socket_gettstamp(sock, request, arg, handled);
+
+    if (!*handled) {
+        rc = socket_queue_ioctl(sock, request, arg, handled);
+    }
+    if (!*handled) {
+        rc = netif_ioctl(request, arg, (int)sock->family, handled);
     }
     return rc;
 }
@@ -3381,10 +3386,7 @@ long ioctl_fd(int fd_num, uint32_t request, uintptr_t arg)
     if (fd_net_unlocked(entry)) {
         int handled;
 
-        rc = socket_gettstamp(entry->sock, request, arg, &handled);
-        if (!handled) {
-            rc = socket_queue_ioctl(entry->sock, request, arg, &handled);
-        }
+        rc = socket_ioctl(entry->sock, request, arg, &handled);
         if (handled) {
             return rc;
         }
@@ -4492,7 +4494,8 @@ static void _syscall_handler(isr_params_t *params)
  * `writes_unlocked` without it (`file_vfs_writes_unlocked`), and ftruncate,
  * fallocate, fsync and fdatasync run without it for such a file alone
  * (`fd_change_lock`); splice between two pipes and tee need only the pipes'
- * locks, and splice takes the big lock for any other pair (`splice_file`);
+ * locks, and splice and sendfile take the big lock only where a read of the one
+ * end or a write of the other would (`copy_lock`);
  * mkdir, rmdir, unlink, symlink, link, rename, mknod and their forms with a
  * descriptor, and an open that makes its file, take it only for a name whose
  * directory the walk without it does not find or that is on a type without
@@ -4539,7 +4542,8 @@ static void unlock_file_calls(void)
         sys_statfs64,     sys_fstatfs64,  sys_utimensat_time64,
         sys_mknod,        sys_mknodat,    sys_memfd_create,
         sys_memfd_secret, sys_openat2,    sys_chdir,
-        sys_fchdir,       sys_chroot,
+        sys_fchdir,       sys_chroot,     sys_sendfile,
+        sys_sendfile32,
     };
     uint32_t i;
 
