@@ -7642,6 +7642,7 @@ static int32_t open_cached_file(int fd, char *path, struct unlocked_path *up, in
                               (create ? VFS_WALK_CREATE : 0),
                           &ref, &entry);
     if (rc == 0 && vfs_synth_vpath(ref.mnt, ref.node)) {
+        vfs_name_put(entry); /* no description of such a node keeps one */
         rc = path ? unlocked_path_text(path, up) : CALL_LOCKED;
         if (rc == 0) {
             fd_free(current_proc->fds, fd);
