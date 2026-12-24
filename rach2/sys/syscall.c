@@ -5001,6 +5001,10 @@ void init_syscall(void)
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_waitpid);
     syscall_unlock(SYSCALL_ABI_IA32, sys_waitpid);
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_ptrace);
+    /* A shutdown takes the big lock for the volumes and from the page cache
+     * on (`kernel_shutdown`). */
+    syscall_unlock(SYSCALL_ABI_NATIVE, sys_reboot);
+    syscall_unlock(SYSCALL_ABI_IA32, sys_reboot);
     /* A fork takes the big lock for a new namespace, a group it is told to
      * join, a mapped device and a directory of a type that needs it. */
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_fork);

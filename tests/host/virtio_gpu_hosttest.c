@@ -578,6 +578,12 @@ void drm_gem_object_init(struct drm_device *d, struct drm_gem_object *obj, uint6
     d->objects = obj;
 }
 
+/** The spaces that map an object, as the core's (drm_gem.c). */
+struct vm_spaces *drm_gem_object_spaces(void *obj)
+{
+    return &((struct drm_gem_object *)obj)->spaces;
+}
+
 /** Take a reference. */
 void drm_gem_object_get(struct drm_gem_object *obj)
 {

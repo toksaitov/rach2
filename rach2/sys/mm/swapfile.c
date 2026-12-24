@@ -137,13 +137,13 @@ static void file_release(struct swap_file *sf)
  */
 static int take_partition(struct swap_file *sf, const struct vfs_stat *st)
 {
-    const char *name = devfs_name_of(1, st->rdev);
+    char name[DEVFS_NODE_NAME_MAX];
     struct block_device *view, *backing;
     char dev[64];
     uint64_t first, count;
     int rc;
 
-    if (!name || k_strlen(name) + 6u > sizeof(dev)) {
+    if (!devfs_name_of(1, st->rdev, name) || k_strlen(name) + 6u > sizeof(dev)) {
         return -ENODEV;
     }
     k_strncpy(dev, "/dev/", sizeof(dev));
@@ -621,12 +621,12 @@ static int area_of(const struct vfs_ref *ref, const struct vfs_stat *st)
             continue;
         }
         if (sf->partition && (st->mode & 0170000u) == 0060000u) {
-            const char *name = devfs_name_of(1, st->rdev);
+            char name[DEVFS_NODE_NAME_MAX];
             struct block_device *view, *backing;
             uint64_t first, count;
             char dev[64];
 
-            if (name && k_strlen(name) + 6u <= sizeof(dev)) {
+            if (devfs_name_of(1, st->rdev, name) && k_strlen(name) + 6u <= sizeof(dev)) {
                 k_strncpy(dev, "/dev/", sizeof(dev));
                 k_strncpy(dev + 5, name, sizeof(dev) - 5u);
                 if (devfs_window_of(dev, &view, &backing, &first, &count) == 0 &&

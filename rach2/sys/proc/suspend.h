@@ -19,6 +19,12 @@ struct process;
  */
 int suspend_to_idle(void);
 
+/** Keep every suspend and every other shutdown out, for good: the caller stops
+ * the machine and never gives the lock back, as Linux's reboot(2) holds
+ * `system_transition_mutex` over its end (kernel/reboot.c). A second caller
+ * sleeps for ever. Waits for the suspend in force to end. */
+void suspend_shut(void);
+
 /** Whether the scheduler may run `p` now: any process, but while a suspend
  * holds them only the one that suspended and the thread kept
  * (`suspend_keep`). */

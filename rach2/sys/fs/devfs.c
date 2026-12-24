@@ -587,14 +587,15 @@ static int disk_node_count;
  * record while it is registered and NULL after. The slots form one list in
  * the order they were made, which is their index's; a new one is linked at
  * the tail only once it is filled, so a walk of the list needs no lock.
- * What a slot says, its name, its numbers and its node, changes under the big
- * lock and `reg_lock`, and is read whole under either.
+ * What a slot says, its name, its numbers and its node, changes under
+ * `reg_making` and `reg_lock`, and is read whole under either.
  */
 struct reg_slot {
     struct devfs_entry entry; /* first, so an entry pointer is the slot */
     char name[DEVFS_NODE_NAME_MAX];
     struct devfs_node *node;
     int alias;             /* the node's `alias`, kept for a walk with no lock */
+    int opens;             /* the opens of its node under way, under `reg_lock` */
     struct reg_slot *next; /* the slot made after this one, or NULL */
     int index;             /* the slot's place in the list, from 0 */
 };
@@ -605,9 +606,21 @@ typedef char
 static struct reg_slot *reg_head;              /* the first slot made, or NULL */
 static struct reg_slot **reg_tail = &reg_head; /* where the next one is linked */
 static int reg_slot_count;                     /* slots made */
-static int reg_slot_free;                      /* slots made whose node is gone */
-/* Over what the slots say, a leaf. */
+/* Over what the slots say; `owned_lock` alone is taken under it. */
 static struct spinlock reg_lock = SPINLOCK_INIT_NAMED("devfs_reg");
+/* One registration or withdrawal at a time, from the look for a free name and
+ * number to the slot's change, as Linux's `chrdevs_lock`. */
+static struct mutex reg_making = {0,
+                                  -1,
+                                  0,
+                                  {0}
+#ifdef RACH2_LOCKDEP
+                                  ,
+                                  LOCKDEP_MAP_STATIC("devfs_making")
+#endif
+};
+/* Where a withdrawal waits for the opens of its node under way. */
+static wait_queue_t reg_opens_wq;
 
 /*
  * The devices root gave an owner, group or mode (`devfs_setattr`), as udev
@@ -2315,8 +2328,8 @@ static int name_eq(const char *a, const char *b)
     return *a == *b;
 }
 
-/** Whether disk node `j` exists right now: its window is published. Under the
- * big lock or `disks_lock`. */
+/** Whether disk node `j` exists right now: its window is published. Under
+ * `disks_lock`, or the big lock, which its changes hold too. */
 static int disk_node_present(int j)
 {
     return j >= 0 && j < disk_node_count && disk_nodes[j].disk->present &&
@@ -2704,14 +2717,6 @@ static uint32_t entry_ino(const struct devfs_entry *dev)
     return DEVFS_INO(dev - dev_table);
 }
 
-int devfs_name_fixed(const char *name)
-{
-    const struct devfs_entry *dev = table_find(name);
-
-    return dev && dev->ops != &evdev_ops && dev->ops != &mixer_ops && dev->ops != &dsp_ops &&
-           dev->ops != &bootpart_ops && dev->ops != &grubcore_ops;
-}
-
 int devfs_opens_unlocked(const char *name)
 {
     const struct devfs_entry *dev = table_find(name);
@@ -2720,28 +2725,146 @@ int devfs_opens_unlocked(const char *name)
                    dev->ops == &full_ops || dev->ops == &rand_ops);
 }
 
-/** The device named `name` present now, a table entry or a disk node, or
- * NULL. */
-static const struct devfs_entry *devfs_find(const char *name)
+/* A device of /dev found by its name, with the lock held under which what its
+ * entry says, and whether it is there, changes. */
+struct dev_found {
+    const struct devfs_entry *dev; /* NULL for none, with no lock held */
+    enum { DEV_TABLE, DEV_DISK, DEV_REG } lock;
+    uint32_t flags;        /* the interrupt state the lock saved */
+    struct reg_slot *slot; /* the registry's, for DEV_REG */
+};
+
+/** Let go of the lock `f` holds. */
+static void dev_found_end(struct dev_found *f)
 {
-    const struct devfs_entry *dev = table_find(name);
-    const struct reg_slot *slot;
+    if (f->dev && f->lock == DEV_DISK) {
+        disks_unlock(f->flags);
+    } else if (f->dev && f->lock == DEV_REG) {
+        spin_unlock_irqrestore(&reg_lock, f->flags);
+    }
+    f->dev = NULL;
+}
+
+/** Find the disk node named `name` whether or not it is there: 1 with
+ * `disks_lock` held for `f`, whose `dev` is NULL for one that is not there; 0
+ * for none, with no lock held. */
+static int disk_named(const char *name, struct dev_found *f)
+{
     int i;
 
+    f->lock = DEV_DISK;
+    f->flags = disks_lock();
+    for (i = 0; i < disk_node_count && !name_eq(disk_nodes[i].name, name); i++) {
+    }
+    if (i < disk_node_count && disk_node_present(i)) {
+        f->dev = &disk_nodes[i].entry;
+        return 1;
+    }
+    disks_unlock(f->flags);
+    return i < disk_node_count;
+}
+
+/**
+ * Find the device named `name` that is present now, an entry of the table, a
+ * disk node or a slot of the registry, into `f`: 1, with a lock held that keeps
+ * what a disk node or a slot says, for `dev_found_end`; or 0 with none. The
+ * caller does not sleep before that, and takes `owned_lock` alone.
+ */
+static int dev_find(const char *name, struct dev_found *f)
+{
+    const struct devfs_entry *dev = table_find(name);
+    struct reg_slot *slot;
+
+    f->dev = NULL;
+    f->lock = DEV_TABLE;
     if (dev) {
-        return devfs_entry_present(dev) ? dev : NULL;
+        f->dev = devfs_entry_present(dev) ? dev : NULL;
+        return f->dev != NULL;
     }
-    for (i = 0; i < disk_node_count; i++) {
-        if (name_eq(disk_nodes[i].name, name)) {
-            return disk_node_present(i) ? &disk_nodes[i].entry : NULL;
-        }
+    if (disk_named(name, f)) {
+        return f->dev != NULL;
     }
+    f->lock = DEV_REG;
+    f->flags = spin_lock_irqsave(&reg_lock);
     for (slot = reg_head; slot; slot = slot->next) {
-        if (devfs_entry_present(&slot->entry) && name_eq(slot->name, name)) {
-            return &slot->entry;
+        if (slot->node && name_eq(slot->name, name)) {
+            f->dev = &slot->entry;
+            f->slot = slot;
+            return 1;
         }
     }
-    return NULL;
+    spin_unlock_irqrestore(&reg_lock, f->flags);
+    return 0;
+}
+
+/** The device number of `major` and `minor` as Linux's new_encode_dev
+ * makes it, which stat gives and `open_device` reads: the minor's low
+ * byte, the major's 12 bits above it and the rest of the minor above
+ * those, so that a minor past 255 keeps its own number. */
+static uint32_t devno(uint32_t major, uint32_t minor)
+{
+    return (minor & 0xFFu) | (major << 8) | ((minor & 0xFFF00u) << 12);
+}
+
+/** Whether `dev` has the number `rdev` and is a block device or not, as `block`
+ * says. */
+static int dev_numbered(const struct devfs_entry *dev, int block, uint32_t rdev)
+{
+    return devno(dev->major, dev->minor) == rdev &&
+           (devfs_type_bits(dev) == 0060000u) == (block != 0);
+}
+
+/** `dev_find` by the number `rdev`, of a block device or not as `block` says,
+ * among the devices that are no alias of another. */
+static int dev_find_number(int block, uint32_t rdev, struct dev_found *f)
+{
+    struct reg_slot *slot;
+    int i;
+
+    for (i = 0; i < DEVFS_NDEV; i++) {
+        if (dev_numbered(&dev_table[i], block, rdev) && devfs_entry_present(&dev_table[i])) {
+            f->lock = DEV_TABLE;
+            f->dev = &dev_table[i];
+            return 1;
+        }
+    }
+    f->lock = DEV_REG;
+    f->flags = spin_lock_irqsave(&reg_lock);
+    for (slot = reg_head; slot; slot = slot->next) {
+        if (slot->node && !slot->alias && dev_numbered(&slot->entry, block, rdev)) {
+            f->dev = &slot->entry;
+            f->slot = slot;
+            return 1;
+        }
+    }
+    spin_unlock_irqrestore(&reg_lock, f->flags);
+    f->lock = DEV_DISK;
+    f->flags = disks_lock();
+    for (i = 0; i < disk_node_count; i++) {
+        if (disk_node_present(i) && dev_numbered(&disk_nodes[i].entry, block, rdev)) {
+            f->dev = &disk_nodes[i].entry;
+            return 1;
+        }
+    }
+    disks_unlock(f->flags);
+    f->dev = NULL;
+    return 0;
+}
+
+/** The device the descriptor `e` is open on, into `f` as `dev_find` gives one,
+ * whether or not it is still there: 1, or 0 for a descriptor of no device. A
+ * slot whose node has gone may say what the next one does. */
+static int dev_of_fd(const fd_entry_t *e, struct dev_found *f)
+{
+    f->dev = e && e->type == FD_TYPE_DEVICE ? e->dev : NULL;
+    if (!f->dev) {
+        return 0;
+    }
+    f->lock = reg_slot_of(f->dev) ? DEV_REG : DEV_TABLE;
+    if (f->lock == DEV_REG) {
+        f->flags = spin_lock_irqsave(&reg_lock);
+    }
+    return 1;
 }
 
 /** Append the decimal `v` at `*n` in `out`, which has `cap` bytes. */
@@ -2956,14 +3079,16 @@ int devfs_window_of(const char *path, block_device_t **view, block_device_t **ba
     const struct devfs_entry *dev;
     const struct disk_node *node;
     struct disk_window *w = 0;
+    struct dev_found f;
 
     if (path[0] != '/' || path[1] != 'd' || path[2] != 'e' || path[3] != 'v' || path[4] != '/') {
         return -EINVAL;
     }
-    dev = devfs_find(path + 5);
-    if (!dev) {
+    if (!dev_find(path + 5, &f)) {
         return -ENOENT;
     }
+    dev = f.dev;
+    dev_found_end(&f);
     if (dev->ops == &loop_ops) {
         block_device_t *loop = loop_attached_at(devfs_loop_index(dev));
 
@@ -3050,7 +3175,9 @@ static void devfs_note_open(const struct devfs_entry *dev, fd_entry_t *e)
  * Give the descriptor e of the device dev the state of its own open: the
  * sound device's, the log's, an event device's, the radio simulator's, the
  * radio switches' or a registered node's (`devfs_node.open`). Returns 0, at
- * once for a device with no such state, or the open's negative errno.
+ * once for a device with no such state, the open's negative errno, or -ENXIO
+ * for a node that is being withdrawn, whose withdrawal waits for the opens
+ * under way (`open_found`).
  */
 static int32_t devfs_open_state(const struct devfs_entry *dev, fd_entry_t *e, int flags)
 {
@@ -3070,10 +3197,10 @@ static int32_t devfs_open_state(const struct devfs_entry *dev, fd_entry_t *e, in
         return evdev_open(e, dev->minor - EVDEV_MINOR_BASE);
     }
     if (reg_slot_of(dev)) {
-        struct devfs_node *node = reg_slot_of(dev)->node;
+        struct devfs_node *node = *(struct devfs_node *const volatile *)&reg_slot_of(dev)->node;
 
         e->priv = NULL;
-        return node->open ? node->open(node, e, flags) : 0;
+        return !node ? -ENXIO : node->open ? node->open(node, e, flags) : 0;
     }
     return 0;
 }
@@ -3108,23 +3235,6 @@ static int devfs_open_check(const struct devfs_entry *dev, int flags)
                        acc_mode[flags & 3]);
 }
 
-/** `devfs_open` of a node a driver registered, by a caller that may not have
- * the big lock, which guards the registry. */
-static int devfs_open_registered(const char *name, int flags)
-{
-    int big = !bkl_held();
-    int fd;
-
-    if (big) {
-        bkl_enter();
-    }
-    fd = devfs_open(name, flags);
-    if (big) {
-        bkl_exit();
-    }
-    return fd;
-}
-
 /**
  * /dev/tty follows POSIX: the console when the caller is in the console's
  * session, else the pty slave that has the caller's session, a slave
@@ -3137,22 +3247,19 @@ static int devfs_open_registered(const char *name, int flags)
  * would stop on SIGTTIN. O_CREAT|O_EXCL is refused before a descriptor or a
  * pty pair is made, and so is what the device policy refuses.
  *
- * The entry is found by name before the descriptor is reserved, which may
- * sleep, and an open that consumes a walk's classification checks the
- * walk's stamp after the reservation (`vfs_consume_still`): VFS_AGAIN when
- * a registration or another change of what paths name came meanwhile, so
- * that the device's own open never runs on an entry the walk did not find.
+ * The device is found before the descriptor is reserved, which may sleep, and
+ * an open that consumes a walk's classification checks the walk's stamp after
+ * the reservation (`vfs_consume_still`): VFS_AGAIN when a registration or
+ * another change of what paths name came meanwhile, so that the device's own
+ * open never runs on an entry the walk did not find. `dev` is not to be taken
+ * over by another node meanwhile (`open_found`).
  */
-int devfs_open(const char *name, int flags)
+static int open_dev(const struct devfs_entry *dev, int flags)
 {
-    const struct devfs_entry *dev;
+    const char *name = dev->name;
     fd_entry_t *e;
     int fd, refused;
 
-    dev = devfs_find(name);
-    if (!dev) {
-        return -ENOENT;
-    }
     if ((flags & DEVFS_O_CREAT) && (flags & DEVFS_O_EXCL)) {
         return -EEXIST;
     }
@@ -3172,7 +3279,7 @@ int devfs_open(const char *name, int flags)
         if (console_tty.sid == 0 || console_tty.sid != sid) {
             const char *held = pty_session_node(sid);
 
-            return held ? devfs_open_registered(held, flags) : pty_open_session_slave(sid, flags);
+            return held ? devfs_open(held, flags) : pty_open_session_slave(sid, flags);
         }
     }
 
@@ -3231,18 +3338,53 @@ int devfs_open(const char *name, int flags)
     return fd;
 }
 
-/** The device number of `major` and `minor` as Linux's new_encode_dev
- * makes it, which stat gives and `open_device` reads: the minor's low
- * byte, the major's 12 bits above it and the rest of the minor above
- * those, so that a minor past 255 keeps its own number. */
-static uint32_t devno(uint32_t major, uint32_t minor)
+/**
+ * Open the device `f`, found by its name or its number, whose lock is let go
+ * of: `open_dev`. A slot of the registry counts the open while it lasts, so
+ * that a withdrawal of its node waits for it (`devfs_node_unregister`), as
+ * Linux's kernfs_drain waits for the calls under way, and no other node takes
+ * the slot.
+ */
+static int open_found(struct dev_found *f, int flags)
 {
-    return (minor & 0xFFu) | (major << 8) | ((minor & 0xFFF00u) << 12);
+    const struct devfs_entry *dev = f->dev;
+    struct reg_slot *slot = f->lock == DEV_REG ? f->slot : NULL;
+    uint32_t irq;
+    int fd, last;
+
+    if (slot) {
+        slot->opens++;
+    }
+    dev_found_end(f);
+    fd = open_dev(dev, flags);
+    if (slot) {
+        irq = spin_lock_irqsave(&reg_lock);
+        last = --slot->opens == 0 && !slot->node;
+        spin_unlock_irqrestore(&reg_lock, irq);
+        if (last) {
+            wq_wake_all(&reg_opens_wq);
+        }
+    }
+    return fd;
+}
+
+int devfs_open(const char *name, int flags)
+{
+    struct dev_found f;
+
+    return dev_find(name, &f) ? open_found(&f, flags) : -ENOENT;
+}
+
+int devfs_open_number(int block, uint32_t rdev, int flags)
+{
+    struct dev_found f;
+
+    return dev_find_number(block, rdev, &f) ? open_found(&f, flags) : -ENXIO;
 }
 
 int devfs_stat(const char *name, uint32_t *mode, uint32_t *rdev, uint32_t *ino)
 {
-    const struct devfs_entry *dev;
+    struct dev_found f;
 
     if (name[0] == '\0') {
         if (mode) {
@@ -3257,62 +3399,52 @@ int devfs_stat(const char *name, uint32_t *mode, uint32_t *rdev, uint32_t *ino)
         return 0;
     }
 
-    dev = devfs_find(name);
-    if (!dev) {
+    if (!dev_find(name, &f)) {
         return -1;
     }
     if (mode) {
-        *mode = devfs_type_bits(dev) | dev_mode(dev);
+        *mode = devfs_type_bits(f.dev) | dev_mode(f.dev);
     }
     if (rdev) {
-        *rdev = devno(dev->major, dev->minor);
+        *rdev = devno(f.dev->major, f.dev->minor);
     }
     if (ino) {
-        *ino = entry_ino(dev);
+        *ino = entry_ino(f.dev);
     }
+    dev_found_end(&f);
     return 0;
 }
 
-const char *devfs_name_of(int block, uint32_t rdev)
+/** Copy `from`, a device's name, into `to` with its NUL. */
+static void name_copy(char to[DEVFS_NODE_NAME_MAX], const char *from)
 {
-    const struct reg_slot *slot;
-    int i;
+    k_memcpy(to, from, k_strlen(from) + 1);
+}
 
-    for (i = 0; i < DEVFS_NDEV; i++) {
-        const struct devfs_entry *dev = &dev_table[i];
+int devfs_name_of(int block, uint32_t rdev, char name[DEVFS_NODE_NAME_MAX])
+{
+    struct dev_found f;
 
-        if (devfs_entry_present(dev) && devno(dev->major, dev->minor) == rdev &&
-            (devfs_type_bits(dev) == 0060000u) == (block != 0)) {
-            return dev->name;
-        }
+    if (!dev_find_number(block, rdev, &f)) {
+        return 0;
     }
-    for (slot = block ? NULL : reg_head; slot; slot = slot->next) {
-        const struct devfs_entry *dev = &slot->entry;
-
-        if (devfs_entry_present(dev) && !slot->alias && devno(dev->major, dev->minor) == rdev) {
-            return slot->name;
-        }
+    if (name) {
+        name_copy(name, f.dev->name);
     }
-    for (i = 0; i < disk_node_count; i++) {
-        const struct devfs_entry *dev = &disk_nodes[i].entry;
-
-        if (disk_node_present(i) && devno(dev->major, dev->minor) == rdev &&
-            (devfs_type_bits(dev) == 0060000u) == (block != 0)) {
-            return disk_nodes[i].name;
-        }
-    }
-    return NULL;
+    dev_found_end(&f);
+    return 1;
 }
 
 uint32_t devfs_rdev(struct fd_entry *e)
 {
-    const struct devfs_entry *dev;
+    struct dev_found f;
+    uint32_t rdev = 0;
 
-    if (!e || e->type != FD_TYPE_DEVICE || !e->dev) {
-        return 0;
+    if (dev_of_fd(e, &f)) {
+        rdev = devno(f.dev->major, f.dev->minor);
+        dev_found_end(&f);
     }
-    dev = e->dev;
-    return devno(dev->major, dev->minor);
+    return rdev;
 }
 
 uint32_t devfs_fd_ino(struct fd_entry *e)
@@ -3358,21 +3490,42 @@ static int in_subdir(const char *name)
     return *name == '/';
 }
 
-/** The entry `n`, from 0, of the slots of the registry present now whose
- * names `in_dir` accepts with `dir`: 1 with the slot's entry, 0 past the
- * last. */
-static int reg_nth(int n, const char *dir, int (*in_dir)(const char *, const char *),
-                   const struct reg_slot **out)
+/** The entry `n`, from 0, of the slots of the registry present now whose names
+ * `in_dir` accepts with `dir`: 1 with its name, past the first `skip` bytes, in
+ * `name` and its inode in `*ino`, 0 past the last. */
+static int reg_nth(int n, const char *dir, int (*in_dir)(const char *, const char *), uint32_t skip,
+                   char name[DEVFS_NODE_NAME_MAX], uint32_t *ino)
 {
+    uint32_t flags = spin_lock_irqsave(&reg_lock);
     const struct reg_slot *slot;
 
     for (slot = reg_head; slot; slot = slot->next) {
-        if (devfs_entry_present(&slot->entry) && in_dir(slot->name, dir) && n-- == 0) {
-            *out = slot;
-            return 1;
+        if (slot->node && in_dir(slot->name, dir) && n-- == 0) {
+            name_copy(name, slot->name + skip);
+            *ino = entry_ino(&slot->entry);
+            break;
         }
     }
-    return 0;
+    spin_unlock_irqrestore(&reg_lock, flags);
+    return slot != NULL;
+}
+
+/** Entry `*n`, from 0, of the disk nodes present now, as `reg_nth` gives one;
+ * for 0 `*n` is less by their number. */
+static int disk_nth(int *n, char name[DEVFS_NODE_NAME_MAX], uint32_t *ino)
+{
+    uint32_t flags = disks_lock();
+    int i, found = 0;
+
+    for (i = 0; !found && i < disk_node_count; i++) {
+        if (disk_node_present(i) && (*n)-- == 0) {
+            name_copy(name, disk_nodes[i].name);
+            *ino = DEVFS_INO(DEVFS_NDEV + i);
+            found = 1;
+        }
+    }
+    disks_unlock(flags);
+    return found;
 }
 
 /** Whether `name` is in /dev itself; `dir` is unused. */
@@ -3392,9 +3545,8 @@ static int in_named_dir(const char *name, const char *dir)
     return *dir == '\0' && *name == '/' && name[1] != '\0' && !in_subdir(name + 1);
 }
 
-int devfs_dirent(int n, const char **name, uint32_t *ino)
+int devfs_dirent(int n, char name[DEVFS_NODE_NAME_MAX], uint32_t *ino)
 {
-    const struct reg_slot *slot;
     int i;
 
     if (n < 0) {
@@ -3405,35 +3557,18 @@ int devfs_dirent(int n, const char **name, uint32_t *ino)
             continue;
         }
         if (n == 0) {
-            *name = dev_table[i].name;
+            name_copy(name, dev_table[i].name);
             /* The table index, as stat reports it; ttyname compares the two. */
             *ino = DEVFS_INO(i);
             return 1;
         }
         n--;
     }
-    for (i = 0; i < disk_node_count; i++) {
-        if (!disk_node_present(i)) {
-            continue;
-        }
-        if (n == 0) {
-            *name = disk_nodes[i].name;
-            *ino = DEVFS_INO(DEVFS_NDEV + i);
-            return 1;
-        }
-        n--;
-    }
-    if (reg_nth(n, "", in_root, &slot)) {
-        *name = slot->name;
-        *ino = entry_ino(&slot->entry);
-        return 1;
-    }
-    return 0;
+    return disk_nth(&n, name, ino) || reg_nth(n, "", in_root, 0, name, ino);
 }
 
-int devfs_subdir_dirent(const char *dir, int n, const char **name, uint32_t *ino)
+int devfs_subdir_dirent(const char *dir, int n, char name[DEVFS_NODE_NAME_MAX], uint32_t *ino)
 {
-    const struct reg_slot *slot;
     uint32_t skip = (uint32_t)k_strlen(dir) + 1;
     int i;
 
@@ -3443,30 +3578,25 @@ int devfs_subdir_dirent(const char *dir, int n, const char **name, uint32_t *ino
     for (i = 0; i < DEVFS_NDEV; i++) {
         if (devfs_entry_present(&dev_table[i]) && in_named_dir(dev_table[i].name, dir) &&
             n-- == 0) {
-            *name = dev_table[i].name + skip;
+            name_copy(name, dev_table[i].name + skip);
             *ino = DEVFS_INO(i);
             return 1;
         }
     }
-    if (reg_nth(n, dir, in_named_dir, &slot)) {
-        *name = slot->name + skip;
-        *ino = entry_ino(&slot->entry);
-        return 1;
-    }
-    return 0;
+    return reg_nth(n, dir, in_named_dir, skip, name, ino);
 }
 
 int devfs_subdir_present(int row)
 {
     const struct synth_dev_dir *d = synth_dev_dir_at(row);
-    const char *name;
+    char name[DEVFS_NODE_NAME_MAX];
     uint32_t ino;
     int i;
 
     if (!d) {
         return 0;
     }
-    if (d->always || devfs_subdir_dirent(d->name, 0, &name, &ino)) {
+    if (d->always || devfs_subdir_dirent(d->name, 0, name, &ino)) {
         return 1;
     }
     for (i = 0; i < synth_dev_dir_count(); i++) {
@@ -3502,51 +3632,51 @@ static int reg_name_ok(const char *name)
 
 /** Whether a node of the table, a disk or the registry already has `name`,
  * present or not, or, unless `alias`, a present character device has
- * `major` and `minor`. */
+ * `major` and `minor`. Under `reg_making`. */
 static int reg_taken(const char *name, uint16_t major, uint16_t minor, int alias)
 {
-    uint32_t rdev = devno(major, minor);
     const struct reg_slot *slot;
-    int i;
+    struct dev_found f = {NULL, DEV_TABLE, 0, NULL};
 
-    for (i = 0; i < DEVFS_NDEV; i++) {
-        if (name_eq(dev_table[i].name, name)) {
-            return 1;
-        }
+    if (table_find(name)) {
+        return 1;
     }
-    for (i = 0; i < disk_node_count; i++) {
-        if (name_eq(disk_nodes[i].name, name)) {
-            return 1;
-        }
+    if (disk_named(name, &f)) {
+        dev_found_end(&f);
+        return 1;
     }
     for (slot = reg_head; slot; slot = slot->next) {
         if (slot->node && name_eq(slot->name, name)) {
             return 1;
         }
     }
-    return !alias && devfs_name_of(0, rdev) != NULL;
+    return !alias && devfs_name_of(0, devno(major, minor), NULL);
 }
 
 /**
  * The slot a node named `name` takes: a free one of that name, else, while
  * fewer than DEVFS_SLOTS_SPARE are free, a new one, else the first free
  * one; or NULL when none is free and the heap has no room or
- * DEVFS_SLOTS_MAX slots are made. A new slot is
- * linked at the list's tail, its index and mark set, before it is returned.
+ * DEVFS_SLOTS_MAX slots are made. A slot is free once its node is gone and
+ * no open of that is under way. A new slot is linked at the list's tail, its
+ * index and mark set, before it is returned. Under `reg_making`.
  */
 static struct reg_slot *reg_slot_take(const char *name)
 {
     struct reg_slot *slot, *spare = NULL;
+    int spares = 0;
 
     for (slot = reg_head; slot; slot = slot->next) {
-        if (!slot->node && name_eq(slot->name, name)) {
+        if (slot->node || *(const volatile int *)&slot->opens != 0) {
+            continue;
+        }
+        if (name_eq(slot->name, name)) {
             return slot;
         }
-        if (!slot->node && !spare) {
-            spare = slot;
-        }
+        spare = spare ? spare : slot;
+        spares++;
     }
-    if (spare && reg_slot_free >= DEVFS_SLOTS_SPARE) {
+    if (spares >= DEVFS_SLOTS_SPARE) {
         return spare;
     }
     slot = reg_slot_count < DEVFS_SLOTS_MAX ? kzalloc(sizeof(*slot)) : NULL;
@@ -3555,20 +3685,18 @@ static struct reg_slot *reg_slot_take(const char *name)
     }
     slot->entry.name = slot->name;
     slot->index = reg_slot_count++;
-    reg_slot_free++;
-    *reg_tail = slot;
+    rcu_assign_pointer(*reg_tail, slot);
     reg_tail = &slot->next;
     return slot;
 }
 
-int32_t devfs_node_register(struct devfs_node *node)
+/** `devfs_node_register` of a node whose name a directory of /dev takes, under
+ * `reg_making`. */
+static int32_t reg_node_add(struct devfs_node *node)
 {
     struct reg_slot *slot;
     uint32_t flags;
 
-    if (!node->name || !reg_name_ok(node->name)) {
-        return -EINVAL;
-    }
     if (reg_taken(node->name, node->major, node->minor, node->alias)) {
         return -EEXIST;
     }
@@ -3589,11 +3717,30 @@ int32_t devfs_node_register(struct devfs_node *node)
     slot->alias = node->alias;
     slot->node = node;
     spin_unlock_irqrestore(&reg_lock, flags);
-    reg_slot_free--;
-    owned_drop(&slot->entry);
     vfs_seq_end_as(WALK_TABLES);
-    sysfs_dev_kick();
     return 0;
+}
+
+int32_t devfs_node_register(struct devfs_node *node)
+{
+    int32_t rc;
+
+    if (!node->name || !reg_name_ok(node->name)) {
+        return -EINVAL;
+    }
+    mutex_lock(&reg_making);
+    rc = reg_node_add(node);
+    mutex_unlock(&reg_making);
+    if (rc == 0) {
+        sysfs_dev_kick();
+    }
+    return rc;
+}
+
+/** Whether no open of the slot `arg`, whose node is gone, is under way. */
+static int reg_opens_ended(void *arg)
+{
+    return *(const volatile int *)&((const struct reg_slot *)arg)->opens == 0;
 }
 
 void devfs_node_unregister(struct devfs_node *node)
@@ -3601,29 +3748,34 @@ void devfs_node_unregister(struct devfs_node *node)
     struct reg_slot *slot;
     uint32_t flags;
 
-    vfs_seq_begin_as(WALK_TABLES);
-    for (slot = reg_head; slot; slot = slot->next) {
-        if (slot->node == node) {
-            flags = spin_lock_irqsave(&reg_lock);
-            slot->node = NULL;
-            spin_unlock_irqrestore(&reg_lock, flags);
-            reg_slot_free++;
-            owned_drop(&slot->entry);
-        }
+    mutex_lock(&reg_making);
+    for (slot = reg_head; slot && slot->node != node; slot = slot->next) {
     }
-    vfs_seq_end_as(WALK_TABLES);
+    if (slot) {
+        vfs_seq_begin_as(WALK_TABLES);
+        flags = spin_lock_irqsave(&reg_lock);
+        slot->node = NULL;
+        spin_unlock_irqrestore(&reg_lock, flags);
+        owned_drop(&slot->entry);
+        vfs_seq_end_as(WALK_TABLES);
+    }
+    mutex_unlock(&reg_making);
+    if (slot && !reg_opens_ended(slot)) {
+        (void)wq_wait_event_nointr(&reg_opens_wq, reg_opens_ended, slot);
+    }
     sysfs_dev_kick();
 }
 
 uint32_t devfs_fd_mode(struct fd_entry *e)
 {
-    const struct devfs_entry *dev;
+    struct dev_found f;
+    uint32_t mode = 0;
 
-    if (!e || e->type != FD_TYPE_DEVICE || !e->dev) {
-        return 0;
+    if (dev_of_fd(e, &f)) {
+        mode = devfs_type_bits(f.dev) | dev_mode(f.dev);
+        dev_found_end(&f);
     }
-    dev = e->dev;
-    return devfs_type_bits(dev) | dev_mode(dev);
+    return mode;
 }
 
 /** The owner and group of `dev` into `*uid` and `*gid`. */
@@ -3639,17 +3791,18 @@ static void dev_owner(const struct devfs_entry *dev, uint32_t *uid, uint32_t *gi
 
 int devfs_owner(const char *name, uint32_t *uid, uint32_t *gid)
 {
-    const struct devfs_entry *dev = name[0] != '\0' ? devfs_find(name) : NULL;
+    struct dev_found f;
 
     *uid = 0;
     *gid = 0;
     if (name[0] == '\0') {
         return 0;
     }
-    if (!dev) {
+    if (!dev_find(name, &f)) {
         return -1;
     }
-    dev_owner(dev, uid, gid);
+    dev_owner(f.dev, uid, gid);
+    dev_found_end(&f);
     return 0;
 }
 
@@ -3664,24 +3817,24 @@ void devfs_fd_owner(struct fd_entry *e, uint32_t *uid, uint32_t *gid)
 
 int devfs_fd_stat_unlocked(const struct fd_entry *e)
 {
-    return e->type == FD_TYPE_DEVICE && e->dev &&
-           (uintptr_t)e->dev - (uintptr_t)dev_table < sizeof(dev_table);
+    return e->type == FD_TYPE_DEVICE && e->dev;
 }
 
 int devfs_node_acl(const char *name, int want, int real)
 {
-    const struct devfs_entry *dev = devfs_find(name);
     const struct devfs_owned *o;
+    struct dev_found f;
     uint32_t flags;
     int rc;
 
-    if (!dev)
+    if (!dev_find(name, &f))
         return -ENOENT;
     flags = spin_lock_irqsave(&owned_lock);
-    o = owned_of(dev);
+    o = owned_of(f.dev);
     rc = o && o->acl.count ? posix_acl_permission(o->uid, o->gid, &o->acl, (uint32_t)want, real)
                            : -EAGAIN;
     spin_unlock_irqrestore(&owned_lock, flags);
+    dev_found_end(&f);
     return rc;
 }
 
@@ -3705,26 +3858,38 @@ static int devfs_acl_read(const struct devfs_entry *dev, int index, struct vfs_x
 }
 
 /**
- * Replace or remove the ACL of `dev`, with mode and ACL published together.
- * The big lock keeps the device and its owner while the ACL is decoded.
- * Allocation and freeing of an ACL run outside `owned_lock`.
+ * Replace or remove the ACL of the device `name`, with mode and ACL published
+ * together. The ACL is decoded, which may sleep, between two looks at the
+ * device: -ENOENT when it is gone by the second. Freeing of an ACL runs outside
+ * the locks.
  */
-static int devfs_acl_write(const struct devfs_entry *dev, int index, const struct vfs_xattr *arg)
+static int devfs_acl_write(const char *name, int index, const struct vfs_xattr *arg)
 {
     struct posix_acl next, old = {0, NULL};
-    struct devfs_owned *o;
-    uint32_t mode = devfs_type_bits(dev) | dev_mode(dev);
-    uint32_t uid, gid, flags;
+    const struct devfs_entry *dev;
+    struct devfs_owned *o = NULL;
+    struct dev_found f;
+    uint32_t mode, uid, gid, flags;
     int rc;
     int set = arg->op == VFS_XATTR_SET && arg->size != 0;
 
+    if (!dev_find(name, &f))
+        return -ENOENT;
+    dev = f.dev;
+    mode = devfs_type_bits(dev) | dev_mode(dev);
     dev_owner(dev, &uid, &gid);
+    dev_found_end(&f);
     rc = posix_acl_take(arg, index, 1, mode, uid, &next);
     if (!rc && next.count)
         rc = posix_acl_update_mode(&next, uid, gid, &mode);
     if (rc) {
         posix_acl_free(&next);
         return rc == 1 ? 0 : rc;
+    }
+    if (!dev_find(name, &f) || f.dev != dev) {
+        dev_found_end(&f);
+        posix_acl_free(&next);
+        return -ENOENT;
     }
     flags = spin_lock_irqsave(&owned_lock);
     o = set ? owned_take(dev) : owned_of(dev);
@@ -3736,6 +3901,7 @@ static int devfs_acl_write(const struct devfs_entry *dev, int index, const struc
         rc = -ENOSPC;
     }
     spin_unlock_irqrestore(&owned_lock, flags);
+    dev_found_end(&f);
     if (!o)
         posix_acl_free(&next);
     posix_acl_free(&old);
@@ -3744,35 +3910,36 @@ static int devfs_acl_write(const struct devfs_entry *dev, int index, const struc
 
 int devfs_node_xattr(const char *name, struct vfs_xattr *arg)
 {
-    const struct devfs_entry *dev = devfs_find(name);
     int index = posix_acl_index(arg->name);
+    struct dev_found f;
     uint32_t flags;
     int rc;
 
-    if (!dev)
+    if (!dev_find(name, &f))
         return -ENOENT;
-    if (!index && arg->op != VFS_XATTR_LIST)
-        return -EOPNOTSUPP;
-    if (arg->op >= VFS_XATTR_SET)
-        return devfs_acl_write(dev, index, arg);
+    if ((!index && arg->op != VFS_XATTR_LIST) || arg->op >= VFS_XATTR_SET) {
+        dev_found_end(&f);
+        return index ? devfs_acl_write(name, index, arg) : -EOPNOTSUPP;
+    }
     flags = spin_lock_irqsave(&owned_lock);
-    rc = devfs_acl_read(dev, index, arg);
+    rc = devfs_acl_read(f.dev, index, arg);
     spin_unlock_irqrestore(&owned_lock, flags);
+    dev_found_end(&f);
     return rc;
 }
 
 int32_t devfs_setattr(const char *name, uint32_t mode, uint32_t uid, uint32_t gid)
 {
-    const struct devfs_entry *dev = name[0] != '\0' ? devfs_find(name) : NULL;
     struct devfs_owned *o;
+    struct dev_found f;
     uint32_t flags;
     int rc = 0;
 
-    if (!dev) {
+    if (name[0] == '\0' || !dev_find(name, &f)) {
         return -ENOENT;
     }
     flags = spin_lock_irqsave(&owned_lock);
-    o = owned_take(dev);
+    o = owned_take(f.dev);
     if (o) {
         if (mode != (uint32_t)-1) {
             if (o->acl.count)
@@ -3788,6 +3955,7 @@ int32_t devfs_setattr(const char *name, uint32_t mode, uint32_t uid, uint32_t gi
         }
     }
     spin_unlock_irqrestore(&owned_lock, flags);
+    dev_found_end(&f);
     return o ? rc : -ENOSPC;
 }
 
