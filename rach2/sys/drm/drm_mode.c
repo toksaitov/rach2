@@ -10,6 +10,7 @@
 
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
+#include "../lib/refcount.h"
 #include "../mm/kheap.h"
 #include "../mm/usercopy.h"
 #include "../proc/process.h"
@@ -245,7 +246,7 @@ struct drm_mode_object *drm_mode_object_find(struct drm_device *dev, struct drm_
         return NULL;
     }
     if (obj->type == DRM_MODE_OBJECT_FB || obj->type == DRM_MODE_OBJECT_BLOB) {
-        obj->refs++;
+        ref_get(&obj->refs);
     }
     return obj;
 }
@@ -603,7 +604,7 @@ struct drm_property_blob *drm_property_lookup_blob(struct drm_device *dev, uint3
 struct drm_property_blob *drm_property_blob_get(struct drm_property_blob *blob)
 {
     if (blob) {
-        blob->base.refs++;
+        ref_get(&blob->base.refs);
     }
     return blob;
 }
@@ -611,16 +612,24 @@ struct drm_property_blob *drm_property_blob_get(struct drm_property_blob *blob)
 void drm_property_blob_put(struct drm_property_blob *blob)
 {
     struct drm_property_blob **link;
+    struct drm_device *dev;
 
-    if (!blob || --blob->base.refs > 0) {
+    if (!blob || ref_put_unless_last(&blob->base.refs)) {
         return;
     }
-    for (link = &blob->dev->mode_config.blobs; *link; link = &(*link)->next) {
+    dev = blob->dev;
+    drm_modeset_lock_nointr(dev);
+    if (!ref_put(&blob->base.refs)) {
+        drm_modeset_unlock(dev);
+        return;
+    }
+    for (link = &dev->mode_config.blobs; *link; link = &(*link)->next) {
         if (*link == blob) {
             *link = blob->next;
             break;
         }
     }
+    drm_modeset_unlock(dev);
     kfree(blob->data);
     kfree(blob);
 }
@@ -1357,27 +1366,35 @@ int32_t drm_plane_create_color_properties(struct drm_plane *plane, uint32_t enco
 void drm_framebuffer_get(struct drm_framebuffer *fb)
 {
     if (fb) {
-        fb->base.refs++;
+        ref_get(&fb->base.refs);
     }
 }
 
 void drm_framebuffer_put(struct drm_framebuffer *fb)
 {
     struct drm_framebuffer **link;
+    struct drm_device *dev;
     int i;
 
-    if (!fb || --fb->base.refs > 0) {
+    if (!fb || ref_put_unless_last(&fb->base.refs)) {
         return;
     }
-    for (link = &fb->dev->mode_config.fbs; *link; link = &(*link)->next) {
+    dev = fb->dev;
+    drm_modeset_lock_nointr(dev);
+    if (!ref_put(&fb->base.refs)) {
+        drm_modeset_unlock(dev);
+        return;
+    }
+    for (link = &dev->mode_config.fbs; *link; link = &(*link)->next) {
         if (*link == fb) {
             *link = fb->next;
             break;
         }
     }
-    if (fb->dev->mode_config.fb_destroy) {
-        fb->dev->mode_config.fb_destroy(fb);
+    if (dev->mode_config.fb_destroy) {
+        dev->mode_config.fb_destroy(fb);
     }
+    drm_modeset_unlock(dev);
     for (i = 0; i < 4; i++) {
         drm_gem_object_put(fb->obj[i]);
     }
