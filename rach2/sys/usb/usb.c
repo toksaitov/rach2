@@ -489,10 +489,9 @@ void usb_call_end(void)
  * class drivers. The caller holds `usb_pass_mutex`, holds no other lock and
  * has interrupts on, and they stay on: a spinlock's hold alone turns them off.
  *
- * A pass takes the big lock only for a call of a class driver of
- * `usb_class_drivers` and to add an input device or take one away
- * (`usb_call_begin`), so a stick, a hub, a keyboard or a mouse is served
- * however long another processor holds it.
+ * A pass takes the big lock only to add an input device or take one away
+ * (`usb_call_begin`), so a stick, a hub, a camera, a keyboard or a mouse is
+ * served however long another processor holds it.
  *
  * A pass that took events no interrupt was raised for counts as a fallback:
  * none asked for the pass, no acknowledgement waited for its drains, and none

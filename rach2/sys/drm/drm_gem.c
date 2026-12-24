@@ -11,6 +11,7 @@
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
 #include "../mm/kheap.h"
+#include "../mm/paging.h"
 
 /* ------------------------------------------------------------------------
  * References
@@ -413,11 +414,17 @@ void drm_gem_object_init(struct drm_device *dev, struct drm_gem_object *obj, uin
     obj->funcs = funcs;
     obj->resv = &obj->resv_own;
     dma_resv_init(&obj->resv_own);
+    vm_spaces_init(&obj->spaces);
     drm_dev_get(dev);
     flags = spin_lock_irqsave(&dev->object_lock);
     obj->dev_next = dev->objects;
     dev->objects = obj;
     spin_unlock_irqrestore(&dev->object_lock, flags);
+}
+
+struct vm_spaces *drm_gem_object_spaces(void *obj)
+{
+    return &((struct drm_gem_object *)obj)->spaces;
 }
 
 void drm_gem_object_get(struct drm_gem_object *obj)
@@ -468,6 +475,7 @@ void drm_gem_object_put(struct drm_gem_object *obj)
     }
     spin_unlock_irqrestore(&dev->object_lock, flags);
     dma_resv_fini(&obj->resv_own);
+    paging_spaces_free(&obj->spaces);
     if (obj->funcs && obj->funcs->free) {
         obj->funcs->free(obj);
     } else {
@@ -855,7 +863,10 @@ static void shmem_vm_put(void *obj)
     drm_gem_object_put((struct drm_gem_object *)obj);
 }
 
-static const struct vm_device_ops shmem_vm_ops = {shmem_vm_page, shmem_vm_put, NULL, 0, NULL, 0};
+/* Its frames are under the table's own lock, and an import's exporter gives
+ * them under its own. */
+static const struct vm_device_ops shmem_vm_ops = {
+    shmem_vm_page, shmem_vm_put, NULL, 0, drm_gem_object_spaces, 1};
 
 /** The `mmap` of a shmem object: a device region over its frames. */
 static int32_t shmem_obj_mmap(struct drm_gem_object *obj, vma_t *vma)

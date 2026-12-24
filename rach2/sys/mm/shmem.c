@@ -1204,6 +1204,22 @@ void shmem_free(struct shmem *sh)
     free_all(sh, 0);
 }
 
+void shmem_move(struct shmem *to, struct shmem *from)
+{
+    uint32_t flags = spin_lock_irqsave(&from->lock);
+
+    to->leaves = from->leaves;
+    to->nleaves = from->nleaves;
+    to->npages = from->npages;
+    to->held = from->held;
+    to->size = from->size;
+    from->leaves = NULL;
+    from->nleaves = 0;
+    from->npages = 0;
+    from->held = 0;
+    spin_unlock_irqrestore(&from->lock, flags);
+}
+
 void shmem_free_yielding(struct shmem *sh)
 {
     free_all(sh, 1);

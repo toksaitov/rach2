@@ -292,9 +292,11 @@ int usb_core_waiting(void);
  * (`usb_sysfs_interface`); a device /sys has not shown within a second is
  * attached without it.
  *
- * `attach`, `completion`, `gone` and `detach` run in a pass of the USB thread,
- * under the big lock, which the core takes for each call (`usb_call_begin`),
- * and must not sleep. `match`, which reads the function alone and holds no
+ * `attach`, `completion`, `gone` and `detach` run in a pass of the USB
+ * thread, one at a time, without the big lock, and must not sleep but for a
+ * mutex whose holders do not wait for the stack: a driver keeps what they
+ * share with its calls from process context under a lock of its own, as
+ * Linux's drivers do. `match`, which reads the function alone and holds no
  * lock, returns 1 to claim it and 0 to pass it by; `attach` returns 0, or
  * -errno, after which the driver is called no more for that function. The core
  * routes every completion on an endpoint the function opened to the driver's
@@ -319,8 +321,11 @@ int usb_core_waiting(void);
  * The calls from process context may run beside a pass, which they and the
  * core keep apart by a lock of the core's own: once a call of a function's
  * has been refused with -ENODEV every later one is, and no transfer is taken
- * that the removal does not retire. The driver keeps `detach` out while it
- * enters one with the function's record, by the big lock.
+ * that the removal does not retire. The function's record must outlive the
+ * call. A driver that makes a call that waits takes a hold of the record
+ * first (`usb_core_function_get`), under the lock of its own under which
+ * `detach` forgets the record, lets go of the lock, and gives the hold back
+ * after the call; one that only submits may keep that lock for the call.
  */
 
 /* The longest data stage of a control request a class driver sends: one
@@ -390,6 +395,18 @@ struct usb_class_driver {
  * by NULL (`drivers.c`, which no host test compiles, so that one that
  * compiles the core gives its own). */
 extern const struct usb_class_driver *const usb_class_drivers[];
+
+/**
+ * Hold the record of `function` for a call that waits, as Linux's
+ * `usb_get_intf` holds an interface: the record stays until
+ * `usb_core_function_put`, though the function may go. Returns 0, or
+ * -ENODEV with no hold once the function is gone. The caller knows that
+ * `detach` has not returned.
+ */
+int usb_core_function_get(struct usb_function *function);
+
+/** Give back the hold `usb_core_function_get` took. */
+void usb_core_function_put(struct usb_function *function);
 
 /**
  * Send a control request on the function's device and sleep until it ends.

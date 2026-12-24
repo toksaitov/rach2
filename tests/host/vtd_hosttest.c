@@ -7,6 +7,7 @@
  * host-deps: tests/host/compat/kheap_host.c
  * host-deps: tests/host/compat/spinlock_host.c
  * host-deps: tests/host/compat/hrtimer_host.c
+ * host-deps: tests/host/compat/mutex_none.c
  *
  * The model is written from the VT-d specification. Each unit has its
  * register file, the root and remapping table pointers it latched, and

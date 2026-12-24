@@ -41,13 +41,15 @@
 /* The id a map does not cover reads as at boot, Linux's overflowuid and gid. */
 #define NS_OVERFLOW_ID 65534u
 
-/* What every namespace has: its references, its inode number in nsfs, its
- * kind, and the user namespace that owns it, NULL for the first. */
+/* What every namespace has, its first member: its references, its inode number
+ * in nsfs, its kind, and the user namespace that owns it, NULL for the first.
+ */
 struct ns_common {
     volatile unsigned int refs; /* refcount.h */
     uint32_t inum;
     uint32_t kind;
     struct userns *owner;
+    struct rcu_head rcu; /* for its free (`ns_put`) */
 };
 
 /* `count` ids from `first` in the namespace are the kernel's from `lower`. */
@@ -121,7 +123,6 @@ struct pidns {
     /* PID allocation is open, as Linux's PIDNS_ADDING, even before init
      * is published; cleared at init's death or the last PID's release. */
     int adding;
-    struct rcu_head rcu; /* for its free (`ns_put`) */
     /* The records with a number in it, in the order of the numbers, as
      * Linux's `idr` holds them: `pid_order` of its level in each
      * (`pid_order_from`). Under the list lock (process.h). */
@@ -604,7 +605,8 @@ void ns_get(struct ns_common *c);
 
 /**
  * Drop a reference to `c`, which may be NULL. The last one frees the
- * namespace and does what the end of its kind does: a mount namespace's
+ * namespace a grace period later, for a walk that stands on its file
+ * (fs/nsfs.c), and does what the end of its kind does: a mount namespace's
  * mounts and bit go (`vfs_mntns_gone`), a network or IPC namespace's
  * objects are let go (`net_ns_gone`, `ipc_ns_gone`), and the references it
  * had to its owner, and to its parent for a user or PID namespace, are

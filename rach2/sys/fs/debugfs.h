@@ -26,8 +26,9 @@ typedef int32_t (*debugfs_open_fn)(fd_entry_t *e, int flags);
  * A text file's hooks, Linux's seq_file with a write. `show` writes the
  * text of the registrant's `data` into the `cap` bytes at `buf`, as far as
  * they go, and returns the whole text's length, or -errno, which the read
- * returns; it is called with NULL and 0 to size the text, then again, and
- * does not sleep. A read from offset 0 makes the text anew, as seq_read
+ * returns; it is called with NULL and 0 to size the text, then again, one
+ * reader of an open at a time, and may sleep for a lock of the data's. A
+ * read from offset 0 makes the text anew, as seq_read
  * does. `store` takes a write of `len` bytes from the user's `buf` and
  * returns `len` or -errno; it may sleep. A file without `store` answers a
  * write with EINVAL.
@@ -38,9 +39,10 @@ struct debugfs_text_ops {
 };
 
 /* A registrant's hold on what its files' data belong to: `get` runs as
- * each node below its directory is made and `put` as each is freed, once
- * nothing holds the node, so the data outlive every walk and every open
- * description that reaches them. */
+ * each node below its directory is made and `put` once nothing holds the
+ * node, so the data outlive every open description that reaches them. `get`
+ * runs under a spinlock and does nothing but count; `put` may sleep and runs
+ * with or without the big lock. */
 struct debugfs_owner {
     void (*get)(void *owner);
     void (*put)(void *owner);
@@ -53,8 +55,8 @@ struct debugfs_owner {
  * file binds `ops` to the descriptor with `priv` set to `data`, then calls
  * `open` unless it is NULL. 0; -EINVAL for an empty path, an empty, `.` or
  * `..` component or one past DEBUGFS_NAME_MAX, or NULL `ops`; -EEXIST for a
- * path that is there; -ENOTDIR for a file on the way; or -ENOMEM. Under the
- * big kernel lock; does not sleep.
+ * path that is there; -ENOTDIR for a file on the way; or -ENOMEM. Needs no
+ * lock of the caller's; does not sleep.
  */
 int32_t debugfs_create_file(const char *path, uint32_t mode, const struct file_ops *ops,
                             debugfs_open_fn open, void *data);
@@ -85,8 +87,8 @@ int32_t debugfs_create_symlink(const char *path, const char *target);
  * Take the file or the directory `path`, and everything below it, out of
  * debugfs at once. A descriptor open on a file taken out keeps its
  * operations and `priv`, as on Linux, so the registrant keeps what they use
- * until the last close. Nothing for a path that is not there. Under the big
- * kernel lock.
+ * until the last close. Nothing for a path that is not there. Needs no lock of
+ * the caller's.
  */
 void debugfs_remove(const char *path);
 

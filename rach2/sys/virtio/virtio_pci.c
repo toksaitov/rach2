@@ -142,6 +142,7 @@ struct virtio_pci {
     uint16_t command; /* the command word before the probe, less bus mastering */
     int claimed;      /* the probe made the kernel the function's PCI owner */
     int held;         /* a driver has `dev`, from virtio_pci_find to virtio_put */
+    int bound;        /* the transport has it, from its probe to the end of its unbinding */
     int gone;         /* unbound: its windows given back, its registers out of reach */
     struct vp_window common, notify, isr, device;
     uint32_t notify_mult; /* bytes between queues' notification addresses */
@@ -170,9 +171,10 @@ static struct virtio_pci *vp_list;
 static int vp_probed; /* whether `virtio_pci_probe` has run */
 static struct vp_slot vp_slots[VP_SLOTS];
 
-/* The slots' owners and counts, which a handler without the big lock reads
- * while vp_msix_free, under it, gives a slot back, and the links of `vp_list`,
- * which the INTx line's handler follows (`vp_line_inflight`). */
+/* The slots' owners and counts, the links of `vp_list`, which the INTx line's
+ * handler follows (`vp_line_inflight`), and each record's `held` and `bound`.
+ * The list changes under `pci_rescan_lock` too, by which a bind and an unbind
+ * keep the record they found. */
 static struct spinlock vp_slots_lock = SPINLOCK_INIT_NAMED("virtio_slots_lock");
 
 /** The record behind `d`. */
@@ -645,12 +647,33 @@ static void vp_intx(isr_params_t *p)
 /** Free slots: how many. */
 static int vp_slots_free(void)
 {
+    uint32_t flags = spin_lock_irqsave(&vp_slots_lock);
     int k, n = 0;
 
     for (k = 0; k < VP_SLOTS; k++) {
         n += vp_slots[k].vp == 0;
     }
+    spin_unlock_irqrestore(&vp_slots_lock, flags);
     return n;
+}
+
+/** Give `vp` a free slot for `target`: its number, or -1 when another device
+ * has taken the last one meanwhile. */
+static int vp_slot_take(struct virtio_pci *vp, int target)
+{
+    uint32_t flags = spin_lock_irqsave(&vp_slots_lock);
+    int k;
+
+    for (k = 0; k < VP_SLOTS && vp_slots[k].vp; k++) {
+    }
+    if (k < VP_SLOTS) {
+        vp_slots[k].target = target;
+        vp_slots[k].vp = vp;
+    } else {
+        k = -1;
+    }
+    spin_unlock_irqrestore(&vp_slots_lock, flags);
+    return k;
 }
 
 /** Set or clear the Interrupt Disable bit of `vp`'s command word. */
@@ -729,8 +752,7 @@ static uint32_t vp_msix_map(struct virtio_pci *vp)
  */
 static int vp_msix_take(struct virtio_pci *vp, int n)
 {
-    int e, k = 0, vector;
-    uint32_t flags;
+    int e, k, vector;
 
     if (pci_msix_hold(&vp->pci) != 0) {
         return -1;
@@ -741,16 +763,14 @@ static int vp_msix_take(struct virtio_pci *vp, int n)
             vp_msix_free(vp);
             return -1;
         }
-        while (vp_slots[k].vp) {
-            k++;
-        }
-        flags = spin_lock_irqsave(&vp_slots_lock);
-        vp_slots[k].target = e == 0                    ? VP_TARGET_CONFIG
-                             : vp->mode == VP_IRQ_MSIX ? e - 1
-                                                       : VP_TARGET_QUEUES;
-        vp_slots[k].vp = vp;
-        spin_unlock_irqrestore(&vp_slots_lock, flags);
         vp->vector[e] = vector;
+        k = vp_slot_take(vp, e == 0                    ? VP_TARGET_CONFIG
+                             : vp->mode == VP_IRQ_MSIX ? e - 1
+                                                       : VP_TARGET_QUEUES);
+        if (k < 0) {
+            vp_msix_free(vp);
+            return -1;
+        }
         vp->slot[e] = k;
         vp->nentries = e + 1;
         register_isr_handler((uint8_t)vector, vp_slot_handler[k], vp->dev.name);
@@ -1007,16 +1027,29 @@ static int vp_shm_region(struct virtio_dev *d, uint8_t id, uint64_t *addr, uint6
     return -ENOENT;
 }
 
-/** The driver has let go of `d`: an unbound record is freed now, a bound
- * one stays on the list for the next driver; `put` of virtio.h. */
+/** End the use `*use` of `vp`, its `held` or its `bound`: the record is freed
+ * with the later of the two. */
+static void vp_let_go(struct virtio_pci *vp, int *use)
+{
+    uint32_t flags = spin_lock_irqsave(&vp_slots_lock);
+    int last;
+
+    *use = 0;
+    last = !vp->held && !vp->bound;
+    spin_unlock_irqrestore(&vp_slots_lock, flags);
+    if (last) {
+        kfree(vp);
+    }
+}
+
+/** The driver has let go of `d`: a record the unbind is done with is freed
+ * now, any other stays for the next driver or the unbind's end; `put` of
+ * virtio.h. Needs no big lock. */
 static void vp_put(struct virtio_dev *d)
 {
     struct virtio_pci *vp = vp_of(d);
 
-    vp->held = 0;
-    if (vp->gone) {
-        kfree(vp);
-    }
+    vp_let_go(vp, &vp->held);
 }
 
 /** Turn the function's bus mastering on or off; `dma_enable` of virtio.h.
@@ -1574,7 +1607,8 @@ static int vp_is_virtio(const pci_device_t *p)
            p->device_id <= VP_MODERN_LAST;
 }
 
-/** The record of the function `p`, or NULL when the transport has none. */
+/** The record of the function `p`, or NULL when the transport has none. The
+ * caller has `pci_rescan_lock`. */
 static struct virtio_pci *vp_record(const pci_device_t *p)
 {
     struct virtio_pci *vp;
@@ -1625,7 +1659,7 @@ static int vp_acknowledge(struct virtio_pci *vp)
  * 0, or -ENOMEM, -EIO, -ETIMEDOUT, or the error of showing it in /sys,
  * with nothing of it left: no record, binding, window or PCI claim, and
  * its command word as it was, less the bus mastering of a function whose
- * capabilities were mapped.
+ * capabilities were mapped. The caller has `pci_rescan_lock`.
  */
 static int vp_probe_one(const pci_device_t *p, struct virtio_pci **out)
 {
@@ -1640,9 +1674,9 @@ static int vp_probe_one(const pci_device_t *p, struct virtio_pci **out)
         return -ENOMEM;
     }
     vp->pci = *p;
+    vp->bound = 1;
     vp->dev.ops = &vp_ops;
     vp->dev.dma_max = VIRTIO_DMA_ANY;
-    vp->dev.notify_unlocked = 1;
     vp->dev.config_atomic = 1;
     vp->dev.transport = vp;
     vp->dev.id = vp_type(p);
@@ -1702,6 +1736,14 @@ static int vp_key(const pci_device_t *p)
     return (int)p->bus << 8 | p->device << 3 | p->function;
 }
 
+/** Whether the driver of the device type `id` still takes a device and lets
+ * go of it under the big lock: the disks', the console's and the input
+ * devices'. */
+static int vp_child_big(uint16_t id)
+{
+    return id == VIRTIO_ID_BLOCK || id == VIRTIO_ID_CONSOLE || id == VIRTIO_ID_INPUT;
+}
+
 /**
  * Let go of the function of `vp`, as Linux's virtio_pci_remove does when
  * the function is unbound from virtio-pci: its child driver removed first
@@ -1714,7 +1756,7 @@ static int vp_key(const pci_device_t *p)
  * turned off after a reset that did not finish (`dma_enable`), and the
  * function shown unbound with its "unbind" uevent. The record is freed
  * now, or at the driver's virtio_put while one still holds it. May sleep,
- * in the child's removal.
+ * in the child's removal. The caller has `pci_rescan_lock`.
  */
 static void vp_unbind(struct virtio_pci *vp)
 {
@@ -1724,7 +1766,15 @@ static void vp_unbind(struct virtio_pci *vp)
     int key = vp_key(&vp->pci);
 
     if (vp->dev.removed) {
+        int big = vp_child_big(vp->dev.id);
+
+        if (big) {
+            bkl_enter();
+        }
         vp->dev.removed(&vp->dev);
+        if (big) {
+            bkl_exit();
+        }
     }
     (void)virtio_reset(&vp->dev);
     if (vp->mode != VP_IRQ_NONE) {
@@ -1740,15 +1790,13 @@ static void vp_unbind(struct virtio_pci *vp)
     }
     spin_unlock_irqrestore(&vp_slots_lock, flags);
     vp_line_wait();
-    vp_detach(vp);
     vp->gone = 1;
+    vp_detach(vp);
     sysfs_pci_unbind(key);
     (void)sysfs_pci_uevent(key, "unbind");
     klog(KLOG_INFO, "virtio", "unbound: %s: %02x:%02x.%d", vp->dev.name, pdev.bus, pdev.device,
          pdev.function);
-    if (!vp->held) {
-        kfree(vp);
-    }
+    vp_let_go(vp, &vp->bound);
 }
 
 /** Whether the `n` bytes at `text` are the whole of the string `word`. */
@@ -1806,17 +1854,14 @@ static int vp_name_function(const char *buf, uint32_t len, pci_device_t *out)
     return -ENODEV;
 }
 
-/* Whether a write of the driver's files is under way; the unbind may sleep
- * in the child's removal, and a second write waits for none. */
-static int vp_busy;
-
 /**
  * Take the function `p` as at boot (`vp_probe_one`), then give its device
  * to the driver of its type, as Linux's bus then probes the virtio
  * drivers: -ENODEV for a function that is no virtio function or whose
  * driver_override names another driver, -EBUSY for one the transport or
  * another driver has; else the probe's error. The child driver's failure
- * leaves the function bound to virtio-pci, as on Linux.
+ * leaves the function bound to virtio-pci, as on Linux. The caller has
+ * `pci_rescan_lock`.
  */
 static int vp_bind(const pci_device_t *p)
 {
@@ -1836,8 +1881,16 @@ static int vp_bind(const pci_device_t *p)
     }
     probe = virtio_driver_for(vp->dev.id);
     if (probe) {
+        int big = vp_child_big(vp->dev.id);
+
         vp->held = 1;
+        if (big) {
+            bkl_enter();
+        }
         k = (int)probe(&vp->dev);
+        if (big) {
+            bkl_exit();
+        }
         if (k != 0) {
             klog(KLOG_WARN, "virtio", "bind: %s: its driver refused it: error %d", vp->dev.name, k);
         }
@@ -1854,22 +1907,17 @@ static int32_t vp_store_bind(void *obj, int arg, const char *buf, uint32_t len)
 
     (void)obj;
     (void)arg;
+    pci_rescan_lock();
     k = vp_name_function(buf, len, &p);
-    if (k != 0) {
-        return k;
+    if (k == 0) {
+        k = vp_bind(&p);
     }
-    if (vp_busy) {
-        return -EBUSY;
-    }
-    vp_busy = 1;
-    k = vp_bind(&p);
-    vp_busy = 0;
+    pci_rescan_unlock();
     return k != 0 ? k : (int32_t)len;
 }
 
 /** /sys/bus/pci/drivers/virtio-pci/unbind: let go of the function named
- * (`vp_unbind`); -ENODEV for one the transport does not have, -EBUSY while
- * another write of the directory sleeps. */
+ * (`vp_unbind`); -ENODEV for one the transport does not have. */
 static int32_t vp_store_unbind(void *obj, int arg, const char *buf, uint32_t len)
 {
     pci_device_t p;
@@ -1878,45 +1926,27 @@ static int32_t vp_store_unbind(void *obj, int arg, const char *buf, uint32_t len
 
     (void)obj;
     (void)arg;
+    pci_rescan_lock();
     k = vp_name_function(buf, len, &p);
-    if (k != 0) {
-        return k;
+    vp = k == 0 ? vp_record(&p) : NULL;
+    if (vp) {
+        vp_unbind(vp);
     }
-    vp = vp_record(&p);
-    if (!vp) {
-        return -ENODEV;
-    }
-    if (vp_busy) {
-        return -EBUSY;
-    }
-    vp_busy = 1;
-    vp_unbind(vp);
-    vp_busy = 0;
-    return (int32_t)len;
+    pci_rescan_unlock();
+    return vp ? (int32_t)len : k != 0 ? k : -ENODEV;
 }
 
-static const struct sysfs_attr vp_attr_bind = {"bind", 0200u, NULL, vp_store_bind};
-static const struct sysfs_attr vp_attr_unbind = {"unbind", 0200u, NULL, vp_store_unbind};
-
-/** The directory `name` below `parent`, made when it is not there yet: its
- * handle, or -errno. */
-static int vp_dir_at(int parent, const char *name)
-{
-    int h;
-
-    if (parent <= 0) {
-        return parent < 0 ? parent : -ENOENT;
-    }
-    h = sysfs_node_child(parent, name, (int)k_strlen(name));
-    return h > 0 ? h : sysfs_add_dir(parent, name);
-}
+static const struct sysfs_attr vp_attr_bind = {"bind", 0200u | SYSFS_STORE_FREE, NULL,
+                                               vp_store_bind};
+static const struct sysfs_attr vp_attr_unbind = {"unbind", 0200u | SYSFS_STORE_FREE, NULL,
+                                                 vp_store_unbind};
 
 /** Make /sys/bus/pci/drivers/virtio-pci with `bind` and `unbind`, as Linux
  * registers the driver whether or not a function is there for it. A
  * failure leaves the functions to the boot's probe alone, with a record. */
 static void vp_sys_start(void)
 {
-    int dir = vp_dir_at(vp_dir_at(sysfs_anchor(SYSFS_BUS_PCI, 0), "drivers"), "virtio-pci");
+    int dir = sysfs_dir_at(sysfs_dir_at(sysfs_anchor(SYSFS_BUS_PCI, 0), "drivers"), "virtio-pci");
 
     if (dir < 0 || sysfs_add_attr(dir, &vp_attr_bind, NULL, 0) < 0 ||
         sysfs_add_attr(dir, &vp_attr_unbind, NULL, 0) < 0) {
@@ -1934,28 +1964,24 @@ int virtio_pci_probe(void)
         vp_sys_start();
     }
     vp_probed = 1;
+    pci_rescan_lock();
     for (i = 0; pci_nth(i, &p); i++) {
         if (vp_is_virtio(&p) && !vp_record(&p) && vp_probe_one(&p, NULL) == 0) {
             n++;
         }
     }
+    pci_rescan_unlock();
     return n;
 }
 
 int virtio_pci_bind(uint8_t bus, uint8_t devfn)
 {
     pci_device_t p;
-    int i, k;
+    int i;
 
     for (i = 0; pci_nth(i, &p); i++) {
         if (p.bus == bus && (uint8_t)(p.device << 3 | p.function) == devfn) {
-            if (vp_busy) {
-                return -EBUSY;
-            }
-            vp_busy = 1;
-            k = vp_bind(&p);
-            vp_busy = 0;
-            return k;
+            return vp_bind(&p);
         }
     }
     return -ENODEV;
@@ -1967,12 +1993,7 @@ int virtio_pci_unbind(uint8_t bus, uint8_t devfn)
 
     for (vp = vp_list; vp; vp = vp->next) {
         if (vp->pci.bus == bus && (uint8_t)(vp->pci.device << 3 | vp->pci.function) == devfn) {
-            if (vp_busy) {
-                return -EBUSY;
-            }
-            vp_busy = 1;
             vp_unbind(vp);
-            vp_busy = 0;
             return 0;
         }
     }
@@ -1982,18 +2003,20 @@ int virtio_pci_unbind(uint8_t bus, uint8_t devfn)
 int virtio_pci_find(uint16_t id, int nth, struct virtio_dev **out)
 {
     struct virtio_pci *vp;
+    uint32_t flags;
 
     if (!vp_probed) {
         virtio_pci_probe();
     }
-    for (vp = vp_list; vp; vp = vp->next) {
-        if (vp->dev.id == id && nth-- == 0) {
-            vp->held = 1;
-            *out = &vp->dev;
-            return 0;
-        }
+    flags = spin_lock_irqsave(&vp_slots_lock);
+    for (vp = vp_list; vp && (vp->dev.id != id || nth-- != 0); vp = vp->next) {
     }
-    return -ENODEV;
+    if (vp) {
+        vp->held = 1;
+        *out = &vp->dev;
+    }
+    spin_unlock_irqrestore(&vp_slots_lock, flags);
+    return vp ? 0 : -ENODEV;
 }
 
 const pci_device_t *virtio_pci_function(const struct virtio_dev *d)

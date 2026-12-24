@@ -12,7 +12,11 @@
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
 #include "../lib/kstd.h"
+#include "../lib/rcu.h"
+#include "../lib/refcount.h"
+#include "../lib/spinlock.h"
 #include "../mm/kheap.h"
+#include "../proc/mutex.h"
 #include "../rtc.h"
 
 /* The magic number statfs reports, Linux's PSTOREFS_MAGIC. */
@@ -22,9 +26,12 @@
 #define PS_IFREG 0100000u
 
 /*
- * A file, or the root directory. `refs` counts the walks and the open
- * descriptions that hold a file; one unlinked is off the list and is freed
- * by its last put. The root lasts the life of the kernel.
+ * A file, or the root directory. `refs` counts the list's own reference, and
+ * the walks and the open descriptions that hold a file; one unlinked is off the
+ * list without the list's, and its last put frees it a grace period later, for
+ * a walk that found it and holds nothing (`ps_lookup_rcu`). The root lasts the
+ * life of the kernel. `next`, `removed` and what a setattr or a truncation
+ * changes are under `files_lock`; the rest stays as it was made.
  */
 struct pstore_file {
     char name[48];
@@ -34,19 +41,23 @@ struct pstore_file {
     uint32_t size;       /* saved record length */
     uint64_t inode_size; /* stat size after truncation */
     uint64_t ino;
-    int64_t time_s, time_ns;   /* mtime: the record's, else made_ */
-    int64_t ctime_s, ctime_ns; /* ctime: mtime's until a setattr sets it */
-    int64_t made_s, made_ns;   /* atime: when the file was made, the first mount */
-    uint32_t mode;             /* the permission bits: 0444, the root's 0750 */
-    uint32_t uid, gid;         /* root's until a chown */
-    uint32_t refs;
+    int64_t time_s, time_ns;    /* mtime: the record's, else made_ */
+    int64_t ctime_s, ctime_ns;  /* ctime: mtime's until a setattr sets it */
+    int64_t made_s, made_ns;    /* atime: when the file was made, the first mount */
+    uint32_t mode;              /* the permission bits: 0444, the root's 0750 */
+    uint32_t uid, gid;          /* root's until a chown */
+    volatile unsigned int refs; /* refcount.h */
     int removed;
     struct pstore_file *next;
+    struct rcu_head rcu;
 };
 
 static struct pstore_file root;
 static struct pstore_file *files; /* in the order they were found */
 static uint64_t last_ino = 1;
+
+/* The list and the attributes of its files and of the root, a leaf. */
+static struct spinlock files_lock = SPINLOCK_INIT_NAMED("pstore_files");
 
 /** Whether the strings `a` and `b` are the same. */
 static int same(const char *a, const char *b)
@@ -84,7 +95,7 @@ static void put_str(char *s, uint32_t cap, uint32_t *at, const char *t)
 int pstore_record_add(const struct pstore_record *r)
 {
     struct pstore_file *f = kzalloc(sizeof(*f)), **link;
-    uint32_t at = 0;
+    uint32_t at = 0, flags;
 
     if (!f) {
         kfree(r->buf);
@@ -101,13 +112,16 @@ int pstore_record_add(const struct pstore_record *r)
     f->id = r->id;
     f->buf = r->buf;
     f->inode_size = f->size = r->size;
-    f->ino = ++last_ino;
     f->time_s = f->ctime_s = r->sec;
     f->time_ns = f->ctime_ns = r->sec != 0 ? r->nsec : 0;
     f->mode = 0444u;
+    f->refs = 1;
+    flags = spin_lock_irqsave(&files_lock);
+    f->ino = ++last_ino;
     for (link = &files; *link; link = &(*link)->next) {
     }
     *link = f;
+    spin_unlock_irqrestore(&files_lock, flags);
     return 0;
 }
 
@@ -117,13 +131,24 @@ static struct pstore_file *node_of(void *node)
     return node ? (struct pstore_file *)node : &root;
 }
 
-/** Free a file taken off the list once nothing holds it. */
-static void settle(struct pstore_file *f)
+/** Free the file whose last reference went a grace period ago. */
+static void file_free(struct rcu_head *head)
 {
-    if (f != &root && f->removed && f->refs == 0) {
-        kfree(f->buf);
-        kfree(f);
+    struct pstore_file *f =
+        (struct pstore_file *)(void *)((char *)head - offsetof(struct pstore_file, rcu));
+
+    kfree(f->buf);
+    kfree(f);
+}
+
+/** The file `name`, not held, or NULL, under `files_lock`. */
+static struct pstore_file *file_named(const char *name)
+{
+    struct pstore_file *f;
+
+    for (f = files; f && !same(f->name, name); f = f->next) {
     }
+    return f;
 }
 
 /** The `lookup` of pstore: `.` and `..`, which are the root, or a file,
@@ -131,6 +156,7 @@ static void settle(struct pstore_file *f)
 static int ps_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **node)
 {
     struct pstore_file *f;
+    uint32_t flags;
 
     (void)mnt;
     if (node_of(dir) != &root) {
@@ -140,21 +166,56 @@ static int ps_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **
         *node = &root;
         return 0;
     }
-    for (f = files; f; f = f->next) {
-        if (same(f->name, name)) {
-            f->refs++;
-            *node = f;
-            return 0;
-        }
+    flags = spin_lock_irqsave(&files_lock);
+    f = file_named(name);
+    if (f) {
+        ref_get(&f->refs);
+        *node = f;
     }
-    return -ENOENT;
+    spin_unlock_irqrestore(&files_lock, flags);
+    return f ? 0 : -ENOENT;
 }
 
-/** The `hold` of pstore. */
+/** The `lookup_rcu` of pstore, whose file the caller's read section keeps,
+ * since its last reference frees it a grace period later (`ps_put`). */
+static int ps_lookup_rcu(struct vfs_mount *mnt, void *dir, const char *name, void **node)
+{
+    struct pstore_file *f;
+    uint32_t flags;
+
+    (void)mnt;
+    if (node_of(dir) != &root) {
+        return -ENOTDIR;
+    }
+    flags = spin_lock_irqsave(&files_lock);
+    f = file_named(name);
+    spin_unlock_irqrestore(&files_lock, flags);
+    if (!f) {
+        return -ENOENT;
+    }
+    *node = f;
+    return 0;
+}
+
+/** The `hold` of pstore, whose root needs none. */
 static void ps_hold(struct vfs_mount *mnt, void *node)
 {
+    struct pstore_file *f = node_of(node);
+
     (void)mnt;
-    node_of(node)->refs++;
+    if (f != &root) {
+        ref_get(&f->refs);
+    }
+}
+
+/** The `hold_unless_gone` of pstore: a file whose last reference went is no
+ * one's to take. */
+static int ps_hold_unless_gone(struct vfs_mount *mnt, void *node)
+{
+    struct pstore_file *f = node_of(node);
+
+    (void)mnt;
+    return f == &root || ref_get_live(&f->refs);
 }
 
 /** The `put` of pstore: an unlinked file goes with its last hold. */
@@ -163,10 +224,17 @@ static void ps_put(struct vfs_mount *mnt, void *node)
     struct pstore_file *f = node_of(node);
 
     (void)mnt;
-    if (f != &root) {
-        f->refs--;
-        settle(f);
+    if (f != &root && ref_put(&f->refs)) {
+        call_rcu(&f->rcu, file_free);
     }
+}
+
+/** The `put_unless_last` of pstore: `ps_put` gives the last back, without a
+ * sleep. */
+static int ps_put_unless_last(struct vfs_mount *mnt, void *node)
+{
+    ps_put(mnt, node);
+    return 1;
 }
 
 /** The `getattr` of pstore: the root 0750 and each file 0444, root's, as
@@ -176,9 +244,11 @@ static void ps_put(struct vfs_mount *mnt, void *node)
 static int ps_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
 {
     struct pstore_file *f = node_of(node);
+    uint32_t flags;
 
     (void)mnt;
     k_memset(st, 0, sizeof(*st));
+    flags = spin_lock_irqsave(&files_lock);
     st->mode = (f == &root ? PS_IFDIR : PS_IFREG) | f->mode;
     st->uid = f->uid;
     st->gid = f->gid;
@@ -191,7 +261,22 @@ static int ps_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
     st->mtime_nsec = f->time_ns;
     st->ctime_sec = f->ctime_s;
     st->ctime_nsec = f->ctime_ns;
+    spin_unlock_irqrestore(&files_lock, flags);
     return 0;
+}
+
+/** The `walk_attrs` of pstore: the mode and the owner that one change left. */
+static void ps_walk_attrs(void *node, struct vfs_stat *st)
+{
+    const struct pstore_file *f = node_of(node);
+    uint32_t flags = spin_lock_irqsave(&files_lock);
+
+    st->mode = (f == &root ? PS_IFDIR : PS_IFREG) | f->mode;
+    st->uid = f->uid;
+    st->gid = f->gid;
+    st->flags = 0;
+    st->flags_known = 0;
+    spin_unlock_irqrestore(&files_lock, flags);
 }
 
 /**
@@ -206,6 +291,7 @@ static int ps_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
 static int ps_setattr(struct vfs_mount *mnt, void *node, int what, const struct vfs_stat *st)
 {
     struct pstore_file *f = node_of(node);
+    uint32_t flags;
 
     (void)mnt;
     if (what & VFS_SET_FLAGS) {
@@ -214,6 +300,7 @@ static int ps_setattr(struct vfs_mount *mnt, void *node, int what, const struct 
     if (what & VFS_SET_SIZE) {
         return -EINVAL;
     }
+    flags = spin_lock_irqsave(&files_lock);
     if (what & VFS_SET_MODE) {
         f->mode = st->mode & 07777u;
     }
@@ -232,6 +319,7 @@ static int ps_setattr(struct vfs_mount *mnt, void *node, int what, const struct 
         f->time_ns = st->mtime_nsec;
     }
     rtc_coarse_realtime(&f->ctime_s, &f->ctime_ns);
+    spin_unlock_irqrestore(&files_lock, flags);
     return 0;
 }
 
@@ -239,6 +327,7 @@ static int ps_setattr(struct vfs_mount *mnt, void *node, int what, const struct 
 static int ps_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int stamp_times)
 {
     struct pstore_file *f = node_of(handle);
+    uint32_t flags;
 
     (void)mnt;
     if (f == &root) {
@@ -247,12 +336,14 @@ static int ps_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int s
     if (size > (sizeof(long) == 4 ? 0xFFFFFFFF000ULL : 0x7FFFFFFFFFFFFFFFULL)) {
         return -EFBIG;
     }
+    flags = spin_lock_irqsave(&files_lock);
     f->inode_size = size;
     if (stamp_times) {
         rtc_coarse_realtime(&f->ctime_s, &f->ctime_ns);
         f->time_s = f->ctime_s;
         f->time_ns = f->ctime_ns;
     }
+    spin_unlock_irqrestore(&files_lock, flags);
     return 0;
 }
 
@@ -297,8 +388,8 @@ static int32_t ps_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t 
  * the order they were found, the cursor counting them. */
 static int ps_readdir(struct vfs_mount *mnt, void *handle, uint32_t *cursor, struct vfs_dirent *ent)
 {
-    struct pstore_file *f;
-    uint32_t i;
+    const struct pstore_file *f;
+    uint32_t i, flags;
 
     (void)mnt;
     if (node_of(handle) != &root) {
@@ -315,17 +406,18 @@ static int ps_readdir(struct vfs_mount *mnt, void *handle, uint32_t *cursor, str
         return 1;
     }
     i = 2;
+    flags = spin_lock_irqsave(&files_lock);
     for (f = files; f && i < *cursor; f = f->next) {
         i++;
     }
-    if (!f) {
-        return 0;
+    if (f) {
+        k_strncpy(ent->name, f->name, VFS_NAME_MAX);
+        ent->ino = f->ino;
+        ent->type = VFS_DT_REG;
+        (*cursor)++;
     }
-    k_strncpy(ent->name, f->name, VFS_NAME_MAX);
-    ent->ino = f->ino;
-    ent->type = VFS_DT_REG;
-    (*cursor)++;
-    return 1;
+    spin_unlock_irqrestore(&files_lock, flags);
+    return f != NULL;
 }
 
 /** The `unlink` of pstore: take the file off the list and erase its
@@ -333,22 +425,26 @@ static int ps_readdir(struct vfs_mount *mnt, void *handle, uint32_t *cursor, str
 static int ps_unlink(struct vfs_mount *mnt, void *dir, const char *name)
 {
     struct pstore_file **link, *f;
+    uint32_t flags;
 
-    (void)mnt;
     if (node_of(dir) != &root) {
         return -ENOTDIR;
     }
-    for (link = &files; *link; link = &(*link)->next) {
-        if (same((*link)->name, name)) {
-            f = *link;
-            *link = f->next;
-            f->removed = 1;
-            ramoops_erase(f->type, f->id);
-            settle(f);
-            return 0;
+    flags = spin_lock_irqsave(&files_lock);
+    f = file_named(name);
+    if (f) {
+        for (link = &files; *link != f; link = &(*link)->next) {
         }
+        *link = f->next;
+        f->removed = 1;
     }
-    return -ENOENT;
+    spin_unlock_irqrestore(&files_lock, flags);
+    if (!f) {
+        return -ENOENT;
+    }
+    ramoops_erase(f->type, f->id);
+    ps_put(mnt, f);
+    return 0;
 }
 
 /** The `statfs` of pstore, which has no blocks. */
@@ -377,15 +473,18 @@ static int ps_path(struct vfs_mount *mnt, void *node, char *buf, uint32_t cap)
     return 0;
 }
 
-/* The anonymous mount lasts while a visible mount or a file holds it. */
+/* The kernel's one mount of pstore, which every visible one shows; made at the
+ * first, under `pstore_making`, and never unmounted. */
 static struct vfs_mount *pstore_base;
-
-/** Drop the singleton once its last mount and file have gone. */
-static void ps_unmount(struct vfs_mount *mnt)
-{
-    (void)mnt;
-    pstore_base = NULL;
-}
+static struct mutex pstore_making = {0,
+                                     -1,
+                                     0,
+                                     {0}
+#ifdef RACH2_LOCKDEP
+                                     ,
+                                     LOCKDEP_MAP_STATIC("pstore_making")
+#endif
+};
 
 #define PSTORE_DEFAULT_KMSG_BYTES 10240u
 static uint32_t kmsg_bytes = PSTORE_DEFAULT_KMSG_BYTES;
@@ -432,128 +531,143 @@ static void ps_options(const struct vfs_mount *mnt, vfs_option_emit emit, void *
 }
 
 static const struct vfs_ops pstore_vops = {
-    ps_lookup,   0,                                                                /* lookup_rest */
-    ps_hold,     ps_put,  ps_getattr, ps_setattr, ps_open, ps_release, ps_read, 0, /* write */
-    ps_truncate, 0,                                                                /* fsync */
-    ps_readdir,  0,                                                                /* iterate */
-    0,                                                                             /* create */
-    ps_unlink,   0,                                                                /* mkdir */
-    0,                                                                             /* rmdir */
-    0,                                                                             /* rename */
-    0,                                                                             /* link */
-    0,                                                                             /* readlink */
-    ps_statfs,   0,                                                                /* sync */
-    0,                       /* prepare_unmount */
-    0,                       /* abort_unmount */
-    ps_unmount,  ps_path, 0, /* symlink */
-    0,                       /* mknod */
-    0,                       /* pin */
-    0,                       /* unpin */
-    ps_remount,  0,          /* fallocate */
-    0,                       /* fdatasync */
-    0,                       /* lock_node */
-    0,                       /* unlock_node */
-    0,                       /* shutdown */
-    0,                       /* xattr */
-    0,                       /* cachestat */
-    0,                       /* put_unless_last */
-    0,                       /* readlink_cached */
-    0,                       /* read_frames */
-    0,                       /* handle_node */
-    0,                       /* writeback */
-    0,                       /* lock_write */
-    0,                       /* unlock_write */
-    0,                       /* rename_flags */
-    0,                       /* tmpfile */
-    0,                       /* uncache */
-    0,                       /* phase */
-    0,                       /* data_at */
-    0,                       /* check_acl */
-    0,                       /* walk_attrs */
-    0,                       /* unlink_absent */
-    0,                       /* flush */
-    0,                       /* map */
-    0,                       /* umount_begin */
-    0,                       /* open_cut */
-    0,                       /* create_open */
-    0,                       /* bmap */
-    0,                       /* node_lock */
-    0,                       /* lookup_rcu */
-    0,                       /* hold_unless_gone */
-    0,                       /* dir_removed */
-    0,                       /* lookup_name */
-    0,                       /* give */
-    0,                       /* removal_takes */
+    ps_lookup,
+    0, /* lookup_rest */
+    ps_hold,
+    ps_put,
+    ps_getattr,
+    ps_setattr,
+    ps_open,
+    ps_release,
+    ps_read,
+    0, /* write */
+    ps_truncate,
+    0, /* fsync */
+    ps_readdir,
+    0, /* iterate */
+    0, /* create */
+    ps_unlink,
+    0, /* mkdir */
+    0, /* rmdir */
+    0, /* rename */
+    0, /* link */
+    0, /* readlink */
+    ps_statfs,
+    0, /* sync */
+    0, /* prepare_unmount */
+    0, /* abort_unmount */
+    0, /* unmount */
+    ps_path,
+    0, /* symlink */
+    0, /* mknod */
+    0, /* pin */
+    0, /* unpin */
+    ps_remount,
+    0, /* fallocate */
+    0, /* fdatasync */
+    0, /* lock_node */
+    0, /* unlock_node */
+    0, /* shutdown */
+    0, /* xattr */
+    0, /* cachestat */
+    ps_put_unless_last,
+    0, /* readlink_cached */
+    0, /* read_frames */
+    0, /* handle_node */
+    0, /* writeback */
+    0, /* lock_write */
+    0, /* unlock_write */
+    0, /* rename_flags */
+    0, /* tmpfile */
+    0, /* uncache */
+    0, /* phase */
+    0, /* data_at */
+    0, /* check_acl */
+    ps_walk_attrs,
+    0, /* unlink_absent */
+    0, /* flush */
+    0, /* map */
+    0, /* umount_begin */
+    0, /* open_cut */
+    0, /* create_open */
+    0, /* bmap */
+    0, /* node_lock */
+    ps_lookup_rcu,
+    ps_hold_unless_gone,
+    0, /* dir_removed */
+    0, /* lookup_name */
+    0, /* give */
+    0, /* removal_takes */
 };
+
+/** Give the root and each file the times of the first mount. Each file is made
+ * now, as Linux's pstore_fill_super makes the files at mount (inode.c:436):
+ * pstore_get_inode sets its three times to the clock (inode.c:223), and
+ * pstore_mkfile then sets only the mtime and ctime of a timed record to the
+ * record's (inode.c:380-382). ramoops finds the records before the clock is
+ * read. */
+static void files_made(void)
+{
+    struct pstore_file *f;
+    uint32_t flags = spin_lock_irqsave(&files_lock);
+
+    root.ino = 1;
+    rtc_coarse_realtime(&root.time_s, &root.time_ns);
+    root.made_s = root.ctime_s = root.time_s;
+    root.made_ns = root.ctime_ns = root.time_ns;
+    root.mode = 0750u;
+    for (f = files; f; f = f->next) {
+        f->made_s = root.time_s;
+        f->made_ns = root.time_ns;
+        if (f->time_s == 0) {
+            f->time_s = f->ctime_s = root.time_s;
+            f->time_ns = f->ctime_ns = root.time_ns;
+        }
+    }
+    spin_unlock_irqrestore(&files_lock, flags);
+}
 
 /**
  * The constructor: every mount shows the one directory, as Linux's single
- * superblock does. Its dump threshold is shared across mounts. A second
- * mount remounts the base with its flags and options, and takes the
- * reference it keeps on the base before that remount, which may wait for
- * another: the last other mount's unmount meanwhile would otherwise let the
- * reaper free the base under the wait. A base being unmounted is -EBUSY.
+ * superblock does. Its dump threshold is shared across mounts. The first makes
+ * the kernel's mount, and a later one remounts it with its flags and options.
  */
 static int pstore_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags,
                         const char *options)
 {
-    struct pstore_file *f;
-    struct vfs_mount *base = pstore_base;
-
-    int rc;
+    struct vfs_mount *base;
+    int rc = 0;
 
     (void)dev;
-    if (base) {
-        if (base->state != VFS_ACTIVE) {
-            return -EBUSY;
-        }
-        vfs_mount_get(base);
-        rc = vfs_remount(base, flags, options);
-        if (rc != 0) {
-            if (vfs_mount_put(base)) {
-                vfs_reap_detached();
-            }
-            return rc;
+    mutex_lock(&pstore_making);
+    base = pstore_base;
+    if (!base) {
+        base = vfs_kernel_mount(&vfs_pstore_type, &root, flags);
+        if (base) {
+            base->show_options = ps_options;
+            ps_remount(base, flags, options);
+            files_made();
+            pstore_base = base;
+        } else {
+            rc = -ENOMEM;
         }
     } else {
-        pstore_base = vfs_kernel_mount(&vfs_pstore_type, &root, flags);
-        if (!pstore_base) {
-            return -ENOMEM;
-        }
-        pstore_base->show_options = ps_options;
-        ps_remount(pstore_base, flags, options);
-        base = pstore_base;
+        rc = vfs_remount(base, flags, options);
     }
+    mutex_unlock(&pstore_making);
+    if (rc != 0) {
+        return rc;
+    }
+    vfs_mount_get(base);
     mnt->bind_of = base;
     mnt->bind_root = vfs_text_root;
-    if (root.ino == 0) {
-        root.ino = 1;
-        rtc_coarse_realtime(&root.time_s, &root.time_ns);
-        root.made_s = root.ctime_s = root.time_s;
-        root.made_ns = root.ctime_ns = root.time_ns;
-        root.mode = 0750u;
-        /* Each file is made now, as Linux's pstore_fill_super makes the
-         * files at mount (inode.c:436): pstore_get_inode sets its three
-         * times to the clock (inode.c:223), and pstore_mkfile then sets
-         * only the mtime and ctime of a timed record to the record's
-         * (inode.c:380-382). ramoops finds the records before the clock
-         * is read. */
-        for (f = files; f; f = f->next) {
-            f->made_s = root.time_s;
-            f->made_ns = root.time_ns;
-            if (f->time_s == 0) {
-                f->time_s = f->ctime_s = root.time_s;
-                f->time_ns = f->ctime_ns = root.time_ns;
-            }
-        }
-    }
     mnt->priv = 0;
     mnt->root = &root;
     return 0;
 }
 
 const struct vfs_type vfs_pstore_type = {
-    "pstore", pstore_mount, &pstore_vops, 1, 1, 0, 0, 0, 0, 0, VFS_DIRECT_NONE, 0, 0, 0};
+    "pstore", pstore_mount, &pstore_vops, 0, 1, 0, 0, 1, 1, 0, VFS_DIRECT_NONE, 0, 1, 0};
 
 void pstore_start(void)
 {

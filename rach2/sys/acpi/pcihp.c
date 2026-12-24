@@ -8,7 +8,6 @@
 #include "../lib/kerrno.h"
 #include "../pci.h"
 #include "../fs/sysfs.h"
-#include "../proc/smp.h"
 #include "../virtio/virtio.h"
 
 #include "acpi.h"
@@ -164,20 +163,21 @@ static void pcihp_eject(const struct pcihp_slot *s)
 }
 
 /** A slot's Notify, on kacpid: a Bus or Device Check looks for a card, an
- * Eject Request ejects it, each with the big lock, under which the PCI list
- * and its functions' files in /sys change. */
+ * Eject Request ejects it, each under `pci_rescan_lock`, as Linux's
+ * acpiphp_hotplug_notify, so that no write to /sys binds a function of the
+ * slot meanwhile. */
 static void pcihp_notify(ACPI_HANDLE handle, UINT32 value, void *context)
 {
     const struct pcihp_slot *s = (const struct pcihp_slot *)context;
 
     (void)handle;
-    bkl_enter();
+    pci_rescan_lock();
     if (value == ACPI_NOTIFY_BUS_CHECK || value == ACPI_NOTIFY_DEVICE_CHECK) {
         pcihp_check(s);
     } else if (value == ACPI_NOTIFY_EJECT_REQUEST) {
         pcihp_eject(s);
     }
-    bkl_exit();
+    pci_rescan_unlock();
 }
 
 /** Take each child of the host bridge with _ADR and _EJ0 as a slot, as

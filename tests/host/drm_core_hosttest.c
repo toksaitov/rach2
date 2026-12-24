@@ -32,12 +32,11 @@
  * its object's `open` hook runs; references held by the walk over a
  * device's objects, and an object whose last put is under way passed over
  * by it and by mmap; events queued, polled, read and left by a closed
- * file; the locks each row runs under, including a big lock inherited from
- * a file-system device node, and the mode lock, by
- * its flags and the device's; unplug; and kcmp of a dup, a fork's copy and
- * two opens of a node, and its other kinds. Each row that ends with the
- * core's locks free shows that no call left one held or took one twice,
- * which the host's spinlock traps.
+ * file; the mode lock a row runs under by its flags, and a big lock
+ * inherited from a file-system device node let go for each; unplug; and
+ * kcmp of a dup, a fork's copy and two opens of a node, and its other
+ * kinds. Each row that ends with the core's locks free shows that no call
+ * left one held or took one twice, which the host's spinlock traps.
  *
  * Returns 0 when every row passes, 1 otherwise.
  */
@@ -284,12 +283,25 @@ static struct devfs_node *node_named(const char *name)
 static const void *zapped_obj;
 static int zaps;
 
-void paging_zap_device(const void *obj, uint32_t pgoff, uint32_t count)
+void paging_zap_spaces(struct vm_spaces *s, const void *obj, uint32_t pgoff, uint32_t count)
 {
+    (void)s;
     (void)pgoff;
     (void)count;
     zapped_obj = obj;
     zaps++;
+}
+
+/** Nothing to free: the model lists no space that maps an object. */
+void paging_spaces_free(struct vm_spaces *s)
+{
+    (void)s;
+}
+
+/** No row queues a device's work, so none runs to wait for. */
+void drm_dev_works_flush(struct drm_device *dev)
+{
+    (void)dev;
 }
 
 void wait_queue_init(wait_queue_t *wq)
@@ -754,10 +766,9 @@ struct fake_locks {
     uint32_t big, mode;
 };
 
-#define FAKE_IOCTL_LOCKED   DRM_IOR(DRM_COMMAND_BASE + 1, struct fake_locks)
-#define FAKE_IOCTL_UNLOCKED DRM_IOWR(DRM_COMMAND_BASE + 2, struct fake_locks)
-#define FAKE_IOCTL_KMS      DRM_IOR(DRM_COMMAND_BASE + 3, struct fake_locks)
-#define FAKE_IOCTL_READ     DRM_IOR(DRM_COMMAND_BASE + 4, struct fake_locks)
+#define FAKE_IOCTL_RENDER DRM_IOWR(DRM_COMMAND_BASE + 1, struct fake_locks)
+#define FAKE_IOCTL_KMS    DRM_IOR(DRM_COMMAND_BASE + 2, struct fake_locks)
+#define FAKE_IOCTL_READ   DRM_IOR(DRM_COMMAND_BASE + 3, struct fake_locks)
 
 /** A row that reports the locks it runs under. */
 static int32_t fake_locks(struct drm_device *dev, void *data, struct drm_file *file)
@@ -771,14 +782,12 @@ static int32_t fake_locks(struct drm_device *dev, void *data, struct drm_file *f
     return 0;
 }
 
-/* The flags of the core's kinds of row: a locked one, an unlocked render
- * row, ATOMIC's, and a KMS read such as GETCRTC. */
+/* The flags of the core's kinds of row: a render row, ATOMIC's, and a KMS
+ * read such as GETCRTC. */
 static const struct drm_ioctl_desc fake_ioctls[] = {
     {FAKE_IOCTL_ECHO, DRM_AUTH | DRM_RENDER_ALLOW, fake_echo, "FAKE_ECHO"},
-    {FAKE_IOCTL_LOCKED, DRM_RENDER_ALLOW, fake_locks, "FAKE_LOCKED"},
-    {FAKE_IOCTL_UNLOCKED, DRM_RENDER_ALLOW | DRM_UNLOCKED, fake_locks, "FAKE_UNLOCKED"},
-    {FAKE_IOCTL_KMS, DRM_MASTER | DRM_UNLOCKED | DRM_KMS | DRM_MODESET_LOCK, fake_locks,
-     "FAKE_KMS"},
+    {FAKE_IOCTL_RENDER, DRM_RENDER_ALLOW, fake_locks, "FAKE_RENDER"},
+    {FAKE_IOCTL_KMS, DRM_MASTER | DRM_MODESET_LOCK, fake_locks, "FAKE_KMS"},
     {FAKE_IOCTL_READ, DRM_MODESET_LOCK, fake_locks, "FAKE_READ"},
 };
 
@@ -979,8 +988,12 @@ static void test_register(void)
           card && render && card->mode == 0660 && render->mode == 0666);
     CHECK("card1 has no render node", node_named("dri/card1") && !node_named("dri/renderD129"));
     CHECK("indexes in order", fake_dev.index == 0 && plain_dev.index == 1);
-    CHECK("found by index", drm_dev_at(0) == &fake_dev && drm_dev_at(1) == &plain_dev &&
-                                !drm_dev_at(2) && !drm_dev_at(-1));
+    CHECK("found by index, with a reference",
+          drm_dev_acquire(0) == &fake_dev && fake_dev.refs == 2 &&
+              drm_dev_acquire(1) == &plain_dev && plain_dev.refs == 2 && !drm_dev_acquire(2) &&
+              !drm_dev_acquire(-1));
+    drm_dev_put(&fake_dev);
+    drm_dev_put(&plain_dev);
     CHECK("PCI bus name", strcmp(fake_dev.unique, "pci:0000:00:02.0") == 0);
     CHECK("platform bus name", strcmp(plain_dev.unique, "plaindrm") == 0);
     CHECK("the console told twice", client_registers == 2);
@@ -1181,11 +1194,10 @@ static void test_dispatch(void)
 }
 
 /**
- * The locks a row runs under: the big lock unless the row is DRM_UNLOCKED,
- * and a KMS row's DRM_UNLOCKED only on a device with DRIVER_KMS_UNLOCKED;
- * the master rule's check of an unlocked row under neither lock; the mode
- * lock across a DRM_MODESET_LOCK row; and on an unplugged device
- * the row refused with both locks let go.
+ * The locks a row runs under: the big lock for none; the mode lock across a
+ * DRM_MODESET_LOCK row, the core's and a driver's; the master rule's check
+ * before the mode lock is asked for; and on an unplugged device the row
+ * refused with the mode lock let go.
  */
 static void test_locks(void)
 {
@@ -1196,45 +1208,30 @@ static void test_locks(void)
     open_node("dri/renderD128", &user_b, 0, &render);
     open_node("dri/card0", &user_b, 0, &other);
     bkl_enters = 0;
-    CHECK("locks: a locked row runs under the big lock alone",
-          ioc(&render, &user_b, FAKE_IOCTL_LOCKED, &l) == 0 && l.big == 1 && l.mode == 0 &&
-              bkl_enters == 1);
-    bkl_enters = 0;
-    CHECK("locks: an unlocked render row runs under neither",
-          ioc(&render, &user_b, FAKE_IOCTL_UNLOCKED, &l) == 0 && l.big == 0 && l.mode == 0 &&
-              bkl_enters == 0);
+    CHECK("locks: a render row runs under neither",
+          ioc(&render, &user_b, FAKE_IOCTL_RENDER, &l) == 0 && l.big == 0 && l.mode == 0);
     {
         struct drm_syncobj_wait wait;
 
         k_memset(&wait, 0, sizeof(wait));
-        bkl_enters = 0;
-        CHECK("locks: a syncobj wait enters without a big-lock take",
-              ioc(&render, &user_b, DRM_IOCTL_SYNCOBJ_WAIT, &wait) == -EOPNOTSUPP &&
-                  bkl_enters == 0);
+        CHECK("locks: a syncobj wait reaches its handler",
+              ioc(&render, &user_b, DRM_IOCTL_SYNCOBJ_WAIT, &wait) == -EOPNOTSUPP);
     }
-    CHECK("locks: a KMS read runs under the big lock and the mode lock",
-          ioc(&card, &user_a, FAKE_IOCTL_READ, &l) == 0 && l.big == 1 && l.mode == 1);
-    CHECK("locks: ATOMIC's row keeps the big lock on a driver that does not opt out",
-          ioc(&card, &user_a, FAKE_IOCTL_KMS, &l) == 0 && l.big == 1 && l.mode == 1);
+    CHECK("locks: a KMS read runs under the mode lock alone",
+          ioc(&card, &user_a, FAKE_IOCTL_READ, &l) == 0 && l.big == 0 && l.mode == 1);
     {
         struct drm_mode_card_res res;
 
         k_memset(&res, 0, sizeof(res));
-        CHECK("locks: core KMS keeps the big lock without driver opt-in",
-              ioc(&card, &user_a, DRM_IOCTL_MODE_GETRESOURCES, &res) == -EOPNOTSUPP &&
-                  core_mode_big == 1 && core_mode_held == 1);
-        fake_dev.features |= DRIVER_KMS_UNLOCKED;
-        CHECK("locks: core KMS uses only the mode mutex with driver opt-in",
+        CHECK("locks: a core KMS row runs under the mode lock alone",
               ioc(&card, &user_a, DRM_IOCTL_MODE_GETRESOURCES, &res) == -EOPNOTSUPP &&
                   core_mode_big == 0 && core_mode_held == 1);
     }
-    bkl_enters = 0;
-    CHECK("locks: ATOMIC's row runs under the mode lock alone with DRIVER_KMS_UNLOCKED",
+    CHECK("locks: ATOMIC's row runs under the mode lock alone",
           ioc(&card, &user_a, FAKE_IOCTL_KMS, &l) == 0 && l.big == 0 && l.mode == 1);
     CHECK("locks: the master rule refuses a client before the mode lock",
           ioc(&other, &user_b, FAKE_IOCTL_KMS, &l) == -EACCES);
-    CHECK("locks: the master rule asks without the big lock", bkl_enters == 0);
-    fake_dev.features &= ~DRIVER_KMS_UNLOCKED;
+    CHECK("locks: no row took the big lock", bkl_enters == 0);
     fake_dev.unplugged = 1;
     CHECK("locks: an unplugged device refuses a KMS row",
           ioc(&card, &user_a, FAKE_IOCTL_READ, &l) == -ENODEV);
@@ -1246,8 +1243,8 @@ static void test_locks(void)
 }
 
 /**
- * A traced entry or a kernel caller can enter with a big lock.
- * An unlocked row gives that whole depth back across copies and the handler,
+ * A traced entry or a kernel caller can enter with a big lock. The
+ * dispatcher gives that whole depth back across the copies and the handler,
  * including failures, and restores it before returning to the caller.
  * `drm-core inherited` runs these rows alone after the device setup.
  */
@@ -1266,38 +1263,30 @@ static void test_inherited(void)
         copies_unlocked = 1;
         unlocked_copies = 0;
         CHECK("inherited: render row and both copies without the big lock",
-              ioc(&render, &user_b, FAKE_IOCTL_UNLOCKED, &l) == 0 && l.big == 0 && l.mode == 0 &&
+              ioc(&render, &user_b, FAKE_IOCTL_RENDER, &l) == 0 && l.big == 0 && l.mode == 0 &&
                   unlocked_copies == 2 && bkl_depth == depth);
         CHECK("inherited: copy-in failure restores the whole depth",
-              ioc(&render, &user_b, FAKE_IOCTL_UNLOCKED, (void *)16) == -EFAULT &&
+              ioc(&render, &user_b, FAKE_IOCTL_RENDER, (void *)16) == -EFAULT &&
                   bkl_depth == depth);
         copy_out_fault = 1;
         CHECK("inherited: copy-out failure restores the whole depth",
-              ioc(&render, &user_b, FAKE_IOCTL_UNLOCKED, &l) == -EFAULT && bkl_depth == depth);
+              ioc(&render, &user_b, FAKE_IOCTL_RENDER, &l) == -EFAULT && bkl_depth == depth);
         copy_out_fault = 0;
         kheap_host_largest = DRM_IOCTL_STACK;
         CHECK(
             "inherited: allocation failure restores the whole depth",
             ioc(&render, &user_b,
-                UAPI_IOC(UAPI_IOC_READ, DRM_IOCTL_BASE, DRM_COMMAND_BASE + 2, DRM_IOCTL_STACK + 1),
+                UAPI_IOC(UAPI_IOC_READ, DRM_IOCTL_BASE, DRM_COMMAND_BASE + 1, DRM_IOCTL_STACK + 1),
                 &l) == -ENOMEM &&
                 bkl_depth == depth);
         kheap_host_largest = 0;
-        copies_unlocked = 0;
-        CHECK("inherited: a locked row keeps the caller's depth",
-              ioc(&render, &user_b, FAKE_IOCTL_LOCKED, &l) == 0 && l.big == (uint32_t)depth + 1 &&
-                  bkl_depth == depth);
-        fake_dev.features |= DRIVER_KMS_UNLOCKED;
-        CHECK("inherited: KMS keeps only the mode lock",
+        CHECK("inherited: a KMS row runs under the mode lock alone",
               ioc(&card, &user_a, FAKE_IOCTL_KMS, &l) == 0 && l.big == 0 && l.mode == 1 &&
                   bkl_depth == depth && mode_lock_depth == 0);
         CHECK("inherited: permission failure restores the whole depth",
               ioc(&other, &user_b, FAKE_IOCTL_KMS, &l) == -EACCES && bkl_depth == depth &&
                   mode_lock_depth == 0);
-        fake_dev.features &= ~DRIVER_KMS_UNLOCKED;
-        CHECK("inherited: KMS without opt-in keeps the big lock",
-              ioc(&card, &user_a, FAKE_IOCTL_KMS, &l) == 0 && l.big == (uint32_t)depth + 1 &&
-                  l.mode == 1 && bkl_depth == depth);
+        copies_unlocked = 0;
         bkl_depth = 0;
     }
     close_node(&other);
@@ -1972,7 +1961,7 @@ static void test_unplug(void)
     shared->dma_buf = NULL;
     drm_gem_object_put(&imported->base);
     CHECK("a fault after it raises SIGBUS", reg->ops->page(reg->obj, 0, &phys) == -1);
-    CHECK("not found by index", drm_dev_at(0) == NULL);
+    CHECK("not found by index", drm_dev_acquire(0) == NULL);
     cap.capability = DRM_CAP_DUMB_BUFFER;
     CHECK("an ioctl answers ENODEV", ioc(&a, &user_a, DRM_IOCTL_GET_CAP, &cap) == -ENODEV);
     CHECK("poll reports nothing", a.ops->poll(&a, POLLIN, &wq) == 0);

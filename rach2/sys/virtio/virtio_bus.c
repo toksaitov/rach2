@@ -121,26 +121,13 @@ static int32_t vb_show_uevent(void *obj, int arg, char *buf, uint32_t cap)
     return (int32_t)e.len;
 }
 
-/** The directory `name` below `parent`, made when it is not there: its
- * handle, or -errno as `sysfs_add_dir`. */
-static int vb_dir_at(int parent, const char *name)
-{
-    int h;
-
-    if (parent < 0) {
-        return parent;
-    }
-    h = sysfs_node_child(parent, name, (int)k_strlen(name));
-    return h > 0 ? h : sysfs_add_dir(parent, name);
-}
-
 /** /sys/bus/virtio, or its directory `sub` for a name, each made on its
  * first use: the handle, or -errno. */
 static int vb_bus(const char *sub)
 {
-    int bus = vb_dir_at(sysfs_anchor(SYSFS_BUS, 0), "virtio");
+    int bus = sysfs_dir_at(sysfs_anchor(SYSFS_BUS, 0), "virtio");
 
-    return sub ? vb_dir_at(bus, sub) : bus;
+    return sub ? sysfs_dir_at(bus, sub) : bus;
 }
 
 /**
@@ -250,7 +237,7 @@ int virtio_driver_bind(struct virtio_dev *d, const char *driver)
     if (d->sys_driver) {
         return -EBUSY;
     }
-    dir = vb_dir_at(vb_bus("drivers"), driver);
+    dir = sysfs_dir_at(vb_bus("drivers"), driver);
     if (dir < 0) {
         return dir;
     }

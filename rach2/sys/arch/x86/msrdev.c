@@ -417,7 +417,8 @@ static void msr_module(void)
 {
     static const struct sysfs_attr initstate = {"initstate", 0444u | SYSFS_SHOW_FREE,
                                                 msr_module_show, NULL};
-    static const struct sysfs_attr allow = {"allow_writes", 0600u | SYSFS_SHOW_FREE,
+    static const struct sysfs_attr allow = {"allow_writes",
+                                            0600u | SYSFS_SHOW_FREE | SYSFS_STORE_FREE,
                                             msr_module_show, msr_module_store};
     int made, dir = sysfs_module_dir("msr", &made), params;
 

@@ -671,7 +671,7 @@ uintptr_t map_mmio_typed(uintptr_t phys_addr, size_t size, pte_t cache);
  * an aligned kernel address; the rest is 4 KiB pages. `mmio_unmap` takes
  * the window away again, so a driver may move a window over a BAR larger
  * than the region. Pages are never executable where the architecture has
- * no-execute. Under the big kernel lock.
+ * no-execute. Takes a spinlock of its own, `mmio_lock`, with interrupts off.
  */
 uintptr_t mmio_map(uint64_t phys, size_t size, pte_t cache);
 
@@ -683,15 +683,15 @@ uintptr_t mmio_map(uint64_t phys, size_t size, pte_t cache);
  * adjacent: this is how a driver reaches a buffer of scattered pages, such
  * as the shared memory a memfd holds, as one range. The caller keeps its
  * references to the frames while the window is mapped, and gives the window
- * to `mmio_unmap` with `count` pages. Under the big kernel lock.
+ * to `mmio_unmap` with `count` pages. Takes `mmio_lock` as `mmio_map` does.
  */
 uintptr_t mmio_map_frames(const uintptr_t *frames, uintptr_t count, pte_t cache);
 
 /**
  * Unmap the window `mmio_map` returned at `va` for `size` bytes, the same
  * size it was given, and give its room back to the region; every processor
- * drops its translations before it next takes the big lock. Nothing for a
- * range outside the region.
+ * has dropped its translations when this returns. Nothing for a range
+ * outside the region.
  */
 void mmio_unmap(uintptr_t va, size_t size);
 

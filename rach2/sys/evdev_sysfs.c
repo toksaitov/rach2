@@ -889,7 +889,7 @@ static int serio_dir(int port)
     static const struct sysfs_attr attrs[] = {
         {"description", 0444u | SYSFS_SHOW_FREE, show_serio, NULL},
         {"modalias", 0444u | SYSFS_SHOW_FREE, show_serio, NULL},
-        {"bind_mode", 0644u | SYSFS_SHOW_FREE, show_serio, store_serio}};
+        {"bind_mode", 0644u | SYSFS_SHOW_FREE | SYSFS_STORE_FREE, show_serio, store_serio}};
     static const struct sysfs_attr firmware = {"firmware_id", 0444u | SYSFS_SHOW_FREE, show_serio,
                                                NULL};
     static const struct sysfs_attr ids[] = {{"type", 0444u | SYSFS_SHOW_FREE, show_serio, NULL},
@@ -1490,21 +1490,22 @@ static int changed(void *arg)
 }
 
 /** The worker, kinputd: sync /sys with the devices, then sleep in an idle
- * wait until a device comes or goes, holding the big lock but while it
- * sleeps. The count is read before each sync, so a change during one brings
- * another. The tick's switch waits for its sleeps and the service point
- * after each sync, which the wait does not give when a change came during
- * the sync, as Linux's worker calls cond_resched between works
- * (kernel/workqueue.c:3290-3299). */
+ * wait until a device comes or goes. It takes the big lock for the sync
+ * alone, since the tables of /sys rest on it. The count is read before each
+ * sync, so a change during one brings another. The tick's switch waits for
+ * its sleeps and the service point after each sync, which the wait does not
+ * give when a change came during the sync, as Linux's worker calls
+ * cond_resched between works (kernel/workqueue.c:3290-3299). */
 static void sync_thread(void)
 {
     uint32_t seen;
 
     arch_irq_enable();
-    bkl_enter();
     for (;;) {
         seen = changes();
+        bkl_enter();
         evdev_sysfs_sync();
+        bkl_exit();
         sched_service_point();
         (void)wq_wait_event_idle(evdev_change_queue(), changed, &seen);
     }
@@ -1512,34 +1513,17 @@ static void sync_thread(void)
 
 void evdev_sysfs_start(void)
 {
-    process_t *p;
-    uintptr_t base;
-    uint32_t flags;
-
     if (thread) {
         return;
     }
+    bkl_enter();
     evdev_sysfs_sync();
-    flags = kirq_save();
-    base = kstack_alloc();
-    p = base ? alloc_process() : NULL;
-    if (!p) {
-        if (base) {
-            kstack_free(base + KERNEL_STACK_SIZE);
-        }
-        kirq_restore(flags);
+    thread = kthread_create("kinputd", sync_thread);
+    bkl_exit();
+    if (!thread) {
         klog(KLOG_ERR, "input", "sysfs: worker: refused: no record or stack for it");
         return;
     }
-    p->kernel_stack = base + KERNEL_STACK_SIZE;
-    p->space_root = 0;
-    p->page_dir = NULL;
-    p->parent_pid = 0;
-    proc_set_comm(p, "kinputd");
-    setup_process_stack(p, sync_thread);
-    thread = p;
-    sched_make_ready(p);
-    kirq_restore(flags);
-    klog(KLOG_DEBUG, "input", "sysfs: worker: kinputd is pid %d", (int)p->pid);
+    klog(KLOG_DEBUG, "input", "sysfs: worker: kinputd is pid %d", (int)thread->pid);
 }
 #endif

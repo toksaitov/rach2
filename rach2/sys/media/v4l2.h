@@ -26,8 +26,9 @@ struct v4l2_dev;
 
 /*
  * A driver's answers. Each is called in process context, which may sleep,
- * with `priv` the pointer given to `v4l2_register`, one call at a time for
- * a device. A call racing `v4l2_disconnect` can still reach the driver,
+ * without the big lock, with `priv` the pointer given to `v4l2_register`,
+ * one call at a time for a device, the first perhaps before `v4l2_register`
+ * has returned. A call racing `v4l2_disconnect` can still reach the driver,
  * which checks for removal. Each returns 0 or -errno,
  * which the ioctl returns; an enumeration past its last entry returns
  * -EINVAL.
@@ -71,9 +72,9 @@ struct v4l2_dev_ops {
  * `parent(key)` returns (the USB interface's, or the platform's for the
  * test device), or below /sys/devices/virtual when `parent` is NULL or
  * returns 0 or less, and sends its add uevent. kvideod calls `parent`
- * under the big lock when it publishes the device, not at registration,
- * since a USB device present at boot is attached before kinputd has shown
- * it in /sys.
+ * under the big lock, on which /sys's tables rest, when it publishes the
+ * device, not at registration, since a USB device present at boot is
+ * attached before kinputd has shown it in /sys.
  *
  * `name` is the card's, as QUERYCAP and the `name` attribute give it, and
  * `bus_info` QUERYCAP's; both are copied. Does not sleep, so a driver may
@@ -145,15 +146,6 @@ void v4l2_put(struct v4l2_dev *dev);
  * threads can run. Called once, as the first process starts.
  */
 void v4l2_start(void);
-
-struct process;
-
-/**
- * Start a kernel thread named `name` at `entry`, which never returns, as a
- * video driver's own worker; it begins without the big lock. The thread, or
- * NULL, logged, when no record or stack could be had. Process context.
- */
-struct process *v4l2_kthread(const char *name, void (*entry)(void));
 
 /**
  * The kernel's test device, `vtest`: on a boot with `rach2.vtest=1`, a

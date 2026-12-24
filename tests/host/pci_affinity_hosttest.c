@@ -5,6 +5,7 @@
  * host-deps: rach2/sys/pci.c rach2/sys/arch/x86/pciconf.c
  * host-deps: rach2/sys/arch/x86/vector.c
  * host-deps: tests/host/compat/spinlock_host.c
+ * host-deps: tests/host/compat/mutex_none.c
  *
  * Only these rows run. The included model's older rows remain uncalled.
  */

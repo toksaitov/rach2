@@ -14,6 +14,10 @@
 #include "../mm/usercopy.h"
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
+#include "../lib/rcu.h"
+#include "../lib/refcount.h"
+#include "../lib/spinlock.h"
+#include "../proc/mutex.h"
 #include "../syscall_internal.h"
 
 #define DFS_IFDIR 0040000u
@@ -23,9 +27,14 @@
 /*
  * A directory, a file or a symbolic link. A directory's children are a
  * list in the order they were made, which is the order it lists them.
- * `refs` counts the holds of the walks and of the descriptions open on the
- * node; a node taken out (`removed`) is off its parent's list and is freed
- * by its last put, which drops its hold on its owner.
+ * `refs` counts the tree's own reference, the holds of the walks and those of
+ * the descriptions open on the node; a node taken out (`removed`) is off its
+ * parent's list without the tree's, and its last put drops its hold on its
+ * owner and frees it a grace period later, for a walk that found it and holds
+ * nothing (`dfs_lookup_rcu`). `parent`, `children`, `next`, `removed` and what
+ * a setattr or a truncation changes are under `tree_lock`; the parent of a
+ * node taken out may be gone. The rest stays as it was when the node was
+ * entered.
  */
 struct debugfs_node {
     char name[DEBUGFS_NAME_MAX + 1];
@@ -35,7 +44,7 @@ struct debugfs_node {
     uint32_t mode;                 /* the S_IF type bits and the permission bits */
     uint32_t uid, gid;
     uint64_t ino;
-    uint32_t refs;
+    volatile unsigned int refs; /* refcount.h */
     int removed;
     const struct file_ops *ops;            /* a file's */
     debugfs_open_fn open;                  /* a file's, or NULL */
@@ -48,6 +57,7 @@ struct debugfs_node {
     /* Its access, modification and change times, each of its making until
      * a setattr or a truncation stores another, as seconds and nanoseconds. */
     int64_t atime_s, atime_ns, mtime_s, mtime_ns, ctime_s, ctime_ns;
+    struct rcu_head rcu;
 };
 
 /* The root directory, which lasts the life of the kernel. Linux's default
@@ -56,9 +66,25 @@ static struct debugfs_node root = {"",   &root, NULL, NULL, DFS_IFDIR | 0700u,
                                    0,    0,     1,    1,    0,
                                    NULL, NULL,  NULL, NULL, NULL,
                                    0,    NULL,  NULL, 0,    0,
-                                   0,    0,     0,    0};
+                                   0,    0,     0,    0,    {NULL, NULL}};
 static uint64_t last_ino = 1;
+
+/* The tree, its nodes' attributes, `last_ino` and `mount_options`: a leaf,
+ * under which nothing allocates or reaches a user's memory. */
+static struct spinlock tree_lock = SPINLOCK_INIT_NAMED("debugfs_tree");
+
+/* Whether the kernel's own files are registered, which the first mount does
+ * under `starting`. */
 static int started;
+static struct mutex starting = {0,
+                                -1,
+                                0,
+                                {0}
+#ifdef RACH2_LOCKDEP
+                                ,
+                                LOCKDEP_MAP_STATIC("debugfs_starting")
+#endif
+};
 
 /** Whether `n` is a directory. */
 static int is_dir(const struct debugfs_node *n)
@@ -76,7 +102,8 @@ static int same_name(const char *s, const char *name, uint32_t len)
     return i == len && s[len] == '\0';
 }
 
-/** The child of `d` named by the `len` bytes at `name`, or NULL. */
+/** The child of `d` named by the `len` bytes at `name`, or NULL, under
+ * `tree_lock`. */
 static struct debugfs_node *child(const struct debugfs_node *d, const char *name, uint32_t len)
 {
     struct debugfs_node *c;
@@ -89,24 +116,34 @@ static struct debugfs_node *child(const struct debugfs_node *d, const char *name
     return NULL;
 }
 
-/** A new node `name[0..len)` of `mode` at the end of `d`'s list, stamped
- * now and holding `d`'s owner; NULL when the heap has no room. */
-static struct debugfs_node *make(struct debugfs_node *d, const char *name, uint32_t len,
-                                 uint32_t mode)
+/** A new node of `mode`, its type bits among them, which `enter` names and puts
+ * in the tree, with the reference the tree has; NULL when the heap has no
+ * room. */
+static struct debugfs_node *blank(uint32_t mode)
 {
     struct debugfs_node *n = kzalloc(sizeof(*n));
+
+    if (n) {
+        n->mode = mode;
+        n->refs = 1;
+    }
+    return n;
+}
+
+/** Put the new node `n` at the end of `d`'s list as `name[0..len)`, stamped now
+ * and holding its owner, `d`'s for one that has none. Under `tree_lock`. */
+static void enter(struct debugfs_node *d, struct debugfs_node *n, const char *name, uint32_t len)
+{
     struct debugfs_node **link;
 
-    if (!n) {
-        return NULL;
-    }
     k_memcpy(n->name, name, len);
     n->name[len] = '\0';
     n->parent = d;
-    n->mode = mode;
     n->ino = ++last_ino;
-    n->owner_ops = d->owner_ops;
-    n->owner = d->owner;
+    if (!n->owner_ops) {
+        n->owner_ops = d->owner_ops;
+        n->owner = d->owner;
+    }
     if (n->owner_ops) {
         n->owner_ops->get(n->owner);
     }
@@ -116,22 +153,28 @@ static struct debugfs_node *make(struct debugfs_node *d, const char *name, uint3
     for (link = &d->children; *link; link = &(*link)->next) {
     }
     *link = n;
-    return n;
 }
 
-/** Free `n` once it is taken out and nothing holds it, then let go of its
- * owner, which may free what the owner's files use. */
-static void settle(struct debugfs_node *n)
+/** Free the node whose last reference went a grace period ago. */
+static void node_free(struct rcu_head *head)
 {
-    if (n != &root && n->removed && n->refs == 0 && !n->children) {
-        const struct debugfs_owner *ops = n->owner_ops;
-        void *owner = n->owner;
+    struct debugfs_node *n =
+        (struct debugfs_node *)(void *)((char *)head - offsetof(struct debugfs_node, rcu));
 
-        kfree(n->target);
-        kfree(n);
-        if (ops) {
-            ops->put(owner);
+    kfree(n->target);
+    kfree(n);
+}
+
+/** Drop a reference to `n`. The last one, of a node taken out, lets go of its
+ * owner, which may free what the owner's files use, and frees the node a grace
+ * period later. */
+static void node_drop(struct debugfs_node *n)
+{
+    if (ref_put(&n->refs)) {
+        if (n->owner_ops) {
+            n->owner_ops->put(n->owner);
         }
+        call_rcu(&n->rcu, node_free);
     }
 }
 
@@ -161,75 +204,109 @@ static const char *next_name(const char *path, int *len)
     return path;
 }
 
-/**
- * Make the node `path` of `mode`, its type bits among them, and the
- * directories on the way: the node in `*out`, or -EINVAL, -EEXIST,
- * -ENOTDIR or -ENOMEM as `debugfs_create_file` gives them. The caller
- * brackets this and the filling of the node as one change of what paths
- * name (`vfs_seq_begin`), so that no walk takes a half-made node.
- */
-static int32_t create(const char *path, uint32_t mode, struct debugfs_node **out)
+/** Whether `path` names a node that may be made: at least one component, each
+ * of them a name `next_name` takes. */
+static int path_ok(const char *path)
 {
-    struct debugfs_node *d = &root, *n;
-    const char *name, *rest;
+    const char *name;
+    int len, n = 0;
+
+    while (path && (name = next_name(path, &len)) != NULL) {
+        if (len < 0) {
+            return 0;
+        }
+        path = name + len;
+        n++;
+    }
+    return n > 0;
+}
+
+/**
+ * Enter `n` in the tree as `path`, which `path_ok` admits, with the directories
+ * on the way that are not there, under `tree_lock`, where none can be
+ * allocated: 1 when one is missing and `*spare` is NULL, for the caller to put
+ * a blank one there and call again, which goes on where this ended; 0 with `n`
+ * the tree's; or -EEXIST or -ENOTDIR as `debugfs_create_file` gives them.
+ */
+static int32_t enter_path(const char *path, struct debugfs_node *n, struct debugfs_node **spare)
+{
+    struct debugfs_node *d = &root, *c;
+    const char *name, *rest = path;
     int len;
 
-    if (!path || !next_name(path, &len)) {
-        return -EINVAL;
-    }
-    for (rest = path; (name = next_name(rest, &len)) != NULL; rest = name + len) {
-        if (len < 0) {
-            return -EINVAL;
-        }
-    }
-    rest = path;
     for (;;) {
         name = next_name(rest, &len);
         rest = name + len;
-        n = child(d, name, (uint32_t)len);
+        c = child(d, name, (uint32_t)len);
         if (!next_name(rest, &len)) {
             break;
         }
-        if (n && !is_dir(n)) {
+        if (c && !is_dir(c)) {
             return -ENOTDIR;
         }
-        if (!n) {
-            n = make(d, name, (uint32_t)(rest - name), DFS_IFDIR | 0755u);
-            if (!n) {
-                return -ENOMEM;
+        if (!c) {
+            if (!*spare) {
+                return 1;
             }
+            c = *spare;
+            *spare = NULL;
+            enter(d, c, name, (uint32_t)(rest - name));
         }
-        d = n;
+        d = c;
     }
-    if (n) {
+    if (c) {
         return -EEXIST;
     }
-    n = make(d, name, (uint32_t)(rest - name), mode);
-    if (!n) {
-        return -ENOMEM;
-    }
-    *out = n;
+    enter(d, n, name, (uint32_t)(rest - name));
     return 0;
+}
+
+/**
+ * Make `n`, whole but for its name and its place, the node `path`, with the
+ * directories on the way, as one change of what paths name (`vfs_seq_begin`):
+ * 0; or -EINVAL, -EEXIST, -ENOTDIR or -ENOMEM as `debugfs_create_file` gives
+ * them, with `n` freed. `n` may be NULL, for a caller whose heap had no room.
+ */
+static int32_t create(const char *path, struct debugfs_node *n)
+{
+    struct debugfs_node *spare = NULL;
+    int32_t rc = !path_ok(path) ? -EINVAL : !n ? -ENOMEM : 1;
+    uint32_t flags;
+
+    vfs_seq_begin();
+    while (rc == 1) {
+        flags = spin_lock_irqsave(&tree_lock);
+        rc = enter_path(path, n, &spare);
+        spin_unlock_irqrestore(&tree_lock, flags);
+        if (rc == 1) {
+            spare = blank(DFS_IFDIR | 0755u);
+            rc = spare ? 1 : -ENOMEM;
+        }
+    }
+    vfs_seq_end();
+    kfree(spare);
+    if (rc != 0 && n) {
+        kfree(n->target);
+        kfree(n);
+    }
+    return rc;
 }
 
 int32_t debugfs_create_file(const char *path, uint32_t mode, const struct file_ops *ops,
                             debugfs_open_fn open, void *data)
 {
     struct debugfs_node *n;
-    int32_t rc;
 
     if (!ops) {
         return -EINVAL;
     }
-    vfs_seq_begin();
-    rc = create(path, DFS_IFREG | (mode & 07777u), &n);
-    if (rc == 0) {
+    n = blank(DFS_IFREG | (mode & 07777u));
+    if (n) {
         n->ops = ops;
         n->open = open;
         n->data = data;
     }
-    vfs_seq_end();
-    return rc;
+    return create(path, n);
 }
 
 static const struct file_ops text_ops;
@@ -238,104 +315,98 @@ int32_t debugfs_create_text(const char *path, uint32_t mode, const struct debugf
                             void *data)
 {
     struct debugfs_node *n;
-    int32_t rc;
 
     if (!ops || !ops->show) {
         return -EINVAL;
     }
-    vfs_seq_begin();
-    rc = create(path, DFS_IFREG | (mode & 07777u), &n);
-    if (rc == 0) {
+    n = blank(DFS_IFREG | (mode & 07777u));
+    if (n) {
         n->ops = &text_ops;
         n->text = ops;
         n->data = data;
     }
-    vfs_seq_end();
-    return rc;
+    return create(path, n);
 }
 
 int32_t debugfs_create_dir(const char *path, const struct debugfs_owner *ops, void *owner)
 {
-    struct debugfs_node *n;
-    int32_t rc;
+    struct debugfs_node *n = blank(DFS_IFDIR | 0755u);
 
-    vfs_seq_begin();
-    rc = create(path, DFS_IFDIR | 0755u, &n);
-    if (rc == 0 && ops) {
-        if (n->owner_ops) {
-            n->owner_ops->put(n->owner);
-        }
+    if (n && ops) {
         n->owner_ops = ops;
         n->owner = owner;
-        ops->get(owner);
     }
-    vfs_seq_end();
-    return rc;
+    return create(path, n);
 }
 
 int32_t debugfs_create_symlink(const char *path, const char *target)
 {
     struct debugfs_node *n;
     uint32_t len;
-    char *copy;
-    int32_t rc;
 
     if (!target) {
         return -EINVAL;
     }
-    len = (uint32_t)k_strlen(target);
-    copy = kmalloc(len + 1u);
-    if (!copy) {
-        return -ENOMEM;
+    n = blank(DFS_IFLNK | 0777u);
+    if (n) {
+        len = (uint32_t)k_strlen(target);
+        n->target = kmalloc(len + 1u);
+        if (!n->target) {
+            kfree(n);
+            return -ENOMEM;
+        }
+        k_memcpy(n->target, target, len + 1u);
     }
-    k_memcpy(copy, target, len + 1u);
-    vfs_seq_begin();
-    rc = create(path, DFS_IFLNK | 0777u, &n);
-    if (rc == 0) {
-        n->target = copy;
-    }
-    vfs_seq_end();
-    if (rc != 0) {
-        kfree(copy);
-    }
-    return rc;
+    return create(path, n);
 }
 
-/** Take `n` and every node below it out of the tree; each is freed when
- * nothing holds it. */
-static void take_out(struct debugfs_node *n)
+/** Take `n` and every node below it out of the tree, under `tree_lock`, onto
+ * the list `*gone` by their `next`, each with the reference the tree had. */
+static void take_out(struct debugfs_node *n, struct debugfs_node **gone)
 {
     struct debugfs_node **link;
 
     while (n->children) {
-        take_out(n->children);
+        take_out(n->children, gone);
     }
-    for (link = &n->parent->children; *link && *link != n; link = &(*link)->next) {
+    for (link = &n->parent->children; *link != n; link = &(*link)->next) {
     }
-    if (*link) {
-        *link = n->next;
-    }
-    n->next = NULL;
+    *link = n->next;
     n->removed = 1;
-    settle(n);
+    n->next = *gone;
+    *gone = n;
 }
 
-void debugfs_remove(const char *path)
+/** The node `path`, or NULL for one that is not there, under `tree_lock`. */
+static struct debugfs_node *node_at(const char *path)
 {
     struct debugfs_node *n = &root;
     const char *name;
     int len;
 
-    while ((name = next_name(path, &len)) != NULL) {
-        if (len < 0 || !is_dir(n) || (n = child(n, name, (uint32_t)len)) == NULL) {
-            return;
-        }
-        path = name + len;
+    while (n && (name = next_name(path, &len)) != NULL) {
+        n = len < 0 || !is_dir(n) ? NULL : child(n, name, (uint32_t)len);
+        path = name + (len < 0 ? 0 : len);
     }
-    if (n != &root) {
-        vfs_seq_begin();
-        take_out(n);
-        vfs_seq_end();
+    return n;
+}
+
+void debugfs_remove(const char *path)
+{
+    struct debugfs_node *n, *gone = NULL;
+    uint32_t flags;
+
+    vfs_seq_begin();
+    flags = spin_lock_irqsave(&tree_lock);
+    n = node_at(path);
+    if (n && n != &root) {
+        take_out(n, &gone);
+    }
+    spin_unlock_irqrestore(&tree_lock, flags);
+    vfs_seq_end();
+    while ((n = gone) != NULL) {
+        gone = n->next;
+        node_drop(n);
     }
 }
 
@@ -368,14 +439,11 @@ static struct debugfs_node *node_of(void *dir)
     return dir ? (struct debugfs_node *)dir : &root;
 }
 
-/** The `lookup` of debugfs: `.`, `..`, which at the root is the root, or a
- * name in the directory, held; -ENOTDIR for a file, -ENOENT for a name
- * that is not there or a directory taken out. */
-static int dfs_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **node)
+/** The node `name` of the directory `d`, in `*node`, not held: `.`, `..`, which
+ * at the root is the root, or a name in it; -ENOTDIR for a file, -ENOENT for a
+ * name that is not there or a directory taken out. Under `tree_lock`. */
+static int lookup(struct debugfs_node *d, const char *name, struct debugfs_node **node)
 {
-    struct debugfs_node *d = node_of(dir), *n;
-
-    (void)mnt;
     if (!is_dir(d)) {
         return -ENOTDIR;
     }
@@ -383,35 +451,76 @@ static int dfs_lookup(struct vfs_mount *mnt, void *dir, const char *name, void *
         return -ENOENT;
     }
     if (name[0] == '.' && name[1] == '\0') {
-        n = d;
+        *node = d;
     } else if (name[0] == '.' && name[1] == '.' && name[2] == '\0') {
-        n = d->parent;
+        *node = d->parent;
     } else {
-        n = child(d, name, (uint32_t)k_strlen(name));
-        if (!n) {
-            return -ENOENT;
-        }
+        *node = child(d, name, (uint32_t)k_strlen(name));
     }
-    n->refs++;
-    *node = n;
-    return 0;
+    return *node ? 0 : -ENOENT;
+}
+
+/** The `lookup` of debugfs, with the node held: one in the tree has the tree's
+ * reference. */
+static int dfs_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **node)
+{
+    struct debugfs_node *n;
+    uint32_t flags = spin_lock_irqsave(&tree_lock);
+    int rc = lookup(node_of(dir), name, &n);
+
+    (void)mnt;
+    if (rc == 0) {
+        ref_get(&n->refs);
+        *node = n;
+    }
+    spin_unlock_irqrestore(&tree_lock, flags);
+    return rc;
+}
+
+/** The `lookup_rcu` of debugfs, whose node the caller's read section keeps,
+ * since its last reference frees it a grace period later (`node_drop`). */
+static int dfs_lookup_rcu(struct vfs_mount *mnt, void *dir, const char *name, void **node)
+{
+    struct debugfs_node *n;
+    uint32_t flags = spin_lock_irqsave(&tree_lock);
+    int rc = lookup(node_of(dir), name, &n);
+
+    spin_unlock_irqrestore(&tree_lock, flags);
+    (void)mnt;
+    if (rc == 0) {
+        *node = n;
+    }
+    return rc;
 }
 
 /** The `hold` of debugfs. */
 static void dfs_hold(struct vfs_mount *mnt, void *node)
 {
     (void)mnt;
-    node_of(node)->refs++;
+    ref_get(&node_of(node)->refs);
+}
+
+/** The `hold_unless_gone` of debugfs: a node whose last reference went is no
+ * one's to take. */
+static int dfs_hold_unless_gone(struct vfs_mount *mnt, void *node)
+{
+    (void)mnt;
+    return ref_get_live(&node_of(node)->refs);
 }
 
 /** The `put` of debugfs: a node taken out goes with its last hold. */
 static void dfs_put(struct vfs_mount *mnt, void *node)
 {
-    struct debugfs_node *n = node_of(node);
-
     (void)mnt;
-    n->refs--;
-    settle(n);
+    node_drop(node_of(node));
+}
+
+/** The `put_unless_last` of debugfs: the end of a node's owner may sleep, so
+ * the last hold is left to `dfs_put`. */
+static int dfs_put_unless_last(struct vfs_mount *mnt, void *node)
+{
+    (void)mnt;
+    return ref_put_unless_last(&node_of(node)->refs);
 }
 
 /** The `getattr` of debugfs: a directory has two links and one for each
@@ -420,9 +529,11 @@ static void dfs_put(struct vfs_mount *mnt, void *node)
 static int dfs_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
 {
     struct debugfs_node *n = node_of(node), *c;
+    uint32_t flags;
 
     (void)mnt;
     k_memset(st, 0, sizeof(*st));
+    flags = spin_lock_irqsave(&tree_lock);
     st->mode = n->mode;
     st->uid = n->uid;
     st->gid = n->gid;
@@ -441,11 +552,26 @@ static int dfs_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
     st->mtime_nsec = n->mtime_ns;
     st->ctime_sec = n->ctime_s;
     st->ctime_nsec = n->ctime_ns;
+    spin_unlock_irqrestore(&tree_lock, flags);
     return 0;
 }
 
+/** The `walk_attrs` of debugfs: the mode and the owner that one change left. */
+static void dfs_walk_attrs(void *node, struct vfs_stat *st)
+{
+    const struct debugfs_node *n = node_of(node);
+    uint32_t flags = spin_lock_irqsave(&tree_lock);
+
+    st->mode = n->mode;
+    st->uid = n->uid;
+    st->gid = n->gid;
+    st->flags = 0;
+    st->flags_known = 0;
+    spin_unlock_irqrestore(&tree_lock, flags);
+}
+
 /** Set the change time of `n` to now, and its modification time with it
- * when `data` says the size changed. */
+ * when `data` says the size changed. Under `tree_lock`. */
 static void stamp(struct debugfs_node *n, int data)
 {
     get_current_time(&n->ctime_s, &n->ctime_ns);
@@ -467,6 +593,7 @@ static void stamp(struct debugfs_node *n, int data)
 static int dfs_setattr(struct vfs_mount *mnt, void *node, int what, const struct vfs_stat *st)
 {
     struct debugfs_node *n = node_of(node);
+    uint32_t flags;
 
     (void)mnt;
     if (what & VFS_SET_FLAGS) {
@@ -475,6 +602,7 @@ static int dfs_setattr(struct vfs_mount *mnt, void *node, int what, const struct
     if ((what & VFS_SET_SIZE) && is_dir(n)) {
         return -EISDIR;
     }
+    flags = spin_lock_irqsave(&tree_lock);
     if (what & VFS_SET_SIZE) {
         n->size = st->size;
     }
@@ -496,26 +624,20 @@ static int dfs_setattr(struct vfs_mount *mnt, void *node, int what, const struct
         n->mtime_s = st->mtime_sec;
         n->mtime_ns = st->mtime_nsec;
     }
+    spin_unlock_irqrestore(&tree_lock, flags);
     return 0;
 }
 
-/** The `readdir` of debugfs: 0 is ".", 1 is "..", and the children follow
- * in their order, the cursor counting them. 1 with `ent` filled, 0 at the
- * end, -ENOTDIR, or -ENOENT for a directory taken out. */
-static int dfs_readdir(struct vfs_mount *mnt, void *handle, uint32_t *cursor,
-                       struct vfs_dirent *ent)
+/** The entry at `*cursor` of the directory `d`, under `tree_lock`:
+ * `dfs_readdir`. */
+static int entry_at(const struct debugfs_node *d, uint32_t *cursor, struct vfs_dirent *ent)
 {
-    struct debugfs_node *d = node_of(handle), *c;
+    const struct debugfs_node *c;
     uint32_t i;
 
-    (void)mnt;
-    if (!is_dir(d)) {
-        return -ENOTDIR;
-    }
     if (d->removed) {
         return -ENOENT;
     }
-    k_memset(ent, 0, sizeof(*ent));
     if (*cursor < 2) {
         ent->name[0] = '.';
         ent->name[1] = *cursor == 1 ? '.' : '\0';
@@ -540,12 +662,34 @@ static int dfs_readdir(struct vfs_mount *mnt, void *handle, uint32_t *cursor,
     return 1;
 }
 
+/** The `readdir` of debugfs: 0 is ".", 1 is "..", and the children follow
+ * in their order, the cursor counting them. 1 with `ent` filled, 0 at the
+ * end, -ENOTDIR, or -ENOENT for a directory taken out. */
+static int dfs_readdir(struct vfs_mount *mnt, void *handle, uint32_t *cursor,
+                       struct vfs_dirent *ent)
+{
+    const struct debugfs_node *d = node_of(handle);
+    uint32_t flags;
+    int rc;
+
+    (void)mnt;
+    if (!is_dir(d)) {
+        return -ENOTDIR;
+    }
+    k_memset(ent, 0, sizeof(*ent));
+    flags = spin_lock_irqsave(&tree_lock);
+    rc = entry_at(d, cursor, ent);
+    spin_unlock_irqrestore(&tree_lock, flags);
+    return rc;
+}
+
 /** The `truncate` of debugfs, as Linux's simple_setattr: a file keeps no
  * bytes, so it takes the size, which stat reports, and the modification and
  * change times of now, as a truncation sets them. */
 static int dfs_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int stamp_times)
 {
     struct debugfs_node *n = node_of(handle);
+    uint32_t flags;
 
     (void)mnt;
     if (is_dir(n)) {
@@ -554,10 +698,12 @@ static int dfs_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int 
     if (size > 0x7FFFFFFFu) {
         return -EFBIG;
     }
+    flags = spin_lock_irqsave(&tree_lock);
     n->size = size;
     if (stamp_times) {
         stamp(n, 1);
     }
+    spin_unlock_irqrestore(&tree_lock, flags);
     return 0;
 }
 
@@ -578,6 +724,20 @@ static int dfs_readlink(struct vfs_mount *mnt, void *node, char *buf, uint32_t c
     return (int)len;
 }
 
+/** The `readlink_cached` of debugfs: the target, which stays as it was made. */
+static int dfs_readlink_cached(struct vfs_mount *mnt, void *node, char *buf, uint32_t cap)
+{
+    const char *target = node_of(node)->target;
+    uint32_t len = target ? (uint32_t)k_strlen(target) : cap;
+
+    (void)mnt;
+    if (len >= cap) {
+        return -1;
+    }
+    k_memcpy(buf, target, len + 1u);
+    return (int)len;
+}
+
 /** The `statfs` of debugfs, which has no blocks. */
 static int dfs_statfs(struct vfs_mount *mnt, struct vfs_statfs *st)
 {
@@ -589,13 +749,38 @@ static int dfs_statfs(struct vfs_mount *mnt, struct vfs_statfs *st)
     return 0;
 }
 
+/** The names from the root to the directory `n`, at the end of the `cap` bytes
+ * at `buf`, NUL last: their length with the NUL, 1 for the root itself; or
+ * -ENOENT or -ENAMETOOLONG as `dfs_path` gives them. Under `tree_lock`. */
+static int path_back(const struct debugfs_node *n, char *buf, uint32_t cap)
+{
+    uint32_t len = 1;
+
+    buf[cap - 1] = '\0';
+    if (n->removed) {
+        return -ENOENT;
+    }
+    for (; n != &root; n = n->parent) {
+        uint32_t nl = (uint32_t)k_strlen(n->name);
+
+        if (len + nl + 1u > cap) {
+            return -ENAMETOOLONG;
+        }
+        len += nl + 1u;
+        k_memcpy(buf + cap - len + 1u, n->name, nl);
+        buf[cap - len] = '/';
+    }
+    return (int)len;
+}
+
 /** The `path` of debugfs: the directory `node` from the root, "/" for the
  * root. -ENOTDIR for a file, -ENOENT for a directory taken out, or
  * -ENAMETOOLONG when it does not fit `cap`. */
 static int dfs_path(struct vfs_mount *mnt, void *node, char *buf, uint32_t cap)
 {
-    struct debugfs_node *n = node_of(node);
-    uint32_t len = 1;
+    const struct debugfs_node *n = node_of(node);
+    uint32_t flags;
+    int len;
 
     (void)mnt;
     if (!is_dir(n)) {
@@ -604,26 +789,18 @@ static int dfs_path(struct vfs_mount *mnt, void *node, char *buf, uint32_t cap)
     if (cap < 2) {
         return -ENAMETOOLONG;
     }
-    buf[cap - 1] = '\0';
-    for (; n != &root; n = n->parent) {
-        uint32_t nl = (uint32_t)k_strlen(n->name);
-
-        if (n->removed) {
-            return -ENOENT;
-        }
-        if (len + nl + 1u > cap) {
-            return -ENAMETOOLONG;
-        }
-        len += nl + 1u;
-        k_memcpy(buf + cap - len + 1u, n->name, nl);
-        buf[cap - len] = '/';
+    flags = spin_lock_irqsave(&tree_lock);
+    len = path_back(n, buf, cap);
+    spin_unlock_irqrestore(&tree_lock, flags);
+    if (len < 0) {
+        return len;
     }
     if (len == 1) {
         buf[0] = '/';
         buf[1] = '\0';
         return 0;
     }
-    k_memmove(buf, buf + cap - len, len);
+    k_memmove(buf, buf + cap - (uint32_t)len, (uint32_t)len);
     return 0;
 }
 
@@ -669,8 +846,8 @@ const struct vfs_ops debugfs_vops = {
     0, /* shutdown */
     0, /* xattr */
     0, /* cachestat */
-    0, /* put_unless_last */
-    0, /* readlink_cached */
+    dfs_put_unless_last,
+    dfs_readlink_cached,
     0, /* read_frames */
     0, /* handle_node */
     0, /* writeback */
@@ -682,7 +859,7 @@ const struct vfs_ops debugfs_vops = {
     0, /* phase */
     0, /* data_at */
     0, /* check_acl */
-    0, /* walk_attrs */
+    dfs_walk_attrs,
     0, /* unlink_absent */
     0, /* flush */
     0, /* map */
@@ -691,8 +868,8 @@ const struct vfs_ops debugfs_vops = {
     0, /* create_open */
     0, /* bmap */
     0, /* node_lock */
-    0, /* lookup_rcu */
-    0, /* hold_unless_gone */
+    dfs_lookup_rcu,
+    dfs_hold_unless_gone,
     0, /* dir_removed */
     0, /* lookup_name */
     0, /* give */
@@ -769,6 +946,8 @@ static int root_options(const char *s, struct dfs_options *opts)
 /** Save the option set; update only the root attributes the caller supplied. */
 static void apply_options(const struct dfs_options *opts)
 {
+    uint32_t flags = spin_lock_irqsave(&tree_lock);
+
     mount_options = *opts;
     if (opts->supplied & VFS_SET_MODE) {
         root.mode = DFS_IFDIR | opts->mode;
@@ -779,6 +958,7 @@ static void apply_options(const struct dfs_options *opts)
     if (opts->supplied & VFS_SET_GID) {
         root.gid = opts->gid;
     }
+    spin_unlock_irqrestore(&tree_lock, flags);
 }
 
 /** Apply a full remount to the singleton superblock. */
@@ -804,12 +984,14 @@ static int dfs_remount(struct vfs_mount *mnt, uint32_t flags, const char *option
 struct dfs_text {
     const struct debugfs_text_ops *ops;
     void *data;
-    char *text; /* kmalloc'd, or NULL before the first read */
+    struct mutex lock; /* one read at a time, Linux's of a seq_file */
+    char *text;        /* kmalloc'd, or NULL before the first read */
     uint32_t len;
 };
 
 /** Make `t`'s text anew through its `show`, sizing it first and again if
- * it grew between the two calls. 0, `show`'s -errno or -ENOMEM. */
+ * it grew between the two calls. 0, `show`'s -errno or -ENOMEM. Under
+ * `t`'s lock. */
 static int32_t text_fill(struct dfs_text *t)
 {
     int32_t len, n;
@@ -839,10 +1021,8 @@ static int32_t text_fill(struct dfs_text *t)
     return 0;
 }
 
-/** Read the text from the description's offset, made anew at offset 0, as
- * seq_read does; bytes read, 0 at its end, `show`'s -errno, -ENOMEM or
- * -EFAULT. */
-static int32_t text_read(fd_entry_t *e, char __user *buf, uint32_t count)
+/** `text_read` under the text's lock. */
+static int32_t text_read_locked(fd_entry_t *e, char __user *buf, uint32_t count)
 {
     struct dfs_text *t = e->priv;
     struct open_file *ofd = e->ofd;
@@ -866,6 +1046,21 @@ static int32_t text_read(fd_entry_t *e, char __user *buf, uint32_t count)
     }
     ofd->offset = off + n;
     return (int32_t)n;
+}
+
+/** Read the text from the description's offset, made anew at offset 0, as
+ * seq_read does; bytes read, 0 at its end, `show`'s -errno, -ENOMEM or
+ * -EFAULT. Another reader of the description waits meanwhile, since it
+ * would free the text this one copies. */
+static int32_t text_read(fd_entry_t *e, char __user *buf, uint32_t count)
+{
+    struct dfs_text *t = e->priv;
+    int32_t rc;
+
+    mutex_lock(&t->lock);
+    rc = text_read_locked(e, buf, count);
+    mutex_unlock(&t->lock);
+    return rc;
 }
 
 /** Give a write to the file's `store`; -EINVAL for a file without one. */
@@ -912,6 +1107,7 @@ static int32_t text_bind(const struct debugfs_node *n, fd_entry_t *e)
     }
     t->ops = n->text;
     t->data = n->data;
+    mutex_init(&t->lock, "debugfs_text");
     e->ops = &text_ops;
     e->priv = t;
     return 0;
@@ -949,16 +1145,43 @@ static const struct file_ops sw_sync_unbound = {NULL, NULL, NULL, NULL, NULL, NU
 /** Emit the options that set ownership and mode of the debugfs root. */
 static void debugfs_options(const struct vfs_mount *mnt, vfs_option_emit emit, void *out)
 {
+    struct dfs_options now;
+    uint32_t flags = spin_lock_irqsave(&tree_lock);
+
+    now = mount_options;
+    spin_unlock_irqrestore(&tree_lock, flags);
     (void)mnt;
-    if (mount_options.uid != 0) {
-        emit(out, "uid", mount_options.uid, VFS_OPT_DEC);
+    if (now.uid != 0) {
+        emit(out, "uid", now.uid, VFS_OPT_DEC);
     }
-    if (mount_options.gid != 0) {
-        emit(out, "gid", mount_options.gid, VFS_OPT_DEC);
+    if (now.gid != 0) {
+        emit(out, "gid", now.gid, VFS_OPT_DEC);
     }
-    if (mount_options.mode != 0700u) {
-        emit(out, "mode", mount_options.mode, VFS_OPT_OCT);
+    if (now.mode != 0700u) {
+        emit(out, "mode", now.mode, VFS_OPT_OCT);
     }
+}
+
+/** Register the kernel's own files, once, with the root's attributes of the
+ * first mount: 0, or -ENOMEM with none of them there. Under `starting`. */
+static int start(const struct dfs_options *opts)
+{
+    int32_t a, b, c;
+
+    if (started) {
+        return 0;
+    }
+    a = debugfs_create_file("sync/sw_sync", 0644u, &sw_sync_unbound, sw_sync_bind, NULL);
+    b = debugfs_create_text("sync/info", 0444u, &sync_info_ops, NULL);
+    c = debugfs_create_text("files/creators", 0400u, &file_creators_ops, NULL);
+    if (a != 0 || b != 0 || c != 0) {
+        debugfs_remove("sync");
+        debugfs_remove("files");
+        return -ENOMEM;
+    }
+    apply_options(opts);
+    started = 1;
+    return 0;
 }
 
 int debugfs_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags, const char *options)
@@ -971,23 +1194,15 @@ int debugfs_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags, co
     }
     (void)dev;
     (void)flags;
-    if (!started) {
-        int32_t a =
-            debugfs_create_file("sync/sw_sync", 0644u, &sw_sync_unbound, sw_sync_bind, NULL);
-        int32_t b = debugfs_create_text("sync/info", 0444u, &sync_info_ops, NULL);
-        int32_t c = debugfs_create_text("files/creators", 0400u, &file_creators_ops, NULL);
-
-        if (a != 0 || b != 0 || c != 0) {
-            debugfs_remove("sync");
-            debugfs_remove("files");
-            return -ENOMEM;
-        }
-        apply_options(&opts);
-        started = 1;
+    mutex_lock(&starting);
+    rc = start(&opts);
+    mutex_unlock(&starting);
+    if (rc != 0) {
+        return rc;
     }
     mnt->priv = NULL;
     mnt->root = &root;
     mnt->show_options = debugfs_options;
-    root.refs++;
+    ref_get(&root.refs);
     return 0;
 }

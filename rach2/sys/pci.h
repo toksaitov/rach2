@@ -474,24 +474,38 @@ uint64_t pci_resource_size(uint8_t bus, uint8_t device, uint8_t function, int i,
  * kind of a listed function. A BAR that is not claimed is neither exposed
  * nor decoded. 0; -EINVAL for a BAR the function lacks, one without an
  * address and one the host does not reach; -EBUSY for an overlap. The
- * caller holds the big lock, as for every search of the list.
+ * caller has `pci_rescan_lock`, so that the functions stay the same.
  */
 int pci_resource_claimable(uint8_t bus, uint8_t device, uint8_t function, int i);
 
 /**
+ * Keep the functions on the buses, and the drivers that have them, as they
+ * are, or change them, until `pci_rescan_unlock`: Linux's
+ * pci_lock_rescan_remove, which a hot plug holds, and in one lock for all
+ * functions the lock of a device that Linux's driver core holds while a
+ * write to /sys binds or unbinds it. So no function is bound while its card
+ * is ejected, and none goes to two drivers. May sleep. A driver that still
+ * needs the big lock in its probe or its removal takes it under this one.
+ */
+void pci_rescan_lock(void);
+
+/** The other half of `pci_rescan_lock`. */
+void pci_rescan_unlock(void);
+
+/**
  * List the functions of the slot `bus`:`device` that the list lacks, as
  * Linux's pci_scan_slot does when a hot plug controller says a card came:
- * each is read, sized and put in its place (`pci_nth`). The caller holds
- * the big lock, which every search of the list holds. Returns how many
- * functions were added; 0 for an empty slot or a full list.
+ * each is read, sized and put in its place (`pci_nth`). The caller has
+ * `pci_rescan_lock`. Returns how many functions were added; 0 for an empty
+ * slot or a full list.
  */
 int pci_slot_add(uint8_t bus, uint8_t device);
 
 /**
  * Take the functions of the slot `bus`:`device` off the list, as Linux's
  * pci_stop_and_remove_bus_device does before a card is ejected; their
- * drivers have let go of them. The caller holds the big lock. Returns how
- * many were taken off.
+ * drivers have let go of them. The caller has `pci_rescan_lock`. Returns
+ * how many were taken off.
  */
 int pci_slot_remove(uint8_t bus, uint8_t device);
 

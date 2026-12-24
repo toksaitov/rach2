@@ -18,7 +18,6 @@
 #include "../../mm/swap.h"
 #include "../../mm/usercopy.h"
 #include "../../proc/sched.h"
-#include "../../proc/smp.h"
 
 /* ------------------------------------------------------------------------
  * Pages
@@ -54,28 +53,19 @@ static int object_reclaim(void)
 {
     struct mem_pressure_counts before, after;
     struct swap_counts swap_before, swap_after;
-    int big = !bkl_held(), rc;
     uint32_t got;
 
-    if (big) {
-        bkl_enter();
-    }
     mem_pressure_counts(&before);
     swap_counts(&swap_before);
     got = mem_reclaim();
     swap_counts(&swap_after);
     mem_pressure_counts(&after);
     if (mem_reclaim_tiny()) {
-        rc = -1;
-    } else {
-        rc = got || after.reclaimed != before.reclaimed ||
-             after.reclaimed_kswapd != before.reclaimed_kswapd ||
-             swap_after.pswpout != swap_before.pswpout || !mem_kswapd_failed();
+        return -1;
     }
-    if (big) {
-        bkl_exit();
-    }
-    return rc;
+    return got || after.reclaimed != before.reclaimed ||
+           after.reclaimed_kswapd != before.reclaimed_kswapd ||
+           swap_after.pswpout != swap_before.pswpout || !mem_kswapd_failed();
 }
 
 /** Begin to wait for a page's room: how many times the caller waits before
@@ -2111,7 +2101,7 @@ I915_GEM_LOCKED(i915_gem_get_caching_ioctl)
 I915_GEM_LOCKED(i915_gem_get_aperture_ioctl)
 I915_GEM_LOCKED(i915_gem_userptr_ioctl)
 
-/* All rows run without the big lock, as Linux's i915 table. The buffer
+/* The locks of the rows, none of which takes the big one. The buffer
  * handlers and wrappers hold the GEM mutex; EXECBUFFER2 prepares its
  * page pins before placement, which holds the mutex through submission.
  * BUSY uses the handle and reservation locks, MADVISE the reservation and
@@ -2120,66 +2110,53 @@ I915_GEM_LOCKED(i915_gem_userptr_ioctl)
  * uncore lock; GETPARAM and QUERY initialize topology under the GEM mutex.
  * GET_PIPE_FROM_CRTC_ID holds the mode mutex, and SET_SPRITE_COLORKEY, the
  * master's as SETPLANE, commits under it. The core's KMS rows run under
- * that mutex too, without the big lock on DRIVER_KMS_UNLOCKED devices:
- * i915's display hooks use it, the GEM mutex and the event, vblank,
- * backlight and hardware locks. */
+ * that mutex too: i915's display hooks use it, the GEM mutex and the event,
+ * vblank, backlight and hardware locks. */
 const struct drm_ioctl_desc i915_ioctls[I915_NUM_IOCTLS] = {
-    {DRM_IOCTL_I915_GETPARAM, DRM_RENDER_ALLOW | DRM_UNLOCKED, i915_getparam_ioctl,
-     "I915_GETPARAM"},
-    {DRM_IOCTL_I915_GET_PIPE_FROM_CRTC_ID, DRM_MODESET_LOCK | DRM_UNLOCKED,
-     intel_get_pipe_from_crtc_id_ioctl, "I915_GET_PIPE_FROM_CRTC_ID"},
-    {DRM_IOCTL_I915_GET_SPRITE_COLORKEY, DRM_MASTER | DRM_UNLOCKED, drm_noop,
-     "I915_GET_SPRITE_COLORKEY"},
-    {DRM_IOCTL_I915_SET_SPRITE_COLORKEY, DRM_MASTER | DRM_MODESET_LOCK | DRM_UNLOCKED | DRM_KMS,
+    {DRM_IOCTL_I915_GETPARAM, DRM_RENDER_ALLOW, i915_getparam_ioctl, "I915_GETPARAM"},
+    {DRM_IOCTL_I915_GET_PIPE_FROM_CRTC_ID, DRM_MODESET_LOCK, intel_get_pipe_from_crtc_id_ioctl,
+     "I915_GET_PIPE_FROM_CRTC_ID"},
+    {DRM_IOCTL_I915_GET_SPRITE_COLORKEY, DRM_MASTER, drm_noop, "I915_GET_SPRITE_COLORKEY"},
+    {DRM_IOCTL_I915_SET_SPRITE_COLORKEY, DRM_MASTER | DRM_MODESET_LOCK,
      intel_sprite_set_colorkey_ioctl, "I915_SET_SPRITE_COLORKEY"},
-    {DRM_IOCTL_I915_GEM_CONTEXT_CREATE_EXT, DRM_RENDER_ALLOW | DRM_UNLOCKED,
-     i915_gem_context_create_ioctl, "I915_GEM_CONTEXT_CREATE"},
-    {DRM_IOCTL_I915_GEM_CONTEXT_DESTROY, DRM_RENDER_ALLOW | DRM_UNLOCKED,
-     i915_gem_context_destroy_ioctl, "I915_GEM_CONTEXT_DESTROY"},
-    {DRM_IOCTL_I915_REG_READ, DRM_RENDER_ALLOW | DRM_UNLOCKED, i915_reg_read_ioctl,
-     "I915_REG_READ"},
-    {DRM_IOCTL_I915_GET_RESET_STATS, DRM_RENDER_ALLOW | DRM_UNLOCKED,
-     i915_gem_context_reset_stats_ioctl, "I915_GET_RESET_STATS"},
-    {DRM_IOCTL_I915_GEM_CONTEXT_GETPARAM, DRM_RENDER_ALLOW | DRM_UNLOCKED,
-     i915_gem_context_getparam_ioctl, "I915_GEM_CONTEXT_GETPARAM"},
-    {DRM_IOCTL_I915_GEM_CONTEXT_SETPARAM, DRM_RENDER_ALLOW | DRM_UNLOCKED,
-     i915_gem_context_setparam_ioctl, "I915_GEM_CONTEXT_SETPARAM"},
-    {DRM_IOCTL_I915_QUERY, DRM_RENDER_ALLOW | DRM_UNLOCKED, i915_query_ioctl, "I915_QUERY"},
-    {DRM_IOCTL_I915_GEM_BUSY, DRM_RENDER_ALLOW | DRM_UNLOCKED, i915_gem_busy_ioctl,
-     "I915_GEM_BUSY"},
-    {DRM_IOCTL_I915_GEM_THROTTLE, DRM_RENDER_ALLOW | DRM_UNLOCKED, i915_gem_throttle_ioctl,
-     "I915_GEM_THROTTLE"},
-    {DRM_IOCTL_I915_GEM_CREATE, DRM_RENDER_ALLOW | DRM_UNLOCKED, i915_gem_create_ioctl_gem,
-     "I915_GEM_CREATE"},
-    {DRM_IOCTL_I915_GEM_CREATE_EXT, DRM_RENDER_ALLOW | DRM_UNLOCKED, i915_gem_create_ext_ioctl_gem,
+    {DRM_IOCTL_I915_GEM_CONTEXT_CREATE_EXT, DRM_RENDER_ALLOW, i915_gem_context_create_ioctl,
+     "I915_GEM_CONTEXT_CREATE"},
+    {DRM_IOCTL_I915_GEM_CONTEXT_DESTROY, DRM_RENDER_ALLOW, i915_gem_context_destroy_ioctl,
+     "I915_GEM_CONTEXT_DESTROY"},
+    {DRM_IOCTL_I915_REG_READ, DRM_RENDER_ALLOW, i915_reg_read_ioctl, "I915_REG_READ"},
+    {DRM_IOCTL_I915_GET_RESET_STATS, DRM_RENDER_ALLOW, i915_gem_context_reset_stats_ioctl,
+     "I915_GET_RESET_STATS"},
+    {DRM_IOCTL_I915_GEM_CONTEXT_GETPARAM, DRM_RENDER_ALLOW, i915_gem_context_getparam_ioctl,
+     "I915_GEM_CONTEXT_GETPARAM"},
+    {DRM_IOCTL_I915_GEM_CONTEXT_SETPARAM, DRM_RENDER_ALLOW, i915_gem_context_setparam_ioctl,
+     "I915_GEM_CONTEXT_SETPARAM"},
+    {DRM_IOCTL_I915_QUERY, DRM_RENDER_ALLOW, i915_query_ioctl, "I915_QUERY"},
+    {DRM_IOCTL_I915_GEM_BUSY, DRM_RENDER_ALLOW, i915_gem_busy_ioctl, "I915_GEM_BUSY"},
+    {DRM_IOCTL_I915_GEM_THROTTLE, DRM_RENDER_ALLOW, i915_gem_throttle_ioctl, "I915_GEM_THROTTLE"},
+    {DRM_IOCTL_I915_GEM_CREATE, DRM_RENDER_ALLOW, i915_gem_create_ioctl_gem, "I915_GEM_CREATE"},
+    {DRM_IOCTL_I915_GEM_CREATE_EXT, DRM_RENDER_ALLOW, i915_gem_create_ext_ioctl_gem,
      "I915_GEM_CREATE_EXT"},
-    {DRM_IOCTL_I915_GEM_PREAD, DRM_RENDER_ALLOW | DRM_UNLOCKED, i915_gem_pread_ioctl,
-     "I915_GEM_PREAD"},
-    {DRM_IOCTL_I915_GEM_PWRITE, DRM_RENDER_ALLOW | DRM_UNLOCKED, i915_gem_pwrite_ioctl,
-     "I915_GEM_PWRITE"},
-    {DRM_IOCTL_I915_GEM_MMAP, DRM_RENDER_ALLOW | DRM_UNLOCKED, i915_gem_mmap_ioctl_gem,
-     "I915_GEM_MMAP"},
-    {DRM_IOCTL_I915_GEM_MMAP_OFFSET, DRM_RENDER_ALLOW | DRM_UNLOCKED,
-     i915_gem_mmap_offset_ioctl_gem, "I915_GEM_MMAP_OFFSET"},
-    {DRM_IOCTL_I915_GEM_SET_DOMAIN, DRM_RENDER_ALLOW | DRM_UNLOCKED, i915_gem_set_domain_ioctl,
+    {DRM_IOCTL_I915_GEM_PREAD, DRM_RENDER_ALLOW, i915_gem_pread_ioctl, "I915_GEM_PREAD"},
+    {DRM_IOCTL_I915_GEM_PWRITE, DRM_RENDER_ALLOW, i915_gem_pwrite_ioctl, "I915_GEM_PWRITE"},
+    {DRM_IOCTL_I915_GEM_MMAP, DRM_RENDER_ALLOW, i915_gem_mmap_ioctl_gem, "I915_GEM_MMAP"},
+    {DRM_IOCTL_I915_GEM_MMAP_OFFSET, DRM_RENDER_ALLOW, i915_gem_mmap_offset_ioctl_gem,
+     "I915_GEM_MMAP_OFFSET"},
+    {DRM_IOCTL_I915_GEM_SET_DOMAIN, DRM_RENDER_ALLOW, i915_gem_set_domain_ioctl,
      "I915_GEM_SET_DOMAIN"},
-    {DRM_IOCTL_I915_GEM_SW_FINISH, DRM_RENDER_ALLOW | DRM_UNLOCKED, i915_gem_sw_finish_ioctl_gem,
+    {DRM_IOCTL_I915_GEM_SW_FINISH, DRM_RENDER_ALLOW, i915_gem_sw_finish_ioctl_gem,
      "I915_GEM_SW_FINISH"},
-    {DRM_IOCTL_I915_GEM_EXECBUFFER2_WR, DRM_RENDER_ALLOW | DRM_UNLOCKED, i915_gem_execbuffer2_ioctl,
+    {DRM_IOCTL_I915_GEM_EXECBUFFER2_WR, DRM_RENDER_ALLOW, i915_gem_execbuffer2_ioctl,
      "I915_GEM_EXECBUFFER2"},
-    {DRM_IOCTL_I915_GEM_SET_TILING, DRM_RENDER_ALLOW | DRM_UNLOCKED, i915_gem_set_tiling_ioctl_gem,
+    {DRM_IOCTL_I915_GEM_SET_TILING, DRM_RENDER_ALLOW, i915_gem_set_tiling_ioctl_gem,
      "I915_GEM_SET_TILING"},
-    {DRM_IOCTL_I915_GEM_GET_TILING, DRM_RENDER_ALLOW | DRM_UNLOCKED, i915_gem_get_tiling_ioctl_gem,
+    {DRM_IOCTL_I915_GEM_GET_TILING, DRM_RENDER_ALLOW, i915_gem_get_tiling_ioctl_gem,
      "I915_GEM_GET_TILING"},
-    {DRM_IOCTL_I915_GEM_WAIT, DRM_RENDER_ALLOW | DRM_UNLOCKED, i915_gem_wait_ioctl_gem,
-     "I915_GEM_WAIT"},
-    {DRM_IOCTL_I915_GEM_SET_CACHING, DRM_RENDER_ALLOW | DRM_UNLOCKED,
-     i915_gem_set_caching_ioctl_gem, "I915_GEM_SET_CACHING"},
-    {DRM_IOCTL_I915_GEM_GET_CACHING, DRM_RENDER_ALLOW | DRM_UNLOCKED,
-     i915_gem_get_caching_ioctl_gem, "I915_GEM_GET_CACHING"},
-    {DRM_IOCTL_I915_GEM_GET_APERTURE, DRM_RENDER_ALLOW | DRM_UNLOCKED,
-     i915_gem_get_aperture_ioctl_gem, "I915_GEM_GET_APERTURE"},
-    {DRM_IOCTL_I915_GEM_MADVISE, DRM_RENDER_ALLOW | DRM_UNLOCKED, i915_gem_madvise_ioctl,
-     "I915_GEM_MADVISE"},
-    {DRM_IOCTL_I915_GEM_USERPTR, DRM_RENDER_ALLOW | DRM_UNLOCKED, i915_gem_userptr_ioctl_gem,
-     "I915_GEM_USERPTR"}};
+    {DRM_IOCTL_I915_GEM_WAIT, DRM_RENDER_ALLOW, i915_gem_wait_ioctl_gem, "I915_GEM_WAIT"},
+    {DRM_IOCTL_I915_GEM_SET_CACHING, DRM_RENDER_ALLOW, i915_gem_set_caching_ioctl_gem,
+     "I915_GEM_SET_CACHING"},
+    {DRM_IOCTL_I915_GEM_GET_CACHING, DRM_RENDER_ALLOW, i915_gem_get_caching_ioctl_gem,
+     "I915_GEM_GET_CACHING"},
+    {DRM_IOCTL_I915_GEM_GET_APERTURE, DRM_RENDER_ALLOW, i915_gem_get_aperture_ioctl_gem,
+     "I915_GEM_GET_APERTURE"},
+    {DRM_IOCTL_I915_GEM_MADVISE, DRM_RENDER_ALLOW, i915_gem_madvise_ioctl, "I915_GEM_MADVISE"},
+    {DRM_IOCTL_I915_GEM_USERPTR, DRM_RENDER_ALLOW, i915_gem_userptr_ioctl_gem, "I915_GEM_USERPTR"}};

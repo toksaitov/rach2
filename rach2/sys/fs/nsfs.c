@@ -6,6 +6,7 @@
 #include "../lib/kint.h"
 #include "../lib/kstring.h"
 #include "../lib/rcu.h"
+#include "../lib/refcount.h"
 #include "../proc/mutex.h"
 #include "../proc/ns.h"
 #include "../proc/process.h"
@@ -39,12 +40,44 @@ static void nsfs_hold(struct vfs_mount *mnt, void *node)
     }
 }
 
+/** The `hold_unless_gone` of nsfs: a namespace whose last reference went is no
+ * one's to take. The kernel's mount has a root that is no namespace, NULL. */
+static int nsfs_hold_unless_gone(struct vfs_mount *mnt, void *node)
+{
+    struct ns_common *c = node;
+
+    (void)mnt;
+    return !c || ref_get_live(&c->refs);
+}
+
 /** The last put of a namespace's node frees the namespace, when nothing
- * else holds it (`ns_put`). */
+ * else holds it (`ns_put`), a grace period later. */
 static void nsfs_put(struct vfs_mount *mnt, void *node)
 {
     (void)mnt;
     ns_put(node);
+}
+
+/** The `put_unless_last` of nsfs: the end of a namespace may sleep, so its last
+ * reference is left to `nsfs_put`. */
+static int nsfs_put_unless_last(struct vfs_mount *mnt, void *node)
+{
+    struct ns_common *c = node;
+
+    (void)mnt;
+    return !c || ref_put_unless_last(&c->refs);
+}
+
+/** The `walk_attrs` of nsfs: what `nsfs_getattr` gives of them, which never
+ * changes. */
+static void nsfs_walk_attrs(void *node, struct vfs_stat *st)
+{
+    (void)node;
+    st->mode = NSFS_IFREG | 0444u;
+    st->uid = 0;
+    st->gid = 0;
+    st->flags = 0;
+    st->flags_known = 0;
 }
 
 /** A namespace's file is a regular file of mode 0444, numbered by the
@@ -65,7 +98,8 @@ static int nsfs_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
     return 0;
 }
 
-/** A namespace's file has no names below it. */
+/** A namespace's file has no names below it, under a walk's read section
+ * either (`lookup_rcu`). */
 static int nsfs_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **node)
 {
     (void)mnt;
@@ -150,7 +184,7 @@ static const struct vfs_ops nsfs_ops = {
     0, /* shutdown */
     0, /* xattr */
     0, /* cachestat */
-    0, /* put_unless_last */
+    nsfs_put_unless_last,
     0, /* readlink_cached */
     0, /* read_frames */
     0, /* handle_node */
@@ -163,25 +197,25 @@ static const struct vfs_ops nsfs_ops = {
     0, /* phase */
     0, /* data_at */
     0, /* check_acl */
-    0, /* walk_attrs */
-    0, /* unlink_absent */
-    0, /* flush */
-    0, /* map */
-    0, /* umount_begin */
-    0, /* open_cut */
-    0, /* create_open */
-    0, /* bmap */
-    0, /* node_lock */
-    0, /* lookup_rcu */
-    0, /* hold_unless_gone */
+    nsfs_walk_attrs,
+    0,           /* unlink_absent */
+    0,           /* flush */
+    0,           /* map */
+    0,           /* umount_begin */
+    0,           /* open_cut */
+    0,           /* create_open */
+    0,           /* bmap */
+    0,           /* node_lock */
+    nsfs_lookup, /* lookup_rcu */
+    nsfs_hold_unless_gone,
     0, /* dir_removed */
     0, /* lookup_name */
     0, /* give */
     0, /* removal_takes */
 };
 
-const struct vfs_type vfs_nsfs_type = {"nsfs", nsfs_mount, &nsfs_ops,       0, 1, 0, 0, 0,
-                                       0,      0,          VFS_DIRECT_NONE, 0, 0, 0};
+const struct vfs_type vfs_nsfs_type = {"nsfs", nsfs_mount, &nsfs_ops,       0, 1, 0, 0, 1,
+                                       1,      0,          VFS_DIRECT_NONE, 0, 1, 0};
 
 int nsfs_is_kernel(const struct vfs_mount *m)
 {
