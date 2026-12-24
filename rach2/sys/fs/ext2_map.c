@@ -576,8 +576,11 @@ static int map_zero(struct ext2_mount *em, uint32_t owner, uint32_t b, int level
     uint64_t blk;
     int rc;
 
+    if (em->journal && level) {
+        return map_fresh(em, owner, b, META_POINTERS);
+    }
     if (em->journal) {
-        return level || !owner ? map_fresh(em, owner, b, level ? META_POINTERS : META_DIR) : 0;
+        return owner ? 0 : map_fresh(em, 0, b, META_DIR);
     }
     if (ext2_em_strict(em)) {
         return ext2_write_owned(em, owner, off, 0, em->block_size,
