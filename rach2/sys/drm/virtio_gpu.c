@@ -69,12 +69,15 @@
 
 #define VGPU_DEVICES 4
 
-/* The devices bound, which the worker serves. */
+/* The devices bound, which the worker serves, from their registration to
+ * the end of their unplug, under `vgpu_table_lock`, which is taken before a
+ * device's lock. A device in the table has a reference left. */
 static struct virtio_gpu_device *vgpu_devices[VGPU_DEVICES];
+static struct spinlock vgpu_table_lock = SPINLOCK_INIT_NAMED("virtio_gpu_table");
 
 /* The worker, which rereads the displays after a configuration interrupt
  * and sends the hotplug; made at the first open of a node, once init has
- * its pid. */
+ * its pid. Every wait of the driver is on `vgpu_wake`. */
 static process_t *vgpu_thread;
 static wait_queue_t vgpu_wake;
 static int vgpu_wake_ready;
@@ -103,6 +106,109 @@ struct virtio_gpu_object *vgpu_bo(struct drm_gem_object *obj)
 struct virtio_gpu_device *vgpu_device(struct drm_device *dev)
 {
     return to_vg(dev);
+}
+
+/* ------------------------------------------------------------------------
+ * Uses of the device, and passes
+ */
+
+/** Wake every sleeper of the driver, the worker among them. Any context. */
+static void wake_all(void)
+{
+    if (vgpu_wake_ready) {
+        wq_wake_all(&vgpu_wake);
+    }
+}
+
+int vgpu_enter(struct virtio_gpu_device *vg)
+{
+    uint32_t flags = spin_lock_irqsave(&vg->lock);
+    int in = !vg->dead;
+
+    vg->users += (uint32_t)in;
+    spin_unlock_irqrestore(&vg->lock, flags);
+    return in;
+}
+
+void vgpu_exit(struct virtio_gpu_device *vg)
+{
+    uint32_t flags = spin_lock_irqsave(&vg->lock);
+    int last = --vg->users == 0 && vg->dead;
+
+    spin_unlock_irqrestore(&vg->lock, flags);
+    if (last) {
+        wake_all();
+    }
+}
+
+int vgpu_chain_fits(struct virtio_gpu_cmd *cmd)
+{
+    int fits;
+
+    if (!vgpu_enter(cmd->vg)) {
+        return -ENODEV;
+    }
+    fits = virtqueue_chain_fits(cmd->vq, cmd->segments, cmd->nout, cmd->nin);
+    vgpu_exit(cmd->vg);
+    return fits;
+}
+
+int32_t vgpu_queue_bounds(struct virtio_gpu_cmd *cmd, uint32_t *chain, uint32_t *bytes)
+{
+    if (!vgpu_enter(cmd->vg)) {
+        return -ENODEV;
+    }
+    *chain = cmd->vq->max_chain;
+    *bytes = cmd->vq->max_bytes;
+    vgpu_exit(cmd->vg);
+    return 0;
+}
+
+/** Begin the calling thread's pass of `kind` over `vg`'s work, in `pass`,
+ * which stays on its stack until `pass_end`. */
+static void pass_begin(struct virtio_gpu_device *vg, struct vgpu_pass *pass, int kind)
+{
+    uint32_t flags = spin_lock_irqsave(&vg->lock);
+
+    pass->who = current_proc;
+    pass->kind = kind;
+    pass->next = vg->passes;
+    vg->passes = pass;
+    spin_unlock_irqrestore(&vg->lock, flags);
+}
+
+/** End a pass, with `moved` when it gave memory back, and wake those who
+ * sleep for that. The caller holds a reference on the device. */
+static void pass_end(struct virtio_gpu_device *vg, struct vgpu_pass *pass, int moved)
+{
+    struct vgpu_pass **p;
+    uint32_t flags = spin_lock_irqsave(&vg->lock);
+    int wake;
+
+    for (p = &vg->passes; *p != pass; p = &(*p)->next) {
+    }
+    *p = pass->next;
+    vg->moves += (uint32_t)(moved != 0);
+    wake = vg->sleepers != 0;
+    spin_unlock_irqrestore(&vg->lock, flags);
+    if (wake) {
+        wake_all();
+    }
+}
+
+/** Whether a pass over `vg`'s work of one of `kinds` is under way in the
+ * calling thread, or with `others` in another. */
+static int pass_under_way(struct virtio_gpu_device *vg, int kinds, int others)
+{
+    const struct vgpu_pass *p;
+    uint32_t flags = spin_lock_irqsave(&vg->lock);
+    int found = 0;
+
+    for (p = vg->passes; p && !found; p = p->next) {
+        found = (p->kind & kinds) && (p->who != current_proc) == (others != 0);
+    }
+    spin_unlock_irqrestore(&vg->lock, flags);
+    return found;
 }
 
 /* ------------------------------------------------------------------------
@@ -197,13 +303,14 @@ static void fence_unlist(struct virtio_gpu_device *vg, struct virtio_gpu_cmd *cm
 
 /** Free `cmd`, its pages and its hold on its fence, counting the bytes its
  * transfers copied once the device has answered it OK. A fence never
- * started, which has no reference yet, is freed, and so is the device's
- * `join_lock` that a command never started holds, whose parts the device
- * drops at the next stream. Process context. */
+ * started, which has no reference yet, is freed, and so are the device's
+ * `emit_lock` and `join_lock` that a command never started holds, whose
+ * parts the device drops at the next stream. What it held counts as given
+ * back (`held`) once it is. Process context. */
 void vgpu_cmd_free(struct virtio_gpu_cmd *cmd)
 {
     struct virtio_gpu_device *vg = cmd->vg;
-    uint32_t flags, i;
+    uint32_t flags, i, held = cmd->held;
     uint64_t copied;
 
     flags = spin_lock_irqsave(&vg->lock);
@@ -216,7 +323,6 @@ void vgpu_cmd_free(struct virtio_gpu_cmd *cmd)
         cmd->live_next->live_prev = cmd->live_prev;
     }
     fence_unlist(vg, cmd);
-    vg->held -= cmd->held;
     copied = cmd->done && cmd->resp_type >= VIRTIO_GPU_RESP_OK_NODATA &&
                      cmd->resp_type < VIRTIO_GPU_RESP_ERR_UNSPEC
                  ? cmd->copied
@@ -224,6 +330,9 @@ void vgpu_cmd_free(struct virtio_gpu_cmd *cmd)
     spin_unlock_irqrestore(&vg->lock, flags);
     if (copied) {
         vgpu_count_copied(copied);
+    }
+    if (cmd->emitting) {
+        mutex_unlock(&vg->emit_lock);
     }
     if (cmd->joined) {
         mutex_unlock(&vg->join_lock);
@@ -249,6 +358,11 @@ void vgpu_cmd_free(struct virtio_gpu_cmd *cmd)
         kfree(cmd->fence);
     }
     kfree(cmd);
+    if (held) {
+        flags = spin_lock_irqsave(&vg->lock);
+        vg->held -= held;
+        spin_unlock_irqrestore(&vg->lock, flags);
+    }
 }
 
 /** The request of `cmd`, at the start of its page. */
@@ -506,8 +620,8 @@ static uint32_t events_snapshot(struct virtio_gpu_device *vg, uint64_t *lost)
  * events the ring no longer holds, then one line for each it holds, in
  * order of their start, as far as it goes in the `cap` bytes at `buf`; the
  * whole text's length. The lines come from one copy of the ring, so that
- * the text and its length agree. Runs under the big lock, which keeps a
- * second reader off the copy, since it does not sleep. */
+ * the text and its length agree; `events_lock` keeps a second reader off
+ * the copy. */
 static int32_t events_show(void *data, char *buf, uint32_t cap)
 {
     static const char header[] = "ns dur_us type tid kib\nlost ";
@@ -520,6 +634,7 @@ static int32_t events_show(void *data, char *buf, uint32_t cap)
     if (!vg->events_copy) {
         return -ENOMEM;
     }
+    mutex_lock(&vg->events_lock);
     n = events_snapshot(vg, &lost);
     event_text(buf, cap, &size, header, sizeof(header) - 1);
     len = event_number(line, lost, '\n');
@@ -533,6 +648,7 @@ static int32_t events_show(void *data, char *buf, uint32_t cap)
         len += event_number(line + len, e->kib, '\n');
         event_text(buf, cap, &size, line, len);
     }
+    mutex_unlock(&vg->events_lock);
     return (int32_t)size;
 }
 
@@ -608,7 +724,8 @@ static int vgpu_answers_held(const struct virtio_gpu_device *vg)
     return vg->answer_holds && !vg->dead;
 }
 
-/** Whether an answer waits to be reaped and a reap would take it. */
+/** Whether an answer waits to be reaped and a reap would take it. Under
+ * the lock. */
 static int answers_waiting(const struct virtio_gpu_device *vg)
 {
     return vg->done_list && !vgpu_answers_held(vg);
@@ -656,55 +773,40 @@ static int pending_push(struct virtio_gpu_device *vg, int q)
 }
 
 /**
- * Notify the device of new commands on `vq`. QEMU's virtio-gpu takes its
- * notifies without an ioeventfd, so the write stops this processor in QEMU
- * while QEMU, under its own global lock, runs the commands queued, virgl's
- * decoding and a flush's redraw of the display among them: some 0.8 ms
- * for a submission on the testing PC. With `sleepable`, from a caller that
- * may sleep and has interrupts on, on a transport whose notify is one
- * register write (`notify_unlocked`, virtio-pci's), the write is made
- * without the big lock, which a sleep would let go too, so that the other
- * processors' kernel work goes on meanwhile, as on Linux, which holds no
- * lock there that they need; `kicking` counts the writes in flight, which
- * vgpu_kill waits for before it frees the queues. Otherwise the big lock
- * stays held, as in a handler: the shared-memory transport's notify signals
- * an eventfd, whose wakes and irqfd delivery need it.
+ * Notify the device of new commands on `vq`; nothing on a dead one. QEMU's
+ * virtio-gpu takes its notifies without an ioeventfd, so the write stops
+ * this processor in QEMU while QEMU, under its own global lock, runs the
+ * commands queued, virgl's decoding and a flush's redraw of the display
+ * among them: some 0.8 ms for a submission on the testing PC. So it is made
+ * with no lock another processor may spin on, as Linux notifies outside
+ * `ctrlq.qlock`. Any context.
  */
-static void vgpu_notify(struct virtio_gpu_device *vg, struct virtqueue *vq, int sleepable)
+static void vgpu_notify(struct virtio_gpu_device *vg, struct virtqueue *vq)
 {
-    uint32_t flags;
-    int depth;
 #ifdef RACH2_VGPU_PROFILE
     int64_t start = rtc_monotonic_ns();
 #endif
 
-    if (!sleepable || !vg->vdev->notify_unlocked || !sched_is_enabled() || current_proc == NULL ||
-        !kirq_enabled()) {
-        virtqueue_kick(vq);
-#ifdef RACH2_VGPU_PROFILE
-        profile_notify(vg, start);
-#endif
+    if (!vgpu_enter(vg)) {
         return;
     }
-    vg->kicking++;
-    flags = kirq_save();
-    depth = bkl_drop();
     virtqueue_kick(vq);
-    bkl_take(depth);
-    kirq_restore(flags);
-    vg->kicking--;
 #ifdef RACH2_VGPU_PROFILE
     profile_notify(vg, start);
 #endif
+    vgpu_exit(vg);
 }
 
 /**
  * Start `cmd`: number its fence, the next of the device's timeline, in the
  * order the commands reach the queue, and publish it, or hold it behind the
  * commands already held until answers make room. On a dead device it is
- * answered at once with no answer, its fence failing with -ENODEV. A
- * command whose stream went in parts lets go of the device's `join_lock`
- * once it is behind them. Process context for such a command.
+ * answered at once with no answer, its fence failing with -ENODEV, and
+ * freed here when nobody waits for it, but for a quiet one, which the
+ * sender's `vgpu_kick` frees. The command lets go of the device's
+ * `emit_lock` once it has its place on the queue, and one whose stream went
+ * in parts of the `join_lock` once it is behind them. An answer may free an
+ * unwaited command from its publication on. Process context, may sleep.
  */
 static void cmd_submit(struct virtio_gpu_cmd *cmd)
 {
@@ -712,34 +814,40 @@ static void cmd_submit(struct virtio_gpu_cmd *cmd)
     struct virtqueue *vq = cmd->vq;
     int q = vq == vg->ctrlq ? VIRTIO_GPU_QUEUE_CONTROL : VIRTIO_GPU_QUEUE_CURSOR;
     uint32_t flags;
-    int dead, big, kick = 0, sleepable = cmd->sleepable, quiet = cmd->quiet, joined = cmd->joined;
+    int dead, big, kick = 0, quiet = cmd->quiet, joined = cmd->joined, waited = cmd->waited;
+    int emitting;
     uint32_t held;
 
     if (!cmd->response_size) {
         cmd->segments[cmd->nout].addr = cmd->addr + VIRTIO_GPU_RESP_OFF;
         cmd->segments[cmd->nout].len = PAGE_SIZE - VIRTIO_GPU_RESP_OFF;
     }
-    /* A dead device's queues are freed (`vgpu_kill`). */
-    big = !vg->dead && !virtqueue_chain_fits(cmd->vq, cmd->segments, cmd->nout, cmd->nin);
+    big = vgpu_chain_fits(cmd) == 0;
     if (big) {
         klog(KLOG_WARN, "virtio_gpu", "command 0x%x: refused: %u segments do not fit one chain",
              cmd_req(cmd, struct virtio_gpu_ctrl_hdr)->type, (unsigned)(cmd->nout + cmd->nin));
     }
     vgpu_cmd_prepare(cmd);
+    emitting = cmd->emitting;
     flags = spin_lock_irqsave(&vg->lock);
     cmd->queued = 1;
     cmd->joined = 0;
+    cmd->emitting = 0;
     cmd->held = 1u + cmd->nextra + cmd->npayload;
     vg->held += cmd->held;
     held = vg->held;
     vg->commands++;
     dead = vg->dead;
     if (dead || big) {
-        cmd->done = 1;
-        if (big) {
+        if (cmd->fence) {
+            dma_fence_set_error(cmd->fence, dead ? -ENODEV : -E2BIG);
+            dma_fence_signal(cmd->fence);
+        }
+        if (!dead) {
             cmd->resp_type = VIRTIO_GPU_RESP_ERR_UNSPEC;
             vg->errors++;
         }
+        cmd->done = 1;
         if (!cmd->waited) {
             done_add(vg, cmd);
         }
@@ -767,17 +875,19 @@ static void cmd_submit(struct virtio_gpu_cmd *cmd)
     }
     spin_unlock_irqrestore(&vg->lock, flags);
     vgpu_count_held(held);
-    /* The command follows its parts on the queue; the next stream may go. */
+    if (emitting) {
+        mutex_unlock(&vg->emit_lock);
+    }
     if (joined) {
         mutex_unlock(&vg->join_lock);
     }
-    if ((dead || big) && cmd->fence) {
-        dma_fence_set_error(cmd->fence, dead ? -ENODEV : -E2BIG);
-        dma_fence_signal(cmd->fence);
-    }
     if (kick) {
-        /* An answer may free an unwaited command from here on. */
-        vgpu_notify(vg, vq, sleepable);
+        vgpu_notify(vg, vq);
+    }
+    if (dead && !waited && !quiet) {
+        vgpu_reap(vg);
+    } else if (big && !waited) {
+        wake_all();
     }
 }
 
@@ -908,51 +1018,82 @@ static void cmd_done(struct virtqueue *vq, void *token, uint32_t len)
     }
     spin_unlock_irqrestore(&vg->lock, flags);
     if (kick) {
-        vgpu_notify(vg, vq, 0);
+        vgpu_notify(vg, vq);
     }
-    if (vgpu_wake_ready) {
-        wq_wake_all(&vgpu_wake);
+    wake_all();
+}
+
+/** Notify the device of the commands queued on its control queue without a
+ * notify, if any. Process context. */
+static void kick_ctrl(struct virtio_gpu_device *vg)
+{
+    uint32_t flags = spin_lock_irqsave(&vg->lock);
+    int kick = vg->unkicked[VIRTIO_GPU_QUEUE_CONTROL];
+
+    vg->unkicked[VIRTIO_GPU_QUEUE_CONTROL] = 0;
+    spin_unlock_irqrestore(&vg->lock, flags);
+    if (kick) {
+        vgpu_notify(vg, vg->ctrlq);
     }
+}
+
+/** Take the commands answered that nobody waits on, oldest first, unless a
+ * test holds them. */
+static struct virtio_gpu_cmd *done_take(struct virtio_gpu_device *vg)
+{
+    uint32_t flags = spin_lock_irqsave(&vg->lock);
+    struct virtio_gpu_cmd *list = vgpu_answers_held(vg) ? NULL : vg->done_list;
+
+    if (list) {
+        vg->done_list = vg->done_tail = NULL;
+    }
+    spin_unlock_irqrestore(&vg->lock, flags);
+    return list;
 }
 
 /**
  * Free every command answered that nobody waits on, after its `complete`,
  * logging an error answer, and notify the device once of what the
- * completions queued without a notify (`vgpu_kick`). Both queues are
+ * completions queued without a notify (`kick_ctrl`). Both queues are
  * reaped first, which answers the commands of a device without
  * interrupts; their answers stay on the done list while a test holds them
- * (`vgpu_answers_held`). Process context.
+ * (`vgpu_answers_held`). On a dead device the commands that the completions
+ * send are answered at once, and are freed too. Nothing in a thread that is
+ * in a reap of the device already. Process context, may sleep.
  */
 void vgpu_reap(struct virtio_gpu_device *vg)
 {
     struct virtio_gpu_cmd *list, *cmd;
-    uint32_t flags;
+    struct vgpu_pass pass;
+    int moved = 0;
 
+    if (pass_under_way(vg, VGPU_PASS_REAP, 0)) {
+        return;
+    }
     drm_dev_get(&vg->drm);
-    if (!vg->dead) {
+    if (vgpu_enter(vg)) {
         (void)virtqueue_reap(vg->ctrlq);
         (void)virtqueue_reap(vg->cursorq);
+        vgpu_exit(vg);
     }
-    flags = spin_lock_irqsave(&vg->lock);
-    list = vgpu_answers_held(vg) ? NULL : vg->done_list;
-    if (list) {
-        vg->done_list = vg->done_tail = NULL;
-    }
-    spin_unlock_irqrestore(&vg->lock, flags);
-    vg->reaping++;
-    while ((cmd = list) != NULL) {
-        list = cmd->next;
-        if (cmd->resp_type >= VIRTIO_GPU_RESP_ERR_UNSPEC) {
-            klog(KLOG_WARN, "virtio_gpu", "command 0x%x: error 0x%x",
-                 cmd_req(cmd, struct virtio_gpu_ctrl_hdr)->type, cmd->resp_type);
+    pass_begin(vg, &pass, VGPU_PASS_REAP);
+    do {
+        list = done_take(vg);
+        while ((cmd = list) != NULL) {
+            list = cmd->next;
+            if (cmd->resp_type >= VIRTIO_GPU_RESP_ERR_UNSPEC) {
+                klog(KLOG_WARN, "virtio_gpu", "command 0x%x: error 0x%x",
+                     cmd_req(cmd, struct virtio_gpu_ctrl_hdr)->type, cmd->resp_type);
+            }
+            if (cmd->complete) {
+                cmd->complete(cmd);
+            }
+            vgpu_cmd_free(cmd);
+            moved = 1;
         }
-        if (cmd->complete) {
-            cmd->complete(cmd);
-        }
-        vgpu_cmd_free(cmd);
-    }
-    vg->reaping--;
-    vgpu_kick(vg);
+    } while (vg->dead && vg->done_list);
+    pass_end(vg, &pass, moved);
+    kick_ctrl(vg);
     drm_dev_put(&vg->drm);
 }
 
@@ -964,51 +1105,37 @@ void vgpu_reap(struct virtio_gpu_device *vg)
  * keeps the frees of a submission's buffers off the thread that reaped its
  * answer, as Linux's dequeue work hands them to its obj_free_work
  * (virtgpu_vq.c:211-228, virtgpu_gem.c:276-298 in 6.12.115). A device
- * that has died, or one with no worker yet, and an object of another
- * driver free at once.
+ * that has died, whose unplug empties the list once, or one with no worker
+ * yet, and an object of another driver free at once.
  */
 void vgpu_obj_put_answered(struct drm_gem_object *obj)
 {
     struct virtio_gpu_object *bo = vgpu_bo(obj);
     struct virtio_gpu_device *vg = bo ? to_vg(obj->dev) : NULL;
     uint32_t flags;
+    int listed = 0;
 
     if (drm_gem_object_put_unless_last(obj)) {
         return;
     }
-    if (!bo || vg->dead || !vgpu_thread || !vgpu_wake_ready) {
-        drm_gem_object_put(obj);
-        return;
+    if (bo && vgpu_thread && vgpu_wake_ready) {
+        flags = spin_lock_irqsave(&vg->lock);
+        listed = !vg->dead;
+        if (listed) {
+            bo->free_next = NULL;
+            if (vg->frees) {
+                vg->frees_tail->free_next = bo;
+            } else {
+                vg->frees = bo;
+            }
+            vg->frees_tail = bo;
+        }
+        spin_unlock_irqrestore(&vg->lock, flags);
     }
-    flags = spin_lock_irqsave(&vg->lock);
-    bo->free_next = NULL;
-    if (vg->frees) {
-        vg->frees_tail->free_next = bo;
+    if (listed) {
+        wake_all();
     } else {
-        vg->frees = bo;
-    }
-    vg->frees_tail = bo;
-    spin_unlock_irqrestore(&vg->lock, flags);
-    wq_wake_all(&vgpu_wake);
-}
-
-/**
- * Notify the device of the commands queued on its control queue without a
- * notify, if any (`vgpu_kick`). With `sleepable`, for a caller that may
- * sleep, the write is made without the big lock (`vgpu_notify`): while
- * QEMU's main thread runs earlier commands, the write waits for it, and the
- * other processors' system calls, a program's GEM_CLOSEs among them, would
- * wait as long for the big lock.
- */
-static void kick_ctrl(struct virtio_gpu_device *vg, int sleepable)
-{
-    uint32_t flags = spin_lock_irqsave(&vg->lock);
-    int kick = !vg->dead && vg->unkicked[VIRTIO_GPU_QUEUE_CONTROL];
-
-    vg->unkicked[VIRTIO_GPU_QUEUE_CONTROL] = 0;
-    spin_unlock_irqrestore(&vg->lock, flags);
-    if (kick) {
-        vgpu_notify(vg, vg->ctrlq, sleepable);
+        drm_gem_object_put(obj);
     }
 }
 
@@ -1023,17 +1150,18 @@ static int32_t room_wait(struct virtio_gpu_device *vg, uint32_t limit, int killa
  * dma_fence_now's clock has passed or, with `killable`, at SIGKILL, with
  * the device still holding no room. The worker and a dying device pass
  * VGPU_NEVER, as a free with no bound would wait. The UNREFs go without a
- * notify, and one notify at the end, made without the big lock
- * (`kick_ctrl`), or one before any wait on the device, sends them all.
- * Process context, may sleep.
+ * notify, and one notify at the end (`vgpu_kick`), or one before any wait
+ * on the device, sends them all. Process context, may sleep.
  */
 void vgpu_frees_run(struct virtio_gpu_device *vg, int64_t until, int killable)
 {
     struct virtio_gpu_object *bo;
+    struct vgpu_pass pass;
     uint32_t flags;
+    int moved = 0;
 
     drm_dev_get(&vg->drm);
-    vg->freeing++;
+    pass_begin(vg, &pass, VGPU_PASS_FREES);
     for (;;) {
         if (vg->frees && room_wait(vg, VGPU_HELD_MAX, killable, until) != 0) {
             break;
@@ -1051,15 +1179,20 @@ void vgpu_frees_run(struct virtio_gpu_device *vg, int64_t until, int killable)
             break;
         }
         drm_gem_object_put(&bo->shmem.base);
+        moved = 1;
     }
-    vg->freeing--;
-    kick_ctrl(vg, 1);
+    pass_end(vg, &pass, moved);
+    vgpu_kick(vg);
     drm_dev_put(&vg->drm);
 }
 
 void vgpu_kick(struct virtio_gpu_device *vg)
 {
-    kick_ctrl(vg, 0);
+    if (vg->dead) {
+        vgpu_reap(vg);
+    } else {
+        kick_ctrl(vg);
+    }
 }
 
 /** Whether the caller may sleep: a process runs it and the scheduler is
@@ -1121,20 +1254,32 @@ static int vgpu_sleep_ready(void *arg)
     return w->cond(w->arg) || dma_fence_now() >= w->until || (w->killable && vgpu_killed());
 }
 
+/** Count a sleeper of `vg` that comes, or with `by` -1 one that goes. */
+static void sleepers_add(struct virtio_gpu_device *vg, int by)
+{
+    uint32_t flags = spin_lock_irqsave(&vg->lock);
+
+    vg->sleepers += (uint32_t)by;
+    spin_unlock_irqrestore(&vg->lock, flags);
+}
+
 /**
  * Sleep on vgpu_wake until `cond(arg)` holds or `until` of dma_fence_now's
  * clock passes, with the process's timer armed for `until` and restored
- * after. Every answer of the device wakes vgpu_wake. With `killable`, the
- * name of the wait for /proc/PID/wchan, SIGKILL ends the sleep as well, as
- * Linux's TASK_KILLABLE; without, NULL, no signal does. Process context,
+ * after. Every answer of the device wakes vgpu_wake, and so does the end of
+ * another thread's pass, which sees the sleeper counted. With `killable`,
+ * the name of the wait for /proc/PID/wchan, SIGKILL ends the sleep as well,
+ * as Linux's TASK_KILLABLE; without, NULL, no signal does. Process context,
  * with vgpu_wake set up. May sleep.
  */
-static void vgpu_sleep(int (*cond)(void *arg), void *arg, int64_t until, const char *killable)
+static void vgpu_sleep(struct virtio_gpu_device *vg, int (*cond)(void *arg), void *arg,
+                       int64_t until, const char *killable)
 {
     struct vgpu_sleep_wait w;
     uint64_t saved, delta;
     int64_t left;
 
+    sleepers_add(vg, 1);
     w.cond = cond;
     w.arg = arg;
     w.until = until;
@@ -1149,6 +1294,7 @@ static void vgpu_sleep(int (*cond)(void *arg), void *arg, int64_t until, const c
         (void)wq_wait_event_nointr(&vgpu_wake, vgpu_sleep_ready, &w);
     }
     current_proc->wakeup_tick = saved;
+    sleepers_add(vg, -1);
 }
 
 /** Whether `arg`, a command, has its answer; a wait's condition. */
@@ -1163,7 +1309,7 @@ static int cmd_answered(void *arg)
  * vgpu_wake, so the sleep does not rest on the command's fence, which the
  * answer to a later command may signal before this one's is reaped
  * (cmd_done); a wait on that fence would return at once and the waiter
- * would spin under the big lock, which the device's answer may need. So
+ * would spin. So
  * a command without a fence may be waited for too, once vgpu_wake is set
  * up; before the device's probe has set it up, the fence's wait, never
  * killable. `killable` is as vgpu_sleep's. May sleep.
@@ -1174,62 +1320,67 @@ static void cmd_sleep(struct virtio_gpu_cmd *cmd, int64_t until, const char *kil
         (void)dma_fence_wait_until(cmd->fence, 0, until);
         return;
     }
-    vgpu_sleep(cmd_answered, cmd, until, killable);
+    vgpu_sleep(cmd->vg, cmd_answered, cmd, until, killable);
 }
 
 /* What a wait for the heap's pages watches: the device, and the count of
- * its UNREFs in flight when the wait began. */
+ * its objects freed (`moves`) when the wait began. */
 struct unref_wait {
     struct virtio_gpu_device *vg;
     uint32_t seen;
 };
 
-/** Whether an UNREF or a CTX_DETACH_RESOURCE has been answered, or an
- * answer waits to be reaped, since `arg`'s count was taken, or the device
- * has died. */
+/** The count of the objects freed and the DETACHes answered so far. */
+static uint32_t moves_now(struct virtio_gpu_device *vg)
+{
+    uint32_t flags = spin_lock_irqsave(&vg->lock), n = vg->moves;
+
+    spin_unlock_irqrestore(&vg->lock, flags);
+    return n;
+}
+
+/** Whether an object has been freed or a CTX_DETACH_RESOURCE answered, or
+ * an answer waits to be reaped, since `arg`'s count was taken, or the
+ * device has died. */
 static int unref_moved(void *arg)
 {
     struct unref_wait *w = (struct unref_wait *)arg;
+    uint32_t flags = spin_lock_irqsave(&w->vg->lock);
+    int moved = w->vg->dead || answers_waiting(w->vg) || w->vg->moves != w->seen;
 
-    return w->vg->dead || answers_waiting(w->vg) || w->vg->unrefs + w->vg->detaches != w->seen;
+    spin_unlock_irqrestore(&w->vg->lock, flags);
+    return moved;
 }
 
 /**
  * Whether a sender may wait here for the device's answers: a process with
  * interrupts on, so that it holds no spinlock and is no handler, once the
- * worker's wait queue is set up, outside the reaper's frees, which the wait
- * would need to run, and on a device still alive. `vgpu_room`, which has
- * no deadline, asks again on each turn: a reap that another thread began
- * meanwhile, which the big lock lets be seen only while it sleeps, holds
- * the answers it took until it ends, and may sleep on a lock the waiter
- * holds, as drm_dev_unplug takes the mode lock that a file's release holds
- * while it frees framebuffers.
+ * worker's wait queue is set up, outside its own reap, whose frees the wait
+ * would need to run, and on a device still alive.
  */
 int vgpu_may_wait(struct virtio_gpu_device *vg)
 {
-    return can_sleep() && kirq_enabled() && vgpu_wake_ready && !vg->reaping && !vg->dead;
+    return can_sleep() && kirq_enabled() && vgpu_wake_ready && !vg->dead &&
+           !pass_under_way(vg, VGPU_PASS_REAP, 0);
 }
 
 /**
  * Whether a sender that found the transport's memory full may wait for the
  * answers of UNREFs in flight, for those of CTX_DETACH_RESOURCEs, each of
  * which holds an object a close let go of until it is answered and the
- * object freed (`vgpu_obj_close`), or for the UNREFs of a pass over the
- * worker's frees under way (`vgpu_frees_run`), which has sent none yet.
- * Asked before each wait, after each reap too. A caller that holds the
- * mode lock, as the console's buffers are made, waits for neither while a
- * reap is under way, and never for a pass alone: a reap's completions, and
- * a pass whose UNREF finds no memory, unplug the device on an error, the
- * unplug takes that lock, and the UNREF count drops only after it returns,
- * so each would wait for the other. Its own reaps complete the answers that
- * come meanwhile, and an unplug there retakes the lock it holds.
+ * object freed (`vgpu_obj_close`), or for another thread's pass, whose
+ * frees have sent no UNREF yet. Asked before each wait, after each reap
+ * too. None of those waits for the mode lock, which the caller may hold as
+ * the console's buffers are made: a device found lost there is unplugged by
+ * a work (`vgpu_lose`).
  */
 static int unrefs_awaited(struct virtio_gpu_device *vg)
 {
-    if (!mutex_held(&vg->drm.mode_lock)) {
-        return vg->unrefs || vg->detaches || vg->freeing;
-    }
-    return vg->unrefs && !vg->reaping;
+    uint32_t flags = spin_lock_irqsave(&vg->lock);
+    int sent = vg->unrefs || vg->detaches;
+
+    spin_unlock_irqrestore(&vg->lock, flags);
+    return sent || pass_under_way(vg, VGPU_PASS_ANY, 1);
 }
 
 /* The device and the exclusive page limit of a wait for room. */
@@ -1238,18 +1389,30 @@ struct vgpu_room_wait {
     uint32_t limit;
 };
 
-/** Whether there is room after counting the pages reserved by commits. */
-static int room_available(const struct vgpu_room_wait *w)
+/** Whether there is room after counting the pages reserved by commits, of
+ * which with `take` it reserves that many more. */
+static int room_take(const struct vgpu_room_wait *w, uint32_t take)
 {
-    return w->vg->held + w->vg->commit_reserved < w->limit;
+    uint32_t flags = spin_lock_irqsave(&w->vg->lock);
+    int room = w->vg->held + w->vg->commit_reserved < w->limit;
+
+    if (room) {
+        w->vg->commit_reserved += take;
+    }
+    spin_unlock_irqrestore(&w->vg->lock, flags);
+    return room;
 }
 
 /** Whether there is room, an answer to reap, or the device has died. */
 static int held_low(void *arg)
 {
     const struct vgpu_room_wait *w = (const struct vgpu_room_wait *)arg;
+    uint32_t flags = spin_lock_irqsave(&w->vg->lock);
+    int low =
+        w->vg->dead || answers_waiting(w->vg) || w->vg->held + w->vg->commit_reserved < w->limit;
 
-    return w->vg->dead || answers_waiting(w->vg) || room_available(w);
+    spin_unlock_irqrestore(&w->vg->lock, flags);
+    return low;
 }
 
 /**
@@ -1274,13 +1437,13 @@ static int32_t room_wait(struct virtio_gpu_device *vg, uint32_t limit, int killa
 
     w.vg = vg;
     w.limit = limit;
-    if (!vgpu_may_wait(vg) || room_available(&w)) {
+    if (room_take(&w, 0) || !vgpu_may_wait(vg)) {
         return 0;
     }
     drm_dev_get(&vg->drm);
     for (;;) {
         vgpu_reap(vg);
-        if (!vgpu_may_wait(vg) || room_available(&w)) {
+        if (room_take(&w, 0) || !vgpu_may_wait(vg)) {
             break;
         }
         if (killable && vgpu_killed()) {
@@ -1294,7 +1457,7 @@ static int32_t room_wait(struct virtio_gpu_device *vg, uint32_t limit, int killa
         }
         wake = until - now < VGPU_POLL_NS ? until : now + VGPU_POLL_NS;
         vgpu_kick(vg);
-        vgpu_sleep(held_low, &w, wake, killable ? "virtio_gpu_queue_ctrl_sgs" : NULL);
+        vgpu_sleep(vg, held_low, &w, wake, killable ? "virtio_gpu_queue_ctrl_sgs" : NULL);
     }
     drm_dev_put(&vg->drm);
     return rc;
@@ -1312,13 +1475,31 @@ struct held_wait {
     uint32_t seen;
 };
 
+/** The DMA pages the started commands hold now. */
+static uint32_t held_now(struct virtio_gpu_device *vg)
+{
+    uint32_t flags = spin_lock_irqsave(&vg->lock), n = vg->held;
+
+    spin_unlock_irqrestore(&vg->lock, flags);
+    return n;
+}
+
 /** Whether the pages the commands hold have changed since `arg`'s count was
  * taken, an answer waits to be reaped, or the device has died. */
 static int held_moved(void *arg)
 {
     struct held_wait *w = (struct held_wait *)arg;
+    uint32_t flags = spin_lock_irqsave(&w->vg->lock);
+    int moved = w->vg->dead || answers_waiting(w->vg) || w->vg->held != w->seen;
 
-    return w->vg->dead || answers_waiting(w->vg) || w->vg->held != w->seen;
+    spin_unlock_irqrestore(&w->vg->lock, flags);
+    return moved;
+}
+
+/** Whether some thread's pass over the worker's frees is under way. */
+static int frees_under_way(struct virtio_gpu_device *vg)
+{
+    return pass_under_way(vg, VGPU_PASS_FREES, 0) || pass_under_way(vg, VGPU_PASS_FREES, 1);
 }
 
 /**
@@ -1329,10 +1510,12 @@ static int held_moved(void *arg)
  * and makes buffers faster than the device answers finds it full of pages
  * whose commands, UNREFs among them, are not yet answered.
  *
- * @return 1 to ask the pool again; 0 to give up, when the caller may not
- *         sleep, no started command holds a page that an answer would free,
- *         the device has died, or `until` of dma_fence_now's clock has
- *         passed. The caller holds a reference on the device.
+ * @return 1 to wait again when the pool is still empty; 0 to give up then,
+ *         when the caller may not sleep, no started command holds a page
+ *         that an answer would free and no other thread's pass is about to
+ *         give any back, the device has died, or `until` of dma_fence_now's
+ *         clock has passed. The caller holds a reference on the device and
+ *         asks the pool once more after either.
  */
 static int vgpu_dma_wait(struct virtio_gpu_device *vg, int64_t until)
 {
@@ -1341,19 +1524,19 @@ static int vgpu_dma_wait(struct virtio_gpu_device *vg, int64_t until)
     if (dma_fence_now() >= until) {
         return 0;
     }
-    if (vg->frees && !vg->freeing && vgpu_may_wait(vg)) {
+    if (vg->frees && !frees_under_way(vg) && vgpu_may_wait(vg)) {
         vgpu_frees_run(vg, until, 0);
         return !vg->dead;
     }
-    if (!vgpu_may_wait(vg) || (vg->held == 0 && !(vg->freeing && unrefs_awaited(vg)))) {
+    w.vg = vg;
+    w.seen = held_now(vg);
+    if (!vgpu_may_wait(vg) || (w.seen == 0 && !pass_under_way(vg, VGPU_PASS_ANY, 1))) {
         return 0;
     }
-    w.vg = vg;
-    w.seen = vg->held;
     vgpu_reap(vg);
-    if (!vg->dead && vg->held == w.seen) {
+    if (!vg->dead && held_now(vg) == w.seen) {
         vgpu_kick(vg);
-        vgpu_sleep(held_moved, &w, dma_fence_now() + VGPU_POLL_NS, NULL);
+        vgpu_sleep(vg, held_moved, &w, dma_fence_now() + VGPU_POLL_NS, NULL);
         vgpu_reap(vg);
     }
     return !vg->dead;
@@ -1369,13 +1552,15 @@ void *vgpu_dma_alloc_wait(struct virtio_gpu_device *vg, uint32_t bytes, uint64_t
 {
     void *p = vg->dead ? NULL : virtio_dma_alloc(vg->vdev, bytes, addr);
     int64_t until = dma_fence_now() + VGPU_WAIT_NS;
+    int more = 1;
 
     if (p || vg->dead) {
         return p;
     }
     drm_dev_get(&vg->drm);
-    while (!p && vgpu_dma_wait(vg, until)) {
-        p = virtio_dma_alloc(vg->vdev, bytes, addr);
+    while (!p && more) {
+        more = vgpu_dma_wait(vg, until);
+        p = vg->dead ? NULL : virtio_dma_alloc(vg->vdev, bytes, addr);
     }
     drm_dev_put(&vg->drm);
     return p;
@@ -1392,16 +1577,18 @@ int32_t vgpu_dma_frames_wait(struct virtio_gpu_device *vg, uint32_t pages, uint6
 {
     int32_t rc = vg->dead ? -ENODEV : virtio_dma_frames(vg->vdev, pages, addr);
     int64_t until = dma_fence_now() + VGPU_WAIT_NS;
+    int more = 1;
 
     if (rc != -ENOMEM) {
         return rc;
     }
     drm_dev_get(&vg->drm);
-    while (rc == -ENOMEM && vgpu_dma_wait(vg, until)) {
-        rc = virtio_dma_frames(vg->vdev, pages, addr);
+    while (rc == -ENOMEM && more) {
+        more = vgpu_dma_wait(vg, until);
+        rc = vg->dead ? -ENODEV : virtio_dma_frames(vg->vdev, pages, addr);
     }
     drm_dev_put(&vg->drm);
-    return rc != 0 && vg->dead ? -ENODEV : rc;
+    return rc;
 }
 
 /**
@@ -1409,23 +1596,23 @@ int32_t vgpu_dma_frames_wait(struct virtio_gpu_device *vg, uint32_t pages, uint6
  * fail, as Linux allocates its commands with __GFP_NOFAIL: while the DMA
  * pool has no page it waits for the pages started commands hold
  * (`vgpu_dma_wait`) and asks again. NULL when the wait gives up or
- * VGPU_WAIT_NS pass. The bound keeps a wait that a sleeping reap holds up
- * from lasting: its NULL unplugs the device, which ends that reap's own
- * wait for the mode lock, whose holder may be this caller. A commit's
- * steps, which hold the mode lock, use vgpu_cmd_new.
+ * VGPU_WAIT_NS pass. A commit's steps, whose room is reserved, use
+ * vgpu_cmd_new.
  */
 struct virtio_gpu_cmd *vgpu_cmd_new_wait(struct virtio_gpu_device *vg, struct virtqueue *vq,
                                          uint32_t type, uint32_t req_len)
 {
     struct virtio_gpu_cmd *cmd = vgpu_cmd_new(vg, vq, type, req_len);
     int64_t until = dma_fence_now() + VGPU_WAIT_NS;
+    int more = 1;
 
     if (cmd || vg->dead) {
         return cmd;
     }
     drm_dev_get(&vg->drm);
-    while (!cmd && vgpu_dma_wait(vg, until)) {
-        cmd = vgpu_cmd_new(vg, vq, type, req_len);
+    while (!cmd && more) {
+        more = vgpu_dma_wait(vg, until);
+        cmd = vg->dead ? NULL : vgpu_cmd_new(vg, vq, type, req_len);
     }
     drm_dev_put(&vg->drm);
     return cmd;
@@ -1442,48 +1629,46 @@ struct virtio_gpu_cmd *vgpu_cmd_new_wait(struct virtio_gpu_device *vg, struct vi
  * wait wakes at each answer and polls the queues every 10 ms, for a device
  * without interrupts, and ends at SIGKILL, since a device that has stopped
  * answering would hold the caller for ever. 0; -ENOMEM once no UNREF or
- * DETACH is in flight or awaited, or the caller may no longer wait for one
- * (`unrefs_awaited`); -EINTR at SIGKILL; or -ENODEV when the device has
- * died, which a reset during the wait does, freeing its queues and the
- * transport's heap, so that the caller must not go on to use them. May
- * sleep.
+ * DETACH is in flight or awaited, or the caller may not wait for one
+ * (`unrefs_awaited`), and none has given anything back since the last try;
+ * -EINTR at SIGKILL; or -ENODEV when the device has died, whose objects
+ * take no more of the transport's pages. May sleep.
  */
 static int32_t backing_fill(struct virtio_gpu_device *vg, struct virtio_gpu_object *bo)
 {
     struct unref_wait w;
+    int32_t rc;
 
     w.vg = vg;
     for (;;) {
-        if (vg->dead) {
-            return -ENODEV;
+        w.seen = moves_now(vg);
+        mutex_lock(&bo->pages_lock);
+        rc = vg->dead ? -ENODEV
+                      : virtio_backing_fill(vg->vdev, &bo->shmem.pages, bo->shmem.base.size);
+        mutex_unlock(&bo->pages_lock);
+        if (rc == 0 || rc == -ENODEV) {
+            return rc;
         }
-        if (virtio_backing_fill(vg->vdev, &bo->shmem.pages, bo->shmem.base.size) == 0) {
-            return 0;
-        }
-        if (vg->frees && !vg->freeing && vgpu_may_wait(vg)) {
+        if (vg->frees && !frees_under_way(vg) && vgpu_may_wait(vg)) {
             vgpu_frees_run(vg, VGPU_NEVER, 1);
             if (vgpu_killed()) {
                 return -EINTR;
             }
             continue;
         }
-        w.seen = vg->unrefs + vg->detaches;
         if (!unrefs_awaited(vg) || !can_sleep() || !vgpu_wake_ready) {
+            if (moves_now(vg) != w.seen) {
+                continue;
+            }
             return -ENOMEM;
         }
         vgpu_reap(vg);
-        if (vg->dead) {
-            return -ENODEV;
-        }
         if (vgpu_killed()) {
             return -EINTR;
         }
-        if (vg->unrefs + vg->detaches == w.seen) {
-            if (!unrefs_awaited(vg)) {
-                return -ENOMEM;
-            }
+        if (moves_now(vg) == w.seen) {
             vgpu_kick(vg);
-            vgpu_sleep(unref_moved, &w, dma_fence_now() + VGPU_POLL_NS, "backing_fill");
+            vgpu_sleep(vg, unref_moved, &w, dma_fence_now() + VGPU_POLL_NS, "backing_fill");
             vgpu_reap(vg);
         }
     }
@@ -1505,8 +1690,9 @@ static int cmd_await(struct virtio_gpu_cmd *cmd, int64_t deadline)
     uint32_t spins = 0;
 
     for (;;) {
-        if (!cmd->vg->dead) {
+        if (vgpu_enter(cmd->vg)) {
             (void)virtqueue_reap(cmd->vq);
+            vgpu_exit(cmd->vg);
         }
         if (cmd_is_done(cmd)) {
             return 0;
@@ -1622,7 +1808,6 @@ static int32_t cmd_take(struct virtio_gpu_cmd *cmd, void *out, uint32_t out_len,
 static void cmd_start(struct virtio_gpu_cmd *cmd)
 {
     cmd->waited = 1;
-    cmd->sleepable = 1;
     cmd_submit(cmd);
 }
 
@@ -1702,13 +1887,6 @@ void vgpu_cmd_send_quiet(struct virtio_gpu_cmd *cmd, void (*complete)(struct vir
     vgpu_cmd_send(cmd, complete, arg);
 }
 
-void vgpu_cmd_send_sleepable(struct virtio_gpu_cmd *cmd, void (*complete)(struct virtio_gpu_cmd *),
-                             void *arg)
-{
-    cmd->sleepable = 1;
-    vgpu_cmd_send(cmd, complete, arg);
-}
-
 /* ---- The commands ---- */
 
 /** The device's rectangle of `w` by `h` pixels at `x`, `y`. */
@@ -1749,8 +1927,12 @@ static int32_t vgpu_get_display_info(struct virtio_gpu_device *vg)
     }
     rc = vgpu_cmd_send_wait(cmd, resp, sizeof(*resp));
     if (rc == 0 && resp->hdr.type == VIRTIO_GPU_RESP_OK_DISPLAY_INFO) {
+        mutex_lock(&vg->display_lock);
         for (i = 0; i < vg->num_scanouts; i++) {
             vg->outputs[i].info = resp->pmodes[i];
+        }
+        mutex_unlock(&vg->display_lock);
+        for (i = 0; i < vg->num_scanouts; i++) {
             if (resp->pmodes[i].enabled) {
                 klog(KLOG_INFO, "virtio_gpu", "display: scanout %u: %ux%u+%u+%u", i,
                      resp->pmodes[i].r.width, resp->pmodes[i].r.height, resp->pmodes[i].r.x,
@@ -1783,11 +1965,13 @@ static int32_t vgpu_get_edid(struct virtio_gpu_device *vg, uint32_t i)
     }
     cmd_req(cmd, struct virtio_gpu_cmd_get_edid)->scanout = i;
     rc = vgpu_cmd_send_wait(cmd, resp, sizeof(*resp));
+    mutex_lock(&vg->display_lock);
     o->edid_len = 0;
     if (rc == 0 && resp->hdr.type == VIRTIO_GPU_RESP_OK_EDID) {
         o->edid_len = resp->size <= sizeof(o->edid) ? resp->size : sizeof(o->edid);
         k_memcpy(o->edid, resp->edid, o->edid_len);
     }
+    mutex_unlock(&vg->display_lock);
     kfree(resp);
     return rc;
 }
@@ -1833,7 +2017,7 @@ static void vgpu_set_scanout(struct virtio_gpu_device *vg, uint32_t scanout, uin
     req->resource_id = res;
     req->r = r;
     if (notify) {
-        vgpu_cmd_send_sleepable(cmd, NULL, NULL);
+        vgpu_cmd_send(cmd, NULL, NULL);
     } else {
         vgpu_cmd_queue(cmd);
     }
@@ -1914,16 +2098,14 @@ static void vgpu_flush(struct virtio_gpu_device *vg, uint32_t res, struct virtio
 
     if (!cmd) {
         klog(KLOG_WARN, "virtio_gpu", "resource %u: no memory for the flush", res);
-        if (!vg->dead) {
-            virtqueue_kick(vg->ctrlq);
-        }
+        vgpu_kick(vg);
         return;
     }
     vgpu_cmd_unfence(cmd);
     req = cmd_req(cmd, struct virtio_gpu_resource_flush);
     req->resource_id = res;
     req->r = r;
-    vgpu_cmd_send_sleepable(cmd, NULL, NULL);
+    vgpu_cmd_send(cmd, NULL, NULL);
 }
 
 /** The memory entry slot `n` of a request of `req` bytes: after the
@@ -1984,7 +2166,7 @@ int32_t vgpu_backing_entries(struct virtio_gpu_cmd *cmd, struct virtio_gpu_objec
             return -ENOMEM;
         }
         if (virtio_dma_addr(vdev, phys, &addr) != 0) {
-            return -EINVAL;
+            return cmd->vg->dead ? -ENODEV : -EINVAL;
         }
         if (e && e->addr + e->length == addr && e->length <= 0xFFFFFFFFu - PAGE_SIZE) {
             e->length += PAGE_SIZE;
@@ -2017,10 +2199,8 @@ int32_t vgpu_backing_entries(struct virtio_gpu_cmd *cmd, struct virtio_gpu_objec
      * judged whole, as cmd_submit judges it before it refuses one. */
     cmd->sg[cmd->nout].addr = cmd->addr + VIRTIO_GPU_RESP_OFF;
     cmd->sg[cmd->nout].len = PAGE_SIZE - VIRTIO_GPU_RESP_OFF;
-    if (!virtqueue_chain_fits(cmd->vq, cmd->sg, cmd->nout, 1)) {
-        return -E2BIG;
-    }
-    return 0;
+    rc = vgpu_chain_fits(cmd);
+    return rc < 0 ? rc : rc ? 0 : -E2BIG;
 }
 
 /**
@@ -2059,9 +2239,9 @@ static struct virtio_gpu_cmd *vgpu_attach_cmd(struct virtio_gpu_device *vg,
 /** The lowest free resource id from 1, now taken, or 0 when all are. */
 uint32_t vgpu_res_id_get(struct virtio_gpu_device *vg)
 {
-    uint32_t i;
+    uint32_t i, id = 0, flags = spin_lock_irqsave(&vg->lock);
 
-    for (i = 0; i < VIRTIO_GPU_MAX_RESOURCES / 32; i++) {
+    for (i = 0; i < VIRTIO_GPU_MAX_RESOURCES / 32 && !id; i++) {
         if (vg->res_ids[i] != 0xFFFFFFFFu) {
             uint32_t b = 0;
 
@@ -2069,17 +2249,22 @@ uint32_t vgpu_res_id_get(struct virtio_gpu_device *vg)
                 b++;
             }
             vg->res_ids[i] |= 1u << b;
-            return i * 32 + b + 1;
+            id = i * 32 + b + 1;
         }
     }
-    return 0;
+    spin_unlock_irqrestore(&vg->lock, flags);
+    return id;
 }
 
 /** Give back resource id `id`. */
 void vgpu_res_id_put(struct virtio_gpu_device *vg, uint32_t id)
 {
+    uint32_t flags;
+
     if (id >= 1 && id <= VIRTIO_GPU_MAX_RESOURCES) {
+        flags = spin_lock_irqsave(&vg->lock);
         vg->res_ids[(id - 1) / 32] &= ~(1u << ((id - 1) % 32));
+        spin_unlock_irqrestore(&vg->lock, flags);
     }
 }
 
@@ -2114,6 +2299,22 @@ static int32_t obj_failed(struct virtio_gpu_object *bo)
     return err;
 }
 
+/** The frame of page `pgoff` of `bo`, given on the first touch, under
+ * `pages_lock`: 0 past its end, before a deferred backing is taken, or with
+ * no memory. */
+static uintptr_t obj_frame(struct virtio_gpu_object *bo, uint32_t pgoff)
+{
+    uintptr_t p;
+
+    if (obj_unbacked(bo)) {
+        return 0;
+    }
+    mutex_lock(&bo->pages_lock);
+    p = drm_gem_shmem_page(&bo->shmem, pgoff);
+    mutex_unlock(&bo->pages_lock);
+    return p;
+}
+
 /** A mapping's page of an object: its frame, given on the first touch;
  * none past its end, or before a deferred backing is taken. An unplugged
  * device's objects keep their frames until each is freed, and a mapping
@@ -2123,10 +2324,8 @@ static int32_t obj_failed(struct virtio_gpu_object *bo)
  * failing with ENODEV, where SIGBUS would end it. */
 static int obj_vm_page(void *obj, uint32_t pgoff, uintptr_t *phys)
 {
-    struct virtio_gpu_object *bo = (struct virtio_gpu_object *)obj;
-    uintptr_t p;
+    uintptr_t p = obj_frame((struct virtio_gpu_object *)obj, pgoff);
 
-    p = obj_unbacked(bo) ? 0 : drm_gem_shmem_page(&bo->shmem, pgoff);
     if (!p) {
         return -1;
     }
@@ -2141,7 +2340,7 @@ static void obj_vm_put(void *obj)
 }
 
 static const struct vm_device_ops vgpu_vm_ops = {obj_vm_page,           obj_vm_put, NULL, 0,
-                                                 drm_gem_object_spaces, 0};
+                                                 drm_gem_object_spaces, 1};
 
 /** The `mmap` of an object: a device region over its frames, cached, as
  * Linux maps virtio-gpu's shmem objects, once a deferred backing is taken
@@ -2160,9 +2359,7 @@ static int32_t obj_mmap(struct drm_gem_object *obj, vma_t *vma)
  * backing is taken, which the export does first (`obj_export`). */
 static uintptr_t obj_page(struct drm_gem_object *obj, uint32_t pgoff)
 {
-    struct virtio_gpu_object *bo = (struct virtio_gpu_object *)obj;
-
-    return obj_unbacked(bo) ? 0 : drm_gem_shmem_page(&bo->shmem, pgoff);
+    return obj_frame((struct virtio_gpu_object *)obj, pgoff);
 }
 
 /** The `export` of an object: take a deferred backing (`vgpu_backing_settle`)
@@ -2183,25 +2380,69 @@ void vgpu_obj_pages_free(struct virtio_gpu_device *vg, struct virtio_gpu_object 
     shmem_free(&bo->shmem.pages);
 }
 
+/** Whether nobody uses the queues of the dead device `arg`; a wait's
+ * condition. */
+static int device_unused(void *arg)
+{
+    struct virtio_gpu_device *vg = (struct virtio_gpu_device *)arg;
+    uint32_t flags = spin_lock_irqsave(&vg->lock);
+    int unused = vg->users == 0;
+
+    spin_unlock_irqrestore(&vg->lock, flags);
+    return unused;
+}
+
+/** Whether the dead device `arg` has been stopped; a wait's condition. */
+static int device_stopped(void *arg)
+{
+    struct virtio_gpu_device *vg = (struct virtio_gpu_device *)arg;
+    uint32_t flags = spin_lock_irqsave(&vg->lock);
+    int stopped = vg->stopped;
+
+    spin_unlock_irqrestore(&vg->lock, flags);
+    return stopped;
+}
+
+/** Wait until `cond` holds of the dead device `vg`, whatever its state:
+ * asleep, or spinning before the scheduler runs. */
+static void dead_wait(struct virtio_gpu_device *vg, int (*cond)(void *arg))
+{
+    while (!cond(vg)) {
+        if (can_sleep() && kirq_enabled() && vgpu_wake_ready) {
+            (void)wq_wait_event_nointr(&vgpu_wake, cond, vg);
+        } else {
+            k_udelay(VGPU_SPIN_US);
+        }
+    }
+}
+
 /** Free an object's frames, its piece of host-visible memory, its resource
- * id and its record. */
+ * id and its record, and count it freed (`moves`). On a dead device that is
+ * being stopped it first waits for the reset, before which the host may
+ * still use the frames. May sleep. */
 static void obj_release(struct virtio_gpu_object *bo)
 {
-    struct virtio_gpu_object **p;
     struct virtio_gpu_device *vg = to_vg(bo->shmem.base.dev);
+    uint32_t flags;
+    int wake;
 
+    if (vg->dead) {
+        dead_wait(vg, device_stopped);
+    }
     vgpu_blob_release(vg, bo);
-    for (p = &vg->resources; *p && *p != bo; p = &(*p)->next) {
-    }
-    if (*p) {
-        *p = bo->next;
-    }
     vgpu_count_objects(-1);
     if (bo->res_id) {
-        vgpu_res_id_put(to_vg(bo->shmem.base.dev), bo->res_id);
+        vgpu_res_id_put(vg, bo->res_id);
     }
     vgpu_obj_pages_free(vg, bo);
     kfree(bo);
+    flags = spin_lock_irqsave(&vg->lock);
+    vg->moves++;
+    wake = vg->sleepers != 0;
+    spin_unlock_irqrestore(&vg->lock, flags);
+    if (wake) {
+        wake_all();
+    }
 }
 
 /**
@@ -2211,35 +2452,42 @@ static void obj_release(struct virtio_gpu_object *bo)
  * object's frames, as when its CREATE_BLOB failed after the host's render
  * server died; the object is freed and the device goes on, as Linux's
  * virtio_gpu_cmd_unref_cb frees it whatever the answer. Any other error may
- * leave the host holding the frames, so the device is unplugged, which
- * resets it and stops its DMA before they are freed.
+ * leave the host holding the frames, so the device is lost (`vgpu_lose`),
+ * which resets it and stops its DMA before they are freed. The count of
+ * UNREFs in flight drops once the object's memory is free, so that a sender
+ * that waits for it finds one of the two.
  */
 static void unref_done(struct virtio_gpu_cmd *cmd)
 {
     struct virtio_gpu_object *bo = (struct virtio_gpu_object *)cmd->arg;
     struct drm_device *dev = bo->shmem.base.dev;
+    uint32_t flags;
 
     if (cmd->resp_type != VIRTIO_GPU_RESP_OK_NODATA &&
         cmd->resp_type != VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID && !cmd->vg->dead) {
-        drm_dev_unplug(dev);
+        vgpu_lose(cmd->vg);
     }
-    cmd->vg->unrefs--;
     obj_release(bo);
+    flags = spin_lock_irqsave(&cmd->vg->lock);
+    cmd->vg->unrefs--;
+    spin_unlock_irqrestore(&cmd->vg->lock, flags);
     drm_dev_put(dev);
 }
 
-/** Let go of `bo`'s deferred backing not yet taken, at its free: the ask
- * goes to the reaper, and the UNREF that follows it on the queue has the
- * device let the backing go. No taker can be under way, since each holds
- * a reference. Never sleeps. */
+/** Let go of `bo`'s deferred backing not yet taken, at its free, or on a
+ * dead device, where every later take then fails with -ENODEV: the ask goes
+ * to the reaper, and the UNREF that follows it on the queue has the device
+ * let the backing go. A take under way, which only the latter may meet,
+ * ends by itself with the dead device's error. Never sleeps. */
 static void backing_forget(struct virtio_gpu_device *vg, struct virtio_gpu_object *bo)
 {
     struct virtio_gpu_cmd *ask;
     uint32_t flags = spin_lock_irqsave(&vg->lock);
 
-    ask = bo->back_ask;
-    bo->back_ask = NULL;
+    ask = bo->back_taking ? NULL : bo->back_ask;
     if (ask) {
+        bo->back_ask = NULL;
+        bo->back_err = -ENODEV;
         vg->back_held -= ask->held;
         ask->back_bo = NULL;
     }
@@ -2248,6 +2496,44 @@ static void backing_forget(struct virtio_gpu_device *vg, struct virtio_gpu_objec
     if (ask) {
         vgpu_cmd_give_up(ask);
     }
+}
+
+/** Queue the UNMAP_BLOB and the RESOURCE_UNREF of `bo`, which goes with its
+ * answer (`unref_done`): 1, or 0 for a dead device, or one lost here for
+ * want of memory, whose reset lets go of the backing. May sleep. */
+static int unref_send(struct virtio_gpu_device *vg, struct virtio_gpu_object *bo)
+{
+    struct virtio_gpu_cmd *cmd;
+    uint32_t flags;
+
+    if (vg->dead) {
+        return 0;
+    }
+    cmd = vgpu_cmd_new_wait(vg, vg->ctrlq, VIRTIO_GPU_CMD_RESOURCE_UNREF,
+                            sizeof(struct virtio_gpu_resource_unref));
+    if (cmd && bo->host_visible && vgpu_blob_unmap(vg, bo) != 0) {
+        vgpu_cmd_free(cmd);
+        cmd = NULL;
+    }
+    if (!cmd) {
+        if (!vg->dead) {
+            klog(KLOG_WARN, "virtio_gpu", "resource %u: no memory for UNREF; reset", bo->res_id);
+            vgpu_lose(vg);
+        }
+        return 0;
+    }
+    vgpu_cmd_unfence(cmd);
+    cmd_req(cmd, struct virtio_gpu_resource_unref)->resource_id = bo->res_id;
+    drm_dev_get(&vg->drm);
+    flags = spin_lock_irqsave(&vg->lock);
+    vg->unrefs++;
+    spin_unlock_irqrestore(&vg->lock, flags);
+    if (pass_under_way(vg, VGPU_PASS_REAP | VGPU_PASS_FREES, 0)) {
+        vgpu_cmd_send_quiet(cmd, unref_done, bo);
+    } else {
+        vgpu_cmd_send(cmd, unref_done, bo);
+    }
+    return 1;
 }
 
 /**
@@ -2267,15 +2553,16 @@ static void backing_forget(struct virtio_gpu_device *vg, struct virtio_gpu_objec
  * end, since QEMU stops the processor while it runs the queue for each
  * notify. The UNREF goes without a fence, as Linux's, so that QEMU answers
  * it as soon as it has run it (`vgpu_cmd_unfence`). If allocation fails,
- * an unplug resets the device and revokes mappings before the object is
+ * the device is lost (`vgpu_lose`), which resets it before the object is
  * freed.
  */
 void vgpu_obj_free(struct drm_gem_object *obj)
 {
     struct virtio_gpu_object *bo = (struct virtio_gpu_object *)obj;
     struct virtio_gpu_device *vg = to_vg(obj->dev);
-    struct virtio_gpu_cmd *cmd;
+    struct vgpu_pass pass;
 
+    pass_begin(vg, &pass, VGPU_PASS_FREE);
     if (!mutex_held(&vg->drm.mode_lock)) {
         (void)vgpu_room(vg, 0);
     }
@@ -2290,34 +2577,10 @@ void vgpu_obj_free(struct drm_gem_object *obj)
     if (bo->vm_pages) {
         vgpu_obj_pages_free(vg, bo);
     }
-    if (bo->res_id && !vg->dead) {
-        cmd = vgpu_cmd_new_wait(vg, vg->ctrlq, VIRTIO_GPU_CMD_RESOURCE_UNREF,
-                                sizeof(struct virtio_gpu_resource_unref));
-        if (cmd && bo->host_visible && vgpu_blob_unmap(vg, bo) != 0) {
-            vgpu_cmd_free(cmd);
-            cmd = NULL;
-        }
-        if (cmd) {
-            vgpu_cmd_unfence(cmd);
-            cmd_req(cmd, struct virtio_gpu_resource_unref)->resource_id = bo->res_id;
-            drm_dev_get(obj->dev);
-            vg->unrefs++;
-            if (vg->reaping || vg->freeing) {
-                vgpu_cmd_send_quiet(cmd, unref_done, bo);
-            } else if (vgpu_may_wait(vg)) {
-                vgpu_cmd_send_sleepable(cmd, unref_done, bo);
-            } else {
-                vgpu_cmd_send(cmd, unref_done, bo);
-            }
-            return;
-        }
-        /* A device that died during the wait has detached the backing. */
-        if (!vg->dead) {
-            klog(KLOG_WARN, "virtio_gpu", "resource %u: no memory for UNREF; reset", bo->res_id);
-            drm_dev_unplug(&vg->drm);
-        }
+    if (!bo->res_id || !unref_send(vg, bo)) {
+        obj_release(bo);
     }
-    obj_release(bo);
+    pass_end(vg, &pass, 0);
 }
 
 /**
@@ -2354,21 +2617,21 @@ static const struct drm_gem_object_funcs vgpu_obj_funcs = {
 
 /**
  * Make `bo`, zeroed, an object of `vg` of `size` bytes, a whole number of
- * pages, on the device's list: of shmem pages, given as they are first
- * asked for, or with `host` of host memory alone, which has none. One
- * reference, the caller's; no resource id yet.
+ * pages: of shmem pages, given as they are first asked for, or with `host`
+ * of host memory alone, which has none. One reference, the caller's; no
+ * resource id yet. The device's list has it last, since a walk of that may
+ * meet it at once.
  */
 void vgpu_obj_init(struct virtio_gpu_device *vg, struct virtio_gpu_object *bo, uint64_t size,
                    int host)
 {
-    drm_gem_object_init(&vg->drm, &bo->shmem.base, size, host ? &vgpu_host_funcs : &vgpu_obj_funcs);
-    bo->next = vg->resources;
-    vg->resources = bo;
-    vgpu_count_objects(1);
+    mutex_init(&bo->pages_lock, "virtio_gpu_pages");
+    shmem_init(&bo->shmem.pages);
     if (!host) {
-        shmem_init(&bo->shmem.pages);
         bo->shmem.pages.size = size;
     }
+    vgpu_count_objects(1);
+    drm_gem_object_init(&vg->drm, &bo->shmem.base, size, host ? &vgpu_host_funcs : &vgpu_obj_funcs);
 }
 
 /**
@@ -2416,8 +2679,8 @@ static struct virtio_gpu_cmd *create_cmd(struct virtio_gpu_device *vg,
  * Whether a new object may ask the device for a backing of its own pages:
  * the transport offers it and the caller may wait for the answer without a
  * bound. A caller that holds the mode lock, as the console's buffers are
- * made under it, takes the heap's pages instead: a reap that another thread
- * began may hold the answer while it sleeps on that lock (`vgpu_may_wait`).
+ * made under it, takes the heap's pages instead, so that no display change
+ * waits for the VM's memory.
  */
 static int vm_backing(struct virtio_gpu_device *vg)
 {
@@ -2451,7 +2714,7 @@ static int32_t obj_back(struct virtio_gpu_device *vg, struct virtio_gpu_object *
     struct virtio_gpu_cmd *attach = NULL, *ask = NULL;
     int32_t err = 0;
     uint32_t flags;
-    int room = 0, refused = 0;
+    int room = 0, refused = 0, dead;
 
     if (!vm_backing(vg)) {
         attach = vgpu_attach_cmd(vg, bo, id, &err);
@@ -2482,15 +2745,22 @@ static int32_t obj_back(struct virtio_gpu_device *vg, struct virtio_gpu_object *
         err = vgpu_backing_ask(vg, bo, &ask);
         flags = spin_lock_irqsave(&vg->lock);
         vg->back_held -= VGPU_ASK_HELD;
-        if (err == 0) {
+        /* The unplug's walk takes the asks of a dead device's objects once. */
+        dead = vg->dead;
+        if (err == 0 && !dead) {
             vg->back_held += ask->held;
             bo->back_ask = ask;
             ask->back_bo = bo;
             refused = back_refused_locked(vg, bo);
         }
         spin_unlock_irqrestore(&vg->lock, flags);
-        if (refused && vgpu_wake_ready) {
-            wq_wake_all(&vgpu_wake);
+        if (err == 0 && dead) {
+            dead_wait(vg, device_stopped);
+            vgpu_cmd_give_up(ask);
+            err = -ENODEV;
+        }
+        if (refused) {
+            wake_all();
         }
         return err;
     }
@@ -2525,22 +2795,21 @@ static int back_untaken(void *arg)
     return free;
 }
 
-/**
- * Take `bo`'s deferred backing, as vgpu_backing_settle says, with the big
- * lock held. The ask's answer may have come long since, and is then read
- * without a sleep. The take is marked under the device's lock, so that a
- * second taker, which a sleep of the first lets in, waits for it. A refusal
- * attaches the transport's pages with no fence in the reservation: every
- * command that names the resource is queued after the attach, and the
- * processor reaches pages the attach only names to the device. May sleep.
+/*
+ * The ask's answer may have come long since, and is then read without a
+ * sleep. The take is marked under the device's lock, so that a second taker
+ * waits for it. A refusal attaches the transport's pages with no fence in
+ * the reservation: every command that names the resource is queued after
+ * the attach, and the processor reaches pages the attach only names to the
+ * device.
  */
-static int32_t backing_settle(struct virtio_gpu_device *vg, struct virtio_gpu_object *bo,
-                              uint32_t site)
+int32_t vgpu_backing_settle(struct virtio_gpu_device *vg, struct virtio_gpu_object *bo,
+                            uint32_t site)
 {
     struct virtio_gpu_cmd *ask, *attach;
     uint32_t flags, held;
     int32_t rc;
-    int mine;
+    int mine, dead;
 
     for (;;) {
         flags = spin_lock_irqsave(&vg->lock);
@@ -2557,7 +2826,7 @@ static int32_t backing_settle(struct virtio_gpu_device *vg, struct virtio_gpu_ob
         if (vgpu_killed()) {
             return -EINTR;
         }
-        vgpu_sleep(back_untaken, bo, dma_fence_now() + VGPU_POLL_NS, "virtio_gpu_backing");
+        vgpu_sleep(vg, back_untaken, bo, dma_fence_now() + VGPU_POLL_NS, "virtio_gpu_backing");
     }
     if (!ask) {
         return rc;
@@ -2579,32 +2848,13 @@ static int32_t backing_settle(struct virtio_gpu_device *vg, struct virtio_gpu_ob
         }
     }
     bo->back_taking = 0;
+    dead = vg->dead;
     spin_unlock_irqrestore(&vg->lock, flags);
-    if (vgpu_wake_ready) {
-        wq_wake_all(&vgpu_wake);
-    }
-    return rc;
-}
-
-int32_t vgpu_backing_settle(struct virtio_gpu_device *vg, struct virtio_gpu_object *bo,
-                            uint32_t site)
-{
-    uint32_t flags = spin_lock_irqsave(&vg->lock);
-    int pending = bo->back_ask != NULL;
-    int32_t rc = bo->back_err;
-    int big;
-
-    spin_unlock_irqrestore(&vg->lock, flags);
-    if (!pending) {
-        return rc;
-    }
-    big = !bkl_held();
-    if (big) {
-        bkl_enter();
-    }
-    rc = backing_settle(vg, bo, site);
-    if (big) {
-        bkl_exit();
+    wake_all();
+    if (ask && dead) {
+        /* The unplug's walk passed the object by while the take ran. */
+        dead_wait(vg, device_stopped);
+        backing_forget(vg, bo);
     }
     return rc;
 }
@@ -2624,8 +2874,8 @@ int32_t vgpu_backing_settle_answered(struct virtio_gpu_device *vg, struct virtio
         listed = back_list_locked(vg, bo);
     }
     spin_unlock_irqrestore(&vg->lock, flags);
-    if (listed && vgpu_wake_ready) {
-        wq_wake_all(&vgpu_wake);
+    if (listed) {
+        wake_all();
     }
     if (ready) {
         return vgpu_backing_settle(vg, bo, site);
@@ -2880,8 +3130,8 @@ static int damage_merged(const struct drm_plane_state *old, const struct drm_pla
 /**
  * Reserve one page for each possible display command before swapping the
  * state: up to three for a primary plane, two for a cursor and one for a
- * CRTC disable. The commit lock keeps other commits off until the reserve
- * is made. As Linux waits for room in its queues, wait for answers here,
+ * CRTC disable. The look for room and the reserve are one step under the
+ * device's lock. As Linux waits for room in its queues, wait for answers here,
  * for up to VGPU_WAIT_NS or until SIGKILL. The commit can then fail before
  * its plane state or events are published. Unplug's shutdown needs no
  * reserve, since the device will reset and return the pages. Returns 0,
@@ -2892,6 +3142,7 @@ static int32_t vgpu_commit_prepare(struct drm_atomic_state *state)
     struct virtio_gpu_device *vg = to_vg(state->dev);
     struct vgpu_room_wait w;
     uint32_t pages = 0;
+    int64_t until = dma_fence_now() + VGPU_WAIT_NS;
     int32_t rc;
     int i;
 
@@ -2917,31 +3168,38 @@ static int32_t vgpu_commit_prepare(struct drm_atomic_state *state)
     }
     w.vg = vg;
     w.limit = VGPU_HELD_MAX - pages + 1;
-    rc = room_wait(vg, w.limit, 1, dma_fence_now() + VGPU_WAIT_NS);
-    if (rc != 0) {
-        return rc;
+    for (;;) {
+        rc = room_wait(vg, w.limit, 1, until);
+        if (rc != 0) {
+            return rc;
+        }
+        if (vg->dead || state->dev->unplugged) {
+            return -ENODEV;
+        }
+        if (room_take(&w, pages)) {
+            break;
+        }
+        if (!vgpu_may_wait(vg)) {
+            return vg->dead ? -ENODEV : -EBUSY;
+        }
     }
-    if (vg->dead || state->dev->unplugged) {
-        return -ENODEV;
-    }
-    if (!room_available(&w)) {
-        return -EBUSY;
-    }
-    vg->commit_reserved += pages;
     state->commit_pages = pages;
     return 0;
 }
 
 /** Release the reserve after programming, when the queued commands count
- * their own pages. The commit lock and the big lock are held. */
+ * their own pages. The commit lock is held. */
 static void vgpu_commit_cleanup(struct drm_atomic_state *state)
 {
     struct virtio_gpu_device *vg = to_vg(state->dev);
+    uint32_t flags;
 
     if (state->commit_pages) {
+        flags = spin_lock_irqsave(&vg->lock);
         vg->commit_reserved -= state->commit_pages;
+        spin_unlock_irqrestore(&vg->lock, flags);
         state->commit_pages = 0;
-        wq_wake_all(&vgpu_wake);
+        wake_all();
     }
 }
 
@@ -3058,7 +3316,7 @@ static void cursor_update(struct drm_plane *plane, struct drm_atomic_state *stat
     req->pos.scanout_id = o->index;
     req->pos.x = (uint32_t)ps->crtc_x;
     req->pos.y = (uint32_t)ps->crtc_y;
-    vgpu_cmd_send_sleepable(cmd, NULL, NULL);
+    vgpu_cmd_send(cmd, NULL, NULL);
 }
 
 /** A CRTC turned off: its scanout shows nothing. */
@@ -3075,13 +3333,46 @@ static const struct drm_plane_funcs cursor_funcs = {vgpu_plane_check, cursor_upd
 static const struct drm_crtc_funcs crtc_funcs = {NULL, NULL, crtc_disable, NULL, NULL, NULL, NULL,
                                                  NULL, NULL, NULL,         NULL, NULL, NULL};
 
+/** What the device last said of the scanout of `o`. */
+static struct virtio_gpu_display_one output_info(struct virtio_gpu_output *o)
+{
+    struct virtio_gpu_display_one info;
+
+    mutex_lock(&o->vg->display_lock);
+    info = o->info;
+    mutex_unlock(&o->vg->display_lock);
+    return info;
+}
+
 /** A connector is connected while the device says its scanout is
  * enabled. */
 static int conn_detect(struct drm_connector *connector, int force)
 {
+    struct virtio_gpu_display_one info = output_info(output_of(connector, connector));
+
     (void)force;
-    return output_of(connector, connector)->info.enabled ? DRM_CONNECTOR_CONNECTED
-                                                         : DRM_CONNECTOR_DISCONNECTED;
+    return info.enabled ? DRM_CONNECTOR_CONNECTED : DRM_CONNECTOR_DISCONNECTED;
+}
+
+/** Give `connector` the EDID the device last gave for its scanout, and the
+ * EDID's modes: their count, 0 without one or with no memory for a copy,
+ * which is made so that the core is not called under `display_lock`. */
+static int conn_edid_modes(struct drm_connector *connector)
+{
+    struct virtio_gpu_output *o = output_of(connector, connector);
+    uint8_t *edid = (uint8_t *)kmalloc(sizeof(o->edid));
+    uint32_t len = 0;
+    int count;
+
+    if (edid) {
+        mutex_lock(&o->vg->display_lock);
+        len = o->edid_len;
+        k_memcpy(edid, o->edid, len);
+        mutex_unlock(&o->vg->display_lock);
+    }
+    count = drm_connector_update_edid(connector, len ? edid : NULL, len);
+    kfree(edid);
+    return count;
 }
 
 /**
@@ -3093,24 +3384,25 @@ static int conn_detect(struct drm_connector *connector, int force)
 static int conn_get_modes(struct drm_connector *connector)
 {
     struct virtio_gpu_output *o = output_of(connector, connector);
+    struct virtio_gpu_rect r = output_info(o).r;
     struct drm_display_mode *m;
     struct drm_mode_modeinfo cvt;
     int count;
 
     if (o->vg->has_edid) {
-        count = drm_connector_update_edid(connector, o->edid_len ? o->edid : NULL, o->edid_len);
+        count = conn_edid_modes(connector);
         if (count) {
             return count;
         }
     }
     count = drm_add_modes_noedid(connector, XRES_MAX, YRES_MAX);
-    if (!o->info.r.width || !o->info.r.height) {
+    if (!r.width || !r.height) {
         for (m = connector->probed_modes; m; m = m->next) {
             if (m->info.hdisplay == XRES_DEF && m->info.vdisplay == YRES_DEF) {
                 m->info.type |= DRM_MODE_TYPE_PREFERRED;
             }
         }
-    } else if (drm_cvt_mode((int)o->info.r.width, (int)o->info.r.height, 60, 0, 0, 0, &cvt)) {
+    } else if (drm_cvt_mode((int)r.width, (int)r.height, 60, 0, 0, 0, &cvt)) {
         cvt.type |= DRM_MODE_TYPE_PREFERRED;
         if (drm_mode_probed_add(connector, &cvt) == 0) {
             count++;
@@ -3127,8 +3419,8 @@ static int conn_get_modes(struct drm_connector *connector)
 static int32_t conn_mode_valid(struct drm_connector *connector,
                                const struct drm_mode_modeinfo *mode)
 {
-    struct virtio_gpu_output *o = output_of(connector, connector);
-    int w = (int)o->info.r.width, h = (int)o->info.r.height;
+    struct virtio_gpu_rect r = output_info(output_of(connector, connector)).r;
+    int w = (int)r.width, h = (int)r.height;
     int hd = mode->hdisplay, vd = mode->vdisplay;
 
     if (!(mode->type & DRM_MODE_TYPE_PREFERRED)) {
@@ -3237,52 +3529,70 @@ static void vgpu_config_changed(struct virtio_dev *d)
 {
     struct virtio_gpu_device *vg = (struct virtio_gpu_device *)d->priv;
 
-    vg->display_pending = 1;
-    if (vgpu_wake_ready) {
-        wq_wake_all(&vgpu_wake);
-    }
+    (void)arch_atomic_xchg(&vg->display_pending, 1u);
+    wake_all();
 }
 
 /**
  * Linux's virtio_gpu_config_changed_work_func: on VIRTIO_GPU_EVENT_DISPLAY,
  * reread the EDIDs and the displays and tell user space with a hotplug
  * uevent, as Linux's display-info answer does on a device that is not
- * polled; then clear the events read. May sleep; the caller holds a
- * reference on the device, and a device that a query's wait finds dead is
- * neither announced nor written, its transport torn down.
+ * polled. The events read are cleared first, so that a change that comes
+ * during the queries is an event of its own, which the next call serves;
+ * Linux clears them last. May sleep; the caller holds a reference on the
+ * device, and a device that a query's wait finds dead is not announced.
  */
 static void vgpu_display_changed(struct virtio_gpu_device *vg)
 {
-    uint32_t events = 0, clear = 0;
+    uint32_t events = 0, clear;
 
+    if (!vgpu_enter(vg)) {
+        return;
+    }
     virtio_config_read(vg->vdev, VIRTIO_GPU_CONFIG_EVENTS_READ, &events, sizeof(events));
-    if (events & VIRTIO_GPU_EVENT_DISPLAY) {
-        if (vg->num_scanouts) {
-            vgpu_read_displays(vg);
-            if (vg->dead) {
-                return;
-            }
+    clear = events & VIRTIO_GPU_EVENT_DISPLAY;
+    virtio_config_write(vg->vdev, VIRTIO_GPU_CONFIG_EVENTS_CLEAR, &clear, sizeof(clear));
+    vgpu_exit(vg);
+    if (clear && vg->num_scanouts) {
+        vgpu_read_displays(vg);
+        if (!vg->dead) {
             drm_kms_hotplug_event(&vg->drm);
         }
-        clear |= VIRTIO_GPU_EVENT_DISPLAY;
     }
-    virtio_config_write(vg->vdev, VIRTIO_GPU_CONFIG_EVENTS_CLEAR, &clear, sizeof(clear));
 }
 
-/** Whether some device has something for the worker. */
+/** Whether some device, bound and alive, has something for the worker. */
 static int worker_wanted(void *arg)
 {
-    int i;
+    struct virtio_gpu_device *vg;
+    uint32_t flags = spin_lock_irqsave(&vgpu_table_lock);
+    int i, wanted = 0;
 
     (void)arg;
-    for (i = 0; i < VGPU_DEVICES; i++) {
-        if (vgpu_devices[i] &&
-            (vgpu_devices[i]->display_pending || answers_waiting(vgpu_devices[i]) ||
-             vgpu_devices[i]->frees || vgpu_devices[i]->refused)) {
-            return 1;
+    for (i = 0; i < VGPU_DEVICES && !wanted; i++) {
+        vg = vgpu_devices[i];
+        if (vg) {
+            spin_lock(&vg->lock);
+            wanted = vg->up && !vg->dead &&
+                     (vg->display_pending || answers_waiting(vg) || vg->frees || vg->refused);
+            spin_unlock(&vg->lock);
         }
     }
-    return 0;
+    spin_unlock_irqrestore(&vgpu_table_lock, flags);
+    return wanted;
+}
+
+/** Device `i` of the table, with a reference for the caller, or NULL. */
+static struct virtio_gpu_device *device_hold(int i)
+{
+    uint32_t flags = spin_lock_irqsave(&vgpu_table_lock);
+    struct virtio_gpu_device *vg = vgpu_devices[i];
+
+    if (vg) {
+        drm_dev_get(&vg->drm);
+    }
+    spin_unlock_irqrestore(&vgpu_table_lock, flags);
+    return vg;
 }
 
 #ifndef RACH2_HOSTTEST
@@ -3290,10 +3600,7 @@ static int worker_wanted(void *arg)
  * answered, take the deferred backings whose asks were answered with other than
  * a page list (`vgpu_backing_refused_run`), free the objects whose last
  * reference an answer let go of (`vgpu_frees_run`), and sleep in an idle wait
- * until the next change. Like every kernel thread, it is not switched by the
- * tick (`no_tick_switch`, which `setup_process_stack` sets), so the driver's
- * and its transport's state, which the big lock guards, holds through each
- * pass, as in a system call; it gives way where it sleeps and between passes. A
+ * until the next change. It holds no lock from one step to the next. A
  * display query sleeps, and an unplug meanwhile may drop every other reference,
  * so the worker holds one on the device from its table to the pass's end, as
  * Linux's virtio_gpu_deinit flushes config_changed_work before the device goes
@@ -3305,58 +3612,47 @@ static void vgpu_worker(void)
     int i;
 
     arch_irq_enable();
-    bkl_enter();
     for (;;) {
         sched_service_point();
         (void)wq_wait_event_idle(&vgpu_wake, worker_wanted, NULL);
         for (i = 0; i < VGPU_DEVICES; i++) {
-            vg = vgpu_devices[i];
-            if (vg && !vg->dead) {
-                drm_dev_get(&vg->drm);
-                if (vg->display_pending) {
-                    vg->display_pending = 0;
+            vg = device_hold(i);
+            if (!vg) {
+                continue;
+            }
+            if (vg->up && !vg->dead) {
+                if (arch_atomic_xchg(&vg->display_pending, 0u)) {
                     vgpu_display_changed(vg);
                 }
                 vgpu_reap(vg);
                 vgpu_backing_refused_run(vg);
                 vgpu_frees_run(vg, VGPU_NEVER, 0);
-                drm_dev_put(&vg->drm);
             }
+            drm_dev_put(&vg->drm);
         }
     }
 }
 
 /** Make the worker, `virtio_gpu`, once. A failure is logged, and an open
- * then serves a pending display change itself. */
+ * then serves a pending display change itself. The list of processes is the
+ * big lock's, which is taken for the new thread alone. */
 static void vgpu_worker_start(void)
 {
+    static volatile unsigned int claimed;
     process_t *p;
-    uintptr_t base;
-    uint32_t flags;
 
-    if (vgpu_thread) {
+    if (vgpu_thread || arch_atomic_xchg(&claimed, 1u)) {
         return;
     }
-    flags = kirq_save();
-    base = kstack_alloc();
-    p = base ? alloc_process() : NULL;
+    bkl_enter();
+    p = kthread_create("virtio_gpu", vgpu_worker);
+    bkl_exit();
     if (!p) {
-        if (base) {
-            kstack_free(base + KERNEL_STACK_SIZE);
-        }
-        kirq_restore(flags);
         klog(KLOG_ERR, "virtio_gpu", "worker: refused: no record or stack for it");
+        (void)arch_atomic_xchg(&claimed, 0u);
         return;
     }
-    p->kernel_stack = base + KERNEL_STACK_SIZE;
-    p->space_root = 0;
-    p->page_dir = NULL;
-    p->parent_pid = 0;
-    proc_set_comm(p, "virtio_gpu");
-    setup_process_stack(p, vgpu_worker);
     vgpu_thread = p;
-    sched_make_ready(p);
-    kirq_restore(flags);
     klog(KLOG_DEBUG, "virtio_gpu", "worker: pid %d", (int)p->pid);
 }
 #endif
@@ -3541,33 +3837,34 @@ static int32_t vgpu_transfer_to_host_ioctl(struct drm_device *dev, void *data,
     if (!cmd) {
         rc = -ENOMEM;
     } else {
-        vgpu_cmd_send(cmd, NULL, NULL);
-        /* Only the reaper frees the command, in process context, which this
-         * ioctl holds, so its fence is still there. */
+        /* A reap may free the command and its fence once it is sent. */
+        vgpu_cmd_prepare(cmd);
         rc = dma_resv_add_fence(obj->resv, cmd->fence, 0);
+        vgpu_cmd_send(cmd, NULL, NULL);
     }
     drm_gem_object_put(obj);
     return rc;
 }
 
+/* The flags of every row: a render node may call it, without the big lock. */
+#define VGPU_ROW (DRM_RENDER_ALLOW | DRM_UNLOCKED)
+
 static const struct drm_ioctl_desc vgpu_ioctls[DRM_VIRTIO_NUM_IOCTLS] = {
-    {DRM_IOCTL_VIRTGPU_MAP, DRM_RENDER_ALLOW, vgpu_map_ioctl, "VIRTGPU_MAP"},
-    {DRM_IOCTL_VIRTGPU_EXECBUFFER, DRM_RENDER_ALLOW, vgpu_execbuffer_ioctl, "VIRTGPU_EXECBUFFER"},
-    {DRM_IOCTL_VIRTGPU_GETPARAM, DRM_RENDER_ALLOW, vgpu_getparam_ioctl, "VIRTGPU_GETPARAM"},
-    {DRM_IOCTL_VIRTGPU_RESOURCE_CREATE, DRM_RENDER_ALLOW, vgpu_resource_create_ioctl,
+    {DRM_IOCTL_VIRTGPU_MAP, VGPU_ROW, vgpu_map_ioctl, "VIRTGPU_MAP"},
+    {DRM_IOCTL_VIRTGPU_EXECBUFFER, VGPU_ROW, vgpu_execbuffer_ioctl, "VIRTGPU_EXECBUFFER"},
+    {DRM_IOCTL_VIRTGPU_GETPARAM, VGPU_ROW, vgpu_getparam_ioctl, "VIRTGPU_GETPARAM"},
+    {DRM_IOCTL_VIRTGPU_RESOURCE_CREATE, VGPU_ROW, vgpu_resource_create_ioctl,
      "VIRTGPU_RESOURCE_CREATE"},
-    {DRM_IOCTL_VIRTGPU_RESOURCE_INFO, DRM_RENDER_ALLOW, vgpu_resource_info_ioctl,
-     "VIRTGPU_RESOURCE_INFO"},
-    {DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST, DRM_RENDER_ALLOW, vgpu_transfer_from_host_ioctl,
+    {DRM_IOCTL_VIRTGPU_RESOURCE_INFO, VGPU_ROW, vgpu_resource_info_ioctl, "VIRTGPU_RESOURCE_INFO"},
+    {DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST, VGPU_ROW, vgpu_transfer_from_host_ioctl,
      "VIRTGPU_TRANSFER_FROM_HOST"},
-    {DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST, DRM_RENDER_ALLOW, vgpu_transfer_to_host_ioctl,
+    {DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST, VGPU_ROW, vgpu_transfer_to_host_ioctl,
      "VIRTGPU_TRANSFER_TO_HOST"},
-    {DRM_IOCTL_VIRTGPU_WAIT, DRM_RENDER_ALLOW | DRM_UNLOCKED, vgpu_wait_ioctl, "VIRTGPU_WAIT"},
-    {DRM_IOCTL_VIRTGPU_GET_CAPS, DRM_RENDER_ALLOW, vgpu_get_caps_ioctl, "VIRTGPU_GET_CAPS"},
-    {DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB, DRM_RENDER_ALLOW, vgpu_blob_ioctl,
+    {DRM_IOCTL_VIRTGPU_WAIT, VGPU_ROW, vgpu_wait_ioctl, "VIRTGPU_WAIT"},
+    {DRM_IOCTL_VIRTGPU_GET_CAPS, VGPU_ROW, vgpu_get_caps_ioctl, "VIRTGPU_GET_CAPS"},
+    {DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB, VGPU_ROW, vgpu_blob_ioctl,
      "VIRTGPU_RESOURCE_CREATE_BLOB"},
-    {DRM_IOCTL_VIRTGPU_CONTEXT_INIT, DRM_RENDER_ALLOW, vgpu_context_init_ioctl,
-     "VIRTGPU_CONTEXT_INIT"}};
+    {DRM_IOCTL_VIRTGPU_CONTEXT_INIT, VGPU_ROW, vgpu_context_init_ioctl, "VIRTGPU_CONTEXT_INIT"}};
 
 /* ------------------------------------------------------------------------
  * The device's life
@@ -3590,153 +3887,208 @@ static int32_t vgpu_open(struct drm_device *dev, struct drm_file *file)
 #ifndef RACH2_HOSTTEST
     vgpu_worker_start();
 #endif
-    if (vg->display_pending && !vg->dead) {
-        vg->display_pending = 0;
+    if (!vg->dead && arch_atomic_xchg(&vg->display_pending, 0u)) {
         vgpu_display_changed(vg);
     }
     vgpu_reap(vg);
     return 0;
 }
 
-/** Take `vg` out of the worker's table. */
+/** Take `vg` out of the table, after which its transport no longer tells it
+ * of a loss, and wake a `vgpu_removed` that waits for that. */
 static void devices_remove(struct virtio_gpu_device *vg)
 {
+    uint32_t flags = spin_lock_irqsave(&vgpu_table_lock);
     int i;
 
     for (i = 0; i < VGPU_DEVICES; i++) {
         if (vgpu_devices[i] == vg) {
             vgpu_devices[i] = NULL;
+            vg->vdev->removed = NULL;
         }
     }
+    spin_unlock_irqrestore(&vgpu_table_lock, flags);
+    wake_all();
 }
 
-/**
- * The first object at or after `bo` on the device's list of `vg` whose
- * reference could be taken, with it taken, or NULL past the last, as
- * Linux's drm_gem_lru_scan passes an object whose last reference has gone
- * (drm_gem.c:1514-1520). An object passed over has no mapping left, since
- * each held a reference, and its free has run or is under way: it loses at
- * once the map of a page list and, on a transport's own backing, the frames
- * the reset freed, as `vgpu_kill` takes them from a held one, with no zap.
- * Under the big lock; does not sleep.
- */
-static struct virtio_gpu_object *kill_hold(struct virtio_gpu_device *vg,
-                                           struct virtio_gpu_object *bo)
+/** Whether the device `arg` has left the table; a wait's condition. */
+static int device_left(void *arg)
 {
-    for (; bo && !drm_gem_object_get_unless_zero(&bo->shmem.base); bo = bo->next) {
-        vgpu_blob_pages_drop(vg, bo, 0);
-        if (vg->vdev->ops->backing_release && !bo->shmem.base.dma_buf) {
-            vgpu_obj_pages_free(vg, bo);
-        }
+    uint32_t flags = spin_lock_irqsave(&vgpu_table_lock);
+    int i, left = 1;
+
+    for (i = 0; i < VGPU_DEVICES; i++) {
+        left = left && vgpu_devices[i] != (struct virtio_gpu_device *)arg;
     }
-    return bo;
+    spin_unlock_irqrestore(&vgpu_table_lock, flags);
+    return left;
 }
 
-/**
- * Stop the device for good: reset it and free its queues, then answer every
- * command started and not yet answered with none, its fence failing with
- * -ENODEV, as the device-loss rule asks, and free what nobody waits on; a
- * waiter frees its own. The reset detaches every resource's backing from
- * the host and drops the pages of host-visible blobs. Frames of guest
- * memory stay the objects', for the mappings that still show them
- * (`obj_vm_page`); frames a transport gave from its own heap go back to it,
- * and such a mapping takes new pages at its next touch, except an exported
- * object's, which it keeps until it is freed, since an importer may hold
- * them. A notify made without the big lock ends first (`vgpu_notify`).
- * The walk that zaps holds each object it zaps, since a zap may sleep
- * and the object's last reference go meanwhile; the put that ends the
- * object's turn may free it. Process context.
- */
-void vgpu_kill(struct virtio_gpu_device *vg)
+/** Answer every command of the reset device `vg` started and not yet
+ * answered with none, its fence failing with -ENODEV, as the device-loss
+ * rule asks: a waiter frees its own, and the next reap the others. The
+ * device is `stopped` with that. */
+static void commands_fail(struct virtio_gpu_device *vg)
 {
+    uint32_t flags = spin_lock_irqsave(&vg->lock);
     struct virtio_gpu_cmd *cmd;
-    struct virtio_gpu_object *bo, *next;
-    struct vgpu_context *ctx;
-    uint32_t flags;
 
-    if (vg->dead) {
-        return;
-    }
-    flags = spin_lock_irqsave(&vg->lock);
-    vg->dead = 1;
-    spin_unlock_irqrestore(&vg->lock, flags);
-    /* A notify without the big lock reads its queue until it takes the lock
-     * back, which this lets it do. */
-    while (vg->kicking) {
-        flags = kirq_save();
-        bkl_yield();
-        kirq_restore(flags);
-    }
-    vg->vdev->config_changed = NULL;
-    vg->vdev->removed = NULL;
-    virtio_teardown(vg->vdev);
-    flags = spin_lock_irqsave(&vg->lock);
     vg->pending[0] = vg->pending[1] = NULL;
     vg->pending_tail[0] = vg->pending_tail[1] = NULL;
+    vg->unkicked[0] = vg->unkicked[1] = 0;
     while (vg->fences) {
         fence_unlist(vg, vg->fences);
     }
     for (cmd = vg->live; cmd; cmd = cmd->live_next) {
-        if (cmd->queued && !cmd->done) {
-            cmd->done = 1;
-            cmd->resp_type = 0;
-            if (!cmd->waited) {
-                done_add(vg, cmd);
-            }
+        if (!cmd->queued || cmd->done) {
+            continue;
         }
-    }
-    spin_unlock_irqrestore(&vg->lock, flags);
-    /* The big kernel lock keeps every waiter and the reaper off until the
-     * walk ends, so no command leaves the list under it. */
-    for (cmd = vg->live; cmd; cmd = cmd->live_next) {
-        if (cmd->queued && cmd->fence && !dma_fence_is_signaled(cmd->fence)) {
+        if (cmd->fence && !dma_fence_is_signaled(cmd->fence)) {
             dma_fence_set_error(cmd->fence, -ENODEV);
             dma_fence_signal(cmd->fence);
         }
+        cmd->resp_type = 0;
+        cmd->done = 1;
+        if (!cmd->waited) {
+            done_add(vg, cmd);
+        }
     }
+    vg->stopped = 1;
+    spin_unlock_irqrestore(&vg->lock, flags);
+}
+
+/*
+ * No use of the queues begins once `dead` is set under the lock, and those
+ * under way end by themselves, since none sleeps (`vgpu_enter`), so the
+ * queues are freed under nobody. The reset detaches every resource's backing
+ * from the host; what the objects still hold goes with each object's last
+ * reference, or in the unplug (`vgpu_strip`).
+ */
+void vgpu_stop(struct virtio_gpu_device *vg)
+{
+    uint32_t flags = spin_lock_irqsave(&vg->lock);
+    int again = vg->dead;
+
+    vg->dead = 1;
+    spin_unlock_irqrestore(&vg->lock, flags);
+    if (again) {
+        dead_wait(vg, device_stopped);
+        return;
+    }
+    wake_all();
+    dead_wait(vg, device_unused);
+    vg->vdev->config_changed = NULL;
+    bkl_enter();
+    virtio_teardown(vg->vdev);
+    bkl_exit();
+    commands_fail(vg);
+    wake_all();
+}
+
+void vgpu_lost_unplug(struct virtio_gpu_device *vg)
+{
+    uint32_t flags = spin_lock_irqsave(&vg->lock);
+    int up = vg->up;
+
+    spin_unlock_irqrestore(&vg->lock, flags);
+    if (up) {
+        drm_dev_unplug(&vg->drm);
+    }
+}
+
+/** The work of a device found lost: unplug it. */
+static void lost_run(struct drm_work *work)
+{
+    vgpu_lost_unplug(
+        (struct virtio_gpu_device *)(void *)((char *)work -
+                                             offsetof(struct virtio_gpu_device, lost)));
+}
+
+void vgpu_lose(struct virtio_gpu_device *vg)
+{
+    vgpu_stop(vg);
+    drm_dev_work_later(&vg->drm, &vg->lost);
+}
+
+/**
+ * Take from `bo`, held, what a stopped device's transport gave it: the ask
+ * of a deferred backing, the map of a page list, and the frames of the
+ * transport's own heap. Its mappings lose those pages, and take new ones at
+ * their next touch. An exported object keeps its frames, which an importer
+ * may hold in its own translations, as i915 does in its GTT, until it is
+ * freed, as Linux's page references keep them; an importer asks for the
+ * first page only once the object says it is exported, so it finds the old
+ * frames or the new ones. Frames of guest memory stay the object's, for the
+ * mappings that still show them (`obj_vm_page`). May sleep.
+ */
+static void object_strip(struct virtio_gpu_device *vg, struct virtio_gpu_object *bo)
+{
+    struct shmem old;
+    int taken;
+
+    backing_forget(vg, bo);
+    vgpu_blob_pages_drop(vg, bo, 1);
+    if (!vg->vdev->ops->backing_release || bo->shmem.base.import) {
+        return;
+    }
+    k_memset(&old, 0, sizeof(old));
+    shmem_init(&old);
+    mutex_lock(&bo->pages_lock);
+    taken = !bo->shmem.base.dma_buf;
+    if (taken) {
+        shmem_move(&old, &bo->shmem.pages);
+    }
+    mutex_unlock(&bo->pages_lock);
+    if (taken) {
+        drm_gem_object_zap(&bo->shmem.base);
+        virtio_backing_release(vg->vdev, &old);
+        shmem_free(&old);
+    }
+}
+
+/**
+ * Give back what the stopped device `vg` still holds: the commands and the
+ * objects that waited for its answers, every attachment, and what its
+ * transport gave each object left (`object_strip`). An object whose last
+ * reference has gone, which the walk passes over, as Linux's
+ * drm_gem_lru_scan does (drm_gem.c:1514-1520), is freed by the thread that
+ * put it. Process context, may sleep.
+ */
+static void vgpu_strip(struct virtio_gpu_device *vg)
+{
+    struct drm_gem_object *obj;
+
     vgpu_reap(vg);
     vgpu_frees_run(vg, VGPU_NEVER, 0);
-    for (bo = vg->resources; bo; bo = bo->next) {
-        vgpu_resource_forget(vg, bo);
-        bo->res_id = 0;
-    }
-    for (ctx = vg->contexts; ctx; ctx = ctx->next) {
-        ctx->created = 0;
-        ctx->id = 0;
-    }
-    for (bo = kill_hold(vg, vg->resources); bo; bo = next) {
-        vgpu_blob_pages_drop(vg, bo, 1);
-        /* A transport's own backing is its heap's, which the reset frees;
-         * its mappings go first, those that faulted in since the unplug's
-         * zap or, for a device that has gone, all of them. An
-         * exported object keeps its frames, which an importer may hold in
-         * its own translations, as i915 does in its GTT, until it is
-         * freed, as Linux's page references keep them. */
-        if (vg->vdev->ops->backing_release && !bo->shmem.base.dma_buf) {
-            drm_gem_object_zap(&bo->shmem.base);
-            vgpu_obj_pages_free(vg, bo);
+    vgpu_attachments_forget(vg);
+    for (obj = drm_gem_object_next(&vg->drm, NULL); obj; obj = drm_gem_object_next(&vg->drm, obj)) {
+        if (vgpu_bo(obj)) {
+            object_strip(vg, vgpu_bo(obj));
         }
-        /* `bo`, held, is still on the list: only its release takes it off. */
-        next = kill_hold(vg, bo->next);
-        drm_gem_object_put(&bo->shmem.base);
     }
-    k_memset(vg->res_ids, 0, VIRTIO_GPU_MAX_RESOURCES / 8);
 }
 
 /** The core's unplug, after the nodes have gone, Linux's virtio_gpu_remove:
  * the display is turned off, which lets go of the framebuffers it shows,
- * the device stopped (`vgpu_kill`), and the virtio device shown unbound,
- * as Linux's device_release_driver ends. The record stays until the last
- * reference. */
+ * the device stopped (`vgpu_stop`) and stripped, and the virtio device shown
+ * unbound, as Linux's device_release_driver ends, under the big lock, which
+ * the tables of debugfs and /sys still need. It leaves the driver's table
+ * last, so that a transport whose device goes meanwhile waits for all of
+ * this (`vgpu_removed`). The record stays until the last reference. */
 static void vgpu_unplug(struct drm_device *dev)
 {
     struct virtio_gpu_device *vg = to_vg(dev);
 
+    bkl_enter();
     vgpu_reset_remove(vg);
-    devices_remove(vg);
+    bkl_exit();
     (void)drm_atomic_helper_shutdown(dev);
-    vgpu_kill(vg);
+    vgpu_stop(vg);
+    vgpu_strip(vg);
+    bkl_enter();
     virtio_driver_unbind(vg->vdev);
+    bkl_exit();
+    devices_remove(vg);
 }
 
 /** The core's release, after the last reference: free the display, the
@@ -3761,22 +4113,38 @@ static void vgpu_release(struct drm_device *dev)
 /**
  * The transport's word that the device has gone for good, as when the VM
  * that serves a shared-memory transport dies: the device is stopped and
- * every pending fence fails (`vgpu_kill`), and then it is unplugged as a
- * reset through debugfs unplugs it. The fences fail first because a commit
+ * every pending fence fails (`vgpu_stop`), and then it is unplugged as a
+ * reset through debugfs unplugs it, or by the end of its bind while that
+ * runs. The fences fail first because a commit
  * waiting on one holds the commit lock, which the unplug and the display's
  * shutdown in `vgpu_unplug` take, and a device that has gone never answers:
  * the transport's thread would wait under that lock for ever, a client's
- * close for the lock, and the detach for the thread. Process context.
+ * close for the lock, and the detach for the thread. It returns once the
+ * unplug is done, whoever makes it, as the transport frees what it uses
+ * after that. Process context.
  */
 static void vgpu_removed(struct virtio_dev *vdev)
 {
-    struct virtio_gpu_device *vg = (struct virtio_gpu_device *)vdev->priv;
+    struct virtio_gpu_device *vg = NULL;
+    int i;
 
-    if (vg && !vg->drm.unplugged) {
-        klog(KLOG_WARN, "virtio_gpu", "%s: the device has gone", vdev->name);
-        vgpu_kill(vg);
-        drm_dev_unplug(&vg->drm);
+    for (i = 0; i < VGPU_DEVICES && !vg; i++) {
+        vg = device_hold(i);
+        if (vg && vg->vdev != vdev) {
+            drm_dev_put(&vg->drm);
+            vg = NULL;
+        }
     }
+    if (!vg) {
+        return;
+    }
+    if (!vg->drm.unplugged) {
+        klog(KLOG_WARN, "virtio_gpu", "%s: the device has gone", vdev->name);
+    }
+    vgpu_stop(vg);
+    vgpu_lost_unplug(vg);
+    dead_wait(vg, device_left);
+    drm_dev_put(&vg->drm);
 }
 
 /* What the driver says of itself: Linux's virtio_gpu, with its dumb buffers,
@@ -3815,18 +4183,23 @@ static void remove_firmware(const pci_device_t *pci)
     }
 }
 
-/** Add `vg` to the worker's table: 0, or -ENOSPC when it is full. */
+/** Add `vg` to the table, where its transport may tell it of a loss from
+ * now on (`vgpu_removed`): 0, or -ENOSPC when it is full. */
 static int32_t devices_add(struct virtio_gpu_device *vg)
 {
+    uint32_t flags = spin_lock_irqsave(&vgpu_table_lock);
+    int32_t rc = -ENOSPC;
     int i;
 
-    for (i = 0; i < VGPU_DEVICES; i++) {
+    for (i = 0; i < VGPU_DEVICES && rc != 0; i++) {
         if (!vgpu_devices[i]) {
             vgpu_devices[i] = vg;
-            return 0;
+            vg->vdev->removed = vgpu_removed;
+            rc = 0;
         }
     }
-    return -ENOSPC;
+    spin_unlock_irqrestore(&vgpu_table_lock, flags);
+    return rc;
 }
 
 /**
@@ -3855,7 +4228,10 @@ static int32_t vgpu_queues_init(struct virtio_gpu_device *vg)
     klog(KLOG_INFO, "virtio_gpu", "features: %ccontext_init", vg->has_context_init ? '+' : '-');
     vg->vdev->priv = vg;
     vg->vdev->config_changed = vgpu_config_changed;
-    vg->vdev->removed = vgpu_removed;
+    rc = devices_add(vg);
+    if (rc != 0) {
+        return rc;
+    }
     if (vg->pci) {
         vg->vdev->indirect_len = VIRTQ_INDIRECT_MAX;
     }
@@ -3905,28 +4281,65 @@ static int32_t vgpu_config_init(struct virtio_gpu_device *vg)
  * Make the device's nodes and register it below its virtio device, which is
  * shown bound to virtio_gpu first, as Linux's driver core binds a device
  * before the driver's probe runs. 0, or -errno with the nodes removed and
- * the binding taken away.
+ * the binding taken away. The tables of /sys are the big lock's, which is
+ * taken for the binding alone.
  */
 static int32_t vgpu_register(struct virtio_gpu_device *vg)
 {
-    int32_t rc = devices_add(vg);
+    int32_t rc;
 
-    if (rc != 0) {
-        return rc;
-    }
+    bkl_enter();
     rc = virtio_driver_bind(vg->vdev, "virtio_gpu");
+    bkl_exit();
     if (rc == 0) {
         vg->drm.pci = vg->pci;
         vg->drm.sysfs_parent = virtio_bus_dir(vg->vdev);
         rc = drm_dev_register(&vg->drm);
         if (rc != 0) {
+            bkl_enter();
             virtio_driver_unbind(vg->vdev);
+            bkl_exit();
         }
     }
-    if (rc != 0) {
-        devices_remove(vg);
-    }
     return rc;
+}
+
+/** End the bind of `vg`, registered: a loss may unplug it from now on, and
+ * the worker serves it. 0, or -ENODEV for one lost meanwhile, unplugged
+ * here. */
+static int32_t vgpu_up(struct virtio_gpu_device *vg)
+{
+    uint32_t flags;
+    int dead;
+
+    /* A loss that comes once `up` is set may drop the bind's reference. */
+    drm_dev_get(&vg->drm);
+    flags = spin_lock_irqsave(&vg->lock);
+    vg->up = 1;
+    dead = vg->dead;
+    spin_unlock_irqrestore(&vg->lock, flags);
+    if (dead) {
+        drm_dev_unplug(&vg->drm);
+    } else {
+        bkl_enter();
+        virtio_driver_bound(vg->vdev);
+        bkl_exit();
+        wake_all();
+    }
+    drm_dev_put(&vg->drm);
+    return dead ? -ENODEV : 0;
+}
+
+/** Set up `vgpu_wake` at the first bind that comes this far. */
+static void vgpu_wake_init(void)
+{
+    uint32_t flags = spin_lock_irqsave(&vgpu_table_lock);
+
+    if (!vgpu_wake_ready) {
+        wait_queue_init(&vgpu_wake);
+        vgpu_wake_ready = 1;
+    }
+    spin_unlock_irqrestore(&vgpu_table_lock, flags);
 }
 
 /**
@@ -3988,6 +4401,14 @@ int32_t virtio_gpu_bind(struct virtio_dev *vdev)
     drm_dev_init(&vg->drm, &vgpu_driver);
     spin_lock_init(&vg->lock, "virtio_gpu");
     mutex_init(&vg->join_lock, "virtio_gpu_join");
+    mutex_init(&vg->attach_lock, "virtio_gpu_attach");
+    mutex_init(&vg->emit_lock, "virtio_gpu_emit");
+    mutex_init(&vg->host_visible_lock, "virtio_gpu_host_visible");
+    mutex_init(&vg->display_lock, "virtio_gpu_display");
+#ifdef RACH2_VGPU_PROFILE
+    mutex_init(&vg->events_lock, "virtio_gpu_events");
+#endif
+    vg->lost.fn = lost_run;
     vg->vdev = vdev;
     vg->pci = pci;
     vg->vga = pci && pci->class_code == PCI_CLASS_DISPLAY && pci->subclass == PCI_SUBCLASS_VGA;
@@ -4041,10 +4462,7 @@ int32_t virtio_gpu_bind(struct virtio_dev *vdev)
     }
     vgpu_read_displays(vg);
     vgpu_reap(vg);
-    if (!vgpu_wake_ready) {
-        wait_queue_init(&vgpu_wake);
-        vgpu_wake_ready = 1;
-    }
+    vgpu_wake_init();
     rc = vgpu_register(vg);
     if (rc != 0) {
         goto fail;
@@ -4057,16 +4475,12 @@ int32_t virtio_gpu_bind(struct virtio_dev *vdev)
         drm_dev_unplug(&vg->drm);
         return rc;
     }
-    virtio_driver_bound(vdev);
-    return 0;
+    return vgpu_up(vg);
 fail:
-    vgpu_kill(vg);
-    drm_mode_config_cleanup(&vg->drm);
-    kfree(vg->outputs);
-    kfree(vg->res_ids);
-    kfree(vg->capsets);
-    kfree(vg);
-    virtio_put(vdev);
+    vgpu_stop(vg);
+    vgpu_strip(vg);
+    devices_remove(vg);
+    drm_dev_put(&vg->drm);
     return rc;
 }
 

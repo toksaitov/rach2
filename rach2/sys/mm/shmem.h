@@ -304,6 +304,12 @@ int shmem_punch(struct shmem *sh, uint64_t off, uint64_t len);
  * waits for a swapoff that reads it. */
 void shmem_free(struct shmem *sh);
 
+/** Move the pages of `from`, a driver's object's table, neither `swap` nor
+ * charged, to `to`, a new one that nothing else reaches; `from` keeps its
+ * size, with a hole for every page. The caller keeps the pages from those who
+ * take a frame without a reference. Any context. */
+void shmem_move(struct shmem *to, struct shmem *from);
+
 /**
  * Free as `shmem_free` does, giving way to the tick's switch, and to the big
  * lock's waiters for a caller that has it, after each leaf of SHMEM_LEAF pages
