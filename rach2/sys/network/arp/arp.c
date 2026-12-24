@@ -349,11 +349,17 @@ int arp_snapshot(struct arp_row *out, int max)
     flags = net_lock();
     for (i = 0; i < ARP_CACHE_SIZE && n < max; i++) {
         if (arp_cache[i].valid) {
+            const struct netdev *nd = arp_cache[i].nd;
             int b;
 
             out[n].ip = arp_cache[i].ip;
             out[n].permanent = arp_cache[i].permanent;
-            out[n].iface = arp_cache[i].nd ? arp_cache[i].nd->name : "";
+            out[n].ifindex = nd ? nd->index : 0;
+            out[n].ns = nd ? nd->ns : 0;
+            out[n].iface[0] = '\0';
+            if (nd) {
+                k_memcpy(out[n].iface, nd->name, NETDEV_NAME_SIZE);
+            }
             for (b = 0; b < 6; b++) {
                 out[n].mac[b] = arp_cache[i].mac[b];
             }

@@ -122,8 +122,8 @@ struct netdev_counters {
  *
  * `counters` fills `*out` with what the card counts and returns 1, or
  * returns 0 when the card did not answer. A driver whose card keeps no
- * such counts leaves it NULL. The caller holds the interface (`netdev_hold`),
- * is in process context outside every bracket, and may be one of several.
+ * such counts leaves it NULL. `netdev_counters` calls it, for one reader at a
+ * time.
  *
  * `set_up` is told that the interface is being brought up (`up` nonzero) or
  * down, before `nd->up` changes, in process context with the configuration's
@@ -659,6 +659,12 @@ struct netdev *netdev_loopback(void);
  * zeroed records at `cpus`, which last as long as it does. */
 void netdev_loopback_init(struct netdev *nd, int index, union netdev_lo_cpu *cpus);
 
+/** Fill `*out` with what `nd`'s card counts, zeros where it counts nothing or
+ * does not answer: the driver's `counters`, asked for one reader at a time,
+ * since a card may have one place to write them. Process context outside every
+ * bracket; the caller holds the interface (`netdev_hold`). May sleep. */
+void netdev_counters(const struct netdev *nd, struct netdev_counters *out);
+
 /** The counts of `nd` at one moment, `lo`'s added up over the processors.
  * Takes `net_lock`. */
 void netdev_stats_read(const struct netdev *nd, struct netdev_stats *out);
@@ -1173,8 +1179,10 @@ void netdev_hold(struct netdev *nd);
  * touched after it. Any context that may wake a thread. */
 void netdev_put(struct netdev *nd);
 
-/** The caller's interface `n`, as `netdev_seen_at` gives it, held, or NULL. */
-struct netdev *netdev_seen_get(int n);
+/** Hold every interface the caller sees, at one moment, and put them in `all`
+ * in the order `netdev_seen_at` lists them: their number. The caller gives each
+ * back (`netdev_put`). */
+int netdev_seen_hold(struct netdev *all[NETDEV_SLOTS]);
 
 /** The caller's interface of index `index`, as `netdev_seen_by_index` gives
  * it, held, or NULL. */

@@ -810,7 +810,8 @@ static int file_rw_unlocked(const fd_entry_t *e);
  * big lock: an object `file_rw_unlocked` admits and a socket of the network
  * (`fd_net_unlocked`), a file or directory `file_vfs_unlocked` admits and an
  * object whose table sets FILE_OPS_READS_UNLOCKED for a read, and a file
- * `file_vfs_writes_unlocked` admits for a write.
+ * `file_vfs_writes_unlocked` admits and an object whose table sets
+ * FILE_OPS_WRITES_UNLOCKED for a write.
  */
 static uint32_t fd_mode_of(fd_entry_t *e)
 {
@@ -835,7 +836,8 @@ static uint32_t fd_mode_of(fd_entry_t *e)
     if (unlocked || file_vfs_unlocked(e) || (e->ops && (e->ops->flags & FILE_OPS_READS_UNLOCKED))) {
         mode |= FD_MODE_READ_FREE;
     }
-    if (unlocked || file_vfs_writes_unlocked(e)) {
+    if (unlocked || file_vfs_writes_unlocked(e) ||
+        (e->ops && (e->ops->flags & FILE_OPS_WRITES_UNLOCKED))) {
         mode |= FD_MODE_WRITE_FREE;
     }
     return mode;
@@ -3453,11 +3455,10 @@ static int resolve_attrs(struct unlocked_path *up, int flags, struct vfs_ref *ou
  * Whether the attributes of the synthetic node `vp`, the access to it and its
  * target are read under the big lock, a final link followed when `follow`:
  * those of a device of /dev that comes and goes (`devfs_name_fixed`), of a
- * pseudo-terminal, of a disk or an interface in /sys, of a vector's
- * or a sound card's file and of an interface's settings, whose tables that lock
- * guards, and of the object a descriptor's or a namespace's link is followed
- * to. The others are constants, or are read from a process or a table under its
- * own locks.
+ * pseudo-terminal, of a disk in /sys and of a vector's or a sound card's file,
+ * whose tables that lock guards, and of the object a descriptor's or a
+ * namespace's link is followed to. The others are constants, or are read from a
+ * process or a table under its own locks.
  */
 static int synth_attrs_big(const struct vpath *vp, int follow)
 {
@@ -3477,8 +3478,6 @@ static int synth_attrs_big(const struct vpath *vp, int follow)
     case VNODE_SYS_LINK:
     case VNODE_SYS_FILE:
         return SYSFS_IS_LOCKED(vp->sysent);
-    case VNODE_PROC_SYS_FILE:
-        return synth_sys_of_interfaces(vp->sysent);
     case VNODE_PROC_FD_LINK:
     case VNODE_PROC_NS_LINK:
         return follow;
@@ -25264,18 +25263,19 @@ static void synth_name_put(char *name, const char *what)
 static int synth_sys_net_dirent(int node, int key, int n, char *name, uint64_t *ino, uint8_t *dtype)
 {
     const char *attr;
-    int i;
+    int i, phy;
 
     if (node == SYSFS_CLASS_NET) {
-        struct netdev *nd = n < netdev_seen_count() ? netdev_seen_at(n) : NULL;
+        uint32_t flags = net_enter();
+        const struct netdev *nd = netdev_seen_at(n);
 
-        if (!nd) {
-            return 0;
+        if (nd) {
+            k_memcpy(name, nd->name, NETDEV_NAME_SIZE);
+            *ino = sysfs_ino(SYSFS_NET_IF, nd->index, 0);
+            *dtype = DT_DIR;
         }
-        sysfs_net_name(nd->index, name, 32);
-        *ino = sysfs_ino(SYSFS_NET_IF, nd->index, 0);
-        *dtype = DT_DIR;
-        return 1;
+        net_unlock(flags);
+        return nd != NULL;
     }
     for (i = 0; (attr = sysfs_attr(node, i)) != NULL; i++) {
         if (i == n) {
@@ -25292,8 +25292,7 @@ static int synth_sys_net_dirent(int node, int key, int n, char *name, uint64_t *
         *dtype = DT_DIR;
         return 1;
     }
-    if (node == SYSFS_NET_IF && sysfs_net_wiphy(key) >= 0) {
-        int phy = sysfs_net_wiphy(key);
+    if (node == SYSFS_NET_IF && (phy = sysfs_net_wiphy(key)) >= 0) {
         if (n == i + 1 || n == i + 2) {
             k_strncpy(name, n == i + 1 ? "device" : "phy80211", 31);
             *ino = sysfs_ino(n == i + 1 ? SYSFS_WLAN_DEVICE : SYSFS_WLAN_PHY, phy, 0);
@@ -26129,11 +26128,17 @@ static int synth_dirent_at(const struct synth_dir *sd, const struct vfs_mount *d
         return synth_sys_dirent(sd->pid, sd->tid, n, name, ino, dtype);
     }
     if (kind == VNODE_PROC_SYS_DIR) {
-        int i = synth_sys_nth(sd->pid, n);
+        char room[NETDEV_NAME_SIZE];
+        const char *entry;
+        int i;
 
-        return i < 0 ? 0
-                     : synth_entry(synth_sys_name(i), procfs_ino_sys(i),
-                                   synth_sys_text(i) ? DT_REG : DT_DIR, name, ino, dtype);
+        do { /* an interface that goes before it is named is not the `n`th */
+            i = synth_sys_nth(sd->pid, n);
+            entry = i < 0 ? NULL : synth_sys_name(i, room);
+        } while (entry && entry[0] == '\0');
+        return !entry ? 0
+                      : synth_entry(entry, procfs_ino_sys(i), synth_sys_text(i) ? DT_REG : DT_DIR,
+                                    name, ino, dtype);
     }
     if (kind == VNODE_PROC_SYSVIPC_DIR) {
         return synth_sysvipc_dirent(n, name, ino, dtype);
@@ -26287,10 +26292,10 @@ static const struct vfs_mount *synth_dev_mount(const struct synth_dir *sd,
 
 /**
  * Whether the directory `sd` is listed under the big lock: one of /dev, whose
- * tables that lock guards, as it does those of the vectors, the sound cards,
- * the interfaces and the disks. The others list constants, or a table under a
- * lock of its own: the processes, a process's threads and descriptors, the
- * functions of the PCI bus and what drivers put in /sys.
+ * tables that lock guards, as it does those of the vectors, the sound cards and
+ * the disks. The others list constants, or a table under a lock of its own: the
+ * processes, a process's threads and descriptors, the interfaces, the functions
+ * of the PCI bus and what drivers put in /sys.
  */
 static int synth_list_big(const struct synth_dir *sd)
 {
@@ -26302,8 +26307,6 @@ static int synth_list_big(const struct synth_dir *sd)
     case VNODE_PROC_IRQ_DIR:
     case VNODE_PROC_ASOUND_DIR:
         return 1;
-    case VNODE_PROC_SYS_DIR:
-        return synth_sys_of_interfaces(sd->pid);
     case VNODE_SYS_DIR:
         return SYSFS_IS_LOCKED(sd->pid);
     default:
