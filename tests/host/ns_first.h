@@ -16,6 +16,7 @@ struct pidns init_pidns;
 struct mntns init_mntns;
 struct netns init_netns;
 struct utsns init_utsns;
+struct spinlock uts_lock;
 struct ipcns init_ipcns;
 
 /** The first user namespace, whatever `p`. */

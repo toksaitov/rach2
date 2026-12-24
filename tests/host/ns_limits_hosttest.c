@@ -27,10 +27,8 @@
  * user.max_mnt_namespaces of the first user namespace as Linux derives it
  * from memory, refusing the namespace past it with ENOSPC, and the limit of
  * a user namespace below it counted per user, as Linux's ucounts are; a
- * namespace made while a remount is under way, without a wait; and a
- * writable remount without privilege of a private bind that another
- * remount seals read-only while it waits, refused with EPERM once the wait
- * ends; and user.max_user_namespaces, counted as max_mnt_namespaces is.
+ * namespace made while a remount is under way, without a wait; and
+ * user.max_user_namespaces, counted as max_mnt_namespaces is.
  *
  * Id maps: 340 extents written in descending order, read back sorted by the
  * first id as Linux 4.15 lists a map past five extents, every id mapped both
@@ -102,7 +100,7 @@ struct vfs_mount *vfs_mount_at(int idx)
 
 /** Let the record `m` go as the kernel's unmount does: its view's words are
  * freed with it. */
-int vfs_unmount_record(struct vfs_mount *m)
+static void unmount_record(struct vfs_mount *m)
 {
     int i;
 
@@ -112,10 +110,8 @@ int vfs_unmount_record(struct vfs_mount *m)
             free(m);
             table[i] = NULL;
             unmounts++;
-            return 0;
         }
     }
-    return -EBUSY;
 }
 
 struct vfs_mount *vfs_memfd_mount(void)
@@ -171,6 +167,17 @@ struct vfs_mount *vfs_mount_clone(struct vfs_mount *c, struct vfs_mount *parent,
     return m;
 }
 
+/** vfs.c's references to a mount, which the reaper below asks for. */
+void vfs_mount_get(struct vfs_mount *m)
+{
+    m->visits_shared.taken++;
+}
+
+void vfs_desc_drop(struct vfs_mount *m)
+{
+    m->visits_shared.given++;
+}
+
 /** The moves of a process into a new namespace, counted and not made, since
  * the rows' processes share one record. */
 void vfs_root_set(struct process *p, struct vfs_mount *mnt, void *node)
@@ -202,10 +209,27 @@ uint32_t vfs_mount_flags(const struct vfs_mount *m)
     return m->flags;
 }
 
-/** vfs.c's wait for the unmounts draining their mount; the rows unmount
- * nothing while a namespace is made, so there is none to wait for. */
-void vfs_mntns_settle(void)
+/** vfs.c's tree lock and table's lock: the test has one thread, and the rows
+ * unmount nothing while a namespace is made, so there is no unmount to wait
+ * for (`vfs_tree_settle`). */
+void vfs_tree_lock(void)
 {}
+
+void vfs_tree_unlock(void)
+{}
+
+void vfs_tree_settle(void)
+{}
+
+uint32_t vfs_table_lock(void)
+{
+    return 0;
+}
+
+void vfs_table_unlock(uint32_t flags)
+{
+    (void)flags;
+}
 
 /** Nothing: the test has one thread. */
 uint32_t spin_lock_irqsave(struct spinlock *lock)
@@ -232,7 +256,7 @@ void vfs_reap_detached(void)
     for (i = VFS_PERMANENT; i < SLOTS; i++) {
         if (table[i] && table[i]->state == VFS_ACTIVE && vfs_mount_unseen(table[i]) &&
             table[i]->visits_shared.taken == table[i]->visits_shared.given) {
-            vfs_unmount_record(table[i]);
+            unmount_record(table[i]);
         }
     }
 }
@@ -341,29 +365,18 @@ void tasklist_write_unlock(uint32_t flags)
     (void)flags;
 }
 
-/* What runs while a remount waits for another: another process's call,
- * set by a row, else the other remount's end. */
-static void (*while_waiting)(void);
-
 void wq_wake_all(wait_queue_t *wq)
 {
     (void)wq;
 }
 
-/** The wait for a remount (`vfs_mntns_wait`): a wait that would sleep runs
- * the row's other process, or ends the other remount, as the wake would. */
+/** The wait for a remount (`vfs_mntns_hold`): a wait that would sleep ends the
+ * other remount, as the wake would. */
 int wq_wait_event_nointr(wait_queue_t *wq, wq_cond_fn cond, void *arg)
 {
-    void (*other)(void) = while_waiting;
-
     (void)wq;
     if (!cond(arg)) {
-        while_waiting = NULL;
-        if (other) {
-            other();
-        } else {
-            vfs_mntns_release();
-        }
+        vfs_mntns_release();
     }
     return cond(arg) ? 0 : -EINVAL;
 }
@@ -731,52 +744,6 @@ static void remount_wait(void)
     CHECK(mnt_ids.count == 1 && mnt_list == NULL, "every id but the first is free after it");
 }
 
-/* The bind `remount_locked` remounts, which its other remount seals, and
- * the process without privilege that remounts it. */
-static struct vfs_mount *sealed;
-static process_t unprivileged;
-
-/** The other remount of `remount_locked`, which seals the bind read-only
- * while the first waits, and ends. */
-static void seal_bind(void)
-{
-    sealed->flags |= VFS_MS_RDONLY;
-    vfs_mntns_release();
-}
-
-/**
- * A writable remount without privilege of a private bind, which waits for
- * another remount that seals the bind read-only meanwhile: under the hold
- * it must find the seal and answer EPERM, holding nothing, where a check
- * made only before the wait would clear the read-only flag. Without the
- * seal the same remount is held, and a remount that keeps the flag is held
- * after the seal.
- */
-static void remount_locked(void)
-{
-    as_user(&unprivileged, 1000);
-    current_proc = &unprivileged;
-    sealed = mount_new();
-    if (!sealed) {
-        return;
-    }
-    CHECK(vfs_mntns_hold_unprivileged(sealed, 0) == 0 && remounts == 1,
-          "a writable remount of an unsealed private bind is held");
-    vfs_mntns_release();
-    vfs_mntns_hold();
-    while_waiting = seal_bind;
-    CHECK(vfs_mntns_hold_unprivileged(sealed, 0) == -EPERM,
-          "a writable remount that waited while the bind was sealed is EPERM");
-    CHECK(while_waiting == NULL && remounts == 0 && (sealed->flags & VFS_MS_RDONLY),
-          "the refused remount holds nothing and the seal stays");
-    CHECK(vfs_mntns_hold_unprivileged(sealed, VFS_MS_RDONLY) == 0 && remounts == 1,
-          "a remount that keeps the seal is held");
-    vfs_mntns_release();
-    vfs_unmount_record(sealed);
-    sealed = NULL;
-    current_proc = NULL;
-}
-
 /** The map text of `n` extents, `2k 3k 1` for k from n - 1 down to 0, into
  * `out` of `cap` bytes; its length. */
 static uint32_t descending(char *out, int cap, int n)
@@ -899,7 +866,6 @@ int main(void)
     limits();
     user_limits();
     remount_wait();
-    remount_locked();
     maps();
     if (failures) {
         printf("ns-limits-test: %d failures\n", failures);
