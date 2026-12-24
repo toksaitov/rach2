@@ -4132,12 +4132,13 @@ static void syscall_holds_release(const process_t *p)
 }
 
 /** End what the call of thread `p`, the current one, kept for its length:
- * the descriptors it held (`syscall_holds_release`), its walks' keeps and the
- * detached mounts it left to reap. */
+ * the descriptors it held (`syscall_holds_release`), its walks' keeps, the
+ * detached mounts it left to reap and the changes of names its walks kept
+ * back. */
 static void syscall_call_end(process_t *p)
 {
     syscall_holds_release(p);
-    if (p->walk_keeps || p->mounts_due) {
+    if (p->walk_keeps || p->mounts_due || p->walk_crowd) {
         vfs_walk_keeps_end();
     }
 }

@@ -1618,10 +1618,8 @@ int dcache_seen(struct walk_seen *s, const struct vfs_mount *on, const void *dir
 }
 
 /** No walk loses to a change. */
-int vfs_seq_crowded(void)
-{
-    return 0;
-}
+void vfs_seq_give_way(void)
+{}
 
 /** Make `st` the stamp of a walk at `seq`, checked when `on`. */
 void vfs_stamp_init(struct vfs_stamp *st, uint64_t seq, int on)

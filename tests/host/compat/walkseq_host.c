@@ -216,11 +216,9 @@ void vfs_seq_lost(uint32_t times)
     (void)times;
 }
 
-/** Whether the changes of names take the big lock for a walk that lost: no. */
-int vfs_seq_crowded(void)
-{
-    return 0;
-}
+/** No walk that lost keeps the changes of names back. */
+void vfs_seq_give_way(void)
+{}
 
 /* The last walk's stamp, the single thread's. */
 static struct vfs_stamp stamp_last;
