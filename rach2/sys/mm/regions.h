@@ -15,11 +15,9 @@
  * lock_mm_and_find_vma or lock_vma_under_rcu (mm/memory.c:6197,6259), so
  * none of them sees a change half made.
  *
- * The big lock is not held across the change. It is taken only around the steps
- * that reach what has no lock of its own (Locking in sys/proc/Readme.md): the
- * change notice's calls, when a driver's range meets the change (`mmn_notify`);
- * the release of the files whose last region went (`mm_reap`); and the caches'
- * balance (`regions_balance`).
+ * Two steps come after the change, with the lock let go, since either may
+ * sleep on a file: the release of the files whose last region went (`mm_reap`)
+ * and the caches' balance (`regions_balance`).
  */
 #ifndef _REGIONS_H_
 #define _REGIONS_H_

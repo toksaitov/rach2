@@ -23,7 +23,6 @@
 #include "../proc/mutex.h"
 #include "../proc/percpu.h"
 #include "../proc/process.h"
-#include "../proc/smp.h"
 
 /* Linux's O_EXCL, which an open of a node refuses with EBUSY. */
 #define DRM_O_EXCL 0200
@@ -1125,9 +1124,7 @@ static int32_t ioctl_call(struct drm_device *dev, const struct drm_ioctl_desc *r
 
 /**
  * Dispatch `cmd` for the held file, copying its argument at `arg`: 0 or a
- * negative errno. The call runs without an inherited big lock too, from its
- * argument's copy in through its copy out, restoring the caller's depth on
- * every return.
+ * negative errno.
  */
 int32_t drm_ioctl(struct drm_file *file, uint32_t cmd, uintptr_t arg)
 {
@@ -1135,10 +1132,8 @@ int32_t drm_ioctl(struct drm_file *file, uint32_t cmd, uintptr_t arg)
     const struct drm_ioctl_desc *row;
     uint32_t nr = UAPI_IOC_NR(cmd);
     uint32_t in_size, out_size, ksize;
-    uint32_t irqflags;
     char stack[DRM_IOCTL_STACK];
     char *kdata;
-    int depth;
     int32_t rc;
 
     if (dev->unplugged) {
@@ -1156,10 +1151,6 @@ int32_t drm_ioctl(struct drm_file *file, uint32_t cmd, uintptr_t arg)
     if (!row || !row->func) {
         return -EINVAL;
     }
-    /* A traced entry or another kernel caller may still hold the big lock. */
-    irqflags = kirq_save();
-    depth = bkl_drop();
-    kirq_restore(irqflags);
     in_size = out_size = UAPI_IOC_SIZE(cmd);
     if (!(UAPI_IOC_DIR(cmd) & UAPI_IOC_DIR(row->cmd) & UAPI_IOC_WRITE)) {
         in_size = 0;
@@ -1173,8 +1164,7 @@ int32_t drm_ioctl(struct drm_file *file, uint32_t cmd, uintptr_t arg)
     }
     kdata = ksize <= sizeof(stack) ? stack : (char *)kmalloc(ksize);
     if (!kdata) {
-        rc = -ENOMEM;
-        goto restore;
+        return -ENOMEM;
     }
     if (in_size && copy_from_user(kdata, (const void __user *)arg, in_size) != 0) {
         rc = -EFAULT;
@@ -1196,12 +1186,6 @@ int32_t drm_ioctl(struct drm_file *file, uint32_t cmd, uintptr_t arg)
 out:
     if (kdata != stack) {
         kfree(kdata);
-    }
-restore:
-    if (depth) {
-        irqflags = kirq_save();
-        bkl_take(depth);
-        kirq_restore(irqflags);
     }
     return rc;
 }

@@ -341,7 +341,7 @@ static int reap_over(void *arg)
  * file may then unmount its volume or run it. */
 void mm_reap(void)
 {
-    int taken, mine = current_proc && current_proc->file_put;
+    int mine = current_proc && current_proc->file_put;
     struct vm_ending e;
     struct vm_file *f;
 
@@ -352,14 +352,7 @@ void mm_reap(void)
         return;
     }
     while ((f = vm_file_dead_take(&e)) != NULL) {
-        taken = !f->ends_unlocked && !bkl_held();
-        if (taken) {
-            bkl_enter();
-        }
         f->release(f);
-        if (taken) {
-            bkl_exit();
-        }
         if (vm_ending_over(&e)) {
             wq_wake_all(&reap_wq);
         }
@@ -424,9 +417,8 @@ static void mm_end_files(struct mm *mm)
 }
 
 /**
- * End the space `mm`, whose last user has gone (`mm_put`), without the big
- * lock but for a file whose release needs it. The directory goes with
- * the regions' lock held to write, which waits for a take of reclaim
+ * End the space `mm`, whose last user has gone (`mm_put`). The directory goes
+ * with the regions' lock held to write, which waits for a take of reclaim
  * (`rmap_unmap_as`), the one that may still have found the space, by its
  * record in the reverse map; the counts of the pages are cleared after it,
  * since such a take counts its page. After that nothing reaches the tables,
@@ -439,7 +431,6 @@ static void mm_end_files(struct mm *mm)
 static void mm_end(struct mm *mm)
 {
     struct page_dir *dir = mm->dir;
-    int depth;
 
     if (_curr_dir == dir) {
         switch_page_directory(_kernel_dir);
@@ -447,7 +438,6 @@ static void mm_end(struct mm *mm)
     mmn_release(mm);
     arch_mm_release(mm);
     smp_space_release(dir);
-    depth = bkl_pause();
     mmap_write_lock(mm);
     dir_forget(mm);
     rss_clear(mm);
@@ -460,7 +450,6 @@ static void mm_end(struct mm *mm)
     mm_end_files(mm);
     mm_reap();
     mm_unhold(mm);
-    bkl_resume(depth);
 }
 
 void mm_put(struct mm *mm)
@@ -805,6 +794,7 @@ void mm_note_anon(struct mm *mm, uintptr_t start, uintptr_t end)
 {
     uintptr_t lo = start >= PAGE_SIZE ? start - PAGE_SIZE : 0;
     uintptr_t hi = end <= ~(uintptr_t)0 - PAGE_SIZE ? end + PAGE_SIZE : end;
+    uint32_t flags;
     vma_t *r;
 
     for (r = vm_lower(&mm->vm, lo); r && r->start < hi; r = vm_next(r)) {
@@ -812,7 +802,9 @@ void mm_note_anon(struct mm *mm, uintptr_t start, uintptr_t end)
             continue;
         }
         if (paging_user_private(mm->dir, r->start, r->end, r->file != NULL)) {
+            flags = mm_ptl_lock(mm);
             vm_anon_prepare(&mm->vm, r);
+            mm_ptl_unlock(mm, flags);
         } else if (!(r->prot & (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXEC)) && mmap_held(mm, 1)) {
             r->vacant = 1;
         }

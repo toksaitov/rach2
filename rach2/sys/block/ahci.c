@@ -253,12 +253,8 @@ struct ahci_disk {
      * reads, no queued request starts, and a second polled caller waits
      * for the claim to end (`ahci_claim`). */
     int polling;
-    /* The claim's holder, the processor it claimed on and the thread it
-     * runs, for a waiter that holds the big lock and cannot sleep
-     * (`bkl_lend`); and the callers that sleep for the claim to end, which
-     * its release wakes. */
-    int polling_cpu;
-    const struct process *polling_proc;
+    /* The callers that sleep for the claim to end, which its release
+     * wakes. */
     wait_queue_t claim_wq;
     struct block_request *queue_head, *queue_tail;
     /* The pages a controller without 64-bit addressing moves a buffer's
@@ -1480,24 +1476,6 @@ static int ahci_claim_sleep(struct ahci_disk *d, uint64_t *due, uint32_t *steps)
 }
 
 /**
- * One step of the wait for the claim that thread `owner` took on processor
- * `cpu`, by a caller that cannot sleep. When the caller holds the big lock
- * and an interrupt that `owner` took waits for it, the owner cannot go on
- * until the lock is free, and the caller, which cannot let the lock go,
- * would wait out its bound for nothing; it lends the lock to that processor
- * alone (`bkl_lend`), which gives it back at the interrupt's end. Then the
- * poll step.
- */
-static void ahci_claim_step(int cpu, const struct process *owner)
-{
-    uint32_t flags = kirq_save();
-
-    (void)bkl_lend(cpu, owner);
-    kirq_restore(flags);
-    ahci_poll_step();
-}
-
-/**
  * Claim `d`'s slot for polled command `command`, as libata's internal
  * command takes the port from its queue under `ap->lock` and runs with the
  * lock let go (drivers/ata/libata-core.c:1546-1597, 1663). Under the port's
@@ -1512,14 +1490,12 @@ static void ahci_claim_step(int cpu, const struct process *owner)
  * as libata bounds an internal command by one timeout (libata-core.c:1616).
  * A caller that can sleep (`ahci_can_sleep`) sleeps for another caller's
  * claim on the port's queue, which the claim's release wakes, until a
- * deadline that its retries share (`ahci_claim_sleep`), and the switch lets
- * the big lock go, as libata gives back the port's lock and the error
- * handler's mutex before its internal command waits (libata-core.c:1596,
- * 1607-1616): the holder may need the lock to go on, for an interrupt it
- * took. Any other caller spins, lending the big lock to the holder's
- * processor when it holds it (`ahci_claim_step`), a step at a time: a
- * caller with interrupts off, whose bound is five seconds, cannot spin for
- * the thirty seconds and more of a holder's with them on. Returns 0 with
+ * deadline that its retries share (`ahci_claim_sleep`), as libata gives
+ * back the port's lock and the error handler's mutex before its internal
+ * command waits (libata-core.c:1596, 1607-1616). Any other caller spins, a
+ * step at a time (`ahci_poll_step`): a caller with interrupts off, whose
+ * bound is five seconds, cannot spin for the thirty seconds and more of a
+ * holder's with them on. Returns 0 with
  * the port claimed and `*steps` what is left, or `-EIO`, logged, with
  * nothing claimed and the port untouched, since its state is the holder's.
  */
@@ -1529,8 +1505,6 @@ static int ahci_claim(struct ahci_disk *d, uint8_t command, uint32_t *steps)
     uint64_t due = 0;
 
     while (d->polling) {
-        int cpu = d->polling_cpu;
-        const struct process *owner = d->polling_proc;
         int expired;
 
         spin_unlock_irqrestore(&d->lock, flags);
@@ -1539,7 +1513,7 @@ static int ahci_claim(struct ahci_disk *d, uint8_t command, uint32_t *steps)
         } else {
             expired = --*steps == 0;
             if (!expired) {
-                ahci_claim_step(cpu, owner);
+                ahci_poll_step();
             }
         }
         if (expired) {
@@ -1551,8 +1525,6 @@ static int ahci_claim(struct ahci_disk *d, uint8_t command, uint32_t *steps)
     }
     ahci_drain(d);
     d->polling = 1;
-    d->polling_cpu = (int)arch_cpu_id();
-    d->polling_proc = current_proc;
     spin_unlock_irqrestore(&d->lock, flags);
     return 0;
 }

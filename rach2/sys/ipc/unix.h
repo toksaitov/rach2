@@ -294,12 +294,10 @@ int32_t fs_socket_bind(const char *path, uint32_t mode, struct vfs_ref *ref, uin
  */
 int32_t fs_socket_lookup(const char *path, struct vfs_ref *ref, uint64_t *id);
 
-/** Let go of the file `fs_socket_lookup` held; takes the big lock where the
- * file's type needs it. */
+/** Let go of the file `fs_socket_lookup` held. May sleep. */
 void fs_socket_release(struct vfs_ref *ref);
 
-/** Let go of the file `fs_socket_bind` held; takes the big lock where the
- * file's type needs it. */
+/** Let go of the file `fs_socket_bind` held. May sleep. */
 void fs_socket_unbind(struct vfs_ref *ref);
 
 struct netns;
