@@ -3780,11 +3780,12 @@ struct file_walk {
  * call that changes the file itself or asks for its file system's state: a last
  * symbolic link is followed with `follow`, and by a path that names a directory
  * by its end, which must reach one. `flags` is 0 or VFS_WALK_LOCK, which
- * `vfs_resolve_cached` explains. 0 with what it found in `*w`; a negative
- * errno; CALL_AGAIN when a change on its own path came meanwhile
- * (`walk_seen_raced`), for another try; or CALL_LOCKED for a path the walk does
- * not finish without the big lock, one to a KRFFS, /proc, /sys or /dev among
- * them.
+ * `vfs_resolve_cached` explains, and VFS_WALK_TABLES for a caller that takes a
+ * node of /proc, /sys or /dev. 0 with what it found in `*w`; a negative errno;
+ * CALL_AGAIN when a change on its own path came meanwhile (`walk_seen_raced`),
+ * for another try; or CALL_LOCKED for a path the walk does not finish without
+ * the big lock: one to a KRFFS, to a node of those three without that flag, or
+ * to one by a path that names a directory, whose attributes may need the lock.
  */
 static int32_t file_walk(int dirfd, const char *raw, int follow, int flags, struct file_walk *w)
 {
@@ -3800,6 +3801,10 @@ static int32_t file_walk(int dirfd, const char *raw, int follow, int flags, stru
                           NULL);
     if (rc != 0) {
         return rc != VFS_CACHED_MISS ? rc : walk_seen_raced(&w->up.seen) ? CALL_AGAIN : CALL_LOCKED;
+    }
+    if (w->dir && vfs_synth_vpath(w->ref.mnt, w->ref.node)) {
+        vfs_cached_release(&w->ref);
+        return CALL_LOCKED;
     }
     if (w->dir) {
         rc = vfs_getattr(w->ref.mnt, w->ref.node, &st);
@@ -15090,13 +15095,12 @@ long sys_lstat64(isr_params_t *params)
  * `f_files` and `f_ffree` are 0, which a reader takes as not counted, since
  * KRFFS keeps no count of inodes, and `f_namelen` is KRFFS's longest name
  * for all of them. `f_flags` is `flags`, what `statfs_flags` gives for the
- * mount the caller reached the node through, or 0 for none.
+ * mount the caller reached the node through, or 0 for none. The boot root's
+ * answer needs the big lock, under which its free nodes change.
  */
 static int32_t statfs_fill(struct user_statfs __user *out, uint32_t magic, uint32_t flags)
 {
     struct user_statfs st;
-    uint32_t total = krffs_total_bytes();
-    uint32_t free_bytes = krffs_free_bytes();
     int i;
 
     k_memset(&st, 0, sizeof(st));
@@ -15104,8 +15108,8 @@ static int32_t statfs_fill(struct user_statfs __user *out, uint32_t magic, uint3
     st.f_bsize = STATFS_BSIZE;
     st.f_frsize = STATFS_BSIZE;
     if (magic == STATFS_MAGIC_KRFFS) {
-        st.f_blocks = total / STATFS_BSIZE;
-        st.f_bfree = free_bytes / STATFS_BSIZE;
+        st.f_blocks = krffs_total_bytes() / STATFS_BSIZE;
+        st.f_bfree = krffs_free_bytes() / STATFS_BSIZE;
         st.f_bavail = st.f_bfree;
     }
     st.f_files = 0;
@@ -15270,16 +15274,27 @@ static int32_t statfs_locked(const char *path, int dir, struct user_statfs __use
 /** statfs of the path `raw`, copied once from the caller, without the big lock
  * but for the counts of a type that needs it (`statfs_of_mount`): 0 with the
  * copy made to `out`, a negative errno, or CALL_LOCKED with nothing done, for
- * `statfs_locked`. */
+ * `statfs_locked`. A node of /proc, /sys or /dev answers by what it is, which
+ * never changes; a link of a descriptor or a namespace is left to be followed
+ * under the lock, with the other nodes `synth_attrs_big` names. */
 static int32_t statfs_unlocked(const char *raw, struct user_statfs __user *out)
 {
+    const struct vpath *vp;
     struct vfs_statfs vs;
     struct file_walk w;
-    uint32_t flags;
-    int32_t rc = file_walk(AT_FDCWD, raw, 1, 0, &w);
+    uint32_t flags, magic;
+    int32_t rc = file_walk(AT_FDCWD, raw, 1, VFS_WALK_TABLES, &w);
 
     if (rc != 0) {
         return rc == CALL_AGAIN ? CALL_LOCKED : rc;
+    }
+    vp = vfs_synth_vpath(w.ref.mnt, w.ref.node);
+    if (vp) {
+        rc = synth_attrs_big(vp, 1) ? CALL_LOCKED : 0;
+        magic = statfs_magic_for(vp->kind, vp->view.pts);
+        flags = statfs_flags(w.ref.mnt);
+        vfs_cached_release(&w.ref);
+        return rc != 0 ? rc : statfs_fill(out, magic, flags);
     }
     rc = statfs_of_mount(w.ref.mnt, &vs, &flags);
     vfs_cached_release(&w.ref);
@@ -15309,8 +15324,21 @@ long ksys_statfs(const char __user *upath, struct user_statfs __user *out)
     return rc;
 }
 
-/** `ksys_fstatfs` of the open descriptor `e`, under the big lock but for a file
- * or directory `file_vfs_unlocked` admits. */
+/** Whether `fstatfs_entry` of `e` needs the big lock: for a file, a directory
+ * or a named pipe of the KRFFS boot root, whose free bytes it guards. The
+ * others answer from what their description holds, or by their type's `statfs`
+ * (`statfs_of_mount`). */
+static int fstatfs_big(const fd_entry_t *e)
+{
+    const struct vfs_mount *m = e->ofd ? e->ofd->vmnt : NULL;
+
+    return ((e->type == FD_TYPE_FILE || e->type == FD_TYPE_DIR) && !m) ||
+           (m && mnt_is_root(m) &&
+            (e->type == FD_TYPE_FILE || e->type == FD_TYPE_DIR || e->type == FD_TYPE_PIPE));
+}
+
+/** `ksys_fstatfs` of the open descriptor `e`, which the call holds, under the
+ * big lock where `fstatfs_big` says. */
 static long fstatfs_entry(fd_entry_t *e, struct user_statfs __user *out)
 {
     const struct open_file *ofd = e->ofd;
@@ -15374,7 +15402,7 @@ long ksys_fstatfs(int fd, struct user_statfs __user *out)
     if (!e) {
         return -EBADF;
     }
-    big = file_vfs_unlocked(e) ? 0 : big_take();
+    big = fstatfs_big(e) ? big_take() : 0;
     rc = fstatfs_entry(e, out);
     big_give(big);
     return rc;
@@ -15434,40 +15462,49 @@ long sys_fstatfs64(isr_params_t *params)
     return ksys_fstatfs((int)SC_ARG(params, 0), (struct user_statfs __user *)SC_ARG(params, 2));
 }
 
-int ksys_ustat_counts(uint32_t dev, uint64_t *bfree, uint64_t *ffree)
+/** The first mount in the table that is no bind and has the device number `dev`
+ * and that can be entered, entered for `vfs_leave`; NULL for none. Under the
+ * tree lock no unmount is deciding, so a mount that stays is found. May
+ * sleep. */
+static struct vfs_mount *mount_of_dev(uint32_t dev)
 {
-    struct vfs_statfs vs;
-    int rc;
+    struct vfs_mount *found = NULL;
     int i;
 
-    for (i = 0; i < vfs_mount_slots(); i++) {
+    vfs_tree_lock();
+    for (i = 0; !found && i < vfs_mount_slots(); i++) {
         struct vfs_mount *m = vfs_mount_at(i);
 
-        if (!m || vfs_mount_base(m) != m || procfs_mount_dev(i, m) != dev) {
-            continue;
+        if (m && vfs_mount_base(m) == m && procfs_mount_dev(i, m) == dev && vfs_enter(m) == 0) {
+            found = m;
         }
-        *bfree = 0;
-        *ffree = 0;
-        if (mnt_is_root(m)) {
-            *bfree = krffs_free_bytes() / STATFS_BSIZE;
-            return 0;
-        }
-        if (!m->type->ops->statfs) {
-            return 0;
-        }
-        if (vfs_enter(m) != 0) {
-            continue;
-        }
-        rc = vfs_statfs(m, &vs);
-        vfs_leave(m);
-        if (rc != 0) {
-            return rc;
-        }
-        *bfree = vs.bfree;
-        *ffree = vs.ffree;
-        return 0;
     }
-    return -EINVAL;
+    vfs_tree_unlock();
+    return found;
+}
+
+int ksys_ustat_counts(uint32_t dev, uint64_t *bfree, uint64_t *ffree)
+{
+    struct vfs_mount *m = mount_of_dev(dev);
+    struct vfs_statfs vs;
+    int rc = 0;
+
+    if (!m) {
+        return -EINVAL;
+    }
+    *bfree = 0;
+    *ffree = 0;
+    if (mnt_is_root(m)) {
+        *bfree = krffs_free_bytes() / STATFS_BSIZE;
+    } else if (m->type->ops->statfs) {
+        rc = vfs_statfs(m, &vs);
+        if (rc == 0) {
+            *bfree = vs.bfree;
+            *ffree = vs.ffree;
+        }
+    }
+    vfs_leave(m);
+    return rc;
 }
 
 /* The struct ustat of the kernel's own ABI: 20 bytes on i686, 32 on x86-64,
