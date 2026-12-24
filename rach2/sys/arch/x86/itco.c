@@ -758,22 +758,17 @@ static int feed_waiting(void *arg)
 }
 
 /** The thread watchdogd: sleep until the timer leaves a feed, then do it
- * under the watchdog's lock, without the big lock. A feed is left out when the
- * big lock has been held in one go since about the last one, as by a path that
- * loops or a deadlock: a kernel that has stopped so is reset, though this
- * thread runs. */
+ * under the watchdog's lock. A kernel in which this thread no longer runs
+ * leaves the timer unfed and is reset, as with Linux's watchdogd
+ * (drivers/watchdog/watchdog_dev.c). */
 static void itco_feeder(void)
 {
-    uint32_t held, age;
+    uint32_t held;
 
     arch_irq_enable();
     for (;;) {
         (void)wq_wait_event_idle(&feed_wq, feed_waiting, NULL);
-        age = bkl_hold_age_ms();
         held = spin_lock_irqsave(&watchdog_lock);
-        if (age >= (uint32_t)watchdog.timeout * 500u) {
-            watchdog.feed_due = 0;
-        }
         itco_feed_work(&watchdog);
         spin_unlock_irqrestore(&watchdog_lock, held);
     }

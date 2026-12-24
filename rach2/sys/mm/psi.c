@@ -94,12 +94,6 @@ static uint32_t lim_run, lim_io, lim_sleep;
  * Under `psi_lock`. */
 static uint32_t mem_woken, mem_woken_lim;
 
-/* The processors that spun for the big lock over the last sample's time,
- * rounded, and the waits for it that every processor had made and the clock
- * at that sample (`psi_spin_sample`). `spinning` is under `psi_lock`; the
- * others are the sample's, under `groups_lock`. */
-static uint32_t spinning, spin_total, spin_clock;
-
 /* The processors in each state, of `of` that have a thread to run or one
  * stalled, and the processors some and full of memory's stall with the
  * stalls for a group's limit left out, which `any` counts. */
@@ -213,16 +207,14 @@ static void psi_count(void)
  * processors where more threads are ready than processors. Linux has no
  * full of the processors for the whole machine. The threads stalled on
  * memory that are not asleep in a throttle or a disk's wait are taken to be
- * among the ready, as many as there are, and the rest to sleep on the big
- * lock or another wait inside the stall: those still have work, as Linux
- * counts a task's TSK_MEMSTALL whether or not it runs, and without them a
- * stall whose threads all waited for the big lock counted nothing. Those
- * asleep in a throttle or a disk's wait that are ready or running
- * (PSI_TF_WOKEN) are among the ready, and count as stalled and not as
- * work, and as many as processors spun for the big lock (`psi_spin_sample`)
- * are left out of the ready. The same is done again with the stalls for a
- * group's limit left out, those that run counted as work and those that
- * sleep as idle, for `any`. Under `psi_lock`.
+ * among the ready, as many as there are, and the rest to sleep on a mutex or
+ * another wait inside the stall: those still have work, as Linux counts a
+ * task's TSK_MEMSTALL whether or not it runs, and without them a stall whose
+ * threads all waited for one lock counted nothing. Those asleep in a throttle
+ * or a disk's wait that are ready or running (PSI_TF_WOKEN) are among the
+ * ready, and count as stalled and not as work. The same is done again with the
+ * stalls for a group's limit left out, those that run counted as work and
+ * those that sleep as idle, for `any`. Under `psi_lock`.
  */
 static void psi_share(struct psi_shares *s)
 {
@@ -231,7 +223,6 @@ static void psi_share(struct psi_shares *s)
     uint32_t waits = nr_mem_io - lim_io + sleep, woken, others;
 
     ready_seen = ready;
-    ready = ready > spinning ? ready - spinning : 0;
     woken = lesser(lesser(mem_woken - mem_woken_lim, waits), ready);
     others = ready - woken;
     mem = run + waits;
@@ -782,58 +773,25 @@ static void psi_groups_sample(uint64_t now, int held)
 }
 
 /**
- * The processors that spun for the big lock since the last call, on
- * average, rounded: every processor's waits for it (`waketime_lock_waits`)
- * over the time between. A thread that waits for the lock is blocked, as
- * Linux, having no big lock, would have it asleep on a lock of its own,
- * and a stall whose holder reclaims under the big lock otherwise counted
- * the threads queued behind it as work. Every slot is read, since a
- * processor that did not start leaves a gap, and its slot reads 0. A wait that
- * ends between two reads of its slot may be missed or counted twice, which the
- * next sample puts right. Under `groups_lock`.
- */
-static uint32_t psi_spin_sample(uint32_t cpus)
-{
-    uint32_t now = waketime_clock(), total = 0, dt, spun, i;
-
-    for (i = 0; i < NR_CPUS; i++) {
-        total += waketime_lock_waits((int)i, now);
-    }
-    dt = now - spin_clock;
-    spun = total - spin_total;
-    spin_clock = now;
-    spin_total = total;
-    if (dt == 0 || dt > 1000000u || spun > dt * cpus) {
-        return 0; /* the first call, a gap, or a wait a slow reading split */
-    }
-    return (spun + dt / 2u) / dt;
-}
-
-/**
- * Count the time since the last change, read again how many threads are
- * ready and how many processors spun for the big lock, fold the averages
- * when it is time, and sample the groups' threads: the function of `sampler`,
- * with interrupts off. It asks for the next sample while a state of stall
- * holds; when none does it runs once more, past the end of the averages'
- * period, so that the last stall is folded in the period it was in.
+ * Count the time since the last change, read again how many threads are ready,
+ * fold the averages when it is time, and sample the groups' threads: the
+ * function of `sampler`, with interrupts off. It asks for the next sample while
+ * a state of stall holds; when none does it runs once more, past the end of the
+ * averages' period, so that the last stall is folded in the period it was in.
  */
 static void psi_sample(void)
 {
-    uint32_t spun;
     uint64_t now;
     int held;
 
     spin_lock(&groups_lock);
-    spun = psi_spin_sample((uint32_t)smp_cpu_count());
     spin_lock(&psi_lock);
-    spinning = spun;
     psi_update();
     now = counted_at;
     held = psi_held();
     if (held) {
         svc_timer_in(&sampler, PSI_GROUP_TICKS);
     } else {
-        spinning = 0;
         sampling = sampling == SAMPLER_ON ? SAMPLER_LAST : SAMPLER_OFF;
         if (sampling == SAMPLER_LAST) {
             svc_timer_in(&sampler, PSI_FREQ + 1u);

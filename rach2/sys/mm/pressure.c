@@ -908,7 +908,6 @@ static uint32_t source_ask(struct mem_shrinker *s, uint32_t want, uint32_t file,
     uint64_t changes = s->changes ? s->changes(s) : 0;
     uint32_t freed, start, took, flags;
     int passed = low->passed, can_write = a->can_write;
-    const char *previous;
 
     if (source_skipped(s, changes, can_write)) {
         return 0;
@@ -919,7 +918,6 @@ static uint32_t source_ask(struct mem_shrinker *s, uint32_t want, uint32_t file,
     sc.scan = a->scan;
     sc.may_sleep = can_write;
     low->passed = 0;
-    previous = bkl_mem_scope(BKL_MEM_RECLAIM, s->name ? s->name : "shrinker");
     start = timer_now_us();
     if (s->scan) {
         freed = s->scan(s, &sc);
@@ -929,7 +927,6 @@ static uint32_t source_ask(struct mem_shrinker *s, uint32_t want, uint32_t file,
         sc.same = 1;
     }
     took = timer_now_us() - start;
-    (void)bkl_mem_scope(BKL_MEM_RECLAIM, previous);
     flags = spin_lock_irqsave(&counts_lock);
     s->counts.time_us += took;
     s->counts.calls++;
@@ -1031,12 +1028,10 @@ static struct mem_shrinker names_source = MEM_SHRINKER_INIT("names", NULL, NULL,
 static void names_ask(void)
 {
     struct mem_shrinker_counts *c = &names_source.counts;
-    const char *previous = bkl_mem_scope(BKL_MEM_RECLAIM, names_source.name);
     uint32_t start = timer_now_us(), seen, given, took, flags;
 
     given = dcache_shrink(NAMES_SCAN, &seen);
     took = timer_now_us() - start;
-    (void)bkl_mem_scope(BKL_MEM_RECLAIM, previous);
     flags = spin_lock_irqsave(&counts_lock);
     c->time_us += took;
     c->calls++;
@@ -1302,11 +1297,8 @@ int mem_reclaim_group(void)
 static uint32_t group_scan(int source, uint32_t want, uint32_t *budget)
 {
     uint32_t seen = 0, scan = *budget < KSWAPD_SCAN ? *budget : KSWAPD_SCAN, freed, file, flags;
-    const char *name = source == 0 ? "high-filecache" : "high-lru";
-    const char *outer = bkl_mem_scope(BKL_MEM_RECLAIM, name);
     int same;
 
-    (void)bkl_mem_scope(BKL_MEM_HIGH, name);
     if (source == 0) {
         freed = filecache_scan(want, scan, &seen, &same);
     } else {
@@ -1315,8 +1307,6 @@ static uint32_t group_scan(int source, uint32_t want, uint32_t *budget)
         file = want - want * (uint32_t)vm_swappiness / 200u;
         freed = lru_shrink(want, file, scan, 1, &seen);
     }
-    (void)bkl_mem_scope(BKL_MEM_HIGH, "memory.high");
-    (void)bkl_mem_scope(BKL_MEM_RECLAIM, outer);
     *budget = seen == 0 || seen >= *budget ? 0 : *budget - seen;
     flags = spin_lock_irqsave(&counts_lock);
     scanned_direct += seen;
@@ -1329,7 +1319,6 @@ uint32_t mem_reclaim_in(const struct mem_target *t, uint32_t want)
     uint32_t got = 0, ask, freed, flags;
     uint32_t budget[2] = {GROUP_PASSES * KSWAPD_SCAN, GROUP_PASSES * KSWAPD_SCAN};
     unsigned long pflags;
-    const char *previous;
     int depth;
 
     if (!current_proc || want == 0) {
@@ -1339,8 +1328,6 @@ uint32_t mem_reclaim_in(const struct mem_target *t, uint32_t want)
     current_proc->reclaiming++;
     current_proc->reclaim_for = t;
     depth = bkl_pause();
-    previous = bkl_mem_scope(BKL_MEM_RECLAIM, "memory.high");
-    (void)bkl_mem_scope(BKL_MEM_HIGH, "memory.high");
     while (got < want && (budget[0] != 0 || budget[1] != 0)) {
         ask = want - got < RECLAIM_BATCH ? want - got : RECLAIM_BATCH;
         freed = budget[0] != 0 ? group_scan(0, ask, &budget[0]) : 0;
@@ -1351,8 +1338,6 @@ uint32_t mem_reclaim_in(const struct mem_target *t, uint32_t want)
         got += freed;
         sched_give_way();
     }
-    (void)bkl_mem_scope(BKL_MEM_HIGH, NULL);
-    (void)bkl_mem_scope(BKL_MEM_RECLAIM, previous);
     current_proc->reclaim_for = NULL;
     current_proc->reclaiming--;
     bkl_resume(depth);
@@ -1448,14 +1433,12 @@ static uint32_t reclaim_to(size_t target, uint32_t most, uint32_t scan, int give
     uint32_t got = 0, want, freed;
     int is_kswapd = current_proc && current_proc == kswapd;
     unsigned long pflags;
-    const char *previous;
     struct reclaim_depth depth;
     struct reclaim_ask ask;
     int deep = 0, held;
     uint64_t start;
 
     psi_memstall_enter(&pflags);
-    previous = bkl_mem_scope(BKL_MEM_RECLAIM, is_kswapd ? "kswapd" : "direct");
     held = bkl_pause();
     if (current_proc) {
         current_proc->reclaiming++;
@@ -1510,7 +1493,6 @@ static uint32_t reclaim_to(size_t target, uint32_t most, uint32_t scan, int give
         reclaim_log(got, ask.written, before);
     }
     bkl_resume(held);
-    (void)bkl_mem_scope(BKL_MEM_RECLAIM, previous);
     psi_memstall_leave(&pflags);
     return got;
 }
@@ -1597,7 +1579,6 @@ uint32_t mem_reclaim_cache(uint32_t want)
 {
     uint32_t got = 0, freed, scanned, ask;
     int same;
-    const char *previous = bkl_mem_scope(BKL_MEM_RECLAIM, "memcg");
 
     if (current_proc) {
         current_proc->reclaiming++;
@@ -1616,7 +1597,6 @@ uint32_t mem_reclaim_cache(uint32_t want)
     if (current_proc) {
         current_proc->reclaiming--;
     }
-    (void)bkl_mem_scope(BKL_MEM_RECLAIM, previous);
     return got;
 }
 
@@ -1710,12 +1690,10 @@ static void heap_balance(void)
     struct reclaim_ask ask;
     uint32_t want, spare, freed;
     uint64_t start;
-    const char *previous;
 
     if (!heap_short()) {
         return;
     }
-    previous = bkl_mem_scope(BKL_MEM_RECLAIM, "heap");
     k_memset(&ask, 0, sizeof(ask));
     ask.can_write = 1;
     while ((want = kheap_lacks(KHEAP_ROOM_SHARE)) != 0 && (spare = bcache_heap_spare()) != 0) {
@@ -1729,7 +1707,6 @@ static void heap_balance(void)
         }
         sched_give_way();
     }
-    (void)bkl_mem_scope(BKL_MEM_RECLAIM, previous);
 }
 
 static void stall_act(void);
@@ -2707,64 +2684,6 @@ static int32_t reclaim_show(void *data, char *buf, uint32_t cap)
 
 static const struct debugfs_text_ops reclaim_ops = {reclaim_show, NULL};
 
-/** The longest completed outer lock holds involving reclaim or swap.
- * Also count the holds, so an empty row cannot be mistaken for a pass. */
-static int32_t mem_lock_show(void *data, char *buf, uint32_t cap)
-{
-    struct reclaim_text t;
-    struct bkl_mem_stats stats;
-    int kind, taken = !bkl_held();
-
-    (void)data;
-    t.buf = buf;
-    t.cap = cap;
-    t.len = 0;
-    if (taken) {
-        bkl_enter();
-    }
-    rt_str(&t, "work holds max_us last_site longest_site span_us vector syscall steal_us gap_us "
-               "irq_us run_us run_held_us run_site run_from run_spin_us spin_us over "
-               "run_acq_us run_mark_us\n");
-    for (kind = 0; kind < BKL_MEM_KINDS; kind++) {
-        bkl_mem_stats(kind, &stats);
-        rt_str(&t, kind == BKL_MEM_RECLAIM ? "reclaim" : kind == BKL_MEM_SWAP ? "swap" : "high");
-        rt_dec(&t, stats.holds);
-        rt_dec(&t, stats.max_us);
-        rt_str(&t, " ");
-        rt_str(&t, stats.site ? stats.site : "-");
-        rt_str(&t, " ");
-        rt_str(&t, stats.longest ? stats.longest : "-");
-        rt_dec(&t, stats.span_us);
-        rt_dec(&t, stats.vector);
-        if (stats.nr < 0) {
-            rt_str(&t, " -");
-        } else {
-            rt_dec(&t, (uint32_t)stats.nr);
-        }
-        rt_dec(&t, stats.steal_us);
-        rt_dec(&t, stats.gap_us);
-        rt_dec(&t, stats.irq_us);
-        rt_dec(&t, stats.run_us);
-        rt_dec(&t, stats.run_held_us);
-        rt_str(&t, " ");
-        rt_str(&t, stats.run_site ? stats.run_site : "-");
-        rt_str(&t, " ");
-        rt_str(&t, stats.run_from ? stats.run_from : "-");
-        rt_dec(&t, stats.run_spin_us);
-        rt_dec(&t, stats.spin_us);
-        rt_dec(&t, stats.over);
-        rt_dec(&t, stats.run_acq_us);
-        rt_dec(&t, stats.run_mark_us);
-        rt_str(&t, "\n");
-    }
-    if (taken) {
-        bkl_exit();
-    }
-    return (int32_t)t.len;
-}
-
-static const struct debugfs_text_ops mem_lock_ops = {mem_lock_show, NULL};
-
 /** Also the watermarks' files under /proc/sys/vm, kswapd and
  * /sys/kernel/debug/reclaim. */
 void mem_start(void)
@@ -2786,9 +2705,6 @@ void mem_start(void)
     mutex_init(&oom_adjust_lock, "oom_adjust");
     if (debugfs_create_text("reclaim", 0444u, &reclaim_ops, NULL) != 0) {
         klog(KLOG_ERR, "memory", "refused: /sys/kernel/debug/reclaim");
-    }
-    if (debugfs_create_text("mem_lock", 0444u, &mem_lock_ops, NULL) != 0) {
-        klog(KLOG_ERR, "memory", "refused: /sys/kernel/debug/mem_lock");
     }
     kswapd = kthread_create("kswapd0", kswapd_main);
     if (!kswapd) {

@@ -164,6 +164,7 @@ C_SRC_SHARED = kernel.c \
     sys/proc/sched_debug.c \
     sys/proc/waketime.c \
     sys/proc/smp.c \
+    sys/proc/callstat.c \
     sys/proc/suspend.c \
     sys/proc/wait_queue.c \
     sys/proc/mutex.c \

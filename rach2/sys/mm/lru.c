@@ -1092,14 +1092,12 @@ static uint32_t shrink_active(int anon, uint32_t nr, struct shrink_call *c)
  * answer, with `*gone` set when the frame came back. */
 static int reclaim_page(int anon, uintptr_t phys, int *gone)
 {
-    const char *outer = bkl_mem_scope(BKL_MEM_RECLAIM, anon ? "unmap-anon" : "unmap-file");
     int rc = anon ? (_anon_reclaim ? _anon_reclaim(phys, gone) : RMAP_KEEP)
                   : filemap_reclaim(phys, gone);
 
     if (rc < 0) {
         rc = rmap_unmap(phys, gone);
     }
-    (void)bkl_mem_scope(BKL_MEM_RECLAIM, outer);
     return rc;
 }
 

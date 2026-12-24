@@ -27,6 +27,7 @@
 #include "../../proc/rseq.h"
 #include "../../proc/sched.h"
 #include "../../proc/smp.h"
+#include "../../proc/callstat.h"
 #include "../../timer.h"
 #include "../../watchdog.h"
 #include "debugreg.h"
@@ -883,18 +884,16 @@ static void panic_if_reading(const isr_params_t *params)
 }
 
 /**
- * Charge the hold under way to the ioctl(2) request of the system call in
- * `params`, of either ABI, for bkl/calls. Returns the request's slot plus
- * one, which `smp_call_end` takes, or 0 for another call or a request no
- * slot took. With or without the big lock; `ia32_fast_syscall` (vdso32.c)
- * calls it as `_isr_router` does.
+ * The slot of the ioctl(2) request of the system call in `params`, of either
+ * ABI, plus one, which `callstat_call` counts it by, or 0 for another call or
+ * a request no slot took.
  */
 int isr_call_ioctl(const isr_params_t *params)
 {
     if ((uint32_t)SC_NR(params) != CALL_IOCTL_NR(params)) {
         return 0;
     }
-    return bkl_note_ioctl((uint32_t)SC_ARG(params, 1));
+    return callstat_ioctl((uint32_t)SC_ARG(params, 1));
 }
 
 /**
@@ -923,13 +922,9 @@ int isr_entry_lock(const isr_params_t *params)
  * interrupts off; `isr_leave` makes its return. `start` is the cycle count
  * of the entry, 0 with the cycle account off. A call that runs without the
  * big lock (`syscall_entry_locked`) pushes a frame record of 0 and does
- * nothing else of the lock's: the entry's name for bkl/calls is not kept,
- * and a hold the call takes is charged to it by its number
- * (`bkl_mark_hold`). A call that takes the lock records the frame, names
- * the hold and keeps the entry's name around the handler
- * (`isr_router_locked`). Either counts in bkl/calls under its number and
- * an ioctl's request, and with the cycle account on its time too
- * (`smp_call_end`). The gate has one handler, the dispatcher
+ * nothing else of the lock's. Either counts in debugfs's calls under its
+ * number and an ioctl's request, and with the cycle account on its time too
+ * (`callstat_call`). The gate has one handler, the dispatcher
  * (`arch_syscall_init`). Inline in both of its callers, so that the native
  * entry's call costs no more than one function.
  */
@@ -947,11 +942,11 @@ static __inline__ void syscall_run(isr_params_t *params, uint64_t start)
     } else {
         p->bkl_frames <<= 1;
         if (nr == CALL_IOCTL_NR(params)) {
-            ioctl = bkl_note_ioctl((uint32_t)SC_ARG(params, 1));
+            ioctl = callstat_ioctl((uint32_t)SC_ARG(params, 1));
         }
         _isr_handlers[SYSCALL_ENTRY][0](params);
     }
-    smp_call_end(nr, compat, ioctl, start);
+    callstat_call(nr, compat, ioctl, start);
 }
 
 /**
@@ -1008,18 +1003,19 @@ void _isr_router(isr_params_t *params)
  * (`isr_entry_lock`); isr_leave releases it. */
 void isr_router_locked(isr_params_t *params)
 {
-    int32_t nr = params->vector == SYSCALL_ENTRY ? (int32_t)SC_NR(params) : -1;
-    struct bkl_entry_saved saved;
+    uint32_t mark = 0;
 
-    bkl_note_entry((uint32_t)params->vector, nr, bkl_frame_top());
-    bkl_entry_push(&saved, (uint32_t)params->vector, nr,
-                   nr >= 0 && (uint32_t)nr == CALL_IOCTL_NR(params), (uint32_t)SC_ARG(params, 1));
+    if (params->vector != SYSCALL_ENTRY) {
+        mark = callstat_enter((uint32_t)params->vector);
+    }
 #ifdef DEBUG
     klog(KLOG_DEBUG, "isr", "interrupt: vector 0x%X", params->vector);
 #endif
 
     _dispatch(params);
-    bkl_entry_pop(&saved);
+    if (params->vector != SYSCALL_ENTRY) {
+        callstat_leave(mark);
+    }
 }
 
 int isr_call_entry(const process_t *p, uint32_t *cmd)
@@ -1033,14 +1029,9 @@ int isr_call_entry(const process_t *p, uint32_t *cmd)
     }
     if ((uint32_t)nr == CALL_IOCTL_NR(f)) {
         *cmd = (uint32_t)SC_ARG(f, 1);
-        return BKL_PROFILE_IOCTL;
+        return CALL_IOCTL;
     }
-    return nr < BKL_ENTRY_SYSCALLS ? (int)nr : BKL_KEY_BIGCALL;
-}
-
-int isr_call_compat(const process_t *p)
-{
-    return !p->kthread_entry && p->in_syscall && SC_COMPAT(proc_user_frame(p));
+    return nr < CALL_SYSCALLS ? (int)nr : CALL_BIG;
 }
 
 /**
@@ -1152,12 +1143,10 @@ void isr_local_router(isr_params_t *params)
  */
 static void irq_dispatch(isr_params_t *params, int timer_kind)
 {
-    struct bkl_entry_saved saved;
     int queue = (timer_kind & APIC_HR_QUEUE) != 0;
     int after = queue && (timer_kind & APIC_HR_TICK) != 0 && !timer_tick_shared();
 
     irq_enter();
-    bkl_entry_push(&saved, (uint32_t)params->vector, -1, 0, 0);
     if (params->vector != IRQ_VECTOR(0)) {
         _dispatch(params);
     } else {
@@ -1173,7 +1162,6 @@ static void irq_dispatch(isr_params_t *params, int timer_kind)
             apic_queue_interrupt(params);
         }
     }
-    bkl_entry_pop(&saved);
     irq_leave();
 }
 
@@ -1365,11 +1353,13 @@ static void irq_time_exit(struct percpu *cpu)
     }
 }
 
-/** End an interrupt that went through its chain: close its time, then take
- * the switch a wake or the tick asked for (`sched_irq_exit`). */
-static void irq_leave_chain(struct percpu *cpu)
+/** End an interrupt that went through its chain: close its time, put back the
+ * mark `mark` of the entry it interrupted (`callstat_enter`), then take the
+ * switch a wake or the tick asked for (`sched_irq_exit`). */
+static void irq_leave_chain(struct percpu *cpu, uint32_t mark)
 {
     irq_time_exit(cpu);
+    callstat_leave(mark);
     sched_irq_exit();
 }
 
@@ -1378,7 +1368,7 @@ void _irq_router(isr_params_t *params)
     int eoi_word_set = lapic_eoi_enter();
     struct percpu *cpu = this_cpu();
     int timer = timer_vector(params->vector);
-    uint32_t wake_irq = timer ? waketime_clock() : 0;
+    uint32_t wake_irq = timer ? waketime_clock() : 0, mark;
     int locked = 1, timer_kind;
 #if defined(__x86_64__)
     uintptr_t fp = (uintptr_t)params->rbp;
@@ -1408,9 +1398,8 @@ void _irq_router(isr_params_t *params)
         return;
     }
     if (params->vector == IRQ_VECTOR(0) && (timer_kind & APIC_HR_TICK) != 0) {
-        bkl_tick_hold((uintptr_t)FRAME_PC(params), fp);
         if (!FRAME_USER(params) && FRAME_PC(params) != (unsigned long)arch_idle_resume) {
-            bkl_profile_sample((uintptr_t)FRAME_PC(params), fp);
+            callstat_sample((uintptr_t)FRAME_PC(params), fp);
         }
         watchdog_tick(params);
     }
@@ -1425,12 +1414,8 @@ void _irq_router(isr_params_t *params)
     bkl_frame_push(locked);
     if (timer) {
         cpu->wake_irq_start = wake_irq;
-        cpu->wake_irq_locked = waketime_clock();
     }
-    bkl_note_entry((uint32_t)params->vector, -1, locked);
-    if (locked) {
-        bkl_hold_sample((uintptr_t)FRAME_PC(params), fp);
-    }
+    mark = callstat_enter((uint32_t)params->vector);
     count_up(&irq_count);
     if (params->vector >= 32 && params->vector <= ISR_MSI_LAST) {
         count_up(&vector_count[params->vector - 32]);
@@ -1446,7 +1431,7 @@ void _irq_router(isr_params_t *params)
         if (!timer) {
             count_down(&vector_active[params->vector]);
         }
-        irq_leave_chain(cpu); /* a woken reader runs now, or at the call's exit */
+        irq_leave_chain(cpu, mark); /* a woken reader runs now, or at the call's exit */
         return;
     }
 
@@ -1458,7 +1443,7 @@ void _irq_router(isr_params_t *params)
         if (timer) {
             apic_hr_leave(params->vector);
         }
-        irq_leave_chain(cpu);
+        irq_leave_chain(cpu, mark);
         return;
     }
 
@@ -1472,7 +1457,7 @@ void _irq_router(isr_params_t *params)
     if (timer) {
         apic_hr_leave(params->vector);
     }
-    irq_leave_chain(cpu);
+    irq_leave_chain(cpu, mark);
 }
 
 /**
