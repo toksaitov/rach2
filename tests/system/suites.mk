@@ -576,7 +576,7 @@ $(ARCH_CASE_DIR)/install.disk: $(KERNEL) $(RECOVERY_KERNEL) $(RECOVERY_IMAGE) $(
                                tools/image/mkdisk_grub.sh $(DISK_TOOLS) $(GRUB_FILES) | rach2
 	@mkdir -p $(@D)
 	RACH2_DISK_TABLE=mbr \
-	RACH2_DISK_RECOVERY_MB=16 \
+	RACH2_DISK_RECOVERY_MB=20 \
 	RACH2_DISK_EXT2_MB=96 \
 	RACH2_DISK_EXT2_IMAGE=$(OS_REAL_SMALL_EXT2) \
 	RACH2_DISK_RECOVERY_KERNEL=$(RECOVERY_KERNEL) \
@@ -641,7 +641,7 @@ $(DRILL_CASE_DISK): $(DEMO_CREDS) tools/image/mkdisk_grub.sh tools/image/grub-em
                     $(RECOVERY_KERNEL) $(RECOVERY_IMAGE) $(OS_SIMPLE_EXT2) $(DISK_TOOLS) $(GRUB_FILES)
 	@mkdir -p $(@D)
 	RACH2_DISK_TABLE=mbr \
-	RACH2_DISK_RECOVERY_MB=16 \
+	RACH2_DISK_RECOVERY_MB=20 \
 	RACH2_DISK_EXT2_MB=16 \
 	RACH2_DISK_EXT2_IMAGE=$(OS_SIMPLE_EXT2) \
 	RACH2_DISK_APPEND="rach2.diskdiag" \
@@ -1615,7 +1615,7 @@ build/tests/cases/grow/grow_tool.sh build/tests/cases/grow/grow_measure.awk:
 $(ARCH_CASE_DIR)/uefi/disk.img: $(KERNEL) $(RECOVERY_KERNEL) $(RECOVERY_IMAGE) $(INSTALLER_EXT2) \
                                 tools/image/mkdisk_grub.sh $(DISK_TOOLS) $(GRUB_FILES) | rach2
 	@mkdir -p $(@D)
-	RACH2_DISK_RECOVERY_MB=16 \
+	RACH2_DISK_RECOVERY_MB=20 \
 	RACH2_DISK_EXT2_MB=64 \
 	RACH2_DISK_EXT2_IMAGE=$(INSTALLER_EXT2) \
 	RACH2_DISK_RECOVERY_KERNEL=$(RECOVERY_KERNEL) \

@@ -3,7 +3,7 @@
 .Os
 .Sh NAME
 .Nm dumpe2fs
-.Nd list the superblock and block groups of an ext2 file system
+.Nd list the superblock and block groups of an ext2, ext3 or ext4 file system
 .Sh SYNOPSIS
 .Nm
 .Op Fl bfghixV
@@ -12,7 +12,7 @@
 .Ar device
 .Sh DESCRIPTION
 .Nm
-prints the superblock of the ext2 volume on
+prints the superblock of the ext2, ext3 or ext4 volume on
 .Ar device ,
 a partition node, a loop device or a file that holds a volume, and then a
 section for each block group: where its bitmaps and inode table are, and
@@ -20,7 +20,7 @@ its free blocks and inodes.
 It only reads.
 .Pp
 Rach2 uses e2fsprogs 1.47.4, linked statically against the ported musl,
-and installs it on the GNU system at
+and installs it on the GNU system and in the recovery image at
 .Pa /sbin/dumpe2fs .
 .Bl -tag -width Ds
 .It Fl b

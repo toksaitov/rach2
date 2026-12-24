@@ -3,7 +3,7 @@
 .Os
 .Sh NAME
 .Nm e2fsck
-.Nd check and repair an ext2 file system
+.Nd check and repair an ext2, ext3 or ext4 file system
 .Sh SYNOPSIS
 .Nm
 .Op Fl pacnyrdfkvtDFV
@@ -16,14 +16,14 @@
 .Ar device
 .Sh DESCRIPTION
 .Nm
-checks and repairs the ext2 file system on
+checks and repairs the ext2, ext3 or ext4 file system on
 .Ar device ,
 a partition node such as
 .Pa /dev/disk0p3 .
 The volume must be unmounted.
 The recovery system mounts nothing from the disk it repairs.
-Rach2's ext2 volumes have no journal, so journal recovery does not run on
-them.
+It first replays the journal of a volume that has one and was not
+unmounted, as an ext3 or ext4 volume after a power cut.
 .Pp
 Rach2 uses e2fsprogs 1.47.4, linked statically against the ported musl.
 .Nm
@@ -31,9 +31,12 @@ is installed in the recovery image and on the GNU system, at
 .Pa /sbin/e2fsck ,
 where
 .Pa /sbin/fsck.ext2 ,
-the name util-linux's
+.Pa /sbin/fsck.ext3
+and
+.Pa /sbin/fsck.ext4 ,
+the names util-linux's
 .Xr fsck 8
-runs for an ext2 volume, is a link to it; os-real does not include it.
+runs by the volume's type, are links to it; os-real does not include it.
 The GNU system's ordinary kernel takes no write to a disk node, so there
 .Nm
 checks a partition with
@@ -84,7 +87,7 @@ for each disk
 from 0 to 7 and partition
 .Ar M
 from 1 to 15,
-whose superblock has the ext2 magic number.
+whose superblock has the magic number of ext2, ext3 and ext4.
 It records the result as:
 .Dl init: e2fsck: /dev/diskNpM: status S
 With
@@ -157,7 +160,7 @@ An option's argument follows an equals sign.
 Require extended attribute block version 1 or 2; the default is 2.
 .It Ql journal_only
 Replay the journal if needed, without further checks or repairs.
-Rach2 ext2 volumes have no journal.
+An ext2 volume has no journal.
 .It Ql fragcheck
 Report discontiguous file blocks during pass 1.
 .It Ql discard

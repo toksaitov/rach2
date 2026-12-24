@@ -4,7 +4,7 @@
 .Sh NAME
 .Nm tune2fs ,
 .Nm e2label
-.Nd change and list the settings of an ext2 file system
+.Nd change and list the settings of an ext2, ext3 or ext4 file system
 .Sh SYNOPSIS
 .Nm
 .Op Fl fl
@@ -30,7 +30,8 @@
 .Op Ar volume-label
 .Sh DESCRIPTION
 .Nm
-changes the settings an ext2 volume keeps in its superblock, and with
+changes the settings an ext2, ext3 or ext4 volume keeps in its
+superblock, and with
 .Fl l
 lists them.
 .Ar device
@@ -41,11 +42,12 @@ sets it to
 .Ar volume-label .
 .Pp
 Rach2 uses e2fsprogs 1.47.4, linked statically against the ported musl,
-and installs it on the GNU system at
-.Pa /sbin/tune2fs ,
-with
+and installs it on the GNU system and in the recovery image at
+.Pa /sbin/tune2fs ;
+on the GNU system
 .Pa /sbin/e2label
-a link to it.
+is a link to it.
+The recovery kernel lets it change an unmounted partition's settings.
 The ordinary kernel takes no write to a disk node, so there
 .Nm
 lists a partition's settings and changes those of a volume in a file or on

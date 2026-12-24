@@ -3,7 +3,7 @@
 .Os
 .Sh NAME
 .Nm resize2fs
-.Nd grow or shrink an ext2 file system
+.Nd grow or shrink an ext2, ext3 or ext4 file system
 .Sh SYNOPSIS
 .Nm
 .Op Fl fFpPMbs
@@ -14,7 +14,7 @@
 .Op Ar size
 .Sh DESCRIPTION
 .Nm
-grows or shrinks the ext2 file system on
+grows or shrinks the ext2, ext3 or ext4 file system on
 .Ar device .
 Rach2 uses e2fsprogs 1.47.4, built with the resizer enabled and linked
 statically against the ported musl.
