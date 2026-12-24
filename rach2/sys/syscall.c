@@ -4738,60 +4738,71 @@ static void _syscall_handler(isr_params_t *params)
  * socket and for most files of /proc and devices as well (`fstat_unlocked`),
  * and each of them for a socket of the network (`fd_net_unlocked`) and, but for
  * close, for a file or directory of a type that sets `reads_unlocked`
- * (`file_vfs_unlocked`), as every type of a disk does; readv, writev, preadv,
- * pwritev and their second forms take it where read and write do
- * (`rw_call_lock`); getdents64 lists such a directory, and fstatat, newfstatat,
- * statx, access, faccessat, faccessat2, readlink and readlinkat take it for no
- * path, whatever a first walk leaves to a second (`stat_at_unlocked`,
- * `access_unlocked`, `readlink_unlocked`), and for a descriptor as fstat does;
- * poll, ppoll, select and pselect6 scan their descriptors the same way and
- * sleep without it; flock and fcntl's lock commands take the advisory locks'
- * own lock (fs/lock.c), and fcntl takes the big lock for the commands
- * `fcntl_big` names; lseek and _llseek take it for a descriptor `seek_unlocked`
- * does not admit; write, pwrite64, writev, ftruncate, fallocate, fsync and
- * fdatasync run without it for a regular file of a type that sets
- * `writes_unlocked` (`file_vfs_writes_unlocked`, `fd_change_lock`); splice
- * between two pipes and tee need only the pipes' locks, and splice and sendfile
- * take the big lock only where a read of the one end or a write of the other
- * would (`copy_lock`); mkdir, rmdir, unlink, symlink, link, rename, mknod and
- * their forms with a descriptor, chmod, chown, utimensat and truncate, the
- * making of a unix socket's file, chdir, fchdir, chroot and inotify_add_watch
- * take the locks of the types whose names they walk or change; open, openat and
- * openat2 take the big lock for a device whose own open needs it, the
- * framebuffer, the mouse and a file of debugfs (`synth_open_big`,
- * `fd_open_big`); memfd_create and memfd_secret make their file on a tmpfs,
- * which never needs it; statfs, the calls that change attributes by a
- * descriptor and ustat take it for a file whose type changes it, or counts its
- * blocks, under it (`fd_attr_lock`, `statfs_of_mount`, `ksys_ustat_counts`),
- * which no type of a disk does. Every other step those calls make takes the
- * locks of what it touches; the user-memory copies take the big lock until
- * address spaces have locks of their own. The forms of an architecture's own,
- * i686's split offsets and the i386 calls of x86-64, are marked as its tables
- * are filled (`arch_syscall_init`, `ia32_syscall_init`).
+ * (`file_vfs_unlocked`); readv, writev, preadv, pwritev and their second forms
+ * take it where read and write do (`rw_call_lock`); getdents64 lists such a
+ * directory, fstatat, newfstatat and statx stat a path the name cache finishes
+ * or a descriptor fstat admits (`stat_at_unlocked`), and access, faccessat and
+ * faccessat2 check a path the name cache finishes (`access_unlocked`), and
+ * readlink and readlinkat read a link it finds (`readlink_unlocked`), each
+ * taking the big lock for anything else; poll, ppoll, select and pselect6 scan
+ * their descriptors the same way and sleep without it; flock and fcntl's lock
+ * commands take the advisory locks' own lock (fs/lock.c), and the big lock only
+ * for a file keyed by its node (`fd_locks_by_node`), and fcntl takes it for the
+ * commands `fcntl_big` names; lseek and _llseek take it for a descriptor
+ * `seek_unlocked` does not admit; write, pwrite64 and writev write a regular
+ * file of a type that sets `writes_unlocked` without it
+ * (`file_vfs_writes_unlocked`), and ftruncate, fallocate, fsync and fdatasync
+ * run without it for such a file alone (`fd_change_lock`); splice between two
+ * pipes, tee and vmsplice need only the pipes' locks, and splice, sendfile and
+ * copy_file_range take the big lock only where a read of the one end or a write
+ * of the other would (`copy_lock`); fadvise64 and readahead never take it, and
+ * cachestat only to judge a caller that has the file open for reading alone,
+ * where faccessat2 of the descriptor would (`access_fd_unlocked`); close_range
+ * closes as close does; mkdir, rmdir, unlink, symlink, link, rename, mknod and
+ * their forms with a descriptor, chmod, chown, utimensat and truncate, and the
+ * making of a unix socket's file, take it only for a name that one walk
+ * without it does not finish while a KRFFS is mounted (`vfs_names_lock`), and
+ * so do open, openat and openat2, which take it besides for a device whose own
+ * open needs it, the framebuffer, the mouse and a file of debugfs
+ * (`synth_open_big`, `fd_open_big`); memfd_create and memfd_secret make their
+ * file on a tmpfs, which never needs it; statfs and the calls that change
+ * attributes by a descriptor take it for a file whose type changes it, or
+ * counts its blocks, under it (`fd_attr_lock`, `statfs_of_mount`). ustat takes
+ * it to ask a type without `reads_unlocked` for its counts
+ * (`ksys_ustat_counts`). chdir, chroot and inotify_add_watch take it as the
+ * calls on names do, while a KRFFS is mounted (`dir_from_user`), and fchdir
+ * and a watch through a descriptor's link for a file of a KRFFS; the store of
+ * the directory takes none, whoever shares the record. Every other step those
+ * calls make takes the locks of what it touches; the user-memory copies take
+ * the big lock until address spaces have locks of their own. The forms of an
+ * architecture's own, i686's split offsets and the i386 calls of x86-64, are
+ * marked as its tables are filled (`arch_syscall_init`, `ia32_syscall_init`).
  */
 static void unlock_file_calls(void)
 {
     static const syscall_fn_t calls[] = {
-        sys_read,       sys_write,      sys_pread64,      sys_pwrite64,
-        sys_ioctl,      sys_fstat64,    sys_close,        sys_poll,
-        sys_ppoll,      sys_fstatat64,  sys_getdents64,   sys_creat,
-        sys_open,       sys_openat,     sys_readv,        sys_writev,
-        sys_preadv,     sys_pwritev,    sys_preadv2,      sys_pwritev2,
-        sys_flock,      sys_fcntl64,    sys_lseek,        sys__llseek,
-        sys_access,     sys_faccessat,  sys_faccessat2,   sys_readlink,
-        sys_readlinkat, sys_ftruncate,  sys_fallocate,    sys_fsync,
-        sys_fdatasync,  sys_splice,     sys_tee,          sys_stat64,
-        sys_lstat64,    sys_statx,      sys_mkdir,        sys_mkdirat,
-        sys_rmdir,      sys_unlink,     sys_unlinkat,     sys_symlink,
-        sys_symlinkat,  sys_link,       sys_linkat,       sys_rename,
-        sys_renameat,   sys_renameat2,  sys_select,       sys__newselect,
-        sys_pselect6,   sys_chmod,      sys_fchmod,       sys_fchmodat,
-        sys_fchmodat2,  sys_chown,      sys_lchown,       sys_fchown,
-        sys_fchownat,   sys_truncate,   sys_utimensat,    sys_statfs,
-        sys_fstatfs,    sys_statfs64,   sys_fstatfs64,    sys_utimensat_time64,
-        sys_mknod,      sys_mknodat,    sys_memfd_create, sys_memfd_secret,
-        sys_openat2,    sys_chdir,      sys_fchdir,       sys_chroot,
-        sys_sendfile,   sys_sendfile32, sys_ustat,
+        sys_read,        sys_write,      sys_pread64,      sys_pwrite64,
+        sys_ioctl,       sys_fstat64,    sys_close,        sys_poll,
+        sys_ppoll,       sys_fstatat64,  sys_getdents64,   sys_creat,
+        sys_open,        sys_openat,     sys_readv,        sys_writev,
+        sys_preadv,      sys_pwritev,    sys_preadv2,      sys_pwritev2,
+        sys_flock,       sys_fcntl64,    sys_lseek,        sys__llseek,
+        sys_access,      sys_faccessat,  sys_faccessat2,   sys_readlink,
+        sys_readlinkat,  sys_ftruncate,  sys_fallocate,    sys_fsync,
+        sys_fdatasync,   sys_splice,     sys_tee,          sys_stat64,
+        sys_lstat64,     sys_statx,      sys_mkdir,        sys_mkdirat,
+        sys_rmdir,       sys_unlink,     sys_unlinkat,     sys_symlink,
+        sys_symlinkat,   sys_link,       sys_linkat,       sys_rename,
+        sys_renameat,    sys_renameat2,  sys_select,       sys__newselect,
+        sys_pselect6,    sys_chmod,      sys_fchmod,       sys_fchmodat,
+        sys_fchmodat2,   sys_chown,      sys_lchown,       sys_fchown,
+        sys_fchownat,    sys_truncate,   sys_utimensat,    sys_statfs,
+        sys_fstatfs,     sys_statfs64,   sys_fstatfs64,    sys_utimensat_time64,
+        sys_mknod,       sys_mknodat,    sys_memfd_create, sys_memfd_secret,
+        sys_openat2,     sys_chdir,      sys_fchdir,       sys_chroot,
+        sys_sendfile,    sys_sendfile32, sys_ustat,        sys_copy_file_range,
+        sys_vmsplice,    sys_fadvise64,  sys_readahead,    sys_cachestat,
+        sys_close_range,
     };
     uint32_t i;
 
