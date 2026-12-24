@@ -93,7 +93,7 @@ struct fs_struct {
      * lock. */
     uint32_t guests;
     /* The working directory's path, in `cwd` when it fits and in `cwd_long`
-     * from the heap when it does not; `proc_cwd` reads whichever it is. */
+     * from the heap when it does not; `fs_cwd` reads whichever it is. */
     char cwd[CWD_MAX];
     char *cwd_long;
     /* The working directory's hold: its mount and node, the node held on a
@@ -113,8 +113,8 @@ struct fs_struct {
     struct walk_count dirs;
     /* The path that root had at its chroot, or NULL (vfs_dirs_store). */
     const char *root_name;
-    /* Guards the members above. A thread that shares them with others changes
-     * them under the big lock too, under which those may read them. */
+    /* Guards the members above, which any thread that shares them, or moves the
+     * directories of another process, changes under it (`vfs_dirs_store`). */
     struct spinlock lock;
     /* File-creation mask (umask(2)), low 9 bits. */
     uint32_t umask;
@@ -2016,9 +2016,8 @@ void proc_fs_put(process_t *p);
 /**
  * The directories and umask of `p`, with a count that keeps them for a caller
  * that changes the directories of a process other than its own: a pivot_root
- * or a moved mount. The end of `p` lets go of its own count without the big
- * lock. NULL when `p` has none any more. The caller holds the big lock and
- * gives them back with `proc_fs_unhold`.
+ * or a moved mount. The end of `p` may let go of its own count meanwhile. NULL
+ * when `p` has none any more. The caller gives them back with `proc_fs_unhold`.
  */
 struct fs_struct *proc_fs_hold(const process_t *p);
 

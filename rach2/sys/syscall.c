@@ -4778,8 +4778,9 @@ static void _syscall_handler(isr_params_t *params)
  * (`fd_attr_lock`, `mnt_writes_unlocked`, `statfs_of_mount`). ustat takes it
  * to ask a type without `reads_unlocked` for its counts (`ksys_ustat_counts`).
  * chdir, fchdir and chroot take it for a directory of a type that has its nodes
- * under it, /dev, /proc and /sys among them, and to store a directory that
- * several threads share (`chdir_unlocked`, `dirs_enter`).
+ * under it, /dev, /proc and /sys among them, and for what changes elsewhere
+ * keep them from finishing without it (`chdir_unlocked`); the store of the
+ * directory takes none, whoever shares the record.
  * Every other step those calls make takes the locks of what it touches; the
  * user-memory copies take the big lock until address spaces have locks of their
  * own. The forms of an architecture's own, i686's split offsets and the i386
