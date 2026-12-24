@@ -162,7 +162,17 @@ The client sleeps once a trip on all three. So neither c47c26293 nor the repair 
 | a pipe that was not full is read | nothing | EPOLLOUT | EPOLLOUT |
 | the slave of a pseudo-terminal closes, the master's epoll | EPOLLOUT, EPOLLHUP | EPOLLIN too | EPOLLIN too |
 
-The first cannot stop a program that waits as `dbus-broker` does, since SIOCOUTQ of a datagram socket is 0 here. The second can: a program that sends by name, gets EAGAIN and waits at an edge-triggered epoll for room is never told of it. Both would go with one change of `wake_writers`. The seventh also left out the edge when a signalfd's mask takes in a signal that waits already, which 4ba274ce5 repaired.
+The first cannot stop a program that waits as `dbus-broker` does, since SIOCOUTQ of a datagram socket is 0 here. The second can: a program that sends by name, gets EAGAIN and waits at an edge-triggered epoll for room is never told of it. The seventh also left out the edge when a signalfd's mask takes in a signal that waits already, which 4ba274ce5 repaired.
+
+**bdbba0e64 on `later/dgram-edge` repairs both datagram rows, for the fifteenth.** Linux charges a datagram to its sender's buffer and tells the sender's pollers whenever the message is freed (`sock_wfree`, `unix_write_space`). Here the message now holds its sender by a reference and does the same (`sender_put`), so nothing is searched for. Also as on Linux:
+
+* A send that a queue full of others' messages refuses gives the sender by name its edge at once, since its own message is freed there.
+* A sender with more than a quarter of its buffer on queues is not told. Without that rule one that filled a queue itself had each refusal for an edge, and would have sent again and again until the queue drained.
+* A thread asleep in a receive on the sender's socket sleeps on.
+
+[dgedge.c](unix-sockets/dgedge.c) asks 24 questions about it, twelve of a connected sender and twelve of one by name. The fourteenth differs from Linux 6.18 in eleven of them. The repair differs in one, on x86-64, on i686 and in the lock checker's kernel, which had no report: a connected sender that filled the queue is told at the first receive, where Linux waits until a quarter is left.
+
+A datagram and its receive beside 1000 idle sockets take 0.54 us before and 0.53 after, without the idle ones 0.44 and 0.42: the medians of four rounds of [unixpairs.c](unix-sockets/unixpairs.c), the two kernels in turn, on a busy host.
 
 ## What is left under the big lock
 
