@@ -10,17 +10,19 @@
 #define _GNU_SOURCE
 #include "fuse.h"
 
+#include <dirent.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/reboot.h>
+#include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 
 enum { CUTS = 1, NAMES = 2, WRITE = 4, LAST = 8, COPY = 16, GOES_ON = 32, FUSE_LAST = 64,
-       CONTEXT = 512, KILL = 1024 };
+       CONTEXT = 512, KILL = 1024, LIST = 2048, PARENT = 4096 };
 
 #define FSOPEN   430
 #define FSCONFIG 431
@@ -322,6 +324,46 @@ static void put(int off)
     verdict(off, early, seen != 0, text);
 }
 
+static void close_held(void)
+{
+    int fd = open("/v/p/d", O_RDONLY | O_DIRECTORY);
+
+    told->a = answer(close(fd));
+}
+
+static void remove_rival(void)
+{
+    told->b = answer(rmdir("/v/p/d"));
+}
+
+/* The last close of a directory and its removal: the removal gives the node a
+ * hold on the parent, which the close must return, or the parent's clusters
+ * stay taken when it is removed too. */
+static void parent(int off)
+{
+    char text[100];
+    struct statvfs before, after;
+    int early, root, dir;
+
+    what = strcmp(type, "vfat") ? "exFAT, a removal and the last close" : "FAT, a removal and the last close";
+    mkdir("/v/p", 0755);
+    rmdir("/v/p");
+    statvfs("/v", &before);
+    mkdir("/v/p", 0755);
+    mkdir("/v/p/d", 0755);
+    again();
+    root = open("/v", O_RDONLY | O_DIRECTORY); /* so only the close has a last put */
+    dir = open("/v/p", O_RDONLY | O_DIRECTORY);
+    early = meet(off, 5, 1, close_held, remove_rival, 0);
+    close(dir);
+    must("rmdir", rmdir("/v/p"));
+    close(root);
+    statvfs("/v", &after);
+    snprintf(text, sizeof(text), "rmdir %ld, %ld clusters lost", told->b,
+             (long)before.f_bfree - (long)after.f_bfree);
+    verdict(off, early, told->b != 0 || after.f_bfree != before.f_bfree, text);
+}
+
 static void volume(const char *d, const char *t)
 {
     dev = d;
@@ -335,6 +377,9 @@ static void volume(const char *d, const char *t)
     put(LAST);
     again();
     put(0);
+    parent(PARENT);
+    again();
+    parent(0);
     cut(CUTS);
     again();
     cut(0);
@@ -616,9 +661,53 @@ static void contexts(int off)
     close(context);
 }
 
+/* ---- The list of FUSE's connections, on /c ---- */
+
+static char conn_path[40];
+
+static void conn_held(void)
+{
+    struct stat st;
+
+    told->a = answer(stat(conn_path, &st));
+}
+
+static void conn_rival(void)
+{
+    told->b = answer(umount("/w"));
+}
+
+/* Needs a root of ext2, since a KRFFS has every mount call take the big lock,
+ * which a lookup here has. */
+static void connections(int off)
+{
+    struct dirent *e;
+    char text[100];
+    int early, fd = open("/dev/fuse", O_RDWR);
+    long seen;
+    DIR *d;
+
+    what = "FUSE's list, a lookup and an unmount";
+    snprintf(text, sizeof(text), "fd=%d,rootmode=40000,user_id=0,group_id=0", fd);
+    must("fuse", mount("w", "/w", "fuse", 0, text));
+    d = opendir("/c");
+    conn_path[0] = 0;
+    while (d && (e = readdir(d)) != NULL) { /* the newest is the first */
+        if (e->d_name[0] != '.' && !conn_path[0]) {
+            snprintf(conn_path, sizeof(conn_path), "/c/%.20s", e->d_name);
+        }
+    }
+    closedir(d);
+    early = meet(off, 11, 1, conn_held, conn_rival, 0);
+    seen = ctl(5, 0, 0, 0);
+    snprintf(text, sizeof(text), "%ld lookups found a record that was gone, umount %ld", seen, told->b);
+    verdict(off, early, seen != 0 || told->b != 0, text);
+    close(fd);
+}
+
 int main(void)
 {
-    static const char *const dirs[] = {"/t", "/v", "/e", "/o", "/u", "/u2"};
+    static const char *const dirs[] = {"/t", "/v", "/e", "/o", "/u", "/u2", "/w", "/c"};
     struct fctl *other;
     unsigned i;
 
@@ -654,6 +743,9 @@ int main(void)
     must("fuse", fstart("/u2", other));
     fuse_put_(FUSE_LAST);
     fuse_put_(0);
+    must("fusectl", mount("c", "/c", "fusectl", 0, ""));
+    connections(LIST);
+    connections(0);
     silent(KILL);
     silent(0);
     printf("races: end: %d met, %d not, %d wrong with the protection off, %d with it, %d failed\n",

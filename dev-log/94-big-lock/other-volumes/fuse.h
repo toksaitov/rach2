@@ -168,7 +168,7 @@ static void fserve(int fd, struct fctl *c)
 }
 
 /* Mount one at `at` with a server of its own: its process, or -1. */
-static pid_t fstart(const char *at, struct fctl *c)
+static __attribute__((unused)) pid_t fstart(const char *at, struct fctl *c)
 {
     char opt[128];
     int fd = open("/dev/fuse", O_RDWR | O_CLOEXEC);

@@ -162,7 +162,7 @@ Not checked:
 Left open, older than this work and found by reading:
 
 * A truncation of a file on the RAM root, which keeps no record of its pages, does not look for a program's private copies past the new end, which stay readable. Linux takes them too (`unmap_mapping_range`, mm/truncate.c:799). Repaired in af1eda3b31 on `later/page-lists`. This page first named every file with none of its pages in memory; a file on a disk or in a tmpfs has its copies taken ([copies.c](page-lists/copies.c)).
-* A `write` to a file of an overlay answers 0, not a count, when the first page of the buffer leaves memory between the call's entry and the copy.
+* A `write` to a file of an overlay answers 0, not a count, when the first page of the buffer leaves memory between the call's entry and the copy. Repaired in c81f89e104, in the eighteenth system, and forced with and without it ([other-volumes.md](other-volumes.md#the-races-forced-once)).
 
 ## Joining it
 

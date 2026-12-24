@@ -9,7 +9,9 @@
 # FAT or exFAT in one step with the list, 16 the lock of a file's copy up, 32 a
 # write that goes on past a page of the buffer that was not there, 64 the last put
 # of a node of FUSE under its connection's lock, 512 the lock of a mount's
-# context, 1024 the end of the wait for a FUSE mount's lock by a SIGKILL. On the kernel's line, race.wide
+# context, 1024 the end of the wait for a FUSE mount's lock by a SIGKILL, 2048 the
+# lock of the list of FUSE's connections, 4096 the parent of a node of FAT or exFAT
+# read once the node has left the list. On the kernel's line, race.wide
 # waits 300 us before a request of FUSE is offered to the ring, and race.ring
 # shows it on the device meanwhile. Test only.
 import sys
@@ -110,7 +112,7 @@ within('syscall_fs.c','\nstatic int32_t file_write_pieces(',[('        n = file_
 for f,l,v,p in (('fs/fat32.c','fat','fat_mount *fm','fm'),('fs/exfat.c','ex','ex_mount *em','em')):
     within(f,'\nstatic int node_leaves(',[('    uint32_t flags = spin','    int early = (race_off & 8u) ? ref_put(&n->refs) : -1;\n    uint32_t flags;\n    int last;\n\n    race_spot(5);\n    flags = spin'),('    int last = ref_put(&n->refs);\n','    last = early >= 0 ? early : ref_put(&n->refs);\n')])
     within(f,'\nstatic struct %s_node *node_find('%l,[('    if (n) {\n        ref_get','    if (n) {\n        race_seen += n->refs == 0;\n        ref_get')])
-    within(f,'\nstatic void %s_put('%l,[('        call_rcu(&n->rcu, node_free);\n','        if (!(race_off & 8u)) {\n            call_rcu(&n->rcu, node_free);\n        }\n')])
+    within(f,'\nstatic void %s_put('%l,[('_node *up;\n','_node *up, *early = n->up;\n'),('        up = n->up;','        up = (race_off & 4096u) ? early : n->up;'),('        call_rcu(&n->rcu, node_free);\n','        if (!(race_off & 8u)) {\n            call_rcu(&n->rcu, node_free);\n        }\n')])
 # 6: a copy up, with the bytes copied, before it takes the file's name
 within('fs/overlay/copy.c','\nstatic int copy_once(',[('mutex_lock_killable(&node->copying);','(race_off & 16u) ? 0 : mutex_lock_killable(&node->copying);'),('    mutex_unlock(&node->copying);\n','    if (!(race_off & 16u)) {\n        mutex_unlock(&node->copying);\n    }\n')])
 within('fs/overlay/copy.c','\nstatic int copy_one(',[('        ovl_upper_hold(fs, node->parent, &parent);\n','        race_spot(6);\n        ovl_upper_hold(fs, node->parent, &parent);\n')])
@@ -125,6 +127,12 @@ within('fs/mountapi.c','\nstatic int config_create(',[('    rc = vfs_fs_make(','
 within('fs/mountapi.c','\nstatic int context_take(',[('    rc = sleep_lock_take_killable(&(*fc)->lock);\n','    rc = (race_off & 512u) ? 0 : sleep_lock_take_killable(&(*fc)->lock);\n')])
 within('fs/mountapi.c','\nstatic void context_give(',[('    sleep_lock_give(&fc->lock);\n','    if (!(race_off & 512u)) {\n        sleep_lock_give(&fc->lock);\n    }\n')])
 within('fs/vfs.c','\nvoid vfs_ns_lock(',[('    if (vfs_served(mnt)) {\n','    if (vfs_served(mnt) && !(race_off & 1024u)) {\n')])
+# 11: a connection found in fusectl's list, before its hold. The type has no
+# marks, so its lookup has the big lock, which this kernel gives back for it: the
+# list's own lock alone is tried
+header('fs/fuse/control.c','#include "../../proc/process.h"\n#include "../../proc/smp.h"\n')
+within('fs/fuse/control.c','\nstatic int ctl_lookup(',[('    uint32_t flags;\n','    uint32_t flags;\n    int depth;\n'),('        flags = spin_lock_irqsave(&list_lock);\n','        depth = bkl_pause();\n        flags = (race_off & 2048u) ? 0 : spin_lock_irqsave(&list_lock);\n'),('        if (ctl) {\n            *out','        if (ctl) {\n            race_spot(11);\n            race_seen += ctl->refs == 0;\n            *out'),('        spin_unlock_irqrestore(&list_lock, flags);\n','        if (!(race_off & 2048u)) {\n            spin_unlock_irqrestore(&list_lock, flags);\n        }\n        bkl_resume(depth);\n')])
+within('fs/fuse/control.c','\nstatic void control_put(',[('        kfree(ctl);\n','        if (!(race_off & 2048u)) {\n            kfree(ctl);\n        }\n')])
 # the ring: a request between the queue and the ring
 within('fs/fuse/connection.c','\nstatic void offer(',[('{\n    if (ring','{\n    if (ring && (fc->flags2 & FUSE_OVER_IO_URING) && kcmdline_has("race.wide")) {\n        if (kcmdline_has("race.ring")) {\n            request_set(fc, r, FUSE_QUEUED, 0);\n        }\n        k_udelay(300);\n    }\n    if (ring')])
 s=open(t+'fs/fuse/connection.c').read(); i=s.index('#include "'); open(t+'fs/fuse/connection.c','w').write(s[:i]+'#include "../../cmdline.h"\n#include "../../udelay.h"\n'+s[i:])

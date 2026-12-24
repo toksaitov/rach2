@@ -46,7 +46,7 @@ On the fourteenth a start alone took 394, 410 and 416 us before and 379, 394 and
 
 **An unmount lets go of the lock while the operations on its mount end.** A walk that comes meanwhile still enters, for up to a second, and a copy of the namespace waits until the unmount has decided (`vfs_tree_settle`).
 
-**What still takes the big lock:** the making and the end of any file system but tmpfs, `proc`, `sysfs`, `devtmpfs` and `devpts`, a volume's above all, so that writing one out at its unmount is as it was; the bytes of a tmpfs file when they are freed; the interfaces and queues of a network or IPC namespace; everything while a KRFFS is mounted, since its nodes move under that lock. The calls that make a mount in steps, `fsopen`, `fsconfig`, `fsmount`, `fspick`, `open_tree`, `move_mount` and `mount_setattr`, are read against the new rules but still run under the big lock.
+**What still takes the big lock:** the making and the end of any file system but tmpfs, `proc`, `sysfs`, `devtmpfs` and `devpts`, a volume's above all, so that writing one out at its unmount is as it was; the bytes of a tmpfs file when they are freed; the interfaces and queues of a network or IPC namespace; everything while a KRFFS is mounted, since its nodes move under that lock. The calls that make a mount in steps, `fsopen`, `fsconfig`, `fsmount`, `fspick`, `open_tree`, `move_mount` and `mount_setattr`, are read against the new rules but ran under the big lock here; `later/lock-out` has them without it, and an overlay and a FUSE too ([other-volumes.md](other-volumes.md#the-calls-that-make-a-mount-in-steps)).
 
 ## The races, forced once
 
