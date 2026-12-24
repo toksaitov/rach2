@@ -717,6 +717,7 @@ static void set_dirty(struct bbuf *b)
 {
     lockdep_assert_held(&wb_lock);
     b->touched = ++marks;
+    b->moot = 0;
     if (b->dirty) {
         return;
     }
@@ -762,6 +763,7 @@ static void set_clean(struct bbuf *b)
     b->dirtied = 0;
     b->entry = 0;
     b->only = 0;
+    b->moot = 0;
     b->need = 0;
     waits_clear(b);
     ndirty--;
@@ -1495,27 +1497,30 @@ static struct bbuf *wait_way(const struct bcache_wait *w)
     return v->dirty && v->dirtied <= w->k ? v : 0;
 }
 
-/** The first of the waits of `b` not met (`wait_way`), or NULL. `wb_lock` is
- * held. */
-static struct bbuf *wait_before(const struct bbuf *b)
+/** Whether a write of the whole state `b` leaves nobody a need for `v`, the
+ * block of a removed directory (`bcache_moot`): `b` has the change of the
+ * directory's inode that `v` waits for. */
+static int takes_moot(const struct bbuf *b, const struct bbuf *v)
+{
+    return v->moot != 0 && v->waits->w[0].dev == b->dev && v->waits->w[0].blk == b->blk &&
+           b->touched >= v->moot;
+}
+
+/** The first of the waits of `b` not met (`wait_way`), or NULL, but with
+ * `whole` set, for a write of all of `b`, none on a block that this write makes
+ * needless (`takes_moot`). `wb_lock` is held. */
+static struct bbuf *wait_before(const struct bbuf *b, int whole)
 {
     uint32_t i;
 
     for (i = 0; b->waits && i < b->waits->n; i++) {
         struct bbuf *v = wait_way(&b->waits->w[i]);
 
-        if (v) {
+        if (v && !(whole && takes_moot(b, v))) {
             return v;
         }
     }
     return 0;
-}
-
-/** What `b` waits for by orders: the next older image of its block, or the
- * first of its waits not met, or NULL. `wb_lock` is held. */
-static struct bbuf *order_before(const struct bbuf *b)
-{
-    return b->older ? b->older : wait_before(b);
 }
 
 /* What the rules of the classes read of a block that may have to reach the
@@ -1687,7 +1692,7 @@ static struct bbuf *kin_before(const struct bbuf *b, int last)
  * (`kin_before`). */
 static struct bbuf *other_before(const struct bbuf *b)
 {
-    struct bbuf *d = wait_before(b), *e;
+    struct bbuf *d = wait_before(b, 1), *e;
     int last;
 
     if (d || !follows_classes(b)) {
@@ -1709,18 +1714,83 @@ static struct bbuf *first_before(const struct bbuf *b)
     return b->older ? b->older : other_before(b);
 }
 
-/** The block to write next on the way to `b`: what `b` waits for, or what
- * that waits for in turn, or NULL when `b` may be written now. */
-static struct bbuf *way_to(const struct bbuf *b)
+/** The block of a removed directory (`bcache_moot`) on the circle of waits
+ * through `d`, or `d` itself when there is none, which is a fault. */
+static struct bbuf *circle_moot(struct bbuf *d)
 {
-    struct bbuf *d = first_before(b), *e;
-    uint32_t steps = 0;
+    struct bbuf *e = d;
+
+    do {
+        if (e->moot) {
+            return e;
+        }
+        e = first_before(e);
+    } while (e != d);
+    klog(KLOG_CRIT, "bcache", "order: blocks wait for each other at block %d", (int)d->blk);
+    return d;
+}
+
+/**
+ * The end of the way from `d`, a block that waits for nothing, or NULL for a
+ * `d` of NULL. Only the block of a removed directory can close a circle of
+ * waits, since it waits for a change made after what waits for it: it is then
+ * the answer, for the writer to write after all (`way_next`). A circle is
+ * found as Brent's algorithm does, by a mark set at each power of two of the
+ * steps, so that a look costs a few times the length of the way.
+ */
+static struct bbuf *way_end(struct bbuf *d)
+{
+    const struct bbuf *mark = 0;
+    struct bbuf *e;
+    uint32_t steps = 0, next = 8;
 
     while (d && (e = first_before(d)) != 0) {
+        if (d == mark) {
+            return circle_moot(d);
+        }
+        if (++steps == next) {
+            mark = d;
+            next *= 2;
+        }
         d = e;
-        if (++steps > ndirty) {
-            klog(KLOG_CRIT, "bcache", "order: blocks wait for each other at block %d", (int)d->blk);
-            return d;
+    }
+    return d;
+}
+
+/** The block to write next on the way to `b`: what `b` waits for, or what
+ * that waits for in turn (`way_end`), or NULL when `b` may be written now. */
+static struct bbuf *way_to(const struct bbuf *b)
+{
+    return way_end(first_before(b));
+}
+
+/** Have the block `d` of a removed directory written as any other: its wait on
+ * the directory's inode, the first, is let go. `wb_lock` is held. */
+static void moot_end(struct bbuf *d)
+{
+    uint32_t flags = cache_lock(), i;
+
+    if (d->waits->w[0].t) {
+        d->waits->w[0].t->waiters--;
+    }
+    d->waits->n--;
+    for (i = 0; i < d->waits->n; i++) {
+        d->waits->w[i] = d->waits->w[i + 1];
+    }
+    d->moot = 0;
+    cache_unlock(flags);
+}
+
+/** `way_to` for a caller about to write the answer: the block of a removed
+ * directory that closes a circle of waits is to be written (`moot_end`). */
+static struct bbuf *way_next(struct bbuf *b)
+{
+    struct bbuf *d;
+
+    while ((d = way_to(b)) != 0 && d->moot && first_before(d)) {
+        moot_end(d);
+        if (d != b) {
+            break;
         }
     }
     return d;
@@ -1794,7 +1864,7 @@ static void write_failed_mark(block_device_t *dev, struct bbuf *b)
  * dirty lists with the marks, class, owner and level the block had then,
  * but keyed to nothing: a lookup finds the keyed buffer, whose bytes are
  * the newest, and a block's images, oldest first, are written before it
- * (`order_before`), those whose waits are met in one write of the newest of
+ * (`first_before`), those whose waits are met in one write of the newest of
  * them (`newest_ready`). A written image is retired, taken off its block's
  * chain, and goes back to the heap at the end of its last hold or wait,
  * whichever comes last (`let_go`, `wait_release`).
@@ -2380,7 +2450,8 @@ static void images_written(struct bbuf *b, const struct bbuf *t, uint32_t flags)
  * before the end. The disk may as well have kept the last of several writes
  * in a row alone, since no flush went between them. A failure is recorded
  * against the device, through `vfs_device_failed`, and leaves the buffers
- * dirty and `b` and the one written marked failed.
+ * dirty and `b` and the one written marked failed. The block of a removed
+ * directory (`bcache_moot`) is made clean with no request.
  */
 static int write_buffer_flags(struct bbuf *b, uint32_t flags)
 {
@@ -2392,6 +2463,10 @@ static int write_buffer_flags(struct bbuf *b, uint32_t flags)
         return -EIO;
     }
     t = newest_ready(b, &took);
+    if (t == b && b->moot) {
+        written_clean(&b, 1);
+        return 0;
+    }
     held = wb_out();
     rc = block_request_flags(b->dev, 1, b->blk * BCACHE_BLOCK_SECTORS, b->bytes / BLOCK_SECTOR_SIZE,
                              t->data, flags);
@@ -2695,7 +2770,7 @@ static int write_follower(struct bbuf *b, uint32_t flags, struct buffer_wait *me
     if (!try_hold_writing(b)) {
         return held_met(b, met);
     }
-    while (rc == 0 && (d = way_to(b)) != 0) {
+    while (rc == 0 && (d = way_next(b)) != 0) {
         uint32_t lf = cache_lock();
         int holder = d->holder;
 
@@ -2794,6 +2869,15 @@ static void stage_free(void)
  * every device, mm/backing-dev.c:1037). */
 #define READ_RUN_BLOCKS (131072u / BCACHE_BLOCK_BYTES)
 
+/** Whether a run from `first` may take the block `b` after it, for a write of
+ * `scope` (`run_gather`). `cache_spin` and `wb_lock` are held. */
+static int run_takes(const struct bbuf *first, const struct bbuf *b, const struct sync_scope *scope)
+{
+    return b->dirty && !b->moot && b->holder == -1 && b->order == first->order &&
+           (!scope->owner || b->owner == scope->owner) && !sync_leaves(b, scope) &&
+           follows(b) == follows(first) && !(follows(b) && way_to(b));
+}
+
 /**
  * Gather the blocks a run from `first` writes (`write_run`): `first`, then
  * the dirty, unheld blocks after it that `scope` takes, of its place in the
@@ -2823,15 +2907,13 @@ static int run_gather(struct bbuf *first, const struct sync_scope *scope)
     if (!run_stage && most > 1 && !run_stage_busy) {
         run_stage = kalloc_pages_try(RUN_BLOCKS * BCACHE_BLOCK_BYTES / PAGE_SIZE, 0);
     }
-    if (run_stage_busy || first->holder != -1 || (follows(first) && way_to(first))) {
+    if (run_stage_busy || first->holder != -1 || first->moot || (follows(first) && way_to(first))) {
         most = 1;
     }
     while ((uint32_t)n < most && run_stage && last->bytes == BCACHE_BLOCK_BYTES) {
         struct bbuf *b = index_find(dev, first->blk + (uint64_t)n);
 
-        if (!b || !b->dirty || b->holder != -1 || b->order != first->order ||
-            (scope->owner && b->owner != scope->owner) || sync_leaves(b, scope) ||
-            follows(b) != follows(first) || (follows(b) && way_to(b))) {
+        if (!b || !run_takes(first, b, scope)) {
             break;
         }
         run_held[0] = first;
@@ -3418,9 +3500,9 @@ int bcache_entry_only(block_device_t *dev, uint64_t blk)
     return noted;
 }
 
-/** The earliest dirtied of `dev`'s directory blocks on `list` that went dirty
- * at `upto` or before, with `only` set of those `bcache_entry_only` noted but
- * the block `but`, or NULL. `wb_lock` is held. */
+/** The earliest dirtied of `dev`'s directory blocks on `list` that are to be
+ * written and went dirty at `upto` or before, with `only` set of those
+ * `bcache_entry_only` noted but the block `but`, or NULL. `wb_lock` is held. */
 static const struct bbuf *entry_oldest(const struct dirty_list *list, const block_device_t *dev,
                                        uint64_t upto, int only, uint64_t but)
 {
@@ -3428,7 +3510,7 @@ static const struct bbuf *entry_oldest(const struct dirty_list *list, const bloc
 
     for (b = list->tail; b && b->dirtied <= upto; b = b->dirty_prev) {
         stat_visits++;
-        if (b->dev == dev && b->entry && (!only || (b->only && b->blk != but))) {
+        if (b->dev == dev && b->entry && !b->moot && (!only || (b->only && b->blk != but))) {
             return b;
         }
     }
@@ -4263,6 +4345,7 @@ static void version_keep(struct bbuf *b, struct bbuf *v)
     v->level = b->level;
     v->entry = b->entry;
     v->only = b->only;
+    v->moot = b->moot;
     v->dirtied = b->dirtied;
     v->touched = b->touched;
     v->waits = b->waits;
@@ -4274,6 +4357,7 @@ static void version_keep(struct bbuf *b, struct bbuf *v)
     b->older = v;
     b->waits = 0;
     b->need = 0;
+    b->moot = 0;
     if (b->touched > b->nameless) {
         b->nameless = 0; /* the image may hold a name */
     }
@@ -4450,6 +4534,7 @@ static struct bcache_waits *change_apply(const struct process *p, struct bbuf *b
     if (v) {
         version_keep(b, v);
     }
+    b->moot = 0;
     if (!more) {
         return spare;
     }
@@ -4465,6 +4550,69 @@ static struct bcache_waits *change_apply(const struct process *p, struct bbuf *b
         }
     }
     return spare;
+}
+
+/** Whether the buffer `b` may stay unwritten once its directory has gone
+ * (`bcache_moot_ready`). `cache_spin` and `wb_lock` are held. */
+static int moot_ready(const struct bbuf *b)
+{
+    return b && b->dirty && b->entry && !b->discard && !b->write_failed && !ordered(b);
+}
+
+int bcache_moot_ready(block_device_t *dev, uint64_t blk)
+{
+    uint32_t flags;
+    int ready;
+
+    wb_take();
+    flags = cache_lock();
+    ready = moot_ready(index_find(dev, blk));
+    cache_unlock(flags);
+    wb_give();
+    return ready;
+}
+
+/* `by` is not told that `blk` needs its bytes (`need`), so that its later
+ * changes go in place, whatever they wait for: an image for each directory of a
+ * tree would keep its writes apart, and a circle that comes of it ends with
+ * `blk` written (`way_next`). The room for the wait is taken from the heap
+ * under `wb_lock` alone, which a reader's hold of `blk` does not need. */
+int bcache_moot(block_device_t *dev, uint64_t blk, uint64_t by)
+{
+    struct bcache_waits *spare = 0, *old;
+    struct bbuf *b, *t, *v;
+    uint32_t flags, cap;
+    int done = 0;
+
+    wb_take();
+    flags = cache_lock();
+    b = index_find(dev, blk);
+    b = moot_ready(b) ? b : 0;
+    cache_unlock(flags);
+    if (b && change_alloc(b, 0, 1, &v, &spare, &cap) == 0) {
+        flags = cache_lock();
+        t = index_find(dev, by);
+        done = b->holder == -1 && t && t != b && t->dirty;
+        if (done) {
+            old = b->waits;
+            if (spare && waits_room(b, 1, spare, cap)) {
+                spare = old;
+            }
+            b->waits->n = 1;
+            b->waits->w[0].t = t;
+            b->waits->w[0].dev = dev;
+            b->waits->w[0].blk = by;
+            b->waits->w[0].owner = 0;
+            b->waits->w[0].k = t->touched;
+            t->waiters++;
+            b->moot = t->touched;
+            b->only = 0;
+        }
+        cache_unlock(flags);
+    }
+    wb_give();
+    kfree(spare);
+    return done;
 }
 
 /*
@@ -4764,7 +4912,7 @@ static int write_ready(struct bbuf *b, uint64_t *last, uint32_t flags,
 
     k_memset(&any, 0, sizeof(any));
     for (;;) {
-        struct bbuf *d = follows(b) ? way_to(b) : 0;
+        struct bbuf *d = follows(b) ? way_next(b) : 0;
         struct bbuf *t = d ? d : b;
         uint32_t lf = cache_lock();
         uint64_t end;
@@ -5295,7 +5443,7 @@ static int sync_block_ready(block_device_t *dev, uint64_t blk)
         return 1;
     }
     cache_unlock(flags);
-    d = way_to(b);
+    d = way_next(b);
     if (!d) {
         return 0;
     }
@@ -5388,7 +5536,7 @@ static struct bbuf *slot_earliest(const struct dirty_list *list, int kin, const 
  */
 static struct bbuf *slot_before(const struct bbuf *t, uint64_t keep, uint64_t first, uint64_t count)
 {
-    struct bbuf *d = order_before(t);
+    struct bbuf *d = t->older ? t->older : wait_before(t, 0);
     uint64_t i;
 
     if (d) {
@@ -5407,21 +5555,24 @@ static struct bbuf *slot_before(const struct bbuf *t, uint64_t keep, uint64_t fi
 }
 
 /** The block to write next on the way to `t`'s write in part for `keep`
- * (`slot_before`, then `first_before` along what that waits for), or NULL
- * when it may be written now. `wb_lock` is held. */
+ * (`slot_before`, then `way_end`), or NULL when it may be written now. The
+ * block of a removed directory whose wait closes a circle is to be written
+ * (`moot_end`), and so is one whose wait leads back to `t`, since a write in
+ * part may leave that directory's inode as the device has it. `wb_lock` is
+ * held. */
 static struct bbuf *slot_way(const struct bbuf *t, uint64_t keep, uint64_t first, uint64_t count)
 {
-    struct bbuf *d = slot_before(t, keep, first, count), *e;
-    uint32_t steps = 0;
+    struct bbuf *d = slot_before(t, keep, first, count);
+    struct bbuf *e = way_end(d);
 
-    while (d && (e = first_before(d)) != 0) {
-        d = e;
-        if (++steps > ndirty) {
-            klog(KLOG_CRIT, "bcache", "order: blocks wait for each other at block %d", (int)d->blk);
-            return d;
+    if (e && e == t) {
+        for (e = d; e != t && !e->moot; e = first_before(e)) {
         }
     }
-    return d;
+    if (e && e != t && e->moot && first_before(e)) {
+        moot_end(e);
+    }
+    return e;
 }
 
 /** Whether a write of `t` in part for `keep` may need on the medium the

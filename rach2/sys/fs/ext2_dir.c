@@ -3945,6 +3945,39 @@ int ext2_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode
 }
 
 /**
+ * Whether the removals kept back from the empty directory `c`, whose lock the
+ * caller holds, need no write before it goes (`bcache_moot_ready`): on a volume
+ * whose blocks are the cache's, since a smaller one shares its buffer with
+ * others, and for a directory whose free may follow its name (`free_follows`).
+ */
+static int removal_moot(struct ext2_mount *em, const struct ext2_node *c)
+{
+    uint32_t blk = removal_block(em, c->ino);
+
+    return blk != 0 && em->block_size == BCACHE_BLOCK_BYTES && free_follows(em, c) &&
+           bcache_moot_ready(em->dev, blk);
+}
+
+/**
+ * Leave the removals kept back from the directory `c`, which has just lost its
+ * name, unwritten (`removal_moot`, `bcache_moot`): what waits for them goes
+ * after its inode, stored here with a link count of 0, by which e2fsck and the
+ * check at a mount pass its entries over. So a stop leaves the directory with
+ * every name removed from it, in its place or with no name of its own, and each
+ * file there with its count; or neither the directory nor its entries. The
+ * removals are written when that cannot be done. The caller holds the lock of
+ * `c`.
+ */
+static void removal_drop(struct ext2_mount *em, struct ext2_node *c)
+{
+    if (ext2_inode_store(em, c) != 0 ||
+        !bcache_moot(em->dev, removal_block(em, c->ino),
+                     ext2_inode_offset(em, c->ino) >> BCACHE_BLOCK_SHIFT)) {
+        (void)removal_settle(em, c->ino);
+    }
+}
+
+/**
  * The `rmdir` of `vfs_ops`: the empty directory `name` in `dir` removed: the
  * entry, then the parent's count lowered, then the inode freed. The
  * directory's own lock is held from the check that it is empty until it is
@@ -3957,10 +3990,13 @@ int ext2_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode
  * of the parent or the free of the inode fails nothing (`dir_lose_parent`,
  * `child_unlinked`). A name the device has never had goes in the cache
  * alone (`dir_remove_new`), and the removal of any other is kept back there
- * where the free may follow it (`free_follows`), once the removals kept back
- * from the directory itself are written. The batch is drained first. The
- * caller holds the parent's lock. 0, -ENOENT, -ENOTDIR, -ENOTEMPTY, -EROFS,
- * or -errno.
+ * where the free may follow it (`free_follows`). The removals kept back from
+ * the directory itself are written first, but where they need not be at all
+ * (`removal_moot`): its block then goes with it unwritten (`removal_drop`), as
+ * Linux's `ext4_forget` drops the dirty mark of a directory's block that is
+ * freed (fs/ext4/ext4_jbd2.c:268-294 in Linux 6.18). The batch is drained
+ * first. The caller holds the parent's lock. 0, -ENOENT, -ENOTDIR, -ENOTEMPTY,
+ * -EROFS, or -errno.
  */
 int ext2_rmdir(struct vfs_mount *mnt, void *dir, const char *name)
 {
@@ -3969,7 +4005,7 @@ int ext2_rmdir(struct vfs_mount *mnt, void *dir, const char *name)
     struct ext2_node *c = 0;
     struct ext2_scan sc;
     uint32_t at, prev;
-    int rc, empty = 0, keep = 0;
+    int rc, empty = 0, keep = 0, moot = 0;
 
     rc = ext2_assert_writable(mnt, em);
     if (rc != 0) {
@@ -3992,7 +4028,8 @@ int ext2_rmdir(struct vfs_mount *mnt, void *dir, const char *name)
         rc = -ENOTEMPTY;
     }
     if (rc == 0) {
-        rc = removal_settle(em, c->ino);
+        moot = removal_moot(em, c);
+        rc = moot ? 0 : removal_settle(em, c->ino);
     }
     if (rc == 0) {
         rc = dir_remove_new(em, d, at, prev, &sc, 0);
@@ -4006,6 +4043,9 @@ int ext2_rmdir(struct vfs_mount *mnt, void *dir, const char *name)
         ext2_node_nlink_set(c, 0);
         c->unlinked = 1;
         dir_lose_parent(em, d, 1);
+        if (moot) {
+            removal_drop(em, c);
+        }
         (void)child_unlinked(em, c);
         if (keep && (d->unstored || c->unstored) && removal_settle(em, d->ino) == 0) {
             (void)bcache_flush(em->dev);

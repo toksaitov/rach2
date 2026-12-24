@@ -120,6 +120,11 @@ struct bbuf {
                                  * no name yet, while the device has had none of
                                  * the names put in since, or 0
                                  * (`bcache_entry_new`) */
+    uint64_t moot;              /* for the block of a removed directory, dirty
+                                 * only for what waits for it, the last mark of
+                                 * the block its first wait names, which has the
+                                 * directory's inode with no link; or 0. Its
+                                 * write sends nothing (`bcache_moot`) */
     int version;                /* an earlier image of its block, kept for the
                                  * orders that wait for it: keyed to no index,
                                  * release order or list of all buffers */
@@ -362,6 +367,34 @@ int bcache_sync_only(block_device_t *dev, uint64_t upto, uint64_t but);
 int bcache_settle(struct bbuf *b, uint64_t dirtied);
 
 /**
+ * Whether the dirty block `blk` of `dev`, the entries of a directory about to
+ * be removed, may stay unwritten once the directory has gone (`bcache_moot`):
+ * it waits for nothing and never did since it went dirty, as after a name moved
+ * out of the directory it does for the new one. The answer holds while the
+ * caller holds the directory's lock.
+ */
+int bcache_moot_ready(block_device_t *dev, uint64_t blk);
+
+/**
+ * Leave block `blk` of `dev` unwritten (`bcache_moot_ready`), the entries of a
+ * directory just removed whose inode was stored with no link in the block `by`.
+ * What waits for `blk`, as the free of an inode whose name was removed there,
+ * goes from now on after `by` as it stands, or with it: once that is on the
+ * medium, nothing there is a name. The buffer stays dirty until then, and is
+ * made clean with no request. The device keeps the block's old bytes, so that
+ * nobody may read it as a directory again, and a mark by the block's next owner
+ * has it written as any other.
+ *
+ * `by` may wait in turn for what waits for `blk`, as when each of two blocks of
+ * the inode table has a directory and a file that was in the other's. A writer
+ * that finds such a circle writes `blk` after all, which ends it.
+ *
+ * @return 1; or 0 with nothing done, and `blk` still to be written: with no
+ *         memory, with it held, as for a write under way, or with `by` clean.
+ */
+int bcache_moot(block_device_t *dev, uint64_t blk, uint64_t by);
+
+/**
  * Orders: the writes of an operation that must reach the device one after
  * another, kept without a wait.
  *
@@ -381,7 +414,8 @@ int bcache_settle(struct bbuf *b, uint64_t dirtied);
  * place of those before it, since it holds what they hold. So no change
  * waits for what it is ordered after, and no two blocks wait for each other:
  * each wait points at bytes that were there before the change that made it,
- * and a buffer that carries a wait takes no new one in the same bytes.
+ * and a buffer that carries a wait takes no new one in the same bytes. The
+ * block of a removed directory alone waits for a later change (`bcache_moot`).
  *
  * Only the blocks of the two kinds no rule of the classes waits for may
  * carry orders: a directory's entries (`bcache_dirty_entry`) and the blocks

@@ -735,6 +735,23 @@ int bcache_entry_only(block_device_t *dev, uint64_t blk)
     return 0;
 }
 
+/** Return 0: a removed directory's block is written, as any other. */
+int bcache_moot_ready(block_device_t *dev, uint64_t blk)
+{
+    (void)dev;
+    (void)blk;
+    return 0;
+}
+
+/** Return 0: `bcache_moot_ready` never says yes. */
+int bcache_moot(block_device_t *dev, uint64_t blk, uint64_t by)
+{
+    (void)dev;
+    (void)blk;
+    (void)by;
+    return 0;
+}
+
 /** Return 0: the device has every name, as `bcache_dirtied` says. */
 int bcache_only_pending(block_device_t *dev, uint64_t upto, uint64_t but)
 {

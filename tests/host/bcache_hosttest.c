@@ -1303,6 +1303,22 @@ static void slot_refusal_rows(void)
           "a block with an older image is not written in part");
     check(bcache_sync(&vast) == 0 && !dirty_now(&vast, 40), "a sync writes it and its image");
 
+    check(slot_entry(115) == 0 && bcache_order_after(&vast, 115) == 0,
+          "an order on a removed directory's block");
+    b = bcache_get(&vast, 40);
+    check(b && bcache_change(b) == 0, "is kept by a change of its inode's own block");
+    if (b) {
+        b->data[(slot_keep - SLOT_FIRST) * SLOT_BYTES] = 0xD6;
+        bcache_dirty(b);
+    }
+    bcache_release(b);
+    bcache_order_end();
+    writes_made = 0;
+    check(bcache_moot(&vast, 115, 40) == 1 && bcache_sync_slot(&vast, 40, slot_keep) == 0 &&
+              writes_made == 2 && writes_lba[0] == 115 * 8 && writes_lba[1] == 40 * 8,
+          "a write in part, which may leave that inode out, goes after the directory's block");
+    check(bcache_sync(&vast) == 0 && !dirty_now(&vast, 40), "and a sync writes the rest");
+
     dirty_for(&vast, 50, SLOT_NEW, 0);
     slot_store(SLOT_NEW, 0xE7);
     slot_store(slot_keep, 0xE5);
@@ -2582,6 +2598,127 @@ static void newest_rows(void)
     newest_first_row();
 }
 
+/** Whether the writes since `writes_made` was 0 are of the `n` blocks of `blk`,
+ * in that order. */
+static int wrote(int n, const uint64_t *blk)
+{
+    int i, same = writes_made == n;
+
+    for (i = 0; same && i < n; i++) {
+        same = writes_lba[i] == blk[i] * 8;
+    }
+    return same;
+}
+
+/** Change block `blk` of `wide`, of the inode table, its byte 0 set to `byte`,
+ * after block `after` as it stands, or after none when 0. Whether it was
+ * done. */
+static int moot_table(uint64_t blk, uint64_t after, unsigned char byte)
+{
+    int ok = after == 0 || bcache_order_after(&wide, after) == 0;
+    struct bbuf *b = bcache_get(&wide, blk);
+
+    ok = ok && b && bcache_change(b) == 0;
+    if (b) {
+        b->data[0] = byte;
+        bcache_dirty(b);
+        bcache_release(b);
+    }
+    bcache_order_end();
+    return ok;
+}
+
+/** Take a name out of the entry block 60 of `wide`, a directory's, free the
+ * file's inode in the table block 61 after it, and store the directory's own
+ * inode with no link in the table block 62. Whether 60 may stay unwritten. */
+static int moot_blocks(void)
+{
+    return change_entry(&wide, 60, 0x70) == 0 && moot_table(61, 60, 0x71) &&
+           bcache_moot_ready(&wide, 60) && moot_table(62, 0, 0x72);
+}
+
+/**
+ * Check on `wide`, a write-through disk, that a removed directory's block is
+ * not written (`bcache_moot`): what waited for it goes after the block of the
+ * directory's inode, with the disk flushed between, or with it when it is that
+ * block; that a new owner's mark has it written; and that one that waits, or
+ * whose directory's inode is on the device, is not to be left.
+ */
+static void moot_rows(void)
+{
+    static const uint64_t both[2] = {62, 61}, all[3] = {62, 60, 61};
+
+    check(moot_blocks() && bcache_moot(&wide, 60, 62) == 1,
+          "a removed directory's block may stay unwritten");
+    writes_made = 0;
+    blockmax_flushes = 0;
+    check(bcache_sync_block(&wide, 61) == 0 && wrote(2, both) && writes_flushes[0] == 0 &&
+              writes_flushes[1] == 1 && !dirty_now(&wide, 60),
+          "a free of a file goes after the directory's inode, and the block never");
+
+    check(moot_blocks() && moot_table(62, 60, 0x73) && bcache_moot(&wide, 60, 62) == 1,
+          "a file's inode beside the directory's own");
+    writes_made = 0;
+    check(bcache_sync_block(&wide, 62) == 0 && wrote(1, both), "goes with it in one write");
+    check(bcache_sync(&wide) == 0 && wrote(2, both) && bcache_dirty_count() == 0,
+          "and a sync writes the other inode alone");
+
+    check(moot_blocks() && bcache_moot(&wide, 60, 62) == 1, "the same blocks again");
+    dirty_for(&wide, 60, 0, 0);
+    writes_made = 0;
+    check(bcache_sync_block(&wide, 61) == 0 && wrote(3, all) && image_wide[60 * 4096] == 0xC0,
+          "a new owner's bytes are written");
+
+    check(moot_table(63, 0, 0x74) && bcache_order_after(&wide, 63) == 0 &&
+              change_entry(&wide, 64, 0x75) == 0,
+          "an entry ordered after a table block");
+    bcache_order_end();
+    check(!bcache_moot_ready(&wide, 64) && bcache_moot(&wide, 64, 63) == 0,
+          "is not left unwritten");
+    check(bcache_sync(&wide) == 0 && change_entry(&wide, 60, 0x76) == 0 &&
+              bcache_moot(&wide, 60, 62) == 0,
+          "nor one whose directory's inode is on the device");
+    writes_made = 0;
+    check(bcache_sync(&wide) == 0 && writes_made == 1, "and an attempt changes nothing");
+}
+
+/**
+ * Check on `wide` that the block of a removed directory is written after all
+ * where its wait would close a circle: two directories, a file of each with its
+ * inode in the table block that has the other's own; and an older image of the
+ * table block (`bcache_change`) that waits for the block and has the
+ * directory's inode still.
+ */
+static void moot_circle_rows(void)
+{
+    static const uint64_t one[3] = {60, 61, 62}, other[3] = {64, 62, 61};
+    static const uint64_t states[4] = {60, 66, 62, 65};
+
+    check(moot_blocks() && change_entry(&wide, 64, 0x77) == 0 && moot_table(62, 64, 0x78) &&
+              moot_table(61, 0, 0x79) && bcache_moot(&wide, 60, 62) == 1 &&
+              bcache_moot(&wide, 64, 61) == 1,
+          "two directories, each with a file beside the other's inode");
+    writes_made = 0;
+    blockmax_flushes = 0;
+    check(bcache_sync(&wide) == 0 && bcache_dirty_count() == 0 &&
+              (wrote(3, one) || wrote(3, other)),
+          "one of the two blocks is written, the inodes that wait for it, and the others");
+    check(writes_flushes[1] == 1 && writes_flushes[2] == 2, "with a flush between each");
+
+    check(change_entry(&wide, 60, 0x7A) == 0 && moot_table(62, 60, 0x7B) &&
+              bcache_order_after(&wide, 62) == 0 && change_entry(&wide, 65, 0x7C) == 0,
+          "a file's inode freed, and an entry ordered after its block");
+    bcache_order_end();
+    check(change_entry(&wide, 66, 0x7D) == 0 && moot_table(62, 66, 0x7E) &&
+              bcache_moot(&wide, 60, 62) == 1,
+          "then the directory's own inode there, in a later state of the block");
+    writes_made = 0;
+    check(bcache_sync_block(&wide, 65) == 0 && wrote(4, states),
+          "the directory's block goes first, since the earlier state waits for it");
+    check(image_wide[62 * 4096] == 0x7E && bcache_dirty_count() == 0,
+          "and one write of the inodes' block has both states");
+}
+
 /** A stick's flush, which the cache reaches through `block_flush`: the
  * stub there counts it, so this is never called. */
 static int stick_flush(block_device_t *d, struct block_request *r)
@@ -2663,6 +2800,8 @@ static void order_flush_rows(void)
     order_flush_run_rows();
     order_flush_image_rows();
     newest_rows();
+    moot_rows();
+    moot_circle_rows();
     wide.flags &= ~BLOCK_WRITE_THROUGH;
     order_flush_stick_rows();
     bcache_sync(&wide);
