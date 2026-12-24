@@ -243,7 +243,7 @@ static void revoke_load(void)
 }
 
 /** Make the first file and `n` directories beside it, numbered from 2. */
-static void directories(long n)
+static void directories(unsigned n)
 {
     int fd = make(1, RECORD);
 
