@@ -160,11 +160,8 @@ RACH2 = ("rach2/kernel", "images/ext2cut-test.krffs")
 
 
 def make_volume(path, fs, shape):
-    """Make at `path` the volume a case of `fs` and `shape` starts from. An
-    inode of ext2 has no room for attributes, which Rach2's ext2 keeps in
-    blocks alone."""
-    ext2cut.run(["mke2fs", "-q", "-F", "-t", fs, "-b", "4096", "-I",
-                 "128" if fs == "ext2" else "256", "-U", UUID, "-O",
+    """Make at `path` the volume a case of `fs` and `shape` starts from."""
+    ext2cut.run(["mke2fs", "-q", "-F", "-t", fs, "-b", "4096", "-I", "256", "-U", UUID, "-O",
                  FEATURES[fs]] + (["-J", "size=4"] if fs != "ext2" else []) + ["-E",
                  "hash_seed=%s,root_owner=0:0,lazy_itable_init=0,lazy_journal_init=0" % UUID,
                  "-m", "0", path, "%dM" % shape["mib"]])

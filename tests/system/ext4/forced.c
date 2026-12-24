@@ -775,6 +775,7 @@ static void locks_load(void)
 #define TURN_WIDE  0x40000
 #define TURN_NAMES 0x50000
 #define TURN_ONE   0x60000
+#define TURN_ACL   0x70000
 
 /** The bytes that file `n` was made with. */
 static long made_with(long n)
@@ -825,6 +826,48 @@ static void tell(const char *p, int fd)
         digest(fd, st.st_size, chunks, sizeof(chunks) / sizeof(chunks[0])));
 }
 
+/** The access ACL in the form of setxattr into `v`, its bytes: all rights for
+ * the owner, the group and the mask, `others` for the others, and none for user
+ * 1. */
+static size_t acl_of(unsigned char *v, unsigned others)
+{
+    static const unsigned char tag[] = {1, 2, 4, 16, 32};
+    size_t i;
+
+    memset(v, 0xFF, 4 + sizeof(tag) * 8);
+    memset(v, 0, 4);
+    v[0] = 2;
+    for (i = 0; i < sizeof(tag); i++) {
+        unsigned char *e = v + 4 + i * 8;
+
+        e[0] = tag[i];
+        e[1] = e[3] = 0;
+        e[2] = (unsigned char)(tag[i] == 2 ? 0 : tag[i] == 32 ? others : 7);
+        if (tag[i] == 2) {
+            memset(e + 4, 0, 4);
+            e[4] = 1;
+        }
+    }
+    return 4 + sizeof(tag) * 8;
+}
+
+/** Whether the user `uid` may read the file `p`. */
+static int may_read(uid_t uid, const char *p)
+{
+    int status;
+    pid_t pid = fork();
+
+    require(pid >= 0, "fork");
+    if (pid == 0) {
+        if (setgid(uid) != 0 || setuid(uid) != 0)
+            _exit(2);
+        _exit(open(p, O_RDONLY) >= 0 ? 0 : errno == EACCES ? 1 : 3);
+    }
+    require(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) < 2,
+            "read as another user");
+    return WEXITSTATUS(status) == 0;
+}
+
 /** Check all that the turns before `t` left, by its name and its bytes. */
 static void check_turns(long t)
 {
@@ -855,7 +898,7 @@ static void check_turns(long t)
                     memcmp(have, want, 1000) == 0,
                 "a symbolic link's target");
         for (n = 0; n < 2; n++) {
-            long size = n ? 3000 : 40;
+            long size = n ? 3000 : k < t - 1 ? 48 : 40;
 
             value_of(want, (unsigned)(TURN_NOTE + k), size);
             require(getxattr(path((unsigned)(TURN_NOTE + k)), n ? "user.k1" : "user.k0", have,
@@ -863,6 +906,13 @@ static void check_turns(long t)
                         memcmp(have, want, (size_t)size) == 0,
                     "an attribute's value");
         }
+        n = (long)acl_of((unsigned char *)want, k < t - 1 ? 0 : 7);
+        require(getxattr(path((unsigned)(TURN_ACL + k)), "system.posix_acl_access", have,
+                         sizeof(have)) == n &&
+                    memcmp(have, want, (size_t)n) == 0,
+                "an ACL");
+        require(!may_read(1, path((unsigned)(TURN_ACL + k))), "an ACL that does not hold");
+        require(may_read(2, path((unsigned)(TURN_ACL + k))) == (k == t - 1), "an ACL's others");
     }
 }
 
@@ -870,8 +920,9 @@ static void check_turns(long t)
  * Turn `cut.turn=` of a volume that two systems write one after the other:
  * check all that the turns before it left, change what the last one made, and
  * make as much anew: files, a directory of many names, a symbolic link with a
- * block, a file with attributes in its inode and in a block, and one whose map
- * has a block. The host is told what each file holds.
+ * block, a file with attributes in its inode and in a block, one with an ACL in
+ * its inode that shuts one user out, and one whose map has a block. The host is
+ * told what each file holds.
  */
 static void turn_load(void)
 {
@@ -931,6 +982,19 @@ static void turn_load(void)
     }
     tell(path(id), fd);
     require(close(fd) == 0, path(id));
+    id = (unsigned)(TURN_ACL + t);
+    fd = make(id, RECORD);
+    n = (long)acl_of((unsigned char *)buf, 7);
+    require(fsetxattr(fd, "system.posix_acl_access", buf, (size_t)n, 0) == 0, path(id));
+    tell(path(id), fd);
+    require(close(fd) == 0, path(id));
+    if (t > 1) {
+        value_of(buf, (unsigned)(TURN_NOTE + t - 1), 48);
+        require(setxattr(path((unsigned)(TURN_NOTE + t - 1)), "user.k0", buf, 48, XATTR_REPLACE) ==
+                    0,
+                "change an attribute");
+        require(chmod(path((unsigned)(TURN_ACL + t - 1)), 0770) == 0, "change an ACL");
+    }
     id = (unsigned)(TURN_WIDE + t);
     build(1, id);
     fd = open(path(id), O_RDONLY);
