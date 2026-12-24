@@ -147,7 +147,11 @@ Three starts with rule 1, two of them with the throwaway changes to the `unlink`
 
 **All over the disk the floor is some 16 to 20 MiB a start,** Linux's own figure, since the new container has to be written once. So a start would wear the disk by a quarter of the thirteenth's 80 MiB, not by a hundredth.
 
-**Advice.** Rules 1 and 2 as they are; then the narrower sync with 3 and 4 as one change, if the owner wants it. Rule 4 alone is not worth a version. Rule 5 only in a form in which no two blocks wait for each other.
+**Settled on 2026-12-24.** Rules 1 and 2 are in the installed system, whose whole start of Steam writes 35.0 MiB in 3,873 writes, where it wrote 80.1 MiB before. The others are in no version:
+
+* **Rule 3 and the narrower sync:** a file that another program's sync saves today could be lost by them.
+* **Rule 4** saves too little without them.
+* **Rule 5** can come back in a form in which no two blocks wait for each other, once it is known whether `e2fsck -p` repairs by itself a directory that a cut leaves without a name.
 
 ## How it was counted
 
