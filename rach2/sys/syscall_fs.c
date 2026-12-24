@@ -9208,50 +9208,12 @@ static int xattr_fd_ref(const fd_entry_t *e, struct vfs_ref *ref)
     return rc;
 }
 
-/** Resolve an attribute path or hold its descriptor's node.
- * A followed proc descriptor link reaches its open file, including a
- * device opened with O_PATH by udev. Returns 0 with a held ref, 1 for a
- * descriptor outside the VFS, or -errno. */
-static int xattr_ref(isr_params_t *params, int how, struct vfs_ref *ref)
-{
-    fd_entry_t src;
-    char *path;
-    int dir, rc;
-
-    if (how == XATTR_FD) {
-        if (fd_peek_hold(current_proc, (int)SC_ARG(params, 0), &src) != 0)
-            return -EBADF;
-        rc = src.flags & FD_FLAG_PATH ? -EBADF : xattr_fd_ref(&src, ref);
-        fd_peek_drop(&src);
-        return rc;
-    }
-    rc = path_from_user_dir(AT_FDCWD, (const char __user *)SC_ARG(params, 0), &path, &dir);
-    if (rc)
-        return rc;
-    rc = resolve_named(path_name(path), how == XATTR_LINK ? VFS_WALK_NOFOLLOW : 0, dir, ref);
-    path_buf_put(path);
-    if (!rc && how == XATTR_FOLLOW) {
-        const struct vpath *vp = vfs_synth_vpath(ref->mnt, ref->node);
-
-        if (vp && vp->kind == VNODE_PROC_FD_LINK) {
-            struct vfs_ref target = {NULL, NULL};
-
-            rc = proc_fd_entry(vp, &src);
-            if (!rc) {
-                rc = xattr_fd_ref(&src, &target);
-                fd_peek_drop(&src);
-            }
-            vfs_ref_release(ref);
-            if (!rc)
-                *ref = target;
-        }
-    }
-    return rc;
-}
-
-/** Copy a call's arguments into kernel memory before taking a file lock.
- * The caller zeroes `a`, sets its operation, and frees attr.value on every
- * return. Empty SET values still have a non-NULL kernel buffer. */
+/** Copy a call's arguments into the kernel before its path is walked, as
+ * Linux's `path_setxattrat` and `path_getxattrat` do (fs/xattr.c in 6.18): the
+ * name, SET's flags and value, and where the others' answer goes, whose buffer
+ * `xattr_room` makes. The caller zeroes `a`, sets its operation, and frees
+ * attr.value on every return. Empty SET values still have a non-NULL kernel
+ * buffer. */
 static int xattr_args(isr_params_t *params, struct xattr_args *a)
 {
     struct vfs_xattr *arg = &a->attr;
@@ -9278,12 +9240,21 @@ static int xattr_args(isr_params_t *params, struct xattr_args *a)
     if (size > 65536 && arg->op == VFS_XATTR_SET)
         return -E2BIG;
     arg->size = size > 65536 ? 65536 : (uint32_t)size;
+    if (arg->op != VFS_XATTR_SET)
+        return 0;
     arg->value = kmalloc(arg->size ? arg->size : 1);
     if (!arg->value)
         return -ENOMEM;
-    if (arg->op == VFS_XATTR_SET && arg->size && copy_from_user(arg->value, a->user, arg->size))
-        return -EFAULT;
-    return 0;
+    return arg->size && copy_from_user(arg->value, a->user, arg->size) ? -EFAULT : 0;
+}
+
+/** Make the kernel's buffer for the answer of a GET or a LIST, once however
+ * often the call walks: 0 or -ENOMEM. */
+static int xattr_room(struct xattr_args *a)
+{
+    if (!a->attr.value)
+        a->attr.value = kmalloc(a->attr.size ? a->attr.size : 1);
+    return a->attr.value ? 0 : -ENOMEM;
 }
 
 /** Whether the attribute name `name` begins with `prefix`. */
@@ -9297,7 +9268,7 @@ static int xattr_prefix(const char *name, const char *prefix)
 }
 
 /**
- * Check access to an attribute under the inode lock, as Linux's
+ * Check access to an attribute, for a change under the inode lock, as Linux's
  * xattr_permission and the capability module's cap_inode_setxattr and
  * cap_inode_removexattr do. The security namespace is read by anyone, and
  * changed only by a privileged caller, CAP_SYS_ADMIN's, or for a file's
@@ -9339,50 +9310,190 @@ static int xattr_access(const struct vfs_ref *ref, const struct vfs_xattr *arg)
     return cred_access_ref(ref, write ? CRED_W : CRED_R, 0);
 }
 
-/** Dispatch an attribute call with copies outside the inode lock.
- * Unsupported types retain their empty LIST and -EOPNOTSUPP answers. A
- * change through a path checks its walk under the inode lock
- * (`walk_handoff`) and runs again from the walk when what the path names
- * changed meanwhile. */
+/** The answer of an attribute call on an object that keeps none: an empty LIST,
+ * and -EOPNOTSUPP for any other. */
+static int xattr_none(const struct xattr_args *a)
+{
+    return a->attr.op == VFS_XATTR_LIST ? 0 : -EOPNOTSUPP;
+}
+
+/**
+ * SET or REMOVE of the attribute `arg` of the held file `ref`, which the walk
+ * of stamp `st` found: as a writer of the mount (`fd_mount_write_begin`), so
+ * that no remount makes it read-only meanwhile, and under the file's own lock,
+ * where the walk's stamp and the access are checked, as Linux's
+ * `filename_setxattr` takes `mnt_want_write` and `vfs_setxattr` the inode's
+ * lock. 0, a negative errno, or CALL_AGAIN with nothing changed
+ * (`walk_handoff`).
+ */
+static int xattr_change(const struct vfs_ref *ref, const struct vfs_stamp *st,
+                        struct vfs_xattr *arg)
+{
+    int rc = fd_mount_write_begin(ref->mnt);
+
+    if (rc != 0)
+        return rc;
+    vfs_node_lock(ref);
+    rc = walk_handoff(st);
+    if (rc == 0)
+        rc = xattr_access(ref, arg);
+    if (rc == 0)
+        rc = vfs_xattr(ref->mnt, ref->node, arg);
+    vfs_node_unlock(ref);
+    fd_mount_write_end(ref->mnt);
+    return rc;
+}
+
+/**
+ * The attribute call `a` on the held node `ref`, which a walk of stamp `st`
+ * found, or a descriptor with a stamp of nothing. A GET and a LIST take no lock
+ * of the file, as Linux's `vfs_getxattr` and `vfs_listxattr` take none: its
+ * type keeps what they read (`vfs_xattr`). The call's answer, or CALL_AGAIN as
+ * `xattr_change` gives it.
+ */
+static int xattr_on(const struct vfs_ref *ref, const struct vfs_stamp *st, struct xattr_args *a)
+{
+    struct vfs_xattr *arg = &a->attr;
+    int rc;
+
+    if (!ref->mnt->type->ops->xattr)
+        return xattr_none(a);
+    if (arg->op >= VFS_XATTR_SET)
+        return xattr_change(ref, st, arg);
+    rc = xattr_room(a);
+    if (rc == 0)
+        rc = xattr_access(ref, arg);
+    if (rc == 0)
+        rc = vfs_xattr(ref->mnt, ref->node, arg);
+    return rc > 0 && arg->size && copy_to_user(a->user, arg->value, (uint32_t)rc) ? -EFAULT : rc;
+}
+
+/** `xattr_on` of the object the descriptor `e` is open on, a copy that holds it
+ * (`fd_peek_hold`) and is given back here. */
+static int xattr_on_fd(fd_entry_t *e, const struct vfs_stamp *st, struct xattr_args *a)
+{
+    struct vfs_ref ref = {NULL, NULL};
+    int rc = xattr_fd_ref(e, &ref);
+
+    if (rc == 0) {
+        rc = xattr_on(&ref, st, a);
+        vfs_cached_release(&ref);
+    } else if (rc == 1) {
+        rc = xattr_none(a);
+    }
+    fd_peek_drop(e);
+    return rc;
+}
+
+/** `xattr_on` of what a walk of stamp `st` found in `ref`, which keeps its
+ * hold. A link of /proc/PID/fd, followed as `how` says, leads to its open file,
+ * a device udev opened with O_PATH among them. */
+static int xattr_found(const struct vfs_ref *ref, int how, const struct vfs_stamp *st,
+                       struct xattr_args *a)
+{
+    const struct vpath *vp = how == XATTR_FOLLOW ? vfs_synth_vpath(ref->mnt, ref->node) : NULL;
+    fd_entry_t src;
+    int rc;
+
+    if (!vp || vp->kind != VNODE_PROC_FD_LINK)
+        return xattr_on(ref, st, a);
+    rc = proc_fd_entry(vp, &src);
+    return rc != 0 ? rc : xattr_on_fd(&src, st, a);
+}
+
+/** The attribute call `a` on the file at `raw`, copied once from the caller,
+ * whose walk takes no big lock (`file_walk`), walking again while changes on
+ * its path come between its walk and its change: its answer, or CALL_LOCKED
+ * with nothing done, for `xattr_locked`. */
+static int xattr_unlocked(const char *raw, int how, struct xattr_args *a)
+{
+    struct file_walk w;
+    int rc = CALL_AGAIN, tries;
+
+    for (tries = 0; rc == CALL_AGAIN && tries < NAME_TRIES; tries++) {
+        rc = file_walk(AT_FDCWD, raw, how == XATTR_FOLLOW, VFS_WALK_TABLES, &w);
+        if (rc == 0) {
+            if (a->attr.op >= VFS_XATTR_SET)
+                walk_gate(WALK_GATE_HANDOFF);
+            rc = xattr_found(&w.ref, how, &w.st, a);
+            vfs_cached_release(&w.ref);
+        }
+    }
+    return rc == CALL_AGAIN ? CALL_LOCKED : rc;
+}
+
+/** `xattr_unlocked` for a path it leaves, which this walks in the ordinary way,
+ * under the big lock while a KRFFS is mounted (`vfs_names_lock`). */
+static int xattr_locked(const char *raw, int how, struct xattr_args *a)
+{
+    const void *keeps = vfs_walk_keeps_mark();
+    int held = vfs_names_lock();
+    struct vfs_stamp st;
+    struct vfs_ref ref;
+    char *path;
+    int dir, rc;
+
+    do {
+        vfs_walk_keeps_back(keeps);
+        rc = path_from_text_dir(AT_FDCWD, raw, &path, &dir);
+        if (rc != 0)
+            break;
+        rc = resolve_named(path_name(path), how == XATTR_LINK ? VFS_WALK_NOFOLLOW : 0, dir, &ref);
+        path_buf_put(path);
+        if (rc == 0) {
+            vfs_stamp_init(&st, 0, 0);
+            if (a->attr.op >= VFS_XATTR_SET)
+                walk_taken(&st, ref.mnt);
+            rc = xattr_found(&ref, how, &st, a);
+            vfs_ref_release(&ref);
+        }
+    } while (rc == CALL_AGAIN);
+    vfs_names_unlock(held);
+    return rc;
+}
+
+/**
+ * An attribute call: `op` on the file its path names, or its descriptor, by
+ * `how`. The arguments are copied first, then the path is walked without the
+ * big lock, which only a path to a KRFFS needs; the rest runs under the locks
+ * of `xattr_change` and of the type. The answer of the operation, or a negative
+ * errno of the arguments or the path.
+ */
 static int32_t xattr_call(isr_params_t *params, int how, int op)
 {
-    struct vfs_ref ref;
-    struct vfs_stamp stamp;
+    struct vfs_stamp none;
     struct xattr_args a;
+    fd_entry_t src;
+    char *raw;
     int rc;
 
     if (!current_proc)
         return -ESRCH;
-again:
-    rc = xattr_ref(params, how, &ref);
-    if (rc)
-        return rc == 1 ? (op == VFS_XATTR_LIST ? 0 : -EOPNOTSUPP) : rc;
-    vfs_stamp_init(&stamp, 0, 0);
-    if (how != XATTR_FD && op >= VFS_XATTR_SET)
-        walk_taken(&stamp);
-    if (!ref.mnt->type->ops->xattr) {
-        vfs_ref_release(&ref);
-        return op == VFS_XATTR_LIST ? 0 : -EOPNOTSUPP;
-    }
     k_memset(&a, 0, sizeof(a));
     a.attr.op = op;
     rc = xattr_args(params, &a);
-    if (!rc) {
-        vfs_node_lock(&ref);
-        rc = walk_handoff(&stamp);
-        if (!rc)
-            rc = xattr_access(&ref, &a.attr);
-        if (!rc)
-            rc = vfs_xattr(ref.mnt, ref.node, &a.attr);
-        vfs_node_unlock(&ref);
-        if (rc > 0 && a.attr.size && op <= VFS_XATTR_LIST &&
-            copy_to_user(a.user, a.attr.value, (uint32_t)rc))
-            rc = -EFAULT;
+    if (rc == 0 && how == XATTR_FD) {
+        vfs_stamp_init(&none, 0, 0);
+        if (fd_peek_hold(current_proc, (int)SC_ARG(params, 0), &src) != 0) {
+            rc = -EBADF;
+        } else if (src.flags & FD_FLAG_PATH) {
+            fd_peek_drop(&src);
+            rc = -EBADF;
+        } else {
+            rc = xattr_on_fd(&src, &none, &a);
+        }
+    } else if (rc == 0) {
+        rc = user_text((const char __user *)SC_ARG(params, 0), &raw);
+        if (rc == 0) {
+            rc = raw ? CALL_LOCKED : -EFAULT;
+            if (raw && !bkl_held())
+                rc = xattr_unlocked(raw, how, &a);
+            if (rc == CALL_LOCKED)
+                rc = xattr_locked(raw, how, &a);
+            path_buf_put(raw);
+        }
     }
     kfree(a.attr.value);
-    vfs_ref_release(&ref);
-    if (rc == CALL_AGAIN)
-        goto again;
     return rc;
 }
 
