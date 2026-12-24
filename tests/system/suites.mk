@@ -256,22 +256,22 @@ components: harness-kernel busybox check-busybox check-dropbearmulti check-libc 
 # etude runs, and have no target here.
 # `tests/run bigmem`: all of an x86-64 machine's eight gigabytes is counted,
 # and a program's pages fill memory past what lies below 4 GiB and read back
-# as written; 4 GiB of them go by one madvise and one munmap with no hold of
-# the big lock of 16 ms or more; without 1 GiB pages, 72 GiB is counted to
-# the direct map's 64 GiB. They are the machine cases of
-# tests/cases/machine.bigmem.json, which etude runs, and have no target here.
+# as written; 4 GiB of them go by one madvise and one munmap and give their
+# frames back; without 1 GiB pages, 72 GiB is counted to the direct map's
+# 64 GiB. They are the machine cases of tests/cases/machine.bigmem.json, which
+# etude runs, and have no target here.
 # The 72 GiB case boots only where the site's policy has the line
 # `boundary_lazy bigmem-boundary-v1`, and elsewhere ends incomplete before
 # its machine starts.
 # `tests/run memory`: the kernel's account of physical memory at three sizes,
 # memprobe at the two ends of the range and frame allocations failed at the low
-# one, 2 GiB on i686 let go and unmapped with no hold of the big lock of 16 ms
-# or more, the string routines swept, a machine of 8 MiB refused and kernel
-# stacks run out. They are the machine cases of tests/cases/machine.memory.json,
-# which etude runs, and have no target here. The case of 8 MiB boots the
-# recovery kernel with an image of its own: the recovery manifest less the Wi-Fi
-# programs, mke2fs and resize2fs, none of which runs before the kernel refuses
-# the machine, in 5 MiB. Both kernels end past 8 MiB, so the loader's entry
+# one, 2 GiB on i686 let go and unmapped with every frame given back, the
+# string routines swept, a machine of 8 MiB refused and kernel stacks run out.
+# They are the machine cases of tests/cases/machine.memory.json, which etude
+# runs, and have no target here. The case of 8 MiB boots the recovery kernel
+# with an image of its own: the recovery manifest less the Wi-Fi programs,
+# mke2fs and resize2fs, none of which runs before the kernel refuses the
+# machine, in 5 MiB. Both kernels end past 8 MiB, so the loader's entry
 # refuses the machine; a kernel that ended below it would leave the image past
 # the end of memory and less than the 1 MiB the memory report requires the
 # kernel to manage. The copy keeps the manifest's name, by which

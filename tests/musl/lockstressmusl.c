@@ -1,10 +1,9 @@
 /*
- * lockstressmusl: race the paths that run without the big lock, mode by
- * mode, and check what each returns; with -u, check that debugfs's
- * bkl/calls counts no hold of the big lock for the calls named.
+ * lockstressmusl: race the kernel's paths against each other, mode by mode,
+ * and check what each returns.
  *
  * Usage: lockstressmusl [-n SCALE] [-t SECONDS] [-m MODE[,MODE]...]
- *                       [-C DIR] [-u CALL]...
+ *                       [-C DIR]
  *
  * Every mode runs once, in the order below, or those -m names. -n
  * multiplies each mode's rounds (1 by default), and -t runs the modes again
@@ -73,16 +72,8 @@
  *            signalled (drivers/dma-buf/dma-buf.c:253-321). Not run without
  *            a vgem device, which the kernel registers at startup.
  *
- * A CALL of -u is a system call by name in this program's ABI, a number as
- * syscall:N, an entry vector as vector:N, an ioctl request as ioctl:0xN, or
- * page_fault for vector 14. On i386, newfstatat names fstatat64 and mmap
- * mmap2, the calls the C library makes in their place. The assertion
- * `calls` holds when, over the modes run, bkl/calls counts the call and no
- * hold of the big lock that an entry of it began (debugfs(5)); the
- * program's own reading of the file uses lseek and readv, which -u
- * refuses. The report's group `calls` is `checked` with -u and
- * `unchecked`, without the assertion, otherwise; the group `vgem` is
- * `present`, with the drm mode's assertion, or `absent` without it.
+ * The report's group `vgem` is `present`, with the drm mode's assertion, or
+ * `absent` without it.
  *
  * Prints "LOCKSTRESSMUSL OK" and exits 0, or "LOCKSTRESSMUSL FAIL: " and the
  * modes that failed and exits 1; 2 for a wrong usage.
@@ -121,14 +112,11 @@ extern char **environ;
 #define FUTEX_CMP_REQUEUE     4
 #define FUTEX_PRIVATE         128
 #define MAX_THREADS           64
-#define MAX_CALLS             32
-#define CALLS_TEXT            (256u << 10)
 #define POLL_PIPES            64
 #define BIG_WRITE             (256u << 10)
 #define SHARE_PAGES           16u
 #define STAT_FILES            16
 #define REAP_BATCH            8
-#define VECTOR_PAGE_FAULT     14
 #define VGEM_FENCE_WRITE      1u
 #define DRM_IOCTL_VERSION     _IOWR('d', 0x00, struct drm_version)
 #define DRM_IOCTL_PRIME_H2FD  _IOWR('d', 0x2d, struct drm_prime_handle)
@@ -194,20 +182,6 @@ static pthread_mutex_t why_lock = PTHREAD_MUTEX_INITIALIZER;
 static int ncpu = 1;
 static long scale = 1;
 static const char *dir = ".";
-
-/* The calls -u names: the kind and number of the line of bkl/calls, and
- * the counts of the snapshots before and after the modes. */
-struct call {
-    const char *arg;
-    const char *kind; /* "syscall", "vector" or "ioctl" */
-    unsigned long number;
-    unsigned long long calls[2], holds[2];
-    int found[2];
-};
-static struct call ucalls[MAX_CALLS];
-static int nucalls;
-static int calls_fd = -1;
-static char calls_text[CALLS_TEXT];
 
 /* A guarded access: the handler of SIGSEGV and SIGBUS jumps back to the
  * thread's `guard_jb` when the fault's address is in [guard_lo, guard_hi). */
@@ -2180,200 +2154,8 @@ out:
 }
 
 /* ------------------------------------------------------------------------
- * The calls of -u, and the run.
+ * The run.
  */
-
-/* The system calls -u names, by this ABI's number. */
-static const struct {
-    const char *name;
-    long nr;
-} call_names[] = {
-    {"read", SYS_read},
-    {"write", SYS_write},
-    {"writev", SYS_writev},
-    {"close", SYS_close},
-    {"openat", SYS_openat},
-    {"ioctl", SYS_ioctl},
-    {"poll", SYS_poll},
-    {"ppoll", SYS_ppoll},
-    {"epoll_wait", SYS_epoll_wait},
-    {"epoll_pwait", SYS_epoll_pwait},
-    {"epoll_ctl", SYS_epoll_ctl},
-    {"dup2", SYS_dup2},
-    {"dup3", SYS_dup3},
-    {"pipe2", SYS_pipe2},
-    {"fcntl", SYS_fcntl},
-    {"munmap", SYS_munmap},
-    {"mprotect", SYS_mprotect},
-    {"madvise", SYS_madvise},
-    {"futex", SYS_futex},
-    {"sched_yield", SYS_sched_yield},
-    {"sched_setaffinity", SYS_sched_setaffinity},
-    {"wait4", SYS_wait4},
-    {"exit", SYS_exit},
-    {"exit_group", SYS_exit_group},
-    {"clone", SYS_clone},
-    {"pread64", SYS_pread64},
-    {"pwrite64", SYS_pwrite64},
-    {"ftruncate", SYS_ftruncate},
-    {"getpid", SYS_getpid},
-    {FSTATAT_NAME, FSTATAT_NR},
-#ifdef SYS_mmap2
-    {"mmap", SYS_mmap2},
-    {"mmap2", SYS_mmap2},
-#else
-    {"mmap", SYS_mmap},
-#endif
-#ifndef SYS_newfstatat
-    {"newfstatat", FSTATAT_NR},
-#endif
-#ifdef SYS_futex_time64
-    {"futex_time64", SYS_futex_time64},
-#endif
-#ifdef SYS_ftruncate64
-    {"ftruncate64", SYS_ftruncate64},
-#endif
-#ifdef SYS_fcntl64
-    {"fcntl64", SYS_fcntl64},
-#endif
-#ifdef SYS_pipe
-    {"pipe", SYS_pipe},
-#endif
-};
-
-/** Add the call `arg` of -u to `ucalls`; 0, or -1 when it names none or one
- * the program's reading of bkl/calls makes. */
-static int add_call(const char *arg)
-{
-    struct call *c;
-    char *end;
-    unsigned int i;
-
-    if (nucalls == MAX_CALLS) {
-        return -1;
-    }
-    c = &ucalls[nucalls];
-    memset(c, 0, sizeof(*c));
-    c->arg = arg;
-    end = NULL;
-    if (strncmp(arg, "syscall:", 8) == 0) {
-        c->kind = "syscall";
-        c->number = strtoul(arg + 8, &end, 0);
-    } else if (strncmp(arg, "vector:", 7) == 0) {
-        c->kind = "vector";
-        c->number = strtoul(arg + 7, &end, 0);
-    } else if (strncmp(arg, "ioctl:", 6) == 0) {
-        c->kind = "ioctl";
-        c->number = strtoul(arg + 6, &end, 16);
-    } else if (strcmp(arg, "page_fault") == 0) {
-        c->kind = "vector";
-        c->number = VECTOR_PAGE_FAULT;
-    } else {
-        for (i = 0; i < sizeof(call_names) / sizeof(call_names[0]); i++) {
-            if (strcmp(arg, call_names[i].name) == 0) {
-                c->kind = "syscall";
-                c->number = (unsigned long)call_names[i].nr;
-                break;
-            }
-        }
-        if (!c->kind) {
-            return -1;
-        }
-    }
-    if (end && (end == strchr(arg, ':') + 1 || *end != '\0')) {
-        return -1;
-    }
-    if (strcmp(c->kind, "syscall") == 0 &&
-        (c->number == (unsigned long)SYS_lseek || c->number == (unsigned long)SYS_readv)) {
-        return -1;
-    }
-    /* bkl/calls counts a call numbered 512 or more as 512. */
-    if (strcmp(c->kind, "syscall") == 0 && c->number > 512) {
-        c->number = 512;
-    }
-    nucalls++;
-    return 0;
-}
-
-/** Read bkl/calls through its descriptor, with lseek and readv alone, into
- * snapshot `at` of each call of -u; 0, or -1 when it cannot be read. */
-static int calls_snapshot(int at)
-{
-    struct iovec iov;
-    ssize_t n, got = 0;
-    char *line, *next, kind[16];
-    unsigned long long num, calls, holds;
-    int i;
-
-    if (lseek(calls_fd, 0, SEEK_SET) != 0) {
-        return -1;
-    }
-    do {
-        iov.iov_base = calls_text + got;
-        iov.iov_len = sizeof(calls_text) - 1 - (size_t)got;
-        n = readv(calls_fd, &iov, 1);
-        got += n > 0 ? n : 0;
-    } while (n > 0 && (size_t)got < sizeof(calls_text) - 1);
-    if (n < 0) {
-        return -1;
-    }
-    calls_text[got] = '\0';
-    for (line = calls_text; line && *line; line = next) {
-        next = strchr(line, '\n');
-        if (next) {
-            *next++ = '\0';
-        }
-        if (sscanf(line, "%15s %lli %llu %*u %llu", kind, (long long *)&num, &calls, &holds) != 4) {
-            continue;
-        }
-        for (i = 0; i < nucalls; i++) {
-            if (strcmp(kind, ucalls[i].kind) == 0 && num == ucalls[i].number) {
-                ucalls[i].calls[at] = calls;
-                ucalls[i].holds[at] = holds;
-                ucalls[i].found[at] = 1;
-            }
-        }
-    }
-    return 0;
-}
-
-/** Judge `calls`: each call of -u counted, and with no hold, between the
- * snapshots; 0 when it held, -1 otherwise. */
-static int calls_judge(void)
-{
-    char why[160];
-    unsigned long long dc, dh;
-    int i;
-
-    why[0] = '\0';
-    for (i = 0; i < nucalls; i++) {
-        struct call *c = &ucalls[i];
-
-        if (!c->found[1]) {
-            /* An ioctl request takes its line at its first call. */
-            dc = dh = 0;
-        } else {
-            dc = (c->calls[1] - c->calls[0]) & 0xffffffffull;
-            dh = (c->holds[1] - c->holds[0]) & 0xffffffffull;
-        }
-        printf(strcmp(c->kind, "ioctl") == 0
-                   ? "lockstressmusl: calls: %s (%s %#lx): %llu calls, %llu holds\n"
-                   : "lockstressmusl: calls: %s (%s %lu): %llu calls, %llu holds\n",
-               c->arg, c->kind, c->number, dc, dh);
-        if (why[0] == '\0' && dc == 0) {
-            snprintf(why, sizeof(why), "%s was not called", c->arg);
-        } else if (why[0] == '\0' && dh != 0) {
-            snprintf(why, sizeof(why), "%s took the big lock %llu times in %llu calls", c->arg, dh,
-                     dc);
-        }
-    }
-    if (why[0]) {
-        report_fail("calls", why);
-        return -1;
-    }
-    report_pass("calls");
-    return 0;
-}
 
 static void (*const mode_fn[NMODES])(void) = {mode_switch, mode_poll,  mode_close, mode_unmap,
                                               mode_fault,  mode_share, mode_reap,  mode_requeue,
@@ -2400,7 +2182,7 @@ static int select_modes(char *list)
 static int usage(void)
 {
     fprintf(stderr, "usage: lockstressmusl [-n SCALE] [-t SECONDS] [-m MODE[,MODE]...] "
-                    "[-C DIR] [-u CALL]...\n");
+                    "[-C DIR]\n");
     return 2;
 }
 
@@ -2410,7 +2192,7 @@ static int parse_args(int argc, char **argv, long *seconds)
 {
     int opt, m, any = 0;
 
-    while ((opt = getopt(argc, argv, "n:t:m:C:u:")) != -1) {
+    while ((opt = getopt(argc, argv, "n:t:m:C:")) != -1) {
         if (opt == 'n' && (scale = strtol(optarg, NULL, 10)) >= 1) {
             continue;
         }
@@ -2425,12 +2207,8 @@ static int parse_args(int argc, char **argv, long *seconds)
             any = 1;
             continue;
         }
-        if (opt == 'u' && add_call(optarg) == 0) {
-            continue;
-        }
-        if (opt == 'm' || opt == 'u') {
-            fprintf(stderr, "lockstressmusl: -%c %s: no such %s\n", opt, optarg,
-                    opt == 'm' ? "mode" : "call, or one the program's reading of bkl/calls makes");
+        if (opt == 'm') {
+            fprintf(stderr, "lockstressmusl: -m %s: no such mode\n", optarg);
         }
         return usage();
     }
@@ -2502,10 +2280,8 @@ static int report_drm(void)
     return 0;
 }
 
-/** Report each mode, and `calls`, which `calls_ok` says could be read, in
- * the branch of the group `calls` that -u chose; 0 when every assertion run
- * held, -1 otherwise. */
-static int report_results(int calls_ok)
+/** Report each mode; 0 when every assertion run held, -1 otherwise. */
+static int report_results(void)
 {
     int m, failed = 0;
 
@@ -2520,14 +2296,8 @@ static int report_results(int calls_ok)
         }
     }
     failed |= report_drm() != 0;
-    report_branch("calls", nucalls ? "checked" : "unchecked");
-    if (nucalls && !calls_ok) {
-        report_fail("calls", "/sys/kernel/debug/bkl/calls cannot be read");
-    } else if (nucalls && calls_judge() != 0) {
-        calls_ok = 0;
-    }
     report_end();
-    if (!failed && calls_ok) {
+    if (!failed) {
         return 0;
     }
     printf("LOCKSTRESSMUSL FAIL:");
@@ -2536,7 +2306,7 @@ static int report_results(int calls_ok)
             printf(" %s", mode_names[m]);
         }
     }
-    printf("%s\n", calls_ok ? "" : " calls");
+    putchar('\n');
     return -1;
 }
 
@@ -2545,7 +2315,6 @@ int main(int argc, char **argv)
 {
     struct sigaction sa;
     long seconds = 0;
-    int calls_ok = 1;
 
     if (parse_args(argc, argv, &seconds) != 0) {
         return 2;
@@ -2567,18 +2336,8 @@ int main(int argc, char **argv)
 
     report_begin(report_case(environ, "guest.ia32.lockstressmusl"));
     printf("lockstressmusl: %d processors, scale %ld\n", ncpu, scale);
-    if (nucalls) {
-        calls_fd = open("/sys/kernel/debug/bkl/calls", O_RDONLY);
-        if (calls_fd < 0 || calls_snapshot(0) != 0) {
-            fprintf(stderr, "lockstressmusl: /sys/kernel/debug/bkl/calls: %s\n", strerror(errno));
-            calls_ok = 0;
-        }
-    }
     run_modes(seconds);
-    if (nucalls && calls_ok && calls_snapshot(1) != 0) {
-        calls_ok = 0;
-    }
-    if (report_results(calls_ok) != 0) {
+    if (report_results() != 0) {
         return 1;
     }
     puts("LOCKSTRESSMUSL OK");

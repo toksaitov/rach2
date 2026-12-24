@@ -9,7 +9,7 @@
  * lost is a round that never ends, and the run stops there with the row's
  * name as its last line. Two pairs play at once, each thread on a processor
  * of its own where the machine has four, so that each pair also finds the
- * kernel's big lock taken by the other.
+ * network stack's locks taken by the other.
  *
  * The two threads set off together, and a delay that differs from round to
  * round holds back the waiter or the sender, by up to twice the time the

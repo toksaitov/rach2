@@ -22,13 +22,12 @@
 # Build the kernel and the image first with
 # `make ARCH=x86_64 os-real-image`, or ARCH=i686 for that architecture;
 # KERNEL names another kernel to boot with the tree's image.
-# Under KVM the guest's processor is the host's with an invariant TSC, which
-# the big lock's measurement needs, or CPU, QEMU's -cpu, when given, such as
-# `host,invtsc=on,avx512f=off,pku=off` for the Lenovo's floating-point state;
-# under TCG its holds read 0. Root logs in
-# with the clone's key, krffs/rach2_demo_ed25519:
+# Under KVM the guest's processor is the host's with an invariant TSC, or
+# CPU, QEMU's -cpu, when given, such as `host,invtsc=on,avx512f=off,pku=off`
+# for the Lenovo's floating-point state. Root logs in with the clone's key,
+# krffs/rach2_demo_ed25519:
 #
-#   sh tools/lenovo/memaccept/accept.sh run -x ping,rdp -c 2,3,4,5 \
+#   sh tools/lenovo/memaccept/accept.sh run -x ping,rdp -c 2,3,4 \
 #       -k krffs/rach2_demo_ed25519 -p 2222 127.0.0.1
 
 set -eu
