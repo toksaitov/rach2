@@ -4771,16 +4771,26 @@ int paging_frame_group(uintptr_t phys)
     return _frame_charge && frame < _frames_number ? _frame_charge[frame] : 0;
 }
 
+/** Whether the pool, which had no frame for the caller, is to be looked at
+ * once more: the lists of all processors gave it some, or gave none for the
+ * first time, `*last` being 0 before, since another processor may have
+ * emptied them into the pool after the caller's look, as Linux tries once
+ * more after a drain whatever it gave (mm/page_alloc.c:4522). */
+static int lists_gave(int *last)
+{
+    return paging_lists_drain() != 0 || (*last)++ == 0;
+}
+
 int paging_frames_exhausted(void)
 {
     uint32_t flags;
-    int none;
+    int none, last = 0;
 
     do {
         flags = spin_lock_irqsave(&frame_lock);
         none = _free_frames == _free_window_frames && _free_window_frames <= WINDOW_KEEP;
         spin_unlock_irqrestore(&frame_lock, flags);
-    } while (none && paging_lists_drain() != 0);
+    } while (none && lists_gave(&last));
     return none || !mem_would_take(1);
 }
 
@@ -5105,6 +5115,7 @@ static uintptr_t frame_any(int anon)
 {
     uintptr_t frame = list_take();
     uint32_t flags;
+    int last = 0;
 
     if (frame < _frames_number) {
         (void)anon_mark(frame, anon);
@@ -5118,7 +5129,7 @@ static uintptr_t frame_any(int anon)
             frame_take(frame);
         }
         spin_unlock_irqrestore(&frame_lock, flags);
-    } while (frame >= _frames_number && paging_lists_drain() != 0);
+    } while (frame >= _frames_number && lists_gave(&last));
     if (frame < _frames_number && anon) {
         (void)anon_mark(frame, 1);
     }
@@ -5195,13 +5206,14 @@ static uintptr_t pool_take_run(uint32_t count)
 uintptr_t alloc_frames(uint32_t count)
 {
     uintptr_t frame;
+    int last = 0;
 
     if (count == 0 || framefail_now() || !mem_may_take(0)) {
         return 0;
     }
     do {
         frame = pool_take_run(count);
-    } while (frame >= _frames_number && paging_lists_drain() != 0);
+    } while (frame >= _frames_number && lists_gave(&last));
     return frame < _frames_number ? frame * PAGE_SIZE : 0;
 }
 
@@ -5214,6 +5226,7 @@ uintptr_t alloc_frame_below(uint64_t limit)
 {
     uintptr_t frame, top, end;
     uint32_t flags;
+    int last = 0;
 
     if ((uint64_t)_frames_number * PAGE_SIZE <= limit) {
         return alloc_frame();
@@ -5234,7 +5247,7 @@ uintptr_t alloc_frame_below(uint64_t limit)
             frame_take(frame);
         }
         spin_unlock_irqrestore(&frame_lock, flags);
-    } while (frame >= top && paging_lists_drain() != 0);
+    } while (frame >= top && lists_gave(&last));
     return frame < top ? frame * PAGE_SIZE : 0;
 }
 
