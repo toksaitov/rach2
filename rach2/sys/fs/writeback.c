@@ -199,7 +199,7 @@ static void flusher_main(void)
             last_turn = now;
             if (now - last_pages >= period) {
                 last_pages = now;
-                filemap_sync_all();
+                mapped_pass();
                 if (pc_backed()) {
                     bkl_enter();
                     (void)pc_sync();

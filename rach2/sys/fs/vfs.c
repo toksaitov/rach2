@@ -6514,8 +6514,8 @@ int vfs_given_write(const struct vfs_mount *mnt)
  * Enter the mount in slot `i` for the flusher: `*m` set to it, or to NULL for
  * a slot whose mount has nothing of its own to write, a bind, one with no
  * device and one whose device has gone among them, or is not active. 1, or 0
- * past the table's end. The big lock need not be held. The slot is read under
- * the table's lock and the mount entered in the same RCU read section, so that
+ * past the table's end. The big lock need not be held. The slot is read and
+ * the mount entered in one RCU read section, so that
  * its record, freed a grace period after it leaves the table
  * (`mount_release`), is there until the visit keeps it, as Linux takes a
  * superblock off its list and a hold of it under `sb_lock`
@@ -6523,14 +6523,11 @@ int vfs_given_write(const struct vfs_mount *mnt)
  */
 static int writeback_enter(int i, struct vfs_mount **m)
 {
-    uint32_t flags;
     int more;
 
     rcu_read_lock();
-    flags = spin_lock_irqsave(&mount_table_lock);
-    more = i < mount_slots;
-    *m = more ? mounts[i] : NULL;
-    spin_unlock_irqrestore(&mount_table_lock, flags);
+    more = i < vfs_mount_slots();
+    *m = more ? mount_slot(i) : NULL;
     if (*m && ((*m)->state != VFS_ACTIVE || !(*m)->dev || (*m)->bind_of || vfs_mount_gone(*m) ||
                vfs_enter(*m) != 0)) {
         *m = NULL;

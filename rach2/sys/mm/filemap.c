@@ -2402,17 +2402,19 @@ static int dshare_write_all(int wait)
     struct dshare *ds;
     int passed = 0;
 
-    int entered;
-
     for (;;) {
+        uint64_t made;
+        int refused;
+
         rcu_read_lock();
         ds = dshare_walk_next(&w);
-        entered = ds && vfs_enter(ds->mnt) == 0;
+        refused = ds && vfs_enter_sync(ds->mnt, &end) != 0;
         rcu_read_unlock();
         if (!ds) {
-            return;
+            return passed;
         }
-        if (entered) {
+        made = ds->made;
+        if (!refused) {
             (void)dshare_sync(ds, 0, 0xFFFFFFFFu, NULL, 0);
             vfs_leave(ds->mnt);
         }
@@ -2425,7 +2427,6 @@ static int dshare_write_all(int wait)
             }
         }
     }
-    return passed;
 }
 
 void filemap_sync_all(void)
