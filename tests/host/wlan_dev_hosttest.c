@@ -28,6 +28,7 @@
  * host-deps: tests/host/compat/rcu_none.c
  * host-deps: tests/host/compat/net_config_none.c
  * host-deps: tests/host/compat/mutex_none.c
+ * host-deps: tests/host/compat/bind_host.c
  */
 #include "network/wireless/wiphy.h"
 #include "network/wireless/data.h"
