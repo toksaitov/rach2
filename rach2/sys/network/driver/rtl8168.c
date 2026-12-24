@@ -1717,7 +1717,6 @@ static void r8168_interrupts_enable(void)
         return;
     }
     register_isr_handler((uint8_t)vector, rtl8168_isr, "rtl8168");
-    isr_register_flags((uint8_t)vector, rtl8168_isr, ISR_UNLOCKED);
     if (pci_msi_enable(&r8168_pci, (uint8_t)vector) != 0) {
         klog(KLOG_INFO, "rtl8168", "interrupts: polled, the card sends no messages");
         isr_free_vector(vector);

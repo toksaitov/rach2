@@ -1339,7 +1339,6 @@ int ata_init(void)
         spin_lock_init(&ch->lock, "ata_port_lock");
         wait_queue_init(&ch->wq);
         register_isr_handler((uint8_t)(ATA_VECTOR_BASE + ch->irq), ata_irq, "ata");
-        isr_register_flags((uint8_t)(ATA_VECTOR_BASE + ch->irq), ata_irq, ISR_UNLOCKED);
         /* Device control with nIEN clear: the channel raises its interrupt. */
         ata_io->out8(ch->ctrl, 0x00);
         for (s = 0; s < 2; s++) {

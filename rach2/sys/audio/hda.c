@@ -2601,7 +2601,6 @@ static void hda_msi_start(void)
         return;
     }
     register_isr_handler((uint8_t)msi_vector, hda_irq_handler, "hda");
-    isr_register_flags((uint8_t)msi_vector, hda_irq_handler, ISR_UNLOCKED);
     if (pci_msi_enable(&hda_pci, (uint8_t)msi_vector) != 0) {
         isr_free_vector(msi_vector);
         msi_vector = -1;
@@ -2621,8 +2620,6 @@ static void hda_irq_start(void)
 {
     if (hda_pci.irq > 0 && hda_pci.irq < 16) {
         register_isr_handler((uint8_t)IRQ_VECTOR(hda_pci.irq), hda_irq_handler, "hda");
-        isr_register_flags((uint8_t)IRQ_VECTOR(hda_pci.irq), hda_irq_handler, ISR_UNLOCKED);
-
         hda_write32(HDA_INTCTL, hda_intctl());
     }
     hda_msi_start();

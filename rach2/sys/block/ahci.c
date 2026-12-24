@@ -2315,7 +2315,6 @@ void ahci_start(void)
         return;
     }
     register_isr_handler((uint8_t)ahci_vector, ahci_handler, "ahci");
-    isr_register_flags((uint8_t)ahci_vector, ahci_handler, ISR_UNLOCKED);
     if (pci_msi_enable(&ahci_pci, (uint8_t)ahci_vector) != 0) {
         klog(KLOG_INFO, "ahci", "polled: the controller has no message capability");
         isr_free_vector(ahci_vector);

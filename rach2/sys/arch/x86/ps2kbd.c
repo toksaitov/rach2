@@ -766,7 +766,6 @@ void kbd_init(void)
     kbd_next();
     spin_unlock_irqrestore(&kbd_lock, flags);
     set_isr_handler(33, &kbd_irq, "kbd");
-    isr_register_flags(33, &kbd_irq, ISR_UNLOCKED);
     pic_unmask_irq(1);
 }
 
