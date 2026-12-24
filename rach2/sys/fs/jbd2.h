@@ -231,7 +231,9 @@ void jbd2_stop(struct jbd2_handle *h);
 int jbd2_access(struct jbd2_handle *h, struct bbuf *b, uint32_t at, uint32_t len, int fresh);
 
 /** The change `jbd2_access` gave leave for is made, `b` held since: the cache
- * keeps the block from its place until the commit (`bcache_journal_hold`). */
+ * keeps the block from its place until the commit (`bcache_journal_hold`).
+ * Without that leave, a defect of the caller, which is logged, the bytes go
+ * nowhere and the journal is aborted. */
 void jbd2_dirty(struct jbd2_handle *h, struct bbuf *b, uint32_t at, uint32_t len);
 
 /**
