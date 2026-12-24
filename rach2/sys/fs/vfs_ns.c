@@ -102,8 +102,10 @@ int vfs_mount_view_move(struct vfs_mount *m, uint32_t id)
 
 int vfs_mount_detached(const struct vfs_mount *m)
 {
+    uint32_t flags = vfs_table_lock(); /* an unmount may take the last view */
     int id = vfs_mount_ns_id(m);
 
+    vfs_table_unlock(flags);
     return id >= 0 && mntns_id_detached((uint32_t)id);
 }
 

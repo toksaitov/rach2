@@ -10531,13 +10531,16 @@ int vfs_remount(struct vfs_mount *named, uint32_t flags, const char *options)
 
 /** Whether the mount `m`, which a walk of the stamp `st` gave and which is
  * still in the table, may be changed for that walk: nothing has changed since,
- * or `m` is active and in the caller's view, which is all that Linux asks once
- * it has `namespace_sem` (`check_mnt`, fs/namespace.c). A record of KRFFS moves
- * the nodes a walk gave, so with one the stamp alone answers. 0 sends the call
- * to walk again. Under the tree lock, or with the mounts' namespaces held. */
+ * or `m` is active and in the caller's view or a detached tree, which is all
+ * that Linux asks once it has `namespace_sem` (`check_mnt` and `is_anon_ns`,
+ * fs/namespace.c). A record of KRFFS moves the nodes a walk gave, so with one
+ * the stamp alone answers. 0 sends the call to walk again. Under the tree lock,
+ * or with the mounts' namespaces held. */
 static int mount_still(const struct vfs_stamp *st, const struct vfs_mount *m)
 {
-    return vfs_stamp_holds(st) || (m->state == VFS_ACTIVE && vfs_mount_seen(m) && !mounts_big()) ||
+    return vfs_stamp_holds(st) ||
+           (m->state == VFS_ACTIVE && (vfs_mount_seen(m) || vfs_mount_detached(m)) &&
+            !mounts_big()) ||
            vfs_stamp_still(st);
 }
 
@@ -10864,7 +10867,6 @@ static int resolve_fd_path(const struct vfs_ref *start, const char *path, int fl
     const int kept = VFS_WALK_MOUNT | VFS_WALK_NOFOLLOW;
     const struct vpath *vp;
     struct vfs_ref object;
-    int big;
 
     fw->kept = NULL;
     if (rc != 0) {
@@ -10875,15 +10877,9 @@ static int resolve_fd_path(const struct vfs_ref *start, const char *path, int fl
         return 0;
     }
     walk_unlock(ref->mnt, (flags & VFS_WALK_LOCK) != 0);
-    big = !bkl_held(); /* the descriptor's process and its name */
-    if (big) {
-        bkl_enter();
-    }
     rc = procfs_fd_ref(vp, &object, fw->path, fd_how(flags), &fw->kept);
     vfs_ref_release(ref);
-    rc = rc != 0 ? rc : fd_walk_end(&object, flags, ref, fw);
-    node_unlock(big);
-    return rc;
+    return rc != 0 ? rc : fd_walk_end(&object, flags, ref, fw);
 }
 
 /** Walk to the place `at`, with the flags of `resolve_fd_path` and its
@@ -10895,22 +10891,17 @@ static int place_walk(const struct vfs_place *at, int flags, struct vfs_ref *ref
 {
     struct vfs_ref object;
     uint64_t seq;
-    int big, rc;
+    int rc;
 
     if (at->path) {
         return resolve_fd_path(NULL, at->path, flags | (at->nofollow ? VFS_WALK_NOFOLLOW : 0), ref,
                                record, fw);
     }
     vfs_seq_wait(&seq);
-    big = !bkl_held(); /* the descriptor's name */
-    if (big) {
-        bkl_enter();
-    }
     rc = procfs_own_fd_ref(at->fd, &object, fw->path, fd_how(flags), &fw->kept);
     if (rc == 0) {
         rc = fd_walk_end(&object, flags, ref, fw);
     }
-    node_unlock(big);
     vfs_stamp_set(seq, 1);
     return rc;
 }

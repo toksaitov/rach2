@@ -131,6 +131,7 @@ static void ia32_unlock_file_calls(void)
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_fstatfs);
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_statfs64);
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_fstatfs64);
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_ustat);
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_chown16);
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_lchown16);
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_fchown16);
