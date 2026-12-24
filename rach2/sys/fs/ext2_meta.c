@@ -427,6 +427,18 @@ static int file_data(uint32_t owner, int level, int kind)
     return owner != 0 && level == 0 && (kind == READ_DATA || kind == READ_QUIET);
 }
 
+/** Mark to be written the volume's blocks that hold the bytes [`at`, `at` +
+ * `len`) of the held buffer `b`, data of file `owner` on a volume with a
+ * journal: those alone, since another block of the buffer may be another
+ * file's, whose commit looks for its own mark, or the journal's. */
+void ext2_data_mark(const struct ext2_mount *em, struct bbuf *b, uint32_t at, uint32_t len,
+                    uint32_t owner)
+{
+    uint32_t mask = em->block_size - 1, first = at & ~mask;
+
+    bcache_dirty_part(b, first, ((at + len + mask) & ~mask) - first, owner);
+}
+
 /**
  * Write through or mark dirty the held buffer `b`, just changed by
  * `ext2_write_owned` for `owner`, as the way `sync` (WRITE_WAY's bits), the
@@ -575,9 +587,12 @@ int ext2_write_owned(struct ext2_mount *em, uint32_t owner, uint64_t off, const 
         }
         (void)ext2_writeback_copy(em, (uint32_t)blk, at, b->data + at, take, 1);
         later = sync == WRITE_DURABLE && !logged && !ext2_em_strict(em);
-        rc = logged ? 0 : write_mark(em, b, owner, sync, level, kind);
         if (logged) {
             (void)ext2_tx_dirty(em, b, at, take);
+        } else if (em->journal) {
+            ext2_data_mark(em, b, at, take, owner);
+        } else {
+            rc = write_mark(em, b, owner, sync, level, kind);
         }
         bcache_release(b);
         if (rc == 0 && later) {

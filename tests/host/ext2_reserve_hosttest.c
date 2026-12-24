@@ -736,6 +736,15 @@ void bcache_dirty_owned(struct bbuf *buffer, uint64_t owner)
     bcache_dirty(buffer);
 }
 
+/** Count the write as `bcache_dirty` does; the model keeps no parts. */
+void bcache_dirty_part(struct bbuf *buffer, uint32_t at, uint32_t len, uint64_t owner)
+{
+    (void)at;
+    (void)len;
+    (void)owner;
+    bcache_dirty(buffer);
+}
+
 /** Count the write as `bcache_dirty` does; the model keeps no level. */
 void bcache_dirty_pointer(struct bbuf *buffer, uint64_t owner, int level)
 {
