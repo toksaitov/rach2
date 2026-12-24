@@ -331,8 +331,8 @@ int mm_get_live(struct mm *mm);
  * freed, so that the walks, which run without the big lock
  * (`free_user_pages`), work on tables nothing else reaches: a holder that is
  * not a user, as reclaim is, reads the directory under that lock and finds
- * none, as after the put. The end takes the big lock itself for what needs
- * it, the ranges and the files.
+ * none, as after the put. The end takes the big lock itself for a file
+ * whose release needs it.
  * Linux's exit_mmap likewise frees the regions with preemption on and the
  * space unreachable (mm/mmap.c:1957-1969).
  */

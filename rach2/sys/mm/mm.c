@@ -418,7 +418,7 @@ static void mm_end_files(struct mm *mm)
 
 /**
  * End the space `mm`, whose last user has gone (`mm_put`), without the big
- * lock but for the ranges of drivers and the files. The directory goes with
+ * lock but for a file whose release needs it. The directory goes with
  * the regions' lock held to write, which waits for a take of reclaim
  * (`rmap_unmap_as`), the one that may still have found the space, by its
  * record in the reverse map; the counts of the pages are cleared after it,
