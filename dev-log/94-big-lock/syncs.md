@@ -93,7 +93,7 @@ The two rows left force no protection. `mapped` has syncs meet pages that are be
 ## What is left
 
 * **A KRFFS**, with #6945.
-* **The making and the end of a mount and the remounts**, with #6954. The write-back of a volume's mapped pages at its unmount still runs under the big lock.
+* **The making and the end of a mount and the remounts** left the lock with #6954 ([volumes.md](volumes.md)), and with them the write-back of a volume's mapped pages at its unmount.
 
 ## Running the programs
 

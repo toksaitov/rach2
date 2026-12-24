@@ -3,7 +3,7 @@
 The part of 94-9 of [the plan](plan.md) for what `syscall_fs.c` and `fs/` had left (#6934), written on 24 December 2026 and read beside Linux 6.18.67. The code is on `later/names-left` and joined on `later/lock-out`, up to 4327f46b32. All of it ran in QEMU on the testing host and nothing on the LENOVO.
 
 * **Done:** `unlink`, `openat2`, the calls on the root and the working directory, `statfs`, the calls that make a mount in steps, names below an open directory of `/proc`, `/sys` and `/dev`, inotify, the four small types in memory, the nodes that drivers register in `/dev`, the walk of a path itself, and the second try of every call on a name.
-* **Left:** the making, the end and the change of options of a volume's mount, which are #6954. An open still takes the lock for what it opens, not for the name: the framebuffer, the mouse, a device whose own open needs it, a file of debugfs, and a file of a KRFFS.
+* **Left:** an open, which still takes the lock for what it opens, not for the name: the framebuffer, the mouse, a device whose own open needs it, a file of debugfs, and a file of a KRFFS.
 * **Holds by calls** of the installed desktop's system fell from 57,687 to 1,188 up to the login screen, and from 29,207 to 831 in one login. The parts of other cards are in those figures. Of `openat` they fell from 15,495 to 60 up to the login screen, and one login has 220.
 
 ## What each part has in place of the lock
