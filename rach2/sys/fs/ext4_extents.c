@@ -1334,14 +1334,13 @@ static int shift_walk(struct tree_shift *s, uint32_t *leaves, int what)
 
 /** Move the leaves of `s` that the caller's handle has room for, all of them or
  * none, and store the inode, whose size changes by `s->by` blocks with the
- * first leaf that moves up or the last that moves down. Its first store has the
- * handle's leave for its block before a leaf changes. 0 or -errno. */
+ * first leaf that moves up or the last that moves down. 0 or -errno. */
 static int shift_round(struct tree_shift *s)
 {
     uint64_t bytes = (uint64_t)s->by << s->em->block_shift;
     struct tree_shift ahead = *s;
     uint32_t leaves = ~0u;
-    int first = !s->down && s->at == TREE_END - 1, rc = ext2_inode_store(s->em, s->n);
+    int first = !s->down && s->at == TREE_END - 1, rc = inode_leave(s->em, s->n);
 
     rc = rc == 0 ? shift_walk(&ahead, &leaves, SHIFT_LEAVE) : rc;
     if (rc < 0) {
