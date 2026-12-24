@@ -134,14 +134,6 @@ void register_isr_handler(uint8_t vector, isr_handler_t handler, const char *nam
     (void)name;
 }
 
-/** No interrupt of the model asks how it is entered. */
-void isr_register_flags(uint8_t vector, isr_handler_t handler, unsigned int flags)
-{
-    (void)vector;
-    (void)handler;
-    (void)flags;
-}
-
 /** Ignore driver diagnostics; assertions read state and command bytes. */
 void klog(int level, const char *subsystem, const char *format, ...)
 {

@@ -290,14 +290,6 @@ void register_isr_handler(uint8_t vector, isr_handler_t handler, const char *nam
     isr_handler_registered = handler != 0;
 }
 
-/** Nothing: the rows call the handler directly. */
-void isr_register_flags(uint8_t vector, isr_handler_t handler, unsigned int flags)
-{
-    (void)vector;
-    (void)handler;
-    (void)flags;
-}
-
 unsigned char net_mac[6];
 
 /* ------------------------------------------------------------------ */

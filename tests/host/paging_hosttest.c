@@ -383,12 +383,6 @@ void register_isr_handler(uint8_t vector, isr_handler_t handler, const char *nam
     (void)name;
 }
 
-/** Nothing: the model has no big lock to leave out of an entry. */
-void exception_unlock(uint8_t vector)
-{
-    (void)vector;
-}
-
 /** Nothing: the model's address spaces live as long as the test. */
 void mm_get(struct mm *mm)
 {

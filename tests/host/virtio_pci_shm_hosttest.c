@@ -570,13 +570,6 @@ void register_isr_handler(uint8_t vector, isr_handler_t handler, const char *nam
     (void)name;
 }
 
-void isr_register_flags(uint8_t vector, isr_handler_t handler, unsigned int flags)
-{
-    (void)vector;
-    (void)handler;
-    (void)flags;
-}
-
 /* The bindings the transport showed in /sys: how many, the last, and the
  * last taken away. */
 static int binds, bound_key = -1, unbound_key = -1;

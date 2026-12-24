@@ -659,12 +659,6 @@ void register_isr_handler(uint8_t vector, isr_handler_t handler, const char *nam
     (void)name;
 }
 
-/** Nothing: the model has no big lock to leave out of an entry. */
-void exception_unlock(uint8_t vector)
-{
-    (void)vector;
-}
-
 /** Nothing: the model's interrupt flag is `kirq_save`'s. */
 void arch_irq_enable(void)
 {}

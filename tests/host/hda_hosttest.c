@@ -87,9 +87,9 @@ static unsigned intsts_reads, intsts_locked, verbs_stream_locked;
 /* The stream mutex's takes, which every operation of hda_driver that
  * changes the device makes once. */
 static unsigned mutex_takes;
-/* The handlers registered, those without the big lock among them, and
- * whether the model has message-signalled interrupts. */
-static unsigned isr_regs, isr_unlocked;
+/* The handlers registered, and whether the model has message-signalled
+ * interrupts. */
+static unsigned isr_regs;
 static int msi_model;
 /* The takes of cap_lock and of the stream lock, and those of the stream
  * lock made under cap_lock and under the stream mutex; a lock another
@@ -926,13 +926,12 @@ static void took_mutex(unsigned *takes, const char *message)
 /**
  * The locks of 84-6c: the interrupt reads INTSTS under the stream lock and
  * leaves it free, and no verb is sent under it; the delay counts what the
- * resampler held at the last fill (play_held), not what it holds while a
- * fill is under way; the readers, called with interrupts off, take no
- * mutex; the handler is registered without the big lock (ISR_UNLOCKED) on
- * the line and on a message vector; and each operation of hda_driver that
- * changes the device takes the stream mutex once and gives it back, a start
- * while the stream plays among them, whose stop runs under the mutex the
- * start holds.
+ * resampler held at the last fill (play_held), not what it holds while a fill
+ * is under way; the readers, called with interrupts off, take no mutex; the
+ * handler is registered on the line and on a message vector; and each operation
+ * of hda_driver that changes the device takes the stream mutex once and gives
+ * it back, a start while the stream plays among them, whose stop runs under the
+ * mutex the start holds.
  */
 static void row_locks(void)
 {
@@ -978,10 +977,9 @@ static void row_locks(void)
 
     hda_pci.irq = 11;
     msi_model = 1;
-    isr_regs = isr_unlocked = 0;
+    isr_regs = 0;
     hda_irq_start();
-    check(isr_regs == 2 && isr_unlocked == 2,
-          "the handler is registered without the big lock on the line and the message vector");
+    check(isr_regs == 2, "the handler is registered on the line and the message vector");
     hda_pci.irq = irq;
     msi_model = 0;
     msi_vector = -1;
@@ -3297,22 +3295,13 @@ int pci_msi_enable(const pci_device_t *dev, uint8_t vector)
     (void)vector;
     return msi_model ? 0 : -1;
 }
-/** Interrupt service is outside these rows. */
+/** Count the handlers registered; interrupt service is outside these rows. */
 void register_isr_handler(uint8_t vector, isr_handler_t handler, const char *name)
 {
     (void)vector;
     (void)handler;
     (void)name;
-}
-/** Count the handlers registered, and those that run without the big lock
- * (ISR_UNLOCKED), as the driver's must. */
-void isr_register_flags(uint8_t vector, isr_handler_t handler, unsigned int flags)
-{
-    (void)vector;
-    (void)handler;
     isr_regs++;
-    if (flags & ISR_UNLOCKED)
-        isr_unlocked++;
 }
 /** MMIO accesses use the test hooks. */
 uintptr_t map_mmio(uintptr_t addr, size_t size)

@@ -246,11 +246,6 @@ static int vfs_getattr(struct vfs_mount *m, void *node, struct vfs_stat *st)
     st->mode = node_mode;
     return 0;
 }
-/** `vfs_getattr`, which needs no big lock here. */
-static int vfs_getattr_any(struct vfs_mount *m, void *node, struct vfs_stat *st)
-{
-    return vfs_getattr(m, node, st);
-}
 static uint32_t mount_count_add(uint32_t *count, int delta);
 static void k_barrier(void);
 /** Count an operation on `m`. */
@@ -307,28 +302,6 @@ static void vfs_tree_unlock(void)
 {
     if (--tree_held)
         abort();
-}
-
-/** No call here needs the big lock, which nobody has. */
-static int bkl_held(void)
-{
-    return 1;
-}
-/** Nothing takes the big lock (`bkl_held`). */
-static void bkl_enter(void)
-{
-    abort();
-}
-/** Nothing gives it back (`bkl_enter`). */
-static void bkl_exit(void)
-{
-    abort();
-}
-/** The type of no mount needs the big lock. */
-static int mount_big(const struct vfs_type *t)
-{
-    (void)t;
-    return 0;
 }
 /** Every type here has pages of files. */
 static int type_in_memory(const struct vfs_type *t)

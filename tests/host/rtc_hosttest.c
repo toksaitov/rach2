@@ -137,14 +137,6 @@ int pic_irq_pending(uint8_t irq)
     return pending;
 }
 
-/** Nothing: how the handler runs is not looked at. */
-void isr_register_flags(uint8_t vector, isr_handler_t handler, unsigned int flags)
-{
-    (void)vector;
-    (void)handler;
-    (void)flags;
-}
-
 /** No row attaches the alarm's interrupt. */
 void register_isr_handler(uint8_t vector, isr_handler_t handler, const char *name)
 {

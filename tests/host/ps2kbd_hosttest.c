@@ -408,13 +408,6 @@ void set_isr_handler(uint8_t vector, isr_handler_t handler, const char *name)
     handlers++;
 }
 
-/** The handler must be marked to run without the big lock. */
-void isr_register_flags(uint8_t vector, isr_handler_t handler, unsigned int flags)
-{
-    CHECK("the handler runs without the big lock",
-          vector == 33 && handler == &kbd_irq && flags == ISR_UNLOCKED);
-}
-
 /** Mark line `irq` unmasked. */
 void pic_unmask_irq(uint8_t irq)
 {

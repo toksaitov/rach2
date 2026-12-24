@@ -789,14 +789,6 @@ void i915_submit_release(struct drm_i915_private *i915)
     (void)i915;
 }
 
-/** Take the handler's flag, which a test of one thread does not need. */
-void isr_register_flags(uint8_t vector, isr_handler_t handler, unsigned int flags)
-{
-    (void)vector;
-    (void)handler;
-    (void)flags;
-}
-
 /* ---- /sys: the entries drivers add, as fs/sysfs.h has them ---- */
 
 #define SYS_NODES 32

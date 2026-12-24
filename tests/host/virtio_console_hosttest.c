@@ -299,14 +299,6 @@ void set_isr_handler(uint8_t vector, isr_handler_t handler, const char *name)
     (void)name;
 }
 
-/** Nor marks it as one that runs without the big lock. */
-void isr_register_flags(uint8_t vector, isr_handler_t handler, unsigned int flags)
-{
-    (void)vector;
-    (void)handler;
-    (void)flags;
-}
-
 /* ---- the nodes, the terminals and the queues of the kernel ---- */
 
 #define NODES_MAX 64
