@@ -4504,6 +4504,9 @@ static void _syscall_handler(isr_params_t *params)
  * for a file whose type changes it, or counts its blocks, under it
  * (`fd_attr_lock`, `mnt_writes_unlocked`, `statfs_of_mount`), and a truncation
  * to unmap the pages of a disk file past its new end (`filemap_shmem_cut`).
+ * chdir, fchdir and chroot take it for a directory of a type that has its nodes
+ * under it, /dev, /proc and /sys among them, and to store a directory that
+ * several threads share (`chdir_unlocked`, `dirs_enter`).
  * Every other step those calls make takes the locks of what it touches; the
  * user-memory copies take the big lock until address spaces have locks of their
  * own. The forms of an architecture's own, i686's split offsets and the i386
@@ -4535,7 +4538,8 @@ static void unlock_file_calls(void)
         sys_utimensat,    sys_statfs,     sys_fstatfs,
         sys_statfs64,     sys_fstatfs64,  sys_utimensat_time64,
         sys_mknod,        sys_mknodat,    sys_memfd_create,
-        sys_memfd_secret, sys_openat2,
+        sys_memfd_secret, sys_openat2,    sys_chdir,
+        sys_fchdir,       sys_chroot,
     };
     uint32_t i;
 

@@ -69,7 +69,7 @@ void vfs_seq_end(void);
 /** `vfs_seq_begin` and `vfs_seq_end`, which are of WALK_PLACES, for a change
  * of `kind`, the same at both. WALK_COUNTED is a change that the count of a
  * name's chain (`dcache_change_begin`) or of a `fs_struct`
- * (`vfs_dirs_change`) tells of; WALK_RENAME and WALK_OTHERS may be joined. */
+ * (`vfs_dirs_store`) tells of; WALK_RENAME and WALK_OTHERS may be joined. */
 void vfs_seq_begin_as(int kind);
 void vfs_seq_end_as(int kind);
 

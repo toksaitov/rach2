@@ -1461,13 +1461,6 @@ void vfs_seq_end_as(int kind)
     (void)kind;
 }
 
-/** Nor does a change of the directories a walk starts from. */
-void vfs_dirs_change(struct fs_struct *fs, int begin)
-{
-    (void)fs;
-    (void)begin;
-}
-
 /** A walk without the big lock always begins, and what it has read always
  * stands. */
 int vfs_walk_begin(struct walk_seen *seen)
@@ -2946,6 +2939,21 @@ int vfs_resolve(const struct vfs_ref *start, const char *path, int flags, struct
     return 0;
 }
 
+/** No row opens by an openat2's rules. */
+int vfs_resolve_cached_scoped(const struct vfs_scope *scope, struct walk_seen *seen,
+                              const char *path, int flags, struct vfs_ref *out,
+                              struct vfs_scoped *end)
+{
+    (void)scope;
+    (void)seen;
+    (void)path;
+    (void)flags;
+    (void)out;
+    (void)end;
+    check(0, "unexpected walk by an openat2's rules");
+    return VFS_CACHED_MISS;
+}
+
 /** The name cache's walk: in the unlocked open's row, `node` on `mount`
  * with no name recorded; otherwise a walk it cannot finish. */
 int vfs_resolve_cached(const struct vfs_ref *start, struct walk_seen *seen, const char *path,
@@ -3562,21 +3570,31 @@ void synth_vpath_dir(const struct vpath *vp, char *out, int cap)
     check(0, "unexpected synthetic directory path");
 }
 
-/** The working directory's path, which no row reads. */
-int proc_cwd_set(struct process *p, const char *path)
+/** The model's process has its directories to itself. */
+unsigned int fs_users(struct fs_struct *fs)
 {
-    (void)p;
-    (void)path;
+    (void)fs;
+    return 1;
+}
+
+/** Record the working directory, and the pins its node has then. No row
+ * reads its path or changes the root. */
+int vfs_dirs_store(struct fs_struct *fs, const struct vfs_dirs_new *to, const struct vfs_stamp *st)
+{
+    (void)fs;
+    (void)st;
+    cwd_mnt_recorded = to->cwd->mnt;
+    cwd_node_recorded = to->cwd->node;
+    pins_at_record = dir_pins;
     return 0;
 }
 
-/** Record the working directory, and the pins its node has then. */
-void vfs_cwd_set(struct process *p, struct vfs_mount *mnt, void *at)
+/** No row's process has a root of its own to take. */
+int vfs_root_take(struct vfs_ref *r)
 {
-    (void)p;
-    cwd_mnt_recorded = mnt;
-    cwd_node_recorded = at;
-    pins_at_record = dir_pins;
+    (void)r;
+    check(0, "unexpected root");
+    return -EBUSY;
 }
 
 /** No row's type names its nodes, and no row's process has a root of its

@@ -1652,57 +1652,56 @@ int vfs_named_mount(const struct vfs_mount *parent, int n, const char **name, ui
 struct process;
 struct fs_struct;
 
-/** Begin, with `begin`, or end a change of the working directory, its path or
- * the root in `fs`, for the walks without the big lock of the threads that
- * share it (`vfs_walk_begin`), inside a change of the walk sequence of
- * WALK_COUNTED or WALK_PLACES (walkseq.h). May nest. Takes the lock of `fs`,
- * which the caller does not hold. */
-void vfs_dirs_change(struct fs_struct *fs, int begin);
+/* What `vfs_dirs_store` makes of a `fs_struct`. A part whose pointer is NULL
+ * stays as it is. */
+struct vfs_dirs_new {
+    const char *path;           /* the working directory's path */
+    const struct vfs_ref *cwd;  /* that directory, or a NULL mount for one kept by its path alone */
+    const struct vfs_ref *root; /* the root, or a NULL mount for that of the mount table */
+    /* The new root's path (`vfs_text_copy`), which the call takes over whatever
+     * it answers, for the link of /proc to show once the directory is removed
+     * and no file system can name it (`procfs_readlink_dir`). With NULL a root
+     * that stays the same directory keeps its name, and another has none. */
+    const char *root_name;
+    /* The count `fs_dirs_read` gave, for a store made from what it read, or
+     * NULL. */
+    const uint32_t *since;
+};
 
 /**
- * Make `node` of `mnt` the working directory in `fs`, which the caller shares
- * or holds (`proc_fs_hold`). A working directory inside a mount is a reference
- * on it, so the mount cannot be unmounted from under it, and holds its node on
- * a type that counts holds; one in the permanent /dev takes neither. The new
- * directory is stored before the old one is let go of, a put that may sleep.
+ * Store `to` in `fs`, which the caller shares or holds (`proc_fs_hold`): the
+ * working directory, where relative names start, its path, and the root, where
+ * the resolver starts an absolute path, stops `..` and restarts an absolute
+ * symbolic link's target, all in one hold of the lock of `fs`, so that no
+ * reader takes the path of one directory with the pair of another. Each
+ * directory is a reference on its mount, which unmount then answers EBUSY for,
+ * and holds its node on a type that counts holds; the caller keeps its own. The
+ * new ones are stored before the old ones are let go of, a put that may sleep.
+ *
+ * Nothing changes, and the answer is -EAGAIN, when the walk of the stamp `st`,
+ * NULL for none, no longer stands, or the record changed after `to->since`:
+ * both are asked under the lock, which the move of a mount and pivot_root take
+ * to change the paths of the processes they concern after they began their
+ * change of the places, so that a path from before such a change is never
+ * stored after it. Otherwise 0; -ENOMEM; or -ENAMETOOLONG for a path past
+ * VFS_PATH_MAX, with nothing changed. A caller takes the big lock first when
+ * another thread shares `fs` (`fs_users`), since one that has that lock reads
+ * its own directories without the record's.
  */
-void vfs_fs_cwd_set(struct fs_struct *fs, struct vfs_mount *mnt, void *node);
-/** `vfs_fs_cwd_set` of the calling thread, or of one that a fork builds. */
-void vfs_cwd_set(struct process *p, struct vfs_mount *mnt, void *node);
+int vfs_dirs_store(struct fs_struct *fs, const struct vfs_dirs_new *to, const struct vfs_stamp *st);
 
 /** Whether the directory `dir` of `mnt`, which the caller holds, has lost its
  * name and lives for its holders alone, as Linux's d_unlinked says. 0 on a
  * type that cannot say (`dir_removed`). It does not sleep. */
 int vfs_dir_removed(const struct vfs_mount *mnt, const void *dir);
 
-/**
- * Make `node` of `mnt` the root directory in `fs`, which the caller shares or
- * holds (`proc_fs_hold`), as chroot does: where the resolver starts an absolute
- * path, stops `..` and restarts an absolute symbolic link's target. The root
- * holds its node and is a reference on its mount, which unmount then answers
- * EBUSY for. It is stored before the root it replaces is let go of, a put that
- * may sleep. NULL `mnt`, or the root of the mount table itself, leaves the
- * process with that root.
- */
-void vfs_fs_root_set(struct fs_struct *fs, struct vfs_mount *mnt, void *node);
-/** `vfs_fs_root_set` of the calling thread, or of one that a fork builds. */
-void vfs_root_set(struct process *p, struct vfs_mount *mnt, void *node);
-
-/** Keep `name`, a text of `vfs_text_copy` that is the record's from here on,
- * as the path the root in `fs` had at its chroot, for the link of /proc to
- * show once the directory is removed and no file system can name it
- * (`procfs_readlink_dir`). NULL keeps none, and so does a change of the root
- * (`vfs_root_set`). It takes the lock of the `fs_struct`, as a reader
- * (`proc_root_name_of`) does, and does not sleep. */
-void vfs_root_name(struct fs_struct *fs, const char *name);
 /** Fill `to`, which no record leads to yet and which has nothing, with what
  * `from` has at one moment, under its lock, as Linux's copy_fs_struct does
  * (fs/fs_struct.c): the umask, the working directory's path, the two
  * directories with holds of its own, and the root's name. 0; -ENOMEM; or, to a
  * caller without the big lock, -EAGAIN, when a directory's type has its holds
- * counted under that lock or has none, so that `rmdir` asks the records, or
- * when a sharer is changing the directories: the caller then has the big lock
- * from the copy until a record leads to `to`. */
+ * counted under that lock or has none, so that `rmdir` asks the records: the
+ * caller then has the big lock from the copy until a record leads to `to`. */
 int vfs_dirs_copy(struct fs_struct *to, struct fs_struct *from);
 /** Let go of the working directory's and the root's holds of `fs`, and of the
  * root's name, when its last holder has let it go, so that no record leads to

@@ -114,18 +114,27 @@ int path_buf_start(const char *path, struct vfs_ref *start, const char **rest);
 void path_buf_put(char *buf);
 
 /** The working directory's absolute, canonical path in `fs`, for a caller
- * that holds the big lock, under which it changes, and shares `fs` or holds
- * it (`proc_fs_hold`). */
+ * that holds the big lock and shares `fs`, or holds the lock of `fs`: a store
+ * into a record that several threads share takes both (`vfs_dirs_store`). */
 const char *fs_cwd(const struct fs_struct *fs);
 
-/** `fs_cwd` of the calling thread, or of one that a fork builds. */
+/** `fs_cwd` of the calling thread. */
 const char *proc_cwd(const struct process *p);
+
+struct vfs_ref;
+/**
+ * Copy the working directory's path in `fs`, which the caller shares or holds
+ * (`proc_fs_hold`), into `path`, a path page, and unless `root` is NULL the
+ * pair of its root into `*root`, with no hold and so only to be compared, both
+ * under the lock of `fs`: the count of the record's changes then, for the
+ * `since` of a store made from what this read (`struct vfs_dirs_new`).
+ */
+uint32_t fs_dirs_read(struct fs_struct *fs, char *path, struct vfs_ref *root);
 
 /** Copy the working directory's path into `out`, a path page, under the
  * lock of `p`'s `fs_struct`, for a caller without the big lock. */
 void proc_cwd_read(const struct process *p, char *out);
 
-struct vfs_ref;
 /**
  * The root directory of `p`, any thread, or its working directory with
  * `root` 0, into `*out`, read under the locks of its record (`task_lock`)
@@ -138,7 +147,7 @@ struct vfs_ref;
 int proc_dir_of(const struct process *p, int root, struct vfs_ref *out);
 
 /** Copy the path the root of `p`, any thread, had at its chroot
- * (`vfs_root_name`) into `buf`, of `cap` bytes, read under the same locks: 0,
+ * (`root_name`) into `buf`, of `cap` bytes, read under the same locks: 0,
  * or -ENOENT when none is kept, it does not fit, or the thread has no root
  * any more. */
 int proc_root_name_of(const struct process *p, char *buf, uint32_t cap);
@@ -164,19 +173,6 @@ int proc_cwd_of(const struct process *p, char *buf, int cap);
 
 /** The file-creation mask of `p`, any thread, or -1 when it has none. */
 int proc_umask_of(const struct process *p);
-
-/**
- * Make `path` the working directory's path in `fs`, which the caller shares
- * or holds (`proc_fs_hold`): 0, `-ENAMETOOLONG` past
- * `VFS_PATH_MAX`, or `-ENOMEM`, when the old path is kept. `path` may be the
- * current one. A caller that changes the directory too brackets both with
- * the walk sequence and the record's count (`vfs_dirs_change`), so that a
- * walk without the big lock never takes the new path with the old directory.
- */
-int fs_cwd_set(struct fs_struct *fs, const char *path);
-
-/** `fs_cwd_set` of the calling thread, or of one that a fork builds. */
-int proc_cwd_set(struct process *p, const char *path);
 
 /** Free a record's path pages. The working directory's path, a long one in
  * the heap included, belongs to the `fs_struct` and is freed with it when
