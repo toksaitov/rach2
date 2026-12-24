@@ -166,13 +166,6 @@ short poll_fd_held(fd_entry_t *e, short events, struct wait_queue **wq)
     return poll_fd(e, events, wq);
 }
 
-/** Whether the poll of `e` runs without the big lock: a model object's
- * does not, so a scan of a set takes the lock for it. */
-int file_poll_unlocked(const fd_entry_t *e)
-{
-    return e && e->ops && e->ops->poll && (e->ops->flags & FILE_OPS_POLL_UNLOCKED);
-}
-
 /** One look at `ready`, since a wait here ends at once: 1 when it holds,
  * else 0, the deadline's. */
 int poll_wait_queue(struct wait_queue *wq, int (*ready)(void *ctx), void *ctx,
