@@ -157,8 +157,12 @@ void ptrace_exit_release(process_t *t);
  * the end, as `ptrace_exit_release` tells it. */
 void ptrace_tracer_gone(uint32_t tgid);
 
-/** Whether the process tracing `t` is privileged: every live thread of it,
- * since each may make the tracer's requests. 0 for no tracer. */
-int ptrace_tracer_privileged(const process_t *t);
+/** Whether `t`, the calling thread, has a tracer that is not privileged, some
+ * live thread of whose process, each of which may make its requests, lacks
+ * CAP_SYS_PTRACE: one that may not act with the ids and capabilities an execve
+ * would give `t`. Linux's `ptracer_capable` makes the same test of the
+ * credentials the tracer had when it attached, and as there a thread that no
+ * process traces has nothing to fear. */
+int ptrace_tracer_unsafe(const process_t *t);
 
 #endif /* _PTRACE_H_ */
