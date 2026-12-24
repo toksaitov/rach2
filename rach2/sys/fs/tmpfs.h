@@ -44,10 +44,11 @@ struct shmem *tmpfs_shmem(void *node);
 int tmpfs_memfd(struct vfs_mount *mnt, const char *name, uint32_t mode, uint32_t seals,
                 void **node);
 
-/** The seals of the tmpfs file `node`. They do not reach a shared mapping:
- * mmap(2) maps a file with TMPFS_SEAL_WRITE or TMPFS_SEAL_FUTURE_WRITE
- * writable and shared, and a mapping made before the seal goes on writing,
- * where Linux fails the mapping with EPERM and the seal with EBUSY. */
+/** The seals of the tmpfs file `node`. No shared mapping of a file with
+ * TMPFS_SEAL_WRITE or TMPFS_SEAL_FUTURE_WRITE may be written, which mmap(2)
+ * refuses with EPERM; one made before TMPFS_SEAL_FUTURE_WRITE goes on
+ * writing, and one made before TMPFS_SEAL_WRITE refuses that seal. A reader
+ * without the file's locks sees the seals of before a change or after it. */
 uint32_t tmpfs_seals(void *node);
 
 /* The chunk a write to a file sealed against growth is cut at: 2 MiB, the
@@ -68,9 +69,13 @@ uint32_t tmpfs_grow_room(uint64_t pos, uint32_t count, uint64_t size);
 
 /**
  * Add `seals` to the tmpfs file `node`, as F_ADD_SEALS does: 0, -EINVAL for
- * a bit that is no seal, or -EPERM when the file has TMPFS_SEAL_SEAL. A
- * file with execute bits that is sealed against their change is sealed
- * against a change of size and against writing too, as on Linux.
+ * a bit that is no seal, -EPERM when the file has TMPFS_SEAL_SEAL, or -EBUSY
+ * for TMPFS_SEAL_WRITE while a shared mapping may write the file or a device
+ * holds a page of it (`shmem_deny_writable`). A file with execute bits that
+ * is sealed against their change is sealed against a change of size and
+ * against writing too, as on Linux. The caller holds the file's write lock
+ * and its node lock, so that no write and no change of size is under way. May
+ * give way during the look at a large file's pages.
  */
 int tmpfs_add_seals(void *node, uint32_t seals);
 
@@ -98,8 +103,8 @@ const char *tmpfs_label(void *node);
  * A new inode number of `mnt`, which no node of it is given, for an object
  * of the mount that has no node: shared anonymous memory takes one of the
  * mount `vfs_memfd_mount` has, as Linux's shmem_zero_setup makes its file's
- * inode on shm_mnt (mm/shmem.c:5383-5389). The caller holds the big lock,
- * as the callers of `tmpfs_memfd` do.
+ * inode on shm_mnt (mm/shmem.c:5383-5389). Takes no lock but a spinlock of
+ * the mount's.
  */
 uint64_t tmpfs_new_ino(struct vfs_mount *mnt);
 
