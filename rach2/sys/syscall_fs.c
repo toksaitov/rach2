@@ -13384,8 +13384,9 @@ int32_t fd_stat_ids(struct fd_entry *copy, uint32_t *mnt_id, uint64_t *ino)
  * devfs's registry (devfs.h). */
 typedef char pts_ino_fits[PTS_INO_BASE + PTY_KERNEL_INDEX <= DEVFS_INO_SLOT_BASE ? 1 : -1];
 
-/** Fill `kst` for an entry root made under /dev, `id` (devtree.h): its
- * own type, mode, owner, size and times; or -ENOENT once it is removed. */
+/** Fill `kst` for an entry root made under /dev, `id` (devtree.h): its own
+ * type, mode, owner, size and times, which a removed one keeps while it is
+ * held; or -ENOENT. */
 static int32_t synth_stat_made(int id, struct kstat *kst)
 {
     struct devtree_attr a;
