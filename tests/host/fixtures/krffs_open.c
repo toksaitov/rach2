@@ -365,6 +365,8 @@ struct synth_tail;
 static int proc_live;
 static int synth_take(const struct vpath *vp, void **node);
 static void synth_at(const struct synth_view *view, const char *full, struct vpath *vp);
+static void synth_hold(struct vfs_mount *mnt, void *node);
+static int synth_object_link(const struct vpath *vp);
 static int synth_lookup_at(const struct vfs_ref *cur, struct synth_tail *tail, void **node,
                            const char **left);
 
@@ -641,6 +643,14 @@ static void dcache_count_hits(uint32_t n)
 /* The lock a walk without the big lock reads the table under. */
 static struct spinlock mount_table_lock = SPINLOCK_INIT;
 
+/** Lock nothing: the rows change the tree of mounts between their calls. */
+void vfs_tree_lock(void)
+{}
+
+/** Nothing to give back (`vfs_tree_lock`). */
+void vfs_tree_unlock(void)
+{}
+
 /* The lock over the sleeping locks' records, which sleeplock.c defines. */
 static struct spinlock records_lock = SPINLOCK_INIT;
 
@@ -812,6 +822,13 @@ void vfs_stamp_set(uint64_t seq, int on)
     stamp_last.on = on;
 }
 
+/** The stamp of a look that ended, as walkseq.c gives it, less the counts of
+ * names, which nothing here reads. */
+void walk_seen_stamp(const struct walk_seen *s)
+{
+    vfs_stamp_set(s->seq, s->ask != WALK_ASK_NONE);
+}
+
 /** The thread's last walk's stamp, into `*st`. */
 void vfs_stamp_get(struct vfs_stamp *st)
 {
@@ -942,6 +959,28 @@ static int synth_past_present(const struct vpath *vp)
 {
     (void)vp;
     return 1;
+}
+
+/** Every buffer of a row is the kernel's. */
+static int bounced(const struct vfs_mount *mnt, const void *buf, uint32_t count)
+{
+    (void)mnt;
+    (void)buf;
+    (void)count;
+    return 0;
+}
+
+/** Reject a write by a kernel buffer, which `bounced` never asks for. */
+static int32_t write_bounced(struct vfs_mount *mnt, void *handle, const uint8_t *buf,
+                             uint32_t count, uint64_t offset)
+{
+    (void)mnt;
+    (void)handle;
+    (void)buf;
+    (void)count;
+    (void)offset;
+    check(0, "unexpected write by a kernel buffer");
+    return -EIO;
 }
 
 #include "vfs_open.inc"
@@ -1503,10 +1542,11 @@ static int32_t debugfs_bind(void *node, fd_entry_t *e, int flags)
 
 /** No row creates in a sticky directory, whose rule the fixture does not
  * model. */
-static int32_t may_create_in_sticky(const struct vfs_ref *ref, const struct vfs_stat *dir)
+static int32_t may_create_in_sticky(const struct vfs_ref *ref, uint32_t dir_mode, uint32_t dir_uid)
 {
     (void)ref;
-    check(!(dir->mode & 01000u), "unexpected sticky directory");
+    (void)dir_uid;
+    check(!(dir_mode & 01000u), "unexpected sticky directory");
     return 0;
 }
 
