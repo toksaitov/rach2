@@ -4452,7 +4452,7 @@ static int32_t proc_fd_reopen(const struct open_file *src, int flags)
     if (fd < 0) {
         return fd;
     }
-    if (vfs_enter(mnt) != 0) {
+    if (vfs_enter_held(mnt) != 0) {
         fd_free(current_proc->fds, fd);
         return -ENOENT;
     }
@@ -4715,7 +4715,7 @@ static int32_t proc_fd_reopen_node(const struct vfs_ref *keep, struct vfs_name *
     if (fd < 0) {
         return fd;
     }
-    if (vfs_enter(mnt) != 0) {
+    if (vfs_enter_held(mnt) != 0) {
         fd_free(current_proc->fds, fd);
         return -ENOENT;
     }
@@ -4910,7 +4910,7 @@ static int32_t fd_copy_file(fd_entry_t *src, struct vfs_ref *ref, struct open_fi
     fd_ofd_ref(*held);
     fd_peek_drop(src);
     mnt = (*held)->vmnt;
-    if (vfs_enter(mnt) != 0) {
+    if (vfs_enter_held(mnt) != 0) {
         fd_ofd_unref(*held);
         *held = NULL;
         return -ENOENT;
@@ -9934,9 +9934,10 @@ struct xattr_args {
     void __user *user; /* the caller's value or list buffer */
 };
 
-/** Hold the node of a file description for an attribute call. The caller
- * decides whether an O_PATH descriptor is accepted. Returns 1 for a
- * description with no node, or the result of entering its mount. */
+/** Hold the node of the file description of `e`, a held copy of a descriptor,
+ * for an attribute call. The caller decides whether an O_PATH descriptor is
+ * accepted. Returns 1 for a description with no node, or the result of entering
+ * its mount. */
 static int xattr_fd_ref(const fd_entry_t *e, struct vfs_ref *ref)
 {
     const struct open_file *ofd = e->ofd;
@@ -9953,7 +9954,7 @@ static int xattr_fd_ref(const fd_entry_t *e, struct vfs_ref *ref)
     } else {
         return 1;
     }
-    rc = vfs_enter(ref->mnt);
+    rc = vfs_enter_held(ref->mnt);
     if (!rc)
         vfs_ref_hold(ref);
     return rc;
@@ -9965,15 +9966,16 @@ static int xattr_fd_ref(const fd_entry_t *e, struct vfs_ref *ref)
  * descriptor outside the VFS, or -errno. */
 static int xattr_ref(isr_params_t *params, int how, struct vfs_ref *ref)
 {
-    fd_entry_t *e;
+    fd_entry_t src;
     char *path;
     int dir, rc;
 
     if (how == XATTR_FD) {
-        e = fd_get(current_proc->fds, (int)SC_ARG(params, 0));
-        if (!e || (e->flags & FD_FLAG_PATH))
+        if (fd_peek_hold(current_proc, (int)SC_ARG(params, 0), &src) != 0)
             return -EBADF;
-        return xattr_fd_ref(e, ref);
+        rc = src.flags & FD_FLAG_PATH ? -EBADF : xattr_fd_ref(&src, ref);
+        fd_peek_drop(&src);
+        return rc;
     }
     rc = path_from_user_dir(AT_FDCWD, (const char __user *)SC_ARG(params, 0), &path, &dir);
     if (rc)
@@ -9985,7 +9987,6 @@ static int xattr_ref(isr_params_t *params, int how, struct vfs_ref *ref)
 
         if (vp && vp->kind == VNODE_PROC_FD_LINK) {
             struct vfs_ref target = {NULL, NULL};
-            fd_entry_t src;
 
             rc = proc_fd_entry(vp, &src);
             if (!rc) {

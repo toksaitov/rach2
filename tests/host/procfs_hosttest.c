@@ -1348,7 +1348,7 @@ void vfs_ns_unlock(struct vfs_mount *mnt)
     (void)mnt;
     mount_locks--;
 }
-int vfs_enter(struct vfs_mount *mnt)
+int vfs_enter_held(struct vfs_mount *mnt)
 {
     (void)mnt;
     return 0;

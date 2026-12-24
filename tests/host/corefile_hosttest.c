@@ -2096,6 +2096,13 @@ int vfs_enter(struct vfs_mount *mnt)
     return -EIO;
 }
 
+/** Nor does a call that holds the mount: -EIO. */
+int vfs_enter_held(struct vfs_mount *mnt)
+{
+    (void)mnt;
+    return -EIO;
+}
+
 /** No row asks a node's path: -ENOENT. */
 int vfs_node_path(struct vfs_mount *mnt, void *node, char *out, uint32_t cap)
 {

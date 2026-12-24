@@ -976,6 +976,36 @@ int vfs_enter(struct vfs_mount *mnt)
     return 0;
 }
 
+/** An unmount decides in one hold of the tree lock, in which it lets nobody
+ * enter, and finds the caller's hold there. Under that lock the mount is
+ * therefore active again, or still waits for its operations. */
+int vfs_enter_held(struct vfs_mount *mnt)
+{
+    int rc = vfs_enter(mnt);
+
+    if (rc != 0) {
+        vfs_tree_lock();
+        rc = vfs_enter(mnt);
+        vfs_tree_unlock();
+    }
+    return rc;
+}
+
+/** Whether `mnt`, which the caller found and could not enter, may be entered
+ * now that no unmount is deciding: it stays, or its unmount waits for the
+ * operations on it. The caller need not hold it, since the record is read only
+ * once the table still has it (`vfs_mount_index`), and then finds it anew. May
+ * sleep. */
+static int enter_again(const struct vfs_mount *mnt)
+{
+    int again;
+
+    vfs_tree_lock();
+    again = vfs_mount_index(mnt) >= 0 && (mnt->state == VFS_ACTIVE || enter_draining(mnt));
+    vfs_tree_unlock();
+    return again;
+}
+
 /* The threads that wait for the operations on a mount to end, and the queue
  * they wait on. The count in slot 0 is of those that wait for any mount, each
  * for a second at most (`reap_waiting`), and the others of those that
@@ -1778,15 +1808,8 @@ static void own_cwd(struct vfs_ref *r)
     r->node = rcu_dereference(void, current_proc->fs->cwd_node);
 }
 
-/**
- * Take the root `walk_root` gives, or the directory `own_cwd` gives, by `own`,
- * into `r`, its mount entered and its node held, for `vfs_ref_release`. The two
- * words are read and the holds taken in one hold of the lock they change
- * under, and with the big lock when the node needs it (`nodes_big`). 0, with
- * nothing held for a NULL mount, or -EBUSY for a mount that cannot be entered.
- * May sleep.
- */
-static int own_dir_take(struct vfs_ref *r, void (*own)(struct vfs_ref *))
+/** One attempt of `own_dir_take`, which an unmount that decides may refuse. */
+static int own_dir_enter(struct vfs_ref *r, void (*own)(struct vfs_ref *))
 {
     struct fs_struct *fs = current_proc ? current_proc->fs : NULL;
     const struct vfs_mount *was;
@@ -1814,6 +1837,28 @@ static int own_dir_take(struct vfs_ref *r, void (*own)(struct vfs_ref *))
             spin_unlock_irqrestore(&fs->lock, flags);
         }
         node_unlock(big);
+    }
+    return rc;
+}
+
+/**
+ * Take the root `walk_root` gives, or the directory `own_cwd` gives, by `own`,
+ * into `r`, its mount entered and its node held, for `vfs_ref_release`. The two
+ * words are read and the holds taken in one hold of the lock they change
+ * under, and with the big lock when the node needs it (`nodes_big`). The
+ * directory keeps its mount, so a refusal is asked again under the tree lock,
+ * as in `vfs_enter_held`. 0, with nothing held for a NULL mount, or -EBUSY for
+ * a mount that cannot be entered. The caller does not hold the tree lock. May
+ * sleep.
+ */
+static int own_dir_take(struct vfs_ref *r, void (*own)(struct vfs_ref *))
+{
+    int rc = own_dir_enter(r, own);
+
+    if (rc != 0) {
+        vfs_tree_lock();
+        rc = own_dir_enter(r, own);
+        vfs_tree_unlock();
     }
     return rc;
 }
@@ -3407,12 +3452,14 @@ static void walk_go_entered(struct walk *w, struct vfs_mount *mnt, void *node)
 }
 
 /** Move a walk under the big lock to `node` of `mnt`, both found since it last
- * slept: enter the mount and go there (`walk_go_entered`). 0, or -EBUSY for a
- * mount that is not active, with the walk where it was. */
+ * slept: enter the mount and go there (`walk_go_entered`). 0; or with the walk
+ * where it was WALK_AGAIN when an unmount was deciding about the mount
+ * (`enter_again`) or something the walk read has changed, and else -EBUSY for a
+ * mount that is not active. */
 static int walk_go(struct walk *w, struct vfs_mount *mnt, void *node)
 {
     if (vfs_enter(mnt) != 0) {
-        return -EBUSY;
+        return enter_again(mnt) || !walk_seen_calm(w->seen) ? WALK_AGAIN : -EBUSY;
     }
     walk_go_entered(w, mnt, node);
     return 0;
@@ -4460,17 +4507,6 @@ static int walk_rest_found(struct walk *w, const char *from, void *found, int ho
     return WALK_ENDS;
 }
 
-/** Whether the mount the walk could not enter was being taken off by an unmount
- * that began since the walk did, which has now found out whether the mount
- * stays: the walk then looks again. Waits for that unmount's hold of the tree
- * lock. */
-static int walk_beside_unmount(const struct walk *w)
-{
-    vfs_tree_lock();
-    vfs_tree_unlock();
-    return !walk_seen_calm(w->seen);
-}
-
 /**
  * Hand what is left of the path to the type the walk stands on, which takes it
  * in one call: all of it, or for a parent walk the part before the leaf, and
@@ -4509,9 +4545,6 @@ static int walk_rest(struct walk *w)
         }
         m = found;
         rc = walk_go(w, m, m->root);
-        if (rc == -EBUSY && walk_beside_unmount(w)) {
-            return WALK_AGAIN;
-        }
         return rc != 0 ? rc : walk_cross(w);
     }
     w->p = rc == VFS_LINK ? left : from + len;
@@ -5194,8 +5227,9 @@ int vfs_resolve(const struct vfs_ref *start, const char *path, int flags, struct
 /** One attempt of `vfs_resolve_cwd`, whose reads `seen` checks: hold the pair
  * in `ref`, with the namespace lock of a serialised type, and make the last
  * check with the keep of a KRFFS answer (`walk_keep_take`). 0, CWD_NO_PAIR
- * when the pair is NULL, WALK_AGAIN when the pair or the sequence moved,
- * which lets go of all it took, or an error. */
+ * when the pair is NULL, WALK_AGAIN when the pair or the sequence moved, which
+ * lets go of all it took, or when an unmount was deciding about the mount
+ * (`enter_again`), or an error. */
 static int cwd_take(int flags, struct vfs_ref *ref, struct walk_seen *seen)
 {
     struct fs_struct *fs = current_proc->fs;
@@ -5206,7 +5240,7 @@ static int cwd_take(int flags, struct vfs_ref *ref, struct walk_seen *seen)
     }
     rc = vfs_enter(ref->mnt);
     if (rc != 0) {
-        return rc;
+        return enter_again(ref->mnt) ? WALK_AGAIN : rc;
     }
     walk_lock(ref->mnt, 1);
     rc = WALK_AGAIN;
@@ -9309,9 +9343,9 @@ static int synth_readlink(struct vfs_mount *mnt, void *node, char *buf, uint32_t
 }
 
 /** Move the walk to the root of the mount of `to`, an object that a link of
- * /proc gave held, and give the object back: 0, or -EBUSY with the walk where
- * it was (`walk_go`). The mount's count keeps it until the walk has entered
- * it. */
+ * /proc gave held, and give the object back: 0, or WALK_AGAIN or -EBUSY with
+ * the walk where it was (`walk_go`). The mount's count keeps it until the walk
+ * has entered it. */
 static int walk_to_mount(struct walk *w, struct vfs_ref *to)
 {
     struct vfs_mount *mnt = to->mnt;
@@ -9342,7 +9376,7 @@ static void walk_take_node(struct walk *w, struct vfs_ref *to)
  * sleep and let the file move or the process run another program. The node
  * comes held, and the walk takes that hold over. 0, or -ENOENT for a process
  * with no program, -EACCES for a caller that may not read its memory
- * (`procfs_exe_file`), or -EBUSY.
+ * (`procfs_exe_file`), WALK_AGAIN, or -EBUSY.
  */
 static int walk_exe(struct walk *w, void *found)
 {
@@ -13362,7 +13396,7 @@ static int pivot_change(struct pivot_work *w)
     int rc = pivot_prepare(pv, w->opath);
 
     if (rc == 0 && !pv->same) {
-        rc = vfs_enter(sref.mnt);
+        rc = vfs_enter_held(sref.mnt);
         if (rc == 0) {
             vfs_ref_hold(&sref);
             return bind_refs(&sref, &tref, 1, pv, NULL, NULL, &w->paths);

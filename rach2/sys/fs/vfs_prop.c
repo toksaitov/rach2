@@ -820,7 +820,7 @@ static void cwds_follow(struct vfs_mount *top, const char *was)
         k_strncpy(root, "/", VFS_PATH_MAX);
         rc = proc_dir_hold(p, 1, &at);
         if (rc == 0 && at.mnt) {
-            rc = vfs_enter(at.mnt);
+            rc = vfs_enter_held(at.mnt);
             if (rc == 0) {
                 rc = vfs_node_path(at.mnt, at.node, root, VFS_PATH_MAX);
                 vfs_leave(at.mnt);
