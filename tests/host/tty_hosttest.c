@@ -7,7 +7,7 @@
  * host-deps: tests/host/compat/atomic_host.c tests/host/compat/spinlock_host.c
  * host-deps: tests/host/compat/mutex_none.c tests/host/compat/bkltimer_host.c
  * host-deps: tests/host/compat/tasklist_none.c
- * host-deps: tests/host/compat/rcu_none.c
+ * host-deps: tests/host/compat/rcu_none.c tests/host/compat/ids_root.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
  *
  * The test's `schedule` runs a producer only after the consumer has blocked,

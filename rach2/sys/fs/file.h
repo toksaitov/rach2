@@ -129,8 +129,8 @@ struct file_ops {
 
 /** Whether a call on `e`, and the release of its last descriptor, may run
  * without the big lock: its operations are marked FILE_OPS_UNLOCKED, it is
- * no socket, its description names no file, device node or synthetic node,
- * and no operation of it moves the description's offset. */
+ * no socket, its description names no file, and no operation of it moves the
+ * description's offset. */
 int file_ops_unlocked(const fd_entry_t *e);
 
 /** Whether a poll of `e` may run without the big lock: its table sets

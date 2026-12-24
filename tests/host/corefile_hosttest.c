@@ -1475,6 +1475,20 @@ struct pts_node *pts_node_at(int index)
     return NULL;
 }
 
+/** No pseudo-terminal: 0. */
+int pts_node_read(int index, struct pts_node *out)
+{
+    (void)index;
+    (void)out;
+    return 0;
+}
+
+/** No instance of devpts to let go. */
+void pts_drop(int id)
+{
+    (void)id;
+}
+
 /** No pseudo-terminal. */
 void pts_numbers_of(int index, struct pts_numbers *out)
 {
@@ -1513,10 +1527,11 @@ int vfs_pts_beside(const struct vfs_ref *dir)
 }
 
 /** No pseudo-terminal: -ENXIO. */
-int pty_open_slave(int index, int flags)
+int pty_open_slave(int index, int flags, int want)
 {
     (void)index;
     (void)flags;
+    (void)want;
     return -ENXIO;
 }
 

@@ -501,24 +501,28 @@ static void proc_end_others(void)
     }
 }
 
-/** The three parts change nothing when the process has none of them: only a
- * session's leader has a terminal to give up, and only a machine with a
- * framebuffer taken has an owner to look for, so any other process takes no big
- * lock here. The console goes first of the terminals, since its interrupt-side
- * drain (sys/tty/tty.c) would keep taking COM1's bytes for the ending session,
- * a ^C among them, that the kernel's debug shell should read. */
+/** Only a machine with a framebuffer taken has an owner of it to look for,
+ * under the big lock, and only a session's leader has a terminal to give up,
+ * under `tty_mutex`. The console goes first of the terminals, since its
+ * interrupt-side drain (sys/tty/tty.c) would keep taking COM1's bytes for the
+ * ending session, a ^C among them, that the kernel's debug shell should
+ * read. */
 void proc_session_end(void)
 {
-    if (current_proc->sid != current_proc->tgid && !fb_taken()) {
+    if (fb_taken()) {
+        bkl_enter();
+        fb_release_if_owner(current_proc->tgid);
+        bkl_exit();
+    }
+    if (current_proc->sid != current_proc->tgid) {
         return;
     }
-    bkl_enter();
-    fb_release_if_owner(current_proc->tgid);
+    mutex_lock(&tty_mutex);
     if (tty_console_owned_by_leader((int)current_proc->sid, (int)current_proc->tgid)) {
         tty_vhangup_session(&console_tty);
     }
     pty_release_leader((int)current_proc->sid, (int)current_proc->tgid);
-    bkl_exit();
+    mutex_unlock(&tty_mutex);
 }
 
 /**
