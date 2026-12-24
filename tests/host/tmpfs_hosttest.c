@@ -98,6 +98,27 @@ struct percpu cpu_table[NR_CPUS] = {{.current = &process}};
 
 static unsigned service_points;
 
+/* Whether the mount has a watch, how many files were told gone, and the last
+ * of them (`inotify_gone`). */
+static int watched;
+static unsigned told_gone;
+static uint64_t last_gone;
+
+/** Whether a watch is on a file of the mount: what the row says. */
+int inotify_mount_watched(const struct vfs_mount *m)
+{
+    (void)m;
+    return watched;
+}
+
+/** Note that the watches of the file `ino` end. */
+void inotify_gone(struct vfs_mount *m, uint64_t ino)
+{
+    (void)m;
+    told_gone++;
+    last_gone = ino;
+}
+
 /** Nothing changes beside the reader here, so it never waits. */
 void arch_relax(void)
 {}
@@ -885,6 +906,36 @@ static void removed_directory(void)
     CHECK(tmpfs_unlink(&mnt, NULL, "rf") == 0);
     tmpfs_put(&mnt, f);
     tmpfs_put(&mnt, d);
+}
+
+/**
+ * The watches of a file whose last name goes while a caller holds it end with
+ * the last hold, since one may have been added meanwhile, and only on a mount
+ * that has a watch. A removal that frees the file itself tells nobody here:
+ * `vfs_unlink` does.
+ */
+static void last_put_ends_watches(void)
+{
+    struct vfs_stat st = {0};
+    void *f = make(NULL, "wf", 0644), *again;
+
+    watched = 1;
+    told_gone = 0;
+    CHECK(tmpfs_getattr(&mnt, f, &st) == 0);
+    again = look(NULL, "wf");
+    CHECK(again == f);
+    CHECK(tmpfs_unlink(&mnt, NULL, "wf") == 0 && told_gone == 0);
+    tmpfs_put(&mnt, again);
+    CHECK(told_gone == 0);
+    tmpfs_put(&mnt, f);
+    CHECK(told_gone == 1 && last_gone == st.ino);
+    tmpfs_put(&mnt, make(NULL, "wf", 0644));
+    CHECK(tmpfs_unlink(&mnt, NULL, "wf") == 0 && told_gone == 1);
+    watched = 0;
+    f = make(NULL, "wf", 0644);
+    CHECK(tmpfs_unlink(&mnt, NULL, "wf") == 0);
+    tmpfs_put(&mnt, f);
+    CHECK(told_gone == 1);
 }
 
 /**
@@ -1801,6 +1852,7 @@ int main(void)
     seals();
     removed_parent();
     removed_directory();
+    last_put_ends_watches();
     rename_refused();
     sizes();
     flags();
