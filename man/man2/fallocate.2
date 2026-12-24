@@ -1,4 +1,4 @@
-.Dd October 3, 2026
+.Dd December 25, 2026
 .Dt FALLOCATE 2
 .Os
 .Sh NAME
@@ -30,7 +30,29 @@ makes the range read as zeros and frees the pages it covers whole; a
 growth the grow seal forbids, or a hole in a file sealed against writing,
 fails with
 .Er EPERM .
-On ext2, which keeps no block reserved ahead of its data, each hole in
+On ext4 the call has every mode of Linux's for a file with an extent tree,
+which each file has that ext4 made.
+The blocks it allocates read as zeros until they are written, and with
+.Dv FALLOC_FL_KEEP_SIZE
+they may lie past the file's end; a truncation to the size the file has
+gives those back.
+.Dv FALLOC_FL_PUNCH_HOLE
+with
+.Dv FALLOC_FL_KEEP_SIZE
+frees the blocks that the range covers whole, and
+.Dv FALLOC_FL_ZERO_RANGE
+keeps them; the range then reads as zeros.
+.Dv FALLOC_FL_COLLAPSE_RANGE
+takes the range out of the file, and what is behind it moves to its place.
+.Dv FALLOC_FL_INSERT_RANGE
+puts a hole as long as the range before what the file has at
+.Fa offset .
+When the volume fills up on the way, the file has grown as far as there was
+room.
+A crash while a range is collapsed or inserted in a file of very many
+extents may leave the hole at another place of the file.
+.Pp
+On ext2 and ext3, which keep no block reserved ahead of its data, each hole in
 the range is given a block by a write of zeros, where Linux's ext2 answers
 .Er EOPNOTSUPP ;
 with
@@ -97,6 +119,10 @@ is not positive.
 is not one Linux takes: more than one of its modes, a hole punched without
 .Dv FALLOC_FL_KEEP_SIZE ,
 or a range collapsed, inserted or zeroed by writes with it.
+.It Bq Er EINVAL
+On ext4, a range to collapse or insert does not begin and end at a block's
+edge, one to collapse reaches the file's end, or one to insert begins there
+or behind it.
 .It Bq Er EBADF
 .Fa fd
 is not open for writing.
@@ -110,7 +136,8 @@ is a directory.
 .Fa fd
 is not a regular file or a block device.
 .It Bq Er EFBIG
-The range passes the largest offset.
+The range passes the largest offset, or the largest size a file of its file
+system may have, or an inserted range makes the file larger than that.
 .It Bq Er EFBIG
 The range passes the file's size and
 .Dv RLIMIT_FSIZE ,
@@ -118,7 +145,8 @@ with
 .Dv SIGXFSZ :
 on tmpfs with or without
 .Dv FALLOC_FL_KEEP_SIZE ,
-and on ext2 without it, as on Linux.
+and on ext2 and ext4 without it, as on Linux; an inserted range is judged by
+the size it makes.
 A hole is never refused for the limit, and a mode or a file system
 that takes no allocation is
 .Er EOPNOTSUPP

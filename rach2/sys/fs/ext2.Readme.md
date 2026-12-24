@@ -70,15 +70,25 @@ The numbers of a tree are checked in two places. A block read from the disk has 
 
 A change of a tree (`tree_change`) puts up to three entries in place of some that stand together in one leaf, and carries what that does up to the root: a node whose entries no longer fit splits in two, a node whose first block changes tells its parent, and a node left empty is released. A root that overflows moves into a block and becomes the index of that one, a level higher; at five levels the answer is `EFBIG`. The node keeps half of its entries when it splits, or all it can hold when the new ones came at its end, so a file written in order fills its nodes. Extents that go on in the file, on the volume and in the same state become one.
 
-Every change is made in the caller's handle, and is prepared before its first byte: the blocks for new nodes are allocated and the handle has every block it will write. So memory or blocks that run out leave the tree as it was. What can fail after that is the journal, and then it is aborted, since the handle would commit half a change. The handle needs room for these blocks at most, beside the inode's own:
+Every change is made in the caller's handle, and is prepared before its first byte: the blocks for new nodes are allocated, and the handle has the leave for every block it will write, the inode's among them, which keeps the block in the cache. So memory or blocks that run out, or a read that fails, leave the tree as it was. What can fail after that is the journal, and then it is aborted, since the handle would commit half a change. The handle needs room for these blocks at most, beside the inode's own:
 
 | Change | Tree's nodes | Bitmaps and descriptors | Room asked for |
 |---|---|---|---|
 | Blocks taken for a hole (`EXT2_MAP_TAKE`, `EXT2_MAP_RESERVE`) | 5 there and 5 new | 10 for the new nodes, 2 for the run, which ends at the edge of its group | 24, `EXT2_MAP_ROOM` |
 | Unwritten blocks made written (`EXT2_MAP_WRITTEN`), a part of an extent too | 5 there and 5 new | 10 for the new nodes | 24, `EXT2_MAP_ROOM` |
 | One round of a release (`ext4_extent_unmap`) | 5 | 10 for nodes left empty, 16 for eight runs in a group each | 33, and 120 blocks to forget |
+| The move of a leaf (`ext4_extent_shift`) | 5 | none | 7, and for each further leaf the nodes that are new to the handle |
 
 `ext2_unmap` releases any range of a file with a tree, from its end to its front, in rounds. A round takes up to eight whole extents out of one leaf, or a part of one, stores the inode and leaves the tree whole, so the handle may end there, and a crash after it finds a sound file with a shorter tail. The blocks of a directory or of a link are metadata, which the journal forgets one by one, 115 in a round. At the end a root with one child whose entries fit in the inode takes them back. A hole inside an extent makes two of one and may need a block for the tree, so it can be `ENOSPC`.
+
+`fallocate` has each mode of Linux's ext4 for such a file (`fallocate_tree`), under the node's lock:
+
+* **Blocks ahead of their data.** Each hole of the range gets unwritten blocks, one run in a handle, and the size grows as far as there was room. With `FALLOC_FL_KEEP_SIZE` the blocks may lie past the file's end; a truncation to the size the file has gives them back.
+* **A range zeroed.** The blocks that lie in it whole become unwritten, and its holes get blocks. The bytes in the blocks at its edges are zeroed in the last handle, which also has the size and the times.
+* **A hole.** The blocks that lie in it whole are released, and the edges zeroed.
+* **A range collapsed or inserted.** The range is released, or an extent that goes across its place is cut in two there, and everything behind moves (`ext4_extent_shift`): each extent begins at another block of the file, and the entries above a leaf's first extent follow it. All leaves are read and checked before the first is changed. The leaves go in an order that keeps the tree sound after each, from the range on when they move down and from the end when they move up. One handle has them all where the transaction has the room, first the leave for each node on the way and then the changes. In a file with more leaves a stop between two handles leaves the hole at another place of the file than was asked for, as on Linux, and loses no block.
+
+A mapping of the file sees the change as `read` does: `ksys_fallocate` holds the file's lock, writes the dirty pages first, and then zeroes the pages of a hole and drops those behind a moved range.
 
 ### Indexed directories
 
@@ -425,7 +435,7 @@ On a volume with a journal a freed block is not given out before the commit of t
 
 ## Limits
 
-* The largest file is Linux's `s_maxbytes` for ext2 (`ext2_max_size`): what the block pointers address, unless a dense file that large, its pointer blocks counted, would pass the 32-bit `i_blocks`, which caps it at 2196873666560 bytes at 4 KiB blocks. It also bounds `lseek` of a directory. A write that starts at or past it, a truncate that grows a file past it and an `fallocate` whose range ends past it are `EFBIG`, logged with the limit; as on Linux, a write that crosses it writes the bytes below it and returns their count, and a file already larger, which a volume written under a larger limit may hold, still shrinks.
+* The largest file is Linux's `s_maxbytes` for ext2 (`ext2_max_size`): what the block pointers address, unless a dense file that large, its pointer blocks counted, would pass the 32-bit `i_blocks`, which caps it at 2196873666560 bytes at 4 KiB blocks. A file with an extent tree may have as many blocks as the 32-bit `i_blocks` counts, 2 TiB, as Linux's `ext4_max_size` has it without the feature `huge_file` (`ext2_size_limit`). The first also bounds `lseek` of a directory. A write that starts at or past the limit, a truncate that grows a file past it and an `fallocate` whose range ends past it are `EFBIG`, logged with the limit; as on Linux, a write that crosses it writes the bytes below it and returns their count, and a file already larger, which a volume written under a larger limit may hold, still shrinks.
 * An index has at most two levels below which the names are. When the index block for a name and the root are both full, the name is refused with `ENOSPC`, as on Linux without `large_dir`: after some 21,000 names of 250 bytes with blocks of 1 KiB.
 * A directory is at most 4 GiB less a block (`EFBIG`), a link count 65000 (`EMLINK`) but for an indexed directory with `dir_nlink`, a name 255 bytes, and a symbolic link's target a block less one byte, 4095 bytes at 4 KiB blocks (`ENAMETOOLONG`).
 * `path` and the rename check climb at most 2048 directories (`VFS_PATH_MAX / 2`).
