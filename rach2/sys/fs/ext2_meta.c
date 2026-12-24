@@ -388,35 +388,42 @@ uint32_t ext2_inode_table_blocks(const struct ext2_mount *em)
 }
 
 /**
- * Whether block `b` may hold data: inside the volume, past the boot block,
- * and not a superblock, a descriptor table, a bitmap or an inode table.
- * The constructor requires each group's tables to lie in that group, so
- * the group of `b` is the one whose descriptor is consulted.
+ * Whether every block of the run of `count` from `blk` on, at least one, may
+ * hold data: inside the volume, past the boot block, and none a superblock's, a
+ * descriptor table's, a bitmap's or an inode table's. The constructor requires
+ * each group's tables to lie in that group, so the groups the run touches are
+ * the ones whose descriptors are consulted.
  */
-int ext2_data_block_ok(const struct ext2_mount *em, uint32_t b)
+int ext2_data_run_ok(const struct ext2_mount *em, ext2_blk_t blk, uint32_t count)
 {
-    uint32_t g, in;
-    const uint8_t *gd;
+    uint32_t first, last, g;
 
-    if (b < em->first_data || b >= em->blocks) {
+    /* Block 0 is the boot block, or has the superblock at 4 KiB blocks. */
+    if (blk < em->first_data || blk == 0 || count == 0 || blk + count > em->blocks) {
         return 0;
     }
-    if (b == 0) {
-        return 0; /* the boot block, or the superblock at 4 KiB blocks */
-    }
-    g = (b - em->first_data) / em->bpg;
-    in = (b - em->first_data) % em->bpg;
-    if (ext2_has_super(em, g) && in <= ext2_gd_blocks(em)) {
-        return 0;
-    }
-    gd = em->gd + g * 32;
-    if (b == ext2_le32(gd + 0) || b == ext2_le32(gd + 4)) {
-        return 0;
-    }
-    if (b >= ext2_le32(gd + 8) && b < ext2_le32(gd + 8) + ext2_inode_table_blocks(em)) {
-        return 0;
+    first = (uint32_t)blk;
+    last = first + count - 1;
+    for (g = (first - em->first_data) / em->bpg; g <= (last - em->first_data) / em->bpg; g++) {
+        uint32_t base = em->first_data + g * em->bpg, from = first > base ? first - base : 0;
+        const uint8_t *gd = em->gd + g * 32;
+        uint32_t bits = ext2_le32(gd + 0), nodes = ext2_le32(gd + 4), table = ext2_le32(gd + 8);
+
+        if (ext2_has_super(em, g) && from <= ext2_gd_blocks(em)) {
+            return 0;
+        }
+        if ((bits >= first && bits <= last) || (nodes >= first && nodes <= last) ||
+            (table <= last && first < table + ext2_inode_table_blocks(em))) {
+            return 0;
+        }
     }
     return 1;
+}
+
+/** Whether block `b` may hold data (`ext2_data_run_ok`). */
+int ext2_data_block_ok(const struct ext2_mount *em, uint32_t b)
+{
+    return ext2_data_run_ok(em, b, 1);
 }
 
 /** Whether what `ext2_write_owned` writes for `owner` is a file's data, which
@@ -494,6 +501,14 @@ static int durable_write(struct ext2_mount *em, uint64_t blk)
     }
     rc = bcache_sync_block(em->dev, blk);
     return rc == 0 ? bcache_flush(em->dev) : rc;
+}
+
+/** The bits of `bbuf.checked` for `len` bytes from byte `at` of a buffer. */
+static uint32_t checked_sectors(uint32_t at, uint32_t len)
+{
+    uint32_t first = at / BLOCK_SECTOR_SIZE;
+
+    return ((2u << ((at + len - 1) / BLOCK_SECTOR_SIZE - first)) - 1u) << first;
 }
 
 /**
@@ -585,6 +600,7 @@ int ext2_write_owned(struct ext2_mount *em, uint32_t owner, uint64_t off, const 
         } else {
             k_memset(b->data + at, 0, take);
         }
+        b->checked &= ~checked_sectors(at, take);
         (void)ext2_writeback_copy(em, (uint32_t)blk, at, b->data + at, take, 1);
         later = sync == WRITE_DURABLE && !logged && !ext2_em_strict(em);
         if (logged) {
@@ -674,10 +690,11 @@ int ext2_blk32(ext2_blk_t blk, uint32_t *out)
 /*
  * What the load and the store of each kind do (META_ in ext2_internal.h): the
  * rules of the read primitive it is read under; the check of its content, 0 or
- * -EIO with the damage logged and reported, made once for each time the block
- * comes from the disk; and what is written into it before it goes to the disk,
- * its checksum. NULL is none. A check reads the block at `m->data` alone, calls
- * nothing that takes a buffer, and ends without help from the disk's numbers.
+ * -errno with the damage logged, made once for each time the block comes from
+ * the disk, which whoever holds the block reports; and what is written into it
+ * before it goes to the disk, its checksum. NULL is none. A check reads the
+ * block at `m->data` alone, calls nothing that takes a buffer, and ends without
+ * help from the disk's numbers.
  */
 static const struct meta_rule {
     int read;
@@ -693,23 +710,40 @@ static const struct meta_rule {
     {READ_DATA, 0, 0},   /* META_DIR */
     {READ_ATTR, 0, 0},   /* META_ATTR */
     {READ_MAP, 0, 0},    /* META_POINTERS */
-    {READ_MAP, 0, 0},    /* META_EXTENT */
+    /* META_EXTENT */
+    {READ_MAP, ext4_extent_check, ext4_extent_seal},
     /* META_ORPHAN */
     {READ_MAP, ext2_orphan_check, ext2_orphan_seal},
     {READ_DATA, 0, 0}, /* META_LINK */
 };
 
-/** The bits of `bbuf.checked` for the block `m` has in its buffer. */
-static uint32_t meta_sectors(const struct ext2_meta *m)
-{
-    uint32_t count = m->em->block_size / BLOCK_SECTOR_SIZE;
+/* Beside the sectors, `bbuf.checked` has the kind each block of the buffer was
+ * checked as, 4 bits for each KiB from bit 16 on, in those of its first. */
+#define CHECKED_KIND_SHIFT(at) (16u + (at) / 1024u * 4u)
 
-    return ((1u << count) - 1u) << (m->at / BLOCK_SECTOR_SIZE);
+/** Whether the block of `m` was checked as one of its kind since its bytes came
+ * from the disk or from another writer. On a damaged volume one block may stand
+ * in two maps, and what is sound as one kind says nothing of another. */
+static int meta_checked(const struct ext2_meta *m)
+{
+    uint32_t bits = checked_sectors(m->at, m->em->block_size);
+
+    return (m->b->checked & bits) == bits &&
+           ((m->b->checked >> CHECKED_KIND_SHIFT(m->at)) & 15u) == (uint32_t)m->kind;
+}
+
+/** Note that the block of `m` is sound as one of its kind (`meta_checked`). */
+static void meta_checked_set(struct ext2_meta *m)
+{
+    uint32_t shift = CHECKED_KIND_SHIFT(m->at);
+
+    m->b->checked = (m->b->checked & ~(15u << shift)) | (uint32_t)m->kind << shift |
+                    checked_sectors(m->at, m->em->block_size);
 }
 
 /** Make the block of `m`, held, ready for its use: sound, by its kind's check
- * when it was not checked since it was read, and with the journal's leave when
- * the caller changes it. 0 or -errno. */
+ * when it was not checked as that kind (`meta_checked`), and with the journal's
+ * leave when the caller changes it. 0 or -errno. */
 static int meta_ready(struct ext2_meta *m)
 {
     const struct meta_rule *rule = &meta_rules[m->kind];
@@ -719,7 +753,7 @@ static int meta_ready(struct ext2_meta *m)
     if (m->at + size > m->b->bytes) {
         return -EIO;
     }
-    if (m->use != META_NEW && !(m->b->checked & meta_sectors(m))) {
+    if (m->use != META_NEW && !meta_checked(m)) {
         rc = rule->check ? rule->check(m) : 0;
     }
     if (rc == 0 && m->use != META_READ) {
@@ -729,37 +763,21 @@ static int meta_ready(struct ext2_meta *m)
         rc = bcache_change(m->b);
     }
     if (rc == 0) {
-        m->b->checked |= meta_sectors(m);
+        meta_checked_set(m);
     }
     return rc;
 }
 
-/**
- * Hold block `blk` of the volume, metadata of kind `kind` that belongs to inode
- * `ino`, or for a bitmap to group `ino`, for `use`, into `m`: read and checked
- * by its kind's rules (`meta_rules`), or zeroed for META_NEW, and for a change
- * with the leave of the caller's handle (`ext2_tx_access`), so that the caller
- * may store in `m->data` at once. `ext2_meta_put` gives it back.
- *
- * The holds are the cache's: at most BCACHE_HOLD_MAX buffers, each of a higher
- * block than those held already, and two blocks of 1 KiB may lie in one buffer.
- * So whoever needs two blocks copies one and puts it back. No handle is opened
- * and no commit waited for with a block held.
- *
- * A mount without a journal keeps images of table blocks, bitmaps, descriptors
- * and pointer blocks in its file-write batch, which `ext2_read_bytes` and
- * `ext2_write_owned` see and this does not: there it serves the other kinds,
- * and answers -EIO for a block with such an image. 0; -EROFS for a change on a
- * mount that does not write; -EIO for a failed read or damage, reported by the
- * kind's rules; -EAGAIN under a plan (`ext2_plan_begin`); or -errno.
- */
-int ext2_meta_get(struct ext2_mount *em, int kind, uint32_t ino, ext2_blk_t blk, int use,
-                  struct ext2_meta *m)
+/** The work of `ext2_meta_get_node`, for a block of the inode, or of the group
+ * for a bitmap, whose number and generation the caller has put in `m`. */
+static int meta_hold(struct ext2_mount *em, int kind, ext2_blk_t blk, int use, struct ext2_meta *m)
 {
+    uint32_t ino = m->ino;
     uint64_t off = (uint64_t)blk << em->block_shift;
     uint64_t cached = off >> BCACHE_BLOCK_SHIFT;
     int read = meta_rules[kind].read, rc = 0;
 
+    m->b = 0;
     if (use != META_READ && !ext2_writes(em)) {
         klog(KLOG_WARN, "ext2", "write refused: the mount is read-only: block %d", (int)blk);
         return -EROFS;
@@ -771,13 +789,11 @@ int ext2_meta_get(struct ext2_mount *em, int kind, uint32_t ino, ext2_blk_t blk,
     m->em = em;
     m->kind = kind;
     m->use = use;
-    m->ino = ino;
     m->blk = blk;
     m->at = (uint32_t)off & (BCACHE_BLOCK_BYTES - 1);
     if (use == META_NEW) {
         m->b = ext2_cache_get(em, cached, em->block_size == BCACHE_BLOCK_BYTES, &rc);
     } else {
-        m->b = 0;
         rc = read_before(em, read, ino, (uint32_t)blk);
         if (rc == 0) {
             m->b = volume_get(em, cached, &rc);
@@ -800,6 +816,51 @@ int ext2_meta_get(struct ext2_mount *em, int kind, uint32_t ino, ext2_blk_t blk,
         k_memset(m->data, 0, em->block_size);
     }
     return 0;
+}
+
+/**
+ * Hold block `blk` of the volume, metadata of kind `kind` that belongs to inode
+ * `n`, for `use`, into `m`: read and checked by its kind's rules
+ * (`meta_rules`), or zeroed for META_NEW, and for a change with the leave of
+ * the caller's handle (`ext2_tx_access`), so that the caller may store in
+ * `m->data` at once. `ext2_meta_put` gives it back.
+ *
+ * The holds are the cache's: at most BCACHE_HOLD_MAX buffers, each of a higher
+ * block than those held already, and two blocks of 1 KiB may lie in one buffer.
+ * So whoever needs two blocks copies one and puts it back. No handle is opened
+ * and no commit waited for with a block held.
+ *
+ * A mount without a journal keeps images of table blocks, bitmaps, descriptors
+ * and pointer blocks in its file-write batch, which `ext2_read_bytes` and
+ * `ext2_write_owned` see and this does not: there it serves the other kinds,
+ * and answers -EIO for a block with such an image. 0; -EROFS for a change on a
+ * mount that does not write; -EIO for a failed read or damage, reported by the
+ * kind's rules; -EAGAIN under a plan (`ext2_plan_begin`); or -errno.
+ */
+int ext2_meta_get_node(struct ext2_mount *em, int kind, const struct ext2_node *n, ext2_blk_t blk,
+                       int use, struct ext2_meta *m)
+{
+    m->ino = n->ino;
+    m->generation = n->generation;
+    return meta_hold(em, kind, blk, use, m);
+}
+
+/** `ext2_meta_get_node` of a block that no inode's generation is needed for:
+ * `ino` is the inode it belongs to, a bitmap's group, or 0. A block of a
+ * directory or of an extent tree is refused with -EIO and a record, since the
+ * checksum of either begins with the generation. */
+int ext2_meta_get(struct ext2_mount *em, int kind, uint32_t ino, ext2_blk_t blk, int use,
+                  struct ext2_meta *m)
+{
+    if (kind == META_DIR || kind == META_EXTENT) {
+        klog(KLOG_WARN, "ext2", "block %d of kind %d is asked for without its node: refused",
+             (int)blk, kind);
+        m->b = 0;
+        return -EIO;
+    }
+    m->ino = ino;
+    m->generation = 0;
+    return meta_hold(em, kind, blk, use, m);
 }
 
 /**

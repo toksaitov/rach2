@@ -965,13 +965,14 @@ struct ext2_room {
  * `ext2_meta_put`. */
 struct ext2_meta {
     struct ext2_mount *em;
-    int kind;       /* META_ */
-    int use;        /* META_READ, META_CHANGE or META_NEW */
-    uint32_t ino;   /* the inode it belongs to, or its group for a bitmap, or 0 */
-    ext2_blk_t blk; /* its number */
-    uint8_t *data;  /* its bytes, `em->block_size` of them */
-    struct bbuf *b; /* the buffer they are in */
-    uint32_t at;    /* and where there */
+    int kind;            /* META_ */
+    int use;             /* META_READ, META_CHANGE or META_NEW */
+    uint32_t ino;        /* the inode it belongs to, or its group for a bitmap, or 0 */
+    uint32_t generation; /* that inode's, from `ext2_meta_get_node`, or 0 */
+    ext2_blk_t blk;      /* its number */
+    uint8_t *data;       /* its bytes, `em->block_size` of them */
+    struct bbuf *b;      /* the buffer they are in */
+    uint32_t at;         /* and where there */
 };
 
 /* A shutdown's wait on the mount `em`, which ends at the tick `deadline`
@@ -1106,6 +1107,8 @@ int ext2_orphan_del(struct ext2_mount *em, struct ext2_node *n);
 int ext2_blk32(ext2_blk_t blk, uint32_t *out);
 int ext2_meta_get(struct ext2_mount *em, int kind, uint32_t ino, ext2_blk_t blk, int use,
                   struct ext2_meta *m);
+int ext2_meta_get_node(struct ext2_mount *em, int kind, const struct ext2_node *n, ext2_blk_t blk,
+                       int use, struct ext2_meta *m);
 int ext2_meta_put(struct ext2_meta *m, int changed);
 int ext2_device_lost(const struct ext2_mount *em);
 void ext2_plan_begin(struct ext2_mount *em, int tries);
@@ -1135,6 +1138,7 @@ int ext2_read_reclaim(struct ext2_mount *em, int kind, uint32_t ino, uint64_t of
 int ext2_has_super(const struct ext2_mount *em, uint32_t g);
 uint32_t ext2_gd_blocks(const struct ext2_mount *em);
 uint32_t ext2_inode_table_blocks(const struct ext2_mount *em);
+int ext2_data_run_ok(const struct ext2_mount *em, ext2_blk_t blk, uint32_t count);
 int ext2_data_block_ok(const struct ext2_mount *em, uint32_t b);
 int ext2_write_owned(struct ext2_mount *em, uint32_t owner, uint64_t off, const void *src,
                      uint32_t len, int sync);
