@@ -41,6 +41,7 @@
 #include "../rtc.h"
 #include "../lib/spinlock.h"
 #include "../irq.h"
+#include "../proc/mutex.h"
 #include "../proc/suspend.h"
 #include "../proc/wait_queue.h"
 #include "../evdev.h"
@@ -218,6 +219,26 @@ static int32_t dev_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
     }
     return -ENOTTY;
 }
+
+/** ioctl of a device with no size and no request of its own, /dev/null, the
+ * random devices and the logs among them: -ENOTTY for every request, which is
+ * `dev_ioctl`'s answer, with no state read, as Linux's memory devices have no
+ * ioctl (drivers/char/mem.c:649-688). */
+static int32_t dev_notty_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
+{
+    (void)e;
+    (void)request;
+    (void)arg;
+    return -ENOTTY;
+}
+
+/* A device whose open and every call run without the big lock, under locks of
+ * its own or none. */
+#define DEV_FREE (FILE_OPS_UNLOCKED | FILE_OPS_POLL_UNLOCKED | FILE_OPS_OPENS_UNLOCKED)
+/* The same for a device whose reads and writes move the description's offset,
+ * which each holds for its length (`devfs_fd_moves_offset`). */
+#define DEV_PLACED \
+    (DEV_FREE | FILE_OPS_READS_UNLOCKED | FILE_OPS_WRITES_UNLOCKED | FILE_OPS_ENDS_UNLOCKED)
 
 /*
  * A device of the table: its name under /dev, the major and minor numbers
@@ -1274,20 +1295,19 @@ static int32_t framefail_write(fd_entry_t *entry, const char __user *buffer, uin
 }
 
 static const struct file_ops framefail_ops = {
-    dev_eof_read, framefail_write, dev_poll, dev_ioctl, NULL, NULL, NULL, 0};
+    dev_eof_read, framefail_write, dev_poll, dev_notty_ioctl, NULL, NULL, NULL, DEV_FREE};
 
 /** LOOP_CTL_GET_FREE, LOOP_CTL_ADD and LOOP_CTL_REMOVE, which losetup and
- * mount make before they attach a file (`loop_control_ioctl`); another
- * request is the disk ioctls' (`dev_ioctl`). */
+ * mount make before they attach a file (`loop_control_ioctl`); -ENOTTY for
+ * another request. */
 static int32_t loopctl_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
 {
-    int32_t rc = loop_control_ioctl(request, arg);
-
-    return rc == -ENOTTY ? dev_ioctl(e, request, arg) : rc;
+    (void)e;
+    return loop_control_ioctl(request, arg);
 }
 
 static const struct file_ops loopctl_ops = {dev_eof_read, loopctl_write, dev_poll, loopctl_ioctl,
-                                            NULL,         NULL,          NULL,     0};
+                                            NULL,         NULL,          NULL,     DEV_FREE};
 
 /* /dev/mem's size: the physical addresses 32 bits reach; and the first
  * megabyte, which it reaches whoever owns it, firmware's tables among it. */
@@ -1414,28 +1434,15 @@ static int32_t dev_mem_mmap(fd_entry_t *e, struct vma *vma)
     return vm_device_map(vma, &dev_mem_vm_ops, NULL, VM_PROT_UC);
 }
 
-static const struct file_ops mem_ops = {dev_mem_read, dev_mem_write, dev_poll, dev_ioctl,
-                                        NULL,         dev_mem_mmap,  NULL,     0};
-
-/** ioctl of /dev/null, /dev/zero, /dev/full and the random devices: -ENOTTY
- * for every request, which is `dev_ioctl`'s answer for a device with no
- * size, with no state read, as the first three have no ioctl on Linux
- * (drivers/char/mem.c:649-688). */
-static int32_t dev_notty_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
-{
-    (void)e;
-    (void)request;
-    (void)arg;
-    return -ENOTTY;
-}
+static const struct file_ops mem_ops = {
+    dev_mem_read, dev_mem_write, dev_poll, dev_ioctl,
+    NULL,         dev_mem_mmap,  NULL,     DEV_PLACED | FILE_OPS_MMAP_UNLOCKED};
 
 /* /dev/null, /dev/zero and /dev/full read, write, poll and answer an ioctl
  * from no state but the caller's buffer, and /dev/random and /dev/urandom
  * read the generator under its own lock (lib/krandom.c), so their calls run
- * without the big lock (FILE_OPS_UNLOCKED), as Linux's drivers/char/mem.c
- * takes no lock for the first and random.c the generator's alone for the
- * others. */
-#define DEV_FREE (FILE_OPS_UNLOCKED | FILE_OPS_POLL_UNLOCKED)
+ * without the big lock, as Linux's drivers/char/mem.c takes no lock for the
+ * first and random.c the generator's alone for the others. */
 static const struct file_ops null_ops = {dev_eof_read, dev_sink_write, dev_poll, dev_notty_ioctl,
                                          NULL,         NULL,           NULL,     DEV_FREE};
 static const struct file_ops zero_ops = {dev_zero_read, dev_sink_write, dev_poll, dev_notty_ioctl,
@@ -1543,7 +1550,8 @@ static int32_t dev_screenlog_write(fd_entry_t *e, const char __user *buf, uint32
 }
 
 static const struct file_ops screenlog_ops = {
-    dev_screenlog_read, dev_screenlog_write, dev_poll, dev_ioctl, NULL, NULL, NULL, 0};
+    dev_screenlog_read, dev_screenlog_write, dev_poll, dev_notty_ioctl, NULL, NULL, NULL,
+    DEV_PLACED};
 
 /*
  * /dev/rtc0: the CMOS clock, which `hwclock` reads and sets through Linux's
@@ -1591,7 +1599,12 @@ static volatile uint32_t rtc_alarms;
 static rtc_time_t rtc_wake;
 static volatile int rtc_wake_on;
 static int rtc_wake_ready;
-static int rtc_irq_ready; /* the alarm interrupt is attached (`rtc_irq_setup`) */
+static int rtc_irq_ready; /* the clock's interrupt has its handler */
+/* Held over each set, enable, disable and reading of the alarm, whole, as
+ * Linux's rtc->ops_lock: two sets at once would leave the time of one enabled
+ * for the other. Protects `rtc_wake` and the two words after it, and is taken
+ * before `rtc_alarm_lock`; a read(2) and a poll need none of it. */
+static struct mutex rtc_ops_lock = MUTEX_INIT_NAMED("rtc_ops_lock");
 /* Protects `rtc_alarms` and `rtc_wake_on` against the alarm interrupt, which
  * may come on another processor. */
 static struct spinlock rtc_alarm_lock = SPINLOCK_INIT_NAMED("rtc_alarm_lock");
@@ -1640,29 +1653,19 @@ static void rtc_alarm_irq(isr_params_t *params)
     rtc_alarm_came(RTC_CAME_RAISED);
 }
 
-/** Take the clock's alarm interrupt, once. */
-static void rtc_irq_setup(void)
-{
-    if (!rtc_irq_ready) {
-        wait_queue_init(&rtc_wq);
-        rtc_alarm_attach(rtc_alarm_irq);
-        rtc_irq_ready = 1;
-    }
-}
-
 /**
  * Take the clock's alarm as the alarm's time on the first use, as Linux
  * does when it registers the clock: the clock's time of day, a field the
  * clock does not hold taken from now, with today's date, or tomorrow's when
  * it is not after now (drivers/rtc/interface.c:292-340), and disabled, its
  * interrupt off (rtc-cmos.c:1066). 0, or -EIO when the clock cannot be
- * read.
+ * read. The caller holds `rtc_ops_lock`, here and in the functions below that
+ * name the lock.
  */
 static int32_t rtc_wake_setup(void)
 {
     rtc_time_t now, t;
 
-    rtc_irq_setup();
     if (rtc_wake_ready) {
         return 0;
     }
@@ -1691,7 +1694,8 @@ static int32_t rtc_wake_setup(void)
 }
 
 /** Disable the alarm, its interrupt off, keeping its time, as Linux's
- * rtc_timer_remove of the last timer (drivers/rtc/interface.c:897-907). */
+ * rtc_timer_remove of the last timer (drivers/rtc/interface.c:897-907).
+ * `rtc_ops_lock` is held. */
 static void rtc_wake_disable(void)
 {
     uint32_t flags = spin_lock_irqsave(&rtc_alarm_lock);
@@ -1712,8 +1716,9 @@ static void rtc_wake_disable(void)
  * first reading and the write, and then the CMOS alarm would match only a
  * day later; one that has become due comes. The alarms not yet read are
  * kept, as Linux clears them only at open and read (drivers/rtc/dev.c:34,
- * 158-159). 0, -EINVAL, or -EIO when the clock cannot be read, which leaves
- * the alarm disabled (interface.c:862-866).
+ * 158-159). The clock's interrupt is taken before the first alarm is armed.
+ * 0, -EINVAL, or -EIO when the clock cannot be read, which leaves the alarm
+ * disabled (interface.c:862-866). `rtc_ops_lock` is held.
  */
 static int32_t rtc_wake_enable(void)
 {
@@ -1732,6 +1737,10 @@ static int32_t rtc_wake_enable(void)
     if (at - now_s > 86400 - 1) {
         rtc_wake_disable();
         return -EINVAL;
+    }
+    if (!rtc_irq_ready) {
+        rtc_alarm_attach(rtc_alarm_irq);
+        rtc_irq_ready = 1;
     }
     flags = spin_lock_irqsave(&rtc_alarm_lock);
     rtc_alarm_interrupts(0);
@@ -1756,15 +1765,55 @@ static int32_t rtc_wake_enable(void)
  * rtc_set_alarm: an enabled alarm is disabled first, the time is kept
  * whatever comes of enabling it, and then it is enabled when `enabled`
  * says (drivers/rtc/interface.c:494-508). 0, or the error of
- * `rtc_wake_enable`.
+ * `rtc_wake_enable`. Takes `rtc_ops_lock` for all of it.
  */
 static int32_t rtc_wake_set(const rtc_time_t *t, int enabled)
 {
-    rtc_irq_setup();
+    int32_t rc = 0;
+
+    mutex_lock(&rtc_ops_lock);
     rtc_wake_disable();
     rtc_wake = *t;
     rtc_wake_ready = 1;
-    return enabled ? rtc_wake_enable() : 0;
+    if (enabled) {
+        rc = rtc_wake_enable();
+    }
+    mutex_unlock(&rtc_ops_lock);
+    return rc;
+}
+
+/** The alarm's date and time in `*t` and whether it is enabled in `*on`, both
+ * of one moment, as Linux's rtc_read_alarm: 0, or -EIO when the clock cannot
+ * be read. */
+static int32_t rtc_wake_get(rtc_time_t *t, int *on)
+{
+    int32_t rc;
+
+    mutex_lock(&rtc_ops_lock);
+    rc = rtc_wake_setup();
+    *t = rtc_wake;
+    *on = rtc_wake_on;
+    mutex_unlock(&rtc_ops_lock);
+    return rc;
+}
+
+/** Enable the alarm for its time when `on` is set and it is not enabled yet,
+ * or disable it, as Linux's rtc_alarm_irq_enable
+ * (drivers/rtc/interface.c:541-568). 0, -EIO when the clock cannot be read, or
+ * the error of `rtc_wake_enable`. */
+static int32_t rtc_wake_switch(int on)
+{
+    int32_t rc;
+
+    mutex_lock(&rtc_ops_lock);
+    rc = rtc_wake_setup();
+    if (rc == 0 && !on) {
+        rtc_wake_disable();
+    } else if (rc == 0 && !rtc_wake_on) {
+        rc = rtc_wake_enable();
+    }
+    mutex_unlock(&rtc_ops_lock);
+    return rc;
 }
 
 /** The wait condition of a read: an alarm has come since the last read. */
@@ -1778,20 +1827,28 @@ static int rtc_alarm_pending(void *arg)
  * read(2) of /dev/rtc0: wait for the alarm and give the alarms since the
  * last read above the low eight bits, with RTC_AF and RTC_IRQF, as Linux's
  * `rtc_dev_read` gives them: four bytes to a read of exactly four, and an
- * unsigned long, eight bytes on x86-64, to one of that size or more.
+ * unsigned long, eight bytes on x86-64, to one of that size or more. Of two
+ * readers one takes the alarms and the other waits on, since each takes and
+ * clears the count in one hold of `rtc_alarm_lock`.
  * Returns the bytes given, -EINVAL for another size, -EAGAIN, -EINTR or
  * -EFAULT.
  */
 static int32_t dev_rtc_read(fd_entry_t *e, char __user *buf, uint32_t count)
 {
     unsigned long data;
-    uint32_t word, flags;
+    uint32_t word, came, flags;
 
     if (count != sizeof(word) && count < sizeof(data)) {
         return -EINVAL;
     }
-    rtc_irq_setup();
-    while (!rtc_alarms) {
+    for (;;) {
+        flags = spin_lock_irqsave(&rtc_alarm_lock);
+        came = rtc_alarms;
+        rtc_alarms = 0;
+        spin_unlock_irqrestore(&rtc_alarm_lock, flags);
+        if (came != 0) {
+            break;
+        }
         if (e->ofd->status_flags & OFD_NONBLOCK) {
             return -EAGAIN;
         }
@@ -1799,10 +1856,7 @@ static int32_t dev_rtc_read(fd_entry_t *e, char __user *buf, uint32_t count)
             return -EINTR;
         }
     }
-    flags = spin_lock_irqsave(&rtc_alarm_lock);
-    data = (unsigned long)rtc_alarms << 8 | RTC_AF | RTC_IRQF;
-    rtc_alarms = 0;
-    spin_unlock_irqrestore(&rtc_alarm_lock, flags);
+    data = (unsigned long)came << 8 | RTC_AF | RTC_IRQF;
     if (count == sizeof(word)) {
         word = (uint32_t)data;
         return copy_to_user(buf, &word, sizeof(word)) != 0 ? -EFAULT : (int32_t)sizeof(word);
@@ -1815,14 +1869,18 @@ static int32_t dev_rtc_read(fd_entry_t *e, char __user *buf, uint32_t count)
 static short dev_rtc_poll(fd_entry_t *e, short events, struct wait_queue **wq)
 {
     (void)e;
-    rtc_irq_setup();
     *wq = &rtc_wq;
     return (short)(events & (rtc_alarms ? POLLIN : 0));
 }
 
 int64_t devfs_rtc_wakealarm(void)
 {
-    return rtc_wake_on ? rtc_seconds_of(&rtc_wake) : -1;
+    int64_t at;
+
+    mutex_lock(&rtc_ops_lock);
+    at = rtc_wake_on ? rtc_seconds_of(&rtc_wake) : -1;
+    mutex_unlock(&rtc_ops_lock);
+    return at;
 }
 
 int32_t devfs_rtc_set_wakealarm(int64_t at)
@@ -1895,15 +1953,16 @@ static int32_t dev_rtc_wkalarm(uint32_t request, uintptr_t arg)
     uint8_t w[40];
     rtc_time_t t;
     int32_t tm[9], rc;
+    int on;
 
     if (request == RTC_WKALM_RD) {
-        rc = rtc_wake_setup();
+        rc = rtc_wake_get(&t, &on);
         if (rc != 0) {
             return rc;
         }
         k_memset(w, 0, sizeof(w));
-        w[0] = (uint8_t)(rtc_wake_on != 0);
-        rtc_to_tm(&rtc_wake, tm);
+        w[0] = (uint8_t)(on != 0);
+        rtc_to_tm(&t, tm);
         k_memcpy(w + 4, tm, sizeof(tm));
         return copy_to_user((void __user *)arg, w, sizeof(w)) != 0 ? -EFAULT : 0;
     }
@@ -1945,28 +2004,21 @@ static int32_t dev_rtc_alarm(uint32_t request, uintptr_t arg)
 {
     int32_t tm[9], rc;
     rtc_time_t now, t;
+    int on;
 
     if (request == RTC_ALM_READ) {
-        rc = rtc_wake_setup();
+        rc = rtc_wake_get(&t, &on);
         if (rc != 0) {
             return rc;
         }
-        rtc_to_tm(&rtc_wake, tm);
+        rtc_to_tm(&t, tm);
         return copy_to_user((void __user *)arg, tm, sizeof(tm)) != 0 ? -EFAULT : 0;
     }
     if (!proc_privileged(current_proc)) {
         return -EACCES;
     }
-    rc = rtc_wake_setup();
-    if (rc != 0) {
-        return rc;
-    }
-    if (request == RTC_AIE_ON) {
-        return rtc_wake_on ? 0 : rtc_wake_enable();
-    }
-    if (request == RTC_AIE_OFF) {
-        rtc_wake_disable();
-        return 0;
+    if (request == RTC_AIE_ON || request == RTC_AIE_OFF) {
+        return rtc_wake_switch(request == RTC_AIE_ON);
     }
     if (copy_from_user(tm, (const void __user *)arg, sizeof(tm)) != 0) {
         return -EFAULT;
@@ -2037,35 +2089,31 @@ static int32_t dev_rtc_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
 }
 
 static const struct file_ops rtc_ops = {dev_rtc_read, dev_rtc_write, dev_rtc_poll, dev_rtc_ioctl,
-                                        NULL,         NULL,          NULL,         0};
+                                        NULL,         NULL,          NULL,         DEV_FREE};
 
 /* The event devices' operations are evdev.c's, under its locks alone, the
  * mixer's mixer.c's and the audio device's dsp.c's. */
-static const struct file_ops evdev_ops = {
-    evdev_read,  evdev_write, evdev_poll, evdev_ioctl,
-    evdev_close, NULL,        NULL,       FILE_OPS_UNLOCKED | FILE_OPS_POLL_UNLOCKED};
+static const struct file_ops evdev_ops = {evdev_read,  evdev_write, evdev_poll, evdev_ioctl,
+                                          evdev_close, NULL,        NULL,       DEV_FREE};
 /* /dev/wsim: the medium of a software radio (wsim(4)). */
 static const struct file_ops wsim_ops = {wsim_read,  wsim_write, wsim_poll, wsim_ioctl,
-                                         wsim_close, NULL,       NULL,      0};
+                                         wsim_close, NULL,       NULL,      DEV_FREE};
 static const struct file_ops mixer_ops = {NULL, NULL, dev_poll, mixer_ioctl, NULL, NULL, NULL, 0};
 static const struct file_ops dsp_ops = {dspdev_read,  dspdev_write, dspdev_poll, dspdev_ioctl,
                                         dspdev_close, NULL,         NULL,        0};
 /* /dev/rfkill's are rfkill.c's. */
 static const struct file_ops rfkill_ops = {rfkill_read,  rfkill_write, rfkill_poll, rfkill_ioctl,
-                                           rfkill_close, NULL,         NULL,        0};
+                                           rfkill_close, NULL,         NULL,        DEV_FREE};
 
 static const struct file_ops grubcore_ops = {
     dev_grubcore_read, dev_grubcore_write, dev_poll, dev_ioctl, dev_grubcore_close, NULL, NULL, 0};
 static const struct file_ops bootpart_ops = {
     dev_bootpart_read, dev_bootpart_write, dev_poll, dev_ioctl, dev_bootpart_close, NULL, NULL, 0};
 /* /dev/kmsg's are kmsg.c's. */
-#define KMSG_FREE                                                                  \
-    (FILE_OPS_READS_UNLOCKED | FILE_OPS_WRITES_UNLOCKED | FILE_OPS_POLL_UNLOCKED | \
-     FILE_OPS_ENDS_UNLOCKED)
 static const struct file_ops kmsg_ops = {kmsg_read,  kmsg_write, kmsg_poll,   kmsg_ioctl,
-                                         kmsg_close, NULL,       kmsg_llseek, KMSG_FREE};
+                                         kmsg_close, NULL,       kmsg_llseek, DEV_FREE};
 static const struct file_ops bootlog_ops = {
-    dev_bootlog_read, dev_sink_write, dev_poll, dev_ioctl, NULL, NULL, NULL, 0};
+    dev_bootlog_read, dev_sink_write, dev_poll, dev_notty_ioctl, NULL, NULL, NULL, DEV_PLACED};
 static const struct file_ops diskwin_ops = {dev_disk_read,  dev_disk_write, dev_poll, dev_ioctl,
                                             dev_disk_close, NULL,           NULL,     0};
 
@@ -2758,8 +2806,7 @@ int devfs_opens_unlocked(const char *name)
     int unlocked;
 
     if (dev) {
-        return !dev->ops || dev->ops == &null_ops || dev->ops == &zero_ops ||
-               dev->ops == &full_ops || dev->ops == &rand_ops || dev->ops == &evdev_ops;
+        return !dev->ops || (dev->ops->flags & FILE_OPS_OPENS_UNLOCKED) != 0;
     }
     if (!dev_find(name, &f)) {
         return 0;
