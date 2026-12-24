@@ -1777,6 +1777,7 @@ static int32_t write_check(const fd_entry_t *entry)
 static int size_guarded(struct vfs_mount *mnt, void *node);
 static int ofd_append_only(const struct open_file *ofd);
 static int fd_change_lock(int fd);
+static int fd_leaves_first(const fd_entry_t *e);
 static int rw_call_lock(const fd_entry_t *e, uint32_t free);
 
 /**
@@ -4579,7 +4580,8 @@ void *fd_kept_node(const struct fd_kept *kept, const struct vfs_mount *mnt, void
  * The copy leaves the list under the root's namespace lock, as every holder
  * that `fd_node_holders` finds in a list of its own does, and the orphan's
  * check runs under the same hold; the rest of the release, which may close
- * the description, runs after it.
+ * the description, runs after it. The big lock is taken as a close takes it
+ * (`fd_leaves_first`).
  */
 void fd_unkeep(struct fd_kept *kept)
 {
@@ -4591,7 +4593,7 @@ void fd_unkeep(struct fd_kept *kept)
     if (!kept) {
         return;
     }
-    big = big_take();
+    big = fd_leaves_first(&kept->e) ? 0 : big_take();
     locked = fd_release_lock(&kept->e);
     flags = spin_lock_irqsave(&fd_kept_lock);
     for (link = &fd_kept_list; *link != kept; link = &(*link)->next) {
@@ -20664,21 +20666,11 @@ static long iov_file_read(fd_entry_t *entry, uintptr_t addr, int count, long lon
     return rc;
 }
 
-int32_t fd_ring_rw(fd_entry_t *e, uintptr_t addr, uint32_t count, int64_t pos, int write,
-                   int vector)
+/** The transfer of `fd_ring_rw`, judged and under the big lock where the file
+ * needs it. */
+static int32_t ring_rw(fd_entry_t *e, uintptr_t addr, uint32_t count, int64_t pos, int write,
+                       int vector)
 {
-    int32_t rc;
-
-    if (pos < -1) {
-        return -EINVAL;
-    }
-    rc = write ? write_allowed(e) : read_allowed(e);
-    if (rc != 0) {
-        return rc;
-    }
-    if (!iov_mount_file(e)) {
-        return -EOPNOTSUPP;
-    }
     if (vector) {
         if (count > IOV_MAX_LOCAL) {
             return -EINVAL;
@@ -20694,15 +20686,43 @@ int32_t fd_ring_rw(fd_entry_t *e, uintptr_t addr, uint32_t count, int64_t pos, i
                  : read_entry(e, (char __user *)addr, count);
 }
 
+int32_t fd_ring_rw(fd_entry_t *e, uintptr_t addr, uint32_t count, int64_t pos, int write,
+                   int vector)
+{
+    int32_t rc;
+    int big;
+
+    if (pos < -1) {
+        return -EINVAL;
+    }
+    rc = write ? write_allowed(e) : read_allowed(e);
+    if (rc != 0) {
+        return rc;
+    }
+    if (!iov_mount_file(e)) {
+        return -EOPNOTSUPP;
+    }
+    big = rw_call_lock(e, write ? FD_MODE_WRITE_FREE : FD_MODE_READ_FREE);
+    rc = ring_rw(e, addr, count, pos, write, vector);
+    file_ops_unlock(big);
+    return rc;
+}
+
 int32_t fd_ring_sync(fd_entry_t *e, int data)
 {
+    int32_t rc;
+    int big;
+
     if (!e || (e->flags & FD_FLAG_PATH)) {
         return -EBADF;
     }
     if (!iov_mount_file(e)) {
         return -EINVAL;
     }
-    return (int32_t)sync_entry(e, data ? vfs_fdatasync : vfs_fsync);
+    big = file_vfs_writes_unlocked(e) ? 0 : big_take();
+    rc = (int32_t)sync_entry(e, data ? vfs_fdatasync : vfs_fsync);
+    big_give(big);
+    return rc;
 }
 
 /* Linux 6.12's per-call read/write flags; NOWAIT and ATOMIC are unsupported. */

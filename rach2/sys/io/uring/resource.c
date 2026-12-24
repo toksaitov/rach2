@@ -6,11 +6,13 @@
 #include "../../fs/fuse/uring.h"
 #include "../../lib/kerrno.h"
 #include "../../lib/kstring.h"
+#include "../../lib/refcount.h"
 #include "../../mm/kheap.h"
 #include "../../mm/paging.h"
 #include "../../mm/pin.h"
 #include "../../mm/usercopy.h"
 #include "../../proc/process.h"
+#include "../../proc/smp.h"
 #include "../../syscall.h"
 #include "../eventfd.h"
 #include "internal.h"
@@ -23,19 +25,30 @@ struct uring_file {
     fd_entry_t *entry;
 };
 
+/* A registered table, of files or of buffers, stays as it is made. The ring has
+ * a reference and so has each operation that uses it, so that a table taken
+ * from the ring lasts until those are done. */
 struct uring_files {
-    uint32_t refs;
+    volatile unsigned int refs;
     uint32_t count;
     struct uring_file *files;
 };
 
+/* A registered buffer. An unmap of it or the end of its address space takes
+ * the pin's frames back and tells it first (`buffer_gone`): `gone`, under the
+ * table's lock, and no transfer takes a frame after. */
 struct uring_buffer {
     uintptr_t addr;
     uintptr_t len;
     struct pin *pin;
+    struct pin_holder holder;
+    struct uring_buffers *table;
+    int gone;
 };
 
 struct uring_buffers {
+    volatile unsigned int refs;
+    struct spinlock lock;
     uint32_t count;
     uint32_t pages;
     struct uring_buffer *buffers;
@@ -60,7 +73,7 @@ static void files_put(struct uring_files *files)
 {
     uint32_t i;
 
-    if (files && --files->refs == 0) {
+    if (files && ref_put(&files->refs)) {
         for (i = 0; i < files->count; i++) {
             fd_unkeep(files->files[i].kept);
         }
@@ -74,7 +87,7 @@ static int32_t register_files(struct uring_resources *res, uintptr_t arg, uint32
 {
     struct uring_files *files;
     struct uring_file *file;
-    uint32_t i;
+    uint32_t i, flags;
     int32_t fd, rc = 0;
 
     if (res->files) {
@@ -121,32 +134,51 @@ static int32_t register_files(struct uring_resources *res, uintptr_t arg, uint32
         files_put(files);
         return rc;
     }
+    flags = spin_lock_irqsave(&res->lock);
     res->files = files;
+    spin_unlock_irqrestore(&res->lock, flags);
     return 0;
 }
 
-/** Return the table's pins and their charge. */
-static void buffers_free(struct uring_buffers *buffers)
+/** Return the pins and their charge once unregister and every active user are
+ * done. The pins are the memory's, whose calls the big lock covers. */
+static void buffers_put(struct uring_buffers *buffers)
 {
     uint32_t i;
 
-    if (!buffers) {
+    if (!buffers || !ref_put(&buffers->refs)) {
         return;
     }
+    bkl_enter();
     for (i = 0; i < buffers->count; i++) {
         unpin(buffers->buffers[i].pin);
     }
+    bkl_exit();
     uring_charge(-(int)buffers->pages);
     kfree(buffers->buffers);
     kfree(buffers);
 }
 
-/** Read a native or compat iovec and pin its writable memory. */
+/** The frames of the buffer `owner` are about to go (`struct pin_holder`): once
+ * this returns no transfer takes one, and each that did has a reference. */
+static void buffer_gone(struct pin *pin, void *owner)
+{
+    struct uring_buffer *buf = owner;
+    uint32_t flags = spin_lock_irqsave(&buf->table->lock);
+
+    (void)pin;
+    buf->gone = 1;
+    spin_unlock_irqrestore(&buf->table->lock, flags);
+}
+
+/** Read a native or compat iovec and pin its writable memory, under the big
+ * lock, as every pin is made. */
 static int32_t pin_iovec(struct uring_buffers *table, uint32_t index, uintptr_t arg, int small)
 {
     struct uring_buffer *buf = &table->buffers[index];
     uintptr_t vec[2];
     uint32_t words[2], pages;
+    int32_t rc;
 
     if (small) {
         if (copy_from_user(words, (const void __user *)(arg + index * sizeof(words)),
@@ -172,8 +204,14 @@ static int32_t pin_iovec(struct uring_buffers *table, uint32_t index, uintptr_t 
     table->pages += pages;
     buf->addr = vec[0];
     buf->len = vec[1];
-    return pin_user(current_proc->mm, buf->addr, buf->len, PIN_WRITE | PIN_LONGTERM, NULL,
-                    &buf->pin);
+    buf->table = table;
+    buf->holder.release = buffer_gone;
+    buf->holder.owner = buf;
+    bkl_enter();
+    rc = pin_user(current_proc->mm, buf->addr, buf->len, PIN_WRITE | PIN_LONGTERM, &buf->holder,
+                  &buf->pin);
+    bkl_exit();
+    return rc;
 }
 
 /** Pin all buffers before publishing a new table. May fault and sleep. */
@@ -181,7 +219,7 @@ static int32_t register_buffers(struct uring_resources *res, uintptr_t arg, uint
 {
     struct uring_buffers *table;
     int small = sizeof(uintptr_t) == 4 || in_compat_syscall();
-    uint32_t i;
+    uint32_t i, flags;
     int32_t rc;
 
     if (res->buffers) {
@@ -202,15 +240,19 @@ static int32_t register_buffers(struct uring_resources *res, uintptr_t arg, uint
         kfree(table);
         return -ENOMEM;
     }
+    table->refs = 1;
+    spin_lock_init(&table->lock, "uring_buffers");
     table->count = count;
     for (i = 0; i < count; i++) {
         rc = pin_iovec(table, i, arg, small);
         if (rc != 0) {
-            buffers_free(table);
+            buffers_put(table);
             return rc;
         }
     }
+    flags = spin_lock_irqsave(&res->lock);
     res->buffers = table;
+    spin_unlock_irqrestore(&res->lock, flags);
     return 0;
 }
 
@@ -267,41 +309,38 @@ static int32_t probe(uintptr_t arg, uint32_t count)
     return rc;
 }
 
-/** Release one registration after detaching it from the ring. */
+/** Release one registration after detaching it from the ring, so that an
+ * operation has a reference to what it found or finds nothing. */
 static int32_t unregister(struct uring_resources *res, uint32_t op)
 {
-    struct uring_files *files = res->files;
-    struct uring_buffers *buffers = res->buffers;
-    struct eventfd *event = res->event;
+    uint32_t flags = spin_lock_irqsave(&res->lock);
+    struct uring_files *files = op == URING_UNREGISTER_FILES ? res->files : NULL;
+    struct uring_buffers *buffers = op == URING_UNREGISTER_BUFFERS ? res->buffers : NULL;
+    struct eventfd *event = op == URING_UNREGISTER_EVENTFD ? res->event : NULL;
 
-    switch (op) {
-    case URING_UNREGISTER_FILES:
-        if (!files) {
-            return -ENXIO;
-        }
+    if (files) {
         res->files = NULL;
-        files_put(files);
-        return 0;
-    case URING_UNREGISTER_BUFFERS:
-        if (!buffers) {
-            return -ENXIO;
-        }
-        res->buffers = NULL;
-        buffers_free(buffers);
-        return 0;
-    default:
-        if (!event) {
-            return -ENXIO;
-        }
-        res->event = NULL;
-        eventfd_put(event);
-        return 0;
     }
+    if (buffers) {
+        res->buffers = NULL;
+    }
+    if (event) {
+        res->event = NULL;
+    }
+    spin_unlock_irqrestore(&res->lock, flags);
+    files_put(files);
+    buffers_put(buffers);
+    if (event) {
+        eventfd_put(event);
+    }
+    return files || buffers || event ? 0 : -ENXIO;
 }
 
 /** Take an eventfd context reference for completion notification. */
 static int32_t register_event(struct uring_resources *res, uintptr_t arg, uint32_t count)
 {
+    struct eventfd *event;
+    uint32_t flags;
     int32_t fd, err;
 
     if (count != 1) {
@@ -313,18 +352,42 @@ static int32_t register_event(struct uring_resources *res, uintptr_t arg, uint32
     if (copy_from_user(&fd, (const void __user *)arg, sizeof(fd)) != 0) {
         return -EFAULT;
     }
-    res->event = eventfd_get(fd, &err);
-    return res->event ? 0 : err;
+    event = eventfd_get(fd, &err);
+    if (!event) {
+        return err;
+    }
+    flags = spin_lock_irqsave(&res->lock);
+    res->event = event;
+    spin_unlock_irqrestore(&res->lock, flags);
+    return 0;
+}
+
+void uring_resources_init(struct uring_resources *res)
+{
+    mutex_init(&res->registering, "uring_register");
+    spin_lock_init(&res->lock, "uring_resources");
+}
+
+/** The counter is raised under the lock, so that it stays meanwhile. */
+void uring_resources_signal(struct uring_resources *res)
+{
+    uint32_t flags;
+
+    if (*(struct eventfd *const volatile *)&res->event == NULL) {
+        return;
+    }
+    flags = spin_lock_irqsave(&res->lock);
+    if (res->event) {
+        eventfd_signal(res->event);
+    }
+    spin_unlock_irqrestore(&res->lock, flags);
 }
 
 int32_t uring_resources_ctl(struct uring_resources *res, uint32_t op, uintptr_t arg, uint32_t count)
 {
     int32_t rc;
 
-    if (res->registering) {
-        return -EBUSY;
-    }
-    res->registering = 1;
+    mutex_lock(&res->registering);
     switch (op) {
     case URING_REGISTER_FILES:
         rc = register_files(res, arg, count);
@@ -347,7 +410,7 @@ int32_t uring_resources_ctl(struct uring_resources *res, uint32_t op, uintptr_t 
         rc = -EINVAL;
         break;
     }
-    res->registering = 0;
+    mutex_unlock(&res->registering);
     return rc;
 }
 
@@ -385,23 +448,34 @@ static void fixed_copy(const uintptr_t *frames, unsigned int offset, char *buf, 
     }
 }
 
-/** Transfer through the selected pin after keeping its frames across the
- * I/O. */
-static int32_t fixed_rw(struct uring_resources *res, fd_entry_t *file, const struct uring_sqe *sqe)
+/** Take a reference to each of the `n` frames of `buf` from page `start`, into
+ * `frames`: 0, or -EFAULT when its memory has gone. */
+static int32_t frames_take(struct uring_buffer *buf, uint32_t start, uintptr_t *frames, uint32_t n)
 {
-    const struct uring_buffer *buf;
+    uint32_t flags = spin_lock_irqsave(&buf->table->lock), i;
+    int32_t rc = buf->gone ? -EFAULT : 0;
+
+    for (i = 0; i < n && rc == 0; i++) {
+        frames[i] = pin_phys(buf->pin, start + i);
+        frame_ref(frames[i]);
+    }
+    spin_unlock_irqrestore(&buf->table->lock, flags);
+    return rc;
+}
+
+/** Transfer through the buffer `buf` that `sqe` selects, whose table the caller
+ * holds, after keeping its frames across the I/O. */
+static int32_t fixed_transfer(struct uring_buffer *buf, fd_entry_t *file,
+                              const struct uring_sqe *sqe)
+{
     uint32_t start, offset, n, i;
     uintptr_t addr = (uintptr_t)sqe->addr;
     uintptr_t *frames;
     char *bounce;
     int write = sqe->opcode == URING_OP_WRITE_FIXED;
-    int32_t rc;
+    int32_t rc = -ENOMEM;
 
-    if (!res->buffers || sqe->buf_index >= res->buffers->count) {
-        return -EFAULT;
-    }
-    buf = &res->buffers->buffers[sqe->buf_index];
-    if (!pin_live(buf->pin) || addr < buf->addr || addr - buf->addr > buf->len ||
+    if (buf->gone || addr < buf->addr || addr - buf->addr > buf->len ||
         sqe->len > buf->len - (addr - buf->addr)) {
         return -EFAULT;
     }
@@ -419,13 +493,10 @@ static int32_t fixed_rw(struct uring_resources *res, fd_entry_t *file, const str
     }
     frames = kmalloc(n * sizeof(*frames));
     bounce = kmalloc(sqe->len);
-    if (!frames || !bounce) {
-        rc = -ENOMEM;
-    } else {
-        for (i = 0; i < n; i++) {
-            frames[i] = pin_phys(buf->pin, start + i);
-            frame_ref(frames[i]);
-        }
+    if (frames && bounce) {
+        rc = frames_take(buf, start, frames, n);
+    }
+    if (rc == 0) {
         if (write) {
             fixed_copy(frames, offset, bounce, sqe->len, 0);
         }
@@ -445,27 +516,52 @@ static int32_t fixed_rw(struct uring_resources *res, fd_entry_t *file, const str
     return rc;
 }
 
+/** Serve a fixed read or write through the registered table, held for it. */
+static int32_t fixed_rw(struct uring_resources *res, fd_entry_t *file, const struct uring_sqe *sqe)
+{
+    uint32_t flags = spin_lock_irqsave(&res->lock);
+    struct uring_buffers *table = res->buffers;
+    int32_t rc = -EFAULT;
+
+    if (table) {
+        ref_get(&table->refs);
+    }
+    spin_unlock_irqrestore(&res->lock, flags);
+    if (table && sqe->buf_index < table->count) {
+        rc = fixed_transfer(&table->buffers[sqe->buf_index], file, sqe);
+    }
+    buffers_put(table);
+    return rc;
+}
+
 /** Look up a file, holding its table across use when it is registered. */
 static fd_entry_t *file_get(struct uring_resources *res, const struct uring_sqe *sqe,
                             struct uring_files **held)
 {
-    struct uring_files *files = res->files;
-    fd_entry_t *entry;
+    struct uring_files *files;
+    fd_entry_t *entry = NULL;
+    uint32_t flags;
 
     *held = NULL;
     if (sqe->flags & URING_SQE_FIXED_FILE) {
-        if (!files || sqe->fd < 0 || (uint32_t)sqe->fd >= files->count ||
-            !files->files[sqe->fd].entry) {
-            return NULL;
+        flags = spin_lock_irqsave(&res->lock);
+        files = res->files;
+        if (files && sqe->fd >= 0 && (uint32_t)sqe->fd < files->count) {
+            entry = files->files[sqe->fd].entry;
         }
-        files->refs++;
-        *held = files;
-        return files->files[sqe->fd].entry;
+        if (entry) {
+            ref_get(&files->refs);
+            *held = files;
+        }
+        spin_unlock_irqrestore(&res->lock, flags);
+        return entry;
     }
     entry = fd_get(current_proc->fds, sqe->fd);
     return entry && !(entry->flags & FD_FLAG_PATH) ? entry : NULL;
 }
 
+/** FUSE's connections and the entries registered with them are the big
+ * lock's. */
 int32_t uring_device_cmd(struct uring *ring, struct uring_resources *res,
                          const struct uring_sqe *sqe, const void *command, int *queued)
 {
@@ -477,12 +573,14 @@ int32_t uring_device_cmd(struct uring *ring, struct uring_resources *res,
     if (!entry) {
         return -EBADF;
     }
-    fc = fuse_device_entry_conn(entry);
     rc = -EOPNOTSUPP;
+    bkl_enter();
+    fc = fuse_device_entry_conn(entry);
     if (fc) {
         rc = fuse_uring_cmd(fc, ring, sqe, command, queued);
         fuse_conn_put(fc);
     }
+    bkl_exit();
     files_put(files);
     return rc;
 }
