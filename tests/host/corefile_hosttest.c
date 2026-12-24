@@ -535,6 +535,20 @@ int vfs_walk_begin(struct walk_seen *seen)
 }
 
 /** See `vfs_walk_begin`. */
+int walk_seen_above_still(const struct walk_seen *s)
+{
+    (void)s;
+    return 1;
+}
+
+/** No path of the model starts from a descriptor, so none names just that. */
+int vfs_path_names_start(const char *path)
+{
+    (void)path;
+    return 0;
+}
+
+/** See `vfs_walk_begin`. */
 int vfs_resolve_cached(const struct vfs_ref *start, struct walk_seen *seen, const char *path,
                        int flags, struct vfs_ref *out, struct vfs_name **entry)
 {
