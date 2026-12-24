@@ -5,6 +5,7 @@
  * host-deps: tests/host/compat/atomic_host.c
  * host-deps: tests/host/compat/kirq_on.c tests/host/compat/mutex_none.c
  * host-deps: tests/host/compat/spinlock_host.c
+ * host-deps: tests/host/compat/mm_hold_none.c
  * host-cflags: -DRACH2_HOST_X86_64 -DRACH2_HOST_CPU
  *
  * gpamap.c and the change notice's mm/notify.c are the kernel's, included
@@ -162,18 +163,6 @@ uint32_t kirq_save(void)
 void kirq_restore(uint32_t flags)
 {
     (void)flags;
-}
-
-/** Nothing: the maker's record outlives the test. */
-void mm_hold(struct mm *mm)
-{
-    (void)mm;
-}
-
-/** Nothing, as `mm_hold`. */
-void mm_unhold(struct mm *mm)
-{
-    (void)mm;
 }
 
 /** Nothing: no other processor asks this one for work. */
