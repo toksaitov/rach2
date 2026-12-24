@@ -27,12 +27,8 @@ struct sysfs_pci_ident;
  * rach2/sys/drm/Readme.md tells the design; this header is its contract.
  * The rules every file of sys/drm/ and sys/dmabuf/ keeps:
  *
- * Locking. Nothing here is kept by the big kernel lock: every call of a
- * node, every queued work and every interrupt handler runs without it, as
- * Linux's do, under the locks below. A call takes it around the few tables
- * of others that still need it, and lets it go at once: /dev's nodes,
- * /sys's directories and uevents, debugfs's names, the processes for a new
- * thread and the console's blank timer. A function that may sleep says so:
+ * Locking. Every call of a node, every queued work and every interrupt
+ * handler runs under the locks below. A function that may sleep says so:
  * the waits on fences and vblanks, a blocking atomic commit, the copies to
  * and from user memory and a driver's commands to its device. A caller
  * holds a reference on every object it uses; an object found by ID or
@@ -916,8 +912,7 @@ void drm_mode_file_release(struct drm_file *file);
  * number of another type, EINVAL for a number no row names, EACCES for a
  * caller the row's flags refuse, EFAULT, ENOMEM, or the handler's answer.
  * The argument is copied back by the direction the number and the row
- * share, whatever the handler answered. A big lock the caller holds is let
- * go meanwhile. May sleep.
+ * share, whatever the handler answered. May sleep.
  */
 int32_t drm_ioctl(struct drm_file *file, uint32_t cmd, uintptr_t arg);
 

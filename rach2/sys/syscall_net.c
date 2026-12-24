@@ -16,8 +16,6 @@
 #include "input.h"
 #include "mouse.h"
 #include "proc/process.h"
-#include "proc/smp.h"
-#include "lib/kirq.h"
 #include "proc/ns.h"
 #include "proc/cgroup/cgroup.h"
 #include "proc/device-bpf/devbpf.h"
@@ -6179,26 +6177,16 @@ static int32_t socket_run_held(int call, fd_entry_t *e, const unsigned long *arg
 }
 
 /**
- * Run a call of a local socket, with `local`, or of a socket of the network
- * without the big lock. An entry held for tracing or other work gives it back;
- * a sleep keeps depth 0, since the locks of unix.c, or the socket's own, guard
- * the whole operation, and take the big lock where they reach what it guards.
- * The descriptor lookup holds the socket's description across this call.
+ * Run a call of a local socket, with `local`, or of a socket of the network.
+ * The locks of unix.c, or the socket's own, guard the whole operation. The
+ * descriptor lookup holds the socket's description across this call.
  */
-static int32_t socket_unlocked(int call, fd_entry_t *e, const unsigned long *args, int local)
+static int32_t socket_by_family(int call, fd_entry_t *e, const unsigned long *args, int local)
 {
-    uint32_t flags = kirq_save();
-    int depth = bkl_drop();
-    int32_t rc;
-
-    kirq_restore(flags);
-    rc = !local ? socket_run_held(call, e, args)
-         : e    ? unix_call(call, e, args)
-                : unix_make(call, args);
-    flags = kirq_save();
-    bkl_take(depth);
-    kirq_restore(flags);
-    return rc;
+    if (!local) {
+        return socket_run_held(call, e, args);
+    }
+    return e ? unix_call(call, e, args) : unix_make(call, args);
 }
 
 /**
@@ -6226,9 +6214,8 @@ static int recv_finds_empty(int call, const unsigned long *args, const fd_entry_
  * -EINVAL for an unknown sub-call or for a native message call whose flags
  * have MSG_CMSG_COMPAT (`cmsg_compat_refused`). The descriptor is looked up
  * once, so that a dup2 by another sharer of the table cannot put another kind
- * of socket under a call already begun. Every call runs without the big lock
- * (`socket_unlocked`), one on a descriptor that is no socket, which it refuses,
- * among them.
+ * of socket under a call already begun. A descriptor that is no socket is
+ * refused by the call itself (`socket_run_held`).
  */
 int32_t socket_call(int call, unsigned long *args)
 {
@@ -6238,7 +6225,7 @@ int32_t socket_call(int call, unsigned long *args)
         return -EINVAL;
     }
     if ((call == SC_SOCKET || call == SC_SOCKETPAIR) && (uint32_t)args[0] == AF_UNIX) {
-        return socket_unlocked(call, NULL, args, 1);
+        return socket_by_family(call, NULL, args, 1);
     }
     if (call == SC_SOCKETPAIR) {
         return -EOPNOTSUPP;
@@ -6254,12 +6241,12 @@ int32_t socket_call(int call, unsigned long *args)
             ? fd_get(current_proc->fds, (int)args[0])
             : (fd_entry_t *)0;
     if (e && e->type == FD_TYPE_UNIX) {
-        return socket_unlocked(call, e, args, 1);
+        return socket_by_family(call, e, args, 1);
     }
     if (recv_finds_empty(call, args, e)) {
         return -EAGAIN;
     }
-    return socket_unlocked(call, e, args, 0);
+    return socket_by_family(call, e, args, 0);
 }
 
 /** The body of the direct socket calls: the same sub-calls with their
