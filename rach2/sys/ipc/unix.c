@@ -712,9 +712,7 @@ static struct unix_sock *unix_alloc(int type)
     s->type = type;
     s->ns = proc_netns(current_proc);
     s->state = US_UNCONNECTED;
-    bkl_enter();
     s->inode = socket_inode_next();
-    bkl_exit();
     s->uid = current_fsuid(); /* as Linux owns a socket's inode */
     s->sndbuf = UNIX_BUF;
     s->rcvbuf = UNIX_BUF;
@@ -1795,9 +1793,8 @@ static struct unix_sock *find_file(const struct vfs_mount *mnt, uint32_t ino)
  * The live socket bound to `n`, with a reference the caller puts, or NULL
  * with the reason in `*err`. An abstract name is found among the sockets of
  * `type` of the caller's network namespace, as in Linux; a path is found
- * through its socket file, of any type, which the walk needs the big lock
- * for. The socket may be closed by the time the caller takes its state lock;
- * the caller then puts it and looks again.
+ * through its socket file, of any type. The socket may be closed by the time
+ * the caller takes its state lock; the caller then puts it and looks again.
  */
 static struct unix_sock *lookup(const struct unix_name *n, int type, int32_t *err)
 {
@@ -1819,15 +1816,13 @@ static struct unix_sock *lookup(const struct unix_name *n, int type, int32_t *er
         int32_t rc;
 
         s = NULL;
-        bkl_enter();
         rc = fs_socket_lookup(n->path, &file, &ino);
         if (rc == 0) {
             s = find_file(file.mnt, ino);
-            vfs_ref_release(&file);
+            fs_socket_release(&file);
         } else {
             *err = rc;
         }
-        bkl_exit();
     }
     return s;
 }
@@ -1979,9 +1974,7 @@ static int32_t bind_name(struct unix_sock *s, const struct unix_name *n)
     if (abstract(n)) {
         return bind_abstract(s, n);
     }
-    bkl_enter();
     rc = fs_socket_bind(n->path, 0777u & ~current_proc->fs->umask, &ref, &ino);
-    bkl_exit();
     if (rc != 0) {
         return rc;
     }
