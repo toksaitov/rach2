@@ -7132,7 +7132,7 @@ static void covered_cwd(void)
     check(do_access("covered", W_OK, 0, 0) == 0, "the covering directory grants write access");
     check(access_empty(AT_FDCWD, W_OK, AT_EMPTY_PATH) == -EACCES,
           "the held proc root denies write access");
-    check(stat_at(AT_FDCWD, "", AT_EMPTY_PATH, &st) == 0 && st.st_dev == PROCFS_FSID,
+    check(stat_at_text(AT_FDCWD, "", AT_EMPTY_PATH, &st) == 0 && st.st_dev == PROCFS_FSID,
           "an empty name stats the covered directory");
     check(link_from_user(AT_FDCWD, "", AT_FDCWD, "/new", AT_EMPTY_PATH) == -EXDEV,
           "linkat compares the held mount against the new directory");

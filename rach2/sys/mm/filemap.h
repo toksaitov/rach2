@@ -72,6 +72,12 @@ struct vm_file *filemap_shared(const fd_entry_t *e, struct shmem *sh, int writab
  * file, as `filemap_shared` made it; NULL for any other mapped file. */
 struct shmem *filemap_shmem(const struct vm_file *f);
 
+/** The number of the pages that the shared mapping `f` shows, of a file in
+ * memory, of one on a disk or of shared anonymous memory, which every mapping
+ * of them has and no other file ever does (`struct shmem`'s `id`); 0 for a
+ * device's memory and the vDSO's data page, which are no file's pages. */
+uint64_t filemap_id(const struct vm_file *f);
+
 /** The open file description the mapped file `f` keeps, whose mount and
  * inode number name the file; NULL for shared anonymous memory and for a
  * region object that is not a mapped file. */

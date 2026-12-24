@@ -24,6 +24,7 @@
 
 #include "core.h"
 
+#include "../fs/synthfs.h"
 #include "../input.h"
 #include "../klog.h"
 #include "../lib/kstring.h"
@@ -962,9 +963,37 @@ static const char *path_of(const struct usb_device_state *d)
 static volatile uint32_t running[USB_MAX_DEVICES];
 static uint32_t sys_generation;
 
+/* One more than the key in /sys of the device each entry runs, which stays
+ * while it runs (`row_place`), and 0 for an entry that runs none.
+ * `usb_core_key` reads it without a lock. */
+static volatile int run_key[USB_MAX_DEVICES];
+
+/** Fill the place of `d` in `row`: its bus and its ports from the root port
+ * down. In a pass, or with the mutex of `d`, which runs, held. */
+static void row_place(const struct usb_device_state *d, struct usb_sys_row *row)
+{
+    int chain[USB_TREE_TIERS + 1];
+    int depth = 0;
+
+    row->bus = bus_of(d) + 1;
+    while (d != 0 && depth <= USB_TREE_TIERS) {
+        chain[depth++] = d->port + 1;
+        d = d->owner >= 0 ? dev_at(d->owner) : 0;
+    }
+    row->depth = depth;
+    while (depth > 0) {
+        row->ports[row->depth - depth] = chain[depth - 1];
+        depth--;
+    }
+}
+
 /** `d` has started running: give it its generation and have /sys show it. */
 static void run_publish(struct usb_device_state *d)
 {
+    struct usb_sys_row row;
+
+    row_place(d, &row);
+    run_key[d->index] = sysfs_usb_key(&row) + 1;
     sys_generation = sys_generation == 0xffffffffu ? 1 : sys_generation + 1;
     running[d->index] = sys_generation;
     usb_sysfs_device_add(d->index);
@@ -973,6 +1002,7 @@ static void run_publish(struct usb_device_state *d)
 /** `d` runs no more: take its generation back and have /sys withdraw it. */
 static void run_withdraw(struct usb_device_state *d)
 {
+    run_key[d->index] = 0;
     running[d->index] = 0;
     usb_sysfs_device_remove(d->index);
 }
@@ -4978,6 +5008,7 @@ void usb_core_reset(void)
     for (i = 0; i < USB_MAX_DEVICES; i++) {
         dev_release(i);
         running[i] = 0;
+        run_key[i] = 0;
         mutex_init(&device_mutex[i], "usb_device");
     }
     device_nest = 0;
@@ -5208,10 +5239,7 @@ static const struct usb_interface_info *interface_of(const struct usb_device_sta
 static void row_fill(const struct usb_device_state *d, const struct usb_interface_info *info,
                      struct usb_sys_row *row)
 {
-    int chain[USB_TREE_TIERS + 1];
-    int depth = 0;
-
-    row->bus = bus_of(d) + 1;
+    row_place(d, row);
     row->devnum = d->slot;
     row->vendor = d->vendor;
     row->product = d->product;
@@ -5221,15 +5249,6 @@ static void row_fill(const struct usb_device_state *d, const struct usb_interfac
     row->ifclass = info->class_code;
     row->ifsubclass = info->subclass;
     row->ifprotocol = info->protocol;
-    while (d != 0 && depth <= USB_TREE_TIERS) {
-        chain[depth++] = d->port + 1;
-        d = d->owner >= 0 ? dev_at(d->owner) : 0;
-    }
-    row->depth = depth;
-    while (depth > 0) {
-        row->ports[row->depth - depth] = chain[depth - 1];
-        depth--;
-    }
 }
 
 int usb_core_interface(int index, int ifnum, struct usb_sys_row *row)
@@ -5304,6 +5323,11 @@ static int interface_alternate(const struct usb_device_state *d, int number)
 uint32_t usb_core_generation(int index)
 {
     return index < 0 || index >= USB_MAX_DEVICES ? 0 : running[index];
+}
+
+int usb_core_key(int index)
+{
+    return index < 0 || index >= USB_MAX_DEVICES ? -1 : run_key[index] - 1;
 }
 
 int usb_core_sys_device(int index, struct usb_sys_device *out)

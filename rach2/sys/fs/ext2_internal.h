@@ -58,10 +58,9 @@
  *
  * The node locks, `em->batch`, the groups' locks and `em->super` count in
  * their holder's `file_locks` (process.h), so that reclaim under any of them
- * does not enter a file system. The type record sets `file_locked` and leaves
- * `ns_serialised` clear, so the mount's namespace lock covers nothing here: a
- * slow request on one file holds up only the callers that need that file's
- * lock.
+ * does not enter a file system. The type record sets `file_locked`, so the
+ * mount's namespace lock covers nothing here: a slow request on one file holds
+ * up only the callers that need that file's lock.
  */
 
 #ifndef _EXT2_INTERNAL_H_
@@ -338,8 +337,9 @@ struct ext2_node {
     struct sleep_lock write_lock;
     /* The lock of the attribute block, Linux's `xattr_sem`: held by a change
      * of `file_acl` or of the block it names, inside the node lock, and by a
-     * read of it, which an ACL's permission check makes without the node
-     * lock (`ext2_attr_get`). Counts in `file_locks`. */
+     * read of it, which getxattr, listxattr and an ACL's permission check
+     * make without the node lock (`ext2_attr_get`). Counts in
+     * `file_locks`. */
     struct sleep_lock xattr_lock;
     /* Set under `xattr_lock` by a read that found no access ACL, cleared by
      * every change of the attributes: a permission check reads it without
@@ -1044,7 +1044,7 @@ int ext2_attr_set(struct vfs_mount *mnt, struct ext2_node *n, int index,
 
 /** getxattr, setxattr and removexattr of the ACL of `index` of node `n`,
  * as Linux's `do_get_acl` and `do_set_acl` answer them, the value in the
- * xattr form. The caller holds `n`'s lock and is admitted. */
+ * xattr form. For a change the caller holds `n`'s lock and is admitted. */
 int ext2_acl_xattr(struct vfs_mount *mnt, struct ext2_node *n, int index, struct vfs_xattr *arg);
 /** The `check_acl` of `vfs_ops`, Linux's `check_acl` over ext2's ACLs. */
 int ext2_check_acl(struct vfs_mount *mnt, void *node, int want, int use_real);

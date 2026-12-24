@@ -26,6 +26,7 @@
 #include "proc/sched.h"
 #include "proc/autogroup.h"
 #include "proc/futex.h"
+#include "proc/pi_mutex.h"
 #include "proc/seccomp.h"
 #include "proc/ns.h"
 #include "proc/filecap.h"
@@ -2577,10 +2578,9 @@ static void exec_commit(isr_params_t *params, struct exec_state *s)
     int sig;
 
     proc_thread_gone(current_proc);
-    flags = task_lock(current_proc);
-    current_proc->pi_named = 0;
+    flags = spin_lock_irqsave(&current_proc->pi_lock);
     current_proc->futex_exit_state = 0;
-    task_unlock(current_proc, flags);
+    spin_unlock_irqrestore(&current_proc->pi_lock, flags);
     if (current_proc != current_proc->tg->leader) {
         exec_take_leader();
     }
@@ -3610,8 +3610,9 @@ fail:
  * It runs without the big lock, as Linux's copy_process does: each part is
  * copied under the lock that guards it, and the attach under the list lock and
  * the signal state's. The big lock is taken for the queues of a new IPC
- * namespace (`nsset_copy`), CLONE_INTO_CGROUP, a mapped device
- * (`spaces_join`), a directory of a type that needs it (`fs_own`) and an LDT.
+ * namespace (`nsset_copy`), a mapped device (`spaces_join`), a directory of a
+ * type that needs it (`fs_own`) and an LDT. A group given by descriptor stays
+ * in its tree by `cgroup_mutex` (`cgroup_clone_into`).
  * The child's first run holds it no more than the parent does.
  */
 static int32_t do_fork(isr_params_t *params, const struct fork_req *req)
@@ -3647,9 +3648,7 @@ static int32_t do_fork(isr_params_t *params, const struct fork_req *req)
         }
     }
     if (req->cgroup_fd >= 0) {
-        bkl_enter();
         rc = cgroup_clone_into(child, req->cgroup_fd);
-        bkl_exit();
         if (rc != 0) {
             goto fail_pidfd;
         }
@@ -11319,7 +11318,7 @@ static int32_t sched_apply(process_t *p, const struct sched_req *a)
         sched_change_of(&to, a, policy, from, reset);
     } while (!sched_change(p, &to));
     if (!to.keep) {
-        futex_pi_base_changed();
+        pi_mutex_adjust(p);
     }
     return 0;
 }
@@ -12356,12 +12355,12 @@ static void prctl_set_slack(unsigned long ns)
  * past 64, a dumpable value other than 0 and 1, or arguments not as above;
  * -EFAULT for a pointer that cannot be read or written.
  *
- * An option reads or stores a word or the name of the calling thread, its
- * process or its address space, which other threads read as Linux's do, or
- * replaces the thread's own credentials. The caller holds the big lock for
- * PR_SET_SECCOMP.
+ * It runs without the big lock: an option reads or stores a word or the name of
+ * the calling thread, its process or its address space, which other threads
+ * read as Linux's do, replaces the thread's own credentials, or changes its
+ * filters under the signal state's lock.
  */
-static long prctl_do(isr_params_t *params)
+long sys_prctl(isr_params_t *params)
 {
     uintptr_t arg2 = SC_ARG(params, 1);
     unsigned long rest = SC_ARG(params, 2) | SC_ARG(params, 3) | SC_ARG(params, 4);
@@ -12456,25 +12455,6 @@ static long prctl_do(isr_params_t *params)
     default:
         return -EINVAL;
     }
-}
-
-/** prctl(2), whose options `prctl_do` carries out: a thread that names
- * itself or its memory (PR_SET_NAME, PR_SET_VMA, which is -EINVAL here), as a
- * browser's do at each start, waits for no other processor's call. A filter's
- * making holds the big lock, as seccomp(2)'s does. */
-long sys_prctl(isr_params_t *params)
-{
-    int big = SC_ARG(params, 0) == PR_SET_SECCOMP;
-    long rc;
-
-    if (big) {
-        bkl_enter();
-    }
-    rc = prctl_do(params);
-    if (big) {
-        bkl_exit();
-    }
-    return rc;
 }
 
 /* The versions of capget's and capset's header: the first has one word of

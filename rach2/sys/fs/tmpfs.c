@@ -106,10 +106,11 @@ struct tmpfs_dirent {
  * NULL for any other node, and does not change once the link has a name.
  *
  * `lock` is Linux's `i_rwsem` of the inode. It covers a directory's list of
- * names, whose readers share it, and a file's size, seals, inode flags,
- * extended attributes and `linkable`; whoever adds or removes a name of a node
- * holds the lock of the directory and then the node's (`vfs_child_lock`), so
- * that an empty directory being removed gets no name meanwhile. `write_lock`
+ * names, whose readers share it, and a file's size, seals, inode flags and
+ * `linkable`, and a change of its extended attributes and ACLs, which are read
+ * under `attrs`; whoever adds or removes a name of a node holds the lock of the
+ * directory and then the node's (`vfs_child_lock`), so that an empty directory
+ * being removed gets no name meanwhile. `write_lock`
  * comes before it and keeps a file's writes, truncations and fallocates in
  * order while a writer lets `lock` go to bring a page of its buffer in. The
  * pages have a lock of their own (shmem.h), under which a fault finds them:
@@ -118,12 +119,13 @@ struct tmpfs_dirent {
  * The mount's `walk` covers `links`, `parent`, `self` and the counts of names,
  * and the first hold and the last, so that of a name's end and a hold's end
  * that meet the later one frees the node (`node_put`); `refs` changes in
- * atomic steps (`node_ref`). `attrs` covers the mode, the owners, the access
- * ACL and the times, which a read of the file stamps with no other lock. A
- * stat takes none: it reads those whole by `moves` (`tmpfs_getattr`), and the
- * rest a word each. A walk finds a name in the table under RCU with no lock
- * (`find`), and judges by the mode and the owners, and under `attrs` by the
- * ACL when the node has one.
+ * atomic steps (`node_ref`). `attrs` covers the mode, the owners, the ACLs and
+ * the times, which a read of the file stamps with no other lock, and the list
+ * of extended attributes with their values, as the lock of Linux's
+ * `simple_xattrs` does (fs/xattr.c in 6.18). A stat takes none: it reads the
+ * first whole by `moves` (`tmpfs_getattr`), and the rest a word each. A walk
+ * finds a name in the table under RCU with no lock (`find`), and judges by the
+ * mode and the owners, and under `attrs` by the ACL when the node has one.
  */
 struct tmpfs_node {
     struct rcu_head rcu; /* first, so that the callback's head is the block */
@@ -2589,22 +2591,14 @@ static int xattr_name_ok(const char *name)
 }
 
 /** The link in the attributes of `n` that points at the one named `name`,
- * or the link at the end of the list when there is none. */
+ * or the link at the end of the list when there is none. The caller holds
+ * `attrs`, or the node lock, under which nobody else changes the list. */
 static struct tmpfs_xattr **xattr_find(struct tmpfs_node *n, const char *name)
 {
-    struct tmpfs_xattr **link;
+    struct tmpfs_xattr **link = &n->xattrs;
 
-    for (link = &n->xattrs; *link; link = &(*link)->next) {
-        const char *a = (*link)->name;
-        const char *b = name;
-
-        while (*a && *a == *b) {
-            a++;
-            b++;
-        }
-        if (*a == *b) {
-            break;
-        }
+    while (*link && !same_name((*link)->name, name)) {
+        link = &(*link)->next;
     }
     return link;
 }
@@ -2630,13 +2624,12 @@ static int list_name(const char *name, char *buf, uint32_t size, uint32_t *used)
  * The names of the attributes of `n`, each with its NUL, into `buf` of
  * `size` bytes, as Linux's simple_xattr_list gives them: its ACLs' first,
  * then the others', those of the trusted namespace only to a privileged
- * caller, CAP_SYS_ADMIN's. Their length; with `size` 0 the length alone, and
- * -ERANGE when they do not fit.
+ * caller, CAP_SYS_ADMIN's, as `trusted` says. Their length; with `size` 0 the
+ * length alone, and -ERANGE when they do not fit. The caller holds `attrs`.
  */
-static int xattr_list(const struct tmpfs_node *n, char *buf, uint32_t size)
+static int xattr_list(const struct tmpfs_node *n, int trusted, char *buf, uint32_t size)
 {
     const struct tmpfs_xattr *xa;
-    int trusted = current_proc && proc_privileged(current_proc);
     uint32_t used = 0;
 
     if ((n->acl.access.count && list_name(POSIX_ACL_ACCESS_NAME, buf, size, &used) != 0) ||
@@ -2657,6 +2650,36 @@ static int xattr_list(const struct tmpfs_node *n, char *buf, uint32_t size)
 }
 
 /**
+ * GET of the attribute `arg->name` of `n`, an ACL's among them (`acl`, its
+ * index, or 0), or LIST of them all. It takes `attrs` alone, as Linux's
+ * `simple_xattr_get` and `simple_xattr_list` take the lock of the list alone,
+ * so that a change frees no value and no ACL that is being read. The answer of
+ * `tmpfs_xattr`.
+ */
+static int xattr_read(struct tmpfs_node *n, int acl, const struct vfs_xattr *arg)
+{
+    int trusted = current_proc && proc_privileged(current_proc);
+    const struct posix_acl *kept = acl == POSIX_ACL_ACCESS ? &n->acl.access : &n->acl.dflt;
+    const struct tmpfs_xattr *xa;
+    uint32_t flags = spin_lock_irqsave(&n->attrs);
+    int rc;
+
+    if (arg->op == VFS_XATTR_LIST) {
+        rc = xattr_list(n, trusted, (char *)arg->value, arg->size);
+    } else if (acl) {
+        rc = kept->count ? posix_acl_to_xattr(kept, arg->value, arg->size) : -ENODATA;
+    } else {
+        xa = *xattr_find(n, arg->name);
+        rc = !xa ? -ENODATA : arg->size != 0 && arg->size < xa->size ? -ERANGE : (int)xa->size;
+        if (rc > 0 && arg->size != 0) {
+            k_memcpy(arg->value, xa->value, xa->size);
+        }
+    }
+    spin_unlock_irqrestore(&n->attrs, flags);
+    return rc;
+}
+
+/**
  * Set or remove the attribute `arg->name` of `n`, as Linux's
  * shmem_xattr_handler_set and simple_xattr_set do: a new value first takes
  * its space of a mount with nr_inodes= (`xattr_space`), -ENOSPC when less is
@@ -2664,13 +2687,14 @@ static int xattr_list(const struct tmpfs_node *n, char *buf, uint32_t size)
  * one's space given back; -EEXIST with XATTR_CREATE for a name there,
  * -ENODATA with XATTR_REPLACE, and for a removal, for one that is not, and
  * -ENOMEM when the heap has no room, each giving back what was taken. A
- * change sets the change time.
+ * change sets the change time. The caller holds the node lock; the list changes
+ * under `attrs`, and the old one is freed once no reader has it.
  */
 static int xattr_set(struct tmpfs_node *n, const struct vfs_xattr *arg)
 {
     struct tmpfs_xattr **link = xattr_find(n, arg->name);
     struct tmpfs_xattr *old = *link, *xa = NULL;
-    uint32_t len = (uint32_t)k_strlen(arg->name);
+    uint32_t len = (uint32_t)k_strlen(arg->name), flags;
     uint64_t space = 0;
 
     if (arg->op == VFS_XATTR_SET) {
@@ -2696,11 +2720,9 @@ static int xattr_set(struct tmpfs_node *n, const struct vfs_xattr *arg)
         k_memcpy(xa->value, arg->value, arg->size);
         xa->next = old ? old->next : NULL;
     }
-    if (xa) {
-        *link = xa;
-    } else {
-        *link = old->next;
-    }
+    flags = spin_lock_irqsave(&n->attrs);
+    *link = xa ? xa : old->next;
+    spin_unlock_irqrestore(&n->attrs, flags);
     if (old) {
         ispace_give(n->tm, xattr_space(old));
         kfree(old);
@@ -2712,10 +2734,11 @@ static int xattr_set(struct tmpfs_node *n, const struct vfs_xattr *arg)
 /**
  * getxattr, setxattr and removexattr of the ACL `index` of `n`, which Linux's
  * tmpfs keeps beside the attributes and counts in no limit: a GET gives the
- * xattr form, -ENODATA for none and -EOPNOTSUPP on a symbolic link, and a
- * change is judged by `posix_acl_take`, fits the mode to a new access ACL
- * (`posix_acl_update_mode`) and sets the change time, as simple_set_acl.
- * The mode and the ACL change as one (`attrs_begin`).
+ * xattr form (`xattr_read`), -ENODATA for none and -EOPNOTSUPP on a symbolic
+ * link, and a change is judged by `posix_acl_take`, fits the mode to a new
+ * access ACL (`posix_acl_update_mode`) and sets the change time, as
+ * simple_set_acl. The mode and the ACL change as one (`attrs_begin`), under the
+ * node lock, which the caller holds.
  */
 static int acl_xattr(struct tmpfs_node *n, int index, const struct vfs_xattr *arg)
 {
@@ -2725,10 +2748,7 @@ static int acl_xattr(struct tmpfs_node *n, int index, const struct vfs_xattr *ar
     int rc;
 
     if (arg->op == VFS_XATTR_GET) {
-        if ((n->mode & T_IFMT) == T_IFLNK) {
-            return -EOPNOTSUPP;
-        }
-        return kept->count ? posix_acl_to_xattr(kept, arg->value, arg->size) : -ENODATA;
+        return (n->mode & T_IFMT) == T_IFLNK ? -EOPNOTSUPP : xattr_read(n, index, arg);
     }
     rc = posix_acl_take(arg, index, 1, n->mode, n->uid, &a);
     if (rc == 0 && index == POSIX_ACL_ACCESS && a.count) {
@@ -2752,20 +2772,19 @@ static int acl_xattr(struct tmpfs_node *n, int index, const struct vfs_xattr *ar
  * The `xattr` of tmpfs: the attributes of the user, trusted and security
  * namespaces on every kind of node, kept in memory as Linux's tmpfs keeps
  * them, and the POSIX ACLs (`acl_xattr`). The caller has checked the access,
- * the namespace's rules among it, and holds the node lock. A GET answers the
- * value's length, -ERANGE when `arg->size` is not 0 and is smaller, or
- * -ENODATA; LIST answers as `xattr_list`, SET and REMOVE as `xattr_set`; a
+ * the namespace's rules among it, and holds the node lock for a change. A GET
+ * answers the value's length, -ERANGE when `arg->size` is not 0 and is smaller,
+ * or -ENODATA; LIST answers as `xattr_list`, SET and REMOVE as `xattr_set`; a
  * name of another namespace is -EOPNOTSUPP.
  */
 static int tmpfs_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg)
 {
     struct tmpfs_node *n = (struct tmpfs_node *)node;
-    struct tmpfs_xattr *xa;
     int rc;
 
     (void)mnt;
     if (arg->op == VFS_XATTR_LIST) {
-        return xattr_list(n, (char *)arg->value, arg->size);
+        return xattr_read(n, 0, arg);
     }
     if (posix_acl_index(arg->name) != 0) {
         return acl_xattr(n, posix_acl_index(arg->name), arg);
@@ -2774,20 +2793,7 @@ static int tmpfs_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg)
     if (rc != 0) {
         return rc;
     }
-    if (arg->op != VFS_XATTR_GET) {
-        return xattr_set(n, arg);
-    }
-    xa = *xattr_find(n, arg->name);
-    if (!xa) {
-        return -ENODATA;
-    }
-    if (arg->size != 0) {
-        if (arg->size < xa->size) {
-            return -ERANGE;
-        }
-        k_memcpy(arg->value, xa->value, xa->size);
-    }
-    return (int)xa->size;
+    return arg->op == VFS_XATTR_GET ? xattr_read(n, 0, arg) : xattr_set(n, arg);
 }
 
 /**

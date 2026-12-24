@@ -8267,9 +8267,10 @@ int sysfs_usb_key(const struct usb_sys_row *r)
  * of /sys holds it for the names of the disks alone. A disk may go between two
  * questions, and the second then finds none; who needs both to be of one disk
  * holds the lock over them, as the classification of a path does
- * (`synth_classify_sys_disk`). A row of a USB device is copied under the
- * device's own mutex (`usb_core_row`), and the controllers are found once, at
- * boot.
+ * (`synth_classify_sys_disk`). The key of a USB device is read with no lock
+ * (`usb_core_key`), since a walk asks for it in a read section, and its row is
+ * copied under the device's own mutex (`usb_core_row`). The controllers are
+ * found once, at boot.
  */
 
 int sysfs_usb_pci_key(int key)
@@ -8277,14 +8278,14 @@ int sysfs_usb_pci_key(int key)
     return xhci_pci_address((key >> 28) & 3);
 }
 
-/** The entry of the USB device `key` in the USB stack's table, with its row
- * in `*r`, or -1 when the device is not there. */
-static int sysfs_usb_find(int key, struct usb_sys_row *r)
+/** The entry of the USB device `key` in the USB stack's table, or -1 when the
+ * device is not there. */
+static int sysfs_usb_find(int key)
 {
     int i;
 
-    for (i = 0; i < USB_MAX_DEVICES; i++) {
-        if (usb_core_row(i, r) == 0 && sysfs_usb_key(r) == key) {
+    for (i = 0; key >= 0 && i < USB_MAX_DEVICES; i++) {
+        if (usb_core_key(i) == key) {
             return i;
         }
     }
@@ -8398,7 +8399,6 @@ int sysfs_pci_attr_present(int key, int attr)
 
 int sysfs_device_key(int node, int n)
 {
-    struct usb_sys_row r;
     int i, key, seen = 0;
 
     if (node == SYSFS_PCI_DEVICE) {
@@ -8425,7 +8425,7 @@ int sysfs_device_key(int node, int n)
         return -1;
     }
     for (i = 0; i < USB_MAX_DEVICES; i++) {
-        if (usb_core_row(i, &r) == 0 && (key = sysfs_usb_key(&r)) >= 0 && seen++ == n) {
+        if ((key = usb_core_key(i)) >= 0 && seen++ == n) {
             return key;
         }
     }
@@ -8704,8 +8704,6 @@ static int sysfs_net_exists(int index)
 
 int sysfs_device_exists(int node, int key)
 {
-    struct usb_sys_row r;
-
     if (node >= SYSFS_WLAN_PHY && node <= SYSFS_WLAN_DRIVER)
         return sysfs_wlan_driver(key) != 0;
     if (SYSFS_IS_BLOCK(node)) {
@@ -8733,7 +8731,7 @@ int sysfs_device_exists(int node, int key)
     if (node == SYSFS_REG) {
         return sysfs_node_kind(key) != 0;
     }
-    return node == SYSFS_PCI_DEVICE ? sysfs_pci_present(key) : sysfs_usb_find(key, &r) >= 0;
+    return node == SYSFS_PCI_DEVICE ? sysfs_pci_present(key) : sysfs_usb_find(key) >= 0;
 }
 
 int sysfs_attr_present(int node, int attr)
@@ -9530,7 +9528,7 @@ static int procfs_gen_uevent(struct procfs_text *t, int node, int key)
     uint32_t cls, ids, sub;
 
     if (node == SYSFS_USB_DEVICE) {
-        if (sysfs_usb_find(key, &r) < 0) {
+        if (usb_core_row(sysfs_usb_find(key), &r) != 0 || sysfs_usb_key(&r) != key) {
             return -ENOENT;
         }
         ap_str(t, "PRODUCT=");

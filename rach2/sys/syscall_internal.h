@@ -671,8 +671,8 @@ struct user_statfs;
  * has refused a NULL for either. The path must name something, so a path that
  * names nothing is the walk's error, -ENOENT among them, and one that names a
  * directory by its end must reach one (`resolve_named`). A node of /dev, /proc
- * or /sys answers with its mount's magic, a node of a mounted volume with the
- * volume's own statfs, and a node of the KRFFS boot root with KRFFS's.
+ * or /sys answers with its mount's magic, and a node of a mounted volume or of
+ * the first root with its type's own statfs.
  */
 long ksys_statfs(const char __user *upath, struct user_statfs __user *out);
 
@@ -682,8 +682,8 @@ long ksys_statfs(const char __user *upath, struct user_statfs __user *out);
  * descriptor that is not open. The caller has refused a NULL `out`.
  *
  * The descriptor's kind decides which file system answers. A file, a
- * directory or a FIFO of a mounted volume answers with the volume's own
- * statfs, and one of the KRFFS boot root with KRFFS's. A /proc file answers
+ * directory or a FIFO of a mounted volume or of the first root answers with its
+ * type's own statfs. A /proc file answers
  * proc's, or sysfs's for a /sys file; a synthetic directory, and an O_PATH
  * descriptor on a synthetic leaf, answer with the magic of the mount the
  * node is in (`statfs_magic_for_kind`), as statfs of its path does. A

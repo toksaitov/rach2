@@ -4247,16 +4247,17 @@ static void syscall_clock_unlock(void)
  * Mark the calls that touch only what has a lock of its own or belongs to
  * the calling thread to run without the big lock, native and i386: getrandom
  * draws under the generator's lock (lib/krandom.c), getcwd copies the path
- * under the working directory's, and prctl takes the big lock itself for the
- * options that change more than the thread (`sys_prctl`). The others make or
- * copy a descriptor. Each fills a record and a description of its own in a
- * slot it reserved under the descriptor table's lock: eventfd, epoll_create
- * and signalfd nothing more, pipe on the list of pipes and inotify_init on
- * that of the instances under the list's lock, which inotify_add_watch, whose
- * walk needs no other (`sys_inotify_add_watch`), and inotify_rm_watch take
- * too, and pidfd_open on its process's under the group's (`ref_named`). A
- * program's threads make hundreds of these calls as
- * they start, and on Linux none of them waits for another processor's call.
+ * under the working directory's, prctl changes a word of the thread or of its
+ * process (`sys_prctl`), and seccomp the filters under the signal state's lock
+ * (`filter_attach`, proc/seccomp.c). The others make or copy a descriptor.
+ * Each fills a record and a description of its own in a slot it reserved under
+ * the descriptor table's lock: eventfd, epoll_create and signalfd nothing more,
+ * pipe on the list of pipes and inotify_init on that of the instances under the
+ * list's lock, which inotify_add_watch, whose walk needs no other
+ * (`sys_inotify_add_watch`), and inotify_rm_watch take too, and pidfd_open on
+ * its process's under the group's (`ref_named`). A program's threads make
+ * hundreds of these calls as they start, and on Linux none of them waits for
+ * another processor's call.
  */
 static void syscall_own_unlock(void)
 {
@@ -4264,6 +4265,7 @@ static void syscall_own_unlock(void)
         sys_getrandom,
         sys_getcwd,
         sys_prctl,
+        sys_seccomp,
         sys_eventfd,
         sys_eventfd2,
         sys_epoll_create,
@@ -4472,8 +4474,9 @@ static void syscall_limits_unlock(void)
  * lock, native and i386, as Linux's run under the thread's lock and its run
  * queue's: the policy, its parameters and the nice value are judged with no
  * lock and stored in one hold of the two (`sched_change`, `sched_set_nice`),
- * with a priority-inheriting futex told after (`futex_pi_base_changed`), and
- * the processors a thread may run on likewise (`sched_set_affinity`).
+ * with the owner of the priority-inheriting futex it waits for told after
+ * (`pi_mutex_adjust`), and the processors a thread may run on likewise
+ * (`sched_set_affinity`).
  * setpriority, getpriority and the two calls of the I/O priority walk the
  * processes under the list lock. The i386 nice and the i386 form of
  * sched_rr_get_interval are marked as their table is filled
@@ -4553,8 +4556,8 @@ static void syscall_ipc_unlock(void)
  * Mark the futex calls to run without the big lock, native and i386, as
  * Linux's futexes have their bucket locks alone: each names its futex and
  * reads its word under the address space's regions' lock and the bucket's
- * spinlock, and the PI operations take the big lock themselves before a
- * bucket's lock (`futex_pi_call`, proc/futex.c). get_robust_list, which reads
+ * spinlock, and the PI operations take the locks of the mutex behind the word
+ * and of its threads after them (proc/pi_mutex.h). get_robust_list, which reads
  * another thread's record under RCU, is not marked. The i386 forms with their
  * own timespec are marked as their tables are filled (`arch_syscall_init`,
  * `ia32_syscall_init`).
@@ -4620,12 +4623,9 @@ static void syscall_futex_unlock(void)
  * a call that was not interrupted, with no other signal work, reaches the
  * program unchanged, as on Linux.
  *
- * A call that runs without the big lock (`syscall_entry_locked`) takes it for
- * the work of its entry and exit that needs it, which a filter another thread
- * installed meanwhile may bring: the filters and the descriptors it held. A
- * traced thread's call is judged by its number as an untraced one is, and its
- * stops take only the signal state's lock and those of the tracer's notice, as
- * Linux's ptrace_stop runs under the thread's siglock
+ * The filters and their actions run without the big lock, and so do a traced
+ * thread's stops, which take only the signal state's lock and those of the
+ * tracer's notice, as Linux's ptrace_stop runs under the thread's siglock
  * (kernel/signal.c:2233-2382). The tracer may change the number at the entry
  * stop, so the handler runs under the lock when the number it leaves needs it
  * (`syscall_nr_locked`), as Linux's syscall_trace_enter returns the number the
@@ -4686,17 +4686,12 @@ static void _syscall_handler(isr_params_t *params)
             skip = p->orig_nr == -1;
         }
         if (!skip && p->seccomp_mode != SECCOMP_MODE_DISABLED) {
-            int run = seccomp_check(params, syscall_num, &ret);
+            int run = seccomp_permit(params, syscall_num, &ret);
 
-            if (run < 0) {
-                relock = syscall_relock();
-                run = seccomp_permit(params, syscall_num, &ret);
-                syscall_relock_end(relock);
-                /* A tracer's SECCOMP_RET_TRACE stop may have changed the
-                 * number, which the call then runs, as Linux's
-                 * syscall_trace_enter returns it. */
-                syscall_num = (uint32_t)p->orig_nr;
-            }
+            /* A tracer's SECCOMP_RET_TRACE stop may have changed the number,
+             * which the call then runs, as Linux's syscall_trace_enter returns
+             * it. */
+            syscall_num = (uint32_t)p->orig_nr;
             if (!run) {
                 skip = 1;
                 SC_RET(params) = (unsigned long)ret;
@@ -4748,45 +4743,36 @@ static void _syscall_handler(isr_params_t *params)
  * socket and for most files of /proc and devices as well (`fstat_unlocked`),
  * and each of them for a socket of the network (`fd_net_unlocked`) and, but for
  * close, for a file or directory of a type that sets `reads_unlocked`
- * (`file_vfs_unlocked`); readv, writev, preadv, pwritev and their second forms
- * take it where read and write do (`rw_call_lock`); getdents64 lists such a
- * directory, fstatat, newfstatat and statx stat a path the name cache finishes
- * or a descriptor fstat admits (`stat_at_unlocked`), and open, openat and
- * openat2 without a RESOLVE_ flag make a read-only descriptor of such a file
- * (`open_unlocked`), as openat2 does with one (`openat2_unlocked`), and access,
- * faccessat and faccessat2 check a path the name cache finishes
- * (`access_unlocked`), and readlink and readlinkat read a link it finds
- * (`readlink_unlocked`), each taking the big lock for anything else; poll,
- * ppoll, select and pselect6 scan their descriptors the same way and sleep
- * without it; flock and fcntl's lock commands take the advisory locks' own lock
- * (fs/lock.c), and the big lock only for a file keyed by its node
- * (`fd_locks_by_node`), and fcntl takes it for the commands `fcntl_big` names;
- * lseek and _llseek take it for a descriptor `seek_unlocked` does not admit;
- * write, pwrite64 and writev write a regular file of a type that sets
- * `writes_unlocked` without it (`file_vfs_writes_unlocked`), and ftruncate,
- * fallocate, fsync and fdatasync run without it for such a file alone
- * (`fd_change_lock`); splice between two pipes and tee need only the pipes'
- * locks, and splice and sendfile take the big lock only where a read of the one
- * end or a write of the other would (`copy_lock`); mkdir, rmdir, unlink,
- * symlink, link, rename, mknod and their forms with a descriptor, chmod, chown,
- * utimensat and truncate, and the making of a unix socket's file, take it only
- * for a name that one walk without it does not finish while a KRFFS is mounted
- * (`vfs_names_lock`), and an open that makes its file for a name that such a
- * walk does not finish or on a type without `writes_unlocked` (`name_walk`);
- * memfd_create and memfd_secret make their file on a tmpfs, which never needs
- * it; statfs and an open with O_TMPFILE walk to their file or directory the
- * same way (`file_walk`), and statfs and the calls that change attributes by a
- * descriptor take it for a file whose type changes it, or counts its blocks,
- * under it (`fd_attr_lock`, `statfs_of_mount`). ustat takes it to ask a type
- * without `reads_unlocked` for its counts (`ksys_ustat_counts`). chdir, fchdir
- * and chroot take it for a directory of a type that has its nodes under it,
- * /dev, /proc and /sys among them, and for what changes elsewhere keep them
- * from finishing without it (`chdir_unlocked`); the store of the directory
- * takes none, whoever shares the record. Every other step those calls make
- * takes the locks of what it touches; the user-memory copies take the big lock
- * until address spaces have locks of their own. The forms of an architecture's
- * own, i686's split offsets and the i386 calls of x86-64, are marked as its
- * tables are filled (`arch_syscall_init`, `ia32_syscall_init`).
+ * (`file_vfs_unlocked`), as every type of a disk does; readv, writev, preadv,
+ * pwritev and their second forms take it where read and write do
+ * (`rw_call_lock`); getdents64 lists such a directory, and fstatat, newfstatat,
+ * statx, access, faccessat, faccessat2, readlink and readlinkat take it for no
+ * path, whatever a first walk leaves to a second (`stat_at_unlocked`,
+ * `access_unlocked`, `readlink_unlocked`), and for a descriptor as fstat does;
+ * poll, ppoll, select and pselect6 scan their descriptors the same way and
+ * sleep without it; flock and fcntl's lock commands take the advisory locks'
+ * own lock (fs/lock.c), and fcntl takes the big lock for the commands
+ * `fcntl_big` names; lseek and _llseek take it for a descriptor `seek_unlocked`
+ * does not admit; write, pwrite64, writev, ftruncate, fallocate, fsync and
+ * fdatasync run without it for a regular file of a type that sets
+ * `writes_unlocked` (`file_vfs_writes_unlocked`, `fd_change_lock`); splice
+ * between two pipes and tee need only the pipes' locks, and splice and sendfile
+ * take the big lock only where a read of the one end or a write of the other
+ * would (`copy_lock`); mkdir, rmdir, unlink, symlink, link, rename, mknod and
+ * their forms with a descriptor, chmod, chown, utimensat and truncate, the
+ * making of a unix socket's file, chdir, fchdir, chroot and inotify_add_watch
+ * take the locks of the types whose names they walk or change; open, openat and
+ * openat2 take the big lock for a device whose own open needs it, the
+ * framebuffer, the mouse and a file of debugfs (`synth_open_big`,
+ * `fd_open_big`); memfd_create and memfd_secret make their file on a tmpfs,
+ * which never needs it; statfs, the calls that change attributes by a
+ * descriptor and ustat take it for a file whose type changes it, or counts its
+ * blocks, under it (`fd_attr_lock`, `statfs_of_mount`, `ksys_ustat_counts`),
+ * which no type of a disk does. Every other step those calls make takes the
+ * locks of what it touches; the user-memory copies take the big lock until
+ * address spaces have locks of their own. The forms of an architecture's own,
+ * i686's split offsets and the i386 calls of x86-64, are marked as its tables
+ * are filled (`arch_syscall_init`, `ia32_syscall_init`).
  */
 static void unlock_file_calls(void)
 {
@@ -4811,6 +4797,28 @@ static void unlock_file_calls(void)
         sys_mknod,      sys_mknodat,    sys_memfd_create, sys_memfd_secret,
         sys_openat2,    sys_chdir,      sys_fchdir,       sys_chroot,
         sys_sendfile,   sys_sendfile32, sys_ustat,
+    };
+    uint32_t i;
+
+    for (i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
+        syscall_unlock(SYSCALL_ABI_NATIVE, calls[i]);
+        syscall_unlock(SYSCALL_ABI_IA32, calls[i]);
+    }
+}
+
+/**
+ * Mark the calls on extended attributes and file handles, native and i386:
+ * open_by_handle_at takes the big lock for an open that open(2) would make
+ * under it (`handle_open`), and the others never. An attribute is read under
+ * its type's own lock and changed under the file's as well (`xattr_change`).
+ */
+static void unlock_attribute_calls(void)
+{
+    static const syscall_fn_t calls[] = {
+        sys_setxattr,          sys_lsetxattr,         sys_fsetxattr,    sys_getxattr,
+        sys_lgetxattr,         sys_fgetxattr,         sys_listxattr,    sys_llistxattr,
+        sys_flistxattr,        sys_removexattr,       sys_lremovexattr, sys_fremovexattr,
+        sys_name_to_handle_at, sys_open_by_handle_at,
     };
     uint32_t i;
 
@@ -4945,8 +4953,8 @@ void init_syscall(void)
      * on (`kernel_shutdown`). */
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_reboot);
     syscall_unlock(SYSCALL_ABI_IA32, sys_reboot);
-    /* A fork takes the big lock for a new namespace, a group it is told to
-     * join, a mapped device and a directory of a type that needs it. */
+    /* A fork takes the big lock for a new namespace, a mapped device and a
+     * directory of a type that needs it. */
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_fork);
     syscall_unlock(SYSCALL_ABI_IA32, sys_fork);
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_vfork);
@@ -4964,6 +4972,7 @@ void init_syscall(void)
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_ia32_clone);
 #endif
     unlock_file_calls();
+    unlock_attribute_calls();
     syscall_epoll_unlock();
     syscall_socket_unlock();
     syscall_mm_unlock();

@@ -230,6 +230,7 @@ rach2/sys/arch/x86/cmos.c:rtc_decode complexity 31 a parser over an external for
 
 
 rach2/sys/syscall_fs.c:rename_mounted_names params 7 the parameters are one rename's two ends, its flags, its trailing slashes and the stamp of its walks, as do_rename has them
+rach2/sys/syscall_fs.c:open_unlocked_by params 7 the parameters are one open's, with the file a handle names and the descriptor its caller may keep; a struct for them would be filled and unpacked once
 rach2/sys/syscall_fs.c:readv_dgram params 7 the parameters are the parts of one receive's answer; a struct for them would be filled and unpacked once
 rach2/sys/syscall_fs.c:synth_dirent_at complexity 33 a dispatcher, one arm per command, read as a table
 rach2/sys/syscall_fs.c:synth_stat_node lines 252 a dispatcher, one arm per command, read as a table

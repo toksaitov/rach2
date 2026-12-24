@@ -696,6 +696,25 @@ void vfs_walk_keeps_back(const void *mark)
     (void)mark;
 }
 
+/** No walk races another. */
+int walk_seen_raced(struct walk_seen *s)
+{
+    (void)s;
+    return 0;
+}
+
+/** The dump's calls hold the big lock already. */
+int vfs_names_lock(void)
+{
+    return VFS_NAMES_HELD;
+}
+
+/** Nothing was taken. */
+void vfs_names_unlock(int how)
+{
+    (void)how;
+}
+
 /** The attributes of the working directory, anyone's to write, and of the
  * file, root's, with the length written so far. */
 int vfs_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
@@ -1358,6 +1377,20 @@ void vfs_name_dir(const struct vfs_name *name, struct vfs_ref *dir)
 {
     (void)name;
     (void)dir;
+}
+
+/** No row opens a /dev name, so none is asked about. */
+int devfs_opens_unlocked(const char *name)
+{
+    (void)name;
+    return 0;
+}
+
+/** Nor is a file of /proc. */
+int procfs_open_big(const struct vpath *vp)
+{
+    (void)vp;
+    return 0;
 }
 
 /** No row opens a /dev name: -ENOENT. */

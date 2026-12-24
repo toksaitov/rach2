@@ -71,10 +71,8 @@ int syscall_register(const struct syscall_def *def);
  * thread has no descriptor holds left from before. A traced thread's call is
  * judged by its number as an untraced one is: its stops take no big lock, and
  * the dispatcher takes it for the handler when the number the tracer leaves at
- * the entry stop needs it. A seccomp filter runs without the lock and takes it
- * only for an action that needs it (`seccomp_check`), and the dispatcher judges
- * the handler by the number a SECCOMP_RET_TRACE stop leaves. Interrupts are
- * off.
+ * the entry stop needs it, as it does for the number a seccomp filter's
+ * SECCOMP_RET_TRACE stop leaves. Interrupts are off.
  */
 int syscall_entry_locked(const isr_params_t *params);
 
