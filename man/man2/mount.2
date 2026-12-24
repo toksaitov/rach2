@@ -786,6 +786,18 @@ that lost its name, as at a shutdown, keeps that flag set; the next
 mount frees the file.
 Only then does it release the file system, covered directory, and claim.
 .Pp
+A bind or another mount namespace's copy keeps the file system, and the
+last of its mounts to go writes the volume.
+.Fn umount2
+without
+.Dv MNT_DETACH
+that leaves nothing to keep a volume returns once the volume is written and its
+device is free, also when another process is writing it or unmounting it
+at that moment, so that a stick may then be pulled out.
+With
+.Dv MNT_DETACH
+it may return before.
+.Pp
 A write that fails does not keep the mount, as on Linux:
 .Fn umount2
 completes and returns 0, and the kernel logs the failure.

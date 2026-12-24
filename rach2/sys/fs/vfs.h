@@ -2040,6 +2040,11 @@ int vfs_do_mount(const char *source, const char *target, const char *type, uint3
  * on, or that has a mount on it. A failed write is
  * not returned, as Linux's umount returns none: it is logged, and the
  * volume, left marked in use, has the next mount check it.
+ *
+ * With 0 the volume of a device is on its medium and its device is free,
+ * unless something still keeps it: a mount in some view, an open file, a root
+ * or a working directory. The caller is on no mount (`vfs_enter`). Sleeps for
+ * as long as the device takes.
  */
 int vfs_do_umount(const char *target, int how);
 
