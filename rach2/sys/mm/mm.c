@@ -805,6 +805,7 @@ void mm_note_anon(struct mm *mm, uintptr_t start, uintptr_t end)
 {
     uintptr_t lo = start >= PAGE_SIZE ? start - PAGE_SIZE : 0;
     uintptr_t hi = end <= ~(uintptr_t)0 - PAGE_SIZE ? end + PAGE_SIZE : end;
+    uint32_t flags;
     vma_t *r;
 
     for (r = vm_lower(&mm->vm, lo); r && r->start < hi; r = vm_next(r)) {
@@ -812,7 +813,9 @@ void mm_note_anon(struct mm *mm, uintptr_t start, uintptr_t end)
             continue;
         }
         if (paging_user_private(mm->dir, r->start, r->end, r->file != NULL)) {
+            flags = mm_ptl_lock(mm);
             vm_anon_prepare(&mm->vm, r);
+            mm_ptl_unlock(mm, flags);
         } else if (!(r->prot & (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXEC)) && mmap_held(mm, 1)) {
             r->vacant = 1;
         }
