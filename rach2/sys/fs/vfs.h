@@ -1540,14 +1540,15 @@ int vfs_root_mounted(void);
 /**
  * Install a root of another type at entry zero before any process runs,
  * with the other permanent mounts over it as `vfs_init` places them: the
- * ext2 root, from a partition window the kernel found itself. `claim` is
- * the window's claim on its disk, kept with the entry so that a mount(2) of
- * the same partition is EBUSY. Returns 0, the constructor's error, after
- * which nothing is installed and the cache has dropped what it read of
- * `dev`, -ENOMEM, or -EBUSY once a root is installed.
+ * ext2, ext3 or ext4 root, from a partition window the kernel found itself.
+ * `claim` is the window's claim on its disk, kept with the entry so that a
+ * mount(2) of the same partition is EBUSY. `flags`, VFS_MS_RDONLY or 0, and
+ * `options`, or NULL, go to the constructor as mount(2)'s do. Returns 0, the
+ * constructor's error, after which nothing is installed and the cache has
+ * dropped what it read of `dev`, -ENOMEM, or -EBUSY once a root is installed.
  */
 int vfs_init_root(const struct vfs_type *type, struct block_device *dev, const char *source,
-                  int claim);
+                  int claim, uint32_t flags, const char *options);
 
 /**
  * Put a root of `type` on `dev`, a loop device over a file of the root
@@ -1566,6 +1567,9 @@ int vfs_root_over_image(const struct vfs_type *type, struct block_device *dev, c
 /** The `idx`-th type mount(2) finds by name, or NULL past the last; the
  * order /proc/filesystems lists them in. */
 const struct vfs_type *vfs_type_at(int idx);
+
+/** The type of `vfs_type_at` named `name`, or NULL. */
+const struct vfs_type *vfs_type_named(const char *name);
 
 /** The instance of devpts (pty.h) mounted at `pts` in the directory `dir`,
  * which an open of a ptmx there takes its pair from, as Linux's `path_pts`
