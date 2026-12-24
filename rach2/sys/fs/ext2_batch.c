@@ -1418,6 +1418,7 @@ int ext2_writeback_init(struct ext2_mount *em)
         }
     }
     em->wb = wb;
+    ext2_late_init(em);
     (void)ext2_state_change(em, 0, EXT2_VALID_FS);
     return ext2_sb_store(em);
 }

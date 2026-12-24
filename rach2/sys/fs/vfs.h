@@ -418,12 +418,14 @@ struct vfs_ops {
     /* Move into the buffer cache what the type keeps dirty outside it and
      * has kept since tick `before` or longer, for the flusher (writeback.h),
      * which then writes the device's dirty buffers back, those just moved
-     * among them: no flush, and no write of the device but those the cache
-     * makes to free its buffers. Called with the big lock and admission, as
+     * among them, or those dirty at the count of marks `since` or before
+     * (`bcache_writeback`). The type may write these itself, and flush the
+     * disk's cache, when it keeps something back until the medium has them.
+     * Called with the big lock and admission, as
      * `sync` is, and never with `before` 0. 1 when something moved, 0 when
      * nothing was old enough, or -errno, which the type has recorded. NULL
      * for a type that keeps nothing dirty outside the cache. */
-    int (*writeback)(struct vfs_mount *mnt, uint64_t before);
+    int (*writeback)(struct vfs_mount *mnt, uint64_t before, uint64_t since);
     /* Take and give back the write lock of the held regular file `node`
      * (sleeplock.h), for a type that sets `file_locked`: the lock that keeps
      * the file's writes, truncations and fallocates in order, as Linux's

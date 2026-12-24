@@ -3352,7 +3352,7 @@ static int is_below(struct ext2_mount *em, uint32_t ino, uint32_t ancestor, int 
  * lacks, or a block another process holds, lets the lock go, fetches it or
  * waits for it and starts again, PLAN_TRIES times before it reads under
  * the lock, so that the holder waits on the disk only for a block evicted
- * again.
+ * again. An ENOSPC makes the kept frees (`ext2_late_free`) and searches again.
  * The new inode is locked before it is published, at subclass 4, below the
  * published nodes the VFS holds, and the caller keeps the lock until the
  * inode has a directory entry, as Linux's `insert_inode_locked` puts an inode
@@ -3385,6 +3385,9 @@ static int inode_new(struct ext2_mount *em, const struct ext2_node *dir, uint32_
         ext2_plan_begin(em, tries);
         rc = ext2_inode_alloc(em, parent_ino, is_dir, n);
         missed = ext2_plan_end(em);
+        if (rc == -ENOSPC && ext2_late_free(em) > 0) {
+            continue;
+        }
         if (rc != -EAGAIN) {
             break;
         }

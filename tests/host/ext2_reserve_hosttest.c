@@ -175,6 +175,12 @@ void *kalloc_pages(uint32_t count, uintptr_t *phys)
     return malloc(4096ul * count);
 }
 
+/** `kalloc_pages`, whose refusal nobody logs here either. */
+void *kalloc_pages_try(uint32_t count, uintptr_t *phys)
+{
+    return kalloc_pages(count, phys);
+}
+
 /** Free pages `kalloc_pages` allocated. */
 void kfree_pages(void *p, uint32_t count)
 {

@@ -284,21 +284,22 @@ static uint32_t bitmap_cache_block(struct ext2_mount *em, uint32_t g, int which,
  *
  * A free's cleared bit goes `after` what named the inode or block, the
  * zeroed inode or the cleared pointer, which are `first`, so that nothing
- * on the disk names an inode or a block whose bit is clear; an
- * allocation's set bit goes before what names the new inode or block, the
- * inode table block, which the cache writes after every shared block
- * dirtied before it but an `after` one (`bcache_sync_last`), or a file's
+ * on the disk names an inode or a block whose bit is clear, and has no place
+ * once the medium has them (`ext2_late_settled`); an allocation's set bit
+ * goes before what names the new inode or block, the inode table block, which
+ * the cache writes after every shared block dirtied before it but an `after`
+ * one (`bcache_sync_last`), or a file's
  * pointer block, which waits for those shared blocks too
  * (`bcache_dirty_pointer`). One block holds both, and the cache keeps one
  * image of it, so a bitmap with a set bit not yet on the device cannot be
  * marked `after`, and one marked `after` cannot take a set bit: what names
  * the new one would go before it. So under the group's lock, which alone
- * changes its bitmaps, a dirty bitmap holds sets alone, with no place, or
- * clears alone, `after`, and a change of the other kind waits until the
- * block is written, by `bcache_sync_block`, which writes an `after` behind
- * the `first` blocks it follows; but for a set that takes back a free's
- * clear the device has not had, which the device holds set still
- * (`freed_take`). The file-write batch's drain keeps the
+ * changes its bitmaps, a dirty bitmap holds sets and clears with no place, or
+ * clears alone, `after`, and a set in the second, or an `after` clear in the
+ * first, waits until the block is written, by `bcache_sync_block`, which
+ * writes an `after` behind the `first` blocks it follows. The mount keeps
+ * most frees until the medium has what they follow (`late_keep`), so that
+ * few bitmaps hold an `after` clear. The file-write batch's drain keeps the
  * same rule when it copies its image of a block bitmap into the cache
  * (`ext2_bitmap_turn`). A strict mount writes each change through, in
  * order, and never waits here. The caller holds the group's lock.
@@ -606,151 +607,60 @@ static int block_free(struct ext2_mount *em, uint32_t b)
     return rc;
 }
 
-/**
- * Note that inode `ino` of group `g` was freed, its bit just cleared in the
- * cache, for `freed_take`, with the count of marks at which the bitmap's
- * cache block last went dirty (`bcache_dirtied`). A block clean already,
- * written since the clear, is not noted. The caller holds the group's lock,
- * which alone dirties the block, on a mount that writes back.
- */
-static void freed_note(struct ext2_mount *em, uint32_t g, uint32_t ino)
+/** The kept frees of `em` (`ext2_late_free`) whose bits the bitmaps that
+ * `which` names hold. */
+static struct ext2_late *late_of(struct ext2_mount *em, int which)
 {
-    uint32_t blk = bitmap_cache_block(em, g, EXT2_INODE_BITMAP, (ino - 1) % em->ipg);
-    uint64_t dirtied = bcache_dirtied(em->dev, blk);
-    uint32_t flags;
+    return which == EXT2_INODE_BITMAP ? &em->late_inodes : &em->late_blocks;
+}
 
-    if (dirtied == 0) {
-        return;
-    }
-    flags = spin_lock_irqsave(&em->count_lock);
-    em->freed[em->freed_next].ino = ino;
-    em->freed[em->freed_next].dirtied = dirtied;
-    em->freed_next = (em->freed_next + 1) % EXT2_FREED;
-    spin_unlock_irqrestore(&em->count_lock, flags);
+/** Add to `l`, whose ring has room, the free of `at`, kept at the count of
+ * marks `mark`. The caller holds the mount's `count_lock`. */
+static void late_push(struct ext2_late *l, uint32_t at, uint64_t mark)
+{
+    struct ext2_kept *k = &l->kept[(l->first + l->count) % EXT2_LATE];
+
+    k->at = at;
+    k->mark = (uint32_t)mark;
+    l->count++;
 }
 
 /**
- * Count, for `turn_settle`, the bit of inode `ino` of group `g` just cleared
- * in the cache, in its bitmap's cache block, which was clean before the
- * clear when `fresh` is set. A clear into a clean block starts the block's
- * note, and one into a block whose note has kept the block's count of
- * marks adds to it; a block whose count changed, written since, or whose
- * note is lost has none, and keeps its turn (`bit_turn`). Only on a volume
- * whose block is the cache's, where the cache block holds this bitmap
- * alone. The caller holds the group's lock, which alone dirties the block,
- * on a mount that writes back.
+ * Give the new node `n` the inode freed last, when it is of group `g`, its
+ * free is kept and no allocation has taken one back since: its bit is set
+ * still and its slot stored zeroed, so the next lock file or journal takes the
+ * number with no change of a bitmap. Only the last one, since a table block
+ * with an inode taken back waits, as it did, for the directories that lost
+ * the old names, and a file synced from it would write them all after a
+ * large removal. A number that the hash holds, whose node is going or was
+ * looked up by a stale name, is kept again; the ring has a place for each
+ * group's lock. 1 with `n` published under the number, or 0. The caller holds
+ * the group's lock.
  */
-static void turn_note(struct ext2_mount *em, uint32_t g, uint32_t ino, int fresh)
+static int late_back(struct ext2_mount *em, uint32_t g, struct ext2_node *n)
 {
-    uint32_t blk = bitmap_cache_block(em, g, EXT2_INODE_BITMAP, (ino - 1) % em->ipg);
-    uint64_t dirtied = bcache_dirtied(em->dev, blk);
-    uint32_t flags, k;
+    struct ext2_late *l = &em->late_inodes;
+    uint64_t mark = bcache_marks();
+    uint32_t flags = spin_lock_irqsave(&em->count_lock);
+    uint32_t ino = 0;
 
-    if (em->block_size != BCACHE_BLOCK_BYTES) {
-        return;
-    }
-    flags = spin_lock_irqsave(&em->count_lock);
-    for (k = 0; k < EXT2_FREED && em->turns[k].blk != blk; k++) {
-    }
-    if (k < EXT2_FREED && !fresh && dirtied != 0 && em->turns[k].dirtied == dirtied) {
-        em->turns[k].clears++;
-    } else if (k < EXT2_FREED) {
-        em->turns[k].blk = 0;
-    }
-    if (fresh && dirtied != 0) {
-        if (k == EXT2_FREED) {
-            k = em->turn_next;
-            em->turn_next = (k + 1) % EXT2_FREED;
-        }
-        em->turns[k].blk = blk;
-        em->turns[k].dirtied = dirtied;
-        em->turns[k].clears = 1;
-    }
-    spin_unlock_irqrestore(&em->count_lock, flags);
-}
-
-/**
- * Mark clean the inode bitmap's cache block `blk`, without a write, once an
- * allocation has set again the last of the bits a free cleared in it since
- * it went dirty (`turn_note`, `freed_take`): the block then holds what the
- * device holds, since the clears were the only changes a bitmap marked
- * `after` takes (`bit_turn`), so a set may go into it with no write first,
- * as into any clean block (`bcache_settle`). A file made after a lock file
- * that a free gave back to the next lock so writes no bitmap. The caller
- * holds the group's lock, which alone dirties the block.
- */
-static void turn_settle(struct ext2_mount *em, uint32_t blk)
-{
-    uint64_t dirtied = bcache_dirtied(em->dev, blk);
-    uint32_t flags, k;
-    struct bbuf *b;
-    int last = 0;
-
-    if (dirtied == 0) {
-        return;
-    }
-    flags = spin_lock_irqsave(&em->count_lock);
-    for (k = 0; k < EXT2_FREED; k++) {
-        struct ext2_turn *t = &em->turns[k];
-
-        if (t->blk == blk && t->dirtied == dirtied && t->clears > 0) {
-            t->clears--;
-            last = t->clears == 0;
-            break;
+    if (l->fresh && l->count > 0) {
+        ino = l->kept[(l->first + l->count - 1) % EXT2_LATE].at;
+        if ((ino - 1) / em->ipg == g) {
+            l->count--;
+            l->fresh = 0;
+        } else {
+            ino = 0;
         }
     }
     spin_unlock_irqrestore(&em->count_lock, flags);
-    if (!last) {
-        return;
-    }
-    b = bcache_get(em->dev, blk);
-    if (b) {
-        (void)bcache_settle(b, dirtied);
-        bcache_release(b);
-    }
-}
-
-/**
- * Find for an allocation in group `g`, whose inode bitmap's cache block
- * `blk` holds a free's cleared bits (`bit_turn`), an inode that a free
- * cleared in it and that the device still holds taken: noted by
- * `freed_note` with the count the block has now, so not written since, and
- * neither taken again nor held by the hash. A set of its bit needs no write
- * of the block first: the device has the bit set, as it had before the
- * free, and every later write of the block carries it set. A write of the
- * block after this look leaves it clean, where a set may go as any set
- * goes, since only the group's lock dirties it. Into `*i` the inode's index
- * in the group: 1 with its note dropped, or 0. The caller holds the
- * group's lock.
- */
-static int freed_take(struct ext2_mount *em, uint32_t g, uint32_t blk, uint32_t *i)
-{
-    uint64_t dirtied = bcache_dirtied(em->dev, blk);
-    uint32_t flags, k, ino = 0, at, clear;
-
-    if (dirtied == 0) {
-        return 0;
+    if (ino == 0 || ext2_node_publish(em, n, ino)) {
+        return ino != 0;
     }
     flags = spin_lock_irqsave(&em->count_lock);
-    for (k = 0; k < EXT2_FREED && ino == 0; k++) {
-        struct ext2_freed *f = &em->freed[k];
-
-        if (f->ino != 0 && (f->ino - 1) / em->ipg == g && f->dirtied == dirtied) {
-            ino = f->ino;
-            f->ino = 0;
-        }
-    }
+    late_push(l, ino, mark);
     spin_unlock_irqrestore(&em->count_lock, flags);
-    if (ino == 0) {
-        return 0;
-    }
-    at = (ino - 1) % em->ipg;
-    if (ext2_bit_first_clear(em, g, EXT2_INODE_BITMAP, at, at + 1, &clear) != 0 || clear != at ||
-        ext2_node_there(em, ino)) {
-        return 0;
-    }
-    *i = at;
-    return 1;
+    return 0;
 }
 
 /** The first inode of group `g` at or after bit `from` and before `limit`
@@ -771,9 +681,44 @@ static int group_find_inode(struct ext2_mount *em, uint32_t g, uint32_t from, ui
 }
 
 /**
- * Take a free inode of group `g` for `n`, as `ext2_inode_alloc` says: the
- * first whose bit is clear at or after `s_first_ino` and that the hash does
- * not hold, or one whose free the device has not had (`freed_take`).
+ * Find a free inode of group `g` for `n`, the first whose bit is clear at or
+ * after `s_first_ino` and that the hash does not hold, and publish `n` under
+ * it: its index in the group into `*i`. 0, or as `group_take_inode`. The
+ * caller holds the group's lock.
+ */
+static int group_publish_inode(struct ext2_mount *em, uint32_t g, struct ext2_node *n, uint32_t *i,
+                               uint32_t *turn)
+{
+    uint32_t base = g * em->ipg, from = 0, limit = em->ipg;
+    int rc;
+
+    if (base + 1 < em->first_ino) {
+        from = em->first_ino - 1 - base;
+    }
+    if (em->inodes - base < limit) {
+        limit = em->inodes - base;
+    }
+    do {
+        rc = group_find_inode(em, g, from, limit, i);
+        if (rc != 0) {
+            return rc;
+        }
+        if (*i >= limit) {
+            return -ENOSPC;
+        }
+        *turn = bit_turn(em, g, EXT2_INODE_BITMAP, *i, 1);
+        if (*turn != 0) {
+            return 1;
+        }
+        from = *i + 1;
+    } while (!ext2_node_publish(em, n, base + *i + 1));
+    return 0;
+}
+
+/**
+ * Take a free inode of group `g` for `n`, as `ext2_inode_alloc` says: the one
+ * freed last, whose bit is set still (`late_back`), or the first whose bit is
+ * clear (`group_publish_inode`).
  * -ENOSPC when the group has none, -EAGAIN under a plan, 1 with nothing
  * changed and the bitmap's cache block in `*turn` when its bit must wait
  * for that block's write (`bit_turn`), or -errno. The caller holds the
@@ -783,56 +728,44 @@ static int group_take_inode(struct ext2_mount *em, uint32_t g, int is_dir, struc
                             uint32_t *turn)
 {
     uint8_t *gd = em->gd + g * 32;
-    uint32_t base = g * em->ipg, from = 0, limit = em->ipg, i, back;
-    int rc;
+    uint32_t i = 0;
+    int back, rc;
 
     if (ext2_le16(gd + 14) == 0) {
         return -ENOSPC;
     }
-    if (base + 1 < em->first_ino) {
-        from = em->first_ino - 1 - base;
-    }
-    if (em->inodes - base < limit) {
-        limit = em->inodes - base;
-    }
-    do {
-        rc = group_find_inode(em, g, from, limit, &i);
-        if (rc != 0) {
-            return rc;
-        }
-        if (i >= limit) {
-            return -ENOSPC;
-        }
-        *turn = bit_turn(em, g, EXT2_INODE_BITMAP, i, 1);
-        if (*turn != 0 && !freed_take(em, g, *turn, &i)) {
-            return 1;
-        }
-        back = *turn;
-        *turn = 0;
-        rc = ext2_plan_has(em, gd_cache_block(em, g));
-        if (rc != 0) {
-            return rc;
-        }
-        from = i + 1;
-    } while (!ext2_node_publish(em, n, base + i + 1));
-    (void)ext2_plan_end(em);
-    ext2_node_share_group(em, n, g, 4);
-    rc = bit_write(em, g, EXT2_INODE_BITMAP, i, 1, WRITE_UNFLUSHED);
+    rc = ext2_plan_has(em, gd_cache_block(em, g));
     if (rc != 0) {
         return rc;
     }
-    if (back != 0) {
-        turn_settle(em, back);
+    back = late_back(em, g, n);
+    if (!back) {
+        rc = group_publish_inode(em, g, n, &i, turn);
+        if (rc != 0) {
+            return rc;
+        }
     }
-    LE16_PUT(gd + 14, ext2_le16(gd + 14) - 1);
+    (void)ext2_plan_end(em);
+    ext2_node_share_group(em, n, g, 4);
+    if (!back) {
+        rc = bit_write(em, g, EXT2_INODE_BITMAP, i, 1, WRITE_UNFLUSHED);
+        if (rc != 0) {
+            return rc;
+        }
+        LE16_PUT(gd + 14, ext2_le16(gd + 14) - 1);
+    }
     if (is_dir) {
         LE16_PUT(gd + 16, ext2_le16(gd + 16) + 1);
     }
-    rc = ext2_gd_store(em, g);
-    if (rc != 0) {
-        return rc;
+    if (!back || is_dir) {
+        rc = ext2_gd_store(em, g);
+        if (rc != 0) {
+            return rc;
+        }
     }
-    ext2_count_inodes(em, -1);
+    if (!back) {
+        ext2_count_inodes(em, -1);
+    }
     return 0;
 }
 
@@ -845,7 +778,9 @@ static int group_take_inode(struct ext2_mount *em, uint32_t g, int is_dir, struc
  * looked is passed over too (`ext2_node_publish`). `n` is published under the
  * number in one step with the search, before the bit is set and the counts
  * lowered, the group's directory count raised for `is_dir`, and the caller
- * writes the inode initialised and names it, in that order. On a strict mount
+ * writes the inode initialised and names it, in that order; the inode freed
+ * last has its bit set and is counted taken already, when its free is kept
+ * (`late_back`). On a strict mount
  * the bit and the counts have no order between them, so the bitmap's write
  * leaves the disk's cache to the flush of the descriptor's, which puts both on
  * the medium before the inode is written. On a mount that writes back, a bitmap
@@ -896,46 +831,53 @@ int ext2_inode_alloc(struct ext2_mount *em, uint32_t parent_ino, int is_dir, str
     return -ENOSPC;
 }
 
-/** Clear the bit of inode `ino` and raise its group's free count, lowering
- * the directory count for `was_dir`, once the inode itself was written
- * freed, under the group's lock. A reserved inode, one past the count, and
- * one whose bit is clear already are refused as Linux's `ext2_free_inode`
- * refuses them (fs/ext2/ialloc.c:129-147): logged and reported to the
- * mount's policy (`ext2_mark_error`), with nothing freed or counted; one
- * whose bitmap cannot be read, at the look or again at the clear, is left
- * taken (`bitmap_reclaim`, `bit_clear`), as Linux's `ext2_free_inode`
- * returns when `read_inode_bitmap` fails. On a mount that writes back the
- * cleared bit goes `after` the zeroed inode, which the caller dirtied
- * `first`, and a bitmap holding a set bit not yet on the device is written
- * first, with no lock held (`bit_turn`); the free is noted for an
- * allocation that takes the inode back (`freed_note`). 0, or the -errno of
- * a failed device. */
-int ext2_inode_bit_free(struct ext2_mount *em, uint32_t ino, int was_dir)
+/** Lower group `g`'s count of directories in memory, for one that goes. The
+ * caller holds the group's lock and stores the descriptor. */
+static void group_dir_less(struct ext2_mount *em, uint32_t g)
+{
+    uint8_t *gd = em->gd + g * 32;
+
+    if (ext2_le16(gd + 16) > 0) {
+        LE16_PUT(gd + 16, ext2_le16(gd + 16) - 1);
+    }
+}
+
+/**
+ * Clear the bit of inode `ino`, past the reserved ones, and raise its group's
+ * free count, lowering the directory count for `was_dir`, under the group's
+ * lock. One whose bit is clear already is refused as Linux's
+ * `ext2_free_inode` refuses it (fs/ext2/ialloc.c:129-147): logged and
+ * reported to the mount's policy (`ext2_mark_error`), with nothing freed or
+ * counted; one whose bitmap cannot be read, at the look or again at the
+ * clear, is left taken (`bitmap_reclaim`, `bit_clear`), as Linux's
+ * `ext2_free_inode` returns when `read_inode_bitmap` fails. On a mount that
+ * writes back the cleared bit goes `after` the zeroed inode, which the caller
+ * dirtied `first`, and a bitmap holding a set bit not yet on the device is
+ * written first, with no lock held (`bit_turn`); with `settled` the medium
+ * has the zeroed inode, and the bit has no place and waits for nothing. 0, or
+ * the -errno of a failed device.
+ */
+static int inode_free_now(struct ext2_mount *em, uint32_t ino, int was_dir, int settled)
 {
     uint32_t g = (ino - 1) / em->ipg;
     uint32_t i = (ino - 1) % em->ipg;
     uint8_t *gd = em->gd + g * 32;
-    int rc, fresh;
+    int how = settled || ext2_em_strict(em) ? WRITE_THROUGH : WRITE_AFTER;
+    int rc;
 
-    if (ino < em->first_ino || ino > em->inodes) {
-        klog(KLOG_WARN, "ext2", "free of inode %d, which is reserved or past the count", (int)ino);
-        ext2_mark_error(em);
-        return 0;
-    }
-    rc = bit_lock(em, g, EXT2_INODE_BITMAP, i, 0);
-    if (rc != 0) {
-        return rc;
+    if (settled) {
+        ext2_group_lock(em, g);
+    } else {
+        rc = bit_lock(em, g, EXT2_INODE_BITMAP, i, 0);
+        if (rc != 0) {
+            return rc;
+        }
     }
     if (bitmap_reclaim(em, g, EXT2_INODE_BITMAP)) {
         ext2_group_unlock(em, g);
         return 0;
     }
-    fresh = bcache_order(em->dev, bitmap_cache_block(em, g, EXT2_INODE_BITMAP, i)) == -1;
-    rc = bit_clear(em, g, EXT2_INODE_BITMAP, i, ext2_em_strict(em) ? WRITE_THROUGH : WRITE_AFTER);
-    if (rc == 0 && !ext2_em_strict(em)) {
-        freed_note(em, g, ino);
-        turn_note(em, g, ino, fresh);
-    }
+    rc = bit_clear(em, g, EXT2_INODE_BITMAP, i, how);
     if (rc > 0) {
         ext2_group_unlock(em, g);
         if (rc == 1) {
@@ -946,8 +888,8 @@ int ext2_inode_bit_free(struct ext2_mount *em, uint32_t ino, int was_dir)
     }
     if (rc == 0) {
         LE16_PUT(gd + 14, ext2_le16(gd + 14) + 1);
-        if (was_dir && ext2_le16(gd + 16) > 0) {
-            LE16_PUT(gd + 16, ext2_le16(gd + 16) - 1);
+        if (was_dir) {
+            group_dir_less(em, g);
         }
         rc = gd_write_freed(em, g, WRITE_THROUGH);
     }
@@ -1122,10 +1064,14 @@ int ext2_alloc_block(struct ext2_mount *em, uint32_t hint, uint32_t *out)
  * freed. A bitmap or descriptor block that cannot be read again after that
  * look, at a clear or at the descriptor's write, reported there, leaves the
  * block taken or its count in memory alone (`bit_clear`, `gd_write_freed`),
- * so that a free sees no read error. 0, or the -errno of a failed device.
+ * so that a free sees no read error. With `settled` the medium has the
+ * cleared pointers, and the bits have no place and wait for nothing. 0, or
+ * the -errno of a failed device.
  */
-static int punch_free_now(struct ext2_mount *em, struct ext2_node *n, struct punch_list *list)
+static int punch_free_now(struct ext2_mount *em, struct ext2_node *n, struct punch_list *list,
+                          int settled)
 {
+    int how = settled ? WRITE_THROUGH : WRITE_AFTER;
     int rc = 0, i;
 
     while (list->count > 0) {
@@ -1141,9 +1087,13 @@ static int punch_free_now(struct ext2_mount *em, struct ext2_node *n, struct pun
         g = (first - em->first_data) / em->bpg;
         gd = em->gd + g * 32;
         ext2_group_fetch(em, first);
-        err = bit_lock(em, g, EXT2_BLOCK_BITMAP, (first - em->first_data) % em->bpg, 0);
-        if (err != 0) {
-            return rc != 0 ? rc : err;
+        if (settled) {
+            ext2_group_lock(em, g);
+        } else {
+            err = bit_lock(em, g, EXT2_BLOCK_BITMAP, (first - em->first_data) % em->bpg, 0);
+            if (err != 0) {
+                return rc != 0 ? rc : err;
+            }
         }
         skip = bitmap_reclaim(em, g, EXT2_BLOCK_BITMAP);
         for (i = 0; i < list->count; i++) {
@@ -1156,7 +1106,7 @@ static int punch_free_now(struct ext2_mount *em, struct ext2_node *n, struct pun
             if (skip) {
                 continue;
             }
-            err = bit_clear(em, g, EXT2_BLOCK_BITMAP, (b - em->first_data) % em->bpg, WRITE_AFTER);
+            err = bit_clear(em, g, EXT2_BLOCK_BITMAP, (b - em->first_data) % em->bpg, how);
             if (err == 1) {
                 block_free_refused(em, b, 1);
             }
@@ -1172,8 +1122,7 @@ static int punch_free_now(struct ext2_mount *em, struct ext2_node *n, struct pun
         }
         list->count = left;
         if (freed) {
-            err = gd_write_freed(em, g, WRITE_AFTER);
-
+            err = gd_write_freed(em, g, how);
             rc = rc != 0 ? rc : err;
             ext2_count_blocks(em, freed, 0);
             if (n) {
@@ -1186,99 +1135,231 @@ static int punch_free_now(struct ext2_mount *em, struct ext2_node *n, struct pun
 }
 
 /**
- * Keep the frees of `list` for `ext2_late_free`, their bits set and the
- * free counts unchanged meanwhile. A free's cleared bit turns its bitmap's
- * block `after`, and the next allocation in it waits for the block's write
- * behind every `first` block and a flush (`bit_turn`); Nix writes a byte
- * into each lock file after it removes the name, so each store path it adds
- * frees a block in the group it allocates from. Kept are the frees of a
- * mount that writes back and allocates (`ext2_allocates`), of a list the
- * room left holds, while the volume has more than EXT2_LATE_ROOM free
- * blocks past the reserved ones. 1 with the list emptied, -1 when the list
- * would fit an empty room, or 0.
+ * Keep for `ext2_late_free` the frees of the `count` blocks or inodes of
+ * `at`, whose bits the bitmaps that `which` names hold, the bits set and the
+ * free counts unchanged meanwhile: what named each was stored cleared, `first`,
+ * before the call. A free's cleared bit turns its bitmap's block `after`,
+ * and the next allocation in it waits for the block's write behind every
+ * `first` block and a flush (`bit_turn`), so a program that removes files
+ * and makes others in turn, as one that builds a directory anew does, would
+ * wait for the disk at every turn. Linux's ext4 gives out no number again
+ * either before its free is on the disk: a block once the journal has
+ * committed the free (fs/ext4/mballoc.c:3994), an inode of a volume with no
+ * journal a minute later (`recently_deleted`, fs/ext4/ialloc.c:672). Kept
+ * are the frees of a mount that writes back and allocates (`ext2_allocates`),
+ * while more than EXT2_LATE_ROOM blocks past the reserved ones, or inodes,
+ * are free. The ring keeps a place for each group's lock (`late_back`). 1
+ * when they are kept, -1 when a ring made empty would take them, which it is
+ * not asked for a part of a file with more to come, or 0.
  */
-static int late_keep(struct ext2_mount *em, struct punch_list *list)
+static int late_keep(struct ext2_mount *em, int which, const uint32_t *at, uint32_t count)
 {
+    struct ext2_late *l = late_of(em, which);
+    uint64_t mark = bcache_marks(), free, least;
     uint32_t flags, i;
     int kept = 0;
 
-    if (ext2_em_strict(em) || !ext2_allocates(em) || list->count > EXT2_LATE) {
+    if (ext2_em_strict(em) || !ext2_allocates(em) || !l->kept) {
         return 0;
     }
     flags = spin_lock_irqsave(&em->count_lock);
-    if (em->free_blocks > (uint64_t)em->r_blocks + EXT2_LATE_ROOM) {
-        kept = -1;
-    }
-    if (kept && em->lates + (uint32_t)list->count <= EXT2_LATE) {
-        if (em->lates == 0) {
-            em->late_born = tick_count();
+    free = which == EXT2_INODE_BITMAP ? em->free_inodes : em->free_blocks;
+    least = EXT2_LATE_ROOM + (which == EXT2_INODE_BITMAP ? 0 : (uint64_t)em->r_blocks);
+    if (free > least && l->count + count > EXT2_LATE - EXT2_GROUP_LOCKS) {
+        kept = count < EXT2_LATE / 8 ? -1 : 0;
+    } else if (free > least) {
+        for (i = 0; i < count; i++) {
+            late_push(l, at[i], mark);
         }
-        for (i = 0; i < (uint32_t)list->count; i++) {
-            em->late[em->lates++] = list->blocks[i];
-        }
-        list->count = 0;
+        l->fresh = 1;
         kept = 1;
     }
     spin_unlock_irqrestore(&em->count_lock, flags);
     return kept;
 }
 
+/** Whether the free `l` keeps longest was kept at or before the count of
+ * marks `since`; no free is half the counts of 32 bits younger than a count
+ * a caller has read. The caller holds the mount's `count_lock`. */
+static int late_old(const struct ext2_late *l, uint64_t since)
+{
+    return l->count > 0 && (uint32_t)since - l->kept[l->first].mark < 0x80000000u;
+}
+
+/** Take from the kept frees whose bits the bitmaps that `which` names hold
+ * the oldest, `most` at most, that were kept at or before the count of marks
+ * `since`, into `at`: how many. The caller makes them or leaves what they
+ * free taken. */
+static int late_take(struct ext2_mount *em, int which, uint64_t since, uint32_t *at, int most)
+{
+    struct ext2_late *l = late_of(em, which);
+    uint32_t flags = spin_lock_irqsave(&em->count_lock);
+    int n = 0;
+
+    while (n < most && late_old(l, since)) {
+        at[n++] = l->kept[l->first].at;
+        l->first = (l->first + 1) % EXT2_LATE;
+        l->count--;
+    }
+    spin_unlock_irqrestore(&em->count_lock, flags);
+    return n;
+}
+
+/* The kept frees `late_make` makes in one step, on its stack. */
+#define LATE_STEP 64
+
+/** Make the frees kept at or before the count of marks `since`, blocks and
+ * then inodes, as `punch_free_now` and `inode_free_now` do with `settled`.
+ * The answer and the locks are those of `ext2_late_free`. */
+static int late_make(struct ext2_mount *em, uint64_t since, int settled)
+{
+    uint32_t at[LATE_STEP];
+    struct punch_list list;
+    int rc = 0, made = 0, n, i, err;
+
+    if (!ext2_allocates(em)) {
+        ext2_late_drop(em);
+        return 0;
+    }
+    while ((n = late_take(em, EXT2_BLOCK_BITMAP, since, at, LATE_STEP)) > 0) {
+        list.blocks = at;
+        list.count = list.cap = n;
+        err = punch_free_now(em, NULL, &list, settled);
+        rc = rc != 0 ? rc : err;
+        made = 1;
+    }
+    while ((n = late_take(em, EXT2_INODE_BITMAP, since, at, LATE_STEP)) > 0) {
+        for (i = 0; i < n; i++) {
+            err = inode_free_now(em, at[i], 0, settled);
+            rc = rc != 0 ? rc : err;
+        }
+        made = 1;
+    }
+    return rc != 0 ? rc : made;
+}
+
 /**
- * Make the frees `late_keep` kept, as `punch_free_now` makes a list's: the
- * pointers that named the blocks were stored cleared, `first`, before the
- * frees were kept, so the clears go `after` them or after what the device
- * holds already. A free made late leaves its block taken meanwhile, which a
- * stop leaves taken on the device, as e2fsck allows; it never lets a block
- * be taken while a pointer names it. Made by a sync, by the mount's
- * writeback once the first is old (`ext2_late_old`), when a free finds no
- * room, and before an ENOSPC. A mount that no longer allocates, stopped by
- * a fault or read-only, drops them, taken, as `ext2_late_drop` does. The
- * caller holds no group's lock. 1 after a free, 0 with none kept, or the
- * -errno of a failed device, whose blocks stay taken.
+ * Make the frees `late_keep` kept, as `punch_free_now` makes a list's and
+ * `inode_free_now` an inode's: what named the blocks and inodes was stored
+ * cleared, `first`, before the frees were kept, so the clears go `after` that
+ * or after what the device holds already. A free made late leaves its block or
+ * inode taken meanwhile, which a stop leaves taken on the device, as e2fsck
+ * allows; it never lets one be taken while something names it. Made so by a
+ * sync, when a free finds no room, and before an ENOSPC; the mount's
+ * writeback makes them by `ext2_late_settled`. A mount that no longer
+ * allocates, stopped by a fault or read-only, drops them, taken, as
+ * `ext2_late_drop` does. The caller holds no group's lock. 1 after a free, 0
+ * with none kept, or the -errno of a failed device, whose blocks and inodes
+ * stay taken.
  */
 int ext2_late_free(struct ext2_mount *em)
 {
-    uint32_t blocks[EXT2_LATE];
-    struct punch_list list;
-    uint32_t flags;
-    int rc;
-
-    flags = spin_lock_irqsave(&em->count_lock);
-    list.count = (int)em->lates;
-    k_memcpy(blocks, em->late, em->lates * sizeof(uint32_t));
-    em->lates = 0;
-    spin_unlock_irqrestore(&em->count_lock, flags);
-    if (list.count == 0 || !ext2_allocates(em)) {
-        return 0;
-    }
-    list.blocks = blocks;
-    list.cap = EXT2_LATE;
-    rc = punch_free_now(em, NULL, &list);
-    return rc != 0 ? rc : 1;
+    return late_make(em, bcache_marks(), 0);
 }
 
-/** Drop the kept frees (`ext2_late_free`), their blocks left taken, before
- * the check of a remount writable reads the bitmaps: the check counts a
- * block nothing names lost and leaves it to e2fsck. */
+/** Drop the kept frees (`ext2_late_free`), their blocks and inodes left
+ * taken, before the check of a remount writable reads the bitmaps: the check
+ * counts a block nothing names lost and leaves it to e2fsck. */
 void ext2_late_drop(struct ext2_mount *em)
 {
     uint32_t flags = spin_lock_irqsave(&em->count_lock);
 
-    em->lates = 0;
+    em->late_blocks.count = em->late_inodes.count = 0;
     spin_unlock_irqrestore(&em->count_lock, flags);
 }
 
-/** Make the kept frees (`ext2_late_free`) once the first is as old as the
- * tick `before`, for a sync or the mount's writeback, which is admitted as a
- * writer (`late_free_admitted`) and holds no lock. 1 after a free, 0 with
- * none as old, or the -errno of `ext2_late_free`. */
-int ext2_late_old(struct ext2_mount *em, uint64_t before)
+/** Whether a free was kept at or before the count of marks `since`, for the
+ * mount's writeback. */
+int ext2_late_due(struct ext2_mount *em, uint64_t since)
 {
     uint32_t flags = spin_lock_irqsave(&em->count_lock);
-    int old = em->lates != 0 && em->late_born <= before;
+    int due = late_old(&em->late_blocks, since) || late_old(&em->late_inodes, since);
 
     spin_unlock_irqrestore(&em->count_lock, flags);
-    return old ? ext2_late_free(em) : 0;
+    return due;
+}
+
+/**
+ * Make the frees kept at or before the count of marks `since`, for the
+ * mount's writeback, once every buffer that went dirty by then is on the
+ * medium: nothing there names a block or an inode of them any more, so their
+ * clears have no place in the order, and an allocation's set may go into the
+ * same bitmap with no write first (`bit_turn`). The caller is admitted as a
+ * writer and holds no lock. As `ext2_late_free`.
+ */
+int ext2_late_settled(struct ext2_mount *em, uint64_t since)
+{
+    return late_make(em, since, 1);
+}
+
+/** Give a mount that becomes writable the rings of its kept frees
+ * (`late_keep`). Without the memory for one its frees are made at once. */
+void ext2_late_init(struct ext2_mount *em)
+{
+    uint32_t pages = EXT2_LATE * sizeof(struct ext2_kept) / PAGE_SIZE;
+
+    em->late_blocks.kept = kalloc_pages_try(pages, 0);
+    em->late_inodes.kept = kalloc_pages_try(pages, 0);
+}
+
+/** Give back the rings of `ext2_late_init`, with what they keep. */
+void ext2_late_end(struct ext2_mount *em)
+{
+    uint32_t pages = EXT2_LATE * sizeof(struct ext2_kept) / PAGE_SIZE;
+
+    ext2_late_drop(em);
+    if (em->late_blocks.kept) {
+        kfree_pages(em->late_blocks.kept, pages);
+    }
+    if (em->late_inodes.kept) {
+        kfree_pages(em->late_inodes.kept, pages);
+    }
+    em->late_blocks.kept = em->late_inodes.kept = NULL;
+}
+
+/** Keep the frees of `late_keep`'s `count` blocks or inodes of `at`, the kept
+ * ones made first when they leave no room: whether they are kept. The caller
+ * holds no group's lock. */
+static int late_room(struct ext2_mount *em, int which, const uint32_t *at, uint32_t count)
+{
+    int kept = late_keep(em, which, at, count);
+
+    if (kept < 0 && ext2_late_free(em) >= 0) {
+        kept = late_keep(em, which, at, count);
+    }
+    return kept > 0;
+}
+
+/**
+ * Free inode `ino`, a directory's when `was_dir` is set, once the inode
+ * itself was written freed: kept for later when the room allows
+ * (`late_room`), with the group's count of directories lowered now, and
+ * otherwise now (`inode_free_now`). A reserved inode and one past the count
+ * are refused as Linux's `ext2_free_inode` refuses them
+ * (fs/ext2/ialloc.c:129-133): logged and reported to the mount's policy
+ * (`ext2_mark_error`), with nothing freed or counted. The caller holds no
+ * group's lock. 0, or the -errno of a failed device.
+ */
+int ext2_inode_bit_free(struct ext2_mount *em, uint32_t ino, int was_dir)
+{
+    uint32_t g = (ino - 1) / em->ipg;
+    int rc = 0;
+
+    if (ino < em->first_ino || ino > em->inodes) {
+        klog(KLOG_WARN, "ext2", "free of inode %d, which is reserved or past the count", (int)ino);
+        ext2_mark_error(em);
+        return 0;
+    }
+    if (!late_room(em, EXT2_INODE_BITMAP, &ino, 1)) {
+        return inode_free_now(em, ino, was_dir, 0);
+    }
+    if (was_dir) {
+        ext2_group_lock(em, g);
+        group_dir_less(em, g);
+        rc = gd_write_freed(em, g, WRITE_THROUGH);
+        ext2_group_unlock(em, g);
+    }
+    return rc;
 }
 
 /**
@@ -1306,19 +1387,17 @@ int ext2_blocks_fit(struct ext2_mount *em, uint64_t need)
 
 /**
  * Free the blocks of `list`, whose pointers in `n` are cleared and stored
- * `first`: kept for later when the room allows (`late_keep`), the kept ones
- * made first when it is full, and otherwise freed now (`punch_free_now`).
- * The list is emptied. The caller holds `n`'s lock and no group's lock. 0,
- * or the -errno of a failed device.
+ * `first`: kept for later when the room allows (`late_room`), and otherwise
+ * freed now (`punch_free_now`). The list is emptied. The caller holds `n`'s
+ * lock and no group's lock. 0, or the -errno of a failed device.
  */
 int ext2_punch_free(struct ext2_mount *em, struct ext2_node *n, struct punch_list *list)
 {
-    int kept = late_keep(em, list);
-
-    if (kept < 0 && ext2_late_free(em) >= 0) {
-        kept = late_keep(em, list);
+    if (late_room(em, EXT2_BLOCK_BITMAP, list->blocks, (uint32_t)list->count)) {
+        list->count = 0;
+        return 0;
     }
-    return kept > 0 ? 0 : punch_free_now(em, n, list);
+    return punch_free_now(em, n, list, 0);
 }
 
 /** Fetch the block of the volume that holds group `g`'s descriptor, which

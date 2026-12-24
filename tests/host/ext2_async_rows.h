@@ -317,14 +317,11 @@ static void async_temp_flush_row(void)
  * given a byte to tell a waiter it is stale, and dropped, ASYNC_LOCKS times.
  * The lock's name is not the last added, since the file's comes after it,
  * and its removal still waits in the cache, since the device never had it;
- * its free leaves its inode's bit cleared in the bitmap, the next lock takes
- * the inode back, and the bitmap then holds what the device holds and needs
- * no write before the file's new inode. The free of the lock's block is
- * kept, so the block bitmap takes the next file's block with no write
- * first. So the rounds send no flush, and at most one write each, the inode
- * bitmap's, when the lock's free finds the file's set there. The flushes
- * and writes are printed, as `ext2-flush: result:`. The unmount makes the
- * kept frees, and e2fsck finds no block left taken.
+ * its free is kept, the inode's bit set, and the next lock takes the inode
+ * back; the free of the lock's block is kept too, so the block bitmap takes
+ * the next file's block with no write first (`late_keep`). So the rounds send
+ * no flush and make no write. Both are printed, as `ext2-flush: result:`. The
+ * unmount makes the kept frees, and e2fsck finds no block left taken.
  */
 static void async_lock_flush_row(void)
 {
@@ -354,8 +351,69 @@ static void async_lock_flush_row(void)
         made = writes_made - made;
         printf("ext2-flush: result: 64 files behind lock files sent %d flushes and %d writes\n",
                sent, made);
-        check(sent == 0 && made <= ASYNC_LOCKS,
-              "with no flush of the disk and at most one write a file");
+        check(sent == 0 && made == 0, "with no flush of the disk and no write");
+    }
+    flush_row_end();
+}
+
+/* The directories `async_anew_flush_row` makes, removes and makes again. */
+#define ASYNC_ANEW 64
+
+/** Make in the directory `top` ASYNC_ANEW directories, each with a symbolic
+ * link in it, or with `gone` set remove them; 0, or the first error. */
+static int anew_step(void *top, int gone)
+{
+    char name[40], path[48];
+    void *d;
+    int i, rc = 0;
+
+    for (i = 0; rc == 0 && i < ASYNC_ANEW; i++) {
+        snprintf(name, sizeof name, "d%d", i);
+        snprintf(path, sizeof path, "/anew/%s", name);
+        rc = gone ? 0 : OPS->mkdir(&mnt, top, name, 0755);
+        d = rc == 0 ? walk(path, &rc) : 0;
+        if (d) {
+            rc = gone ? OPS->unlink(&mnt, d, "l") : OPS->symlink(&mnt, d, "l", "../target");
+            OPS->put(&mnt, d);
+        }
+        rc = rc == 0 && gone ? OPS->rmdir(&mnt, top, name) : rc;
+    }
+    return rc;
+}
+
+/**
+ * The writes and flushes of a tree of directories removed and made anew, as a
+ * program that builds a container at each start does it: every free of a
+ * block and of an inode is kept (`late_keep`), so the bitmaps hold sets alone
+ * and no new directory waits for a write of one. The one write is of the block
+ * whose old names the new ones take the place of (`entry_place`). Both are
+ * printed, as `ext2-flush: result:`. The unmount makes the frees, and e2fsck
+ * finds the volume clean.
+ */
+static void async_anew_flush_row(void)
+{
+    void *top = 0;
+    int rc, sent, made;
+
+    if (flush_row_mount()) {
+        rc = OPS->mkdir(&mnt, mnt.root, "anew", 0755);
+        top = rc == 0 ? walk("/anew", &rc) : 0;
+        rc = top ? anew_step(top, 0) : rc;
+        check(rc == 0 && OPS->sync(&mnt) == 0, "64 directories with a link each are synced");
+        sent = flushes_sent;
+        made = writes_made;
+        rc = top ? anew_step(top, 1) : rc;
+        rc = rc == 0 ? anew_step(top, 0) : rc;
+        sent = flushes_sent - sent;
+        made = writes_made - made;
+        printf("ext2-flush: result: 64 directories removed and made again sent %d flushes and %d "
+               "writes\n",
+               sent, made);
+        check(rc == 0 && sent == 0 && made <= 1,
+              "and removed and made again with no flush of the disk and one write at most");
+        if (top) {
+            OPS->put(&mnt, top);
+        }
     }
     flush_row_end();
 }
@@ -457,6 +515,109 @@ static int late_remove(void)
 }
 
 /**
+ * Kept inodes count as free, and an ENOSPC for an inode waits for them:
+ * ASYNC_LATES files made, synced and removed leave statfs's count of free
+ * inodes where it was, and empty files made until ENOSPC take every inode,
+ * the kept ones too.
+ */
+static void async_late_inodes_row(void)
+{
+    struct vfs_statfs st;
+    uint64_t before = 0;
+    char name[40];
+    void *f;
+    int i, rc;
+
+    if (flush_row_mount()) {
+        rc = OPS->mkdir(&mnt, mnt.root, "late", 0755);
+        late_dir = rc == 0 ? walk("/late", &rc) : 0;
+        rc = late_dir && OPS->statfs(&mnt, &st) == 0 ? 0 : -EIO;
+        before = st.ffree;
+        rc = rc == 0 ? late_make() : rc;
+        rc = rc == 0 ? late_remove() : rc;
+        check(rc == 0 && ext2_em_of(&mnt)->late_inodes.count == ASYNC_LATES &&
+                  OPS->statfs(&mnt, &st) == 0 && st.ffree == before,
+              "32 files are made, synced and removed, and statfs counts their inodes free again");
+        for (i = 0; rc == 0; i++) {
+            snprintf(name, sizeof name, "i%d", i);
+            f = make_file(late_dir, name, &rc);
+            if (f) {
+                OPS->put(&mnt, f);
+            }
+        }
+        check(rc == -ENOSPC && OPS->statfs(&mnt, &st) == 0 && st.ffree == 0,
+              "files made until ENOSPC take every inode, the kept ones too");
+        if (late_dir) {
+            OPS->put(&mnt, late_dir);
+            late_dir = 0;
+        }
+    }
+    flush_row_end();
+}
+
+/** The place in the order of the first group's bitmaps, `which` 0 for the
+ * blocks' and 4 for the inodes' (`bcache_order`). */
+static int late_order(int which)
+{
+    return bcache_order(&dev, ext2_le32(ext2_em_of(&mnt)->gd + which));
+}
+
+/**
+ * The mount's writeback makes the frees kept by a count of marks, once the
+ * medium has what they follow, and leaves the younger ones: ASYNC_LATES files
+ * of a block each are made, synced and removed, a count of marks is read, and
+ * one file more is made and removed. The writeback up to that count writes
+ * the files' cleared slots with a flush behind them, makes their frees, and
+ * keeps the last file's. The clears have no place in the order, so a file
+ * and a directory made next go into the same bitmaps with no write.
+ */
+static void async_late_settled_row(void)
+{
+    struct ext2_mount *em;
+    uint64_t since = 0;
+    void *f;
+    int rc, sent, made;
+
+    if (flush_row_mount()) {
+        em = ext2_em_of(&mnt);
+        rc = OPS->mkdir(&mnt, mnt.root, "late", 0755);
+        late_dir = rc == 0 ? walk("/late", &rc) : 0;
+        rc = late_dir ? late_make() : rc;
+        rc = rc == 0 ? late_remove() : rc;
+        since = bcache_marks();
+        f = rc == 0 ? make_file(mnt.root, "young", &rc) : 0;
+        if (f) {
+            rc = write_at(f, pattern, 4096, 0);
+            rc = rc == 0 ? OPS->unlink(&mnt, mnt.root, "young") : rc;
+            OPS->put(&mnt, f);
+        }
+        check(rc == 0 && em->late_blocks.count == ASYNC_LATES + 1,
+              "32 files are made, synced and removed, and one more later, their frees kept");
+        sent = flushes_sent;
+        rc = OPS->writeback(&mnt, 1, since);
+        check(rc == 0 && em->late_blocks.count == 1 && flushes_sent > sent,
+              "the writeback up to a count between them makes the frees of the 32 behind a flush");
+        check(late_order(0) == 0 && late_order(4) == 0,
+              "and their clears have no place in the order");
+        sent = flushes_sent;
+        made = writes_made;
+        rc = OPS->mkdir(&mnt, mnt.root, "next", 0755);
+        f = rc == 0 ? make_file(mnt.root, "after", &rc) : 0;
+        if (f) {
+            rc = write_at(f, pattern, 4096, 0);
+            OPS->put(&mnt, f);
+        }
+        check(rc == 0 && flushes_sent == sent && writes_made == made,
+              "so a directory and a file made next write nothing");
+        if (late_dir) {
+            OPS->put(&mnt, late_dir);
+            late_dir = 0;
+        }
+    }
+    flush_row_end();
+}
+
+/**
  * A remount read-only makes the frees a mount keeps: ASYNC_LATES files of a
  * block each made, synced and removed leave their bits set, and a remount
  * read-only must leave a volume that e2fsck finds clean while it is mounted
@@ -532,20 +693,21 @@ static void async_late_gate_row(int syncing)
         em = ext2_em_of(&mnt);
         rc = OPS->mkdir(&mnt, mnt.root, "late", 0755);
         late_dir = rc == 0 ? walk("/late", &rc) : 0;
-        ready = late_dir && late_make() == 0 && late_remove() == 0 && em->lates == ASYNC_LATES &&
-                OPS->statfs(&mnt, &st) == 0 && bcache_sync(&dev) == 0 &&
-                bcache_invalidate(&dev) == 0;
+        ready = late_dir && late_make() == 0 && late_remove() == 0 &&
+                em->late_blocks.count == ASYNC_LATES && OPS->statfs(&mnt, &st) == 0 &&
+                bcache_sync(&dev) == 0 && bcache_invalidate(&dev) == 0;
         check(ready, "32 files of a block each are made, synced and removed, their frees kept");
         if (!ready) {
             goto out;
         }
         before = st.bfree;
-        group_pause_block = ext2_le32(em->gd + (em->late[0] - em->first_data) / em->bpg * 32);
+        group_pause_block =
+            ext2_le32(em->gd + (em->late_blocks.kept[0].at - em->first_data) / em->bpg * 32);
         group_paused = 0;
         late_gate_rc = -1;
         read_pause = group_turn;
         start_turns(late_second_remount);
-        rc = syncing ? OPS->sync(&mnt) : OPS->writeback(&mnt, ~(uint64_t)0);
+        rc = syncing ? OPS->sync(&mnt) : OPS->writeback(&mnt, ~(uint64_t)0, bcache_marks());
         finish_turns();
         read_pause = 0;
         check(rc == 0 && late_gate_rc == 0 && group_paused,
@@ -587,13 +749,14 @@ static int late_stop_step(void)
  * directory and synced; with the cache emptied, they are removed, which
  * keeps their frees, and a lookup whose table block cannot be read stops
  * the mount. The remount writable must succeed, its check count the blocks
- * lost, statfs count them taken, and e2fsck find them marked used with
- * nothing using them, the counts that follow and the volume's error bit,
- * and nothing else.
+ * lost, statfs count them taken, and e2fsck find them and the files' inodes
+ * marked used with nothing using them, the counts that follow and the
+ * volume's error bit, and nothing else.
  */
 static void async_late_stop_row(void)
 {
-    static const char *const lost[] = {"Block bitmap differences", "Free blocks count wrong"};
+    static const char *const lost[] = {"Block bitmap differences", "Free blocks count wrong",
+                                       "Inode bitmap differences", "Free inodes count wrong"};
     const char *img = fix_path("late.ext2");
     struct vfs_statfs st;
     uint64_t before = 0;
@@ -631,8 +794,9 @@ out:
     }
     rc = unmount_rw();
     if (ready) {
-        check(rc == 0 && disk_state(img) == 2 && fsck_judged(img) == 4 && findings_among(lost, 2),
-              "and e2fsck finds those blocks marked used with nothing using them, and the error");
+        check(rc == 0 && disk_state(img) == 2 && fsck_judged(img) == 4 && findings_among(lost, 4),
+              "and e2fsck finds those blocks and inodes marked used with nothing using them, and "
+              "the error");
     }
 }
 
@@ -1088,7 +1252,10 @@ static void async_flush_rows(void)
     async_names_flush_row();
     async_temp_flush_row();
     async_lock_flush_row();
+    async_anew_flush_row();
     async_late_space_row();
+    async_late_inodes_row();
+    async_late_settled_row();
     async_late_remount_row();
     async_late_gate_row(0);
     async_late_gate_row(1);

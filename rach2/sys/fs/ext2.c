@@ -2431,10 +2431,10 @@ static int ext2_statfs(struct vfs_mount *mnt, struct vfs_statfs *st)
     st->magic = EXT2_SUPER_MAGIC;
     st->bsize = em->block_size;
     st->blocks = em->blocks > overhead ? em->blocks - overhead : 0;
-    st->bfree = ext2_free_blocks(em) + em->lates;
+    st->bfree = ext2_free_blocks(em) + em->late_blocks.count;
     st->reserved = em->r_blocks;
     st->files = em->inodes;
-    st->ffree = ext2_free_inodes(em);
+    st->ffree = ext2_free_inodes(em) + em->late_inodes.count;
     st->namelen = EXT2_NAME_MAX;
     return 0;
 }
@@ -2637,24 +2637,25 @@ static int nodes_settle(struct ext2_mount *em, int owner)
 }
 
 /**
- * Make the kept frees (`ext2_late_free`) for a sync or the mount's writeback,
- * those whose first is as old as the tick `before`, or every one with `before`
- * ~0. Both come from outside admission and are counted as a writer meanwhile,
- * so that a remount or a shutdown waits for the frees under way (`em_close`):
- * it would find none kept, write the valid bit and refuse their clears, and
- * the blocks would stay taken on a volume marked clean. With the gate closed
- * the call makes none and does not wait, since the gate's owner makes them in
- * its own sync or drops them (`ext2_late_drop`). 1 after a free, 0 with none
- * made, or the -errno of a failed device.
+ * Make every kept free for a sync (`ext2_late_free`), or, with `since` not 0,
+ * those kept by that count of marks for the mount's writeback, once the
+ * medium has what they follow (`ext2_late_settled`). Both come from outside
+ * admission and are counted as a writer meanwhile, so that a remount or a
+ * shutdown waits for the frees under way (`em_close`): it would find none
+ * kept, write the valid bit and refuse their clears, and the blocks would
+ * stay taken on a volume marked clean. With the gate closed the call makes
+ * none and does not wait, since the gate's owner makes them in its own sync
+ * or drops them (`ext2_late_drop`). 1 after a free, 0 with none made, or the
+ * -errno of a failed device.
  */
-static int late_free_admitted(struct ext2_mount *em, uint64_t before)
+static int late_free_admitted(struct ext2_mount *em, uint64_t since)
 {
     int rc;
 
     if (!em_admit(em)) {
         return 0;
     }
-    rc = ext2_late_old(em, before);
+    rc = since == 0 ? ext2_late_free(em) : ext2_late_settled(em, since);
     em_leave(em);
     return rc;
 }
@@ -2692,7 +2693,7 @@ static int sync_volume(struct vfs_mount *mnt, int *settle, int owner)
     rc = ext2_writeback_drain(em);
     em_reap(em);
     if (rc == 0) {
-        rc = owner ? ext2_late_free(em) : late_free_admitted(em, ~(uint64_t)0);
+        rc = owner ? ext2_late_free(em) : late_free_admitted(em, 0);
         rc = rc < 0 ? rc : 0;
     }
     if (rc == 0 && ext2_writes(em)) {
@@ -2735,10 +2736,12 @@ static int ext2_sync(struct vfs_mount *mnt)
  * once its first byte is as old as `before`, as
  * Linux's flusher writes an inode's pages back once the inode has been
  * dirty for `dirty_expire_centisecs` (`wb_check_old_data_flush`,
- * fs/fs-writeback.c), and the kept frees made once the first is as old
- * (`late_free_admitted`). The drain writes only what the cache must free for
- * its copies (`bcache_reserve`), and the cache's write-back of the rest is
- * the flusher's. A mount that a fault made read-only (`ext2_mark_error`)
+ * fs/fs-writeback.c), and the frees kept by the count of marks `since` made
+ * (`late_free_admitted`), once the buffers dirty since then, which the
+ * flusher is about to write, are written and the disk's cache is flushed. The
+ * drain writes only what the cache must free for its copies
+ * (`bcache_reserve`), and the cache's write-back of the rest is the
+ * flusher's. A mount that a fault made read-only (`ext2_mark_error`)
  * drains the writes it accepted before, as Linux's flusher writes the dirty
  * pages of a file system made read-only; one that does not write
  * (`ext2_writes`), a failed one among them, waits for a sync, which tries
@@ -2747,13 +2750,14 @@ static int ext2_sync(struct vfs_mount *mnt)
  * there was nothing old enough, or the drain's -errno, recorded as the
  * batch's error.
  */
-static int ext2_writeback_old(struct vfs_mount *mnt, uint64_t before)
+static int ext2_writeback_old(struct vfs_mount *mnt, uint64_t before, uint64_t since)
 {
     struct ext2_mount *em = ext2_em_of(mnt);
     int rc;
 
-    if (ext2_writes(em)) {
-        (void)late_free_admitted(em, before);
+    if (since != 0 && ext2_writes(em) && ext2_late_due(em, since) &&
+        bcache_writeback(em->dev, since) == 0 && bcache_flush(em->dev) == 0 && !ext2_failed(em)) {
+        (void)late_free_admitted(em, since);
     }
     if (!ext2_writes(em) || !ext2_batch_pending(em) || em->wb->born > before) {
         return 0;
@@ -3315,6 +3319,7 @@ static void ext2_unmount(struct vfs_mount *mnt)
     ext2_newdirs_free(em);
     mnt->priv = 0;
     ext2_writeback_free(em->wb);
+    ext2_late_end(em);
     kfree(em->gd);
     kfree(em);
 }
@@ -4660,6 +4665,7 @@ int ext2_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags, const
     if (rc != 0) {
         nodes_free(em);
         ext2_writeback_free(em->wb);
+        ext2_late_end(em);
         kfree(em->gd);
         kfree(em);
     } else {

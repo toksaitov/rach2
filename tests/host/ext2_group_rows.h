@@ -338,18 +338,18 @@ static void group_free_row(void)
         group_finish(p, handle, "the free row's volume");
         return;
     }
-    check(group_truncate(t) == 0 && em->lates == k && ext2_writeback_has(em, bitmap) == 2 &&
-              !bcache_cached(&dev, bitmap),
+    check(group_truncate(t) == 0 && em->late_blocks.count == k &&
+              ext2_writeback_has(em, bitmap) == 2 && !bcache_cached(&dev, bitmap),
           "a truncate keeps its frees and loads no bitmap");
     group_pause_block = bitmap;
     group_paused = 0;
     group_b_rc = -1;
     read_pause = group_turn;
     start_turns(group_second_mkdir);
-    rc = OPS->writeback(&mnt, ~(uint64_t)0);
+    rc = OPS->writeback(&mnt, ~(uint64_t)0, bcache_marks());
     finish_turns();
     read_pause = 0;
-    check(rc == 1 && em->lates == 0 && group_b_rc == 0 && group_paused,
+    check(rc == 1 && em->late_blocks.count == 0 && group_b_rc == 0 && group_paused,
           "the writeback makes them beside a new directory, the second inside the first's bitmap "
           "load");
     check(second_wait && streq(second_wait, "ext2 group"), "where it sleeps on the group's lock");

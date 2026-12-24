@@ -9102,7 +9102,8 @@ static void pending_damage_row(void)
             (mnt.flags & VFS_MS_RDONLY) != 0 && streq(last_log, "error: remounting read-only"),
         "a write behind the damaged pointer fails with EIO and makes the mount read-only by name");
     check(mnt.write_error == 0, "and records no write failure");
-    check(OPS->writeback(&mnt, ~(uint64_t)0) == 1, "and the flusher drains the pending write");
+    check(OPS->writeback(&mnt, ~(uint64_t)0, bcache_marks()) == 1,
+          "and the flusher drains the pending write");
     if (h1) {
         OPS->release(&mnt, h1);
     }

@@ -5862,11 +5862,11 @@ void vfs_writeback_all(uint64_t before, uint64_t since)
         if (before != 0 && m->aged != 0 && m->aged <= before) {
             m->aged = 0; /* before the writes, so an age kept meanwhile stays */
             if (m->type->ops->writeback) {
-                (void)m->type->ops->writeback(m, ~(uint64_t)0);
+                (void)m->type->ops->writeback(m, ~(uint64_t)0, bcache_marks());
             }
             (void)bcache_writeback(m->dev, bcache_marks());
         } else if (before != 0 && m->type->ops->writeback &&
-                   m->type->ops->writeback(m, before) > 0) {
+                   m->type->ops->writeback(m, before, since) > 0) {
             (void)bcache_writeback(m->dev, bcache_marks());
         } else {
             (void)bcache_writeback(m->dev, since);
