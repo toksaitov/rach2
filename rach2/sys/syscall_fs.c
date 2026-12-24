@@ -978,19 +978,14 @@ static void big_give(int taken)
 }
 
 /** Report the events `mask` of the description `ofd` to inotify, only when a
- * watch may want one of them (`inotify_desc_wanted`): under inotify's own lock
- * for a file, whose number and directory the description has, and under the big
- * lock, taken unless the caller holds it, for a device, whose node is asked. */
+ * watch may want one of them (`inotify_desc_wanted`), under inotify's own lock:
+ * a file's number and directory the description has, and a device's node is
+ * asked for its own (`vfs_getattr_any`). */
 static void desc_told(struct open_file *ofd, uint32_t mask)
 {
-    int big;
-
-    if (!inotify_desc_wanted(ofd, mask)) {
-        return;
+    if (inotify_desc_wanted(ofd, mask)) {
+        inotify_desc(ofd, mask);
     }
-    big = ofd->vmnt ? 0 : big_take();
-    inotify_desc(ofd, mask);
-    big_give(big);
 }
 
 /**
@@ -7537,7 +7532,7 @@ static int entry_is(const struct vfs_ref *parent, const char *leaf, const char *
         if (vfs_resolve(0, name, VFS_WALK_NOFOLLOW, &found, NULL, 0) != 0) {
             return 0;
         }
-        is = found.mnt == parent->mnt && vfs_getattr(found.mnt, found.node, &st) == 0 &&
+        is = found.mnt == parent->mnt && vfs_getattr_any(found.mnt, found.node, &st) == 0 &&
              st.ino == ino;
         vfs_ref_release(&found);
         return is;
@@ -7545,7 +7540,7 @@ static int entry_is(const struct vfs_ref *parent, const char *leaf, const char *
     if (ops->lookup(parent->mnt, parent->node, leaf, &found.node) != 0) {
         return 0;
     }
-    is = vfs_getattr(parent->mnt, found.node, &st) == 0 && st.ino == ino;
+    is = vfs_getattr_any(parent->mnt, found.node, &st) == 0 && st.ino == ino;
     if (ops->put) {
         ops->put(parent->mnt, found.node);
     }
@@ -7571,7 +7566,7 @@ static int named_parent(const char *name, const struct vfs_mount *mnt, uint64_t 
         return -1;
     }
     if (parent.mnt == mnt && leaf[0] != '\0' && !leaf_is_dot(leaf) &&
-        vfs_getattr(parent.mnt, parent.node, &dir) == 0 && entry_is(&parent, leaf, name, ino)) {
+        vfs_getattr_any(parent.mnt, parent.node, &dir) == 0 && entry_is(&parent, leaf, name, ino)) {
         *dir_ino = dir.ino;
         rc = 0;
     }
@@ -7582,15 +7577,14 @@ static int named_parent(const char *name, const struct vfs_mount *mnt, uint64_t 
 /**
  * Record in `ofd`, for inotify, the directory the file opened is in and its
  * name there: those of the entry the open's walk recorded (`vfs_name_entry`),
- * so that a file opened through a symbolic link reports to the directory it
- * is in, as Linux's dentry has its parent; a directory's from the name cache or
+ * so that a file opened through a symbolic link reports to the directory it is
+ * in, as Linux's dentry has its parent; a directory's from the name cache or
  * its tmpfs (`vfs_dir_entry`), whatever name it was opened by; or for any other
  * description those of the open's `name`, or with NULL those of the path the
- * description has recorded, when they are the file opened (`named_parent`),
- * which walks the path under the big lock. The first two need it only where the
- * type does. The name is stored last, since a descriptor already published may
- * be used by another thread, whose report reads it with no lock (`desc_told`,
- * `attr_told_desc`).
+ * description has recorded, when they are the file opened (`named_parent`). The
+ * big lock is taken only on a type that needs it. The name is stored last,
+ * since a descriptor already published may be used by another thread, whose
+ * report reads it with no lock (`desc_told`, `attr_told_desc`).
  */
 static void open_record_parent(struct open_file *ofd, const char *name)
 {
@@ -7610,7 +7604,7 @@ static void open_record_parent(struct open_file *ofd, const char *name)
                                               : -1;
     if (rc < 0 && !ofd->name) {
         name = name ? name : opened_name(ofd, &page);
-        big = big_take();
+        big = ofd->vmnt && !vfs_attrs_unlocked(mnt) ? big_take() : 0;
         rc = named_parent(name, mnt, ino, leaf, &dir_ino);
         big_give(big);
         path_buf_put(page);
@@ -7935,19 +7929,18 @@ static int32_t open_make_unlocked(struct vfs_ref *ref, struct vfs_name *entry, i
 }
 
 /**
- * Publish the descriptor `fd`, whose description `open_make_unlocked` made
- * with `name` and `flags`. For O_TRUNC the file is cut first, by the stamp of
- * the walk that noted `seen`, NULL for a file the open made, which has nothing
- * to cut (`open_truncate`). What `open_done` does for such an open, the
+ * Publish the descriptor `fd`, whose description `open_make_unlocked` made with
+ * `name` and `flags`. For O_TRUNC the file is cut first, by the stamp of the
+ * walk that noted `seen`, NULL for a file the open made, which has nothing to
+ * cut (`open_truncate`). What `open_done` does for such an open, the
  * description's watch flags, its directory while a watch is on the file's file
  * system (`open_record_parent`) and inotify's reports of the cut and of the
  * open (`desc_told`), is done before the entry is published, as Linux's
  * `vfs_open` reports the open before `fd_install` (fs/open.c): once published,
  * another thread may close the descriptor and open another file in its slot.
- * The big lock is taken only for a directory whose name has left the name
- * cache, while a watch may want it, and for the cut of a disk's file that is
- * mapped. The descriptor, or a negative errno with everything given back,
- * CALL_AGAIN among them with nothing cut.
+ * The big lock is taken only for the cut of a disk's file that is mapped. The
+ * descriptor, or a negative errno with everything given back, CALL_AGAIN among
+ * them with nothing cut.
  */
 static int32_t open_install_unlocked(int fd, const char *name, int flags, struct walk_seen *seen)
 {
@@ -17343,6 +17336,137 @@ long sys_access(isr_params_t *params)
     return access_path(AT_FDCWD, upath, (int)SC_ARG(params, 1), 0);
 }
 
+/** The errno of a watch of the synthetic node `vp`, of which `own` is the kept
+ * owner or NULL: -ENOTDIR for no directory where the caller asks for one with
+ * `dir`, then that of a caller that may not read it, or 0 with its inode's
+ * number in `*ino` and whether it is a directory in `*isdir`. A last link was
+ * followed with `follow`. */
+static int32_t watch_synth(const struct vpath *vp, const struct synth_owner *own, int follow,
+                           int dir, uint64_t *ino, int *isdir)
+{
+    struct kstat s;
+    int32_t rc;
+
+    if (own) {
+        *ino = own->ino;
+        *isdir = 1;
+        return proc_held_dir_permission(vp, own, CRED_R, 0);
+    }
+    rc = synth_stat(vp, &s, follow);
+    if (rc == 0) {
+        *ino = s.st_ino;
+        *isdir = (s.st_mode & S_IFMT) == S_IFDIR;
+        rc = dir && !*isdir ? -ENOTDIR
+                            : cred_access_bits((uint32_t)s.st_uid, (uint32_t)s.st_gid,
+                                               s.st_mode & 0777u, CRED_R, 0);
+    }
+    return rc;
+}
+
+/** Put the file or directory that the descriptor of the /proc/PID/fd/N link
+ * `ref` is open on in place of the link (`proc_fd_file`); a descriptor of
+ * anything else leaves it. */
+static void watch_linked(struct vfs_ref *ref)
+{
+    struct open_file *held;
+    struct vfs_ref obj;
+
+    if (proc_fd_file(vfs_synth_vpath(ref->mnt, ref->node), &obj, &held) == 0) {
+        vfs_walk_unlock(obj.mnt);
+        fd_ofd_unref(held);
+        vfs_ref_release(ref);
+        *ref = obj;
+    }
+}
+
+/**
+ * Add a watch of the file `ref`, which the caller's walk found and gives back
+ * after this, for the events of `mask` to the inotify instance at `fd`: the
+ * watch's descriptor or a negative errno. The path named a directory by its end
+ * with `dir`. The hold on the file keeps its number, so that the last name that
+ * goes meanwhile ends the watch once the hold is given back (`inotify_gone`).
+ * The caller holds the big lock for a node that `synth_attrs_big` names and for
+ * a KRFFS. May sleep.
+ */
+static int32_t watch_found(int fd, struct vfs_ref *ref, int dir, uint32_t mask)
+{
+    const struct vpath *vp = vfs_synth_vpath(ref->mnt, ref->node);
+    int follow = dir || !(mask & IN_DONT_FOLLOW);
+    struct vfs_stat st;
+    uint64_t ino = 0;
+    int isdir = 0;
+    int32_t rc;
+
+    if (vp && vp->kind == VNODE_PROC_FD_LINK && follow) {
+        watch_linked(ref);
+        vp = vfs_synth_vpath(ref->mnt, ref->node);
+    }
+    dir = dir || (mask & IN_ONLYDIR);
+    if (vp) {
+        rc = watch_synth(vp, vfs_proc_dir_owner(ref), follow, dir, &ino, &isdir);
+    } else {
+        rc = vfs_getattr(ref->mnt, ref->node, &st);
+        ino = st.ino;
+        isdir = (st.mode & S_IFMT) == S_IFDIR;
+        rc = rc != 0         ? rc
+             : dir && !isdir ? -ENOTDIR
+             : mnt_is_root(ref->mnt)
+                 ? (int32_t)cred_access_node((krffs_node_t *)ref->node, CRED_R, 0)
+                 : cred_access_attrs(ref, &st, CRED_R, 0);
+    }
+    return rc != 0 ? rc : inotify_watch(fd, ref->mnt, ino, isdir, mask);
+}
+
+/** `sys_inotify_add_watch` of the path `raw`, copied once from the caller
+ * (`user_text`), without the big lock but for a node or a file system that
+ * needs it (`resolve_attrs`): a watch's descriptor, a negative errno, or
+ * CALL_LOCKED with nothing done for a path that the walk does not finish. */
+static int32_t watch_unlocked(int fd, const char *raw, uint32_t mask)
+{
+    struct unlocked_path up;
+    struct vfs_ref ref;
+    int dir = 0, big;
+    int32_t rc = walk_text_begin(AT_FDCWD, raw, &dir, &up);
+
+    if (rc != 0) {
+        return rc;
+    }
+    rc = resolve_attrs(&up, dir || !(mask & IN_DONT_FOLLOW) ? 0 : VFS_WALK_NOFOLLOW, &ref, &big);
+    if (rc != 0) {
+        return rc == VFS_CACHED_MISS ? CALL_LOCKED : rc;
+    }
+    if (big) {
+        rc = watch_found(fd, &ref, dir, mask);
+        vfs_attrs_unlock(ref.mnt);
+    } else {
+        (void)attrs_big(&ref, dir || !(mask & IN_DONT_FOLLOW), &big);
+        rc = watch_found(fd, &ref, dir, mask);
+    }
+    attrs_release(&ref, big);
+    return rc;
+}
+
+/** `watch_unlocked` by a walk that may take the big lock, which the caller
+ * holds. */
+static int32_t watch_locked(int fd, const char *raw, uint32_t mask)
+{
+    struct vfs_ref ref;
+    char *path;
+    int dir;
+    int32_t rc = path_from_text_dir(AT_FDCWD, raw, &path, &dir);
+
+    if (rc != 0) {
+        return rc;
+    }
+    rc = resolve_named(path_name(path), (mask & IN_DONT_FOLLOW) ? VFS_WALK_NOFOLLOW : 0, dir, &ref);
+    path_buf_put(path);
+    if (rc == 0) {
+        rc = watch_found(fd, &ref, dir, mask);
+        vfs_ref_release(&ref);
+    }
+    return rc;
+}
+
 /**
  * inotify_add_watch(2): add a watch of the file at the user's path in
  * argument 1, for the events of the mask in argument 2, to the inotify
@@ -17354,27 +17478,24 @@ long sys_access(isr_params_t *params)
  * open, -EINVAL when it is no inotify instance. The path is resolved
  * through a final link unless IN_DONT_FOLLOW, it must name a directory
  * under IN_ONLYDIR (-ENOTDIR), and the caller must be able to read what it
- * names (-EACCES), as on Linux; `inotify_watch` adds the watch, with its
- * own errors. A /proc/PID/fd/N link that is followed watches the file or
- * directory its descriptor is open on (`proc_fd_file`), as Linux does, so
+ * names (-EACCES), in that order, as on Linux; `inotify_watch` adds the watch,
+ * with its own errors. A /proc/PID/fd/N link that is followed watches the file
+ * or directory its descriptor is open on (`watch_linked`), as Linux does, so
  * that `udevadm settle`'s watch of /run/udev through an O_PATH descriptor
  * hears the queue's removal. A device node of /dev reports its opens and
  * closes, as udev watches a disk's (`open_done_device`); any other node of
  * /dev, /proc or /sys can be watched and reports nothing, since no call that
- * changes one tells inotify.
+ * changes one tells inotify. The call runs without the big lock, which it takes
+ * for what `watch_unlocked` leaves.
  */
 long sys_inotify_add_watch(isr_params_t *params)
 {
     int fd = (int)SC_ARG(params, 0);
     const char __user *upath = (const char __user *)SC_ARG(params, 1);
     uint32_t mask = (uint32_t)SC_ARG(params, 2);
-    const struct vpath *vp;
-    struct vfs_ref ref;
-    uint64_t ino = 0;
-    int isdir = 0;
-    char *path;
-    int dir;
+    char *raw = NULL;
     int32_t rc;
+    int big;
 
     if (((mask & IN_MASK_ADD) && (mask & IN_MASK_CREATE)) || !(mask & IN_ALL_EVENTS)) {
         return -EINVAL;
@@ -17385,64 +17506,17 @@ long sys_inotify_add_watch(isr_params_t *params)
     if (!inotify_is(fd)) {
         return -EINVAL;
     }
-    if (!upath) {
-        return -EFAULT;
-    }
-    rc = path_from_user_dir(AT_FDCWD, upath, &path, &dir);
+    rc = upath ? user_text(upath, &raw) : -EFAULT;
     if (rc != 0) {
         return rc;
     }
-    rc = resolve_named(path_name(path), (mask & IN_DONT_FOLLOW) ? VFS_WALK_NOFOLLOW : 0, dir, &ref);
-    path_buf_put(path);
-    if (rc != 0) {
-        return rc;
+    rc = bkl_held() ? CALL_LOCKED : watch_unlocked(fd, raw, mask);
+    if (rc == CALL_LOCKED) {
+        big = big_take();
+        rc = watch_locked(fd, raw, mask);
+        big_give(big);
     }
-    vp = vfs_synth_vpath(ref.mnt, ref.node);
-    if (vp && vp->kind == VNODE_PROC_FD_LINK && !(mask & IN_DONT_FOLLOW)) {
-        struct vfs_ref obj;
-        struct open_file *held;
-
-        if (proc_fd_file(vp, &obj, &held) == 0) {
-            vfs_walk_unlock(obj.mnt);
-            fd_ofd_unref(held);
-            vfs_ref_release(&ref);
-            ref = obj;
-            vp = NULL;
-        }
-    }
-    if (vp && vfs_proc_dir_owner(&ref)) {
-        const struct synth_owner *own = vfs_proc_dir_owner(&ref);
-        rc = proc_held_dir_permission(vp, own, CRED_R, 0);
-        ino = own->ino;
-        isdir = 1;
-    } else if (vp) {
-        struct kstat s;
-
-        rc = synth_stat(vp, &s, !(mask & IN_DONT_FOLLOW));
-        if (rc == 0) {
-            rc = cred_access_bits((uint32_t)s.st_uid, (uint32_t)s.st_gid, s.st_mode & 0777u, CRED_R,
-                                  0);
-            ino = s.st_ino;
-            isdir = (s.st_mode & S_IFMT) == S_IFDIR;
-        }
-    } else {
-        struct vfs_stat st;
-
-        rc = mnt_is_root(ref.mnt) ? (int32_t)cred_access_node((krffs_node_t *)ref.node, CRED_R, 0)
-                                  : (int32_t)cred_access_ref(&ref, CRED_R, 0);
-        if (rc == 0) {
-            rc = vfs_getattr(ref.mnt, ref.node, &st);
-            ino = st.ino;
-            isdir = (st.mode & S_IFMT) == S_IFDIR;
-        }
-    }
-    if (rc == 0 && (mask & IN_ONLYDIR) && !isdir) {
-        rc = -ENOTDIR;
-    }
-    if (rc == 0) {
-        rc = inotify_watch(fd, ref.mnt, ino, isdir, mask);
-    }
-    vfs_ref_release(&ref);
+    path_buf_put(raw);
     return rc;
 }
 
