@@ -4,7 +4,7 @@
  * others at boot.
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
- * host-deps: tests/host/compat/cred_first.c
+ * host-deps: tests/host/compat/cred_first.c tests/host/compat/mutex_none.c
  * host-cflags: -DRACH2_HOST_CPU
  *
  * proc/smp.c is included whole and runs as processor 0, the caller; three
