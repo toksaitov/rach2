@@ -146,8 +146,8 @@ static void cache_put(struct vfs_mount *mnt, void *node)
     ((struct cnode *)node)->refs--;
 }
 
-/** Give a hold back unless it is the last, which `put` gives under the big
- * lock: 1 when given back. */
+/** Give a hold back unless it is the last, which `put` gives: 1 when given
+ * back. */
 static int cache_put_unless_last(struct vfs_mount *mnt, void *node)
 {
     struct cnode *n = node;

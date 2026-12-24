@@ -44,8 +44,7 @@ int swap_on(const char *path, int flags);
  * policy refuses the area's pages before any is read, as Linux's does, or
  * memory has no room for them, -EINTR on a signal, or -EIO when a page
  * cannot be read; on an error the area stays on and takes pages again, the
- * pages read back staying in memory. Process context; sleeps. Needs no big
- * lock, which it holds only to find the area.
+ * pages read back staying in memory. Process context; sleeps.
  */
 int swap_off(const char *path);
 

@@ -1,9 +1,8 @@
 /*
- * The tmpfs of tmpfs.h, a file system in memory. No operation needs the big
- * lock: each file and directory has a sleeping lock of its own, which the
- * common layer takes for a change (`file_locked`), and spinlocks keep what
- * callers with no such lock in common read and change (`struct tmpfs_node`,
- * `struct tmpfs_mount`).
+ * The tmpfs of tmpfs.h, a file system in memory. Each file and directory has a
+ * sleeping lock of its own, which the common layer takes for a change
+ * (`file_locked`), and spinlocks keep what callers with no such lock in common
+ * read and change (`struct tmpfs_node`, `struct tmpfs_mount`).
  */
 
 #include "tmpfs.h"

@@ -2271,9 +2271,9 @@ static int32_t exec_space(struct exec_state *s, struct uimage_aux *aux, const ui
  * keeps it until `exec_release`. The stack may grow to the soft RLIMIT_STACK,
  * lowered to 8 MiB for an image that runs with ids its caller lacks, and the
  * regions may cover no more than RLIMIT_AS. The caller's image is untouched, so
- * every failure is an error execve returns. The caller need not hold the big
- * lock. The file read last stays open in `s->prog`. 0, -ENOEXEC, -ENOMEM, -EIO,
- * or an error of `exec_interp` or of a mount's read.
+ * every failure is an error execve returns. The file read last stays open in
+ * `s->prog`. 0, -ENOEXEC, -ENOMEM, -EIO, or an error of `exec_interp` or of a
+ * mount's read.
  */
 static int32_t exec_build(struct exec_state *s)
 {
