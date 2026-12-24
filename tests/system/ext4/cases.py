@@ -323,13 +323,14 @@ class Locks(Check):
     the driver, while the journal commits."""
 
     reads = Pipes
+    ways = 18
 
     def void(self):
         marks = self.told("locks")
         commits = [tx.commit for tx in self.run.history.txs]
         few = [way for (begin, (way,)), (end, _) in zip(marks, marks[1:])
                if sum(1 for k in commits if begin <= k < end) < 3]
-        if len(marks) != 15 or few:
+        if len(marks) != self.ways + 1 or few:
             return "the journal made fewer than three commits beside these of %d calls: %s" \
                 % (len(marks) - 1, ", ".join(few))
         return None

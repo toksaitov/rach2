@@ -545,7 +545,7 @@
     },
     {
       "case_id": "host.ext4cut.locks",
-      "behavior": "a file's or directory's lock is wanted inside a transaction, in each of the 14 ways a call enters the driver, beside a process that holds it and one that has the journal commit, on ext3 and on ext4 written by Linux",
+      "behavior": "a file's or directory's lock is wanted inside a transaction, in each of the 14 ways a call enters the driver and for an exchange, an attribute, a last close and a sync, beside a process that holds it and one that has the journal commit, on ext3 and on ext4 written by Linux",
       "units": ["ext3", "ext4", "rach2/sys/fs/jbd2_recover.c", "tests/host/jbd2_recover_hosttest.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext4/forced.c"],
       "domain": "host",
       "architectures": ["x86_64"],
@@ -1177,7 +1177,7 @@
     },
     {
       "case_id": "host.ext4cut.rach2-ext3-locks",
-      "behavior": "a file's or directory's lock is wanted inside a transaction, in each of the 14 ways a call enters the driver, beside a process that holds it and one that has the journal commit, on ext3 written by Rach2",
+      "behavior": "a file's or directory's lock is wanted inside a transaction, in each of the 14 ways a call enters the driver and for an exchange, an attribute, a last close and a sync, beside a process that holds it and one that has the journal commit, on ext3 written by Rach2",
       "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext4/forced.c"],
       "domain": "host",
       "architectures": ["x86_64"],
