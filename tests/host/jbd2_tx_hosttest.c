@@ -1031,7 +1031,7 @@ static struct ext2_tx tx;
 static uint32_t table;
 
 /** The driver's look whether a pointer may name block `b`. */
-int ext2_data_block_ok(const struct ext2_mount *m, uint32_t b)
+int ext2_data_block_ok(const struct ext2_mount *m, ext2_blk_t b)
 {
     (void)m;
     return b != 0 && b != table && b < BLOCKS;
