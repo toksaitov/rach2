@@ -1256,7 +1256,8 @@ static const char *proc_dir_suffix(const struct vfs_mount *mnt, const char *path
 int procfs_dir_name(const struct vfs_mount *mnt, char *path, int cap)
 {
     const char *s = proc_dir_suffix(mnt, path);
-    size_t base = k_strlen(mnt->covered_path), len;
+    const char *place = rcu_dereference(const char, mnt->covered_path);
+    size_t base = k_strlen(place), len;
 
     if (!s) {
         return -ENOENT;
@@ -1266,7 +1267,7 @@ int procfs_dir_name(const struct vfs_mount *mnt, char *path, int cap)
         return -ENAMETOOLONG;
     }
     k_memmove(path + base + (len != 0), s, len + 1);
-    k_memcpy(path, mnt->covered_path, base);
+    k_memcpy(path, place, base);
     if (len) {
         path[base] = '/';
     }
@@ -5955,7 +5956,7 @@ static void mount_view_free(struct mount_view *v)
 {
     if (v) {
         vfs_desc_drop(v->root);
-        ns_put(&v->ns->c);
+        ns_put(v->ns ? &v->ns->c : NULL);
         kfree(v->prefix);
         kfree(v);
     }
@@ -5966,30 +5967,35 @@ static void mount_view_free(struct mount_view *v)
  * sleep. */
 static int mount_view_new(const process_t *p, struct mount_view **out)
 {
-    struct mount_view *v;
+    struct mount_view *v = kzalloc(sizeof(*v));
     struct vfs_ref root;
+    int rc = 0;
 
-    if (!p || proc_dir_of(p, 1, &root) != 0) {
-        return -EINVAL;
-    }
-    v = kzalloc(sizeof(*v));
     if (!v) {
         return -ENOMEM;
     }
-    v->ns = (struct mntns *)ns_of(p, NS_MNT);
-    if (!v->ns) {
+    if (!p || proc_dir_hold(p, 1, &root) != 0) {
         kfree(v);
         return -EINVAL;
     }
-    v->seen = v->ns->changes;
     v->root = root.mnt ? root.mnt : vfs_root_mount();
     vfs_desc_open(v->root);
-    if (root.mnt && root.node != root.mnt->root) {
+    v->ns = (struct mntns *)ns_of(p, NS_MNT);
+    if (!v->ns) {
+        rc = -EINVAL;
+    } else {
+        v->seen = v->ns->changes;
+    }
+    if (rc == 0 && root.mnt && root.node != root.mnt->root) {
         v->prefix = mount_root_path(p);
-        if (!v->prefix) {
-            mount_view_free(v);
-            return -ENOMEM;
-        }
+        rc = v->prefix ? 0 : -ENOMEM;
+    }
+    if (root.mnt) {
+        vfs_desc_close(root.mnt, root.node, NULL);
+    }
+    if (rc != 0) {
+        mount_view_free(v);
+        return rc;
     }
     *out = v;
     return 0;
@@ -6038,8 +6044,7 @@ static const char *mount_point_seen(const struct vfs_mount *m, const struct moun
 }
 
 /* A mount that a table lists: its slot in the mount table, and its number in
- * the order the mounts were made (`seq`), which tells it from a mount that
- * took the slot after it. */
+ * the order the mounts were made (`seq`). */
 struct mount_place {
     int slot;
     uint32_t seq;
@@ -6070,20 +6075,18 @@ static void mount_place_sift(struct mount_place *a, int root, int n)
  * over another's root follows it: `*n` places, from the heap for the caller
  * to free, or NULL when the heap has no room. The table has the mounts of
  * every namespace and is walked once, then the places are put in order by a
- * heap sort. May sleep before the walk. The caller holds the big lock.
+ * heap sort. Under the lock of the tree of mounts (`vfs_tree_lock`), which the
+ * text of a table is made in one hold of, as Linux's is in one of its
+ * `namespace_sem` (`m_start`, fs/namespace.c), so that it is the table of one
+ * moment.
  */
 static struct mount_place *mounts_in_order(const struct mount_view *v, int *n)
 {
-    struct mount_place *a = NULL, last;
-    int room = 0, count = 0, i;
+    struct mount_place *a = kmalloc((uint32_t)vfs_mount_slots() * sizeof(*a)), last;
+    int count = 0, i;
 
-    while (room < vfs_mount_slots()) { /* a mount may grow the table meanwhile */
-        kfree(a);
-        room = vfs_mount_slots();
-        a = kmalloc((uint32_t)room * sizeof(*a));
-        if (!a) {
-            return NULL;
-        }
+    if (!a) {
+        return NULL;
     }
     for (i = 0; i < vfs_mount_slots(); i++) {
         const struct vfs_mount *m = vfs_mount_at(i);
@@ -6104,15 +6107,6 @@ static struct mount_place *mounts_in_order(const struct mount_view *v, int *n)
     }
     *n = count;
     return a;
-}
-
-/** The mount of the place `p` while the view `v` lists it still, or NULL: the
- * text's buffer may sleep as it grows, and the mount go meanwhile. */
-static struct vfs_mount *mount_at_place(const struct mount_place *p, const struct mount_view *v)
-{
-    struct vfs_mount *m = vfs_mount_at(p->slot);
-
-    return procfs_mount_listed(p->slot, m, v->ns) && m->seq == p->seq ? m : NULL;
 }
 
 /** The source of entry `i`, `m`, as /proc/mounts names it; a bind's is that
@@ -6326,7 +6320,7 @@ static void ap_mount_type(struct procfs_text *t, const struct vfs_mount *m)
  * every program that walks this file, then every other mount in the order
  * they were made, each with its source as the caller gave it, its mount
  * point from the process's root, its type and its options. A mount outside
- * that root is left out.
+ * that root is left out. Under the lock of the tree of mounts.
  */
 static int procfs_gen_mounts(struct procfs_text *t, const struct mount_view *v)
 {
@@ -6337,8 +6331,8 @@ static int procfs_gen_mounts(struct procfs_text *t, const struct mount_view *v)
         return -ENOMEM;
     }
     for (k = 0; k < n; k++) {
-        struct vfs_mount *m = mount_at_place(&places[k], v);
-        const char *point = m ? mount_point_seen(m, v) : NULL;
+        struct vfs_mount *m = vfs_mount_at(places[k].slot);
+        const char *point = mount_point_seen(m, v);
 
         if (!point) {
             continue;
@@ -6399,21 +6393,15 @@ static int synth_mount_of(const struct vfs_mount *m, uint64_t dev)
            (m->type == &vfs_sysfs_type && dev == SYSFS_FSID);
 }
 
-/* A descriptor that is on no mount, such as a pipe, is asked for without the
- * big lock, and its device leaves before the walk. The walk needs the lock,
- * under which a record stays in its slot, and passes by a mount that is not
- * active: one being made has no files yet. */
+/* The walk does not sleep, so that a record it finds stays, and passes by a
+ * mount that is not active: one being made has no files yet. */
 uint32_t procfs_synth_mount_id(uint64_t dev, const struct vfs_mount *hint)
 {
     uint32_t id = 0;
-    int big, j;
+    int j;
 
     if (dev != DEVFS_FSID && dev != PROCFS_FSID && dev != SYSFS_FSID && !pts_dev_is(dev)) {
         return 0;
-    }
-    big = !bkl_held();
-    if (big) {
-        bkl_enter();
     }
     if (hint && synth_mount_of(hint, dev)) {
         id = procfs_mount_id(hint);
@@ -6424,9 +6412,6 @@ uint32_t procfs_synth_mount_id(uint64_t dev, const struct vfs_mount *hint)
         if (m && m->state == VFS_ACTIVE && synth_mount_of(m, dev) && vfs_mount_seen(m)) {
             id = (uint32_t)j + 1u;
         }
-    }
-    if (big) {
-        bkl_exit();
     }
     return id;
 }
@@ -6488,7 +6473,8 @@ static void ap_mount_ids(struct procfs_text *t, int i, const struct vfs_mount *m
  * the hidden parent's id, as Linux gives the id of a parent outside the
  * process's view. A bind mount has the device of the mount it shows and the
  * path of its root within that file system, with "//deleted" after it once
- * that directory is removed, as Linux's `seq_dentry` writes it.
+ * that directory is removed, as Linux's `seq_dentry` writes it. Under the lock
+ * of the tree of mounts.
  */
 static int procfs_gen_mountinfo(struct procfs_text *t, const struct mount_view *v)
 {
@@ -6499,8 +6485,8 @@ static int procfs_gen_mountinfo(struct procfs_text *t, const struct mount_view *
         return -ENOMEM;
     }
     for (k = 0; k < n; k++) {
-        struct vfs_mount *m = mount_at_place(&places[k], v);
-        const char *point = m ? mount_point_seen(m, v) : NULL;
+        struct vfs_mount *m = vfs_mount_at(places[k].slot);
+        const char *point = mount_point_seen(m, v);
 
         if (!point) {
             continue;
@@ -6580,8 +6566,10 @@ static void ap_lock_file(struct procfs_text *t, const struct lock_key *key)
     int i;
 
     for (i = 0; key->mnt && i < vfs_mount_slots(); i++) {
-        if (vfs_mount_at(i) == key->mnt) {
-            dev = procfs_mount_dev(i, vfs_mount_at(i));
+        const struct vfs_mount *m = vfs_mount_at(i);
+
+        if (m == key->mnt) {
+            dev = procfs_mount_dev(i, m);
         }
     }
     ap_hex_two(t, (dev >> 8) & 0xFFFu);
@@ -14060,9 +14048,11 @@ static int procfs_render(struct procfs_text *t, const struct vpath *vp, int pid,
 
     procfs_text_init(t);
     if (view) {
+        vfs_tree_lock();
         len = vp->kind == VNODE_PROC_FILE && vp->procfile == SYNTH_PROC_MOUNTINFO
                   ? procfs_gen_mountinfo(t, view)
                   : procfs_gen_mounts(t, view);
+        vfs_tree_unlock();
     } else {
         len = procfs_gen_text(t, vp, pid, key);
     }

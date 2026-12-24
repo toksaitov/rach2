@@ -699,13 +699,15 @@ struct open_file *fs_exe_open(const struct vfs_ref *ref)
  * leaving and the release, and no allocation takes the extent of a file the
  * release frees while its reclaim sleeps in the page cache. The mount
  * locked, or NULL for a file of another type, whose release needs no lock.
- * May sleep, and so is taken with no namespace lock held.
+ * The big lock comes with it, which that root's nodes are counted under. May
+ * sleep, and so is taken with no namespace lock held.
  */
 struct vfs_mount *fs_exe_lock(const struct open_file *ofd)
 {
     if (vfs_mount_base(ofd->vmnt) != vfs_root_mount() || ofd->vmnt->type != &vfs_krffs_type) {
         return NULL;
     }
+    bkl_enter();
     vfs_ns_lock(vfs_root_mount());
     return vfs_root_mount();
 }
@@ -717,7 +719,8 @@ struct vfs_mount *fs_exe_lock(const struct open_file *ofd)
  * lost its name is freed when nothing else holds it, as the release of a
  * file's last descriptor frees one (`fd_release_orphan`, which takes the
  * lock again), at the node the file is at now; then the lock goes, and the
- * description's last reference closes it. May sleep.
+ * description's last reference closes it, before the big lock goes too. May
+ * sleep.
  */
 void fs_exe_close(struct open_file *ofd, struct vfs_mount *locked)
 {
@@ -735,6 +738,9 @@ void fs_exe_close(struct open_file *ofd, struct vfs_mount *locked)
         vfs_ns_unlock(locked);
     }
     fd_ofd_unref(ofd);
+    if (locked) {
+        bkl_exit();
+    }
 }
 
 /** Whether the operations of `entry` work at its description's offset
@@ -2647,12 +2653,13 @@ static int fd_synth_dir_path(fd_entry_t *entry, char *out, uint32_t cap, int *ou
     }
     if (sd->view.pidns_ino && entry->ofd && entry->ofd->synth_mnt) {
         struct vfs_mount *mnt = entry->ofd->synth_mnt;
-        uint32_t prefix = (uint32_t)k_strlen(mnt->covered_path);
+        const char *place = rcu_dereference(const char, mnt->covered_path);
+        uint32_t prefix = (uint32_t)k_strlen(place);
 
         if (prefix + 2 >= cap) {
             return -ENAMETOOLONG;
         }
-        k_memcpy(out, mnt->covered_path, prefix);
+        k_memcpy(out, place, prefix);
         out[prefix] = '/';
         r = procfs_dir_relative(sd, mnt, out + prefix + 1, (int)(cap - prefix - 1));
         if (r < 0) {
@@ -4468,10 +4475,12 @@ void fd_unkeep(struct fd_kept *kept)
     struct vfs_mount *locked;
     struct fd_kept **link;
     uint32_t flags;
+    int big;
 
     if (!kept) {
         return;
     }
+    big = big_take();
     locked = fd_release_lock(&kept->e);
     flags = spin_lock_irqsave(&fd_kept_lock);
     for (link = &fd_kept_list; *link != kept; link = &(*link)->next) {
@@ -4483,6 +4492,7 @@ void fd_unkeep(struct fd_kept *kept)
         vfs_ns_unlock(locked);
     }
     fd_peek_drop(&kept->e);
+    big_give(big);
     kfree(kept);
 }
 
@@ -6668,6 +6678,63 @@ static uint32_t atime_flags(uint32_t flags)
     return flags & VFS_MS_NOATIME ? flags & ~VFS_MS_RELATIME : flags | VFS_MS_RELATIME;
 }
 
+/** `join_path_at` from the working directory for a caller without the big
+ * lock, the page's own of VFS_PATH_MAX bytes: the new length; a negative errno;
+ * or CALL_LOCKED for a path the caller joins under the big lock instead, one
+ * that begins with "..", which a removed directory answers, or from a working
+ * directory outside the process's root or on a type whose holds are counted
+ * under that lock. */
+static int join_cwd_unlocked(char *pathbuf, int len, int *dir)
+{
+    char *cwd = pathbuf[0] == '.' && pathbuf[1] == '.' ? NULL : path_buf_get();
+    int r = CALL_LOCKED;
+
+    if (cwd && path_buf_take_cwd(pathbuf, cwd) == 0 && !cwd_outside(cwd)) {
+        if (dir) {
+            *dir = path_names_dir(pathbuf, len);
+        }
+        r = path_prepend(pathbuf, VFS_PATH_MAX, (uint32_t)len, cwd);
+    }
+    path_buf_put(cwd);
+    if (r < 0) {
+        return r;
+    }
+    len = canonicalize_abs(pathbuf);
+    return (dir && *dir == PATH_END_DOT) ? path_put_dot(pathbuf, len) : len;
+}
+
+/**
+ * `path_from_user_dir` from the working directory for the calls that change
+ * what is mounted where, which run without the big lock: they take it here for
+ * the few paths `join_cwd_unlocked` leaves.
+ */
+static int32_t mount_path(uintptr_t upath, char **out, int *dir)
+{
+    char *buf = path_buf_get();
+    int len, r, big;
+
+    if (!buf) {
+        return -ENOMEM;
+    }
+    len = strncpy_from_user(buf, (const char __user *)upath, VFS_PATH_MAX);
+    if (len <= 0 || buf[0] == '/') {
+        r = len < 0 ? len : join_path_at(buf, VFS_PATH_MAX, AT_FDCWD, len, dir);
+    } else {
+        r = join_cwd_unlocked(buf, len, dir);
+        if (r == CALL_LOCKED) {
+            big = big_take();
+            r = join_path_at(buf, VFS_PATH_MAX, AT_FDCWD, len, dir);
+            big_give(big);
+        }
+    }
+    if (r < 0) {
+        path_buf_put(buf);
+        return r;
+    }
+    *out = buf;
+    return 0;
+}
+
 #define MS_REC 0x00004000u
 
 /* The changes of propagation, which mount(2) takes one at a time and with no
@@ -6798,7 +6865,8 @@ static int32_t mount_text(char *out, uintptr_t from, const char *none)
 /** mount(2) with MS_REMOUNT: the target's path and, without MS_BIND, the
  * data, copied from the caller for `remount_at`. MS_REC is dropped, as
  * Linux's `path_mount` drops it from a remount, which containerd gives with
- * the remount that makes a recursive bind read-only. */
+ * the remount that makes a recursive bind read-only. The remount of a file
+ * system runs under the big lock, as its type's does. */
 static int32_t remount_call(const isr_params_t *params, uint32_t flags)
 {
     char *data = kmalloc(MOUNT_TEXT_MAX);
@@ -6810,13 +6878,16 @@ static int32_t remount_call(const isr_params_t *params, uint32_t flags)
     }
     n = flags & MS_BIND ? 0 : mount_text(data, SC_ARG(params, 4), "");
     if (n == 0) {
-        n = path_from_user(AT_FDCWD, (const char __user *)SC_ARG(params, 1), &tpath);
+        n = mount_path(SC_ARG(params, 1), &tpath, NULL);
     }
     if (n == 0) {
+        int big = flags & MS_BIND ? 0 : big_take();
+
         n = remount_at(
             tpath, atime_flags(flags & ~(uint32_t)(MS_REMOUNT | MS_BIND | MS_REC)),
             (flags & MS_BIND) != 0, data,
             !(flags & (VFS_MS_NOATIME | VFS_MS_NODIRATIME | VFS_MS_RELATIME | MS_STRICTATIME)));
+        big_give(big);
         path_buf_put(tpath);
     }
     kfree(data);
@@ -6835,11 +6906,11 @@ static int32_t place_call(const isr_params_t *params, uint32_t flags)
     if (!SC_ARG(params, 0)) {
         return -EINVAL;
     }
-    rc = path_from_user(AT_FDCWD, (const char __user *)SC_ARG(params, 1), &tpath);
+    rc = mount_path(SC_ARG(params, 1), &tpath, NULL);
     if (rc != 0) {
         return rc;
     }
-    rc = path_from_user(AT_FDCWD, (const char __user *)SC_ARG(params, 0), &spath);
+    rc = mount_path(SC_ARG(params, 0), &spath, NULL);
     if (rc == 0) {
         from.path = spath;
         to.path = tpath;
@@ -6869,13 +6940,13 @@ static int32_t propagation_call(const isr_params_t *params, uint32_t flags)
     if ((type & ~MS_PROPAGATION) || (type & (type - 1u))) {
         return -EINVAL;
     }
-    rc = path_from_user(AT_FDCWD, (const char __user *)SC_ARG(params, 1), &tpath);
+    rc = mount_path(SC_ARG(params, 1), &tpath, NULL);
     if (rc != 0) {
         return rc;
     }
     rc = vfs_resolve_fd(tpath, VFS_WALK_MOUNT, &ref, NULL, &kept);
     if (rc >= 0) {
-        rc = ref.node != ref.mnt->root || !vfs_mount_seen(ref.mnt)
+        rc = ref.node != ref.mnt->root
                  ? -EINVAL
                  : vfs_mount_propagation(ref.mnt, type, (flags & MS_REC) != 0);
         vfs_ref_release(&ref);
@@ -6902,7 +6973,7 @@ static int32_t mount_call(const isr_params_t *params, uint32_t flags)
     n = n != 0 ? n : mount_text(type, SC_ARG(params, 2), "");
     n = n != 0 ? n : mount_text(data, SC_ARG(params, 4), "");
     if (n == 0) {
-        n = path_from_user(AT_FDCWD, (const char __user *)SC_ARG(params, 1), &tpath);
+        n = mount_path(SC_ARG(params, 1), &tpath, NULL);
     }
     if (n == 0) {
         n = !SC_ARG(params, 2)        ? -EINVAL
@@ -6933,6 +7004,9 @@ static int32_t mount_call(const isr_params_t *params, uint32_t flags)
  * (`remount_call`); MS_BIND, for which the type and the data are not read
  * (`place_call`); a change of propagation (`propagation_call`); MS_MOVE; and
  * a new mount (`mount_call`).
+ *
+ * The call runs without the big lock, under the lock of the tree of mounts
+ * (`vfs_tree_lock`); a type that needs the big lock has it for its part.
  */
 long sys_mount(isr_params_t *params)
 {
@@ -7007,7 +7081,8 @@ static int32_t path_strip(char *path, const char *root)
  * not a mount point, -EINVAL. The last "." put back comes off the target
  * first: a walk that meets a removed device answers -EIO, which
  * `vfs_do_umount` recovers from by the recorded target, and a recorded
- * target has none.
+ * target has none. The call runs without the big lock, but for the writes of a
+ * volume.
  */
 long sys_umount2(isr_params_t *params)
 {
@@ -7028,7 +7103,7 @@ long sys_umount2(isr_params_t *params)
     if (!SC_ARG(params, 0)) {
         return -EFAULT;
     }
-    n = path_from_user_dir(AT_FDCWD, (const char __user *)SC_ARG(params, 0), &tpath, &end);
+    n = mount_path(SC_ARG(params, 0), &tpath, &end);
     if (n != 0) {
         return n;
     }
@@ -7054,7 +7129,6 @@ static void pivot_one(struct fs_struct *fs, const struct vfs_ref *nref, const ch
                       char *buf)
 {
     const char *cwd = fs_cwd(fs);
-    const char *newroot = nref->mnt->covered_path;
     uint32_t ol = oldroot[1] == '\0' ? 0u : (uint32_t)k_strlen(oldroot);
     uint32_t cl = (uint32_t)k_strlen(cwd);
     int home = cwd[0] == '/' && cwd[1] == '\0';
@@ -7067,7 +7141,7 @@ static void pivot_one(struct fs_struct *fs, const struct vfs_ref *nref, const ch
     } else {
         home = 1;
     }
-    if (!home && path_strip(buf, newroot) != 0) {
+    if (!home && path_strip(buf, rcu_dereference(const char, nref->mnt->covered_path)) != 0) {
         cl = (uint32_t)k_strlen(buf);
         home = cl + 2 > VFS_PATH_MAX;
         if (!home) {
@@ -7087,12 +7161,10 @@ static void pivot_one(struct fs_struct *fs, const struct vfs_ref *nref, const ch
 }
 
 /** The directories of the first process of the mount namespace `ns` whose root
- * is still the old root, the root of `omnt` at `onode`, NULL for the
- * machine's, held (`proc_fs_hold`); or NULL when none is. The search starts
- * again after each move, since a move may sleep and the list change
- * meanwhile. */
-static struct fs_struct *pivot_next(const struct mntns *ns, const struct vfs_mount *omnt,
-                                    const void *onode)
+ * is still the old root (`vfs_pivot_at`), held (`proc_fs_hold`); or NULL when
+ * none is. The search starts again after each move, since a move may sleep and
+ * the list change meanwhile. */
+static struct fs_struct *pivot_next(const struct mntns *ns, const struct pivot_old *old)
 {
     uint32_t flags = tasklist_read_lock();
     struct fs_struct *fs = NULL;
@@ -7102,7 +7174,7 @@ static struct fs_struct *pivot_next(const struct mntns *ns, const struct vfs_mou
     proc_for_each(q)
     {
         if (q->state != PROC_UNUSED && q->state != PROC_ZOMBIE && proc_in_mntns(q, ns) &&
-            proc_dir_of(q, 1, &at) == 0 && at.mnt == omnt && at.node == onode &&
+            proc_dir_of(q, 1, &at) == 0 && vfs_pivot_at(old, &at) &&
             (fs = proc_fs_hold(q)) != NULL) {
             break;
         }
@@ -7111,15 +7183,30 @@ static struct fs_struct *pivot_next(const struct mntns *ns, const struct vfs_mou
     return fs;
 }
 
+/** Move to `nref` the root in `fs` (`pivot_one`), under the big lock when
+ * another thread may read its directories, which it does under that lock: when
+ * `fs` is another process's or has more holders than the caller and this. */
+static void pivot_move(struct fs_struct *fs, const struct vfs_ref *nref, const char *oldroot,
+                       char *buf)
+{
+    int big = !bkl_held() && (fs != current_proc->fs || fs_users(fs) > 1);
+
+    if (big) {
+        bkl_enter();
+    }
+    pivot_one(fs, nref, oldroot, buf);
+    if (big) {
+        bkl_exit();
+    }
+}
+
 /**
  * pivot_root(2) takes new_root and put_old: the root of a mount becomes the
  * caller's root, and the old root is shown at put_old, a directory at or
  * below new_root (`vfs_pivot_mounts`). Every process of the caller's mount
  * namespace whose root was the old root has the new one after, the caller
  * among them, and its working directory keeps its place (`pivot_one`),
- * inside the one change of what paths name that the mounts' part began,
- * which is checked against a stamp taken before the old root was read and
- * runs again from there when anything changed meanwhile. The
+ * inside the one change of what paths name that the mounts' part began. The
  * caller needs privilege over its mount namespace (`mount_privileged`), or
  * the call is -EPERM.
  *
@@ -7132,13 +7219,9 @@ static struct fs_struct *pivot_next(const struct mntns *ns, const struct vfs_mou
 long sys_pivot_root(isr_params_t *params)
 {
     const struct mntns *ns;
-    struct vfs_mount *omnt;
-    void *onode;
     struct vfs_ref nref;
-    struct vfs_stamp since;
-    uint64_t seq;
     struct pivot_old old;
-    char *npath, *opath, *oldroot, *buf;
+    char *npath, *opath, *buf;
     struct fs_struct *fs;
     int32_t rc;
 
@@ -7152,46 +7235,28 @@ long sys_pivot_root(isr_params_t *params)
         return -EFAULT;
     }
     ns = proc_mntns(current_proc);
-    rc = path_from_user(AT_FDCWD, (const char __user *)SC_ARG(params, 0), &npath);
+    rc = mount_path(SC_ARG(params, 0), &npath, NULL);
     if (rc != 0) {
         return rc;
     }
-    rc = path_from_user(AT_FDCWD, (const char __user *)SC_ARG(params, 1), &opath);
+    rc = mount_path(SC_ARG(params, 1), &opath, NULL);
     if (rc != 0) {
         path_buf_put(npath);
         return rc;
     }
-    nref.mnt = NULL;
-    nref.node = NULL;
-    old.mnt = NULL;
-    old.node = NULL;
-    oldroot = path_buf_get();
+    old.path = path_buf_get();
     buf = path_buf_get();
-    rc = oldroot && buf ? 1 : -ENOMEM;
-    while (rc == 1) {
-        vfs_seq_wait(&seq);
-        vfs_stamp_init(&since, seq, 1);
-        omnt = current_proc->fs->root_mnt;
-        onode = current_proc->fs->root_node;
-        vfs_rename_settle(omnt ? omnt : vfs_root_mount());
-        rc = omnt ? vfs_node_path(omnt, onode, oldroot, VFS_PATH_MAX) : 0;
-        if (rc == 0 && !omnt) {
-            k_strncpy(oldroot, "/", VFS_PATH_MAX);
-        }
-        if (rc == 0) {
-            rc = vfs_pivot_mounts(npath, opath, &since, &nref, &old);
-        }
-    }
-    while (rc == 0 && (fs = pivot_next(ns, old.mnt, old.node)) != NULL) {
-        pivot_one(fs, &nref, oldroot, buf);
-        proc_fs_unhold(fs);
-    }
+    rc = old.path && buf ? vfs_pivot_mounts(npath, opath, &nref, &old) : -ENOMEM;
     if (rc == 0) {
-        vfs_pivot_done();
+        while ((fs = pivot_next(ns, &old)) != NULL) {
+            pivot_move(fs, &nref, old.path, buf);
+            proc_fs_unhold(fs);
+        }
         vfs_ref_release(&nref);
+        vfs_pivot_done(&old);
     }
     path_buf_put(buf);
-    path_buf_put(oldroot);
+    path_buf_put(old.path);
     path_buf_put(opath);
     path_buf_put(npath);
     return rc;
@@ -15770,8 +15835,9 @@ static void statx_from_kstat(struct linux_statx *sx, const struct kstat *st)
 }
 
 /** Whether the file of the attributes `st` is the root of the mount it is
- * on, by its inode number, which no other node of the mount has. The caller
- * holds the big lock since the attributes were read. */
+ * on, by its inode number, which no other node of the mount has. The mount is
+ * the one of its number now: no more than a flag is wrong when it was unmounted
+ * since the attributes were read and another has the number. */
 static int stat_mount_root(const struct kstat *st)
 {
     struct vfs_mount *m;
@@ -16226,11 +16292,12 @@ long sys_open_by_handle_at(isr_params_t *params)
         return -EPERM;
     }
     m = kst.st_mnt_id ? vfs_mount_at((int)kst.st_mnt_id - 1) : NULL;
-    if (m && m->state != VFS_ACTIVE) {
+    if (m && vfs_enter(m) != 0) {
         m = NULL;
     }
     if (m) {
         vfs_mount_get(m);
+        vfs_leave(m);
     }
     rc = handle_read(uh, m, &want);
     if (rc == 0 && open_is_tmpfile(flags)) {

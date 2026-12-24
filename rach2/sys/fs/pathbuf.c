@@ -171,6 +171,24 @@ int path_buf_set_cwd(char *buf)
     return task;
 }
 
+int path_buf_take_cwd(char *buf, char *cwd)
+{
+    struct vfs_ref at;
+    int i;
+
+    if (vfs_cwd_take(cwd, &at) != 0) {
+        return -1;
+    }
+    path_buf_set_dir(buf, at.mnt, at.node, cwd);
+    vfs_cached_release(&at);
+    for (i = 0; i < PATH_BUFS; i++) {
+        if (current_proc->path_bufs[i] == buf) {
+            current_proc->path_cwd |= 1u << i;
+        }
+    }
+    return 0;
+}
+
 /** The slot of the caller's path page that `path` is, when the page keeps
  * the working directory as its start (`path_buf_set_cwd`); -1 otherwise. */
 static int cwd_page(const process_t *p, const char *path)

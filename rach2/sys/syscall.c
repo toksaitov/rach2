@@ -3570,11 +3570,15 @@ const char *uts_domainname(void)
 /** Set `field`, 65 bytes, to the `len` bytes of `name`, at most 64. */
 static void uts_set(char *field, const char *name, uint32_t len)
 {
+    uint32_t flags;
+
     if (len > 64) {
         len = 64;
     }
+    flags = spin_lock_irqsave(&uts_lock);
     k_memcpy(field, name, len);
     field[len] = '\0';
+    spin_unlock_irqrestore(&uts_lock, flags);
 }
 
 void uts_set_hostname(const char *name, uint32_t len)
