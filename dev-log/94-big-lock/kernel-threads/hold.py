@@ -4,10 +4,11 @@
 # number B >> 8 of spot A by the process C, or by anyone for 0; 3 says of slot
 # A 1 while it holds, 2 once let go, 3 once its 4e9 cycles ran out; 4 lets slot
 # A go; 5 counts what went wrong; 6 runs the helper A of the kernel; 7 counts
-# the records freed in this phase, and 8 those freed while slot A held. A spot marked `rest` passes quiescent states
-# of RCU while it holds, as a thread that slept there would. A record freed is
-# noted, and a holder that would go on to use it counts one wrong and turns
-# back. Test only.
+# the records freed in this phase, 8 those freed while slot A held, and 9 says
+# whether a slot holds on processor A. A spot marked `rest` passes quiescent
+# states of RCU while it holds, as a thread that slept there would. A record
+# freed is noted, and a holder that would go on to use it counts one wrong and
+# turns back. Test only.
 #
 # The bits: 1 the live reference to a memory record's group, 2 the lock of the
 # groups' pressure, 4 and 8 the read sections in which the flusher enters a
@@ -48,7 +49,7 @@ def end(f, c):
 
 s = open(t + 'proc/process.h').read()
 i = s.rindex('#endif')
-open(t + 'proc/process.h', 'w').write(s[:i] + '''extern volatile unsigned int race_off, race_saw;
+open(t + 'proc/process.h', 'w').write(s[:i] + '''extern volatile unsigned int race_off, race_saw, race_phase;
 void race_spot(int spot);
 int race_armed(int spot);
 void race_rest(int spot);
@@ -62,9 +63,9 @@ end('proc/process.c', '''
 #define RACE_SLOTS 4
 #define RACE_FREED 64
 
-volatile unsigned int race_off, race_saw;
+volatile unsigned int race_off, race_saw, race_phase;
 static struct {
-    volatile int at, pid, nth, state, go, freed;
+    volatile int at, pid, nth, state, go, freed, cpu;
 } race_slot[RACE_SLOTS];
 static const void *volatile race_gone[RACE_FREED];
 static volatile unsigned int race_goes;
@@ -96,6 +97,7 @@ static void race_hold(int spot, int rest)
         }
         race_slot[i].at = 0;
         race_slot[i].freed = -(int)race_goes;
+        race_slot[i].cpu = (int)arch_cpu_id();
         race_slot[i].state = 1;
         for (t0 = race_tsc(); !race_slot[i].go && race_tsc() - t0 < 4000000000u;) {
             __asm__ volatile("pause");
@@ -155,12 +157,14 @@ long race_ctl(long cmd, long a, long b, long c)
         for (i = 0; i < RACE_SLOTS; i++) {
             race_slot[i].at = 0;
             race_slot[i].go = 1;
+            race_slot[i].state = 0;
         }
         for (i = 0; i < RACE_FREED; i++) {
             race_gone[i] = NULL;
         }
         race_goes = 0;
         race_saw = 0;
+        race_phase++;
         race_off = (unsigned int)a;
         return 0;
     case 2:
@@ -198,6 +202,10 @@ long race_ctl(long cmd, long a, long b, long c)
         return race_goes;
     case 8:
         return race_slot[a & 3].freed;
+    case 9:
+        for (i = 0; i < RACE_SLOTS && (race_slot[i].state != 1 || race_slot[i].cpu != a); i++) {
+        }
+        return i < RACE_SLOTS;
     default:
         return -1;
     }
@@ -283,19 +291,25 @@ within('fs/vfs.c', '\nstatic int writeback_enter(int i', [
     if (*m && ((*m)->state'''),
     ('    rcu_read_unlock();\n', '    if (!off) {\n        rcu_read_unlock();\n    }\n')])
 within('fs/vfs.c', '\nstatic void mount_memory_free(struct rcu_head *head)\n', [('    mount_record_free(', '    race_free(head);\n    mount_record_free(')])
-within('mm/filemap.c', '\nvoid filemap_sync_all(void)\n', [
+joined = 'static int dshare_write_all(int wait)' in open(t + 'mm/filemap.c').read()
+enter = 'refused = ds && vfs_enter_sync(ds->mnt, &end) != 0;' if joined else 'entered = ds && vfs_enter(ds->mnt) == 0;'
+within('mm/filemap.c', '\nstatic int dshare_write_all(int wait)\n' if joined else '\nvoid filemap_sync_all(void)\n', [
     ('        rcu_read_lock();\n', '        off = race_off & 8u;\n        if (!off) {\n            rcu_read_lock();\n        }\n'),
-    ('    int entered;\n', '    int entered, off;\n'),
-    ('        entered = ds && vfs_enter(ds->mnt) == 0;\n        rcu_read_unlock();\n', '''        if (ds && off) {
+    ('        int refused;\n', '        int refused, off;\n') if joined else ('    int entered;\n', '    int entered, off;\n'),
+    ('        ' + enter + '\n        rcu_read_unlock();\n', '''        if (ds && off) {
             race_rest(6);
         } else if (ds) {
             race_spot(6);
         }
-        entered = ds && !(off && race_used(ds->mnt)) && vfs_enter(ds->mnt) == 0;
+        if (ds && off && race_used(ds->mnt)) {
+            %s;
+        } else {
+            %s
+        }
         if (!off) {
             rcu_read_unlock();
         }
-''')])
+''' % ('end.mnt = NULL, refused = 1' if joined else 'entered = 0', enter))])
 
 # 7: watchdogd, between its look whether a program has the watchdog and its feed
 s = open(t + 'arch/x86/itco.c').read()
@@ -475,7 +489,10 @@ within('mm/swap.c', '\nstatic void progress_made(void)\n', [('    uint32_t flags
     flags = spin_lock_irqsave(&swap_lock);
     race_spot(15);
 ''')])
-within('mm/pressure.c', '\nstatic void kswapd_main(void)\n', [('            (void)arch_atomic_cmpxchg(&kswapd_failures, failures, failures + 1u);\n', '''            race_spot(16);
+within('mm/pressure.c', '\nstatic void kswapd_main(void)\n', [('            (void)arch_atomic_cmpxchg(&kswapd_failures, failures, failures + 1u);\n', '''            if (failures == 0 && race_armed(16)) { /* as after a turn before that failed */
+                kswapd_failures = failures = 1u;
+            }
+            race_spot(16);
             if (race_off & 8192u) {
                 race_saw += kswapd_failures != failures;
                 kswapd_failures = failures + 1u;
@@ -508,14 +525,17 @@ for start, what, use, undo in (
         race_buffer(%s, %s);
     }
 ''' % (lock, what, seen, lock, use, what, seen) + undo)])
-within('drm/drm_gem.c', '\nvoid drm_gem_object_put(struct drm_gem_object *obj)\n', [('    dev = obj->dev;\n', '    dev = obj->dev;\n    if (obj == race_watched) {\n        race_free(obj);\n    }\n')])
-# Only the buffer of the hold counts as freed, since other rows close cards too.
+within('drm/drm_gem.c', '\nvoid drm_gem_object_put(struct drm_gem_object *obj)\n', [('    dev = obj->dev;\n', '    dev = obj->dev;\n    if (obj == race_watched && race_phase == race_watched_in) {\n        race_free(obj);\n    }\n')])
+# Only the buffer of the hold counts as freed, and only in that phase, since
+# other rows close cards too and a later buffer may get its address.
 after('drm/drm_gem.c', '#include "drm.h"\n', '''
 static const void *volatile race_watched;
+static volatile unsigned int race_watched_in;
 
 static void race_buffer(int spot, const void *obj)
 {
     if (race_armed(spot)) {
+        race_watched_in = race_phase;
         race_watched = obj;
     }
     race_spot(spot);

@@ -180,12 +180,14 @@ static void verdict(const char *what, int off, int met, int early, int bad, cons
     rows++;
 }
 
+/* A process that does `run`, on a processor of the first two where nothing
+ * holds, and then sets its mark. */
 static pid_t child(void (*run)(void))
 {
     pid_t p = fork();
 
     if (p == 0) {
-        run_on(0, 0, 1);
+        run_on(0, ctl(9, 0, 0, 0) == 1, ctl(9, 1, 0, 0) != 1);
         run();
         shared[1] = 1;
         _exit(0);
@@ -741,6 +743,7 @@ static void line(int off)
     int met, early;
     pid_t a, b;
 
+    run_on(0, 3 - again % 2, 3 - again % 2); /* the line's processor is not known */
     begin(off);
     arm(0, 14, 1, 0);
     a = fork();
@@ -762,6 +765,7 @@ static void line(int off)
     if (put("/sys/bus/pci/drivers/virtio-pci/bind", IDLE_DISK) != 0) {
         printf("races: bind: %s\n", strerror(errno));
     }
+    run_on(0, 3, 3);
 }
 
 /* ---- the counts of the swap's writer and of kswapd ---- */
@@ -828,7 +832,7 @@ static void failures(int off)
     pid_t p;
 
     begin(off);
-    arm(0, 16, 2, thread("kswapd0", 2));
+    arm(0, 16, 1, thread("kswapd0", 2));
     p = child(creep);
     met = holds(0, 9000);
     kill(p, SIGKILL);
