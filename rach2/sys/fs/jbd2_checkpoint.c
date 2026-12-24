@@ -137,8 +137,8 @@ static int tx_place(struct jbd2 *j, const struct jbd2_tx *tx)
         batch_sort(blk, n);
         for (i = 0; i < n && rc == 0; i++) {
             rc = i > 0 && blk[i] == blk[i - 1] ? 0 : buffer_place(j, tx, blk[i]);
+            rc = rc ? rc : j->error;
         }
-        rc = rc ? rc : j->error;
         sched_service_point();
     }
     return rc;

@@ -358,10 +358,12 @@ int jbd2_turn_here(struct jbd2 *j);
 
 /**
  * Abort the journal with the negative errno `error`: no handle opens, no byte
- * changes, nothing reaches the journal or a place in the volume any more, and
- * everybody who waits wakes with it. The first error stays. Waits for nothing,
- * so it may be called with a handle open and under the cache's locks; the
- * journal's thread writes the error into the journal's superblock.
+ * changes, no transaction commits, and everybody who waits wakes with it. The
+ * first error stays. Waits for nothing, so it may be called with a handle open
+ * and under the cache's locks. The journal's thread then ends the cache's
+ * writes to the volume (`bcache_halt_writes`), of which until then only those
+ * of committed blocks could still go, and writes the error into the journal's
+ * superblock.
  */
 void jbd2_abort(struct jbd2 *j, int error);
 
