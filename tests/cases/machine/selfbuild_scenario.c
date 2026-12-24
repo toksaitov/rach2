@@ -179,10 +179,11 @@ static const char space[] =
 static const char sync_line[] = "sync && echo SYNC_\"\"OK; echo SYNC_\"\"END\r";
 
 /* The userland case's copies and builds. init.c and bootctl.c include the
- * kernel's bootline.h by its path beside utils. */
+ * kernel's bootline.h and fs/extsuper.h by their paths beside utils. */
 static const char copy_user[] =
-    "rm -rf /home/test/kbuild; mkdir -p /home/test/kbuild/rach2/sys && cd /home/test/kbuild && "
-    "cp /src/rach2/sys/bootline.h rach2/sys/ && cp -r /src/utils . && cp -r /src/ish . && "
+    "rm -rf /home/test/kbuild; mkdir -p /home/test/kbuild/rach2/sys/fs && cd /home/test/kbuild && "
+    "cp /src/rach2/sys/bootline.h rach2/sys/ && cp /src/rach2/sys/fs/extsuper.h rach2/sys/fs/ && "
+    "cp -r /src/utils . && cp -r /src/ish . && "
     "echo COPY_\"\"OK; echo COPY_\"\"END\r";
 static const char build_utils[] =
     "cd /home/test/kbuild/utils && make -f guest.mk > /tmp/ub.out 2>&1; echo BUILD_\"\"RC=$?; "

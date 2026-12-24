@@ -1,4 +1,4 @@
-.Dd December 17, 2026
+.Dd December 25, 2026
 .Dt INIT 8
 .Os
 .Sh NAME
@@ -225,12 +225,12 @@ for each disk
 from 0 to 7 and partition
 .Ar M
 from 1 to 15,
-whose superblock has the ext2 magic.
+that has an ext2, ext3 or ext4 volume.
 With
 .Ql rach2.fsck= Ns Ar UUID Ns Op , Ns Ar UUID ...
 it runs
 .Ql e2fsck -p
-on each of those partitions whose ext2 volume has one of the UUIDs, and
+on each of those partitions whose volume has one of the UUIDs, and
 then restarts the machine once each volume was found and checked to a
 status below 4, so that the next boot takes the saved default; otherwise
 it stays up.
@@ -244,7 +244,7 @@ on
 .Pa /tmp/data
 and runs
 .Ql e2fsck -p
-on the ext2 file system in the file
+on the file system in the file
 .Ar PATH ,
 a root image.
 With
@@ -328,7 +328,7 @@ The first field is a node such as
 .Ql LABEL=
 or
 .Ql UUID=
-of an ext2 volume, or
+of an ext2, ext3 or ext4 volume, or
 .Ql PARTLABEL=
 or
 .Ql PARTUUID=
@@ -339,9 +339,14 @@ lists them; a space in a field is written
 The flags of
 .Xr mount 8
 come from the options, and the options it does not know go to the file
-system; the type
-.Ql auto
-is ext2 when the partition has an ext2 volume.
+system.
+A type that is
+.Ql auto ,
+or a list of these three such as
+.Ql ext4,ext3,ext2 ,
+is the one the volume's superblock names: ext4 when the volume has a feature
+that ext3 lacks, ext3 when it has a journal, and ext2 otherwise.
+The mount is tried once.
 An entry whose directory is already a mount point is passed over, as on a
 trial boot, whose kernel mounts the data partition at
 .Pa /data
@@ -548,16 +553,25 @@ The same builds, on a boot whose line has
 .Ql rach2.slot=fallback
 or
 .Ql rach2.slot=trialroot ,
-then look for each ext2 volume of a partition
+then look for each ext2, ext3 and ext4 volume of a partition
 .Pa /dev/disk Ns Ar N Ns Pa p Ns Ar M
 that
 .Pa /proc/mounts
 lists as
 .Ql ro
-and whose superblock has its valid bit clear or its error bit set: a
-volume the kernel left read-only because its check at the mount stopped
-at a fault or at its own limit, which frees nothing on it until e2fsck
-runs.
+and whose superblock has its valid bit clear, its error bit set or its
+journal not replayed: a volume the kernel left read-only because its check at
+the mount stopped at a fault or at its own limit, which frees nothing on it
+until e2fsck runs, or a root whose journal did not replay, which the kernel
+mounts with
+.Ql noload .
+Any other volume whose journal does not replay is refused and stands in no
+mount table, so a volume of
+.Pa /etc/fstab
+that failed to mount and whose superblock says the same is taken with them.
+A volume that fstab mounts with
+.Ql noload
+is left alone, and so is one of a type that this kernel does not mount.
 That kernel takes no raw write of a partition, so e2fsck runs in the
 recovery system, as a Linux distribution checks a volume that is not clean
 at boot before it mounts it writable.
@@ -571,7 +585,8 @@ the boot after it takes the saved default and mounts the repaired volume
 writable.
 .Xr bootctl 8
 does not arm the check again within an hour of the last arming, so a fault
-the check does not mend leaves the volume read-only and the boot goes on;
+the check does not mend leaves the volume read-only, or not mounted, and the
+boot goes on;
 so does a failure of
 .Nm bootctl ,
 which is reported.
@@ -884,13 +899,15 @@ init: e2fsck: UUIDS: not every volume mended; restarting all the same
 init: e2fsck: bootctl checked failed (status 0xN)
 .Ed
 .Pp
-A volume the kernel left read-only for e2fsck, and the restart into
-recovery's check, are reported as:
+A volume the kernel left read-only for e2fsck or refused, and the restart
+into recovery's check, are reported as:
 .Bd -literal -offset indent
 init: fsck: /dev/diskNpM on POINT: read-only and not clean (UUID UUID)
 init: fsck: /dev/diskNpM on POINT: read-only and with errors (UUID UUID)
+init: fsck: /dev/diskNpM on POINT: read-only and with its journal not replayed (UUID UUID)
+init: fsck: /dev/diskNpM for POINT: refused and with its journal not replayed (UUID UUID)
 init: fsck: restarting into recovery's e2fsck -p
-init: fsck: bootctl fsck failed (status 0xN); the volume stays read-only
+init: fsck: bootctl fsck failed (status 0xN); the volume stays as it is
 .Ed
 .Pp
 The restart after
@@ -904,8 +921,9 @@ a volume it does not find and a mount that fails are reported as:
 .Bd -literal -offset indent
 init: fstab: POINT: SPEC is /dev/diskNpM, mounted
 init: fstab: POINT: SPEC: no such volume
-init: fstab: POINT: SOURCE: type auto, and no ext2 volume
+init: fstab: POINT: SOURCE: type TYPE, and no ext2, ext3 or ext4 volume
 init: fstab: POINT: SOURCE not mounted: ERROR
+init: fstab: POINT: SOURCE not mounted: ext4, which this kernel does not mount: FEATURES
 .Ed
 .Pp
 On a boot with

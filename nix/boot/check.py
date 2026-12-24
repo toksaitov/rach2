@@ -22,7 +22,7 @@ of a wait to the machine or to a runner with bounds of its own, as
 
 Needs `make ARCH=x86_64 rach2 nix-init busybox utils
 build/x86_64/images/installer-test.disk`, and on the host qemu-system-x86_64,
-mke2fs, debugfs, e2fsck and sfdisk. QEMU's accelerator is the one
+mke2fs, tune2fs, debugfs, e2fsck and sfdisk. QEMU's accelerator is the one
 RACH2_QEMU_ACCEL names, or else KVM when /dev/kvm is there and TCG when not.
 """
 
@@ -169,12 +169,14 @@ class Machine:
         self.data_at = start
         # The GNU root, which is the fallback of an installed machine, has
         # e2fsck, and the small metal root that stands in for it here not.
-        root = re.search(r"(?m)^\S+disk3 : start= *(\d+)", run("sfdisk", "-d", self.disk))
-        run("debugfs", "-w", "-R", "write %s /sbin/e2fsck" % E2FSCK,
-            "%s?offset=%d" % (self.disk, int(root.group(1)) * 512))
-        run("debugfs", "-w", "-R", "sif /sbin/e2fsck mode 0100755",
-            "%s?offset=%d" % (self.disk, int(root.group(1)) * 512))
+        run("debugfs", "-w", "-R", "write %s /sbin/e2fsck" % E2FSCK, self.root())
+        run("debugfs", "-w", "-R", "sif /sbin/e2fsck mode 0100755", self.root())
         self.put_data(part)
+
+    def root(self):
+        """The metal root on the disk, as e2fsprogs' programs take it."""
+        start = re.search(r"(?m)^\S+disk3 : start= *(\d+)", run("sfdisk", "-d", self.disk))
+        return "%s?offset=%d" % (self.disk, int(start.group(1)) * 512)
 
     def wiring(self):
         """QEMU's options for the machine's disk and what else it has."""
@@ -815,6 +817,41 @@ def case_fsck_again(m):
     m.expect("it is not armed again within 3600 seconds", never="restarting into recovery's")
     m.login()
     m.off()
+
+
+def case_refused(m):
+    """A volume whose journal the kernel does not replay is refused, goes to
+    recovery's check once and is mounted by the start after it."""
+    part = m.get_data()
+    run("tune2fs", "-O", "has_journal", part)
+    block, script = os.path.join(m.work, "block"), os.path.join(m.work, "script")
+    with open(block, "wb") as f:
+        f.write(b"J" * 4096)
+    # A transaction for a free block, then a machine's fstab of the time
+    # before ext3, whose word `ext2` names a type that has no journal.
+    with open(script, "w", encoding="ascii") as f:
+        f.write("jo\njw -b 40000 %s\njc\n" % block)
+    run("debugfs", "-w", "-f", script, part)
+    m.put_data(part)
+    with open(block, "w", encoding="ascii") as f:
+        f.write("LABEL=rach2 / ext2 defaults 0 1\nLABEL=Rach2\\040data /data ext2 defaults 0 2\n")
+    with open(script, "w", encoding="ascii") as f:
+        f.write("rm /etc/fstab\nwrite %s /etc/fstab\n" % block)
+    run("debugfs", "-w", "-f", script, m.root())
+    m.start()
+    m.expect("init: fsck: /dev/disk0p5 for /data: refused and with its journal not replayed")
+    m.expect("init: fsck: restarting into recovery's e2fsck -p")
+    m.expect("recovering journal")
+    m.expect("init: e2fsck: .*: checked; restarting")
+    m.expect("init: fstab: /data: .* is /dev/disk0p5, mounted", never="init: fsck")
+    m.login()
+    m.off()
+    part = m.get_data()
+    run("e2fsck", "-fn", part)
+    with open(part, "rb") as f:
+        f.seek(40000 * 4096)
+        if f.read(4096) != b"J" * 4096:
+            raise Failed("the journal's block did not reach its place")
 
 
 def env_block(m):

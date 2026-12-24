@@ -62,6 +62,7 @@
 #include <sys/utsname.h>
 #include <net/if.h>
 #include "../rach2/sys/bootline.h"
+#include "../rach2/sys/fs/extsuper.h"
 
 #ifdef INIT_RECOVERY
 #include "gptdisk.h"
@@ -1759,36 +1760,49 @@ static void start_acpid(struct service *s)
 }
 
 /**
- * Read the first 512 bytes of the superblock of the partition node `node`,
- * which starts at byte 1024, into `sb`. Returns 1 when the node opens and the
- * superblock has ext2's magic at its byte 56, and 0 otherwise.
+ * Read the first EXTSUPER_BYTES of the superblock of the partition node or
+ * image file `node` into `sb`. Returns the type it names, "ext2", "ext3" or
+ * "ext4" (`extsuper_type`), or NULL when `node` does not open or has no such
+ * volume.
  */
-static int ext2_superblock(const char *node, unsigned char sb[512])
+static const char *volume_type(const char *node, unsigned char sb[EXTSUPER_BYTES])
 {
     int fd = open(node, O_RDONLY);
-    int ext2;
+    const char *type;
 
     if (fd < 0) {
-        return 0;
+        return NULL;
     }
-    ext2 = pread(fd, sb, 512, 1024) == 512 && sb[56] == 0x53 && sb[57] == 0xEF;
+    type = pread(fd, sb, EXTSUPER_BYTES, EXTSUPER_AT) == EXTSUPER_BYTES ? extsuper_type(sb) : NULL;
     close(fd);
-    return ext2;
+    return type;
 }
 
-/**
- * Put in `uuid` the UUID of the ext2 volume whose superblock, from its byte
- * 0, is `sb`, as `blkid` prints it: 36 bytes of lower-case hexadecimal and
- * dashes, and a NUL.
- */
-static void ext2_uuid(const unsigned char *sb, char uuid[37])
+#ifndef INIT_RECOVERY
+/* The UUIDs, separated by commas, of the volumes that wait for recovery's
+ * e2fsck: those `mount_fstab` was refused, then those left read-only. There is
+ * room for four. */
+static char check_list[4 * 37];
+
+/** Add the volume of UUID `uuid` to `check_list`, unless it is there or finds
+ * no room. */
+static void add_to_check(const char *uuid)
 {
-    const unsigned char *u = sb + 104; /* s_uuid */
+    size_t used = strlen(check_list);
 
-    snprintf(uuid, 37, "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x", u[0],
-             u[1], u[2], u[3], u[4], u[5], u[6], u[7], u[8], u[9], u[10], u[11], u[12], u[13],
-             u[14], u[15]);
+    if (strstr(check_list, uuid) == NULL && used + 1 + 36 < sizeof(check_list)) {
+        snprintf(check_list + used, sizeof(check_list) - used, "%s%s", used > 0 ? "," : "", uuid);
+    }
 }
+
+/** What the EXTSUPER_ bits `unclean` say of a volume, the gravest first. */
+static const char *unclean_words(unsigned unclean)
+{
+    return (unclean & EXTSUPER_ERRORS)    ? "with errors"
+           : (unclean & EXTSUPER_JOURNAL) ? "with its journal not replayed"
+                                          : "not clean";
+}
+#endif
 
 #ifdef INIT_METAL
 /* The kernel's own limits on disks and on a disk's partition numbers, DISK_MAX
@@ -1878,7 +1892,8 @@ static int report_unseen(const char *list, unsigned long seen)
 }
 
 /**
- * Check ext2 partitions with `e2fsck -p` before anything runs from the disk:
+ * Check ext2, ext3 and ext4 partitions with `e2fsck -p`, which also replays a
+ * journal, before anything runs from the disk:
  * every one of every disk when `only` is NULL, and otherwise those whose
  * volume's UUID is among the comma-separated UUIDs of `only`, at most 32.
  *
@@ -1888,8 +1903,8 @@ static int report_unseen(const char *list, unsigned long seen)
  * `rach2.fsck=`, since a person who booted recovery to look, or an installer
  * that booted it to write, did not ask for a repair. The partitions are the
  * nodes `/dev/diskNpM` for every disk number and partition number the kernel
- * can give, disk by disk, and a partition is an ext2 one when its superblock
- * has the magic (`ext2_superblock`).
+ * can give, disk by disk, and `volume_type` says which are of the three
+ * types.
  *
  * `e2fsck -p` repairs what needs no question and leaves the rest for a
  * person; its status is the record, on the console and so in the boot log: 0
@@ -1899,7 +1914,7 @@ static int report_unseen(const char *list, unsigned long seen)
  * which volume was not checked so. `*left` gets a bit, by its place in
  * `only`, for each volume whose check ended with another status.
  */
-static int check_ext2_partitions(const char *only, unsigned long *left)
+static int check_partitions(const char *only, unsigned long *left)
 {
     unsigned long seen = 0;
     int i, status, ok = 1;
@@ -1912,16 +1927,16 @@ static int check_ext2_partitions(const char *only, unsigned long *left)
         return -1;
     }
     for (i = 0; i < DISK_NODES * PART_NODES; i++) {
-        unsigned char sector[512]; /* a raw window reads whole sectors */
+        unsigned char sb[EXTSUPER_BYTES]; /* a raw window reads whole sectors */
         char node[24], uuid[37];
         int place = -1;
 
         snprintf(node, sizeof(node), "/dev/disk%dp%d", i / PART_NODES, i % PART_NODES + 1);
-        if (!ext2_superblock(node, sector)) {
+        if (!volume_type(node, sb)) {
             continue;
         }
         if (only) {
-            ext2_uuid(sector, uuid);
+            extsuper_uuid(sb, uuid);
             place = uuid_place(only, uuid);
             if (place < 0) {
                 continue;
@@ -2022,24 +2037,26 @@ static int boot_line_value(const char *name, char *value, size_t size)
 #define IMAGE_MOUNT "/tmp/data"
 
 /**
- * Run `e2fsck -p` on the root image `spec`, `UUID:/PATH`: the ext2 file
- * system in the file PATH of the partition whose ext2 volume has that UUID,
- * which a check has just left clean. The volume is mounted for it, and
+ * Run `e2fsck -p` on the root image `spec`, `UUID:/PATH`: the file system in
+ * the file PATH of the partition whose volume has that UUID, each ext2, ext3
+ * or ext4, which a check has just left clean. The volume is mounted for it, and
  * nothing else of it is touched. Returns 0, or -1 having said why the image
  * was not checked or is left with faults; `uuid` then has the image's UUID,
  * or is empty when the image could not be read.
  */
 static int check_root_image(const char *spec, char uuid[37])
 {
-    unsigned char sb[512]; /* a raw window reads whole sectors */
+    unsigned char sb[EXTSUPER_BYTES]; /* a raw window reads whole sectors */
     char node[24], id[37], path[sizeof(IMAGE_MOUNT) + 128];
+    const char *type = NULL;
     int i, status = -1;
 
     uuid[0] = '\0';
     for (i = 0; i < DISK_NODES * PART_NODES; i++) {
         snprintf(node, sizeof(node), "/dev/disk%dp%d", i / PART_NODES, i % PART_NODES + 1);
-        if (ext2_superblock(node, sb)) {
-            ext2_uuid(sb, id);
+        type = volume_type(node, sb);
+        if (type) {
+            extsuper_uuid(sb, id);
             if (strncmp(spec, id, 36) == 0 && spec[36] == ':') {
                 break;
             }
@@ -2051,15 +2068,15 @@ static int check_root_image(const char *spec, char uuid[37])
         return -1;
     }
     (void)mkdir(IMAGE_MOUNT, 0700);
-    if (mount(node, IMAGE_MOUNT, "ext2", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) != 0) {
+    if (mount(node, IMAGE_MOUNT, type, MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) != 0) {
         fprintf(stderr, "init: e2fsck: %s: %s\n", node, strerror(errno));
         return -1;
     }
-    if (ext2_superblock(path, sb)) {
-        ext2_uuid(sb, uuid);
+    if (volume_type(path, sb)) {
+        extsuper_uuid(sb, uuid);
         status = run_e2fsck(path);
     } else {
-        fprintf(stderr, "init: e2fsck: %s: no ext2 file system\n", path);
+        fprintf(stderr, "init: e2fsck: %s: no ext2, ext3 or ext4 file system\n", path);
     }
     if (umount(IMAGE_MOUNT) != 0) {
         fprintf(stderr, "init: e2fsck: %s: %s\n", IMAGE_MOUNT, strerror(errno));
@@ -2123,7 +2140,7 @@ static void check_named_volumes(void)
         return;
     }
     fprintf(stderr, "init: e2fsck: %s: checking after an unclean stop, then restarting\n", list);
-    ok = check_ext2_partitions(list, &left) == 0;
+    ok = check_partitions(list, &left) == 0;
     named[0] = '\0';
     for (p = list, i = 0; p != NULL && i < 32; p = strchr(p, ','), i++) {
         p += *p == ',';
@@ -3693,9 +3710,9 @@ static int partition_by_entry(const char *name, const char *guid, char *node, si
 }
 
 /**
- * Put in `node`, of `size` bytes, the partition node of the ext2 volume
- * whose label is `label` (LABEL=) or whose UUID is `uuid` (UUID=); one of
- * the two is NULL. Returns 1, or 0 when no volume matches. The label is
+ * Put in `node`, of `size` bytes, the partition node of the ext2, ext3 or ext4
+ * volume whose label is `label` (LABEL=) or whose UUID is `uuid` (UUID=); one
+ * of the two is NULL. Returns 1, or 0 when no volume matches. The label is
  * s_volume_name, 16 bytes at byte 120 of the superblock, NUL-padded.
  */
 static int partition_by_volume(const char *label, const char *uuid, char *node, size_t size)
@@ -3703,12 +3720,12 @@ static int partition_by_volume(const char *label, const char *uuid, char *node, 
     int i;
 
     for (i = 0; i < DISK_NODES * PART_NODES; i++) {
-        unsigned char sb[512];
+        unsigned char sb[EXTSUPER_BYTES];
         char name[17], id[37];
         int found;
 
         snprintf(node, size, "/dev/disk%dp%d", i / PART_NODES, i % PART_NODES + 1);
-        if (!ext2_superblock(node, sb)) {
+        if (!volume_type(node, sb)) {
             continue;
         }
         if (label) {
@@ -3716,7 +3733,7 @@ static int partition_by_volume(const char *label, const char *uuid, char *node, 
             name[16] = '\0';
             found = strcmp(name, label) == 0;
         } else {
-            ext2_uuid(sb, id);
+            extsuper_uuid(sb, id);
             found = strcasecmp(id, uuid) == 0;
         }
         if (found) {
@@ -3796,20 +3813,81 @@ static long fstab_options(char *options, char *data, size_t size, int *nofail)
 }
 
 /**
+ * Say why the partition node `node` was not mounted on `point`, from the
+ * `error` of mount(2), and keep the volume's UUID for `check_unclean_volumes`
+ * when its superblock says that it waits for a check: a volume whose journal
+ * the kernel could not replay stands in no mount table, where that function
+ * looks for the others. One that says it is whole is left to a person, since
+ * `e2fsck -p` would pass over it.
+ */
+static void note_refused(const char *node, const char *point, int error)
+{
+    unsigned char sb[EXTSUPER_BYTES]; /* a raw window reads whole sectors */
+    char uuid[37], features[EXTSUPER_FEATURES_MAX];
+    const char *type = strncmp(node, "/dev/disk", 9) == 0 ? volume_type(node, sb) : NULL;
+
+    if (type && error == ENODEV) {
+        extsuper_features(sb, features);
+        fprintf(stderr,
+                "init: fstab: %s: %s not mounted: %s, which this kernel does not mount: %s\n",
+                point, node, type, features);
+        return;
+    }
+    fprintf(stderr, "init: fstab: %s: %s not mounted: %s\n", point, node, strerror(error));
+    if (!type || extsuper_unclean(sb) == 0 || error == EBUSY || error == ENOMEM ||
+        error == ENOENT || error == ENOTDIR) {
+        return;
+    }
+    extsuper_uuid(sb, uuid);
+    fprintf(stderr, "init: fsck: %s for %s: refused and %s (UUID %s)\n", node, point,
+            unclean_words(extsuper_unclean(sb)), uuid);
+    add_to_check(uuid);
+}
+
+/**
+ * Whether the fstab type `type` leaves the choice to the superblock: it is
+ * `auto`, or names two or all three of ext2, ext3 and ext4, separated by
+ * commas, as mount(8) takes a list.
+ */
+static int type_by_superblock(const char *type)
+{
+    char name[8];
+    size_t n = strcspn(type, ",");
+
+    if (type[n] == '\0') {
+        return strcmp(type, "auto") == 0;
+    }
+    for (;; type += n + 1, n = strcspn(type, ",")) {
+        if (n >= sizeof(name)) {
+            return 0;
+        }
+        memcpy(name, type, n);
+        name[n] = '\0';
+        if (!extsuper_named(name)) {
+            return 0;
+        }
+        if (type[n] == '\0') {
+            return 1;
+        }
+    }
+}
+
+/**
  * Mount each file system /etc/fstab names, other than the root and swap,
  * as Linux's boot mounts the entries of fstab(5) that are not `noauto`:
  * the data partition at /data above all, which the desktop's games read.
  *
  * The first field is a node such as `/dev/disk0p6`, or `LABEL=` or `UUID=`
- * of an ext2 volume, read from each partition's superblock, or
+ * of an ext2, ext3 or ext4 volume, read from each partition's superblock, or
  * `PARTLABEL=` or `PARTUUID=` of a GPT entry, read from /proc/disk. An
  * entry whose directory is already a mount point is passed over: the
  * kernel mounts the data partition at /data itself when the root is an
- * image on it. The type `auto` is ext2 when the partition has an ext2
- * superblock. A volume not found is said on the console unless the entry
- * has `nofail`, so a disk without one boots quietly; a mount that fails is
- * always said. init goes on in either case, where systemd would stop the
- * boot for an entry without `nofail`.
+ * image on it. A type that is `auto` or a list, such as `ext4,ext3,ext2`,
+ * is the one the superblock names (`type_by_superblock`). A volume not found
+ * is said on the console unless the entry has `nofail`, so a disk without one
+ * boots quietly; a mount that fails is always said, and one that e2fsck may
+ * mend is kept for it (`note_refused`). init goes on in either case, where
+ * systemd would stop the boot for an entry without `nofail`.
  *
  * It runs before `check_unclean_volumes`, so that a volume the kernel
  * mounted read-only for e2fsck sends the machine to recovery's check as
@@ -3825,8 +3903,8 @@ static void mount_fstab(void)
     }
     while (fgets(line, sizeof(line), f) != NULL) {
         char spec[128], point[256], type[32], options[256], data[256], node[24];
-        const char *source = spec;
-        unsigned char sb[512];
+        const char *source = spec, *read_type;
+        unsigned char sb[EXTSUPER_BYTES];
         int nofail = 0, found;
         long flags;
 
@@ -3866,17 +3944,17 @@ static void mount_fstab(void)
         if (node[0] != '\0') {
             source = node;
         }
-        if (strcmp(type, "auto") == 0) {
-            if (!ext2_superblock(source, sb)) {
-                fprintf(stderr, "init: fstab: %s: %s: type auto, and no ext2 volume\n", point,
-                        source);
+        if (type_by_superblock(type)) {
+            read_type = volume_type(source, sb);
+            if (!read_type) {
+                fprintf(stderr, "init: fstab: %s: %s: type %s, and no ext2, ext3 or ext4 volume\n",
+                        point, source, type);
                 continue;
             }
-            strcpy(type, "ext2");
+            strcpy(type, read_type);
         }
         if (mount(source, point, type, (unsigned long)flags, data[0] ? data : NULL) != 0) {
-            fprintf(stderr, "init: fstab: %s: %s not mounted: %s\n", point, source,
-                    strerror(errno));
+            note_refused(source, point, errno);
             continue;
         }
         fprintf(stderr, "init: fstab: %s: %s%s%s, mounted\n", point, spec,
@@ -4229,53 +4307,66 @@ static void clear_recordfail(void)
 
 #ifndef INIT_RECOVERY
 /**
- * Whether the ext2 volume on the partition node `node`, mounted read-only on
- * `point`, needs e2fsck: its superblock's valid bit is clear or its error
- * bit set. Puts its UUID in `uuid` and says so on the console when it does.
+ * Whether the volume on the partition node `node`, mounted read-only on
+ * `point`, needs e2fsck: its superblock's valid bit is clear, its error bit
+ * set, or its journal not replayed (`extsuper_unclean`). Puts its UUID in
+ * `uuid` and says so on the console when it does.
  *
- * A read-only mount writes nothing, the superblock's state among it, so the
- * state on the disk is the one the kernel found at the mount, whose check
- * ran and stopped, or which another reason kept read-only.
+ * A read-only mount writes nothing but a journal's replay, which clears its
+ * mark, so the state on the disk is the one the kernel found at the mount,
+ * whose check ran and stopped, or which another reason kept read-only.
  */
-static int ext2_needs_check(const char *node, const char *point, char uuid[37])
+static int needs_check(const char *node, const char *point, char uuid[37])
 {
-    unsigned char sb[512]; /* a raw window reads whole sectors */
-    unsigned state;
+    unsigned char sb[EXTSUPER_BYTES]; /* a raw window reads whole sectors */
+    unsigned unclean;
 
-    if (!ext2_superblock(node, sb)) {
+    if (!volume_type(node, sb)) {
         return 0;
     }
-    state = (unsigned)sb[58] | (unsigned)sb[59] << 8; /* s_state */
-    if ((state & 1) != 0 && (state & 2) == 0) {
+    unclean = extsuper_unclean(sb);
+    if (unclean == 0) {
         return 0;
     }
-    ext2_uuid(sb, uuid);
+    extsuper_uuid(sb, uuid);
     fprintf(stderr, "init: fsck: %s on %s: read-only and %s (UUID %s)\n", node, point,
-            (state & 2) ? "with errors" : "not clean", uuid);
+            unclean_words(unclean), uuid);
     return 1;
 }
 
+/** Whether `options`, a mount's of /proc/mounts, has the word `noload`. */
+static int left_unreplayed(const char *options)
+{
+    const char *at = strstr(options, ",noload");
+
+    return at != NULL && (at[7] == '\0' || at[7] == ',');
+}
+
 /**
- * Send the machine to recovery's `e2fsck -p` when the kernel left an ext2
- * volume of a disk read-only for e2fsck, as a Linux distribution checks a
- * volume that is not clean at boot before it mounts it writable.
+ * Send the machine to recovery's `e2fsck -p` when the kernel left an ext2,
+ * ext3 or ext4 volume of a disk read-only for e2fsck or refused it, as a Linux
+ * distribution checks a volume that is not clean at boot before it mounts it
+ * writable.
  *
- * The kernel checks a volume not cleanly unmounted when it mounts it, and
- * when its check stops at a fault or at its own limit, it mounts the volume
- * read-only and frees nothing on it, so that a damaged volume would lose
- * space until e2fsck ran. This kernel takes no raw write of a partition, so
- * e2fsck runs in the recovery system: each ext2 mount of a `/dev/diskNpM`
- * that /proc/mounts lists as `ro` and whose superblock says it needs e2fsck
- * (`ext2_needs_check`) is named by its UUID to `bootctl fsck`, which arms
- * one boot of recovery's check, and init restarts the machine at once, before
- * anything has run from the volume. Recovery restarts it again when the
- * check is done, and the boot after it takes the saved default and mounts
- * the volume writable. A volume the kernel mounted writable with something
- * kept for e2fsck needs no restart at once: `bootctl booted`
- * (`clear_recordfail`) has the next one run the check. `bootctl` refuses a
- * second arming within the hour of the first, so that a fault the check does
- * not mend leaves the volume read-only instead of restarting the machine for
- * ever; init then says so and goes on.
+ * The kernel checks a volume not cleanly unmounted when it mounts it, and when
+ * its check stops at a fault or at its own limit, it mounts the volume
+ * read-only and frees nothing on it, so that a damaged volume would lose space
+ * until e2fsck ran. A volume whose journal does not replay is refused, but for
+ * the root, which is then mounted read-only with `noload`. This kernel takes
+ * no raw write of a partition, so e2fsck runs in the recovery system: each
+ * volume `mount_fstab` was refused (`note_refused`), and each mount of a
+ * `/dev/diskNpM` that /proc/mounts lists as `ro` and whose superblock says it
+ * needs e2fsck (`needs_check`), is named by its UUID to `bootctl fsck`, which
+ * arms one boot of recovery's check, and init restarts the machine at once,
+ * before anything has run from the volume. A volume other than the root that
+ * fstab mounts with `noload` is left alone, since whoever wrote that only
+ * looks at it. Recovery restarts the machine again when the check is done, and
+ * the boot after it takes the saved default and mounts the volume writable. A
+ * volume the kernel mounted writable with something kept for e2fsck needs no
+ * restart at once: `bootctl booted` (`clear_recordfail`) has the next one run
+ * the check. `bootctl` refuses a second arming within the hour of the first,
+ * so that a fault the check does not mend leaves the volume read-only instead
+ * of restarting the machine for ever; init then says so and goes on.
  *
  * Only a boot from a slot of a disk's menu, whose line has `rach2.slot=` of
  * the candidate, the fallback or a trial root, does this, since the menu
@@ -4283,8 +4374,7 @@ static int ext2_needs_check(const char *node, const char *point, char uuid[37])
  */
 static void check_unclean_volumes(void)
 {
-    char line[512], list[160];
-    size_t used = 0;
+    char line[512];
     char *argv[4];
     int status;
     pid_t pid;
@@ -4302,30 +4392,27 @@ static void check_unclean_volumes(void)
         char source[64], point[256], type[16], options[128], uuid[37];
 
         if (sscanf(line, "%63s %255s %15s %127s", source, point, type, options) != 4 ||
-            strcmp(type, "ext2") != 0 || strncmp(source, "/dev/disk", 9) != 0 ||
+            !extsuper_named(type) || strncmp(source, "/dev/disk", 9) != 0 ||
             strncmp(options, "ro", 2) != 0 || (options[2] != '\0' && options[2] != ',') ||
-            !ext2_needs_check(source, point, uuid) || used + 1 + 36 >= sizeof(list)) {
+            (strcmp(point, "/") != 0 && left_unreplayed(options)) ||
+            !needs_check(source, point, uuid)) {
             continue;
         }
-        if (used > 0) {
-            list[used++] = ',';
-        }
-        memcpy(list + used, uuid, 37);
-        used += 36;
+        add_to_check(uuid);
     }
     fclose(f);
-    if (used == 0) {
+    if (check_list[0] == '\0') {
         return;
     }
     pid = fork();
     if (pid < 0) {
-        fprintf(stderr, "init: fsck: cannot fork; the volume stays read-only\n");
+        fprintf(stderr, "init: fsck: cannot fork; the volume stays as it is\n");
         return;
     }
     if (pid == 0) {
         argv[0] = (char *)"bootctl";
         argv[1] = (char *)"fsck";
-        argv[2] = list;
+        argv[2] = check_list;
         argv[3] = 0;
         execve(BOOTCTL_PROGRAM, argv, environ);
         _exit(127);
@@ -4337,7 +4424,7 @@ static void check_unclean_volumes(void)
     }
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         fprintf(stderr,
-                "init: fsck: bootctl fsck failed (status 0x%x); the volume stays read-only\n",
+                "init: fsck: bootctl fsck failed (status 0x%x); the volume stays as it is\n",
                 (unsigned)status);
         return;
     }
@@ -4434,21 +4521,21 @@ static void quiet_messages(void)
  * (`ip6secret_keep`), so that the addresses the routers' prefixes give stay
  * the same from one boot to the next, whoever configures the network. The
  * settings come first, since a card that took a prefix before init is
- * restarted with the secret, and so makes its addresses again under them.
- * The recovery build takes the key the installer put on the recovery
- * partition it booted from, says on the console whether a key was built into
- * its image and whether the partition's turned SSH on, since the two kinds of
- * image look identical from outside, and names each disk whose GUID table was
- * read from its backup. A metal boot whose line has `rach2.fsck` then checks
- * its ext2 partitions, and recovery checks those `rach2.fsck=` names and
+ * restarted with the secret, and so makes its addresses again under them. The
+ * recovery build takes the key the installer put on the recovery partition it
+ * booted from, says on the console whether a key was built into its image and
+ * whether the partition's turned SSH on, since the two kinds of image look
+ * identical from outside, and names each disk whose GUID table was read from
+ * its backup. A metal boot whose line has `rach2.fsck` then checks its ext2,
+ * ext3 and ext4 partitions, and recovery checks those `rach2.fsck=` names and
  * restarts (`check_named_volumes`). The metal build then mounts what
  * /etc/fstab names (`mount_fstab`); recovery mounts nothing, since the
  * installer must find the disk free. Every other boot from a slot of a disk's
  * menu then clears GRUB's `recordfail` (`clear_recordfail`), and sends the
  * machine to recovery's check when the kernel left a volume read-only for
- * e2fsck (`check_unclean_volumes`); the order lets the restart take the saved
- * default and not the fallback. Last, a fallback that runs because the
- * candidate's root image did not come up checks that image
+ * e2fsck or refused it (`check_unclean_volumes`); the order lets the restart
+ * take the saved default and not the fallback. Last, a fallback that runs
+ * because the candidate's root image did not come up checks that image
  * (`return_to_image`).
  */
 static void set_up(void)
@@ -4473,7 +4560,7 @@ static void set_up(void)
     if (boot_line_has("rach2.fsck")) {
         unsigned long left;
 
-        (void)check_ext2_partitions(NULL, &left);
+        (void)check_partitions(NULL, &left);
     }
 #endif
 #if defined(INIT_METAL) && !defined(INIT_RECOVERY)
