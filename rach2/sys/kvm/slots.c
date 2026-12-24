@@ -42,7 +42,7 @@ struct snode {
 /*
  * A slot. `note` covers [hva, hva + npages pages) of the VM's address
  * space, and its `invalidate` drops what the tables map of the part that
- * changes; `note.mm` is NULL once the address space has ended.
+ * changes, until the address space ends.
  */
 struct slot {
     struct mmn_range note;
