@@ -1940,12 +1940,21 @@ void sched_set_nice(process_t *p, int32_t nice)
         p, flags, sched_priority_locked(p, p->sched_policy, p->rt_priority, p->pi_priority, nice));
 }
 
+/** Only this changes `pi_priority` of a thread that has begun, under both
+ * locks, so the thread's own is enough to compare it. */
 void sched_set_inherited(process_t *p, unsigned int prio)
 {
-    uint32_t flags = sched_thread_lock(p);
+    int kick;
 
-    sched_change_end(p, flags,
-                     sched_priority_locked(p, p->sched_policy, p->rt_priority, prio, p->nice));
+    if (p->pi_priority == prio) {
+        return;
+    }
+    spin_lock(&sched_lock);
+    kick = sched_priority_locked(p, p->sched_policy, p->rt_priority, prio, p->nice);
+    spin_unlock(&sched_lock);
+    if (kick >= 0) {
+        smp_kick(kick);
+    }
 }
 
 int sched_change(process_t *p, const struct sched_change *to)

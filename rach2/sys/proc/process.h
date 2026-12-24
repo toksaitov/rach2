@@ -799,16 +799,18 @@ struct process {
     uint8_t sched_reset;
     uint8_t rt_priority;
     uint8_t pi_priority;
-    /* While `futex_pi_recalculate` builds the donations, one more than the
-     * donation built so far for an owner of a PI state; 0 otherwise. */
-    uint8_t pi_next;
     uint8_t ready_rt;      /* the queued entry counts in its queue's rt_count */
     uint8_t sched_yielded; /* go behind its real-time peers at the next selection */
-    /* 0 live, 1 releasing futexes, 2 released; set to 1 under the record's
-     * lock, under which a PI operation asks for it and sets `pi_named`. */
+    /* 0 live, 1 releasing futexes, 2 released, Linux's futex_state; set to 1
+     * under `pi_lock`, in one hold of which a PI operation asks for it and
+     * makes the thread an owner (`pi_attach_owner`, futex.c). */
     uint8_t futex_exit_state;
-    uint8_t pi_named;            /* a PI state has named this thread its owner */
-    struct futex_pi *pi_blocked; /* PI lock this thread waits for, or NULL */
+    /* Priority inheritance (pi_mutex.h), under the thread's `pi_lock`: the
+     * mutexes it owns, the first waiter of each by its priority, the highest
+     * of which is `pi_priority`, and its own wait for a mutex, or NULL. */
+    struct pi_mutex *pi_held;
+    struct rb_root_cached pi_waiters;
+    struct pi_waiter *pi_blocked;
     /* The ticks a SCHED_RR thread has run of its slice, which it keeps
      * across a preemption and a sleep, as Linux's rt.time_slice counts
      * down; 0 at fork, and again once the slice has run out
@@ -1090,8 +1092,9 @@ struct process {
     struct spinlock alloc_lock;
     /* The thread's own lock, Linux's `pi_lock`. A wake tests `state` and
      * makes the thread ready under it, so that of several wakes one does,
-     * and it covers `wait_wakeups` and the timed wait that the thread's
-     * timer ends (`wakeup_tick`, `wakeup_ns`, `rt_steps`, `wakeup_fired`).
+     * and it covers `wait_wakeups`, the timed wait that the thread's timer
+     * ends (`wakeup_tick`, `wakeup_ns`, `rt_steps`, `wakeup_fired`), and
+     * what the thread owns and waits for with priority inheritance.
      * What changes only under it and the run queues' lock both, the policy,
      * the priorities, the nice value, the slice, the affinity and the
      * groups, is still under either (`sched_thread_lock`). The thread

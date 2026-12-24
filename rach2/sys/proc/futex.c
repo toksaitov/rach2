@@ -6,6 +6,7 @@
 #include "futex.h"
 
 #include "ns.h"
+#include "pi_mutex.h"
 #include "process.h"
 #include "sched.h"
 #include "tgroup.h"
@@ -14,9 +15,10 @@
 #include "../mm/mm.h"
 #include "../mm/kheap.h"
 #include "../fs/krffs.h"
-#include "../fs/vfs.h"
 #include "../lib/kerrno.h"
 #include "../lib/kirq.h"
+#include "../lib/refcount.h"
+#include "../mm/filemap.h"
 #include "../mm/paging.h"
 #include "../mm/usercopy.h"
 #include "../lib/spinlock.h"
@@ -94,8 +96,19 @@ struct futex_timespec64 {
     int64_t tv_nsec;
 };
 
-/* The name futexes in shared memory have instead of an address space. */
-static const char futex_shared_space;
+/*
+ * The name of a futex, equal for two words only when they are one, Linux's
+ * union futex_key: the address space, by its page directory, and the word's
+ * address; or for a word in a shared mapping the number of the pages mapped
+ * (`filemap_id`) and the word's byte in them with FUTEX_AT_OBJECT, a bit that
+ * no address of a word has, as Linux's FUT_OFF_INODE. The second name does not
+ * change when the page goes to swap and comes back in another frame.
+ */
+struct futex_key {
+    uint64_t object;
+    uint64_t at;
+};
+#define FUTEX_AT_OBJECT 1u
 
 /* Policy: the hash buckets waiters are filed in. A wake walks one bucket, so
  * the count bounds the walk and not the number of waiters. `_futex_hb`'s
@@ -122,15 +135,24 @@ struct futex_sleeper {
 };
 
 struct futex_hb;
+struct futex_pi;
+
+/* What a waiter with priority inheritance has beside its `struct futex_q`: its
+ * sleep, its wait for the mutex, and for one of FUTEX_WAIT_REQUEUE_PI the
+ * mutex's futex, to which alone it may be moved. */
+struct futex_pi_wait {
+    struct futex_sleeper s;
+    struct pi_waiter w;
+    struct futex_key target;
+};
 
 /* A waiter filed on one futex, on its thread's kernel stack or in the
  * vector of a futex_waitv call while the thread sleeps. Its links, key and
  * marks change under the lock of the bucket that `hb` names. */
 struct futex_q {
-    const void *space; /* the address space's page directory, or shared memory */
-    uintptr_t uaddr;   /* the address in it, or the frame and offset */
-    uint32_t bitset;   /* a wake's bitset must meet it */
-    int woken;         /* a wake marked it and took it off its list */
+    struct futex_key key;
+    uint32_t bitset; /* a wake's bitset must meet it */
+    int woken;       /* a wake marked it and took it off its list */
     struct futex_sleeper *s;
     struct futex_q *next;
     /* The bucket whose list holds it, NULL while it is on none. A requeue
@@ -139,13 +161,11 @@ struct futex_q {
      * sleeper, so that the waiting thread, which may then return, reads it
      * without a lock (`futex_unqueue_q`), as Linux's lock_ptr. */
     struct futex_hb *volatile hb;
-    struct futex_pi *pi; /* reference held until this wait returns */
     process_t *task;
-    int requeue; /* WAIT_REQUEUE_PI, including before transfer to the mutex */
-    const void *target_space;
-    uintptr_t target_key; /* the requeue destination expected by the waiter */
-    uint32_t owner_tid;   /* an exiting owner, in the caller's PID namespace */
-    const char *wchan;    /* the name of a PI or requeue-PI sleep */
+    struct futex_pi_wait *pw; /* NULL for an ordinary waiter */
+    /* The mutex it waits for, with a reference that its thread drops, NULL
+     * while it waits on a condition to be moved to it. */
+    struct futex_pi *pi;
 };
 
 /* One futex of a wait, as the caller named it, and its waiter. */
@@ -199,10 +219,18 @@ static struct lockdep_key futex_hb_key;
 static struct futex_hb _futex_hb[FUTEX_BUCKETS] = {FUTEX_HB_INIT16, FUTEX_HB_INIT16,
                                                    FUTEX_HB_INIT16, FUTEX_HB_INIT16};
 
-/** The bucket a futex named `space` and `uaddr` is filed in. */
-static struct futex_hb *futex_hash(const void *space, uintptr_t uaddr)
+/** The bucket the futex `key` is filed in. */
+static struct futex_hb *futex_hash(const struct futex_key *key)
 {
-    return &_futex_hb[(((uintptr_t)space >> 4) ^ (uaddr >> 2) ^ (uaddr >> 12)) % FUTEX_BUCKETS];
+    uint64_t h = key->object ^ (key->object >> 4) ^ (key->at >> 2) ^ (key->at >> 12);
+
+    return &_futex_hb[(uint32_t)h % FUTEX_BUCKETS];
+}
+
+/** Whether `a` and `b` name one futex. */
+static int futex_match(const struct futex_key *a, const struct futex_key *b)
+{
+    return a->at == b->at && a->object == b->object;
 }
 
 /** Take `hb`'s lock with interrupts off; the flags `futex_hb_unlock` puts
@@ -373,24 +401,22 @@ static int futex_fired(const struct futex_sleeper *s, int64_t fired)
 }
 
 /**
- * The name of the futex at `uaddr`: its address space and address, or, when
- * `shared` and the word is in a shared mapping, the page's frame and the
- * offset in it, which every process mapping that page names alike. A futex
- * word in memory two processes share, a PTHREAD_PROCESS_SHARED mutex in
- * /dev/shm among them, is named the second way unless the caller passed
- * FUTEX_PRIVATE_FLAG. For `shared` the caller holds the regions' lock to
- * read, under which the region and the frame are read with no sleep. 0, or
- * -EFAULT when the shared mapping's page is not present, which the caller
- * brings in with its locks let go before it names the futex again, as
- * Linux's get_futex_key brings the page in (kernel/futex/core.c:210).
+ * Name the futex at `uaddr` in `*key` (`struct futex_key`): by the address
+ * space, or when it is `shared` and the word lies in a shared mapping, by the
+ * pages mapped, so that every process that maps them names it alike, a
+ * PTHREAD_PROCESS_SHARED mutex in /dev/shm among them. FUTEX_PRIVATE_FLAG says
+ * that no other process maps the word. For `shared` the caller holds the
+ * regions' lock to read. 0, or -EFAULT for a shared mapping of what is no
+ * file's pages, a device's memory, as Linux's get_futex_key answers for a page
+ * without a mapping (kernel/futex/core.c); bringing the page in changes
+ * nothing about that.
  */
-static int futex_key(uintptr_t uaddr, int shared, const void **space, uintptr_t *key)
+static int futex_key(uintptr_t uaddr, int shared, struct futex_key *key)
 {
     const vma_t *r;
-    uintptr_t phys;
 
-    *space = current_proc->page_dir;
-    *key = uaddr;
+    key->object = (uintptr_t)current_proc->page_dir;
+    key->at = uaddr;
     if (!shared || current_proc->mm == NULL) {
         return 0;
     }
@@ -398,38 +424,27 @@ static int futex_key(uintptr_t uaddr, int shared, const void **space, uintptr_t 
     if (!r || r->type != VM_SHARED) {
         return 0;
     }
-    phys = paging_user_phys(current_proc->page_dir, uaddr);
-    if (phys == 0) {
-        return -EFAULT;
-    }
-    *space = &futex_shared_space;
-    *key = phys;
-    return 0;
+    key->object = filemap_id(r->file);
+    key->at = (((uint64_t)r->pgoff << PAGE_SHIFT) + (uaddr - r->start)) | FUTEX_AT_OBJECT;
+    return key->object != 0 ? 0 : -EFAULT;
 }
 
-/**
- * Name the futex at `uaddr` as `futex_key` does, for a call that reads no
- * word: the regions' lock is held only while a futex that may be `shared`
- * is named, and a page that is not there is brought in. 0, or -EFAULT for a
- * page that cannot be had.
- */
-static int futex_name(uintptr_t uaddr, int shared, const void **space, uintptr_t *key)
+/** Name the futex at `uaddr` as `futex_key` does, for a call that reads no
+ * word: the regions' lock is held only while one that may be `shared` is
+ * named. */
+static int futex_name(uintptr_t uaddr, int shared, struct futex_key *key)
 {
     struct mm *mm = shared ? current_proc->mm : NULL;
     int rc;
 
-    for (;;) {
-        if (mm) {
-            mmap_read_lock(mm);
-        }
-        rc = futex_key(uaddr, shared, space, key);
-        if (mm) {
-            mmap_unlock(mm);
-        }
-        if (rc == 0 || !vm_prefault_range(uaddr, sizeof(uint32_t), 0)) {
-            return rc;
-        }
+    if (mm) {
+        mmap_read_lock(mm);
     }
+    rc = futex_key(uaddr, shared, key);
+    if (mm) {
+        mmap_unlock(mm);
+    }
+    return rc;
 }
 
 /**
@@ -620,7 +635,7 @@ static int futex_sleep_on(struct futex_vec *v, uint32_t n, struct futex_sleeper 
 {
     struct mm *mm = current_proc->mm;
     uint32_t i, cur, flags;
-    int rc, woken;
+    int rc, named = 0, woken;
 
     s->woken = 0;
     for (i = 0; i < n; i++) {
@@ -637,16 +652,16 @@ static int futex_sleep_on(struct futex_vec *v, uint32_t n, struct futex_sleeper 
             struct futex_q *q = &v[i].q;
             struct futex_hb *hb;
 
-            rc = futex_key(v[i].addr, v[i].shared, &q->space, &q->uaddr);
+            rc = named = futex_key(v[i].addr, v[i].shared, &q->key);
             if (rc != 0) {
                 break;
             }
+            q->pw = NULL;
             q->pi = NULL;
             q->task = current_proc;
-            q->requeue = 0;
             q->woken = 0;
             q->s = s;
-            hb = futex_hash(q->space, q->uaddr);
+            hb = futex_hash(&q->key);
             flags = futex_hb_lock(hb);
             rc = get_user_u32_nofault(&cur, v[i].addr);
             if (rc == 0 && cur != v[i].val) {
@@ -668,7 +683,7 @@ static int futex_sleep_on(struct futex_vec *v, uint32_t n, struct futex_sleeper 
         if (woken >= 0) {
             return woken;
         }
-        if (rc != -EFAULT || !vm_prefault_range(v[i].addr, sizeof(uint32_t), 0)) {
+        if (named != 0 || rc != -EFAULT || !vm_prefault_range(v[i].addr, sizeof(uint32_t), 0)) {
             return rc;
         }
     }
@@ -856,14 +871,13 @@ static void futex_wake_one(struct futex_q *q)
 }
 
 /**
- * Wake waiters of the futex `space` and `key`, filed in `hb`, whose lock the
- * caller holds, whose bitset meets `bitset`, as Linux's futex_wake walks its
- * bucket: the first is woken whatever `n` is, and the walk stops once the
- * count reaches `n`. A PI waiter, or one of FUTEX_WAIT_REQUEUE_PI, ends it
- * with -EINVAL, the waiters before it woken. The count, or -EINVAL.
+ * Wake waiters of the futex `key`, filed in `hb`, whose lock the caller holds,
+ * whose bitset meets `bitset`, as Linux's futex_wake walks its bucket: the
+ * first is woken whatever `n` is, and the walk stops once the count reaches
+ * `n`. A PI waiter, or one of FUTEX_WAIT_REQUEUE_PI, ends it with -EINVAL, the
+ * waiters before it woken. The count, or -EINVAL.
  */
-static int futex_wake_key(struct futex_hb *hb, const void *space, uintptr_t key, int n,
-                          uint32_t bitset)
+static int futex_wake_key(struct futex_hb *hb, const struct futex_key *key, int n, uint32_t bitset)
 {
     struct futex_q **pp = &hb->head;
     int woken = 0;
@@ -871,11 +885,11 @@ static int futex_wake_key(struct futex_hb *hb, const void *space, uintptr_t key,
     while (*pp) {
         struct futex_q *q = *pp;
 
-        if (q->space != space || q->uaddr != key) {
+        if (!futex_match(&q->key, key)) {
             pp = &q->next;
             continue;
         }
-        if (q->pi || q->requeue) {
+        if (q->pw) {
             return -EINVAL;
         }
         if ((q->bitset & bitset) == 0) {
@@ -903,7 +917,7 @@ static int futex_wake(uintptr_t uaddr, int n, uint32_t bitset, int flags_op, int
 {
     int shared = !(flags_op & FUTEX_PRIVATE_FLAG);
     struct futex_hb *hb;
-    const void *space;
+    struct futex_key key;
     uint32_t flags;
     int rc;
 
@@ -914,13 +928,13 @@ static int futex_wake(uintptr_t uaddr, int n, uint32_t bitset, int flags_op, int
     if (strict && n == 0) {
         return 0;
     }
-    rc = futex_name(uaddr, shared, &space, &uaddr);
+    rc = futex_name(uaddr, shared, &key);
     if (rc != 0) {
         return rc;
     }
-    hb = futex_hash(space, uaddr);
+    hb = futex_hash(&key);
     flags = futex_hb_lock(hb);
-    rc = futex_wake_key(hb, space, uaddr, n, bitset);
+    rc = futex_wake_key(hb, &key, n, bitset);
     futex_hb_unlock(hb, flags);
     return rc;
 }
@@ -932,8 +946,7 @@ static int futex_wake(uintptr_t uaddr, int n, uint32_t bitset, int flags_op, int
 
 /* Two futexes a call names, their keys and their buckets. */
 struct futex_pair {
-    const void *space1, *space2;
-    uintptr_t key1, key2;
+    struct futex_key key1, key2;
     struct futex_hb *hb1, *hb2;
 };
 
@@ -945,14 +958,14 @@ struct futex_pair {
 static int futex_pair_name(struct futex_pair *f, uintptr_t addr1, int shared1, uintptr_t addr2,
                            int shared2)
 {
-    int rc = futex_key(addr1, shared1, &f->space1, &f->key1);
+    int rc = futex_key(addr1, shared1, &f->key1);
 
     if (rc == 0) {
-        rc = futex_key(addr2, shared2, &f->space2, &f->key2);
+        rc = futex_key(addr2, shared2, &f->key2);
     }
     if (rc == 0) {
-        f->hb1 = futex_hash(f->space1, f->key1);
-        f->hb2 = futex_hash(f->space2, f->key2);
+        f->hb1 = futex_hash(&f->key1);
+        f->hb2 = futex_hash(&f->key2);
     }
     return rc;
 }
@@ -966,18 +979,6 @@ static int futex_cmp_word(uintptr_t addr, uint32_t val)
     int rc = get_user_u32_nofault(&word, addr);
 
     return rc != 0 ? rc : word != val ? -EAGAIN : 0;
-}
-
-/**
- * Bring in the words a call needs after a fault under its locks, which it
- * has let go: the one at `addr1` for a read when `need1`, and the one at
- * `addr2` when `need2`, for a write with `write2`. 1 when each is there, 0
- * when one cannot be had, which the call answers with -EFAULT.
- */
-static int futex_fault_in(uintptr_t addr1, int need1, uintptr_t addr2, int need2, int write2)
-{
-    return (!need1 || vm_prefault_range(addr1, sizeof(uint32_t), 0)) &&
-           (!need2 || vm_prefault_range(addr2, sizeof(uint32_t), write2));
 }
 
 /**
@@ -995,11 +996,11 @@ static int futex_requeue_walk(const struct futex_pair *f, int nr_wake, int nr_re
     while (*pp && *count - nr_wake < nr_requeue) {
         struct futex_q *q = *pp;
 
-        if (q->space != f->space1 || q->uaddr != f->key1) {
+        if (!futex_match(&q->key, &f->key1)) {
             pp = &q->next;
             continue;
         }
-        if (q->pi || q->requeue) {
+        if (q->pw) {
             return -EINVAL;
         }
         if (++*count <= nr_wake) {
@@ -1007,8 +1008,7 @@ static int futex_requeue_walk(const struct futex_pair *f, int nr_wake, int nr_re
             futex_wake_one(q);
             continue;
         }
-        q->space = f->space2;
-        q->uaddr = f->key2;
+        q->key = f->key2;
         if (f->hb1 == f->hb2) {
             pp = &q->next;
         } else {
@@ -1042,7 +1042,7 @@ static int futex_requeue(uintptr_t addr1, uintptr_t addr2, unsigned int shared, 
     struct mm *mm = current_proc->mm;
     struct futex_pair f;
     uint32_t flags;
-    int rc, count;
+    int rc, named, count;
 
     if (nr_wake < 0 || nr_requeue < 0) {
         return -EINVAL;
@@ -1064,7 +1064,7 @@ static int futex_requeue(uintptr_t addr1, uintptr_t addr2, unsigned int shared, 
         if (mm) {
             mmap_read_lock(mm);
         }
-        rc = futex_pair_name(&f, addr1, shared1, addr2, shared2);
+        rc = named = futex_pair_name(&f, addr1, shared1, addr2, shared2);
         if (rc == 0) {
             flags = futex_hb_lock2(f.hb1, f.hb2);
             rc = cmp ? futex_cmp_word(addr1, *cmp) : 0;
@@ -1076,8 +1076,7 @@ static int futex_requeue(uintptr_t addr1, uintptr_t addr2, unsigned int shared, 
         if (mm) {
             mmap_unlock(mm);
         }
-        if (rc != -EFAULT || count != 0 ||
-            !futex_fault_in(addr1, cmp || shared1, addr2, shared2, 0)) {
+        if (named != 0 || rc != -EFAULT || !vm_prefault_range(addr1, sizeof(uint32_t), 0)) {
             break;
         }
     }
@@ -1181,7 +1180,7 @@ static int futex_wake_op(uintptr_t addr1, uintptr_t addr2, int nr_wake, int nr_w
     struct mm *mm = current_proc->mm;
     struct futex_pair f;
     uint32_t flags;
-    int rc, cond, more;
+    int rc, named, cond, more;
 
     rc = futex_addr_check(addr1, shared);
     if (rc == 0) {
@@ -1195,54 +1194,107 @@ static int futex_wake_op(uintptr_t addr1, uintptr_t addr2, int nr_wake, int nr_w
     }
     do {
         mmap_read_lock(mm);
-        rc = futex_pair_name(&f, addr1, shared, addr2, shared);
+        rc = named = futex_pair_name(&f, addr1, shared, addr2, shared);
         if (rc == 0) {
             flags = futex_hb_lock2(f.hb1, f.hb2);
             rc = cond = futex_op(addr2, op);
             if (cond >= 0) {
-                rc = futex_wake_key(f.hb1, f.space1, f.key1, nr_wake, FUTEX_MATCH_ANY);
+                rc = futex_wake_key(f.hb1, &f.key1, nr_wake, FUTEX_MATCH_ANY);
             }
             if (cond > 0 && rc >= 0) {
-                more = futex_wake_key(f.hb2, f.space2, f.key2, nr_wake2, FUTEX_MATCH_ANY);
+                more = futex_wake_key(f.hb2, &f.key2, nr_wake2, FUTEX_MATCH_ANY);
                 rc = more < 0 ? more : rc + more;
             }
             futex_hb_unlock2(f.hb1, f.hb2, flags);
         }
         mmap_unlock(mm);
-    } while (rc == -EFAULT && futex_fault_in(addr1, shared, addr2, 1, 1));
+    } while (named == 0 && rc == -EFAULT && vm_prefault_range(addr2, sizeof(uint32_t), 1));
     return rc;
 }
 
-/* PI state exists only while a waiter holds a reference to it. Every PI
- * operation holds the big lock (`futex_pi_call`), which serializes the
- * states, their owners and the PI waiters' coming and going; the bucket
- * locks cover the lists the PI waiters are on beside the others. */
+/*
+ * A contended PI futex, Linux's futex_pi_state with its pi_mutex. The waiters
+ * filed on the futex lead to it and each has a reference, which its thread
+ * drops once it has left the bucket, so a state that a waiter on a bucket
+ * leads to lives while the bucket's lock is held. An owner's end finds it on
+ * the owner's list (`pi_held`).
+ *
+ * The locks are Linux's (kernel/futex/pi.c): a bucket's, over which waiter is
+ * filed on which futex and leads to which state; then the mutex's `wait_lock`,
+ * over the owner, the waiters, `died` and the word's agreement with them; then
+ * a thread's `pi_lock`, over what it owns and what it waits for.
+ */
 struct futex_pi {
-    const void *space;
-    uintptr_t key;
-    process_t *owner;
-    unsigned int refs;
-    int died; /* the exiting owner could not update a waiter's mapping */
-    struct futex_pi *next;
+    struct pi_mutex mutex;
+    struct futex_key key;
+    volatile unsigned int refs;
+    /* The last owner ended, and the word does not name the new one, which
+     * writes it in its own mapping (`pi_fixup`). */
+    int died;
 };
-static struct futex_pi *pi_states;
+
+/* A PI futex that a call takes or moves waiters to, under its bucket's lock
+ * (`pi_attach`). */
+struct pi_look {
+    uintptr_t addr; /* the word's */
+    struct futex_key key;
+    struct futex_hb *hb;
+    struct futex_pi *spare; /* memory for a state, had before the locks */
+    struct futex_pi *pi;    /* the state found or made, with a reference */
+    uint32_t tid;           /* with -EBUSY, who is releasing its futexes */
+};
+
+/* Where a taker waits for an owner that is releasing its futexes to be done
+ * (`pi_owner_ready`). */
 static wait_queue_t pi_exit_queue;
 
-/** Find the PI state of a futex key, under the big lock. */
-static struct futex_pi *pi_find(const void *space, uintptr_t key)
+/** Drop a waiter's reference to `pi`, or none for NULL. The last one takes the
+ * state from its owner, which can then unlock its word in user space alone; no
+ * waiter is left by then. The caller holds no `wait_lock` and no `pi_lock`. */
+static void pi_put(struct futex_pi *pi)
 {
-    struct futex_pi *pi;
+    uint32_t flags;
 
-    for (pi = pi_states; pi; pi = pi->next) {
-        if (pi->space == space && pi->key == key) {
-            return pi;
-        }
+    if (!pi || !ref_put(&pi->refs)) {
+        return;
     }
-    return NULL;
+    flags = spin_lock_irqsave(&pi->mutex.wait_lock);
+    (void)pi_mutex_pass(&pi->mutex);
+    spin_unlock_irqrestore(&pi->mutex.wait_lock, flags);
+    kfree(pi);
 }
 
-/** File a PI or requeue waiter on `hb`, whose lock the caller holds, by
- * priority, FIFO among equal priorities. */
+/** Make the spare memory of `l` the state of its futex, which `owner` has, in
+ * `l->pi` with one reference. The caller holds the bucket's lock and the
+ * `pi_lock` of `owner`. */
+static void pi_new(struct pi_look *l, process_t *owner)
+{
+    struct futex_pi *pi = l->spare;
+
+    l->spare = NULL;
+    l->pi = pi;
+    pi->key = l->key;
+    pi->refs = 1;
+    pi->died = 0;
+    pi_mutex_init_owned(&pi->mutex, owner);
+}
+
+/** Take the mutex of `pi` from its owner, give it to the first waiter, if any,
+ * and list that one's thread in `*wakes`, under the `wait_lock`. The waiter
+ * is in its thread's memory, which stays until the thread has had the lock
+ * too (`pi_mutex_leave`). */
+static void pi_give(struct futex_pi *pi, struct wake_list *wakes)
+{
+    struct pi_waiter *w = pi_mutex_pass(&pi->mutex);
+
+    if (w) {
+        rb_entry(w, struct futex_pi_wait, w)->s.woken = 1;
+        sched_wake_list_add(wakes, w->task);
+    }
+}
+
+/** File a waiter of FUTEX_WAIT_REQUEUE_PI on `hb`, whose lock the caller holds,
+ * by priority, FIFO among equal ones, the order a requeue moves them in. */
 static void futex_enqueue(struct futex_q *q, struct futex_hb *hb)
 {
     struct futex_q **pp = &hb->head;
@@ -1250,8 +1302,7 @@ static void futex_enqueue(struct futex_q *q, struct futex_hb *hb)
     while (*pp) {
         struct futex_q *at = *pp;
 
-        if (at->space == q->space && at->uaddr == q->uaddr && q->task && at->task &&
-            sched_priority(q->task) > sched_priority(at->task)) {
+        if (futex_match(&at->key, &q->key) && sched_priority(q->task) > sched_priority(at->task)) {
             break;
         }
         pp = &at->next;
@@ -1261,316 +1312,164 @@ static void futex_enqueue(struct futex_q *q, struct futex_hb *hb)
     q->hb = hb;
 }
 
-/** Find the oldest highest-priority waiter of pi, under its bucket's lock. */
-static struct futex_q *pi_top(struct futex_pi *pi)
+/** A waiter filed on the PI futex `key` into `*filed`, or NULL for none, under
+ * the lock of its bucket `hb`: 0, or -EINVAL when a waiter of another kind is
+ * filed there, which leads to no state. */
+static int pi_filed(const struct futex_hb *hb, const struct futex_key *key, struct futex_q **filed)
 {
-    struct futex_q *q, *best = NULL;
-
-    for (q = futex_hash(pi->space, pi->key)->head; q; q = q->next) {
-        if (q->pi == pi && (!best || sched_priority(q->task) > sched_priority(best->task))) {
-            best = q;
-        }
-    }
-    return best;
-}
-
-/** The effective priority of `p` as `futex_pi_recalculate` sees it: its
- * base and the donation computed so far when it owns a PI state, else its
- * base and the donation it has (`sched_priority`). */
-static unsigned int pi_next_priority(const process_t *p)
-{
-    unsigned int pi = p->pi_next ? p->pi_next - 1u : p->pi_priority;
-
-    return pi > p->rt_priority ? pi : p->rt_priority;
-}
-
-/** The highest priority among pi's waiters as `pi_next_priority` gives
- * them, read under its bucket's lock, or -1 when it has none. */
-static int pi_top_priority(struct futex_pi *pi)
-{
-    struct futex_hb *hb = futex_hash(pi->space, pi->key);
-    uint32_t flags = futex_hb_lock(hb);
     struct futex_q *q;
-    int prio = -1;
 
+    *filed = NULL;
     for (q = hb->head; q; q = q->next) {
-        if (q->pi == pi && (int)pi_next_priority(q->task) > prio) {
-            prio = (int)pi_next_priority(q->task);
-        }
-    }
-    futex_hb_unlock(hb, flags);
-    return prio;
-}
-
-/**
- * Rebuild donations along every blocked-owner chain, without recursion,
- * under the big lock and no bucket's lock. Starting every owner's donation
- * from none also removes a timed-out waiter's boost. The donations are
- * built in `pi_next` and only then given to the owners, each under the
- * run queues' lock (`sched_set_inherited`), so that no selection sees an
- * owner's priority while it is built, as Linux's rt_mutex_setprio changes
- * a task's priority under its run queue's lock.
- *
- * `released`, or NULL, is a thread that has just stopped owning a PI state
- * and may own no other: its donation is built from none with the owners'
- * and given to it once, so that a thread another held lock still boosts
- * never shows a lower priority meanwhile and keeps its place on its queue,
- * as rt_mutex_setprio leaves a task whose priority does not change where
- * it is (kernel/sched/core.c).
- */
-static void pi_recalculate(process_t *released)
-{
-    struct futex_pi *pi;
-    uint32_t flags = kirq_save();
-    int changed, prio;
-
-    if (released) {
-        released->pi_next = 1;
-    }
-    for (pi = pi_states; pi; pi = pi->next) {
-        if (pi->owner) {
-            pi->owner->pi_next = 1;
-        }
-    }
-    do {
-        changed = 0;
-        for (pi = pi_states; pi; pi = pi->next) {
-            if (!pi->owner) {
-                continue;
+        if (futex_match(&q->key, key)) {
+            if (!q->pi) {
+                return -EINVAL;
             }
-            prio = pi_top_priority(pi);
-            if (prio + 1 > (int)pi->owner->pi_next) {
-                pi->owner->pi_next = (uint8_t)(prio + 1);
-                changed = 1;
-            }
-        }
-    } while (changed);
-    if (released) {
-        sched_set_inherited(released, released->pi_next - 1u);
-    }
-    for (pi = pi_states; pi; pi = pi->next) {
-        if (pi->owner) {
-            sched_set_inherited(pi->owner, pi->owner->pi_next - 1u);
-        }
-    }
-    if (released) {
-        released->pi_next = 0;
-    }
-    for (pi = pi_states; pi; pi = pi->next) {
-        if (pi->owner) {
-            pi->owner->pi_next = 0;
-        }
-    }
-    kirq_restore(flags);
-}
-
-/** Rebuild the donations after a waiter came or went (`pi_recalculate`). */
-static void futex_pi_recalculate(void)
-{
-    pi_recalculate(NULL);
-}
-
-/** The barrier orders the caller's store of the priority before the look at
- * the list. A waiter that files a state the look misses reads the priority
- * after it, under its bucket's lock (`pi_top_priority`), and so the new
- * one. */
-void futex_pi_base_changed(void)
-{
-    sched_mb();
-    if (pi_states == NULL) {
-        return;
-    }
-    bkl_enter();
-    futex_pi_recalculate();
-    bkl_exit();
-}
-
-/** Drop a waiter's reference; no state or owner pointer survives its last
- * waiter. The owner can then unlock its word entirely in user space. */
-static void pi_put(struct futex_pi *pi)
-{
-    struct futex_pi **pp;
-    process_t *owner;
-
-    if (!pi || --pi->refs != 0) {
-        return;
-    }
-    owner = pi->owner;
-    for (pp = &pi_states; *pp != pi; pp = &(*pp)->next) {
-    }
-    *pp = pi->next;
-    kfree(pi);
-    pi_recalculate(owner);
-}
-
-/** Whether making task wait on owner would close a blocked-owner cycle.
- * Existing chains are acyclic, since each new edge passes this check. */
-static int pi_deadlock(process_t *task, process_t *owner)
-{
-    while (owner) {
-        if (owner == task) {
-            return 1;
-        }
-        owner = owner->pi_blocked ? owner->pi_blocked->owner : NULL;
-    }
-    return 0;
-}
-
-/** Reject an ordinary wait mixed with PI ownership at the same key, under
- * the key's bucket's lock. */
-static int pi_mixed(const void *space, uintptr_t key)
-{
-    struct futex_q *q;
-
-    for (q = futex_hash(space, key)->head; q; q = q->next) {
-        if (q->space == space && q->uaddr == key && !q->pi) {
-            return 1;
+            *filed = q;
         }
     }
     return 0;
 }
 
-/** Whether the user word agrees with kernel ownership, including the
- * zero-TID OWNER_DIED interval before a new owner repairs the word. */
-static int pi_owner_matches(const struct futex_pi *pi, uint32_t word)
+/** Whether the word `word` agrees with the owner of `pi`, under its
+ * `wait_lock`, by the table before Linux's attach_to_pi_state
+ * (kernel/futex/pi.c): it names the owner; or it names none and says that an
+ * owner died, whether another has the mutex by now or not. */
+static int pi_word_agrees(const struct futex_pi *pi, uint32_t word)
 {
-    return pi->owner && ((word & FUTEX_TID_MASK) == pid_seen_by(current_proc, pi->owner->pid) ||
-                         ((word & FUTEX_TID_MASK) == 0 && (word & FUTEX_OWNER_DIED)));
+    const process_t *owner = pi->mutex.owner;
+    uint32_t tid = word & FUTEX_TID_MASK;
+
+    if (tid == 0) {
+        return (word & FUTEX_OWNER_DIED) != 0;
+    }
+    return owner && tid == pid_seen_by(current_proc, owner->pid);
 }
 
-/** The thread the user word `word` names as its owner, into `*owner` with a
- * reference that the caller drops: 0, -ESRCH for none, one that has ended or
- * one past the release of its futexes, -EBUSY for one in that release, whose
- * id `q` then has, or -EPERM for a kernel thread. A thread found is marked
- * `pi_named` in the same hold of its record's lock as its end is ruled out,
- * as Linux's attach_to_pi_owner holds the owner's pi_lock
- * (kernel/futex/pi.c), so that the end either is seen here or finds the state
- * (`proc_thread_gone`). */
-static int pi_owner_named(struct futex_q *q, uint32_t word, process_t **owner)
+/** Make `pi`, which a waiter on the futex of `l` leads to, the state found,
+ * with one more reference, when the word, read as `word` before, is still that
+ * and agrees with it: 0; -EAGAIN when it changed; -EINVAL when it does not
+ * agree; -EFAULT. */
+static int pi_attach_state(struct pi_look *l, uint32_t word, struct futex_pi *pi)
 {
-    process_t *p = proc_named_ref(word & FUTEX_TID_MASK);
-    uint32_t flags;
-    int rc = -ESRCH;
+    uint32_t now;
+    int rc;
 
-    if (p) {
-        flags = task_lock(p);
-        if (p->state == PROC_ZOMBIE || p->state == PROC_UNUSED) {
-            rc = -ESRCH;
-        } else if (p->futex_exit_state) {
-            q->owner_tid = word & FUTEX_TID_MASK;
-            rc = p->futex_exit_state == 1 ? -EBUSY : -ESRCH;
-        } else if (!p->mm) {
-            rc = -EPERM;
-        } else {
-            p->pi_named = 1;
-            rc = 0;
-        }
-        task_unlock(p, flags);
+    spin_lock(&pi->mutex.wait_lock);
+    rc = get_user_u32_nofault(&now, l->addr);
+    if (rc == 0 && now != word) {
+        rc = -EAGAIN;
+    } else if (rc == 0 && !pi_word_agrees(pi, word)) {
+        rc = -EINVAL;
     }
-    if (rc != 0) {
-        proc_ref_put(p);
-        p = NULL;
+    if (rc == 0) {
+        ref_get(&pi->refs);
+        l->pi = pi;
     }
-    *owner = p;
+    spin_unlock(&pi->mutex.wait_lock);
     return rc;
 }
 
-/** Attach q to a PI owner, or acquire a free word for q's task.
- * The caller holds the big lock, the regions' lock to read and the target
- * key's bucket's lock, and spare is preallocated; the word is read and
- * exchanged without a fault. Returns 1 for acquisition, 0 for an attached
- * waiter, or a negative Linux error, -EFAULT for a word not there now,
- * which the caller brings in with its locks let go. A failed atomic
- * exchange asks the caller to retry. */
-static int pi_attach(uintptr_t addr, struct futex_q *q, struct futex_pi **spare, int trylock,
-                     int force)
+/** The answer for a word, read as `word`, whose owner is not there or has
+ * released its futexes: -EAGAIN when the word at `addr` has changed since,
+ * which the owner's end did on its way, or -ESRCH for a word that names a
+ * thread that never had it or left it, as Linux's handle_exit_race; -EFAULT. */
+static int pi_exit_race(uintptr_t addr, uint32_t word)
 {
-    const void *space = q->target_space;
-    uintptr_t key = q->target_key;
-    struct futex_pi *pi = pi_find(space, key);
-    process_t *owner, *held = NULL;
-    uint32_t word, seen, tid = pid_seen_by(current_proc, q->task->pid);
-    int rc;
+    uint32_t now;
 
-    if (get_user_u32_nofault(&word, addr) != 0) {
+    if (get_user_u32_nofault(&now, addr) != 0) {
         return -EFAULT;
     }
-    if ((word & FUTEX_TID_MASK) == tid) {
-        return -EDEADLK;
-    }
-    if (pi_mixed(space, key)) {
-        return -EINVAL;
-    }
-    if (pi) {
-        if (!pi_owner_matches(pi, word)) {
-            return -EINVAL;
-        }
-        owner = pi->owner;
-    } else if ((word & FUTEX_TID_MASK) == 0) {
-        rc = cmpxchg_user_u32_nofault(
-            addr, word, tid | (word & FUTEX_OWNER_DIED) | (force ? FUTEX_WAITERS : 0), &seen);
-        if (rc != 0 || seen != word) {
-            return rc != 0 ? -EFAULT : -EAGAIN;
-        }
-        return 1;
-    } else {
-        rc = cmpxchg_user_u32_nofault(addr, word, word | FUTEX_WAITERS, &seen);
-        if (rc != 0 || seen != word) {
-            return rc != 0 ? -EFAULT : -EAGAIN;
-        }
-        rc = pi_owner_named(q, word, &held);
-        if (rc != 0) {
-            return rc;
-        }
-        owner = held;
-    }
-    rc = trylock ? -EAGAIN : pi_deadlock(q->task, owner) ? -EDEADLK : 0;
-    if (rc != 0) {
-        proc_ref_put(held);
-        return rc;
-    }
-    if (!pi) {
-        pi = *spare;
-        *spare = NULL;
-        pi->space = space;
-        pi->key = key;
-        pi->owner = owner;
-        pi->refs = 0;
-        pi->died = 0;
-        pi->next = pi_states;
-        pi_states = pi;
-    }
-    /* The owner's end lets the state go, under the big lock held here. */
-    proc_ref_put(held);
-    pi->refs++;
-    q->pi = pi;
-    q->space = space;
-    q->uaddr = key;
-    q->task->pi_blocked = pi;
-    return 0;
+    return now != word ? -EAGAIN : -ESRCH;
 }
 
-/** Transfer kernel ownership and wake the top waiter, under the big lock and
- * no bucket's lock; its reference keeps the state alive until it has fixed
- * the user word in its own mapping. */
-static void pi_handoff(struct futex_pi *pi)
+/**
+ * Make a state for the futex of `l` with the owner that its word, read as
+ * `word`, names. Whether the thread is ending is asked and the state put on its
+ * list in one hold of its `pi_lock`, under which it is marked as ending too, so
+ * that either this finds the end or the end finds the state, as in Linux's
+ * attach_to_pi_owner. 0; -EBUSY for a thread that is releasing its futexes,
+ * whose id `l->tid` then has; -EPERM for a kernel thread; or as `pi_exit_race`.
+ */
+static int pi_attach_owner(struct pi_look *l, uint32_t word)
 {
-    struct futex_hb *hb = futex_hash(pi->space, pi->key);
-    process_t *old = pi->owner;
-    struct futex_q *q;
+    process_t *p = proc_named_ref(word & FUTEX_TID_MASK);
     uint32_t flags;
+    int rc = 0;
 
-    flags = futex_hb_lock(hb);
-    q = pi_top(pi);
-    pi->owner = q ? q->task : NULL;
-    if (q) {
-        q->task->pi_named = 1; /* asleep in its call, so it has not ended */
-        futex_unlink(q);
-        q->task->pi_blocked = NULL;
-        futex_wake_one(q);
+    if (!p) {
+        return pi_exit_race(l->addr, word);
     }
-    futex_hb_unlock(hb, flags);
-    pi_recalculate(old);
+    flags = spin_lock_irqsave(&p->pi_lock);
+    if (p->futex_exit_state == 1) {
+        l->tid = word & FUTEX_TID_MASK;
+        rc = -EBUSY;
+    } else if (p->futex_exit_state != 0 || p->state == PROC_ZOMBIE || p->state == PROC_UNUSED) {
+        rc = pi_exit_race(l->addr, word);
+    } else if (!p->mm) {
+        rc = -EPERM;
+    } else {
+        pi_new(l, p);
+    }
+    spin_unlock_irqrestore(&p->pi_lock, flags);
+    proc_ref_put(p);
+    return rc;
+}
+
+/**
+ * Acquire the PI futex of `l` for `task` if it is free, or else find or make
+ * the state to wait on, in `l->pi` with a reference, as Linux's
+ * futex_lock_pi_atomic. The caller holds the regions' lock to read and the
+ * bucket's lock; the word is read and exchanged without a fault. With `force`,
+ * for a requeue, an acquired futex gets a state too, with `task` its owner, and
+ * its word FUTEX_WAITERS.
+ *
+ * 1 when acquired and 0 for a state to wait on. -EAGAIN when the word changed
+ * under the call, which starts again with its locks let go; -EFAULT for a word
+ * not there now, which the caller brings in the same way; -EBUSY as
+ * `pi_attach_owner`; -EDEADLK for a futex of `task`'s own; -EINVAL for a waiter
+ * of another kind or a word that does not agree with the state; -EPERM, -ESRCH.
+ */
+static int pi_attach(struct pi_look *l, process_t *task, int force)
+{
+    uint32_t word, seen, value, own = pid_seen_by(current_proc, task->pid);
+    struct futex_q *filed;
+    int rc;
+
+    if (get_user_u32_nofault(&word, l->addr) != 0) {
+        return -EFAULT;
+    }
+    if ((word & FUTEX_TID_MASK) == own) {
+        return -EDEADLK;
+    }
+    rc = pi_filed(l->hb, &l->key, &filed);
+    if (rc != 0) {
+        return rc;
+    }
+    if (filed) {
+        return pi_attach_state(l, word, filed->pi);
+    }
+    value = (word & FUTEX_TID_MASK) != 0
+                ? word | FUTEX_WAITERS
+                : own | (word & FUTEX_OWNER_DIED) | (force ? FUTEX_WAITERS : 0);
+    if (cmpxchg_user_u32_nofault(l->addr, word, value, &seen) != 0) {
+        return -EFAULT;
+    }
+    if (seen != word) {
+        return -EAGAIN;
+    }
+    if ((word & FUTEX_TID_MASK) != 0) {
+        return pi_attach_owner(l, value);
+    }
+    if (force) {
+        /* `task` sleeps in its call or makes this one, so it is not ending. */
+        uint32_t flags = spin_lock_irqsave(&task->pi_lock);
+
+        pi_new(l, task);
+        spin_unlock_irqrestore(&task->pi_lock, flags);
+    }
+    return 1;
 }
 
 /** Parse a PI wait's absolute deadline before any word fault can sleep. */
@@ -1607,75 +1506,91 @@ static int pi_deadline(struct futex_sleeper *s, const struct kernel_timespec __u
     return 0;
 }
 
-/** Repair a handoff's word through the new owner's mapping, including a
- * dead owner whose address space no longer exists, under the big lock and
- * the regions' lock, the page brought in with that lock let go when it is
- * not there. Returns 0 or -EFAULT. */
+/** Make `q` and `pw`, whose sleep has its deadline, a waiter of the calling
+ * thread filed nowhere yet. */
+static void pi_wait_init(struct futex_q *q, struct futex_pi_wait *pw)
+{
+    k_memset(q, 0, sizeof(*q));
+    pi_waiter_init(&pw->w);
+    q->task = current_proc;
+    q->bitset = FUTEX_MATCH_ANY;
+    q->s = &pw->s;
+    q->pw = pw;
+}
+
+/**
+ * Write the caller, which was given the mutex of `pi` by an owner's end, into
+ * the word at `addr` of its own mapping, with FUTEX_OWNER_DIED, as Linux's
+ * fixup_pi_state_owner: the owner's address space may be gone, or its word may
+ * not have been on a robust list. A word that is not there is brought in with
+ * the locks let go. 0 or -EFAULT.
+ */
 static int pi_fixup(uintptr_t addr, struct futex_pi *pi)
 {
+    uint32_t word, seen, flags;
+    uint32_t value =
+        pid_seen_by(current_proc, current_proc->pid) | FUTEX_WAITERS | FUTEX_OWNER_DIED;
     struct mm *mm = current_proc->mm;
-    uint32_t word, seen = 0, value;
     int rc;
 
-    if (mm == NULL) {
-        return -EFAULT;
-    }
     for (;;) {
         mmap_read_lock(mm);
+        flags = spin_lock_irqsave(&pi->mutex.wait_lock);
         do {
             rc = get_user_u32_nofault(&word, addr);
             if (rc == 0) {
-                value = pid_seen_by(current_proc, current_proc->pid) | FUTEX_WAITERS |
-                        ((pi->died || (word & FUTEX_OWNER_DIED)) ? FUTEX_OWNER_DIED : 0);
                 rc = cmpxchg_user_u32_nofault(addr, word, value, &seen);
             }
         } while (rc == 0 && seen != word);
-        mmap_unlock(mm);
         if (rc == 0) {
             pi->died = 0;
-            return 0;
         }
-        if (!vm_prefault_range(addr, sizeof(word), 1)) {
-            return -EFAULT;
+        spin_unlock_irqrestore(&pi->mutex.wait_lock, flags);
+        mmap_unlock(mm);
+        if (rc == 0 || !vm_prefault_range(addr, sizeof(word), 1)) {
+            return rc;
         }
     }
 }
 
-/** Sleep with a queued PI or requeue waiter and then remove its links,
- * under the big lock, which the sleep lets go and takes back. A handoff
- * wins over a simultaneous timeout or signal. The sleep takes its name from
- * `q->wchan`. */
-static int pi_sleep(struct futex_q *q, uintptr_t addr)
+/** End the sleep of `q` for its mutex, which `futex_sleep` answered with `rc`:
+ * 1 when the caller was given the mutex, which wins over a deadline or a signal
+ * that came at the same time; else -ETIMEDOUT or -EINTR, with the wait and what
+ * it gave the owner taken back. */
+static int pi_wait_end(const struct futex_q *q, int rc)
 {
-    struct futex_sleeper *s = q->s;
-    struct futex_pi *pi;
-    int rc;
+    if (!pi_mutex_leave(&q->pi->mutex, &q->pw->w)) {
+        return 1;
+    }
+    return rc != 0 ? rc : -ETIMEDOUT;
+}
 
-    rc = futex_sleep(s, q->wchan);
-    (void)futex_unqueue_q(q);
-    pi = q->pi;
-    if (!q->woken) {
-        current_proc->pi_blocked = NULL;
-        rc = rc != 0 ? rc : -ETIMEDOUT;
-        if (q->requeue && pi && rc == -EINTR) {
-            rc = -EAGAIN;
-        }
-    } else if (!pi) {
-        rc = -EAGAIN;
-    } else {
-        rc = 0;
-    }
-    if (rc == -EINTR) {
-        current_proc->restart_kind = RESTART_NOINTR;
-    }
-    futex_pi_recalculate();
-    if (q->woken && pi) {
-        rc = pi_fixup(addr, pi);
+/**
+ * Finish the call of the waiter `q`, whose mutex the caller owns when `rc` is 1
+ * and does not wait for any longer when it is an error: 0 or the error. An
+ * owner that died is repaired in the word at `addr` before the waiter leaves
+ * its bucket, so that until then another taker finds the state there and not a
+ * word without an owner. When the word cannot be written, the mutex goes to the
+ * next waiter, which repairs it in its own mapping.
+ */
+static int pi_finish(struct futex_q *q, uintptr_t addr, int rc)
+{
+    struct wake_list wakes = {NULL, NULL};
+    struct futex_pi *pi = q->pi;
+    uint32_t flags;
+
+    if (rc == 1) {
+        /* Set by who gave the mutex, under the lock that this has had since. */
+        rc = pi->died ? pi_fixup(addr, pi) : 0;
         if (rc != 0) {
-            pi_handoff(pi);
+            flags = spin_lock_irqsave(&pi->mutex.wait_lock);
+            pi_give(pi, &wakes);
+            spin_unlock_irqrestore(&pi->mutex.wait_lock, flags);
         }
     }
+    (void)futex_unqueue_q(q);
     pi_put(pi);
+    sched_wake_list(&wakes);
     return rc;
 }
 
@@ -1693,23 +1608,42 @@ static int pi_owner_ready(void *arg)
     return ready;
 }
 
+/**
+ * Start the wait of `q`, filed on `hb` just now, for its mutex, and let both
+ * locks go. The mutex's lock is taken before the bucket's is let go, so an
+ * unlock that finds the waiter on the bucket finds it among the mutex's too
+ * (`pi_unlock_word`). As `pi_mutex_start`, or -EAGAIN with `trylock` for a
+ * mutex that has an owner.
+ */
+static int pi_start(struct futex_q *q, struct futex_hb *hb, uint32_t flags, int trylock)
+{
+    struct pi_mutex *m = &q->pi->mutex;
+
+    spin_lock(&m->wait_lock);
+    spin_unlock(&hb->lock); /* it has no wakes to make */
+    if (trylock && m->owner) {
+        spin_unlock_irqrestore(&m->wait_lock, flags);
+        return -EAGAIN;
+    }
+    return pi_mutex_start(m, &q->pw->w, q->task, flags);
+}
+
 /** Lock a PI futex, with an absolute real-time deadline for LOCK_PI or
- * the selected clock for LOCK_PI2, under the big lock, as Linux's
- * futex_lock_pi (kernel/futex/pi.c:918): the word is read and exchanged
- * under the regions' lock and its bucket's lock, and brought in with both
- * let go when it is not there. TRYLOCK never sleeps. */
+ * the selected clock for LOCK_PI2, as Linux's futex_lock_pi
+ * (kernel/futex/pi.c): the word is read and exchanged under the regions' lock
+ * and its bucket's lock, and brought in with both let go when it is not there.
+ * TRYLOCK never sleeps but for an owner that is releasing its futexes. */
 static int futex_lock_pi(uintptr_t addr, const struct kernel_timespec __user *utime, int op,
                          int trylock)
 {
     struct mm *mm = current_proc->mm;
+    struct futex_pi_wait pw;
     struct futex_q q;
-    struct futex_sleeper s;
-    struct futex_pi *spare;
-    struct futex_hb *hb;
+    struct pi_look l;
     uint32_t flags;
     int rc;
 
-    rc = pi_deadline(&s, trylock ? NULL : utime,
+    rc = pi_deadline(&pw.s, trylock ? NULL : utime,
                      (op & FUTEX_CLOCK_REALTIME) || (op & 127) == FUTEX_LOCK_PI);
     if (rc != 0) {
         return rc;
@@ -1717,59 +1651,69 @@ static int futex_lock_pi(uintptr_t addr, const struct kernel_timespec __user *ut
     if (mm == NULL) {
         return -EFAULT;
     }
-    spare = (struct futex_pi *)kmalloc(sizeof(*spare));
-    if (!spare) {
+    l.addr = addr;
+    l.spare = (struct futex_pi *)kmalloc(sizeof(*l.spare));
+    if (!l.spare) {
         return -ENOMEM;
     }
-    k_memset(&q, 0, sizeof(q));
-    q.task = current_proc;
-    q.s = &s;
-    q.bitset = FUTEX_MATCH_ANY;
-    q.wchan = "futex_lock_pi"; /* rt_mutex_slowlock_block is __sched, skipped */
+    pi_wait_init(&q, &pw);
     for (;;) {
         mmap_read_lock(mm);
-        rc = futex_key(addr, !(op & FUTEX_PRIVATE_FLAG), &q.target_space, &q.target_key);
-        if (rc == 0) {
-            hb = futex_hash(q.target_space, q.target_key);
-            flags = futex_hb_lock(hb);
-            do {
-                rc = pi_attach(addr, &q, &spare, trylock, 0);
-            } while (rc == -EAGAIN && !trylock);
-            if (rc == 0) {
-                futex_enqueue(&q, hb);
-            }
-            futex_hb_unlock(hb, flags);
+        rc = futex_key(addr, !(op & FUTEX_PRIVATE_FLAG), &l.key);
+        if (rc != 0) {
+            mmap_unlock(mm);
+            break;
         }
+        l.hb = futex_hash(&l.key);
+        flags = futex_hb_lock(l.hb);
+        rc = pi_attach(&l, current_proc, 0);
+        if (rc == 0) {
+            q.key = l.key;
+            q.pi = l.pi;
+            futex_queue(&q, l.hb);
+            rc = pi_start(&q, l.hb, flags, trylock);
+            mmap_unlock(mm);
+            kfree(l.spare);
+            if (rc == 0) {
+                /* rt_mutex_slowlock_block is __sched, skipped */
+                rc = pi_wait_end(&q, futex_sleep(&pw.s, "futex_lock_pi"));
+            }
+            if (rc == -EINTR) {
+                current_proc->restart_kind = RESTART_NOINTR;
+            }
+            return pi_finish(&q, addr, rc);
+        }
+        futex_hb_unlock(l.hb, flags);
         mmap_unlock(mm);
         if (rc == -EBUSY) {
-            (void)wq_wait_event_nointr(&pi_exit_queue, pi_owner_ready, &q.owner_tid);
-        } else if (rc != -EFAULT || !vm_prefault_range(addr, sizeof(uint32_t), 1)) {
+            (void)wq_wait_event_nointr(&pi_exit_queue, pi_owner_ready, &l.tid);
+        } else if (rc != -EAGAIN &&
+                   (rc != -EFAULT || !vm_prefault_range(addr, sizeof(uint32_t), 1))) {
             break;
         }
     }
-    kfree(spare);
-    if (rc != 0) {
-        return rc == 1 ? 0 : rc;
-    }
-    futex_pi_recalculate();
-    return pi_sleep(&q, addr);
+    kfree(l.spare);
+    return rc == 1 ? 0 : rc;
 }
 
 /**
- * UNLOCK_PI's step under the regions' lock and the bucket's lock of `space`
- * and `key`: check that the word at `addr` names the caller, and write the
- * top waiter's id with FUTEX_WAITERS, or 0 with no waiter, setting
- * `*handoff` to the state to hand over, or NULL. 0; -EPERM for a word of
- * another owner; -EINVAL for ordinary waiters on the key or a state of
- * another owner; -EAGAIN when the word changed, as Linux returns it; or
- * -EFAULT for a word not there or not writable now.
+ * UNLOCK_PI's step under the regions' lock and the lock of the bucket `hb` of
+ * the futex `key`: when the word at `addr` names the caller, write the first
+ * waiter's id with FUTEX_WAITERS and give it the mutex, its thread listed in
+ * `*wakes`, or write 0 with no waiter. A waiter on the bucket whose mutex has
+ * none is on its way out: it is taken off here, as Linux's futex_unlock_pi
+ * does, so that no taker finds the state of a word that is free.
+ *
+ * 0; 1 when a waiter set FUTEX_WAITERS after the word was read, and the call
+ * starts again; -EPERM for a word of another owner; -EINVAL for a waiter of
+ * another kind, a state of another owner or a word changed otherwise; -EAGAIN
+ * for a word without waiters that changed, as Linux returns it; or -EFAULT for
+ * a word not there or not writable now.
  */
-static int pi_unlock_word(uintptr_t addr, const void *space, uintptr_t key,
-                          struct futex_pi **handoff)
+static int pi_unlock_word(uintptr_t addr, struct futex_hb *hb, const struct futex_key *key,
+                          struct wake_list *wakes)
 {
-    struct futex_pi *pi;
-    struct futex_q *q;
-    uint32_t word, seen, value;
+    uint32_t word, seen;
     int rc = get_user_u32_nofault(&word, addr);
 
     if (rc != 0) {
@@ -1778,38 +1722,51 @@ static int pi_unlock_word(uintptr_t addr, const void *space, uintptr_t key,
     if ((word & FUTEX_TID_MASK) != pid_seen_by(current_proc, current_proc->pid)) {
         return -EPERM;
     }
-    if (pi_mixed(space, key)) {
-        return -EINVAL;
+    for (;;) {
+        struct pi_waiter *w = NULL;
+        struct futex_q *filed;
+        struct pi_mutex *m;
+
+        rc = pi_filed(hb, key, &filed);
+        if (rc != 0) {
+            return rc;
+        }
+        if (!filed) {
+            break;
+        }
+        m = &filed->pi->mutex;
+        spin_lock(&m->wait_lock);
+        if (m->owner != current_proc) {
+            rc = -EINVAL;
+        } else if ((w = pi_mutex_first(m)) != NULL) {
+            rc = cmpxchg_user_u32_nofault(
+                addr, word, FUTEX_WAITERS | pid_seen_by(current_proc, w->task->pid), &seen);
+            if (rc == 0 && seen == word) {
+                pi_give(filed->pi, wakes);
+            } else if (rc == 0) {
+                rc = (seen & FUTEX_TID_MASK) == word ? 1 : -EINVAL;
+            }
+        }
+        spin_unlock(&m->wait_lock);
+        if (rc != 0 || w) {
+            return rc;
+        }
+        futex_unlink(filed);
+        filed->hb = NULL;
     }
-    pi = pi_find(space, key);
-    if (pi && pi->owner != current_proc) {
-        return -EINVAL;
-    }
-    q = pi ? pi_top(pi) : NULL;
-    value = q ? FUTEX_WAITERS | pid_seen_by(current_proc, q->task->pid) : 0;
-    rc = cmpxchg_user_u32_nofault(addr, word, value, &seen);
-    if (rc != 0) {
-        return rc;
-    }
-    if (seen != word) {
-        return -EAGAIN;
-    }
-    *handoff = pi;
-    return 0;
+    rc = cmpxchg_user_u32_nofault(addr, word, 0, &seen);
+    return rc == 0 && seen != word ? -EAGAIN : rc;
 }
 
-/** Unlock a PI word only for its owner, passing it to the top waiter with
+/** Unlock a PI word only for its owner, passing it to the first waiter with
  * WAITERS still set, or atomically clearing it when no waiter remains,
- * under the big lock, as Linux's futex_unlock_pi (kernel/futex/pi.c:1107).
- * The top waiter whose id is written stays the top until the handoff, since
- * PI waiters come and go only under the big lock. */
+ * as Linux's futex_unlock_pi (kernel/futex/pi.c). */
 static int futex_unlock_pi(uintptr_t addr, int op)
 {
+    struct wake_list wakes = {NULL, NULL};
     struct mm *mm = current_proc->mm;
-    struct futex_pi *handoff;
     struct futex_hb *hb;
-    const void *space;
-    uintptr_t key;
+    struct futex_key key;
     uint32_t flags;
     int rc;
 
@@ -1817,139 +1774,170 @@ static int futex_unlock_pi(uintptr_t addr, int op)
         return -EFAULT;
     }
     do {
-        handoff = NULL;
         mmap_read_lock(mm);
-        rc = futex_key(addr, !(op & FUTEX_PRIVATE_FLAG), &space, &key);
-        if (rc == 0) {
-            hb = futex_hash(space, key);
-            flags = futex_hb_lock(hb);
-            rc = pi_unlock_word(addr, space, key, &handoff);
-            futex_hb_unlock(hb, flags);
+        rc = futex_key(addr, !(op & FUTEX_PRIVATE_FLAG), &key);
+        if (rc != 0) {
+            mmap_unlock(mm);
+            return rc;
         }
+        hb = futex_hash(&key);
+        flags = futex_hb_lock(hb);
+        rc = pi_unlock_word(addr, hb, &key, &wakes);
+        futex_hb_unlock(hb, flags);
         mmap_unlock(mm);
-    } while (rc == -EFAULT && vm_prefault_range(addr, sizeof(uint32_t), 1));
-    if (handoff) {
-        handoff->died = 0;
-        pi_handoff(handoff);
-    }
+        sched_wake_list(&wakes);
+    } while (rc == 1 || (rc == -EFAULT && vm_prefault_range(addr, sizeof(uint32_t), 1)));
     return rc;
 }
 
-/** Wait on a condition word to be requeued to a distinct PI mutex, under
- * the big lock, as Linux's futex_wait_requeue_pi (kernel/futex/requeue.c:
- * 781): the condition word is compared and the waiter filed under its
- * bucket's lock. */
+/** After its sleep, whether the waiter `q` of FUTEX_WAIT_REQUEUE_PI was moved
+ * to its mutex. One that was not is taken off the condition's bucket. A requeue
+ * holds the lock of the bucket the waiter is on from before it looks at it
+ * until it has moved it, so this finds either all of the move or none. */
+static int pi_moved(struct futex_q *q)
+{
+    struct futex_hb *hb;
+    uint32_t flags;
+    int moved;
+
+    for (;;) {
+        hb = q->hb;
+        flags = futex_hb_lock(hb);
+        if (hb == q->hb) {
+            break;
+        }
+        futex_hb_unlock(hb, flags);
+    }
+    moved = q->pi != NULL;
+    if (!moved) {
+        futex_unlink(q);
+        q->hb = NULL;
+    }
+    futex_hb_unlock(hb, flags);
+    return moved;
+}
+
+/** Wait on a condition word to be requeued to a distinct PI mutex, as Linux's
+ * futex_wait_requeue_pi (kernel/futex/requeue.c): the condition word is
+ * compared and the waiter filed under its bucket's lock. */
 static int futex_wait_requeue_pi(uintptr_t addr, uint32_t val,
                                  const struct kernel_timespec __user *utime, uintptr_t addr2,
                                  int op)
 {
     struct mm *mm = current_proc->mm;
+    struct futex_pi_wait pw;
     struct futex_q q;
-    struct futex_sleeper s;
     struct futex_hb *hb;
-    uint32_t flags, word;
-    int rc, shared = !(op & FUTEX_PRIVATE_FLAG);
+    uint32_t flags;
+    int rc, named, shared = !(op & FUTEX_PRIVATE_FLAG);
 
     if ((addr2 & 3u) || addr == addr2) {
         return -EINVAL;
     }
-    rc = pi_deadline(&s, utime, (op & FUTEX_CLOCK_REALTIME) != 0);
+    rc = pi_deadline(&pw.s, utime, (op & FUTEX_CLOCK_REALTIME) != 0);
     if (rc != 0) {
         return rc;
     }
-    if (mm == NULL || !vm_prefault_range(addr2, sizeof(word), 1)) {
+    if (mm == NULL || !vm_prefault_range(addr2, sizeof(uint32_t), 1)) {
         return -EFAULT;
     }
-    k_memset(&q, 0, sizeof(q));
-    q.task = current_proc;
-    q.s = &s;
-    q.bitset = FUTEX_MATCH_ANY;
-    q.requeue = 1;
-    /* Linux's requeue moves the waiter without a wake, so it stays in
-     * futex_wait_queue's schedule(); Rach2's unlock hands the mutex over,
-     * so the waiter never blocks again in rt_mutex_wait_proxy_lock. */
-    q.wchan = "futex_wait_queue";
-    for (;;) {
+    pi_wait_init(&q, &pw);
+    do {
         mmap_read_lock(mm);
-        rc = futex_key(addr, shared, &q.space, &q.uaddr);
+        rc = futex_key(addr, shared, &q.key);
         if (rc == 0) {
-            rc = futex_key(addr2, shared, &q.target_space, &q.target_key);
+            rc = futex_key(addr2, shared, &pw.target);
         }
-        if (rc == 0 && q.space == q.target_space && q.uaddr == q.target_key) {
+        if (rc == 0 && futex_match(&q.key, &pw.target)) {
             rc = -EINVAL;
-        } else if (rc == 0) {
-            hb = futex_hash(q.space, q.uaddr);
+        }
+        named = rc;
+        if (rc == 0) {
+            hb = futex_hash(&q.key);
             flags = futex_hb_lock(hb);
-            rc = get_user_u32_nofault(&word, addr);
-            if (rc == 0 && word != val) {
-                rc = -EAGAIN;
-            }
+            rc = futex_cmp_word(addr, val);
             if (rc == 0) {
                 futex_enqueue(&q, hb);
             }
             futex_hb_unlock(hb, flags);
         }
         mmap_unlock(mm);
-        if (rc != -EFAULT || !futex_fault_in(addr, 1, addr2, 1, 1)) {
-            break;
-        }
-    }
-    return rc == 0 ? pi_sleep(&q, addr2) : rc;
-}
-
-/** Move one validated condition waiter from its bucket to `hb2`, whose
- * locks the caller holds both of, or give it the free mutex and wake it.
- * Returns 0 or the PI attachment error. */
-static int pi_requeue_one(struct futex_q *q, uintptr_t addr, struct futex_pi **spare,
-                          struct futex_hb *hb2)
-{
-    int rc = pi_attach(addr, q, spare, 0, 1);
-
-    if (rc < 0) {
+    } while (named == 0 && rc == -EFAULT && vm_prefault_range(addr, sizeof(uint32_t), 0));
+    if (rc != 0) {
         return rc;
     }
+    /* Linux's requeue moves the waiter without a wake, so it stays in
+     * futex_wait_queue's schedule(); an unlock hands the mutex over here,
+     * so the waiter never blocks again in rt_mutex_wait_proxy_lock. */
+    rc = futex_sleep(&pw.s, "futex_wait_queue");
+    if (pi_moved(&q)) {
+        rc = pi_wait_end(&q, rc);
+        return pi_finish(&q, addr2, rc == -EINTR ? -EAGAIN : rc);
+    }
+    if (rc == -EINTR) {
+        current_proc->restart_kind = RESTART_NOINTR;
+    }
+    return rc != 0 ? rc : -ETIMEDOUT;
+}
+
+/** Move the condition waiter `q` to the futex and the bucket of its mutex `pi`,
+ * `f`'s second, whose locks the caller holds both of, and start its wait there,
+ * or wake it when it owns the mutex, which `owns` says it does already. 0, or
+ * -EDEADLK with the waiter left on the condition. */
+static int pi_requeue_one(struct futex_q *q, struct futex_pi *pi, const struct futex_pair *f,
+                          int owns)
+{
+    uint32_t flags;
+    int rc = 1;
+
+    ref_get(&pi->refs);
+    q->pi = pi;
+    if (!owns) {
+        flags = spin_lock_irqsave(&pi->mutex.wait_lock);
+        rc = pi_mutex_start(&pi->mutex, &q->pw->w, q->task, flags);
+        if (rc < 0) {
+            q->pi = NULL;
+            pi_put(pi);
+            return rc;
+        }
+    }
     futex_unlink(q);
+    q->key = f->key2;
+    futex_queue(q, f->hb2);
     if (rc == 1) {
-        q->pi = *spare;
-        *spare = NULL;
-        q->pi->space = q->target_space;
-        q->pi->key = q->target_key;
-        q->pi->owner = q->task;
-        q->task->pi_named = 1; /* asleep in its call, so it has not ended */
-        q->pi->refs = 1;
-        q->pi->died = 0;
-        q->pi->next = pi_states;
-        pi_states = q->pi;
-        futex_wake_one(q);
-    } else {
-        futex_enqueue(q, hb2);
+        q->s->woken = 1;
+        sched_wake_list_add(&f->hb2->wakes, q->task);
     }
     return 0;
 }
 
 /**
- * Move up to `nr_requeue` + 1 condition waiters of `f`'s first futex to
- * the PI mutex at `addr2`, `f`'s second, under the big lock and both
- * buckets' locks, counting them in `*count`. 0; -EINVAL for a waiter of
- * another kind or one that asked for another mutex; or the attachment's
- * error.
+ * Move up to `nr_requeue` + 1 condition waiters of `f`'s first futex to the PI
+ * mutex of `l`, `f`'s second, under both buckets' locks, counting them in
+ * `*count`. The first finds, makes or acquires the mutex's state (`pi_attach`,
+ * whose errors this returns with none moved), with a reference that the caller
+ * drops, and the others follow it. 0; -EINVAL for a waiter of another kind or
+ * one that asked for another mutex; or -EDEADLK.
  */
-static int pi_requeue_walk(const struct futex_pair *f, uintptr_t addr2, uint32_t nr_requeue,
-                           struct futex_pi **spare, int *count)
+static int pi_requeue_walk(const struct futex_pair *f, struct pi_look *l, uint32_t nr_requeue,
+                           int *count)
 {
     struct futex_q *q, *next;
     int rc;
 
     for (q = f->hb1->head; q; q = next) {
         next = q->next;
-        if (q->space != f->space1 || q->uaddr != f->key1) {
+        if (!futex_match(&q->key, &f->key1)) {
             continue;
         }
-        if (!q->requeue || q->pi || q->target_space != f->space2 || q->target_key != f->key2) {
+        if (!q->pw || q->pi || !futex_match(&q->pw->target, &f->key2)) {
             return -EINVAL;
         }
-        rc = pi_requeue_one(q, addr2, spare, f->hb2);
-        if (rc < 0) {
+        rc = l->pi ? 0 : pi_attach(l, q->task, 1);
+        if (rc >= 0) {
+            rc = pi_requeue_one(q, l->pi, f, rc);
+        }
+        if (rc != 0) {
             return rc;
         }
         if ((uint32_t)(++*count - 1) == nr_requeue) {
@@ -1960,19 +1948,20 @@ static int pi_requeue_walk(const struct futex_pair *f, uintptr_t addr2, uint32_t
 }
 
 /** Compare a condition word and move up to nr_requeue + 1 waiters to its
- * PI mutex, under the big lock and both buckets' locks. The first waiter
- * may acquire it immediately; val must be 1. A word that is not there is
- * brought in with the locks let go, which can happen only before the
- * first waiter moves, since its attachment reads the mutex's word and
- * leaves it written or a state that later ones only read. */
+ * PI mutex, under both buckets' locks, as Linux's futex_requeue with PI
+ * (kernel/futex/requeue.c). The first waiter may acquire it immediately; val
+ * must be 1. A word that is not there is brought in with the locks let go, a
+ * mutex's word that changed is read again and an owner that is releasing its
+ * futexes waited for, each of which can happen only before the first waiter
+ * moves. */
 static int futex_cmp_requeue_pi(uintptr_t addr, uint32_t val, uint32_t nr_requeue, uintptr_t addr2,
                                 uint32_t cmp, int op)
 {
     struct mm *mm = current_proc->mm;
-    struct futex_pi *spare;
     struct futex_pair f;
+    struct pi_look l;
     uint32_t flags;
-    int rc, count, shared = !(op & FUTEX_PRIVATE_FLAG);
+    int rc, again, count, shared = !(op & FUTEX_PRIVATE_FLAG);
 
     if (val != 1 || addr == addr2 || (addr2 & 3u) || nr_requeue > 0x7FFFFFFFu) {
         return -EINVAL;
@@ -1980,45 +1969,81 @@ static int futex_cmp_requeue_pi(uintptr_t addr, uint32_t val, uint32_t nr_requeu
     if (mm == NULL) {
         return -EFAULT;
     }
-    spare = (struct futex_pi *)kmalloc(sizeof(*spare));
-    if (!spare) {
+    l.addr = addr2;
+    l.spare = (struct futex_pi *)kmalloc(sizeof(*l.spare));
+    if (!l.spare) {
         return -ENOMEM;
     }
     do {
-        count = 0;
+        again = count = 0;
+        l.pi = NULL;
         mmap_read_lock(mm);
         rc = futex_pair_name(&f, addr, shared, addr2, shared);
-        if (rc == 0 && f.space1 == f.space2 && f.key1 == f.key2) {
+        if (rc == 0 && futex_match(&f.key1, &f.key2)) {
             rc = -EINVAL;
-        } else if (rc == 0) {
-            flags = futex_hb_lock2(f.hb1, f.hb2);
-            rc = futex_cmp_word(addr, cmp);
-            if (rc == 0) {
-                rc = pi_requeue_walk(&f, addr2, nr_requeue, &spare, &count);
-            }
-            futex_hb_unlock2(f.hb1, f.hb2, flags);
         }
+        if (rc != 0) {
+            mmap_unlock(mm);
+            break;
+        }
+        flags = futex_hb_lock2(f.hb1, f.hb2);
+        rc = futex_cmp_word(addr, cmp);
+        if (rc == 0) {
+            l.key = f.key2;
+            l.hb = f.hb2;
+            rc = pi_requeue_walk(&f, &l, nr_requeue, &count);
+            again = rc == -EAGAIN || rc == -EBUSY;
+        }
+        futex_hb_unlock2(f.hb1, f.hb2, flags);
         mmap_unlock(mm);
-    } while (rc == -EFAULT && count == 0 && futex_fault_in(addr, 1, addr2, 1, 1));
-    futex_pi_recalculate();
-    kfree(spare);
-    return rc == -EBUSY ? -EAGAIN : (rc < 0 ? rc : count);
+        pi_put(l.pi);
+        if (rc == -EBUSY) {
+            (void)wq_wait_event_nointr(&pi_exit_queue, pi_owner_ready, &l.tid);
+        } else if (rc == -EFAULT) {
+            again = vm_prefault_range(addr, sizeof(uint32_t), 0) &&
+                    vm_prefault_range(addr2, sizeof(uint32_t), 1);
+        }
+    } while (again);
+    kfree(l.spare);
+    return rc < 0 ? rc : count;
 }
 
-/** Transfer every contended PI lock of an exiting thread, under the big
- * lock. Robust-list cleanup has already marked accessible words; other
- * mappings are repaired by the new owners before returning from their
- * waits. */
+/**
+ * Give every contended PI mutex of the ending thread `p`, the caller, to its
+ * first waiter, as Linux's exit_pi_state_list. Robust-list cleanup has already
+ * marked accessible words; the new owners write themselves into them before
+ * they return from their waits. No mutex joins the list any more, since the
+ * thread is marked as ending. A state whose last waiter has just dropped it is
+ * on the list still, until that waiter has taken it off with the locks this
+ * loop leaves free meanwhile.
+ */
 static void pi_exit(process_t *p)
 {
+    struct wake_list wakes = {NULL, NULL};
     struct futex_pi *pi;
+    uint32_t flags;
+    int live;
 
-    for (pi = pi_states; pi; pi = pi->next) {
-        if (pi->owner == p) {
-            pi->died = 1;
-            pi_handoff(pi);
+    for (;;) {
+        flags = spin_lock_irqsave(&p->pi_lock);
+        pi = p->pi_held ? rb_entry(p->pi_held, struct futex_pi, mutex) : NULL;
+        live = pi && ref_get_live(&pi->refs);
+        spin_unlock_irqrestore(&p->pi_lock, flags);
+        if (!pi) {
+            break;
         }
+        if (!live) {
+            continue;
+        }
+        flags = spin_lock_irqsave(&pi->mutex.wait_lock);
+        if (pi->mutex.owner == p) {
+            pi->died = 1;
+            pi_give(pi, &wakes);
+        }
+        spin_unlock_irqrestore(&pi->mutex.wait_lock, flags);
+        pi_put(pi);
     }
+    sched_wake_list(&wakes);
 }
 
 /**
@@ -2170,28 +2195,24 @@ static void robust_walk(process_t *p, uintptr_t list, int narrow)
 /**
  * In the order of Linux's futex_cleanup (kernel/futex/core.c): the robust
  * lists first, by the same steps as another thread's unlock and wake, and then
- * the PI states. The mark comes before both, under the record's lock, so that
- * no PI operation names the thread an owner after it (`pi_owner_named`), and
- * the big lock, which every PI operation holds, is taken only for a thread
- * that one has named.
+ * the PI states. The mark comes before both, under the thread's `pi_lock`, so
+ * that no PI operation makes the thread an owner after it (`pi_attach_owner`),
+ * and a list found empty then stays so.
  */
 void proc_thread_gone(process_t *p)
 {
-    uint32_t zero = 0, flags = task_lock(p);
-    int named = p->pi_named;
+    uint32_t zero = 0, flags = spin_lock_irqsave(&p->pi_lock);
 
     p->futex_exit_state = 1;
-    task_unlock(p, flags);
+    spin_unlock_irqrestore(&p->pi_lock, flags);
     if (p->robust_list != 0) {
         robust_walk(p, p->robust_list, 0);
     }
     if (p->compat_robust_list != 0) {
         robust_walk(p, p->compat_robust_list, 1);
     }
-    if (named) {
-        bkl_enter();
+    if (p->pi_held) {
         pi_exit(p);
-        bkl_exit();
     }
     p->futex_exit_state = 2;
     wq_wake_all(&pi_exit_queue);
@@ -2316,13 +2337,7 @@ long sys_get_robust_list(isr_params_t *params)
     return 0;
 }
 
-/**
- * Run the PI operation `cmd` of the futex call `params` under the big lock,
- * which every PI operation and a thread's release of its robust list hold
- * before they take a bucket's lock, so that the PI states, their owners and
- * the donations along the blocked-owner chains change one operation at a
- * time. The other operations take the bucket locks alone.
- */
+/** Run the PI operation `cmd` of the futex call `params`. */
 static long futex_pi_call(isr_params_t *params, int cmd)
 {
     uintptr_t uaddr = SC_ARG(params, 0);
@@ -2330,26 +2345,18 @@ static long futex_pi_call(isr_params_t *params, int cmd)
     uint32_t val = (uint32_t)SC_ARG(params, 2);
     const struct kernel_timespec __user *utime =
         (const struct kernel_timespec __user *)SC_ARG(params, 3);
-    long rc;
 
-    bkl_enter();
     switch (cmd) {
     case FUTEX_UNLOCK_PI:
-        rc = futex_unlock_pi(uaddr, op);
-        break;
+        return futex_unlock_pi(uaddr, op);
     case FUTEX_WAIT_REQUEUE_PI:
-        rc = futex_wait_requeue_pi(uaddr, val, utime, SC_ARG(params, 4), op);
-        break;
+        return futex_wait_requeue_pi(uaddr, val, utime, SC_ARG(params, 4), op);
     case FUTEX_CMP_REQUEUE_PI:
-        rc = futex_cmp_requeue_pi(uaddr, val, (uint32_t)SC_ARG(params, 3), SC_ARG(params, 4),
-                                  (uint32_t)SC_ARG(params, 5), op);
-        break;
+        return futex_cmp_requeue_pi(uaddr, val, (uint32_t)SC_ARG(params, 3), SC_ARG(params, 4),
+                                    (uint32_t)SC_ARG(params, 5), op);
     default:
-        rc = futex_lock_pi(uaddr, utime, op, cmd == FUTEX_TRYLOCK_PI);
-        break;
+        return futex_lock_pi(uaddr, utime, op, cmd == FUTEX_TRYLOCK_PI);
     }
-    bkl_exit();
-    return rc;
 }
 
 long sys_futex(isr_params_t *params)

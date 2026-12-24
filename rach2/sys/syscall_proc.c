@@ -26,6 +26,7 @@
 #include "proc/sched.h"
 #include "proc/autogroup.h"
 #include "proc/futex.h"
+#include "proc/pi_mutex.h"
 #include "proc/seccomp.h"
 #include "proc/ns.h"
 #include "proc/filecap.h"
@@ -2693,10 +2694,9 @@ static void exec_commit(isr_params_t *params, struct exec_state *s)
     int sig;
 
     proc_thread_gone(current_proc);
-    flags = task_lock(current_proc);
-    current_proc->pi_named = 0;
+    flags = spin_lock_irqsave(&current_proc->pi_lock);
     current_proc->futex_exit_state = 0;
-    task_unlock(current_proc, flags);
+    spin_unlock_irqrestore(&current_proc->pi_lock, flags);
     if (current_proc != current_proc->tg->leader) {
         exec_take_leader();
     }
@@ -11444,7 +11444,7 @@ static int32_t sched_apply(process_t *p, const struct sched_req *a)
         sched_change_of(&to, a, policy, from, reset);
     } while (!sched_change(p, &to));
     if (!to.keep) {
-        futex_pi_base_changed();
+        pi_mutex_adjust(p);
     }
     return 0;
 }
